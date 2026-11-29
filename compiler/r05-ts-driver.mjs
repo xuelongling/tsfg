@@ -11,6 +11,7 @@ import path from 'node:path';
 import { canonical } from './identity.mjs';
 import { commonSourceFormatV3 } from './common-program-common.mjs';
 import { readCommonProgramFacts } from './common-program-facts.mjs';
+import { withScalarAliasRecorder } from './common-program-source.mjs';
 import { projectCommonProgram } from './common-program-hir.mjs';
 import { createCommonProgramPublication } from './common-program-analysis.mjs';
 import { emitCommonProgramCore } from './common-program-core.mjs';
@@ -62,7 +63,8 @@ export function checkTsfgForbiddenSyntax(filePath, sourceText) {
  * while preserving exact line count and UTF-16 anchor structure when possible.
  */
 function normalizeTsfgMarkers(sourceText) {
-  return sourceText
+  const withoutBom = sourceText.charCodeAt(0) === 0xfeff ? sourceText.slice(1) : sourceText;
+  return withoutBom
     .replace(/(^|\s)@value\b/gm, '$1@tsfgValue')
     .replace(/(^|\s)@component\b/gm, '$1@tsfgComponent');
 }
@@ -198,39 +200,65 @@ export function compileTsFilesToCoreAndR05(files, opts = {}) {
 
   const tsModules = normalizedFiles.filter((f) => f.path.endsWith('.ts') && !f.path.endsWith('.d.ts'));
   const sortedEntries = [...new Set(entryNames)].sort();
-  const req = {
-    family: 'tsfg.program-facts-request-candidate',
-    version: commonSourceFormatV3.version,
-    schemaHash: commonSourceFormatV3.schemaHash,
-    input: {
-      sourceRoot: '/src',
-      rootFile,
-      files: normalizedFiles,
-      declarations: TSFG_FRONTEND_DECLARATIONS,
-      config: TSFG_FRONTEND_CONFIG,
-      target: TSFG_FRONTEND_TARGET,
-      compilationClosure: {
-        roots: [
-          ...sortedEntries.map((name) => ({ kind: 'application', sourcePath: rootFile, name })),
-          ...tsModules.map((m) => ({ kind: 'module-initialization', sourcePath: m.path, name: '$moduleInit' })),
-        ],
-        requiredRoots: [],
+  const frontendExe = resolveFrontendExe(opts.frontend);
+  const runFrontend = (filesPayload) => {
+    const req = {
+      family: 'tsfg.program-facts-request-candidate',
+      version: commonSourceFormatV3.version,
+      schemaHash: commonSourceFormatV3.schemaHash,
+      input: {
+        sourceRoot: '/src',
+        rootFile,
+        files: filesPayload,
+        declarations: TSFG_FRONTEND_DECLARATIONS,
+        config: TSFG_FRONTEND_CONFIG,
+        target: TSFG_FRONTEND_TARGET,
+        compilationClosure: {
+          roots: [
+            ...sortedEntries.map((name) => ({ kind: 'application', sourcePath: rootFile, name })),
+            ...tsModules.map((m) => ({ kind: 'module-initialization', sourcePath: m.path, name: '$moduleInit' })),
+          ],
+          requiredRoots: [],
+        },
+        hostImports: opts.hostImports ?? [],
       },
-      hostImports: opts.hostImports ?? [],
-    },
+    };
+    const fe = spawnSync(frontendExe, ['--program-facts-io-v3'], {
+      input: Buffer.from(canonical(req) + '\n', 'utf8'),
+      windowsHide: true,
+      maxBuffer: 32 * 1024 * 1024,
+    });
+    if (fe.status !== 0) {
+      throw new Error(`r05-frontend-reject: ${fe.stderr.toString('utf8').trim() || fe.stdout.toString('utf8').trim()}`);
+    }
+    return fe.stdout;
   };
 
-  const frontendExe = resolveFrontendExe(opts.frontend);
-  const fe = spawnSync(frontendExe, ['--program-facts-io-v3'], {
-    input: Buffer.from(canonical(req) + '\n', 'utf8'),
-    windowsHide: true,
-    maxBuffer: 32 * 1024 * 1024,
-  });
-  if (fe.status !== 0) {
-    throw new Error(`r05-frontend-reject: ${fe.stderr.toString('utf8').trim() || fe.stdout.toString('utf8').trim()}`);
+  let feStdout = runFrontend(normalizedFiles);
+  let { value: facts, edits: scalarAliasEdits } = withScalarAliasRecorder(() => readCommonProgramFacts(feStdout));
+  if (scalarAliasEdits.length > 0) {
+    // Rewrite AST-verified standard TS `number`/`boolean` type annotations to canonical `f64`/`bool`
+    // so downstream C++ MLIR source verification (`tsfg-core-ir.exe`) accepts standard TS spellings.
+    const byFile = new Map();
+    for (const e of scalarAliasEdits) {
+      if (!byFile.has(e.sourcePath)) byFile.set(e.sourcePath, []);
+      byFile.get(e.sourcePath).push(e);
+    }
+    const rewrittenFiles = normalizedFiles.map((f) => {
+      const list = byFile.get(f.path);
+      if (!list || list.length === 0) return f;
+      const dedup = new Map();
+      for (const e of list) dedup.set(`${e.start}:${e.end}`, e);
+      const sorted = [...dedup.values()].sort((a, b) => b.start - a.start);
+      let text = f.content;
+      for (const e of sorted) {
+        text = text.slice(0, e.start) + e.replacement + text.slice(e.end);
+      }
+      return { path: f.path, content: text, sha256: sha(text) };
+    });
+    feStdout = runFrontend(rewrittenFiles);
+    facts = readCommonProgramFacts(feStdout);
   }
-
-  const facts = readCommonProgramFacts(fe.stdout);
   const hir = projectCommonProgram(facts);
   const pub = createCommonProgramPublication(hir);
   const coreMlir = emitCommonProgramCore(hir, pub, { targets: [] });

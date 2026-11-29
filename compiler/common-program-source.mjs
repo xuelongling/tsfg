@@ -82,6 +82,20 @@ export function commonSourceGrammar(source,spend) {
     slice:range=>text.slice(range.start,range.end)};
 }
 
+let activeScalarAliasEdits=null;
+
+export function withScalarAliasRecorder(fn) {
+  const prev=activeScalarAliasEdits;
+  const edits=[];
+  activeScalarAliasEdits=edits;
+  try {
+    const value=fn();
+    return {value,edits};
+  } finally {
+    activeScalarAliasEdits=prev;
+  }
+}
+
 export function commonTypeSyntax(grammar,range,typeId,types,spend,aliases=[],visible=null,implicitUndefined=false) {
   const tokens=grammar.spelling(range),bounds=grammar.indices(range),origins=[];let cursor=0;
   const take=text=>check(tokens[cursor++]===text,'source','concrete type annotation differs');
@@ -94,10 +108,11 @@ export function commonTypeSyntax(grammar,range,typeId,types,spend,aliases=[],vis
       else {cursor=saved;result=union(depth+1);take(')');}
     }
     else {
+      const tokenIdx=bounds.first+cursor;
       const spelling=tokens[cursor++];check(typeof spelling==='string','source');const name=identifierName(spelling);
       if(['Array','ReadSpan'].includes(name)&&tokens[cursor]==='<') {
         cursor++;const element=union(depth+1);take('>');result={kind:name==='Array'?'array':'readSpan',element};
-      }else result={name};
+      }else result={name,tokenRange:{start:grammar.tokens[tokenIdx].start,end:grammar.tokens[tokenIdx].end}};
     }
     while(tokens[cursor]==='['){cursor++;take(']');result={kind:'array',element:result};}return result;
   }
@@ -121,7 +136,14 @@ export function commonTypeSyntax(grammar,range,typeId,types,spend,aliases=[],vis
     }
     if(['array','readSpan'].includes(type.kind))return node.kind===type.kind&&matches(node.element,type.elementType);
     const name=type.name??(['reference','value'].includes(type.kind)?type.nominalKey.declarationPath.at(-1):type.kind);
-    return node.name===name;
+    if(node.name===name)return true;
+    if((node.name==='number'&&name==='f64')||(node.name==='boolean'&&name==='bool')){
+      if(activeScalarAliasEdits&&node.tokenRange){
+        activeScalarAliasEdits.push({sourcePath:grammar.source.path,start:node.tokenRange.start,end:node.tokenRange.end,replacement:name});
+      }
+      return true;
+    }
+    return false;
   }
   const annotation=union(0);
   let annotationMatches=matches(annotation,typeId);
