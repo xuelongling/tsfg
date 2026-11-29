@@ -696,14 +696,19 @@ export function lowerCommonCoreToLlvm(mlirText) {
           const isNonNullView = n === 'tsfg_program.view' && targetTy && targetTy.kind !== 'union' && targetTy.kind !== 'unknown' && targetTy.kind !== 'undefined' && targetTy.kind !== 'null';
           if (isNonNullView) {
             const isU = t(), isN = t(), isBad = t(), badL = lbl('vn_bad'), okL = lbl('vn_ok');
+            const trapCode = targetTy.kind === 'scalar' ? 9 : 11;
             lines.push(`  ${isU} = icmp eq i16 ${v.tag}, 0`);
             lines.push(`  ${isN} = icmp eq i16 ${v.tag}, 1`);
             lines.push(`  ${isBad} = or i1 ${isU}, ${isN}`);
             lines.push(`  br i1 ${isBad}, label %${badL}, label %${okL}`);
             lines.push(`${badL}:`);
-            lines.push('  call void @tsfg_eng_set_trap(ptr %e, i32 11)');
+            lines.push(`  call void @tsfg_eng_set_trap(ptr %e, i32 ${trapCode})`);
             lines.push('  br label %fn_abort');
             lines.push(`${okL}:`);
+          }
+          if (localSpanRegs.has(op.operands[0]) && op.result) {
+            localSpanRegs.delete(op.operands[0]);
+            localSpanRegs.add(op.result);
           }
           storeReg(op.result, v.tag, v.pay);
         } else if (n === 'tsfg_program.receiver_create') {
@@ -807,6 +812,7 @@ export function lowerCommonCoreToLlvm(mlirText) {
           emitTrapGuard();
           storeReg(op.result, '5', pid);
         } else if (n === 'tsfg_program.env_init' || n === 'tsfg_program.env_store') {
+          localSpanRegs.clear();
           const env = loadReg(op.operands[0]);
           const val = loadReg(op.operands[1]);
           const envMeta = mod.envsById.get(p.layout);
@@ -921,6 +927,7 @@ export function lowerCommonCoreToLlvm(mlirText) {
           lines.push('  br label %fn_abort');
           terminated = true;
         } else if (n === 'tsfg_program.invoke' || n === 'tsfg_program.invoke_method' || n === 'tsfg_program.invoke_indirect') {
+          for (const r of op.operands) localSpanRegs.delete(r);
           const argVals = op.operands.map((r) => loadReg(r));
           const afterCall = lbl('after_call');
           if (n === 'tsfg_program.invoke') {
