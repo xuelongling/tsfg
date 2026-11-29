@@ -392,7 +392,7 @@ export function lowerCommonCoreToLlvm(mlirText, opts = {}) {
             storeReg(op.result, '2', p64);
           } else {
             const binDone = lbl('bin_done');
-            const f64Supported = oper === '+' || oper === '-' || oper === '*' || oper === '/' || oper === '<' || oper === '<=' || oper === '>' || oper === '>=';
+            const f64Supported = oper === '+' || oper === '-' || oper === '*' || oper === '/' || oper === '%' || oper === '<' || oper === '<=' || oper === '>' || oper === '>=';
             const u32Supported = oper === '/' || oper === '%' || oper === '<' || oper === '<=' || oper === '>' || oper === '>=';
             const i64Supported = f64Supported || oper === '%';
 
@@ -432,8 +432,8 @@ export function lowerCommonCoreToLlvm(mlirText, opts = {}) {
               lines.push(`  ${rF32Ext} = fpext float ${rF32Cast} to double`);
               lines.push(`  ${rF64Direct} = bitcast i64 ${r.pay} to double`);
               lines.push(`  ${fb} = select i1 ${rIsF32}, double ${rF32Ext}, double ${rF64Direct}`);
-              if (oper === '+' || oper === '-' || oper === '*' || oper === '/') {
-                const fop = { '+': 'fadd', '-': 'fsub', '*': 'fmul', '/': 'fdiv' }[oper];
+              if (oper === '+' || oper === '-' || oper === '*' || oper === '/' || oper === '%') {
+                const fop = { '+': 'fadd', '-': 'fsub', '*': 'fmul', '/': 'fdiv', '%': 'frem' }[oper];
                 const fr = t(), isNan = t(), rawBits = t(), canonBits = t();
                 lines.push(`  ${fr} = ${fop} double ${fa}, ${fb}`);
                 lines.push(`  ${isNan} = fcmp uno double ${fr}, ${fr}`);
@@ -462,8 +462,8 @@ export function lowerCommonCoreToLlvm(mlirText, opts = {}) {
               lines.push(`  ${rb32} = trunc i64 ${r.pay} to i32`);
               lines.push(`  ${f32a} = bitcast i32 ${la32} to float`);
               lines.push(`  ${f32b} = bitcast i32 ${rb32} to float`);
-              if (oper === '+' || oper === '-' || oper === '*' || oper === '/') {
-                const fop = { '+': 'fadd', '-': 'fsub', '*': 'fmul', '/': 'fdiv' }[oper];
+              if (oper === '+' || oper === '-' || oper === '*' || oper === '/' || oper === '%') {
+                const fop = { '+': 'fadd', '-': 'fsub', '*': 'fmul', '/': 'fdiv', '%': 'frem' }[oper];
                 const fr = t(), isNan = t(), raw32 = t(), canon32 = t(), canon64 = t();
                 lines.push(`  ${fr} = ${fop} float ${f32a}, ${f32b}`);
                 lines.push(`  ${isNan} = fcmp uno float ${fr}, ${fr}`);
@@ -865,7 +865,7 @@ export function lowerCommonCoreToLlvm(mlirText, opts = {}) {
           lines.push(`  ${l32} = call i32 @tsfg_eng_recv_len(ptr %e, i16 ${recv.tag}, i64 ${recv.pay})`);
           emitTrapGuard();
           lines.push(`  ${l64} = zext i32 ${l32} to i64`);
-          storeReg(op.result, '3', l64);
+          storeReg(op.result, '11', l64);
         } else if (n === 'tsfg_program.array_resize') {
           const recv = loadReg(op.operands[0]);
           const nl = loadReg(op.operands[1]);
@@ -1086,10 +1086,33 @@ export function lowerCommonCoreToLlvm(mlirText, opts = {}) {
     fnLines.push(lines.join('\n'));
   }
 
+  const hirFnById = new Map((mod.hir?.functions ?? []).map((f) => [f.id, f]));
+  const resolveAbiTypeName = (typeId) => {
+    if (!typeId) return 'void';
+    const meta = mod.typesById.get(typeId);
+    if (!meta) return 'i32';
+    if (meta.kind === 'scalar') return meta.name;
+    if (meta.kind === 'string') return 'string';
+    if (meta.kind === 'void') return 'void';
+    return 'ref';
+  };
+
   const exports = {};
   for (const [name, fid] of mod.exportsByName.entries()) {
     const info = fnInfoById.get(fid);
-    if (info) exports[name] = { sym: info.sym, functionId: fid, paramCount: info.paramCount };
+    if (!info) continue;
+    const hirFn = hirFnById.get(fid);
+    const paramTypes = hirFn
+      ? (hirFn.parameters ?? []).map((p) => resolveAbiTypeName(p.type))
+      : Array.from({ length: info.paramCount }, () => 'i32');
+    const returnType = hirFn ? resolveAbiTypeName(hirFn.returnType) : 'i32';
+    exports[name] = {
+      sym: info.sym,
+      functionId: fid,
+      paramCount: info.paramCount,
+      paramTypes,
+      returnType,
+    };
   }
 
   const globalsBlock = strGlobals.length > 0 ? strGlobals.join('\n') + '\n\n' : '';

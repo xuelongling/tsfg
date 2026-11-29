@@ -226,6 +226,8 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
   // Interface / structural object shape registry: shapeKey -> { className, fields: Array<{name, type}> }
   const objShapesByKey = new Map();
   const objShapesList = [];
+  const mapShapes = new Map(); // `K=>V` -> { className, kType, vType }
+  const setShapes = new Map(); // `T` -> { className, tType }
   const interfaceImplementers = new Map(); // interfaceName -> Set<className>
   const interfaceDecls = new Map(); // interfaceName -> InterfaceDeclaration
   const staticMembers = new Map(); // `${className}.${memberName}` -> { mangledName, isMethod, type }
@@ -239,8 +241,11 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
     boolToStr: false,
     powF64: false,
     f64Box: false,
+    strBox: false,
+    boolBox: false,
     f64ToI32: false,
     i32ToF64: false,
+    u32ToF64: false,
     mathAbs: false,
     mathMin: false,
     mathMax: false,
@@ -250,6 +255,45 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
     mathRound: false,
     mathSign: false,
   };
+
+  function scalarBoxClass(t) {
+    if (t === 'f64') { needsHelper.f64Box = true; return '__TsfgBox_f64'; }
+    if (t === 'string') { needsHelper.strBox = true; return '__TsfgBox_string'; }
+    if (t === 'bool') { needsHelper.boolBox = true; return '__TsfgBox_bool'; }
+    return null;
+  }
+
+  function unboxNullableType(tsfgType) {
+    if (tsfgType === '__TsfgBox_f64 | null') return { boxCls: '__TsfgBox_f64', scalarType: 'f64' };
+    if (tsfgType === '__TsfgBox_string | null') return { boxCls: '__TsfgBox_string', scalarType: 'string' };
+    if (tsfgType === '__TsfgBox_bool | null') return { boxCls: '__TsfgBox_bool', scalarType: 'bool' };
+    return null;
+  }
+
+  function normalizeScalarNullUnion(parts) {
+    // tsfg-frontend forbids `f64 | null` (scalar | null); represent nullable scalars via `Box | null`
+    const hasNull = parts.includes('null');
+    if (!hasNull) return null;
+    const nonNullish = parts.filter((p) => p !== 'null' && p !== 'undefined');
+    if (nonNullish.length === 1) {
+      const boxCls = scalarBoxClass(nonNullish[0]);
+      if (boxCls) return `${boxCls} | null`;
+    }
+    return null;
+  }
+
+  // Maps lowered expression text / temp var name to `{ boxCls, scalarType }` when it evaluates to `Box | null`
+  const boxedOptExprs = new Map();
+
+  function nonNullishCondition(varName, tsfgType) {
+    const parts = (tsfgType ?? '').split('|').map((s) => s.trim());
+    const hasUndef = parts.includes('undefined');
+    const hasNull = parts.includes('null');
+    if (hasUndef && hasNull) return `${varName} !== undefined && ${varName} !== null`;
+    if (hasUndef) return `${varName} !== undefined`;
+    if (hasNull) return `${varName} !== null`;
+    return null;
+  }
 
   const INT_SCALARS = new Set(['i8', 'i16', 'i32', 'i64', 'isize', 'u8', 'u16', 'u32', 'u64', 'usize']);
   const FLOAT_SCALARS = new Set(['f32', 'f64']);
@@ -401,6 +445,23 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
     return shape;
   }
 
+  function requestMapClass(kType, vType) {
+    const key = `${kType}=>${vType}`;
+    if (mapShapes.has(key)) return mapShapes.get(key).className;
+    const className = `__TsfgMap_${sanitizeTypeId(kType)}_${sanitizeTypeId(vType)}`;
+    if (kType === 'f64' || vType === 'f64') needsHelper.f64Box = true;
+    mapShapes.set(key, { className, kType, vType });
+    return className;
+  }
+
+  function requestSetClass(tType) {
+    if (setShapes.has(tType)) return setShapes.get(tType).className;
+    const className = `__TsfgSet_${sanitizeTypeId(tType)}`;
+    if (tType === 'f64') needsHelper.f64Box = true;
+    setShapes.set(tType, { className, tType });
+    return className;
+  }
+
   function requestGenericClass(baseName, concreteArgs) {
     const tpl = genericClasses.get(baseName);
     if (!tpl) return baseName;
@@ -467,6 +528,15 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         const elem = typeNodeToTsfg(typeNode.typeArguments[0], sf, subst) ?? 'i32';
         return `ReadSpan<${elem}>`;
       }
+      if (name === 'Map' && typeNode.typeArguments?.length === 2) {
+        const kt = typeNodeToTsfg(typeNode.typeArguments[0], sf, subst) ?? 'string';
+        const vt = typeNodeToTsfg(typeNode.typeArguments[1], sf, subst) ?? 'f64';
+        return requestMapClass(kt, vt);
+      }
+      if (name === 'Set' && typeNode.typeArguments?.length === 1) {
+        const tt = typeNodeToTsfg(typeNode.typeArguments[0], sf, subst) ?? 'f64';
+        return requestSetClass(tt);
+      }
       if (genericClasses.has(name) && typeNode.typeArguments?.length) {
         const args = typeNode.typeArguments.map((ta) => typeNodeToTsfg(ta, sf, subst) ?? 'f64');
         return requestGenericClass(name, args);
@@ -488,7 +558,8 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         const mt = typeNodeToTsfg(m, sf, subst);
         if (mt && !parts.includes(mt)) parts.push(mt);
       }
-      return parts.length === 1 ? parts[0] : parts.join(' | ');
+      if (parts.length === 1) return parts[0];
+      return normalizeScalarNullUnion(parts) ?? parts.join(' | ');
     }
     if (ts.isFunctionTypeNode(typeNode)) {
       const ps = typeNode.parameters.map((p, idx) => {
@@ -583,7 +654,7 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
       }
       if (members.length === 0) return 'void';
       if (members.length === 1) return members[0];
-      return members.join(' | ');
+      return normalizeScalarNullUnion(members) ?? members.join(' | ');
     }
 
     // Check Array<T>
@@ -625,6 +696,17 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         const tArgs = checker.getTypeArguments(type);
         const elem = tArgs?.[0] ? tsTypeToTsfg(tArgs[0], sf, subst, depth + 1) : 'i32';
         return `ReadSpan<${elem}>`;
+      }
+      if (name === 'Map') {
+        const tArgs = checker.getTypeArguments(type);
+        const kt = tArgs?.[0] ? tsTypeToTsfg(tArgs[0], sf, subst, depth + 1) : 'string';
+        const vt = tArgs?.[1] ? tsTypeToTsfg(tArgs[1], sf, subst, depth + 1) : 'f64';
+        return requestMapClass(kt, vt);
+      }
+      if (name === 'Set') {
+        const tArgs = checker.getTypeArguments(type);
+        const tt = tArgs?.[0] ? tsTypeToTsfg(tArgs[0], sf, subst, depth + 1) : 'f64';
+        return requestSetClass(tt);
       }
       if (genericClasses.has(name)) {
         const tArgs = checker.getTypeArguments(type);
@@ -764,17 +846,28 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
       return `(${lowerExpr(expr.expression, sf, subst, preludeStmts, expectedType)})`;
     }
     if (ts.isNumericLiteral(expr)) {
+      const ub = unboxNullableType(expectedType);
+      if (ub && ub.scalarType === 'f64') return `new ${ub.boxCls}(${expr.text})`;
       return expr.text;
     }
     if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+      const ub = unboxNullableType(expectedType);
+      if (ub && ub.scalarType === 'string') return `new ${ub.boxCls}(${escapeStr(expr.text)})`;
       return escapeStr(expr.text);
     }
-    if (expr.kind === ts.SyntaxKind.TrueKeyword) return 'true';
-    if (expr.kind === ts.SyntaxKind.FalseKeyword) return 'false';
+    if (expr.kind === ts.SyntaxKind.TrueKeyword) {
+      const ub = unboxNullableType(expectedType);
+      return ub && ub.scalarType === 'bool' ? `new ${ub.boxCls}(true)` : 'true';
+    }
+    if (expr.kind === ts.SyntaxKind.FalseKeyword) {
+      const ub = unboxNullableType(expectedType);
+      return ub && ub.scalarType === 'bool' ? `new ${ub.boxCls}(false)` : 'false';
+    }
     if (expr.kind === ts.SyntaxKind.NullKeyword) return 'null';
     if (expr.kind === ts.SyntaxKind.ThisKeyword) return 'this';
     if (expr.kind === ts.SyntaxKind.SuperKeyword) return 'super';
     if (ts.isIdentifier(expr)) {
+      if (expr.text === 'undefined' && unboxNullableType(expectedType)) return 'null';
       return expr.text;
     }
 
@@ -813,6 +906,17 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
     // Non-null assertion `expr!`
     if (ts.isNonNullExpression(expr)) {
       return `(${lowerExpr(expr.expression, sf, subst, preludeStmts, expectedType)})!`;
+    }
+
+    // `typeof expr` -> compile-time static typeof resolution from TypeChecker
+    if (ts.isTypeOfExpression(expr)) {
+      const innerT = inferExprType(expr.expression, sf, subst);
+      if (INT_SCALARS.has(innerT) || FLOAT_SCALARS.has(innerT)) return '"number"';
+      if (innerT === 'string') return '"string"';
+      if (innerT === 'bool') return '"boolean"';
+      if (innerT === 'undefined' || innerT === 'void') return '"undefined"';
+      if (innerT.includes('=>')) return '"function"';
+      return '"object"';
     }
 
     // `void expr`
@@ -883,11 +987,46 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
       }
       const objType = inferExprType(expr.expression, sf, subst);
       const obj = lowerExpr(expr.expression, sf, subst, preludeStmts);
-      const getter = classGetters.get(`${objType}.${expr.name.text}`);
+      const propName = expr.name.text;
+      // Optional chaining `obj?.prop`
+      if (expr.questionDotToken) {
+        if (objType === 'null' || objType === 'undefined') {
+          return 'undefined';
+        }
+        const tmpObj = fresh('opt');
+        const resT = expectedType ?? inferExprType(expr, sf, subst);
+        const baseObjType = objType.replace(/\s*\|\s*(?:undefined|null)/g, '').replace(/(?:undefined|null)\s*\|\s*/g, '').trim();
+        const getter = classGetters.get(`${baseObjType}.${propName}`);
+        const readExpr = getter ? `${tmpObj}.${getter}()` : `${tmpObj}.${propName}`;
+        const cond = nonNullishCondition(tmpObj, objType);
+        preludeStmts.push(`const ${tmpObj}: ${objType} = ${obj};`);
+        if (!cond) {
+          return readExpr;
+        }
+        const resVar = fresh('optv');
+        if (resT.includes('undefined')) {
+          preludeStmts.push(`let ${resVar}: ${resT} = undefined;`);
+          preludeStmts.push(`if (${cond}) { ${resVar} = ${readExpr}; }`);
+          return resVar;
+        }
+        const def = defaultInitializerForType(resT);
+        preludeStmts.push(`let ${resVar}: ${def.type} = ${def.init};`);
+        preludeStmts.push(`if (${cond}) { ${resVar} = ${readExpr}; }`);
+        return def.needsNonNull ? `(${resVar})!` : resVar;
+      }
+      if (propName === 'size' && objType.startsWith('__TsfgMap_')) {
+        needsHelper.u32ToF64 = true;
+        return `__tsfg_u32_to_f64(${obj}.entries.length)`;
+      }
+      if (propName === 'size' && objType.startsWith('__TsfgSet_')) {
+        needsHelper.u32ToF64 = true;
+        return `__tsfg_u32_to_f64(${obj}.items.length)`;
+      }
+      const getter = classGetters.get(`${objType}.${propName}`);
       if (getter) {
         return `${obj}.${getter}()`;
       }
-      return `${obj}.${expr.name.text}`;
+      return `${obj}.${propName}`;
     }
 
     // Element access `arr[idx]`
@@ -901,19 +1040,40 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
       return `${obj}[${idx}]`;
     }
 
-    // Array literal `[a, b, c]`
+    // Array literal `[a, b, c]` (including spread `[...a, x]`)
     if (ts.isArrayLiteralExpression(expr)) {
       const arrType = expectedType?.startsWith('Array<') ? expectedType : inferExprType(expr, sf, subst);
       const isF64Boxed = arrType === 'Array<__TsfgBox_f64>';
       const elemExpected = arrType.startsWith('Array<') ? arrType.slice(6, -1) : 'f64';
-      const elems = expr.elements.map((el) => {
-        const code = lowerExpr(el, sf, subst, preludeStmts, isF64Boxed ? 'f64' : elemExpected);
-        return isF64Boxed ? `new __TsfgBox_f64(${code})` : code;
-      });
-      return `[${elems.join(', ')}]`;
+      const hasSpread = expr.elements.some((el) => ts.isSpreadElement(el));
+      if (!hasSpread) {
+        const elems = expr.elements.map((el) => {
+          const code = lowerExpr(el, sf, subst, preludeStmts, isF64Boxed ? 'f64' : elemExpected);
+          return isF64Boxed ? `new __TsfgBox_f64(${code})` : code;
+        });
+        return `[${elems.join(', ')}]`;
+      }
+      const outVar = fresh('arrsp');
+      preludeStmts.push(`const ${outVar}: ${arrType} = [];`);
+      for (const el of expr.elements) {
+        if (ts.isSpreadElement(el)) {
+          const srcCode = lowerExpr(el.expression, sf, subst, preludeStmts, arrType);
+          const srcVar = fresh('spsrc');
+          const si = fresh('spi');
+          preludeStmts.push(`const ${srcVar}: ${arrType} = ${srcCode};`);
+          preludeStmts.push(`let ${si}: u32 = 0;`);
+          const copyItem = isF64Boxed ? `new __TsfgBox_f64(${srcVar}[${si}].v)` : `${srcVar}[${si}]`;
+          preludeStmts.push(`while (${si} < ${srcVar}.length) { ${outVar}[${outVar}.length] = ${copyItem}; ${si} = ${si} + 1; }`);
+        } else {
+          const code = lowerExpr(el, sf, subst, preludeStmts, isF64Boxed ? 'f64' : elemExpected);
+          const wrapped = isF64Boxed ? `new __TsfgBox_f64(${code})` : code;
+          preludeStmts.push(`${outVar}[${outVar}.length] = ${wrapped};`);
+        }
+      }
+      return outVar;
     }
 
-    // Object literal `{ x: 1, y: "hi" }` -> `new __TsfgObj_N(1, "hi")`
+    // Object literal `{ x: 1, ...base, y }` -> `new __TsfgObj_N(...)`
     if (ts.isObjectLiteralExpression(expr)) {
       const propValues = new Map();
       const inferredFields = [];
@@ -928,6 +1088,17 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
           const pType = inferExprType(prop.name, sf, subst);
           inferredFields.push({ name: pName, type: pType });
           propValues.set(pName, { node: prop.name, type: pType });
+        } else if (ts.isSpreadAssignment(prop)) {
+          const spType = checker.getTypeAtLocation(prop.expression);
+          const spVar = fresh('objsp');
+          const spTsfgType = tsTypeToTsfg(spType, sf, subst);
+          const spCode = lowerExpr(prop.expression, sf, subst, preludeStmts, spTsfgType);
+          preludeStmts.push(`const ${spVar}: ${spTsfgType} = ${spCode};`);
+          for (const sym of spType.getProperties()) {
+            const pType = tsTypeToTsfg(checker.getTypeOfSymbolAtLocation(sym, prop), sf, subst);
+            if (!propValues.has(sym.name)) inferredFields.push({ name: sym.name, type: pType });
+            propValues.set(sym.name, { directCode: `${spVar}.${sym.name}`, type: pType });
+          }
         }
       }
       // Prefer expected nominal shape if it matches
@@ -942,14 +1113,27 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
       const ctorArgs = shape.fields.map((f) => {
         const entry = propValues.get(f.name);
         if (!entry) return defaultInitializerForType(f.type).init;
+        if (entry.directCode !== undefined) return entry.directCode;
         return lowerExpr(entry.node, sf, subst, preludeStmts, f.type);
       });
       return `new ${shape.className}(${ctorArgs.join(', ')})`;
     }
 
-    // `new Cls<T>(args...)`
+    // `new Cls<T>(args...)` including `new Map<K, V>()` and `new Set<T>()`
     if (ts.isNewExpression(expr)) {
       let clsName = expr.expression.getText(sf);
+      if (clsName === 'Map') {
+        const kt = expr.typeArguments?.[0] ? (typeNodeToTsfg(expr.typeArguments[0], sf, subst) ?? 'string')
+          : tsTypeToTsfg(checker.getTypeArguments(checker.getTypeAtLocation(expr))?.[0], sf, subst);
+        const vt = expr.typeArguments?.[1] ? (typeNodeToTsfg(expr.typeArguments[1], sf, subst) ?? 'f64')
+          : tsTypeToTsfg(checker.getTypeArguments(checker.getTypeAtLocation(expr))?.[1], sf, subst);
+        return `new ${requestMapClass(kt, vt)}()`;
+      }
+      if (clsName === 'Set') {
+        const tt = expr.typeArguments?.[0] ? (typeNodeToTsfg(expr.typeArguments[0], sf, subst) ?? 'f64')
+          : tsTypeToTsfg(checker.getTypeArguments(checker.getTypeAtLocation(expr))?.[0], sf, subst);
+        return `new ${requestSetClass(tt)}()`;
+      }
       if (nsMembers.has(clsName) && nsMembers.get(clsName).kind === 'class') {
         clsName = nsMembers.get(clsName).mangledName;
       }
@@ -987,64 +1171,240 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         return 'undefined';
       }
 
-      // Pure `Array` methods: `every`, `some`, `forEach`, `indexOf`, `includes`
+      // Pure `Array` & `String` stdlib methods (only infer receiver type when method name matches!)
       if (ts.isPropertyAccessExpression(expr.expression)) {
         const method = expr.expression.name.text;
-        if (method === 'every' || method === 'some' || method === 'forEach' || method === 'indexOf' || method === 'includes') {
-          const recvType = inferExprType(expr.expression.expression, sf, subst);
-          if (recvType.startsWith('Array<')) {
-            const arrVar = fresh('arr');
-            const arrCode = lowerExpr(expr.expression.expression, sf, subst, preludeStmts, recvType);
-            const isF64Boxed = recvType === 'Array<__TsfgBox_f64>';
-            const elemType = isF64Boxed ? 'f64' : recvType.slice(6, -1);
-            const idxVar = fresh('ai');
-            const elemRead = isF64Boxed ? `${arrVar}[${idxVar}].v` : `${arrVar}[${idxVar}]`;
-            preludeStmts.push(`const ${arrVar}: ${recvType} = ${arrCode};`);
-            preludeStmts.push(`let ${idxVar}: u32 = 0;`);
-            if (method === 'every' || method === 'some') {
-              const cbArg = expr.arguments[0];
-              const resVar = fresh('ares');
-              const initBool = method === 'every' ? 'true' : 'false';
-              const stopCond = method === 'every' ? resVar : `!${resVar}`;
-              preludeStmts.push(`let ${resVar}: bool = ${initBool};`);
-              if (cbArg && ts.isArrowFunction(cbArg) && !ts.isBlock(cbArg.body) && cbArg.parameters.length === 1 && ts.isIdentifier(cbArg.parameters[0].name)) {
-                const pName = cbArg.parameters[0].name.text;
-                const bodyPre = [];
-                const condCode = lowerExpr(cbArg.body, sf, subst, bodyPre, 'bool');
-                const update = method === 'every' ? `if (!(${condCode})) { ${resVar} = false; }` : `if (${condCode}) { ${resVar} = true; }`;
-                preludeStmts.push(`while (${idxVar} < ${arrVar}.length && ${stopCond}) {\nconst ${pName}: ${elemType} = ${elemRead};\n${bodyPre.join('\n')}\n${update}\n${idxVar} = ${idxVar} + 1;\n}`);
-              } else {
-                const fnVar = fresh('cb');
-                const fnCode = lowerExpr(cbArg, sf, subst, preludeStmts);
-                const update = method === 'every' ? `if (!${fnVar}(${elemRead})) { ${resVar} = false; }` : `if (${fnVar}(${elemRead})) { ${resVar} = true; }`;
-                preludeStmts.push(`const ${fnVar}: (x: ${elemType}) => bool = ${fnCode};`);
-                preludeStmts.push(`while (${idxVar} < ${arrVar}.length && ${stopCond}) {\n${update}\n${idxVar} = ${idxVar} + 1;\n}`);
-              }
-              return resVar;
+        const isArrayMethod =
+          method === 'every' || method === 'some' || method === 'forEach' || method === 'indexOf' ||
+          method === 'includes' || method === 'push' || method === 'pop' || method === 'map' ||
+          method === 'filter' || method === 'reduce' || method === 'find' || method === 'slice' ||
+          method === 'concat' || method === 'reverse';
+        const isStringMethod = method === 'repeat';
+        if (isStringMethod || isArrayMethod) {
+        const recvType = inferExprType(expr.expression.expression, sf, subst);
+
+        // `str.repeat(n)`
+        if (recvType === 'string' && method === 'repeat' && expr.arguments.length >= 1) {
+          const sVar = fresh('srep');
+          const nVar = fresh('nrep');
+          const outVar = fresh('orep');
+          const iVar = fresh('irep');
+          const sCode = lowerExpr(expr.expression.expression, sf, subst, preludeStmts, 'string');
+          const nCode = lowerExpr(expr.arguments[0], sf, subst, preludeStmts, 'f64');
+          preludeStmts.push(`const ${sVar}: string = ${sCode};`);
+          preludeStmts.push(`const ${nVar}: f64 = ${nCode};`);
+          preludeStmts.push(`let ${outVar}: string = "";`);
+          preludeStmts.push(`let ${iVar}: f64 = 0;`);
+          preludeStmts.push(`while (${iVar} < ${nVar}) { ${outVar} = ${outVar} + ${sVar}; ${iVar} = ${iVar} + 1; }`);
+          return outVar;
+        }
+
+        if (recvType.startsWith('Array<') && isArrayMethod) {
+          const arrVar = fresh('arr');
+          const arrCode = lowerExpr(expr.expression.expression, sf, subst, preludeStmts, recvType);
+          const isF64Boxed = recvType === 'Array<__TsfgBox_f64>';
+          const elemType = isF64Boxed ? 'f64' : recvType.slice(6, -1);
+          const wrapElem = (code) => (isF64Boxed ? `new __TsfgBox_f64(${code})` : code);
+          const idxVar = fresh('ai');
+          const elemRead = isF64Boxed ? `${arrVar}[${idxVar}].v` : `${arrVar}[${idxVar}]`;
+          preludeStmts.push(`const ${arrVar}: ${recvType} = ${arrCode};`);
+
+          if (method === 'push') {
+            for (const a of expr.arguments) {
+              const vCode = lowerExpr(a, sf, subst, preludeStmts, elemType);
+              preludeStmts.push(`${arrVar}[${arrVar}.length] = ${wrapElem(vCode)};`);
             }
-            if (method === 'forEach') {
-              const fnVar = fresh('cb');
-              const fnCode = lowerExpr(expr.arguments[0], sf, subst, preludeStmts);
-              preludeStmts.push(`const ${fnVar}: (x: ${elemType}) => void = ${fnCode};`);
-              preludeStmts.push(`while (${idxVar} < ${arrVar}.length) {\n${fnVar}(${elemRead});\n${idxVar} = ${idxVar} + 1;\n}`);
-              return 'undefined';
-            }
-            if (method === 'includes' || method === 'indexOf') {
-              const needleVar = fresh('needle');
-              const needleCode = lowerExpr(expr.arguments[0], sf, subst, preludeStmts, elemType);
-              preludeStmts.push(`const ${needleVar}: ${elemType} = ${needleCode};`);
-              if (method === 'includes') {
-                const resVar = fresh('ainc');
-                preludeStmts.push(`let ${resVar}: bool = false;`);
-                preludeStmts.push(`while (${idxVar} < ${arrVar}.length && !${resVar}) {\nif (${elemRead} === ${needleVar}) { ${resVar} = true; }\n${idxVar} = ${idxVar} + 1;\n}`);
-                return resVar;
-              }
-              const resVar = fresh('aidx');
-              preludeStmts.push(`let ${resVar}: i32 = -1;`);
-              preludeStmts.push(`while (${idxVar} < ${arrVar}.length && ${resVar} === -1) {\nif (${elemRead} === ${needleVar}) { ${resVar} = ${idxVar}; }\n${idxVar} = ${idxVar} + 1;\n}`);
-              return resVar;
-            }
+            needsHelper.u32ToF64 = true;
+            return `__tsfg_u32_to_f64(${arrVar}.length)`;
           }
+          if (method === 'pop') {
+            const resVar = fresh('popv');
+            const boxCls = scalarBoxClass(elemType);
+            if (boxCls) {
+              preludeStmts.push(`let ${resVar}: ${boxCls} | null = null;`);
+              preludeStmts.push(`if (${arrVar}.length > 0) { const __last: u32 = ${arrVar}.length - 1; ${resVar} = new ${boxCls}(${isF64Boxed ? `${arrVar}[__last].v` : `${arrVar}[__last]`}); ${arrVar}.length = __last; }`);
+              boxedOptExprs.set(resVar, { boxCls, scalarType: elemType });
+            } else {
+              preludeStmts.push(`let ${resVar}: ${elemType} | undefined = undefined;`);
+              preludeStmts.push(`if (${arrVar}.length > 0) { const __last: u32 = ${arrVar}.length - 1; ${resVar} = ${arrVar}[__last]; ${arrVar}.length = __last; }`);
+            }
+            return resVar;
+          }
+          if (method === 'map') {
+            const outArrType = expectedType?.startsWith('Array<') ? expectedType : inferExprType(expr, sf, subst);
+            const outF64Boxed = outArrType === 'Array<__TsfgBox_f64>';
+            const outElemType = outF64Boxed ? 'f64' : (outArrType.startsWith('Array<') ? outArrType.slice(6, -1) : elemType);
+            const outVar = fresh('amap');
+            const cbArg = expr.arguments[0];
+            preludeStmts.push(`const ${outVar}: ${outArrType} = [];`);
+            preludeStmts.push(`let ${idxVar}: u32 = 0;`);
+            if (cbArg && ts.isArrowFunction(cbArg) && !ts.isBlock(cbArg.body) && cbArg.parameters.length >= 1 && ts.isIdentifier(cbArg.parameters[0].name)) {
+              const pName = cbArg.parameters[0].name.text;
+              const bPre = [];
+              const mapped = lowerExpr(cbArg.body, sf, subst, bPre, outElemType);
+              const wrapped = outF64Boxed ? `new __TsfgBox_f64(${mapped})` : mapped;
+              preludeStmts.push(`while (${idxVar} < ${arrVar}.length) {\nconst ${pName}: ${elemType} = ${elemRead};\n${bPre.join('\n')}\n${outVar}[${outVar}.length] = ${wrapped};\n${idxVar} = ${idxVar} + 1;\n}`);
+            } else {
+              const fnVar = fresh('cb');
+              const fnCode = lowerExpr(cbArg, sf, subst, preludeStmts);
+              const callExpr = `${fnVar}(${elemRead})`;
+              const wrapped = outF64Boxed ? `new __TsfgBox_f64(${callExpr})` : callExpr;
+              preludeStmts.push(`const ${fnVar}: (x: ${elemType}) => ${outElemType} = ${fnCode};`);
+              preludeStmts.push(`while (${idxVar} < ${arrVar}.length) {\n${outVar}[${outVar}.length] = ${wrapped};\n${idxVar} = ${idxVar} + 1;\n}`);
+            }
+            return outVar;
+          }
+          if (method === 'filter') {
+            const outVar = fresh('aflt');
+            const cbArg = expr.arguments[0];
+            const copyElem = isF64Boxed ? `new __TsfgBox_f64(${arrVar}[${idxVar}].v)` : `${arrVar}[${idxVar}]`;
+            preludeStmts.push(`const ${outVar}: ${recvType} = [];`);
+            preludeStmts.push(`let ${idxVar}: u32 = 0;`);
+            if (cbArg && ts.isArrowFunction(cbArg) && !ts.isBlock(cbArg.body) && cbArg.parameters.length >= 1 && ts.isIdentifier(cbArg.parameters[0].name)) {
+              const pName = cbArg.parameters[0].name.text;
+              const bPre = [];
+              const condCode = lowerExpr(cbArg.body, sf, subst, bPre, 'bool');
+              preludeStmts.push(`while (${idxVar} < ${arrVar}.length) {\nconst ${pName}: ${elemType} = ${elemRead};\n${bPre.join('\n')}\nif (${condCode}) { ${outVar}[${outVar}.length] = ${copyElem}; }\n${idxVar} = ${idxVar} + 1;\n}`);
+            } else {
+              const fnVar = fresh('cb');
+              const fnCode = lowerExpr(cbArg, sf, subst, preludeStmts);
+              preludeStmts.push(`const ${fnVar}: (x: ${elemType}) => bool = ${fnCode};`);
+              preludeStmts.push(`while (${idxVar} < ${arrVar}.length) {\nif (${fnVar}(${elemRead})) { ${outVar}[${outVar}.length] = ${copyElem}; }\n${idxVar} = ${idxVar} + 1;\n}`);
+            }
+            return outVar;
+          }
+          if (method === 'reduce' && expr.arguments.length >= 2) {
+            const accType = expectedType ?? inferExprType(expr.arguments[1], sf, subst);
+            const accInit = lowerExpr(expr.arguments[1], sf, subst, preludeStmts, accType);
+            const accVar = fresh('ared');
+            const cbArg = expr.arguments[0];
+            preludeStmts.push(`let ${accVar}: ${accType} = ${accInit};`);
+            preludeStmts.push(`let ${idxVar}: u32 = 0;`);
+            if (cbArg && ts.isArrowFunction(cbArg) && !ts.isBlock(cbArg.body) && cbArg.parameters.length >= 2 && ts.isIdentifier(cbArg.parameters[0].name) && ts.isIdentifier(cbArg.parameters[1].name)) {
+              const pAcc = cbArg.parameters[0].name.text;
+              const pEl = cbArg.parameters[1].name.text;
+              const bPre = [];
+              const nextVal = lowerExpr(cbArg.body, sf, subst, bPre, accType);
+              preludeStmts.push(`while (${idxVar} < ${arrVar}.length) {\nconst ${pAcc}: ${accType} = ${accVar};\nconst ${pEl}: ${elemType} = ${elemRead};\n${bPre.join('\n')}\n${accVar} = ${nextVal};\n${idxVar} = ${idxVar} + 1;\n}`);
+            } else {
+              const fnVar = fresh('cb');
+              const fnCode = lowerExpr(cbArg, sf, subst, preludeStmts);
+              preludeStmts.push(`const ${fnVar}: (a: ${accType}, x: ${elemType}) => ${accType} = ${fnCode};`);
+              preludeStmts.push(`while (${idxVar} < ${arrVar}.length) {\n${accVar} = ${fnVar}(${accVar}, ${elemRead});\n${idxVar} = ${idxVar} + 1;\n}`);
+            }
+            return accVar;
+          }
+          if (method === 'find') {
+            const resVar = fresh('afnd');
+            const hitVar = fresh('afhit');
+            const cbArg = expr.arguments[0];
+            const boxCls = scalarBoxClass(elemType);
+            if (boxCls) {
+              preludeStmts.push(`let ${resVar}: ${boxCls} | null = null;`);
+              boxedOptExprs.set(resVar, { boxCls, scalarType: elemType });
+            } else {
+              preludeStmts.push(`let ${resVar}: ${elemType} | undefined = undefined;`);
+            }
+            preludeStmts.push(`let ${hitVar}: bool = false;`);
+            preludeStmts.push(`let ${idxVar}: u32 = 0;`);
+            const assignHit = (v) => (boxCls ? `${resVar} = new ${boxCls}(${v});` : `${resVar} = ${v};`);
+            if (cbArg && ts.isArrowFunction(cbArg) && !ts.isBlock(cbArg.body) && cbArg.parameters.length >= 1 && ts.isIdentifier(cbArg.parameters[0].name)) {
+              const pName = cbArg.parameters[0].name.text;
+              const bPre = [];
+              const condCode = lowerExpr(cbArg.body, sf, subst, bPre, 'bool');
+              preludeStmts.push(`while (${idxVar} < ${arrVar}.length && !${hitVar}) {\nconst ${pName}: ${elemType} = ${elemRead};\n${bPre.join('\n')}\nif (${condCode}) { ${assignHit(pName)} ${hitVar} = true; }\n${idxVar} = ${idxVar} + 1;\n}`);
+            } else {
+              const fnVar = fresh('cb');
+              const fnCode = lowerExpr(cbArg, sf, subst, preludeStmts);
+              preludeStmts.push(`const ${fnVar}: (x: ${elemType}) => bool = ${fnCode};`);
+              preludeStmts.push(`while (${idxVar} < ${arrVar}.length && !${hitVar}) {\nconst __cand: ${elemType} = ${elemRead};\nif (${fnVar}(__cand)) { ${assignHit('__cand')} ${hitVar} = true; }\n${idxVar} = ${idxVar} + 1;\n}`);
+            }
+            return resVar;
+          }
+          if (method === 'slice') {
+            const outVar = fresh('aslc');
+            const stCode = expr.arguments[0] ? lowerExpr(expr.arguments[0], sf, subst, preludeStmts, 'u32') : '0';
+            const enCode = expr.arguments[1] ? lowerExpr(expr.arguments[1], sf, subst, preludeStmts, 'u32') : `${arrVar}.length`;
+            const copyElem = isF64Boxed ? `new __TsfgBox_f64(${arrVar}[${idxVar}].v)` : `${arrVar}[${idxVar}]`;
+            preludeStmts.push(`const ${outVar}: ${recvType} = [];`);
+            preludeStmts.push(`let ${idxVar}: u32 = ${stCode};`);
+            preludeStmts.push(`const __end_${idxVar}: u32 = ${enCode};`);
+            preludeStmts.push(`while (${idxVar} < __end_${idxVar} && ${idxVar} < ${arrVar}.length) { ${outVar}[${outVar}.length] = ${copyElem}; ${idxVar} = ${idxVar} + 1; }`);
+            return outVar;
+          }
+          if (method === 'concat') {
+            const outVar = fresh('acat');
+            const copySelf = isF64Boxed ? `new __TsfgBox_f64(${arrVar}[${idxVar}].v)` : `${arrVar}[${idxVar}]`;
+            preludeStmts.push(`const ${outVar}: ${recvType} = [];`);
+            preludeStmts.push(`let ${idxVar}: u32 = 0;`);
+            preludeStmts.push(`while (${idxVar} < ${arrVar}.length) { ${outVar}[${outVar}.length] = ${copySelf}; ${idxVar} = ${idxVar} + 1; }`);
+            for (const a of expr.arguments) {
+              const oVar = fresh('catarg');
+              const oi = fresh('cati');
+              const oCode = lowerExpr(a, sf, subst, preludeStmts, recvType);
+              const copyOther = isF64Boxed ? `new __TsfgBox_f64(${oVar}[${oi}].v)` : `${oVar}[${oi}]`;
+              preludeStmts.push(`const ${oVar}: ${recvType} = ${oCode};`);
+              preludeStmts.push(`let ${oi}: u32 = 0;`);
+              preludeStmts.push(`while (${oi} < ${oVar}.length) { ${outVar}[${outVar}.length] = ${copyOther}; ${oi} = ${oi} + 1; }`);
+            }
+            return outVar;
+          }
+          if (method === 'reverse') {
+            const loVar = fresh('rlo');
+            const hiVar = fresh('rhi');
+            if (isF64Boxed) {
+              preludeStmts.push(`if (${arrVar}.length > 1) { let ${loVar}: u32 = 0; let ${hiVar}: u32 = ${arrVar}.length - 1; while (${loVar} < ${hiVar}) { const __tmp: f64 = ${arrVar}[${loVar}].v; ${arrVar}[${loVar}].v = ${arrVar}[${hiVar}].v; ${arrVar}[${hiVar}].v = __tmp; ${loVar} = ${loVar} + 1; ${hiVar} = ${hiVar} - 1; } }`);
+            } else {
+              preludeStmts.push(`if (${arrVar}.length > 1) { let ${loVar}: u32 = 0; let ${hiVar}: u32 = ${arrVar}.length - 1; while (${loVar} < ${hiVar}) { const __tmp: ${elemType} = ${arrVar}[${loVar}]; ${arrVar}[${loVar}] = ${arrVar}[${hiVar}]; ${arrVar}[${hiVar}] = __tmp; ${loVar} = ${loVar} + 1; ${hiVar} = ${hiVar} - 1; } }`);
+            }
+            return arrVar;
+          }
+
+          preludeStmts.push(`let ${idxVar}: u32 = 0;`);
+          if (method === 'every' || method === 'some') {
+            const cbArg = expr.arguments[0];
+            const resVar = fresh('ares');
+            const initBool = method === 'every' ? 'true' : 'false';
+            const stopCond = method === 'every' ? resVar : `!${resVar}`;
+            preludeStmts.push(`let ${resVar}: bool = ${initBool};`);
+            if (cbArg && ts.isArrowFunction(cbArg) && !ts.isBlock(cbArg.body) && cbArg.parameters.length === 1 && ts.isIdentifier(cbArg.parameters[0].name)) {
+              const pName = cbArg.parameters[0].name.text;
+              const bodyPre = [];
+              const condCode = lowerExpr(cbArg.body, sf, subst, bodyPre, 'bool');
+              const update = method === 'every' ? `if (!(${condCode})) { ${resVar} = false; }` : `if (${condCode}) { ${resVar} = true; }`;
+              preludeStmts.push(`while (${idxVar} < ${arrVar}.length && ${stopCond}) {\nconst ${pName}: ${elemType} = ${elemRead};\n${bodyPre.join('\n')}\n${update}\n${idxVar} = ${idxVar} + 1;\n}`);
+            } else {
+              const fnVar = fresh('cb');
+              const fnCode = lowerExpr(cbArg, sf, subst, preludeStmts);
+              const update = method === 'every' ? `if (!${fnVar}(${elemRead})) { ${resVar} = false; }` : `if (${fnVar}(${elemRead})) { ${resVar} = true; }`;
+              preludeStmts.push(`const ${fnVar}: (x: ${elemType}) => bool = ${fnCode};`);
+              preludeStmts.push(`while (${idxVar} < ${arrVar}.length && ${stopCond}) {\n${update}\n${idxVar} = ${idxVar} + 1;\n}`);
+            }
+            return resVar;
+          }
+          if (method === 'forEach') {
+            const fnVar = fresh('cb');
+            const fnCode = lowerExpr(expr.arguments[0], sf, subst, preludeStmts);
+            preludeStmts.push(`const ${fnVar}: (x: ${elemType}) => void = ${fnCode};`);
+            preludeStmts.push(`while (${idxVar} < ${arrVar}.length) {\n${fnVar}(${elemRead});\n${idxVar} = ${idxVar} + 1;\n}`);
+            return 'undefined';
+          }
+          if (method === 'includes' || method === 'indexOf') {
+            const needleVar = fresh('needle');
+            const needleCode = lowerExpr(expr.arguments[0], sf, subst, preludeStmts, elemType);
+            preludeStmts.push(`const ${needleVar}: ${elemType} = ${needleCode};`);
+            if (method === 'includes') {
+              const resVar = fresh('ainc');
+              preludeStmts.push(`let ${resVar}: bool = false;`);
+              preludeStmts.push(`while (${idxVar} < ${arrVar}.length && !${resVar}) {\nif (${elemRead} === ${needleVar}) { ${resVar} = true; }\n${idxVar} = ${idxVar} + 1;\n}`);
+              return resVar;
+            }
+            const resVar = fresh('aidx');
+            preludeStmts.push(`let ${resVar}: i32 = -1;`);
+            preludeStmts.push(`while (${idxVar} < ${arrVar}.length && ${resVar} === -1) {\nif (${elemRead} === ${needleVar}) { ${resVar} = ${idxVar}; }\n${idxVar} = ${idxVar} + 1;\n}`);
+            return resVar;
+          }
+        }
         }
       }
 
@@ -1107,6 +1467,23 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         }
       }
 
+      // Map.get() returns `Box | null` for scalar value types
+      if (ts.isPropertyAccessExpression(expr.expression) && expr.expression.name.text === 'get') {
+        const recvType = inferExprType(expr.expression.expression, sf, subst);
+        for (const m of mapShapes.values()) {
+          if (m.className === recvType) {
+            const boxCls = scalarBoxClass(m.vType);
+            if (boxCls) {
+              const callee = lowerExpr(expr.expression, sf, subst, preludeStmts);
+              const args = lowerCallArguments(expr, expr.arguments, sf, subst, subst, preludeStmts);
+              const callCode = `${callee}(${args.join(', ')})`;
+              boxedOptExprs.set(callCode, { boxCls, scalarType: m.vType });
+              return callCode;
+            }
+          }
+        }
+      }
+
       const callee = lowerExpr(expr.expression, sf, subst, preludeStmts);
       const args = lowerCallArguments(expr, expr.arguments, sf, subst, subst, preludeStmts);
       return `${callee}(${args.join(', ')})`;
@@ -1142,6 +1519,40 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         const l = lowerExpr(expr.left, sf, subst, preludeStmts);
         preludeStmts.push(`${l};`);
         return lowerExpr(expr.right, sf, subst, preludeStmts, expectedType);
+      }
+      // Nullish coalescing `a ?? b`
+      if (kind === ts.SyntaxKind.QuestionQuestionToken) {
+        const resT = expectedType ?? inferExprType(expr, sf, subst);
+        const lType = inferExprType(expr.left, sf, subst);
+        const lCode = lowerExpr(expr.left, sf, subst, preludeStmts, lType);
+        const boxedOpt = boxedOptExprs.get(lCode) ?? unboxNullableType(lType);
+        if (!boxedOpt && (lType === 'null' || lType === 'undefined')) {
+          return lowerExpr(expr.right, sf, subst, preludeStmts, resT);
+        }
+        const lVar = fresh('nc');
+        const rPre = [];
+        const rCode = lowerExpr(expr.right, sf, subst, rPre, resT);
+        const def = defaultInitializerForType(resT);
+        const outVar = fresh('ncv');
+        if (boxedOpt) {
+          if (rPre.length === 0) {
+            if (boxedOpt.scalarType === 'f64') { needsHelper.f64Box = true; return `__tsfg_unbox_f64(${lCode}, ${rCode})`; }
+            if (boxedOpt.scalarType === 'string') { needsHelper.strBox = true; return `__tsfg_unbox_string(${lCode}, ${rCode})`; }
+            if (boxedOpt.scalarType === 'bool') { needsHelper.boolBox = true; return `__tsfg_unbox_bool(${lCode}, ${rCode})`; }
+          }
+          preludeStmts.push(`const ${lVar}: ${boxedOpt.boxCls} | null = ${lCode};`);
+          preludeStmts.push(`let ${outVar}: ${def.type} = ${def.init};`);
+          preludeStmts.push(`if (${lVar} !== null) { ${outVar} = ${lVar}.v; } else {\n${rPre.join('\n')}\n${outVar} = ${rCode};\n}`);
+          return def.needsNonNull ? `(${outVar})!` : outVar;
+        }
+        const cond = nonNullishCondition(lVar, lType);
+        if (!cond) {
+          return lCode;
+        }
+        preludeStmts.push(`const ${lVar}: ${lType} = ${lCode};`);
+        preludeStmts.push(`let ${outVar}: ${def.type} = ${def.init};`);
+        preludeStmts.push(`if (${cond}) { ${outVar} = ${lVar}; } else {\n${rPre.join('\n')}\n${outVar} = ${rCode};\n}`);
+        return def.needsNonNull ? `(${outVar})!` : outVar;
       }
       // Exponentiation `a ** b`
       if (kind === ts.SyntaxKind.AsteriskAsteriskToken) {
@@ -1910,8 +2321,22 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
     // Emit synthesized object literal / interface nominal classes (into root file or first file)
     const synthChunks = [];
     if (p === (opts.rootFile ?? userPaths[0])) {
+      for (const m of mapShapes.values()) {
+        scalarBoxClass(m.vType);
+      }
+      for (const s of setShapes.values()) {
+        if (s.tType === 'f64') needsHelper.f64Box = true;
+        if (s.tType === 'string') needsHelper.strBox = true;
+        if (s.tType === 'bool') needsHelper.boolBox = true;
+      }
       if (needsHelper.f64Box) {
-        synthChunks.push('class __TsfgBox_f64 {\n  v: f64;\n  constructor(v: f64) { this.v = v; }\n}');
+        synthChunks.push('class __TsfgBox_f64 {\n  v: f64 = 0;\n  constructor(v: f64) { this.v = v; }\n}\nfunction __tsfg_unbox_f64(b: __TsfgBox_f64 | null, fallback: f64): f64 {\n  if (b !== null) { return b.v; }\n  return fallback;\n}');
+      }
+      if (needsHelper.strBox) {
+        synthChunks.push('class __TsfgBox_string {\n  v: string = "";\n  constructor(v: string) { this.v = v; }\n}\nfunction __tsfg_unbox_string(b: __TsfgBox_string | null, fallback: string): string {\n  if (b !== null) { return b.v; }\n  return fallback;\n}');
+      }
+      if (needsHelper.boolBox) {
+        synthChunks.push('class __TsfgBox_bool {\n  v: bool = false;\n  constructor(v: bool) { this.v = v; }\n}\nfunction __tsfg_unbox_bool(b: __TsfgBox_bool | null, fallback: bool): bool {\n  if (b !== null) { return b.v; }\n  return fallback;\n}');
       }
       for (const shape of objShapesList) {
         const fDecls = shape.fields.map((f) => {
@@ -1921,6 +2346,113 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         const cParams = shape.fields.map((f) => `${f.name}: ${f.type}`).join(', ');
         const cAssigns = shape.fields.map((f) => `    this.${f.name} = ${f.name};`).join('\n');
         synthChunks.push(`class ${shape.className} {\n${fDecls}\n  constructor(${cParams}) {\n${cAssigns}\n  }\n}`);
+      }
+      const boxSpec = (t) => {
+        if (t === 'f64') return { arrT: 'Array<__TsfgBox_f64>', boxed: true, boxCls: '__TsfgBox_f64' };
+        if (t === 'string') return { arrT: 'Array<__TsfgBox_string>', boxed: true, boxCls: '__TsfgBox_string' };
+        if (t === 'bool') return { arrT: 'Array<__TsfgBox_bool>', boxed: true, boxCls: '__TsfgBox_bool' };
+        return { arrT: canonicalArrayType(t), boxed: false, boxCls: null };
+      };
+      for (const m of mapShapes.values()) {
+        const entryCls = `__TsfgMapEntry_${sanitizeTypeId(m.kType)}_${sanitizeTypeId(m.vType)}`;
+        const vBoxCls = scalarBoxClass(m.vType);
+        const getRetT = vBoxCls ? `${vBoxCls} | null` : `${m.vType} | undefined`;
+        const getFound = (e) => (vBoxCls ? `new ${vBoxCls}(${e})` : e);
+        const getMiss = vBoxCls ? 'null' : 'undefined';
+        const kDef = defaultInitializerForType(m.kType);
+        const vDef = defaultInitializerForType(m.vType);
+        const kField = kDef.needsNonNull ? `  k: ${m.kType};` : `  k: ${kDef.type} = ${kDef.init};`;
+        const vField = vDef.needsNonNull ? `  v: ${m.vType};` : `  v: ${vDef.type} = ${vDef.init};`;
+        synthChunks.push([
+          `class ${entryCls} {`,
+          kField,
+          vField,
+          `  constructor(k: ${m.kType}, v: ${m.vType}) { this.k = k; this.v = v; }`,
+          `}`,
+          `class ${m.className} {`,
+          `  entries: Array<${entryCls}> = [];`,
+          `  public set(k: ${m.kType}, v: ${m.vType}): void {`,
+          `    let i: u32 = 0;`,
+          `    while (i < this.entries.length) {`,
+          `      if (this.entries[i].k === k) { this.entries[i].v = v; return; }`,
+          `      i = i + 1;`,
+          `    }`,
+          `    this.entries[this.entries.length] = new ${entryCls}(k, v);`,
+          `  }`,
+          `  public get(k: ${m.kType}): ${getRetT} {`,
+          `    let i: u32 = 0;`,
+          `    while (i < this.entries.length) {`,
+          `      if (this.entries[i].k === k) { return ${getFound('this.entries[i].v')}; }`,
+          `      i = i + 1;`,
+          `    }`,
+          `    return ${getMiss};`,
+          `  }`,
+          `  public has(k: ${m.kType}): bool {`,
+          `    let i: u32 = 0;`,
+          `    while (i < this.entries.length) {`,
+          `      if (this.entries[i].k === k) { return true; }`,
+          `      i = i + 1;`,
+          `    }`,
+          `    return false;`,
+          `  }`,
+          `  public delete(k: ${m.kType}): bool {`,
+          `    let i: u32 = 0;`,
+          `    while (i < this.entries.length) {`,
+          `      if (this.entries[i].k === k) {`,
+          `        const last: u32 = this.entries.length - 1;`,
+          `        this.entries[i].k = this.entries[last].k;`,
+          `        this.entries[i].v = this.entries[last].v;`,
+          `        this.entries.length = last;`,
+          `        return true;`,
+          `      }`,
+          `      i = i + 1;`,
+          `    }`,
+          `    return false;`,
+          `  }`,
+          `  public clear(): void { this.entries.length = 0; }`,
+          `}`,
+        ].join('\n'));
+      }
+      for (const s of setShapes.values()) {
+        const ts_ = boxSpec(s.tType);
+        const tRead = (i) => (ts_.boxed ? `this.items[${i}].v` : `this.items[${i}]`);
+        const tWrap = (x) => (ts_.boxed ? `new ${ts_.boxCls}(${x})` : x);
+        const tAssign = (i, j) => (ts_.boxed ? `this.items[${i}].v = this.items[${j}].v;` : `this.items[${i}] = this.items[${j}];`);
+        synthChunks.push([
+          `class ${s.className} {`,
+          `  items: ${ts_.arrT} = [];`,
+          `  public add(v: ${s.tType}): void {`,
+          `    let i: u32 = 0;`,
+          `    while (i < this.items.length) {`,
+          `      if (${tRead('i')} === v) { return; }`,
+          `      i = i + 1;`,
+          `    }`,
+          `    this.items[this.items.length] = ${tWrap('v')};`,
+          `  }`,
+          `  public has(v: ${s.tType}): bool {`,
+          `    let i: u32 = 0;`,
+          `    while (i < this.items.length) {`,
+          `      if (${tRead('i')} === v) { return true; }`,
+          `      i = i + 1;`,
+          `    }`,
+          `    return false;`,
+          `  }`,
+          `  public delete(v: ${s.tType}): bool {`,
+          `    let i: u32 = 0;`,
+          `    while (i < this.items.length) {`,
+          `      if (${tRead('i')} === v) {`,
+          `        const last: u32 = this.items.length - 1;`,
+          `        ${tAssign('i', 'last')}`,
+          `        this.items.length = last;`,
+          `        return true;`,
+          `      }`,
+          `      i = i + 1;`,
+          `    }`,
+          `    return false;`,
+          `  }`,
+          `  public clear(): void { this.items.length = 0; }`,
+          `}`,
+        ].join('\n'));
       }
       if (needsHelper.boolToStr) {
         synthChunks.push('function __tsfg_bool_to_str(b: bool): string {\n  if (b) { return "true"; }\n  return "false";\n}');
@@ -1986,6 +2518,22 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
           '    bitI = bitI / 2;',
           '  }',
           '  if (neg) { return -res; }',
+          '  return res;',
+          '}',
+        ].join('\n'));
+      }
+      if (needsHelper.u32ToF64) {
+        synthChunks.push([
+          'function __tsfg_u32_to_f64(x: u32): f64 {',
+          '  let rem: u32 = x;',
+          '  let res: f64 = 0;',
+          '  let bitU: u32 = 2147483648;',
+          '  let bitF: f64 = 2147483648;',
+          '  while (bitU >= 1) {',
+          '    if (rem >= bitU) { rem = rem - bitU; res = res + bitF; }',
+          '    bitU = bitU / 2;',
+          '    bitF = bitF / 2;',
+          '  }',
           '  return res;',
           '}',
         ].join('\n'));

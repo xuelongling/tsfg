@@ -112,6 +112,7 @@ const OP = Object.freeze({
   ge_u32: 102,
   f32_round: 103,
   int_wrap: 104,
+  rem_dyn: 105,
 });
 
 function sha256Raw(input) {
@@ -501,12 +502,12 @@ export function lowerCommonCoreToR05Bytecode(mlirText, opts = {}) {
             };
             if (['+', '-', '*', '/'].includes(oper)) regKind.set(d, 'i32');
             emit(i32Map[oper], { dst: d, a: l, b: r, start: anc.start, end: anc.end });
-          } else if (['+', '-', '*', '/', '<', '<=', '>', '>='].includes(oper)) {
+          } else if (['+', '-', '*', '/', '%', '<', '<=', '>', '>='].includes(oper)) {
             const dynMap = {
-              '+': OP.add_dyn, '-': OP.sub_dyn, '*': OP.mul_dyn, '/': OP.div_dyn,
+              '+': OP.add_dyn, '-': OP.sub_dyn, '*': OP.mul_dyn, '/': OP.div_dyn, '%': OP.rem_dyn,
               '<': OP.lt_dyn, '<=': OP.le_dyn, '>': OP.gt_dyn, '>=': OP.ge_dyn,
             };
-            if (isF32 && ['+', '-', '*', '/'].includes(oper)) {
+            if (isF32 && ['+', '-', '*', '/', '%'].includes(oper)) {
               regKind.set(d, 'f32');
               const tmp = nextReg++;
               emit(dynMap[oper], { dst: tmp, a: l, b: r, start: anc.start, end: anc.end });
@@ -696,7 +697,7 @@ export function lowerCommonCoreToR05Bytecode(mlirText, opts = {}) {
           emit(OP.array_new, { dst: allocReg(op.result), a: base, b: op.operands.length, start: anc.start, end: anc.end });
         } else if (n === 'tsfg_program.array_length' || n === 'tsfg_program.readspan_length') {
           const dst = allocReg(op.result);
-          regKind.set(dst, 'i32');
+          regKind.set(dst, 'u32');
           emit(OP.array_len, { dst, a: allocReg(op.operands[0]), start: anc.start, end: anc.end });
         } else if (n === 'tsfg_program.array_resize') {
           const fillReg = op.operands.length > 2 ? allocReg(op.operands[2]) : 0xffff;

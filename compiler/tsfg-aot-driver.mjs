@@ -82,6 +82,7 @@ extern uint16_t tsfg_eng_take_exc_tag(const void *);
 extern uint64_t tsfg_eng_take_exc_payload(void *);
 extern uint32_t tsfg_eng_str_len(void *, uint64_t);
 extern uint16_t tsfg_eng_str_get_u16(const void *, uint64_t, uint32_t);
+extern uint64_t tsfg_eng_str_from_u16(void *, const uint16_t *, uint32_t);
 extern void aot_cmn_bootstrap(void *);
 `;
 
@@ -230,31 +231,63 @@ ${cases.join(' else ')}
 `;
 }
 
-function generateDllHarnessC(lowered) {
+function cAbiTypeSpec(tsfgType) {
+  switch (tsfgType) {
+    case 'f64': return { cType: 'double', tag: 4, toPay: (v) => `tsfg_f64_to_bits(${v})`, fromPay: (p) => `tsfg_bits_to_f64(${p})` };
+    case 'f32': return { cType: 'float', tag: 13, toPay: (v) => `(uint64_t)tsfg_f32_to_bits(${v})`, fromPay: (p) => `tsfg_bits_to_f32((uint32_t)${p})` };
+    case 'i64': return { cType: 'int64_t', tag: 10, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(int64_t)${p}` };
+    case 'u64': return { cType: 'uint64_t', tag: 12, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
+    case 'u32': return { cType: 'uint32_t', tag: 11, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uint32_t)${p}` };
+    case 'bool': return { cType: 'uint8_t', tag: 2, toPay: (v) => `(uint64_t)(${v} ? 1 : 0)`, fromPay: (p) => `(uint8_t)(${p} ? 1 : 0)` };
+    case 'string': return { cType: 'uint64_t', tag: 9, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
+    case 'ref': return { cType: 'uint64_t', tag: 5, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
+    case 'void': return { cType: 'void', tag: 0, toPay: () => '0', fromPay: () => '' };
+    default: return { cType: 'int32_t', tag: 3, toPay: (v) => `(uint64_t)(uint32_t)${v}`, fromPay: (p) => `(int32_t)(uint32_t)${p}` };
+  }
+}
+
+function generateSharedLibHarnessC(lowered, exportAttr, callPrefix) {
   const decls = [];
   const wrappers = [];
   for (const [name, info] of Object.entries(lowered.exports)) {
     const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
-    const params = ['void *', 'uint16_t *', 'uint64_t *'];
+    const pTypes = info.paramTypes ?? Array.from({ length: info.paramCount }, () => 'i32');
+    const rSpec = cAbiTypeSpec(info.returnType ?? 'i32');
+
+    const externParams = ['void *', 'uint16_t *', 'uint64_t *'];
     const cParams = ['void *e'];
-    const callArgs = ['e', '&ot', '&op'];
+    const typedCallArgs = ['e', '&ot', '&op'];
+    const valCallArgs = ['e', 'out_tag', 'out_pay'];
     for (let i = 0; i < info.paramCount; i++) {
-      params.push('uint16_t', 'uint64_t');
-      cParams.push(`int32_t a${i}`);
-      callArgs.push('3', `(uint64_t)(uint32_t)a${i}`);
+      const pSpec = cAbiTypeSpec(pTypes[i] ?? 'i32');
+      externParams.push('uint16_t', 'uint64_t');
+      cParams.push(`${pSpec.cType} a${i}`);
+      typedCallArgs.push(String(pSpec.tag), pSpec.toPay(`a${i}`));
+      valCallArgs.push(`(argc > ${i}u ? arg_tags[${i}] : 0u)`, `(argc > ${i}u ? arg_pays[${i}] : 0ull)`);
     }
-    decls.push(`extern void ${info.sym}(${params.join(', ')});`);
-    wrappers.push(`__declspec(dllexport) int32_t tsfg_aot_call_${safeSym}(${cParams.join(', ')}) {
+    decls.push(`extern void ${info.sym}(${externParams.join(', ')});`);
+
+    const retLine = rSpec.cType === 'void' ? '' : `\n  return ${rSpec.fromPay('op')};`;
+    wrappers.push(`${exportAttr} ${rSpec.cType} ${callPrefix}${safeSym}(${cParams.join(', ')}) {
   uint16_t ot = 0;
   uint64_t op = 0;
-  ${info.sym}(${callArgs.join(', ')});
-  return (int32_t)(uint32_t)op;
+  ${info.sym}(${typedCallArgs.join(', ')});${retLine}
+}
+${exportAttr} void tsfg_val_${safeSym}(void *e, uint16_t *out_tag, uint64_t *out_pay, uint32_t argc, const uint16_t *arg_tags, const uint64_t *arg_pays) {
+  *out_tag = 0;
+  *out_pay = 0;
+  ${info.sym}(${valCallArgs.join(', ')});
 }`);
   }
   return `${C_ENGINE_EXTERNS}
+static uint64_t tsfg_f64_to_bits(double v) { uint64_t b = 0; memcpy(&b, &v, sizeof(b)); return b; }
+static double tsfg_bits_to_f64(uint64_t b) { double v = 0; memcpy(&v, &b, sizeof(v)); return v; }
+static uint32_t tsfg_f32_to_bits(float v) { uint32_t b = 0; memcpy(&b, &v, sizeof(b)); return b; }
+static float tsfg_bits_to_f32(uint32_t b) { float v = 0; memcpy(&v, &b, sizeof(v)); return v; }
+
 ${decls.join('\n')}
 
-__declspec(dllexport) void *tsfg_aot_create(void) {
+${exportAttr} void *tsfg_aot_create(void) {
   void *e = tsfg_eng_create();
   if (e) {
     tsfg_eng_reset(e, 100000, 64);
@@ -262,10 +295,36 @@ __declspec(dllexport) void *tsfg_aot_create(void) {
   }
   return e;
 }
-__declspec(dllexport) void tsfg_aot_destroy(void *e) { tsfg_eng_destroy(e); }
-__declspec(dllexport) uint32_t tsfg_aot_trap(const void *e) { return tsfg_eng_trap(e); }
+${exportAttr} void tsfg_aot_destroy(void *e) { tsfg_eng_destroy(e); }
+${exportAttr} uint32_t tsfg_aot_trap(const void *e) { return tsfg_eng_trap(e); }
+${exportAttr} uint32_t tsfg_aot_str_len(void *e, uint64_t h) { return tsfg_eng_str_len(e, h); }
+${exportAttr} uint16_t tsfg_aot_str_get_u16(const void *e, uint64_t h, uint32_t idx) { return tsfg_eng_str_get_u16(e, h, idx); }
+${exportAttr} uint64_t tsfg_aot_str_from_u16(void *e, const uint16_t *units, uint32_t len) { return tsfg_eng_str_from_u16(e, units, len); }
+${exportAttr} uint64_t tsfg_aot_str_from_utf8(void *e, const char *s, uint32_t len) {
+  uint16_t stack_buf[512];
+  uint16_t *buf = len <= 512 ? stack_buf : (uint16_t *)malloc((size_t)len * sizeof(uint16_t));
+  if (!buf) return 0;
+  for (uint32_t i = 0; i < len; i++) buf[i] = (uint16_t)(unsigned char)s[i];
+  uint64_t h = tsfg_eng_str_from_u16(e, buf, len);
+  if (buf != stack_buf) free(buf);
+  return h;
+}
+${exportAttr} uint32_t tsfg_aot_str_to_utf8(void *e, uint64_t h, char *out_buf, uint32_t cap) {
+  uint32_t len = tsfg_eng_str_len(e, h);
+  uint32_t n = (cap > 0 && len >= cap) ? (cap - 1) : len;
+  for (uint32_t i = 0; i < n; i++) {
+    uint16_t cu = tsfg_eng_str_get_u16(e, h, i);
+    out_buf[i] = cu < 128 ? (char)cu : '?';
+  }
+  if (cap > 0) out_buf[n] = '\\0';
+  return len;
+}
 ${wrappers.join('\n')}
 `;
+}
+
+function generateDllHarnessC(lowered) {
+  return generateSharedLibHarnessC(lowered, '__declspec(dllexport)', 'tsfg_aot_call_');
 }
 
 /**
@@ -412,40 +471,7 @@ export async function runTsOnWindowsAot(input, opts = {}) {
 }
 
 function generateLinuxSoHarnessC(lowered) {
-  const decls = [];
-  const wrappers = [];
-  for (const [name, info] of Object.entries(lowered.exports)) {
-    const params = ['void *', 'uint16_t *', 'uint64_t *'];
-    const cParams = ['void *e'];
-    const callArgs = ['e', '&ot', '&op'];
-    for (let i = 0; i < info.paramCount; i++) {
-      params.push('uint16_t', 'uint64_t');
-      cParams.push(`int32_t a${i}`);
-      callArgs.push('3', `(uint64_t)(uint32_t)a${i}`);
-    }
-    decls.push(`extern void ${info.sym}(${params.join(', ')});`);
-    const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
-    wrappers.push(`__attribute__((visibility("default"))) int32_t tsfg_export_${safeSym}(${cParams.join(', ')}) {
-  uint16_t ot = 0; uint64_t op = 0;
-  ${info.sym}(${callArgs.join(', ')});
-  return (int32_t)(uint32_t)op;
-}`);
-  }
-  return `${C_ENGINE_EXTERNS}
-${decls.join('\n')}
-
-__attribute__((visibility("default"))) void *tsfg_aot_create(void) {
-  void *e = tsfg_eng_create();
-  if (e) {
-    tsfg_eng_reset(e, 100000, 64);
-    aot_cmn_bootstrap(e);
-  }
-  return e;
-}
-__attribute__((visibility("default"))) void tsfg_aot_destroy(void *e) { tsfg_eng_destroy(e); }
-__attribute__((visibility("default"))) uint32_t tsfg_aot_trap(const void *e) { return tsfg_eng_trap(e); }
-${wrappers.join('\n')}
-`;
+  return generateSharedLibHarnessC(lowered, '__attribute__((visibility("default")))', 'tsfg_aot_call_');
 }
 
 /**

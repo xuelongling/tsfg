@@ -16,12 +16,13 @@ import { familyOf } from '../compiler/module-callable-common.mjs';
 import { checkSystemQueryFileSize, systemQueryRequestContext } from '../compiler/system-query-facts.mjs';
 import { canonical } from '../compiler/identity.mjs';
 import { compileTsSourceToR05Bytecode, runTsOnR05ZigVm } from '../compiler/r05-ts-driver.mjs';
-import { compileTsToWindowsAot, runTsOnWindowsAot } from '../compiler/tsfg-aot-driver.mjs';
+import { compileTsToLinuxAot, compileTsToWindowsAot, runTsOnWindowsAot } from '../compiler/tsfg-aot-driver.mjs';
 import { buildTsfgProject, loadLocalPackage } from './r12-project-and-pkg.mjs';
 import { inspectAbi, inspectTbcBytecode, inspectTmeta } from './debugger/r12-inspector-debugger.mjs';
 import { startLspStdioServer } from './lsp/r12-tsfg-lsp.mjs';
 import { startDapStdioServer } from './debugger/tsfg-dap.mjs';
 import { R09CompilerService } from './compiler-service/r09-compiler-service.mjs';
+import { TsLiveHotReloadSession } from './compiler-service/ts-live-hot-reload.mjs';
 import { contractSetId, WINDOWS_X64_TARGET } from '../compiler/r04-identity.mjs';
 
 /** @param {string} file @param {(size: bigint) => number} checkSize @param {'Query'|'HIR'|'Common'|'Generic package RPC'} kind */
@@ -68,11 +69,11 @@ try {
       "Usage: tsfgc <command> [options]\n" +
       "  build <project-dir> [--out <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release]\n" +
       "  run <file.ts> [--entry <fn>] [--args a,b] [--fuel N] [--profile-trace <path>] [--breakpoint-pc N]\n" +
-      "  aot <file.ts> [--entry <fn>] [--mode exe|dll] [--out <path>] [--profile debug|release] [--run] [--args a,b]\n" +
+      "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--run] [--args a,b]\n" +
       "  inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg>\n" +
       "  lsp              Start JSON-RPC 2.0 tsfg-lsp over stdio\n" +
       "  dap              Start Debug Adapter Protocol tsfg-dap over stdio\n" +
-      "  service          Start CompilerService hot-reload daemon\n" +
+      "  service [--watch <file.ts>] [--tier bytecode|native]  Start CompilerService / live hot-reload daemon\n" +
       "  version          Print toolchain version and contractSetId\n",
     );
     process.exit(0);
@@ -86,9 +87,30 @@ try {
     await new Promise(() => {});
   }
   if (subcmd === "service") {
-    const svc = new R09CompilerService();
-    process.stdout.write(JSON.stringify({ status: "ready", service: "tsfg-compiler-service", workRoot: svc.workRoot }) + "\n");
-    process.exit(0);
+    let watchFile = null;
+    let tier = "bytecode";
+    for (let i = 1; i < rawArgs.length; i++) {
+      if (rawArgs[i] === "--watch") watchFile = rawArgs[++i];
+      else if (rawArgs[i] === "--tier") tier = rawArgs[++i];
+    }
+    if (!watchFile) {
+      const svc = new R09CompilerService();
+      process.stdout.write(JSON.stringify({ status: "ready", service: "tsfg-compiler-service", workRoot: svc.workRoot }) + "\n");
+      process.exit(0);
+    }
+    const absWatch = path.resolve(watchFile);
+    const initialSource = await readFile(absWatch, "utf8");
+    const session = new TsLiveHotReloadSession({ filePath: absWatch });
+    const ready = await session.start(initialSource);
+    session.watchFile(absWatch, {
+      tier,
+      onUpdate: (u) => process.stdout.write(JSON.stringify({ event: "hot-reload", ...u }) + "\n"),
+      onError: (e) => process.stderr.write(JSON.stringify({ event: "hot-reload-error", message: String(e?.message ?? e) }) + "\n"),
+    });
+    process.stdout.write(JSON.stringify({ status: "watching", file: absWatch, tier, runtime: ready }) + "\n");
+    process.on("SIGINT", async () => { await session.stop(); process.exit(0); });
+    process.on("SIGTERM", async () => { await session.stop(); process.exit(0); });
+    await new Promise(() => {});
   }
   if (subcmd === "inspect") {
     const file = rawArgs[1];
@@ -148,21 +170,28 @@ try {
   if (subcmd === "aot") {
     const tsFile = rawArgs[1];
     if (!tsFile) throw new TypeError("tsfgc aot: .ts file path required");
-    const aotOpts = { isFile: true, entry: "main", mode: "exe", profile: "release", args: [], run: false };
+    /** @type {{ isFile: boolean, target: string, entry: string, entries?: string[], mode: string, outPath?: string, profile: string, args: string[], run: boolean }} */
+    const aotOpts = { isFile: true, target: WINDOWS_X64_TARGET.target, entry: "main", mode: "exe", profile: "release", args: [], run: false };
     for (let i = 2; i < rawArgs.length; i++) {
-      if (rawArgs[i] === "--entry") aotOpts.entry = rawArgs[++i];
+      if (rawArgs[i] === "--target") aotOpts.target = rawArgs[++i];
+      else if (rawArgs[i] === "--entry") aotOpts.entry = rawArgs[++i];
+      else if (rawArgs[i] === "--entries") aotOpts.entries = rawArgs[++i].split(",").filter(Boolean);
       else if (rawArgs[i] === "--mode") aotOpts.mode = rawArgs[++i];
       else if (rawArgs[i] === "--out") aotOpts.outPath = path.resolve(rawArgs[++i]);
       else if (rawArgs[i] === "--profile") aotOpts.profile = rawArgs[++i];
       else if (rawArgs[i] === "--args") aotOpts.args = rawArgs[++i].split(",").filter(Boolean);
       else if (rawArgs[i] === "--run") aotOpts.run = true;
     }
-    if (aotOpts.run) {
+    if (aotOpts.target === "linux-x86_64-gnu") {
+      const linuxMode = aotOpts.mode === "dll" ? "so" : aotOpts.mode;
+      const artifact = await compileTsToLinuxAot(path.resolve(tsFile), { ...aotOpts, mode: linuxMode });
+      process.stdout.write(JSON.stringify({ status: "ok", target: artifact.target, triple: artifact.triple, mode: artifact.mode, profile: artifact.profile, outPath: artifact.outPath, objPath: artifact.objPath }) + "\n");
+    } else if (aotOpts.run) {
       const { artifact, result } = await runTsOnWindowsAot(path.resolve(tsFile), aotOpts);
       process.stdout.write(JSON.stringify({ ...result, exePath: artifact.exePath, pdbPath: artifact.pdbPath }) + "\n");
     } else {
       const artifact = await compileTsToWindowsAot(path.resolve(tsFile), aotOpts);
-      process.stdout.write(JSON.stringify({ status: "ok", mode: artifact.mode, profile: artifact.profile, outPath: artifact.outPath, pdbPath: artifact.pdbPath }) + "\n");
+      process.stdout.write(JSON.stringify({ status: "ok", target: WINDOWS_X64_TARGET.target, mode: artifact.mode, profile: artifact.profile, outPath: artifact.outPath, pdbPath: artifact.pdbPath }) + "\n");
     }
     process.exit(0);
   }

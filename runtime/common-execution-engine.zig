@@ -941,11 +941,18 @@ pub const Engine = struct {
             self.setTrap(.borrow_conflict);
             return;
         }
-        if (idx >= rec.items.items.len) {
+        if (idx > rec.items.items.len) {
             self.setTrap(.bounds);
             return;
         }
-        rec.items.items[idx] = val;
+        if (idx == rec.items.items.len) {
+            rec.items.append(self.allocator, val) catch {
+                self.setTrap(.oom);
+                return;
+            };
+        } else {
+            rec.items.items[idx] = val;
+        }
     }
 
     pub fn arrayResize(self: *Engine, arr_id: u64, new_len: u32, fill: TaggedValue) void {

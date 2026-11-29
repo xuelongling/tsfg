@@ -542,8 +542,9 @@ export class CommonCoreVm {
             if (recv.tag === TAG.span) { this.setTrap(TRAP.span_readonly, op.anchor); return { kind: 'trap' }; }
             if (recv.tag !== TAG.array) { this.setTrap(TRAP.invalid_handle, op.anchor); return { kind: 'trap' }; }
             const arr = this.arrays[Number(recv.payload) - 1];
-            if (!arr || idx >= arr.items.length) { this.setTrap(TRAP.bounds, op.anchor); return { kind: 'trap' }; }
-            arr.items[idx] = val;
+            if (!arr || idx > arr.items.length) { this.setTrap(TRAP.bounds, op.anchor); return { kind: 'trap' }; }
+            if (idx === arr.items.length) arr.items.push(val);
+            else arr.items[idx] = val;
           } else if (n === 'tsfg_program.enter_handler' || n === 'tsfg_program.finally_enter') {
             // Structural handler markers
           } else if (n === 'tsfg_program.route') {

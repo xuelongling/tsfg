@@ -197,6 +197,7 @@ pub const Op = enum(u8) {
     ge_u32 = 102,
     f32_round = 103, // dst, a (strict IEEE binary32 rounding)
     int_wrap = 104, // dst, a, imm32 (8=i8, -8=u8, 16=i16, -16=u16, 32=i32, -32=u32)
+    rem_dyn = 105, // dst, a, b (f64/f32/u32/i64/i32 remainder)
 
     // --- Internal-only predecoded superinstructions (NEVER serialized on disk!) ---
     super_add_i32_imm = 200, // fused: const_i32 + add_i32 (dst = a + imm32)
@@ -415,8 +416,8 @@ const Cursor = struct {
 };
 
 fn isDiskOpcode(raw: u8) bool {
-    return raw <= 104 and switch (raw) {
-        0...7, 10...104 => true,
+    return raw <= 105 and switch (raw) {
+        0...7, 10...105 => true,
         else => false,
     };
 }

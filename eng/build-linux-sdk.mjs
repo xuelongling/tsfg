@@ -148,16 +148,24 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
   const runtimeExe = path.join(outRoot, 'tsfg-runtime');
   const frontendExe = path.join(outRoot, 'tsfg-frontend');
 
-  const isStale = (outFile, srcFile) => {
+  const isStale = (outFile, srcFiles) => {
     if (opts.forceRebuild || !existsSync(outFile)) return true;
+    const files = Array.isArray(srcFiles) ? srcFiles : [srcFiles];
     try {
-      return statSync(srcFile).mtimeMs > statSync(outFile).mtimeMs;
+      const outMtime = statSync(outFile).mtimeMs;
+      return files.some((f) => statSync(f).mtimeMs > outMtime);
     } catch {
       return true;
     }
   };
 
-  if (isStale(runtimeLib, path.join(REPO_ROOT, 'runtime', 'tsfg-runtime.zig'))) {
+  if (
+    isStale(runtimeLib, [
+      path.join(REPO_ROOT, 'runtime', 'tsfg-runtime.zig'),
+      path.join(REPO_ROOT, 'runtime', 'tsfg-platform.zig'),
+      path.join(REPO_ROOT, 'runtime', 'r05-vm.zig'),
+    ])
+  ) {
     const r = spawnSync(
       zigExe,
       ['build-lib', 'tsfg-runtime.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeLib}`],
@@ -166,16 +174,30 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
     if (r.status !== 0) throw new Error(`linux-sdk: build libtsfg_runtime.a failed:\n${r.stderr.toString('utf8')}`);
   }
 
-  if (isStale(vmExe, path.join(REPO_ROOT, 'runtime', 'r05-vm-cli.zig'))) {
+  if (
+    isStale(vmExe, [
+      path.join(REPO_ROOT, 'runtime', 'r05-vm-cli.zig'),
+      path.join(REPO_ROOT, 'runtime', 'r05-vm.zig'),
+      path.join(REPO_ROOT, 'runtime', 'r05-bytecode.zig'),
+      path.join(REPO_ROOT, 'runtime', 'tsfg-platform.zig'),
+    ])
+  ) {
     const r = spawnSync(
       zigExe,
-      ['build-exe', 'r05-vm-cli.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', `-femit-bin=${vmExe}`],
+      ['build-exe', 'r05-vm-cli.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${vmExe}`],
       { cwd: path.join(REPO_ROOT, 'runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() },
     );
     if (r.status !== 0) throw new Error(`linux-sdk: build tsfg-r05-vm failed:\n${r.stderr.toString('utf8')}`);
   }
 
-  if (isStale(runtimeExe, path.join(REPO_ROOT, 'runtime', 'tsfg-runtime-cli.zig'))) {
+  if (
+    isStale(runtimeExe, [
+      path.join(REPO_ROOT, 'runtime', 'tsfg-runtime-cli.zig'),
+      path.join(REPO_ROOT, 'runtime', 'tsfg-runtime.zig'),
+      path.join(REPO_ROOT, 'runtime', 'r05-vm.zig'),
+      path.join(REPO_ROOT, 'runtime', 'tsfg-platform.zig'),
+    ])
+  ) {
     const r = spawnSync(
       zigExe,
       ['build-exe', 'tsfg-runtime-cli.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${runtimeExe}`],
