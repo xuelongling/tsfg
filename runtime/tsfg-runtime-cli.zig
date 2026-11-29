@@ -6,6 +6,7 @@
 //!   - `--run <bc-file> <fn_idx> [--init-fns i0,i1] [--args ...] [--frames N] [--profile-trace]`
 const std = @import("std");
 const engine = @import("tsfg-runtime.zig");
+const platform = @import("tsfg-platform.zig");
 
 fn writeStdout(io: std.Io, bytes: []const u8) !void {
     const stdout_file = std.Io.File.stdout();
@@ -25,8 +26,8 @@ pub fn main(init: std.process.Init) !void {
         defer out.deinit(allocator);
         try out.print(
             allocator,
-            "{{\"runtime\":\"tsfg-runtime\",\"abiVersion\":{d},\"target\":\"windows-x86_64-msvc\",\"subsystems\":[\"r04-abi\",\"r05-vm\",\"r06-gen-gc\",\"r09-hot-reload\",\"r10-ecs-jobs\",\"r11-vulkan-gpu\",\"qpc-profiler\"]}}\n",
-            .{engine.ABI_VERSION},
+            "{{\"runtime\":\"tsfg-runtime\",\"abiVersion\":{d},\"target\":\"{s}\",\"subsystems\":[\"r04-abi\",\"r05-vm\",\"r06-gen-gc\",\"r09-hot-reload\",\"r10-ecs-jobs\",\"r11-vulkan-gpu\",\"qpc-profiler\"]}}\n",
+            .{ engine.ABI_VERSION, platform.TARGET_NAME },
         );
         try writeStdout(io, out.items);
         return;

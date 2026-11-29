@@ -18,6 +18,13 @@ export const WINDOWS_X64_TARGET = Object.freeze({
   triple: 'x86_64-pc-windows-msvc',
 });
 
+export const LINUX_X64_TARGET = Object.freeze({
+  llvmDataLayout: 'e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128',
+  pointerBits: 64,
+  target: 'linux-x86_64-gnu',
+  triple: 'x86_64-unknown-linux-gnu',
+});
+
 export const HANDLE_LAYOUT = Object.freeze({
   align: 4,
   fields: [

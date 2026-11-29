@@ -114,7 +114,7 @@ test("Build Input declaration includes both debug target control and smoke input
       { path: "tooling/tsfgc.mjs", projectId: "tsfg" },
       { path: "version.json", projectId: "tsfg" },
     ],
-    schemaVersion: "2",
+    schemaVersion: "3",
   };
   // Historical required controls remain present as the production closure grows.
   assert.equal(declaration.schemaVersion, requiredDeclaration.schemaVersion);

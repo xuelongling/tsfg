@@ -129,7 +129,7 @@ export class CommonCoreVm {
       if (cls.name === typeName) { typeId = tid; break; }
     }
     if (!typeId) throw new Error(`Unknown class/value type: ${typeName}`);
-    const obj = this.allocObject(typeId);
+    const obj = /** @type {any} */ (this.allocObject(typeId));
     const fMap = this.mod.classFieldMap.get(typeId);
     for (const [fid, fidx] of fMap.entries()) {
       const fMeta = this.mod.fieldsById.get(fid);
@@ -426,7 +426,12 @@ export class CommonCoreVm {
           } else if (n === 'tsfg_program.receiver_get') {
             const frame = frames.get(Number(getReg(op.operands[0]).payload));
             if (!frame || frame.objId === 0n) { this.setTrap(TRAP.tdz_uninitialized, op.anchor); return { kind: 'trap' }; }
-            setReg({ tag: TAG.ref, payload: frame.objId });
+            const objVal = { tag: TAG.ref, payload: frame.objId };
+            if (op.successors && op.successors.length > 0) {
+              jumpTo(op.successors[0], [objVal]);
+              break;
+            }
+            setReg(objVal);
           } else if (n === 'tsfg_program.construct_value' || n === 'tsfg_program.allocate_reference') {
             const obj = this.allocObject(p.type);
             for (let fi = 0; fi < op.operands.length && fi < obj.fields.length; fi++) {

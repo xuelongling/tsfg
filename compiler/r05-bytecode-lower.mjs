@@ -611,9 +611,14 @@ export function lowerCommonCoreToR05Bytecode(mlirText, opts = {}) {
           fixups.push({ opIdx: brIdx, targetLabel: op.successors[0] });
         } else if (n === 'tsfg_program.receiver_get') {
           const frameReg = allocReg(op.operands[0]);
-          const dst = allocReg(op.result);
+          const dst = op.result ? allocReg(op.result) : nextReg++;
           emit(OP.field_get, { dst, a: frameReg, b: 1, imm32: (nextCacheSlot++) % 64, start: anc.start, end: anc.end });
           emit(OP.assert_non_null, { dst, a: dst, start: anc.start, end: anc.end });
+          if (op.successors && op.successors.length > 0) {
+            emitPhiMoves(op.successors[0], [dst], anc);
+            const brIdx = emit(OP.br, { imm32: 0, start: anc.start, end: anc.end });
+            fixups.push({ opIdx: brIdx, targetLabel: op.successors[0] });
+          }
         } else if (n === 'tsfg_program.construct_value' || n === 'tsfg_program.allocate_reference') {
           const dst = allocReg(op.result);
           const fieldCount = Math.max(1, mod.classFieldMap.get(p.type)?.size ?? op.operands.length);
@@ -907,6 +912,7 @@ export function lowerCommonCoreToR05Bytecode(mlirText, opts = {}) {
 
   const payload = Buffer.concat(payloadChunks);
   const digest = sha256Raw(payload);
+  /** @type {Uint8Array[]} */
   const headerChunks = [Buffer.from('TSFGR05B', 'ascii')];
   writeU32(headerChunks, wireVer);
   writeU32(headerChunks, 48 + payload.length);

@@ -116,6 +116,7 @@ function parseOpLine(line) {
  */
 export function parseCommonCoreMlir(mlirText) {
   const lines = mlirText.split(/\r?\n/);
+  /** @type {Array<any>} */
   const functions = [];
   let moduleTail = '';
 

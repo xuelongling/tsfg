@@ -1,24 +1,16 @@
 // SPDX-License-Identifier: MIT
-//! Real Windows x64 High-Resolution Runtime Profiler & Chrome Trace Event Collector.
-//! Uses Win32 `QueryPerformanceCounter` / `QueryPerformanceFrequency` to capture real
-//! microsecond timestamps and durations across GC, VM, AOT, Hot-Reload, ECS/Jobs, and Vulkan GPU.
+//! Cross-Platform High-Resolution Runtime Profiler & Chrome Trace Event Collector.
+//! Uses Win32 `QueryPerformanceCounter` on Windows and `clock_gettime(CLOCK_MONOTONIC)` on Linux
+//! to capture real microsecond timestamps and durations across GC, VM, AOT, Hot-Reload, ECS/Jobs, and Vulkan GPU.
 const std = @import("std");
-
-extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) c_int;
-extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) c_int;
-extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
-extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+const platform = @import("tsfg-platform.zig");
 
 pub fn nowTicks() i64 {
-    var v: i64 = 0;
-    _ = QueryPerformanceCounter(&v);
-    return v;
+    return platform.monotonicTicks();
 }
 
 pub fn ticksPerSecond() i64 {
-    var f: i64 = 1;
-    _ = QueryPerformanceFrequency(&f);
-    return if (f > 0) f else 1;
+    return platform.ticksPerSecond();
 }
 
 pub fn ticksToUs(delta_ticks: i64) u64 {
@@ -99,8 +91,8 @@ pub const TraceRecorder = struct {
             .name = name,
             .ts_us = ticksToUs(start_ticks - self.origin_ticks),
             .dur_us = ticksToUs(end_ticks - start_ticks),
-            .pid = GetCurrentProcessId(),
-            .tid = GetCurrentThreadId(),
+            .pid = platform.currentProcessId(),
+            .tid = platform.currentThreadId(),
             .detail_i64 = detail_i64,
         };
         self.events.append(self.allocator, ev) catch {};

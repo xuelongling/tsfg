@@ -128,7 +128,7 @@ test('M38: Live tsfg-core-ir compilation of i32 wrapping compound Query -> DLL -
   const { llPath, dllPath } = await compileLlvmToDll('live-i32-compound', compiled.cpuLLVM, symbols);
   const receiptPath = path.join(workDir, 'receipt.json');
   await writeFile(receiptPath, JSON.stringify({
-    payloadHash: compiled.tmeta.payloadHash ?? compiled.tmeta.envelope.payloadHash,
+    payloadHash: compiled.tmeta.envelope.payloadHash,
     inputIdentity: compiled.tmeta.payload.inputIdentity,
     packageId: compiled.tmeta.payload.packageId,
     llvmHash: sha256(Buffer.from(compiled.cpuLLVM, 'utf8')),
@@ -180,7 +180,7 @@ test('M38: Live tsfg-core-ir multi-system conflict rejection & concurrent non-co
   const { llPath, dllPath } = await compileLlvmToDll('live-multi-systems', compiled.cpuLLVM, symbols);
   const receiptPath = path.join(workDir, 'receipt.json');
   await writeFile(receiptPath, JSON.stringify({
-    payloadHash: compiled.tmeta.payloadHash ?? compiled.tmeta.envelope.payloadHash,
+    payloadHash: compiled.tmeta.envelope.payloadHash,
     inputIdentity: compiled.tmeta.payload.inputIdentity,
     packageId: compiled.tmeta.payload.packageId,
     llvmHash: sha256(Buffer.from(compiled.cpuLLVM, 'utf8')),

@@ -270,11 +270,15 @@ export function materializeFrontendResponse(prepared, response, frontendSource) 
   }
   if (!Array.isArray(output.functions) || !Array.isArray(output.symbols) || !output.symbols.every(responseRecord)
       || !moduleInput && output.functions.length === 0
-      || output.functions.some(fn => !responseRecord(fn) || !Array.isArray(fn.parameters) || !Array.isArray(fn.parameterInitializers)
-        || fn.parameterInitializers.length !== fn.parameters.length
-        || fn.parameters.some(parameter => !responseRecord(parameter) || !responseRecord(parameter.presence))
-        || !fn.parameterInitializers.every(value => value === null || isResponseExpression(value))
-        || !isResponseBody(fn.body))) {
+      || output.functions.some(fn => {
+        if (!responseRecord(fn) || !Array.isArray(fn.parameters)) return true;
+        const paramInits = fn.parameterInitializers ?? (fn.parameters.length === 0 ? [] : null);
+        return !Array.isArray(paramInits)
+          || paramInits.length !== fn.parameters.length
+          || fn.parameters.some(parameter => !responseRecord(parameter) || !responseRecord(parameter.presence))
+          || !paramInits.every(value => value === null || isResponseExpression(value))
+          || !isResponseBody(fn.body);
+      })) {
     return incomplete;
   }
   if (moduleInput) {
@@ -308,7 +312,7 @@ export function materializeFrontendResponse(prepared, response, frontendSource) 
     ...fn,
     symbol: { snapshotId, id: fn.symbol },
     parameters: fn.parameters.map(parameter => ({ ...parameter, ref: { snapshotId, id: parameter.id } })),
-    parameterInitializers: fn.parameterInitializers.map(value => value ? expression(value) : null),
+    parameterInitializers: (fn.parameterInitializers ?? []).map(value => value ? expression(value) : null),
     body: fn.body.map(statement),
   }));
   const nodes = [];

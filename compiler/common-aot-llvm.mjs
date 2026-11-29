@@ -5,9 +5,7 @@
 // (`tsfg_common_engine.lib`, backed by `ManagedHeap` moving GC).
 import { parseCommonCoreMlir } from './common-mlir-parser.mjs';
 
-const LLVM_HEADER = `target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
-target triple = "x86_64-pc-windows-msvc"
-
+const LLVM_DECLS = `
 declare i32 @tsfg_eng_fuel(ptr)
 declare i32 @tsfg_eng_enter(ptr)
 declare void @tsfg_eng_exit(ptr)
@@ -62,10 +60,18 @@ const sanitizeSym = (s) => 'aot_cmn_' + s.replace(/[^a-zA-Z0-9_]/g, '_');
 const regSlot = (r) => r.slice(1).replace(/[^a-zA-Z0-9_]/g, '_');
 
 /**
- * Compile a canonicalized or optimized Common20 Core MLIR module into Windows x86-64 LLVM IR.
- * Returns `{ llvmIr, mod, initSym, exports }`.
+ * Compile a canonicalized or optimized Common20 Core MLIR module into native x86-64 LLVM IR
+ * (Windows x86_64 MSVC by default, or Linux x86_64 GNU when `opts.target === 'linux-x86_64-gnu'`).
+ * Returns `{ llvmIr, mod, initSym, exports, target }`.
+ * @param {string | any} mlirText
+ * @param {{ target?: 'windows-x86_64-msvc' | 'linux-x86_64-gnu' }} [opts]
  */
-export function lowerCommonCoreToLlvm(mlirText) {
+export function lowerCommonCoreToLlvm(mlirText, opts = {}) {
+  const target = opts.target ?? 'windows-x86_64-msvc';
+  const isLinux = target === 'linux-x86_64-gnu';
+  const targetHeader = isLinux
+    ? 'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\ntarget triple = "x86_64-unknown-linux-gnu"\n'
+    : 'target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\ntarget triple = "x86_64-pc-windows-msvc"\n';
   const mod = typeof mlirText === 'string' ? parseCommonCoreMlir(mlirText) : mlirText;
   const fnLines = [];
   const strGlobals = [];
@@ -768,7 +774,12 @@ export function lowerCommonCoreToLlvm(mlirText) {
           lines.push('  call void @tsfg_eng_set_trap(ptr %e, i32 10)');
           lines.push('  br label %fn_abort');
           lines.push(`${okL}:`);
-          storeReg(op.result, '5', obj);
+          if (op.successors && op.successors.length > 0) {
+            emitBranchWithArgs(op.successors[0], [{ tag: '5', pay: obj }]);
+            terminated = true;
+          } else {
+            storeReg(op.result, '5', obj);
+          }
         } else if (n === 'tsfg_program.construct_value' || n === 'tsfg_program.allocate_reference') {
           const numId = mod.classNumId.get(p.type);
           const obj = t();
@@ -1083,9 +1094,10 @@ export function lowerCommonCoreToLlvm(mlirText) {
 
   const globalsBlock = strGlobals.length > 0 ? strGlobals.join('\n') + '\n\n' : '';
   return {
-    llvmIr: LLVM_HEADER + '\n' + globalsBlock + fnLines.join('\n\n') + '\n',
+    llvmIr: targetHeader + LLVM_DECLS + '\n' + globalsBlock + fnLines.join('\n\n') + '\n',
     mod,
     initSym: 'aot_cmn_bootstrap',
     exports,
+    target,
   };
 }

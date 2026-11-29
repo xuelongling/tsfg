@@ -21,13 +21,10 @@ const bc = @import("r05-bytecode.zig");
 const vm = @import("r05-vm.zig");
 const gc_mod = @import("r06-gen-gc.zig");
 const rt_mod = @import("r06-runtime.zig");
+const platform = @import("tsfg-platform.zig");
 
-const HMODULE = *anyopaque;
-const FARPROC = *const anyopaque;
-
-extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?HMODULE;
-extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?FARPROC;
-extern "kernel32" fn FreeLibrary(hLibModule: HMODULE) callconv(.winapi) c_int;
+const HMODULE = platform.DynLibHandle;
+const FARPROC = platform.SymbolPtr;
 
 pub const HotReloadError = error{
     FunctionNotFound,
@@ -97,7 +94,7 @@ pub const NativePatchHandle = struct {
             gc.unregisterAotStackMap(self.code_id);
         }
         if (self.handle) |h| {
-            _ = FreeLibrary(h);
+            platform.closeLibrary(h);
             self.handle = null;
         }
         self.unloaded = true;
@@ -698,20 +695,18 @@ pub const HotReloadRuntime = struct {
             return error.DllDigestMismatch;
         }
 
-        // 3. Load DLL via Win32 LoadLibraryW
-        const wpath = std.unicode.utf8ToUtf16LeAllocZ(self.allocator, dll_path) catch return error.OutOfMemory;
-        defer self.allocator.free(wpath);
-        const hmod = LoadLibraryW(wpath) orelse {
+        // 3. Load dynamic library (Win32 LoadLibraryW on Windows / POSIX dlopen on Linux)
+        const hmod = platform.openLibrary(self.allocator, dll_path) orelse {
             self.recordReject();
             return error.LibraryLoadFailed;
         };
         var keep_loaded = false;
         defer if (!keep_loaded) {
-            _ = FreeLibrary(hmod);
+            platform.closeLibrary(hmod);
         };
 
         // 4. Verify exported `tsfg_patch_abi_hash` symbol matches `.tpatch` abiHash
-        const abi_raw = GetProcAddress(hmod, "tsfg_patch_abi_hash") orelse {
+        const abi_raw = platform.lookupSymbol(hmod, "tsfg_patch_abi_hash") orelse {
             self.recordReject();
             return error.AbiHandshakeMismatch;
         };
@@ -722,7 +717,7 @@ pub const HotReloadRuntime = struct {
         }
 
         // 5. Resolve target function symbol
-        const fn_raw = GetProcAddress(hmod, symbol_name.ptr) orelse {
+        const fn_raw = platform.lookupSymbol(hmod, symbol_name.ptr) orelse {
             self.recordReject();
             return error.SymbolNotFound;
         };

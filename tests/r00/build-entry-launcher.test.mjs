@@ -243,7 +243,7 @@ test("Windows verify-workspace enters the JS offline supervisor before workspace
   const preloadPath = path.join(sandbox, "control-digest.cjs");
   const reportPath = path.join(sandbox, "report.json");
   const platform = "windows-x86_64-msvc";
-  const buildSource = await readFile(buildEntry, "utf8");
+  const buildSource = await readFile(path.join(repositoryRoot, "eng", "build-errors.mjs"), "utf8");
   const controlDigest = buildSource.match(
     /WINDOWS_SANDBOX_EXECUTABLE_DIGEST\s*=\s*\n\s*"sha256:([0-9a-f]{64})"/,
   )?.[1];

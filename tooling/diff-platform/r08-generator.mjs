@@ -37,6 +37,7 @@ export function generateSeededProgram(seed, opts = {}) {
   const rng = makeRng(seed);
   const length = opts.length ?? (4 + (rng() % 8));
   const fnName = `diff_fn_s${seed}_${kind}`;
+  /** @type {Array<any>} */
   const ops = [{ op: 'tsfg.fuel', attrs: { event: 'entry' }, operands: [] }];
 
   if (kind === 'i32') {

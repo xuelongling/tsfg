@@ -136,6 +136,11 @@ export const OFFICIAL_TS_POSITIVE_CASES = [
   'conformance/parser/ecmascript5/ConstructorDeclarations/parserConstructorDeclaration5.ts',
   'conformance/parser/ecmascript5/Protected/Protected3.ts',
   'conformance/classes/constructorDeclarations/constructorParameters/declarationEmitReadonly.ts',
+  'conformance/enums/enumConstantMemberWithTemplateLiteralsEmitDeclaration.ts',
+  'conformance/es6/shorthandPropertyAssignment/objectLiteralShorthandPropertiesFunctionArgument.ts',
+  'conformance/es6/templates/templateStringInPropertyAssignmentES6.ts',
+  'conformance/es6/variableDeclarations/VariableDeclaration8_es6.ts',
+  'conformance/classes/constructorDeclarations/classConstructorAccessibility4.ts',
   'compiler/sourceMap-Comments2.ts',
   'compiler/declarationEmitDefaultExport1.ts',
   'compiler/noEmitHelpers.ts',
@@ -145,6 +150,15 @@ export const OFFICIAL_TS_POSITIVE_CASES = [
   'compiler/strictBooleanMemberAssignability.ts',
   'compiler/stripInternal1.ts',
   'compiler/parameterPropertyInConstructor4.ts',
+  'compiler/breakInIterationOrSwitchStatement3.ts',
+  'compiler/continueStatementInternalComments.ts',
+  'compiler/commentsMultiModuleSingleFile.ts',
+  'compiler/enumWithQuotedElementName1.ts',
+  'compiler/contextualTyping19.ts',
+  'compiler/classImplementsMethodWIthTupleArgs.ts',
+  'compiler/classOrder1.ts',
+  'compiler/constDeclarations.ts',
+  'compiler/functionWithDefaultParameterWithNoStatements7.ts',
 ];
 
 /**

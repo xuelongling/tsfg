@@ -410,3 +410,207 @@ export async function runTsOnWindowsAot(input, opts = {}) {
   const result = JSON.parse(run.stdout.toString('utf8').trim());
   return { artifact, result };
 }
+
+function generateLinuxSoHarnessC(lowered) {
+  const decls = [];
+  const wrappers = [];
+  for (const [name, info] of Object.entries(lowered.exports)) {
+    const params = ['void *', 'uint16_t *', 'uint64_t *'];
+    const cParams = ['void *e'];
+    const callArgs = ['e', '&ot', '&op'];
+    for (let i = 0; i < info.paramCount; i++) {
+      params.push('uint16_t', 'uint64_t');
+      cParams.push(`int32_t a${i}`);
+      callArgs.push('3', `(uint64_t)(uint32_t)a${i}`);
+    }
+    decls.push(`extern void ${info.sym}(${params.join(', ')});`);
+    const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
+    wrappers.push(`__attribute__((visibility("default"))) int32_t tsfg_export_${safeSym}(${cParams.join(', ')}) {
+  uint16_t ot = 0; uint64_t op = 0;
+  ${info.sym}(${callArgs.join(', ')});
+  return (int32_t)(uint32_t)op;
+}`);
+  }
+  return `${C_ENGINE_EXTERNS}
+${decls.join('\n')}
+
+__attribute__((visibility("default"))) void *tsfg_aot_create(void) {
+  void *e = tsfg_eng_create();
+  if (e) {
+    tsfg_eng_reset(e, 100000, 64);
+    aot_cmn_bootstrap(e);
+  }
+  return e;
+}
+__attribute__((visibility("default"))) void tsfg_aot_destroy(void *e) { tsfg_eng_destroy(e); }
+__attribute__((visibility("default"))) uint32_t tsfg_aot_trap(const void *e) { return tsfg_eng_trap(e); }
+${wrappers.join('\n')}
+`;
+}
+
+/**
+ * Ensure Linux x86_64 GNU `libtsfg_common_engine.a` exists and is up to date.
+ */
+export async function ensureLinuxCommonEngineLib(overridePath = undefined, opts = {}) {
+  const defaultOut = path.join(resolveTempDir('linux-x64'), 'libtsfg_common_engine.a');
+  const targetLib = overridePath ? path.resolve(overridePath) : defaultOut;
+  const srcPath = path.join(REPO_ROOT, 'runtime', 'common-execution-engine.zig');
+  let needsBuild = Boolean(opts.forceRebuild) || !existsSync(targetLib);
+  if (!needsBuild && existsSync(srcPath)) {
+    try {
+      if (statSync(srcPath).mtimeMs > statSync(targetLib).mtimeMs) needsBuild = true;
+    } catch {
+      needsBuild = true;
+    }
+  }
+  if (!needsBuild) return targetLib;
+
+  const zigExe = resolveZigExe(opts.zig);
+  await mkdir(path.dirname(targetLib), { recursive: true });
+  const res = spawnSync(
+    zigExe,
+    [
+      'build-lib',
+      'common-execution-engine.zig',
+      '-target', 'x86_64-linux-gnu',
+      '-mcpu', 'x86_64_v2',
+      '-O', 'ReleaseSafe',
+      '-fPIC',
+      '-fno-lto',
+      `-femit-bin=${targetLib}`,
+    ],
+    {
+      cwd: path.join(REPO_ROOT, 'runtime'),
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+      env: resolveZigCacheEnv(),
+    },
+  );
+  if (res.status !== 0) {
+    throw new Error(`tsfg-aot-linux: failed to build libtsfg_common_engine.a:\n${res.stderr.toString('utf8')}`);
+  }
+  return targetLib;
+}
+
+/**
+ * Cross-compile TypeScript source directly into a native Linux x86_64 GNU ELF64 executable
+ * or shared library (`.so`) using LLVM IR + Zig's cross-target C/ELF linker (`zig cc -target x86_64-linux-gnu`).
+ */
+export async function compileTsToLinuxAot(input, opts = {}) {
+  const isFile = Boolean(opts.isFile);
+  const filePath = isFile ? input : (opts.filePath ?? '/src/main.ts');
+  const sourceText = isFile ? await readFile(input, 'utf8') : input;
+  const entry = opts.entry ?? 'main';
+  const entries = opts.entries ?? [entry];
+  const mode = opts.mode ?? 'exe'; // 'exe' | 'so'
+  const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
+
+  const compiled = compileTsSourceToR05Bytecode(sourceText, {
+    ...opts,
+    filePath,
+    resolveImports: isFile ? (opts.resolveImports ?? true) : false,
+    entries,
+    optimize: opts.optimize ?? (profile === 'release'),
+  });
+
+  const lowered = lowerCommonCoreToLlvm(compiled.canonicalMlir, { target: 'linux-x86_64-gnu' });
+  const libPath = await ensureLinuxCommonEngineLib(opts.engineLib, opts);
+
+  const hashTag = createHash('sha256')
+    .update(`linux:${mode}:${profile}:${entries.join(',')}:${lowered.llvmIr}`)
+    .digest('hex')
+    .slice(0, 12);
+  const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot-linux'), `${opts.tag ?? 'app'}_${hashTag}`);
+  await mkdir(workDir, { recursive: true });
+
+  const baseName = opts.tag ?? path.basename(filePath, path.extname(filePath)).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const llPath = path.join(workDir, `${baseName}.ll`);
+  const irObjPath = path.join(workDir, `${baseName}_ir.o`);
+  const drvCPath = path.join(workDir, `${baseName}_entry.c`);
+  const outPath = opts.outPath ?? path.join(workDir, mode === 'so' ? `lib${baseName}.so` : baseName);
+  await mkdir(path.dirname(outPath), { recursive: true });
+
+  await writeFile(llPath, lowered.llvmIr, 'utf8');
+  const harnessC = mode === 'so'
+    ? generateLinuxSoHarnessC(lowered)
+    : generateExeHarnessC(lowered, entry);
+  await writeFile(drvCPath, harnessC, 'utf8');
+
+  const zigExe = resolveZigExe(opts.zig);
+  const clangCl = resolveClangClExe(opts.clangCl);
+  const clangExe = path.join(path.dirname(clangCl), process.platform === 'win32' ? 'clang.exe' : 'clang');
+  const optFlag = profile === 'debug' ? '-O0' : '-O2';
+
+  // 1. Compile Linux ELF64 LLVM IR -> ELF64 `.o` using locked Clang
+  const irCompile = spawnSync(
+    existsSync(clangExe) ? clangExe : zigExe,
+    existsSync(clangExe)
+      ? [
+          '--target=x86_64-unknown-linux-gnu',
+          '-march=x86-64-v2',
+          '-mtune=generic',
+          '-mno-avx',
+          '-fno-lto',
+          '-fno-fast-math',
+          ...(mode === 'so' ? ['-fPIC'] : []),
+          optFlag,
+          '-c',
+          '-x', 'ir',
+          llPath,
+          '-o', irObjPath,
+        ]
+      : [
+          'cc',
+          '-target', 'x86_64-linux-gnu',
+          '-mcpu=x86_64_v2',
+          '-fno-lto',
+          '-fno-fast-math',
+          ...(mode === 'so' ? ['-fPIC'] : []),
+          optFlag,
+          '-c',
+          llPath,
+          '-o', irObjPath,
+        ],
+    { windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() },
+  );
+  if (irCompile.status !== 0) {
+    throw new Error(`tsfg-aot-linux IR compile failed:\n${irCompile.stderr.toString('utf8')}`);
+  }
+
+  // 2. Compile C harness and link final Linux x86_64 GNU ELF64 binary / shared library via Zig CC
+  const linkArgs = [
+    'cc',
+    '-target', 'x86_64-linux-gnu',
+    '-mcpu=x86_64_v2',
+    '-fno-lto',
+    '-fno-fast-math',
+    optFlag,
+    ...(mode === 'so' ? ['-shared', '-fPIC'] : []),
+    drvCPath,
+    irObjPath,
+    libPath,
+    '-lm',
+    '-lpthread',
+    '-o', outPath,
+  ];
+  const linkRes = spawnSync(zigExe, linkArgs, {
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+    env: resolveZigCacheEnv(),
+  });
+  if (linkRes.status !== 0) {
+    throw new Error(`tsfg-aot-linux link failed:\n${linkRes.stderr.toString('utf8')}`);
+  }
+
+  return {
+    target: 'linux-x86_64-gnu',
+    triple: 'x86_64-unknown-linux-gnu',
+    mode,
+    profile,
+    outPath,
+    objPath: irObjPath,
+    llPath,
+    exports: lowered.exports,
+    compiled,
+  };
+}

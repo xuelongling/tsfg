@@ -396,6 +396,6 @@ test('M11 & M28: Numeric presence, loops, recursion/fuel/depth traps, void copy 
   // 6. Negative Source rejection: empty-asserted rejected at Common Source boundary
   assert.throws(
     () => readCommonProgramFacts(readFileSync(path.join(FIXTURE_ROOT, 'empty-asserted', 'package.json'))),
-    (e) => e instanceof TypeError && e.code === 'r03-common-program-source'
+    (e) => e instanceof TypeError && /** @type {any} */ (e).code === 'r03-common-program-source'
   );
 });

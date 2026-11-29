@@ -9,14 +9,11 @@
 //!   - Versioned `GpuKernelCell` hot-reload with real in-flight `VkFence` protection & deferred destruction
 //!   - `VK_ERROR_DEVICE_LOST` fault state isolation & clean handle teardown
 const std = @import("std");
+const platform = @import("tsfg-platform.zig");
 
-const HMODULE = *anyopaque;
-const FARPROC = *const anyopaque;
-
-extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?HMODULE;
-extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?FARPROC;
-extern "kernel32" fn FreeLibrary(hLibModule: HMODULE) callconv(.winapi) c_int;
-extern "kernel32" fn SetEnvironmentVariableW(lpName: [*:0]const u16, lpValue: ?[*:0]const u16) callconv(.winapi) c_int;
+const HMODULE = platform.DynLibHandle;
+const FARPROC = platform.SymbolPtr;
+const VK_CC = platform.VK_CALLCONV;
 
 pub const GpuError = error{
     LoaderMissing,
@@ -386,67 +383,67 @@ const VkSubmitInfo = extern struct {
 
 // Function pointer table
 const VkFns = struct {
-    GetInstanceProcAddr: *const fn (VkInstance, [*:0]const u8) callconv(.winapi) ?FARPROC,
-    GetDeviceProcAddr: *const fn (VkDevice, [*:0]const u8) callconv(.winapi) ?FARPROC,
-    CreateInstance: *const fn (*const VkInstanceCreateInfo, ?*const anyopaque, *VkInstance) callconv(.winapi) VkResult,
-    DestroyInstance: *const fn (VkInstance, ?*const anyopaque) callconv(.winapi) void,
-    EnumeratePhysicalDevices: *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(.winapi) VkResult,
-    GetPhysicalDeviceProperties: *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties) callconv(.winapi) void,
-    GetPhysicalDeviceFeatures: *const fn (VkPhysicalDevice, *VkPhysicalDeviceFeatures) callconv(.winapi) void,
-    GetPhysicalDeviceMemoryProperties: *const fn (VkPhysicalDevice, *VkPhysicalDeviceMemoryProperties) callconv(.winapi) void,
-    GetPhysicalDeviceQueueFamilyProperties: *const fn (VkPhysicalDevice, *u32, ?[*]VkQueueFamilyProperties) callconv(.winapi) void,
-    CreateDevice: *const fn (VkPhysicalDevice, *const VkDeviceCreateInfo, ?*const anyopaque, *VkDevice) callconv(.winapi) VkResult,
-    DestroyDevice: *const fn (VkDevice, ?*const anyopaque) callconv(.winapi) void,
-    GetDeviceQueue: *const fn (VkDevice, u32, u32, *VkQueue) callconv(.winapi) void,
-    CreateBuffer: *const fn (VkDevice, *const VkBufferCreateInfo, ?*const anyopaque, *VkBuffer) callconv(.winapi) VkResult,
-    DestroyBuffer: *const fn (VkDevice, VkBuffer, ?*const anyopaque) callconv(.winapi) void,
-    GetBufferMemoryRequirements: *const fn (VkDevice, VkBuffer, *VkMemoryRequirements) callconv(.winapi) void,
-    AllocateMemory: *const fn (VkDevice, *const VkMemoryAllocateInfo, ?*const anyopaque, *VkDeviceMemory) callconv(.winapi) VkResult,
-    FreeMemory: *const fn (VkDevice, VkDeviceMemory, ?*const anyopaque) callconv(.winapi) void,
-    BindBufferMemory: *const fn (VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) callconv(.winapi) VkResult,
-    MapMemory: *const fn (VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, *?*anyopaque) callconv(.winapi) VkResult,
-    UnmapMemory: *const fn (VkDevice, VkDeviceMemory) callconv(.winapi) void,
-    CreateDescriptorSetLayout: *const fn (VkDevice, *const VkDescriptorSetLayoutCreateInfo, ?*const anyopaque, *VkDescriptorSetLayout) callconv(.winapi) VkResult,
-    DestroyDescriptorSetLayout: *const fn (VkDevice, VkDescriptorSetLayout, ?*const anyopaque) callconv(.winapi) void,
-    CreateDescriptorPool: *const fn (VkDevice, *const VkDescriptorPoolCreateInfo, ?*const anyopaque, *VkDescriptorPool) callconv(.winapi) VkResult,
-    DestroyDescriptorPool: *const fn (VkDevice, VkDescriptorPool, ?*const anyopaque) callconv(.winapi) void,
-    AllocateDescriptorSets: *const fn (VkDevice, *const VkDescriptorSetAllocateInfo, *VkDescriptorSet) callconv(.winapi) VkResult,
-    FreeDescriptorSets: *const fn (VkDevice, VkDescriptorPool, u32, *const VkDescriptorSet) callconv(.winapi) VkResult,
-    UpdateDescriptorSets: *const fn (VkDevice, u32, [*]const VkWriteDescriptorSet, u32, ?*const anyopaque) callconv(.winapi) void,
-    CreatePipelineLayout: *const fn (VkDevice, *const VkPipelineLayoutCreateInfo, ?*const anyopaque, *VkPipelineLayout) callconv(.winapi) VkResult,
-    DestroyPipelineLayout: *const fn (VkDevice, VkPipelineLayout, ?*const anyopaque) callconv(.winapi) void,
-    CreateShaderModule: *const fn (VkDevice, *const VkShaderModuleCreateInfo, ?*const anyopaque, *VkShaderModule) callconv(.winapi) VkResult,
-    DestroyShaderModule: *const fn (VkDevice, VkShaderModule, ?*const anyopaque) callconv(.winapi) void,
-    CreatePipelineCache: *const fn (VkDevice, *const VkPipelineCacheCreateInfo, ?*const anyopaque, *VkPipelineCache) callconv(.winapi) VkResult,
-    DestroyPipelineCache: *const fn (VkDevice, VkPipelineCache, ?*const anyopaque) callconv(.winapi) void,
-    GetPipelineCacheData: *const fn (VkDevice, VkPipelineCache, *usize, ?*anyopaque) callconv(.winapi) VkResult,
-    CreateComputePipelines: *const fn (VkDevice, VkPipelineCache, u32, *const VkComputePipelineCreateInfo, ?*const anyopaque, *VkPipeline) callconv(.winapi) VkResult,
-    DestroyPipeline: *const fn (VkDevice, VkPipeline, ?*const anyopaque) callconv(.winapi) void,
-    CreateCommandPool: *const fn (VkDevice, *const VkCommandPoolCreateInfo, ?*const anyopaque, *VkCommandPool) callconv(.winapi) VkResult,
-    DestroyCommandPool: *const fn (VkDevice, VkCommandPool, ?*const anyopaque) callconv(.winapi) void,
-    AllocateCommandBuffers: *const fn (VkDevice, *const VkCommandBufferAllocateInfo, *VkCommandBuffer) callconv(.winapi) VkResult,
-    FreeCommandBuffers: *const fn (VkDevice, VkCommandPool, u32, *const VkCommandBuffer) callconv(.winapi) void,
-    BeginCommandBuffer: *const fn (VkCommandBuffer, *const VkCommandBufferBeginInfo) callconv(.winapi) VkResult,
-    EndCommandBuffer: *const fn (VkCommandBuffer) callconv(.winapi) VkResult,
-    CmdBindPipeline: *const fn (VkCommandBuffer, u32, VkPipeline) callconv(.winapi) void,
-    CmdBindDescriptorSets: *const fn (VkCommandBuffer, u32, VkPipelineLayout, u32, u32, *const VkDescriptorSet, u32, ?*const u32) callconv(.winapi) void,
-    CmdPushConstants: *const fn (VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const anyopaque) callconv(.winapi) void,
-    CmdCopyBuffer: *const fn (VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy) callconv(.winapi) void,
-    CmdPipelineBarrier: *const fn (VkCommandBuffer, VkFlags, VkFlags, VkFlags, u32, ?*const anyopaque, u32, ?[*]const VkBufferMemoryBarrier, u32, ?*const anyopaque) callconv(.winapi) void,
-    CmdDispatch: *const fn (VkCommandBuffer, u32, u32, u32) callconv(.winapi) void,
-    CreateFence: *const fn (VkDevice, *const VkFenceCreateInfo, ?*const anyopaque, *VkFence) callconv(.winapi) VkResult,
-    DestroyFence: *const fn (VkDevice, VkFence, ?*const anyopaque) callconv(.winapi) void,
-    QueueSubmit: *const fn (VkQueue, u32, *const VkSubmitInfo, VkFence) callconv(.winapi) VkResult,
-    WaitForFences: *const fn (VkDevice, u32, *const VkFence, VkBool32, u64) callconv(.winapi) VkResult,
-    DeviceWaitIdle: *const fn (VkDevice) callconv(.winapi) VkResult,
+    GetInstanceProcAddr: *const fn (VkInstance, [*:0]const u8) callconv(VK_CC) ?FARPROC,
+    GetDeviceProcAddr: *const fn (VkDevice, [*:0]const u8) callconv(VK_CC) ?FARPROC,
+    CreateInstance: *const fn (*const VkInstanceCreateInfo, ?*const anyopaque, *VkInstance) callconv(VK_CC) VkResult,
+    DestroyInstance: *const fn (VkInstance, ?*const anyopaque) callconv(VK_CC) void,
+    EnumeratePhysicalDevices: *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(VK_CC) VkResult,
+    GetPhysicalDeviceProperties: *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties) callconv(VK_CC) void,
+    GetPhysicalDeviceFeatures: *const fn (VkPhysicalDevice, *VkPhysicalDeviceFeatures) callconv(VK_CC) void,
+    GetPhysicalDeviceMemoryProperties: *const fn (VkPhysicalDevice, *VkPhysicalDeviceMemoryProperties) callconv(VK_CC) void,
+    GetPhysicalDeviceQueueFamilyProperties: *const fn (VkPhysicalDevice, *u32, ?[*]VkQueueFamilyProperties) callconv(VK_CC) void,
+    CreateDevice: *const fn (VkPhysicalDevice, *const VkDeviceCreateInfo, ?*const anyopaque, *VkDevice) callconv(VK_CC) VkResult,
+    DestroyDevice: *const fn (VkDevice, ?*const anyopaque) callconv(VK_CC) void,
+    GetDeviceQueue: *const fn (VkDevice, u32, u32, *VkQueue) callconv(VK_CC) void,
+    CreateBuffer: *const fn (VkDevice, *const VkBufferCreateInfo, ?*const anyopaque, *VkBuffer) callconv(VK_CC) VkResult,
+    DestroyBuffer: *const fn (VkDevice, VkBuffer, ?*const anyopaque) callconv(VK_CC) void,
+    GetBufferMemoryRequirements: *const fn (VkDevice, VkBuffer, *VkMemoryRequirements) callconv(VK_CC) void,
+    AllocateMemory: *const fn (VkDevice, *const VkMemoryAllocateInfo, ?*const anyopaque, *VkDeviceMemory) callconv(VK_CC) VkResult,
+    FreeMemory: *const fn (VkDevice, VkDeviceMemory, ?*const anyopaque) callconv(VK_CC) void,
+    BindBufferMemory: *const fn (VkDevice, VkBuffer, VkDeviceMemory, VkDeviceSize) callconv(VK_CC) VkResult,
+    MapMemory: *const fn (VkDevice, VkDeviceMemory, VkDeviceSize, VkDeviceSize, VkFlags, *?*anyopaque) callconv(VK_CC) VkResult,
+    UnmapMemory: *const fn (VkDevice, VkDeviceMemory) callconv(VK_CC) void,
+    CreateDescriptorSetLayout: *const fn (VkDevice, *const VkDescriptorSetLayoutCreateInfo, ?*const anyopaque, *VkDescriptorSetLayout) callconv(VK_CC) VkResult,
+    DestroyDescriptorSetLayout: *const fn (VkDevice, VkDescriptorSetLayout, ?*const anyopaque) callconv(VK_CC) void,
+    CreateDescriptorPool: *const fn (VkDevice, *const VkDescriptorPoolCreateInfo, ?*const anyopaque, *VkDescriptorPool) callconv(VK_CC) VkResult,
+    DestroyDescriptorPool: *const fn (VkDevice, VkDescriptorPool, ?*const anyopaque) callconv(VK_CC) void,
+    AllocateDescriptorSets: *const fn (VkDevice, *const VkDescriptorSetAllocateInfo, *VkDescriptorSet) callconv(VK_CC) VkResult,
+    FreeDescriptorSets: *const fn (VkDevice, VkDescriptorPool, u32, *const VkDescriptorSet) callconv(VK_CC) VkResult,
+    UpdateDescriptorSets: *const fn (VkDevice, u32, [*]const VkWriteDescriptorSet, u32, ?*const anyopaque) callconv(VK_CC) void,
+    CreatePipelineLayout: *const fn (VkDevice, *const VkPipelineLayoutCreateInfo, ?*const anyopaque, *VkPipelineLayout) callconv(VK_CC) VkResult,
+    DestroyPipelineLayout: *const fn (VkDevice, VkPipelineLayout, ?*const anyopaque) callconv(VK_CC) void,
+    CreateShaderModule: *const fn (VkDevice, *const VkShaderModuleCreateInfo, ?*const anyopaque, *VkShaderModule) callconv(VK_CC) VkResult,
+    DestroyShaderModule: *const fn (VkDevice, VkShaderModule, ?*const anyopaque) callconv(VK_CC) void,
+    CreatePipelineCache: *const fn (VkDevice, *const VkPipelineCacheCreateInfo, ?*const anyopaque, *VkPipelineCache) callconv(VK_CC) VkResult,
+    DestroyPipelineCache: *const fn (VkDevice, VkPipelineCache, ?*const anyopaque) callconv(VK_CC) void,
+    GetPipelineCacheData: *const fn (VkDevice, VkPipelineCache, *usize, ?*anyopaque) callconv(VK_CC) VkResult,
+    CreateComputePipelines: *const fn (VkDevice, VkPipelineCache, u32, *const VkComputePipelineCreateInfo, ?*const anyopaque, *VkPipeline) callconv(VK_CC) VkResult,
+    DestroyPipeline: *const fn (VkDevice, VkPipeline, ?*const anyopaque) callconv(VK_CC) void,
+    CreateCommandPool: *const fn (VkDevice, *const VkCommandPoolCreateInfo, ?*const anyopaque, *VkCommandPool) callconv(VK_CC) VkResult,
+    DestroyCommandPool: *const fn (VkDevice, VkCommandPool, ?*const anyopaque) callconv(VK_CC) void,
+    AllocateCommandBuffers: *const fn (VkDevice, *const VkCommandBufferAllocateInfo, *VkCommandBuffer) callconv(VK_CC) VkResult,
+    FreeCommandBuffers: *const fn (VkDevice, VkCommandPool, u32, *const VkCommandBuffer) callconv(VK_CC) void,
+    BeginCommandBuffer: *const fn (VkCommandBuffer, *const VkCommandBufferBeginInfo) callconv(VK_CC) VkResult,
+    EndCommandBuffer: *const fn (VkCommandBuffer) callconv(VK_CC) VkResult,
+    CmdBindPipeline: *const fn (VkCommandBuffer, u32, VkPipeline) callconv(VK_CC) void,
+    CmdBindDescriptorSets: *const fn (VkCommandBuffer, u32, VkPipelineLayout, u32, u32, *const VkDescriptorSet, u32, ?*const u32) callconv(VK_CC) void,
+    CmdPushConstants: *const fn (VkCommandBuffer, VkPipelineLayout, VkFlags, u32, u32, *const anyopaque) callconv(VK_CC) void,
+    CmdCopyBuffer: *const fn (VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy) callconv(VK_CC) void,
+    CmdPipelineBarrier: *const fn (VkCommandBuffer, VkFlags, VkFlags, VkFlags, u32, ?*const anyopaque, u32, ?[*]const VkBufferMemoryBarrier, u32, ?*const anyopaque) callconv(VK_CC) void,
+    CmdDispatch: *const fn (VkCommandBuffer, u32, u32, u32) callconv(VK_CC) void,
+    CreateFence: *const fn (VkDevice, *const VkFenceCreateInfo, ?*const anyopaque, *VkFence) callconv(VK_CC) VkResult,
+    DestroyFence: *const fn (VkDevice, VkFence, ?*const anyopaque) callconv(VK_CC) void,
+    QueueSubmit: *const fn (VkQueue, u32, *const VkSubmitInfo, VkFence) callconv(VK_CC) VkResult,
+    WaitForFences: *const fn (VkDevice, u32, *const VkFence, VkBool32, u64) callconv(VK_CC) VkResult,
+    DeviceWaitIdle: *const fn (VkDevice) callconv(VK_CC) VkResult,
 };
 
-fn loadInstFn(comptime T: type, gipa: *const fn (VkInstance, [*:0]const u8) callconv(.winapi) ?FARPROC, inst: VkInstance, name: [:0]const u8) GpuError!T {
+fn loadInstFn(comptime T: type, gipa: *const fn (VkInstance, [*:0]const u8) callconv(VK_CC) ?FARPROC, inst: VkInstance, name: [:0]const u8) GpuError!T {
     const p = gipa(inst, name.ptr) orelse return error.SymbolMissing;
     return @ptrCast(@alignCast(p));
 }
 
-fn loadDevFn(comptime T: type, gdpa: *const fn (VkDevice, [*:0]const u8) callconv(.winapi) ?FARPROC, dev: VkDevice, name: [:0]const u8) GpuError!T {
+fn loadDevFn(comptime T: type, gdpa: *const fn (VkDevice, [*:0]const u8) callconv(VK_CC) ?FARPROC, dev: VkDevice, name: [:0]const u8) GpuError!T {
     const p = gdpa(dev, name.ptr) orelse return error.SymbolMissing;
     return @ptrCast(@alignCast(p));
 }
@@ -551,24 +548,17 @@ pub const VulkanGpuDevice = struct {
         allocator: std.mem.Allocator,
         opts: DeviceInitOptions,
     ) GpuError!VulkanGpuDevice {
-        const w_env_name = std.unicode.utf8ToUtf16LeAllocZ(allocator, "VK_ICD_FILENAMES") catch return error.OutOfMemory;
-        defer allocator.free(w_env_name);
-
         var used_fallback = false;
         if (opts.prefer_software and opts.fallback_icd_path.len > 0) {
-            const w_icd = std.unicode.utf8ToUtf16LeAllocZ(allocator, opts.fallback_icd_path) catch return error.OutOfMemory;
-            defer allocator.free(w_icd);
-            _ = SetEnvironmentVariableW(w_env_name, w_icd);
+            platform.setEnv(allocator, "VK_ICD_FILENAMES", opts.fallback_icd_path);
             used_fallback = true;
         }
 
-        const w_loader = std.unicode.utf8ToUtf16LeAllocZ(allocator, opts.loader_path) catch return error.OutOfMemory;
-        defer allocator.free(w_loader);
-        const loader = LoadLibraryW(w_loader) orelse return error.LoaderMissing;
-        errdefer _ = FreeLibrary(loader);
+        const loader = platform.openLibrary(allocator, opts.loader_path) orelse return error.LoaderMissing;
+        errdefer platform.closeLibrary(loader);
 
-        const gipa_raw = GetProcAddress(loader, "vkGetInstanceProcAddr") orelse return error.SymbolMissing;
-        const gipa: *const fn (VkInstance, [*:0]const u8) callconv(.winapi) ?FARPROC = @ptrCast(@alignCast(gipa_raw));
+        const gipa_raw = platform.lookupSymbol(loader, "vkGetInstanceProcAddr") orelse return error.SymbolMissing;
+        const gipa: *const fn (VkInstance, [*:0]const u8) callconv(VK_CC) ?FARPROC = @ptrCast(@alignCast(gipa_raw));
 
         const create_inst = try loadInstFn(@TypeOf(@as(VkFns, undefined).CreateInstance), gipa, null, "vkCreateInstance");
         const app_info = VkApplicationInfo{};
@@ -576,9 +566,7 @@ pub const VulkanGpuDevice = struct {
         var instance: VkInstance = null;
         if (create_inst(&inst_ci, null, &instance) != VK_SUCCESS or instance == null) {
             if (!used_fallback and opts.fallback_icd_path.len > 0) {
-                const w_icd = std.unicode.utf8ToUtf16LeAllocZ(allocator, opts.fallback_icd_path) catch return error.OutOfMemory;
-                defer allocator.free(w_icd);
-                _ = SetEnvironmentVariableW(w_env_name, w_icd);
+                platform.setEnv(allocator, "VK_ICD_FILENAMES", opts.fallback_icd_path);
                 used_fallback = true;
                 if (create_inst(&inst_ci, null, &instance) != VK_SUCCESS or instance == null) return error.VulkanCallFailed;
             } else {
@@ -595,9 +583,7 @@ pub const VulkanGpuDevice = struct {
             // Hardware-first found zero Vulkan devices on this host -> cleanly retry with fallback ICD!
             destroy_inst(instance, null);
             instance = null;
-            const w_icd = std.unicode.utf8ToUtf16LeAllocZ(allocator, opts.fallback_icd_path) catch return error.OutOfMemory;
-            defer allocator.free(w_icd);
-            _ = SetEnvironmentVariableW(w_env_name, w_icd);
+            platform.setEnv(allocator, "VK_ICD_FILENAMES", opts.fallback_icd_path);
             used_fallback = true;
             if (create_inst(&inst_ci, null, &instance) != VK_SUCCESS or instance == null) return error.NoVulkanDevice;
             destroy_inst = try loadInstFn(@TypeOf(@as(VkFns, undefined).DestroyInstance), gipa, instance, "vkDestroyInstance");
@@ -816,7 +802,7 @@ pub const VulkanGpuDevice = struct {
         if (self.desc_layout != 0) self.vk.DestroyDescriptorSetLayout(self.device, self.desc_layout, null);
         if (self.device != null) self.vk.DestroyDevice(self.device, null);
         if (self.instance != null) self.vk.DestroyInstance(self.instance, null);
-        _ = FreeLibrary(self.loader);
+        platform.closeLibrary(self.loader);
     }
 
     fn destroyKernelVersion(self: *VulkanGpuDevice, k: *KernelVersion) void {

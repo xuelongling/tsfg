@@ -195,6 +195,7 @@ export class UnifiedDebugSession {
   async runLiveVmSession(sourceOrPath, opts = {}) {
     const file = opts.file ?? (opts.isFile ? sourceOrPath : '/src/main.ts');
     const sourceText = opts.sourceText ?? (opts.isFile ? null : sourceOrPath);
+    /** @type {any} */
     const vmOpts = {
       ...opts,
       profileTrace: opts.profileTrace ?? true,
