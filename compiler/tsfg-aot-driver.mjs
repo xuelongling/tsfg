@@ -83,6 +83,12 @@ extern uint64_t tsfg_eng_take_exc_payload(void *);
 extern uint32_t tsfg_eng_str_len(void *, uint64_t);
 extern uint16_t tsfg_eng_str_get_u16(const void *, uint64_t, uint32_t);
 extern uint64_t tsfg_eng_str_from_u16(void *, const uint16_t *, uint32_t);
+extern uint32_t tsfg_eng_global_count(const void *);
+extern int32_t tsfg_eng_global_is_init(const void *, uint32_t);
+extern uint16_t tsfg_eng_global_get_tag(void *, uint32_t);
+extern uint64_t tsfg_eng_global_get_payload(void *, uint32_t);
+extern void tsfg_eng_global_set(void *, uint32_t, uint16_t, uint64_t);
+extern void tsfg_eng_clear_call_state(void *, uint64_t, uint32_t);
 extern void aot_cmn_bootstrap(void *);
 `;
 
@@ -231,24 +237,52 @@ ${cases.join(' else ')}
 `;
 }
 
+const TSFG_VAL_TAG = Object.freeze({
+  void: 0,
+  undefined: 0,
+  null: 1,
+  bool: 2,
+  i32: 3,
+  f64: 4,
+  ref: 5,
+  string: 9,
+  i64: 10,
+  u32: 11,
+  u64: 12,
+  f32: 13,
+});
+
 function cAbiTypeSpec(tsfgType) {
   switch (tsfgType) {
-    case 'f64': return { cType: 'double', tag: 4, toPay: (v) => `tsfg_f64_to_bits(${v})`, fromPay: (p) => `tsfg_bits_to_f64(${p})` };
-    case 'f32': return { cType: 'float', tag: 13, toPay: (v) => `(uint64_t)tsfg_f32_to_bits(${v})`, fromPay: (p) => `tsfg_bits_to_f32((uint32_t)${p})` };
-    case 'i64': return { cType: 'int64_t', tag: 10, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(int64_t)${p}` };
-    case 'u64': return { cType: 'uint64_t', tag: 12, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
-    case 'u32': return { cType: 'uint32_t', tag: 11, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uint32_t)${p}` };
-    case 'bool': return { cType: 'uint8_t', tag: 2, toPay: (v) => `(uint64_t)(${v} ? 1 : 0)`, fromPay: (p) => `(uint8_t)(${p} ? 1 : 0)` };
-    case 'string': return { cType: 'uint64_t', tag: 9, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
-    case 'ref': return { cType: 'uint64_t', tag: 5, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
-    case 'void': return { cType: 'void', tag: 0, toPay: () => '0', fromPay: () => '' };
-    default: return { cType: 'int32_t', tag: 3, toPay: (v) => `(uint64_t)(uint32_t)${v}`, fromPay: (p) => `(int32_t)(uint32_t)${p}` };
+    case 'f64': return { cType: 'double', tag: TSFG_VAL_TAG.f64, toPay: (v) => `tsfg_f64_to_bits(${v})`, fromPay: (p) => `tsfg_bits_to_f64(${p})` };
+    case 'f32': return { cType: 'float', tag: TSFG_VAL_TAG.f32, toPay: (v) => `(uint64_t)tsfg_f32_to_bits(${v})`, fromPay: (p) => `tsfg_bits_to_f32((uint32_t)${p})` };
+    case 'i8': return { cType: 'int8_t', tag: TSFG_VAL_TAG.i32, toPay: (v) => `(uint64_t)(uint32_t)(int32_t)${v}`, fromPay: (p) => `(int8_t)(int32_t)(uint32_t)${p}` };
+    case 'u8': return { cType: 'uint8_t', tag: TSFG_VAL_TAG.u32, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uint8_t)${p}` };
+    case 'i16': return { cType: 'int16_t', tag: TSFG_VAL_TAG.i32, toPay: (v) => `(uint64_t)(uint32_t)(int32_t)${v}`, fromPay: (p) => `(int16_t)(int32_t)(uint32_t)${p}` };
+    case 'u16': return { cType: 'uint16_t', tag: TSFG_VAL_TAG.u32, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uint16_t)${p}` };
+    case 'i32': return { cType: 'int32_t', tag: TSFG_VAL_TAG.i32, toPay: (v) => `(uint64_t)(uint32_t)${v}`, fromPay: (p) => `(int32_t)(uint32_t)${p}` };
+    case 'u32': return { cType: 'uint32_t', tag: TSFG_VAL_TAG.u32, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uint32_t)${p}` };
+    case 'i64': return { cType: 'int64_t', tag: TSFG_VAL_TAG.i64, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(int64_t)${p}` };
+    case 'u64': return { cType: 'uint64_t', tag: TSFG_VAL_TAG.u64, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
+    case 'isize': return { cType: 'intptr_t', tag: TSFG_VAL_TAG.i64, toPay: (v) => `(uint64_t)(int64_t)${v}`, fromPay: (p) => `(intptr_t)(int64_t)${p}` };
+    case 'usize': return { cType: 'uintptr_t', tag: TSFG_VAL_TAG.u64, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uintptr_t)${p}` };
+    case 'bool': return { cType: 'uint8_t', tag: TSFG_VAL_TAG.bool, toPay: (v) => `(uint64_t)(${v} ? 1 : 0)`, fromPay: (p) => `(uint8_t)(${p} ? 1 : 0)` };
+    case 'string': return { cType: 'TsfgStringHandle', tag: TSFG_VAL_TAG.string, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
+    case 'ref': return { cType: 'TsfgHandle', tag: TSFG_VAL_TAG.ref, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
+    case 'void':
+    case 'undefined':
+      return { cType: 'void', tag: TSFG_VAL_TAG.void, toPay: () => '0', fromPay: () => '' };
+    default:
+      throw new TypeError(`r04-abi-unsupported-type: type '${tsfgType}' is not a supported C-ABI boundary type`);
   }
 }
 
-function generateSharedLibHarnessC(lowered, exportAttr, callPrefix) {
+function generateSharedLibHarnessC(lowered, exportAttr, callPrefix, meta = {}) {
   const decls = [];
   const wrappers = [];
+  const abiHashStr = typeof meta.abiHash === 'string' ? meta.abiHash : '';
+  const staticSchemaHashStr = typeof meta.staticSchemaHash === 'string' ? meta.staticSchemaHash : '';
+  const moduleGlobalCount = Number.isInteger(meta.globalCount) ? meta.globalCount : 0;
   for (const [name, info] of Object.entries(lowered.exports)) {
     const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
     const pTypes = info.paramTypes ?? Array.from({ length: info.paramCount }, () => 'i32');
@@ -260,6 +294,9 @@ function generateSharedLibHarnessC(lowered, exportAttr, callPrefix) {
     const valCallArgs = ['e', 'out_tag', 'out_pay'];
     for (let i = 0; i < info.paramCount; i++) {
       const pSpec = cAbiTypeSpec(pTypes[i] ?? 'i32');
+      if (pSpec.cType === 'void') {
+        throw new TypeError(`r04-abi-unsupported-type: parameter ${i} of '${name}' cannot have C-ABI type 'void'`);
+      }
       externParams.push('uint16_t', 'uint64_t');
       cParams.push(`${pSpec.cType} a${i}`);
       typedCallArgs.push(String(pSpec.tag), pSpec.toPay(`a${i}`));
@@ -280,6 +317,8 @@ ${exportAttr} void tsfg_val_${safeSym}(void *e, uint16_t *out_tag, uint64_t *out
 }`);
   }
   return `${C_ENGINE_EXTERNS}
+typedef uint64_t TsfgHandle;
+typedef uint64_t TsfgStringHandle;
 static uint64_t tsfg_f64_to_bits(double v) { uint64_t b = 0; memcpy(&b, &v, sizeof(b)); return b; }
 static double tsfg_bits_to_f64(uint64_t b) { double v = 0; memcpy(&v, &b, sizeof(v)); return v; }
 static uint32_t tsfg_f32_to_bits(float v) { uint32_t b = 0; memcpy(&b, &v, sizeof(b)); return b; }
@@ -297,34 +336,152 @@ ${exportAttr} void *tsfg_aot_create(void) {
 }
 ${exportAttr} void tsfg_aot_destroy(void *e) { tsfg_eng_destroy(e); }
 ${exportAttr} uint32_t tsfg_aot_trap(const void *e) { return tsfg_eng_trap(e); }
-${exportAttr} uint32_t tsfg_aot_str_len(void *e, uint64_t h) { return tsfg_eng_str_len(e, h); }
-${exportAttr} uint16_t tsfg_aot_str_get_u16(const void *e, uint64_t h, uint32_t idx) { return tsfg_eng_str_get_u16(e, h, idx); }
-${exportAttr} uint64_t tsfg_aot_str_from_u16(void *e, const uint16_t *units, uint32_t len) { return tsfg_eng_str_from_u16(e, units, len); }
-${exportAttr} uint64_t tsfg_aot_str_from_utf8(void *e, const char *s, uint32_t len) {
+${exportAttr} int32_t tsfg_aot_has_exc(const void *e) { return tsfg_eng_has_exc(e); }
+${exportAttr} uint16_t tsfg_aot_take_exc_tag(const void *e) { return tsfg_eng_take_exc_tag(e); }
+${exportAttr} uint64_t tsfg_aot_take_exc_payload(void *e) { return tsfg_eng_take_exc_payload(e); }
+${exportAttr} void tsfg_aot_clear_call_state(void *e, uint64_t fuel, uint32_t depth) { tsfg_eng_clear_call_state(e, fuel, depth); }
+${exportAttr} const char *tsfg_aot_abi_hash(void) { return "${abiHashStr}"; }
+${exportAttr} const char *tsfg_aot_static_schema_hash(void) { return "${staticSchemaHashStr}"; }
+${exportAttr} uint32_t tsfg_aot_module_global_count(void) { return ${moduleGlobalCount}u; }
+${exportAttr} uint32_t tsfg_aot_global_count(const void *e) { return tsfg_eng_global_count(e); }
+${exportAttr} int32_t tsfg_aot_global_is_init(const void *e, uint32_t idx) { return tsfg_eng_global_is_init(e, idx); }
+${exportAttr} uint16_t tsfg_aot_global_get_tag(void *e, uint32_t idx) { return tsfg_eng_global_get_tag(e, idx); }
+${exportAttr} uint64_t tsfg_aot_global_get_payload(void *e, uint32_t idx) { return tsfg_eng_global_get_payload(e, idx); }
+${exportAttr} void tsfg_aot_global_set(void *e, uint32_t idx, uint16_t tag, uint64_t payload) { tsfg_eng_global_set(e, idx, tag, payload); }
+${exportAttr} uint32_t tsfg_aot_str_len(void *e, TsfgStringHandle h) { return tsfg_eng_str_len(e, h); }
+${exportAttr} uint16_t tsfg_aot_str_get_u16(const void *e, TsfgStringHandle h, uint32_t idx) { return tsfg_eng_str_get_u16(e, h, idx); }
+${exportAttr} TsfgStringHandle tsfg_aot_str_from_u16(void *e, const uint16_t *units, uint32_t len) { return tsfg_eng_str_from_u16(e, units, len); }
+/* ADR-0019: Strict RFC-3629 UTF-8 -> UTF-16 decode; returns 0 on any invalid UTF-8 sequence or null/oversized input. */
+${exportAttr} TsfgStringHandle tsfg_aot_str_from_utf8(void *e, const char *s, uint32_t len) {
+  if (!e || len > 0x3FFFFFFFu) return 0;
+  if (len == 0) return tsfg_eng_str_from_u16(e, NULL, 0);
+  if (!s) return 0;
   uint16_t stack_buf[512];
   uint16_t *buf = len <= 512 ? stack_buf : (uint16_t *)malloc((size_t)len * sizeof(uint16_t));
   if (!buf) return 0;
-  for (uint32_t i = 0; i < len; i++) buf[i] = (uint16_t)(unsigned char)s[i];
-  uint64_t h = tsfg_eng_str_from_u16(e, buf, len);
+  const uint8_t *p = (const uint8_t *)s;
+  uint32_t i = 0, out_len = 0;
+  while (i < len) {
+    uint8_t b0 = p[i];
+    uint32_t cp = 0;
+    if (b0 < 0x80u) {
+      cp = b0;
+      i += 1;
+    } else if ((b0 & 0xE0u) == 0xC0u) {
+      if (len - i < 2u) { if (buf != stack_buf) free(buf); return 0; }
+      uint8_t b1 = p[i + 1];
+      if ((b1 & 0xC0u) != 0x80u) { if (buf != stack_buf) free(buf); return 0; }
+      cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+      if (cp < 0x80u) { if (buf != stack_buf) free(buf); return 0; }
+      i += 2;
+    } else if ((b0 & 0xF0u) == 0xE0u) {
+      if (len - i < 3u) { if (buf != stack_buf) free(buf); return 0; }
+      uint8_t b1 = p[i + 1], b2 = p[i + 2];
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) { if (buf != stack_buf) free(buf); return 0; }
+      cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+      if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) { if (buf != stack_buf) free(buf); return 0; }
+      i += 3;
+    } else if ((b0 & 0xF8u) == 0xF0u) {
+      if (len - i < 4u) { if (buf != stack_buf) free(buf); return 0; }
+      uint8_t b1 = p[i + 1], b2 = p[i + 2], b3 = p[i + 3];
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) { if (buf != stack_buf) free(buf); return 0; }
+      cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) | ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+      if (cp < 0x10000u || cp > 0x10FFFFu) { if (buf != stack_buf) free(buf); return 0; }
+      i += 4;
+    } else {
+      if (buf != stack_buf) free(buf);
+      return 0;
+    }
+    if (cp <= 0xFFFFu) {
+      buf[out_len++] = (uint16_t)cp;
+    } else {
+      uint32_t v = cp - 0x10000u;
+      buf[out_len++] = (uint16_t)(0xD800u + (v >> 10));
+      buf[out_len++] = (uint16_t)(0xDC00u + (v & 0x3FFu));
+    }
+  }
+  TsfgStringHandle h = tsfg_eng_str_from_u16(e, buf, out_len);
   if (buf != stack_buf) free(buf);
   return h;
 }
-${exportAttr} uint32_t tsfg_aot_str_to_utf8(void *e, uint64_t h, char *out_buf, uint32_t cap) {
-  uint32_t len = tsfg_eng_str_len(e, h);
-  uint32_t n = (cap > 0 && len >= cap) ? (cap - 1) : len;
-  for (uint32_t i = 0; i < n; i++) {
+/* Internal UTF-16 -> UTF-8 encoder. strict!=0 fails with -1 on lone surrogates or invalid handle (ADR-0019);
+   strict==0 replaces lone surrogates with U+FFFD. Returns required byte count on size query
+   (out_buf==NULL && cap==0), -2 if buffer too small (zero OOB writes / uint64 overflow-safe), or bytes written. */
+static int32_t tsfg_utf16_to_utf8_impl(void *e, TsfgStringHandle h, char *out_buf, uint32_t cap, int strict) {
+  if (!e || h == 0) return -1;
+  uint32_t u16_len = tsfg_eng_str_len(e, h);
+  if (tsfg_eng_trap(e) != 0) return -1;
+  uint64_t needed = 0;
+  for (uint32_t i = 0; i < u16_len; i++) {
     uint16_t cu = tsfg_eng_str_get_u16(e, h, i);
-    out_buf[i] = cu < 128 ? (char)cu : '?';
+    uint32_t cp = cu;
+    if (cu >= 0xD800u && cu <= 0xDBFFu) {
+      if (i + 1 < u16_len) {
+        uint16_t lo = tsfg_eng_str_get_u16(e, h, i + 1);
+        if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+          cp = 0x10000u + (((uint32_t)(cu - 0xD800u) << 10) | (uint32_t)(lo - 0xDC00u));
+          i += 1;
+        } else if (strict) { return -1; } else { cp = 0xFFFDu; }
+      } else if (strict) { return -1; } else { cp = 0xFFFDu; }
+    } else if (cu >= 0xDC00u && cu <= 0xDFFFu) {
+      if (strict) return -1;
+      cp = 0xFFFDu;
+    }
+    if (cp < 0x80u) needed += 1;
+    else if (cp < 0x800u) needed += 2;
+    else if (cp < 0x10000u) needed += 3;
+    else needed += 4;
   }
-  if (cap > 0) out_buf[n] = '\\0';
-  return len;
+  if (needed >= (uint64_t)0x7FFFFFFFu) return -1;
+  if (!out_buf && cap == 0) return (int32_t)needed;
+  if (!out_buf || cap == 0 || (needed + 1ull) > (uint64_t)cap) return -2;
+  uint8_t *dst = (uint8_t *)out_buf;
+  uint32_t pos = 0;
+  for (uint32_t i = 0; i < u16_len; i++) {
+    uint16_t cu = tsfg_eng_str_get_u16(e, h, i);
+    uint32_t cp = cu;
+    if (cu >= 0xD800u && cu <= 0xDBFFu) {
+      if (i + 1 < u16_len) {
+        uint16_t lo = tsfg_eng_str_get_u16(e, h, i + 1);
+        if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+          cp = 0x10000u + (((uint32_t)(cu - 0xD800u) << 10) | (uint32_t)(lo - 0xDC00u));
+          i += 1;
+        } else { cp = 0xFFFDu; }
+      } else { cp = 0xFFFDu; }
+    } else if (cu >= 0xDC00u && cu <= 0xDFFFu) {
+      cp = 0xFFFDu;
+    }
+    if (cp < 0x80u) {
+      dst[pos++] = (uint8_t)cp;
+    } else if (cp < 0x800u) {
+      dst[pos++] = (uint8_t)(0xC0u | (cp >> 6));
+      dst[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    } else if (cp < 0x10000u) {
+      dst[pos++] = (uint8_t)(0xE0u | (cp >> 12));
+      dst[pos++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+      dst[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    } else {
+      dst[pos++] = (uint8_t)(0xF0u | (cp >> 18));
+      dst[pos++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+      dst[pos++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+      dst[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    }
+  }
+  dst[pos] = 0;
+  return (int32_t)pos;
+}
+${exportAttr} int32_t tsfg_aot_str_to_utf8(void *e, TsfgStringHandle h, char *out_buf, uint32_t cap) {
+  return tsfg_utf16_to_utf8_impl(e, h, out_buf, cap, 1);
+}
+${exportAttr} int32_t tsfg_aot_str_to_utf8_lossy(void *e, TsfgStringHandle h, char *out_buf, uint32_t cap) {
+  return tsfg_utf16_to_utf8_impl(e, h, out_buf, cap, 0);
 }
 ${wrappers.join('\n')}
 `;
 }
 
-function generateDllHarnessC(lowered) {
-  return generateSharedLibHarnessC(lowered, '__declspec(dllexport)', 'tsfg_aot_call_');
+function generateDllHarnessC(lowered, meta = {}) {
+  return generateSharedLibHarnessC(lowered, '__declspec(dllexport)', 'tsfg_aot_call_', meta);
 }
 
 /**
@@ -373,8 +530,13 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   await mkdir(path.dirname(outPath), { recursive: true });
 
   await writeFile(llPath, lowered.llvmIr, 'utf8');
+  const dllMeta = {
+    abiHash: compiled.abiHash ? `sha256:${Buffer.from(compiled.abiHash).toString('hex')}` : '',
+    staticSchemaHash: compiled.staticSchemaHash ? `sha256:${Buffer.from(compiled.staticSchemaHash).toString('hex')}` : '',
+    globalCount: compiled.globalCount ?? 0,
+  };
   const harnessC = mode === 'dll'
-    ? generateDllHarnessC(lowered)
+    ? generateDllHarnessC(lowered, dllMeta)
     : generateExeHarnessC(lowered, entry);
   await writeFile(drvCPath, harnessC, 'utf8');
 
@@ -470,8 +632,8 @@ export async function runTsOnWindowsAot(input, opts = {}) {
   return { artifact, result };
 }
 
-function generateLinuxSoHarnessC(lowered) {
-  return generateSharedLibHarnessC(lowered, '__attribute__((visibility("default")))', 'tsfg_aot_call_');
+function generateLinuxSoHarnessC(lowered, meta = {}) {
+  return generateSharedLibHarnessC(lowered, '__attribute__((visibility("default")))', 'tsfg_aot_call_', meta);
 }
 
 /**
@@ -557,8 +719,13 @@ export async function compileTsToLinuxAot(input, opts = {}) {
   await mkdir(path.dirname(outPath), { recursive: true });
 
   await writeFile(llPath, lowered.llvmIr, 'utf8');
+  const soMeta = {
+    abiHash: compiled.abiHash ? `sha256:${Buffer.from(compiled.abiHash).toString('hex')}` : '',
+    staticSchemaHash: compiled.staticSchemaHash ? `sha256:${Buffer.from(compiled.staticSchemaHash).toString('hex')}` : '',
+    globalCount: compiled.globalCount ?? 0,
+  };
   const harnessC = mode === 'so'
-    ? generateLinuxSoHarnessC(lowered)
+    ? generateLinuxSoHarnessC(lowered, soMeta)
     : generateExeHarnessC(lowered, entry);
   await writeFile(drvCPath, harnessC, 'utf8');
 

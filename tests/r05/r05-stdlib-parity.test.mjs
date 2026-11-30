@@ -153,15 +153,173 @@ export function main(): i32 {
   const cfg: Config = { base: 30, extra: 1 };
   const merged = { ...cfg, extra: 12 };
   const maybe: number | null = null;
+  const tNull = typeof maybe;
   const fallback = maybe ?? 10;
   const present: number | undefined = 32;
   const picked = present ?? 99;
   const opt: Config | null = merged;
   const readExtra = opt?.extra;
-  if (rep === "ababab" && tNum === "number" && tStr === "string" && tBool === "boolean" && readExtra === 12) {
+  if (rep === "ababab" && tNum === "number" && tStr === "string" && tBool === "boolean" && tNull === "object" && readExtra === 12) {
     return (fallback + picked) as i32;
   }
   return 0;
+}`;
+  await assertVmAndAotParity(src, 'main', 42);
+});
+
+test('Stdlib Parity: typeof on Map.get boxed optionals (VM === AOT)', async () => {
+  const src = `
+export function main(): i32 {
+  const m = new Map<string, number>();
+  m.set("alpha", 17);
+  if (typeof m.get("alpha") !== "number") return 1;
+  if (typeof m.get("missing") !== "undefined") return 2;
+  const savedMiss = m.get("missing");
+  if (typeof savedMiss !== "undefined") return 3;
+  return 42;
+}`;
+  await assertVmAndAotParity(src, 'main', 42);
+});
+
+test('Stdlib Parity: typeof on Array.pop & Array.find boxed optionals (VM === AOT)', async () => {
+  const src = `
+export function main(): i32 {
+  const arr: number[] = [5];
+  if (typeof arr.pop() !== "number") return 1;
+  if (typeof arr.pop() !== "undefined") return 2;
+  if (typeof arr.find((x: number) => x > 10) !== "undefined") return 3;
+  return 42;
+}`;
+  await assertVmAndAotParity(src, 'main', 42);
+});
+
+test('Stdlib Parity: typeof on Box|null, T|undefined & function returning union (VM === AOT)', async () => {
+  const src = `
+function maybeInc(x: i32): i32 | undefined {
+  if (x > 0) return x + 1;
+  return undefined;
+}
+export function main(): i32 {
+  const boxPresent: number | null = 7;
+  const boxAbsent: number | null = null;
+  const strPresent: string | null = "ok";
+  const strAbsent: string | null = null;
+  const undefAbsent: number | undefined = undefined;
+  const undefPresent: number | undefined = 9;
+  const fnRef: (x: i32) => i32 | undefined = maybeInc;
+  if (typeof boxPresent !== "number") return 1;
+  if (typeof boxAbsent !== "object") return 2;
+  if (typeof strPresent !== "string") return 3;
+  if (typeof strAbsent !== "object") return 4;
+  if (typeof undefAbsent !== "undefined") return 5;
+  if (typeof undefPresent !== "number") return 6;
+  if (typeof fnRef !== "function") return 7;
+  return 42;
+}`;
+  await assertVmAndAotParity(src, 'main', 42);
+});
+
+test('Stdlib Parity: boxedOptExprs lexical scoping across blocks and arrows (VM === AOT)', async () => {
+  const src = `
+export function main(): i32 {
+  const m = new Map<string, number>();
+  m.set("a", 10);
+  const val = m.get("missing");
+  if (typeof val !== "undefined") return 1;
+  const checkNull = (val: number | null): string => typeof val;
+  if (checkNull(null) !== "object") return 2;
+  if (checkNull(7) !== "number") return 3;
+  if (true) {
+    const val: number | null = null;
+    if (typeof val !== "object") return 4;
+  }
+  if (typeof val !== "undefined") return 5;
+  return 42;
+}`;
+  await assertVmAndAotParity(src, 'main', 42);
+});
+
+test('Stdlib Parity: boxedOptExprs let reassignment (parens/ternary) & Array HOF param shadowing (VM === AOT)', async () => {
+  const src = `
+export function main(): i32 {
+  const m = new Map<string, number>();
+  m.set("a", 10);
+  let val = m.get("missing");
+  val = (7);
+  if (typeof val !== "number") return 1;
+  val = true ? 9 : 10;
+  if (typeof val !== "number") return 2;
+  val = undefined;
+  if (typeof val !== "undefined") return 3;
+  const nums: number[] = [1, 2, 3];
+  const mapped = nums.map((val: number) => val + 1);
+  if (mapped[0] !== 2) return 4;
+  return 42;
+}`;
+  await assertVmAndAotParity(src, 'main', 42);
+});
+
+test('Stdlib Parity: typeof on >2-member union with undefined & call side effect (VM === AOT)', async () => {
+  const src = `
+class Box {
+  x: i32 = 1;
+}
+let sideCount: i32 = 0;
+function bumpAndReturn(): i32 {
+  sideCount = sideCount + 1;
+  return 7;
+}
+function makeBox(): Box {
+  sideCount = sideCount + 10;
+  return new Box();
+}
+export function main(): i32 {
+  const u1: Box | null | undefined = undefined;
+  const u2: Box | null | undefined = null;
+  const u3: Box | null | undefined = new Box();
+  if (typeof u1 !== "undefined") return 1;
+  if (typeof u2 !== "object") return 2;
+  if (typeof u3 !== "object") return 3;
+  if (typeof (bumpAndReturn()) !== "number") return 4;
+  if (typeof (++sideCount) !== "number") return 5;
+  if (typeof makeBox() !== "object") return 6;
+  if (sideCount !== 12) return 7;
+  return 42;
+}`;
+  await assertVmAndAotParity(src, 'main', 42);
+});
+
+test('Stdlib Parity: narrowed unannotated Box|null, nested ternary in boxed-opt, & destructuring shadow (VM === AOT)', async () => {
+  const src = `
+function maybeNum(flag: bool): number | null {
+  return flag ? 15 : null;
+}
+export function main(): i32 {
+  const x = maybeNum(true);
+  let out: number | null = null;
+  if (x !== null) {
+    out = x;
+  }
+  if ((out ?? 0) !== 15) return 1;
+
+  const m = new Map<string, number>();
+  m.set("a", 20);
+  const res = false ? m.get("a") : (true ? 7 : 8);
+  if (typeof res !== "number" || (res ?? 0) !== 7) return 2;
+
+  const val = m.get("missing");
+  if (true) {
+    const p = { val: 5 };
+    const { val } = p;
+    if (typeof val !== "number" || val !== 5) return 3;
+  }
+  if (true) {
+    const arr: number[] = [9];
+    const [val] = arr;
+    if (typeof val !== "number" || val !== 9) return 4;
+  }
+  if (typeof val !== "undefined") return 5;
+  return 42;
 }`;
   await assertVmAndAotParity(src, 'main', 42);
 });

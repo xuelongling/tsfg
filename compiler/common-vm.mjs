@@ -543,6 +543,12 @@ export class CommonCoreVm {
             if (recv.tag !== TAG.array) { this.setTrap(TRAP.invalid_handle, op.anchor); return { kind: 'trap' }; }
             const arr = this.arrays[Number(recv.payload) - 1];
             if (!arr || idx > arr.items.length) { this.setTrap(TRAP.bounds, op.anchor); return { kind: 'trap' }; }
+            // ADR-0020: forbid structural growth (append) or writer conflict during active ReadSpan borrow;
+            // serial writes to existing elements remain visible to ReadSpan views.
+            if (arr.activeWriter || (idx === arr.items.length && arr.activeReaders > 0)) {
+              this.setTrap(TRAP.borrow_conflict, op.anchor);
+              return { kind: 'trap' };
+            }
             if (idx === arr.items.length) arr.items.push(val);
             else arr.items[idx] = val;
           } else if (n === 'tsfg_program.enter_handler' || n === 'tsfg_program.finally_enter') {

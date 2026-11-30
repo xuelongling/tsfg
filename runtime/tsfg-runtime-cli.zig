@@ -4,7 +4,7 @@
 //!   - `--version` / `--info` (reports ABI version, CPU target, subsystems)
 //!   - `--verify <bc-file>` (strict R05 bytecode verification)
 //!   - `--run <bc-file> <fn_idx> [--init-fns i0,i1] [--args ...] [--frames N] [--profile-trace]`
-//!   - `--serve <bc-file> [--init-fns i0,i1] [--exports name:idx:sig,...]`
+//!   - `--serve <bc-file> [--init-fns i0,i1] [--exports name=idx=sig,...]`
 //!     Persistent JSON-RPC live runtime supporting zero-restart function-level hot reload
 //!     (both verified R05 bytecode patches and native AOT `.dll`/`.so` patches, signature
 //!     contract enforcement, and instant rollback while preserving module globals & GC heap).
@@ -87,14 +87,55 @@ const ServeReq = struct {
     sha256: ?[]const u8 = null,
     symbol: ?[]const u8 = null,
     sigHash: ?[]const u8 = null,
+    effectHash: ?[]const u8 = null,
+    captureLayoutHash: ?[]const u8 = null,
+    staticSchemaHash: ?[]const u8 = null,
+    abiHash: ?[]const u8 = null,
+    targetTriple: ?[]const u8 = null,
     codeVersion: ?u64 = null,
 };
 
-fn resolveTargetFnIdx(exports: []const ExportBinding, req: ServeReq) ?u32 {
-    if (req.fnIdx) |idx| return idx;
+fn buildPatchContract(req: ServeReq) engine.vm.PatchContract {
+    return .{
+        .sig_hash = req.sigHash orelse "",
+        .effect_hash = req.effectHash orelse "",
+        .capture_layout_hash = req.captureLayoutHash orelse "",
+        .static_schema_hash = req.staticSchemaHash orelse "",
+        .abi_hash = req.abiHash orelse "",
+        .target_triple = req.targetTriple orelse "",
+    };
+}
+
+fn readNextLine(reader: anytype, allocator: std.mem.Allocator, line_buf: *std.ArrayListUnmanaged(u8)) !bool {
+    while (true) {
+        line_buf.clearRetainingCapacity();
+        var saw_any = false;
+        while (true) {
+            var byte_slice: [1]u8 = undefined;
+            const got = reader.interface.readSliceShort(&byte_slice) catch 0;
+            if (got == 0) break;
+            saw_any = true;
+            if (byte_slice[0] == '\n') break;
+            if (byte_slice[0] != '\r') {
+                try line_buf.append(allocator, byte_slice[0]);
+            }
+        }
+        if (line_buf.items.len > 0) return true;
+        if (!saw_any) return false;
+    }
+}
+
+fn resolveTargetFnIdx(exports: []const ExportBinding, req: ServeReq, fn_count: usize) ?u32 {
+    if (req.fnIdx) |idx| {
+        if (idx >= fn_count) return null;
+        return idx;
+    }
     if (req.@"fn") |name| {
         for (exports) |ex| {
-            if (std.mem.eql(u8, ex.name, name)) return ex.fn_idx;
+            if (std.mem.eql(u8, ex.name, name)) {
+                if (ex.fn_idx >= fn_count) return null;
+                return ex.fn_idx;
+            }
         }
     }
     return null;
@@ -129,17 +170,26 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
             var it = std.mem.splitScalar(u8, args[ai], ',');
             while (it.next()) |entry| {
                 if (entry.len == 0) continue;
-                // Format: name=idx or name=idx=sha256:...
+                // Format: name=idx or name=idx=sigHash[=effectHash=captureHash=staticSchemaHash]
                 var parts = std.mem.splitScalar(u8, entry, '=');
-                const name = parts.next() orelse continue;
-                const idx_s = parts.next() orelse continue;
-                const sig_opt = parts.next();
+                const name = parts.next() orelse return error.InvalidExportBinding;
+                const idx_s = parts.next() orelse return error.InvalidExportBinding;
+                if (name.len == 0 or idx_s.len == 0) return error.InvalidExportBinding;
+                const sig_opt = parts.next() orelse "";
+                const eff_opt = parts.next() orelse "";
+                const cap_opt = parts.next() orelse "";
+                const schema_opt = parts.next() orelse "";
+                if (parts.next() != null) return error.InvalidExportBinding;
                 const fn_idx = try std.fmt.parseInt(u32, idx_s, 10);
+                if (fn_idx >= inst.mod.functions.len) return error.InvalidFunctionIndex;
                 try export_bindings.append(allocator, .{ .name = name, .fn_idx = fn_idx });
-                if (sig_opt) |sig| {
-                    if (sig.len == 71) {
-                        inst.registerFunctionSignature(fn_idx, sig) catch {};
-                    }
+                if (sig_opt.len > 0 or eff_opt.len > 0 or cap_opt.len > 0 or schema_opt.len > 0) {
+                    try inst.registerFunctionContract(fn_idx, .{
+                        .sig_hash = sig_opt,
+                        .effect_hash = eff_opt,
+                        .capture_layout_hash = cap_opt,
+                        .static_schema_hash = schema_opt,
+                    });
                 }
             }
         }
@@ -166,36 +216,7 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
     var read_chunk: [1024]u8 = undefined;
     var reader = stdin_file.reader(io, &read_chunk);
 
-    while (true) {
-        line_buf.clearRetainingCapacity();
-        while (true) {
-            var byte_slice: [1]u8 = undefined;
-            const got = reader.interface.readSliceShort(&byte_slice) catch 0;
-            if (got == 0) break;
-            if (byte_slice[0] == '\n') break;
-            if (byte_slice[0] != '\r') {
-                try line_buf.append(allocator, byte_slice[0]);
-            }
-        }
-        if (line_buf.items.len == 0) {
-            // Check EOF
-            if (reader.interface.bufferedLen() == 0) {
-                var probe: [1]u8 = undefined;
-                const p = reader.interface.readSliceShort(&probe) catch 0;
-                if (p == 0) break;
-                if (probe[0] != '\n' and probe[0] != '\r') {
-                    try line_buf.append(allocator, probe[0]);
-                    while (true) {
-                        var b2: [1]u8 = undefined;
-                        const g2 = reader.interface.readSliceShort(&b2) catch 0;
-                        if (g2 == 0 or b2[0] == '\n') break;
-                        if (b2[0] != '\r') try line_buf.append(allocator, b2[0]);
-                    }
-                } else continue;
-            } else continue;
-        }
-        if (line_buf.items.len == 0) break;
-
+    while (try readNextLine(&reader, allocator, &line_buf)) {
         out.clearRetainingCapacity();
         const parsed = std.json.parseFromSlice(ServeReq, allocator, line_buf.items, .{ .ignore_unknown_fields = true }) catch |err| {
             try out.print(allocator, "{{\"ok\":false,\"error\":\"json-parse:{s}\"}}\n", .{@errorName(err)});
@@ -214,8 +235,8 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
         if (std.mem.eql(u8, req.op, "status")) {
             try out.print(
                 allocator,
-                "{{\"ok\":true,\"patches\":{d},\"rejections\":{d},\"rollbacks\":{d},\"gcMinor\":{d},\"gcRelocated\":{d},\"slots\":[",
-                .{ inst.total_hot_patches, inst.total_hot_rejections, inst.total_hot_rollbacks, eng.rt.gc.stats.minor_collections, eng.rt.gc.stats.objects_relocated },
+                "{{\"ok\":true,\"patches\":{d},\"rejections\":{d},\"rollbacks\":{d},\"reclaimed\":{d},\"gcMinor\":{d},\"gcRelocated\":{d},\"slots\":[",
+                .{ inst.total_hot_patches, inst.total_hot_rejections, inst.total_hot_rollbacks, inst.total_patches_reclaimed, eng.rt.gc.stats.minor_collections, eng.rt.gc.stats.objects_relocated },
             );
             for (export_bindings.items, 0..) |ex, ei| {
                 if (ei > 0) try out.append(allocator, ',');
@@ -233,7 +254,17 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
             continue;
         }
 
-        const target_idx = resolveTargetFnIdx(export_bindings.items, req) orelse {
+        const is_known_fn_op = std.mem.eql(u8, req.op, "call") or
+            std.mem.eql(u8, req.op, "patch_bc") or
+            std.mem.eql(u8, req.op, "patch_native") or
+            std.mem.eql(u8, req.op, "rollback");
+        if (!is_known_fn_op) {
+            try out.appendSlice(allocator, "{\"ok\":false,\"error\":\"unknown-op\"}\n");
+            try writeStdout(io, out.items);
+            continue;
+        }
+
+        const target_idx = resolveTargetFnIdx(export_bindings.items, req, inst.mod.functions.len) orelse {
             try out.appendSlice(allocator, "{\"ok\":false,\"error\":\"unknown-function\"}\n");
             try writeStdout(io, out.items);
             continue;
@@ -242,17 +273,19 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
         if (std.mem.eql(u8, req.op, "call")) {
             var call_args: std.ArrayListUnmanaged(engine.vm.TypedVal) = .empty;
             defer call_args.deinit(allocator);
+            var arg_err = false;
             if (req.args) |raw_args| {
                 for (raw_args) |tok| {
                     const tv = parseArgToken(inst, allocator, tok) catch {
                         try out.appendSlice(allocator, "{\"ok\":false,\"error\":\"invalid-arg\"}\n");
                         try writeStdout(io, out.items);
-                        call_args.clearRetainingCapacity();
+                        arg_err = true;
                         break;
                     };
                     try call_args.append(allocator, tv);
                 }
             }
+            if (arg_err) continue;
             var str_buf: std.ArrayListUnmanaged(u8) = .empty;
             defer str_buf.deinit(allocator);
             const res = inst.callFunction(inst.mod.functions[target_idx].function_id, call_args.items, .{}, &str_buf);
@@ -292,9 +325,9 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
             };
             defer allocator.free(p_bytes);
             const p_idx = req.patchFnIdx orelse 0;
-            const sig = req.sigHash orelse "";
+            const contract = buildPatchContract(req);
             const ver = req.codeVersion orelse (inst.hot_slots[target_idx].current.code_version + 1);
-            inst.patchFunctionBytecode(target_idx, p_bytes, p_idx, sig, ver) catch |err| {
+            inst.patchFunctionBytecode(target_idx, p_bytes, p_idx, contract, ver) catch |err| {
                 try out.print(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
                 try writeStdout(io, out.items);
                 continue;
@@ -323,9 +356,9 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
             const sym_z = try allocator.dupeZ(u8, sym_s);
             defer allocator.free(sym_z);
             const expected_sha = req.sha256 orelse "";
-            const sig = req.sigHash orelse "";
+            const contract = buildPatchContract(req);
             const ver = req.codeVersion orelse (inst.hot_slots[target_idx].current.code_version + 1);
-            inst.patchFunctionNative(target_idx, dll_path, expected_sha, sym_z, sig, ver, io) catch |err| {
+            inst.patchFunctionNative(target_idx, dll_path, expected_sha, sym_z, contract, ver, io) catch |err| {
                 try out.print(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
                 try writeStdout(io, out.items);
                 continue;
@@ -341,7 +374,7 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
         }
 
         if (std.mem.eql(u8, req.op, "rollback")) {
-            const restored = inst.rollbackFunction(target_idx) catch |err| {
+            const restored_ver = inst.rollbackFunction(target_idx) catch |err| {
                 try out.print(allocator, "{{\"ok\":false,\"error\":\"{s}\"}}\n", .{@errorName(err)});
                 try writeStdout(io, out.items);
                 continue;
@@ -349,8 +382,8 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
             const sl = &inst.hot_slots[target_idx];
             try out.print(
                 allocator,
-                "{{\"ok\":true,\"fnIdx\":{d},\"codeVersion\":{d},\"tier\":\"{s}\"}}\n",
-                .{ target_idx, restored, @tagName(sl.current.tier) },
+                "{{\"ok\":true,\"fnIdx\":{d},\"codeVersion\":{d},\"tier\":\"{s}\",\"reclaimed\":{d}}}\n",
+                .{ target_idx, restored_ver, @tagName(sl.current.tier), inst.total_patches_reclaimed },
             );
             try writeStdout(io, out.items);
             continue;

@@ -867,10 +867,15 @@ export function lowerCommonCoreToR05Bytecode(mlirText, opts = {}) {
   }
 
   // Serialize to TSFGR05B binary wire format (v1 if no string pool, v2 if string pool non-empty)
+  const toDigest32 = (v, fallbackLabel) => {
+    if (v instanceof Uint8Array && v.length === 32) return Buffer.from(v);
+    if (typeof v === 'string' && /^sha256:[0-9a-f]{64}$/.test(v)) return Buffer.from(v.slice(7), 'hex');
+    return sha256Raw(v ?? fallbackLabel);
+  };
   const wireVer = strPool.length > 0 ? 2 : 1;
-  const moduleId = sha256Raw(opts.moduleId ?? 'tsfg.r05.module');
-  const abiHash = sha256Raw(opts.abiHash ?? 'tsfg.r05.win64_c');
-  const staticSchemaHash = sha256Raw(opts.staticSchemaHash ?? 'tsfg.r05.schema.v1');
+  const moduleId = toDigest32(opts.moduleId, 'tsfg.r05.module');
+  const abiHash = toDigest32(opts.abiHash, 'tsfg.r05.win64_c');
+  const staticSchemaHash = toDigest32(opts.staticSchemaHash, 'tsfg.r05.schema.v1');
 
   const payloadChunks = [moduleId, abiHash, staticSchemaHash];
   writeU64(payloadChunks, opts.codeVersion ?? 1);
@@ -924,5 +929,14 @@ export function lowerCommonCoreToR05Bytecode(mlirText, opts = {}) {
   for (const [name, fid] of mod.exportsByName.entries()) {
     exportsByName.set(name, fnIdxById.get(fid));
   }
-  return { abiHash, bytes, exportsByName, initFnIndex, initFnIndices, functions: compiledFns };
+  return {
+    abiHash,
+    staticSchemaHash,
+    globalCount: mod.globalsById.size,
+    bytes,
+    exportsByName,
+    initFnIndex,
+    initFnIndices,
+    functions: compiledFns,
+  };
 }

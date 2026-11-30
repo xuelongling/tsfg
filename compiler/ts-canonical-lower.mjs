@@ -256,18 +256,101 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
     mathSign: false,
   };
 
+  const SCALAR_BOX_SPECS = Object.freeze({
+    f64: { boxCls: '__TsfgBox_f64', helperKey: 'f64Box', init: '0', unboxFn: '__tsfg_unbox_f64', typeofFn: '__tsfg_typeof_f64', typeofOptFn: '__tsfg_typeof_opt_f64', typeofName: 'number' },
+    string: { boxCls: '__TsfgBox_string', helperKey: 'strBox', init: '""', unboxFn: '__tsfg_unbox_string', typeofFn: '__tsfg_typeof_string', typeofOptFn: '__tsfg_typeof_opt_string', typeofName: 'string' },
+    bool: { boxCls: '__TsfgBox_bool', helperKey: 'boolBox', init: 'false', unboxFn: '__tsfg_unbox_bool', typeofFn: '__tsfg_typeof_bool', typeofOptFn: '__tsfg_typeof_opt_bool', typeofName: 'boolean' },
+  });
+
+  function scalarBoxSpec(t) {
+    const spec = SCALAR_BOX_SPECS[t];
+    if (!spec) return null;
+    needsHelper[spec.helperKey] = true;
+    return spec;
+  }
+
   function scalarBoxClass(t) {
-    if (t === 'f64') { needsHelper.f64Box = true; return '__TsfgBox_f64'; }
-    if (t === 'string') { needsHelper.strBox = true; return '__TsfgBox_string'; }
-    if (t === 'bool') { needsHelper.boolBox = true; return '__TsfgBox_bool'; }
-    return null;
+    return scalarBoxSpec(t)?.boxCls ?? null;
   }
 
   function unboxNullableType(tsfgType) {
-    if (tsfgType === '__TsfgBox_f64 | null') return { boxCls: '__TsfgBox_f64', scalarType: 'f64' };
-    if (tsfgType === '__TsfgBox_string | null') return { boxCls: '__TsfgBox_string', scalarType: 'string' };
-    if (tsfgType === '__TsfgBox_bool | null') return { boxCls: '__TsfgBox_bool', scalarType: 'bool' };
+    for (const [scalarType, spec] of Object.entries(SCALAR_BOX_SPECS)) {
+      if (tsfgType === `${spec.boxCls} | null`) {
+        return { boxCls: spec.boxCls, scalarType, spec };
+      }
+    }
     return null;
+  }
+
+  function stripOuterParens(s) {
+    let cur = (s ?? '').trim();
+    while (cur.startsWith('(') && cur.endsWith(')')) {
+      let depth = 0;
+      let wrapsAll = true;
+      for (let i = 0; i < cur.length; i++) {
+        if (cur[i] === '(') depth++;
+        else if (cur[i] === ')') {
+          depth--;
+          if (depth === 0 && i < cur.length - 1) {
+            wrapsAll = false;
+            break;
+          }
+        }
+      }
+      if (!wrapsAll) break;
+      cur = cur.slice(1, -1).trim();
+    }
+    return cur;
+  }
+
+  function isTopLevelFunctionType(typeStr) {
+    const cur = stripOuterParens(typeStr);
+    if (!cur.startsWith('(')) return false;
+    let depth = 0;
+    for (let i = 0; i < cur.length; i++) {
+      if (cur[i] === '(') depth++;
+      else if (cur[i] === ')') {
+        depth--;
+        if (depth === 0) {
+          return cur.slice(i + 1).trimStart().startsWith('=>');
+        }
+      }
+    }
+    return false;
+  }
+
+  function splitTopLevelUnion(typeStr) {
+    const cur = (typeStr ?? '').trim();
+    if (!cur) return [];
+    if (isTopLevelFunctionType(cur)) return [cur];
+    const parts = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < cur.length; i++) {
+      const ch = cur[i];
+      if (ch === '(' || ch === '<' || ch === '[' || ch === '{') depth++;
+      else if (ch === ')' || ch === '>' || ch === ']' || ch === '}') depth = Math.max(0, depth - 1);
+      else if (ch === '|' && depth === 0) {
+        const seg = cur.slice(start, i).trim();
+        if (seg) parts.push(seg);
+        start = i + 1;
+      }
+    }
+    const tail = cur.slice(start).trim();
+    if (tail) parts.push(tail);
+    return parts;
+  }
+
+  function emitArrayCopyLoop(preludeStmts, dstVar, srcVar, isF64Boxed, startExpr = '0', endExpr = null) {
+    const idxVar = fresh('acpy');
+    const copyExpr = isF64Boxed ? `new __TsfgBox_f64(${srcVar}[${idxVar}].v)` : `${srcVar}[${idxVar}]`;
+    preludeStmts.push(`let ${idxVar}: u32 = ${startExpr};`);
+    if (endExpr) {
+      preludeStmts.push(`const __end_${idxVar}: u32 = ${endExpr};`);
+      preludeStmts.push(`while (${idxVar} < __end_${idxVar} && ${idxVar} < ${srcVar}.length) { ${dstVar}[${dstVar}.length] = ${copyExpr}; ${idxVar} = ${idxVar} + 1; }`);
+    } else {
+      preludeStmts.push(`while (${idxVar} < ${srcVar}.length) { ${dstVar}[${dstVar}.length] = ${copyExpr}; ${idxVar} = ${idxVar} + 1; }`);
+    }
   }
 
   function normalizeScalarNullUnion(parts) {
@@ -284,6 +367,21 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
 
   // Maps lowered expression text / temp var name to `{ boxCls, scalarType }` when it evaluates to `Box | null`
   const boxedOptExprs = new Map();
+  // Tracks synthesized ternary temps already emitted with `Box | null` storage type (unique monotonic names)
+  const boxedNullableTemps = new Set();
+
+  function withBoxedOptScope(shadowedNames, fn) {
+    const saved = new Map(boxedOptExprs);
+    if (shadowedNames) {
+      for (const name of shadowedNames) boxedOptExprs.delete(name);
+    }
+    try {
+      return fn();
+    } finally {
+      boxedOptExprs.clear();
+      for (const [k, v] of saved.entries()) boxedOptExprs.set(k, v);
+    }
+  }
 
   function nonNullishCondition(varName, tsfgType) {
     const parts = (tsfgType ?? '').split('|').map((s) => s.trim());
@@ -745,6 +843,18 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
   }
 
   function inferExprType(expr, sf, subst) {
+    if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) {
+      const sig = checker.getSignatureFromDeclaration(expr);
+      const retT = typeNodeToTsfg(expr.type, sf, subst)
+        ?? (sig ? tsTypeToTsfg(sig.getReturnType(), sf, subst) : 'void');
+      const params = expr.parameters.map((p, idx) => {
+        const pName = ts.isIdentifier(p.name) ? p.name.text : `p${idx}`;
+        const pType = typeNodeToTsfg(p.type, sf, subst)
+          ?? (p.initializer ? inferExprType(p.initializer, sf, subst) : tsTypeToTsfg(checker.getTypeAtLocation(p), sf, subst));
+        return `${pName}: ${pType}`;
+      });
+      return `(${params.join(', ')}) => ${retT}`;
+    }
     if (ts.isIdentifier(expr)) {
       const sym = checker.getSymbolAtLocation(expr);
       const decl = sym?.valueDeclaration;
@@ -794,6 +904,48 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
     return out;
   }
 
+  function inferStorageType(exprNode, sf, subst) {
+    let raw = exprNode;
+    while (raw && ts.isParenthesizedExpression(raw)) raw = raw.expression;
+    if (!raw) return null;
+    if (ts.isIdentifier(raw)) {
+      const sym = checker.getSymbolAtLocation(raw);
+      const decl = sym?.valueDeclaration;
+      if (decl && (ts.isVariableDeclaration(decl) || ts.isParameter(decl) || ts.isPropertyDeclaration(decl))) {
+        if (decl.type) {
+          const explicit = typeNodeToTsfg(decl.type, decl.getSourceFile(), subst);
+          if (explicit) return explicit;
+        }
+        return tsTypeToTsfg(checker.getTypeOfSymbolAtLocation(sym, decl), decl.getSourceFile(), subst);
+      }
+    }
+    return inferExprType(raw, sf, subst);
+  }
+
+  function boxIfNeededForNullable(code, exprNode, expectedType, sf, subst) {
+    const ub = unboxNullableType(expectedType);
+    if (!ub) return code;
+    const bare = stripOuterParens(code);
+    if (bare === 'null') return code;
+    if (bare === 'undefined') return 'null';
+    if (boxedOptExprs.has(code) || boxedOptExprs.has(bare) || boxedNullableTemps.has(bare) || bare.startsWith(`new ${ub.boxCls}(`)) {
+      return code;
+    }
+    const actualT = inferStorageType(exprNode, sf, subst);
+    if (actualT === ub.scalarType) {
+      return `new ${ub.boxCls}(${code})`;
+    }
+    return code;
+  }
+
+  function lowerSimpleAssignment(leftExpr, rightExpr, sf, subst, preludeStmts) {
+    const lBox = ts.isIdentifier(leftExpr) ? boxedOptExprs.get(leftExpr.text) : null;
+    const lType = lBox ? `${lBox.boxCls} | null` : inferExprType(leftExpr, sf, subst);
+    const l = lowerExpr(leftExpr, sf, subst, preludeStmts, lType);
+    const r = boxIfNeededForNullable(lowerExpr(rightExpr, sf, subst, preludeStmts, lType), rightExpr, lType, sf, subst);
+    return { l, r };
+  }
+
   function lowerExprAsStatement(expr, sf, subst, preludeStmts) {
     if (ts.isPrefixUnaryExpression(expr) || ts.isPostfixUnaryExpression(expr)) {
       const op = ts.tokenToString(expr.operator);
@@ -828,9 +980,7 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
             return `${obj}.${setter}(${r});`;
           }
         }
-        const lType = inferExprType(expr.left, sf, subst);
-        const l = lowerExpr(expr.left, sf, subst, preludeStmts, lType);
-        const r = lowerExpr(expr.right, sf, subst, preludeStmts, lType);
+        const { l, r } = lowerSimpleAssignment(expr.left, expr.right, sf, subst, preludeStmts);
         return `${l} = ${r};`;
       }
     }
@@ -908,14 +1058,96 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
       return `(${lowerExpr(expr.expression, sf, subst, preludeStmts, expectedType)})!`;
     }
 
-    // `typeof expr` -> compile-time static typeof resolution from TypeChecker
+    // `typeof expr` -> static typeof resolution + dynamic null/undefined check for nullable/optional scalars
     if (ts.isTypeOfExpression(expr)) {
       const innerT = inferExprType(expr.expression, sf, subst);
-      if (INT_SCALARS.has(innerT) || FLOAT_SCALARS.has(innerT)) return '"number"';
-      if (innerT === 'string') return '"string"';
-      if (innerT === 'bool') return '"boolean"';
-      if (innerT === 'undefined' || innerT === 'void') return '"undefined"';
-      if (innerT.includes('=>')) return '"function"';
+      const unwrapParens = (n) => {
+        let cur = n;
+        while (cur && ts.isParenthesizedExpression(cur)) cur = cur.expression;
+        return cur;
+      };
+      const rawOp = unwrapParens(expr.expression);
+      const isPureOperand = rawOp && (
+        ts.isIdentifier(rawOp) ||
+        ts.isNumericLiteral(rawOp) ||
+        ts.isStringLiteral(rawOp) ||
+        ts.isNoSubstitutionTemplateLiteral(rawOp) ||
+        rawOp.kind === ts.SyntaxKind.TrueKeyword ||
+        rawOp.kind === ts.SyntaxKind.FalseKeyword ||
+        rawOp.kind === ts.SyntaxKind.NullKeyword
+      );
+      const isStmtOperand = rawOp && (
+        ts.isCallExpression(rawOp) ||
+        ts.isNewExpression(rawOp) ||
+        ts.isPostfixUnaryExpression(rawOp) ||
+        (ts.isPrefixUnaryExpression(rawOp) && (rawOp.operator === ts.SyntaxKind.PlusPlusToken || rawOp.operator === ts.SyntaxKind.MinusMinusToken)) ||
+        (ts.isBinaryExpression(rawOp) && (
+          rawOp.operatorToken.kind === ts.SyntaxKind.EqualsToken ||
+          rawOp.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken ||
+          rawOp.operatorToken.kind === ts.SyntaxKind.MinusEqualsToken ||
+          rawOp.operatorToken.kind === ts.SyntaxKind.AsteriskEqualsToken ||
+          rawOp.operatorToken.kind === ts.SyntaxKind.SlashEqualsToken ||
+          rawOp.operatorToken.kind === ts.SyntaxKind.PercentEqualsToken
+        ))
+      );
+      const emitSideEffectsForStatic = () => {
+        if (isPureOperand) return;
+        if (innerT === 'void' || isStmtOperand) {
+          preludeStmts.push(lowerExprAsStatement(rawOp, sf, subst, preludeStmts));
+        } else {
+          const code = lowerExpr(expr.expression, sf, subst, preludeStmts, innerT);
+          const disc = fresh('todisc');
+          preludeStmts.push(`const ${disc}: ${innerT} = ${code};`);
+        }
+      };
+      const staticTypeof = isTopLevelFunctionType(innerT) ? '"function"'
+        : (INT_SCALARS.has(innerT) || FLOAT_SCALARS.has(innerT)) ? '"number"'
+        : innerT === 'string' ? '"string"'
+        : innerT === 'bool' ? '"boolean"'
+        : (innerT === 'undefined' || innerT === 'void') ? '"undefined"'
+        : null;
+      if (staticTypeof) {
+        emitSideEffectsForStatic();
+        return staticTypeof;
+      }
+      const innerCode = lowerExpr(expr.expression, sf, subst, preludeStmts, innerT);
+      const boxedOpt = boxedOptExprs.get(innerCode) ?? boxedOptExprs.get(stripOuterParens(innerCode));
+      if (boxedOpt) {
+        const spec = SCALAR_BOX_SPECS[boxedOpt.scalarType];
+        if (spec) {
+          needsHelper[spec.helperKey] = true;
+          return `${spec.typeofOptFn}(${innerCode})`;
+        }
+      }
+      const ub = unboxNullableType(innerT);
+      if (ub) {
+        needsHelper[ub.spec.helperKey] = true;
+        return `${ub.spec.typeofFn}(${innerCode})`;
+      }
+      const uParts = splitTopLevelUnion(innerT);
+      if (uParts.length >= 2 && uParts.includes('undefined')) {
+        const nonUndef = uParts.filter((p) => p !== 'undefined').map((p) => stripOuterParens(p));
+        const typeofCategory = (part) => {
+          if (INT_SCALARS.has(part) || FLOAT_SCALARS.has(part)) return 'number';
+          if (part === 'string') return 'string';
+          if (part === 'bool') return 'boolean';
+          if (isTopLevelFunctionType(part)) return 'function';
+          return 'object';
+        };
+        const cats = [...new Set(nonUndef.map(typeofCategory))];
+        if (cats.length === 1) {
+          const tmpV = fresh('tov');
+          const outV = fresh('tor');
+          preludeStmts.push(`const ${tmpV}: ${innerT} = ${innerCode};`);
+          preludeStmts.push(`let ${outV}: string = "undefined";`);
+          preludeStmts.push(`if (${tmpV} !== undefined) { ${outV} = "${cats[0]}"; }`);
+          return outV;
+        }
+      }
+      if (!isPureOperand) {
+        const disc = fresh('todisc');
+        preludeStmts.push(`const ${disc}: ${innerT} = ${innerCode};`);
+      }
       return '"object"';
     }
 
@@ -931,13 +1163,32 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
       const resType = expectedType ?? inferExprType(expr, sf, subst);
       const tmp = fresh('tern');
       const condCode = lowerExpr(expr.condition, sf, subst, preludeStmts, 'bool');
-      const thenPre = [];
-      const thenVal = lowerExpr(expr.whenTrue, sf, subst, thenPre, resType);
-      const elsePre = [];
-      const elseVal = lowerExpr(expr.whenFalse, sf, subst, elsePre, resType);
-      const def = defaultInitializerForType(resType);
+      let thenPre = [];
+      let thenRaw = lowerExpr(expr.whenTrue, sf, subst, thenPre, resType);
+      let elsePre = [];
+      let elseRaw = lowerExpr(expr.whenFalse, sf, subst, elsePre, resType);
+      const thenBox = boxedOptExprs.get(thenRaw) ?? boxedOptExprs.get(stripOuterParens(thenRaw));
+      const elseBox = boxedOptExprs.get(elseRaw) ?? boxedOptExprs.get(stripOuterParens(elseRaw));
+      const optBox = thenBox ?? elseBox;
+      const promotedBox = Boolean(optBox && !unboxNullableType(resType));
+      const effResType = promotedBox ? `${optBox.boxCls} | null` : resType;
+      if (promotedBox) {
+        if (!thenBox) {
+          thenPre = [];
+          thenRaw = lowerExpr(expr.whenTrue, sf, subst, thenPre, effResType);
+        }
+        if (!elseBox) {
+          elsePre = [];
+          elseRaw = lowerExpr(expr.whenFalse, sf, subst, elsePre, effResType);
+        }
+      }
+      const thenVal = boxIfNeededForNullable(thenRaw, expr.whenTrue, effResType, sf, subst);
+      const elseVal = boxIfNeededForNullable(elseRaw, expr.whenFalse, effResType, sf, subst);
+      const def = defaultInitializerForType(effResType);
       preludeStmts.push(`let ${tmp}: ${def.type} = ${def.init};`);
       preludeStmts.push(`if (${condCode}) {\n${thenPre.join('\n')}\n${tmp} = ${thenVal};\n} else {\n${elsePre.join('\n')}\n${tmp} = ${elseVal};\n}`);
+      if (optBox) boxedOptExprs.set(tmp, optBox);
+      if (unboxNullableType(effResType)) boxedNullableTemps.add(tmp);
       return def.needsNonNull ? `(${tmp})!` : tmp;
     }
 
@@ -947,22 +1198,25 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
       const sig = checker.getSignatureFromDeclaration(expr);
       const retT = typeNodeToTsfg(expr.type, sf, subst)
         ?? (sig ? tsTypeToTsfg(sig.getReturnType(), sf, subst) : 'void');
+      const shadowed = [];
+      if (ts.isFunctionExpression(expr) && expr.name) shadowed.push(expr.name.text);
       const params = expr.parameters.map((p, idx) => {
         const pName = ts.isIdentifier(p.name) ? p.name.text : `p${idx}`;
+        shadowed.push(pName);
         const pType = typeNodeToTsfg(p.type, sf, subst)
           ?? (p.initializer ? inferExprType(p.initializer, sf, subst) : tsTypeToTsfg(checker.getTypeAtLocation(p), sf, subst));
         return `${pName}: ${pType}`;
       });
-      let bodyCode;
-      if (ts.isBlock(expr.body)) {
-        bodyCode = lowerBlockStatements(expr.body.statements, sf, subst, null);
-      } else {
+      const bodyCode = withBoxedOptScope(shadowed, () => {
+        if (ts.isBlock(expr.body)) {
+          return lowerBlockStatements(expr.body.statements, sf, subst, null);
+        }
         const bPre = [];
         const bVal = lowerExpr(expr.body, sf, subst, bPre, retT);
-        bodyCode = retT === 'void'
+        return retT === 'void'
           ? [...bPre, `${bVal};`].join('\n')
           : [...bPre, `return ${bVal};`].join('\n');
-      }
+      });
       preludeStmts.push(`function ${fnName}(${params.join(', ')}): ${retT} {\n${bodyCode}\n}`);
       return fnName;
     }
@@ -1059,11 +1313,8 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         if (ts.isSpreadElement(el)) {
           const srcCode = lowerExpr(el.expression, sf, subst, preludeStmts, arrType);
           const srcVar = fresh('spsrc');
-          const si = fresh('spi');
           preludeStmts.push(`const ${srcVar}: ${arrType} = ${srcCode};`);
-          preludeStmts.push(`let ${si}: u32 = 0;`);
-          const copyItem = isF64Boxed ? `new __TsfgBox_f64(${srcVar}[${si}].v)` : `${srcVar}[${si}]`;
-          preludeStmts.push(`while (${si} < ${srcVar}.length) { ${outVar}[${outVar}.length] = ${copyItem}; ${si} = ${si} + 1; }`);
+          emitArrayCopyLoop(preludeStmts, outVar, srcVar, isF64Boxed);
         } else {
           const code = lowerExpr(el, sf, subst, preludeStmts, isF64Boxed ? 'f64' : elemExpected);
           const wrapped = isF64Boxed ? `new __TsfgBox_f64(${code})` : code;
@@ -1241,7 +1492,7 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
             if (cbArg && ts.isArrowFunction(cbArg) && !ts.isBlock(cbArg.body) && cbArg.parameters.length >= 1 && ts.isIdentifier(cbArg.parameters[0].name)) {
               const pName = cbArg.parameters[0].name.text;
               const bPre = [];
-              const mapped = lowerExpr(cbArg.body, sf, subst, bPre, outElemType);
+              const mapped = withBoxedOptScope([pName], () => lowerExpr(cbArg.body, sf, subst, bPre, outElemType));
               const wrapped = outF64Boxed ? `new __TsfgBox_f64(${mapped})` : mapped;
               preludeStmts.push(`while (${idxVar} < ${arrVar}.length) {\nconst ${pName}: ${elemType} = ${elemRead};\n${bPre.join('\n')}\n${outVar}[${outVar}.length] = ${wrapped};\n${idxVar} = ${idxVar} + 1;\n}`);
             } else {
@@ -1263,7 +1514,7 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
             if (cbArg && ts.isArrowFunction(cbArg) && !ts.isBlock(cbArg.body) && cbArg.parameters.length >= 1 && ts.isIdentifier(cbArg.parameters[0].name)) {
               const pName = cbArg.parameters[0].name.text;
               const bPre = [];
-              const condCode = lowerExpr(cbArg.body, sf, subst, bPre, 'bool');
+              const condCode = withBoxedOptScope([pName], () => lowerExpr(cbArg.body, sf, subst, bPre, 'bool'));
               preludeStmts.push(`while (${idxVar} < ${arrVar}.length) {\nconst ${pName}: ${elemType} = ${elemRead};\n${bPre.join('\n')}\nif (${condCode}) { ${outVar}[${outVar}.length] = ${copyElem}; }\n${idxVar} = ${idxVar} + 1;\n}`);
             } else {
               const fnVar = fresh('cb');
@@ -1284,7 +1535,7 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
               const pAcc = cbArg.parameters[0].name.text;
               const pEl = cbArg.parameters[1].name.text;
               const bPre = [];
-              const nextVal = lowerExpr(cbArg.body, sf, subst, bPre, accType);
+              const nextVal = withBoxedOptScope([pAcc, pEl], () => lowerExpr(cbArg.body, sf, subst, bPre, accType));
               preludeStmts.push(`while (${idxVar} < ${arrVar}.length) {\nconst ${pAcc}: ${accType} = ${accVar};\nconst ${pEl}: ${elemType} = ${elemRead};\n${bPre.join('\n')}\n${accVar} = ${nextVal};\n${idxVar} = ${idxVar} + 1;\n}`);
             } else {
               const fnVar = fresh('cb');
@@ -1311,7 +1562,7 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
             if (cbArg && ts.isArrowFunction(cbArg) && !ts.isBlock(cbArg.body) && cbArg.parameters.length >= 1 && ts.isIdentifier(cbArg.parameters[0].name)) {
               const pName = cbArg.parameters[0].name.text;
               const bPre = [];
-              const condCode = lowerExpr(cbArg.body, sf, subst, bPre, 'bool');
+              const condCode = withBoxedOptScope([pName], () => lowerExpr(cbArg.body, sf, subst, bPre, 'bool'));
               preludeStmts.push(`while (${idxVar} < ${arrVar}.length && !${hitVar}) {\nconst ${pName}: ${elemType} = ${elemRead};\n${bPre.join('\n')}\nif (${condCode}) { ${assignHit(pName)} ${hitVar} = true; }\n${idxVar} = ${idxVar} + 1;\n}`);
             } else {
               const fnVar = fresh('cb');
@@ -1325,27 +1576,19 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
             const outVar = fresh('aslc');
             const stCode = expr.arguments[0] ? lowerExpr(expr.arguments[0], sf, subst, preludeStmts, 'u32') : '0';
             const enCode = expr.arguments[1] ? lowerExpr(expr.arguments[1], sf, subst, preludeStmts, 'u32') : `${arrVar}.length`;
-            const copyElem = isF64Boxed ? `new __TsfgBox_f64(${arrVar}[${idxVar}].v)` : `${arrVar}[${idxVar}]`;
             preludeStmts.push(`const ${outVar}: ${recvType} = [];`);
-            preludeStmts.push(`let ${idxVar}: u32 = ${stCode};`);
-            preludeStmts.push(`const __end_${idxVar}: u32 = ${enCode};`);
-            preludeStmts.push(`while (${idxVar} < __end_${idxVar} && ${idxVar} < ${arrVar}.length) { ${outVar}[${outVar}.length] = ${copyElem}; ${idxVar} = ${idxVar} + 1; }`);
+            emitArrayCopyLoop(preludeStmts, outVar, arrVar, isF64Boxed, stCode, enCode);
             return outVar;
           }
           if (method === 'concat') {
             const outVar = fresh('acat');
-            const copySelf = isF64Boxed ? `new __TsfgBox_f64(${arrVar}[${idxVar}].v)` : `${arrVar}[${idxVar}]`;
             preludeStmts.push(`const ${outVar}: ${recvType} = [];`);
-            preludeStmts.push(`let ${idxVar}: u32 = 0;`);
-            preludeStmts.push(`while (${idxVar} < ${arrVar}.length) { ${outVar}[${outVar}.length] = ${copySelf}; ${idxVar} = ${idxVar} + 1; }`);
+            emitArrayCopyLoop(preludeStmts, outVar, arrVar, isF64Boxed);
             for (const a of expr.arguments) {
               const oVar = fresh('catarg');
-              const oi = fresh('cati');
               const oCode = lowerExpr(a, sf, subst, preludeStmts, recvType);
-              const copyOther = isF64Boxed ? `new __TsfgBox_f64(${oVar}[${oi}].v)` : `${oVar}[${oi}]`;
               preludeStmts.push(`const ${oVar}: ${recvType} = ${oCode};`);
-              preludeStmts.push(`let ${oi}: u32 = 0;`);
-              preludeStmts.push(`while (${oi} < ${oVar}.length) { ${outVar}[${outVar}.length] = ${copyOther}; ${oi} = ${oi} + 1; }`);
+              emitArrayCopyLoop(preludeStmts, outVar, oVar, isF64Boxed);
             }
             return outVar;
           }
@@ -1370,7 +1613,7 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
             if (cbArg && ts.isArrowFunction(cbArg) && !ts.isBlock(cbArg.body) && cbArg.parameters.length === 1 && ts.isIdentifier(cbArg.parameters[0].name)) {
               const pName = cbArg.parameters[0].name.text;
               const bodyPre = [];
-              const condCode = lowerExpr(cbArg.body, sf, subst, bodyPre, 'bool');
+              const condCode = withBoxedOptScope([pName], () => lowerExpr(cbArg.body, sf, subst, bodyPre, 'bool'));
               const update = method === 'every' ? `if (!(${condCode})) { ${resVar} = false; }` : `if (${condCode}) { ${resVar} = true; }`;
               preludeStmts.push(`while (${idxVar} < ${arrVar}.length && ${stopCond}) {\nconst ${pName}: ${elemType} = ${elemRead};\n${bodyPre.join('\n')}\n${update}\n${idxVar} = ${idxVar} + 1;\n}`);
             } else {
@@ -1576,14 +1819,20 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         return `(${l} = ${l} ${compoundMap[kind]} ${r})`;
       }
       if (kind === ts.SyntaxKind.EqualsToken) {
-        const lType = inferExprType(expr.left, sf, subst);
-        const l = lowerExpr(expr.left, sf, subst, preludeStmts, lType);
-        const r = lowerExpr(expr.right, sf, subst, preludeStmts, lType);
+        const { l, r } = lowerSimpleAssignment(expr.left, expr.right, sf, subst, preludeStmts);
         return `(${l} = ${r})`;
       }
       const op = ts.tokenToString(kind);
       const l = lowerExpr(expr.left, sf, subst, preludeStmts);
       const r = lowerExpr(expr.right, sf, subst, preludeStmts);
+      if (kind === ts.SyntaxKind.EqualsEqualsEqualsToken || kind === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
+        if ((boxedOptExprs.has(l) || boxedOptExprs.has(stripOuterParens(l))) && r === 'undefined') {
+          return `(${l} ${op} null)`;
+        }
+        if ((boxedOptExprs.has(r) || boxedOptExprs.has(stripOuterParens(r))) && l === 'undefined') {
+          return `(null ${op} ${r})`;
+        }
+      }
       return `(${l} ${op} ${r})`;
     }
 
@@ -1597,22 +1846,24 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
    * @param {any} loopCtx - `{ brkVar: string, contVar: string } | null`
    */
   function lowerBlockStatements(stmts, sf, subst, loopCtx) {
-    const out = [];
-    for (let i = 0; i < stmts.length; i++) {
-      const s = stmts[i];
-      const code = lowerStatement(s, sf, subst, loopCtx);
-      if (!code) continue;
-      if (loopCtx && containsBreakOrContinue(s) && i + 1 < stmts.length) {
-        out.push(code);
-        const rest = lowerBlockStatements(stmts.slice(i + 1), sf, subst, loopCtx);
-        if (rest.trim().length > 0) {
-          out.push(`if (!${loopCtx.brkVar} && !${loopCtx.contVar}) {\n${rest}\n}`);
+    return withBoxedOptScope(null, () => {
+      const out = [];
+      for (let i = 0; i < stmts.length; i++) {
+        const s = stmts[i];
+        const code = lowerStatement(s, sf, subst, loopCtx);
+        if (!code) continue;
+        if (loopCtx && containsBreakOrContinue(s) && i + 1 < stmts.length) {
+          out.push(code);
+          const rest = lowerBlockStatements(stmts.slice(i + 1), sf, subst, loopCtx);
+          if (rest.trim().length > 0) {
+            out.push(`if (!${loopCtx.brkVar} && !${loopCtx.contVar}) {\n${rest}\n}`);
+          }
+          break;
         }
-        break;
+        out.push(code);
       }
-      out.push(code);
-    }
-    return out.join('\n');
+      return out.join('\n');
+    });
   }
 
   function containsBreakOrContinue(node) {
@@ -1662,8 +1913,16 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
             ?? (decl.initializer ? inferExprType(decl.initializer, sf, subst) : tsTypeToTsfg(checker.getTypeAtLocation(decl), sf, subst));
           if (decl.initializer) {
             const initCode = lowerExpr(decl.initializer, sf, subst, pre, varType);
-            lines.push(...pre, `${kw} ${varName}: ${varType} = ${initCode};`);
+            const bo = boxedOptExprs.get(initCode) ?? boxedOptExprs.get(stripOuterParens(initCode));
+            if (bo) {
+              boxedOptExprs.set(varName, bo);
+              lines.push(...pre, `${kw} ${varName}: ${bo.boxCls} | null = ${initCode};`);
+            } else {
+              boxedOptExprs.delete(varName);
+              lines.push(...pre, `${kw} ${varName}: ${varType} = ${initCode};`);
+            }
           } else {
+            boxedOptExprs.delete(varName);
             const def = defaultInitializerForType(varType);
             lines.push(`let ${varName}: ${def.type} = ${def.init};`);
           }
@@ -1675,6 +1934,7 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
           for (const el of decl.name.elements) {
             if (!ts.isIdentifier(el.name)) continue;
             const localName = el.name.text;
+            boxedOptExprs.delete(localName);
             const propName = el.propertyName ? el.propertyName.getText(sf) : localName;
             const elType = tsTypeToTsfg(checker.getTypeAtLocation(el.name), sf, subst);
             lines.push(`${kw} ${localName}: ${elType} = ${tmp}.${propName};`);
@@ -1687,6 +1947,7 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
           decl.name.elements.forEach((el, idx) => {
             if (ts.isOmittedExpression(el) || !ts.isIdentifier(el.name)) return;
             const localName = el.name.text;
+            boxedOptExprs.delete(localName);
             const elType = tsTypeToTsfg(checker.getTypeAtLocation(el.name), sf, subst);
             const access = arrType === 'Array<__TsfgBox_f64>' ? `${tmp}[${idx}].v` : `${tmp}[${idx}]`;
             lines.push(`${kw} ${localName}: ${elType} = ${access};`);
@@ -1808,62 +2069,71 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
 
     // For loop `for (init; cond; incr) body`
     if (ts.isForStatement(stmt)) {
-      const initLines = [];
-      if (stmt.initializer) {
-        if (ts.isVariableDeclarationList(stmt.initializer)) {
-          for (const decl of stmt.initializer.declarations) {
-            if (ts.isIdentifier(decl.name)) {
-              const vType = typeNodeToTsfg(decl.type, sf, subst)
-                ?? (decl.initializer ? inferExprType(decl.initializer, sf, subst) : 'f64');
-              const pre = [];
-              const initCode = decl.initializer ? lowerExpr(decl.initializer, sf, subst, pre, vType) : '0';
-              initLines.push(...pre, `let ${decl.name.text}: ${vType} = ${initCode};`);
+      return withBoxedOptScope(null, () => {
+        const initLines = [];
+        if (stmt.initializer) {
+          if (ts.isVariableDeclarationList(stmt.initializer)) {
+            for (const decl of stmt.initializer.declarations) {
+              if (ts.isIdentifier(decl.name)) {
+                const vType = typeNodeToTsfg(decl.type, sf, subst)
+                  ?? (decl.initializer ? inferExprType(decl.initializer, sf, subst) : 'f64');
+                const pre = [];
+                const initCode = decl.initializer ? lowerExpr(decl.initializer, sf, subst, pre, vType) : '0';
+                const bo = boxedOptExprs.get(initCode) ?? boxedOptExprs.get(stripOuterParens(initCode));
+                if (bo) {
+                  boxedOptExprs.set(decl.name.text, bo);
+                  initLines.push(...pre, `let ${decl.name.text}: ${bo.boxCls} | null = ${initCode};`);
+                } else {
+                  boxedOptExprs.delete(decl.name.text);
+                  initLines.push(...pre, `let ${decl.name.text}: ${vType} = ${initCode};`);
+                }
+              }
             }
+          } else {
+            const pre = [];
+            const initCode = lowerExprAsStatement(stmt.initializer, sf, subst, pre);
+            initLines.push(...pre, initCode);
           }
-        } else {
-          const pre = [];
-          const initCode = lowerExprAsStatement(stmt.initializer, sf, subst, pre);
-          initLines.push(...pre, initCode);
         }
-      }
-      const needsGuard = containsBreakOrContinue(stmt.statement);
-      const condPre = [];
-      const cond = stmt.condition ? lowerExpr(stmt.condition, sf, subst, condPre, 'bool') : 'true';
-      const incrPre = [];
-      const incr = stmt.incrementor ? lowerExprAsStatement(stmt.incrementor, sf, subst, incrPre) : '';
-      if (!needsGuard) {
+        const needsGuard = containsBreakOrContinue(stmt.statement);
+        const condPre = [];
+        const cond = stmt.condition ? lowerExpr(stmt.condition, sf, subst, condPre, 'bool') : 'true';
+        const incrPre = [];
+        const incr = stmt.incrementor ? lowerExprAsStatement(stmt.incrementor, sf, subst, incrPre) : '';
+        if (!needsGuard) {
+          const body = ts.isBlock(stmt.statement)
+            ? lowerBlockStatements(stmt.statement.statements, sf, subst, null)
+            : lowerStatement(stmt.statement, sf, subst, null);
+          return [
+            '{',
+            ...initLines,
+            `while (${cond}) {`,
+            body,
+            ...incrPre,
+            incr,
+            '}',
+            '}',
+          ].filter(Boolean).join('\n');
+        }
+        const brkVar = fresh('brk');
+        const contVar = fresh('cont');
+        const innerCtx = { brkVar, contVar };
         const body = ts.isBlock(stmt.statement)
-          ? lowerBlockStatements(stmt.statement.statements, sf, subst, null)
-          : lowerStatement(stmt.statement, sf, subst, null);
-        return [
+          ? lowerBlockStatements(stmt.statement.statements, sf, subst, innerCtx)
+          : lowerStatement(stmt.statement, sf, subst, innerCtx);
+        const lines = [
           '{',
           ...initLines,
-          `while (${cond}) {`,
+          `let ${brkVar}: bool = false;`,
+          `while (!${brkVar} && (${cond})) {`,
+          `let ${contVar}: bool = false;`,
           body,
-          ...incrPre,
-          incr,
+          incr ? `if (!${brkVar}) {\n${incrPre.join('\n')}\n${incr}\n}` : '',
           '}',
           '}',
-        ].filter(Boolean).join('\n');
-      }
-      const brkVar = fresh('brk');
-      const contVar = fresh('cont');
-      const innerCtx = { brkVar, contVar };
-      const body = ts.isBlock(stmt.statement)
-        ? lowerBlockStatements(stmt.statement.statements, sf, subst, innerCtx)
-        : lowerStatement(stmt.statement, sf, subst, innerCtx);
-      const lines = [
-        '{',
-        ...initLines,
-        `let ${brkVar}: bool = false;`,
-        `while (!${brkVar} && (${cond})) {`,
-        `let ${contVar}: bool = false;`,
-        body,
-        incr ? `if (!${brkVar}) {\n${incrPre.join('\n')}\n${incr}\n}` : '',
-        '}',
-        '}',
-      ].filter(Boolean);
-      return lines.join('\n');
+        ].filter(Boolean);
+        return lines.join('\n');
+      });
     }
 
     // For-of loop `for (const x of arr) body`
@@ -1888,40 +2158,42 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
       }
       const elemRead = arrType === 'Array<__TsfgBox_f64>' ? `${arrVar}[${idxVar}].v` : `${arrVar}[${idxVar}]`;
       const needsGuard = containsBreakOrContinue(stmt.statement);
-      if (!needsGuard) {
+      return withBoxedOptScope([elemVarName], () => {
+        if (!needsGuard) {
+          const body = ts.isBlock(stmt.statement)
+            ? lowerBlockStatements(stmt.statement.statements, sf, subst, null)
+            : lowerStatement(stmt.statement, sf, subst, null);
+          return [
+            '{',
+            ...arrPre,
+            `const ${arrVar}: ${arrType} = ${arrCode};`,
+            `let ${idxVar}: u32 = 0;`,
+            `while (${idxVar} < ${arrVar}.length) {`,
+            `const ${elemVarName}: ${elemType} = ${elemRead};`,
+            body,
+            `${idxVar} = ${idxVar} + 1;`,
+            '}',
+            '}',
+          ].join('\n');
+        }
         const body = ts.isBlock(stmt.statement)
-          ? lowerBlockStatements(stmt.statement.statements, sf, subst, null)
-          : lowerStatement(stmt.statement, sf, subst, null);
+          ? lowerBlockStatements(stmt.statement.statements, sf, subst, innerCtx)
+          : lowerStatement(stmt.statement, sf, subst, innerCtx);
         return [
           '{',
           ...arrPre,
           `const ${arrVar}: ${arrType} = ${arrCode};`,
           `let ${idxVar}: u32 = 0;`,
-          `while (${idxVar} < ${arrVar}.length) {`,
+          `let ${brkVar}: bool = false;`,
+          `while (!${brkVar} && ${idxVar} < ${arrVar}.length) {`,
+          `let ${contVar}: bool = false;`,
           `const ${elemVarName}: ${elemType} = ${elemRead};`,
           body,
-          `${idxVar} = ${idxVar} + 1;`,
+          `if (!${brkVar}) { ${idxVar} = ${idxVar} + 1; }`,
           '}',
           '}',
         ].join('\n');
-      }
-      const body = ts.isBlock(stmt.statement)
-        ? lowerBlockStatements(stmt.statement.statements, sf, subst, innerCtx)
-        : lowerStatement(stmt.statement, sf, subst, innerCtx);
-      return [
-        '{',
-        ...arrPre,
-        `const ${arrVar}: ${arrType} = ${arrCode};`,
-        `let ${idxVar}: u32 = 0;`,
-        `let ${brkVar}: bool = false;`,
-        `while (!${brkVar} && ${idxVar} < ${arrVar}.length) {`,
-        `let ${contVar}: bool = false;`,
-        `const ${elemVarName}: ${elemType} = ${elemRead};`,
-        body,
-        `if (!${brkVar}) { ${idxVar} = ${idxVar} + 1; }`,
-        '}',
-        '}',
-      ].join('\n');
+      });
     }
 
     // Switch statement `switch (disc) { case v: ... default: ... }`
@@ -2027,7 +2299,9 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
       let code = `try {\n${tryBody}\n}`;
       if (stmt.catchClause) {
         const catchVar = stmt.catchClause.variableDeclaration?.name?.getText(sf) ?? fresh('err');
-        const catchBody = lowerBlockStatements(stmt.catchClause.block.statements, sf, subst, loopCtx);
+        const catchBody = withBoxedOptScope([catchVar], () =>
+          lowerBlockStatements(stmt.catchClause.block.statements, sf, subst, loopCtx),
+        );
         code += ` catch (${catchVar}) {\n${catchBody}\n}`;
       }
       if (stmt.finallyBlock) {
@@ -2058,9 +2332,11 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
     const retType = typeNodeToTsfg(decl.type, sf, subst)
       ?? (sig ? tsTypeToTsfg(sig.getReturnType(), sf, subst) : 'void');
 
+    const shadowed = [];
     const params = [];
     for (const p of decl.parameters) {
       const pName = ts.isIdentifier(p.name) ? p.name.text : fresh('param');
+      shadowed.push(pName);
       let pType = typeNodeToTsfg(p.type, sf, subst)
         ?? (p.initializer ? inferExprType(p.initializer, sf, subst) : tsTypeToTsfg(checker.getTypeAtLocation(p), sf, subst));
       if (p.questionToken && !p.initializer && !pType.includes('undefined')) {
@@ -2069,7 +2345,7 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
       params.push(`${pName}: ${pType}`);
     }
 
-    const bodyCode = lowerBlockStatements(decl.body.statements, sf, subst, null);
+    const bodyCode = withBoxedOptScope(shadowed, () => lowerBlockStatements(decl.body.statements, sf, subst, null));
     const expPrefix = isExported ? 'export ' : '';
     return `${expPrefix}function ${emitName}(${params.join(', ')}): ${retType} {\n${bodyCode}\n}`;
   }
@@ -2135,8 +2411,10 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         }
       } else if (ts.isConstructorDeclaration(mem) && mem.body) {
         const ctorParams = [];
+        const ctorParamNames = [];
         for (const p of mem.parameters) {
           const pName = ts.isIdentifier(p.name) ? p.name.text : fresh('cp');
+          ctorParamNames.push(pName);
           const pType = typeNodeToTsfg(p.type, sf, subst)
             ?? (p.initializer ? inferExprType(p.initializer, sf, subst) : tsTypeToTsfg(checker.getTypeAtLocation(p), sf, subst));
           const pMods = (p.modifiers ?? [])
@@ -2151,35 +2429,37 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
           const effType = (p.questionToken && !p.initializer && !pType.includes('undefined')) ? `${pType} | undefined` : pType;
           ctorParams.push(`${pMods ? pMods + ' ' : ''}${pName}: ${effType}`);
         }
-        const body = lowerBlockStatements(mem.body.statements, sf, subst, null);
+        const body = withBoxedOptScope(ctorParamNames, () => lowerBlockStatements(mem.body.statements, sf, subst, null));
         memberLines.push(`constructor(${ctorParams.join(', ')}) {\n${body}\n}`);
       } else if (ts.isGetAccessorDeclaration(mem) && mem.body && mem.name) {
         const mName = ts.isIdentifier(mem.name) ? mem.name.text : mem.name.getText(sf);
         const sig = checker.getSignatureFromDeclaration(mem);
         const retType = typeNodeToTsfg(mem.type, sf, subst)
           ?? (sig ? tsTypeToTsfg(sig.getReturnType(), sf, subst) : 'f64');
-        const body = lowerBlockStatements(mem.body.statements, sf, subst, null);
+        const body = withBoxedOptScope(null, () => lowerBlockStatements(mem.body.statements, sf, subst, null));
         memberLines.push(`public __tsfg_get_${mName}(): ${retType} {\n${body}\n}`);
       } else if (ts.isSetAccessorDeclaration(mem) && mem.body && mem.name && mem.parameters.length > 0) {
         const mName = ts.isIdentifier(mem.name) ? mem.name.text : mem.name.getText(sf);
         const p = mem.parameters[0];
         const pName = ts.isIdentifier(p.name) ? p.name.text : 'v';
         const pType = typeNodeToTsfg(p.type, sf, subst) ?? tsTypeToTsfg(checker.getTypeAtLocation(p), sf, subst);
-        const body = lowerBlockStatements(mem.body.statements, sf, subst, null);
+        const body = withBoxedOptScope([pName], () => lowerBlockStatements(mem.body.statements, sf, subst, null));
         memberLines.push(`public __tsfg_set_${mName}(${pName}: ${pType}): void {\n${body}\n}`);
       } else if (ts.isMethodDeclaration(mem) && mem.body && mem.name) {
         const mName = ts.isIdentifier(mem.name) ? mem.name.text : mem.name.getText(sf);
         const sig = checker.getSignatureFromDeclaration(mem);
         const retType = typeNodeToTsfg(mem.type, sf, subst)
           ?? (sig ? tsTypeToTsfg(sig.getReturnType(), sf, subst) : 'void');
+        const mParamNames = [];
         const mParams = mem.parameters.map((p, idx) => {
           const pName = ts.isIdentifier(p.name) ? p.name.text : `p${idx}`;
+          mParamNames.push(pName);
           const pType = typeNodeToTsfg(p.type, sf, subst)
             ?? (p.initializer ? inferExprType(p.initializer, sf, subst) : tsTypeToTsfg(checker.getTypeAtLocation(p), sf, subst));
           const effType = (p.questionToken && !p.initializer && !pType.includes('undefined')) ? `${pType} | undefined` : pType;
           return `${pName}: ${effType}`;
         });
-        const body = lowerBlockStatements(mem.body.statements, sf, subst, null);
+        const body = withBoxedOptScope(mParamNames, () => lowerBlockStatements(mem.body.statements, sf, subst, null));
         if (isStatic) {
           staticTopLevelDecls.push(`function __tsfg_static_${emitName}_${mName}(${mParams.join(', ')}): ${retType} {\n${body}\n}`);
         } else {
@@ -2325,18 +2605,28 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         scalarBoxClass(m.vType);
       }
       for (const s of setShapes.values()) {
-        if (s.tType === 'f64') needsHelper.f64Box = true;
-        if (s.tType === 'string') needsHelper.strBox = true;
-        if (s.tType === 'bool') needsHelper.boolBox = true;
+        scalarBoxSpec(s.tType);
       }
-      if (needsHelper.f64Box) {
-        synthChunks.push('class __TsfgBox_f64 {\n  v: f64 = 0;\n  constructor(v: f64) { this.v = v; }\n}\nfunction __tsfg_unbox_f64(b: __TsfgBox_f64 | null, fallback: f64): f64 {\n  if (b !== null) { return b.v; }\n  return fallback;\n}');
-      }
-      if (needsHelper.strBox) {
-        synthChunks.push('class __TsfgBox_string {\n  v: string = "";\n  constructor(v: string) { this.v = v; }\n}\nfunction __tsfg_unbox_string(b: __TsfgBox_string | null, fallback: string): string {\n  if (b !== null) { return b.v; }\n  return fallback;\n}');
-      }
-      if (needsHelper.boolBox) {
-        synthChunks.push('class __TsfgBox_bool {\n  v: bool = false;\n  constructor(v: bool) { this.v = v; }\n}\nfunction __tsfg_unbox_bool(b: __TsfgBox_bool | null, fallback: bool): bool {\n  if (b !== null) { return b.v; }\n  return fallback;\n}');
+      for (const [scalarType, spec] of Object.entries(SCALAR_BOX_SPECS)) {
+        if (!needsHelper[spec.helperKey]) continue;
+        synthChunks.push([
+          `class ${spec.boxCls} {`,
+          `  v: ${scalarType} = ${spec.init};`,
+          `  constructor(v: ${scalarType}) { this.v = v; }`,
+          `}`,
+          `function ${spec.unboxFn}(b: ${spec.boxCls} | null, fallback: ${scalarType}): ${scalarType} {`,
+          `  if (b !== null) { return b.v; }`,
+          `  return fallback;`,
+          `}`,
+          `function ${spec.typeofFn}(b: ${spec.boxCls} | null): string {`,
+          `  if (b !== null) { return "${spec.typeofName}"; }`,
+          `  return "object";`,
+          `}`,
+          `function ${spec.typeofOptFn}(b: ${spec.boxCls} | null): string {`,
+          `  if (b !== null) { return "${spec.typeofName}"; }`,
+          `  return "undefined";`,
+          `}`,
+        ].join('\n'));
       }
       for (const shape of objShapesList) {
         const fDecls = shape.fields.map((f) => {
@@ -2348,9 +2638,8 @@ export function lowerTsFilesToCanonicalTsfg(files, opts = {}) {
         synthChunks.push(`class ${shape.className} {\n${fDecls}\n  constructor(${cParams}) {\n${cAssigns}\n  }\n}`);
       }
       const boxSpec = (t) => {
-        if (t === 'f64') return { arrT: 'Array<__TsfgBox_f64>', boxed: true, boxCls: '__TsfgBox_f64' };
-        if (t === 'string') return { arrT: 'Array<__TsfgBox_string>', boxed: true, boxCls: '__TsfgBox_string' };
-        if (t === 'bool') return { arrT: 'Array<__TsfgBox_bool>', boxed: true, boxCls: '__TsfgBox_bool' };
+        const spec = SCALAR_BOX_SPECS[t];
+        if (spec) return { arrT: `Array<${spec.boxCls}>`, boxed: true, boxCls: spec.boxCls };
         return { arrT: canonicalArrayType(t), boxed: false, boxCls: null };
       };
       for (const m of mapShapes.values()) {

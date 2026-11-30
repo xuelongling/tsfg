@@ -13,6 +13,9 @@ const rt_mod = @import("r06-runtime.zig");
 const r04_id = @import("r04-identity.zig");
 const platform = @import("tsfg-platform.zig");
 
+pub const DIGEST_LEN: usize = 71;
+pub const DigestBuf = [DIGEST_LEN]u8;
+
 pub const PatchTier = enum(u8) {
     base_bytecode = 0,
     patch_bytecode = 1,
@@ -21,6 +24,18 @@ pub const PatchTier = enum(u8) {
 
 pub const NativeAotCreateFn = *const fn () callconv(.c) ?*anyopaque;
 pub const NativeAotDestroyFn = *const fn (*anyopaque) callconv(.c) void;
+pub const NativeAotTrapFn = *const fn (*const anyopaque) callconv(.c) u32;
+pub const NativeAotHasExcFn = *const fn (*const anyopaque) callconv(.c) i32;
+pub const NativeAotTakeExcTagFn = *const fn (*const anyopaque) callconv(.c) u16;
+pub const NativeAotTakeExcPayFn = *const fn (*anyopaque) callconv(.c) u64;
+pub const NativeAotClearCallStateFn = *const fn (*anyopaque, u64, u32) callconv(.c) void;
+pub const NativeAotStrMetaFn = *const fn () callconv(.c) [*:0]const u8;
+pub const NativeAotModGlobalCountFn = *const fn () callconv(.c) u32;
+pub const NativeAotGlobalCountFn = *const fn (*const anyopaque) callconv(.c) u32;
+pub const NativeAotGlobalIsInitFn = *const fn (*const anyopaque, u32) callconv(.c) i32;
+pub const NativeAotGlobalGetTagFn = *const fn (*anyopaque, u32) callconv(.c) u16;
+pub const NativeAotGlobalGetPayFn = *const fn (*anyopaque, u32) callconv(.c) u64;
+pub const NativeAotGlobalSetFn = *const fn (*anyopaque, u32, u16, u64) callconv(.c) void;
 pub const NativeAotStrLenFn = *const fn (*anyopaque, u64) callconv(.c) u32;
 pub const NativeAotStrGetU16Fn = *const fn (*anyopaque, u64, u32) callconv(.c) u16;
 pub const NativeAotStrFromU16Fn = *const fn (*anyopaque, [*]const u16, u32) callconv(.c) u64;
@@ -29,6 +44,10 @@ pub const NativeGenericTypedFn = *const fn (*anyopaque, *u16, *u64, u32, [*]cons
 pub const HotPatchError = error{
     InvalidFunctionIndex,
     SignatureMismatch,
+    ContractMismatch,
+    StaticSchemaMismatch,
+    AbiHashMismatch,
+    TargetTripleMismatch,
     ArityMismatch,
     BytecodeVerificationFailed,
     DigestMismatch,
@@ -39,6 +58,15 @@ pub const HotPatchError = error{
     OutOfMemory,
 };
 
+pub const PatchContract = struct {
+    sig_hash: []const u8 = "",
+    effect_hash: []const u8 = "",
+    capture_layout_hash: []const u8 = "",
+    static_schema_hash: []const u8 = "",
+    abi_hash: []const u8 = "",
+    target_triple: []const u8 = "",
+};
+
 pub const HotPatchEntry = struct {
     tier: PatchTier = .base_bytecode,
     code_version: u64 = 1,
@@ -46,21 +74,43 @@ pub const HotPatchEntry = struct {
     patch_fn_idx: u32 = 0,
     native_ctx: ?*anyopaque = null,
     native_fn: ?NativeGenericTypedFn = null,
+    native_trap: ?NativeAotTrapFn = null,
+    native_has_exc: ?NativeAotHasExcFn = null,
+    native_take_exc_tag: ?NativeAotTakeExcTagFn = null,
+    native_take_exc_pay: ?NativeAotTakeExcPayFn = null,
+    native_clear_call_state: ?NativeAotClearCallStateFn = null,
+    native_global_count: ?NativeAotGlobalCountFn = null,
+    native_global_is_init: ?NativeAotGlobalIsInitFn = null,
+    native_global_get_tag: ?NativeAotGlobalGetTagFn = null,
+    native_global_get_pay: ?NativeAotGlobalGetPayFn = null,
+    native_global_set: ?NativeAotGlobalSetFn = null,
     native_str_len: ?NativeAotStrLenFn = null,
     native_str_get_u16: ?NativeAotStrGetU16Fn = null,
     native_str_from_u16: ?NativeAotStrFromU16Fn = null,
+};
+
+pub const OwnedPatchMod = struct {
+    mod_ptr: *bc.VerifiedModule,
+    retired: bool = false,
 };
 
 pub const OwnedNativePatch = struct {
     handle: platform.DynLibHandle,
     ctx: ?*anyopaque,
     destroy_fn: ?NativeAotDestroyFn,
+    retired: bool = false,
 };
 
 pub const HotPatchSlot = struct {
     current: HotPatchEntry = .{},
-    sig_hash: [71]u8 = [_]u8{0} ** 71,
+    sig_hash: DigestBuf = [_]u8{0} ** DIGEST_LEN,
     has_sig: bool = false,
+    effect_hash: DigestBuf = [_]u8{0} ** DIGEST_LEN,
+    has_effect: bool = false,
+    capture_layout_hash: DigestBuf = [_]u8{0} ** DIGEST_LEN,
+    has_capture_layout: bool = false,
+    static_schema_hash: DigestBuf = [_]u8{0} ** DIGEST_LEN,
+    has_static_schema: bool = false,
     active_frames: u32 = 0,
     history: std.ArrayListUnmanaged(HotPatchEntry) = .empty,
 };
@@ -246,6 +296,7 @@ pub const FieldInlineCache = struct {
 };
 
 const ClosureRec = struct {
+    owner_mod: *const bc.VerifiedModule,
     fn_idx: u32,
     env_obj: ?*gc_mod.GcObject,
 };
@@ -290,11 +341,12 @@ pub const VmInstance = struct {
     // Live FunctionCell hot-reload table (supports arbitrary TypedVal signatures,
     // both verified bytecode tier and native DLL/SO tier, with rollback & delayed leases)
     hot_slots: []HotPatchSlot = &.{},
-    owned_patch_mods: std.ArrayListUnmanaged(*bc.VerifiedModule) = .empty,
+    owned_patch_mods: std.ArrayListUnmanaged(OwnedPatchMod) = .empty,
     owned_native_patches: std.ArrayListUnmanaged(OwnedNativePatch) = .empty,
     total_hot_patches: u64 = 0,
     total_hot_rejections: u64 = 0,
     total_hot_rollbacks: u64 = 0,
+    total_patches_reclaimed: u64 = 0,
 
     // Exception vs Trap state
     exc_active: bool = false,
@@ -405,8 +457,8 @@ pub const VmInstance = struct {
         }
         self.owned_native_patches.deinit(self.rt.allocator);
         for (self.owned_patch_mods.items) |pm| {
-            pm.deinit();
-            self.rt.allocator.destroy(pm);
+            pm.mod_ptr.deinit();
+            self.rt.allocator.destroy(pm.mod_ptr);
         }
         self.owned_patch_mods.deinit(self.rt.allocator);
         for (self.arrays.items) |*a| a.items.deinit(self.rt.allocator);
@@ -419,27 +471,205 @@ pub const VmInstance = struct {
         self.rt.allocator.free(self.global_init);
     }
 
-    pub fn registerFunctionSignature(self: *VmInstance, fn_idx: u32, sig_hash: []const u8) HotPatchError!void {
+    pub fn registerFunctionContract(self: *VmInstance, fn_idx: u32, contract: PatchContract) HotPatchError!void {
         if (fn_idx >= self.hot_slots.len) return error.InvalidFunctionIndex;
-        if (sig_hash.len != 71) return error.SignatureMismatch;
-        @memcpy(&self.hot_slots[fn_idx].sig_hash, sig_hash);
-        self.hot_slots[fn_idx].has_sig = true;
+        // Validate all non-empty digests before mutating slot so registration is atomic.
+        if (contract.sig_hash.len > 0 and !r04_id.isValidDigest(contract.sig_hash)) {
+            return error.SignatureMismatch;
+        }
+        if (contract.effect_hash.len > 0 and !r04_id.isValidDigest(contract.effect_hash)) {
+            return error.ContractMismatch;
+        }
+        if (contract.capture_layout_hash.len > 0 and !r04_id.isValidDigest(contract.capture_layout_hash)) {
+            return error.ContractMismatch;
+        }
+        if (contract.static_schema_hash.len > 0 and !r04_id.isValidDigest(contract.static_schema_hash)) {
+            return error.StaticSchemaMismatch;
+        }
+        const slot = &self.hot_slots[fn_idx];
+        if (contract.sig_hash.len > 0) {
+            @memcpy(&slot.sig_hash, contract.sig_hash);
+            slot.has_sig = true;
+        }
+        if (contract.effect_hash.len > 0) {
+            @memcpy(&slot.effect_hash, contract.effect_hash);
+            slot.has_effect = true;
+        }
+        if (contract.capture_layout_hash.len > 0) {
+            @memcpy(&slot.capture_layout_hash, contract.capture_layout_hash);
+            slot.has_capture_layout = true;
+        }
+        if (contract.static_schema_hash.len > 0) {
+            @memcpy(&slot.static_schema_hash, contract.static_schema_hash);
+            slot.has_static_schema = true;
+        }
     }
 
-    fn ensureGlobalCapacity(self: *VmInstance, needed: usize) !void {
-        if (needed <= self.globals.len) return;
-        const new_g = try self.rt.allocator.alloc(TypedVal, needed);
-        errdefer self.rt.allocator.free(new_g);
-        const new_gi = try self.rt.allocator.alloc(bool, needed);
-        errdefer self.rt.allocator.free(new_gi);
-        @memcpy(new_g[0..self.globals.len], self.globals);
-        @memset(new_g[self.globals.len..], TypedVal.undef());
-        @memcpy(new_gi[0..self.global_init.len], self.global_init);
-        @memset(new_gi[self.global_init.len..], false);
-        self.rt.allocator.free(self.globals);
-        self.rt.allocator.free(self.global_init);
-        self.globals = new_g;
-        self.global_init = new_gi;
+    pub fn registerFunctionSignature(self: *VmInstance, fn_idx: u32, sig_hash: []const u8) HotPatchError!void {
+        return self.registerFunctionContract(fn_idx, .{ .sig_hash = sig_hash });
+    }
+
+    fn validatePatchContract(self: *VmInstance, fn_idx: u32, contract: PatchContract, code_version: u64) HotPatchError!*HotPatchSlot {
+        if (fn_idx >= self.hot_slots.len) {
+            self.total_hot_rejections += 1;
+            return error.InvalidFunctionIndex;
+        }
+        const slot = &self.hot_slots[fn_idx];
+        // Fail closed: require valid non-empty target triple, ABI hash, and static schema hash.
+        if (contract.target_triple.len == 0 or !std.mem.eql(u8, contract.target_triple, platform.TARGET_NAME)) {
+            self.total_hot_rejections += 1;
+            return error.TargetTripleMismatch;
+        }
+        const expected_abi = r04_id.formatDigest(self.mod.abi_hash);
+        if (!r04_id.isValidDigest(contract.abi_hash) or !std.mem.eql(u8, &expected_abi, contract.abi_hash)) {
+            self.total_hot_rejections += 1;
+            return error.AbiHashMismatch;
+        }
+        const expected_schema = r04_id.formatDigest(self.mod.static_schema_hash);
+        if (!r04_id.isValidDigest(contract.static_schema_hash) or !std.mem.eql(u8, &expected_schema, contract.static_schema_hash)) {
+            self.total_hot_rejections += 1;
+            return error.StaticSchemaMismatch;
+        }
+        if (slot.has_static_schema and !std.mem.eql(u8, &slot.static_schema_hash, contract.static_schema_hash)) {
+            self.total_hot_rejections += 1;
+            return error.StaticSchemaMismatch;
+        }
+        if (!r04_id.isValidDigest(contract.sig_hash)) {
+            self.total_hot_rejections += 1;
+            return error.SignatureMismatch;
+        }
+        if (slot.has_sig and !std.mem.eql(u8, &slot.sig_hash, contract.sig_hash)) {
+            self.total_hot_rejections += 1;
+            return error.SignatureMismatch;
+        }
+        if (!r04_id.isValidDigest(contract.effect_hash)) {
+            self.total_hot_rejections += 1;
+            return error.ContractMismatch;
+        }
+        if (slot.has_effect and !std.mem.eql(u8, &slot.effect_hash, contract.effect_hash)) {
+            self.total_hot_rejections += 1;
+            return error.ContractMismatch;
+        }
+        if (!r04_id.isValidDigest(contract.capture_layout_hash)) {
+            self.total_hot_rejections += 1;
+            return error.ContractMismatch;
+        }
+        if (slot.has_capture_layout and !std.mem.eql(u8, &slot.capture_layout_hash, contract.capture_layout_hash)) {
+            self.total_hot_rejections += 1;
+            return error.ContractMismatch;
+        }
+        if (code_version <= slot.current.code_version) {
+            self.total_hot_rejections += 1;
+            return error.StaleCodeVersion;
+        }
+        return slot;
+    }
+
+    fn bindSlotContractAndPublish(self: *VmInstance, slot: *HotPatchSlot, contract: PatchContract, next_entry: HotPatchEntry) HotPatchError!void {
+        slot.history.append(self.rt.allocator, slot.current) catch return error.OutOfMemory;
+        slot.current = next_entry;
+        if (!slot.has_sig and contract.sig_hash.len == DIGEST_LEN) {
+            @memcpy(&slot.sig_hash, contract.sig_hash);
+            slot.has_sig = true;
+        }
+        if (!slot.has_effect and contract.effect_hash.len == DIGEST_LEN) {
+            @memcpy(&slot.effect_hash, contract.effect_hash);
+            slot.has_effect = true;
+        }
+        if (!slot.has_capture_layout and contract.capture_layout_hash.len == DIGEST_LEN) {
+            @memcpy(&slot.capture_layout_hash, contract.capture_layout_hash);
+            slot.has_capture_layout = true;
+        }
+        if (!slot.has_static_schema and contract.static_schema_hash.len == DIGEST_LEN) {
+            @memcpy(&slot.static_schema_hash, contract.static_schema_hash);
+            slot.has_static_schema = true;
+        }
+        self.total_hot_patches += 1;
+    }
+
+    fn isPatchModReferenced(self: *const VmInstance, mod_ptr: *const bc.VerifiedModule) bool {
+        for (self.hot_slots) |sl| {
+            if (sl.current.patch_mod == mod_ptr) return true;
+            for (sl.history.items) |h| {
+                if (h.patch_mod == mod_ptr) return true;
+            }
+        }
+        for (self.closures.items) |cl| {
+            if (cl.owner_mod == mod_ptr) return true;
+        }
+        return false;
+    }
+
+    fn isNativeCtxReferenced(self: *const VmInstance, ctx: ?*anyopaque) bool {
+        if (ctx == null) return false;
+        for (self.hot_slots) |sl| {
+            if (sl.current.native_ctx == ctx) return true;
+            for (sl.history.items) |h| {
+                if (h.native_ctx == ctx) return true;
+            }
+        }
+        return false;
+    }
+
+    fn anyActiveHotFrames(self: *const VmInstance) bool {
+        for (self.hot_slots) |sl| {
+            if (sl.active_frames > 0) return true;
+        }
+        return false;
+    }
+
+    /// Epoch reclamation: unload retired native DLL/.so libraries and bytecode modules
+    /// once no slot holds an active frame or rollback reference to them.
+    pub fn reclaimRetiredPatches(self: *VmInstance) u64 {
+        if (self.anyActiveHotFrames()) return 0;
+        var reclaimed: u64 = 0;
+
+        var ni: usize = 0;
+        while (ni < self.owned_native_patches.items.len) {
+            const np = self.owned_native_patches.items[ni];
+            if (np.retired and !self.isNativeCtxReferenced(np.ctx)) {
+                if (np.ctx) |c| {
+                    if (np.destroy_fn) |df| df(c);
+                }
+                platform.closeLibrary(np.handle);
+                _ = self.owned_native_patches.swapRemove(ni);
+                reclaimed += 1;
+            } else {
+                ni += 1;
+            }
+        }
+
+        var mi: usize = 0;
+        while (mi < self.owned_patch_mods.items.len) {
+            const pm = self.owned_patch_mods.items[mi];
+            if (pm.retired and !self.isPatchModReferenced(pm.mod_ptr)) {
+                pm.mod_ptr.deinit();
+                self.rt.allocator.destroy(pm.mod_ptr);
+                _ = self.owned_patch_mods.swapRemove(mi);
+                reclaimed += 1;
+            } else {
+                mi += 1;
+            }
+        }
+
+        self.total_patches_reclaimed += reclaimed;
+        return reclaimed;
+    }
+
+    fn markEntryRetired(self: *VmInstance, entry: HotPatchEntry) void {
+        if (entry.tier == .patch_bytecode) {
+            if (entry.patch_mod) |pm| {
+                for (self.owned_patch_mods.items) |*owned| {
+                    if (owned.mod_ptr == pm) owned.retired = true;
+                }
+            }
+        } else if (entry.tier == .patch_native) {
+            if (entry.native_ctx) |ctx| {
+                for (self.owned_native_patches.items) |*owned| {
+                    if (owned.ctx == ctx) owned.retired = true;
+                }
+            }
+        }
     }
 
     pub fn patchFunctionBytecode(
@@ -447,26 +677,12 @@ pub const VmInstance = struct {
         fn_idx: u32,
         bc_bytes: []const u8,
         patch_fn_idx: u32,
-        sig_hash: []const u8,
+        contract: PatchContract,
         code_version: u64,
     ) HotPatchError!void {
-        if (fn_idx >= self.hot_slots.len) {
-            self.total_hot_rejections += 1;
-            return error.InvalidFunctionIndex;
-        }
-        const slot = &self.hot_slots[fn_idx];
-        if (slot.has_sig) {
-            if (sig_hash.len != 71 or !std.mem.eql(u8, &slot.sig_hash, sig_hash)) {
-                self.total_hot_rejections += 1;
-                return error.SignatureMismatch;
-            }
-        }
-        if (code_version <= slot.current.code_version) {
-            self.total_hot_rejections += 1;
-            return error.StaleCodeVersion;
-        }
+        const slot = try self.validatePatchContract(fn_idx, contract, code_version);
         const mod_ptr = self.rt.allocator.create(bc.VerifiedModule) catch return error.OutOfMemory;
-        mod_ptr.* = bc.verifyAndPredecode(self.rt.allocator, bc_bytes, null) catch {
+        mod_ptr.* = bc.verifyAndPredecode(self.rt.allocator, bc_bytes, self.mod.abi_hash) catch {
             self.rt.allocator.destroy(mod_ptr);
             self.total_hot_rejections += 1;
             return error.BytecodeVerificationFailed;
@@ -477,28 +693,24 @@ pub const VmInstance = struct {
             self.total_hot_rejections += 1;
             return error.ArityMismatch;
         }
-        self.ensureGlobalCapacity(mod_ptr.global_count) catch {
+        // contracts/native-patch.md: forbidDataMigration=true — reject any static global schema or digest mismatch.
+        if (mod_ptr.global_count != self.mod.global_count or !std.mem.eql(u8, &mod_ptr.static_schema_hash, &self.mod.static_schema_hash)) {
+            mod_ptr.deinit();
+            self.rt.allocator.destroy(mod_ptr);
+            self.total_hot_rejections += 1;
+            return error.StaticSchemaMismatch;
+        }
+        self.owned_patch_mods.append(self.rt.allocator, .{ .mod_ptr = mod_ptr }) catch {
             mod_ptr.deinit();
             self.rt.allocator.destroy(mod_ptr);
             return error.OutOfMemory;
         };
-        self.owned_patch_mods.append(self.rt.allocator, mod_ptr) catch {
-            mod_ptr.deinit();
-            self.rt.allocator.destroy(mod_ptr);
-            return error.OutOfMemory;
-        };
-        slot.history.append(self.rt.allocator, slot.current) catch return error.OutOfMemory;
-        slot.current = .{
+        try self.bindSlotContractAndPublish(slot, contract, .{
             .tier = .patch_bytecode,
             .code_version = code_version,
             .patch_mod = mod_ptr,
             .patch_fn_idx = patch_fn_idx,
-        };
-        if (!slot.has_sig and sig_hash.len == 71) {
-            @memcpy(&slot.sig_hash, sig_hash);
-            slot.has_sig = true;
-        }
-        self.total_hot_patches += 1;
+        });
     }
 
     pub fn patchFunctionNative(
@@ -507,37 +719,27 @@ pub const VmInstance = struct {
         dll_path: []const u8,
         expected_sha256: []const u8,
         symbol_name: [:0]const u8,
-        sig_hash: []const u8,
+        contract: PatchContract,
         code_version: u64,
         io: std.Io,
     ) HotPatchError!void {
-        if (fn_idx >= self.hot_slots.len) {
+        const slot = try self.validatePatchContract(fn_idx, contract, code_version);
+        // Fail closed: native patch admission requires an exact 71-byte sha256 digest.
+        if (expected_sha256.len != DIGEST_LEN) {
             self.total_hot_rejections += 1;
-            return error.InvalidFunctionIndex;
+            return error.DigestMismatch;
         }
-        const slot = &self.hot_slots[fn_idx];
-        if (slot.has_sig) {
-            if (sig_hash.len != 71 or !std.mem.eql(u8, &slot.sig_hash, sig_hash)) {
-                self.total_hot_rejections += 1;
-                return error.SignatureMismatch;
-            }
-        }
-        if (code_version <= slot.current.code_version) {
+        const dll_bytes = std.Io.Dir.cwd().readFileAlloc(io, dll_path, self.rt.allocator, .limited(64 * 1024 * 1024)) catch {
             self.total_hot_rejections += 1;
-            return error.StaleCodeVersion;
+            return error.LibraryLoadFailed;
+        };
+        defer self.rt.allocator.free(dll_bytes);
+        const actual_sha = r04_id.sha256Parts(&.{dll_bytes});
+        if (!std.mem.eql(u8, &actual_sha, expected_sha256)) {
+            self.total_hot_rejections += 1;
+            return error.DigestMismatch;
         }
-        if (expected_sha256.len > 0) {
-            const dll_bytes = std.Io.Dir.cwd().readFileAlloc(io, dll_path, self.rt.allocator, .limited(64 * 1024 * 1024)) catch {
-                self.total_hot_rejections += 1;
-                return error.LibraryLoadFailed;
-            };
-            defer self.rt.allocator.free(dll_bytes);
-            const actual_sha = r04_id.sha256Parts(&.{dll_bytes});
-            if (!std.mem.eql(u8, &actual_sha, expected_sha256)) {
-                self.total_hot_rejections += 1;
-                return error.DigestMismatch;
-            }
-        }
+
         const handle = platform.openLibrary(self.rt.allocator, dll_path) orelse {
             self.total_hot_rejections += 1;
             return error.LibraryLoadFailed;
@@ -549,17 +751,95 @@ pub const VmInstance = struct {
             self.total_hot_rejections += 1;
             return error.SymbolNotFound;
         };
-        const destroy_raw = platform.lookupSymbol(handle, "tsfg_aot_destroy");
+        const destroy_raw = platform.lookupSymbol(handle, "tsfg_aot_destroy") orelse {
+            self.total_hot_rejections += 1;
+            return error.SymbolNotFound;
+        };
         const fn_raw = platform.lookupSymbol(handle, symbol_name.ptr) orelse {
             self.total_hot_rejections += 1;
             return error.SymbolNotFound;
         };
         const create_fn: NativeAotCreateFn = @ptrCast(@alignCast(create_raw));
-        const destroy_fn: ?NativeAotDestroyFn = if (destroy_raw) |p| @ptrCast(@alignCast(p)) else null;
+        const destroy_fn: NativeAotDestroyFn = @ptrCast(@alignCast(destroy_raw));
         const entry_fn: NativeGenericTypedFn = @ptrCast(@alignCast(fn_raw));
-        const str_len_fn: ?NativeAotStrLenFn = if (platform.lookupSymbol(handle, "tsfg_aot_str_len")) |p| @ptrCast(@alignCast(p)) else null;
-        const str_get_fn: ?NativeAotStrGetU16Fn = if (platform.lookupSymbol(handle, "tsfg_aot_str_get_u16")) |p| @ptrCast(@alignCast(p)) else null;
-        const str_from_fn: ?NativeAotStrFromU16Fn = if (platform.lookupSymbol(handle, "tsfg_aot_str_from_u16")) |p| @ptrCast(@alignCast(p)) else null;
+        // Fail closed: verify DLL-embedded ABI hash, static schema hash, and module global count.
+        const dll_abi_raw = platform.lookupSymbol(handle, "tsfg_aot_abi_hash") orelse {
+            self.total_hot_rejections += 1;
+            return error.AbiHashMismatch;
+        };
+        const dll_schema_raw = platform.lookupSymbol(handle, "tsfg_aot_static_schema_hash") orelse {
+            self.total_hot_rejections += 1;
+            return error.StaticSchemaMismatch;
+        };
+        const dll_gcnt_raw = platform.lookupSymbol(handle, "tsfg_aot_module_global_count") orelse {
+            self.total_hot_rejections += 1;
+            return error.StaticSchemaMismatch;
+        };
+        const dll_abi_fn: NativeAotStrMetaFn = @ptrCast(@alignCast(dll_abi_raw));
+        const dll_schema_fn: NativeAotStrMetaFn = @ptrCast(@alignCast(dll_schema_raw));
+        const dll_mod_gcnt_fn: NativeAotModGlobalCountFn = @ptrCast(@alignCast(dll_gcnt_raw));
+        const expected_abi = r04_id.formatDigest(self.mod.abi_hash);
+        const expected_schema = r04_id.formatDigest(self.mod.static_schema_hash);
+        const actual_dll_abi = std.mem.span(dll_abi_fn());
+        const actual_dll_schema = std.mem.span(dll_schema_fn());
+        if (!std.mem.eql(u8, actual_dll_abi, &expected_abi)) {
+            self.total_hot_rejections += 1;
+            return error.AbiHashMismatch;
+        }
+        if (self.mod.global_count > 64 or dll_mod_gcnt_fn() != self.mod.global_count or !std.mem.eql(u8, actual_dll_schema, &expected_schema)) {
+            self.total_hot_rejections += 1;
+            return error.StaticSchemaMismatch;
+        }
+
+        const trap_raw = platform.lookupSymbol(handle, "tsfg_aot_trap") orelse {
+            self.total_hot_rejections += 1;
+            return error.SymbolNotFound;
+        };
+        const has_exc_raw = platform.lookupSymbol(handle, "tsfg_aot_has_exc") orelse {
+            self.total_hot_rejections += 1;
+            return error.SymbolNotFound;
+        };
+        const take_exc_tag_raw = platform.lookupSymbol(handle, "tsfg_aot_take_exc_tag") orelse {
+            self.total_hot_rejections += 1;
+            return error.SymbolNotFound;
+        };
+        const take_exc_pay_raw = platform.lookupSymbol(handle, "tsfg_aot_take_exc_payload") orelse {
+            self.total_hot_rejections += 1;
+            return error.SymbolNotFound;
+        };
+        const clear_call_raw = platform.lookupSymbol(handle, "tsfg_aot_clear_call_state") orelse {
+            self.total_hot_rejections += 1;
+            return error.SymbolNotFound;
+        };
+        const trap_fn: NativeAotTrapFn = @ptrCast(@alignCast(trap_raw));
+        const has_exc_fn: NativeAotHasExcFn = @ptrCast(@alignCast(has_exc_raw));
+        const take_exc_tag_fn: NativeAotTakeExcTagFn = @ptrCast(@alignCast(take_exc_tag_raw));
+        const take_exc_pay_fn: NativeAotTakeExcPayFn = @ptrCast(@alignCast(take_exc_pay_raw));
+        const clear_call_fn: NativeAotClearCallStateFn = @ptrCast(@alignCast(clear_call_raw));
+        const g_cnt_fn: ?NativeAotGlobalCountFn = if (platform.lookupSymbol(handle, "tsfg_aot_global_count")) |p| @ptrCast(@alignCast(p)) else null;
+        const g_init_fn: ?NativeAotGlobalIsInitFn = if (platform.lookupSymbol(handle, "tsfg_aot_global_is_init")) |p| @ptrCast(@alignCast(p)) else null;
+        const g_tag_fn: ?NativeAotGlobalGetTagFn = if (platform.lookupSymbol(handle, "tsfg_aot_global_get_tag")) |p| @ptrCast(@alignCast(p)) else null;
+        const g_pay_fn: ?NativeAotGlobalGetPayFn = if (platform.lookupSymbol(handle, "tsfg_aot_global_get_payload")) |p| @ptrCast(@alignCast(p)) else null;
+        const g_set_fn: ?NativeAotGlobalSetFn = if (platform.lookupSymbol(handle, "tsfg_aot_global_set")) |p| @ptrCast(@alignCast(p)) else null;
+        if (self.mod.global_count > 0 and (g_cnt_fn == null or g_init_fn == null or g_tag_fn == null or g_pay_fn == null or g_set_fn == null)) {
+            self.total_hot_rejections += 1;
+            return error.SymbolNotFound;
+        }
+        const str_len_raw = platform.lookupSymbol(handle, "tsfg_aot_str_len") orelse {
+            self.total_hot_rejections += 1;
+            return error.SymbolNotFound;
+        };
+        const str_get_raw = platform.lookupSymbol(handle, "tsfg_aot_str_get_u16") orelse {
+            self.total_hot_rejections += 1;
+            return error.SymbolNotFound;
+        };
+        const str_from_raw = platform.lookupSymbol(handle, "tsfg_aot_str_from_u16") orelse {
+            self.total_hot_rejections += 1;
+            return error.SymbolNotFound;
+        };
+        const str_len_fn: NativeAotStrLenFn = @ptrCast(@alignCast(str_len_raw));
+        const str_get_fn: NativeAotStrGetU16Fn = @ptrCast(@alignCast(str_get_raw));
+        const str_from_fn: NativeAotStrFromU16Fn = @ptrCast(@alignCast(str_from_raw));
 
         const ctx = create_fn() orelse {
             self.total_hot_rejections += 1;
@@ -570,36 +850,45 @@ pub const VmInstance = struct {
             .ctx = ctx,
             .destroy_fn = destroy_fn,
         }) catch {
-            if (destroy_fn) |df| df(ctx);
+            destroy_fn(ctx);
             return error.OutOfMemory;
         };
         keep = true;
 
-        slot.history.append(self.rt.allocator, slot.current) catch return error.OutOfMemory;
-        slot.current = .{
+        try self.bindSlotContractAndPublish(slot, contract, .{
             .tier = .patch_native,
             .code_version = code_version,
             .native_ctx = ctx,
             .native_fn = entry_fn,
+            .native_trap = trap_fn,
+            .native_has_exc = has_exc_fn,
+            .native_take_exc_tag = take_exc_tag_fn,
+            .native_take_exc_pay = take_exc_pay_fn,
+            .native_clear_call_state = clear_call_fn,
+            .native_global_count = g_cnt_fn,
+            .native_global_is_init = g_init_fn,
+            .native_global_get_tag = g_tag_fn,
+            .native_global_get_pay = g_pay_fn,
+            .native_global_set = g_set_fn,
             .native_str_len = str_len_fn,
             .native_str_get_u16 = str_get_fn,
             .native_str_from_u16 = str_from_fn,
-        };
-        if (!slot.has_sig and sig_hash.len == 71) {
-            @memcpy(&slot.sig_hash, sig_hash);
-            slot.has_sig = true;
-        }
-        self.total_hot_patches += 1;
+        });
     }
 
     pub fn rollbackFunction(self: *VmInstance, fn_idx: u32) HotPatchError!u64 {
         if (fn_idx >= self.hot_slots.len) return error.InvalidFunctionIndex;
         const slot = &self.hot_slots[fn_idx];
         if (slot.history.items.len == 0) return error.NoRollbackHistory;
-        const prev = slot.history.pop().?;
-        slot.current = prev;
+        const discarded = slot.current;
+        var restored = slot.history.pop().?;
+        // contracts/native-patch.md: codeVersion is strictly monotonic u64 > 0 even across rollbacks.
+        restored.code_version = discarded.code_version + 1;
+        slot.current = restored;
+        self.markEntryRetired(discarded);
+        _ = self.reclaimRetiredPatches();
         self.total_hot_rollbacks += 1;
-        return prev.code_version;
+        return restored.code_version;
     }
 
     pub fn resetRequestBudget(self: *VmInstance, limits: RequestLimits) void {
@@ -784,25 +1073,126 @@ pub const VmInstance = struct {
         hook.events.append(self.rt.allocator, ev) catch {};
     }
 
+    /// Matches `runtime/common-execution-engine.zig` `TrapCode` enum (1..13) 1:1.
+    fn mapNativeTrapCode(code: u32) []const u8 {
+        return switch (code) {
+            1 => "r01-t-fuel",
+            2 => "r01-t-depth",
+            3 => "r01-t-div-zero",
+            4 => "r01-t-bounds",
+            5 => "r01-t-borrow-conflict",
+            6 => "r01-t-span-expired",
+            7 => "r01-t-span-readonly",
+            8 => "r01-t-span-escape",
+            9 => "r01-t-undefined-numeric",
+            10 => "r01-t-tdz",
+            11 => "r01-t-narrow",
+            13 => "r01-t-invalid-handle",
+            else => "r01-t-native-trap",
+        };
+    }
+
+    fn marshalNativeStringToVm(self: *VmInstance, entry: HotPatchEntry, ctx: *anyopaque, handle: u64) !TypedVal {
+        const get_len = entry.native_str_len orelse return TypedVal.undef();
+        const get_u16 = entry.native_str_get_u16 orelse return TypedVal.undef();
+        const slen = get_len(ctx, handle);
+        const buf = try self.rt.allocator.alloc(u16, slen);
+        defer self.rt.allocator.free(buf);
+        for (0..slen) |si| buf[si] = get_u16(ctx, handle, @intCast(si));
+        return try self.allocString(buf);
+    }
+
+    fn syncGlobalsFromNative(self: *VmInstance, entry: HotPatchEntry, ctx: *anyopaque) bool {
+        const gcnt_fn = entry.native_global_count orelse return true;
+        const ginit_fn = entry.native_global_is_init orelse return true;
+        const gtag_fn = entry.native_global_get_tag orelse return true;
+        const gpay_fn = entry.native_global_get_pay orelse return true;
+        const ng = @min(@as(usize, gcnt_fn(ctx)), self.globals.len);
+        for (0..ng) |gi| {
+            if (ginit_fn(ctx, @intCast(gi)) == 0) continue;
+            const nt = gtag_fn(ctx, @intCast(gi));
+            const np = gpay_fn(ctx, @intCast(gi));
+            if (nt == @intFromEnum(ValTag.string)) {
+                const sv = self.marshalNativeStringToVm(entry, ctx, np) catch {
+                    self.setAbort("r05-execution-abort-oom", .{ .start = 0, .end = 0 });
+                    return false;
+                };
+                self.globals[gi] = sv;
+                self.global_init[gi] = true;
+            } else if (std.enums.fromInt(ValTag, nt)) |vt| {
+                if (vt != .ref and vt != .array and vt != .span and vt != .closure) {
+                    self.globals[gi] = .{ .tag = vt, .payload = np };
+                    self.global_init[gi] = true;
+                }
+            }
+        }
+        return true;
+    }
+
     fn execFunction(self: *VmInstance, fn_idx: u32, args: []const TypedVal) TypedVal {
         if (fn_idx < self.hot_slots.len) {
             const slot = &self.hot_slots[fn_idx];
             slot.active_frames += 1;
-            defer slot.active_frames -= 1;
+            defer {
+                slot.active_frames -= 1;
+                if (slot.active_frames == 0) _ = self.reclaimRetiredPatches();
+            }
             const entry = slot.current;
             switch (entry.tier) {
                 .base_bytecode => return self.execFunctionInModule(self.mod, fn_idx, args),
                 .patch_bytecode => return self.execFunctionInModule(entry.patch_mod.?, entry.patch_fn_idx, args),
                 .patch_native => {
+                    if (self.depth >= self.limits.call_depth) {
+                        self.setTrap("r01-t-depth", "r01-depth", self.mod.functions[fn_idx].cold_spans[0]);
+                        return TypedVal.undef();
+                    }
+                    // Remaining budget includes the native entry frame itself (`tsfg_eng_enter` consumes 1 depth).
+                    const remaining_depth = self.limits.call_depth -| self.depth;
+                    self.depth += 1;
+                    defer self.depth -= 1;
+                    const ctx = entry.native_ctx.?;
+                    if (entry.native_clear_call_state) |clr| {
+                        clr(ctx, self.fuel, remaining_depth);
+                    }
+                    // Synchronize persistent VM globals into the native patch engine before entry.
+                    if (entry.native_global_count) |gcnt_fn| {
+                        if (entry.native_global_set) |gset_fn| {
+                            const ng = @min(@as(usize, gcnt_fn(ctx)), self.globals.len);
+                            for (0..ng) |gi| {
+                                if (!self.global_init[gi]) continue;
+                                const gv = self.globals[gi];
+                                if (gv.tag == .string) {
+                                    if (entry.native_str_from_u16) |mk_str| {
+                                        if (self.getString(gv)) |units| {
+                                            const nh = mk_str(ctx, units.ptr, @intCast(units.len));
+                                            gset_fn(ctx, @intCast(gi), @intFromEnum(ValTag.string), nh);
+                                        }
+                                    }
+                                } else if (gv.tag != .ref and gv.tag != .array and gv.tag != .span and gv.tag != .closure) {
+                                    gset_fn(ctx, @intCast(gi), @intFromEnum(gv.tag), gv.payload);
+                                }
+                            }
+                        }
+                    }
+
+                    if (args.len > 32) {
+                        self.setTrap("r09-native-abi-unsupported", "r09-native-boundary", self.mod.functions[fn_idx].cold_spans[0]);
+                        return TypedVal.undef();
+                    }
                     var arg_tags: [32]u16 = [_]u16{0} ** 32;
                     var arg_pays: [32]u64 = [_]u64{0} ** 32;
-                    const argc: usize = @min(args.len, 32);
+                    const argc: usize = args.len;
                     for (0..argc) |i| {
+                        // Fail closed before cross-heap handle aliasing for non-marshaled heap handles.
+                        if (args[i].tag == .ref or args[i].tag == .array or args[i].tag == .span or args[i].tag == .closure) {
+                            self.setTrap("r09-native-abi-unsupported", "r09-native-boundary", self.mod.functions[fn_idx].cold_spans[0]);
+                            return TypedVal.undef();
+                        }
                         arg_tags[i] = @intFromEnum(args[i].tag);
                         if (args[i].tag == .string) {
                             if (entry.native_str_from_u16) |mk_str| {
                                 if (self.getString(args[i])) |units| {
-                                    arg_pays[i] = mk_str(entry.native_ctx.?, units.ptr, @intCast(units.len));
+                                    arg_pays[i] = mk_str(ctx, units.ptr, @intCast(units.len));
                                 } else {
                                     arg_pays[i] = 0;
                                 }
@@ -815,26 +1205,82 @@ pub const VmInstance = struct {
                     }
                     var out_tag: u16 = 0;
                     var out_pay: u64 = 0;
-                    entry.native_fn.?(entry.native_ctx.?, &out_tag, &out_pay, @intCast(argc), &arg_tags, &arg_pays);
-                    if (out_tag == @intFromEnum(ValTag.string)) {
-                        if (entry.native_str_len) |get_len| {
-                            if (entry.native_str_get_u16) |get_u16| {
-                                const slen = get_len(entry.native_ctx.?, out_pay);
-                                const buf = self.rt.allocator.alloc(u16, slen) catch {
-                                    self.setAbort("r05-execution-abort-oom", .{ .start = 0, .end = 0 });
-                                    return TypedVal.undef();
-                                };
-                                defer self.rt.allocator.free(buf);
-                                for (0..slen) |si| buf[si] = get_u16(entry.native_ctx.?, out_pay, @intCast(si));
-                                return self.allocString(buf) catch {
-                                    self.setAbort("r05-execution-abort-oom", .{ .start = 0, .end = 0 });
-                                    return TypedVal.undef();
+                    entry.native_fn.?(ctx, &out_tag, &out_pay, @intCast(argc), &arg_tags, &arg_pays);
+
+                    // Snapshot trap/exception before post-sync (clear_call_state is NOT called here,
+                    // and global_get_tag/payload inspect globals directly when trap==none; temporarily
+                    // preserve trap/exc status and sync globals unconditionally so prior mutations survive!).
+                    const native_tc: u32 = if (entry.native_trap) |trap_fn| trap_fn(ctx) else 0;
+                    const native_has_exc: bool = if (entry.native_has_exc) |exc_fn| (exc_fn(ctx) != 0) else false;
+                    var exc_val: TypedVal = TypedVal.undef();
+                    var exc_oom = false;
+                    var exc_unsupported = false;
+                    if (native_tc == 0 and native_has_exc) {
+                        const etag: u16 = if (entry.native_take_exc_tag) |f| f(ctx) else 0;
+                        const epay: u64 = if (entry.native_take_exc_pay) |f| f(ctx) else 0;
+                        if (etag == @intFromEnum(ValTag.string)) {
+                            if (self.marshalNativeStringToVm(entry, ctx, epay)) |sv| {
+                                exc_val = sv;
+                            } else |_| {
+                                exc_oom = true;
+                            }
+                        } else {
+                            const parsed_etag = std.enums.fromInt(ValTag, etag) orelse .@"undefined";
+                            if (parsed_etag == .ref or parsed_etag == .array or parsed_etag == .span or parsed_etag == .closure) {
+                                exc_unsupported = true;
+                            } else {
+                                exc_val = .{
+                                    .tag = parsed_etag,
+                                    .payload = epay,
                                 };
                             }
                         }
                     }
+
+                    // Always clear native trap/exc before post-sync so mutated globals are preserved even on trap/throw/OOM.
+                    if (native_tc != 0 or native_has_exc) {
+                        if (entry.native_clear_call_state) |clr| clr(ctx, self.fuel, self.limits.call_depth);
+                    }
+                    if (!self.syncGlobalsFromNative(entry, ctx)) {
+                        return TypedVal.undef();
+                    }
+                    if (exc_oom) {
+                        self.setAbort("r05-execution-abort-oom", .{ .start = 0, .end = 0 });
+                        return TypedVal.undef();
+                    }
+                    if (exc_unsupported) {
+                        self.setTrap("r09-native-abi-unsupported", "r09-native-boundary", self.mod.functions[fn_idx].cold_spans[0]);
+                        return TypedVal.undef();
+                    }
+
+                    // Propagate native trap/OOM abort or managed language exception (ADR-0017).
+                    if (native_tc == 12) {
+                        self.setAbort("r05-execution-abort-oom", .{ .start = 0, .end = 0 });
+                        return TypedVal.undef();
+                    }
+                    if (native_tc != 0) {
+                        self.setTrap(mapNativeTrapCode(native_tc), "r07-native-patch", .{ .start = 0, .end = 0 });
+                        return TypedVal.undef();
+                    }
+                    if (native_has_exc) {
+                        self.exc_active = true;
+                        self.exc_val = exc_val;
+                        return TypedVal.undef();
+                    }
+
+                    if (out_tag == @intFromEnum(ValTag.string)) {
+                        return self.marshalNativeStringToVm(entry, ctx, out_pay) catch {
+                            self.setAbort("r05-execution-abort-oom", .{ .start = 0, .end = 0 });
+                            return TypedVal.undef();
+                        };
+                    }
+                    const parsed_out_tag = std.enums.fromInt(ValTag, out_tag) orelse .@"undefined";
+                    if (parsed_out_tag == .ref or parsed_out_tag == .array or parsed_out_tag == .span or parsed_out_tag == .closure) {
+                        self.setTrap("r09-native-abi-unsupported", "r09-native-boundary", self.mod.functions[fn_idx].cold_spans[0]);
+                        return TypedVal.undef();
+                    }
                     return .{
-                        .tag = std.enums.fromInt(ValTag, out_tag) orelse .@"undefined",
+                        .tag = parsed_out_tag,
                         .payload = out_pay,
                     };
                 },
@@ -1212,6 +1658,7 @@ pub const VmInstance = struct {
                 .make_closure => {
                     const env_ptr = if (ins.a == 0xFFFF) null else regs[ins.a].obj_ptr;
                     self.closures.append(self.rt.allocator, .{
+                        .owner_mod = active_mod,
                         .fn_idx = @intCast(ins.imm32),
                         .env_obj = env_ptr,
                     }) catch {
@@ -1227,8 +1674,14 @@ pub const VmInstance = struct {
                     syncRootsFromRegs(regs, root_slots);
                     const rv = if (active_mod == self.mod)
                         self.execFunction(callee_idx, slice)
-                    else
-                        self.execFunctionInModule(active_mod, callee_idx, slice);
+                    else if (self.mod.findFunctionIndex(active_mod.functions[callee_idx].function_id)) |base_idx| blk: {
+                        // Only redirect into FunctionCell when the callee itself was patched (`code_version > 1`);
+                        // unexported helpers compiled inside `active_mod` execute their updated patched body.
+                        if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
+                            break :blk self.execFunction(base_idx, slice);
+                        }
+                        break :blk self.execFunctionInModule(active_mod, callee_idx, slice);
+                    } else self.execFunctionInModule(active_mod, callee_idx, slice);
                     syncRegsFromRoots(regs, root_slots);
                     if (self.failed) return TypedVal.undef();
                     if (self.exc_active) {
@@ -1248,7 +1701,11 @@ pub const VmInstance = struct {
                         return TypedVal.undef();
                     }
                     const rec = self.closures.items[@intCast(cl_val.payload - 1)];
-                    const expects_env = self.mod.functions[rec.fn_idx].param_count == ins.b + 1;
+                    if (rec.fn_idx >= rec.owner_mod.functions.len) {
+                        self.setTrap("r01-t-invalid-handle", "r01-closures", span);
+                        return TypedVal.undef();
+                    }
+                    const expects_env = rec.owner_mod.functions[rec.fn_idx].param_count == ins.b + 1;
                     const total_args: usize = @as(usize, ins.b) + (if (expects_env) @as(usize, 1) else 0);
                     var stack_args: [64]TypedVal = undefined;
                     var heap_args: ?[]TypedVal = null;
@@ -1277,7 +1734,18 @@ pub const VmInstance = struct {
                         n += 1;
                     }
                     syncRootsFromRegs(regs, root_slots);
-                    const rv = self.execFunction(rec.fn_idx, call_args[0..n]);
+                    const rv = if (rec.owner_mod == self.mod)
+                        self.execFunction(rec.fn_idx, call_args[0..n])
+                    else if (rec.env_obj != null)
+                        // Closures capturing a patched module's env_obj MUST execute inside their owning patched module
+                        // so capture slot layouts stay consistent.
+                        self.execFunctionInModule(rec.owner_mod, rec.fn_idx, call_args[0..n])
+                    else if (self.mod.findFunctionIndex(rec.owner_mod.functions[rec.fn_idx].function_id)) |base_idx| blk: {
+                        if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
+                            break :blk self.execFunction(base_idx, call_args[0..n]);
+                        }
+                        break :blk self.execFunctionInModule(rec.owner_mod, rec.fn_idx, call_args[0..n]);
+                    } else self.execFunctionInModule(rec.owner_mod, rec.fn_idx, call_args[0..n]);
                     syncRegsFromRoots(regs, root_slots);
                     if (self.failed) return TypedVal.undef();
                     if (self.exc_active) {
@@ -1369,16 +1837,18 @@ pub const VmInstance = struct {
                         return TypedVal.undef();
                     }
                     const arr = &self.arrays.items[@intCast(recv.payload - 1)];
-                    if (arr.active_readers > 0) {
-                        self.setTrap("r01-t-borrow-conflict", "r01-span", span);
-                        return TypedVal.undef();
-                    }
                     const idx_i = regs[ins.b].asI32();
                     if (idx_i < 0 or @as(usize, @intCast(idx_i)) > arr.items.items.len) {
                         self.setTrap("r01-t-bounds", "r01-vector", span);
                         return TypedVal.undef();
                     }
+                    // ADR-0020: forbid structural growth (append) during active ReadSpan borrow;
+                    // serial overwrites to existing slots (idx < len) remain visible to ReadSpan views.
                     if (@as(usize, @intCast(idx_i)) == arr.items.items.len) {
+                        if (arr.active_readers > 0) {
+                            self.setTrap("r01-t-borrow-conflict", "r01-span", span);
+                            return TypedVal.undef();
+                        }
                         arr.items.append(self.rt.allocator, regs[ins.dst]) catch {
                             self.setAbort("r05-execution-abort-oom", span);
                             return TypedVal.undef();

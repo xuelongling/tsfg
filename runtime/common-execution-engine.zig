@@ -937,12 +937,14 @@ pub const Engine = struct {
             return;
         }
         const rec = &self.arrays.items[@intCast(arr_id - 1)];
-        if (rec.active_readers > 0 or rec.active_writer) {
-            self.setTrap(.borrow_conflict);
-            return;
-        }
         if (idx > rec.items.items.len) {
             self.setTrap(.bounds);
+            return;
+        }
+        // ADR-0020: forbid structural length/capacity mutation (append) or concurrent writer
+        // conflict during active ReadSpan borrow; serial writes to existing elements remain visible.
+        if (rec.active_writer or (idx == rec.items.items.len and rec.active_readers > 0)) {
+            self.setTrap(.borrow_conflict);
             return;
         }
         if (idx == rec.items.items.len) {
@@ -1333,4 +1335,21 @@ export fn tsfg_eng_str_char_code_at(e: ?*Engine, id: u64, idx: i32) i32 {
 }
 export fn tsfg_eng_str_get_u16(e: ?*const Engine, id: u64, idx: u32) u16 {
     return if (e) |eng| eng.strGetU16(id, idx) else 0;
+}
+export fn tsfg_eng_global_count(e: ?*const Engine) u32 {
+    return if (e) |eng| @intCast(eng.globals.len) else 0;
+}
+export fn tsfg_eng_global_is_init(e: ?*const Engine, idx: u32) i32 {
+    const eng = e orelse return 0;
+    if (idx >= eng.global_init.len) return 0;
+    return @intFromBool(eng.global_init[idx]);
+}
+export fn tsfg_eng_clear_call_state(e: ?*Engine, fuel: u64, depth: u32) void {
+    const eng = e orelse return;
+    eng.fuel = fuel;
+    eng.depth_limit = depth;
+    eng.depth = 0;
+    eng.trap = .none;
+    eng.exception_active = false;
+    eng.exception_payload = TaggedValue.undef();
 }

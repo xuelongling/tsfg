@@ -60,12 +60,15 @@ pub fn main(init: std.process.Init) !void {
 
     const create: *const fn () callconv(.c) ?*anyopaque = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_create").?));
     const destroy: *const fn (*anyopaque) callconv(.c) void = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_destroy").?));
+    const trapFn: *const fn (*const anyopaque) callconv(.c) u32 = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_trap").?));
     const addF64: *const fn (*anyopaque, f64, f64) callconv(.c) f64 = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_call_addF64").?));
     const mulI32: *const fn (*anyopaque, i32, i32) callconv(.c) i32 = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_call_mulI32").?));
     const isPos: *const fn (*anyopaque, f64) callconv(.c) u8 = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_call_isPositive").?));
     const shout: *const fn (*anyopaque, u64) callconv(.c) u64 = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_call_shout").?));
     const strFrom: *const fn (*anyopaque, [*]const u8, u32) callconv(.c) u64 = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_str_from_utf8").?));
-    const strTo: *const fn (*anyopaque, u64, [*]u8, u32) callconv(.c) u32 = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_str_to_utf8").?));
+    const strFromU16: *const fn (*anyopaque, [*]const u16, u32) callconv(.c) u64 = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_str_from_u16").?));
+    const strTo: *const fn (*anyopaque, u64, ?[*]u8, u32) callconv(.c) i32 = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_str_to_utf8").?));
+    const strToLossy: *const fn (*anyopaque, u64, ?[*]u8, u32) callconv(.c) i32 = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_aot_str_to_utf8_lossy").?));
     const valAdd: *const fn (*anyopaque, *u16, *u64, u32, [*]const u16, [*]const u64) callconv(.c) void = @ptrCast(@alignCast(GetProcAddress(lib, "tsfg_val_addF64").?));
 
     const e = create() orelse return error.CreateFailed;
@@ -80,6 +83,25 @@ pub fn main(init: std.process.Init) !void {
     var buf: [64]u8 = undefined;
     const slen = strTo(e, sh_out, &buf, 64);
 
+    // ADR-0019 strict UTF-8 multi-byte Unicode roundtrip + invalid UTF-8 + cap=0 size query + small buffer + lone surrogate
+    const uni_src = "\\xE4\\xBD\\xA0\\xE5\\xA5\\xBD\\xF0\\x9F\\x9A\\x80"; // "你好🚀" (10 UTF-8 bytes)
+    const uni_in = strFrom(e, uni_src.ptr, uni_src.len);
+    const uni_out = shout(e, uni_in);
+    const uni_size_q = strTo(e, uni_out, null, 0);
+    const uni_small = strTo(e, uni_out, &buf, 2);
+    var uni_buf: [64]u8 = undefined;
+    const uni_len = strTo(e, uni_out, &uni_buf, 64);
+    const bad_utf8 = [_]u8{ 0xFF, 0xFE };
+    const bad_h = strFrom(e, &bad_utf8, 2);
+    const bad_h_to_utf8 = strTo(e, bad_h, &buf, 64);
+    const trap_after_bad_h = trapFn(e);
+    const lone_u16 = [_]u16{ 0xD800 };
+    const lone_h = strFromU16(e, &lone_u16, 1);
+    const lone_strict = strTo(e, lone_h, &buf, 64);
+    var lossy_buf: [16]u8 = undefined;
+    const lone_lossy = strToLossy(e, lone_h, &lossy_buf, 16);
+    const lossy_is_fffd: u8 = if (lone_lossy == 3 and lossy_buf[0] == 0xEF and lossy_buf[1] == 0xBF and lossy_buf[2] == 0xBD) 1 else 0;
+
     var ot: u16 = 0;
     var op: u64 = 0;
     const tags = [_]u16{ 4, 4 };
@@ -91,8 +113,8 @@ pub fn main(init: std.process.Init) !void {
     defer out.deinit(allocator);
     try out.print(
         allocator,
-        "{{\\"f64\\":{d:.2},\\"i32\\":{d},\\"pos\\":{d},\\"neg\\":{d},\\"str\\":\\"{s}\\",\\"valTag\\":{d},\\"valF64\\":{d:.2}}}\\n",
-        .{ f_res, i_res, b_pos, b_neg, buf[0..slen], ot, v_res },
+        "{{\\"f64\\":{d:.2},\\"i32\\":{d},\\"pos\\":{d},\\"neg\\":{d},\\"str\\":\\"{s}\\",\\"valTag\\":{d},\\"valF64\\":{d:.2},\\"uniQ\\":{d},\\"uniSmall\\":{d},\\"uniLen\\":{d},\\"uniStr\\":\\"{s}\\",\\"badH\\":{d},\\"badHTo\\":{d},\\"trapAfterBadH\\":{d},\\"loneStrict\\":{d},\\"lossyFffd\\":{d}}}\\n",
+        .{ f_res, i_res, b_pos, b_neg, buf[0..@intCast(slen)], ot, v_res, uni_size_q, uni_small, uni_len, uni_buf[0..@intCast(uni_len)], bad_h, bad_h_to_utf8, trap_after_bad_h, lone_strict, lossy_is_fffd },
     );
     var wb: [256]u8 = undefined;
     var w = std.Io.File.stdout().writer(init.io, &wb);
@@ -119,6 +141,15 @@ pub fn main(init: std.process.Init) !void {
     assert.equal(payload.str, 'ok!');
     assert.equal(payload.valTag, 4);
     assert.equal(payload.valF64, 42);
+    assert.equal(payload.uniQ, 11);
+    assert.equal(payload.uniSmall, -2);
+    assert.equal(payload.uniLen, 11);
+    assert.equal(payload.uniStr, '你好🚀!');
+    assert.equal(payload.badH, 0);
+    assert.equal(payload.badHTo, -1);
+    assert.equal(payload.trapAfterBadH, 0);
+    assert.equal(payload.loneStrict, -1);
+    assert.equal(payload.lossyFffd, 1);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
