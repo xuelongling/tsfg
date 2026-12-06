@@ -154,6 +154,13 @@ TsfgVal tsfg_rt_array_get(TsfgEngineHandle eng, void* arr, uint32_t idx);
 void tsfg_rt_array_set(TsfgEngineHandle eng, void* arr, uint32_t idx, TsfgVal val);
 uint32_t tsfg_rt_array_push(TsfgEngineHandle eng, void* arr, TsfgVal val);
 TsfgVal tsfg_rt_array_pop(TsfgEngineHandle eng, void* arr);
+void tsfg_rt_array_resize(TsfgEngineHandle eng, void* arr, uint32_t new_len);
+
+void* tsfg_rt_alloc_span(TsfgEngineHandle eng, void* arr, uint32_t start, uint32_t len, uint32_t is_mut);
+void tsfg_rt_span_release(TsfgEngineHandle eng, void* span_obj);
+uint32_t tsfg_rt_span_len(TsfgEngineHandle eng, void* span_obj);
+TsfgVal tsfg_rt_span_get(TsfgEngineHandle eng, void* span_obj, uint32_t idx);
+void tsfg_rt_span_set(TsfgEngineHandle eng, void* span_obj, uint32_t idx, TsfgVal val);
 
 void* tsfg_rt_alloc_string_u16(TsfgEngineHandle eng, const uint16_t* units, uint32_t len);
 uint32_t tsfg_rt_string_len(void* str);

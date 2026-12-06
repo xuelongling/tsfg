@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 //! R11 Production Vulkan 1.3 Compute Device Backend (Zero Compiler Dependency).
 //! Targets the locked Windows Lavapipe Vulkan 1.3 stack (`E:\tsfg-cache\lavapipe\vulkan-1.dll` +
-//! `lvp_icd.x86_64.json`) with:
+//! `lvp_icd.x86_64.json`, NEVER requiring physical GPU hardware) with:
 //!   - Dynamic Vulkan loader & device function resolution (`vkGetInstanceProcAddr`/`vkGetDeviceProcAddr`)
 //!   - Real device property & feature negotiation (rejects unsupported requested features!)
-//!   - Explicit `GpuBuffer` lifecycle with host-visible upload/download & strict memory OOM budget
-//!   - Integrity-sealed Pipeline Cache (magic + SHA-256) rejecting corrupted caches & cleanly rebuilding
+//!   - Explicit `GpuBuffer` lifecycle (StorageBuffer + UniformBuffer + DeviceLocal staging) with strict OOM budget
+//!   - Arbitrary descriptor binding layouts (`StorageBuffer<T>` readonly/readwrite + `UniformBuffer<T>`
+//!     from `tsfgHirGpuKernel.bindings`), arbitrary push-constant ranges (up to 128B), 1D/2D/3D workgroups,
+//!     and direct SPIR-V 1.3 binary validation & automatic `OpEntryPoint`/`LocalSize` inspection
+//!   - Integrity-sealed Pipeline Cache (magic + SHA-256) rejecting corrupted caches + clean `rebuildPipelineCache()`
 //!   - Versioned `GpuKernelCell` hot-reload with real in-flight `VkFence` protection & deferred destruction
 //!   - `VK_ERROR_DEVICE_LOST` fault state isolation & clean handle teardown
 const std = @import("std");
@@ -27,6 +30,7 @@ pub const GpuError = error{
     CorruptPipelineCache,
     DeviceLost,
     InvalidSpirv,
+    InvalidLayout,
     InvalidBufferRange,
     FenceTimeout,
     OutOfMemory,
@@ -88,6 +92,7 @@ const VK_PHYSICAL_DEVICE_TYPE_CPU: u32 = 4;
 const VK_QUEUE_COMPUTE_BIT: u32 = 0x00000002;
 const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x00000001;
 const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x00000002;
+const VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT: u32 = 0x00000010;
 const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x00000080;
 const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x00000001;
 const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x00000002;
@@ -99,6 +104,7 @@ const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x00001000;
 const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x00000800;
 const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x00001000;
 const VK_QUEUE_FAMILY_IGNORED: u32 = 0xFFFFFFFF;
+const VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
 const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x00000020;
 const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
@@ -106,6 +112,9 @@ const VK_COMMAND_BUFFER_LEVEL_PRIMARY: u32 = 0;
 const VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT: u32 = 0x00000001;
 const VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT: u32 = 0x00000002;
 const VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT: u32 = 0x00000001;
+
+pub const MAX_KERNEL_BINDINGS: usize = 16;
+pub const MAX_PUSH_CONSTANT_BYTES: u32 = 128;
 
 const VkApplicationInfo = extern struct {
     sType: u32 = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -448,13 +457,127 @@ fn loadDevFn(comptime T: type, gdpa: *const fn (VkDevice, [*:0]const u8) callcon
     return @ptrCast(@alignCast(p));
 }
 
+// ============================================================================
+// Descriptor Layout, SPIR-V 1.3 Inspection & Versioned GpuKernelCell Types
+// ============================================================================
+pub const DescriptorKind = enum(u8) {
+    storage_readonly = 0,
+    storage_readwrite = 1,
+    uniform = 2,
+
+    pub fn vkDescriptorType(self: DescriptorKind) u32 {
+        return switch (self) {
+            .storage_readonly, .storage_readwrite => VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .uniform => VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        };
+    }
+
+    pub fn fromAddressSpace(s: []const u8) ?DescriptorKind {
+        if (std.mem.eql(u8, s, "storage_readonly")) return .storage_readonly;
+        if (std.mem.eql(u8, s, "storage_readwrite")) return .storage_readwrite;
+        if (std.mem.eql(u8, s, "uniform")) return .uniform;
+        return null;
+    }
+};
+
+pub const BindingDesc = struct {
+    binding: u32,
+    kind: DescriptorKind,
+};
+
+pub const KernelLayoutSpec = struct {
+    bindings: []const BindingDesc,
+    push_constant_bytes: u32 = 0,
+    entry_point: ?[]const u8 = null,
+    workgroup_size: [3]u32 = .{ 64, 1, 1 },
+};
+
 pub const GpuBuffer = struct {
     buffer: VkBuffer = 0,
     memory: VkDeviceMemory = 0,
     byte_size: usize = 0,
     alloc_size: usize = 0,
     is_device_local: bool = false,
+    is_uniform: bool = false,
+    usage: u32 = 0,
 };
+
+pub const BoundBuffer = struct {
+    binding: u32,
+    buffer: GpuBuffer,
+    offset: u64 = 0,
+    range: u64 = 0, // 0 means full remaining range (`buffer.byte_size - offset`)
+};
+
+pub const SpirvInfo = struct {
+    version: u32,
+    bound: u32,
+    instruction_count: u32,
+    entry_point_buf: [128]u8 = [_]u8{0} ** 128,
+    entry_point_len: usize = 0,
+    workgroup_size: [3]u32 = .{ 64, 1, 1 },
+
+    pub fn entryPointZ(self: *const SpirvInfo) [*:0]const u8 {
+        if (self.entry_point_len == 0) return "main";
+        return @ptrCast(&self.entry_point_buf);
+    }
+
+    pub fn entryPointSlice(self: *const SpirvInfo) []const u8 {
+        if (self.entry_point_len == 0) return "main";
+        return self.entry_point_buf[0..self.entry_point_len];
+    }
+};
+
+/// Structurally validate a SPIR-V 1.x binary (magic, version, 4-byte framing, id bound,
+/// `GLCompute` `OpEntryPoint`, and `LocalSize` `OpExecutionMode`) before handing to Vulkan.
+pub fn validateAndInspectSpirv(spv_bytes: []const u8) GpuError!SpirvInfo {
+    if (spv_bytes.len < 20 or (spv_bytes.len % 4) != 0) return error.InvalidSpirv;
+    const magic = std.mem.readInt(u32, spv_bytes[0..4], .little);
+    if (magic != 0x07230203) return error.InvalidSpirv;
+    const version = std.mem.readInt(u32, spv_bytes[4..8], .little);
+    if (version < 0x00010000 or version > 0x00010600) return error.InvalidSpirv;
+    const bound = std.mem.readInt(u32, spv_bytes[12..16], .little);
+    if (bound < 2) return error.InvalidSpirv;
+
+    const total_words = spv_bytes.len / 4;
+    var info = SpirvInfo{ .version = version, .bound = bound, .instruction_count = 0 };
+    var has_compute_entry = false;
+    var pos: usize = 5;
+    while (pos < total_words) {
+        const first = std.mem.readInt(u32, spv_bytes[pos * 4 ..][0..4], .little);
+        const wc: usize = first >> 16;
+        const op: u16 = @truncate(first & 0xffff);
+        if (wc == 0 or pos + wc > total_words) return error.InvalidSpirv;
+
+        // OpEntryPoint (15): ExecutionModel (word 1), EntryPointId (word 2), Name literal (word 3..)
+        if (op == 15 and wc >= 4) {
+            const exec_model = std.mem.readInt(u32, spv_bytes[(pos + 1) * 4 ..][0..4], .little);
+            if (exec_model == 5) { // GLCompute
+                has_compute_entry = true;
+                const name_bytes = spv_bytes[(pos + 3) * 4 .. (pos + wc) * 4];
+                const nul_pos = std.mem.indexOfScalar(u8, name_bytes, 0) orelse return error.InvalidSpirv;
+                if (nul_pos == 0 or nul_pos >= info.entry_point_buf.len) return error.InvalidSpirv;
+                @memcpy(info.entry_point_buf[0..nul_pos], name_bytes[0..nul_pos]);
+                info.entry_point_buf[nul_pos] = 0;
+                info.entry_point_len = nul_pos;
+            }
+        } else if (op == 16 and wc >= 6) {
+            // OpExecutionMode (16): EntryPoint (word 1), Mode (word 2), LocalSize X,Y,Z (words 3,4,5)
+            const mode = std.mem.readInt(u32, spv_bytes[(pos + 2) * 4 ..][0..4], .little);
+            if (mode == 17) { // LocalSize
+                info.workgroup_size = .{
+                    std.mem.readInt(u32, spv_bytes[(pos + 3) * 4 ..][0..4], .little),
+                    std.mem.readInt(u32, spv_bytes[(pos + 4) * 4 ..][0..4], .little),
+                    std.mem.readInt(u32, spv_bytes[(pos + 5) * 4 ..][0..4], .little),
+                };
+            }
+        }
+        pos += wc;
+        info.instruction_count += 1;
+    }
+    if (!has_compute_entry) return error.InvalidSpirv;
+    return info;
+}
 
 pub const DeviceInitOptions = struct {
     loader_path: []const u8,
@@ -478,6 +601,11 @@ pub const KernelVersion = struct {
     version: u64,
     shader: VkShaderModule,
     pipeline: VkPipeline,
+    owned_desc_layout: VkDescriptorSetLayout = 0,
+    owned_pipe_layout: VkPipelineLayout = 0,
+    bindings: []BindingDesc = &.{},
+    push_constant_bytes: u32 = 64,
+    workgroup_size: [3]u32 = .{ 64, 1, 1 },
     in_flight_fences: u32 = 0,
     retired: bool = false,
 };
@@ -488,6 +616,80 @@ pub const InFlightDispatch = struct {
     cmd: VkCommandBuffer,
     dset: VkDescriptorSet,
     completed: bool = false,
+};
+
+/// Fence-guarded hot-reloadable GPU compute kernel cell supporting arbitrary descriptor layouts,
+/// push constants, workgroup sizes, and deferred destruction of in-flight pipelines.
+pub const GpuKernelCell = struct {
+    allocator: std.mem.Allocator,
+    name: []u8,
+    current: ?*KernelVersion = null,
+    retired: std.ArrayListUnmanaged(*KernelVersion) = .empty,
+    reclaimed_kernels: u64 = 0,
+    deferred_reclaims: u64 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, name: []const u8) GpuError!GpuKernelCell {
+        const dup = allocator.dupe(u8, name) catch return error.OutOfMemory;
+        return .{ .allocator = allocator, .name = dup };
+    }
+
+    pub fn deinit(self: *GpuKernelCell, dev: *VulkanGpuDevice) void {
+        if (self.current) |k| {
+            dev.destroyKernelVersion(k);
+            self.current = null;
+        }
+        for (self.retired.items) |k| dev.destroyKernelVersion(k);
+        self.retired.deinit(self.allocator);
+        self.allocator.free(self.name);
+    }
+
+    pub fn publishSpirv(
+        self: *GpuKernelCell,
+        dev: *VulkanGpuDevice,
+        version: u64,
+        spv_bytes: []const u8,
+        layout_spec: ?KernelLayoutSpec,
+    ) GpuError!void {
+        const kv = try dev.compileKernelVersion(version, spv_bytes, layout_spec);
+        if (self.current) |old| {
+            old.retired = true;
+            self.retired.append(self.allocator, old) catch {
+                dev.destroyKernelVersion(kv);
+                return error.OutOfMemory;
+            };
+        }
+        self.current = kv;
+    }
+
+    pub fn dispatchAsync(
+        self: *GpuKernelCell,
+        dev: *VulkanGpuDevice,
+        bound_buffers: []const BoundBuffer,
+        groups: [3]u32,
+        push_constants: []const u8,
+    ) GpuError!InFlightDispatch {
+        const kv = self.current orelse return error.InvalidSpirv;
+        return dev.dispatchKernelVersion(kv, bound_buffers, groups, push_constants);
+    }
+
+    /// Reclaim retired GPU pipelines ONLY once `in_flight_fences == 0`!
+    pub fn reclaim(self: *GpuKernelCell, dev: *VulkanGpuDevice) u64 {
+        var reclaimed_now: u64 = 0;
+        var i: usize = 0;
+        while (i < self.retired.items.len) {
+            const k = self.retired.items[i];
+            if (k.in_flight_fences == 0) {
+                dev.destroyKernelVersion(k);
+                _ = self.retired.swapRemove(i);
+                self.reclaimed_kernels += 1;
+                reclaimed_now += 1;
+            } else {
+                self.deferred_reclaims += 1;
+                i += 1;
+            }
+        }
+        return reclaimed_now;
+    }
 };
 
 pub const VulkanGpuDevice = struct {
@@ -518,7 +720,7 @@ pub const VulkanGpuDevice = struct {
     memory_budget_bytes: usize,
     memory_used_bytes: usize = 0,
 
-    // Hot-reloadable kernel cell + retired list
+    // Default hot-reloadable kernel cell state (backward-compatible API)
     current_kernel: ?*KernelVersion = null,
     retired_kernels: std.ArrayListUnmanaged(*KernelVersion) = .empty,
     reclaimed_kernels: u64 = 0,
@@ -539,11 +741,6 @@ pub const VulkanGpuDevice = struct {
         });
     }
 
-    /// Hardware-first Windows Vulkan 1.3 initialization:
-    ///   1. When `prefer_software == false`, probes system Vulkan loader WITHOUT overriding
-    ///      `VK_ICD_FILENAMES`, selecting DISCRETE_GPU > INTEGRATED_GPU > VIRTUAL_GPU > CPU.
-    ///   2. Falls back cleanly to `fallback_icd_path` (e.g. bundled Lavapipe) only if no
-    ///      compute-capable hardware GPU exists on the host or `prefer_software == true`.
     pub fn initWithOptions(
         allocator: std.mem.Allocator,
         opts: DeviceInitOptions,
@@ -580,7 +777,6 @@ pub const VulkanGpuDevice = struct {
         var dev_count: u32 = 0;
         var enum_ok = (enum_phys(instance, &dev_count, null) == VK_SUCCESS and dev_count > 0);
         if (!enum_ok and !used_fallback and opts.fallback_icd_path.len > 0) {
-            // Hardware-first found zero Vulkan devices on this host -> cleanly retry with fallback ICD!
             destroy_inst(instance, null);
             instance = null;
             platform.setEnv(allocator, "VK_ICD_FILENAMES", opts.fallback_icd_path);
@@ -604,7 +800,6 @@ pub const VulkanGpuDevice = struct {
         dev_count = @min(dev_count, 16);
         if (enum_phys(instance, &dev_count, &phys_list) != VK_SUCCESS or dev_count == 0) return error.NoVulkanDevice;
 
-        // Hardware-first physical device ranking (or software llvmpipe when prefer_software is explicit)
         var physical = phys_list[0];
         var best_score: u32 = 0;
         var props: VkPhysicalDeviceProperties = undefined;
@@ -626,7 +821,6 @@ pub const VulkanGpuDevice = struct {
         var mem_props: VkPhysicalDeviceMemoryProperties = undefined;
         get_mem(physical, &mem_props);
 
-        // Find compute queue family
         var qf_count: u32 = 0;
         get_qf(physical, &qf_count, null);
         var qfs: [16]VkQueueFamilyProperties = undefined;
@@ -641,7 +835,6 @@ pub const VulkanGpuDevice = struct {
         }
         const compute_qf = qf_idx orelse return error.NoComputeQueue;
 
-        // Enable negotiated supported device features (e.g. shaderFloat64) in VkDeviceCreateInfo!
         var enabled_feats = VkPhysicalDeviceFeatures{ .features = [_]VkBool32{0} ** 55 };
         if (feats.features[36] != 0) {
             enabled_feats.features[36] = 1; // shaderFloat64
@@ -714,7 +907,7 @@ pub const VulkanGpuDevice = struct {
             .DeviceWaitIdle = try loadDevFn(@TypeOf(@as(VkFns, undefined).DeviceWaitIdle), gdpa, device, "vkDeviceWaitIdle"),
         };
 
-        const n_bindings = @min(@max(opts.max_bindings, 3), 8);
+        const n_bindings = @min(@max(opts.max_bindings, 3), MAX_KERNEL_BINDINGS);
         var self = VulkanGpuDevice{
             .allocator = allocator,
             .loader = loader,
@@ -742,7 +935,7 @@ pub const VulkanGpuDevice = struct {
         }
         vk.GetDeviceQueue(device, compute_qf, 0, &self.queue);
 
-        var bindings: [8]VkDescriptorSetLayoutBinding = undefined;
+        var bindings: [MAX_KERNEL_BINDINGS]VkDescriptorSetLayoutBinding = undefined;
         for (0..n_bindings) |bi| {
             bindings[bi] = .{
                 .binding = @intCast(bi),
@@ -754,19 +947,22 @@ pub const VulkanGpuDevice = struct {
         const dsl_ci = VkDescriptorSetLayoutCreateInfo{ .bindingCount = n_bindings, .pBindings = &bindings };
         if (vk.CreateDescriptorSetLayout(device, &dsl_ci, null, &self.desc_layout) != VK_SUCCESS) return error.VulkanCallFailed;
 
-        const pool_size = [_]VkDescriptorPoolSize{.{ .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 512 }};
+        const pool_sizes = [_]VkDescriptorPoolSize{
+            .{ .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1024 },
+            .{ .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .descriptorCount = 512 },
+        };
         const dp_ci = VkDescriptorPoolCreateInfo{
             .flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-            .maxSets = 64,
-            .poolSizeCount = 1,
-            .pPoolSizes = &pool_size,
+            .maxSets = 256,
+            .poolSizeCount = pool_sizes.len,
+            .pPoolSizes = &pool_sizes,
         };
         if (vk.CreateDescriptorPool(device, &dp_ci, null, &self.desc_pool) != VK_SUCCESS) return error.VulkanCallFailed;
 
         const pc_range = [_]VkPushConstantRange{.{
             .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
             .offset = 0,
-            .size = 64,
+            .size = MAX_PUSH_CONSTANT_BYTES,
         }};
         const pl_ci = VkPipelineLayoutCreateInfo{
             .pSetLayouts = &self.desc_layout,
@@ -808,12 +1004,16 @@ pub const VulkanGpuDevice = struct {
     fn destroyKernelVersion(self: *VulkanGpuDevice, k: *KernelVersion) void {
         if (k.pipeline != 0) self.vk.DestroyPipeline(self.device, k.pipeline, null);
         if (k.shader != 0) self.vk.DestroyShaderModule(self.device, k.shader, null);
+        if (k.owned_pipe_layout != 0) self.vk.DestroyPipelineLayout(self.device, k.owned_pipe_layout, null);
+        if (k.owned_desc_layout != 0) self.vk.DestroyDescriptorSetLayout(self.device, k.owned_desc_layout, null);
+        if (k.bindings.len > 0) self.allocator.free(k.bindings);
         self.allocator.destroy(k);
     }
 
-    /// Feature negotiation check (rejects unsupported device features explicitly!).
     pub fn negotiateFeature(self: *const VulkanGpuDevice, feature: []const u8) GpuError!void {
         if (std.mem.eql(u8, feature, "compute_shader")) return;
+        if (std.mem.eql(u8, feature, "uniform_buffer")) return;
+        if (std.mem.eql(u8, feature, "push_constants")) return;
         if (std.mem.eql(u8, feature, "shader_float64")) {
             if (!self.supports_f64) return error.FeatureUnsupported;
             return;
@@ -821,9 +1021,8 @@ pub const VulkanGpuDevice = struct {
         return error.FeatureUnsupported;
     }
 
-    /// Validate a sealed pipeline cache blob (`TSFGPC1\0` + 32-byte SHA-256 + raw Vulkan cache bytes).
-    /// Rejects corrupted caches with `error.CorruptPipelineCache` and records flag so caller rebuilds cleanly!
     pub fn loadSealedPipelineCache(self: *VulkanGpuDevice, sealed: []const u8) GpuError!void {
+        if (self.device_lost) return error.DeviceLost;
         if (sealed.len < 40 or !std.mem.eql(u8, sealed[0..8], "TSFGPC1\x00")) {
             self.corrupt_cache_rejected = true;
             return error.CorruptPipelineCache;
@@ -847,7 +1046,20 @@ pub const VulkanGpuDevice = struct {
         self.pipe_cache = new_cache;
     }
 
+    /// Rebuild a clean empty Vulkan pipeline cache after rejecting a corrupted cache blob.
+    pub fn rebuildPipelineCache(self: *VulkanGpuDevice) GpuError!void {
+        if (self.device_lost) return error.DeviceLost;
+        var new_cache: VkPipelineCache = 0;
+        const pc_ci = VkPipelineCacheCreateInfo{};
+        if (self.vk.CreatePipelineCache(self.device, &pc_ci, null, &new_cache) != VK_SUCCESS) {
+            return error.VulkanCallFailed;
+        }
+        if (self.pipe_cache != 0) self.vk.DestroyPipelineCache(self.device, self.pipe_cache, null);
+        self.pipe_cache = new_cache;
+    }
+
     pub fn exportSealedPipelineCache(self: *VulkanGpuDevice, allocator: std.mem.Allocator) GpuError![]u8 {
+        if (self.device_lost) return error.DeviceLost;
         var sz: usize = 0;
         if (self.vk.GetPipelineCacheData(self.device, self.pipe_cache, &sz, null) != VK_SUCCESS) {
             return error.VulkanCallFailed;
@@ -878,7 +1090,6 @@ pub const VulkanGpuDevice = struct {
     }
 
     fn findDeviceLocalMemType(self: *const VulkanGpuDevice, type_bits: u32) ?struct { idx: u32, host_visible: bool } {
-        // First prefer pure DEVICE_LOCAL (fastest VRAM on discrete GPUs)
         for (0..self.mem_props.memoryTypeCount) |i| {
             const bit = @as(u32, 1) << @intCast(i);
             const flags = self.mem_props.memoryTypes[i].propertyFlags;
@@ -886,7 +1097,6 @@ pub const VulkanGpuDevice = struct {
                 return .{ .idx = @intCast(i), .host_visible = false };
             }
         }
-        // Fallback: DEVICE_LOCAL | HOST_VISIBLE (integrated GPU / Lavapipe unified memory)
         const both = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
         for (0..self.mem_props.memoryTypeCount) |i| {
             const bit = @as(u32, 1) << @intCast(i);
@@ -897,14 +1107,15 @@ pub const VulkanGpuDevice = struct {
         return null;
     }
 
-    pub fn createBuffer(self: *VulkanGpuDevice, byte_size: usize) GpuError!GpuBuffer {
+    fn createHostVisibleBufferWithUsage(self: *VulkanGpuDevice, byte_size: usize, usage: u32, is_uniform: bool) GpuError!GpuBuffer {
         if (self.device_lost) return error.DeviceLost;
+        if (byte_size == 0) return error.InvalidBufferRange;
         if (self.memory_used_bytes + byte_size > self.memory_budget_bytes) {
             return error.GpuOutOfMemory;
         }
         const bci = VkBufferCreateInfo{
             .size = byte_size,
-            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .usage = usage,
         };
         var buf: VkBuffer = 0;
         if (self.vk.CreateBuffer(self.device, &bci, null, &buf) != VK_SUCCESS) return error.VulkanCallFailed;
@@ -924,17 +1135,43 @@ pub const VulkanGpuDevice = struct {
         if (self.vk.BindBufferMemory(self.device, buf, mem, 0) != VK_SUCCESS) return error.VulkanCallFailed;
         const alloc_sz: usize = @intCast(req.size);
         self.memory_used_bytes += alloc_sz;
-        return .{ .buffer = buf, .memory = mem, .byte_size = byte_size, .alloc_size = alloc_sz, .is_device_local = false };
+        return .{
+            .buffer = buf,
+            .memory = mem,
+            .byte_size = byte_size,
+            .alloc_size = alloc_sz,
+            .is_device_local = false,
+            .is_uniform = is_uniform,
+            .usage = usage,
+        };
     }
 
-    /// Allocate a `DEVICE_LOCAL` storage buffer (uses explicit staging + `vkCmdCopyBuffer` +
-    /// `vkCmdPipelineBarrier` on discrete GPUs; direct coherent memory on unified/software devices).
+    /// Create a host-visible StorageBuffer (`StorageBuffer<T>` readonly or readwrite).
+    pub fn createBuffer(self: *VulkanGpuDevice, byte_size: usize) GpuError!GpuBuffer {
+        return self.createHostVisibleBufferWithUsage(
+            byte_size,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            false,
+        );
+    }
+
+    /// Create a host-visible UniformBuffer (`UniformBuffer<T>` binding).
+    pub fn createUniformBuffer(self: *VulkanGpuDevice, byte_size: usize) GpuError!GpuBuffer {
+        return self.createHostVisibleBufferWithUsage(
+            byte_size,
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            true,
+        );
+    }
+
     pub fn createDeviceLocalBuffer(self: *VulkanGpuDevice, byte_size: usize) GpuError!GpuBuffer {
         if (self.device_lost) return error.DeviceLost;
+        if (byte_size == 0) return error.InvalidBufferRange;
         if (self.memory_used_bytes + byte_size > self.memory_budget_bytes) return error.GpuOutOfMemory;
+        const usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         const bci = VkBufferCreateInfo{
             .size = byte_size,
-            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            .usage = usage,
         };
         var buf: VkBuffer = 0;
         if (self.vk.CreateBuffer(self.device, &bci, null, &buf) != VK_SUCCESS) return error.VulkanCallFailed;
@@ -956,7 +1193,15 @@ pub const VulkanGpuDevice = struct {
         if (self.vk.BindBufferMemory(self.device, buf, mem, 0) != VK_SUCCESS) return error.VulkanCallFailed;
         const alloc_sz: usize = @intCast(req.size);
         self.memory_used_bytes += alloc_sz;
-        return .{ .buffer = buf, .memory = mem, .byte_size = byte_size, .alloc_size = alloc_sz, .is_device_local = !chosen.host_visible };
+        return .{
+            .buffer = buf,
+            .memory = mem,
+            .byte_size = byte_size,
+            .alloc_size = alloc_sz,
+            .is_device_local = !chosen.host_visible,
+            .is_uniform = false,
+            .usage = usage,
+        };
     }
 
     fn copyBufferWithBarrier(
@@ -1061,16 +1306,76 @@ pub const VulkanGpuDevice = struct {
         @memcpy(dst, src[0..dst.len]);
     }
 
-    /// Hot-reloadable GPU kernel publication: compiles SPIR-V into a real `VkShaderModule` +
-    /// `VkPipeline`, swaps it into `current_kernel`, and retires the old kernel version so it
-    /// is ONLY destroyed after all in-flight `VkFence`s complete!
-    pub fn publishSpirvKernel(self: *VulkanGpuDevice, version: u64, spv_bytes: []const u8) GpuError!void {
+    /// Compile a validated SPIR-V 1.3 compute shader into a `KernelVersion` with optional custom
+    /// descriptor binding layout (`StorageBuffer` + `UniformBuffer`), push constants, and entry point.
+    pub fn compileKernelVersion(
+        self: *VulkanGpuDevice,
+        version: u64,
+        spv_bytes: []const u8,
+        layout_spec: ?KernelLayoutSpec,
+    ) GpuError!*KernelVersion {
         if (self.device_lost) return error.DeviceLost;
-        if (spv_bytes.len < 20 or (spv_bytes.len % 4) != 0) return error.InvalidSpirv;
+        const spv_info = try validateAndInspectSpirv(spv_bytes);
+
         const aligned_words = self.allocator.alloc(u32, spv_bytes.len / 4) catch return error.OutOfMemory;
         defer self.allocator.free(aligned_words);
         for (0..aligned_words.len) |i| {
             aligned_words[i] = std.mem.readInt(u32, spv_bytes[i * 4 ..][0..4], .little);
+        }
+
+        var owned_dsl: VkDescriptorSetLayout = 0;
+        var owned_pl: VkPipelineLayout = 0;
+        var owned_bindings: []BindingDesc = &.{};
+        var pc_bytes: u32 = MAX_PUSH_CONSTANT_BYTES;
+        var wg_size: [3]u32 = spv_info.workgroup_size;
+
+        errdefer {
+            if (owned_pl != 0) self.vk.DestroyPipelineLayout(self.device, owned_pl, null);
+            if (owned_dsl != 0) self.vk.DestroyDescriptorSetLayout(self.device, owned_dsl, null);
+            if (owned_bindings.len > 0) self.allocator.free(owned_bindings);
+        }
+
+        if (layout_spec) |spec| {
+            if (spec.bindings.len == 0 or spec.bindings.len > MAX_KERNEL_BINDINGS) return error.InvalidLayout;
+            if (spec.push_constant_bytes > MAX_PUSH_CONSTANT_BYTES or (spec.push_constant_bytes % 4) != 0) return error.InvalidLayout;
+            // Reject duplicate binding indices
+            for (spec.bindings, 0..) |b0, i| {
+                for (spec.bindings[i + 1 ..]) |b1| {
+                    if (b0.binding == b1.binding) return error.InvalidLayout;
+                }
+            }
+            var vk_bindings: [MAX_KERNEL_BINDINGS]VkDescriptorSetLayoutBinding = undefined;
+            for (spec.bindings, 0..) |b, i| {
+                vk_bindings[i] = .{
+                    .binding = b.binding,
+                    .descriptorType = b.kind.vkDescriptorType(),
+                    .descriptorCount = 1,
+                    .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                };
+            }
+            const dsl_ci = VkDescriptorSetLayoutCreateInfo{
+                .bindingCount = @intCast(spec.bindings.len),
+                .pBindings = &vk_bindings,
+            };
+            if (self.vk.CreateDescriptorSetLayout(self.device, &dsl_ci, null, &owned_dsl) != VK_SUCCESS) {
+                return error.VulkanCallFailed;
+            }
+            const pc_range = [_]VkPushConstantRange{.{
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+                .offset = 0,
+                .size = spec.push_constant_bytes,
+            }};
+            const pl_ci = VkPipelineLayoutCreateInfo{
+                .pSetLayouts = &owned_dsl,
+                .pushConstantRangeCount = if (spec.push_constant_bytes > 0) 1 else 0,
+                .pPushConstantRanges = if (spec.push_constant_bytes > 0) &pc_range else null,
+            };
+            if (self.vk.CreatePipelineLayout(self.device, &pl_ci, null, &owned_pl) != VK_SUCCESS) {
+                return error.VulkanCallFailed;
+            }
+            owned_bindings = self.allocator.dupe(BindingDesc, spec.bindings) catch return error.OutOfMemory;
+            pc_bytes = spec.push_constant_bytes;
+            if (spec.workgroup_size[0] > 0) wg_size = spec.workgroup_size;
         }
 
         const sm_ci = VkShaderModuleCreateInfo{
@@ -1081,9 +1386,19 @@ pub const VulkanGpuDevice = struct {
         if (self.vk.CreateShaderModule(self.device, &sm_ci, null, &shader) != VK_SUCCESS) return error.InvalidSpirv;
         errdefer self.vk.DestroyShaderModule(self.device, shader, null);
 
+        var entry_buf: [128]u8 = [_]u8{0} ** 128;
+        const entry_z: [*:0]const u8 = if (layout_spec != null and layout_spec.?.entry_point != null) blk: {
+            const ep = layout_spec.?.entry_point.?;
+            if (ep.len == 0 or ep.len >= entry_buf.len) return error.InvalidSpirv;
+            @memcpy(entry_buf[0..ep.len], ep);
+            entry_buf[ep.len] = 0;
+            break :blk @ptrCast(&entry_buf);
+        } else spv_info.entryPointZ();
+
+        const target_pl = if (owned_pl != 0) owned_pl else self.pipe_layout;
         const cp_ci = VkComputePipelineCreateInfo{
-            .stage = .{ .module = shader },
-            .layout = self.pipe_layout,
+            .stage = .{ .module = shader, .pName = entry_z },
+            .layout = target_pl,
         };
         var pipeline: VkPipeline = 0;
         if (self.vk.CreateComputePipelines(self.device, self.pipe_cache, 1, &cp_ci, null, &pipeline) != VK_SUCCESS) {
@@ -1092,54 +1407,92 @@ pub const VulkanGpuDevice = struct {
         errdefer self.vk.DestroyPipeline(self.device, pipeline, null);
 
         const kv = self.allocator.create(KernelVersion) catch return error.OutOfMemory;
-        kv.* = .{ .version = version, .shader = shader, .pipeline = pipeline };
+        kv.* = .{
+            .version = version,
+            .shader = shader,
+            .pipeline = pipeline,
+            .owned_desc_layout = owned_dsl,
+            .owned_pipe_layout = owned_pl,
+            .bindings = owned_bindings,
+            .push_constant_bytes = pc_bytes,
+            .workgroup_size = wg_size,
+        };
+        return kv;
+    }
 
+    pub fn publishSpirvKernel(self: *VulkanGpuDevice, version: u64, spv_bytes: []const u8) GpuError!void {
+        return self.publishSpirvKernelWithLayout(version, spv_bytes, null);
+    }
+
+    pub fn publishSpirvKernelWithLayout(
+        self: *VulkanGpuDevice,
+        version: u64,
+        spv_bytes: []const u8,
+        layout_spec: ?KernelLayoutSpec,
+    ) GpuError!void {
+        const kv = try self.compileKernelVersion(version, spv_bytes, layout_spec);
         if (self.current_kernel) |old| {
             old.retired = true;
-            self.retired_kernels.append(self.allocator, old) catch return error.OutOfMemory;
+            self.retired_kernels.append(self.allocator, old) catch {
+                self.destroyKernelVersion(kv);
+                return error.OutOfMemory;
+            };
         }
         self.current_kernel = kv;
     }
 
-    /// Submit an asynchronous Vulkan compute dispatch with a real `VkFence`, incrementing `in_flight_fences`.
-    pub fn dispatchAsync(
+    pub fn dispatchKernelVersion(
         self: *VulkanGpuDevice,
-        buf_a: GpuBuffer,
-        buf_b: GpuBuffer,
-        buf_out: GpuBuffer,
-        group_count_x: u32,
-    ) GpuError!InFlightDispatch {
-        const bufs = [_]GpuBuffer{ buf_a, buf_b, buf_out };
-        return self.dispatchBuffers(&bufs, group_count_x, 1, 1, &.{});
-    }
-
-    /// Generalized compute dispatch supporting 1..8 storage buffer bindings, 1D/2D/3D workgroups,
-    /// and up to 64 bytes of Push Constants.
-    pub fn dispatchBuffers(
-        self: *VulkanGpuDevice,
-        buffers: []const GpuBuffer,
-        group_count_x: u32,
-        group_count_y: u32,
-        group_count_z: u32,
+        kv: *KernelVersion,
+        bound_buffers: []const BoundBuffer,
+        groups: [3]u32,
         push_constants: []const u8,
     ) GpuError!InFlightDispatch {
         if (self.device_lost) return error.DeviceLost;
-        if (buffers.len == 0 or buffers.len > self.max_bindings) return error.InvalidBufferRange;
-        if (push_constants.len > 64) return error.InvalidBufferRange;
-        const kv = self.current_kernel orelse return error.InvalidSpirv;
+        if (bound_buffers.len == 0 or bound_buffers.len > MAX_KERNEL_BINDINGS) return error.InvalidBufferRange;
+        if (push_constants.len > kv.push_constant_bytes or (push_constants.len % 4) != 0) return error.InvalidBufferRange;
+
+        const target_dsl = if (kv.owned_desc_layout != 0) kv.owned_desc_layout else self.desc_layout;
+        const target_pl = if (kv.owned_pipe_layout != 0) kv.owned_pipe_layout else self.pipe_layout;
 
         var dset: VkDescriptorSet = 0;
-        const ds_ai = VkDescriptorSetAllocateInfo{ .descriptorPool = self.desc_pool, .pSetLayouts = &self.desc_layout };
+        const ds_ai = VkDescriptorSetAllocateInfo{ .descriptorPool = self.desc_pool, .pSetLayouts = &target_dsl };
         if (self.vk.AllocateDescriptorSets(self.device, &ds_ai, &dset) != VK_SUCCESS) return error.VulkanCallFailed;
         errdefer _ = self.vk.FreeDescriptorSets(self.device, self.desc_pool, 1, &dset);
 
-        var buf_infos: [8]VkDescriptorBufferInfo = undefined;
-        var writes: [8]VkWriteDescriptorSet = undefined;
-        for (buffers, 0..) |b, i| {
-            buf_infos[i] = .{ .buffer = b.buffer, .range = b.byte_size };
-            writes[i] = .{ .dstSet = dset, .dstBinding = @intCast(i), .pBufferInfo = &buf_infos[i] };
+        var buf_infos: [MAX_KERNEL_BINDINGS]VkDescriptorBufferInfo = undefined;
+        var writes: [MAX_KERNEL_BINDINGS]VkWriteDescriptorSet = undefined;
+        for (bound_buffers, 0..) |bb, i| {
+            if (bb.buffer.buffer == 0 or bb.offset >= bb.buffer.byte_size) return error.InvalidBufferRange;
+            const effective_range = if (bb.range == 0) bb.buffer.byte_size - bb.offset else bb.range;
+            if (effective_range == 0 or bb.offset + effective_range > bb.buffer.byte_size) return error.InvalidBufferRange;
+
+            var desc_type: u32 = if (bb.buffer.is_uniform) VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER else VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            if (kv.bindings.len > 0) {
+                var matched: ?DescriptorKind = null;
+                for (kv.bindings) |kb| {
+                    if (kb.binding == bb.binding) {
+                        matched = kb.kind;
+                        break;
+                    }
+                }
+                const kind = matched orelse return error.InvalidLayout;
+                if (kind == .uniform and !bb.buffer.is_uniform) return error.InvalidLayout;
+                if (kind != .uniform and bb.buffer.is_uniform) return error.InvalidLayout;
+                desc_type = kind.vkDescriptorType();
+            } else {
+                if (bb.binding >= self.max_bindings or bb.buffer.is_uniform) return error.InvalidLayout;
+            }
+
+            buf_infos[i] = .{ .buffer = bb.buffer.buffer, .offset = bb.offset, .range = effective_range };
+            writes[i] = .{
+                .dstSet = dset,
+                .dstBinding = bb.binding,
+                .descriptorType = desc_type,
+                .pBufferInfo = &buf_infos[i],
+            };
         }
-        self.vk.UpdateDescriptorSets(self.device, @intCast(buffers.len), &writes, 0, null);
+        self.vk.UpdateDescriptorSets(self.device, @intCast(bound_buffers.len), &writes, 0, null);
 
         var cmd: VkCommandBuffer = null;
         const cb_ai = VkCommandBufferAllocateInfo{ .commandPool = self.cmd_pool };
@@ -1149,11 +1502,11 @@ pub const VulkanGpuDevice = struct {
         const begin_info = VkCommandBufferBeginInfo{};
         if (self.vk.BeginCommandBuffer(cmd, &begin_info) != VK_SUCCESS) return error.VulkanCallFailed;
         self.vk.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, kv.pipeline);
-        self.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, self.pipe_layout, 0, 1, &dset, 0, null);
+        self.vk.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, target_pl, 0, 1, &dset, 0, null);
         if (push_constants.len > 0) {
-            self.vk.CmdPushConstants(cmd, self.pipe_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, @intCast(push_constants.len), push_constants.ptr);
+            self.vk.CmdPushConstants(cmd, target_pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, @intCast(push_constants.len), push_constants.ptr);
         }
-        self.vk.CmdDispatch(cmd, @max(group_count_x, 1), @max(group_count_y, 1), @max(group_count_z, 1));
+        self.vk.CmdDispatch(cmd, @max(groups[0], 1), @max(groups[1], 1), @max(groups[2], 1));
         if (self.vk.EndCommandBuffer(cmd) != VK_SUCCESS) return error.VulkanCallFailed;
 
         const fci = VkFenceCreateInfo{};
@@ -1175,9 +1528,37 @@ pub const VulkanGpuDevice = struct {
         return .{ .kernel = kv, .fence = fence, .cmd = cmd, .dset = dset };
     }
 
+    pub fn dispatchAsync(
+        self: *VulkanGpuDevice,
+        buf_a: GpuBuffer,
+        buf_b: GpuBuffer,
+        buf_out: GpuBuffer,
+        group_count_x: u32,
+    ) GpuError!InFlightDispatch {
+        const bufs = [_]GpuBuffer{ buf_a, buf_b, buf_out };
+        return self.dispatchBuffers(&bufs, group_count_x, 1, 1, &.{});
+    }
+
+    pub fn dispatchBuffers(
+        self: *VulkanGpuDevice,
+        buffers: []const GpuBuffer,
+        group_count_x: u32,
+        group_count_y: u32,
+        group_count_z: u32,
+        push_constants: []const u8,
+    ) GpuError!InFlightDispatch {
+        const kv = self.current_kernel orelse return error.InvalidSpirv;
+        if (buffers.len == 0 or buffers.len > MAX_KERNEL_BINDINGS) return error.InvalidBufferRange;
+        var bound: [MAX_KERNEL_BINDINGS]BoundBuffer = undefined;
+        for (buffers, 0..) |b, i| {
+            bound[i] = .{ .binding = @intCast(i), .buffer = b };
+        }
+        return self.dispatchKernelVersion(kv, bound[0..buffers.len], .{ group_count_x, group_count_y, group_count_z }, push_constants);
+    }
+
     pub fn waitAndComplete(self: *VulkanGpuDevice, disp: *InFlightDispatch) GpuError!void {
         if (disp.completed) return;
-        const wr = self.vk.WaitForFences(self.device, 1, &disp.fence, 1, 10_000_000_000);
+        const wr = if (self.device_lost) VK_ERROR_DEVICE_LOST else self.vk.WaitForFences(self.device, 1, &disp.fence, 1, 10_000_000_000);
         self.vk.DestroyFence(self.device, disp.fence, null);
         self.vk.FreeCommandBuffers(self.device, self.cmd_pool, 1, &disp.cmd);
         _ = self.vk.FreeDescriptorSets(self.device, self.desc_pool, 1, &disp.dset);
@@ -1190,7 +1571,6 @@ pub const VulkanGpuDevice = struct {
         if (wr != VK_SUCCESS) return error.FenceTimeout;
     }
 
-    /// Reclaim retired GPU pipelines ONLY when `in_flight_fences == 0`!
     pub fn reclaimRetiredKernels(self: *VulkanGpuDevice) void {
         var i: usize = 0;
         while (i < self.retired_kernels.items.len) {
@@ -1206,8 +1586,306 @@ pub const VulkanGpuDevice = struct {
         }
     }
 
-    /// Simulate `VK_ERROR_DEVICE_LOST` fault injection so callers & tests verify safe fault isolation.
     pub fn simulateDeviceLost(self: *VulkanGpuDevice) void {
         self.device_lost = true;
     }
 };
+
+// ============================================================================
+// Embedded R11 Vulkan 1.3 Lavapipe Unit & Adversarial Fault-Isolation Tests
+// ============================================================================
+fn emitTestSpirvUboPushConst(allocator: std.mem.Allocator, elem_count: u32, wg_x: u32, subtract_bias: bool) ![]u8 {
+    var words: std.ArrayListUnmanaged(u32) = .empty;
+    errdefer words.deinit(allocator);
+    const ins = struct {
+        fn push(alloc: std.mem.Allocator, w: *std.ArrayListUnmanaged(u32), op: u16, ops: []const u32) !void {
+            const wc: u32 = @intCast(1 + ops.len);
+            try w.append(alloc, (wc << 16) | op);
+            try w.appendSlice(alloc, ops);
+        }
+    }.push;
+
+    const ID_FN: u32 = 1;
+    const ID_VOID: u32 = 2;
+    const ID_FN_TY: u32 = 3;
+    const ID_U32: u32 = 4;
+    const ID_I32: u32 = 5;
+    const ID_F32: u32 = 6;
+    const ID_BOOL: u32 = 7;
+    const ID_V3U32: u32 = 8;
+    const ID_PTR_IN_V3U32: u32 = 9;
+    const ID_PTR_IN_U32: u32 = 10;
+    const ID_ARR_F32: u32 = 11;
+    const ID_SB_STRUCT: u32 = 12;
+    const ID_PTR_SB_STRUCT: u32 = 13;
+    const ID_PTR_SB_F32: u32 = 14;
+    const ID_UBO_STRUCT: u32 = 15;
+    const ID_PTR_UBO_STRUCT: u32 = 16;
+    const ID_PTR_UBO_F32: u32 = 17;
+    const ID_PC_STRUCT: u32 = 18;
+    const ID_PTR_PC_STRUCT: u32 = 19;
+    const ID_PTR_PC_F32: u32 = 20;
+    const ID_C0_U32: u32 = 21;
+    const ID_C0_I32: u32 = 22;
+    const ID_C_COUNT: u32 = 23;
+    const ID_GL_GID: u32 = 24;
+    const ID_VAR_UBO: u32 = 25;
+    const ID_VAR_IN: u32 = 26;
+    const ID_VAR_OUT: u32 = 27;
+    const ID_VAR_PC: u32 = 28;
+    const ID_ENTRY: u32 = 29;
+    const ID_GID_PTR: u32 = 30;
+    const ID_GID: u32 = 31;
+    const ID_IN_BOUNDS: u32 = 32;
+    const ID_BODY: u32 = 33;
+    const ID_MERGE: u32 = 34;
+    const ID_P_IN: u32 = 35;
+    const ID_P_UBO: u32 = 36;
+    const ID_P_PC: u32 = 37;
+    const ID_P_OUT: u32 = 38;
+    const ID_V_IN: u32 = 39;
+    const ID_V_SCALE: u32 = 40;
+    const ID_V_BIAS: u32 = 41;
+    const ID_PROD: u32 = 42;
+    const ID_RES: u32 = 43;
+    const BOUND: u32 = 44;
+
+    // SPIR-V 1.3 Header
+    try words.appendSlice(allocator, &.{ 0x07230203, 0x00010300, 0, BOUND, 0 });
+    try ins(allocator, &words, 17, &.{1}); // OpCapability Shader
+    try ins(allocator, &words, 14, &.{ 0, 1 }); // OpMemoryModel Logical GLSL450
+    // Entry point name: "tsfg_scale_bias\0" (4 words LE)
+    try ins(allocator, &words, 15, &.{ 5, ID_FN, 0x67667374, 0x6163735f, 0x625f656c, 0x00736169, ID_GL_GID });
+    try ins(allocator, &words, 16, &.{ ID_FN, 17, wg_x, 1, 1 }); // LocalSize(wg_x, 1, 1)
+
+    // Decorations
+    try ins(allocator, &words, 71, &.{ ID_GL_GID, 11, 28 }); // BuiltIn GlobalInvocationId
+    try ins(allocator, &words, 71, &.{ ID_ARR_F32, 6, 4 }); // ArrayStride 4
+    try ins(allocator, &words, 71, &.{ ID_SB_STRUCT, 2 }); // Block
+    try ins(allocator, &words, 72, &.{ ID_SB_STRUCT, 0, 35, 0 }); // Offset 0
+    try ins(allocator, &words, 71, &.{ ID_UBO_STRUCT, 2 }); // Block
+    try ins(allocator, &words, 72, &.{ ID_UBO_STRUCT, 0, 35, 0 }); // Offset 0
+    try ins(allocator, &words, 71, &.{ ID_PC_STRUCT, 2 }); // Block
+    try ins(allocator, &words, 72, &.{ ID_PC_STRUCT, 0, 35, 0 }); // Offset 0
+    // Binding 0 = UniformBuffer, Binding 1 = StorageBuffer (readonly), Binding 2 = StorageBuffer (readwrite)
+    try ins(allocator, &words, 71, &.{ ID_VAR_UBO, 34, 0 });
+    try ins(allocator, &words, 71, &.{ ID_VAR_UBO, 33, 0 });
+    try ins(allocator, &words, 71, &.{ ID_VAR_IN, 34, 0 });
+    try ins(allocator, &words, 71, &.{ ID_VAR_IN, 33, 1 });
+    try ins(allocator, &words, 71, &.{ ID_VAR_IN, 24 }); // NonWritable
+    try ins(allocator, &words, 71, &.{ ID_VAR_OUT, 34, 0 });
+    try ins(allocator, &words, 71, &.{ ID_VAR_OUT, 33, 2 });
+
+    // Types & Constants
+    try ins(allocator, &words, 19, &.{ID_VOID});
+    try ins(allocator, &words, 33, &.{ ID_FN_TY, ID_VOID });
+    try ins(allocator, &words, 21, &.{ ID_U32, 32, 0 });
+    try ins(allocator, &words, 21, &.{ ID_I32, 32, 1 });
+    try ins(allocator, &words, 22, &.{ ID_F32, 32 });
+    try ins(allocator, &words, 20, &.{ID_BOOL});
+    try ins(allocator, &words, 23, &.{ ID_V3U32, ID_U32, 3 });
+    try ins(allocator, &words, 32, &.{ ID_PTR_IN_V3U32, 1, ID_V3U32 });
+    try ins(allocator, &words, 32, &.{ ID_PTR_IN_U32, 1, ID_U32 });
+    try ins(allocator, &words, 29, &.{ ID_ARR_F32, ID_F32 });
+    try ins(allocator, &words, 30, &.{ ID_SB_STRUCT, ID_ARR_F32 });
+    try ins(allocator, &words, 32, &.{ ID_PTR_SB_STRUCT, 12, ID_SB_STRUCT }); // StorageBuffer=12
+    try ins(allocator, &words, 32, &.{ ID_PTR_SB_F32, 12, ID_F32 });
+    try ins(allocator, &words, 30, &.{ ID_UBO_STRUCT, ID_F32 });
+    try ins(allocator, &words, 32, &.{ ID_PTR_UBO_STRUCT, 2, ID_UBO_STRUCT }); // Uniform=2
+    try ins(allocator, &words, 32, &.{ ID_PTR_UBO_F32, 2, ID_F32 });
+    try ins(allocator, &words, 30, &.{ ID_PC_STRUCT, ID_F32 });
+    try ins(allocator, &words, 32, &.{ ID_PTR_PC_STRUCT, 9, ID_PC_STRUCT }); // PushConstant=9
+    try ins(allocator, &words, 32, &.{ ID_PTR_PC_F32, 9, ID_F32 });
+    try ins(allocator, &words, 43, &.{ ID_U32, ID_C0_U32, 0 });
+    try ins(allocator, &words, 43, &.{ ID_I32, ID_C0_I32, 0 });
+    try ins(allocator, &words, 43, &.{ ID_U32, ID_C_COUNT, elem_count });
+
+    // Module Variables
+    try ins(allocator, &words, 59, &.{ ID_PTR_IN_V3U32, ID_GL_GID, 1 });
+    try ins(allocator, &words, 59, &.{ ID_PTR_UBO_STRUCT, ID_VAR_UBO, 2 });
+    try ins(allocator, &words, 59, &.{ ID_PTR_SB_STRUCT, ID_VAR_IN, 12 });
+    try ins(allocator, &words, 59, &.{ ID_PTR_SB_STRUCT, ID_VAR_OUT, 12 });
+    try ins(allocator, &words, 59, &.{ ID_PTR_PC_STRUCT, ID_VAR_PC, 9 });
+
+    // Function body: out[gid] = in[gid] * ubo.scale (+|-) pc.bias
+    try ins(allocator, &words, 54, &.{ ID_VOID, ID_FN, 0, ID_FN_TY });
+    try ins(allocator, &words, 248, &.{ID_ENTRY});
+    try ins(allocator, &words, 65, &.{ ID_PTR_IN_U32, ID_GID_PTR, ID_GL_GID, ID_C0_U32 });
+    try ins(allocator, &words, 61, &.{ ID_U32, ID_GID, ID_GID_PTR });
+    try ins(allocator, &words, 176, &.{ ID_BOOL, ID_IN_BOUNDS, ID_GID, ID_C_COUNT });
+    try ins(allocator, &words, 247, &.{ ID_MERGE, 0 });
+    try ins(allocator, &words, 250, &.{ ID_IN_BOUNDS, ID_BODY, ID_MERGE });
+
+    try ins(allocator, &words, 248, &.{ID_BODY});
+    try ins(allocator, &words, 65, &.{ ID_PTR_SB_F32, ID_P_IN, ID_VAR_IN, ID_C0_I32, ID_GID });
+    try ins(allocator, &words, 65, &.{ ID_PTR_UBO_F32, ID_P_UBO, ID_VAR_UBO, ID_C0_I32 });
+    try ins(allocator, &words, 65, &.{ ID_PTR_PC_F32, ID_P_PC, ID_VAR_PC, ID_C0_I32 });
+    try ins(allocator, &words, 65, &.{ ID_PTR_SB_F32, ID_P_OUT, ID_VAR_OUT, ID_C0_I32, ID_GID });
+    try ins(allocator, &words, 61, &.{ ID_F32, ID_V_IN, ID_P_IN });
+    try ins(allocator, &words, 61, &.{ ID_F32, ID_V_SCALE, ID_P_UBO });
+    try ins(allocator, &words, 61, &.{ ID_F32, ID_V_BIAS, ID_P_PC });
+    try ins(allocator, &words, 133, &.{ ID_F32, ID_PROD, ID_V_IN, ID_V_SCALE }); // OpFMul
+    try ins(allocator, &words, if (subtract_bias) 131 else 129, &.{ ID_F32, ID_RES, ID_PROD, ID_V_BIAS }); // OpFSub / OpFAdd
+    try ins(allocator, &words, 62, &.{ ID_P_OUT, ID_RES }); // OpStore
+    try ins(allocator, &words, 249, &.{ID_MERGE});
+
+    try ins(allocator, &words, 248, &.{ID_MERGE});
+    try ins(allocator, &words, 253, &.{}); // OpReturn
+    try ins(allocator, &words, 56, &.{}); // OpFunctionEnd
+
+    const bytes = try allocator.alloc(u8, words.items.len * 4);
+    for (words.items, 0..) |word, i| {
+        std.mem.writeInt(u32, bytes[i * 4 ..][0..4], word, .little);
+    }
+    words.deinit(allocator);
+    return bytes;
+}
+
+test "R11 SPIR-V 1.3 validator inspects custom entry point, LocalSize, and rejects corrupt binaries" {
+    const alloc = std.testing.allocator;
+    const spv = try emitTestSpirvUboPushConst(alloc, 256, 32, false);
+    defer alloc.free(spv);
+
+    const info = try validateAndInspectSpirv(spv);
+    try std.testing.expectEqual(@as(u32, 0x00010300), info.version);
+    try std.testing.expectEqualStrings("tsfg_scale_bias", info.entryPointSlice());
+    try std.testing.expectEqual(@as(u32, 32), info.workgroup_size[0]);
+
+    // Corrupt magic must be rejected!
+    const bad = try alloc.dupe(u8, spv);
+    defer alloc.free(bad);
+    std.mem.writeInt(u32, bad[0..4], 0xDEADBEEF, .little);
+    try std.testing.expectError(error.InvalidSpirv, validateAndInspectSpirv(bad));
+    // Unaligned length must be rejected!
+    try std.testing.expectError(error.InvalidSpirv, validateAndInspectSpirv(spv[0 .. spv.len - 1]));
+}
+
+test "R11 Lavapipe Vulkan 1.3 UniformBuffer + StorageBuffer + PushConstants + GpuKernelCell Fence-Guarded Hot-Reload + Cache/OOM/DeviceLost" {
+    const alloc = std.testing.allocator;
+    var dev = try VulkanGpuDevice.init(
+        alloc,
+        "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll",
+        "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json",
+        2 * 1024 * 1024,
+    );
+    defer dev.deinit();
+
+    // Verify Lavapipe llvmpipe selected without physical GPU requirement
+    const dev_name = std.mem.sliceTo(&dev.device_name, 0);
+    try std.testing.expect(std.mem.indexOf(u8, dev_name, "llvmpipe") != null);
+
+    // Feature negotiation + unsupported rejection
+    try dev.negotiateFeature("compute_shader");
+    try dev.negotiateFeature("uniform_buffer");
+    try dev.negotiateFeature("push_constants");
+    try std.testing.expectError(error.FeatureUnsupported, dev.negotiateFeature("ray_tracing_khr"));
+
+    // OOM budget enforcement (4MB > 2MB cap) + zero drift check
+    try std.testing.expectError(error.GpuOutOfMemory, dev.createBuffer(4 * 1024 * 1024));
+    const mem0 = dev.memory_used_bytes;
+    var probe = try dev.createUniformBuffer(64);
+    dev.destroyBuffer(&probe);
+    try std.testing.expectEqual(mem0, dev.memory_used_bytes);
+
+    // Allocate UniformBuffer (binding 0) + StorageBuffer readonly (binding 1) + StorageBuffer readwrite (binding 2)
+    const count: usize = 256;
+    const byte_len = count * @sizeOf(f32);
+    var ubo = try dev.createUniformBuffer(16);
+    defer dev.destroyBuffer(&ubo);
+    var buf_in = try dev.createBuffer(byte_len);
+    defer dev.destroyBuffer(&buf_in);
+    var buf_out_v1 = try dev.createBuffer(byte_len);
+    defer dev.destroyBuffer(&buf_out_v1);
+    var buf_out_v2 = try dev.createBuffer(byte_len);
+    defer dev.destroyBuffer(&buf_out_v2);
+
+    const scale_val: [4]f32 = .{ 3.0, 0, 0, 0 };
+    var host_in: [count]f32 = undefined;
+    for (0..count) |i| host_in[i] = @as(f32, @floatFromInt(i)) * 0.5 + 1.0;
+    try dev.uploadBytes(ubo, std.mem.sliceAsBytes(&scale_val));
+    try dev.uploadBytes(buf_in, std.mem.sliceAsBytes(&host_in));
+
+    const spv_v1 = try emitTestSpirvUboPushConst(alloc, count, 32, false); // in * scale + bias
+    defer alloc.free(spv_v1);
+    const spv_v2 = try emitTestSpirvUboPushConst(alloc, count, 32, true); // in * scale - bias
+    defer alloc.free(spv_v2);
+
+    const layout = KernelLayoutSpec{
+        .bindings = &.{
+            .{ .binding = 0, .kind = .uniform },
+            .{ .binding = 1, .kind = .storage_readonly },
+            .{ .binding = 2, .kind = .storage_readwrite },
+        },
+        .push_constant_bytes = 4,
+        .entry_point = null, // auto-detected "tsfg_scale_bias" from SPIR-V!
+        .workgroup_size = .{ 32, 1, 1 },
+    };
+
+    var cell = try GpuKernelCell.init(alloc, "scale_bias");
+    defer cell.deinit(&dev);
+    try cell.publishSpirv(&dev, 1, spv_v1, layout);
+
+    // Negative test: binding StorageBuffer to Uniform slot MUST fail with error.InvalidLayout!
+    const bad_binds = [_]BoundBuffer{
+        .{ .binding = 0, .buffer = buf_in },
+        .{ .binding = 1, .buffer = buf_in },
+        .{ .binding = 2, .buffer = buf_out_v1 },
+    };
+    const bias_val: [1]f32 = .{10.0};
+    try std.testing.expectError(error.InvalidLayout, cell.dispatchAsync(&dev, &bad_binds, .{ 8, 1, 1 }, std.mem.sliceAsBytes(&bias_val)));
+
+    // Async dispatch v1 with UniformBuffer + StorageBuffer + PushConstant!
+    const binds_v1 = [_]BoundBuffer{
+        .{ .binding = 0, .buffer = ubo },
+        .{ .binding = 1, .buffer = buf_in },
+        .{ .binding = 2, .buffer = buf_out_v1 },
+    };
+    var disp1 = try cell.dispatchAsync(&dev, &binds_v1, .{ @intCast(count / 32), 1, 1 }, std.mem.sliceAsBytes(&bias_val));
+
+    // Hot-reload GpuKernelCell to v2 WHILE v1 fence is STILL in-flight!
+    try cell.publishSpirv(&dev, 2, spv_v2, layout);
+    try std.testing.expectEqual(@as(u64, 0), cell.reclaim(&dev));
+    try std.testing.expectEqual(@as(u64, 1), cell.deferred_reclaims);
+
+    // Wait for v1 fence -> reclaim cleanly destroys retired v1 pipeline/shader/layouts!
+    try dev.waitAndComplete(&disp1);
+    try std.testing.expectEqual(@as(u64, 1), cell.reclaim(&dev));
+    try std.testing.expectEqual(@as(u64, 1), cell.reclaimed_kernels);
+    try std.testing.expectEqual(@as(usize, 0), cell.retired.items.len);
+
+    // Dispatch v2
+    const binds_v2 = [_]BoundBuffer{
+        .{ .binding = 0, .buffer = ubo },
+        .{ .binding = 1, .buffer = buf_in },
+        .{ .binding = 2, .buffer = buf_out_v2 },
+    };
+    var disp2 = try cell.dispatchAsync(&dev, &binds_v2, .{ @intCast(count / 32), 1, 1 }, std.mem.sliceAsBytes(&bias_val));
+    try dev.waitAndComplete(&disp2);
+
+    var out_v1: [count]f32 = undefined;
+    var out_v2: [count]f32 = undefined;
+    try dev.downloadBytes(buf_out_v1, std.mem.sliceAsBytes(&out_v1));
+    try dev.downloadBytes(buf_out_v2, std.mem.sliceAsBytes(&out_v2));
+    for (0..count) |i| {
+        const expected1 = host_in[i] * 3.0 + 10.0;
+        const expected2 = host_in[i] * 3.0 - 10.0;
+        try std.testing.expectApproxEqAbs(expected1, out_v1[i], 1e-4);
+        try std.testing.expectApproxEqAbs(expected2, out_v2[i], 1e-4);
+    }
+
+    // Corrupted pipeline cache rejection + clean rebuild + valid reload!
+    const valid_cache = try dev.exportSealedPipelineCache(alloc);
+    defer alloc.free(valid_cache);
+    const bad_cache = try alloc.dupe(u8, valid_cache);
+    defer alloc.free(bad_cache);
+    bad_cache[12] ^= 0xAA;
+    try std.testing.expectError(error.CorruptPipelineCache, dev.loadSealedPipelineCache(bad_cache));
+    try std.testing.expect(dev.corrupt_cache_rejected);
+    try dev.rebuildPipelineCache();
+    try dev.loadSealedPipelineCache(valid_cache);
+
+    // VK_ERROR_DEVICE_LOST fault isolation & clean teardown
+    dev.simulateDeviceLost();
+    try std.testing.expectError(error.DeviceLost, dev.createBuffer(256));
+    try std.testing.expectError(error.DeviceLost, cell.dispatchAsync(&dev, &binds_v2, .{ 1, 1, 1 }, std.mem.sliceAsBytes(&bias_val)));
+}

@@ -311,6 +311,59 @@ function syntheticClosureIndex(name) {
  * closures), plus map every compiled global variable name to its exact bytecode slot index.
  */
 export function mapCompiledModuleToHir(compiled, hirMod) {
+  // Unified M3 Core IR path: `compiled.tmeta.functions` carries exact 1-to-1 `tsfg.hir.v1` IDs & metadata!
+  if (compiled.tmeta && Array.isArray(compiled.tmeta.functions)) {
+    const fnIdxByHirId = new Map();
+    const hirIdByFnIdx = new Map();
+    const manifest = [];
+    for (let i = 0; i < compiled.tmeta.functions.length; i++) {
+      const tf = compiled.tmeta.functions[i];
+      const idx = Number.isInteger(tf.index) ? tf.index : i;
+      const entry = tf.id ? (hirMod.functionsById.get(tf.id) ?? null) : null;
+      const matched = entry?.fn ?? null;
+      if (matched) {
+        fnIdxByHirId.set(matched.id, idx);
+        hirIdByFnIdx.set(idx, matched.id);
+        const kindForRuntime = (matched.kind === 'function' && !matched.exported)
+          ? 'internal_helper'
+          : matched.kind;
+        manifest.push({
+          fnIdx: idx,
+          hirId: matched.id,
+          name: entry?.friendlyKey ?? matched.name,
+          kind: kindForRuntime,
+          exported: Boolean(matched.exported),
+          sigHash: matched.signatureHash,
+          effectHash: matched.effectHash,
+          captureLayoutHash: matched.captureLayoutHash,
+          staticSchemaHash: hirMod.staticSchemaHash,
+        });
+      } else {
+        manifest.push({
+          fnIdx: idx,
+          hirId: tf.id ?? '',
+          name: tf.name ?? `fn_${idx}`,
+          kind: tf.kind === 'module_init' ? 'module_init' : (tf.exported ? (tf.kind ?? 'function') : 'internal_helper'),
+          exported: Boolean(tf.exported),
+          sigHash: tf.signatureHash,
+          effectHash: tf.effectHash,
+          captureLayoutHash: tf.captureLayoutHash,
+          staticSchemaHash: hirMod.staticSchemaHash,
+        });
+      }
+    }
+    const globalSlotsByName = new Map();
+    const globalsList = Array.isArray(compiled.tmeta.globals)
+      ? compiled.tmeta.globals
+      : (Array.isArray(compiled.hir?.globals) ? compiled.hir.globals : []);
+    for (let slot = 0; slot < globalsList.length; slot++) {
+      const g = globalsList[slot];
+      const slotIdx = Number.isInteger(g?.slot) ? g.slot : slot;
+      if (g?.name) globalSlotsByName.set(g.name, slotIdx);
+    }
+    return { fnIdxByHirId, hirIdByFnIdx, manifest, globalSlotsByName };
+  }
+
   const parsedMlir = parseCommonCoreMlir(compiled.canonicalMlir);
   const cHir = compiled.hir ?? { functions: [], types: [], globals: [] };
 

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
-//! R11 Real Vulkan 1.3 Lavapipe GPU Execution CLI (`tsfg-r11-gpu.exe`).
-//! Drives:
-//!   1. Real Vulkan 1.3 Lavapipe device initialization & feature negotiation
-//!   2. Explicit buffer upload, SPIR-V v1 (`a + b`) async compute dispatch
-//!   3. Live GPU kernel hot-reload to SPIR-V v2 (`a * b + a`) WHILE v1 fence is STILL in-flight!
-//!   4. Proof that v1 pipeline is deferred while in-flight and destroyed cleanly AFTER `vkWaitForFences`
-//!   5. Pipeline cache export, corrupted cache rejection, OOM budget rejection, and DeviceLost isolation
-//!   6. Downloads v1 and v2 output buffers for CPU reference verification!
+//! R11 Production Vulkan 1.3 Lavapipe GPU Execution CLI (`tsfg-r11-gpu.exe`).
+//! Supports TWO modes:
+//!   1. Legacy 6-Arg Mode (100% backward compatible):
+//!        tsfg-r11-gpu.exe <vulkan-1.dll> <lvp_icd.json> <v1.spv> <v2.spv> <out_v1.bin> <out_v2.bin>
+//!   2. Arbitrary Multi-Binding Dispatch Spec Mode (compatible with `tsfgHirGpuKernel.bindings` + MLIR SPIR-V):
+//!        tsfg-r11-gpu.exe --dispatch-spec <spec.json>
+//!        tsfg-r11-gpu.exe --dispatch-spec-stdin
+//!      Executes arbitrary `StorageBuffer<T>` readonly/readwrite + `UniformBuffer<T>` + PushConstant
+//!      SPIR-V 1.3 compute kernels with fence-guarded `GpuKernelCell` hot-reload on Lavapipe!
 const std = @import("std");
 const gpu = @import("r11-vulkan-gpu.zig");
 
@@ -18,10 +19,311 @@ fn writeStdout(io: std.Io, bytes: []const u8) !void {
     try writer.interface.flush();
 }
 
+fn readStdinAll(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
+    const stdin_file = std.Io.File.stdin();
+    var read_buf: [4096]u8 = undefined;
+    var reader = stdin_file.reader(io, &read_buf);
+    return reader.interface.allocRemaining(allocator, .limited(16 * 1024 * 1024));
+}
+
+fn jsonAsF64(val: std.json.Value) !f64 {
+    return switch (val) {
+        .float => |f| f,
+        .integer => |i| @floatFromInt(i),
+        .number_string => |s| try std.fmt.parseFloat(f64, s),
+        else => error.InvalidSpecValue,
+    };
+}
+
+fn jsonAsU64(val: std.json.Value) !u64 {
+    return switch (val) {
+        .integer => |i| if (i < 0) return error.InvalidSpecValue else @intCast(i),
+        .float => |f| if (f < 0) return error.InvalidSpecValue else @intFromFloat(f),
+        .number_string => |s| try std.fmt.parseInt(u64, s, 10),
+        else => error.InvalidSpecValue,
+    };
+}
+
+fn jsonAsI64(val: std.json.Value) !i64 {
+    return switch (val) {
+        .integer => |i| i,
+        .float => |f| @intFromFloat(f),
+        .number_string => |s| try std.fmt.parseInt(i64, s, 10),
+        else => error.InvalidSpecValue,
+    };
+}
+
+fn runDispatchSpecMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const u8) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSpec;
+    const root = parsed.value.object;
+
+    const loader_path = if (root.get("loaderPath")) |v| v.string else "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll";
+    const icd_path = if (root.get("icdPath")) |v| v.string else "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json";
+    const budget: usize = if (root.get("memoryBudgetBytes")) |v| @intCast(try jsonAsU64(v)) else 8 * 1024 * 1024;
+    const spirv_path = (root.get("spirvPath") orelse return error.MissingSpirvPath).string;
+    const v1_spv = try std.Io.Dir.cwd().readFileAlloc(io, spirv_path, allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(v1_spv);
+    const spv_info = try gpu.validateAndInspectSpirv(v1_spv);
+
+    var v2_spv: ?[]u8 = null;
+    defer if (v2_spv) |b| allocator.free(b);
+    if (root.get("hotReloadSpirvPath")) |v2p| {
+        if (v2p == .string and v2p.string.len > 0) {
+            v2_spv = try std.Io.Dir.cwd().readFileAlloc(io, v2p.string, allocator, .limited(4 * 1024 * 1024));
+        }
+    }
+
+    var groups: [3]u32 = .{ 1, 1, 1 };
+    if (root.get("groups")) |gv| {
+        if (gv == .array) {
+            for (0..@min(gv.array.items.len, 3)) |gi| {
+                groups[gi] = @intCast(@max(1, try jsonAsU64(gv.array.items[gi])));
+            }
+        }
+    }
+
+    var wg_size: [3]u32 = spv_info.workgroup_size;
+    if (root.get("workgroupSize")) |wv| {
+        if (wv == .array) {
+            for (0..@min(wv.array.items.len, 3)) |wi| {
+                wg_size[wi] = @intCast(@max(1, try jsonAsU64(wv.array.items[wi])));
+            }
+        } else if (wv == .integer) {
+            wg_size = .{ @intCast(@max(1, try jsonAsU64(wv))), 1, 1 };
+        }
+    }
+
+    const entry_point: ?[]const u8 = if (root.get("entryPoint")) |ep|
+        (if (ep == .string and ep.string.len > 0) ep.string else null)
+    else
+        null;
+
+    // Push constants (f32 or u32 arrays)
+    var push_bytes: std.ArrayListUnmanaged(u8) = .empty;
+    defer push_bytes.deinit(allocator);
+    if (root.get("pushConstantsF32")) |pcv| {
+        if (pcv == .array) {
+            for (pcv.array.items) |item| {
+                const f: f32 = @floatCast(try jsonAsF64(item));
+                var b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b, @bitCast(f), .little);
+                try push_bytes.appendSlice(allocator, &b);
+            }
+        }
+    } else if (root.get("pushConstantsU32")) |pcv| {
+        if (pcv == .array) {
+            for (pcv.array.items) |item| {
+                const u: u32 = @intCast(try jsonAsU64(item));
+                var b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b, u, .little);
+                try push_bytes.appendSlice(allocator, &b);
+            }
+        }
+    }
+
+    var dev = try gpu.VulkanGpuDevice.init(allocator, loader_path, icd_path, budget);
+    defer dev.deinit();
+
+    const bindings_v = root.get("bindings") orelse return error.MissingBindings;
+    if (bindings_v != .array or bindings_v.array.items.len == 0) return error.MissingBindings;
+    const nb = bindings_v.array.items.len;
+
+    const layout_bindings = try allocator.alloc(gpu.BindingDesc, nb);
+    defer allocator.free(layout_bindings);
+    const bufs_v1 = try allocator.alloc(gpu.GpuBuffer, nb);
+    defer {
+        for (bufs_v1) |*b| dev.destroyBuffer(b);
+        allocator.free(bufs_v1);
+    }
+    @memset(bufs_v1, .{});
+    const bufs_v2 = try allocator.alloc(?gpu.GpuBuffer, nb);
+    defer {
+        for (bufs_v2) |*mb| {
+            if (mb.*) |*b| dev.destroyBuffer(b);
+        }
+        allocator.free(bufs_v2);
+    }
+    @memset(bufs_v2, null);
+
+    const out_paths_v1 = try allocator.alloc(?[]const u8, nb);
+    defer allocator.free(out_paths_v1);
+    const out_paths_v2 = try allocator.alloc(?[]const u8, nb);
+    defer allocator.free(out_paths_v2);
+    const bound_v1 = try allocator.alloc(gpu.BoundBuffer, nb);
+    defer allocator.free(bound_v1);
+    const bound_v2 = try allocator.alloc(gpu.BoundBuffer, nb);
+    defer allocator.free(bound_v2);
+
+    for (bindings_v.array.items, 0..) |bv, bi| {
+        if (bv != .object) return error.InvalidSpec;
+        const bo = bv.object;
+        const b_idx: u32 = if (bo.get("binding")) |v| @intCast(try jsonAsU64(v)) else @intCast(bi);
+        const as_str = (bo.get("addressSpace") orelse return error.InvalidSpec).string;
+        const kind = gpu.DescriptorKind.fromAddressSpace(as_str) orelse return error.InvalidSpec;
+        layout_bindings[bi] = .{ .binding = b_idx, .kind = kind };
+
+        var init_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer init_bytes.deinit(allocator);
+        if (bo.get("f32Data")) |dv| {
+            if (dv == .array) {
+                for (dv.array.items) |it| {
+                    const f: f32 = @floatCast(try jsonAsF64(it));
+                    var b: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &b, @bitCast(f), .little);
+                    try init_bytes.appendSlice(allocator, &b);
+                }
+            }
+        } else if (bo.get("i32Data")) |dv| {
+            if (dv == .array) {
+                for (dv.array.items) |it| {
+                    const x: i32 = @intCast(try jsonAsI64(it));
+                    var b: [4]u8 = undefined;
+                    std.mem.writeInt(i32, &b, x, .little);
+                    try init_bytes.appendSlice(allocator, &b);
+                }
+            }
+        } else if (bo.get("u32Data")) |dv| {
+            if (dv == .array) {
+                for (dv.array.items) |it| {
+                    const x: u32 = @intCast(try jsonAsU64(it));
+                    var b: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &b, x, .little);
+                    try init_bytes.appendSlice(allocator, &b);
+                }
+            }
+        } else if (bo.get("inputPath")) |ip| {
+            if (ip == .string) {
+                const raw = try std.Io.Dir.cwd().readFileAlloc(io, ip.string, allocator, .limited(16 * 1024 * 1024));
+                defer allocator.free(raw);
+                try init_bytes.appendSlice(allocator, raw);
+            }
+        }
+
+        const byte_size: usize = if (bo.get("byteSize")) |bs|
+            @intCast(try jsonAsU64(bs))
+        else
+            @max(init_bytes.items.len, 16);
+
+        bufs_v1[bi] = if (kind == .uniform) try dev.createUniformBuffer(byte_size) else try dev.createBuffer(byte_size);
+        if (init_bytes.items.len > 0) try dev.uploadBytes(bufs_v1[bi], init_bytes.items);
+        bound_v1[bi] = .{ .binding = b_idx, .buffer = bufs_v1[bi] };
+
+        out_paths_v1[bi] = if (bo.get("outputPath")) |op| (if (op == .string) op.string else null) else null;
+        out_paths_v2[bi] = if (bo.get("hotReloadOutputPath")) |op| (if (op == .string) op.string else null) else null;
+
+        if (v2_spv != null and kind == .storage_readwrite) {
+            const b2 = try dev.createBuffer(byte_size);
+            if (init_bytes.items.len > 0) try dev.uploadBytes(b2, init_bytes.items);
+            bufs_v2[bi] = b2;
+            bound_v2[bi] = .{ .binding = b_idx, .buffer = b2 };
+        } else {
+            bound_v2[bi] = bound_v1[bi];
+        }
+    }
+
+    const layout_spec = gpu.KernelLayoutSpec{
+        .bindings = layout_bindings,
+        .push_constant_bytes = @intCast(push_bytes.items.len),
+        .entry_point = entry_point,
+        .workgroup_size = wg_size,
+    };
+
+    var cell = try gpu.GpuKernelCell.init(allocator, "spec_kernel");
+    defer cell.deinit(&dev);
+    try cell.publishSpirv(&dev, 1, v1_spv, layout_spec);
+
+    var disp1 = try cell.dispatchAsync(&dev, bound_v1, groups, push_bytes.items);
+    var deferred_while_in_flight: u64 = 0;
+    var reclaimed_after_fence: u64 = 0;
+
+    if (v2_spv) |spv2| {
+        try cell.publishSpirv(&dev, 2, spv2, layout_spec);
+        _ = cell.reclaim(&dev);
+        deferred_while_in_flight = cell.deferred_reclaims;
+    }
+
+    try dev.waitAndComplete(&disp1);
+    if (v2_spv != null) {
+        _ = cell.reclaim(&dev);
+        reclaimed_after_fence = cell.reclaimed_kernels;
+    }
+
+    // Write v1 outputs
+    for (0..nb) |bi| {
+        if (out_paths_v1[bi]) |op| {
+            const tmp = try allocator.alloc(u8, bufs_v1[bi].byte_size);
+            defer allocator.free(tmp);
+            try dev.downloadBytes(bufs_v1[bi], tmp);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = op, .data = tmp });
+        }
+    }
+
+    // Dispatch v2 if provided
+    if (v2_spv != null) {
+        var disp2 = try cell.dispatchAsync(&dev, bound_v2, groups, push_bytes.items);
+        try dev.waitAndComplete(&disp2);
+        for (0..nb) |bi| {
+            if (out_paths_v2[bi]) |op| {
+                const target_buf = bufs_v2[bi] orelse bufs_v1[bi];
+                const tmp = try allocator.alloc(u8, target_buf.byte_size);
+                defer allocator.free(tmp);
+                try dev.downloadBytes(target_buf, tmp);
+                try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = op, .data = tmp });
+            }
+        }
+    }
+
+    const dev_name = std.mem.sliceTo(&dev.device_name, 0);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(allocator);
+    try out.print(
+        allocator,
+        "{{\"status\":\"ok\",\"deviceName\":\"{s}\",\"apiVersion\":{d},\"entryPoint\":\"{s}\",\"workgroupSize\":[{d},{d},{d}],\"bindingCount\":{d},\"pushConstantBytes\":{d},\"deferredWhileInFlight\":{d},\"reclaimedAfterFence\":{d},\"remainingRetired\":{d}}}\n",
+        .{
+            dev_name,
+            dev.api_version,
+            entry_point orelse spv_info.entryPointSlice(),
+            wg_size[0],
+            wg_size[1],
+            wg_size[2],
+            nb,
+            push_bytes.items.len,
+            deferred_while_in_flight,
+            reclaimed_after_fence,
+            cell.retired.items.len,
+        },
+    );
+    try writeStdout(io, out.items);
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len < 2) {
+        std.debug.print("usage: r11-gpu-cli <vulkan-1.dll> <lvp_icd.json> <v1.spv> <v2.spv> <out_v1.bin> <out_v2.bin> | --dispatch-spec <spec.json> | --dispatch-spec-stdin\n", .{});
+        std.process.exit(2);
+    }
+
+    if (std.mem.eql(u8, args[1], "--dispatch-spec-stdin")) {
+        const bytes = try readStdinAll(allocator, io);
+        defer allocator.free(bytes);
+        try runDispatchSpecMode(allocator, io, bytes);
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "--dispatch-spec")) {
+        if (args.len < 3) {
+            std.debug.print("r11-gpu-cli: --dispatch-spec requires a JSON file path\n", .{});
+            std.process.exit(2);
+        }
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, args[2], allocator, .limited(16 * 1024 * 1024));
+        defer allocator.free(bytes);
+        try runDispatchSpecMode(allocator, io, bytes);
+        return;
+    }
+
     if (args.len < 7) {
         std.debug.print("usage: r11-gpu-cli <vulkan-1.dll> <lvp_icd.json> <v1.spv> <v2.spv> <out_v1.bin> <out_v2.bin>\n", .{});
         std.process.exit(2);
@@ -39,18 +341,15 @@ pub fn main(init: std.process.Init) !void {
     const v2_spv = try std.Io.Dir.cwd().readFileAlloc(io, v2_spv_path, allocator, .limited(2 * 1024 * 1024));
     defer allocator.free(v2_spv);
 
-    // 1 MB explicit GPU memory budget
     var dev = try gpu.VulkanGpuDevice.init(allocator, loader_path, icd_path, 1024 * 1024);
     defer dev.deinit();
 
-    // Feature negotiation: compute_shader succeeds; unknown feature explicitly rejected!
     try dev.negotiateFeature("compute_shader");
     var unsupported_feature_rejected = false;
     if (dev.negotiateFeature("ray_tracing_khr")) |_| {} else |_| {
         unsupported_feature_rejected = true;
     }
 
-    // OOM budget negative test (requesting 8 MB > 1 MB cap must fail with GpuOutOfMemory!)
     var oom_rejected = false;
     if (dev.createBuffer(8 * 1024 * 1024)) |b| {
         var tmp = b;
@@ -59,7 +358,6 @@ pub fn main(init: std.process.Init) !void {
         oom_rejected = (err == error.GpuOutOfMemory);
     }
 
-    // Prepare 1024 f32 inputs
     const count: usize = 1024;
     const byte_len = count * @sizeOf(f32);
     var host_a: [count]f32 = undefined;
@@ -81,18 +379,13 @@ pub fn main(init: std.process.Init) !void {
     try dev.uploadBytes(buf_a, std.mem.sliceAsBytes(&host_a));
     try dev.uploadBytes(buf_b, std.mem.sliceAsBytes(&host_b));
 
-    // Publish SPIR-V kernel v1 (`a + b`) and dispatch asynchronously!
     try dev.publishSpirvKernel(1, v1_spv);
     var disp1 = try dev.dispatchAsync(buf_a, buf_b, buf_out_v1, @intCast(count / 64));
 
-    // Hot-reload SPIR-V kernel v2 (`a * b + a`) WHILE v1 fence is STILL in-flight!
     try dev.publishSpirvKernel(2, v2_spv);
-
-    // Attempt reclaim while disp1 is still in flight -> v1 MUST be deferred (deferred_reclaims == 1)!
     dev.reclaimRetiredKernels();
     const deferred_while_in_flight = dev.deferred_reclaims;
 
-    // Wait for v1 fence, download v1 results, and reclaim v1 pipeline!
     try dev.waitAndComplete(&disp1);
     dev.reclaimRetiredKernels();
     const reclaimed_after_fence = dev.reclaimed_kernels;
@@ -100,7 +393,6 @@ pub fn main(init: std.process.Init) !void {
     var res_v1: [count]f32 = undefined;
     try dev.downloadBytes(buf_out_v1, std.mem.sliceAsBytes(&res_v1));
 
-    // Dispatch & wait v2 SIX consecutive times (exceeding maxSets=4!) to prove descriptor set & command buffer recycling!
     for (0..6) |_| {
         var disp2 = try dev.dispatchAsync(buf_a, buf_b, buf_out_v2, @intCast(count / 64));
         try dev.waitAndComplete(&disp2);
@@ -108,13 +400,11 @@ pub fn main(init: std.process.Init) !void {
     var res_v2: [count]f32 = undefined;
     try dev.downloadBytes(buf_out_v2, std.mem.sliceAsBytes(&res_v2));
 
-    // Verify exact OOM budget accounting: allocate & destroy a temp buffer and confirm zero budget drift!
     const mem_before = dev.memory_used_bytes;
     var probe_buf = try dev.createBuffer(100);
     dev.destroyBuffer(&probe_buf);
     if (dev.memory_used_bytes != mem_before) return error.VulkanCallFailed;
 
-    // Export sealed pipeline cache, corrupt 1 byte, verify rejection, then reload valid cache!
     const valid_cache = try dev.exportSealedPipelineCache(allocator);
     defer allocator.free(valid_cache);
     const bad_cache = try allocator.dupe(u8, valid_cache);
@@ -124,16 +414,15 @@ pub fn main(init: std.process.Init) !void {
     if (dev.loadSealedPipelineCache(bad_cache)) |_| {} else |err| {
         corrupt_cache_rejected = (err == error.CorruptPipelineCache);
     }
+    try dev.rebuildPipelineCache();
     try dev.loadSealedPipelineCache(valid_cache);
 
-    // DeviceLost fault isolation test
     dev.simulateDeviceLost();
     var device_lost_rejected = false;
     if (dev.dispatchAsync(buf_a, buf_b, buf_out_v2, 1)) |_| {} else |err| {
         device_lost_rejected = (err == error.DeviceLost);
     }
 
-    // Write downloaded GPU output buffers to disk for CPU reference validation
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_v1_path, .data = std.mem.sliceAsBytes(&res_v1) });
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_v2_path, .data = std.mem.sliceAsBytes(&res_v2) });
 
