@@ -1214,7 +1214,9 @@ test('M3 MLIR --emit=spirv Live Vulkan 1.3 Lavapipe GPU Execution of Real TypeSc
     return;
   }
 
-  const gpuCliExe = path.join('E:\\tsfg-build\\m3-core-ir-build', 'tsfg-r11-gpu.exe');
+  const gpuCliDir = resolveTempDir('tsfg-r11-gpu-bin');
+  await mkdir(gpuCliDir, { recursive: true });
+  const gpuCliExe = path.join(gpuCliDir, 'tsfg-r11-gpu.exe');
   if (!existsSync(gpuCliExe)) {
     const build = spawnSync(
       resolveZigExe(),

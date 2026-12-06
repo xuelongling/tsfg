@@ -523,7 +523,7 @@ fn strictNegF32(a: f32) u32 {
 fn strictJsRoundF64(x: f64) f64 {
     @setFloatMode(.strict);
     if (std.math.isNan(x) or std.math.isInf(x) or x == 0.0) return x;
-    if (x > -0.5 and x < 0.0) return -0.0;
+    if (x >= -0.5 and x < 0.0) return -0.0;
     if (x >= 0.0 and x < 0.5) return 0.0;
     if (@abs(x) >= 4503599627370496.0) return x;
     const f = @floor(x);

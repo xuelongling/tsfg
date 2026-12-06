@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Unified Full-Feature Zig TypeScript VM E2E Parity & Forbidden-Feature Rejection Suite:
-//   Real `.ts` file -> `tooling/tsfgc.mjs --ts` -> Go TypeScript Frontend -> HIR -> Core MLIR
-//   -> `compiler/r05-bytecode-lower.mjs` (TSFGR05B) -> `runtime/r05-vm.zig` (`tsfg-r05-vm.exe`)
-//   === `CommonCoreVm` === Independent Semantic Oracle!
+//   Real `.ts` file -> `tsfg-frontend.exe --tsfg-hir-v1` -> `tsfg-core-ir.exe --tsfg-unified-v1`
+//   -> `TSFGR05B` v3 -> `runtime/r05-vm.zig` (`tsfg-r05-vm.exe`) unfused === fused === Windows x64 AOT!
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { CommonCoreVm } from '../../compiler/common-vm.mjs';
 import { compileTsSourceToR05Bytecode, runTsOnR05ZigVm } from '../../compiler/r05-ts-driver.mjs';
+import { runTsOnWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
 import { resolveTempDir, resolveZigCacheEnv, resolveZigExe } from '../../compiler/tsfg-paths.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
@@ -17,7 +16,7 @@ const TSFGC = path.join(REPO_ROOT, 'tooling', 'tsfgc.mjs');
 const ZIG_EXE = resolveZigExe();
 const WORK_DIR = resolveTempDir('r05-full-ts-vm');
 
-async function verifyParityWithCommonVm(source, entry, args = [], expected = {}) {
+async function verifyParityWithAot(source, entry, args = [], expected = {}) {
   const unfused = await runTsOnR05ZigVm(source, { entry, args, unfused: true });
   const fused = await runTsOnR05ZigVm(source, { entry, args, unfused: false });
 
@@ -28,29 +27,25 @@ async function verifyParityWithCommonVm(source, entry, args = [], expected = {})
   assert.equal(fused.result.f64Bits, unfused.result.f64Bits, `${entry}: fused vs unfused f64Bits mismatch`);
   assert.equal(fused.result.fuelConsumed, unfused.result.fuelConsumed, `${entry}: fused vs unfused fuel mismatch`);
 
-  // Compare against CommonCoreVm oracle on the exact same canonical MLIR
-  const cvm = new CommonCoreVm(unfused.compiled.canonicalMlir);
-  const cvmArgs = args.map((a) => {
-    if (a === 'undefined') return undefined;
-    if (a === 'null') return null;
-    if (a === 'true') return true;
-    if (a === 'false') return false;
-    return typeof a === 'number' ? a : Number(a);
+  // Compare against real Windows x64 AOT (`tsfg_runtime.lib`)
+  const aotArgs = args.map((a) => {
+    if (a === 'undefined' || a === 'null' || a === 'true' || a === 'false') return a;
+    return typeof a === 'number' ? `i32:${a}` : String(a);
   });
-  const cvmRes = cvm.callExport(entry, cvmArgs);
+  const aot = await runTsOnWindowsAot(source, { entry, args: aotArgs, emitPdb: false });
 
   if (expected.status === 'trap') {
     assert.equal(fused.result.status, 'trap', `${entry}: expected trap, got ${JSON.stringify(fused.result)}`);
-    assert.ok((cvmRes.trap ?? 0) !== 0, `${entry}: CommonCoreVm expected trap`);
+    assert.equal(aot.result.status, 'trap', `${entry}: AOT expected trap, got ${JSON.stringify(aot.result)}`);
   } else if (expected.status === 'managed_exception') {
     assert.equal(fused.result.status, 'managed_exception', `${entry}: expected managed_exception`);
-    assert.equal(cvmRes.status, 'throw', `${entry}: CommonCoreVm expected throw`);
+    assert.equal(aot.result.status, 'managed_exception', `${entry}: AOT expected managed_exception`);
   } else {
     assert.equal(fused.result.status, 'ok', `${entry}: expected ok, got ${JSON.stringify(fused.result)}`);
-    assert.equal(cvmRes.trap ?? 0, 0, `${entry}: CommonCoreVm unexpected trap ${cvmRes.trap}`);
+    assert.equal(aot.result.status, 'ok', `${entry}: AOT expected ok, got ${JSON.stringify(aot.result)}`);
     if (expected.i32 !== undefined) {
       assert.equal(fused.result.i32, expected.i32, `${entry}: R05 Zig VM value mismatch`);
-      assert.equal(cvmRes.i32, expected.i32, `${entry}: CommonCoreVm value mismatch`);
+      assert.equal(aot.result.i32, expected.i32, `${entry}: Windows x64 AOT value mismatch`);
     }
   }
   return fused.result;
@@ -77,6 +72,11 @@ function makeAdder(seed: i32): (k: i32) => i32 {
   return add;
 }
 
+class ErrVal {
+  code: i32;
+  constructor(code: i32) { this.code = code; }
+}
+
 export function runAll(idx: u32): i32 {
   const v: Vec2 = new Vec2();
   const copy: Vec2 = v;
@@ -90,9 +90,11 @@ export function runAll(idx: u32): i32 {
   const sp: ReadSpan<i32> = readSpan(arr, 0, 3);
   let picked: i32 = 0;
   try {
-    throw sp[idx];
+    throw new ErrVal(sp[idx]);
   } catch (e) {
-    picked = e as i32;
+    if (e instanceof ErrVal) {
+      picked = e.code;
+    }
   } finally {
     acc += 1;
   }
@@ -100,18 +102,23 @@ export function runAll(idx: u32): i32 {
 }
 `;
   // Valid idx=1: 54 + 200 + 6 + 999 = 1259
-  await verifyParityWithCommonVm(rawTs, 'runAll', [1], { i32: 1259 });
+  await verifyParityWithAot(rawTs, 'runAll', ['u32:1'], { i32: 1259 });
   // Out-of-bounds ReadSpan idx=5 -> traps bounds, bypasses catch & finally!
-  await verifyParityWithCommonVm(rawTs, 'runAll', [5], { status: 'trap' });
+  await verifyParityWithAot(rawTs, 'runAll', ['u32:5'], { status: 'trap' });
 });
 
 test('R05 Unified Zig TS VM: Cross-Function Exceptions (try/catch/finally) vs Division-by-Zero Trap Skipping finally', async () => {
   const tsSource = `
 let finallyRan: i32 = 0;
 
+class RiskyErr {
+  code: i32;
+  constructor(code: i32) { this.code = code; }
+}
+
 function risky(x: i32): i32 {
   if (x < 0) {
-    throw 42;
+    throw new RiskyErr(42);
   }
   return x * 2;
 }
@@ -121,7 +128,9 @@ export function testTryCatchFinally(x: i32): i32 {
   try {
     out = risky(x);
   } catch (e) {
-    out = (e as i32) + 8;
+    if (e instanceof RiskyErr) {
+      out = e.code + 8;
+    }
   } finally {
     finallyRan = 100;
     out = out + finallyRan;
@@ -139,9 +148,9 @@ export function testTrapSkipsFinally(d: i32): i32 {
   return out;
 }
 `;
-  await verifyParityWithCommonVm(tsSource, 'testTryCatchFinally', [5], { i32: 110 });
-  await verifyParityWithCommonVm(tsSource, 'testTryCatchFinally', [-1], { i32: 150 });
-  await verifyParityWithCommonVm(tsSource, 'testTrapSkipsFinally', [0], { status: 'trap' });
+  await verifyParityWithAot(tsSource, 'testTryCatchFinally', [5], { i32: 110 });
+  await verifyParityWithAot(tsSource, 'testTryCatchFinally', [-1], { i32: 150 });
+  await verifyParityWithAot(tsSource, 'testTrapSkipsFinally', [0], { status: 'trap' });
 });
 
 test('R05 Unified Zig TS VM: Unions, Nullish Narrowing, Non-Null ! Trap, Strict f64, INT32_MIN Edge Cases & ReadSpan.length Loop', async () => {
@@ -172,12 +181,12 @@ export function spanAndFloat(n: i32): i32 {
   return total;
 }
 `;
-  await verifyParityWithCommonVm(tsSource, 'classifyNullish', ['undefined'], { i32: -1 });
-  await verifyParityWithCommonVm(tsSource, 'classifyNullish', ['null'], { i32: -2 });
-  await verifyParityWithCommonVm(tsSource, 'classifyNullish', [23], { i32: 1 });
-  await verifyParityWithCommonVm(tsSource, 'nonNullPlus', [17], { i32: 22 });
-  await verifyParityWithCommonVm(tsSource, 'nonNullPlus', ['undefined'], { status: 'trap' });
-  await verifyParityWithCommonVm(tsSource, 'spanAndFloat', [7], { i32: 57 }); // (20+30) + 7 = 57
+  await verifyParityWithAot(tsSource, 'classifyNullish', ['undefined'], { i32: -1 });
+  await verifyParityWithAot(tsSource, 'classifyNullish', ['null'], { i32: -2 });
+  await verifyParityWithAot(tsSource, 'classifyNullish', [23], { i32: 1 });
+  await verifyParityWithAot(tsSource, 'nonNullPlus', [17], { i32: 22 });
+  await verifyParityWithAot(tsSource, 'nonNullPlus', ['undefined'], { status: 'trap' });
+  await verifyParityWithAot(tsSource, 'spanAndFloat', [7], { i32: 57 }); // (20+30) + 7 = 57
 });
 
 test('R05 Unified Zig TS VM: Direct `tsfgc.mjs --ts` CLI Execution & `--emit r05-bytecode`', async () => {

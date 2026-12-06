@@ -928,13 +928,73 @@ pub const HotReloadRuntime = struct {
         self.engine_handle = handle;
     }
 
+    /// Zero-circular-import `VmInstance.HotDispatchHook` callback routing `OP_CALL_HOT` /
+    /// `OP_CALL_VTABLE` / `OP_CALL_INDIRECT` targets registered ONLY in `HotReloadRuntime.cells`
+    /// (such as dynamically registered native cells outside `vm_inst.hot_slots`) cleanly on ONE GenGc heap.
+    fn vmHotDispatchHook(
+        ctx: *anyopaque,
+        vm_inst: *vm.VmInstance,
+        cell_id: u32,
+        env_obj: ?*gc_mod.GcObject,
+        args: []const vm.TypedVal,
+        is_explicit_hot: bool,
+    ) vm.HotDispatchResult {
+        const self: *HotReloadRuntime = @ptrCast(@alignCast(ctx));
+        // Cells within `vm_inst.hot_slots` are mirrored directly for contiguous-frame VM execution
+        // (preserving exact fuel/depth/try-catch/debug hooks); handle out-of-range or explicit
+        // hot cells owned directly by `HotReloadRuntime.cells`.
+        if (cell_id < vm_inst.hot_slots.len and !is_explicit_hot) {
+            return .{ .handled = false };
+        }
+        const cell = self.cells.get(cell_id) orelse return .{ .handled = false };
+        if (cell_id < vm_inst.hot_slots.len) {
+            const desc = cell.current.load(.acquire);
+            if (desc.tier == .bytecode or desc.native_abi == .aot_module_val) {
+                return .{ .handled = false };
+            }
+        }
+        var tv_args: [64]TsfgVal = undefined;
+        const argc = @min(args.len, tv_args.len);
+        for (0..argc) |i| {
+            tv_args[i] = TsfgVal.fromTypedVal(args[i]);
+        }
+        var lease = self.acquireLease(cell_id) catch return .{ .handled = false };
+        defer lease.release();
+        const outcome = self.invokeWithLeaseVal(lease, env_obj, tv_args[0..argc], vm_inst.limits, null);
+        return switch (outcome.status) {
+            .ok => .{ .handled = true, .value = outcome.value.toTypedVal() },
+            .managed_exception => .{ .handled = true, .threw = true, .exc_val = outcome.value.toTypedVal() },
+            .trap, .execution_abort => .{
+                .handled = true,
+                .trapped = true,
+                .trap_code = if (outcome.code.len > 0) outcome.code else "r01-t-native-trap",
+            },
+        };
+    }
+
+    pub fn detachVmInstance(self: *HotReloadRuntime) void {
+        self.publish_lock.lock();
+        defer self.publish_lock.unlock();
+        if (self.attached_vm) |vm_inst| {
+            vm_inst.hot_dispatch_hook = null;
+            self.attached_vm = null;
+        }
+    }
+
     /// Attach a `VmInstance` to this `HotReloadRuntime` so `--serve` and `TsfgEngine`
     /// manage ALL exported functions, internal helpers, methods, and closures through `self.cells`.
     pub fn attachVmInstance(self: *HotReloadRuntime, vm_inst: *vm.VmInstance, abi_hash_opt: ?[]const u8) HotReloadError!void {
         self.publish_lock.lock();
         defer self.publish_lock.unlock();
         if (self.stopped) return error.RuntimeStopped;
+        if (self.attached_vm) |prev_vm| {
+            if (prev_vm != vm_inst) prev_vm.hot_dispatch_hook = null;
+        }
         self.attached_vm = vm_inst;
+        vm_inst.hot_dispatch_hook = .{
+            .ctx = self,
+            .dispatch_fn = &vmHotDispatchHook,
+        };
         if (abi_hash_opt) |ah| {
             if (ah.len == 71) {
                 @memcpy(&self.attached_abi_hash, ah);

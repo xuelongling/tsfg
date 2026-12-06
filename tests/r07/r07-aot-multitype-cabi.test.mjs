@@ -151,7 +151,7 @@ pub fn main(init: std.process.Init) !void {
     assert.equal(payload.loneStrict, -1);
     assert.equal(payload.lossyFffd, 1);
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
   }
 });
 
@@ -184,6 +184,6 @@ test('R07 CLI `tsfgc aot --target linux-x86_64-gnu` compiles ELF64 executable & 
     assert.equal(soAudit.ok, true);
     assert.equal(soAudit.eType, 3);
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
   }
 });

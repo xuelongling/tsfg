@@ -21,7 +21,6 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, watch } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { parseCommonCoreMlir } from '../../compiler/common-mlir-parser.mjs';
 import { canonical, sha256 } from '../../compiler/r04-identity.mjs';
 import { emitCompilerServiceMessage } from '../../compiler/r04-protocols.mjs';
 import { compileTsSourceToR05Bytecode } from '../../compiler/r05-ts-driver.mjs';
@@ -292,265 +291,34 @@ export function diffTsFunctions(oldSource, newSource, filePath = '/src/main.ts',
   };
 }
 
-function staticMethodMlirName(hf) {
-  const ownerName = shortNameFromHirId(hf.ownerClass ?? '');
-  const methodName = hf.name.includes('#') ? hf.name.slice(hf.name.lastIndexOf('#') + 1) : hf.name;
-  return ownerName ? `__tsfg_static_${ownerName}_${methodName}` : `__tsfg_static_${methodName}`;
-}
-
-function syntheticClosureIndex(name) {
-  if (typeof name !== 'string') return Number.MAX_SAFE_INTEGER;
-  const m = name.match(/^__tsfg_fn_(\d+)$/);
-  return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
-}
-
 /**
- * Deterministically map every compiled R05 bytecode function index (`compiled.functions[i]`)
- * to its exact `tsfg.hir.v1` function unit (exported functions, non-exported helpers,
+ * Deterministically map every compiled R05 bytecode function index (`compiled.tmeta.functions[i]`)
+ * directly to its exact `tsfg.hir.v1` function unit (exported functions, non-exported helpers,
  * class constructors/methods/getters/setters/static methods, AND anonymous/sibling/nested/named
  * closures), plus map every compiled global variable name to its exact bytecode slot index.
  */
 export function mapCompiledModuleToHir(compiled, hirMod) {
-  // Unified M3 Core IR path: `compiled.tmeta.functions` carries exact 1-to-1 `tsfg.hir.v1` IDs & metadata!
-  if (compiled.tmeta && Array.isArray(compiled.tmeta.functions)) {
-    const fnIdxByHirId = new Map();
-    const hirIdByFnIdx = new Map();
-    const manifest = [];
-    for (let i = 0; i < compiled.tmeta.functions.length; i++) {
-      const tf = compiled.tmeta.functions[i];
-      const idx = Number.isInteger(tf.index) ? tf.index : i;
-      const entry = tf.id ? (hirMod.functionsById.get(tf.id) ?? null) : null;
-      const matched = entry ?? null;
-      if (matched) {
-        fnIdxByHirId.set(matched.id, idx);
-        hirIdByFnIdx.set(idx, matched.id);
-        const kindForRuntime = (matched.kind === 'function' && !matched.exported)
-          ? 'internal_helper'
-          : matched.kind;
-        manifest.push({
-          fnIdx: idx,
-          hirId: matched.id,
-          name: matched.friendlyKey ?? matched.name,
-          kind: kindForRuntime,
-          exported: Boolean(matched.exported),
-          sigHash: matched.signatureHash,
-          effectHash: matched.effectHash,
-          captureLayoutHash: matched.captureLayoutHash,
-          staticSchemaHash: hirMod.staticSchemaHash,
-        });
-      } else {
-        manifest.push({
-          fnIdx: idx,
-          hirId: tf.id ?? '',
-          name: tf.name ?? `fn_${idx}`,
-          kind: tf.kind === 'module_init' ? 'module_init' : (tf.exported ? (tf.kind ?? 'function') : 'internal_helper'),
-          exported: Boolean(tf.exported),
-          sigHash: tf.signatureHash,
-          effectHash: tf.effectHash,
-          captureLayoutHash: tf.captureLayoutHash,
-          staticSchemaHash: hirMod.staticSchemaHash,
-        });
-      }
-    }
-    const globalSlotsByName = new Map();
-    const globalsList = Array.isArray(compiled.tmeta.globals)
-      ? compiled.tmeta.globals
-      : (Array.isArray(compiled.hir?.globals) ? compiled.hir.globals : []);
-    for (let slot = 0; slot < globalsList.length; slot++) {
-      const g = globalsList[slot];
-      const slotIdx = Number.isInteger(g?.slot) ? g.slot : slot;
-      if (g?.name) globalSlotsByName.set(g.name, slotIdx);
-    }
-    return { fnIdxByHirId, hirIdByFnIdx, manifest, globalSlotsByName };
+  const tmetaFns = compiled?.tmeta?.functions;
+  if (!Array.isArray(tmetaFns)) {
+    throw new TypeError('ts-live-hot-reload: compiled module missing unified tmeta.functions metadata');
   }
-
-  const parsedMlir = parseCommonCoreMlir(compiled.canonicalMlir);
-  const cHir = compiled.hir ?? { functions: [], types: [], globals: [] };
-
-  const typeNameById = new Map();
-  for (const t of cHir.types ?? []) {
-    if (t.id && t.name) typeNameById.set(t.id, t.name);
-  }
-  const cFnById = new Map();
-  for (const f of cHir.functions ?? []) {
-    if (f.id) cFnById.set(f.id, f);
-  }
-
-  const hirFns = hirMod.program.functions ?? [];
-  const usedHirIds = new Set();
-  const matchedByFnIdx = new Map(); // mlir fnIdx -> matched HIR fn
-  const hirIdByCanonicalId = new Map(); // canonical functionId -> matched HIR fn.id
-
-  const lexicalDepthOf = (cf) => {
-    let depth = 0;
-    let cur = cf;
-    const seen = new Set();
-    while (cur?.lexicalParent && !seen.has(cur.lexicalParent)) {
-      seen.add(cur.lexicalParent);
-      depth += 1;
-      cur = cFnById.get(cur.lexicalParent) ?? null;
-    }
-    return depth;
-  };
-
-  // Pass 1: Map ALL non-closure functions FIRST and record `hirIdByCanonicalId`.
-  const closureItems = [];
-  for (let i = 0; i < parsedMlir.functions.length; i++) {
-    const mf = parsedMlir.functions[i];
-    const cf = cFnById.get(mf.functionId);
-    const isClosure = Boolean(cf?.lexicalParent) || mf.name.startsWith('__tsfg_fn_');
-    if (isClosure) {
-      closureItems.push({ idx: i, mf, cf, depth: Math.max(1, lexicalDepthOf(cf)) });
-      continue;
-    }
-
-    let matched = null;
-    if (mf.name === '$moduleInit' || mf.role === 'module-initializer' || mf.role === 'module-initialization') {
-      matched = hirFns.find((hf) => hf.kind === 'module_init' && !usedHirIds.has(hf.id)) ?? null;
-    } else if (cf?.ownerType) {
-      const ownerName = typeNameById.get(cf.ownerType) ?? '';
-      if (mf.name === 'constructor') {
-        matched = hirFns.find(
-          (hf) => hf.kind === 'constructor' && !usedHirIds.has(hf.id) &&
-            (hf.ownerClass?.endsWith(`:${ownerName}`) || hf.name === `${ownerName}.constructor`),
-        ) ?? null;
-      } else if (mf.name.startsWith('__tsfg_get_')) {
-        const propName = mf.name.slice('__tsfg_get_'.length);
-        matched = hirFns.find(
-          (hf) => hf.kind === 'getter' && !usedHirIds.has(hf.id) &&
-            hf.ownerClass?.endsWith(`:${ownerName}`) &&
-            (hf.name === `${ownerName}#${propName}` || hf.name.endsWith(`#${propName}`)),
-        ) ?? null;
-      } else if (mf.name.startsWith('__tsfg_set_')) {
-        const propName = mf.name.slice('__tsfg_set_'.length);
-        matched = hirFns.find(
-          (hf) => hf.kind === 'setter' && !usedHirIds.has(hf.id) &&
-            hf.ownerClass?.endsWith(`:${ownerName}`) &&
-            (hf.name === `${ownerName}#${propName}` || hf.name.endsWith(`#${propName}`)),
-        ) ?? null;
-      } else if (mf.name.startsWith('__tsfg_static_')) {
-        matched = hirFns.find(
-          (hf) => hf.kind === 'static_method' && !usedHirIds.has(hf.id) &&
-            hf.ownerClass?.endsWith(`:${ownerName}`) &&
-            staticMethodMlirName(hf) === mf.name,
-        ) ?? null;
-      } else {
-        matched = hirFns.find(
-          (hf) => hf.kind === 'method' && !usedHirIds.has(hf.id) &&
-            hf.ownerClass?.endsWith(`:${ownerName}`) &&
-            (hf.name === `${ownerName}#${mf.name}` || hf.name.endsWith(`#${mf.name}`)),
-        ) ?? null;
-      }
-    } else if (mf.name.startsWith('__tsfg_static_')) {
-      matched = hirFns.find(
-        (hf) => hf.kind === 'static_method' && !usedHirIds.has(hf.id) &&
-          staticMethodMlirName(hf) === mf.name,
-      ) ?? null;
-    } else {
-      matched = hirFns.find(
-        (hf) => hf.kind === 'function' && hf.name === mf.name && !usedHirIds.has(hf.id),
-      ) ?? null;
-    }
-
-    if (matched) {
-      usedHirIds.add(matched.id);
-      matchedByFnIdx.set(i, matched);
-      if (mf.functionId) hirIdByCanonicalId.set(mf.functionId, matched.id);
-    }
-  }
-
-  // Pass 2: Map ALL closures in ascending lexical depth order (depth 1, depth 2, ...),
-  // resolving `parentHirId = hirIdByCanonicalId.get(cf.lexicalParent)` directly!
-  const hirClosuresByParentId = new Map();
-  const allHirClosures = [];
-  for (let declIdx = 0; declIdx < hirFns.length; declIdx++) {
-    const hf = hirFns[declIdx];
-    if (hf.kind !== 'closure') continue;
-    const entry = {
-      hf,
-      declIdx,
-      start: Number.isFinite(hf.span?.start) ? hf.span.start : Number.MAX_SAFE_INTEGER,
-    };
-    allHirClosures.push(entry);
-    const pId = hf.parentFnId ?? '';
-    if (!hirClosuresByParentId.has(pId)) hirClosuresByParentId.set(pId, []);
-    hirClosuresByParentId.get(pId).push(entry);
-  }
-  const sortHirClosures = (list) => list.sort((a, b) => (a.start - b.start) || (a.declIdx - b.declIdx));
-  sortHirClosures(allHirClosures);
-  for (const list of hirClosuresByParentId.values()) sortHirClosures(list);
-
-  const sortCanonicalClosures = (list) => list.sort((a, b) => {
-    const aStart = Number.isFinite(a.cf?.range?.start) ? a.cf.range.start : Number.MAX_SAFE_INTEGER;
-    const bStart = Number.isFinite(b.cf?.range?.start) ? b.cf.range.start : Number.MAX_SAFE_INTEGER;
-    if (aStart !== bStart) return aStart - bStart;
-    const aNum = syntheticClosureIndex(a.mf.name);
-    const bNum = syntheticClosureIndex(b.mf.name);
-    if (aNum !== bNum) return aNum - bNum;
-    return a.idx - b.idx;
-  });
-
-  const depths = [...new Set(closureItems.map((it) => it.depth))].sort((a, b) => a - b);
-  for (const d of depths) {
-    const atDepth = closureItems.filter((it) => it.depth === d);
-    const byParentHirId = new Map();
-    for (const item of atDepth) {
-      const parentHirId = (item.cf?.lexicalParent ? hirIdByCanonicalId.get(item.cf.lexicalParent) : null) ?? '';
-      if (!byParentHirId.has(parentHirId)) byParentHirId.set(parentHirId, []);
-      byParentHirId.get(parentHirId).push(item);
-    }
-
-    for (const [parentHirId, group] of byParentHirId.entries()) {
-      sortCanonicalClosures(group);
-      const candidates = (hirClosuresByParentId.get(parentHirId) ?? []).filter((e) => !usedHirIds.has(e.hf.id));
-      const unmatched = [];
-
-      // Sub-pass 2a: Exact-name match priority for named function expression closures (e.g. `function myCl(...)`)
-      for (const item of group) {
-        const isNamedExpr = Boolean(item.mf.name) && !item.mf.name.startsWith('__tsfg_fn_');
-        if (isNamedExpr) {
-          const hit = candidates.find((e) => !usedHirIds.has(e.hf.id) && e.hf.name === item.mf.name);
-          if (hit) {
-            usedHirIds.add(hit.hf.id);
-            matchedByFnIdx.set(item.idx, hit.hf);
-            if (item.mf.functionId) hirIdByCanonicalId.set(item.mf.functionId, hit.hf.id);
-            continue;
-          }
-        }
-        unmatched.push(item);
-      }
-
-      // Sub-pass 2b: Pair remaining canonical closures 1-to-1 in source order against remaining parent HIR closures
-      for (const item of unmatched) {
-        const hit = candidates.find((e) => !usedHirIds.has(e.hf.id)) ??
-          allHirClosures.find((e) => !usedHirIds.has(e.hf.id)) ?? null;
-        if (hit) {
-          usedHirIds.add(hit.hf.id);
-          matchedByFnIdx.set(item.idx, hit.hf);
-          if (item.mf.functionId) hirIdByCanonicalId.set(item.mf.functionId, hit.hf.id);
-        }
-      }
-    }
-  }
-
-  // Pass 3: Emit index maps and manifest in exact MLIR function index order
   const fnIdxByHirId = new Map();
   const hirIdByFnIdx = new Map();
   const manifest = [];
-  for (let i = 0; i < parsedMlir.functions.length; i++) {
-    const mf = parsedMlir.functions[i];
-    const matched = matchedByFnIdx.get(i) ?? null;
+  for (let i = 0; i < tmetaFns.length; i++) {
+    const tf = tmetaFns[i];
+    const idx = Number.isInteger(tf.index) ? tf.index : i;
+    const matched = tf.id ? (hirMod.functionsById.get(tf.id) ?? null) : null;
     if (matched) {
-      const entry = hirMod.functionsById.get(matched.id);
-      fnIdxByHirId.set(matched.id, i);
-      hirIdByFnIdx.set(i, matched.id);
+      fnIdxByHirId.set(matched.id, idx);
+      hirIdByFnIdx.set(idx, matched.id);
       const kindForRuntime = (matched.kind === 'function' && !matched.exported)
         ? 'internal_helper'
         : matched.kind;
       manifest.push({
-        fnIdx: i,
+        fnIdx: idx,
         hirId: matched.id,
-        name: entry?.friendlyKey ?? matched.name,
+        name: matched.friendlyKey ?? matched.name,
         kind: kindForRuntime,
         exported: Boolean(matched.exported),
         sigHash: matched.signatureHash,
@@ -560,24 +328,27 @@ export function mapCompiledModuleToHir(compiled, hirMod) {
       });
     } else {
       manifest.push({
-        fnIdx: i,
-        hirId: '',
-        name: mf.name,
-        kind: mf.name === '$moduleInit' ? 'module_init' : 'internal_helper',
-        exported: false,
+        fnIdx: idx,
+        hirId: tf.id ?? '',
+        name: tf.name ?? `fn_${idx}`,
+        kind: tf.kind === 'module_init' ? 'module_init' : (tf.exported ? (tf.kind ?? 'function') : 'internal_helper'),
+        exported: Boolean(tf.exported),
+        sigHash: tf.signatureHash,
+        effectHash: tf.effectHash,
+        captureLayoutHash: tf.captureLayoutHash,
         staticSchemaHash: hirMod.staticSchemaHash,
       });
     }
   }
-
-  // Exact bytecode global slot index by global variable name
   const globalSlotsByName = new Map();
-  for (const g of parsedMlir.globalsById.values()) {
-    if (g.name && Number.isInteger(g.index)) {
-      globalSlotsByName.set(g.name, g.index);
-    }
+  const globalsList = Array.isArray(compiled.tmeta.globals)
+    ? compiled.tmeta.globals
+    : (Array.isArray(compiled.hir?.globals) ? compiled.hir.globals : []);
+  for (let slot = 0; slot < globalsList.length; slot++) {
+    const g = globalsList[slot];
+    const slotIdx = Number.isInteger(g?.slot) ? g.slot : slot;
+    if (g?.name) globalSlotsByName.set(g.name, slotIdx);
   }
-
   return { fnIdxByHirId, hirIdByFnIdx, manifest, globalSlotsByName };
 }
 

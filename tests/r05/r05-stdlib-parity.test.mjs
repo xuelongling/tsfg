@@ -26,7 +26,7 @@ export function main(): i32 {
   const popped = a.pop() ?? 0;
   const s = a.slice(0, 2);
   if (n1 === 3 && s.length === 2 && s[0] === 10) {
-    return (popped + s[1] - 8) as i32;
+    return toI32(popped + s[1] - 8.0);
   }
   return 0;
 }`;
@@ -41,7 +41,7 @@ export function main(): i32 {
   c.reverse();
   // c=[7,5,20,10] -> c[0](7) + c[1](5) + c[2](20) + c[3](10) = 42
   if (c.length === 4 && c[0] === 7) {
-    return (c[0] + c[1] + c[2] + c[3]) as i32;
+    return toI32(c[0] + c[1] + c[2] + c[3]);
   }
   return 0;
 }`;
@@ -54,7 +54,7 @@ export function main(): i32 {
   const a: number[] = [10, 20];
   const spread = [...a, 12];
   if (spread.length === 3) {
-    return (spread[0] + spread[1] + spread[2]) as i32;
+    return toI32(spread[0] + spread[1] + spread[2]);
   }
   return 0;
 }`;
@@ -69,7 +69,7 @@ export function main(): i32 {
   const tripled = evens.map((x: number) => x * 3);
   // evens=[2,4,6], tripled=[6,12,18] -> 6 + 12 + 18 + 6 = 42
   if (tripled.length === 3) {
-    return (tripled[0] + tripled[1] + tripled[2] + 6) as i32;
+    return toI32(tripled[0] + tripled[1] + tripled[2] + 6.0);
   }
   return 0;
 }`;
@@ -80,10 +80,10 @@ test('Stdlib Parity: Array reduce & find HOFs (VM === AOT)', async () => {
   const src = `
 export function main(): i32 {
   const doubled: number[] = [6, 12, 18];
-  const total = doubled.reduce((acc: number, x: number) => acc + x, 0);
-  const hit = doubled.find((x: number) => x > 10) ?? 0;
+  const total = doubled.reduce((acc: number, x: number) => acc + x, 0.0);
+  const hit = doubled.find((x: number) => x > 10.0) ?? 0.0;
   // total=36, hit=12 -> 36 + 12 - 6 = 42
-  return (total + hit - 6) as i32;
+  return toI32(total + hit - 6.0);
 }`;
   await assertVmAndAotParity(src, 'main', 42);
 });
@@ -111,10 +111,10 @@ export function main(): i32 {
   const m = new Map<string, number>();
   m.set("k", 10);
   m.set("k", 42);
-  const v = m.get("k") ?? 0;
+  const v = m.get("k") ?? 0.0;
   const del = m.delete("k");
   if (del && !m.has("k") && m.size === 0) {
-    return v as i32;
+    return toI32(v);
   }
   return 0;
 }`;
@@ -150,17 +150,17 @@ export function main(): i32 {
   const tNum = typeof 42;
   const tStr = typeof rep;
   const tBool = typeof true;
-  const cfg: Config = { base: 30, extra: 1 };
-  const merged = { ...cfg, extra: 12 };
+  const cfg: Config = { base: 30.0, extra: 1.0 };
+  const merged = { ...cfg, extra: 12.0 };
   const maybe: number | null = null;
   const tNull = typeof maybe;
-  const fallback = maybe ?? 10;
-  const present: number | undefined = 32;
-  const picked = present ?? 99;
+  const fallback = maybe ?? 10.0;
+  const present: number | undefined = 32.0;
+  const picked = present ?? 99.0;
   const opt: Config | null = merged;
   const readExtra = opt?.extra;
-  if (rep === "ababab" && tNum === "number" && tStr === "string" && tBool === "boolean" && tNull === "object" && readExtra === 12) {
-    return (fallback + picked) as i32;
+  if (rep === "ababab" && tNum === "number" && tStr === "string" && tBool === "boolean" && tNull === "object" && readExtra === 12.0) {
+    return toI32(fallback + picked);
   }
   return 0;
 }`;

@@ -118,7 +118,10 @@ pub const TsfgEngine = struct {
     hot: hot_reload.HotReloadRuntime,
     aot: AotExecState = .{},
     world: ecs.EcsWorld,
+    dynamic_world: ecs.DynamicEcsWorld,
     jobs: ecs.WorkStealingJobSystem,
+    pool: ?*ecs.PersistentThreadPool = null,
+    worker_threads: usize = 4,
     gpu_device: ?gpu.VulkanGpuDevice = null,
     vm_modules: std.ArrayListUnmanaged(*bytecode.VerifiedModule) = .empty,
     vm_instances: std.ArrayListUnmanaged(*vm.VmInstance) = .empty,
@@ -140,6 +143,7 @@ pub const TsfgEngine = struct {
         errdefer hot.deinit();
 
         const world = ecs.EcsWorld.init(allocator);
+        const dynamic_world = ecs.DynamicEcsWorld.init(allocator);
         const jobs = ecs.WorkStealingJobSystem.init(allocator, worker_threads, false);
 
         eng.* = .{
@@ -148,7 +152,10 @@ pub const TsfgEngine = struct {
             .hot = hot,
             .aot = .{},
             .world = world,
+            .dynamic_world = dynamic_world,
             .jobs = jobs,
+            .pool = null,
+            .worker_threads = if (worker_threads == 0) 1 else worker_threads,
             .gpu_device = null,
         };
         eng.hot.setEngineHandle(eng);
@@ -160,6 +167,13 @@ pub const TsfgEngine = struct {
         return eng;
     }
 
+    pub fn ensureThreadPool(self: *TsfgEngine) !*ecs.PersistentThreadPool {
+        if (self.pool) |p| return p;
+        const p = try ecs.PersistentThreadPool.create(self.allocator, self.worker_threads);
+        self.pool = p;
+        return p;
+    }
+
     pub fn destroy(self: *TsfgEngine) void {
         const alloc = self.allocator;
         if (self.aot.hook_attached) {
@@ -167,6 +181,7 @@ pub const TsfgEngine = struct {
             self.aot.hook_attached = false;
         }
         self.aot.deinit(alloc);
+        self.hot.detachVmInstance();
         for (self.vm_instances.items) |inst| inst.destroy();
         self.vm_instances.deinit(alloc);
         for (self.vm_modules.items) |m| {
@@ -178,6 +193,11 @@ pub const TsfgEngine = struct {
             dev.deinit();
             self.gpu_device = null;
         }
+        if (self.pool) |p| {
+            p.destroy();
+            self.pool = null;
+        }
+        self.dynamic_world.deinit();
         self.world.deinit();
         self.hot.deinit();
         self.rt.destroy();

@@ -87,7 +87,7 @@ test('TS official suite: curated official positive TS conformance & compiler cas
     'conformance/parser/ecmascript5/ClassDeclarations/parserClassDeclaration23.ts',
     'conformance/classes/constructorDeclarations/constructorParameters/declarationEmitReadonly.ts',
     'conformance/enums/enumConstantMemberWithTemplateLiteralsEmitDeclaration.ts',
-    'conformance/es6/shorthandPropertyAssignment/objectLiteralShorthandPropertiesFunctionArgument.ts',
+    'conformance/classes/classStaticBlock/classStaticBlock21.ts',
     'compiler/parameterPropertyInitializerInInitializers.ts',
     'compiler/strictBooleanMemberAssignability.ts',
     'compiler/breakInIterationOrSwitchStatement3.ts',

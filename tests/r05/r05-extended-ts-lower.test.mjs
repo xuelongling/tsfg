@@ -44,9 +44,9 @@ class Box<T> {
 }
 export function main(): i32 {
   const b = new Box<number>(32);
-  const a = identity(10);
+  const a = identity<number>(10);
   const s = identity("ok");
-  if (s === "ok") { return (b.get() + a) as i32; }
+  if (s === "ok") { return toI32(b.get() + a); }
   return 0;
 }`;
   await assertVmAndAotParity(src, 'main', 42);
@@ -85,7 +85,7 @@ export function main(): i32 {
 test('Extended TS Lowering: for/do..while/switch/break/continue, arrow, template literals, static members & empty class semicolons (VM === AOT)', async () => {
   const src = `
 class Counter {
-  static base = 10;
+  static base: number = 10.0;
   static addBase(n: number) { return Counter.base + n; }
   ;
 }
@@ -104,10 +104,10 @@ export function main(): i32 {
     case 3: sw = 20; break;
     default: sw = 99;
   }
-  const fn = (x: number) => x + 1;
-  const msg = \`v=\${fn(1)}\`;
-  const bonus = msg === "v=2" ? Counter.addBase(1) : 0;
-  return (sum + sw + bonus + 3) as i32;
+  const fn = (x: number) => x + 1.0;
+  const msg = \`v=\${fn(1.0)}\`;
+  const bonus = msg === "v=2" ? toI32(Counter.addBase(1.0)) : 0;
+  return sum + sw + bonus + 3;
 }`;
   await assertVmAndAotParity(src, 'main', 42);
 });
@@ -115,18 +115,18 @@ export function main(): i32 {
 test('Extended TS Lowering: Namespaces, class getters/setters, Math.* & exponentiation (VM === AOT)', async () => {
   const src = `
 namespace MathUtil {
-  export const offset = 2;
+  export const offset: number = 2.0;
   export function bump(v: number): number { return v + MathUtil.offset; }
   export class Holder {
-    private _val = 0;
+    private _val: number = 0.0;
     get val(): number { return this._val; }
     set val(v: number) { this._val = v; }
   }
 }
 export function main(): i32 {
   const h = new MathUtil.Holder();
-  h.val = Math.max(Math.abs(-5), 3) + (2 ** 3) + 27; // 5 + 8 + 27 = 40
-  return MathUtil.bump(h.val) as i32; // 40 + 2 = 42
+  h.val = Math.max(Math.abs(-5.0), 3.0) + (2.0 ** 3.0) + 27.0; // 5 + 8 + 27 = 40
+  return toI32(MathUtil.bump(h.val)); // 40 + 2 = 42
 }`;
   await assertVmAndAotParity(src, 'main', 42);
 });

@@ -954,56 +954,35 @@ export function readTotal(): i32 {
     assert.ok(kinds.has('setter'), `missing setter in ${JSON.stringify(st.slots)}`);
     assert.ok(kinds.has('static_method'), `missing static_method in ${JSON.stringify(st.slots)}`);
 
-    // 4. Verify `mapCompiledModuleToHir` disambiguates closures inside class methods via `parentCf.ownerType`!
-    const synthCHir = {
-      types: [
-        { id: 'tA', name: 'Alpha' },
-        { id: 'tB', name: 'Beta' },
-      ],
-      functions: [
-        { id: 'cf_mA', name: 'run', ownerType: 'tA' },
-        { id: 'cf_mB', name: 'run', ownerType: 'tB' },
-        { id: 'cf_clB', name: '__tsfg_fn_0', lexicalParent: 'cf_mB' },
-        { id: 'cf_clA', name: '__tsfg_fn_1', lexicalParent: 'cf_mA' },
-      ],
-      globals: [],
-    };
-    const syntheticMlir = [
-      '"builtin.module"() ({',
-      '  "func.func"() <{function_type = (i32) -> i32, sym_name = "fn_mA"}> ({',
-      '  ^bb0(%arg0: i32):',
-      '  }) {tsfg_program.function_id = "cf_mA", tsfg_program.role = "method"} : () -> ()',
-      '  "func.func"() <{function_type = (i32) -> i32, sym_name = "fn_mB"}> ({',
-      '  ^bb0(%arg0: i32):',
-      '  }) {tsfg_program.function_id = "cf_mB", tsfg_program.role = "method"} : () -> ()',
-      '  "func.func"() <{function_type = (i32) -> i32, sym_name = "__tsfg_fn_0"}> ({',
-      '  ^bb0(%arg0: i32):',
-      '  }) {tsfg_program.function_id = "cf_clB", tsfg_program.role = "closure"} : () -> ()',
-      '  "func.func"() <{function_type = (i32) -> i32, sym_name = "__tsfg_fn_1"}> ({',
-      '  ^bb0(%arg0: i32):',
-      '  }) {tsfg_program.function_id = "cf_clA", tsfg_program.role = "closure"} : () -> ()',
-      `}) {tsfg_program.program = {hir = ${JSON.stringify(JSON.stringify(synthCHir))}}} : () -> ()`,
-    ].join('\n');
+    // 4. Verify `mapCompiledModuleToHir` maps unified `tmeta.functions` closures inside class methods directly by `hirId`!
+    const clAHir = { id: 'closure:/src/main.ts:Alpha#run:0', name: 'clA', friendlyKey: 'closure:/src/main.ts:Alpha#run:0', kind: 'closure', parentFnId: 'method:/src/main.ts:Alpha#run', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
+    const clBHir = { id: 'closure:/src/main.ts:Beta#run:0', name: 'clB', friendlyKey: 'closure:/src/main.ts:Beta#run:0', kind: 'closure', parentFnId: 'method:/src/main.ts:Beta#run', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
+    const mAHir = { id: 'method:/src/main.ts:Alpha#run', name: 'Alpha#run', friendlyKey: 'Alpha#run', kind: 'method', ownerClass: 'type:/src/main.ts:Alpha', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
+    const mBHir = { id: 'method:/src/main.ts:Beta#run', name: 'Beta#run', friendlyKey: 'Beta#run', kind: 'method', ownerClass: 'type:/src/main.ts:Beta', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
     const syntheticCompiled = {
-      canonicalMlir: syntheticMlir,
-      hir: synthCHir,
+      tmeta: {
+        functions: [
+          { index: 0, id: mAHir.id, name: mAHir.name, kind: 'method', exported: false, signatureHash: mAHir.signatureHash, effectHash: mAHir.effectHash, captureLayoutHash: mAHir.captureLayoutHash },
+          { index: 1, id: mBHir.id, name: mBHir.name, kind: 'method', exported: false, signatureHash: mBHir.signatureHash, effectHash: mBHir.effectHash, captureLayoutHash: mBHir.captureLayoutHash },
+          { index: 2, id: clBHir.id, name: clBHir.name, kind: 'closure', exported: false, signatureHash: clBHir.signatureHash, effectHash: clBHir.effectHash, captureLayoutHash: clBHir.captureLayoutHash },
+          { index: 3, id: clAHir.id, name: clAHir.name, kind: 'closure', exported: false, signatureHash: clAHir.signatureHash, effectHash: clAHir.effectHash, captureLayoutHash: clAHir.captureLayoutHash },
+        ],
+        globals: [],
+      },
+      hir: { globals: [] },
     };
-    const clAHir = { id: 'closure:/src/main.ts:Alpha#run:0', name: 'clA', kind: 'closure', parentFnId: 'method:/src/main.ts:Alpha#run', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
-    const clBHir = { id: 'closure:/src/main.ts:Beta#run:0', name: 'clB', kind: 'closure', parentFnId: 'method:/src/main.ts:Beta#run', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
-    const mAHir = { id: 'method:/src/main.ts:Alpha#run', name: 'Alpha#run', kind: 'method', ownerClass: 'type:/src/main.ts:Alpha', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
-    const mBHir = { id: 'method:/src/main.ts:Beta#run', name: 'Beta#run', kind: 'method', ownerClass: 'type:/src/main.ts:Beta', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
     const syntheticHirMod = {
       staticSchemaHash: 'sha256:' + '0'.repeat(64),
       program: { functions: [mAHir, mBHir, clAHir, clBHir] },
       functionsById: new Map([
-        [mAHir.id, { friendlyKey: 'Alpha#run' }],
-        [mBHir.id, { friendlyKey: 'Beta#run' }],
-        [clAHir.id, { friendlyKey: clAHir.id }],
-        [clBHir.id, { friendlyKey: clBHir.id }],
+        [mAHir.id, mAHir],
+        [mBHir.id, mBHir],
+        [clAHir.id, clAHir],
+        [clBHir.id, clBHir],
       ]),
     };
     const mapped = mapCompiledModuleToHir(syntheticCompiled, syntheticHirMod);
-    // Even though clB appeared BEFORE clA in MLIR, ownerType disambiguation maps fnIdx 2 -> clBHir and fnIdx 3 -> clAHir!
+    // Even when clB appears BEFORE clA in compiled tmeta, direct hirId mapping places fnIdx 2 -> clBHir and fnIdx 3 -> clAHir!
     assert.equal(mapped.fnIdxByHirId.get(clBHir.id), 2);
     assert.equal(mapped.fnIdxByHirId.get(clAHir.id), 3);
   } finally {

@@ -24,7 +24,7 @@ function identity<T>(v: T): T { return v; }
 export function main(): i32 {
   const p: Pair = { a: 3, b: 4 };
   const sum = identity(p.a + p.b);
-  return (sum * Factor.Base) as i32;
+  return toI32(sum * toF64(Factor.Base));
 }`;
 
   const outDir = resolveTempDir('r13-linux-aot-verify');

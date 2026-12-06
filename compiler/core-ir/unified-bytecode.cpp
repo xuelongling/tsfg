@@ -315,6 +315,185 @@ int32_t intWrapImmForType(llvm::StringRef t) {
   return 0;
 }
 
+std::vector<llvm::StringRef> splitUnionArms(llvm::StringRef t) {
+  std::vector<llvm::StringRef> out;
+  int depth = 0;
+  size_t start = 0;
+  for (size_t i = 0; i <= t.size(); ++i) {
+    if (i < t.size()) {
+      char c = t[i];
+      if (c == '<' || c == '(' || c == '[') depth++;
+      else if (c == '>') {
+        if (!(i > 0 && t[i - 1] == '-')) depth--;
+      } else if (c == ')' || c == ']') depth--;
+      else if (c == '|' && depth == 0) {
+        auto part = t.slice(start, i).trim();
+        if (!part.empty()) out.push_back(part);
+        start = i + 1;
+      }
+    } else {
+      auto part = t.slice(start, i).trim();
+      if (!part.empty()) out.push_back(part);
+    }
+  }
+  return out;
+}
+
+bool isFloat32Or64Arm(llvm::StringRef t) {
+  return t == "f64" || t == "number" || t == "f32";
+}
+
+bool isInt32OrSubArm(llvm::StringRef t) {
+  return t == "i32" || t == "i16" || t == "i8" || t == "u32" || t == "u16" || t == "u8";
+}
+
+bool isSmallNumericArm(llvm::StringRef t) {
+  return isFloat32Or64Arm(t) || isInt32OrSubArm(t);
+}
+
+bool isDynamicTypeStr(llvm::StringRef t) {
+  return t.empty() || t == "unknown" || t == "any";
+}
+
+bool isAllSmallNumericType(llvm::StringRef t) {
+  if (isDynamicTypeStr(t)) return false;
+  auto arms = splitUnionArms(t);
+  if (arms.empty()) return false;
+  for (auto a : arms) {
+    if (!isSmallNumericArm(a)) return false;
+  }
+  return true;
+}
+
+bool mayContainSmallNumeric(llvm::StringRef t) {
+  if (isDynamicTypeStr(t)) return true;
+  for (auto a : splitUnionArms(t)) {
+    if (isSmallNumericArm(a) || isDynamicTypeStr(a)) return true;
+  }
+  return false;
+}
+
+bool isTupleTypeStr(llvm::StringRef t) {
+  t.consume_front("ro:");
+  return t.starts_with("[") && t.ends_with("]");
+}
+
+bool isArrayLikeTypeStr(llvm::StringRef t) {
+  t.consume_front("ro:");
+  return isArrayType(t) || isTupleTypeStr(t);
+}
+
+bool isStaticPureArrayType(llvm::StringRef t) {
+  if (isDynamicTypeStr(t) || isUnionType(t)) return false;
+  return isArrayLikeTypeStr(t);
+}
+
+bool mayContainArrayType(llvm::StringRef t) {
+  if (isDynamicTypeStr(t)) return true;
+  for (auto a : splitUnionArms(t)) {
+    if (isArrayLikeTypeStr(a) || isDynamicTypeStr(a)) return true;
+  }
+  return false;
+}
+
+bool mayBeUndefinedType(llvm::StringRef t) {
+  if (isDynamicTypeStr(t)) return true;
+  for (auto a : splitUnionArms(t)) {
+    if (a == "undefined" || a == "void" || isDynamicTypeStr(a)) return true;
+  }
+  return false;
+}
+
+bool mayBeNullishType(llvm::StringRef t) {
+  if (isDynamicTypeStr(t)) return true;
+  for (auto a : splitUnionArms(t)) {
+    if (a == "undefined" || a == "null" || a == "void" || isDynamicTypeStr(a)) return true;
+  }
+  return false;
+}
+
+std::string unwrapArrayElemType(llvm::StringRef rawType) {
+  std::string s = stripNullish(rawType);
+  llvm::StringRef t = s;
+  t.consume_front("ro:");
+  if (t.starts_with("Array<") && t.ends_with(">")) return t.slice(6, t.size() - 1).str();
+  if (t.starts_with("ReadonlyArray<") && t.ends_with(">")) return t.slice(14, t.size() - 1).str();
+  if (t.ends_with("[]")) return t.drop_back(2).str();
+  return "";
+}
+
+int numericTagBucket(llvm::StringRef t) {
+  if (t == "i32" || t == "i16" || t == "i8") return 1;
+  if (t == "u32" || t == "u16" || t == "u8") return 2;
+  if (t == "f32") return 3;
+  if (t == "f64" || t == "number") return 4;
+  return 0;
+}
+
+bool needsMixedNumericEq(llvm::StringRef lhsTy, llvm::StringRef rhsTy) {
+  if (!mayContainSmallNumeric(lhsTy) || !mayContainSmallNumeric(rhsTy)) return false;
+  if (!isDynamicTypeStr(lhsTy) && !isUnionType(lhsTy) &&
+      !isDynamicTypeStr(rhsTy) && !isUnionType(rhsTy)) {
+    int lb = numericTagBucket(lhsTy);
+    int rb = numericTagBucket(rhsTy);
+    if (lb != 0 && lb == rb) return false;
+  }
+  return true;
+}
+
+uint16_t parseFnSigParamCount(llvm::StringRef sig, uint16_t fallback) {
+  sig = sig.trim();
+  if (sig.starts_with("fn(")) {
+    int depth = 0;
+    size_t closeIdx = llvm::StringRef::npos;
+    for (size_t i = 2; i < sig.size(); ++i) {
+      char c = sig[i];
+      if (c == '<' || c == '(' || c == '[') depth++;
+      else if (c == '>') {
+        if (!(i > 0 && sig[i - 1] == '-')) depth--;
+      } else if (c == ')' || c == ']') {
+        depth--;
+        if (depth == 0 && c == ')') {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeIdx != llvm::StringRef::npos) {
+      llvm::StringRef inner = sig.slice(3, closeIdx).trim();
+      if (inner.empty()) return 0;
+      uint16_t count = 1;
+      int d = 0;
+      for (size_t i = 0; i < inner.size(); ++i) {
+        char c = inner[i];
+        if (c == '<' || c == '(' || c == '[') d++;
+        else if (c == '>') {
+          if (!(i > 0 && inner[i - 1] == '-')) d--;
+        } else if (c == ')' || c == ']') d--;
+        else if (c == ',' && d == 0) count++;
+      }
+      return count;
+    }
+  }
+  return fallback;
+}
+
+uint16_t resolveCallbackArity(const HirExpr *cbExpr, const HirProgram &prog,
+                              uint16_t defaultArity, uint16_t maxArity) {
+  uint16_t arity = defaultArity;
+  if (cbExpr) {
+    if ((cbExpr->kind == "closure" || cbExpr->kind == "fn_ref") && !cbExpr->target.empty()) {
+      if (const auto *tfn = prog.findFunction(cbExpr->target)) {
+        arity = static_cast<uint16_t>(tfn->params.size());
+      }
+    } else if (!cbExpr->type.empty()) {
+      std::string stripped = stripNullish(cbExpr->type);
+      arity = parseFnSigParamCount(stripped, defaultArity);
+    }
+  }
+  return std::min<uint16_t>(arity, maxArity);
+}
+
 // Strict fuel-stripped CFG verifier matching `r05-bytecode.zig` soundness rules!
 bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, std::string &errOut) {
   if (fn.ops.empty()) {
@@ -635,6 +814,7 @@ struct ModuleCompiler {
     const HirFunction &fn;
     RawFn out;
     uint16_t nextReg = 0;
+    uint16_t maxReg = 0;
     uint16_t parentEnvReg = 0xFFFF;
     uint16_t ownEnvReg = 0xFFFF;
     uint16_t thisReg = 0xFFFF;
@@ -673,7 +853,9 @@ struct ModuleCompiler {
         error = "[unified-bc-regs] register limit (512) exceeded in function '" + fn.name + "'";
         return 510;
       }
-      return nextReg++;
+      uint16_t r = nextReg++;
+      if (nextReg > maxReg) maxReg = nextReg;
+      return r;
     }
 
     uint16_t allocContig(uint16_t count) {
@@ -684,6 +866,7 @@ struct ModuleCompiler {
       }
       uint16_t base = nextReg;
       nextReg += count;
+      if (nextReg > maxReg) maxReg = nextReg;
       return base;
     }
 
@@ -833,13 +1016,387 @@ struct ModuleCompiler {
       emit(OP_STR_SLICE, dst, strReg, idxReg, static_cast<int32_t>(endIdx), sp);
     }
 
+    void emitToF64Reg(uint16_t dst, uint16_t src, const HirSpan &sp) {
+      if (mc.isV3) {
+        emit(OP_CONV_SCALAR, dst, src, 0, 9, sp); // checked_to_f64
+      } else {
+        uint16_t mark = nextReg;
+        uint16_t z = allocReg();
+        emit(OP_CONST_F64, z, 0, 0, static_cast<int32_t>(mc.internF64(0ULL)), sp);
+        emit(OP_ADD_DYN, dst, src, z, 0, sp);
+        nextReg = mark;
+      }
+    }
+
+    void emitIsRuntimeNumber(uint16_t dstBool, uint16_t reg, const HirSpan &sp) {
+      uint16_t mark = nextReg;
+      if (mc.isV3) {
+        uint16_t tyStr = allocReg(), numStr = allocReg();
+        emit(OP_TYPEOF_OP, tyStr, reg, 0, 0, sp);
+        emit(OP_CONST_STR, numStr, 0, 0, static_cast<int32_t>(mc.internStrUtf8("number")), sp);
+        emit(OP_STRICT_EQ, dstBool, tyStr, numStr, 0, sp);
+      } else {
+        uint16_t z = allocReg(), probe = allocReg();
+        emit(OP_CONST_I32, z, 0, 0, 0, sp);
+        emit(OP_ADD_DYN, probe, reg, z, 0, sp);
+        emit(OP_STRICT_EQ, dstBool, probe, reg, 0, sp);
+      }
+      nextReg = mark;
+    }
+
+    void emitStrictEqNumericSafe(uint16_t dst, uint16_t lReg, uint16_t rReg,
+                                 llvm::StringRef lhsType, llvm::StringRef rhsType,
+                                 bool isNeq, bool sameValueZero, const HirSpan &sp) {
+      uint16_t mark = nextReg;
+      if (!needsMixedNumericEq(lhsType, rhsType)) {
+        if (!sameValueZero) {
+          emit(OP_STRICT_EQ, dst, lReg, rReg, isNeq ? 1 : 0, sp);
+          return;
+        }
+        emit(OP_STRICT_EQ, dst, lReg, rReg, 0, sp);
+        size_t brDone1 = emit(OP_COND_BR, 0, dst, 0, 0, sp);
+        uint16_t lNan = allocReg(), rNan = allocReg(), notLNan = allocReg();
+        emit(OP_STRICT_EQ, lNan, lReg, lReg, 1, sp);
+        emit(OP_BOOL_NOT, notLNan, lNan, 0, 0, sp);
+        size_t brDone2 = emit(OP_COND_BR, 0, notLNan, 0, 0, sp);
+        emit(OP_STRICT_EQ, rNan, rReg, rReg, 1, sp);
+        emit(OP_MOV, dst, rNan, 0, 0, sp);
+        uint32_t donePc = curPc();
+        patchJump(brDone1, donePc);
+        patchJump(brDone2, donePc);
+        if (isNeq) emit(OP_BOOL_NOT, dst, dst, 0, 0, sp);
+        nextReg = mark;
+        return;
+      }
+
+      if (isAllSmallNumericType(lhsType) && isAllSmallNumericType(rhsType)) {
+        uint16_t lf = lReg;
+        if (lhsType != "f64" && lhsType != "number") {
+          lf = allocReg();
+          emitToF64Reg(lf, lReg, sp);
+        }
+        uint16_t rf = rReg;
+        if (rhsType != "f64" && rhsType != "number") {
+          rf = allocReg();
+          emitToF64Reg(rf, rReg, sp);
+        }
+        if (!sameValueZero) {
+          emit(OP_STRICT_EQ, dst, lf, rf, isNeq ? 1 : 0, sp);
+          nextReg = mark;
+          return;
+        }
+        emit(OP_STRICT_EQ, dst, lf, rf, 0, sp);
+        size_t brDone1 = emit(OP_COND_BR, 0, dst, 0, 0, sp);
+        uint16_t lNan = allocReg(), notLNan = allocReg();
+        emit(OP_STRICT_EQ, lNan, lf, lf, 1, sp);
+        emit(OP_BOOL_NOT, notLNan, lNan, 0, 0, sp);
+        size_t brDone2 = emit(OP_COND_BR, 0, notLNan, 0, 0, sp);
+        emit(OP_STRICT_EQ, dst, rf, rf, 1, sp);
+        uint32_t donePc = curPc();
+        patchJump(brDone1, donePc);
+        patchJump(brDone2, donePc);
+        if (isNeq) emit(OP_BOOL_NOT, dst, dst, 0, 0, sp);
+        nextReg = mark;
+        return;
+      }
+
+      // General union / nullable / dynamic numeric-safe equality:
+      // 1. Same-tag fast check (handles null===null, undef===undef, string, ref, exact same numeric tag).
+      emit(OP_STRICT_EQ, dst, lReg, rReg, 0, sp);
+      std::vector<size_t> doneJumps;
+      doneJumps.push_back(emit(OP_COND_BR, 0, dst, 0, 0, sp));
+      // 2. SameValueZero NaN check (only when requested).
+      if (sameValueZero) {
+        uint16_t lNan = allocReg(), notLNan = allocReg(), rNan = allocReg();
+        emit(OP_STRICT_EQ, lNan, lReg, lReg, 1, sp);
+        emit(OP_BOOL_NOT, notLNan, lNan, 0, 0, sp);
+        size_t brNotBothNan = emit(OP_COND_BR, 0, notLNan, 0, 0, sp);
+        emit(OP_STRICT_EQ, rNan, rReg, rReg, 1, sp);
+        emit(OP_MOV, dst, rNan, 0, 0, sp);
+        doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+        patchJump(brNotBothNan, curPc());
+      }
+      // 3. Cross-tag numeric comparison ONLY when BOTH operands are runtime numbers!
+      if (!isAllSmallNumericType(lhsType)) {
+        uint16_t isNumL = allocReg(), notNumL = allocReg();
+        emitIsRuntimeNumber(isNumL, lReg, sp);
+        emit(OP_BOOL_NOT, notNumL, isNumL, 0, 0, sp);
+        doneJumps.push_back(emit(OP_COND_BR, 0, notNumL, 0, 0, sp));
+      }
+      if (!isAllSmallNumericType(rhsType)) {
+        uint16_t isNumR = allocReg(), notNumR = allocReg();
+        emitIsRuntimeNumber(isNumR, rReg, sp);
+        emit(OP_BOOL_NOT, notNumR, isNumR, 0, 0, sp);
+        doneJumps.push_back(emit(OP_COND_BR, 0, notNumR, 0, 0, sp));
+      }
+      uint16_t lf = allocReg(), rf = allocReg();
+      emitToF64Reg(lf, lReg, sp);
+      emitToF64Reg(rf, rReg, sp);
+      emit(OP_STRICT_EQ, dst, lf, rf, 0, sp);
+      uint32_t donePc = curPc();
+      for (size_t j : doneJumps) patchJump(j, donePc);
+      if (isNeq) emit(OP_BOOL_NOT, dst, dst, 0, 0, sp);
+      nextReg = mark;
+    }
+
+    void emitArrayPushVal(uint16_t outLenReg, uint16_t arrReg, uint16_t valReg, const HirSpan &sp) {
+      uint16_t mark = nextReg;
+      if (mc.isV3) {
+        uint16_t dstLen = (outLenReg != 0xFFFF) ? outLenReg : allocReg();
+        emit(OP_ARRAY_PUSH, dstLen, arrReg, valReg, 0, sp);
+      } else {
+        uint16_t oldLen = allocReg(), one = allocReg(), newLen = allocReg();
+        emit(OP_ARRAY_LEN, oldLen, arrReg, 0, 0, sp);
+        emit(OP_CONST_I32, one, 0, 0, 1, sp);
+        emit(OP_ADD_I32, newLen, oldLen, one, 0, sp);
+        emit(OP_ARRAY_RESIZE, valReg, arrReg, newLen, 0, sp);
+        if (outLenReg != 0xFFFF) emit(OP_INT_WRAP, outLenReg, newLen, 0, -32, sp);
+      }
+      nextReg = mark;
+    }
+
+    void emitArrayCopyInto(uint16_t dstArr, uint16_t srcArr, const HirSpan &sp) {
+      uint16_t mark = nextReg;
+      uint16_t len = allocReg(), idx = allocReg(), one = allocReg();
+      uint16_t cond = allocReg(), notCond = allocReg(), elem = allocReg();
+      emit(OP_ARRAY_LEN, len, srcArr, 0, 0, sp);
+      emit(OP_CONST_I32, idx, 0, 0, 0, sp);
+      emit(OP_CONST_I32, one, 0, 0, 1, sp);
+      uint32_t hdrPc = curPc();
+      emit(OP_FUEL, 0, 2, 0, 0, sp);
+      emit(OP_LT_I32, cond, idx, len, 0, sp);
+      emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+      size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+      emit(OP_ARRAY_GET, elem, srcArr, idx, 0, sp);
+      emitArrayPushVal(0xFFFF, dstArr, elem, sp);
+      emit(OP_ADD_I32, idx, idx, one, 0, sp);
+      emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+      patchJump(brExit, curPc());
+      nextReg = mark;
+    }
+
+    void emitIsRuntimeArray(uint16_t dstBool, uint16_t reg, const HirSpan &sp) {
+      uint16_t mark = nextReg;
+      emit(OP_CONST_BOOL, dstBool, 0, 0, 0, sp);
+      std::vector<size_t> doneJumps;
+      uint16_t tmp = allocReg(), cmp = allocReg();
+      emit(OP_CONST_NULL, tmp, 0, 0, 0, sp);
+      emit(OP_STRICT_EQ, cmp, reg, tmp, 0, sp);
+      doneJumps.push_back(emit(OP_COND_BR, 0, cmp, 0, 0, sp));
+      if (mc.isV3) {
+        uint16_t tyStr = allocReg(), objStr = allocReg(), notObj = allocReg();
+        emit(OP_TYPEOF_OP, tyStr, reg, 0, 0, sp);
+        emit(OP_CONST_STR, objStr, 0, 0, static_cast<int32_t>(mc.internStrUtf8("object")), sp);
+        emit(OP_STRICT_EQ, cmp, tyStr, objStr, 0, sp);
+        emit(OP_BOOL_NOT, notObj, cmp, 0, 0, sp);
+        doneJumps.push_back(emit(OP_COND_BR, 0, notObj, 0, 0, sp));
+      } else {
+        uint16_t probe = allocReg();
+        emit(OP_CONST_UNDEF, tmp, 0, 0, 0, sp);
+        emit(OP_STRICT_EQ, cmp, reg, tmp, 0, sp);
+        doneJumps.push_back(emit(OP_COND_BR, 0, cmp, 0, 0, sp));
+        emit(OP_CONST_BOOL, tmp, 0, 0, 1, sp);
+        emit(OP_STRICT_EQ, cmp, reg, tmp, 0, sp);
+        doneJumps.push_back(emit(OP_COND_BR, 0, cmp, 0, 0, sp));
+        emit(OP_CONST_BOOL, tmp, 0, 0, 0, sp);
+        emit(OP_STRICT_EQ, cmp, reg, tmp, 0, sp);
+        doneJumps.push_back(emit(OP_COND_BR, 0, cmp, 0, 0, sp));
+        emit(OP_CONST_I32, tmp, 0, 0, 0, sp);
+        emit(OP_ADD_DYN, probe, reg, tmp, 0, sp);
+        emit(OP_STRICT_EQ, cmp, probe, reg, 0, sp);
+        doneJumps.push_back(emit(OP_COND_BR, 0, cmp, 0, 0, sp));
+        emit(OP_STRICT_EQ, cmp, reg, reg, 1, sp);
+        doneJumps.push_back(emit(OP_COND_BR, 0, cmp, 0, 0, sp));
+        emit(OP_CONST_STR, tmp, 0, 0, static_cast<int32_t>(mc.internStrUtf8("")), sp);
+        emit(OP_ADD_DYN, probe, reg, tmp, 0, sp);
+        emit(OP_STRICT_EQ, cmp, probe, reg, 0, sp);
+        doneJumps.push_back(emit(OP_COND_BR, 0, cmp, 0, 0, sp));
+      }
+      uint16_t tid = allocReg(), zero = allocReg();
+      emit(OP_GET_TYPE_ID, tid, reg, 0, 0, sp);
+      emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+      emit(OP_STRICT_EQ, dstBool, tid, zero, 0, sp);
+      uint32_t donePc = curPc();
+      for (size_t j : doneJumps) patchJump(j, donePc);
+      nextReg = mark;
+    }
+
+    void emitClampArrIndex(uint16_t outIdx, uint16_t rawVal, llvm::StringRef rawType,
+                           uint16_t lenReg, uint16_t defaultReg, const HirSpan &sp) {
+      uint16_t mark = nextReg;
+      if (mayBeUndefinedType(rawType)) {
+        uint16_t uR = allocReg(), isU = allocReg();
+        emit(OP_CONST_UNDEF, uR, 0, 0, 0, sp);
+        emit(OP_STRICT_EQ, isU, rawVal, uR, 0, sp);
+        size_t brUseDef = emit(OP_COND_BR, 0, isU, 0, 0, sp);
+        emit(OP_MOV, outIdx, rawVal, 0, 0, sp);
+        size_t brHave = emit(OP_BR, 0, 0, 0, 0, sp);
+        patchJump(brUseDef, curPc());
+        emit(OP_MOV, outIdx, defaultReg, 0, 0, sp);
+        patchJump(brHave, curPc());
+      } else {
+        emit(OP_MOV, outIdx, rawVal, 0, 0, sp);
+      }
+      uint16_t zero = allocReg(), cmp = allocReg(), notCmp = allocReg();
+      emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+      // if (outIdx < 0) { outIdx = len + outIdx; if (outIdx < 0) outIdx = 0; }
+      emit(OP_LT_I32, cmp, outIdx, zero, 0, sp);
+      emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+      size_t brNonNeg = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+      emit(OP_ADD_I32, outIdx, lenReg, outIdx, 0, sp);
+      emit(OP_LT_I32, cmp, outIdx, zero, 0, sp);
+      emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+      size_t brClamped0 = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+      emit(OP_MOV, outIdx, zero, 0, 0, sp);
+      patchJump(brClamped0, curPc());
+      patchJump(brNonNeg, curPc());
+      // if (outIdx > len) outIdx = len;
+      emit(OP_GT_I32, cmp, outIdx, lenReg, 0, sp);
+      emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+      size_t brLeLen = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+      emit(OP_MOV, outIdx, lenReg, 0, 0, sp);
+      patchJump(brLeLen, curPc());
+      nextReg = mark;
+    }
+
+    void emitClampStrPos(uint16_t outIdx, uint16_t rawVal, llvm::StringRef rawType,
+                         uint16_t lenReg, uint16_t defaultReg, const HirSpan &sp) {
+      uint16_t mark = nextReg;
+      if (mayBeUndefinedType(rawType)) {
+        uint16_t uR = allocReg(), isU = allocReg();
+        emit(OP_CONST_UNDEF, uR, 0, 0, 0, sp);
+        emit(OP_STRICT_EQ, isU, rawVal, uR, 0, sp);
+        size_t brUseDef = emit(OP_COND_BR, 0, isU, 0, 0, sp);
+        emit(OP_MOV, outIdx, rawVal, 0, 0, sp);
+        size_t brHave = emit(OP_BR, 0, 0, 0, 0, sp);
+        patchJump(brUseDef, curPc());
+        emit(OP_MOV, outIdx, defaultReg, 0, 0, sp);
+        patchJump(brHave, curPc());
+      } else {
+        emit(OP_MOV, outIdx, rawVal, 0, 0, sp);
+      }
+      uint16_t zero = allocReg(), cmp = allocReg(), notCmp = allocReg();
+      emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+      emit(OP_LT_I32, cmp, outIdx, zero, 0, sp);
+      emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+      size_t brGe0 = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+      emit(OP_MOV, outIdx, zero, 0, 0, sp);
+      patchJump(brGe0, curPc());
+      emit(OP_GT_I32, cmp, outIdx, lenReg, 0, sp);
+      emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+      size_t brLeLen = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+      emit(OP_MOV, outIdx, lenReg, 0, 0, sp);
+      patchJump(brLeLen, curPc());
+      nextReg = mark;
+    }
+
+    void emitInvokeCallbackReg(uint16_t outReg, uint16_t cbReg, uint16_t cbArity,
+                               const std::vector<uint16_t> &availArgs, const HirSpan &sp) {
+      uint16_t mark = nextReg;
+      uint16_t argc = std::min<uint16_t>(cbArity, static_cast<uint16_t>(availArgs.size()));
+      uint16_t base = allocContig(static_cast<uint16_t>(1 + argc));
+      emit(OP_MOV, base, cbReg, 0, 0, sp);
+      for (uint16_t k = 0; k < argc; ++k) {
+        emit(OP_MOV, static_cast<uint16_t>(base + 1 + k), availArgs[k], 0, 0, sp);
+      }
+      emit(OP_CALL_INDIRECT, outReg, base, argc, 0, sp);
+      nextReg = mark;
+    }
+
+    void emitStrIndexOfImpl(uint16_t dst, uint16_t sReg, uint16_t qReg, uint16_t startReg,
+                            bool isIncludes, bool isLast, const HirSpan &sp) {
+      uint16_t mark = nextReg;
+      uint16_t sLen = allocReg(), qLen = allocReg(), zero = allocReg(), one = allocReg();
+      uint16_t maxStart = allocReg(), iReg = allocReg(), kReg = allocReg();
+      uint16_t cmp = allocReg(), notCmp = allocReg(), pos = allocReg(), c1 = allocReg(), c2 = allocReg();
+      emit(OP_STR_LEN, sLen, sReg, 0, 0, sp);
+      emit(OP_STR_LEN, qLen, qReg, 0, 0, sp);
+      emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+      emit(OP_CONST_I32, one, 0, 0, 1, sp);
+      if (isIncludes) emit(OP_CONST_BOOL, dst, 0, 0, 0, sp);
+      else emit(OP_CONST_I32, dst, 0, 0, -1, sp);
+
+      std::vector<size_t> doneJumps;
+      emit(OP_SUB_I32, maxStart, sLen, qLen, 0, sp);
+
+      if (isLast) {
+        // if (maxStart < 0) return -1;
+        emit(OP_LT_I32, cmp, maxStart, zero, 0, sp);
+        doneJumps.push_back(emit(OP_COND_BR, 0, cmp, 0, 0, sp));
+        // iReg = clamp(startReg, 0, maxStart)
+        emit(OP_MOV, iReg, startReg, 0, 0, sp);
+        emit(OP_LT_I32, cmp, iReg, zero, 0, sp);
+        emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+        size_t brGe0 = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+        emit(OP_MOV, iReg, zero, 0, 0, sp);
+        patchJump(brGe0, curPc());
+        emit(OP_GT_I32, cmp, iReg, maxStart, 0, sp);
+        emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+        size_t brLeMax = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+        emit(OP_MOV, iReg, maxStart, 0, 0, sp);
+        patchJump(brLeMax, curPc());
+        // if (qLen == 0) return iReg;
+        emit(OP_STRICT_EQ, cmp, qLen, zero, 0, sp);
+        emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+        size_t brNonEmpty = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+        emit(OP_MOV, dst, iReg, 0, 0, sp);
+        doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+        patchJump(brNonEmpty, curPc());
+      } else {
+        // if (qLen == 0) return isIncludes ? true : startReg;
+        emit(OP_STRICT_EQ, cmp, qLen, zero, 0, sp);
+        emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+        size_t brNonEmpty = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+        if (isIncludes) emit(OP_CONST_BOOL, dst, 0, 0, 1, sp);
+        else emit(OP_MOV, dst, startReg, 0, 0, sp);
+        doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+        patchJump(brNonEmpty, curPc());
+        emit(OP_MOV, iReg, startReg, 0, 0, sp);
+      }
+
+      uint32_t outerHdr = curPc();
+      emit(OP_FUEL, 0, 2, 0, 0, sp);
+      if (isLast) emit(OP_GE_I32, cmp, iReg, zero, 0, sp);
+      else emit(OP_LE_I32, cmp, iReg, maxStart, 0, sp);
+      emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+      doneJumps.push_back(emit(OP_COND_BR, 0, notCmp, 0, 0, sp));
+
+      emit(OP_CONST_I32, kReg, 0, 0, 0, sp);
+      uint32_t innerHdr = curPc();
+      emit(OP_FUEL, 0, 2, 0, 0, sp);
+      emit(OP_LT_I32, cmp, kReg, qLen, 0, sp);
+      emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+      size_t brMatched = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+      emit(OP_ADD_I32, pos, iReg, kReg, 0, sp);
+      emit(OP_STR_CHAR_CODE_AT, c1, sReg, pos, 0, sp);
+      emit(OP_STR_CHAR_CODE_AT, c2, qReg, kReg, 0, sp);
+      emit(OP_STRICT_EQ, cmp, c1, c2, 1, sp); // c1 != c2
+      size_t brMismatch = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+      emit(OP_ADD_I32, kReg, kReg, one, 0, sp);
+      emit(OP_BR, 0, 0, 0, static_cast<int32_t>(innerHdr), sp);
+
+      patchJump(brMatched, curPc());
+      if (isIncludes) emit(OP_CONST_BOOL, dst, 0, 0, 1, sp);
+      else emit(OP_MOV, dst, iReg, 0, 0, sp);
+      doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+
+      patchJump(brMismatch, curPc());
+      if (isLast) emit(OP_SUB_I32, iReg, iReg, one, 0, sp);
+      else emit(OP_ADD_I32, iReg, iReg, one, 0, sp);
+      emit(OP_BR, 0, 0, 0, static_cast<int32_t>(outerHdr), sp);
+
+      uint32_t donePc = curPc();
+      for (size_t j : doneJumps) patchJump(j, donePc);
+      nextReg = mark;
+    }
+
     void emitBinaryOp(uint16_t dst, llvm::StringRef op, llvm::StringRef resType,
                       llvm::StringRef lhsType, llvm::StringRef rhsType,
                       uint16_t lReg, uint16_t rReg, const HirSpan &sp) {
       // Equality
       if (op == "===" || op == "==" || op == "!==" || op == "!=") {
-        int32_t isNeq = (op == "!==" || op == "!=") ? 1 : 0;
-        emit(OP_STRICT_EQ, dst, lReg, rReg, isNeq, sp);
+        bool isNeq = (op == "!==" || op == "!=");
+        emitStrictEqNumericSafe(dst, lReg, rReg, lhsType, rhsType, isNeq, false, sp);
         return;
       }
 
@@ -983,6 +1540,15 @@ struct ModuleCompiler {
     }
 
     uint16_t compileExpr(const HirExpr *e, uint16_t preferredDst = 0xFFFF) {
+      if (e && preferredDst == 0xFFFF) {
+        if (e->kind == "this") {
+          uint16_t r = (thisReg != 0xFFFF) ? thisReg : lookupLocal("this");
+          if (r != 0xFFFF) return r;
+        } else if (e->kind == "local") {
+          uint16_t r = lookupLocal(e->name);
+          if (r != 0xFFFF) return r;
+        }
+      }
       uint16_t dst = (preferredDst != 0xFFFF) ? preferredDst : allocReg();
       if (!e) {
         emit(OP_CONST_UNDEF, dst, 0, 0, 0, fn.span);
@@ -1146,6 +1712,8 @@ struct ModuleCompiler {
         return dst;
       }
       if (e->kind == "binary") {
+        uint16_t exprMark = nextReg;
+        size_t spanCnt = spanScopes.back().size();
         if (e->op == "&&" || e->op == "||") {
           uint16_t l = compileExpr(e->left.get(), dst);
           if (l != dst) emit(OP_MOV, dst, l, 0, 0, sp);
@@ -1158,11 +1726,13 @@ struct ModuleCompiler {
           uint16_t r = compileExpr(e->right.get(), dst);
           if (r != dst) emit(OP_MOV, dst, r, 0, 0, sp);
           patchJump(brDone, curPc());
+          if (spanScopes.back().size() == spanCnt) nextReg = exprMark;
           return dst;
         }
         uint16_t l = compileExpr(e->left.get());
         uint16_t r = compileExpr(e->right.get());
         emitBinaryOp(dst, e->op, e->type, e->left ? e->left->type : "", e->right ? e->right->type : "", l, r, sp);
+        if (spanScopes.back().size() == spanCnt) nextReg = exprMark;
         return dst;
       }
       if (e->kind == "nullish") {
@@ -1365,12 +1935,29 @@ struct ModuleCompiler {
         return dst;
       }
       if (e->kind == "array_lit" || e->kind == "tuple_lit") {
-        uint16_t cnt = static_cast<uint16_t>(e->args.size());
-        uint16_t base = allocContig(cnt);
-        for (uint16_t i = 0; i < cnt; ++i) {
-          compileExpr(e->args[i].get(), base + i);
+        bool hasSpread = false;
+        for (const auto &a : e->args) {
+          if (a && a->kind == "spread") { hasSpread = true; break; }
         }
-        emit(OP_ARRAY_NEW, dst, base, cnt, 0, sp);
+        if (!hasSpread) {
+          uint16_t cnt = static_cast<uint16_t>(e->args.size());
+          uint16_t base = allocContig(cnt);
+          for (uint16_t i = 0; i < cnt; ++i) {
+            compileExpr(e->args[i].get(), base + i);
+          }
+          emit(OP_ARRAY_NEW, dst, base, cnt, 0, sp);
+          return dst;
+        }
+        emit(OP_ARRAY_NEW, dst, 0, 0, 0, sp);
+        for (const auto &a : e->args) {
+          if (a && a->kind == "spread") {
+            uint16_t src = compileExpr(a->left.get());
+            emitArrayCopyInto(dst, src, sp);
+          } else {
+            uint16_t val = compileExpr(a.get());
+            emitArrayPushVal(0xFFFF, dst, val, sp);
+          }
+        }
         return dst;
       }
       if (e->kind == "object_lit") {
@@ -1387,15 +1974,82 @@ struct ModuleCompiler {
           }
         }
         emit(OP_NEW_OBJ, dst, scalarF, refF, typeId, sp);
+        auto emitCopyFieldsFromDecl = [&](uint16_t srcReg, const HirTypeDecl *srcTd) {
+          if (!srcTd || !td) return;
+          uint16_t mark = nextReg;
+          uint16_t tmp = allocReg();
+          for (const auto &sf : srcTd->fields) {
+            if (!sf.name.empty() && sf.name[0] == '#') continue;
+            int32_t dstIdx = -1;
+            for (const auto &df : td->fields) {
+              if (df.name == sf.name) { dstIdx = df.index; break; }
+            }
+            if (dstIdx < 0) continue;
+            emit(OP_FIELD_GET, tmp, srcReg, static_cast<uint16_t>(sf.index), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+            if (isValueType(sf.type, mc.prog)) emit(OP_CLONE_OBJ, tmp, tmp, 0, 0, sp);
+            emit(OP_FIELD_SET, tmp, dst, static_cast<uint16_t>(dstIdx), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+          }
+          nextReg = mark;
+        };
         for (size_t i = 0; i < e->props.size(); ++i) {
+          if (e->props[i].spread) {
+            uint16_t srcReg = compileExpr(e->props[i].value.get());
+            std::string rawSrcTy = e->props[i].value ? e->props[i].value->type : "";
+            std::string nonNullSrcTy = stripNullish(rawSrcTy);
+            std::pair<size_t, size_t> nullBrs{0, 0};
+            bool checkNull = mayBeNullishType(rawSrcTy);
+            if (checkNull) nullBrs = emitOptNullCheck(srcReg, sp);
+            auto arms = splitUnionArms(nonNullSrcTy);
+            std::vector<const HirTypeDecl *> srcDecls;
+            for (auto arm : arms) {
+              if (const auto *stdDecl = mc.prog.findType(arm)) srcDecls.push_back(stdDecl);
+            }
+            if (srcDecls.size() == 1) {
+              emitCopyFieldsFromDecl(srcReg, srcDecls[0]);
+            } else if (srcDecls.size() > 1) {
+              uint16_t mark = nextReg;
+              uint16_t tidReg = allocReg(), cReg = allocReg(), eqReg = allocReg(), notEq = allocReg();
+              emit(OP_GET_TYPE_ID, tidReg, srcReg, 0, 0, sp);
+              std::vector<size_t> doneJumps;
+              for (size_t ai = 0; ai < srcDecls.size(); ++ai) {
+                if (ai + 1 < srcDecls.size()) {
+                  emit(OP_CONST_I32, cReg, 0, 0, srcDecls[ai]->numericTypeId, sp);
+                  emit(OP_STRICT_EQ, eqReg, tidReg, cReg, 0, sp);
+                  emit(OP_BOOL_NOT, notEq, eqReg, 0, 0, sp);
+                  size_t brNext = emit(OP_COND_BR, 0, notEq, 0, 0, sp);
+                  emitCopyFieldsFromDecl(srcReg, srcDecls[ai]);
+                  doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+                  patchJump(brNext, curPc());
+                } else {
+                  emitCopyFieldsFromDecl(srcReg, srcDecls[ai]);
+                }
+              }
+              uint32_t endPc = curPc();
+              for (size_t j : doneJumps) patchJump(j, endPc);
+              nextReg = mark;
+            }
+            if (checkNull) {
+              uint32_t skipPc = curPc();
+              patchJump(nullBrs.first, skipPc);
+              patchJump(nullBrs.second, skipPc);
+            }
+            continue;
+          }
           uint16_t fidx = static_cast<uint16_t>(i);
+          std::string fieldTy;
           if (td) {
             for (const auto &f : td->fields) {
-              if (f.name == e->props[i].key) { fidx = static_cast<uint16_t>(f.index); break; }
+              if (f.name == e->props[i].key) { fidx = static_cast<uint16_t>(f.index); fieldTy = f.type; break; }
             }
           }
           uint16_t val = compileExpr(e->props[i].value.get());
-          emit(OP_FIELD_SET, val, dst, fidx, static_cast<int32_t>(mc.nextCacheSlot++), sp);
+          uint16_t storeVal = val;
+          if (!fieldTy.empty() && isValueType(fieldTy, mc.prog) &&
+              (!e->props[i].value || e->props[i].value->kind != "new")) {
+            storeVal = allocReg();
+            emit(OP_CLONE_OBJ, storeVal, val, 0, 0, sp);
+          }
+          emit(OP_FIELD_SET, storeVal, dst, fidx, static_cast<int32_t>(mc.nextCacheSlot++), sp);
         }
         return dst;
       }
@@ -1589,73 +2243,737 @@ struct ModuleCompiler {
         return dst;
       }
       if (e->kind == "str_op") {
-        if (e->op == "concat") {
-          uint16_t l = compileExpr(e->left ? e->left.get() : e->receiver.get());
-          uint16_t r = compileExpr(e->right ? e->right.get() : (!e->args.empty() ? e->args[0].get() : nullptr));
+        if (e->op == "concat" && e->left && e->right) {
+          uint16_t l = compileExpr(e->left.get());
+          uint16_t r = compileExpr(e->right.get());
           emit(OP_STR_CONCAT, dst, l, r, 0, sp);
-        } else if (e->op == "to_string") {
+          return dst;
+        }
+        if (e->op == "to_string") {
           uint16_t v = compileExpr(e->left ? e->left.get() : e->receiver.get());
+          std::pair<size_t, size_t> optBrs{0, 0};
+          if (e->optional) optBrs = emitOptNullCheck(v, sp);
           if (mc.isV3) emit(OP_STR_TO_STRING, dst, v, 0, 0, sp);
           else emit(OP_MOV, dst, v, 0, 0, sp);
-        } else {
-          uint16_t s = compileExpr(e->receiver ? e->receiver.get() : e->left.get());
-          std::pair<size_t, size_t> optBrs{0, 0};
-          if (e->optional) optBrs = emitOptNullCheck(s, sp);
-          if (e->op == "length") {
-            emit(OP_STR_LEN, dst, s, 0, 0, sp);
-          } else if (e->op == "index") {
-            uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
-            emitStringIndexBoundsChecked(dst, s, idx, sp);
-          } else if (e->op == "charCodeAt") {
-            uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
-            emit(OP_STR_CHAR_CODE_AT, dst, s, idx, 0, sp);
-          } else if (e->op == "slice" || e->op == "substring") {
-            uint16_t st = compileExpr(e->args.size() > 0 ? e->args[0].get() : nullptr);
-            uint16_t en = allocReg();
-            if (e->args.size() > 1 && e->args[1]) {
-              compileExpr(e->args[1].get(), en);
-            } else {
-              emit(OP_STR_LEN, en, s, 0, 0, sp);
-            }
-            emit(OP_STR_SLICE, dst, s, st, static_cast<int32_t>(en), sp);
-          } else {
-            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-          }
           if (e->optional) finishOptNullCheck(dst, optBrs, sp);
+          return dst;
         }
+        uint16_t s = compileExpr(e->receiver ? e->receiver.get() : e->left.get());
+        std::pair<size_t, size_t> optBrs{0, 0};
+        if (e->optional) optBrs = emitOptNullCheck(s, sp);
+        if (e->op == "concat") {
+          emit(OP_MOV, dst, s, 0, 0, sp);
+          for (const auto &a : e->args) {
+            if (a && a->kind == "spread") {
+              uint16_t src = compileExpr(a->left.get());
+              uint16_t mark = nextReg;
+              uint16_t len = allocReg(), idx = allocReg(), one = allocReg();
+              uint16_t cond = allocReg(), notCond = allocReg(), elem = allocReg();
+              emit(OP_ARRAY_LEN, len, src, 0, 0, sp);
+              emit(OP_CONST_I32, idx, 0, 0, 0, sp);
+              emit(OP_CONST_I32, one, 0, 0, 1, sp);
+              uint32_t hdrPc = curPc();
+              emit(OP_FUEL, 0, 2, 0, 0, sp);
+              emit(OP_LT_I32, cond, idx, len, 0, sp);
+              emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+              size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+              emit(OP_ARRAY_GET, elem, src, idx, 0, sp);
+              emit(OP_STR_CONCAT, dst, dst, elem, 0, sp);
+              emit(OP_ADD_I32, idx, idx, one, 0, sp);
+              emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+              patchJump(brExit, curPc());
+              nextReg = mark;
+            } else {
+              uint16_t part = compileExpr(a.get());
+              emit(OP_STR_CONCAT, dst, dst, part, 0, sp);
+            }
+          }
+        } else if (e->op == "length") {
+          emit(OP_STR_LEN, dst, s, 0, 0, sp);
+        } else if (e->op == "index") {
+          uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+          emitStringIndexBoundsChecked(dst, s, idx, sp);
+        } else if (e->op == "charCodeAt") {
+          uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+          emit(OP_STR_CHAR_CODE_AT, dst, s, idx, 0, sp);
+        } else if (e->op == "slice") {
+          uint16_t stRaw = (e->args.size() > 0 && e->args[0] && e->args[0]->kind != "undef")
+                               ? compileExpr(e->args[0].get())
+                               : 0xFFFF;
+          uint16_t enRaw = (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef")
+                               ? compileExpr(e->args[1].get())
+                               : 0xFFFF;
+          uint16_t mark = nextReg;
+          uint16_t st = allocReg(), en = allocReg();
+          if (stRaw == 0xFFFF) {
+            emit(OP_CONST_I32, st, 0, 0, 0, sp);
+          } else if (mayBeUndefinedType(e->args[0]->type)) {
+            uint16_t uR = allocReg(), isU = allocReg();
+            emit(OP_CONST_UNDEF, uR, 0, 0, 0, sp);
+            emit(OP_STRICT_EQ, isU, stRaw, uR, 0, sp);
+            size_t brU = emit(OP_COND_BR, 0, isU, 0, 0, sp);
+            emit(OP_MOV, st, stRaw, 0, 0, sp);
+            size_t brD = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brU, curPc());
+            emit(OP_CONST_I32, st, 0, 0, 0, sp);
+            patchJump(brD, curPc());
+          } else {
+            emit(OP_MOV, st, stRaw, 0, 0, sp);
+          }
+          if (enRaw == 0xFFFF) {
+            emit(OP_STR_LEN, en, s, 0, 0, sp);
+          } else if (mayBeUndefinedType(e->args[1]->type)) {
+            uint16_t uR = allocReg(), isU = allocReg();
+            emit(OP_CONST_UNDEF, uR, 0, 0, 0, sp);
+            emit(OP_STRICT_EQ, isU, enRaw, uR, 0, sp);
+            size_t brU = emit(OP_COND_BR, 0, isU, 0, 0, sp);
+            emit(OP_MOV, en, enRaw, 0, 0, sp);
+            size_t brD = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brU, curPc());
+            emit(OP_STR_LEN, en, s, 0, 0, sp);
+            patchJump(brD, curPc());
+          } else {
+            emit(OP_MOV, en, enRaw, 0, 0, sp);
+          }
+          emit(OP_STR_SLICE, dst, s, st, static_cast<int32_t>(en), sp);
+          nextReg = mark;
+        } else if (e->op == "substring") {
+          uint16_t stRaw = (e->args.size() > 0 && e->args[0] && e->args[0]->kind != "undef")
+                               ? compileExpr(e->args[0].get())
+                               : 0xFFFF;
+          uint16_t enRaw = (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef")
+                               ? compileExpr(e->args[1].get())
+                               : 0xFFFF;
+          uint16_t mark = nextReg;
+          uint16_t len = allocReg(), zero = allocReg(), st = allocReg(), en = allocReg();
+          emit(OP_STR_LEN, len, s, 0, 0, sp);
+          emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+          if (stRaw == 0xFFFF) emit(OP_MOV, st, zero, 0, 0, sp);
+          else emitClampStrPos(st, stRaw, e->args[0]->type, len, zero, sp);
+          if (enRaw == 0xFFFF) emit(OP_MOV, en, len, 0, 0, sp);
+          else emitClampStrPos(en, enRaw, e->args[1]->type, len, len, sp);
+          uint16_t cmp = allocReg(), notCmp = allocReg(), tmp = allocReg();
+          emit(OP_GT_I32, cmp, st, en, 0, sp);
+          emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+          size_t brOk = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+          emit(OP_MOV, tmp, st, 0, 0, sp);
+          emit(OP_MOV, st, en, 0, 0, sp);
+          emit(OP_MOV, en, tmp, 0, 0, sp);
+          patchJump(brOk, curPc());
+          emit(OP_STR_SLICE, dst, s, st, static_cast<int32_t>(en), sp);
+          nextReg = mark;
+        } else if (e->op == "repeat") {
+          uint16_t cnt = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+          uint16_t mark = nextReg;
+          uint16_t zero = allocReg(), one = allocReg(), iReg = allocReg();
+          uint16_t cmp = allocReg(), notCmp = allocReg();
+          emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+          emit(OP_LT_I32, cmp, cnt, zero, 0, sp);
+          emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+          size_t brNonNeg = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+          // Trap r01-t-bounds on negative repeat count!
+          uint16_t trapTmp = allocReg();
+          emit(OP_STR_CHAR_CODE_AT, trapTmp, s, cnt, 0, sp);
+          patchJump(brNonNeg, curPc());
+          emit(OP_CONST_STR, dst, 0, 0, static_cast<int32_t>(mc.internStrUtf8("")), sp);
+          emit(OP_CONST_I32, iReg, 0, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cmp, iReg, cnt, 0, sp);
+          emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+          size_t brExit = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+          emit(OP_STR_CONCAT, dst, dst, s, 0, sp);
+          emit(OP_ADD_I32, iReg, iReg, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          patchJump(brExit, curPc());
+          nextReg = mark;
+        } else if (e->op == "startsWith") {
+          uint16_t q = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+          uint16_t posRaw = (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef")
+                                ? compileExpr(e->args[1].get())
+                                : 0xFFFF;
+          uint16_t mark = nextReg;
+          uint16_t sLen = allocReg(), qLen = allocReg(), zero = allocReg(), one = allocReg();
+          uint16_t st = allocReg(), rem = allocReg(), kReg = allocReg(), idx = allocReg();
+          uint16_t cmp = allocReg(), notCmp = allocReg(), c1 = allocReg(), c2 = allocReg();
+          emit(OP_STR_LEN, sLen, s, 0, 0, sp);
+          emit(OP_STR_LEN, qLen, q, 0, 0, sp);
+          emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          if (posRaw == 0xFFFF) emit(OP_MOV, st, zero, 0, 0, sp);
+          else emitClampStrPos(st, posRaw, e->args[1]->type, sLen, zero, sp);
+          emit(OP_CONST_BOOL, dst, 0, 0, 0, sp);
+          emit(OP_SUB_I32, rem, sLen, st, 0, sp);
+          emit(OP_GT_I32, cmp, qLen, rem, 0, sp);
+          size_t brTooLong = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+          emit(OP_CONST_I32, kReg, 0, 0, 0, sp);
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cmp, kReg, qLen, 0, sp);
+          emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+          size_t brMatched = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+          emit(OP_ADD_I32, idx, st, kReg, 0, sp);
+          emit(OP_STR_CHAR_CODE_AT, c1, s, idx, 0, sp);
+          emit(OP_STR_CHAR_CODE_AT, c2, q, kReg, 0, sp);
+          emit(OP_STRICT_EQ, cmp, c1, c2, 1, sp);
+          size_t brMismatch = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+          emit(OP_ADD_I32, kReg, kReg, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          patchJump(brMatched, curPc());
+          emit(OP_CONST_BOOL, dst, 0, 0, 1, sp);
+          uint32_t donePc = curPc();
+          patchJump(brTooLong, donePc);
+          patchJump(brMismatch, donePc);
+          nextReg = mark;
+        } else if (e->op == "endsWith") {
+          uint16_t q = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+          uint16_t endRaw = (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef")
+                                ? compileExpr(e->args[1].get())
+                                : 0xFFFF;
+          uint16_t mark = nextReg;
+          uint16_t sLen = allocReg(), qLen = allocReg(), one = allocReg();
+          uint16_t en = allocReg(), st = allocReg(), kReg = allocReg(), idx = allocReg();
+          uint16_t cmp = allocReg(), notCmp = allocReg(), c1 = allocReg(), c2 = allocReg();
+          emit(OP_STR_LEN, sLen, s, 0, 0, sp);
+          emit(OP_STR_LEN, qLen, q, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          if (endRaw == 0xFFFF) emit(OP_MOV, en, sLen, 0, 0, sp);
+          else emitClampStrPos(en, endRaw, e->args[1]->type, sLen, sLen, sp);
+          emit(OP_CONST_BOOL, dst, 0, 0, 0, sp);
+          emit(OP_GT_I32, cmp, qLen, en, 0, sp);
+          size_t brTooLong = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+          emit(OP_SUB_I32, st, en, qLen, 0, sp);
+          emit(OP_CONST_I32, kReg, 0, 0, 0, sp);
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cmp, kReg, qLen, 0, sp);
+          emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+          size_t brMatched = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+          emit(OP_ADD_I32, idx, st, kReg, 0, sp);
+          emit(OP_STR_CHAR_CODE_AT, c1, s, idx, 0, sp);
+          emit(OP_STR_CHAR_CODE_AT, c2, q, kReg, 0, sp);
+          emit(OP_STRICT_EQ, cmp, c1, c2, 1, sp);
+          size_t brMismatch = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+          emit(OP_ADD_I32, kReg, kReg, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          patchJump(brMatched, curPc());
+          emit(OP_CONST_BOOL, dst, 0, 0, 1, sp);
+          uint32_t donePc = curPc();
+          patchJump(brTooLong, donePc);
+          patchJump(brMismatch, donePc);
+          nextReg = mark;
+        } else if (e->op == "includes" || e->op == "indexOf" || e->op == "lastIndexOf") {
+          uint16_t q = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+          uint16_t posRaw = (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef")
+                                ? compileExpr(e->args[1].get())
+                                : 0xFFFF;
+          uint16_t mark = nextReg;
+          uint16_t sLen = allocReg(), defPos = allocReg(), startPos = allocReg();
+          emit(OP_STR_LEN, sLen, s, 0, 0, sp);
+          bool isLast = (e->op == "lastIndexOf");
+          if (isLast) emit(OP_MOV, defPos, sLen, 0, 0, sp);
+          else emit(OP_CONST_I32, defPos, 0, 0, 0, sp);
+          if (posRaw == 0xFFFF) emit(OP_MOV, startPos, defPos, 0, 0, sp);
+          else emitClampStrPos(startPos, posRaw, e->args[1]->type, sLen, defPos, sp);
+          emitStrIndexOfImpl(dst, s, q, startPos, e->op == "includes", isLast, sp);
+          nextReg = mark;
+        } else if (e->op == "trim") {
+          uint16_t mark = nextReg;
+          uint16_t len = allocReg(), st = allocReg(), en = allocReg(), one = allocReg();
+          uint16_t cmp = allocReg(), notCmp = allocReg(), ch = allocReg(), idx = allocReg();
+          uint16_t cSp = allocReg(), cLo = allocReg(), cHi = allocReg(), tmp1 = allocReg(), tmp2 = allocReg();
+          emit(OP_STR_LEN, len, s, 0, 0, sp);
+          emit(OP_CONST_I32, st, 0, 0, 0, sp);
+          emit(OP_MOV, en, len, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          emit(OP_CONST_I32, cSp, 0, 0, 0x20, sp);
+          emit(OP_CONST_I32, cLo, 0, 0, 0x09, sp);
+          emit(OP_CONST_I32, cHi, 0, 0, 0x0D, sp);
+          // Trim leading ASCII whitespace (0x20, 0x09..0x0D)
+          uint32_t leadHdr = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cmp, st, len, 0, sp);
+          emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+          size_t brLeadEnd = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+          emit(OP_STR_CHAR_CODE_AT, ch, s, st, 0, sp);
+          emit(OP_STRICT_EQ, cmp, ch, cSp, 0, sp);
+          size_t brLeadWs1 = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+          emit(OP_GE_I32, tmp1, ch, cLo, 0, sp);
+          emit(OP_BOOL_NOT, notCmp, tmp1, 0, 0, sp);
+          size_t brLeadBreak1 = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+          emit(OP_LE_I32, tmp2, ch, cHi, 0, sp);
+          emit(OP_BOOL_NOT, notCmp, tmp2, 0, 0, sp);
+          size_t brLeadBreak2 = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+          patchJump(brLeadWs1, curPc());
+          emit(OP_ADD_I32, st, st, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(leadHdr), sp);
+          uint32_t leadDone = curPc();
+          patchJump(brLeadEnd, leadDone);
+          patchJump(brLeadBreak1, leadDone);
+          patchJump(brLeadBreak2, leadDone);
+          // Trim trailing ASCII whitespace
+          uint32_t trailHdr = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_GT_I32, cmp, en, st, 0, sp);
+          emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+          size_t brTrailEnd = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+          emit(OP_SUB_I32, idx, en, one, 0, sp);
+          emit(OP_STR_CHAR_CODE_AT, ch, s, idx, 0, sp);
+          emit(OP_STRICT_EQ, cmp, ch, cSp, 0, sp);
+          size_t brTrailWs1 = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+          emit(OP_GE_I32, tmp1, ch, cLo, 0, sp);
+          emit(OP_BOOL_NOT, notCmp, tmp1, 0, 0, sp);
+          size_t brTrailBreak1 = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+          emit(OP_LE_I32, tmp2, ch, cHi, 0, sp);
+          emit(OP_BOOL_NOT, notCmp, tmp2, 0, 0, sp);
+          size_t brTrailBreak2 = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+          patchJump(brTrailWs1, curPc());
+          emit(OP_MOV, en, idx, 0, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(trailHdr), sp);
+          uint32_t trailDone = curPc();
+          patchJump(brTrailEnd, trailDone);
+          patchJump(brTrailBreak1, trailDone);
+          patchJump(brTrailBreak2, trailDone);
+          emit(OP_STR_SLICE, dst, s, st, static_cast<int32_t>(en), sp);
+          nextReg = mark;
+        } else {
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        }
+        if (e->optional) finishOptNullCheck(dst, optBrs, sp);
         return dst;
       }
       if (e->kind == "arr_op") {
         uint16_t arr = compileExpr(e->receiver.get());
         std::pair<size_t, size_t> optBrs{0, 0};
         if (e->optional) optBrs = emitOptNullCheck(arr, sp);
+        std::string arrElemTy = e->receiver ? unwrapArrayElemType(e->receiver->type) : "";
         if (e->op == "length") {
           emit(OP_ARRAY_LEN, dst, arr, 0, 0, sp);
         } else if (e->op == "push") {
-          for (const auto &a : e->args) {
-            uint16_t val = compileExpr(a.get());
-            if (mc.isV3) {
-              emit(OP_ARRAY_PUSH, dst, arr, val, 0, sp);
-            } else {
-              uint16_t oldLen = allocReg(), one = allocReg(), newLen = allocReg();
-              emit(OP_ARRAY_LEN, oldLen, arr, 0, 0, sp);
-              emit(OP_CONST_I32, one, 0, 0, 1, sp);
-              emit(OP_ADD_I32, newLen, oldLen, one, 0, sp);
-              emit(OP_ARRAY_RESIZE, val, arr, newLen, 0, sp);
-              emit(OP_MOV, dst, newLen, 0, 0, sp);
+          if (e->args.empty()) {
+            emit(OP_ARRAY_LEN, dst, arr, 0, 0, sp);
+          } else {
+            for (const auto &a : e->args) {
+              if (a && a->kind == "spread") {
+                uint16_t src = compileExpr(a->left.get());
+                emitArrayCopyInto(arr, src, sp);
+                emit(OP_ARRAY_LEN, dst, arr, 0, 0, sp);
+              } else {
+                uint16_t val = compileExpr(a.get());
+                emitArrayPushVal(dst, arr, val, sp);
+              }
             }
           }
         } else if (e->op == "pop") {
           if (mc.isV3) {
             emit(OP_ARRAY_POP, dst, arr, 0, 0, sp);
           } else {
-            uint16_t len = allocReg(), one = allocReg(), last = allocReg();
+            uint16_t mark = nextReg;
+            uint16_t len = allocReg(), zero = allocReg(), one = allocReg(), last = allocReg(), isEmpty = allocReg();
             emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
+            emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+            emit(OP_LE_I32, isEmpty, len, zero, 0, sp);
+            size_t brEmpty = emit(OP_COND_BR, 0, isEmpty, 0, 0, sp);
             emit(OP_CONST_I32, one, 0, 0, 1, sp);
             emit(OP_SUB_I32, last, len, one, 0, sp);
             emit(OP_ARRAY_GET, dst, arr, last, 0, sp);
             emit(OP_ARRAY_RESIZE, 0xFFFF, arr, last, 0, sp);
+            size_t brDone = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brEmpty, curPc());
+            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+            patchJump(brDone, curPc());
+            nextReg = mark;
           }
+        } else if (e->op == "includes" || e->op == "indexOf") {
+          bool isInc = (e->op == "includes");
+          uint16_t val = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+          uint16_t fromRaw = (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef")
+                                 ? compileExpr(e->args[1].get())
+                                 : 0xFFFF;
+          uint16_t mark = nextReg;
+          uint16_t len = allocReg(), zero = allocReg(), one = allocReg(), idx = allocReg();
+          uint16_t cond = allocReg(), notCond = allocReg(), elem = allocReg(), eq = allocReg();
+          emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
+          emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          if (fromRaw == 0xFFFF) emit(OP_MOV, idx, zero, 0, 0, sp);
+          else emitClampArrIndex(idx, fromRaw, e->args[1]->type, len, zero, sp);
+          if (isInc) emit(OP_CONST_BOOL, dst, 0, 0, 0, sp);
+          else emit(OP_CONST_I32, dst, 0, 0, -1, sp);
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cond, idx, len, 0, sp);
+          emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+          size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+          emit(OP_ARRAY_GET, elem, arr, idx, 0, sp);
+          llvm::StringRef valTy = (!e->args.empty() && e->args[0]) ? llvm::StringRef(e->args[0]->type) : llvm::StringRef("");
+          emitStrictEqNumericSafe(eq, elem, val, arrElemTy, valTy, false, isInc, sp);
+          size_t brFound = emit(OP_COND_BR, 0, eq, 0, 0, sp);
+          emit(OP_ADD_I32, idx, idx, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          patchJump(brFound, curPc());
+          if (isInc) emit(OP_CONST_BOOL, dst, 0, 0, 1, sp);
+          else emit(OP_MOV, dst, idx, 0, 0, sp);
+          patchJump(brExit, curPc());
+          nextReg = mark;
+        } else if (e->op == "slice") {
+          uint16_t stRaw = (e->args.size() > 0 && e->args[0] && e->args[0]->kind != "undef")
+                               ? compileExpr(e->args[0].get())
+                               : 0xFFFF;
+          uint16_t enRaw = (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef")
+                               ? compileExpr(e->args[1].get())
+                               : 0xFFFF;
+          uint16_t mark = nextReg;
+          uint16_t len = allocReg(), zero = allocReg(), one = allocReg();
+          uint16_t st = allocReg(), en = allocReg(), cond = allocReg(), notCond = allocReg(), elem = allocReg();
+          emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
+          emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          if (stRaw == 0xFFFF) emit(OP_MOV, st, zero, 0, 0, sp);
+          else emitClampArrIndex(st, stRaw, e->args[0]->type, len, zero, sp);
+          if (enRaw == 0xFFFF) emit(OP_MOV, en, len, 0, 0, sp);
+          else emitClampArrIndex(en, enRaw, e->args[1]->type, len, len, sp);
+          emit(OP_ARRAY_NEW, dst, 0, 0, 0, sp);
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cond, st, en, 0, sp);
+          emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+          size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+          emit(OP_ARRAY_GET, elem, arr, st, 0, sp);
+          emitArrayPushVal(0xFFFF, dst, elem, sp);
+          emit(OP_ADD_I32, st, st, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          patchJump(brExit, curPc());
+          nextReg = mark;
+        } else if (e->op == "concat") {
+          emit(OP_ARRAY_NEW, dst, 0, 0, 0, sp);
+          emitArrayCopyInto(dst, arr, sp);
+          auto emitAppendConcatItem = [&](uint16_t itemReg, llvm::StringRef itemTy) {
+            if (isStaticPureArrayType(itemTy)) {
+              emitArrayCopyInto(dst, itemReg, sp);
+            } else if (mayContainArrayType(itemTy)) {
+              uint16_t mark = nextReg;
+              uint16_t isArr = allocReg(), notArr = allocReg();
+              emitIsRuntimeArray(isArr, itemReg, sp);
+              emit(OP_BOOL_NOT, notArr, isArr, 0, 0, sp);
+              size_t brPush = emit(OP_COND_BR, 0, notArr, 0, 0, sp);
+              emitArrayCopyInto(dst, itemReg, sp);
+              size_t brDone = emit(OP_BR, 0, 0, 0, 0, sp);
+              patchJump(brPush, curPc());
+              emitArrayPushVal(0xFFFF, dst, itemReg, sp);
+              patchJump(brDone, curPc());
+              nextReg = mark;
+            } else {
+              emitArrayPushVal(0xFFFF, dst, itemReg, sp);
+            }
+          };
+          for (const auto &a : e->args) {
+            if (a && a->kind == "spread") {
+              uint16_t src = compileExpr(a->left.get());
+              std::string spreadElemTy = a->left ? unwrapArrayElemType(a->left->type) : "";
+              if (!mayContainArrayType(spreadElemTy)) {
+                emitArrayCopyInto(dst, src, sp);
+              } else {
+                uint16_t mark = nextReg;
+                uint16_t len = allocReg(), idx = allocReg(), one = allocReg();
+                uint16_t cond = allocReg(), notCond = allocReg(), elem = allocReg();
+                emit(OP_ARRAY_LEN, len, src, 0, 0, sp);
+                emit(OP_CONST_I32, idx, 0, 0, 0, sp);
+                emit(OP_CONST_I32, one, 0, 0, 1, sp);
+                uint32_t hdrPc = curPc();
+                emit(OP_FUEL, 0, 2, 0, 0, sp);
+                emit(OP_LT_I32, cond, idx, len, 0, sp);
+                emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+                size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+                emit(OP_ARRAY_GET, elem, src, idx, 0, sp);
+                emitAppendConcatItem(elem, spreadElemTy);
+                emit(OP_ADD_I32, idx, idx, one, 0, sp);
+                emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+                patchJump(brExit, curPc());
+                nextReg = mark;
+              }
+            } else {
+              uint16_t item = compileExpr(a.get());
+              emitAppendConcatItem(item, a ? llvm::StringRef(a->type) : llvm::StringRef(""));
+            }
+          }
+        } else if (e->op == "reverse") {
+          uint16_t mark = nextReg;
+          uint16_t len = allocReg(), one = allocReg(), half = allocReg();
+          uint16_t iReg = allocReg(), jReg = allocReg(), cond = allocReg(), notCond = allocReg();
+          uint16_t aVal = allocReg(), bVal = allocReg();
+          emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          emit(OP_SHR_I32, half, len, one, 0, sp);
+          emit(OP_CONST_I32, iReg, 0, 0, 0, sp);
+          emit(OP_SUB_I32, jReg, len, one, 0, sp);
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cond, iReg, half, 0, sp);
+          emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+          size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+          emit(OP_ARRAY_GET, aVal, arr, iReg, 0, sp);
+          emit(OP_ARRAY_GET, bVal, arr, jReg, 0, sp);
+          emit(OP_ARRAY_SET, bVal, arr, iReg, 0, sp);
+          emit(OP_ARRAY_SET, aVal, arr, jReg, 0, sp);
+          emit(OP_ADD_I32, iReg, iReg, one, 0, sp);
+          emit(OP_SUB_I32, jReg, jReg, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          patchJump(brExit, curPc());
+          emit(OP_MOV, dst, arr, 0, 0, sp);
+          nextReg = mark;
+        } else if (e->op == "shift") {
+          uint16_t mark = nextReg;
+          uint16_t len = allocReg(), zero = allocReg(), one = allocReg(), last = allocReg();
+          uint16_t iReg = allocReg(), nxt = allocReg(), cond = allocReg(), notCond = allocReg(), val = allocReg();
+          emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
+          emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+          emit(OP_LE_I32, cond, len, zero, 0, sp);
+          size_t brEmpty = emit(OP_COND_BR, 0, cond, 0, 0, sp);
+          emit(OP_ARRAY_GET, dst, arr, zero, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          emit(OP_SUB_I32, last, len, one, 0, sp);
+          emit(OP_CONST_I32, iReg, 0, 0, 0, sp);
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cond, iReg, last, 0, sp);
+          emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+          size_t brShiftDone = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+          emit(OP_ADD_I32, nxt, iReg, one, 0, sp);
+          emit(OP_ARRAY_GET, val, arr, nxt, 0, sp);
+          emit(OP_ARRAY_SET, val, arr, iReg, 0, sp);
+          emit(OP_MOV, iReg, nxt, 0, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          patchJump(brShiftDone, curPc());
+          emit(OP_ARRAY_RESIZE, 0xFFFF, arr, last, 0, sp);
+          size_t brDone = emit(OP_BR, 0, 0, 0, 0, sp);
+          patchJump(brEmpty, curPc());
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          patchJump(brDone, curPc());
+          nextReg = mark;
+        } else if (e->op == "unshift") {
+          if (e->args.empty()) {
+            emit(OP_ARRAY_LEN, dst, arr, 0, 0, sp);
+          } else {
+            uint16_t prefix = allocReg();
+            emit(OP_ARRAY_NEW, prefix, 0, 0, 0, sp);
+            for (const auto &a : e->args) {
+              if (a && a->kind == "spread") {
+                uint16_t src = compileExpr(a->left.get());
+                emitArrayCopyInto(prefix, src, sp);
+              } else {
+                uint16_t val = compileExpr(a.get());
+                emitArrayPushVal(0xFFFF, prefix, val, sp);
+              }
+            }
+            uint16_t mark = nextReg;
+            uint16_t kReg = allocReg(), oldLen = allocReg(), zero = allocReg(), one = allocReg();
+            uint16_t iReg = allocReg(), dIdx = allocReg(), cond = allocReg(), notCond = allocReg();
+            uint16_t val = allocReg(), uVal = allocReg();
+            emit(OP_ARRAY_LEN, kReg, prefix, 0, 0, sp);
+            emit(OP_ARRAY_LEN, oldLen, arr, 0, 0, sp);
+            emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+            emit(OP_CONST_I32, one, 0, 0, 1, sp);
+            emit(OP_LE_I32, cond, kReg, zero, 0, sp);
+            size_t brNoItems = emit(OP_COND_BR, 0, cond, 0, 0, sp);
+            // 1. Grow arr by k elements via push(undef)
+            emit(OP_CONST_UNDEF, uVal, 0, 0, 0, sp);
+            emit(OP_CONST_I32, iReg, 0, 0, 0, sp);
+            uint32_t growHdr = curPc();
+            emit(OP_FUEL, 0, 2, 0, 0, sp);
+            emit(OP_LT_I32, cond, iReg, kReg, 0, sp);
+            emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+            size_t brGrowDone = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+            emitArrayPushVal(0xFFFF, arr, uVal, sp);
+            emit(OP_ADD_I32, iReg, iReg, one, 0, sp);
+            emit(OP_BR, 0, 0, 0, static_cast<int32_t>(growHdr), sp);
+            patchJump(brGrowDone, curPc());
+            // 2. Shift old elements right by k (from back to front)
+            emit(OP_SUB_I32, iReg, oldLen, one, 0, sp);
+            uint32_t shiftHdr = curPc();
+            emit(OP_FUEL, 0, 2, 0, 0, sp);
+            emit(OP_GE_I32, cond, iReg, zero, 0, sp);
+            emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+            size_t brShiftDone = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+            emit(OP_ARRAY_GET, val, arr, iReg, 0, sp);
+            emit(OP_ADD_I32, dIdx, iReg, kReg, 0, sp);
+            emit(OP_ARRAY_SET, val, arr, dIdx, 0, sp);
+            emit(OP_SUB_I32, iReg, iReg, one, 0, sp);
+            emit(OP_BR, 0, 0, 0, static_cast<int32_t>(shiftHdr), sp);
+            patchJump(brShiftDone, curPc());
+            // 3. Copy prefix[0..k-1] into arr[0..k-1]
+            emit(OP_CONST_I32, iReg, 0, 0, 0, sp);
+            uint32_t copyHdr = curPc();
+            emit(OP_FUEL, 0, 2, 0, 0, sp);
+            emit(OP_LT_I32, cond, iReg, kReg, 0, sp);
+            emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+            size_t brCopyDone = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+            emit(OP_ARRAY_GET, val, prefix, iReg, 0, sp);
+            emit(OP_ARRAY_SET, val, arr, iReg, 0, sp);
+            emit(OP_ADD_I32, iReg, iReg, one, 0, sp);
+            emit(OP_BR, 0, 0, 0, static_cast<int32_t>(copyHdr), sp);
+            patchJump(brCopyDone, curPc());
+            patchJump(brNoItems, curPc());
+            emit(OP_ARRAY_LEN, dst, arr, 0, 0, sp);
+            nextReg = mark;
+          }
+        } else if (e->op == "map" || e->op == "filter" || e->op == "find" ||
+                   e->op == "every" || e->op == "some" || e->op == "forEach") {
+          const HirExpr *cbExpr = !e->args.empty() ? e->args[0].get() : nullptr;
+          uint16_t cbReg = compileExpr(cbExpr);
+          uint16_t cbArity = resolveCallbackArity(cbExpr, mc.prog, 1, 3);
+          uint16_t mark = nextReg;
+          uint16_t len = allocReg(), idx = allocReg(), one = allocReg();
+          uint16_t cond = allocReg(), notCond = allocReg(), elem = allocReg(), cbRes = allocReg();
+          emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
+          emit(OP_CONST_I32, idx, 0, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          if (e->op == "map" || e->op == "filter") emit(OP_ARRAY_NEW, dst, 0, 0, 0, sp);
+          else if (e->op == "every") emit(OP_CONST_BOOL, dst, 0, 0, 1, sp);
+          else if (e->op == "some") emit(OP_CONST_BOOL, dst, 0, 0, 0, sp);
+          else emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cond, idx, len, 0, sp);
+          emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+          size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+          emit(OP_ARRAY_GET, elem, arr, idx, 0, sp);
+          emitInvokeCallbackReg(cbRes, cbReg, cbArity, {elem, idx, arr}, sp);
+
+          size_t brShortCircuit = SIZE_MAX;
+          if (e->op == "map") {
+            emitArrayPushVal(0xFFFF, dst, cbRes, sp);
+          } else if (e->op == "filter") {
+            uint16_t notKeep = allocReg();
+            emit(OP_BOOL_NOT, notKeep, cbRes, 0, 0, sp);
+            size_t brSkip = emit(OP_COND_BR, 0, notKeep, 0, 0, sp);
+            emitArrayPushVal(0xFFFF, dst, elem, sp);
+            patchJump(brSkip, curPc());
+          } else if (e->op == "find") {
+            uint16_t notHit = allocReg();
+            emit(OP_BOOL_NOT, notHit, cbRes, 0, 0, sp);
+            size_t brCont = emit(OP_COND_BR, 0, notHit, 0, 0, sp);
+            emit(OP_MOV, dst, elem, 0, 0, sp);
+            brShortCircuit = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brCont, curPc());
+          } else if (e->op == "every") {
+            uint16_t notOk = allocReg();
+            emit(OP_BOOL_NOT, notOk, cbRes, 0, 0, sp);
+            size_t brFail = emit(OP_COND_BR, 0, notOk, 0, 0, sp);
+            size_t brNext = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brFail, curPc());
+            emit(OP_CONST_BOOL, dst, 0, 0, 0, sp);
+            brShortCircuit = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brNext, curPc());
+          } else if (e->op == "some") {
+            size_t brHit = emit(OP_COND_BR, 0, cbRes, 0, 0, sp);
+            size_t brNext = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brHit, curPc());
+            emit(OP_CONST_BOOL, dst, 0, 0, 1, sp);
+            brShortCircuit = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brNext, curPc());
+          }
+          emit(OP_ADD_I32, idx, idx, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          uint32_t exitPc = curPc();
+          patchJump(brExit, exitPc);
+          if (brShortCircuit != SIZE_MAX) patchJump(brShortCircuit, exitPc);
+          nextReg = mark;
+        } else if (e->op == "reduce") {
+          const HirExpr *cbExpr = !e->args.empty() ? e->args[0].get() : nullptr;
+          uint16_t cbReg = compileExpr(cbExpr);
+          uint16_t cbArity = resolveCallbackArity(cbExpr, mc.prog, 2, 4);
+          bool hasInit = (e->args.size() >= 2 && e->args[1] != nullptr);
+          if (hasInit) {
+            compileExpr(e->args[1].get(), dst);
+          }
+          uint16_t mark = nextReg;
+          uint16_t len = allocReg(), idx = allocReg(), one = allocReg();
+          uint16_t cond = allocReg(), notCond = allocReg(), elem = allocReg();
+          emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          if (hasInit) {
+            emit(OP_CONST_I32, idx, 0, 0, 0, sp);
+          } else {
+            uint16_t zero = allocReg();
+            emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+            // Traps r01-t-bounds if array is empty!
+            emit(OP_ARRAY_GET, dst, arr, zero, 0, sp);
+            emit(OP_CONST_I32, idx, 0, 0, 1, sp);
+          }
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cond, idx, len, 0, sp);
+          emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+          size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+          emit(OP_ARRAY_GET, elem, arr, idx, 0, sp);
+          emitInvokeCallbackReg(dst, cbReg, cbArity, {dst, elem, idx, arr}, sp);
+          emit(OP_ADD_I32, idx, idx, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          patchJump(brExit, curPc());
+          nextReg = mark;
+        } else if (e->op == "join") {
+          uint16_t sepRaw = (e->args.size() > 0 && e->args[0] && e->args[0]->kind != "undef")
+                                ? compileExpr(e->args[0].get())
+                                : 0xFFFF;
+          uint16_t mark = nextReg;
+          uint16_t sep = allocReg(), len = allocReg(), idx = allocReg(), zero = allocReg(), one = allocReg();
+          uint16_t cond = allocReg(), notCond = allocReg(), elem = allocReg(), elemStr = allocReg();
+          if (sepRaw == 0xFFFF) {
+            emit(OP_CONST_STR, sep, 0, 0, static_cast<int32_t>(mc.internStrUtf8(",")), sp);
+          } else if (mayBeUndefinedType(e->args[0]->type)) {
+            uint16_t uR = allocReg(), isU = allocReg();
+            emit(OP_CONST_UNDEF, uR, 0, 0, 0, sp);
+            emit(OP_STRICT_EQ, isU, sepRaw, uR, 0, sp);
+            size_t brU = emit(OP_COND_BR, 0, isU, 0, 0, sp);
+            emit(OP_MOV, sep, sepRaw, 0, 0, sp);
+            size_t brD = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brU, curPc());
+            emit(OP_CONST_STR, sep, 0, 0, static_cast<int32_t>(mc.internStrUtf8(",")), sp);
+            patchJump(brD, curPc());
+          } else {
+            emit(OP_MOV, sep, sepRaw, 0, 0, sp);
+          }
+          emit(OP_CONST_STR, dst, 0, 0, static_cast<int32_t>(mc.internStrUtf8("")), sp);
+          emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
+          emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          emit(OP_CONST_I32, idx, 0, 0, 0, sp);
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cond, idx, len, 0, sp);
+          emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+          size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+          // if (idx > 0) dst = dst + sep;
+          emit(OP_GT_I32, cond, idx, zero, 0, sp);
+          emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+          size_t brNoSep = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+          emit(OP_STR_CONCAT, dst, dst, sep, 0, sp);
+          patchJump(brNoSep, curPc());
+          emit(OP_ARRAY_GET, elem, arr, idx, 0, sp);
+          // Skip null/undefined elements (JS Array.prototype.join renders null/undefined as "")
+          std::pair<size_t, size_t> elemNullBrs{0, 0};
+          bool checkElemNull = mayBeNullishType(arrElemTy);
+          if (checkElemNull) elemNullBrs = emitOptNullCheck(elem, sp);
+          if (arrElemTy == "string") {
+            emit(OP_STR_CONCAT, dst, dst, elem, 0, sp);
+          } else if (mc.isV3) {
+            emit(OP_STR_TO_STRING, elemStr, elem, 0, 0, sp);
+            emit(OP_STR_CONCAT, dst, dst, elemStr, 0, sp);
+          } else {
+            emit(OP_STR_CONCAT, dst, dst, elem, 0, sp);
+          }
+          if (checkElemNull) {
+            uint32_t afterElemPc = curPc();
+            patchJump(elemNullBrs.first, afterElemPc);
+            patchJump(elemNullBrs.second, afterElemPc);
+          }
+          emit(OP_ADD_I32, idx, idx, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          patchJump(brExit, curPc());
+          nextReg = mark;
         } else {
           emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
         }
@@ -1826,6 +3144,9 @@ struct ModuleCompiler {
         }
         return dst;
       }
+      if (e->kind == "spread") {
+        return compileExpr(e->left.get(), dst);
+      }
       if (e->kind == "gpu_builtin") {
         emit(OP_CONST_U32, dst, 0, 0, 0, sp);
         return dst;
@@ -1911,6 +3232,8 @@ struct ModuleCompiler {
       }
       if (s.kind == "var") {
         if (s.captured && s.envSlot >= 0) {
+          uint16_t stmtMark = nextReg;
+          size_t spanCnt = spanScopes.back().size();
           uint16_t val = allocReg();
           if (s.expr) {
             uint16_t raw = compileExpr(s.expr.get());
@@ -1919,20 +3242,27 @@ struct ModuleCompiler {
             emit(OP_CONST_UNDEF, val, 0, 0, 0, sp);
           }
           emitEnvWrite(val, 0, s.envSlot, sp);
+          if (spanScopes.back().size() == spanCnt) nextReg = stmtMark;
         } else {
           uint16_t r = allocReg();
+          uint16_t stmtMark = nextReg;
+          size_t spanCnt = spanScopes.back().size();
           if (s.expr) {
             uint16_t raw = compileExpr(s.expr.get());
             emitValueCloneIfNeeded(r, raw, s.type, s.expr.get(), sp);
           } else {
             emit(OP_CONST_UNDEF, r, 0, 0, 0, sp);
           }
+          if (spanScopes.back().size() == spanCnt) nextReg = stmtMark;
           defineLocal(s.name, r, s.type);
         }
         return;
       }
       if (s.kind == "expr") {
+        uint16_t stmtMark = nextReg;
+        size_t spanCnt = spanScopes.back().size();
         compileExpr(s.expr.get());
+        if (spanScopes.back().size() == spanCnt) nextReg = stmtMark;
         return;
       }
       if (s.kind == "return") {
@@ -1955,9 +3285,11 @@ struct ModuleCompiler {
         return;
       }
       if (s.kind == "block" && s.label.empty()) {
+        uint16_t scopeMark = nextReg;
         pushScope();
         compileStmts(s.body);
         popScope(sp);
+        if (tryOwnedSpansStack.empty()) nextReg = scopeMark;
         return;
       }
       if (s.kind == "labeled" && wrapsLoopChain(s)) {
@@ -1980,21 +3312,28 @@ struct ModuleCompiler {
         return;
       }
       if (s.kind == "if") {
+        uint16_t condMark = nextReg;
+        size_t spanCnt = spanScopes.back().size();
         uint16_t c = compileExpr(s.cond.get());
         uint16_t notC = allocReg();
         emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
         size_t brElse = emit(OP_COND_BR, 0, notC, 0, 0, sp);
+        if (spanScopes.back().size() == spanCnt) nextReg = condMark;
+        uint16_t thenMark = nextReg;
         pushScope();
         compileStmts(s.thenStmts);
         popScope(sp);
+        if (tryOwnedSpansStack.empty()) nextReg = thenMark;
         if (s.elseStmts.empty()) {
           patchJump(brElse, curPc());
         } else {
           size_t brEnd = emit(OP_BR, 0, 0, 0, 0, sp);
           patchJump(brElse, curPc());
+          uint16_t elseMark = nextReg;
           pushScope();
           compileStmts(s.elseStmts);
           popScope(sp);
+          if (tryOwnedSpansStack.empty()) nextReg = elseMark;
           patchJump(brEnd, curPc());
         }
         return;
@@ -2341,7 +3680,7 @@ struct ModuleCompiler {
         emit(OP_RET, 0, retReg, 0, 0, fn.span);
       }
 
-      out.regCount = std::max<uint16_t>(nextReg, 1);
+      out.regCount = std::max<uint16_t>(maxReg, 1);
       // Mark all registers up to 64 as potentially ref-traceable via runtime value tags.
       out.refRegMask = (out.regCount >= 64) ? ~0ULL : ((1ULL << out.regCount) - 1ULL);
       return error.empty();
