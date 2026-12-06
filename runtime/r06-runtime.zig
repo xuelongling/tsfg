@@ -842,6 +842,7 @@ pub const TsfgHostApi = extern struct {
     pop_shadow_frame: *const fn (?*anyopaque, ?*CAotShadowFrame) callconv(.c) void,
     gc_safepoint: *const fn (?*anyopaque) callconv(.c) void,
     alloc_obj: *const fn (?*anyopaque, u64, u32, u32) callconv(.c) ?*anyopaque,
+    obj_type_id: *const fn (?*anyopaque) callconv(.c) u64,
     obj_get_scalar: *const fn (?*anyopaque, u32) callconv(.c) u64,
     obj_set_scalar: *const fn (?*anyopaque, u32, u64) callconv(.c) void,
     obj_get_ref: *const fn (?*anyopaque, u32) callconv(.c) ?*anyopaque,

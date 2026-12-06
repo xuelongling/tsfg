@@ -144,6 +144,7 @@ void tsfg_rt_pop_shadow_frame(TsfgEngineHandle eng, TsfgAotShadowFrame* frame);
 void tsfg_rt_gc_safepoint(TsfgEngineHandle eng);
 
 void* tsfg_rt_alloc_obj(TsfgEngineHandle eng, uint64_t type_id, uint32_t scalar_fields, uint32_t ref_fields);
+uint64_t tsfg_rt_obj_type_id(void* obj);
 uint64_t tsfg_rt_obj_get_scalar(void* obj, uint32_t idx);
 void tsfg_rt_obj_set_scalar(void* obj, uint32_t idx, uint64_t val);
 void* tsfg_rt_obj_get_ref(void* obj, uint32_t idx);
@@ -228,6 +229,7 @@ typedef struct TsfgHostApi {
     void     (*pop_shadow_frame)(TsfgEngineHandle eng, TsfgAotShadowFrame* frame);
     void     (*gc_safepoint)(TsfgEngineHandle eng);
     void*    (*alloc_obj)(TsfgEngineHandle eng, uint64_t type_id, uint32_t scalar_fields, uint32_t ref_fields);
+    uint64_t (*obj_type_id)(void* obj);
     uint64_t (*obj_get_scalar)(void* obj, uint32_t idx);
     void     (*obj_set_scalar)(void* obj, uint32_t idx, uint64_t val);
     void*    (*obj_get_ref)(void* obj, uint32_t idx);

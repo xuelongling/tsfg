@@ -570,6 +570,7 @@ typedef struct TsfgHostApi {
   void     (*pop_shadow_frame)(void *eng, TsfgAotShadowFrame *frame);
   void     (*gc_safepoint)(void *eng);
   void*    (*alloc_obj)(void *eng, uint64_t type_id, uint32_t scalar_fields, uint32_t ref_fields);
+  uint64_t (*obj_type_id)(void *obj);
   uint64_t (*obj_get_scalar)(void *obj, uint32_t idx);
   void     (*obj_set_scalar)(void *obj, uint32_t idx, uint64_t val);
   void*    (*obj_get_ref)(void *obj, uint32_t idx);
@@ -675,6 +676,7 @@ void tsfg_rt_gc_safepoint(void *eng) { if (g_host_api) g_host_api->gc_safepoint(
 void *tsfg_rt_alloc_obj(void *eng, uint64_t type_id, uint32_t scalar_fields, uint32_t ref_fields) {
   return g_host_api ? g_host_api->alloc_obj(eng, type_id, scalar_fields, ref_fields) : NULL;
 }
+uint64_t tsfg_rt_obj_type_id(void *obj) { return g_host_api ? g_host_api->obj_type_id(obj) : 0; }
 uint64_t tsfg_rt_obj_get_scalar(void *obj, uint32_t idx) { return g_host_api ? g_host_api->obj_get_scalar(obj, idx) : 0; }
 void tsfg_rt_obj_set_scalar(void *obj, uint32_t idx, uint64_t val) { if (g_host_api) g_host_api->obj_set_scalar(obj, idx, val); }
 void *tsfg_rt_obj_get_ref(void *obj, uint32_t idx) { return g_host_api ? g_host_api->obj_get_ref(obj, idx) : NULL; }

@@ -343,7 +343,9 @@ pub export fn tsfg_rt_reset_call(handle: ?*anyopaque, fuel: u64, max_depth: u32)
     const eng = unwrapEngine(handle) orelse return;
     eng.aot.fuel = fuel;
     eng.aot.max_depth = if (max_depth == 0) 64 else max_depth;
-    eng.aot.cur_depth = 0;
+    if (eng.aot.cur_depth == 0) {
+        eng.aot.cur_depth = 0;
+    }
     eng.aot.trap_code = TRAP_NONE;
     eng.aot.has_exc = false;
     eng.aot.exc_val = TsfgVal.undef();
@@ -430,6 +432,11 @@ pub export fn tsfg_rt_alloc_obj(handle: ?*anyopaque, type_id: u64, scalar_fields
         return null;
     };
     return obj;
+}
+
+pub export fn tsfg_rt_obj_type_id(obj_raw: ?*anyopaque) callconv(.c) u64 {
+    const obj = unwrapObj(obj_raw) orelse return 0;
+    return obj.type_id;
 }
 
 pub export fn tsfg_rt_obj_get_scalar(obj_raw: ?*anyopaque, idx: u32) callconv(.c) u64 {
@@ -1026,14 +1033,7 @@ pub export fn tsfg_rt_register_hot_native(handle: ?*anyopaque, fn_id: u32, fn_pt
 pub export fn tsfg_rt_register_dynamic_hot_fn(handle: ?*anyopaque, fn_ptr: ?TsfgHotNativeFn) callconv(.c) u32 {
     const eng = unwrapEngine(handle) orelse return 0xFFFF_FFFF;
     const fp = fn_ptr orelse return 0xFFFF_FFFF;
-    const id = eng.aot.next_dynamic_hot_id;
-    eng.aot.next_dynamic_hot_id +%= 1;
-    if (eng.aot.next_dynamic_hot_id < 0x1000_0000 or eng.aot.next_dynamic_hot_id >= 0x7FFF_0000) {
-        eng.aot.next_dynamic_hot_id = 0x1000_0000;
-    }
-    eng.aot.hot_native_cells.put(eng.allocator, id, fp) catch return 0xFFFF_FFFF;
-    eng.hot.registerDynamicHotNative(id, @ptrCast(fp)) catch {};
-    return id;
+    return eng.hot.registerOrReuseDynamicHotNative(@ptrCast(fp)) catch 0xFFFF_FFFF;
 }
 
 pub export fn tsfg_rt_call_hot(
@@ -1081,8 +1081,9 @@ pub export fn tsfg_rt_call_hot(
             eng.aot.setTrap(TRAP_INVALID_HANDLE);
             return TRAP_INVALID_HANDLE;
         };
+        eng.aot.fuel = res.fuel_remaining;
         if (eng.hot.attached_vm) |vm_inst| {
-            if (vm_inst.depth > 0) eng.aot.fuel = vm_inst.fuel;
+            if (vm_inst.depth > 0) vm_inst.fuel = eng.aot.fuel;
         }
         switch (res.status) {
             .ok => {
@@ -1164,6 +1165,7 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .pop_shadow_frame = &tsfg_rt_pop_shadow_frame,
     .gc_safepoint = &tsfg_rt_gc_safepoint,
     .alloc_obj = &tsfg_rt_alloc_obj,
+    .obj_type_id = &tsfg_rt_obj_type_id,
     .obj_get_scalar = &tsfg_rt_obj_get_scalar,
     .obj_set_scalar = &tsfg_rt_obj_set_scalar,
     .obj_get_ref = &tsfg_rt_obj_get_ref,

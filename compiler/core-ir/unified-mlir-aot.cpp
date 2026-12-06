@@ -647,18 +647,6 @@ struct MlirModuleBuilder {
     return fn;
   }
 
-  mlir::LLVM::LLVMFuncOp declareExternVarArg(llvm::StringRef name, mlir::Type retTy,
-                                             llvm::ArrayRef<mlir::Type> fixedParamTys) {
-    auto it = externDecls.find(name.str());
-    if (it != externDecls.end()) return it->second;
-    mlir::OpBuilder::InsertionGuard g(b);
-    b.setInsertionPointToStart(module->getBody());
-    auto fnTy = mlir::LLVM::LLVMFunctionType::get(retTy, fixedParamTys, /*isVarArg=*/true);
-    auto fn = mlir::LLVM::LLVMFuncOp::create(b, loc, name, fnTy, mlir::LLVM::Linkage::External);
-    externDecls[name.str()] = fn;
-    return fn;
-  }
-
   void declareRuntimeSymbols() {
     if (isTsfgRt) {
       declareExtern("tsfg_rt_reset_call", voidTy, {ptrTy, i64Ty, i32Ty});
@@ -670,6 +658,7 @@ struct MlirModuleBuilder {
       declareExtern("tsfg_rt_pop_shadow_frame", voidTy, {ptrTy, ptrTy});
       declareExtern("tsfg_rt_gc_safepoint", voidTy, {ptrTy});
       declareExtern("tsfg_rt_alloc_obj", ptrTy, {ptrTy, i64Ty, i32Ty, i32Ty});
+      declareExtern("tsfg_rt_obj_type_id", i64Ty, {ptrTy});
       declareExtern("tsfg_rt_obj_get_scalar", i64Ty, {ptrTy, i32Ty});
       declareExtern("tsfg_rt_obj_set_scalar", voidTy, {ptrTy, i32Ty, i64Ty});
       declareExtern("tsfg_rt_obj_get_ref", ptrTy, {ptrTy, i32Ty});
@@ -785,6 +774,7 @@ struct MlirModuleBuilder {
       declareExtern("tsfg_eng_str_concat", i64Ty, {ptrTy, i64Ty, i64Ty});
       declareExtern("tsfg_eng_str_slice", i64Ty, {ptrTy, i64Ty, i32Ty, i32Ty});
       declareExtern("tsfg_eng_str_char_code_at", i32Ty, {ptrTy, i64Ty, i32Ty});
+      declareExtern("tsfg_eng_val_to_string", i64Ty, {ptrTy, i16Ty, i64Ty});
     }
   }
 
@@ -1092,323 +1082,17 @@ struct MlirModuleBuilder {
     fn.setPrivate();
     fn.setNoInline(true);
 
+    auto *entry = fn.addEntryBlock();
+    b.setInsertionPointToStart(entry);
     if (isTsfgRt) {
-      auto *entry = fn.addEntryBlock();
-      b.setInsertionPointToStart(entry);
       auto p = callRet("tsfg_rt_val_to_string_parts", ptrTy,
                        {entry->getArgument(0), entry->getArgument(1), entry->getArgument(2)});
       mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{ptrToPay(p)});
-      return;
-    }
-
-    auto addBlk = [&]() -> mlir::Block * {
-      auto *blk = new mlir::Block();
-      fn.getBody().push_back(blk);
-      return blk;
-    };
-    auto *entry = fn.addEntryBlock();
-    auto *retSelf = addBlk();
-    auto *chkUndef = addBlk();
-    auto *retUndef = addBlk();
-    auto *chkNull = addBlk();
-    auto *retNull = addBlk();
-    auto *chkBool = addBlk();
-    auto *retBool = addBlk();
-    auto *retTrue = addBlk();
-    auto *retFalse = addBlk();
-    auto *chkI32 = addBlk();
-    auto *i32Blk = addBlk();
-    auto *chkU32 = addBlk();
-    auto *u32Blk = addBlk();
-    auto *chkI64 = addBlk();
-    auto *chkU64 = addBlk();
-    auto *chkF32 = addBlk();
-    auto *f32Blk = addBlk();
-    auto *chkF64 = addBlk();
-    auto *f64Blk = addBlk();
-    auto *chkClosure = addBlk();
-    auto *retClosure = addBlk();
-    auto *chkArr = addBlk();
-    auto *retArr = addBlk();
-    auto *chkMap = addBlk();
-    auto *retMap = addBlk();
-    auto *chkSet = addBlk();
-    auto *retSet = addBlk();
-    auto *retObj = addBlk();
-
-    auto *fmtSigned = addBlk();
-    fmtSigned->addArgument(i64Ty, loc);
-    auto *fmtU64Sign = addBlk();
-    fmtU64Sign->addArgument(i64Ty, loc);
-    fmtU64Sign->addArgument(i1Ty, loc);
-    auto *u64Loop = addBlk();
-    auto *u64NegChk = addBlk();
-    auto *u64AddSign = addBlk();
-    auto *u64Alloc = addBlk();
-
-    auto *fmtF64 = addBlk();
-    fmtF64->addArgument(f64Ty, loc);
-    auto *retNan = addBlk();
-    auto *chkInf = addBlk();
-    auto *retPosInf = addBlk();
-    auto *retNegInf = addBlk();
-    auto *chkZero = addBlk();
-    auto *retZero = addBlk();
-    auto *fmtFiniteF64 = addBlk();
-    auto *f64CopyHdr = addBlk();
-    auto *f64CopyBody = addBlk();
-    auto *f64CopyDone = addBlk();
-
-    b.setInsertionPointToStart(entry);
-    mlir::Value eng = entry->getArgument(0);
-    mlir::Value tag = entry->getArgument(1);
-    mlir::Value pay = entry->getArgument(2);
-
-    auto buf = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i16Ty, cI32(64), 2);
-    auto charBuf = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i8Ty, cI32(64), 1);
-    auto idxSlot = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i32Ty, cI32(1), 4);
-    auto curSlot = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i64Ty, cI32(1), 8);
-
-    auto allocFromBuf = [&](mlir::Value startIdx) -> mlir::Value {
-      auto len32 = mlir::arith::SubIOp::create(b, loc, cI32(64), startIdx);
-      auto startPtr = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i16Ty, buf,
-                                                llvm::ArrayRef<mlir::LLVM::GEPArg>{startIdx});
-      return callRet("tsfg_eng_str_from_u16", i64Ty, {eng, startPtr, len32});
-    };
-
-    auto emitRetLit = [&](mlir::Block *blk, llvm::StringRef text) {
-      b.setInsertionPointToStart(blk);
-      auto units = utf8ToUtf16(text);
-      auto [sym, len] = internUtf16Global(units);
-      mlir::Value dataPtr = (len > 0)
-                                ? mlir::LLVM::AddressOfOp::create(b, loc, ptrTy, sym).getResult()
-                                : cNullPtr();
-      mlir::Value res = callRet("tsfg_eng_str_from_u16", i64Ty, {eng, dataPtr, cI32(len)});
-      mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{res});
-    };
-
-    auto cF64 = [&](double dv) -> mlir::Value {
-      return mlir::arith::ConstantFloatOp::create(b, loc, llvm::cast<mlir::FloatType>(f64Ty), llvm::APFloat(dv)).getResult();
-    };
-
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_STRING)),
-        retSelf, chkUndef);
-
-    b.setInsertionPointToStart(retSelf);
-    mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{pay});
-
-    b.setInsertionPointToStart(chkUndef);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_UNDEF)),
-        retUndef, chkNull);
-    emitRetLit(retUndef, "undefined");
-
-    b.setInsertionPointToStart(chkNull);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_NULL)),
-        retNull, chkBool);
-    emitRetLit(retNull, "null");
-
-    b.setInsertionPointToStart(chkBool);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_BOOL)),
-        retBool, chkI32);
-    b.setInsertionPointToStart(retBool);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ne, pay, cI64(0)),
-        retTrue, retFalse);
-    emitRetLit(retTrue, "true");
-    emitRetLit(retFalse, "false");
-
-    b.setInsertionPointToStart(chkI32);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_I32)),
-        i32Blk, chkU32);
-    b.setInsertionPointToStart(i32Blk);
-    auto s64 = mlir::arith::ExtSIOp::create(b, loc, i64Ty, mlir::arith::TruncIOp::create(b, loc, i32Ty, pay));
-    mlir::cf::BranchOp::create(b, loc, fmtSigned, mlir::ValueRange{s64});
-
-    b.setInsertionPointToStart(chkU32);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_U32)),
-        u32Blk, chkI64);
-    b.setInsertionPointToStart(u32Blk);
-    auto u64From32 = mlir::arith::ExtUIOp::create(b, loc, i64Ty, mlir::arith::TruncIOp::create(b, loc, i32Ty, pay));
-    mlir::cf::BranchOp::create(b, loc, fmtU64Sign, mlir::ValueRange{u64From32, cI1(false)});
-
-    b.setInsertionPointToStart(chkI64);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_I64)),
-        fmtSigned, mlir::ValueRange{pay}, chkU64, mlir::ValueRange{});
-
-    b.setInsertionPointToStart(chkU64);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_U64)),
-        fmtU64Sign, mlir::ValueRange{pay, cI1(false)}, chkF32, mlir::ValueRange{});
-
-    b.setInsertionPointToStart(chkF32);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_F32)),
-        f32Blk, chkF64);
-    b.setInsertionPointToStart(f32Blk);
-    auto f32v = mlir::arith::BitcastOp::create(b, loc, f32Ty, mlir::arith::TruncIOp::create(b, loc, i32Ty, pay));
-    auto dFrom32 = mlir::arith::ExtFOp::create(b, loc, f64Ty, f32v, mlir::arith::FastMathFlagsAttr{}).getResult();
-    mlir::cf::BranchOp::create(b, loc, fmtF64, mlir::ValueRange{dFrom32});
-
-    b.setInsertionPointToStart(chkF64);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_F64)),
-        f64Blk, chkClosure);
-    b.setInsertionPointToStart(f64Blk);
-    auto dFrom64 = mlir::arith::BitcastOp::create(b, loc, f64Ty, pay).getResult();
-    mlir::cf::BranchOp::create(b, loc, fmtF64, mlir::ValueRange{dFrom64});
-
-    b.setInsertionPointToStart(chkClosure);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_CLOSURE)),
-        retClosure, chkArr);
-    emitRetLit(retClosure, "[Function]");
-
-    b.setInsertionPointToStart(chkArr);
-    auto isArr = mlir::arith::OrIOp::create(
-        b, loc,
-        mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_ARRAY)),
-        mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_SPAN)));
-    mlir::cf::CondBranchOp::create(b, loc, isArr, retArr, chkMap);
-    emitRetLit(retArr, "[object Array]");
-
-    b.setInsertionPointToStart(chkMap);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_MAP)),
-        retMap, chkSet);
-    emitRetLit(retMap, "[object Map]");
-
-    b.setInsertionPointToStart(chkSet);
-    mlir::cf::CondBranchOp::create(
-        b, loc, mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, tag, cI16(TAG_SET)),
-        retSet, retObj);
-    emitRetLit(retSet, "[object Set]");
-    emitRetLit(retObj, "[object Object]");
-
-    // Signed 64-bit integer formatting
-    b.setInsertionPointToStart(fmtSigned);
-    mlir::Value sv = fmtSigned->getArgument(0);
-    auto isNegS = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::slt, sv, cI64(0));
-    auto negSv = mlir::arith::SubIOp::create(b, loc, cI64(0), sv);
-    auto magS = mlir::arith::SelectOp::create(b, loc, isNegS, negSv, sv);
-    mlir::cf::BranchOp::create(b, loc, fmtU64Sign, mlir::ValueRange{magS, isNegS});
-
-    // Unsigned 64-bit magnitude + sign flag -> decimal UTF-16
-    b.setInsertionPointToStart(fmtU64Sign);
-    mlir::Value magArg = fmtU64Sign->getArgument(0);
-    mlir::Value negArg = fmtU64Sign->getArgument(1);
-    mlir::LLVM::StoreOp::create(b, loc, cI32(64), idxSlot);
-    mlir::LLVM::StoreOp::create(b, loc, magArg, curSlot);
-    mlir::cf::BranchOp::create(b, loc, u64Loop);
-
-    b.setInsertionPointToStart(u64Loop);
-    auto curV = mlir::LLVM::LoadOp::create(b, loc, i64Ty, curSlot);
-    auto qV = mlir::arith::DivUIOp::create(b, loc, curV, cI64(10));
-    auto rV = mlir::arith::RemUIOp::create(b, loc, curV, cI64(10));
-    auto ch16 = mlir::arith::AddIOp::create(b, loc, mlir::arith::TruncIOp::create(b, loc, i16Ty, rV), cI16(48));
-    auto curIdx = mlir::arith::SubIOp::create(b, loc, mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot), cI32(1));
-    mlir::LLVM::StoreOp::create(b, loc, curIdx, idxSlot);
-    auto dstP = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i16Ty, buf, llvm::ArrayRef<mlir::LLVM::GEPArg>{curIdx.getResult()});
-    mlir::LLVM::StoreOp::create(b, loc, ch16, dstP);
-    mlir::LLVM::StoreOp::create(b, loc, qV, curSlot);
-    auto more = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ne, qV, cI64(0));
-    mlir::cf::CondBranchOp::create(b, loc, more, u64Loop, u64NegChk);
-
-    b.setInsertionPointToStart(u64NegChk);
-    mlir::cf::CondBranchOp::create(b, loc, negArg, u64AddSign, u64Alloc);
-
-    b.setInsertionPointToStart(u64AddSign);
-    auto signIdx = mlir::arith::SubIOp::create(b, loc, mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot), cI32(1));
-    mlir::LLVM::StoreOp::create(b, loc, signIdx, idxSlot);
-    auto signP = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i16Ty, buf, llvm::ArrayRef<mlir::LLVM::GEPArg>{signIdx.getResult()});
-    mlir::LLVM::StoreOp::create(b, loc, cI16(45), signP); // '-'
-    mlir::cf::BranchOp::create(b, loc, u64Alloc);
-
-    b.setInsertionPointToStart(u64Alloc);
-    auto finalIdx = mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot);
-    mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{allocFromBuf(finalIdx)});
-
-    // IEEE 754 f64 formatting (`common_engine`: NaN / +/-Infinity / +/-0 -> "0", finite via "%.17g")
-    b.setInsertionPointToStart(fmtF64);
-    mlir::Value dv = fmtF64->getArgument(0);
-    auto isNan = mlir::arith::CmpFOp::create(b, loc, mlir::arith::CmpFPredicate::UNO, dv, dv);
-    mlir::cf::CondBranchOp::create(b, loc, isNan, retNan, chkInf);
-    emitRetLit(retNan, "NaN");
-
-    b.setInsertionPointToStart(chkInf);
-    auto dBits = mlir::arith::BitcastOp::create(b, loc, i64Ty, dv);
-    auto absBits = mlir::arith::AndIOp::create(b, loc, dBits, cI64(0x7fffffffffffffffLL));
-    auto isInf = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, absBits, cI64(0x7ff0000000000000LL));
-    auto isNegF = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::slt, dBits, cI64(0));
-    auto *infSign = addBlk();
-    mlir::cf::CondBranchOp::create(b, loc, isInf, infSign, chkZero);
-    b.setInsertionPointToStart(infSign);
-    mlir::cf::CondBranchOp::create(b, loc, isNegF, retNegInf, retPosInf);
-    emitRetLit(retPosInf, "Infinity");
-    emitRetLit(retNegInf, "-Infinity");
-
-    b.setInsertionPointToStart(chkZero);
-    auto isZeroF = mlir::arith::CmpFOp::create(b, loc, mlir::arith::CmpFPredicate::OEQ, dv, cF64(0.0));
-    mlir::cf::CondBranchOp::create(b, loc, isZeroF, retZero, fmtFiniteF64);
-    emitRetLit(retZero, "0");
-
-    {
-      mlir::OpBuilder::InsertionGuard fg(b);
-      b.setInsertionPointToStart(module->getBody());
-      auto fmtArrTy = mlir::LLVM::LLVMArrayType::get(i8Ty, 6);
-      mlir::LLVM::GlobalOp::create(b, loc, fmtArrTy, /*isConstant=*/true, mlir::LLVM::Linkage::Private,
-                                   ".tsfg_f64_fmt", b.getStringAttr(llvm::StringRef("%.17g\0", 6)),
-                                   /*alignment=*/1);
-    }
-
-    b.setInsertionPointToStart(fmtFiniteF64);
-    auto fmtPtr = mlir::LLVM::AddressOfOp::create(b, loc, ptrTy, ".tsfg_f64_fmt").getResult();
-    mlir::Value rawLen;
-    if (isWin64) {
-      // Windows UCRT exports `__stdio_common_vsprintf` (standard `snprintf` is header-inline).
-      // Options = _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR (2) | _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING (32).
-      declareExtern("__stdio_common_vsprintf", i32Ty, {i64Ty, ptrTy, i64Ty, ptrTy, ptrTy, ptrTy});
-      auto vaArgSlot = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, f64Ty, cI32(1), 8);
-      mlir::LLVM::StoreOp::create(b, loc, dv, vaArgSlot);
-      rawLen = callRet("__stdio_common_vsprintf", i32Ty,
-                       {cI64(34), charBuf, cI64(64), fmtPtr, cNullPtr(), vaArgSlot});
     } else {
-      auto snFn = declareExternVarArg("snprintf", i32Ty, {ptrTy, i64Ty, ptrTy});
-      rawLen = mlir::LLVM::CallOp::create(b, loc, snFn, mlir::ValueRange{charBuf, cI64(64), fmtPtr, dv}).getResult();
+      auto s = callRet("tsfg_eng_val_to_string", i64Ty,
+                       {entry->getArgument(0), entry->getArgument(1), entry->getArgument(2)});
+      mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{s});
     }
-    auto lt0 = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::slt, rawLen, cI32(0));
-    auto clampedLo = mlir::arith::SelectOp::create(b, loc, lt0, cI32(0), rawLen);
-    auto gt63 = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::sgt, clampedLo, cI32(63));
-    auto fmtLen = mlir::arith::SelectOp::create(b, loc, gt63, cI32(63), clampedLo);
-    mlir::LLVM::StoreOp::create(b, loc, cI32(0), idxSlot);
-    mlir::cf::BranchOp::create(b, loc, f64CopyHdr);
-
-    b.setInsertionPointToStart(f64CopyHdr);
-    auto ci = mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot);
-    auto cMore = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::slt, ci, fmtLen);
-    mlir::cf::CondBranchOp::create(b, loc, cMore, f64CopyBody, f64CopyDone);
-
-    b.setInsertionPointToStart(f64CopyBody);
-    auto srcCharP = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i8Ty, charBuf,
-                                              llvm::ArrayRef<mlir::LLVM::GEPArg>{ci.getResult()});
-    auto ch8 = mlir::LLVM::LoadOp::create(b, loc, i8Ty, srcCharP);
-    auto chU16 = mlir::arith::ExtUIOp::create(b, loc, i16Ty, ch8);
-    auto dstU16P = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i16Ty, buf,
-                                             llvm::ArrayRef<mlir::LLVM::GEPArg>{ci.getResult()});
-    mlir::LLVM::StoreOp::create(b, loc, chU16, dstU16P);
-    auto nextCi = mlir::arith::AddIOp::create(b, loc, ci, cI32(1));
-    mlir::LLVM::StoreOp::create(b, loc, nextCi, idxSlot);
-    mlir::cf::BranchOp::create(b, loc, f64CopyHdr);
-
-    b.setInsertionPointToStart(f64CopyDone);
-    auto f64Str = callRet("tsfg_eng_str_from_u16", i64Ty, {eng, buf, fmtLen});
-    mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{f64Str});
   }
 
   void storeTsfgVal(mlir::Value valPtr, BoxedVal v) {
@@ -1938,14 +1622,12 @@ struct MlirModuleBuilder {
       if (mb.isTsfgRt) {
         const auto *td = mb.prog.findType(type);
         uint32_t nFields = td ? static_cast<uint32_t>(std::max<size_t>(td->fields.size(), 1)) : 1;
-        int64_t tid = td ? td->numericTypeId : 1;
         // Root source object before alloc in case minor GC relocates it!
         auto srcSlot = rootVal(v, type.str());
+        mlir::Value srcTid = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(loadSlot(srcSlot).pay)});
         mlir::Value dstPtr = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
-                                        {engArg, mb.cI64(tid), mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
+                                        {engArg, srcTid, mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
         mlir::Value srcPtr = mb.payToPtr(loadSlot(srcSlot).pay);
-        auto srcTid = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {srcPtr, mb.cI32(0)});
-        mb.callVoid("tsfg_rt_obj_set_scalar", {dstPtr, mb.cI32(0), srcTid});
         for (uint32_t i = 0; i < nFields; ++i) {
           auto sTag = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {srcPtr, mb.cI32(1 + 2 * i)});
           auto sPay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {srcPtr, mb.cI32(1 + 2 * i + 1)});
@@ -3156,7 +2838,6 @@ struct MlirModuleBuilder {
         if (mb.isTsfgRt) {
           auto p0 = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
                                {engArg, mb.cI64(tid), mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
-          mb.callVoid("tsfg_rt_obj_set_scalar", {p0, mb.cI32(0), mb.cI64(tid)});
           objSlot = rootVal({mb.cI16(TAG_REF), mb.ptrToPay(p0)}, e->type);
         } else {
           auto id = mb.callRet("tsfg_eng_alloc_obj", mb.i64Ty, {engArg, mb.cI64(tid)});
@@ -3232,7 +2913,7 @@ struct MlirModuleBuilder {
             } else {
               BoxedVal liveSrc = loadSlot(srcSlot);
               auto srcTid = mb.isTsfgRt
-                                ? mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {mb.payToPtr(liveSrc.pay), mb.cI32(0)})
+                                ? mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(liveSrc.pay)})
                                 : mb.callRet("tsfg_eng_obj_type_id", mb.i64Ty, {engArg, liveSrc.pay});
               auto *doneDispatchB = createBlock();
               for (size_t ai = 0; ai < srcDecls.size(); ++ai) {
@@ -3285,7 +2966,6 @@ struct MlirModuleBuilder {
         if (mb.isTsfgRt) {
           auto p = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
                               {engArg, mb.cI64(tid), mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
-          mb.callVoid("tsfg_rt_obj_set_scalar", {p, mb.cI32(0), mb.cI64(tid)});
           obj = {mb.cI16(TAG_REF), mb.ptrToPay(p)};
           objSlot = rootVal(obj);
         } else {
@@ -3365,7 +3045,7 @@ struct MlirModuleBuilder {
           }
           if (overrides.size() > 1) {
             auto resSlot = allocLocalSlot(e->type);
-            auto tid = mb.isTsfgRt ? mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {mb.payToPtr(recv.pay), mb.cI32(0)})
+            auto tid = mb.isTsfgRt ? mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(recv.pay)})
                                    : mb.callRet("tsfg_eng_obj_type_id", mb.i64Ty, {engArg, recv.pay});
             auto *doneB = createBlock();
             for (size_t i = 0; i < overrides.size(); ++i) {
@@ -4918,7 +4598,7 @@ struct MlirModuleBuilder {
         auto *doneB = createBlock();
         mlir::cf::CondBranchOp::create(mb.b, loc(), isRef, chkB, doneB);
         mb.b.setInsertionPointToStart(chkB);
-        auto tid = mb.isTsfgRt ? mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {mb.payToPtr(obj.pay), mb.cI32(0)})
+        auto tid = mb.isTsfgRt ? mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(obj.pay)})
                                : mb.callRet("tsfg_eng_obj_type_id", mb.i64Ty, {engArg, obj.pay});
         mlir::Value matched = mb.cI1(false);
         for (const auto *d : desc) {

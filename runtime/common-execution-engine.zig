@@ -15,6 +15,7 @@
 //!     non-escaping ReadSpan/MutSpan borrows with Q11/Q13 conflict & escape guards.
 const std = @import("std");
 const managed = @import("managed-heap.zig");
+const rt_mod = @import("r06-runtime.zig");
 const Heap = managed.ManagedHeap;
 const Handle = managed.Handle;
 
@@ -1335,6 +1336,32 @@ export fn tsfg_eng_str_char_code_at(e: ?*Engine, id: u64, idx: i32) i32 {
 }
 export fn tsfg_eng_str_get_u16(e: ?*const Engine, id: u64, idx: u32) u16 {
     return if (e) |eng| eng.strGetU16(id, idx) else 0;
+}
+export fn tsfg_eng_val_to_string(e: ?*Engine, tag: u16, payload: u64) u64 {
+    const eng = e orelse return 0;
+    if (tag == @intFromEnum(Tag.string)) return payload;
+    var buf: [128]u8 = undefined;
+    const text: []const u8 = switch (tag) {
+        0 => "undefined",
+        1 => "null",
+        2 => if (payload != 0) "true" else "false",
+        3 => std.fmt.bufPrint(&buf, "{d}", .{@as(i32, @bitCast(@as(u32, @truncate(payload))))}) catch "0",
+        4 => rt_mod.formatF64Ecma(&buf, @as(f64, @bitCast(payload))),
+        10 => std.fmt.bufPrint(&buf, "{d}", .{@as(i64, @bitCast(payload))}) catch "0",
+        11 => std.fmt.bufPrint(&buf, "{d}", .{@as(u32, @truncate(payload))}) catch "0",
+        12 => std.fmt.bufPrint(&buf, "{d}", .{payload}) catch "0",
+        13 => rt_mod.formatF64Ecma(&buf, @as(f64, @floatCast(@as(f32, @bitCast(@as(u32, @truncate(payload))))))),
+        6 => "[Function]",
+        7, 8 => "[object Array]",
+        14 => "[object Map]",
+        15 => "[object Set]",
+        5 => "[object Object]",
+        else => "",
+    };
+    var u16_buf: [128]u16 = undefined;
+    const n = @min(text.len, u16_buf.len);
+    for (0..n) |i| u16_buf[i] = text[i];
+    return eng.strFromU16(u16_buf[0..n]);
 }
 export fn tsfg_eng_global_count(e: ?*const Engine) u32 {
     return if (e) |eng| @intCast(eng.globals.len) else 0;

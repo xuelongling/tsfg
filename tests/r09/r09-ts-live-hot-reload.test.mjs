@@ -1565,3 +1565,219 @@ export function verify(): i32 {
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('R09 Final R2 Regressions (Critical-1, Critical-2, High-1, High-2, Medium-1): Nested Native->VM->Native Trap, Dynamic Closure Rollback Safety, Cross-Tier instanceof/Virtual Override, Native->VM Fuel Accounting & Exact Trap Codes', async () => {
+  // 1. Critical-1 + Medium-1: Native -> VM -> Native (trap) MUST NOT panic on cur_depth underflow,
+  //    MUST preserve exact trap codes (r01-t-divide-zero, r01-t-remainder-zero, r01-t-shift-count),
+  //    and keep the live runtime process healthy for subsequent calls!
+  {
+    const v1 = `
+function vmMid(x: i32): i32 {
+  return nativeLeaf(x);
+}
+function nativeLeaf(x: i32): i32 {
+  if (x === 0) return 10 / x;
+  if (x === 1) return 11 % (x - 1);
+  if (x === 2) return 11 << -1;
+  return x + 100;
+}
+export function nativeEntry(x: i32): i32 {
+  return vmMid(x);
+}
+`;
+    const v2 = v1
+      .replace('return x + 100;', 'return x + 200;')
+      .replace('return vmMid(x);', 'return vmMid(x) + 1;');
+
+    const workDir = path.join(resolveTempDir('r09-r2-nested-trap'), `run_${Date.now()}`);
+    const session = new TsLiveHotReloadSession({ workDir });
+    try {
+      await session.start(v1);
+      const p = await session.applySourceUpdate(v2, { tier: 'native' });
+      assert.equal(p.status, 'patched', JSON.stringify(p));
+      assert.ok(p.applied.every((a) => a.tier === 'patch_native'), JSON.stringify(p.applied));
+
+      // Happy path: Native(nativeEntry) -> VM(vmMid) -> Native(nativeLeaf)
+      assert.equal((await session.call('nativeEntry', ['5'])).i32, 206);
+
+      // Nested trap paths (MUST NOT crash process & MUST report exact R01 trap codes!)
+      const tDiv = await session.call('nativeEntry', ['0']);
+      assert.equal(tDiv.status, 'trap', JSON.stringify(tDiv));
+      assert.equal(tDiv.code, 'r01-t-divide-zero', JSON.stringify(tDiv));
+
+      const tRem = await session.call('nativeEntry', ['1']);
+      assert.equal(tRem.status, 'trap', JSON.stringify(tRem));
+      assert.equal(tRem.code, 'r01-t-remainder-zero', JSON.stringify(tRem));
+
+      const tShift = await session.call('nativeEntry', ['2']);
+      assert.equal(tShift.status, 'trap', JSON.stringify(tShift));
+      assert.equal(tShift.code, 'r01-t-shift-count', JSON.stringify(tShift));
+
+      // Runtime MUST remain completely healthy after nested traps!
+      assert.equal((await session.call('nativeEntry', ['7'])).i32, 208);
+    } finally {
+      await session.stop();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Critical-2: Dynamic post-start closure allocated inside a patch_native DLL MUST pin its
+  //    owning NativePatchHandle so rolling back the patched functions NEVER causes DLL-unload UAF!
+  {
+    const v1 = `
+function makeAdder(k: i32): (x: i32) => i32 {
+  return (x: i32): i32 => x + k;
+}
+let gStored: (x: i32) => i32 = makeAdder(10);
+export function updateFactory(k: i32): i32 {
+  gStored = makeAdder(k);
+  return 1;
+}
+export function invokeStored(x: i32): i32 {
+  return gStored(x);
+}
+`;
+    const v2 = `
+function makeAdder(k: i32): (x: i32) => i32 {
+  return (x: i32): i32 => x + k;
+}
+let gStored: (x: i32) => i32 = makeAdder(10);
+export function updateFactory(k: i32): i32 {
+  gStored = (x: i32): i32 => x + k * 10;
+  return 2;
+}
+export function invokeStored(x: i32): i32 {
+  return gStored(x) + 0;
+}
+`;
+    const workDir = path.join(resolveTempDir('r09-r2-dyn-closure-uaf'), `run_${Date.now()}`);
+    const session = new TsLiveHotReloadSession({ workDir });
+    try {
+      await session.start(v1);
+      assert.equal((await session.call('invokeStored', ['5'])).i32, 15);
+
+      const p = await session.applySourceUpdate(v2, { tier: 'native' });
+      assert.equal(p.status, 'patched', JSON.stringify(p));
+      assert.equal((await session.call('updateFactory', ['3'])).i32, 2);
+      assert.equal((await session.call('invokeStored', ['5'])).i32, 35);
+
+      // Roll back BOTH patched functions (dropping regular DLL refs to 0!)
+      const rb1 = await session.rollback('updateFactory');
+      assert.equal(rb1.ok, true, JSON.stringify(rb1));
+      const rb2 = await session.rollback('invokeStored');
+      assert.equal(rb2.ok, true, JSON.stringify(rb2));
+
+      // Live `gStored` allocated by the rolled-back DLL MUST STILL execute cleanly without UAF!
+      const afterRb = await session.call('invokeStored', ['5']);
+      assert.equal(afterRb.ok, true, JSON.stringify(afterRb));
+      assert.equal(afterRb.i32, 35);
+    } finally {
+      await session.stop();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. High-1: Cross-tier VM-allocated subclasses <-> Native instanceof & polymorphic virtual override dispatch!
+  {
+    const v1 = `
+class Base {
+  tag(): i32 { return 1; }
+}
+class SubA extends Base {
+  a: i32;
+  constructor(v: i32) { super(); this.a = v * 2; }
+  tag(): i32 { return 100 + this.a; }
+}
+class SubB extends Base {
+  b: i32;
+  constructor(v: i32) { super(); this.b = v * 3; }
+  tag(): i32 { return 200 + this.b; }
+}
+let gA: Base = new SubA(5);
+let gB: Base = new SubB(5);
+export function checkA(): i32 { return (gA instanceof SubA) ? 1 : 0; }
+export function checkB(): i32 { return (gB instanceof SubB) ? 1 : 0; }
+export function callTagA(): i32 { return gA.tag(); }
+export function callTagB(): i32 { return gB.tag(); }
+export function makeNativeSubA(v: i32): i32 {
+  const x: Base = new SubA(v);
+  return (x instanceof SubA) ? x.tag() : -1;
+}
+`;
+    const v2 = v1
+      .replace('return (gA instanceof SubA) ? 1 : 0;', 'return (gA instanceof SubA) ? 11 : 0;')
+      .replace('return (gB instanceof SubB) ? 1 : 0;', 'return (gB instanceof SubB) ? 22 : 0;')
+      .replace('return gA.tag();', 'return gA.tag() + 0;')
+      .replace('return gB.tag();', 'return gB.tag() + 0;')
+      .replace('return (x instanceof SubA) ? x.tag() : -1;', 'return (x instanceof SubA) ? x.tag() + 1 : -1;');
+
+    const workDir = path.join(resolveTempDir('r09-r2-typeid-vtable'), `run_${Date.now()}`);
+    const session = new TsLiveHotReloadSession({ workDir });
+    try {
+      await session.start(v1);
+      assert.equal((await session.call('checkA', [])).i32, 1);
+      assert.equal((await session.call('checkB', [])).i32, 1);
+      assert.equal((await session.call('callTagA', [])).i32, 110);
+      assert.equal((await session.call('callTagB', [])).i32, 215);
+
+      const p = await session.applySourceUpdate(v2, { tier: 'native' });
+      assert.equal(p.status, 'patched', JSON.stringify(p));
+      assert.ok(p.applied.every((a) => a.tier === 'patch_native'), JSON.stringify(p.applied));
+
+      // Native functions inspecting VM-allocated `gA`/`gB` MUST agree on `GcObject.type_id`!
+      assert.equal((await session.call('checkA', [])).i32, 11);
+      assert.equal((await session.call('checkB', [])).i32, 22);
+      assert.equal((await session.call('callTagA', [])).i32, 110);
+      assert.equal((await session.call('callTagB', [])).i32, 215);
+      // Native-allocated `new SubA(7)` -> 100 + 14 + 1 = 115
+      assert.equal((await session.call('makeNativeSubA', ['7'])).i32, 115);
+    } finally {
+      await session.stop();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  }
+
+  // 4. High-2: Re-entrant Native -> VM fuel accounting MUST deduct inner VM fuel cleanly (zero bypass)!
+  {
+    const v1 = `
+let gCalls: i32 = 0;
+function vmSmall(inner: i32): i32 {
+  let s: i32 = 0;
+  for (let j: i32 = 0; j < inner; j = j + 1) {
+    s = s + 1;
+  }
+  return s;
+}
+export function nativeLoop(outer: i32, inner: i32): i32 {
+  gCalls = 0;
+  let acc: i32 = 0;
+  for (let i: i32 = 0; i < outer; i = i + 1) {
+    gCalls = gCalls + 1;
+    acc = acc + vmSmall(inner);
+  }
+  return acc;
+}
+export function readCalls(): i32 { return gCalls; }
+`;
+    const v2 = v1.replace('acc = acc + vmSmall(inner);', 'acc = acc + vmSmall(inner) + 0;');
+
+    const workDir = path.join(resolveTempDir('r09-r2-fuel-bypass'), `run_${Date.now()}`);
+    const session = new TsLiveHotReloadSession({ workDir });
+    try {
+      await session.start(v1);
+      const p = await session.applySourceUpdate(v2, { tier: 'native' });
+      assert.equal(p.status, 'patched', JSON.stringify(p));
+      assert.equal(p.applied[0].tier, 'patch_native');
+
+      // With default fuel 4097 and inner=500, each vmSmall(500) consumes ~501 fuel -> MUST trap within ~8 calls!
+      const res = await session.call('nativeLoop', ['10000', '500']);
+      assert.equal(res.status, 'trap', JSON.stringify(res));
+      assert.equal(res.code, 'r01-t-fuel', JSON.stringify(res));
+      const callsMade = (await session.call('readCalls', [])).i32;
+      assert.ok(callsMade > 0 && callsMade <= 20, `expected <= 20 calls on 4097 fuel with inner=500, got gCalls=${callsMade}`);
+    } finally {
+      await session.stop();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  }
+});

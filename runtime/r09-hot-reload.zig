@@ -565,6 +565,7 @@ pub const ValCallOutcome = struct {
     tier: Tier = .native,
     serve_tier: []const u8 = "patch_native",
     trap_code: i32 = 0,
+    fuel_remaining: u64 = 0,
 };
 
 pub const RollbackOutcome = struct {
@@ -827,6 +828,10 @@ pub const HotReloadRuntime = struct {
     host_api: ?*const rt_mod.TsfgHostApi = null,
     /// Re-entrancy nesting counter for `.unified_val` native calls on `engine_handle`.
     unified_call_depth: u32 = 0,
+    /// Owning `NativePatchHandle` of the currently executing `.unified_val` hot-patch DLL frame,
+    /// retained by dynamically allocated post-start closures to prevent DLL-unload UAF.
+    active_native_patch: ?*NativePatchHandle = null,
+    next_dynamic_cell_id: u32 = 0x1000_0000,
     /// Optional attached `VmInstance` for `--serve` / `TsfgEngine` unified hot dispatch.
     /// Integration seam: pre-M2 `VmInstance.hot_slots` mirrors non-owning entry views from `cells`.
     attached_vm: ?*vm.VmInstance = null,
@@ -945,34 +950,41 @@ pub const HotReloadRuntime = struct {
         self.host_api = api;
     }
 
-    /// Register a dynamically allocated native closure helper (e.g. post-start lambda in a hot-patch DLL).
-    pub fn registerDynamicHotNative(self: *HotReloadRuntime, function_id: u32, entry: TsfgHotNativeFn) HotReloadError!void {
+    /// Register (or deduplicate by `entry` pointer) a dynamically allocated native closure
+    /// helper (e.g. post-start lambda inside a hot-patch DLL), retaining the currently active
+    /// `NativePatchHandle` so the owning DLL is NEVER unloaded while any live closure references it.
+    pub fn registerOrReuseDynamicHotNative(self: *HotReloadRuntime, entry: TsfgHotNativeFn) HotReloadError!u32 {
         self.publish_lock.lock();
         defer self.publish_lock.unlock();
         if (self.stopped) return error.RuntimeStopped;
-        if (self.cells.get(function_id)) |cell| {
-            const old_desc = cell.current.load(.acquire);
-            const new_desc = self.allocator.create(SlotDescriptor) catch return error.OutOfMemory;
-            new_desc.* = .{
-                .function_id = function_id,
-                .code_version = old_desc.code_version + 1,
-                .tier = .native,
-                .kind = .closure,
-                .is_exported = false,
-                .native_abi = .unified_val,
-                .signature_hash = ZERO_DIGEST,
-                .effect_hash = ZERO_DIGEST,
-                .capture_layout_hash = ZERO_DIGEST,
-                .static_schema_hash = self.static_state.schema_hash,
-                .hot_native_entry = entry,
-            };
-            try self.swapAndRetireLocked(cell, old_desc, new_desc);
-            return;
+
+        // Deduplicate by raw function entry pointer among existing dynamic cells
+        var it = self.cells.iterator();
+        while (it.next()) |kv| {
+            if (kv.key_ptr.* >= 0x1000_0000) {
+                const cur = kv.value_ptr.*.current.load(.acquire);
+                if (cur.tier == .native and cur.native_abi == .unified_val and cur.hot_native_entry == entry) {
+                    return kv.key_ptr.*;
+                }
+            }
         }
+
+        const id = self.next_dynamic_cell_id;
+        self.next_dynamic_cell_id +%= 1;
+        if (self.next_dynamic_cell_id < 0x1000_0000 or self.next_dynamic_cell_id >= 0x7FFF_0000) {
+            self.next_dynamic_cell_id = 0x1000_0000;
+        }
+
+        const owned_np = self.active_native_patch;
+        if (owned_np) |np| np.retain();
+        errdefer if (owned_np) |np| {
+            _ = np.release(self.allocator, &self.rt.gc);
+        };
+
         const desc = self.allocator.create(SlotDescriptor) catch return error.OutOfMemory;
         errdefer self.allocator.destroy(desc);
         desc.* = .{
-            .function_id = function_id,
+            .function_id = id,
             .code_version = 1,
             .tier = .native,
             .kind = .closure,
@@ -983,8 +995,15 @@ pub const HotReloadRuntime = struct {
             .capture_layout_hash = ZERO_DIGEST,
             .static_schema_hash = self.static_state.schema_hash,
             .hot_native_entry = entry,
+            .native_patch = owned_np,
         };
-        try self.insertNewCellLocked(function_id, .closure, false, "", desc);
+        try self.insertNewCellLocked(id, .closure, false, "", desc);
+        return id;
+    }
+
+    pub fn registerDynamicHotNative(self: *HotReloadRuntime, function_id: u32, entry: TsfgHotNativeFn) HotReloadError!void {
+        _ = function_id;
+        _ = try self.registerOrReuseDynamicHotNative(entry);
     }
 
     /// Zero-circular-import `VmInstance.HotDispatchHook` callback routing ALL `.unified_val`
@@ -1239,7 +1258,7 @@ pub const HotReloadRuntime = struct {
         return switch (code) {
             1 => "r01-t-fuel",
             2 => "r01-t-depth",
-            3 => "r01-t-div-zero",
+            3 => "r01-t-divide-zero",
             4 => "r01-t-bounds",
             5 => "r01-t-borrow-conflict",
             6 => "r01-t-span-expired",
@@ -1249,6 +1268,9 @@ pub const HotReloadRuntime = struct {
             10 => "r01-t-tdz",
             11 => "r01-t-narrow",
             13 => "r01-t-invalid-handle",
+            14 => "r01-t-remainder-zero",
+            15 => "r01-t-shift-count",
+            16 => "r01-t-invalid-utf8",
             else => "r01-t-native-trap",
         };
     }
@@ -1584,6 +1606,11 @@ pub const HotReloadRuntime = struct {
                     }
                     self.unified_call_depth += 1;
                     defer self.unified_call_depth -= 1;
+                    const prev_np = self.active_native_patch;
+                    if (desc.native_patch != null) {
+                        self.active_native_patch = desc.native_patch;
+                    }
+                    defer self.active_native_patch = prev_np;
 
                     const rc = hot_fn(
                         eng_ptr,
@@ -1593,16 +1620,23 @@ pub const HotReloadRuntime = struct {
                         &out_val,
                     );
 
+                    var out_fuel: u64 = limits.semantic_fuel;
                     if (use_host_api) {
                         const api = self.host_api.?;
                         const remaining_fuel = api.get_fuel(eng_ptr);
+                        out_fuel = remaining_fuel;
                         if (self.attached_vm) |vm_inst| {
                             if (vm_inst.depth > 0) vm_inst.fuel = remaining_fuel;
                         }
                         const tr = api.get_trap(eng_ptr);
                         const has_ex = api.has_exc(eng_ptr) != 0;
                         if (tr != 0) {
-                            api.reset_call(eng_ptr, remaining_fuel, if (limits.call_depth == 0) 64 else limits.call_depth);
+                            // ONLY reset outer AOT state when unwinding the outermost native frame!
+                            // Resetting during nested re-entrant `Native -> VM -> Native` would zero
+                            // `eng.aot.cur_depth` while an outer `tsfg_rt_call_hot` still holds `defer cur_depth -= 1`.
+                            if (is_outer_native) {
+                                api.reset_call(eng_ptr, remaining_fuel, if (limits.call_depth == 0) 64 else limits.call_depth);
+                            }
                             if (tr == 12) {
                                 return .{
                                     .status = .execution_abort,
@@ -1611,6 +1645,7 @@ pub const HotReloadRuntime = struct {
                                     .tier = .native,
                                     .serve_tier = "patch_native",
                                     .trap_code = 12,
+                                    .fuel_remaining = remaining_fuel,
                                 };
                             }
                             return .{
@@ -1621,6 +1656,7 @@ pub const HotReloadRuntime = struct {
                                 .tier = .native,
                                 .serve_tier = "patch_native",
                                 .trap_code = tr,
+                                .fuel_remaining = remaining_fuel,
                             };
                         }
                         if (has_ex) {
@@ -1633,6 +1669,7 @@ pub const HotReloadRuntime = struct {
                                 .tier = .native,
                                 .serve_tier = "patch_native",
                                 .trap_code = 1,
+                                .fuel_remaining = remaining_fuel,
                             };
                         }
                     }
@@ -1646,6 +1683,7 @@ pub const HotReloadRuntime = struct {
                             .tier = .native,
                             .serve_tier = "patch_native",
                             .trap_code = rc,
+                            .fuel_remaining = out_fuel,
                         };
                     }
                     if (out_val.tag == @intFromEnum(bc.ValTag.string)) {
@@ -1667,6 +1705,7 @@ pub const HotReloadRuntime = struct {
                         .code_version = desc.code_version,
                         .tier = .native,
                         .serve_tier = "patch_native",
+                        .fuel_remaining = out_fuel,
                     };
                 },
                 .legacy_i32 => {
@@ -1865,6 +1904,7 @@ pub const HotReloadRuntime = struct {
             .tier = desc.tier,
             .serve_tier = desc.serveTierName(),
             .trap_code = if (st == .ok) 0 else 1,
+            .fuel_remaining = res.fuel_remaining,
         };
     }
 
@@ -3192,8 +3232,23 @@ pub const HotReloadRuntime = struct {
         return false;
     }
 
+    fn isDynamicCellHeldByGcClosuresLocked(self: *const HotReloadRuntime, fn_id: u32) bool {
+        for (self.rt.gc.young.items) |o| {
+            if (o.kind == .closure_obj and o.aux_u32 == fn_id) return true;
+        }
+        for (self.rt.gc.old.items) |o| {
+            if (o.kind == .closure_obj and o.aux_u32 == fn_id) return true;
+        }
+        for (self.roots.closures.items) |cl| {
+            if (cl.function_id == fn_id) return true;
+        }
+        return false;
+    }
+
     /// Epoch reclamation: destroys retired descriptors & unloads old DLLs + AOT GC stackmaps
     /// ONLY for retired descriptors whose `active_frames == 0` (and not pinned by live VM closures).
+    /// Also reclaims dead dynamically registered post-start native closure cells once their owning
+    /// patch has retired and no live `GenGc` `.closure_obj` references them.
     pub fn reclaimRetired(self: *HotReloadRuntime) ReclaimStats {
         self.publish_lock.lock();
         defer self.publish_lock.unlock();
@@ -3219,6 +3274,45 @@ pub const HotReloadRuntime = struct {
             } else {
                 stats.deferred_active += 1;
                 i += 1;
+            }
+        }
+
+        // Reclaim dead dynamic closure cells whose owning DLL is no longer used by any regular cell
+        // and no live `GenGc` `.closure_obj` references them (preserving live closures zero-UAF!).
+        var dead_dyn: std.ArrayListUnmanaged(u32) = .empty;
+        defer dead_dyn.deinit(self.allocator);
+        var cit = self.cells.iterator();
+        while (cit.next()) |kv| {
+            const fid = kv.key_ptr.*;
+            if (fid < 0x1000_0000) continue;
+            const cell = kv.value_ptr.*;
+            const desc = cell.current.load(.acquire);
+            if (desc.active_frames.load(.acquire) > 0) continue;
+            const np = desc.native_patch orelse continue;
+            if (np.refcount.load(.acquire) != 1) continue;
+            if (self.isDynamicCellHeldByGcClosuresLocked(fid)) continue;
+            dead_dyn.append(self.allocator, fid) catch continue;
+        }
+        for (dead_dyn.items) |fid| {
+            if (self.cells.fetchRemove(fid)) |kv| {
+                const cell = kv.value;
+                for (cell.history.items) |hd| {
+                    if (hd.destroyOwned(self.allocator, &self.rt.gc)) {
+                        stats.unloaded_dlls += 1;
+                        self.total_dlls_unloaded += 1;
+                    }
+                    stats.reclaimed_descriptors += 1;
+                    self.total_reclaimed += 1;
+                }
+                cell.history.deinit(self.allocator);
+                const cur = cell.current.load(.acquire);
+                if (cur.destroyOwned(self.allocator, &self.rt.gc)) {
+                    stats.unloaded_dlls += 1;
+                    self.total_dlls_unloaded += 1;
+                }
+                stats.reclaimed_descriptors += 1;
+                self.total_reclaimed += 1;
+                self.allocator.destroy(cell);
             }
         }
         return stats;
@@ -3539,24 +3633,33 @@ pub const HotReloadRuntime = struct {
             self.static_state.schema_hash = new_schema;
             self.static_state.epoch = to_epoch;
 
-            // Retire all existing cells' current descriptors and history, rebuild for new module
+            // Retire all existing regular module cells' descriptors and history, preserving
+            // dynamically registered closure cells (`>= 0x1000_0000`) until unreferenced in GC.
             const ep = self.global_epoch.fetchAdd(1, .acq_rel) + 1;
-            var it = self.cells.valueIterator();
-            while (it.next()) |cell_ptr| {
-                const cell = cell_ptr.*;
-                for (cell.history.items) |hd| {
-                    hd.retired_epoch = ep;
-                    hd.retired = true;
-                    self.retired.append(self.allocator, hd) catch {};
+            var regular_ids: std.ArrayListUnmanaged(u32) = .empty;
+            defer regular_ids.deinit(self.allocator);
+            var cit = self.cells.keyIterator();
+            while (cit.next()) |kp| {
+                if (kp.* < 0x1000_0000) {
+                    regular_ids.append(self.allocator, kp.*) catch {};
                 }
-                cell.history.deinit(self.allocator);
-                const cur = cell.current.load(.acquire);
-                cur.retired_epoch = ep;
-                cur.retired = true;
-                self.retired.append(self.allocator, cur) catch {};
-                self.allocator.destroy(cell);
             }
-            self.cells.clearRetainingCapacity();
+            for (regular_ids.items) |fid| {
+                if (self.cells.fetchRemove(fid)) |kv| {
+                    const cell = kv.value;
+                    for (cell.history.items) |hd| {
+                        hd.retired_epoch = ep;
+                        hd.retired = true;
+                        self.retired.append(self.allocator, hd) catch {};
+                    }
+                    cell.history.deinit(self.allocator);
+                    const cur = cell.current.load(.acquire);
+                    cur.retired_epoch = ep;
+                    cur.retired = true;
+                    self.retired.append(self.allocator, cur) catch {};
+                    self.allocator.destroy(cell);
+                }
+            }
 
             for (0..new_mod_owned.mod.functions.len) |fi| {
                 const fid_u32: u32 = @intCast(fi);
@@ -5065,4 +5168,115 @@ test "R09 Final R1 Regression (Critical-2): Re-entrant VM -> Native unified_val 
     try std.testing.expectEqual(@as(u32, 0), vm_inst.depth);
     // Fuel from BOTH outer (1) and re-entrant leaf (1) was deducted!
     try std.testing.expect(vm_inst.fuel <= 98);
+}
+
+fn nestedTrapOuterNative(
+    eng_raw: ?*anyopaque,
+    _: ?*anyopaque,
+    args: ?[*]const TsfgVal,
+    argc: u32,
+    out_val: ?*TsfgVal,
+) callconv(.c) i32 {
+    const x: i32 = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+    const hr: *HotReloadRuntime = @ptrCast(@alignCast(eng_raw orelse return 13));
+    const inner_args = [_]TsfgVal{TsfgVal.fromI32(x)};
+    var inner_out = TsfgVal.undef();
+    const rc = hr.callHot(1, null, &inner_args, &inner_out);
+    if (rc != 0) return rc;
+    if (out_val) |o| o.* = TsfgVal.fromI32(inner_out.asI32() + 1);
+    return 0;
+}
+
+fn nestedTrapInnerNative(
+    _: ?*anyopaque,
+    _: ?*anyopaque,
+    args: ?[*]const TsfgVal,
+    argc: u32,
+    out_val: ?*TsfgVal,
+) callconv(.c) i32 {
+    const x: i32 = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+    if (x == 0) return 3; // divide-by-zero trap!
+    if (out_val) |o| o.* = TsfgVal.fromI32(x * 10);
+    return 0;
+}
+
+test "R09 Final R2 Regression (Critical-1): Nested Native -> VM -> Native (trap) unwinds cleanly without depth underflow" {
+    const allocator = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
+    defer rt.destroy();
+
+    const abi_bytes = [_]u8{0xB1} ** 32;
+    const abi_str = r04_id.formatDigest(abi_bytes);
+    const sch_bytes = [_]u8{0xB2} ** 32;
+    const sch_str = r04_id.formatDigest(sch_bytes);
+    const sig = r04_id.sha256Parts(&.{"r09-r2-nested-trap-sig"});
+    const eff = r04_id.sha256Parts(&.{"r09-r2-nested-trap-eff"});
+    const cap = r04_id.sha256Parts(&.{"r09-r2-nested-trap-cap"});
+    const contract = FunctionContract{
+        .signature_hash = &sig,
+        .effect_hash = &eff,
+        .capture_layout_hash = &cap,
+        .static_schema_hash = &sch_str,
+    };
+
+    const fid0 = [_]u8{0xB3} ** 32;
+    const fid1 = [_]u8{0xB4} ** 32;
+    const fid2 = [_]u8{0xB5} ** 32;
+    const bc_mod = try bc.encodeModule(allocator, .{
+        .module_id = [_]u8{0xB6} ** 32,
+        .abi_hash = abi_bytes,
+        .static_schema_hash = sch_bytes,
+        .global_count = 0,
+        .functions = &.{
+            .{
+                .function_id = fid0,
+                .param_count = 1,
+                .reg_count = 2,
+                .ops = &.{ .{ .op = .fuel, .a = 1 }, .{ .op = .ret, .a = 0 } },
+            },
+            .{
+                .function_id = fid1,
+                .param_count = 1,
+                .reg_count = 3,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 2 },
+                    .{ .op = .ret, .a = 1 },
+                },
+            },
+            .{
+                .function_id = fid2,
+                .param_count = 1,
+                .reg_count = 2,
+                .ops = &.{ .{ .op = .fuel, .a = 1 }, .{ .op = .ret, .a = 0 } },
+            },
+        },
+    });
+    defer allocator.free(bc_mod);
+
+    var base_mod = try bc.verifyAndPredecode(allocator, bc_mod, abi_bytes);
+    defer base_mod.deinit();
+    const vm_inst = try vm.VmInstance.create(rt, &base_mod, &rt.capabilities, .{});
+    defer vm_inst.destroy();
+
+    var hr = try HotReloadRuntime.init(allocator, rt, &sch_str, &.{});
+    defer hr.deinit();
+    try hr.attachVmInstance(vm_inst, &abi_str);
+    try hr.registerVmBaseFunction(0, .function, true, "outer", contract);
+    try hr.registerVmBaseFunction(1, .internal_helper, false, "vmMid", contract);
+    try hr.registerVmBaseFunction(2, .internal_helper, false, "inner", contract);
+
+    try hr.publishHotNative(0, 2, contract, &nestedTrapOuterNative);
+    try hr.publishHotNative(2, 2, contract, &nestedTrapInnerNative);
+
+    // Trapping nested call MUST unwind cleanly (no panic) and leave depth == 0!
+    const trapped = try hr.invokeVmFunction(0, &.{vm.TypedVal.fromI32(0)}, .{ .semantic_fuel = 100, .call_depth = 16 }, null);
+    try std.testing.expectEqual(rt_mod.BoundaryStatus.trap, trapped.status);
+    try std.testing.expectEqual(@as(u32, 0), vm_inst.depth);
+    try std.testing.expectEqual(@as(u32, 0), hr.unified_call_depth);
+
+    // Subsequent normal call MUST still succeed!
+    const ok = try hr.invokeVmFunction(0, &.{vm.TypedVal.fromI32(5)}, .{ .semantic_fuel = 100, .call_depth = 16 }, null);
+    try std.testing.expectEqual(rt_mod.BoundaryStatus.ok, ok.status);
+    try std.testing.expectEqual(@as(i32, 51), ok.value.asI32());
 }

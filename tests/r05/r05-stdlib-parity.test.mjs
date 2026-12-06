@@ -359,4 +359,7 @@ export function main(): i32 {
   return 42;
 }`;
   await assertVmAndAotParity(src, 'main', 42);
+  const cmn = await runTsOnWindowsAot(src, { entry: 'main', runtimeAbi: 'common_engine' });
+  assert.equal(cmn.result.status, 'ok', `common_engine AOT expected ok, got ${JSON.stringify(cmn.result)}`);
+  assert.equal(cmn.result.i32, 42, `common_engine AOT i32 mismatch`);
 });
