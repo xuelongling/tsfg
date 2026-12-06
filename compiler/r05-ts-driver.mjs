@@ -291,6 +291,14 @@ export function compileTsFilesToCoreAndR05(files, opts = {}) {
   };
 }
 
+function normalizeVirtualTsPath(filePath) {
+  if (!filePath) return '/src/main.ts';
+  const norm = String(filePath).replace(/\\/g, '/');
+  if (norm.startsWith('/src/') && norm.endsWith('.ts')) return norm;
+  const base = path.basename(norm).replace(/[^a-zA-Z0-9._-]/g, '_') || 'main.ts';
+  return `/src/${base.endsWith('.ts') ? base : `${base}.ts`}`;
+}
+
 /**
  * Compile raw TypeScript source (or disk file with transitive relative imports) directly through
  * `tsfg-frontend.exe --tsfg-hir-v1` -> `tsfg-core-ir.exe --tsfg-unified-v1 --emit=bytecode`.
@@ -305,7 +313,7 @@ export function compileTsSourceToR05Bytecode(sourceText, opts = {}) {
   }
 
   if (opts.additionalFiles && opts.additionalFiles.length > 0) {
-    const rootVirtual = '/src/main.ts';
+    const rootVirtual = normalizeVirtualTsPath(filePath);
     return compileTsFilesToCoreAndR05(
       [{ path: rootVirtual, content: sourceText }, ...opts.additionalFiles],
       { ...opts, rootFile: rootVirtual },
@@ -320,9 +328,10 @@ export function compileTsSourceToR05Bytecode(sourceText, opts = {}) {
     );
   }
 
+  const rootVirtual = normalizeVirtualTsPath(filePath);
   return compileTsFilesToCoreAndR05(
-    [{ path: '/src/main.ts', content: sourceText }],
-    { ...opts, rootFile: '/src/main.ts' },
+    [{ path: rootVirtual, content: sourceText }],
+    { ...opts, rootFile: rootVirtual },
   );
 }
 

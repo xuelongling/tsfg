@@ -311,7 +311,7 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[i], "--fuel") == 0 && i + 1 < argc) fuel = strtoull(argv[++i], NULL, 10);
   }
 
-  TsfgVal call_args[32];
+  TsfgVal call_args[64];
   memset(call_args, 0, sizeof(call_args));
   int arg_count = 0;
   if (args_csv != NULL && args_csv[0] != '\\0') {
@@ -319,7 +319,7 @@ int main(int argc, char **argv) {
     strncpy(buf, args_csv, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\\0';
     char *p = buf;
-    while (p && *p && arg_count < 32) {
+    while (p && *p && arg_count < 64) {
       char *comma = strchr(p, ',');
       if (comma) *comma = '\\0';
       parse_arg_token(p, &call_args[arg_count].tag, &call_args[arg_count].payload);
@@ -532,9 +532,9 @@ ${packLines.join('\n')}
   ${info.hotSym}(e, NULL, argv_buf, ${info.paramCount}u, &out_val);${retLine}
 }
 ${exportAttr} void tsfg_val_${safeSym}(void *e, uint16_t *out_tag, uint64_t *out_pay, uint32_t argc, const uint16_t *arg_tags, const uint64_t *arg_pays) {
-  TsfgVal argv_buf[32];
+  TsfgVal argv_buf[64];
   memset(argv_buf, 0, sizeof(argv_buf));
-  uint32_t n = argc < 32u ? argc : 32u;
+  uint32_t n = argc < 64u ? argc : 64u;
   for (uint32_t i = 0; i < n; i++) { argv_buf[i].tag = arg_tags[i]; argv_buf[i].payload = arg_pays[i]; }
   TsfgVal out_val = {0, 0, 0, 0};
   ${info.hotSym}(e, NULL, argv_buf, n, &out_val);

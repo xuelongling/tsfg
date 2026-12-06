@@ -236,11 +236,11 @@ struct BorrowVerifier {
       addDiag(diags, "r03-span-escape", "r01-spans", "borrow",
               "non-escaping view cannot escape into array element", e->span);
     }
-    if (e->kind == "array_lit") {
+    if (e->kind == "array_lit" || e->kind == "tuple_lit") {
       for (const auto &el : e->args) {
         if (el && isNonEscapingViewType(el->type)) {
           addDiag(diags, "r03-span-escape", "r01-spans", "borrow",
-                  "non-escaping view cannot be stored in array literal", el->span);
+                  "non-escaping view cannot be stored in array or tuple literal", el->span);
         }
       }
     }
@@ -249,6 +249,16 @@ struct BorrowVerifier {
         if (p.value && isNonEscapingViewType(p.value->type)) {
           addDiag(diags, "r03-span-escape", "r01-spans", "borrow",
                   "non-escaping view cannot be stored in object literal", p.value->span);
+        }
+      }
+    }
+    if ((e->kind == "arr_op" && e->op == "push") ||
+        (e->kind == "map_op" && e->op == "set") ||
+        (e->kind == "set_op" && e->op == "add")) {
+      for (const auto &a : e->args) {
+        if (a && isNonEscapingViewType(a->type)) {
+          addDiag(diags, "r03-span-escape", "r01-spans", "borrow",
+                  "non-escaping view cannot escape into container via '" + e->op + "'", a->span);
         }
       }
     }
@@ -341,6 +351,11 @@ struct BorrowVerifier {
       const auto &after = liveAfter[i];
       if (s.kind == "var") {
         checkExpr(s.expr.get(), after);
+        if (s.captured && (isNonEscapingViewType(s.type) ||
+                           (s.expr && isNonEscapingViewType(s.expr->type)))) {
+          addDiag(diags, "r03-span-escape", "r01-spans", "borrow",
+                  "non-escaping view '" + s.name + "' cannot be captured by a closure", s.span);
+        }
         if (s.expr && (s.expr->kind == "read_span" || s.expr->kind == "mut_span")) {
           std::string rec = unwrapLocalName(s.expr->receiver.get());
           spanOwners[s.name] = rootOwner(rec);

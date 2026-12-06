@@ -15,10 +15,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   compileTsFilesToHir,
+  compileTsSourceToR05Bytecode,
   ensureR05VmBinary,
   runCoreIrUnified,
   runTsOnR05ZigVm,
@@ -33,6 +35,8 @@ import {
   resolveLldLinkExe,
   resolveTempDir,
   resolveWindowsSdkPaths,
+  resolveZigCacheEnv,
+  resolveZigExe,
 } from '../../compiler/tsfg-paths.mjs';
 
 const KITCHEN_SINK_TS = `
@@ -848,4 +852,342 @@ test('M3 Production Drivers Have Zero Legacy JS Scraping or Legacy Lowering Depe
   assert.match(r05Driver, /--tsfg-hir-v1/);
   assert.match(r05Driver, /--tsfg-unified-v1/);
   assert.match(aotDriver, /--emit=obj/);
+});
+
+test('M3 R2 Regressions (H1-H7): tmeta Virtual Path & Globals, Compound elem_set, 18-Arg Calls, 3-Level Closures, Real Span Borrows & Block Release, arr.length Resize & Setters, Optional Chaining & s[i]', async () => {
+  // H1: Virtual filePath preservation & tmeta.globals accuracy
+  {
+    const counterSrc = `
+let count: i32 = 10;
+let scale: f64 = 2.5;
+export function inc(d: i32): i32 {
+  count = count + d;
+  return count;
+}
+`;
+    const compiled = compileTsSourceToR05Bytecode(counterSrc, { filePath: '/src/counter.ts', bytecodeVersion: 3 });
+    assert.equal(compiled.rootFile, '/src/counter.ts');
+    assert.ok(compiled.tmeta.functions.some((f) => f.id === 'fn:/src/counter.ts:inc'), `expected /src/counter.ts fn id, got ${JSON.stringify(compiled.tmeta.functions)}`);
+    assert.ok(Array.isArray(compiled.tmeta.globals) && compiled.tmeta.globals.length === 2, `expected 2 globals in tmeta, got ${JSON.stringify(compiled.tmeta.globals)}`);
+    assert.deepEqual(
+      compiled.tmeta.globals.map((g) => ({ name: g.name, slot: g.slot })),
+      [{ name: 'count', slot: 0 }, { name: 'scale', slot: 1 }],
+    );
+  }
+
+  // H2-H7 Positive Parity Suite (v3 VM === Real tsfg_runtime.lib AOT -O0 & -O2)
+  const paritySrc = `
+class Box {
+  _v: i32 = 10;
+  get val(): i32 { return this._v; }
+  set val(x: i32) { this._v = x; }
+  add(k: i32): i32 { return this._v + k; }
+}
+
+function sum18(
+  a0: i32, a1: i32, a2: i32, a3: i32, a4: i32, a5: i32,
+  a6: i32, a7: i32, a8: i32, a9: i32, a10: i32, a11: i32,
+  a12: i32, a13: i32, a14: i32, a15: i32, a16: i32, a17: i32,
+): i32 {
+  return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9 + a10 + a11 + a12 + a13 + a14 + a15 + a16 + a17;
+}
+
+export function testCompoundElemSet(): i32 {
+  const arr: i32[] = [10, 20];
+  arr[0] += 5;
+  {
+    const sp: Span<i32> = mutSpan(arr, 0, 2);
+    sp[0] += 7;
+    sp[1] *= 3;
+  }
+  return arr[0] * 100 + arr[1]; // 22 * 100 + 60 = 2260
+}
+
+export function test18Args(): i32 {
+  const direct: i32 = sum18(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18); // 171
+  const fnRef = sum18;
+  const indirect: i32 = fnRef(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18); // 171
+  return direct * 1000 + indirect; // 171171
+}
+
+export function testNestedClosures3Level(): i32 {
+  let outer: i32 = 100;
+  // Middle closure has needsEnv=true AND captures=[]!
+  const f1 = (): i32 => {
+    let mid: i32 = 20;
+    const f2 = (): i32 => {
+      outer += 3;
+      return outer + mid;
+    };
+    return f2();
+  };
+  // Middle closure has needsEnv=false AND captures=[]!
+  const f1b = (): i32 => {
+    const f2b = (): i32 => outer + 5;
+    return f2b();
+  };
+  return f1() + f1b(); // (103 + 20) + (103 + 5) = 231
+}
+
+export function testLexicalSpanRelease(): i32 {
+  const arr: i32[] = [10, 20, 30];
+  let acc: i32 = 0;
+  for (let i: i32 = 0; i < 2; i++) {
+    const sp: ReadSpan<i32> = readSpan(arr, 0, 2);
+    acc += sp[0] + sp[1]; // +30 each iter -> 60
+  }
+  arr.push(40); // MUST succeed because loop-body span was released on block exit!
+  for (let i: i32 = 0; i < 3; i++) {
+    const sp2: ReadSpan<i32> = readSpan(arr, 2, 2);
+    acc += sp2[1]; // +40
+    if (i === 0) break; // MUST release sp2 on break!
+  }
+  arr.push(50);
+  try {
+    const sp3: ReadSpan<i32> = readSpan(arr, 0, 1);
+    acc += sp3[0]; // +10
+    throw 1;
+  } catch (e) {
+    arr.push(60); // MUST succeed because try-body span was released on throw!
+  }
+  return acc + toI32(arr.length); // 60 + 40 + 10 + 6 = 116
+}
+
+export function testArrayResizeAndSetter(): i32 {
+  const arr: i32[] = [10, 20, 30, 40];
+  arr.length = 2;
+  const b: Box = new Box();
+  b.val = 42;
+  return b.val + toI32(arr.length) * 100 + arr[0] + arr[1]; // 42 + 200 + 30 = 272
+}
+
+let optSideEffect: i32 = 0;
+function bumpOpt(v: i32): i32 {
+  optSideEffect += 1;
+  return v;
+}
+
+function evalOptCase(
+  a: i32[] | null,
+  s: string | null,
+  b: Box | null,
+  fn: ((x: i32) => i32) | null,
+): i32 {
+  const n1: i32 = a?.[bumpOpt(1)] ?? 1;
+  const n2: i32 = toI32(a?.length ?? 2);
+  const n3: i32 = s?.length ?? 3;
+  const n4: i32 = b?.add(bumpOpt(7)) ?? 4;
+  const n5: i32 = b?.val ?? 5;
+  const n6: i32 = fn?.(bumpOpt(8)) ?? 6;
+  return n1 + n2 + n3 + n4 + n5 + n6;
+}
+
+export function testOptionalChainingAndStrIndex(): i32 {
+  optSideEffect = 0;
+  // Nullish paths MUST return undefined and MUST NOT evaluate arguments (optSideEffect stays 0)!
+  const nullSum: i32 = evalOptCase(null, null, null, null); // 1+2+3+4+5+6 = 21, optSideEffect = 0
+  const afterNullEffects: i32 = optSideEffect;
+
+  // Non-null paths (optSideEffect increments 3 times: bumpOpt(1), bumpOpt(7), bumpOpt(8))
+  const liveArr: i32[] = [11, 22, 33];
+  const liveBox: Box = new Box();
+  const liveFn: (x: i32) => i32 = (x: i32): i32 => x * 3;
+  const liveSum: i32 = evalOptCase(liveArr, "abcd", liveBox, liveFn); // 22+3+4+17+10+24 = 80, optSideEffect = 3
+
+  // String index s[2] -> "c" (charCode 99)
+  const s: string = "abcd";
+  const ch: string = s[2];
+  const chOk: i32 = (ch === "c") ? ch.charCodeAt(0) : -1; // 99
+
+  return nullSum + liveSum + chOk + afterNullEffects * 10000 + optSideEffect * 1000;
+  // 21 + 80 + 99 + 0 + 3000 = 3200!
+}
+
+export function testActiveBorrowConflictTrap(): i32 {
+  const arr: i32[] = [1, 2, 3];
+  const sp: ReadSpan<i32> = readSpan(arr, 0, 2);
+  const v: i32 = sp[0]; // last static use of sp; sp stays in lexical scope until function exit!
+  arr.push(40);         // runtime borrow count is still 1 -> MUST trap TRAP_BORROW_CONFLICT (5) / r01-t-borrow-conflict!
+  return v;
+}
+
+export function testArrayGrowTrap(): i32 {
+  const arr: i32[] = [1, 2];
+  arr.length = 10; // MUST trap TRAP_BOUNDS (4) / r01-t-bounds!
+  return toI32(arr.length);
+}
+
+export function testStringIndexOobTrap(): i32 {
+  const s: string = "abc";
+  const ch: string = s[99]; // MUST trap TRAP_BOUNDS (4) / r01-t-bounds!
+  return ch.length;
+}
+`;
+
+  const positiveCases = [
+    ['testCompoundElemSet', 2260],
+    ['test18Args', 171171],
+    ['testNestedClosures3Level', 231],
+    ['testLexicalSpanRelease', 116],
+    ['testArrayResizeAndSetter', 272],
+    ['testOptionalChainingAndStrIndex', 3200],
+  ];
+
+  for (const [entry, expected] of positiveCases) {
+    const vm = await runTsOnR05ZigVm(paritySrc, { entry, bytecodeVersion: 3 });
+    assert.equal(vm.result.status, 'ok', `VM v3 ${entry} failed: ${JSON.stringify(vm.result)}`);
+    assert.equal(vm.result.i32, expected, `VM v3 ${entry} mismatch`);
+
+    for (const optLevel of [0, 2]) {
+      const aot = await runTsOnWindowsAot(paritySrc, { entry, optLevel, runtimeAbi: 'tsfg_rt', emitPdb: false });
+      assert.equal(aot.result.status, 'ok', `AOT -O${optLevel} ${entry} failed: ${JSON.stringify(aot.result)}`);
+      assert.equal(aot.result.i32, expected, `AOT -O${optLevel} ${entry} mismatch vs expected ${expected}`);
+    }
+  }
+
+  // Negative runtime trap parity (VM v3 === Real tsfg_runtime.lib AOT -O2)
+  const trapCases = [
+    ['testActiveBorrowConflictTrap', 'r01-t-borrow-conflict', 5],
+    ['testArrayGrowTrap', 'r01-t-bounds', 4],
+    ['testStringIndexOobTrap', 'r01-t-bounds', 4],
+  ];
+  for (const [entry, vmCode, aotTrap] of trapCases) {
+    const vm = await runTsOnR05ZigVm(paritySrc, { entry, bytecodeVersion: 3 });
+    assert.equal(vm.result.status, 'trap', `VM v3 ${entry} must trap: ${JSON.stringify(vm.result)}`);
+    assert.equal(vm.result.code, vmCode, `VM v3 ${entry} trap code mismatch`);
+
+    const aot = await runTsOnWindowsAot(paritySrc, { entry, optLevel: 2, runtimeAbi: 'tsfg_rt', emitPdb: false });
+    assert.equal(aot.result.status, 'trap', `AOT ${entry} must trap: ${JSON.stringify(aot.result)}`);
+    assert.equal(aot.result.trap, aotTrap, `AOT ${entry} trap code mismatch: ${JSON.stringify(aot.result)}`);
+  }
+
+  // Follow-up: BorrowVerifier rejects ReadSpan escape into tuple_lit / array push
+  {
+    const coreExe = resolveCoreIrExe();
+    const tupleEscapeHir = {
+      schemaVersion: 'tsfg.hir.v1',
+      target: 'x86_64-pc-windows-msvc',
+      abiHash: 'sha256:00',
+      staticSchemaHash: 'sha256:00',
+      modules: ['/src/tup_esc.ts'],
+      initOrder: [],
+      types: [],
+      globals: [],
+      exports: { esc: 'fn:esc' },
+      functions: [
+        {
+          id: 'fn:esc',
+          name: 'esc',
+          kind: 'function',
+          modulePath: '/src/tup_esc.ts',
+          exported: true,
+          params: [{ name: 'arr', type: 'i32[]' }],
+          returnType: 'void',
+          captures: [],
+          needsEnv: false,
+          ownEnvSlots: [],
+          effects: [],
+          directCalls: [],
+          body: [
+            {
+              kind: 'var', name: 'sp', type: 'ReadSpan<i32>',
+              expr: {
+                kind: 'read_span', type: 'ReadSpan<i32>',
+                receiver: { kind: 'local', name: 'arr', type: 'i32[]' },
+                args: [{ kind: 'int_lit', type: 'i32', intVal: '0' }, { kind: 'int_lit', type: 'i32', intVal: '1' }],
+              },
+            },
+            {
+              kind: 'var', name: 't', type: 'tuple',
+              expr: {
+                kind: 'tuple_lit', type: 'tuple',
+                args: [{ kind: 'local', name: 'sp', type: 'ReadSpan<i32>' }],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const r = spawnSync(coreExe, ['--tsfg-unified-v1', '--emit=bytecode'], {
+      input: JSON.stringify(tupleEscapeHir), encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(r.status, 0, 'BorrowVerifier must reject ReadSpan stored inside tuple_lit');
+    assert.match(r.stderr, /r03-span-escape/);
+  }
+});
+
+test('M3 MLIR --emit=spirv Live Vulkan 1.3 Lavapipe GPU Execution of Real TypeScript @gpu_kernel (saxpy)', async () => {
+  const loaderPath = 'E:\\tsfg-cache\\lavapipe\\vulkan-1.dll';
+  const icdPath = 'E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json';
+  const r11CliSrc = path.join(REPO_ROOT, 'runtime', 'r11-gpu-cli.zig');
+  if (!existsSync(loaderPath) || !existsSync(icdPath) || !existsSync(r11CliSrc)) {
+    return;
+  }
+
+  const gpuCliExe = path.join('E:\\tsfg-build\\m3-core-ir-build', 'tsfg-r11-gpu.exe');
+  if (!existsSync(gpuCliExe)) {
+    const build = spawnSync(
+      resolveZigExe(),
+      ['build-exe', '-O', 'ReleaseSafe', r11CliSrc, `-femit-bin=${gpuCliExe}`],
+      {
+        cwd: REPO_ROOT,
+        encoding: 'utf8',
+        windowsHide: true,
+        env: resolveZigCacheEnv({ VK_ICD_FILENAMES: icdPath }),
+      },
+    );
+    assert.equal(build.status, 0, `zig build-exe r11-gpu-cli.zig failed:\n${build.stderr}`);
+  }
+
+  const workDir = path.join(resolveTempDir('m3-spirv-lavapipe'), `run_${Date.now()}`);
+  await mkdir(workDir, { recursive: true });
+  try {
+    const { hirJson } = compileTsFilesToHir([{ path: '/src/main.ts', content: KITCHEN_SINK_TS }], {
+      rootFile: '/src/main.ts',
+    });
+    const spvPath = path.join(workDir, 'saxpy.spv');
+    const outPath = path.join(workDir, 'saxpy_out.bin');
+    runCoreIrUnified(hirJson, ['--emit=spirv', `--out=${spvPath}`]);
+
+    const count = 128;
+    const hostA = Array.from({ length: count }, (_, i) => Math.fround(i * 0.5 - 10.0));
+    const hostB = Array.from({ length: count }, (_, i) => Math.fround((i % 7) - 3.0));
+    const alpha = 2.0;
+
+    const spec = {
+      loaderPath,
+      icdPath,
+      memoryBudgetBytes: 4 * 1024 * 1024,
+      spirvPath: spvPath,
+      groups: [count / 64, 1, 1],
+      bindings: [
+        { binding: 0, addressSpace: 'storage_readonly', f32Data: hostA },
+        { binding: 1, addressSpace: 'storage_readonly', f32Data: hostB },
+        { binding: 2, addressSpace: 'storage_readwrite', byteSize: count * 4, outputPath: outPath },
+        { binding: 3, addressSpace: 'uniform', f32Data: [alpha, 0.0, 0.0, 0.0] },
+      ],
+    };
+
+    const run = spawnSync(gpuCliExe, ['--dispatch-spec-stdin'], {
+      input: JSON.stringify(spec),
+      encoding: 'utf8',
+      windowsHide: true,
+      env: resolveZigCacheEnv({ VK_ICD_FILENAMES: icdPath }),
+    });
+    assert.equal(run.status, 0, `Lavapipe dispatch of MLIR --emit=spirv saxpy failed:\n${run.stdout}\n${run.stderr}`);
+    const rep = JSON.parse(run.stdout.trim());
+    assert.equal(rep.status, 'ok');
+    assert.match(rep.deviceName, /llvmpipe/i);
+    assert.equal(rep.entryPoint, 'saxpy');
+    assert.deepEqual(rep.workgroupSize, [64, 1, 1]);
+
+    const rawOut = await readFile(outPath);
+    const gpuOut = new Float32Array(rawOut.buffer, rawOut.byteOffset, count);
+    for (let i = 0; i < count; i++) {
+      const expected = Math.max(0.0, Math.fround(Math.fround(hostA[i] * alpha) + hostB[i]));
+      assert.ok(Math.abs(gpuOut[i] - expected) <= 1e-4, `saxpy[${i}] mismatch: gpu=${gpuOut[i]} expected=${expected}`);
+    }
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
 });

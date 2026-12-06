@@ -430,6 +430,80 @@ struct ModuleCompiler {
   // Map static class field "typeId#fieldName" -> global slot
   std::map<std::string, uint32_t> staticFieldGlobalSlot;
   uint32_t totalGlobals = 0;
+  std::vector<bool> fnNeedsEnvParam;
+
+  static void scanEnvAndClosuresInExpr(const HirExpr *e, uint32_t &maxDepth,
+                                       std::vector<std::string> &childIds) {
+    if (!e) return;
+    if (e->kind == "env_var" && e->envDepth > 0) {
+      maxDepth = std::max<uint32_t>(maxDepth, static_cast<uint32_t>(e->envDepth));
+    }
+    if ((e->kind == "closure" || e->kind == "fn_ref") && !e->target.empty()) {
+      childIds.push_back(e->target);
+    }
+    scanEnvAndClosuresInExpr(e->left.get(), maxDepth, childIds);
+    scanEnvAndClosuresInExpr(e->right.get(), maxDepth, childIds);
+    scanEnvAndClosuresInExpr(e->cond.get(), maxDepth, childIds);
+    scanEnvAndClosuresInExpr(e->thenExpr.get(), maxDepth, childIds);
+    scanEnvAndClosuresInExpr(e->elseExpr.get(), maxDepth, childIds);
+    scanEnvAndClosuresInExpr(e->receiver.get(), maxDepth, childIds);
+    for (const auto &a : e->args) scanEnvAndClosuresInExpr(a.get(), maxDepth, childIds);
+    for (const auto &p : e->props) scanEnvAndClosuresInExpr(p.value.get(), maxDepth, childIds);
+  }
+
+  static void scanEnvAndClosuresInStmt(const HirStmt &s, uint32_t &maxDepth,
+                                       std::vector<std::string> &childIds) {
+    scanEnvAndClosuresInExpr(s.expr.get(), maxDepth, childIds);
+    if (s.init) scanEnvAndClosuresInStmt(*s.init, maxDepth, childIds);
+    scanEnvAndClosuresInExpr(s.cond.get(), maxDepth, childIds);
+    scanEnvAndClosuresInExpr(s.update.get(), maxDepth, childIds);
+    for (const auto &st : s.thenStmts) scanEnvAndClosuresInStmt(st, maxDepth, childIds);
+    for (const auto &st : s.elseStmts) scanEnvAndClosuresInStmt(st, maxDepth, childIds);
+    for (const auto &st : s.body) scanEnvAndClosuresInStmt(st, maxDepth, childIds);
+    for (const auto &cs : s.cases) {
+      scanEnvAndClosuresInExpr(cs.test.get(), maxDepth, childIds);
+      for (const auto &st : cs.body) scanEnvAndClosuresInStmt(st, maxDepth, childIds);
+    }
+    for (const auto &st : s.catchBody) scanEnvAndClosuresInStmt(st, maxDepth, childIds);
+    for (const auto &st : s.finallyBody) scanEnvAndClosuresInStmt(st, maxDepth, childIds);
+  }
+
+  void computeTransitiveEnvParams() {
+    const size_t n = prog.functions.size();
+    std::vector<uint32_t> maxOuterDepth(n, 0);
+    std::vector<std::vector<size_t>> children(n);
+    for (size_t i = 0; i < n; ++i) {
+      const auto &fn = prog.functions[i];
+      if (!fn.captures.empty()) maxOuterDepth[i] = 1;
+      std::vector<std::string> childIds;
+      for (const auto &st : fn.body) scanEnvAndClosuresInStmt(st, maxOuterDepth[i], childIds);
+      for (const auto &cid : childIds) {
+        auto it = prog.fnIndexById.find(cid);
+        if (it != prog.fnIndexById.end()) children[i].push_back(it->second);
+      }
+      if (!fn.parentFnId.empty()) {
+        auto pit = prog.fnIndexById.find(fn.parentFnId);
+        if (pit != prog.fnIndexById.end()) children[pit->second].push_back(i);
+      }
+    }
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      for (size_t i = 0; i < n; ++i) {
+        for (size_t c : children[i]) {
+          if (maxOuterDepth[c] > 0) {
+            uint32_t needed = prog.functions[i].needsEnv ? (maxOuterDepth[c] - 1u) : maxOuterDepth[c];
+            if (needed > maxOuterDepth[i]) {
+              maxOuterDepth[i] = needed;
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+    fnNeedsEnvParam.assign(n, false);
+    for (size_t i = 0; i < n; ++i) fnNeedsEnvParam[i] = (maxOuterDepth[i] >= 1u);
+  }
 
   ModuleCompiler(const HirProgram &p, const BytecodeEmitOptions &o)
       : prog(p), opts(o), isV3(o.wireVersion >= 3) {
@@ -448,6 +522,7 @@ struct ModuleCompiler {
       }
     }
     buildTypeTable();
+    computeTransitiveEnvParams();
   }
 
   uint32_t internF64(uint64_t bits) {
@@ -527,6 +602,10 @@ struct ModuleCompiler {
   }
 
   bool fnExpectsEnvParam(const HirFunction &fn) const {
+    auto it = prog.fnIndexById.find(fn.id);
+    if (it != prog.fnIndexById.end() && it->second < fnNeedsEnvParam.size()) {
+      return fnNeedsEnvParam[it->second];
+    }
     return !fn.captures.empty();
   }
 
@@ -535,6 +614,12 @@ struct ModuleCompiler {
     std::vector<size_t> breakPatches;
     std::vector<size_t> continuePatches;
     size_t finallyDepthAtEntry = 0;
+    size_t scopeDepthAtEntry = 1;
+  };
+
+  struct ActiveFinally {
+    const std::vector<HirStmt> *stmts = nullptr;
+    size_t scopeDepthAtTry = 1;
   };
 
   struct FnCompiler {
@@ -547,9 +632,11 @@ struct ModuleCompiler {
     uint16_t thisReg = 0xFFFF;
     std::vector<std::map<std::string, uint16_t>> scopes;
     std::map<std::string, std::string> localTypes;
-    std::vector<uint16_t> activeSpanRegs;
+    std::vector<std::vector<uint16_t>> spanScopes;
+    std::vector<std::vector<uint16_t>> tryOwnedSpansStack;
+    std::vector<size_t> tryScopeDepthStack;
     std::vector<LoopTarget> loopStack;
-    std::vector<const std::vector<HirStmt> *> activeFinallyStack;
+    std::vector<ActiveFinally> activeFinallyStack;
     std::string error;
 
     // ECS query binding context: localVarName -> { colIdx, componentTypeId }
@@ -569,6 +656,7 @@ struct ModuleCompiler {
       out.effectHash = digestOrHash32(f.effectHash.empty() ? f.id + ":eff" : f.effectHash);
       out.captureLayoutHash = digestOrHash32(f.captureLayoutHash.empty() ? f.id + ":cap" : f.captureLayoutHash);
       scopes.emplace_back();
+      spanScopes.emplace_back();
     }
 
     uint16_t allocReg() {
@@ -610,8 +698,15 @@ struct ModuleCompiler {
       out.ops[opIdx].imm32 = static_cast<int32_t>(targetPc);
     }
 
-    void pushScope() { scopes.emplace_back(); }
-    void popScope() {
+    void pushScope() {
+      scopes.emplace_back();
+      spanScopes.emplace_back();
+    }
+    void popScope(const HirSpan &sp = {}) {
+      if (spanScopes.size() > 1) {
+        emitReleaseSpansList(spanScopes.back(), sp);
+        spanScopes.pop_back();
+      }
       if (scopes.size() > 1) scopes.pop_back();
     }
 
@@ -683,10 +778,50 @@ struct ModuleCompiler {
       if (w != 0) emit(OP_INT_WRAP, reg, reg, 0, w, sp);
     }
 
-    void emitSpanReleases(const HirSpan &sp) {
-      for (auto it = activeSpanRegs.rbegin(); it != activeSpanRegs.rend(); ++it) {
+    void emitReleaseSpansList(const std::vector<uint16_t> &regs, const HirSpan &sp) {
+      for (auto it = regs.rbegin(); it != regs.rend(); ++it) {
         emit(OP_SPAN_RELEASE, 0, *it, 0, 0, sp);
       }
+    }
+
+    void emitReleaseSpansDownTo(size_t targetScopeDepth, const HirSpan &sp) {
+      for (size_t d = spanScopes.size(); d-- > targetScopeDepth;) {
+        emitReleaseSpansList(spanScopes[d], sp);
+      }
+    }
+
+    void emitSpanReleases(const HirSpan &sp) {
+      emitReleaseSpansDownTo(0, sp);
+    }
+
+    std::pair<size_t, size_t> emitOptNullCheck(uint16_t recvReg, const HirSpan &sp) {
+      uint16_t uR = allocReg(), nR = allocReg(), eqU = allocReg(), eqN = allocReg();
+      emit(OP_CONST_UNDEF, uR, 0, 0, 0, sp);
+      emit(OP_STRICT_EQ, eqU, recvReg, uR, 0, sp);
+      size_t brNull1 = emit(OP_COND_BR, 0, eqU, 0, 0, sp);
+      emit(OP_CONST_NULL, nR, 0, 0, 0, sp);
+      emit(OP_STRICT_EQ, eqN, recvReg, nR, 0, sp);
+      size_t brNull2 = emit(OP_COND_BR, 0, eqN, 0, 0, sp);
+      return {brNull1, brNull2};
+    }
+
+    void finishOptNullCheck(uint16_t dst, std::pair<size_t, size_t> brs, const HirSpan &sp) {
+      size_t brDone = emit(OP_BR, 0, 0, 0, 0, sp);
+      uint32_t nullPc = curPc();
+      patchJump(brs.first, nullPc);
+      patchJump(brs.second, nullPc);
+      emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+      patchJump(brDone, curPc());
+    }
+
+    void emitStringIndexBoundsChecked(uint16_t dst, uint16_t strReg, uint16_t idxReg, const HirSpan &sp) {
+      // OP_STR_CHAR_CODE_AT enforces exact `0 <= idx < str.length` -> `r01-t-bounds`.
+      uint16_t chk = allocReg();
+      emit(OP_STR_CHAR_CODE_AT, chk, strReg, idxReg, 0, sp);
+      uint16_t one = allocReg(), endIdx = allocReg();
+      emit(OP_CONST_I32, one, 0, 0, 1, sp);
+      emit(OP_ADD_I32, endIdx, idxReg, one, 0, sp);
+      emit(OP_STR_SLICE, dst, strReg, idxReg, static_cast<int32_t>(endIdx), sp);
     }
 
     void emitBinaryOp(uint16_t dst, llvm::StringRef op, llvm::StringRef resType,
@@ -1083,20 +1218,13 @@ struct ModuleCompiler {
           }
         }
         uint16_t recv = compileExpr(e->receiver.get());
-        size_t brNull1 = 0, brNull2 = 0;
+        std::pair<size_t, size_t> optBrs{0, 0};
         bool isOpt = (e->kind == "opt_prop" || e->optional);
-        if (isOpt) {
-          uint16_t uR = allocReg(), nR = allocReg(), eqU = allocReg(), eqN = allocReg();
-          emit(OP_CONST_UNDEF, uR, 0, 0, 0, sp);
-          emit(OP_STRICT_EQ, eqU, recv, uR, 0, sp);
-          brNull1 = emit(OP_COND_BR, 0, eqU, 0, 0, sp);
-          emit(OP_CONST_NULL, nR, 0, 0, 0, sp);
-          emit(OP_STRICT_EQ, eqN, recv, nR, 0, sp);
-          brNull2 = emit(OP_COND_BR, 0, eqN, 0, 0, sp);
-        }
-        if (e->name == "length" && e->receiver && e->receiver->type == "string") {
+        if (isOpt) optBrs = emitOptNullCheck(recv, sp);
+        std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
+        if (e->name == "length" && recvBaseTy == "string") {
           emit(OP_STR_LEN, dst, recv, 0, 0, sp);
-        } else if (e->name == "length" && e->receiver && (isArrayType(e->receiver->type) || isSpanType(e->receiver->type))) {
+        } else if (e->name == "length" && (isArrayType(recvBaseTy) || isSpanType(recvBaseTy))) {
           emit(OP_ARRAY_LEN, dst, recv, 0, 0, sp);
         } else if (!e->target.empty() && mc.prog.fnIndexById.count(e->target)) {
           // Getter call
@@ -1107,14 +1235,7 @@ struct ModuleCompiler {
         } else {
           emit(OP_FIELD_GET, dst, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
         }
-        if (isOpt) {
-          size_t brDone = emit(OP_BR, 0, 0, 0, 0, sp);
-          uint32_t nullPc = curPc();
-          patchJump(brNull1, nullPc);
-          patchJump(brNull2, nullPc);
-          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-          patchJump(brDone, curPc());
-        }
+        if (isOpt) finishOptNullCheck(dst, optBrs, sp);
         return dst;
       }
       if (e->kind == "prop_set") {
@@ -1162,16 +1283,17 @@ struct ModuleCompiler {
       }
       if (e->kind == "elem_get" || e->kind == "opt_elem") {
         uint16_t recv = compileExpr(e->receiver.get());
+        bool isOpt = (e->kind == "opt_elem" || e->optional);
+        std::pair<size_t, size_t> optBrs{0, 0};
+        if (isOpt) optBrs = emitOptNullCheck(recv, sp);
         uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
-        if (e->receiver && e->receiver->type == "string") {
-          uint16_t endIdx = allocReg();
-          uint16_t one = allocReg();
-          emit(OP_CONST_I32, one, 0, 0, 1, sp);
-          emit(OP_ADD_I32, endIdx, idx, one, 0, sp);
-          emit(OP_STR_SLICE, dst, recv, idx, static_cast<int32_t>(endIdx), sp);
+        std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
+        if (recvBaseTy == "string") {
+          emitStringIndexBoundsChecked(dst, recv, idx, sp);
         } else {
           emit(OP_ARRAY_GET, dst, recv, idx, 0, sp);
         }
+        if (isOpt) finishOptNullCheck(dst, optBrs, sp);
         return dst;
       }
       if (e->kind == "elem_set") {
@@ -1282,6 +1404,8 @@ struct ModuleCompiler {
         uint16_t argc = static_cast<uint16_t>(1 + e->args.size());
         uint16_t argBase = allocContig(argc);
         compileExpr(e->receiver.get(), argBase);
+        std::pair<size_t, size_t> optBrs{0, 0};
+        if (e->optional) optBrs = emitOptNullCheck(argBase, sp);
         for (size_t i = 0; i < e->args.size(); ++i) {
           uint16_t v = compileExpr(e->args[i].get());
           emitValueCloneIfNeeded(argBase + 1 + static_cast<uint16_t>(i), v, e->args[i] ? e->args[i]->type : "", e->args[i].get(), sp);
@@ -1305,9 +1429,7 @@ struct ModuleCompiler {
         }
         if (mc.isV3 && overrides.size() > 1) {
           emit(OP_CALL_VTABLE, dst, argBase, argc, e->vtableSlot, sp);
-          return dst;
-        }
-        if (!mc.isV3 && overrides.size() > 1) {
+        } else if (!mc.isV3 && overrides.size() > 1) {
           // v2 dynamic dispatch chain via `get_type_id`
           uint16_t tidReg = allocReg();
           emit(OP_GET_TYPE_ID, tidReg, argBase, 0, 0, sp);
@@ -1328,25 +1450,30 @@ struct ModuleCompiler {
           }
           uint32_t endPc = curPc();
           for (size_t j : doneJumps) patchJump(j, endPc);
-          return dst;
-        }
-        auto fit = mc.prog.fnIndexById.find(e->target);
-        if (fit != mc.prog.fnIndexById.end()) {
-          uint8_t op = (mc.isV3 && mc.opts.useHotCalls) ? OP_CALL_HOT : OP_CALL_METHOD;
-          emit(op, dst, argBase, argc, static_cast<int32_t>(fit->second), sp);
         } else {
-          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          auto fit = mc.prog.fnIndexById.find(e->target);
+          if (fit != mc.prog.fnIndexById.end()) {
+            uint8_t op = (mc.isV3 && mc.opts.useHotCalls) ? OP_CALL_HOT : OP_CALL_METHOD;
+            emit(op, dst, argBase, argc, static_cast<int32_t>(fit->second), sp);
+          } else {
+            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          }
         }
+        if (e->optional) finishOptNullCheck(dst, optBrs, sp);
         return dst;
       }
       if (e->kind == "call_indirect" || e->kind == "opt_call") {
         uint16_t argc = static_cast<uint16_t>(e->args.size());
         uint16_t base = allocContig(static_cast<uint16_t>(1 + argc));
         compileExpr(e->receiver ? e->receiver.get() : e->left.get(), base);
+        bool isOpt = (e->kind == "opt_call" || e->optional);
+        std::pair<size_t, size_t> optBrs{0, 0};
+        if (isOpt) optBrs = emitOptNullCheck(base, sp);
         for (uint16_t i = 0; i < argc; ++i) {
           compileExpr(e->args[i].get(), base + 1 + i);
         }
         emit(OP_CALL_INDIRECT, dst, base, argc, 0, sp);
+        if (isOpt) finishOptNullCheck(dst, optBrs, sp);
         return dst;
       }
       if (e->kind == "non_null") {
@@ -1400,7 +1527,8 @@ struct ModuleCompiler {
         uint16_t ln = compileExpr(e->args.size() > 1 ? e->args[1].get() : nullptr);
         uint8_t op = (e->kind == "mut_span" && mc.isV3) ? OP_SPAN_MUT_NEW : OP_SPAN_NEW;
         emit(op, dst, arr, st, static_cast<int32_t>(ln), sp);
-        activeSpanRegs.push_back(dst);
+        spanScopes.back().push_back(dst);
+        for (auto &trySpans : tryOwnedSpansStack) trySpans.push_back(dst);
         return dst;
       }
       if (e->kind == "string_view") {
@@ -1417,34 +1545,42 @@ struct ModuleCompiler {
           uint16_t l = compileExpr(e->left ? e->left.get() : e->receiver.get());
           uint16_t r = compileExpr(e->right ? e->right.get() : (!e->args.empty() ? e->args[0].get() : nullptr));
           emit(OP_STR_CONCAT, dst, l, r, 0, sp);
-        } else if (e->op == "length") {
-          uint16_t s = compileExpr(e->receiver ? e->receiver.get() : e->left.get());
-          emit(OP_STR_LEN, dst, s, 0, 0, sp);
-        } else if (e->op == "charCodeAt") {
-          uint16_t s = compileExpr(e->receiver.get());
-          uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
-          emit(OP_STR_CHAR_CODE_AT, dst, s, idx, 0, sp);
-        } else if (e->op == "slice" || e->op == "substring") {
-          uint16_t s = compileExpr(e->receiver.get());
-          uint16_t st = compileExpr(e->args.size() > 0 ? e->args[0].get() : nullptr);
-          uint16_t en = allocReg();
-          if (e->args.size() > 1 && e->args[1]) {
-            compileExpr(e->args[1].get(), en);
-          } else {
-            emit(OP_STR_LEN, en, s, 0, 0, sp);
-          }
-          emit(OP_STR_SLICE, dst, s, st, static_cast<int32_t>(en), sp);
         } else if (e->op == "to_string") {
           uint16_t v = compileExpr(e->left ? e->left.get() : e->receiver.get());
           if (mc.isV3) emit(OP_STR_TO_STRING, dst, v, 0, 0, sp);
           else emit(OP_MOV, dst, v, 0, 0, sp);
         } else {
-          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          uint16_t s = compileExpr(e->receiver ? e->receiver.get() : e->left.get());
+          std::pair<size_t, size_t> optBrs{0, 0};
+          if (e->optional) optBrs = emitOptNullCheck(s, sp);
+          if (e->op == "length") {
+            emit(OP_STR_LEN, dst, s, 0, 0, sp);
+          } else if (e->op == "index") {
+            uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+            emitStringIndexBoundsChecked(dst, s, idx, sp);
+          } else if (e->op == "charCodeAt") {
+            uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+            emit(OP_STR_CHAR_CODE_AT, dst, s, idx, 0, sp);
+          } else if (e->op == "slice" || e->op == "substring") {
+            uint16_t st = compileExpr(e->args.size() > 0 ? e->args[0].get() : nullptr);
+            uint16_t en = allocReg();
+            if (e->args.size() > 1 && e->args[1]) {
+              compileExpr(e->args[1].get(), en);
+            } else {
+              emit(OP_STR_LEN, en, s, 0, 0, sp);
+            }
+            emit(OP_STR_SLICE, dst, s, st, static_cast<int32_t>(en), sp);
+          } else {
+            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          }
+          if (e->optional) finishOptNullCheck(dst, optBrs, sp);
         }
         return dst;
       }
       if (e->kind == "arr_op") {
         uint16_t arr = compileExpr(e->receiver.get());
+        std::pair<size_t, size_t> optBrs{0, 0};
+        if (e->optional) optBrs = emitOptNullCheck(arr, sp);
         if (e->op == "length") {
           emit(OP_ARRAY_LEN, dst, arr, 0, 0, sp);
         } else if (e->op == "push") {
@@ -1475,6 +1611,7 @@ struct ModuleCompiler {
         } else {
           emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
         }
+        if (e->optional) finishOptNullCheck(dst, optBrs, sp);
         return dst;
       }
       if (e->kind == "map_op") {
@@ -1674,13 +1811,22 @@ struct ModuleCompiler {
       }
     }
 
-    void runFinallyDownTo(size_t targetDepth) {
+    void runFinallyDownTo(size_t targetDepth, const HirSpan &sp) {
+      size_t releasedDownTo = spanScopes.size();
       for (size_t i = activeFinallyStack.size(); i-- > targetDepth;) {
-        const auto *fin = activeFinallyStack[i];
-        if (fin && !fin->empty()) {
+        const auto &af = activeFinallyStack[i];
+        if (af.scopeDepthAtTry < releasedDownTo) {
+          for (size_t d = releasedDownTo; d-- > af.scopeDepthAtTry;) {
+            emitReleaseSpansList(spanScopes[d], sp);
+          }
+          releasedDownTo = af.scopeDepthAtTry;
+        }
+        if (af.stmts && !af.stmts->empty()) {
           auto saved = activeFinallyStack;
           activeFinallyStack.resize(i);
-          compileStmts(*fin);
+          pushScope();
+          compileStmts(*af.stmts);
+          popScope(sp);
           activeFinallyStack = std::move(saved);
         }
       }
@@ -1721,25 +1867,29 @@ struct ModuleCompiler {
           uint16_t raw = compileExpr(s.expr.get());
           emitValueCloneIfNeeded(retReg, raw, fn.returnType, s.expr.get(), sp);
         }
-        runFinallyDownTo(0);
+        runFinallyDownTo(0, sp);
         emitSpanReleases(sp);
         emit(OP_RET, 0, retReg, 0, 0, sp);
         return;
       }
       if (s.kind == "throw") {
         uint16_t v = compileExpr(s.expr.get());
+        size_t targetDepth = tryScopeDepthStack.empty() ? 0 : tryScopeDepthStack.back();
+        emitReleaseSpansDownTo(targetDepth, sp);
         emit(OP_THROW_EXC, 0, v, 0, 0, sp);
         return;
       }
       if (s.kind == "block") {
         pushScope();
         compileStmts(s.body);
-        popScope();
+        popScope(sp);
         return;
       }
       if (s.kind == "labeled") {
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
+        pushScope();
         compileStmts(s.body);
+        popScope(sp);
         uint32_t endPc = curPc();
         for (size_t bp : loopStack.back().breakPatches) patchJump(bp, endPc);
         loopStack.pop_back();
@@ -1752,7 +1902,7 @@ struct ModuleCompiler {
         size_t brElse = emit(OP_COND_BR, 0, notC, 0, 0, sp);
         pushScope();
         compileStmts(s.thenStmts);
-        popScope();
+        popScope(sp);
         if (s.elseStmts.empty()) {
           patchJump(brElse, curPc());
         } else {
@@ -1760,13 +1910,13 @@ struct ModuleCompiler {
           patchJump(brElse, curPc());
           pushScope();
           compileStmts(s.elseStmts);
-          popScope();
+          popScope(sp);
           patchJump(brEnd, curPc());
         }
         return;
       }
       if (s.kind == "while") {
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
         uint32_t headerPc = curPc();
         emit(OP_FUEL, 0, 2, 0, 0, sp); // Mandatory loop fuel!
         uint16_t c = compileExpr(s.cond.get());
@@ -1775,7 +1925,7 @@ struct ModuleCompiler {
         size_t brExit = emit(OP_COND_BR, 0, notC, 0, 0, sp);
         pushScope();
         compileStmts(s.body);
-        popScope();
+        popScope(sp);
         for (size_t cp : loopStack.back().continuePatches) patchJump(cp, headerPc);
         emit(OP_BR, 0, 0, 0, static_cast<int32_t>(headerPc), sp);
         uint32_t exitPc = curPc();
@@ -1785,12 +1935,12 @@ struct ModuleCompiler {
         return;
       }
       if (s.kind == "do_while") {
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
         uint32_t bodyPc = curPc();
         emit(OP_FUEL, 0, 2, 0, 0, sp);
         pushScope();
         compileStmts(s.body);
-        popScope();
+        popScope(sp);
         uint32_t condPc = curPc();
         for (size_t cp : loopStack.back().continuePatches) patchJump(cp, condPc);
         uint16_t c = compileExpr(s.cond.get());
@@ -1803,7 +1953,7 @@ struct ModuleCompiler {
       if (s.kind == "for") {
         pushScope();
         if (s.init) compileStmt(*s.init);
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
         uint32_t headerPc = curPc();
         emit(OP_FUEL, 0, 2, 0, 0, sp);
         size_t brExit = SIZE_MAX;
@@ -1815,7 +1965,7 @@ struct ModuleCompiler {
         }
         pushScope();
         compileStmts(s.body);
-        popScope();
+        popScope(sp);
         uint32_t updatePc = curPc();
         for (size_t cp : loopStack.back().continuePatches) patchJump(cp, updatePc);
         if (s.update) compileExpr(s.update.get());
@@ -1824,7 +1974,7 @@ struct ModuleCompiler {
         if (brExit != SIZE_MAX) patchJump(brExit, exitPc);
         for (size_t bp : loopStack.back().breakPatches) patchJump(bp, exitPc);
         loopStack.pop_back();
-        popScope();
+        popScope(sp);
         return;
       }
       if (s.kind == "for_of") {
@@ -1834,7 +1984,7 @@ struct ModuleCompiler {
         emit(OP_ARRAY_LEN, len, iter, 0, 0, sp);
         emit(OP_CONST_I32, idx, 0, 0, 0, sp);
         emit(OP_CONST_I32, one, 0, 0, 1, sp);
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
         uint32_t headerPc = curPc();
         emit(OP_FUEL, 0, 2, 0, 0, sp);
         uint16_t cond = allocReg(), notCond = allocReg();
@@ -1847,7 +1997,7 @@ struct ModuleCompiler {
         if (!s.name.empty()) defineLocal(s.name, elem, s.type);
         else if (!s.iterVars.empty()) defineLocal(s.iterVars[0], elem, s.iterTypes.empty() ? "" : s.iterTypes[0]);
         compileStmts(s.body);
-        popScope();
+        popScope(sp);
         uint32_t stepPc = curPc();
         for (size_t cp : loopStack.back().continuePatches) patchJump(cp, stepPc);
         emit(OP_ADD_I32, idx, idx, one, 0, sp);
@@ -1856,7 +2006,7 @@ struct ModuleCompiler {
         patchJump(brExit, exitPc);
         for (size_t bp : loopStack.back().breakPatches) patchJump(bp, exitPc);
         loopStack.pop_back();
-        popScope();
+        popScope(sp);
         return;
       }
       if (s.kind == "ecs_for_query") {
@@ -1868,7 +2018,7 @@ struct ModuleCompiler {
         emit(OP_ARRAY_LEN, len, chunkCtx, 0, 0, sp);
         emit(OP_CONST_I32, row, 0, 0, 0, sp);
         emit(OP_CONST_I32, one, 0, 0, 1, sp);
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
         uint32_t headerPc = curPc();
         emit(OP_FUEL, 0, 2, 0, 0, sp);
         uint16_t cond = allocReg(), notCond = allocReg();
@@ -1880,7 +2030,9 @@ struct ModuleCompiler {
           std::string compTy = (i < s.iterTypes.size()) ? s.iterTypes[i] : "";
           ecsBindings[s.iterVars[i]] = {static_cast<uint16_t>(i), compTy, chunkCtx, row};
         }
+        pushScope();
         compileStmts(s.body);
+        popScope(sp);
         ecsBindings = std::move(savedEcs);
         uint32_t stepPc = curPc();
         for (size_t cp : loopStack.back().continuePatches) patchJump(cp, stepPc);
@@ -1890,12 +2042,12 @@ struct ModuleCompiler {
         patchJump(brExit, exitPc);
         for (size_t bp : loopStack.back().breakPatches) patchJump(bp, exitPc);
         loopStack.pop_back();
-        popScope();
+        popScope(sp);
         return;
       }
       if (s.kind == "switch") {
         uint16_t disc = compileExpr(s.expr.get());
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
         std::vector<size_t> caseBr(s.cases.size(), SIZE_MAX);
         size_t defaultIdx = SIZE_MAX;
         for (size_t i = 0; i < s.cases.size(); ++i) {
@@ -1913,7 +2065,9 @@ struct ModuleCompiler {
           uint32_t cPc = curPc();
           if (i == defaultIdx) patchJump(brDefaultOrEnd, cPc);
           else if (caseBr[i] != SIZE_MAX) patchJump(caseBr[i], cPc);
+          pushScope();
           compileStmts(s.cases[i].body);
+          popScope(sp);
         }
         uint32_t endPc = curPc();
         if (defaultIdx == SIZE_MAX) patchJump(brDefaultOrEnd, endPc);
@@ -1929,7 +2083,8 @@ struct ModuleCompiler {
               if (loopStack[i].label == s.label) { idx = i; break; }
             }
           }
-          runFinallyDownTo(loopStack[idx].finallyDepthAtEntry);
+          runFinallyDownTo(loopStack[idx].finallyDepthAtEntry, sp);
+          emitReleaseSpansDownTo(loopStack[idx].scopeDepthAtEntry, sp);
           size_t j = emit(OP_BR, 0, 0, 0, 0, sp);
           if (s.kind == "break") loopStack[idx].breakPatches.push_back(j);
           else loopStack[idx].continuePatches.push_back(j);
@@ -1938,21 +2093,27 @@ struct ModuleCompiler {
       }
       if (s.kind == "try") {
         bool hasFin = !s.finallyBody.empty();
-        if (hasFin) activeFinallyStack.push_back(&s.finallyBody);
+        size_t tryScopeDepth = spanScopes.size();
+        if (hasFin) activeFinallyStack.push_back({&s.finallyBody, tryScopeDepth});
+        tryScopeDepthStack.push_back(tryScopeDepth);
+        tryOwnedSpansStack.emplace_back();
 
         uint32_t tryStart = curPc();
         pushScope();
         compileStmts(s.body);
-        popScope();
+        popScope(sp);
         uint32_t tryEnd = curPc();
 
+        std::vector<uint16_t> tryBodySpans = std::move(tryOwnedSpansStack.back());
+        tryOwnedSpansStack.pop_back();
+        tryScopeDepthStack.pop_back();
         if (hasFin) activeFinallyStack.pop_back();
 
         // Normal fallthrough from try -> run finally -> jump past handlers!
         if (hasFin) {
           pushScope();
           compileStmts(s.finallyBody);
-          popScope();
+          popScope(sp);
         }
         size_t brAfterTry = emit(OP_BR, 0, 0, 0, 0, sp);
 
@@ -1961,32 +2122,42 @@ struct ModuleCompiler {
           if (tryEnd > tryStart) {
             out.handlers.push_back({tryStart, tryEnd, catchPc, false});
           }
-          if (hasFin) activeFinallyStack.push_back(&s.finallyBody);
+          emitReleaseSpansList(tryBodySpans, sp);
+          if (hasFin) activeFinallyStack.push_back({&s.finallyBody, spanScopes.size()});
+          if (hasFin) tryScopeDepthStack.push_back(spanScopes.size());
+          if (hasFin) tryOwnedSpansStack.emplace_back();
           uint32_t catchBodyStart = curPc();
           pushScope();
           uint16_t excReg = allocReg();
           emit(OP_CATCH_TAKE, excReg, 0, 0, 0, sp);
           if (!s.catchVar.empty()) defineLocal(s.catchVar, excReg, s.catchType);
           compileStmts(s.catchBody);
-          popScope();
+          popScope(sp);
           uint32_t catchBodyEnd = curPc();
-          if (hasFin) activeFinallyStack.pop_back();
+          std::vector<uint16_t> catchBodySpans;
+          if (hasFin) {
+            catchBodySpans = std::move(tryOwnedSpansStack.back());
+            tryOwnedSpansStack.pop_back();
+            tryScopeDepthStack.pop_back();
+            activeFinallyStack.pop_back();
+          }
 
           if (hasFin) {
             pushScope();
             compileStmts(s.finallyBody);
-            popScope();
+            popScope(sp);
           }
           size_t brAfterCatch = emit(OP_BR, 0, 0, 0, 0, sp);
 
           if (hasFin && catchBodyEnd > catchBodyStart) {
             uint32_t finHandlerPc = curPc();
             out.handlers.push_back({catchBodyStart, catchBodyEnd, finHandlerPc, true});
+            emitReleaseSpansList(catchBodySpans, sp);
             uint16_t savedExc = allocReg();
             emit(OP_CATCH_TAKE, savedExc, 0, 0, 0, sp);
             pushScope();
             compileStmts(s.finallyBody);
-            popScope();
+            popScope(sp);
             emit(OP_THROW_EXC, 0, savedExc, 0, 0, sp);
           }
           uint32_t endPc = curPc();
@@ -1997,11 +2168,12 @@ struct ModuleCompiler {
           if (tryEnd > tryStart) {
             out.handlers.push_back({tryStart, tryEnd, finHandlerPc, true});
           }
+          emitReleaseSpansList(tryBodySpans, sp);
           uint16_t savedExc = allocReg();
           emit(OP_CATCH_TAKE, savedExc, 0, 0, 0, sp);
           pushScope();
           compileStmts(s.finallyBody);
-          popScope();
+          popScope(sp);
           emit(OP_THROW_EXC, 0, savedExc, 0, 0, sp);
           patchJump(brAfterTry, curPc());
         } else {
@@ -2293,6 +2465,16 @@ bool emitUnifiedBytecode(const HirProgram &prog, const VerifiedEffects &effects,
     }
   }
 
+  llvm::json::Array globalsArr;
+  for (const auto &g : prog.globals) {
+    globalsArr.push_back(llvm::json::Object{
+        {"id", g.id},
+        {"name", g.name},
+        {"slot", static_cast<int64_t>(g.slotIndex)},
+        {"type", g.type},
+    });
+  }
+
   out.tmetaJson = llvm::json::Object{
       {"family", "tsfg.unified-tmeta"},
       {"schemaVersion", "tsfg.hir.v1"},
@@ -2305,6 +2487,7 @@ bool emitUnifiedBytecode(const HirProgram &prog, const VerifiedEffects &effects,
       {"staticSchemaHash", prog.staticSchemaHash},
       {"codeVersion", static_cast<int64_t>(opts.codeVersion)},
       {"globalCount", static_cast<int64_t>(mc.totalGlobals)},
+      {"globals", std::move(globalsArr)},
       {"initFnIndices", std::move(initIndices)},
       {"exports", std::move(exportsObj)},
       {"functions", std::move(fnsArr)},
