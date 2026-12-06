@@ -89,7 +89,9 @@ export function runGameTick(extra: i32): i32 {
   try {
     throw 33;
   } catch (e) {
-    caught = (e as i32) + 2;
+    if (typeof e === 'number') {
+      caught = toI32(e) + 2;
+    }
   } finally {
     bootVal = bootVal + 1;
   }

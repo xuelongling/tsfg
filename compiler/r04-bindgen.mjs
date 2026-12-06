@@ -2,6 +2,70 @@
 // R04 Single-Source-of-Truth Binding Generator: `.tsfgabi` -> Zig, TypeScript (.d.ts), and C11 (.h).
 // Generates static layout/offset/enum assertions and runtime ABI hash/triple handshake on both sides.
 import { canonical } from './r04-identity.mjs';
+import { queryLlvmDataLayoutAbi, queryTsSourceAbiLayouts } from './r04-abi.mjs';
+
+/**
+ * Verify every non-scalar type layout in `abiPayload` directly against LLVM `DataLayout`
+ * via `tsfg-core-ir.exe --tsfg-unified-v1 --emit=abi` before emitting Zig / C11 / TS bindings.
+ */
+export function verifyBindingsAgainstLlvmDataLayout(abiPayload, opts = {}) {
+  const nonScalars = (abiPayload.types ?? []).filter((t) => t.kind !== 'scalar');
+  if (nonScalars.length === 0) return { ok: true, verifiedCount: 0 };
+  const llvmResp = queryLlvmDataLayoutAbi(
+    {
+      kind: 'tsfg.abi-layout-request',
+      triple: abiPayload.target?.triple ?? 'x86_64-pc-windows-msvc',
+      llvmDataLayout: abiPayload.target?.llvmDataLayout ?? '',
+      types: nonScalars,
+    },
+    opts,
+  );
+  const byName = new Map((llvmResp.types ?? []).map((t) => [t.name, t]));
+  for (const t of nonScalars) {
+    const lt = byName.get(t.name);
+    if (!lt) throw new TypeError(`r04-bindgen-llvm-missing: ${t.name}`);
+    if (lt.byteSize !== t.byteSize || lt.align !== t.align) {
+      throw new TypeError(`r04-bindgen-llvm-mismatch: ${t.name} size/align disagrees with LLVM DataLayout`);
+    }
+    if (t.kind === 'struct') {
+      for (let i = 0; i < (t.fields ?? []).length; i++) {
+        if (lt.fields[i]?.offset !== t.fields[i].offset) {
+          throw new TypeError(`r04-bindgen-llvm-offset: ${t.name}.${t.fields[i].name} offset disagrees with LLVM DataLayout`);
+        }
+      }
+    }
+  }
+  return { ok: true, verifiedCount: nonScalars.length, llvmDataLayout: llvmResp.llvmDataLayout };
+}
+
+/**
+ * Generate Zig, C11, and TypeScript `.d.ts` bindings directly from TypeScript source
+ * using `tsfg-frontend.exe --tsfg-hir-v1` -> `tsfg-core-ir.exe --tsfg-unified-v1 --emit=abi`.
+ */
+export function generateBindingsFromTsSource(tsSource, opts = {}) {
+  const { abiReport } = queryTsSourceAbiLayouts(tsSource, opts);
+  const abiPayload = {
+    abiHash: abiReport.abiHash,
+    callingConvention: 'win64_c',
+    functions: [],
+    target: {
+      llvmDataLayout: abiReport.llvmDataLayout,
+      pointerBits: abiReport.pointerBits,
+      target: abiReport.target,
+      triple: abiReport.triple,
+    },
+    types: abiReport.types.map((t) => ({
+      ...t,
+      kind: (t.kind === 'value' || t.kind === 'component') ? 'struct' : t.kind,
+    })),
+  };
+  return {
+    abiReport,
+    zig: generateZigBindings(abiPayload, { ...opts, verifyLlvm: false }),
+    cHeader: generateCHeader(abiPayload, { ...opts, verifyLlvm: false }),
+    tsDeclarations: generateTsDeclarations(abiPayload, { ...opts, verifyLlvm: false }),
+  };
+}
 
 const ZIG_SCALARS = Object.freeze({
   bool: 'u8', // ABI bool is fixed u8 (0 | 1) per tsfg-architecture.md
@@ -79,6 +143,9 @@ function cTypeName(name, typeMap) {
  * Generate Zig `extern` bindings + `comptime` layout/offset/enum assertions + runtime handshake.
  */
 export function generateZigBindings(abiPayload, opts = {}) {
+  if (opts.verifyLlvm !== false) {
+    verifyBindingsAgainstLlvmDataLayout(abiPayload, opts);
+  }
   const typeMap = new Map(abiPayload.types.map((t) => [t.name, t]));
   const ordered = sortByDependency(abiPayload.types).filter((t) => t.kind !== 'scalar');
   const lines = [
@@ -207,7 +274,10 @@ export function generateZigBindings(abiPayload, opts = {}) {
 /**
  * Generate C11 header (`.h`) with `typedef`s, prototypes, and `_Static_assert`s.
  */
-export function generateCHeader(abiPayload) {
+export function generateCHeader(abiPayload, opts = {}) {
+  if (opts.verifyLlvm !== false) {
+    verifyBindingsAgainstLlvmDataLayout(abiPayload, opts);
+  }
   const typeMap = new Map(abiPayload.types.map((t) => [t.name, t]));
   const ordered = sortByDependency(abiPayload.types).filter((t) => t.kind !== 'scalar');
   const lines = [
@@ -315,7 +385,10 @@ export function generateCHeader(abiPayload) {
 /**
  * Generate tsfg TypeScript declarations (`.d.ts`) + embedded static ABI contract assertions.
  */
-export function generateTsDeclarations(abiPayload) {
+export function generateTsDeclarations(abiPayload, opts = {}) {
+  if (opts.verifyLlvm !== false) {
+    verifyBindingsAgainstLlvmDataLayout(abiPayload, opts);
+  }
   const ordered = sortByDependency(abiPayload.types).filter((t) => t.kind !== 'scalar');
   const lines = [
     '// SPDX-License-Identifier: MIT',

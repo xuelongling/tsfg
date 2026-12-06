@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: MIT
+#include "unified-pipeline.h"
+#include "unified-bytecode.h"
+#include "unified-hir.h"
+#include "unified-mlir-aot.h"
+#include "unified-spirv.h"
+#include "unified-verify.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/Program.h"
+#include "llvm/Support/raw_ostream.h"
+#include <cstdint>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace tsfg::unified {
+
+namespace {
+
+constexpr size_t kMaxUnifiedInputBytes = 32 * 1024 * 1024;
+
+bool readAllStdin(std::string &out, std::string &errOut) {
+  if (llvm::sys::ChangeStdinToBinary()) {
+    errOut = "[tsfg-unified-io] cannot switch stdin to binary mode";
+    return false;
+  }
+  out.clear();
+  char buf[8192];
+  while (true) {
+    std::cin.read(buf, sizeof(buf));
+    std::streamsize n = std::cin.gcount();
+    if (n < 0) {
+      errOut = "[tsfg-unified-io] failed reading stdin";
+      return false;
+    }
+    if (out.size() + static_cast<size_t>(n) > kMaxUnifiedInputBytes) {
+      errOut = "[tsfg-unified-io] stdin input exceeds 32MiB limit";
+      return false;
+    }
+    out.append(buf, static_cast<size_t>(n));
+    if (std::cin.eof()) break;
+    if (!std::cin) {
+      errOut = "[tsfg-unified-io] stream error while reading stdin";
+      return false;
+    }
+  }
+  return true;
+}
+
+bool writeBinaryOutput(llvm::StringRef outPath, const void *data, size_t len, std::string &errOut) {
+  if (!outPath.empty()) {
+    std::ofstream f(outPath.str(), std::ios::binary | std::ios::trunc);
+    if (!f) {
+      errOut = "[tsfg-unified-io] cannot open output file: " + outPath.str();
+      return false;
+    }
+    f.write(static_cast<const char *>(data), static_cast<std::streamsize>(len));
+    if (!f) {
+      errOut = "[tsfg-unified-io] failed writing output file: " + outPath.str();
+      return false;
+    }
+    return true;
+  }
+  if (llvm::sys::ChangeStdoutToBinary()) {
+    errOut = "[tsfg-unified-io] cannot switch stdout to binary mode";
+    return false;
+  }
+  llvm::outs().write(static_cast<const char *>(data), len);
+  llvm::outs().flush();
+  if (llvm::outs().has_error()) {
+    llvm::outs().clear_error();
+    errOut = "[tsfg-unified-io] stdout write error";
+    return false;
+  }
+  return true;
+}
+
+bool writeTextOutput(llvm::StringRef outPath, llvm::StringRef text, std::string &errOut) {
+  return writeBinaryOutput(outPath, text.data(), text.size(), errOut);
+}
+
+bool writeSidecarJson(llvm::StringRef metaPath, const llvm::json::Value &val, std::string &errOut) {
+  if (metaPath.empty()) return true;
+  std::string text = canonicalJson(val) + "\n";
+  return writeBinaryOutput(metaPath, text.data(), text.size(), errOut);
+}
+
+std::string normalizeTargetTripleArg(llvm::StringRef arg) {
+  if (arg == "linux-x86_64-gnu" || arg == "x86_64-unknown-linux-gnu") {
+    return "x86_64-unknown-linux-gnu";
+  }
+  return "x86_64-pc-windows-msvc";
+}
+
+} // namespace
+
+int runUnifiedPipelineCommand(int argc, char **argv) {
+  std::string emitMode = "bytecode";
+  std::string targetTriple = "x86_64-pc-windows-msvc";
+  std::string runtimeAbiStr = "tsfg_rt";
+  std::string outPath;
+  std::string outMetaPath;
+  std::string kernelName;
+  std::string moduleIdOverride;
+  std::string abiHashOverride;
+  std::string staticSchemaHashOverride;
+  int optLevel = 2;
+  uint32_t bytecodeVersion = 3;
+  uint64_t codeVersion = 1;
+  bool useHotCalls = true;
+  bool spirvJson = false;
+
+  for (int i = 2; i < argc; ++i) {
+    llvm::StringRef arg(argv[i]);
+    if (arg.starts_with("--emit=")) {
+      emitMode = arg.drop_front(7).str();
+    } else if (arg == "--emit" && i + 1 < argc) {
+      emitMode = argv[++i];
+    } else if (arg.starts_with("--opt=")) {
+      llvm::StringRef v = arg.drop_front(6);
+      if (v == "O0" || v == "0" || v == "debug") optLevel = 0;
+      else if (v == "O2" || v == "2" || v == "release") optLevel = 2;
+      else {
+        llvm::errs() << "[tsfg-unified-cli] unsupported --opt value: " << v << '\n';
+        return 2;
+      }
+    } else if (arg == "-O0") {
+      optLevel = 0;
+    } else if (arg == "-O2") {
+      optLevel = 2;
+    } else if (arg.starts_with("--target=")) {
+      targetTriple = normalizeTargetTripleArg(arg.drop_front(9));
+    } else if (arg == "--target" && i + 1 < argc) {
+      targetTriple = normalizeTargetTripleArg(argv[++i]);
+    } else if (arg.starts_with("--runtime-abi=")) {
+      runtimeAbiStr = arg.drop_front(14).str();
+    } else if (arg.starts_with("--bytecode-version=")) {
+      unsigned bv = 3;
+      if (arg.drop_front(19).getAsInteger(10, bv) || (bv != 2 && bv != 3)) {
+        llvm::errs() << "[tsfg-unified-cli] --bytecode-version must be 2 or 3\n";
+        return 2;
+      }
+      bytecodeVersion = bv;
+    } else if (arg == "--direct-calls") {
+      useHotCalls = false;
+    } else if (arg == "--hot-calls") {
+      useHotCalls = true;
+    } else if (arg.starts_with("--kernel=")) {
+      kernelName = arg.drop_front(9).str();
+    } else if (arg.starts_with("--out=")) {
+      outPath = arg.drop_front(6).str();
+    } else if (arg == "--out" && i + 1 < argc) {
+      outPath = argv[++i];
+    } else if (arg.starts_with("--out-meta=")) {
+      outMetaPath = arg.drop_front(11).str();
+    } else if (arg == "--out-meta" && i + 1 < argc) {
+      outMetaPath = argv[++i];
+    } else if (arg.starts_with("--code-version=")) {
+      uint64_t cv = 1;
+      if (!arg.drop_front(15).getAsInteger(10, cv)) codeVersion = cv;
+    } else if (arg.starts_with("--module-id=")) {
+      moduleIdOverride = arg.drop_front(12).str();
+    } else if (arg.starts_with("--abi-hash=")) {
+      abiHashOverride = arg.drop_front(11).str();
+    } else if (arg.starts_with("--static-schema-hash=")) {
+      staticSchemaHashOverride = arg.drop_front(21).str();
+    } else if (arg == "--spirv-json") {
+      spirvJson = true;
+    } else {
+      llvm::errs() << "[tsfg-unified-cli] unknown option: " << arg << '\n';
+      return 2;
+    }
+  }
+
+  if (emitMode != "bytecode" && emitMode != "mlir" && emitMode != "llvm-ir" &&
+      emitMode != "obj" && emitMode != "spirv" && emitMode != "abi") {
+    llvm::errs() << "[tsfg-unified-cli] unsupported --emit mode '" << emitMode
+                 << "' (expected bytecode|mlir|llvm-ir|obj|spirv|abi)\n";
+    return 2;
+  }
+
+  std::string stdinBytes;
+  std::string ioErr;
+  if (!readAllStdin(stdinBytes, ioErr)) {
+    llvm::errs() << ioErr << '\n';
+    return 2;
+  }
+
+  // Fast path: standalone R04 ABI spec layout request on `--emit=abi`!
+  if (emitMode == "abi") {
+    llvm::StringRef trimmed(stdinBytes);
+    if (trimmed.size() >= 3 && static_cast<uint8_t>(trimmed[0]) == 0xEF &&
+        static_cast<uint8_t>(trimmed[1]) == 0xBB && static_cast<uint8_t>(trimmed[2]) == 0xBF) {
+      trimmed = trimmed.drop_front(3);
+    }
+    auto parsed = llvm::json::parse(trimmed);
+    if (parsed) {
+      if (const auto *obj = parsed->getAsObject()) {
+        if (obj->getString("kind") == "tsfg.abi-layout-request") {
+          llvm::json::Value abiOut = nullptr;
+          std::string abiErr;
+          if (!computeAbiSpecJson(*obj, abiOut, abiErr)) {
+            llvm::errs() << abiErr << '\n';
+            return 3;
+          }
+          std::string text = canonicalJson(abiOut) + "\n";
+          if (!writeTextOutput(outPath, text, ioErr)) {
+            llvm::errs() << ioErr << '\n';
+            return 2;
+          }
+          return 0;
+        }
+      }
+    }
+  }
+
+  // 1. Parse `tsfg.hir.v1` JSON.
+  HirProgram prog;
+  std::string parseErr;
+  if (!parseHirProgramJson(stdinBytes, prog, parseErr)) {
+    llvm::errs() << parseErr << '\n';
+    return 3;
+  }
+
+  // 2. Interprocedural borrow/escape/stability, effect, and @abi verification!
+  VerifiedEffects effects;
+  std::vector<HirDiagnostic> verifyDiags;
+  if (!verifyUnifiedHir(prog, effects, verifyDiags)) {
+    for (const auto &d : verifyDiags) {
+      llvm::errs() << "[" << d.code << "] " << d.message;
+      if (!d.span.file.empty()) {
+        llvm::errs() << " (" << d.span.file << ":" << d.span.startLine << ":" << d.span.startCol << ")";
+      }
+      llvm::errs() << '\n';
+    }
+    return 3;
+  }
+
+  // 3. Dispatch emission mode.
+  if (emitMode == "abi") {
+    llvm::json::Value abiJson = nullptr;
+    std::string abiErr;
+    if (!emitHirAbiJson(prog, targetTriple, abiJson, abiErr)) {
+      llvm::errs() << abiErr << '\n';
+      return 3;
+    }
+    std::string text = canonicalJson(abiJson) + "\n";
+    if (!writeTextOutput(outPath, text, ioErr)) {
+      llvm::errs() << ioErr << '\n';
+      return 2;
+    }
+    return 0;
+  }
+
+  if (emitMode == "bytecode") {
+    BytecodeEmitOptions bcOpts;
+    bcOpts.wireVersion = bytecodeVersion;
+    bcOpts.codeVersion = codeVersion;
+    bcOpts.useHotCalls = useHotCalls;
+    bcOpts.moduleIdOverride = moduleIdOverride;
+    bcOpts.abiHashOverride = abiHashOverride;
+    bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
+
+    BytecodeEmitResult bcRes;
+    std::string bcErr;
+    if (!emitUnifiedBytecode(prog, effects, bcOpts, bcRes, bcErr)) {
+      llvm::errs() << bcErr << '\n';
+      return 3;
+    }
+    if (!writeSidecarJson(outMetaPath, bcRes.tmetaJson, ioErr)) {
+      llvm::errs() << ioErr << '\n';
+      return 2;
+    }
+    if (!writeBinaryOutput(outPath, bcRes.bytes.data(), bcRes.bytes.size(), ioErr)) {
+      llvm::errs() << ioErr << '\n';
+      return 2;
+    }
+    return 0;
+  }
+
+  if (emitMode == "spirv") {
+    SpirvEmitResult spvRes;
+    std::string spvErr;
+    if (!emitUnifiedSpirv(prog, kernelName, spvRes, spvErr)) {
+      llvm::errs() << spvErr << '\n';
+      return 3;
+    }
+    if (!writeSidecarJson(outMetaPath, spvRes.metadata, ioErr)) {
+      llvm::errs() << ioErr << '\n';
+      return 2;
+    }
+    if (spirvJson) {
+      llvm::json::Array wordArr;
+      wordArr.reserve(spvRes.words.size());
+      for (uint32_t w : spvRes.words) wordArr.push_back(static_cast<int64_t>(w));
+      llvm::json::Value obj = llvm::json::Object{
+          {"metadata", std::move(spvRes.metadata)},
+          {"words", std::move(wordArr)},
+          {"spirvMlir", spvRes.spirvMlirText},
+      };
+      std::string text = canonicalJson(obj) + "\n";
+      if (!writeTextOutput(outPath, text, ioErr)) {
+        llvm::errs() << ioErr << '\n';
+        return 2;
+      }
+      return 0;
+    }
+    // Emit raw little-endian SPIR-V 1.3 binary words (magic 0x07230203)
+    std::vector<uint8_t> rawBytes;
+    rawBytes.reserve(spvRes.words.size() * 4);
+    for (uint32_t w : spvRes.words) {
+      rawBytes.push_back(static_cast<uint8_t>(w & 0xFF));
+      rawBytes.push_back(static_cast<uint8_t>((w >> 8) & 0xFF));
+      rawBytes.push_back(static_cast<uint8_t>((w >> 16) & 0xFF));
+      rawBytes.push_back(static_cast<uint8_t>((w >> 24) & 0xFF));
+    }
+    if (!writeBinaryOutput(outPath, rawBytes.data(), rawBytes.size(), ioErr)) {
+      llvm::errs() << ioErr << '\n';
+      return 2;
+    }
+    return 0;
+  }
+
+  // MLIR / LLVM IR / Native Object emission
+  AotEmitOptions aotOpts;
+  if (emitMode == "mlir") aotOpts.emitKind = AotEmitKind::Mlir;
+  else if (emitMode == "llvm-ir") aotOpts.emitKind = AotEmitKind::LlvmIr;
+  else aotOpts.emitKind = AotEmitKind::Object;
+
+  if (runtimeAbiStr == "common_engine") aotOpts.runtimeAbi = RuntimeAbi::CommonEngine;
+  else if (runtimeAbiStr == "tsfg_rt") aotOpts.runtimeAbi = RuntimeAbi::TsfgRt;
+  else {
+    llvm::errs() << "[tsfg-unified-cli] unsupported --runtime-abi value: " << runtimeAbiStr << '\n';
+    return 2;
+  }
+  aotOpts.targetTriple = targetTriple;
+  aotOpts.optLevel = optLevel;
+  aotOpts.useHotCalls = useHotCalls;
+
+  AotEmitResult aotRes;
+  std::string aotErr;
+  if (!emitUnifiedMlirOrAot(prog, effects, aotOpts, aotRes, aotErr)) {
+    llvm::errs() << aotErr << '\n';
+    return 3;
+  }
+  if (!writeSidecarJson(outMetaPath, aotRes.metadata, ioErr)) {
+    llvm::errs() << ioErr << '\n';
+    return 2;
+  }
+  if (aotOpts.emitKind == AotEmitKind::Object) {
+    if (!writeBinaryOutput(outPath, aotRes.objBytes.data(), aotRes.objBytes.size(), ioErr)) {
+      llvm::errs() << ioErr << '\n';
+      return 2;
+    }
+  } else {
+    if (!writeTextOutput(outPath, aotRes.text, ioErr)) {
+      llvm::errs() << ioErr << '\n';
+      return 2;
+    }
+  }
+  return 0;
+}
+
+} // namespace tsfg::unified

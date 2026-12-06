@@ -1,0 +1,2290 @@
+// SPDX-License-Identifier: MIT
+#include "unified-bytecode.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <set>
+
+namespace tsfg::unified {
+
+namespace {
+
+// Exact TSFGR05B opcodes (v1/v2: 0..105, v3: 106..153).
+enum Op : uint8_t {
+  OP_NOP = 0,
+  OP_FUEL = 1,
+  OP_CONST_I32 = 2,
+  OP_CONST_BOOL = 3,
+  OP_CONST_UNDEF = 4,
+  OP_CONST_NULL = 5,
+  OP_CONST_F64 = 6,
+  OP_MOV = 7,
+
+  OP_ADD_I32 = 10,
+  OP_SUB_I32 = 11,
+  OP_MUL_I32 = 12,
+  OP_DIV_I32 = 13,
+  OP_REM_I32 = 14,
+  OP_NEG_I32 = 15,
+  OP_BIT_AND = 16,
+  OP_BIT_OR = 17,
+  OP_BIT_XOR = 18,
+  OP_SHL_I32 = 19,
+  OP_SHR_I32 = 20,
+  OP_USHR_I32 = 21,
+  OP_LT_I32 = 22,
+  OP_LE_I32 = 23,
+  OP_GT_I32 = 24,
+  OP_GE_I32 = 25,
+
+  OP_ADD_F64 = 26,
+  OP_SUB_F64 = 27,
+  OP_MUL_F64 = 28,
+  OP_DIV_F64 = 29,
+  OP_LT_F64 = 30,
+
+  OP_STRICT_EQ = 31,
+  OP_BOOL_NOT = 32,
+  OP_NARROW_I32 = 33,
+
+  OP_BR = 34,
+  OP_COND_BR = 35,
+  OP_RET = 36,
+
+  OP_CALL_DIRECT = 37,
+  OP_MAKE_CLOSURE = 38,
+  OP_CALL_INDIRECT = 39,
+
+  OP_GLOBAL_GET = 40,
+  OP_GLOBAL_SET = 41,
+
+  OP_NEW_OBJ = 42,
+  OP_CLONE_OBJ = 43,
+  OP_FIELD_GET = 44,
+  OP_FIELD_SET = 45,
+  OP_CALL_METHOD = 46,
+
+  OP_ARRAY_NEW = 47,
+  OP_ARRAY_LEN = 48,
+  OP_ARRAY_GET = 49,
+  OP_ARRAY_SET = 50,
+  OP_SPAN_NEW = 51,
+  OP_SPAN_RELEASE = 52,
+
+  OP_THROW_EXC = 53,
+  OP_CATCH_TAKE = 54,
+  OP_HOST_CALL = 55,
+  OP_GC_SAFEPOINT = 56,
+
+  OP_BIT_NOT = 57,
+  OP_NEG_F64 = 58,
+  OP_LE_F64 = 59,
+  OP_GT_F64 = 60,
+  OP_GE_F64 = 61,
+  OP_ASSERT_NON_NULL = 62,
+  OP_ARRAY_RESIZE = 63,
+  OP_GET_TYPE_ID = 64,
+  OP_MARK_UNINIT = 65,
+  OP_MARK_INIT = 66,
+  OP_CHECK_INIT = 67,
+  OP_NEW_OBJ_DYN = 68,
+  OP_UNREACHABLE_TRAP = 69,
+
+  OP_CONST_STR = 70,
+  OP_STR_LEN = 71,
+  OP_STR_CONCAT = 72,
+  OP_STR_SLICE = 73,
+  OP_STR_CHAR_CODE_AT = 74,
+
+  OP_ADD_DYN = 75,
+  OP_SUB_DYN = 76,
+  OP_MUL_DYN = 77,
+  OP_DIV_DYN = 78,
+  OP_LT_DYN = 79,
+  OP_LE_DYN = 80,
+  OP_GT_DYN = 81,
+  OP_GE_DYN = 82,
+  OP_NEG_DYN = 83,
+
+  OP_CONST_I64 = 84,
+  OP_CONST_U32 = 85,
+  OP_CONST_U64 = 86,
+  OP_CONST_F32 = 87,
+  OP_ADD_I64 = 88,
+  OP_SUB_I64 = 89,
+  OP_MUL_I64 = 90,
+  OP_DIV_I64 = 91,
+  OP_REM_I64 = 92,
+  OP_LT_I64 = 93,
+  OP_LE_I64 = 94,
+  OP_GT_I64 = 95,
+  OP_GE_I64 = 96,
+  OP_DIV_U32 = 97,
+  OP_REM_U32 = 98,
+  OP_LT_U32 = 99,
+  OP_LE_U32 = 100,
+  OP_GT_U32 = 101,
+  OP_GE_U32 = 102,
+  OP_F32_ROUND = 103,
+  OP_INT_WRAP = 104,
+  OP_REM_DYN = 105,
+
+  // --- v3 opcodes (106..153) ---
+  OP_CALL_HOT = 106,
+  OP_CALL_VTABLE = 107,
+  OP_ENV_NEW = 108,
+  OP_ENV_GET = 109,
+  OP_ENV_SET = 110,
+  OP_MAP_NEW = 111,
+  OP_MAP_GET = 112,
+  OP_MAP_SET = 113,
+  OP_MAP_HAS = 114,
+  OP_MAP_DELETE = 115,
+  OP_MAP_SIZE = 116,
+  OP_SET_NEW = 117,
+  OP_SET_ADD = 118,
+  OP_SET_HAS = 119,
+  OP_SET_DELETE = 120,
+  OP_SET_SIZE = 121,
+  OP_ARRAY_PUSH = 122,
+  OP_ARRAY_POP = 123,
+  OP_SPAN_MUT_NEW = 124,
+  OP_SPAN_SET = 125,
+  OP_SHL_I64 = 126,
+  OP_SHR_I64 = 127,
+  OP_USHR_I64 = 128,
+  OP_DIV_U64 = 129,
+  OP_REM_U64 = 130,
+  OP_LT_U64 = 131,
+  OP_LE_U64 = 132,
+  OP_GT_U64 = 133,
+  OP_GE_U64 = 134,
+  OP_ADD_F32 = 135,
+  OP_SUB_F32 = 136,
+  OP_MUL_F32 = 137,
+  OP_DIV_F32 = 138,
+  OP_REM_F32 = 139,
+  OP_NEG_F32 = 140,
+  OP_LT_F32 = 141,
+  OP_LE_F32 = 142,
+  OP_GT_F32 = 143,
+  OP_GE_F32 = 144,
+  OP_MATH_UNARY = 145,
+  OP_MATH_BINARY = 146,
+  OP_CONV_SCALAR = 147,
+  OP_STR_VIEW = 148,
+  OP_STR_TO_STRING = 149,
+  OP_TYPEOF_OP = 150,
+  OP_INSTANCEOF_OP = 151,
+  OP_ECS_COL_GET = 152,
+  OP_ECS_COL_SET = 153,
+};
+
+struct RawOp {
+  uint8_t op = 0;
+  uint16_t dst = 0;
+  uint16_t a = 0;
+  uint16_t b = 0;
+  int32_t imm32 = 0;
+  uint32_t start = 0;
+  uint32_t end = 1;
+};
+
+struct RawHandler {
+  uint32_t tryStart = 0;
+  uint32_t tryEnd = 0;
+  uint32_t handlerPc = 0;
+  bool isFinally = false;
+};
+
+struct RawTypeEntry {
+  uint32_t numericTypeId = 0;
+  uint8_t kind = 0; // 0=class,1=value,2=component,3=struct,4=tuple
+  uint16_t scalarFields = 0;
+  uint16_t refFields = 0;
+  std::vector<uint32_t> vtableFnIndices;
+};
+
+struct RawFn {
+  std::array<uint8_t, 32> functionId{};
+  bool isExported = false;
+  std::string name;
+  std::array<uint8_t, 32> sigHash{};
+  std::array<uint8_t, 32> effectHash{};
+  std::array<uint8_t, 32> captureLayoutHash{};
+  uint16_t paramCount = 0;
+  uint16_t regCount = 0;
+  uint64_t refRegMask = 0;
+  std::vector<RawHandler> handlers;
+  std::vector<RawOp> ops;
+};
+
+void pushU8(std::vector<uint8_t> &buf, uint8_t v) { buf.push_back(v); }
+void pushU16(std::vector<uint8_t> &buf, uint16_t v) {
+  buf.push_back(static_cast<uint8_t>(v & 0xFF));
+  buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+}
+void pushU32(std::vector<uint8_t> &buf, uint32_t v) {
+  for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+}
+void pushI32(std::vector<uint8_t> &buf, int32_t v) { pushU32(buf, static_cast<uint32_t>(v)); }
+void pushU64(std::vector<uint8_t> &buf, uint64_t v) {
+  for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+}
+void pushBytes(std::vector<uint8_t> &buf, const void *p, size_t n) {
+  const auto *b = static_cast<const uint8_t *>(p);
+  buf.insert(buf.end(), b, b + n);
+}
+
+int scalarCodeForConv(llvm::StringRef t) {
+  if (t == "i8") return 0;
+  if (t == "u8") return 1;
+  if (t == "i16") return 2;
+  if (t == "u16") return 3;
+  if (t == "i32") return 4;
+  if (t == "u32") return 5;
+  if (t == "i64") return 6;
+  if (t == "u64") return 7;
+  if (t == "isize") return 8;
+  if (t == "usize") return 9;
+  if (t == "f16") return 10;
+  if (t == "f32") return 11;
+  if (t == "f64" || t == "number") return 12;
+  return 15;
+}
+
+int convKindCode(llvm::StringRef k) {
+  if (k == "wrap") return 1;
+  if (k == "reinterpret") return 2;
+  return 0; // checked
+}
+
+int mathUnaryId(llvm::StringRef op) {
+  if (op == "abs") return 0;
+  if (op == "floor") return 1;
+  if (op == "ceil") return 2;
+  if (op == "round") return 3;
+  if (op == "trunc") return 4;
+  if (op == "sqrt") return 5;
+  if (op == "sin") return 6;
+  if (op == "cos") return 7;
+  if (op == "tan") return 8;
+  if (op == "exp") return 9;
+  if (op == "log") return 10;
+  if (op == "clz32") return 11;
+  return -1;
+}
+
+int mathBinaryId(llvm::StringRef op) {
+  if (op == "min") return 0;
+  if (op == "max") return 1;
+  if (op == "pow") return 2;
+  if (op == "atan2") return 3;
+  if (op == "imul") return 4;
+  return -1;
+}
+
+int32_t intWrapImmForType(llvm::StringRef t) {
+  if (t == "i8") return 8;
+  if (t == "u8") return -8;
+  if (t == "i16") return 16;
+  if (t == "u16") return -16;
+  return 0;
+}
+
+// Strict fuel-stripped CFG verifier matching `r05-bytecode.zig` soundness rules!
+bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, std::string &errOut) {
+  if (fn.ops.empty()) {
+    errOut = "[unified-bc-verify] function '" + fn.name + "' has zero instructions";
+    return false;
+  }
+  if (fn.ops[0].op != OP_FUEL || fn.ops[0].a != 1) {
+    errOut = "[unified-bc-verify] function '" + fn.name + "' missing entry fuel at PC 0";
+    return false;
+  }
+  if (fn.regCount == 0 || fn.regCount > 512) {
+    errOut = "[unified-bc-verify] function '" + fn.name + "' register count out of bounds: " + std::to_string(fn.regCount);
+    return false;
+  }
+  const uint8_t maxOp = (wireVer >= 3) ? 153 : 105;
+  const uint32_t n = static_cast<uint32_t>(fn.ops.size());
+  for (uint32_t pc = 0; pc < n; ++pc) {
+    const auto &ins = fn.ops[pc];
+    if (ins.op > maxOp) {
+      errOut = "[unified-bc-verify] function '" + fn.name + "' opcode " + std::to_string(ins.op) +
+               " exceeds wire version " + std::to_string(wireVer);
+      return false;
+    }
+    if (ins.op == OP_BR || ins.op == OP_COND_BR) {
+      if (ins.imm32 < 0 || static_cast<uint32_t>(ins.imm32) >= n) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid jump target at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+    if (ins.op == OP_CALL_DIRECT || ins.op == OP_CALL_METHOD || ins.op == OP_CALL_HOT) {
+      if (ins.imm32 < 0 || static_cast<uint32_t>(ins.imm32) >= totalFns) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid call target at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+  }
+  uint8_t lastOp = fn.ops.back().op;
+  if (lastOp != OP_RET && lastOp != OP_THROW_EXC && lastOp != OP_UNREACHABLE_TRAP && lastOp != OP_BR) {
+    errOut = "[unified-bc-verify] function '" + fn.name + "' is unterminated";
+    return false;
+  }
+  for (const auto &h : fn.handlers) {
+    if (h.tryStart >= h.tryEnd || h.tryEnd > n || h.handlerPc >= n) {
+      errOut = "[unified-bc-verify] function '" + fn.name + "' invalid exception handler bounds";
+      return false;
+    }
+  }
+
+  // Fuel-stripped 3-color DFS cycle check (rejects ANY cycle lacking an OP_FUEL instruction!).
+  std::vector<uint8_t> color(n, 0); // 0=unvisited, 1=visiting, 2=done
+  std::vector<std::pair<uint32_t, uint32_t>> stack;
+  for (uint32_t start = 0; start < n; ++start) {
+    if (color[start] != 0 || fn.ops[start].op == OP_FUEL) continue;
+    stack.push_back({start, 0});
+    color[start] = 1;
+    while (!stack.empty()) {
+      auto &[u, step] = stack.back();
+      const auto &ins = fn.ops[u];
+      uint32_t succs[2];
+      uint32_t sc = 0;
+      if (ins.op == OP_RET || ins.op == OP_THROW_EXC || ins.op == OP_UNREACHABLE_TRAP) {
+        sc = 0;
+      } else if (ins.op == OP_BR) {
+        succs[sc++] = static_cast<uint32_t>(ins.imm32);
+      } else if (ins.op == OP_COND_BR) {
+        succs[sc++] = static_cast<uint32_t>(ins.imm32);
+        if (u + 1 < n) succs[sc++] = u + 1;
+      } else {
+        if (u + 1 < n) succs[sc++] = u + 1;
+      }
+      if (step < sc) {
+        uint32_t v = succs[step++];
+        if (fn.ops[v].op == OP_FUEL) continue; // fuel edge cuts cycles!
+        if (color[v] == 1) {
+          errOut = "[unified-bc-verify] function '" + fn.name + "' contains unmetered CFG cycle at pc=" + std::to_string(v);
+          return false;
+        }
+        if (color[v] == 0) {
+          color[v] = 1;
+          stack.push_back({v, 0});
+        }
+      } else {
+        color[u] = 2;
+        stack.pop_back();
+      }
+    }
+  }
+  return true;
+}
+
+struct ModuleCompiler {
+  const HirProgram &prog;
+  const BytecodeEmitOptions &opts;
+  bool isV3;
+
+  std::vector<uint64_t> f64Pool;
+  std::map<uint64_t, uint32_t> f64PoolMap;
+
+  std::vector<std::vector<uint16_t>> strPool;
+  std::map<std::vector<uint16_t>, uint32_t> strPoolMap;
+
+  // Derived type metadata
+  std::vector<RawTypeEntry> typeTable;
+  std::map<std::string, uint32_t> typeTableIndexById;
+  std::map<std::string, std::vector<std::string>> subclassesByBase;
+  uint32_t nextCacheSlot = 0;
+
+  // Map static class field "typeId#fieldName" -> global slot
+  std::map<std::string, uint32_t> staticFieldGlobalSlot;
+  uint32_t totalGlobals = 0;
+
+  ModuleCompiler(const HirProgram &p, const BytecodeEmitOptions &o)
+      : prog(p), opts(o), isV3(o.wireVersion >= 3) {
+    totalGlobals = static_cast<uint32_t>(prog.globals.size());
+    for (const auto &g : prog.globals) {
+      if (static_cast<uint32_t>(g.slotIndex + 1) > totalGlobals) {
+        totalGlobals = static_cast<uint32_t>(g.slotIndex + 1);
+      }
+    }
+    for (const auto &td : prog.types) {
+      if (!td.baseClass.empty()) {
+        subclassesByBase[td.baseClass].push_back(td.id);
+      }
+      for (const auto &sf : td.staticFields) {
+        staticFieldGlobalSlot[td.id + "#" + sf.name] = totalGlobals++;
+      }
+    }
+    buildTypeTable();
+  }
+
+  uint32_t internF64(uint64_t bits) {
+    auto it = f64PoolMap.find(bits);
+    if (it != f64PoolMap.end()) return it->second;
+    uint32_t idx = static_cast<uint32_t>(f64Pool.size());
+    f64Pool.push_back(bits);
+    f64PoolMap[bits] = idx;
+    return idx;
+  }
+
+  uint32_t internStr(const std::vector<uint16_t> &units) {
+    auto it = strPoolMap.find(units);
+    if (it != strPoolMap.end()) return it->second;
+    uint32_t idx = static_cast<uint32_t>(strPool.size());
+    strPool.push_back(units);
+    strPoolMap[units] = idx;
+    return idx;
+  }
+
+  uint32_t internStrUtf8(llvm::StringRef s) { return internStr(utf8ToUtf16(s)); }
+
+  void buildTypeTable() {
+    for (const auto &td : prog.types) {
+      RawTypeEntry te;
+      te.numericTypeId = static_cast<uint32_t>(td.numericTypeId);
+      if (td.kind == "class") te.kind = 0;
+      else if (td.kind == "value") te.kind = 1;
+      else if (td.kind == "component") te.kind = 2;
+      else if (td.kind == "tuple") te.kind = 4;
+      else te.kind = 3;
+
+      uint16_t maxFieldCount = static_cast<uint16_t>(td.fields.size());
+      for (const auto &f : td.fields) {
+        if (static_cast<uint16_t>(f.index + 1) > maxFieldCount) {
+          maxFieldCount = static_cast<uint16_t>(f.index + 1);
+        }
+      }
+      uint16_t scalarCount = 0;
+      uint16_t refCount = 0;
+      for (const auto &f : td.fields) {
+        if (isManagedRefType(f.type, prog)) refCount++;
+        else scalarCount++;
+      }
+      if (scalarCount + refCount < maxFieldCount) {
+        scalarCount = maxFieldCount - refCount;
+      }
+      if (scalarCount + refCount == 0) scalarCount = 1;
+      te.scalarFields = scalarCount;
+      te.refFields = refCount;
+
+      int maxSlot = -1;
+      for (const auto &m : td.methods) {
+        if (m.kind == "method" && m.vtableSlot > maxSlot) maxSlot = m.vtableSlot;
+      }
+      if (maxSlot >= 0) {
+        te.vtableFnIndices.assign(static_cast<size_t>(maxSlot + 1), 0xFFFFFFFFu);
+        for (const auto &m : td.methods) {
+          if (m.kind != "method" || m.vtableSlot < 0) continue;
+          auto fit = prog.fnIndexById.find(m.functionId);
+          if (fit != prog.fnIndexById.end()) {
+            te.vtableFnIndices[static_cast<size_t>(m.vtableSlot)] = static_cast<uint32_t>(fit->second);
+          }
+        }
+      }
+      typeTableIndexById[td.id] = static_cast<uint32_t>(typeTable.size());
+      typeTable.push_back(std::move(te));
+    }
+  }
+
+  void collectAllDescendants(const std::string &typeId, std::vector<const HirTypeDecl *> &out) const {
+    if (const auto *td = prog.findType(typeId)) out.push_back(td);
+    auto it = subclassesByBase.find(typeId);
+    if (it != subclassesByBase.end()) {
+      for (const auto &subId : it->second) collectAllDescendants(subId, out);
+    }
+  }
+
+  bool fnExpectsEnvParam(const HirFunction &fn) const {
+    return !fn.captures.empty();
+  }
+
+  struct LoopTarget {
+    std::string label;
+    std::vector<size_t> breakPatches;
+    std::vector<size_t> continuePatches;
+    size_t finallyDepthAtEntry = 0;
+  };
+
+  struct FnCompiler {
+    ModuleCompiler &mc;
+    const HirFunction &fn;
+    RawFn out;
+    uint16_t nextReg = 0;
+    uint16_t parentEnvReg = 0xFFFF;
+    uint16_t ownEnvReg = 0xFFFF;
+    uint16_t thisReg = 0xFFFF;
+    std::vector<std::map<std::string, uint16_t>> scopes;
+    std::map<std::string, std::string> localTypes;
+    std::vector<uint16_t> activeSpanRegs;
+    std::vector<LoopTarget> loopStack;
+    std::vector<const std::vector<HirStmt> *> activeFinallyStack;
+    std::string error;
+
+    // ECS query binding context: localVarName -> { colIdx, componentTypeId }
+    struct EcsVarBinding {
+      uint16_t colIdx = 0;
+      std::string compTypeId;
+      uint16_t chunkCtxReg = 0;
+      uint16_t rowReg = 0;
+    };
+    std::map<std::string, EcsVarBinding> ecsBindings;
+
+    FnCompiler(ModuleCompiler &m, const HirFunction &f) : mc(m), fn(f) {
+      out.functionId = digestOrHash32(f.id);
+      out.isExported = f.exported;
+      out.name = f.name;
+      out.sigHash = digestOrHash32(f.signatureHash.empty() ? f.signatureKey : f.signatureHash);
+      out.effectHash = digestOrHash32(f.effectHash.empty() ? f.id + ":eff" : f.effectHash);
+      out.captureLayoutHash = digestOrHash32(f.captureLayoutHash.empty() ? f.id + ":cap" : f.captureLayoutHash);
+      scopes.emplace_back();
+    }
+
+    uint16_t allocReg() {
+      if (nextReg >= 510) {
+        error = "[unified-bc-regs] register limit (512) exceeded in function '" + fn.name + "'";
+        return 510;
+      }
+      return nextReg++;
+    }
+
+    uint16_t allocContig(uint16_t count) {
+      if (count == 0) return nextReg;
+      if (nextReg + count >= 510) {
+        error = "[unified-bc-regs] register limit (512) exceeded in function '" + fn.name + "'";
+        return 0;
+      }
+      uint16_t base = nextReg;
+      nextReg += count;
+      return base;
+    }
+
+    size_t emit(uint8_t op, uint16_t dst, uint16_t a, uint16_t b, int32_t imm32, const HirSpan &sp) {
+      RawOp ro;
+      ro.op = op;
+      ro.dst = dst;
+      ro.a = a;
+      ro.b = b;
+      ro.imm32 = imm32;
+      ro.start = sp.start >= 0 ? static_cast<uint32_t>(sp.start) : 0;
+      ro.end = (sp.end > sp.start) ? static_cast<uint32_t>(sp.end) : ro.start + 1;
+      size_t idx = out.ops.size();
+      out.ops.push_back(ro);
+      return idx;
+    }
+
+    uint32_t curPc() const { return static_cast<uint32_t>(out.ops.size()); }
+
+    void patchJump(size_t opIdx, uint32_t targetPc) {
+      out.ops[opIdx].imm32 = static_cast<int32_t>(targetPc);
+    }
+
+    void pushScope() { scopes.emplace_back(); }
+    void popScope() {
+      if (scopes.size() > 1) scopes.pop_back();
+    }
+
+    uint16_t lookupLocal(const std::string &name) const {
+      for (auto it = scopes.rbegin(); it != scopes.rend(); ++it) {
+        auto f = it->find(name);
+        if (f != it->end()) return f->second;
+      }
+      return 0xFFFF;
+    }
+
+    void defineLocal(const std::string &name, uint16_t reg, const std::string &ty) {
+      scopes.back()[name] = reg;
+      localTypes[name] = ty;
+    }
+
+    uint16_t currentClosureEnvReg() const {
+      if (ownEnvReg != 0xFFFF) return ownEnvReg;
+      return parentEnvReg;
+    }
+
+    void emitEnvRead(uint16_t dst, int32_t envDepth, int32_t envSlot, const HirSpan &sp) {
+      if (mc.isV3) {
+        if (envDepth == 0) {
+          emit(OP_ENV_GET, dst, ownEnvReg, 0, envSlot, sp);
+        } else {
+          emit(OP_ENV_GET, dst, parentEnvReg, static_cast<uint16_t>(envDepth - 1), envSlot, sp);
+        }
+        return;
+      }
+      // v2 compatibility: env is an object with parent at field 0, slots at field 1 + slotIdx
+      uint16_t cur = (envDepth == 0) ? ownEnvReg : parentEnvReg;
+      for (int32_t hop = 1; hop < envDepth; ++hop) {
+        uint16_t next = allocReg();
+        emit(OP_FIELD_GET, next, cur, 0, static_cast<int32_t>(mc.nextCacheSlot++), sp);
+        cur = next;
+      }
+      emit(OP_FIELD_GET, dst, cur, static_cast<uint16_t>(1 + envSlot), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+    }
+
+    void emitEnvWrite(uint16_t valReg, int32_t envDepth, int32_t envSlot, const HirSpan &sp) {
+      if (mc.isV3) {
+        if (envDepth == 0) {
+          emit(OP_ENV_SET, valReg, ownEnvReg, 0, envSlot, sp);
+        } else {
+          emit(OP_ENV_SET, valReg, parentEnvReg, static_cast<uint16_t>(envDepth - 1), envSlot, sp);
+        }
+        return;
+      }
+      uint16_t cur = (envDepth == 0) ? ownEnvReg : parentEnvReg;
+      for (int32_t hop = 1; hop < envDepth; ++hop) {
+        uint16_t next = allocReg();
+        emit(OP_FIELD_GET, next, cur, 0, static_cast<int32_t>(mc.nextCacheSlot++), sp);
+        cur = next;
+      }
+      emit(OP_FIELD_SET, valReg, cur, static_cast<uint16_t>(1 + envSlot), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+    }
+
+    void emitValueCloneIfNeeded(uint16_t dst, uint16_t src, const std::string &type, const HirExpr *srcExpr, const HirSpan &sp) {
+      if (isValueType(type, mc.prog) && (!srcExpr || srcExpr->kind != "new")) {
+        emit(OP_CLONE_OBJ, dst, src, 0, 0, sp);
+      } else if (dst != src) {
+        emit(OP_MOV, dst, src, 0, 0, sp);
+      }
+    }
+
+    void emitSubIntWrapIfNeeded(uint16_t reg, llvm::StringRef type, const HirSpan &sp) {
+      int32_t w = intWrapImmForType(type);
+      if (w != 0) emit(OP_INT_WRAP, reg, reg, 0, w, sp);
+    }
+
+    void emitSpanReleases(const HirSpan &sp) {
+      for (auto it = activeSpanRegs.rbegin(); it != activeSpanRegs.rend(); ++it) {
+        emit(OP_SPAN_RELEASE, 0, *it, 0, 0, sp);
+      }
+    }
+
+    void emitBinaryOp(uint16_t dst, llvm::StringRef op, llvm::StringRef resType,
+                      llvm::StringRef lhsType, llvm::StringRef rhsType,
+                      uint16_t lReg, uint16_t rReg, const HirSpan &sp) {
+      // Equality
+      if (op == "===" || op == "==" || op == "!==" || op == "!=") {
+        int32_t isNeq = (op == "!==" || op == "!=") ? 1 : 0;
+        emit(OP_STRICT_EQ, dst, lReg, rReg, isNeq, sp);
+        return;
+      }
+
+      // String concatenation
+      if (op == "+" && (resType == "string" || lhsType == "string" || rhsType == "string")) {
+        emit(OP_STR_CONCAT, dst, lReg, rReg, 0, sp);
+        return;
+      }
+
+      llvm::StringRef opType = (op == "<" || op == "<=" || op == ">" || op == ">=") ? lhsType : resType;
+      if (opType.empty() || isUnionType(opType)) opType = lhsType;
+
+      // f32
+      if (opType == "f32") {
+        if (mc.isV3) {
+          if (op == "+") { emit(OP_ADD_F32, dst, lReg, rReg, 0, sp); return; }
+          if (op == "-") { emit(OP_SUB_F32, dst, lReg, rReg, 0, sp); return; }
+          if (op == "*") { emit(OP_MUL_F32, dst, lReg, rReg, 0, sp); return; }
+          if (op == "/") { emit(OP_DIV_F32, dst, lReg, rReg, 0, sp); return; }
+          if (op == "%") { emit(OP_REM_F32, dst, lReg, rReg, 0, sp); return; }
+          if (op == "<") { emit(OP_LT_F32, dst, lReg, rReg, 0, sp); return; }
+          if (op == "<=") { emit(OP_LE_F32, dst, lReg, rReg, 0, sp); return; }
+          if (op == ">") { emit(OP_GT_F32, dst, lReg, rReg, 0, sp); return; }
+          if (op == ">=") { emit(OP_GE_F32, dst, lReg, rReg, 0, sp); return; }
+        } else {
+          // v2 compat: compute with strict f64 ops + f32_round!
+          if (op == "+") { emit(OP_ADD_DYN, dst, lReg, rReg, 0, sp); emit(OP_F32_ROUND, dst, dst, 0, 0, sp); return; }
+          if (op == "-") { emit(OP_SUB_DYN, dst, lReg, rReg, 0, sp); emit(OP_F32_ROUND, dst, dst, 0, 0, sp); return; }
+          if (op == "*") { emit(OP_MUL_DYN, dst, lReg, rReg, 0, sp); emit(OP_F32_ROUND, dst, dst, 0, 0, sp); return; }
+          if (op == "/") { emit(OP_DIV_DYN, dst, lReg, rReg, 0, sp); emit(OP_F32_ROUND, dst, dst, 0, 0, sp); return; }
+          if (op == "%") { emit(OP_REM_DYN, dst, lReg, rReg, 0, sp); emit(OP_F32_ROUND, dst, dst, 0, 0, sp); return; }
+          if (op == "<") { emit(OP_LT_DYN, dst, lReg, rReg, 0, sp); return; }
+          if (op == "<=") { emit(OP_LE_DYN, dst, lReg, rReg, 0, sp); return; }
+          if (op == ">") { emit(OP_GT_DYN, dst, lReg, rReg, 0, sp); return; }
+          if (op == ">=") { emit(OP_GE_DYN, dst, lReg, rReg, 0, sp); return; }
+        }
+      }
+
+      // f64 / number
+      if (opType == "f64" || opType == "number") {
+        if (op == "+") { emit(OP_ADD_F64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "-") { emit(OP_SUB_F64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "*") { emit(OP_MUL_F64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "/") { emit(OP_DIV_F64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "%") { emit(OP_REM_DYN, dst, lReg, rReg, 0, sp); return; }
+        if (op == "<") { emit(OP_LT_F64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "<=") { emit(OP_LE_F64, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">") { emit(OP_GT_F64, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">=") { emit(OP_GE_F64, dst, lReg, rReg, 0, sp); return; }
+      }
+
+      // u64 / usize
+      if (opType == "u64" || opType == "usize") {
+        if (op == "+") { emit(OP_ADD_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "-") { emit(OP_SUB_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "*") { emit(OP_MUL_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "/") { emit(mc.isV3 ? OP_DIV_U64 : OP_DIV_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "%") { emit(mc.isV3 ? OP_REM_U64 : OP_REM_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "<") { emit(mc.isV3 ? OP_LT_U64 : OP_LT_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "<=") { emit(mc.isV3 ? OP_LE_U64 : OP_LE_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">") { emit(mc.isV3 ? OP_GT_U64 : OP_GT_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">=") { emit(mc.isV3 ? OP_GE_U64 : OP_GE_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "<<") { emit(mc.isV3 ? OP_SHL_I64 : OP_SHL_I32, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">>") { emit(mc.isV3 ? OP_USHR_I64 : OP_USHR_I32, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">>>") { emit(mc.isV3 ? OP_USHR_I64 : OP_USHR_I32, dst, lReg, rReg, 0, sp); return; }
+      }
+
+      // i64 / isize
+      if (opType == "i64" || opType == "isize") {
+        if (op == "+") { emit(OP_ADD_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "-") { emit(OP_SUB_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "*") { emit(OP_MUL_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "/") { emit(OP_DIV_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "%") { emit(OP_REM_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "<") { emit(OP_LT_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "<=") { emit(OP_LE_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">") { emit(OP_GT_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">=") { emit(OP_GE_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "<<") { emit(mc.isV3 ? OP_SHL_I64 : OP_SHL_I32, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">>") { emit(mc.isV3 ? OP_SHR_I64 : OP_SHR_I32, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">>>") { emit(mc.isV3 ? OP_USHR_I64 : OP_USHR_I32, dst, lReg, rReg, 0, sp); return; }
+      }
+
+      // u32 / u8 / u16
+      if (opType == "u32" || opType == "u8" || opType == "u16") {
+        if (op == "+") { emit(OP_ADD_I32, dst, lReg, rReg, 0, sp); emit(OP_INT_WRAP, dst, dst, 0, opType == "u32" ? -32 : intWrapImmForType(opType), sp); return; }
+        if (op == "-") { emit(OP_SUB_I32, dst, lReg, rReg, 0, sp); emit(OP_INT_WRAP, dst, dst, 0, opType == "u32" ? -32 : intWrapImmForType(opType), sp); return; }
+        if (op == "*") { emit(OP_MUL_I32, dst, lReg, rReg, 0, sp); emit(OP_INT_WRAP, dst, dst, 0, opType == "u32" ? -32 : intWrapImmForType(opType), sp); return; }
+        if (op == "/") { emit(OP_DIV_U32, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
+        if (op == "%") { emit(OP_REM_U32, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
+        if (op == "<") { emit(OP_LT_U32, dst, lReg, rReg, 0, sp); return; }
+        if (op == "<=") { emit(OP_LE_U32, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">") { emit(OP_GT_U32, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">=") { emit(OP_GE_U32, dst, lReg, rReg, 0, sp); return; }
+      }
+
+      // i32 / i8 / i16 / bitwise
+      if (op == "&") { emit(OP_BIT_AND, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
+      if (op == "|") { emit(OP_BIT_OR, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
+      if (op == "^") { emit(OP_BIT_XOR, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
+      if (op == "<<" || op == ">>" || op == ">>>") {
+        // R01 spec: shift count must be in 0..31 (unsigned < 32), otherwise trap!
+        uint16_t lim = allocReg(), inRange = allocReg();
+        emit(OP_CONST_U32, lim, 0, 0, 32, sp);
+        emit(OP_LT_U32, inRange, rReg, lim, 0, sp);
+        size_t brOk = emit(OP_COND_BR, 0, inRange, 0, 0, sp);
+        emit(OP_UNREACHABLE_TRAP, 0, 0, 0, 0, sp);
+        patchJump(brOk, curPc());
+        if (op == "<<") emit(OP_SHL_I32, dst, lReg, rReg, 0, sp);
+        else if (op == ">>>" || opType == "u32" || opType == "u16" || opType == "u8") emit(OP_USHR_I32, dst, lReg, rReg, 0, sp);
+        else emit(OP_SHR_I32, dst, lReg, rReg, 0, sp);
+        emitSubIntWrapIfNeeded(dst, opType, sp);
+        return;
+      }
+
+      if (opType == "i32" || opType == "i8" || opType == "i16") {
+        if (op == "+") { emit(OP_ADD_I32, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
+        if (op == "-") { emit(OP_SUB_I32, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
+        if (op == "*") { emit(OP_MUL_I32, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
+        if (op == "/") { emit(OP_DIV_I32, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
+        if (op == "%") { emit(OP_REM_I32, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
+        if (op == "<") { emit(OP_LT_I32, dst, lReg, rReg, 0, sp); return; }
+        if (op == "<=") { emit(OP_LE_I32, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">") { emit(OP_GT_I32, dst, lReg, rReg, 0, sp); return; }
+        if (op == ">=") { emit(OP_GE_I32, dst, lReg, rReg, 0, sp); return; }
+      }
+
+      // Dynamic / union numeric fallback
+      if (op == "+") { emit(OP_ADD_DYN, dst, lReg, rReg, 0, sp); return; }
+      if (op == "-") { emit(OP_SUB_DYN, dst, lReg, rReg, 0, sp); return; }
+      if (op == "*") { emit(OP_MUL_DYN, dst, lReg, rReg, 0, sp); return; }
+      if (op == "/") { emit(OP_DIV_DYN, dst, lReg, rReg, 0, sp); return; }
+      if (op == "%") { emit(OP_REM_DYN, dst, lReg, rReg, 0, sp); return; }
+      if (op == "<") { emit(OP_LT_DYN, dst, lReg, rReg, 0, sp); return; }
+      if (op == "<=") { emit(OP_LE_DYN, dst, lReg, rReg, 0, sp); return; }
+      if (op == ">") { emit(OP_GT_DYN, dst, lReg, rReg, 0, sp); return; }
+      if (op == ">=") { emit(OP_GE_DYN, dst, lReg, rReg, 0, sp); return; }
+      emit(OP_ADD_DYN, dst, lReg, rReg, 0, sp);
+    }
+
+    uint16_t compileExpr(const HirExpr *e, uint16_t preferredDst = 0xFFFF) {
+      uint16_t dst = (preferredDst != 0xFFFF) ? preferredDst : allocReg();
+      if (!e) {
+        emit(OP_CONST_UNDEF, dst, 0, 0, 0, fn.span);
+        return dst;
+      }
+      const auto &sp = e->span;
+
+      if (e->kind == "undef") {
+        emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        return dst;
+      }
+      if (e->kind == "null") {
+        emit(OP_CONST_NULL, dst, 0, 0, 0, sp);
+        return dst;
+      }
+      if (e->kind == "bool_lit") {
+        emit(OP_CONST_BOOL, dst, 0, 0, e->boolVal ? 1 : 0, sp);
+        return dst;
+      }
+      if (e->kind == "int_lit") {
+        if (e->type == "i64" || e->type == "isize") {
+          uint64_t bits = static_cast<uint64_t>(parseInt64Val(e->intVal));
+          uint32_t idx = mc.internF64(bits);
+          emit(OP_CONST_I64, dst, 0, 0, static_cast<int32_t>(idx), sp);
+        } else if (e->type == "u64" || e->type == "usize") {
+          uint64_t bits = parseUint64Val(e->intVal);
+          uint32_t idx = mc.internF64(bits);
+          emit(OP_CONST_U64, dst, 0, 0, static_cast<int32_t>(idx), sp);
+        } else if (e->type == "u32") {
+          uint32_t u = static_cast<uint32_t>(parseUint64Val(e->intVal));
+          emit(OP_CONST_U32, dst, 0, 0, static_cast<int32_t>(u), sp);
+        } else if (e->type == "u8" || e->type == "u16") {
+          uint32_t u = static_cast<uint32_t>(parseUint64Val(e->intVal));
+          emit(OP_CONST_U32, dst, 0, 0, static_cast<int32_t>(u), sp);
+          emitSubIntWrapIfNeeded(dst, e->type, sp);
+        } else if (e->type == "f32") {
+          uint32_t bits = parseFloat32Bits(*e);
+          emit(OP_CONST_F32, dst, 0, 0, static_cast<int32_t>(bits), sp);
+        } else if (e->type == "f64" || e->type == "number") {
+          uint64_t bits = parseFloat64Bits(*e);
+          uint32_t idx = mc.internF64(bits);
+          emit(OP_CONST_F64, dst, 0, 0, static_cast<int32_t>(idx), sp);
+        } else {
+          int32_t v = static_cast<int32_t>(parseInt64Val(e->intVal));
+          emit(OP_CONST_I32, dst, 0, 0, v, sp);
+          emitSubIntWrapIfNeeded(dst, e->type, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "float_lit") {
+        if (e->type == "f32") {
+          uint32_t bits = parseFloat32Bits(*e);
+          emit(OP_CONST_F32, dst, 0, 0, static_cast<int32_t>(bits), sp);
+        } else {
+          uint64_t bits = parseFloat64Bits(*e);
+          uint32_t idx = mc.internF64(bits);
+          emit(OP_CONST_F64, dst, 0, 0, static_cast<int32_t>(idx), sp);
+        }
+        return dst;
+      }
+      if (e->kind == "str_lit") {
+        std::vector<uint16_t> units = e->codeUnits.empty() && !e->strVal.empty()
+                                          ? utf8ToUtf16(e->strVal)
+                                          : e->codeUnits;
+        uint32_t idx = mc.internStr(units);
+        emit(OP_CONST_STR, dst, 0, 0, static_cast<int32_t>(idx), sp);
+        return dst;
+      }
+      if (e->kind == "this") {
+        uint16_t r = (thisReg != 0xFFFF) ? thisReg : lookupLocal("this");
+        if (r != 0xFFFF) {
+          if (preferredDst == 0xFFFF) return r;
+          emit(OP_MOV, dst, r, 0, 0, sp);
+        } else {
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "local") {
+        uint16_t r = lookupLocal(e->name);
+        if (r != 0xFFFF) {
+          if (preferredDst == 0xFFFF) return r;
+          emit(OP_MOV, dst, r, 0, 0, sp);
+        } else {
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "env_var") {
+        emitEnvRead(dst, e->envDepth, e->envSlot, sp);
+        return dst;
+      }
+      if (e->kind == "global") {
+        uint32_t slot = 0;
+        if (const auto *g = mc.prog.findGlobal(e->target)) slot = static_cast<uint32_t>(g->slotIndex);
+        else {
+          auto it = mc.staticFieldGlobalSlot.find(e->target);
+          if (it != mc.staticFieldGlobalSlot.end()) slot = it->second;
+        }
+        emit(OP_GLOBAL_GET, dst, 0, 0, static_cast<int32_t>(slot), sp);
+        return dst;
+      }
+      if (e->kind == "fn_ref" || e->kind == "closure") {
+        auto fit = mc.prog.fnIndexById.find(e->target);
+        if (fit == mc.prog.fnIndexById.end()) {
+          error = "[unified-bc-fn] unknown closure/fn_ref target: " + e->target;
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        const auto &targetFn = mc.prog.functions[fit->second];
+        uint16_t envR = mc.fnExpectsEnvParam(targetFn) ? currentClosureEnvReg() : 0xFFFF;
+        emit(OP_MAKE_CLOSURE, dst, envR, 0, static_cast<int32_t>(fit->second), sp);
+        return dst;
+      }
+      if (e->kind == "unary") {
+        if (e->op == "++" || e->op == "--") {
+          // Prefix/postfix increment or decrement
+          uint16_t oldVal = compileExpr(e->left.get());
+          uint16_t one = allocReg();
+          if (e->type == "f64" || e->type == "number") {
+            uint64_t bits = 0x3ff0000000000000ULL;
+            emit(OP_CONST_F64, one, 0, 0, static_cast<int32_t>(mc.internF64(bits)), sp);
+          } else if (e->type == "f32") {
+            emit(OP_CONST_F32, one, 0, 0, 0x3f800000, sp);
+          } else if (e->type == "i64" || e->type == "isize") {
+            emit(OP_CONST_I64, one, 0, 0, static_cast<int32_t>(mc.internF64(1ULL)), sp);
+          } else if (e->type == "u64" || e->type == "usize") {
+            emit(OP_CONST_U64, one, 0, 0, static_cast<int32_t>(mc.internF64(1ULL)), sp);
+          } else if (e->type == "u32") {
+            emit(OP_CONST_U32, one, 0, 0, 1, sp);
+          } else {
+            emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          }
+          uint16_t newVal = allocReg();
+          emitBinaryOp(newVal, e->op == "++" ? "+" : "-", e->type, e->type, e->type, oldVal, one, sp);
+          emitStoreToLValue(e->left.get(), newVal, sp);
+          emit(OP_MOV, dst, e->prefix ? newVal : oldVal, 0, 0, sp);
+          return dst;
+        }
+        uint16_t src = compileExpr(e->left.get());
+        if (e->op == "!") {
+          emit(OP_BOOL_NOT, dst, src, 0, 0, sp);
+        } else if (e->op == "~") {
+          emit(OP_BIT_NOT, dst, src, 0, 0, sp);
+          emitSubIntWrapIfNeeded(dst, e->type, sp);
+        } else if (e->op == "-") {
+          if (e->type == "f32") {
+            if (mc.isV3) emit(OP_NEG_F32, dst, src, 0, 0, sp);
+            else { emit(OP_NEG_DYN, dst, src, 0, 0, sp); emit(OP_F32_ROUND, dst, dst, 0, 0, sp); }
+          } else if (e->type == "f64" || e->type == "number") {
+            emit(OP_NEG_F64, dst, src, 0, 0, sp);
+          } else if (e->type == "i32" || e->type == "i8" || e->type == "i16") {
+            emit(OP_NEG_I32, dst, src, 0, 0, sp);
+            emitSubIntWrapIfNeeded(dst, e->type, sp);
+          } else {
+            emit(OP_NEG_DYN, dst, src, 0, 0, sp);
+          }
+        } else {
+          emit(OP_MOV, dst, src, 0, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "binary") {
+        if (e->op == "&&" || e->op == "||") {
+          uint16_t l = compileExpr(e->left.get(), dst);
+          if (l != dst) emit(OP_MOV, dst, l, 0, 0, sp);
+          uint16_t condR = dst;
+          if (e->op == "&&") {
+            condR = allocReg();
+            emit(OP_BOOL_NOT, condR, dst, 0, 0, sp);
+          }
+          size_t brDone = emit(OP_COND_BR, 0, condR, 0, 0, sp);
+          uint16_t r = compileExpr(e->right.get(), dst);
+          if (r != dst) emit(OP_MOV, dst, r, 0, 0, sp);
+          patchJump(brDone, curPc());
+          return dst;
+        }
+        uint16_t l = compileExpr(e->left.get());
+        uint16_t r = compileExpr(e->right.get());
+        emitBinaryOp(dst, e->op, e->type, e->left ? e->left->type : "", e->right ? e->right->type : "", l, r, sp);
+        return dst;
+      }
+      if (e->kind == "nullish") {
+        uint16_t l = compileExpr(e->left.get(), dst);
+        if (l != dst) emit(OP_MOV, dst, l, 0, 0, sp);
+        uint16_t uReg = allocReg();
+        uint16_t nReg = allocReg();
+        uint16_t isU = allocReg();
+        uint16_t isN = allocReg();
+        emit(OP_CONST_UNDEF, uReg, 0, 0, 0, sp);
+        emit(OP_STRICT_EQ, isU, dst, uReg, 0, sp);
+        size_t brEvalRhs1 = emit(OP_COND_BR, 0, isU, 0, 0, sp);
+        emit(OP_CONST_NULL, nReg, 0, 0, 0, sp);
+        emit(OP_STRICT_EQ, isN, dst, nReg, 0, sp);
+        size_t brEvalRhs2 = emit(OP_COND_BR, 0, isN, 0, 0, sp);
+        size_t brDone = emit(OP_BR, 0, 0, 0, 0, sp);
+        uint32_t rhsPc = curPc();
+        patchJump(brEvalRhs1, rhsPc);
+        patchJump(brEvalRhs2, rhsPc);
+        uint16_t r = compileExpr(e->right.get(), dst);
+        if (r != dst) emit(OP_MOV, dst, r, 0, 0, sp);
+        patchJump(brDone, curPc());
+        return dst;
+      }
+      if (e->kind == "ternary") {
+        uint16_t c = compileExpr(e->cond.get());
+        uint16_t notC = allocReg();
+        emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
+        size_t brElse = emit(OP_COND_BR, 0, notC, 0, 0, sp);
+        uint16_t tv = compileExpr(e->thenExpr.get(), dst);
+        if (tv != dst) emit(OP_MOV, dst, tv, 0, 0, sp);
+        size_t brEnd = emit(OP_BR, 0, 0, 0, 0, sp);
+        patchJump(brElse, curPc());
+        uint16_t ev = compileExpr(e->elseExpr.get(), dst);
+        if (ev != dst) emit(OP_MOV, dst, ev, 0, 0, sp);
+        patchJump(brEnd, curPc());
+        return dst;
+      }
+      if (e->kind == "assign") {
+        if (e->op.empty() || e->op == "=") {
+          uint16_t r = compileExpr(e->right.get());
+          emitValueCloneIfNeeded(dst, r, e->type, e->right.get(), sp);
+          emitStoreToLValue(e->left.get(), dst, sp);
+          return dst;
+        }
+        // Compound assignment: `+=`, `-=`, etc.
+        std::string binOp = e->op.substr(0, e->op.size() - 1);
+        uint16_t cur = compileExpr(e->left.get());
+        uint16_t rhs = compileExpr(e->right.get());
+        emitBinaryOp(dst, binOp, e->type, e->left ? e->left->type : e->type, e->right ? e->right->type : e->type, cur, rhs, sp);
+        emitStoreToLValue(e->left.get(), dst, sp);
+        return dst;
+      }
+      if (e->kind == "prop_get" || e->kind == "opt_prop") {
+        // Check ECS component column binding!
+        if (e->receiver && e->receiver->kind == "local") {
+          auto eit = ecsBindings.find(e->receiver->name);
+          if (eit != ecsBindings.end() && mc.isV3) {
+            int32_t colAndField = (static_cast<int32_t>(eit->second.colIdx) << 16) | (e->fieldIndex & 0xFFFF);
+            emit(OP_ECS_COL_GET, dst, eit->second.chunkCtxReg, eit->second.rowReg, colAndField, sp);
+            return dst;
+          }
+        }
+        uint16_t recv = compileExpr(e->receiver.get());
+        size_t brNull1 = 0, brNull2 = 0;
+        bool isOpt = (e->kind == "opt_prop" || e->optional);
+        if (isOpt) {
+          uint16_t uR = allocReg(), nR = allocReg(), eqU = allocReg(), eqN = allocReg();
+          emit(OP_CONST_UNDEF, uR, 0, 0, 0, sp);
+          emit(OP_STRICT_EQ, eqU, recv, uR, 0, sp);
+          brNull1 = emit(OP_COND_BR, 0, eqU, 0, 0, sp);
+          emit(OP_CONST_NULL, nR, 0, 0, 0, sp);
+          emit(OP_STRICT_EQ, eqN, recv, nR, 0, sp);
+          brNull2 = emit(OP_COND_BR, 0, eqN, 0, 0, sp);
+        }
+        if (e->name == "length" && e->receiver && e->receiver->type == "string") {
+          emit(OP_STR_LEN, dst, recv, 0, 0, sp);
+        } else if (e->name == "length" && e->receiver && (isArrayType(e->receiver->type) || isSpanType(e->receiver->type))) {
+          emit(OP_ARRAY_LEN, dst, recv, 0, 0, sp);
+        } else if (!e->target.empty() && mc.prog.fnIndexById.count(e->target)) {
+          // Getter call
+          uint16_t argBase = allocContig(1);
+          emit(OP_MOV, argBase, recv, 0, 0, sp);
+          uint32_t fnIdx = static_cast<uint32_t>(mc.prog.fnIndexById.at(e->target));
+          emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT, dst, argBase, 1, static_cast<int32_t>(fnIdx), sp);
+        } else {
+          emit(OP_FIELD_GET, dst, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+        }
+        if (isOpt) {
+          size_t brDone = emit(OP_BR, 0, 0, 0, 0, sp);
+          uint32_t nullPc = curPc();
+          patchJump(brNull1, nullPc);
+          patchJump(brNull2, nullPc);
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          patchJump(brDone, curPc());
+        }
+        return dst;
+      }
+      if (e->kind == "prop_set") {
+        // Check ECS component column binding!
+        if (e->receiver && e->receiver->kind == "local") {
+          auto eit = ecsBindings.find(e->receiver->name);
+          if (eit != ecsBindings.end() && mc.isV3) {
+            int32_t colAndField = (static_cast<int32_t>(eit->second.colIdx) << 16) | (e->fieldIndex & 0xFFFF);
+            uint16_t valReg = compileExpr(e->right.get());
+            if (!e->op.empty() && e->op != "=") {
+              std::string binOp = e->op.substr(0, e->op.size() - 1);
+              uint16_t oldVal = allocReg();
+              emit(OP_ECS_COL_GET, oldVal, eit->second.chunkCtxReg, eit->second.rowReg, colAndField, sp);
+              emitBinaryOp(dst, binOp, e->type, e->type, e->right ? e->right->type : e->type, oldVal, valReg, sp);
+              valReg = dst;
+            } else if (dst != valReg) {
+              emit(OP_MOV, dst, valReg, 0, 0, sp);
+            }
+            emit(OP_ECS_COL_SET, valReg, eit->second.chunkCtxReg, eit->second.rowReg, colAndField, sp);
+            return dst;
+          }
+        }
+        uint16_t recv = compileExpr(e->receiver.get());
+        uint16_t valReg = compileExpr(e->right.get());
+        if (!e->op.empty() && e->op != "=") {
+          std::string binOp = e->op.substr(0, e->op.size() - 1);
+          uint16_t oldVal = allocReg();
+          emit(OP_FIELD_GET, oldVal, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+          emitBinaryOp(dst, binOp, e->type, e->type, e->right ? e->right->type : e->type, oldVal, valReg, sp);
+        } else {
+          emitValueCloneIfNeeded(dst, valReg, e->type, e->right.get(), sp);
+        }
+        if (e->name == "length" && e->receiver && isArrayType(e->receiver->type)) {
+          emit(OP_ARRAY_RESIZE, 0xFFFF, recv, dst, 0, sp);
+        } else if (!e->target.empty() && mc.prog.fnIndexById.count(e->target)) {
+          uint16_t argBase = allocContig(2);
+          emit(OP_MOV, argBase, recv, 0, 0, sp);
+          emit(OP_MOV, argBase + 1, dst, 0, 0, sp);
+          uint32_t fnIdx = static_cast<uint32_t>(mc.prog.fnIndexById.at(e->target));
+          emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT, allocReg(), argBase, 2, static_cast<int32_t>(fnIdx), sp);
+        } else {
+          emit(OP_FIELD_SET, dst, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+        }
+        return dst;
+      }
+      if (e->kind == "elem_get" || e->kind == "opt_elem") {
+        uint16_t recv = compileExpr(e->receiver.get());
+        uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
+        if (e->receiver && e->receiver->type == "string") {
+          uint16_t endIdx = allocReg();
+          uint16_t one = allocReg();
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          emit(OP_ADD_I32, endIdx, idx, one, 0, sp);
+          emit(OP_STR_SLICE, dst, recv, idx, static_cast<int32_t>(endIdx), sp);
+        } else {
+          emit(OP_ARRAY_GET, dst, recv, idx, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "elem_set") {
+        uint16_t recv = compileExpr(e->receiver.get());
+        uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : e->left.get());
+        const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
+        uint16_t rhs = compileExpr(rhsNode);
+        if (!e->op.empty() && e->op != "=") {
+          std::string binOp = e->op.substr(0, e->op.size() - 1);
+          uint16_t oldVal = allocReg();
+          emit(OP_ARRAY_GET, oldVal, recv, idx, 0, sp);
+          emitBinaryOp(dst, binOp, e->type, e->type, rhsNode ? rhsNode->type : e->type, oldVal, rhs, sp);
+        } else {
+          emitValueCloneIfNeeded(dst, rhs, e->type, rhsNode, sp);
+        }
+        if (mc.isV3 && e->receiver && isMutSpanType(e->receiver->type)) {
+          emit(OP_SPAN_SET, dst, recv, idx, 0, sp);
+        } else {
+          emit(OP_ARRAY_SET, dst, recv, idx, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "array_lit" || e->kind == "tuple_lit") {
+        uint16_t cnt = static_cast<uint16_t>(e->args.size());
+        uint16_t base = allocContig(cnt);
+        for (uint16_t i = 0; i < cnt; ++i) {
+          compileExpr(e->args[i].get(), base + i);
+        }
+        emit(OP_ARRAY_NEW, dst, base, cnt, 0, sp);
+        return dst;
+      }
+      if (e->kind == "object_lit") {
+        const auto *td = mc.prog.findType(e->type);
+        uint16_t scalarF = static_cast<uint16_t>(std::max<size_t>(e->props.size(), 1));
+        uint16_t refF = 0;
+        int32_t typeId = 1;
+        if (td) {
+          typeId = td->numericTypeId;
+          auto tit = mc.typeTableIndexById.find(td->id);
+          if (tit != mc.typeTableIndexById.end()) {
+            scalarF = mc.typeTable[tit->second].scalarFields;
+            refF = mc.typeTable[tit->second].refFields;
+          }
+        }
+        emit(OP_NEW_OBJ, dst, scalarF, refF, typeId, sp);
+        for (size_t i = 0; i < e->props.size(); ++i) {
+          uint16_t fidx = static_cast<uint16_t>(i);
+          if (td) {
+            for (const auto &f : td->fields) {
+              if (f.name == e->props[i].key) { fidx = static_cast<uint16_t>(f.index); break; }
+            }
+          }
+          uint16_t val = compileExpr(e->props[i].value.get());
+          emit(OP_FIELD_SET, val, dst, fidx, static_cast<int32_t>(mc.nextCacheSlot++), sp);
+        }
+        return dst;
+      }
+      if (e->kind == "new") {
+        const auto *td = mc.prog.findType(e->ownerType.empty() ? e->type : e->ownerType);
+        uint16_t scalarF = 1, refF = 0;
+        int32_t typeId = 1;
+        std::string ctorId = e->target;
+        if (td) {
+          typeId = td->numericTypeId;
+          if (ctorId.empty()) ctorId = td->constructorId;
+          auto tit = mc.typeTableIndexById.find(td->id);
+          if (tit != mc.typeTableIndexById.end()) {
+            scalarF = mc.typeTable[tit->second].scalarFields;
+            refF = mc.typeTable[tit->second].refFields;
+          }
+        }
+        emit(OP_NEW_OBJ, dst, scalarF, refF, typeId, sp);
+        auto fit = mc.prog.fnIndexById.find(ctorId);
+        if (fit != mc.prog.fnIndexById.end()) {
+          uint16_t argCount = static_cast<uint16_t>(1 + e->args.size());
+          uint16_t argBase = allocContig(argCount);
+          emit(OP_MOV, argBase, dst, 0, 0, sp);
+          for (size_t i = 0; i < e->args.size(); ++i) {
+            compileExpr(e->args[i].get(), argBase + 1 + static_cast<uint16_t>(i));
+          }
+          uint16_t tmpRet = allocReg();
+          emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT,
+               tmpRet, argBase, argCount, static_cast<int32_t>(fit->second), sp);
+        }
+        emit(OP_MARK_INIT, 0, dst, 0, 0, sp);
+        return dst;
+      }
+      if (e->kind == "call" || e->kind == "super_ctor" || e->kind == "super_method") {
+        auto fit = mc.prog.fnIndexById.find(e->target);
+        if (fit == mc.prog.fnIndexById.end()) {
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        bool hasRecv = (e->kind == "super_method" && e->receiver != nullptr);
+        uint16_t argc = static_cast<uint16_t>(e->args.size() + (hasRecv ? 1 : 0));
+        uint16_t argBase = allocContig(argc);
+        uint16_t pos = 0;
+        if (hasRecv) compileExpr(e->receiver.get(), argBase + pos++);
+        for (const auto &a : e->args) {
+          uint16_t v = compileExpr(a.get());
+          emitValueCloneIfNeeded(argBase + pos++, v, a ? a->type : "", a.get(), sp);
+        }
+        uint8_t callOp = (mc.isV3 && mc.opts.useHotCalls && e->kind == "call") ? OP_CALL_HOT : OP_CALL_DIRECT;
+        emit(callOp, dst, argBase, argc, static_cast<int32_t>(fit->second), sp);
+        return dst;
+      }
+      if (e->kind == "method_call") {
+        uint16_t argc = static_cast<uint16_t>(1 + e->args.size());
+        uint16_t argBase = allocContig(argc);
+        compileExpr(e->receiver.get(), argBase);
+        for (size_t i = 0; i < e->args.size(); ++i) {
+          uint16_t v = compileExpr(e->args[i].get());
+          emitValueCloneIfNeeded(argBase + 1 + static_cast<uint16_t>(i), v, e->args[i] ? e->args[i]->type : "", e->args[i].get(), sp);
+        }
+        // Check if virtual dispatch is needed across subclasses!
+        std::vector<std::pair<int32_t, uint32_t>> overrides;
+        if (!e->ownerType.empty() && e->vtableSlot >= 0) {
+          std::vector<const HirTypeDecl *> desc;
+          mc.collectAllDescendants(e->ownerType, desc);
+          for (const auto *d : desc) {
+            for (const auto &m : d->methods) {
+              if (m.vtableSlot == e->vtableSlot && m.kind == "method") {
+                auto fit = mc.prog.fnIndexById.find(m.functionId);
+                if (fit != mc.prog.fnIndexById.end()) {
+                  overrides.push_back({d->numericTypeId, static_cast<uint32_t>(fit->second)});
+                }
+                break;
+              }
+            }
+          }
+        }
+        if (mc.isV3 && overrides.size() > 1) {
+          emit(OP_CALL_VTABLE, dst, argBase, argc, e->vtableSlot, sp);
+          return dst;
+        }
+        if (!mc.isV3 && overrides.size() > 1) {
+          // v2 dynamic dispatch chain via `get_type_id`
+          uint16_t tidReg = allocReg();
+          emit(OP_GET_TYPE_ID, tidReg, argBase, 0, 0, sp);
+          std::vector<size_t> doneJumps;
+          for (size_t i = 0; i < overrides.size(); ++i) {
+            if (i + 1 < overrides.size()) {
+              uint16_t cReg = allocReg(), eqReg = allocReg(), neqReg = allocReg();
+              emit(OP_CONST_I32, cReg, 0, 0, overrides[i].first, sp);
+              emit(OP_STRICT_EQ, eqReg, tidReg, cReg, 0, sp);
+              emit(OP_BOOL_NOT, neqReg, eqReg, 0, 0, sp);
+              size_t brNext = emit(OP_COND_BR, 0, neqReg, 0, 0, sp);
+              emit(OP_CALL_METHOD, dst, argBase, argc, static_cast<int32_t>(overrides[i].second), sp);
+              doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+              patchJump(brNext, curPc());
+            } else {
+              emit(OP_CALL_METHOD, dst, argBase, argc, static_cast<int32_t>(overrides[i].second), sp);
+            }
+          }
+          uint32_t endPc = curPc();
+          for (size_t j : doneJumps) patchJump(j, endPc);
+          return dst;
+        }
+        auto fit = mc.prog.fnIndexById.find(e->target);
+        if (fit != mc.prog.fnIndexById.end()) {
+          uint8_t op = (mc.isV3 && mc.opts.useHotCalls) ? OP_CALL_HOT : OP_CALL_METHOD;
+          emit(op, dst, argBase, argc, static_cast<int32_t>(fit->second), sp);
+        } else {
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "call_indirect" || e->kind == "opt_call") {
+        uint16_t argc = static_cast<uint16_t>(e->args.size());
+        uint16_t base = allocContig(static_cast<uint16_t>(1 + argc));
+        compileExpr(e->receiver ? e->receiver.get() : e->left.get(), base);
+        for (uint16_t i = 0; i < argc; ++i) {
+          compileExpr(e->args[i].get(), base + 1 + i);
+        }
+        emit(OP_CALL_INDIRECT, dst, base, argc, 0, sp);
+        return dst;
+      }
+      if (e->kind == "non_null") {
+        uint16_t src = compileExpr(e->left.get());
+        emit(OP_ASSERT_NON_NULL, dst, src, 0, 0, sp);
+        return dst;
+      }
+      if (e->kind == "cast") {
+        uint16_t src = compileExpr(e->left.get(), dst);
+        if (e->type == "i32") {
+          emit(OP_NARROW_I32, dst, src, 0, 0, sp);
+        } else if (intWrapImmForType(e->type) != 0) {
+          emit(OP_NARROW_I32, dst, src, 0, 0, sp);
+          emitSubIntWrapIfNeeded(dst, e->type, sp);
+        } else if (dst != src) {
+          emit(OP_MOV, dst, src, 0, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "convert") {
+        uint16_t src = compileExpr(e->left.get());
+        if (mc.isV3) {
+          int dstC = scalarCodeForConv(e->type);
+          int kindC = convKindCode(e->convKind);
+          int srcC = scalarCodeForConv(e->left ? e->left->type : "");
+          int32_t code = (dstC & 0xF) | ((kindC & 0xF) << 4) | ((srcC & 0xF) << 8);
+          emit(OP_CONV_SCALAR, dst, src, 0, code, sp);
+        } else {
+          if (e->type == "f32") {
+            emit(OP_F32_ROUND, dst, src, 0, 0, sp);
+          } else if (e->type == "f64" || e->type == "number") {
+            uint16_t z = allocReg();
+            emit(OP_CONST_F64, z, 0, 0, static_cast<int32_t>(mc.internF64(0ULL)), sp);
+            emit(OP_ADD_DYN, dst, src, z, 0, sp);
+          } else if (e->type == "i64" || e->type == "isize" || e->type == "u64" || e->type == "usize") {
+            uint16_t z = allocReg();
+            emit(OP_CONST_I64, z, 0, 0, static_cast<int32_t>(mc.internF64(0ULL)), sp);
+            emit(OP_ADD_I64, dst, src, z, 0, sp);
+          } else if (intWrapImmForType(e->type) != 0) {
+            emit(OP_INT_WRAP, dst, src, 0, intWrapImmForType(e->type), sp);
+          } else if (e->type == "i32") {
+            emit(OP_INT_WRAP, dst, src, 0, 32, sp);
+          } else if (e->type == "u32") {
+            emit(OP_INT_WRAP, dst, src, 0, -32, sp);
+          } else {
+            emit(OP_MOV, dst, src, 0, 0, sp);
+          }
+        }
+        return dst;
+      }
+      if (e->kind == "read_span" || e->kind == "mut_span") {
+        uint16_t arr = compileExpr(e->receiver.get());
+        uint16_t st = compileExpr(e->args.size() > 0 ? e->args[0].get() : nullptr);
+        uint16_t ln = compileExpr(e->args.size() > 1 ? e->args[1].get() : nullptr);
+        uint8_t op = (e->kind == "mut_span" && mc.isV3) ? OP_SPAN_MUT_NEW : OP_SPAN_NEW;
+        emit(op, dst, arr, st, static_cast<int32_t>(ln), sp);
+        activeSpanRegs.push_back(dst);
+        return dst;
+      }
+      if (e->kind == "string_view") {
+        uint16_t src = compileExpr(e->left.get());
+        if (mc.isV3) {
+          emit(OP_STR_VIEW, dst, src, 0, e->op == "from_string_lossy" ? 1 : 0, sp);
+        } else {
+          emit(OP_MOV, dst, src, 0, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "str_op") {
+        if (e->op == "concat") {
+          uint16_t l = compileExpr(e->left ? e->left.get() : e->receiver.get());
+          uint16_t r = compileExpr(e->right ? e->right.get() : (!e->args.empty() ? e->args[0].get() : nullptr));
+          emit(OP_STR_CONCAT, dst, l, r, 0, sp);
+        } else if (e->op == "length") {
+          uint16_t s = compileExpr(e->receiver ? e->receiver.get() : e->left.get());
+          emit(OP_STR_LEN, dst, s, 0, 0, sp);
+        } else if (e->op == "charCodeAt") {
+          uint16_t s = compileExpr(e->receiver.get());
+          uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+          emit(OP_STR_CHAR_CODE_AT, dst, s, idx, 0, sp);
+        } else if (e->op == "slice" || e->op == "substring") {
+          uint16_t s = compileExpr(e->receiver.get());
+          uint16_t st = compileExpr(e->args.size() > 0 ? e->args[0].get() : nullptr);
+          uint16_t en = allocReg();
+          if (e->args.size() > 1 && e->args[1]) {
+            compileExpr(e->args[1].get(), en);
+          } else {
+            emit(OP_STR_LEN, en, s, 0, 0, sp);
+          }
+          emit(OP_STR_SLICE, dst, s, st, static_cast<int32_t>(en), sp);
+        } else if (e->op == "to_string") {
+          uint16_t v = compileExpr(e->left ? e->left.get() : e->receiver.get());
+          if (mc.isV3) emit(OP_STR_TO_STRING, dst, v, 0, 0, sp);
+          else emit(OP_MOV, dst, v, 0, 0, sp);
+        } else {
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "arr_op") {
+        uint16_t arr = compileExpr(e->receiver.get());
+        if (e->op == "length") {
+          emit(OP_ARRAY_LEN, dst, arr, 0, 0, sp);
+        } else if (e->op == "push") {
+          for (const auto &a : e->args) {
+            uint16_t val = compileExpr(a.get());
+            if (mc.isV3) {
+              emit(OP_ARRAY_PUSH, dst, arr, val, 0, sp);
+            } else {
+              uint16_t oldLen = allocReg(), one = allocReg(), newLen = allocReg();
+              emit(OP_ARRAY_LEN, oldLen, arr, 0, 0, sp);
+              emit(OP_CONST_I32, one, 0, 0, 1, sp);
+              emit(OP_ADD_I32, newLen, oldLen, one, 0, sp);
+              emit(OP_ARRAY_RESIZE, val, arr, newLen, 0, sp);
+              emit(OP_MOV, dst, newLen, 0, 0, sp);
+            }
+          }
+        } else if (e->op == "pop") {
+          if (mc.isV3) {
+            emit(OP_ARRAY_POP, dst, arr, 0, 0, sp);
+          } else {
+            uint16_t len = allocReg(), one = allocReg(), last = allocReg();
+            emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
+            emit(OP_CONST_I32, one, 0, 0, 1, sp);
+            emit(OP_SUB_I32, last, len, one, 0, sp);
+            emit(OP_ARRAY_GET, dst, arr, last, 0, sp);
+            emit(OP_ARRAY_RESIZE, 0xFFFF, arr, last, 0, sp);
+          }
+        } else {
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "map_op") {
+        if (mc.isV3) {
+          if (e->op == "new") emit(OP_MAP_NEW, dst, 0, 0, 0, sp);
+          else if (e->op == "size") emit(OP_MAP_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
+          else if (e->op == "get") emit(OP_MAP_GET, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
+          else if (e->op == "set") {
+            uint16_t m = compileExpr(e->receiver.get());
+            uint16_t k = compileExpr(e->args[0].get());
+            uint16_t v = compileExpr(e->args[1].get());
+            emit(OP_MAP_SET, v, m, k, 0, sp);
+            emit(OP_MOV, dst, m, 0, 0, sp);
+          } else if (e->op == "has") emit(OP_MAP_HAS, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
+          else if (e->op == "delete") emit(OP_MAP_DELETE, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
+          else emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        } else {
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "set_op") {
+        if (mc.isV3) {
+          if (e->op == "new") emit(OP_SET_NEW, dst, 0, 0, 0, sp);
+          else if (e->op == "size") emit(OP_SET_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
+          else if (e->op == "add") {
+            uint16_t s = compileExpr(e->receiver.get());
+            uint16_t v = compileExpr(e->args[0].get());
+            emit(OP_SET_ADD, 0, s, v, 0, sp);
+            emit(OP_MOV, dst, s, 0, 0, sp);
+          } else if (e->op == "has") emit(OP_SET_HAS, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
+          else if (e->op == "delete") emit(OP_SET_DELETE, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
+          else emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        } else {
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "math_op") {
+        if (mc.isV3) {
+          int uid = mathUnaryId(e->op);
+          if (uid >= 0 && !e->args.empty()) {
+            emit(OP_MATH_UNARY, dst, compileExpr(e->args[0].get()), 0, uid, sp);
+            return dst;
+          }
+          int bid = mathBinaryId(e->op);
+          if (bid >= 0 && e->args.size() >= 2) {
+            emit(OP_MATH_BINARY, dst, compileExpr(e->args[0].get()), compileExpr(e->args[1].get()), bid, sp);
+            return dst;
+          }
+        }
+        if (e->op == "imul" && e->args.size() >= 2) {
+          emit(OP_MUL_I32, dst, compileExpr(e->args[0].get()), compileExpr(e->args[1].get()), 0, sp);
+        } else if (e->op == "fround" && !e->args.empty()) {
+          emit(OP_F32_ROUND, dst, compileExpr(e->args[0].get()), 0, 0, sp);
+        } else if (e->op == "abs" && !e->args.empty()) {
+          uint16_t x = compileExpr(e->args[0].get());
+          uint16_t z = allocReg(), isNeg = allocReg();
+          emit(OP_CONST_F64, z, 0, 0, static_cast<int32_t>(mc.internF64(0ULL)), sp);
+          emit(OP_LT_F64, isNeg, x, z, 0, sp);
+          size_t brNeg = emit(OP_COND_BR, 0, isNeg, 0, 0, sp);
+          emit(OP_MOV, dst, x, 0, 0, sp);
+          size_t brDone = emit(OP_BR, 0, 0, 0, 0, sp);
+          patchJump(brNeg, curPc());
+          emit(OP_NEG_F64, dst, x, 0, 0, sp);
+          patchJump(brDone, curPc());
+        } else {
+          emit(OP_CONST_F64, dst, 0, 0, static_cast<int32_t>(mc.internF64(0ULL)), sp);
+        }
+        return dst;
+      }
+      if (e->kind == "typeof") {
+        uint16_t v = compileExpr(e->left.get());
+        if (mc.isV3) {
+          emit(OP_TYPEOF_OP, dst, v, 0, 0, sp);
+        } else {
+          llvm::StringRef t = e->left ? llvm::StringRef(e->left->type) : llvm::StringRef("");
+          if (t.empty() || t == "unknown" || t == "any" || isUnionType(t)) {
+            uint16_t tmp = allocReg(), cmp = allocReg(), probe = allocReg();
+            std::vector<size_t> doneJumps;
+            // 1. undefined?
+            emit(OP_CONST_UNDEF, tmp, 0, 0, 0, sp);
+            emit(OP_STRICT_EQ, cmp, v, tmp, 0, sp);
+            size_t brUndef = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+            // 2. null? -> "object"
+            emit(OP_CONST_NULL, tmp, 0, 0, 0, sp);
+            emit(OP_STRICT_EQ, cmp, v, tmp, 0, sp);
+            size_t brNull = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+            // 3. boolean?
+            emit(OP_CONST_BOOL, tmp, 0, 0, 1, sp);
+            emit(OP_STRICT_EQ, cmp, v, tmp, 0, sp);
+            size_t brBoolT = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+            emit(OP_CONST_BOOL, tmp, 0, 0, 0, sp);
+            emit(OP_STRICT_EQ, cmp, v, tmp, 0, sp);
+            size_t brBoolF = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+            // 4. number? (add_dyn(v, 0) === v || v !== v)
+            emit(OP_CONST_I32, tmp, 0, 0, 0, sp);
+            emit(OP_ADD_DYN, probe, v, tmp, 0, sp);
+            emit(OP_STRICT_EQ, cmp, probe, v, 0, sp);
+            size_t brNum1 = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+            emit(OP_STRICT_EQ, cmp, v, v, 1, sp); // v !== v (NaN)
+            size_t brNum2 = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+            // 5. string? (add_dyn(v, "") === v)
+            emit(OP_CONST_STR, tmp, 0, 0, static_cast<int32_t>(mc.internStrUtf8("")), sp);
+            emit(OP_ADD_DYN, probe, v, tmp, 0, sp);
+            emit(OP_STRICT_EQ, cmp, probe, v, 0, sp);
+            size_t brStr = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+            // Default: "object"
+            patchJump(brNull, curPc());
+            emit(OP_CONST_STR, dst, 0, 0, static_cast<int32_t>(mc.internStrUtf8("object")), sp);
+            doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+            patchJump(brUndef, curPc());
+            emit(OP_CONST_STR, dst, 0, 0, static_cast<int32_t>(mc.internStrUtf8("undefined")), sp);
+            doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+            patchJump(brBoolT, curPc());
+            patchJump(brBoolF, curPc());
+            emit(OP_CONST_STR, dst, 0, 0, static_cast<int32_t>(mc.internStrUtf8("boolean")), sp);
+            doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+            patchJump(brNum1, curPc());
+            patchJump(brNum2, curPc());
+            emit(OP_CONST_STR, dst, 0, 0, static_cast<int32_t>(mc.internStrUtf8("number")), sp);
+            doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+            patchJump(brStr, curPc());
+            emit(OP_CONST_STR, dst, 0, 0, static_cast<int32_t>(mc.internStrUtf8("string")), sp);
+            uint32_t endPc = curPc();
+            for (size_t j : doneJumps) patchJump(j, endPc);
+            return dst;
+          }
+          llvm::StringRef res = "object";
+          if (isNumericType(t)) res = "number";
+          else if (t == "bool" || t == "boolean") res = "boolean";
+          else if (t == "string") res = "string";
+          else if (t == "undefined" || t == "void") res = "undefined";
+          else if (isFunctionType(t)) res = "function";
+          emit(OP_CONST_STR, dst, 0, 0, static_cast<int32_t>(mc.internStrUtf8(res)), sp);
+        }
+        return dst;
+      }
+      if (e->kind == "instanceof") {
+        uint16_t obj = compileExpr(e->left.get());
+        int32_t targetTid = 0;
+        if (const auto *td = mc.prog.findType(e->target)) targetTid = td->numericTypeId;
+        if (mc.isV3) {
+          emit(OP_INSTANCEOF_OP, dst, obj, 0, targetTid, sp);
+        } else {
+          uint16_t tid = allocReg(), exp = allocReg();
+          emit(OP_GET_TYPE_ID, tid, obj, 0, 0, sp);
+          emit(OP_CONST_I32, exp, 0, 0, targetTid, sp);
+          emit(OP_STRICT_EQ, dst, tid, exp, 0, sp);
+        }
+        return dst;
+      }
+      if (e->kind == "seq") {
+        if (e->args.empty()) {
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        } else {
+          for (size_t i = 0; i < e->args.size(); ++i) {
+            compileExpr(e->args[i].get(), (i + 1 == e->args.size()) ? dst : 0xFFFF);
+          }
+        }
+        return dst;
+      }
+      if (e->kind == "gpu_builtin") {
+        emit(OP_CONST_U32, dst, 0, 0, 0, sp);
+        return dst;
+      }
+      emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+      return dst;
+    }
+
+    void emitStoreToLValue(const HirExpr *lhs, uint16_t valReg, const HirSpan &sp) {
+      if (!lhs) return;
+      if (lhs->kind == "local") {
+        uint16_t r = lookupLocal(lhs->name);
+        if (r != 0xFFFF && r != valReg) emit(OP_MOV, r, valReg, 0, 0, sp);
+      } else if (lhs->kind == "env_var") {
+        emitEnvWrite(valReg, lhs->envDepth, lhs->envSlot, sp);
+      } else if (lhs->kind == "global") {
+        uint32_t slot = 0;
+        if (const auto *g = mc.prog.findGlobal(lhs->target)) slot = static_cast<uint32_t>(g->slotIndex);
+        else {
+          auto it = mc.staticFieldGlobalSlot.find(lhs->target);
+          if (it != mc.staticFieldGlobalSlot.end()) slot = it->second;
+        }
+        emit(OP_GLOBAL_SET, 0, valReg, 0, static_cast<int32_t>(slot), sp);
+      } else if (lhs->kind == "prop_get") {
+        uint16_t recv = compileExpr(lhs->receiver.get());
+        emit(OP_FIELD_SET, valReg, recv, static_cast<uint16_t>(lhs->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+      } else if (lhs->kind == "elem_get") {
+        uint16_t recv = compileExpr(lhs->receiver.get());
+        uint16_t idx = compileExpr(!lhs->args.empty() ? lhs->args[0].get() : lhs->right.get());
+        emit(OP_ARRAY_SET, valReg, recv, idx, 0, sp);
+      }
+    }
+
+    void runFinallyDownTo(size_t targetDepth) {
+      for (size_t i = activeFinallyStack.size(); i-- > targetDepth;) {
+        const auto *fin = activeFinallyStack[i];
+        if (fin && !fin->empty()) {
+          auto saved = activeFinallyStack;
+          activeFinallyStack.resize(i);
+          compileStmts(*fin);
+          activeFinallyStack = std::move(saved);
+        }
+      }
+    }
+
+    void compileStmt(const HirStmt &s) {
+      const auto &sp = s.span;
+      if (s.kind == "var") {
+        if (s.captured && s.envSlot >= 0) {
+          uint16_t val = allocReg();
+          if (s.expr) {
+            uint16_t raw = compileExpr(s.expr.get());
+            emitValueCloneIfNeeded(val, raw, s.type, s.expr.get(), sp);
+          } else {
+            emit(OP_CONST_UNDEF, val, 0, 0, 0, sp);
+          }
+          emitEnvWrite(val, 0, s.envSlot, sp);
+        } else {
+          uint16_t r = allocReg();
+          if (s.expr) {
+            uint16_t raw = compileExpr(s.expr.get());
+            emitValueCloneIfNeeded(r, raw, s.type, s.expr.get(), sp);
+          } else {
+            emit(OP_CONST_UNDEF, r, 0, 0, 0, sp);
+          }
+          defineLocal(s.name, r, s.type);
+        }
+        return;
+      }
+      if (s.kind == "expr") {
+        compileExpr(s.expr.get());
+        return;
+      }
+      if (s.kind == "return") {
+        uint16_t retReg = 0xFFFF;
+        if (s.expr) {
+          retReg = allocReg();
+          uint16_t raw = compileExpr(s.expr.get());
+          emitValueCloneIfNeeded(retReg, raw, fn.returnType, s.expr.get(), sp);
+        }
+        runFinallyDownTo(0);
+        emitSpanReleases(sp);
+        emit(OP_RET, 0, retReg, 0, 0, sp);
+        return;
+      }
+      if (s.kind == "throw") {
+        uint16_t v = compileExpr(s.expr.get());
+        emit(OP_THROW_EXC, 0, v, 0, 0, sp);
+        return;
+      }
+      if (s.kind == "block") {
+        pushScope();
+        compileStmts(s.body);
+        popScope();
+        return;
+      }
+      if (s.kind == "labeled") {
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        compileStmts(s.body);
+        uint32_t endPc = curPc();
+        for (size_t bp : loopStack.back().breakPatches) patchJump(bp, endPc);
+        loopStack.pop_back();
+        return;
+      }
+      if (s.kind == "if") {
+        uint16_t c = compileExpr(s.cond.get());
+        uint16_t notC = allocReg();
+        emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
+        size_t brElse = emit(OP_COND_BR, 0, notC, 0, 0, sp);
+        pushScope();
+        compileStmts(s.thenStmts);
+        popScope();
+        if (s.elseStmts.empty()) {
+          patchJump(brElse, curPc());
+        } else {
+          size_t brEnd = emit(OP_BR, 0, 0, 0, 0, sp);
+          patchJump(brElse, curPc());
+          pushScope();
+          compileStmts(s.elseStmts);
+          popScope();
+          patchJump(brEnd, curPc());
+        }
+        return;
+      }
+      if (s.kind == "while") {
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        uint32_t headerPc = curPc();
+        emit(OP_FUEL, 0, 2, 0, 0, sp); // Mandatory loop fuel!
+        uint16_t c = compileExpr(s.cond.get());
+        uint16_t notC = allocReg();
+        emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
+        size_t brExit = emit(OP_COND_BR, 0, notC, 0, 0, sp);
+        pushScope();
+        compileStmts(s.body);
+        popScope();
+        for (size_t cp : loopStack.back().continuePatches) patchJump(cp, headerPc);
+        emit(OP_BR, 0, 0, 0, static_cast<int32_t>(headerPc), sp);
+        uint32_t exitPc = curPc();
+        patchJump(brExit, exitPc);
+        for (size_t bp : loopStack.back().breakPatches) patchJump(bp, exitPc);
+        loopStack.pop_back();
+        return;
+      }
+      if (s.kind == "do_while") {
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        uint32_t bodyPc = curPc();
+        emit(OP_FUEL, 0, 2, 0, 0, sp);
+        pushScope();
+        compileStmts(s.body);
+        popScope();
+        uint32_t condPc = curPc();
+        for (size_t cp : loopStack.back().continuePatches) patchJump(cp, condPc);
+        uint16_t c = compileExpr(s.cond.get());
+        emit(OP_COND_BR, 0, c, 0, static_cast<int32_t>(bodyPc), sp);
+        uint32_t exitPc = curPc();
+        for (size_t bp : loopStack.back().breakPatches) patchJump(bp, exitPc);
+        loopStack.pop_back();
+        return;
+      }
+      if (s.kind == "for") {
+        pushScope();
+        if (s.init) compileStmt(*s.init);
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        uint32_t headerPc = curPc();
+        emit(OP_FUEL, 0, 2, 0, 0, sp);
+        size_t brExit = SIZE_MAX;
+        if (s.cond) {
+          uint16_t c = compileExpr(s.cond.get());
+          uint16_t notC = allocReg();
+          emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
+          brExit = emit(OP_COND_BR, 0, notC, 0, 0, sp);
+        }
+        pushScope();
+        compileStmts(s.body);
+        popScope();
+        uint32_t updatePc = curPc();
+        for (size_t cp : loopStack.back().continuePatches) patchJump(cp, updatePc);
+        if (s.update) compileExpr(s.update.get());
+        emit(OP_BR, 0, 0, 0, static_cast<int32_t>(headerPc), sp);
+        uint32_t exitPc = curPc();
+        if (brExit != SIZE_MAX) patchJump(brExit, exitPc);
+        for (size_t bp : loopStack.back().breakPatches) patchJump(bp, exitPc);
+        loopStack.pop_back();
+        popScope();
+        return;
+      }
+      if (s.kind == "for_of") {
+        pushScope();
+        uint16_t iter = compileExpr(s.expr.get());
+        uint16_t len = allocReg(), idx = allocReg(), one = allocReg();
+        emit(OP_ARRAY_LEN, len, iter, 0, 0, sp);
+        emit(OP_CONST_I32, idx, 0, 0, 0, sp);
+        emit(OP_CONST_I32, one, 0, 0, 1, sp);
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        uint32_t headerPc = curPc();
+        emit(OP_FUEL, 0, 2, 0, 0, sp);
+        uint16_t cond = allocReg(), notCond = allocReg();
+        emit(OP_LT_I32, cond, idx, len, 0, sp);
+        emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+        size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+        pushScope();
+        uint16_t elem = allocReg();
+        emit(OP_ARRAY_GET, elem, iter, idx, 0, sp);
+        if (!s.name.empty()) defineLocal(s.name, elem, s.type);
+        else if (!s.iterVars.empty()) defineLocal(s.iterVars[0], elem, s.iterTypes.empty() ? "" : s.iterTypes[0]);
+        compileStmts(s.body);
+        popScope();
+        uint32_t stepPc = curPc();
+        for (size_t cp : loopStack.back().continuePatches) patchJump(cp, stepPc);
+        emit(OP_ADD_I32, idx, idx, one, 0, sp);
+        emit(OP_BR, 0, 0, 0, static_cast<int32_t>(headerPc), sp);
+        uint32_t exitPc = curPc();
+        patchJump(brExit, exitPc);
+        for (size_t bp : loopStack.back().breakPatches) patchJump(bp, exitPc);
+        loopStack.pop_back();
+        popScope();
+        return;
+      }
+      if (s.kind == "ecs_for_query") {
+        // Chunk iteration loop over ECS query columns!
+        pushScope();
+        uint16_t chunkCtx = lookupLocal(fn.ecsSystem ? fn.ecsSystem->queryParam : "q");
+        if (chunkCtx == 0xFFFF) chunkCtx = 0;
+        uint16_t len = allocReg(), row = allocReg(), one = allocReg();
+        emit(OP_ARRAY_LEN, len, chunkCtx, 0, 0, sp);
+        emit(OP_CONST_I32, row, 0, 0, 0, sp);
+        emit(OP_CONST_I32, one, 0, 0, 1, sp);
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        uint32_t headerPc = curPc();
+        emit(OP_FUEL, 0, 2, 0, 0, sp);
+        uint16_t cond = allocReg(), notCond = allocReg();
+        emit(OP_LT_I32, cond, row, len, 0, sp);
+        emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+        size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+        auto savedEcs = ecsBindings;
+        for (size_t i = 0; i < s.iterVars.size(); ++i) {
+          std::string compTy = (i < s.iterTypes.size()) ? s.iterTypes[i] : "";
+          ecsBindings[s.iterVars[i]] = {static_cast<uint16_t>(i), compTy, chunkCtx, row};
+        }
+        compileStmts(s.body);
+        ecsBindings = std::move(savedEcs);
+        uint32_t stepPc = curPc();
+        for (size_t cp : loopStack.back().continuePatches) patchJump(cp, stepPc);
+        emit(OP_ADD_I32, row, row, one, 0, sp);
+        emit(OP_BR, 0, 0, 0, static_cast<int32_t>(headerPc), sp);
+        uint32_t exitPc = curPc();
+        patchJump(brExit, exitPc);
+        for (size_t bp : loopStack.back().breakPatches) patchJump(bp, exitPc);
+        loopStack.pop_back();
+        popScope();
+        return;
+      }
+      if (s.kind == "switch") {
+        uint16_t disc = compileExpr(s.expr.get());
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size()});
+        std::vector<size_t> caseBr(s.cases.size(), SIZE_MAX);
+        size_t defaultIdx = SIZE_MAX;
+        for (size_t i = 0; i < s.cases.size(); ++i) {
+          if (!s.cases[i].test) {
+            defaultIdx = i;
+            continue;
+          }
+          uint16_t tv = compileExpr(s.cases[i].test.get());
+          uint16_t eq = allocReg();
+          emit(OP_STRICT_EQ, eq, disc, tv, 0, s.cases[i].span);
+          caseBr[i] = emit(OP_COND_BR, 0, eq, 0, 0, s.cases[i].span);
+        }
+        size_t brDefaultOrEnd = emit(OP_BR, 0, 0, 0, 0, sp);
+        for (size_t i = 0; i < s.cases.size(); ++i) {
+          uint32_t cPc = curPc();
+          if (i == defaultIdx) patchJump(brDefaultOrEnd, cPc);
+          else if (caseBr[i] != SIZE_MAX) patchJump(caseBr[i], cPc);
+          compileStmts(s.cases[i].body);
+        }
+        uint32_t endPc = curPc();
+        if (defaultIdx == SIZE_MAX) patchJump(brDefaultOrEnd, endPc);
+        for (size_t bp : loopStack.back().breakPatches) patchJump(bp, endPc);
+        loopStack.pop_back();
+        return;
+      }
+      if (s.kind == "break" || s.kind == "continue") {
+        if (!loopStack.empty()) {
+          size_t idx = loopStack.size() - 1;
+          if (!s.label.empty()) {
+            for (size_t i = loopStack.size(); i-- > 0;) {
+              if (loopStack[i].label == s.label) { idx = i; break; }
+            }
+          }
+          runFinallyDownTo(loopStack[idx].finallyDepthAtEntry);
+          size_t j = emit(OP_BR, 0, 0, 0, 0, sp);
+          if (s.kind == "break") loopStack[idx].breakPatches.push_back(j);
+          else loopStack[idx].continuePatches.push_back(j);
+        }
+        return;
+      }
+      if (s.kind == "try") {
+        bool hasFin = !s.finallyBody.empty();
+        if (hasFin) activeFinallyStack.push_back(&s.finallyBody);
+
+        uint32_t tryStart = curPc();
+        pushScope();
+        compileStmts(s.body);
+        popScope();
+        uint32_t tryEnd = curPc();
+
+        if (hasFin) activeFinallyStack.pop_back();
+
+        // Normal fallthrough from try -> run finally -> jump past handlers!
+        if (hasFin) {
+          pushScope();
+          compileStmts(s.finallyBody);
+          popScope();
+        }
+        size_t brAfterTry = emit(OP_BR, 0, 0, 0, 0, sp);
+
+        if (s.hasCatch) {
+          uint32_t catchPc = curPc();
+          if (tryEnd > tryStart) {
+            out.handlers.push_back({tryStart, tryEnd, catchPc, false});
+          }
+          if (hasFin) activeFinallyStack.push_back(&s.finallyBody);
+          uint32_t catchBodyStart = curPc();
+          pushScope();
+          uint16_t excReg = allocReg();
+          emit(OP_CATCH_TAKE, excReg, 0, 0, 0, sp);
+          if (!s.catchVar.empty()) defineLocal(s.catchVar, excReg, s.catchType);
+          compileStmts(s.catchBody);
+          popScope();
+          uint32_t catchBodyEnd = curPc();
+          if (hasFin) activeFinallyStack.pop_back();
+
+          if (hasFin) {
+            pushScope();
+            compileStmts(s.finallyBody);
+            popScope();
+          }
+          size_t brAfterCatch = emit(OP_BR, 0, 0, 0, 0, sp);
+
+          if (hasFin && catchBodyEnd > catchBodyStart) {
+            uint32_t finHandlerPc = curPc();
+            out.handlers.push_back({catchBodyStart, catchBodyEnd, finHandlerPc, true});
+            uint16_t savedExc = allocReg();
+            emit(OP_CATCH_TAKE, savedExc, 0, 0, 0, sp);
+            pushScope();
+            compileStmts(s.finallyBody);
+            popScope();
+            emit(OP_THROW_EXC, 0, savedExc, 0, 0, sp);
+          }
+          uint32_t endPc = curPc();
+          patchJump(brAfterTry, endPc);
+          patchJump(brAfterCatch, endPc);
+        } else if (hasFin) {
+          uint32_t finHandlerPc = curPc();
+          if (tryEnd > tryStart) {
+            out.handlers.push_back({tryStart, tryEnd, finHandlerPc, true});
+          }
+          uint16_t savedExc = allocReg();
+          emit(OP_CATCH_TAKE, savedExc, 0, 0, 0, sp);
+          pushScope();
+          compileStmts(s.finallyBody);
+          popScope();
+          emit(OP_THROW_EXC, 0, savedExc, 0, 0, sp);
+          patchJump(brAfterTry, curPc());
+        } else {
+          patchJump(brAfterTry, curPc());
+        }
+        return;
+      }
+    }
+
+    void compileStmts(const std::vector<HirStmt> &stmts) {
+      for (const auto &s : stmts) compileStmt(s);
+    }
+
+    bool compile() {
+      // 1. Assign parameter registers (`parentEnv` first if this function captures!).
+      if (mc.fnExpectsEnvParam(fn)) {
+        parentEnvReg = allocReg();
+      }
+      for (const auto &p : fn.params) {
+        uint16_t r = allocReg();
+        defineLocal(p.name, r, p.type);
+        if (p.name == "this") thisReg = r;
+      }
+      out.paramCount = nextReg;
+
+      // 2. Entry fuel MUST be at PC 0!
+      emit(OP_FUEL, 0, 1, 0, 0, fn.span);
+
+      // 3. Allocate lexical closure environment if `needsEnv`.
+      if (fn.needsEnv) {
+        ownEnvReg = allocReg();
+        uint16_t slotCount = static_cast<uint16_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
+        if (mc.isV3) {
+          emit(OP_ENV_NEW, ownEnvReg, slotCount, parentEnvReg, 0, fn.span);
+        } else {
+          emit(OP_NEW_OBJ, ownEnvReg, static_cast<uint16_t>(1 + slotCount), 0, 9999, fn.span);
+          if (parentEnvReg != 0xFFFF) {
+            emit(OP_FIELD_SET, parentEnvReg, ownEnvReg, 0, static_cast<int32_t>(mc.nextCacheSlot++), fn.span);
+          }
+        }
+        for (const auto &p : fn.params) {
+          if (p.captured && p.envSlot >= 0) {
+            uint16_t pr = lookupLocal(p.name);
+            emitEnvWrite(pr, 0, p.envSlot, p.span);
+          }
+        }
+      }
+
+      // 4. Lower function body.
+      compileStmts(fn.body);
+
+      // 5. Ensure explicit terminator (also required whenever any branch targets `curPc()`!).
+      bool hasBranchToEnd = false;
+      const int32_t endTarget = static_cast<int32_t>(out.ops.size());
+      for (const auto &ins : out.ops) {
+        if ((ins.op == OP_BR || ins.op == OP_COND_BR) && ins.imm32 == endTarget) {
+          hasBranchToEnd = true;
+          break;
+        }
+      }
+      if (hasBranchToEnd || out.ops.empty() ||
+          (out.ops.back().op != OP_RET && out.ops.back().op != OP_THROW_EXC &&
+           out.ops.back().op != OP_UNREACHABLE_TRAP)) {
+        emitSpanReleases(fn.span);
+        uint16_t retReg = (fn.kind == "constructor" && thisReg != 0xFFFF) ? thisReg : 0xFFFF;
+        emit(OP_RET, 0, retReg, 0, 0, fn.span);
+      }
+
+      out.regCount = std::max<uint16_t>(nextReg, 1);
+      // Mark all registers up to 64 as potentially ref-traceable via runtime value tags.
+      out.refRegMask = (out.regCount >= 64) ? ~0ULL : ((1ULL << out.regCount) - 1ULL);
+      return error.empty();
+    }
+  };
+};
+
+} // namespace
+
+bool emitUnifiedBytecode(const HirProgram &prog, const VerifiedEffects &effects,
+                         const BytecodeEmitOptions &opts, BytecodeEmitResult &out,
+                         std::string &errorOut) {
+  (void)effects;
+  ModuleCompiler mc(prog, opts);
+  const uint32_t wireVer = (opts.wireVersion == 2) ? 2u : 3u;
+
+  std::vector<RawFn> compiledFns;
+  compiledFns.reserve(prog.functions.size());
+  for (const auto &fn : prog.functions) {
+    ModuleCompiler::FnCompiler fc(mc, fn);
+    if (!fc.compile()) {
+      errorOut = fc.error;
+      return false;
+    }
+    compiledFns.push_back(std::move(fc.out));
+  }
+
+  for (const auto &rf : compiledFns) {
+    if (!verifyCompiledFn(rf, wireVer, static_cast<uint32_t>(compiledFns.size()), errorOut)) {
+      return false;
+    }
+  }
+
+  // Compute canonical hashes
+  std::array<uint8_t, 32> modId = digestOrHash32(opts.moduleIdOverride.empty() ? prog.rootFile : opts.moduleIdOverride);
+  std::array<uint8_t, 32> abiH = digestOrHash32(opts.abiHashOverride.empty() ? prog.abiHash : opts.abiHashOverride);
+  std::array<uint8_t, 32> schemaH =
+      digestOrHash32(opts.staticSchemaHashOverride.empty() ? prog.staticSchemaHash : opts.staticSchemaHashOverride);
+
+  // Serialize payload
+  std::vector<uint8_t> payload;
+  payload.reserve(4096);
+  pushBytes(payload, modId.data(), 32);
+  pushBytes(payload, abiH.data(), 32);
+  pushBytes(payload, schemaH.data(), 32);
+  pushU64(payload, opts.codeVersion);
+  pushU16(payload, static_cast<uint16_t>(mc.totalGlobals));
+  pushU16(payload, 0); // required_capabilities_count
+
+  // const_pool_f64
+  pushU16(payload, static_cast<uint16_t>(mc.f64Pool.size()));
+  for (uint64_t bits : mc.f64Pool) pushU64(payload, bits);
+
+  // const_pool_str (present in v2 and v3)
+  pushU16(payload, static_cast<uint16_t>(mc.strPool.size()));
+  for (const auto &s : mc.strPool) {
+    pushU32(payload, static_cast<uint32_t>(s.size()));
+    for (uint16_t cu : s) pushU16(payload, cu);
+  }
+
+  // v3 extension: type_table before functions (frozen contract §2)
+  if (wireVer >= 3) {
+    pushU16(payload, static_cast<uint16_t>(mc.typeTable.size()));
+    for (const auto &te : mc.typeTable) {
+      pushU32(payload, te.numericTypeId);
+      pushU8(payload, te.kind);
+      pushU16(payload, te.scalarFields);
+      pushU16(payload, te.refFields);
+      pushU16(payload, static_cast<uint16_t>(te.vtableFnIndices.size()));
+      for (uint32_t idx : te.vtableFnIndices) pushU32(payload, idx);
+    }
+  }
+
+  // functions
+  pushU16(payload, static_cast<uint16_t>(compiledFns.size()));
+  for (const auto &f : compiledFns) {
+    pushBytes(payload, f.functionId.data(), 32);
+    if (wireVer >= 3) {
+      pushU8(payload, f.isExported ? 1 : 0);
+      pushU16(payload, static_cast<uint16_t>(f.name.size()));
+      pushBytes(payload, f.name.data(), f.name.size());
+      pushBytes(payload, f.sigHash.data(), 32);
+      pushBytes(payload, f.effectHash.data(), 32);
+      pushBytes(payload, f.captureLayoutHash.data(), 32);
+    }
+    pushU16(payload, f.paramCount);
+    pushU16(payload, f.regCount);
+    pushU64(payload, f.refRegMask);
+    pushU16(payload, static_cast<uint16_t>(f.handlers.size()));
+    for (const auto &h : f.handlers) {
+      pushU32(payload, h.tryStart);
+      pushU32(payload, h.tryEnd);
+      pushU32(payload, h.handlerPc);
+      pushU8(payload, h.isFinally ? 1 : 0);
+    }
+    pushU32(payload, static_cast<uint32_t>(f.ops.size()));
+    for (const auto &op : f.ops) {
+      pushU8(payload, op.op);
+      pushU8(payload, 0);
+      pushU16(payload, op.dst);
+      pushU16(payload, op.a);
+      pushU16(payload, op.b);
+      pushI32(payload, op.imm32);
+      pushU32(payload, op.start);
+      pushU32(payload, op.end);
+    }
+  }
+
+  auto digest = sha256RawBytes(payload.data(), payload.size());
+  uint32_t totalLen = static_cast<uint32_t>(48 + payload.size());
+
+  out.bytes.clear();
+  out.bytes.reserve(totalLen);
+  pushBytes(out.bytes, "TSFGR05B", 8);
+  pushU32(out.bytes, wireVer);
+  pushU32(out.bytes, totalLen);
+  pushBytes(out.bytes, digest.data(), 32);
+  pushBytes(out.bytes, payload.data(), payload.size());
+  out.wireVersion = wireVer;
+
+  // Build `.tmeta` JSON sidecar
+  llvm::json::Object exportsObj;
+  for (const auto &[expName, targetId] : prog.exports) {
+    auto fit = prog.fnIndexById.find(targetId);
+    if (fit != prog.fnIndexById.end()) {
+      const auto &hf = prog.functions[fit->second];
+      llvm::json::Array pTypes;
+      for (const auto &p : hf.params) pTypes.push_back(p.type);
+      exportsObj[expName] = llvm::json::Object{
+          {"fnIdx", static_cast<int64_t>(fit->second)},
+          {"functionId", hf.id},
+          {"name", hf.name},
+          {"kind", hf.kind},
+          {"paramCount", static_cast<int64_t>(hf.params.size())},
+          {"paramTypes", std::move(pTypes)},
+          {"returnType", hf.returnType},
+          {"signatureKey", hf.signatureKey},
+          {"signatureHash", hf.signatureHash},
+          {"effectHash", hf.effectHash},
+          {"captureLayoutHash", hf.captureLayoutHash},
+      };
+    }
+  }
+
+  llvm::json::Array initIndices;
+  for (const auto &initId : prog.initOrder) {
+    auto fit = prog.fnIndexById.find(initId);
+    if (fit != prog.fnIndexById.end()) initIndices.push_back(static_cast<int64_t>(fit->second));
+  }
+
+  llvm::json::Array fnsArr;
+  for (size_t i = 0; i < prog.functions.size(); ++i) {
+    const auto &hf = prog.functions[i];
+    llvm::json::Array pTypes;
+    for (const auto &p : hf.params) pTypes.push_back(p.type);
+    llvm::json::Array effs;
+    for (const auto &e : hf.effects) effs.push_back(e);
+    fnsArr.push_back(llvm::json::Object{
+        {"index", static_cast<int64_t>(i)},
+        {"id", hf.id},
+        {"name", hf.name},
+        {"kind", hf.kind},
+        {"exported", hf.exported},
+        {"isAbi", hf.isAbi},
+        {"paramCount", static_cast<int64_t>(compiledFns[i].paramCount)},
+        {"paramTypes", std::move(pTypes)},
+        {"returnType", hf.returnType},
+        {"signatureHash", hf.signatureHash},
+        {"effectHash", hf.effectHash},
+        {"captureLayoutHash", hf.captureLayoutHash},
+        {"effects", std::move(effs)},
+    });
+  }
+
+  llvm::json::Array compArr;
+  llvm::json::Array ecsArr;
+  llvm::json::Array gpuArr;
+  for (const auto &td : prog.types) {
+    if (td.kind == "component") {
+      compArr.push_back(llvm::json::Object{
+          {"id", td.id},
+          {"name", td.name},
+          {"numericTypeId", static_cast<int64_t>(td.numericTypeId)},
+          {"layoutHash", td.layoutHash},
+      });
+    }
+  }
+  for (const auto &hf : prog.functions) {
+    if (hf.ecsSystem) {
+      llvm::json::Array acc;
+      for (const auto &a : hf.ecsSystem->accesses) {
+        acc.push_back(llvm::json::Object{
+            {"component", a.component},
+            {"componentId", a.componentId},
+            {"access", a.access},
+        });
+      }
+      ecsArr.push_back(llvm::json::Object{
+          {"name", hf.ecsSystem->name},
+          {"functionId", hf.id},
+          {"accesses", std::move(acc)},
+      });
+    }
+    if (hf.gpuKernel) {
+      llvm::json::Array binds;
+      for (const auto &b : hf.gpuKernel->bindings) {
+        binds.push_back(llvm::json::Object{
+            {"name", b.name},
+            {"binding", static_cast<int64_t>(b.binding)},
+            {"addressSpace", b.addressSpace},
+            {"elementType", b.elementType},
+        });
+      }
+      gpuArr.push_back(llvm::json::Object{
+          {"name", hf.gpuKernel->name},
+          {"functionId", hf.id},
+          {"workgroupSize", static_cast<int64_t>(hf.gpuKernel->workgroupSize)},
+          {"bindings", std::move(binds)},
+      });
+    }
+  }
+
+  out.tmetaJson = llvm::json::Object{
+      {"family", "tsfg.unified-tmeta"},
+      {"schemaVersion", "tsfg.hir.v1"},
+      {"bytecodeVersion", static_cast<int64_t>(wireVer)},
+      {"bytecodeBytes", static_cast<int64_t>(out.bytes.size())},
+      {"bytecodeSha256", sha256Prefixed(llvm::StringRef(reinterpret_cast<const char *>(out.bytes.data()), out.bytes.size()))},
+      {"rootFile", prog.rootFile},
+      {"target", prog.target},
+      {"abiHash", prog.abiHash},
+      {"staticSchemaHash", prog.staticSchemaHash},
+      {"codeVersion", static_cast<int64_t>(opts.codeVersion)},
+      {"globalCount", static_cast<int64_t>(mc.totalGlobals)},
+      {"initFnIndices", std::move(initIndices)},
+      {"exports", std::move(exportsObj)},
+      {"functions", std::move(fnsArr)},
+      {"components", std::move(compArr)},
+      {"ecsSystems", std::move(ecsArr)},
+      {"gpuKernels", std::move(gpuArr)},
+  };
+  return true;
+}
+
+} // namespace tsfg::unified

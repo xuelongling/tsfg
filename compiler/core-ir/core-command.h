@@ -12,6 +12,7 @@ struct CoreNativeCommands {
   int (*emit)(mlir::ModuleOp, llvm::StringRef command);
   int (*inspect)();
   int (*fixedValue)(mlir::ModuleOp, llvm::StringRef command, llvm::StringRef functionId);
+  int (*unified)(int argc, char **argv) = nullptr;
 };
 // Static Core supplies nullptr and rejects native commands before reading stdin.
 // Exit 2 is I/O/command failure, exit 3 is invalid input or capability failure.

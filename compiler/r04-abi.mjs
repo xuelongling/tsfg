@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // R04 DataLayout-driven ABI layout engine and Windows x64 C ABI classifier.
-// Single source of truth for `.tsfgabi` generation and validation.
+// Single source of truth for `.tsfgabi` generation and validation:
+// queries `tsfg-core-ir.exe --tsfg-unified-v1 --emit=abi` (real `llvm::DataLayout` + `llvm::StructLayout`).
+import { spawnSync } from 'node:child_process';
 import {
   abiHash,
-  canonical,
   functionId,
   HANDLE_LAYOUT,
   sealEnvelope,
@@ -17,6 +18,8 @@ import {
   verifyEnvelope,
   WINDOWS_X64_TARGET,
 } from './r04-identity.mjs';
+import { resolveCoreIrExe } from './tsfg-paths.mjs';
+import { compileTsFilesToHir } from './r05-ts-driver.mjs';
 
 const FORBIDDEN_KINDS = new Set([
   'any',
@@ -41,6 +44,28 @@ const XMM_REGS = ['XMM0', 'XMM1', 'XMM2', 'XMM3'];
 const WIN64_BYVAL_SIZES = new Set([1, 2, 4, 8]);
 
 /**
+ * Query real LLVM `llvm::DataLayout` + `llvm::StructLayout` via `tsfg-core-ir.exe --tsfg-unified-v1 --emit=abi`.
+ */
+export function queryLlvmDataLayoutAbi(payloadObj, opts = {}) {
+  const coreExe = resolveCoreIrExe(opts.core);
+  const args = ['--tsfg-unified-v1', '--emit=abi'];
+  if (opts.triple) args.push(`--target=${opts.triple}`);
+  const res = spawnSync(coreExe, args, {
+    input: Buffer.isBuffer(payloadObj) ? payloadObj : Buffer.from(JSON.stringify(payloadObj), 'utf8'),
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (res.error) {
+    throw new Error(`r04-abi-llvm-spawn: ${res.error.message}`);
+  }
+  if (res.status !== 0) {
+    const errText = res.stderr.toString('utf8').trim();
+    throw new TypeError(errText || `r04-abi-llvm-error: exit ${res.status}`);
+  }
+  return JSON.parse(res.stdout.toString('utf8'));
+}
+
+/**
  * Parse an LLVM DataLayout string and derive pointer/integer/float ABI sizes & alignments.
  * No layout constants are guessed outside DataLayout.
  */
@@ -52,7 +77,6 @@ export function parseLlvmDataLayout(dlString) {
   const endian = parts[0] === 'e' ? 'little' : parts[0] === 'E' ? 'big' : null;
   if (!endian) throw new TypeError(`r04-abi-datalayout: unsupported endianness in ${dlString}`);
 
-  // LLVM default DataLayout baselines (overridden by explicit entries in `dlString`)
   let ptrBits = 64;
   let ptrAlignBytes = 8;
   const intAlignBytes = new Map([
@@ -106,40 +130,56 @@ function alignUp(offset, align) {
 }
 
 /**
- * Compute DataLayout-driven type records for all ABI declarations.
+ * Compute DataLayout-driven type records for all ABI declarations via real LLVM `DataLayout`
+ * (`tsfg-core-ir.exe --tsfg-unified-v1 --emit=abi`).
  */
-export function resolveAbiTypes(typeSpecs, target = WINDOWS_X64_TARGET) {
+export function resolveAbiTypes(typeSpecs, target = WINDOWS_X64_TARGET, opts = {}) {
   const dl = parseLlvmDataLayout(target.llvmDataLayout);
   if (dl.ptrBits !== target.pointerBits) {
     throw new TypeError(`r04-abi-target: pointerBits ${target.pointerBits} disagrees with DataLayout ${dl.ptrBits}`);
   }
 
+  for (const spec of typeSpecs) {
+    if (FORBIDDEN_KINDS.has(spec.kind)) {
+      throw new TypeError(`r04-abi-forbidden-type: ${spec.name} (${spec.kind}) is not ABI-safe`);
+    }
+  }
+
+  // Single source of truth: compute every size, alignment, padding, and field offset via LLVM `DataLayout`!
+  const llvmResp = queryLlvmDataLayoutAbi(
+    {
+      kind: 'tsfg.abi-layout-request',
+      triple: target.triple ?? 'x86_64-pc-windows-msvc',
+      llvmDataLayout: target.llvmDataLayout,
+      types: typeSpecs,
+    },
+    opts,
+  );
+  const llvmByName = new Map((llvmResp.types ?? []).map((t) => [t.name, t]));
+
   const resolvedByName = new Map();
   const visiting = new Set();
 
-  // Seed all canonical scalars
-  for (const [name, layout] of Object.entries(dl.scalars)) {
-    resolvedByName.set(name, {
-      align: layout.align,
-      byteSize: layout.size,
+  // Seed all canonical scalars from LLVM DataLayout response
+  for (const scName of ['void', 'bool', 'i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'isize', 'usize', 'f32', 'f64']) {
+    const lt = llvmByName.get(scName);
+    const fallback = dl.scalars[scName];
+    resolvedByName.set(scName, {
+      align: lt ? lt.align : fallback.align,
+      byteSize: lt ? lt.byteSize : fallback.size,
       fields: [],
-      id: typeIdScalar(name),
+      id: typeIdScalar(scName),
       kind: 'scalar',
-      name,
+      name: scName,
       padding: [],
       sourcePath: '',
-      stride: layout.stride,
+      stride: lt ? lt.stride : fallback.stride,
     });
   }
 
   const specByName = new Map();
   for (const spec of typeSpecs) {
-    if (FORBIDDEN_KINDS.has(spec.kind)) {
-      throw new TypeError(`r04-abi-forbidden-type: ${spec.name} (${spec.kind}) is not ABI-safe`);
-    }
-    if (specByName.has(spec.name)) {
-      throw new TypeError(`r04-abi-duplicate-type: ${spec.name}`);
-    }
+    if (specByName.has(spec.name)) throw new TypeError(`r04-abi-duplicate-type: ${spec.name}`);
     specByName.set(spec.name, spec);
   }
 
@@ -150,34 +190,37 @@ export function resolveAbiTypes(typeSpecs, target = WINDOWS_X64_TARGET) {
     if (visiting.has(name)) throw new TypeError(`r04-abi-recursive-type: cycle through ${name}`);
     visiting.add(name);
 
+    const lt = llvmByName.get(name);
+    if (!lt) throw new TypeError(`r04-abi-llvm-missing: LLVM DataLayout omitted type ${name}`);
+
     const sourcePath = spec.sourcePath ?? '/src/abi.ts';
     let rec;
     if (spec.kind === 'enum') {
       if (!ENUM_UNDERLYING_TYPES.has(spec.underlyingType)) {
         throw new TypeError(`r04-abi-enum-backing: invalid underlying type ${spec.underlyingType} for ${name}`);
       }
-      const backing = resolve(spec.underlyingType);
+      resolve(spec.underlyingType);
       const variants = (spec.variants ?? []).map((v) => ({ name: v.name, value: v.value }));
       if (variants.length === 0) throw new TypeError(`r04-abi-enum-empty: ${name} requires at least one variant`);
       rec = {
-        align: backing.align,
-        byteSize: backing.byteSize,
+        align: lt.align,
+        byteSize: lt.byteSize,
         fields: [],
         id: typeIdNominal('enum', sourcePath, name),
         kind: 'enum',
         name,
         padding: [],
         sourcePath,
-        stride: backing.stride,
+        stride: lt.stride,
         underlyingType: spec.underlyingType,
         variants,
       };
     } else if (spec.kind === 'handle') {
       const targetId = spec.targetTypeId ?? typeIdNominal('class', sourcePath, spec.targetName ?? name);
       rec = {
-        align: HANDLE_LAYOUT.align,
-        byteSize: HANDLE_LAYOUT.size,
-        fields: HANDLE_LAYOUT.fields.map((f) => ({
+        align: lt.align,
+        byteSize: lt.byteSize,
+        fields: lt.fields.map((f) => ({
           name: f.name,
           offset: f.offset,
           readonly: false,
@@ -188,53 +231,52 @@ export function resolveAbiTypes(typeSpecs, target = WINDOWS_X64_TARGET) {
         name,
         padding: [],
         sourcePath,
-        stride: HANDLE_LAYOUT.stride,
+        stride: lt.stride,
         targetTypeId: targetId,
       };
     } else if (spec.kind === 'span' || spec.kind === 'read_span') {
       const elem = resolve(spec.elementType);
-      const ptrOff = 0;
-      const lenOff = alignUp(dl.ptrBytes, dl.ptrAlignBytes);
-      const total = alignUp(lenOff + dl.ptrBytes, dl.ptrAlignBytes);
       rec = {
-        align: dl.ptrAlignBytes,
-        byteSize: total,
+        align: lt.align,
+        byteSize: lt.byteSize,
         elementType: elem.name,
-        fields: [
-          { name: 'ptr', offset: ptrOff, readonly: spec.kind === 'read_span', type: 'usize' },
-          { name: 'len', offset: lenOff, readonly: true, type: 'usize' },
-        ],
+        fields: lt.fields.map((f) => ({
+          name: f.name,
+          offset: f.offset,
+          readonly: Boolean(f.readonly),
+          type: f.type,
+        })),
         id: typeIdSpan(spec.kind === 'span', elem.id),
         kind: spec.kind,
         name,
         padding: [],
         sourcePath,
-        stride: total,
+        stride: lt.stride,
       };
     } else if (spec.kind === 'string_view') {
-      const lenOff = alignUp(dl.ptrBytes, dl.ptrAlignBytes);
-      const total = alignUp(lenOff + dl.ptrBytes, dl.ptrAlignBytes);
       rec = {
-        align: dl.ptrAlignBytes,
-        byteSize: total,
-        fields: [
-          { name: 'ptr', offset: 0, readonly: true, type: 'usize' },
-          { name: 'len', offset: lenOff, readonly: true, type: 'usize' },
-        ],
+        align: lt.align,
+        byteSize: lt.byteSize,
+        fields: lt.fields.map((f) => ({
+          name: f.name,
+          offset: f.offset,
+          readonly: true,
+          type: f.type,
+        })),
         id: typeIdStringView(),
         kind: 'string_view',
         name,
         padding: [],
         sourcePath,
-        stride: total,
+        stride: lt.stride,
       };
     } else if (spec.kind === 'fn_ptr') {
       const ret = resolve(spec.returnType);
       const params = (spec.paramTypes ?? []).map((p) => resolve(p).name);
       const sHash = signatureHash(ret.name, params);
       rec = {
-        align: dl.ptrAlignBytes,
-        byteSize: dl.ptrBytes,
+        align: lt.align,
+        byteSize: lt.byteSize,
         fields: [],
         id: typeIdFnPtr(sHash),
         kind: 'fn_ptr',
@@ -244,85 +286,52 @@ export function resolveAbiTypes(typeSpecs, target = WINDOWS_X64_TARGET) {
         returnType: ret.name,
         signatureHash: sHash,
         sourcePath,
-        stride: dl.ptrBytes,
+        stride: lt.stride,
       };
     } else if (spec.kind === 'struct') {
-      let offset = 0;
-      let maxAlign = 1;
-      const fields = [];
-      const padding = [];
-      const seen = new Set();
-      for (const f of spec.fields ?? []) {
-        if (seen.has(f.name)) throw new TypeError(`r04-abi-duplicate-field: ${name}.${f.name}`);
-        seen.add(f.name);
-        if (FORBIDDEN_KINDS.has(f.type)) {
-          throw new TypeError(`r04-abi-forbidden-field: ${name}.${f.name} has forbidden type ${f.type}`);
-        }
-        const fType = resolve(f.type);
-        if (fType.byteSize === 0) throw new TypeError(`r04-abi-zero-sized-field: ${name}.${f.name}`);
-        const aligned = alignUp(offset, fType.align);
-        if (aligned > offset) padding.push({ end: aligned, start: offset });
-        fields.push({
-          name: f.name,
-          offset: aligned,
-          readonly: Boolean(f.readonly),
-          type: fType.name,
-        });
-        offset = aligned + fType.byteSize;
-        if (fType.align > maxAlign) maxAlign = fType.align;
-      }
-      const byteSize = alignUp(offset, maxAlign);
-      if (byteSize > offset) padding.push({ end: byteSize, start: offset });
-      if (byteSize > 65536) throw new TypeError(`r04-abi-type-limit: ${name} exceeds 65536 bytes`);
+      for (const f of spec.fields ?? []) resolve(f.type);
       rec = {
-        align: maxAlign,
-        byteSize,
-        fields,
+        align: lt.align,
+        byteSize: lt.byteSize,
+        fields: lt.fields.map((f) => ({
+          name: f.name,
+          offset: f.offset,
+          readonly: Boolean(f.readonly),
+          type: f.type,
+        })),
         id: typeIdNominal(spec.category ?? 'struct', sourcePath, name),
         kind: 'struct',
         name,
-        padding,
+        padding: (lt.padding ?? []).map((p) => ({ end: p.end, start: p.start })),
         sourcePath,
-        stride: byteSize,
+        stride: lt.stride,
       };
     } else if (spec.kind === 'tagged_union') {
       const tagTypeName = spec.tagType ?? 'u8';
-      if (!ENUM_UNDERLYING_TYPES.has(tagTypeName)) {
-        throw new TypeError(`r04-abi-union-tag: invalid tagType ${tagTypeName} for ${name}`);
-      }
-      const tagType = resolve(tagTypeName);
-      let payloadSize = 0;
-      let payloadAlign = 1;
-      const variants = [];
-      for (const v of spec.variants ?? []) {
-        const vt = resolve(v.type);
-        variants.push({ name: v.name, tagValue: v.tagValue, type: vt.name });
-        if (vt.byteSize > payloadSize) payloadSize = vt.byteSize;
-        if (vt.align > payloadAlign) payloadAlign = vt.align;
-      }
-      if (variants.length === 0) throw new TypeError(`r04-abi-union-empty: ${name} requires variants`);
-      const payloadOffset = alignUp(tagType.byteSize, payloadAlign);
-      const maxAlign = Math.max(tagType.align, payloadAlign);
-      const byteSize = alignUp(payloadOffset + payloadSize, maxAlign);
-      const padding = [];
-      if (payloadOffset > tagType.byteSize) padding.push({ end: payloadOffset, start: tagType.byteSize });
-      if (byteSize > payloadOffset + payloadSize) padding.push({ end: byteSize, start: payloadOffset + payloadSize });
+      resolve(tagTypeName);
+      const variants = (spec.variants ?? []).map((v) => ({
+        name: v.name,
+        tagValue: v.tagValue,
+        type: resolve(v.type).name,
+      }));
       rec = {
-        align: maxAlign,
-        byteSize,
-        fields: [
-          { name: 'tag', offset: 0, readonly: false, type: tagTypeName },
-          { name: 'payload', offset: payloadOffset, readonly: false, type: `opaque_${payloadSize}B_a${payloadAlign}` },
-        ],
+        align: lt.align,
+        byteSize: lt.byteSize,
+        fields: lt.fields.map((f) => ({
+          name: f.name,
+          offset: f.offset,
+          readonly: false,
+          type: f.type,
+        })),
         id: typeIdNominal('tagged_union', sourcePath, name),
         kind: 'tagged_union',
         name,
-        padding,
-        payloadAlign,
-        payloadOffset,
-        payloadSize,
+        padding: (lt.padding ?? []).map((p) => ({ end: p.end, start: p.start })),
+        payloadAlign: lt.payloadAlign,
+        payloadOffset: lt.payloadOffset,
+        payloadSize: lt.payloadSize,
         sourcePath,
-        stride: byteSize,
+        stride: lt.stride,
         tagType: tagTypeName,
         variants,
       };
@@ -340,13 +349,24 @@ export function resolveAbiTypes(typeSpecs, target = WINDOWS_X64_TARGET) {
 }
 
 /**
+ * Compile TypeScript source (`@abi` / `@value` / `@component` classes) through
+ * `tsfg-frontend.exe --tsfg-hir-v1` -> `tsfg-core-ir.exe --tsfg-unified-v1 --emit=abi`
+ * to produce exact LLVM `DataLayout`-computed ABI layouts for both Windows x64 and Linux x64!
+ */
+export function queryTsSourceAbiLayouts(sourceText, opts = {}) {
+  const files = opts.files ?? [{ path: opts.filePath ?? '/src/abi.ts', content: sourceText }];
+  const { hir, hirJson } = compileTsFilesToHir(files, opts);
+  const abiReport = queryLlvmDataLayoutAbi(hirJson, opts);
+  return { hir, abiReport };
+}
+
+/**
  * Classify a single function signature under Microsoft Windows x64 C ABI (`win64_c`).
  */
 export function classifyWin64Function(fnSpec, typeMap) {
   const retType = typeMap.get(fnSpec.returnType);
   if (!retType) throw new TypeError(`r04-abi-unknown-return: ${fnSpec.name} -> ${fnSpec.returnType}`);
 
-  // 1. Return value classification
   let retClass;
   let usesSret = false;
   if (retType.name === 'void') {
@@ -363,7 +383,6 @@ export function classifyWin64Function(fnSpec, typeMap) {
     retClass = { extension: 'none', mode: 'sret_indirect', register: 'RCX', type: retType.name };
   }
 
-  // 2. Parameter classification (Microsoft x64 positional register slots 0..3; sret takes slot 0!)
   const params = [];
   let slot = usesSret ? 1 : 0;
   for (const p of fnSpec.params ?? []) {
@@ -407,15 +426,15 @@ export function classifyWin64Function(fnSpec, typeMap) {
 }
 
 /**
- * Emit a canonical, verified `.tsfgabi` artifact from ABI declarations.
+ * Emit a canonical, verified `.tsfgabi` artifact from ABI declarations backed by real LLVM `DataLayout`.
  */
-export function emitAbiArtifact(spec) {
+export function emitAbiArtifact(spec, opts = {}) {
   const target = spec.target ?? WINDOWS_X64_TARGET;
   const callingConvention = spec.callingConvention ?? 'win64_c';
   if (callingConvention !== 'win64_c') {
     throw new TypeError(`r04-abi-cc: unsupported callingConvention ${callingConvention}`);
   }
-  const types = resolveAbiTypes(spec.types ?? [], target);
+  const types = resolveAbiTypes(spec.types ?? [], target, opts);
   const typeMap = new Map(types.map((t) => [t.name, t]));
   const functions = (spec.functions ?? [])
     .map((f) => classifyWin64Function(f, typeMap))
@@ -435,7 +454,8 @@ export function emitAbiArtifact(spec) {
 }
 
 /**
- * Validate a `.tsfgabi` binary envelope, recomputing DataLayout layouts, Win64 classifications, and abiHash.
+ * Validate a `.tsfgabi` binary envelope, verifying every type & field offset against real LLVM `DataLayout`
+ * (`tsfg-core-ir.exe --tsfg-unified-v1 --emit=abi`) and recomputing `abiHash`.
  */
 export function validateAbiArtifact(bytes, expected = {}) {
   const { envelope, payload } = verifyEnvelope(bytes, 'tsfg.abi', 1, { maxBytes: 4194304, maxDepth: 32 });
@@ -452,7 +472,6 @@ export function validateAbiArtifact(bytes, expected = {}) {
     throw new TypeError(`r04-abi-hash-mismatch: expected ${expected.abiHash}, got ${payload.abiHash}`);
   }
 
-  // Independently recompute layouts from DataLayout and verify every type + function classification
   const dl = parseLlvmDataLayout(payload.target.llvmDataLayout);
   if (dl.ptrBits !== payload.target.pointerBits) {
     throw new TypeError('r04-abi-datalayout: pointerBits mismatch');
@@ -484,6 +503,34 @@ export function validateAbiArtifact(bytes, expected = {}) {
       }
     } else if (t.kind === 'handle') {
       if (t.byteSize !== 8 || t.align !== 4) throw new TypeError(`r04-abi-handle-layout: ${t.name}`);
+    }
+  }
+
+  // Re-verify non-scalar types directly against LLVM DataLayout single source of truth!
+  const nonScalars = payload.types.filter((t) => t.kind !== 'scalar');
+  if (nonScalars.length > 0 && expected.skipLlvmCheck !== true) {
+    const llvmResp = queryLlvmDataLayoutAbi(
+      {
+        kind: 'tsfg.abi-layout-request',
+        triple: payload.target.triple ?? 'x86_64-pc-windows-msvc',
+        llvmDataLayout: payload.target.llvmDataLayout,
+        types: nonScalars,
+      },
+      expected,
+    );
+    const llvmMap = new Map((llvmResp.types ?? []).map((t) => [t.name, t]));
+    for (const t of nonScalars) {
+      const lt = llvmMap.get(t.name);
+      if (!lt || lt.byteSize !== t.byteSize || lt.align !== t.align) {
+        throw new TypeError(`r04-abi-llvm-layout-mismatch: ${t.name}`);
+      }
+      if (t.kind === 'struct') {
+        for (let i = 0; i < t.fields.length; i++) {
+          if (lt.fields[i]?.offset !== t.fields[i].offset) {
+            throw new TypeError(`r04-abi-llvm-offset-mismatch: ${t.name}.${t.fields[i].name}`);
+          }
+        }
+      }
     }
   }
 

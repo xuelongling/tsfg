@@ -76,6 +76,13 @@ int readCoreInput(std::string &bytes, llvm::StringRef budgetCode) {
 } // namespace
 
 int tsfg::runCoreCommand(int argc, char **argv, const CoreNativeCommands *native) {
+  if (argc >= 2 && llvm::StringRef(argv[1]) == "--tsfg-unified-v1") {
+    if (!native || !native->unified) {
+      llvm::errs() << "[core-ir-command-role] --tsfg-unified-v1 requires the full native compiler\n";
+      return 2;
+    }
+    return native->unified(argc, argv);
+  }
   const bool value = argc==4&&llvm::StringRef(argv[1])=="--common-program"&&
     (llvm::StringRef(argv[2])=="--value-llvm"||llvm::StringRef(argv[2])=="--value-mlir");
   if (value && !native) {

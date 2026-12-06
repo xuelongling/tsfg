@@ -92,7 +92,22 @@ if(TSFG_VERIFIED_SOURCE_SDK)
   list(APPEND CMAKE_MODULE_PATH "${LLVM_BINARY_DIR}/lib/cmake/llvm")
   include(AddLLVM)
   separate_arguments(_tsfg_sdk_definitions NATIVE_COMMAND "${LLVM_DEFINITIONS}")
-  add_definitions(${_tsfg_sdk_definitions} -DLLVM_BUILD_STATIC -D_HAS_EXCEPTIONS=0)
+  add_definitions(${_tsfg_sdk_definitions} -DLLVM_BUILD_STATIC -D_HAS_EXCEPTIONS=0 -D_SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING)
+  set(LLVM_RUNTIME_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/bin")
+  set(LLVM_LIBRARY_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/lib")
+elseif(TSFG_MLIR_SDK_DIR)
+  find_package(LLVM REQUIRED CONFIG PATHS
+    "${TSFG_MLIR_SDK_DIR}/lib/cmake/llvm" NO_DEFAULT_PATH)
+  find_package(MLIR REQUIRED CONFIG PATHS
+    "${TSFG_MLIR_SDK_DIR}/lib/cmake/mlir" NO_DEFAULT_PATH)
+  if(NOT LLVM_MAIN_SRC_DIR)
+    set(LLVM_MAIN_SRC_DIR "${LLVM_BUILD_MAIN_SRC_DIR}")
+  endif()
+  set(LLVM_BINARY_DIR "${TSFG_MLIR_SDK_DIR}")
+  list(APPEND CMAKE_MODULE_PATH "${LLVM_BINARY_DIR}/lib/cmake/llvm")
+  include(AddLLVM)
+  separate_arguments(_tsfg_sdk_definitions NATIVE_COMMAND "${LLVM_DEFINITIONS}")
+  add_definitions(${_tsfg_sdk_definitions} -DLLVM_BUILD_STATIC -D_HAS_EXCEPTIONS=0 -D_SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING)
   set(LLVM_RUNTIME_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/bin")
   set(LLVM_LIBRARY_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/lib")
 endif()
@@ -112,7 +127,7 @@ if(WIN32 AND MSVC)
   endif()
   set(_tsfg_link_wrapper "$<$<OR:$<LINK_LANG_AND_ID:C,IntelLLVM>,$<LINK_LANG_AND_ID:CXX,IntelLLVM>,$<LINK_LANG_AND_ID:Fortran,IntelLLVM>>:-Qoption,link,>")
   set(_tsfg_delay_load "$<$<NOT:$<LINK_LANGUAGE:Swift>>:delayimp;${_tsfg_link_wrapper}-delayload:shell32.dll;${_tsfg_link_wrapper}-delayload:ole32.dll>")
-  if(TSFG_VERIFIED_SOURCE_SDK)
+  if(TSFG_VERIFIED_SOURCE_SDK OR TSFG_MLIR_SDK_DIR)
     # The actual original export has already applied the full ordinary-import
     # policy. Verify that exact observed property; never edit the SDK exports.
     get_target_property(_tsfg_imported LLVMSupport IMPORTED)
@@ -199,5 +214,8 @@ elseif(TSFG_CORE_BUILD_ROLE STREQUAL "static")
 else()
   add_llvm_executable(tsfg-core-ir PARTIAL_SOURCES_INTENDED ${_tsfg_core_entry})
   target_link_libraries(tsfg-core-ir PRIVATE tsfg-core-common
-    MLIRLLVMCommonConversion MLIRTransforms LLVMObject LLVMX86CodeGen LLVMX86Desc LLVMX86Info LLVMX86Disassembler LLVMX86AsmParser)
+    MLIRLLVMCommonConversion MLIRLLVMIRTransforms MLIRTransforms MLIRPass
+    MLIRSPIRVDialect MLIRSPIRVSerialization MLIRSPIRVBinaryUtils
+    LLVMObject LLVMTarget LLVMMC LLVMScalarOpts LLVMInstCombine LLVMTransformUtils
+    LLVMX86CodeGen LLVMX86Desc LLVMX86Info LLVMX86Disassembler LLVMX86AsmParser)
 endif()

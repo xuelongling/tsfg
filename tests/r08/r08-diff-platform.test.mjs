@@ -9,9 +9,26 @@ import assert from 'node:assert/strict';
 import { mkdir, rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { generateSeededProgram } from '../../tooling/diff-platform/r08-generator.mjs';
-import { loadRegressionArtifact, recordRegressionArtifact, reduceFailingProgram } from '../../tooling/diff-platform/r08-reducer.mjs';
-import { compareDomainRelaxedOutcomes, compareStrictOutcomes, runFiveWayDiff } from '../../tooling/diff-platform/r08-diff-runner.mjs';
+import {
+  evalTsReferenceOracle,
+  generateSeededProgram,
+  generateSeededTsProgram,
+} from '../../tooling/diff-platform/r08-generator.mjs';
+import {
+  loadRegressionArtifact,
+  loadTsRegressionArtifact,
+  recordRegressionArtifact,
+  recordTsRegressionArtifact,
+  reduceFailingProgram,
+  reduceFailingTsProgram,
+} from '../../tooling/diff-platform/r08-reducer.mjs';
+import {
+  compareDomainRelaxedOutcomes,
+  compareStrictOutcomes,
+  compareStrictTsOutcomes,
+  runFiveWayDiff,
+  runTsFiveWayDiff,
+} from '../../tooling/diff-platform/r08-diff-runner.mjs';
 
 const ZIG_EXE = process.env.TSFG_LOCKED_ZIG ?? 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\zig\\zig.exe';
 const R05_VM_EXE = process.env.TSFG_R05_VM_EXE ?? 'E:\\tsfg-build\\r05\\tsfg-r05-vm.exe';
@@ -128,4 +145,104 @@ test('R08 Strict vs Relaxed Domain Comparators remain strictly separated', () =>
 
   const gpuNanBad = compareDomainRelaxedOutcomes(1.0, NaN, { allowNanBoth: true, absTolerance: 1e-5, domain: 'gpu' });
   assert.equal(gpuNanBad.ok, false);
+});
+
+test('R08 Real R01 TypeScript 5-Way Differential Campaign (VM unfused === VM fused === AOT -O0 === AOT -O2 === Reference Oracle)', async () => {
+  await ensureBinaries();
+  const workDir = `E:\\tsfg-temp\\r08-ts-5way-${Date.now()}`;
+  try {
+    // Full matrix covering ALL required R01 domains:
+    //   scalars (i8..i64, u8..u64, f32, f64 + canonical qNaN), classes/methods/@value,
+    //   closures, arrays/ReadSpan/for..of, strings, exceptions vs traps, and control flow!
+    const matrix = [
+      { category: 'scalars', variant: 'mixed_int_float', seed: 301 },
+      { category: 'scalars', variant: 'strict_f64', seed: 302 },
+      { category: 'scalars', variant: 'strict_f64', seed: 303 }, // includes canonical qNaN seed
+      { category: 'scalars', variant: 'strict_f32', seed: 304 },
+      { category: 'scalars', variant: 'wide_i64', seed: 305 },
+      { category: 'classes', seed: 401 },
+      { category: 'closures', seed: 501 },
+      { category: 'arrays', seed: 601 },
+      { category: 'strings', variant: 'string_return', seed: 701 },
+      { category: 'strings', variant: 'string_metrics', seed: 702 },
+      { category: 'exceptions_traps', variant: 'caught', seed: 801 },
+      { category: 'exceptions_traps', variant: 'uncaught', seed: 802 },
+      { category: 'exceptions_traps', variant: 'trap_div0', seed: 803 },
+      { category: 'exceptions_traps', variant: 'trap_min_div', seed: 804 },
+      { category: 'exceptions_traps', variant: 'trap_shift', seed: 805 },
+      { category: 'exceptions_traps', variant: 'trap_nonnull', seed: 806 },
+      { category: 'control_flow', seed: 901 },
+    ];
+
+    for (const spec of matrix) {
+      const prog = generateSeededTsProgram(spec.seed, {
+        category: spec.category,
+        variant: spec.variant,
+      });
+      assert.deepEqual(evalTsReferenceOracle(prog), prog.oracle);
+
+      const res = await runTsFiveWayDiff(prog, {
+        vm: R05_VM_EXE,
+        workDir: path.join(workDir, `${spec.category}_${spec.seed}`),
+        tag: `ts_${spec.category}_${spec.seed}`,
+      });
+      assert.equal(
+        res.verdict.ok,
+        true,
+        `TS 5-way mismatch on ${spec.category}/${spec.variant ?? 'default'} (seed=${spec.seed}):\n  mismatches=${res.verdict.mismatches.join('; ')}\n  backends=${JSON.stringify(res.backends)}`,
+      );
+      // Confirm all 5 tiers were actually executed and compared!
+      for (const tier of ['vm_unfused', 'vm_fused', 'aot_debug_o0', 'aot_release_o2', 'reference_oracle']) {
+        assert.ok(res.backends[tier], `missing tier ${tier}`);
+      }
+    }
+
+    // Negative check on strict TS comparator: trap MUST NEVER match managed_exception!
+    const trapVsExc = compareStrictTsOutcomes(
+      { status: 'trap', returnKind: 'i32' },
+      { vm_fused: { status: 'managed_exception', returnKind: 'i32', excI32: 1 } },
+    );
+    assert.equal(trapVsExc.ok, false);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R08 Real R01 TypeScript Automatic Delta Reducer & Record/Replay Regression Artifact', async () => {
+  const bigTs = `function unusedHelper(x: i32): i32 {
+  return x + 100;
+}
+export function entry(a: i32, b: i32): i32 {
+  let acc: i32 = 12345;
+  acc = acc + a;
+  acc = acc + 9999;
+  const trigger: i32 = b * 777;
+  acc = acc + trigger;
+  return acc;
+}
+`;
+  const predicate = async (src) => src.includes('const trigger: i32') && src.includes('return acc;');
+  const red = await reduceFailingTsProgram(bigTs, predicate);
+  assert.ok(red.reducedLineCount < red.originalLineCount, `expected reduction from ${red.originalLineCount}, got ${red.reducedLineCount}`);
+  assert.ok(red.reducedSource.includes('const trigger: i32'));
+  assert.ok(!red.reducedSource.includes('unusedHelper'));
+
+  const tmpArtifact = `E:\\tsfg-temp\\r08-ts-reg-${Date.now()}.json`;
+  try {
+    const rec = await recordTsRegressionArtifact(tmpArtifact, {
+      args: [4, 5],
+      category: 'ts-reducer-test',
+      description: 'Minimized real R01 TS reproducer',
+      entry: 'entry',
+      expectedOracle: { status: 'ok', returnKind: 'i32', i32: 4 },
+      returnKind: 'i32',
+      seed: 999,
+      source: red.reducedSource,
+    });
+    const loaded = await loadTsRegressionArtifact(tmpArtifact);
+    assert.equal(loaded.recordHash, rec.recordHash);
+    assert.equal(loaded.source, red.reducedSource);
+  } finally {
+    await rm(tmpArtifact, { force: true });
+  }
 });

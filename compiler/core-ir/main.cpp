@@ -4,6 +4,7 @@
 #include "common-program-command.h"
 #include "common-program-value-lowering.h"
 #include "native_cost.h"
+#include "unified-pipeline.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/raw_ostream.h"
@@ -59,6 +60,6 @@ int fixedValue(mlir::ModuleOp module, llvm::StringRef command, llvm::StringRef f
 }
 } // namespace
 int main(int argc, char **argv) {
-  const tsfg::CoreNativeCommands native{emit, inspect, fixedValue};
+  const tsfg::CoreNativeCommands native{emit, inspect, fixedValue, tsfg::unified::runUnifiedPipelineCommand};
   return tsfg::runCoreCommand(argc, argv, &native);
 }

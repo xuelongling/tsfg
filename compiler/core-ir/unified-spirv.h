@@ -1,0 +1,27 @@
+// SPDX-License-Identifier: MIT
+// Unified `@gpu_kernel` HIR -> Genuine MLIR `spirv` Dialect -> SPIR-V 1.3 Binary Serializer.
+#pragma once
+
+#include "unified-hir.h"
+#include "llvm/Support/JSON.h"
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace tsfg::unified {
+
+struct SpirvEmitResult {
+  std::string kernelName;
+  int32_t workgroupSize = 1;
+  std::vector<uint32_t> words;
+  std::string spirvMlirText;
+  llvm::json::Value metadata = nullptr;
+};
+
+// Lower `@gpu_kernel` function(s) from verified `HirProgram` through MLIR `spirv` dialect
+// (`MLIRSPIRVDialect`) and serialize to SPIR-V 1.3 binary words (`MLIRSPIRVSerialization`).
+// If `kernelName` is empty, lowers the first `@gpu_kernel` found in `prog`.
+bool emitUnifiedSpirv(const HirProgram &prog, llvm::StringRef kernelName,
+                      SpirvEmitResult &out, std::string &errorOut);
+
+} // namespace tsfg::unified

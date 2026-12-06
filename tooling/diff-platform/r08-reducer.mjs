@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
-// R08 Automatic Minimal-Reproducer Delta Reducer & Record/Replay Regression Serializer.
+// R08 Automatic Minimal-Reproducer Delta Reducer (Core IR + Real R01 TypeScript)
+// & Record/Replay Regression Serializer.
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { canonical, sha256 } from '../../compiler/r04-identity.mjs';
 import { verifyTsfgDialect } from '../../compiler/r07-tsfg-dialect.mjs';
+import { compileTsFilesToHir } from '../../compiler/r05-ts-driver.mjs';
 
 /**
  * Automatically reduce a failing `tsfg` dialect program to a 1-minimal reproducer:
@@ -91,6 +93,112 @@ export async function reduceFailingProgram(inputMod, isFailing) {
 }
 
 /**
+ * Automatically delta-reduce a failing real R01 TypeScript source program to a 1-minimal
+ * valid TypeScript reproducer (verifying frontend HIR acceptance at each reduction step!).
+ */
+export async function reduceFailingTsProgram(tsSource, isFailing, opts = {}) {
+  const requireValidTs = opts.requireValidTs !== false;
+  if (!(await isFailing(tsSource))) {
+    throw new Error('r08-ts-reducer: input TypeScript program does not reproduce failure');
+  }
+
+  let bestLines = tsSource.split(/\r?\n/);
+  const originalLineCount = bestLines.filter((l) => l.trim().length > 0).length;
+  let steps = 0;
+
+  const tryLines = async (lines) => {
+    const candidate = `${lines.join('\n')}\n`;
+    steps++;
+    if (requireValidTs) {
+      try {
+        compileTsFilesToHir([{ path: '/src/main.ts', content: candidate }], {
+          rootFile: '/src/main.ts',
+          frontendExe: opts.frontendExe,
+        });
+      } catch {
+        return false;
+      }
+    }
+    if (await isFailing(candidate)) {
+      bestLines = lines;
+      return true;
+    }
+    return false;
+  };
+
+  // Phase 1: ddmin coarse chunk removal
+  let n = 2;
+  while (bestLines.length >= 2 && n <= bestLines.length) {
+    const chunkSize = Math.ceil(bestLines.length / n);
+    let reduced = false;
+    for (let i = 0; i < bestLines.length; i += chunkSize) {
+      const next = [...bestLines.slice(0, i), ...bestLines.slice(i + chunkSize)];
+      if (next.length === 0) continue;
+      if (await tryLines(next)) {
+        n = Math.max(n - 1, 2);
+        reduced = true;
+        break;
+      }
+    }
+    if (!reduced) {
+      if (n >= bestLines.length) break;
+      n = Math.min(bestLines.length, n * 2);
+    }
+  }
+
+  // Phase 2: 1-minimal single-line elimination + blank-line cleanup
+  let improved = true;
+  while (improved) {
+    improved = false;
+    for (let i = bestLines.length - 1; i >= 0; i--) {
+      const next = [...bestLines.slice(0, i), ...bestLines.slice(i + 1)];
+      if (next.length === 0) continue;
+      if (await tryLines(next)) {
+        improved = true;
+        break;
+      }
+    }
+  }
+
+  // Phase 3: shrink integer literals > 1 toward 0 / 1 / -1
+  let bestSource = `${bestLines.join('\n')}\n`;
+  if (opts.shrinkLiterals !== false) {
+    const matches = [...bestSource.matchAll(/\b(\d{2,})\b/g)];
+    for (const m of matches.reverse()) {
+      const orig = m[1];
+      const idx = m.index;
+      for (const small of ['0', '1']) {
+        const cand = bestSource.slice(0, idx) + small + bestSource.slice(idx + orig.length);
+        steps++;
+        let valid = true;
+        if (requireValidTs) {
+          try {
+            compileTsFilesToHir([{ path: '/src/main.ts', content: cand }], {
+              rootFile: '/src/main.ts',
+              frontendExe: opts.frontendExe,
+            });
+          } catch {
+            valid = false;
+          }
+        }
+        if (valid && (await isFailing(cand))) {
+          bestSource = cand;
+          break;
+        }
+      }
+    }
+  }
+
+  const reducedLineCount = bestSource.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+  return {
+    originalLineCount,
+    reducedLineCount,
+    reducedSource: bestSource,
+    reductionSteps: steps,
+  };
+}
+
+/**
  * Serialize a minimized failure or verified regression into a canonical record/replay artifact.
  */
 export async function recordRegressionArtifact(outPath, { arg0, arg1, category, description, expectedOracle, program, seed }) {
@@ -119,5 +227,34 @@ export async function loadRegressionArtifact(filePath) {
     throw new Error(`r08-replay-corrupted: hash mismatch in ${filePath}`);
   }
   verifyTsfgDialect(raw.program);
+  return raw;
+}
+
+export async function recordTsRegressionArtifact(outPath, { args, category, description, entry, expectedOracle, returnKind, seed, source }) {
+  const record = {
+    args,
+    category,
+    description,
+    entry,
+    expectedOracle,
+    family: 'tsfg.r08-ts-regression',
+    recordHash: '',
+    returnKind,
+    seed,
+    source,
+    version: 1,
+  };
+  record.recordHash = sha256(canonical({ ...record, recordHash: '' }));
+  await mkdir(path.dirname(outPath), { recursive: true });
+  await writeFile(outPath, `${canonical(record)}\n`, 'utf8');
+  return record;
+}
+
+export async function loadTsRegressionArtifact(filePath) {
+  const raw = JSON.parse(await readFile(filePath, 'utf8'));
+  const expectedHash = sha256(canonical({ ...raw, recordHash: '' }));
+  if (raw.recordHash !== expectedHash) {
+    throw new Error(`r08-ts-replay-corrupted: hash mismatch in ${filePath}`);
+  }
   return raw;
 }

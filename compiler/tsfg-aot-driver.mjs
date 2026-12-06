@@ -1,28 +1,101 @@
 // SPDX-License-Identifier: MIT
-// Unified Windows x64 AOT Compiler Driver:
+// Unified Windows x64 & Linux x86_64 AOT Compiler Driver:
 //   Real `.ts` (single-file or multi-file)
-//   -> Go TypeScript Frontend -> HIR -> C++ MLIR Core IR (`--canonicalize` / `--optimize`)
-//   -> `lowerCommonCoreToLlvm` (strict IEEE float, lossless UTF-16 strings, fixed-width numerics, moving GC)
-//   -> `clang-cl` (`/Od` debug or `/O2` release, `-march=x86-64-v2 -mtune=generic -mno-avx -fno-lto -fno-fast-math`, `/Zi`)
-//   -> `lld-link` (`/DEBUG:FULL /PDB:... /PDBALTPATH:%_PDB%`)
-//   -> Standalone Windows x64 `.exe` + `.pdb` OR native `.dll` + `.pdb`!
+//   -> Go TypeScript Frontend (`tsfg-frontend.exe --tsfg-hir-v1`)
+//   -> C++ MLIR Core IR (`tsfg-core-ir.exe --tsfg-unified-v1 --emit=obj --opt=O0|O2`)
+//      (genuine MLIR canonicalize/CSE/inline -> `mlir::translateModuleToLLVMIR` -> `llvm::TargetMachine`
+//       x86-64-v2, -mno-avx, strict IEEE float, NO FMA, `TsfgAotShadowFrame`, `tsfg_rt_call_hot`)
+//   -> `lld-link` (`/DEBUG:FULL /PDB:... /PDBALTPATH:%_PDB%`) linking `tsfg_runtime.lib` (or `tsfg_common_engine.lib`)
+//   -> Standalone Windows x64 `.exe` + `.pdb` OR native `.dll` + `.pdb` (with `TsfgHotNativeFn` exports!)
+//   -> OR Linux x86_64 GNU ELF64 executable / `.so`!
 import { createHash } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { compileTsSourceToR05Bytecode } from './r05-ts-driver.mjs';
-import { lowerCommonCoreToLlvm } from './common-aot-llvm.mjs';
+import {
+  collectTsModuleGraphFromDisk,
+  compileTsFilesToHir,
+  compileTsSourceToR05Bytecode,
+  runCoreIrUnified,
+} from './r05-ts-driver.mjs';
 import {
   REPO_ROOT,
   resolveClangClExe,
   resolveCommonEngineLib,
   resolveLldLinkExe,
+  resolveRuntimeLib,
   resolveTempDir,
   resolveWindowsSdkPaths,
   resolveZigCacheEnv,
   resolveZigExe,
 } from './tsfg-paths.mjs';
+
+let cachedHasTsfgRtAbi = null;
+
+/**
+ * Detect whether the active `tsfg_runtime.lib` / `include/tsfg_runtime.h` exports the
+ * frozen Milestone 2 C-ABI `tsfg_rt_*` symbols.
+ */
+export function detectRuntimeSupportsTsfgRtAbi() {
+  if (process.env.TSFG_AOT_RUNTIME_ABI === 'tsfg_rt') return true;
+  if (process.env.TSFG_AOT_RUNTIME_ABI === 'common_engine') return false;
+  if (cachedHasTsfgRtAbi !== null) return cachedHasTsfgRtAbi;
+  try {
+    const hdr = path.join(REPO_ROOT, 'include', 'tsfg_runtime.h');
+    if (existsSync(hdr)) {
+      const txt = readFileSync(hdr, 'utf8');
+      cachedHasTsfgRtAbi = txt.includes('tsfg_rt_reset_call') && txt.includes('tsfg_rt_call_hot');
+      return cachedHasTsfgRtAbi;
+    }
+  } catch {
+    // ignore
+  }
+  cachedHasTsfgRtAbi = false;
+  return false;
+}
+
+/**
+ * Ensure `tsfg_runtime.lib` exists and is fresher than `runtime/tsfg-runtime.zig`.
+ */
+export async function ensureTsfgRuntimeLib(overridePath = undefined, opts = {}) {
+  const targetLib = resolveRuntimeLib(overridePath);
+  const srcPath = path.join(REPO_ROOT, 'runtime', 'tsfg-runtime.zig');
+  let needsBuild = Boolean(opts.forceRebuild) || !existsSync(targetLib);
+  if (!needsBuild && existsSync(srcPath)) {
+    try {
+      if (statSync(srcPath).mtimeMs > statSync(targetLib).mtimeMs) needsBuild = true;
+    } catch {
+      needsBuild = true;
+    }
+  }
+  if (!needsBuild) return targetLib;
+
+  const zigExe = resolveZigExe(opts.zig);
+  await mkdir(path.dirname(targetLib), { recursive: true });
+  const res = spawnSync(
+    zigExe,
+    [
+      'build-lib',
+      'tsfg-runtime.zig',
+      '-target', 'x86_64-windows-msvc',
+      '-mcpu', 'x86_64_v2',
+      '-O', 'ReleaseSafe',
+      '-fno-lto',
+      `-femit-bin=${targetLib}`,
+    ],
+    {
+      cwd: path.join(REPO_ROOT, 'runtime'),
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+      env: resolveZigCacheEnv(),
+    },
+  );
+  if (res.status !== 0) {
+    throw new Error(`tsfg-aot: failed to build tsfg_runtime.lib:\n${res.stderr.toString('utf8')}`);
+  }
+  return targetLib;
+}
 
 /**
  * Ensure `tsfg_common_engine.lib` exists and is fresher than `runtime/common-execution-engine.zig`.
@@ -33,9 +106,7 @@ export async function ensureCommonEngineLib(overridePath = undefined, opts = {})
   let needsBuild = Boolean(opts.forceRebuild) || !existsSync(targetLib);
   if (!needsBuild && existsSync(srcPath)) {
     try {
-      if (statSync(srcPath).mtimeMs > statSync(targetLib).mtimeMs) {
-        needsBuild = true;
-      }
+      if (statSync(srcPath).mtimeMs > statSync(targetLib).mtimeMs) needsBuild = true;
     } catch {
       needsBuild = true;
     }
@@ -68,10 +139,102 @@ export async function ensureCommonEngineLib(overridePath = undefined, opts = {})
   return targetLib;
 }
 
-const C_ENGINE_EXTERNS = `#include <stdint.h>
+const TSFG_VAL_TAG = Object.freeze({
+  void: 0,
+  undefined: 0,
+  null: 1,
+  bool: 2,
+  boolean: 2,
+  i32: 3,
+  f64: 4,
+  number: 4,
+  ref: 5,
+  string: 9,
+  i64: 10,
+  u32: 11,
+  u64: 12,
+  f32: 13,
+});
+
+function cAbiTypeSpec(tsfgType) {
+  switch (tsfgType) {
+    case 'f64':
+    case 'number':
+      return { cType: 'double', tag: TSFG_VAL_TAG.f64, toPay: (v) => `tsfg_f64_to_bits(${v})`, fromPay: (p) => `tsfg_bits_to_f64(${p})` };
+    case 'f32':
+      return { cType: 'float', tag: TSFG_VAL_TAG.f32, toPay: (v) => `(uint64_t)tsfg_f32_to_bits(${v})`, fromPay: (p) => `tsfg_bits_to_f32((uint32_t)${p})` };
+    case 'i8':
+      return { cType: 'int8_t', tag: TSFG_VAL_TAG.i32, toPay: (v) => `(uint64_t)(uint32_t)(int32_t)${v}`, fromPay: (p) => `(int8_t)(int32_t)(uint32_t)${p}` };
+    case 'u8':
+      return { cType: 'uint8_t', tag: TSFG_VAL_TAG.u32, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uint8_t)${p}` };
+    case 'i16':
+      return { cType: 'int16_t', tag: TSFG_VAL_TAG.i32, toPay: (v) => `(uint64_t)(uint32_t)(int32_t)${v}`, fromPay: (p) => `(int16_t)(int32_t)(uint32_t)${p}` };
+    case 'u16':
+      return { cType: 'uint16_t', tag: TSFG_VAL_TAG.u32, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uint16_t)${p}` };
+    case 'i32':
+      return { cType: 'int32_t', tag: TSFG_VAL_TAG.i32, toPay: (v) => `(uint64_t)(uint32_t)${v}`, fromPay: (p) => `(int32_t)(uint32_t)${p}` };
+    case 'u32':
+      return { cType: 'uint32_t', tag: TSFG_VAL_TAG.u32, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uint32_t)${p}` };
+    case 'i64':
+      return { cType: 'int64_t', tag: TSFG_VAL_TAG.i64, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(int64_t)${p}` };
+    case 'u64':
+      return { cType: 'uint64_t', tag: TSFG_VAL_TAG.u64, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
+    case 'isize':
+      return { cType: 'intptr_t', tag: TSFG_VAL_TAG.i64, toPay: (v) => `(uint64_t)(int64_t)${v}`, fromPay: (p) => `(intptr_t)(int64_t)${p}` };
+    case 'usize':
+      return { cType: 'uintptr_t', tag: TSFG_VAL_TAG.u64, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uintptr_t)${p}` };
+    case 'bool':
+    case 'boolean':
+      return { cType: 'uint8_t', tag: TSFG_VAL_TAG.bool, toPay: (v) => `(uint64_t)(${v} ? 1 : 0)`, fromPay: (p) => `(uint8_t)(${p} ? 1 : 0)` };
+    case 'string':
+      return { cType: 'TsfgStringHandle', tag: TSFG_VAL_TAG.string, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
+    case 'void':
+    case 'undefined':
+      return { cType: 'void', tag: TSFG_VAL_TAG.void, toPay: () => '0', fromPay: () => '' };
+    default:
+      // Any nominal class/object/nullable/union crosses generic handle boundary as uint64_t
+      return { cType: 'TsfgHandle', tag: TSFG_VAL_TAG.ref, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
+  }
+}
+
+const C_TSFG_RT_EXTERNS = `#include <stdint.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+typedef struct TsfgVal {
+  uint16_t tag;
+  uint16_t flags;
+  uint32_t aux;
+  uint64_t payload;
+} TsfgVal;
+
+extern void *tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads);
+extern void tsfg_engine_destroy(void *eng);
+extern void tsfg_rt_reset_call(void *eng, uint64_t fuel, uint32_t max_depth);
+extern int32_t tsfg_rt_get_trap(void *eng);
+extern int32_t tsfg_rt_has_exc(void *eng);
+extern TsfgVal tsfg_rt_take_exc(void *eng);
+extern void *tsfg_rt_alloc_string_u16(void *eng, const uint16_t *units, uint32_t len);
+extern uint32_t tsfg_rt_string_len(void *str);
+extern uint32_t tsfg_rt_string_char_code_at(void *eng, void *str, uint32_t idx);
+extern TsfgVal tsfg_rt_global_get(void *eng, uint32_t slot);
+extern void tsfg_rt_global_set(void *eng, uint32_t slot, TsfgVal val);
+extern int32_t tsfg_aot_bootstrap(void *eng);
+`;
+
+const C_COMMON_ENGINE_EXTERNS = `#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct TsfgVal {
+  uint16_t tag;
+  uint16_t flags;
+  uint32_t aux;
+  uint64_t payload;
+} TsfgVal;
 
 extern void *tsfg_eng_create(void);
 extern void tsfg_eng_destroy(void *);
@@ -92,28 +255,7 @@ extern void tsfg_eng_clear_call_state(void *, uint64_t, uint32_t);
 extern void aot_cmn_bootstrap(void *);
 `;
 
-function generateExeHarnessC(lowered, defaultEntry) {
-  const decls = [];
-  const cases = [];
-
-  for (const [name, info] of Object.entries(lowered.exports)) {
-    const params = ['void *', 'uint16_t *', 'uint64_t *'];
-    const callArgs = ['e', '&ot', '&op'];
-    for (let i = 0; i < info.paramCount; i++) {
-      params.push('uint16_t', 'uint64_t');
-      callArgs.push(`arg_tags[${i}]`, `arg_pays[${i}]`);
-    }
-    decls.push(`extern void ${info.sym}(${params.join(', ')});`);
-    const safeName = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    cases.push(`  if (strcmp(entry_name, "${safeName}") == 0) {
-    matched = 1;
-    ${info.sym}(${callArgs.join(', ')});
-  }`);
-  }
-
-  return `${C_ENGINE_EXTERNS}
-${decls.join('\n')}
-
+const ARG_PARSER_C = `
 static void parse_arg_token(const char *tok, uint16_t *out_tag, uint64_t *out_pay) {
   if (strcmp(tok, "undefined") == 0) { *out_tag = 0; *out_pay = 0; return; }
   if (strcmp(tok, "null") == 0) { *out_tag = 1; *out_pay = 0; return; }
@@ -143,19 +285,138 @@ static void parse_arg_token(const char *tok, uint16_t *out_tag, uint64_t *out_pa
   *out_tag = 3;
   *out_pay = (uint64_t)(uint32_t)(int32_t)v;
 }
+`;
+
+function generateTsfgRtExeHarnessC(aotMeta, defaultEntry) {
+  const decls = [];
+  const cases = [];
+  for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
+    decls.push(`extern int32_t ${info.hotSym}(void *eng, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);`);
+    const safeName = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    cases.push(`  if (strcmp(entry_name, "${safeName}") == 0) {
+    matched = 1;
+    ${info.hotSym}(e, NULL, call_args, (uint32_t)arg_count, &out_val);
+  }`);
+  }
+
+  return `${C_TSFG_RT_EXTERNS}
+${decls.join('\n')}
+${ARG_PARSER_C}
 
 int main(int argc, char **argv) {
   const char *entry_name = "${defaultEntry.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}";
   const char *args_csv = NULL;
   uint64_t fuel = 100000;
   for (int i = 1; i < argc; i++) {
-    if (strcmp(argv[i], "--entry") == 0 && i + 1 < argc) {
-      entry_name = argv[++i];
-    } else if (strcmp(argv[i], "--args") == 0 && i + 1 < argc) {
-      args_csv = argv[++i];
-    } else if (strcmp(argv[i], "--fuel") == 0 && i + 1 < argc) {
-      fuel = strtoull(argv[++i], NULL, 10);
+    if (strcmp(argv[i], "--entry") == 0 && i + 1 < argc) entry_name = argv[++i];
+    else if (strcmp(argv[i], "--args") == 0 && i + 1 < argc) args_csv = argv[++i];
+    else if (strcmp(argv[i], "--fuel") == 0 && i + 1 < argc) fuel = strtoull(argv[++i], NULL, 10);
+  }
+
+  TsfgVal call_args[32];
+  memset(call_args, 0, sizeof(call_args));
+  int arg_count = 0;
+  if (args_csv != NULL && args_csv[0] != '\\0') {
+    char buf[4096];
+    strncpy(buf, args_csv, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\\0';
+    char *p = buf;
+    while (p && *p && arg_count < 32) {
+      char *comma = strchr(p, ',');
+      if (comma) *comma = '\\0';
+      parse_arg_token(p, &call_args[arg_count].tag, &call_args[arg_count].payload);
+      arg_count++;
+      p = comma ? (comma + 1) : NULL;
     }
+  }
+
+  void *e = tsfg_engine_create(16 * 1024 * 1024, 65536, 1);
+  if (!e) { fprintf(stderr, "tsfg-aot: failed to create runtime engine\\n"); return 11; }
+  tsfg_rt_reset_call(e, fuel, 64);
+  tsfg_aot_bootstrap(e);
+  if (tsfg_rt_get_trap(e) != 0) {
+    printf("{\\"status\\":\\"trap\\",\\"trap\\":%d}\\n", tsfg_rt_get_trap(e));
+    tsfg_engine_destroy(e);
+    return 0;
+  }
+  if (tsfg_rt_has_exc(e) != 0) {
+    TsfgVal ex = tsfg_rt_take_exc(e);
+    printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d}\\n", (unsigned)ex.tag, (int32_t)(uint32_t)ex.payload);
+    tsfg_engine_destroy(e);
+    return 0;
+  }
+
+  TsfgVal out_val = {0, 0, 0, 0};
+  int matched = 0;
+${cases.join(' else ')}
+  if (!matched) {
+    fprintf(stderr, "tsfg-aot: exported function '%s' not found\\n", entry_name);
+    tsfg_engine_destroy(e);
+    return 2;
+  }
+
+  int32_t tr = tsfg_rt_get_trap(e);
+  if (tr != 0) {
+    printf("{\\"status\\":\\"trap\\",\\"trap\\":%d}\\n", tr);
+  } else if (tsfg_rt_has_exc(e) != 0) {
+    TsfgVal ex = tsfg_rt_take_exc(e);
+    printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d}\\n", (unsigned)ex.tag, (int32_t)(uint32_t)ex.payload);
+  } else {
+    printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"u32\\":%u,\\"f64Bits\\":\\"%016llx\\"",
+      (unsigned)out_val.tag,
+      (int32_t)(uint32_t)out_val.payload,
+      (long long)(int64_t)out_val.payload,
+      (unsigned)(uint32_t)out_val.payload,
+      (unsigned long long)out_val.payload);
+    if (out_val.tag == 9 && out_val.payload != 0) {
+      void *sptr = (void *)(uintptr_t)out_val.payload;
+      uint32_t slen = tsfg_rt_string_len(sptr);
+      printf(",\\"stringLen\\":%u,\\"stringUnits\\":[", slen);
+      for (uint32_t si = 0; si < slen; si++) {
+        if (si > 0) printf(",");
+        printf("%u", (unsigned)tsfg_rt_string_char_code_at(e, sptr, si));
+      }
+      printf("]");
+    }
+    printf("}\\n");
+  }
+  tsfg_engine_destroy(e);
+  return 0;
+}
+`;
+}
+
+function generateCommonExeHarnessC(aotMeta, defaultEntry) {
+  const decls = [];
+  const cases = [];
+
+  for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
+    const params = ['void *', 'uint16_t *', 'uint64_t *'];
+    const callArgs = ['e', '&ot', '&op'];
+    for (let i = 0; i < info.paramCount; i++) {
+      params.push('uint16_t', 'uint64_t');
+      callArgs.push(`arg_tags[${i}]`, `arg_pays[${i}]`);
+    }
+    decls.push(`extern void ${info.sym}(${params.join(', ')});`);
+    const safeName = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    cases.push(`  if (strcmp(entry_name, "${safeName}") == 0) {
+    matched = 1;
+    ${info.sym}(${callArgs.join(', ')});
+  }`);
+  }
+
+  return `${C_COMMON_ENGINE_EXTERNS}
+${decls.join('\n')}
+${ARG_PARSER_C}
+
+int main(int argc, char **argv) {
+  const char *entry_name = "${defaultEntry.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}";
+  const char *args_csv = NULL;
+  uint64_t fuel = 100000;
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--entry") == 0 && i + 1 < argc) entry_name = argv[++i];
+    else if (strcmp(argv[i], "--args") == 0 && i + 1 < argc) args_csv = argv[++i];
+    else if (strcmp(argv[i], "--fuel") == 0 && i + 1 < argc) fuel = strtoull(argv[++i], NULL, 10);
   }
 
   uint16_t arg_tags[32];
@@ -237,53 +498,74 @@ ${cases.join(' else ')}
 `;
 }
 
-const TSFG_VAL_TAG = Object.freeze({
-  void: 0,
-  undefined: 0,
-  null: 1,
-  bool: 2,
-  i32: 3,
-  f64: 4,
-  ref: 5,
-  string: 9,
-  i64: 10,
-  u32: 11,
-  u64: 12,
-  f32: 13,
-});
-
-function cAbiTypeSpec(tsfgType) {
-  switch (tsfgType) {
-    case 'f64': return { cType: 'double', tag: TSFG_VAL_TAG.f64, toPay: (v) => `tsfg_f64_to_bits(${v})`, fromPay: (p) => `tsfg_bits_to_f64(${p})` };
-    case 'f32': return { cType: 'float', tag: TSFG_VAL_TAG.f32, toPay: (v) => `(uint64_t)tsfg_f32_to_bits(${v})`, fromPay: (p) => `tsfg_bits_to_f32((uint32_t)${p})` };
-    case 'i8': return { cType: 'int8_t', tag: TSFG_VAL_TAG.i32, toPay: (v) => `(uint64_t)(uint32_t)(int32_t)${v}`, fromPay: (p) => `(int8_t)(int32_t)(uint32_t)${p}` };
-    case 'u8': return { cType: 'uint8_t', tag: TSFG_VAL_TAG.u32, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uint8_t)${p}` };
-    case 'i16': return { cType: 'int16_t', tag: TSFG_VAL_TAG.i32, toPay: (v) => `(uint64_t)(uint32_t)(int32_t)${v}`, fromPay: (p) => `(int16_t)(int32_t)(uint32_t)${p}` };
-    case 'u16': return { cType: 'uint16_t', tag: TSFG_VAL_TAG.u32, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uint16_t)${p}` };
-    case 'i32': return { cType: 'int32_t', tag: TSFG_VAL_TAG.i32, toPay: (v) => `(uint64_t)(uint32_t)${v}`, fromPay: (p) => `(int32_t)(uint32_t)${p}` };
-    case 'u32': return { cType: 'uint32_t', tag: TSFG_VAL_TAG.u32, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uint32_t)${p}` };
-    case 'i64': return { cType: 'int64_t', tag: TSFG_VAL_TAG.i64, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(int64_t)${p}` };
-    case 'u64': return { cType: 'uint64_t', tag: TSFG_VAL_TAG.u64, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
-    case 'isize': return { cType: 'intptr_t', tag: TSFG_VAL_TAG.i64, toPay: (v) => `(uint64_t)(int64_t)${v}`, fromPay: (p) => `(intptr_t)(int64_t)${p}` };
-    case 'usize': return { cType: 'uintptr_t', tag: TSFG_VAL_TAG.u64, toPay: (v) => `(uint64_t)${v}`, fromPay: (p) => `(uintptr_t)${p}` };
-    case 'bool': return { cType: 'uint8_t', tag: TSFG_VAL_TAG.bool, toPay: (v) => `(uint64_t)(${v} ? 1 : 0)`, fromPay: (p) => `(uint8_t)(${p} ? 1 : 0)` };
-    case 'string': return { cType: 'TsfgStringHandle', tag: TSFG_VAL_TAG.string, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
-    case 'ref': return { cType: 'TsfgHandle', tag: TSFG_VAL_TAG.ref, toPay: (v) => `${v}`, fromPay: (p) => `${p}` };
-    case 'void':
-    case 'undefined':
-      return { cType: 'void', tag: TSFG_VAL_TAG.void, toPay: () => '0', fromPay: () => '' };
-    default:
-      throw new TypeError(`r04-abi-unsupported-type: type '${tsfgType}' is not a supported C-ABI boundary type`);
-  }
-}
-
-function generateSharedLibHarnessC(lowered, exportAttr, callPrefix, meta = {}) {
+function generateSharedLibHarnessC(aotMeta, exportAttr, callPrefix, runtimeAbi, meta = {}) {
   const decls = [];
   const wrappers = [];
   const abiHashStr = typeof meta.abiHash === 'string' ? meta.abiHash : '';
   const staticSchemaHashStr = typeof meta.staticSchemaHash === 'string' ? meta.staticSchemaHash : '';
   const moduleGlobalCount = Number.isInteger(meta.globalCount) ? meta.globalCount : 0;
-  for (const [name, info] of Object.entries(lowered.exports)) {
+
+  if (runtimeAbi === 'tsfg_rt') {
+    for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
+      const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
+      const pTypes = info.paramTypes ?? Array.from({ length: info.paramCount }, () => 'i32');
+      const rSpec = cAbiTypeSpec(info.returnType ?? 'i32');
+      decls.push(`extern int32_t ${info.hotSym}(void *eng, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);`);
+
+      const cParams = ['void *e'];
+      const packLines = [];
+      for (let i = 0; i < info.paramCount; i++) {
+        const pSpec = cAbiTypeSpec(pTypes[i] ?? 'i32');
+        cParams.push(`${pSpec.cType} a${i}`);
+        packLines.push(`  argv_buf[${i}].tag = ${pSpec.tag}; argv_buf[${i}].payload = ${pSpec.toPay(`a${i}`)};`);
+      }
+      const retLine = rSpec.cType === 'void' ? '' : `\n  return ${rSpec.fromPay('out_val.payload')};`;
+      wrappers.push(`${exportAttr} int32_t tsfg_hot_export_${safeSym}(void *e, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) {
+  return ${info.hotSym}(e, env, args, argc, out_val);
+}
+${exportAttr} ${rSpec.cType} ${callPrefix}${safeSym}(${cParams.join(', ')}) {
+  TsfgVal argv_buf[${Math.max(info.paramCount, 1)}];
+  memset(argv_buf, 0, sizeof(argv_buf));
+${packLines.join('\n')}
+  TsfgVal out_val = {0, 0, 0, 0};
+  ${info.hotSym}(e, NULL, argv_buf, ${info.paramCount}u, &out_val);${retLine}
+}
+${exportAttr} void tsfg_val_${safeSym}(void *e, uint16_t *out_tag, uint64_t *out_pay, uint32_t argc, const uint16_t *arg_tags, const uint64_t *arg_pays) {
+  TsfgVal argv_buf[32];
+  memset(argv_buf, 0, sizeof(argv_buf));
+  uint32_t n = argc < 32u ? argc : 32u;
+  for (uint32_t i = 0; i < n; i++) { argv_buf[i].tag = arg_tags[i]; argv_buf[i].payload = arg_pays[i]; }
+  TsfgVal out_val = {0, 0, 0, 0};
+  ${info.hotSym}(e, NULL, argv_buf, n, &out_val);
+  *out_tag = out_val.tag;
+  *out_pay = out_val.payload;
+}`);
+    }
+    return `${C_TSFG_RT_EXTERNS}
+typedef uint64_t TsfgHandle;
+typedef uint64_t TsfgStringHandle;
+static uint64_t tsfg_f64_to_bits(double v) { uint64_t b = 0; memcpy(&b, &v, sizeof(b)); return b; }
+static double tsfg_bits_to_f64(uint64_t b) { double v = 0; memcpy(&v, &b, sizeof(v)); return v; }
+static uint32_t tsfg_f32_to_bits(float v) { uint32_t b = 0; memcpy(&b, &v, sizeof(b)); return b; }
+static float tsfg_bits_to_f32(uint32_t b) { float v = 0; memcpy(&v, &b, sizeof(v)); return v; }
+${decls.join('\n')}
+${exportAttr} void *tsfg_aot_create(void) {
+  void *e = tsfg_engine_create(16 * 1024 * 1024, 65536, 1);
+  if (e) { tsfg_rt_reset_call(e, 100000, 64); tsfg_aot_bootstrap(e); }
+  return e;
+}
+${exportAttr} void tsfg_aot_destroy(void *e) { tsfg_engine_destroy(e); }
+${exportAttr} uint32_t tsfg_aot_trap(void *e) { return (uint32_t)tsfg_rt_get_trap(e); }
+${exportAttr} int32_t tsfg_aot_has_exc(void *e) { return tsfg_rt_has_exc(e); }
+${exportAttr} void tsfg_aot_clear_call_state(void *e, uint64_t fuel, uint32_t depth) { tsfg_rt_reset_call(e, fuel, depth); }
+${exportAttr} const char *tsfg_aot_abi_hash(void) { return "${abiHashStr}"; }
+${exportAttr} const char *tsfg_aot_static_schema_hash(void) { return "${staticSchemaHashStr}"; }
+${exportAttr} uint32_t tsfg_aot_module_global_count(void) { return ${moduleGlobalCount}u; }
+${wrappers.join('\n')}
+`;
+  }
+
+  for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
     const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
     const pTypes = info.paramTypes ?? Array.from({ length: info.paramCount }, () => 'i32');
     const rSpec = cAbiTypeSpec(info.returnType ?? 'i32');
@@ -292,15 +574,14 @@ function generateSharedLibHarnessC(lowered, exportAttr, callPrefix, meta = {}) {
     const cParams = ['void *e'];
     const typedCallArgs = ['e', '&ot', '&op'];
     const valCallArgs = ['e', 'out_tag', 'out_pay'];
+    const hotCallArgs = ['e', '&ot', '&op'];
     for (let i = 0; i < info.paramCount; i++) {
       const pSpec = cAbiTypeSpec(pTypes[i] ?? 'i32');
-      if (pSpec.cType === 'void') {
-        throw new TypeError(`r04-abi-unsupported-type: parameter ${i} of '${name}' cannot have C-ABI type 'void'`);
-      }
       externParams.push('uint16_t', 'uint64_t');
       cParams.push(`${pSpec.cType} a${i}`);
       typedCallArgs.push(String(pSpec.tag), pSpec.toPay(`a${i}`));
       valCallArgs.push(`(argc > ${i}u ? arg_tags[${i}] : 0u)`, `(argc > ${i}u ? arg_pays[${i}] : 0ull)`);
+      hotCallArgs.push(`(argc > ${i}u ? args[${i}].tag : 0u)`, `(argc > ${i}u ? args[${i}].payload : 0ull)`);
     }
     decls.push(`extern void ${info.sym}(${externParams.join(', ')});`);
 
@@ -314,9 +595,17 @@ ${exportAttr} void tsfg_val_${safeSym}(void *e, uint16_t *out_tag, uint64_t *out
   *out_tag = 0;
   *out_pay = 0;
   ${info.sym}(${valCallArgs.join(', ')});
+}
+${exportAttr} int32_t tsfg_hot_${safeSym}(void *e, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) {
+  (void)env_obj;
+  uint16_t ot = 0;
+  uint64_t op = 0;
+  ${info.sym}(${hotCallArgs.join(', ')});
+  if (out_val) { out_val->tag = ot; out_val->flags = 0; out_val->aux = 0; out_val->payload = op; }
+  return (int32_t)(tsfg_eng_trap(e) | (uint32_t)tsfg_eng_has_exc(e));
 }`);
   }
-  return `${C_ENGINE_EXTERNS}
+  return `${C_COMMON_ENGINE_EXTERNS}
 typedef uint64_t TsfgHandle;
 typedef uint64_t TsfgStringHandle;
 static uint64_t tsfg_f64_to_bits(double v) { uint64_t b = 0; memcpy(&b, &v, sizeof(b)); return b; }
@@ -364,10 +653,8 @@ ${exportAttr} TsfgStringHandle tsfg_aot_str_from_utf8(void *e, const char *s, ui
   while (i < len) {
     uint8_t b0 = p[i];
     uint32_t cp = 0;
-    if (b0 < 0x80u) {
-      cp = b0;
-      i += 1;
-    } else if ((b0 & 0xE0u) == 0xC0u) {
+    if (b0 < 0x80u) { cp = b0; i += 1; }
+    else if ((b0 & 0xE0u) == 0xC0u) {
       if (len - i < 2u) { if (buf != stack_buf) free(buf); return 0; }
       uint8_t b1 = p[i + 1];
       if ((b1 & 0xC0u) != 0x80u) { if (buf != stack_buf) free(buf); return 0; }
@@ -404,9 +691,6 @@ ${exportAttr} TsfgStringHandle tsfg_aot_str_from_utf8(void *e, const char *s, ui
   if (buf != stack_buf) free(buf);
   return h;
 }
-/* Internal UTF-16 -> UTF-8 encoder. strict!=0 fails with -1 on lone surrogates or invalid handle (ADR-0019);
-   strict==0 replaces lone surrogates with U+FFFD. Returns required byte count on size query
-   (out_buf==NULL && cap==0), -2 if buffer too small (zero OOB writes / uint64 overflow-safe), or bytes written. */
 static int32_t tsfg_utf16_to_utf8_impl(void *e, TsfgStringHandle h, char *out_buf, uint32_t cap, int strict) {
   if (!e || h == 0) return -1;
   uint32_t u16_len = tsfg_eng_str_len(e, h);
@@ -451,9 +735,8 @@ static int32_t tsfg_utf16_to_utf8_impl(void *e, TsfgStringHandle h, char *out_bu
     } else if (cu >= 0xDC00u && cu <= 0xDFFFu) {
       cp = 0xFFFDu;
     }
-    if (cp < 0x80u) {
-      dst[pos++] = (uint8_t)cp;
-    } else if (cp < 0x800u) {
+    if (cp < 0x80u) dst[pos++] = (uint8_t)cp;
+    else if (cp < 0x800u) {
       dst[pos++] = (uint8_t)(0xC0u | (cp >> 6));
       dst[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
     } else if (cp < 0x10000u) {
@@ -480,13 +763,33 @@ ${wrappers.join('\n')}
 `;
 }
 
-function generateDllHarnessC(lowered, meta = {}) {
-  return generateSharedLibHarnessC(lowered, '__declspec(dllexport)', 'tsfg_aot_call_', meta);
+/**
+ * Compile TypeScript directly to unified MLIR/LLVM/COFF-obj/Bytecode-v3/ABI/SPIR-V artifacts
+ * via `tsfg-frontend.exe --tsfg-hir-v1` -> `tsfg-core-ir.exe --tsfg-unified-v1`.
+ */
+export function compileTsToUnifiedArtifacts(sourceText, opts = {}) {
+  const files = opts.files ?? [{ path: opts.filePath ?? '/src/main.ts', content: sourceText }];
+  const { hir, hirJson } = compileTsFilesToHir(files, opts);
+  const target = opts.target ?? 'x86_64-pc-windows-msvc';
+  const optFlag = (opts.optLevel === 'O0' || opts.profile === 'debug') ? '--opt=O0' : '--opt=O2';
+  const runtimeAbi = opts.runtimeAbi ?? 'tsfg_rt';
+
+  const emit = (mode, extra = []) => runCoreIrUnified(hirJson, [`--emit=${mode}`, `--target=${target}`, optFlag, `--runtime-abi=${runtimeAbi}`, ...extra], opts);
+
+  const result = { hir, hirJson };
+  if (opts.emitBytecode !== false) result.bytecode = emit('bytecode', [`--bytecode-version=${opts.bytecodeVersion ?? 3}`]);
+  if (opts.emitMlir) result.mlir = emit('mlir').toString('utf8');
+  if (opts.emitLlvmIr) result.llvmIr = emit('llvm-ir').toString('utf8');
+  if (opts.emitObj) result.objBytes = emit('obj');
+  if (opts.emitAbi) result.abi = JSON.parse(emit('abi').toString('utf8'));
+  if (opts.emitSpirv) result.spirv = emit('spirv', opts.kernel ? [`--kernel=${opts.kernel}`] : []);
+  return result;
 }
 
 /**
  * Compile TypeScript source (single or multi-file) all the way to a native Windows x64
- * `.exe` + `.pdb` OR `.dll` + `.pdb` through the unified frontend + Core MLIR + LLVM pipeline.
+ * `.exe` + `.pdb` OR `.dll` + `.pdb` through the unified frontend + C++ MLIR Core IR
+ * (`--tsfg-unified-v1 --emit=obj`) + `lld-link` pipeline!
  */
 export async function compileTsToWindowsAot(input, opts = {}) {
   const isFile = Boolean(opts.isFile);
@@ -497,47 +800,68 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   const mode = opts.mode ?? 'exe'; // 'exe' | 'dll'
   const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
   const emitPdb = opts.emitPdb !== false;
+  const runtimeAbi = opts.runtimeAbi ?? (detectRuntimeSupportsTsfgRtAbi() ? 'tsfg_rt' : 'common_engine');
 
   const compiled = compileTsSourceToR05Bytecode(sourceText, {
     ...opts,
     filePath,
     resolveImports: isFile ? (opts.resolveImports ?? true) : false,
     entries,
-    optimize: opts.optimize ?? (profile === 'release'),
+    bytecodeVersion: opts.bytecodeVersion ?? 3,
   });
 
-  const lowered = lowerCommonCoreToLlvm(compiled.canonicalMlir);
-  const libPath = await ensureCommonEngineLib(opts.engineLib, opts);
+  const libPath = runtimeAbi === 'tsfg_rt'
+    ? await ensureTsfgRuntimeLib(opts.runtimeLib, opts)
+    : await ensureCommonEngineLib(opts.engineLib, opts);
+
   const winSdk = resolveWindowsSdkPaths();
   if (!winSdk) {
     throw new Error('tsfg-aot: could not locate MSVC/Windows SDK headers and libs in active toolchain closure');
   }
 
+  const optArg = profile === 'debug' ? '--opt=O0' : '--opt=O2';
   const hashTag = createHash('sha256')
-    .update(`${mode}:${profile}:${entries.join(',')}:${lowered.llvmIr}`)
+    .update(`${mode}:${profile}:${runtimeAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
     .slice(0, 12);
   const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot'), `${opts.tag ?? 'app'}_${hashTag}`);
   await mkdir(workDir, { recursive: true });
 
   const baseName = opts.tag ?? path.basename(filePath, path.extname(filePath)).replace(/[^a-zA-Z0-9_-]/g, '_');
-  const llPath = path.join(workDir, `${baseName}.ll`);
   const irObjPath = path.join(workDir, `${baseName}_ir.obj`);
+  const aotMetaPath = path.join(workDir, `${baseName}_aot_meta.json`);
   const drvCPath = path.join(workDir, `${baseName}_entry.c`);
   const drvObjPath = path.join(workDir, `${baseName}_entry.obj`);
   const outPath = opts.outPath ?? path.join(workDir, `${baseName}.${mode}`);
   const pdbPath = opts.pdbPath ?? outPath.replace(/\.(exe|dll)$/i, '.pdb');
   await mkdir(path.dirname(outPath), { recursive: true });
 
-  await writeFile(llPath, lowered.llvmIr, 'utf8');
+  // 1. Emit genuine Windows x64 COFF `.obj` directly from C++ MLIR (`mlir::translateModuleToLLVMIR` + `llvm::TargetMachine`)!
+  runCoreIrUnified(
+    compiled.hirJson,
+    [
+      '--emit=obj',
+      '--target=x86_64-pc-windows-msvc',
+      optArg,
+      `--runtime-abi=${runtimeAbi}`,
+      `--out=${irObjPath}`,
+      `--out-meta=${aotMetaPath}`,
+    ],
+    opts,
+  );
+  const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
+
+  // 2. Compile thin C entry/DLL export harness
   const dllMeta = {
-    abiHash: compiled.abiHash ? `sha256:${Buffer.from(compiled.abiHash).toString('hex')}` : '',
-    staticSchemaHash: compiled.staticSchemaHash ? `sha256:${Buffer.from(compiled.staticSchemaHash).toString('hex')}` : '',
-    globalCount: compiled.globalCount ?? 0,
+    abiHash: compiled.abiHashHex || (compiled.abiHash ? `sha256:${Buffer.from(compiled.abiHash).toString('hex')}` : ''),
+    staticSchemaHash: compiled.staticSchemaHashHex || (compiled.staticSchemaHash ? `sha256:${Buffer.from(compiled.staticSchemaHash).toString('hex')}` : ''),
+    globalCount: aotMeta.globalCount ?? compiled.globalCount ?? 0,
   };
   const harnessC = mode === 'dll'
-    ? generateDllHarnessC(lowered, dllMeta)
-    : generateExeHarnessC(lowered, entry);
+    ? generateSharedLibHarnessC(aotMeta, '__declspec(dllexport)', 'tsfg_aot_call_', runtimeAbi, dllMeta)
+    : (runtimeAbi === 'tsfg_rt'
+        ? generateTsfgRtExeHarnessC(aotMeta, entry)
+        : generateCommonExeHarnessC(aotMeta, entry));
   await writeFile(drvCPath, harnessC, 'utf8');
 
   const clangCl = resolveClangClExe(opts.clangCl);
@@ -550,17 +874,7 @@ export async function compileTsToWindowsAot(input, opts = {}) {
     '/clang:-fno-lto',
     '/clang:-fno-fast-math',
   ];
-  const irDebugFlags = emitPdb ? ['/Z7'] : [];
   const cDebugFlags = emitPdb ? ['/Z7'] : [];
-
-  const ccIr = spawnSync(
-    clangCl,
-    ['/c', optFlag, ...strictArchFlags, ...irDebugFlags, '-x', 'ir', llPath, `/Fo${irObjPath}`],
-    { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
-  );
-  if (ccIr.status !== 0) {
-    throw new Error(`tsfg-aot clang-cl IR failed:\n${ccIr.stderr.toString('utf8')}`);
-  }
 
   const ccDrv = spawnSync(
     clangCl,
@@ -575,9 +889,11 @@ export async function compileTsToWindowsAot(input, opts = {}) {
     throw new Error(`tsfg-aot clang-cl entry failed:\n${ccDrv.stderr.toString('utf8')}`);
   }
 
+  // 3. Link native Windows x64 `.exe` + `.pdb` or `.dll` + `.pdb` via `lld-link`!
   const linkArgs = [
     ...(mode === 'dll' ? ['/DLL'] : []),
     '/MACHINE:X64',
+    '/NODEFAULTLIB',
     `/OUT:${outPath}`,
     ...(emitPdb ? ['/DEBUG:FULL', `/PDB:${pdbPath}`, '/PDBALTPATH:%_PDB%'] : []),
     `/LIBPATH:${winSdk.msvcLib}`,
@@ -601,12 +917,14 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   return {
     mode,
     profile,
+    runtimeAbi,
     outPath,
     exePath: mode === 'exe' ? outPath : null,
     dllPath: mode === 'dll' ? outPath : null,
     pdbPath: emitPdb && existsSync(pdbPath) ? pdbPath : null,
-    llPath,
-    exports: lowered.exports,
+    objPath: irObjPath,
+    aotMeta,
+    exports: aotMeta.exports,
     compiled,
   };
 }
@@ -630,10 +948,6 @@ export async function runTsOnWindowsAot(input, opts = {}) {
   }
   const result = JSON.parse(run.stdout.toString('utf8').trim());
   return { artifact, result };
-}
-
-function generateLinuxSoHarnessC(lowered, meta = {}) {
-  return generateSharedLibHarnessC(lowered, '__attribute__((visibility("default")))', 'tsfg_aot_call_', meta);
 }
 
 /**
@@ -681,8 +995,9 @@ export async function ensureLinuxCommonEngineLib(overridePath = undefined, opts 
 }
 
 /**
- * Cross-compile TypeScript source directly into a native Linux x86_64 GNU ELF64 executable
- * or shared library (`.so`) using LLVM IR + Zig's cross-target C/ELF linker (`zig cc -target x86_64-linux-gnu`).
+ * Cross-compile TypeScript directly into a native Linux x86_64 GNU ELF64 executable
+ * or shared library (`.so`) using C++ MLIR Core IR (`--tsfg-unified-v1 --emit=obj --target=linux-x86_64-gnu`)
+ * + Zig's cross-target C/ELF linker (`zig cc -target x86_64-linux-gnu`).
  */
 export async function compileTsToLinuxAot(input, opts = {}) {
   const isFile = Boolean(opts.isFile);
@@ -692,85 +1007,61 @@ export async function compileTsToLinuxAot(input, opts = {}) {
   const entries = opts.entries ?? [entry];
   const mode = opts.mode ?? 'exe'; // 'exe' | 'so'
   const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
+  const runtimeAbi = opts.runtimeAbi ?? (detectRuntimeSupportsTsfgRtAbi() ? 'tsfg_rt' : 'common_engine');
 
   const compiled = compileTsSourceToR05Bytecode(sourceText, {
     ...opts,
     filePath,
     resolveImports: isFile ? (opts.resolveImports ?? true) : false,
     entries,
-    optimize: opts.optimize ?? (profile === 'release'),
+    bytecodeVersion: opts.bytecodeVersion ?? 3,
   });
 
-  const lowered = lowerCommonCoreToLlvm(compiled.canonicalMlir, { target: 'linux-x86_64-gnu' });
   const libPath = await ensureLinuxCommonEngineLib(opts.engineLib, opts);
+  const effectiveAbi = runtimeAbi === 'tsfg_rt' && !opts.runtimeLib ? 'common_engine' : runtimeAbi;
 
   const hashTag = createHash('sha256')
-    .update(`linux:${mode}:${profile}:${entries.join(',')}:${lowered.llvmIr}`)
+    .update(`linux:${mode}:${profile}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
     .slice(0, 12);
   const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot-linux'), `${opts.tag ?? 'app'}_${hashTag}`);
   await mkdir(workDir, { recursive: true });
 
   const baseName = opts.tag ?? path.basename(filePath, path.extname(filePath)).replace(/[^a-zA-Z0-9_-]/g, '_');
-  const llPath = path.join(workDir, `${baseName}.ll`);
   const irObjPath = path.join(workDir, `${baseName}_ir.o`);
+  const aotMetaPath = path.join(workDir, `${baseName}_aot_meta.json`);
   const drvCPath = path.join(workDir, `${baseName}_entry.c`);
   const outPath = opts.outPath ?? path.join(workDir, mode === 'so' ? `lib${baseName}.so` : baseName);
   await mkdir(path.dirname(outPath), { recursive: true });
 
-  await writeFile(llPath, lowered.llvmIr, 'utf8');
+  const optArg = profile === 'debug' ? '--opt=O0' : '--opt=O2';
+  runCoreIrUnified(
+    compiled.hirJson,
+    [
+      '--emit=obj',
+      '--target=x86_64-unknown-linux-gnu',
+      optArg,
+      `--runtime-abi=${effectiveAbi}`,
+      `--out=${irObjPath}`,
+      `--out-meta=${aotMetaPath}`,
+    ],
+    opts,
+  );
+  const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
+
   const soMeta = {
-    abiHash: compiled.abiHash ? `sha256:${Buffer.from(compiled.abiHash).toString('hex')}` : '',
-    staticSchemaHash: compiled.staticSchemaHash ? `sha256:${Buffer.from(compiled.staticSchemaHash).toString('hex')}` : '',
-    globalCount: compiled.globalCount ?? 0,
+    abiHash: compiled.abiHashHex || (compiled.abiHash ? `sha256:${Buffer.from(compiled.abiHash).toString('hex')}` : ''),
+    staticSchemaHash: compiled.staticSchemaHashHex || (compiled.staticSchemaHash ? `sha256:${Buffer.from(compiled.staticSchemaHash).toString('hex')}` : ''),
+    globalCount: aotMeta.globalCount ?? compiled.globalCount ?? 0,
   };
   const harnessC = mode === 'so'
-    ? generateLinuxSoHarnessC(lowered, soMeta)
-    : generateExeHarnessC(lowered, entry);
+    ? generateSharedLibHarnessC(aotMeta, '__attribute__((visibility("default")))', 'tsfg_aot_call_', effectiveAbi, soMeta)
+    : generateCommonExeHarnessC(aotMeta, entry);
   await writeFile(drvCPath, harnessC, 'utf8');
 
   const zigExe = resolveZigExe(opts.zig);
-  const clangCl = resolveClangClExe(opts.clangCl);
-  const clangExe = path.join(path.dirname(clangCl), process.platform === 'win32' ? 'clang.exe' : 'clang');
   const optFlag = profile === 'debug' ? '-O0' : '-O2';
 
-  // 1. Compile Linux ELF64 LLVM IR -> ELF64 `.o` using locked Clang
-  const irCompile = spawnSync(
-    existsSync(clangExe) ? clangExe : zigExe,
-    existsSync(clangExe)
-      ? [
-          '--target=x86_64-unknown-linux-gnu',
-          '-march=x86-64-v2',
-          '-mtune=generic',
-          '-mno-avx',
-          '-fno-lto',
-          '-fno-fast-math',
-          ...(mode === 'so' ? ['-fPIC'] : []),
-          optFlag,
-          '-c',
-          '-x', 'ir',
-          llPath,
-          '-o', irObjPath,
-        ]
-      : [
-          'cc',
-          '-target', 'x86_64-linux-gnu',
-          '-mcpu=x86_64_v2',
-          '-fno-lto',
-          '-fno-fast-math',
-          ...(mode === 'so' ? ['-fPIC'] : []),
-          optFlag,
-          '-c',
-          llPath,
-          '-o', irObjPath,
-        ],
-    { windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() },
-  );
-  if (irCompile.status !== 0) {
-    throw new Error(`tsfg-aot-linux IR compile failed:\n${irCompile.stderr.toString('utf8')}`);
-  }
-
-  // 2. Compile C harness and link final Linux x86_64 GNU ELF64 binary / shared library via Zig CC
   const linkArgs = [
     'cc',
     '-target', 'x86_64-linux-gnu',
@@ -801,9 +1092,10 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     mode,
     profile,
     outPath,
+    exePath: mode === 'exe' ? outPath : null,
+    soPath: mode === 'so' ? outPath : null,
     objPath: irObjPath,
-    llPath,
-    exports: lowered.exports,
+    exports: aotMeta.exports,
     compiled,
   };
 }

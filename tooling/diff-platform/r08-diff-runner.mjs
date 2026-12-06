@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 // R08 Cross-Backend Differential Runner & Domain-Specific Comparators:
 //   1. Strict Equivalence Comparator (VM unfused === VM fused === AOT /O0 === AOT /O2 === Independent Oracle)
-//   2. Separate Non-Strict Domain Comparators (fast-math ULP tolerance, parallel reduction order, GPU tolerance)
+//   2. Full Real R01 TypeScript 5-Way Differential Runner (VM unfused, VM fused, AOT Debug -O0, AOT Release -O2, TS Reference Oracle)
+//   3. Separate Non-Strict Domain Comparators (fast-math ULP tolerance, parallel reduction order, GPU tolerance)
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { compileTsfgPatchDll } from '../../compiler/r07-aot-backend.mjs';
-import { encodeDialectToR05Bytecode, evalIndependentOracle } from './r08-generator.mjs';
+import { runTsOnR05ZigVm } from '../../compiler/r05-ts-driver.mjs';
+import { runTsOnWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
+import { resolveTempDir } from '../../compiler/tsfg-paths.mjs';
+import { encodeDialectToR05Bytecode, evalIndependentOracle, strToUtf16Units } from './r08-generator.mjs';
 
 /**
  * Strict Execution Equivalence Comparator (for ordinary CPU/VM/AOT semantics).
@@ -23,6 +27,127 @@ export function compareStrictOutcomes(oracle, backends) {
         mismatches.push(`${name}: i32 value mismatch (oracle=${oracle.value}, actual=${actual.value})`);
       } else if (oracle.kind === 'f64' && actual.bits !== oracle.bits) {
         mismatches.push(`${name}: f64 raw bits mismatch (oracle=${oracle.bits}, actual=${actual.bits})`);
+      }
+    }
+  }
+  return { mismatches, ok: mismatches.length === 0 };
+}
+
+/**
+ * Normalize raw VM or AOT JSON execution output into a uniform strict outcome record.
+ */
+export function normalizeTsTierOutcome(raw, returnKind = 'i32') {
+  const status = raw?.status ?? 'error';
+  if (status === 'trap') {
+    return { status: 'trap', returnKind };
+  }
+  if (status === 'managed_exception') {
+    return { status: 'managed_exception', returnKind, excTag: raw.tag ?? 0, excI32: raw.i32 | 0 };
+  }
+  if (status !== 'ok') {
+    return { status, returnKind, raw };
+  }
+  const f64Hex = typeof raw.f64Bits === 'string' ? raw.f64Bits.toLowerCase().padStart(16, '0') : '0000000000000000';
+  const f32Hex = typeof raw.f32Bits === 'string' ? raw.f32Bits.toLowerCase().padStart(8, '0') : f64Hex.slice(8);
+  if (returnKind === 'f64') {
+    return { status: 'ok', returnKind: 'f64', f64Bits: f64Hex };
+  }
+  if (returnKind === 'f32') {
+    return { status: 'ok', returnKind: 'f32', f32Bits: f32Hex };
+  }
+  if (returnKind === 'i64') {
+    const signed64 = BigInt.asIntN(64, BigInt('0x' + f64Hex));
+    return { status: 'ok', returnKind: 'i64', i64: signed64.toString() };
+  }
+  if (returnKind === 'u64') {
+    const unsigned64 = BigInt.asUintN(64, BigInt('0x' + f64Hex));
+    return { status: 'ok', returnKind: 'u64', u64: unsigned64.toString() };
+  }
+  if (returnKind === 'u32') {
+    return { status: 'ok', returnKind: 'u32', u32: (raw.u32 >>> 0) };
+  }
+  if (returnKind === 'bool') {
+    const b = typeof raw.bool === 'boolean' ? raw.bool : (raw.i32 !== 0);
+    return { status: 'ok', returnKind: 'bool', bool: b };
+  }
+  if (returnKind === 'string') {
+    const units = Array.isArray(raw.stringUnits)
+      ? raw.stringUnits
+      : strToUtf16Units(typeof raw.str === 'string' ? raw.str : '');
+    return {
+      status: 'ok',
+      returnKind: 'string',
+      string: String.fromCharCode(...units),
+      stringUnits: units,
+    };
+  }
+  return { status: 'ok', returnKind: 'i32', i32: raw.i32 | 0 };
+}
+
+/**
+ * Strict 5-Way Comparator for Real R01 TypeScript Programs:
+ * Verifies bit-exact parity across ALL tiers against the independent reference oracle
+ * (or against VM unfused when running custom user TS without a precomputed oracle).
+ */
+export function compareStrictTsOutcomes(oracle, backends) {
+  const mismatches = [];
+  const ref = oracle ?? backends.vm_unfused;
+  if (!ref) {
+    return { ok: false, mismatches: ['no reference oracle or baseline tier provided'] };
+  }
+  const rk = ref.returnKind ?? 'i32';
+
+  for (const [tier, actual] of Object.entries(backends)) {
+    if (!actual) {
+      mismatches.push(`${tier}: missing execution result`);
+      continue;
+    }
+    if (actual.status !== ref.status) {
+      mismatches.push(`${tier}: status mismatch (expected=${ref.status}, actual=${actual.status})`);
+      continue;
+    }
+    if (ref.status === 'trap') {
+      continue;
+    }
+    if (ref.status === 'managed_exception') {
+      if (ref.excI32 !== undefined && actual.excI32 !== ref.excI32) {
+        mismatches.push(`${tier}: managed_exception payload mismatch (expected=${ref.excI32}, actual=${actual.excI32})`);
+      }
+      continue;
+    }
+    if (rk === 'f64') {
+      if (actual.f64Bits !== ref.f64Bits) {
+        mismatches.push(`${tier}: f64 bits mismatch (expected=${ref.f64Bits}, actual=${actual.f64Bits})`);
+      }
+    } else if (rk === 'f32') {
+      if (actual.f32Bits !== ref.f32Bits) {
+        mismatches.push(`${tier}: f32 bits mismatch (expected=${ref.f32Bits}, actual=${actual.f32Bits})`);
+      }
+    } else if (rk === 'i64') {
+      if (actual.i64 !== ref.i64) {
+        mismatches.push(`${tier}: i64 mismatch (expected=${ref.i64}, actual=${actual.i64})`);
+      }
+    } else if (rk === 'u64') {
+      if (actual.u64 !== ref.u64) {
+        mismatches.push(`${tier}: u64 mismatch (expected=${ref.u64}, actual=${actual.u64})`);
+      }
+    } else if (rk === 'u32') {
+      if (actual.u32 !== ref.u32) {
+        mismatches.push(`${tier}: u32 mismatch (expected=${ref.u32}, actual=${actual.u32})`);
+      }
+    } else if (rk === 'bool') {
+      if (actual.bool !== ref.bool) {
+        mismatches.push(`${tier}: bool mismatch (expected=${ref.bool}, actual=${actual.bool})`);
+      }
+    } else if (rk === 'string') {
+      const expU = JSON.stringify(ref.stringUnits ?? []);
+      const actU = JSON.stringify(actual.stringUnits ?? []);
+      if (expU !== actU) {
+        mismatches.push(`${tier}: string UTF-16 units mismatch (expected=${expU}, actual=${actU})`);
+      }
+    } else {
+      if (actual.i32 !== ref.i32) {
+        mismatches.push(`${tier}: i32 mismatch (expected=${ref.i32}, actual=${actual.i32})`);
       }
     }
   }
@@ -60,7 +185,106 @@ export function compareDomainRelaxedOutcomes(reference, candidate, contract) {
 }
 
 /**
- * Execute one generated/recorded program across ALL 5 targets:
+ * Execute a real R01 TypeScript program across ALL 5 production execution tiers:
+ *   1. VM unfused bytecode (`tsfg-r05-vm --unfused`)
+ *   2. VM fused bytecode (`tsfg-r05-vm`)
+ *   3. AOT Debug (`--opt=O0` MLIR->LLVM COFF `.obj` -> `.exe`)
+ *   4. AOT Release (`--opt=O2` MLIR->LLVM COFF `.obj` -> `.exe`)
+ *   5. Independent Reference Semantics Oracle
+ */
+export async function runTsFiveWayDiff(tsProgramOrSource, opts = {}) {
+  const isObj = typeof tsProgramOrSource === 'object' && tsProgramOrSource !== null;
+  const source = isObj ? tsProgramOrSource.source : String(tsProgramOrSource);
+  const entry = opts.entry ?? (isObj ? tsProgramOrSource.entry : 'entry') ?? 'entry';
+  const args = opts.args ?? (isObj ? tsProgramOrSource.args : []) ?? [];
+  const returnKind = opts.returnKind ?? (isObj ? tsProgramOrSource.returnKind : 'i32') ?? 'i32';
+  const oracle = opts.oracle ?? (isObj ? tsProgramOrSource.oracle : null) ?? null;
+  const tagBase = opts.tag ?? `tsdiff_${isObj ? (tsProgramOrSource.category ?? 'prog') : 'prog'}_${isObj ? (tsProgramOrSource.seed ?? 0) : 0}`;
+  const workDir = opts.workDir ?? path.join(resolveTempDir('r08-ts-diff'), tagBase);
+
+  // Tier 1: R05 Zig VM (unfused)
+  const vmUnfusedRun = await runTsOnR05ZigVm(source, {
+    entry,
+    entries: [entry],
+    args,
+    unfused: true,
+    fuel: opts.fuel ?? 100000,
+    vm: opts.vm,
+    frontendExe: opts.frontendExe,
+    coreIrExe: opts.coreIrExe,
+  });
+
+  // Tier 2: R05 Zig VM (superinstruction-fused)
+  const vmFusedRun = await runTsOnR05ZigVm(source, {
+    entry,
+    entries: [entry],
+    args,
+    unfused: false,
+    fuel: opts.fuel ?? 100000,
+    vm: opts.vm,
+    frontendExe: opts.frontendExe,
+    coreIrExe: opts.coreIrExe,
+  });
+
+  // Tier 3: Windows x64 AOT Debug (`-O0` MLIR->LLVM COFF `.obj` -> `.exe`)
+  const aotDebugRun = await runTsOnWindowsAot(source, {
+    entry,
+    entries: [entry],
+    args,
+    profile: 'debug',
+    optimize: false,
+    emitPdb: false,
+    fuel: opts.fuel ?? 100000,
+    tag: `${tagBase}_o0`,
+    outDir: path.join(workDir, 'o0'),
+    frontendExe: opts.frontendExe,
+    coreIrExe: opts.coreIrExe,
+  });
+
+  // Tier 4: Windows x64 AOT Release (`-O2` MLIR->LLVM COFF `.obj` -> `.exe`)
+  const aotReleaseRun = await runTsOnWindowsAot(source, {
+    entry,
+    entries: [entry],
+    args,
+    profile: 'release',
+    optimize: true,
+    emitPdb: false,
+    fuel: opts.fuel ?? 100000,
+    tag: `${tagBase}_o2`,
+    outDir: path.join(workDir, 'o2'),
+    frontendExe: opts.frontendExe,
+    coreIrExe: opts.coreIrExe,
+  });
+
+  const backends = {
+    vm_unfused: normalizeTsTierOutcome(vmUnfusedRun.result, returnKind),
+    vm_fused: normalizeTsTierOutcome(vmFusedRun.result, returnKind),
+    aot_debug_o0: normalizeTsTierOutcome(aotDebugRun.result, returnKind),
+    aot_release_o2: normalizeTsTierOutcome(aotReleaseRun.result, returnKind),
+  };
+  if (oracle) {
+    backends.reference_oracle = oracle;
+  }
+
+  const verdict = compareStrictTsOutcomes(oracle, backends);
+  return {
+    entry,
+    args,
+    returnKind,
+    oracle,
+    backends,
+    verdict,
+    raw: {
+      vm_unfused: vmUnfusedRun.result,
+      vm_fused: vmFusedRun.result,
+      aot_debug_o0: aotDebugRun.result,
+      aot_release_o2: aotReleaseRun.result,
+    },
+  };
+}
+
+/**
+ * Execute one generated/recorded Core IR program across ALL 5 targets:
  *   - Independent Semantic Oracle
  *   - R05 Zig VM (unfused)
  *   - R05 Zig VM (superinstruction-fused)

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// R08 Seeded Core IR / tsfg Dialect Program Generator + Independent Semantic Oracle
-// + R05 TSFGR05B Binary Bytecode Encoder for 5-way Cross-Backend Differential Testing.
+// R08 Seeded Core IR / tsfg Dialect + Real R01 TypeScript Program Generator,
+// Independent Semantic Oracle, and R05 TSFGR05B Binary Bytecode Encoder
+// for 5-way Cross-Backend Differential Testing.
 import { createHash } from 'node:crypto';
 import { functionId, sha256, WINDOWS_X64_TARGET } from '../../compiler/r04-identity.mjs';
 
@@ -16,7 +17,10 @@ function makeRng(seed) {
 
 const f64Buf = new ArrayBuffer(8);
 const f64View = new DataView(f64Buf);
+const f32Buf = new ArrayBuffer(4);
+const f32View = new DataView(f32Buf);
 const CANON_NAN_HEX = '7ff8000000000000';
+const CANON_F32_NAN_HEX = '7fc00000';
 
 export function f64HexToNum(hex) {
   f64View.setBigUint64(0, BigInt('0x' + hex), true);
@@ -28,6 +32,28 @@ export function numToCanonF64Hex(n) {
   f64View.setFloat64(0, n, true);
   return f64View.getBigUint64(0, true).toString(16).padStart(16, '0');
 }
+
+export function numToCanonF32Hex(n) {
+  const f = Math.fround(n);
+  if (Number.isNaN(f)) return CANON_F32_NAN_HEX;
+  f32View.setFloat32(0, f, true);
+  return f32View.getUint32(0, true).toString(16).padStart(8, '0');
+}
+
+export function strToUtf16Units(s) {
+  const out = [];
+  for (let i = 0; i < s.length; i++) out.push(s.charCodeAt(i));
+  return out;
+}
+
+const wrapI8 = (x) => ((x << 24) >> 24);
+const wrapU8 = (x) => (x & 0xff) >>> 0;
+const wrapI16 = (x) => ((x << 16) >> 16);
+const wrapU16 = (x) => (x & 0xffff) >>> 0;
+const wrapI32 = (x) => (x | 0);
+const wrapU32 = (x) => (x >>> 0);
+const wrapI64 = (x) => BigInt.asIntN(64, BigInt(x));
+const wrapU64 = (x) => BigInt.asUintN(64, BigInt(x));
 
 /**
  * Generate a deterministic `tsfg` dialect program (i32 or strict f64) from a numeric seed.
@@ -225,4 +251,504 @@ export function encodeDialectToR05Bytecode(mod) {
   hdr.writeUInt32LE(1, 8);
   hdr.writeUInt32LE(48 + payload.length, 12);
   return Buffer.concat([hdr, digest, payload]);
+}
+
+// ============================================================================
+// Real R01 TypeScript 5-Way Differential Program Generator & Reference Oracle
+// Covers: scalars (i8..i64, u8..u64, f32, f64), classes/methods/@value,
+// closures, arrays/ReadSpan/for..of, strings, exceptions vs traps, control flow.
+// ============================================================================
+export const TS_DIFFERENTIAL_CATEGORIES = Object.freeze([
+  'scalars',
+  'classes',
+  'closures',
+  'arrays',
+  'strings',
+  'exceptions_traps',
+  'control_flow',
+]);
+
+/**
+ * Generate a deterministic real R01 TypeScript program + exact independent R01 reference oracle.
+ * @param {number} seed
+ * @param {{ category?: string, variant?: string, args?: Array<number|string> }} [opts]
+ */
+export function generateSeededTsProgram(seed, opts = {}) {
+  const rng = makeRng(seed);
+  const category = opts.category ?? TS_DIFFERENTIAL_CATEGORIES[rng() % TS_DIFFERENTIAL_CATEGORIES.length];
+  const entry = 'entry';
+
+  if (category === 'scalars') {
+    const variant = opts.variant ?? ['mixed_int_float', 'strict_f64', 'strict_f32', 'wide_i64'][rng() % 4];
+    const aIn = wrapI32(opts.args?.[0] ?? ((rng() % 200) - 100));
+    const bIn = wrapI32(opts.args?.[1] ?? (((rng() % 30) + 1) * (rng() % 2 === 0 ? 1 : -1)));
+
+    if (variant === 'strict_f64') {
+      const k1 = ((rng() % 7) - 3) * 0.25;
+      const k2 = ((rng() % 5) + 1) * 0.5;
+      const makeNan = (rng() % 3) === 0;
+      const source = makeNan
+        ? `export function entry(a: i32, b: i32): f64 {
+  const x: f64 = toF64(a) * ${k1.toFixed(2)};
+  const z: f64 = x - x;
+  const nanv: f64 = z / z;
+  const y: f64 = toF64(b) + ${k2.toFixed(2)};
+  return nanv + y;
+}
+`
+        : `export function entry(a: i32, b: i32): f64 {
+  const fa: f64 = toF64(a) + ${k1.toFixed(2)};
+  const fb: f64 = toF64(b) + ${k2.toFixed(2)};
+  const prod: f64 = fa * fb;
+  const sum: f64 = prod + 0.125;
+  return sum / 2.0;
+}
+`;
+      const oracle = (() => {
+        if (makeNan) {
+          return { status: 'ok', returnKind: 'f64', f64Bits: CANON_NAN_HEX };
+        }
+        const fa = aIn + k1;
+        const fb = bIn + k2;
+        const prod = fa * fb;
+        const sum = prod + 0.125;
+        return { status: 'ok', returnKind: 'f64', f64Bits: numToCanonF64Hex(sum / 2.0) };
+      })();
+      return { seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'f64', oracle };
+    }
+
+    if (variant === 'strict_f32') {
+      const c1 = ((rng() % 9) - 4) * 0.5;
+      const c2 = ((rng() % 5) + 1) * 0.25;
+      const source = `export function entry(a: i32, b: i32): f32 {
+  const x: f32 = toF32(a) + toF32(${c1.toFixed(2)});
+  const y: f32 = toF32(b) + toF32(${c2.toFixed(2)});
+  const p: f32 = x * y;
+  return p - toF32(0.75);
+}
+`;
+      const x = Math.fround(Math.fround(aIn) + Math.fround(c1));
+      const y = Math.fround(Math.fround(bIn) + Math.fround(c2));
+      const p = Math.fround(x * y);
+      const r = Math.fround(p - Math.fround(0.75));
+      const oracle = { status: 'ok', returnKind: 'f32', f32Bits: numToCanonF32Hex(r) };
+      return { seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'f32', oracle };
+    }
+
+    if (variant === 'wide_i64') {
+      const mulK = 100000 + (rng() % 9000);
+      const addK = 5000000000 + (rng() % 100000);
+      const source = `export function entry(a: i32, b: i32): i64 {
+  const x: i64 = toI64(a) * toI64(${mulK});
+  const y: i64 = toI64(b) + toI64(${addK});
+  const d: i64 = toI64(${(rng() % 7) + 2});
+  const q: i64 = (x + y) / d;
+  const r: i64 = (x - y) % d;
+  return q + r;
+}
+`;
+      const dMatch = source.match(/const d: i64 = toI64\((\d+)\)/);
+      const dv = BigInt(dMatch[1]);
+      const x = wrapI64(BigInt(aIn) * BigInt(mulK));
+      const y = wrapI64(BigInt(bIn) + BigInt(addK));
+      const q = wrapI64(wrapI64(x + y) / dv);
+      const r = wrapI64(wrapI64(x - y) % dv);
+      const ans = wrapI64(q + r);
+      const oracle = { status: 'ok', returnKind: 'i64', i64: ans.toString() };
+      return { seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i64', oracle };
+    }
+
+    // Default `mixed_int_float`: exercises ALL scalar widths i8, u8, i16, u16, i32, u32, i64, u64, f32, f64!
+    const sh = 1 + (rng() % 5);
+    const uDiv = 2 + (rng() % 7);
+    const source = `export function entry(a: i32, b: i32): i32 {
+  const s8: i8 = toI8(a + 120);
+  const z8: u8 = toU8(b + 250);
+  const s16: i16 = toI16(a * 400 + b);
+  const z16: u16 = toU16(b * 900 + 65000);
+  const u32v: u32 = toU32(a) + 4000000000;
+  const uq: u32 = u32v / ${uDiv};
+  const ur: u32 = u32v % ${uDiv};
+  const w64: i64 = toI64(a) * toI64(100000) + toI64(b);
+  const u64v: u64 = toU64(uq) + toU64(5000000000);
+  const f32v: f32 = toF32(a) * toF32(1.5) + toF32(0.5);
+  const f64v: f64 = toF64(b) * 2.25 - 0.5;
+  let acc: i32 = toI32(s8) + toI32(z8) + toI32(s16) + toI32(z16);
+  acc = acc + toI32(uq) + toI32(ur);
+  acc = acc + ((a << ${sh}) ^ (b >> 1));
+  if (w64 > toI64(0)) { acc = acc + 11; }
+  if (u64v > toU64(5000000000)) { acc = acc + 17; }
+  if (f32v > toF32(0.0)) { acc = acc + 23; }
+  if (f64v > 0.0) { acc = acc + 29; }
+  return acc;
+}
+`;
+    const s8 = wrapI8(wrapI32(aIn + 120));
+    const z8 = wrapU8(wrapI32(bIn + 250));
+    const s16 = wrapI16(wrapI32(Math.imul(aIn, 400) + bIn));
+    const z16 = wrapU16(wrapI32(Math.imul(bIn, 900) + 65000));
+    const u32v = wrapU32(wrapU32(aIn) + 4000000000);
+    const uq = wrapU32(Math.floor(u32v / uDiv));
+    const ur = wrapU32(u32v % uDiv);
+    const w64 = wrapI64(BigInt(aIn) * 100000n + BigInt(bIn));
+    const u64v = wrapU64(BigInt(uq) + 5000000000n);
+    const f32v = Math.fround(Math.fround(Math.fround(aIn) * Math.fround(1.5)) + Math.fround(0.5));
+    const f64v = (bIn * 2.25) - 0.5;
+    let acc = wrapI32(wrapI32(wrapI32(s8 + z8) + s16) + z16);
+    acc = wrapI32(wrapI32(acc + wrapI32(uq)) + wrapI32(ur));
+    acc = wrapI32(acc + wrapI32((aIn << sh) ^ (bIn >> 1)));
+    if (w64 > 0n) acc = wrapI32(acc + 11);
+    if (u64v > 5000000000n) acc = wrapI32(acc + 17);
+    if (f32v > Math.fround(0.0)) acc = wrapI32(acc + 23);
+    if (f64v > 0.0) acc = wrapI32(acc + 29);
+    const oracle = { status: 'ok', returnKind: 'i32', i32: acc };
+    return { seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i32', oracle };
+  }
+
+  if (category === 'classes') {
+    const aIn = wrapI32(opts.args?.[0] ?? ((rng() % 50) + 1));
+    const bIn = wrapI32(opts.args?.[1] ?? ((rng() % 20) + 2));
+    const mult = 2 + (rng() % 4);
+    const initN = 5 + (rng() % 25);
+    const source = `@value
+class Point2 {
+  x: i32 = 3;
+  y: i32 = 7;
+}
+
+class Entity {
+  val: i32 = ${initN};
+  step(d: i32): i32 {
+    this.val += d;
+    return this.val;
+  }
+}
+
+class BoostedEntity extends Entity {
+  override step(d: i32): i32 {
+    this.val += d * ${mult};
+    return this.val;
+  }
+}
+
+export function entry(a: i32, b: i32): i32 {
+  const p: Point2 = new Point2();
+  const q: Point2 = p;
+  q.x = a;
+  q.y = b;
+  const e1: Entity = new Entity();
+  const e2: Entity = new BoostedEntity();
+  const r1: i32 = e1.step(p.x + q.y);
+  const r2: i32 = e2.step(q.x + p.y);
+  return r1 + r2 + p.x + q.x;
+}
+`;
+    const r1 = wrapI32(initN + wrapI32(3 + bIn));
+    const r2 = wrapI32(initN + Math.imul(wrapI32(aIn + 7), mult));
+    const ans = wrapI32(wrapI32(wrapI32(r1 + r2) + 3) + aIn);
+    return {
+      seed, category, variant: 'vtable_and_value', entry, source, args: [aIn, bIn], returnKind: 'i32',
+      oracle: { status: 'ok', returnKind: 'i32', i32: ans },
+    };
+  }
+
+  if (category === 'closures') {
+    const aIn = wrapI32(opts.args?.[0] ?? ((rng() % 40) - 20));
+    const bIn = wrapI32(opts.args?.[1] ?? ((rng() % 15) + 1));
+    const k1 = 3 + (rng() % 9);
+    const k2 = 2 + (rng() % 7);
+    const source = `function makeCounter(start: i32, step: i32): (delta: i32) => i32 {
+  let total: i32 = start;
+  let calls: i32 = 0;
+  function bump(delta: i32): i32 {
+    calls = calls + 1;
+    total = total + delta * step + calls;
+    return total;
+  }
+  return bump;
+}
+
+export function entry(a: i32, b: i32): i32 {
+  const f1: (d: i32) => i32 = makeCounter(a, b);
+  const f2: (d: i32) => i32 = makeCounter(b, ${k1});
+  const x1: i32 = f1(${k2});
+  const x2: i32 = f1(${k1});
+  const y1: i32 = f2(a);
+  return x1 + x2 + y1;
+}
+`;
+    let t1 = aIn;
+    t1 = wrapI32(t1 + Math.imul(k2, bIn) + 1);
+    const x1 = t1;
+    t1 = wrapI32(t1 + Math.imul(k1, bIn) + 2);
+    const x2 = t1;
+    const y1 = wrapI32(bIn + Math.imul(aIn, k1) + 1);
+    const ans = wrapI32(wrapI32(x1 + x2) + y1);
+    return {
+      seed, category, variant: 'lifted_env', entry, source, args: [aIn, bIn], returnKind: 'i32',
+      oracle: { status: 'ok', returnKind: 'i32', i32: ans },
+    };
+  }
+
+  if (category === 'arrays') {
+    const aIn = wrapI32(opts.args?.[0] ?? ((rng() % 60) - 30));
+    const bIn = wrapI32(opts.args?.[1] ?? ((rng() % 30) + 1));
+    const c0 = 10 + (rng() % 40);
+    const c1 = 20 + (rng() % 40);
+    const source = `function sumWindow(xs: i32[], start: u32, len: u32): i32 {
+  const sp: ReadSpan<i32> = readSpan(xs, start, len);
+  let s: i32 = 0;
+  let i: u32 = 0;
+  while (i < len) {
+    s = s + sp[i];
+    i = i + 1;
+  }
+  return s;
+}
+
+export function entry(a: i32, b: i32): i32 {
+  const arr: i32[] = [${c0}, ${c1}, a, b];
+  arr.push(a + b);
+  const win: i32 = sumWindow(arr, 1, 3);
+  arr[0] = arr[0] + win;
+  let total: i32 = 0;
+  for (const v of arr) {
+    total = total + v;
+  }
+  return total + toI32(arr.length);
+}
+`;
+    const arr = [c0, c1, aIn, bIn, wrapI32(aIn + bIn)];
+    const win = wrapI32(wrapI32(arr[1] + arr[2]) + arr[3]);
+    arr[0] = wrapI32(arr[0] + win);
+    let total = 0;
+    for (const v of arr) total = wrapI32(total + v);
+    const ans = wrapI32(total + arr.length);
+    return {
+      seed, category, variant: 'array_span_forof', entry, source, args: [aIn, bIn], returnKind: 'i32',
+      oracle: { status: 'ok', returnKind: 'i32', i32: ans },
+    };
+  }
+
+  if (category === 'strings') {
+    const variant = opts.variant ?? ((rng() % 2 === 0) ? 'string_return' : 'string_metrics');
+    const aIn = wrapI32(opts.args?.[0] ?? ((rng() % 3) + 1));
+    const bIn = wrapI32(opts.args?.[1] ?? ((rng() % 3) + 2));
+    const words = ['tsfg', 'game', 'mlir', 'aot'];
+    const w1 = words[rng() % words.length];
+    const w2 = words[rng() % words.length];
+
+    if (variant === 'string_return') {
+      const source = `export function entry(a: i32, b: i32): string {
+  const s1: string = "${w1}-" + "${w2}";
+  const sub: string = s1.slice(a, a + b);
+  return sub + ":ok";
+}
+`;
+      const s1 = `${w1}-${w2}`;
+      const sub = s1.slice(aIn, aIn + bIn);
+      const out = `${sub}:ok`;
+      return {
+        seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'string',
+        oracle: { status: 'ok', returnKind: 'string', string: out, stringUnits: strToUtf16Units(out) },
+      };
+    }
+
+    const source = `export function entry(a: i32, b: i32): i32 {
+  const s1: string = "${w1}" + "${w2}";
+  const s2: string = s1.slice(1, 5);
+  let acc: i32 = s1.length * 10 + s2.charCodeAt(0) + s1.charCodeAt(a);
+  if (s1 === "${w1}${w2}") { acc = acc + 100; }
+  if (s2 !== "zzzz") { acc = acc + b; }
+  return acc;
+}
+`;
+    const s1 = w1 + w2;
+    const s2 = s1.slice(1, 5);
+    let acc = wrapI32(wrapI32(Math.imul(s1.length, 10) + s2.charCodeAt(0)) + s1.charCodeAt(aIn));
+    if (s1 === w1 + w2) acc = wrapI32(acc + 100);
+    if (s2 !== 'zzzz') acc = wrapI32(acc + bIn);
+    return {
+      seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i32',
+      oracle: { status: 'ok', returnKind: 'i32', i32: acc },
+    };
+  }
+
+  if (category === 'exceptions_traps') {
+    const variants = ['caught', 'uncaught', 'trap_div0', 'trap_min_div', 'trap_shift', 'trap_nonnull'];
+    const variant = opts.variant ?? variants[rng() % variants.length];
+    const aIn = wrapI32(opts.args?.[0] ?? (variant === 'trap_min_div' ? -2147483648 : ((rng() % 50) + 5)));
+    const bIn = wrapI32(opts.args?.[1] ?? (variant === 'trap_min_div' ? -1 : ((rng() % 10) + 1)));
+
+    if (variant === 'caught') {
+      const source = `export function entry(a: i32, b: i32): i32 {
+  let fin: i32 = 0;
+  let caught: i32 = 0;
+  try {
+    if (a > 0) {
+      throw a + b;
+    }
+    caught = 1;
+  } catch (e) {
+    if (typeof e === "number") {
+      caught = toI32(e) * 2;
+    }
+  } finally {
+    fin = 7;
+  }
+  return caught + fin;
+}
+`;
+      const caught = aIn > 0 ? Math.imul(wrapI32(aIn + bIn), 2) : 1;
+      const ans = wrapI32(caught + 7);
+      return {
+        seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i32',
+        oracle: { status: 'ok', returnKind: 'i32', i32: ans },
+      };
+    }
+
+    if (variant === 'uncaught') {
+      const excVal = wrapI32(aIn + bIn);
+      const source = `let finHit: i32 = 0;
+export function entry(a: i32, b: i32): i32 {
+  try {
+    throw a + b;
+  } finally {
+    finHit = 1;
+  }
+}
+`;
+      return {
+        seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i32',
+        oracle: { status: 'managed_exception', returnKind: 'i32', excI32: excVal },
+      };
+    }
+
+    if (variant === 'trap_div0') {
+      const source = `export function entry(a: i32, b: i32): i32 {
+  try {
+    const z: i32 = b - b;
+    return a / z;
+  } catch (e) {
+    return 999;
+  } finally {
+    const x: i32 = 1;
+  }
+}
+`;
+      return {
+        seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i32',
+        oracle: { status: 'trap', returnKind: 'i32' },
+      };
+    }
+
+    if (variant === 'trap_min_div') {
+      const source = `export function entry(a: i32, b: i32): i32 {
+  try {
+    return a / b;
+  } catch (e) {
+    return 777;
+  }
+}
+`;
+      return {
+        seed, category, variant, entry, source, args: [-2147483648, -1], returnKind: 'i32',
+        oracle: { status: 'trap', returnKind: 'i32' },
+      };
+    }
+
+    if (variant === 'trap_shift') {
+      const source = `export function entry(a: i32, b: i32): i32 {
+  const s: i32 = 32;
+  return a << s;
+}
+`;
+      return {
+        seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i32',
+        oracle: { status: 'trap', returnKind: 'i32' },
+      };
+    }
+
+    // trap_nonnull
+    const source = `export function entry(a: i32, b: i32): i32 {
+  const maybe: i32 | undefined = a > 1000000 ? b : undefined;
+  return maybe!;
+}
+`;
+    return {
+      seed, category, variant: 'trap_nonnull', entry, source, args: [1, bIn], returnKind: 'i32',
+      oracle: { status: 'trap', returnKind: 'i32' },
+    };
+  }
+
+  // category === 'control_flow'
+  const aIn = wrapI32(opts.args?.[0] ?? ((rng() % 12) + 2));
+  const bIn = wrapI32(opts.args?.[1] ?? ((rng() % 5)));
+  const source = `export function entry(a: i32, b: i32): i32 {
+  let acc: i32 = 0;
+  outer: for (let i: i32 = 0; i < a; i = i + 1) {
+    if ((i & 1) === 0) {
+      acc = acc + i;
+      continue;
+    }
+    switch (i % 3) {
+      case 0:
+        acc = acc + 10;
+        break;
+      case 1:
+        acc = acc + 20;
+        break;
+      default:
+        acc = acc + 3;
+        break;
+    }
+    if (i > 7 && b > 0) {
+      break outer;
+    }
+  }
+  const maybe: i32 | undefined = b === 0 ? undefined : b * 5;
+  const coal: i32 = maybe ?? 42;
+  const tern: i32 = (a > 5 || b > 2) ? (coal + 1) : (coal - 1);
+  return acc + tern;
+}
+`;
+  let acc = 0;
+  outer: for (let i = 0; i < aIn; i++) {
+    if ((i & 1) === 0) {
+      acc = wrapI32(acc + i);
+      continue;
+    }
+    switch (i % 3) {
+      case 0: acc = wrapI32(acc + 10); break;
+      case 1: acc = wrapI32(acc + 20); break;
+      default: acc = wrapI32(acc + 3); break;
+    }
+    if (i > 7 && bIn > 0) break outer;
+  }
+  const maybe = bIn === 0 ? undefined : Math.imul(bIn, 5);
+  const coal = maybe ?? 42;
+  const tern = (aIn > 5 || bIn > 2) ? wrapI32(coal + 1) : wrapI32(coal - 1);
+  const ans = wrapI32(acc + tern);
+  return {
+    seed, category: 'control_flow', variant: 'loops_switch_shortcircuit', entry, source, args: [aIn, bIn], returnKind: 'i32',
+    oracle: { status: 'ok', returnKind: 'i32', i32: ans },
+  };
+}
+
+/**
+ * Evaluate the reference semantics oracle for a generated R01 TypeScript differential program.
+ */
+export function evalTsReferenceOracle(tsProgram, argsOverride = null) {
+  if (argsOverride && tsProgram.seed !== undefined && tsProgram.category) {
+    const regenerated = generateSeededTsProgram(tsProgram.seed, {
+      category: tsProgram.category,
+      variant: tsProgram.variant,
+      args: argsOverride,
+    });
+    return regenerated.oracle;
+  }
+  if (tsProgram && tsProgram.oracle) {
+    return structuredClone(tsProgram.oracle);
+  }
+  throw new TypeError('r08-ts-oracle: program must carry a reference oracle or (seed, category)');
 }

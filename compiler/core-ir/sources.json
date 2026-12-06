@@ -337,7 +337,13 @@
       "aot.cpp",
       "common-program-value-lowering.cpp",
       "main.cpp",
-      "native_cost.cpp"
+      "native_cost.cpp",
+      "unified-bytecode.cpp",
+      "unified-hir.cpp",
+      "unified-mlir-aot.cpp",
+      "unified-pipeline.cpp",
+      "unified-spirv.cpp",
+      "unified-verify.cpp"
     ],
     "headers": [
       "aot-capability.h",
@@ -350,7 +356,13 @@
       "aot-slot-codec.h",
       "aot.h",
       "common-program-value-lowering.h",
-      "native_cost.h"
+      "native_cost.h",
+      "unified-bytecode.h",
+      "unified-hir.h",
+      "unified-mlir-aot.h",
+      "unified-pipeline.h",
+      "unified-spirv.h",
+      "unified-verify.h"
     ],
     "externalHeaders": [
       "runtime/aot-instance.h",

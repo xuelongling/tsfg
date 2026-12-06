@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: MIT
+// Unified Typed HIR (`tsfg.hir.v1`) C++ Data Model, JSON Parser, and Canonical Hashing.
+#pragma once
+
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/JSON.h"
+#include <array>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace tsfg::unified {
+
+struct HirSpan {
+  std::string file;
+  int32_t start = 0;
+  int32_t end = 0;
+  int32_t startLine = 0;
+  int32_t startCol = 0;
+  int32_t endLine = 0;
+  int32_t endCol = 0;
+};
+
+struct HirDiagnostic {
+  std::string code;
+  std::string ruleId;
+  std::string phase;
+  std::string severity = "error";
+  std::string message;
+  HirSpan span;
+};
+
+struct HirExpr;
+struct HirStmt;
+
+struct HirObjProp {
+  std::string key;
+  std::unique_ptr<HirExpr> value;
+  bool spread = false;
+};
+
+struct HirExpr {
+  std::string kind;
+  std::string type;
+  std::string op;
+  std::string name;
+  std::string target;
+  std::string intVal;
+  std::string floatVal;
+  std::string floatBits;
+  bool boolVal = false;
+  std::string strVal;
+  std::vector<uint16_t> codeUnits;
+  int32_t envDepth = 0;
+  int32_t envSlot = 0;
+  int32_t fieldIndex = 0;
+  int32_t vtableSlot = 0;
+  std::string ownerType;
+  std::unique_ptr<HirExpr> left;
+  std::unique_ptr<HirExpr> right;
+  std::unique_ptr<HirExpr> cond;
+  std::unique_ptr<HirExpr> thenExpr;
+  std::unique_ptr<HirExpr> elseExpr;
+  std::unique_ptr<HirExpr> receiver;
+  std::vector<std::unique_ptr<HirExpr>> args;
+  std::vector<HirObjProp> props;
+  bool prefix = false;
+  bool optional = false;
+  std::string convKind;
+  HirSpan span;
+};
+
+struct HirSwitchCase {
+  std::unique_ptr<HirExpr> test; // null => default
+  std::vector<HirStmt> body;
+  HirSpan span;
+};
+
+struct HirStmt {
+  std::string kind;
+  std::string name;
+  std::string type;
+  bool mutableVar = false;
+  bool captured = false;
+  int32_t envSlot = -1;
+  std::string label;
+  std::unique_ptr<HirExpr> expr;
+  std::unique_ptr<HirStmt> init;
+  std::unique_ptr<HirExpr> cond;
+  std::unique_ptr<HirExpr> update;
+  std::vector<HirStmt> thenStmts;
+  std::vector<HirStmt> elseStmts;
+  std::vector<HirStmt> body;
+  std::vector<HirSwitchCase> cases;
+  std::string catchVar;
+  std::string catchType;
+  bool hasCatch = false;
+  std::vector<HirStmt> catchBody;
+  std::vector<HirStmt> finallyBody;
+  std::vector<std::string> iterVars;
+  std::vector<std::string> iterTypes;
+  bool freshEnv = false;
+  HirSpan span;
+};
+
+struct HirField {
+  std::string name;
+  std::string type;
+  int32_t index = 0;
+  bool readonly = false;
+  bool optional = false;
+  bool isStatic = false;
+  std::unique_ptr<HirExpr> defaultVal;
+  HirSpan span;
+};
+
+struct HirMethodSlot {
+  std::string name;
+  std::string functionId;
+  std::string kind;
+  int32_t vtableSlot = 0;
+  bool isOverride = false;
+  bool optional = false;
+  std::vector<std::string> paramTypes;
+  std::string returnType;
+};
+
+struct HirTypeDecl {
+  std::string id;
+  std::string name;
+  std::string kind; // class | value | component | interface | struct_lit | tuple
+  std::string modulePath;
+  int32_t numericTypeId = 0;
+  std::string baseClass;
+  std::vector<std::string> implements;
+  bool isAbi = false;
+  std::vector<HirField> fields;
+  std::vector<HirField> staticFields;
+  std::vector<HirMethodSlot> methods;
+  std::string constructorId;
+  std::vector<std::string> implementingClasses;
+  std::string layoutHash;
+  HirSpan span;
+};
+
+struct HirGlobal {
+  std::string id;
+  std::string name;
+  std::string modulePath;
+  int32_t slotIndex = 0;
+  std::string type;
+  bool mutableVar = false;
+  bool exported = false;
+  std::unique_ptr<HirExpr> initExpr;
+  HirSpan span;
+};
+
+struct HirParam {
+  std::string name;
+  std::string type;
+  bool optional = false;
+  bool captured = false;
+  int32_t envSlot = -1;
+  std::unique_ptr<HirExpr> defaultVal;
+  HirSpan span;
+};
+
+struct HirCapture {
+  std::string name;
+  std::string type;
+  int32_t slotIndex = 0;
+  bool mutableVar = false;
+  int32_t depth = 0;
+};
+
+struct HirEcsQueryParam {
+  int32_t paramIndex = 0;
+  std::string component;
+  std::string componentId;
+  std::string access; // read | write
+};
+
+struct HirEcsSystem {
+  std::string name;
+  std::string queryParam;
+  std::vector<HirEcsQueryParam> accesses;
+  std::vector<HirParam> scalarParams;
+};
+
+struct HirGpuBinding {
+  int32_t paramIndex = 0;
+  std::string name;
+  int32_t binding = 0;
+  std::string addressSpace; // storage_readonly | storage_readwrite | uniform
+  std::string elementType;
+};
+
+struct HirGpuKernel {
+  std::string name;
+  int32_t workgroupSize = 1;
+  std::vector<HirGpuBinding> bindings;
+};
+
+struct HirFunction {
+  std::string id;
+  std::string name;
+  std::string kind; // function | method | getter | setter | constructor | static_method | closure | module_init | ecs_system | gpu_kernel
+  std::string modulePath;
+  std::string ownerClass;
+  std::string parentFnId;
+  bool exported = false;
+  bool isAbi = false;
+  std::vector<HirParam> params;
+  std::string returnType;
+  std::vector<HirCapture> captures;
+  bool needsEnv = false;
+  std::vector<HirCapture> ownEnvSlots;
+  std::vector<std::string> effects;
+  std::vector<std::string> directCalls;
+  std::string signatureKey;
+  std::string signatureHash;
+  std::string effectHash;
+  std::string captureLayoutHash;
+  std::optional<HirEcsSystem> ecsSystem;
+  std::optional<HirGpuKernel> gpuKernel;
+  std::vector<HirStmt> body;
+  HirSpan span;
+};
+
+struct HirModule {
+  std::string path;
+  std::vector<std::string> imports;
+  std::map<std::string, std::string> exports;
+  std::string initFnId;
+  std::vector<std::string> globalIds;
+};
+
+struct HirProgram {
+  std::string schemaVersion;
+  std::string target;
+  std::string rootFile;
+  std::vector<HirModule> modules;
+  std::vector<std::string> initOrder;
+  std::vector<HirTypeDecl> types;
+  std::vector<HirGlobal> globals;
+  std::vector<HirFunction> functions;
+  std::map<std::string, std::string> exports;
+  std::string staticSchemaKey;
+  std::string staticSchemaHash;
+  std::string abiHash;
+  std::vector<HirDiagnostic> diagnostics;
+
+  // Derived indexes populated after parse.
+  std::map<std::string, size_t> fnIndexById;
+  std::map<std::string, size_t> typeIndexById;
+  std::map<std::string, size_t> typeIndexByName;
+  std::map<std::string, size_t> globalIndexById;
+
+  void buildIndexes();
+  const HirFunction *findFunction(llvm::StringRef id) const;
+  const HirTypeDecl *findType(llvm::StringRef idOrName) const;
+  const HirGlobal *findGlobal(llvm::StringRef id) const;
+};
+
+// Parse `tsfg.hir.v1` JSON (either raw program object or `{status, program}` frontend envelope).
+bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string &errorOut);
+
+// Canonical SHA-256 helpers (lowercase hex with `sha256:` prefix or raw 32 bytes).
+std::array<uint8_t, 32> sha256Raw(llvm::StringRef data);
+std::array<uint8_t, 32> sha256RawBytes(const uint8_t *data, size_t len);
+std::string sha256Hex(llvm::StringRef data);
+std::string sha256Prefixed(llvm::StringRef data);
+std::array<uint8_t, 32> digestOrHash32(llvm::StringRef maybePrefixedHex);
+
+// Canonical sorted JSON printing (deterministic byte output).
+std::string canonicalJson(const llvm::json::Value &val);
+
+// Type string classification utilities matching `tsfg_prelude.go`.
+bool isScalarType(llvm::StringRef t);
+bool isIntScalarType(llvm::StringRef t);
+bool isSignedIntType(llvm::StringRef t);
+int intScalarBits(llvm::StringRef t);
+bool isFloatScalarType(llvm::StringRef t);
+bool isNumericType(llvm::StringRef t);
+bool isArrayType(llvm::StringRef t);
+std::string unwrapGenericArg(llvm::StringRef t, llvm::StringRef prefix);
+bool isReadSpanType(llvm::StringRef t);
+bool isMutSpanType(llvm::StringRef t);
+bool isSpanType(llvm::StringRef t);
+bool isStringViewType(llvm::StringRef t);
+bool isStorageReadBufferType(llvm::StringRef t);
+bool isStorageBufferType(llvm::StringRef t);
+bool isUniformBufferType(llvm::StringRef t);
+bool isMapType(llvm::StringRef t);
+bool isSetType(llvm::StringRef t);
+bool isHandleType(llvm::StringRef t);
+bool isFunctionType(llvm::StringRef t);
+bool isUnionType(llvm::StringRef t);
+std::string stripNullish(llvm::StringRef t);
+bool isManagedRefType(llvm::StringRef t, const HirProgram &prog);
+bool isValueType(llvm::StringRef t, const HirProgram &prog);
+
+// Parse float64 / float32 raw IEEE 754 bit patterns from `floatBits` or `floatVal`.
+uint64_t parseFloat64Bits(const HirExpr &expr);
+uint32_t parseFloat32Bits(const HirExpr &expr);
+int64_t parseInt64Val(llvm::StringRef s);
+uint64_t parseUint64Val(llvm::StringRef s);
+
+// Encode UTF-8 string to UTF-16 code units if `codeUnits` was omitted.
+std::vector<uint16_t> utf8ToUtf16(llvm::StringRef s);
+
+} // namespace tsfg::unified

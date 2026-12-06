@@ -1,73 +1,32 @@
 // SPDX-License-Identifier: MIT
-// Unified Direct TypeScript -> Go Frontend -> HIR -> Core MLIR -> TSFGR05B -> Zig R05 VM Driver.
-// Supports single-file AND multi-file TypeScript modules (with deterministic relative import
-// resolution and embedded official tsfg prelude — zero runtime dependency on test fixtures or
-// hardcoded drive letters). Enforces tsfg static-subset boundaries with zero JS fallback.
+// Unified Production TypeScript -> Go Frontend (`--tsfg-hir-v1`) -> C++ MLIR Core IR
+// (`--tsfg-unified-v1 --emit=bytecode`) -> Verified `TSFGR05B` v3 Bytecode -> Zig R05 VM Driver.
+// Zero regex AST scraping and zero `ts-canonical-lower.mjs` on the production path.
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { canonical } from './identity.mjs';
-import { commonSourceFormatV3 } from './common-program-common.mjs';
-import { readCommonProgramFacts } from './common-program-facts.mjs';
-import { withScalarAliasRecorder } from './common-program-source.mjs';
-import { lowerTsFilesToCanonicalTsfg } from './ts-canonical-lower.mjs';
-import { projectCommonProgram } from './common-program-hir.mjs';
-import { createCommonProgramPublication } from './common-program-analysis.mjs';
-import { emitCommonProgramCore } from './common-program-core.mjs';
-import { lowerCommonCoreToR05Bytecode } from './r05-bytecode-lower.mjs';
-import {
-  TSFG_FRONTEND_CONFIG,
-  TSFG_FRONTEND_DECLARATIONS,
-  TSFG_FRONTEND_TARGET,
-  TSFG_PRELUDE_DTS,
-  TSFG_PRELUDE_SHA256,
-  TSFG_PRELUDE_VIRTUAL_PATH,
-} from './stdlib/tsfg-prelude.mjs';
 import {
   REPO_ROOT,
   resolveCoreIrExe,
   resolveFrontendExe,
   resolveR05VmExe,
+  resolveTempDir,
   resolveZigCacheEnv,
   resolveZigExe,
 } from './tsfg-paths.mjs';
 
-const FORBIDDEN_TS_RULES = [
-  { code: 'r01-forbid-any', re: /:\s*any\b|\bas\s+any\b|<any>/, msg: '`any` type is forbidden in tsfg' },
-  { code: 'r01-forbid-eval', re: /\beval\s*\(|new\s+Function\s*\(/, msg: 'dynamic `eval`/`Function` is forbidden in tsfg' },
-  { code: 'r01-forbid-proxy', re: /\bnew\s+Proxy\s*\(/, msg: '`Proxy` is forbidden in tsfg' },
-  { code: 'r01-forbid-proto', re: /\b__proto__\b|Object\.setPrototypeOf\s*\(/, msg: 'prototype mutation is forbidden in tsfg' },
-  { code: 'r01-forbid-delete', re: /\bdelete\s+[A-Za-z_$][\w$.[\]]*/, msg: 'dynamic property deletion is forbidden in tsfg' },
-  { code: 'r01-forbid-loose-eq', re: /[^=!<>]==[^=]|[^!]!=[^=]/, msg: 'loose equality (`==`/`!=`) is forbidden in tsfg; use `===`/`!==`' },
-  { code: 'r01-forbid-js-import', re: /from\s+['"][^'"]+\.(?:m?js|cjs)['"]/, msg: 'JS module imports are forbidden in tsfg' },
-];
-
-export function checkTsfgForbiddenSyntax(filePath, sourceText) {
-  if (/\.(?:m?js|cjs)$/i.test(filePath)) {
+/**
+ * Basic file-extension gate rejecting `.js` / `.mjs` / `.cjs` inputs before frontend invocation.
+ * All TypeScript static-subset AST prohibitions (`any`, `eval`, `Proxy`, `__proto__`, `delete`,
+ * loose equality, JS imports) are enforced by the official Go TypeScript 7.0.2 frontend AST checker.
+ */
+export function checkTsfgForbiddenSyntax(filePath, _sourceText = '') {
+  if (/\.(?:m?js|cjs|jsx)$/i.test(filePath)) {
     return [{ code: 'r01-forbid-js-file', message: `JS input file '${filePath}' is forbidden in tsfg` }];
   }
-  const stripped = sourceText.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
-  const diags = [];
-  for (const rule of FORBIDDEN_TS_RULES) {
-    if (rule.re.test(stripped)) {
-      diags.push({ code: rule.code, message: rule.msg });
-    }
-  }
-  return diags;
-}
-
-/**
- * Normalize tsfg architecture marker aliases (`@value` / `@component`) to the Go frontend's
- * recognized standard class decorators (`@tsfgValue` / `@tsfgComponent`) outside comments/strings
- * while preserving exact line count and UTF-16 anchor structure when possible.
- */
-function normalizeTsfgMarkers(sourceText) {
-  const withoutBom = sourceText.charCodeAt(0) === 0xfeff ? sourceText.slice(1) : sourceText;
-  return withoutBom
-    .replace(/(^|\s)@value\b/gm, '$1@tsfgValue')
-    .replace(/(^|\s)@component\b/gm, '$1@tsfgComponent');
+  return [];
 }
 
 /**
@@ -127,6 +86,30 @@ export function collectTsModuleGraphFromDisk(rootAbsPath, projectRoot = path.dir
   };
 }
 
+let cachedVmSupportsV3 = null;
+
+/**
+ * Detect whether the active Zig R05 VM runtime supports `TSFGR05B` v3.
+ * Returns true once M2's v3 VM is present; falls back to v2 only for pre-M2 v2-only binaries.
+ */
+export function detectR05VmSupportsV3() {
+  if (process.env.TSFG_R05_BYTECODE_VERSION === '3') return true;
+  if (process.env.TSFG_R05_BYTECODE_VERSION === '2') return false;
+  if (cachedVmSupportsV3 !== null) return cachedVmSupportsV3;
+  try {
+    const bcZig = path.join(REPO_ROOT, 'runtime', 'r05-bytecode.zig');
+    if (existsSync(bcZig)) {
+      const txt = readFileSync(bcZig, 'utf8');
+      cachedVmSupportsV3 = txt.includes('VERSION_V3');
+      return cachedVmSupportsV3;
+    }
+  } catch {
+    // ignore
+  }
+  cachedVmSupportsV3 = true;
+  return true;
+}
+
 export async function ensureR05VmBinary(vmExePath = undefined, opts = {}) {
   const targetExe = resolveR05VmExe(vmExePath);
   if (existsSync(targetExe) && !opts.forceRebuild) return targetExe;
@@ -156,181 +139,181 @@ export async function ensureR05VmBinary(vmExePath = undefined, opts = {}) {
   return targetExe;
 }
 
+function digestToRaw32(hashStr) {
+  if (hashStr instanceof Uint8Array || Buffer.isBuffer(hashStr)) {
+    return Buffer.from(hashStr.subarray(0, 32));
+  }
+  if (typeof hashStr === 'string') {
+    const hex = hashStr.startsWith('sha256:') ? hashStr.slice(7) : hashStr;
+    if (/^[0-9a-f]{64}$/i.test(hex)) {
+      return Buffer.from(hex, 'hex');
+    }
+    return createHash('sha256').update(hashStr, 'utf8').digest();
+  }
+  return Buffer.alloc(32);
+}
+
 /**
- * Compile one or more TypeScript files through the official Go TypeScript frontend,
- * HIR, C++ MLIR canonicalizer (`tsfg-core-ir.exe`), and `TSFGR05B` bytecode lowerer.
- *
- * Accepts either:
- *   - `files`: `Array<{ path: '/src/...', content: string }>` (multi-file modules!)
- *   - or via `compileTsSourceToR05Bytecode(sourceText, opts)` for single-file calls.
+ * Lower one or more TypeScript files through the frozen official Go TypeScript 7.0.2 frontend
+ * (`tsfg-frontend.exe --tsfg-hir-v1`) into canonical typed HIR JSON (`tsfg.hir.v1`).
  */
-export function compileTsFilesToCoreAndR05(files, opts = {}) {
+export function compileTsFilesToHir(files, opts = {}) {
   if (!Array.isArray(files) || files.length === 0) {
     throw new TypeError('r05-driver: at least one TypeScript source file is required');
   }
-  const rootFile = opts.rootFile ?? files[0].path;
-  const entryNames = opts.entries ?? [opts.entry ?? 'main'];
-
-  const sha = (s) => createHash('sha256').update(Buffer.from(s, 'utf8')).digest('hex');
   const normalizedFiles = [];
   for (const f of files) {
     const forbidden = checkTsfgForbiddenSyntax(f.path, f.content);
     if (forbidden.length > 0) {
       const first = forbidden[0];
-      const err = Object.assign(new TypeError(`${first.code}: ${first.message}`), { diagnostics: forbidden });
-      throw err;
+      throw Object.assign(new TypeError(`${first.code}: ${first.message}`), { diagnostics: forbidden });
     }
-    const content = normalizeTsfgMarkers(f.content);
-    normalizedFiles.push({
-      path: f.path.startsWith('/src/') ? f.path : `/src/${f.path.replace(/^\/+/, '')}`,
-      content,
-      sha256: sha(content),
-    });
+    const vpath = f.path.startsWith('/src/') ? f.path : `/src/${f.path.replace(/^\/+/, '')}`;
+    const content = f.content.charCodeAt(0) === 0xfeff ? f.content.slice(1) : f.content;
+    normalizedFiles.push({ path: vpath, content });
   }
 
-  const compileDirect = (inputFiles) => {
-    const payloadFiles = [...inputFiles];
-    if (!payloadFiles.some((f) => f.path === TSFG_PRELUDE_VIRTUAL_PATH)) {
-      payloadFiles.push({
-        path: TSFG_PRELUDE_VIRTUAL_PATH,
-        content: TSFG_PRELUDE_DTS,
-        sha256: TSFG_PRELUDE_SHA256,
-      });
-    }
-    payloadFiles.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-
-    const tsModules = payloadFiles.filter((f) => f.path.endsWith('.ts') && !f.path.endsWith('.d.ts'));
-    const sortedEntries = [...new Set(entryNames)].sort();
-    const frontendExe = resolveFrontendExe(opts.frontend);
-    const runFrontend = (filesPayload) => {
-      const req = {
-        family: 'tsfg.program-facts-request-candidate',
-        version: commonSourceFormatV3.version,
-        schemaHash: commonSourceFormatV3.schemaHash,
-        input: {
-          sourceRoot: '/src',
-          rootFile,
-          files: filesPayload,
-          declarations: TSFG_FRONTEND_DECLARATIONS,
-          config: TSFG_FRONTEND_CONFIG,
-          target: TSFG_FRONTEND_TARGET,
-          compilationClosure: {
-            roots: [
-              ...sortedEntries.map((name) => ({ kind: 'application', sourcePath: rootFile, name })),
-              ...tsModules.map((m) => ({ kind: 'module-initialization', sourcePath: m.path, name: '$moduleInit' })),
-            ],
-            requiredRoots: [],
-          },
-          hostImports: opts.hostImports ?? [],
-        },
-      };
-      const fe = spawnSync(frontendExe, ['--program-facts-io-v3'], {
-        input: Buffer.from(canonical(req) + '\n', 'utf8'),
-        windowsHide: true,
-        maxBuffer: 32 * 1024 * 1024,
-      });
-      if (fe.status !== 0) {
-        throw new Error(`r05-frontend-reject: ${fe.stderr.toString('utf8').trim() || fe.stdout.toString('utf8').trim()}`);
-      }
-      return fe.stdout;
-    };
-
-    let feStdout = runFrontend(payloadFiles);
-    let { value: facts, edits: scalarAliasEdits } = withScalarAliasRecorder(() => readCommonProgramFacts(feStdout));
-    if (scalarAliasEdits.length > 0) {
-      const byFile = new Map();
-      for (const e of scalarAliasEdits) {
-        if (!byFile.has(e.sourcePath)) byFile.set(e.sourcePath, []);
-        byFile.get(e.sourcePath).push(e);
-      }
-      const rewrittenFiles = payloadFiles.map((f) => {
-        const list = byFile.get(f.path);
-        if (!list || list.length === 0) return f;
-        const dedup = new Map();
-        for (const e of list) dedup.set(`${e.start}:${e.end}`, e);
-        const sorted = [...dedup.values()].sort((a, b) => b.start - a.start);
-        let text = f.content;
-        for (const e of sorted) {
-          text = text.slice(0, e.start) + e.replacement + text.slice(e.end);
-        }
-        return { path: f.path, content: text, sha256: sha(text) };
-      });
-      feStdout = runFrontend(rewrittenFiles);
-      facts = readCommonProgramFacts(feStdout);
-    }
-    const hir = projectCommonProgram(facts);
-    const pub = createCommonProgramPublication(hir);
-    const coreMlir = emitCommonProgramCore(hir, pub, { targets: [] });
-
-    const coreExe = resolveCoreIrExe(opts.core);
-    const coreFlags = ['--common-program', opts.optimize ? '--optimize' : '--canonicalize'];
-    const canon = spawnSync(coreExe, coreFlags, {
-      input: Buffer.from(coreMlir, 'utf8'),
-      windowsHide: true,
-      maxBuffer: 64 * 1024 * 1024,
-    });
-    if (canon.status !== 0) {
-      throw new Error(`r05-core-ir-reject: ${canon.stderr.toString('utf8').trim()}`);
-    }
-    const canonicalMlir = canon.stdout.toString('utf8');
-    const lowered = lowerCommonCoreToR05Bytecode(canonicalMlir, {
-      moduleId: opts.moduleId,
-      abiHash: opts.abiHash,
-      staticSchemaHash: opts.staticSchemaHash,
-      codeVersion: opts.codeVersion,
-    });
-
-    return {
-      facts,
-      hir,
-      publication: pub,
-      coreMlir,
-      canonicalMlir,
-      ...lowered,
-    };
+  const rootFileRaw = opts.rootFile ?? normalizedFiles[0].path;
+  const rootFile = rootFileRaw.startsWith('/src/') ? rootFileRaw : `/src/${rootFileRaw.replace(/^\/+/, '')}`;
+  const req = {
+    rootFile,
+    files: normalizedFiles,
+    ...(opts.target ? { target: opts.target } : {}),
   };
 
-  if (opts.canonicalLower === true) {
-    const lowered = lowerTsFilesToCanonicalTsfg(normalizedFiles, {
-      rootFile,
-      entries: entryNames,
-      strict: opts.strict ?? true,
-    });
-    const loweredPayload = lowered.files.map((f) => ({
-      path: f.path,
-      content: f.content,
-      sha256: sha(f.content),
-    }));
-    const result = compileDirect(loweredPayload);
-    return { ...result, canonicalLowerStats: lowered.stats };
+  const frontendExe = resolveFrontendExe(opts.frontend);
+  const fe = spawnSync(frontendExe, ['--tsfg-hir-v1'], {
+    input: Buffer.from(JSON.stringify(req), 'utf8'),
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (fe.error) {
+    throw new Error(`r05-frontend-spawn: ${fe.error.message}`);
   }
-
+  const rawStdout = fe.stdout.toString('utf8').replace(/^\uFEFF/, '').trim();
+  if (fe.status !== 0 && !rawStdout) {
+    throw new Error(`r05-frontend-reject: ${fe.stderr.toString('utf8').trim() || `exit ${fe.status}`}`);
+  }
+  let parsed;
   try {
-    return compileDirect(normalizedFiles);
-  } catch (directErr) {
-    if (opts.disableCanonicalLower) throw directErr;
-    const lowered = lowerTsFilesToCanonicalTsfg(normalizedFiles, {
-      rootFile,
-      entries: entryNames,
-      strict: opts.strict ?? true,
-    });
-    const loweredPayload = lowered.files.map((f) => ({
-      path: f.path,
-      content: f.content,
-      sha256: sha(f.content),
-    }));
-    const result = compileDirect(loweredPayload);
-    return { ...result, canonicalLowerStats: lowered.stats };
+    parsed = JSON.parse(rawStdout);
+  } catch (e) {
+    throw new Error(`r05-frontend-parse: invalid JSON from tsfg-frontend --tsfg-hir-v1 (${e.message}): ${fe.stderr.toString('utf8').trim()}`);
   }
+  if (parsed.status !== 'ok' || !parsed.program) {
+    const diags = parsed.diagnostics ?? [];
+    const summary = diags.map((d) => `${d.code}: ${d.message}`).join('; ') || fe.stderr.toString('utf8').trim() || 'unknown frontend error';
+    throw Object.assign(new TypeError(`r05-frontend-reject: ${summary}`), { diagnostics: diags });
+  }
+  return {
+    hir: parsed.program,
+    hirJson: Buffer.from(rawStdout, 'utf8'),
+    rootFile,
+  };
 }
 
 /**
- * Compile raw TypeScript source directly through the official Go TypeScript frontend,
- * HIR, Core MLIR canonicalizer, and `TSFGR05B` bytecode lowerer.
+ * Invoke `tsfg-core-ir.exe --tsfg-unified-v1` on a `tsfg.hir.v1` JSON payload.
+ */
+export function runCoreIrUnified(hirJsonBuffer, extraArgs = [], opts = {}) {
+  const coreExe = resolveCoreIrExe(opts.core);
+  const res = spawnSync(coreExe, ['--tsfg-unified-v1', ...extraArgs], {
+    input: Buffer.isBuffer(hirJsonBuffer) ? hirJsonBuffer : Buffer.from(hirJsonBuffer, 'utf8'),
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (res.error) {
+    throw new Error(`r05-core-ir-spawn: ${res.error.message}`);
+  }
+  if (res.status !== 0) {
+    const stderr = res.stderr.toString('utf8').trim();
+    throw new Error(`r05-core-ir-reject: ${stderr || `exit ${res.status}`}`);
+  }
+  return res.stdout;
+}
+
+/**
+ * Compile one or more TypeScript files through the unified pipeline:
+ *   `tsfg-frontend.exe --tsfg-hir-v1` -> `tsfg-core-ir.exe --tsfg-unified-v1 --emit=bytecode`.
+ *
+ * Emits canonical verified `TSFGR05B` v3 bytecode by default (pass `opts.bytecodeVersion = 2`
+ * only when explicitly targeting a legacy v2-only VM binary).
+ */
+export function compileTsFilesToCoreAndR05(files, opts = {}) {
+  const { hir, hirJson, rootFile } = compileTsFilesToHir(files, opts);
+
+  const wireVer = opts.bytecodeVersion ?? 3;
+  const metaDir = resolveTempDir('tsfg-unified-meta');
+  mkdirSync(metaDir, { recursive: true });
+  const metaPath = path.join(
+    metaDir,
+    `tmeta_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`,
+  );
+
+  const coreArgs = [
+    '--emit=bytecode',
+    `--bytecode-version=${wireVer}`,
+    `--out-meta=${metaPath}`,
+  ];
+  if (opts.codeVersion !== undefined) coreArgs.push(`--code-version=${opts.codeVersion}`);
+  if (opts.moduleId) coreArgs.push(`--module-id=${opts.moduleId}`);
+  if (opts.abiHash) coreArgs.push(`--abi-hash=${typeof opts.abiHash === 'string' ? opts.abiHash : Buffer.from(opts.abiHash).toString('hex')}`);
+  if (opts.staticSchemaHash) coreArgs.push(`--static-schema-hash=${typeof opts.staticSchemaHash === 'string' ? opts.staticSchemaHash : Buffer.from(opts.staticSchemaHash).toString('hex')}`);
+  if (opts.directCalls) coreArgs.push('--direct-calls');
+
+  let bytes;
+  let tmeta = null;
+  try {
+    bytes = runCoreIrUnified(hirJson, coreArgs, opts);
+    if (existsSync(metaPath)) {
+      tmeta = JSON.parse(readFileSync(metaPath, 'utf8'));
+    }
+  } finally {
+    try {
+      if (existsSync(metaPath)) rmSync(metaPath, { force: true });
+    } catch {
+      // ignore temp cleanup errors
+    }
+  }
+
+  const exportsByName = new Map();
+  if (tmeta && tmeta.exports) {
+    for (const [name, info] of Object.entries(tmeta.exports)) {
+      exportsByName.set(name, info.fnIdx);
+    }
+  }
+
+  const initFnIndices = Array.isArray(tmeta?.initFnIndices) ? tmeta.initFnIndices : [];
+  const initFnIndex = initFnIndices.length > 0 ? initFnIndices[0] : null;
+  const abiHashHex = tmeta?.abiHash ?? hir.abiHash ?? '';
+  const staticSchemaHashHex = tmeta?.staticSchemaHash ?? hir.staticSchemaHash ?? '';
+
+  return {
+    hir,
+    hirJson,
+    tmeta,
+    rootFile,
+    bytes,
+    bytecodeVersion: wireVer,
+    exportsByName,
+    initFnIndices,
+    initFnIndex,
+    functions: tmeta?.functions ?? [],
+    globalCount: tmeta?.globalCount ?? hir.globals?.length ?? 0,
+    abiHash: digestToRaw32(abiHashHex),
+    staticSchemaHash: digestToRaw32(staticSchemaHashHex),
+    abiHashHex,
+    staticSchemaHashHex,
+  };
+}
+
+/**
+ * Compile raw TypeScript source (or disk file with transitive relative imports) directly through
+ * `tsfg-frontend.exe --tsfg-hir-v1` -> `tsfg-core-ir.exe --tsfg-unified-v1 --emit=bytecode`.
  */
 export function compileTsSourceToR05Bytecode(sourceText, opts = {}) {
   const filePath = opts.filePath ?? '/src/main.ts';
-  if (/\.(?:m?js|cjs)$/i.test(filePath)) {
+  if (/\.(?:m?js|cjs|jsx)$/i.test(filePath)) {
     const err = Object.assign(new TypeError(`r01-forbid-js-file: JS input file '${filePath}' is forbidden in tsfg`), {
       diagnostics: [{ code: 'r01-forbid-js-file', message: `r01-forbid-js-file: JS input file '${filePath}' is forbidden in tsfg` }],
     });
@@ -345,7 +328,6 @@ export function compileTsSourceToR05Bytecode(sourceText, opts = {}) {
     );
   }
 
-  // If compiling from an existing file on disk with relative imports, collect its module graph!
   if (opts.resolveImports && filePath && existsSync(filePath)) {
     const graph = collectTsModuleGraphFromDisk(filePath, opts.projectRoot ?? path.dirname(filePath));
     return compileTsFilesToCoreAndR05(
@@ -369,9 +351,13 @@ export async function runTsOnR05ZigVm(input, opts = {}) {
   const sourceText = isFile ? await readFile(input, 'utf8') : input;
   const entry = opts.entry ?? 'main';
 
+  const vmSupportsV3 = detectR05VmSupportsV3();
+  const bytecodeVersion = opts.bytecodeVersion ?? (vmSupportsV3 ? 3 : 2);
+
   const compiled = compileTsSourceToR05Bytecode(sourceText, {
     ...opts,
     filePath,
+    bytecodeVersion,
     resolveImports: isFile ? (opts.resolveImports ?? true) : false,
     entries: opts.entries ?? [entry],
   });
