@@ -216,6 +216,14 @@ int32_t tsfg_rt_call_hot(
     uint32_t argc,
     TsfgVal* out_val
 );
+int32_t tsfg_rt_call_hot_local(
+    TsfgEngineHandle eng,
+    TsfgHotNativeFn fn_ptr,
+    void* env_obj,
+    const TsfgVal* args,
+    uint32_t argc,
+    TsfgVal* out_val
+);
 
 #define TSFG_HOST_API_ABI_VERSION 1u
 
@@ -285,6 +293,7 @@ typedef struct TsfgHostApi {
     void     (*set_clear)(TsfgEngineHandle eng, void* set_obj);
     uint32_t (*enter_nested_budget)(TsfgEngineHandle eng, uint64_t fuel, uint32_t rem_depth);
     void     (*leave_nested_budget)(TsfgEngineHandle eng, uint32_t prev_max_depth);
+    int32_t  (*call_hot_local)(TsfgEngineHandle eng, TsfgHotNativeFn fn_ptr, void* env_obj, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
 } TsfgHostApi;
 
 #ifdef __cplusplus

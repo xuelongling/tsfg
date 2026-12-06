@@ -621,6 +621,7 @@ typedef struct TsfgHostApi {
   void     (*set_clear)(void *eng, void *set_obj);
   uint32_t (*enter_nested_budget)(void *eng, uint64_t fuel, uint32_t rem_depth);
   void     (*leave_nested_budget)(void *eng, uint32_t prev_max_depth);
+  int32_t  (*call_hot_local)(void *eng, TsfgHotNativeFn fn_ptr, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
@@ -766,7 +767,7 @@ int32_t tsfg_rt_call_hot(void *eng, uint32_t fn_id, void *env_obj, const TsfgVal
   }
   TsfgHotNativeFn local_fn = (TsfgHotNativeFn)tsfg_hot_module_get_fn(fn_id);
   if (local_fn) {
-    return local_fn(eng, env_obj, args, argc, out_val);
+    return g_host_api->call_hot_local(eng, local_fn, env_obj, args, argc, out_val);
   }
   g_host_api->set_trap(eng, 13);
   return 13;

@@ -2330,3 +2330,118 @@ export function readDone(): i32 {
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('R09 Final R7 Regression (High-1): Post-start Unmapped patch_native Helpers & Recursive Named FunctionExpressions Enforce Shared cur_depth/max_depth (Zero Crash, Cross-Tier Depth Enforced)', async () => {
+  const v1 = `
+export function vmTail(n: i32): i32 {
+  if (n <= 0) return 0;
+  return 1 + vmTail(n - 1);
+}
+export function vmBridge(vmDepth: i32, addedDepth: i32): i32 {
+  if (vmDepth <= 1) return entryAddedRec(addedDepth);
+  return 1 + vmBridge(vmDepth - 1, addedDepth);
+}
+export function entryAddedRec(n: i32): i32 {
+  return n;
+}
+export function entryAddedNamedRec(n: i32): i32 {
+  const f = (k: i32): i32 => k;
+  return f(n);
+}
+export function entryAddedBounce(addedDepth: i32, vmDepth: i32): i32 {
+  return vmTail(vmDepth) + addedDepth;
+}
+export function outerBridge(vmDepth: i32, addedDepth: i32): i32 {
+  return vmBridge(vmDepth, addedDepth);
+}
+`;
+
+  const v2Native = `
+function addedNativeRec(n: i32): i32 {
+  if (n <= 0) return 1;
+  return 1 + addedNativeRec(n - 1);
+}
+function addedBounce(addedDepth: i32, vmDepth: i32): i32 {
+  if (addedDepth <= 1) return vmTail(vmDepth);
+  return 1 + addedBounce(addedDepth - 1, vmDepth);
+}
+export function vmTail(n: i32): i32 {
+  if (n <= 0) return 0;
+  return 1 + vmTail(n - 1);
+}
+export function vmBridge(vmDepth: i32, addedDepth: i32): i32 {
+  if (vmDepth <= 1) return entryAddedRec(addedDepth);
+  return 1 + vmBridge(vmDepth - 1, addedDepth);
+}
+export function entryAddedRec(n: i32): i32 {
+  return addedNativeRec(n);
+}
+export function entryAddedNamedRec(n: i32): i32 {
+  const f = function selfRec(k: i32): i32 {
+    if (k <= 0) return 1;
+    return 1 + selfRec(k - 1);
+  };
+  return f(n);
+}
+export function entryAddedBounce(addedDepth: i32, vmDepth: i32): i32 {
+  return addedBounce(addedDepth, vmDepth);
+}
+export function outerBridge(vmDepth: i32, addedDepth: i32): i32 {
+  return vmBridge(vmDepth, addedDepth) + 0;
+}
+`;
+
+  const workDir = path.join(resolveTempDir('r09-r7-local-fn-depth'), `run_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    await session.start(v1);
+    const p2 = await session.applySourceUpdate(v2Native, { tier: 'native' });
+    assert.equal(p2.status, 'patched', JSON.stringify(p2));
+
+    // 1. Newly added unmapped helper within depth (10) succeeds
+    const ok10 = await session.call('entryAddedRec', ['10']);
+    assert.equal(ok10.ok, true, JSON.stringify(ok10));
+    assert.equal(ok10.tier, 'patch_native');
+    assert.equal(ok10.i32, 11);
+
+    // 2. Newly added unmapped helper exceeding depth (80 & 50000 with high fuel) MUST trap r01-t-depth (zero stack overflow crash!)
+    const trap80 = await session.call('entryAddedRec', ['80']);
+    assert.equal(trap80.ok, false, JSON.stringify(trap80));
+    assert.equal(trap80.status, 'trap', JSON.stringify(trap80));
+    assert.equal(trap80.code, 'r01-t-depth', JSON.stringify(trap80));
+
+    const trap50k = await session.call('entryAddedRec', ['50000'], { fuel: 5000000 });
+    assert.equal(trap50k.ok, false, JSON.stringify(trap50k));
+    assert.equal(trap50k.status, 'trap', JSON.stringify(trap50k));
+    assert.equal(trap50k.code, 'r01-t-depth', JSON.stringify(trap50k));
+
+    // 3. Newly added recursive named FunctionExpression exceeding depth (80) MUST trap r01-t-depth
+    const trapNamed = await session.call('entryAddedNamedRec', ['80']);
+    assert.equal(trapNamed.ok, false, JSON.stringify(trapNamed));
+    assert.equal(trapNamed.status, 'trap', JSON.stringify(trapNamed));
+    assert.equal(trapNamed.code, 'r01-t-depth', JSON.stringify(trapNamed));
+
+    // 4. Cross-tier Native -> VM(40) -> Native -> addedNativeRec(35) (77 > 64) MUST trap r01-t-depth
+    const trapVmToAdded = await session.call('outerBridge', ['40', '35']);
+    assert.equal(trapVmToAdded.ok, false, JSON.stringify(trapVmToAdded));
+    assert.equal(trapVmToAdded.status, 'trap', JSON.stringify(trapVmToAdded));
+    assert.equal(trapVmToAdded.code, 'r01-t-depth', JSON.stringify(trapVmToAdded));
+
+    // 5. Cross-tier Native -> addedBounce(40) -> VM(30) (72 > 64) MUST trap r01-t-depth
+    const trapAddedToVm = await session.call('entryAddedBounce', ['40', '30']);
+    assert.equal(trapAddedToVm.ok, false, JSON.stringify(trapAddedToVm));
+    assert.equal(trapAddedToVm.status, 'trap', JSON.stringify(trapAddedToVm));
+    assert.equal(trapAddedToVm.code, 'r01-t-depth', JSON.stringify(trapAddedToVm));
+
+    // 6. Clean recovery after all depth traps (within budget: 15 + 15 = 30 <= 64)
+    const okBounce = await session.call('entryAddedBounce', ['15', '15']);
+    assert.equal(okBounce.ok, true, JSON.stringify(okBounce));
+    assert.equal(okBounce.i32, 29);
+    const okBridge = await session.call('outerBridge', ['15', '15']);
+    assert.equal(okBridge.ok, true, JSON.stringify(okBridge));
+    assert.equal(okBridge.i32, 30);
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

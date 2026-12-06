@@ -893,6 +893,7 @@ pub const TsfgHostApi = extern struct {
     set_clear: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
     enter_nested_budget: *const fn (?*anyopaque, u64, u32) callconv(.c) u32,
     leave_nested_budget: *const fn (?*anyopaque, u32) callconv(.c) void,
+    call_hot_local: *const fn (?*anyopaque, ?TsfgHotNativeFn, ?*anyopaque, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
 };
 
 // ============================================================================

@@ -1082,6 +1082,33 @@ pub export fn tsfg_rt_register_dynamic_hot_fn(handle: ?*anyopaque, fn_ptr: ?Tsfg
     return eng.hot.registerOrReuseDynamicHotNative(@ptrCast(fp)) catch 0xFFFF_FFFF;
 }
 
+pub export fn tsfg_rt_call_hot_local(
+    handle: ?*anyopaque,
+    fn_ptr: ?TsfgHotNativeFn,
+    env_obj: ?*anyopaque,
+    args_ptr: ?[*]const TsfgVal,
+    argc: u32,
+    out_val: ?*TsfgVal,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return TRAP_INVALID_HANDLE;
+    if (eng.aot.trap_code != TRAP_NONE) return eng.aot.trap_code;
+    if (eng.aot.cur_depth + 1 >= eng.aot.max_depth) {
+        eng.aot.setTrap(TRAP_DEPTH);
+        return TRAP_DEPTH;
+    }
+    const f = fn_ptr orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return TRAP_INVALID_HANDLE;
+    };
+    eng.aot.cur_depth += 1;
+    defer eng.aot.cur_depth -= 1;
+    const status = f(handle, env_obj, args_ptr, argc, out_val);
+    if (status != 0) return status;
+    if (eng.aot.trap_code != TRAP_NONE) return eng.aot.trap_code;
+    if (eng.aot.has_exc) return 1;
+    return 0;
+}
+
 pub export fn tsfg_rt_call_hot(
     handle: ?*anyopaque,
     fn_id: u32,
@@ -1278,6 +1305,7 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .set_clear = &tsfg_rt_set_clear,
     .enter_nested_budget = &tsfg_rt_enter_nested_budget,
     .leave_nested_budget = &tsfg_rt_leave_nested_budget,
+    .call_hot_local = &tsfg_rt_call_hot_local,
 };
 
 // ============================================================================
