@@ -343,9 +343,6 @@ pub export fn tsfg_rt_reset_call(handle: ?*anyopaque, fuel: u64, max_depth: u32)
     const eng = unwrapEngine(handle) orelse return;
     eng.aot.fuel = fuel;
     eng.aot.max_depth = if (max_depth == 0) 64 else max_depth;
-    if (eng.aot.cur_depth == 0) {
-        eng.aot.cur_depth = 0;
-    }
     eng.aot.trap_code = TRAP_NONE;
     eng.aot.has_exc = false;
     eng.aot.exc_val = TsfgVal.undef();
@@ -773,8 +770,19 @@ pub export fn tsfg_rt_val_to_string(handle: ?*anyopaque, val: TsfgVal) callconv(
 }
 
 // ----------------------------------------------------------------------------
-// Managed Closures, Maps, Sets, and Globals under GenGc
+// Managed Lexical Environments, Closures, Maps, Sets, and Globals under GenGc
 // ----------------------------------------------------------------------------
+pub export fn tsfg_rt_alloc_env(handle: ?*anyopaque, slot_count: u32, parent_raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    var parent_slot: ?*gc.GcObject = unwrapObj(parent_raw);
+    const env = eng.rt.allocEnv(slot_count, &parent_slot) catch {
+        eng.aot.setTrap(TRAP_OOM);
+        return null;
+    };
+    return env;
+}
+
 pub export fn tsfg_rt_alloc_closure(handle: ?*anyopaque, fn_id: u32, env_raw: ?*anyopaque) callconv(.c) ?*anyopaque {
     const eng = unwrapEngine(handle) orelse return null;
     if (eng.aot.trap_code != TRAP_NONE) return null;
@@ -1074,9 +1082,13 @@ pub export fn tsfg_rt_call_hot(
             if (vm_inst.depth > 0) vm_inst.fuel = eng.aot.fuel;
         }
         const rem_depth = eng.aot.max_depth -| eng.aot.cur_depth;
+        if (rem_depth == 0) {
+            eng.aot.setTrap(TRAP_DEPTH);
+            return TRAP_DEPTH;
+        }
         const res = eng.hot.invokeValWithLimits(actual_fn_id, unwrapObj(env_obj), hot_args, .{
             .semantic_fuel = eng.aot.fuel,
-            .call_depth = if (rem_depth == 0) 1 else rem_depth,
+            .call_depth = rem_depth,
         }) catch {
             eng.aot.setTrap(TRAP_INVALID_HANDLE);
             return TRAP_INVALID_HANDLE;
@@ -1189,6 +1201,7 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .string_slice = &tsfg_rt_string_slice,
     .string_to_strict_view = &tsfg_rt_string_to_strict_view,
     .val_to_string_parts = &tsfg_rt_val_to_string_parts,
+    .alloc_env = &tsfg_rt_alloc_env,
     .alloc_closure = &tsfg_rt_alloc_closure,
     .alloc_map = &tsfg_rt_alloc_map,
     .map_get = &tsfg_rt_map_get,

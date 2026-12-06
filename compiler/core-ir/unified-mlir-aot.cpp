@@ -675,6 +675,7 @@ struct MlirModuleBuilder {
       declareExtern("tsfg_rt_string_concat", ptrTy, {ptrTy, ptrTy, ptrTy});
       declareExtern("tsfg_rt_string_slice", ptrTy, {ptrTy, ptrTy, i32Ty, i32Ty});
       declareExtern("tsfg_rt_val_to_string_parts", ptrTy, {ptrTy, i16Ty, i64Ty});
+      declareExtern("tsfg_rt_alloc_env", ptrTy, {ptrTy, i32Ty, ptrTy});
       declareExtern("tsfg_rt_alloc_closure", ptrTy, {ptrTy, i32Ty, ptrTy});
       declareExtern("tsfg_rt_alloc_map", ptrTy, {ptrTy});
       declareExtern("tsfg_rt_map_size", i32Ty, {ptrTy});
@@ -5305,13 +5306,11 @@ struct MlirModuleBuilder {
         // Allocate own lexical environment object rooted in `frame_mem[1]` (`ownEnvLocal`) if needed!
         if (fn.needsEnv) {
           uint32_t nSlots = static_cast<uint32_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
-          auto envObj = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
-                                   {engArg, mb.cI64(9999), mb.cI32(2 * nSlots), mb.cI32(1 + nSlots)});
+          auto parentEnv = loadEnvArgPtr();
+          auto envObj = mb.callRet("tsfg_rt_alloc_env", mb.ptrTy,
+                                   {engArg, mb.cI32(nSlots), parentEnv});
+          emitCheckTrapOrExc();
           storeSlot(ownEnvLocal, {mb.cI16(TAG_REF), mb.ptrToPay(envObj)});
-          // Reload parent env from GC-rooted `envArgLocal` in case alloc triggered minor GC!
-          auto freshParentEnv = loadEnvArgPtr();
-          auto freshOwnEnv = loadOwnEnvPtr();
-          mb.callVoid("tsfg_rt_obj_set_ref", {engArg, freshOwnEnv, mb.cI32(0), freshParentEnv});
           for (const auto &p : fn.params) {
             if (p.captured && p.envSlot >= 0) {
               if (const auto *s = lookupLocal(p.name)) emitEnvStore(0, p.envSlot, loadSlot(*s), true);

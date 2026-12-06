@@ -1781,3 +1781,174 @@ export function readCalls(): i32 { return gCalls; }
     }
   }
 });
+
+test('R09 Final R3 Regressions (High-1, High-2, Medium-1): Multi-Closure DLL Reclamation, Cross-Tier Native<->VM Closure Env Parity & Subclass instanceof Base Parity', async () => {
+  // 1. High-1: Multi-closure (>= 2 dynamic post-start closures from ONE hot-patch DLL) MUST survive
+  //    rollback of regular functions without UAF AND unload cleanly on reclaim() once GC sweeps both closures!
+  {
+    const v1 = `
+function makeBase(k: i32): (x: i32) => i32 {
+  return (x: i32): i32 => x + k;
+}
+let g1: (x: i32) => i32 = makeBase(1);
+let g2: (x: i32) => i32 = makeBase(2);
+export function updateBoth(k: i32): i32 {
+  g1 = makeBase(k);
+  g2 = makeBase(k + 1);
+  return 1;
+}
+export function invokeBoth(x: i32): i32 {
+  return g1(x) + g2(x);
+}
+export function clearAndGc(): i32 {
+  g1 = makeBase(1);
+  g2 = makeBase(2);
+  let chunk: string = "abcdefgh";
+  for (let k: i32 = 0; k < 13; k = k + 1) { chunk = chunk + chunk; }
+  let acc: i32 = 0;
+  for (let i: i32 = 0; i < 320; i = i + 1) {
+    const tmp: string = chunk + "!";
+    acc = acc + toI32(tmp.length);
+  }
+  return acc;
+}
+`;
+    const v2 = v1
+      .replace('g1 = makeBase(k);\n  g2 = makeBase(k + 1);\n  return 1;',
+               'g1 = (x: i32): i32 => x + k * 10;\n  g2 = (x: i32): i32 => x + k * 100;\n  return 2;')
+      .replace('return g1(x) + g2(x);', 'return g1(x) + g2(x) + 0;');
+
+    const workDir = path.join(resolveTempDir('r09-r3-multi-dyn-reclaim'), `run_${Date.now()}`);
+    const session = new TsLiveHotReloadSession({ workDir });
+    try {
+      await session.start(v1);
+      const p = await session.applySourceUpdate(v2, { tier: 'native' });
+      assert.equal(p.status, 'patched', JSON.stringify(p));
+      assert.equal((await session.call('updateBoth', ['3'])).i32, 2);
+      // g1(5) = 35, g2(5) = 305 -> 340
+      assert.equal((await session.call('invokeBoth', ['5'])).i32, 340);
+
+      // Roll back BOTH patched regular functions while g1 & g2 still point to the hot-patch DLL!
+      assert.equal((await session.rollback('updateBoth')).ok, true);
+      assert.equal((await session.rollback('invokeBoth')).ok, true);
+      // Both closures MUST still run cleanly without UAF!
+      assert.equal((await session.call('invokeBoth', ['5'])).i32, 340);
+
+      // Clear references and trigger minor GC -> reclaim() MUST reclaim BOTH dead dynamic cells & unload the DLL!
+      const gcRes = await session.call('clearAndGc', []);
+      assert.equal(gcRes.ok, true, JSON.stringify(gcRes));
+      assert.ok(gcRes.gcMinor >= 1, `expected minor GC to sweep dead closures, got ${JSON.stringify(gcRes)}`);
+      const rec = await session.reclaim();
+      assert.equal(rec.ok, true, JSON.stringify(rec));
+      assert.ok(rec.reclaimedDescriptors >= 2, `expected >= 2 dead dynamic closure descriptors reclaimed, got ${JSON.stringify(rec)}`);
+      assert.ok(rec.unloadedDlls >= 1, `expected owning multi-closure DLL unloaded, got ${JSON.stringify(rec)}`);
+    } finally {
+      await session.stop();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. High-2: Cross-tier Native Parent -> Unchanged Bytecode Capturing Closure AND Bytecode Parent -> Native Closure
+  {
+    const v1 = `
+export function makeAdder(base: i32): i32 {
+  const z: i32 = 1;
+  const add = (x: i32): i32 => x + base;
+  return add(5) + z;
+}
+export function makeMul(factor: i32): i32 {
+  const mul = (x: i32): i32 => x * factor;
+  return mul(4);
+}
+`;
+    // Edit 1: ONLY `makeAdder` changes (upgrades to patch_native while inner `add` remains base_bytecode!)
+    const v2NativeParent = v1.replace('const z: i32 = 1;', 'const z: i32 = 2;');
+    // Edit 2: ONLY inner `mul` closure changes (upgrades to patch_native while parent `makeMul` remains base_bytecode!)
+    const v3NativeChild = v2NativeParent.replace('x * factor;', 'x * factor + 3;');
+
+    const workDir = path.join(resolveTempDir('r09-r3-cross-env'), `run_${Date.now()}`);
+    const session = new TsLiveHotReloadSession({ workDir });
+    try {
+      await session.start(v1);
+      assert.equal((await session.call('makeAdder', ['10'])).i32, 16);
+      assert.equal((await session.call('makeMul', ['6'])).i32, 24);
+
+      const p2 = await session.applySourceUpdate(v2NativeParent, { tier: 'native' });
+      assert.equal(p2.status, 'patched', JSON.stringify(p2));
+      assert.deepEqual(p2.applied.map((a) => ({ fn: a.fn, tier: a.tier })), [{ fn: 'makeAdder', tier: 'patch_native' }]);
+      // Native `makeAdder` allocates `.closure_env` -> unchanged bytecode `add` reads `base=10` cleanly!
+      assert.equal((await session.call('makeAdder', ['10'])).i32, 17);
+
+      const p3 = await session.applySourceUpdate(v3NativeChild, { tier: 'native' });
+      assert.equal(p3.status, 'patched', JSON.stringify(p3));
+      assert.equal(p3.applied.length, 1);
+      assert.equal(p3.applied[0].tier, 'patch_native');
+      assert.equal(p3.applied[0].kind, 'closure');
+      // Bytecode `makeMul` allocates `.closure_env` -> native `mul` reads `factor=6` -> 24 + 3 = 27!
+      assert.equal((await session.call('makeMul', ['6'])).i32, 27);
+    } finally {
+      await session.stop();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  }
+
+  // 3. Medium-1: Cross-tier `instanceof Base` & multi-level `GrandChild instanceof GrandBase` parity (VM === Native)
+  {
+    const v1 = `
+class GrandBase {
+  g: i32 = 1;
+}
+class Base extends GrandBase {
+  b: i32 = 2;
+}
+class SubA extends Base {
+  a: i32 = 3;
+}
+let gSub: GrandBase = new SubA();
+let gBase: GrandBase = new Base();
+
+export function checkVm(): i32 {
+  const s = new SubA();
+  const c1: i32 = (s instanceof GrandBase) ? 1 : 0;
+  const c2: i32 = (s instanceof Base) ? 2 : 0;
+  const c3: i32 = (s instanceof SubA) ? 4 : 0;
+  const c4: i32 = (gBase instanceof SubA) ? 8 : 0;
+  const c5: i32 = (gSub instanceof Base) ? 16 : 0;
+  return c1 + c2 + c3 + c4 + c5;
+}
+export function checkNative(): i32 {
+  const s = new SubA();
+  const c1: i32 = (s instanceof GrandBase) ? 1 : 0;
+  const c2: i32 = (s instanceof Base) ? 2 : 0;
+  const c3: i32 = (s instanceof SubA) ? 4 : 0;
+  const c4: i32 = (gBase instanceof SubA) ? 8 : 0;
+  const c5: i32 = (gSub instanceof Base) ? 16 : 0;
+  return c1 + c2 + c3 + c4 + c5;
+}
+`;
+    const v2Native = v1.replace(
+      'export function checkNative(): i32 {\n  const s = new SubA();\n  const c1: i32 = (s instanceof GrandBase) ? 1 : 0;',
+      'export function checkNative(): i32 {\n  const s = new SubA();\n  const c1: i32 = (s instanceof GrandBase) ? 10 : 0;',
+    );
+
+    const workDir = path.join(resolveTempDir('r09-r3-instanceof-base'), `run_${Date.now()}`);
+    const session = new TsLiveHotReloadSession({ workDir });
+    try {
+      await session.start(v1);
+      // 1 (GrandBase) + 2 (Base) + 4 (SubA) + 0 (Base !instanceof SubA) + 16 (gSub instanceof Base) = 23!
+      assert.equal((await session.call('checkVm', [])).i32, 23);
+      assert.equal((await session.call('checkNative', [])).i32, 23);
+
+      const p = await session.applySourceUpdate(v2Native, { tier: 'native' });
+      assert.equal(p.status, 'patched', JSON.stringify(p));
+      assert.deepEqual(p.applied.map((a) => ({ fn: a.fn, tier: a.tier })), [{ fn: 'checkNative', tier: 'patch_native' }]);
+
+      // VM stays 23, Native returns 10 + 2 + 4 + 0 + 16 = 32 (exact inheritance parity across VM & Native!)
+      assert.equal((await session.call('checkVm', [])).i32, 23);
+      assert.equal((await session.call('checkNative', [])).i32, 32);
+    } finally {
+      await session.stop();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  }
+});

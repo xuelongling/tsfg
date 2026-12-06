@@ -866,6 +866,7 @@ pub const TsfgHostApi = extern struct {
     string_slice: *const fn (?*anyopaque, ?*anyopaque, i32, i32) callconv(.c) ?*anyopaque,
     string_to_strict_view: *const fn (?*anyopaque, ?*anyopaque, ?*StringView) callconv(.c) i32,
     val_to_string_parts: *const fn (?*anyopaque, u16, u64) callconv(.c) ?*anyopaque,
+    alloc_env: *const fn (?*anyopaque, u32, ?*anyopaque) callconv(.c) ?*anyopaque,
     alloc_closure: *const fn (?*anyopaque, u32, ?*anyopaque) callconv(.c) ?*anyopaque,
     alloc_map: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
     map_get: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) TsfgVal,

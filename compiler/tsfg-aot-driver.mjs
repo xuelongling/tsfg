@@ -594,6 +594,7 @@ typedef struct TsfgHostApi {
   void*    (*string_slice)(void *eng, void *s, int32_t start, int32_t end);
   int32_t  (*string_to_strict_view)(void *eng, void *str, TsfgStringView *out_view);
   void*    (*val_to_string_parts)(void *eng, uint16_t tag, uint64_t payload);
+  void*    (*alloc_env)(void *eng, uint32_t slot_count, void *parent_env);
   void*    (*alloc_closure)(void *eng, uint32_t fn_id, void *env_obj);
   void*    (*alloc_map)(void *eng);
   TsfgVal  (*map_get)(void *eng, void *map_obj, TsfgVal key);
@@ -705,6 +706,7 @@ void *tsfg_rt_string_concat(void *eng, void *a, void *b) { return g_host_api ? g
 void *tsfg_rt_string_slice(void *eng, void *s, int32_t start, int32_t end) { return g_host_api ? g_host_api->string_slice(eng, s, start, end) : NULL; }
 int32_t tsfg_rt_string_to_strict_view(void *eng, void *str, TsfgStringView *out_view) { return g_host_api ? g_host_api->string_to_strict_view(eng, str, out_view) : 13; }
 void *tsfg_rt_val_to_string_parts(void *eng, uint16_t tag, uint64_t payload) { return g_host_api ? g_host_api->val_to_string_parts(eng, tag, payload) : NULL; }
+void *tsfg_rt_alloc_env(void *eng, uint32_t slot_count, void *parent_env) { return g_host_api ? g_host_api->alloc_env(eng, slot_count, parent_env) : NULL; }
 
 void *tsfg_rt_alloc_closure(void *eng, uint32_t fn_id, void *env_obj) {
   if (!g_host_api) return NULL;

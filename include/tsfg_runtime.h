@@ -173,6 +173,7 @@ int32_t tsfg_rt_string_to_strict_view(TsfgEngineHandle eng, void* str, TsfgStrin
 void* tsfg_rt_val_to_string_parts(TsfgEngineHandle eng, uint16_t tag, uint64_t payload);
 void* tsfg_rt_val_to_string(TsfgEngineHandle eng, TsfgVal val);
 
+void* tsfg_rt_alloc_env(TsfgEngineHandle eng, uint32_t slot_count, void* parent_env);
 void* tsfg_rt_alloc_closure(TsfgEngineHandle eng, uint32_t fn_id, void* env_obj);
 
 void* tsfg_rt_alloc_map(TsfgEngineHandle eng);
@@ -253,6 +254,7 @@ typedef struct TsfgHostApi {
     void*    (*string_slice)(TsfgEngineHandle eng, void* s, int32_t start, int32_t end);
     int32_t  (*string_to_strict_view)(TsfgEngineHandle eng, void* str, TsfgStringView* out_view);
     void*    (*val_to_string_parts)(TsfgEngineHandle eng, uint16_t tag, uint64_t payload);
+    void*    (*alloc_env)(TsfgEngineHandle eng, uint32_t slot_count, void* parent_env);
     void*    (*alloc_closure)(TsfgEngineHandle eng, uint32_t fn_id, void* env_obj);
     void*    (*alloc_map)(TsfgEngineHandle eng);
     TsfgVal  (*map_get)(TsfgEngineHandle eng, void* map_obj, TsfgVal key);

@@ -3122,16 +3122,46 @@ struct ModuleCompiler {
       }
       if (e->kind == "instanceof") {
         uint16_t obj = compileExpr(e->left.get());
-        int32_t targetTid = 0;
-        if (const auto *td = mc.prog.findType(e->target)) targetTid = td->numericTypeId;
-        if (mc.isV3) {
-          emit(OP_INSTANCEOF_OP, dst, obj, 0, targetTid, sp);
-        } else {
-          uint16_t tid = allocReg(), exp = allocReg();
-          emit(OP_GET_TYPE_ID, tid, obj, 0, 0, sp);
-          emit(OP_CONST_I32, exp, 0, 0, targetTid, sp);
-          emit(OP_STRICT_EQ, dst, tid, exp, 0, sp);
+        std::vector<const HirTypeDecl *> desc;
+        mc.collectAllDescendants(e->target, desc);
+        if (desc.empty()) {
+          emit(OP_CONST_BOOL, dst, 0, 0, 0, sp);
+          return dst;
         }
+        if (desc.size() == 1) {
+          int32_t targetTid = desc[0]->numericTypeId;
+          if (mc.isV3) {
+            emit(OP_INSTANCEOF_OP, dst, obj, 0, targetTid, sp);
+          } else {
+            uint16_t tid = allocReg(), exp = allocReg();
+            emit(OP_GET_TYPE_ID, tid, obj, 0, 0, sp);
+            emit(OP_CONST_I32, exp, 0, 0, targetTid, sp);
+            emit(OP_STRICT_EQ, dst, tid, exp, 0, sp);
+          }
+          return dst;
+        }
+        emit(OP_CONST_BOOL, dst, 0, 0, 0, sp);
+        std::vector<size_t> hitJumps;
+        uint16_t matchedReg = allocReg();
+        uint16_t objTidReg = mc.isV3 ? 0 : allocReg();
+        uint16_t expTidReg = mc.isV3 ? 0 : allocReg();
+        if (!mc.isV3) {
+          emit(OP_GET_TYPE_ID, objTidReg, obj, 0, 0, sp);
+        }
+        for (const auto *d : desc) {
+          if (mc.isV3) {
+            emit(OP_INSTANCEOF_OP, matchedReg, obj, 0, d->numericTypeId, sp);
+          } else {
+            emit(OP_CONST_I32, expTidReg, 0, 0, d->numericTypeId, sp);
+            emit(OP_STRICT_EQ, matchedReg, objTidReg, expTidReg, 0, sp);
+          }
+          hitJumps.push_back(emit(OP_COND_BR, 0, matchedReg, 0, 0, sp));
+        }
+        size_t brDone = emit(OP_BR, 0, 0, 0, 0, sp);
+        uint32_t hitPc = curPc();
+        for (size_t j : hitJumps) patchJump(j, hitPc);
+        emit(OP_CONST_BOOL, dst, 0, 0, 1, sp);
+        patchJump(brDone, curPc());
         return dst;
       }
       if (e->kind == "seq") {

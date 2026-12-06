@@ -1035,9 +1035,12 @@ pub const HotReloadRuntime = struct {
         }
         var lease = self.acquireLease(cell_id) catch return .{ .handled = false };
         defer lease.release();
+        if (vm_inst.depth >= vm_inst.limits.call_depth) {
+            return .{ .handled = true, .trapped = true, .trap_code = "r01-t-depth" };
+        }
         var call_limits = vm_inst.limits;
         call_limits.semantic_fuel = vm_inst.fuel;
-        call_limits.call_depth = vm_inst.limits.call_depth -| vm_inst.depth;
+        call_limits.call_depth = vm_inst.limits.call_depth - vm_inst.depth;
         const outcome = self.invokeWithLeaseVal(lease, env_obj, tv_args[0..argc], call_limits, null);
         return switch (outcome.status) {
             .ok => .{ .handled = true, .value = outcome.value.toTypedVal() },
@@ -1607,9 +1610,7 @@ pub const HotReloadRuntime = struct {
                     self.unified_call_depth += 1;
                     defer self.unified_call_depth -= 1;
                     const prev_np = self.active_native_patch;
-                    if (desc.native_patch != null) {
-                        self.active_native_patch = desc.native_patch;
-                    }
+                    self.active_native_patch = desc.native_patch;
                     defer self.active_native_patch = prev_np;
 
                     const rc = hot_fn(
@@ -1840,6 +1841,7 @@ pub const HotReloadRuntime = struct {
                         .tier = .bytecode,
                         .serve_tier = desc.serveTierName(),
                         .trap_code = bridge_ctx.pending_trap_code,
+                        .fuel_remaining = vm_inst.fuel,
                     };
                 }
                 return mapVmOutcome(res, desc);
@@ -1884,6 +1886,7 @@ pub const HotReloadRuntime = struct {
                 .tier = .bytecode,
                 .serve_tier = desc.serveTierName(),
                 .trap_code = bridge_ctx.pending_trap_code,
+                .fuel_remaining = temp_vm.fuel,
             };
         }
         return mapVmOutcome(exec_res, desc);
@@ -3245,11 +3248,59 @@ pub const HotReloadRuntime = struct {
         return false;
     }
 
+    fn isNativePatchHeldByRegularOrRetiredLocked(self: *const HotReloadRuntime, target_np: *const NativePatchHandle) bool {
+        var it = self.cells.iterator();
+        while (it.next()) |kv| {
+            if (kv.key_ptr.* >= 0x1000_0000) continue;
+            const cell = kv.value_ptr.*;
+            if (cell.current.load(.acquire).native_patch == target_np) return true;
+            for (cell.history.items) |hd| {
+                if (hd.native_patch == target_np) return true;
+            }
+        }
+        for (self.retired.items) |rd| {
+            if (rd.native_patch == target_np) return true;
+        }
+        return false;
+    }
+
+    fn hasQuiescentOldClosureCandidateLocked(self: *const HotReloadRuntime) bool {
+        if (self.rt.gc.old.items.len == 0) return false;
+        if (self.rt.gc.root_frame_top != null or self.rt.gc.aot_shadow_top != null) return false;
+        if (self.attached_vm) |vm_inst| {
+            if (vm_inst.depth > 0) return false;
+        }
+        var cit = self.cells.iterator();
+        while (cit.next()) |kv| {
+            const fid = kv.key_ptr.*;
+            if (fid < 0x1000_0000) continue;
+            const desc = kv.value_ptr.*.current.load(.acquire);
+            if (desc.active_frames.load(.acquire) > 0) continue;
+            const np = desc.native_patch orelse continue;
+            if (self.isNativePatchHeldByRegularOrRetiredLocked(np)) continue;
+            for (self.rt.gc.old.items) |o| {
+                if (o.kind == .closure_obj and o.aux_u32 == fid) return true;
+            }
+        }
+        return false;
+    }
+
     /// Epoch reclamation: destroys retired descriptors & unloads old DLLs + AOT GC stackmaps
     /// ONLY for retired descriptors whose `active_frames == 0` (and not pinned by live VM closures).
-    /// Also reclaims dead dynamically registered post-start native closure cells once their owning
-    /// patch has retired and no live `GenGc` `.closure_obj` references them.
+    /// Also reclaims dead dynamically registered post-start native closure cells (including multi-closure
+    /// DLLs and closures promoted to old-gen!) once zero regular/retired descriptors pin their owning
+    /// `NativePatchHandle` and no live `GenGc` `.closure_obj` references them.
     pub fn reclaimRetired(self: *HotReloadRuntime) ReclaimStats {
+        var needs_major_gc = false;
+        {
+            self.publish_lock.lock();
+            needs_major_gc = self.hasQuiescentOldClosureCandidateLocked();
+            self.publish_lock.unlock();
+        }
+        if (needs_major_gc) {
+            self.rt.gc.collectMajorFull() catch {};
+        }
+
         self.publish_lock.lock();
         defer self.publish_lock.unlock();
         var stats = ReclaimStats{};
@@ -3277,8 +3328,9 @@ pub const HotReloadRuntime = struct {
             }
         }
 
-        // Reclaim dead dynamic closure cells whose owning DLL is no longer used by any regular cell
-        // and no live `GenGc` `.closure_obj` references them (preserving live closures zero-UAF!).
+        // Reclaim dead dynamic closure cells whose owning DLL is no longer pinned by any regular
+        // cell or retired descriptor, and no live `GenGc` `.closure_obj` references them!
+        // Handles 1 OR MANY dynamic closures from the same `NativePatchHandle` without leaking.
         var dead_dyn: std.ArrayListUnmanaged(u32) = .empty;
         defer dead_dyn.deinit(self.allocator);
         var cit = self.cells.iterator();
@@ -3289,7 +3341,7 @@ pub const HotReloadRuntime = struct {
             const desc = cell.current.load(.acquire);
             if (desc.active_frames.load(.acquire) > 0) continue;
             const np = desc.native_patch orelse continue;
-            if (np.refcount.load(.acquire) != 1) continue;
+            if (self.isNativePatchHeldByRegularOrRetiredLocked(np)) continue;
             if (self.isDynamicCellHeldByGcClosuresLocked(fid)) continue;
             dead_dyn.append(self.allocator, fid) catch continue;
         }
