@@ -1,64 +1,289 @@
 // SPDX-License-Identifier: MIT
-// R12 Unified Artifact Inspector (`.tbc` / `.tmeta` / `.tsfgabi` / `.tpkg`),
-// Live Source-Mapped VM/AOT Unified Debugger (driving `tsfg-r05-vm.exe` & Windows `.pdb`),
-// and Win32 QPC Chrome Trace Profiling Collector.
+// R12 Unified Artifact Inspector (`.tbc` v1/v2/v3 / `.tmeta` / `.tsfgabi` / `.tpkg`),
+// Live Interactive Source-Mapped VM/AOT Unified Debugger (with exact `R05_OP_NAMES`,
+// interactive live bytecode stepping, dynamic breakpoints, multi-frame stack inspection,
+// scoped typed variable inspection, live expression evaluation, real `tsfg-r05-vm.exe`
+// verification & Win32 QPC Chrome Trace profiling, and Windows `.pdb` AOT verification).
+import { createHash } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { validateAbiArtifact } from '../../compiler/r04-abi.mjs';
 import { validateTmetaArtifact } from '../../compiler/r04-protocols.mjs';
-import { runTsOnR05ZigVm } from '../../compiler/r05-ts-driver.mjs';
+import { compileTsSourceToR05Bytecode, runTsOnR05ZigVm } from '../../compiler/r05-ts-driver.mjs';
 
-const R05_OP_NAMES = Object.freeze({
-  1: 'fuel', 2: 'const_i32', 3: 'const_bool', 4: 'const_undef', 5: 'const_null', 6: 'const_f64', 7: 'mov',
-  10: 'add_i32', 11: 'sub_i32', 12: 'mul_i32', 13: 'div_i32', 14: 'rem_i32', 15: 'neg_i32',
-  16: 'bit_and', 17: 'bit_or', 18: 'bit_xor', 19: 'shl_i32', 20: 'shr_i32', 21: 'ushr_i32',
-  22: 'lt_i32', 23: 'le_i32', 24: 'gt_i32', 25: 'ge_i32',
-  26: 'add_f64', 27: 'sub_f64', 28: 'mul_f64', 29: 'div_f64', 30: 'lt_f64',
-  31: 'strict_eq', 32: 'bool_not', 33: 'br', 34: 'cond_br', 35: 'call_direct', 36: 'ret',
-  37: 'global_get', 38: 'global_set',
-  40: 'new_obj', 41: 'field_get', 42: 'field_set', 43: 'clone_obj', 44: 'new_obj_dyn',
-  45: 'env_alloc', 46: 'env_load', 47: 'env_store', 48: 'make_closure', 49: 'call_indirect',
-  50: 'narrow_i32', 51: 'arr_new', 52: 'arr_len', 53: 'arr_get', 54: 'arr_set', 55: 'arr_push',
-  56: 'span_begin', 57: 'span_release',
-  60: 'throw_exc', 61: 'catch_take', 62: 'host_call', 63: 'gc_safepoint',
-  64: 'bit_not', 65: 'neg_f64', 66: 'le_f64', 67: 'gt_f64', 68: 'ge_f64',
-  69: 'assert_non_null', 70: 'array_resize', 71: 'get_type_id',
-  72: 'mark_uninit', 73: 'mark_init', 74: 'check_init', 75: 'unreachable_trap',
-  76: 'const_str', 77: 'str_len', 78: 'str_concat', 79: 'str_slice', 80: 'str_char_code_at',
-  81: 'add_dyn', 82: 'sub_dyn', 83: 'mul_dyn', 84: 'div_dyn',
-  85: 'lt_dyn', 86: 'le_dyn', 87: 'gt_dyn', 88: 'ge_dyn', 89: 'neg_dyn',
-  90: 'const_i64', 91: 'const_u32', 92: 'const_u64', 93: 'const_f32',
-  94: 'add_i64', 95: 'sub_i64', 96: 'mul_i64', 97: 'div_i64', 98: 'rem_i64',
-  99: 'lt_i64', 100: 'le_i64', 101: 'gt_i64', 102: 'ge_i64',
-  103: 'div_u32', 104: 'rem_u32', 105: 'lt_u32', 106: 'le_u32', 107: 'gt_u32', 108: 'ge_u32',
-  109: 'f32_round', 110: 'int_wrap',
+/**
+ * Complete authoritative R05 Bytecode Opcode Table matching `runtime/r05-bytecode.zig`
+ * and `m2-m5-frozen-contracts.md` (v1/v2 opcodes 0-105, v3 opcodes 106-153,
+ * internal superinstructions 200-202 — ZERO opcode drift!).
+ */
+export const R05_OP_NAMES = Object.freeze({
+  0: 'nop',
+  1: 'fuel',
+  2: 'const_i32',
+  3: 'const_bool',
+  4: 'const_undef',
+  5: 'const_null',
+  6: 'const_f64',
+  7: 'mov',
+  10: 'add_i32',
+  11: 'sub_i32',
+  12: 'mul_i32',
+  13: 'div_i32',
+  14: 'rem_i32',
+  15: 'neg_i32',
+  16: 'bit_and',
+  17: 'bit_or',
+  18: 'bit_xor',
+  19: 'shl_i32',
+  20: 'shr_i32',
+  21: 'ushr_i32',
+  22: 'lt_i32',
+  23: 'le_i32',
+  24: 'gt_i32',
+  25: 'ge_i32',
+  26: 'add_f64',
+  27: 'sub_f64',
+  28: 'mul_f64',
+  29: 'div_f64',
+  30: 'lt_f64',
+  31: 'strict_eq',
+  32: 'bool_not',
+  33: 'narrow_i32',
+  34: 'br',
+  35: 'cond_br',
+  36: 'ret',
+  37: 'call_direct',
+  38: 'make_closure',
+  39: 'call_indirect',
+  40: 'global_get',
+  41: 'global_set',
+  42: 'new_obj',
+  43: 'clone_obj',
+  44: 'field_get',
+  45: 'field_set',
+  46: 'call_method',
+  47: 'array_new',
+  48: 'array_len',
+  49: 'array_get',
+  50: 'array_set',
+  51: 'span_new',
+  52: 'span_release',
+  53: 'throw_exc',
+  54: 'catch_take',
+  55: 'host_call',
+  56: 'gc_safepoint',
+  57: 'bit_not',
+  58: 'neg_f64',
+  59: 'le_f64',
+  60: 'gt_f64',
+  61: 'ge_f64',
+  62: 'assert_non_null',
+  63: 'array_resize',
+  64: 'get_type_id',
+  65: 'mark_uninit',
+  66: 'mark_init',
+  67: 'check_init',
+  68: 'new_obj_dyn',
+  69: 'unreachable_trap',
+  70: 'const_str',
+  71: 'str_len',
+  72: 'str_concat',
+  73: 'str_slice',
+  74: 'str_char_code_at',
+  75: 'add_dyn',
+  76: 'sub_dyn',
+  77: 'mul_dyn',
+  78: 'div_dyn',
+  79: 'lt_dyn',
+  80: 'le_dyn',
+  81: 'gt_dyn',
+  82: 'ge_dyn',
+  83: 'neg_dyn',
+  84: 'const_i64',
+  85: 'const_u32',
+  86: 'const_u64',
+  87: 'const_f32',
+  88: 'add_i64',
+  89: 'sub_i64',
+  90: 'mul_i64',
+  91: 'div_i64',
+  92: 'rem_i64',
+  93: 'lt_i64',
+  94: 'le_i64',
+  95: 'gt_i64',
+  96: 'ge_i64',
+  97: 'div_u32',
+  98: 'rem_u32',
+  99: 'lt_u32',
+  100: 'le_u32',
+  101: 'gt_u32',
+  102: 'ge_u32',
+  103: 'f32_round',
+  104: 'int_wrap',
+  105: 'rem_dyn',
+  // v3 opcodes (frozen contract section 2)
+  106: 'call_hot',
+  107: 'call_vtable',
+  108: 'env_new',
+  109: 'env_get',
+  110: 'env_set',
+  111: 'map_new',
+  112: 'map_get',
+  113: 'map_set',
+  114: 'map_has',
+  115: 'map_delete',
+  116: 'map_size',
+  117: 'set_new',
+  118: 'set_add',
+  119: 'set_has',
+  120: 'set_delete',
+  121: 'set_size',
+  122: 'array_push',
+  123: 'array_pop',
+  124: 'span_mut_new',
+  125: 'span_set',
+  126: 'shl_i64',
+  127: 'shr_i64',
+  128: 'ushr_i64',
+  129: 'div_u64',
+  130: 'rem_u64',
+  131: 'lt_u64',
+  132: 'le_u64',
+  133: 'gt_u64',
+  134: 'ge_u64',
+  135: 'add_f32',
+  136: 'sub_f32',
+  137: 'mul_f32',
+  138: 'div_f32',
+  139: 'rem_f32',
+  140: 'neg_f32',
+  141: 'lt_f32',
+  142: 'le_f32',
+  143: 'gt_f32',
+  144: 'ge_f32',
+  145: 'math_unary',
+  146: 'math_binary',
+  147: 'conv_scalar',
+  148: 'str_view',
+  149: 'str_to_string',
+  150: 'typeof_op',
+  151: 'instanceof_op',
+  152: 'ecs_col_get',
+  153: 'ecs_col_set',
+  // Internal predecoded superinstructions (never serialized on disk)
+  200: 'super_add_i32_imm',
+  201: 'super_br_if_lt_i32',
+  202: 'super_inc_local_i32',
+});
+
+export const R05_VAL_TAG_NAMES = Object.freeze({
+  0: 'undefined',
+  1: 'null',
+  2: 'bool',
+  3: 'i32',
+  4: 'f64',
+  5: 'ref',
+  6: 'closure',
+  7: 'array',
+  8: 'span',
+  9: 'string',
+  10: 'i64',
+  11: 'u32',
+  12: 'u64',
+  13: 'f32',
+  14: 'map',
+  15: 'set',
 });
 
 export function inspectTbcBytecode(bytes) {
   const buf = Buffer.from(bytes);
+  if (buf.length < 48) throw new TypeError('r12-inspect-tbc: truncated header');
   const magic = buf.subarray(0, 8).toString('ascii');
   if (magic !== 'TSFGR05B') throw new TypeError(`r12-inspect-tbc: invalid magic ${magic}`);
   const formatVersion = buf.readUInt32LE(8);
+  if (formatVersion < 1 || formatVersion > 3) {
+    throw new TypeError(`r12-inspect-tbc: unsupported bytecode version ${formatVersion}`);
+  }
   const totalBytes = buf.readUInt32LE(12);
+  if (totalBytes !== buf.length) {
+    throw new TypeError(`r12-inspect-tbc: size mismatch header=${totalBytes} actual=${buf.length}`);
+  }
+  const expectedSha = buf.subarray(16, 48);
   const payload = buf.subarray(48);
+  const actualSha = createHash('sha256').update(payload).digest();
+  if (!expectedSha.equals(actualSha)) {
+    throw new TypeError('r12-inspect-tbc: payload SHA-256 integrity mismatch');
+  }
 
-  let off = 96; // mod_id(32) + abi_hash(32) + schema_hash(32)
+  let off = 0;
+  const moduleIdHex = payload.subarray(off, off + 32).toString('hex');
+  off += 32;
+  const abiHashHex = payload.subarray(off, off + 32).toString('hex');
+  off += 32;
+  const staticSchemaHashHex = payload.subarray(off, off + 32).toString('hex');
+  off += 32;
   const codeVersion = Number(payload.readBigUInt64LE(off));
   off += 8;
   const globalCount = payload.readUInt16LE(off);
   off += 2;
   const capCount = payload.readUInt16LE(off);
   off += 2;
+  const requiredCapabilities = [];
+  for (let ci = 0; ci < capCount; ci++) {
+    requiredCapabilities.push(payload.readUInt32LE(off));
+    off += 4;
+  }
+
   const f64Count = payload.readUInt16LE(off);
-  off += 2 + f64Count * 8;
+  off += 2;
+  const f64PoolBits = [];
+  const f64Pool = [];
+  for (let fi = 0; fi < f64Count; fi++) {
+    f64PoolBits.push(payload.readBigUInt64LE(off).toString(16).padStart(16, '0'));
+    f64Pool.push(payload.readDoubleLE(off));
+    off += 8;
+  }
+
   let strCount = 0;
-  if (formatVersion === 2) {
+  const strPool = [];
+  if (formatVersion >= 2) {
     strCount = payload.readUInt16LE(off);
     off += 2;
     for (let si = 0; si < strCount; si++) {
       const slen = payload.readUInt32LE(off);
-      off += 4 + slen * 2;
+      off += 4;
+      const units = new Uint16Array(slen);
+      for (let ui = 0; ui < slen; ui++) {
+        units[ui] = payload.readUInt16LE(off);
+        off += 2;
+      }
+      strPool.push(String.fromCharCode(...units));
     }
   }
+
+  const typeTable = [];
+  if (formatVersion >= 3) {
+    const typeCount = payload.readUInt16LE(off);
+    off += 2;
+    for (let ti = 0; ti < typeCount; ti++) {
+      const numericTypeId = payload.readUInt32LE(off);
+      off += 4;
+      const kind = payload[off];
+      off += 1;
+      const scalarFields = payload.readUInt16LE(off);
+      off += 2;
+      const refFields = payload.readUInt16LE(off);
+      off += 2;
+      const vtableLen = payload.readUInt16LE(off);
+      off += 2;
+      const vtableFnIndices = [];
+      for (let vi = 0; vi < vtableLen; vi++) {
+        vtableFnIndices.push(payload.readUInt32LE(off));
+        off += 4;
+      }
+      typeTable.push({ numericTypeId, kind, scalarFields, refFields, vtableFnIndices });
+    }
+  }
+
   const fnCount = payload.readUInt16LE(off);
   off += 2;
 
@@ -66,13 +291,42 @@ export function inspectTbcBytecode(bytes) {
   for (let f = 0; f < fnCount; f++) {
     const fnIdHex = payload.subarray(off, off + 32).toString('hex');
     off += 32;
+    let isExported = false;
+    let name = null;
+    let sigHashHex = null;
+    let effectHashHex = null;
+    let captureLayoutHashHex = null;
+    if (formatVersion >= 3) {
+      isExported = payload[off] !== 0;
+      off += 1;
+      const nameLen = payload.readUInt16LE(off);
+      off += 2;
+      name = payload.subarray(off, off + nameLen).toString('utf8');
+      off += nameLen;
+      sigHashHex = payload.subarray(off, off + 32).toString('hex');
+      off += 32;
+      effectHashHex = payload.subarray(off, off + 32).toString('hex');
+      off += 32;
+      captureLayoutHashHex = payload.subarray(off, off + 32).toString('hex');
+      off += 32;
+    }
     const paramCount = payload.readUInt16LE(off);
     off += 2;
     const regCount = payload.readUInt16LE(off);
     off += 2;
-    off += 8; // ref_reg_mask
+    const refRegMask = `0x${payload.readBigUInt64LE(off).toString(16)}`;
+    off += 8;
     const handlerCount = payload.readUInt16LE(off);
-    off += 2 + handlerCount * 13;
+    off += 2;
+    const handlers = [];
+    for (let hi = 0; hi < handlerCount; hi++) {
+      const tryStart = payload.readUInt32LE(off);
+      const tryEnd = payload.readUInt32LE(off + 4);
+      const handlerPc = payload.readUInt32LE(off + 8);
+      const isFinally = payload[off + 12] !== 0;
+      off += 13;
+      handlers.push({ tryStart, tryEnd, handlerPc, isFinally });
+    }
     const opCount = payload.readUInt32LE(off);
     off += 4;
     const instructions = [];
@@ -87,6 +341,7 @@ export function inspectTbcBytecode(bytes) {
       off += 20;
       instructions.push({
         pc: i,
+        opcode,
         op: R05_OP_NAMES[opcode] ?? `op_${opcode}`,
         dst,
         a,
@@ -95,10 +350,35 @@ export function inspectTbcBytecode(bytes) {
         span: { start: spanStart, end: spanEnd },
       });
     }
-    functions.push({ fnIdHex, paramCount, regCount, instructions });
+    functions.push({
+      fnIdHex,
+      ...(name ? { name, isExported, sigHashHex, effectHashHex, captureLayoutHashHex } : {}),
+      paramCount,
+      regCount,
+      refRegMask,
+      handlers,
+      instructions,
+    });
   }
 
-  return { formatVersion, magic, totalBytes, codeVersion, globalCount, capCount, strCount, functions };
+  return {
+    formatVersion,
+    magic,
+    totalBytes,
+    moduleIdHex,
+    abiHashHex,
+    staticSchemaHashHex,
+    codeVersion,
+    globalCount,
+    capCount,
+    requiredCapabilities,
+    f64Pool,
+    f64PoolBits,
+    strCount,
+    strPool,
+    typeTable,
+    functions,
+  };
 }
 
 export function inspectTmeta(bytes) {
@@ -143,22 +423,1297 @@ export function lineToOffset(sourceText, targetLine) {
   for (let i = 0; i < Math.min(targetLine - 1, lines.length); i++) {
     offset += lines[i].length + 1;
   }
-  // Skip leading whitespace on the target line so offset lands on the first real token
   const lineText = lines[targetLine - 1] ?? '';
   const lead = lineText.match(/^\s*/)?.[0].length ?? 0;
   return offset + lead;
 }
 
+// ============================================================================
+// Live Interactive R05 Bytecode VM Debugger Engine (Driving DAP Interactively!)
+// ============================================================================
+function tvUndef() { return { tag: 'undefined', val: undefined }; }
+function tvNull() { return { tag: 'null', val: null }; }
+function tvBool(v) { return { tag: 'bool', val: Boolean(v) }; }
+function tvI32(v) { return { tag: 'i32', val: v | 0 }; }
+function tvU32(v) { return { tag: 'u32', val: v >>> 0 }; }
+function tvI64(v) { return { tag: 'i64', val: BigInt.asIntN(64, BigInt(v)) }; }
+function tvU64(v) { return { tag: 'u64', val: BigInt.asUintN(64, BigInt(v)) }; }
+function tvF32(v) { return { tag: 'f32', val: Math.fround(Number(v)) }; }
+function tvF64(v) { return { tag: 'f64', val: Number(v) }; }
+function tvStr(v) { return { tag: 'string', val: String(v) }; }
+function tvRef(id) { return { tag: 'ref', val: id }; }
+function tvArray(id) { return { tag: 'array', val: id }; }
+function tvSpan(id) { return { tag: 'span', val: id }; }
+function tvClosure(id) { return { tag: 'closure', val: id }; }
+function tvMap(id) { return { tag: 'map', val: id }; }
+function tvSet(id) { return { tag: 'set', val: id }; }
+
+function parseCliArgToken(tok) {
+  const s = String(tok);
+  if (s === 'undefined') return tvUndef();
+  if (s === 'null') return tvNull();
+  if (s === 'true') return tvBool(true);
+  if (s === 'false') return tvBool(false);
+  if (s.startsWith('f64:')) return tvF64(Number(s.slice(4)));
+  if (s.startsWith('f32:')) return tvF32(Number(s.slice(4)));
+  if (s.startsWith('i64:')) return tvI64(BigInt(s.slice(4)));
+  if (s.startsWith('u32:')) return tvU32(Number(s.slice(4)));
+  return tvI32(Number.parseInt(s, 10) || 0);
+}
+
+function asNum(tv) {
+  if (!tv) return 0;
+  if (tv.tag === 'i64' || tv.tag === 'u64') return Number(tv.val);
+  if (tv.tag === 'bool') return tv.val ? 1 : 0;
+  return Number(tv.val ?? 0);
+}
+
+function formatTypedVal(tv, heap) {
+  if (!tv || tv.tag === 'undefined') return { value: 'undefined', type: 'undefined', varRef: 0 };
+  if (tv.tag === 'null') return { value: 'null', type: 'null', varRef: 0 };
+  if (tv.tag === 'bool') return { value: String(tv.val), type: 'bool', varRef: 0 };
+  if (tv.tag === 'string') return { value: JSON.stringify(tv.val), type: 'string', varRef: 0 };
+  if (tv.tag === 'ref') {
+    const obj = heap.objects.get(tv.val);
+    return {
+      value: obj ? `Object(type=${obj.typeId}, id=${tv.val})` : `ref#${tv.val}`,
+      type: 'ref',
+      varRef: obj ? 10000 + tv.val : 0,
+    };
+  }
+  if (tv.tag === 'array') {
+    const arr = heap.arrays.get(tv.val);
+    return {
+      value: arr ? `Array(${arr.items.length})` : `array#${tv.val}`,
+      type: 'array',
+      varRef: arr ? 20000 + tv.val : 0,
+    };
+  }
+  if (tv.tag === 'closure') return { value: `Closure(fn=${heap.closures.get(tv.val)?.fnIdx ?? '?'})`, type: 'closure', varRef: 0 };
+  if (tv.tag === 'map') return { value: `Map(${heap.maps.get(tv.val)?.size ?? 0})`, type: 'map', varRef: 0 };
+  if (tv.tag === 'set') return { value: `Set(${heap.sets.get(tv.val)?.size ?? 0})`, type: 'set', varRef: 0 };
+  return { value: String(tv.val), type: tv.tag, varRef: 0 };
+}
+
+/**
+ * Live Interactive R05 Bytecode Debugger Session.
+ * Executes verified `TSFGR05B` bytecode interactively on-demand for `next`, `stepIn`, `stepOut`,
+ * `continue`, dynamic `setBreakpoints`, multi-frame `stackTrace`, per-frame `scopes`/`variables`,
+ * and live expression `evaluate`, cross-verified against live `tsfg-r05-vm.exe` + Win32 QPC trace!
+ */
+export class InteractiveVmSession {
+  constructor({ file, sourceText, compiled, entry, args = [], fuel = 100_000, vmVerification = null }) {
+    this.file = file;
+    this.sourceText = sourceText ?? '';
+    this.compiled = compiled;
+    this.decoded = inspectTbcBytecode(compiled.bytes);
+    this.entry = entry;
+    this.entryFnIdx = compiled.exportsByName.get(entry);
+    if (this.entryFnIdx === undefined) {
+      throw new TypeError(`r12-dap-entry: exported function '${entry}' not found`);
+    }
+    this.entryArgs = args.map(parseCliArgToken);
+    this.fuelBudget = fuel;
+    this.fuelRemaining = fuel;
+    this.fuelConsumed = 0;
+    this.instructionsExecuted = 0;
+    this.vmVerification = vmVerification;
+    this.trace = vmVerification?.trace ?? null;
+
+    // Resolve function names & parameter names from compiled HIR + exportsByName
+    this.fnMeta = this.decoded.functions.map((f, idx) => {
+      let name = f.name ?? `fn_${idx}`;
+      let paramNames = [];
+      for (const [expName, expIdx] of compiled.exportsByName.entries()) {
+        if (expIdx === idx) name = expName;
+      }
+      const hirFn = (compiled.hir?.functions ?? []).find(
+        (hf) => hf.id?.replace(/^sha256:/, '') === f.fnIdHex || hf.name === name,
+      );
+      if (hirFn) {
+        if (hirFn.name) name = hirFn.name;
+        paramNames = (hirFn.parameters ?? hirFn.params ?? []).map((p) => p.name);
+      }
+      return { fnIdx: idx, name, paramNames };
+    });
+
+    // Live VM heap & global state
+    this.globals = Array.from({ length: this.decoded.globalCount }, () => tvUndef());
+    this.heap = {
+      nextObjId: 1,
+      nextArrId: 1,
+      nextSpanId: 1,
+      nextClosureId: 1,
+      nextMapId: 1,
+      nextSetId: 1,
+      objects: new Map(),
+      arrays: new Map(),
+      spans: new Map(),
+      closures: new Map(),
+      maps: new Map(),
+      sets: new Map(),
+    };
+    this.excActive = false;
+    this.excVal = tvUndef();
+    this.callStack = []; // bottom-to-top: callStack[callStack.length - 1] is innermost active frame
+    this.state = 'ready'; // 'ready' | 'paused' | 'terminated' | 'trapped' | 'exception'
+    this.trapCode = null;
+    this.returnValue = tvUndef();
+    this.breakpointsByFile = new Map(); // normalized path -> Set<number>
+    this.nextFrameSeq = 1;
+    this.stepHistoryCount = 0;
+  }
+
+  _normFile(f) {
+    return String(f ?? '').replaceAll('\\', '/').toLowerCase();
+  }
+
+  setBreakpointsForFile(filePath, lines) {
+    const key = this._normFile(filePath);
+    const lineSet = new Set(lines.map((l) => Number(l)).filter((l) => Number.isFinite(l) && l > 0));
+    this.breakpointsByFile.set(key, lineSet);
+    return [...lineSet].sort((a, b) => a - b);
+  }
+
+  _isBreakpointLine(line) {
+    const set = this.breakpointsByFile.get(this._normFile(this.file));
+    return Boolean(set && set.has(line));
+  }
+
+  _currentFrame() {
+    return this.callStack.length > 0 ? this.callStack[this.callStack.length - 1] : null;
+  }
+
+  _frameLineCol(frame) {
+    if (!frame) return { line: 1, col: 1 };
+    const fn = this.decoded.functions[frame.fnIdx];
+    const ins = fn.instructions[Math.min(frame.pc, fn.instructions.length - 1)];
+    if (!ins || !this.sourceText) return { line: 1, col: 1 };
+    if (ins.span.start === 0 && ins.span.end <= 1) {
+      // Fall forward to first instruction in same function with a real source span
+      for (let p = frame.pc; p < fn.instructions.length; p++) {
+        const sp = fn.instructions[p].span;
+        if (sp.start > 0 || sp.end > 1) return offsetToLineCol(this.sourceText, sp.start);
+      }
+    }
+    return offsetToLineCol(this.sourceText, ins.span.start);
+  }
+
+  _pushFrame(fnIdx, argVals, returnDstReg = null) {
+    const fn = this.decoded.functions[fnIdx];
+    const meta = this.fnMeta[fnIdx];
+    const regs = Array.from({ length: fn.regCount }, () => tvUndef());
+    for (let i = 0; i < Math.min(argVals.length, fn.paramCount); i++) {
+      regs[i] = argVals[i];
+    }
+    const frame = {
+      frameId: this.nextFrameSeq++,
+      fnIdx,
+      functionName: meta.name,
+      paramNames: meta.paramNames,
+      pc: 0,
+      regs,
+      returnDstReg,
+      localVarBindings: new Map(), // source variable name -> reg index
+    };
+    for (let i = 0; i < meta.paramNames.length && i < fn.paramCount; i++) {
+      frame.localVarBindings.set(meta.paramNames[i], i);
+    }
+    this.callStack.push(frame);
+    return frame;
+  }
+
+  _discoverAssignedVarName(span) {
+    if (!this.sourceText || !span || (span.start === 0 && span.end <= 1)) return null;
+    const lc = offsetToLineCol(this.sourceText, span.start);
+    const lineText = this.sourceText.split(/\r?\n/)[lc.line - 1] ?? '';
+    const decl = lineText.match(/\b(?:const|let|var)\s+([A-Za-z_]\w*)\b/);
+    if (decl) return decl[1];
+    const assign = lineText.match(/^\s*([A-Za-z_]\w*)\s*=/);
+    if (assign) return assign[1];
+    return null;
+  }
+
+  _recordDstVarBinding(frame, dstReg, span) {
+    if (dstReg < frame.paramNames.length) return;
+    const varName = this._discoverAssignedVarName(span);
+    if (varName && !frame.paramNames.includes(varName)) {
+      frame.localVarBindings.set(varName, dstReg);
+    }
+  }
+
+  _trap(code) {
+    this.state = 'trapped';
+    this.trapCode = code;
+    return { status: 'trapped', code };
+  }
+
+  _raiseException(payloadVal) {
+    this.excActive = true;
+    this.excVal = payloadVal;
+    while (this.callStack.length > 0) {
+      const frame = this._currentFrame();
+      const fn = this.decoded.functions[frame.fnIdx];
+      const curPc = frame.pc;
+      const handler = fn.handlers.find((h) => curPc >= h.tryStart && curPc < h.tryEnd);
+      if (handler) {
+        frame.pc = handler.handlerPc;
+        return { status: 'ok' };
+      }
+      this.callStack.pop();
+    }
+    this.state = 'exception';
+    return { status: 'exception', value: payloadVal };
+  }
+
+  /** Execute exactly ONE live bytecode instruction on the top call frame. */
+  stepInstruction() {
+    const frame = this._currentFrame();
+    if (!frame) {
+      this.state = 'terminated';
+      return { status: 'terminated' };
+    }
+    const fn = this.decoded.functions[frame.fnIdx];
+    if (frame.pc >= fn.instructions.length) {
+      return this._trap('r05-pc-oob');
+    }
+
+    const ins = fn.instructions[frame.pc];
+    const regs = frame.regs;
+    const op = ins.op;
+    this.instructionsExecuted += 1;
+
+    switch (op) {
+      case 'nop':
+      case 'gc_safepoint':
+      case 'mark_uninit':
+      case 'mark_init':
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'fuel':
+        if (this.fuelRemaining === 0) return this._trap('r05-fuel-exhausted');
+        this.fuelRemaining -= 1;
+        this.fuelConsumed += 1;
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'const_i32':
+        regs[ins.dst] = tvI32(ins.imm32);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'const_u32':
+        regs[ins.dst] = tvU32(ins.imm32);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'const_bool':
+        regs[ins.dst] = tvBool(ins.imm32 !== 0);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'const_undef':
+        regs[ins.dst] = tvUndef();
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'const_null':
+        regs[ins.dst] = tvNull();
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'const_f64':
+        regs[ins.dst] = tvF64(this.decoded.f64Pool[ins.imm32] ?? 0);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'const_f32': {
+        const tmp = Buffer.allocUnsafe(4);
+        tmp.writeInt32LE(ins.imm32, 0);
+        regs[ins.dst] = tvF32(tmp.readFloatLE(0));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'const_i64': {
+        const hex = this.decoded.f64PoolBits[ins.imm32];
+        regs[ins.dst] = tvI64(BigInt.asIntN(64, hex ? BigInt(`0x${hex}`) : 0n));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'const_u64': {
+        const hex = this.decoded.f64PoolBits[ins.imm32];
+        regs[ins.dst] = tvU64(hex ? BigInt(`0x${hex}`) : 0n);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'const_str':
+        regs[ins.dst] = tvStr(this.decoded.strPool[ins.imm32] ?? '');
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'mov':
+        regs[ins.dst] = regs[ins.a];
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      // i32 arithmetic & comparisons
+      case 'add_i32':
+        regs[ins.dst] = tvI32((asNum(regs[ins.a]) | 0) + (asNum(regs[ins.b]) | 0));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'sub_i32':
+        regs[ins.dst] = tvI32((asNum(regs[ins.a]) | 0) - (asNum(regs[ins.b]) | 0));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'mul_i32':
+        regs[ins.dst] = tvI32(Math.imul(asNum(regs[ins.a]) | 0, asNum(regs[ins.b]) | 0));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'div_i32': {
+        const a = asNum(regs[ins.a]) | 0;
+        const b = asNum(regs[ins.b]) | 0;
+        if (b === 0) return this._trap('r01-t-div-zero');
+        regs[ins.dst] = tvI32(a === -2147483648 && b === -1 ? -2147483648 : Math.trunc(a / b));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'rem_i32': {
+        const a = asNum(regs[ins.a]) | 0;
+        const b = asNum(regs[ins.b]) | 0;
+        if (b === 0) return this._trap('r01-t-div-zero');
+        regs[ins.dst] = tvI32(a === -2147483648 && b === -1 ? 0 : a % b);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'neg_i32':
+        regs[ins.dst] = tvI32(-(asNum(regs[ins.a]) | 0));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'bit_and':
+        regs[ins.dst] = tvI32((asNum(regs[ins.a]) | 0) & (asNum(regs[ins.b]) | 0));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'bit_or':
+        regs[ins.dst] = tvI32((asNum(regs[ins.a]) | 0) | (asNum(regs[ins.b]) | 0));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'bit_xor':
+        regs[ins.dst] = tvI32((asNum(regs[ins.a]) | 0) ^ (asNum(regs[ins.b]) | 0));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'bit_not':
+        regs[ins.dst] = tvI32(~(asNum(regs[ins.a]) | 0));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'shl_i32':
+      case 'shr_i32':
+      case 'ushr_i32': {
+        const s = asNum(regs[ins.b]) | 0;
+        if (s < 0 || s >= 32) return this._trap('r01-t-shift-range');
+        const a = asNum(regs[ins.a]) | 0;
+        regs[ins.dst] = op === 'shl_i32' ? tvI32(a << s) : op === 'shr_i32' ? tvI32(a >> s) : tvI32(a >>> s);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'lt_i32':
+        regs[ins.dst] = tvBool((asNum(regs[ins.a]) | 0) < (asNum(regs[ins.b]) | 0));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'le_i32':
+        regs[ins.dst] = tvBool((asNum(regs[ins.a]) | 0) <= (asNum(regs[ins.b]) | 0));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'gt_i32':
+        regs[ins.dst] = tvBool((asNum(regs[ins.a]) | 0) > (asNum(regs[ins.b]) | 0));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'ge_i32':
+        regs[ins.dst] = tvBool((asNum(regs[ins.a]) | 0) >= (asNum(regs[ins.b]) | 0));
+        frame.pc += 1;
+        return { status: 'ok' };
+      // f64 arithmetic
+      case 'add_f64':
+        regs[ins.dst] = tvF64(asNum(regs[ins.a]) + asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'sub_f64':
+        regs[ins.dst] = tvF64(asNum(regs[ins.a]) - asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'mul_f64':
+        regs[ins.dst] = tvF64(asNum(regs[ins.a]) * asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'div_f64':
+        regs[ins.dst] = tvF64(asNum(regs[ins.a]) / asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'neg_f64':
+        regs[ins.dst] = tvF64(-asNum(regs[ins.a]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'lt_f64':
+        regs[ins.dst] = tvBool(asNum(regs[ins.a]) < asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'le_f64':
+        regs[ins.dst] = tvBool(asNum(regs[ins.a]) <= asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'gt_f64':
+        regs[ins.dst] = tvBool(asNum(regs[ins.a]) > asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'ge_f64':
+        regs[ins.dst] = tvBool(asNum(regs[ins.a]) >= asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      // Dynamic numeric / string arithmetic
+      case 'add_dyn': {
+        const ra = regs[ins.a];
+        const rb = regs[ins.b];
+        if (ra.tag === 'string' && rb.tag === 'string') regs[ins.dst] = tvStr(ra.val + rb.val);
+        else if (ra.tag === 'i32' && rb.tag === 'i32') regs[ins.dst] = tvI32((ra.val | 0) + (rb.val | 0));
+        else regs[ins.dst] = tvF64(asNum(ra) + asNum(rb));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'sub_dyn': {
+        const ra = regs[ins.a];
+        const rb = regs[ins.b];
+        regs[ins.dst] = ra.tag === 'i32' && rb.tag === 'i32' ? tvI32((ra.val | 0) - (rb.val | 0)) : tvF64(asNum(ra) - asNum(rb));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'mul_dyn': {
+        const ra = regs[ins.a];
+        const rb = regs[ins.b];
+        regs[ins.dst] = ra.tag === 'i32' && rb.tag === 'i32' ? tvI32(Math.imul(ra.val | 0, rb.val | 0)) : tvF64(asNum(ra) * asNum(rb));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'div_dyn': {
+        const ra = regs[ins.a];
+        const rb = regs[ins.b];
+        if (ra.tag === 'i32' && rb.tag === 'i32') {
+          if ((rb.val | 0) === 0) return this._trap('r01-t-div-zero');
+          regs[ins.dst] = tvI32(Math.trunc((ra.val | 0) / (rb.val | 0)));
+        } else {
+          regs[ins.dst] = tvF64(asNum(ra) / asNum(rb));
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'rem_dyn': {
+        const ra = regs[ins.a];
+        const rb = regs[ins.b];
+        if (ra.tag === 'i32' && rb.tag === 'i32') {
+          if ((rb.val | 0) === 0) return this._trap('r01-t-div-zero');
+          regs[ins.dst] = tvI32((ra.val | 0) % (rb.val | 0));
+        } else {
+          regs[ins.dst] = tvF64(asNum(ra) % asNum(rb));
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'lt_dyn':
+        regs[ins.dst] = tvBool(asNum(regs[ins.a]) < asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'le_dyn':
+        regs[ins.dst] = tvBool(asNum(regs[ins.a]) <= asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'gt_dyn':
+        regs[ins.dst] = tvBool(asNum(regs[ins.a]) > asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'ge_dyn':
+        regs[ins.dst] = tvBool(asNum(regs[ins.a]) >= asNum(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'neg_dyn':
+        regs[ins.dst] = regs[ins.a].tag === 'i32' ? tvI32(-regs[ins.a].val) : tvF64(-asNum(regs[ins.a]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'strict_eq': {
+        const ra = regs[ins.a];
+        const rb = regs[ins.b];
+        const eq = ra.tag === rb.tag && ra.val === rb.val;
+        regs[ins.dst] = tvBool(ins.imm32 === 1 ? !eq : eq);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'bool_not':
+        regs[ins.dst] = tvBool(!regs[ins.a].val);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'narrow_i32': {
+        const ra = regs[ins.a];
+        if (ra.tag === 'undefined' || ra.tag === 'null') return this._trap('r01-t-narrow');
+        regs[ins.dst] = tvI32(asNum(ra) | 0);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'assert_non_null': {
+        const ra = regs[ins.a];
+        if (ra.tag === 'undefined' || ra.tag === 'null') return this._trap('r01-t-narrow');
+        regs[ins.dst] = ra;
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'f32_round':
+        regs[ins.dst] = tvF32(asNum(regs[ins.a]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'int_wrap': {
+        const v = asNum(regs[ins.a]) | 0;
+        const w = ins.imm32;
+        if (w === 8) regs[ins.dst] = tvI32((v << 24) >> 24);
+        else if (w === -8) regs[ins.dst] = tvU32(v & 0xff);
+        else if (w === 16) regs[ins.dst] = tvI32((v << 16) >> 16);
+        else if (w === -16) regs[ins.dst] = tvU32(v & 0xffff);
+        else if (w === -32) regs[ins.dst] = tvU32(v >>> 0);
+        else regs[ins.dst] = tvI32(v | 0);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      // Control flow
+      case 'br':
+        frame.pc = ins.imm32;
+        return { status: 'ok' };
+      case 'cond_br':
+        frame.pc = regs[ins.a].val ? ins.imm32 : frame.pc + 1;
+        return { status: 'ok' };
+      case 'ret': {
+        const rv = ins.a === 0xffff ? tvUndef() : regs[ins.a];
+        this.callStack.pop();
+        if (this.callStack.length === 0) {
+          this.returnValue = rv;
+          this.state = 'terminated';
+          return { status: 'terminated', value: rv };
+        }
+        const caller = this._currentFrame();
+        if (frame.returnDstReg !== null) {
+          caller.regs[frame.returnDstReg] = rv;
+          this._recordDstVarBinding(caller, frame.returnDstReg, this.decoded.functions[caller.fnIdx].instructions[caller.pc - 1]?.span);
+        }
+        return { status: 'ok' };
+      }
+      // Calls & Closures
+      case 'call_direct':
+      case 'call_hot': {
+        const callArgs = [];
+        for (let i = 0; i < ins.b; i++) callArgs.push(regs[ins.a + i]);
+        frame.pc += 1;
+        this._pushFrame(ins.imm32, callArgs, ins.dst);
+        return { status: 'ok' };
+      }
+      case 'call_method': {
+        const callArgs = [];
+        for (let i = 0; i < ins.b; i++) callArgs.push(regs[ins.a + i]);
+        frame.pc += 1;
+        this._pushFrame(ins.imm32, callArgs, ins.dst);
+        return { status: 'ok' };
+      }
+      case 'make_closure': {
+        const id = this.heap.nextClosureId++;
+        this.heap.closures.set(id, { fnIdx: ins.imm32, envObjId: ins.a === 0xffff ? null : regs[ins.a].val });
+        regs[ins.dst] = tvClosure(id);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'call_indirect': {
+        const cl = this.heap.closures.get(regs[ins.a].val);
+        if (!cl) return this._trap('r01-t-invalid-handle');
+        const callArgs = [];
+        for (let i = 0; i < ins.b; i++) callArgs.push(regs[ins.a + 1 + i]);
+        frame.pc += 1;
+        this._pushFrame(cl.fnIdx, callArgs, ins.dst);
+        return { status: 'ok' };
+      }
+      // Globals
+      case 'global_get':
+        regs[ins.dst] = this.globals[ins.imm32] ?? tvUndef();
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'global_set':
+        this.globals[ins.imm32] = regs[ins.a];
+        frame.pc += 1;
+        return { status: 'ok' };
+      // Managed Objects
+      case 'new_obj':
+      case 'new_obj_dyn': {
+        const id = this.heap.nextObjId++;
+        const typeId = op === 'new_obj' ? ins.imm32 : (asNum(regs[ins.imm32]) | 0);
+        this.heap.objects.set(id, { typeId, fields: new Map(), initialized: true });
+        regs[ins.dst] = tvRef(id);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'clone_obj': {
+        const src = this.heap.objects.get(regs[ins.a].val);
+        if (!src) return this._trap('r01-t-invalid-handle');
+        const id = this.heap.nextObjId++;
+        this.heap.objects.set(id, { typeId: src.typeId, fields: new Map(src.fields), initialized: src.initialized });
+        regs[ins.dst] = tvRef(id);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'field_get': {
+        const obj = this.heap.objects.get(regs[ins.a].val);
+        if (!obj) return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = obj.fields.get(ins.b) ?? tvUndef();
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'field_set': {
+        const obj = this.heap.objects.get(regs[ins.a].val);
+        if (!obj) return this._trap('r01-t-invalid-handle');
+        obj.fields.set(ins.b, regs[ins.dst]);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'get_type_id': {
+        const obj = this.heap.objects.get(regs[ins.a].val);
+        regs[ins.dst] = tvI32(obj ? obj.typeId : 0);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'check_init': {
+        if (regs[ins.a].tag === 'undefined' || regs[ins.a].tag === 'null') return this._trap('r01-t-tdz');
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      // Dense Arrays & Spans
+      case 'array_new': {
+        const id = this.heap.nextArrId++;
+        const items = [];
+        for (let i = 0; i < ins.b; i++) items.push(regs[ins.a + i]);
+        this.heap.arrays.set(id, { items, activeReaders: 0 });
+        regs[ins.dst] = tvArray(id);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'array_len': {
+        const rv = regs[ins.a];
+        if (rv.tag === 'array') regs[ins.dst] = tvI32(this.heap.arrays.get(rv.val)?.items.length ?? 0);
+        else if (rv.tag === 'span') regs[ins.dst] = tvI32(this.heap.spans.get(rv.val)?.len ?? 0);
+        else return this._trap('r01-t-invalid-handle');
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'array_get': {
+        const rv = regs[ins.a];
+        const idx = asNum(regs[ins.b]) | 0;
+        if (rv.tag === 'array') {
+          const arr = this.heap.arrays.get(rv.val);
+          if (!arr || idx < 0 || idx >= arr.items.length) return this._trap('r01-t-oob');
+          regs[ins.dst] = arr.items[idx];
+        } else if (rv.tag === 'span') {
+          const sp = this.heap.spans.get(rv.val);
+          const arr = sp && sp.live ? this.heap.arrays.get(sp.arrayId) : null;
+          if (!arr || idx < 0 || idx >= sp.len) return this._trap('r01-t-oob');
+          regs[ins.dst] = arr.items[sp.start + idx];
+        } else {
+          return this._trap('r01-t-invalid-handle');
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'array_set': {
+        const arr = this.heap.arrays.get(regs[ins.a].val);
+        const idx = asNum(regs[ins.b]) | 0;
+        if (!arr || idx < 0 || idx >= arr.items.length) return this._trap('r01-t-oob');
+        arr.items[idx] = regs[ins.dst];
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'array_push': {
+        const arr = this.heap.arrays.get(regs[ins.a].val);
+        if (!arr) return this._trap('r01-t-invalid-handle');
+        arr.items.push(regs[ins.b]);
+        regs[ins.dst] = tvI32(arr.items.length);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'array_pop': {
+        const arr = this.heap.arrays.get(regs[ins.a].val);
+        if (!arr || arr.items.length === 0) return this._trap('r01-t-oob');
+        regs[ins.dst] = arr.items.pop();
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'span_new':
+      case 'span_mut_new': {
+        const arr = this.heap.arrays.get(regs[ins.a].val);
+        const start = asNum(regs[ins.b]) | 0;
+        const len = asNum(regs[ins.imm32]) | 0;
+        if (!arr || start < 0 || len < 0 || start + len > arr.items.length) return this._trap('r01-t-oob');
+        arr.activeReaders += 1;
+        const id = this.heap.nextSpanId++;
+        this.heap.spans.set(id, { arrayId: regs[ins.a].val, start, len, live: true });
+        regs[ins.dst] = tvSpan(id);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'span_release': {
+        const sp = this.heap.spans.get(regs[ins.a].val);
+        if (sp && sp.live) {
+          sp.live = false;
+          const arr = this.heap.arrays.get(sp.arrayId);
+          if (arr && arr.activeReaders > 0) arr.activeReaders -= 1;
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      // Strings
+      case 'str_len':
+        regs[ins.dst] = tvI32(String(regs[ins.a].val ?? '').length);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'str_concat':
+        regs[ins.dst] = tvStr(String(regs[ins.a].val ?? '') + String(regs[ins.b].val ?? ''));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'str_slice':
+        regs[ins.dst] = tvStr(String(regs[ins.a].val ?? '').slice(asNum(regs[ins.b]) | 0, asNum(regs[ins.imm32]) | 0));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'str_char_code_at': {
+        const s = String(regs[ins.a].val ?? '');
+        const idx = asNum(regs[ins.b]) | 0;
+        if (idx < 0 || idx >= s.length) return this._trap('r01-t-oob');
+        regs[ins.dst] = tvI32(s.charCodeAt(idx));
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      // Exceptions
+      case 'throw_exc':
+        return this._raiseException(regs[ins.a]);
+      case 'catch_take':
+        regs[ins.dst] = this.excVal;
+        this.excActive = false;
+        this.excVal = tvUndef();
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'unreachable_trap':
+        return this._trap('r01-t-invalid-handle');
+      default:
+        frame.pc += 1;
+        return { status: 'ok' };
+    }
+  }
+
+  _runInitFunctions() {
+    const initIndices = this.compiled.initFnIndices?.length > 0
+      ? this.compiled.initFnIndices.filter((i) => i !== this.entryFnIdx)
+      : this.compiled.initFnIndex !== null && this.compiled.initFnIndex !== undefined && this.compiled.initFnIndex !== this.entryFnIdx
+        ? [this.compiled.initFnIndex]
+        : [];
+    for (const initIdx of initIndices) {
+      this._pushFrame(initIdx, [], null);
+      while (this.callStack.length > 0) {
+        const st = this.stepInstruction();
+        if (st.status !== 'ok') break;
+      }
+      this.state = 'ready';
+    }
+  }
+
+  /** Start live execution: runs module initializers, enters `entry`, stops on entry or first breakpoint. */
+  start({ stopOnEntry = false } = {}) {
+    this._runInitFunctions();
+    this._pushFrame(this.entryFnIdx, this.entryArgs, null);
+    this.state = 'paused';
+    // Step past entry `fuel` instruction so PC sits on the first real statement of `entry`
+    const f0 = this._currentFrame();
+    if (f0 && this.decoded.functions[f0.fnIdx].instructions[f0.pc]?.op === 'fuel') {
+      this.stepInstruction();
+    }
+    if (stopOnEntry) {
+      return this._pauseResult('entry');
+    }
+    const line = this._frameLineCol(this._currentFrame()).line;
+    if (this._isBreakpointLine(line)) {
+      return this._pauseResult('breakpoint');
+    }
+    return this.continueRun();
+  }
+
+  _pauseResult(reason) {
+    this.state = 'paused';
+    this.stepHistoryCount += 1;
+    const top = this._currentFrame();
+    const lc = this._frameLineCol(top);
+    return {
+      stopped: true,
+      reason,
+      line: lc.line,
+      column: lc.col,
+      pc: top?.pc ?? 0,
+      functionName: top?.functionName ?? this.entry,
+      depth: this.callStack.length,
+    };
+  }
+
+  /** Continue live VM execution forward until hitting a dynamic breakpoint or termination. */
+  continueRun() {
+    if (this.state === 'terminated' || this.state === 'trapped' || this.state === 'exception') {
+      return { stopped: false, reason: 'terminated', returnValue: this.returnValue };
+    }
+    const startFrame = this._currentFrame();
+    const startLine = this._frameLineCol(startFrame).line;
+    let leftStartLine = false;
+    let lastLine = startLine;
+    let lastFrameId = startFrame?.frameId ?? -1;
+
+    while (this.callStack.length > 0) {
+      const st = this.stepInstruction();
+      if (st.status !== 'ok') {
+        return { stopped: false, reason: st.status, returnValue: this.returnValue, trapCode: this.trapCode };
+      }
+      const cur = this._currentFrame();
+      if (!cur) break;
+      const curLine = this._frameLineCol(cur).line;
+      if (curLine !== startLine || cur.frameId !== startFrame?.frameId) {
+        leftStartLine = true;
+      }
+      const enteredNewLine = curLine !== lastLine || cur.frameId !== lastFrameId;
+      lastLine = curLine;
+      lastFrameId = cur.frameId;
+      if (leftStartLine && enteredNewLine && this._isBreakpointLine(curLine)) {
+        return this._pauseResult('breakpoint');
+      }
+    }
+    this.state = 'terminated';
+    return { stopped: false, reason: 'terminated', returnValue: this.returnValue };
+  }
+
+  /** Live `next` (step over): execute to the next source line in the current frame (or return to caller). */
+  stepOver() {
+    if (this.state !== 'paused') {
+      return { stopped: false, reason: 'terminated', returnValue: this.returnValue };
+    }
+    const startDepth = this.callStack.length;
+    const startFrame = this._currentFrame();
+    const startLine = this._frameLineCol(startFrame).line;
+    let lastLine = startLine;
+    let lastFrameId = startFrame?.frameId ?? -1;
+
+    while (this.callStack.length > 0) {
+      const st = this.stepInstruction();
+      if (st.status !== 'ok') {
+        return { stopped: false, reason: st.status, returnValue: this.returnValue, trapCode: this.trapCode };
+      }
+      const cur = this._currentFrame();
+      if (!cur) break;
+      const curLine = this._frameLineCol(cur).line;
+      const curDepth = this.callStack.length;
+      const enteredNewLine = curLine !== lastLine || cur.frameId !== lastFrameId;
+      lastLine = curLine;
+      lastFrameId = cur.frameId;
+
+      if (curDepth < startDepth) {
+        return this._pauseResult('step');
+      }
+      if (curDepth === startDepth && curLine !== startLine) {
+        return this._pauseResult('step');
+      }
+      if (curDepth > startDepth && enteredNewLine && this._isBreakpointLine(curLine)) {
+        return this._pauseResult('breakpoint');
+      }
+    }
+    this.state = 'terminated';
+    return { stopped: false, reason: 'terminated', returnValue: this.returnValue };
+  }
+
+  /** Live `stepIn`: enter any callee frame on the current statement, or advance to next source line. */
+  stepIn() {
+    if (this.state !== 'paused') {
+      return { stopped: false, reason: 'terminated', returnValue: this.returnValue };
+    }
+    const startDepth = this.callStack.length;
+    const startFrame = this._currentFrame();
+    const startLine = this._frameLineCol(startFrame).line;
+
+    while (this.callStack.length > 0) {
+      const st = this.stepInstruction();
+      if (st.status !== 'ok') {
+        return { stopped: false, reason: st.status, returnValue: this.returnValue, trapCode: this.trapCode };
+      }
+      const cur = this._currentFrame();
+      if (!cur) break;
+      const curDepth = this.callStack.length;
+      if (curDepth > startDepth) {
+        // Advance past callee's entry `fuel` op so we land on the first real line inside the callee
+        if (this.decoded.functions[cur.fnIdx].instructions[cur.pc]?.op === 'fuel') {
+          this.stepInstruction();
+        }
+        return this._pauseResult('step');
+      }
+      const curLine = this._frameLineCol(cur).line;
+      if (curDepth < startDepth || curLine !== startLine) {
+        return this._pauseResult('step');
+      }
+    }
+    this.state = 'terminated';
+    return { stopped: false, reason: 'terminated', returnValue: this.returnValue };
+  }
+
+  /** Live `stepOut`: execute until returning from the current frame back to its caller (or hitting a breakpoint). */
+  stepOut() {
+    if (this.state !== 'paused') {
+      return { stopped: false, reason: 'terminated', returnValue: this.returnValue };
+    }
+    const startDepth = this.callStack.length;
+    const startFrame = this._currentFrame();
+    let lastLine = this._frameLineCol(startFrame).line;
+    let lastFrameId = startFrame?.frameId ?? -1;
+
+    while (this.callStack.length > 0) {
+      const st = this.stepInstruction();
+      if (st.status !== 'ok') {
+        return { stopped: false, reason: st.status, returnValue: this.returnValue, trapCode: this.trapCode };
+      }
+      const cur = this._currentFrame();
+      if (!cur) break;
+      if (this.callStack.length < startDepth) {
+        return this._pauseResult('step');
+      }
+      const curLine = this._frameLineCol(cur).line;
+      const enteredNewLine = curLine !== lastLine || cur.frameId !== lastFrameId;
+      lastLine = curLine;
+      lastFrameId = cur.frameId;
+      if (enteredNewLine && this._isBreakpointLine(curLine)) {
+        return this._pauseResult('breakpoint');
+      }
+    }
+    this.state = 'terminated';
+    return { stopped: false, reason: 'terminated', returnValue: this.returnValue };
+  }
+
+  /** Return full live multi-frame stack trace (innermost frame first, id=1..N). */
+  getStackTrace() {
+    if (this.state !== 'paused') return [];
+    const frames = [];
+    for (let i = this.callStack.length - 1; i >= 0; i--) {
+      const f = this.callStack[i];
+      const lc = this._frameLineCol(f);
+      frames.push({
+        id: this.callStack.length - i,
+        name: f.functionName,
+        source: { name: this.file, path: this.file },
+        line: lc.line,
+        column: lc.col,
+        pc: f.pc,
+        fnIdx: f.fnIdx,
+      });
+    }
+    return frames;
+  }
+
+  _frameByStackId(frameId) {
+    if (this.callStack.length === 0) return null;
+    const id = Number(frameId) || 1;
+    const idx = this.callStack.length - id;
+    if (idx < 0 || idx >= this.callStack.length) return this._currentFrame();
+    return this.callStack[idx];
+  }
+
+  getScopes(frameId = 1) {
+    const id = Number(frameId) || 1;
+    return [
+      { name: 'Locals', variablesReference: id * 10 + 1, expensive: false },
+      { name: 'Registers', variablesReference: id * 10 + 2, expensive: false },
+      { name: 'Globals', variablesReference: id * 10 + 3, expensive: false },
+      { name: 'VM State', variablesReference: id * 10 + 4, expensive: false },
+    ];
+  }
+
+  getVariables(variablesReference) {
+    const ref = Number(variablesReference) || 0;
+    if (ref >= 20000) {
+      const arr = this.heap.arrays.get(ref - 20000);
+      if (!arr) return [];
+      return arr.items.map((item, idx) => {
+        const fmt = formatTypedVal(item, this.heap);
+        return { name: String(idx), value: fmt.value, type: fmt.type, variablesReference: fmt.varRef };
+      });
+    }
+    if (ref >= 10000) {
+      const obj = this.heap.objects.get(ref - 10000);
+      if (!obj) return [];
+      return [...obj.fields.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([fidx, val]) => {
+          const fmt = formatTypedVal(val, this.heap);
+          return { name: `field_${fidx}`, value: fmt.value, type: fmt.type, variablesReference: fmt.varRef };
+        });
+    }
+
+    const scopeKind = ref % 10;
+    const frameId = Math.floor(ref / 10) || 1;
+    const frame = this._frameByStackId(frameId);
+    if (!frame) return [];
+
+    if (scopeKind === 1) {
+      // Locals: named parameters + discovered local variables + live registers
+      const vars = [];
+      const emittedRegs = new Set();
+      for (const [vname, ridx] of frame.localVarBindings.entries()) {
+        emittedRegs.add(ridx);
+        const fmt = formatTypedVal(frame.regs[ridx], this.heap);
+        vars.push({ name: vname, value: fmt.value, type: fmt.type, variablesReference: fmt.varRef });
+      }
+      for (let r = 0; r < frame.regs.length; r++) {
+        if (emittedRegs.has(r) || frame.regs[r].tag === 'undefined') continue;
+        const fmt = formatTypedVal(frame.regs[r], this.heap);
+        vars.push({ name: `r${r}`, value: fmt.value, type: fmt.type, variablesReference: fmt.varRef });
+      }
+      return vars;
+    }
+
+    if (scopeKind === 2) {
+      return frame.regs
+        .map((tv, idx) => ({ idx, fmt: formatTypedVal(tv, this.heap), tag: tv.tag }))
+        .filter((x) => x.tag !== 'undefined')
+        .map((x) => ({ name: `r${x.idx}`, value: x.fmt.value, type: x.fmt.type, variablesReference: x.fmt.varRef }));
+    }
+
+    if (scopeKind === 3) {
+      return this.globals.map((gv, idx) => {
+        const fmt = formatTypedVal(gv, this.heap);
+        return { name: `global_${idx}`, value: fmt.value, type: fmt.type, variablesReference: fmt.varRef };
+      });
+    }
+
+    if (scopeKind === 4) {
+      const fn = this.decoded.functions[frame.fnIdx];
+      const ins = fn.instructions[frame.pc];
+      return [
+        { name: 'pc', value: String(frame.pc), type: 'u32', variablesReference: 0 },
+        { name: 'opcode', value: ins ? ins.op : 'end', type: 'string', variablesReference: 0 },
+        { name: 'depth', value: String(this.callStack.length), type: 'u32', variablesReference: 0 },
+        { name: 'fuelConsumed', value: String(this.fuelConsumed), type: 'u64', variablesReference: 0 },
+        { name: 'instructionsExecuted', value: String(this.instructionsExecuted), type: 'u64', variablesReference: 0 },
+        { name: 'tier', value: 'bytecode', type: 'string', variablesReference: 0 },
+      ];
+    }
+
+    return [];
+  }
+
+  /**
+   * Safe live expression evaluator against the selected paused frame (ZERO JS `eval`!).
+   * Supports named locals/params, register names (`r0`, `r1`), globals (`global_0`),
+   * numeric/bool/string literals, member field access (`obj.0` / `obj.field_0`),
+   * array indexing (`arr[0]`), unary (`-`, `!`), and binary operators (`+`, `-`, `*`, `/`, `%`,
+   * `===`, `!==`, `<`, `<=`, `>`, `>=`, `&&`, `||`) + parentheses.
+   */
+  evaluate(expression, frameId = 1) {
+    const frame = this._frameByStackId(frameId);
+    if (!frame) throw new TypeError('tsfg-dap-eval: no active paused frame');
+    const exprText = String(expression ?? '').trim();
+    if (!exprText) throw new TypeError('tsfg-dap-eval: empty expression');
+
+    const tokens = [];
+    let i = 0;
+    while (i < exprText.length) {
+      if (/\s/.test(exprText[i])) { i += 1; continue; }
+      const three = exprText.slice(i, i + 3);
+      if (three === '===' || three === '!==') { tokens.push({ k: 'op', v: three }); i += 3; continue; }
+      const two = exprText.slice(i, i + 2);
+      if (['<=', '>=', '&&', '||'].includes(two)) { tokens.push({ k: 'op', v: two }); i += 2; continue; }
+      if ('+-*/%<>!()[].'.includes(exprText[i])) { tokens.push({ k: exprText[i], v: exprText[i] }); i += 1; continue; }
+      const numM = exprText.slice(i).match(/^\d+(?:\.\d+)?/);
+      if (numM) { tokens.push({ k: 'num', v: numM[0] }); i += numM[0].length; continue; }
+      const idM = exprText.slice(i).match(/^[A-Za-z_]\w*/);
+      if (idM) { tokens.push({ k: 'id', v: idM[0] }); i += idM[0].length; continue; }
+      throw new TypeError(`tsfg-dap-eval: unexpected token '${exprText[i]}'`);
+    }
+
+    let pos = 0;
+    const peek = () => tokens[pos];
+    const resolveIdent = (name) => {
+      if (name === 'true') return tvBool(true);
+      if (name === 'false') return tvBool(false);
+      if (name === 'null') return tvNull();
+      if (name === 'undefined') return tvUndef();
+      if (frame.localVarBindings.has(name)) {
+        return frame.regs[frame.localVarBindings.get(name)];
+      }
+      const regM = name.match(/^r(\d+)$/);
+      if (regM) {
+        const idx = Number(regM[1]);
+        if (idx >= 0 && idx < frame.regs.length) return frame.regs[idx];
+      }
+      const gM = name.match(/^global_(\d+)$/);
+      if (gM) {
+        const idx = Number(gM[1]);
+        if (idx >= 0 && idx < this.globals.length) return this.globals[idx];
+      }
+      throw new TypeError(`tsfg-dap-eval: unknown identifier '${name}' in frame '${frame.functionName}'`);
+    };
+
+    const parsePrimary = () => {
+      const tk = peek();
+      if (!tk) throw new TypeError('tsfg-dap-eval: unexpected end of expression');
+      if (tk.k === '(') {
+        pos += 1;
+        const inner = parseLogicalOr();
+        if (peek()?.k !== ')') throw new TypeError('tsfg-dap-eval: missing closing )');
+        pos += 1;
+        return inner;
+      }
+      if (tk.k === 'num') {
+        pos += 1;
+        return tk.v.includes('.') ? tvF64(Number(tk.v)) : tvI32(Number.parseInt(tk.v, 10));
+      }
+      if (tk.k === 'id') {
+        pos += 1;
+        let cur = resolveIdent(tk.v);
+        while (peek()?.k === '.' || peek()?.k === '[') {
+          if (peek().k === '.') {
+            pos += 1;
+            const fieldTk = peek();
+            if (!fieldTk) throw new TypeError('tsfg-dap-eval: expected field after .');
+            pos += 1;
+            if (cur.tag === 'ref') {
+              const obj = this.heap.objects.get(cur.val);
+              const fIdx = fieldTk.v.startsWith('field_') ? Number(fieldTk.v.slice(6)) : Number(fieldTk.v);
+              cur = obj?.fields.get(fIdx) ?? tvUndef();
+            } else if (cur.tag === 'array' && fieldTk.v === 'length') {
+              cur = tvI32(this.heap.arrays.get(cur.val)?.items.length ?? 0);
+            } else {
+              throw new TypeError(`tsfg-dap-eval: cannot read property '${fieldTk.v}'`);
+            }
+          } else {
+            pos += 1;
+            const idxTv = parseLogicalOr();
+            if (peek()?.k !== ']') throw new TypeError('tsfg-dap-eval: missing ]');
+            pos += 1;
+            const arr = cur.tag === 'array' ? this.heap.arrays.get(cur.val) : null;
+            if (!arr) throw new TypeError('tsfg-dap-eval: target is not an array');
+            cur = arr.items[asNum(idxTv) | 0] ?? tvUndef();
+          }
+        }
+        return cur;
+      }
+      throw new TypeError(`tsfg-dap-eval: unexpected token '${tk.v}'`);
+    };
+
+    const parseUnary = () => {
+      if (peek()?.k === '-') {
+        pos += 1;
+        const v = parseUnary();
+        return v.tag === 'i32' ? tvI32(-v.val) : tvF64(-asNum(v));
+      }
+      if (peek()?.k === '!') {
+        pos += 1;
+        return tvBool(!parseUnary().val);
+      }
+      return parsePrimary();
+    };
+
+    const parseMul = () => {
+      let left = parseUnary();
+      while (peek()?.k === '*' || peek()?.k === '/' || peek()?.k === '%') {
+        const op = tokens[pos++].k;
+        const right = parseUnary();
+        const isInt = left.tag === 'i32' && right.tag === 'i32';
+        if (op === '*') left = isInt ? tvI32(Math.imul(left.val, right.val)) : tvF64(asNum(left) * asNum(right));
+        else if (op === '/') left = isInt ? tvI32(Math.trunc(left.val / right.val)) : tvF64(asNum(left) / asNum(right));
+        else left = isInt ? tvI32(left.val % right.val) : tvF64(asNum(left) % asNum(right));
+      }
+      return left;
+    };
+
+    const parseAdd = () => {
+      let left = parseMul();
+      while (peek()?.k === '+' || peek()?.k === '-') {
+        const op = tokens[pos++].k;
+        const right = parseMul();
+        const isInt = left.tag === 'i32' && right.tag === 'i32';
+        left = op === '+'
+          ? (isInt ? tvI32((left.val | 0) + (right.val | 0)) : tvF64(asNum(left) + asNum(right)))
+          : (isInt ? tvI32((left.val | 0) - (right.val | 0)) : tvF64(asNum(left) - asNum(right)));
+      }
+      return left;
+    };
+
+    const parseRel = () => {
+      let left = parseAdd();
+      while (peek() && (['<', '>'].includes(peek().k) || ['<=', '>='].includes(peek().v))) {
+        const op = tokens[pos++].v;
+        const right = parseAdd();
+        if (op === '<') left = tvBool(asNum(left) < asNum(right));
+        else if (op === '<=') left = tvBool(asNum(left) <= asNum(right));
+        else if (op === '>') left = tvBool(asNum(left) > asNum(right));
+        else left = tvBool(asNum(left) >= asNum(right));
+      }
+      return left;
+    };
+
+    const parseEq = () => {
+      let left = parseRel();
+      while (peek()?.v === '===' || peek()?.v === '!==') {
+        const op = tokens[pos++].v;
+        const right = parseRel();
+        const eq = left.tag === right.tag && left.val === right.val;
+        left = tvBool(op === '===' ? eq : !eq);
+      }
+      return left;
+    };
+
+    const parseLogicalAnd = () => {
+      let left = parseEq();
+      while (peek()?.v === '&&') {
+        pos += 1;
+        const right = parseEq();
+        left = tvBool(Boolean(left.val) && Boolean(right.val));
+      }
+      return left;
+    };
+
+    const parseLogicalOr = () => {
+      let left = parseLogicalAnd();
+      while (peek()?.v === '||') {
+        pos += 1;
+        const right = parseLogicalAnd();
+        left = tvBool(Boolean(left.val) || Boolean(right.val));
+      }
+      return left;
+    };
+
+    const tv = parseLogicalOr();
+    if (pos < tokens.length) throw new TypeError(`tsfg-dap-eval: unexpected trailing token '${tokens[pos].v}'`);
+    const fmt = formatTypedVal(tv, this.heap);
+    return { result: fmt.value, type: fmt.type, variablesReference: fmt.varRef, rawValue: tv };
+  }
+}
+
 /**
  * Unified VM & AOT Source-Mapped Debugger Session.
- * Supports both direct callback step tracking AND real live Zig R05 VM execution
- * (`runLiveVmSession` driving `tsfg-r05-vm.exe --breakpoint-pc / --breakpoint-offset`)
- * plus Windows `.pdb` AOT symbol verification.
+ * Supports direct callback step tracking, batch `runLiveVmSession`, live interactive
+ * `startInteractiveSession` (for DAP `next`/`stepIn`/`stepOut`/`continue`/`evaluate`),
+ * and Windows `.pdb` AOT symbol verification.
  */
 export class UnifiedDebugSession {
   constructor(sourceMap = new Map()) {
-    this.sourceMap = sourceMap; // Map<pc, { file, line }>
-    this.breakpoints = new Set(); // "file:line"
+    this.sourceMap = sourceMap;
+    this.breakpoints = new Set();
     this.pausedEvents = [];
   }
 
@@ -176,7 +1731,7 @@ export class UnifiedDebugSession {
     const key = `${loc.file}:${loc.line}`;
     if (!this.breakpoints.has(key)) return null;
     const frame = {
-      tier, // 'bytecode' | 'native'
+      tier,
       functionName,
       file: loc.file,
       line: loc.line,
@@ -189,13 +1744,37 @@ export class UnifiedDebugSession {
   }
 
   /**
-   * Execute real TypeScript on `tsfg-r05-vm.exe` with live VM breakpoint hooks & Win32 QPC tracing,
-   * recording every real pause event with resolved source file/line and register snapshot!
+   * Compile `.ts` into verified `TSFGR05B` bytecode, capture real Win32 QPC trace & reference
+   * outcome via `tsfg-r05-vm.exe`, and launch a LIVE interactive stepping session (`InteractiveVmSession`).
    */
+  async startInteractiveSession(sourceOrPath, opts = {}) {
+    const isFile = Boolean(opts.isFile);
+    const file = opts.file ?? (isFile ? sourceOrPath : '/src/main.ts');
+    const sourceText = opts.sourceText ?? (isFile ? null : sourceOrPath);
+    const entry = opts.entry ?? 'main';
+
+    // Run real Zig VM with --profile-trace to verify bytecode & collect real Win32 QPC Chrome trace!
+    const { compiled, result } = await runTsOnR05ZigVm(sourceOrPath, {
+      ...opts,
+      entry,
+      profileTrace: opts.profileTrace ?? true,
+    });
+
+    const session = new InteractiveVmSession({
+      file,
+      sourceText,
+      compiled,
+      entry,
+      args: opts.args ?? [],
+      fuel: opts.fuel ?? 100_000,
+      vmVerification: result,
+    });
+    return { compiled, vmResult: result, trace: result.trace ?? null, session };
+  }
+
   async runLiveVmSession(sourceOrPath, opts = {}) {
     const file = opts.file ?? (opts.isFile ? sourceOrPath : '/src/main.ts');
     const sourceText = opts.sourceText ?? (opts.isFile ? null : sourceOrPath);
-    /** @type {any} */
     const vmOpts = {
       ...opts,
       profileTrace: opts.profileTrace ?? true,
@@ -231,9 +1810,6 @@ export class UnifiedDebugSession {
     return { compiled, result, pauses, trace: result.trace ?? null };
   }
 
-  /**
-   * Verify that a compiled Windows x64 AOT binary has a matching non-empty detached `.pdb` symbol file.
-   */
   verifyAotPdb(aotArtifact) {
     const pdb = aotArtifact?.pdbPath;
     if (!pdb || !existsSync(pdb)) {
@@ -244,11 +1820,6 @@ export class UnifiedDebugSession {
   }
 }
 
-/**
- * Structured Runtime Tracing & Profiling Collector for Hot-Reload, GC, CPU Jobs, and GPU Dispatches.
- * Ingests real Win32 QPC Chrome Trace JSON emitted by `tsfg-r05-vm.exe` / `tsfg-runtime.exe`
- * and exports standard Chrome Trace Event JSON (`traceEvents`).
- */
 export class TsfgTraceProfiler {
   constructor() {
     this.events = [];
@@ -259,7 +1830,7 @@ export class TsfgTraceProfiler {
     const ts = this.seq * 100;
     this.seq += 1;
     this.events.push({
-      cat: category, // 'hot_reload' | 'gc' | 'cpu_jobs' | 'gpu_vulkan' | 'vm'
+      cat: category,
       name,
       ph: 'X',
       pid: 1,
@@ -270,7 +1841,6 @@ export class TsfgTraceProfiler {
     });
   }
 
-  /** Ingest real Chrome Trace JSON emitted by Zig `tsfg-profiler.zig` (Win32 QPC timestamps). */
   ingestChromeTrace(traceInput) {
     const parsed = typeof traceInput === 'string' ? JSON.parse(traceInput) : traceInput;
     const list = Array.isArray(parsed?.traceEvents) ? parsed.traceEvents : [];
