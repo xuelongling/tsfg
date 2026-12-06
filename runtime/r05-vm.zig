@@ -723,6 +723,14 @@ pub const VmInstance = struct {
         for (&self.method_caches) |*mc| mc.invalidate();
     }
 
+    fn resolveLiveCellId(self: *const VmInstance, active_mod: *const bc.VerifiedModule, local_idx: u32) ?u32 {
+        if (active_mod == self.mod) {
+            return local_idx;
+        }
+        if (local_idx >= active_mod.functions.len) return null;
+        return self.mod.findFunctionIndex(active_mod.functions[local_idx].function_id);
+    }
+
     fn effectiveCodeVersion(self: *const VmInstance, active_mod: *const bc.VerifiedModule) u64 {
         const hook_ver: u64 = if (self.hot_dispatch_hook) |h|
             (if (h.version_fn) |vf| vf(h.ctx) else 0)
@@ -2159,17 +2167,20 @@ pub const VmInstance = struct {
                     }
                     var rv: TypedVal = TypedVal.undef();
                     var hook_handled = false;
-                    if (self.hot_dispatch_hook) |hook| {
-                        const hr = hook.dispatch_fn(hook.ctx, self, callee_idx, null, slice, false);
-                        if (hr.handled) {
-                            rv = self.applyHotDispatchResult(hr, span);
-                            hook_handled = true;
+                    const live_cell_opt = self.resolveLiveCellId(active_mod, callee_idx);
+                    if (live_cell_opt) |live_cell| {
+                        if (self.hot_dispatch_hook) |hook| {
+                            const hr = hook.dispatch_fn(hook.ctx, self, live_cell, null, slice, false);
+                            if (hr.handled) {
+                                rv = self.applyHotDispatchResult(hr, span);
+                                hook_handled = true;
+                            }
                         }
                     }
                     if (!hook_handled) {
                         rv = if (active_mod == self.mod)
                             self.execFunction(callee_idx, slice)
-                        else if (self.mod.findFunctionIndex(active_mod.functions[callee_idx].function_id)) |base_idx| blk: {
+                        else if (live_cell_opt) |base_idx| blk: {
                             if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
                                 break :blk self.execFunction(base_idx, slice);
                             }
@@ -2192,19 +2203,27 @@ pub const VmInstance = struct {
                     const slice = regs[ins.a .. ins.a + ins.b];
                     var rv: TypedVal = TypedVal.undef();
                     var hook_handled = false;
-                    if (self.hot_dispatch_hook) |hook| {
-                        const hr = hook.dispatch_fn(hook.ctx, self, cell_id, null, slice, true);
-                        if (hr.handled) {
-                            rv = self.applyHotDispatchResult(hr, span);
-                            hook_handled = true;
+                    const live_cell_opt = self.resolveLiveCellId(active_mod, cell_id);
+                    if (live_cell_opt) |live_cell| {
+                        if (self.hot_dispatch_hook) |hook| {
+                            const hr = hook.dispatch_fn(hook.ctx, self, live_cell, null, slice, true);
+                            if (hr.handled) {
+                                rv = self.applyHotDispatchResult(hr, span);
+                                hook_handled = true;
+                            }
                         }
-                    }
-                    if (!hook_handled) {
-                        if (cell_id >= self.mod.functions.len) {
-                            self.setTrap("r01-t-invalid-handle", "r09-hot-dispatch", span);
-                            return TypedVal.undef();
+                        if (!hook_handled) {
+                            if (live_cell >= self.mod.functions.len) {
+                                self.setTrap("r01-t-invalid-handle", "r09-hot-dispatch", span);
+                                return TypedVal.undef();
+                            }
+                            rv = self.execFunction(live_cell, slice);
                         }
-                        rv = self.execFunction(cell_id, slice);
+                    } else if (active_mod != self.mod and cell_id < active_mod.functions.len) {
+                        rv = self.execFunctionInModule(active_mod, cell_id, slice);
+                    } else {
+                        self.setTrap("r01-t-invalid-handle", "r09-hot-dispatch", span);
+                        return TypedVal.undef();
                     }
                     if (self.failed) return TypedVal.undef();
                     if (self.exc_active) {
@@ -2248,18 +2267,25 @@ pub const VmInstance = struct {
                     const slice = regs[ins.a .. ins.a + ins.b];
                     var rv: TypedVal = TypedVal.undef();
                     var hook_handled = false;
-                    if (self.hot_dispatch_hook) |hook| {
-                        const hr = hook.dispatch_fn(hook.ctx, self, target_fn_idx, null, slice, false);
-                        if (hr.handled) {
-                            rv = self.applyHotDispatchResult(hr, span);
-                            hook_handled = true;
+                    const live_vtable_cell = self.resolveLiveCellId(active_mod, target_fn_idx);
+                    if (live_vtable_cell) |live_cell| {
+                        if (self.hot_dispatch_hook) |hook| {
+                            const hr = hook.dispatch_fn(hook.ctx, self, live_cell, null, slice, false);
+                            if (hr.handled) {
+                                rv = self.applyHotDispatchResult(hr, span);
+                                hook_handled = true;
+                            }
                         }
                     }
                     if (!hook_handled) {
                         rv = if (active_mod == self.mod)
                             self.execFunction(target_fn_idx, slice)
-                        else
-                            self.execFunctionInModule(active_mod, target_fn_idx, slice);
+                        else if (live_vtable_cell) |base_idx| blk: {
+                            if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
+                                break :blk self.execFunction(base_idx, slice);
+                            }
+                            break :blk self.execFunctionInModule(active_mod, target_fn_idx, slice);
+                        } else self.execFunctionInModule(active_mod, target_fn_idx, slice);
                     }
                     if (self.failed) return TypedVal.undef();
                     if (self.exc_active) {
@@ -2323,12 +2349,15 @@ pub const VmInstance = struct {
                     }
                     var rv: TypedVal = TypedVal.undef();
                     var hook_handled = false;
-                    if (self.hot_dispatch_hook) |hook| {
-                        const user_args = regs[ins.a + 1 .. ins.a + 1 + ins.b];
-                        const hr = hook.dispatch_fn(hook.ctx, self, cl_fn_idx, cl_env_obj, user_args, false);
-                        if (hr.handled) {
-                            rv = self.applyHotDispatchResult(hr, span);
-                            hook_handled = true;
+                    const live_cl_cell = self.resolveLiveCellId(cl_owner_mod, cl_fn_idx);
+                    if (live_cl_cell) |live_cell| {
+                        if (self.hot_dispatch_hook) |hook| {
+                            const user_args = regs[ins.a + 1 .. ins.a + 1 + ins.b];
+                            const hr = hook.dispatch_fn(hook.ctx, self, live_cell, cl_env_obj, user_args, false);
+                            if (hr.handled) {
+                                rv = self.applyHotDispatchResult(hr, span);
+                                hook_handled = true;
+                            }
                         }
                     }
                     if (!hook_handled) {
@@ -2336,7 +2365,7 @@ pub const VmInstance = struct {
                             self.execFunction(cl_fn_idx, call_args[0..n])
                         else if (cl_env_obj != null)
                             self.execFunctionInModule(cl_owner_mod, cl_fn_idx, call_args[0..n])
-                        else if (self.mod.findFunctionIndex(cl_owner_mod.functions[cl_fn_idx].function_id)) |base_idx| blk: {
+                        else if (live_cl_cell) |base_idx| blk: {
                             if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
                                 break :blk self.execFunction(base_idx, call_args[0..n]);
                             }
