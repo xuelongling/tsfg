@@ -95,14 +95,18 @@ test "R05 VM: superinstruction fusion vs unfused bit-exact parity (loops, traps,
     try std.testing.expectEqual(u_fuel.source_start, f_fuel.source_start);
     try std.testing.expectEqual(u_fuel.source_end, f_fuel.source_end);
 
-    // 3. INT32_MIN % -1 === 0, INT32_MIN / -1 -> r01-t-div-zero at exact anchor [77..88]
+    // 3. Exact R01: INT32_MIN % -1 === 0, INT32_MIN / -1 === INT32_MIN, / 0 -> r01-t-divide-zero at [77..88]
     const rem_res = vm.eval_bytecode(rt, &mod, makeFnId(2), &.{ vm.TypedVal.fromI32(std.math.minInt(i32)), vm.TypedVal.fromI32(-1) }, &rt.capabilities, .{});
     try std.testing.expectEqual(vm.OutcomeStatus.ok, rem_res.status);
     try std.testing.expectEqual(@as(i32, 0), rem_res.value.asI32());
 
-    const div_res = vm.eval_bytecode(rt, &mod, makeFnId(3), &.{ vm.TypedVal.fromI32(std.math.minInt(i32)), vm.TypedVal.fromI32(-1) }, &rt.capabilities, .{});
+    const min_div_res = vm.eval_bytecode(rt, &mod, makeFnId(3), &.{ vm.TypedVal.fromI32(std.math.minInt(i32)), vm.TypedVal.fromI32(-1) }, &rt.capabilities, .{});
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, min_div_res.status);
+    try std.testing.expectEqual(std.math.minInt(i32), min_div_res.value.asI32());
+
+    const div_res = vm.eval_bytecode(rt, &mod, makeFnId(3), &.{ vm.TypedVal.fromI32(10), vm.TypedVal.fromI32(0) }, &rt.capabilities, .{});
     try std.testing.expectEqual(vm.OutcomeStatus.trap, div_res.status);
-    try std.testing.expectEqualStrings("r01-t-div-zero", div_res.code);
+    try std.testing.expectEqualStrings("r01-t-divide-zero", div_res.code);
     try std.testing.expectEqual(@as(u32, 77), div_res.source_start);
     try std.testing.expectEqual(@as(u32, 88), div_res.source_end);
 
@@ -220,7 +224,7 @@ test "R05 VM + R06 GC: objects relocate across safepoints, closures, exceptions 
     // Trap inside try -> bypasses catch handler, returns trap, host survives!
     const trapped = vm.eval_bytecode(rt, &mod, makeFnId(12), &.{}, &rt.capabilities, .{});
     try std.testing.expectEqual(vm.OutcomeStatus.trap, trapped.status);
-    try std.testing.expectEqualStrings("r01-t-div-zero", trapped.code);
+    try std.testing.expectEqualStrings("r01-t-divide-zero", trapped.code);
 
     // Cross-Tier Native -> VM bridge catches uncaught managed exception into BoundaryResult
     const bridge = vm.TierBridgeContext{ .rt = rt, .mod = &mod, .caps = &rt.capabilities, .limits = .{} };
@@ -475,4 +479,681 @@ test "R05 VM: fixed-width i64/u32/f32 opcodes, DebugHook breakpoints, and bidire
     const vm_to_nat = vm.callNativeFromVm(&nat_bridge, &.{ vm.TypedVal.fromI64(6), vm.TypedVal.fromI64(7) });
     try std.testing.expectEqual(rt_mod.BoundaryStatus.ok, vm_to_nat.status);
     try std.testing.expectEqual(@as(i64, 42), @as(i64, @bitCast(vm_to_nat.value_payload)));
+}
+
+test "R05 Sound Fuel-Stripped CFG Verifier: rejects jump-over-fuel, multi-block irreducible, entry-loop, and throw-handler cycles" {
+    const alloc = std.testing.allocator;
+
+    // 1. Jump-over dead fuel bypass: pc 1 jumps OVER pc 2 (fuel(2)) to pc 3 -> br 1!
+    const jump_over_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .br, .imm32 = 3 }, // bypasses pc 2!
+        .{ .op = .fuel, .a = 2 }, // dead loop fuel!
+        .{ .op = .br, .imm32 = 1 }, // backward jump forming unmetered cycle 1 -> 3 -> 1!
+    };
+    const b1 = try bc.encodeModule(alloc, .{
+        .module_id = MOD_ID,
+        .abi_hash = ABI_HASH,
+        .static_schema_hash = SCHEMA_HASH,
+        .functions = &.{.{ .function_id = makeFnId(60), .param_count = 0, .reg_count = 2, .ops = &jump_over_ops }},
+    });
+    defer alloc.free(b1);
+    try std.testing.expectError(error.UnmeteredLoop, bc.verifyAndPredecode(alloc, b1, ABI_HASH));
+
+    // 2. Multi-block irreducible cycle with forward branches skipping fuel
+    const irred_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_bool, .dst = 0, .imm32 = 1 },
+        .{ .op = .cond_br, .a = 0, .imm32 = 5 }, // pc 2 -> 5
+        .{ .op = .fuel, .a = 2 }, // pc 3 (skipped!)
+        .{ .op = .ret, .a = 0 }, // pc 4
+        .{ .op = .br, .imm32 = 2 }, // pc 5 -> 2 (cycle 2 -> 5 -> 2 has NO fuel!)
+    };
+    const b2 = try bc.encodeModule(alloc, .{
+        .module_id = MOD_ID,
+        .abi_hash = ABI_HASH,
+        .static_schema_hash = SCHEMA_HASH,
+        .functions = &.{.{ .function_id = makeFnId(61), .param_count = 0, .reg_count = 2, .ops = &irred_ops }},
+    });
+    defer alloc.free(b2);
+    try std.testing.expectError(error.UnmeteredLoop, bc.verifyAndPredecode(alloc, b2, ABI_HASH));
+
+    // 3. Exception handler throw-loop with ZERO fuel (try [1..3] handler 1)
+    const throw_loop_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 1 },
+        .{ .op = .throw_exc, .a = 0 },
+    };
+    const b3 = try bc.encodeModule(alloc, .{
+        .module_id = MOD_ID,
+        .abi_hash = ABI_HASH,
+        .static_schema_hash = SCHEMA_HASH,
+        .functions = &.{.{
+            .function_id = makeFnId(62),
+            .param_count = 0,
+            .reg_count = 2,
+            .ops = &throw_loop_ops,
+            .handlers = &.{.{ .try_start = 1, .try_end = 3, .handler_pc = 1, .is_finally = false }},
+        }},
+    });
+    defer alloc.free(b3);
+    try std.testing.expectError(error.UnmeteredLoop, bc.verifyAndPredecode(alloc, b3, ABI_HASH));
+
+    // 4. Backward branch to entry fuel(a=1) at pc 0 without loop fuel(a=2)
+    const entry_loop_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .br, .imm32 = 0 },
+    };
+    const b4 = try bc.encodeModule(alloc, .{
+        .module_id = MOD_ID,
+        .abi_hash = ABI_HASH,
+        .static_schema_hash = SCHEMA_HASH,
+        .functions = &.{.{ .function_id = makeFnId(63), .param_count = 0, .reg_count = 2, .ops = &entry_loop_ops }},
+    });
+    defer alloc.free(b4);
+    try std.testing.expectError(error.UnmeteredLoop, bc.verifyAndPredecode(alloc, b4, ABI_HASH));
+}
+
+test "R05 Superinstruction Liveness Safety: super_add_i32_imm NEVER fuses when const_i32.dst is live after add_i32" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // r1 = 10; r0 = r0 + r1; r2 = r0 + r1; return r2!
+    // r1 is LIVE after pc 2 (`add_i32 r0, r0, r1`), so fusing pc 1+2 would clobber/skip r1 = 10!
+    const live_tmp_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 10 }, // pc 1
+        .{ .op = .add_i32, .dst = 0, .a = 0, .b = 1 }, // pc 2 (r1 STILL LIVE at pc 3!)
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 }, // pc 3 reads r1!
+        .{ .op = .ret, .a = 2 },
+    };
+
+    // r1 is LIVE across exception handler: pc 1 sets r1=7, pc 2 adds into r0, pc 3 throws -> handler takes exc & returns r1!
+    const live_in_handler_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 7 }, // pc 1
+        .{ .op = .add_i32, .dst = 0, .a = 0, .b = 1 }, // pc 2
+        .{ .op = .throw_exc, .a = 0 }, // pc 3 -> jumps to handler pc 4
+        .{ .op = .catch_take, .dst = 2 }, // pc 4: catch exception
+        .{ .op = .ret, .a = 1 }, // pc 5: reads r1!
+    };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = MOD_ID,
+        .abi_hash = ABI_HASH,
+        .static_schema_hash = SCHEMA_HASH,
+        .functions = &.{
+            .{ .function_id = makeFnId(70), .param_count = 1, .reg_count = 4, .ops = &live_tmp_ops },
+            .{
+                .function_id = makeFnId(71),
+                .param_count = 1,
+                .reg_count = 4,
+                .ops = &live_in_handler_ops,
+                .handlers = &.{.{ .try_start = 1, .try_end = 4, .handler_pc = 4, .is_finally = false }},
+            },
+        },
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, ABI_HASH);
+    defer mod.deinit();
+
+    // Neither function may fuse `const_i32 + add_i32` because r1 is live!
+    try std.testing.expectEqual(@as(u32, 0), mod.functions[0].fused_count);
+    try std.testing.expectEqual(@as(u32, 0), mod.functions[1].fused_count);
+
+    // Fused === Unfused exact parity
+    const unfused0 = vm.eval_bytecode(rt, &mod, makeFnId(70), &.{vm.TypedVal.fromI32(5)}, &rt.capabilities, .{ .use_superinstructions = false });
+    const fused0 = vm.eval_bytecode(rt, &mod, makeFnId(70), &.{vm.TypedVal.fromI32(5)}, &rt.capabilities, .{ .use_superinstructions = true });
+    try std.testing.expectEqual(@as(i32, 25), unfused0.value.asI32());
+    try std.testing.expectEqual(@as(i32, 25), fused0.value.asI32());
+
+    const unfused1 = vm.eval_bytecode(rt, &mod, makeFnId(71), &.{vm.TypedVal.fromI32(5)}, &rt.capabilities, .{ .use_superinstructions = false });
+    const fused1 = vm.eval_bytecode(rt, &mod, makeFnId(71), &.{vm.TypedVal.fromI32(5)}, &rt.capabilities, .{ .use_superinstructions = true });
+    try std.testing.expectEqual(@as(i32, 7), unfused1.value.asI32());
+    try std.testing.expectEqual(@as(i32, 7), fused1.value.asI32());
+}
+
+test "R05 VM: Exact R01 numerics (i64/u64/f32, MIN/-1, %0, shift-count trap, conv_scalar checked/wrap/bits, Math)" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = MOD_ID,
+        .abi_hash = ABI_HASH,
+        .static_schema_hash = SCHEMA_HASH,
+        .const_pool_f64 = &.{
+            @bitCast(@as(i64, std.math.minInt(i64))), // 0
+            @bitCast(@as(i64, -1)), // 1
+            @as(u64, 0xFFFF_FFFF_FFFF_FFFE), // 2 (u64)
+            @as(u64, 2), // 3 (u64)
+            @bitCast(@as(f64, 1e300)), // 4 (overflows f32 -> traps checked_to_f32!)
+            0x7ff8_0000_0000_1234, // 5 (non-canonical NaN payload for bit reinterpret test!)
+        },
+        .functions = &.{
+            // fn 0: i64 MIN / -1 === MIN
+            .{
+                .function_id = makeFnId(80),
+                .param_count = 0,
+                .reg_count = 4,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i64, .dst = 0, .imm32 = 0 },
+                    .{ .op = .const_i64, .dst = 1, .imm32 = 1 },
+                    .{ .op = .div_i64, .dst = 2, .a = 0, .b = 1 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+            // fn 1: rem_i32(a, b) -> % 0 traps r01-t-remainder-zero
+            .{
+                .function_id = makeFnId(81),
+                .param_count = 2,
+                .reg_count = 4,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .rem_i32, .dst = 2, .a = 0, .b = 1 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+            // fn 2: shl_i32(a, b) -> b=32 or -1 traps r01-t-shift-count
+            .{
+                .function_id = makeFnId(82),
+                .param_count = 2,
+                .reg_count = 4,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .shl_i32, .dst = 2, .a = 0, .b = 1 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+            // fn 3: shl_i64(a, b) -> b=64 traps r01-t-shift-count
+            .{
+                .function_id = makeFnId(83),
+                .param_count = 2,
+                .reg_count = 4,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .shl_i64, .dst = 2, .a = 0, .b = 1 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+            // fn 4: u64 div 0xFFFF_FFFF_FFFF_FFFE / 2 == 0x7FFF_FFFF_FFFF_FFFF
+            .{
+                .function_id = makeFnId(84),
+                .param_count = 0,
+                .reg_count = 4,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_u64, .dst = 0, .imm32 = 2 },
+                    .{ .op = .const_u64, .dst = 1, .imm32 = 3 },
+                    .{ .op = .div_u64, .dst = 2, .a = 0, .b = 1 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+            // fn 5: checked_to_f32(1e300) -> traps r01-t-narrow!
+            .{
+                .function_id = makeFnId(85),
+                .param_count = 0,
+                .reg_count = 3,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_f64, .dst = 0, .imm32 = 4 },
+                    .{ .op = .conv_scalar, .dst = 1, .a = 0, .imm32 = @intFromEnum(bc.ConvCode.checked_to_f32) },
+                    .{ .op = .ret, .a = 1 },
+                },
+            },
+            // fn 6: bits_f64_to_u64 preserves exact non-canonical NaN bits 0x7ff8_0000_0000_1234!
+            .{
+                .function_id = makeFnId(86),
+                .param_count = 0,
+                .reg_count = 3,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_f64, .dst = 0, .imm32 = 5 },
+                    .{ .op = .conv_scalar, .dst = 1, .a = 0, .imm32 = @intFromEnum(bc.ConvCode.bits_f64_to_u64) },
+                    .{ .op = .ret, .a = 1 },
+                },
+            },
+            // fn 7: f32 ops (add_f32, mul_f32, div_f32 -> 0/0 canonical quiet NaN 0x7fc00000)
+            .{
+                .function_id = makeFnId(87),
+                .param_count = 0,
+                .reg_count = 4,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_f32, .dst = 0, .imm32 = 0 },
+                    .{ .op = .div_f32, .dst = 1, .a = 0, .b = 0 },
+                    .{ .op = .ret, .a = 1 },
+                },
+            },
+            // fn 8: math_unary (clz32(1) == 31) + math_binary (imul(3, 14) == 42)
+            .{
+                .function_id = makeFnId(88),
+                .param_count = 0,
+                .reg_count = 6,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i32, .dst = 0, .imm32 = 1 },
+                    .{ .op = .math_unary, .dst = 1, .a = 0, .imm32 = @intFromEnum(bc.MathUnaryOp.clz32) },
+                    .{ .op = .const_i32, .dst = 2, .imm32 = 3 },
+                    .{ .op = .const_i32, .dst = 3, .imm32 = 14 },
+                    .{ .op = .math_binary, .dst = 4, .a = 2, .b = 3, .imm32 = @intFromEnum(bc.MathBinaryOp.imul) },
+                    .{ .op = .add_i32, .dst = 5, .a = 1, .b = 4 }, // 31 + 42 = 73
+                    .{ .op = .ret, .a = 5 },
+                },
+            },
+        },
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, ABI_HASH);
+    defer mod.deinit();
+    try std.testing.expectEqual(bc.VERSION_V3, mod.version);
+
+    const r_i64 = vm.eval_bytecode(rt, &mod, makeFnId(80), &.{}, &rt.capabilities, .{});
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, r_i64.status);
+    try std.testing.expectEqual(std.math.minInt(i64), r_i64.value.asI64());
+
+    const r_rem0 = vm.eval_bytecode(rt, &mod, makeFnId(81), &.{ vm.TypedVal.fromI32(10), vm.TypedVal.fromI32(0) }, &rt.capabilities, .{});
+    try std.testing.expectEqual(vm.OutcomeStatus.trap, r_rem0.status);
+    try std.testing.expectEqualStrings("r01-t-remainder-zero", r_rem0.code);
+
+    const r_sh32 = vm.eval_bytecode(rt, &mod, makeFnId(82), &.{ vm.TypedVal.fromI32(1), vm.TypedVal.fromI32(32) }, &rt.capabilities, .{});
+    try std.testing.expectEqual(vm.OutcomeStatus.trap, r_sh32.status);
+    try std.testing.expectEqualStrings("r01-t-shift-count", r_sh32.code);
+
+    const r_shneg = vm.eval_bytecode(rt, &mod, makeFnId(82), &.{ vm.TypedVal.fromI32(1), vm.TypedVal.fromI32(-1) }, &rt.capabilities, .{});
+    try std.testing.expectEqual(vm.OutcomeStatus.trap, r_shneg.status);
+    try std.testing.expectEqualStrings("r01-t-shift-count", r_shneg.code);
+
+    const r_sh64 = vm.eval_bytecode(rt, &mod, makeFnId(83), &.{ vm.TypedVal.fromI64(1), vm.TypedVal.fromI64(64) }, &rt.capabilities, .{});
+    try std.testing.expectEqual(vm.OutcomeStatus.trap, r_sh64.status);
+    try std.testing.expectEqualStrings("r01-t-shift-count", r_sh64.code);
+
+    const r_u64 = vm.eval_bytecode(rt, &mod, makeFnId(84), &.{}, &rt.capabilities, .{});
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, r_u64.status);
+    try std.testing.expectEqual(@as(u64, 0x7FFF_FFFF_FFFF_FFFF), r_u64.value.asU64());
+
+    const r_narrow = vm.eval_bytecode(rt, &mod, makeFnId(85), &.{}, &rt.capabilities, .{});
+    try std.testing.expectEqual(vm.OutcomeStatus.trap, r_narrow.status);
+    try std.testing.expectEqualStrings("r01-t-narrow", r_narrow.code);
+
+    const r_bits = vm.eval_bytecode(rt, &mod, makeFnId(86), &.{}, &rt.capabilities, .{});
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, r_bits.status);
+    try std.testing.expectEqual(@as(u64, 0x7ff8_0000_0000_1234), r_bits.value.asU64());
+
+    const r_f32nan = vm.eval_bytecode(rt, &mod, makeFnId(87), &.{}, &rt.capabilities, .{});
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, r_f32nan.status);
+    try std.testing.expectEqual(@as(u64, vm.CANON_NAN_F32), r_f32nan.value.payload);
+
+    const r_math = vm.eval_bytecode(rt, &mod, makeFnId(88), &.{}, &rt.capabilities, .{});
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, r_math.status);
+    try std.testing.expectEqual(@as(i32, 73), r_math.value.asI32());
+}
+
+test "R05 VM: Frame-scoped Span/ReadSpan borrow auto-release on return, throw, AND trap + mutable Span write" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = MOD_ID,
+        .abi_hash = ABI_HASH,
+        .static_schema_hash = SCHEMA_HASH,
+        .global_count = 1,
+        .functions = &.{
+            // fn 0: init global[0] = [10, 20, 30]
+            .{
+                .function_id = makeFnId(90),
+                .param_count = 0,
+                .reg_count = 5,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i32, .dst = 0, .imm32 = 10 },
+                    .{ .op = .const_i32, .dst = 1, .imm32 = 20 },
+                    .{ .op = .const_i32, .dst = 2, .imm32 = 30 },
+                    .{ .op = .array_new, .dst = 3, .a = 0, .b = 3 },
+                    .{ .op = .global_set, .a = 3, .imm32 = 0 },
+                    .{ .op = .ret, .a = 0 },
+                },
+            },
+            // fn 1: borrow global[0] with ReadSpan WITHOUT explicit span_release, then:
+            //   mode=0 -> normal return
+            //   mode=1 -> throw exception (unwinds frame!)
+            //   mode=2 -> divide by zero trap (skips user catch/finally, MUST STILL release borrow!)
+            //   mode=3 -> try pushing while span is STILL LIVE -> MUST trap r01-t-borrow-conflict!
+            .{
+                .function_id = makeFnId(91),
+                .param_count = 1, // r0 = mode
+                .reg_count = 8,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .global_get, .dst = 1, .imm32 = 0 },
+                    .{ .op = .const_i32, .dst = 2, .imm32 = 0 },
+                    .{ .op = .const_i32, .dst = 3, .imm32 = 2 },
+                    .{ .op = .span_new, .dst = 4, .a = 1, .b = 2, .imm32 = 3 }, // active ReadSpan borrow!
+                    .{ .op = .const_i32, .dst = 5, .imm32 = 1 },
+                    .{ .op = .strict_eq, .dst = 6, .a = 0, .b = 5, .imm32 = 0 },
+                    .{ .op = .cond_br, .a = 6, .imm32 = 15 }, // mode==1 -> throw
+                    .{ .op = .const_i32, .dst = 5, .imm32 = 2 },
+                    .{ .op = .strict_eq, .dst = 6, .a = 0, .b = 5, .imm32 = 0 },
+                    .{ .op = .cond_br, .a = 6, .imm32 = 16 }, // mode==2 -> trap
+                    .{ .op = .const_i32, .dst = 5, .imm32 = 3 },
+                    .{ .op = .strict_eq, .dst = 6, .a = 0, .b = 5, .imm32 = 0 },
+                    .{ .op = .cond_br, .a = 6, .imm32 = 18 }, // mode==3 -> mutate while borrowed!
+                    .{ .op = .ret, .a = 2 }, // pc 14: normal return (auto-releases borrow!)
+                    .{ .op = .throw_exc, .a = 5 }, // pc 15: throw (auto-releases borrow!)
+                    .{ .op = .div_i32, .dst = 7, .a = 5, .b = 2 }, // pc 16: 2 / 0 trap (auto-releases borrow!)
+                    .{ .op = .ret, .a = 7 }, // pc 17
+                    .{ .op = .array_push, .dst = 7, .a = 1, .b = 5 }, // pc 18: push while borrowed -> r01-t-borrow-conflict!
+                    .{ .op = .ret, .a = 7 }, // pc 19
+                },
+            },
+            // fn 2: push value to global[0] and return new len (succeeds ONLY if borrow was released!)
+            .{
+                .function_id = makeFnId(92),
+                .param_count = 1,
+                .reg_count = 4,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .global_get, .dst = 1, .imm32 = 0 },
+                    .{ .op = .array_push, .dst = 2, .a = 1, .b = 0 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+            // fn 3: mutable Span (`span_mut_new` + `span_set`) mutates global[0][1] to 777!
+            .{
+                .function_id = makeFnId(93),
+                .param_count = 0,
+                .reg_count = 7,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .global_get, .dst = 0, .imm32 = 0 },
+                    .{ .op = .const_i32, .dst = 1, .imm32 = 1 },
+                    .{ .op = .const_i32, .dst = 2, .imm32 = 2 },
+                    .{ .op = .span_mut_new, .dst = 3, .a = 0, .b = 1, .imm32 = 2 },
+                    .{ .op = .const_i32, .dst = 4, .imm32 = 0 },
+                    .{ .op = .const_i32, .dst = 5, .imm32 = 777 },
+                    .{ .op = .span_set, .a = 3, .b = 4, .dst = 5 },
+                    .{ .op = .array_get, .dst = 6, .a = 0, .b = 1 },
+                    .{ .op = .ret, .a = 6 },
+                },
+            },
+        },
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, ABI_HASH);
+    defer mod.deinit();
+
+    const inst = try vm.VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, inst.callFunction(makeFnId(90), &.{}, .{}, null).status);
+
+    // Mode 3: structural push while span is active -> MUST trap r01-t-borrow-conflict!
+    const conflict = inst.callFunction(makeFnId(91), &.{vm.TypedVal.fromI32(3)}, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.trap, conflict.status);
+    try std.testing.expectEqualStrings("r01-t-borrow-conflict", conflict.code);
+
+    // Mode 0: normal return auto-releases borrow -> push succeeds (len becomes 4)!
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, inst.callFunction(makeFnId(91), &.{vm.TypedVal.fromI32(0)}, .{}, null).status);
+    const p1 = inst.callFunction(makeFnId(92), &.{vm.TypedVal.fromI32(40)}, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, p1.status);
+    try std.testing.expectEqual(@as(u32, 4), p1.value.asU32());
+
+    // Mode 1: uncaught exception auto-releases borrow -> push succeeds (len becomes 5)!
+    const thrown = inst.callFunction(makeFnId(91), &.{vm.TypedVal.fromI32(1)}, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.managed_exception, thrown.status);
+    const p2 = inst.callFunction(makeFnId(92), &.{vm.TypedVal.fromI32(50)}, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, p2.status);
+    try std.testing.expectEqual(@as(u32, 5), p2.value.asU32());
+
+    // Mode 2: divide-zero trap auto-releases borrow -> push succeeds (len becomes 6)!
+    const trapped = inst.callFunction(makeFnId(91), &.{vm.TypedVal.fromI32(2)}, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.trap, trapped.status);
+    try std.testing.expectEqualStrings("r01-t-divide-zero", trapped.code);
+    const p3 = inst.callFunction(makeFnId(92), &.{vm.TypedVal.fromI32(60)}, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, p3.status);
+    try std.testing.expectEqual(@as(u32, 6), p3.value.asU32());
+
+    // Mutable Span write mutates underlying array element [1] to 777 and releases on return!
+    const mut_res = inst.callFunction(makeFnId(93), &.{}, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, mut_res.status);
+    try std.testing.expectEqual(@as(i32, 777), mut_res.value.asI32());
+}
+
+test "R05 VM v3: GC reclamation (zero permanent pinning), vtable MethodInlineCache, HotDispatchHook, env/map/set/str_view/typeof/instanceof/ECS" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const s_key = [_]u16{ 'k', '1' };
+    const s_bad = [_]u16{ 'x', 0xD800 };
+
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = MOD_ID,
+        .abi_hash = ABI_HASH,
+        .static_schema_hash = SCHEMA_HASH,
+        .const_pool_str = &.{ &s_key, &s_bad },
+        .type_table = &.{
+            .{ .numeric_type_id = 10, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{1} },
+            .{ .numeric_type_id = 20, .kind = .class, .scalar_fields = 1, .ref_fields = 0, .vtable_fn_indices = &.{2} },
+        },
+        .functions = &.{
+            // fn 0 ("allocGarbage"): allocates unreachable objects, arrays, strings, closures, maps, sets in loop!
+            .{
+                .function_id = makeFnId(100),
+                .is_exported = true,
+                .name = "allocGarbage",
+                .param_count = 1,
+                .reg_count = 10,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i32, .dst = 1, .imm32 = 0 },
+                    .{ .op = .fuel, .a = 2 }, // pc 2: loop header
+                    .{ .op = .lt_i32, .dst = 2, .a = 1, .b = 0 },
+                    .{ .op = .cond_br, .a = 2, .imm32 = 6 },
+                    .{ .op = .ret, .a = 1 },
+                    .{ .op = .new_obj, .dst = 3, .a = 2, .b = 0, .imm32 = 10 }, // pc 6
+                    .{ .op = .array_new, .dst = 4, .a = 1, .b = 1 },
+                    .{ .op = .const_str, .dst = 5, .imm32 = 0 },
+                    .{ .op = .env_new, .dst = 6, .a = 2, .b = 0xFFFF },
+                    .{ .op = .make_closure, .dst = 7, .a = 6, .imm32 = 1 },
+                    .{ .op = .map_new, .dst = 8 },
+                    .{ .op = .set_new, .dst = 9 },
+                    .{ .op = .const_i32, .dst = 2, .imm32 = 1 },
+                    .{ .op = .add_i32, .dst = 1, .a = 1, .b = 2 },
+                    .{ .op = .br, .imm32 = 2 },
+                },
+            },
+            // fn 1: Base.getValue(this) -> 100
+            .{
+                .function_id = makeFnId(101),
+                .name = "Base.getValue",
+                .param_count = 1,
+                .reg_count = 2,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i32, .dst = 1, .imm32 = 100 },
+                    .{ .op = .ret, .a = 1 },
+                },
+            },
+            // fn 2: Derived.getValue(this) -> 200
+            .{
+                .function_id = makeFnId(102),
+                .name = "Derived.getValue",
+                .param_count = 1,
+                .reg_count = 2,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i32, .dst = 1, .imm32 = 200 },
+                    .{ .op = .ret, .a = 1 },
+                },
+            },
+            // fn 3: vtable + call_hot + env_new/get/set + map + set + typeof + instanceof + str_to_string
+            .{
+                .function_id = makeFnId(103),
+                .is_exported = true,
+                .name = "v3FullTest",
+                .param_count = 1, // r0 = type_id (10 or 20)
+                .reg_count = 16,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .new_obj_dyn, .dst = 1, .a = 1, .imm32 = 0 },
+                    .{ .op = .call_vtable, .dst = 2, .a = 1, .b = 1, .imm32 = 0 }, // 100 or 200
+                    .{ .op = .call_hot, .dst = 3, .a = 1, .b = 1, .imm32 = 777 }, // dispatched via HotDispatchHook -> 55!
+                    // Nested lexical env (parent depth=1, child depth=0)
+                    .{ .op = .env_new, .dst = 4, .a = 2, .b = 0xFFFF },
+                    .{ .op = .const_i32, .dst = 5, .imm32 = 11 },
+                    .{ .op = .env_set, .a = 4, .b = 0, .dst = 5, .imm32 = 0 },
+                    .{ .op = .env_new, .dst = 6, .a = 1, .b = 4 },
+                    .{ .op = .env_get, .dst = 7, .a = 6, .b = 1, .imm32 = 0 }, // reads 11 from parent env!
+                    // Map & Set
+                    .{ .op = .map_new, .dst = 8 },
+                    .{ .op = .const_str, .dst = 9, .imm32 = 0 },
+                    .{ .op = .map_set, .a = 8, .b = 9, .dst = 7 },
+                    .{ .op = .map_get, .dst = 10, .a = 8, .b = 9 }, // 11
+                    .{ .op = .set_new, .dst = 11 },
+                    .{ .op = .set_add, .a = 11, .b = 10 },
+                    .{ .op = .set_size, .dst = 12, .a = 11 }, // 1
+                    .{ .op = .instanceof_op, .dst = 13, .a = 1, .imm32 = 20 }, // 1 if Derived else 0
+                    .{ .op = .typeof_op, .dst = 14, .a = 9 }, // "string" (len 6)
+                    .{ .op = .str_len, .dst = 14, .a = 14 }, // 6
+                    .{ .op = .add_i32, .dst = 15, .a = 2, .b = 3 }, // vtable + hot(55)
+                    .{ .op = .add_i32, .dst = 15, .a = 15, .b = 10 }, // + 11
+                    .{ .op = .add_i32, .dst = 15, .a = 15, .b = 12 }, // + 1
+                    .{ .op = .add_i32, .dst = 15, .a = 15, .b = 13 }, // + instanceof
+                    .{ .op = .add_i32, .dst = 15, .a = 15, .b = 14 }, // + 6
+                    .{ .op = .ret, .a = 15 },
+                },
+            },
+            // fn 4: str_view on lone surrogate -> traps r01-t-invalid-utf8!
+            .{
+                .function_id = makeFnId(104),
+                .param_count = 0,
+                .reg_count = 3,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_str, .dst = 0, .imm32 = 1 },
+                    .{ .op = .str_view, .dst = 1, .a = 0 },
+                    .{ .op = .ret, .a = 1 },
+                },
+            },
+            // fn 5: ECS column read/write: pos[row] += vel[row]
+            .{
+                .function_id = makeFnId(105),
+                .param_count = 2, // r0 = chunk_idx, r1 = row
+                .reg_count = 6,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .ecs_col_get, .dst = 2, .a = 0, .b = 1, .imm32 = (0 << 16) | 0 }, // pos.x
+                    .{ .op = .ecs_col_get, .dst = 3, .a = 0, .b = 1, .imm32 = (1 << 16) | 0 }, // vel.x
+                    .{ .op = .add_f32, .dst = 4, .a = 2, .b = 3 },
+                    .{ .op = .ecs_col_set, .a = 0, .b = 1, .dst = 4, .imm32 = (0 << 16) | 0 },
+                    .{ .op = .ret, .a = 4 },
+                },
+            },
+            // fn 6: Attempt to write read-only ECS vel column -> traps r01-t-borrow-conflict!
+            .{
+                .function_id = makeFnId(106),
+                .param_count = 2,
+                .reg_count = 4,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_f32, .dst = 2, .imm32 = 0 },
+                    .{ .op = .ecs_col_set, .a = 0, .b = 1, .dst = 2, .imm32 = (1 << 16) | 0 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+        },
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, ABI_HASH);
+    defer mod.deinit();
+    try std.testing.expectEqual(bc.VERSION_V3, mod.version);
+    try std.testing.expectEqual(@as(usize, 2), mod.type_table.len);
+    try std.testing.expectEqual(@as(?u32, 3), mod.findFunctionByName("v3FullTest"));
+
+    const inst = try vm.VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    // 1. Live GC reclamation test: allocate 40 iterations x 7 heap objects = 280 dead objects -> ALL swept!
+    const g_res = inst.callFunction(makeFnId(100), &.{vm.TypedVal.fromI32(40)}, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, g_res.status);
+    try std.testing.expect(rt.gc.stats.live_bytes > 4000);
+    try rt.gc.collectMajorFull();
+    try std.testing.expectEqual(@as(usize, 0), rt.gc.stats.live_bytes);
+    try std.testing.expect(rt.gc.stats.objects_swept >= 280);
+
+    // 2. Plug HotDispatchHook into VmInstance (zero circular imports!)
+    const HookState = struct {
+        ver: u64 = 1,
+        ret_val: i32 = 55,
+        fn dispatch(ctx: *anyopaque, _: *vm.VmInstance, cell_id: u32, _: ?*@import("r06-gen-gc.zig").GcObject, _: []const vm.TypedVal, is_explicit_hot: bool) vm.HotDispatchResult {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            if (is_explicit_hot and cell_id == 777) {
+                return .{ .handled = true, .value = vm.TypedVal.fromI32(st.ret_val) };
+            }
+            return .{ .handled = false };
+        }
+        fn version(ctx: *anyopaque) u64 {
+            const st: *@This() = @ptrCast(@alignCast(ctx));
+            return st.ver;
+        }
+    };
+    var hst = HookState{};
+    inst.hot_dispatch_hook = .{ .ctx = &hst, .dispatch_fn = &HookState.dispatch, .version_fn = &HookState.version };
+
+    // First call with Derived (type 20): 200 + 55 + 11 + 1 + 1 + 6 = 274 (MethodInlineCache miss)
+    const v1 = inst.callFunction(makeFnId(103), &.{vm.TypedVal.fromI32(20)}, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, v1.status);
+    try std.testing.expectEqual(@as(i32, 274), v1.value.asI32());
+
+    // Second call with Derived (type 20): MethodInlineCache HIT!
+    const v2 = inst.callFunction(makeFnId(103), &.{vm.TypedVal.fromI32(20)}, .{}, null);
+    try std.testing.expectEqual(@as(i32, 274), v2.value.asI32());
+    var total_mc_hits: u64 = 0;
+    for (inst.method_caches) |mc| total_mc_hits += mc.hits;
+    try std.testing.expect(total_mc_hits >= 1);
+
+    // Hot-bump version & return value -> MethodInlineCache invalidates cleanly AND call_hot returns new value!
+    hst.ver = 2;
+    hst.ret_val = 100;
+    const v3 = inst.callFunction(makeFnId(103), &.{vm.TypedVal.fromI32(10)}, .{}, null); // Base: 100 + 100 + 11 + 1 + 0 + 6 = 218
+    try std.testing.expectEqual(@as(i32, 218), v3.value.asI32());
+    var total_mc_inv: u64 = 0;
+    for (inst.method_caches) |mc| total_mc_inv += mc.invalidations;
+    try std.testing.expect(total_mc_inv >= 1);
+
+    // 3. str_view on lone surrogate traps r01-t-invalid-utf8
+    const bad_sv = inst.callFunction(makeFnId(104), &.{}, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.trap, bad_sv.status);
+    try std.testing.expectEqualStrings("r01-t-invalid-utf8", bad_sv.code);
+
+    // 4. ECS column get/set on real SoA f32 arrays!
+    var pos_x = [_]f32{ 1.5, 10.0, 20.0 };
+    var vel_x = [_]f32{ 2.5, 3.0, 4.0 };
+    const cols = [_]vm.EcsColSlice{
+        .{ .ptr = std.mem.sliceAsBytes(&pos_x).ptr, .stride = @sizeOf(f32), .row_count = 3, .writable = true },
+        .{ .ptr = std.mem.sliceAsBytes(&vel_x).ptr, .stride = @sizeOf(f32), .row_count = 3, .writable = false },
+    };
+    const chunk_ctx = vm.EcsChunkContext{ .cols = &cols };
+    const cidx = try inst.registerEcsChunk(&chunk_ctx);
+    const ecs_res = inst.callFunction(makeFnId(105), &.{ vm.TypedVal.fromU32(cidx), vm.TypedVal.fromI32(1) }, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.ok, ecs_res.status);
+    try std.testing.expectEqual(@as(f32, 13.0), ecs_res.value.asF32());
+    try std.testing.expectEqual(@as(f32, 13.0), pos_x[1]);
+
+    // Write to read-only ECS column traps r01-t-borrow-conflict; OOB row traps r01-t-bounds!
+    const ecs_ro = inst.callFunction(makeFnId(106), &.{ vm.TypedVal.fromU32(cidx), vm.TypedVal.fromI32(0) }, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.trap, ecs_ro.status);
+    try std.testing.expectEqualStrings("r01-t-borrow-conflict", ecs_ro.code);
+
+    const ecs_oob = inst.callFunction(makeFnId(105), &.{ vm.TypedVal.fromU32(cidx), vm.TypedVal.fromI32(99) }, .{}, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.trap, ecs_oob.status);
+    try std.testing.expectEqualStrings("r01-t-bounds", ecs_oob.code);
 }

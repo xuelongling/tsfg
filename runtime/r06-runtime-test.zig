@@ -256,3 +256,123 @@ test "R06 Owned Multi-Function AOT StackMaps survive freed parse arena & Chained
     try std.testing.expectEqual(@as(u64, 1001), @as(*gc_mod.GcObject, @ptrFromInt(addr_caller_1)).scalars[0]);
     try std.testing.expectEqual(@as(u64, 2002), @as(*gc_mod.GcObject, @ptrFromInt(addr_callee_1)).scalars[0]);
 }
+
+test "R06 Canonical WTF-8 Strings: lone surrogates, surrogate-pair concat merge, split-pair slice, and strict UTF-8 StringView" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // 1. Lone high surrogate + lone low surrogate preserved individually, rejected by strict StringView
+    const hi_u16 = [_]u16{ 0xD83D };
+    const lo_u16 = [_]u16{ 0xDE80 };
+    var s_hi: ?*gc_mod.GcObject = try rt.allocStringU16(&hi_u16);
+    var s_lo: ?*gc_mod.GcObject = try rt.allocStringU16(&lo_u16);
+    try std.testing.expectEqual(@as(u32, 1), rt_mod.stringLenU16(s_hi.?));
+    try std.testing.expectEqual(@as(u16, 0xD83D), try rt_mod.stringCharCodeAt(s_hi.?, 0));
+    try std.testing.expectError(error.InvalidUtf8, rt_mod.stringToStrictView(s_hi.?));
+    try std.testing.expectError(error.InvalidUtf8, rt_mod.stringToStrictView(s_lo.?));
+
+    // 2. Canonical WTF-8 concat merges trailing lone high + leading lone low into valid 4-byte UTF-8 U+1F680!
+    var s_rocket: ?*gc_mod.GcObject = try rt.stringConcat(&s_hi, &s_lo);
+    try std.testing.expectEqual(@as(u32, 2), rt_mod.stringLenU16(s_rocket.?));
+    try std.testing.expectEqual(@as(usize, 4), s_rocket.?.bytes.len);
+    try std.testing.expectEqual(@as(u16, 0xD83D), try rt_mod.stringCharCodeAt(s_rocket.?, 0));
+    try std.testing.expectEqual(@as(u16, 0xDE80), try rt_mod.stringCharCodeAt(s_rocket.?, 1));
+    const sv_rocket = try rt_mod.stringToStrictView(s_rocket.?);
+    try std.testing.expectEqualSlices(u8, &.{ 0xF0, 0x9F, 0x9A, 0x80 }, sv_rocket.slice());
+
+    // 3. Slicing right in the middle of the surrogate pair yields lone high surrogate again!
+    const s_half = try rt.stringSlice(&s_rocket, 0, 1);
+    try std.testing.expectEqual(@as(u32, 1), rt_mod.stringLenU16(s_half));
+    try std.testing.expectEqual(@as(u16, 0xD83D), try rt_mod.stringCharCodeAt(s_half, 0));
+    try std.testing.expectError(error.InvalidUtf8, rt_mod.stringToStrictView(s_half));
+}
+
+test "R06 Unified GenGc: live reclamation of unreachable arrays/strings/closures/maps/sets/value_boxes + write barriers + OOM" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 64 * 1024, 4096);
+    defer rt.destroy();
+
+    try std.testing.expectEqual(@as(usize, 0), rt.gc.stats.live_bytes);
+
+    // 1. Allocate rooted old-gen container holding young children (exercises write barrier + remembered set!)
+    const h_map = try rt.handles.create(try rt.allocMap());
+    const h_set = try rt.handles.create(try rt.allocSet());
+    const h_arr = try rt.handles.create(try rt.allocArray(0, 4));
+    try rt.gc.collectMinor();
+    try rt.gc.collectMinor(); // Promote containers to pinned old generation!
+    const old_map = try rt.handles.resolve(h_map, null);
+    const old_set = try rt.handles.resolve(h_set, null);
+    const old_arr = try rt.handles.resolve(h_arr, null);
+    try std.testing.expectEqual(gc_mod.Generation.old, old_map.generation);
+    try std.testing.expectEqual(gc_mod.Generation.old, old_set.generation);
+    try std.testing.expectEqual(gc_mod.Generation.old, old_arr.generation);
+
+    // Insert young string key & young value box into old map/set/array
+    const k_str = try rt.allocStringUtf8("hero");
+    const v_box = try rt.allocValueBox(77, 1, 0);
+    v_box.scalars[0] = 9001;
+    var map_slot: ?*gc_mod.GcObject = old_map;
+    try rt.mapSet(&map_slot, rt_mod.TsfgVal.fromManaged(rt_mod.TAG_STRING, k_str), rt_mod.TsfgVal.fromManaged(rt_mod.TAG_REF, v_box));
+    var set_slot: ?*gc_mod.GcObject = old_set;
+    try rt.setAdd(&set_slot, rt_mod.TsfgVal.fromManaged(rt_mod.TAG_STRING, k_str));
+    var arr_slot: ?*gc_mod.GcObject = old_arr;
+    _ = try rt.arrayPush(&arr_slot, rt_mod.TsfgVal.fromManaged(rt_mod.TAG_REF, v_box));
+
+    // Minor GC MUST relocate young children & keep them reachable via old->young remembered set!
+    const k_addr0 = @intFromPtr(k_str);
+    try rt.gc.collectMinor();
+    const lookup_key = try rt.allocStringUtf8("hero");
+    const got_val = try rt_mod.R06Runtime.mapGet(try rt.handles.resolve(h_map, null), rt_mod.TsfgVal.fromManaged(rt_mod.TAG_STRING, lookup_key));
+    try std.testing.expectEqual(@as(u64, 9001), got_val.asGcPtr().?.scalars[0]);
+    try std.testing.expect(try rt_mod.R06Runtime.setHas(try rt.handles.resolve(h_set, null), rt_mod.TsfgVal.fromManaged(rt_mod.TAG_STRING, lookup_key)));
+    const arr_elem = try rt_mod.R06Runtime.arrayGet(try rt.handles.resolve(h_arr, null), 0);
+    try std.testing.expect(@intFromPtr(arr_elem.asGcPtr().?) != k_addr0);
+    try std.testing.expectEqual(@as(u64, 9001), arr_elem.asGcPtr().?.scalars[0]);
+
+    // 2. Allocate a burst of unreachable arrays, strings, closures, envs, maps, sets, value boxes
+    const bytes_baseline = rt.gc.stats.live_bytes;
+    for (0..30) |i| {
+        const tmp_arr = try rt.allocArray(4, 4);
+        _ = tmp_arr;
+        const tmp_str = try rt.allocStringUtf8("garbage-string-payload-0123456789");
+        _ = tmp_str;
+        var no_parent: ?*gc_mod.GcObject = null;
+        var tmp_env: ?*gc_mod.GcObject = try rt.allocEnv(2, &no_parent);
+        _ = try rt.allocClosure(@intCast(i), 0, &tmp_env);
+        _ = try rt.allocMap();
+        _ = try rt.allocSet();
+        _ = try rt.allocValueBox(99, 2, 0);
+    }
+    try std.testing.expect(rt.gc.stats.live_bytes > bytes_baseline + 8000);
+
+    // Release ALL handles & run full major GC -> ALL objects MUST be swept and live_bytes MUST drop to 0!
+    try rt.handles.release(h_map);
+    try rt.handles.release(h_set);
+    try rt.handles.release(h_arr);
+    try rt.gc.collectMajorFull();
+    try std.testing.expectEqual(@as(usize, 0), rt.gc.stats.live_bytes);
+    try std.testing.expectEqual(@as(usize, 0), rt.gc.stats.young_count);
+    try std.testing.expectEqual(@as(usize, 0), rt.gc.stats.old_count);
+    try std.testing.expect(rt.gc.stats.objects_swept >= 180);
+
+    // 3. Strict OOM enforcement on growing arrays & large strings under tight heap budget
+    const tight = try rt_mod.R06Runtime.create(alloc, 1024, 128);
+    defer tight.destroy();
+    const h_keep = try tight.handles.create(try tight.allocArray(0, 4));
+    var keep_slot: ?*gc_mod.GcObject = try tight.handles.resolve(h_keep, null);
+    _ = try tight.arrayPush(&keep_slot, rt_mod.TsfgVal.fromI32(12345));
+    var hit_oom = false;
+    for (0..200) |k| {
+        var cur: ?*gc_mod.GcObject = try tight.handles.resolve(h_keep, null);
+        _ = tight.arrayPush(&cur, rt_mod.TsfgVal.fromI32(@intCast(k))) catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            hit_oom = true;
+            break;
+        };
+    }
+    try std.testing.expect(hit_oom);
+    // Live array remains completely intact after OOM!
+    const kept = try tight.handles.resolve(h_keep, null);
+    try std.testing.expectEqual(@as(i32, 12345), (try rt_mod.R06Runtime.arrayGet(kept, 0)).asI32());
+}
