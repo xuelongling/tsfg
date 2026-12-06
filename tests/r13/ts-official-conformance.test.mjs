@@ -65,7 +65,7 @@ test('TS official suite: standard TypeScript number/boolean annotations & UTF-8 
     assert.equal(result.status, 'ok');
     assert.equal(result.i32, 42);
   } finally {
-    rmSync(outDir, { recursive: true, force: true });
+    rmSync(outDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 

@@ -619,6 +619,8 @@ typedef struct TsfgHostApi {
   int32_t  (*call_hot)(void *eng, uint32_t fn_id, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
   void     (*map_clear)(void *eng, void *map_obj);
   void     (*set_clear)(void *eng, void *set_obj);
+  uint32_t (*enter_nested_budget)(void *eng, uint64_t fuel, uint32_t rem_depth);
+  void     (*leave_nested_budget)(void *eng, uint32_t prev_max_depth);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
@@ -666,6 +668,8 @@ ${exportAttr} void tsfg_hot_bind_cell_map(const uint32_t *map, uint32_t count) {
 
 /* Forward every tsfg_rt_* symbol invoked by module.obj straight to the host's TsfgHostApi! */
 void tsfg_rt_reset_call(void *eng, uint64_t fuel, uint32_t max_depth) { if (g_host_api) g_host_api->reset_call(eng, fuel, max_depth); }
+uint32_t tsfg_rt_enter_nested_budget(void *eng, uint64_t fuel, uint32_t rem_depth) { return g_host_api ? g_host_api->enter_nested_budget(eng, fuel, rem_depth) : 64u; }
+void tsfg_rt_leave_nested_budget(void *eng, uint32_t prev_max_depth) { if (g_host_api) g_host_api->leave_nested_budget(eng, prev_max_depth); }
 int32_t tsfg_rt_fuel_step(void *eng, uint32_t cost) { return g_host_api ? g_host_api->fuel_step(eng, cost) : 13; }
 void tsfg_rt_set_trap(void *eng, int32_t trap_code) { if (g_host_api) g_host_api->set_trap(eng, trap_code); }
 int32_t tsfg_rt_get_trap(void *eng) { return g_host_api ? g_host_api->get_trap(eng) : 13; }

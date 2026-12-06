@@ -3061,34 +3061,42 @@ struct ModuleCompiler {
           emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
           return dst;
         }
-        if (e->op == "size") {
-          emit(OP_MAP_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
-          if (e->type == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
-        } else if (e->op == "clear") {
-          emit(OP_MAP_SIZE, dst, compileExpr(e->receiver.get()), 0, 1, sp);
-        } else if (e->op == "get" || e->op == "has" || e->op == "delete") {
-          if (e->args.size() < 1 || !e->args[0]) {
-            error = "r05-bytecode-invalid-map-op: map_op '" + e->op + "' requires 1 argument";
-            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-            return dst;
-          }
-          uint8_t op = (e->op == "get") ? OP_MAP_GET : (e->op == "has" ? OP_MAP_HAS : OP_MAP_DELETE);
-          emit(op, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
-        } else if (e->op == "set") {
-          if (e->args.size() < 2 || !e->args[0] || !e->args[1]) {
-            error = "r05-bytecode-invalid-map-op: map_op 'set' requires 2 arguments";
-            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-            return dst;
-          }
-          uint16_t m = compileExpr(e->receiver.get());
-          uint16_t k = compileExpr(e->args[0].get());
-          uint16_t v = compileExpr(e->args[1].get());
-          emit(OP_MAP_SET, v, m, k, 0, sp);
-          emit(OP_MOV, dst, m, 0, 0, sp);
-        } else {
+        const bool isRecvOnly = (e->op == "size" || e->op == "clear");
+        const bool isArg1Op = (e->op == "get" || e->op == "has" || e->op == "delete");
+        const bool isSetOp = (e->op == "set");
+        if (!isRecvOnly && !isArg1Op && !isSetOp) {
           error = "r05-bytecode-invalid-map-op: unsupported map_op '" + e->op + "'";
           emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
         }
+        if (isArg1Op && (e->args.size() < 1 || !e->args[0])) {
+          error = "r05-bytecode-invalid-map-op: map_op '" + e->op + "' requires 1 argument";
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        if (isSetOp && (e->args.size() < 2 || !e->args[0] || !e->args[1])) {
+          error = "r05-bytecode-invalid-map-op: map_op 'set' requires 2 arguments";
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        uint16_t recv = compileExpr(e->receiver.get());
+        std::pair<size_t, size_t> optBrs{0, 0};
+        if (e->optional) optBrs = emitOptNullCheck(recv, sp);
+        if (e->op == "size") {
+          emit(OP_MAP_SIZE, dst, recv, 0, 0, sp);
+          if (stripNullish(e->type) == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
+        } else if (e->op == "clear") {
+          emit(OP_MAP_SIZE, dst, recv, 0, 1, sp);
+        } else if (isArg1Op) {
+          uint8_t op = (e->op == "get") ? OP_MAP_GET : (e->op == "has" ? OP_MAP_HAS : OP_MAP_DELETE);
+          emit(op, dst, recv, compileExpr(e->args[0].get()), 0, sp);
+        } else {
+          uint16_t k = compileExpr(e->args[0].get());
+          uint16_t v = compileExpr(e->args[1].get());
+          emit(OP_MAP_SET, v, recv, k, 0, sp);
+          emit(OP_MOV, dst, recv, 0, 0, sp);
+        }
+        if (e->optional) finishOptNullCheck(dst, optBrs, sp);
         return dst;
       }
       if (e->kind == "set_op") {
@@ -3106,33 +3114,35 @@ struct ModuleCompiler {
           emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
           return dst;
         }
-        if (e->op == "size") {
-          emit(OP_SET_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
-          if (e->type == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
-        } else if (e->op == "clear") {
-          emit(OP_SET_SIZE, dst, compileExpr(e->receiver.get()), 0, 1, sp);
-        } else if (e->op == "add") {
-          if (e->args.size() < 1 || !e->args[0]) {
-            error = "r05-bytecode-invalid-set-op: set_op 'add' requires 1 argument";
-            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-            return dst;
-          }
-          uint16_t s = compileExpr(e->receiver.get());
-          uint16_t v = compileExpr(e->args[0].get());
-          emit(OP_SET_ADD, 0, s, v, 0, sp);
-          emit(OP_MOV, dst, s, 0, 0, sp);
-        } else if (e->op == "has" || e->op == "delete") {
-          if (e->args.size() < 1 || !e->args[0]) {
-            error = "r05-bytecode-invalid-set-op: set_op '" + e->op + "' requires 1 argument";
-            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-            return dst;
-          }
-          uint8_t op = (e->op == "has") ? OP_SET_HAS : OP_SET_DELETE;
-          emit(op, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
-        } else {
+        const bool isRecvOnly = (e->op == "size" || e->op == "clear");
+        const bool isArg1Op = (e->op == "add" || e->op == "has" || e->op == "delete");
+        if (!isRecvOnly && !isArg1Op) {
           error = "r05-bytecode-invalid-set-op: unsupported set_op '" + e->op + "'";
           emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
         }
+        if (isArg1Op && (e->args.size() < 1 || !e->args[0])) {
+          error = "r05-bytecode-invalid-set-op: set_op '" + e->op + "' requires 1 argument";
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        uint16_t recv = compileExpr(e->receiver.get());
+        std::pair<size_t, size_t> optBrs{0, 0};
+        if (e->optional) optBrs = emitOptNullCheck(recv, sp);
+        if (e->op == "size") {
+          emit(OP_SET_SIZE, dst, recv, 0, 0, sp);
+          if (stripNullish(e->type) == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
+        } else if (e->op == "clear") {
+          emit(OP_SET_SIZE, dst, recv, 0, 1, sp);
+        } else if (e->op == "add") {
+          uint16_t v = compileExpr(e->args[0].get());
+          emit(OP_SET_ADD, 0, recv, v, 0, sp);
+          emit(OP_MOV, dst, recv, 0, 0, sp);
+        } else {
+          uint8_t op = (e->op == "has") ? OP_SET_HAS : OP_SET_DELETE;
+          emit(op, dst, recv, compileExpr(e->args[0].get()), 0, sp);
+        }
+        if (e->optional) finishOptNullCheck(dst, optBrs, sp);
         return dst;
       }
       if (e->kind == "math_op") {

@@ -471,3 +471,57 @@ export function main(): i32 {
     'expected common_engine ABI to reject Map/Set fail-closed',
   );
 });
+
+test('Stdlib Parity (R6 Medium-1): Optional Chaining (?.) on Map and Set with null short-circuit & arg side-effect skip (VM === AOT)', async () => {
+  const src = `
+let sideEffects: i32 = 0;
+function bumpVal(): i32 {
+  sideEffects = sideEffects + 1;
+  return 99;
+}
+function bumpKey(): string {
+  sideEffects = sideEffects + 10;
+  return "never";
+}
+function maybeMap(live: boolean): Map<string, i32> | null {
+  return live ? new Map<string, i32>() : null;
+}
+function maybeSet(live: boolean): Set<i32> | null {
+  return live ? new Set<i32>() : null;
+}
+export function main(): i32 {
+  const mNull = maybeMap(false);
+  const sNull = maybeSet(false);
+  mNull?.clear();
+  sNull?.clear();
+  const szM = mNull?.size;
+  const szS = sNull?.size;
+  const gM = mNull?.get(bumpKey());
+  const hM = mNull?.has(bumpKey());
+  const dM = mNull?.delete(bumpKey());
+  const stM = mNull?.set(bumpKey(), bumpVal());
+  const aS = sNull?.add(bumpVal());
+  const hS = sNull?.has(bumpVal());
+  const dS = sNull?.delete(bumpVal());
+  if (sideEffects !== 0) return 1;
+  if (szM !== undefined || szS !== undefined || gM !== undefined) return 2;
+  if (hM !== undefined || dM !== undefined || stM !== undefined) return 3;
+  if (aS !== undefined || hS !== undefined || dS !== undefined) return 4;
+
+  const mLive = maybeMap(true);
+  const sLive = maybeSet(true);
+  mLive?.set("a", 20);
+  mLive?.set("b", 10);
+  sLive?.add(5);
+  sLive?.add(7);
+  if ((mLive?.size ?? -1) !== 2 || (mLive?.get("a") ?? -1) !== 20) return 5;
+  if (mLive?.has("b") !== true || mLive?.delete("b") !== true) return 6;
+  if ((sLive?.size ?? -1) !== 2 || sLive?.has(5) !== true || sLive?.delete(5) !== true) return 7;
+  const sumBefore: i32 = (mLive?.get("a") ?? 0) + (sLive?.has(7) ? 22 : 0);
+  mLive?.clear();
+  sLive?.clear();
+  if ((mLive?.size ?? -1) !== 0 || (sLive?.size ?? -1) !== 0) return 8;
+  return sumBefore;
+}`;
+  await assertVmAndAotParity(src, 'main', 42);
+});

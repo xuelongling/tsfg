@@ -348,6 +348,20 @@ pub export fn tsfg_rt_reset_call(handle: ?*anyopaque, fuel: u64, max_depth: u32)
     eng.aot.exc_val = TsfgVal.undef();
 }
 
+pub export fn tsfg_rt_enter_nested_budget(handle: ?*anyopaque, fuel: u64, rem_depth: u32) callconv(.c) u32 {
+    const eng = unwrapEngine(handle) orelse return 64;
+    const prev_max = eng.aot.max_depth;
+    eng.aot.fuel = fuel;
+    const capped = eng.aot.cur_depth +| rem_depth;
+    eng.aot.max_depth = @min(prev_max, capped);
+    return prev_max;
+}
+
+pub export fn tsfg_rt_leave_nested_budget(handle: ?*anyopaque, prev_max_depth: u32) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    eng.aot.max_depth = prev_max_depth;
+}
+
 pub export fn tsfg_rt_get_fuel(handle: ?*anyopaque) callconv(.c) u64 {
     const eng = unwrapEngine(handle) orelse return 0;
     return eng.aot.fuel;
@@ -1102,14 +1116,26 @@ pub export fn tsfg_rt_call_hot(
             @as([*]const hot_reload.TsfgVal, @ptrCast(args_ptr.?))[0..argc]
         else
             &.{};
-        if (eng.hot.attached_vm) |vm_inst| {
-            if (vm_inst.depth > 0) vm_inst.fuel = eng.aot.fuel;
-        }
         const rem_depth = eng.aot.max_depth -| eng.aot.cur_depth;
         if (rem_depth == 0) {
             eng.aot.setTrap(TRAP_DEPTH);
             return TRAP_DEPTH;
         }
+        var saved_vm_max_depth: u32 = 0;
+        var vm_depth_capped = false;
+        if (eng.hot.attached_vm) |vm_inst| {
+            if (vm_inst.depth > 0) {
+                vm_inst.fuel = eng.aot.fuel;
+                saved_vm_max_depth = vm_inst.limits.call_depth;
+                vm_inst.limits.call_depth = @min(saved_vm_max_depth, vm_inst.depth +| rem_depth);
+                vm_depth_capped = true;
+            }
+        }
+        defer if (vm_depth_capped) {
+            if (eng.hot.attached_vm) |vm_inst| {
+                vm_inst.limits.call_depth = saved_vm_max_depth;
+            }
+        };
         const res = eng.hot.invokeValWithLimits(actual_fn_id, unwrapObj(env_obj), hot_args, .{
             .semantic_fuel = eng.aot.fuel,
             .call_depth = rem_depth,
@@ -1250,6 +1276,8 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .call_hot = &tsfg_rt_call_hot,
     .map_clear = &tsfg_rt_map_clear,
     .set_clear = &tsfg_rt_set_clear,
+    .enter_nested_budget = &tsfg_rt_enter_nested_budget,
+    .leave_nested_budget = &tsfg_rt_leave_nested_budget,
 };
 
 // ============================================================================

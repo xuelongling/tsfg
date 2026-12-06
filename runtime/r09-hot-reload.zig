@@ -1691,10 +1691,21 @@ pub const HotReloadRuntime = struct {
                     const eng_ptr: ?*anyopaque = self.engine_handle orelse @as(?*anyopaque, self);
                     const use_host_api = (self.host_api != null and self.engine_handle != null);
                     const is_outer_native = (self.unified_call_depth == 0);
-                    if (use_host_api and is_outer_native) {
+                    var nested_prev_max_depth: u32 = 0;
+                    var entered_nested_budget = false;
+                    if (use_host_api) {
                         const api = self.host_api.?;
-                        api.reset_call(eng_ptr, limits.semantic_fuel, if (limits.call_depth == 0) 64 else limits.call_depth);
+                        const eff_depth = if (limits.call_depth == 0) 64 else limits.call_depth;
+                        if (is_outer_native) {
+                            api.reset_call(eng_ptr, limits.semantic_fuel, eff_depth);
+                        } else {
+                            nested_prev_max_depth = api.enter_nested_budget(eng_ptr, limits.semantic_fuel, eff_depth);
+                            entered_nested_budget = true;
+                        }
                     }
+                    defer if (entered_nested_budget) {
+                        self.host_api.?.leave_nested_budget(eng_ptr, nested_prev_max_depth);
+                    };
                     self.unified_call_depth += 1;
                     defer self.unified_call_depth -= 1;
                     const prev_np = self.active_native_patch;

@@ -128,6 +128,8 @@ int32_t tsfg_module_eval_i32(
 /* AOT Execution Context, Semantic Fuel, Traps & Managed Exceptions          */
 /* ========================================================================= */
 void tsfg_rt_reset_call(TsfgEngineHandle eng, uint64_t fuel, uint32_t max_depth);
+uint32_t tsfg_rt_enter_nested_budget(TsfgEngineHandle eng, uint64_t fuel, uint32_t rem_depth);
+void tsfg_rt_leave_nested_budget(TsfgEngineHandle eng, uint32_t prev_max_depth);
 uint64_t tsfg_rt_get_fuel(TsfgEngineHandle eng);
 int32_t tsfg_rt_fuel_step(TsfgEngineHandle eng, uint32_t cost);
 void tsfg_rt_set_trap(TsfgEngineHandle eng, int32_t trap_code);
@@ -281,6 +283,8 @@ typedef struct TsfgHostApi {
     int32_t  (*call_hot)(TsfgEngineHandle eng, uint32_t fn_id, void* env_obj, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
     void     (*map_clear)(TsfgEngineHandle eng, void* map_obj);
     void     (*set_clear)(TsfgEngineHandle eng, void* set_obj);
+    uint32_t (*enter_nested_budget)(TsfgEngineHandle eng, uint64_t fuel, uint32_t rem_depth);
+    void     (*leave_nested_budget)(TsfgEngineHandle eng, uint32_t prev_max_depth);
 } TsfgHostApi;
 
 #ifdef __cplusplus

@@ -2178,3 +2178,155 @@ export function clearCb(): i32 {
     }
   }
 });
+
+test('R09 Final R6 Regressions (High-1): Nested Native->VM->Native Shared Semantic Fuel (Zero Recharge) & Combined Cross-Tier Call-Depth Limits', async () => {
+  const v1 = `
+let gCb: ((n: i32) => i32) | null = null;
+let gDone: i32 = 0;
+
+export function nativeLeaf(n: i32): i32 {
+  let s: i32 = 0;
+  for (let i: i32 = 0; i < n; i = i + 1) {
+    s = s + 1;
+  }
+  return s;
+}
+
+export function nativeTick(x: i32): i32 {
+  return x + 1;
+}
+
+export function vmMid(a: i32, b: i32): i32 {
+  let s: i32 = 0;
+  for (let i: i32 = 0; i < a; i = i + 1) {
+    s = s + 1;
+  }
+  return s + nativeLeaf(b);
+}
+
+export function vmLoop(iters: i32): i32 {
+  gDone = 0;
+  let total: i32 = 0;
+  for (let i: i32 = 0; i < iters; i = i + 1) {
+    let inner: i32 = 0;
+    for (let j: i32 = 0; j < 20; j = j + 1) {
+      inner = inner + 1;
+    }
+    total = total + nativeTick(inner);
+    gDone = gDone + 1;
+  }
+  return total;
+}
+
+export function setClosure(a: i32): i32 {
+  if (a < 0) {
+    gCb = null;
+    return 0;
+  }
+  const tmp: i32[] = [a];
+  gCb = null;
+  return tmp[0];
+}
+
+export function nativeRec(n: i32): i32 {
+  if (n <= 0) return 1;
+  return 1 + nativeRec(n - 1);
+}
+
+export function vmRec(vmDepth: i32, natDepth: i32): i32 {
+  if (vmDepth <= 1) return nativeRec(natDepth);
+  return 1 + vmRec(vmDepth - 1, natDepth);
+}
+
+export function entryFuelMid(a: i32, b: i32): i32 {
+  return vmMid(a, b);
+}
+
+export function entryFuelClosure(b: i32): i32 {
+  const cb = gCb;
+  if (cb === null) return -1;
+  return cb(b);
+}
+
+export function entryFuelLoop(iters: i32): i32 {
+  return vmLoop(iters);
+}
+
+export function entryDepth(vmDepth: i32, natDepth: i32): i32 {
+  return vmRec(vmDepth, natDepth);
+}
+
+export function readDone(): i32 {
+  return gDone;
+}
+`;
+
+  // Patch setClosure on patch_bytecode so it creates a newly added capturing patch_bytecode closure calling nativeLeaf
+  const v2Bc = v1.replace(
+    '  const tmp: i32[] = [a];\n  gCb = null;\n  return tmp[0];',
+    '  gCb = (b: i32): i32 => {\n    let s: i32 = 0;\n    for (let i: i32 = 0; i < a; i = i + 1) { s = s + 1; }\n    return s + nativeLeaf(b);\n  };\n  return a;',
+  );
+
+  // Patch all outer entries & inner native leaves/recursion to patch_native (leaving vmMid, vmLoop, vmRec & closure on bytecode!)
+  const v3Native = v2Bc
+    .replace('export function nativeLeaf(n: i32): i32 {\n  let s: i32 = 0;', 'export function nativeLeaf(n: i32): i32 {\n  let s: i32 = 0;\n  if (n < 0) return 0;')
+    .replace('return x + 1;', 'return x + 2;')
+    .replace('if (n <= 0) return 1;', 'if (n <= 0) return 2;')
+    .replace('return vmMid(a, b);', 'return vmMid(a, b) + 0;')
+    .replace('return cb(b);', 'return cb(b) + 0;')
+    .replace('return vmLoop(iters);', 'return vmLoop(iters) + 0;')
+    .replace('return vmRec(vmDepth, natDepth);', 'return vmRec(vmDepth, natDepth) + 0;');
+
+  const workDir = path.join(resolveTempDir('r09-r6-nested-budget'), `run_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    await session.start(v1);
+    const p2 = await session.applySourceUpdate(v2Bc, { tier: 'bytecode' });
+    assert.equal(p2.status, 'patched', JSON.stringify(p2));
+    assert.equal((await session.call('setClosure', ['40'])).i32, 40);
+
+    const p3 = await session.applySourceUpdate(v3Native, { tier: 'native' });
+    assert.equal(p3.status, 'patched', JSON.stringify(p3));
+
+    // 1. Native -> base_bytecode (40 iters) -> Native (30 iters) with fuel=50 MUST trap r01-t-fuel!
+    const fMidLow = await session.call('entryFuelMid', ['40', '30'], { fuel: 50 });
+    assert.equal(fMidLow.ok, false, JSON.stringify(fMidLow));
+    assert.equal(fMidLow.status, 'trap', JSON.stringify(fMidLow));
+    assert.equal(fMidLow.code, 'r01-t-fuel', JSON.stringify(fMidLow));
+    const fMidOk = await session.call('entryFuelMid', ['40', '30'], { fuel: 500 });
+    assert.equal(fMidOk.ok, true, JSON.stringify(fMidOk));
+    assert.equal(fMidOk.i32, 70);
+
+    // 2. Native -> patch_bytecode closure (40 iters) -> Native (30 iters) with fuel=50 MUST trap r01-t-fuel!
+    const fClLow = await session.call('entryFuelClosure', ['30'], { fuel: 50 });
+    assert.equal(fClLow.ok, false, JSON.stringify(fClLow));
+    assert.equal(fClLow.status, 'trap', JSON.stringify(fClLow));
+    assert.equal(fClLow.code, 'r01-t-fuel', JSON.stringify(fClLow));
+    const fClOk = await session.call('entryFuelClosure', ['30'], { fuel: 500 });
+    assert.equal(fClOk.ok, true, JSON.stringify(fClOk));
+    assert.equal(fClOk.i32, 70);
+
+    // 3. Loop recharge prevention: Native -> vmLoop (10 iters * 20 ops calling nativeTick) with fuel=100 MUST trap r01-t-fuel!
+    const fLoopLow = await session.call('entryFuelLoop', ['10'], { fuel: 100 });
+    assert.equal(fLoopLow.ok, false, JSON.stringify(fLoopLow));
+    assert.equal(fLoopLow.status, 'trap', JSON.stringify(fLoopLow));
+    assert.equal(fLoopLow.code, 'r01-t-fuel', JSON.stringify(fLoopLow));
+    const doneCount = (await session.call('readDone', [])).i32;
+    assert.ok(doneCount < 10, `expected loop to trap before 10 iterations, got gDone=${doneCount}`);
+
+    // 4. Combined cross-tier call depth: Native (1) -> vmRec (40) -> nativeRec (30) = 72 > 64 MUST trap r01-t-depth!
+    const dTrap = await session.call('entryDepth', ['40', '30']);
+    assert.equal(dTrap.ok, false, JSON.stringify(dTrap));
+    assert.equal(dTrap.status, 'trap', JSON.stringify(dTrap));
+    assert.equal(dTrap.code, 'r01-t-depth', JSON.stringify(dTrap));
+
+    // 5. Clean recovery after nested fuel/depth traps (within budget: 1 + 20 + 21 = 42 <= 64)
+    const dOk = await session.call('entryDepth', ['20', '20']);
+    assert.equal(dOk.ok, true, JSON.stringify(dOk));
+    // 19 vmRec frames + 20 nativeRec frames + base 2 = 41
+    assert.equal(dOk.i32, 41);
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
