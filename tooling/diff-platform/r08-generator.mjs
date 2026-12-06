@@ -153,12 +153,12 @@ export function evalIndependentOracle(mod, arg0, arg1) {
     } else if (op.op === 'tsfg.div_i32') {
       const l = env.get(op.operands[0]);
       const r = env.get(op.operands[1]);
-      if (r === 0 || (l === -2147483648 && r === -1)) return { kind: 'i32', trap: 3, value: 0 };
-      env.set(op.result, Math.trunc(l / r) | 0);
+      if (r === 0) return { kind: 'i32', trap: 3, value: 0 };
+      env.set(op.result, (l === -2147483648 && r === -1) ? -2147483648 : (Math.trunc(l / r) | 0));
     } else if (op.op === 'tsfg.rem_i32') {
       const l = env.get(op.operands[0]);
       const r = env.get(op.operands[1]);
-      if (r === 0) return { kind: 'i32', trap: 3, value: 0 };
+      if (r === 0) return { kind: 'i32', trap: 14, value: 0 };
       env.set(op.result, l === -2147483648 && r === -1 ? 0 : (l % r) | 0);
     } else if (op.op === 'tsfg.add_f64' || op.op === 'tsfg.sub_f64' || op.op === 'tsfg.mul_f64' || op.op === 'tsfg.div_f64') {
       const l = f64HexToNum(env.get(op.operands[0]));
@@ -358,15 +358,30 @@ export function generateSeededTsProgram(seed, opts = {}) {
       return { seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i64', oracle };
     }
 
+    if (variant === 'math_nan') {
+      const source = `export function entry(a: i32, b: i32): f64 {
+  const zero: f64 = toF64(a - a);
+  const nanv: f64 = zero / zero;
+  const x: f64 = Math.min(nanv, toF64(b));
+  const y: f64 = Math.max(toF64(b), nanv);
+  return x + y;
+}
+`;
+      return {
+        seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'f64',
+        oracle: { status: 'ok', returnKind: 'f64', f64Bits: CANON_NAN_HEX },
+      };
+    }
+
     // Default `mixed_int_float`: exercises ALL scalar widths i8, u8, i16, u16, i32, u32, i64, u64, f32, f64!
     const sh = 1 + (rng() % 5);
     const uDiv = 2 + (rng() % 7);
     const source = `export function entry(a: i32, b: i32): i32 {
-  const s8: i8 = toI8(a + 120);
-  const z8: u8 = toU8(b + 250);
-  const s16: i16 = toI16(a * 400 + b);
-  const z16: u16 = toU16(b * 900 + 65000);
-  const u32v: u32 = toU32(a) + 4000000000;
+  const s8: i8 = wrapI8(a + 120);
+  const z8: u8 = wrapU8(b + 250);
+  const s16: i16 = wrapI16(a * 400 + b);
+  const z16: u16 = wrapU16(b * 900 + 65000);
+  const u32v: u32 = wrapU32(a) + 4000000000;
   const uq: u32 = u32v / ${uDiv};
   const ur: u32 = u32v % ${uDiv};
   const w64: i64 = toI64(a) * toI64(100000) + toI64(b);
@@ -374,7 +389,7 @@ export function generateSeededTsProgram(seed, opts = {}) {
   const f32v: f32 = toF32(a) * toF32(1.5) + toF32(0.5);
   const f64v: f64 = toF64(b) * 2.25 - 0.5;
   let acc: i32 = toI32(s8) + toI32(z8) + toI32(s16) + toI32(z16);
-  acc = acc + toI32(uq) + toI32(ur);
+  acc = acc + wrapI32(uq) + wrapI32(ur);
   acc = acc + ((a << ${sh}) ^ (b >> 1));
   if (w64 > toI64(0)) { acc = acc + 11; }
   if (u64v > toU64(5000000000)) { acc = acc + 17; }
@@ -493,6 +508,42 @@ export function entry(a: i32, b: i32): i32 {
   if (category === 'arrays') {
     const aIn = wrapI32(opts.args?.[0] ?? ((rng() % 60) - 30));
     const bIn = wrapI32(opts.args?.[1] ?? ((rng() % 30) + 1));
+    if (opts.variant === 'collections') {
+      const source = `export function entry(a: i32, b: i32): i32 {
+  const arr: i32[] = [10, 20, 30];
+  const popped: i32 = arr.pop() ?? 0;
+  let acc: i32 = popped * 100 + toI32(arr.length);
+  const m: Map<i32, i32> = new Map<i32, i32>();
+  m.set(1, a);
+  m.set(2, b);
+  if (m.has(1)) { acc = acc + (m.get(1) ?? 0); }
+  if (m.delete(2)) { acc = acc + 10; }
+  if (!m.has(2)) { acc = acc + m.size * 5; }
+  const s: Set<i32> = new Set<i32>();
+  s.add(a);
+  s.add(b);
+  if (s.has(a)) { acc = acc + 3; }
+  if (s.delete(a)) { acc = acc + 7; }
+  if (!s.has(a)) { acc = acc + s.size * 2; }
+  return acc;
+}
+`;
+      const popped = 30;
+      const arrLenAfterPop = 2;
+      const mSet = new Map([[1, aIn], [2, bIn]]);
+      let acc = wrapI32(popped * 100 + arrLenAfterPop);
+      if (mSet.has(1)) acc = wrapI32(acc + (mSet.get(1) ?? 0));
+      if (mSet.delete(2)) acc = wrapI32(acc + 10);
+      if (!mSet.has(2)) acc = wrapI32(acc + mSet.size * 5);
+      const sSet = new Set([aIn, bIn]);
+      if (sSet.has(aIn)) acc = wrapI32(acc + 3);
+      if (sSet.delete(aIn)) acc = wrapI32(acc + 7);
+      if (!sSet.has(aIn)) acc = wrapI32(acc + sSet.size * 2);
+      return {
+        seed, category, variant: 'collections', entry, source, args: [aIn, bIn], returnKind: 'i32',
+        oracle: { status: 'ok', returnKind: 'i32', i32: acc },
+      };
+    }
     const c0 = 10 + (rng() % 40);
     const c1 = 20 + (rng() % 40);
     const source = `function sumWindow(xs: i32[], start: u32, len: u32): i32 {
@@ -638,11 +689,23 @@ export function entry(a: i32, b: i32): i32 {
 `;
       return {
         seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i32',
-        oracle: { status: 'trap', returnKind: 'i32' },
+        oracle: { status: 'trap', returnKind: 'i32', trapKind: 'divide_zero' },
       };
     }
 
-    if (variant === 'trap_min_div') {
+    if (variant === 'trap_rem0') {
+      const source = `export function entry(a: i32, b: i32): i32 {
+  const z: i32 = b - b;
+  return a % z;
+}
+`;
+      return {
+        seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i32',
+        oracle: { status: 'trap', returnKind: 'i32', trapKind: 'remainder_zero' },
+      };
+    }
+
+    if (variant === 'trap_min_div' || variant === 'min_div_wrap') {
       const source = `export function entry(a: i32, b: i32): i32 {
   try {
     return a / b;
@@ -651,9 +714,10 @@ export function entry(a: i32, b: i32): i32 {
   }
 }
 `;
+      // M2 R01 spec: INT32_MIN / -1 wraps to INT32_MIN across VM and AOT!
       return {
         seed, category, variant, entry, source, args: [-2147483648, -1], returnKind: 'i32',
-        oracle: { status: 'trap', returnKind: 'i32' },
+        oracle: { status: 'ok', returnKind: 'i32', i32: -2147483648 },
       };
     }
 
@@ -665,7 +729,31 @@ export function entry(a: i32, b: i32): i32 {
 `;
       return {
         seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i32',
-        oracle: { status: 'trap', returnKind: 'i32' },
+        oracle: { status: 'trap', returnKind: 'i32', trapKind: 'shift_count' },
+      };
+    }
+
+    if (variant === 'trap_checked_narrow') {
+      const source = `export function entry(a: i32, b: i32): i32 {
+  const x: i8 = toI8(1000 + a - a);
+  return toI32(x) + b;
+}
+`;
+      return {
+        seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i32',
+        oracle: { status: 'trap', returnKind: 'i32', trapKind: 'narrow' },
+      };
+    }
+
+    if (variant === 'trap_checked_float') {
+      const source = `export function entry(a: i32, b: i32): i32 {
+  const big: f64 = 1e20 + toF64(a);
+  return toI32(big) + b;
+}
+`;
+      return {
+        seed, category, variant, entry, source, args: [aIn, bIn], returnKind: 'i32',
+        oracle: { status: 'trap', returnKind: 'i32', trapKind: 'narrow' },
       };
     }
 
@@ -677,7 +765,7 @@ export function entry(a: i32, b: i32): i32 {
 `;
     return {
       seed, category, variant: 'trap_nonnull', entry, source, args: [1, bIn], returnKind: 'i32',
-      oracle: { status: 'trap', returnKind: 'i32' },
+      oracle: { status: 'trap', returnKind: 'i32', trapKind: 'narrow' },
     };
   }
 

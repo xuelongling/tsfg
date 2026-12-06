@@ -452,6 +452,25 @@ struct SpirvKernelBuilder {
     return blk && !blk->empty() && blk->back().hasTrait<mlir::OpTrait::IsTerminator>();
   }
 
+  bool stmtContainsLoopJump(const HirStmt &s) const {
+    if (s.kind == "break" || s.kind == "continue") return true;
+    if (s.kind == "while" || s.kind == "for" || s.kind == "do_while") return false;
+    if (s.kind == "if") {
+      return stmtsContainLoopJump(s.thenStmts) || stmtsContainLoopJump(s.elseStmts);
+    }
+    if (s.kind == "block" || s.kind == "labeled") {
+      return stmtsContainLoopJump(s.body);
+    }
+    return false;
+  }
+
+  bool stmtsContainLoopJump(const std::vector<HirStmt> &stmts) const {
+    for (const auto &s : stmts) {
+      if (stmtContainsLoopJump(s)) return true;
+    }
+    return false;
+  }
+
   void lowerStmt(const HirStmt &s) {
     if (!error.empty()) return;
     if (blockTerminated(b.getInsertionBlock())) return;
@@ -490,6 +509,47 @@ struct SpirvKernelBuilder {
       mlir::Value cond = lowerExpr(s.cond.get());
       if (!cond) return;
       cond = coerceValue(cond, s.cond ? s.cond->type : "bool", "bool");
+
+      // When inside a `spirv.mlir.loop` and a branch executes `break` or `continue`,
+      // emit flat blocks directly inside the enclosing loop region (before `continueBlk`)
+      // so branches target `continueBlk` / `mergeBlk` legally within the SAME MLIR region!
+      if (!loopBlocks.empty() &&
+          (stmtsContainLoopJump(s.thenStmts) || stmtsContainLoopJump(s.elseStmts))) {
+        mlir::Block *continueBlk = loopBlocks.back().first;
+        mlir::Region *loopRegion = continueBlk->getParent();
+        mlir::Block *thenBlk = new mlir::Block();
+        mlir::Block *elseBlk = s.elseStmts.empty() ? nullptr : new mlir::Block();
+        mlir::Block *afterIfBlk = new mlir::Block();
+        loopRegion->getBlocks().insert(continueBlk->getIterator(), thenBlk);
+        if (elseBlk) loopRegion->getBlocks().insert(continueBlk->getIterator(), elseBlk);
+        loopRegion->getBlocks().insert(continueBlk->getIterator(), afterIfBlk);
+
+        spv::BranchConditionalOp::create(b, loc, cond, thenBlk, mlir::ValueRange{},
+                                           elseBlk ? elseBlk : afterIfBlk, mlir::ValueRange{});
+
+        b.setInsertionPointToStart(thenBlk);
+        lowerStmts(s.thenStmts);
+        if (!error.empty()) return;
+        if (!blockTerminated(b.getInsertionBlock())) spv::BranchOp::create(b, loc, afterIfBlk);
+
+        if (elseBlk) {
+          b.setInsertionPointToStart(elseBlk);
+          lowerStmts(s.elseStmts);
+          if (!error.empty()) return;
+          if (!blockTerminated(b.getInsertionBlock())) spv::BranchOp::create(b, loc, afterIfBlk);
+        }
+
+        if (afterIfBlk->use_empty()) {
+          // Both branches unconditionally terminated (`break`/`continue`/`return`): drop dead merge block.
+          mlir::Block *lastTermBlk = b.getInsertionBlock();
+          afterIfBlk->erase();
+          b.setInsertionPointToEnd(lastTermBlk);
+        } else {
+          b.setInsertionPointToStart(afterIfBlk);
+        }
+        return;
+      }
+
       auto selOp = spv::SelectionOp::create(b, loc, spv::SelectionControl::None);
       selOp.addMergeBlock(b);
       mlir::Block *mergeBlk = selOp.getMergeBlock();

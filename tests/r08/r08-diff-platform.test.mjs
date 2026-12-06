@@ -77,6 +77,10 @@ test('R08 5-Way Seeded Differential Campaign (Oracle === VM unfused === VM fused
         true,
         `Seed ${c.seed} (${c.kind}) failed 5-way differential check: ${res.verdict.mismatches.join('; ')}`,
       );
+      // Confirm ALL 4 backends (including BOTH VM tiers for f64!) ran and matched Oracle!
+      for (const tier of ['vm_unfused', 'vm_fused', 'aot_o0', 'aot_o2']) {
+        assert.ok(res.backends[tier], `Seed ${c.seed} (${c.kind}) missing tier ${tier}`);
+      }
     }
 
     // Replay permanent checked-in regression artifact across all 5 targets!
@@ -160,17 +164,22 @@ test('R08 Real R01 TypeScript 5-Way Differential Campaign (VM unfused === VM fus
       { category: 'scalars', variant: 'strict_f64', seed: 303 }, // includes canonical qNaN seed
       { category: 'scalars', variant: 'strict_f32', seed: 304 },
       { category: 'scalars', variant: 'wide_i64', seed: 305 },
+      { category: 'scalars', variant: 'math_nan', seed: 306 },
       { category: 'classes', seed: 401 },
       { category: 'closures', seed: 501 },
       { category: 'arrays', seed: 601 },
+      { category: 'arrays', variant: 'collections', seed: 602 },
       { category: 'strings', variant: 'string_return', seed: 701 },
       { category: 'strings', variant: 'string_metrics', seed: 702 },
       { category: 'exceptions_traps', variant: 'caught', seed: 801 },
       { category: 'exceptions_traps', variant: 'uncaught', seed: 802 },
       { category: 'exceptions_traps', variant: 'trap_div0', seed: 803 },
-      { category: 'exceptions_traps', variant: 'trap_min_div', seed: 804 },
-      { category: 'exceptions_traps', variant: 'trap_shift', seed: 805 },
-      { category: 'exceptions_traps', variant: 'trap_nonnull', seed: 806 },
+      { category: 'exceptions_traps', variant: 'trap_rem0', seed: 804 },
+      { category: 'exceptions_traps', variant: 'min_div_wrap', seed: 805 },
+      { category: 'exceptions_traps', variant: 'trap_shift', seed: 806 },
+      { category: 'exceptions_traps', variant: 'trap_nonnull', seed: 807 },
+      { category: 'exceptions_traps', variant: 'trap_checked_narrow', seed: 808 },
+      { category: 'exceptions_traps', variant: 'trap_checked_float', seed: 809 },
       { category: 'control_flow', seed: 901 },
     ];
 
@@ -197,12 +206,17 @@ test('R08 Real R01 TypeScript 5-Way Differential Campaign (VM unfused === VM fus
       }
     }
 
-    // Negative check on strict TS comparator: trap MUST NEVER match managed_exception!
+    // Negative check on strict TS comparator: trap MUST NEVER match managed_exception OR a different trapKind!
     const trapVsExc = compareStrictTsOutcomes(
-      { status: 'trap', returnKind: 'i32' },
+      { status: 'trap', returnKind: 'i32', trapKind: 'divide_zero' },
       { vm_fused: { status: 'managed_exception', returnKind: 'i32', excI32: 1 } },
     );
     assert.equal(trapVsExc.ok, false);
+    const trapKindMismatch = compareStrictTsOutcomes(
+      { status: 'trap', returnKind: 'i32', trapKind: 'divide_zero' },
+      { aot_release_o2: { status: 'trap', returnKind: 'i32', trapKind: 'shift_count' } },
+    );
+    assert.equal(trapKindMismatch.ok, false);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

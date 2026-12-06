@@ -50,8 +50,27 @@ export function queryLlvmDataLayoutAbi(payloadObj, opts = {}) {
   const coreExe = resolveCoreIrExe(opts.core);
   const args = ['--tsfg-unified-v1', '--emit=abi'];
   if (opts.triple) args.push(`--target=${opts.triple}`);
+  let normalized = payloadObj;
+  if (!Buffer.isBuffer(payloadObj) && typeof payloadObj !== 'string') {
+    if (Array.isArray(payloadObj)) {
+      normalized = {
+        kind: 'tsfg.abi-layout-request',
+        triple: opts.triple ?? WINDOWS_X64_TARGET.triple,
+        types: payloadObj,
+      };
+    } else if (payloadObj && typeof payloadObj === 'object' && !payloadObj.kind && !payloadObj.schemaVersion && !payloadObj.program && Array.isArray(payloadObj.types) && !payloadObj.functions) {
+      normalized = {
+        kind: 'tsfg.abi-layout-request',
+        triple: payloadObj.triple ?? opts.triple ?? WINDOWS_X64_TARGET.triple,
+        ...payloadObj,
+      };
+    }
+  }
+  const inputBuf = Buffer.isBuffer(normalized)
+    ? normalized
+    : Buffer.from(typeof normalized === 'string' ? normalized : JSON.stringify(normalized), 'utf8');
   const res = spawnSync(coreExe, args, {
-    input: Buffer.isBuffer(payloadObj) ? payloadObj : Buffer.from(JSON.stringify(payloadObj), 'utf8'),
+    input: inputBuf,
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
   });

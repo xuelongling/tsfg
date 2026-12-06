@@ -186,8 +186,33 @@ struct BorrowVerifier {
   const VerifiedEffects &effs;
   std::vector<HirDiagnostic> &diags;
 
-  // spanVarName -> ownerVarName ("" means anonymous/parameter owner)
+  // spanVarName -> canonical root ownerVarName ("" means anonymous/parameter owner)
   std::map<std::string, std::string> spanOwners;
+  // localVarName -> aliased localVarName (tracks `let alias = arr;` and reassignments!)
+  std::map<std::string, std::string> varAliases;
+
+  std::string rootOwner(llvm::StringRef name) const {
+    if (name.empty()) return "";
+    std::string cur = name.str();
+    for (int hop = 0; hop < 32; ++hop) {
+      auto it = varAliases.find(cur);
+      if (it == varAliases.end() || it->second.empty() || it->second == cur) break;
+      cur = it->second;
+    }
+    return cur;
+  }
+
+  static std::string unwrapLocalName(const HirExpr *e) {
+    while (e) {
+      if (e->kind == "local") return e->name;
+      if ((e->kind == "cast" || e->kind == "non_null") && e->left) {
+        e = e->left.get();
+        continue;
+      }
+      break;
+    }
+    return "";
+  }
 
   void checkExpr(const HirExpr *e, const std::set<std::string> &liveAfter) {
     if (!e) return;
@@ -227,11 +252,13 @@ struct BorrowVerifier {
         }
       }
     }
-    // 3. Structural mutation of an array while a span borrowing it is live after this expression!
+    // 3. Structural mutation of an array (or any local alias of it) while a span borrowing it is live!
     auto checkMutationOfOwner = [&](llvm::StringRef ownerName, const HirSpan &sp) {
+      std::string mutRoot = rootOwner(ownerName);
       for (const auto &[spanVar, borrowedOwner] : spanOwners) {
         if (!liveAfter.count(spanVar)) continue;
-        if (borrowedOwner.empty() || ownerName.empty() || borrowedOwner == ownerName) {
+        std::string borrowedRoot = rootOwner(borrowedOwner);
+        if (borrowedRoot.empty() || mutRoot.empty() || borrowedRoot == mutRoot) {
           addDiag(diags, "r03-span-mut-conflict", "r01-spans", "borrow",
                   "cannot structurally mutate borrowed container '" + ownerName.str() +
                       "' while span '" + spanVar + "' is still live",
@@ -240,27 +267,29 @@ struct BorrowVerifier {
       }
     };
     if (e->kind == "arr_op" && isStructurallyMutatingArrOp(e->op)) {
-      std::string owner = (e->receiver && e->receiver->kind == "local") ? e->receiver->name : "";
+      std::string owner = unwrapLocalName(e->receiver.get());
       checkMutationOfOwner(owner, e->span);
     }
     if (e->kind == "prop_set" && e->name == "length" && e->receiver && isArrayType(e->receiver->type)) {
-      std::string owner = (e->receiver->kind == "local") ? e->receiver->name : "";
+      std::string owner = unwrapLocalName(e->receiver.get());
       checkMutationOfOwner(owner, e->span);
     }
     // 4. Interprocedural mutation conflict on direct call: if callee structurally mutates arrays
-    //    and receives a borrowed owner (or we have an active span on any arg).
+    //    and receives a borrowed owner (or any alias of it).
     if (e->kind == "call" || e->kind == "method_call") {
       bool calleeMutates = false;
       auto it = effs.mutatesArrayStructByFn.find(e->target);
       if (it != effs.mutatesArrayStructByFn.end()) calleeMutates = it->second;
       if (calleeMutates) {
         for (const auto &a : e->args) {
-          if (a && a->kind == "local" && isArrayType(a->type)) {
-            checkMutationOfOwner(a->name, e->span);
+          std::string argLocal = unwrapLocalName(a.get());
+          if (!argLocal.empty() && a && isArrayType(a->type)) {
+            checkMutationOfOwner(argLocal, e->span);
           }
         }
-        if (e->receiver && e->receiver->kind == "local" && isArrayType(e->receiver->type)) {
-          checkMutationOfOwner(e->receiver->name, e->span);
+        std::string recvLocal = unwrapLocalName(e->receiver.get());
+        if (!recvLocal.empty() && e->receiver && isArrayType(e->receiver->type)) {
+          checkMutationOfOwner(recvLocal, e->span);
         }
       }
     }
@@ -273,6 +302,27 @@ struct BorrowVerifier {
     checkExpr(e->receiver.get(), liveAfter);
     for (const auto &a : e->args) checkExpr(a.get(), liveAfter);
     for (const auto &p : e->props) checkExpr(p.value.get(), liveAfter);
+
+    // Track local alias & span reassignments (`alias = arr;`) after checking RHS.
+    if (e->kind == "assign" && (e->op.empty() || e->op == "=") && e->left && e->left->kind == "local") {
+      const std::string &lhsName = e->left->name;
+      std::string rhsLocal = unwrapLocalName(e->right.get());
+      if (e->right && (e->right->kind == "read_span" || e->right->kind == "mut_span")) {
+        std::string rec = unwrapLocalName(e->right->receiver.get());
+        spanOwners[lhsName] = rootOwner(rec);
+        varAliases.erase(lhsName);
+      } else if (e->right && isNonEscapingViewType(e->right->type)) {
+        auto it = spanOwners.find(rhsLocal);
+        spanOwners[lhsName] = (it != spanOwners.end()) ? it->second : "";
+        varAliases.erase(lhsName);
+      } else if (!rhsLocal.empty()) {
+        std::string r = rootOwner(rhsLocal);
+        if (r != lhsName) varAliases[lhsName] = r;
+        else varAliases.erase(lhsName);
+      } else {
+        varAliases.erase(lhsName);
+      }
+    }
   }
 
   void checkStmtList(const std::vector<HirStmt> &stmts, const std::set<std::string> &liveAfterBlock) {
@@ -285,23 +335,34 @@ struct BorrowVerifier {
     }
 
     auto savedOwners = spanOwners;
+    auto savedAliases = varAliases;
     for (size_t i = 0; i < stmts.size(); ++i) {
       const auto &s = stmts[i];
       const auto &after = liveAfter[i];
       if (s.kind == "var") {
         checkExpr(s.expr.get(), after);
         if (s.expr && (s.expr->kind == "read_span" || s.expr->kind == "mut_span")) {
-          std::string owner = (s.expr->receiver && s.expr->receiver->kind == "local")
-                                  ? s.expr->receiver->name
-                                  : "";
-          spanOwners[s.name] = owner;
+          std::string rec = unwrapLocalName(s.expr->receiver.get());
+          spanOwners[s.name] = rootOwner(rec);
+          varAliases.erase(s.name);
         } else if (isNonEscapingViewType(s.type)) {
           std::string owner;
-          if (s.expr && s.expr->kind == "local") {
-            auto it = spanOwners.find(s.expr->name);
+          std::string rhsLocal = unwrapLocalName(s.expr.get());
+          if (!rhsLocal.empty()) {
+            auto it = spanOwners.find(rhsLocal);
             if (it != spanOwners.end()) owner = it->second;
           }
           spanOwners[s.name] = owner;
+          varAliases.erase(s.name);
+        } else {
+          std::string rhsLocal = unwrapLocalName(s.expr.get());
+          if (!s.name.empty() && !rhsLocal.empty()) {
+            std::string r = rootOwner(rhsLocal);
+            if (r != s.name) varAliases[s.name] = r;
+            else varAliases.erase(s.name);
+          } else if (!s.name.empty()) {
+            varAliases.erase(s.name);
+          }
         }
         if (s.captured && isNonEscapingViewType(s.type)) {
           addDiag(diags, "r03-span-escape", "r01-spans", "borrow",
@@ -360,6 +421,7 @@ struct BorrowVerifier {
       }
     }
     spanOwners = std::move(savedOwners);
+    varAliases = std::move(savedAliases);
   }
 };
 
@@ -598,9 +660,15 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
   // 4. @abi type safety verification
   for (const auto &td : prog.types) {
     if (!td.isAbi) continue;
+    std::string typeKey = !td.id.empty() ? td.id : td.name;
+    if (typeKey.empty()) {
+      addDiag(diags, "r04-abi-invalid-type", "r04-abi", "abi",
+              "@abi type declaration is missing both id and name", td.span);
+      continue;
+    }
     std::set<std::string> visiting;
     std::string reason;
-    if (!isAbiSafeType(td.id, prog, visiting, reason)) {
+    if (!isAbiSafeType(typeKey, prog, visiting, reason)) {
       addDiag(diags, "r04-abi-forbidden-type", "r04-abi", "abi",
               "@abi type '" + td.name + "' is not ABI-safe: " + reason, td.span);
     }
@@ -647,6 +715,7 @@ bool computeHirAbiReport(const HirProgram &prog, llvm::StringRef tripleIn,
   std::function<llvm::Type *(llvm::StringRef)> resolveLlvmType =
       [&](llvm::StringRef typeName) -> llvm::Type * {
     llvm::StringRef t = typeName.trim();
+    if (t.empty()) return nullptr;
     if (auto *s = mapScalarToLlvmType(t, ctx, dl)) return s;
     if (isHandleType(t)) {
       auto *i32 = llvm::Type::getInt32Ty(ctx);
@@ -661,37 +730,50 @@ bool computeHirAbiReport(const HirProgram &prog, llvm::StringRef tripleIn,
 
     const auto *td = prog.findType(t);
     if (!td) return nullptr;
-    auto it = llvmTypeCache.find(td->id);
+    std::string cacheKey = !td->id.empty() ? td->id : td->name;
+    if (cacheKey.empty()) {
+      errorOut = "[r04-abi-invalid-type] ABI type missing both id and name";
+      return nullptr;
+    }
+    auto it = llvmTypeCache.find(cacheKey);
     if (it != llvmTypeCache.end()) return it->second;
-    if (visiting.count(td->id)) {
+    if (visiting.count(cacheKey)) {
       errorOut = "[r04-abi-recursive-type] recursive layout cycle through " + td->name;
       return nullptr;
     }
-    visiting.insert(td->id);
+    visiting.insert(cacheKey);
     std::vector<llvm::Type *> fieldTys;
     fieldTys.reserve(td->fields.size());
     for (const auto &f : td->fields) {
       llvm::Type *ft = resolveLlvmType(f.type);
       if (!ft || ft->isVoidTy()) {
-        visiting.erase(td->id);
+        visiting.erase(cacheKey);
         errorOut = "[r04-abi-forbidden-field] " + td->name + "." + f.name + " has non-ABI type '" + f.type + "'";
         return nullptr;
       }
       fieldTys.push_back(ft);
     }
-    visiting.erase(td->id);
+    visiting.erase(cacheKey);
     // C/Zig/LLVM ABI layout: empty struct occupies 0 bytes in LLVM, ensure canonical layout.
     llvm::StructType *st = llvm::StructType::get(ctx, fieldTys, /*isPacked=*/false);
-    llvmTypeCache[td->id] = st;
+    llvmTypeCache[cacheKey] = st;
     return st;
   };
 
   for (const auto &td : prog.types) {
     if (!td.isAbi && td.kind != "value" && td.kind != "component") continue;
+    std::string typeKey = !td.id.empty() ? td.id : td.name;
+    if (typeKey.empty()) {
+      if (td.isAbi) {
+        errorOut = "[r04-abi-invalid-type] @abi type declaration is missing both id and name";
+        return false;
+      }
+      continue;
+    }
     // Skip non-ABI @value/@component if any field is non-ABI (only enforce strict failure on @abi).
     std::set<std::string> checkVis;
     std::string reason;
-    if (!isAbiSafeType(td.id, prog, checkVis, reason)) {
+    if (!isAbiSafeType(typeKey, prog, checkVis, reason)) {
       if (td.isAbi) {
         errorOut = "[r04-abi-forbidden-type] " + td.name + ": " + reason;
         return false;
@@ -699,9 +781,16 @@ bool computeHirAbiReport(const HirProgram &prog, llvm::StringRef tripleIn,
       continue;
     }
 
-    llvm::Type *ty = resolveLlvmType(td.id);
-    if (!ty) return false;
-    auto *st = llvm::cast<llvm::StructType>(ty);
+    llvm::Type *ty = resolveLlvmType(typeKey);
+    if (!ty) {
+      if (errorOut.empty()) errorOut = "[r04-abi-invalid-type] failed to resolve LLVM layout for '" + typeKey + "'";
+      return false;
+    }
+    auto *st = llvm::dyn_cast<llvm::StructType>(ty);
+    if (!st) {
+      errorOut = "[r04-abi-invalid-type] expected aggregate struct layout for '" + typeKey + "'";
+      return false;
+    }
     const llvm::StructLayout *sl = dl.getStructLayout(st);
 
     AbiTypeLayout layout;
@@ -816,6 +905,10 @@ bool computeAbiSpecJson(const llvm::json::Object &req, llvm::json::Value &outJso
     if (!obj) continue;
     std::string name = obj->getString("name").value_or("").str();
     std::string kind = obj->getString("kind").value_or("").str();
+    if (name.empty()) {
+      errorOut = "r04-abi-invalid-type: ABI type specification missing non-empty name";
+      return false;
+    }
     if (forbiddenKinds.count(kind)) {
       errorOut = "r04-abi-forbidden-type: " + name + " (" + kind + ") is not ABI-safe";
       return false;

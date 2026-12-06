@@ -31,28 +31,12 @@ import {
   resolveZigExe,
 } from './tsfg-paths.mjs';
 
-let cachedHasTsfgRtAbi = null;
-
 /**
- * Detect whether the active `tsfg_runtime.lib` / `include/tsfg_runtime.h` exports the
- * frozen Milestone 2 C-ABI `tsfg_rt_*` symbols.
+ * Unified Milestone 2 `tsfg_runtime.lib` exports the frozen `tsfg_rt_*` C-ABI by default.
  */
 export function detectRuntimeSupportsTsfgRtAbi() {
-  if (process.env.TSFG_AOT_RUNTIME_ABI === 'tsfg_rt') return true;
   if (process.env.TSFG_AOT_RUNTIME_ABI === 'common_engine') return false;
-  if (cachedHasTsfgRtAbi !== null) return cachedHasTsfgRtAbi;
-  try {
-    const hdr = path.join(REPO_ROOT, 'include', 'tsfg_runtime.h');
-    if (existsSync(hdr)) {
-      const txt = readFileSync(hdr, 'utf8');
-      cachedHasTsfgRtAbi = txt.includes('tsfg_rt_reset_call') && txt.includes('tsfg_rt_call_hot');
-      return cachedHasTsfgRtAbi;
-    }
-  } catch {
-    // ignore
-  }
-  cachedHasTsfgRtAbi = false;
-  return false;
+  return true;
 }
 
 /**
@@ -210,6 +194,11 @@ typedef struct TsfgVal {
   uint64_t payload;
 } TsfgVal;
 
+typedef struct TsfgStringView {
+  const uint8_t *ptr;
+  size_t len;
+} TsfgStringView;
+
 extern void *tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads);
 extern void tsfg_engine_destroy(void *eng);
 extern void tsfg_rt_reset_call(void *eng, uint64_t fuel, uint32_t max_depth);
@@ -219,6 +208,7 @@ extern TsfgVal tsfg_rt_take_exc(void *eng);
 extern void *tsfg_rt_alloc_string_u16(void *eng, const uint16_t *units, uint32_t len);
 extern uint32_t tsfg_rt_string_len(void *str);
 extern uint32_t tsfg_rt_string_char_code_at(void *eng, void *str, uint32_t idx);
+extern int32_t tsfg_rt_string_to_strict_view(void *eng, void *str, TsfgStringView *out_view);
 extern TsfgVal tsfg_rt_global_get(void *eng, uint32_t slot);
 extern void tsfg_rt_global_set(void *eng, uint32_t slot, TsfgVal val);
 extern int32_t tsfg_aot_bootstrap(void *eng);
@@ -277,11 +267,19 @@ static void parse_arg_token(const char *tok, uint16_t *out_tag, uint64_t *out_pa
     long long v = strtoll(tok + 4, NULL, 10);
     *out_tag = 10; *out_pay = (uint64_t)v; return;
   }
+  if (strncmp(tok, "u64:", 4) == 0) {
+    unsigned long long v = strtoull(tok + 4, NULL, 10);
+    *out_tag = 12; *out_pay = (uint64_t)v; return;
+  }
   if (strncmp(tok, "u32:", 4) == 0) {
     unsigned long v = strtoul(tok + 4, NULL, 10);
     *out_tag = 11; *out_pay = (uint64_t)(uint32_t)v; return;
   }
-  long v = strtol(tok, NULL, 10);
+  if (strncmp(tok, "i32:", 4) == 0) {
+    long long v = strtoll(tok + 4, NULL, 10);
+    *out_tag = 3; *out_pay = (uint64_t)(uint32_t)(int32_t)v; return;
+  }
+  long long v = strtoll(tok, NULL, 10);
   *out_tag = 3;
   *out_pay = (uint64_t)(uint32_t)(int32_t)v;
 }
@@ -362,12 +360,15 @@ ${cases.join(' else ')}
     TsfgVal ex = tsfg_rt_take_exc(e);
     printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d}\\n", (unsigned)ex.tag, (int32_t)(uint32_t)ex.payload);
   } else {
-    printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"u32\\":%u,\\"f64Bits\\":\\"%016llx\\"",
+    printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"u32\\":%u,\\"u64\\":%llu,\\"f32Bits\\":\\"%08x\\",\\"f64Bits\\":\\"%016llx\\",\\"bool\\":%s",
       (unsigned)out_val.tag,
       (int32_t)(uint32_t)out_val.payload,
       (long long)(int64_t)out_val.payload,
       (unsigned)(uint32_t)out_val.payload,
-      (unsigned long long)out_val.payload);
+      (unsigned long long)out_val.payload,
+      (unsigned)(uint32_t)out_val.payload,
+      (unsigned long long)out_val.payload,
+      out_val.payload != 0 ? "true" : "false");
     if (out_val.tag == 9 && out_val.payload != 0) {
       void *sptr = (void *)(uintptr_t)out_val.payload;
       uint32_t slen = tsfg_rt_string_len(sptr);
@@ -548,19 +549,186 @@ static uint64_t tsfg_f64_to_bits(double v) { uint64_t b = 0; memcpy(&b, &v, size
 static double tsfg_bits_to_f64(uint64_t b) { double v = 0; memcpy(&v, &b, sizeof(v)); return v; }
 static uint32_t tsfg_f32_to_bits(float v) { uint32_t b = 0; memcpy(&b, &v, sizeof(b)); return b; }
 static float tsfg_bits_to_f32(uint32_t b) { float v = 0; memcpy(&v, &b, sizeof(v)); return v; }
+static TsfgVal g_tsfg_stashed_exc = {0, 0, 0, 0};
+static int g_tsfg_has_stashed_exc = 0;
 ${decls.join('\n')}
 ${exportAttr} void *tsfg_aot_create(void) {
+  g_tsfg_has_stashed_exc = 0;
   void *e = tsfg_engine_create(16 * 1024 * 1024, 65536, 1);
   if (e) { tsfg_rt_reset_call(e, 100000, 64); tsfg_aot_bootstrap(e); }
   return e;
 }
-${exportAttr} void tsfg_aot_destroy(void *e) { tsfg_engine_destroy(e); }
+${exportAttr} void tsfg_aot_destroy(void *e) { g_tsfg_has_stashed_exc = 0; tsfg_engine_destroy(e); }
 ${exportAttr} uint32_t tsfg_aot_trap(void *e) { return (uint32_t)tsfg_rt_get_trap(e); }
-${exportAttr} int32_t tsfg_aot_has_exc(void *e) { return tsfg_rt_has_exc(e); }
-${exportAttr} void tsfg_aot_clear_call_state(void *e, uint64_t fuel, uint32_t depth) { tsfg_rt_reset_call(e, fuel, depth); }
+${exportAttr} int32_t tsfg_aot_has_exc(void *e) { return g_tsfg_has_stashed_exc ? 1 : tsfg_rt_has_exc(e); }
+${exportAttr} uint16_t tsfg_aot_take_exc_tag(void *e) {
+  if (!g_tsfg_has_stashed_exc && tsfg_rt_has_exc(e)) {
+    g_tsfg_stashed_exc = tsfg_rt_take_exc(e);
+    g_tsfg_has_stashed_exc = 1;
+  }
+  return g_tsfg_has_stashed_exc ? g_tsfg_stashed_exc.tag : 0;
+}
+${exportAttr} uint64_t tsfg_aot_take_exc_payload(void *e) {
+  if (g_tsfg_has_stashed_exc) {
+    uint64_t p = g_tsfg_stashed_exc.payload;
+    g_tsfg_has_stashed_exc = 0;
+    return p;
+  }
+  return tsfg_rt_take_exc(e).payload;
+}
+${exportAttr} void tsfg_aot_clear_call_state(void *e, uint64_t fuel, uint32_t depth) {
+  g_tsfg_has_stashed_exc = 0;
+  tsfg_rt_reset_call(e, fuel, depth);
+}
 ${exportAttr} const char *tsfg_aot_abi_hash(void) { return "${abiHashStr}"; }
 ${exportAttr} const char *tsfg_aot_static_schema_hash(void) { return "${staticSchemaHashStr}"; }
 ${exportAttr} uint32_t tsfg_aot_module_global_count(void) { return ${moduleGlobalCount}u; }
+${exportAttr} uint32_t tsfg_aot_global_count(const void *e) { (void)e; return ${moduleGlobalCount}u; }
+${exportAttr} int32_t tsfg_aot_global_is_init(void *e, uint32_t idx) {
+  if (!e || idx >= ${moduleGlobalCount}u) return 0;
+  return tsfg_rt_global_get(e, idx).tag != 0 ? 1 : 0;
+}
+${exportAttr} uint16_t tsfg_aot_global_get_tag(void *e, uint32_t idx) { return tsfg_rt_global_get(e, idx).tag; }
+${exportAttr} uint64_t tsfg_aot_global_get_payload(void *e, uint32_t idx) { return tsfg_rt_global_get(e, idx).payload; }
+${exportAttr} void tsfg_aot_global_set(void *e, uint32_t idx, uint16_t tag, uint64_t payload) {
+  TsfgVal v = { tag, 0, 0, payload };
+  tsfg_rt_global_set(e, idx, v);
+}
+${exportAttr} uint32_t tsfg_aot_str_len(void *e, TsfgStringHandle h) {
+  (void)e;
+  return h ? tsfg_rt_string_len((void *)(uintptr_t)h) : 0u;
+}
+${exportAttr} uint16_t tsfg_aot_str_get_u16(void *e, TsfgStringHandle h, uint32_t idx) {
+  return (e && h) ? (uint16_t)tsfg_rt_string_char_code_at(e, (void *)(uintptr_t)h, idx) : 0u;
+}
+${exportAttr} TsfgStringHandle tsfg_aot_str_from_u16(void *e, const uint16_t *units, uint32_t len) {
+  if (!e) return 0;
+  return (TsfgStringHandle)(uintptr_t)tsfg_rt_alloc_string_u16(e, units, len);
+}
+/* ADR-0019: Strict RFC-3629 UTF-8 -> UTF-16 decode; returns 0 on any invalid UTF-8 sequence without trapping. */
+${exportAttr} TsfgStringHandle tsfg_aot_str_from_utf8(void *e, const char *s, uint32_t len) {
+  if (!e || len > 0x3FFFFFFFu) return 0;
+  if (len == 0) return (TsfgStringHandle)(uintptr_t)tsfg_rt_alloc_string_u16(e, NULL, 0);
+  if (!s) return 0;
+  uint16_t stack_buf[512];
+  uint16_t *buf = len <= 512 ? stack_buf : (uint16_t *)malloc((size_t)len * sizeof(uint16_t));
+  if (!buf) return 0;
+  const uint8_t *p = (const uint8_t *)s;
+  uint32_t i = 0, out_len = 0;
+  while (i < len) {
+    uint8_t b0 = p[i];
+    uint32_t cp = 0;
+    if (b0 < 0x80u) { cp = b0; i += 1; }
+    else if ((b0 & 0xE0u) == 0xC0u) {
+      if (len - i < 2u) { if (buf != stack_buf) free(buf); return 0; }
+      uint8_t b1 = p[i + 1];
+      if ((b1 & 0xC0u) != 0x80u) { if (buf != stack_buf) free(buf); return 0; }
+      cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+      if (cp < 0x80u) { if (buf != stack_buf) free(buf); return 0; }
+      i += 2;
+    } else if ((b0 & 0xF0u) == 0xE0u) {
+      if (len - i < 3u) { if (buf != stack_buf) free(buf); return 0; }
+      uint8_t b1 = p[i + 1], b2 = p[i + 2];
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) { if (buf != stack_buf) free(buf); return 0; }
+      cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+      if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) { if (buf != stack_buf) free(buf); return 0; }
+      i += 3;
+    } else if ((b0 & 0xF8u) == 0xF0u) {
+      if (len - i < 4u) { if (buf != stack_buf) free(buf); return 0; }
+      uint8_t b1 = p[i + 1], b2 = p[i + 2], b3 = p[i + 3];
+      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) { if (buf != stack_buf) free(buf); return 0; }
+      cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) | ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+      if (cp < 0x10000u || cp > 0x10FFFFu) { if (buf != stack_buf) free(buf); return 0; }
+      i += 4;
+    } else {
+      if (buf != stack_buf) free(buf);
+      return 0;
+    }
+    if (cp <= 0xFFFFu) {
+      buf[out_len++] = (uint16_t)cp;
+    } else {
+      uint32_t v = cp - 0x10000u;
+      buf[out_len++] = (uint16_t)(0xD800u + (v >> 10));
+      buf[out_len++] = (uint16_t)(0xDC00u + (v & 0x3FFu));
+    }
+  }
+  TsfgStringHandle h = (TsfgStringHandle)(uintptr_t)tsfg_rt_alloc_string_u16(e, buf, out_len);
+  if (buf != stack_buf) free(buf);
+  return h;
+}
+static int32_t tsfg_rt_utf16_to_utf8_impl(void *e, TsfgStringHandle h, char *out_buf, uint32_t cap, int strict) {
+  if (!e || h == 0) return -1;
+  void *sptr = (void *)(uintptr_t)h;
+  uint32_t u16_len = tsfg_rt_string_len(sptr);
+  if (tsfg_rt_get_trap(e) != 0) return -1;
+  uint64_t needed = 0;
+  for (uint32_t i = 0; i < u16_len; i++) {
+    uint16_t cu = (uint16_t)tsfg_rt_string_char_code_at(e, sptr, i);
+    uint32_t cp = cu;
+    if (cu >= 0xD800u && cu <= 0xDBFFu) {
+      if (i + 1 < u16_len) {
+        uint16_t lo = (uint16_t)tsfg_rt_string_char_code_at(e, sptr, i + 1);
+        if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+          cp = 0x10000u + (((uint32_t)(cu - 0xD800u) << 10) | (uint32_t)(lo - 0xDC00u));
+          i += 1;
+        } else if (strict) { return -1; } else { cp = 0xFFFDu; }
+      } else if (strict) { return -1; } else { cp = 0xFFFDu; }
+    } else if (cu >= 0xDC00u && cu <= 0xDFFFu) {
+      if (strict) return -1;
+      cp = 0xFFFDu;
+    }
+    if (cp < 0x80u) needed += 1;
+    else if (cp < 0x800u) needed += 2;
+    else if (cp < 0x10000u) needed += 3;
+    else needed += 4;
+  }
+  if (needed >= (uint64_t)0x7FFFFFFFu) return -1;
+  if (!out_buf && cap == 0) return (int32_t)needed;
+  if (!out_buf || cap == 0 || (needed + 1ull) > (uint64_t)cap) return -2;
+  uint8_t *dst = (uint8_t *)out_buf;
+  uint32_t pos = 0;
+  for (uint32_t i = 0; i < u16_len; i++) {
+    uint16_t cu = (uint16_t)tsfg_rt_string_char_code_at(e, sptr, i);
+    uint32_t cp = cu;
+    if (cu >= 0xD800u && cu <= 0xDBFFu) {
+      if (i + 1 < u16_len) {
+        uint16_t lo = (uint16_t)tsfg_rt_string_char_code_at(e, sptr, i + 1);
+        if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+          cp = 0x10000u + (((uint32_t)(cu - 0xD800u) << 10) | (uint32_t)(lo - 0xDC00u));
+          i += 1;
+        } else { cp = 0xFFFDu; }
+      } else { cp = 0xFFFDu; }
+    } else if (cu >= 0xDC00u && cu <= 0xDFFFu) {
+      cp = 0xFFFDu;
+    }
+    if (cp < 0x80u) dst[pos++] = (uint8_t)cp;
+    else if (cp < 0x800u) {
+      dst[pos++] = (uint8_t)(0xC0u | (cp >> 6));
+      dst[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    } else if (cp < 0x10000u) {
+      dst[pos++] = (uint8_t)(0xE0u | (cp >> 12));
+      dst[pos++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+      dst[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    } else {
+      dst[pos++] = (uint8_t)(0xF0u | (cp >> 18));
+      dst[pos++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+      dst[pos++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+      dst[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    }
+  }
+  dst[pos] = 0;
+  return (int32_t)pos;
+}
+${exportAttr} int32_t tsfg_aot_str_to_utf8(void *e, TsfgStringHandle h, char *out_buf, uint32_t cap) {
+  return tsfg_rt_utf16_to_utf8_impl(e, h, out_buf, cap, 1);
+}
+${exportAttr} int32_t tsfg_aot_str_to_utf8_lossy(void *e, TsfgStringHandle h, char *out_buf, uint32_t cap) {
+  return tsfg_rt_utf16_to_utf8_impl(e, h, out_buf, cap, 0);
+}
+${exportAttr} int32_t tsfg_aot_str_to_strict_view(void *e, TsfgStringHandle h, TsfgStringView *out_view) {
+  if (!e || h == 0 || !out_view) return -1;
+  return tsfg_rt_string_to_strict_view(e, (void *)(uintptr_t)h, out_view);
+}
 ${wrappers.join('\n')}
 `;
   }
@@ -800,7 +968,7 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   const mode = opts.mode ?? 'exe'; // 'exe' | 'dll'
   const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
   const emitPdb = opts.emitPdb !== false;
-  const runtimeAbi = opts.runtimeAbi ?? (detectRuntimeSupportsTsfgRtAbi() ? 'tsfg_rt' : 'common_engine');
+  const runtimeAbi = opts.runtimeAbi ?? (process.env.TSFG_AOT_RUNTIME_ABI === 'common_engine' ? 'common_engine' : 'tsfg_rt');
 
   const compiled = compileTsSourceToR05Bytecode(sourceText, {
     ...opts,
@@ -890,8 +1058,12 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   }
 
   // 3. Link native Windows x64 `.exe` + `.pdb` or `.dll` + `.pdb` via `lld-link`!
+  const hotExportFlags = (mode === 'dll' && runtimeAbi === 'tsfg_rt')
+    ? Object.values(aotMeta.exports ?? {}).map((info) => `/EXPORT:${info.hotSym}`)
+    : [];
   const linkArgs = [
     ...(mode === 'dll' ? ['/DLL'] : []),
+    ...hotExportFlags,
     '/MACHINE:X64',
     '/NODEFAULTLIB',
     `/OUT:${outPath}`,
@@ -995,6 +1167,122 @@ export async function ensureLinuxCommonEngineLib(overridePath = undefined, opts 
 }
 
 /**
+ * Compile a `tsfg.hir.v1` JSON payload directly to a standalone Windows x64 `.exe`
+ * via `tsfg-core-ir.exe --tsfg-unified-v1 --emit=obj --runtime-abi=tsfg_rt` + `tsfg_runtime.lib`.
+ */
+export async function compileHirJsonToWindowsAotExe(hirJsonInput, opts = {}) {
+  const hirBuf = Buffer.isBuffer(hirJsonInput)
+    ? hirJsonInput
+    : Buffer.from(typeof hirJsonInput === 'string' ? hirJsonInput : JSON.stringify(hirJsonInput), 'utf8');
+  const entry = opts.entry ?? 'main';
+  const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
+  const runtimeAbi = opts.runtimeAbi ?? 'tsfg_rt';
+  const libPath = runtimeAbi === 'tsfg_rt'
+    ? await ensureTsfgRuntimeLib(opts.runtimeLib, opts)
+    : await ensureCommonEngineLib(opts.engineLib, opts);
+  const winSdk = resolveWindowsSdkPaths();
+  if (!winSdk) throw new Error('tsfg-aot: could not locate MSVC/Windows SDK headers and libs');
+
+  const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot-hir'), `${opts.tag ?? 'hir'}_${Date.now()}`);
+  await mkdir(workDir, { recursive: true });
+  const baseName = opts.tag ?? 'hir_app';
+  const irObjPath = path.join(workDir, `${baseName}_ir.obj`);
+  const aotMetaPath = path.join(workDir, `${baseName}_aot_meta.json`);
+  const drvCPath = path.join(workDir, `${baseName}_entry.c`);
+  const drvObjPath = path.join(workDir, `${baseName}_entry.obj`);
+  const exePath = opts.outPath ?? path.join(workDir, `${baseName}.exe`);
+
+  runCoreIrUnified(
+    hirBuf,
+    [
+      '--emit=obj',
+      '--target=x86_64-pc-windows-msvc',
+      profile === 'debug' ? '--opt=O0' : '--opt=O2',
+      `--runtime-abi=${runtimeAbi}`,
+      `--out=${irObjPath}`,
+      `--out-meta=${aotMetaPath}`,
+    ],
+    opts,
+  );
+  const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
+  const harnessC = runtimeAbi === 'tsfg_rt'
+    ? generateTsfgRtExeHarnessC(aotMeta, entry)
+    : generateCommonExeHarnessC(aotMeta, entry);
+  await writeFile(drvCPath, harnessC, 'utf8');
+
+  const cc = spawnSync(
+    resolveClangClExe(opts.clangCl),
+    [
+      '/c', profile === 'debug' ? '/Od' : '/O2', '/MT',
+      '/clang:-march=x86-64-v2', '/clang:-mtune=generic', '/clang:-mno-avx', '/clang:-fno-lto', '/clang:-fno-fast-math',
+      `/I${winSdk.msvcInc}`, `/I${winSdk.ucrtInc}`, `/I${winSdk.umInc}`, `/I${winSdk.sharedInc}`,
+      drvCPath, `/Fo${drvObjPath}`,
+    ],
+    { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+  );
+  if (cc.status !== 0) throw new Error(`tsfg-aot-hir clang-cl failed:\n${cc.stderr.toString('utf8')}`);
+
+  const ld = spawnSync(
+    resolveLldLinkExe(opts.lldLink),
+    [
+      '/MACHINE:X64', '/NODEFAULTLIB', `/OUT:${exePath}`,
+      `/LIBPATH:${winSdk.msvcLib}`, `/LIBPATH:${winSdk.ucrtLib}`, `/LIBPATH:${winSdk.umLib}`,
+      drvObjPath, irObjPath, libPath,
+      ...(winSdk.builtinsLib ? [winSdk.builtinsLib] : []),
+      'libcmt.lib', 'libvcruntime.lib', 'libucrt.lib', 'kernel32.lib', 'ntdll.lib',
+    ],
+    { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+  );
+  if (ld.status !== 0) throw new Error(`tsfg-aot-hir lld-link failed:\n${ld.stderr.toString('utf8')}`);
+  return { exePath, objPath: irObjPath, aotMeta };
+}
+
+/**
+ * Ensure Linux x86_64 GNU `libtsfg_runtime.a` exists and is up to date.
+ */
+export async function ensureLinuxTsfgRuntimeLib(overridePath = undefined, opts = {}) {
+  const defaultOut = path.join(resolveTempDir('linux-x64'), 'libtsfg_runtime.a');
+  const targetLib = overridePath ? path.resolve(overridePath) : defaultOut;
+  const srcPath = path.join(REPO_ROOT, 'runtime', 'tsfg-runtime.zig');
+  let needsBuild = Boolean(opts.forceRebuild) || !existsSync(targetLib);
+  if (!needsBuild && existsSync(srcPath)) {
+    try {
+      if (statSync(srcPath).mtimeMs > statSync(targetLib).mtimeMs) needsBuild = true;
+    } catch {
+      needsBuild = true;
+    }
+  }
+  if (!needsBuild) return targetLib;
+
+  const zigExe = resolveZigExe(opts.zig);
+  await mkdir(path.dirname(targetLib), { recursive: true });
+  const res = spawnSync(
+    zigExe,
+    [
+      'build-lib',
+      'tsfg-runtime.zig',
+      '-target', 'x86_64-linux-gnu',
+      '-mcpu', 'x86_64_v2',
+      '-O', 'ReleaseSafe',
+      '-fPIC',
+      '-lc',
+      '-fno-lto',
+      `-femit-bin=${targetLib}`,
+    ],
+    {
+      cwd: path.join(REPO_ROOT, 'runtime'),
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+      env: resolveZigCacheEnv(),
+    },
+  );
+  if (res.status !== 0) {
+    throw new Error(`tsfg-aot-linux: failed to build libtsfg_runtime.a:\n${res.stderr.toString('utf8')}`);
+  }
+  return targetLib;
+}
+
+/**
  * Cross-compile TypeScript directly into a native Linux x86_64 GNU ELF64 executable
  * or shared library (`.so`) using C++ MLIR Core IR (`--tsfg-unified-v1 --emit=obj --target=linux-x86_64-gnu`)
  * + Zig's cross-target C/ELF linker (`zig cc -target x86_64-linux-gnu`).
@@ -1007,7 +1295,7 @@ export async function compileTsToLinuxAot(input, opts = {}) {
   const entries = opts.entries ?? [entry];
   const mode = opts.mode ?? 'exe'; // 'exe' | 'so'
   const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
-  const runtimeAbi = opts.runtimeAbi ?? (detectRuntimeSupportsTsfgRtAbi() ? 'tsfg_rt' : 'common_engine');
+  const runtimeAbi = opts.runtimeAbi ?? (process.env.TSFG_AOT_RUNTIME_ABI === 'common_engine' ? 'common_engine' : 'tsfg_rt');
 
   const compiled = compileTsSourceToR05Bytecode(sourceText, {
     ...opts,
@@ -1017,11 +1305,12 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     bytecodeVersion: opts.bytecodeVersion ?? 3,
   });
 
-  const libPath = await ensureLinuxCommonEngineLib(opts.engineLib, opts);
-  const effectiveAbi = runtimeAbi === 'tsfg_rt' && !opts.runtimeLib ? 'common_engine' : runtimeAbi;
+  const libPath = runtimeAbi === 'tsfg_rt'
+    ? await ensureLinuxTsfgRuntimeLib(opts.runtimeLib, opts)
+    : await ensureLinuxCommonEngineLib(opts.engineLib, opts);
 
   const hashTag = createHash('sha256')
-    .update(`linux:${mode}:${profile}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
+    .update(`linux:${mode}:${profile}:${runtimeAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
     .slice(0, 12);
   const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot-linux'), `${opts.tag ?? 'app'}_${hashTag}`);
@@ -1041,7 +1330,7 @@ export async function compileTsToLinuxAot(input, opts = {}) {
       '--emit=obj',
       '--target=x86_64-unknown-linux-gnu',
       optArg,
-      `--runtime-abi=${effectiveAbi}`,
+      `--runtime-abi=${runtimeAbi}`,
       `--out=${irObjPath}`,
       `--out-meta=${aotMetaPath}`,
     ],
@@ -1055,8 +1344,10 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     globalCount: aotMeta.globalCount ?? compiled.globalCount ?? 0,
   };
   const harnessC = mode === 'so'
-    ? generateSharedLibHarnessC(aotMeta, '__attribute__((visibility("default")))', 'tsfg_aot_call_', effectiveAbi, soMeta)
-    : generateCommonExeHarnessC(aotMeta, entry);
+    ? generateSharedLibHarnessC(aotMeta, '__attribute__((visibility("default")))', 'tsfg_aot_call_', runtimeAbi, soMeta)
+    : (runtimeAbi === 'tsfg_rt'
+        ? generateTsfgRtExeHarnessC(aotMeta, entry)
+        : generateCommonExeHarnessC(aotMeta, entry));
   await writeFile(drvCPath, harnessC, 'utf8');
 
   const zigExe = resolveZigExe(opts.zig);
@@ -1075,6 +1366,7 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     libPath,
     '-lm',
     '-lpthread',
+    '-ldl',
     '-o', outPath,
   ];
   const linkRes = spawnSync(zigExe, linkArgs, {

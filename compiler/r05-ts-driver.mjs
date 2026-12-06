@@ -86,27 +86,11 @@ export function collectTsModuleGraphFromDisk(rootAbsPath, projectRoot = path.dir
   };
 }
 
-let cachedVmSupportsV3 = null;
-
 /**
- * Detect whether the active Zig R05 VM runtime supports `TSFGR05B` v3.
- * Returns true once M2's v3 VM is present; falls back to v2 only for pre-M2 v2-only binaries.
+ * Unified R05 VM runtime supports `TSFGR05B` v3 by default.
  */
 export function detectR05VmSupportsV3() {
-  if (process.env.TSFG_R05_BYTECODE_VERSION === '3') return true;
   if (process.env.TSFG_R05_BYTECODE_VERSION === '2') return false;
-  if (cachedVmSupportsV3 !== null) return cachedVmSupportsV3;
-  try {
-    const bcZig = path.join(REPO_ROOT, 'runtime', 'r05-bytecode.zig');
-    if (existsSync(bcZig)) {
-      const txt = readFileSync(bcZig, 'utf8');
-      cachedVmSupportsV3 = txt.includes('VERSION_V3');
-      return cachedVmSupportsV3;
-    }
-  } catch {
-    // ignore
-  }
-  cachedVmSupportsV3 = true;
   return true;
 }
 
@@ -351,8 +335,7 @@ export async function runTsOnR05ZigVm(input, opts = {}) {
   const sourceText = isFile ? await readFile(input, 'utf8') : input;
   const entry = opts.entry ?? 'main';
 
-  const vmSupportsV3 = detectR05VmSupportsV3();
-  const bytecodeVersion = opts.bytecodeVersion ?? (vmSupportsV3 ? 3 : 2);
+  const bytecodeVersion = opts.bytecodeVersion ?? (process.env.TSFG_R05_BYTECODE_VERSION === '2' ? 2 : 3);
 
   const compiled = compileTsSourceToR05Bytecode(sourceText, {
     ...opts,

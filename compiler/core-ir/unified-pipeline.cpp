@@ -197,7 +197,12 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     auto parsed = llvm::json::parse(trimmed);
     if (parsed) {
       if (const auto *obj = parsed->getAsObject()) {
-        if (obj->getString("kind") == "tsfg.abi-layout-request") {
+        bool isSpecReq = (obj->getString("kind") == "tsfg.abi-layout-request");
+        if (!isSpecReq && !obj->getString("schemaVersion") && !obj->get("program") &&
+            !obj->get("functions") && obj->getArray("types")) {
+          isSpecReq = true;
+        }
+        if (isSpecReq) {
           llvm::json::Value abiOut = nullptr;
           std::string abiErr;
           if (!computeAbiSpecJson(*obj, abiOut, abiErr)) {

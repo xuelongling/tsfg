@@ -275,8 +275,8 @@ void HirProgram::buildIndexes() {
   typeIndexById.clear();
   typeIndexByName.clear();
   for (size_t i = 0; i < types.size(); ++i) {
-    typeIndexById[types[i].id] = i;
-    typeIndexByName[types[i].name] = i;
+    if (!types[i].id.empty()) typeIndexById[types[i].id] = i;
+    if (!types[i].name.empty()) typeIndexByName[types[i].name] = i;
   }
   globalIndexById.clear();
   for (size_t i = 0; i < globals.size(); ++i) globalIndexById[globals[i].id] = i;
@@ -377,6 +377,7 @@ bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string 
         HirTypeDecl td;
         td.id = getStr(to, "id");
         td.name = getStr(to, "name");
+        if (td.id.empty() && !td.name.empty()) td.id = td.name;
         td.kind = getStr(to, "kind");
         td.modulePath = getStr(to, "modulePath");
         td.numericTypeId = getI32(to, "numericTypeId");

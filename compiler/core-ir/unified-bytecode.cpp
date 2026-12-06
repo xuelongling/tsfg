@@ -239,27 +239,47 @@ void pushBytes(std::vector<uint8_t> &buf, const void *p, size_t n) {
   buf.insert(buf.end(), b, b + n);
 }
 
-int scalarCodeForConv(llvm::StringRef t) {
-  if (t == "i8") return 0;
-  if (t == "u8") return 1;
-  if (t == "i16") return 2;
-  if (t == "u16") return 3;
-  if (t == "i32") return 4;
-  if (t == "u32") return 5;
-  if (t == "i64") return 6;
-  if (t == "u64") return 7;
-  if (t == "isize") return 8;
-  if (t == "usize") return 9;
-  if (t == "f16") return 10;
-  if (t == "f32") return 11;
-  if (t == "f64" || t == "number") return 12;
-  return 15;
-}
-
-int convKindCode(llvm::StringRef k) {
-  if (k == "wrap") return 1;
-  if (k == "reinterpret") return 2;
-  return 0; // checked
+int32_t flatConvScalarCode(llvm::StringRef dstType, llvm::StringRef srcType, llvm::StringRef convKind) {
+  // Exact flat `ConvCode` enum matching `runtime/r05-bytecode.zig:112-139` (0..25).
+  if (convKind == "wrap") {
+    if (dstType == "i8") return 10;
+    if (dstType == "i16") return 11;
+    if (dstType == "i32") return 12;
+    if (dstType == "i64" || dstType == "isize") return 13;
+    if (dstType == "u8") return 14;
+    if (dstType == "u16") return 15;
+    if (dstType == "u32") return 16;
+    if (dstType == "u64" || dstType == "usize") return 17;
+    return 12;
+  }
+  if (convKind == "reinterpret") {
+    if (srcType == "f32" && dstType == "u32") return 18;
+    if (srcType == "u32" && dstType == "f32") return 19;
+    if (srcType == "f64" && dstType == "u64") return 20;
+    if (srcType == "u64" && dstType == "f64") return 21;
+    if (srcType == "f32" && dstType == "i32") return 22;
+    if (srcType == "i32" && dstType == "f32") return 23;
+    if (srcType == "f64" && dstType == "i64") return 24;
+    if (srcType == "i64" && dstType == "f64") return 25;
+    if (dstType == "u32") return 18;
+    if (dstType == "f32") return (srcType == "i32") ? 23 : 19;
+    if (dstType == "u64") return 20;
+    if (dstType == "f64") return (srcType == "i64") ? 25 : 21;
+    if (dstType == "i32") return 22;
+    if (dstType == "i64") return 24;
+    return 18;
+  }
+  // Checked conversions (0..9)
+  if (dstType == "i8") return 0;
+  if (dstType == "i16") return 1;
+  if (dstType == "i32") return 2;
+  if (dstType == "i64" || dstType == "isize") return 3;
+  if (dstType == "u8") return 4;
+  if (dstType == "u16") return 5;
+  if (dstType == "u32") return 6;
+  if (dstType == "u64" || dstType == "usize") return 7;
+  if (dstType == "f32") return 8;
+  return 9; // checked_to_f64
 }
 
 int mathUnaryId(llvm::StringRef op) {
@@ -316,6 +336,11 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, std:
     if (ins.op > maxOp) {
       errOut = "[unified-bc-verify] function '" + fn.name + "' opcode " + std::to_string(ins.op) +
                " exceeds wire version " + std::to_string(wireVer);
+      return false;
+    }
+    if (ins.op == OP_CONV_SCALAR && (ins.imm32 < 0 || ins.imm32 > 25)) {
+      errOut = "[unified-bc-verify] function '" + fn.name + "' conv_scalar ConvCode out of 0..25 range: " +
+               std::to_string(ins.imm32);
       return false;
     }
     if (ins.op == OP_BR || ins.op == OP_COND_BR) {
@@ -772,13 +797,15 @@ struct ModuleCompiler {
       if (op == "|") { emit(OP_BIT_OR, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
       if (op == "^") { emit(OP_BIT_XOR, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
       if (op == "<<" || op == ">>" || op == ">>>") {
-        // R01 spec: shift count must be in 0..31 (unsigned < 32), otherwise trap!
-        uint16_t lim = allocReg(), inRange = allocReg();
-        emit(OP_CONST_U32, lim, 0, 0, 32, sp);
-        emit(OP_LT_U32, inRange, rReg, lim, 0, sp);
-        size_t brOk = emit(OP_COND_BR, 0, inRange, 0, 0, sp);
-        emit(OP_UNREACHABLE_TRAP, 0, 0, 0, 0, sp);
-        patchJump(brOk, curPc());
+        // In v3, M2's r05-vm.zig natively traps `r01-t-shift-count` on count < 0 || count >= 32!
+        if (!mc.isV3) {
+          uint16_t lim = allocReg(), inRange = allocReg();
+          emit(OP_CONST_U32, lim, 0, 0, 32, sp);
+          emit(OP_LT_U32, inRange, rReg, lim, 0, sp);
+          size_t brOk = emit(OP_COND_BR, 0, inRange, 0, 0, sp);
+          emit(OP_UNREACHABLE_TRAP, 0, 0, 0, 0, sp);
+          patchJump(brOk, curPc());
+        }
         if (op == "<<") emit(OP_SHL_I32, dst, lReg, rReg, 0, sp);
         else if (op == ">>>" || opType == "u32" || opType == "u16" || opType == "u8") emit(OP_USHR_I32, dst, lReg, rReg, 0, sp);
         else emit(OP_SHR_I32, dst, lReg, rReg, 0, sp);
@@ -1342,10 +1369,7 @@ struct ModuleCompiler {
       if (e->kind == "convert") {
         uint16_t src = compileExpr(e->left.get());
         if (mc.isV3) {
-          int dstC = scalarCodeForConv(e->type);
-          int kindC = convKindCode(e->convKind);
-          int srcC = scalarCodeForConv(e->left ? e->left->type : "");
-          int32_t code = (dstC & 0xF) | ((kindC & 0xF) << 4) | ((srcC & 0xF) << 8);
+          int32_t code = flatConvScalarCode(e->type, e->left ? llvm::StringRef(e->left->type) : llvm::StringRef(""), e->convKind);
           emit(OP_CONV_SCALAR, dst, src, 0, code, sp);
         } else {
           if (e->type == "f32") {
@@ -1456,8 +1480,10 @@ struct ModuleCompiler {
       if (e->kind == "map_op") {
         if (mc.isV3) {
           if (e->op == "new") emit(OP_MAP_NEW, dst, 0, 0, 0, sp);
-          else if (e->op == "size") emit(OP_MAP_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
-          else if (e->op == "get") emit(OP_MAP_GET, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
+          else if (e->op == "size") {
+            emit(OP_MAP_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
+            if (e->type == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
+          } else if (e->op == "get") emit(OP_MAP_GET, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
           else if (e->op == "set") {
             uint16_t m = compileExpr(e->receiver.get());
             uint16_t k = compileExpr(e->args[0].get());
@@ -1475,8 +1501,10 @@ struct ModuleCompiler {
       if (e->kind == "set_op") {
         if (mc.isV3) {
           if (e->op == "new") emit(OP_SET_NEW, dst, 0, 0, 0, sp);
-          else if (e->op == "size") emit(OP_SET_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
-          else if (e->op == "add") {
+          else if (e->op == "size") {
+            emit(OP_SET_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
+            if (e->type == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
+          } else if (e->op == "add") {
             uint16_t s = compileExpr(e->receiver.get());
             uint16_t v = compileExpr(e->args[0].get());
             emit(OP_SET_ADD, 0, s, v, 0, sp);
@@ -2116,10 +2144,13 @@ bool emitUnifiedBytecode(const HirProgram &prog, const VerifiedEffects &effects,
     }
   }
 
-  // functions
+  // functions (exact wire layout matching `runtime/r05-bytecode.zig:565-577`)
   pushU16(payload, static_cast<uint16_t>(compiledFns.size()));
   for (const auto &f : compiledFns) {
     pushBytes(payload, f.functionId.data(), 32);
+    pushU16(payload, f.paramCount);
+    pushU16(payload, f.regCount);
+    pushU64(payload, f.refRegMask);
     if (wireVer >= 3) {
       pushU8(payload, f.isExported ? 1 : 0);
       pushU16(payload, static_cast<uint16_t>(f.name.size()));
@@ -2128,9 +2159,6 @@ bool emitUnifiedBytecode(const HirProgram &prog, const VerifiedEffects &effects,
       pushBytes(payload, f.effectHash.data(), 32);
       pushBytes(payload, f.captureLayoutHash.data(), 32);
     }
-    pushU16(payload, f.paramCount);
-    pushU16(payload, f.regCount);
-    pushU64(payload, f.refRegMask);
     pushU16(payload, static_cast<uint16_t>(f.handlers.size()));
     for (const auto &h : f.handlers) {
       pushU32(payload, h.tryStart);

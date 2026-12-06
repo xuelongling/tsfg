@@ -5,11 +5,68 @@
 //   3. Separate Non-Strict Domain Comparators (fast-math ULP tolerance, parallel reduction order, GPU tolerance)
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { compileTsfgPatchDll } from '../../compiler/r07-aot-backend.mjs';
-import { runTsOnR05ZigVm } from '../../compiler/r05-ts-driver.mjs';
-import { runTsOnWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
+import { runCoreIrUnified, runTsOnR05ZigVm } from '../../compiler/r05-ts-driver.mjs';
+import { compileHirJsonToWindowsAotExe, runTsOnWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
 import { resolveTempDir } from '../../compiler/tsfg-paths.mjs';
-import { encodeDialectToR05Bytecode, evalIndependentOracle, strToUtf16Units } from './r08-generator.mjs';
+import { evalIndependentOracle, f64HexToNum, strToUtf16Units } from './r08-generator.mjs';
+
+const TRAP_NUM_TO_KIND = Object.freeze({
+  1: 'fuel',
+  2: 'depth',
+  3: 'divide_zero',
+  4: 'bounds',
+  5: 'borrow_conflict',
+  6: 'span_expired',
+  7: 'span_readonly',
+  8: 'span_escape',
+  9: 'undefined_numeric',
+  10: 'tdz',
+  11: 'narrow',
+  12: 'oom',
+  13: 'invalid_handle',
+  14: 'remainder_zero',
+  15: 'shift_count',
+  16: 'invalid_utf8',
+});
+
+const TRAP_STR_TO_KIND = Object.freeze({
+  'r01-t-fuel': 'fuel',
+  'r01-t-depth': 'depth',
+  'r01-t-divide-zero': 'divide_zero',
+  'r01-t-div-zero': 'divide_zero',
+  'r01-t-bounds': 'bounds',
+  'r01-t-borrow-conflict': 'borrow_conflict',
+  'r01-t-span-expired': 'span_expired',
+  'r01-t-span-readonly': 'span_readonly',
+  'r01-t-span-escape': 'span_escape',
+  'r01-t-undefined-numeric': 'undefined_numeric',
+  'r01-t-tdz': 'tdz',
+  'r01-t-narrow': 'narrow',
+  'r01-t-oom': 'oom',
+  'r01-t-invalid-handle': 'invalid_handle',
+  'r01-t-remainder-zero': 'remainder_zero',
+  'r01-t-shift-count': 'shift_count',
+  'r01-t-invalid-utf8': 'invalid_utf8',
+});
+
+const TRAP_KIND_TO_NUM = Object.freeze(
+  Object.fromEntries(Object.entries(TRAP_NUM_TO_KIND).map(([n, k]) => [k, Number(n)])),
+);
+
+/**
+ * Normalize VM string trap code OR AOT numeric `TsfgTrapCode` into canonical trap kind.
+ */
+export function normalizeTrapKind(raw) {
+  if (!raw || typeof raw !== 'object') return 'unknown';
+  if (typeof raw.trapKind === 'string' && raw.trapKind.length > 0) return raw.trapKind;
+  if (typeof raw.code === 'string' && raw.code.length > 0) {
+    return TRAP_STR_TO_KIND[raw.code] ?? raw.code;
+  }
+  if (typeof raw.trap === 'number' && raw.trap > 0) {
+    return TRAP_NUM_TO_KIND[raw.trap] ?? `trap_${raw.trap}`;
+  }
+  return 'unknown';
+}
 
 /**
  * Strict Execution Equivalence Comparator (for ordinary CPU/VM/AOT semantics).
@@ -39,7 +96,7 @@ export function compareStrictOutcomes(oracle, backends) {
 export function normalizeTsTierOutcome(raw, returnKind = 'i32') {
   const status = raw?.status ?? 'error';
   if (status === 'trap') {
-    return { status: 'trap', returnKind };
+    return { status: 'trap', returnKind, trapKind: normalizeTrapKind(raw) };
   }
   if (status === 'managed_exception') {
     return { status: 'managed_exception', returnKind, excTag: raw.tag ?? 0, excI32: raw.i32 | 0 };
@@ -107,6 +164,11 @@ export function compareStrictTsOutcomes(oracle, backends) {
       continue;
     }
     if (ref.status === 'trap') {
+      const expKind = ref.trapKind ?? (ref.code || ref.trap ? normalizeTrapKind(ref) : undefined);
+      const actKind = actual.trapKind ?? normalizeTrapKind(actual);
+      if (expKind && actKind !== expKind) {
+        mismatches.push(`${tier}: trapKind mismatch (expected=${expKind}, actual=${actKind})`);
+      }
       continue;
     }
     if (ref.status === 'managed_exception') {
@@ -283,61 +345,152 @@ export async function runTsFiveWayDiff(tsProgramOrSource, opts = {}) {
   };
 }
 
+function dialectProgramToHirJson(program) {
+  const fn = program.functions[0];
+  const ty = fn.returnType === 'f64' ? 'f64' : 'i32';
+  const body = [];
+  const binMap = {
+    'tsfg.add_i32': '+', 'tsfg.sub_i32': '-', 'tsfg.mul_i32': '*', 'tsfg.div_i32': '/', 'tsfg.rem_i32': '%',
+    'tsfg.add_f64': '+', 'tsfg.sub_f64': '-', 'tsfg.mul_f64': '*', 'tsfg.div_f64': '/',
+  };
+  for (const op of fn.ops) {
+    if (op.op === 'tsfg.fuel') continue;
+    if (op.op === 'tsfg.const_i32') {
+      body.push({
+        kind: 'var',
+        name: op.result,
+        type: 'i32',
+        expr: { kind: 'int_lit', type: 'i32', intVal: String(op.attrs.value | 0) },
+      });
+    } else if (op.op === 'tsfg.const_f64') {
+      body.push({
+        kind: 'var',
+        name: op.result,
+        type: 'f64',
+        expr: { kind: 'float_lit', type: 'f64', floatBits: String(op.attrs.bits).padStart(16, '0') },
+      });
+    } else if (binMap[op.op]) {
+      body.push({
+        kind: 'var',
+        name: op.result,
+        type: ty,
+        expr: {
+          kind: 'binary',
+          op: binMap[op.op],
+          type: ty,
+          left: { kind: 'local', name: op.operands[0], type: ty },
+          right: { kind: 'local', name: op.operands[1], type: ty },
+        },
+      });
+    } else if (op.op === 'tsfg.return') {
+      body.push({
+        kind: 'return',
+        expr: { kind: 'local', name: op.operands[0], type: ty },
+      });
+    }
+  }
+  return {
+    schemaVersion: 'tsfg.hir.v1',
+    target: 'x86_64-pc-windows-msvc',
+    abiHash: program.abiHash ?? 'sha256:00',
+    staticSchemaHash: 'sha256:00',
+    modules: [{ path: '/src/diff.ts', imports: [], exports: { [fn.name]: `fn:${fn.name}` } }],
+    initOrder: [],
+    types: [],
+    globals: [],
+    exports: { [fn.name]: `fn:${fn.name}` },
+    functions: [
+      {
+        id: `fn:${fn.name}`,
+        name: fn.name,
+        kind: 'function',
+        modulePath: '/src/diff.ts',
+        exported: true,
+        params: fn.params.map((p) => ({ name: p.name, type: p.type })),
+        returnType: ty,
+        captures: [],
+        needsEnv: false,
+        ownEnvSlots: [],
+        effects: [],
+        directCalls: [],
+        body,
+      },
+    ],
+  };
+}
+
+function formatExactF64Arg(hexStr) {
+  const norm = String(hexStr).toLowerCase().padStart(16, '0');
+  if (norm === '0000000000000000') return '0.0';
+  if (norm === '8000000000000000') return '-0.0';
+  if (norm === '7ff0000000000000') return 'inf';
+  if (norm === 'fff0000000000000') return '-inf';
+  const num = f64HexToNum(norm);
+  return Object.is(num, -0) ? '-0.0' : String(num);
+}
+
 /**
- * Execute one generated/recorded Core IR program across ALL 5 targets:
+ * Execute one generated/recorded Core IR program across ALL 5 unified production targets
+ * (for BOTH `i32` AND `f64`!):
  *   - Independent Semantic Oracle
- *   - R05 Zig VM (unfused)
- *   - R05 Zig VM (superinstruction-fused)
- *   - R07 Windows x64 Native AOT DLL (`/O0` debug)
- *   - R07 Windows x64 Native AOT DLL (`/O2` release)
+ *   - R05 Zig VM v3 (unfused)
+ *   - R05 Zig VM v3 (superinstruction-fused)
+ *   - Unified MLIR->LLVM Windows x64 AOT (`-O0` debug + `tsfg_runtime.lib`)
+ *   - Unified MLIR->LLVM Windows x64 AOT (`-O2` release + `tsfg_runtime.lib`)
  */
-export async function runFiveWayDiff(program, arg0, arg1, { r05VmExe, r07LoaderExe, workDir }) {
+export async function runFiveWayDiff(program, arg0, arg1, { r05VmExe, workDir }) {
   const oracle = evalIndependentOracle(program, arg0, arg1);
   const fn = program.functions[0];
   const isF64 = fn.returnType === 'f64';
+  const hirJson = Buffer.from(JSON.stringify(dialectProgramToHirJson(program)), 'utf8');
+  const cliArgs = isF64
+    ? `f64:${formatExactF64Arg(arg0)},f64:${formatExactF64Arg(arg1)}`
+    : `${arg0},${arg1}`;
 
-  const tbcBytes = encodeDialectToR05Bytecode(program);
+  // Tier 1 & 2: Unified `tsfg-core-ir.exe --tsfg-unified-v1 --emit=bytecode --bytecode-version=3` -> `tsfg-r05-vm.exe`
+  const tbcBytes = runCoreIrUnified(hirJson, ['--emit=bytecode', '--bytecode-version=3']);
   const runVm = (unfused) => {
-    const vmArgs = ['--run', '0', ...(unfused ? ['--unfused'] : []), '--args', `${arg0},${arg1}`];
+    const vmArgs = ['--run', '0', ...(unfused ? ['--unfused'] : []), '--args', cliArgs];
     const res = spawnSync(r05VmExe, vmArgs, { input: tbcBytes, windowsHide: true });
     if (res.status !== 0) throw new Error(`R05 VM crashed: ${res.stderr.toString('utf8')}`);
     const j = JSON.parse(res.stdout.toString('utf8'));
-    const trap = j.status === 'trap' ? (j.code === 'r01-t-div-zero' ? 3 : 1) : 0;
-    return { status: j.status, trap, value: j.i32 };
+    const trap = j.status === 'trap' ? (TRAP_KIND_TO_NUM[normalizeTrapKind(j)] ?? 1) : 0;
+    return isF64
+      ? { status: j.status, trap, bits: String(j.f64Bits ?? '').toLowerCase().padStart(16, '0') }
+      : { status: j.status, trap, value: j.i32 | 0 };
   };
 
-  const aotO0 = await compileTsfgPatchDll(program, path.join(workDir, `${fn.name}_o0`), {
-    codeVersion: 1,
-    optLevel: 'O0',
+  // Tier 3 & 4: Unified `tsfg-core-ir.exe --tsfg-unified-v1 --emit=obj --runtime-abi=tsfg_rt` + `tsfg_runtime.lib`
+  const aotO0 = await compileHirJsonToWindowsAotExe(hirJson, {
+    entry: fn.name,
+    profile: 'debug',
+    outDir: path.join(workDir, `${fn.name}_o0`),
     tag: `${fn.name}_o0`,
   });
-  const aotO2 = await compileTsfgPatchDll(program, path.join(workDir, `${fn.name}_o2`), {
-    codeVersion: 1,
-    optLevel: 'O2',
+  const aotO2 = await compileHirJsonToWindowsAotExe(hirJson, {
+    entry: fn.name,
+    profile: 'release',
+    outDir: path.join(workDir, `${fn.name}_o2`),
     tag: `${fn.name}_o2`,
   });
 
   const runAot = (compiled) => {
-    const mode = isF64 ? 'diff-f64' : 'diff-i32';
-    const res = spawnSync(r07LoaderExe, [mode, compiled.dllPath, compiled.tpatchPath, fn.name, String(arg0), String(arg1)], {
-      windowsHide: true,
-    });
-    if (res.status !== 0) throw new Error(`R07 AOT loader failed: ${res.stderr.toString('utf8')}`);
-    return JSON.parse(res.stdout.toString('utf8'));
+    const res = spawnSync(compiled.exePath, ['--entry', fn.name, '--args', cliArgs], { windowsHide: true });
+    if (res.status !== 0) throw new Error(`Unified AOT exe failed: ${res.stderr.toString('utf8')}`);
+    const j = JSON.parse(res.stdout.toString('utf8'));
+    const trap = j.status === 'trap' ? (j.trap ?? 1) : 0;
+    return isF64
+      ? { status: j.status, trap, bits: String(j.f64Bits ?? '').toLowerCase().padStart(16, '0') }
+      : { status: j.status, trap, value: j.i32 | 0 };
   };
 
-  const backends = isF64
-    ? {
-        aot_o0: runAot(aotO0),
-        aot_o2: runAot(aotO2),
-      }
-    : {
-        aot_o0: runAot(aotO0),
-        aot_o2: runAot(aotO2),
-        vm_fused: runVm(false),
-        vm_unfused: runVm(true),
-      };
+  const backends = {
+    aot_o0: runAot(aotO0),
+    aot_o2: runAot(aotO2),
+    vm_fused: runVm(false),
+    vm_unfused: runVm(true),
+  };
 
   const verdict = compareStrictOutcomes(oracle, backends);
-  return { aotO0Audit: aotO0.audit, aotO2Audit: aotO2.audit, backends, oracle, verdict };
+  return { backends, oracle, verdict };
 }

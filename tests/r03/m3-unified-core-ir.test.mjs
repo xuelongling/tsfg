@@ -19,8 +19,11 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   compileTsFilesToHir,
+  ensureR05VmBinary,
   runCoreIrUnified,
+  runTsOnR05ZigVm,
 } from '../../compiler/r05-ts-driver.mjs';
+import { ensureTsfgRuntimeLib, runTsOnWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
 import { queryTsSourceAbiLayouts } from '../../compiler/r04-abi.mjs';
 import { generateBindingsFromTsSource } from '../../compiler/r04-bindgen.mjs';
 import {
@@ -125,7 +128,7 @@ export function testAll(extra: i32): i32 {
     caught = caught + 1; // 43
   }
 
-  const w8: i8 = toI8(extra + 125);
+  const w8: i8 = wrapI8(extra + 125);
   const u8v: u8 = toU8(255);
   const f32v: f32 = toF32(1.5) + toF32(2.5);
   let fpBonus: i32 = 0;
@@ -159,236 +162,7 @@ export function saxpy(
 }
 `;
 
-// Minimal compliant C implementation of the frozen `include/tsfg_runtime.h` C-ABI
-// proving LIVE native execution of the default `--runtime-abi=tsfg_rt` COFF `.obj`!
-const FROZEN_TSFG_RT_HARNESS_C = `
-#include <stdint.h>
-#include <stddef.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-typedef struct TsfgVal {
-  uint16_t tag;
-  uint16_t flags;
-  uint32_t aux;
-  uint64_t payload;
-} TsfgVal;
-
-typedef struct TsfgAotShadowFrame {
-  uint64_t code_id;
-  uint32_t pc_offset;
-  uint32_t reserved;
-  uint8_t *frame_mem;
-  size_t   frame_len;
-  struct TsfgAotShadowFrame *prev;
-} TsfgAotShadowFrame;
-
-typedef int32_t (*TsfgHotNativeFn)(void *eng, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
-
-typedef struct MockObj {
-  uint64_t type_id;
-  uint32_t scalar_count;
-  uint32_t ref_count;
-  uint64_t *scalars;
-  void **refs;
-} MockObj;
-
-typedef struct MockArr {
-  uint32_t len;
-  uint32_t cap;
-  TsfgVal *items;
-} MockArr;
-
-typedef struct MockStr {
-  uint32_t len;
-  uint16_t *units;
-} MockStr;
-
-typedef struct MockEngine {
-  uint64_t fuel;
-  int32_t trap;
-  int32_t has_exc;
-  TsfgVal exc_val;
-  TsfgAotShadowFrame *top_frame;
-  uint32_t push_count;
-  uint32_t pop_count;
-  uint32_t safepoint_count;
-  uint32_t hot_call_count;
-  uint32_t fuel_step_count;
-  TsfgVal globals[64];
-  TsfgHotNativeFn hot_table[64];
-  uint32_t hot_table_len;
-} MockEngine;
-
-int32_t tsfg_rt_fuel_step(void *e, uint32_t cost) {
-  MockEngine *m = (MockEngine *)e;
-  m->fuel_step_count++;
-  if (m->fuel < cost) { m->trap = 1; return 1; }
-  m->fuel -= cost;
-  return 0;
-}
-void tsfg_rt_set_trap(void *e, int32_t code) { ((MockEngine *)e)->trap = code; }
-int32_t tsfg_rt_get_trap(void *e) { return ((MockEngine *)e)->trap; }
-void tsfg_rt_throw(void *e, TsfgVal payload) {
-  MockEngine *m = (MockEngine *)e;
-  m->has_exc = 1;
-  m->exc_val = payload;
-}
-int32_t tsfg_rt_has_exc(void *e) { return ((MockEngine *)e)->has_exc; }
-TsfgVal tsfg_rt_take_exc(void *e) {
-  MockEngine *m = (MockEngine *)e;
-  m->has_exc = 0;
-  TsfgVal v = m->exc_val;
-  memset(&m->exc_val, 0, sizeof(v));
-  return v;
-}
-void tsfg_rt_push_shadow_frame(void *e, TsfgAotShadowFrame *f) {
-  MockEngine *m = (MockEngine *)e;
-  f->prev = m->top_frame;
-  m->top_frame = f;
-  m->push_count++;
-}
-void tsfg_rt_pop_shadow_frame(void *e, TsfgAotShadowFrame *f) {
-  MockEngine *m = (MockEngine *)e;
-  if (m->top_frame == f) m->top_frame = f->prev;
-  m->pop_count++;
-}
-void tsfg_rt_gc_safepoint(void *e) {
-  ((MockEngine *)e)->safepoint_count++;
-}
-void *tsfg_rt_alloc_obj(void *e, uint64_t type_id, uint32_t scalars, uint32_t refs) {
-  (void)e;
-  MockObj *o = (MockObj *)calloc(1, sizeof(MockObj));
-  o->type_id = type_id;
-  o->scalar_count = scalars ? scalars : 1;
-  o->ref_count = refs ? refs : 1;
-  o->scalars = (uint64_t *)calloc(o->scalar_count, sizeof(uint64_t));
-  o->refs = (void **)calloc(o->ref_count, sizeof(void *));
-  return o;
-}
-uint64_t tsfg_rt_obj_get_scalar(void *obj, uint32_t idx) {
-  MockObj *o = (MockObj *)obj;
-  return (o && idx < o->scalar_count) ? o->scalars[idx] : 0;
-}
-void tsfg_rt_obj_set_scalar(void *obj, uint32_t idx, uint64_t val) {
-  MockObj *o = (MockObj *)obj;
-  if (o && idx < o->scalar_count) o->scalars[idx] = val;
-}
-void *tsfg_rt_obj_get_ref(void *obj, uint32_t idx) {
-  MockObj *o = (MockObj *)obj;
-  return (o && idx < o->ref_count) ? o->refs[idx] : NULL;
-}
-void tsfg_rt_obj_set_ref(void *e, void *obj, uint32_t idx, void *child) {
-  (void)e;
-  MockObj *o = (MockObj *)obj;
-  if (o && idx < o->ref_count) o->refs[idx] = child;
-}
-void *tsfg_rt_alloc_array(void *e, uint32_t initial_len) {
-  (void)e;
-  MockArr *a = (MockArr *)calloc(1, sizeof(MockArr));
-  a->cap = initial_len > 8 ? initial_len : 8;
-  a->len = initial_len;
-  a->items = (TsfgVal *)calloc(a->cap, sizeof(TsfgVal));
-  return a;
-}
-uint32_t tsfg_rt_array_len(void *arr) { return arr ? ((MockArr *)arr)->len : 0; }
-TsfgVal tsfg_rt_array_get(void *e, void *arr, uint32_t idx) {
-  MockArr *a = (MockArr *)arr;
-  TsfgVal z = {0, 0, 0, 0};
-  if (!a || idx >= a->len) { tsfg_rt_set_trap(e, 5); return z; }
-  return a->items[idx];
-}
-void tsfg_rt_array_set(void *e, void *arr, uint32_t idx, TsfgVal val) {
-  MockArr *a = (MockArr *)arr;
-  if (!a || idx >= a->len) { tsfg_rt_set_trap(e, 5); return; }
-  a->items[idx] = val;
-}
-uint32_t tsfg_rt_array_push(void *e, void *arr, TsfgVal val) {
-  (void)e;
-  MockArr *a = (MockArr *)arr;
-  if (a->len >= a->cap) {
-    a->cap *= 2;
-    a->items = (TsfgVal *)realloc(a->items, a->cap * sizeof(TsfgVal));
-  }
-  a->items[a->len++] = val;
-  return a->len;
-}
-void *tsfg_rt_alloc_string_u16(void *e, const uint16_t *units, uint32_t len) {
-  (void)e;
-  MockStr *s = (MockStr *)calloc(1, sizeof(MockStr));
-  s->len = len;
-  s->units = (uint16_t *)calloc(len ? len : 1, sizeof(uint16_t));
-  if (units && len) memcpy(s->units, units, len * sizeof(uint16_t));
-  return s;
-}
-uint32_t tsfg_rt_string_len(void *str) { return str ? ((MockStr *)str)->len : 0; }
-uint32_t tsfg_rt_string_char_code_at(void *e, void *str, uint32_t idx) {
-  MockStr *s = (MockStr *)str;
-  if (!s || idx >= s->len) { tsfg_rt_set_trap(e, 5); return 0; }
-  return s->units[idx];
-}
-void *tsfg_rt_string_concat(void *e, void *a, void *b) {
-  MockStr *sa = (MockStr *)a;
-  MockStr *sb = (MockStr *)b;
-  uint32_t la = sa ? sa->len : 0;
-  uint32_t lb = sb ? sb->len : 0;
-  uint16_t *buf = (uint16_t *)calloc(la + lb + 1, sizeof(uint16_t));
-  if (la) memcpy(buf, sa->units, la * sizeof(uint16_t));
-  if (lb) memcpy(buf + la, sb->units, lb * sizeof(uint16_t));
-  void *res = tsfg_rt_alloc_string_u16(e, buf, la + lb);
-  free(buf);
-  return res;
-}
-void *tsfg_rt_string_slice(void *e, void *s, int32_t start, int32_t end) {
-  MockStr *ms = (MockStr *)s;
-  int32_t len = ms ? (int32_t)ms->len : 0;
-  if (start < 0) start = 0;
-  if (end > len) end = len;
-  if (end < start) end = start;
-  return tsfg_rt_alloc_string_u16(e, ms->units + start, (uint32_t)(end - start));
-}
-void *tsfg_rt_alloc_closure(void *e, uint32_t fn_id, void *env_obj) {
-  void *o = tsfg_rt_alloc_obj(e, 9997, 1, 1);
-  tsfg_rt_obj_set_scalar(o, 0, (uint64_t)fn_id);
-  tsfg_rt_obj_set_ref(e, o, 0, env_obj);
-  return o;
-}
-TsfgVal tsfg_rt_global_get(void *e, uint32_t slot) { return ((MockEngine *)e)->globals[slot & 63]; }
-void tsfg_rt_global_set(void *e, uint32_t slot, TsfgVal val) { ((MockEngine *)e)->globals[slot & 63] = val; }
-int32_t tsfg_rt_div_i32(void *e, int32_t a, int32_t b) {
-  if (b == 0) { tsfg_rt_set_trap(e, 3); return 0; }
-  if (a == (-2147483647 - 1) && b == -1) return a;
-  return a / b;
-}
-int32_t tsfg_rt_rem_i32(void *e, int32_t a, int32_t b) {
-  if (b == 0) { tsfg_rt_set_trap(e, 3); return 0; }
-  if (a == (-2147483647 - 1) && b == -1) return 0;
-  return a % b;
-}
-int64_t tsfg_rt_div_i64(void *e, int64_t a, int64_t b) {
-  if (b == 0) { tsfg_rt_set_trap(e, 3); return 0; }
-  if (a == (-9223372036854775807LL - 1) && b == -1) return a;
-  return a / b;
-}
-int64_t tsfg_rt_rem_i64(void *e, int64_t a, int64_t b) {
-  if (b == 0) { tsfg_rt_set_trap(e, 3); return 0; }
-  if (a == (-9223372036854775807LL - 1) && b == -1) return 0;
-  return a % b;
-}
-int32_t tsfg_rt_shift_check(void *e, int32_t amt, uint32_t width) {
-  if (amt < 0 || (uint32_t)amt >= width) { tsfg_rt_set_trap(e, 4); return 1; }
-  return 0;
-}
-int32_t tsfg_rt_call_hot(void *e, uint32_t fn_id, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) {
-  MockEngine *m = (MockEngine *)e;
-  m->hot_call_count++;
-  if (fn_id >= m->hot_table_len || !m->hot_table[fn_id]) { tsfg_rt_set_trap(e, 13); return 13; }
-  return m->hot_table[fn_id](e, env_obj, args, argc, out_val);
-}
-`;
-
-test('M3 Unified MLIR Pipeline (--tsfg-unified-v1): Bytecode v3, MLIR, LLVM IR, Native Win64 tsfg_rt COFF .obj Execution, LLVM DataLayout ABI, and SPIR-V 1.3', async () => {
+test('M3 Unified MLIR Pipeline (--tsfg-unified-v1): Live v3 VM Verification/Execution, MLIR, LLVM IR, Real tsfg_runtime.lib COFF .obj Execution, LLVM DataLayout ABI, and SPIR-V 1.3', async () => {
   const workDir = path.join(resolveTempDir('m3-unified-e2e'), `run_${Date.now()}`);
   await mkdir(workDir, { recursive: true });
   try {
@@ -397,7 +171,7 @@ test('M3 Unified MLIR Pipeline (--tsfg-unified-v1): Bytecode v3, MLIR, LLVM IR, 
     });
     assert.ok(hir.functions.length >= 10, 'expected compiled HIR functions');
 
-    // 1. `--emit=bytecode`: Canonical TSFGR05B v3 + .tmeta sidecar
+    // 1. `--emit=bytecode`: Canonical TSFGR05B v3 + .tmeta sidecar + LIVE verification & execution on real `tsfg-r05-vm.exe`!
     const tbcPath = path.join(workDir, 'out.tbc');
     const tmetaPath = path.join(workDir, 'out.tmeta.json');
     runCoreIrUnified(hirJson, ['--emit=bytecode', '--bytecode-version=3', `--out=${tbcPath}`, `--out-meta=${tmetaPath}`]);
@@ -413,6 +187,21 @@ test('M3 Unified MLIR Pipeline (--tsfg-unified-v1): Bytecode v3, MLIR, LLVM IR, 
     assert.ok(Array.isArray(tmeta.gpuKernels) && tmeta.gpuKernels.some((k) => k.name === 'saxpy'), 'tmeta must record saxpy @gpu_kernel');
     assert.ok(Array.isArray(tmeta.ecsSystems) && tmeta.ecsSystems.some((s) => s.name === 'integrate'), 'tmeta must record integrate @system');
 
+    const vmExe = await ensureR05VmBinary();
+    const vmVerify = spawnSync(vmExe, ['--verify-only'], { input: tbc, windowsHide: true, encoding: 'utf8' });
+    assert.equal(vmVerify.status, 0, `tsfg-r05-vm --verify-only rejected v3 bytecode:\n${vmVerify.stderr}`);
+    const verifyJson = JSON.parse(vmVerify.stdout.trim());
+    assert.equal(verifyJson.status, 'verified');
+    assert.equal(verifyJson.version, 3);
+
+    const vmRun = spawnSync(vmExe, ['--run', String(tmeta.exports.testAll.fnIdx), '--args', '10'], {
+      input: tbc, windowsHide: true, encoding: 'utf8',
+    });
+    assert.equal(vmRun.status, 0, `tsfg-r05-vm --run failed:\n${vmRun.stderr}`);
+    const vmData = JSON.parse(vmRun.stdout.trim());
+    assert.equal(vmData.status, 'ok', `VM v3 run failed: ${JSON.stringify(vmData)}`);
+    assert.equal(vmData.i32, 650, `VM v3 result mismatch: ${JSON.stringify(vmData)}`);
+
     // 2. `--emit=mlir`: Genuine MLIR with `tsfg.*` domain ops + `func`/`arith`/`cf`/`llvm`
     const mlirPath = path.join(workDir, 'out.mlir');
     runCoreIrUnified(hirJson, ['--emit=mlir', '--opt=O2', `--out=${mlirPath}`]);
@@ -421,6 +210,7 @@ test('M3 Unified MLIR Pipeline (--tsfg-unified-v1): Bytecode v3, MLIR, LLVM IR, 
     assert.match(mlirText, /"tsfg\.fuel"/);
     assert.match(mlirText, /"tsfg\.safepoint"/);
     assert.match(mlirText, /"tsfg\.call_hot"/);
+    assert.match(mlirText, /"tsfg\.fn_addr"/);
     assert.match(mlirText, /"tsfg\.borrow_begin"/);
     assert.match(mlirText, /"tsfg\.borrow_end"/);
     assert.match(mlirText, /arith\./);
@@ -440,8 +230,9 @@ test('M3 Unified MLIR Pipeline (--tsfg-unified-v1): Bytecode v3, MLIR, LLVM IR, 
     assert.match(llText, /@tsfg_rt_pop_shadow_frame/);
     assert.match(llText, /@tsfg_rt_gc_safepoint/);
     assert.match(llText, /@tsfg_rt_call_hot/);
+    assert.match(llText, /@tsfg_rt_register_hot_native/);
 
-    // 4. `--emit=obj` (`-O0` & `-O2`) + Disassembly AVX/FMA Audit + LIVE Windows x64 Execution against frozen `tsfg_rt_*` C-ABI!
+    // 4. `--emit=obj` (`-O0` & `-O2`) + Disassembly AVX/FMA Audit + LIVE Windows x64 Execution linked DIRECTLY against REAL `tsfg_runtime.lib` (ZERO mocks!)
     const objO0Path = path.join(workDir, 'out_o0.obj');
     const objO2Path = path.join(workDir, 'out_o2.obj');
     const aotMetaPath = path.join(workDir, 'out_o2.meta.json');
@@ -456,49 +247,47 @@ test('M3 Unified MLIR Pipeline (--tsfg-unified-v1): Bytecode v3, MLIR, LLVM IR, 
     assert.equal(dis.status, 0, dis.stderr);
     assert.doesNotMatch(dis.stdout, /\b(vadd|vsub|vmul|vdiv|vfmadd|vfmsub|vfnmadd|ymm\d|zmm\d)\b/, 'x86-64-v2 -mno-avx COFF .obj must contain ZERO AVX/FMA instructions');
 
-    // Discover every internal `tsfg_fn_*` symbol in `out_o2.obj` so our frozen C-ABI harness registers the exact FunctionCell hot table!
-    const llvmNm = path.join(llvmBinDir, 'llvm-nm.exe');
-    const nmOut = spawnSync(llvmNm, [objO2Path], { windowsHide: true, encoding: 'utf8' });
-    assert.equal(nmOut.status, 0, nmOut.stderr);
-    const fnByIdx = new Map();
-    for (const line of nmOut.stdout.split(/\r?\n/)) {
-      const m = line.match(/\bT\s+(tsfg_fn_(\d+)_[A-Za-z0-9_]+)/);
-      if (m) fnByIdx.set(Number(m[2]), m[1]);
-    }
-    const maxIdx = Math.max(...fnByIdx.keys());
-    const externDecls = [];
-    const tableInits = [];
-    for (const [idx, sym] of fnByIdx.entries()) {
-      externDecls.push(`extern int32_t ${sym}(void*, void*, const TsfgVal*, uint32_t, TsfgVal*);`);
-      tableInits.push(`  eng.hot_table[${idx}] = ${sym};`);
-    }
+    const runtimeLibPath = await ensureTsfgRuntimeLib();
+    const realHarnessC = `
+#include <stdint.h>
+#include <stddef.h>
+#include <stdio.h>
 
-    const harnessC = `${FROZEN_TSFG_RT_HARNESS_C}
+typedef struct TsfgVal {
+  uint16_t tag;
+  uint16_t flags;
+  uint32_t aux;
+  uint64_t payload;
+} TsfgVal;
+
+extern void *tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads);
+extern void tsfg_engine_destroy(void *eng);
+extern void tsfg_rt_reset_call(void *eng, uint64_t fuel, uint32_t max_depth);
+extern int32_t tsfg_rt_get_trap(void *eng);
+extern int32_t tsfg_rt_has_exc(void *eng);
 extern int32_t tsfg_aot_bootstrap(void *eng);
 extern int32_t tsfg_hot_testAll(void *eng, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
-${externDecls.join('\n')}
 
 int main(void) {
-  MockEngine eng;
-  memset(&eng, 0, sizeof(eng));
-  eng.fuel = 100000;
-  eng.hot_table_len = ${maxIdx + 1};
-${tableInits.join('\n')}
-  int32_t boot_rc = tsfg_aot_bootstrap(&eng);
-  TsfgVal arg0 = { 3, 0, 0, 10 }; // extra = 10 -> w8 = toI8(135) = -121!
+  void *eng = tsfg_engine_create(16 * 1024 * 1024, 65536, 1);
+  if (!eng) return 11;
+  tsfg_rt_reset_call(eng, 100000, 64);
+  int32_t boot_rc = tsfg_aot_bootstrap(eng);
+  TsfgVal arg0 = { 3, 0, 0, 10 }; // extra = 10 -> wrapI8(135) = -121
   TsfgVal out = { 0, 0, 0, 0 };
-  int32_t rc = tsfg_hot_testAll(&eng, NULL, &arg0, 1, &out);
-  printf("{\\"bootRc\\":%d,\\"rc\\":%d,\\"tag\\":%u,\\"i32\\":%d,\\"push\\":%u,\\"pop\\":%u,\\"topNull\\":%d,\\"safepoints\\":%u,\\"hotCalls\\":%u,\\"fuelSteps\\":%u}\\n",
-    boot_rc, rc, (unsigned)out.tag, (int32_t)(uint32_t)out.payload,
-    eng.push_count, eng.pop_count, eng.top_frame == NULL ? 1 : 0,
-    eng.safepoint_count, eng.hot_call_count, eng.fuel_step_count);
+  int32_t rc = tsfg_hot_testAll(eng, NULL, &arg0, 1, &out);
+  int32_t trap = tsfg_rt_get_trap(eng);
+  int32_t has_exc = tsfg_rt_has_exc(eng);
+  printf("{\\"bootRc\\":%d,\\"rc\\":%d,\\"trap\\":%d,\\"hasExc\\":%d,\\"tag\\":%u,\\"i32\\":%d}\\n",
+    boot_rc, rc, trap, has_exc, (unsigned)out.tag, (int32_t)(uint32_t)out.payload);
+  tsfg_engine_destroy(eng);
   return 0;
 }
 `;
     const harnessCPath = path.join(workDir, 'rt_harness.c');
     const harnessObjPath = path.join(workDir, 'rt_harness.obj');
     const harnessExePath = path.join(workDir, 'rt_harness.exe');
-    await writeFile(harnessCPath, harnessC, 'utf8');
+    await writeFile(harnessCPath, realHarnessC, 'utf8');
 
     const winSdk = resolveWindowsSdkPaths();
     const cc = spawnSync(
@@ -517,13 +306,13 @@ ${tableInits.join('\n')}
       [
         '/MACHINE:X64', '/NODEFAULTLIB', `/OUT:${harnessExePath}`,
         `/LIBPATH:${winSdk.msvcLib}`, `/LIBPATH:${winSdk.ucrtLib}`, `/LIBPATH:${winSdk.umLib}`,
-        harnessObjPath, objO2Path,
+        harnessObjPath, objO2Path, runtimeLibPath,
         ...(winSdk.builtinsLib ? [winSdk.builtinsLib] : []),
-        'libcmt.lib', 'libvcruntime.lib', 'libucrt.lib', 'kernel32.lib',
+        'libcmt.lib', 'libvcruntime.lib', 'libucrt.lib', 'kernel32.lib', 'ntdll.lib',
       ],
       { windowsHide: true, encoding: 'utf8' },
     );
-    assert.equal(ld.status, 0, `lld-link rt_harness failed:\n${ld.stderr}`);
+    assert.equal(ld.status, 0, `lld-link rt_harness against REAL tsfg_runtime.lib failed:\n${ld.stderr}`);
 
     const exec = spawnSync(harnessExePath, [], { windowsHide: true, encoding: 'utf8' });
     assert.equal(exec.status, 0, `rt_harness execution failed:\n${exec.stderr}`);
@@ -531,13 +320,11 @@ ${tableInits.join('\n')}
     // Oracle: v.x(3) + copy.x(50) + s2(70) + spSum(300) + arr[0](15) + strBonus(30) + caught(43) + w8(-121) + u8v(255) + fpBonus(5) = 650!
     assert.equal(runData.bootRc, 0);
     assert.equal(runData.rc, 0);
+    assert.equal(runData.trap, 0);
+    assert.equal(runData.hasExc, 0);
     assert.equal(runData.tag, 3);
-    assert.equal(runData.i32, 650, `tsfg_rt native COFF .obj result mismatch: ${JSON.stringify(runData)}`);
-    assert.ok(runData.push > 0 && runData.push === runData.pop, 'TsfgAotShadowFrame push/pop must balance');
-    assert.equal(runData.topNull, 1, 'shadow frame stack must be empty after return');
-    assert.ok(runData.safepoints > 0, 'must hit tsfg_rt_gc_safepoint');
-    assert.ok(runData.hotCalls > 0, 'must dispatch through tsfg_rt_call_hot');
-    assert.ok(runData.fuelSteps > 0, 'must step deterministic fuel');
+    assert.equal(runData.i32, 650, `real tsfg_runtime.lib native COFF .obj result mismatch: ${JSON.stringify(runData)}`);
+    assert.equal(runData.i32, vmData.i32, 'Real tsfg_runtime.lib AOT must match real v3 VM bit-for-bit');
 
     // 5. `--emit=abi`: Genuine LLVM `DataLayout` exact struct layouts for Win64 MSVC & Linux SysV
     const abiPath = path.join(workDir, 'out.abi.json');
@@ -818,6 +605,238 @@ export function mutateUnderSpan(arr: i32[]): i32 {
     const r = runUnifiedRaw(badEcsHir, 'bytecode');
     assert.notEqual(r.status, 0, 'Core IR verifier must reject @system with conflicting Read & Write');
     assert.match(r.stderr, /r10-ecs-access-conflict/);
+  }
+});
+
+test('M3 Live Parity: arr.pop, Map/Set has/delete, Checked Conversions, Math.min(NaN), Moving-GC Closures, SPIR-V Loop Break/Continue, Alias Borrow Conflict, and ABI Robustness', async () => {
+  const workDir = path.join(resolveTempDir('m3-r1-fixes'), `run_${Date.now()}`);
+  await mkdir(workDir, { recursive: true });
+  try {
+    // 1. Live VM v3 vs Real `tsfg_runtime.lib` AOT: arr.pop() length shrink + Map/Set has/delete + Moving-GC closure stress + shift valid!
+    const liveSrc = `
+function makeAcc(seed: i32): (x: i32) => i32 {
+  let sum: i32 = seed;
+  function step(x: i32): i32 {
+    sum = sum + x;
+    return sum;
+  }
+  return step;
+}
+
+export function runAll(n: i32): i32 {
+  const arr: i32[] = [10, 20, 30];
+  const popped: i32 = arr.pop() ?? 0;
+  let total: i32 = popped * 100 + toI32(arr.length); // 3002!
+
+  const m: Map<i32, i32> = new Map<i32, i32>();
+  m.set(1, 40);
+  m.set(2, 50);
+  if (m.has(1)) { total = total + (m.get(1) ?? 0); } // +40 = 3042
+  if (m.delete(2)) { total = total + 10; }           // +10 = 3052
+  if (!m.has(2)) { total = total + m.size * 5; }     // +5  = 3057
+
+  const s: Set<i32> = new Set<i32>();
+  s.add(7);
+  s.add(9);
+  if (s.has(7)) { total = total + 3; }               // +3  = 3060
+  if (s.delete(7)) { total = total + 4; }            // +4  = 3064
+  if (!s.has(7)) { total = total + s.size; }         // +1  = 3065
+
+  // Moving-GC closure stress across repeated safepoints & hot calls!
+  const acc: (x: i32) => i32 = makeAcc(n);
+  let i: i32 = 0;
+  let clRes: i32 = 0;
+  while (i < 16) {
+    const tmp: string = "gc-" + "stress";
+    clRes = acc(tmp.length); // +9 per iteration
+    i = i + 1;
+  }
+  const shifted: i32 = 1 << 4; // 16 (valid shift count!)
+  return total + clRes + shifted;
+}
+
+export function testMathNan(): f64 {
+  const z: f64 = 0.0 / 0.0;
+  const a: f64 = Math.min(z, 1.0);
+  const b: f64 = Math.max(1.0, z);
+  return a + b;
+}
+
+export function testCheckedI8(): i32 {
+  const x: i8 = toI8(1000);
+  return toI32(x);
+}
+
+export function testCheckedFloat(): i32 {
+  const f: f64 = 1e20;
+  return toI32(f);
+}
+
+export function testShiftTrap(a: i32): i32 {
+  const s: i32 = 32;
+  return a << s;
+}
+`;
+    // Expected for runAll(5): 3065 + (5 + 16*9 = 149) + 16 = 3230!
+    const vmRunAll = await runTsOnR05ZigVm(liveSrc, { entry: 'runAll', args: ['5'] });
+    const aotRunAll = await runTsOnWindowsAot(liveSrc, { entry: 'runAll', args: ['i32:5'], outDir: path.join(workDir, 'aot1'), emitPdb: false });
+    assert.equal(vmRunAll.compiled.bytecodeVersion, 3);
+    assert.equal(aotRunAll.artifact.runtimeAbi, 'tsfg_rt');
+    assert.equal(vmRunAll.result.status, 'ok');
+    assert.equal(aotRunAll.result.status, 'ok');
+    assert.equal(vmRunAll.result.i32, 3230);
+    assert.equal(aotRunAll.result.i32, 3230);
+
+    // Math.min(NaN, 1.0) & Math.max(1.0, NaN) -> canonical qNaN 7ff8000000000000!
+    const vmNan = await runTsOnR05ZigVm(liveSrc, { entry: 'testMathNan' });
+    const aotNan = await runTsOnWindowsAot(liveSrc, { entry: 'testMathNan', outDir: path.join(workDir, 'aot_nan'), emitPdb: false });
+    assert.equal(vmNan.result.f64Bits, '7ff8000000000000');
+    assert.equal(aotNan.result.f64Bits, '7ff8000000000000');
+
+    // Checked scalar conversions: toI8(1000) & toI32(1e20) -> TRAP_NARROW (11) / r01-t-narrow!
+    const vmNarrow1 = await runTsOnR05ZigVm(liveSrc, { entry: 'testCheckedI8' });
+    const aotNarrow1 = await runTsOnWindowsAot(liveSrc, { entry: 'testCheckedI8', outDir: path.join(workDir, 'aot_n1'), emitPdb: false });
+    assert.equal(vmNarrow1.result.status, 'trap');
+    assert.equal(vmNarrow1.result.code, 'r01-t-narrow');
+    assert.equal(aotNarrow1.result.status, 'trap');
+    assert.equal(aotNarrow1.result.trap, 11);
+
+    const vmNarrow2 = await runTsOnR05ZigVm(liveSrc, { entry: 'testCheckedFloat' });
+    const aotNarrow2 = await runTsOnWindowsAot(liveSrc, { entry: 'testCheckedFloat', outDir: path.join(workDir, 'aot_n2'), emitPdb: false });
+    assert.equal(vmNarrow2.result.status, 'trap');
+    assert.equal(vmNarrow2.result.code, 'r01-t-narrow');
+    assert.equal(aotNarrow2.result.status, 'trap');
+    assert.equal(aotNarrow2.result.trap, 11);
+
+    // Invalid shift count -> TRAP_SHIFT_COUNT (15) / r01-t-shift-count!
+    const vmShift = await runTsOnR05ZigVm(liveSrc, { entry: 'testShiftTrap', args: ['7'] });
+    const aotShift = await runTsOnWindowsAot(liveSrc, { entry: 'testShiftTrap', args: ['i32:7'], outDir: path.join(workDir, 'aot_sh'), emitPdb: false });
+    assert.equal(vmShift.result.status, 'trap');
+    assert.equal(vmShift.result.code, 'r01-t-shift-count');
+    assert.equal(aotShift.result.status, 'trap');
+    assert.equal(aotShift.result.trap, 15);
+
+    // 2. SPIR-V `continue` AND `break` inside `if` inside `while` loop!
+    const spvLoopSrc = `
+@gpu_kernel({ workgroupSize: 32 })
+export function loopControl(data: StorageBuffer<f32>): void {
+  const idx: u32 = gpuGlobalInvocationIdX();
+  let acc: f32 = toF32(0.0);
+  let i: i32 = 0;
+  while (i < 16) {
+    i = i + 1;
+    if (i === 3) {
+      continue;
+    }
+    if (i === 10) {
+      break;
+    }
+    acc = acc + toF32(1.0);
+  }
+  data[idx] = acc;
+}
+`;
+    const { hirJson: spvHir } = compileTsFilesToHir([{ path: '/src/spv_loop.ts', content: spvLoopSrc }], { rootFile: '/src/spv_loop.ts' });
+    const spvLoopPath = path.join(workDir, 'loop.spv');
+    runCoreIrUnified(spvHir, ['--emit=spirv', `--out=${spvLoopPath}`]);
+    const spvLoopBytes = await readFile(spvLoopPath);
+    assert.ok(spvLoopBytes.length >= 20 && (spvLoopBytes.length % 4) === 0);
+    assert.equal(spvLoopBytes.readUInt32LE(0), 0x07230203);
+    assert.equal(spvLoopBytes.readUInt32LE(4), 0x00010300);
+
+    // 3. Borrow verifier local array alias conflict (`let alias = arr; alias.push(9);`) -> r03-span-mut-conflict!
+    const coreExe = resolveCoreIrExe();
+    const aliasConflictHir = {
+      schemaVersion: 'tsfg.hir.v1',
+      target: 'x86_64-pc-windows-msvc',
+      abiHash: 'sha256:00',
+      staticSchemaHash: 'sha256:00',
+      modules: ['/src/alias.ts'],
+      initOrder: [],
+      types: [],
+      globals: [],
+      exports: { badAlias: 'fn:badAlias' },
+      functions: [
+        {
+          id: 'fn:badAlias',
+          name: 'badAlias',
+          kind: 'function',
+          modulePath: '/src/alias.ts',
+          exported: true,
+          params: [{ name: 'arr', type: 'i32[]' }],
+          returnType: 'i32',
+          captures: [],
+          needsEnv: false,
+          ownEnvSlots: [],
+          effects: [],
+          directCalls: [],
+          body: [
+            {
+              kind: 'var', name: 'sp', type: 'ReadSpan<i32>',
+              expr: {
+                kind: 'read_span', type: 'ReadSpan<i32>',
+                receiver: { kind: 'local', name: 'arr', type: 'i32[]' },
+                args: [{ kind: 'int_lit', type: 'i32', intVal: '0' }, { kind: 'int_lit', type: 'i32', intVal: '2' }],
+              },
+            },
+            { kind: 'var', name: 'alias', type: 'i32[]', expr: { kind: 'local', name: 'arr', type: 'i32[]' } },
+            {
+              kind: 'expr',
+              expr: {
+                kind: 'arr_op', op: 'push', type: 'u32',
+                receiver: { kind: 'local', name: 'alias', type: 'i32[]' },
+                args: [{ kind: 'int_lit', type: 'i32', intVal: '9' }],
+              },
+            },
+            {
+              kind: 'return',
+              expr: {
+                kind: 'elem_get', type: 'i32',
+                receiver: { kind: 'local', name: 'sp', type: 'ReadSpan<i32>' },
+                args: [{ kind: 'int_lit', type: 'i32', intVal: '0' }],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const aliasRes = spawnSync(coreExe, ['--tsfg-unified-v1', '--emit=bytecode'], {
+      input: JSON.stringify(aliasConflictHir), encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(aliasRes.status, 0, 'Borrow verifier must reject mutating a local alias while ReadSpan is live');
+    assert.match(aliasRes.stderr, /r03-span-mut-conflict/);
+
+    // 4. `--emit=abi` empty/missing type id robustness (name fallback + structured rejection when both empty)!
+    const missingIdHir = {
+      schemaVersion: 'tsfg.hir.v1',
+      target: 'x86_64-pc-windows-msvc',
+      abiHash: 'sha256:00',
+      staticSchemaHash: 'sha256:00',
+      modules: ['/src/abi_noid.ts'],
+      initOrder: [],
+      types: [
+        { name: 'Vec2', kind: 'value', isAbi: true, fields: [{ name: 'x', type: 'f32', index: 0 }, { name: 'y', type: 'f32', index: 1 }] },
+      ],
+      globals: [],
+      exports: {},
+      functions: [],
+    };
+    const noIdRes = spawnSync(coreExe, ['--tsfg-unified-v1', '--emit=abi'], {
+      input: JSON.stringify(missingIdHir), encoding: 'utf8', windowsHide: true,
+    });
+    assert.equal(noIdRes.status, 0, `expected --emit=abi to succeed with missing id/valid name: ${noIdRes.stderr}`);
+    const noIdJson = JSON.parse(noIdRes.stdout);
+    assert.equal(noIdJson.types.find((t) => t.name === 'Vec2').byteSize, 8);
+
+    const emptyBothHir = structuredClone(missingIdHir);
+    emptyBothHir.types = [{ id: '', name: '', kind: 'value', isAbi: true, fields: [{ name: 'x', type: 'i32', index: 0 }] }];
+    const emptyBothRes = spawnSync(coreExe, ['--tsfg-unified-v1', '--emit=abi'], {
+      input: JSON.stringify(emptyBothHir), encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(emptyBothRes.status, 0, 'empty id+name @abi type must return structured error');
+    assert.match(emptyBothRes.stderr, /r04-abi-invalid-type/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
   }
 });
 
