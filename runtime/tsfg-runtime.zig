@@ -455,8 +455,9 @@ pub export fn tsfg_rt_alloc_array(handle: ?*anyopaque, initial_len: u32) callcon
 
 pub export fn tsfg_rt_array_len(arr_raw: ?*anyopaque) callconv(.c) u32 {
     const arr = unwrapObj(arr_raw) orelse return 0;
-    if (arr.kind != .array_backing) return 0;
-    return core_rt.R06Runtime.arrayLen(arr);
+    if (arr.kind == .array_backing) return core_rt.R06Runtime.arrayLen(arr);
+    if (arr.kind == .span_obj) return core_rt.R06Runtime.spanLen(arr) catch 0;
+    return 0;
 }
 
 pub export fn tsfg_rt_array_get(handle: ?*anyopaque, arr_raw: ?*anyopaque, idx: u32) callconv(.c) TsfgVal {
@@ -466,8 +467,23 @@ pub export fn tsfg_rt_array_get(handle: ?*anyopaque, arr_raw: ?*anyopaque, idx: 
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return TsfgVal.undef();
     };
-    return core_rt.R06Runtime.arrayGet(arr, idx) catch {
-        eng.aot.setTrap(TRAP_BOUNDS);
+    if (arr.kind == .span_obj) {
+        return core_rt.R06Runtime.spanGet(arr, idx) catch |err| {
+            const tc = switch (err) {
+                error.SpanExpired => TRAP_SPAN_EXPIRED,
+                error.IndexOutOfBounds => TRAP_BOUNDS,
+                else => TRAP_INVALID_HANDLE,
+            };
+            eng.aot.setTrap(tc);
+            return TsfgVal.undef();
+        };
+    }
+    return core_rt.R06Runtime.arrayGet(arr, idx) catch |err| {
+        const tc = switch (err) {
+            error.IndexOutOfBounds => TRAP_BOUNDS,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
         return TsfgVal.undef();
     };
 }
@@ -479,6 +495,19 @@ pub export fn tsfg_rt_array_set(handle: ?*anyopaque, arr_raw: ?*anyopaque, idx: 
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return;
     };
+    if (arr_slot.?.kind == .span_obj) {
+        eng.rt.spanSet(arr_slot.?, idx, val) catch |err| {
+            const tc = switch (err) {
+                error.SpanExpired => TRAP_SPAN_EXPIRED,
+                error.SpanReadOnly => TRAP_SPAN_READONLY,
+                error.IndexOutOfBounds => TRAP_BOUNDS,
+                error.OutOfMemory => TRAP_OOM,
+                else => TRAP_INVALID_HANDLE,
+            };
+            eng.aot.setTrap(tc);
+        };
+        return;
+    }
     eng.rt.arraySet(&arr_slot, idx, val) catch |err| {
         const tc = switch (err) {
             error.BorrowConflict => TRAP_BORROW_CONFLICT,
@@ -523,6 +552,102 @@ pub export fn tsfg_rt_array_pop(handle: ?*anyopaque, arr_raw: ?*anyopaque) callc
         };
         eng.aot.setTrap(tc);
         return TsfgVal.undef();
+    };
+}
+
+pub export fn tsfg_rt_array_resize(handle: ?*anyopaque, arr_raw: ?*anyopaque, new_len: u32) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code != TRAP_NONE) return;
+    var arr_slot: ?*gc.GcObject = unwrapObj(arr_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return;
+    };
+    eng.rt.arrayResize(&arr_slot, new_len, null) catch |err| {
+        const tc = switch (err) {
+            error.BorrowConflict => TRAP_BORROW_CONFLICT,
+            error.IndexOutOfBounds => TRAP_BOUNDS,
+            error.OutOfMemory => TRAP_OOM,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
+    };
+}
+
+// ----------------------------------------------------------------------------
+// Managed Frame-Scoped Spans under GenGc (with Borrow Tracking)
+// ----------------------------------------------------------------------------
+pub export fn tsfg_rt_alloc_span(handle: ?*anyopaque, arr_raw: ?*anyopaque, start: u32, len: u32, is_mut: u32) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    var arr_slot: ?*gc.GcObject = unwrapObj(arr_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return null;
+    };
+    const sp = eng.rt.allocSpan(&arr_slot, start, len, is_mut != 0) catch |err| {
+        const tc = switch (err) {
+            error.IndexOutOfBounds => TRAP_BOUNDS,
+            error.OutOfMemory => TRAP_OOM,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
+        return null;
+    };
+    return sp;
+}
+
+pub export fn tsfg_rt_span_release(handle: ?*anyopaque, span_raw: ?*anyopaque) callconv(.c) void {
+    _ = unwrapEngine(handle) orelse return;
+    const sp = unwrapObj(span_raw) orelse return;
+    core_rt.R06Runtime.spanRelease(sp);
+}
+
+pub export fn tsfg_rt_span_len(handle: ?*anyopaque, span_raw: ?*anyopaque) callconv(.c) u32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const sp = unwrapObj(span_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    return core_rt.R06Runtime.spanLen(sp) catch |err| {
+        eng.aot.setTrap(if (err == error.SpanExpired) TRAP_SPAN_EXPIRED else TRAP_INVALID_HANDLE);
+        return 0;
+    };
+}
+
+pub export fn tsfg_rt_span_get(handle: ?*anyopaque, span_raw: ?*anyopaque, idx: u32) callconv(.c) TsfgVal {
+    const eng = unwrapEngine(handle) orelse return TsfgVal.undef();
+    if (eng.aot.trap_code != TRAP_NONE) return TsfgVal.undef();
+    const sp = unwrapObj(span_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return TsfgVal.undef();
+    };
+    return core_rt.R06Runtime.spanGet(sp, idx) catch |err| {
+        const tc = switch (err) {
+            error.SpanExpired => TRAP_SPAN_EXPIRED,
+            error.IndexOutOfBounds => TRAP_BOUNDS,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
+        return TsfgVal.undef();
+    };
+}
+
+pub export fn tsfg_rt_span_set(handle: ?*anyopaque, span_raw: ?*anyopaque, idx: u32, val: TsfgVal) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code != TRAP_NONE) return;
+    const sp = unwrapObj(span_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return;
+    };
+    eng.rt.spanSet(sp, idx, val) catch |err| {
+        const tc = switch (err) {
+            error.SpanExpired => TRAP_SPAN_EXPIRED,
+            error.SpanReadOnly => TRAP_SPAN_READONLY,
+            error.IndexOutOfBounds => TRAP_BOUNDS,
+            error.OutOfMemory => TRAP_OOM,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
     };
 }
 
@@ -1132,4 +1257,42 @@ test "C-ABI tsfg_rt_*: AotShadowFrame moving-GC relocation, WTF-8 strings, colle
     try std.testing.expectEqual(@as(i32, 0), tsfg_rt_register_hot_native(h, 42, &HotFns.v2));
     try std.testing.expectEqual(@as(i32, 0), tsfg_rt_call_hot(h, 42, null, &call_args, 1, &hot_out));
     try std.testing.expectEqual(@as(i32, 50), hot_out.asI32());
+
+    // 5. Real Span borrow tracking, readonly/expired traps, and array_resize via C-ABI
+    tsfg_rt_reset_call(h, 100, 32);
+    const sp_arr = tsfg_rt_alloc_array(h, 0).?;
+    _ = tsfg_rt_array_push(h, sp_arr, TsfgVal.fromI32(10));
+    _ = tsfg_rt_array_push(h, sp_arr, TsfgVal.fromI32(20));
+    _ = tsfg_rt_array_push(h, sp_arr, TsfgVal.fromI32(30));
+
+    const ro_sp = tsfg_rt_alloc_span(h, sp_arr, 1, 2, 0).?;
+    try std.testing.expectEqual(@as(u32, 2), tsfg_rt_span_len(h, ro_sp));
+    try std.testing.expectEqual(@as(i32, 20), tsfg_rt_span_get(h, ro_sp, 0).asI32());
+    try std.testing.expectEqual(@as(i32, 30), tsfg_rt_array_get(h, ro_sp, 1).asI32());
+
+    // Structural push during active borrow MUST trap TRAP_BORROW_CONFLICT!
+    _ = tsfg_rt_array_push(h, sp_arr, TsfgVal.fromI32(40));
+    try std.testing.expectEqual(TRAP_BORROW_CONFLICT, tsfg_rt_get_trap(h));
+
+    // Readonly write MUST trap TRAP_SPAN_READONLY!
+    tsfg_rt_reset_call(h, 100, 32);
+    tsfg_rt_span_set(h, ro_sp, 0, TsfgVal.fromI32(99));
+    try std.testing.expectEqual(TRAP_SPAN_READONLY, tsfg_rt_get_trap(h));
+
+    // Release span -> expired span traps TRAP_SPAN_EXPIRED, while array push & resize succeed!
+    tsfg_rt_reset_call(h, 100, 32);
+    tsfg_rt_span_release(h, ro_sp);
+    _ = tsfg_rt_span_get(h, ro_sp, 0);
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+
+    tsfg_rt_reset_call(h, 100, 32);
+    _ = tsfg_rt_array_push(h, sp_arr, TsfgVal.fromI32(40));
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+    try std.testing.expectEqual(@as(u32, 4), tsfg_rt_array_len(sp_arr));
+    tsfg_rt_array_resize(h, sp_arr, 2);
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+    try std.testing.expectEqual(@as(u32, 2), tsfg_rt_array_len(sp_arr));
+    try std.testing.expectEqual(@as(i32, 20), tsfg_rt_array_get(h, sp_arr, 1).asI32());
+    tsfg_rt_array_resize(h, sp_arr, 5);
+    try std.testing.expectEqual(TRAP_BOUNDS, tsfg_rt_get_trap(h));
 }
