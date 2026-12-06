@@ -536,6 +536,163 @@ function hasLoneSurrogate(s) {
 }
 
 const I64_MIN = -(1n << 63n);
+const I64_MAX = (1n << 63n) - 1n;
+const CONV_SCRATCH_BUF = new ArrayBuffer(8);
+const CONV_SCRATCH_DV = new DataView(CONV_SCRATCH_BUF);
+
+/**
+ * Exact R05 `conv_scalar` semantics matching merged M2 `runtime/r05-bytecode.zig` (`ConvCode` 0..25)
+ * and `runtime/r05-vm.zig` (`evalConvScalar`), including `r01-t-narrow` traps on NaN/Inf/OOB/f32-overflow,
+ * modular wrapping (`10..17`), and IEEE-754 little-endian bit reinterpretations (`18..25`).
+ */
+function evalR05ConvScalar(convCode, src) {
+  const checkedSignedRange = (lo, hi) => {
+    if (src.tag === 'f32' || src.tag === 'f64') {
+      const f = asNum(src);
+      if (!Number.isFinite(f)) return { trap: 'r01-t-narrow' };
+      const t = Math.trunc(f);
+      if (t < lo || t > hi) return { trap: 'r01-t-narrow' };
+      return { val: tvI32(t | 0) };
+    }
+    if (src.tag === 'u64') {
+      const u = asU64(src);
+      if (u > BigInt(hi)) return { trap: 'r01-t-narrow' };
+      return { val: tvI32(Number(u) | 0) };
+    }
+    if (src.tag === 'i64') {
+      const s = asI64(src);
+      if (s < BigInt(lo) || s > BigInt(hi)) return { trap: 'r01-t-narrow' };
+      return { val: tvI32(Number(s) | 0) };
+    }
+    if (src.tag === 'u32') {
+      const u = asU32(src);
+      if (u > hi) return { trap: 'r01-t-narrow' };
+      return { val: tvI32(u | 0) };
+    }
+    const s = asI32(src);
+    if (s < lo || s > hi) return { trap: 'r01-t-narrow' };
+    return { val: tvI32(s | 0) };
+  };
+
+  const checkedUnsignedRange = (maxVal) => {
+    if (src.tag === 'f32' || src.tag === 'f64') {
+      const f = asNum(src);
+      if (!Number.isFinite(f)) return { trap: 'r01-t-narrow' };
+      const t = Math.trunc(f);
+      if (t < 0 || t > maxVal) return { trap: 'r01-t-narrow' };
+      return { val: tvU32(t >>> 0) };
+    }
+    if (src.tag === 'u64') {
+      const u = asU64(src);
+      if (u > BigInt(maxVal)) return { trap: 'r01-t-narrow' };
+      return { val: tvU32(Number(u) >>> 0) };
+    }
+    if (src.tag === 'i64') {
+      const s = asI64(src);
+      if (s < 0n || s > BigInt(maxVal)) return { trap: 'r01-t-narrow' };
+      return { val: tvU32(Number(s) >>> 0) };
+    }
+    if (src.tag === 'u32') {
+      const u = asU32(src);
+      if (u > maxVal) return { trap: 'r01-t-narrow' };
+      return { val: tvU32(u >>> 0) };
+    }
+    const s = asI32(src);
+    if (s < 0 || s > maxVal) return { trap: 'r01-t-narrow' };
+    return { val: tvU32(s >>> 0) };
+  };
+
+  switch (convCode) {
+    // 0..9: Checked conversions (R01 narrowing traps `r01-t-narrow`)
+    case 0: return checkedSignedRange(-128, 127);
+    case 1: return checkedSignedRange(-32768, 32767);
+    case 2: return checkedSignedRange(-2147483648, 2147483647);
+    case 3: {
+      if (src.tag === 'f32' || src.tag === 'f64') {
+        const f = asNum(src);
+        if (!Number.isFinite(f)) return { trap: 'r01-t-narrow' };
+        const t = Math.trunc(f);
+        if (t < -9223372036854775808.0 || t >= 9223372036854775808.0) return { trap: 'r01-t-narrow' };
+        return { val: tvI64(BigInt(t)) };
+      }
+      if (src.tag === 'u64') {
+        const u = asU64(src);
+        if (u > I64_MAX) return { trap: 'r01-t-narrow' };
+        return { val: tvI64(u) };
+      }
+      if (src.tag === 'u32') return { val: tvI64(BigInt(asU32(src))) };
+      return { val: tvI64(asI64(src)) };
+    }
+    case 4: return checkedUnsignedRange(255);
+    case 5: return checkedUnsignedRange(65535);
+    case 6: return checkedUnsignedRange(4294967295);
+    case 7: {
+      if (src.tag === 'f32' || src.tag === 'f64') {
+        const f = asNum(src);
+        if (!Number.isFinite(f)) return { trap: 'r01-t-narrow' };
+        const t = Math.trunc(f);
+        if (t < 0 || t >= 18446744073709551616.0) return { trap: 'r01-t-narrow' };
+        return { val: tvU64(BigInt(t)) };
+      }
+      if (src.tag === 'u64') return { val: tvU64(asU64(src)) };
+      if (src.tag === 'i64') {
+        const s = asI64(src);
+        if (s < 0n) return { trap: 'r01-t-narrow' };
+        return { val: tvU64(s) };
+      }
+      if (src.tag === 'u32') return { val: tvU64(BigInt(asU32(src))) };
+      const s = asI32(src);
+      if (s < 0) return { trap: 'r01-t-narrow' };
+      return { val: tvU64(BigInt(s)) };
+    }
+    case 8: {
+      const f = asNum(src);
+      const f32v = Math.fround(f);
+      if (Number.isFinite(f) && !Number.isFinite(f32v)) return { trap: 'r01-t-narrow' };
+      return { val: tvF32(f32v) };
+    }
+    case 9:
+      return { val: tvF64(asNum(src)) };
+
+    // 10..17: Two's-complement wrap conversions
+    case 10: return { val: tvI32((asI32(src) << 24) >> 24) };
+    case 11: return { val: tvI32((asI32(src) << 16) >> 16) };
+    case 12: return { val: tvI32(asI32(src)) };
+    case 13: return { val: tvI64(asI64(src)) };
+    case 14: return { val: tvU32(asU32(src) & 0xff) };
+    case 15: return { val: tvU32(asU32(src) & 0xffff) };
+    case 16: return { val: tvU32(asU32(src)) };
+    case 17: return { val: tvU64(asU64(src)) };
+
+    // 18..25: Exact IEEE-754 little-endian bit reinterpretations
+    case 18:
+      CONV_SCRATCH_DV.setFloat32(0, asF32(src), true);
+      return { val: tvU32(CONV_SCRATCH_DV.getUint32(0, true)) };
+    case 19:
+      CONV_SCRATCH_DV.setUint32(0, asU32(src), true);
+      return { val: tvF32(CONV_SCRATCH_DV.getFloat32(0, true)) };
+    case 20:
+      CONV_SCRATCH_DV.setFloat64(0, asNum(src), true);
+      return { val: tvU64(CONV_SCRATCH_DV.getBigUint64(0, true)) };
+    case 21:
+      CONV_SCRATCH_DV.setBigUint64(0, asU64(src), true);
+      return { val: tvF64(CONV_SCRATCH_DV.getFloat64(0, true)) };
+    case 22:
+      CONV_SCRATCH_DV.setFloat32(0, asF32(src), true);
+      return { val: tvI32(CONV_SCRATCH_DV.getInt32(0, true)) };
+    case 23:
+      CONV_SCRATCH_DV.setInt32(0, asI32(src), true);
+      return { val: tvF32(CONV_SCRATCH_DV.getFloat32(0, true)) };
+    case 24:
+      CONV_SCRATCH_DV.setFloat64(0, asNum(src), true);
+      return { val: tvI64(CONV_SCRATCH_DV.getBigInt64(0, true)) };
+    case 25:
+      CONV_SCRATCH_DV.setBigInt64(0, asI64(src), true);
+      return { val: tvF64(CONV_SCRATCH_DV.getFloat64(0, true)) };
+    default:
+      return { trap: `r05-invalid-conv-scalar:${convCode}` };
+  }
+}
 
 function formatTypedVal(tv, heap) {
   if (!tv || tv.tag === 'undefined') return { value: 'undefined', type: 'undefined', varRef: 0 };
@@ -1414,22 +1571,10 @@ export class InteractiveVmSession {
         return { status: 'ok' };
       }
       case 'conv_scalar': {
-        const src = regs[ins.a];
-        switch (ins.imm32) {
-          case 0: regs[ins.dst] = tvI32((asI32(src) << 24) >> 24); break;
-          case 1: regs[ins.dst] = tvU32(asU32(src) & 0xff); break;
-          case 2: regs[ins.dst] = tvI32((asI32(src) << 16) >> 16); break;
-          case 3: regs[ins.dst] = tvU32(asU32(src) & 0xffff); break;
-          case 4: regs[ins.dst] = tvI32(asI32(src)); break;
-          case 5: regs[ins.dst] = tvU32(asU32(src)); break;
-          case 6: regs[ins.dst] = tvI64(asI64(src)); break;
-          case 7: regs[ins.dst] = tvU64(asU64(src)); break;
-          case 8: regs[ins.dst] = tvF32(asNum(src)); break;
-          case 9: regs[ins.dst] = tvF64(asNum(src)); break;
-          case 10: regs[ins.dst] = tvBool(Boolean(src.val)); break;
-          default:
-            return this._trap(`r05-invalid-conv-scalar:${ins.imm32}`);
-        }
+        const res = evalR05ConvScalar(ins.imm32, regs[ins.a]);
+        if (res.trap) return this._trap(res.trap);
+        regs[ins.dst] = res.val;
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
         return { status: 'ok' };
       }
@@ -2471,17 +2616,56 @@ export class InteractiveVmSession {
       while (peek()?.k === '*' || peek()?.k === '/' || peek()?.k === '%') {
         const op = tokens[pos++].k;
         const right = parseUnary();
-        if (left.tag === 'i64' || right.tag === 'i64') {
+        if (left.tag === 'u64' || right.tag === 'u64') {
+          const la = asU64(left);
+          const rb = asU64(right);
+          if (op === '*') left = tvU64(la * rb);
+          else {
+            if (rb === 0n) throw new TypeError('tsfg-dap-eval: Division by zero');
+            left = op === '/' ? tvU64(la / rb) : tvU64(la % rb);
+          }
+        } else if (left.tag === 'i64' || right.tag === 'i64') {
           const la = asI64(left);
           const rb = asI64(right);
           if (op === '*') left = tvI64(la * rb);
-          else if (op === '/') left = tvI64(la / rb);
-          else left = tvI64(la % rb);
+          else if (op === '/') {
+            if (rb === 0n) throw new TypeError('tsfg-dap-eval: Division by zero');
+            left = tvI64(la === I64_MIN && rb === -1n ? I64_MIN : la / rb);
+          } else {
+            if (rb === 0n) throw new TypeError('tsfg-dap-eval: Division by zero');
+            left = tvI64(la === I64_MIN && rb === -1n ? 0n : la % rb);
+          }
+        } else if (left.tag === 'u32' && right.tag === 'u32') {
+          const lu = left.val >>> 0;
+          const ru = right.val >>> 0;
+          if (op === '*') left = tvU32(Math.imul(lu, ru) >>> 0);
+          else {
+            if (ru === 0) throw new TypeError('tsfg-dap-eval: Division by zero');
+            left = op === '/' ? tvU32(Math.trunc(lu / ru) >>> 0) : tvU32((lu % ru) >>> 0);
+          }
         } else {
           const isInt = left.tag === 'i32' && right.tag === 'i32';
-          if (op === '*') left = isInt ? tvI32(Math.imul(left.val, right.val)) : tvF64(asNum(left) * asNum(right));
-          else if (op === '/') left = isInt ? tvI32(Math.trunc(left.val / right.val)) : tvF64(asNum(left) / asNum(right));
-          else left = isInt ? tvI32(left.val % right.val) : tvF64(asNum(left) % asNum(right));
+          if (op === '*') {
+            left = isInt ? tvI32(Math.imul(left.val, right.val)) : tvF64(asNum(left) * asNum(right));
+          } else if (op === '/') {
+            if (isInt) {
+              const li = left.val | 0;
+              const ri = right.val | 0;
+              if (ri === 0) throw new TypeError('tsfg-dap-eval: Division by zero');
+              left = tvI32(li === -2147483648 && ri === -1 ? -2147483648 : Math.trunc(li / ri));
+            } else {
+              left = tvF64(asNum(left) / asNum(right));
+            }
+          } else {
+            if (isInt) {
+              const li = left.val | 0;
+              const ri = right.val | 0;
+              if (ri === 0) throw new TypeError('tsfg-dap-eval: Division by zero');
+              left = tvI32(li === -2147483648 && ri === -1 ? 0 : li % ri);
+            } else {
+              left = tvF64(asNum(left) % asNum(right));
+            }
+          }
         }
       }
       return left;

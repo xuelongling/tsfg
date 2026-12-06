@@ -13,6 +13,7 @@ import {
   instantiateGenericTemplate,
   loadLocalPackage,
   materializeDetachedPackageModule,
+  sealLocalPackage,
 } from '../../tooling/r12-project-and-pkg.mjs';
 import { decodeLspFrames, encodeLspFrame, TsfgLspServer } from '../../tooling/lsp/r12-tsfg-lsp.mjs';
 import {
@@ -25,7 +26,7 @@ import {
   UnifiedDebugSession,
 } from '../../tooling/debugger/r12-inspector-debugger.mjs';
 import { TsfgDapServer } from '../../tooling/debugger/tsfg-dap.mjs';
-import { ensureR05VmBinary } from '../../compiler/r05-ts-driver.mjs';
+import { compileTsFilesToCoreAndR05, ensureR05VmBinary } from '../../compiler/r05-ts-driver.mjs';
 import { resolveZigCacheEnv, resolveZigExe } from '../../compiler/tsfg-paths.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
@@ -1273,6 +1274,577 @@ test('R12 [HIGH-3] DAP InteractiveVmSession Semantics Parity vs tsfg-r05-vm.exe:
   assert.ok(initLaunch.some((m) => m.event === 'terminated'), 'Init trap MUST terminate instead of silently resetting state to ready!');
   assert.equal(dapInitTrap.interactive.state, 'trapped');
   assert.equal(dapInitTrap.interactive.trapCode, 'r01-t-divide-zero');
+
+  await rm(dir, { recursive: true, force: true });
+});
+
+test('R12 [R2-HIGH-1] Generic Class nestedSpecTypeMap & Transitive Specialization (Box<T> + Wrapper<T> Detached Execution === 19)', async () => {
+  const root = path.join('E:\\tsfg-temp', 'r12-r2-high1-nested-generic-class');
+  await rm(root, { recursive: true, force: true });
+  const libDir = path.join(root, 'wrap_lib');
+  const appDir = path.join(root, 'wrap_app');
+  const pkgStore = path.join(root, 'pkg_store');
+  await mkdir(libDir, { recursive: true });
+  await mkdir(appDir, { recursive: true });
+  await mkdir(pkgStore, { recursive: true });
+
+  await writeFile(
+    path.join(libDir, 'lib.ts'),
+    `
+export class Box<T> {
+  v: T;
+  constructor(v: T) {
+    this.v = v;
+  }
+  get(): T {
+    return this.v;
+  }
+}
+export class Wrapper<T> {
+  inner: Box<T>;
+  constructor(v: T) {
+    this.inner = new Box<T>(v);
+  }
+  unwrap(): T {
+    return this.inner.get();
+  }
+}
+export class Echo<T> {
+  seed: T;
+  constructor(seed: T) {
+    this.seed = seed;
+  }
+  make(v: T): T {
+    const tmp: Box<T> = new Box<T>(v);
+    return tmp.get();
+  }
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(libDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'wrap_lib',
+      version: '1.0.0',
+      entries: ['lib.ts'],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+
+  const libBuilt = await buildTsfgProject(libDir, { outDir: pkgStore, cacheDir: path.join(root, 'lib-cache'), clean: true });
+  await rm(libDir, { recursive: true, force: true });
+  assert.equal(existsSync(libDir), false, 'Library .ts sources MUST be deleted before detached consumer build!');
+
+  const loadedPkg = loadLocalPackage(libBuilt.outputs.tpkgBytes);
+  assert.deepEqual(loadedPkg.genericTemplates.map((t) => t.name).sort(), ['Box', 'Echo', 'Wrapper']);
+  assert.equal(
+    JSON.stringify(loadedPkg.genericTemplates).includes('__TsfgTP_'),
+    false,
+    'Probe sentinel names (__TsfgTP_*) MUST NEVER leak into archived .tpkg generic templates!',
+  );
+
+  const wrapperTmpl = loadedPkg.genericTemplates.find((t) => t.name === 'Wrapper');
+  assert.equal(wrapperTmpl.hirTemplate.typeDecl.fields[0].type, 'Box<$TP:T>');
+
+  // Consumer ONLY imports Wrapper & Echo (NOT Box!) — transitive specialization MUST register Box<i32> automatically!
+  await writeFile(
+    path.join(appDir, 'main.ts'),
+    `
+import { Wrapper, Echo } from "wrap_lib";
+export function runWrapper(): i32 {
+  const w: Wrapper<i32> = new Wrapper<i32>(19);
+  return w.unwrap();
+}
+export function runEcho(): i32 {
+  const e: Echo<i32> = new Echo<i32>(1);
+  return e.make(23);
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(appDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'wrap_app',
+      version: '1.0.0',
+      entries: ['main.ts'],
+      dependencies: [
+        { name: 'wrap_lib', packagePath: libBuilt.paths.tpkgPath, expectedAbiHash: libBuilt.outputs.abiHash },
+      ],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+
+  const appBuilt = await buildTsfgProject(appDir, { outDir: path.join(root, 'app-out'), cacheDir: path.join(root, 'app-cache'), clean: true });
+  const vmExe = await ensureR05VmBinary();
+
+  const run1 = spawnSync(vmExe, ['--run', String(appBuilt.outputs.exportIndices.runWrapper)], {
+    input: appBuilt.outputs.bytecodeBytes,
+    encoding: 'utf8',
+  });
+  assert.equal(run1.status, 0, run1.stderr);
+  assert.equal(JSON.parse(run1.stdout.trim()).i32, 19);
+
+  const run2 = spawnSync(vmExe, ['--run', String(appBuilt.outputs.exportIndices.runEcho)], {
+    input: appBuilt.outputs.bytecodeBytes,
+    encoding: 'utf8',
+  });
+  assert.equal(run2.status, 0, run2.stderr);
+  assert.equal(JSON.parse(run2.stdout.trim()).i32, 23);
+
+  await rm(root, { recursive: true, force: true });
+});
+
+test('R12 [R2-HIGH-2] Class Inheritance (extends + super(...)) in Detached .tpkg Materializer (new Derived(41).get() === 42)', async () => {
+  const root = path.join('E:\\tsfg-temp', 'r12-r2-high2-inheritance');
+  await rm(root, { recursive: true, force: true });
+  const libDir = path.join(root, 'inh_lib');
+  const appDir = path.join(root, 'inh_app');
+  const pkgStore = path.join(root, 'pkg_store');
+  await mkdir(libDir, { recursive: true });
+  await mkdir(appDir, { recursive: true });
+  await mkdir(pkgStore, { recursive: true });
+
+  await writeFile(
+    path.join(libDir, 'lib.ts'),
+    `
+export class Base {
+  v: i32;
+  constructor(v: i32) {
+    this.v = v;
+  }
+  get(): i32 {
+    return this.v;
+  }
+}
+export class Derived extends Base {
+  tag: i32;
+  constructor(v: i32) {
+    super(v + 1);
+    this.tag = 7;
+  }
+}
+export class Doubled extends Base {
+  constructor(v: i32) {
+    super(v);
+  }
+  override get(): i32 {
+    return this.v * 2;
+  }
+}
+export function marker(): i32 {
+  return 1;
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(libDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'inh_lib',
+      version: '1.0.0',
+      entries: ['lib.ts'],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+
+  const libBuilt = await buildTsfgProject(libDir, { outDir: pkgStore, cacheDir: path.join(root, 'lib-cache'), clean: true });
+  await rm(libDir, { recursive: true, force: true });
+  assert.equal(existsSync(libDir), false);
+
+  const loadedPkg = loadLocalPackage(libBuilt.outputs.tpkgBytes);
+  const materialized = materializeDetachedPackageModule(loadedPkg, { includeGenericTemplates: true, forV3: false });
+  assert.doesNotMatch(materialized, /\bsuper\s*\(\s*this\b/, 'super_ctor MUST NOT emit `super(this, ...)`!');
+  assert.match(materialized, /\bsuper\s*\(\s*\(v \+ 1\)\s*\)/);
+  const derivedStart = materialized.indexOf('export class Derived extends Base {');
+  const doubledStart = materialized.indexOf('export class Doubled extends Base {');
+  assert.ok(derivedStart > materialized.indexOf('export class Base {'), 'Base class MUST emit before Derived!');
+  const derivedBlock = materialized.slice(derivedStart, doubledStart);
+  assert.doesNotMatch(derivedBlock, /^\s*v:\s*i32;/m, 'Derived class MUST NOT redeclare ancestor field `v`!');
+  assert.match(derivedBlock, /^\s*tag:\s*i32;/m, 'Derived class MUST keep its own field `tag`!');
+
+  await writeFile(
+    path.join(appDir, 'main.ts'),
+    `
+import { Derived, Doubled } from "inh_lib";
+export function runDerived(): i32 {
+  return new Derived(41).get();
+}
+export function runDoubled(): i32 {
+  return new Doubled(21).get();
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(appDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'inh_app',
+      version: '1.0.0',
+      entries: ['main.ts'],
+      dependencies: [
+        { name: 'inh_lib', packagePath: libBuilt.paths.tpkgPath, expectedAbiHash: libBuilt.outputs.abiHash },
+      ],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+
+  const appBuilt = await buildTsfgProject(appDir, { outDir: path.join(root, 'app-out'), cacheDir: path.join(root, 'app-cache'), clean: true });
+  const vmExe = await ensureR05VmBinary();
+
+  const runD = spawnSync(vmExe, ['--run', String(appBuilt.outputs.exportIndices.runDerived)], {
+    input: appBuilt.outputs.bytecodeBytes,
+    encoding: 'utf8',
+  });
+  assert.equal(runD.status, 0, runD.stderr);
+  assert.equal(JSON.parse(runD.stdout.trim()).i32, 42);
+
+  const run2 = spawnSync(vmExe, ['--run', String(appBuilt.outputs.exportIndices.runDoubled)], {
+    input: appBuilt.outputs.bytecodeBytes,
+    encoding: 'utf8',
+  });
+  assert.equal(run2.status, 0, run2.stderr);
+  assert.equal(JSON.parse(run2.stdout.trim()).i32, 42);
+
+  await rm(root, { recursive: true, force: true });
+});
+
+test('R12 [R2-MEDIUM-3] .d.ts-Only .tpkg Bare Imports, Standalone HIR Fail-Closed Errors & forV3=false Convert Materialization', async () => {
+  const root = path.join('E:\\tsfg-temp', 'r12-r2-medium3-dts-hir-convert');
+  await rm(root, { recursive: true, force: true });
+  const convLibDir = path.join(root, 'conv_lib');
+  const convAppDir = path.join(root, 'conv_app');
+  const dtsAppDir = path.join(root, 'dts_app');
+  const badDir = path.join(root, 'bad_standalone');
+  const pkgStore = path.join(root, 'pkg_store');
+  await mkdir(convLibDir, { recursive: true });
+  await mkdir(convAppDir, { recursive: true });
+  await mkdir(dtsAppDir, { recursive: true });
+  await mkdir(badDir, { recursive: true });
+  await mkdir(pkgStore, { recursive: true });
+
+  // 1. Standalone project with real TS type error MUST fail closed with `r12-hir-typecheck-failed`
+  //    (NEVER silently seal `hirProgram: null`!)
+  await writeFile(
+    path.join(badDir, 'broken.ts'),
+    'export function broken(): i32 {\n  const x: i32 = "not-a-number";\n  return x;\n}\n',
+    'utf8',
+  );
+  await writeFile(
+    path.join(badDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'bad_standalone',
+      version: '1.0.0',
+      entries: ['broken.ts'],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+  await assert.rejects(
+    () => buildTsfgProject(badDir, { outDir: path.join(root, 'bad-out'), cacheDir: path.join(root, 'bad-cache'), clean: true }),
+    /r12-hir-typecheck-failed/,
+  );
+
+  // 2. `.tpkg` containing `convert` HIR nodes (via `toF64` / `toI32` / `toU32`) materializes cleanly with `forV3=false`
+  //    AND compiles directly under `compileTsFilesToCoreAndR05` without `TS2304` or `r01-d-scalar-type`!
+  await writeFile(
+    path.join(convLibDir, 'lib.ts'),
+    `
+export function roundTripNum(n: i32): i32 {
+  const f: f64 = toF64(n) + 0.75;
+  const back: i32 = toI32(f);
+  const u: u32 = toU32(back);
+  return toI32(u);
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(convLibDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'conv_lib',
+      version: '1.0.0',
+      entries: ['lib.ts'],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+  // Build library via standalone `--tsfg-hir-v1` + sealed `.tpkg` (note: `roundTripNum` uses Go HIR prelude `toF64`/`toI32`/`toU32`)
+  const libHirBuilt = await buildTsfgProject(
+    // Use a minimal concrete lib first to get valid abi/tmeta/bytecode, then seal with real HIR containing `convert` nodes!
+    await (async () => {
+      const seedDir = path.join(root, 'seed_lib');
+      await mkdir(seedDir, { recursive: true });
+      await writeFile(path.join(seedDir, 'seed.ts'), 'export function seedFn(x: i32): i32 { return x + 1; }\n', 'utf8');
+      await writeFile(
+        path.join(seedDir, 'tsfg.project.json'),
+        JSON.stringify({
+          name: 'seed_lib',
+          version: '1.0.0',
+          entries: ['seed.ts'],
+          components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+          systems: [],
+        }),
+        'utf8',
+      );
+      return seedDir;
+    })(),
+    { outDir: path.join(root, 'seed-out'), cacheDir: path.join(root, 'seed-cache'), clean: true },
+  );
+
+  // Build real HIR containing `convert` nodes directly from `conv_lib/lib.ts` via Go frontend
+  const convLibSrc = await readFile(path.join(convLibDir, 'lib.ts'), 'utf8');
+  const { compileSourcesToTsfgHirV1 } = await import('../../tooling/r12-project-and-pkg.mjs');
+  const convHirResp = compileSourcesToTsfgHirV1([{ path: '/src/lib.ts', content: convLibSrc }], { rootFile: '/src/lib.ts' });
+  assert.equal(convHirResp.status, 'ok');
+  assert.ok(JSON.stringify(convHirResp.program).includes('"kind":"convert"'), 'HIR MUST contain real convert nodes!');
+
+  const sealedConvPkg = sealLocalPackage({
+    name: 'conv_lib',
+    version: '1.0.0',
+    abiBytes: libHirBuilt.outputs.abiBytes,
+    abiHash: libHirBuilt.outputs.abiHash,
+    tmetaBytes: libHirBuilt.outputs.tmetaBytes,
+    bytecodeBytes: libHirBuilt.outputs.bytecodeBytes,
+    dtsDeclarations: 'export declare function roundTripNum(n: i32): i32;\n',
+    zigBindings: libHirBuilt.outputs.zigBindings,
+    exports: ['roundTripNum'],
+    hirProgram: convHirResp.program,
+    genericTemplates: [],
+  });
+  const convPkgPath = path.join(pkgStore, 'conv_lib.tpkg');
+  await writeFile(convPkgPath, sealedConvPkg.bytes);
+  await rm(convLibDir, { recursive: true, force: true });
+
+  // Direct verification: `materializeDetachedPackageModule(..., { forV3: false })` compiles cleanly in `compileTsFilesToCoreAndR05`!
+  const loadedConvPkg = loadLocalPackage(sealedConvPkg.bytes);
+  const matConv = materializeDetachedPackageModule(loadedConvPkg, { forV3: false, includeGenericTemplates: false });
+  const directConvCompile = compileTsFilesToCoreAndR05(
+    [{ path: '/src/conv.ts', content: matConv }],
+    { rootFile: '/src/conv.ts', entries: ['roundTripNum'], entry: 'roundTripNum', disableCanonicalLower: true },
+  );
+  const vmExe = await ensureR05VmBinary();
+  const directRun = spawnSync(vmExe, ['--run', String(directConvCompile.exportsByName.get('roundTripNum')), '--args', '42'], {
+    input: directConvCompile.bytes,
+    encoding: 'utf8',
+  });
+  assert.equal(directRun.status, 0, directRun.stderr);
+  assert.equal(JSON.parse(directRun.stdout.trim()).i32, 42);
+
+  // Consumer project importing `roundTripNum` from detached `conv_lib.tpkg` executes cleanly too!
+  await writeFile(
+    path.join(convAppDir, 'main.ts'),
+    'import { roundTripNum } from "conv_lib";\nexport function main(x: i32): i32 {\n  return roundTripNum(x);\n}\n',
+    'utf8',
+  );
+  await writeFile(
+    path.join(convAppDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'conv_app',
+      version: '1.0.0',
+      entries: ['main.ts'],
+      entryFunction: 'main',
+      dependencies: [{ name: 'conv_lib', packagePath: convPkgPath, expectedAbiHash: libHirBuilt.outputs.abiHash }],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+  const convAppBuilt = await buildTsfgProject(convAppDir, { outDir: path.join(root, 'conv-app-out'), cacheDir: path.join(root, 'conv-app-cache'), clean: true });
+  const convAppRun = spawnSync(vmExe, ['--run', String(convAppBuilt.outputs.exportIndices.main), '--args', '42'], {
+    input: convAppBuilt.outputs.bytecodeBytes,
+    encoding: 'utf8',
+  });
+  assert.equal(convAppRun.status, 0, convAppRun.stderr);
+  assert.equal(JSON.parse(convAppRun.stdout.trim()).i32, 42);
+
+  // 3. `.d.ts`-only `.tpkg` (`hirProgram: null, genericTemplates: []`): bare package import resolves cleanly (NO `TS2307`!)
+  const sealedDtsOnly = sealLocalPackage({
+    name: 'dts_only_pkg',
+    version: '1.0.0',
+    abiBytes: libHirBuilt.outputs.abiBytes,
+    abiHash: libHirBuilt.outputs.abiHash,
+    tmetaBytes: libHirBuilt.outputs.tmetaBytes,
+    bytecodeBytes: libHirBuilt.outputs.bytecodeBytes,
+    dtsDeclarations: 'export interface SharedMarker { readonly id: i32; }\nexport declare const ABI_TAG: "v1";\n',
+    zigBindings: libHirBuilt.outputs.zigBindings,
+    exports: ['seedFn'],
+    hirProgram: null,
+    genericTemplates: [],
+  });
+  const dtsPkgPath = path.join(pkgStore, 'dts_only_pkg.tpkg');
+  await writeFile(dtsPkgPath, sealedDtsOnly.bytes);
+
+  await writeFile(
+    path.join(dtsAppDir, 'main.ts'),
+    'import type { SharedMarker } from "dts_only_pkg";\nexport function main(x: i32): i32 {\n  return x + 1;\n}\n',
+    'utf8',
+  );
+  await writeFile(
+    path.join(dtsAppDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'dts_app',
+      version: '1.0.0',
+      entries: ['main.ts'],
+      entryFunction: 'main',
+      dependencies: [{ name: 'dts_only_pkg', packagePath: dtsPkgPath, expectedAbiHash: libHirBuilt.outputs.abiHash }],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+  const dtsAppBuilt = await buildTsfgProject(dtsAppDir, { outDir: path.join(root, 'dts-app-out'), cacheDir: path.join(root, 'dts-app-cache'), clean: true });
+  const dtsRun = spawnSync(vmExe, ['--run', String(dtsAppBuilt.outputs.exportIndices.main), '--args', '41'], {
+    input: dtsAppBuilt.outputs.bytecodeBytes,
+    encoding: 'utf8',
+  });
+  assert.equal(dtsRun.status, 0, dtsRun.stderr);
+  assert.equal(JSON.parse(dtsRun.stdout.trim()).i32, 42);
+
+  await rm(root, { recursive: true, force: true });
+});
+
+test('R12 [R2-MEDIUM-4] InteractiveVmSession Exact conv_scalar (0..25) Parity & evaluate() Zero-Divisor + MIN_I32/-1 Handling', async () => {
+  const dir = path.join('E:\\tsfg-temp', 'r12-r2-medium4-conv-eval');
+  await rm(dir, { recursive: true, force: true });
+  await mkdir(dir, { recursive: true });
+
+  const file = path.join(dir, 'eval_div.ts');
+  await writeFile(
+    file,
+    [
+      'export function main(z: i32, negOne: i32): i32 {',
+      '  const minI32: i32 = -2147483648;',
+      '  const minI64: i64 = -9223372036854775808;',
+      '  const z64: i64 = 0;',
+      '  const negOne64: i64 = -1;',
+      '  return z + negOne + 1;',
+      '}',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+
+  const dap = new TsfgDapServer();
+  await dap.handleMessage({ seq: 1, type: 'request', command: 'initialize', arguments: {} });
+  await dap.handleMessage({
+    seq: 2,
+    type: 'request',
+    command: 'setBreakpoints',
+    arguments: { source: { path: file }, breakpoints: [{ line: 6 }] },
+  });
+  const launched = await dap.handleMessage({
+    seq: 3,
+    type: 'request',
+    command: 'launch',
+    arguments: { program: file, entry: 'main', args: ['0', '-1'], stopOnEntry: false },
+  });
+  assert.ok(launched.some((m) => m.event === 'stopped' && m.body.reason === 'breakpoint'));
+
+  // 1. `evaluate()` MUST fail closed with explicit Division by zero on i32/i64 `/` and `%`!
+  const divZeroI32 = await dap.handleMessage({ seq: 4, type: 'request', command: 'evaluate', arguments: { expression: '1 / z', frameId: 1 } });
+  assert.equal(divZeroI32[0].success, false);
+  assert.match(divZeroI32[0].message, /Division by zero/);
+
+  const remZeroI32 = await dap.handleMessage({ seq: 5, type: 'request', command: 'evaluate', arguments: { expression: '1 % z', frameId: 1 } });
+  assert.equal(remZeroI32[0].success, false);
+  assert.match(remZeroI32[0].message, /Division by zero/);
+
+  const divZeroI64 = await dap.handleMessage({ seq: 6, type: 'request', command: 'evaluate', arguments: { expression: '10n / z64', frameId: 1 } });
+  assert.equal(divZeroI64[0].success, false);
+  assert.match(divZeroI64[0].message, /Division by zero/);
+
+  const remZeroI64 = await dap.handleMessage({ seq: 7, type: 'request', command: 'evaluate', arguments: { expression: '10n % z64', frameId: 1 } });
+  assert.equal(remZeroI64[0].success, false);
+  assert.match(remZeroI64[0].message, /Division by zero/);
+
+  // 2. `MIN_I32 / -1 === -2147483648`, `MIN_I32 % -1 === 0`, `MIN_I64 / -1n === -9223372036854775808`, `MIN_I64 % -1n === 0`!
+  const minDivI32 = await dap.handleMessage({ seq: 8, type: 'request', command: 'evaluate', arguments: { expression: 'minI32 / negOne', frameId: 1 } });
+  assert.equal(minDivI32[0].success, true);
+  assert.equal(minDivI32[0].body.result, '-2147483648');
+
+  const minRemI32 = await dap.handleMessage({ seq: 9, type: 'request', command: 'evaluate', arguments: { expression: 'minI32 % negOne', frameId: 1 } });
+  assert.equal(minRemI32[0].success, true);
+  assert.equal(minRemI32[0].body.result, '0');
+
+  const minDivI64 = await dap.handleMessage({ seq: 10, type: 'request', command: 'evaluate', arguments: { expression: 'minI64 / negOne64', frameId: 1 } });
+  assert.equal(minDivI64[0].success, true);
+  assert.equal(minDivI64[0].body.result, '-9223372036854775808');
+
+  const minRemI64 = await dap.handleMessage({ seq: 11, type: 'request', command: 'evaluate', arguments: { expression: 'minI64 % negOne64', frameId: 1 } });
+  assert.equal(minRemI64[0].success, true);
+  assert.equal(minRemI64[0].body.result, '0');
+
+  // 3. Direct InteractiveVmSession `conv_scalar` (ConvCode 0..25) verification against merged M2 `r05-bytecode.zig` & `r05-vm.zig`!
+  const sess = dap.interactive;
+  const runConv = (convCode, srcTv) => {
+    const fn = sess.decoded.functions[0];
+    const pcIdx = fn.instructions.length;
+    fn.instructions.push({ op: 'conv_scalar', dst: 1, a: 0, b: 0, imm32: convCode, span: { start: 0, end: 1 } });
+    sess.callStack = [];
+    sess.state = 'ready';
+    sess.trapCode = null;
+    sess._pushFrame(0, [0, 0], null);
+    const frame = sess._currentFrame();
+    frame.regs[0] = srcTv;
+    frame.pc = pcIdx;
+    const stepRes = sess.stepInstruction();
+    return { stepRes, dst: frame.regs[1] };
+  };
+
+  // Checked conversions (0..9) + narrowing traps (`r01-t-narrow`)
+  assert.deepEqual(runConv(0, { tag: 'i32', val: 127 }).dst, { tag: 'i32', val: 127 });
+  assert.equal(runConv(0, { tag: 'i32', val: 128 }).stepRes.code, 'r01-t-narrow');
+  assert.equal(runConv(0, { tag: 'f64', val: Number.NaN }).stepRes.code, 'r01-t-narrow');
+  assert.deepEqual(runConv(1, { tag: 'i32', val: -32768 }).dst, { tag: 'i32', val: -32768 });
+  assert.equal(runConv(1, { tag: 'i32', val: 40000 }).stepRes.code, 'r01-t-narrow');
+  assert.deepEqual(runConv(2, { tag: 'f64', val: 42.9 }).dst, { tag: 'i32', val: 42 });
+  assert.equal(runConv(2, { tag: 'f64', val: Number.POSITIVE_INFINITY }).stepRes.code, 'r01-t-narrow');
+  assert.equal(runConv(2, { tag: 'f64', val: 3000000000 }).stepRes.code, 'r01-t-narrow');
+  assert.deepEqual(runConv(3, { tag: 'i32', val: -42 }).dst, { tag: 'i64', val: -42n });
+  assert.equal(runConv(3, { tag: 'u64', val: 1n << 63n }).stepRes.code, 'r01-t-narrow');
+  assert.deepEqual(runConv(4, { tag: 'i32', val: 255 }).dst, { tag: 'u32', val: 255 });
+  assert.equal(runConv(4, { tag: 'i32', val: -1 }).stepRes.code, 'r01-t-narrow');
+  assert.equal(runConv(5, { tag: 'i32', val: 70000 }).stepRes.code, 'r01-t-narrow');
+  assert.deepEqual(runConv(6, { tag: 'f64', val: 4294967295 }).dst, { tag: 'u32', val: 4294967295 });
+  assert.equal(runConv(7, { tag: 'i64', val: -1n }).stepRes.code, 'r01-t-narrow');
+  assert.deepEqual(runConv(7, { tag: 'u32', val: 99 }).dst, { tag: 'u64', val: 99n });
+  assert.equal(runConv(8, { tag: 'f64', val: 1e308 }).stepRes.code, 'r01-t-narrow');
+  assert.deepEqual(runConv(8, { tag: 'f64', val: 1.5 }).dst, { tag: 'f32', val: 1.5 });
+  assert.deepEqual(runConv(9, { tag: 'i32', val: 42 }).dst, { tag: 'f64', val: 42 });
+
+  // Wrap conversions (10..17)
+  assert.deepEqual(runConv(10, { tag: 'i32', val: 255 }).dst, { tag: 'i32', val: -1 });
+  assert.deepEqual(runConv(11, { tag: 'i32', val: 65535 }).dst, { tag: 'i32', val: -1 });
+  assert.deepEqual(runConv(12, { tag: 'u32', val: 0xffffffff }).dst, { tag: 'i32', val: -1 });
+  assert.deepEqual(runConv(13, { tag: 'u64', val: (1n << 64n) - 1n }).dst, { tag: 'i64', val: -1n });
+  assert.deepEqual(runConv(14, { tag: 'i32', val: -1 }).dst, { tag: 'u32', val: 255 });
+  assert.deepEqual(runConv(15, { tag: 'i32', val: -1 }).dst, { tag: 'u32', val: 65535 });
+  assert.deepEqual(runConv(16, { tag: 'i32', val: -1 }).dst, { tag: 'u32', val: 4294967295 });
+  assert.deepEqual(runConv(17, { tag: 'i64', val: -1n }).dst, { tag: 'u64', val: (1n << 64n) - 1n });
+
+  // IEEE-754 little-endian bit reinterpretations (18..25)
+  assert.deepEqual(runConv(18, { tag: 'f32', val: 1.0 }).dst, { tag: 'u32', val: 0x3f800000 });
+  assert.deepEqual(runConv(19, { tag: 'u32', val: 0x3f800000 }).dst, { tag: 'f32', val: 1.0 });
+  assert.deepEqual(runConv(20, { tag: 'f64', val: 1.0 }).dst, { tag: 'u64', val: 0x3ff0000000000000n });
+  assert.deepEqual(runConv(21, { tag: 'u64', val: 0x3ff0000000000000n }).dst, { tag: 'f64', val: 1.0 });
+  assert.deepEqual(runConv(22, { tag: 'f32', val: -2.0 }).dst, { tag: 'i32', val: -1073741824 });
+  assert.deepEqual(runConv(23, { tag: 'i32', val: -1073741824 }).dst, { tag: 'f32', val: -2.0 });
+  assert.deepEqual(runConv(24, { tag: 'f64', val: -2.0 }).dst, { tag: 'i64', val: -4611686018427387904n });
+  assert.deepEqual(runConv(25, { tag: 'i64', val: -4611686018427387904n }).dst, { tag: 'f64', val: -2.0 });
+
+  // Invalid conv code MUST trap fail-closed
+  assert.equal(runConv(99, { tag: 'i32', val: 0 }).stepRes.code, 'r05-invalid-conv-scalar:99');
 
   await rm(dir, { recursive: true, force: true });
 });

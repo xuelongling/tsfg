@@ -960,6 +960,85 @@ export function extractGenericHirTemplates(sources, opts = {}) {
     const prog = hirResp.program;
     const modPath = `/src/${decl.moduleRel.replace(/\\/g, '/')}`;
 
+    // Build shared nested generic specialization map (for BOTH generic functions AND generic classes!)
+    // mapping monomorphized nested types (e.g. `type:/src/lib.ts:Box__type__src___tpkg_probe_ts___TsfgTP_0_...`
+    // and its bare mangled name `Box__type__...`) back to `Box<$TP:T>` so probe names NEVER leak into `.tpkg` HIR!
+    const nestedSpecTypeMap = new Map();
+    const registerNestedTypeMapping = (declTyStr, loweredTyStr) => {
+      if (!declTyStr || !loweredTyStr) return;
+      const dStr = String(declTyStr).trim();
+      const lStr = String(loweredTyStr).trim();
+      if (!typeStrMentionsAny(dStr, allTpNames)) return;
+      const dApp = parseGenericTypeApp(dStr);
+      const lApp = parseGenericTypeApp(lStr);
+      if (dApp && lApp && dApp.base === lApp.base && dApp.typeArgs.length === lApp.typeArgs.length && dApp.typeArgs.length > 0) {
+        for (let k = 0; k < dApp.typeArgs.length; k++) {
+          registerNestedTypeMapping(dApp.typeArgs[k], lApp.typeArgs[k]);
+        }
+        return;
+      }
+      if (dApp && dApp.typeArgs.length > 0 && lStr.startsWith('type:')) {
+        const parameterized = parameterizeDeclType(dStr, allTpNames);
+        nestedSpecTypeMap.set(lStr, parameterized);
+        const firstColon = lStr.indexOf(':');
+        const rest = lStr.slice(firstColon + 1);
+        const nextColon = rest.indexOf(':', rest.length >= 2 && rest[1] === ':' ? 2 : 0);
+        if (nextColon >= 0) {
+          nestedSpecTypeMap.set(rest.slice(nextColon + 1), parameterized);
+        }
+      }
+    };
+
+    const registerBodyMonomorphizedNestedTypes = (selfTypeIdToSkip = null) => {
+      for (const t of prog.types ?? []) {
+        if (!t || t.id === selfTypeIdToSkip || nestedSpecTypeMap.has(t.id)) continue;
+        if (!t.name || !t.name.includes('__TsfgTP_')) continue;
+        const sepIdx = t.name.indexOf('__');
+        if (sepIdx <= 0) continue;
+        const baseName = t.name.slice(0, sepIdx);
+        const gDecl = classDeclMap.get(baseName);
+        if (!gDecl || (gDecl.typeParams?.length ?? 0) === 0) continue;
+
+        const resolved = new Map();
+        const gFieldMap = new Map((gDecl.fields ?? []).map((f) => [f.name, f.type]));
+        for (const tf of t.fields ?? []) {
+          const gfType = gFieldMap.get(tf.name);
+          if (gfType && gDecl.typeParams.some((tp) => tp.name === gfType)) {
+            const mapped = nestedSpecTypeMap.get(tf.type) ?? sentinelTypeIdToParam.get(tf.type) ?? tf.type;
+            resolved.set(gfType, mapped);
+          }
+        }
+        const tCtor = (prog.functions ?? []).find((f) => f.id === t.constructorId);
+        if (tCtor) {
+          const nonThis = (tCtor.params ?? []).filter((p) => p.name !== 'this');
+          for (let k = 0; k < (gDecl.ctorParams?.length ?? 0) && k < nonThis.length; k++) {
+            const pt = gDecl.ctorParams[k].type;
+            if (gDecl.typeParams.some((tp) => tp.name === pt) && !resolved.has(pt)) {
+              const mapped = nestedSpecTypeMap.get(nonThis[k].type) ?? sentinelTypeIdToParam.get(nonThis[k].type) ?? nonThis[k].type;
+              resolved.set(pt, mapped);
+            }
+          }
+        }
+        let typeArgExprs = null;
+        if (resolved.size === gDecl.typeParams.length) {
+          typeArgExprs = gDecl.typeParams.map((tp) => resolved.get(tp.name));
+        } else if (gDecl.typeParams.length === 1) {
+          for (const tp of decl.typeParams) {
+            const sName = tpToSentinel.get(tp.name);
+            if (sName && sName.startsWith('__TsfgTP_') && t.name.includes(sName)) {
+              typeArgExprs = [`$TP:${tp.name}`];
+              break;
+            }
+          }
+        }
+        if (typeArgExprs) {
+          const parameterized = `${baseName}<${typeArgExprs.join(', ')}>`;
+          nestedSpecTypeMap.set(t.id, parameterized);
+          nestedSpecTypeMap.set(t.name, parameterized);
+        }
+      }
+    };
+
     if (decl.kind === 'function') {
       const specFn = prog.functions.find(
         (f) => f.modulePath === modPath && (f.name === decl.name || f.name.startsWith(`${decl.name}__`)),
@@ -968,33 +1047,27 @@ export function extractGenericHirTemplates(sources, opts = {}) {
         throw new TypeError(`r12-tpkg-generic-hir-missing: could not locate monomorphized HIR for '${decl.name}'`);
       }
 
-      // Map any monomorphized nested generic class types (e.g. `type:/src/lib.ts:Box__type__src___tpkg_probe_ts___TsfgTP_0_...`)
-      // discovered on declared parameters/return back to their parameterized generic form `Box<$TP:T>`!
-      const nestedSpecTypeMap = new Map();
-      const registerNestedTypeMapping = (declTyStr, loweredTyStr) => {
-        if (!declTyStr || !loweredTyStr || !typeStrMentionsAny(declTyStr, allTpNames)) return;
-        const app = parseGenericTypeApp(declTyStr);
-        if (app && app.typeArgs.length > 0 && loweredTyStr.startsWith('type:')) {
-          const parameterized = parameterizeDeclType(declTyStr, allTpNames);
-          nestedSpecTypeMap.set(loweredTyStr, parameterized);
-          const shortIdx = loweredTyStr.lastIndexOf(':');
-          if (shortIdx >= 0) nestedSpecTypeMap.set(loweredTyStr.slice(shortIdx + 1), parameterized);
-        }
-      };
       for (let pi = 0; pi < decl.params.length && pi < (specFn.params?.length ?? 0); pi++) {
         registerNestedTypeMapping(decl.params[pi].type, specFn.params[pi].type);
       }
       registerNestedTypeMapping(decl.returnType, specFn.returnType);
+      registerBodyMonomorphizedNestedTypes(null);
+
+      const sortedNestedEntries = [...nestedSpecTypeMap.entries()].sort((a, b) => b[0].length - a[0].length);
+      const sortedSentinelEntries = [...sentinelTypeIdToParam.entries()].sort((a, b) => b[0].length - a[0].length);
 
       const abstractFn = deepReplaceStrings(specFn, (s) => {
         if (nestedSpecTypeMap.has(s)) return nestedSpecTypeMap.get(s);
         if (sentinelTypeIdToParam.has(s)) return sentinelTypeIdToParam.get(s);
         let res = s;
-        for (const [k, v] of nestedSpecTypeMap.entries()) {
-          if (k.startsWith('type:') && res.includes(k)) res = res.replaceAll(k, v);
+        if (specFn.name !== decl.name && res.includes(specFn.name)) {
+          res = res.replaceAll(specFn.name, decl.name);
         }
-        for (const [k, v] of sentinelTypeIdToParam.entries()) {
-          if (k.startsWith('type:') && res.includes(k)) res = res.replaceAll(k, v);
+        for (const [k, v] of sortedNestedEntries) {
+          if (res.includes(k)) res = res.replaceAll(k, v);
+        }
+        for (const [k, v] of sortedSentinelEntries) {
+          if (res.includes(k)) res = res.replaceAll(k, v);
         }
         return res;
       });
@@ -1015,6 +1088,10 @@ export function extractGenericHirTemplates(sources, opts = {}) {
       abstractFn.name = decl.name;
       abstractFn.id = `generic_fn:${decl.name}`;
       abstractFn.exported = true;
+
+      if (JSON.stringify(abstractFn).includes('__TsfgTP_')) {
+        throw new TypeError(`r12-tpkg-generic-probe-leak: probe sentinel leaked into generic function template '${decl.name}'`);
+      }
 
       const tpSig = decl.typeParams.map((tp) => (tp.constraint ? `${tp.name} extends ${tp.constraint}` : tp.name)).join(', ');
       const paramSig = decl.params.map((p) => `${p.name}: ${p.type}`).join(', ');
@@ -1045,13 +1122,47 @@ export function extractGenericHirTemplates(sources, opts = {}) {
         .map((ms) => prog.functions.find((f) => f.id === ms.functionId))
         .filter(Boolean);
 
+      // Register nested generic types across declared fields, constructor params, method signatures, and body types!
+      const fieldDeclByName = new Map((decl.fields ?? []).map((f) => [f.name, f.type]));
+      for (const f of specType.fields ?? []) {
+        registerNestedTypeMapping(fieldDeclByName.get(f.name), f.type);
+      }
+      if (specCtor) {
+        const nonThis = (specCtor.params ?? []).filter((p) => p.name !== 'this');
+        for (let pi = 0; pi < (decl.ctorParams?.length ?? 0) && pi < nonThis.length; pi++) {
+          registerNestedTypeMapping(decl.ctorParams[pi].type, nonThis[pi].type);
+        }
+      }
+      const methDeclByName = new Map((decl.methods ?? []).map((mt) => [mt.name, mt]));
+      for (const mf of specMethods) {
+        const shortName = mf.name.includes('#') ? mf.name.slice(mf.name.indexOf('#') + 1) : mf.name;
+        const md = methDeclByName.get(shortName);
+        if (!md) continue;
+        const nonThis = (mf.params ?? []).filter((p) => p.name !== 'this');
+        for (let pi = 0; pi < (md.params?.length ?? 0) && pi < nonThis.length; pi++) {
+          registerNestedTypeMapping(md.params[pi].type, nonThis[pi].type);
+        }
+        registerNestedTypeMapping(md.returnType, mf.returnType);
+      }
+      registerBodyMonomorphizedNestedTypes(selfTypeId);
+
+      const sortedNestedEntries = [...nestedSpecTypeMap.entries()].sort((a, b) => b[0].length - a[0].length);
+      const sortedSentinelEntries = [...sentinelTypeIdToParam.entries()].sort((a, b) => b[0].length - a[0].length);
+
       const abstractStr = (s) => {
         if (s === selfTypeId || s === specType.name) return `$SELF:${decl.name}`;
+        if (nestedSpecTypeMap.has(s)) return nestedSpecTypeMap.get(s);
         if (sentinelTypeIdToParam.has(s)) return sentinelTypeIdToParam.get(s);
         let res = s;
         if (res.includes(selfTypeId)) res = res.replaceAll(selfTypeId, `$SELF:${decl.name}`);
-        for (const [k, v] of sentinelTypeIdToParam.entries()) {
-          if (k.startsWith('type:') && res.includes(k)) res = res.replaceAll(k, v);
+        if (specType.name !== decl.name && res.includes(specType.name)) {
+          res = res.replaceAll(specType.name, `$SELF:${decl.name}`);
+        }
+        for (const [k, v] of sortedNestedEntries) {
+          if (res.includes(k)) res = res.replaceAll(k, v);
+        }
+        for (const [k, v] of sortedSentinelEntries) {
+          if (res.includes(k)) res = res.replaceAll(k, v);
         }
         return res;
       };
@@ -1070,7 +1181,6 @@ export function extractGenericHirTemplates(sources, opts = {}) {
 
       // Restore `$TP:<Name>` on declared field/ctor/method signatures for scalar-constrained class type params
       if (scalarConstrainedParams.size > 0) {
-        const fieldDeclByName = new Map((decl.fields ?? []).map((f) => [f.name, f.type]));
         for (const f of abstractType.fields ?? []) {
           const dt = fieldDeclByName.get(f.name);
           if (dt && typeStrMentionsAny(dt, scalarConstrainedParams)) {
@@ -1085,7 +1195,6 @@ export function extractGenericHirTemplates(sources, opts = {}) {
             }
           }
         }
-        const methDeclByName = new Map(decl.methods.map((mt) => [mt.name, mt]));
         for (const am of abstractMethods) {
           const shortName = am.name.includes('#') ? am.name.slice(am.name.indexOf('#') + 1) : am.name;
           const md = methDeclByName.get(shortName);
@@ -1100,6 +1209,15 @@ export function extractGenericHirTemplates(sources, opts = {}) {
             am.returnType = parameterizeDeclType(md.returnType, allTpNames);
           }
         }
+      }
+
+      const classHirTemplate = {
+        typeDecl: abstractType,
+        constructorFn: abstractCtor,
+        methodFns: abstractMethods,
+      };
+      if (JSON.stringify(classHirTemplate).includes('__TsfgTP_')) {
+        throw new TypeError(`r12-tpkg-generic-probe-leak: probe sentinel leaked into generic class template '${decl.name}'`);
       }
 
       const tpSig = decl.typeParams.map((tp) => (tp.constraint ? `${tp.name} extends ${tp.constraint}` : tp.name)).join(', ');
@@ -1118,11 +1236,7 @@ export function extractGenericHirTemplates(sources, opts = {}) {
         heritage: decl.heritage ?? '',
         ctorParams: decl.ctorParams,
         methods: decl.methods,
-        hirTemplate: {
-          typeDecl: abstractType,
-          constructorFn: abstractCtor,
-          methodFns: abstractMethods,
-        },
+        hirTemplate: classHirTemplate,
         dtsSignature,
       };
       templates.push({
@@ -1280,10 +1394,15 @@ function hirTypeToTs(ty, mangleGenericMap = null) {
     }
   }
 
-  // Nominal IDs `type:...`, `ctor:...`, `fn:...`, `method:...`, `builtin:...`
+  // Nominal IDs `type:<mod>:<name>`, `ctor:<mod>:<name>`, `fn:...`, `method:...`, `builtin:<name>`
+  // Strip ONLY the `<kind>:` and `<modulePath>:` prefix so colons inside `$TP:T` or `$SELF:Name` stay intact!
   if (/^(?:type|ctor|fn|method|builtin):/.test(s)) {
-    const lastColon = s.lastIndexOf(':');
-    s = lastColon >= 0 ? s.slice(lastColon + 1) : s;
+    const firstColon = s.indexOf(':');
+    const rest = s.slice(firstColon + 1);
+    const nextColon = rest.indexOf(':', rest.length >= 2 && rest[1] === ':' ? 2 : 0);
+    s = nextColon >= 0 ? rest.slice(nextColon + 1) : rest;
+    if (s.startsWith('$TP:')) return s.slice(4);
+    if (s.startsWith('$SELF:')) return s.slice(6);
   }
 
   // Generic container or user generic class application `Name<A, B>`
@@ -1317,9 +1436,194 @@ const REINTERPRET_CONV_FN = Object.freeze({
   u64: 'f64ToU64Bits', f64: 'u64BitsToF64',
 });
 
+const SCALAR_INLINE_SPEC = Object.freeze({
+  i8:  { signed: true,  isFloat: false, min: -128, max: 127, topBit: 64, mod: 256, halfMod: 128 },
+  i16: { signed: true,  isFloat: false, min: -32768, max: 32767, topBit: 16384, mod: 65536, halfMod: 32768 },
+  i32: { signed: true,  isFloat: false, min: -2147483648, max: 2147483647, topBit: 1073741824, mod: 4294967296, halfMod: 2147483648 },
+  u8:  { signed: false, isFloat: false, min: 0, max: 255, topBit: 128, mod: 256, halfMod: 128 },
+  u16: { signed: false, isFloat: false, min: 0, max: 65535, topBit: 32768, mod: 65536, halfMod: 32768 },
+  u32: { signed: false, isFloat: false, min: 0, max: 4294967295, topBit: 2147483648, mod: 4294967296, halfMod: 2147483648 },
+  f32: { signed: true,  isFloat: true,  min: null, max: null, topBit: 2147483648, mod: null, halfMod: null },
+  f64: { signed: true,  isFloat: true,  min: null, max: null, topBit: 2147483648, mod: null, halfMod: null },
+});
+
+function canEmitInlineConvHelper(convKind, srcTy, dstTy) {
+  if (convKind === 'reinterpret') return false;
+  return Boolean(SCALAR_INLINE_SPEC[srcTy] && SCALAR_INLINE_SPEC[dstTy] && srcTy !== dstTy);
+}
+
+function inlineConvHelperName(convKind, srcTy, dstTy) {
+  const mode = convKind === 'wrap' ? 'wrap' : 'checked';
+  return `__tsfg_conv_${mode}_${srcTy}_to_${dstTy}`;
+}
+
+/**
+ * Emit a pure, self-contained tsfg numeric conversion helper that compiles cleanly under BOTH
+ * `--tsfg-hir-v1` AND `compileTsFilesToCoreAndR05` (`--program-facts-io-v3`) with zero external
+ * prelude dependency and exact checked/wrap semantics.
+ */
+function buildInlineConvHelperCode(convKind, srcTy, dstTy) {
+  const fnName = inlineConvHelperName(convKind, srcTy, dstTy);
+  const src = SCALAR_INLINE_SPEC[srcTy];
+  const dst = SCALAR_INLINE_SPEC[dstTy];
+  const mode = convKind === 'wrap' ? 'wrap' : 'checked';
+
+  // Float <-> Float (exact integer + 24-bit fractional binary transfer)
+  if (src.isFloat && dst.isFloat) {
+    return [
+      `function ${fnName}(x: ${srcTy}): ${dstTy} {`,
+      '  let neg: bool = false;',
+      `  let rem: ${srcTy} = x;`,
+      '  if (rem < 0) { neg = true; rem = -rem; }',
+      `  let res: ${dstTy} = 0;`,
+      `  let bitS: ${srcTy} = 1073741824;`,
+      `  let bitD: ${dstTy} = 1073741824;`,
+      '  while (bitS >= 1) {',
+      '    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }',
+      '    bitS = bitS / 2;',
+      '    bitD = bitD / 2;',
+      '  }',
+      `  let fracS: ${srcTy} = 0.5;`,
+      `  let fracD: ${dstTy} = 0.5;`,
+      '  let steps: i32 = 0;',
+      '  while (steps < 24) {',
+      '    if (rem >= fracS) { rem = rem - fracS; res = res + fracD; }',
+      '    fracS = fracS / 2;',
+      '    fracD = fracD / 2;',
+      '    steps = steps + 1;',
+      '  }',
+      '  if (neg) { return -res; }',
+      '  return res;',
+      '}',
+    ].join('\n');
+  }
+
+  // Wrap integer -> integer conversions
+  if (mode === 'wrap' && !src.isFloat && !dst.isFloat) {
+    if (srcTy === 'i32' && dstTy === 'u32') {
+      return [
+        `function ${fnName}(x: i32): u32 {`,
+        '  let rem: i32 = x;',
+        '  let addHi: bool = false;',
+        '  if (rem < 0) { rem = rem + 2147483647 + 1; addHi = true; }',
+        '  let res: u32 = 0;',
+        '  let bitS: i32 = 1073741824;',
+        '  let bitD: u32 = 1073741824;',
+        '  while (bitS >= 1) {',
+        '    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }',
+        '    bitS = bitS / 2;',
+        '    bitD = bitD / 2;',
+        '  }',
+        '  if (addHi) { res = res + 2147483648; }',
+        '  return res;',
+        '}',
+      ].join('\n');
+    }
+    if (srcTy === 'u32' && dstTy === 'i32') {
+      return [
+        `function ${fnName}(x: u32): i32 {`,
+        '  let rem: u32 = x;',
+        '  let subHi: bool = false;',
+        '  if (rem >= 2147483648) { rem = rem - 2147483648; subHi = true; }',
+        '  let res: i32 = 0;',
+        '  let bitS: u32 = 1073741824;',
+        '  let bitD: i32 = 1073741824;',
+        '  while (bitD >= 1) {',
+        '    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }',
+        '    bitS = bitS / 2;',
+        '    bitD = bitD / 2;',
+        '  }',
+        '  if (subHi) { return (res - 2147483647) - 1; }',
+        '  return res;',
+        '}',
+      ].join('\n');
+    }
+    // Generic narrow/wide wrap using bit-transfer over low `dst.mod` bits
+    const topTransfer = Math.min(src.topBit, dst.topBit);
+    const lines = [
+      `function ${fnName}(x: ${srcTy}): ${dstTy} {`,
+      `  let rem: ${srcTy} = x;`,
+    ];
+    if (dst.mod && (!src.mod || src.mod > dst.mod)) {
+      lines.push(`  rem = rem % ${dst.mod};`);
+      if (src.signed) lines.push(`  if (rem < 0) { rem = rem + ${dst.mod}; }`);
+      if (dst.signed) {
+        lines.push(`  if (rem >= ${dst.halfMod}) { rem = rem - ${dst.mod}; }`);
+      }
+    }
+    lines.push('  let neg: bool = false;');
+    if (src.signed && dst.signed) {
+      lines.push(`  if (rem === ${dst.min}) { return ${dst.min}; }`);
+      lines.push('  if (rem < 0) { neg = true; rem = -rem; }');
+    }
+    lines.push(`  let res: ${dstTy} = 0;`);
+    lines.push(`  let bitS: ${srcTy} = ${topTransfer};`);
+    lines.push(`  let bitD: ${dstTy} = ${topTransfer};`);
+    lines.push('  while (bitS >= 1) {');
+    lines.push('    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }');
+    lines.push('    bitS = bitS / 2;');
+    lines.push('    bitD = bitD / 2;');
+    lines.push('  }');
+    if (dst.signed) lines.push('  if (neg) { return -res; }');
+    lines.push('  return res;');
+    lines.push('}');
+    return lines.join('\n');
+  }
+
+  // Checked scalar conversion (float->int, int->float, int->int)
+  const lines = [`function ${fnName}(x: ${srcTy}): ${dstTy} {`];
+  if (!dst.isFloat && mode === 'checked') {
+    const checks = [];
+    if (src.isFloat) checks.push('x !== x');
+    if (src.isFloat || src.min < dst.min) checks.push(`x < ${dst.min}`);
+    if (src.isFloat || src.max > dst.max) checks.push(`x > ${dst.max}`);
+    if (checks.length > 0) {
+      lines.push(`  if (${checks.join(' || ')}) { throw 1; }`);
+    }
+  }
+  if (dst.signed && !dst.isFloat && (src.isFloat || src.min <= dst.min)) {
+    lines.push(`  if (x <= ${dst.min}) { return ${dst.min}; }`);
+  }
+  if (src.signed && !src.isFloat && dst.isFloat) {
+    lines.push(`  if (x === ${src.min}) { return ${src.min}; }`);
+  }
+  const topBit = Math.min(src.topBit, dst.topBit);
+  if (src.signed && dst.signed) {
+    lines.push('  let neg: bool = false;');
+    lines.push(`  let rem: ${srcTy} = x;`);
+    lines.push('  if (rem < 0) { neg = true; rem = -rem; }');
+  } else {
+    lines.push(`  let rem: ${srcTy} = x;`);
+  }
+  lines.push(`  let res: ${dstTy} = 0;`);
+  lines.push(`  let bitS: ${srcTy} = ${topBit};`);
+  lines.push(`  let bitD: ${dstTy} = ${topBit};`);
+  const loopVar = src.isFloat ? 'bitD' : 'bitS';
+  lines.push(`  while (${loopVar} >= 1) {`);
+  lines.push('    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }');
+  lines.push('    bitS = bitS / 2;');
+  lines.push('    bitD = bitD / 2;');
+  lines.push('  }');
+  if (src.signed && dst.signed) {
+    lines.push('  if (neg) { return -res; }');
+  }
+  lines.push('  return res;');
+  lines.push('}');
+  return lines.join('\n');
+}
+
 function normalizeEmitCtx(ctxOrMap) {
   if (ctxOrMap instanceof Map) {
-    return { fnNameById: ctxOrMap, fnById: new Map(), typeNameById: new Map(), mangleGenericMap: null, forV3: false, loopSeq: { n: 0 } };
+    return {
+      fnNameById: ctxOrMap,
+      fnById: new Map(),
+      typeNameById: new Map(),
+      mangleGenericMap: null,
+      forV3: false,
+      loopSeq: { n: 0 },
+      usedConvHelpers: null,
+      concreteClassCtorMap: null,
+    };
   }
   return {
     fnNameById: ctxOrMap?.fnNameById ?? new Map(),
@@ -1328,7 +1632,31 @@ function normalizeEmitCtx(ctxOrMap) {
     mangleGenericMap: ctxOrMap?.mangleGenericMap ?? null,
     forV3: Boolean(ctxOrMap?.forV3),
     loopSeq: ctxOrMap?.loopSeq ?? { n: 0 },
+    usedConvHelpers: ctxOrMap?.usedConvHelpers ?? null,
+    concreteClassCtorMap: ctxOrMap?.concreteClassCtorMap ?? null,
   };
+}
+
+function synthConcreteDefaultExpr(tyName, concreteClassCtorMap, visited = new Set()) {
+  const t = String(tyName ?? '').trim();
+  if (INT_SCALAR_TYPES.has(t) || t === 'f16' || t === 'f32' || t === 'f64' || t === 'number') return '0';
+  if (t === 'bool' || t === 'boolean') return 'false';
+  if (t === 'string') return '""';
+  if (t === 'null') return 'null';
+  if (t === 'undefined' || t === 'void') return 'undefined';
+  if (concreteClassCtorMap && concreteClassCtorMap.has(t) && !visited.has(t)) {
+    const nextVisited = new Set(visited);
+    nextVisited.add(t);
+    const paramTypes = concreteClassCtorMap.get(t);
+    const argExprs = [];
+    for (const pt of paramTypes) {
+      const expr = synthConcreteDefaultExpr(pt, concreteClassCtorMap, nextVisited);
+      if (expr === null) return null;
+      argExprs.push(expr);
+    }
+    return `new ${t}(${argExprs.join(', ')})`;
+  }
+  return null;
 }
 
 export function emitHirExpr(expr, ctxOrMap = new Map()) {
@@ -1410,8 +1738,9 @@ export function emitHirExpr(expr, ctxOrMap = new Map()) {
       return `${recv}${dot}${expr.name}(${args})`;
     }
     case 'super_ctor': {
-      const args = (expr.args ?? []).map(emit).join(', ');
-      return `super(${args})`;
+      const rawArgs = expr.args ?? [];
+      const callArgs = rawArgs.length > 0 && rawArgs[0]?.kind === 'this' ? rawArgs.slice(1) : rawArgs;
+      return `super(${callArgs.map(emit).join(', ')})`;
     }
     case 'super_method': {
       const targetFn = ctx.fnById.get(expr.target);
@@ -1456,11 +1785,22 @@ export function emitHirExpr(expr, ctxOrMap = new Map()) {
     case 'cast':
       return `(${emit(expr.left ?? expr.args?.[0])} as ${tyStr(expr.type)})`;
     case 'convert': {
-      const arg = emit(expr.left ?? expr.args?.[0]);
+      const operandNode = expr.left ?? expr.args?.[0];
+      const arg = emit(operandNode);
       const target = tyStr(expr.type);
+      const srcTy = operandNode?.type ? tyStr(operandNode.type) : '';
+      const convKind = expr.convKind || 'checked';
+      if (srcTy && srcTy === target && convKind !== 'reinterpret') {
+        return `(${arg})`;
+      }
+      if (ctx.usedConvHelpers && canEmitInlineConvHelper(convKind, srcTy, target)) {
+        const key = `${convKind}|${srcTy}|${target}`;
+        ctx.usedConvHelpers.add(key);
+        return `${inlineConvHelperName(convKind, srcTy, target)}(${arg})`;
+      }
       if (ctx.forV3) return `(${arg} as ${target})`;
-      if (expr.convKind === 'wrap' && WRAP_CONV_FN[target]) return `${WRAP_CONV_FN[target]}(${arg})`;
-      if (expr.convKind === 'reinterpret' && REINTERPRET_CONV_FN[target]) return `${REINTERPRET_CONV_FN[target]}(${arg})`;
+      if (convKind === 'wrap' && WRAP_CONV_FN[target]) return `${WRAP_CONV_FN[target]}(${arg})`;
+      if (convKind === 'reinterpret' && REINTERPRET_CONV_FN[target]) return `${REINTERPRET_CONV_FN[target]}(${arg})`;
       if (CHECKED_CONV_FN[target]) return `${CHECKED_CONV_FN[target]}(${arg})`;
       return `(${arg} as ${target})`;
     }
@@ -1725,7 +2065,13 @@ function emitConcreteSpecializationLines(spec, ctx) {
   const td = spec.hirType;
   lines.push(`export class ${spec.mangledName} {`);
   for (const f of td.fields ?? []) {
-    lines.push(`  ${f.name}: ${tyStr(f.type)};`);
+    const ft = tyStr(f.type);
+    let defExpr = f.defaultVal ? ` = ${emitHirExpr(f.defaultVal, ctx)}` : '';
+    if (!defExpr && ctx.concreteClassCtorMap?.has(ft)) {
+      const synth = synthConcreteDefaultExpr(ft, ctx.concreteClassCtorMap, new Set([spec.mangledName]));
+      if (synth !== null) defExpr = ` = ${synth}`;
+    }
+    lines.push(`  ${f.name}: ${ft}${defExpr};`);
   }
   if (spec.hirConstructor) {
     const ctor = spec.hirConstructor;
@@ -1746,6 +2092,39 @@ function emitConcreteSpecializationLines(spec, ctx) {
   return lines;
 }
 
+function orderClassTypesBaseFirst(types) {
+  const classTypes = (types ?? []).filter(
+    (td) => td.kind !== 'interface' && td.kind !== 'struct_lit' && td.kind !== 'tuple',
+  );
+  const byId = new Map(classTypes.map((td) => [td.id, td]));
+  const visited = new Set();
+  const ordered = [];
+  const visit = (td) => {
+    if (!td || visited.has(td.id)) return;
+    visited.add(td.id);
+    if (td.baseClass && byId.has(td.baseClass)) {
+      visit(byId.get(td.baseClass));
+    }
+    ordered.push(td);
+  };
+  for (const td of classTypes) visit(td);
+  return ordered;
+}
+
+function collectInheritedFieldNames(td, typeById) {
+  const inherited = new Set();
+  const seen = new Set([td.id]);
+  let curBase = td.baseClass;
+  while (curBase && !seen.has(curBase)) {
+    seen.add(curBase);
+    const baseTd = typeById.get(curBase);
+    if (!baseTd) break;
+    for (const f of baseTd.fields ?? []) inherited.add(f.name);
+    curBase = baseTd.baseClass;
+  }
+  return inherited;
+}
+
 /**
  * Reconstruct a linkable tsfg module strictly from a `.tpkg`'s archived `tsfg.hir.v1` concrete HIR
  * and `genericTemplates` (ZERO access to deleted original `.ts` source files!).
@@ -1756,12 +2135,12 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
   const forV3 = Boolean(opts.forV3);
   const mangleGenericMap = opts.mangleGenericMap ?? null;
 
-  const lines = [
-    `// Materialized from precompiled .tpkg '${loadedPkg.name}@${loadedPkg.version}' (digest: ${loadedPkg.digest})`,
-  ];
+  const headerLine = `// Materialized from precompiled .tpkg '${loadedPkg.name}@${loadedPkg.version}' (digest: ${loadedPkg.digest})`;
+  const bodyLines = [];
   const fnNameById = new Map();
   const fnById = new Map();
   const typeNameById = new Map();
+  const typeById = new Map();
   const prog = loadedPkg.hirProgram;
 
   if (prog) {
@@ -1771,10 +2150,36 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
     }
     for (const td of prog.types ?? []) {
       typeNameById.set(td.id, td.name);
+      typeById.set(td.id, td);
     }
   }
-  const ctx = { fnNameById, fnById, typeNameById, mangleGenericMap, forV3, loopSeq: { n: 0 } };
   const tyStr = (t) => hirTypeToTs(t, mangleGenericMap);
+  const concreteClassCtorMap = includeGenericTemplates ? null : new Map();
+  if (concreteClassCtorMap) {
+    if (prog) {
+      for (const td of orderClassTypesBaseFirst(prog.types)) {
+        const ctor = td.constructorId ? fnById.get(td.constructorId) : null;
+        const paramTypes = (ctor?.params ?? []).filter((p) => p.name !== 'this').map((p) => tyStr(p.type));
+        concreteClassCtorMap.set(td.name, paramTypes);
+      }
+    }
+    for (const spec of concreteSpecializations) {
+      if (spec.kind !== 'class') continue;
+      const paramTypes = (spec.hirConstructor?.params ?? []).filter((p) => p.name !== 'this').map((p) => tyStr(p.type));
+      concreteClassCtorMap.set(spec.mangledName, paramTypes);
+    }
+  }
+  const usedConvHelpers = new Set();
+  const ctx = {
+    fnNameById,
+    fnById,
+    typeNameById,
+    mangleGenericMap,
+    forV3,
+    loopSeq: { n: 0 },
+    usedConvHelpers,
+    concreteClassCtorMap,
+  };
 
   if (prog) {
     const ctorAndMethodIds = new Set();
@@ -1782,34 +2187,40 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
     if (!forV3) {
       for (const td of prog.types ?? []) {
         if (td.kind !== 'interface') continue;
-        lines.push(`export interface ${td.name} {`);
+        bodyLines.push(`export interface ${td.name} {`);
         for (const f of td.fields ?? []) {
           const ro = f.readonly ? 'readonly ' : '';
           const opt = f.optional ? '?' : '';
-          lines.push(`  ${ro}${f.name}${opt}: ${tyStr(f.type)};`);
+          bodyLines.push(`  ${ro}${f.name}${opt}: ${tyStr(f.type)};`);
         }
         for (const ms of td.methods ?? []) {
           const ps = (ms.paramTypes ?? []).map((pt, idx) => `_p${idx}: ${tyStr(pt)}`).join(', ');
           const opt = ms.optional ? '?' : '';
-          lines.push(`  ${ms.name}${opt}(${ps}): ${tyStr(ms.returnType)};`);
+          bodyLines.push(`  ${ms.name}${opt}(${ps}): ${tyStr(ms.returnType)};`);
         }
-        lines.push('}');
+        bodyLines.push('}');
       }
     }
-    // Emit concrete classes / @value / @component types from archived HIR
-    for (const td of prog.types ?? []) {
-      if (td.kind === 'interface' || td.kind === 'struct_lit' || td.kind === 'tuple') continue;
-      if (td.kind === 'component') lines.push('@component');
-      else if (td.kind === 'value') lines.push('@value');
+    // Emit concrete classes / @value / @component types base-first, skipping ancestor-inherited fields!
+    for (const td of orderClassTypesBaseFirst(prog.types)) {
+      if (td.kind === 'component') bodyLines.push('@component');
+      else if (td.kind === 'value') bodyLines.push('@value');
       const ext = td.baseClass ? ` extends ${typeNameById.get(td.baseClass) ?? tyStr(td.baseClass)}` : '';
       const impls = (td.implements ?? []).length > 0
         ? ` implements ${td.implements.map((id) => typeNameById.get(id) ?? tyStr(id)).join(', ')}`
         : '';
-      lines.push(`export class ${td.name}${ext}${impls} {`);
+      bodyLines.push(`export class ${td.name}${ext}${impls} {`);
+      const inheritedFields = td.baseClass ? collectInheritedFieldNames(td, typeById) : new Set();
       for (const f of td.fields ?? []) {
+        if (inheritedFields.has(f.name)) continue;
         const ro = f.readonly ? 'readonly ' : '';
-        const defExpr = f.defaultVal ? ` = ${emitHirExpr(f.defaultVal, ctx)}` : '';
-        lines.push(`  ${ro}${f.name}: ${tyStr(f.type)}${defExpr};`);
+        const ft = tyStr(f.type);
+        let defExpr = f.defaultVal ? ` = ${emitHirExpr(f.defaultVal, ctx)}` : '';
+        if (!defExpr && concreteClassCtorMap?.has(ft)) {
+          const synth = synthConcreteDefaultExpr(ft, concreteClassCtorMap, new Set([td.name]));
+          if (synth !== null) defExpr = ` = ${synth}`;
+        }
+        bodyLines.push(`  ${ro}${f.name}: ${ft}${defExpr};`);
       }
       if (td.constructorId) {
         ctorAndMethodIds.add(td.constructorId);
@@ -1817,9 +2228,9 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
         if (ctor) {
           const ps = (ctor.params ?? []).filter((p) => p.name !== 'this').map((p) => `${p.name}: ${tyStr(p.type)}`).join(', ');
           const bodyStmts = (ctor.body ?? []).filter((st) => !(st.kind === 'return' && st.expr?.kind === 'this'));
-          lines.push(`  constructor(${ps}) {`);
-          lines.push(...emitHirStmts(bodyStmts, ctx, '    '));
-          lines.push('  }');
+          bodyLines.push(`  constructor(${ps}) {`);
+          bodyLines.push(...emitHirStmts(bodyStmts, ctx, '    '));
+          bodyLines.push('  }');
         }
       }
       for (const ms of td.methods ?? []) {
@@ -1827,20 +2238,24 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
         const mfn = fnById.get(ms.functionId);
         if (!mfn) continue;
         const ps = (mfn.params ?? []).filter((p) => p.name !== 'this').map((p) => `${p.name}: ${tyStr(p.type)}`).join(', ');
+        const isOverride = ms.kind !== 'static_method' && (
+          Boolean(ms.override) || Boolean(td.baseClass && mfn.ownerClass && mfn.ownerClass !== td.id)
+        );
+        const ovPrefix = isOverride ? 'override ' : '';
         const prefix = ms.kind === 'getter' ? 'get ' : ms.kind === 'setter' ? 'set ' : ms.kind === 'static_method' ? 'static ' : '';
         const retSig = ms.kind === 'setter' ? '' : `: ${tyStr(mfn.returnType)}`;
-        lines.push(`  ${prefix}${ms.name}(${ps})${retSig} {`);
-        lines.push(...emitHirStmts(mfn.body, ctx, '    '));
-        lines.push('  }');
+        bodyLines.push(`  ${ovPrefix}${prefix}${ms.name}(${ps})${retSig} {`);
+        bodyLines.push(...emitHirStmts(mfn.body, ctx, '    '));
+        bodyLines.push('  }');
       }
-      lines.push('}');
+      bodyLines.push('}');
     }
     // Emit concrete globals
     for (const g of prog.globals ?? []) {
       const kw = g.mutable ? 'let' : 'const';
       const exp = g.exported ? 'export ' : '';
       const init = g.initExpr ? ` = ${emitHirExpr(g.initExpr, ctx)}` : '';
-      lines.push(`${exp}${kw} ${g.name}: ${tyStr(g.type)}${init};`);
+      bodyLines.push(`${exp}${kw} ${g.name}: ${tyStr(g.type)}${init};`);
     }
     // Emit concrete functions, `@system` kernels, and `@gpu_kernel` kernels
     for (const fn of prog.functions ?? []) {
@@ -1848,19 +2263,19 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
       if (fn.kind !== 'function' && fn.kind !== 'ecs_system' && fn.kind !== 'gpu_kernel') continue;
       // In v3 concrete compilation mode, skip ECS/GPU kernel bodies that use prelude-only types (Query/StorageBuffer)
       if (forV3 && (fn.kind === 'ecs_system' || fn.kind === 'gpu_kernel')) continue;
-      if (fn.kind === 'ecs_system') lines.push('@system');
-      else if (fn.kind === 'gpu_kernel') lines.push('@gpu_kernel');
+      if (fn.kind === 'ecs_system') bodyLines.push('@system');
+      else if (fn.kind === 'gpu_kernel') bodyLines.push('@gpu_kernel');
       const exp = fn.exported ? 'export ' : '';
       const ps = (fn.params ?? []).map((p) => `${p.name}: ${tyStr(p.type)}`).join(', ');
-      lines.push(`${exp}function ${fn.name}(${ps}): ${tyStr(fn.returnType)} {`);
-      lines.push(...emitHirStmts(fn.body, ctx, '  '));
-      lines.push('}');
+      bodyLines.push(`${exp}function ${fn.name}(${ps}): ${tyStr(fn.returnType)} {`);
+      bodyLines.push(...emitHirStmts(fn.body, ctx, '  '));
+      bodyLines.push('}');
     }
   }
 
   // Emit requested concrete generic specializations (for `--program-facts-io-v3` linkage without raw `<T>`!)
   for (const spec of concreteSpecializations) {
-    lines.push(...emitConcreteSpecializationLines(spec, ctx));
+    bodyLines.push(...emitConcreteSpecializationLines(spec, ctx));
   }
 
   // Emit generic HIR templates archived in `.tpkg` (for `--tsfg-hir-v1` type checking & detached inspection!)
@@ -1870,37 +2285,44 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
       if (tmpl.kind === 'function') {
         const fn = tmpl.hirTemplate;
         const ps = (fn.params ?? []).map((p) => `${p.name}: ${hirTypeToTs(p.type)}`).join(', ');
-        lines.push(`export function ${tmpl.name}<${tpSig}>(${ps}): ${hirTypeToTs(fn.returnType)} {`);
-        lines.push(...emitHirStmts(fn.body, ctx, '  '));
-        lines.push('}');
+        bodyLines.push(`export function ${tmpl.name}<${tpSig}>(${ps}): ${hirTypeToTs(fn.returnType)} {`);
+        bodyLines.push(...emitHirStmts(fn.body, ctx, '  '));
+        bodyLines.push('}');
       } else if (tmpl.kind === 'class') {
         const td = tmpl.hirTemplate.typeDecl;
         const heritageStr = tmpl.heritage ? ` ${tmpl.heritage}` : '';
-        lines.push(`export class ${tmpl.name}<${tpSig}>${heritageStr} {`);
+        bodyLines.push(`export class ${tmpl.name}<${tpSig}>${heritageStr} {`);
         for (const f of td.fields ?? []) {
-          lines.push(`  ${f.name}: ${hirTypeToTs(f.type)};`);
+          bodyLines.push(`  ${f.name}: ${hirTypeToTs(f.type)};`);
         }
         if (tmpl.hirTemplate.constructorFn) {
           const ctor = tmpl.hirTemplate.constructorFn;
           const ps = (ctor.params ?? []).filter((p) => p.name !== 'this').map((p) => `${p.name}: ${hirTypeToTs(p.type)}`).join(', ');
           const bodyStmts = (ctor.body ?? []).filter((st) => !(st.kind === 'return' && st.expr?.kind === 'this'));
-          lines.push(`  constructor(${ps}) {`);
-          lines.push(...emitHirStmts(bodyStmts, ctx, '    '));
-          lines.push('  }');
+          bodyLines.push(`  constructor(${ps}) {`);
+          bodyLines.push(...emitHirStmts(bodyStmts, ctx, '    '));
+          bodyLines.push('  }');
         }
         for (const mf of tmpl.hirTemplate.methodFns ?? []) {
           const shortName = mf.name.includes('#') ? mf.name.slice(mf.name.indexOf('#') + 1) : mf.name;
           const ps = (mf.params ?? []).filter((p) => p.name !== 'this').map((p) => `${p.name}: ${hirTypeToTs(p.type)}`).join(', ');
-          lines.push(`  ${shortName}(${ps}): ${hirTypeToTs(mf.returnType)} {`);
-          lines.push(...emitHirStmts(mf.body, ctx, '    '));
-          lines.push('  }');
+          bodyLines.push(`  ${shortName}(${ps}): ${hirTypeToTs(mf.returnType)} {`);
+          bodyLines.push(...emitHirStmts(mf.body, ctx, '    '));
+          bodyLines.push('  }');
         }
-        lines.push('}');
+        bodyLines.push('}');
       }
     }
   }
 
-  return lines.join('\n') + '\n';
+  const convHelperLines = [...usedConvHelpers]
+    .sort()
+    .map((key) => {
+      const [convKind, srcTy, dstTy] = key.split('|');
+      return buildInlineConvHelperCode(convKind, srcTy, dstTy);
+    });
+
+  return [headerLine, ...convHelperLines, ...bodyLines].join('\n') + '\n';
 }
 
 export function materializeMonomorphizedProgram(hirProgram, opts = {}) {
@@ -1925,51 +2347,56 @@ function buildCombinedPackageDts(abiDts, hirProgram, genericTemplates) {
   if (hirProgram) {
     const fnById = new Map((hirProgram.functions ?? []).map((f) => [f.id, f]));
     const typeNameById = new Map((hirProgram.types ?? []).map((t) => [t.id, t.name]));
+    const typeById = new Map((hirProgram.types ?? []).map((t) => [t.id, t]));
 
-    // Export concrete interfaces AND non-component concrete classes (`class`, `value`, `component`)
+    // Export concrete interfaces first, then base-ordered classes (`class`, `value`, `component`)
     for (const td of hirProgram.types ?? []) {
-      if (td.kind === 'struct_lit' || td.kind === 'tuple' || declared.has(td.name)) continue;
+      if (td.kind !== 'interface' || declared.has(td.name)) continue;
       declared.add(td.name);
-      if (td.kind === 'interface') {
-        const iLines = [`export declare interface ${td.name} {`];
-        for (const f of td.fields ?? []) {
-          const ro = f.readonly ? 'readonly ' : '';
-          const opt = f.optional ? '?' : '';
-          iLines.push(`  ${ro}${f.name}${opt}: ${hirTypeToTs(f.type)};`);
-        }
-        for (const ms of td.methods ?? []) {
-          const ps = (ms.paramTypes ?? []).map((pt, idx) => `_p${idx}: ${hirTypeToTs(pt)}`).join(', ');
-          const opt = ms.optional ? '?' : '';
-          iLines.push(`  ${ms.name}${opt}(${ps}): ${hirTypeToTs(ms.returnType)};`);
-        }
-        iLines.push('}');
-        sections.push(iLines.join('\n'));
-      } else {
-        const ext = td.baseClass ? ` extends ${typeNameById.get(td.baseClass) ?? hirTypeToTs(td.baseClass)}` : '';
-        const impls = (td.implements ?? []).length > 0
-          ? ` implements ${td.implements.map((id) => typeNameById.get(id) ?? hirTypeToTs(id)).join(', ')}`
-          : '';
-        const cLines = [`export declare class ${td.name}${ext}${impls} {`];
-        for (const f of td.fields ?? []) {
-          const ro = f.readonly ? 'readonly ' : '';
-          cLines.push(`  ${ro}${f.name}: ${hirTypeToTs(f.type)};`);
-        }
-        if (td.constructorId && fnById.has(td.constructorId)) {
-          const ctor = fnById.get(td.constructorId);
-          const ps = (ctor.params ?? []).filter((p) => p.name !== 'this').map((p) => `${p.name}: ${hirTypeToTs(p.type)}`).join(', ');
-          cLines.push(`  constructor(${ps});`);
-        }
-        for (const ms of td.methods ?? []) {
-          const mfn = fnById.get(ms.functionId);
-          const ps = mfn
-            ? (mfn.params ?? []).filter((p) => p.name !== 'this').map((p) => `${p.name}: ${hirTypeToTs(p.type)}`).join(', ')
-            : (ms.paramTypes ?? []).map((pt, idx) => `_p${idx}: ${hirTypeToTs(pt)}`).join(', ');
-          const ret = hirTypeToTs(mfn?.returnType ?? ms.returnType);
-          cLines.push(`  ${ms.name}(${ps}): ${ret};`);
-        }
-        cLines.push('}');
-        sections.push(cLines.join('\n'));
+      const iLines = [`export declare interface ${td.name} {`];
+      for (const f of td.fields ?? []) {
+        const ro = f.readonly ? 'readonly ' : '';
+        const opt = f.optional ? '?' : '';
+        iLines.push(`  ${ro}${f.name}${opt}: ${hirTypeToTs(f.type)};`);
       }
+      for (const ms of td.methods ?? []) {
+        const ps = (ms.paramTypes ?? []).map((pt, idx) => `_p${idx}: ${hirTypeToTs(pt)}`).join(', ');
+        const opt = ms.optional ? '?' : '';
+        iLines.push(`  ${ms.name}${opt}(${ps}): ${hirTypeToTs(ms.returnType)};`);
+      }
+      iLines.push('}');
+      sections.push(iLines.join('\n'));
+    }
+    for (const td of orderClassTypesBaseFirst(hirProgram.types)) {
+      if (declared.has(td.name)) continue;
+      declared.add(td.name);
+      const ext = td.baseClass ? ` extends ${typeNameById.get(td.baseClass) ?? hirTypeToTs(td.baseClass)}` : '';
+      const impls = (td.implements ?? []).length > 0
+        ? ` implements ${td.implements.map((id) => typeNameById.get(id) ?? hirTypeToTs(id)).join(', ')}`
+        : '';
+      const cLines = [`export declare class ${td.name}${ext}${impls} {`];
+      const inheritedFields = td.baseClass ? collectInheritedFieldNames(td, typeById) : new Set();
+      for (const f of td.fields ?? []) {
+        if (inheritedFields.has(f.name)) continue;
+        const ro = f.readonly ? 'readonly ' : '';
+        cLines.push(`  ${ro}${f.name}: ${hirTypeToTs(f.type)};`);
+      }
+      if (td.constructorId && fnById.has(td.constructorId)) {
+        const ctor = fnById.get(td.constructorId);
+        const ps = (ctor.params ?? []).filter((p) => p.name !== 'this').map((p) => `${p.name}: ${hirTypeToTs(p.type)}`).join(', ');
+        cLines.push(`  constructor(${ps});`);
+      }
+      for (const ms of td.methods ?? []) {
+        const mfn = fnById.get(ms.functionId);
+        if (td.baseClass && mfn?.ownerClass && mfn.ownerClass !== td.id && !ms.override) continue;
+        const ps = mfn
+          ? (mfn.params ?? []).filter((p) => p.name !== 'this').map((p) => `${p.name}: ${hirTypeToTs(p.type)}`).join(', ')
+          : (ms.paramTypes ?? []).map((pt, idx) => `_p${idx}: ${hirTypeToTs(pt)}`).join(', ');
+        const ret = hirTypeToTs(mfn?.returnType ?? ms.returnType);
+        cLines.push(`  ${ms.name}(${ps}): ${ret};`);
+      }
+      cLines.push('}');
+      sections.push(cLines.join('\n'));
     }
 
     for (const fn of hirProgram.functions ?? []) {
@@ -2086,6 +2513,19 @@ function rewriteDepImportsForConcrete(sourceText, depPlans) {
   let cur = sourceText;
   for (const plan of depPlans) {
     const escaped = plan.pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (plan.dtsOnly) {
+      // `.d.ts`-only `.tpkg` dependencies have already been strictly typechecked by `--tsfg-hir-v1`
+      // against `/src/__tpkg_<safeName>.d.ts`; erase type-only imports cleanly for concrete v3 bytecode lowering.
+      cur = cur.replace(
+        new RegExp(`^\\s*import\\s+(?:type\\s+)?\\{[^}]*\\}\\s*from\\s*(['"])${escaped}\\1\\s*;?\\s*$`, 'gm'),
+        '',
+      );
+      cur = cur.replace(
+        new RegExp(`^\\s*import\\s+type\\s+[^\\n;]+from\\s*(['"])${escaped}\\1\\s*;?\\s*$`, 'gm'),
+        '',
+      );
+      continue;
+    }
     const re = new RegExp(`import\\s*\\{([^}]*)\\}\\s*from\\s*(['"])${escaped}\\2`, 'g');
     cur = cur.replace(re, (_full, specList, quote) => {
       const items = splitTopLevelCommas(specList);
@@ -2375,13 +2815,15 @@ export async function buildTsfgProject(projectDir, opts = {}) {
     const virtualPath = `/src/__tpkg_${safeName}.ts`;
     const relTarget = `./__tpkg_${safeName}`;
     const hasHirOrGenerics = Boolean(loaded.hirProgram || loaded.genericTemplates.length > 0);
-    loadedPkgRecords.push({ depName: dep.name, safeName, virtualPath, relTarget, loaded, hasHirOrGenerics });
+    const hasDtsOnly = !hasHirOrGenerics && Boolean(loaded.dtsDeclarations);
+    loadedPkgRecords.push({ depName: dep.name, safeName, virtualPath, relTarget, loaded, hasHirOrGenerics, hasDtsOnly });
     if (hasHirOrGenerics) {
       const materializedFull = materializeDetachedPackageModule(loaded, { includeGenericTemplates: true, forV3: false });
       depHirVirtualFiles.push({ path: virtualPath, content: materializedFull });
       depRewriteSpecs.push({ pkgName: dep.name, relTarget });
-    } else if (loaded.dtsDeclarations) {
+    } else if (hasDtsOnly) {
       depHirVirtualFiles.push({ path: `/src/__tpkg_${safeName}.d.ts`, content: loaded.dtsDeclarations });
+      depRewriteSpecs.push({ pkgName: dep.name, relTarget });
     }
   }
 
@@ -2500,16 +2942,17 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       ];
 
       // 1. Run official Go TypeScript 7.0.2 `--tsfg-hir-v1` for full type/constraint checking & HIR capture!
+      //    ALWAYS fail closed on diagnostics/errors (never silently seal `hirProgram: null`!).
       const hirResp = compileSourcesToTsfgHirV1(hirFiles, {
         rootFile: rootVirtualPath,
         frontendExe: opts.frontendExe,
       });
-      if (hirResp.status === 'ok' && hirResp.program) {
-        hirProgram = hirResp.program;
-      } else if (depRewriteSpecs.length > 0 && hirResp.diagnostics?.length > 0) {
-        const msg = hirResp.diagnostics.map((d) => `${d.code}:${d.message}`).join('; ');
+      if (hirResp.status !== 'ok' || !hirResp.program) {
+        const msg = (hirResp.diagnostics ?? []).map((d) => `${d.code}:${d.message}`).join('; ')
+          || `status=${hirResp.status ?? 'unknown'}`;
         throw new TypeError(`r12-hir-typecheck-failed: ${msg}`);
       }
+      hirProgram = hirResp.program;
 
       // 2. Extract genuine `tsfg.hir.v1` generic HIR templates for any exported generics in THIS project!
       genericTemplates = extractGenericHirTemplates(hirSources, { frontendExe: opts.frontendExe });
@@ -2526,41 +2969,115 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       const localGenericNames = new Set(genericTemplates.map((t) => t.name));
       const allGenericNames = new Set([...genericToPkg.keys(), ...localGenericNames]);
 
-      // Track instantiations per dependency package (and local package)
+      // Track instantiations per dependency package (and local package) in post-order (dependencies before dependents!)
       const specsByDep = new Map(loadedPkgRecords.map((r) => [r.depName, new Map()]));
       const mangledByDepTemplate = new Map(loadedPkgRecords.map((r) => [r.depName, new Map()]));
       const localSpecs = new Map();
+      const visitingSpecs = new Set();
+
+      const stripNominalPrefixForSpec = (s) => {
+        let out = String(s ?? '').trim();
+        if (/^(?:type|ctor|fn|method|builtin):/.test(out)) {
+          const firstColon = out.indexOf(':');
+          const rest = out.slice(firstColon + 1);
+          const nextColon = rest.indexOf(':', rest.length >= 2 && rest[1] === ':' ? 2 : 0);
+          out = nextColon >= 0 ? rest.slice(nextColon + 1) : rest;
+          const hashIdx = out.indexOf('#');
+          if (hashIdx >= 0) out = out.slice(0, hashIdx);
+        }
+        return out;
+      };
+
+      const checkNestedTypeStr = (rawStr) => {
+        if (typeof rawStr !== 'string' || !rawStr.includes('<')) return;
+        const clean = stripNominalPrefixForSpec(rawStr);
+        const app = parseGenericTypeApp(clean);
+        if (!app || app.typeArgs.length === 0) return;
+        const concreteArgs = app.typeArgs.map((arg) => {
+          checkNestedTypeStr(arg);
+          const argApp = parseGenericTypeApp(stripNominalPrefixForSpec(arg));
+          if (argApp && argApp.typeArgs.length > 0 && allGenericNames.has(argApp.base)) {
+            return mangleGenericName(argApp.base, argApp.typeArgs);
+          }
+          return arg;
+        });
+        if (allGenericNames.has(app.base)) {
+          registerSpecialization(app.base, concreteArgs);
+        }
+      };
+
+      const walkHirStringsForNestedGenerics = (node) => {
+        if (!node) return;
+        if (typeof node === 'string') {
+          checkNestedTypeStr(node);
+          return;
+        }
+        if (Array.isArray(node)) {
+          for (const item of node) walkHirStringsForNestedGenerics(item);
+          return;
+        }
+        if (typeof node === 'object') {
+          for (const v of Object.values(node)) walkHirStringsForNestedGenerics(v);
+        }
+      };
 
       const registerSpecialization = (tmplName, typeArgs) => {
         const key = mangleGenericName(tmplName, typeArgs);
+        const visitKey = `${tmplName}::${key}`;
+        if (visitingSpecs.has(visitKey)) return;
         if (genericToPkg.has(tmplName)) {
           const rec = genericToPkg.get(tmplName);
           const depSpecs = specsByDep.get(rec.depName);
           if (depSpecs.has(key)) return;
+          visitingSpecs.add(visitKey);
           const spec = instantiateGenericTemplate(rec.loaded, tmplName, typeArgs);
+
+          // Transitively inspect ALL signatures & bodies (fields, constructor, methods, function body)
+          // BEFORE inserting `spec` so dependencies (e.g. `Box<i32>`) emit before dependents (`Wrapper<i32>`)!
+          if (spec.kind === 'function') {
+            for (const p of spec.hirFunction.params ?? []) checkNestedTypeStr(p.type);
+            checkNestedTypeStr(spec.hirFunction.returnType);
+            walkHirStringsForNestedGenerics(spec.hirFunction.body);
+          } else if (spec.kind === 'class') {
+            for (const f of spec.hirType.fields ?? []) checkNestedTypeStr(f.type);
+            if (spec.hirConstructor) {
+              for (const p of spec.hirConstructor.params ?? []) checkNestedTypeStr(p.type);
+              walkHirStringsForNestedGenerics(spec.hirConstructor.body);
+            }
+            for (const mf of spec.hirMethods ?? []) {
+              for (const p of mf.params ?? []) checkNestedTypeStr(p.type);
+              checkNestedTypeStr(mf.returnType);
+              walkHirStringsForNestedGenerics(mf.body);
+            }
+          }
+
           depSpecs.set(key, spec);
           const mMap = mangledByDepTemplate.get(rec.depName);
           if (!mMap.has(tmplName)) mMap.set(tmplName, []);
           mMap.get(tmplName).push(spec.mangledName);
-
-          // Transitively instantiate any nested generic class references inside `spec` (e.g. `unbox<i32>` using `Box<i32>`)!
-          const checkNestedType = (tStr) => {
-            if (!tStr) return;
-            const app = parseGenericTypeApp(String(tStr));
-            if (app && app.typeArgs.length > 0 && genericToPkg.has(app.base)) {
-              registerSpecialization(app.base, app.typeArgs);
-            }
-          };
-          if (spec.kind === 'function') {
-            for (const p of spec.hirFunction.params ?? []) checkNestedType(p.type);
-            checkNestedType(spec.hirFunction.returnType);
-          } else if (spec.kind === 'class') {
-            for (const f of spec.hirType.fields ?? []) checkNestedType(f.type);
-          }
+          visitingSpecs.delete(visitKey);
         } else if (localGenericNames.has(tmplName)) {
           if (localSpecs.has(key)) return;
+          visitingSpecs.add(visitKey);
           const spec = instantiateGenericTemplate({ name: manifest.name, genericTemplates }, tmplName, typeArgs);
+          if (spec.kind === 'function') {
+            for (const p of spec.hirFunction.params ?? []) checkNestedTypeStr(p.type);
+            checkNestedTypeStr(spec.hirFunction.returnType);
+            walkHirStringsForNestedGenerics(spec.hirFunction.body);
+          } else if (spec.kind === 'class') {
+            for (const f of spec.hirType.fields ?? []) checkNestedTypeStr(f.type);
+            if (spec.hirConstructor) {
+              for (const p of spec.hirConstructor.params ?? []) checkNestedTypeStr(p.type);
+              walkHirStringsForNestedGenerics(spec.hirConstructor.body);
+            }
+            for (const mf of spec.hirMethods ?? []) {
+              for (const p of mf.params ?? []) checkNestedTypeStr(p.type);
+              checkNestedTypeStr(mf.returnType);
+              walkHirStringsForNestedGenerics(mf.body);
+            }
+          }
           localSpecs.set(key, spec);
+          visitingSpecs.delete(visitKey);
         }
       };
 
@@ -2580,6 +3097,13 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       // Append any locally instantiated generic specializations onto primary source (only if local concrete code called local generics)
       if (localSpecs.size > 0) {
         const localMangleSet = new Set(localGenericNames);
+        const localUsedConvs = new Set();
+        const localConcreteClassCtorMap = new Map();
+        for (const spec of localSpecs.values()) {
+          if (spec.kind !== 'class') continue;
+          const pTypes = (spec.hirConstructor?.params ?? []).filter((p) => p.name !== 'this').map((p) => hirTypeToTs(p.type, localMangleSet));
+          localConcreteClassCtorMap.set(spec.mangledName, pTypes);
+        }
         const localSpecLines = [];
         for (const spec of localSpecs.values()) {
           localSpecLines.push(...emitConcreteSpecializationLines(spec, {
@@ -2589,17 +3113,24 @@ export async function buildTsfgProject(projectDir, opts = {}) {
             mangleGenericMap: localMangleSet,
             forV3: true,
             loopSeq: { n: 0 },
+            usedConvHelpers: localUsedConvs,
+            concreteClassCtorMap: localConcreteClassCtorMap,
           }));
         }
+        const localConvLines = [...localUsedConvs].sort().map((k) => {
+          const [ck, st, dt] = k.split('|');
+          return buildInlineConvHelperCode(ck, st, dt);
+        });
         const pEntry = rewrittenConsumerTexts.find((s) => s.rel === primarySource.rel);
-        if (pEntry) pEntry.text = `${pEntry.text.trimEnd()}\n${localSpecLines.join('\n')}\n`;
+        if (pEntry) pEntry.text = `${pEntry.text.trimEnd()}\n${[...localConvLines, ...localSpecLines].join('\n')}\n`;
       }
 
       const depPlans = loadedPkgRecords
-        .filter((r) => r.hasHirOrGenerics)
+        .filter((r) => r.hasHirOrGenerics || r.hasDtsOnly)
         .map((r) => ({
           pkgName: r.depName,
           relTarget: r.relTarget,
+          dtsOnly: r.hasDtsOnly,
           genericNameSet: new Set((r.loaded.genericTemplates ?? []).map((t) => t.name)),
           mangledByTemplate: mangledByDepTemplate.get(r.depName),
         }));
