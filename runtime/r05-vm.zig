@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: MIT
 //! R05 Production Predecoded Register Interpreter & Sole Public `eval_bytecode` Interface.
-//! Executes verified `r05-bytecode.VerifiedModule` on top of `r06-runtime.R06Runtime`:
-//!   - Live GC root table per VM frame (objects genuinely relocate in young gen & promote to old gen)
-//!   - Semantic Fuel, Active Call Depth, Physical Instruction Budget, and Hard OOM Isolation
-//!   - Strict Exception (catch/finally) vs Trap/ExecutionAbort separation (traps skip user finally)
-//!   - Validity-bound field/method inline cache keyed by `code_version`
+//! Executes verified `r05-bytecode.VerifiedModule` (v1/v2/v3) on top of `r06-runtime.R06Runtime`:
+//!   - Contiguous register stack slice (zero per-call heap churn) traced directly in place by `GenGc`
+//!   - ALL managed heap objects (class instances, arrays, canonical WTF-8 strings, closures,
+//!     closure envs, maps, sets, spans, boxed values) live under `GenGc` with true collection & OOM
+//!   - Frame-scoped `Span<T>` / `ReadSpan<T>` borrow tracking auto-released on return, throw, AND trap
+//!   - Working `FieldInlineCache` & `MethodInlineCache` keyed by `type_id` + `code_version`
+//!   - Exact R01 numerics across i8..i64, u8..u64, f32, f64 (MIN/-1 == MIN, MIN%-1 == 0,
+//!     /0 -> r01-t-divide-zero, %0 -> r01-t-remainder-zero, shift OOB -> r01-t-shift-count,
+//!     strict per-step float rounding with NO FMA, canonical quiet NaN)
+//!   - Full v3 opcode execution (106–153) + zero-circular-import `HotDispatchHook` for R09 hot reload
 //!   - Real Cross-Tier Native <-> VM Bridge (`invokeVmFromNative` / `callNativeFromVm`)
 const std = @import("std");
 const bc = @import("r05-bytecode.zig");
@@ -15,6 +20,7 @@ const platform = @import("tsfg-platform.zig");
 
 pub const DIGEST_LEN: usize = 71;
 pub const DigestBuf = [DIGEST_LEN]u8;
+pub const DEFAULT_REG_STACK_SLOTS: usize = 4096;
 
 pub const PatchTier = enum(u8) {
     base_bytecode = 0,
@@ -118,8 +124,8 @@ pub const HotPatchSlot = struct {
 pub const ValTag = bc.ValTag;
 pub const Op = bc.Op;
 
-pub const CANON_NAN_F64: u64 = 0x7ff8000000000000;
-pub const CANON_NAN_F32: u32 = 0x7fc00000;
+pub const CANON_NAN_F64: u64 = rt_mod.CANON_NAN_F64_BITS;
+pub const CANON_NAN_F32: u32 = rt_mod.CANON_NAN_F32_BITS;
 
 pub const TypedVal = struct {
     tag: ValTag = .@"undefined",
@@ -153,11 +159,57 @@ pub const TypedVal = struct {
     pub fn fromF64Bits(bits: u64) TypedVal {
         return .{ .tag = .f64, .payload = bits };
     }
-    pub fn fromObj(obj: *gc_mod.GcObject) TypedVal {
-        return .{ .tag = .ref, .payload = obj.id, .obj_ptr = obj };
+    pub fn fromManaged(tag: ValTag, obj: *gc_mod.GcObject) TypedVal {
+        return .{ .tag = tag, .payload = obj.id, .obj_ptr = obj };
     }
-    pub fn fromString(str_id: u64) TypedVal {
-        return .{ .tag = .string, .payload = str_id };
+    pub fn fromObj(obj: *gc_mod.GcObject) TypedVal {
+        return fromManaged(.ref, obj);
+    }
+    pub fn fromStringObj(obj: *gc_mod.GcObject) TypedVal {
+        return fromManaged(.string, obj);
+    }
+    pub fn fromArrayObj(obj: *gc_mod.GcObject) TypedVal {
+        return fromManaged(.array, obj);
+    }
+    pub fn fromSpanObj(obj: *gc_mod.GcObject) TypedVal {
+        return fromManaged(.span, obj);
+    }
+    pub fn fromClosureObj(obj: *gc_mod.GcObject) TypedVal {
+        return fromManaged(.closure, obj);
+    }
+    pub fn fromMapObj(obj: *gc_mod.GcObject) TypedVal {
+        return fromManaged(.map, obj);
+    }
+    pub fn fromSetObj(obj: *gc_mod.GcObject) TypedVal {
+        return fromManaged(.set, obj);
+    }
+    pub fn toTsfgVal(self: TypedVal) rt_mod.TsfgVal {
+        if (self.tag.isManagedRef()) {
+            return .{
+                .tag = @intFromEnum(self.tag),
+                .flags = 0,
+                .aux = if (self.obj_ptr) |p| p.aux_u32 else 0,
+                .payload = if (self.obj_ptr) |p| @intFromPtr(p) else 0,
+            };
+        }
+        return .{
+            .tag = @intFromEnum(self.tag),
+            .flags = 0,
+            .aux = 0,
+            .payload = self.payload,
+        };
+    }
+    pub fn fromTsfgVal(v: rt_mod.TsfgVal) TypedVal {
+        const t = std.enums.fromInt(ValTag, v.tag) orelse .@"undefined";
+        if (t.isManagedRef()) {
+            const p = v.asGcPtr();
+            return .{
+                .tag = t,
+                .payload = if (p) |o| o.id else 0,
+                .obj_ptr = p,
+            };
+        }
+        return .{ .tag = t, .payload = v.payload, .obj_ptr = null };
     }
     pub fn asI32(self: TypedVal) i32 {
         return @bitCast(@as(u32, @truncate(self.payload)));
@@ -167,10 +219,16 @@ pub const TypedVal = struct {
     }
     pub fn asI64(self: TypedVal) i64 {
         return switch (self.tag) {
-            .i64 => @bitCast(self.payload),
-            .u64 => @bitCast(self.payload),
+            .i64, .u64 => @bitCast(self.payload),
             .u32 => @intCast(self.asU32()),
             else => @intCast(self.asI32()),
+        };
+    }
+    pub fn asU64(self: TypedVal) u64 {
+        return switch (self.tag) {
+            .u64, .i64 => self.payload,
+            .u32 => self.asU32(),
+            else => @bitCast(@as(i64, self.asI32())),
         };
     }
     pub fn asF32(self: TypedVal) f32 {
@@ -188,6 +246,59 @@ pub const TypedVal = struct {
     }
 };
 
+// ============================================================================
+// Zero-Circular-Import Hot-Reload Dispatch Hook (consumed by R09 HotReloadRuntime)
+// ============================================================================
+pub const HotDispatchResult = struct {
+    handled: bool = false,
+    value: TypedVal = TypedVal.undef(),
+    trapped: bool = false,
+    trap_code: []const u8 = "",
+    threw: bool = false,
+    exc_val: TypedVal = TypedVal.undef(),
+};
+
+pub const HotDispatchHook = struct {
+    ctx: *anyopaque,
+    dispatch_fn: *const fn (
+        ctx: *anyopaque,
+        vm_inst: *VmInstance,
+        cell_id: u32,
+        env_obj: ?*gc_mod.GcObject,
+        args: []const TypedVal,
+        is_explicit_hot: bool,
+    ) HotDispatchResult,
+    version_fn: ?*const fn (ctx: *anyopaque) u64 = null,
+};
+
+// ============================================================================
+// ECS Chunk Column Binding (for v3 `ecs_col_get` / `ecs_col_set` opcodes 152-153)
+// ============================================================================
+pub const EcsColKind = enum(u8) {
+    f32 = 0,
+    i32 = 1,
+    f64 = 2,
+    i64 = 3,
+    u32 = 4,
+    u64 = 5,
+};
+
+pub const EcsColSlice = struct {
+    ptr: [*]u8,
+    stride: usize,
+    row_count: usize,
+    writable: bool = false,
+    field_offsets: []const u32 = &.{},
+    field_kinds: []const EcsColKind = &.{},
+};
+
+pub const EcsChunkContext = struct {
+    cols: []const EcsColSlice,
+};
+
+// ============================================================================
+// Debugger, Limits, Outcomes, and Validity-Bound Field/Method Inline Caches
+// ============================================================================
 pub const DebugBreakpoint = struct {
     fn_idx: ?u32 = null,
     pc: ?u32 = null,
@@ -248,9 +359,7 @@ pub const RequestLimits = struct {
     call_depth: u32 = 64,
     physical_instructions: u64 = 200_000,
     use_superinstructions: bool = true,
-    /// Optional stress knob: trigger minor GC every N allocations/safepoints
     gc_stress_interval: u32 = 0,
-    /// Optional live VM debugger hook (breakpoints & step tracing)
     debug_hook: ?*DebugHook = null,
 };
 
@@ -274,49 +383,157 @@ pub const ExecutionOutcome = struct {
     instructions_executed: u64 = 0,
 };
 
-/// Validity-bound inline field cache (invalidated whenever `code_version` changes!).
+/// Validity-bound inline field cache (keyed by `type_id` + `code_version`, invalidated cleanly on version change).
 pub const FieldInlineCache = struct {
     code_version: u64 = 0,
     type_id: u64 = 0,
     field_idx: u16 = 0,
+    resolved_slot: u16 = 0,
     hits: u64 = 0,
     misses: u64 = 0,
+    invalidations: u64 = 0,
 
     pub fn lookup(self: *FieldInlineCache, ver: u64, tid: u64, fidx: u16) bool {
         if (self.code_version == ver and self.type_id == tid and self.field_idx == fidx) {
             self.hits += 1;
             return true;
         }
+        if (self.code_version != 0 and self.code_version != ver) {
+            self.invalidations += 1;
+        }
         self.code_version = ver;
         self.type_id = tid;
         self.field_idx = fidx;
+        self.resolved_slot = fidx;
         self.misses += 1;
         return false;
     }
+
+    pub fn invalidate(self: *FieldInlineCache) void {
+        if (self.code_version != 0) self.invalidations += 1;
+        self.code_version = 0;
+    }
 };
 
-const ClosureRec = struct {
-    owner_mod: *const bc.VerifiedModule,
-    fn_idx: u32,
-    env_obj: ?*gc_mod.GcObject,
+/// Validity-bound inline method/vtable dispatch cache (keyed by `type_id` + `code_version`).
+pub const MethodInlineCache = struct {
+    code_version: u64 = 0,
+    type_id: u64 = 0,
+    vtable_slot: u32 = 0,
+    resolved_fn_idx: u32 = 0xFFFFFFFF,
+    hits: u64 = 0,
+    misses: u64 = 0,
+    invalidations: u64 = 0,
+
+    pub fn lookup(self: *MethodInlineCache, ver: u64, tid: u64, vslot: u32) ?u32 {
+        if (self.code_version == ver and self.type_id == tid and self.vtable_slot == vslot and self.resolved_fn_idx != 0xFFFFFFFF) {
+            self.hits += 1;
+            return self.resolved_fn_idx;
+        }
+        if (self.code_version != 0 and self.code_version != ver) {
+            self.invalidations += 1;
+        }
+        self.misses += 1;
+        return null;
+    }
+
+    pub fn update(self: *MethodInlineCache, ver: u64, tid: u64, vslot: u32, fn_idx: u32) void {
+        self.code_version = ver;
+        self.type_id = tid;
+        self.vtable_slot = vslot;
+        self.resolved_fn_idx = fn_idx;
+    }
+
+    pub fn invalidate(self: *MethodInlineCache) void {
+        if (self.code_version != 0) self.invalidations += 1;
+        self.code_version = 0;
+        self.resolved_fn_idx = 0xFFFFFFFF;
+    }
 };
 
-const ArrayRec = struct {
-    items: std.ArrayListUnmanaged(TypedVal) = .empty,
-    active_readers: u32 = 0,
+const OverflowRegFrame = struct {
+    regs: []TypedVal,
+    prev: ?*OverflowRegFrame = null,
 };
 
-const SpanRec = struct {
-    array_idx: u32,
-    start: u32,
-    len: u32,
-    live: bool = true,
-};
+// ============================================================================
+// Strict IEEE-754 Float Helpers (NO FMA contraction, canonical quiet NaN)
+// ============================================================================
+fn canonF64(v: f64) u64 {
+    if (std.math.isNan(v)) return CANON_NAN_F64;
+    return @bitCast(v);
+}
 
-/// Persistent VM Instance owning module globals, closures, arrays, spans, strings,
-/// and inline caches across multiple calls/frames. Registers a live GC HandleHook so
-/// every heap reference inside globals, closures, arrays, and active exceptions is
-/// traced and relocated across minor/major collections (zero UAF!).
+fn canonF32(v: f32) u32 {
+    if (std.math.isNan(v)) return CANON_NAN_F32;
+    return @bitCast(v);
+}
+
+fn strictAddF64(a: f64, b: f64) u64 {
+    @setFloatMode(.strict);
+    return canonF64(a + b);
+}
+fn strictSubF64(a: f64, b: f64) u64 {
+    @setFloatMode(.strict);
+    return canonF64(a - b);
+}
+fn strictMulF64(a: f64, b: f64) u64 {
+    @setFloatMode(.strict);
+    return canonF64(a * b);
+}
+fn strictDivF64(a: f64, b: f64) u64 {
+    @setFloatMode(.strict);
+    return canonF64(a / b);
+}
+fn strictRemF64(a: f64, b: f64) u64 {
+    @setFloatMode(.strict);
+    return canonF64(@rem(a, b));
+}
+fn strictNegF64(a: f64) u64 {
+    @setFloatMode(.strict);
+    return canonF64(-a);
+}
+
+fn strictAddF32(a: f32, b: f32) u32 {
+    @setFloatMode(.strict);
+    return canonF32(a + b);
+}
+fn strictSubF32(a: f32, b: f32) u32 {
+    @setFloatMode(.strict);
+    return canonF32(a - b);
+}
+fn strictMulF32(a: f32, b: f32) u32 {
+    @setFloatMode(.strict);
+    return canonF32(a * b);
+}
+fn strictDivF32(a: f32, b: f32) u32 {
+    @setFloatMode(.strict);
+    return canonF32(a / b);
+}
+fn strictRemF32(a: f32, b: f32) u32 {
+    @setFloatMode(.strict);
+    return canonF32(@rem(a, b));
+}
+fn strictNegF32(a: f32) u32 {
+    @setFloatMode(.strict);
+    return canonF32(-a);
+}
+
+/// Exact ECMAScript / TypeScript `Math.round(x)` (ties toward +Infinity, preserves -0.0).
+fn strictJsRoundF64(x: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(x) or std.math.isInf(x) or x == 0.0) return x;
+    if (x > -0.5 and x < 0.0) return -0.0;
+    if (x >= 0.0 and x < 0.5) return 0.0;
+    if (@abs(x) >= 4503599627370496.0) return x;
+    const f = @floor(x);
+    if (x - f >= 0.5) return f + 1.0;
+    return f;
+}
+
+/// Persistent VM Instance owning contiguous register stack, globals, frame-scoped borrow stack,
+/// and inline caches. ALL heap objects (class instances, arrays, strings, closures, envs, maps,
+/// sets, spans, boxed values) live under `GenGc` with ZERO permanent pinning!
 pub const VmInstance = struct {
     rt: *rt_mod.R06Runtime,
     mod: *const bc.VerifiedModule,
@@ -329,17 +546,31 @@ pub const VmInstance = struct {
     call_stack_len: usize = 0,
     call_stack: [64]u32 = [_]u32{0} ** 64,
     alloc_counter: u32 = 0,
-    closures: std.ArrayListUnmanaged(ClosureRec) = .empty,
-    arrays: std.ArrayListUnmanaged(ArrayRec) = .empty,
-    spans: std.ArrayListUnmanaged(SpanRec) = .empty,
-    strings: std.ArrayListUnmanaged([]u16) = .empty,
+
+    // Contiguous register stack (zero per-call heap allocation) + rare overflow chain
+    reg_stack: []TypedVal,
+    sp: usize = 0,
+    overflow_frame_top: ?*OverflowRegFrame = null,
+
+    // Frame-scoped active Span/ReadSpan borrow stack (auto-released on return, throw, and trap!)
+    active_borrows: std.ArrayListUnmanaged(?*gc_mod.GcObject) = .empty,
+
+    // Registered ECS chunk contexts for v3 `ecs_col_get` / `ecs_col_set`
+    ecs_chunks: std.ArrayListUnmanaged(*const EcsChunkContext) = .empty,
+
+    // Validity-bound Field & Method Inline Caches
     field_caches: [64]FieldInlineCache = [_]FieldInlineCache{.{}} ** 64,
+    method_caches: [64]MethodInlineCache = [_]MethodInlineCache{.{}} ** 64,
+    code_version_epoch: u64 = 1,
+
     globals: []TypedVal,
     global_init: []bool,
     hook_attached: bool = false,
 
-    // Live FunctionCell hot-reload table (supports arbitrary TypedVal signatures,
-    // both verified bytecode tier and native DLL/SO tier, with rollback & delayed leases)
+    // Zero-circular-import R09 HotReloadRuntime dispatch hook
+    hot_dispatch_hook: ?HotDispatchHook = null,
+
+    // Existing hot-reload table (preserved for tsfg-runtime-cli compatibility until M4 merge)
     hot_slots: []HotPatchSlot = &.{},
     owned_patch_mods: std.ArrayListUnmanaged(OwnedPatchMod) = .empty,
     owned_native_patches: std.ArrayListUnmanaged(OwnedNativePatch) = .empty,
@@ -375,12 +606,18 @@ pub const VmInstance = struct {
     }
 
     fn init(rt: *rt_mod.R06Runtime, mod: *const bc.VerifiedModule, caps: *rt_mod.CapabilityTable, limits: RequestLimits) !VmInstance {
+        const rstack = try rt.allocator.alloc(TypedVal, DEFAULT_REG_STACK_SLOTS);
+        errdefer rt.allocator.free(rstack);
+        @memset(rstack, TypedVal.undef());
+
         const g = try rt.allocator.alloc(TypedVal, mod.global_count);
         errdefer rt.allocator.free(g);
         @memset(g, TypedVal.undef());
+
         const gi = try rt.allocator.alloc(bool, mod.global_count);
         errdefer rt.allocator.free(gi);
         @memset(gi, false);
+
         const slots = try rt.allocator.alloc(HotPatchSlot, mod.functions.len);
         errdefer rt.allocator.free(slots);
         for (slots, 0..) |*sl, idx| {
@@ -399,6 +636,7 @@ pub const VmInstance = struct {
             .caps = caps,
             .limits = limits,
             .fuel = limits.semantic_fuel,
+            .reg_stack = rstack,
             .globals = g,
             .global_init = gi,
             .hot_slots = slots,
@@ -414,35 +652,45 @@ pub const VmInstance = struct {
         self.hook_attached = true;
     }
 
+    /// Visits ONLY genuinely live roots: globals, active contiguous/overflow register frames,
+    /// active frame-scoped span borrows, and active propagating exception. Zero permanent pinning!
     fn visitVmRoots(ctx: *anyopaque, updater: *const fn (*gc_mod.GenGc, *?*gc_mod.GcObject) gc_mod.GcError!void, gc: *gc_mod.GenGc) gc_mod.GcError!void {
         const self: *VmInstance = @ptrCast(@alignCast(ctx));
-        // 1. Module globals
+        // 1. Live module globals
         for (self.globals) |*gv| {
-            if (gv.tag == .ref and gv.obj_ptr != null) {
+            if (gv.tag.isManagedRef() and gv.obj_ptr != null) {
                 try updater(gc, &gv.obj_ptr);
             }
         }
-        // 2. Closure captured environment objects
-        for (self.closures.items) |*cl| {
-            if (cl.env_obj != null) {
-                try updater(gc, &cl.env_obj);
+        // 2. Active contiguous register stack slice (updated IN PLACE!)
+        for (self.reg_stack[0..self.sp]) |*reg| {
+            if (reg.tag.isManagedRef() and reg.obj_ptr != null) {
+                try updater(gc, &reg.obj_ptr);
             }
         }
-        // 3. Array elements holding heap references
-        for (self.arrays.items) |*arr| {
-            for (arr.items.items) |*elem| {
-                if (elem.tag == .ref and elem.obj_ptr != null) {
-                    try updater(gc, &elem.obj_ptr);
+        // 3. Rare overflow register frames
+        var ov = self.overflow_frame_top;
+        while (ov) |frame| : (ov = frame.prev) {
+            for (frame.regs) |*reg| {
+                if (reg.tag.isManagedRef() and reg.obj_ptr != null) {
+                    try updater(gc, &reg.obj_ptr);
                 }
             }
         }
-        // 4. Active propagating exception object
-        if (self.exc_active and self.exc_val.tag == .ref and self.exc_val.obj_ptr != null) {
+        // 4. Active frame-scoped span borrows (popped immediately on frame return/throw/trap!)
+        for (self.active_borrows.items) |*sp_slot| {
+            if (sp_slot.* != null) {
+                try updater(gc, sp_slot);
+            }
+        }
+        // 5. Active propagating exception object
+        if (self.exc_active and self.exc_val.tag.isManagedRef() and self.exc_val.obj_ptr != null) {
             try updater(gc, &self.exc_val.obj_ptr);
         }
     }
 
     fn deinitInternal(self: *VmInstance) void {
+        self.releaseFrameBorrows(0);
         if (self.hook_attached) {
             self.rt.gc.unregisterHandleHook(self);
             self.hook_attached = false;
@@ -461,31 +709,53 @@ pub const VmInstance = struct {
             self.rt.allocator.destroy(pm.mod_ptr);
         }
         self.owned_patch_mods.deinit(self.rt.allocator);
-        for (self.arrays.items) |*a| a.items.deinit(self.rt.allocator);
-        self.arrays.deinit(self.rt.allocator);
-        self.spans.deinit(self.rt.allocator);
-        for (self.strings.items) |s| self.rt.allocator.free(s);
-        self.strings.deinit(self.rt.allocator);
-        self.closures.deinit(self.rt.allocator);
+        self.active_borrows.deinit(self.rt.allocator);
+        self.ecs_chunks.deinit(self.rt.allocator);
+        self.rt.allocator.free(self.reg_stack);
         self.rt.allocator.free(self.globals);
         self.rt.allocator.free(self.global_init);
     }
 
+    pub fn invalidateInlineCaches(self: *VmInstance) void {
+        self.code_version_epoch +%= 1;
+        if (self.code_version_epoch == 0) self.code_version_epoch = 1;
+        for (&self.field_caches) |*fc| fc.invalidate();
+        for (&self.method_caches) |*mc| mc.invalidate();
+    }
+
+    fn effectiveCodeVersion(self: *const VmInstance, active_mod: *const bc.VerifiedModule) u64 {
+        const hook_ver: u64 = if (self.hot_dispatch_hook) |h|
+            (if (h.version_fn) |vf| vf(h.ctx) else 0)
+        else
+            0;
+        const mixed = active_mod.code_version ^ (self.code_version_epoch *% 0x9e3779b97f4a7c15) ^ (hook_ver *% 0xbf58476d1ce4e5b9);
+        return if (mixed == 0) 1 else mixed;
+    }
+
+    pub fn registerEcsChunk(self: *VmInstance, ctx: *const EcsChunkContext) !u32 {
+        const idx: u32 = @intCast(self.ecs_chunks.items.len);
+        try self.ecs_chunks.append(self.rt.allocator, ctx);
+        return idx;
+    }
+
+    pub fn clearEcsChunks(self: *VmInstance) void {
+        self.ecs_chunks.clearRetainingCapacity();
+    }
+
+    fn releaseFrameBorrows(self: *VmInstance, mark: usize) void {
+        while (self.active_borrows.items.len > mark) {
+            if (self.active_borrows.pop().?) |sp| {
+                rt_mod.R06Runtime.spanRelease(sp);
+            }
+        }
+    }
+
     pub fn registerFunctionContract(self: *VmInstance, fn_idx: u32, contract: PatchContract) HotPatchError!void {
         if (fn_idx >= self.hot_slots.len) return error.InvalidFunctionIndex;
-        // Validate all non-empty digests before mutating slot so registration is atomic.
-        if (contract.sig_hash.len > 0 and !r04_id.isValidDigest(contract.sig_hash)) {
-            return error.SignatureMismatch;
-        }
-        if (contract.effect_hash.len > 0 and !r04_id.isValidDigest(contract.effect_hash)) {
-            return error.ContractMismatch;
-        }
-        if (contract.capture_layout_hash.len > 0 and !r04_id.isValidDigest(contract.capture_layout_hash)) {
-            return error.ContractMismatch;
-        }
-        if (contract.static_schema_hash.len > 0 and !r04_id.isValidDigest(contract.static_schema_hash)) {
-            return error.StaticSchemaMismatch;
-        }
+        if (contract.sig_hash.len > 0 and !r04_id.isValidDigest(contract.sig_hash)) return error.SignatureMismatch;
+        if (contract.effect_hash.len > 0 and !r04_id.isValidDigest(contract.effect_hash)) return error.ContractMismatch;
+        if (contract.capture_layout_hash.len > 0 and !r04_id.isValidDigest(contract.capture_layout_hash)) return error.ContractMismatch;
+        if (contract.static_schema_hash.len > 0 and !r04_id.isValidDigest(contract.static_schema_hash)) return error.StaticSchemaMismatch;
         const slot = &self.hot_slots[fn_idx];
         if (contract.sig_hash.len > 0) {
             @memcpy(&slot.sig_hash, contract.sig_hash);
@@ -515,7 +785,6 @@ pub const VmInstance = struct {
             return error.InvalidFunctionIndex;
         }
         const slot = &self.hot_slots[fn_idx];
-        // Fail closed: require valid non-empty target triple, ABI hash, and static schema hash.
         if (contract.target_triple.len == 0 or !std.mem.eql(u8, contract.target_triple, platform.TARGET_NAME)) {
             self.total_hot_rejections += 1;
             return error.TargetTripleMismatch;
@@ -585,6 +854,7 @@ pub const VmInstance = struct {
             slot.has_static_schema = true;
         }
         self.total_hot_patches += 1;
+        self.invalidateInlineCaches();
     }
 
     fn isPatchModReferenced(self: *const VmInstance, mod_ptr: *const bc.VerifiedModule) bool {
@@ -594,8 +864,12 @@ pub const VmInstance = struct {
                 if (h.patch_mod == mod_ptr) return true;
             }
         }
-        for (self.closures.items) |cl| {
-            if (cl.owner_mod == mod_ptr) return true;
+        const raw_ptr = @intFromPtr(mod_ptr);
+        for (self.rt.gc.young.items) |o| {
+            if (o.kind == .closure_obj and o.scalars.len >= 2 and o.scalars[1] == raw_ptr) return true;
+        }
+        for (self.rt.gc.old.items) |o| {
+            if (o.kind == .closure_obj and o.scalars.len >= 2 and o.scalars[1] == raw_ptr) return true;
         }
         return false;
     }
@@ -618,8 +892,6 @@ pub const VmInstance = struct {
         return false;
     }
 
-    /// Epoch reclamation: unload retired native DLL/.so libraries and bytecode modules
-    /// once no slot holds an active frame or rollback reference to them.
     pub fn reclaimRetiredPatches(self: *VmInstance) u64 {
         if (self.anyActiveHotFrames()) return 0;
         var reclaimed: u64 = 0;
@@ -693,7 +965,6 @@ pub const VmInstance = struct {
             self.total_hot_rejections += 1;
             return error.ArityMismatch;
         }
-        // contracts/native-patch.md: forbidDataMigration=true — reject any static global schema or digest mismatch.
         if (mod_ptr.global_count != self.mod.global_count or !std.mem.eql(u8, &mod_ptr.static_schema_hash, &self.mod.static_schema_hash)) {
             mod_ptr.deinit();
             self.rt.allocator.destroy(mod_ptr);
@@ -724,7 +995,6 @@ pub const VmInstance = struct {
         io: std.Io,
     ) HotPatchError!void {
         const slot = try self.validatePatchContract(fn_idx, contract, code_version);
-        // Fail closed: native patch admission requires an exact 71-byte sha256 digest.
         if (expected_sha256.len != DIGEST_LEN) {
             self.total_hot_rejections += 1;
             return error.DigestMismatch;
@@ -762,7 +1032,7 @@ pub const VmInstance = struct {
         const create_fn: NativeAotCreateFn = @ptrCast(@alignCast(create_raw));
         const destroy_fn: NativeAotDestroyFn = @ptrCast(@alignCast(destroy_raw));
         const entry_fn: NativeGenericTypedFn = @ptrCast(@alignCast(fn_raw));
-        // Fail closed: verify DLL-embedded ABI hash, static schema hash, and module global count.
+
         const dll_abi_raw = platform.lookupSymbol(handle, "tsfg_aot_abi_hash") orelse {
             self.total_hot_rejections += 1;
             return error.AbiHashMismatch;
@@ -882,12 +1152,12 @@ pub const VmInstance = struct {
         if (slot.history.items.len == 0) return error.NoRollbackHistory;
         const discarded = slot.current;
         var restored = slot.history.pop().?;
-        // contracts/native-patch.md: codeVersion is strictly monotonic u64 > 0 even across rollbacks.
         restored.code_version = discarded.code_version + 1;
         slot.current = restored;
         self.markEntryRetired(discarded);
         _ = self.reclaimRetiredPatches();
         self.total_hot_rollbacks += 1;
+        self.invalidateInlineCaches();
         return restored.code_version;
     }
 
@@ -935,8 +1205,8 @@ pub const VmInstance = struct {
         }
         if (rv.tag == .string) {
             if (out_str_utf8) |dst_buf| {
-                if (self.getString(rv)) |units| {
-                    const utf8 = std.unicode.utf16LeToUtf8Alloc(self.rt.allocator, units) catch null;
+                if (getStringObj(rv)) |sobj| {
+                    const utf8 = rt_mod.stringToLossyUtf8Alloc(self.rt.allocator, sobj) catch null;
                     if (utf8) |u8s| {
                         defer self.rt.allocator.free(u8s);
                         dst_buf.appendSlice(self.rt.allocator, u8s) catch {};
@@ -954,15 +1224,20 @@ pub const VmInstance = struct {
     }
 
     pub fn allocString(self: *VmInstance, units: []const u16) !TypedVal {
-        const copy = try self.rt.allocator.dupe(u16, units);
-        errdefer self.rt.allocator.free(copy);
-        try self.strings.append(self.rt.allocator, copy);
-        return TypedVal.fromString(self.strings.items.len);
+        const obj = try self.rt.allocStringU16(units);
+        return TypedVal.fromStringObj(obj);
     }
 
-    pub fn getString(self: *const VmInstance, v: TypedVal) ?[]const u16 {
-        if (v.tag != .string or v.payload == 0 or v.payload > self.strings.items.len) return null;
-        return self.strings.items[@intCast(v.payload - 1)];
+    pub fn allocStringUtf8(self: *VmInstance, utf8: []const u8) !TypedVal {
+        const obj = try self.rt.allocStringUtf8(utf8);
+        return TypedVal.fromStringObj(obj);
+    }
+
+    pub fn getStringObj(v: TypedVal) ?*gc_mod.GcObject {
+        if (v.tag != .string) return null;
+        const obj = v.obj_ptr orelse return null;
+        if (obj.kind != .string_obj) return null;
+        return obj;
     }
 
     fn asNumF64(v: TypedVal) f64 {
@@ -1000,44 +1275,14 @@ pub const VmInstance = struct {
         }
     }
 
-    fn canonF64(v: f64) u64 {
-        if (std.math.isNan(v)) return CANON_NAN_F64;
-        return @bitCast(v);
-    }
-
-    fn canonF32(v: f32) u32 {
-        if (std.math.isNan(v)) return CANON_NAN_F32;
-        return @bitCast(v);
-    }
-
-    fn syncRootsFromRegs(regs: []const TypedVal, roots: []gc_mod.RootSlot) void {
-        for (regs, 0..) |r, i| {
-            if (r.tag == .ref and r.obj_ptr != null) {
-                roots[i] = .{ .kind = .live_ref, .ptr = r.obj_ptr };
-            } else {
-                roots[i] = .{ .kind = .scalar, .ptr = null };
-            }
-        }
-    }
-
-    fn syncRegsFromRoots(regs: []TypedVal, roots: []const gc_mod.RootSlot) void {
-        for (roots, 0..) |slot, i| {
-            if (slot.kind == .live_ref and slot.ptr != null) {
-                regs[i].obj_ptr = slot.ptr;
-            }
-        }
-    }
-
-    fn maybeGcSafepoint(self: *VmInstance, regs: []TypedVal, roots: []gc_mod.RootSlot, force: bool, span: bc.SourceSpan) void {
+    fn maybeGcSafepoint(self: *VmInstance, force: bool, span: bc.SourceSpan) void {
         self.alloc_counter += 1;
         const trigger = force or (self.limits.gc_stress_interval > 0 and (self.alloc_counter % self.limits.gc_stress_interval == 0));
         if (!trigger) return;
-        syncRootsFromRegs(regs, roots);
         self.rt.gc.collectMinor() catch {
             self.setAbort("r05-execution-abort-oom", span);
             return;
         };
-        syncRegsFromRoots(regs, roots);
     }
 
     fn recordDebugPause(self: *VmInstance, hook: *DebugHook, fn_idx: u32, pc: u32, span: bc.SourceSpan, regs: []const TypedVal) void {
@@ -1073,12 +1318,11 @@ pub const VmInstance = struct {
         hook.events.append(self.rt.allocator, ev) catch {};
     }
 
-    /// Matches `runtime/common-execution-engine.zig` `TrapCode` enum (1..13) 1:1.
     fn mapNativeTrapCode(code: u32) []const u8 {
         return switch (code) {
             1 => "r01-t-fuel",
             2 => "r01-t-depth",
-            3 => "r01-t-div-zero",
+            3 => "r01-t-divide-zero",
             4 => "r01-t-bounds",
             5 => "r01-t-borrow-conflict",
             6 => "r01-t-span-expired",
@@ -1088,6 +1332,9 @@ pub const VmInstance = struct {
             10 => "r01-t-tdz",
             11 => "r01-t-narrow",
             13 => "r01-t-invalid-handle",
+            14 => "r01-t-remainder-zero",
+            15 => "r01-t-shift-count",
+            16 => "r01-t-invalid-utf8",
             else => "r01-t-native-trap",
         };
     }
@@ -1120,13 +1367,26 @@ pub const VmInstance = struct {
                 self.globals[gi] = sv;
                 self.global_init[gi] = true;
             } else if (std.enums.fromInt(ValTag, nt)) |vt| {
-                if (vt != .ref and vt != .array and vt != .span and vt != .closure) {
+                if (!vt.isManagedRef()) {
                     self.globals[gi] = .{ .tag = vt, .payload = np };
                     self.global_init[gi] = true;
                 }
             }
         }
         return true;
+    }
+
+    fn applyHotDispatchResult(self: *VmInstance, res: HotDispatchResult, span: bc.SourceSpan) TypedVal {
+        if (res.trapped) {
+            self.setTrap(if (res.trap_code.len > 0) res.trap_code else "r09-hot-trap", "r09-hot-dispatch", span);
+            return TypedVal.undef();
+        }
+        if (res.threw) {
+            self.exc_active = true;
+            self.exc_val = res.exc_val;
+            return TypedVal.undef();
+        }
+        return res.value;
     }
 
     fn execFunction(self: *VmInstance, fn_idx: u32, args: []const TypedVal) TypedVal {
@@ -1146,7 +1406,6 @@ pub const VmInstance = struct {
                         self.setTrap("r01-t-depth", "r01-depth", self.mod.functions[fn_idx].cold_spans[0]);
                         return TypedVal.undef();
                     }
-                    // Remaining budget includes the native entry frame itself (`tsfg_eng_enter` consumes 1 depth).
                     const remaining_depth = self.limits.call_depth -| self.depth;
                     self.depth += 1;
                     defer self.depth -= 1;
@@ -1154,7 +1413,6 @@ pub const VmInstance = struct {
                     if (entry.native_clear_call_state) |clr| {
                         clr(ctx, self.fuel, remaining_depth);
                     }
-                    // Synchronize persistent VM globals into the native patch engine before entry.
                     if (entry.native_global_count) |gcnt_fn| {
                         if (entry.native_global_set) |gset_fn| {
                             const ng = @min(@as(usize, gcnt_fn(ctx)), self.globals.len);
@@ -1163,12 +1421,16 @@ pub const VmInstance = struct {
                                 const gv = self.globals[gi];
                                 if (gv.tag == .string) {
                                     if (entry.native_str_from_u16) |mk_str| {
-                                        if (self.getString(gv)) |units| {
-                                            const nh = mk_str(ctx, units.ptr, @intCast(units.len));
-                                            gset_fn(ctx, @intCast(gi), @intFromEnum(ValTag.string), nh);
+                                        if (getStringObj(gv)) |sobj| {
+                                            const units = rt_mod.stringDecodeU16Alloc(self.rt.allocator, sobj) catch null;
+                                            if (units) |u16s| {
+                                                defer self.rt.allocator.free(u16s);
+                                                const nh = mk_str(ctx, u16s.ptr, @intCast(u16s.len));
+                                                gset_fn(ctx, @intCast(gi), @intFromEnum(ValTag.string), nh);
+                                            }
                                         }
                                     }
-                                } else if (gv.tag != .ref and gv.tag != .array and gv.tag != .span and gv.tag != .closure) {
+                                } else if (!gv.tag.isManagedRef()) {
                                     gset_fn(ctx, @intCast(gi), @intFromEnum(gv.tag), gv.payload);
                                 }
                             }
@@ -1183,15 +1445,19 @@ pub const VmInstance = struct {
                     var arg_pays: [32]u64 = [_]u64{0} ** 32;
                     const argc: usize = args.len;
                     for (0..argc) |i| {
-                        // Fail closed before cross-heap handle aliasing for non-marshaled heap handles.
-                        if (args[i].tag == .ref or args[i].tag == .array or args[i].tag == .span or args[i].tag == .closure) {
+                        if (args[i].tag.isManagedRef() and args[i].tag != .string) {
                             self.setTrap("r09-native-abi-unsupported", "r09-native-boundary", self.mod.functions[fn_idx].cold_spans[0]);
                             return TypedVal.undef();
                         }
                         arg_tags[i] = @intFromEnum(args[i].tag);
                         if (args[i].tag == .string) {
                             if (entry.native_str_from_u16) |mk_str| {
-                                if (self.getString(args[i])) |units| {
+                                if (getStringObj(args[i])) |sobj| {
+                                    const units = rt_mod.stringDecodeU16Alloc(self.rt.allocator, sobj) catch {
+                                        self.setAbort("r05-execution-abort-oom", .{ .start = 0, .end = 0 });
+                                        return TypedVal.undef();
+                                    };
+                                    defer self.rt.allocator.free(units);
                                     arg_pays[i] = mk_str(ctx, units.ptr, @intCast(units.len));
                                 } else {
                                     arg_pays[i] = 0;
@@ -1207,9 +1473,6 @@ pub const VmInstance = struct {
                     var out_pay: u64 = 0;
                     entry.native_fn.?(ctx, &out_tag, &out_pay, @intCast(argc), &arg_tags, &arg_pays);
 
-                    // Snapshot trap/exception before post-sync (clear_call_state is NOT called here,
-                    // and global_get_tag/payload inspect globals directly when trap==none; temporarily
-                    // preserve trap/exc status and sync globals unconditionally so prior mutations survive!).
                     const native_tc: u32 = if (entry.native_trap) |trap_fn| trap_fn(ctx) else 0;
                     const native_has_exc: bool = if (entry.native_has_exc) |exc_fn| (exc_fn(ctx) != 0) else false;
                     var exc_val: TypedVal = TypedVal.undef();
@@ -1226,24 +1489,18 @@ pub const VmInstance = struct {
                             }
                         } else {
                             const parsed_etag = std.enums.fromInt(ValTag, etag) orelse .@"undefined";
-                            if (parsed_etag == .ref or parsed_etag == .array or parsed_etag == .span or parsed_etag == .closure) {
+                            if (parsed_etag.isManagedRef()) {
                                 exc_unsupported = true;
                             } else {
-                                exc_val = .{
-                                    .tag = parsed_etag,
-                                    .payload = epay,
-                                };
+                                exc_val = .{ .tag = parsed_etag, .payload = epay };
                             }
                         }
                     }
 
-                    // Always clear native trap/exc before post-sync so mutated globals are preserved even on trap/throw/OOM.
                     if (native_tc != 0 or native_has_exc) {
                         if (entry.native_clear_call_state) |clr| clr(ctx, self.fuel, self.limits.call_depth);
                     }
-                    if (!self.syncGlobalsFromNative(entry, ctx)) {
-                        return TypedVal.undef();
-                    }
+                    if (!self.syncGlobalsFromNative(entry, ctx)) return TypedVal.undef();
                     if (exc_oom) {
                         self.setAbort("r05-execution-abort-oom", .{ .start = 0, .end = 0 });
                         return TypedVal.undef();
@@ -1252,8 +1509,6 @@ pub const VmInstance = struct {
                         self.setTrap("r09-native-abi-unsupported", "r09-native-boundary", self.mod.functions[fn_idx].cold_spans[0]);
                         return TypedVal.undef();
                     }
-
-                    // Propagate native trap/OOM abort or managed language exception (ADR-0017).
                     if (native_tc == 12) {
                         self.setAbort("r05-execution-abort-oom", .{ .start = 0, .end = 0 });
                         return TypedVal.undef();
@@ -1275,18 +1530,201 @@ pub const VmInstance = struct {
                         };
                     }
                     const parsed_out_tag = std.enums.fromInt(ValTag, out_tag) orelse .@"undefined";
-                    if (parsed_out_tag == .ref or parsed_out_tag == .array or parsed_out_tag == .span or parsed_out_tag == .closure) {
+                    if (parsed_out_tag.isManagedRef()) {
                         self.setTrap("r09-native-abi-unsupported", "r09-native-boundary", self.mod.functions[fn_idx].cold_spans[0]);
                         return TypedVal.undef();
                     }
-                    return .{
-                        .tag = parsed_out_tag,
-                        .payload = out_pay,
-                    };
+                    return .{ .tag = parsed_out_tag, .payload = out_pay };
                 },
             }
         }
         return self.execFunctionInModule(self.mod, fn_idx, args);
+    }
+
+    fn evalConvScalar(self: *VmInstance, val: TypedVal, conv: bc.ConvCode, span: bc.SourceSpan) TypedVal {
+        @setFloatMode(.strict);
+        switch (conv) {
+            .checked_to_i8, .checked_to_i16, .checked_to_i32, .checked_to_i64, .checked_to_u8, .checked_to_u16, .checked_to_u32, .checked_to_u64 => {
+                if (val.tag == .f64 or val.tag == .f32) {
+                    const f = val.asF64();
+                    if (std.math.isNan(f) or std.math.isInf(f)) {
+                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        return TypedVal.undef();
+                    }
+                    const t = @trunc(f);
+                    return switch (conv) {
+                        .checked_to_i8 => if (t < -128.0 or t > 127.0) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromI32(@intFromFloat(t)),
+                        .checked_to_i16 => if (t < -32768.0 or t > 32767.0) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromI32(@intFromFloat(t)),
+                        .checked_to_i32 => if (t < -2147483648.0 or t > 2147483647.0) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromI32(@intFromFloat(t)),
+                        .checked_to_i64 => if (t < -9223372036854775808.0 or t >= 9223372036854775808.0) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromI64(@intFromFloat(t)),
+                        .checked_to_u8 => if (t < 0.0 or t > 255.0) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromU32(@intFromFloat(t)),
+                        .checked_to_u16 => if (t < 0.0 or t > 65535.0) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromU32(@intFromFloat(t)),
+                        .checked_to_u32 => if (t < 0.0 or t > 4294967295.0) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromU32(@intFromFloat(t)),
+                        .checked_to_u64 => if (t < 0.0 or t >= 18446744073709551616.0) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromU64(@intFromFloat(t)),
+                        else => unreachable,
+                    };
+                }
+                if (val.tag == .u64) {
+                    const u = val.payload;
+                    return switch (conv) {
+                        .checked_to_i8 => if (u > 127) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromI32(@intCast(u)),
+                        .checked_to_i16 => if (u > 32767) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromI32(@intCast(u)),
+                        .checked_to_i32 => if (u > 2147483647) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromI32(@intCast(u)),
+                        .checked_to_i64 => if (u > @as(u64, std.math.maxInt(i64))) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromI64(@intCast(u)),
+                        .checked_to_u8 => if (u > 255) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromU32(@intCast(u)),
+                        .checked_to_u16 => if (u > 65535) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromU32(@intCast(u)),
+                        .checked_to_u32 => if (u > 4294967295) blk: {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            break :blk TypedVal.undef();
+                        } else TypedVal.fromU32(@intCast(u)),
+                        .checked_to_u64 => TypedVal.fromU64(u),
+                        else => unreachable,
+                    };
+                }
+                const iv = val.asI64();
+                return switch (conv) {
+                    .checked_to_i8 => if (iv < -128 or iv > 127) blk: {
+                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        break :blk TypedVal.undef();
+                    } else TypedVal.fromI32(@intCast(iv)),
+                    .checked_to_i16 => if (iv < -32768 or iv > 32767) blk: {
+                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        break :blk TypedVal.undef();
+                    } else TypedVal.fromI32(@intCast(iv)),
+                    .checked_to_i32 => if (iv < std.math.minInt(i32) or iv > std.math.maxInt(i32)) blk: {
+                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        break :blk TypedVal.undef();
+                    } else TypedVal.fromI32(@intCast(iv)),
+                    .checked_to_i64 => TypedVal.fromI64(iv),
+                    .checked_to_u8 => if (iv < 0 or iv > 255) blk: {
+                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        break :blk TypedVal.undef();
+                    } else TypedVal.fromU32(@intCast(iv)),
+                    .checked_to_u16 => if (iv < 0 or iv > 65535) blk: {
+                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        break :blk TypedVal.undef();
+                    } else TypedVal.fromU32(@intCast(iv)),
+                    .checked_to_u32 => if (iv < 0 or iv > 4294967295) blk: {
+                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        break :blk TypedVal.undef();
+                    } else TypedVal.fromU32(@intCast(iv)),
+                    .checked_to_u64 => if (iv < 0) blk: {
+                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        break :blk TypedVal.undef();
+                    } else TypedVal.fromU64(@intCast(iv)),
+                    else => unreachable,
+                };
+            },
+            .checked_to_f32 => {
+                const f = val.asF64();
+                const r: f32 = @floatCast(f);
+                // R01 §4.3: finite input rounding to +/-Inf traps!
+                if (!std.math.isNan(f) and !std.math.isInf(f) and std.math.isInf(r)) {
+                    self.setTrap("r01-t-narrow", "r01-conversions", span);
+                    return TypedVal.undef();
+                }
+                return TypedVal.fromF32Bits(canonF32(r));
+            },
+            .checked_to_f64 => return TypedVal.fromF64Bits(canonF64(val.asF64())),
+
+            .wrap_to_i8 => return TypedVal.fromI32(@as(i32, @as(i8, @bitCast(@as(u8, @truncate(val.payload)))))),
+            .wrap_to_i16 => return TypedVal.fromI32(@as(i32, @as(i16, @bitCast(@as(u16, @truncate(val.payload)))))),
+            .wrap_to_i32 => return TypedVal.fromI32(@bitCast(@as(u32, @truncate(val.payload)))),
+            .wrap_to_i64 => return TypedVal.fromI64(val.asI64()),
+            .wrap_to_u8 => return TypedVal.fromU32(@as(u32, @as(u8, @truncate(val.payload)))),
+            .wrap_to_u16 => return TypedVal.fromU32(@as(u32, @as(u16, @truncate(val.payload)))),
+            .wrap_to_u32 => return TypedVal.fromU32(@truncate(val.payload)),
+            .wrap_to_u64 => return TypedVal.fromU64(val.asU64()),
+
+            // Bit reinterpretations preserve exact raw bits (including non-canonical NaNs per R01 §4.3!)
+            .bits_f32_to_u32 => return TypedVal.fromU32(@truncate(val.payload)),
+            .bits_u32_to_f32 => return TypedVal.fromF32Bits(@truncate(val.payload)),
+            .bits_f64_to_u64 => return TypedVal.fromU64(val.payload),
+            .bits_u64_to_f64 => return TypedVal.fromF64Bits(val.payload),
+            .bits_f32_to_i32 => return TypedVal.fromI32(@bitCast(@as(u32, @truncate(val.payload)))),
+            .bits_i32_to_f32 => return TypedVal.fromF32Bits(@truncate(val.payload)),
+            .bits_f64_to_i64 => return TypedVal.fromI64(@bitCast(val.payload)),
+            .bits_i64_to_f64 => return TypedVal.fromF64Bits(val.payload),
+        }
+    }
+
+    fn formatValToString(self: *VmInstance, v: TypedVal, span: bc.SourceSpan) TypedVal {
+        if (v.tag == .string and v.obj_ptr != null) return v;
+        var buf: [128]u8 = undefined;
+        const text: []const u8 = switch (v.tag) {
+            .@"undefined" => "undefined",
+            .@"null" => "null",
+            .bool => if (v.payload != 0) "true" else "false",
+            .i32 => std.fmt.bufPrint(&buf, "{d}", .{v.asI32()}) catch "0",
+            .u32 => std.fmt.bufPrint(&buf, "{d}", .{v.asU32()}) catch "0",
+            .i64 => std.fmt.bufPrint(&buf, "{d}", .{v.asI64()}) catch "0",
+            .u64 => std.fmt.bufPrint(&buf, "{d}", .{v.payload}) catch "0",
+            .f32, .f64 => blk: {
+                const f = v.asF64();
+                if (std.math.isNan(f)) break :blk "NaN";
+                if (std.math.isPositiveInf(f)) break :blk "Infinity";
+                if (std.math.isNegativeInf(f)) break :blk "-Infinity";
+                if (f == 0.0) break :blk "0";
+                const iv: i64 = @intFromFloat(@trunc(f));
+                if (@abs(f) < 9007199254740992.0 and @as(f64, @floatFromInt(iv)) == f) {
+                    break :blk std.fmt.bufPrint(&buf, "{d}", .{iv}) catch "0";
+                }
+                break :blk std.fmt.bufPrint(&buf, "{d}", .{f}) catch "0";
+            },
+            .closure => "[Function]",
+            .map => "[object Map]",
+            .set => "[object Set]",
+            .array, .span => "[object Array]",
+            .ref => "[object Object]",
+            .string => "",
+        };
+        const obj = self.rt.allocStringUtf8(text) catch {
+            self.setAbort("r05-execution-abort-oom", span);
+            return TypedVal.undef();
+        };
+        return TypedVal.fromStringObj(obj);
     }
 
     fn execFunctionInModule(self: *VmInstance, active_mod: *const bc.VerifiedModule, fn_idx: u32, args: []const TypedVal) TypedVal {
@@ -1306,26 +1744,42 @@ pub const VmInstance = struct {
         self.depth += 1;
         defer self.depth -= 1;
 
-        const regs = self.rt.allocator.alloc(TypedVal, func.reg_count) catch {
-            self.setAbort("r05-execution-abort-oom", entry_span);
-            return TypedVal.undef();
+        // Carve contiguous register frame from `self.reg_stack` (zero heap churn!);
+        // fall back to linked overflow frame ONLY on extreme recursion depth.
+        const base_sp = self.sp;
+        var overflow_node: OverflowRegFrame = undefined;
+        var using_overflow = false;
+        const regs: []TypedVal = if (base_sp + func.reg_count <= self.reg_stack.len) blk: {
+            self.sp = base_sp + func.reg_count;
+            const slice = self.reg_stack[base_sp..self.sp];
+            @memset(slice, TypedVal.undef());
+            break :blk slice;
+        } else blk: {
+            const heap_regs = self.rt.allocator.alloc(TypedVal, func.reg_count) catch {
+                self.setAbort("r05-execution-abort-oom", entry_span);
+                return TypedVal.undef();
+            };
+            @memset(heap_regs, TypedVal.undef());
+            overflow_node = .{ .regs = heap_regs, .prev = self.overflow_frame_top };
+            self.overflow_frame_top = &overflow_node;
+            using_overflow = true;
+            break :blk heap_regs;
         };
-        defer self.rt.allocator.free(regs);
-        @memset(regs, TypedVal.undef());
+        defer {
+            if (using_overflow) {
+                self.overflow_frame_top = overflow_node.prev;
+                self.rt.allocator.free(overflow_node.regs);
+            } else {
+                @memset(self.reg_stack[base_sp..self.sp], TypedVal.undef());
+                self.sp = base_sp;
+            }
+        }
 
-        const root_slots = self.rt.allocator.alloc(gc_mod.RootSlot, func.reg_count) catch {
-            self.setAbort("r05-execution-abort-oom", entry_span);
-            return TypedVal.undef();
-        };
-        defer self.rt.allocator.free(root_slots);
-        @memset(root_slots, .{});
+        // Frame-scoped Span/ReadSpan borrow cleanup: ALWAYS runs on return, exception unwind, AND trap! (ADR-0017/0020)
+        const borrow_mark = self.active_borrows.items.len;
+        defer self.releaseFrameBorrows(borrow_mark);
 
         for (0..@min(args.len, func.param_count)) |i| regs[i] = args[i];
-        syncRootsFromRegs(regs, root_slots);
-
-        var root_frame = gc_mod.RootFrame{ .slots = root_slots };
-        self.rt.gc.pushRootFrame(&root_frame);
-        defer self.rt.gc.popRootFrame(&root_frame);
 
         const ops = if (self.limits.use_superinstructions) func.fused_ops else func.unfused_ops;
         var pc: usize = 0;
@@ -1399,18 +1853,19 @@ pub const VmInstance = struct {
                 .div_i32 => {
                     const a = regs[ins.a].asI32();
                     const b = regs[ins.b].asI32();
-                    if (b == 0 or (a == std.math.minInt(i32) and b == -1)) {
-                        self.setTrap("r01-t-div-zero", "r01-i32-div", span);
+                    if (b == 0) {
+                        self.setTrap("r01-t-divide-zero", "r01-division", span);
                         return TypedVal.undef();
                     }
-                    regs[ins.dst] = TypedVal.fromI32(@divTrunc(a, b));
+                    const res: i32 = if (a == std.math.minInt(i32) and b == -1) std.math.minInt(i32) else @divTrunc(a, b);
+                    regs[ins.dst] = TypedVal.fromI32(res);
                     pc += 1;
                 },
                 .rem_i32 => {
                     const a = regs[ins.a].asI32();
                     const b = regs[ins.b].asI32();
                     if (b == 0) {
-                        self.setTrap("r01-t-div-zero", "r01-i32-rem", span);
+                        self.setTrap("r01-t-remainder-zero", "r01-division", span);
                         return TypedVal.undef();
                     }
                     const res: i32 = if (a == std.math.minInt(i32) and b == -1) 0 else @rem(a, b);
@@ -1434,17 +1889,32 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .shl_i32 => {
-                    const s: u5 = @truncate(@as(u32, @bitCast(regs[ins.b].asI32())));
+                    const cnt = regs[ins.b].asI32();
+                    if (cnt < 0 or cnt >= 32) {
+                        self.setTrap("r01-t-shift-count", "r01-shifts", span);
+                        return TypedVal.undef();
+                    }
+                    const s: u5 = @intCast(cnt);
                     regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() << s);
                     pc += 1;
                 },
                 .shr_i32 => {
-                    const s: u5 = @truncate(@as(u32, @bitCast(regs[ins.b].asI32())));
+                    const cnt = regs[ins.b].asI32();
+                    if (cnt < 0 or cnt >= 32) {
+                        self.setTrap("r01-t-shift-count", "r01-shifts", span);
+                        return TypedVal.undef();
+                    }
+                    const s: u5 = @intCast(cnt);
                     regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() >> s);
                     pc += 1;
                 },
                 .ushr_i32 => {
-                    const s: u5 = @truncate(@as(u32, @bitCast(regs[ins.b].asI32())));
+                    const cnt = regs[ins.b].asI32();
+                    if (cnt < 0 or cnt >= 32) {
+                        self.setTrap("r01-t-shift-count", "r01-shifts", span);
+                        return TypedVal.undef();
+                    }
+                    const s: u5 = @intCast(cnt);
                     const u: u32 = @bitCast(regs[ins.a].asI32());
                     regs[ins.dst] = TypedVal.fromI32(@bitCast(u >> s));
                     pc += 1;
@@ -1466,19 +1936,19 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .add_f64 => {
-                    regs[ins.dst] = TypedVal.fromF64Bits(canonF64(regs[ins.a].asF64() + regs[ins.b].asF64()));
+                    regs[ins.dst] = TypedVal.fromF64Bits(strictAddF64(regs[ins.a].asF64(), regs[ins.b].asF64()));
                     pc += 1;
                 },
                 .sub_f64 => {
-                    regs[ins.dst] = TypedVal.fromF64Bits(canonF64(regs[ins.a].asF64() - regs[ins.b].asF64()));
+                    regs[ins.dst] = TypedVal.fromF64Bits(strictSubF64(regs[ins.a].asF64(), regs[ins.b].asF64()));
                     pc += 1;
                 },
                 .mul_f64 => {
-                    regs[ins.dst] = TypedVal.fromF64Bits(canonF64(regs[ins.a].asF64() * regs[ins.b].asF64()));
+                    regs[ins.dst] = TypedVal.fromF64Bits(strictMulF64(regs[ins.a].asF64(), regs[ins.b].asF64()));
                     pc += 1;
                 },
                 .div_f64 => {
-                    regs[ins.dst] = TypedVal.fromF64Bits(canonF64(regs[ins.a].asF64() / regs[ins.b].asF64()));
+                    regs[ins.dst] = TypedVal.fromF64Bits(strictDivF64(regs[ins.a].asF64(), regs[ins.b].asF64()));
                     pc += 1;
                 },
                 .lt_f64 => {
@@ -1492,12 +1962,15 @@ pub const VmInstance = struct {
                         .@"undefined", .@"null" => true,
                         .f32 => l.asF32() == r.asF32(),
                         .f64 => l.asF64() == r.asF64(),
-                        .ref => if (l.obj_ptr != null and r.obj_ptr != null) l.obj_ptr.?.id == r.obj_ptr.?.id else l.payload == r.payload,
                         .string => blk: {
-                            const sl = self.getString(l) orelse break :blk false;
-                            const sr = self.getString(r) orelse break :blk false;
-                            break :blk std.mem.eql(u16, sl, sr);
+                            const sl = getStringObj(l) orelse break :blk false;
+                            const sr = getStringObj(r) orelse break :blk false;
+                            break :blk rt_mod.stringEquals(sl, sr);
                         },
+                        .ref, .closure, .array, .span, .map, .set => if (l.obj_ptr != null and r.obj_ptr != null)
+                            l.obj_ptr.?.id == r.obj_ptr.?.id
+                        else
+                            l.obj_ptr == r.obj_ptr,
                         else => l.payload == r.payload,
                     };
                     regs[ins.dst] = TypedVal.fromBool(if (ins.imm32 != 0) !eq else eq);
@@ -1566,50 +2039,54 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .new_obj => {
-                    syncRootsFromRegs(regs, root_slots);
+                    const tid: u32 = @bitCast(ins.imm32);
+                    const obj_kind: gc_mod.ObjectKind = if (active_mod.findTypeEntry(tid)) |te|
+                        (if (te.kind == .value or te.kind == .struct_lit or te.kind == .tuple) .value_box else .class_instance)
+                    else
+                        .class_instance;
                     const field_count: usize = @max(@as(usize, ins.a) + @as(usize, ins.b), 1);
-                    const obj = self.rt.gc.alloc(@intCast(ins.imm32), .class_instance, 1 + 2 * field_count, field_count) catch {
+                    const obj = self.rt.gc.alloc(tid, obj_kind, 1 + 2 * field_count, field_count) catch {
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
-                    syncRegsFromRoots(regs, root_slots);
                     regs[ins.dst] = TypedVal.fromObj(obj);
-                    self.maybeGcSafepoint(regs, root_slots, false, span);
+                    self.maybeGcSafepoint(false, span);
                     pc += 1;
                 },
                 .new_obj_dyn => {
                     const tid: u64 = @intCast(@as(u32, @bitCast(regs[@intCast(ins.imm32)].asI32())));
-                    syncRootsFromRegs(regs, root_slots);
                     const field_count: usize = @max(@as(usize, ins.a), 1);
                     const obj = self.rt.gc.alloc(tid, .class_instance, 1 + 2 * field_count, field_count) catch {
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
-                    syncRegsFromRoots(regs, root_slots);
                     regs[ins.dst] = TypedVal.fromObj(obj);
-                    self.maybeGcSafepoint(regs, root_slots, false, span);
+                    self.maybeGcSafepoint(false, span);
                     pc += 1;
                 },
                 .clone_obj => {
-                    const src = regs[ins.a].obj_ptr orelse {
+                    const src0 = regs[ins.a].obj_ptr orelse {
                         self.setTrap("r01-t-invalid-handle", "r01-values", span);
                         return TypedVal.undef();
                     };
-                    syncRootsFromRegs(regs, root_slots);
-                    const dst_obj = self.rt.gc.alloc(src.type_id, src.kind, src.scalars.len, src.edges.len) catch {
+                    const dst_obj = self.rt.gc.allocFull(src0.type_id, src0.kind, src0.scalars.len, src0.edges.len, src0.bytes.len) catch {
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
-                    syncRegsFromRoots(regs, root_slots);
+                    // Re-read src after allocation in case minor GC relocated it!
                     const fresh_src = regs[ins.a].obj_ptr.?;
-                    @memcpy(dst_obj.scalars, fresh_src.scalars);
+                    if (fresh_src.scalars.len > 0) @memcpy(dst_obj.scalars, fresh_src.scalars);
+                    if (fresh_src.bytes.len > 0) @memcpy(dst_obj.bytes, fresh_src.bytes);
+                    dst_obj.aux_u32 = fresh_src.aux_u32;
+                    dst_obj.aux_u32_2 = fresh_src.aux_u32_2;
+                    dst_obj.aux_u64 = fresh_src.aux_u64;
                     for (fresh_src.edges, 0..) |e, ei| {
                         self.rt.gc.writeEdge(dst_obj, ei, e) catch {
                             self.setAbort("r05-execution-abort-oom", span);
                             return TypedVal.undef();
                         };
                     }
-                    regs[ins.dst] = TypedVal.fromObj(dst_obj);
+                    regs[ins.dst] = TypedVal.fromManaged(regs[ins.a].tag, dst_obj);
                     pc += 1;
                 },
                 .field_get => {
@@ -1618,17 +2095,17 @@ pub const VmInstance = struct {
                         return TypedVal.undef();
                     };
                     const cslot: usize = @intCast(@as(u32, @bitCast(ins.imm32)) % 64);
-                    _ = self.field_caches[cslot].lookup(active_mod.code_version, obj.type_id, ins.b);
+                    _ = self.field_caches[cslot].lookup(self.effectiveCodeVersion(active_mod), obj.type_id, ins.b);
                     const fidx: usize = ins.b;
                     if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
                         self.setTrap("r01-t-bounds", "r01-references", span);
                         return TypedVal.undef();
                     }
                     const raw_tag: u8 = @truncate(obj.scalars[1 + 2 * fidx]);
-                    const tag: ValTag = @enumFromInt(raw_tag);
+                    const tag: ValTag = std.enums.fromInt(ValTag, raw_tag) orelse .@"undefined";
                     const payload = obj.scalars[1 + 2 * fidx + 1];
-                    if (tag == .ref) {
-                        regs[ins.dst] = if (obj.edges[fidx]) |child| TypedVal.fromObj(child) else TypedVal.nullVal();
+                    if (tag.isManagedRef()) {
+                        regs[ins.dst] = if (obj.edges[fidx]) |child| TypedVal.fromManaged(tag, child) else TypedVal.nullVal();
                     } else {
                         regs[ins.dst] = .{ .tag = tag, .payload = payload };
                     }
@@ -1640,7 +2117,7 @@ pub const VmInstance = struct {
                         return TypedVal.undef();
                     };
                     const cslot: usize = @intCast(@as(u32, @bitCast(ins.imm32)) % 64);
-                    _ = self.field_caches[cslot].lookup(active_mod.code_version, obj.type_id, ins.b);
+                    _ = self.field_caches[cslot].lookup(self.effectiveCodeVersion(active_mod), obj.type_id, ins.b);
                     const fidx: usize = ins.b;
                     if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
                         self.setTrap("r01-t-bounds", "r01-references", span);
@@ -1649,40 +2126,141 @@ pub const VmInstance = struct {
                     const val = regs[ins.dst];
                     obj.scalars[1 + 2 * fidx] = @intFromEnum(val.tag);
                     obj.scalars[1 + 2 * fidx + 1] = val.payload;
-                    self.rt.gc.writeEdge(obj, fidx, if (val.tag == .ref) val.obj_ptr else null) catch {
+                    self.rt.gc.writeEdge(obj, fidx, if (val.tag.isManagedRef()) val.obj_ptr else null) catch {
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
                     pc += 1;
                 },
                 .make_closure => {
-                    const env_ptr = if (ins.a == 0xFFFF) null else regs[ins.a].obj_ptr;
-                    self.closures.append(self.rt.allocator, .{
-                        .owner_mod = active_mod,
-                        .fn_idx = @intCast(ins.imm32),
-                        .env_obj = env_ptr,
-                    }) catch {
+                    var env_slot: ?*gc_mod.GcObject = if (ins.a == 0xFFFF) null else regs[ins.a].obj_ptr;
+                    const cl_obj = self.rt.allocClosure(@intCast(ins.imm32), @intFromPtr(active_mod), &env_slot) catch {
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
-                    regs[ins.dst] = .{ .tag = .closure, .payload = self.closures.items.len };
+                    if (ins.a != 0xFFFF and env_slot != null) {
+                        regs[ins.a].obj_ptr = env_slot;
+                    }
+                    regs[ins.dst] = TypedVal.fromClosureObj(cl_obj);
+                    self.maybeGcSafepoint(false, span);
                     pc += 1;
                 },
                 .call_direct, .call_method => {
                     const callee_idx: u32 = @intCast(ins.imm32);
                     const slice = regs[ins.a .. ins.a + ins.b];
-                    syncRootsFromRegs(regs, root_slots);
-                    const rv = if (active_mod == self.mod)
-                        self.execFunction(callee_idx, slice)
-                    else if (self.mod.findFunctionIndex(active_mod.functions[callee_idx].function_id)) |base_idx| blk: {
-                        // Only redirect into FunctionCell when the callee itself was patched (`code_version > 1`);
-                        // unexported helpers compiled inside `active_mod` execute their updated patched body.
-                        if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
-                            break :blk self.execFunction(base_idx, slice);
+                    if (op_e == .call_method and ins.b > 0) {
+                        if (regs[ins.a].obj_ptr) |recv| {
+                            const mslot: usize = (pc *% 31 +% callee_idx) % self.method_caches.len;
+                            const eff_ver = self.effectiveCodeVersion(active_mod);
+                            if (self.method_caches[mslot].lookup(eff_ver, recv.type_id, callee_idx) == null) {
+                                self.method_caches[mslot].update(eff_ver, recv.type_id, callee_idx, callee_idx);
+                            }
                         }
-                        break :blk self.execFunctionInModule(active_mod, callee_idx, slice);
-                    } else self.execFunctionInModule(active_mod, callee_idx, slice);
-                    syncRegsFromRoots(regs, root_slots);
+                    }
+                    var rv: TypedVal = TypedVal.undef();
+                    var hook_handled = false;
+                    if (self.hot_dispatch_hook) |hook| {
+                        const hr = hook.dispatch_fn(hook.ctx, self, callee_idx, null, slice, false);
+                        if (hr.handled) {
+                            rv = self.applyHotDispatchResult(hr, span);
+                            hook_handled = true;
+                        }
+                    }
+                    if (!hook_handled) {
+                        rv = if (active_mod == self.mod)
+                            self.execFunction(callee_idx, slice)
+                        else if (self.mod.findFunctionIndex(active_mod.functions[callee_idx].function_id)) |base_idx| blk: {
+                            if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
+                                break :blk self.execFunction(base_idx, slice);
+                            }
+                            break :blk self.execFunctionInModule(active_mod, callee_idx, slice);
+                        } else self.execFunctionInModule(active_mod, callee_idx, slice);
+                    }
+                    if (self.failed) return TypedVal.undef();
+                    if (self.exc_active) {
+                        if (self.findExceptionHandler(func, pc)) |hpc| {
+                            pc = hpc;
+                            continue;
+                        }
+                        return TypedVal.undef();
+                    }
+                    regs[ins.dst] = rv;
+                    pc += 1;
+                },
+                .call_hot => {
+                    const cell_id: u32 = @intCast(ins.imm32);
+                    const slice = regs[ins.a .. ins.a + ins.b];
+                    var rv: TypedVal = TypedVal.undef();
+                    var hook_handled = false;
+                    if (self.hot_dispatch_hook) |hook| {
+                        const hr = hook.dispatch_fn(hook.ctx, self, cell_id, null, slice, true);
+                        if (hr.handled) {
+                            rv = self.applyHotDispatchResult(hr, span);
+                            hook_handled = true;
+                        }
+                    }
+                    if (!hook_handled) {
+                        if (cell_id >= self.mod.functions.len) {
+                            self.setTrap("r01-t-invalid-handle", "r09-hot-dispatch", span);
+                            return TypedVal.undef();
+                        }
+                        rv = self.execFunction(cell_id, slice);
+                    }
+                    if (self.failed) return TypedVal.undef();
+                    if (self.exc_active) {
+                        if (self.findExceptionHandler(func, pc)) |hpc| {
+                            pc = hpc;
+                            continue;
+                        }
+                        return TypedVal.undef();
+                    }
+                    regs[ins.dst] = rv;
+                    pc += 1;
+                },
+                .call_vtable => {
+                    const vslot: u32 = @intCast(ins.imm32);
+                    const recv = regs[ins.a].obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-references", span);
+                        return TypedVal.undef();
+                    };
+                    const eff_ver = self.effectiveCodeVersion(active_mod);
+                    const cache_idx: usize = (pc *% 31 +% vslot) % self.method_caches.len;
+                    const target_fn_idx: u32 = if (self.method_caches[cache_idx].lookup(eff_ver, recv.type_id, vslot)) |cached|
+                        cached
+                    else blk: {
+                        const te = active_mod.findTypeEntry(@intCast(recv.type_id)) orelse
+                            self.mod.findTypeEntry(@intCast(recv.type_id)) orelse {
+                            self.setTrap("r01-t-invalid-handle", "r01-references", span);
+                            return TypedVal.undef();
+                        };
+                        if (vslot >= te.vtable_fn_indices.len) {
+                            self.setTrap("r01-t-bounds", "r01-references", span);
+                            return TypedVal.undef();
+                        }
+                        const resolved = te.vtable_fn_indices[vslot];
+                        if (resolved == 0xFFFFFFFF or resolved >= active_mod.functions.len) {
+                            self.setTrap("r01-t-invalid-handle", "r01-references", span);
+                            return TypedVal.undef();
+                        }
+                        self.method_caches[cache_idx].update(eff_ver, recv.type_id, vslot, resolved);
+                        break :blk resolved;
+                    };
+                    const slice = regs[ins.a .. ins.a + ins.b];
+                    var rv: TypedVal = TypedVal.undef();
+                    var hook_handled = false;
+                    if (self.hot_dispatch_hook) |hook| {
+                        const hr = hook.dispatch_fn(hook.ctx, self, target_fn_idx, null, slice, false);
+                        if (hr.handled) {
+                            rv = self.applyHotDispatchResult(hr, span);
+                            hook_handled = true;
+                        }
+                    }
+                    if (!hook_handled) {
+                        rv = if (active_mod == self.mod)
+                            self.execFunction(target_fn_idx, slice)
+                        else
+                            self.execFunctionInModule(active_mod, target_fn_idx, slice);
+                    }
                     if (self.failed) return TypedVal.undef();
                     if (self.exc_active) {
                         if (self.findExceptionHandler(func, pc)) |hpc| {
@@ -1696,16 +2274,26 @@ pub const VmInstance = struct {
                 },
                 .call_indirect => {
                     const cl_val = regs[ins.a];
-                    if (cl_val.tag != .closure or cl_val.payload == 0 or cl_val.payload > self.closures.items.len) {
+                    const cl_obj = cl_val.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-closures", span);
+                        return TypedVal.undef();
+                    };
+                    if (cl_val.tag != .closure or cl_obj.kind != .closure_obj) {
                         self.setTrap("r01-t-invalid-handle", "r01-closures", span);
                         return TypedVal.undef();
                     }
-                    const rec = self.closures.items[@intCast(cl_val.payload - 1)];
-                    if (rec.fn_idx >= rec.owner_mod.functions.len) {
+                    const cl_fn_idx: u32 = cl_obj.aux_u32;
+                    const cl_owner_mod: *const bc.VerifiedModule = if (cl_obj.scalars.len >= 2 and cl_obj.scalars[1] != 0)
+                        @ptrFromInt(@as(usize, @intCast(cl_obj.scalars[1])))
+                    else
+                        self.mod;
+                    const cl_env_obj: ?*gc_mod.GcObject = if (cl_obj.edges.len > 0) cl_obj.edges[0] else null;
+
+                    if (cl_fn_idx >= cl_owner_mod.functions.len) {
                         self.setTrap("r01-t-invalid-handle", "r01-closures", span);
                         return TypedVal.undef();
                     }
-                    const expects_env = rec.owner_mod.functions[rec.fn_idx].param_count == ins.b + 1;
+                    const expects_env = cl_owner_mod.functions[cl_fn_idx].param_count == ins.b + 1;
                     const total_args: usize = @as(usize, ins.b) + (if (expects_env) @as(usize, 1) else 0);
                     var stack_args: [64]TypedVal = undefined;
                     var heap_args: ?[]TypedVal = null;
@@ -1722,7 +2310,7 @@ pub const VmInstance = struct {
                     };
                     var n: usize = 0;
                     if (expects_env) {
-                        if (rec.env_obj) |env| {
+                        if (cl_env_obj) |env| {
                             call_args[n] = TypedVal.fromObj(env);
                         } else {
                             call_args[n] = TypedVal.nullVal();
@@ -1733,20 +2321,28 @@ pub const VmInstance = struct {
                         call_args[n] = regs[ins.a + 1 + k];
                         n += 1;
                     }
-                    syncRootsFromRegs(regs, root_slots);
-                    const rv = if (rec.owner_mod == self.mod)
-                        self.execFunction(rec.fn_idx, call_args[0..n])
-                    else if (rec.env_obj != null)
-                        // Closures capturing a patched module's env_obj MUST execute inside their owning patched module
-                        // so capture slot layouts stay consistent.
-                        self.execFunctionInModule(rec.owner_mod, rec.fn_idx, call_args[0..n])
-                    else if (self.mod.findFunctionIndex(rec.owner_mod.functions[rec.fn_idx].function_id)) |base_idx| blk: {
-                        if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
-                            break :blk self.execFunction(base_idx, call_args[0..n]);
+                    var rv: TypedVal = TypedVal.undef();
+                    var hook_handled = false;
+                    if (self.hot_dispatch_hook) |hook| {
+                        const user_args = regs[ins.a + 1 .. ins.a + 1 + ins.b];
+                        const hr = hook.dispatch_fn(hook.ctx, self, cl_fn_idx, cl_env_obj, user_args, false);
+                        if (hr.handled) {
+                            rv = self.applyHotDispatchResult(hr, span);
+                            hook_handled = true;
                         }
-                        break :blk self.execFunctionInModule(rec.owner_mod, rec.fn_idx, call_args[0..n]);
-                    } else self.execFunctionInModule(rec.owner_mod, rec.fn_idx, call_args[0..n]);
-                    syncRegsFromRoots(regs, root_slots);
+                    }
+                    if (!hook_handled) {
+                        rv = if (cl_owner_mod == self.mod)
+                            self.execFunction(cl_fn_idx, call_args[0..n])
+                        else if (cl_env_obj != null)
+                            self.execFunctionInModule(cl_owner_mod, cl_fn_idx, call_args[0..n])
+                        else if (self.mod.findFunctionIndex(cl_owner_mod.functions[cl_fn_idx].function_id)) |base_idx| blk: {
+                            if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
+                                break :blk self.execFunction(base_idx, call_args[0..n]);
+                            }
+                            break :blk self.execFunctionInModule(cl_owner_mod, cl_fn_idx, call_args[0..n]);
+                        } else self.execFunctionInModule(cl_owner_mod, cl_fn_idx, call_args[0..n]);
+                    }
                     if (self.failed) return TypedVal.undef();
                     if (self.exc_active) {
                         if (self.findExceptionHandler(func, pc)) |hpc| {
@@ -1759,34 +2355,42 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .array_new => {
-                    var arr = ArrayRec{};
-                    for (0..ins.b) |k| {
-                        arr.items.append(self.rt.allocator, regs[ins.a + k]) catch {
-                            arr.items.deinit(self.rt.allocator);
-                            self.setAbort("r05-execution-abort-oom", span);
-                            return TypedVal.undef();
-                        };
-                    }
-                    self.arrays.append(self.rt.allocator, arr) catch {
-                        arr.items.deinit(self.rt.allocator);
+                    const elem_count: u32 = ins.b;
+                    const arr_obj = self.rt.allocArray(elem_count, elem_count) catch {
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
-                    regs[ins.dst] = .{ .tag = .array, .payload = self.arrays.items.len };
+                    // Store arr_obj in dst immediately so GC keeps it rooted if writeEdge allocates
+                    regs[ins.dst] = TypedVal.fromArrayObj(arr_obj);
+                    for (0..elem_count) |k| {
+                        var arr_slot: ?*gc_mod.GcObject = regs[ins.dst].obj_ptr;
+                        self.rt.arraySet(&arr_slot, @intCast(k), regs[ins.a + k].toTsfgVal()) catch {
+                            self.setAbort("r05-execution-abort-oom", span);
+                            return TypedVal.undef();
+                        };
+                        regs[ins.dst].obj_ptr = arr_slot;
+                    }
+                    self.maybeGcSafepoint(false, span);
                     pc += 1;
                 },
                 .array_len => {
                     const recv = regs[ins.a];
-                    if (recv.tag == .array and recv.payload > 0 and recv.payload <= self.arrays.items.len) {
-                        const arr = &self.arrays.items[@intCast(recv.payload - 1)];
-                        regs[ins.dst] = TypedVal.fromU32(@intCast(arr.items.items.len));
-                    } else if (recv.tag == .span and recv.payload > 0 and recv.payload <= self.spans.items.len) {
-                        const sp = &self.spans.items[@intCast(recv.payload - 1)];
-                        if (!sp.live) {
-                            self.setTrap("r01-t-span-expired", "r01-span", span);
+                    const obj = recv.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-vector", span);
+                        return TypedVal.undef();
+                    };
+                    if (recv.tag == .array and obj.kind == .array_backing) {
+                        regs[ins.dst] = TypedVal.fromU32(rt_mod.R06Runtime.arrayLen(obj));
+                    } else if (recv.tag == .span and obj.kind == .span_obj) {
+                        const slen = rt_mod.R06Runtime.spanLen(obj) catch |err| {
+                            if (err == error.SpanExpired) {
+                                self.setTrap("r01-t-span-expired", "r01-span", span);
+                            } else {
+                                self.setTrap("r01-t-invalid-handle", "r01-span", span);
+                            }
                             return TypedVal.undef();
-                        }
-                        regs[ins.dst] = TypedVal.fromU32(@intCast(sp.len));
+                        };
+                        regs[ins.dst] = TypedVal.fromU32(slen);
                     } else {
                         self.setTrap("r01-t-invalid-handle", "r01-vector", span);
                         return TypedVal.undef();
@@ -1795,31 +2399,32 @@ pub const VmInstance = struct {
                 },
                 .array_get => {
                     const recv = regs[ins.a];
+                    const obj = recv.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-vector", span);
+                        return TypedVal.undef();
+                    };
                     const idx_i = regs[ins.b].asI32();
                     if (idx_i < 0) {
                         self.setTrap("r01-t-bounds", "r01-vector", span);
                         return TypedVal.undef();
                     }
-                    const idx: usize = @intCast(idx_i);
-                    if (recv.tag == .array and recv.payload > 0 and recv.payload <= self.arrays.items.len) {
-                        const arr = &self.arrays.items[@intCast(recv.payload - 1)];
-                        if (idx >= arr.items.items.len) {
+                    const idx: u32 = @intCast(idx_i);
+                    if (recv.tag == .array and obj.kind == .array_backing) {
+                        const elem = rt_mod.R06Runtime.arrayGet(obj, idx) catch {
                             self.setTrap("r01-t-bounds", "r01-vector", span);
                             return TypedVal.undef();
-                        }
-                        regs[ins.dst] = arr.items.items[idx];
-                    } else if (recv.tag == .span and recv.payload > 0 and recv.payload <= self.spans.items.len) {
-                        const sp = &self.spans.items[@intCast(recv.payload - 1)];
-                        if (!sp.live) {
-                            self.setTrap("r01-t-span-expired", "r01-span", span);
+                        };
+                        regs[ins.dst] = TypedVal.fromTsfgVal(elem);
+                    } else if (recv.tag == .span and obj.kind == .span_obj) {
+                        const elem = rt_mod.R06Runtime.spanGet(obj, idx) catch |err| {
+                            if (err == error.SpanExpired) {
+                                self.setTrap("r01-t-span-expired", "r01-span", span);
+                            } else {
+                                self.setTrap("r01-t-bounds", "r01-span", span);
+                            }
                             return TypedVal.undef();
-                        }
-                        if (idx >= sp.len) {
-                            self.setTrap("r01-t-bounds", "r01-span", span);
-                            return TypedVal.undef();
-                        }
-                        const arr = &self.arrays.items[sp.array_idx];
-                        regs[ins.dst] = arr.items.items[sp.start + idx];
+                        };
+                        regs[ins.dst] = TypedVal.fromTsfgVal(elem);
                     } else {
                         self.setTrap("r01-t-invalid-handle", "r01-vector", span);
                         return TypedVal.undef();
@@ -1828,73 +2433,166 @@ pub const VmInstance = struct {
                 },
                 .array_set => {
                     const recv = regs[ins.a];
-                    if (recv.tag == .span) {
-                        self.setTrap("r01-t-span-readonly", "r01-span", span);
+                    const obj = recv.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-vector", span);
                         return TypedVal.undef();
+                    };
+                    const idx_i = regs[ins.b].asI32();
+                    if (recv.tag == .span and obj.kind == .span_obj) {
+                        if (!rt_mod.R06Runtime.spanIsLive(obj)) {
+                            self.setTrap("r01-t-span-expired", "r01-span", span);
+                            return TypedVal.undef();
+                        }
+                        if (!rt_mod.R06Runtime.spanIsMutable(obj)) {
+                            self.setTrap("r01-t-span-readonly", "r01-span", span);
+                            return TypedVal.undef();
+                        }
+                        if (idx_i < 0) {
+                            self.setTrap("r01-t-bounds", "r01-span", span);
+                            return TypedVal.undef();
+                        }
+                        self.rt.spanSet(obj, @intCast(idx_i), regs[ins.dst].toTsfgVal()) catch |err| {
+                            switch (err) {
+                                error.IndexOutOfBounds => self.setTrap("r01-t-bounds", "r01-span", span),
+                                error.OutOfMemory => self.setAbort("r05-execution-abort-oom", span),
+                                else => self.setTrap("r01-t-invalid-handle", "r01-span", span),
+                            }
+                            return TypedVal.undef();
+                        };
+                        pc += 1;
+                        continue;
                     }
-                    if (recv.tag != .array or recv.payload == 0 or recv.payload > self.arrays.items.len) {
+                    if (recv.tag != .array or obj.kind != .array_backing) {
                         self.setTrap("r01-t-invalid-handle", "r01-vector", span);
                         return TypedVal.undef();
                     }
-                    const arr = &self.arrays.items[@intCast(recv.payload - 1)];
-                    const idx_i = regs[ins.b].asI32();
-                    if (idx_i < 0 or @as(usize, @intCast(idx_i)) > arr.items.items.len) {
+                    if (idx_i < 0) {
                         self.setTrap("r01-t-bounds", "r01-vector", span);
                         return TypedVal.undef();
                     }
-                    // ADR-0020: forbid structural growth (append) during active ReadSpan borrow;
-                    // serial overwrites to existing slots (idx < len) remain visible to ReadSpan views.
-                    if (@as(usize, @intCast(idx_i)) == arr.items.items.len) {
-                        if (arr.active_readers > 0) {
-                            self.setTrap("r01-t-borrow-conflict", "r01-span", span);
-                            return TypedVal.undef();
+                    var arr_slot: ?*gc_mod.GcObject = obj;
+                    self.rt.arraySet(&arr_slot, @intCast(idx_i), regs[ins.dst].toTsfgVal()) catch |err| {
+                        switch (err) {
+                            error.BorrowConflict => self.setTrap("r01-t-borrow-conflict", "r01-span", span),
+                            error.IndexOutOfBounds => self.setTrap("r01-t-bounds", "r01-vector", span),
+                            error.OutOfMemory => self.setAbort("r05-execution-abort-oom", span),
+                            else => self.setTrap("r01-t-invalid-handle", "r01-vector", span),
                         }
-                        arr.items.append(self.rt.allocator, regs[ins.dst]) catch {
-                            self.setAbort("r05-execution-abort-oom", span);
-                            return TypedVal.undef();
-                        };
-                    } else {
-                        arr.items.items[@intCast(idx_i)] = regs[ins.dst];
-                    }
+                        return TypedVal.undef();
+                    };
+                    regs[ins.a].obj_ptr = arr_slot;
                     pc += 1;
                 },
-                .span_new => {
+                .array_push => {
+                    const recv = regs[ins.a];
+                    const obj = recv.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-vector", span);
+                        return TypedVal.undef();
+                    };
+                    if (recv.tag != .array or obj.kind != .array_backing) {
+                        self.setTrap("r01-t-invalid-handle", "r01-vector", span);
+                        return TypedVal.undef();
+                    }
+                    var arr_slot: ?*gc_mod.GcObject = obj;
+                    const new_len = self.rt.arrayPush(&arr_slot, regs[ins.b].toTsfgVal()) catch |err| {
+                        switch (err) {
+                            error.BorrowConflict => self.setTrap("r01-t-borrow-conflict", "r01-span", span),
+                            error.OutOfMemory => self.setAbort("r05-execution-abort-oom", span),
+                            else => self.setTrap("r01-t-invalid-handle", "r01-vector", span),
+                        }
+                        return TypedVal.undef();
+                    };
+                    regs[ins.a].obj_ptr = arr_slot;
+                    regs[ins.dst] = TypedVal.fromU32(new_len);
+                    pc += 1;
+                },
+                .array_pop => {
+                    const recv = regs[ins.a];
+                    const obj = recv.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-vector", span);
+                        return TypedVal.undef();
+                    };
+                    if (recv.tag != .array or obj.kind != .array_backing) {
+                        self.setTrap("r01-t-invalid-handle", "r01-vector", span);
+                        return TypedVal.undef();
+                    }
+                    const popped = self.rt.arrayPop(obj) catch |err| {
+                        switch (err) {
+                            error.BorrowConflict => self.setTrap("r01-t-borrow-conflict", "r01-span", span),
+                            error.OutOfMemory => self.setAbort("r05-execution-abort-oom", span),
+                            else => self.setTrap("r01-t-invalid-handle", "r01-vector", span),
+                        }
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = TypedVal.fromTsfgVal(popped);
+                    pc += 1;
+                },
+                .span_new, .span_mut_new => {
                     const arr_v = regs[ins.a];
-                    if (arr_v.tag != .array or arr_v.payload == 0 or arr_v.payload > self.arrays.items.len) {
+                    const arr_obj = arr_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-span", span);
+                        return TypedVal.undef();
+                    };
+                    if (arr_v.tag != .array or arr_obj.kind != .array_backing) {
                         self.setTrap("r01-t-invalid-handle", "r01-span", span);
                         return TypedVal.undef();
                     }
-                    const arr_idx: u32 = @intCast(arr_v.payload - 1);
-                    const arr = &self.arrays.items[arr_idx];
                     const st_i = regs[ins.b].asI32();
                     const ln_i = regs[@intCast(ins.imm32)].asI32();
-                    if (st_i < 0 or ln_i < 0 or @as(u64, @intCast(st_i)) + @as(u64, @intCast(ln_i)) > arr.items.items.len) {
+                    if (st_i < 0 or ln_i < 0) {
                         self.setTrap("r01-t-bounds", "r01-span", span);
                         return TypedVal.undef();
                     }
-                    arr.active_readers += 1;
-                    self.spans.append(self.rt.allocator, .{
-                        .array_idx = arr_idx,
-                        .start = @intCast(st_i),
-                        .len = @intCast(ln_i),
-                        .live = true,
-                    }) catch {
-                        arr.active_readers -= 1;
+                    var arr_slot: ?*gc_mod.GcObject = arr_obj;
+                    const sp_obj = self.rt.allocSpan(&arr_slot, @intCast(st_i), @intCast(ln_i), op_e == .span_mut_new) catch |err| {
+                        switch (err) {
+                            error.IndexOutOfBounds => self.setTrap("r01-t-bounds", "r01-span", span),
+                            error.OutOfMemory => self.setAbort("r05-execution-abort-oom", span),
+                            else => self.setTrap("r01-t-invalid-handle", "r01-span", span),
+                        }
+                        return TypedVal.undef();
+                    };
+                    regs[ins.a].obj_ptr = arr_slot;
+                    self.active_borrows.append(self.rt.allocator, sp_obj) catch {
+                        rt_mod.R06Runtime.spanRelease(sp_obj);
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
-                    regs[ins.dst] = .{ .tag = .span, .payload = self.spans.items.len };
+                    regs[ins.dst] = TypedVal.fromSpanObj(sp_obj);
+                    pc += 1;
+                },
+                .span_set => {
+                    const sp_v = regs[ins.a];
+                    const sp_obj = sp_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-span", span);
+                        return TypedVal.undef();
+                    };
+                    if (sp_v.tag != .span or sp_obj.kind != .span_obj) {
+                        self.setTrap("r01-t-invalid-handle", "r01-span", span);
+                        return TypedVal.undef();
+                    }
+                    const idx_i = regs[ins.b].asI32();
+                    if (idx_i < 0) {
+                        self.setTrap("r01-t-bounds", "r01-span", span);
+                        return TypedVal.undef();
+                    }
+                    self.rt.spanSet(sp_obj, @intCast(idx_i), regs[ins.dst].toTsfgVal()) catch |err| {
+                        switch (err) {
+                            error.SpanExpired => self.setTrap("r01-t-span-expired", "r01-span", span),
+                            error.SpanReadOnly => self.setTrap("r01-t-span-readonly", "r01-span", span),
+                            error.IndexOutOfBounds => self.setTrap("r01-t-bounds", "r01-span", span),
+                            error.OutOfMemory => self.setAbort("r05-execution-abort-oom", span),
+                            else => self.setTrap("r01-t-invalid-handle", "r01-span", span),
+                        }
+                        return TypedVal.undef();
+                    };
                     pc += 1;
                 },
                 .span_release => {
                     const sp_v = regs[ins.a];
-                    if (sp_v.tag == .span and sp_v.payload > 0 and sp_v.payload <= self.spans.items.len) {
-                        const sp = &self.spans.items[@intCast(sp_v.payload - 1)];
-                        if (sp.live) {
-                            sp.live = false;
-                            if (self.arrays.items[sp.array_idx].active_readers > 0) {
-                                self.arrays.items[sp.array_idx].active_readers -= 1;
-                            }
+                    if (sp_v.tag == .span) {
+                        if (sp_v.obj_ptr) |sp_obj| {
+                            rt_mod.R06Runtime.spanRelease(sp_obj);
                         }
                     }
                     pc += 1;
@@ -1922,17 +2620,15 @@ pub const VmInstance = struct {
                     }
                     self.fuel -= 1;
                     self.fuel_consumed += 1;
-                    syncRootsFromRegs(regs, root_slots);
                     const res = self.caps.invoke(cap_id, regs[ins.a].asI32(), regs[ins.b].asI32()) catch {
                         self.setTrap("r05-capability-denied", "r05-capabilities", span);
                         return TypedVal.undef();
                     };
-                    syncRegsFromRoots(regs, root_slots);
                     regs[ins.dst] = TypedVal.fromI32(@truncate(res));
                     pc += 1;
                 },
                 .gc_safepoint => {
-                    self.maybeGcSafepoint(regs, root_slots, true, span);
+                    self.maybeGcSafepoint(true, span);
                     pc += 1;
                 },
                 .bit_not => {
@@ -1940,7 +2636,7 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .neg_f64 => {
-                    regs[ins.dst] = TypedVal.fromF64Bits(canonF64(-regs[ins.a].asF64()));
+                    regs[ins.dst] = TypedVal.fromF64Bits(strictNegF64(regs[ins.a].asF64()));
                     pc += 1;
                 },
                 .le_f64 => {
@@ -1966,13 +2662,12 @@ pub const VmInstance = struct {
                 },
                 .array_resize => {
                     const recv = regs[ins.a];
-                    if (recv.tag != .array or recv.payload == 0 or recv.payload > self.arrays.items.len) {
+                    const obj = recv.obj_ptr orelse {
                         self.setTrap("r01-t-invalid-handle", "r01-vector", span);
                         return TypedVal.undef();
-                    }
-                    const arr = &self.arrays.items[@intCast(recv.payload - 1)];
-                    if (arr.active_readers > 0) {
-                        self.setTrap("r01-t-borrow-conflict", "r01-span", span);
+                    };
+                    if (recv.tag != .array or obj.kind != .array_backing) {
+                        self.setTrap("r01-t-invalid-handle", "r01-vector", span);
                         return TypedVal.undef();
                     }
                     const new_len_i = regs[ins.b].asI32();
@@ -1980,19 +2675,18 @@ pub const VmInstance = struct {
                         self.setTrap("r01-t-bounds", "r01-vector", span);
                         return TypedVal.undef();
                     }
-                    const new_len: usize = @intCast(new_len_i);
-                    if (new_len > arr.items.items.len and ins.dst == 0xFFFF) {
-                        self.setTrap("r01-t-bounds", "r01-vector", span);
+                    const fill_opt: ?rt_mod.TsfgVal = if (ins.dst == 0xFFFF) null else regs[ins.dst].toTsfgVal();
+                    var arr_slot: ?*gc_mod.GcObject = obj;
+                    self.rt.arrayResize(&arr_slot, @intCast(new_len_i), fill_opt) catch |err| {
+                        switch (err) {
+                            error.BorrowConflict => self.setTrap("r01-t-borrow-conflict", "r01-span", span),
+                            error.IndexOutOfBounds => self.setTrap("r01-t-bounds", "r01-vector", span),
+                            error.OutOfMemory => self.setAbort("r05-execution-abort-oom", span),
+                            else => self.setTrap("r01-t-invalid-handle", "r01-vector", span),
+                        }
                         return TypedVal.undef();
-                    }
-                    const fill = if (ins.dst == 0xFFFF) TypedVal.undef() else regs[ins.dst];
-                    while (arr.items.items.len < new_len) {
-                        arr.items.append(self.rt.allocator, fill) catch {
-                            self.setAbort("r05-execution-abort-oom", span);
-                            return TypedVal.undef();
-                        };
-                    }
-                    if (arr.items.items.len > new_len) arr.items.shrinkRetainingCapacity(new_len);
+                    };
+                    regs[ins.a].obj_ptr = arr_slot;
                     pc += 1;
                 },
                 .get_type_id => {
@@ -2005,13 +2699,13 @@ pub const VmInstance = struct {
                 },
                 .mark_uninit => {
                     if (regs[ins.a].obj_ptr) |obj| {
-                        obj.scalars[0] |= 1;
+                        if (obj.scalars.len > 0) obj.scalars[0] |= 1;
                     }
                     pc += 1;
                 },
                 .mark_init => {
                     if (regs[ins.a].obj_ptr) |obj| {
-                        obj.scalars[0] &= ~@as(u64, 1);
+                        if (obj.scalars.len > 0) obj.scalars[0] &= ~@as(u64, 1);
                     }
                     pc += 1;
                 },
@@ -2020,7 +2714,7 @@ pub const VmInstance = struct {
                         self.setTrap("r01-t-tdz", "r01-references", span);
                         return TypedVal.undef();
                     };
-                    if ((obj.scalars[0] & 1) != 0) {
+                    if (obj.scalars.len > 0 and (obj.scalars[0] & 1) != 0) {
                         self.setTrap("r01-t-tdz", "r01-references", span);
                         return TypedVal.undef();
                     }
@@ -2036,95 +2730,136 @@ pub const VmInstance = struct {
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
+                    self.maybeGcSafepoint(false, span);
                     pc += 1;
                 },
                 .str_len => {
-                    const s = self.getString(regs[ins.a]) orelse {
+                    const sobj = getStringObj(regs[ins.a]) orelse {
                         self.setTrap("r01-t-invalid-handle", "r01-strings", span);
                         return TypedVal.undef();
                     };
-                    regs[ins.dst] = TypedVal.fromI32(@intCast(s.len));
+                    regs[ins.dst] = TypedVal.fromI32(@intCast(rt_mod.stringLenU16(sobj)));
                     pc += 1;
                 },
                 .str_concat => {
-                    const sl = self.getString(regs[ins.a]) orelse {
+                    var a_slot: ?*gc_mod.GcObject = getStringObj(regs[ins.a]) orelse {
                         self.setTrap("r01-t-invalid-handle", "r01-strings", span);
                         return TypedVal.undef();
                     };
-                    const sr = self.getString(regs[ins.b]) orelse {
+                    var b_slot: ?*gc_mod.GcObject = getStringObj(regs[ins.b]) orelse {
                         self.setTrap("r01-t-invalid-handle", "r01-strings", span);
                         return TypedVal.undef();
                     };
-                    const merged = self.rt.allocator.alloc(u16, sl.len + sr.len) catch {
+                    const merged = self.rt.stringConcat(&a_slot, &b_slot) catch {
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
-                    @memcpy(merged[0..sl.len], sl);
-                    @memcpy(merged[sl.len..], sr);
-                    self.strings.append(self.rt.allocator, merged) catch {
-                        self.rt.allocator.free(merged);
-                        self.setAbort("r05-execution-abort-oom", span);
-                        return TypedVal.undef();
-                    };
-                    regs[ins.dst] = TypedVal.fromString(self.strings.items.len);
+                    regs[ins.dst] = TypedVal.fromStringObj(merged);
+                    self.maybeGcSafepoint(false, span);
                     pc += 1;
                 },
                 .str_slice => {
-                    const s = self.getString(regs[ins.a]) orelse {
+                    var s_slot: ?*gc_mod.GcObject = getStringObj(regs[ins.a]) orelse {
                         self.setTrap("r01-t-invalid-handle", "r01-strings", span);
                         return TypedVal.undef();
                     };
-                    const len_i: i32 = @intCast(s.len);
-                    var st = regs[ins.b].asI32();
-                    var en = regs[@intCast(ins.imm32)].asI32();
-                    if (st < 0) st = @max(len_i + st, 0);
-                    if (st > len_i) st = len_i;
-                    if (en < 0) en = @max(len_i + en, 0);
-                    if (en > len_i) en = len_i;
-                    if (en < st) en = st;
-                    regs[ins.dst] = self.allocString(s[@intCast(st)..@intCast(en)]) catch {
+                    const st = regs[ins.b].asI32();
+                    const en = regs[@intCast(ins.imm32)].asI32();
+                    const sliced = self.rt.stringSlice(&s_slot, st, en) catch {
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
+                    regs[ins.dst] = TypedVal.fromStringObj(sliced);
+                    self.maybeGcSafepoint(false, span);
                     pc += 1;
                 },
                 .str_char_code_at => {
-                    const s = self.getString(regs[ins.a]) orelse {
+                    const sobj = getStringObj(regs[ins.a]) orelse {
                         self.setTrap("r01-t-invalid-handle", "r01-strings", span);
                         return TypedVal.undef();
                     };
                     const idx_i = regs[ins.b].asI32();
-                    if (idx_i < 0 or @as(usize, @intCast(idx_i)) >= s.len) {
+                    if (idx_i < 0) {
                         self.setTrap("r01-t-bounds", "r01-strings", span);
                         return TypedVal.undef();
                     }
-                    regs[ins.dst] = TypedVal.fromI32(@intCast(s[@intCast(idx_i)]));
+                    const cu = rt_mod.stringCharCodeAt(sobj, @intCast(idx_i)) catch {
+                        self.setTrap("r01-t-bounds", "r01-strings", span);
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = TypedVal.fromI32(@intCast(cu));
+                    pc += 1;
+                },
+                .str_view => {
+                    const sobj = getStringObj(regs[ins.a]) orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-strings", span);
+                        return TypedVal.undef();
+                    };
+                    _ = rt_mod.stringToStrictView(sobj) catch {
+                        self.setTrap("r01-t-invalid-utf8", "r01-strings", span);
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = regs[ins.a];
+                    pc += 1;
+                },
+                .str_to_string => {
+                    regs[ins.dst] = self.formatValToString(regs[ins.a], span);
+                    if (self.failed) return TypedVal.undef();
+                    pc += 1;
+                },
+                .typeof_op => {
+                    const v = regs[ins.a];
+                    const tname: []const u8 = switch (v.tag) {
+                        .@"undefined" => "undefined",
+                        .@"null", .ref, .array, .span, .map, .set => "object",
+                        .bool => "boolean",
+                        .i32, .u32, .i64, .u64, .f32, .f64 => "number",
+                        .string => "string",
+                        .closure => "function",
+                    };
+                    const sobj = self.rt.allocStringUtf8(tname) catch {
+                        self.setAbort("r05-execution-abort-oom", span);
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = TypedVal.fromStringObj(sobj);
+                    pc += 1;
+                },
+                .instanceof_op => {
+                    const v = regs[ins.a];
+                    const target_tid: u32 = @bitCast(ins.imm32);
+                    const is_inst = (v.tag == .ref and v.obj_ptr != null and v.obj_ptr.?.type_id == target_tid);
+                    regs[ins.dst] = TypedVal.fromBool(is_inst);
                     pc += 1;
                 },
                 .add_dyn => {
                     const l = regs[ins.a];
                     const r = regs[ins.b];
                     if (l.tag == .string and r.tag == .string) {
-                        const sl = self.getString(l).?;
-                        const sr = self.getString(r).?;
-                        const merged = self.rt.allocator.alloc(u16, sl.len + sr.len) catch {
+                        var a_slot: ?*gc_mod.GcObject = getStringObj(l) orelse {
+                            self.setTrap("r01-t-invalid-handle", "r01-strings", span);
+                            return TypedVal.undef();
+                        };
+                        var b_slot: ?*gc_mod.GcObject = getStringObj(r) orelse {
+                            self.setTrap("r01-t-invalid-handle", "r01-strings", span);
+                            return TypedVal.undef();
+                        };
+                        const merged = self.rt.stringConcat(&a_slot, &b_slot) catch {
                             self.setAbort("r05-execution-abort-oom", span);
                             return TypedVal.undef();
                         };
-                        @memcpy(merged[0..sl.len], sl);
-                        @memcpy(merged[sl.len..], sr);
-                        self.strings.append(self.rt.allocator, merged) catch {
-                            self.rt.allocator.free(merged);
-                            self.setAbort("r05-execution-abort-oom", span);
-                            return TypedVal.undef();
-                        };
-                        regs[ins.dst] = TypedVal.fromString(self.strings.items.len);
+                        regs[ins.dst] = TypedVal.fromStringObj(merged);
                     } else if (l.tag == .f64 or r.tag == .f64) {
-                        regs[ins.dst] = TypedVal.fromF64Bits(canonF64(asNumF64(l) + asNumF64(r)));
+                        regs[ins.dst] = TypedVal.fromF64Bits(strictAddF64(asNumF64(l), asNumF64(r)));
                     } else if (l.tag == .f32 or r.tag == .f32) {
                         const fa: f32 = if (l.tag == .f32) l.asF32() else @floatFromInt(l.asI32());
                         const fb: f32 = if (r.tag == .f32) r.asF32() else @floatFromInt(r.asI32());
-                        regs[ins.dst] = TypedVal.fromF32Bits(canonF32(fa + fb));
+                        regs[ins.dst] = TypedVal.fromF32Bits(strictAddF32(fa, fb));
+                    } else if (l.tag == .u64 or r.tag == .u64) {
+                        regs[ins.dst] = TypedVal.fromU64(l.asU64() +% r.asU64());
+                    } else if (l.tag == .i64 or r.tag == .i64) {
+                        regs[ins.dst] = TypedVal.fromI64(l.asI64() +% r.asI64());
+                    } else if (l.tag == .u32 or r.tag == .u32) {
+                        regs[ins.dst] = TypedVal.fromU32(l.asU32() +% r.asU32());
                     } else {
                         regs[ins.dst] = TypedVal.fromI32(l.asI32() +% r.asI32());
                     }
@@ -2134,11 +2869,17 @@ pub const VmInstance = struct {
                     const l = regs[ins.a];
                     const r = regs[ins.b];
                     if (l.tag == .f64 or r.tag == .f64) {
-                        regs[ins.dst] = TypedVal.fromF64Bits(canonF64(asNumF64(l) - asNumF64(r)));
+                        regs[ins.dst] = TypedVal.fromF64Bits(strictSubF64(asNumF64(l), asNumF64(r)));
                     } else if (l.tag == .f32 or r.tag == .f32) {
                         const fa: f32 = if (l.tag == .f32) l.asF32() else @floatFromInt(l.asI32());
                         const fb: f32 = if (r.tag == .f32) r.asF32() else @floatFromInt(r.asI32());
-                        regs[ins.dst] = TypedVal.fromF32Bits(canonF32(fa - fb));
+                        regs[ins.dst] = TypedVal.fromF32Bits(strictSubF32(fa, fb));
+                    } else if (l.tag == .u64 or r.tag == .u64) {
+                        regs[ins.dst] = TypedVal.fromU64(l.asU64() -% r.asU64());
+                    } else if (l.tag == .i64 or r.tag == .i64) {
+                        regs[ins.dst] = TypedVal.fromI64(l.asI64() -% r.asI64());
+                    } else if (l.tag == .u32 or r.tag == .u32) {
+                        regs[ins.dst] = TypedVal.fromU32(l.asU32() -% r.asU32());
                     } else {
                         regs[ins.dst] = TypedVal.fromI32(l.asI32() -% r.asI32());
                     }
@@ -2148,11 +2889,17 @@ pub const VmInstance = struct {
                     const l = regs[ins.a];
                     const r = regs[ins.b];
                     if (l.tag == .f64 or r.tag == .f64) {
-                        regs[ins.dst] = TypedVal.fromF64Bits(canonF64(asNumF64(l) * asNumF64(r)));
+                        regs[ins.dst] = TypedVal.fromF64Bits(strictMulF64(asNumF64(l), asNumF64(r)));
                     } else if (l.tag == .f32 or r.tag == .f32) {
                         const fa: f32 = if (l.tag == .f32) l.asF32() else @floatFromInt(l.asI32());
                         const fb: f32 = if (r.tag == .f32) r.asF32() else @floatFromInt(r.asI32());
-                        regs[ins.dst] = TypedVal.fromF32Bits(canonF32(fa * fb));
+                        regs[ins.dst] = TypedVal.fromF32Bits(strictMulF32(fa, fb));
+                    } else if (l.tag == .u64 or r.tag == .u64) {
+                        regs[ins.dst] = TypedVal.fromU64(l.asU64() *% r.asU64());
+                    } else if (l.tag == .i64 or r.tag == .i64) {
+                        regs[ins.dst] = TypedVal.fromI64(l.asI64() *% r.asI64());
+                    } else if (l.tag == .u32 or r.tag == .u32) {
+                        regs[ins.dst] = TypedVal.fromU32(l.asU32() *% r.asU32());
                     } else {
                         regs[ins.dst] = TypedVal.fromI32(l.asI32() *% r.asI32());
                     }
@@ -2162,19 +2909,43 @@ pub const VmInstance = struct {
                     const l = regs[ins.a];
                     const r = regs[ins.b];
                     if (l.tag == .f64 or r.tag == .f64) {
-                        regs[ins.dst] = TypedVal.fromF64Bits(canonF64(asNumF64(l) / asNumF64(r)));
+                        regs[ins.dst] = TypedVal.fromF64Bits(strictDivF64(asNumF64(l), asNumF64(r)));
                     } else if (l.tag == .f32 or r.tag == .f32) {
                         const fa: f32 = if (l.tag == .f32) l.asF32() else @floatFromInt(l.asI32());
                         const fb: f32 = if (r.tag == .f32) r.asF32() else @floatFromInt(r.asI32());
-                        regs[ins.dst] = TypedVal.fromF32Bits(canonF32(fa / fb));
+                        regs[ins.dst] = TypedVal.fromF32Bits(strictDivF32(fa, fb));
+                    } else if (l.tag == .u64 or r.tag == .u64) {
+                        const b = r.asU64();
+                        if (b == 0) {
+                            self.setTrap("r01-t-divide-zero", "r01-division", span);
+                            return TypedVal.undef();
+                        }
+                        regs[ins.dst] = TypedVal.fromU64(l.asU64() / b);
+                    } else if (l.tag == .i64 or r.tag == .i64) {
+                        const a = l.asI64();
+                        const b = r.asI64();
+                        if (b == 0) {
+                            self.setTrap("r01-t-divide-zero", "r01-division", span);
+                            return TypedVal.undef();
+                        }
+                        const res: i64 = if (a == std.math.minInt(i64) and b == -1) std.math.minInt(i64) else @divTrunc(a, b);
+                        regs[ins.dst] = TypedVal.fromI64(res);
+                    } else if (l.tag == .u32 or r.tag == .u32) {
+                        const b = r.asU32();
+                        if (b == 0) {
+                            self.setTrap("r01-t-divide-zero", "r01-division", span);
+                            return TypedVal.undef();
+                        }
+                        regs[ins.dst] = TypedVal.fromU32(l.asU32() / b);
                     } else {
                         const a = l.asI32();
                         const b = r.asI32();
-                        if (b == 0 or (a == std.math.minInt(i32) and b == -1)) {
-                            self.setTrap("r01-t-div-zero", "r01-i32-div", span);
+                        if (b == 0) {
+                            self.setTrap("r01-t-divide-zero", "r01-division", span);
                             return TypedVal.undef();
                         }
-                        regs[ins.dst] = TypedVal.fromI32(@divTrunc(a, b));
+                        const res: i32 = if (a == std.math.minInt(i32) and b == -1) std.math.minInt(i32) else @divTrunc(a, b);
+                        regs[ins.dst] = TypedVal.fromI32(res);
                     }
                     pc += 1;
                 },
@@ -2182,15 +2953,22 @@ pub const VmInstance = struct {
                     const l = regs[ins.a];
                     const r = regs[ins.b];
                     if (l.tag == .f64 or r.tag == .f64) {
-                        regs[ins.dst] = TypedVal.fromF64Bits(canonF64(@rem(asNumF64(l), asNumF64(r))));
+                        regs[ins.dst] = TypedVal.fromF64Bits(strictRemF64(asNumF64(l), asNumF64(r)));
                     } else if (l.tag == .f32 or r.tag == .f32) {
                         const a32: f32 = if (l.tag == .f32) l.asF32() else @floatCast(asNumF64(l));
                         const b32: f32 = if (r.tag == .f32) r.asF32() else @floatCast(asNumF64(r));
-                        regs[ins.dst] = TypedVal.fromF32Bits(canonF32(@rem(a32, b32)));
+                        regs[ins.dst] = TypedVal.fromF32Bits(strictRemF32(a32, b32));
+                    } else if (l.tag == .u64 or r.tag == .u64) {
+                        const b = r.asU64();
+                        if (b == 0) {
+                            self.setTrap("r01-t-remainder-zero", "r01-division", span);
+                            return TypedVal.undef();
+                        }
+                        regs[ins.dst] = TypedVal.fromU64(l.asU64() % b);
                     } else if (l.tag == .u32 or r.tag == .u32) {
                         const b = r.asU32();
                         if (b == 0) {
-                            self.setTrap("r01-t-div-zero", "r01-u32-rem", span);
+                            self.setTrap("r01-t-remainder-zero", "r01-division", span);
                             return TypedVal.undef();
                         }
                         regs[ins.dst] = TypedVal.fromU32(l.asU32() % b);
@@ -2198,7 +2976,7 @@ pub const VmInstance = struct {
                         const a = l.asI64();
                         const b = r.asI64();
                         if (b == 0) {
-                            self.setTrap("r01-t-div-zero", "r01-i64-rem", span);
+                            self.setTrap("r01-t-remainder-zero", "r01-division", span);
                             return TypedVal.undef();
                         }
                         const res: i64 = if (a == std.math.minInt(i64) and b == -1) 0 else @rem(a, b);
@@ -2207,7 +2985,7 @@ pub const VmInstance = struct {
                         const a = l.asI32();
                         const b = r.asI32();
                         if (b == 0) {
-                            self.setTrap("r01-t-div-zero", "r01-i32-rem", span);
+                            self.setTrap("r01-t-remainder-zero", "r01-division", span);
                             return TypedVal.undef();
                         }
                         const res: i32 = if (a == std.math.minInt(i32) and b == -1) 0 else @rem(a, b);
@@ -2218,37 +2996,37 @@ pub const VmInstance = struct {
                 .lt_dyn => {
                     const l = regs[ins.a];
                     const r = regs[ins.b];
-                    const res = if (l.tag == .f64 or r.tag == .f64) asNumF64(l) < asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) < (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else l.asI32() < r.asI32();
+                    const res = if (l.tag == .f64 or r.tag == .f64) asNumF64(l) < asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) < (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else if (l.tag == .u64 or r.tag == .u64) l.asU64() < r.asU64() else if (l.tag == .i64 or r.tag == .i64) l.asI64() < r.asI64() else l.asI32() < r.asI32();
                     regs[ins.dst] = TypedVal.fromBool(res);
                     pc += 1;
                 },
                 .le_dyn => {
                     const l = regs[ins.a];
                     const r = regs[ins.b];
-                    const res = if (l.tag == .f64 or r.tag == .f64) asNumF64(l) <= asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) <= (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else l.asI32() <= r.asI32();
+                    const res = if (l.tag == .f64 or r.tag == .f64) asNumF64(l) <= asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) <= (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else if (l.tag == .u64 or r.tag == .u64) l.asU64() <= r.asU64() else if (l.tag == .i64 or r.tag == .i64) l.asI64() <= r.asI64() else l.asI32() <= r.asI32();
                     regs[ins.dst] = TypedVal.fromBool(res);
                     pc += 1;
                 },
                 .gt_dyn => {
                     const l = regs[ins.a];
                     const r = regs[ins.b];
-                    const res = if (l.tag == .f64 or r.tag == .f64) asNumF64(l) > asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) > (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else l.asI32() > r.asI32();
+                    const res = if (l.tag == .f64 or r.tag == .f64) asNumF64(l) > asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) > (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else if (l.tag == .u64 or r.tag == .u64) l.asU64() > r.asU64() else if (l.tag == .i64 or r.tag == .i64) l.asI64() > r.asI64() else l.asI32() > r.asI32();
                     regs[ins.dst] = TypedVal.fromBool(res);
                     pc += 1;
                 },
                 .ge_dyn => {
                     const l = regs[ins.a];
                     const r = regs[ins.b];
-                    const res = if (l.tag == .f64 or r.tag == .f64) asNumF64(l) >= asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) >= (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else l.asI32() >= r.asI32();
+                    const res = if (l.tag == .f64 or r.tag == .f64) asNumF64(l) >= asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) >= (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else if (l.tag == .u64 or r.tag == .u64) l.asU64() >= r.asU64() else if (l.tag == .i64 or r.tag == .i64) l.asI64() >= r.asI64() else l.asI32() >= r.asI32();
                     regs[ins.dst] = TypedVal.fromBool(res);
                     pc += 1;
                 },
                 .neg_dyn => {
                     const v = regs[ins.a];
                     if (v.tag == .f64) {
-                        regs[ins.dst] = TypedVal.fromF64Bits(canonF64(-v.asF64()));
+                        regs[ins.dst] = TypedVal.fromF64Bits(strictNegF64(v.asF64()));
                     } else if (v.tag == .f32) {
-                        regs[ins.dst] = TypedVal.fromF32Bits(canonF32(-v.asF32()));
+                        regs[ins.dst] = TypedVal.fromF32Bits(strictNegF32(v.asF32()));
                     } else if (v.tag == .i64) {
                         regs[ins.dst] = TypedVal.fromI64(0 -% v.asI64());
                     } else {
@@ -2287,22 +3065,54 @@ pub const VmInstance = struct {
                 .div_i64 => {
                     const a = regs[ins.a].asI64();
                     const b = regs[ins.b].asI64();
-                    if (b == 0 or (a == std.math.minInt(i64) and b == -1)) {
-                        self.setTrap("r01-t-div-zero", "r01-i64-div", span);
+                    if (b == 0) {
+                        self.setTrap("r01-t-divide-zero", "r01-division", span);
                         return TypedVal.undef();
                     }
-                    regs[ins.dst] = TypedVal.fromI64(@divTrunc(a, b));
+                    const res: i64 = if (a == std.math.minInt(i64) and b == -1) std.math.minInt(i64) else @divTrunc(a, b);
+                    regs[ins.dst] = TypedVal.fromI64(res);
                     pc += 1;
                 },
                 .rem_i64 => {
                     const a = regs[ins.a].asI64();
                     const b = regs[ins.b].asI64();
                     if (b == 0) {
-                        self.setTrap("r01-t-div-zero", "r01-i64-rem", span);
+                        self.setTrap("r01-t-remainder-zero", "r01-division", span);
                         return TypedVal.undef();
                     }
                     const res: i64 = if (a == std.math.minInt(i64) and b == -1) 0 else @rem(a, b);
                     regs[ins.dst] = TypedVal.fromI64(res);
+                    pc += 1;
+                },
+                .shl_i64 => {
+                    const cnt = regs[ins.b].asI64();
+                    if (cnt < 0 or cnt >= 64) {
+                        self.setTrap("r01-t-shift-count", "r01-shifts", span);
+                        return TypedVal.undef();
+                    }
+                    const s: u6 = @intCast(cnt);
+                    regs[ins.dst] = TypedVal.fromI64(regs[ins.a].asI64() << s);
+                    pc += 1;
+                },
+                .shr_i64 => {
+                    const cnt = regs[ins.b].asI64();
+                    if (cnt < 0 or cnt >= 64) {
+                        self.setTrap("r01-t-shift-count", "r01-shifts", span);
+                        return TypedVal.undef();
+                    }
+                    const s: u6 = @intCast(cnt);
+                    regs[ins.dst] = TypedVal.fromI64(regs[ins.a].asI64() >> s);
+                    pc += 1;
+                },
+                .ushr_i64 => {
+                    const cnt = regs[ins.b].asI64();
+                    if (cnt < 0 or cnt >= 64) {
+                        self.setTrap("r01-t-shift-count", "r01-shifts", span);
+                        return TypedVal.undef();
+                    }
+                    const s: u6 = @intCast(cnt);
+                    const u: u64 = @bitCast(regs[ins.a].asI64());
+                    regs[ins.dst] = TypedVal.fromI64(@bitCast(u >> s));
                     pc += 1;
                 },
                 .lt_i64 => {
@@ -2324,7 +3134,7 @@ pub const VmInstance = struct {
                 .div_u32 => {
                     const b = regs[ins.b].asU32();
                     if (b == 0) {
-                        self.setTrap("r01-t-div-zero", "r01-u32-div", span);
+                        self.setTrap("r01-t-divide-zero", "r01-division", span);
                         return TypedVal.undef();
                     }
                     regs[ins.dst] = TypedVal.fromU32(regs[ins.a].asU32() / b);
@@ -2333,7 +3143,7 @@ pub const VmInstance = struct {
                 .rem_u32 => {
                     const b = regs[ins.b].asU32();
                     if (b == 0) {
-                        self.setTrap("r01-t-div-zero", "r01-u32-rem", span);
+                        self.setTrap("r01-t-remainder-zero", "r01-division", span);
                         return TypedVal.undef();
                     }
                     regs[ins.dst] = TypedVal.fromU32(regs[ins.a].asU32() % b);
@@ -2355,7 +3165,82 @@ pub const VmInstance = struct {
                     regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU32() >= regs[ins.b].asU32());
                     pc += 1;
                 },
+                .div_u64 => {
+                    const b = regs[ins.b].asU64();
+                    if (b == 0) {
+                        self.setTrap("r01-t-divide-zero", "r01-division", span);
+                        return TypedVal.undef();
+                    }
+                    regs[ins.dst] = TypedVal.fromU64(regs[ins.a].asU64() / b);
+                    pc += 1;
+                },
+                .rem_u64 => {
+                    const b = regs[ins.b].asU64();
+                    if (b == 0) {
+                        self.setTrap("r01-t-remainder-zero", "r01-division", span);
+                        return TypedVal.undef();
+                    }
+                    regs[ins.dst] = TypedVal.fromU64(regs[ins.a].asU64() % b);
+                    pc += 1;
+                },
+                .lt_u64 => {
+                    regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU64() < regs[ins.b].asU64());
+                    pc += 1;
+                },
+                .le_u64 => {
+                    regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU64() <= regs[ins.b].asU64());
+                    pc += 1;
+                },
+                .gt_u64 => {
+                    regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU64() > regs[ins.b].asU64());
+                    pc += 1;
+                },
+                .ge_u64 => {
+                    regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU64() >= regs[ins.b].asU64());
+                    pc += 1;
+                },
+                .add_f32 => {
+                    regs[ins.dst] = TypedVal.fromF32Bits(strictAddF32(regs[ins.a].asF32(), regs[ins.b].asF32()));
+                    pc += 1;
+                },
+                .sub_f32 => {
+                    regs[ins.dst] = TypedVal.fromF32Bits(strictSubF32(regs[ins.a].asF32(), regs[ins.b].asF32()));
+                    pc += 1;
+                },
+                .mul_f32 => {
+                    regs[ins.dst] = TypedVal.fromF32Bits(strictMulF32(regs[ins.a].asF32(), regs[ins.b].asF32()));
+                    pc += 1;
+                },
+                .div_f32 => {
+                    regs[ins.dst] = TypedVal.fromF32Bits(strictDivF32(regs[ins.a].asF32(), regs[ins.b].asF32()));
+                    pc += 1;
+                },
+                .rem_f32 => {
+                    regs[ins.dst] = TypedVal.fromF32Bits(strictRemF32(regs[ins.a].asF32(), regs[ins.b].asF32()));
+                    pc += 1;
+                },
+                .neg_f32 => {
+                    regs[ins.dst] = TypedVal.fromF32Bits(strictNegF32(regs[ins.a].asF32()));
+                    pc += 1;
+                },
+                .lt_f32 => {
+                    regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF32() < regs[ins.b].asF32());
+                    pc += 1;
+                },
+                .le_f32 => {
+                    regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF32() <= regs[ins.b].asF32());
+                    pc += 1;
+                },
+                .gt_f32 => {
+                    regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF32() > regs[ins.b].asF32());
+                    pc += 1;
+                },
+                .ge_f32 => {
+                    regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF32() >= regs[ins.b].asF32());
+                    pc += 1;
+                },
                 .f32_round => {
+                    @setFloatMode(.strict);
                     const f: f32 = @floatCast(regs[ins.a].asF64());
                     regs[ins.dst] = TypedVal.fromF32Bits(canonF32(f));
                     pc += 1;
@@ -2370,6 +3255,384 @@ pub const VmInstance = struct {
                         -32 => TypedVal.fromU32(@as(u32, @truncate(raw))),
                         else => TypedVal.fromI32(@bitCast(@as(u32, @truncate(raw)))),
                     };
+                    pc += 1;
+                },
+                .math_unary => {
+                    @setFloatMode(.strict);
+                    const mop: bc.MathUnaryOp = @enumFromInt(@as(u32, @intCast(ins.imm32)));
+                    if (mop == .clz32) {
+                        const u: u32 = regs[ins.a].asU32();
+                        regs[ins.dst] = TypedVal.fromI32(@intCast(@clz(u)));
+                    } else {
+                        const x = regs[ins.a].asF64();
+                        const res: f64 = switch (mop) {
+                            .abs => @abs(x),
+                            .floor => @floor(x),
+                            .ceil => @ceil(x),
+                            .round => strictJsRoundF64(x),
+                            .trunc => @trunc(x),
+                            .sqrt => @sqrt(x),
+                            .sin => @sin(x),
+                            .cos => @cos(x),
+                            .tan => @tan(x),
+                            .exp => @exp(x),
+                            .log => @log(x),
+                            .clz32 => unreachable,
+                        };
+                        regs[ins.dst] = TypedVal.fromF64Bits(canonF64(res));
+                    }
+                    pc += 1;
+                },
+                .math_binary => {
+                    @setFloatMode(.strict);
+                    const mop: bc.MathBinaryOp = @enumFromInt(@as(u32, @intCast(ins.imm32)));
+                    if (mop == .imul) {
+                        regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() *% regs[ins.b].asI32());
+                    } else {
+                        const x = regs[ins.a].asF64();
+                        const y = regs[ins.b].asF64();
+                        const res: f64 = switch (mop) {
+                            .min => blk: {
+                                if (std.math.isNan(x) or std.math.isNan(y)) break :blk std.math.nan(f64);
+                                if (x == 0.0 and y == 0.0) {
+                                    const xb: u64 = @bitCast(x);
+                                    const yb: u64 = @bitCast(y);
+                                    break :blk if ((xb | yb) == (@as(u64, 1) << 63)) -0.0 else 0.0;
+                                }
+                                break :blk @min(x, y);
+                            },
+                            .max => blk: {
+                                if (std.math.isNan(x) or std.math.isNan(y)) break :blk std.math.nan(f64);
+                                if (x == 0.0 and y == 0.0) {
+                                    const xb: u64 = @bitCast(x);
+                                    const yb: u64 = @bitCast(y);
+                                    break :blk if ((xb & yb) == (@as(u64, 1) << 63)) -0.0 else 0.0;
+                                }
+                                break :blk @max(x, y);
+                            },
+                            .pow => blk: {
+                                if (std.math.isNan(y)) break :blk std.math.nan(f64);
+                                if (y == 0.0) break :blk 1.0;
+                                if (@abs(x) == 1.0 and std.math.isInf(y)) break :blk std.math.nan(f64);
+                                break :blk std.math.pow(f64, x, y);
+                            },
+                            .atan2 => std.math.atan2(x, y),
+                            .imul => unreachable,
+                        };
+                        regs[ins.dst] = TypedVal.fromF64Bits(canonF64(res));
+                    }
+                    pc += 1;
+                },
+                .conv_scalar => {
+                    const conv: bc.ConvCode = @enumFromInt(@as(u32, @intCast(ins.imm32)));
+                    regs[ins.dst] = self.evalConvScalar(regs[ins.a], conv, span);
+                    if (self.failed) return TypedVal.undef();
+                    pc += 1;
+                },
+                // --- v3 Lexical Closure Environments (108-110) ---
+                .env_new => {
+                    var parent_slot: ?*gc_mod.GcObject = if (ins.b == 0xFFFF) null else regs[ins.b].obj_ptr;
+                    const env_obj = self.rt.allocEnv(ins.a, &parent_slot) catch {
+                        self.setAbort("r05-execution-abort-oom", span);
+                        return TypedVal.undef();
+                    };
+                    if (ins.b != 0xFFFF and parent_slot != null) {
+                        regs[ins.b].obj_ptr = parent_slot;
+                    }
+                    regs[ins.dst] = TypedVal.fromObj(env_obj);
+                    self.maybeGcSafepoint(false, span);
+                    pc += 1;
+                },
+                .env_get => {
+                    const env_obj = regs[ins.a].obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-closures", span);
+                        return TypedVal.undef();
+                    };
+                    const val = rt_mod.R06Runtime.envGet(env_obj, ins.b, @intCast(ins.imm32)) catch {
+                        self.setTrap("r01-t-bounds", "r01-closures", span);
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = TypedVal.fromTsfgVal(val);
+                    pc += 1;
+                },
+                .env_set => {
+                    const env_obj = regs[ins.a].obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-closures", span);
+                        return TypedVal.undef();
+                    };
+                    self.rt.envSet(env_obj, ins.b, @intCast(ins.imm32), regs[ins.dst].toTsfgVal()) catch |err| {
+                        if (err == error.OutOfMemory) {
+                            self.setAbort("r05-execution-abort-oom", span);
+                        } else {
+                            self.setTrap("r01-t-bounds", "r01-closures", span);
+                        }
+                        return TypedVal.undef();
+                    };
+                    pc += 1;
+                },
+                // --- v3 Managed Map<K,V> (111-116) ---
+                .map_new => {
+                    const m_obj = self.rt.allocMap() catch {
+                        self.setAbort("r05-execution-abort-oom", span);
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = TypedVal.fromMapObj(m_obj);
+                    self.maybeGcSafepoint(false, span);
+                    pc += 1;
+                },
+                .map_get => {
+                    const m_v = regs[ins.a];
+                    const m_obj = m_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    };
+                    if (m_v.tag != .map or m_obj.kind != .map_obj) {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    }
+                    const got = rt_mod.R06Runtime.mapGet(m_obj, regs[ins.b].toTsfgVal()) catch {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = TypedVal.fromTsfgVal(got);
+                    pc += 1;
+                },
+                .map_set => {
+                    const m_v = regs[ins.a];
+                    const m_obj = m_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    };
+                    if (m_v.tag != .map or m_obj.kind != .map_obj) {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    }
+                    var m_slot: ?*gc_mod.GcObject = m_obj;
+                    self.rt.mapSet(&m_slot, regs[ins.b].toTsfgVal(), regs[ins.dst].toTsfgVal()) catch |err| {
+                        if (err == error.OutOfMemory) {
+                            self.setAbort("r05-execution-abort-oom", span);
+                        } else {
+                            self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        }
+                        return TypedVal.undef();
+                    };
+                    regs[ins.a].obj_ptr = m_slot;
+                    pc += 1;
+                },
+                .map_has => {
+                    const m_v = regs[ins.a];
+                    const m_obj = m_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    };
+                    if (m_v.tag != .map or m_obj.kind != .map_obj) {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    }
+                    const found = rt_mod.R06Runtime.mapHas(m_obj, regs[ins.b].toTsfgVal()) catch false;
+                    regs[ins.dst] = TypedVal.fromBool(found);
+                    pc += 1;
+                },
+                .map_delete => {
+                    const m_v = regs[ins.a];
+                    const m_obj = m_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    };
+                    if (m_v.tag != .map or m_obj.kind != .map_obj) {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    }
+                    const removed = self.rt.mapDelete(m_obj, regs[ins.b].toTsfgVal()) catch |err| {
+                        if (err == error.OutOfMemory) {
+                            self.setAbort("r05-execution-abort-oom", span);
+                        } else {
+                            self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        }
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = TypedVal.fromBool(removed);
+                    pc += 1;
+                },
+                .map_size => {
+                    const m_v = regs[ins.a];
+                    const m_obj = m_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    };
+                    if (m_v.tag != .map or m_obj.kind != .map_obj) {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    }
+                    regs[ins.dst] = TypedVal.fromU32(rt_mod.R06Runtime.mapSize(m_obj));
+                    pc += 1;
+                },
+                // --- v3 Managed Set<T> (117-121) ---
+                .set_new => {
+                    const s_obj = self.rt.allocSet() catch {
+                        self.setAbort("r05-execution-abort-oom", span);
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = TypedVal.fromSetObj(s_obj);
+                    self.maybeGcSafepoint(false, span);
+                    pc += 1;
+                },
+                .set_add => {
+                    const s_v = regs[ins.a];
+                    const s_obj = s_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    };
+                    if (s_v.tag != .set or s_obj.kind != .set_obj) {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    }
+                    var s_slot: ?*gc_mod.GcObject = s_obj;
+                    self.rt.setAdd(&s_slot, regs[ins.b].toTsfgVal()) catch |err| {
+                        if (err == error.OutOfMemory) {
+                            self.setAbort("r05-execution-abort-oom", span);
+                        } else {
+                            self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        }
+                        return TypedVal.undef();
+                    };
+                    regs[ins.a].obj_ptr = s_slot;
+                    pc += 1;
+                },
+                .set_has => {
+                    const s_v = regs[ins.a];
+                    const s_obj = s_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    };
+                    if (s_v.tag != .set or s_obj.kind != .set_obj) {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    }
+                    const found = rt_mod.R06Runtime.setHas(s_obj, regs[ins.b].toTsfgVal()) catch false;
+                    regs[ins.dst] = TypedVal.fromBool(found);
+                    pc += 1;
+                },
+                .set_delete => {
+                    const s_v = regs[ins.a];
+                    const s_obj = s_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    };
+                    if (s_v.tag != .set or s_obj.kind != .set_obj) {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    }
+                    const removed = self.rt.setDelete(s_obj, regs[ins.b].toTsfgVal()) catch |err| {
+                        if (err == error.OutOfMemory) {
+                            self.setAbort("r05-execution-abort-oom", span);
+                        } else {
+                            self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        }
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = TypedVal.fromBool(removed);
+                    pc += 1;
+                },
+                .set_size => {
+                    const s_v = regs[ins.a];
+                    const s_obj = s_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    };
+                    if (s_v.tag != .set or s_obj.kind != .set_obj) {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    }
+                    regs[ins.dst] = TypedVal.fromU32(rt_mod.R06Runtime.setSize(s_obj));
+                    pc += 1;
+                },
+                // --- v3 ECS Chunk Column Access (152-153) ---
+                .ecs_col_get => {
+                    const chunk_idx_i = regs[ins.a].asI32();
+                    const row_i = regs[ins.b].asI32();
+                    if (chunk_idx_i < 0 or @as(usize, @intCast(chunk_idx_i)) >= self.ecs_chunks.items.len) {
+                        self.setTrap("r01-t-invalid-handle", "r10-ecs", span);
+                        return TypedVal.undef();
+                    }
+                    const chunk = self.ecs_chunks.items[@intCast(chunk_idx_i)];
+                    const packed_u: u32 = @bitCast(ins.imm32);
+                    const col_idx: usize = (packed_u >> 16) & 0xFFFF;
+                    const field_idx: usize = packed_u & 0xFFFF;
+                    if (col_idx >= chunk.cols.len) {
+                        self.setTrap("r01-t-bounds", "r10-ecs", span);
+                        return TypedVal.undef();
+                    }
+                    const col = chunk.cols[col_idx];
+                    if (row_i < 0 or @as(usize, @intCast(row_i)) >= col.row_count) {
+                        self.setTrap("r01-t-bounds", "r10-ecs", span);
+                        return TypedVal.undef();
+                    }
+                    const field_off: usize = if (field_idx < col.field_offsets.len) col.field_offsets[field_idx] else field_idx * 4;
+                    const kind: EcsColKind = if (field_idx < col.field_kinds.len) col.field_kinds[field_idx] else .f32;
+                    const elem_size: usize = switch (kind) {
+                        .f32, .i32, .u32 => 4,
+                        .f64, .i64, .u64 => 8,
+                    };
+                    if (field_off + elem_size > col.stride) {
+                        self.setTrap("r01-t-bounds", "r10-ecs", span);
+                        return TypedVal.undef();
+                    }
+                    const byte_pos = @as(usize, @intCast(row_i)) * col.stride + field_off;
+                    regs[ins.dst] = switch (kind) {
+                        .f32 => TypedVal.fromF32Bits(std.mem.readInt(u32, col.ptr[byte_pos..][0..4], .little)),
+                        .i32 => TypedVal.fromI32(std.mem.readInt(i32, col.ptr[byte_pos..][0..4], .little)),
+                        .u32 => TypedVal.fromU32(std.mem.readInt(u32, col.ptr[byte_pos..][0..4], .little)),
+                        .f64 => TypedVal.fromF64Bits(std.mem.readInt(u64, col.ptr[byte_pos..][0..8], .little)),
+                        .i64 => TypedVal.fromI64(std.mem.readInt(i64, col.ptr[byte_pos..][0..8], .little)),
+                        .u64 => TypedVal.fromU64(std.mem.readInt(u64, col.ptr[byte_pos..][0..8], .little)),
+                    };
+                    pc += 1;
+                },
+                .ecs_col_set => {
+                    const chunk_idx_i = regs[ins.a].asI32();
+                    const row_i = regs[ins.b].asI32();
+                    if (chunk_idx_i < 0 or @as(usize, @intCast(chunk_idx_i)) >= self.ecs_chunks.items.len) {
+                        self.setTrap("r01-t-invalid-handle", "r10-ecs", span);
+                        return TypedVal.undef();
+                    }
+                    const chunk = self.ecs_chunks.items[@intCast(chunk_idx_i)];
+                    const packed_u: u32 = @bitCast(ins.imm32);
+                    const col_idx: usize = (packed_u >> 16) & 0xFFFF;
+                    const field_idx: usize = packed_u & 0xFFFF;
+                    if (col_idx >= chunk.cols.len) {
+                        self.setTrap("r01-t-bounds", "r10-ecs", span);
+                        return TypedVal.undef();
+                    }
+                    const col = chunk.cols[col_idx];
+                    if (!col.writable) {
+                        self.setTrap("r01-t-borrow-conflict", "r10-ecs", span);
+                        return TypedVal.undef();
+                    }
+                    if (row_i < 0 or @as(usize, @intCast(row_i)) >= col.row_count) {
+                        self.setTrap("r01-t-bounds", "r10-ecs", span);
+                        return TypedVal.undef();
+                    }
+                    const field_off: usize = if (field_idx < col.field_offsets.len) col.field_offsets[field_idx] else field_idx * 4;
+                    const kind: EcsColKind = if (field_idx < col.field_kinds.len) col.field_kinds[field_idx] else .f32;
+                    const elem_size: usize = switch (kind) {
+                        .f32, .i32, .u32 => 4,
+                        .f64, .i64, .u64 => 8,
+                    };
+                    if (field_off + elem_size > col.stride) {
+                        self.setTrap("r01-t-bounds", "r10-ecs", span);
+                        return TypedVal.undef();
+                    }
+                    const byte_pos = @as(usize, @intCast(row_i)) * col.stride + field_off;
+                    const v = regs[ins.dst];
+                    switch (kind) {
+                        .f32 => std.mem.writeInt(u32, col.ptr[byte_pos..][0..4], @truncate(v.payload), .little),
+                        .i32 => std.mem.writeInt(i32, col.ptr[byte_pos..][0..4], v.asI32(), .little),
+                        .u32 => std.mem.writeInt(u32, col.ptr[byte_pos..][0..4], v.asU32(), .little),
+                        .f64 => std.mem.writeInt(u64, col.ptr[byte_pos..][0..8], v.payload, .little),
+                        .i64 => std.mem.writeInt(i64, col.ptr[byte_pos..][0..8], v.asI64(), .little),
+                        .u64 => std.mem.writeInt(u64, col.ptr[byte_pos..][0..8], v.asU64(), .little),
+                    }
                     pc += 1;
                 },
             }
@@ -2388,8 +3651,9 @@ pub const VmInstance = struct {
     }
 };
 
-/// Execute zero or more module initializers in topological order followed by `function_id`
-/// on a GC-rooted `VmInstance`.
+// ============================================================================
+// Sole Public `eval_bytecode` Execution Interface (Verified Modules Only!)
+// ============================================================================
 pub fn eval_bytecode_with_inits(
     rt: *rt_mod.R06Runtime,
     mod: *const bc.VerifiedModule,
@@ -2446,8 +3710,8 @@ pub fn eval_bytecode_with_inits(
     }
     if (rv.tag == .string) {
         if (out_str_utf8) |dst_buf| {
-            if (inst.getString(rv)) |units| {
-                const utf8 = std.unicode.utf16LeToUtf8Alloc(rt.allocator, units) catch null;
+            if (VmInstance.getStringObj(rv)) |sobj| {
+                const utf8 = rt_mod.stringToLossyUtf8Alloc(rt.allocator, sobj) catch null;
                 if (utf8) |u8s| {
                     defer rt.allocator.free(u8s);
                     dst_buf.appendSlice(rt.allocator, u8s) catch {};
@@ -2507,13 +3771,10 @@ pub const NativeCallBridge = struct {
     invoke_fn: *const fn (ctx: *anyopaque, args: []const TypedVal) rt_mod.BoundaryResult,
 };
 
-/// VM -> Native bridge: invokes a registered native callback with typed arguments and
-/// returns a structured `BoundaryResult` (never allowing native errors to corrupt VM state).
 pub fn callNativeFromVm(bridge: *const NativeCallBridge, args: []const TypedVal) rt_mod.BoundaryResult {
     return bridge.invoke_fn(bridge.ctx, args);
 }
 
-/// Generalized Native -> VM bridge supporting arbitrary argument counts & scalar/ref types.
 pub fn invokeVmFromNativeArgs(
     ctx: *const TierBridgeContext,
     function_id: [32]u8,
@@ -2558,7 +3819,6 @@ pub fn invokeVmFromNativeArgs(
     };
 }
 
-/// Native-callable C-ABI trampoline invoking a verified VM function by `FunctionId`.
 pub fn invokeVmFromNative(
     ctx: *const TierBridgeContext,
     function_id: [32]u8,

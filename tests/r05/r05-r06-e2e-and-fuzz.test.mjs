@@ -7,10 +7,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
+import { resolveZigCacheEnv } from '../../compiler/tsfg-paths.mjs';
 import { canonical } from '../../compiler/identity.mjs';
 import { commonSourceFormatV3 } from '../../compiler/common-program-common.mjs';
 import { readCommonProgramFacts } from '../../compiler/common-program-facts.mjs';
@@ -28,13 +29,17 @@ const BUILD_DIR = process.env.TSFG_R05_BUILD_DIR ?? 'E:\\tsfg-build\\r05';
 let cachedVmExe = null;
 async function ensureR05VmExe() {
   if (cachedVmExe) return cachedVmExe;
+  if (process.env.TSFG_R05_VM_EXE && existsSync(process.env.TSFG_R05_VM_EXE)) {
+    cachedVmExe = process.env.TSFG_R05_VM_EXE;
+    return cachedVmExe;
+  }
   await mkdir(BUILD_DIR, { recursive: true });
   const exe = path.join(BUILD_DIR, 'tsfg-r05-vm.exe');
   const res = spawnSync(ZIG_EXE, [
     'build-exe', 'r05-vm-cli.zig',
     '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto',
     `-femit-bin=${exe}`,
-  ], { cwd: path.resolve('runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
+  ], { cwd: path.resolve('runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() });
   assert.equal(res.status, 0, `zig build-exe r05-vm-cli failed:\n${res.stderr.toString('utf8')}`);
   cachedVmExe = exe;
   return exe;
@@ -156,7 +161,7 @@ export function sumLoop(n: i32): i32 {
   // Div-zero trap + Fuel exhaustion trap parity
   const divTrap = JSON.parse(runZigVm(vmExe, lowered.bytes, ['--run', String(divIdx), '--args', '10,0']).stdout);
   assert.equal(divTrap.status, 'trap');
-  assert.equal(divTrap.code, 'r01-t-div-zero');
+  assert.equal(divTrap.code, 'r01-t-divide-zero');
 
   const fuelTrapU = JSON.parse(runZigVm(vmExe, lowered.bytes, ['--run', String(sumIdx), '--unfused', '--fuel', '10', '--args', '50']).stdout);
   const fuelTrapF = JSON.parse(runZigVm(vmExe, lowered.bytes, ['--run', String(sumIdx), '--fuel', '10', '--args', '50']).stdout);

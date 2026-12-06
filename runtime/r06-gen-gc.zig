@@ -2,11 +2,16 @@
 //! R06 Incremental Generational Tracing GC with:
 //!   - Moving young generation (copying evacuation; physical addresses genuinely relocate)
 //!   - Non-moving old generation (promoted objects remain pinned at stable addresses)
+//!   - Unified GC heap for ALL managed object kinds: class_instance, closure_env,
+//!     array_backing, canonical WTF-8 string_obj, closure_obj, map_obj, set_obj,
+//!     value_box, and span_obj
 //!   - Old->Young write barrier + Remembered Set (updates old edges on young relocation)
 //!   - Incremental tri-color (white/gray/black) major marking with SATB barrier & bounded work steps
 //!   - Explicit Interpreter Root Frames + Owned Deep-Copied Multi-Function AOT StackMaps
-//!   - Chained AOT Shadow Stack (`AotShadowFrame`) so nested AOT->AOT calls relocate ALL caller frames
-//!   - Strict OOM byte budget + multi-threaded Safepoint Coordinator + Real Profiler Instrumentation
+//!   - Chained AOT Shadow Stack (`AotShadowFrame` & C-ABI `CAotShadowFrame`) so nested
+//!     AOT->AOT calls relocate ALL caller frames
+//!   - Strict OOM byte budget (including variable payloads/bytes & dynamic growth)
+//!   - Multi-threaded Safepoint Coordinator + Real Profiler Instrumentation
 const std = @import("std");
 const proto = @import("r04-protocols.zig");
 const profiler = @import("tsfg-profiler.zig");
@@ -35,7 +40,22 @@ pub const ObjectKind = enum(u8) {
     closure_env = 1,
     array_backing = 2,
     string_obj = 3,
+    closure_obj = 4,
+    map_obj = 5,
+    set_obj = 6,
+    value_box = 7,
+    span_obj = 8,
 };
+
+/// Returns true iff a `ValTag` numeric value holds a GC-managed `*GcObject` pointer.
+/// Matches `r05-bytecode.ValTag` and `TsfgVal.tag`:
+///   5=ref, 6=closure, 7=array, 8=span, 9=string, 14=map, 15=set
+pub inline fn isManagedValTag(tag: u16) bool {
+    return switch (tag) {
+        5, 6, 7, 8, 9, 14, 15 => true,
+        else => false,
+    };
+}
 
 /// Managed heap object. Young objects are reallocated to a brand-new address on every minor GC;
 /// old objects stay pinned at their allocated address until swept.
@@ -49,6 +69,23 @@ pub const GcObject = struct {
     in_remembered_set: bool,
     scalars: []u64,
     edges: []?*GcObject,
+    bytes: []u8 = &.{},
+    /// Kind-specific compact metadata:
+    ///   string_obj: utf16 code-unit length
+    ///   array_backing: live element length
+    ///   closure_env: slot count
+    ///   closure_obj: fn_id
+    ///   map_obj / set_obj: live entry count (size)
+    aux_u32: u32 = 0,
+    /// Kind-specific secondary metadata:
+    ///   array_backing: active Span/ReadSpan borrow count
+    ///   map_obj / set_obj: allocated entry capacity
+    aux_u32_2: u32 = 0,
+    /// Kind-specific 64-bit metadata:
+    ///   string_obj: cached 64-bit WTF-8 hash
+    ///   closure_obj: owner VerifiedModule pointer (or 0 for C-ABI)
+    ///   map_obj / set_obj: bucket count
+    aux_u64: u64 = 0,
     approx_bytes: usize,
 };
 
@@ -64,7 +101,7 @@ pub const RootKind = enum(u8) {
 pub const RootSlot = struct {
     kind: RootKind = .scalar,
     ptr: ?*GcObject = null,
-    /// For union_active_ref, only trace `ptr` when `active_tag == expected_ref_tag`.
+    /// For union_active_ref, only trace `ptr` when `active_tag == expected_ref_tag` or managed.
     active_tag: u16 = 0,
     expected_ref_tag: u16 = 5,
 
@@ -72,7 +109,7 @@ pub const RootSlot = struct {
         return switch (self.kind) {
             .scalar => false,
             .live_ref, .nullable_ref, .derived_span => self.ptr != null,
-            .union_active_ref => self.active_tag == self.expected_ref_tag and self.ptr != null,
+            .union_active_ref => (self.active_tag == self.expected_ref_tag or isManagedValTag(self.active_tag)) and self.ptr != null,
         };
     }
 };
@@ -97,7 +134,7 @@ pub const OwnedSafepointEntry = struct {
     roots: []OwnedRootDesc,
 };
 
-/// Chained AOT Shadow Frame pushed by native code around safepoints/calls so nested
+/// Chained AOT Shadow Frame pushed by Zig native callers around safepoints/calls so nested
 /// AOT -> AOT calls walk and relocate young GC pointers across ALL active native frames!
 pub const AotShadowFrame = struct {
     code_id: u64,
@@ -105,6 +142,30 @@ pub const AotShadowFrame = struct {
     frame_mem: []align(8) u8,
     prev: ?*AotShadowFrame = null,
 };
+
+/// C-ABI compatible chained AOT Shadow Frame matching `TsfgAotShadowFrame` in `include/tsfg_runtime.h`.
+/// When `code_id != 0` (or a StackMap is registered for `code_id`), traces according to the
+/// registered `OwnedSafepointEntry`. When `code_id == 0` and no StackMap is registered,
+/// treats `frame_mem[0..frame_len]` as a packed array of 16-byte `TsfgVal` slots and traces/relocates
+/// every slot whose `tag` satisfies `isManagedValTag(tag)` and `payload != 0`.
+pub const CAotShadowFrame = extern struct {
+    code_id: u64 = 0,
+    pc_offset: u32 = 0,
+    reserved: u32 = 0,
+    frame_mem: ?[*]u8 = null,
+    frame_len: usize = 0,
+    prev: ?*CAotShadowFrame = null,
+};
+
+comptime {
+    if (@sizeOf(CAotShadowFrame) != 40) @compileError("CAotShadowFrame must be 40 bytes on x86_64");
+    if (@offsetOf(CAotShadowFrame, "code_id") != 0) @compileError("CAotShadowFrame.code_id offset mismatch");
+    if (@offsetOf(CAotShadowFrame, "pc_offset") != 8) @compileError("CAotShadowFrame.pc_offset offset mismatch");
+    if (@offsetOf(CAotShadowFrame, "reserved") != 12) @compileError("CAotShadowFrame.reserved offset mismatch");
+    if (@offsetOf(CAotShadowFrame, "frame_mem") != 16) @compileError("CAotShadowFrame.frame_mem offset mismatch");
+    if (@offsetOf(CAotShadowFrame, "frame_len") != 24) @compileError("CAotShadowFrame.frame_len offset mismatch");
+    if (@offsetOf(CAotShadowFrame, "prev") != 32) @compileError("CAotShadowFrame.prev offset mismatch");
+}
 
 /// External handle entry updated by GC whenever a young object relocates or an object is swept.
 pub const HandleHook = struct {
@@ -145,6 +206,7 @@ pub const GenGc = struct {
     major_marking_active: bool = false,
     root_frame_top: ?*RootFrame = null,
     aot_shadow_top: ?*AotShadowFrame = null,
+    c_aot_shadow_top: ?*CAotShadowFrame = null,
     /// Temporary evacuation map during minor GC: old_ptr -> new_ptr
     forwarding: std.AutoHashMapUnmanaged(usize, *GcObject) = .empty,
     /// Registered handle tables / VM root providers
@@ -178,13 +240,14 @@ pub const GenGc = struct {
         self.aot_stackmaps.deinit(self.allocator);
     }
 
-    fn objectBytes(scalar_count: usize, edge_count: usize) usize {
-        return @sizeOf(GcObject) + scalar_count * @sizeOf(u64) + edge_count * @sizeOf(?*GcObject);
+    pub fn objectBytesFull(scalar_count: usize, edge_count: usize, byte_len: usize) usize {
+        return @sizeOf(GcObject) + scalar_count * @sizeOf(u64) + edge_count * @sizeOf(?*GcObject) + byte_len;
     }
 
     fn freeObjectRaw(self: *GenGc, obj: *GcObject) void {
-        self.allocator.free(obj.scalars);
-        self.allocator.free(obj.edges);
+        if (obj.scalars.len > 0) self.allocator.free(obj.scalars);
+        if (obj.edges.len > 0) self.allocator.free(obj.edges);
+        if (obj.bytes.len > 0) self.allocator.free(obj.bytes);
         self.allocator.destroy(obj);
     }
 
@@ -223,6 +286,29 @@ pub const GenGc = struct {
         std.debug.assert(self.aot_shadow_top == frame);
         self.aot_shadow_top = frame.prev;
         frame.prev = null;
+    }
+
+    pub fn pushCAotShadowFrame(self: *GenGc, frame: *CAotShadowFrame) void {
+        frame.prev = self.c_aot_shadow_top;
+        self.c_aot_shadow_top = frame;
+    }
+
+    pub fn popCAotShadowFrame(self: *GenGc, frame: *CAotShadowFrame) void {
+        if (self.c_aot_shadow_top == frame) {
+            self.c_aot_shadow_top = frame.prev;
+            frame.prev = null;
+            return;
+        }
+        // Defensive unlink in case of non-LIFO pop across unwind boundaries
+        var prev_ptr = &self.c_aot_shadow_top;
+        while (prev_ptr.*) |cur| {
+            if (cur == frame) {
+                prev_ptr.* = cur.prev;
+                frame.prev = null;
+                return;
+            }
+            prev_ptr = &cur.prev;
+        }
     }
 
     /// Deep-copies and merges `entries` under `code_id` so multi-function DLLs never overwrite
@@ -270,60 +356,129 @@ pub const GenGc = struct {
         return error.InvalidStackMap;
     }
 
-    fn visitAotShadowFrames(
+    fn visitRawFrameWithSafepoint(
         self: *GenGc,
+        sp: OwnedSafepointEntry,
+        frame_bytes: []u8,
         comptime updater: fn (*GenGc, *?*GcObject) GcError!void,
         write_back: bool,
     ) GcError!void {
-        var cur = self.aot_shadow_top;
-        while (cur) |sf| : (cur = sf.prev) {
-            const sp = try self.lookupSafepoint(sf.code_id, sf.pc_offset);
-            if (@as(usize, @intCast(sp.frame_size)) > sf.frame_mem.len) return error.InvalidStackMap;
-            for (sp.roots) |r| {
-                const off: usize = @intCast(r.slot_offset);
-                if (off + @sizeOf(usize) > sf.frame_mem.len) return error.InvalidStackMap;
-                var is_active = true;
-                if (r.kind == .union_active_ref and r.tag_offset >= 0) {
-                    const toff: usize = @intCast(r.tag_offset);
-                    if (toff + 2 > sf.frame_mem.len) return error.InvalidStackMap;
-                    const tag_val = std.mem.readInt(u16, sf.frame_mem[toff..][0..2], .little);
-                    is_active = (tag_val == 5);
-                }
-                if (!is_active) continue;
-                const raw_ptr = std.mem.readInt(usize, sf.frame_mem[off..][0..@sizeOf(usize)], .little);
-                var obj_ptr: ?*GcObject = if (raw_ptr == 0) null else @ptrFromInt(raw_ptr);
-                if (obj_ptr != null) {
-                    try updater(self, &obj_ptr);
-                    if (write_back) {
-                        const new_raw: usize = if (obj_ptr) |p| @intFromPtr(p) else 0;
-                        std.mem.writeInt(usize, sf.frame_mem[off..][0..@sizeOf(usize)], new_raw, .little);
-                    }
+        if (sp.frame_size < 0 or @as(usize, @intCast(sp.frame_size)) > frame_bytes.len) return error.InvalidStackMap;
+        for (sp.roots) |r| {
+            if (r.slot_offset < 0) return error.InvalidStackMap;
+            const off: usize = @intCast(r.slot_offset);
+            if (off + @sizeOf(usize) > frame_bytes.len) return error.InvalidStackMap;
+            var is_active = true;
+            if (r.kind == .union_active_ref and r.tag_offset >= 0) {
+                const toff: usize = @intCast(r.tag_offset);
+                if (toff + 2 > frame_bytes.len) return error.InvalidStackMap;
+                const tag_val = std.mem.readInt(u16, frame_bytes[toff..][0..2], .little);
+                is_active = isManagedValTag(tag_val);
+            }
+            if (!is_active) continue;
+            const raw_ptr = std.mem.readInt(usize, frame_bytes[off..][0..@sizeOf(usize)], .little);
+            var obj_ptr: ?*GcObject = if (raw_ptr == 0) null else @ptrFromInt(raw_ptr);
+            if (obj_ptr != null) {
+                try updater(self, &obj_ptr);
+                if (write_back) {
+                    const new_raw: usize = if (obj_ptr) |p| @intFromPtr(p) else 0;
+                    std.mem.writeInt(usize, frame_bytes[off..][0..@sizeOf(usize)], new_raw, .little);
                 }
             }
         }
     }
 
-    /// Allocate a new object in the moving young generation, enforcing `max_heap_bytes`.
-    pub fn alloc(self: *GenGc, type_id: u64, kind: ObjectKind, scalar_count: usize, edge_count: usize) GcError!*GcObject {
-        const bytes = objectBytes(scalar_count, edge_count);
-        if (self.stats.live_bytes + bytes > self.max_heap_bytes) {
+    fn visitAotShadowFrames(
+        self: *GenGc,
+        comptime updater: fn (*GenGc, *?*GcObject) GcError!void,
+        write_back: bool,
+    ) GcError!void {
+        // 1. Zig AotShadowFrame chain
+        var cur = self.aot_shadow_top;
+        while (cur) |sf| : (cur = sf.prev) {
+            const sp = try self.lookupSafepoint(sf.code_id, sf.pc_offset);
+            try self.visitRawFrameWithSafepoint(sp, sf.frame_mem, updater, write_back);
+        }
+
+        // 2. C-ABI CAotShadowFrame chain
+        var c_cur = self.c_aot_shadow_top;
+        while (c_cur) |sf| : (c_cur = sf.prev) {
+            const mem_ptr = sf.frame_mem orelse continue;
+            if (sf.frame_len == 0) continue;
+            const frame_bytes = mem_ptr[0..sf.frame_len];
+            if (self.aot_stackmaps.contains(sf.code_id)) {
+                const sp = try self.lookupSafepoint(sf.code_id, sf.pc_offset);
+                try self.visitRawFrameWithSafepoint(sp, frame_bytes, updater, write_back);
+            } else if (sf.code_id == 0 and (sf.frame_len % 16) == 0) {
+                // Packed TsfgVal (16-byte) shadow frame mode: tag at +0 (u16), payload/ptr at +8 (u64)
+                var off: usize = 0;
+                while (off + 16 <= frame_bytes.len) : (off += 16) {
+                    const tag_val = std.mem.readInt(u16, frame_bytes[off..][0..2], .little);
+                    if (!isManagedValTag(tag_val)) continue;
+                    const raw_ptr = std.mem.readInt(usize, frame_bytes[off + 8 ..][0..@sizeOf(usize)], .little);
+                    if (raw_ptr == 0) continue;
+                    var obj_ptr: ?*GcObject = @ptrFromInt(raw_ptr);
+                    try updater(self, &obj_ptr);
+                    if (write_back) {
+                        const new_raw: usize = if (obj_ptr) |p| @intFromPtr(p) else 0;
+                        std.mem.writeInt(usize, frame_bytes[off + 8 ..][0..@sizeOf(usize)], new_raw, .little);
+                    }
+                }
+            } else {
+                return error.InvalidStackMap;
+            }
+        }
+    }
+
+    fn ensureBudget(self: *GenGc, additional_bytes: usize) GcError!void {
+        if (additional_bytes > self.max_heap_bytes) return error.OutOfMemory;
+        if (self.stats.live_bytes + additional_bytes > self.max_heap_bytes) {
             try self.collectMinor();
-            if (self.stats.live_bytes + bytes > self.max_heap_bytes) {
+            if (self.stats.live_bytes + additional_bytes > self.max_heap_bytes) {
                 try self.collectMajorFull();
             }
-            if (self.stats.live_bytes + bytes > self.max_heap_bytes) {
+            if (self.stats.live_bytes + additional_bytes > self.max_heap_bytes) {
                 return error.OutOfMemory;
             }
         }
+    }
+
+    /// Allocate a new object in the moving young generation with scalars, GC edges, and raw bytes,
+    /// strictly enforcing `max_heap_bytes`.
+    pub fn allocFull(
+        self: *GenGc,
+        type_id: u64,
+        kind: ObjectKind,
+        scalar_count: usize,
+        edge_count: usize,
+        byte_len: usize,
+    ) GcError!*GcObject {
+        const total_bytes = objectBytesFull(scalar_count, edge_count, byte_len);
+        try self.ensureBudget(total_bytes);
 
         const obj = self.allocator.create(GcObject) catch return error.OutOfMemory;
         errdefer self.allocator.destroy(obj);
-        const scalars = self.allocator.alloc(u64, scalar_count) catch return error.OutOfMemory;
-        errdefer self.allocator.free(scalars);
-        @memset(scalars, 0);
-        const edges = self.allocator.alloc(?*GcObject, edge_count) catch return error.OutOfMemory;
-        errdefer self.allocator.free(edges);
-        @memset(edges, null);
+
+        const scalars: []u64 = if (scalar_count > 0) blk: {
+            const s = self.allocator.alloc(u64, scalar_count) catch return error.OutOfMemory;
+            @memset(s, 0);
+            break :blk s;
+        } else &.{};
+        errdefer if (scalars.len > 0) self.allocator.free(scalars);
+
+        const edges: []?*GcObject = if (edge_count > 0) blk: {
+            const e = self.allocator.alloc(?*GcObject, edge_count) catch return error.OutOfMemory;
+            @memset(e, null);
+            break :blk e;
+        } else &.{};
+        errdefer if (edges.len > 0) self.allocator.free(edges);
+
+        const raw_bytes: []u8 = if (byte_len > 0) blk: {
+            const b = self.allocator.alloc(u8, byte_len) catch return error.OutOfMemory;
+            @memset(b, 0);
+            break :blk b;
+        } else &.{};
+        errdefer if (raw_bytes.len > 0) self.allocator.free(raw_bytes);
 
         obj.* = .{
             .id = self.next_id,
@@ -335,12 +490,96 @@ pub const GenGc = struct {
             .in_remembered_set = false,
             .scalars = scalars,
             .edges = edges,
-            .approx_bytes = bytes,
+            .bytes = raw_bytes,
+            .approx_bytes = total_bytes,
         };
         self.young.append(self.allocator, obj) catch return error.OutOfMemory;
         self.next_id += 1;
-        self.stats.live_bytes += bytes;
+        self.stats.live_bytes += total_bytes;
         self.stats.young_count = self.young.items.len;
+        return obj;
+    }
+
+    /// Allocate a new object in the moving young generation, enforcing `max_heap_bytes`.
+    pub fn alloc(self: *GenGc, type_id: u64, kind: ObjectKind, scalar_count: usize, edge_count: usize) GcError!*GcObject {
+        return self.allocFull(type_id, kind, scalar_count, edge_count, 0);
+    }
+
+    /// Resize an existing GC object's `scalars`, `edges`, and/or `bytes` slices while strictly
+    /// accounting for heap delta against `max_heap_bytes` and keeping `obj_slot.*` rooted
+    /// across any triggered minor/major collection!
+    pub fn resizePayload(
+        self: *GenGc,
+        obj_slot: *?*GcObject,
+        new_scalar_count: usize,
+        new_edge_count: usize,
+        new_byte_len: usize,
+    ) GcError!*GcObject {
+        const cur0 = obj_slot.* orelse return error.InvalidObject;
+        const old_approx = cur0.approx_bytes;
+        const new_approx = objectBytesFull(new_scalar_count, new_edge_count, new_byte_len);
+        const delta: usize = if (new_approx > old_approx) new_approx - old_approx else 0;
+
+        if (delta > 0 and self.stats.live_bytes + delta > self.max_heap_bytes) {
+            var pin_slots = [_]RootSlot{.{ .kind = .live_ref, .ptr = cur0 }};
+            var pin_frame = RootFrame{ .slots = &pin_slots };
+            self.pushRootFrame(&pin_frame);
+            defer self.popRootFrame(&pin_frame);
+
+            try self.ensureBudget(delta);
+            obj_slot.* = pin_slots[0].ptr;
+        }
+
+        const obj = obj_slot.* orelse return error.InvalidObject;
+
+        const new_scalars: []u64 = if (new_scalar_count == obj.scalars.len)
+            obj.scalars
+        else if (new_scalar_count > 0) blk: {
+            const s = self.allocator.alloc(u64, new_scalar_count) catch return error.OutOfMemory;
+            const copy_n = @min(obj.scalars.len, new_scalar_count);
+            if (copy_n > 0) @memcpy(s[0..copy_n], obj.scalars[0..copy_n]);
+            if (new_scalar_count > copy_n) @memset(s[copy_n..], 0);
+            break :blk s;
+        } else &.{};
+        errdefer if (new_scalar_count != obj.scalars.len and new_scalars.len > 0) self.allocator.free(new_scalars);
+
+        const new_edges: []?*GcObject = if (new_edge_count == obj.edges.len)
+            obj.edges
+        else if (new_edge_count > 0) blk: {
+            const e = self.allocator.alloc(?*GcObject, new_edge_count) catch return error.OutOfMemory;
+            const copy_n = @min(obj.edges.len, new_edge_count);
+            if (copy_n > 0) @memcpy(e[0..copy_n], obj.edges[0..copy_n]);
+            if (new_edge_count > copy_n) @memset(e[copy_n..], null);
+            break :blk e;
+        } else &.{};
+        errdefer if (new_edge_count != obj.edges.len and new_edges.len > 0) self.allocator.free(new_edges);
+
+        const new_bytes: []u8 = if (new_byte_len == obj.bytes.len)
+            obj.bytes
+        else if (new_byte_len > 0) blk: {
+            const b = self.allocator.alloc(u8, new_byte_len) catch return error.OutOfMemory;
+            const copy_n = @min(obj.bytes.len, new_byte_len);
+            if (copy_n > 0) @memcpy(b[0..copy_n], obj.bytes[0..copy_n]);
+            if (new_byte_len > copy_n) @memset(b[copy_n..], 0);
+            break :blk b;
+        } else &.{};
+
+        // Commit swap cleanly (no error points remain)
+        if (new_scalar_count != obj.scalars.len and obj.scalars.len > 0) self.allocator.free(obj.scalars);
+        if (new_edge_count != obj.edges.len and obj.edges.len > 0) self.allocator.free(obj.edges);
+        if (new_byte_len != obj.bytes.len and obj.bytes.len > 0) self.allocator.free(obj.bytes);
+
+        obj.scalars = new_scalars;
+        obj.edges = new_edges;
+        obj.bytes = new_bytes;
+
+        const actual_old = obj.approx_bytes;
+        obj.approx_bytes = new_approx;
+        if (new_approx >= actual_old) {
+            self.stats.live_bytes += (new_approx - actual_old);
+        } else {
+            self.stats.live_bytes -|= (actual_old - new_approx);
+        }
         return obj;
     }
 
@@ -395,10 +634,21 @@ pub const GenGc = struct {
 
         const dst = self.allocator.create(GcObject) catch return error.OutOfMemory;
         errdefer self.allocator.destroy(dst);
-        const scalars = self.allocator.dupe(u64, cur.scalars) catch return error.OutOfMemory;
-        errdefer self.allocator.free(scalars);
-        const edges = self.allocator.dupe(?*GcObject, cur.edges) catch return error.OutOfMemory;
-        errdefer self.allocator.free(edges);
+        const scalars: []u64 = if (cur.scalars.len > 0)
+            self.allocator.dupe(u64, cur.scalars) catch return error.OutOfMemory
+        else
+            &.{};
+        errdefer if (scalars.len > 0) self.allocator.free(scalars);
+        const edges: []?*GcObject = if (cur.edges.len > 0)
+            self.allocator.dupe(?*GcObject, cur.edges) catch return error.OutOfMemory
+        else
+            &.{};
+        errdefer if (edges.len > 0) self.allocator.free(edges);
+        const bytes: []u8 = if (cur.bytes.len > 0)
+            self.allocator.dupe(u8, cur.bytes) catch return error.OutOfMemory
+        else
+            &.{};
+        errdefer if (bytes.len > 0) self.allocator.free(bytes);
 
         const next_age = cur.age +| 1;
         const promote = next_age >= self.promotion_age;
@@ -412,6 +662,10 @@ pub const GenGc = struct {
             .in_remembered_set = false,
             .scalars = scalars,
             .edges = edges,
+            .bytes = bytes,
+            .aux_u32 = cur.aux_u32,
+            .aux_u32_2 = cur.aux_u32_2,
+            .aux_u64 = cur.aux_u64,
             .approx_bytes = cur.approx_bytes,
         };
 
@@ -452,7 +706,7 @@ pub const GenGc = struct {
         // 1b. Evacuate roots across ALL chained native AOT shadow frames (rewriting in place)
         try self.visitAotShadowFrames(evacuateYoungPtr, true);
 
-        // 2. Evacuate external handle table & VM global/closure/array/exception roots
+        // 2. Evacuate external handle table & VM global/stack/exception/borrow roots
         for (self.handle_hooks.items) |hook| {
             try hook.visit_fn(hook.ctx, &evacuateYoungPtr, self);
         }
@@ -483,6 +737,10 @@ pub const GenGc = struct {
                     if (edge.*) |newly| {
                         scan_queue.append(self.allocator, newly) catch return error.OutOfMemory;
                     }
+                }
+                // Preserve tri-color invariant if a young object promoted to old during active major mark
+                if (self.major_marking_active and obj.generation == .old) {
+                    try self.shadeOldGray(edge);
                 }
             }
         }
@@ -596,6 +854,9 @@ pub const GenGc = struct {
         try self.visitAotShadowFrames(shadeOldGray, false);
         for (self.handle_hooks.items) |hook| {
             try hook.visit_fn(hook.ctx, &shadeOldGray, self);
+        }
+        for (self.young.items) |y| {
+            for (y.edges) |*e| try self.shadeOldGray(e);
         }
         while (self.gray_stack.items.len > 0) {
             const obj = self.gray_stack.pop().?;

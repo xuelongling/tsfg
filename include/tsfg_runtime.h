@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* Public Windows x64 C-ABI Host SDK Header for `tsfg_runtime.lib` / `tsfg_runtime.dll`. */
+/* Public Windows x64 / Cross-Platform C-ABI Host & AOT Runtime Header for `tsfg_runtime.lib`. */
 #ifndef TSFG_RUNTIME_H
 #define TSFG_RUNTIME_H
 
@@ -12,7 +12,49 @@ extern "C" {
 
 #define TSFG_RUNTIME_ABI_VERSION 1u
 
+/* Unified TsfgVal tags (matches r05-bytecode.ValTag) */
+enum TsfgValTag {
+    TSFG_TAG_UNDEFINED = 0,
+    TSFG_TAG_NULL      = 1,
+    TSFG_TAG_BOOL      = 2,
+    TSFG_TAG_I32       = 3,
+    TSFG_TAG_F64       = 4,
+    TSFG_TAG_REF       = 5,
+    TSFG_TAG_CLOSURE   = 6,
+    TSFG_TAG_ARRAY     = 7,
+    TSFG_TAG_SPAN      = 8,
+    TSFG_TAG_STRING    = 9,
+    TSFG_TAG_I64       = 10,
+    TSFG_TAG_U32       = 11,
+    TSFG_TAG_U64       = 12,
+    TSFG_TAG_F32       = 13,
+    TSFG_TAG_MAP       = 14,
+    TSFG_TAG_SET       = 15
+};
+
+/* Unified R01/R06 Runtime Trap Codes */
+enum TsfgTrapCode {
+    TSFG_TRAP_NONE            = 0,
+    TSFG_TRAP_FUEL            = 1,
+    TSFG_TRAP_DEPTH           = 2,
+    TSFG_TRAP_DIVIDE_ZERO     = 3,
+    TSFG_TRAP_BOUNDS          = 4,
+    TSFG_TRAP_BORROW_CONFLICT = 5,
+    TSFG_TRAP_SPAN_EXPIRED    = 6,
+    TSFG_TRAP_SPAN_READONLY   = 7,
+    TSFG_TRAP_SPAN_ESCAPE     = 8,
+    TSFG_TRAP_UNDEF_NUMERIC   = 9,
+    TSFG_TRAP_TDZ             = 10,
+    TSFG_TRAP_NARROW          = 11,
+    TSFG_TRAP_OOM             = 12,
+    TSFG_TRAP_INVALID_HANDLE  = 13,
+    TSFG_TRAP_REMAINDER_ZERO  = 14,
+    TSFG_TRAP_SHIFT_COUNT     = 15,
+    TSFG_TRAP_INVALID_UTF8    = 16
+};
+
 typedef struct TsfgEngineOpaque* TsfgEngineHandle;
+typedef struct TsfgModuleOpaque* TsfgModuleHandle;
 
 typedef struct TsfgResourceHandle {
     uint32_t index;
@@ -24,10 +66,39 @@ typedef struct TsfgStringView {
     size_t len;
 } TsfgStringView;
 
+typedef struct TsfgVal {
+    uint16_t tag;      /* matches r05-bytecode.ValTag (0..15) */
+    uint16_t flags;
+    uint32_t aux;      /* e.g. span offset/len or closure fn_id */
+    uint64_t payload;  /* scalar bits OR GcObject* (relocated via AotShadowFrame!) */
+} TsfgVal;
+
+typedef struct TsfgAotShadowFrame {
+    uint64_t code_id;
+    uint32_t pc_offset;
+    uint32_t reserved;
+    uint8_t* frame_mem;
+    size_t   frame_len;
+    struct TsfgAotShadowFrame* prev;
+} TsfgAotShadowFrame;
+
+typedef int32_t (*TsfgHotNativeFn)(
+    TsfgEngineHandle eng,
+    void* env_obj,
+    const TsfgVal* args,
+    uint32_t argc,
+    TsfgVal* out_val
+);
+
+/* ========================================================================= */
+/* Engine Lifecycle & Module Evaluation                                      */
+/* ========================================================================= */
 uint32_t tsfg_runtime_abi_version(void);
 TsfgEngineHandle tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads);
 void tsfg_engine_destroy(TsfgEngineHandle engine);
 void tsfg_engine_enable_profiling(TsfgEngineHandle engine, uint8_t enabled);
+
+/* Leak-free one-shot bytecode evaluation (destroys temporary module/VM after eval). */
 int32_t tsfg_engine_eval_i32(
     TsfgEngineHandle engine,
     const uint8_t* bytecode_ptr,
@@ -36,6 +107,97 @@ int32_t tsfg_engine_eval_i32(
     int32_t arg0,
     int32_t arg1,
     int32_t* out_val
+);
+
+/* Reusable persistent module handle API. */
+TsfgModuleHandle tsfg_engine_load_module(
+    TsfgEngineHandle engine,
+    const uint8_t* bytecode_ptr,
+    size_t bytecode_len
+);
+void tsfg_engine_unload_module(TsfgEngineHandle engine, TsfgModuleHandle mod);
+int32_t tsfg_module_eval_i32(
+    TsfgModuleHandle mod,
+    uint32_t fn_idx,
+    int32_t arg0,
+    int32_t arg1,
+    int32_t* out_val
+);
+
+/* ========================================================================= */
+/* AOT Execution Context, Semantic Fuel, Traps & Managed Exceptions          */
+/* ========================================================================= */
+void tsfg_rt_reset_call(TsfgEngineHandle eng, uint64_t fuel, uint32_t max_depth);
+int32_t tsfg_rt_fuel_step(TsfgEngineHandle eng, uint32_t cost);
+void tsfg_rt_set_trap(TsfgEngineHandle eng, int32_t trap_code);
+int32_t tsfg_rt_get_trap(TsfgEngineHandle eng);
+void tsfg_rt_throw(TsfgEngineHandle eng, TsfgVal payload);
+int32_t tsfg_rt_has_exc(TsfgEngineHandle eng);
+TsfgVal tsfg_rt_take_exc(TsfgEngineHandle eng);
+
+/* ========================================================================= */
+/* GenGc Shadow Frames, Objects, Arrays, Canonical WTF-8 Strings, Collections*/
+/* ========================================================================= */
+void tsfg_rt_push_shadow_frame(TsfgEngineHandle eng, TsfgAotShadowFrame* frame);
+void tsfg_rt_pop_shadow_frame(TsfgEngineHandle eng, TsfgAotShadowFrame* frame);
+void tsfg_rt_gc_safepoint(TsfgEngineHandle eng);
+
+void* tsfg_rt_alloc_obj(TsfgEngineHandle eng, uint64_t type_id, uint32_t scalar_fields, uint32_t ref_fields);
+uint64_t tsfg_rt_obj_get_scalar(void* obj, uint32_t idx);
+void tsfg_rt_obj_set_scalar(void* obj, uint32_t idx, uint64_t val);
+void* tsfg_rt_obj_get_ref(void* obj, uint32_t idx);
+void tsfg_rt_obj_set_ref(TsfgEngineHandle eng, void* obj, uint32_t idx, void* child);
+
+void* tsfg_rt_alloc_array(TsfgEngineHandle eng, uint32_t initial_len);
+uint32_t tsfg_rt_array_len(void* arr);
+TsfgVal tsfg_rt_array_get(TsfgEngineHandle eng, void* arr, uint32_t idx);
+void tsfg_rt_array_set(TsfgEngineHandle eng, void* arr, uint32_t idx, TsfgVal val);
+uint32_t tsfg_rt_array_push(TsfgEngineHandle eng, void* arr, TsfgVal val);
+TsfgVal tsfg_rt_array_pop(TsfgEngineHandle eng, void* arr);
+
+void* tsfg_rt_alloc_string_u16(TsfgEngineHandle eng, const uint16_t* units, uint32_t len);
+uint32_t tsfg_rt_string_len(void* str);
+uint32_t tsfg_rt_string_char_code_at(TsfgEngineHandle eng, void* str, uint32_t idx);
+void* tsfg_rt_string_concat(TsfgEngineHandle eng, void* a, void* b);
+void* tsfg_rt_string_slice(TsfgEngineHandle eng, void* s, int32_t start, int32_t end);
+int32_t tsfg_rt_string_to_strict_view(TsfgEngineHandle eng, void* str, TsfgStringView* out_view);
+
+void* tsfg_rt_alloc_closure(TsfgEngineHandle eng, uint32_t fn_id, void* env_obj);
+
+void* tsfg_rt_alloc_map(TsfgEngineHandle eng);
+TsfgVal tsfg_rt_map_get(TsfgEngineHandle eng, void* map_obj, TsfgVal key);
+void tsfg_rt_map_set(TsfgEngineHandle eng, void* map_obj, TsfgVal key, TsfgVal val);
+int32_t tsfg_rt_map_has(TsfgEngineHandle eng, void* map_obj, TsfgVal key);
+int32_t tsfg_rt_map_delete(TsfgEngineHandle eng, void* map_obj, TsfgVal key);
+uint32_t tsfg_rt_map_size(void* map_obj);
+
+void* tsfg_rt_alloc_set(TsfgEngineHandle eng);
+void tsfg_rt_set_add(TsfgEngineHandle eng, void* set_obj, TsfgVal val);
+int32_t tsfg_rt_set_has(TsfgEngineHandle eng, void* set_obj, TsfgVal val);
+int32_t tsfg_rt_set_delete(TsfgEngineHandle eng, void* set_obj, TsfgVal val);
+uint32_t tsfg_rt_set_size(void* set_obj);
+
+TsfgVal tsfg_rt_global_get(TsfgEngineHandle eng, uint32_t slot);
+void tsfg_rt_global_set(TsfgEngineHandle eng, uint32_t slot, TsfgVal val);
+
+/* Exact R01 Integer Division, Remainder, and Shift-Count Checks */
+int32_t tsfg_rt_div_i32(TsfgEngineHandle eng, int32_t a, int32_t b);
+int32_t tsfg_rt_rem_i32(TsfgEngineHandle eng, int32_t a, int32_t b);
+int64_t tsfg_rt_div_i64(TsfgEngineHandle eng, int64_t a, int64_t b);
+int64_t tsfg_rt_rem_i64(TsfgEngineHandle eng, int64_t a, int64_t b);
+int32_t tsfg_rt_shift_check(TsfgEngineHandle eng, int64_t count, uint32_t bit_width);
+
+/* ========================================================================= */
+/* Unified FunctionCell Hot-Reload Dispatch                                  */
+/* ========================================================================= */
+int32_t tsfg_rt_register_hot_native(TsfgEngineHandle eng, uint32_t fn_id, TsfgHotNativeFn fn_ptr);
+int32_t tsfg_rt_call_hot(
+    TsfgEngineHandle eng,
+    uint32_t fn_id,
+    void* env_obj,
+    const TsfgVal* args,
+    uint32_t argc,
+    TsfgVal* out_val
 );
 
 #ifdef __cplusplus

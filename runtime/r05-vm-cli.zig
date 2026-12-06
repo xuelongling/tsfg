@@ -51,7 +51,7 @@ pub fn main(init: std.process.Init) !void {
         defer out.deinit(allocator);
         var total_fused: u32 = 0;
         for (mod.functions) |f| total_fused += f.fused_count;
-        try out.print(allocator, "{{\"status\":\"verified\",\"functions\":{d},\"fusedSuperinstructions\":{d}}}\n", .{ mod.functions.len, total_fused });
+        try out.print(allocator, "{{\"status\":\"verified\",\"version\":{d},\"functions\":{d},\"types\":{d},\"fusedSuperinstructions\":{d}}}\n", .{ mod.version, mod.functions.len, mod.type_table.len, total_fused });
         try writeStdout(io, out.items);
         return;
     }
@@ -125,6 +125,9 @@ pub fn main(init: std.process.Init) !void {
                 } else if (std.mem.startsWith(u8, tok, "u32:")) {
                     const n = try std.fmt.parseInt(u32, tok[4..], 10);
                     try call_args.append(allocator, vm.TypedVal.fromU32(n));
+                } else if (std.mem.startsWith(u8, tok, "u64:")) {
+                    const n = try std.fmt.parseInt(u64, tok[4..], 10);
+                    try call_args.append(allocator, vm.TypedVal.fromU64(n));
                 } else {
                     const n = try std.fmt.parseInt(i32, tok, 10);
                     try call_args.append(allocator, vm.TypedVal.fromI32(n));
@@ -196,13 +199,14 @@ pub fn main(init: std.process.Init) !void {
     defer out.deinit(allocator);
     try out.print(
         allocator,
-        "{{\"status\":\"{s}\",\"tag\":{d},\"i32\":{d},\"i64\":{d},\"u32\":{d},\"f32Bits\":\"{x:0>8}\",\"f64Bits\":\"{x:0>16}\",\"bool\":{},\"str\":",
+        "{{\"status\":\"{s}\",\"tag\":{d},\"i32\":{d},\"i64\":{d},\"u32\":{d},\"u64\":{d},\"f32Bits\":\"{x:0>8}\",\"f64Bits\":\"{x:0>16}\",\"bool\":{},\"str\":",
         .{
             @tagName(res.status),
             @intFromEnum(res.value.tag),
             res.value.asI32(),
             res.value.asI64(),
             res.value.asU32(),
+            res.value.asU64(),
             @as(u32, @truncate(res.value.payload)),
             res.value.payload,
             res.value.payload != 0,
