@@ -1951,4 +1951,65 @@ export function checkNative(): i32 {
       await rm(workDir, { recursive: true, force: true });
     }
   }
+
+  // 4. R4 Medium-2: Single-call reclaim() MUST sweep old-gen dynamic closures & unload DLL even
+  //    when retired regular descriptors coexist from history eviction without prior reclaim()!
+  {
+    const v1 = `
+function makeBase(k: i32): (x: i32) => i32 {
+  return (x: i32): i32 => x + k;
+}
+let g1: (x: i32) => i32 = makeBase(1);
+let g2: (x: i32) => i32 = makeBase(2);
+export function updateBoth(k: i32): i32 {
+  g1 = makeBase(k);
+  g2 = makeBase(k + 1);
+  return 1;
+}
+export function invokeBoth(x: i32): i32 {
+  return g1(x) + g2(x);
+}
+export function clearOnly(): i32 {
+  g1 = makeBase(1);
+  g2 = makeBase(2);
+  return 0;
+}
+`;
+    const v2Native = v1.replace(
+      'g1 = makeBase(k);\n  g2 = makeBase(k + 1);\n  return 1;',
+      'g1 = (x: i32): i32 => x + k * 10;\n  g2 = (x: i32): i32 => x + k * 100;\n  return 2;',
+    );
+
+    const workDir = path.join(resolveTempDir('r09-r4-single-reclaim-evict'), `run_${Date.now()}`);
+    const session = new TsLiveHotReloadSession({ workDir });
+    try {
+      await session.start(v1);
+      const p2 = await session.applySourceUpdate(v2Native, { tier: 'native' });
+      assert.equal(p2.status, 'patched', JSON.stringify(p2));
+      assert.equal((await session.call('updateBoth', ['3'])).i32, 2);
+      // Two calls to invokeBoth promote g1 & g2 into old-gen via native closure safepoints
+      assert.equal((await session.call('invokeBoth', ['5'])).i32, 340);
+      assert.equal((await session.call('invokeBoth', ['5'])).i32, 340);
+
+      // Push 10 bytecode updates to `updateBoth` (evicting v2 native descriptor into `self.retired` without calling reclaim!)
+      for (let ver = 3; ver <= 12; ver++) {
+        const vn = v1.replace('return 1;', `return ${ver};`);
+        const pv = await session.applySourceUpdate(vn, { tier: 'bytecode' });
+        assert.equal(pv.status, 'patched', JSON.stringify(pv));
+      }
+      // Live old-gen closures MUST still execute before clearing!
+      assert.equal((await session.call('invokeBoth', ['5'])).i32, 340);
+
+      // Clear references WITHOUT triggering minor GC, then call reclaim() ONCE!
+      assert.equal((await session.call('clearOnly', [])).i32, 0);
+      const rec = await session.reclaim();
+      assert.equal(rec.ok, true, JSON.stringify(rec));
+      assert.equal(rec.remainingRetired, 0, JSON.stringify(rec));
+      // Single reclaim() MUST reclaim retired regular descriptor + BOTH old-gen dynamic closures + unload DLL!
+      assert.ok(rec.unloadedDlls >= 1, `expected single reclaim() to unload evicted multi-closure DLL, got ${JSON.stringify(rec)}`);
+    } finally {
+      await session.stop();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  }
 });

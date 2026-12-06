@@ -526,7 +526,7 @@ struct MlirModuleBuilder {
     if (e->kind == "env_var" && e->envDepth > 0) {
       maxDepth = std::max<uint32_t>(maxDepth, static_cast<uint32_t>(e->envDepth));
     }
-    if ((e->kind == "closure" || e->kind == "fn_ref") && !e->target.empty()) {
+    if ((e->kind == "closure" || e->kind == "fn_ref" || e->kind == "call") && !e->target.empty()) {
       childIds.push_back(e->target);
     }
     scanEnvAndClosuresInExpr(e->left.get(), maxDepth, childIds);
@@ -556,10 +556,25 @@ struct MlirModuleBuilder {
     for (const auto &st : s.finallyBody) scanEnvAndClosuresInStmt(st, maxDepth, childIds);
   }
 
+  int32_t envHopsFromParent(const HirFunction &caller, const std::string &targetParentId) const {
+    if (targetParentId.empty()) return -1;
+    int32_t hops = 0;
+    std::string cur = caller.parentFnId;
+    while (!cur.empty()) {
+      if (cur == targetParentId) return hops;
+      auto cit = prog.fnIndexById.find(cur);
+      if (cit == prog.fnIndexById.end()) return -1;
+      const HirFunction &cf = prog.functions[cit->second];
+      if (cf.needsEnv) hops++;
+      cur = cf.parentFnId;
+    }
+    return -1;
+  }
+
   void computeTransitiveEnvParams() {
     const size_t n = prog.functions.size();
     std::vector<uint32_t> maxOuterDepth(n, 0);
-    std::vector<std::vector<size_t>> children(n);
+    std::vector<std::vector<size_t>> refs(n);
     for (size_t i = 0; i < n; ++i) {
       const auto &fn = prog.functions[i];
       if (!fn.captures.empty()) maxOuterDepth[i] = 1;
@@ -567,24 +582,33 @@ struct MlirModuleBuilder {
       for (const auto &st : fn.body) scanEnvAndClosuresInStmt(st, maxOuterDepth[i], childIds);
       for (const auto &cid : childIds) {
         auto it = fnIdxById.find(cid);
-        if (it != fnIdxById.end()) children[i].push_back(it->second);
+        if (it != fnIdxById.end()) refs[i].push_back(it->second);
       }
       if (!fn.parentFnId.empty()) {
         auto pit = fnIdxById.find(fn.parentFnId);
-        if (pit != fnIdxById.end()) children[pit->second].push_back(i);
+        if (pit != fnIdxById.end()) refs[pit->second].push_back(i);
       }
     }
     bool changed = true;
     while (changed) {
       changed = false;
       for (size_t i = 0; i < n; ++i) {
-        for (size_t c : children[i]) {
-          if (maxOuterDepth[c] > 0) {
-            uint32_t needed = prog.functions[i].needsEnv ? (maxOuterDepth[c] - 1u) : maxOuterDepth[c];
-            if (needed > maxOuterDepth[i]) {
-              maxOuterDepth[i] = needed;
-              changed = true;
-            }
+        const auto &caller = prog.functions[i];
+        for (size_t c : refs[i]) {
+          if (maxOuterDepth[c] == 0) continue;
+          const auto &target = prog.functions[c];
+          uint32_t needed = 0;
+          if (target.parentFnId == caller.id) {
+            needed = caller.needsEnv ? (maxOuterDepth[c] - 1u) : maxOuterDepth[c];
+          } else {
+            int32_t hops = envHopsFromParent(caller, target.parentFnId);
+            if (hops < 0) continue;
+            needed = static_cast<uint32_t>(hops) + maxOuterDepth[c];
+            if (needed > n) needed = static_cast<uint32_t>(n);
+          }
+          if (needed > maxOuterDepth[i]) {
+            maxOuterDepth[i] = needed;
+            changed = true;
           }
         }
       }
@@ -2274,6 +2298,32 @@ struct MlirModuleBuilder {
       return loadSlot(resSlot);
     }
 
+    mlir::Value resolveEnvForCallee(uint32_t targetIdx) {
+      if (!mb.fnExpectsEnvParam(targetIdx)) return nullptr;
+      const auto &calleeFn = mb.prog.functions[targetIdx];
+      if (mb.isTsfgRt) {
+        if (calleeFn.parentFnId == fn.id) {
+          return fn.needsEnv ? loadOwnEnvPtr() : loadEnvArgPtr();
+        }
+        mlir::Value curEnv = loadEnvArgPtr();
+        int32_t hops = mb.envHopsFromParent(fn, calleeFn.parentFnId);
+        for (int32_t h = 0; h < hops; ++h) {
+          curEnv = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curEnv, mb.cI32(0)});
+        }
+        return curEnv;
+      }
+      if (calleeFn.parentFnId == fn.id) {
+        return ownEnvSlot ? mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, ownEnvSlot).getResult()
+                          : (envArg ? envArg : mb.cI64(0));
+      }
+      mlir::Value curEnv = envArg ? envArg : mb.cI64(0);
+      int32_t hops = mb.envHopsFromParent(fn, calleeFn.parentFnId);
+      for (int32_t h = 0; h < hops; ++h) {
+        curEnv = mb.callRet("tsfg_eng_env_parent", mb.i64Ty, {engArg, curEnv});
+      }
+      return curEnv;
+    }
+
     BoxedVal emitCallToFunction(uint32_t targetIdx, llvm::StringRef targetId,
                                 mlir::Value closureEnv, const std::vector<BoxedVal> &callArgs,
                                 bool hotEligible) {
@@ -2403,20 +2453,13 @@ struct MlirModuleBuilder {
         auto fit = mb.fnIdxById.find(e->target);
         if (fit == mb.fnIdxById.end()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         uint32_t tidx = fit->second;
-        bool targetNeedsEnv = mb.fnExpectsEnvParam(tidx);
+        mlir::Value resolvedEnv = resolveEnvForCallee(tidx);
         if (mb.isTsfgRt) {
-          mlir::Value envPtr = mb.cNullPtr();
-          if (targetNeedsEnv) {
-            envPtr = fn.needsEnv ? loadOwnEnvPtr() : loadEnvArgPtr();
-          }
+          mlir::Value envPtr = resolvedEnv ? resolvedEnv : mb.cNullPtr();
           auto clPtr = mb.callRet("tsfg_rt_alloc_closure", mb.ptrTy, {engArg, mb.cI32(tidx), envPtr});
           return {mb.cI16(TAG_CLOSURE), mb.ptrToPay(clPtr)};
         }
-        mlir::Value envId = mb.cI64(0);
-        if (targetNeedsEnv) {
-          envId = ownEnvSlot ? mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, ownEnvSlot).getResult()
-                             : (envArg ? envArg : mb.cI64(0));
-        }
+        mlir::Value envId = resolvedEnv ? resolvedEnv : mb.cI64(0);
         auto clId = mb.callRet("tsfg_eng_closure_make", mb.i64Ty, {engArg, mb.cI32(tidx), envId});
         return {mb.cI16(TAG_CLOSURE), clId};
       }
@@ -3009,7 +3052,8 @@ struct MlirModuleBuilder {
             cargs.push_back(emitObjCloneIfValue(lowerExpr(a.get()), a ? a->type : "", a.get()));
           }
         }
-        return emitCallToFunction(fit->second, e->target, nullptr, cargs, true);
+        mlir::Value resolvedEnv = (e->kind == "call") ? resolveEnvForCallee(fit->second) : nullptr;
+        return emitCallToFunction(fit->second, e->target, resolvedEnv, cargs, true);
       }
 
       if (e->kind == "method_call") {
@@ -4589,6 +4633,16 @@ struct MlirModuleBuilder {
 
       if (e->kind == "instanceof") {
         BoxedVal obj = lowerExpr(e->left.get());
+        if (e->target == "builtin:Map") {
+          auto isMap = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, obj.tag, mb.cI16(TAG_MAP));
+          auto nonNull = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, obj.pay, mb.cI64(0));
+          return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::AndIOp::create(mb.b, loc(), isMap, nonNull))};
+        }
+        if (e->target == "builtin:Set") {
+          auto isSet = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, obj.tag, mb.cI16(TAG_SET));
+          auto nonNull = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, obj.pay, mb.cI64(0));
+          return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::AndIOp::create(mb.b, loc(), isSet, nonNull))};
+        }
         std::vector<const HirTypeDecl *> desc;
         mb.collectAllDescendants(e->target, desc);
         if (desc.empty()) return {mb.cI16(TAG_BOOL), mb.cI64(0)};

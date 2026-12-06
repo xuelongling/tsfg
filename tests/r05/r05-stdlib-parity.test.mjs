@@ -363,3 +363,67 @@ export function main(): i32 {
   assert.equal(cmn.result.status, 'ok', `common_engine AOT expected ok, got ${JSON.stringify(cmn.result)}`);
   assert.equal(cmn.result.i32, 42, `common_engine AOT i32 mismatch`);
 });
+
+test('Stdlib Parity (R4 High-1 & Medium-1): Self-Recursive Capturing Named FunctionExpression (scalar, object, mutable) + instanceof Map / Set (VM === AOT)', async () => {
+  const src = `
+class Box {
+  v: i32;
+  constructor(v: i32) { this.v = v; }
+}
+export function main(): i32 {
+  const offset: i32 = 100;
+  const recScalar = function selfS(n: i32): i32 {
+    if (n <= 0) return offset;
+    return n + selfS(n - 1);
+  };
+  if (recScalar(4) !== 110) return 1;
+
+  const box = new Box(50);
+  const recObj = function selfO(n: i32): i32 {
+    if (n <= 0) return box.v;
+    return n + selfO(n - 1);
+  };
+  if (recObj(3) !== 56) return 2;
+
+  let acc: i32 = 10;
+  const recMut = function selfM(n: i32): i32 {
+    if (n <= 0) return acc;
+    acc = acc + n;
+    return selfM(n - 1);
+  };
+  if (recMut(4) !== 20 || acc !== 20) return 3;
+
+  // Multi-hop aunt direct capturing call across an intermediate needsEnv=true frame
+  function auntDirect(k: i32): i32 {
+    return offset + k;
+  }
+  function midDirect(y: i32): i32 {
+    function gcDirect(): i32 {
+      return y + auntDirect(7);
+    }
+    return gcDirect();
+  }
+  if (midDirect(5) !== 112) return 5;
+
+  const m = new Map<string, i32>();
+  m.set("a", 1);
+  const s = new Set<i32>();
+  s.add(2);
+  const x: unknown = m;
+  const y: unknown = s;
+  const z: unknown = 42;
+  const bn: unknown = null;
+  const bo: unknown = box;
+  const a: i32 = (m instanceof Map) ? 1 : 0;
+  const b: i32 = (s instanceof Set) ? 2 : 0;
+  const c: i32 = (x instanceof Map) ? 4 : 0;
+  const d: i32 = (y instanceof Set) ? 8 : 0;
+  const e: i32 = (z instanceof Map) ? 16 : 0;
+  const f: i32 = (z instanceof Set) ? 32 : 0;
+  const g: i32 = (bn instanceof Map) ? 64 : 0;
+  const h: i32 = (bo instanceof Map) ? 128 : 0;
+  if (a + b + c + d + e + f + g + h !== 15) return 4;
+  return 42;
+}`;
+  await assertVmAndAotParity(src, 'main', 42);
+});

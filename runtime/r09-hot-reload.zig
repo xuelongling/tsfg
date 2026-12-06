@@ -3266,7 +3266,7 @@ pub const HotReloadRuntime = struct {
 
     fn hasQuiescentOldClosureCandidateLocked(self: *const HotReloadRuntime) bool {
         if (self.rt.gc.old.items.len == 0) return false;
-        if (self.rt.gc.root_frame_top != null or self.rt.gc.aot_shadow_top != null) return false;
+        if (self.rt.gc.root_frame_top != null or self.rt.gc.aot_shadow_top != null or self.rt.gc.c_aot_shadow_top != null) return false;
         if (self.attached_vm) |vm_inst| {
             if (vm_inst.depth > 0) return false;
         }
@@ -3288,49 +3288,52 @@ pub const HotReloadRuntime = struct {
     /// Epoch reclamation: destroys retired descriptors & unloads old DLLs + AOT GC stackmaps
     /// ONLY for retired descriptors whose `active_frames == 0` (and not pinned by live VM closures).
     /// Also reclaims dead dynamically registered post-start native closure cells (including multi-closure
-    /// DLLs and closures promoted to old-gen!) once zero regular/retired descriptors pin their owning
-    /// `NativePatchHandle` and no live `GenGc` `.closure_obj` references them.
+    /// DLLs and closures promoted to old-gen!) in a single call once zero regular/retired descriptors
+    /// pin their owning `NativePatchHandle` and no live `GenGc` `.closure_obj` references them.
     pub fn reclaimRetired(self: *HotReloadRuntime) ReclaimStats {
+        var stats = ReclaimStats{};
         var needs_major_gc = false;
+
+        // 1. Reclaim unpinned regular retired descriptors FIRST so newly unpinned multi-closure
+        //    NativePatchHandles become eligible for quiescent old-gen closure sweeping in the same call!
         {
             self.publish_lock.lock();
+            defer self.publish_lock.unlock();
+            var i: usize = 0;
+            while (i < self.retired.items.len) {
+                const desc = self.retired.items[i];
+                const pinned_by_frame = desc.active_frames.load(.acquire) > 0;
+                const pinned_by_closure = if (desc.bc_module_owned) |bm|
+                    (bm.refcount.load(.acquire) == 1 and self.isBcModHeldByVmClosuresLocked(&bm.mod))
+                else
+                    false;
+
+                if (!pinned_by_frame and !pinned_by_closure) {
+                    const unloaded_dll = desc.destroyOwned(self.allocator, &self.rt.gc);
+                    _ = self.retired.swapRemove(i);
+                    stats.reclaimed_descriptors += 1;
+                    self.total_reclaimed += 1;
+                    if (unloaded_dll) {
+                        stats.unloaded_dlls += 1;
+                        self.total_dlls_unloaded += 1;
+                    }
+                } else {
+                    stats.deferred_active += 1;
+                    i += 1;
+                }
+            }
             needs_major_gc = self.hasQuiescentOldClosureCandidateLocked();
-            self.publish_lock.unlock();
         }
+
+        // 2. If quiescent and unpinned dynamic closures sit in old-gen, run major GC outside `publish_lock`.
         if (needs_major_gc) {
             self.rt.gc.collectMajorFull() catch {};
         }
 
+        // 3. Reclaim dead dynamic closure cells whose owning DLL is no longer pinned by any regular
+        //    cell or retired descriptor, and no live `GenGc` `.closure_obj` references them!
         self.publish_lock.lock();
         defer self.publish_lock.unlock();
-        var stats = ReclaimStats{};
-        var i: usize = 0;
-        while (i < self.retired.items.len) {
-            const desc = self.retired.items[i];
-            const pinned_by_frame = desc.active_frames.load(.acquire) > 0;
-            const pinned_by_closure = if (desc.bc_module_owned) |bm|
-                (bm.refcount.load(.acquire) == 1 and self.isBcModHeldByVmClosuresLocked(&bm.mod))
-            else
-                false;
-
-            if (!pinned_by_frame and !pinned_by_closure) {
-                const unloaded_dll = desc.destroyOwned(self.allocator, &self.rt.gc);
-                _ = self.retired.swapRemove(i);
-                stats.reclaimed_descriptors += 1;
-                self.total_reclaimed += 1;
-                if (unloaded_dll) {
-                    stats.unloaded_dlls += 1;
-                    self.total_dlls_unloaded += 1;
-                }
-            } else {
-                stats.deferred_active += 1;
-                i += 1;
-            }
-        }
-
-        // Reclaim dead dynamic closure cells whose owning DLL is no longer pinned by any regular
-        // cell or retired descriptor, and no live `GenGc` `.closure_obj` references them!
-        // Handles 1 OR MANY dynamic closures from the same `NativePatchHandle` without leaking.
         var dead_dyn: std.ArrayListUnmanaged(u32) = .empty;
         defer dead_dyn.deinit(self.allocator);
         var cit = self.cells.iterator();

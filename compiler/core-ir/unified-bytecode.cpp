@@ -617,7 +617,7 @@ struct ModuleCompiler {
     if (e->kind == "env_var" && e->envDepth > 0) {
       maxDepth = std::max<uint32_t>(maxDepth, static_cast<uint32_t>(e->envDepth));
     }
-    if ((e->kind == "closure" || e->kind == "fn_ref") && !e->target.empty()) {
+    if ((e->kind == "closure" || e->kind == "fn_ref" || e->kind == "call") && !e->target.empty()) {
       childIds.push_back(e->target);
     }
     scanEnvAndClosuresInExpr(e->left.get(), maxDepth, childIds);
@@ -647,10 +647,25 @@ struct ModuleCompiler {
     for (const auto &st : s.finallyBody) scanEnvAndClosuresInStmt(st, maxDepth, childIds);
   }
 
+  int32_t envHopsFromParent(const HirFunction &caller, const std::string &targetParentId) const {
+    if (targetParentId.empty()) return -1;
+    int32_t hops = 0;
+    std::string cur = caller.parentFnId;
+    while (!cur.empty()) {
+      if (cur == targetParentId) return hops;
+      auto cit = prog.fnIndexById.find(cur);
+      if (cit == prog.fnIndexById.end()) return -1;
+      const HirFunction &cf = prog.functions[cit->second];
+      if (cf.needsEnv) hops++;
+      cur = cf.parentFnId;
+    }
+    return -1;
+  }
+
   void computeTransitiveEnvParams() {
     const size_t n = prog.functions.size();
     std::vector<uint32_t> maxOuterDepth(n, 0);
-    std::vector<std::vector<size_t>> children(n);
+    std::vector<std::vector<size_t>> refs(n);
     for (size_t i = 0; i < n; ++i) {
       const auto &fn = prog.functions[i];
       if (!fn.captures.empty()) maxOuterDepth[i] = 1;
@@ -658,24 +673,33 @@ struct ModuleCompiler {
       for (const auto &st : fn.body) scanEnvAndClosuresInStmt(st, maxOuterDepth[i], childIds);
       for (const auto &cid : childIds) {
         auto it = prog.fnIndexById.find(cid);
-        if (it != prog.fnIndexById.end()) children[i].push_back(it->second);
+        if (it != prog.fnIndexById.end()) refs[i].push_back(it->second);
       }
       if (!fn.parentFnId.empty()) {
         auto pit = prog.fnIndexById.find(fn.parentFnId);
-        if (pit != prog.fnIndexById.end()) children[pit->second].push_back(i);
+        if (pit != prog.fnIndexById.end()) refs[pit->second].push_back(i);
       }
     }
     bool changed = true;
     while (changed) {
       changed = false;
       for (size_t i = 0; i < n; ++i) {
-        for (size_t c : children[i]) {
-          if (maxOuterDepth[c] > 0) {
-            uint32_t needed = prog.functions[i].needsEnv ? (maxOuterDepth[c] - 1u) : maxOuterDepth[c];
-            if (needed > maxOuterDepth[i]) {
-              maxOuterDepth[i] = needed;
-              changed = true;
-            }
+        const auto &caller = prog.functions[i];
+        for (size_t c : refs[i]) {
+          if (maxOuterDepth[c] == 0) continue;
+          const auto &target = prog.functions[c];
+          uint32_t needed = 0;
+          if (target.parentFnId == caller.id) {
+            needed = caller.needsEnv ? (maxOuterDepth[c] - 1u) : maxOuterDepth[c];
+          } else {
+            int32_t hops = envHopsFromParent(caller, target.parentFnId);
+            if (hops < 0) continue;
+            needed = static_cast<uint32_t>(hops) + maxOuterDepth[c];
+            if (needed > n) needed = static_cast<uint32_t>(n);
+          }
+          if (needed > maxOuterDepth[i]) {
+            maxOuterDepth[i] = needed;
+            changed = true;
           }
         }
       }
@@ -918,6 +942,30 @@ struct ModuleCompiler {
     uint16_t currentClosureEnvReg() const {
       if (ownEnvReg != 0xFFFF) return ownEnvReg;
       return parentEnvReg;
+    }
+
+    uint16_t resolveEnvRegForCallee(const HirFunction &calleeFn, const HirSpan &sp) {
+      if (!mc.fnExpectsEnvParam(calleeFn)) return 0xFFFF;
+      if (calleeFn.parentFnId == fn.id) {
+        return currentClosureEnvReg();
+      }
+      if (parentEnvReg == 0xFFFF) return currentClosureEnvReg();
+      uint16_t cur = parentEnvReg;
+      int32_t hops = mc.envHopsFromParent(fn, calleeFn.parentFnId);
+      if (mc.isV3) {
+        if (hops > 0) {
+          uint16_t next = allocReg();
+          emit(OP_ENV_GET, next, cur, static_cast<uint16_t>(hops), -1, sp);
+          cur = next;
+        }
+      } else {
+        for (int32_t h = 0; h < hops; ++h) {
+          uint16_t next = allocReg();
+          emit(OP_FIELD_GET, next, cur, 0, static_cast<int32_t>(mc.nextCacheSlot++), sp);
+          cur = next;
+        }
+      }
+      return cur;
     }
 
     void emitEnvRead(uint16_t dst, int32_t envDepth, int32_t envSlot, const HirSpan &sp) {
@@ -1659,7 +1707,7 @@ struct ModuleCompiler {
           return dst;
         }
         const auto &targetFn = mc.prog.functions[fit->second];
-        uint16_t envR = mc.fnExpectsEnvParam(targetFn) ? currentClosureEnvReg() : 0xFFFF;
+        uint16_t envR = resolveEnvRegForCallee(targetFn, sp);
         emit(OP_MAKE_CLOSURE, dst, envR, 0, static_cast<int32_t>(fit->second), sp);
         return dst;
       }
@@ -2087,6 +2135,24 @@ struct ModuleCompiler {
         auto fit = mc.prog.fnIndexById.find(e->target);
         if (fit == mc.prog.fnIndexById.end()) {
           emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        const auto &calleeFn = mc.prog.functions[fit->second];
+        if (e->kind == "call" && mc.fnExpectsEnvParam(calleeFn)) {
+          uint16_t userArgc = static_cast<uint16_t>(e->args.size());
+          uint16_t callUserArgc = std::max<uint16_t>(userArgc, static_cast<uint16_t>(calleeFn.params.size()));
+          uint16_t argBase = allocContig(static_cast<uint16_t>(1 + callUserArgc));
+          for (uint16_t i = 0; i < userArgc; ++i) {
+            uint16_t v = compileExpr(e->args[i].get());
+            emitValueCloneIfNeeded(static_cast<uint16_t>(argBase + 1 + i), v,
+                                   e->args[i] ? e->args[i]->type : "", e->args[i].get(), sp);
+          }
+          for (uint16_t i = userArgc; i < callUserArgc; ++i) {
+            emit(OP_CONST_UNDEF, static_cast<uint16_t>(argBase + 1 + i), 0, 0, 0, sp);
+          }
+          uint16_t envReg = resolveEnvRegForCallee(calleeFn, sp);
+          emit(OP_MAKE_CLOSURE, argBase, envReg, 0, static_cast<int32_t>(fit->second), sp);
+          emit(OP_CALL_INDIRECT, dst, argBase, callUserArgc, 0, sp);
           return dst;
         }
         bool hasRecv = (e->kind == "super_method" && e->receiver != nullptr);
@@ -3122,6 +3188,15 @@ struct ModuleCompiler {
       }
       if (e->kind == "instanceof") {
         uint16_t obj = compileExpr(e->left.get());
+        if (e->target == "builtin:Map" || e->target == "builtin:Set") {
+          int32_t sentinel = (e->target == "builtin:Map") ? -1 : -2;
+          if (mc.isV3) {
+            emit(OP_INSTANCEOF_OP, dst, obj, 0, sentinel, sp);
+          } else {
+            emit(OP_CONST_BOOL, dst, 0, 0, 0, sp);
+          }
+          return dst;
+        }
         std::vector<const HirTypeDecl *> desc;
         mc.collectAllDescendants(e->target, desc);
         if (desc.empty()) {

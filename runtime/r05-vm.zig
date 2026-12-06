@@ -2917,8 +2917,12 @@ pub const VmInstance = struct {
                 },
                 .instanceof_op => {
                     const v = regs[ins.a];
-                    const target_tid: u32 = @bitCast(ins.imm32);
-                    const is_inst = (v.tag == .ref and v.obj_ptr != null and v.obj_ptr.?.type_id == target_tid);
+                    const is_inst = if (ins.imm32 == -1)
+                        (v.tag == .map and v.obj_ptr != null)
+                    else if (ins.imm32 == -2)
+                        (v.tag == .set and v.obj_ptr != null)
+                    else
+                        (v.tag == .ref and v.obj_ptr != null and v.obj_ptr.?.type_id == @as(u32, @bitCast(ins.imm32)));
                     regs[ins.dst] = TypedVal.fromBool(is_inst);
                     pc += 1;
                 },
@@ -3439,6 +3443,27 @@ pub const VmInstance = struct {
                         self.setTrap("r01-t-invalid-handle", "r01-closures", span);
                         return TypedVal.undef();
                     };
+                    if (ins.imm32 == -1) {
+                        var cur = env_obj;
+                        var d: u16 = 0;
+                        while (d < ins.b) : (d += 1) {
+                            if (cur.kind != .closure_env or cur.edges.len == 0) {
+                                self.setTrap("r01-t-bounds", "r01-closures", span);
+                                return TypedVal.undef();
+                            }
+                            cur = cur.edges[0] orelse {
+                                self.setTrap("r01-t-bounds", "r01-closures", span);
+                                return TypedVal.undef();
+                            };
+                        }
+                        if (cur.kind != .closure_env) {
+                            self.setTrap("r01-t-bounds", "r01-closures", span);
+                            return TypedVal.undef();
+                        }
+                        regs[ins.dst] = TypedVal.fromObj(cur);
+                        pc += 1;
+                        continue;
+                    }
                     const val = rt_mod.R06Runtime.envGet(env_obj, ins.b, @intCast(ins.imm32)) catch {
                         self.setTrap("r01-t-bounds", "r01-closures", span);
                         return TypedVal.undef();

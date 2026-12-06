@@ -1332,7 +1332,11 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                     if (ins.a > 4096) return error.SizeLimit;
                     if (ins.b != 0xFFFF and ins.b >= reg_count) return error.InvalidRegister;
                 },
-                .env_get, .env_set => {
+                .env_get => {
+                    if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
+                    if (ins.imm32 < -1) return error.InvalidRegister;
+                },
+                .env_set => {
                     if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
                     if (ins.imm32 < 0) return error.InvalidRegister;
                 },
