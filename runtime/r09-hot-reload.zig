@@ -647,6 +647,7 @@ fn hrCbSetTrap(raw: *anyopaque, code: i32) callconv(.c) void {
 
 const VmHotBridgeCtx = struct {
     hr: *HotReloadRuntime,
+    vm_inst: ?*vm.VmInstance = null,
     pending_status: rt_mod.BoundaryStatus = .ok,
     pending_value: TsfgVal = TsfgVal.undef(),
     pending_code: []const u8 = "",
@@ -655,11 +656,15 @@ const VmHotBridgeCtx = struct {
 
 fn vmHostCallHotCallback(ctx: *anyopaque, fn_id_i64: i64, arg0_i64: i64) i64 {
     const bctx: *VmHotBridgeCtx = @ptrCast(@alignCast(ctx));
-    if (bctx.pending_status != .ok) return 0;
+    if (bctx.pending_status != .ok) {
+        if (bctx.vm_inst) |v| v.failed = true;
+        return 0;
+    }
     if (fn_id_i64 < 0) {
         bctx.pending_status = .trap;
         bctx.pending_code = "r09-invalid-function-id";
         bctx.pending_trap_code = 7;
+        if (bctx.vm_inst) |v| v.failed = true;
         return 0;
     }
     const fid: u32 = @intCast(fn_id_i64);
@@ -668,6 +673,7 @@ fn vmHostCallHotCallback(ctx: *anyopaque, fn_id_i64: i64, arg0_i64: i64) i64 {
         bctx.pending_status = .trap;
         bctx.pending_code = @errorName(err);
         bctx.pending_trap_code = 7;
+        if (bctx.vm_inst) |v| v.failed = true;
         return 0;
     };
     if (res.status != .ok) {
@@ -675,6 +681,7 @@ fn vmHostCallHotCallback(ctx: *anyopaque, fn_id_i64: i64, arg0_i64: i64) i64 {
         bctx.pending_value = res.value;
         bctx.pending_code = res.code;
         bctx.pending_trap_code = if (res.trap_code != 0) res.trap_code else @intFromEnum(res.status);
+        if (bctx.vm_inst) |v| v.failed = true;
         return 0;
     }
     return res.value.asI32();
@@ -1559,17 +1566,44 @@ pub const HotReloadRuntime = struct {
                     slot.current = saved_entry;
                 };
 
+                var bridge_ctx = VmHotBridgeCtx{ .hr = self, .vm_inst = vm_inst };
+                var local_caps = rt_mod.CapabilityTable.init(self.allocator);
+                defer local_caps.deinit();
+                for (vm_inst.caps.grants.items) |g| {
+                    local_caps.grant(g.id, g.name, g.ctx, g.callback) catch {};
+                }
+                for (self.caps.grants.items) |g| {
+                    local_caps.grant(g.id, g.name, g.ctx, g.callback) catch {};
+                }
+                local_caps.grant(HOT_CALL_CAP_ID, "tsfg.call_hot", &bridge_ctx, &vmHostCallHotCallback) catch {};
+                const saved_caps = vm_inst.caps;
+                vm_inst.caps = &local_caps;
+                defer vm_inst.caps = saved_caps;
+
                 const res = vm_inst.callFunction(
                     vm_inst.mod.functions[desc.function_id].function_id,
                     typed_args[0..pass_n],
                     limits,
                     out_str_utf8,
                 );
+                if (bridge_ctx.pending_status != .ok) {
+                    vm_inst.failed = false;
+                    return .{
+                        .status = bridge_ctx.pending_status,
+                        .value = bridge_ctx.pending_value,
+                        .code = bridge_ctx.pending_code,
+                        .code_version = desc.code_version,
+                        .tier = .bytecode,
+                        .serve_tier = desc.serveTierName(),
+                        .trap_code = bridge_ctx.pending_trap_code,
+                    };
+                }
                 return mapVmOutcome(res, desc);
             }
         }
 
-        // Standalone bytecode execution with stack-local `VmHotBridgeCtx` propagating callee traps/exceptions/aborts!
+        // Standalone bytecode execution with stack-managed `VmInstance` + `VmHotBridgeCtx` so
+        // callee traps/exceptions/aborts halt `temp_vm` IMMEDIATELY at the next opcode boundary!
         var bridge_ctx = VmHotBridgeCtx{ .hr = self };
         var local_caps = rt_mod.CapabilityTable.init(self.allocator);
         defer local_caps.deinit();
@@ -1578,17 +1612,26 @@ pub const HotReloadRuntime = struct {
         }
         local_caps.grant(HOT_CALL_CAP_ID, "tsfg.call_hot", &bridge_ctx, &vmHostCallHotCallback) catch {};
 
-        const exec_res = vm.eval_bytecode_with_inits(
-            self.rt,
-            mod,
-            &.{},
+        const temp_vm = vm.VmInstance.create(self.rt, mod, &local_caps, limits) catch {
+            return .{
+                .status = .execution_abort,
+                .code = "r05-execution-abort-oom",
+                .code_version = desc.code_version,
+                .tier = .bytecode,
+                .serve_tier = desc.serveTierName(),
+                .trap_code = 12,
+            };
+        };
+        defer temp_vm.destroy();
+        bridge_ctx.vm_inst = temp_vm;
+
+        const exec_res = temp_vm.callFunction(
             desc.bc_fn_id,
             typed_args[0..pass_n],
-            &local_caps,
             limits,
             out_str_utf8,
         );
-        if (exec_res.status == .ok and bridge_ctx.pending_status != .ok) {
+        if (bridge_ctx.pending_status != .ok) {
             return .{
                 .status = bridge_ctx.pending_status,
                 .value = bridge_ctx.pending_value,
@@ -4473,4 +4516,120 @@ test "R09 M2 Regression: stop() enforces error.RuntimeStopped across publish, re
     try std.testing.expectError(error.RuntimeStopped, hr.commitModuleReload());
     try std.testing.expectError(error.RuntimeStopped, hr.rollbackModuleReload());
     try std.testing.expectError(error.RuntimeStopped, hr.registerClassVTable(100, &.{1}));
+}
+
+test "R09 R2 Regression: vmHostCallHotCallback halts VM immediately on callee failure (zero post-trap global_set/field_set & unconditional failure precedence)" {
+    const allocator = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
+    defer rt.destroy();
+
+    const abi_bytes = [_]u8{0x91} ** 32;
+    const abi_str = r04_id.formatDigest(abi_bytes);
+    const sch_bytes = [_]u8{0x92} ** 32;
+    const sch_str = r04_id.formatDigest(sch_bytes);
+    const sig = r04_id.sha256Parts(&.{"r09-r2-halt-sig"});
+    const eff = r04_id.sha256Parts(&.{"r09-r2-halt-eff"});
+    const cap = r04_id.sha256Parts(&.{"r09-r2-halt-cap"});
+    const contract = FunctionContract{
+        .signature_hash = &sig,
+        .effect_hash = &eff,
+        .capture_layout_hash = &cap,
+        .static_schema_hash = &sch_str,
+    };
+
+    // Callee cell 22: throws managed_exception(999)
+    const fid_throw = [_]u8{0x93} ** 32;
+    const bc_throw = try bc.encodeModule(allocator, .{
+        .module_id = [_]u8{0x93} ** 32,
+        .abi_hash = abi_bytes,
+        .static_schema_hash = sch_bytes,
+        .global_count = 0,
+        .functions = &.{.{
+            .function_id = fid_throw,
+            .param_count = 1,
+            .reg_count = 2,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .const_i32, .dst = 1, .imm32 = 999 },
+                .{ .op = .throw_exc, .a = 1 },
+            },
+        }},
+    });
+    defer allocator.free(bc_throw);
+
+    // Caller (r0 = target obj, r1 = arg x):
+    //   r2 = host_call(HOT_CALL_CAP_ID, 22, r1)   // callee throws managed_exception(999) -> VM MUST halt immediately!
+    //   r3 = 777
+    //   global_set g[0] = r3                      // MUST NOT execute!
+    //   field_set r0.f0 = r3                      // MUST NOT execute!
+    //   r4 = 100
+    //   r5 = r4 / r2                              // div-by-zero MUST NOT execute or mask managed_exception(999)!
+    //   ret r5
+    const fid_caller = [_]u8{0x94} ** 32;
+    const bc_caller = try bc.encodeModule(allocator, .{
+        .module_id = [_]u8{0x94} ** 32,
+        .abi_hash = abi_bytes,
+        .static_schema_hash = sch_bytes,
+        .global_count = 1,
+        .functions = &.{.{
+            .function_id = fid_caller,
+            .param_count = 2,
+            .reg_count = 7,
+            .ops = &.{
+                .{ .op = .fuel, .a = 1 },
+                .{ .op = .const_i32, .dst = 6, .imm32 = 22 },
+                .{ .op = .host_call, .dst = 2, .a = 6, .b = 1, .imm32 = @intCast(HOT_CALL_CAP_ID) },
+                .{ .op = .const_i32, .dst = 3, .imm32 = 777 },
+                .{ .op = .global_set, .a = 3, .imm32 = 0 },
+                .{ .op = .field_set, .a = 0, .b = 0, .dst = 3, .imm32 = 0 },
+                .{ .op = .const_i32, .dst = 4, .imm32 = 100 },
+                .{ .op = .div_i32, .dst = 5, .a = 4, .b = 2 },
+                .{ .op = .ret, .a = 5 },
+            },
+        }},
+    });
+    defer allocator.free(bc_caller);
+
+    // Part A: Standalone (unattached) bytecode path
+    {
+        var hr = try HotReloadRuntime.init(allocator, rt, &sch_str, &.{});
+        defer hr.deinit();
+        try hr.publishBytecodeEx(22, 1, .function, true, "throw999", contract, bc_throw, fid_throw);
+        try hr.publishBytecodeEx(0, 1, .function, true, "caller", contract, bc_caller, fid_caller);
+
+        const obj = try rt.gc.alloc(801, .class_instance, 3, 1);
+        obj.scalars[1] = @intFromEnum(bc.ValTag.i32);
+        obj.scalars[2] = 111;
+
+        const out = try hr.invokeVal(0, null, &.{ TsfgVal.fromObj(obj), TsfgVal.fromI32(1) });
+        try std.testing.expectEqual(rt_mod.BoundaryStatus.managed_exception, out.status);
+        try std.testing.expectEqual(@as(i32, 999), out.value.asI32());
+        // Post-trap field_set MUST NOT have run!
+        try std.testing.expectEqual(@as(u64, 111), obj.scalars[2]);
+    }
+
+    // Part B: Attached VmInstance path (verifies BOTH global_set and field_set did NOT execute!)
+    {
+        var base_mod = try bc.verifyAndPredecode(allocator, bc_caller, abi_bytes);
+        defer base_mod.deinit();
+        const vm_inst = try vm.VmInstance.create(rt, &base_mod, &rt.capabilities, .{});
+        defer vm_inst.destroy();
+
+        var hr = try HotReloadRuntime.init(allocator, rt, &sch_str, &.{});
+        defer hr.deinit();
+        try hr.attachVmInstance(vm_inst, &abi_str);
+        try hr.registerVmBaseFunction(0, .function, true, "caller", contract);
+        try hr.publishBytecodeEx(22, 1, .function, true, "throw999", contract, bc_throw, fid_throw);
+
+        const obj = try rt.gc.alloc(802, .class_instance, 3, 1);
+        obj.scalars[1] = @intFromEnum(bc.ValTag.i32);
+        obj.scalars[2] = 222;
+
+        const out = try hr.invokeVal(0, null, &.{ TsfgVal.fromObj(obj), TsfgVal.fromI32(1) });
+        try std.testing.expectEqual(rt_mod.BoundaryStatus.managed_exception, out.status);
+        try std.testing.expectEqual(@as(i32, 999), out.value.asI32());
+        // Post-trap global_set & field_set MUST NOT have run!
+        try std.testing.expectEqual(false, vm_inst.global_init[0]);
+        try std.testing.expectEqual(@as(u64, 222), obj.scalars[2]);
+    }
 }

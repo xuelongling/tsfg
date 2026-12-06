@@ -292,29 +292,23 @@ export function diffTsFunctions(oldSource, newSource, filePath = '/src/main.ts',
   };
 }
 
-function parentKeyFromHirId(parentFnId) {
-  if (typeof parentFnId !== 'string' || !parentFnId) return '';
-  const short = shortNameFromHirId(parentFnId);
-  if (parentFnId.startsWith('get:')) return `get:${short}`;
-  if (parentFnId.startsWith('set:')) return `set:${short}`;
-  if (parentFnId.startsWith('static:')) return `static:${short}`;
-  if (parentFnId.startsWith('ctor:')) {
-    return `ctor:${short.replace(/(\.constructor|#constructor)$/, '')}`;
-  }
-  return short;
-}
-
 function staticMethodMlirName(hf) {
   const ownerName = shortNameFromHirId(hf.ownerClass ?? '');
   const methodName = hf.name.includes('#') ? hf.name.slice(hf.name.lastIndexOf('#') + 1) : hf.name;
   return ownerName ? `__tsfg_static_${ownerName}_${methodName}` : `__tsfg_static_${methodName}`;
 }
 
+function syntheticClosureIndex(name) {
+  if (typeof name !== 'string') return Number.MAX_SAFE_INTEGER;
+  const m = name.match(/^__tsfg_fn_(\d+)$/);
+  return m ? Number(m[1]) : Number.MAX_SAFE_INTEGER;
+}
+
 /**
  * Deterministically map every compiled R05 bytecode function index (`compiled.functions[i]`)
  * to its exact `tsfg.hir.v1` function unit (exported functions, non-exported helpers,
- * class constructors/methods/getters/setters/static methods, AND closures), plus map
- * every compiled global variable name to its exact bytecode slot index.
+ * class constructors/methods/getters/setters/static methods, AND anonymous/sibling/nested/named
+ * closures), plus map every compiled global variable name to its exact bytecode slot index.
  */
 export function mapCompiledModuleToHir(compiled, hirMod) {
   const parsedMlir = parseCommonCoreMlir(compiled.canonicalMlir);
@@ -331,60 +325,33 @@ export function mapCompiledModuleToHir(compiled, hirMod) {
 
   const hirFns = hirMod.program.functions ?? [];
   const usedHirIds = new Set();
+  const matchedByFnIdx = new Map(); // mlir fnIdx -> matched HIR fn
+  const hirIdByCanonicalId = new Map(); // canonical functionId -> matched HIR fn.id
 
-  // Pre-index static methods by their canonical lowered MLIR name (`__tsfg_static_<Class>_<Method>`)
-  const staticHirByMlirName = new Map();
-  for (const hf of hirFns) {
-    if (hf.kind === 'static_method') {
-      staticHirByMlirName.set(staticMethodMlirName(hf), hf);
+  const lexicalDepthOf = (cf) => {
+    let depth = 0;
+    let cur = cf;
+    const seen = new Set();
+    while (cur?.lexicalParent && !seen.has(cur.lexicalParent)) {
+      seen.add(cur.lexicalParent);
+      depth += 1;
+      cur = cFnById.get(cur.lexicalParent) ?? null;
     }
-  }
-
-  // Pre-group HIR closures by canonical parent key (handling functions, methods, ctors, getters, setters, static methods)
-  const closuresByParentKey = new Map();
-  const allClosures = [];
-  for (const hf of hirFns) {
-    if (hf.kind === 'closure') {
-      allClosures.push(hf);
-      const pKey = parentKeyFromHirId(hf.parentFnId ?? '');
-      if (!closuresByParentKey.has(pKey)) closuresByParentKey.set(pKey, []);
-      closuresByParentKey.get(pKey).push(hf);
-    }
-  }
-
-  const resolveParentKeyForCanonicalFn = (parentCf) => {
-    if (!parentCf) return '';
-    if (parentCf.ownerType) {
-      const pOwner = typeNameById.get(parentCf.ownerType) ?? '';
-      if (parentCf.name === 'constructor') return `ctor:${pOwner}`;
-      if (parentCf.name?.startsWith('__tsfg_get_')) {
-        return `get:${pOwner}#${parentCf.name.slice('__tsfg_get_'.length)}`;
-      }
-      if (parentCf.name?.startsWith('__tsfg_set_')) {
-        return `set:${pOwner}#${parentCf.name.slice('__tsfg_set_'.length)}`;
-      }
-      if (parentCf.name?.startsWith('__tsfg_static_')) {
-        const sh = staticHirByMlirName.get(parentCf.name);
-        return sh ? `static:${sh.name}` : `static:${pOwner}#${parentCf.name}`;
-      }
-      return pOwner ? `${pOwner}#${parentCf.name}` : (parentCf.name ?? '');
-    }
-    if (parentCf.name?.startsWith('__tsfg_static_')) {
-      const sh = staticHirByMlirName.get(parentCf.name);
-      if (sh) return `static:${sh.name}`;
-    }
-    return parentCf.name ?? '';
+    return depth;
   };
 
-  const fnIdxByHirId = new Map();
-  const hirIdByFnIdx = new Map();
-  const manifest = [];
-
+  // Pass 1: Map ALL non-closure functions FIRST and record `hirIdByCanonicalId`.
+  const closureItems = [];
   for (let i = 0; i < parsedMlir.functions.length; i++) {
     const mf = parsedMlir.functions[i];
     const cf = cFnById.get(mf.functionId);
-    let matched = null;
+    const isClosure = Boolean(cf?.lexicalParent) || mf.name.startsWith('__tsfg_fn_');
+    if (isClosure) {
+      closureItems.push({ idx: i, mf, cf, depth: Math.max(1, lexicalDepthOf(cf)) });
+      continue;
+    }
 
+    let matched = null;
     if (mf.name === '$moduleInit' || mf.role === 'module-initializer' || mf.role === 'module-initialization') {
       matched = hirFns.find((hf) => hf.kind === 'module_init' && !usedHirIds.has(hf.id)) ?? null;
     } else if (cf?.ownerType) {
@@ -426,12 +393,6 @@ export function mapCompiledModuleToHir(compiled, hirMod) {
         (hf) => hf.kind === 'static_method' && !usedHirIds.has(hf.id) &&
           staticMethodMlirName(hf) === mf.name,
       ) ?? null;
-    } else if (mf.name.startsWith('__tsfg_fn_')) {
-      const parentCf = cf?.lexicalParent ? cFnById.get(cf.lexicalParent) : null;
-      const parentKey = resolveParentKeyForCanonicalFn(parentCf);
-      const parentClosures = closuresByParentKey.get(parentKey) ?? [];
-      matched = parentClosures.find((hf) => !usedHirIds.has(hf.id)) ??
-        allClosures.find((hf) => !usedHirIds.has(hf.id)) ?? null;
     } else {
       matched = hirFns.find(
         (hf) => hf.kind === 'function' && hf.name === mf.name && !usedHirIds.has(hf.id),
@@ -440,6 +401,93 @@ export function mapCompiledModuleToHir(compiled, hirMod) {
 
     if (matched) {
       usedHirIds.add(matched.id);
+      matchedByFnIdx.set(i, matched);
+      if (mf.functionId) hirIdByCanonicalId.set(mf.functionId, matched.id);
+    }
+  }
+
+  // Pass 2: Map ALL closures in ascending lexical depth order (depth 1, depth 2, ...),
+  // resolving `parentHirId = hirIdByCanonicalId.get(cf.lexicalParent)` directly!
+  const hirClosuresByParentId = new Map();
+  const allHirClosures = [];
+  for (let declIdx = 0; declIdx < hirFns.length; declIdx++) {
+    const hf = hirFns[declIdx];
+    if (hf.kind !== 'closure') continue;
+    const entry = {
+      hf,
+      declIdx,
+      start: Number.isFinite(hf.span?.start) ? hf.span.start : Number.MAX_SAFE_INTEGER,
+    };
+    allHirClosures.push(entry);
+    const pId = hf.parentFnId ?? '';
+    if (!hirClosuresByParentId.has(pId)) hirClosuresByParentId.set(pId, []);
+    hirClosuresByParentId.get(pId).push(entry);
+  }
+  const sortHirClosures = (list) => list.sort((a, b) => (a.start - b.start) || (a.declIdx - b.declIdx));
+  sortHirClosures(allHirClosures);
+  for (const list of hirClosuresByParentId.values()) sortHirClosures(list);
+
+  const sortCanonicalClosures = (list) => list.sort((a, b) => {
+    const aStart = Number.isFinite(a.cf?.range?.start) ? a.cf.range.start : Number.MAX_SAFE_INTEGER;
+    const bStart = Number.isFinite(b.cf?.range?.start) ? b.cf.range.start : Number.MAX_SAFE_INTEGER;
+    if (aStart !== bStart) return aStart - bStart;
+    const aNum = syntheticClosureIndex(a.mf.name);
+    const bNum = syntheticClosureIndex(b.mf.name);
+    if (aNum !== bNum) return aNum - bNum;
+    return a.idx - b.idx;
+  });
+
+  const depths = [...new Set(closureItems.map((it) => it.depth))].sort((a, b) => a - b);
+  for (const d of depths) {
+    const atDepth = closureItems.filter((it) => it.depth === d);
+    const byParentHirId = new Map();
+    for (const item of atDepth) {
+      const parentHirId = (item.cf?.lexicalParent ? hirIdByCanonicalId.get(item.cf.lexicalParent) : null) ?? '';
+      if (!byParentHirId.has(parentHirId)) byParentHirId.set(parentHirId, []);
+      byParentHirId.get(parentHirId).push(item);
+    }
+
+    for (const [parentHirId, group] of byParentHirId.entries()) {
+      sortCanonicalClosures(group);
+      const candidates = (hirClosuresByParentId.get(parentHirId) ?? []).filter((e) => !usedHirIds.has(e.hf.id));
+      const unmatched = [];
+
+      // Sub-pass 2a: Exact-name match priority for named function expression closures (e.g. `function myCl(...)`)
+      for (const item of group) {
+        const isNamedExpr = Boolean(item.mf.name) && !item.mf.name.startsWith('__tsfg_fn_');
+        if (isNamedExpr) {
+          const hit = candidates.find((e) => !usedHirIds.has(e.hf.id) && e.hf.name === item.mf.name);
+          if (hit) {
+            usedHirIds.add(hit.hf.id);
+            matchedByFnIdx.set(item.idx, hit.hf);
+            if (item.mf.functionId) hirIdByCanonicalId.set(item.mf.functionId, hit.hf.id);
+            continue;
+          }
+        }
+        unmatched.push(item);
+      }
+
+      // Sub-pass 2b: Pair remaining canonical closures 1-to-1 in source order against remaining parent HIR closures
+      for (const item of unmatched) {
+        const hit = candidates.find((e) => !usedHirIds.has(e.hf.id)) ??
+          allHirClosures.find((e) => !usedHirIds.has(e.hf.id)) ?? null;
+        if (hit) {
+          usedHirIds.add(hit.hf.id);
+          matchedByFnIdx.set(item.idx, hit.hf);
+          if (item.mf.functionId) hirIdByCanonicalId.set(item.mf.functionId, hit.hf.id);
+        }
+      }
+    }
+  }
+
+  // Pass 3: Emit index maps and manifest in exact MLIR function index order
+  const fnIdxByHirId = new Map();
+  const hirIdByFnIdx = new Map();
+  const manifest = [];
+  for (let i = 0; i < parsedMlir.functions.length; i++) {
+    const mf = parsedMlir.functions[i];
+    const matched = matchedByFnIdx.get(i) ?? null;
+    if (matched) {
       const entry = hirMod.functionsById.get(matched.id);
       fnIdxByHirId.set(matched.id, i);
       hirIdByFnIdx.set(i, matched.id);
@@ -1485,6 +1533,7 @@ export class TsLiveHotReloadSession {
    * process whenever the file is saved. All debounce timers are tracked & cleared on `stop()`.
    */
   watchFile(tsFilePath, opts = {}) {
+    if (this._stopped) return null;
     if (this._watchTimer) {
       clearTimeout(this._watchTimer);
       this._activeTimers.delete(this._watchTimer);

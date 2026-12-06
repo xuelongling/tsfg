@@ -176,6 +176,9 @@ export class R09CompilerService {
     if (this.stopped) {
       return Promise.reject(new Error('r09-service: compiler service is stopped'));
     }
+    if (opts?.signal?.aborted) {
+      return Promise.reject(new Error('r09-service: background native compilation aborted'));
+    }
     const aotDriverUrl = pathToFileURL(path.join(REPO_ROOT, 'compiler', 'tsfg-aot-driver.mjs')).href;
     const workerScript = `
 import { readFile } from 'node:fs/promises';

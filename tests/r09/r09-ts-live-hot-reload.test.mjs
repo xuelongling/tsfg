@@ -17,7 +17,7 @@ import assert from 'node:assert/strict';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { resolveTempDir } from '../../compiler/tsfg-paths.mjs';
-import { compileHotValPatchDll } from '../../tooling/compiler-service/r09-compiler-service.mjs';
+import { R09CompilerService, compileHotValPatchDll } from '../../tooling/compiler-service/r09-compiler-service.mjs';
 import {
   TsLiveHotReloadSession,
   extractTsModuleContracts,
@@ -1260,6 +1260,121 @@ export function calc(x: i32): i32 {
     assert.equal(session.watcher, w2);
   } finally {
     await session.stop();
+    // watchFile() on a stopped session MUST return null without creating a leaked watcher
+    assert.equal(session.watchFile(path.join(workDir, 'watched.ts')), null);
+    assert.equal(session.watcher, null);
     await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R09 R2 Regression: Exact Closure Mapping for Sibling Closures, Nested Closures (Depth 2+), and Named Function Expression Closures', async () => {
+  // (a) Sibling closures `f1` & `f2` in one function (MLIR emits __tsfg_fn_1 before __tsfg_fn_0!)
+  const siblingV1 = `
+export function compute(x: i32): i32 {
+  const a: i32 = 1;
+  const f1 = (v: i32): i32 => v + a;
+  const f2 = (b: i32): i32 => b * 10;
+  return f1(x) + f2(x);
+}
+`;
+  const siblingV2 = siblingV1.replace('b * 10', 'b * 100');
+  const siblingV3 = siblingV2.replace('v + a', 'v + a * 7');
+
+  const workDirA = path.join(resolveTempDir('r09-r2-sibling-closures'), `sib_${Date.now()}`);
+  const sessA = new TsLiveHotReloadSession({ workDir: workDirA });
+  try {
+    await sessA.start(siblingV1);
+    assert.equal((await sessA.call('compute', ['5'])).i32, 56); // (5+1) + (5*10)
+
+    const p2 = await sessA.applySourceUpdate(siblingV2, { tier: 'bytecode' });
+    assert.equal(p2.status, 'patched', JSON.stringify(p2));
+    assert.equal(p2.applied.length, 1);
+    assert.equal(p2.applied[0].kind, 'closure');
+    assert.equal((await sessA.call('compute', ['5'])).i32, 506); // (5+1) + (5*100)
+
+    const p3 = await sessA.applySourceUpdate(siblingV3, { tier: 'bytecode' });
+    assert.equal(p3.status, 'patched', JSON.stringify(p3));
+    assert.equal(p3.applied.length, 1);
+    assert.equal(p3.applied[0].kind, 'closure');
+    assert.equal((await sessA.call('compute', ['5'])).i32, 512); // (5+7) + (5*100)
+  } finally {
+    await sessA.stop();
+    await rm(workDirA, { recursive: true, force: true });
+  }
+
+  // (b) Nested closures (`makeG -> f -> g`, live escaped `savedG`)
+  const nestedV1 = `
+function makeG(off: i32): () => i32 {
+  const f = (k: i32): () => i32 => {
+    const g = (): i32 => off + k;
+    return g;
+  };
+  return f(12);
+}
+let savedG: () => i32 = makeG(10);
+export function callSavedG(): i32 {
+  return savedG();
+}
+`;
+  const nestedV2 = nestedV1.replace('off + k;', 'off + k + 1000;');
+
+  const workDirB = path.join(resolveTempDir('r09-r2-nested-closures'), `nest_${Date.now()}`);
+  const sessB = new TsLiveHotReloadSession({ workDir: workDirB });
+  try {
+    await sessB.start(nestedV1);
+    assert.equal((await sessB.call('callSavedG', [])).i32, 22); // 10 + 12
+
+    const pNested = await sessB.applySourceUpdate(nestedV2, { tier: 'bytecode' });
+    assert.equal(pNested.status, 'patched', JSON.stringify(pNested));
+    assert.equal(pNested.applied.length, 1);
+    assert.equal(pNested.applied[0].kind, 'closure');
+    // Existing live `savedG` keeps captured (off=10, k=12) and runs patched inner `g` -> 1022!
+    assert.equal((await sessB.call('callSavedG', [])).i32, 1022);
+  } finally {
+    await sessB.stop();
+    await rm(workDirB, { recursive: true, force: true });
+  }
+
+  // (c) Named function expression closure (`const f = function myCl(x: i32): i32 { ... }`)
+  const namedV1 = `
+export function run(x: i32): i32 {
+  const off: i32 = 5;
+  const f = function myCl(v: i32): i32 {
+    return v + off;
+  };
+  return f(x);
+}
+`;
+  const namedV2 = namedV1.replace('return v + off;', 'return v * 3 + off;');
+
+  const workDirC = path.join(resolveTempDir('r09-r2-named-closure'), `named_${Date.now()}`);
+  const sessC = new TsLiveHotReloadSession({ workDir: workDirC });
+  try {
+    await sessC.start(namedV1);
+    assert.equal((await sessC.call('run', ['7'])).i32, 12); // 7 + 5
+
+    const pNamed = await sessC.applySourceUpdate(namedV2, { tier: 'bytecode' });
+    assert.equal(pNamed.status, 'patched', JSON.stringify(pNamed));
+    assert.equal(pNamed.applied.length, 1);
+    assert.equal(pNamed.applied[0].kind, 'closure');
+    assert.ok(pNamed.applied[0].hirId.endsWith('#myCl'), `expected #myCl in ${JSON.stringify(pNamed.applied[0])}`);
+    assert.equal((await sessC.call('run', ['7'])).i32, 26); // 7*3 + 5
+  } finally {
+    await sessC.stop();
+    await rm(workDirC, { recursive: true, force: true });
+  }
+
+  // (d) Pre-aborted AbortSignal in compileTsNativeBackground rejects immediately without spawning a child
+  const svc = new R09CompilerService();
+  try {
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(
+      () => svc.compileTsNativeBackground({ signal: ac.signal }),
+      /aborted/,
+    );
+    assert.equal(svc.activeChildren.size, 0);
+  } finally {
+    await svc.stop();
   }
 });
