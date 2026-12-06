@@ -320,7 +320,7 @@ export function mapCompiledModuleToHir(compiled, hirMod) {
       const tf = compiled.tmeta.functions[i];
       const idx = Number.isInteger(tf.index) ? tf.index : i;
       const entry = tf.id ? (hirMod.functionsById.get(tf.id) ?? null) : null;
-      const matched = entry?.fn ?? null;
+      const matched = entry ?? null;
       if (matched) {
         fnIdxByHirId.set(matched.id, idx);
         hirIdByFnIdx.set(idx, matched.id);
@@ -330,7 +330,7 @@ export function mapCompiledModuleToHir(compiled, hirMod) {
         manifest.push({
           fnIdx: idx,
           hirId: matched.id,
-          name: entry?.friendlyKey ?? matched.name,
+          name: matched.friendlyKey ?? matched.name,
           kind: kindForRuntime,
           exported: Boolean(matched.exported),
           sigHash: matched.signatureHash,

@@ -190,18 +190,29 @@ pub const TsfgVal = extern struct {
     }
 
     pub fn toTypedVal(self: TsfgVal) vm.TypedVal {
-        if (self.tag == 5) {
-            if (self.asObj()) |obj| return vm.TypedVal.fromObj(obj);
-            return vm.TypedVal.nullVal();
-        }
         const vt = std.enums.fromInt(bc.ValTag, @as(u8, @truncate(self.tag))) orelse .@"undefined";
+        if (vt.isManagedRef()) {
+            if (self.asObj()) |obj| {
+                return .{ .tag = vt, .payload = obj.id, .obj_ptr = obj };
+            }
+            if (vt == .ref) return vm.TypedVal.nullVal();
+            return .{ .tag = vt, .payload = self.payload, .obj_ptr = null };
+        }
         return .{ .tag = vt, .payload = self.payload, .obj_ptr = null };
     }
 
     pub fn fromTypedVal(tv: vm.TypedVal) TsfgVal {
-        if (tv.tag == .ref) {
-            if (tv.obj_ptr) |obj| return TsfgVal.fromObj(obj);
-            return TsfgVal.nullVal();
+        if (tv.tag.isManagedRef()) {
+            if (tv.obj_ptr) |obj| {
+                return .{
+                    .tag = @intFromEnum(tv.tag),
+                    .flags = 0,
+                    .aux = obj.aux_u32,
+                    .payload = @intFromPtr(obj),
+                };
+            }
+            if (tv.tag == .ref) return TsfgVal.nullVal();
+            return .{ .tag = @intFromEnum(tv.tag), .payload = tv.payload };
         }
         return .{ .tag = @intFromEnum(tv.tag), .payload = tv.payload };
     }
