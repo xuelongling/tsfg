@@ -1065,6 +1065,33 @@ export function testCompoundArrayLengthGrowTrap(): i32 {
   arr.length += toU32(1); // MUST trap TRAP_BOUNDS (4) / r01-t-bounds!
   return toI32(arr.length);
 }
+
+export function testLabeledBlockBreakWithSpan(): i32 {
+  const arr: i32[] = [10, 20];
+  let x: i32 = 0;
+  blk: {
+    const sp: ReadSpan<i32> = readSpan(arr, toU32(0), toU32(1));
+    x = sp[0];
+    if (x === 10) break blk; // MUST release sp AND exit blk cleanly!
+    x = 99;
+  }
+  arr.push(30); // MUST succeed because break blk released sp!
+  return x + toI32(arr.length); // 10 + 3 = 13!
+}
+
+export function testChainedLoopLabelsContinue(): i32 {
+  let sum: i32 = 0;
+  outer: inner: for (let i: i32 = 0; i < 4; i++) {
+    switch (i) {
+      case 1:
+        continue outer; // MUST resolve chained outer label to the for loop!
+      default:
+        break;
+    }
+    sum += 100;
+  }
+  return sum; // i=0,2,3 -> 300!
+}
 `;
 
   const positiveCases = [
@@ -1077,6 +1104,8 @@ export function testCompoundArrayLengthGrowTrap(): i32 {
     ['testSwitchContinueInLoop', 8],
     ['testSwitchContinueWithSpan', 46],
     ['testCompoundArrayLengthShrink', 3],
+    ['testLabeledBlockBreakWithSpan', 13],
+    ['testChainedLoopLabelsContinue', 300],
   ];
 
   for (const [entry, expected] of positiveCases) {

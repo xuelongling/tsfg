@@ -905,13 +905,21 @@ struct MlirModuleBuilder {
     std::vector<std::map<std::string, LocalSlot>> scopes;
     std::vector<std::vector<LocalSlot>> spanScopes;
     struct LoopCtx {
-      std::string label;
+      std::vector<std::string> labels;
       mlir::Block *continueBlk = nullptr;
       mlir::Block *breakBlk = nullptr;
       size_t finallyDepth = 0;
       size_t scopeDepth = 1;
+
+      bool hasLabel(const std::string &lbl) const {
+        for (const auto &l : labels) {
+          if (l == lbl) return true;
+        }
+        return false;
+      }
     };
     std::vector<LoopCtx> loopStack;
+    std::vector<std::string> pendingContinueLabels;
     struct TryCtx {
       mlir::Block *catchBlk = nullptr;
       const std::vector<HirStmt> *finallyStmts = nullptr;
@@ -3355,8 +3363,35 @@ struct MlirModuleBuilder {
       }
     }
 
+    static bool isLoopStmtKind(llvm::StringRef k) {
+      return k == "while" || k == "do_while" || k == "for" || k == "for_of" || k == "ecs_for_query";
+    }
+
+    static bool wrapsLoopChain(const HirStmt &s) {
+      const HirStmt *cur = &s;
+      while (cur->kind == "labeled" && cur->body.size() == 1) {
+        cur = &cur->body[0];
+        if (isLoopStmtKind(cur->kind)) return true;
+      }
+      return false;
+    }
+
+    std::vector<std::string> takeLoopLabels(const std::string &ownLabel) {
+      std::vector<std::string> outLabels = std::move(pendingContinueLabels);
+      pendingContinueLabels.clear();
+      if (!ownLabel.empty()) {
+        if (std::find(outLabels.begin(), outLabels.end(), ownLabel) == outLabels.end()) {
+          outLabels.push_back(ownLabel);
+        }
+      }
+      return outLabels;
+    }
+
     void lowerStmt(const HirStmt &s) {
       if (isTerminated()) return;
+      if (s.kind != "labeled" && !isLoopStmtKind(s.kind)) {
+        pendingContinueLabels.clear();
+      }
 
       if (s.kind == "var") {
         BoxedVal initV = s.expr ? emitObjCloneIfValue(lowerExpr(s.expr.get()), s.type, s.expr.get())
@@ -3416,9 +3451,21 @@ struct MlirModuleBuilder {
         mlir::cf::BranchOp::create(mb.b, loc(), dest);
         return;
       }
+      if (s.kind == "labeled" && wrapsLoopChain(s)) {
+        if (!s.label.empty()) pendingContinueLabels.push_back(s.label);
+        lowerStmt(s.body[0]);
+        pendingContinueLabels.clear();
+        return;
+      }
       if (s.kind == "block" || s.kind == "labeled") {
-        mlir::Block *endB = (s.kind == "labeled") ? createBlock() : nullptr;
-        if (endB) loopStack.push_back({s.label, nullptr, endB, tryStack.size(), spanScopes.size()});
+        pendingContinueLabels.clear();
+        bool isBreakable = (s.kind == "labeled" || !s.label.empty());
+        mlir::Block *endB = isBreakable ? createBlock() : nullptr;
+        if (endB) {
+          std::vector<std::string> lbls;
+          if (!s.label.empty()) lbls.push_back(s.label);
+          loopStack.push_back({std::move(lbls), nullptr, endB, tryStack.size(), spanScopes.size()});
+        }
         pushScope();
         lowerStmts(s.body);
         popScope();
@@ -3453,6 +3500,7 @@ struct MlirModuleBuilder {
         return;
       }
       if (s.kind == "while" || s.kind == "for" || s.kind == "do_while") {
+        auto loopLabels = takeLoopLabels(s.label);
         pushScope();
         if (s.kind == "for" && s.init) lowerStmt(*s.init);
         auto *hdrB = createBlock();
@@ -3470,7 +3518,7 @@ struct MlirModuleBuilder {
           mlir::cf::BranchOp::create(mb.b, loc(), bodyB);
         }
 
-        loopStack.push_back({s.label, stepB, exitLoopB, tryStack.size(), spanScopes.size()});
+        loopStack.push_back({std::move(loopLabels), stepB, exitLoopB, tryStack.size(), spanScopes.size()});
         mb.b.setInsertionPointToStart(bodyB);
         if (s.kind == "do_while") emitFuelCheck(2);
         pushScope();
@@ -3488,6 +3536,7 @@ struct MlirModuleBuilder {
         return;
       }
       if (s.kind == "for_of") {
+        auto loopLabels = takeLoopLabels(s.label);
         pushScope();
         BoxedVal iterable = lowerExpr(s.expr.get());
         if (isTerminated()) { popScope(); return; }
@@ -3524,7 +3573,7 @@ struct MlirModuleBuilder {
         auto hasMore = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, curIdx, curLen);
         mlir::cf::CondBranchOp::create(mb.b, loc(), hasMore, bodyB, exitLoopB);
 
-        loopStack.push_back({s.label, stepB, exitLoopB, tryStack.size(), spanScopes.size()});
+        loopStack.push_back({std::move(loopLabels), stepB, exitLoopB, tryStack.size(), spanScopes.size()});
         mb.b.setInsertionPointToStart(bodyB);
         pushScope();
         BoxedVal curIt = loadSlot(iterSlot);
@@ -3570,6 +3619,7 @@ struct MlirModuleBuilder {
         return;
       }
       if (s.kind == "ecs_for_query") {
+        pendingContinueLabels.clear();
         auto pfOp = TsfgParallelForOp::create(mb.b, loc(), mlir::TypeRange{}, mlir::ValueRange{engArg});
         pfOp->setAttr("system_name", mb.b.getStringAttr(fn.name));
         return;
@@ -3580,7 +3630,7 @@ struct MlirModuleBuilder {
         for (size_t i = loopStack.size(); i-- > 0;) {
           if (isCont && !loopStack[i].continueBlk) continue;
           if (!s.label.empty()) {
-            if (loopStack[i].label == s.label) { idx = i; break; }
+            if (loopStack[i].hasLabel(s.label)) { idx = i; break; }
           } else {
             idx = i;
             break;
@@ -3593,13 +3643,18 @@ struct MlirModuleBuilder {
             mlir::Block *dest = isCont ? loopStack[idx].continueBlk : loopStack[idx].breakBlk;
             if (dest) mlir::cf::BranchOp::create(mb.b, loc(), dest);
           }
+        } else {
+          mb.error = "[unified-aot-cf] unresolved " + s.kind +
+                     (s.label.empty() ? " target" : (" label '" + s.label + "'"));
         }
         return;
       }
       if (s.kind == "switch") {
         BoxedVal disc = lowerExpr(s.expr.get());
         auto *endB = createBlock();
-        loopStack.push_back({s.label, nullptr, endB, tryStack.size(), spanScopes.size()});
+        std::vector<std::string> swLabels;
+        if (!s.label.empty()) swLabels.push_back(s.label);
+        loopStack.push_back({std::move(swLabels), nullptr, endB, tryStack.size(), spanScopes.size()});
         std::vector<mlir::Block *> caseBlks(s.cases.size());
         for (size_t i = 0; i < s.cases.size(); ++i) caseBlks[i] = createBlock();
         mlir::Block *defBlk = endB;

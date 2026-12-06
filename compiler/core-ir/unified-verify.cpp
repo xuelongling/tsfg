@@ -102,7 +102,7 @@ bool isAbiSafeType(llvm::StringRef rawType, const HirProgram &prog, std::set<std
 void scanExprEffects(const HirExpr *e, std::set<std::string> &effs, bool &mutArr) {
   if (!e) return;
   if (e->kind == "new" || e->kind == "array_lit" || e->kind == "object_lit" ||
-      e->kind == "tuple_lit" || e->kind == "closure") {
+      e->kind == "obj_lit" || e->kind == "tuple_lit" || e->kind == "closure") {
     effs.insert("alloc");
     effs.insert("managed_ref");
     if (e->kind == "closure") effs.insert("closure");

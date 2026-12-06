@@ -610,12 +610,19 @@ struct ModuleCompiler {
   }
 
   struct LoopTarget {
-    std::string label;
+    std::vector<std::string> labels;
     std::vector<size_t> breakPatches;
     std::vector<size_t> continuePatches;
     size_t finallyDepthAtEntry = 0;
     size_t scopeDepthAtEntry = 1;
     bool canContinue = true;
+
+    bool hasLabel(const std::string &lbl) const {
+      for (const auto &l : labels) {
+        if (l == lbl) return true;
+      }
+      return false;
+    }
   };
 
   struct ActiveFinally {
@@ -637,6 +644,7 @@ struct ModuleCompiler {
     std::vector<std::vector<uint16_t>> tryOwnedSpansStack;
     std::vector<size_t> tryScopeDepthStack;
     std::vector<LoopTarget> loopStack;
+    std::vector<std::string> pendingContinueLabels;
     std::vector<ActiveFinally> activeFinallyStack;
     std::string error;
 
@@ -1872,8 +1880,35 @@ struct ModuleCompiler {
       }
     }
 
+    static bool isLoopStmtKind(llvm::StringRef k) {
+      return k == "while" || k == "do_while" || k == "for" || k == "for_of" || k == "ecs_for_query";
+    }
+
+    static bool wrapsLoopChain(const HirStmt &s) {
+      const HirStmt *cur = &s;
+      while (cur->kind == "labeled" && cur->body.size() == 1) {
+        cur = &cur->body[0];
+        if (isLoopStmtKind(cur->kind)) return true;
+      }
+      return false;
+    }
+
+    std::vector<std::string> takeLoopLabels(const std::string &ownLabel) {
+      std::vector<std::string> outLabels = std::move(pendingContinueLabels);
+      pendingContinueLabels.clear();
+      if (!ownLabel.empty()) {
+        if (std::find(outLabels.begin(), outLabels.end(), ownLabel) == outLabels.end()) {
+          outLabels.push_back(ownLabel);
+        }
+      }
+      return outLabels;
+    }
+
     void compileStmt(const HirStmt &s) {
       const auto &sp = s.span;
+      if (s.kind != "labeled" && !isLoopStmtKind(s.kind)) {
+        pendingContinueLabels.clear();
+      }
       if (s.kind == "var") {
         if (s.captured && s.envSlot >= 0) {
           uint16_t val = allocReg();
@@ -1919,14 +1954,23 @@ struct ModuleCompiler {
         emit(OP_THROW_EXC, 0, v, 0, 0, sp);
         return;
       }
-      if (s.kind == "block") {
+      if (s.kind == "block" && s.label.empty()) {
         pushScope();
         compileStmts(s.body);
         popScope(sp);
         return;
       }
-      if (s.kind == "labeled") {
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size(), false});
+      if (s.kind == "labeled" && wrapsLoopChain(s)) {
+        if (!s.label.empty()) pendingContinueLabels.push_back(s.label);
+        compileStmt(s.body[0]);
+        pendingContinueLabels.clear();
+        return;
+      }
+      if (s.kind == "labeled" || (s.kind == "block" && !s.label.empty())) {
+        pendingContinueLabels.clear();
+        std::vector<std::string> lbls;
+        if (!s.label.empty()) lbls.push_back(s.label);
+        loopStack.push_back({std::move(lbls), {}, {}, activeFinallyStack.size(), spanScopes.size(), false});
         pushScope();
         compileStmts(s.body);
         popScope(sp);
@@ -1956,7 +2000,8 @@ struct ModuleCompiler {
         return;
       }
       if (s.kind == "while") {
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
+        auto loopLabels = takeLoopLabels(s.label);
+        loopStack.push_back({std::move(loopLabels), {}, {}, activeFinallyStack.size(), spanScopes.size(), true});
         uint32_t headerPc = curPc();
         emit(OP_FUEL, 0, 2, 0, 0, sp); // Mandatory loop fuel!
         uint16_t c = compileExpr(s.cond.get());
@@ -1975,7 +2020,8 @@ struct ModuleCompiler {
         return;
       }
       if (s.kind == "do_while") {
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
+        auto loopLabels = takeLoopLabels(s.label);
+        loopStack.push_back({std::move(loopLabels), {}, {}, activeFinallyStack.size(), spanScopes.size(), true});
         uint32_t bodyPc = curPc();
         emit(OP_FUEL, 0, 2, 0, 0, sp);
         pushScope();
@@ -1991,9 +2037,10 @@ struct ModuleCompiler {
         return;
       }
       if (s.kind == "for") {
+        auto loopLabels = takeLoopLabels(s.label);
         pushScope();
         if (s.init) compileStmt(*s.init);
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
+        loopStack.push_back({std::move(loopLabels), {}, {}, activeFinallyStack.size(), spanScopes.size(), true});
         uint32_t headerPc = curPc();
         emit(OP_FUEL, 0, 2, 0, 0, sp);
         size_t brExit = SIZE_MAX;
@@ -2018,13 +2065,14 @@ struct ModuleCompiler {
         return;
       }
       if (s.kind == "for_of") {
+        auto loopLabels = takeLoopLabels(s.label);
         pushScope();
         uint16_t iter = compileExpr(s.expr.get());
         uint16_t len = allocReg(), idx = allocReg(), one = allocReg();
         emit(OP_ARRAY_LEN, len, iter, 0, 0, sp);
         emit(OP_CONST_I32, idx, 0, 0, 0, sp);
         emit(OP_CONST_I32, one, 0, 0, 1, sp);
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
+        loopStack.push_back({std::move(loopLabels), {}, {}, activeFinallyStack.size(), spanScopes.size(), true});
         uint32_t headerPc = curPc();
         emit(OP_FUEL, 0, 2, 0, 0, sp);
         uint16_t cond = allocReg(), notCond = allocReg();
@@ -2051,6 +2099,7 @@ struct ModuleCompiler {
       }
       if (s.kind == "ecs_for_query") {
         // Chunk iteration loop over ECS query columns!
+        auto loopLabels = takeLoopLabels(s.label);
         pushScope();
         uint16_t chunkCtx = lookupLocal(fn.ecsSystem ? fn.ecsSystem->queryParam : "q");
         if (chunkCtx == 0xFFFF) chunkCtx = 0;
@@ -2058,7 +2107,7 @@ struct ModuleCompiler {
         emit(OP_ARRAY_LEN, len, chunkCtx, 0, 0, sp);
         emit(OP_CONST_I32, row, 0, 0, 0, sp);
         emit(OP_CONST_I32, one, 0, 0, 1, sp);
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
+        loopStack.push_back({std::move(loopLabels), {}, {}, activeFinallyStack.size(), spanScopes.size(), true});
         uint32_t headerPc = curPc();
         emit(OP_FUEL, 0, 2, 0, 0, sp);
         uint16_t cond = allocReg(), notCond = allocReg();
@@ -2087,7 +2136,9 @@ struct ModuleCompiler {
       }
       if (s.kind == "switch") {
         uint16_t disc = compileExpr(s.expr.get());
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size(), false});
+        std::vector<std::string> swLabels;
+        if (!s.label.empty()) swLabels.push_back(s.label);
+        loopStack.push_back({std::move(swLabels), {}, {}, activeFinallyStack.size(), spanScopes.size(), false});
         std::vector<size_t> caseBr(s.cases.size(), SIZE_MAX);
         size_t defaultIdx = SIZE_MAX;
         for (size_t i = 0; i < s.cases.size(); ++i) {
@@ -2121,7 +2172,7 @@ struct ModuleCompiler {
         for (size_t i = loopStack.size(); i-- > 0;) {
           if (isCont && !loopStack[i].canContinue) continue;
           if (!s.label.empty()) {
-            if (loopStack[i].label == s.label) { idx = i; break; }
+            if (loopStack[i].hasLabel(s.label)) { idx = i; break; }
           } else {
             idx = i;
             break;
@@ -2133,6 +2184,9 @@ struct ModuleCompiler {
           size_t j = emit(OP_BR, 0, 0, 0, 0, sp);
           if (!isCont) loopStack[idx].breakPatches.push_back(j);
           else loopStack[idx].continuePatches.push_back(j);
+        } else {
+          error = "[unified-bc-cf] unresolved " + s.kind +
+                  (s.label.empty() ? " target" : (" label '" + s.label + "'"));
         }
         return;
       }
