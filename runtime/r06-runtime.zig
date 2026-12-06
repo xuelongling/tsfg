@@ -889,6 +889,8 @@ pub const TsfgHostApi = extern struct {
     register_hot_native: *const fn (?*anyopaque, u32, ?TsfgHotNativeFn) callconv(.c) i32,
     register_dynamic_hot_fn: *const fn (?*anyopaque, ?TsfgHotNativeFn) callconv(.c) u32,
     call_hot: *const fn (?*anyopaque, u32, ?*anyopaque, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
+    map_clear: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
+    set_clear: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
 };
 
 // ============================================================================
@@ -1487,6 +1489,18 @@ pub const R06Runtime = struct {
         return false;
     }
 
+    pub fn mapClear(self: *R06Runtime, map_obj: *GcObject) RuntimeError!void {
+        if (map_obj.kind != .map_obj) return error.InvalidObject;
+        @memset(map_obj.bytes, 0);
+        @memset(map_obj.scalars, 0);
+        for (0..map_obj.edges.len) |i| {
+            try self.gc.writeEdge(map_obj, i, null);
+        }
+        map_obj.aux_u32 = 0;
+        map_obj.aux_u32_2 = 0;
+        map_obj.aux_u64 = 0;
+    }
+
     fn mapRehashAndGrow(self: *R06Runtime, map_slot: *?*GcObject, k_pin: *?*GcObject, v_pin: *?*GcObject) RuntimeError!*GcObject {
         const m0 = map_slot.* orelse return error.InvalidObject;
         const old_cap = m0.edges.len / 2;
@@ -1677,6 +1691,18 @@ pub const R06Runtime = struct {
             h = (h + 1) & mask;
         }
         return false;
+    }
+
+    pub fn setClear(self: *R06Runtime, set_obj: *GcObject) RuntimeError!void {
+        if (set_obj.kind != .set_obj) return error.InvalidObject;
+        @memset(set_obj.bytes, 0);
+        @memset(set_obj.scalars, 0);
+        for (0..set_obj.edges.len) |i| {
+            try self.gc.writeEdge(set_obj, i, null);
+        }
+        set_obj.aux_u32 = 0;
+        set_obj.aux_u32_2 = 0;
+        set_obj.aux_u64 = 0;
     }
 
     fn setRehashAndGrow(self: *R06Runtime, set_slot: *?*GcObject, v_pin: *?*GcObject) RuntimeError!*GcObject {

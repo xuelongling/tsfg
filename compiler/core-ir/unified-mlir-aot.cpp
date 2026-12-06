@@ -703,8 +703,10 @@ struct MlirModuleBuilder {
       declareExtern("tsfg_rt_alloc_closure", ptrTy, {ptrTy, i32Ty, ptrTy});
       declareExtern("tsfg_rt_alloc_map", ptrTy, {ptrTy});
       declareExtern("tsfg_rt_map_size", i32Ty, {ptrTy});
+      declareExtern("tsfg_rt_map_clear", voidTy, {ptrTy, ptrTy});
       declareExtern("tsfg_rt_alloc_set", ptrTy, {ptrTy});
       declareExtern("tsfg_rt_set_size", i32Ty, {ptrTy});
+      declareExtern("tsfg_rt_set_clear", voidTy, {ptrTy, ptrTy});
       declareExtern("tsfg_rt_div_i32", i32Ty, {ptrTy, i32Ty, i32Ty});
       declareExtern("tsfg_rt_rem_i32", i32Ty, {ptrTy, i32Ty, i32Ty});
       declareExtern("tsfg_rt_div_i64", i64Ty, {ptrTy, i64Ty, i64Ty});
@@ -4344,15 +4346,37 @@ struct MlirModuleBuilder {
         });
       }
 
-      if (e->kind == "map_op" && mb.isTsfgRt) {
+      if (e->kind == "map_op") {
+        if (!mb.isTsfgRt) {
+          mb.error = "[unified-mlir-common-engine] map_op '" + e->op +
+                     "' requires --runtime-abi=tsfg_rt (unsupported on common_engine ABI)";
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        }
         if (e->op == "new") {
           auto mp = mb.callRet("tsfg_rt_alloc_map", mb.ptrTy, {engArg});
           emitCheckTrapOrExc();
           return {mb.cI16(TAG_MAP), mb.ptrToPay(mp)};
         }
+        if (!e->receiver) {
+          mb.error = "[unified-mlir-map-op] invalid or unsupported map_op '" + e->op + "' (missing receiver)";
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        }
         BoxedVal m = lowerExpr(e->receiver.get());
         if (e->op == "size") {
           return {mb.cI16(TAG_I32), mb.i32ToPay(mb.callRet("tsfg_rt_map_size", mb.i32Ty, {mb.payToPtr(m.pay)}))};
+        }
+        if (e->op == "clear") {
+          mb.callVoid("tsfg_rt_map_clear", {engArg, mb.payToPtr(m.pay)});
+          emitCheckTrapOrExc();
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        }
+        const bool isArg1Op = (e->op == "get" || e->op == "has" || e->op == "delete");
+        const bool isSetOp = (e->op == "set");
+        if ((!isArg1Op && !isSetOp) ||
+            (isArg1Op && (e->args.size() < 1 || !e->args[0])) ||
+            (isSetOp && (e->args.size() < 2 || !e->args[0] || !e->args[1]))) {
+          mb.error = "[unified-mlir-map-op] invalid or unsupported map_op '" + e->op + "'";
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         }
         auto mSlot = rootVal(m);
         BoxedVal k = lowerExpr(e->args[0].get());
@@ -4384,34 +4408,51 @@ struct MlirModuleBuilder {
           auto b1 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, r32, mb.cI32(0));
           return {mb.cI16(TAG_BOOL), mb.boolToPay(b1)};
         }
-        if (e->op == "set") {
-          auto kSlot = rootVal(k);
-          BoxedVal v = lowerExpr(e->args[1].get());
-          auto mPtr = mb.payToPtr(loadSlot(mSlot).pay);
-          k = loadSlot(kSlot);
-          if (mb.isWin64) {
-            mb.storeTsfgVal(tmpValBuf, k);
-            mb.storeTsfgVal(tmpValBuf2, v);
-            mb.callVoid("tsfg_rt_map_set", {engArg, mPtr, tmpValBuf, tmpValBuf2});
-          } else {
-            auto [klo, khi] = mb.packSysvTsfgVal(k);
-            auto [vlo, vhi] = mb.packSysvTsfgVal(v);
-            mb.callVoid("tsfg_rt_map_set", {engArg, mPtr, klo, khi, vlo, vhi});
-          }
-          emitCheckTrapOrExc();
-          return loadSlot(mSlot);
+        auto kSlot = rootVal(k);
+        BoxedVal v = lowerExpr(e->args[1].get());
+        auto mPtr = mb.payToPtr(loadSlot(mSlot).pay);
+        k = loadSlot(kSlot);
+        if (mb.isWin64) {
+          mb.storeTsfgVal(tmpValBuf, k);
+          mb.storeTsfgVal(tmpValBuf2, v);
+          mb.callVoid("tsfg_rt_map_set", {engArg, mPtr, tmpValBuf, tmpValBuf2});
+        } else {
+          auto [klo, khi] = mb.packSysvTsfgVal(k);
+          auto [vlo, vhi] = mb.packSysvTsfgVal(v);
+          mb.callVoid("tsfg_rt_map_set", {engArg, mPtr, klo, khi, vlo, vhi});
         }
+        emitCheckTrapOrExc();
+        return loadSlot(mSlot);
       }
 
-      if (e->kind == "set_op" && mb.isTsfgRt) {
+      if (e->kind == "set_op") {
+        if (!mb.isTsfgRt) {
+          mb.error = "[unified-mlir-common-engine] set_op '" + e->op +
+                     "' requires --runtime-abi=tsfg_rt (unsupported on common_engine ABI)";
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        }
         if (e->op == "new") {
           auto sp = mb.callRet("tsfg_rt_alloc_set", mb.ptrTy, {engArg});
           emitCheckTrapOrExc();
           return {mb.cI16(TAG_SET), mb.ptrToPay(sp)};
         }
+        if (!e->receiver) {
+          mb.error = "[unified-mlir-set-op] invalid or unsupported set_op '" + e->op + "' (missing receiver)";
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        }
         BoxedVal s = lowerExpr(e->receiver.get());
         if (e->op == "size") {
           return {mb.cI16(TAG_I32), mb.i32ToPay(mb.callRet("tsfg_rt_set_size", mb.i32Ty, {mb.payToPtr(s.pay)}))};
+        }
+        if (e->op == "clear") {
+          mb.callVoid("tsfg_rt_set_clear", {engArg, mb.payToPtr(s.pay)});
+          emitCheckTrapOrExc();
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        }
+        const bool isArg1Op = (e->op == "add" || e->op == "has" || e->op == "delete");
+        if (!isArg1Op || e->args.size() < 1 || !e->args[0]) {
+          mb.error = "[unified-mlir-set-op] invalid or unsupported set_op '" + e->op + "'";
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         }
         auto sSlot = rootVal(s);
         BoxedVal v = lowerExpr(e->args[0].get());
@@ -4427,20 +4468,18 @@ struct MlirModuleBuilder {
           emitCheckTrapOrExc();
           return loadSlot(sSlot);
         }
-        if (e->op == "has" || e->op == "delete") {
-          const char *sym = (e->op == "has") ? "tsfg_rt_set_has" : "tsfg_rt_set_delete";
-          mlir::Value r32;
-          if (mb.isWin64) {
-            mb.storeTsfgVal(tmpValBuf, v);
-            r32 = mb.callRet(sym, mb.i32Ty, {engArg, sPtr, tmpValBuf});
-          } else {
-            auto [lo, hi] = mb.packSysvTsfgVal(v);
-            r32 = mb.callRet(sym, mb.i32Ty, {engArg, sPtr, lo, hi});
-          }
-          emitCheckTrapOrExc();
-          auto b1 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, r32, mb.cI32(0));
-          return {mb.cI16(TAG_BOOL), mb.boolToPay(b1)};
+        const char *sym = (e->op == "has") ? "tsfg_rt_set_has" : "tsfg_rt_set_delete";
+        mlir::Value r32;
+        if (mb.isWin64) {
+          mb.storeTsfgVal(tmpValBuf, v);
+          r32 = mb.callRet(sym, mb.i32Ty, {engArg, sPtr, tmpValBuf});
+        } else {
+          auto [lo, hi] = mb.packSysvTsfgVal(v);
+          r32 = mb.callRet(sym, mb.i32Ty, {engArg, sPtr, lo, hi});
         }
+        emitCheckTrapOrExc();
+        auto b1 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, r32, mb.cI32(0));
+        return {mb.cI16(TAG_BOOL), mb.boolToPay(b1)};
       }
 
       if (e->kind == "math_op") {

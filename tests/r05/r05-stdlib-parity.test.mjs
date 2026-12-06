@@ -427,3 +427,47 @@ export function main(): i32 {
 }`;
   await assertVmAndAotParity(src, 'main', 42);
 });
+
+test('Stdlib Parity (R5 High-2 & Medium-1): Map.clear() & Set.clear() (VM === AOT) + common_engine fail-closed', async () => {
+  const src = `
+class Item {
+  v: i32;
+  constructor(v: i32) { this.v = v; }
+}
+export function main(): i32 {
+  const m = new Map<string, i32>();
+  m.set("k1", 10);
+  m.set("k2", 20);
+  if (m.size !== 2 || !m.has("k1")) return 1;
+  m.clear();
+  if (m.size !== 0 || m.has("k1") || m.get("k2") !== undefined) return 2;
+  // Re-populate after clear and clear again
+  m.set("k3", 30);
+  if (m.size !== 1 || m.get("k3") !== 30) return 3;
+
+  const mo = new Map<string, Item>();
+  mo.set("box", new Item(7));
+  mo.clear();
+  if (mo.size !== 0 || mo.has("box")) return 4;
+
+  const s = new Set<i32>();
+  s.add(5);
+  s.add(9);
+  if (s.size !== 2 || !s.has(9)) return 5;
+  s.clear();
+  if (s.size !== 0 || s.has(5) || s.has(9)) return 6;
+  s.add(12);
+  if (s.size !== 1 || !s.has(12)) return 7;
+  return (m.get("k3") ?? 0) + (s.has(12) ? 12 : 0);
+}`;
+  await assertVmAndAotParity(src, 'main', 42);
+
+  // common_engine ABI MUST reject Map/Set fail-closed instead of silently lowering to undef
+  await assert.rejects(
+    async () => {
+      await runTsOnWindowsAot(src, { entry: 'main', runtimeAbi: 'common_engine' });
+    },
+    /common_engine|tsfg_rt|map_op|set_op/i,
+    'expected common_engine ABI to reject Map/Set fail-closed',
+  );
+});

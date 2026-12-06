@@ -2013,3 +2013,168 @@ export function clearOnly(): i32 {
     }
   }
 });
+
+test('R09 Final R5 Regressions (High-1 & High-2): patch_native Calling Newly Added patch_bytecode Closures (Zero Trap, Zero Wrong-Cell Aliasing, Rollback & Reclaim) + hot-dll Map.clear/Set.clear', async () => {
+  // 1. Newly added closure in `patch_bytecode` invoked by `patch_native` (zero r01-t-invalid-handle) + module global read
+  {
+    const v1 = `
+let gCb: ((y: i32) => i32) | null = null;
+let gBias: i32 = 3;
+export function setCb(x: i32): i32 {
+  if (x < 0) {
+    gCb = null;
+    return gBias;
+  }
+  const tmp: i32[] = [x + gBias];
+  gCb = null;
+  return tmp[0] - gBias;
+}
+export function callCb(y: i32): i32 {
+  const cb = gCb;
+  if (cb === null) return -1;
+  return cb(y);
+}
+export function clearCb(): i32 {
+  gCb = null;
+  return 0;
+}
+export function clearTest(n: i32): i32 {
+  const m = new Map<string, i32>();
+  m.set("a", n);
+  const s = new Set<i32>();
+  s.add(n);
+  return (m.get("a") ?? 0) + m.size + s.size;
+}
+`;
+    const v2Bc = v1.replace(
+      '  const tmp: i32[] = [x + gBias];\n  gCb = null;\n  return tmp[0] - gBias;',
+      '  gCb = (y: i32): i32 => x * 100 + y + gBias;\n  return x;',
+    );
+    const v3Native = v2Bc
+      .replace('return cb(y);', 'return cb(y) + 5;')
+      .replace(
+        'export function clearTest(n: i32): i32 {\n  const m = new Map<string, i32>();\n  m.set("a", n);\n  const s = new Set<i32>();\n  s.add(n);\n  return (m.get("a") ?? 0) + m.size + s.size;\n}',
+        'export function clearTest(n: i32): i32 {\n  const m = new Map<string, i32>();\n  m.set("a", n);\n  m.clear();\n  const s = new Set<i32>();\n  s.add(n);\n  s.clear();\n  m.set("b", n + 10);\n  s.add(n + 20);\n  return (m.get("b") ?? 0) + m.size + s.size;\n}',
+      );
+
+    const workDir = path.join(resolveTempDir('r09-r5-bc-closure-to-native'), `run_${Date.now()}`);
+    const session = new TsLiveHotReloadSession({ workDir });
+    try {
+      await session.start(v1);
+      const p2 = await session.applySourceUpdate(v2Bc, { tier: 'bytecode' });
+      assert.equal(p2.status, 'patched', JSON.stringify(p2));
+      assert.equal((await session.call('setCb', ['4'])).i32, 4);
+      // VM calls newly added patch_bytecode closure: 4*100 + 7 + 3 = 410
+      const vmCall = await session.call('callCb', ['7']);
+      assert.equal(vmCall.ok, true, JSON.stringify(vmCall));
+      assert.equal(vmCall.i32, 410);
+
+      // Upgrade callCb & clearTest to shared-host patch_native DLL
+      const p3 = await session.applySourceUpdate(v3Native, { tier: 'native' });
+      assert.equal(p3.status, 'patched', JSON.stringify(p3));
+      // patch_native invokes newly added patch_bytecode closure: 410 + 5 = 415!
+      const natCall = await session.call('callCb', ['7']);
+      assert.equal(natCall.ok, true, `expected patch_native calling patch_bytecode closure to succeed, got ${JSON.stringify(natCall)}`);
+      assert.equal(natCall.tier, 'patch_native');
+      assert.equal(natCall.i32, 415);
+
+      // Verify TsfgHostApi.map_clear & set_clear inside shared-host hot-dll: (5+10) + 1 + 1 = 17
+      const ct = await session.call('clearTest', ['5']);
+      assert.equal(ct.ok, true, JSON.stringify(ct));
+      assert.equal(ct.tier, 'patch_native');
+      assert.equal(ct.i32, 17);
+    } finally {
+      await session.stop();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Shifted local closure index in `patch_bytecode` MUST NEVER alias base `FunctionCell` in `patch_native`!
+  //    Also verify rollback while closure is live (zero UAF) + clean single-call reclaim after clear.
+  {
+    const v1 = `
+let gCb: ((y: i32) => i32) | null = null;
+export function deadMaker(k: i32): i32 {
+  const f = (y: i32): i32 => k + y;
+  return f(1);
+}
+export function setCb(k: i32): i32 {
+  gCb = (y: i32): i32 => k + y;
+  return k;
+}
+export function callCb(y: i32): i32 {
+  const cb = gCb;
+  if (cb === null) return -1;
+  return cb(y);
+}
+export function clearCb(): i32 {
+  gCb = null;
+  return 0;
+}
+`;
+    // Drop deadMaker's closure and change setCb to allocate a brand-new 2nd closure whose
+    // patch-local function index shifts onto v1's base cell range (while setCb itself runs on patch_bytecode)!
+    const v2Bc = `
+let gCb: ((y: i32) => i32) | null = null;
+export function deadMaker(k: i32): i32 {
+  return k + 1;
+}
+export function setCb(k: i32): i32 {
+  const prev = (y: i32): i32 => k + y;
+  if (k < 0) {
+    gCb = prev;
+    return k;
+  }
+  gCb = (y: i32): i32 => k * 100 + y;
+  return k + 1;
+}
+export function callCb(y: i32): i32 {
+  const cb = gCb;
+  if (cb === null) return -1;
+  return cb(y);
+}
+export function clearCb(): i32 {
+  gCb = null;
+  return 0;
+}
+`;
+    const v3Native = v2Bc.replace('return cb(y);', 'return cb(y) + 1;');
+
+    const workDir = path.join(resolveTempDir('r09-r5-shifted-bc-closure'), `run_${Date.now()}`);
+    const session = new TsLiveHotReloadSession({ workDir });
+    try {
+      await session.start(v1);
+      const p2 = await session.applySourceUpdate(v2Bc, { tier: 'bytecode' });
+      assert.equal(p2.status, 'patched', JSON.stringify(p2));
+      assert.ok(p2.applied.some((a) => a.fn === 'setCb' && a.tier === 'patch_bytecode'), JSON.stringify(p2));
+      assert.equal((await session.call('setCb', ['4'])).i32, 5);
+      // VM returns 407
+      assert.equal((await session.call('callCb', ['7'])).i32, 407);
+
+      // Upgrade callCb to patch_native -> MUST call v2Bc's closure (407 + 1 = 408), NEVER v1's cell (11 + 1 = 12)!
+      const p3 = await session.applySourceUpdate(v3Native, { tier: 'native' });
+      assert.equal(p3.status, 'patched', JSON.stringify(p3));
+      const natCall = await session.call('callCb', ['7']);
+      assert.equal(natCall.ok, true, JSON.stringify(natCall));
+      assert.equal(natCall.tier, 'patch_native');
+      assert.equal(natCall.i32, 408);
+
+      // Rollback setCb while gCb is still live -> reclaim MUST keep owning OwnedBcModule alive (zero UAF)!
+      const rb = await session.rollback('setCb');
+      assert.equal(rb.ok, true, JSON.stringify(rb));
+      await session.reclaim();
+      const afterRb = await session.call('callCb', ['7']);
+      assert.equal(afterRb.ok, true, JSON.stringify(afterRb));
+      assert.equal(afterRb.i32, 408);
+
+      // Clear gCb and reclaim ONCE -> retired descriptor & dynamic bytecode closure cell cleanly reclaimed!
+      assert.equal((await session.call('clearCb', [])).i32, 0);
+      const rec = await session.reclaim();
+      assert.equal(rec.ok, true, JSON.stringify(rec));
+      assert.equal(rec.remainingRetired, 0, JSON.stringify(rec));
+    } finally {
+      await session.stop();
+      await rm(workDir, { recursive: true, force: true });
+    }
+  }
+});

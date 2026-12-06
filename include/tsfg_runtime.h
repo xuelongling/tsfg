@@ -182,12 +182,14 @@ void tsfg_rt_map_set(TsfgEngineHandle eng, void* map_obj, TsfgVal key, TsfgVal v
 int32_t tsfg_rt_map_has(TsfgEngineHandle eng, void* map_obj, TsfgVal key);
 int32_t tsfg_rt_map_delete(TsfgEngineHandle eng, void* map_obj, TsfgVal key);
 uint32_t tsfg_rt_map_size(void* map_obj);
+void tsfg_rt_map_clear(TsfgEngineHandle eng, void* map_obj);
 
 void* tsfg_rt_alloc_set(TsfgEngineHandle eng);
 void tsfg_rt_set_add(TsfgEngineHandle eng, void* set_obj, TsfgVal val);
 int32_t tsfg_rt_set_has(TsfgEngineHandle eng, void* set_obj, TsfgVal val);
 int32_t tsfg_rt_set_delete(TsfgEngineHandle eng, void* set_obj, TsfgVal val);
 uint32_t tsfg_rt_set_size(void* set_obj);
+void tsfg_rt_set_clear(TsfgEngineHandle eng, void* set_obj);
 
 TsfgVal tsfg_rt_global_get(TsfgEngineHandle eng, uint32_t slot);
 void tsfg_rt_global_set(TsfgEngineHandle eng, uint32_t slot, TsfgVal val);
@@ -277,6 +279,8 @@ typedef struct TsfgHostApi {
     int32_t  (*register_hot_native)(TsfgEngineHandle eng, uint32_t fn_id, TsfgHotNativeFn fn_ptr);
     uint32_t (*register_dynamic_hot_fn)(TsfgEngineHandle eng, TsfgHotNativeFn fn_ptr);
     int32_t  (*call_hot)(TsfgEngineHandle eng, uint32_t fn_id, void* env_obj, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
+    void     (*map_clear)(TsfgEngineHandle eng, void* map_obj);
+    void     (*set_clear)(TsfgEngineHandle eng, void* set_obj);
 } TsfgHostApi;
 
 #ifdef __cplusplus

@@ -1374,8 +1374,6 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                 .str_len,
                 .f32_round,
                 .int_wrap,
-                .map_size,
-                .set_size,
                 .array_pop,
                 .str_view,
                 .str_to_string,
@@ -1383,6 +1381,12 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                 .instanceof_op,
                 => {
                     if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
+                },
+                .map_size,
+                .set_size,
+                => {
+                    if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
+                    if (ins.imm32 != 0 and ins.imm32 != 1) return error.InvalidOpcode;
                 },
                 .throw_exc, .span_release, .mark_uninit, .mark_init, .check_init => {
                     if (ins.a >= reg_count) return error.InvalidRegister;

@@ -269,6 +269,11 @@ pub const HotDispatchHook = struct {
         is_explicit_hot: bool,
     ) HotDispatchResult,
     version_fn: ?*const fn (ctx: *anyopaque) u64 = null,
+    register_bc_closure_fn: ?*const fn (
+        ctx: *anyopaque,
+        mod: *const bc.VerifiedModule,
+        local_fn_idx: u32,
+    ) ?u32 = null,
 };
 
 // ============================================================================
@@ -1299,6 +1304,86 @@ pub const VmInstance = struct {
         };
     }
 
+    /// Re-entrant invocation of a function inside a specific `VerifiedModule` (e.g. a dynamic
+    /// `patch_bytecode` closure cell invoked from `patch_native` via `tsfg_rt_call_hot`), sharing
+    /// `self.globals`, `self.rt.gc`, `self.hot_dispatch_hook`, and `self.hot_slots` on ONE VM.
+    pub fn callFunctionInModuleReentrant(
+        self: *VmInstance,
+        target_mod: *const bc.VerifiedModule,
+        target_fn_idx: u32,
+        arguments: []const TypedVal,
+        limits: RequestLimits,
+        out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+    ) ExecutionOutcome {
+        if (target_fn_idx >= target_mod.functions.len) {
+            return .{
+                .status = .invalid_request,
+                .code = "r05-request-function",
+                .fuel_remaining = if (self.depth == 0) limits.semantic_fuel else self.fuel,
+            };
+        }
+        if (arguments.len != target_mod.functions[target_fn_idx].param_count) {
+            return .{
+                .status = .invalid_request,
+                .code = "r05-request-arity",
+                .fuel_remaining = if (self.depth == 0) limits.semantic_fuel else self.fuel,
+            };
+        }
+        const was_reentrant = self.depth > 0;
+        const saved_failed = self.failed;
+        const saved_fail_outcome = self.fail_outcome;
+        const saved_exc_active = self.exc_active;
+        const saved_exc_val = self.exc_val;
+        if (!was_reentrant) {
+            self.resetRequestBudget(limits);
+        } else {
+            self.failed = false;
+            self.fail_outcome = .{ .status = .ok };
+            self.exc_active = false;
+            self.exc_val = TypedVal.undef();
+        }
+        defer if (was_reentrant) {
+            self.failed = saved_failed;
+            self.fail_outcome = saved_fail_outcome;
+            self.exc_active = saved_exc_active;
+            self.exc_val = saved_exc_val;
+        };
+
+        const t0 = self.rt.trace.beginScope();
+        defer self.rt.trace.endScope(t0, "vm", "vm_call_mod_reentrant", @intCast(target_fn_idx));
+
+        const rv = self.execFunctionInModule(target_mod, target_fn_idx, arguments);
+        if (self.failed) return self.fail_outcome;
+        if (self.exc_active) {
+            return .{
+                .status = .managed_exception,
+                .value = self.exc_val,
+                .code = "r01-e-uncaught",
+                .fuel_remaining = self.fuel,
+                .fuel_consumed = self.fuel_consumed,
+                .instructions_executed = self.phys_ops,
+            };
+        }
+        if (rv.tag == .string) {
+            if (out_str_utf8) |dst_buf| {
+                if (getStringObj(rv)) |sobj| {
+                    const utf8 = rt_mod.stringToLossyUtf8Alloc(self.rt.allocator, sobj) catch null;
+                    if (utf8) |u8s| {
+                        defer self.rt.allocator.free(u8s);
+                        dst_buf.appendSlice(self.rt.allocator, u8s) catch {};
+                    }
+                }
+            }
+        }
+        return .{
+            .status = .ok,
+            .value = rv,
+            .fuel_remaining = self.fuel,
+            .fuel_consumed = self.fuel_consumed,
+            .instructions_executed = self.phys_ops,
+        };
+    }
+
     pub fn allocString(self: *VmInstance, units: []const u16) !TypedVal {
         const obj = try self.rt.allocStringU16(units);
         return TypedVal.fromStringObj(obj);
@@ -2181,13 +2266,21 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .make_closure => {
-                    var env_slot: ?*gc_mod.GcObject = if (ins.a == 0xFFFF) null else regs[ins.a].obj_ptr;
                     const local_fn_idx: u32 = @intCast(ins.imm32);
+                    const live_cl_id: u32 = if (self.resolveLiveCellId(active_mod, local_fn_idx)) |lid|
+                        lid
+                    else if (self.hot_dispatch_hook) |hook|
+                        (if (hook.register_bc_closure_fn) |reg_fn|
+                            (reg_fn(hook.ctx, active_mod, local_fn_idx) orelse 0x7FFF_FFFF)
+                        else
+                            0x7FFF_FFFF)
+                    else
+                        0x7FFF_FFFF;
+                    var env_slot: ?*gc_mod.GcObject = if (ins.a == 0xFFFF) null else regs[ins.a].obj_ptr;
                     const cl_obj = self.rt.allocClosure(local_fn_idx, @intFromPtr(active_mod), &env_slot) catch {
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
-                    const live_cl_id: u32 = self.resolveLiveCellId(active_mod, local_fn_idx) orelse local_fn_idx;
                     cl_obj.scalars[0] = @as(u64, live_cl_id) | 0x80000000;
                     if (ins.a != 0xFFFF and env_slot != null) {
                         regs[ins.a].obj_ptr = env_slot;
@@ -3580,7 +3673,19 @@ pub const VmInstance = struct {
                         self.setTrap("r01-t-invalid-handle", "r01-collections", span);
                         return TypedVal.undef();
                     }
-                    regs[ins.dst] = TypedVal.fromU32(rt_mod.R06Runtime.mapSize(m_obj));
+                    if (ins.imm32 == 1) {
+                        self.rt.mapClear(m_obj) catch |err| {
+                            if (err == error.OutOfMemory) {
+                                self.setAbort("r05-execution-abort-oom", span);
+                            } else {
+                                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                            }
+                            return TypedVal.undef();
+                        };
+                        regs[ins.dst] = TypedVal.undef();
+                    } else {
+                        regs[ins.dst] = TypedVal.fromU32(rt_mod.R06Runtime.mapSize(m_obj));
+                    }
                     pc += 1;
                 },
                 // --- v3 Managed Set<T> (117-121) ---
@@ -3660,7 +3765,19 @@ pub const VmInstance = struct {
                         self.setTrap("r01-t-invalid-handle", "r01-collections", span);
                         return TypedVal.undef();
                     }
-                    regs[ins.dst] = TypedVal.fromU32(rt_mod.R06Runtime.setSize(s_obj));
+                    if (ins.imm32 == 1) {
+                        self.rt.setClear(s_obj) catch |err| {
+                            if (err == error.OutOfMemory) {
+                                self.setAbort("r05-execution-abort-oom", span);
+                            } else {
+                                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                            }
+                            return TypedVal.undef();
+                        };
+                        regs[ins.dst] = TypedVal.undef();
+                    } else {
+                        regs[ins.dst] = TypedVal.fromU32(rt_mod.R06Runtime.setSize(s_obj));
+                    }
                     pc += 1;
                 },
                 // --- v3 ECS Chunk Column Access (152-153) ---

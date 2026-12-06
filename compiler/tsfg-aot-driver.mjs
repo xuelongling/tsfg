@@ -617,6 +617,8 @@ typedef struct TsfgHostApi {
   int32_t  (*register_hot_native)(void *eng, uint32_t fn_id, TsfgHotNativeFn fn_ptr);
   uint32_t (*register_dynamic_hot_fn)(void *eng, TsfgHotNativeFn fn_ptr);
   int32_t  (*call_hot)(void *eng, uint32_t fn_id, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
+  void     (*map_clear)(void *eng, void *map_obj);
+  void     (*set_clear)(void *eng, void *set_obj);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
@@ -727,12 +729,14 @@ void tsfg_rt_map_set(void *eng, void *map_obj, TsfgVal key, TsfgVal val) { if (g
 int32_t tsfg_rt_map_has(void *eng, void *map_obj, TsfgVal key) { return g_host_api ? g_host_api->map_has(eng, map_obj, key) : 0; }
 int32_t tsfg_rt_map_delete(void *eng, void *map_obj, TsfgVal key) { return g_host_api ? g_host_api->map_delete(eng, map_obj, key) : 0; }
 uint32_t tsfg_rt_map_size(void *map_obj) { return g_host_api ? g_host_api->map_size(map_obj) : 0u; }
+void tsfg_rt_map_clear(void *eng, void *map_obj) { if (g_host_api) g_host_api->map_clear(eng, map_obj); }
 
 void *tsfg_rt_alloc_set(void *eng) { return g_host_api ? g_host_api->alloc_set(eng) : NULL; }
 void tsfg_rt_set_add(void *eng, void *set_obj, TsfgVal val) { if (g_host_api) g_host_api->set_add(eng, set_obj, val); }
 int32_t tsfg_rt_set_has(void *eng, void *set_obj, TsfgVal val) { return g_host_api ? g_host_api->set_has(eng, set_obj, val) : 0; }
 int32_t tsfg_rt_set_delete(void *eng, void *set_obj, TsfgVal val) { return g_host_api ? g_host_api->set_delete(eng, set_obj, val) : 0; }
 uint32_t tsfg_rt_set_size(void *set_obj) { return g_host_api ? g_host_api->set_size(set_obj) : 0u; }
+void tsfg_rt_set_clear(void *eng, void *set_obj) { if (g_host_api) g_host_api->set_clear(eng, set_obj); }
 
 TsfgVal tsfg_rt_global_get(void *eng, uint32_t slot) { TsfgVal u = {0,0,0,0}; return g_host_api ? g_host_api->global_get(eng, slot) : u; }
 void tsfg_rt_global_set(void *eng, uint32_t slot, TsfgVal val) { if (g_host_api) g_host_api->global_set(eng, slot, val); }

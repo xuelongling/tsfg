@@ -3047,41 +3047,90 @@ struct ModuleCompiler {
         return dst;
       }
       if (e->kind == "map_op") {
-        if (mc.isV3) {
-          if (e->op == "new") emit(OP_MAP_NEW, dst, 0, 0, 0, sp);
-          else if (e->op == "size") {
-            emit(OP_MAP_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
-            if (e->type == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
-          } else if (e->op == "get") emit(OP_MAP_GET, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
-          else if (e->op == "set") {
-            uint16_t m = compileExpr(e->receiver.get());
-            uint16_t k = compileExpr(e->args[0].get());
-            uint16_t v = compileExpr(e->args[1].get());
-            emit(OP_MAP_SET, v, m, k, 0, sp);
-            emit(OP_MOV, dst, m, 0, 0, sp);
-          } else if (e->op == "has") emit(OP_MAP_HAS, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
-          else if (e->op == "delete") emit(OP_MAP_DELETE, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
-          else emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        if (!mc.isV3) {
+          error = "r05-bytecode-v2-unsupported: map_op requires bytecode v3";
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        if (e->op == "new") {
+          emit(OP_MAP_NEW, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        if (!e->receiver) {
+          error = "r05-bytecode-invalid-map-op: map_op '" + e->op + "' requires receiver";
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        if (e->op == "size") {
+          emit(OP_MAP_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
+          if (e->type == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
+        } else if (e->op == "clear") {
+          emit(OP_MAP_SIZE, dst, compileExpr(e->receiver.get()), 0, 1, sp);
+        } else if (e->op == "get" || e->op == "has" || e->op == "delete") {
+          if (e->args.size() < 1 || !e->args[0]) {
+            error = "r05-bytecode-invalid-map-op: map_op '" + e->op + "' requires 1 argument";
+            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+            return dst;
+          }
+          uint8_t op = (e->op == "get") ? OP_MAP_GET : (e->op == "has" ? OP_MAP_HAS : OP_MAP_DELETE);
+          emit(op, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
+        } else if (e->op == "set") {
+          if (e->args.size() < 2 || !e->args[0] || !e->args[1]) {
+            error = "r05-bytecode-invalid-map-op: map_op 'set' requires 2 arguments";
+            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+            return dst;
+          }
+          uint16_t m = compileExpr(e->receiver.get());
+          uint16_t k = compileExpr(e->args[0].get());
+          uint16_t v = compileExpr(e->args[1].get());
+          emit(OP_MAP_SET, v, m, k, 0, sp);
+          emit(OP_MOV, dst, m, 0, 0, sp);
         } else {
+          error = "r05-bytecode-invalid-map-op: unsupported map_op '" + e->op + "'";
           emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
         }
         return dst;
       }
       if (e->kind == "set_op") {
-        if (mc.isV3) {
-          if (e->op == "new") emit(OP_SET_NEW, dst, 0, 0, 0, sp);
-          else if (e->op == "size") {
-            emit(OP_SET_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
-            if (e->type == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
-          } else if (e->op == "add") {
-            uint16_t s = compileExpr(e->receiver.get());
-            uint16_t v = compileExpr(e->args[0].get());
-            emit(OP_SET_ADD, 0, s, v, 0, sp);
-            emit(OP_MOV, dst, s, 0, 0, sp);
-          } else if (e->op == "has") emit(OP_SET_HAS, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
-          else if (e->op == "delete") emit(OP_SET_DELETE, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
-          else emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        if (!mc.isV3) {
+          error = "r05-bytecode-v2-unsupported: set_op requires bytecode v3";
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        if (e->op == "new") {
+          emit(OP_SET_NEW, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        if (!e->receiver) {
+          error = "r05-bytecode-invalid-set-op: set_op '" + e->op + "' requires receiver";
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        if (e->op == "size") {
+          emit(OP_SET_SIZE, dst, compileExpr(e->receiver.get()), 0, 0, sp);
+          if (e->type == "i32") emit(OP_CONV_SCALAR, dst, dst, 0, 12, sp);
+        } else if (e->op == "clear") {
+          emit(OP_SET_SIZE, dst, compileExpr(e->receiver.get()), 0, 1, sp);
+        } else if (e->op == "add") {
+          if (e->args.size() < 1 || !e->args[0]) {
+            error = "r05-bytecode-invalid-set-op: set_op 'add' requires 1 argument";
+            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+            return dst;
+          }
+          uint16_t s = compileExpr(e->receiver.get());
+          uint16_t v = compileExpr(e->args[0].get());
+          emit(OP_SET_ADD, 0, s, v, 0, sp);
+          emit(OP_MOV, dst, s, 0, 0, sp);
+        } else if (e->op == "has" || e->op == "delete") {
+          if (e->args.size() < 1 || !e->args[0]) {
+            error = "r05-bytecode-invalid-set-op: set_op '" + e->op + "' requires 1 argument";
+            emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+            return dst;
+          }
+          uint8_t op = (e->op == "has") ? OP_SET_HAS : OP_SET_DELETE;
+          emit(op, dst, compileExpr(e->receiver.get()), compileExpr(e->args[0].get()), 0, sp);
         } else {
+          error = "r05-bytecode-invalid-set-op: unsupported set_op '" + e->op + "'";
           emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
         }
         return dst;

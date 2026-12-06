@@ -864,6 +864,18 @@ pub export fn tsfg_rt_map_size(map_raw: ?*anyopaque) callconv(.c) u32 {
     return core_rt.R06Runtime.mapSize(m);
 }
 
+pub export fn tsfg_rt_map_clear(handle: ?*anyopaque, map_raw: ?*anyopaque) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code != TRAP_NONE) return;
+    const m = unwrapObj(map_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return;
+    };
+    eng.rt.mapClear(m) catch |err| {
+        eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
+    };
+}
+
 pub export fn tsfg_rt_alloc_set(handle: ?*anyopaque) callconv(.c) ?*anyopaque {
     const eng = unwrapEngine(handle) orelse return null;
     if (eng.aot.trap_code != TRAP_NONE) return null;
@@ -917,6 +929,18 @@ pub export fn tsfg_rt_set_size(set_raw: ?*anyopaque) callconv(.c) u32 {
     const s = unwrapObj(set_raw) orelse return 0;
     if (s.kind != .set_obj) return 0;
     return core_rt.R06Runtime.setSize(s);
+}
+
+pub export fn tsfg_rt_set_clear(handle: ?*anyopaque, set_raw: ?*anyopaque) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code != TRAP_NONE) return;
+    const s = unwrapObj(set_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return;
+    };
+    eng.rt.setClear(s) catch |err| {
+        eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
+    };
 }
 
 pub export fn tsfg_rt_global_get(handle: ?*anyopaque, slot: u32) callconv(.c) TsfgVal {
@@ -1224,6 +1248,8 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .register_hot_native = &tsfg_rt_register_hot_native,
     .register_dynamic_hot_fn = &tsfg_rt_register_dynamic_hot_fn,
     .call_hot = &tsfg_rt_call_hot,
+    .map_clear = &tsfg_rt_map_clear,
+    .set_clear = &tsfg_rt_set_clear,
 };
 
 // ============================================================================

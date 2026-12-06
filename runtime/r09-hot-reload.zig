@@ -1006,6 +1006,93 @@ pub const HotReloadRuntime = struct {
         _ = try self.registerOrReuseDynamicHotNative(entry);
     }
 
+    fn findOwnedBcModuleLocked(self: *const HotReloadRuntime, mod_ptr: *const bc.VerifiedModule) ?*OwnedBcModule {
+        var it = self.cells.iterator();
+        while (it.next()) |kv| {
+            const cell = kv.value_ptr.*;
+            if (cell.current.load(.acquire).bc_module_owned) |bm| {
+                if (&bm.mod == mod_ptr) return bm;
+            }
+            for (cell.history.items) |hd| {
+                if (hd.bc_module_owned) |bm| {
+                    if (&bm.mod == mod_ptr) return bm;
+                }
+            }
+        }
+        for (self.retired.items) |rd| {
+            if (rd.bc_module_owned) |bm| {
+                if (&bm.mod == mod_ptr) return bm;
+            }
+        }
+        return null;
+    }
+
+    /// Register (or deduplicate by `(mod_ptr, local_fn_idx)`) a dynamically allocated
+    /// `patch_bytecode` closure helper in the non-colliding `>= 0x1000_0000` cell namespace,
+    /// retaining its owning `*OwnedBcModule` so cross-tier `patch_native -> patch_bytecode`
+    /// closure calls NEVER collide with base cell IDs `0..N-1` or trigger UAF.
+    pub fn registerOrReuseDynamicHotBytecode(
+        self: *HotReloadRuntime,
+        mod_ptr: *const bc.VerifiedModule,
+        local_fn_idx: u32,
+    ) HotReloadError!u32 {
+        self.publish_lock.lock();
+        defer self.publish_lock.unlock();
+        if (self.stopped) return error.RuntimeStopped;
+        if (local_fn_idx >= mod_ptr.functions.len) return error.FunctionNotFound;
+
+        var it = self.cells.iterator();
+        while (it.next()) |kv| {
+            if (kv.key_ptr.* >= 0x1000_0000) {
+                const cur = kv.value_ptr.*.current.load(.acquire);
+                if (cur.tier == .bytecode and cur.bc_module == mod_ptr and cur.bc_fn_idx == local_fn_idx) {
+                    return kv.key_ptr.*;
+                }
+            }
+        }
+
+        const id = self.next_dynamic_cell_id;
+        self.next_dynamic_cell_id +%= 1;
+        if (self.next_dynamic_cell_id < 0x1000_0000 or self.next_dynamic_cell_id >= 0x7FFF_0000) {
+            self.next_dynamic_cell_id = 0x1000_0000;
+        }
+
+        const owned_bm = self.findOwnedBcModuleLocked(mod_ptr);
+        if (owned_bm) |bm| bm.retain();
+        errdefer if (owned_bm) |bm| bm.release(self.allocator);
+
+        const desc = self.allocator.create(SlotDescriptor) catch return error.OutOfMemory;
+        errdefer self.allocator.destroy(desc);
+        desc.* = .{
+            .function_id = id,
+            .code_version = mod_ptr.code_version,
+            .tier = .bytecode,
+            .is_base = false,
+            .kind = .closure,
+            .is_exported = false,
+            .native_abi = .none,
+            .signature_hash = ZERO_DIGEST,
+            .effect_hash = ZERO_DIGEST,
+            .capture_layout_hash = ZERO_DIGEST,
+            .static_schema_hash = self.static_state.schema_hash,
+            .bc_module = mod_ptr,
+            .bc_module_owned = owned_bm,
+            .bc_fn_id = mod_ptr.functions[local_fn_idx].function_id,
+            .bc_fn_idx = local_fn_idx,
+        };
+        try self.insertNewCellLocked(id, .closure, false, "", desc);
+        return id;
+    }
+
+    fn vmRegisterDynamicBcClosure(
+        ctx: *anyopaque,
+        mod_ptr: *const bc.VerifiedModule,
+        local_fn_idx: u32,
+    ) ?u32 {
+        const self: *HotReloadRuntime = @ptrCast(@alignCast(ctx));
+        return self.registerOrReuseDynamicHotBytecode(mod_ptr, local_fn_idx) catch null;
+    }
+
     /// Zero-circular-import `VmInstance.HotDispatchHook` callback routing ALL `.unified_val`
     /// native hot cells (exported functions, internal helpers, class methods/getters/setters/statics,
     /// AND closures with `env_obj`!) plus out-of-range cells cleanly on ONE shared `GenGc` heap.
@@ -1075,6 +1162,7 @@ pub const HotReloadRuntime = struct {
         vm_inst.hot_dispatch_hook = .{
             .ctx = self,
             .dispatch_fn = &vmHotDispatchHook,
+            .register_bc_closure_fn = &vmRegisterDynamicBcClosure,
         };
         if (abi_hash_opt) |ah| {
             if (ah.len == 71) {
@@ -1788,10 +1876,24 @@ pub const HotReloadRuntime = struct {
         // `bc_module` + `bc_fn_idx` (temporarily pinning `hot_slots[fn_id]` when executing a
         // delayed lease so it NEVER executes a newer version published after `acquireLease`!).
         if (self.attached_vm) |vm_inst| {
-            if (desc.function_id < vm_inst.mod.functions.len and
+            var bridge_ctx = VmHotBridgeCtx{ .hr = self, .vm_inst = vm_inst };
+            var local_caps = rt_mod.CapabilityTable.init(self.allocator);
+            defer local_caps.deinit();
+            for (vm_inst.caps.grants.items) |g| {
+                local_caps.grant(g.id, g.name, g.ctx, g.callback) catch {};
+            }
+            for (self.caps.grants.items) |g| {
+                local_caps.grant(g.id, g.name, g.ctx, g.callback) catch {};
+            }
+            local_caps.grant(HOT_CALL_CAP_ID, "tsfg.call_hot", &bridge_ctx, &vmHostCallHotCallback) catch {};
+            const saved_caps = vm_inst.caps;
+            vm_inst.caps = &local_caps;
+            defer vm_inst.caps = saved_caps;
+
+            const was_reentrant = vm_inst.depth > 0;
+            const res = if (desc.function_id < vm_inst.mod.functions.len and
                 vm_inst.mod.functions[desc.function_id].param_count == expected_params and
-                desc.function_id < vm_inst.hot_slots.len)
-            {
+                desc.function_id < vm_inst.hot_slots.len) blk: {
                 const slot = &vm_inst.hot_slots[desc.function_id];
                 const saved_entry = slot.current;
                 const needs_pin = (saved_entry.tier == .patch_native) or
@@ -1809,43 +1911,33 @@ pub const HotReloadRuntime = struct {
                 defer if (needs_pin) {
                     slot.current = saved_entry;
                 };
-
-                var bridge_ctx = VmHotBridgeCtx{ .hr = self, .vm_inst = vm_inst };
-                var local_caps = rt_mod.CapabilityTable.init(self.allocator);
-                defer local_caps.deinit();
-                for (vm_inst.caps.grants.items) |g| {
-                    local_caps.grant(g.id, g.name, g.ctx, g.callback) catch {};
-                }
-                for (self.caps.grants.items) |g| {
-                    local_caps.grant(g.id, g.name, g.ctx, g.callback) catch {};
-                }
-                local_caps.grant(HOT_CALL_CAP_ID, "tsfg.call_hot", &bridge_ctx, &vmHostCallHotCallback) catch {};
-                const saved_caps = vm_inst.caps;
-                vm_inst.caps = &local_caps;
-                defer vm_inst.caps = saved_caps;
-
-                const was_reentrant = vm_inst.depth > 0;
-                const res = vm_inst.callFunctionReentrant(
+                break :blk vm_inst.callFunctionReentrant(
                     vm_inst.mod.functions[desc.function_id].function_id,
                     typed_args[0..pass_n],
                     limits,
                     out_str_utf8,
                 );
-                if (bridge_ctx.pending_status != .ok) {
-                    if (!was_reentrant) vm_inst.failed = false;
-                    return .{
-                        .status = bridge_ctx.pending_status,
-                        .value = bridge_ctx.pending_value,
-                        .code = bridge_ctx.pending_code,
-                        .code_version = desc.code_version,
-                        .tier = .bytecode,
-                        .serve_tier = desc.serveTierName(),
-                        .trap_code = bridge_ctx.pending_trap_code,
-                        .fuel_remaining = vm_inst.fuel,
-                    };
-                }
-                return mapVmOutcome(res, desc);
+            } else vm_inst.callFunctionInModuleReentrant(
+                mod,
+                fn_idx,
+                typed_args[0..pass_n],
+                limits,
+                out_str_utf8,
+            );
+            if (bridge_ctx.pending_status != .ok) {
+                if (!was_reentrant) vm_inst.failed = false;
+                return .{
+                    .status = bridge_ctx.pending_status,
+                    .value = bridge_ctx.pending_value,
+                    .code = bridge_ctx.pending_code,
+                    .code_version = desc.code_version,
+                    .tier = .bytecode,
+                    .serve_tier = desc.serveTierName(),
+                    .trap_code = bridge_ctx.pending_trap_code,
+                    .fuel_remaining = vm_inst.fuel,
+                };
             }
+            return mapVmOutcome(res, desc);
         }
 
         // Standalone bytecode execution with stack-managed `VmInstance` + `VmHotBridgeCtx` so
@@ -3235,12 +3327,21 @@ pub const HotReloadRuntime = struct {
         return false;
     }
 
+    fn isClosureReferencingDynCell(o: *const gc_mod.GcObject, fn_id: u32) bool {
+        if (o.kind != .closure_obj) return false;
+        if (o.aux_u32 == fn_id) return true;
+        if (o.scalars.len > 0 and (o.scalars[0] & 0x8000_0000) != 0 and (o.scalars[0] & 0x7FFF_FFFF) == fn_id) {
+            return true;
+        }
+        return false;
+    }
+
     fn isDynamicCellHeldByGcClosuresLocked(self: *const HotReloadRuntime, fn_id: u32) bool {
         for (self.rt.gc.young.items) |o| {
-            if (o.kind == .closure_obj and o.aux_u32 == fn_id) return true;
+            if (isClosureReferencingDynCell(o, fn_id)) return true;
         }
         for (self.rt.gc.old.items) |o| {
-            if (o.kind == .closure_obj and o.aux_u32 == fn_id) return true;
+            if (isClosureReferencingDynCell(o, fn_id)) return true;
         }
         for (self.roots.closures.items) |cl| {
             if (cl.function_id == fn_id) return true;
@@ -3264,8 +3365,24 @@ pub const HotReloadRuntime = struct {
         return false;
     }
 
+    fn isBcModHeldByRegularOrRetiredLocked(self: *const HotReloadRuntime, target_bm: *const OwnedBcModule) bool {
+        var it = self.cells.iterator();
+        while (it.next()) |kv| {
+            if (kv.key_ptr.* >= 0x1000_0000) continue;
+            const cell = kv.value_ptr.*;
+            if (cell.current.load(.acquire).bc_module_owned == target_bm) return true;
+            for (cell.history.items) |hd| {
+                if (hd.bc_module_owned == target_bm) return true;
+            }
+        }
+        for (self.retired.items) |rd| {
+            if (rd.bc_module_owned == target_bm) return true;
+        }
+        return false;
+    }
+
     fn hasQuiescentOldClosureCandidateLocked(self: *const HotReloadRuntime) bool {
-        if (self.rt.gc.old.items.len == 0) return false;
+        if (self.rt.gc.old.items.len == 0 and self.rt.gc.young.items.len == 0) return false;
         if (self.rt.gc.root_frame_top != null or self.rt.gc.aot_shadow_top != null or self.rt.gc.c_aot_shadow_top != null) return false;
         if (self.attached_vm) |vm_inst| {
             if (vm_inst.depth > 0) return false;
@@ -3276,10 +3393,18 @@ pub const HotReloadRuntime = struct {
             if (fid < 0x1000_0000) continue;
             const desc = kv.value_ptr.*.current.load(.acquire);
             if (desc.active_frames.load(.acquire) > 0) continue;
-            const np = desc.native_patch orelse continue;
-            if (self.isNativePatchHeldByRegularOrRetiredLocked(np)) continue;
+            if (desc.native_patch) |np| {
+                if (self.isNativePatchHeldByRegularOrRetiredLocked(np)) continue;
+            } else if (desc.bc_module_owned) |bm| {
+                if (self.isBcModHeldByRegularOrRetiredLocked(bm)) continue;
+            } else if (desc.tier != .bytecode) {
+                continue;
+            }
             for (self.rt.gc.old.items) |o| {
-                if (o.kind == .closure_obj and o.aux_u32 == fid) return true;
+                if (isClosureReferencingDynCell(o, fid)) return true;
+            }
+            for (self.rt.gc.young.items) |o| {
+                if (isClosureReferencingDynCell(o, fid)) return true;
             }
         }
         return false;
@@ -3343,8 +3468,13 @@ pub const HotReloadRuntime = struct {
             const cell = kv.value_ptr.*;
             const desc = cell.current.load(.acquire);
             if (desc.active_frames.load(.acquire) > 0) continue;
-            const np = desc.native_patch orelse continue;
-            if (self.isNativePatchHeldByRegularOrRetiredLocked(np)) continue;
+            if (desc.native_patch) |np| {
+                if (self.isNativePatchHeldByRegularOrRetiredLocked(np)) continue;
+            } else if (desc.bc_module_owned) |bm| {
+                if (self.isBcModHeldByRegularOrRetiredLocked(bm)) continue;
+            } else if (desc.tier != .bytecode) {
+                continue;
+            }
             if (self.isDynamicCellHeldByGcClosuresLocked(fid)) continue;
             dead_dyn.append(self.allocator, fid) catch continue;
         }
