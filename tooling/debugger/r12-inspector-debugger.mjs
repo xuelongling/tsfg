@@ -292,6 +292,12 @@ export function inspectTbcBytecode(bytes) {
   for (let f = 0; f < fnCount; f++) {
     const fnIdHex = payload.subarray(off, off + 32).toString('hex');
     off += 32;
+    const paramCount = payload.readUInt16LE(off);
+    off += 2;
+    const regCount = payload.readUInt16LE(off);
+    off += 2;
+    const refRegMask = `0x${payload.readBigUInt64LE(off).toString(16)}`;
+    off += 8;
     let isExported = false;
     let name = null;
     let sigHashHex = null;
@@ -311,12 +317,6 @@ export function inspectTbcBytecode(bytes) {
       captureLayoutHashHex = payload.subarray(off, off + 32).toString('hex');
       off += 32;
     }
-    const paramCount = payload.readUInt16LE(off);
-    off += 2;
-    const regCount = payload.readUInt16LE(off);
-    off += 2;
-    const refRegMask = `0x${payload.readBigUInt64LE(off).toString(16)}`;
-    off += 8;
     const handlerCount = payload.readUInt16LE(off);
     off += 2;
     const handlers = [];
@@ -2611,12 +2611,15 @@ export class InteractiveVmSession {
       return parsePrimary();
     };
 
+    const isFloatTag = (t) => t === 'f32' || t === 'f64';
+
     const parseMul = () => {
       let left = parseUnary();
       while (peek()?.k === '*' || peek()?.k === '/' || peek()?.k === '%') {
         const op = tokens[pos++].k;
         const right = parseUnary();
-        if (left.tag === 'u64' || right.tag === 'u64') {
+        const hasFloat = isFloatTag(left.tag) || isFloatTag(right.tag);
+        if (!hasFloat && (left.tag === 'u64' || right.tag === 'u64')) {
           const la = asU64(left);
           const rb = asU64(right);
           if (op === '*') left = tvU64(la * rb);
@@ -2624,7 +2627,7 @@ export class InteractiveVmSession {
             if (rb === 0n) throw new TypeError('tsfg-dap-eval: Division by zero');
             left = op === '/' ? tvU64(la / rb) : tvU64(la % rb);
           }
-        } else if (left.tag === 'i64' || right.tag === 'i64') {
+        } else if (!hasFloat && (left.tag === 'i64' || right.tag === 'i64')) {
           const la = asI64(left);
           const rb = asI64(right);
           if (op === '*') left = tvI64(la * rb);
@@ -2635,9 +2638,9 @@ export class InteractiveVmSession {
             if (rb === 0n) throw new TypeError('tsfg-dap-eval: Division by zero');
             left = tvI64(la === I64_MIN && rb === -1n ? 0n : la % rb);
           }
-        } else if (left.tag === 'u32' && right.tag === 'u32') {
-          const lu = left.val >>> 0;
-          const ru = right.val >>> 0;
+        } else if (!hasFloat && (left.tag === 'u32' || right.tag === 'u32')) {
+          const lu = asU32(left);
+          const ru = asU32(right);
           if (op === '*') left = tvU32(Math.imul(lu, ru) >>> 0);
           else {
             if (ru === 0) throw new TypeError('tsfg-dap-eval: Division by zero');
@@ -2676,10 +2679,17 @@ export class InteractiveVmSession {
       while (peek()?.k === '+' || peek()?.k === '-') {
         const op = tokens[pos++].k;
         const right = parseMul();
+        const hasFloat = isFloatTag(left.tag) || isFloatTag(right.tag);
         if (op === '+' && (left.tag === 'string' || right.tag === 'string')) {
           left = tvStr(String(left.val ?? '') + String(right.val ?? ''));
-        } else if (left.tag === 'i64' || right.tag === 'i64') {
+        } else if (!hasFloat && (left.tag === 'u64' || right.tag === 'u64')) {
+          left = op === '+' ? tvU64(asU64(left) + asU64(right)) : tvU64(asU64(left) - asU64(right));
+        } else if (!hasFloat && (left.tag === 'i64' || right.tag === 'i64')) {
           left = op === '+' ? tvI64(asI64(left) + asI64(right)) : tvI64(asI64(left) - asI64(right));
+        } else if (!hasFloat && (left.tag === 'u32' || right.tag === 'u32')) {
+          left = op === '+'
+            ? tvU32((asU32(left) + asU32(right)) >>> 0)
+            : tvU32((asU32(left) - asU32(right)) >>> 0);
         } else {
           const isInt = left.tag === 'i32' && right.tag === 'i32';
           left = op === '+'
@@ -2695,7 +2705,15 @@ export class InteractiveVmSession {
       while (peek() && (['<', '>'].includes(peek().k) || ['<=', '>='].includes(peek().v))) {
         const op = tokens[pos++].v;
         const right = parseAdd();
-        if (left.tag === 'i64' || right.tag === 'i64') {
+        const hasFloat = isFloatTag(left.tag) || isFloatTag(right.tag);
+        if (!hasFloat && (left.tag === 'u64' || right.tag === 'u64')) {
+          const la = asU64(left);
+          const rb = asU64(right);
+          if (op === '<') left = tvBool(la < rb);
+          else if (op === '<=') left = tvBool(la <= rb);
+          else if (op === '>') left = tvBool(la > rb);
+          else left = tvBool(la >= rb);
+        } else if (!hasFloat && (left.tag === 'i64' || right.tag === 'i64')) {
           const la = asI64(left);
           const rb = asI64(right);
           if (op === '<') left = tvBool(la < rb);

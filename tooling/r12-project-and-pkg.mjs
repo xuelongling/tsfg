@@ -1437,124 +1437,372 @@ const REINTERPRET_CONV_FN = Object.freeze({
 });
 
 const SCALAR_INLINE_SPEC = Object.freeze({
-  i8:  { signed: true,  isFloat: false, min: -128, max: 127, topBit: 64, mod: 256, halfMod: 128 },
-  i16: { signed: true,  isFloat: false, min: -32768, max: 32767, topBit: 16384, mod: 65536, halfMod: 32768 },
-  i32: { signed: true,  isFloat: false, min: -2147483648, max: 2147483647, topBit: 1073741824, mod: 4294967296, halfMod: 2147483648 },
-  u8:  { signed: false, isFloat: false, min: 0, max: 255, topBit: 128, mod: 256, halfMod: 128 },
-  u16: { signed: false, isFloat: false, min: 0, max: 65535, topBit: 32768, mod: 65536, halfMod: 32768 },
-  u32: { signed: false, isFloat: false, min: 0, max: 4294967295, topBit: 2147483648, mod: 4294967296, halfMod: 2147483648 },
-  f32: { signed: true,  isFloat: true,  min: null, max: null, topBit: 2147483648, mod: null, halfMod: null },
-  f64: { signed: true,  isFloat: true,  min: null, max: null, topBit: 2147483648, mod: null, halfMod: null },
+  i8:    { signed: true,  isFloat: false, bits: 8,  min: -128,        max: 127,        minStr: '-128',                 maxStr: '127',                  topBitStr: '64',                  modStr: '256',                  halfModStr: '128' },
+  i16:   { signed: true,  isFloat: false, bits: 16, min: -32768,      max: 32767,      minStr: '-32768',               maxStr: '32767',                topBitStr: '16384',               modStr: '65536',                halfModStr: '32768' },
+  i32:   { signed: true,  isFloat: false, bits: 32, min: -2147483648, max: 2147483647, minStr: '-2147483648',          maxStr: '2147483647',           topBitStr: '1073741824',          modStr: '4294967296',           halfModStr: '2147483648' },
+  i64:   { signed: true,  isFloat: false, bits: 64, min: -9223372036854775808, max: 9223372036854775807, minStr: '-9223372036854775808', maxStr: '9223372036854775807', topBitStr: '4611686018427387904', modStr: '18446744073709551616', halfModStr: '9223372036854775808' },
+  u8:    { signed: false, isFloat: false, bits: 8,  min: 0,           max: 255,        minStr: '0',                    maxStr: '255',                  topBitStr: '128',                 modStr: '256',                  halfModStr: '128' },
+  u16:   { signed: false, isFloat: false, bits: 16, min: 0,           max: 65535,      minStr: '0',                    maxStr: '65535',                topBitStr: '32768',               modStr: '65536',                halfModStr: '32768' },
+  u32:   { signed: false, isFloat: false, bits: 32, min: 0,           max: 4294967295, minStr: '0',                    maxStr: '4294967295',           topBitStr: '2147483648',          modStr: '4294967296',           halfModStr: '2147483648' },
+  u64:   { signed: false, isFloat: false, bits: 64, min: 0,           max: 18446744073709551615, minStr: '0',          maxStr: '18446744073709551615', topBitStr: '9223372036854775808', modStr: '18446744073709551616', halfModStr: '9223372036854775808' },
+  f32:   { signed: true,  isFloat: true,  bits: 32, min: null,        max: null,       minStr: null,                   maxStr: null,                   topBitStr: '2147483648',          modStr: null,                   halfModStr: null },
+  f64:   { signed: true,  isFloat: true,  bits: 64, min: null,        max: null,       minStr: null,                   maxStr: null,                   topBitStr: '9223372036854775808', modStr: null,                   halfModStr: null },
 });
 
+const REINTERPRET_INLINE_PAIRS = new Set([
+  'f32|u32', 'u32|f32', 'f32|i32', 'i32|f32',
+  'f64|u64', 'u64|f64', 'f64|i64', 'i64|f64',
+]);
+
+function normalizeInlineScalarTy(ty) {
+  if (ty === 'isize') return 'i64';
+  if (ty === 'usize') return 'u64';
+  return ty;
+}
+
 function canEmitInlineConvHelper(convKind, srcTy, dstTy) {
-  if (convKind === 'reinterpret') return false;
-  return Boolean(SCALAR_INLINE_SPEC[srcTy] && SCALAR_INLINE_SPEC[dstTy] && srcTy !== dstTy);
+  const s = normalizeInlineScalarTy(srcTy);
+  const d = normalizeInlineScalarTy(dstTy);
+  if (convKind === 'reinterpret') return REINTERPRET_INLINE_PAIRS.has(`${s}|${d}`);
+  return Boolean(SCALAR_INLINE_SPEC[s] && SCALAR_INLINE_SPEC[d] && s !== d);
 }
 
 function inlineConvHelperName(convKind, srcTy, dstTy) {
-  const mode = convKind === 'wrap' ? 'wrap' : 'checked';
-  return `__tsfg_conv_${mode}_${srcTy}_to_${dstTy}`;
+  const s = normalizeInlineScalarTy(srcTy);
+  const d = normalizeInlineScalarTy(dstTy);
+  const mode = convKind === 'wrap' ? 'wrap' : convKind === 'reinterpret' ? 'reinterpret' : 'checked';
+  return `__tsfg_conv_${mode}_${s}_to_${d}`;
+}
+
+function pickMinTopBitStr(src, dst) {
+  const s = BigInt(src.topBitStr);
+  const d = BigInt(dst.topBitStr);
+  return (s < d ? s : d).toString();
 }
 
 /**
  * Emit a pure, self-contained tsfg numeric conversion helper that compiles cleanly under BOTH
  * `--tsfg-hir-v1` AND `compileTsFilesToCoreAndR05` (`--program-facts-io-v3`) with zero external
- * prelude dependency and exact checked/wrap semantics.
+ * prelude dependency and exact checked/wrap/reinterpret semantics matching `r05-vm.zig`.
  */
-function buildInlineConvHelperCode(convKind, srcTy, dstTy) {
+function buildInlineConvHelperCode(convKind, rawSrcTy, rawDstTy) {
+  const srcTy = normalizeInlineScalarTy(rawSrcTy);
+  const dstTy = normalizeInlineScalarTy(rawDstTy);
   const fnName = inlineConvHelperName(convKind, srcTy, dstTy);
   const src = SCALAR_INLINE_SPEC[srcTy];
   const dst = SCALAR_INLINE_SPEC[dstTy];
-  const mode = convKind === 'wrap' ? 'wrap' : 'checked';
+  const mode = convKind === 'wrap' ? 'wrap' : convKind === 'reinterpret' ? 'reinterpret' : 'checked';
 
-  // Float <-> Float (exact integer + 24-bit fractional binary transfer)
+  // IEEE-754 bit reinterpretation helpers (split into small helpers to stay within Core IR CFG budget!)
+  if (mode === 'reinterpret') {
+    if (srcTy === 'f32' && dstTy === 'u32') {
+      return [
+        `function ${fnName}_mant(m0: f32): u32 {`,
+        '  const two: f32 = 2;',
+        '  let m: f32 = m0;',
+        '  let mant: u32 = 0;',
+        '  let bitF: f32 = 4194304;',
+        '  let bitU: u32 = 4194304;',
+        '  while (bitU >= 1) {',
+        '    if (m >= bitF) { m = m - bitF; mant = mant + bitU; }',
+        '    bitF = bitF / two;',
+        '    bitU = bitU / 2;',
+        '  }',
+        '  return mant;',
+        '}',
+        `function ${fnName}(x: f32): u32 {`,
+        '  const z: f32 = 0; const one: f32 = 1; const two: f32 = 2; const scale: f32 = 8388608; const inf: f32 = one / z;',
+        '  if (x !== x) { return 2143289344; }',
+        '  let sign: u32 = 0; let a: f32 = x;',
+        '  if (a < z) { sign = 2147483648; a = -a; }',
+        '  if (a === z) { if (one / x < z) { return 2147483648; } return 0; }',
+        '  if (a === inf) { return sign + 2139095040; }',
+        '  let exp: u32 = 127; let m: f32 = a;',
+        '  while (m >= two) { m = m / two; exp = exp + 1; }',
+        '  while (m < one && exp > 1) { m = m * two; exp = exp - 1; }',
+        `  if (m < one) { return sign + ${fnName}_mant(m * scale); }`,
+        `  return sign + exp * 8388608 + ${fnName}_mant((m - one) * scale);`,
+        '}',
+      ].join('\n');
+    }
+    if (srcTy === 'u32' && dstTy === 'f32') {
+      return [
+        `function ${fnName}_mant(rem0: u32): f32 {`,
+        '  const two: f32 = 2;',
+        '  let rem: u32 = rem0;',
+        '  let mant: f32 = 0;',
+        '  let mBitU: u32 = 4194304;',
+        '  let mBitF: f32 = 4194304;',
+        '  while (mBitU >= 1) {',
+        '    if (rem >= mBitU) { rem = rem - mBitU; mant = mant + mBitF; }',
+        '    mBitU = mBitU / 2;',
+        '    mBitF = mBitF / two;',
+        '  }',
+        '  return mant;',
+        '}',
+        `function ${fnName}(bits: u32): f32 {`,
+        '  const z: f32 = 0; const one: f32 = 1; const two: f32 = 2; const scale: f32 = 8388608; const inf: f32 = one / z;',
+        '  let rem: u32 = bits; let neg: bool = false;',
+        '  if (rem >= 2147483648) { neg = true; rem = rem - 2147483648; }',
+        '  const exp: u32 = rem / 8388608;',
+        `  const mant: f32 = ${fnName}_mant(rem % 8388608);`,
+        '  if (exp === 255) { if (mant !== z) { return z / z; } if (neg) { return -inf; } return inf; }',
+        '  let res: f32 = one + mant / scale; let e: u32 = exp;',
+        '  if (exp === 0) { res = mant / scale; e = 1; }',
+        '  while (e > 127) { res = res * two; e = e - 1; }',
+        '  while (e < 127) { res = res / two; e = e + 1; }',
+        '  if (neg) { return -res; }',
+        '  return res;',
+        '}',
+      ].join('\n');
+    }
+    if (srcTy === 'f32' && dstTy === 'i32') {
+      const f2u = buildInlineConvHelperCode('reinterpret', 'f32', 'u32').replaceAll('__tsfg_conv_reinterpret_f32_to_u32', `${fnName}_u`);
+      const u2i = buildInlineConvHelperCode('wrap', 'u32', 'i32').replaceAll('__tsfg_conv_wrap_u32_to_i32', `${fnName}_i`);
+      return `${f2u}\n${u2i}\nfunction ${fnName}(x: f32): i32 { return ${fnName}_i(${fnName}_u(x)); }`;
+    }
+    if (srcTy === 'i32' && dstTy === 'f32') {
+      const i2u = buildInlineConvHelperCode('wrap', 'i32', 'u32').replaceAll('__tsfg_conv_wrap_i32_to_u32', `${fnName}_u`);
+      const u2f = buildInlineConvHelperCode('reinterpret', 'u32', 'f32').replaceAll('__tsfg_conv_reinterpret_u32_to_f32', `${fnName}_f`);
+      return `${i2u}\n${u2f}\nfunction ${fnName}(x: i32): f32 { return ${fnName}_f(${fnName}_u(x)); }`;
+    }
+    if (srcTy === 'f64' && dstTy === 'u64') {
+      return [
+        `function ${fnName}_mant(m0: f64): u64 {`,
+        '  const two: f64 = 2;',
+        '  let m: f64 = m0;',
+        '  let mant: u64 = 0;',
+        '  let bitF: f64 = 2251799813685248;',
+        '  let bitU: u64 = 2251799813685248;',
+        '  while (bitU >= 1) {',
+        '    if (m >= bitF) { m = m - bitF; mant = mant + bitU; }',
+        '    bitF = bitF / two;',
+        '    bitU = bitU / 2;',
+        '  }',
+        '  return mant;',
+        '}',
+        `function ${fnName}(x: f64): u64 {`,
+        '  const z: f64 = 0; const one: f64 = 1; const two: f64 = 2; const scale: f64 = 4503599627370496; const inf: f64 = one / z;',
+        '  if (x !== x) { return 9221120237041090560; }',
+        '  let sign: u64 = 0; let a: f64 = x;',
+        '  if (a < z) { sign = 9223372036854775808; a = -a; }',
+        '  if (a === z) { if (one / x < z) { return 9223372036854775808; } return 0; }',
+        '  if (a === inf) { return sign + 9218868437227405312; }',
+        '  let exp: u64 = 1023; let m: f64 = a;',
+        '  while (m >= two) { m = m / two; exp = exp + 1; }',
+        '  while (m < one && exp > 1) { m = m * two; exp = exp - 1; }',
+        `  if (m < one) { return sign + ${fnName}_mant(m * scale); }`,
+        `  return sign + exp * 4503599627370496 + ${fnName}_mant((m - one) * scale);`,
+        '}',
+      ].join('\n');
+    }
+    if (srcTy === 'u64' && dstTy === 'f64') {
+      return [
+        `function ${fnName}_mant(rem0: u64): f64 {`,
+        '  const two: f64 = 2;',
+        '  let rem: u64 = rem0;',
+        '  let mant: f64 = 0;',
+        '  let mBitU: u64 = 2251799813685248;',
+        '  let mBitF: f64 = 2251799813685248;',
+        '  while (mBitU >= 1) {',
+        '    if (rem >= mBitU) { rem = rem - mBitU; mant = mant + mBitF; }',
+        '    mBitU = mBitU / 2;',
+        '    mBitF = mBitF / two;',
+        '  }',
+        '  return mant;',
+        '}',
+        `function ${fnName}(bits: u64): f64 {`,
+        '  const z: f64 = 0; const one: f64 = 1; const two: f64 = 2; const scale: f64 = 4503599627370496; const inf: f64 = one / z;',
+        '  let rem: u64 = bits; let neg: bool = false;',
+        '  if (rem >= 9223372036854775808) { neg = true; rem = rem - 9223372036854775808; }',
+        '  const exp: u64 = rem / 4503599627370496;',
+        `  const mant: f64 = ${fnName}_mant(rem % 4503599627370496);`,
+        '  if (exp === 2047) { if (mant !== z) { return z / z; } if (neg) { return -inf; } return inf; }',
+        '  let res: f64 = one + mant / scale; let e: u64 = exp;',
+        '  if (exp === 0) { res = mant / scale; e = 1; }',
+        '  while (e > 1023) { res = res * two; e = e - 1; }',
+        '  while (e < 1023) { res = res / two; e = e + 1; }',
+        '  if (neg) { return -res; }',
+        '  return res;',
+        '}',
+      ].join('\n');
+    }
+    if (srcTy === 'f64' && dstTy === 'i64') {
+      const f2u = buildInlineConvHelperCode('reinterpret', 'f64', 'u64').replaceAll('__tsfg_conv_reinterpret_f64_to_u64', `${fnName}_u`);
+      const u2i = buildInlineConvHelperCode('wrap', 'u64', 'i64').replaceAll('__tsfg_conv_wrap_u64_to_i64', `${fnName}_i`);
+      return `${f2u}\n${u2i}\nfunction ${fnName}(x: f64): i64 { return ${fnName}_i(${fnName}_u(x)); }`;
+    }
+    if (srcTy === 'i64' && dstTy === 'f64') {
+      const i2u = buildInlineConvHelperCode('wrap', 'i64', 'u64').replaceAll('__tsfg_conv_wrap_i64_to_u64', `${fnName}_u`);
+      const u2f = buildInlineConvHelperCode('reinterpret', 'u64', 'f64').replaceAll('__tsfg_conv_reinterpret_u64_to_f64', `${fnName}_f`);
+      return `${i2u}\n${u2f}\nfunction ${fnName}(x: i64): f64 { return ${fnName}_f(${fnName}_u(x)); }`;
+    }
+  }
+
+  // Float <-> Float (preserves NaN, +/-Infinity, checked f32 overflow trap, dynamic magnitude scaling above 2^30!)
   if (src.isFloat && dst.isFloat) {
+    const mantSteps = dstTy === 'f32' ? 25 : 54;
+    const overflowCheck = mode === 'checked' && srcTy === 'f64' && dstTy === 'f32'
+      ? '  if (x > 3.4028234663852886e+38 || x < -3.4028234663852886e+38) { throw 1; }'
+      : '';
     return [
-      `function ${fnName}(x: ${srcTy}): ${dstTy} {`,
-      '  let neg: bool = false;',
-      `  let rem: ${srcTy} = x;`,
-      '  if (rem < 0) { neg = true; rem = -rem; }',
-      `  let res: ${dstTy} = 0;`,
-      `  let bitS: ${srcTy} = 1073741824;`,
-      `  let bitD: ${dstTy} = 1073741824;`,
-      '  while (bitS >= 1) {',
-      '    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }',
-      '    bitS = bitS / 2;',
-      '    bitD = bitD / 2;',
-      '  }',
-      `  let fracS: ${srcTy} = 0.5;`,
-      `  let fracD: ${dstTy} = 0.5;`,
+      `function ${fnName}_mag(rem0: ${srcTy}): ${dstTy} {`,
+      `  const oneS: ${srcTy} = 1; const twoS: ${srcTy} = 2;`,
+      `  const zD: ${dstTy} = 0; const oneD: ${dstTy} = 1; const twoD: ${dstTy} = 2;`,
+      `  let rem: ${srcTy} = rem0;`,
+      `  let bitS: ${srcTy} = oneS;`,
+      `  let bitD: ${dstTy} = oneD;`,
+      '  while (bitS <= rem / twoS) { bitS = bitS * twoS; bitD = bitD * twoD; }',
+      '  while (bitS > rem) { bitS = bitS / twoS; bitD = bitD / twoD; }',
+      `  let res: ${dstTy} = zD;`,
       '  let steps: i32 = 0;',
-      '  while (steps < 24) {',
-      '    if (rem >= fracS) { rem = rem - fracS; res = res + fracD; }',
-      '    fracS = fracS / 2;',
-      '    fracD = fracD / 2;',
+      `  while (steps < ${mantSteps}) {`,
+      '    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }',
+      '    bitS = bitS / twoS;',
+      '    bitD = bitD / twoD;',
       '    steps = steps + 1;',
       '  }',
-      '  if (neg) { return -res; }',
       '  return res;',
+      '}',
+      `function ${fnName}(x: ${srcTy}): ${dstTy} {`,
+      `  const zS: ${srcTy} = 0; const oneS: ${srcTy} = 1; const infS: ${srcTy} = oneS / zS;`,
+      `  const zD: ${dstTy} = 0; const oneD: ${dstTy} = 1; const infD: ${dstTy} = oneD / zD;`,
+      '  if (x !== x) { return zD / zD; }',
+      '  if (x === infS) { return infD; }',
+      '  if (x === -infS) { return -infD; }',
+      ...(overflowCheck ? [overflowCheck] : []),
+      '  if (x === zS) { return zD; }',
+      `  if (x < zS) { return -${fnName}_mag(-x); }`,
+      `  return ${fnName}_mag(x);`,
       '}',
     ].join('\n');
   }
 
-  // Wrap integer -> integer conversions
+  // Wrap integer -> integer conversions (ZERO unsigned subtraction underflow!)
   if (mode === 'wrap' && !src.isFloat && !dst.isFloat) {
-    if (srcTy === 'i32' && dstTy === 'u32') {
+    // Same-width signed -> unsigned (e.g. i8->u8, i16->u16, i32->u32, i64->u64)
+    if (src.signed && !dst.signed && src.bits === dst.bits) {
+      const halfAddExpr = src.bits === 64
+        ? '(rem + 4611686018427387904) + 4611686018427387904'
+        : `(rem + ${src.maxStr}) + 1`;
       return [
-        `function ${fnName}(x: i32): u32 {`,
-        '  let rem: i32 = x;',
+        `function ${fnName}(x: ${srcTy}): ${dstTy} {`,
+        `  let rem: ${srcTy} = x;`,
         '  let addHi: bool = false;',
-        '  if (rem < 0) { rem = rem + 2147483647 + 1; addHi = true; }',
-        '  let res: u32 = 0;',
-        '  let bitS: i32 = 1073741824;',
-        '  let bitD: u32 = 1073741824;',
+        `  if (rem < 0) { rem = ${halfAddExpr}; addHi = true; }`,
+        `  let res: ${dstTy} = 0;`,
+        `  let bitS: ${srcTy} = ${src.topBitStr};`,
+        `  let bitD: ${dstTy} = ${src.topBitStr};`,
         '  while (bitS >= 1) {',
         '    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }',
         '    bitS = bitS / 2;',
         '    bitD = bitD / 2;',
         '  }',
-        '  if (addHi) { res = res + 2147483648; }',
+        `  if (addHi) { res = res + ${dst.halfModStr}; }`,
         '  return res;',
         '}',
       ].join('\n');
     }
-    if (srcTy === 'u32' && dstTy === 'i32') {
+    // Same-width unsigned -> signed (e.g. u8->i8, u16->i16, u32->i32, u64->i64)
+    if (!src.signed && dst.signed && src.bits === dst.bits) {
+      const halfSubExpr = dst.bits === 64
+        ? '(res - 4611686018427387904) - 4611686018427387904'
+        : `(res - ${dst.maxStr}) - 1`;
       return [
-        `function ${fnName}(x: u32): i32 {`,
-        '  let rem: u32 = x;',
+        `function ${fnName}(x: ${srcTy}): ${dstTy} {`,
+        `  let rem: ${srcTy} = x;`,
         '  let subHi: bool = false;',
-        '  if (rem >= 2147483648) { rem = rem - 2147483648; subHi = true; }',
-        '  let res: i32 = 0;',
-        '  let bitS: u32 = 1073741824;',
-        '  let bitD: i32 = 1073741824;',
+        `  if (rem >= ${dst.halfModStr}) { rem = rem - ${dst.halfModStr}; subHi = true; }`,
+        `  let res: ${dstTy} = 0;`,
+        `  let bitS: ${srcTy} = ${dst.topBitStr};`,
+        `  let bitD: ${dstTy} = ${dst.topBitStr};`,
         '  while (bitD >= 1) {',
         '    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }',
         '    bitS = bitS / 2;',
         '    bitD = bitD / 2;',
         '  }',
-        '  if (subHi) { return (res - 2147483647) - 1; }',
+        `  if (subHi) { return ${halfSubExpr}; }`,
         '  return res;',
         '}',
       ].join('\n');
     }
-    // Generic narrow/wide wrap using bit-transfer over low `dst.mod` bits
-    const topTransfer = Math.min(src.topBit, dst.topBit);
+    // Narrowing or widening wrap across different widths
+    const topTransfer = pickMinTopBitStr(src, dst);
     const lines = [
       `function ${fnName}(x: ${srcTy}): ${dstTy} {`,
       `  let rem: ${srcTy} = x;`,
     ];
-    if (dst.mod && (!src.mod || src.mod > dst.mod)) {
-      lines.push(`  rem = rem % ${dst.mod};`);
-      if (src.signed) lines.push(`  if (rem < 0) { rem = rem + ${dst.mod}; }`);
-      if (dst.signed) {
-        lines.push(`  if (rem >= ${dst.halfMod}) { rem = rem - ${dst.mod}; }`);
+    if (dst.bits < src.bits) {
+      // Narrowing: reduce modulo `dst.mod` into `0 .. dst.mod - 1` (never underflows unsigned `rem`!)
+      lines.push(`  rem = rem % ${dst.modStr};`);
+      if (src.signed) {
+        lines.push(`  if (rem < 0) { rem = rem + ${dst.modStr}; }`);
       }
+      if (dst.signed) {
+        lines.push('  let neg: bool = false;');
+        lines.push(`  const modS: ${srcTy} = ${dst.modStr};`);
+        lines.push(`  if (rem === ${dst.halfModStr}) { return ${dst.minStr}; }`);
+        lines.push(`  if (rem > ${dst.halfModStr}) { rem = modS - rem; neg = true; }`);
+        lines.push(`  let res: ${dstTy} = 0;`);
+        lines.push(`  let bitS: ${srcTy} = ${topTransfer};`);
+        lines.push(`  let bitD: ${dstTy} = ${topTransfer};`);
+        lines.push('  while (bitD >= 1) {');
+        lines.push('    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }');
+        lines.push('    bitS = bitS / 2;');
+        lines.push('    bitD = bitD / 2;');
+        lines.push('  }');
+        lines.push('  if (neg) { return -res; }');
+        lines.push('  return res;');
+        lines.push('}');
+        return lines.join('\n');
+      }
+      // Narrowing to unsigned: `rem` is already in `0 .. dst.mod - 1`
+      lines.push(`  let res: ${dstTy} = 0;`);
+      lines.push(`  let bitS: ${srcTy} = ${topTransfer};`);
+      lines.push(`  let bitD: ${dstTy} = ${topTransfer};`);
+      lines.push('  while (bitD >= 1) {');
+      lines.push('    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }');
+      lines.push('    bitS = bitS / 2;');
+      lines.push('    bitD = bitD / 2;');
+      lines.push('  }');
+      lines.push('  return res;');
+      lines.push('}');
+      return lines.join('\n');
     }
-    lines.push('  let neg: bool = false;');
-    if (src.signed && dst.signed) {
-      lines.push(`  if (rem === ${dst.min}) { return ${dst.min}; }`);
-      lines.push('  if (rem < 0) { neg = true; rem = -rem; }');
+    // Widening wrap (src.bits < dst.bits): sign-extend if src.signed, zero-extend if !src.signed
+    if (src.signed) {
+      lines.push('  let neg: bool = false;');
+      if (dst.signed) {
+        lines.push(`  if (rem === ${src.minStr}) { return ${src.minStr}; }`);
+      }
+      lines.push('  if (rem < 0) {');
+      lines.push('    neg = true;');
+      lines.push(`    if (rem === ${src.minStr}) {`);
+      const minAbsStr = String(BigInt(src.minStr) * -1n);
+      lines.push(dst.signed ? `      return ${src.minStr};` : `      return ${dst.bits === 64 ? '0' : `(${dst.modStr} - ${minAbsStr})`};`);
+      lines.push('    }');
+      lines.push('    rem = -rem;');
+      lines.push('  }');
+      lines.push(`  let res: ${dstTy} = 0;`);
+      lines.push(`  let bitS: ${srcTy} = ${topTransfer};`);
+      lines.push(`  let bitD: ${dstTy} = ${topTransfer};`);
+      lines.push('  while (bitS >= 1) {');
+      lines.push('    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }');
+      lines.push('    bitS = bitS / 2;');
+      lines.push('    bitD = bitD / 2;');
+      lines.push('  }');
+      if (dst.signed) {
+        lines.push('  if (neg) { return -res; }');
+      } else {
+        const negWrapExpr = dst.bits === 64
+          ? '(9223372036854775808 - res) + 9223372036854775808'
+          : `modD - res`;
+        if (dst.bits !== 64) lines.push(`  const modD: ${dstTy} = ${dst.modStr};`);
+        lines.push(`  if (neg && res > 0) { return ${negWrapExpr}; }`);
+      }
+      lines.push('  return res;');
+      lines.push('}');
+      return lines.join('\n');
     }
     lines.push(`  let res: ${dstTy} = 0;`);
     lines.push(`  let bitS: ${srcTy} = ${topTransfer};`);
@@ -1564,45 +1812,77 @@ function buildInlineConvHelperCode(convKind, srcTy, dstTy) {
     lines.push('    bitS = bitS / 2;');
     lines.push('    bitD = bitD / 2;');
     lines.push('  }');
-    if (dst.signed) lines.push('  if (neg) { return -res; }');
     lines.push('  return res;');
     lines.push('}');
     return lines.join('\n');
   }
 
-  // Checked scalar conversion (float->int, int->float, int->int)
+  // Checked / wrap float->int, int->float, and checked int->int conversions
   const lines = [`function ${fnName}(x: ${srcTy}): ${dstTy} {`];
+  if (src.isFloat) lines.push(`  const zS: ${srcTy} = 0; const twoS: ${srcTy} = 2;`);
+  if (dst.isFloat) lines.push(`  const twoD: ${dstTy} = 2;`);
+
   if (!dst.isFloat && mode === 'checked') {
     const checks = [];
-    if (src.isFloat) checks.push('x !== x');
-    if (src.isFloat || src.min < dst.min) checks.push(`x < ${dst.min}`);
-    if (src.isFloat || src.max > dst.max) checks.push(`x > ${dst.max}`);
+    if (src.isFloat) {
+      checks.push('x !== x');
+      if (dstTy === 'i64') {
+        checks.push('x < -9223372036854775808');
+        checks.push('x >= 9223372036854775808');
+      } else if (dstTy === 'u64') {
+        checks.push('x <= -1');
+        checks.push('x >= 18446744073709551616');
+      } else if (srcTy === 'f32' && dstTy === 'i32') {
+        checks.push('x < -2147483648');
+        checks.push('x >= 2147483648');
+      } else {
+        // Exact truncation boundary matching `r05-vm.zig:1554-1567` (e.g. 127.9 -> 127 valid for i8, -0.9 -> 0 valid for u8/u32!)
+        checks.push(`x <= ${dst.min - 1}`);
+        checks.push(`x >= ${dst.max + 1}`);
+      }
+    } else {
+      if (BigInt(src.minStr) < BigInt(dst.minStr)) {
+        checks.push(`x < ${dst.minStr}`);
+      }
+      if (BigInt(src.maxStr) > BigInt(dst.maxStr)) {
+        if (dstTy === 'i64' && srcTy === 'u64') {
+          checks.push('x >= 9223372036854775808');
+        } else {
+          checks.push(`x > ${dst.maxStr}`);
+        }
+      }
+    }
     if (checks.length > 0) {
       lines.push(`  if (${checks.join(' || ')}) { throw 1; }`);
     }
   }
-  if (dst.signed && !dst.isFloat && (src.isFloat || src.min <= dst.min)) {
-    lines.push(`  if (x <= ${dst.min}) { return ${dst.min}; }`);
+  if (src.isFloat && !dst.isFloat && !dst.signed) {
+    lines.push('  if (x < zS) { return 0; }');
   }
-  if (src.signed && !src.isFloat && dst.isFloat) {
-    lines.push(`  if (x === ${src.min}) { return ${src.min}; }`);
+  if (dst.signed && !dst.isFloat && (src.isFloat || BigInt(src.minStr) <= BigInt(dst.minStr))) {
+    lines.push(`  if (x <= ${dst.minStr}) { return ${dst.minStr}; }`);
   }
-  const topBit = Math.min(src.topBit, dst.topBit);
+  if (src.signed && !src.isFloat && dst.signed && (dst.isFloat || BigInt(src.minStr) > BigInt(dst.minStr))) {
+    lines.push(`  if (x === ${src.minStr}) { return ${src.minStr}; }`);
+  }
+  const topBitStr = pickMinTopBitStr(src, dst);
   if (src.signed && dst.signed) {
     lines.push('  let neg: bool = false;');
     lines.push(`  let rem: ${srcTy} = x;`);
-    lines.push('  if (rem < 0) { neg = true; rem = -rem; }');
+    lines.push(src.isFloat ? '  if (rem < zS) { neg = true; rem = -rem; }' : '  if (rem < 0) { neg = true; rem = -rem; }');
   } else {
     lines.push(`  let rem: ${srcTy} = x;`);
   }
   lines.push(`  let res: ${dstTy} = 0;`);
-  lines.push(`  let bitS: ${srcTy} = ${topBit};`);
-  lines.push(`  let bitD: ${dstTy} = ${topBit};`);
+  lines.push(`  let bitS: ${srcTy} = ${topBitStr};`);
+  lines.push(`  let bitD: ${dstTy} = ${topBitStr};`);
   const loopVar = src.isFloat ? 'bitD' : 'bitS';
+  const divS = src.isFloat ? 'twoS' : '2';
+  const divD = dst.isFloat ? 'twoD' : '2';
   lines.push(`  while (${loopVar} >= 1) {`);
   lines.push('    if (rem >= bitS) { rem = rem - bitS; res = res + bitD; }');
-  lines.push('    bitS = bitS / 2;');
-  lines.push('    bitD = bitD / 2;');
+  lines.push(`    bitS = bitS / ${divS};`);
+  lines.push(`    bitD = bitD / ${divD};`);
   lines.push('  }');
   if (src.signed && dst.signed) {
     lines.push('  if (neg) { return -res; }');
@@ -1623,6 +1903,8 @@ function normalizeEmitCtx(ctxOrMap) {
       loopSeq: { n: 0 },
       usedConvHelpers: null,
       concreteClassCtorMap: null,
+      thisIdent: 'this',
+      superHelperNameByFnId: null,
     };
   }
   return {
@@ -1634,6 +1916,8 @@ function normalizeEmitCtx(ctxOrMap) {
     loopSeq: ctxOrMap?.loopSeq ?? { n: 0 },
     usedConvHelpers: ctxOrMap?.usedConvHelpers ?? null,
     concreteClassCtorMap: ctxOrMap?.concreteClassCtorMap ?? null,
+    thisIdent: ctxOrMap?.thisIdent ?? 'this',
+    superHelperNameByFnId: ctxOrMap?.superHelperNameByFnId ?? null,
   };
 }
 
@@ -1679,7 +1963,7 @@ export function emitHirExpr(expr, ctxOrMap = new Map()) {
     case 'null':
       return 'null';
     case 'this':
-      return 'this';
+      return ctx.thisIdent;
     case 'local':
     case 'env_var':
     case 'global':
@@ -1744,10 +2028,16 @@ export function emitHirExpr(expr, ctxOrMap = new Map()) {
     }
     case 'super_method': {
       const targetFn = ctx.fnById.get(expr.target);
+      const rawArgs = expr.args ?? [];
+      const callArgs = rawArgs.length > 0 && rawArgs[0]?.kind === 'this' ? rawArgs.slice(1) : rawArgs;
+      if (ctx.forV3 && ctx.superHelperNameByFnId?.has(expr.target)) {
+        const helperName = ctx.superHelperNameByFnId.get(expr.target);
+        const allArgs = [ctx.thisIdent, ...callArgs.map(emit)].join(', ');
+        return `${helperName}(${allArgs})`;
+      }
       if (targetFn?.kind === 'getter') return `super.${expr.name}`;
-      if (targetFn?.kind === 'setter') return `(super.${expr.name} = ${emit(expr.args?.[0])})`;
-      const args = (expr.args ?? []).map(emit).join(', ');
-      return `super.${expr.name}(${args})`;
+      if (targetFn?.kind === 'setter') return `(super.${expr.name} = ${emit(callArgs[0])})`;
+      return `super.${expr.name}(${callArgs.map(emit).join(', ')})`;
     }
     case 'new': {
       const cls = ctx.typeNameById.get(expr.target) ?? tyStr(expr.target || expr.type);
@@ -2170,6 +2460,44 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
     }
   }
   const usedConvHelpers = new Set();
+  const superHelperNameByFnId = forV3 && prog ? new Map() : null;
+  const superHelperMethodList = [];
+  if (superHelperNameByFnId && prog) {
+    // Identify every class method targeted by `super_method` or inherited un-overridden by a subclass
+    // so legacy `--program-facts-io-v3` can execute 2-level & 3-level inheritance with `super.m()` cleanly!
+    const neededSuperFnIds = new Set();
+    const walkForSuperMethods = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (Array.isArray(node)) {
+        for (const item of node) walkForSuperMethods(item);
+        return;
+      }
+      if (node.kind === 'super_method' && node.target) {
+        neededSuperFnIds.add(node.target);
+      }
+      for (const v of Object.values(node)) walkForSuperMethods(v);
+    };
+    walkForSuperMethods(prog.functions);
+    for (const td of orderClassTypesBaseFirst(prog.types)) {
+      if (!td.baseClass) continue;
+      for (const ms of td.methods ?? []) {
+        const mfn = fnById.get(ms.functionId);
+        if (mfn && mfn.ownerClass && mfn.ownerClass !== td.id) {
+          neededSuperFnIds.add(mfn.id);
+        }
+      }
+    }
+    for (const td of orderClassTypesBaseFirst(prog.types)) {
+      for (const ms of td.methods ?? []) {
+        const mfn = fnById.get(ms.functionId);
+        if (!mfn || mfn.ownerClass !== td.id) continue;
+        if (!neededSuperFnIds.has(mfn.id)) continue;
+        const helperName = `__tsfg_super_${td.name}_${ms.name}`;
+        superHelperNameByFnId.set(mfn.id, helperName);
+        superHelperMethodList.push({ td, ms, mfn, helperName });
+      }
+    }
+  }
   const ctx = {
     fnNameById,
     fnById,
@@ -2179,6 +2507,8 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
     loopSeq: { n: 0 },
     usedConvHelpers,
     concreteClassCtorMap,
+    thisIdent: 'this',
+    superHelperNameByFnId,
   };
 
   if (prog) {
@@ -2202,6 +2532,8 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
       }
     }
     // Emit concrete classes / @value / @component types base-first, skipping ancestor-inherited fields!
+    // In standard `forV3=false` mode, skip inherited un-overridden ancestor methods (`mfn.ownerClass !== td.id`)
+    // so multi-level `GrandBase -> Mid -> Leaf` NEVER duplicates `Mid`'s `super.m()` method onto `Leaf`!
     for (const td of orderClassTypesBaseFirst(prog.types)) {
       if (td.kind === 'component') bodyLines.push('@component');
       else if (td.kind === 'value') bodyLines.push('@value');
@@ -2237,17 +2569,39 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
         ctorAndMethodIds.add(ms.functionId);
         const mfn = fnById.get(ms.functionId);
         if (!mfn) continue;
-        const ps = (mfn.params ?? []).filter((p) => p.name !== 'this').map((p) => `${p.name}: ${tyStr(p.type)}`).join(', ');
-        const isOverride = ms.kind !== 'static_method' && (
-          Boolean(ms.override) || Boolean(td.baseClass && mfn.ownerClass && mfn.ownerClass !== td.id)
-        );
+        const isInheritedFromAncestor = Boolean(td.baseClass && mfn.ownerClass && mfn.ownerClass !== td.id);
+        if (!forV3 && isInheritedFromAncestor) continue;
+        const nonThisParams = (mfn.params ?? []).filter((p) => p.name !== 'this');
+        const ps = nonThisParams.map((p) => `${p.name}: ${tyStr(p.type)}`).join(', ');
+        const isOverride = ms.kind !== 'static_method' && (Boolean(ms.override) || isInheritedFromAncestor);
         const ovPrefix = isOverride ? 'override ' : '';
         const prefix = ms.kind === 'getter' ? 'get ' : ms.kind === 'setter' ? 'set ' : ms.kind === 'static_method' ? 'static ' : '';
-        const retSig = ms.kind === 'setter' ? '' : `: ${tyStr(mfn.returnType)}`;
+        const retType = tyStr(mfn.returnType);
+        const retSig = ms.kind === 'setter' ? '' : `: ${retType}`;
         bodyLines.push(`  ${ovPrefix}${prefix}${ms.name}(${ps})${retSig} {`);
-        bodyLines.push(...emitHirStmts(mfn.body, ctx, '    '));
+        if (forV3 && superHelperNameByFnId?.has(mfn.id)) {
+          const helperName = superHelperNameByFnId.get(mfn.id);
+          const argList = ['this', ...nonThisParams.map((p) => p.name)].join(', ');
+          const callLine = retType === 'void' || ms.kind === 'setter'
+            ? `    ${helperName}(${argList});`
+            : `    return ${helperName}(${argList});`;
+          bodyLines.push(callLine);
+        } else {
+          bodyLines.push(...emitHirStmts(mfn.body, ctx, '    '));
+        }
         bodyLines.push('  }');
       }
+      bodyLines.push('}');
+    }
+    // Emit free module-level super/inherited method helpers for legacy `--program-facts-io-v3` mode
+    for (const entry of superHelperMethodList) {
+      const { td, mfn, helperName } = entry;
+      const nonThisParams = (mfn.params ?? []).filter((p) => p.name !== 'this');
+      const allParams = [`__tsfg_self: ${td.name}`, ...nonThisParams.map((p) => `${p.name}: ${tyStr(p.type)}`)].join(', ');
+      const retType = tyStr(mfn.returnType);
+      const helperCtx = { ...ctx, thisIdent: '__tsfg_self' };
+      bodyLines.push(`function ${helperName}(${allParams}): ${retType} {`);
+      bodyLines.push(...emitHirStmts(mfn.body, helperCtx, '  '));
       bodyLines.push('}');
     }
     // Emit concrete globals
@@ -2388,7 +2742,7 @@ function buildCombinedPackageDts(abiDts, hirProgram, genericTemplates) {
       }
       for (const ms of td.methods ?? []) {
         const mfn = fnById.get(ms.functionId);
-        if (td.baseClass && mfn?.ownerClass && mfn.ownerClass !== td.id && !ms.override) continue;
+        if (td.baseClass && mfn?.ownerClass && mfn.ownerClass !== td.id) continue;
         const ps = mfn
           ? (mfn.params ?? []).filter((p) => p.name !== 'this').map((p) => `${p.name}: ${hirTypeToTs(p.type)}`).join(', ')
           : (ms.paramTypes ?? []).map((pt, idx) => `_p${idx}: ${hirTypeToTs(pt)}`).join(', ');
@@ -2514,15 +2868,11 @@ function rewriteDepImportsForConcrete(sourceText, depPlans) {
   for (const plan of depPlans) {
     const escaped = plan.pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     if (plan.dtsOnly) {
-      // `.d.ts`-only `.tpkg` dependencies have already been strictly typechecked by `--tsfg-hir-v1`
-      // against `/src/__tpkg_<safeName>.d.ts`; erase type-only imports cleanly for concrete v3 bytecode lowering.
+      // NEVER delete imports for `.d.ts`-only `.tpkg` dependencies — rewrite bare package specifier
+      // across named, `import type`, default, namespace (`import * as`), and side-effect imports!
       cur = cur.replace(
-        new RegExp(`^\\s*import\\s+(?:type\\s+)?\\{[^}]*\\}\\s*from\\s*(['"])${escaped}\\1\\s*;?\\s*$`, 'gm'),
-        '',
-      );
-      cur = cur.replace(
-        new RegExp(`^\\s*import\\s+type\\s+[^\\n;]+from\\s*(['"])${escaped}\\1\\s*;?\\s*$`, 'gm'),
-        '',
+        new RegExp(`((?:import|export)\\s+(?:type\\s+)?(?:[^'"\\n]*?\\s+from\\s+)?['"])${escaped}(['"])`, 'g'),
+        `$1${plan.relTarget}$2`,
       );
       continue;
     }
@@ -2553,7 +2903,76 @@ function rewriteDepImportsForConcrete(sourceText, depPlans) {
       return `import { ${outNames.join(', ')} } from ${quote}${plan.relTarget}${quote}`;
     });
     // Also catch namespace / default / side-effect bare imports if present
-    cur = cur.replace(new RegExp(`(from\\s+['"])${escaped}(['"])`, 'g'), `$1${plan.relTarget}$2`);
+    cur = cur.replace(
+      new RegExp(`((?:import|export)\\s+(?:type\\s+)?(?:[^'"\\n]*?\\s+from\\s+)?['"])${escaped}(['"])`, 'g'),
+      `$1${plan.relTarget}$2`,
+    );
+  }
+  return cur;
+}
+
+/**
+ * Parse `export interface Name { ... }` declarations from a `.d.ts`-only `.tpkg` so legacy
+ * `--program-facts-io-v3` fallback (which rejects extra `.d.ts` files and `interface` decls)
+ * can still lower consumer `implements SharedMarker` + `readMarker(m: SharedMarker)` cleanly
+ * AFTER `--tsfg-hir-v1` has strictly type-checked the untouched consumer against the real `.d.ts`!
+ */
+function synthesizeV3DtsCompanionModule(dtsText, pkgName) {
+  const ifaces = scanTopLevelDecls(dtsText, `${pkgName}.d.ts`).filter((d) => d.kind === 'interface');
+  const ifaceMap = new Map();
+  const lines = [`// Legacy v3 interface companion for .d.ts-only .tpkg '${pkgName}'`];
+  for (const iface of ifaces) {
+    ifaceMap.set(iface.name, iface);
+    lines.push(`export class ${iface.name} {`);
+    for (const f of iface.fields ?? []) {
+      const defVal = synthConcreteDefaultExpr(f.type, null) ?? '0';
+      lines.push(`  ${f.name}: ${f.type} = ${defVal};`);
+    }
+    lines.push('  constructor() {}');
+    lines.push('}');
+  }
+  if (ifaces.length === 0) {
+    lines.push(`export const __tpkg_dts_${pkgName.replace(/[^a-zA-Z0-9_]/g, '_')}: i32 = 0;`);
+  }
+  return { content: lines.join('\n') + '\n', ifaceMap };
+}
+
+function lowerDtsOnlyImplementsForV3(sourceText, relPath, dtsIfaceMap, dtsRelTargets) {
+  let cur = sourceText;
+  // Convert `import type { ... } from "./__tpkg_<dtsOnly>"` -> `import { ... }` for concrete lowered interfaces
+  for (const relTarget of dtsRelTargets) {
+    const esc = relTarget.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    cur = cur.replace(
+      new RegExp(`import\\s+type\\s*\\{([^}]*)\\}\\s*from\\s*(['"])${esc}\\2\\s*;?`, 'g'),
+      (_full, specList, quote) => {
+        const kept = splitTopLevelCommas(specList)
+          .map((s) => s.trim())
+          .filter((name) => name && dtsIfaceMap.has(name));
+        if (kept.length === 0) return '';
+        return `import { ${kept.join(', ')} } from ${quote}${relTarget}${quote};`;
+      },
+    );
+  }
+  if (dtsIfaceMap.size === 0) return cur;
+
+  // Lower `class Concrete implements DtsIface` -> `class Concrete extends DtsIface` (removing redeclared fields + adding super())
+  const classDecls = scanTopLevelDecls(cur, relPath).filter((d) => d.kind === 'class' && d.heritage);
+  for (const cls of [...classDecls].sort((a, b) => b.declStart - a.declStart)) {
+    const implMatch = cls.heritage.match(/\bimplements\s+([A-Za-z_]\w*)/);
+    if (!implMatch || !dtsIfaceMap.has(implMatch[1])) continue;
+    const ifaceName = implMatch[1];
+    const iface = dtsIfaceMap.get(ifaceName);
+    const ifaceFieldNames = new Set((iface.fields ?? []).map((f) => f.name));
+    let snippet = cur.slice(cls.declStart, cls.declEnd);
+    snippet = snippet.replace(new RegExp(`\\bimplements\\s+${ifaceName}\\b`), `extends ${ifaceName}`);
+    for (const fName of ifaceFieldNames) {
+      snippet = snippet.replace(
+        new RegExp(`^\\s*(?:public\\s+|private\\s+|protected\\s+)?(?:readonly\\s+)?${fName}\\s*:\\s*[^;\\n]+;\\s*$`, 'gm'),
+        '',
+      );
+    }
+    snippet = snippet.replace(/(\bconstructor\s*\([^)]*\)\s*\{)/, '$1\n    super();');
+    cur = cur.slice(0, cls.declStart) + snippet + cur.slice(cls.declEnd);
   }
   return cur;
 }
@@ -3140,19 +3559,39 @@ export async function buildTsfgProject(projectDir, opts = {}) {
         content: rewriteDepImportsForConcrete(s.text, depPlans),
       }));
 
-      const buildConcreteDepFiles = (forV3Flag) => loadedPkgRecords
-        .filter((r) => r.hasHirOrGenerics)
-        .map((r) => {
-          const depMangleSet = new Set((r.loaded.genericTemplates ?? []).map((t) => t.name));
-          const specs = [...specsByDep.get(r.depName).values()];
-          const content = materializeDetachedPackageModule(r.loaded, {
-            includeGenericTemplates: false,
-            concreteSpecializations: specs,
-            mangleGenericMap: depMangleSet,
-            forV3: forV3Flag,
+      const dtsOnlyRecords = loadedPkgRecords.filter((r) => r.hasDtsOnly);
+      const dtsIfaceMapForV3 = new Map();
+      const dtsV3CompanionFiles = [];
+      for (const r of dtsOnlyRecords) {
+        const comp = synthesizeV3DtsCompanionModule(r.loaded.dtsDeclarations, r.depName);
+        for (const [k, v] of comp.ifaceMap.entries()) dtsIfaceMapForV3.set(k, v);
+        dtsV3CompanionFiles.push({ path: r.virtualPath, content: comp.content });
+      }
+
+      const buildConcreteDepFiles = (forV3Flag) => {
+        const out = loadedPkgRecords
+          .filter((r) => r.hasHirOrGenerics)
+          .map((r) => {
+            const depMangleSet = new Set((r.loaded.genericTemplates ?? []).map((t) => t.name));
+            const specs = [...specsByDep.get(r.depName).values()];
+            const content = materializeDetachedPackageModule(r.loaded, {
+              includeGenericTemplates: false,
+              concreteSpecializations: specs,
+              mangleGenericMap: depMangleSet,
+              forV3: forV3Flag,
+            });
+            return { path: r.virtualPath, content };
           });
-          return { path: r.virtualPath, content };
-        });
+        if (!forV3Flag) {
+          // Pass real `/src/__tpkg_<safeName>.d.ts` files for `.d.ts`-only `.tpkg` dependencies
+          for (const r of dtsOnlyRecords) {
+            out.push({ path: `/src/__tpkg_${r.safeName}.d.ts`, content: r.loaded.dtsDeclarations });
+          }
+        } else {
+          out.push(...dtsV3CompanionFiles);
+        }
+        return out;
+      };
 
       const primaryConcrete = concreteConsumerFiles.find((f) => f.path === rootVirtualPath);
       const detectedExports = extractConcreteExportedFunctions(primarySource.text, primarySource.rel);
@@ -3187,15 +3626,23 @@ export async function buildTsfgProject(projectDir, opts = {}) {
         );
       } catch (firstErr) {
         const msg = String(firstErr?.message ?? firstErr);
-        const isLegacyV3LoopLimitation =
-          msg.includes('ts-canonical-lower') || msg.includes('r03-array-facts-capability');
-        if (!isLegacyV3LoopLimitation) throw firstErr;
-        // Legacy `--program-facts-io-v3` fallback when `for` loops or `interface` decls appear without offline `typescript`:
-        // strip top-level `interface` decls and desugar ONLY `for` headers in-place (leaving all other consumer code untouched!).
-        const v3ConsumerFiles = concreteConsumerFiles.map((f) => ({
-          path: f.path,
-          content: desugarForLoopsForV3(stripInterfaceDeclsForV3(f.content, f.path)),
-        }));
+        const isLegacyV3Limitation =
+          msg.includes('ts-canonical-lower')
+          || msg.includes('r03-array-facts-capability')
+          || msg.includes('r03-array-facts-input')
+          || msg.includes('r03-typed-array-compatibility-context');
+        if (!isLegacyV3Limitation) throw firstErr;
+        // Legacy `--program-facts-io-v3` fallback when `for` loops, `interface` decls, `.d.ts` deps,
+        // or inherited/`super.m()` methods appear without offline `typescript`:
+        const dtsRelTargets = dtsOnlyRecords.map((r) => r.relTarget);
+        const v3ConsumerFiles = concreteConsumerFiles.map((f) => {
+          let txt = stripInterfaceDeclsForV3(f.content, f.path);
+          if (dtsOnlyRecords.length > 0) {
+            txt = lowerDtsOnlyImplementsForV3(txt, f.path, dtsIfaceMapForV3, dtsRelTargets);
+          }
+          txt = desugarForLoopsForV3(txt);
+          return { path: f.path, content: txt };
+        });
         compiled = compileTsFilesToCoreAndR05(
           [...v3ConsumerFiles, ...buildConcreteDepFiles(true)],
           { ...compileOpts, disableCanonicalLower: true },

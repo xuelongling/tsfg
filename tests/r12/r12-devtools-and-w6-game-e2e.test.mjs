@@ -345,23 +345,48 @@ test('R12 Zero Opcode Drift: R05_OP_NAMES Matches EVERY Opcode in runtime/r05-by
   pushU16(1); pushU32(2); pushU16(0x68); pushU16(0x69); // str_pool: ["hi"]
   // v3 type_table: 1 component type
   pushU16(1); pushU32(101); pushU8(2); pushU16(2); pushU16(0); pushU16(1); pushU32(0);
-  // 1 function with v3 metadata + v3 opcodes (fuel, map_new, ecs_col_get, call_hot, ret)
-  pushU16(1);
+  // 2 functions matching exact M2/M3 wire order:
+  // fn_id (32B) -> param_count (u16) -> reg_count (u16) -> ref_reg_mask (u64)
+  // -> v3 metadata (is_exported u8, name_len u16, name_utf8, sig_hash 32B, effect_hash 32B, capture_layout_hash 32B)
+  // -> handlers -> ops
+  pushU16(2);
+  // Function 0: `v3_kernel` — executes real v3 Map opcodes (map_new, const_i32, map_set, map_get, ret -> 42!)
   chunks.push(Buffer.alloc(32, 9));
+  pushU16(0); pushU16(5); pushU64(0);
   pushU8(1); // is_exported
   const fnName = Buffer.from('v3_kernel', 'utf8');
   pushU16(fnName.length); chunks.push(fnName);
   chunks.push(Buffer.alloc(32, 0xa), Buffer.alloc(32, 0xb), Buffer.alloc(32, 0xc));
-  pushU16(1); pushU16(4); pushU64(0); pushU16(0);
-  const ops = [
-    [1, 0, 1, 0, 0], // fuel
-    [111, 1, 0, 0, 0], // map_new
-    [152, 2, 0, 1, 0], // ecs_col_get
-    [106, 3, 0, 1, 0], // call_hot
-    [36, 0, 3, 0, 0], // ret
+  pushU16(0); // handler_count
+  const ops0 = [
+    [1, 0, 1, 0, 0],   // fuel
+    [111, 1, 0, 0, 0], // map_new r1
+    [2, 2, 0, 0, 7],   // const_i32 r2 = 7
+    [2, 3, 0, 0, 42],  // const_i32 r3 = 42
+    [113, 3, 1, 2, 0], // map_set: map=r1(a), key=r2(b), val=r3(dst)
+    [112, 4, 1, 2, 0], // map_get: dst=r4, map=r1(a), key=r2(b)
+    [36, 0, 4, 0, 0],  // ret r4
   ];
-  pushU32(ops.length);
-  for (const [opcode, dst, a, b, imm] of ops) {
+  pushU32(ops0.length);
+  for (const [opcode, dst, a, b, imm] of ops0) {
+    pushU8(opcode); pushU8(0); pushU16(dst); pushU16(a); pushU16(b); pushI32(imm); pushU32(0); pushU32(1);
+  }
+  // Function 1: `v3_ecs_stub` — covers ecs_col_get + call_hot v3 opcodes
+  chunks.push(Buffer.alloc(32, 10));
+  pushU16(1); pushU16(4); pushU64(0);
+  pushU8(1); // is_exported
+  const fn1Name = Buffer.from('v3_ecs_stub', 'utf8');
+  pushU16(fn1Name.length); chunks.push(fn1Name);
+  chunks.push(Buffer.alloc(32, 0xd), Buffer.alloc(32, 0xe), Buffer.alloc(32, 0xf));
+  pushU16(0); // handler_count
+  const ops1 = [
+    [1, 0, 1, 0, 0],   // fuel
+    [152, 2, 0, 1, 0], // ecs_col_get
+    [106, 3, 0, 0, 0], // call_hot fn 0 (0 args)
+    [36, 0, 3, 0, 0],  // ret
+  ];
+  pushU32(ops1.length);
+  for (const [opcode, dst, a, b, imm] of ops1) {
     pushU8(opcode); pushU8(0); pushU16(dst); pushU16(a); pushU16(b); pushI32(imm); pushU32(0); pushU32(1);
   }
   const payload = Buffer.concat(chunks);
@@ -378,11 +403,36 @@ test('R12 Zero Opcode Drift: R05_OP_NAMES Matches EVERY Opcode in runtime/r05-by
   assert.deepEqual(info.strPool, ['hi']);
   assert.equal(info.typeTable.length, 1);
   assert.equal(info.typeTable[0].numericTypeId, 101);
+  assert.equal(info.functions.length, 2);
   assert.equal(info.functions[0].name, 'v3_kernel');
+  assert.equal(info.functions[0].paramCount, 0);
+  assert.equal(info.functions[0].regCount, 5);
+  assert.equal(info.functions[0].isExported, true);
   assert.deepEqual(
     info.functions[0].instructions.map((ins) => ins.op),
-    ['fuel', 'map_new', 'ecs_col_get', 'call_hot', 'ret'],
+    ['fuel', 'map_new', 'const_i32', 'const_i32', 'map_set', 'map_get', 'ret'],
   );
+  assert.equal(info.functions[1].name, 'v3_ecs_stub');
+  assert.deepEqual(
+    info.functions[1].instructions.map((ins) => ins.op),
+    ['fuel', 'ecs_col_get', 'call_hot', 'ret'],
+  );
+
+  // Verify LIVE against M2 `tsfg-r05-vm.exe --verify-only` AND `--run 0` (proves zero binary wire drift with M2/M3!)
+  const vmExe = await ensureR05VmBinary();
+  const v3Verify = spawnSync(vmExe, ['--verify-only'], { input: v3Bytes, encoding: 'utf8' });
+  assert.equal(v3Verify.status, 0, `tsfg-r05-vm.exe --verify-only failed: ${v3Verify.stderr || v3Verify.stdout}`);
+  const verifyJson = JSON.parse(v3Verify.stdout.trim());
+  assert.equal(verifyJson.status, 'verified');
+  assert.equal(verifyJson.version, 3);
+  assert.equal(verifyJson.functions, 2);
+  assert.equal(verifyJson.types, 1);
+
+  const v3Run = spawnSync(vmExe, ['--run', '0'], { input: v3Bytes, encoding: 'utf8' });
+  assert.equal(v3Run.status, 0, `tsfg-r05-vm.exe --run 0 failed: ${v3Run.stderr || v3Run.stdout}`);
+  const v3RunJson = JSON.parse(v3Run.stdout.trim());
+  assert.equal(v3RunJson.status, 'ok');
+  assert.equal(v3RunJson.i32, 42);
 
   // Tampered SHA-256 MUST be rejected!
   const tampered = Buffer.from(v3Bytes);
@@ -1669,7 +1719,8 @@ export function roundTripNum(n: i32): i32 {
   assert.equal(convAppRun.status, 0, convAppRun.stderr);
   assert.equal(JSON.parse(convAppRun.stdout.trim()).i32, 42);
 
-  // 3. `.d.ts`-only `.tpkg` (`hirProgram: null, genericTemplates: []`): bare package import resolves cleanly (NO `TS2307`!)
+  // 3. `.d.ts`-only `.tpkg` (`hirProgram: null, genericTemplates: []`): bare package import resolves cleanly
+  //    EVEN WHEN consumer implements `SharedMarker` and calls `readMarker(m: SharedMarker)` (NO `TS2307`/`TS2304`!)
   const sealedDtsOnly = sealLocalPackage({
     name: 'dts_only_pkg',
     version: '1.0.0',
@@ -1688,7 +1739,22 @@ export function roundTripNum(n: i32): i32 {
 
   await writeFile(
     path.join(dtsAppDir, 'main.ts'),
-    'import type { SharedMarker } from "dts_only_pkg";\nexport function main(x: i32): i32 {\n  return x + 1;\n}\n',
+    `
+import { SharedMarker } from "dts_only_pkg";
+export class ConcreteMarker implements SharedMarker {
+  readonly id: i32;
+  constructor(id: i32) {
+    this.id = id;
+  }
+}
+export function readMarker(m: SharedMarker): i32 {
+  return m.id;
+}
+export function main(x: i32): i32 {
+  const cm: ConcreteMarker = new ConcreteMarker(x + 1);
+  return readMarker(cm);
+}
+`,
     'utf8',
   );
   await writeFile(
@@ -1715,7 +1781,7 @@ export function roundTripNum(n: i32): i32 {
   await rm(root, { recursive: true, force: true });
 });
 
-test('R12 [R2-MEDIUM-4] InteractiveVmSession Exact conv_scalar (0..25) Parity & evaluate() Zero-Divisor + MIN_I32/-1 Handling', async () => {
+test('R12 [R2-MEDIUM-4] InteractiveVmSession Exact conv_scalar (0..25) Parity & evaluate() Zero-Divisor + MIN_I32/-1 + Mixed u32/u64 Handling', async () => {
   const dir = path.join('E:\\tsfg-temp', 'r12-r2-medium4-conv-eval');
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true });
@@ -1729,6 +1795,10 @@ test('R12 [R2-MEDIUM-4] InteractiveVmSession Exact conv_scalar (0..25) Parity & 
       '  const minI64: i64 = -9223372036854775808;',
       '  const z64: i64 = 0;',
       '  const negOne64: i64 = -1;',
+      '  const uVar: u32 = 10;',
+      '  const uZero: u32 = 0;',
+      '  const u64A: u64 = 100;',
+      '  const u64B: u64 = 25;',
       '  return z + negOne + 1;',
       '}',
     ].join('\n') + '\n',
@@ -1741,7 +1811,7 @@ test('R12 [R2-MEDIUM-4] InteractiveVmSession Exact conv_scalar (0..25) Parity & 
     seq: 2,
     type: 'request',
     command: 'setBreakpoints',
-    arguments: { source: { path: file }, breakpoints: [{ line: 6 }] },
+    arguments: { source: { path: file }, breakpoints: [{ line: 10 }] },
   });
   const launched = await dap.handleMessage({
     seq: 3,
@@ -1751,7 +1821,7 @@ test('R12 [R2-MEDIUM-4] InteractiveVmSession Exact conv_scalar (0..25) Parity & 
   });
   assert.ok(launched.some((m) => m.event === 'stopped' && m.body.reason === 'breakpoint'));
 
-  // 1. `evaluate()` MUST fail closed with explicit Division by zero on i32/i64 `/` and `%`!
+  // 1. `evaluate()` MUST fail closed with explicit Division by zero on i32, mixed u32/literal 0, i64, and u64 `/` and `%`!
   const divZeroI32 = await dap.handleMessage({ seq: 4, type: 'request', command: 'evaluate', arguments: { expression: '1 / z', frameId: 1 } });
   assert.equal(divZeroI32[0].success, false);
   assert.match(divZeroI32[0].message, /Division by zero/);
@@ -1759,6 +1829,30 @@ test('R12 [R2-MEDIUM-4] InteractiveVmSession Exact conv_scalar (0..25) Parity & 
   const remZeroI32 = await dap.handleMessage({ seq: 5, type: 'request', command: 'evaluate', arguments: { expression: '1 % z', frameId: 1 } });
   assert.equal(remZeroI32[0].success, false);
   assert.match(remZeroI32[0].message, /Division by zero/);
+
+  const divZeroU32Lit = await dap.handleMessage({ seq: 51, type: 'request', command: 'evaluate', arguments: { expression: 'uVar / 0', frameId: 1 } });
+  assert.equal(divZeroU32Lit[0].success, false);
+  assert.match(divZeroU32Lit[0].message, /Division by zero/);
+
+  const remZeroU32Lit = await dap.handleMessage({ seq: 52, type: 'request', command: 'evaluate', arguments: { expression: 'uVar % 0', frameId: 1 } });
+  assert.equal(remZeroU32Lit[0].success, false);
+  assert.match(remZeroU32Lit[0].message, /Division by zero/);
+
+  const divZeroLitU32 = await dap.handleMessage({ seq: 53, type: 'request', command: 'evaluate', arguments: { expression: '10 / uZero', frameId: 1 } });
+  assert.equal(divZeroLitU32[0].success, false);
+  assert.match(divZeroLitU32[0].message, /Division by zero/);
+
+  const u64Add = await dap.handleMessage({ seq: 54, type: 'request', command: 'evaluate', arguments: { expression: 'u64A + u64B', frameId: 1 } });
+  assert.equal(u64Add[0].success, true);
+  assert.equal(u64Add[0].body.result, '125');
+
+  const u64Cmp = await dap.handleMessage({ seq: 55, type: 'request', command: 'evaluate', arguments: { expression: 'u64A > u64B', frameId: 1 } });
+  assert.equal(u64Cmp[0].success, true);
+  assert.equal(u64Cmp[0].body.result, 'true');
+
+  const divZeroU64 = await dap.handleMessage({ seq: 56, type: 'request', command: 'evaluate', arguments: { expression: 'u64A / 0', frameId: 1 } });
+  assert.equal(divZeroU64[0].success, false);
+  assert.match(divZeroU64[0].message, /Division by zero/);
 
   const divZeroI64 = await dap.handleMessage({ seq: 6, type: 'request', command: 'evaluate', arguments: { expression: '10n / z64', frameId: 1 } });
   assert.equal(divZeroI64[0].success, false);
@@ -1847,4 +1941,213 @@ test('R12 [R2-MEDIUM-4] InteractiveVmSession Exact conv_scalar (0..25) Parity & 
   assert.equal(runConv(99, { tag: 'i32', val: 0 }).stepRes.code, 'r05-invalid-conv-scalar:99');
 
   await rm(dir, { recursive: true, force: true });
+});
+
+test('R12 [R3-HIGH-1] forV3=false Convert Materialization: Unsigned->Signed Wrap (-1), Dynamic f64->f32 (1e10), Float Truncation Bounds (127.9), i64 & Reinterpret', async () => {
+  const { compileSourcesToTsfgHirV1 } = await import('../../tooling/r12-project-and-pkg.mjs');
+  const vmExe = await ensureR05VmBinary();
+
+  const cases = [
+    {
+      name: 'wrapU32ToI8',
+      src: 'export function wrapU32ToI8(): i32 { return toI32(wrapI8(toU32(255))); }\n',
+      check: (vmJson) => {
+        assert.equal(vmJson.status, 'ok');
+        assert.equal(vmJson.i32, -1, 'toI32(wrapI8(toU32(255))) MUST be -1 (not 127 from u32 underflow!)');
+      },
+    },
+    {
+      name: 'f64ToF32Big',
+      src: 'export function f64ToF32Big(): f32 { return toF32(10000000000.0); }\n',
+      check: (vmJson) => {
+        assert.equal(vmJson.status, 'ok');
+        assert.equal(vmJson.f32Bits, '501502f9', 'toF32(1e10) MUST equal IEEE-754 0x501502f9 (1e10), NOT clamped to 2^31!');
+      },
+    },
+    {
+      name: 'floatTruncBounds',
+      src: 'export function floatTruncBounds(): i32 { const a: i32 = toI32(127.9); const b: i32 = toI32(toI8(127.9)); const c: i32 = toI32(toI8(-128.9)); return a + b + c; }\n',
+      check: (vmJson) => {
+        assert.equal(vmJson.status, 'ok');
+        assert.equal(vmJson.i32, 126, '127 + 127 + (-128) === 126');
+      },
+    },
+    {
+      name: 'i64RoundTrip',
+      src: 'export function i64RoundTrip(n: i32): i32 { const big: i64 = toI64(n); return toI32(big); }\n',
+      args: ['-42'],
+      check: (vmJson) => {
+        assert.equal(vmJson.status, 'ok');
+        assert.equal(vmJson.i32, -42);
+      },
+    },
+    {
+      name: 'f32ReinterpretBits',
+      src: 'export function f32ReinterpretBits(): u32 { return f32ToU32Bits(toF32(1.0)); }\n',
+      check: (vmJson) => {
+        assert.equal(vmJson.status, 'ok');
+        assert.equal(vmJson.u32, 0x3f800000, 'f32ToU32Bits(1.0) MUST be 0x3f800000!');
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const hirResp = compileSourcesToTsfgHirV1([{ path: '/src/lib.ts', content: tc.src }], { rootFile: '/src/lib.ts' });
+    assert.equal(hirResp.status, 'ok', `${tc.name} HIR failed: ${JSON.stringify(hirResp.diagnostics)}`);
+    const mat = materializeDetachedPackageModule(
+      { name: tc.name, version: '1.0.0', digest: 'd', hirProgram: hirResp.program, genericTemplates: [] },
+      { forV3: false, includeGenericTemplates: false },
+    );
+    assert.doesNotMatch(mat, /\b(?:toI64|toI32|toI8|toF32|wrapI8|f32ToU32Bits)\s*\(/, `${tc.name} MUST NOT leak undeclared prelude conversion calls under forV3=false!`);
+    const compiled = compileTsFilesToCoreAndR05(
+      [{ path: `/src/${tc.name}.ts`, content: mat }],
+      { rootFile: `/src/${tc.name}.ts`, entries: [tc.name], entry: tc.name, disableCanonicalLower: true },
+    );
+    const cliArgs = ['--run', String(compiled.exportsByName.get(tc.name))];
+    if (tc.args) cliArgs.push('--args', tc.args.join(','));
+    const run = spawnSync(vmExe, cliArgs, { input: compiled.bytes, encoding: 'utf8' });
+    assert.equal(run.status, 0, `${tc.name} VM failed: ${run.stderr}`);
+    tc.check(JSON.parse(run.stdout.trim()));
+  }
+});
+
+test('R12 [R3-MEDIUM-2] 3-Level Class Inheritance (GrandBase -> Mid super.bump() -> Leaf) Skips Copied Ancestor Methods & Executes Mid.bump() ONCE', async () => {
+  const root = path.join('E:\\tsfg-temp', 'r12-r3-medium2-3level-inh');
+  await rm(root, { recursive: true, force: true });
+  const libDir = path.join(root, 'inh3_lib');
+  const appDir = path.join(root, 'inh3_app');
+  const pkgStore = path.join(root, 'pkg_store');
+  await mkdir(libDir, { recursive: true });
+  await mkdir(appDir, { recursive: true });
+  await mkdir(pkgStore, { recursive: true });
+
+  await writeFile(
+    path.join(libDir, 'lib.ts'),
+    `
+export class GrandBase {
+  v: i32;
+  constructor(v: i32) {
+    this.v = v;
+  }
+  bump(): i32 {
+    return this.v;
+  }
+}
+export class Mid extends GrandBase {
+  m: i32;
+  constructor(v: i32, m: i32) {
+    super(v);
+    this.m = m;
+  }
+  override bump(): i32 {
+    return super.bump() + this.m;
+  }
+}
+export class Leaf extends Mid {
+  constructor(v: i32, m: i32) {
+    super(v, m);
+  }
+}
+export function marker(): i32 {
+  return 1;
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(libDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'inh3_lib',
+      version: '1.0.0',
+      entries: ['lib.ts'],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+
+  // Build seed ABI/tmeta/bytecode + archive real HIR (with 3-level `super.bump()`) into `.tpkg`
+  const seedDir = path.join(root, 'seed_lib');
+  await mkdir(seedDir, { recursive: true });
+  await writeFile(path.join(seedDir, 'seed.ts'), 'export function marker(): i32 { return 1; }\n', 'utf8');
+  await writeFile(
+    path.join(seedDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'inh3_lib',
+      version: '1.0.0',
+      entries: ['seed.ts'],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+  const seedBuilt = await buildTsfgProject(seedDir, { outDir: path.join(root, 'seed-out'), cacheDir: path.join(root, 'seed-cache'), clean: true });
+  const { compileSourcesToTsfgHirV1 } = await import('../../tooling/r12-project-and-pkg.mjs');
+  const libHir = compileSourcesToTsfgHirV1([{ path: '/src/lib.ts', content: await readFile(path.join(libDir, 'lib.ts'), 'utf8') }], { rootFile: '/src/lib.ts' });
+  assert.equal(libHir.status, 'ok');
+
+  const sealedPkg = sealLocalPackage({
+    name: 'inh3_lib',
+    version: '1.0.0',
+    abiBytes: seedBuilt.outputs.abiBytes,
+    abiHash: seedBuilt.outputs.abiHash,
+    tmetaBytes: seedBuilt.outputs.tmetaBytes,
+    bytecodeBytes: seedBuilt.outputs.bytecodeBytes,
+    dtsDeclarations: 'export declare class GrandBase { v: i32; constructor(v: i32); bump(): i32; }\nexport declare class Mid extends GrandBase { m: i32; constructor(v: i32, m: i32); bump(): i32; }\nexport declare class Leaf extends Mid { constructor(v: i32, m: i32); }\n',
+    zigBindings: seedBuilt.outputs.zigBindings,
+    exports: ['marker'],
+    hirProgram: libHir.program,
+    genericTemplates: [],
+  });
+  const pkgPath = path.join(pkgStore, 'inh3_lib.tpkg');
+  await writeFile(pkgPath, sealedPkg.bytes);
+  await rm(libDir, { recursive: true, force: true });
+  assert.equal(existsSync(libDir), false);
+
+  // Verify `materializeDetachedPackageModule(..., { forV3: false })` SKIPS inherited `bump()` on `Leaf`!
+  const loadedPkg = loadLocalPackage(sealedPkg.bytes);
+  const matFull = materializeDetachedPackageModule(loadedPkg, { forV3: false, includeGenericTemplates: false });
+  const leafStart = matFull.indexOf('export class Leaf extends Mid {');
+  assert.ok(leafStart >= 0);
+  const leafEnd = matFull.indexOf('export function marker', leafStart);
+  const leafBlock = matFull.slice(leafStart, leafEnd > leafStart ? leafEnd : undefined);
+  assert.doesNotMatch(leafBlock, /\bbump\s*\(/, 'Leaf MUST NOT copy inherited un-overridden Mid.bump() method!');
+
+  // Detached consumer executing `new Leaf(10, 5).bump()` MUST return 15 (Mid.bump() executed ONCE, NOT 20!)
+  await writeFile(
+    path.join(appDir, 'main.ts'),
+    `
+import { Leaf } from "inh3_lib";
+export function runLeaf(): i32 {
+  return new Leaf(10, 5).bump();
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(appDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'inh3_app',
+      version: '1.0.0',
+      entries: ['main.ts'],
+      entryFunction: 'runLeaf',
+      dependencies: [
+        { name: 'inh3_lib', packagePath: pkgPath, expectedAbiHash: seedBuilt.outputs.abiHash },
+      ],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+
+  const appBuilt = await buildTsfgProject(appDir, { outDir: path.join(root, 'app-out'), cacheDir: path.join(root, 'app-cache'), clean: true });
+  const vmExe = await ensureR05VmBinary();
+  const vmRun = spawnSync(vmExe, ['--run', String(appBuilt.outputs.exportIndices.runLeaf)], {
+    input: appBuilt.outputs.bytecodeBytes,
+    encoding: 'utf8',
+  });
+  assert.equal(vmRun.status, 0, vmRun.stderr);
+  assert.equal(JSON.parse(vmRun.stdout.trim()).i32, 15, 'new Leaf(10, 5).bump() MUST execute Mid.bump() ONCE (10 + 5 === 15, NOT 20!)');
+
+  await rm(root, { recursive: true, force: true });
 });
