@@ -615,6 +615,7 @@ struct ModuleCompiler {
     std::vector<size_t> continuePatches;
     size_t finallyDepthAtEntry = 0;
     size_t scopeDepthAtEntry = 1;
+    bool canContinue = true;
   };
 
   struct ActiveFinally {
@@ -1260,17 +1261,56 @@ struct ModuleCompiler {
         }
         uint16_t recv = compileExpr(e->receiver.get());
         uint16_t valReg = compileExpr(e->right.get());
+        std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
+        if (e->name == "length" && isArrayType(recvBaseTy)) {
+          if (!e->op.empty() && e->op != "=") {
+            std::string binOp = e->op.substr(0, e->op.size() - 1);
+            uint16_t oldLen = allocReg();
+            emit(OP_ARRAY_LEN, oldLen, recv, 0, 0, sp);
+            emitBinaryOp(dst, binOp, e->type, "u32", e->right ? e->right->type : e->type, oldLen, valReg, sp);
+          } else if (dst != valReg) {
+            emit(OP_MOV, dst, valReg, 0, 0, sp);
+          }
+          emit(OP_ARRAY_RESIZE, 0xFFFF, recv, dst, 0, sp);
+          return dst;
+        }
+        bool isSetterCall = !e->target.empty() && mc.prog.fnIndexById.count(e->target);
         if (!e->op.empty() && e->op != "=") {
           std::string binOp = e->op.substr(0, e->op.size() - 1);
           uint16_t oldVal = allocReg();
-          emit(OP_FIELD_GET, oldVal, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+          if (isSetterCall) {
+            std::string getterId;
+            std::string ownerTy = !e->ownerType.empty() ? e->ownerType : recvBaseTy;
+            for (const HirTypeDecl *td = mc.prog.findType(ownerTy); td != nullptr;
+                 td = td->baseClass.empty() ? nullptr : mc.prog.findType(td->baseClass)) {
+              for (const auto &m : td->methods) {
+                if (m.kind == "getter" && m.name == e->name && mc.prog.fnIndexById.count(m.functionId)) {
+                  getterId = m.functionId;
+                  break;
+                }
+              }
+              if (!getterId.empty()) break;
+            }
+            if (!getterId.empty()) {
+              uint16_t gArg = allocContig(1);
+              emit(OP_MOV, gArg, recv, 0, 0, sp);
+              uint32_t gIdx = static_cast<uint32_t>(mc.prog.fnIndexById.at(getterId));
+              emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT, oldVal, gArg, 1, static_cast<int32_t>(gIdx), sp);
+            } else if (e->fieldIndex >= 0) {
+              emit(OP_FIELD_GET, oldVal, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+            } else {
+              error = "[unified-bc-prop-set] compound assignment on write-only setter '" + e->name + "' without getter";
+              emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+              return dst;
+            }
+          } else {
+            emit(OP_FIELD_GET, oldVal, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+          }
           emitBinaryOp(dst, binOp, e->type, e->type, e->right ? e->right->type : e->type, oldVal, valReg, sp);
         } else {
           emitValueCloneIfNeeded(dst, valReg, e->type, e->right.get(), sp);
         }
-        if (e->name == "length" && e->receiver && isArrayType(e->receiver->type)) {
-          emit(OP_ARRAY_RESIZE, 0xFFFF, recv, dst, 0, sp);
-        } else if (!e->target.empty() && mc.prog.fnIndexById.count(e->target)) {
+        if (isSetterCall) {
           uint16_t argBase = allocContig(2);
           emit(OP_MOV, argBase, recv, 0, 0, sp);
           emit(OP_MOV, argBase + 1, dst, 0, 0, sp);
@@ -1886,7 +1926,7 @@ struct ModuleCompiler {
         return;
       }
       if (s.kind == "labeled") {
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size(), false});
         pushScope();
         compileStmts(s.body);
         popScope(sp);
@@ -2047,7 +2087,7 @@ struct ModuleCompiler {
       }
       if (s.kind == "switch") {
         uint16_t disc = compileExpr(s.expr.get());
-        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size()});
+        loopStack.push_back({s.label, {}, {}, activeFinallyStack.size(), spanScopes.size(), false});
         std::vector<size_t> caseBr(s.cases.size(), SIZE_MAX);
         size_t defaultIdx = SIZE_MAX;
         for (size_t i = 0; i < s.cases.size(); ++i) {
@@ -2076,17 +2116,22 @@ struct ModuleCompiler {
         return;
       }
       if (s.kind == "break" || s.kind == "continue") {
-        if (!loopStack.empty()) {
-          size_t idx = loopStack.size() - 1;
+        const bool isCont = (s.kind == "continue");
+        size_t idx = SIZE_MAX;
+        for (size_t i = loopStack.size(); i-- > 0;) {
+          if (isCont && !loopStack[i].canContinue) continue;
           if (!s.label.empty()) {
-            for (size_t i = loopStack.size(); i-- > 0;) {
-              if (loopStack[i].label == s.label) { idx = i; break; }
-            }
+            if (loopStack[i].label == s.label) { idx = i; break; }
+          } else {
+            idx = i;
+            break;
           }
+        }
+        if (idx != SIZE_MAX) {
           runFinallyDownTo(loopStack[idx].finallyDepthAtEntry, sp);
           emitReleaseSpansDownTo(loopStack[idx].scopeDepthAtEntry, sp);
           size_t j = emit(OP_BR, 0, 0, 0, 0, sp);
-          if (s.kind == "break") loopStack[idx].breakPatches.push_back(j);
+          if (!isCont) loopStack[idx].breakPatches.push_back(j);
           else loopStack[idx].continuePatches.push_back(j);
         }
         return;

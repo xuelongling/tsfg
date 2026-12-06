@@ -244,11 +244,17 @@ struct BorrowVerifier {
         }
       }
     }
-    if (e->kind == "object_lit") {
+    if (e->kind == "object_lit" || e->kind == "obj_lit") {
       for (const auto &p : e->props) {
         if (p.value && isNonEscapingViewType(p.value->type)) {
           addDiag(diags, "r03-span-escape", "r01-spans", "borrow",
                   "non-escaping view cannot be stored in object literal", p.value->span);
+        }
+      }
+      for (const auto &el : e->args) {
+        if (el && isNonEscapingViewType(el->type)) {
+          addDiag(diags, "r03-span-escape", "r01-spans", "borrow",
+                  "non-escaping view cannot be stored in object literal", el->span);
         }
       }
     }
@@ -378,10 +384,6 @@ struct BorrowVerifier {
           } else if (!s.name.empty()) {
             varAliases.erase(s.name);
           }
-        }
-        if (s.captured && isNonEscapingViewType(s.type)) {
-          addDiag(diags, "r03-span-escape", "r01-spans", "borrow",
-                  "non-escaping view variable '" + s.name + "' cannot be captured by a closure", s.span);
         }
       } else if (s.kind == "return") {
         checkExpr(s.expr.get(), after);

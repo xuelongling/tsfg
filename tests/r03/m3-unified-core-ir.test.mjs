@@ -1022,6 +1022,49 @@ export function testStringIndexOobTrap(): i32 {
   const ch: string = s[99]; // MUST trap TRAP_BOUNDS (4) / r01-t-bounds!
   return ch.length;
 }
+
+export function testSwitchContinueInLoop(): i32 {
+  let sum: i32 = 0;
+  for (let i: i32 = 0; i < 5; i++) {
+    switch (i) {
+      case 2:
+        continue; // MUST continue the enclosing for-loop, NOT fall through or stall!
+      default:
+        sum += i;
+        break;
+    }
+  }
+  return sum; // 0 + 1 + 3 + 4 = 8!
+}
+
+export function testSwitchContinueWithSpan(): i32 {
+  const arr: i32[] = [10, 20, 30];
+  let sum: i32 = 0;
+  for (let i: i32 = 0; i < 4; i++) {
+    const sp: ReadSpan<i32> = readSpan(arr, 0, 2);
+    switch (i) {
+      case 2:
+        continue; // MUST release sp AND continue loop!
+      default:
+        sum += sp[0] + i; // i=0: +10, i=1: +11, i=3: +13 => 34
+        break;
+    }
+  }
+  arr.push(99); // MUST succeed because every iteration released sp (including on continue)!
+  return sum + toI32(arr.length) * 3; // 34 + 4*3 = 46!
+}
+
+export function testCompoundArrayLengthShrink(): i32 {
+  const arr: i32[] = [10, 20, 30, 40];
+  arr.length -= toU32(1);
+  return toI32(arr.length); // 3
+}
+
+export function testCompoundArrayLengthGrowTrap(): i32 {
+  const arr: i32[] = [10, 20];
+  arr.length += toU32(1); // MUST trap TRAP_BOUNDS (4) / r01-t-bounds!
+  return toI32(arr.length);
+}
 `;
 
   const positiveCases = [
@@ -1031,6 +1074,9 @@ export function testStringIndexOobTrap(): i32 {
     ['testLexicalSpanRelease', 116],
     ['testArrayResizeAndSetter', 272],
     ['testOptionalChainingAndStrIndex', 3200],
+    ['testSwitchContinueInLoop', 8],
+    ['testSwitchContinueWithSpan', 46],
+    ['testCompoundArrayLengthShrink', 3],
   ];
 
   for (const [entry, expected] of positiveCases) {
@@ -1050,6 +1096,7 @@ export function testStringIndexOobTrap(): i32 {
     ['testActiveBorrowConflictTrap', 'r01-t-borrow-conflict', 5],
     ['testArrayGrowTrap', 'r01-t-bounds', 4],
     ['testStringIndexOobTrap', 'r01-t-bounds', 4],
+    ['testCompoundArrayLengthGrowTrap', 'r01-t-bounds', 4],
   ];
   for (const [entry, vmCode, aotTrap] of trapCases) {
     const vm = await runTsOnR05ZigVm(paritySrc, { entry, bytecodeVersion: 3 });
@@ -1113,6 +1160,20 @@ export function testStringIndexOobTrap(): i32 {
     });
     assert.notEqual(r.status, 0, 'BorrowVerifier must reject ReadSpan stored inside tuple_lit');
     assert.match(r.stderr, /r03-span-escape/);
+
+    const objEscapeHir = structuredClone(tupleEscapeHir);
+    objEscapeHir.functions[0].body[1] = {
+      kind: 'var', name: 'o', type: 'obj',
+      expr: {
+        kind: 'obj_lit', type: 'obj',
+        props: [{ key: 's', value: { kind: 'local', name: 'sp', type: 'ReadSpan<i32>' } }],
+      },
+    };
+    const rObj = spawnSync(coreExe, ['--tsfg-unified-v1', '--emit=bytecode'], {
+      input: JSON.stringify(objEscapeHir), encoding: 'utf8', windowsHide: true,
+    });
+    assert.notEqual(rObj.status, 0, 'BorrowVerifier must reject ReadSpan stored inside obj_lit');
+    assert.match(rObj.stderr, /r03-span-escape/);
   }
 });
 

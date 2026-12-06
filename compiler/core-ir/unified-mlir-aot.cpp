@@ -2005,10 +2005,50 @@ struct MlirModuleBuilder {
           emitCheckTrapOrExc();
           return rv;
         }
+        bool isSetterCall = !e->target.empty() && mb.fnIdxById.count(e->target);
         if (!e->op.empty() && e->op != "=") {
           std::string binOp = e->op.substr(0, e->op.size() - 1);
           BoxedVal oldV;
-          if (mb.isTsfgRt) {
+          if (isSetterCall) {
+            std::string getterId;
+            std::string ownerTy = !e->ownerType.empty() ? e->ownerType : recvBaseTy;
+            for (const HirTypeDecl *td = mb.prog.findType(ownerTy); td != nullptr;
+                 td = td->baseClass.empty() ? nullptr : mb.prog.findType(td->baseClass)) {
+              for (const auto &m : td->methods) {
+                if (m.kind == "getter" && m.name == e->name && mb.fnIdxById.count(m.functionId)) {
+                  getterId = m.functionId;
+                  break;
+                }
+              }
+              if (!getterId.empty()) break;
+            }
+            if (!getterId.empty()) {
+              LocalSlot rvPreSlot;
+              if (mb.isTsfgRt) rvPreSlot = rootVal(rv);
+              oldV = emitCallToFunction(mb.fnIdxById.at(getterId), getterId, nullptr, {recv}, true);
+              if (mb.isTsfgRt) {
+                recv = loadSlot(recvSlot);
+                rv = loadSlot(rvPreSlot);
+              }
+            } else if (e->fieldIndex >= 0) {
+              if (mb.isTsfgRt) {
+                mlir::Value objPtr = mb.payToPtr(recv.pay);
+                auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex)});
+                auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1)});
+                auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
+                auto isRef = mb.isGcPtrTag(tag);
+                auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(e->fieldIndex)});
+                auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
+                oldV = {tag, finalPay};
+              } else {
+                oldV = {mb.callRet("tsfg_eng_obj_get_field_tag", mb.i16Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)}),
+                        mb.callRet("tsfg_eng_obj_get_field_payload", mb.i64Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)})};
+              }
+            } else {
+              mb.error = "[unified-aot-prop-set] compound assignment on write-only setter '" + e->name + "' without getter";
+              return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+            }
+          } else if (mb.isTsfgRt) {
             mlir::Value objPtr = mb.payToPtr(recv.pay);
             auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex)});
             auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1)});
@@ -2027,14 +2067,12 @@ struct MlirModuleBuilder {
           rv = emitObjCloneIfValue(rv, e->type, e->right.get());
           if (mb.isTsfgRt) recv = loadSlot(recvSlot);
         }
-        if (!e->target.empty()) {
+        if (isSetterCall) {
           auto fit = mb.fnIdxById.find(e->target);
-          if (fit != mb.fnIdxById.end()) {
-            LocalSlot rvSlot;
-            if (mb.isTsfgRt) rvSlot = rootVal(rv);
-            emitCallToFunction(fit->second, e->target, nullptr, {recv, rv}, true);
-            return mb.isTsfgRt ? loadSlot(rvSlot) : rv;
-          }
+          LocalSlot rvSlot;
+          if (mb.isTsfgRt) rvSlot = rootVal(rv);
+          emitCallToFunction(fit->second, e->target, nullptr, {recv, rv}, true);
+          return mb.isTsfgRt ? loadSlot(rvSlot) : rv;
         }
         if (mb.isTsfgRt) {
           mlir::Value objPtr = mb.payToPtr(recv.pay);
@@ -3537,17 +3575,22 @@ struct MlirModuleBuilder {
         return;
       }
       if (s.kind == "break" || s.kind == "continue") {
-        if (!loopStack.empty()) {
-          size_t idx = loopStack.size() - 1;
+        const bool isCont = (s.kind == "continue");
+        size_t idx = SIZE_MAX;
+        for (size_t i = loopStack.size(); i-- > 0;) {
+          if (isCont && !loopStack[i].continueBlk) continue;
           if (!s.label.empty()) {
-            for (size_t i = loopStack.size(); i-- > 0;) {
-              if (loopStack[i].label == s.label) { idx = i; break; }
-            }
+            if (loopStack[i].label == s.label) { idx = i; break; }
+          } else {
+            idx = i;
+            break;
           }
+        }
+        if (idx != SIZE_MAX) {
           runFinallyDownTo(loopStack[idx].finallyDepth);
           emitReleaseSpansDownTo(loopStack[idx].scopeDepth);
           if (!isTerminated()) {
-            mlir::Block *dest = (s.kind == "break") ? loopStack[idx].breakBlk : loopStack[idx].continueBlk;
+            mlir::Block *dest = isCont ? loopStack[idx].continueBlk : loopStack[idx].breakBlk;
             if (dest) mlir::cf::BranchOp::create(mb.b, loc(), dest);
           }
         }
@@ -4035,8 +4078,8 @@ struct MlirModuleBuilder {
       const auto &hf = prog.functions[i];
       if (hf.kind == "gpu_kernel") continue;
       FnLowerer fl(*this, hf, static_cast<uint32_t>(i));
-      if (!fl.build()) {
-        error = "[unified-mlir-build] failed lowering function '" + hf.name + "'";
+      if (!fl.build() || !error.empty()) {
+        if (error.empty()) error = "[unified-mlir-build] failed lowering function '" + hf.name + "'";
         return false;
       }
     }
