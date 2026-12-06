@@ -151,6 +151,7 @@ pub const TsfgEngine = struct {
             .jobs = jobs,
             .gpu_device = null,
         };
+        eng.hot.setEngineHandle(eng);
         try eng.rt.gc.registerHandleHook(.{
             .ctx = &eng.aot,
             .visit_fn = &AotExecState.visitRoots,
@@ -851,21 +852,20 @@ pub export fn tsfg_rt_call_hot(
         return 0;
     }
 
-    // 2. R09 HotReloadRuntime FunctionCell (Native DLL or Verified Bytecode tier)
+    // 2. R09 HotReloadRuntime FunctionCell (Native DLL or Verified Bytecode tier — arbitrary TsfgVal & closures!)
     if (eng.hot.cells.contains(fn_id)) {
-        const a0: i32 = if (argc >= 1 and args_ptr != null) args_ptr.?[0].asI32() else 0;
-        const a1: i32 = if (argc >= 2 and args_ptr != null) args_ptr.?[1].asI32() else 0;
-        const outcome = eng.hot.invokeI32(fn_id, a0, a1) catch {
-            eng.aot.setTrap(TRAP_INVALID_HANDLE);
-            return TRAP_INVALID_HANDLE;
-        };
-        if (outcome.status == .ok) {
-            if (out_val) |dst| dst.* = TsfgVal.fromI32(outcome.value);
+        const hot_args: []const hot_reload.TsfgVal = if (argc > 0 and args_ptr != null)
+            @as([*]const hot_reload.TsfgVal, @ptrCast(args_ptr.?))[0..argc]
+        else
+            &.{};
+        var hot_out: hot_reload.TsfgVal = hot_reload.TsfgVal.undef();
+        const rc = eng.hot.callHot(fn_id, env_obj, hot_args, &hot_out);
+        if (rc == 0) {
+            if (out_val) |dst| dst.* = @bitCast(hot_out);
             return 0;
         }
-        const tc: i32 = if (outcome.trap_code != 0) outcome.trap_code else TRAP_INVALID_HANDLE;
-        eng.aot.setTrap(tc);
-        return tc;
+        eng.aot.setTrap(rc);
+        return rc;
     }
 
     // 3. Loaded VM instance fallback by function index

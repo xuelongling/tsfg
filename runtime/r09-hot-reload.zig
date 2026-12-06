@@ -1165,7 +1165,6 @@ pub const HotReloadRuntime = struct {
         limits: vm.RequestLimits,
         out_str_utf8: ?*std.ArrayListUnmanaged(u8),
     ) ValCallOutcome {
-        _ = self;
         const aot = desc.aot_native orelse return .{
             .status = .execution_abort,
             .code = "r09-missing-aot-native",
@@ -1195,9 +1194,12 @@ pub const HotReloadRuntime = struct {
                     if (!vm_inst.global_init[gi]) continue;
                     const gv = vm_inst.globals[gi];
                     if (gv.tag == .string) {
-                        if (vm_inst.getString(gv)) |units| {
-                            const nh = aot.str_from_u16_fn(aot.ctx, units.ptr, @intCast(units.len));
-                            gset_fn(aot.ctx, @intCast(gi), @intFromEnum(bc.ValTag.string), nh);
+                        if (vm.VmInstance.getStringObj(gv)) |sobj| {
+                            if (rt_mod.stringDecodeU16Alloc(self.rt.allocator, sobj) catch null) |units| {
+                                defer self.rt.allocator.free(units);
+                                const nh = aot.str_from_u16_fn(aot.ctx, units.ptr, @intCast(units.len));
+                                gset_fn(aot.ctx, @intCast(gi), @intFromEnum(bc.ValTag.string), nh);
+                            }
                         }
                     } else if (gv.tag != .ref and gv.tag != .array and gv.tag != .span and gv.tag != .closure) {
                         gset_fn(aot.ctx, @intCast(gi), @intFromEnum(gv.tag), gv.payload);
@@ -1221,8 +1223,13 @@ pub const HotReloadRuntime = struct {
             }
             arg_tags[i] = args[i].tag;
             if (args[i].tag == @intFromEnum(bc.ValTag.string)) {
-                if (vm_inst.getString(.{ .tag = .string, .payload = args[i].payload })) |units| {
-                    arg_pays[i] = aot.str_from_u16_fn(aot.ctx, units.ptr, @intCast(units.len));
+                if (args[i].asObj()) |sobj| {
+                    if (rt_mod.stringDecodeU16Alloc(self.rt.allocator, sobj) catch null) |units| {
+                        defer self.rt.allocator.free(units);
+                        arg_pays[i] = aot.str_from_u16_fn(aot.ctx, units.ptr, @intCast(units.len));
+                    } else {
+                        arg_pays[i] = 0;
+                    }
                 } else {
                     arg_pays[i] = 0;
                 }
@@ -1323,11 +1330,14 @@ pub const HotReloadRuntime = struct {
                 };
             };
             if (out_str_utf8) |dst_buf| {
-                if (vm_inst.getString(sv)) |units| {
-                    const utf8 = std.unicode.utf16LeToUtf8Alloc(vm_inst.rt.allocator, units) catch null;
-                    if (utf8) |u8s| {
-                        defer vm_inst.rt.allocator.free(u8s);
-                        dst_buf.appendSlice(vm_inst.rt.allocator, u8s) catch {};
+                if (vm.VmInstance.getStringObj(sv)) |sobj| {
+                    if (rt_mod.stringDecodeU16Alloc(vm_inst.rt.allocator, sobj) catch null) |units| {
+                        defer vm_inst.rt.allocator.free(units);
+                        const utf8 = std.unicode.utf16LeToUtf8Alloc(vm_inst.rt.allocator, units) catch null;
+                        if (utf8) |u8s| {
+                            defer vm_inst.rt.allocator.free(u8s);
+                            dst_buf.appendSlice(vm_inst.rt.allocator, u8s) catch {};
+                        }
                     }
                 }
             }
@@ -2862,9 +2872,13 @@ pub const HotReloadRuntime = struct {
     }
 
     fn isBcModHeldByVmClosuresLocked(self: *const HotReloadRuntime, mod_ptr: *const bc.VerifiedModule) bool {
-        const vm_inst = self.attached_vm orelse return false;
-        for (vm_inst.closures.items) |cl| {
-            if (cl.owner_mod == mod_ptr) return true;
+        if (self.attached_vm == null) return false;
+        const raw_ptr = @intFromPtr(mod_ptr);
+        for (self.rt.gc.young.items) |o| {
+            if (o.kind == .closure_obj and o.scalars.len >= 2 and o.scalars[1] == raw_ptr) return true;
+        }
+        for (self.rt.gc.old.items) |o| {
+            if (o.kind == .closure_obj and o.scalars.len >= 2 and o.scalars[1] == raw_ptr) return true;
         }
         return false;
     }
