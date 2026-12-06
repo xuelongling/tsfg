@@ -1698,7 +1698,8 @@ function buildInlineConvHelperCode(convKind, rawSrcTy, rawDstTy) {
         '    bitS = bitS / 2;',
         '    bitD = bitD / 2;',
         '  }',
-        `  if (addHi) { res = res + ${dst.halfModStr}; }`,
+        `  const halfHi: ${dstTy} = ${dst.halfModStr};`,
+        '  if (addHi) { res = res + halfHi; }',
         '  return res;',
         '}',
       ].join('\n');
@@ -1774,12 +1775,19 @@ function buildInlineConvHelperCode(convKind, rawSrcTy, rawDstTy) {
       lines.push('  let neg: bool = false;');
       if (dst.signed) {
         lines.push(`  if (rem === ${src.minStr}) { return ${src.minStr}; }`);
+      } else {
+        lines.push(`  const halfD: ${dstTy} = ${dst.halfModStr};`);
       }
       lines.push('  if (rem < 0) {');
       lines.push('    neg = true;');
       lines.push(`    if (rem === ${src.minStr}) {`);
       const minAbsStr = String(BigInt(src.minStr) * -1n);
-      lines.push(dst.signed ? `      return ${src.minStr};` : `      return ${dst.bits === 64 ? '0' : `(${dst.modStr} - ${minAbsStr})`};`);
+      if (dst.signed) {
+        lines.push(`      return ${src.minStr};`);
+      } else {
+        lines.push(`      const minAbsD: ${dstTy} = ${minAbsStr};`);
+        lines.push('      return (halfD - minAbsD) + halfD;');
+      }
       lines.push('    }');
       lines.push('    rem = -rem;');
       lines.push('  }');
@@ -1794,11 +1802,7 @@ function buildInlineConvHelperCode(convKind, rawSrcTy, rawDstTy) {
       if (dst.signed) {
         lines.push('  if (neg) { return -res; }');
       } else {
-        const negWrapExpr = dst.bits === 64
-          ? '(9223372036854775808 - res) + 9223372036854775808'
-          : `modD - res`;
-        if (dst.bits !== 64) lines.push(`  const modD: ${dstTy} = ${dst.modStr};`);
-        lines.push(`  if (neg && res > 0) { return ${negWrapExpr}; }`);
+        lines.push('  if (neg && res > 0) { return (halfD - res) + halfD; }');
       }
       lines.push('  return res;');
       lines.push('}');
@@ -3560,6 +3564,7 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       }));
 
       const dtsOnlyRecords = loadedPkgRecords.filter((r) => r.hasDtsOnly);
+      const dtsRelTargets = dtsOnlyRecords.map((r) => r.relTarget);
       const dtsIfaceMapForV3 = new Map();
       const dtsV3CompanionFiles = [];
       for (const r of dtsOnlyRecords) {
@@ -3582,18 +3587,20 @@ export async function buildTsfgProject(projectDir, opts = {}) {
             });
             return { path: r.virtualPath, content };
           });
-        if (!forV3Flag) {
-          // Pass real `/src/__tpkg_<safeName>.d.ts` files for `.d.ts`-only `.tpkg` dependencies
-          for (const r of dtsOnlyRecords) {
-            out.push({ path: `/src/__tpkg_${r.safeName}.d.ts`, content: r.loaded.dtsDeclarations });
-          }
-        } else {
-          out.push(...dtsV3CompanionFiles);
-        }
+        // Go `--tsfg-hir-v1` has already strictly type-checked the untouched consumer against the real `.d.ts` files;
+        // pass the v3-compatible base-class companions into legacy `compileTsFilesToCoreAndR05` (works BOTH with and without `NODE_PATH`!).
+        out.push(...dtsV3CompanionFiles);
         return out;
       };
 
-      const primaryConcrete = concreteConsumerFiles.find((f) => f.path === rootVirtualPath);
+      const preparedConsumerFiles = dtsOnlyRecords.length > 0
+        ? concreteConsumerFiles.map((f) => ({
+            path: f.path,
+            content: lowerDtsOnlyImplementsForV3(f.content, f.path, dtsIfaceMapForV3, dtsRelTargets),
+          }))
+        : concreteConsumerFiles;
+
+      const primaryConcrete = preparedConsumerFiles.find((f) => f.path === rootVirtualPath);
       const detectedExports = extractConcreteExportedFunctions(primarySource.text, primarySource.rel);
       const entryNames = manifest.entryFunction
         ? [manifest.entryFunction]
@@ -3621,7 +3628,7 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       let compiled;
       try {
         compiled = compileTsFilesToCoreAndR05(
-          [...concreteConsumerFiles, ...buildConcreteDepFiles(false)],
+          [...preparedConsumerFiles, ...buildConcreteDepFiles(false)],
           compileOpts,
         );
       } catch (firstErr) {
@@ -3630,19 +3637,15 @@ export async function buildTsfgProject(projectDir, opts = {}) {
           msg.includes('ts-canonical-lower')
           || msg.includes('r03-array-facts-capability')
           || msg.includes('r03-array-facts-input')
-          || msg.includes('r03-typed-array-compatibility-context');
+          || msg.includes('r03-typed-array-compatibility-context')
+          || (dtsOnlyRecords.length > 0 && msg.includes('r05-ts-typecheck-error'));
         if (!isLegacyV3Limitation) throw firstErr;
         // Legacy `--program-facts-io-v3` fallback when `for` loops, `interface` decls, `.d.ts` deps,
-        // or inherited/`super.m()` methods appear without offline `typescript`:
-        const dtsRelTargets = dtsOnlyRecords.map((r) => r.relTarget);
-        const v3ConsumerFiles = concreteConsumerFiles.map((f) => {
-          let txt = stripInterfaceDeclsForV3(f.content, f.path);
-          if (dtsOnlyRecords.length > 0) {
-            txt = lowerDtsOnlyImplementsForV3(txt, f.path, dtsIfaceMapForV3, dtsRelTargets);
-          }
-          txt = desugarForLoopsForV3(txt);
-          return { path: f.path, content: txt };
-        });
+        // or inherited/`super.m()` methods appear:
+        const v3ConsumerFiles = preparedConsumerFiles.map((f) => ({
+          path: f.path,
+          content: desugarForLoopsForV3(stripInterfaceDeclsForV3(f.content, f.path)),
+        }));
         compiled = compileTsFilesToCoreAndR05(
           [...v3ConsumerFiles, ...buildConcreteDepFiles(true)],
           { ...compileOpts, disableCanonicalLower: true },

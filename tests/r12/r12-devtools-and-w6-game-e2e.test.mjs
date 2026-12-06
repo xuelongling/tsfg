@@ -1989,6 +1989,32 @@ test('R12 [R3-HIGH-1] forV3=false Convert Materialization: Unsigned->Signed Wrap
         assert.equal(vmJson.u32, 0x3f800000, 'f32ToU32Bits(1.0) MUST be 0x3f800000!');
       },
     },
+    {
+      name: 'wrapI32NegOneToU64',
+      src: 'export function wrapI32NegOneToU64(x: i32): u64 { return wrapU64(x); }\n',
+      args: ['-1'],
+      check: (vmJson) => {
+        assert.equal(vmJson.status, 'ok');
+        assert.equal(BigInt('0x' + vmJson.f64Bits), 18446744073709551615n, 'wrapU64(-1 as i32) MUST be 0xffffffffffffffff!');
+      },
+    },
+    {
+      name: 'wrapI32MinToU64',
+      src: 'export function wrapI32MinToU64(x: i32): u64 { return wrapU64(x); }\n',
+      args: ['-2147483648'],
+      check: (vmJson) => {
+        assert.equal(vmJson.status, 'ok');
+        assert.equal(BigInt('0x' + vmJson.f64Bits), 18446744071562067968n, 'wrapU64(-2147483648 as i32) MUST be 0xffffffff80000000!');
+      },
+    },
+    {
+      name: 'wrapI64MinToU64',
+      src: 'export function wrapI64MinToU64(): u64 { const m: i64 = -9223372036854775808; return wrapU64(m); }\n',
+      check: (vmJson) => {
+        assert.equal(vmJson.status, 'ok');
+        assert.equal(BigInt('0x' + vmJson.f64Bits), 9223372036854775808n, 'wrapU64(minInt(i64)) MUST be 0x8000000000000000!');
+      },
+    },
   ];
 
   for (const tc of cases) {
@@ -1998,7 +2024,7 @@ test('R12 [R3-HIGH-1] forV3=false Convert Materialization: Unsigned->Signed Wrap
       { name: tc.name, version: '1.0.0', digest: 'd', hirProgram: hirResp.program, genericTemplates: [] },
       { forV3: false, includeGenericTemplates: false },
     );
-    assert.doesNotMatch(mat, /\b(?:toI64|toI32|toI8|toF32|wrapI8|f32ToU32Bits)\s*\(/, `${tc.name} MUST NOT leak undeclared prelude conversion calls under forV3=false!`);
+    assert.doesNotMatch(mat, /\b(?:toI64|toI32|toI8|toF32|wrapI8|wrapU64|f32ToU32Bits)\s*\(/, `${tc.name} MUST NOT leak undeclared prelude conversion calls under forV3=false!`);
     const compiled = compileTsFilesToCoreAndR05(
       [{ path: `/src/${tc.name}.ts`, content: mat }],
       { rootFile: `/src/${tc.name}.ts`, entries: [tc.name], entry: tc.name, disableCanonicalLower: true },
