@@ -5,7 +5,8 @@
 // scoped typed variable inspection, live expression evaluation, real `tsfg-r05-vm.exe`
 // verification & Win32 QPC Chrome Trace profiling, and Windows `.pdb` AOT verification).
 import { createHash } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
 import { validateAbiArtifact } from '../../compiler/r04-abi.mjs';
 import { validateTmetaArtifact } from '../../compiler/r04-protocols.mjs';
 import { compileTsSourceToR05Bytecode, runTsOnR05ZigVm } from '../../compiler/r05-ts-driver.mjs';
@@ -468,6 +469,74 @@ function asNum(tv) {
   return Number(tv.val ?? 0);
 }
 
+function asI32(tv) {
+  if (!tv) return 0;
+  if (tv.tag === 'i64' || tv.tag === 'u64') return Number(BigInt.asIntN(32, tv.val));
+  if (tv.tag === 'bool') return tv.val ? 1 : 0;
+  return Number(tv.val ?? 0) | 0;
+}
+
+function asU32(tv) {
+  if (!tv) return 0;
+  if (tv.tag === 'i64' || tv.tag === 'u64') return Number(BigInt.asUintN(32, tv.val));
+  if (tv.tag === 'bool') return tv.val ? 1 : 0;
+  return Number(tv.val ?? 0) >>> 0;
+}
+
+function asI64(tv) {
+  if (!tv) return 0n;
+  if (tv.tag === 'i64' || tv.tag === 'u64') return BigInt.asIntN(64, tv.val);
+  if (tv.tag === 'u32') return BigInt(tv.val >>> 0);
+  if (tv.tag === 'bool') return tv.val ? 1n : 0n;
+  if (tv.tag === 'f64' || tv.tag === 'f32') {
+    const n = Number(tv.val ?? 0);
+    if (!Number.isFinite(n)) return 0n;
+    return BigInt.asIntN(64, BigInt(Math.trunc(n)));
+  }
+  return BigInt(Number(tv.val ?? 0) | 0);
+}
+
+function asU64(tv) {
+  if (!tv) return 0n;
+  if (tv.tag === 'u64' || tv.tag === 'i64') return BigInt.asUintN(64, tv.val);
+  if (tv.tag === 'u32') return BigInt(tv.val >>> 0);
+  if (tv.tag === 'bool') return tv.val ? 1n : 0n;
+  if (tv.tag === 'f64' || tv.tag === 'f32') {
+    const n = Number(tv.val ?? 0);
+    if (!Number.isFinite(n)) return 0n;
+    return BigInt.asUintN(64, BigInt(Math.trunc(n)));
+  }
+  return BigInt.asUintN(64, BigInt(Number(tv.val ?? 0) | 0));
+}
+
+function asF32(tv) {
+  if (!tv) return 0;
+  if (tv.tag === 'f32') return Math.fround(tv.val);
+  return Math.fround(asNum(tv));
+}
+
+function mapKeyFor(tv) {
+  if (!tv) return 'undefined:';
+  return `${tv.tag}:${String(tv.val)}`;
+}
+
+function hasLoneSurrogate(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= s.length) return true;
+      const next = s.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i += 1;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const I64_MIN = -(1n << 63n);
+
 function formatTypedVal(tv, heap) {
   if (!tv || tv.tag === 'undefined') return { value: 'undefined', type: 'undefined', varRef: 0 };
   if (tv.tag === 'null') return { value: 'null', type: 'null', varRef: 0 };
@@ -502,7 +571,7 @@ function formatTypedVal(tv, heap) {
  * and live expression `evaluate`, cross-verified against live `tsfg-r05-vm.exe` + Win32 QPC trace!
  */
 export class InteractiveVmSession {
-  constructor({ file, sourceText, compiled, entry, args = [], fuel = 100_000, vmVerification = null }) {
+  constructor({ file, sourceText, compiled, entry, args = [], fuel = 100_000, vmVerification = null, hostCapabilities = null, additionalSources = null }) {
     this.file = file;
     this.sourceText = sourceText ?? '';
     this.compiled = compiled;
@@ -519,11 +588,48 @@ export class InteractiveVmSession {
     this.instructionsExecuted = 0;
     this.vmVerification = vmVerification;
     this.trace = vmVerification?.trace ?? null;
+    this.hostCapabilities = hostCapabilities instanceof Map ? hostCapabilities : new Map();
 
-    // Resolve function names & parameter names from compiled HIR + exportsByName
+    this.sourcesByPath = new Map();
+    this.sourcesByPath.set(this._normFile(this.file), this.sourceText);
+    if (additionalSources instanceof Map) {
+      for (const [sp, txt] of additionalSources.entries()) {
+        this.sourcesByPath.set(this._normFile(sp), txt);
+      }
+    } else if (additionalSources && typeof additionalSources === 'object') {
+      for (const [sp, txt] of Object.entries(additionalSources)) {
+        this.sourcesByPath.set(this._normFile(sp), txt);
+      }
+    }
+
+    const resolveSourceFile = (rawPath) => {
+      if (!rawPath) return this.file;
+      const normRaw = String(rawPath).replaceAll('\\', '/');
+      if (normRaw === '/src/main.ts' || path.basename(normRaw) === path.basename(String(this.file ?? ''))) {
+        return this.file;
+      }
+      if (normRaw.startsWith('/src/') && this.file && !String(this.file).startsWith('/src/')) {
+        const candidate = path.resolve(path.dirname(this.file), normRaw.slice(5));
+        if (existsSync(candidate)) {
+          const normCand = this._normFile(candidate);
+          if (!this.sourcesByPath.has(normCand)) {
+            try {
+              this.sourcesByPath.set(normCand, readFileSync(candidate, 'utf8'));
+            } catch {
+              // ignore unreadable auxiliary source
+            }
+          }
+          return candidate;
+        }
+      }
+      return rawPath;
+    };
+
+    // Resolve function names, parameter names & per-function source file paths from compiled HIR + exportsByName
     this.fnMeta = this.decoded.functions.map((f, idx) => {
       let name = f.name ?? `fn_${idx}`;
       let paramNames = [];
+      let sourceFile = this.file;
       for (const [expName, expIdx] of compiled.exportsByName.entries()) {
         if (expIdx === idx) name = expName;
       }
@@ -533,12 +639,16 @@ export class InteractiveVmSession {
       if (hirFn) {
         if (hirFn.name) name = hirFn.name;
         paramNames = (hirFn.parameters ?? hirFn.params ?? []).map((p) => p.name);
+        const rawSrc = hirFn.sourcePath ?? hirFn.sourceFile ?? hirFn.file ?? hirFn.modulePath ?? null;
+        if (rawSrc) sourceFile = resolveSourceFile(rawSrc);
       }
-      return { fnIdx: idx, name, paramNames };
+      return { fnIdx: idx, name, paramNames, sourceFile };
     });
 
     // Live VM heap & global state
     this.globals = Array.from({ length: this.decoded.globalCount }, () => tvUndef());
+    this.globalInit = Array.from({ length: this.decoded.globalCount }, () => false);
+    this.typeTableById = new Map((this.decoded.typeTable ?? []).map((t) => [t.numericTypeId, t]));
     this.heap = {
       nextObjId: 1,
       nextArrId: 1,
@@ -568,6 +678,10 @@ export class InteractiveVmSession {
     return String(f ?? '').replaceAll('\\', '/').toLowerCase();
   }
 
+  _sourceTextForFile(filePath) {
+    return this.sourcesByPath.get(this._normFile(filePath)) ?? this.sourceText;
+  }
+
   setBreakpointsForFile(filePath, lines) {
     const key = this._normFile(filePath);
     const lineSet = new Set(lines.map((l) => Number(l)).filter((l) => Number.isFinite(l) && l > 0));
@@ -575,8 +689,8 @@ export class InteractiveVmSession {
     return [...lineSet].sort((a, b) => a - b);
   }
 
-  _isBreakpointLine(line) {
-    const set = this.breakpointsByFile.get(this._normFile(this.file));
+  _isBreakpointLine(line, sourceFile = this.file) {
+    const set = this.breakpointsByFile.get(this._normFile(sourceFile));
     return Boolean(set && set.has(line));
   }
 
@@ -587,16 +701,17 @@ export class InteractiveVmSession {
   _frameLineCol(frame) {
     if (!frame) return { line: 1, col: 1 };
     const fn = this.decoded.functions[frame.fnIdx];
+    const srcText = this._sourceTextForFile(frame.sourceFile);
     const ins = fn.instructions[Math.min(frame.pc, fn.instructions.length - 1)];
-    if (!ins || !this.sourceText) return { line: 1, col: 1 };
+    if (!ins || !srcText) return { line: 1, col: 1 };
     if (ins.span.start === 0 && ins.span.end <= 1) {
       // Fall forward to first instruction in same function with a real source span
       for (let p = frame.pc; p < fn.instructions.length; p++) {
         const sp = fn.instructions[p].span;
-        if (sp.start > 0 || sp.end > 1) return offsetToLineCol(this.sourceText, sp.start);
+        if (sp.start > 0 || sp.end > 1) return offsetToLineCol(srcText, sp.start);
       }
     }
-    return offsetToLineCol(this.sourceText, ins.span.start);
+    return offsetToLineCol(srcText, ins.span.start);
   }
 
   _pushFrame(fnIdx, argVals, returnDstReg = null) {
@@ -611,6 +726,7 @@ export class InteractiveVmSession {
       fnIdx,
       functionName: meta.name,
       paramNames: meta.paramNames,
+      sourceFile: meta.sourceFile ?? this.file,
       pc: 0,
       regs,
       returnDstReg,
@@ -623,10 +739,11 @@ export class InteractiveVmSession {
     return frame;
   }
 
-  _discoverAssignedVarName(span) {
-    if (!this.sourceText || !span || (span.start === 0 && span.end <= 1)) return null;
-    const lc = offsetToLineCol(this.sourceText, span.start);
-    const lineText = this.sourceText.split(/\r?\n/)[lc.line - 1] ?? '';
+  _discoverAssignedVarName(span, sourceFile = this.file) {
+    const srcText = this._sourceTextForFile(sourceFile);
+    if (!srcText || !span || (span.start === 0 && span.end <= 1)) return null;
+    const lc = offsetToLineCol(srcText, span.start);
+    const lineText = srcText.split(/\r?\n/)[lc.line - 1] ?? '';
     const decl = lineText.match(/\b(?:const|let|var)\s+([A-Za-z_]\w*)\b/);
     if (decl) return decl[1];
     const assign = lineText.match(/^\s*([A-Za-z_]\w*)\s*=/);
@@ -636,7 +753,7 @@ export class InteractiveVmSession {
 
   _recordDstVarBinding(frame, dstReg, span) {
     if (dstReg < frame.paramNames.length) return;
-    const varName = this._discoverAssignedVarName(span);
+    const varName = this._discoverAssignedVarName(span, frame.sourceFile);
     if (varName && !frame.paramNames.includes(varName)) {
       frame.localVarBindings.set(varName, dstReg);
     }
@@ -686,12 +803,26 @@ export class InteractiveVmSession {
     switch (op) {
       case 'nop':
       case 'gc_safepoint':
-      case 'mark_uninit':
-      case 'mark_init':
         frame.pc += 1;
         return { status: 'ok' };
+      case 'mark_uninit': {
+        if (regs[ins.a].tag === 'ref') {
+          const obj = this.heap.objects.get(regs[ins.a].val);
+          if (obj) obj.initialized = false;
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'mark_init': {
+        if (regs[ins.a].tag === 'ref') {
+          const obj = this.heap.objects.get(regs[ins.a].val);
+          if (obj) obj.initialized = true;
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
       case 'fuel':
-        if (this.fuelRemaining === 0) return this._trap('r05-fuel-exhausted');
+        if (this.fuelRemaining === 0) return this._trap('r01-t-fuel');
         this.fuelRemaining -= 1;
         this.fuelConsumed += 1;
         frame.pc += 1;
@@ -702,7 +833,7 @@ export class InteractiveVmSession {
         frame.pc += 1;
         return { status: 'ok' };
       case 'const_u32':
-        regs[ins.dst] = tvU32(ins.imm32);
+        regs[ins.dst] = tvU32(ins.imm32 >>> 0);
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
         return { status: 'ok' };
@@ -726,7 +857,7 @@ export class InteractiveVmSession {
         return { status: 'ok' };
       case 'const_f32': {
         const tmp = Buffer.allocUnsafe(4);
-        tmp.writeInt32LE(ins.imm32, 0);
+        tmp.writeInt32LE(ins.imm32 | 0, 0);
         regs[ins.dst] = tvF32(tmp.readFloatLE(0));
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
@@ -758,82 +889,255 @@ export class InteractiveVmSession {
         return { status: 'ok' };
       // i32 arithmetic & comparisons
       case 'add_i32':
-        regs[ins.dst] = tvI32((asNum(regs[ins.a]) | 0) + (asNum(regs[ins.b]) | 0));
+        regs[ins.dst] = tvI32((asI32(regs[ins.a]) + asI32(regs[ins.b])) | 0);
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
         return { status: 'ok' };
       case 'sub_i32':
-        regs[ins.dst] = tvI32((asNum(regs[ins.a]) | 0) - (asNum(regs[ins.b]) | 0));
+        regs[ins.dst] = tvI32((asI32(regs[ins.a]) - asI32(regs[ins.b])) | 0);
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
         return { status: 'ok' };
       case 'mul_i32':
-        regs[ins.dst] = tvI32(Math.imul(asNum(regs[ins.a]) | 0, asNum(regs[ins.b]) | 0));
+        regs[ins.dst] = tvI32(Math.imul(asI32(regs[ins.a]), asI32(regs[ins.b])));
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
         return { status: 'ok' };
       case 'div_i32': {
-        const a = asNum(regs[ins.a]) | 0;
-        const b = asNum(regs[ins.b]) | 0;
-        if (b === 0) return this._trap('r01-t-div-zero');
+        const a = asI32(regs[ins.a]);
+        const b = asI32(regs[ins.b]);
+        if (b === 0) return this._trap('r01-t-divide-zero');
         regs[ins.dst] = tvI32(a === -2147483648 && b === -1 ? -2147483648 : Math.trunc(a / b));
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
         return { status: 'ok' };
       }
       case 'rem_i32': {
-        const a = asNum(regs[ins.a]) | 0;
-        const b = asNum(regs[ins.b]) | 0;
-        if (b === 0) return this._trap('r01-t-div-zero');
+        const a = asI32(regs[ins.a]);
+        const b = asI32(regs[ins.b]);
+        if (b === 0) return this._trap('r01-t-remainder-zero');
         regs[ins.dst] = tvI32(a === -2147483648 && b === -1 ? 0 : a % b);
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
         return { status: 'ok' };
       }
       case 'neg_i32':
-        regs[ins.dst] = tvI32(-(asNum(regs[ins.a]) | 0));
+        regs[ins.dst] = tvI32((-asI32(regs[ins.a])) | 0);
         frame.pc += 1;
         return { status: 'ok' };
       case 'bit_and':
-        regs[ins.dst] = tvI32((asNum(regs[ins.a]) | 0) & (asNum(regs[ins.b]) | 0));
+        regs[ins.dst] = tvI32(asI32(regs[ins.a]) & asI32(regs[ins.b]));
         frame.pc += 1;
         return { status: 'ok' };
       case 'bit_or':
-        regs[ins.dst] = tvI32((asNum(regs[ins.a]) | 0) | (asNum(regs[ins.b]) | 0));
+        regs[ins.dst] = tvI32(asI32(regs[ins.a]) | asI32(regs[ins.b]));
         frame.pc += 1;
         return { status: 'ok' };
       case 'bit_xor':
-        regs[ins.dst] = tvI32((asNum(regs[ins.a]) | 0) ^ (asNum(regs[ins.b]) | 0));
+        regs[ins.dst] = tvI32(asI32(regs[ins.a]) ^ asI32(regs[ins.b]));
         frame.pc += 1;
         return { status: 'ok' };
       case 'bit_not':
-        regs[ins.dst] = tvI32(~(asNum(regs[ins.a]) | 0));
+        regs[ins.dst] = tvI32(~asI32(regs[ins.a]));
         frame.pc += 1;
         return { status: 'ok' };
       case 'shl_i32':
       case 'shr_i32':
       case 'ushr_i32': {
-        const s = asNum(regs[ins.b]) | 0;
-        if (s < 0 || s >= 32) return this._trap('r01-t-shift-range');
-        const a = asNum(regs[ins.a]) | 0;
+        const s = asI32(regs[ins.b]) & 31;
+        const a = asI32(regs[ins.a]);
         regs[ins.dst] = op === 'shl_i32' ? tvI32(a << s) : op === 'shr_i32' ? tvI32(a >> s) : tvI32(a >>> s);
         frame.pc += 1;
         return { status: 'ok' };
       }
       case 'lt_i32':
-        regs[ins.dst] = tvBool((asNum(regs[ins.a]) | 0) < (asNum(regs[ins.b]) | 0));
+        regs[ins.dst] = tvBool(asI32(regs[ins.a]) < asI32(regs[ins.b]));
         frame.pc += 1;
         return { status: 'ok' };
       case 'le_i32':
-        regs[ins.dst] = tvBool((asNum(regs[ins.a]) | 0) <= (asNum(regs[ins.b]) | 0));
+        regs[ins.dst] = tvBool(asI32(regs[ins.a]) <= asI32(regs[ins.b]));
         frame.pc += 1;
         return { status: 'ok' };
       case 'gt_i32':
-        regs[ins.dst] = tvBool((asNum(regs[ins.a]) | 0) > (asNum(regs[ins.b]) | 0));
+        regs[ins.dst] = tvBool(asI32(regs[ins.a]) > asI32(regs[ins.b]));
         frame.pc += 1;
         return { status: 'ok' };
       case 'ge_i32':
-        regs[ins.dst] = tvBool((asNum(regs[ins.a]) | 0) >= (asNum(regs[ins.b]) | 0));
+        regs[ins.dst] = tvBool(asI32(regs[ins.a]) >= asI32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      // i64 arithmetic & comparisons
+      case 'add_i64':
+        regs[ins.dst] = tvI64(asI64(regs[ins.a]) + asI64(regs[ins.b]));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'sub_i64':
+        regs[ins.dst] = tvI64(asI64(regs[ins.a]) - asI64(regs[ins.b]));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'mul_i64':
+        regs[ins.dst] = tvI64(asI64(regs[ins.a]) * asI64(regs[ins.b]));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'div_i64': {
+        const a = asI64(regs[ins.a]);
+        const b = asI64(regs[ins.b]);
+        if (b === 0n) return this._trap('r01-t-divide-zero');
+        regs[ins.dst] = tvI64(a === I64_MIN && b === -1n ? I64_MIN : a / b);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'rem_i64': {
+        const a = asI64(regs[ins.a]);
+        const b = asI64(regs[ins.b]);
+        if (b === 0n) return this._trap('r01-t-remainder-zero');
+        regs[ins.dst] = tvI64(a === I64_MIN && b === -1n ? 0n : a % b);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'shl_i64': {
+        const s = asU64(regs[ins.b]) & 63n;
+        regs[ins.dst] = tvI64(asI64(regs[ins.a]) << s);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'shr_i64': {
+        const s = asU64(regs[ins.b]) & 63n;
+        regs[ins.dst] = tvI64(asI64(regs[ins.a]) >> s);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'ushr_i64': {
+        const s = asU64(regs[ins.b]) & 63n;
+        regs[ins.dst] = tvI64(asU64(regs[ins.a]) >> s);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'lt_i64':
+        regs[ins.dst] = tvBool(asI64(regs[ins.a]) < asI64(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'le_i64':
+        regs[ins.dst] = tvBool(asI64(regs[ins.a]) <= asI64(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'gt_i64':
+        regs[ins.dst] = tvBool(asI64(regs[ins.a]) > asI64(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'ge_i64':
+        regs[ins.dst] = tvBool(asI64(regs[ins.a]) >= asI64(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      // u32 & u64 arithmetic & comparisons
+      case 'div_u32': {
+        const b = asU32(regs[ins.b]);
+        if (b === 0) return this._trap('r01-t-divide-zero');
+        regs[ins.dst] = tvU32(Math.trunc(asU32(regs[ins.a]) / b));
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'rem_u32': {
+        const b = asU32(regs[ins.b]);
+        if (b === 0) return this._trap('r01-t-remainder-zero');
+        regs[ins.dst] = tvU32(asU32(regs[ins.a]) % b);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'lt_u32':
+        regs[ins.dst] = tvBool(asU32(regs[ins.a]) < asU32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'le_u32':
+        regs[ins.dst] = tvBool(asU32(regs[ins.a]) <= asU32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'gt_u32':
+        regs[ins.dst] = tvBool(asU32(regs[ins.a]) > asU32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'ge_u32':
+        regs[ins.dst] = tvBool(asU32(regs[ins.a]) >= asU32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'div_u64': {
+        const b = asU64(regs[ins.b]);
+        if (b === 0n) return this._trap('r01-t-divide-zero');
+        regs[ins.dst] = tvU64(asU64(regs[ins.a]) / b);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'rem_u64': {
+        const b = asU64(regs[ins.b]);
+        if (b === 0n) return this._trap('r01-t-remainder-zero');
+        regs[ins.dst] = tvU64(asU64(regs[ins.a]) % b);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'lt_u64':
+        regs[ins.dst] = tvBool(asU64(regs[ins.a]) < asU64(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'le_u64':
+        regs[ins.dst] = tvBool(asU64(regs[ins.a]) <= asU64(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'gt_u64':
+        regs[ins.dst] = tvBool(asU64(regs[ins.a]) > asU64(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'ge_u64':
+        regs[ins.dst] = tvBool(asU64(regs[ins.a]) >= asU64(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      // f32 arithmetic & comparisons
+      case 'add_f32':
+        regs[ins.dst] = tvF32(asF32(regs[ins.a]) + asF32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'sub_f32':
+        regs[ins.dst] = tvF32(asF32(regs[ins.a]) - asF32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'mul_f32':
+        regs[ins.dst] = tvF32(asF32(regs[ins.a]) * asF32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'div_f32':
+        regs[ins.dst] = tvF32(asF32(regs[ins.a]) / asF32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'rem_f32':
+        regs[ins.dst] = tvF32(asF32(regs[ins.a]) % asF32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'neg_f32':
+        regs[ins.dst] = tvF32(-asF32(regs[ins.a]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'lt_f32':
+        regs[ins.dst] = tvBool(asF32(regs[ins.a]) < asF32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'le_f32':
+        regs[ins.dst] = tvBool(asF32(regs[ins.a]) <= asF32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'gt_f32':
+        regs[ins.dst] = tvBool(asF32(regs[ins.a]) > asF32(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      case 'ge_f32':
+        regs[ins.dst] = tvBool(asF32(regs[ins.a]) >= asF32(regs[ins.b]));
         frame.pc += 1;
         return { status: 'ok' };
       // f64 arithmetic
@@ -873,13 +1177,15 @@ export class InteractiveVmSession {
         regs[ins.dst] = tvBool(asNum(regs[ins.a]) >= asNum(regs[ins.b]));
         frame.pc += 1;
         return { status: 'ok' };
-      // Dynamic numeric / string arithmetic
+      // Dynamic numeric / string arithmetic (exact r05-vm.zig parity!)
       case 'add_dyn': {
         const ra = regs[ins.a];
         const rb = regs[ins.b];
         if (ra.tag === 'string' && rb.tag === 'string') regs[ins.dst] = tvStr(ra.val + rb.val);
-        else if (ra.tag === 'i32' && rb.tag === 'i32') regs[ins.dst] = tvI32((ra.val | 0) + (rb.val | 0));
-        else regs[ins.dst] = tvF64(asNum(ra) + asNum(rb));
+        else if (ra.tag === 'f64' || rb.tag === 'f64') regs[ins.dst] = tvF64(asNum(ra) + asNum(rb));
+        else if (ra.tag === 'f32' || rb.tag === 'f32') regs[ins.dst] = tvF32(asF32(ra) + asF32(rb));
+        else if (ra.tag === 'i64' || rb.tag === 'i64') regs[ins.dst] = tvI64(asI64(ra) + asI64(rb));
+        else regs[ins.dst] = tvI32((asI32(ra) + asI32(rb)) | 0);
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
         return { status: 'ok' };
@@ -887,7 +1193,10 @@ export class InteractiveVmSession {
       case 'sub_dyn': {
         const ra = regs[ins.a];
         const rb = regs[ins.b];
-        regs[ins.dst] = ra.tag === 'i32' && rb.tag === 'i32' ? tvI32((ra.val | 0) - (rb.val | 0)) : tvF64(asNum(ra) - asNum(rb));
+        if (ra.tag === 'f64' || rb.tag === 'f64') regs[ins.dst] = tvF64(asNum(ra) - asNum(rb));
+        else if (ra.tag === 'f32' || rb.tag === 'f32') regs[ins.dst] = tvF32(asF32(ra) - asF32(rb));
+        else if (ra.tag === 'i64' || rb.tag === 'i64') regs[ins.dst] = tvI64(asI64(ra) - asI64(rb));
+        else regs[ins.dst] = tvI32((asI32(ra) - asI32(rb)) | 0);
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
         return { status: 'ok' };
@@ -895,7 +1204,10 @@ export class InteractiveVmSession {
       case 'mul_dyn': {
         const ra = regs[ins.a];
         const rb = regs[ins.b];
-        regs[ins.dst] = ra.tag === 'i32' && rb.tag === 'i32' ? tvI32(Math.imul(ra.val | 0, rb.val | 0)) : tvF64(asNum(ra) * asNum(rb));
+        if (ra.tag === 'f64' || rb.tag === 'f64') regs[ins.dst] = tvF64(asNum(ra) * asNum(rb));
+        else if (ra.tag === 'f32' || rb.tag === 'f32') regs[ins.dst] = tvF32(asF32(ra) * asF32(rb));
+        else if (ra.tag === 'i64' || rb.tag === 'i64') regs[ins.dst] = tvI64(asI64(ra) * asI64(rb));
+        else regs[ins.dst] = tvI32(Math.imul(asI32(ra), asI32(rb)));
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
         return { status: 'ok' };
@@ -903,11 +1215,20 @@ export class InteractiveVmSession {
       case 'div_dyn': {
         const ra = regs[ins.a];
         const rb = regs[ins.b];
-        if (ra.tag === 'i32' && rb.tag === 'i32') {
-          if ((rb.val | 0) === 0) return this._trap('r01-t-div-zero');
-          regs[ins.dst] = tvI32(Math.trunc((ra.val | 0) / (rb.val | 0)));
-        } else {
+        if (ra.tag === 'f64' || rb.tag === 'f64') {
           regs[ins.dst] = tvF64(asNum(ra) / asNum(rb));
+        } else if (ra.tag === 'f32' || rb.tag === 'f32') {
+          regs[ins.dst] = tvF32(asF32(ra) / asF32(rb));
+        } else if (ra.tag === 'i64' || rb.tag === 'i64') {
+          const a = asI64(ra);
+          const b = asI64(rb);
+          if (b === 0n) return this._trap('r01-t-divide-zero');
+          regs[ins.dst] = tvI64(a === I64_MIN && b === -1n ? I64_MIN : a / b);
+        } else {
+          const a = asI32(ra);
+          const b = asI32(rb);
+          if (b === 0) return this._trap('r01-t-divide-zero');
+          regs[ins.dst] = tvI32(a === -2147483648 && b === -1 ? -2147483648 : Math.trunc(a / b));
         }
         frame.pc += 1;
         return { status: 'ok' };
@@ -915,40 +1236,98 @@ export class InteractiveVmSession {
       case 'rem_dyn': {
         const ra = regs[ins.a];
         const rb = regs[ins.b];
-        if (ra.tag === 'i32' && rb.tag === 'i32') {
-          if ((rb.val | 0) === 0) return this._trap('r01-t-div-zero');
-          regs[ins.dst] = tvI32((ra.val | 0) % (rb.val | 0));
-        } else {
+        if (ra.tag === 'f64' || rb.tag === 'f64') {
           regs[ins.dst] = tvF64(asNum(ra) % asNum(rb));
+        } else if (ra.tag === 'f32' || rb.tag === 'f32') {
+          regs[ins.dst] = tvF32(asF32(ra) % asF32(rb));
+        } else if (ra.tag === 'u32' || rb.tag === 'u32') {
+          const b = asU32(rb);
+          if (b === 0) return this._trap('r01-t-remainder-zero');
+          regs[ins.dst] = tvU32(asU32(ra) % b);
+        } else if (ra.tag === 'i64' || rb.tag === 'i64') {
+          const a = asI64(ra);
+          const b = asI64(rb);
+          if (b === 0n) return this._trap('r01-t-remainder-zero');
+          regs[ins.dst] = tvI64(a === I64_MIN && b === -1n ? 0n : a % b);
+        } else {
+          const a = asI32(ra);
+          const b = asI32(rb);
+          if (b === 0) return this._trap('r01-t-remainder-zero');
+          regs[ins.dst] = tvI32(a === -2147483648 && b === -1 ? 0 : a % b);
         }
         frame.pc += 1;
         return { status: 'ok' };
       }
-      case 'lt_dyn':
-        regs[ins.dst] = tvBool(asNum(regs[ins.a]) < asNum(regs[ins.b]));
+      case 'lt_dyn': {
+        const ra = regs[ins.a];
+        const rb = regs[ins.b];
+        const res = (ra.tag === 'f64' || rb.tag === 'f64')
+          ? asNum(ra) < asNum(rb)
+          : (ra.tag === 'f32' || rb.tag === 'f32')
+            ? asF32(ra) < asF32(rb)
+            : (ra.tag === 'i64' || rb.tag === 'i64')
+              ? asI64(ra) < asI64(rb)
+              : asI32(ra) < asI32(rb);
+        regs[ins.dst] = tvBool(res);
         frame.pc += 1;
         return { status: 'ok' };
-      case 'le_dyn':
-        regs[ins.dst] = tvBool(asNum(regs[ins.a]) <= asNum(regs[ins.b]));
+      }
+      case 'le_dyn': {
+        const ra = regs[ins.a];
+        const rb = regs[ins.b];
+        const res = (ra.tag === 'f64' || rb.tag === 'f64')
+          ? asNum(ra) <= asNum(rb)
+          : (ra.tag === 'f32' || rb.tag === 'f32')
+            ? asF32(ra) <= asF32(rb)
+            : (ra.tag === 'i64' || rb.tag === 'i64')
+              ? asI64(ra) <= asI64(rb)
+              : asI32(ra) <= asI32(rb);
+        regs[ins.dst] = tvBool(res);
         frame.pc += 1;
         return { status: 'ok' };
-      case 'gt_dyn':
-        regs[ins.dst] = tvBool(asNum(regs[ins.a]) > asNum(regs[ins.b]));
+      }
+      case 'gt_dyn': {
+        const ra = regs[ins.a];
+        const rb = regs[ins.b];
+        const res = (ra.tag === 'f64' || rb.tag === 'f64')
+          ? asNum(ra) > asNum(rb)
+          : (ra.tag === 'f32' || rb.tag === 'f32')
+            ? asF32(ra) > asF32(rb)
+            : (ra.tag === 'i64' || rb.tag === 'i64')
+              ? asI64(ra) > asI64(rb)
+              : asI32(ra) > asI32(rb);
+        regs[ins.dst] = tvBool(res);
         frame.pc += 1;
         return { status: 'ok' };
-      case 'ge_dyn':
-        regs[ins.dst] = tvBool(asNum(regs[ins.a]) >= asNum(regs[ins.b]));
+      }
+      case 'ge_dyn': {
+        const ra = regs[ins.a];
+        const rb = regs[ins.b];
+        const res = (ra.tag === 'f64' || rb.tag === 'f64')
+          ? asNum(ra) >= asNum(rb)
+          : (ra.tag === 'f32' || rb.tag === 'f32')
+            ? asF32(ra) >= asF32(rb)
+            : (ra.tag === 'i64' || rb.tag === 'i64')
+              ? asI64(ra) >= asI64(rb)
+              : asI32(ra) >= asI32(rb);
+        regs[ins.dst] = tvBool(res);
         frame.pc += 1;
         return { status: 'ok' };
-      case 'neg_dyn':
-        regs[ins.dst] = regs[ins.a].tag === 'i32' ? tvI32(-regs[ins.a].val) : tvF64(-asNum(regs[ins.a]));
+      }
+      case 'neg_dyn': {
+        const v = regs[ins.a];
+        if (v.tag === 'f64') regs[ins.dst] = tvF64(-asNum(v));
+        else if (v.tag === 'f32') regs[ins.dst] = tvF32(-asF32(v));
+        else if (v.tag === 'i64') regs[ins.dst] = tvI64(-asI64(v));
+        else regs[ins.dst] = tvI32((-asI32(v)) | 0);
         frame.pc += 1;
         return { status: 'ok' };
+      }
       case 'strict_eq': {
         const ra = regs[ins.a];
         const rb = regs[ins.b];
         const eq = ra.tag === rb.tag && ra.val === rb.val;
-        regs[ins.dst] = tvBool(ins.imm32 === 1 ? !eq : eq);
+        regs[ins.dst] = tvBool(ins.imm32 !== 0 ? !eq : eq);
         frame.pc += 1;
         return { status: 'ok' };
       }
@@ -958,8 +1337,9 @@ export class InteractiveVmSession {
         return { status: 'ok' };
       case 'narrow_i32': {
         const ra = regs[ins.a];
-        if (ra.tag === 'undefined' || ra.tag === 'null') return this._trap('r01-t-narrow');
-        regs[ins.dst] = tvI32(asNum(ra) | 0);
+        if (ra.tag === 'undefined') return this._trap('r01-t-undefined-numeric');
+        if (ra.tag !== 'i32') return this._trap('r01-t-narrow');
+        regs[ins.dst] = ra;
         frame.pc += 1;
         return { status: 'ok' };
       }
@@ -975,7 +1355,7 @@ export class InteractiveVmSession {
         frame.pc += 1;
         return { status: 'ok' };
       case 'int_wrap': {
-        const v = asNum(regs[ins.a]) | 0;
+        const v = asI32(regs[ins.a]);
         const w = ins.imm32;
         if (w === 8) regs[ins.dst] = tvI32((v << 24) >> 24);
         else if (w === -8) regs[ins.dst] = tvU32(v & 0xff);
@@ -984,6 +1364,86 @@ export class InteractiveVmSession {
         else if (w === -32) regs[ins.dst] = tvU32(v >>> 0);
         else regs[ins.dst] = tvI32(v | 0);
         frame.pc += 1;
+        return { status: 'ok' };
+      }
+      // v3 math & scalar conversion ops
+      case 'math_unary': {
+        const x = asNum(regs[ins.a]);
+        let r;
+        switch (ins.imm32) {
+          case 0: r = Math.abs(x); break;
+          case 1: r = Math.floor(x); break;
+          case 2: r = Math.ceil(x); break;
+          case 3: r = Math.round(x); break;
+          case 4: r = Math.trunc(x); break;
+          case 5: r = Math.sqrt(x); break;
+          case 6: r = Math.sin(x); break;
+          case 7: r = Math.cos(x); break;
+          case 8: r = Math.tan(x); break;
+          case 9: r = Math.exp(x); break;
+          case 10: r = Math.log(x); break;
+          case 11:
+            regs[ins.dst] = tvI32(Math.clz32(asI32(regs[ins.a])));
+            frame.pc += 1;
+            return { status: 'ok' };
+          default:
+            return this._trap(`r05-invalid-math-unary:${ins.imm32}`);
+        }
+        regs[ins.dst] = regs[ins.a].tag === 'f32' ? tvF32(r) : tvF64(r);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'math_binary': {
+        const a = asNum(regs[ins.a]);
+        const b = asNum(regs[ins.b]);
+        let r;
+        switch (ins.imm32) {
+          case 0: r = Math.min(a, b); break;
+          case 1: r = Math.max(a, b); break;
+          case 2: r = Math.pow(a, b); break;
+          case 3: r = Math.atan2(a, b); break;
+          case 4:
+            regs[ins.dst] = tvI32(Math.imul(asI32(regs[ins.a]), asI32(regs[ins.b])));
+            frame.pc += 1;
+            return { status: 'ok' };
+          default:
+            return this._trap(`r05-invalid-math-binary:${ins.imm32}`);
+        }
+        regs[ins.dst] = (regs[ins.a].tag === 'f32' && regs[ins.b].tag === 'f32') ? tvF32(r) : tvF64(r);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'conv_scalar': {
+        const src = regs[ins.a];
+        switch (ins.imm32) {
+          case 0: regs[ins.dst] = tvI32((asI32(src) << 24) >> 24); break;
+          case 1: regs[ins.dst] = tvU32(asU32(src) & 0xff); break;
+          case 2: regs[ins.dst] = tvI32((asI32(src) << 16) >> 16); break;
+          case 3: regs[ins.dst] = tvU32(asU32(src) & 0xffff); break;
+          case 4: regs[ins.dst] = tvI32(asI32(src)); break;
+          case 5: regs[ins.dst] = tvU32(asU32(src)); break;
+          case 6: regs[ins.dst] = tvI64(asI64(src)); break;
+          case 7: regs[ins.dst] = tvU64(asU64(src)); break;
+          case 8: regs[ins.dst] = tvF32(asNum(src)); break;
+          case 9: regs[ins.dst] = tvF64(asNum(src)); break;
+          case 10: regs[ins.dst] = tvBool(Boolean(src.val)); break;
+          default:
+            return this._trap(`r05-invalid-conv-scalar:${ins.imm32}`);
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      // Superinstructions (200-202)
+      case 'super_add_i32_imm':
+      case 'super_inc_local_i32':
+        regs[ins.dst] = tvI32((asI32(regs[ins.a]) + (ins.imm32 | 0)) | 0);
+        this._recordDstVarBinding(frame, ins.dst, ins.span);
+        frame.pc += 2;
+        return { status: 'ok' };
+      case 'super_br_if_lt_i32': {
+        const cond = asI32(regs[ins.a]) < asI32(regs[ins.b]);
+        regs[ins.dst] = tvBool(cond);
+        frame.pc = cond ? ins.imm32 : frame.pc + 2;
         return { status: 'ok' };
       }
       // Control flow
@@ -1002,74 +1462,144 @@ export class InteractiveVmSession {
           return { status: 'terminated', value: rv };
         }
         const caller = this._currentFrame();
+        const callIns = this.decoded.functions[caller.fnIdx].instructions[caller.pc];
         if (frame.returnDstReg !== null) {
           caller.regs[frame.returnDstReg] = rv;
-          this._recordDstVarBinding(caller, frame.returnDstReg, this.decoded.functions[caller.fnIdx].instructions[caller.pc - 1]?.span);
+          this._recordDstVarBinding(caller, frame.returnDstReg, callIns?.span);
         }
+        // Advance caller PC ONLY on normal return (matches r05-vm.zig so caller.pc == call site PC during unwinding!)
+        caller.pc += 1;
         return { status: 'ok' };
       }
-      // Calls & Closures
+      // Calls & Closures (keep caller frame.pc at call instruction so try/catch [cpc, cpc+1) matches on unwind!)
       case 'call_direct':
-      case 'call_hot': {
+      case 'call_hot':
+      case 'call_method': {
+        const calleeIdx = ins.imm32;
+        if (calleeIdx < 0 || calleeIdx >= this.decoded.functions.length) {
+          return this._trap('r01-t-invalid-handle');
+        }
         const callArgs = [];
         for (let i = 0; i < ins.b; i++) callArgs.push(regs[ins.a + i]);
-        frame.pc += 1;
-        this._pushFrame(ins.imm32, callArgs, ins.dst);
+        this._pushFrame(calleeIdx, callArgs, ins.dst);
         return { status: 'ok' };
       }
-      case 'call_method': {
+      case 'call_vtable': {
+        const recv = regs[ins.a];
+        if (recv.tag !== 'ref') return this._trap('r01-t-invalid-handle');
+        const obj = this.heap.objects.get(recv.val);
+        if (!obj) return this._trap('r01-t-invalid-handle');
+        const tInfo = this.typeTableById.get(obj.typeId);
+        const calleeIdx = tInfo?.vtableFnIndices?.[ins.imm32];
+        if (calleeIdx === undefined || calleeIdx >= this.decoded.functions.length) {
+          return this._trap('r01-t-invalid-handle');
+        }
         const callArgs = [];
         for (let i = 0; i < ins.b; i++) callArgs.push(regs[ins.a + i]);
-        frame.pc += 1;
-        this._pushFrame(ins.imm32, callArgs, ins.dst);
+        this._pushFrame(calleeIdx, callArgs, ins.dst);
         return { status: 'ok' };
       }
       case 'make_closure': {
         const id = this.heap.nextClosureId++;
-        this.heap.closures.set(id, { fnIdx: ins.imm32, envObjId: ins.a === 0xffff ? null : regs[ins.a].val });
+        const envObjId = ins.a === 0xffff ? null : (regs[ins.a].tag === 'ref' ? regs[ins.a].val : null);
+        this.heap.closures.set(id, { fnIdx: ins.imm32, envObjId });
         regs[ins.dst] = tvClosure(id);
         frame.pc += 1;
         return { status: 'ok' };
       }
       case 'call_indirect': {
-        const cl = this.heap.closures.get(regs[ins.a].val);
-        if (!cl) return this._trap('r01-t-invalid-handle');
+        const clTv = regs[ins.a];
+        if (clTv.tag !== 'closure') return this._trap('r01-t-invalid-handle');
+        const cl = this.heap.closures.get(clTv.val);
+        if (!cl || cl.fnIdx < 0 || cl.fnIdx >= this.decoded.functions.length) {
+          return this._trap('r01-t-invalid-handle');
+        }
+        const calleeFn = this.decoded.functions[cl.fnIdx];
         const callArgs = [];
+        // Match r05-vm.zig line 1708: prepend captured environment object when callee expects env parameter!
+        if (calleeFn.paramCount === ins.b + 1) {
+          callArgs.push(cl.envObjId !== null && cl.envObjId !== undefined ? tvRef(cl.envObjId) : tvNull());
+        }
         for (let i = 0; i < ins.b; i++) callArgs.push(regs[ins.a + 1 + i]);
-        frame.pc += 1;
         this._pushFrame(cl.fnIdx, callArgs, ins.dst);
         return { status: 'ok' };
       }
-      // Globals
-      case 'global_get':
-        regs[ins.dst] = this.globals[ins.imm32] ?? tvUndef();
+      // Lexical Closure Environments (v3)
+      case 'env_new': {
+        const id = this.heap.nextObjId++;
+        const parentEnvId = ins.b === 0xffff ? null : (regs[ins.b].tag === 'ref' ? regs[ins.b].val : null);
+        const fields = new Map();
+        for (let s = 0; s < ins.a; s++) fields.set(s, tvUndef());
+        this.heap.objects.set(id, { typeId: 0, fields, parentEnvId, initialized: true });
+        regs[ins.dst] = tvRef(id);
         frame.pc += 1;
         return { status: 'ok' };
+      }
+      case 'env_get': {
+        if (regs[ins.a].tag !== 'ref') return this._trap('r01-t-invalid-handle');
+        let envObj = this.heap.objects.get(regs[ins.a].val);
+        for (let d = 0; d < ins.b && envObj; d++) {
+          envObj = envObj.parentEnvId !== null ? this.heap.objects.get(envObj.parentEnvId) : null;
+        }
+        if (!envObj) return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = envObj.fields.get(ins.imm32) ?? tvUndef();
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'env_set': {
+        if (regs[ins.a].tag !== 'ref') return this._trap('r01-t-invalid-handle');
+        let envObj = this.heap.objects.get(regs[ins.a].val);
+        for (let d = 0; d < ins.b && envObj; d++) {
+          envObj = envObj.parentEnvId !== null ? this.heap.objects.get(envObj.parentEnvId) : null;
+        }
+        if (!envObj) return this._trap('r01-t-invalid-handle');
+        envObj.fields.set(ins.imm32, regs[ins.dst]);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      // Globals
+      case 'global_get': {
+        const slot = ins.imm32;
+        if (slot < 0 || slot >= this.globals.length || !this.globalInit[slot]) {
+          return this._trap('r01-e-reference');
+        }
+        regs[ins.dst] = this.globals[slot];
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
       case 'global_set':
         this.globals[ins.imm32] = regs[ins.a];
+        this.globalInit[ins.imm32] = true;
         frame.pc += 1;
         return { status: 'ok' };
       // Managed Objects
       case 'new_obj':
       case 'new_obj_dyn': {
         const id = this.heap.nextObjId++;
-        const typeId = op === 'new_obj' ? ins.imm32 : (asNum(regs[ins.imm32]) | 0);
-        this.heap.objects.set(id, { typeId, fields: new Map(), initialized: true });
+        const typeId = op === 'new_obj' ? ins.imm32 : asI32(regs[ins.imm32]);
+        this.heap.objects.set(id, { typeId, fields: new Map(), parentEnvId: null, initialized: true });
         regs[ins.dst] = tvRef(id);
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
         return { status: 'ok' };
       }
       case 'clone_obj': {
+        if (regs[ins.a].tag !== 'ref') return this._trap('r01-t-invalid-handle');
         const src = this.heap.objects.get(regs[ins.a].val);
         if (!src) return this._trap('r01-t-invalid-handle');
         const id = this.heap.nextObjId++;
-        this.heap.objects.set(id, { typeId: src.typeId, fields: new Map(src.fields), initialized: src.initialized });
+        this.heap.objects.set(id, {
+          typeId: src.typeId,
+          fields: new Map(src.fields),
+          parentEnvId: src.parentEnvId ?? null,
+          initialized: src.initialized,
+        });
         regs[ins.dst] = tvRef(id);
         frame.pc += 1;
         return { status: 'ok' };
       }
       case 'field_get': {
+        if (regs[ins.a].tag !== 'ref') return this._trap('r01-t-invalid-handle');
         const obj = this.heap.objects.get(regs[ins.a].val);
         if (!obj) return this._trap('r01-t-invalid-handle');
         regs[ins.dst] = obj.fields.get(ins.b) ?? tvUndef();
@@ -1078,6 +1608,7 @@ export class InteractiveVmSession {
         return { status: 'ok' };
       }
       case 'field_set': {
+        if (regs[ins.a].tag !== 'ref') return this._trap('r01-t-invalid-handle');
         const obj = this.heap.objects.get(regs[ins.a].val);
         if (!obj) return this._trap('r01-t-invalid-handle');
         obj.fields.set(ins.b, regs[ins.dst]);
@@ -1085,13 +1616,17 @@ export class InteractiveVmSession {
         return { status: 'ok' };
       }
       case 'get_type_id': {
+        if (regs[ins.a].tag !== 'ref') return this._trap('r01-t-invalid-handle');
         const obj = this.heap.objects.get(regs[ins.a].val);
-        regs[ins.dst] = tvI32(obj ? obj.typeId : 0);
+        if (!obj) return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = tvI32(obj.typeId);
         frame.pc += 1;
         return { status: 'ok' };
       }
       case 'check_init': {
-        if (regs[ins.a].tag === 'undefined' || regs[ins.a].tag === 'null') return this._trap('r01-t-tdz');
+        if (regs[ins.a].tag !== 'ref') return this._trap('r01-t-tdz');
+        const obj = this.heap.objects.get(regs[ins.a].val);
+        if (!obj || !obj.initialized) return this._trap('r01-t-tdz');
         frame.pc += 1;
         return { status: 'ok' };
       }
@@ -1100,7 +1635,7 @@ export class InteractiveVmSession {
         const id = this.heap.nextArrId++;
         const items = [];
         for (let i = 0; i < ins.b; i++) items.push(regs[ins.a + i]);
-        this.heap.arrays.set(id, { items, activeReaders: 0 });
+        this.heap.arrays.set(id, { items, activeReaders: 0, activeWriters: 0 });
         regs[ins.dst] = tvArray(id);
         this._recordDstVarBinding(frame, ins.dst, ins.span);
         frame.pc += 1;
@@ -1108,23 +1643,36 @@ export class InteractiveVmSession {
       }
       case 'array_len': {
         const rv = regs[ins.a];
-        if (rv.tag === 'array') regs[ins.dst] = tvI32(this.heap.arrays.get(rv.val)?.items.length ?? 0);
-        else if (rv.tag === 'span') regs[ins.dst] = tvI32(this.heap.spans.get(rv.val)?.len ?? 0);
-        else return this._trap('r01-t-invalid-handle');
+        if (rv.tag === 'array') {
+          const arr = this.heap.arrays.get(rv.val);
+          if (!arr) return this._trap('r01-t-invalid-handle');
+          regs[ins.dst] = tvU32(arr.items.length);
+        } else if (rv.tag === 'span') {
+          const sp = this.heap.spans.get(rv.val);
+          if (!sp) return this._trap('r01-t-invalid-handle');
+          if (!sp.live) return this._trap('r01-t-span-expired');
+          regs[ins.dst] = tvU32(sp.len);
+        } else {
+          return this._trap('r01-t-invalid-handle');
+        }
         frame.pc += 1;
         return { status: 'ok' };
       }
       case 'array_get': {
         const rv = regs[ins.a];
-        const idx = asNum(regs[ins.b]) | 0;
+        const idx = asI32(regs[ins.b]);
+        if (idx < 0) return this._trap('r01-t-bounds');
         if (rv.tag === 'array') {
           const arr = this.heap.arrays.get(rv.val);
-          if (!arr || idx < 0 || idx >= arr.items.length) return this._trap('r01-t-oob');
+          if (!arr) return this._trap('r01-t-invalid-handle');
+          if (idx >= arr.items.length) return this._trap('r01-t-bounds');
           regs[ins.dst] = arr.items[idx];
         } else if (rv.tag === 'span') {
           const sp = this.heap.spans.get(rv.val);
-          const arr = sp && sp.live ? this.heap.arrays.get(sp.arrayId) : null;
-          if (!arr || idx < 0 || idx >= sp.len) return this._trap('r01-t-oob');
+          if (!sp) return this._trap('r01-t-invalid-handle');
+          if (!sp.live) return this._trap('r01-t-span-expired');
+          const arr = this.heap.arrays.get(sp.arrayId);
+          if (!arr || idx >= sp.len) return this._trap('r01-t-bounds');
           regs[ins.dst] = arr.items[sp.start + idx];
         } else {
           return this._trap('r01-t-invalid-handle');
@@ -1133,69 +1681,305 @@ export class InteractiveVmSession {
         return { status: 'ok' };
       }
       case 'array_set': {
-        const arr = this.heap.arrays.get(regs[ins.a].val);
-        const idx = asNum(regs[ins.b]) | 0;
-        if (!arr || idx < 0 || idx >= arr.items.length) return this._trap('r01-t-oob');
-        arr.items[idx] = regs[ins.dst];
+        const recv = regs[ins.a];
+        if (recv.tag === 'span') return this._trap('r01-t-span-readonly');
+        if (recv.tag !== 'array') return this._trap('r01-t-invalid-handle');
+        const arr = this.heap.arrays.get(recv.val);
+        if (!arr) return this._trap('r01-t-invalid-handle');
+        const idx = asI32(regs[ins.b]);
+        if (idx < 0 || idx > arr.items.length) return this._trap('r01-t-bounds');
+        if (idx === arr.items.length) {
+          if (arr.activeReaders > 0 || arr.activeWriters > 0) return this._trap('r01-t-borrow-conflict');
+          arr.items.push(regs[ins.dst]);
+        } else {
+          arr.items[idx] = regs[ins.dst];
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'array_resize': {
+        const recv = regs[ins.a];
+        if (recv.tag !== 'array') return this._trap('r01-t-invalid-handle');
+        const arr = this.heap.arrays.get(recv.val);
+        if (!arr) return this._trap('r01-t-invalid-handle');
+        if (arr.activeReaders > 0 || arr.activeWriters > 0) return this._trap('r01-t-borrow-conflict');
+        const newLen = asI32(regs[ins.b]);
+        if (newLen < 0) return this._trap('r01-t-bounds');
+        if (newLen > arr.items.length && ins.dst === 0xffff) return this._trap('r01-t-bounds');
+        const fill = ins.dst === 0xffff ? tvUndef() : regs[ins.dst];
+        while (arr.items.length < newLen) arr.items.push(fill);
+        if (arr.items.length > newLen) arr.items.length = newLen;
         frame.pc += 1;
         return { status: 'ok' };
       }
       case 'array_push': {
+        if (regs[ins.a].tag !== 'array') return this._trap('r01-t-invalid-handle');
         const arr = this.heap.arrays.get(regs[ins.a].val);
         if (!arr) return this._trap('r01-t-invalid-handle');
+        if (arr.activeReaders > 0 || arr.activeWriters > 0) return this._trap('r01-t-borrow-conflict');
         arr.items.push(regs[ins.b]);
-        regs[ins.dst] = tvI32(arr.items.length);
+        regs[ins.dst] = tvU32(arr.items.length);
         frame.pc += 1;
         return { status: 'ok' };
       }
       case 'array_pop': {
+        if (regs[ins.a].tag !== 'array') return this._trap('r01-t-invalid-handle');
         const arr = this.heap.arrays.get(regs[ins.a].val);
-        if (!arr || arr.items.length === 0) return this._trap('r01-t-oob');
+        if (!arr) return this._trap('r01-t-invalid-handle');
+        if (arr.activeReaders > 0 || arr.activeWriters > 0) return this._trap('r01-t-borrow-conflict');
+        if (arr.items.length === 0) return this._trap('r01-t-bounds');
         regs[ins.dst] = arr.items.pop();
         frame.pc += 1;
         return { status: 'ok' };
       }
       case 'span_new':
       case 'span_mut_new': {
+        if (regs[ins.a].tag !== 'array') return this._trap('r01-t-invalid-handle');
         const arr = this.heap.arrays.get(regs[ins.a].val);
-        const start = asNum(regs[ins.b]) | 0;
-        const len = asNum(regs[ins.imm32]) | 0;
-        if (!arr || start < 0 || len < 0 || start + len > arr.items.length) return this._trap('r01-t-oob');
-        arr.activeReaders += 1;
+        const start = asI32(regs[ins.b]);
+        const len = asI32(regs[ins.imm32]);
+        if (!arr || start < 0 || len < 0 || start + len > arr.items.length) return this._trap('r01-t-bounds');
+        const isMut = op === 'span_mut_new';
+        if (isMut) {
+          if (arr.activeReaders > 0 || arr.activeWriters > 0) return this._trap('r01-t-borrow-conflict');
+          arr.activeWriters += 1;
+        } else {
+          if (arr.activeWriters > 0) return this._trap('r01-t-borrow-conflict');
+          arr.activeReaders += 1;
+        }
         const id = this.heap.nextSpanId++;
-        this.heap.spans.set(id, { arrayId: regs[ins.a].val, start, len, live: true });
+        this.heap.spans.set(id, { arrayId: regs[ins.a].val, start, len, live: true, mutable: isMut });
         regs[ins.dst] = tvSpan(id);
         frame.pc += 1;
         return { status: 'ok' };
       }
-      case 'span_release': {
+      case 'span_set': {
+        if (regs[ins.a].tag !== 'span') return this._trap('r01-t-invalid-handle');
         const sp = this.heap.spans.get(regs[ins.a].val);
+        if (!sp) return this._trap('r01-t-invalid-handle');
+        if (!sp.live) return this._trap('r01-t-span-expired');
+        if (!sp.mutable) return this._trap('r01-t-span-readonly');
+        const idx = asI32(regs[ins.b]);
+        const arr = this.heap.arrays.get(sp.arrayId);
+        if (!arr || idx < 0 || idx >= sp.len) return this._trap('r01-t-bounds');
+        arr.items[sp.start + idx] = regs[ins.dst];
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'span_release': {
+        const sp = regs[ins.a].tag === 'span' ? this.heap.spans.get(regs[ins.a].val) : null;
         if (sp && sp.live) {
           sp.live = false;
           const arr = this.heap.arrays.get(sp.arrayId);
-          if (arr && arr.activeReaders > 0) arr.activeReaders -= 1;
+          if (arr) {
+            if (sp.mutable && arr.activeWriters > 0) arr.activeWriters -= 1;
+            else if (!sp.mutable && arr.activeReaders > 0) arr.activeReaders -= 1;
+          }
         }
         frame.pc += 1;
         return { status: 'ok' };
       }
+      // Map & Set (v3)
+      case 'map_new': {
+        const id = this.heap.nextMapId++;
+        this.heap.maps.set(id, new Map());
+        regs[ins.dst] = tvMap(id);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'map_get': {
+        const m = regs[ins.a].tag === 'map' ? this.heap.maps.get(regs[ins.a].val) : null;
+        if (!m) return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = m.get(mapKeyFor(regs[ins.b])) ?? tvUndef();
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'map_set': {
+        const m = regs[ins.a].tag === 'map' ? this.heap.maps.get(regs[ins.a].val) : null;
+        if (!m) return this._trap('r01-t-invalid-handle');
+        m.set(mapKeyFor(regs[ins.b]), regs[ins.dst]);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'map_has': {
+        const m = regs[ins.a].tag === 'map' ? this.heap.maps.get(regs[ins.a].val) : null;
+        if (!m) return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = tvBool(m.has(mapKeyFor(regs[ins.b])));
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'map_delete': {
+        const m = regs[ins.a].tag === 'map' ? this.heap.maps.get(regs[ins.a].val) : null;
+        if (!m) return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = tvBool(m.delete(mapKeyFor(regs[ins.b])));
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'map_size': {
+        const m = regs[ins.a].tag === 'map' ? this.heap.maps.get(regs[ins.a].val) : null;
+        if (!m) return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = tvU32(m.size);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'set_new': {
+        const id = this.heap.nextSetId++;
+        this.heap.sets.set(id, new Set());
+        regs[ins.dst] = tvSet(id);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'set_add': {
+        const s = regs[ins.a].tag === 'set' ? this.heap.sets.get(regs[ins.a].val) : null;
+        if (!s) return this._trap('r01-t-invalid-handle');
+        s.add(mapKeyFor(regs[ins.b]));
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'set_has': {
+        const s = regs[ins.a].tag === 'set' ? this.heap.sets.get(regs[ins.a].val) : null;
+        if (!s) return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = tvBool(s.has(mapKeyFor(regs[ins.b])));
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'set_delete': {
+        const s = regs[ins.a].tag === 'set' ? this.heap.sets.get(regs[ins.a].val) : null;
+        if (!s) return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = tvBool(s.delete(mapKeyFor(regs[ins.b])));
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'set_size': {
+        const s = regs[ins.a].tag === 'set' ? this.heap.sets.get(regs[ins.a].val) : null;
+        if (!s) return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = tvU32(s.size);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
       // Strings
-      case 'str_len':
-        regs[ins.dst] = tvI32(String(regs[ins.a].val ?? '').length);
+      case 'str_len': {
+        if (regs[ins.a].tag !== 'string') return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = tvI32(regs[ins.a].val.length);
         frame.pc += 1;
         return { status: 'ok' };
-      case 'str_concat':
-        regs[ins.dst] = tvStr(String(regs[ins.a].val ?? '') + String(regs[ins.b].val ?? ''));
+      }
+      case 'str_concat': {
+        if (regs[ins.a].tag !== 'string' || regs[ins.b].tag !== 'string') return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = tvStr(regs[ins.a].val + regs[ins.b].val);
         frame.pc += 1;
         return { status: 'ok' };
-      case 'str_slice':
-        regs[ins.dst] = tvStr(String(regs[ins.a].val ?? '').slice(asNum(regs[ins.b]) | 0, asNum(regs[ins.imm32]) | 0));
+      }
+      case 'str_slice': {
+        if (regs[ins.a].tag !== 'string') return this._trap('r01-t-invalid-handle');
+        const s = regs[ins.a].val;
+        const len = s.length;
+        let st = asI32(regs[ins.b]);
+        let en = asI32(regs[ins.imm32]);
+        if (st < 0) st = Math.max(len + st, 0);
+        if (st > len) st = len;
+        if (en < 0) en = Math.max(len + en, 0);
+        if (en > len) en = len;
+        if (en < st) en = st;
+        regs[ins.dst] = tvStr(s.slice(st, en));
         frame.pc += 1;
         return { status: 'ok' };
+      }
       case 'str_char_code_at': {
-        const s = String(regs[ins.a].val ?? '');
-        const idx = asNum(regs[ins.b]) | 0;
-        if (idx < 0 || idx >= s.length) return this._trap('r01-t-oob');
+        if (regs[ins.a].tag !== 'string') return this._trap('r01-t-invalid-handle');
+        const s = regs[ins.a].val;
+        const idx = asI32(regs[ins.b]);
+        if (idx < 0 || idx >= s.length) return this._trap('r01-t-bounds');
         regs[ins.dst] = tvI32(s.charCodeAt(idx));
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'str_view': {
+        if (regs[ins.a].tag !== 'string') return this._trap('r01-t-invalid-handle');
+        if (hasLoneSurrogate(regs[ins.a].val)) return this._trap('r01-t-invalid-utf8');
+        regs[ins.dst] = regs[ins.a];
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'str_to_string': {
+        const v = regs[ins.a];
+        if (v.tag === 'string') regs[ins.dst] = v;
+        else if (v.tag === 'undefined') regs[ins.dst] = tvStr('undefined');
+        else if (v.tag === 'null') regs[ins.dst] = tvStr('null');
+        else regs[ins.dst] = tvStr(String(v.val));
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      // Runtime type queries & ECS column access (v3)
+      case 'typeof_op': {
+        const t = regs[ins.a].tag;
+        let res = 'object';
+        if (t === 'undefined') res = 'undefined';
+        else if (t === 'bool') res = 'boolean';
+        else if (t === 'i32' || t === 'u32' || t === 'f32' || t === 'f64') res = 'number';
+        else if (t === 'i64' || t === 'u64') res = 'bigint';
+        else if (t === 'string') res = 'string';
+        else if (t === 'closure') res = 'function';
+        regs[ins.dst] = tvStr(res);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'instanceof_op': {
+        if (regs[ins.a].tag !== 'ref') {
+          regs[ins.dst] = tvBool(false);
+        } else {
+          const obj = this.heap.objects.get(regs[ins.a].val);
+          regs[ins.dst] = tvBool(Boolean(obj && obj.typeId === ins.imm32));
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'ecs_col_get': {
+        const ctxTv = regs[ins.a];
+        const row = asI32(regs[ins.b]);
+        const key = `${ins.imm32}:${row}`;
+        if (ctxTv.tag === 'ref') {
+          const obj = this.heap.objects.get(ctxTv.val);
+          if (!obj) return this._trap('r01-t-invalid-handle');
+          regs[ins.dst] = obj.fields.get(key) ?? tvUndef();
+        } else if (ctxTv.tag === 'array') {
+          const arr = this.heap.arrays.get(ctxTv.val);
+          if (!arr || row < 0 || row >= arr.items.length) return this._trap('r01-t-bounds');
+          regs[ins.dst] = arr.items[row];
+        } else {
+          return this._trap('r01-t-invalid-handle');
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'ecs_col_set': {
+        const ctxTv = regs[ins.a];
+        const row = asI32(regs[ins.b]);
+        const key = `${ins.imm32}:${row}`;
+        if (ctxTv.tag === 'ref') {
+          const obj = this.heap.objects.get(ctxTv.val);
+          if (!obj) return this._trap('r01-t-invalid-handle');
+          obj.fields.set(key, regs[ins.dst]);
+        } else if (ctxTv.tag === 'array') {
+          const arr = this.heap.arrays.get(ctxTv.val);
+          if (!arr || row < 0 || row >= arr.items.length) return this._trap('r01-t-bounds');
+          arr.items[row] = regs[ins.dst];
+        } else {
+          return this._trap('r01-t-invalid-handle');
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      // Host capability call
+      case 'host_call': {
+        if (this.fuelRemaining === 0) return this._trap('r01-t-fuel');
+        this.fuelRemaining -= 1;
+        this.fuelConsumed += 1;
+        const capId = ins.imm32 >>> 0;
+        const handler = this.hostCapabilities.get(capId);
+        if (typeof handler !== 'function') return this._trap('r05-capability-denied');
+        const rv = handler(asI32(regs[ins.a]), asI32(regs[ins.b]));
+        regs[ins.dst] = tvI32(Number(rv) | 0);
         frame.pc += 1;
         return { status: 'ok' };
       }
@@ -1211,8 +1995,7 @@ export class InteractiveVmSession {
       case 'unreachable_trap':
         return this._trap('r01-t-invalid-handle');
       default:
-        frame.pc += 1;
-        return { status: 'ok' };
+        return this._trap(`r05-unimplemented-opcode:${op}`);
     }
   }
 
@@ -1226,27 +2009,43 @@ export class InteractiveVmSession {
       this._pushFrame(initIdx, [], null);
       while (this.callStack.length > 0) {
         const st = this.stepInstruction();
+        if (st.status === 'trapped' || st.status === 'exception') {
+          return st;
+        }
         if (st.status !== 'ok') break;
       }
-      this.state = 'ready';
     }
+    this.state = 'ready';
+    return { status: 'ok' };
   }
 
   /** Start live execution: runs module initializers, enters `entry`, stops on entry or first breakpoint. */
   start({ stopOnEntry = false } = {}) {
-    this._runInitFunctions();
+    const initRes = this._runInitFunctions();
+    if (initRes.status === 'trapped' || initRes.status === 'exception') {
+      return {
+        stopped: false,
+        reason: initRes.status,
+        returnValue: initRes.status === 'exception' ? this.excVal : this.returnValue,
+        trapCode: this.trapCode,
+      };
+    }
     this._pushFrame(this.entryFnIdx, this.entryArgs, null);
     this.state = 'paused';
     // Step past entry `fuel` instruction so PC sits on the first real statement of `entry`
     const f0 = this._currentFrame();
     if (f0 && this.decoded.functions[f0.fnIdx].instructions[f0.pc]?.op === 'fuel') {
-      this.stepInstruction();
+      const fst = this.stepInstruction();
+      if (fst.status !== 'ok') {
+        return { stopped: false, reason: fst.status, returnValue: this.returnValue, trapCode: this.trapCode };
+      }
     }
     if (stopOnEntry) {
       return this._pauseResult('entry');
     }
-    const line = this._frameLineCol(this._currentFrame()).line;
-    if (this._isBreakpointLine(line)) {
+    const cur = this._currentFrame();
+    const line = this._frameLineCol(cur).line;
+    if (cur && this._isBreakpointLine(line, cur.sourceFile)) {
       return this._pauseResult('breakpoint');
     }
     return this.continueRun();
@@ -1293,7 +2092,7 @@ export class InteractiveVmSession {
       const enteredNewLine = curLine !== lastLine || cur.frameId !== lastFrameId;
       lastLine = curLine;
       lastFrameId = cur.frameId;
-      if (leftStartLine && enteredNewLine && this._isBreakpointLine(curLine)) {
+      if (leftStartLine && enteredNewLine && this._isBreakpointLine(curLine, cur.sourceFile)) {
         return this._pauseResult('breakpoint');
       }
     }
@@ -1331,7 +2130,7 @@ export class InteractiveVmSession {
       if (curDepth === startDepth && curLine !== startLine) {
         return this._pauseResult('step');
       }
-      if (curDepth > startDepth && enteredNewLine && this._isBreakpointLine(curLine)) {
+      if (curDepth > startDepth && enteredNewLine && this._isBreakpointLine(curLine, cur.sourceFile)) {
         return this._pauseResult('breakpoint');
       }
     }
@@ -1396,7 +2195,7 @@ export class InteractiveVmSession {
       const enteredNewLine = curLine !== lastLine || cur.frameId !== lastFrameId;
       lastLine = curLine;
       lastFrameId = cur.frameId;
-      if (enteredNewLine && this._isBreakpointLine(curLine)) {
+      if (enteredNewLine && this._isBreakpointLine(curLine, cur.sourceFile)) {
         return this._pauseResult('breakpoint');
       }
     }
@@ -1414,7 +2213,7 @@ export class InteractiveVmSession {
       frames.push({
         id: this.callStack.length - i,
         name: f.functionName,
-        source: { name: this.file, path: this.file },
+        source: { name: f.sourceFile, path: f.sourceFile },
         line: lc.line,
         column: lc.col,
         pc: f.pc,
@@ -1532,12 +2331,39 @@ export class InteractiveVmSession {
     let i = 0;
     while (i < exprText.length) {
       if (/\s/.test(exprText[i])) { i += 1; continue; }
+      if (exprText[i] === '"' || exprText[i] === "'") {
+        const quote = exprText[i++];
+        let out = '';
+        let closed = false;
+        while (i < exprText.length) {
+          const ch = exprText[i++];
+          if (ch === '\\') {
+            if (i >= exprText.length) throw new TypeError('tsfg-dap-eval: unterminated string escape');
+            const esc = exprText[i++];
+            if (esc === 'n') out += '\n';
+            else if (esc === 'r') out += '\r';
+            else if (esc === 't') out += '\t';
+            else if (esc === '\\') out += '\\';
+            else if (esc === '"') out += '"';
+            else if (esc === "'") out += "'";
+            else out += esc;
+          } else if (ch === quote) {
+            closed = true;
+            break;
+          } else {
+            out += ch;
+          }
+        }
+        if (!closed) throw new TypeError('tsfg-dap-eval: unterminated string literal');
+        tokens.push({ k: 'str', v: out });
+        continue;
+      }
       const three = exprText.slice(i, i + 3);
       if (three === '===' || three === '!==') { tokens.push({ k: 'op', v: three }); i += 3; continue; }
       const two = exprText.slice(i, i + 2);
       if (['<=', '>=', '&&', '||'].includes(two)) { tokens.push({ k: 'op', v: two }); i += 2; continue; }
       if ('+-*/%<>!()[].'.includes(exprText[i])) { tokens.push({ k: exprText[i], v: exprText[i] }); i += 1; continue; }
-      const numM = exprText.slice(i).match(/^\d+(?:\.\d+)?/);
+      const numM = exprText.slice(i).match(/^\d+(?:\.\d+)?n?/);
       if (numM) { tokens.push({ k: 'num', v: numM[0] }); i += numM[0].length; continue; }
       const idM = exprText.slice(i).match(/^[A-Za-z_]\w*/);
       if (idM) { tokens.push({ k: 'id', v: idM[0] }); i += idM[0].length; continue; }
@@ -1577,8 +2403,18 @@ export class InteractiveVmSession {
         pos += 1;
         return inner;
       }
+      if (tk.k === 'str') {
+        pos += 1;
+        let cur = tvStr(tk.v);
+        if (peek()?.k === '.' && tokens[pos + 1]?.v === 'length') {
+          pos += 2;
+          cur = tvI32(tk.v.length);
+        }
+        return cur;
+      }
       if (tk.k === 'num') {
         pos += 1;
+        if (tk.v.endsWith('n')) return tvI64(BigInt(tk.v.slice(0, -1)));
         return tk.v.includes('.') ? tvF64(Number(tk.v)) : tvI32(Number.parseInt(tk.v, 10));
       }
       if (tk.k === 'id') {
@@ -1596,6 +2432,8 @@ export class InteractiveVmSession {
               cur = obj?.fields.get(fIdx) ?? tvUndef();
             } else if (cur.tag === 'array' && fieldTk.v === 'length') {
               cur = tvI32(this.heap.arrays.get(cur.val)?.items.length ?? 0);
+            } else if (cur.tag === 'string' && fieldTk.v === 'length') {
+              cur = tvI32(cur.val.length);
             } else {
               throw new TypeError(`tsfg-dap-eval: cannot read property '${fieldTk.v}'`);
             }
@@ -1606,7 +2444,7 @@ export class InteractiveVmSession {
             pos += 1;
             const arr = cur.tag === 'array' ? this.heap.arrays.get(cur.val) : null;
             if (!arr) throw new TypeError('tsfg-dap-eval: target is not an array');
-            cur = arr.items[asNum(idxTv) | 0] ?? tvUndef();
+            cur = arr.items[asI32(idxTv)] ?? tvUndef();
           }
         }
         return cur;
@@ -1618,7 +2456,8 @@ export class InteractiveVmSession {
       if (peek()?.k === '-') {
         pos += 1;
         const v = parseUnary();
-        return v.tag === 'i32' ? tvI32(-v.val) : tvF64(-asNum(v));
+        if (v.tag === 'i64') return tvI64(-asI64(v));
+        return v.tag === 'i32' ? tvI32((-v.val) | 0) : tvF64(-asNum(v));
       }
       if (peek()?.k === '!') {
         pos += 1;
@@ -1632,10 +2471,18 @@ export class InteractiveVmSession {
       while (peek()?.k === '*' || peek()?.k === '/' || peek()?.k === '%') {
         const op = tokens[pos++].k;
         const right = parseUnary();
-        const isInt = left.tag === 'i32' && right.tag === 'i32';
-        if (op === '*') left = isInt ? tvI32(Math.imul(left.val, right.val)) : tvF64(asNum(left) * asNum(right));
-        else if (op === '/') left = isInt ? tvI32(Math.trunc(left.val / right.val)) : tvF64(asNum(left) / asNum(right));
-        else left = isInt ? tvI32(left.val % right.val) : tvF64(asNum(left) % asNum(right));
+        if (left.tag === 'i64' || right.tag === 'i64') {
+          const la = asI64(left);
+          const rb = asI64(right);
+          if (op === '*') left = tvI64(la * rb);
+          else if (op === '/') left = tvI64(la / rb);
+          else left = tvI64(la % rb);
+        } else {
+          const isInt = left.tag === 'i32' && right.tag === 'i32';
+          if (op === '*') left = isInt ? tvI32(Math.imul(left.val, right.val)) : tvF64(asNum(left) * asNum(right));
+          else if (op === '/') left = isInt ? tvI32(Math.trunc(left.val / right.val)) : tvF64(asNum(left) / asNum(right));
+          else left = isInt ? tvI32(left.val % right.val) : tvF64(asNum(left) % asNum(right));
+        }
       }
       return left;
     };
@@ -1645,10 +2492,16 @@ export class InteractiveVmSession {
       while (peek()?.k === '+' || peek()?.k === '-') {
         const op = tokens[pos++].k;
         const right = parseMul();
-        const isInt = left.tag === 'i32' && right.tag === 'i32';
-        left = op === '+'
-          ? (isInt ? tvI32((left.val | 0) + (right.val | 0)) : tvF64(asNum(left) + asNum(right)))
-          : (isInt ? tvI32((left.val | 0) - (right.val | 0)) : tvF64(asNum(left) - asNum(right)));
+        if (op === '+' && (left.tag === 'string' || right.tag === 'string')) {
+          left = tvStr(String(left.val ?? '') + String(right.val ?? ''));
+        } else if (left.tag === 'i64' || right.tag === 'i64') {
+          left = op === '+' ? tvI64(asI64(left) + asI64(right)) : tvI64(asI64(left) - asI64(right));
+        } else {
+          const isInt = left.tag === 'i32' && right.tag === 'i32';
+          left = op === '+'
+            ? (isInt ? tvI32((left.val | 0) + (right.val | 0)) : tvF64(asNum(left) + asNum(right)))
+            : (isInt ? tvI32((left.val | 0) - (right.val | 0)) : tvF64(asNum(left) - asNum(right)));
+        }
       }
       return left;
     };
@@ -1658,10 +2511,19 @@ export class InteractiveVmSession {
       while (peek() && (['<', '>'].includes(peek().k) || ['<=', '>='].includes(peek().v))) {
         const op = tokens[pos++].v;
         const right = parseAdd();
-        if (op === '<') left = tvBool(asNum(left) < asNum(right));
-        else if (op === '<=') left = tvBool(asNum(left) <= asNum(right));
-        else if (op === '>') left = tvBool(asNum(left) > asNum(right));
-        else left = tvBool(asNum(left) >= asNum(right));
+        if (left.tag === 'i64' || right.tag === 'i64') {
+          const la = asI64(left);
+          const rb = asI64(right);
+          if (op === '<') left = tvBool(la < rb);
+          else if (op === '<=') left = tvBool(la <= rb);
+          else if (op === '>') left = tvBool(la > rb);
+          else left = tvBool(la >= rb);
+        } else {
+          if (op === '<') left = tvBool(asNum(left) < asNum(right));
+          else if (op === '<=') left = tvBool(asNum(left) <= asNum(right));
+          else if (op === '>') left = tvBool(asNum(left) > asNum(right));
+          else left = tvBool(asNum(left) >= asNum(right));
+        }
       }
       return left;
     };

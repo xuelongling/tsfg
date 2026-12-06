@@ -8,14 +8,18 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   buildTsfgProject,
+  emitHirExpr,
+  emitHirStmts,
   instantiateGenericTemplate,
   loadLocalPackage,
+  materializeDetachedPackageModule,
 } from '../../tooling/r12-project-and-pkg.mjs';
 import { decodeLspFrames, encodeLspFrame, TsfgLspServer } from '../../tooling/lsp/r12-tsfg-lsp.mjs';
 import {
   inspectAbi,
   inspectTbcBytecode,
   inspectTmeta,
+  InteractiveVmSession,
   R05_OP_NAMES,
   TsfgTraceProfiler,
   UnifiedDebugSession,
@@ -30,8 +34,8 @@ const ZIG = resolveZigExe();
 
 function zigEnv() {
   return resolveZigCacheEnv({
-    ZIG_LOCAL_CACHE_DIR: 'E:\\tsfg-build\\zig-local-cache',
-    ZIG_GLOBAL_CACHE_DIR: 'E:\\tsfg-build\\zig-global-cache',
+    ZIG_LOCAL_CACHE_DIR: process.env.ZIG_LOCAL_CACHE_DIR ?? 'E:\\tsfg-build\\m5-worktree\\zig-local-cache',
+    ZIG_GLOBAL_CACHE_DIR: process.env.ZIG_GLOBAL_CACHE_DIR ?? 'E:\\tsfg-build\\zig-global-cache',
   });
 }
 
@@ -750,4 +754,525 @@ export function simulateTurn(rounds: i32, armor: i32): i32 {
   }
 
   await rm(root, { recursive: true, force: true });
+});
+
+test('R12 [HIGH-1] Complete Fail-Closed .tpkg HIR Materializer (for/try-catch/classes/interfaces/@system) & Untouched Consumer for-Loop Execution (main(5) === 20)', async () => {
+  // 1. Fail-closed verification: unrecognized HIR stmt/expr kinds MUST throw (NEVER silently skip or return '0'!)
+  assert.throws(() => emitHirStmts([{ kind: 'unknown_bogus_stmt' }]), /r12-hir-unsupported-stmt/);
+  assert.throws(() => emitHirExpr({ kind: 'unknown_bogus_expr' }), /r12-hir-unsupported-expr/);
+
+  const root = path.join('E:\\tsfg-temp', 'r12-high1-tpkg-for-try');
+  await rm(root, { recursive: true, force: true });
+  const libDir = path.join(root, 'algo_lib');
+  const appDir = path.join(root, 'app');
+  const pkgStore = path.join(root, 'pkg_store');
+  await mkdir(libDir, { recursive: true });
+  await mkdir(appDir, { recursive: true });
+  await mkdir(pkgStore, { recursive: true });
+
+  await writeFile(
+    path.join(libDir, 'algo.ts'),
+    `
+export interface Metric {
+  weight: i32;
+}
+export class Counter {
+  value: i32;
+  constructor(v: i32) {
+    this.value = v;
+  }
+  get(): i32 {
+    return this.value;
+  }
+}
+export function id<T>(x: T): T {
+  return x;
+}
+export function sumTo(n: i32): i32 {
+  let acc: i32 = 0;
+  for (let i: i32 = 1; i <= n; i = i + 1) {
+    acc = acc + i;
+  }
+  return acc;
+}
+export function safeRun(x: i32): i32 {
+  try {
+    if (x < 0) {
+      throw 99;
+    }
+    return x;
+  } catch (e) {
+    return 0;
+  }
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(libDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'algo_lib',
+      version: '1.0.0',
+      entries: ['algo.ts'],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+
+  const libBuilt = await buildTsfgProject(libDir, { outDir: pkgStore, cacheDir: path.join(root, 'lib-cache'), clean: true });
+  // DELETE original library `.ts` sources completely!
+  await rm(libDir, { recursive: true, force: true });
+  assert.equal(existsSync(libDir), false);
+
+  const loadedPkg = loadLocalPackage(libBuilt.outputs.tpkgBytes);
+  // Concrete non-component class & interface MUST appear in `.d.ts`!
+  assert.match(loadedPkg.dtsDeclarations, /export declare interface Metric/);
+  assert.match(loadedPkg.dtsDeclarations, /export declare class Counter/);
+  // Detached materialization preserves `for` and `try/catch`!
+  const mat = materializeDetachedPackageModule(loadedPkg);
+  assert.match(mat, /\bfor\s*\(/);
+  assert.match(mat, /\btry\s*\{/);
+  assert.match(mat, /\bcatch\s*\(/);
+
+  // Also verify `@system` / `@gpu_kernel` preservation in `materializeDetachedPackageModule`
+  const synthPkg = {
+    name: 'kernel_pkg',
+    version: '1.0.0',
+    digest: 'sha256:test',
+    genericTemplates: [],
+    hirProgram: {
+      types: [],
+      globals: [],
+      functions: [
+        {
+          id: 'fn:sys',
+          name: 'moveSys',
+          kind: 'ecs_system',
+          exported: true,
+          params: [{ name: 'q', type: 'Query<[Write<Position>]>' }],
+          returnType: 'void',
+          body: [{ kind: 'ecs_for_query', expr: { kind: 'local', name: 'q' }, iterVars: ['p'], body: [] }],
+        },
+        {
+          id: 'fn:gpu',
+          name: 'shadeKernel',
+          kind: 'gpu_kernel',
+          exported: true,
+          params: [],
+          returnType: 'void',
+          body: [{ kind: 'var', name: 'gid', type: 'u32', mutable: false, expr: { kind: 'gpu_builtin', op: 'gpuGlobalInvocationIdX' } }],
+        },
+      ],
+    },
+  };
+  const matKernels = materializeDetachedPackageModule(synthPkg);
+  assert.match(matKernels, /@system\nexport function moveSys/);
+  assert.match(matKernels, /@gpu_kernel\nexport function shadeKernel/);
+  assert.match(matKernels, /for \(const \[p\] of q\)/);
+  assert.match(matKernels, /gpuGlobalInvocationIdX\(\)/);
+
+  // Consumer with its OWN `for` loop calling detached `.tpkg`'s `sumTo(n)` + `safeRun` + generic `id<i32>`!
+  await writeFile(
+    path.join(appDir, 'main.ts'),
+    `
+import { sumTo, safeRun, id } from "algo_lib";
+export function main(n: i32): i32 {
+  let extra: i32 = 0;
+  for (let i: i32 = 0; i < 5; i = i + 1) {
+    extra = extra + 1;
+  }
+  return id<i32>(sumTo(n)) + safeRun(-1) + extra;
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(appDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'algo_consumer',
+      version: '1.0.0',
+      entries: ['main.ts'],
+      entryFunction: 'main',
+      dependencies: [
+        { name: 'algo_lib', packagePath: libBuilt.paths.tpkgPath, expectedAbiHash: libBuilt.outputs.abiHash },
+      ],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+
+  const appBuilt = await buildTsfgProject(appDir, { outDir: path.join(root, 'app-out'), cacheDir: path.join(root, 'app-cache'), clean: true });
+  const vmExe = await ensureR05VmBinary();
+  const vmRun = spawnSync(vmExe, ['--run', String(appBuilt.outputs.exportIndices.main), '--args', '5'], {
+    input: appBuilt.outputs.bytecodeBytes,
+    encoding: 'utf8',
+  });
+  assert.equal(vmRun.status, 0, vmRun.stderr);
+  const vmJson = JSON.parse(vmRun.stdout.trim());
+  assert.equal(vmJson.status, 'ok');
+  assert.equal(vmJson.i32, 20, 'sumTo(5)=15 + safeRun(-1)=0 + consumer for-loop extra=5 MUST equal 20!');
+
+  await rm(root, { recursive: true, force: true });
+});
+
+test('R12 [HIGH-2] Constrained Generics (<T extends i32>), Nested Generic Params (unbox<T>(b: Box<T>)) & Multi-Entry Order (entries: ["main.ts", "helper.ts"])', async () => {
+  const root = path.join('E:\\tsfg-temp', 'r12-high2-generics-multientry');
+  await rm(root, { recursive: true, force: true });
+  const libDir = path.join(root, 'gen_lib');
+  const appDir = path.join(root, 'gen_app');
+  const multiDir = path.join(root, 'multi_app');
+  const pkgStore = path.join(root, 'pkg_store');
+  await mkdir(libDir, { recursive: true });
+  await mkdir(appDir, { recursive: true });
+  await mkdir(multiDir, { recursive: true });
+  await mkdir(pkgStore, { recursive: true });
+
+  await writeFile(
+    path.join(libDir, 'lib.ts'),
+    `
+export class Box<T> {
+  v: T;
+  constructor(v: T) {
+    this.v = v;
+  }
+  get(): T {
+    return this.v;
+  }
+}
+export function unbox<T>(b: Box<T>): T {
+  return b.get();
+}
+export function keepI32<T extends i32>(x: T): T {
+  const k: i32 = 10;
+  if (k > 0) {
+    return x;
+  }
+  return x;
+}
+export function baseVal(): i32 {
+  return 1;
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(libDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'gen_lib',
+      version: '1.0.0',
+      entries: ['lib.ts'],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+
+  const libBuilt = await buildTsfgProject(libDir, { outDir: pkgStore, cacheDir: path.join(root, 'lib-cache'), clean: true });
+  await rm(libDir, { recursive: true, force: true });
+  assert.equal(existsSync(libDir), false);
+
+  const loadedPkg = loadLocalPackage(libBuilt.outputs.tpkgBytes);
+  assert.deepEqual(loadedPkg.genericTemplates.map((t) => t.name).sort(), ['Box', 'keepI32', 'unbox']);
+
+  // Verify `<T extends i32>` did NOT corrupt concrete `const k: i32 = 10` inside body into `$TP:T`!
+  const keepTmpl = loadedPkg.genericTemplates.find((t) => t.name === 'keepI32');
+  assert.equal(keepTmpl.hirTemplate.params[0].type, '$TP:T');
+  assert.equal(keepTmpl.hirTemplate.returnType, '$TP:T');
+  assert.equal(keepTmpl.hirTemplate.body[0].type, 'i32', 'Concrete `const k: i32 = 10` in body MUST stay `i32`!');
+
+  // Constraint check on `instantiateGenericTemplate`: `i32` passes, `string` rejects!
+  const instKeep = instantiateGenericTemplate(loadedPkg, 'keepI32', ['i32']);
+  assert.equal(instKeep.mangledName, 'keepI32__i32');
+  assert.throws(() => instantiateGenericTemplate(loadedPkg, 'keepI32', ['string']), /r12-tpkg-generic-constraint/);
+
+  // Nested generic param `unbox<T>(b: Box<T>): T` instantiates cleanly!
+  const instUnbox = instantiateGenericTemplate(loadedPkg, 'unbox', ['i32']);
+  assert.equal(instUnbox.mangledName, 'unbox__i32');
+  assert.equal(instUnbox.hirFunction.params[0].type, 'Box<i32>');
+  assert.equal(instUnbox.hirFunction.returnType, 'i32');
+
+  // Detached consumer executing BOTH `keepI32<i32>` and `unbox<i32>(new Box<i32>(...))` on Zig R05 VM!
+  await writeFile(
+    path.join(appDir, 'main.ts'),
+    `
+import { Box, unbox, keepI32 } from "gen_lib";
+export function main(a: i32, b: i32): i32 {
+  const x: i32 = keepI32<i32>(a);
+  const bx: Box<i32> = new Box<i32>(b);
+  return x + unbox<i32>(bx);
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(appDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'gen_consumer',
+      version: '1.0.0',
+      entries: ['main.ts'],
+      entryFunction: 'main',
+      dependencies: [
+        { name: 'gen_lib', packagePath: libBuilt.paths.tpkgPath, expectedAbiHash: libBuilt.outputs.abiHash },
+      ],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+  const appBuilt = await buildTsfgProject(appDir, { outDir: path.join(root, 'app-out'), cacheDir: path.join(root, 'app-cache'), clean: true });
+  const vmExe = await ensureR05VmBinary();
+  const vmRun = spawnSync(vmExe, ['--run', String(appBuilt.outputs.exportIndices.main), '--args', '17,25'], {
+    input: appBuilt.outputs.bytecodeBytes,
+    encoding: 'utf8',
+  });
+  assert.equal(vmRun.status, 0, vmRun.stderr);
+  assert.equal(JSON.parse(vmRun.stdout.trim()).i32, 42);
+
+  // Multi-entry project ordering: `entries: ['main.ts', 'helper.ts']` MUST pick `main.ts` as primary (NOT sorted `helper.ts`)
+  // and resolve `import { addTwice } from './helper'` cleanly!
+  await writeFile(
+    path.join(multiDir, 'helper.ts'),
+    `
+export function addTwice(x: i32, y: i32): i32 {
+  return x + y + y;
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(multiDir, 'main.ts'),
+    `
+import { addTwice } from "./helper";
+export function runMain(a: i32, b: i32): i32 {
+  return addTwice(a, b) + 1;
+}
+`,
+    'utf8',
+  );
+  await writeFile(
+    path.join(multiDir, 'tsfg.project.json'),
+    JSON.stringify({
+      name: 'multi_app',
+      version: '1.0.0',
+      entries: ['main.ts', 'helper.ts'],
+      components: [{ name: 'Position', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] }],
+      systems: [],
+    }),
+    'utf8',
+  );
+  const multiBuilt = await buildTsfgProject(multiDir, { outDir: path.join(root, 'multi-out'), cacheDir: path.join(root, 'multi-cache'), clean: true });
+  assert.ok(multiBuilt.outputs.exportIndices.runMain !== undefined, 'main.ts MUST be primary entry even though helper.ts sorts earlier!');
+  const multiRun = spawnSync(vmExe, ['--run', String(multiBuilt.outputs.exportIndices.runMain), '--args', '10,5'], {
+    input: multiBuilt.outputs.bytecodeBytes,
+    encoding: 'utf8',
+  });
+  assert.equal(multiRun.status, 0, multiRun.stderr);
+  assert.equal(JSON.parse(multiRun.stdout.trim()).i32, 21);
+
+  await rm(root, { recursive: true, force: true });
+});
+
+test('R12 [HIGH-3] DAP InteractiveVmSession Semantics Parity vs tsfg-r05-vm.exe: try/catch Cross-Call Unwinding, Captured Closures, i64 Arithmetic, String evaluate(), Per-File stackTrace & Fail-Closed Traps', async () => {
+  const dir = path.join('E:\\tsfg-temp', 'r12-high3-dap-parity');
+  await rm(dir, { recursive: true, force: true });
+  await mkdir(dir, { recursive: true });
+
+  // 1. Cross-call `try/catch` unwinding parity (`mayFail` throws -> caught by caller!)
+  const tryFile = path.join(dir, 'try_unwind.ts');
+  await writeFile(
+    tryFile,
+    [
+      'export function mayFail(x: i32): i32 {',
+      '  if (x < 0) {',
+      '    throw 77;',
+      '  }',
+      '  return x * 2;',
+      '}',
+      'export function main(x: i32): i32 {',
+      '  let out: i32 = 0;',
+      '  try {',
+      '    out = mayFail(x);',
+      '  } catch (e) {',
+      '    out = 42;',
+      '  }',
+      '  return out;',
+      '}',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const dapTry = new TsfgDapServer();
+  await dapTry.handleMessage({ seq: 1, type: 'request', command: 'initialize', arguments: {} });
+  await dapTry.handleMessage({
+    seq: 2,
+    type: 'request',
+    command: 'launch',
+    arguments: { program: tryFile, entry: 'main', entries: ['main', 'mayFail'], args: ['-5'], stopOnEntry: true },
+  });
+  const tryEnd = await dapTry.handleMessage({ seq: 3, type: 'request', command: 'continue', arguments: { threadId: 1 } });
+  assert.ok(tryEnd.some((m) => m.event === 'terminated'));
+  assert.equal(dapTry.lastRun.vmResult.status, 'ok');
+  assert.equal(dapTry.lastRun.vmResult.i32, 42);
+  assert.equal(dapTry.interactive.state, 'terminated', 'Cross-call exception MUST be caught by caller try/catch!');
+  assert.equal(dapTry.interactive.returnValue.val, dapTry.lastRun.vmResult.i32);
+
+  // 2. Captured mutable closure invoked via `call_indirect` parity!
+  const closureFile = path.join(dir, 'closure_cap.ts');
+  await writeFile(
+    closureFile,
+    [
+      'function makeAdder(seed: i32): (k: i32) => i32 {',
+      '  let cur: i32 = seed;',
+      '  function add(k: i32): i32 {',
+      '    cur += k;',
+      '    return cur;',
+      '  }',
+      '  return add;',
+      '}',
+      'export function main(base: i32, delta: i32): i32 {',
+      '  const f: (k: i32) => i32 = makeAdder(base);',
+      '  const a: i32 = f(4);',
+      '  const b: i32 = f(delta);',
+      '  return a + b;',
+      '}',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const dapCl = new TsfgDapServer();
+  await dapCl.handleMessage({ seq: 1, type: 'request', command: 'initialize', arguments: {} });
+  await dapCl.handleMessage({
+    seq: 2,
+    type: 'request',
+    command: 'launch',
+    arguments: { program: closureFile, entry: 'main', args: ['10', '14'], stopOnEntry: true },
+  });
+  const clEnd = await dapCl.handleMessage({ seq: 3, type: 'request', command: 'continue', arguments: { threadId: 1 } });
+  assert.ok(clEnd.some((m) => m.event === 'terminated'));
+  assert.equal(dapCl.lastRun.vmResult.status, 'ok');
+  assert.equal(dapCl.lastRun.vmResult.i32, 42); // f(4)=14, f(14)=28 -> 14+28 = 42!
+  assert.equal(dapCl.interactive.state, 'terminated');
+  assert.equal(dapCl.interactive.returnValue.val, dapCl.lastRun.vmResult.i32);
+
+  // 3. `i64` arithmetic parity + string literal `evaluate()`!
+  const i64File = path.join(dir, 'i64_str.ts');
+  await writeFile(
+    i64File,
+    [
+      'export function main(a: i32, b: i32): i32 {',
+      '  const x: i64 = 10000000000;',
+      '  const y: i64 = 2500000000;',
+      '  const z: i64 = (x + y) / 500000000;',
+      '  const label: string = "tsfg";',
+      '  const extra: i32 = a + b + 4;',
+      '  if (z === 25 && label === "tsfg") {',
+      '    return extra + 25;',
+      '  }',
+      '  return 0;',
+      '}',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const dapI64 = new TsfgDapServer();
+  await dapI64.handleMessage({ seq: 1, type: 'request', command: 'initialize', arguments: {} });
+  await dapI64.handleMessage({
+    seq: 2,
+    type: 'request',
+    command: 'setBreakpoints',
+    arguments: { source: { path: i64File }, breakpoints: [{ line: 7 }] },
+  });
+  const i64Launch = await dapI64.handleMessage({
+    seq: 3,
+    type: 'request',
+    command: 'launch',
+    arguments: { program: i64File, entry: 'main', args: ['10', '3'], stopOnEntry: false },
+  });
+  assert.ok(i64Launch.some((m) => m.event === 'stopped' && m.body.reason === 'breakpoint'));
+  const evStrConcat = await dapI64.handleMessage({
+    seq: 4,
+    type: 'request',
+    command: 'evaluate',
+    arguments: { expression: '"ok:" + label', frameId: 1 },
+  });
+  assert.equal(evStrConcat[0].success, true);
+  assert.equal(evStrConcat[0].body.result, '"ok:tsfg"');
+  const evStrEq = await dapI64.handleMessage({
+    seq: 5,
+    type: 'request',
+    command: 'evaluate',
+    arguments: { expression: "label === 'tsfg'", frameId: 1 },
+  });
+  assert.equal(evStrEq[0].success, true);
+  assert.equal(evStrEq[0].body.result, 'true');
+  const evBig = await dapI64.handleMessage({
+    seq: 6,
+    type: 'request',
+    command: 'evaluate',
+    arguments: { expression: '100n + 23n', frameId: 1 },
+  });
+  assert.equal(evBig[0].success, true);
+  assert.equal(evBig[0].body.result, '123');
+
+  const i64End = await dapI64.handleMessage({ seq: 7, type: 'request', command: 'continue', arguments: { threadId: 1 } });
+  assert.ok(i64End.some((m) => m.event === 'terminated'));
+  assert.equal(dapI64.lastRun.vmResult.status, 'ok');
+  assert.equal(dapI64.lastRun.vmResult.i32, 42);
+  assert.equal(dapI64.interactive.returnValue.val, dapI64.lastRun.vmResult.i32);
+
+  // 4. Multi-file per-function `source.path` tracking in `stackTrace`!
+  const helperFile = path.join(dir, 'mod_helper.ts');
+  const mainMultiFile = path.join(dir, 'mod_main.ts');
+  await writeFile(helperFile, 'export function doubleIt(v: i32): i32 {\n  const r: i32 = v * 2;\n  return r;\n}\n', 'utf8');
+  await writeFile(mainMultiFile, 'import { doubleIt } from "./mod_helper";\nexport function main(x: i32): i32 {\n  const y: i32 = doubleIt(x);\n  return y + 1;\n}\n', 'utf8');
+  const dapMulti = new TsfgDapServer();
+  await dapMulti.handleMessage({ seq: 1, type: 'request', command: 'initialize', arguments: {} });
+  await dapMulti.handleMessage({
+    seq: 2,
+    type: 'request',
+    command: 'setBreakpoints',
+    arguments: { source: { path: mainMultiFile }, breakpoints: [{ line: 3 }] },
+  });
+  await dapMulti.handleMessage({
+    seq: 3,
+    type: 'request',
+    command: 'launch',
+    arguments: { program: mainMultiFile, entry: 'main', args: ['20'], stopOnEntry: false },
+  });
+  const si = await dapMulti.handleMessage({ seq: 4, type: 'request', command: 'stepIn', arguments: { threadId: 1 } });
+  assert.ok(si.some((m) => m.event === 'stopped'));
+  const stMulti = await dapMulti.handleMessage({ seq: 5, type: 'request', command: 'stackTrace', arguments: { threadId: 1 } });
+  assert.equal(stMulti[0].body.stackFrames.length, 2);
+  assert.equal(path.basename(stMulti[0].body.stackFrames[0].source.path), 'mod_helper.ts');
+  assert.equal(path.basename(stMulti[0].body.stackFrames[1].source.path), 'mod_main.ts');
+
+  // 5. Fail-closed unimplemented opcode + init-function trap propagation (state MUST stay 'trapped', NEVER 'ready'!)
+  const sess = dapTry.interactive;
+  sess.decoded.functions[0].instructions.push({ op: 'nonexistent_opcode_999', dst: 0, a: 0, b: 0, imm32: 0, span: { start: 0, end: 1 } });
+  sess.callStack = [];
+  sess.state = 'ready';
+  sess._pushFrame(0, [1], null);
+  sess._currentFrame().pc = sess.decoded.functions[0].instructions.length - 1;
+  const badStep = sess.stepInstruction();
+  assert.equal(badStep.status, 'trapped');
+  assert.match(badStep.code, /r05-unimplemented-opcode/);
+
+  const initTrapFile = path.join(dir, 'init_trap.ts');
+  await writeFile(
+    initTrapFile,
+    'function failInit(x: i32): i32 { return 10 / x; }\nconst g: i32 = failInit(0);\nexport function main(): i32 { return g; }\n',
+    'utf8',
+  );
+  const dapInitTrap = new TsfgDapServer();
+  await dapInitTrap.handleMessage({ seq: 1, type: 'request', command: 'initialize', arguments: {} });
+  const initLaunch = await dapInitTrap.handleMessage({
+    seq: 2,
+    type: 'request',
+    command: 'launch',
+    arguments: { program: initTrapFile, entry: 'main', args: [], stopOnEntry: true },
+  });
+  assert.ok(initLaunch.some((m) => m.event === 'terminated'), 'Init trap MUST terminate instead of silently resetting state to ready!');
+  assert.equal(dapInitTrap.interactive.state, 'trapped');
+  assert.equal(dapInitTrap.interactive.trapCode, 'r01-t-divide-zero');
+
+  await rm(dir, { recursive: true, force: true });
 });

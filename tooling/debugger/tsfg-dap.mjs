@@ -44,15 +44,22 @@ export class TsfgDapServer {
         }),
       );
     } else {
-      if (outcome.returnValue) {
-        msgs.push(
-          this._event('output', {
-            category: 'console',
-            output: `tsfg-vm exited (${outcome.reason}): ${String(outcome.returnValue.val)}\n`,
-          }),
-        );
-      }
-      msgs.push(this._event('terminated'));
+      const detail = outcome.trapCode
+        ? `trap=${outcome.trapCode}`
+        : outcome.returnValue !== undefined
+          ? String(outcome.returnValue.val)
+          : '';
+      msgs.push(
+        this._event('output', {
+          category: outcome.reason === 'trapped' || outcome.reason === 'exception' ? 'stderr' : 'console',
+          output: `tsfg-vm exited (${outcome.reason}): ${detail}\n`,
+        }),
+      );
+      msgs.push(this._event('terminated', {
+        reason: outcome.reason,
+        ...(outcome.trapCode ? { trapCode: outcome.trapCode } : {}),
+        ...(outcome.returnValue ? { returnValue: outcome.returnValue.val } : {}),
+      }));
     }
   }
 

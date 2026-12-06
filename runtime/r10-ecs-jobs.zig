@@ -2121,8 +2121,12 @@ fn evalBatchOpRow(ctx: *const ChunkKernelCtx, op: ChunkBatchOp, row: usize) EcsE
             const dst = try dst_col.fieldSliceI32(op.dst.field_idx, n);
             const a = try a_col.fieldSliceI32(op.a.field_idx, n);
             const b = try ctx.bound_columns[op.b.access_idx].fieldSliceI32(op.b.field_idx, n);
-            if (b[row] == 0 or (a[row] == std.math.minInt(i32) and b[row] == -1)) return true; // TRAPPED!
-            dst[row] = @rem(a[row], b[row]);
+            if (b[row] == 0) return true; // TRAPPED!
+            if (a[row] == std.math.minInt(i32) and b[row] == -1) {
+                dst[row] = 0; // R01 semantics: MIN_I32 % -1 == 0 (never traps)
+            } else {
+                dst[row] = @rem(a[row], b[row]);
+            }
         },
         .u32_add => {
             const dst = try dst_col.fieldSliceU32(op.dst.field_idx, n);
@@ -2299,6 +2303,7 @@ pub fn executeChunkBatchOps(
             // Pre-check EVERY trapping op across the 4-lane stripe BEFORE mutating ANY column!
             // If an earlier op writes a column read by the trapping op, fall back to exact row-by-row order.
             var stripe_has_trap = false;
+            var stripe_needs_scalar = false;
             var depends_on_prior_write = false;
             for (ops, 0..) |op, oi| {
                 if (!op.kind.canTrap()) continue;
@@ -2318,12 +2323,20 @@ pub fn executeChunkBatchOps(
                     const bv: Vec4i = b[i..][0..4].*;
                     const bad_z = bv == @as(Vec4i, @splat(0));
                     const bad_ov = (av == @as(Vec4i, @splat(std.math.minInt(i32)))) & (bv == @as(Vec4i, @splat(-1)));
-                    if (@reduce(.Or, bad_z | bad_ov)) {
-                        stripe_has_trap = true;
+                    if (op.kind == .i32_checked_rem) {
+                        // MIN_I32 % -1 evaluates to 0 (no trap), so route through scalar row evaluator
+                        // to avoid x86 idiv overflow while only trapping when b == 0.
+                        if (@reduce(.Or, bad_z)) stripe_has_trap = true;
+                        if (@reduce(.Or, bad_z | bad_ov)) stripe_needs_scalar = true;
+                    } else {
+                        if (@reduce(.Or, bad_z | bad_ov)) {
+                            stripe_has_trap = true;
+                            stripe_needs_scalar = true;
+                        }
                     }
                 }
             }
-            if (depends_on_prior_write or stripe_has_trap) {
+            if (depends_on_prior_write or stripe_needs_scalar) {
                 for (0..4) |lane| {
                     const row = i + lane;
                     for (ops) |op| {
@@ -2495,38 +2508,82 @@ pub fn executeSchedule(
         defer world.allocator.free(outcomes);
         @memset(outcomes, .{ .processed = 0, .used_simd = false });
 
-        const WaveCtx = struct {
-            systems: []const SystemDesc,
-            items: []const TaskItem,
-            outcomes: []BatchExecOutcome,
-            fn run(c: @This(), idx: usize) !void {
-                const it = c.items[idx];
-                c.outcomes[idx] = try executeSystemOnChunk(&c.systems[it.sys_idx], it.chunk);
+        if (pool.deterministic or pool.worker_count == 1) {
+            // Deterministic mode: execute tasks in strict ascending (sys_idx, row_base) order
+            // and stop IMMEDIATELY on the first trapped chunk so subsequent chunks are NEVER mutated!
+            _ = pool.total_dispatches.fetchAdd(1, .acq_rel);
+            if (total_stats.distinct_workers == 0) total_stats.distinct_workers = 1;
+            for (tasks.items, 0..) |it, ti| {
+                if (cancel_token) |ct| {
+                    if (ct.isCancelled()) {
+                        total_stats.cancelled = true;
+                        break;
+                    }
+                }
+                const outcome = try executeSystemOnChunk(&schedule.systems[it.sys_idx], it.chunk);
+                outcomes[ti] = outcome;
+                total_stats.chunks_processed += 1;
+                total_stats.tasks_completed += 1;
+                if (outcome.used_simd) total_stats.used_simd = true;
+                if (outcome.trapped) {
+                    total_stats.trapped = true;
+                    total_stats.first_trap_system = it.sys_idx;
+                    total_stats.first_trap_row = it.row_base + outcome.first_trap_index;
+                    break;
+                }
             }
-        };
+        } else {
+            // Parallel mode: coordinate an atomic wave_aborted flag so post-trap chunks abort cleanly
+            // without mutating downstream entities once any chunk traps.
+            var wave_aborted = std.atomic.Value(bool).init(false);
+            var executed_chunks = std.atomic.Value(usize).init(0);
+            const WaveCtx = struct {
+                systems: []const SystemDesc,
+                items: []const TaskItem,
+                outcomes: []BatchExecOutcome,
+                wave_aborted: *std.atomic.Value(bool),
+                executed_chunks: *std.atomic.Value(usize),
+                fn run(c: @This(), idx: usize) !void {
+                    if (c.wave_aborted.load(.acquire)) return;
+                    const it = c.items[idx];
+                    const outcome = try executeSystemOnChunk(&c.systems[it.sys_idx], it.chunk);
+                    c.outcomes[idx] = outcome;
+                    _ = c.executed_chunks.fetchAdd(1, .acq_rel);
+                    if (outcome.trapped) {
+                        c.wave_aborted.store(true, .release);
+                    }
+                }
+            };
 
-        const st = pool.parallelFor(
-            tasks.items.len,
-            cancel_token,
-            WaveCtx{ .systems = schedule.systems, .items = tasks.items, .outcomes = outcomes },
-            WaveCtx.run,
-        ) catch |err| {
-            if (err == error.BorrowConflict) return error.BorrowConflict;
-            return error.JobFailed;
-        };
+            const st = pool.parallelFor(
+                tasks.items.len,
+                cancel_token,
+                WaveCtx{
+                    .systems = schedule.systems,
+                    .items = tasks.items,
+                    .outcomes = outcomes,
+                    .wave_aborted = &wave_aborted,
+                    .executed_chunks = &executed_chunks,
+                },
+                WaveCtx.run,
+            ) catch |err| {
+                if (err == error.BorrowConflict) return error.BorrowConflict;
+                return error.JobFailed;
+            };
 
-        total_stats.chunks_processed += tasks.items.len;
-        total_stats.tasks_completed += st.tasks_completed;
-        total_stats.tasks_stolen += st.tasks_stolen;
-        if (st.distinct_workers > total_stats.distinct_workers) total_stats.distinct_workers = st.distinct_workers;
-        if (st.cancelled) total_stats.cancelled = true;
+            total_stats.chunks_processed += executed_chunks.load(.acquire);
+            total_stats.tasks_completed += st.tasks_completed;
+            total_stats.tasks_stolen += st.tasks_stolen;
+            if (st.distinct_workers > total_stats.distinct_workers) total_stats.distinct_workers = st.distinct_workers;
+            if (st.cancelled) total_stats.cancelled = true;
 
-        for (outcomes, 0..) |o, ti| {
-            if (o.used_simd) total_stats.used_simd = true;
-            if (o.trapped and !total_stats.trapped) {
-                total_stats.trapped = true;
-                total_stats.first_trap_system = tasks.items[ti].sys_idx;
-                total_stats.first_trap_row = tasks.items[ti].row_base + o.first_trap_index;
+            for (outcomes, 0..) |o, ti| {
+                if (o.used_simd) total_stats.used_simd = true;
+                if (o.trapped and !total_stats.trapped) {
+                    total_stats.trapped = true;
+                    total_stats.first_trap_system = tasks.items[ti].sys_idx;
+                    total_stats.first_trap_row = tasks.items[ti].row_base + o.first_trap_index;
+                }
             }
         }
         if (total_stats.trapped or total_stats.cancelled) break;
@@ -2951,4 +3008,91 @@ test "R10 Arbitrary @system conflict-graph wave scheduling, SIMD batch execution
     try std.testing.expectEqual(@as(usize, 6), trap_st.first_trap_row);
     for (0..6) |k| try std.testing.expectEqual(@as(i32, 50), try world.getFieldI32(trap_handles[k], ratio_id, 2));
     for (6..10) |k| try std.testing.expectEqual(@as(i32, -1), try world.getFieldI32(trap_handles[k], ratio_id, 2));
+}
+
+test "R10 Multi-chunk deterministic post-trap isolation (70+ entities) & i32_checked_rem MIN_I32 % -1 == 0" {
+    const allocator = std.testing.allocator;
+    var world = DynamicEcsWorld.init(allocator);
+    defer world.deinit();
+
+    const ratio_id = try world.registerComponentSchema("RatioMultiChunk", &.{
+        .{ .name = "num", .kind = .i32 },
+        .{ .name = "den", .kind = .i32 },
+        .{ .name = "out", .kind = .i32 },
+    });
+    const rem_id = try world.registerComponentSchema("RemEdge", &.{
+        .{ .name = "num", .kind = .i32 },
+        .{ .name = "den", .kind = .i32 },
+        .{ .name = "out", .kind = .i32 },
+    });
+
+    // Spawn 80 entities (> CHUNK_CAP = 64 -> spans 2 chunks: [0..63] and [64..79]).
+    // Row 6 in chunk 0 traps on / 0. Every entity at row >= 6 INCLUDING row 65 in chunk 1 MUST remain -1!
+    var handles: [80]EntityHandle = undefined;
+    for (0..80) |i| {
+        const e = try world.spawn(DynamicEcsWorld.maskFor(ratio_id));
+        handles[i] = e;
+        try world.setFieldI32(e, ratio_id, 0, @intCast((i + 1) * 100));
+        try world.setFieldI32(e, ratio_id, 1, if (i == 6) 0 else @intCast((i + 1) * 2));
+        try world.setFieldI32(e, ratio_id, 2, -1);
+    }
+
+    const div_ops = [_]ChunkBatchOp{
+        .{ .kind = .i32_checked_div, .dst = .{ .access_idx = 0, .field_idx = 2 }, .a = .{ .access_idx = 0, .field_idx = 0 }, .b = .{ .access_idx = 0, .field_idx = 1 } },
+    };
+    const div_sys = [_]SystemDesc{
+        .{
+            .name = "checked_div_multichunk",
+            .accesses = &.{.{ .comp_id = ratio_id, .access = .write }},
+            .kernel = .{ .bytecode_ops = &div_ops },
+        },
+    };
+    var div_sched = try buildConflictGraphSchedule(allocator, &div_sys);
+    defer div_sched.deinit();
+    const det_pool = try PersistentThreadPool.createWithMode(allocator, 1, true);
+    defer det_pool.deinit();
+
+    const div_st = try executeSchedule(&world, det_pool, &div_sched, null);
+    try std.testing.expect(div_st.trapped);
+    try std.testing.expectEqual(@as(usize, 6), div_st.first_trap_row);
+    try std.testing.expectEqual(@as(usize, 1), div_st.chunks_processed);
+    for (0..6) |k| try std.testing.expectEqual(@as(i32, 50), try world.getFieldI32(handles[k], ratio_id, 2));
+    for (6..80) |k| try std.testing.expectEqual(@as(i32, -1), try world.getFieldI32(handles[k], ratio_id, 2));
+    // Specifically verify row 65 in chunk 1 was NOT overwritten!
+    try std.testing.expectEqual(@as(i32, -1), try world.getFieldI32(handles[65], ratio_id, 2));
+
+    // Verify i32_checked_rem: MIN_I32 % -1 == 0 (no trap!), while % 0 still traps with prior writes preserved!
+    var rem_handles: [10]EntityHandle = undefined;
+    const nums = [_]i32{ 17, std.math.minInt(i32), -25, 100, 7, std.math.minInt(i32), 42, 99, 12, 8 };
+    const dens = [_]i32{ 5, -1, 4, 7, 3, -1, 0, 10, 5, 2 };
+    for (0..10) |i| {
+        const e = try world.spawn(DynamicEcsWorld.maskFor(rem_id));
+        rem_handles[i] = e;
+        try world.setFieldI32(e, rem_id, 0, nums[i]);
+        try world.setFieldI32(e, rem_id, 1, dens[i]);
+        try world.setFieldI32(e, rem_id, 2, -999);
+    }
+    const rem_ops = [_]ChunkBatchOp{
+        .{ .kind = .i32_checked_rem, .dst = .{ .access_idx = 0, .field_idx = 2 }, .a = .{ .access_idx = 0, .field_idx = 0 }, .b = .{ .access_idx = 0, .field_idx = 1 } },
+    };
+    const rem_sys = [_]SystemDesc{
+        .{
+            .name = "checked_rem_r01",
+            .accesses = &.{.{ .comp_id = rem_id, .access = .write }},
+            .kernel = .{ .bytecode_ops = &rem_ops },
+        },
+    };
+    var rem_sched = try buildConflictGraphSchedule(allocator, &rem_sys);
+    defer rem_sched.deinit();
+
+    const rem_st = try executeSchedule(&world, det_pool, &rem_sched, null);
+    try std.testing.expect(rem_st.trapped);
+    try std.testing.expectEqual(@as(usize, 6), rem_st.first_trap_row);
+    try std.testing.expectEqual(@as(i32, 2), try world.getFieldI32(rem_handles[0], rem_id, 2));
+    try std.testing.expectEqual(@as(i32, 0), try world.getFieldI32(rem_handles[1], rem_id, 2)); // MIN_I32 % -1 == 0!
+    try std.testing.expectEqual(@as(i32, -1), try world.getFieldI32(rem_handles[2], rem_id, 2));
+    try std.testing.expectEqual(@as(i32, 2), try world.getFieldI32(rem_handles[3], rem_id, 2));
+    try std.testing.expectEqual(@as(i32, 1), try world.getFieldI32(rem_handles[4], rem_id, 2));
+    try std.testing.expectEqual(@as(i32, 0), try world.getFieldI32(rem_handles[5], rem_id, 2)); // MIN_I32 % -1 == 0 in second stripe!
+    for (6..10) |k| try std.testing.expectEqual(@as(i32, -999), try world.getFieldI32(rem_handles[k], rem_id, 2));
 }

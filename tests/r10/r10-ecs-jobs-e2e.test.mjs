@@ -22,8 +22,8 @@ const CLI_EXE = path.join('E:\\tsfg-build\\m5-worktree', 'tsfg-r10-ecs.exe');
 
 function zigEnv() {
   return resolveZigCacheEnv({
-    ZIG_LOCAL_CACHE_DIR: 'E:\\tsfg-build\\zig-local-cache',
-    ZIG_GLOBAL_CACHE_DIR: 'E:\\tsfg-build\\zig-global-cache',
+    ZIG_LOCAL_CACHE_DIR: process.env.ZIG_LOCAL_CACHE_DIR ?? 'E:\\tsfg-build\\m5-worktree\\zig-local-cache',
+    ZIG_GLOBAL_CACHE_DIR: process.env.ZIG_GLOBAL_CACHE_DIR ?? 'E:\\tsfg-build\\zig-global-cache',
   });
 }
 
@@ -287,7 +287,8 @@ export function keep(): i32 { return 1; }
 test('R10 Adversarial: Manifest CLI Exact First-Trap + Prior-Write Preservation & Alias Conflict Rejection', () => {
   ensureR10CliBuilt();
 
-  // 1. Checked division trap on row 6 preserves exact writes 0..5 and leaves 6..9 untouched (-1)!
+  // 1. Multi-chunk (80 entities > CHUNK_CAP=64) deterministic trap on row 6 preserves 0..5 and leaves
+  //    rows 6..63 in chunk 0 AND rows 64..79 (including row 65 in chunk 1!) completely untouched (-1)!
   const trapManifest = {
     workers: 1,
     deterministic: true,
@@ -295,7 +296,7 @@ test('R10 Adversarial: Manifest CLI Exact First-Trap + Prior-Write Preservation 
     components: [
       { name: 'Ratio', fields: [{ name: 'num', kind: 'i32' }, { name: 'den', kind: 'i32' }, { name: 'out', kind: 'i32' }] },
     ],
-    entities: Array.from({ length: 10 }, (_, i) => ({
+    entities: Array.from({ length: 80 }, (_, i) => ({
       components: { Ratio: { num: (i + 1) * 100, den: i === 6 ? 0 : (i + 1) * 2, out: -1 } },
     })),
     systems: [
@@ -316,7 +317,50 @@ test('R10 Adversarial: Manifest CLI Exact First-Trap + Prior-Write Preservation 
   assert.equal(trapOut.trapped, true);
   assert.equal(trapOut.firstTrapRow, 6);
   for (let i = 0; i < 6; i++) assert.equal(trapOut.entities[i].components.Ratio.out, 50);
-  for (let i = 6; i < 10; i++) assert.equal(trapOut.entities[i].components.Ratio.out, -1);
+  for (let i = 6; i < 80; i++) assert.equal(trapOut.entities[i].components.Ratio.out, -1);
+  assert.equal(trapOut.entities[65].components.Ratio.out, -1, 'Row 65 in chunk 1 MUST NOT be mutated after row 6 trapped!');
+
+  // 1b. `i32_checked_rem` on `MIN_I32 % -1` evaluates to `0` (R01 semantics, NO trap!), while `% 0` still traps!
+  const remManifest = {
+    workers: 1,
+    deterministic: true,
+    steps: 1,
+    components: [
+      { name: 'Rem', fields: [{ name: 'num', kind: 'i32' }, { name: 'den', kind: 'i32' }, { name: 'out', kind: 'i32' }] },
+    ],
+    entities: [
+      { components: { Rem: { num: 17, den: 5, out: -99 } } },
+      { components: { Rem: { num: -2147483648, den: -1, out: -99 } } },
+      { components: { Rem: { num: -25, den: 4, out: -99 } } },
+      { components: { Rem: { num: 100, den: 7, out: -99 } } },
+      { components: { Rem: { num: -2147483648, den: -1, out: -99 } } },
+      { components: { Rem: { num: 42, den: 0, out: -99 } } },
+      { components: { Rem: { num: 10, den: 3, out: -99 } } },
+    ],
+    systems: [
+      {
+        name: 'checked_rem',
+        accesses: [{ component: 'Rem', access: 'write' }],
+        ops: [{ kind: 'i32_checked_rem', dst: [0, 2], a: [0, 0], b: [0, 1] }],
+      },
+    ],
+  };
+  const remRun = spawnSync(CLI_EXE, ['--manifest-stdin'], {
+    input: JSON.stringify(remManifest),
+    encoding: 'utf8',
+    env: zigEnv(),
+  });
+  assert.equal(remRun.status, 0, remRun.stderr);
+  const remOut = JSON.parse(remRun.stdout.trim());
+  assert.equal(remOut.trapped, true);
+  assert.equal(remOut.firstTrapRow, 5);
+  assert.equal(remOut.entities[0].components.Rem.out, 2);
+  assert.equal(remOut.entities[1].components.Rem.out, 0);
+  assert.equal(remOut.entities[2].components.Rem.out, -1);
+  assert.equal(remOut.entities[3].components.Rem.out, 2);
+  assert.equal(remOut.entities[4].components.Rem.out, 0);
+  assert.equal(remOut.entities[5].components.Rem.out, -99);
+  assert.equal(remOut.entities[6].components.Rem.out, -99);
 
   // 2. Intra-system Read+Write alias conflict MUST fail closed!
   const aliasManifest = {
