@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Real TypeScript Function-Level Live Hot-Reload E2E Suite:
-//   - Persistent `tsfg-runtime --serve` process with stateful module globals
-//   - Single-function AST diff on real `.ts` source
+//   - Persistent `tsfg-runtime --serve` process routing ALL functions through `eng.hot.cells`
+//   - Official Go Frontend `tsfg-frontend.exe --tsfg-hir-v1` contract & diff extraction
 //   - Live Bytecode Tier patch (v1 -> v2) with f64 & string signatures
 //   - Live Native Windows x64 AOT DLL Tier patch (v2 -> v3) with generic TypedVal + string ABI
-//   - Fail-closed signature mismatch rejection without interrupting live execution
-//   - Zero-restart live rollback (v3 native -> v2 bytecode) preserving globals
-//   - Real `fs.watch` disk-save automatic hot reload
+//   - True 3-Phase Hot Reload (`Old Native -> Immediate Bytecode -> Background Native DLL`)
+//   - Non-exported internal helper, Class instance method, and Live Escaped Closure hot-reload
+//     preserving live `GenGc` heap objects & `env_obj` + rejecting `captureLayoutHash` mismatch
+//   - End-to-end Transactional `.ts` Static-State Schema Migration (`ModuleReloadTx`:
+//     `begin` -> `stage` -> `validate` -> `commit` | `rollback`)
+//   - Fail-closed signature/effect/capture/static-schema mismatch rejection without disturbing live state
+//   - Zero-restart live rollback preserving globals & unloading retired DLLs
+//   - Real `fs.watch` disk-save automatic hot reload + leak-free `stop()` teardown
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
@@ -81,6 +86,7 @@ export function step(x: f64): f64 {
   try {
     const ready = await session.start(v1);
     assert.equal(ready.status, 'ready');
+    assert.equal(ready.staticEpoch, 1);
 
     // 1. Base v1 execution (tickCount becomes 1; compute(10) = 21; step = 22)
     const r1 = await session.call('step', ['f64:10']);
@@ -125,7 +131,7 @@ export function step(x: f64): f64 {
     assert.equal(pBad.rejected[0].runtimeResponse.ok, false);
     assert.equal(pBad.rejected[0].runtimeResponse.error, 'SignatureMismatch');
 
-    // 4a. Fixed-width tsfg scalar types MUST remain distinct in canonical contracts (i32 !== f64 !== i64)!
+    // 4a. Fixed-width tsfg scalar types MUST remain distinct in canonical HIR contracts (i32 !== f64 !== i64)!
     const cI32 = extractTsModuleContracts('let g: i32 = 0;\nexport function f(x: i32): i32 { return x + g; }\n');
     const cF64 = extractTsModuleContracts('let g: f64 = 0;\nexport function f(x: f64): f64 { return x + g; }\n');
     const cAlias = extractTsModuleContracts('type Score = i32;\nlet g: Score = 0;\nexport function f(x: Score): Score { return x + g; }\n');
@@ -141,6 +147,7 @@ export function step(x: f64): f64 {
     assert.equal(pSchema.rejected[0].code, 'r09-static-schema-mismatch');
     assert.equal(pSchema.rejected[0].runtimeResponse.ok, false);
     assert.equal(pSchema.rejected[0].runtimeResponse.error, 'StaticSchemaMismatch');
+    assert.equal(pSchema.rejected[0].runtimeResponse.reason, 'DataMigrationForbidden');
 
     // 4b2. Effect widening (pure `compute` mutating module global) MUST be rejected fail-closed (ADR-0018)!
     const vWideEffect = `
@@ -162,6 +169,7 @@ export function step(x: f64): f64 {
     assert.equal(pEff.rejected[0].code, 'r09-effect-mismatch');
     assert.equal(pEff.rejected[0].runtimeResponse.ok, false);
     assert.equal(pEff.rejected[0].runtimeResponse.error, 'ContractMismatch');
+    assert.equal(pEff.rejected[0].runtimeResponse.reason, 'EffectContractMismatch');
 
     // 4c. Bad RPC arg, unknown op & OOB fnIdx MUST emit clean single error responses with zero crash/framing desync!
     const badArgRes = await session.call('step', ['not-a-valid-int']);
@@ -205,12 +213,13 @@ export function step(x: f64): f64 { tickCount = tickCount + 1; return compute(x)
     assert.equal(rb.ok, true);
     assert.equal(rb.codeVersion, 4);
     assert.equal(rb.tier, 'patch_bytecode');
+    assert.ok(rb.unloadedDlls >= 1, `expected v3 DLL unload on rollback, got ${JSON.stringify(rb)}`);
 
     const r5 = await session.call('step', ['f64:10']);
     assert.equal(r5.ok, true);
     assert.equal(f64FromHex(r5.f64Bits), 40); // v2 (35) + persistent tickCount (5)
 
-    // 6. Native DLL patch of stateful `step` itself synchronizes persistent VM globals (`tickCount`: 5 -> 6)!
+    // 6. Native DLL patch of stateful `step` itself synchronizes persistent VM globals (`tickCount`: 5 -> 15)!
     const v4StatefulNative = `
 let tickCount: f64 = 0;
 
@@ -239,7 +248,8 @@ export function step(x: f64): f64 {
     assert.equal(rbStep.ok, true);
     assert.equal(rbStep.codeVersion, 3);
     assert.equal(rbStep.tier, 'base_bytecode');
-    assert.ok(rbStep.reclaimed >= 1, `expected epoch reclamation of retired native DLL, got ${JSON.stringify(rbStep)}`);
+    assert.ok(rbStep.reclaimedDescriptors >= 1, `expected epoch reclamation of retired native DLL, got ${JSON.stringify(rbStep)}`);
+    assert.ok(rbStep.unloadedDlls >= 1, `expected DLL unload, got ${JSON.stringify(rbStep)}`);
 
     const r7 = await session.call('step', ['f64:10']);
     assert.equal(r7.ok, true, JSON.stringify(r7));
@@ -250,14 +260,16 @@ export function step(x: f64): f64 {
     assert.equal(st.patches, 5);
     assert.ok(st.rejections >= 2);
     assert.equal(st.rollbacks, 2);
-    assert.ok(st.reclaimed >= 1);
+    assert.ok(st.reclaimedDescriptors >= 2);
+    assert.ok(st.unloadedDlls >= 2);
+    assert.equal(st.staticEpoch, 1);
   } finally {
     await session.stop();
     await rm(workDir, { recursive: true, force: true });
   }
 });
 
-test('R09 Live TS Hot Reload: fs.watch disk edit triggers automatic live function patch on running runtime', async () => {
+test('R09 Live TS Hot Reload: fs.watch disk edit triggers automatic live function patch & clean stop() clears pending timers', async () => {
   const workDir = path.join(resolveTempDir('r09-live-watch'), `watch_${Date.now()}`);
   await mkdir(workDir, { recursive: true });
   const tsFile = path.join(workDir, 'live_app.ts');
@@ -311,11 +323,13 @@ export function run(n: i32): i32 { calls = calls + 1; return score(n) + calls; }
     assert.equal(after.i32, 42);
   } finally {
     await session.stop();
+    assert.equal(session._watchTimer, null);
+    assert.equal(session._activeTimers.size, 0);
     await rm(workDir, { recursive: true, force: true });
   }
 });
 
-test('R09 Live TS Hot Reload: patched helper + nested closure execute v2 bodies & transitive effect widening is rejected fail-closed', async () => {
+test('R09 Live TS Hot Reload: tsfg.hir.v1 contract accuracy + patched helper + nested closure + transitive effect widening & ADR-0018 narrowing', async () => {
   const objPropContract = extractTsModuleContracts(`
 let tickCount: i32 = 0;
 export function makeObj(x: i32): i32 {
@@ -344,13 +358,14 @@ export function viaShorthand(): i32 {
   return o.tickCount + f.cbHelper(1);
 }
 `);
-  assert.equal(objPropContract.functions.get('makeObj').effectKey, 'pure');
-  assert.ok(objPropContract.functions.get('shadowThenMutate').effectKey.includes('writes-global:tickCount'));
-  assert.ok(objPropContract.functions.get('viaCallback').directCalls.includes('cbHelper'));
-  assert.ok(objPropContract.functions.get('viaCallback').effectKey.includes('writes-global:tickCount'));
-  assert.ok(objPropContract.functions.get('viaShorthand').effectKey.includes('reads-global:tickCount'));
-  assert.ok(objPropContract.functions.get('viaShorthand').directCalls.includes('cbHelper'));
-  assert.ok(objPropContract.functions.get('viaShorthand').effectKey.includes('writes-global:tickCount'));
+  // Object property key `{ tickCount: x }` does NOT read/write module global `tickCount`!
+  assert.ok(!objPropContract.functions.get('makeObj').effects.some((e) => e.includes('tickCount')));
+  assert.ok(objPropContract.functions.get('shadowThenMutate').effects.includes('write:tickCount'));
+  assert.ok(objPropContract.functions.get('viaCallback').directCallNames.includes('cbHelper'));
+  assert.ok(objPropContract.functions.get('viaCallback').effects.includes('write:tickCount'));
+  assert.ok(objPropContract.functions.get('viaShorthand').effects.includes('read:tickCount'));
+  assert.ok(objPropContract.functions.get('viaShorthand').directCallNames.includes('cbHelper'));
+  assert.ok(objPropContract.functions.get('viaShorthand').effects.includes('write:tickCount'));
 
   // Default parameter initializers MUST participate in bodyHash & effect/directCall propagation!
   const defV1 = extractTsModuleContracts('let g: i32 = 0;\nfunction inc(): i32 { g = g + 1; return g; }\nexport function f(x: i32 = 1): i32 { return x; }\n');
@@ -358,8 +373,8 @@ export function viaShorthand(): i32 {
   const defEff = extractTsModuleContracts('let g: i32 = 0;\nfunction inc(): i32 { g = g + 1; return g; }\nexport function f(x: i32 = inc()): i32 { return x; }\n');
   assert.notEqual(defV1.functions.get('f').bodyHash, defV2.functions.get('f').bodyHash);
   assert.equal(defV1.functions.get('f').effectKey, 'pure');
-  assert.ok(defEff.functions.get('f').directCalls.includes('inc'));
-  assert.ok(defEff.functions.get('f').effectKey.includes('writes-global:g'));
+  assert.ok(defEff.functions.get('f').directCallNames.includes('inc'));
+  assert.ok(defEff.functions.get('f').effects.includes('write:g'));
 
   const v1 = `
 let tickCount: i32 = 0;
@@ -377,7 +392,25 @@ export function bump(): i32 {
 }
 `;
 
+  // Same capture layout (`offset` captured), updated helper + updated closure body!
   const v2HelperAndClosure = `
+let tickCount: i32 = 0;
+function helper(x: i32): i32 {
+  return x * 3;
+}
+export function compute(x: i32): i32 {
+  const offset: i32 = 20;
+  const addOff = (v: i32): i32 => v * 2 + offset;
+  return addOff(helper(x));
+}
+export function bump(): i32 {
+  tickCount = tickCount + 1;
+  return tickCount;
+}
+`;
+
+  // Capture layout expansion (`scale` newly captured) MUST reject with CaptureLayoutMismatch!
+  const vBadCaptureLayout = `
 let tickCount: i32 = 0;
 function helper(x: i32): i32 {
   return x * 3;
@@ -401,8 +434,7 @@ function helper(x: i32): i32 {
 }
 export function compute(x: i32): i32 {
   const offset: i32 = 20;
-  const scale: i32 = 2;
-  const addOff = (v: i32): i32 => v * scale + offset;
+  const addOff = (v: i32): i32 => v * 2 + offset;
   return addOff(helper(x));
 }
 export function bump(): i32 {
@@ -419,8 +451,7 @@ function helper(x: i32): i32 {
 }
 export function compute(x: i32): i32 {
   const offset: i32 = 20;
-  const scale: i32 = 2;
-  const addOff = (v: i32): i32 => v * scale + offset;
+  const addOff = (v: i32): i32 => v * 2 + offset;
   return addOff(helper(x));
 }
 export function bump(): i32 {
@@ -441,21 +472,27 @@ export function bump(): i32 {
     assert.equal(r1.ok, true, JSON.stringify(r1));
     assert.equal(r1.i32, 15);
 
-    // v2: patched bytecode calls updated v2 helper (4*3=12) AND updated v2 2-capture closure (12*2+20=44)
+    // v2: patches helper, compute, AND nested closure with preserved captureLayoutHash -> (4*3)*2 + 20 = 44!
     const p2 = await session.applySourceUpdate(v2HelperAndClosure, { tier: 'bytecode' });
     assert.equal(p2.status, 'patched', JSON.stringify(p2));
     const r2 = await session.call('compute', ['4']);
     assert.equal(r2.ok, true, JSON.stringify(r2));
     assert.equal(r2.i32, 44);
 
-    // v3: ONLY unexported helper changed -> exported caller `compute` is automatically patched and sees v3 helper (4+5=9 -> 9*2+20=38)
+    // Capture layout change on closure MUST be rejected fail-closed!
+    const pCapBad = await session.applySourceUpdate(vBadCaptureLayout, { tier: 'bytecode' });
+    assert.equal(pCapBad.status, 'rejected', JSON.stringify(pCapBad));
+    assert.ok(pCapBad.rejected.some((r) => r.code === 'r09-capture-layout-mismatch'), JSON.stringify(pCapBad));
+
+    // v3: ONLY unexported helper changed -> ONLY helper's FunctionCell is patched, compute immediately sees v3 helper (4+5=9 -> 9*2+20=38)!
     const p3 = await session.applySourceUpdate(v3HelperOnly, { tier: 'bytecode' });
     assert.equal(p3.status, 'patched', JSON.stringify(p3));
+    assert.deepEqual(p3.applied.map((a) => a.fn), ['helper']);
     const r3 = await session.call('compute', ['4']);
     assert.equal(r3.ok, true, JSON.stringify(r3));
     assert.equal(r3.i32, 38);
 
-    // v4: helper mutates tickCount -> transitive effect widening on pure `compute` rejected fail-closed!
+    // v4: helper mutates tickCount -> transitive effect widening on pure `compute` & `helper` rejected fail-closed!
     const p4 = await session.applySourceUpdate(v4TransitiveEffectWiden, { tier: 'bytecode' });
     assert.equal(p4.status, 'rejected', JSON.stringify(p4));
     assert.ok(p4.rejected.some((r) => r.fn === 'compute' && r.code === 'r09-effect-mismatch'), JSON.stringify(p4));
@@ -529,6 +566,316 @@ export function caller(x: i32): i32 { return leaf(x) * 4; }
     const rb = await session.rollback('leaf');
     assert.equal(rb.ok, true, JSON.stringify(rb));
     assert.equal((await session.call('caller', ['5'])).i32, 60); // (5+10)*4
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R09 Live TS Hot Reload: Non-Exported Helper, Class Instance Method, and Live Escaped Closure Hot-Reload Preserving Live GenGc Heap Objects', async () => {
+  const v1 = `
+class Box {
+  val: i32;
+  constructor(v: i32) { this.val = v; }
+  compute(x: i32): i32 { return this.val + x; }
+}
+function scaleHelper(x: i32): i32 {
+  return x * 2;
+}
+function makeAdder(off: i32): (x: i32) => i32 {
+  return (x: i32): i32 => x + off;
+}
+let savedBox: Box = new Box(10);
+let savedClosure: (x: i32) => i32 = makeAdder(5);
+export function bumpBox(d: i32): i32 {
+  savedBox.val = savedBox.val + d;
+  return savedBox.val;
+}
+export function evalAll(x: i32): i32 {
+  const r: i32 = savedClosure(scaleHelper(savedBox.compute(x)));
+  return r;
+}
+`;
+
+  // Edit 1: ONLY non-exported helper `scaleHelper` changes (`x * 2` -> `x * 3`)
+  const v2HelperOnly = v1.replace('return x * 2;', 'return x * 3;');
+
+  // Edit 2: ONLY class instance method `Box#compute` changes (`this.val + x` -> `this.val + x * 2`)
+  const v3MethodOnly = v2HelperOnly.replace('return this.val + x;', 'return this.val + x * 2;');
+
+  // Edit 3: ONLY live closure body changes (`x + off` -> `x + off * 10`, SAME captureLayoutHash!)
+  const v4ClosureOnly = v3MethodOnly.replace('return (x: i32): i32 => x + off;', 'return (x: i32): i32 => x + off * 10;');
+
+  // Edit 4 (negative): Change live closure capture layout (add extra captured variable!)
+  const v5BadCapture = v4ClosureOnly.replace(
+    'function makeAdder(off: i32): (x: i32) => i32 {\n  return (x: i32): i32 => x + off * 10;\n}',
+    'function makeAdder(off: i32): (x: i32) => i32 {\n  const extra: i32 = 7;\n  return (x: i32): i32 => x + off * 10 + extra;\n}',
+  );
+
+  const workDir = path.join(resolveTempDir('r09-live-full-units'), `units_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    const ready = await session.start(v1);
+    assert.equal(ready.status, 'ready');
+
+    // Mutate live `savedBox` on GenGc heap: 10 -> 15
+    assert.equal((await session.call('bumpBox', ['5'])).i32, 15);
+    // v1: ((15 + 3) * 2) + 5 = 41
+    assert.equal((await session.call('evalAll', ['3'])).i32, 41);
+
+    // 1. Hot-patch ONLY non-exported `scaleHelper`!
+    const pHelper = await session.applySourceUpdate(v2HelperOnly, { tier: 'bytecode' });
+    assert.equal(pHelper.status, 'patched', JSON.stringify(pHelper));
+    assert.deepEqual(pHelper.applied.map((a) => a.fn), ['scaleHelper']);
+    // ((15 + 3) * 3) + 5 = 59 (savedBox.val === 15 preserved!)
+    assert.equal((await session.call('evalAll', ['3'])).i32, 59);
+
+    // 2. Hot-patch ONLY class instance method `Box#compute`!
+    const pMethod = await session.applySourceUpdate(v3MethodOnly, { tier: 'bytecode' });
+    assert.equal(pMethod.status, 'patched', JSON.stringify(pMethod));
+    assert.deepEqual(pMethod.applied.map((a) => a.fn), ['Box#compute']);
+    assert.equal(pMethod.applied[0].kind, 'method');
+    // Existing live `savedBox` immediately dispatches to patched `Box#compute`: ((15 + 6) * 3) + 5 = 68!
+    assert.equal((await session.call('evalAll', ['3'])).i32, 68);
+
+    // 3. Hot-patch ONLY live escaped closure body (NEVER recreating `savedClosure`!)
+    const pClosure = await session.applySourceUpdate(v4ClosureOnly, { tier: 'bytecode' });
+    assert.equal(pClosure.status, 'patched', JSON.stringify(pClosure));
+    assert.equal(pClosure.applied.length, 1);
+    assert.equal(pClosure.applied[0].kind, 'closure');
+    // Existing live `savedClosure` preserves `env_obj` (off === 5) and runs new body: ((15 + 6) * 3) + 50 = 113!
+    assert.equal((await session.call('evalAll', ['3'])).i32, 113);
+
+    // 4. Reject capture layout mismatch on live closure fail-closed!
+    const pBadCap = await session.applySourceUpdate(v5BadCapture, { tier: 'bytecode' });
+    assert.equal(pBadCap.status, 'rejected', JSON.stringify(pBadCap));
+    assert.ok(pBadCap.rejected.some((r) => r.code === 'r09-capture-layout-mismatch'), JSON.stringify(pBadCap));
+    // Live state untouched!
+    assert.equal((await session.call('evalAll', ['3'])).i32, 113);
+
+    // 5. Rollback closure AND class method individually!
+    const closureHirId = pClosure.applied[0].hirId;
+    const rbCl = await session.rollback(closureHirId);
+    assert.equal(rbCl.ok, true, JSON.stringify(rbCl));
+    assert.equal((await session.call('evalAll', ['3'])).i32, 68);
+
+    const rbMeth = await session.rollback('Box#compute');
+    assert.equal(rbMeth.ok, true, JSON.stringify(rbMeth));
+    assert.equal((await session.call('evalAll', ['3'])).i32, 59);
+
+    // Verify ALL function cells (exported, internal_helper, method, closure) are reported in `eng.hot.cells` status!
+    const st = await session.status();
+    assert.equal(st.ok, true);
+    const kinds = new Set(st.slots.map((s) => s.kind));
+    assert.ok(kinds.has('function'), `missing function in ${JSON.stringify(st.slots)}`);
+    assert.ok(kinds.has('internal_helper'), `missing internal_helper in ${JSON.stringify(st.slots)}`);
+    assert.ok(kinds.has('method'), `missing method in ${JSON.stringify(st.slots)}`);
+    assert.ok(kinds.has('closure'), `missing closure in ${JSON.stringify(st.slots)}`);
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R09 Live TS True 3-Phase Hot Reload (Old Native -> Immediate Verified Bytecode -> Background Native DLL) + Interactive Debug Hook', async () => {
+  const v1 = `
+let tickCount: f64 = 0;
+export function compute(x: f64): f64 { return x + 1; }
+export function step(x: f64): f64 {
+  tickCount = tickCount + 1;
+  return compute(x) + tickCount;
+}
+`;
+  const v2Native = `
+let tickCount: f64 = 0;
+export function compute(x: f64): f64 { return x * 5; }
+export function step(x: f64): f64 {
+  tickCount = tickCount + 1;
+  return compute(x) + tickCount;
+}
+`;
+  const v3ThreePhase = `
+let tickCount: f64 = 0;
+export function compute(x: f64): f64 { return x * 20; }
+export function step(x: f64): f64 {
+  tickCount = tickCount + 1;
+  return compute(x) + tickCount;
+}
+`;
+
+  const workDir = path.join(resolveTempDir('r09-live-3phase'), `tp_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    await session.start(v1);
+
+    // Step 1: Upgrade `compute` to Old Native DLL (v2)
+    const pOldNative = await session.applySourceUpdate(v2Native, { tier: 'native' });
+    assert.equal(pOldNative.status, 'patched', JSON.stringify(pOldNative));
+    assert.equal(pOldNative.applied[0].tier, 'patch_native');
+    // tickCount -> 1; compute(10) = 50 -> step = 51
+    const rOldNative = await session.call('step', ['f64:10']);
+    assert.equal(f64FromHex(rOldNative.f64Bits), 51);
+
+    // Step 2: True 3-phase hot reload (`Old Native -> Immediate Verified Bytecode -> Background New Native DLL`)!
+    let sawBytecodePhase = false;
+    let bytecodePhaseVal = null;
+    const p3p = await session.applySourceUpdate(v3ThreePhase, {
+      tier: 'three_phase',
+      waitForNative: true,
+      onBytecodePhase: async (evt) => {
+        sawBytecodePhase = true;
+        assert.equal(evt.applied[0].tier, 'patch_bytecode');
+        assert.equal(evt.applied[0].codeVersion, 3);
+        // Execute a live frame ON Phase 1 Verified Bytecode while Phase 2 Native DLL compiles in background!
+        // tickCount -> 2; compute(10) = 200 -> step = 202
+        const midRes = await session.call('step', ['f64:10']);
+        assert.equal(midRes.ok, true);
+        bytecodePhaseVal = f64FromHex(midRes.f64Bits);
+      },
+    });
+    assert.equal(p3p.status, 'patched', JSON.stringify(p3p));
+    assert.equal(sawBytecodePhase, true);
+    assert.equal(bytecodePhaseVal, 202);
+    assert.equal(p3p.phase1Bytecode[0].tier, 'patch_bytecode');
+    assert.equal(p3p.phase2Native[0].tier, 'patch_native');
+    assert.equal(p3p.phase2Native[0].codeVersion, 4);
+
+    // Execute live frame ON Phase 2 New Native DLL: tickCount -> 3; compute(10) = 200 -> step = 203!
+    const rNewNative = await session.call('step', ['f64:10']);
+    assert.equal(rNewNative.ok, true);
+    assert.equal(f64FromHex(rNewNative.f64Bits), 203);
+
+    // Verify interactive debug hook on `--serve` `call` captures live VM step events cleanly!
+    const dbgRes = await session.call('step', ['f64:10'], { debugStep: true });
+    assert.equal(dbgRes.ok, true, JSON.stringify(dbgRes));
+    assert.equal(f64FromHex(dbgRes.f64Bits), 204);
+    assert.ok(Array.isArray(dbgRes.debugEvents) && dbgRes.debugEvents.length > 0, `expected debugEvents in ${JSON.stringify(dbgRes)}`);
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R09 Live TS End-to-End Transactional Static-State Schema Migration (ModuleReloadTx: begin -> stage -> validate -> commit | rollback)', async () => {
+  const v1 = `
+let score: i32 = 10;
+export function addScore(d: i32): i32 {
+  score = score + d;
+  return score;
+}
+`;
+  const v2AddedGlobal = `
+let score: i32 = 10;
+let multiplier: i32 = 3;
+export function addScore(d: i32): i32 {
+  score = score + d * multiplier;
+  return score;
+}
+`;
+  const v3Epoch2BodyEdit = `
+let score: i32 = 10;
+let multiplier: i32 = 3;
+export function addScore(d: i32): i32 {
+  score = score + d * multiplier + 1;
+  return score;
+}
+`;
+
+  const workDir = path.join(resolveTempDir('r09-live-migrate-tx'), `tx_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    const ready = await session.start(v1);
+    assert.equal(ready.status, 'ready');
+    assert.equal(ready.staticEpoch, 1);
+
+    // Build up live pre-tx state: 10 + 5 + 7 = 22
+    assert.equal((await session.call('addScore', ['5'])).i32, 15);
+    assert.equal((await session.call('addScore', ['7'])).i32, 22);
+
+    // 1. Function-level patch MUST reject adding global `multiplier` with DataMigrationForbidden!
+    const fnRej = await session.applySourceUpdate(v2AddedGlobal, { tier: 'bytecode' });
+    assert.equal(fnRej.status, 'rejected');
+    assert.equal(fnRej.rejected[0].code, 'r09-static-schema-mismatch');
+    assert.equal(fnRej.rejected[0].runtimeResponse.reason, 'DataMigrationForbidden');
+
+    // 2. Invalid migration (`failTransform: true`) MUST auto-rollback cleanly preserving epoch=1 & score=22!
+    const failTx = await session.applyModuleReloadTx(v2AddedGlobal, { failTransform: true });
+    assert.equal(failTx.status, 'rolled_back', JSON.stringify(failTx));
+    assert.equal(failTx.staticEpoch, 1);
+    assert.equal((await session.call('addScore', ['3'])).i32, 25);
+
+    // 3. Invalid slot mapping (`fromSlot: 99`) MUST auto-rollback cleanly preserving epoch=1 & score=25!
+    const badSlotTx = await session.applyModuleReloadTx(v2AddedGlobal, {
+      preserveSlots: [{ fromSlot: 99, toSlot: 0 }],
+    });
+    assert.equal(badSlotTx.status, 'rolled_back', JSON.stringify(badSlotTx));
+    assert.equal(badSlotTx.staticEpoch, 1);
+
+    // 4. Valid stage followed by explicit rollback (`migrate_rollback`) preserves epoch=1 & score=25!
+    const rbTx = await session.applyModuleReloadTx(v2AddedGlobal, { forceRollbackAfterStage: true });
+    assert.equal(rbTx.status, 'rolled_back', JSON.stringify(rbTx));
+    assert.equal(rbTx.phase, 'rollback');
+    assert.equal(rbTx.staticEpoch, 1);
+    assert.equal((await session.call('addScore', ['5'])).i32, 30);
+
+    // 5. Valid `ModuleReloadTx` commit migrates epoch 1 -> 2, preserving live `score === 30` and initializing `multiplier === 3`!
+    const commitTx = await session.applyModuleReloadTx(v2AddedGlobal, {
+      validate: (plan) => {
+        assert.equal(plan.fromEpoch, 1);
+        assert.equal(plan.toEpoch, 2);
+        assert.deepEqual(plan.globalsDiff.preserved.map((g) => g.name), ['score']);
+        assert.deepEqual(plan.globalsDiff.added.map((g) => g.name), ['multiplier']);
+        return true;
+      },
+    });
+    assert.equal(commitTx.status, 'committed', JSON.stringify(commitTx));
+    assert.equal(commitTx.staticEpoch, 2);
+    assert.ok(commitTx.reloadEnvelope?.bytes?.length > 0);
+
+    // Post-commit execution: preserved `score` (30) + 4 * `multiplier` (3) = 42!
+    const rAfterCommit = await session.call('addScore', ['4']);
+    assert.equal(rAfterCommit.ok, true, JSON.stringify(rAfterCommit));
+    assert.equal(rAfterCommit.i32, 42);
+    assert.equal(rAfterCommit.staticEpoch, 2);
+
+    // 6. Subsequent function-level hot-reload on epoch 2 validates against NEW staticSchemaHash and preserves live state!
+    const pEpoch2 = await session.applySourceUpdate(v3Epoch2BodyEdit, { tier: 'bytecode' });
+    assert.equal(pEpoch2.status, 'patched', JSON.stringify(pEpoch2));
+    // 42 + 2 * 3 + 1 = 49!
+    assert.equal((await session.call('addScore', ['2'])).i32, 49);
+
+    const st = await session.status();
+    assert.equal(st.staticEpoch, 2);
+    assert.equal(st.txActive, false);
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R09 Live TS Hot Reload: stop() mid-background native compile tears down worker process, watcher & timers with zero hanging handles', async () => {
+  const v1 = `
+export function calc(x: f64): f64 { return x + 1; }
+`;
+  const v2 = `
+export function calc(x: f64): f64 { return x * 7; }
+`;
+  const workDir = path.join(resolveTempDir('r09-live-stop-mid'), `stop_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    await session.start(v1);
+    const r = await session.applySourceUpdate(v2, { tier: 'three_phase', waitForNative: false });
+    assert.equal(r.status, 'patched');
+    assert.equal(r.phase1Bytecode[0].tier, 'patch_bytecode');
+    // Immediately stop while background native compile is in flight!
+    await session.stop();
+    assert.equal(session.proc, null);
+    assert.equal(session.compilerService.activeChildren.size, 0);
+    assert.equal(session._activeTimers.size, 0);
+    assert.equal(session._bgAbortControllers.size, 0);
+    // Verify background promise resolves cleanly with status 'aborted' (zero unhandled rejections!)
+    const bgOutcome = await r.backgroundNativePromise;
+    assert.equal(bgOutcome.status, 'aborted');
   } finally {
     await session.stop();
     await rm(workDir, { recursive: true, force: true });

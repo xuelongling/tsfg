@@ -2,21 +2,140 @@
 // R09 Production Incremental Compiler Service (`tsfg-compiler-service`).
 // Speaks versioned R04 `tsfg.compiler-service` envelopes, compiles a SINGLE Core IR /
 // `tsfg` dialect source into BOTH verified R05 `TSFGR05B` bytecode (Phase 2) AND real
-// Windows x64 LLD `.dll` + `.tpatch` (Phase 1 / Phase 3), maintains an incremental IR
-// digest cache, enforces Published Call Contract / signature / capture / static-schema
-// compatibility before publishing, and handles simulated link/service crashes cleanly.
+// Windows x64 LLD `.dll` + `.tpatch` (Phase 1 / Phase 3 — supporting both legacy `NativeI32Fn`
+// and unified frozen `TsfgHotNativeFn` ABI), supports non-blocking background native DLL
+// compilation for true 3-phase hot reload (`Old Native -> Bytecode -> Background New Native`),
+// maintains an incremental IR digest cache, enforces Published Call Contract / signature /
+// capture / static-schema compatibility before publishing, and guarantees clean `stop()`
+// teardown with zero hanging child processes or timers.
 import { createHash } from 'node:crypto';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { spawn, spawnSync } from 'node:child_process';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { canonical, sha256, WINDOWS_X64_TARGET } from '../../compiler/r04-identity.mjs';
 import {
   emitCompilerServiceMessage,
   emitModuleReload,
+  emitNativePatch,
   validateCompilerServiceMessage,
 } from '../../compiler/r04-protocols.mjs';
 import { compileTsfgPatchDll } from '../../compiler/r07-aot-backend.mjs';
-import { resolveTempDir } from '../../compiler/tsfg-paths.mjs';
+import {
+  REPO_ROOT,
+  resolveClangClExe,
+  resolveLldLinkExe,
+  resolveTempDir,
+} from '../../compiler/tsfg-paths.mjs';
 import { encodeDialectToR05Bytecode } from '../diff-platform/r08-generator.mjs';
+
+/**
+ * Compile a pure C / LLVM IR function implementing the frozen 16-byte `TsfgVal` /
+ * `TsfgHotNativeFn` C-ABI into a real Windows x64 DLL + sealed R04 `.tpatch`.
+ */
+export async function compileHotValPatchDll(spec, outDir, opts = {}) {
+  const tag = opts.tag ?? `hot_val_v${spec.codeVersion ?? 1}`;
+  const codeVersion = spec.codeVersion ?? 1;
+  const abiHash = spec.abiHash ?? sha256(Buffer.from('r09-hot-val-abi-v1'));
+  const staticSchemaHash = spec.staticSchemaHash ?? sha256(Buffer.from('schema:v1'));
+  const fnName = spec.name ?? 'hot_compute';
+  const fnId = spec.functionId?.startsWith('sha256:')
+    ? spec.functionId
+    : sha256(Buffer.from(spec.functionId ?? `fn:${fnName}`));
+  const bodyC = spec.bodyC ?? `
+  int32_t a = (argc > 0 && args) ? (int32_t)(uint32_t)args[0].payload : 0;
+  int32_t b = (argc > 1 && args) ? (int32_t)(uint32_t)args[1].payload : 0;
+  out_val->tag = 3;
+  out_val->flags = 0;
+  out_val->aux = 0;
+  out_val->payload = (uint64_t)(uint32_t)(a + b);
+  return 0;`;
+
+  await mkdir(outDir, { recursive: true });
+  const cPath = path.join(outDir, `${tag}.c`);
+  const objPath = path.join(outDir, `${tag}.obj`);
+  const dllPath = path.join(outDir, `${tag}.dll`);
+  const tpatchPath = path.join(outDir, `${tag}.tpatch`);
+
+  const cSrc = `/* Auto-generated tsfg R09 TsfgHotNativeFn patch DLL */
+typedef unsigned short uint16_t;
+typedef int int32_t;
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+
+typedef struct TsfgVal {
+  uint16_t tag;
+  uint16_t flags;
+  uint32_t aux;
+  uint64_t payload;
+} TsfgVal;
+
+__declspec(dllexport) const char tsfg_patch_abi_hash[] = "${abiHash}";
+__declspec(dllexport) const uint64_t tsfg_patch_code_version = ${codeVersion}ULL;
+
+__declspec(dllexport) int32_t ${fnName}(
+    void* eng,
+    void* env_obj,
+    const TsfgVal* args,
+    uint32_t argc,
+    TsfgVal* out_val
+) {
+  (void)eng;
+  (void)env_obj;
+  if (!out_val) return 1;
+${bodyC}
+}
+`;
+  await writeFile(cPath, cSrc, 'utf8');
+
+  const clangCl = resolveClangClExe(opts.clangCl);
+  const lldLink = resolveLldLinkExe(opts.lldLink);
+  const cc = spawnSync(
+    clangCl,
+    ['/c', '/O2', '/GS-', '-fno-stack-protector', '-march=x86-64-v2', '-mno-avx', cPath, `/Fo${objPath}`],
+    { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+  );
+  if (cc.status !== 0) {
+    throw new Error(`r09-hot-val clang-cl failed:\n${cc.stderr.toString('utf8')}\n${cc.stdout.toString('utf8')}`);
+  }
+
+  const ld = spawnSync(
+    lldLink,
+    ['/DLL', '/NOENTRY', '/MACHINE:X64', `/OUT:${dllPath}`, objPath],
+    { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
+  );
+  if (ld.status !== 0) {
+    throw new Error(`r09-hot-val lld-link /DLL failed:\n${ld.stderr.toString('utf8')}\n${ld.stdout.toString('utf8')}`);
+  }
+
+  const dllBytes = await readFile(dllPath);
+  const dllSha = `sha256:${createHash('sha256').update(dllBytes).digest('hex')}`;
+
+  const patch = emitNativePatch({
+    abiHash,
+    artifact: { byteSize: dllBytes.length, format: 'coff-dll', sha256: dllSha },
+    codeVersion,
+    epoch: opts.epoch ?? codeVersion,
+    functions: [
+      {
+        abiCallConv: 'win64_c',
+        captureLayoutHash: spec.captureLayoutHash ?? sha256(Buffer.from('cap:empty')),
+        effectHash: spec.effectHash ?? sha256(Buffer.from('eff:pure')),
+        entrySymbol: fnName,
+        functionId: fnId,
+        signatureHash: spec.signatureHash ?? sha256(Buffer.from(`sig:${fnName}`)),
+        stackMap: spec.stackMap ?? [],
+        tierAdapter: 'direct_c_abi',
+      },
+    ],
+    moduleId: spec.moduleId ?? sha256(Buffer.from(`/src/${tag}.ts`)),
+    patchId: sha256(Buffer.from(`hot_val_patch:${tag}:v${codeVersion}`)),
+    staticSchemaHash,
+  });
+  await writeFile(tpatchPath, patch.bytes);
+
+  return { dllPath, tpatchPath, dllSha, dllBytes, patch };
+}
 
 export class R09CompilerService {
   constructor(opts = {}) {
@@ -25,8 +144,11 @@ export class R09CompilerService {
     this.publishedContracts = new Map(); // functionId -> { signatureHash, effectHash, captureLayoutHash, staticSchemaHash, codeVersion }
     this.irCache = new Map(); // irDigest -> compiled artifact entry
     this.crashed = false;
+    this.stopped = false;
     this.requestCount = 0;
     this.cacheHits = 0;
+    this.activeChildren = new Set();
+    this.activeTimers = new Set();
   }
 
   /** Register a baseline Published Call Contract for a hot-reloadable function. */
@@ -45,6 +167,147 @@ export class R09CompilerService {
     this.crashed = flag;
   }
 
+  /**
+   * Compile a TypeScript native AOT patch DLL/SO asynchronously in an isolated child process
+   * so the live runtime event loop stays 100% responsive during Phase 1 Bytecode execution.
+   * Cleanly aborted on `stop()` or `signal` with zero orphan child processes or timers.
+   */
+  compileTsNativeBackground(opts) {
+    if (this.stopped) {
+      return Promise.reject(new Error('r09-service: compiler service is stopped'));
+    }
+    const aotDriverUrl = pathToFileURL(path.join(REPO_ROOT, 'compiler', 'tsfg-aot-driver.mjs')).href;
+    const workerScript = `
+import { readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { compileTsToLinuxAot, compileTsToWindowsAot } from ${JSON.stringify(aotDriverUrl)};
+
+let raw = '';
+for await (const chunk of process.stdin) raw += chunk;
+const cfg = JSON.parse(raw);
+const isLinux = cfg.targetTriple === 'linux-x86_64-gnu';
+const commonOpts = {
+  filePath: cfg.filePath,
+  entries: cfg.entries,
+  profile: 'release',
+  outDir: cfg.outDir,
+  tag: cfg.tag,
+  abiHash: cfg.abiHash,
+  staticSchemaHash: cfg.staticSchemaHash,
+};
+const art = isLinux
+  ? await compileTsToLinuxAot(cfg.sourceText, { ...commonOpts, mode: 'so' })
+  : await compileTsToWindowsAot(cfg.sourceText, { ...commonOpts, mode: 'dll', emitPdb: false });
+const libPath = art.outPath ?? art.dllPath;
+const libBytes = await readFile(libPath);
+const libSha = 'sha256:' + createHash('sha256').update(libBytes).digest('hex');
+process.stdout.write(JSON.stringify({ ok: true, libPath, libSha }) + '\\n');
+`;
+
+    return new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', workerScript], {
+        cwd: REPO_ROOT,
+        windowsHide: true,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        env: process.env,
+      });
+      this.activeChildren.add(child);
+
+      let stdout = '';
+      let stderr = '';
+      let settled = false;
+
+      const finish = (err, val) => {
+        if (settled) return;
+        settled = true;
+        this.activeChildren.delete(child);
+        if (opts.signal && onAbort) {
+          opts.signal.removeEventListener('abort', onAbort);
+        }
+        if (err) reject(err);
+        else resolve(val);
+      };
+
+      const onAbort = () => {
+        try {
+          child.kill();
+        } catch {}
+        finish(new Error('r09-service: background native compilation aborted'));
+      };
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          onAbort();
+          return;
+        }
+        opts.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (d) => { stdout += d; });
+      child.stderr.on('data', (d) => { stderr += d; });
+      child.on('error', (err) => finish(err));
+      child.on('exit', (code, signal) => {
+        if (settled) return;
+        if (code !== 0) {
+          finish(new Error(`r09-service: background native compile failed (code=${code}, signal=${signal}): ${stderr.trim() || stdout.trim()}`));
+          return;
+        }
+        try {
+          const lines = stdout.trim().split('\n').filter(Boolean);
+          const last = JSON.parse(lines[lines.length - 1]);
+          finish(null, last);
+        } catch (err) {
+          finish(new Error(`r09-service: invalid background native compile output: ${stdout.trim()}`));
+        }
+      });
+
+      child.stdin.end(JSON.stringify({
+        sourceText: opts.sourceText,
+        filePath: opts.filePath,
+        entries: opts.entries,
+        outDir: opts.outDir,
+        tag: opts.tag,
+        abiHash: opts.abiHash,
+        staticSchemaHash: opts.staticSchemaHash,
+        targetTriple: opts.targetTriple,
+      }));
+    });
+  }
+
+  /** Cleanly terminate all active background compiler processes and timers (zero hanging handles). */
+  async stop() {
+    this.stopped = true;
+    for (const t of this.activeTimers) {
+      clearTimeout(t);
+    }
+    this.activeTimers.clear();
+
+    const waitExits = [];
+    for (const child of [...this.activeChildren]) {
+      waitExits.push(new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(killTimer);
+          resolve();
+        };
+        child.once('exit', finish);
+        child.once('close', finish);
+        const killTimer = setTimeout(finish, 1500);
+        if (typeof killTimer.unref === 'function') killTimer.unref();
+        try {
+          child.kill();
+        } catch {
+          finish();
+        }
+      }));
+    }
+    await Promise.all(waitExits);
+    this.activeChildren.clear();
+  }
+
   /** Process an R04 `tsfg.compiler-service` request envelope and return a sealed response envelope. */
   async handleRequest(reqBytes, extra = {}) {
     this.requestCount += 1;
@@ -53,7 +316,7 @@ export class R09CompilerService {
       throw new TypeError('r09-service: expected direction=request');
     }
 
-    if (this.crashed) {
+    if (this.crashed || this.stopped) {
       return {
         envelope: emitCompilerServiceMessage({
           direction: 'response',
@@ -61,7 +324,7 @@ export class R09CompilerService {
           requestId: req.requestId,
           epoch: req.epoch,
           status: 'error',
-          diagnosticCode: 'r09-service-crashed',
+          diagnosticCode: this.stopped ? 'r09-service-stopped' : 'r09-service-crashed',
         }),
         artifacts: null,
       };
@@ -107,7 +370,15 @@ export class R09CompilerService {
   }
 
   async #compilePatch(req, extra) {
-    const { functionId, contract, program, codeVersion, phase = 'both', patchName = `patch_v${codeVersion}` } = extra;
+    const {
+      functionId,
+      contract,
+      program,
+      codeVersion,
+      phase = 'both',
+      patchName = `patch_v${codeVersion}`,
+      nativeAbi = 'legacy_i32',
+    } = extra;
     const baseline = this.publishedContracts.get(functionId);
 
     // Enforce Published Call Contract, signature, capture layout, and static schema invariants
@@ -141,8 +412,8 @@ export class R09CompilerService {
       }
     }
 
-    // Incremental cache lookup keyed by canonical program + contract + codeVersion + phase
-    const irDigest = sha256(Buffer.from(canonical({ program, contract, codeVersion, phase })));
+    // Incremental cache lookup keyed by canonical program + contract + codeVersion + phase + nativeAbi
+    const irDigest = sha256(Buffer.from(canonical({ program, contract, codeVersion, phase, nativeAbi })));
     if (this.irCache.has(irDigest)) {
       this.cacheHits += 1;
       const cached = this.irCache.get(irDigest);
@@ -168,6 +439,7 @@ export class R09CompilerService {
     let tpatchPath = null;
     let artifactDigest = irDigest;
 
+    const canonicalFnId = functionId.startsWith('sha256:') ? functionId : sha256(Buffer.from(functionId));
     const mod = {
       dialect: 'tsfg',
       version: 1,
@@ -177,7 +449,7 @@ export class R09CompilerService {
       staticSchemaHash: contract.staticSchemaHash,
       functions: [
         {
-          functionId: functionId.startsWith('sha256:') ? functionId : sha256(Buffer.from(functionId)),
+          functionId: canonicalFnId,
           name: program.name,
           returnType: program.returnType,
           params: [
@@ -204,16 +476,38 @@ export class R09CompilerService {
       artifactDigest = sha256(bcBytes);
     }
 
-    // Emit REAL Windows x64 LLD `.dll` + R04 `.tpatch` (Phase 1 / Phase 3) from the SAME Core IR program
+    // Emit REAL Windows x64 LLD `.dll` + R04 `.tpatch` (Phase 1 / Phase 3)
     if (phase === 'native' || phase === 'both') {
-      const compiled = await compileTsfgPatchDll(mod, outDir, {
-        tag: patchName,
-        optLevel: 'O2',
-        codeVersion,
-      });
-      dllPath = compiled.dllPath;
-      tpatchPath = compiled.tpatchPath;
-      artifactDigest = compiled.dllSha;
+      if (nativeAbi === 'hot_val') {
+        const compiled = await compileHotValPatchDll(
+          {
+            name: program.name,
+            functionId: canonicalFnId,
+            abiHash: this.abiHash,
+            signatureHash: contract.signatureHash,
+            effectHash: contract.effectHash,
+            captureLayoutHash: contract.captureLayoutHash,
+            staticSchemaHash: contract.staticSchemaHash,
+            codeVersion,
+            bodyC: program.bodyC,
+            stackMap: program.stackMap ?? [],
+          },
+          outDir,
+          { tag: patchName, epoch: req.epoch },
+        );
+        dllPath = compiled.dllPath;
+        tpatchPath = compiled.tpatchPath;
+        artifactDigest = compiled.dllSha;
+      } else {
+        const compiled = await compileTsfgPatchDll(mod, outDir, {
+          tag: patchName,
+          optLevel: 'O2',
+          codeVersion,
+        });
+        dllPath = compiled.dllPath;
+        tpatchPath = compiled.tpatchPath;
+        artifactDigest = compiled.dllSha;
+      }
     }
 
     if (baseline) {
