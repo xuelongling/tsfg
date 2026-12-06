@@ -128,6 +128,7 @@ int32_t tsfg_module_eval_i32(
 /* AOT Execution Context, Semantic Fuel, Traps & Managed Exceptions          */
 /* ========================================================================= */
 void tsfg_rt_reset_call(TsfgEngineHandle eng, uint64_t fuel, uint32_t max_depth);
+uint64_t tsfg_rt_get_fuel(TsfgEngineHandle eng);
 int32_t tsfg_rt_fuel_step(TsfgEngineHandle eng, uint32_t cost);
 void tsfg_rt_set_trap(TsfgEngineHandle eng, int32_t trap_code);
 int32_t tsfg_rt_get_trap(TsfgEngineHandle eng);
@@ -168,6 +169,8 @@ uint32_t tsfg_rt_string_char_code_at(TsfgEngineHandle eng, void* str, uint32_t i
 void* tsfg_rt_string_concat(TsfgEngineHandle eng, void* a, void* b);
 void* tsfg_rt_string_slice(TsfgEngineHandle eng, void* s, int32_t start, int32_t end);
 int32_t tsfg_rt_string_to_strict_view(TsfgEngineHandle eng, void* str, TsfgStringView* out_view);
+void* tsfg_rt_val_to_string_parts(TsfgEngineHandle eng, uint16_t tag, uint64_t payload);
+void* tsfg_rt_val_to_string(TsfgEngineHandle eng, TsfgVal val);
 
 void* tsfg_rt_alloc_closure(TsfgEngineHandle eng, uint32_t fn_id, void* env_obj);
 
@@ -195,9 +198,10 @@ int64_t tsfg_rt_rem_i64(TsfgEngineHandle eng, int64_t a, int64_t b);
 int32_t tsfg_rt_shift_check(TsfgEngineHandle eng, int64_t count, uint32_t bit_width);
 
 /* ========================================================================= */
-/* Unified FunctionCell Hot-Reload Dispatch                                  */
+/* Unified FunctionCell Hot-Reload Dispatch & Shared-Host Patch DLL API      */
 /* ========================================================================= */
 int32_t tsfg_rt_register_hot_native(TsfgEngineHandle eng, uint32_t fn_id, TsfgHotNativeFn fn_ptr);
+uint32_t tsfg_rt_register_dynamic_hot_fn(TsfgEngineHandle eng, TsfgHotNativeFn fn_ptr);
 int32_t tsfg_rt_call_hot(
     TsfgEngineHandle eng,
     uint32_t fn_id,
@@ -206,6 +210,70 @@ int32_t tsfg_rt_call_hot(
     uint32_t argc,
     TsfgVal* out_val
 );
+
+#define TSFG_HOST_API_ABI_VERSION 1u
+
+typedef struct TsfgHostApi {
+    uint32_t abi_version;
+    uint32_t struct_size;
+    void     (*reset_call)(TsfgEngineHandle eng, uint64_t fuel, uint32_t max_depth);
+    uint64_t (*get_fuel)(TsfgEngineHandle eng);
+    int32_t  (*fuel_step)(TsfgEngineHandle eng, uint32_t cost);
+    void     (*set_trap)(TsfgEngineHandle eng, int32_t trap_code);
+    int32_t  (*get_trap)(TsfgEngineHandle eng);
+    void     (*throw_val)(TsfgEngineHandle eng, TsfgVal payload);
+    int32_t  (*has_exc)(TsfgEngineHandle eng);
+    TsfgVal  (*take_exc)(TsfgEngineHandle eng);
+    void     (*push_shadow_frame)(TsfgEngineHandle eng, TsfgAotShadowFrame* frame);
+    void     (*pop_shadow_frame)(TsfgEngineHandle eng, TsfgAotShadowFrame* frame);
+    void     (*gc_safepoint)(TsfgEngineHandle eng);
+    void*    (*alloc_obj)(TsfgEngineHandle eng, uint64_t type_id, uint32_t scalar_fields, uint32_t ref_fields);
+    uint64_t (*obj_get_scalar)(void* obj, uint32_t idx);
+    void     (*obj_set_scalar)(void* obj, uint32_t idx, uint64_t val);
+    void*    (*obj_get_ref)(void* obj, uint32_t idx);
+    void     (*obj_set_ref)(TsfgEngineHandle eng, void* obj, uint32_t idx, void* child);
+    void*    (*alloc_array)(TsfgEngineHandle eng, uint32_t initial_len);
+    uint32_t (*array_len)(void* arr);
+    TsfgVal  (*array_get)(TsfgEngineHandle eng, void* arr, uint32_t idx);
+    void     (*array_set)(TsfgEngineHandle eng, void* arr, uint32_t idx, TsfgVal val);
+    uint32_t (*array_push)(TsfgEngineHandle eng, void* arr, TsfgVal val);
+    TsfgVal  (*array_pop)(TsfgEngineHandle eng, void* arr);
+    void     (*array_resize)(TsfgEngineHandle eng, void* arr, uint32_t new_len);
+    void*    (*alloc_span)(TsfgEngineHandle eng, void* arr, uint32_t start, uint32_t len, uint32_t is_mut);
+    void     (*span_release)(TsfgEngineHandle eng, void* span_obj);
+    uint32_t (*span_len)(TsfgEngineHandle eng, void* span_obj);
+    TsfgVal  (*span_get)(TsfgEngineHandle eng, void* span_obj, uint32_t idx);
+    void     (*span_set)(TsfgEngineHandle eng, void* span_obj, uint32_t idx, TsfgVal val);
+    void*    (*alloc_string_u16)(TsfgEngineHandle eng, const uint16_t* units, uint32_t len);
+    uint32_t (*string_len)(void* str);
+    uint32_t (*string_char_code_at)(TsfgEngineHandle eng, void* str, uint32_t idx);
+    void*    (*string_concat)(TsfgEngineHandle eng, void* a, void* b);
+    void*    (*string_slice)(TsfgEngineHandle eng, void* s, int32_t start, int32_t end);
+    int32_t  (*string_to_strict_view)(TsfgEngineHandle eng, void* str, TsfgStringView* out_view);
+    void*    (*val_to_string_parts)(TsfgEngineHandle eng, uint16_t tag, uint64_t payload);
+    void*    (*alloc_closure)(TsfgEngineHandle eng, uint32_t fn_id, void* env_obj);
+    void*    (*alloc_map)(TsfgEngineHandle eng);
+    TsfgVal  (*map_get)(TsfgEngineHandle eng, void* map_obj, TsfgVal key);
+    void     (*map_set)(TsfgEngineHandle eng, void* map_obj, TsfgVal key, TsfgVal val);
+    int32_t  (*map_has)(TsfgEngineHandle eng, void* map_obj, TsfgVal key);
+    int32_t  (*map_delete)(TsfgEngineHandle eng, void* map_obj, TsfgVal key);
+    uint32_t (*map_size)(void* map_obj);
+    void*    (*alloc_set)(TsfgEngineHandle eng);
+    void     (*set_add)(TsfgEngineHandle eng, void* set_obj, TsfgVal val);
+    int32_t  (*set_has)(TsfgEngineHandle eng, void* set_obj, TsfgVal val);
+    int32_t  (*set_delete)(TsfgEngineHandle eng, void* set_obj, TsfgVal val);
+    uint32_t (*set_size)(void* set_obj);
+    TsfgVal  (*global_get)(TsfgEngineHandle eng, uint32_t slot);
+    void     (*global_set)(TsfgEngineHandle eng, uint32_t slot, TsfgVal val);
+    int32_t  (*div_i32)(TsfgEngineHandle eng, int32_t a, int32_t b);
+    int32_t  (*rem_i32)(TsfgEngineHandle eng, int32_t a, int32_t b);
+    int64_t  (*div_i64)(TsfgEngineHandle eng, int64_t a, int64_t b);
+    int64_t  (*rem_i64)(TsfgEngineHandle eng, int64_t a, int64_t b);
+    int32_t  (*shift_check)(TsfgEngineHandle eng, int64_t count, uint32_t bit_width);
+    int32_t  (*register_hot_native)(TsfgEngineHandle eng, uint32_t fn_id, TsfgHotNativeFn fn_ptr);
+    uint32_t (*register_dynamic_hot_fn)(TsfgEngineHandle eng, TsfgHotNativeFn fn_ptr);
+    int32_t  (*call_hot)(TsfgEngineHandle eng, uint32_t fn_id, void* env_obj, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
+} TsfgHostApi;
 
 #ifdef __cplusplus
 }

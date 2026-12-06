@@ -728,6 +728,167 @@ pub const ModuleRegistry = struct {
     }
 };
 
+/// Exact ECMA-262 7.1.12.1 Number::toString formatting for IEEE-754 f64 using Zig's
+/// Dragonbox/Ryū shortest round-trip representation (ZERO `@intFromFloat` UB!).
+pub fn formatF64Ecma(buf: []u8, f_in: f64) []const u8 {
+    if (std.math.isNan(f_in)) return "NaN";
+    if (std.math.isPositiveInf(f_in)) return "Infinity";
+    if (std.math.isNegativeInf(f_in)) return "-Infinity";
+    if (f_in == 0.0) return "0";
+
+    const neg = f_in < 0.0;
+    const abs_f = @abs(f_in);
+
+    var sci_buf: [64]u8 = undefined;
+    const sci = std.fmt.bufPrint(&sci_buf, "{e}", .{abs_f}) catch return "0";
+
+    const e_pos = std.mem.indexOfScalar(u8, sci, 'e') orelse std.mem.indexOfScalar(u8, sci, 'E') orelse return sci;
+    const mantissa = sci[0..e_pos];
+    const exp_str = sci[e_pos + 1 ..];
+    const exp10: i32 = std.fmt.parseInt(i32, exp_str, 10) catch 0;
+
+    var digits: [32]u8 = undefined;
+    var k: usize = 0;
+    for (mantissa) |ch| {
+        if (ch >= '0' and ch <= '9' and k < digits.len) {
+            digits[k] = ch;
+            k += 1;
+        }
+    }
+    while (k > 1 and digits[k - 1] == '0') : (k -= 1) {}
+    if (k == 0) return "0";
+
+    const n: i32 = exp10 + 1;
+    var pos: usize = 0;
+    if (neg) {
+        buf[pos] = '-';
+        pos += 1;
+    }
+
+    const k_i32: i32 = @intCast(k);
+    if (k_i32 <= n and n <= 21) {
+        @memcpy(buf[pos .. pos + k], digits[0..k]);
+        pos += k;
+        const zeros: usize = @intCast(n - k_i32);
+        @memset(buf[pos .. pos + zeros], '0');
+        pos += zeros;
+    } else if (0 < n and n <= 21) {
+        const nu: usize = @intCast(n);
+        @memcpy(buf[pos .. pos + nu], digits[0..nu]);
+        pos += nu;
+        buf[pos] = '.';
+        pos += 1;
+        const frac_len = k - nu;
+        @memcpy(buf[pos .. pos + frac_len], digits[nu..k]);
+        pos += frac_len;
+    } else if (-6 < n and n <= 0) {
+        buf[pos] = '0';
+        buf[pos + 1] = '.';
+        pos += 2;
+        const zeros: usize = @intCast(-n);
+        @memset(buf[pos .. pos + zeros], '0');
+        pos += zeros;
+        @memcpy(buf[pos .. pos + k], digits[0..k]);
+        pos += k;
+    } else {
+        buf[pos] = digits[0];
+        pos += 1;
+        if (k > 1) {
+            buf[pos] = '.';
+            pos += 1;
+            @memcpy(buf[pos .. pos + (k - 1)], digits[1..k]);
+            pos += k - 1;
+        }
+        buf[pos] = 'e';
+        pos += 1;
+        const e_val: i32 = n - 1;
+        if (e_val >= 0) {
+            buf[pos] = '+';
+            pos += 1;
+            const es = std.fmt.bufPrint(buf[pos..], "{d}", .{e_val}) catch return "0";
+            pos += es.len;
+        } else {
+            const es = std.fmt.bufPrint(buf[pos..], "{d}", .{e_val}) catch return "0";
+            pos += es.len;
+        }
+    }
+    return buf[0..pos];
+}
+
+pub const TSFG_HOST_API_ABI_VERSION: u32 = 1;
+
+pub const TsfgHotNativeFn = *const fn (
+    eng: ?*anyopaque,
+    env_obj: ?*anyopaque,
+    args: ?[*]const TsfgVal,
+    argc: u32,
+    out_val: ?*TsfgVal,
+) callconv(.c) i32;
+
+/// Shared-host function-pointer table bound into hot-patch DLLs (`tsfg_hot_bind_host_api`)
+/// so every patched native function allocates on the host's ONE `GenGc` heap and shares live globals!
+pub const TsfgHostApi = extern struct {
+    abi_version: u32,
+    struct_size: u32,
+    reset_call: *const fn (?*anyopaque, u64, u32) callconv(.c) void,
+    get_fuel: *const fn (?*anyopaque) callconv(.c) u64,
+    fuel_step: *const fn (?*anyopaque, u32) callconv(.c) i32,
+    set_trap: *const fn (?*anyopaque, i32) callconv(.c) void,
+    get_trap: *const fn (?*anyopaque) callconv(.c) i32,
+    throw_val: *const fn (?*anyopaque, TsfgVal) callconv(.c) void,
+    has_exc: *const fn (?*anyopaque) callconv(.c) i32,
+    take_exc: *const fn (?*anyopaque) callconv(.c) TsfgVal,
+    push_shadow_frame: *const fn (?*anyopaque, ?*CAotShadowFrame) callconv(.c) void,
+    pop_shadow_frame: *const fn (?*anyopaque, ?*CAotShadowFrame) callconv(.c) void,
+    gc_safepoint: *const fn (?*anyopaque) callconv(.c) void,
+    alloc_obj: *const fn (?*anyopaque, u64, u32, u32) callconv(.c) ?*anyopaque,
+    obj_get_scalar: *const fn (?*anyopaque, u32) callconv(.c) u64,
+    obj_set_scalar: *const fn (?*anyopaque, u32, u64) callconv(.c) void,
+    obj_get_ref: *const fn (?*anyopaque, u32) callconv(.c) ?*anyopaque,
+    obj_set_ref: *const fn (?*anyopaque, ?*anyopaque, u32, ?*anyopaque) callconv(.c) void,
+    alloc_array: *const fn (?*anyopaque, u32) callconv(.c) ?*anyopaque,
+    array_len: *const fn (?*anyopaque) callconv(.c) u32,
+    array_get: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) TsfgVal,
+    array_set: *const fn (?*anyopaque, ?*anyopaque, u32, TsfgVal) callconv(.c) void,
+    array_push: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) u32,
+    array_pop: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) TsfgVal,
+    array_resize: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) void,
+    alloc_span: *const fn (?*anyopaque, ?*anyopaque, u32, u32, u32) callconv(.c) ?*anyopaque,
+    span_release: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
+    span_len: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) u32,
+    span_get: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) TsfgVal,
+    span_set: *const fn (?*anyopaque, ?*anyopaque, u32, TsfgVal) callconv(.c) void,
+    alloc_string_u16: *const fn (?*anyopaque, ?[*]const u16, u32) callconv(.c) ?*anyopaque,
+    string_len: *const fn (?*anyopaque) callconv(.c) u32,
+    string_char_code_at: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) u32,
+    string_concat: *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque,
+    string_slice: *const fn (?*anyopaque, ?*anyopaque, i32, i32) callconv(.c) ?*anyopaque,
+    string_to_strict_view: *const fn (?*anyopaque, ?*anyopaque, ?*StringView) callconv(.c) i32,
+    val_to_string_parts: *const fn (?*anyopaque, u16, u64) callconv(.c) ?*anyopaque,
+    alloc_closure: *const fn (?*anyopaque, u32, ?*anyopaque) callconv(.c) ?*anyopaque,
+    alloc_map: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    map_get: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) TsfgVal,
+    map_set: *const fn (?*anyopaque, ?*anyopaque, TsfgVal, TsfgVal) callconv(.c) void,
+    map_has: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) i32,
+    map_delete: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) i32,
+    map_size: *const fn (?*anyopaque) callconv(.c) u32,
+    alloc_set: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    set_add: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) void,
+    set_has: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) i32,
+    set_delete: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) i32,
+    set_size: *const fn (?*anyopaque) callconv(.c) u32,
+    global_get: *const fn (?*anyopaque, u32) callconv(.c) TsfgVal,
+    global_set: *const fn (?*anyopaque, u32, TsfgVal) callconv(.c) void,
+    div_i32: *const fn (?*anyopaque, i32, i32) callconv(.c) i32,
+    rem_i32: *const fn (?*anyopaque, i32, i32) callconv(.c) i32,
+    div_i64: *const fn (?*anyopaque, i64, i64) callconv(.c) i64,
+    rem_i64: *const fn (?*anyopaque, i64, i64) callconv(.c) i64,
+    shift_check: *const fn (?*anyopaque, i64, u32) callconv(.c) i32,
+    register_hot_native: *const fn (?*anyopaque, u32, ?TsfgHotNativeFn) callconv(.c) i32,
+    register_dynamic_hot_fn: *const fn (?*anyopaque, ?TsfgHotNativeFn) callconv(.c) u32,
+    call_hot: *const fn (?*anyopaque, u32, ?*anyopaque, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
+};
+
 // ============================================================================
 // 5. ABI Exception Isolation & Unified R06Runtime
 // ============================================================================
@@ -823,6 +984,34 @@ pub const R06Runtime = struct {
         obj.aux_u32 = u16_len;
         obj.aux_u64 = hashBytes64(obj.bytes);
         return obj;
+    }
+
+    /// Canonical value-to-string conversion shared identically by BOTH R05 VM & MLIR AOT.
+    pub fn formatValToStringObj(self: *R06Runtime, val: TsfgVal) RuntimeError!*GcObject {
+        if (val.tag == TAG_STRING) {
+            if (val.asGcPtr()) |obj| {
+                if (obj.kind == .string_obj) return obj;
+            }
+            return self.allocStringUtf8("");
+        }
+        var buf: [128]u8 = undefined;
+        const text: []const u8 = switch (val.tag) {
+            TAG_UNDEFINED => "undefined",
+            TAG_NULL => "null",
+            TAG_BOOL => if (val.payload != 0) "true" else "false",
+            TAG_I32 => std.fmt.bufPrint(&buf, "{d}", .{val.asI32()}) catch "0",
+            TAG_U32 => std.fmt.bufPrint(&buf, "{d}", .{val.asU32()}) catch "0",
+            TAG_I64 => std.fmt.bufPrint(&buf, "{d}", .{val.asI64()}) catch "0",
+            TAG_U64 => std.fmt.bufPrint(&buf, "{d}", .{val.payload}) catch "0",
+            TAG_F32, TAG_F64 => formatF64Ecma(&buf, val.asF64()),
+            TAG_CLOSURE => "[Function]",
+            TAG_MAP => "[object Map]",
+            TAG_SET => "[object Set]",
+            TAG_ARRAY, TAG_SPAN => "[object Array]",
+            TAG_REF => "[object Object]",
+            else => "",
+        };
+        return self.allocStringUtf8(text);
     }
 
     /// Concatenates two canonical WTF-8 `string_obj`s under GenGc (merges boundary high+low

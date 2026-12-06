@@ -30,13 +30,8 @@ pub const TsfgVal = core_rt.TsfgVal;
 pub const TsfgAotShadowFrame = gc.CAotShadowFrame;
 pub const TsfgStringView = core_rt.StringView;
 
-pub const TsfgHotNativeFn = *const fn (
-    eng: ?*anyopaque,
-    env_obj: ?*anyopaque,
-    args: ?[*]const TsfgVal,
-    argc: u32,
-    out_val: ?*TsfgVal,
-) callconv(.c) i32;
+pub const TsfgHotNativeFn = core_rt.TsfgHotNativeFn;
+pub const TsfgHostApi = core_rt.TsfgHostApi;
 
 // Unified Trap Codes matching `include/tsfg_runtime.h`
 pub const TRAP_NONE: i32 = 0;
@@ -68,6 +63,7 @@ pub const AotExecState = struct {
     exc_val: TsfgVal = TsfgVal.undef(),
     globals: std.ArrayListUnmanaged(TsfgVal) = .empty,
     hot_native_cells: std.AutoHashMapUnmanaged(u32, TsfgHotNativeFn) = .empty,
+    next_dynamic_hot_id: u32 = 0x1000_0000,
     hook_attached: bool = false,
 
     pub fn deinit(self: *AotExecState, allocator: std.mem.Allocator) void {
@@ -159,6 +155,7 @@ pub const TsfgEngine = struct {
             .gpu_device = null,
         };
         eng.hot.setEngineHandle(eng);
+        eng.hot.setHostApi(&HOST_API_TABLE);
         try eng.rt.gc.registerHandleHook(.{
             .ctx = &eng.aot,
             .visit_fn = &AotExecState.visitRoots,
@@ -350,6 +347,11 @@ pub export fn tsfg_rt_reset_call(handle: ?*anyopaque, fuel: u64, max_depth: u32)
     eng.aot.trap_code = TRAP_NONE;
     eng.aot.has_exc = false;
     eng.aot.exc_val = TsfgVal.undef();
+}
+
+pub export fn tsfg_rt_get_fuel(handle: ?*anyopaque) callconv(.c) u64 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    return eng.aot.fuel;
 }
 
 pub export fn tsfg_rt_fuel_step(handle: ?*anyopaque, cost: u32) callconv(.c) i32 {
@@ -749,6 +751,20 @@ pub export fn tsfg_rt_string_to_strict_view(handle: ?*anyopaque, str_raw: ?*anyo
     return TRAP_NONE;
 }
 
+pub export fn tsfg_rt_val_to_string_parts(handle: ?*anyopaque, tag: u16, payload: u64) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    const obj = eng.rt.formatValToStringObj(.{ .tag = tag, .payload = payload }) catch {
+        eng.aot.setTrap(TRAP_OOM);
+        return null;
+    };
+    return obj;
+}
+
+pub export fn tsfg_rt_val_to_string(handle: ?*anyopaque, val: TsfgVal) callconv(.c) ?*anyopaque {
+    return tsfg_rt_val_to_string_parts(handle, val.tag, val.payload);
+}
+
 // ----------------------------------------------------------------------------
 // Managed Closures, Maps, Sets, and Globals under GenGc
 // ----------------------------------------------------------------------------
@@ -756,10 +772,12 @@ pub export fn tsfg_rt_alloc_closure(handle: ?*anyopaque, fn_id: u32, env_raw: ?*
     const eng = unwrapEngine(handle) orelse return null;
     if (eng.aot.trap_code != TRAP_NONE) return null;
     var env_slot: ?*gc.GcObject = unwrapObj(env_raw);
-    const cl = eng.rt.allocClosure(fn_id, 0, &env_slot) catch {
+    const clean_id: u32 = fn_id & 0x7FFF_FFFF;
+    const cl = eng.rt.allocClosure(clean_id, 0, &env_slot) catch {
         eng.aot.setTrap(TRAP_OOM);
         return null;
     };
+    cl.scalars[0] = @as(u64, clean_id) | 0x8000_0000;
     return cl;
 }
 
@@ -888,12 +906,25 @@ pub export fn tsfg_rt_set_size(set_raw: ?*anyopaque) callconv(.c) u32 {
 
 pub export fn tsfg_rt_global_get(handle: ?*anyopaque, slot: u32) callconv(.c) TsfgVal {
     const eng = unwrapEngine(handle) orelse return TsfgVal.undef();
+    if (eng.hot.attached_vm) |vm_inst| {
+        if (slot < vm_inst.globals.len) {
+            return vm_inst.globals[slot].toTsfgVal();
+        }
+        return TsfgVal.undef();
+    }
     if (slot >= eng.aot.globals.items.len) return TsfgVal.undef();
     return eng.aot.globals.items[slot];
 }
 
 pub export fn tsfg_rt_global_set(handle: ?*anyopaque, slot: u32, val: TsfgVal) callconv(.c) void {
     const eng = unwrapEngine(handle) orelse return;
+    if (eng.hot.attached_vm) |vm_inst| {
+        if (slot < vm_inst.globals.len) {
+            vm_inst.globals[slot] = vm.TypedVal.fromTsfgVal(val);
+            vm_inst.global_init[slot] = true;
+        }
+        return;
+    }
     const needed: usize = @as(usize, slot) + 1;
     if (needed > eng.aot.globals.items.len) {
         const old_len = eng.aot.globals.items.len;
@@ -961,14 +992,48 @@ pub export fn tsfg_rt_shift_check(handle: ?*anyopaque, count: i64, bit_width: u3
 // ----------------------------------------------------------------------------
 // Unified FunctionCell Hot-Reload Dispatch
 // ----------------------------------------------------------------------------
+fn mapTrapNameToCode(code: []const u8, fallback: i32) i32 {
+    if (std.mem.eql(u8, code, "r01-t-fuel")) return TRAP_FUEL;
+    if (std.mem.eql(u8, code, "r01-t-depth")) return TRAP_DEPTH;
+    if (std.mem.eql(u8, code, "r01-t-divide-zero") or std.mem.eql(u8, code, "r01-t-div-zero")) return TRAP_DIVIDE_ZERO;
+    if (std.mem.eql(u8, code, "r01-t-bounds")) return TRAP_BOUNDS;
+    if (std.mem.eql(u8, code, "r01-t-borrow-conflict")) return TRAP_BORROW_CONFLICT;
+    if (std.mem.eql(u8, code, "r01-t-span-expired")) return TRAP_SPAN_EXPIRED;
+    if (std.mem.eql(u8, code, "r01-t-span-readonly")) return TRAP_SPAN_READONLY;
+    if (std.mem.eql(u8, code, "r01-t-span-escape")) return TRAP_SPAN_ESCAPE;
+    if (std.mem.eql(u8, code, "r01-t-undefined-numeric")) return TRAP_UNDEF_NUMERIC;
+    if (std.mem.eql(u8, code, "r01-t-tdz")) return TRAP_TDZ;
+    if (std.mem.eql(u8, code, "r01-t-narrow")) return TRAP_NARROW;
+    if (std.mem.eql(u8, code, "r05-execution-abort-oom")) return TRAP_OOM;
+    if (std.mem.eql(u8, code, "r01-t-invalid-handle")) return TRAP_INVALID_HANDLE;
+    if (std.mem.eql(u8, code, "r01-t-remainder-zero")) return TRAP_REMAINDER_ZERO;
+    if (std.mem.eql(u8, code, "r01-t-shift-count")) return TRAP_SHIFT_COUNT;
+    if (std.mem.eql(u8, code, "r01-t-invalid-utf8")) return TRAP_INVALID_UTF8;
+    return if (fallback != 0) fallback else TRAP_INVALID_HANDLE;
+}
+
 pub export fn tsfg_rt_register_hot_native(handle: ?*anyopaque, fn_id: u32, fn_ptr: ?TsfgHotNativeFn) callconv(.c) i32 {
     const eng = unwrapEngine(handle) orelse return -1;
+    const clean_id = fn_id & 0x7FFF_FFFF;
     const fp = fn_ptr orelse {
-        _ = eng.aot.hot_native_cells.remove(fn_id);
+        _ = eng.aot.hot_native_cells.remove(clean_id);
         return 0;
     };
-    eng.aot.hot_native_cells.put(eng.allocator, fn_id, fp) catch return -2;
+    eng.aot.hot_native_cells.put(eng.allocator, clean_id, fp) catch return -2;
     return 0;
+}
+
+pub export fn tsfg_rt_register_dynamic_hot_fn(handle: ?*anyopaque, fn_ptr: ?TsfgHotNativeFn) callconv(.c) u32 {
+    const eng = unwrapEngine(handle) orelse return 0xFFFF_FFFF;
+    const fp = fn_ptr orelse return 0xFFFF_FFFF;
+    const id = eng.aot.next_dynamic_hot_id;
+    eng.aot.next_dynamic_hot_id +%= 1;
+    if (eng.aot.next_dynamic_hot_id < 0x1000_0000 or eng.aot.next_dynamic_hot_id >= 0x7FFF_0000) {
+        eng.aot.next_dynamic_hot_id = 0x1000_0000;
+    }
+    eng.aot.hot_native_cells.put(eng.allocator, id, fp) catch return 0xFFFF_FFFF;
+    eng.hot.registerDynamicHotNative(id, @ptrCast(fp)) catch {};
+    return id;
 }
 
 pub export fn tsfg_rt_call_hot(
@@ -988,8 +1053,10 @@ pub export fn tsfg_rt_call_hot(
     eng.aot.cur_depth += 1;
     defer eng.aot.cur_depth -= 1;
 
+    const actual_fn_id: u32 = fn_id & 0x7FFF_FFFF;
+
     // 1. Registered unified C-ABI TsfgHotNativeFn cell (supports arbitrary TsfgVal args & closures!)
-    if (eng.aot.hot_native_cells.get(fn_id)) |native_fn| {
+    if (eng.aot.hot_native_cells.get(actual_fn_id)) |native_fn| {
         const status = native_fn(handle, env_obj, args_ptr, argc, out_val);
         if (status != 0) return status;
         if (eng.aot.trap_code != TRAP_NONE) return eng.aot.trap_code;
@@ -998,27 +1065,49 @@ pub export fn tsfg_rt_call_hot(
     }
 
     // 2. R09 HotReloadRuntime FunctionCell (Native DLL or Verified Bytecode tier — arbitrary TsfgVal & closures!)
-    if (eng.hot.cells.contains(fn_id)) {
+    if (eng.hot.cells.contains(actual_fn_id)) {
         const hot_args: []const hot_reload.TsfgVal = if (argc > 0 and args_ptr != null)
             @as([*]const hot_reload.TsfgVal, @ptrCast(args_ptr.?))[0..argc]
         else
             &.{};
-        var hot_out: hot_reload.TsfgVal = hot_reload.TsfgVal.undef();
-        const rc = eng.hot.callHot(fn_id, env_obj, hot_args, &hot_out);
-        if (rc == 0) {
-            if (out_val) |dst| dst.* = @bitCast(hot_out);
-            return 0;
+        if (eng.hot.attached_vm) |vm_inst| {
+            if (vm_inst.depth > 0) vm_inst.fuel = eng.aot.fuel;
         }
-        eng.aot.setTrap(rc);
-        return rc;
+        const rem_depth = eng.aot.max_depth -| eng.aot.cur_depth;
+        const res = eng.hot.invokeValWithLimits(actual_fn_id, unwrapObj(env_obj), hot_args, .{
+            .semantic_fuel = eng.aot.fuel,
+            .call_depth = if (rem_depth == 0) 1 else rem_depth,
+        }) catch {
+            eng.aot.setTrap(TRAP_INVALID_HANDLE);
+            return TRAP_INVALID_HANDLE;
+        };
+        if (eng.hot.attached_vm) |vm_inst| {
+            if (vm_inst.depth > 0) eng.aot.fuel = vm_inst.fuel;
+        }
+        switch (res.status) {
+            .ok => {
+                if (out_val) |dst| dst.* = @bitCast(res.value);
+                return 0;
+            },
+            .managed_exception => {
+                eng.aot.has_exc = true;
+                eng.aot.exc_val = @bitCast(res.value);
+                return 1;
+            },
+            .trap, .execution_abort => {
+                const tc = mapTrapNameToCode(res.code, res.trap_code);
+                eng.aot.setTrap(tc);
+                return tc;
+            },
+        }
     }
 
     // 3. Loaded VM instance fallback by function index
     if (eng.vm_instances.items.len > 0) {
         const inst = eng.vm_instances.items[eng.vm_instances.items.len - 1];
-        if (fn_id < inst.mod.functions.len) {
+        if (actual_fn_id < inst.mod.functions.len) {
             const env_gc = unwrapObj(env_obj);
-            const has_env = env_gc != null and inst.mod.functions[fn_id].param_count == argc + 1;
+            const has_env = env_gc != null and inst.mod.functions[actual_fn_id].param_count == argc + 1;
             const total_n: usize = @as(usize, argc) + (if (has_env) @as(usize, 1) else 0);
             var stack_args: [32]vm.TypedVal = undefined;
             if (total_n > stack_args.len) {
@@ -1036,7 +1125,7 @@ pub export fn tsfg_rt_call_hot(
                     idx += 1;
                 }
             }
-            const res = inst.callFunction(inst.mod.functions[fn_id].function_id, stack_args[0..idx], .{
+            const res = inst.callFunctionReentrant(inst.mod.functions[actual_fn_id].function_id, stack_args[0..idx], .{
                 .semantic_fuel = eng.aot.fuel,
                 .call_depth = eng.aot.max_depth -| eng.aot.cur_depth,
             }, null);
@@ -1050,14 +1139,77 @@ pub export fn tsfg_rt_call_hot(
                 eng.aot.exc_val = res.value.toTsfgVal();
                 return 1;
             }
-            eng.aot.setTrap(TRAP_INVALID_HANDLE);
-            return TRAP_INVALID_HANDLE;
+            const tc = mapTrapNameToCode(res.code, TRAP_INVALID_HANDLE);
+            eng.aot.setTrap(tc);
+            return tc;
         }
     }
 
     eng.aot.setTrap(TRAP_INVALID_HANDLE);
     return TRAP_INVALID_HANDLE;
 }
+
+pub const HOST_API_TABLE = TsfgHostApi{
+    .abi_version = core_rt.TSFG_HOST_API_ABI_VERSION,
+    .struct_size = @sizeOf(TsfgHostApi),
+    .reset_call = &tsfg_rt_reset_call,
+    .get_fuel = &tsfg_rt_get_fuel,
+    .fuel_step = &tsfg_rt_fuel_step,
+    .set_trap = &tsfg_rt_set_trap,
+    .get_trap = &tsfg_rt_get_trap,
+    .throw_val = &tsfg_rt_throw,
+    .has_exc = &tsfg_rt_has_exc,
+    .take_exc = &tsfg_rt_take_exc,
+    .push_shadow_frame = &tsfg_rt_push_shadow_frame,
+    .pop_shadow_frame = &tsfg_rt_pop_shadow_frame,
+    .gc_safepoint = &tsfg_rt_gc_safepoint,
+    .alloc_obj = &tsfg_rt_alloc_obj,
+    .obj_get_scalar = &tsfg_rt_obj_get_scalar,
+    .obj_set_scalar = &tsfg_rt_obj_set_scalar,
+    .obj_get_ref = &tsfg_rt_obj_get_ref,
+    .obj_set_ref = &tsfg_rt_obj_set_ref,
+    .alloc_array = &tsfg_rt_alloc_array,
+    .array_len = &tsfg_rt_array_len,
+    .array_get = &tsfg_rt_array_get,
+    .array_set = &tsfg_rt_array_set,
+    .array_push = &tsfg_rt_array_push,
+    .array_pop = &tsfg_rt_array_pop,
+    .array_resize = &tsfg_rt_array_resize,
+    .alloc_span = &tsfg_rt_alloc_span,
+    .span_release = &tsfg_rt_span_release,
+    .span_len = &tsfg_rt_span_len,
+    .span_get = &tsfg_rt_span_get,
+    .span_set = &tsfg_rt_span_set,
+    .alloc_string_u16 = &tsfg_rt_alloc_string_u16,
+    .string_len = &tsfg_rt_string_len,
+    .string_char_code_at = &tsfg_rt_string_char_code_at,
+    .string_concat = &tsfg_rt_string_concat,
+    .string_slice = &tsfg_rt_string_slice,
+    .string_to_strict_view = &tsfg_rt_string_to_strict_view,
+    .val_to_string_parts = &tsfg_rt_val_to_string_parts,
+    .alloc_closure = &tsfg_rt_alloc_closure,
+    .alloc_map = &tsfg_rt_alloc_map,
+    .map_get = &tsfg_rt_map_get,
+    .map_set = &tsfg_rt_map_set,
+    .map_has = &tsfg_rt_map_has,
+    .map_delete = &tsfg_rt_map_delete,
+    .map_size = &tsfg_rt_map_size,
+    .alloc_set = &tsfg_rt_alloc_set,
+    .set_add = &tsfg_rt_set_add,
+    .set_has = &tsfg_rt_set_has,
+    .set_delete = &tsfg_rt_set_delete,
+    .set_size = &tsfg_rt_set_size,
+    .global_get = &tsfg_rt_global_get,
+    .global_set = &tsfg_rt_global_set,
+    .div_i32 = &tsfg_rt_div_i32,
+    .rem_i32 = &tsfg_rt_rem_i32,
+    .div_i64 = &tsfg_rt_div_i64,
+    .rem_i64 = &tsfg_rt_rem_i64,
+    .shift_check = &tsfg_rt_shift_check,
+    .register_hot_native = &tsfg_rt_register_hot_native,
+    .register_dynamic_hot_fn = &tsfg_rt_register_dynamic_hot_fn,
+    .call_hot = &tsfg_rt_call_hot,
+};
 
 // ============================================================================
 // Embedded Unified Engine + C-ABI + Moving-GC Shadow Frame + Leak-Free Tests

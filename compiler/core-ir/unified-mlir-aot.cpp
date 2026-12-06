@@ -625,7 +625,7 @@ struct MlirModuleBuilder {
       const auto &fn = prog.functions[i];
       fnIdxById[fn.id] = static_cast<uint32_t>(i);
       if (isTsfgRt) {
-        fnSymById[fn.id] = "tsfg_fn_" + std::to_string(i) + "_" + sanitizeSym(fn.name);
+        fnSymById[fn.id] = "tsfg_hot_fn_" + std::to_string(i);
       } else {
         fnSymById[fn.id] = "aot_cmn_f" + std::to_string(i) + "_" + sanitizeSym(fn.name);
       }
@@ -644,6 +644,18 @@ struct MlirModuleBuilder {
     auto fn = mlir::LLVM::LLVMFuncOp::create(b, loc, name, fnTy, mlir::LLVM::Linkage::External);
     externDecls[name.str()] = fn;
     if (markWin64Sret && isWin64) win64SretFns.insert(name.str());
+    return fn;
+  }
+
+  mlir::LLVM::LLVMFuncOp declareExternVarArg(llvm::StringRef name, mlir::Type retTy,
+                                             llvm::ArrayRef<mlir::Type> fixedParamTys) {
+    auto it = externDecls.find(name.str());
+    if (it != externDecls.end()) return it->second;
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(module->getBody());
+    auto fnTy = mlir::LLVM::LLVMFunctionType::get(retTy, fixedParamTys, /*isVarArg=*/true);
+    auto fn = mlir::LLVM::LLVMFuncOp::create(b, loc, name, fnTy, mlir::LLVM::Linkage::External);
+    externDecls[name.str()] = fn;
     return fn;
   }
 
@@ -673,6 +685,7 @@ struct MlirModuleBuilder {
       declareExtern("tsfg_rt_string_char_code_at", i32Ty, {ptrTy, ptrTy, i32Ty});
       declareExtern("tsfg_rt_string_concat", ptrTy, {ptrTy, ptrTy, ptrTy});
       declareExtern("tsfg_rt_string_slice", ptrTy, {ptrTy, ptrTy, i32Ty, i32Ty});
+      declareExtern("tsfg_rt_val_to_string_parts", ptrTy, {ptrTy, i16Ty, i64Ty});
       declareExtern("tsfg_rt_alloc_closure", ptrTy, {ptrTy, i32Ty, ptrTy});
       declareExtern("tsfg_rt_alloc_map", ptrTy, {ptrTy});
       declareExtern("tsfg_rt_map_size", i32Ty, {ptrTy});
@@ -1079,6 +1092,15 @@ struct MlirModuleBuilder {
     fn.setPrivate();
     fn.setNoInline(true);
 
+    if (isTsfgRt) {
+      auto *entry = fn.addEntryBlock();
+      b.setInsertionPointToStart(entry);
+      auto p = callRet("tsfg_rt_val_to_string_parts", ptrTy,
+                       {entry->getArgument(0), entry->getArgument(1), entry->getArgument(2)});
+      mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{ptrToPay(p)});
+      return;
+    }
+
     auto addBlk = [&]() -> mlir::Block * {
       auto *blk = new mlir::Block();
       fn.getBody().push_back(blk);
@@ -1132,18 +1154,10 @@ struct MlirModuleBuilder {
     auto *retNegInf = addBlk();
     auto *chkZero = addBlk();
     auto *retZero = addBlk();
-    auto *chkIntRange = addBlk();
-    auto *inIntRange = addBlk();
-    auto *bigFloat = addBlk();
-    auto *fmtFrac = addBlk();
-    auto *fracLoop = addBlk();
-    auto *fracEmitDigit = addBlk();
-    auto *fracStep = addBlk();
-    auto *fracDot = addBlk();
-    auto *fracIntLoop = addBlk();
-    auto *fracSignChk = addBlk();
-    auto *fracAddSign = addBlk();
-    auto *fracAlloc = addBlk();
+    auto *fmtFiniteF64 = addBlk();
+    auto *f64CopyHdr = addBlk();
+    auto *f64CopyBody = addBlk();
+    auto *f64CopyDone = addBlk();
 
     b.setInsertionPointToStart(entry);
     mlir::Value eng = entry->getArgument(0);
@@ -1151,20 +1165,14 @@ struct MlirModuleBuilder {
     mlir::Value pay = entry->getArgument(2);
 
     auto buf = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i16Ty, cI32(64), 2);
+    auto charBuf = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i8Ty, cI32(64), 1);
     auto idxSlot = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i32Ty, cI32(1), 4);
     auto curSlot = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i64Ty, cI32(1), 8);
-    auto fracSlot = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i64Ty, cI32(1), 8);
-    auto fracCntSlot = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i32Ty, cI32(1), 4);
-    auto emitFlagSlot = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i1Ty, cI32(1), 1);
 
     auto allocFromBuf = [&](mlir::Value startIdx) -> mlir::Value {
       auto len32 = mlir::arith::SubIOp::create(b, loc, cI32(64), startIdx);
       auto startPtr = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i16Ty, buf,
                                                 llvm::ArrayRef<mlir::LLVM::GEPArg>{startIdx});
-      if (isTsfgRt) {
-        auto p = callRet("tsfg_rt_alloc_string_u16", ptrTy, {eng, startPtr, len32});
-        return ptrToPay(p);
-      }
       return callRet("tsfg_eng_str_from_u16", i64Ty, {eng, startPtr, len32});
     };
 
@@ -1175,13 +1183,7 @@ struct MlirModuleBuilder {
       mlir::Value dataPtr = (len > 0)
                                 ? mlir::LLVM::AddressOfOp::create(b, loc, ptrTy, sym).getResult()
                                 : cNullPtr();
-      mlir::Value res;
-      if (isTsfgRt) {
-        auto p = callRet("tsfg_rt_alloc_string_u16", ptrTy, {eng, dataPtr, cI32(len)});
-        res = ptrToPay(p);
-      } else {
-        res = callRet("tsfg_eng_str_from_u16", i64Ty, {eng, dataPtr, cI32(len)});
-      }
+      mlir::Value res = callRet("tsfg_eng_str_from_u16", i64Ty, {eng, dataPtr, cI32(len)});
       mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{res});
     };
 
@@ -1332,7 +1334,7 @@ struct MlirModuleBuilder {
     auto finalIdx = mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot);
     mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{allocFromBuf(finalIdx)});
 
-    // IEEE 754 f64 formatting
+    // IEEE 754 f64 formatting (`common_engine`: NaN / +/-Infinity / +/-0 -> "0", finite via "%.17g")
     b.setInsertionPointToStart(fmtF64);
     mlir::Value dv = fmtF64->getArgument(0);
     auto isNan = mlir::arith::CmpFOp::create(b, loc, mlir::arith::CmpFPredicate::UNO, dv, dv);
@@ -1353,114 +1355,60 @@ struct MlirModuleBuilder {
 
     b.setInsertionPointToStart(chkZero);
     auto isZeroF = mlir::arith::CmpFOp::create(b, loc, mlir::arith::CmpFPredicate::OEQ, dv, cF64(0.0));
-    mlir::cf::CondBranchOp::create(b, loc, isZeroF, retZero, chkIntRange);
+    mlir::cf::CondBranchOp::create(b, loc, isZeroF, retZero, fmtFiniteF64);
     emitRetLit(retZero, "0");
 
-    b.setInsertionPointToStart(chkIntRange);
-    auto absD = mlir::arith::BitcastOp::create(b, loc, f64Ty, absBits);
-    auto fitsSafe = mlir::arith::CmpFOp::create(b, loc, mlir::arith::CmpFPredicate::OLT, absD, cF64(9007199254740992.0));
-    mlir::cf::CondBranchOp::create(b, loc, fitsSafe, inIntRange, bigFloat);
+    {
+      mlir::OpBuilder::InsertionGuard fg(b);
+      b.setInsertionPointToStart(module->getBody());
+      auto fmtArrTy = mlir::LLVM::LLVMArrayType::get(i8Ty, 6);
+      mlir::LLVM::GlobalOp::create(b, loc, fmtArrTy, /*isConstant=*/true, mlir::LLVM::Linkage::Private,
+                                   ".tsfg_f64_fmt", b.getStringAttr(llvm::StringRef("%.17g\0", 6)),
+                                   /*alignment=*/1);
+    }
 
-    b.setInsertionPointToStart(inIntRange);
-    auto iv = mlir::arith::FPToSIOp::create(b, loc, i64Ty, dv);
-    auto backD = mlir::arith::SIToFPOp::create(b, loc, f64Ty, iv);
-    auto isExact = mlir::arith::CmpFOp::create(b, loc, mlir::arith::CmpFPredicate::OEQ, backD, dv);
-    mlir::cf::CondBranchOp::create(b, loc, isExact, fmtSigned, mlir::ValueRange{iv}, fmtFrac, mlir::ValueRange{});
+    b.setInsertionPointToStart(fmtFiniteF64);
+    auto fmtPtr = mlir::LLVM::AddressOfOp::create(b, loc, ptrTy, ".tsfg_f64_fmt").getResult();
+    mlir::Value rawLen;
+    if (isWin64) {
+      // Windows UCRT exports `__stdio_common_vsprintf` (standard `snprintf` is header-inline).
+      // Options = _CRT_INTERNAL_PRINTF_STANDARD_SNPRINTF_BEHAVIOR (2) | _CRT_INTERNAL_PRINTF_STANDARD_ROUNDING (32).
+      declareExtern("__stdio_common_vsprintf", i32Ty, {i64Ty, ptrTy, i64Ty, ptrTy, ptrTy, ptrTy});
+      auto vaArgSlot = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, f64Ty, cI32(1), 8);
+      mlir::LLVM::StoreOp::create(b, loc, dv, vaArgSlot);
+      rawLen = callRet("__stdio_common_vsprintf", i32Ty,
+                       {cI64(34), charBuf, cI64(64), fmtPtr, cNullPtr(), vaArgSlot});
+    } else {
+      auto snFn = declareExternVarArg("snprintf", i32Ty, {ptrTy, i64Ty, ptrTy});
+      rawLen = mlir::LLVM::CallOp::create(b, loc, snFn, mlir::ValueRange{charBuf, cI64(64), fmtPtr, dv}).getResult();
+    }
+    auto lt0 = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::slt, rawLen, cI32(0));
+    auto clampedLo = mlir::arith::SelectOp::create(b, loc, lt0, cI32(0), rawLen);
+    auto gt63 = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::sgt, clampedLo, cI32(63));
+    auto fmtLen = mlir::arith::SelectOp::create(b, loc, gt63, cI32(63), clampedLo);
+    mlir::LLVM::StoreOp::create(b, loc, cI32(0), idxSlot);
+    mlir::cf::BranchOp::create(b, loc, f64CopyHdr);
 
-    b.setInsertionPointToStart(bigFloat);
-    auto fitsI64 = mlir::arith::CmpFOp::create(b, loc, mlir::arith::CmpFPredicate::OLT, absD, cF64(9223372036854775808.0));
-    auto *bigI64 = addBlk();
-    auto *bigFallback = addBlk();
-    mlir::cf::CondBranchOp::create(b, loc, fitsI64, bigI64, bigFallback);
-    b.setInsertionPointToStart(bigI64);
-    auto biv = mlir::arith::FPToSIOp::create(b, loc, i64Ty, dv);
-    mlir::cf::BranchOp::create(b, loc, fmtSigned, mlir::ValueRange{biv});
-    emitRetLit(bigFallback, "Infinity");
+    b.setInsertionPointToStart(f64CopyHdr);
+    auto ci = mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot);
+    auto cMore = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::slt, ci, fmtLen);
+    mlir::cf::CondBranchOp::create(b, loc, cMore, f64CopyBody, f64CopyDone);
 
-    // Fractional float formatting (up to 9 decimal places, trailing zeros stripped)
-    b.setInsertionPointToStart(fmtFrac);
-    auto intP = mlir::arith::FPToSIOp::create(b, loc, i64Ty, absD);
-    auto fracP = mlir::arith::SubFOp::create(b, loc, absD, mlir::arith::SIToFPOp::create(b, loc, f64Ty, intP));
-    auto scaledF = mlir::arith::AddFOp::create(b, loc, mlir::arith::MulFOp::create(b, loc, fracP, cF64(1000000000.0)), cF64(0.5));
-    auto scaledI = mlir::arith::FPToSIOp::create(b, loc, i64Ty, scaledF);
-    auto carry = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::sge, scaledI, cI64(1000000000LL));
-    auto intP2 = mlir::arith::SelectOp::create(b, loc, carry, mlir::arith::AddIOp::create(b, loc, intP, cI64(1)), intP);
-    auto scaled2 = mlir::arith::SelectOp::create(b, loc, carry, mlir::arith::SubIOp::create(b, loc, scaledI, cI64(1000000000LL)), scaledI);
-    auto noFrac = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, scaled2, cI64(0));
-    auto *startFrac = addBlk();
-    mlir::cf::CondBranchOp::create(b, loc, noFrac, fmtU64Sign, mlir::ValueRange{intP2, isNegF}, startFrac, mlir::ValueRange{});
+    b.setInsertionPointToStart(f64CopyBody);
+    auto srcCharP = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i8Ty, charBuf,
+                                              llvm::ArrayRef<mlir::LLVM::GEPArg>{ci.getResult()});
+    auto ch8 = mlir::LLVM::LoadOp::create(b, loc, i8Ty, srcCharP);
+    auto chU16 = mlir::arith::ExtUIOp::create(b, loc, i16Ty, ch8);
+    auto dstU16P = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i16Ty, buf,
+                                             llvm::ArrayRef<mlir::LLVM::GEPArg>{ci.getResult()});
+    mlir::LLVM::StoreOp::create(b, loc, chU16, dstU16P);
+    auto nextCi = mlir::arith::AddIOp::create(b, loc, ci, cI32(1));
+    mlir::LLVM::StoreOp::create(b, loc, nextCi, idxSlot);
+    mlir::cf::BranchOp::create(b, loc, f64CopyHdr);
 
-    b.setInsertionPointToStart(startFrac);
-    mlir::LLVM::StoreOp::create(b, loc, cI32(64), idxSlot);
-    mlir::LLVM::StoreOp::create(b, loc, scaled2, fracSlot);
-    mlir::LLVM::StoreOp::create(b, loc, cI32(9), fracCntSlot);
-    mlir::LLVM::StoreOp::create(b, loc, cI1(false), emitFlagSlot);
-    mlir::cf::BranchOp::create(b, loc, fracLoop);
-
-    b.setInsertionPointToStart(fracLoop);
-    auto fc = mlir::LLVM::LoadOp::create(b, loc, i32Ty, fracCntSlot);
-    auto fcGt0 = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::sgt, fc, cI32(0));
-    mlir::cf::CondBranchOp::create(b, loc, fcGt0, fracEmitDigit, fracDot);
-
-    b.setInsertionPointToStart(fracEmitDigit);
-    auto fCur = mlir::LLVM::LoadOp::create(b, loc, i64Ty, fracSlot);
-    auto fQ = mlir::arith::DivUIOp::create(b, loc, fCur, cI64(10));
-    auto fR = mlir::arith::RemUIOp::create(b, loc, fCur, cI64(10));
-    mlir::LLVM::StoreOp::create(b, loc, fQ, fracSlot);
-    auto prevEmit = mlir::LLVM::LoadOp::create(b, loc, i1Ty, emitFlagSlot);
-    auto nonZeroR = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ne, fR, cI64(0));
-    auto nowEmit = mlir::arith::OrIOp::create(b, loc, prevEmit, nonZeroR);
-    mlir::LLVM::StoreOp::create(b, loc, nowEmit, emitFlagSlot);
-    auto *writeFDig = addBlk();
-    mlir::cf::CondBranchOp::create(b, loc, nowEmit, writeFDig, fracStep);
-
-    b.setInsertionPointToStart(writeFDig);
-    auto fCh = mlir::arith::AddIOp::create(b, loc, mlir::arith::TruncIOp::create(b, loc, i16Ty, fR), cI16(48));
-    auto fIdx = mlir::arith::SubIOp::create(b, loc, mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot), cI32(1));
-    mlir::LLVM::StoreOp::create(b, loc, fIdx, idxSlot);
-    auto fPtr = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i16Ty, buf, llvm::ArrayRef<mlir::LLVM::GEPArg>{fIdx.getResult()});
-    mlir::LLVM::StoreOp::create(b, loc, fCh, fPtr);
-    mlir::cf::BranchOp::create(b, loc, fracStep);
-
-    b.setInsertionPointToStart(fracStep);
-    auto fcNext = mlir::arith::SubIOp::create(b, loc, mlir::LLVM::LoadOp::create(b, loc, i32Ty, fracCntSlot), cI32(1));
-    mlir::LLVM::StoreOp::create(b, loc, fcNext, fracCntSlot);
-    mlir::cf::BranchOp::create(b, loc, fracLoop);
-
-    b.setInsertionPointToStart(fracDot);
-    auto dotIdx = mlir::arith::SubIOp::create(b, loc, mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot), cI32(1));
-    mlir::LLVM::StoreOp::create(b, loc, dotIdx, idxSlot);
-    auto dotP = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i16Ty, buf, llvm::ArrayRef<mlir::LLVM::GEPArg>{dotIdx.getResult()});
-    mlir::LLVM::StoreOp::create(b, loc, cI16(46), dotP); // '.'
-    mlir::LLVM::StoreOp::create(b, loc, intP2, curSlot);
-    mlir::cf::BranchOp::create(b, loc, fracIntLoop);
-
-    b.setInsertionPointToStart(fracIntLoop);
-    auto fiCur = mlir::LLVM::LoadOp::create(b, loc, i64Ty, curSlot);
-    auto fiQ = mlir::arith::DivUIOp::create(b, loc, fiCur, cI64(10));
-    auto fiR = mlir::arith::RemUIOp::create(b, loc, fiCur, cI64(10));
-    auto fiCh = mlir::arith::AddIOp::create(b, loc, mlir::arith::TruncIOp::create(b, loc, i16Ty, fiR), cI16(48));
-    auto fiIdx = mlir::arith::SubIOp::create(b, loc, mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot), cI32(1));
-    mlir::LLVM::StoreOp::create(b, loc, fiIdx, idxSlot);
-    auto fiPtr = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i16Ty, buf, llvm::ArrayRef<mlir::LLVM::GEPArg>{fiIdx.getResult()});
-    mlir::LLVM::StoreOp::create(b, loc, fiCh, fiPtr);
-    mlir::LLVM::StoreOp::create(b, loc, fiQ, curSlot);
-    auto fiMore = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ne, fiQ, cI64(0));
-    mlir::cf::CondBranchOp::create(b, loc, fiMore, fracIntLoop, fracSignChk);
-
-    b.setInsertionPointToStart(fracSignChk);
-    mlir::cf::CondBranchOp::create(b, loc, isNegF, fracAddSign, fracAlloc);
-
-    b.setInsertionPointToStart(fracAddSign);
-    auto fsIdx = mlir::arith::SubIOp::create(b, loc, mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot), cI32(1));
-    mlir::LLVM::StoreOp::create(b, loc, fsIdx, idxSlot);
-    auto fsPtr = mlir::LLVM::GEPOp::create(b, loc, ptrTy, i16Ty, buf, llvm::ArrayRef<mlir::LLVM::GEPArg>{fsIdx.getResult()});
-    mlir::LLVM::StoreOp::create(b, loc, cI16(45), fsPtr); // '-'
-    mlir::cf::BranchOp::create(b, loc, fracAlloc);
-
-    b.setInsertionPointToStart(fracAlloc);
-    auto fFinalIdx = mlir::LLVM::LoadOp::create(b, loc, i32Ty, idxSlot);
-    mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{allocFromBuf(fFinalIdx)});
+    b.setInsertionPointToStart(f64CopyDone);
+    auto f64Str = callRet("tsfg_eng_str_from_u16", i64Ty, {eng, buf, fmtLen});
+    mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{f64Str});
   }
 
   void storeTsfgVal(mlir::Value valPtr, BoxedVal v) {
@@ -3356,7 +3304,7 @@ struct MlirModuleBuilder {
             cargs.push_back(obj);
             for (const auto &a : e->args) cargs.push_back(lowerExpr(a.get()));
           }
-          emitCallToFunction(fit->second, ctorId, nullptr, cargs, false);
+          emitCallToFunction(fit->second, ctorId, nullptr, cargs, true);
         }
         if (mb.isTsfgRt) return loadSlot(objSlot);
         mb.callVoid("tsfg_eng_mark_init", {engArg, obj.pay});
@@ -3380,7 +3328,7 @@ struct MlirModuleBuilder {
             cargs.push_back(emitObjCloneIfValue(lowerExpr(a.get()), a ? a->type : "", a.get()));
           }
         }
-        return emitCallToFunction(fit->second, e->target, nullptr, cargs, e->kind == "call");
+        return emitCallToFunction(fit->second, e->target, nullptr, cargs, true);
       }
 
       if (e->kind == "method_call") {
@@ -5831,15 +5779,59 @@ struct MlirModuleBuilder {
         if (prog.functions[fit->second].kind == "gpu_kernel") continue;
         auto it = fnSymById.find(targetId);
         if (it == fnSymById.end()) continue;
+        std::string aliasSym = "tsfg_hot_" + sanitizeSym(expName);
+        if (aliasSym == it->second || module->lookupSymbol(aliasSym)) continue;
         b.setInsertionPointToEnd(module->getBody());
         auto hotTy = b.getFunctionType({ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, {i32Ty});
-        auto hotFn = mlir::func::FuncOp::create(b, loc, "tsfg_hot_" + sanitizeSym(expName), hotTy);
+        auto hotFn = mlir::func::FuncOp::create(b, loc, aliasSym, hotTy);
         auto *hb = hotFn.addEntryBlock();
         b.setInsertionPointToStart(hb);
         auto rv = callFuncRet(it->second, i32Ty,
                               {hb->getArgument(0), hb->getArgument(1), hb->getArgument(2),
                                hb->getArgument(3), hb->getArgument(4)});
         mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{rv});
+      }
+
+      // 3. Emit `tsfg_hot_module_fn_count() -> i32` and `tsfg_hot_module_get_fn(i32 idx) -> ptr`
+      //    for single-heap full-function hot-patch DLLs (covers every function 0..N-1).
+      {
+        b.setInsertionPointToEnd(module->getBody());
+        auto cntTy = b.getFunctionType({}, {i32Ty});
+        auto cntFn = mlir::func::FuncOp::create(b, loc, "tsfg_hot_module_fn_count", cntTy);
+        auto *cb = cntFn.addEntryBlock();
+        b.setInsertionPointToStart(cb);
+        mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{cI32(static_cast<int32_t>(prog.functions.size()))});
+      }
+      {
+        b.setInsertionPointToEnd(module->getBody());
+        auto getTy = b.getFunctionType({i32Ty}, {ptrTy});
+        auto getFn = mlir::func::FuncOp::create(b, loc, "tsfg_hot_module_get_fn", getTy);
+        auto *entry = getFn.addEntryBlock();
+        auto *defBlk = new mlir::Block();
+        getFn.getBody().push_back(defBlk);
+        llvm::SmallVector<int32_t, 64> caseVals;
+        llvm::SmallVector<mlir::Block *, 64> caseBlks;
+        llvm::SmallVector<mlir::ValueRange, 64> caseOperands;
+        for (size_t i = 0; i < prog.functions.size(); ++i) {
+          const auto &hf = prog.functions[i];
+          if (hf.kind == "gpu_kernel") continue;
+          auto it = fnSymById.find(hf.id);
+          if (it == fnSymById.end()) continue;
+          auto *caseBlk = new mlir::Block();
+          getFn.getBody().push_back(caseBlk);
+          b.setInsertionPointToStart(caseBlk);
+          auto fnAddrOp = TsfgFnAddrOp::create(b, loc, mlir::TypeRange{ptrTy}, mlir::ValueRange{});
+          fnAddrOp->setAttr("target_sym", b.getStringAttr(it->second));
+          mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{fnAddrOp->getResult(0)});
+          caseVals.push_back(static_cast<int32_t>(i));
+          caseBlks.push_back(caseBlk);
+          caseOperands.push_back(mlir::ValueRange{});
+        }
+        b.setInsertionPointToStart(defBlk);
+        mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{cNullPtr()});
+        b.setInsertionPointToStart(entry);
+        mlir::cf::SwitchOp::create(b, loc, entry->getArgument(0), defBlk, mlir::ValueRange{},
+                                   caseVals, caseBlks, caseOperands);
       }
     } else {
       // CommonEngine bootstrap: register classes + run topological module initializers!

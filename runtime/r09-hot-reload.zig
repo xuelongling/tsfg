@@ -780,16 +780,25 @@ fn hotValVmBridgeClear(ctx_raw: *anyopaque, _: u64, _: u32) callconv(.c) void {
     br.last_exc_pay = 0;
 }
 
-fn hotValVmBridgeStrLen(_: *anyopaque, _: u64) callconv(.c) u32 {
-    return 0;
+fn hotValVmBridgeStrLen(_: *anyopaque, handle: u64) callconv(.c) u32 {
+    if (handle == 0) return 0;
+    const obj: *gc_mod.GcObject = @ptrFromInt(@as(usize, @intCast(handle)));
+    if (obj.kind != .string_obj) return 0;
+    return rt_mod.stringLenU16(obj);
 }
 
-fn hotValVmBridgeStrGetU16(_: *anyopaque, _: u64, _: u32) callconv(.c) u16 {
-    return 0;
+fn hotValVmBridgeStrGetU16(_: *anyopaque, handle: u64, idx: u32) callconv(.c) u16 {
+    if (handle == 0) return 0;
+    const obj: *gc_mod.GcObject = @ptrFromInt(@as(usize, @intCast(handle)));
+    if (obj.kind != .string_obj) return 0;
+    return rt_mod.stringCharCodeAt(obj, idx) catch 0;
 }
 
-fn hotValVmBridgeStrFromU16(_: *anyopaque, _: [*]const u16, _: u32) callconv(.c) u64 {
-    return 0;
+fn hotValVmBridgeStrFromU16(ctx_raw: *anyopaque, units: [*]const u16, len: u32) callconv(.c) u64 {
+    const br: *HotValVmBridge = @ptrCast(@alignCast(ctx_raw));
+    const slice: []const u16 = if (len == 0) &.{} else units[0..len];
+    const obj = br.hr.rt.allocStringU16(slice) catch return 0;
+    return @intFromPtr(obj);
 }
 
 /// Unified R09 Hot-Reload Runtime managing FunctionCells, VTable dispatch, Live Closures,
@@ -814,6 +823,10 @@ pub const HotReloadRuntime = struct {
     max_rollback_depth: u32 = 0,
     /// Optional host engine handle passed as `eng` to `TsfgHotNativeFn` (defaults to `self`).
     engine_handle: ?*anyopaque = null,
+    /// Optional shared-host C-ABI runtime function table bound into shared-host hot-patch DLLs.
+    host_api: ?*const rt_mod.TsfgHostApi = null,
+    /// Re-entrancy nesting counter for `.unified_val` native calls on `engine_handle`.
+    unified_call_depth: u32 = 0,
     /// Optional attached `VmInstance` for `--serve` / `TsfgEngine` unified hot dispatch.
     /// Integration seam: pre-M2 `VmInstance.hot_slots` mirrors non-owning entry views from `cells`.
     attached_vm: ?*vm.VmInstance = null,
@@ -928,9 +941,55 @@ pub const HotReloadRuntime = struct {
         self.engine_handle = handle;
     }
 
-    /// Zero-circular-import `VmInstance.HotDispatchHook` callback routing `OP_CALL_HOT` /
-    /// `OP_CALL_VTABLE` / `OP_CALL_INDIRECT` targets registered ONLY in `HotReloadRuntime.cells`
-    /// (such as dynamically registered native cells outside `vm_inst.hot_slots`) cleanly on ONE GenGc heap.
+    pub fn setHostApi(self: *HotReloadRuntime, api: ?*const rt_mod.TsfgHostApi) void {
+        self.host_api = api;
+    }
+
+    /// Register a dynamically allocated native closure helper (e.g. post-start lambda in a hot-patch DLL).
+    pub fn registerDynamicHotNative(self: *HotReloadRuntime, function_id: u32, entry: TsfgHotNativeFn) HotReloadError!void {
+        self.publish_lock.lock();
+        defer self.publish_lock.unlock();
+        if (self.stopped) return error.RuntimeStopped;
+        if (self.cells.get(function_id)) |cell| {
+            const old_desc = cell.current.load(.acquire);
+            const new_desc = self.allocator.create(SlotDescriptor) catch return error.OutOfMemory;
+            new_desc.* = .{
+                .function_id = function_id,
+                .code_version = old_desc.code_version + 1,
+                .tier = .native,
+                .kind = .closure,
+                .is_exported = false,
+                .native_abi = .unified_val,
+                .signature_hash = ZERO_DIGEST,
+                .effect_hash = ZERO_DIGEST,
+                .capture_layout_hash = ZERO_DIGEST,
+                .static_schema_hash = self.static_state.schema_hash,
+                .hot_native_entry = entry,
+            };
+            try self.swapAndRetireLocked(cell, old_desc, new_desc);
+            return;
+        }
+        const desc = self.allocator.create(SlotDescriptor) catch return error.OutOfMemory;
+        errdefer self.allocator.destroy(desc);
+        desc.* = .{
+            .function_id = function_id,
+            .code_version = 1,
+            .tier = .native,
+            .kind = .closure,
+            .is_exported = false,
+            .native_abi = .unified_val,
+            .signature_hash = ZERO_DIGEST,
+            .effect_hash = ZERO_DIGEST,
+            .capture_layout_hash = ZERO_DIGEST,
+            .static_schema_hash = self.static_state.schema_hash,
+            .hot_native_entry = entry,
+        };
+        try self.insertNewCellLocked(function_id, .closure, false, "", desc);
+    }
+
+    /// Zero-circular-import `VmInstance.HotDispatchHook` callback routing ALL `.unified_val`
+    /// native hot cells (exported functions, internal helpers, class methods/getters/setters/statics,
+    /// AND closures with `env_obj`!) plus out-of-range cells cleanly on ONE shared `GenGc` heap.
     fn vmHotDispatchHook(
         ctx: *anyopaque,
         vm_inst: *vm.VmInstance,
@@ -939,16 +998,13 @@ pub const HotReloadRuntime = struct {
         args: []const vm.TypedVal,
         is_explicit_hot: bool,
     ) vm.HotDispatchResult {
+        _ = is_explicit_hot;
         const self: *HotReloadRuntime = @ptrCast(@alignCast(ctx));
-        // Cells within `vm_inst.hot_slots` are mirrored directly for contiguous-frame VM execution
-        // (preserving exact fuel/depth/try-catch/debug hooks); handle out-of-range or explicit
-        // hot cells owned directly by `HotReloadRuntime.cells`.
-        if (cell_id < vm_inst.hot_slots.len and !is_explicit_hot) {
-            return .{ .handled = false };
-        }
         const cell = self.cells.get(cell_id) orelse return .{ .handled = false };
         if (cell_id < vm_inst.hot_slots.len) {
             const desc = cell.current.load(.acquire);
+            // Bytecode cells and legacy standalone `.aot_module_val` cells run via `vm_inst.hot_slots`;
+            // ALL `.unified_val` native cells dispatch directly on ONE shared `GenGc` heap!
             if (desc.tier == .bytecode or desc.native_abi == .aot_module_val) {
                 return .{ .handled = false };
             }
@@ -960,7 +1016,10 @@ pub const HotReloadRuntime = struct {
         }
         var lease = self.acquireLease(cell_id) catch return .{ .handled = false };
         defer lease.release();
-        const outcome = self.invokeWithLeaseVal(lease, env_obj, tv_args[0..argc], vm_inst.limits, null);
+        var call_limits = vm_inst.limits;
+        call_limits.semantic_fuel = vm_inst.fuel;
+        call_limits.call_depth = vm_inst.limits.call_depth -| vm_inst.depth;
+        const outcome = self.invokeWithLeaseVal(lease, env_obj, tv_args[0..argc], call_limits, null);
         return switch (outcome.status) {
             .ok => .{ .handled = true, .value = outcome.value.toTypedVal() },
             .managed_exception => .{ .handled = true, .threw = true, .exc_val = outcome.value.toTypedVal() },
@@ -1517,6 +1576,15 @@ pub const HotReloadRuntime = struct {
 
                     var out_val = TsfgVal.undef();
                     const eng_ptr: ?*anyopaque = self.engine_handle orelse @as(?*anyopaque, self);
+                    const use_host_api = (self.host_api != null and self.engine_handle != null);
+                    const is_outer_native = (self.unified_call_depth == 0);
+                    if (use_host_api and is_outer_native) {
+                        const api = self.host_api.?;
+                        api.reset_call(eng_ptr, limits.semantic_fuel, if (limits.call_depth == 0) 64 else limits.call_depth);
+                    }
+                    self.unified_call_depth += 1;
+                    defer self.unified_call_depth -= 1;
+
                     const rc = hot_fn(
                         eng_ptr,
                         if (root_slots[0].ptr) |p| @as(?*anyopaque, p) else null,
@@ -1524,6 +1592,51 @@ pub const HotReloadRuntime = struct {
                         @intCast(n),
                         &out_val,
                     );
+
+                    if (use_host_api) {
+                        const api = self.host_api.?;
+                        const remaining_fuel = api.get_fuel(eng_ptr);
+                        if (self.attached_vm) |vm_inst| {
+                            if (vm_inst.depth > 0) vm_inst.fuel = remaining_fuel;
+                        }
+                        const tr = api.get_trap(eng_ptr);
+                        const has_ex = api.has_exc(eng_ptr) != 0;
+                        if (tr != 0) {
+                            api.reset_call(eng_ptr, remaining_fuel, if (limits.call_depth == 0) 64 else limits.call_depth);
+                            if (tr == 12) {
+                                return .{
+                                    .status = .execution_abort,
+                                    .code = "r05-execution-abort-oom",
+                                    .code_version = desc.code_version,
+                                    .tier = .native,
+                                    .serve_tier = "patch_native",
+                                    .trap_code = 12,
+                                };
+                            }
+                            return .{
+                                .status = .trap,
+                                .value = TsfgVal.undef(),
+                                .code = mapAotTrapCode(@intCast(tr)),
+                                .code_version = desc.code_version,
+                                .tier = .native,
+                                .serve_tier = "patch_native",
+                                .trap_code = tr,
+                            };
+                        }
+                        if (has_ex) {
+                            const exc_v: TsfgVal = @bitCast(api.take_exc(eng_ptr));
+                            return .{
+                                .status = .managed_exception,
+                                .value = exc_v,
+                                .code = "r01-e-uncaught",
+                                .code_version = desc.code_version,
+                                .tier = .native,
+                                .serve_tier = "patch_native",
+                                .trap_code = 1,
+                            };
+                        }
+                    }
+
                     if (rc != 0) {
                         return .{
                             .status = .trap,
@@ -1534,6 +1647,19 @@ pub const HotReloadRuntime = struct {
                             .serve_tier = "patch_native",
                             .trap_code = rc,
                         };
+                    }
+                    if (out_val.tag == @intFromEnum(bc.ValTag.string)) {
+                        if (out_str_utf8) |dst_buf| {
+                            if (out_val.asObj()) |sobj| {
+                                if (sobj.kind == .string_obj) {
+                                    const utf8 = rt_mod.stringToLossyUtf8Alloc(self.rt.allocator, sobj) catch null;
+                                    if (utf8) |u8s| {
+                                        defer self.rt.allocator.free(u8s);
+                                        dst_buf.appendSlice(self.rt.allocator, u8s) catch {};
+                                    }
+                                }
+                            }
+                        }
                     }
                     return .{
                         .status = .ok,
@@ -1611,11 +1737,8 @@ pub const HotReloadRuntime = struct {
         for (0..copy_n) |i| {
             typed_args[argc_out] = args[i].toTypedVal();
             if (args[i].isManaged() and root_slots[1 + i].ptr != null) {
-                if (args[i].tag == 5) {
-                    typed_args[argc_out].obj_ptr = root_slots[1 + i].ptr;
-                } else {
-                    typed_args[argc_out].payload = @intFromPtr(root_slots[1 + i].ptr.?);
-                }
+                typed_args[argc_out].obj_ptr = root_slots[1 + i].ptr;
+                typed_args[argc_out].payload = root_slots[1 + i].ptr.?.id;
             }
             argc_out += 1;
         }
@@ -1661,14 +1784,15 @@ pub const HotReloadRuntime = struct {
                 vm_inst.caps = &local_caps;
                 defer vm_inst.caps = saved_caps;
 
-                const res = vm_inst.callFunction(
+                const was_reentrant = vm_inst.depth > 0;
+                const res = vm_inst.callFunctionReentrant(
                     vm_inst.mod.functions[desc.function_id].function_id,
                     typed_args[0..pass_n],
                     limits,
                     out_str_utf8,
                 );
                 if (bridge_ctx.pending_status != .ok) {
-                    vm_inst.failed = false;
+                    if (!was_reentrant) vm_inst.failed = false;
                     return .{
                         .status = bridge_ctx.pending_status,
                         .value = bridge_ctx.pending_value,
@@ -1803,9 +1927,19 @@ pub const HotReloadRuntime = struct {
         env_obj: ?*gc_mod.GcObject,
         args: []const TsfgVal,
     ) HotReloadError!ValCallOutcome {
+        return self.invokeValWithLimits(function_id, env_obj, args, .{});
+    }
+
+    pub fn invokeValWithLimits(
+        self: *HotReloadRuntime,
+        function_id: u32,
+        env_obj: ?*gc_mod.GcObject,
+        args: []const TsfgVal,
+        limits: vm.RequestLimits,
+    ) HotReloadError!ValCallOutcome {
         var lease = try self.acquireLease(function_id);
         defer lease.release();
-        return self.invokeWithLeaseVal(lease, env_obj, args, .{}, null);
+        return self.invokeWithLeaseVal(lease, env_obj, args, limits, null);
     }
 
     /// Full-featured VM-aware call through FunctionCell (used by `tsfg-runtime --serve` & debug hooks).
@@ -2419,8 +2553,9 @@ pub const HotReloadRuntime = struct {
     }
 
     /// Unified `--serve` native AOT module DLL/SO hot-patch routed directly through `self.cells`.
-    /// Owns the loaded library + AOT ctx in `NativePatchHandle`, enforces SHA-256 + ABI + schema +
-    /// contract + version checks fail-closed, and safely defers unload while `active_frames > 0`.
+    /// Prefers zero-split-brain shared-host hot-patch DLLs (`tsfg_hot_bind_host_api` + `TsfgHotNativeFn`,
+    /// sharing the host's ONE `GenGc` heap and live VM globals across all functions, helpers, methods,
+    /// and closures!), with backward-compatible fallback for standalone `tsfg_aot_create` DLLs.
     pub fn publishVmAotNativePatch(
         self: *HotReloadRuntime,
         io: std.Io,
@@ -2428,6 +2563,33 @@ pub const HotReloadRuntime = struct {
         dll_path: []const u8,
         expected_sha256: []const u8,
         symbol_name: [:0]const u8,
+        contract: FunctionContract,
+        abi_hash: []const u8,
+        target_triple: []const u8,
+        code_version: u64,
+    ) HotReloadError!void {
+        return self.publishVmAotNativePatchWithMap(
+            io,
+            function_id,
+            dll_path,
+            expected_sha256,
+            symbol_name,
+            null,
+            contract,
+            abi_hash,
+            target_triple,
+            code_version,
+        );
+    }
+
+    pub fn publishVmAotNativePatchWithMap(
+        self: *HotReloadRuntime,
+        io: std.Io,
+        function_id: u32,
+        dll_path: []const u8,
+        expected_sha256: []const u8,
+        symbol_name: [:0]const u8,
+        cell_map: ?[]const u32,
         contract: FunctionContract,
         abi_hash: []const u8,
         target_triple: []const u8,
@@ -2479,18 +2641,6 @@ pub const HotReloadRuntime = struct {
         var keep = false;
         defer if (!keep) platform.closeLibrary(handle);
 
-        const create_raw = platform.lookupSymbol(handle, "tsfg_aot_create") orelse {
-            self.recordReject();
-            return error.SymbolNotFound;
-        };
-        const destroy_raw = platform.lookupSymbol(handle, "tsfg_aot_destroy") orelse {
-            self.recordReject();
-            return error.SymbolNotFound;
-        };
-        const fn_raw = platform.lookupSymbol(handle, symbol_name.ptr) orelse {
-            self.recordReject();
-            return error.SymbolNotFound;
-        };
         const dll_abi_raw = platform.lookupSymbol(handle, "tsfg_aot_abi_hash") orelse {
             self.recordReject();
             return error.AbiHandshakeMismatch;
@@ -2503,10 +2653,6 @@ pub const HotReloadRuntime = struct {
             self.recordReject();
             return error.DataMigrationForbidden;
         };
-
-        const create_fn: vm.NativeAotCreateFn = @ptrCast(@alignCast(create_raw));
-        const destroy_fn: vm.NativeAotDestroyFn = @ptrCast(@alignCast(destroy_raw));
-        const entry_fn: vm.NativeGenericTypedFn = @ptrCast(@alignCast(fn_raw));
         const dll_abi_fn: vm.NativeAotStrMetaFn = @ptrCast(@alignCast(dll_abi_raw));
         const dll_schema_fn: vm.NativeAotStrMetaFn = @ptrCast(@alignCast(dll_schema_raw));
         const dll_gcnt_fn: vm.NativeAotModGlobalCountFn = @ptrCast(@alignCast(dll_gcnt_raw));
@@ -2518,7 +2664,99 @@ pub const HotReloadRuntime = struct {
             self.recordReject();
             return error.AbiHandshakeMismatch;
         }
-        if (vm_inst.mod.global_count > 64 or dll_gcnt_fn() != vm_inst.mod.global_count or !std.mem.eql(u8, actual_dll_schema, &self.static_state.schema_hash)) {
+        if (dll_gcnt_fn() != vm_inst.mod.global_count or !std.mem.eql(u8, actual_dll_schema, &self.static_state.schema_hash)) {
+            self.recordReject();
+            return error.DataMigrationForbidden;
+        }
+
+        // Canonical Shared-Host Hot-Patch DLL path (ZERO duplicate TsfgEngine; ONE shared GenGc heap!)
+        if (platform.lookupSymbol(handle, "tsfg_hot_bind_host_api")) |bind_host_raw| {
+            const api = self.host_api orelse {
+                self.recordReject();
+                return error.AbiHandshakeMismatch;
+            };
+            const BindHostFn = *const fn (*const rt_mod.TsfgHostApi) callconv(.c) i32;
+            const bind_host_fn: BindHostFn = @ptrCast(@alignCast(bind_host_raw));
+            if (bind_host_fn(api) != 0) {
+                self.recordReject();
+                return error.AbiHandshakeMismatch;
+            }
+            if (platform.lookupSymbol(handle, "tsfg_hot_bind_cell_map")) |bind_map_raw| {
+                const BindMapFn = *const fn (?[*]const u32, u32) callconv(.c) void;
+                const bind_map_fn: BindMapFn = @ptrCast(@alignCast(bind_map_raw));
+                if (cell_map) |cm| {
+                    bind_map_fn(if (cm.len > 0) cm.ptr else null, @intCast(cm.len));
+                } else {
+                    bind_map_fn(null, 0);
+                }
+            }
+            const fn_raw = platform.lookupSymbol(handle, symbol_name.ptr) orelse {
+                self.recordReject();
+                return error.SymbolNotFound;
+            };
+
+            self.publish_lock.lock();
+            defer self.publish_lock.unlock();
+            if (self.stopped) return error.RuntimeStopped;
+
+            const cell = self.cells.get(function_id) orelse return error.FunctionNotFound;
+            const old_desc = cell.current.load(.acquire);
+            try self.verifyCompatibleUpgrade(old_desc, code_version, contract);
+
+            const code_id = self.next_code_id;
+            self.next_code_id += 1;
+
+            const np = self.allocator.create(NativePatchHandle) catch return error.OutOfMemory;
+            errdefer self.allocator.destroy(np);
+            np.* = .{
+                .handle = handle,
+                .code_id = code_id,
+                .code_version = code_version,
+                .has_stackmap = false,
+                .aot_ctx = null,
+                .aot_destroy = null,
+            };
+
+            const new_desc = self.allocator.create(SlotDescriptor) catch return error.OutOfMemory;
+            errdefer self.allocator.destroy(new_desc);
+            new_desc.* = .{
+                .function_id = function_id,
+                .code_version = code_version,
+                .tier = .native,
+                .is_base = false,
+                .kind = old_desc.kind,
+                .is_exported = old_desc.is_exported,
+                .native_abi = .unified_val,
+                .signature_hash = try copyDigest71(contract.signature_hash),
+                .effect_hash = try copyDigest71(contract.effect_hash),
+                .capture_layout_hash = try copyDigest71(contract.capture_layout_hash),
+                .static_schema_hash = self.static_state.schema_hash,
+                .hot_native_entry = @ptrCast(@alignCast(fn_raw)),
+                .native_patch = np,
+            };
+            try self.swapAndRetireLocked(cell, old_desc, new_desc);
+            keep = true;
+            return;
+        }
+
+        // Legacy standalone AOT DLL path (`mode: 'dll'` exporting `tsfg_aot_create`)
+        const create_raw = platform.lookupSymbol(handle, "tsfg_aot_create") orelse {
+            self.recordReject();
+            return error.SymbolNotFound;
+        };
+        const destroy_raw = platform.lookupSymbol(handle, "tsfg_aot_destroy") orelse {
+            self.recordReject();
+            return error.SymbolNotFound;
+        };
+        const fn_raw = platform.lookupSymbol(handle, symbol_name.ptr) orelse {
+            self.recordReject();
+            return error.SymbolNotFound;
+        };
+
+        const create_fn: vm.NativeAotCreateFn = @ptrCast(@alignCast(create_raw));
+        const destroy_fn: vm.NativeAotDestroyFn = @ptrCast(@alignCast(destroy_raw));
+        const entry_fn: vm.NativeGenericTypedFn = @ptrCast(@alignCast(fn_raw));
+        if (vm_inst.mod.global_count > 64) {
             self.recordReject();
             return error.DataMigrationForbidden;
         }
@@ -3229,7 +3467,7 @@ pub const HotReloadRuntime = struct {
         for (preserve_slice, 0..) |m, idx| {
             snap_vals[idx] = vm_inst.globals[m.from_slot];
             snap_init[idx] = vm_inst.global_init[m.from_slot];
-            if (snap_vals[idx].tag == .ref and snap_vals[idx].obj_ptr != null) {
+            if (snap_vals[idx].tag.isManagedRef() and snap_vals[idx].obj_ptr != null) {
                 snap_roots[idx] = .{ .kind = .live_ref, .ptr = snap_vals[idx].obj_ptr };
             } else {
                 snap_roots[idx] = .{ .kind = .scalar, .ptr = null };
@@ -3355,8 +3593,9 @@ pub const HotReloadRuntime = struct {
         for (preserve_slice, 0..) |m, idx| {
             if (snap_init[idx]) {
                 var v = snap_vals[idx];
-                if (v.tag == .ref and snap_roots[idx].ptr != null) {
+                if (v.tag.isManagedRef() and snap_roots[idx].ptr != null) {
                     v.obj_ptr = snap_roots[idx].ptr;
+                    v.payload = snap_roots[idx].ptr.?.id;
                 }
                 vm_inst.globals[m.to_slot] = v;
                 vm_inst.global_init[m.to_slot] = true;
@@ -4717,4 +4956,113 @@ test "R09 R2 Regression: vmHostCallHotCallback halts VM immediately on callee fa
         try std.testing.expectEqual(false, vm_inst.global_init[0]);
         try std.testing.expectEqual(@as(u64, 222), obj.scalars[2]);
     }
+}
+
+fn reentrantNativeMidFn(
+    eng_raw: ?*anyopaque,
+    _: ?*anyopaque,
+    args: ?[*]const TsfgVal,
+    argc: u32,
+    out_val: ?*TsfgVal,
+) callconv(.c) i32 {
+    const x: i32 = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+    const hr: *HotReloadRuntime = @ptrCast(@alignCast(eng_raw orelse return 13));
+    const inner_args = [_]TsfgVal{TsfgVal.fromI32(x + 5)};
+    var inner_out = TsfgVal.undef();
+    // Re-enters attached_vm bytecode cell 2 while outer VM bytecode cell 0 is active (depth=1)!
+    const rc = hr.callHot(2, null, &inner_args, &inner_out);
+    if (rc != 0) return rc;
+    if (out_val) |o| o.* = TsfgVal.fromI32(inner_out.asI32() * 2);
+    return 0;
+}
+
+test "R09 Final R1 Regression (Critical-2): Re-entrant VM -> Native unified_val -> VM bytecode preserves depth & fuel without underflow" {
+    const allocator = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
+    defer rt.destroy();
+
+    const abi_bytes = [_]u8{0xA1} ** 32;
+    const abi_str = r04_id.formatDigest(abi_bytes);
+    const sch_bytes = [_]u8{0xA2} ** 32;
+    const sch_str = r04_id.formatDigest(sch_bytes);
+    const sig = r04_id.sha256Parts(&.{"r09-reentrant-sig"});
+    const eff = r04_id.sha256Parts(&.{"r09-reentrant-eff"});
+    const cap = r04_id.sha256Parts(&.{"r09-reentrant-cap"});
+    const contract = FunctionContract{
+        .signature_hash = &sig,
+        .effect_hash = &eff,
+        .capture_layout_hash = &cap,
+        .static_schema_hash = &sch_str,
+    };
+
+    const fid0 = [_]u8{0xA3} ** 32;
+    const fid1 = [_]u8{0xA4} ** 32;
+    const fid2 = [_]u8{0xA5} ** 32;
+    // fn 0 (bytecode outer): calls fn 1 (patched to unified_val native), returns res + 1
+    // fn 1 (base bytecode, patched to native `reentrantNativeMidFn`): calls fn 2 (bytecode leaf)
+    // fn 2 (bytecode leaf): returns x * 3
+    const bc_mod = try bc.encodeModule(allocator, .{
+        .module_id = [_]u8{0xA6} ** 32,
+        .abi_hash = abi_bytes,
+        .static_schema_hash = sch_bytes,
+        .global_count = 0,
+        .functions = &.{
+            .{
+                .function_id = fid0,
+                .param_count = 1,
+                .reg_count = 4,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .call_direct, .dst = 1, .a = 0, .b = 1, .imm32 = 1 },
+                    .{ .op = .const_i32, .dst = 2, .imm32 = 1 },
+                    .{ .op = .add_i32, .dst = 3, .a = 1, .b = 2 },
+                    .{ .op = .ret, .a = 3 },
+                },
+            },
+            .{
+                .function_id = fid1,
+                .param_count = 1,
+                .reg_count = 2,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .ret, .a = 0 },
+                },
+            },
+            .{
+                .function_id = fid2,
+                .param_count = 1,
+                .reg_count = 3,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i32, .dst = 1, .imm32 = 3 },
+                    .{ .op = .mul_i32, .dst = 2, .a = 0, .b = 1 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+        },
+    });
+    defer allocator.free(bc_mod);
+
+    var base_mod = try bc.verifyAndPredecode(allocator, bc_mod, abi_bytes);
+    defer base_mod.deinit();
+    const vm_inst = try vm.VmInstance.create(rt, &base_mod, &rt.capabilities, .{});
+    defer vm_inst.destroy();
+
+    var hr = try HotReloadRuntime.init(allocator, rt, &sch_str, &.{});
+    defer hr.deinit();
+    try hr.attachVmInstance(vm_inst, &abi_str);
+    try hr.registerVmBaseFunction(0, .function, true, "outer", contract);
+    try hr.registerVmBaseFunction(1, .internal_helper, false, "mid", contract);
+    try hr.registerVmBaseFunction(2, .internal_helper, false, "leaf", contract);
+
+    // Patch cell 1 to unified_val native that re-enters VM bytecode cell 2!
+    try hr.publishHotNative(1, 2, contract, &reentrantNativeMidFn);
+
+    // outer(10) -> mid(10) [native] -> leaf(15) [re-entrant bytecode] = 45 -> *2 = 90 -> +1 = 91!
+    const out = try hr.invokeVmFunction(0, &.{vm.TypedVal.fromI32(10)}, .{ .semantic_fuel = 100, .call_depth = 16 }, null);
+    try std.testing.expectEqual(rt_mod.BoundaryStatus.ok, out.status);
+    try std.testing.expectEqual(@as(i32, 91), out.value.asI32());
+    try std.testing.expectEqual(@as(u32, 0), vm_inst.depth);
+    // Fuel from BOTH outer (1) and re-entrant leaf (1) was deducted!
+    try std.testing.expect(vm_inst.fuel <= 98);
 }

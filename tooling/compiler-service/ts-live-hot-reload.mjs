@@ -872,6 +872,16 @@ export class TsLiveHotReloadSession {
       }
     };
 
+    const buildCellMap = (mapping, fnCount) => {
+      const cm = [];
+      for (let li = 0; li < fnCount; li++) {
+        const hid = mapping.hirIdByFnIdx.get(li);
+        const baseIdx = hid !== undefined ? this.fnIdxByHirId.get(hid) : undefined;
+        cm.push(baseIdx !== undefined ? baseIdx : 0xFFFFFFFF);
+      }
+      return cm;
+    };
+
     const applyBytecodeTargets = async (bcTargets, bcTag = `patch_v${seq}`) => {
       const compiled = compileTsSourceToR05Bytecode(newSource, {
         filePath: this.filePath,
@@ -924,7 +934,11 @@ export class TsLiveHotReloadSession {
           batchApplied.push(rec);
         }
       }
-      return batchApplied;
+      return {
+        applied: batchApplied,
+        mapping,
+        fnCount: compiled.tmeta?.functions?.length ?? mapping.hirIdByFnIdx.size,
+      };
     };
 
     if (tier === 'bytecode') {
@@ -939,36 +953,47 @@ export class TsLiveHotReloadSession {
         });
       }
     } else if (tier === 'native') {
-      const exportedTargets = targets.filter((t) => t.isExported && t.kind === 'function');
-      const nonExportedTargets = targets.filter((t) => !(t.isExported && t.kind === 'function'));
-
       try {
-        // Patch any non-exported helpers/methods/closures via verified bytecode cells first
-        if (nonExportedTargets.length > 0) {
-          await applyBytecodeTargets(nonExportedTargets, `patch_nonexp_v${seq}`);
-        }
-        if (rejected.length === 0 && exportedTargets.length > 0) {
-          const patchDir = path.join(this.workDir, `native_patch_v${seq}`);
-          const isLinux = this.targetTriple === 'linux-x86_64-gnu';
-          const commonNativeOpts = {
+        const patchDir = path.join(this.workDir, `native_patch_v${seq}`);
+        const isLinux = this.targetTriple === 'linux-x86_64-gnu';
+        const commonNativeOpts = {
+          filePath: this.filePath,
+          entries: this.exportNames,
+          profile: 'release',
+          outDir: patchDir,
+          tag: `hot_v${seq}`,
+          abiHash: this.abiHash,
+          staticSchemaHash: diff.newStaticSchemaHash,
+        };
+        const compileNativeFn = opts.compileNative ?? (isLinux
+          ? (src, o) => compileTsToLinuxAot(src, { ...o, mode: 'hot-so' })
+          : (src, o) => compileTsToWindowsAot(src, { ...o, mode: 'hot-dll', emitPdb: false }));
+        const libArtifact = await compileNativeFn(newSource, commonNativeOpts);
+        const libPath = libArtifact.outPath ?? libArtifact.dllPath;
+        const libBytes = await readFile(libPath);
+        const libSha = `sha256:${createHash('sha256').update(libBytes).digest('hex')}`;
+
+        const isSharedHostHot = libArtifact.mode === 'hot-dll' || libArtifact.mode === 'hot-so';
+        if (isSharedHostHot) {
+          const compiledInfo = libArtifact.compiled ?? compileTsSourceToR05Bytecode(newSource, {
             filePath: this.filePath,
             entries: this.exportNames,
-            profile: 'release',
-            outDir: patchDir,
-            tag: `hot_v${seq}`,
             abiHash: this.abiHash,
             staticSchemaHash: diff.newStaticSchemaHash,
-          };
-          const compileNativeFn = opts.compileNative ?? (isLinux
-            ? (src, o) => compileTsToLinuxAot(src, { ...o, mode: 'so' })
-            : (src, o) => compileTsToWindowsAot(src, { ...o, mode: 'dll', emitPdb: false }));
-          const libArtifact = await compileNativeFn(newSource, commonNativeOpts);
-          const libPath = libArtifact.outPath ?? libArtifact.dllPath;
-          const libBytes = await readFile(libPath);
-          const libSha = `sha256:${createHash('sha256').update(libBytes).digest('hex')}`;
+            frontend: this.frontendExe,
+          });
+          const mapping = mapCompiledModuleToHir(compiledInfo, diff.newMod);
+          const fnCount = compiledInfo.tmeta?.functions?.length ?? mapping.hirIdByFnIdx.size;
+          const cellMap = buildCellMap(mapping, fnCount);
 
-          for (const t of exportedTargets) {
-            const safeSym = t.name.replace(/[^a-zA-Z0-9_]/g, '_');
+          // Patch ALL changed function units directly to shared-host native DLL
+          // (exported functions, internal helpers, class constructors/methods/getters/setters/statics, AND closures!)
+          for (const t of targets) {
+            const patchFnIdx = mapping.fnIdxByHirId.get(t.hirId);
+            if (patchFnIdx === undefined) {
+              rejected.push({ fn: t.name, hirId: t.hirId, code: 'r09-function-not-found-in-patch' });
+              continue;
+            }
             const nextVer = (this.codeVersions.get(t.hirId) ?? 1) + 1;
             const res = await this._send({
               op: 'patch_native',
@@ -976,7 +1001,8 @@ export class TsLiveHotReloadSession {
               fnIdx: t.fnIdx,
               dllPath: libPath,
               sha256: libSha,
-              symbol: `tsfg_val_${safeSym}`,
+              symbol: `tsfg_hot_fn_${patchFnIdx}`,
+              cellMap,
               sigHash: t.sigHash,
               effectHash: t.effectHash,
               captureLayoutHash: t.captureLayoutHash,
@@ -1002,11 +1028,55 @@ export class TsLiveHotReloadSession {
               });
             }
           }
+        } else {
+          // Legacy custom `compileNative` override producing standalone `mode: 'dll'` / `'so'`
+          const exportedTargets = targets.filter((t) => t.isExported && t.kind === 'function');
+          const nonExportedTargets = targets.filter((t) => !(t.isExported && t.kind === 'function'));
+          if (nonExportedTargets.length > 0) {
+            await applyBytecodeTargets(nonExportedTargets, `patch_nonexp_v${seq}`);
+          }
+          if (rejected.length === 0) {
+            for (const t of exportedTargets) {
+              const safeSym = t.name.replace(/[^a-zA-Z0-9_]/g, '_');
+              const nextVer = (this.codeVersions.get(t.hirId) ?? 1) + 1;
+              const res = await this._send({
+                op: 'patch_native',
+                hirId: t.hirId,
+                fnIdx: t.fnIdx,
+                dllPath: libPath,
+                sha256: libSha,
+                symbol: `tsfg_val_${safeSym}`,
+                sigHash: t.sigHash,
+                effectHash: t.effectHash,
+                captureLayoutHash: t.captureLayoutHash,
+                staticSchemaHash: diff.newStaticSchemaHash,
+                abiHash: this.abiHash,
+                targetTriple: this.targetTriple,
+                codeVersion: nextVer,
+              });
+              if (!res.ok) {
+                rejected.push({ fn: t.name, hirId: t.hirId, code: res.error ?? 'runtime-reject', runtimeResponse: res });
+              } else {
+                this.codeVersions.set(t.hirId, res.codeVersion);
+                this.activeTiers.set(t.hirId, res.tier);
+                applied.push({
+                  fn: t.name,
+                  hirId: t.hirId,
+                  functionId: res.functionId,
+                  kind: t.kind,
+                  tier: res.tier,
+                  codeVersion: res.codeVersion,
+                  artifactPath: libPath,
+                  sha256: libSha,
+                });
+              }
+            }
+          }
         }
       } catch (err) {
         rejected.push({
-          fn: exportedTargets[0]?.name ?? targets[0]?.name ?? '',
-          hirId: exportedTargets[0]?.hirId ?? targets[0]?.hirId ?? '',
+          fn: targets[0]?.name ?? '',
+          hirId: targets[0]?.hirId ?? '',
           code: 'r09-native-compile-failed',
           error: err?.message ?? String(err),
         });
@@ -1015,8 +1085,13 @@ export class TsLiveHotReloadSession {
       // Phase 1 (IMMEDIATE): Publish verified R05 bytecode for ALL changed cells
       // (atomically transitions Old Native -> Verified Bytecode with zero stall!)
       let phase1Applied = [];
+      let phase1Mapping = null;
+      let phase1FnCount = 0;
       try {
-        phase1Applied = await applyBytecodeTargets(targets, `phase1_bc_v${seq}`);
+        const bcRes = await applyBytecodeTargets(targets, `phase1_bc_v${seq}`);
+        phase1Applied = bcRes.applied;
+        phase1Mapping = bcRes.mapping;
+        phase1FnCount = bcRes.fnCount;
       } catch (err) {
         rejected.push({
           fn: targets[0]?.name ?? '',
@@ -1039,19 +1114,11 @@ export class TsLiveHotReloadSession {
         await opts.onBytecodePhase({ status: 'bytecode_live', applied: phase1Applied });
       }
 
-      // Phase 2 (BACKGROUND): Compile native AOT DLL in background worker process while
-      // live frames execute concurrently on Phase 1 Bytecode, then swap Bytecode -> New Native!
-      const nativeCandidates = targets.filter((t) => t.isExported && t.kind === 'function');
-      if (nativeCandidates.length === 0) {
-        return {
-          status: 'patched',
-          phase1Bytecode: phase1Applied,
-          phase2Native: [],
-          applied: phase1Applied,
-          rejected: [],
-          backgroundNativePromise: Promise.resolve({ status: 'skipped', applied: [] }),
-        };
-      }
+      // Phase 2 (BACKGROUND): Compile shared-host native AOT DLL in background worker process
+      // while live frames execute concurrently on Phase 1 Bytecode, then swap Bytecode -> New Native
+      // for ALL changed function units (exports, helpers, methods, getters/setters, statics, closures)!
+      const nativeCandidates = targets;
+      const cellMap = buildCellMap(phase1Mapping, phase1FnCount);
 
       const ac = new AbortController();
       this._bgAbortControllers.add(ac);
@@ -1077,7 +1144,8 @@ export class TsLiveHotReloadSession {
             if (this._stopped || ac.signal.aborted || this._editGeneration !== myGen) {
               return { status: 'superseded', applied: phase2Applied };
             }
-            const safeSym = t.name.replace(/[^a-zA-Z0-9_]/g, '_');
+            const patchFnIdx = phase1Mapping.fnIdxByHirId.get(t.hirId);
+            if (patchFnIdx === undefined) continue;
             const nextVer = (this.codeVersions.get(t.hirId) ?? 1) + 1;
             const res = await this._send({
               op: 'patch_native',
@@ -1085,7 +1153,8 @@ export class TsLiveHotReloadSession {
               fnIdx: t.fnIdx,
               dllPath: compiledNative.libPath,
               sha256: compiledNative.libSha,
-              symbol: `tsfg_val_${safeSym}`,
+              symbol: `tsfg_hot_fn_${patchFnIdx}`,
+              cellMap,
               sigHash: t.sigHash,
               effectHash: t.effectHash,
               captureLayoutHash: t.captureLayoutHash,
@@ -1101,6 +1170,7 @@ export class TsLiveHotReloadSession {
                 fn: t.name,
                 hirId: t.hirId,
                 functionId: res.functionId,
+                kind: t.kind,
                 tier: res.tier,
                 codeVersion: res.codeVersion,
                 artifactPath: compiledNative.libPath,

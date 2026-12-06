@@ -123,6 +123,7 @@ const ServeReq = struct {
     tpatchPath: ?[]const u8 = null,
     sha256: ?[]const u8 = null,
     symbol: ?[]const u8 = null,
+    cellMap: ?[]const u32 = null,
     sigHash: ?[]const u8 = null,
     effectHash: ?[]const u8 = null,
     captureLayoutHash: ?[]const u8 = null,
@@ -852,12 +853,13 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                 };
                 const cur_ver = cell_before.current.load(.acquire).code_version;
                 const ver = req.codeVersion orelse (cur_ver + 1);
-                eng.hot.publishVmAotNativePatch(
+                eng.hot.publishVmAotNativePatchWithMap(
                     io,
                     target_idx,
                     dll_path,
                     expected_sha,
                     sym_z,
+                    req.cellMap,
                     contract,
                     req.abiHash orelse "",
                     req.targetTriple orelse "",

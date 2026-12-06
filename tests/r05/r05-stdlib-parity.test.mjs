@@ -323,3 +323,40 @@ export function main(): i32 {
 }`;
   await assertVmAndAotParity(src, 'main', 42);
 });
+
+test('Stdlib Parity (R1 Critical-1 & High-1): ECMA-262 float-to-string (1e20, 0.1+0.2, -0, subnormals, NaN/Inf) + Array.unshift & 1-arg Array.reduce (VM === AOT)', async () => {
+  const src = `
+export function main(): i32 {
+  const s1e20 = (1e20).toString();
+  const s1e21 = (1e21).toString();
+  const sSum = (0.1 + 0.2).toString();
+  const sNegZero = (-0.0).toString();
+  const sSmall6 = (1e-6).toString();
+  const sSmall7 = (1e-7).toString();
+  const sNan = (0.0 / 0.0).toString();
+  const sPosInf = (1.0 / 0.0).toString();
+  const sNegInf = (-1.0 / 0.0).toString();
+  const sNegFrac = (-1.5).toString();
+  const sIntF = (42.0).toString();
+  if (s1e20 !== "100000000000000000000") return 1;
+  if (s1e21 !== "1e+21") return 2;
+  if (sSum !== "0.30000000000000004") return 3;
+  if (sNegZero !== "0") return 4;
+  if (sSmall6 !== "0.000001") return 5;
+  if (sSmall7 !== "1e-7") return 6;
+  if (sNan !== "NaN") return 7;
+  if (sPosInf !== "Infinity") return 8;
+  if (sNegInf !== "-Infinity") return 9;
+  if (sNegFrac !== "-1.5") return 10;
+  if (sIntF !== "42") return 11;
+
+  const arr: number[] = [10, 20];
+  const newLen = arr.unshift(3, 5);
+  if (newLen !== 4) return 12;
+  if (arr[0] !== 3 || arr[1] !== 5 || arr[2] !== 10 || arr[3] !== 20) return 13;
+  const reduced = arr.reduce((acc: number, v: number) => acc + v);
+  if (reduced !== 38) return 14;
+  return 42;
+}`;
+  await assertVmAndAotParity(src, 'main', 42);
+});

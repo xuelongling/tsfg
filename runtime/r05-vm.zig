@@ -1231,6 +1231,74 @@ pub const VmInstance = struct {
         };
     }
 
+    /// Re-entrant VM invocation preserving active `depth`, `call_stack`, `fuel`, `fuel_consumed`,
+    /// `phys_ops`, and `limits` when already inside an outer VM frame (`VM -> Native Hot Cell -> VM`).
+    pub fn callFunctionReentrant(
+        self: *VmInstance,
+        function_id: [32]u8,
+        arguments: []const TypedVal,
+        limits: RequestLimits,
+        out_str_utf8: ?*std.ArrayListUnmanaged(u8),
+    ) ExecutionOutcome {
+        if (self.depth == 0) {
+            return self.callFunction(function_id, arguments, limits, out_str_utf8);
+        }
+        const fn_idx = self.mod.findFunctionIndex(function_id) orelse {
+            return .{ .status = .invalid_request, .code = "r05-request-function", .fuel_remaining = self.fuel };
+        };
+        if (arguments.len != self.mod.functions[fn_idx].param_count) {
+            return .{ .status = .invalid_request, .code = "r05-request-arity", .fuel_remaining = self.fuel };
+        }
+        const saved_failed = self.failed;
+        const saved_fail_outcome = self.fail_outcome;
+        const saved_exc_active = self.exc_active;
+        const saved_exc_val = self.exc_val;
+        self.failed = false;
+        self.fail_outcome = .{ .status = .ok };
+        self.exc_active = false;
+        self.exc_val = TypedVal.undef();
+        defer {
+            self.failed = saved_failed;
+            self.fail_outcome = saved_fail_outcome;
+            self.exc_active = saved_exc_active;
+            self.exc_val = saved_exc_val;
+        }
+
+        const t0 = self.rt.trace.beginScope();
+        defer self.rt.trace.endScope(t0, "vm", "vm_call_reentrant", @intCast(fn_idx));
+
+        const rv = self.execFunction(fn_idx, arguments);
+        if (self.failed) return self.fail_outcome;
+        if (self.exc_active) {
+            return .{
+                .status = .managed_exception,
+                .value = self.exc_val,
+                .code = "r01-e-uncaught",
+                .fuel_remaining = self.fuel,
+                .fuel_consumed = self.fuel_consumed,
+                .instructions_executed = self.phys_ops,
+            };
+        }
+        if (rv.tag == .string) {
+            if (out_str_utf8) |dst_buf| {
+                if (getStringObj(rv)) |sobj| {
+                    const utf8 = rt_mod.stringToLossyUtf8Alloc(self.rt.allocator, sobj) catch null;
+                    if (utf8) |u8s| {
+                        defer self.rt.allocator.free(u8s);
+                        dst_buf.appendSlice(self.rt.allocator, u8s) catch {};
+                    }
+                }
+            }
+        }
+        return .{
+            .status = .ok,
+            .value = rv,
+            .fuel_remaining = self.fuel,
+            .fuel_consumed = self.fuel_consumed,
+            .instructions_executed = self.phys_ops,
+        };
+    }
+
     pub fn allocString(self: *VmInstance, units: []const u16) !TypedVal {
         const obj = try self.rt.allocStringU16(units);
         return TypedVal.fromStringObj(obj);
@@ -1700,35 +1768,7 @@ pub const VmInstance = struct {
 
     fn formatValToString(self: *VmInstance, v: TypedVal, span: bc.SourceSpan) TypedVal {
         if (v.tag == .string and v.obj_ptr != null) return v;
-        var buf: [128]u8 = undefined;
-        const text: []const u8 = switch (v.tag) {
-            .@"undefined" => "undefined",
-            .@"null" => "null",
-            .bool => if (v.payload != 0) "true" else "false",
-            .i32 => std.fmt.bufPrint(&buf, "{d}", .{v.asI32()}) catch "0",
-            .u32 => std.fmt.bufPrint(&buf, "{d}", .{v.asU32()}) catch "0",
-            .i64 => std.fmt.bufPrint(&buf, "{d}", .{v.asI64()}) catch "0",
-            .u64 => std.fmt.bufPrint(&buf, "{d}", .{v.payload}) catch "0",
-            .f32, .f64 => blk: {
-                const f = v.asF64();
-                if (std.math.isNan(f)) break :blk "NaN";
-                if (std.math.isPositiveInf(f)) break :blk "Infinity";
-                if (std.math.isNegativeInf(f)) break :blk "-Infinity";
-                if (f == 0.0) break :blk "0";
-                const iv: i64 = @intFromFloat(@trunc(f));
-                if (@abs(f) < 9007199254740992.0 and @as(f64, @floatFromInt(iv)) == f) {
-                    break :blk std.fmt.bufPrint(&buf, "{d}", .{iv}) catch "0";
-                }
-                break :blk std.fmt.bufPrint(&buf, "{d}", .{f}) catch "0";
-            },
-            .closure => "[Function]",
-            .map => "[object Map]",
-            .set => "[object Set]",
-            .array, .span => "[object Array]",
-            .ref => "[object Object]",
-            .string => "",
-        };
-        const obj = self.rt.allocStringUtf8(text) catch {
+        const obj = self.rt.formatValToStringObj(v.toTsfgVal()) catch {
             self.setAbort("r05-execution-abort-oom", span);
             return TypedVal.undef();
         };
@@ -2142,10 +2182,13 @@ pub const VmInstance = struct {
                 },
                 .make_closure => {
                     var env_slot: ?*gc_mod.GcObject = if (ins.a == 0xFFFF) null else regs[ins.a].obj_ptr;
-                    const cl_obj = self.rt.allocClosure(@intCast(ins.imm32), @intFromPtr(active_mod), &env_slot) catch {
+                    const local_fn_idx: u32 = @intCast(ins.imm32);
+                    const cl_obj = self.rt.allocClosure(local_fn_idx, @intFromPtr(active_mod), &env_slot) catch {
                         self.setAbort("r05-execution-abort-oom", span);
                         return TypedVal.undef();
                     };
+                    const live_cl_id: u32 = self.resolveLiveCellId(active_mod, local_fn_idx) orelse local_fn_idx;
+                    cl_obj.scalars[0] = @as(u64, live_cl_id) | 0x80000000;
                     if (ins.a != 0xFFFF and env_slot != null) {
                         regs[ins.a].obj_ptr = env_slot;
                     }
@@ -2316,6 +2359,25 @@ pub const VmInstance = struct {
                     const cl_env_obj: ?*gc_mod.GcObject = if (cl_obj.edges.len > 0) cl_obj.edges[0] else null;
 
                     if (cl_fn_idx >= cl_owner_mod.functions.len) {
+                        if (cl_owner_mod == self.mod) {
+                            if (self.hot_dispatch_hook) |hook| {
+                                const user_args = regs[ins.a + 1 .. ins.a + 1 + ins.b];
+                                const hr = hook.dispatch_fn(hook.ctx, self, cl_fn_idx, cl_env_obj, user_args, false);
+                                if (hr.handled) {
+                                    regs[ins.dst] = self.applyHotDispatchResult(hr, span);
+                                    if (self.failed) return TypedVal.undef();
+                                    if (self.exc_active) {
+                                        if (self.findExceptionHandler(func, pc)) |hpc| {
+                                            pc = hpc;
+                                            continue;
+                                        }
+                                        return TypedVal.undef();
+                                    }
+                                    pc += 1;
+                                    continue;
+                                }
+                            }
+                        }
                         self.setTrap("r01-t-invalid-handle", "r01-closures", span);
                         return TypedVal.undef();
                     }
@@ -2363,10 +2425,10 @@ pub const VmInstance = struct {
                     if (!hook_handled) {
                         rv = if (cl_owner_mod == self.mod)
                             self.execFunction(cl_fn_idx, call_args[0..n])
-                        else if (cl_env_obj != null)
-                            self.execFunctionInModule(cl_owner_mod, cl_fn_idx, call_args[0..n])
                         else if (live_cl_cell) |base_idx| blk: {
-                            if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
+                            if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1 and
+                                self.hot_slots[base_idx].current.patch_mod != cl_owner_mod)
+                            {
                                 break :blk self.execFunction(base_idx, call_args[0..n]);
                             }
                             break :blk self.execFunctionInModule(cl_owner_mod, cl_fn_idx, call_args[0..n]);

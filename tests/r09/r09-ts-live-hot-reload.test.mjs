@@ -1357,3 +1357,211 @@ export function run(x: i32): i32 {
     await svc.stop();
   }
 });
+
+test('R09 Final R1 Regression (Critical-2, Critical-3, High-2): Shared-Host Native Hot-Patch DLL for Non-Exported Helpers, Class Methods/Getters/Setters/Statics, Closures & Live Managed Globals + Re-entrant VM->Native->VM', async () => {
+  const v1 = `
+class Counter {
+  n: i32;
+  constructor(init: i32) { this.n = init; }
+  add(delta: i32): i32 {
+    this.n = this.n + delta;
+    return this.n;
+  }
+  get total(): i32 { return this.n; }
+  set total(v: i32) { this.n = v; }
+  static bonus(x: i32): i32 { return x + 1; }
+}
+
+function bytecodeCallback(v: i32): i32 {
+  return v + 100;
+}
+
+function scaleHelper(c: Counter, arr: i32[], x: i32): i32 {
+  arr.push(x);
+  return bytecodeCallback(c.add(x));
+}
+
+function makeAdder(offset: i32): (x: i32) => i32 {
+  return (x: i32): i32 => x + offset;
+}
+
+let gCounter: Counter = new Counter(10);
+let gArr: i32[] = [1, 2];
+let gClosure: (x: i32) => i32 = makeAdder(7);
+
+export function runAll(x: i32): i32 {
+  const s: i32 = scaleHelper(gCounter, gArr, x);
+  const b: i32 = Counter.bonus(x);
+  const c: i32 = gClosure(x);
+  return s + b + c + gCounter.total + toI32(gArr.length);
+}
+
+export function setTotalExport(v: i32): i32 {
+  gCounter.total = v;
+  return gCounter.total;
+}
+
+export function readArrLast(): i32 {
+  return gArr[gArr.length - 1];
+}
+`;
+
+  // Edit 1 (tier: 'native'): Patch non-exported helper (takes class+array refs & calls bytecodeCallback!),
+  // class method, getter, setter, static method, AND live escaped closure DIRECTLY to shared-host native DLL!
+  const v2AllNative = v1
+    .replace('return bytecodeCallback(c.add(x));', 'return bytecodeCallback(c.add(x * 2));')
+    .replace('this.n = this.n + delta;', 'this.n = this.n + delta + 1;')
+    .replace('get total(): i32 { return this.n; }', 'get total(): i32 { return this.n + 5; }')
+    .replace('set total(v: i32) { this.n = v; }', 'set total(v: i32) { this.n = v * 2; }')
+    .replace('static bonus(x: i32): i32 { return x + 1; }', 'static bonus(x: i32): i32 { return x + 10; }')
+    .replace('return (x: i32): i32 => x + offset;', 'return (x: i32): i32 => x + offset * 3;');
+
+  // Edit 2 (tier: 'three_phase'): Patch ONLY non-exported helper & class method via true 3-phase!
+  const v3ThreePhase = v2AllNative
+    .replace('return bytecodeCallback(c.add(x * 2));', 'return bytecodeCallback(c.add(x * 3));')
+    .replace('this.n = this.n + delta + 1;', 'this.n = this.n + delta + 2;');
+
+  const workDir = path.join(resolveTempDir('r09-r1-shared-host-native'), `run_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    await session.start(v1);
+    // Initial bytecode call:
+    //   gCounter.n = 10 -> c.add(3) => 13; gArr=[1,2,3] (len=3); s = 13 + 100 = 113
+    //   b = 3 + 1 = 4; c = 3 + 7 = 10; total = 13; len = 3 => 113 + 4 + 10 + 13 + 3 = 143
+    assert.equal((await session.call('runAll', ['3'])).i32, 143);
+    assert.equal((await session.call('readArrLast', [])).i32, 3);
+
+    // Patch ALL 6 non-exported units (helper, method, getter, setter, static, closure) directly to patch_native!
+    const pNat = await session.applySourceUpdate(v2AllNative, { tier: 'native' });
+    assert.equal(pNat.status, 'patched', JSON.stringify(pNat));
+    assert.equal(pNat.applied.length, 6, JSON.stringify(pNat.applied));
+    for (const a of pNat.applied) {
+      assert.equal(a.tier, 'patch_native', `expected patch_native for ${a.fn} (${a.kind}), got ${a.tier}`);
+    }
+
+    // Call runAll(4) — `runAll` (bytecode) -> `scaleHelper` (NATIVE, receives live gCounter & gArr!)
+    //   -> `Counter.add` (NATIVE, mutates SAME live gCounter.n: 13 -> 13 + 8 + 1 = 22!)
+    //   -> `bytecodeCallback` (re-entrant BYTECODE! 22 + 100 = 122!)
+    //   gArr is now [1, 2, 3, 4] (len=4) on ONE shared GenGc heap!
+    //   b = Counter.bonus(4) [NATIVE] = 14
+    //   c = gClosure(4) [NATIVE with live GenGc env_obj offset=7!] = 4 + 7*3 = 25
+    //   gCounter.total [NATIVE getter] = 22 + 5 = 27
+    //   Total = 122 + 14 + 25 + 27 + 4 = 192!
+    assert.equal((await session.call('runAll', ['4'])).i32, 192);
+    // Bytecode `readArrLast` MUST see element `4` pushed by native `scaleHelper` into the SAME gArr!
+    assert.equal((await session.call('readArrLast', [])).i32, 4);
+    // Native setter doubles input: setTotalExport(50) -> gCounter.n = 100 -> getter returns 105!
+    assert.equal((await session.call('setTotalExport', ['50'])).i32, 105);
+
+    // True 3-phase hot reload on non-exported helper + class method (no exported functions changed!)
+    const p3p = await session.applySourceUpdate(v3ThreePhase, { tier: 'three_phase', waitForNative: true });
+    assert.equal(p3p.status, 'patched', JSON.stringify(p3p));
+    assert.equal(p3p.phase1Bytecode.length, 2, JSON.stringify(p3p.phase1Bytecode));
+    assert.equal(p3p.phase2Native.length, 2, JSON.stringify(p3p.phase2Native));
+    assert.ok(p3p.phase2Native.every((a) => a.tier === 'patch_native'), JSON.stringify(p3p.phase2Native));
+
+    // gCounter.n = 100 -> add(2*3) = 100 + 6 + 2 = 108; s = 208; gArr len = 5;
+    // b = 2 + 10 = 12; c = 2 + 21 = 23; total = 108 + 5 = 113 => 208 + 12 + 23 + 113 + 5 = 361!
+    assert.equal((await session.call('runAll', ['2'])).i32, 361);
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R09 Final R1 Regression (Critical-4): ModuleReloadTx roots preserved Array, string, Map & closure globals across heavy $moduleInit minor GC', async () => {
+  const v1 = `
+function makeTagFn(base: i32): (x: i32) => i32 {
+  return (x: i32): i32 => x + base;
+}
+let gArr: number[] = [10, 20];
+let gStr: string = "hello";
+let gMap: Map<string, number> = new Map<string, number>();
+let gFn: (x: i32) => i32 = makeTagFn(50);
+
+export function seed(): i32 {
+  gArr.push(30);
+  gStr = gStr + "_live";
+  gMap.set("k", 777);
+  return toI32(gArr.length);
+}
+
+export function verify(): i32 {
+  const arrOk = gArr.length === 3 && gArr[0] === 10 && gArr[2] === 30;
+  const strOk = gStr === "hello_live";
+  const mapOk = gMap.get("k") === 777;
+  const fnOk = gFn(5) === 55;
+  if (!arrOk) return 1;
+  if (!strOk) return 2;
+  if (!mapOk) return 3;
+  if (!fnOk) return 4;
+  return 42;
+}
+`;
+
+  // V2 adds a new global whose initializer allocates 6000 young objects/strings to force multiple minor GCs during $moduleInit!
+  const v2SchemaAddWithGcStorm = `
+function makeTagFn(base: i32): (x: i32) => i32 {
+  return (x: i32): i32 => x + base;
+}
+function triggerMinorGcStorm(): i32 {
+  let chunk: string = "abcdefgh";
+  for (let k: i32 = 0; k < 13; k = k + 1) {
+    chunk = chunk + chunk;
+  }
+  let acc: i32 = 0;
+  for (let i: i32 = 0; i < 320; i = i + 1) {
+    const tmp: string = chunk + "!";
+    acc = acc + toI32(tmp.length);
+  }
+  return acc;
+}
+let gArr: number[] = [10, 20];
+let gStr: string = "hello";
+let gMap: Map<string, number> = new Map<string, number>();
+let gFn: (x: i32) => i32 = makeTagFn(50);
+let gStormResult: i32 = triggerMinorGcStorm();
+
+export function seed(): i32 {
+  gArr.push(30);
+  gStr = gStr + "_live";
+  gMap.set("k", 777);
+  return toI32(gArr.length);
+}
+
+export function verify(): i32 {
+  const arrOk = gArr.length === 3 && gArr[0] === 10 && gArr[2] === 30;
+  const strOk = gStr === "hello_live";
+  const mapOk = gMap.get("k") === 777;
+  const fnOk = gFn(5) === 55;
+  const stormOk = gStormResult === 320 * 65537;
+  if (!arrOk) return 1;
+  if (!strOk) return 2;
+  if (!mapOk) return 3;
+  if (!fnOk) return 4;
+  if (!stormOk) return 5;
+  return 42;
+}
+`;
+
+  const workDir = path.join(resolveTempDir('r09-r1-tx-gc-root'), `run_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    await session.start(v1);
+    assert.equal((await session.call('seed', [])).i32, 3);
+    assert.equal((await session.call('verify', [])).i32, 42);
+
+    const tx = await session.applyModuleReloadTx(v2SchemaAddWithGcStorm);
+    assert.equal(tx.status, 'committed', JSON.stringify(tx));
+    assert.equal(tx.staticEpoch, 2);
+
+    // Every preserved managed global (Array, string, Map, closure) MUST survive $moduleInit minor GCs intact!
+    const res = await session.call('verify', []);
+    assert.equal(res.ok, true, JSON.stringify(res));
+    assert.equal(res.i32, 42, `expected 42, got ${JSON.stringify(res)}`);
+    assert.ok(res.gcMinor >= 1, `expected minor GCs during $moduleInit storm, got gcMinor=${res.gcMinor}`);
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

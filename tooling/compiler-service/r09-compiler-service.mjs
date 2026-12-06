@@ -199,12 +199,12 @@ const commonOpts = {
   staticSchemaHash: cfg.staticSchemaHash,
 };
 const art = isLinux
-  ? await compileTsToLinuxAot(cfg.sourceText, { ...commonOpts, mode: 'so' })
-  : await compileTsToWindowsAot(cfg.sourceText, { ...commonOpts, mode: 'dll', emitPdb: false });
+  ? await compileTsToLinuxAot(cfg.sourceText, { ...commonOpts, mode: 'hot-so' })
+  : await compileTsToWindowsAot(cfg.sourceText, { ...commonOpts, mode: 'hot-dll', emitPdb: false });
 const libPath = art.outPath ?? art.dllPath;
 const libBytes = await readFile(libPath);
 const libSha = 'sha256:' + createHash('sha256').update(libBytes).digest('hex');
-process.stdout.write(JSON.stringify({ ok: true, libPath, libSha }) + '\\n');
+process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode }) + '\\n');
 `;
 
     return new Promise((resolve, reject) => {

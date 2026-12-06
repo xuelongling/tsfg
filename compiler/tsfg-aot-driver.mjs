@@ -499,6 +499,270 @@ ${cases.join(' else ')}
 `;
 }
 
+/**
+ * Generate a lightweight shared-host C shim for `mode: 'hot-dll'` / `'hot-so'`.
+ * Links ONLY `module.obj` + `shim.obj` (ZERO `tsfg_runtime.lib` duplication!) and
+ * forwards every `tsfg_rt_*` call directly through the host's live `TsfgHostApi`
+ * table on ONE shared `GenGc` heap, remapping module-local function indices via
+ * `g_cell_map` while passing closure-sourced host cell IDs (bit 31 set) straight through.
+ */
+function generateHotHostShimC(aotMeta, exportAttr, meta = {}) {
+  const abiHashStr = typeof meta.abiHash === 'string' ? meta.abiHash : '';
+  const staticSchemaHashStr = typeof meta.staticSchemaHash === 'string' ? meta.staticSchemaHash : '';
+  const moduleGlobalCount = Number.isInteger(meta.globalCount) ? meta.globalCount : 0;
+
+  const exportDecls = [];
+  const exportWrappers = [];
+  for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
+    const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
+    exportDecls.push(`extern int32_t ${info.hotSym}(void *eng, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);`);
+    exportWrappers.push(`${exportAttr} int32_t tsfg_hot_export_${safeSym}(void *eng, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) {
+  return ${info.hotSym}(eng, env, args, argc, out_val);
+}`);
+  }
+
+  return `#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct TsfgVal {
+  uint16_t tag;
+  uint16_t flags;
+  uint32_t aux;
+  uint64_t payload;
+} TsfgVal;
+
+typedef struct TsfgStringView {
+  const uint8_t *ptr;
+  size_t len;
+} TsfgStringView;
+
+typedef struct TsfgAotShadowFrame {
+  uint64_t code_id;
+  uint32_t pc_offset;
+  uint32_t reserved;
+  uint8_t *frame_mem;
+  size_t   frame_len;
+  struct TsfgAotShadowFrame *prev;
+} TsfgAotShadowFrame;
+
+typedef int32_t (*TsfgHotNativeFn)(
+  void *eng,
+  void *env_obj,
+  const TsfgVal *args,
+  uint32_t argc,
+  TsfgVal *out_val
+);
+
+typedef struct TsfgHostApi {
+  uint32_t abi_version;
+  uint32_t struct_size;
+  void     (*reset_call)(void *eng, uint64_t fuel, uint32_t max_depth);
+  uint64_t (*get_fuel)(void *eng);
+  int32_t  (*fuel_step)(void *eng, uint32_t cost);
+  void     (*set_trap)(void *eng, int32_t trap_code);
+  int32_t  (*get_trap)(void *eng);
+  void     (*throw_val)(void *eng, TsfgVal payload);
+  int32_t  (*has_exc)(void *eng);
+  TsfgVal  (*take_exc)(void *eng);
+  void     (*push_shadow_frame)(void *eng, TsfgAotShadowFrame *frame);
+  void     (*pop_shadow_frame)(void *eng, TsfgAotShadowFrame *frame);
+  void     (*gc_safepoint)(void *eng);
+  void*    (*alloc_obj)(void *eng, uint64_t type_id, uint32_t scalar_fields, uint32_t ref_fields);
+  uint64_t (*obj_get_scalar)(void *obj, uint32_t idx);
+  void     (*obj_set_scalar)(void *obj, uint32_t idx, uint64_t val);
+  void*    (*obj_get_ref)(void *obj, uint32_t idx);
+  void     (*obj_set_ref)(void *eng, void *obj, uint32_t idx, void *child);
+  void*    (*alloc_array)(void *eng, uint32_t initial_len);
+  uint32_t (*array_len)(void *arr);
+  TsfgVal  (*array_get)(void *eng, void *arr, uint32_t idx);
+  void     (*array_set)(void *eng, void *arr, uint32_t idx, TsfgVal val);
+  uint32_t (*array_push)(void *eng, void *arr, TsfgVal val);
+  TsfgVal  (*array_pop)(void *eng, void *arr);
+  void     (*array_resize)(void *eng, void *arr, uint32_t new_len);
+  void*    (*alloc_span)(void *eng, void *arr, uint32_t start, uint32_t len, uint32_t is_mut);
+  void     (*span_release)(void *eng, void *span_obj);
+  uint32_t (*span_len)(void *eng, void *span_obj);
+  TsfgVal  (*span_get)(void *eng, void *span_obj, uint32_t idx);
+  void     (*span_set)(void *eng, void *span_obj, uint32_t idx, TsfgVal val);
+  void*    (*alloc_string_u16)(void *eng, const uint16_t *units, uint32_t len);
+  uint32_t (*string_len)(void *str);
+  uint32_t (*string_char_code_at)(void *eng, void *str, uint32_t idx);
+  void*    (*string_concat)(void *eng, void *a, void *b);
+  void*    (*string_slice)(void *eng, void *s, int32_t start, int32_t end);
+  int32_t  (*string_to_strict_view)(void *eng, void *str, TsfgStringView *out_view);
+  void*    (*val_to_string_parts)(void *eng, uint16_t tag, uint64_t payload);
+  void*    (*alloc_closure)(void *eng, uint32_t fn_id, void *env_obj);
+  void*    (*alloc_map)(void *eng);
+  TsfgVal  (*map_get)(void *eng, void *map_obj, TsfgVal key);
+  void     (*map_set)(void *eng, void *map_obj, TsfgVal key, TsfgVal val);
+  int32_t  (*map_has)(void *eng, void *map_obj, TsfgVal key);
+  int32_t  (*map_delete)(void *eng, void *map_obj, TsfgVal key);
+  uint32_t (*map_size)(void *map_obj);
+  void*    (*alloc_set)(void *eng);
+  void     (*set_add)(void *eng, void *set_obj, TsfgVal val);
+  int32_t  (*set_has)(void *eng, void *set_obj, TsfgVal val);
+  int32_t  (*set_delete)(void *eng, void *set_obj, TsfgVal val);
+  uint32_t (*set_size)(void *set_obj);
+  TsfgVal  (*global_get)(void *eng, uint32_t slot);
+  void     (*global_set)(void *eng, uint32_t slot, TsfgVal val);
+  int32_t  (*div_i32)(void *eng, int32_t a, int32_t b);
+  int32_t  (*rem_i32)(void *eng, int32_t a, int32_t b);
+  int64_t  (*div_i64)(void *eng, int64_t a, int64_t b);
+  int64_t  (*rem_i64)(void *eng, int64_t a, int64_t b);
+  int32_t  (*shift_check)(void *eng, int64_t count, uint32_t bit_width);
+  int32_t  (*register_hot_native)(void *eng, uint32_t fn_id, TsfgHotNativeFn fn_ptr);
+  uint32_t (*register_dynamic_hot_fn)(void *eng, TsfgHotNativeFn fn_ptr);
+  int32_t  (*call_hot)(void *eng, uint32_t fn_id, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
+} TsfgHostApi;
+
+extern uint32_t tsfg_hot_module_fn_count(void);
+extern void *tsfg_hot_module_get_fn(uint32_t local_idx);
+${exportDecls.join('\n')}
+
+static const TsfgHostApi *g_host_api = NULL;
+static uint32_t g_cell_map_static[8192];
+static uint32_t *g_cell_map_ptr = g_cell_map_static;
+static uint32_t g_cell_map_len = 0u;
+
+${exportAttr} const char *tsfg_aot_abi_hash(void) { return "${abiHashStr}"; }
+${exportAttr} const char *tsfg_aot_static_schema_hash(void) { return "${staticSchemaHashStr}"; }
+${exportAttr} uint32_t tsfg_aot_module_global_count(void) { return ${moduleGlobalCount}u; }
+
+${exportAttr} int32_t tsfg_hot_bind_host_api(const TsfgHostApi *api) {
+  if (!api || api->abi_version != 1u || api->struct_size != (uint32_t)sizeof(TsfgHostApi)) {
+    return -1;
+  }
+  g_host_api = api;
+  return 0;
+}
+
+${exportAttr} void tsfg_hot_bind_cell_map(const uint32_t *map, uint32_t count) {
+  if (!map || count == 0u) {
+    g_cell_map_len = 0u;
+    return;
+  }
+  if (count <= 8192u) {
+    memcpy(g_cell_map_static, map, (size_t)count * sizeof(uint32_t));
+    g_cell_map_ptr = g_cell_map_static;
+    g_cell_map_len = count;
+  } else {
+    uint32_t *buf = (uint32_t *)malloc((size_t)count * sizeof(uint32_t));
+    if (!buf) {
+      g_cell_map_len = 0u;
+      return;
+    }
+    memcpy(buf, map, (size_t)count * sizeof(uint32_t));
+    if (g_cell_map_ptr != g_cell_map_static) free(g_cell_map_ptr);
+    g_cell_map_ptr = buf;
+    g_cell_map_len = count;
+  }
+}
+
+/* Forward every tsfg_rt_* symbol invoked by module.obj straight to the host's TsfgHostApi! */
+void tsfg_rt_reset_call(void *eng, uint64_t fuel, uint32_t max_depth) { if (g_host_api) g_host_api->reset_call(eng, fuel, max_depth); }
+int32_t tsfg_rt_fuel_step(void *eng, uint32_t cost) { return g_host_api ? g_host_api->fuel_step(eng, cost) : 13; }
+void tsfg_rt_set_trap(void *eng, int32_t trap_code) { if (g_host_api) g_host_api->set_trap(eng, trap_code); }
+int32_t tsfg_rt_get_trap(void *eng) { return g_host_api ? g_host_api->get_trap(eng) : 13; }
+void tsfg_rt_throw(void *eng, TsfgVal payload) { if (g_host_api) g_host_api->throw_val(eng, payload); }
+int32_t tsfg_rt_has_exc(void *eng) { return g_host_api ? g_host_api->has_exc(eng) : 0; }
+TsfgVal tsfg_rt_take_exc(void *eng) { TsfgVal u = {0,0,0,0}; return g_host_api ? g_host_api->take_exc(eng) : u; }
+void tsfg_rt_push_shadow_frame(void *eng, TsfgAotShadowFrame *frame) { if (g_host_api) g_host_api->push_shadow_frame(eng, frame); }
+void tsfg_rt_pop_shadow_frame(void *eng, TsfgAotShadowFrame *frame) { if (g_host_api) g_host_api->pop_shadow_frame(eng, frame); }
+void tsfg_rt_gc_safepoint(void *eng) { if (g_host_api) g_host_api->gc_safepoint(eng); }
+
+void *tsfg_rt_alloc_obj(void *eng, uint64_t type_id, uint32_t scalar_fields, uint32_t ref_fields) {
+  return g_host_api ? g_host_api->alloc_obj(eng, type_id, scalar_fields, ref_fields) : NULL;
+}
+uint64_t tsfg_rt_obj_get_scalar(void *obj, uint32_t idx) { return g_host_api ? g_host_api->obj_get_scalar(obj, idx) : 0; }
+void tsfg_rt_obj_set_scalar(void *obj, uint32_t idx, uint64_t val) { if (g_host_api) g_host_api->obj_set_scalar(obj, idx, val); }
+void *tsfg_rt_obj_get_ref(void *obj, uint32_t idx) { return g_host_api ? g_host_api->obj_get_ref(obj, idx) : NULL; }
+void tsfg_rt_obj_set_ref(void *eng, void *obj, uint32_t idx, void *child) { if (g_host_api) g_host_api->obj_set_ref(eng, obj, idx, child); }
+
+void *tsfg_rt_alloc_array(void *eng, uint32_t initial_len) { return g_host_api ? g_host_api->alloc_array(eng, initial_len) : NULL; }
+uint32_t tsfg_rt_array_len(void *arr) { return g_host_api ? g_host_api->array_len(arr) : 0u; }
+TsfgVal tsfg_rt_array_get(void *eng, void *arr, uint32_t idx) { TsfgVal u = {0,0,0,0}; return g_host_api ? g_host_api->array_get(eng, arr, idx) : u; }
+void tsfg_rt_array_set(void *eng, void *arr, uint32_t idx, TsfgVal val) { if (g_host_api) g_host_api->array_set(eng, arr, idx, val); }
+uint32_t tsfg_rt_array_push(void *eng, void *arr, TsfgVal val) { return g_host_api ? g_host_api->array_push(eng, arr, val) : 0u; }
+TsfgVal tsfg_rt_array_pop(void *eng, void *arr) { TsfgVal u = {0,0,0,0}; return g_host_api ? g_host_api->array_pop(eng, arr) : u; }
+void tsfg_rt_array_resize(void *eng, void *arr, uint32_t new_len) { if (g_host_api) g_host_api->array_resize(eng, arr, new_len); }
+
+void *tsfg_rt_alloc_span(void *eng, void *arr, uint32_t start, uint32_t len, uint32_t is_mut) {
+  return g_host_api ? g_host_api->alloc_span(eng, arr, start, len, is_mut) : NULL;
+}
+void tsfg_rt_span_release(void *eng, void *span_obj) { if (g_host_api) g_host_api->span_release(eng, span_obj); }
+uint32_t tsfg_rt_span_len(void *eng, void *span_obj) { return g_host_api ? g_host_api->span_len(eng, span_obj) : 0u; }
+TsfgVal tsfg_rt_span_get(void *eng, void *span_obj, uint32_t idx) { TsfgVal u = {0,0,0,0}; return g_host_api ? g_host_api->span_get(eng, span_obj, idx) : u; }
+void tsfg_rt_span_set(void *eng, void *span_obj, uint32_t idx, TsfgVal val) { if (g_host_api) g_host_api->span_set(eng, span_obj, idx, val); }
+
+void *tsfg_rt_alloc_string_u16(void *eng, const uint16_t *units, uint32_t len) { return g_host_api ? g_host_api->alloc_string_u16(eng, units, len) : NULL; }
+uint32_t tsfg_rt_string_len(void *str) { return g_host_api ? g_host_api->string_len(str) : 0u; }
+uint32_t tsfg_rt_string_char_code_at(void *eng, void *str, uint32_t idx) { return g_host_api ? g_host_api->string_char_code_at(eng, str, idx) : 0u; }
+void *tsfg_rt_string_concat(void *eng, void *a, void *b) { return g_host_api ? g_host_api->string_concat(eng, a, b) : NULL; }
+void *tsfg_rt_string_slice(void *eng, void *s, int32_t start, int32_t end) { return g_host_api ? g_host_api->string_slice(eng, s, start, end) : NULL; }
+int32_t tsfg_rt_string_to_strict_view(void *eng, void *str, TsfgStringView *out_view) { return g_host_api ? g_host_api->string_to_strict_view(eng, str, out_view) : 13; }
+void *tsfg_rt_val_to_string_parts(void *eng, uint16_t tag, uint64_t payload) { return g_host_api ? g_host_api->val_to_string_parts(eng, tag, payload) : NULL; }
+
+void *tsfg_rt_alloc_closure(void *eng, uint32_t fn_id, void *env_obj) {
+  if (!g_host_api) return NULL;
+  uint32_t mapped = (fn_id < g_cell_map_len) ? g_cell_map_ptr[fn_id] : 0xFFFFFFFFu;
+  if (mapped != 0xFFFFFFFFu) {
+    return g_host_api->alloc_closure(eng, mapped, env_obj);
+  }
+  TsfgHotNativeFn local_fn = (TsfgHotNativeFn)tsfg_hot_module_get_fn(fn_id);
+  if (!local_fn) return NULL;
+  uint32_t dyn_id = g_host_api->register_dynamic_hot_fn(eng, local_fn);
+  if (dyn_id == 0xFFFFFFFFu) return NULL;
+  return g_host_api->alloc_closure(eng, dyn_id, env_obj);
+}
+
+void *tsfg_rt_alloc_map(void *eng) { return g_host_api ? g_host_api->alloc_map(eng) : NULL; }
+TsfgVal tsfg_rt_map_get(void *eng, void *map_obj, TsfgVal key) { TsfgVal u = {0,0,0,0}; return g_host_api ? g_host_api->map_get(eng, map_obj, key) : u; }
+void tsfg_rt_map_set(void *eng, void *map_obj, TsfgVal key, TsfgVal val) { if (g_host_api) g_host_api->map_set(eng, map_obj, key, val); }
+int32_t tsfg_rt_map_has(void *eng, void *map_obj, TsfgVal key) { return g_host_api ? g_host_api->map_has(eng, map_obj, key) : 0; }
+int32_t tsfg_rt_map_delete(void *eng, void *map_obj, TsfgVal key) { return g_host_api ? g_host_api->map_delete(eng, map_obj, key) : 0; }
+uint32_t tsfg_rt_map_size(void *map_obj) { return g_host_api ? g_host_api->map_size(map_obj) : 0u; }
+
+void *tsfg_rt_alloc_set(void *eng) { return g_host_api ? g_host_api->alloc_set(eng) : NULL; }
+void tsfg_rt_set_add(void *eng, void *set_obj, TsfgVal val) { if (g_host_api) g_host_api->set_add(eng, set_obj, val); }
+int32_t tsfg_rt_set_has(void *eng, void *set_obj, TsfgVal val) { return g_host_api ? g_host_api->set_has(eng, set_obj, val) : 0; }
+int32_t tsfg_rt_set_delete(void *eng, void *set_obj, TsfgVal val) { return g_host_api ? g_host_api->set_delete(eng, set_obj, val) : 0; }
+uint32_t tsfg_rt_set_size(void *set_obj) { return g_host_api ? g_host_api->set_size(set_obj) : 0u; }
+
+TsfgVal tsfg_rt_global_get(void *eng, uint32_t slot) { TsfgVal u = {0,0,0,0}; return g_host_api ? g_host_api->global_get(eng, slot) : u; }
+void tsfg_rt_global_set(void *eng, uint32_t slot, TsfgVal val) { if (g_host_api) g_host_api->global_set(eng, slot, val); }
+
+int32_t tsfg_rt_div_i32(void *eng, int32_t a, int32_t b) { return g_host_api ? g_host_api->div_i32(eng, a, b) : 0; }
+int32_t tsfg_rt_rem_i32(void *eng, int32_t a, int32_t b) { return g_host_api ? g_host_api->rem_i32(eng, a, b) : 0; }
+int64_t tsfg_rt_div_i64(void *eng, int64_t a, int64_t b) { return g_host_api ? g_host_api->div_i64(eng, a, b) : 0; }
+int64_t tsfg_rt_rem_i64(void *eng, int64_t a, int64_t b) { return g_host_api ? g_host_api->rem_i64(eng, a, b) : 0; }
+int32_t tsfg_rt_shift_check(void *eng, int64_t count, uint32_t bit_width) { return g_host_api ? g_host_api->shift_check(eng, count, bit_width) : 0; }
+
+int32_t tsfg_rt_register_hot_native(void *eng, uint32_t fn_id, TsfgHotNativeFn fn_ptr) {
+  return g_host_api ? g_host_api->register_hot_native(eng, fn_id, fn_ptr) : -1;
+}
+
+int32_t tsfg_rt_call_hot(void *eng, uint32_t fn_id, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) {
+  if (!g_host_api) return 13;
+  if ((fn_id & 0x80000000u) != 0u) {
+    return g_host_api->call_hot(eng, fn_id & 0x7FFFFFFFu, env_obj, args, argc, out_val);
+  }
+  uint32_t mapped = (fn_id < g_cell_map_len) ? g_cell_map_ptr[fn_id] : 0xFFFFFFFFu;
+  if (mapped != 0xFFFFFFFFu) {
+    return g_host_api->call_hot(eng, mapped, env_obj, args, argc, out_val);
+  }
+  TsfgHotNativeFn local_fn = (TsfgHotNativeFn)tsfg_hot_module_get_fn(fn_id);
+  if (local_fn) {
+    return local_fn(eng, env_obj, args, argc, out_val);
+  }
+  g_host_api->set_trap(eng, 13);
+  return 13;
+}
+${exportWrappers.join('\n')}
+`;
+}
+
 function generateSharedLibHarnessC(aotMeta, exportAttr, callPrefix, runtimeAbi, meta = {}) {
   const decls = [];
   const wrappers = [];
@@ -978,9 +1242,12 @@ export async function compileTsToWindowsAot(input, opts = {}) {
     bytecodeVersion: opts.bytecodeVersion ?? 3,
   });
 
-  const libPath = runtimeAbi === 'tsfg_rt'
-    ? await ensureTsfgRuntimeLib(opts.runtimeLib, opts)
-    : await ensureCommonEngineLib(opts.engineLib, opts);
+  const isHotDll = mode === 'hot-dll';
+  const libPath = isHotDll
+    ? null
+    : (runtimeAbi === 'tsfg_rt'
+        ? await ensureTsfgRuntimeLib(opts.runtimeLib, opts)
+        : await ensureCommonEngineLib(opts.engineLib, opts));
 
   const winSdk = resolveWindowsSdkPaths();
   if (!winSdk) {
@@ -988,8 +1255,9 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   }
 
   const optArg = profile === 'debug' ? '--opt=O0' : '--opt=O2';
+  const effectiveAbi = isHotDll ? 'tsfg_rt' : runtimeAbi;
   const hashTag = createHash('sha256')
-    .update(`${mode}:${profile}:${runtimeAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
+    .update(`${mode}:${profile}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
     .slice(0, 12);
   const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot'), `${opts.tag ?? 'app'}_${hashTag}`);
@@ -1000,7 +1268,8 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   const aotMetaPath = path.join(workDir, `${baseName}_aot_meta.json`);
   const drvCPath = path.join(workDir, `${baseName}_entry.c`);
   const drvObjPath = path.join(workDir, `${baseName}_entry.obj`);
-  const outPath = opts.outPath ?? path.join(workDir, `${baseName}.${mode}`);
+  const fileExt = isHotDll ? 'dll' : mode;
+  const outPath = opts.outPath ?? path.join(workDir, `${baseName}.${fileExt}`);
   const pdbPath = opts.pdbPath ?? outPath.replace(/\.(exe|dll)$/i, '.pdb');
   await mkdir(path.dirname(outPath), { recursive: true });
 
@@ -1011,7 +1280,7 @@ export async function compileTsToWindowsAot(input, opts = {}) {
       '--emit=obj',
       '--target=x86_64-pc-windows-msvc',
       optArg,
-      `--runtime-abi=${runtimeAbi}`,
+      `--runtime-abi=${effectiveAbi}`,
       `--out=${irObjPath}`,
       `--out-meta=${aotMetaPath}`,
     ],
@@ -1019,17 +1288,19 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   );
   const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
 
-  // 2. Compile thin C entry/DLL export harness
+  // 2. Compile thin C entry/DLL/shared-host shim harness
   const dllMeta = {
     abiHash: compiled.abiHashHex || (compiled.abiHash ? `sha256:${Buffer.from(compiled.abiHash).toString('hex')}` : ''),
     staticSchemaHash: compiled.staticSchemaHashHex || (compiled.staticSchemaHash ? `sha256:${Buffer.from(compiled.staticSchemaHash).toString('hex')}` : ''),
     globalCount: aotMeta.globalCount ?? compiled.globalCount ?? 0,
   };
-  const harnessC = mode === 'dll'
-    ? generateSharedLibHarnessC(aotMeta, '__declspec(dllexport)', 'tsfg_aot_call_', runtimeAbi, dllMeta)
-    : (runtimeAbi === 'tsfg_rt'
-        ? generateTsfgRtExeHarnessC(aotMeta, entry)
-        : generateCommonExeHarnessC(aotMeta, entry));
+  const harnessC = isHotDll
+    ? generateHotHostShimC(aotMeta, '__declspec(dllexport)', dllMeta)
+    : (mode === 'dll'
+        ? generateSharedLibHarnessC(aotMeta, '__declspec(dllexport)', 'tsfg_aot_call_', effectiveAbi, dllMeta)
+        : (effectiveAbi === 'tsfg_rt'
+            ? generateTsfgRtExeHarnessC(aotMeta, entry)
+            : generateCommonExeHarnessC(aotMeta, entry)));
   await writeFile(drvCPath, harnessC, 'utf8');
 
   const clangCl = resolveClangClExe(opts.clangCl);
@@ -1058,11 +1329,22 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   }
 
   // 3. Link native Windows x64 `.exe` + `.pdb` or `.dll` + `.pdb` via `lld-link`!
-  const hotExportFlags = (mode === 'dll' && runtimeAbi === 'tsfg_rt')
-    ? Object.values(aotMeta.exports ?? {}).map((info) => `/EXPORT:${info.hotSym}`)
-    : [];
+  let hotExportFlags = [];
+  if (isHotDll) {
+    const cpuFnIndices = (compiled.tmeta?.functions ?? [])
+      .map((f, idx) => ({ idx: Number.isInteger(f.index) ? f.index : idx, kind: f.kind }))
+      .filter((f) => f.kind !== 'gpu_kernel')
+      .map((f) => f.idx);
+    hotExportFlags = [
+      ...cpuFnIndices.map((idx) => `/EXPORT:tsfg_hot_fn_${idx}`),
+      '/EXPORT:tsfg_hot_module_fn_count',
+      '/EXPORT:tsfg_hot_module_get_fn',
+    ];
+  } else if (mode === 'dll' && effectiveAbi === 'tsfg_rt') {
+    hotExportFlags = Object.values(aotMeta.exports ?? {}).map((info) => `/EXPORT:${info.hotSym}`);
+  }
   const linkArgs = [
-    ...(mode === 'dll' ? ['/DLL'] : []),
+    ...((mode === 'dll' || isHotDll) ? ['/DLL'] : []),
     ...hotExportFlags,
     '/MACHINE:X64',
     '/NODEFAULTLIB',
@@ -1073,7 +1355,7 @@ export async function compileTsToWindowsAot(input, opts = {}) {
     `/LIBPATH:${winSdk.umLib}`,
     drvObjPath,
     irObjPath,
-    libPath,
+    ...(libPath ? [libPath] : []),
     ...(winSdk.builtinsLib ? [winSdk.builtinsLib] : []),
     'libcmt.lib',
     'libvcruntime.lib',
@@ -1089,10 +1371,10 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   return {
     mode,
     profile,
-    runtimeAbi,
+    runtimeAbi: effectiveAbi,
     outPath,
     exePath: mode === 'exe' ? outPath : null,
-    dllPath: mode === 'dll' ? outPath : null,
+    dllPath: (mode === 'dll' || isHotDll) ? outPath : null,
     pdbPath: emitPdb && existsSync(pdbPath) ? pdbPath : null,
     objPath: irObjPath,
     aotMeta,
@@ -1305,12 +1587,16 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     bytecodeVersion: opts.bytecodeVersion ?? 3,
   });
 
-  const libPath = runtimeAbi === 'tsfg_rt'
-    ? await ensureLinuxTsfgRuntimeLib(opts.runtimeLib, opts)
-    : await ensureLinuxCommonEngineLib(opts.engineLib, opts);
+  const isHotSo = mode === 'hot-so';
+  const effectiveAbi = isHotSo ? 'tsfg_rt' : runtimeAbi;
+  const libPath = isHotSo
+    ? null
+    : (effectiveAbi === 'tsfg_rt'
+        ? await ensureLinuxTsfgRuntimeLib(opts.runtimeLib, opts)
+        : await ensureLinuxCommonEngineLib(opts.engineLib, opts));
 
   const hashTag = createHash('sha256')
-    .update(`linux:${mode}:${profile}:${runtimeAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
+    .update(`linux:${mode}:${profile}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
     .slice(0, 12);
   const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot-linux'), `${opts.tag ?? 'app'}_${hashTag}`);
@@ -1320,7 +1606,7 @@ export async function compileTsToLinuxAot(input, opts = {}) {
   const irObjPath = path.join(workDir, `${baseName}_ir.o`);
   const aotMetaPath = path.join(workDir, `${baseName}_aot_meta.json`);
   const drvCPath = path.join(workDir, `${baseName}_entry.c`);
-  const outPath = opts.outPath ?? path.join(workDir, mode === 'so' ? `lib${baseName}.so` : baseName);
+  const outPath = opts.outPath ?? path.join(workDir, (mode === 'so' || isHotSo) ? `lib${baseName}.so` : baseName);
   await mkdir(path.dirname(outPath), { recursive: true });
 
   const optArg = profile === 'debug' ? '--opt=O0' : '--opt=O2';
@@ -1330,7 +1616,7 @@ export async function compileTsToLinuxAot(input, opts = {}) {
       '--emit=obj',
       '--target=x86_64-unknown-linux-gnu',
       optArg,
-      `--runtime-abi=${runtimeAbi}`,
+      `--runtime-abi=${effectiveAbi}`,
       `--out=${irObjPath}`,
       `--out-meta=${aotMetaPath}`,
     ],
@@ -1343,11 +1629,13 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     staticSchemaHash: compiled.staticSchemaHashHex || (compiled.staticSchemaHash ? `sha256:${Buffer.from(compiled.staticSchemaHash).toString('hex')}` : ''),
     globalCount: aotMeta.globalCount ?? compiled.globalCount ?? 0,
   };
-  const harnessC = mode === 'so'
-    ? generateSharedLibHarnessC(aotMeta, '__attribute__((visibility("default")))', 'tsfg_aot_call_', runtimeAbi, soMeta)
-    : (runtimeAbi === 'tsfg_rt'
-        ? generateTsfgRtExeHarnessC(aotMeta, entry)
-        : generateCommonExeHarnessC(aotMeta, entry));
+  const harnessC = isHotSo
+    ? generateHotHostShimC(aotMeta, '__attribute__((visibility("default")))', soMeta)
+    : (mode === 'so'
+        ? generateSharedLibHarnessC(aotMeta, '__attribute__((visibility("default")))', 'tsfg_aot_call_', effectiveAbi, soMeta)
+        : (effectiveAbi === 'tsfg_rt'
+            ? generateTsfgRtExeHarnessC(aotMeta, entry)
+            : generateCommonExeHarnessC(aotMeta, entry)));
   await writeFile(drvCPath, harnessC, 'utf8');
 
   const zigExe = resolveZigExe(opts.zig);
@@ -1360,10 +1648,10 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     '-fno-lto',
     '-fno-fast-math',
     optFlag,
-    ...(mode === 'so' ? ['-shared', '-fPIC'] : []),
+    ...((mode === 'so' || isHotSo) ? ['-shared', '-fPIC'] : []),
     drvCPath,
     irObjPath,
-    libPath,
+    ...(libPath ? [libPath] : []),
     '-lm',
     '-lpthread',
     '-ldl',
@@ -1385,8 +1673,9 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     profile,
     outPath,
     exePath: mode === 'exe' ? outPath : null,
-    soPath: mode === 'so' ? outPath : null,
+    soPath: (mode === 'so' || isHotSo) ? outPath : null,
     objPath: irObjPath,
+    aotMeta,
     exports: aotMeta.exports,
     compiled,
   };
