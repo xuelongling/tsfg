@@ -761,7 +761,11 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
             };
             defer allocator.free(p_bytes);
             const p_idx = req.patchFnIdx orelse 0;
-            const cell_before = eng.hot.cells.get(target_idx).?;
+            const cell_before = eng.hot.cells.get(target_idx) orelse {
+                try out.appendSlice(allocator, "{\"ok\":false,\"error\":\"unknown-function\"}\n");
+                try writeStdout(io, out.items);
+                continue;
+            };
             const cur_ver = cell_before.current.load(.acquire).code_version;
             const ver = req.codeVersion orelse (cur_ver + 1);
             const contract = hr.FunctionContract{
@@ -787,7 +791,12 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                 try writeStdout(io, out.items);
                 continue;
             };
-            const desc_after = eng.hot.cells.get(target_idx).?.current.load(.acquire);
+            const cell_after = eng.hot.cells.get(target_idx) orelse {
+                try out.appendSlice(allocator, "{\"ok\":false,\"error\":\"unknown-function\"}\n");
+                try writeStdout(io, out.items);
+                continue;
+            };
+            const desc_after = cell_after.current.load(.acquire);
             try out.print(
                 allocator,
                 "{{\"ok\":true,\"functionId\":{d},\"fnIdx\":{d},\"codeVersion\":{d},\"tier\":\"{s}\",\"reclaimedDescriptors\":{d},\"unloadedDlls\":{d},\"staticEpoch\":{d}}}\n",
@@ -836,7 +845,12 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                 };
             } else {
                 const expected_sha = req.sha256 orelse "";
-                const cur_ver = eng.hot.cells.get(target_idx).?.current.load(.acquire).code_version;
+                const cell_before = eng.hot.cells.get(target_idx) orelse {
+                    try out.appendSlice(allocator, "{\"ok\":false,\"error\":\"unknown-function\"}\n");
+                    try writeStdout(io, out.items);
+                    continue;
+                };
+                const cur_ver = cell_before.current.load(.acquire).code_version;
                 const ver = req.codeVersion orelse (cur_ver + 1);
                 eng.hot.publishVmAotNativePatch(
                     io,
@@ -858,7 +872,12 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                     continue;
                 };
             }
-            const desc_after = eng.hot.cells.get(target_idx).?.current.load(.acquire);
+            const cell_after = eng.hot.cells.get(target_idx) orelse {
+                try out.appendSlice(allocator, "{\"ok\":false,\"error\":\"unknown-function\"}\n");
+                try writeStdout(io, out.items);
+                continue;
+            };
+            const desc_after = cell_after.current.load(.acquire);
             try out.print(
                 allocator,
                 "{{\"ok\":true,\"functionId\":{d},\"fnIdx\":{d},\"codeVersion\":{d},\"tier\":\"{s}\",\"reclaimedDescriptors\":{d},\"unloadedDlls\":{d},\"staticEpoch\":{d}}}\n",

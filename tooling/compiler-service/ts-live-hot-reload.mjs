@@ -292,13 +292,31 @@ export function diffTsFunctions(oldSource, newSource, filePath = '/src/main.ts',
   };
 }
 
+function parentKeyFromHirId(parentFnId) {
+  if (typeof parentFnId !== 'string' || !parentFnId) return '';
+  const short = shortNameFromHirId(parentFnId);
+  if (parentFnId.startsWith('get:')) return `get:${short}`;
+  if (parentFnId.startsWith('set:')) return `set:${short}`;
+  if (parentFnId.startsWith('static:')) return `static:${short}`;
+  if (parentFnId.startsWith('ctor:')) {
+    return `ctor:${short.replace(/(\.constructor|#constructor)$/, '')}`;
+  }
+  return short;
+}
+
+function staticMethodMlirName(hf) {
+  const ownerName = shortNameFromHirId(hf.ownerClass ?? '');
+  const methodName = hf.name.includes('#') ? hf.name.slice(hf.name.lastIndexOf('#') + 1) : hf.name;
+  return ownerName ? `__tsfg_static_${ownerName}_${methodName}` : `__tsfg_static_${methodName}`;
+}
+
 /**
  * Deterministically map every compiled R05 bytecode function index (`compiled.functions[i]`)
  * to its exact `tsfg.hir.v1` function unit (exported functions, non-exported helpers,
  * class constructors/methods/getters/setters/static methods, AND closures), plus map
  * every compiled global variable name to its exact bytecode slot index.
  */
-function mapCompiledModuleToHir(compiled, hirMod) {
+export function mapCompiledModuleToHir(compiled, hirMod) {
   const parsedMlir = parseCommonCoreMlir(compiled.canonicalMlir);
   const cHir = compiled.hir ?? { functions: [], types: [], globals: [] };
 
@@ -314,17 +332,49 @@ function mapCompiledModuleToHir(compiled, hirMod) {
   const hirFns = hirMod.program.functions ?? [];
   const usedHirIds = new Set();
 
-  // Pre-group HIR closures by parentFnId (and all closures in declaration order)
-  const closuresByParentName = new Map();
+  // Pre-index static methods by their canonical lowered MLIR name (`__tsfg_static_<Class>_<Method>`)
+  const staticHirByMlirName = new Map();
+  for (const hf of hirFns) {
+    if (hf.kind === 'static_method') {
+      staticHirByMlirName.set(staticMethodMlirName(hf), hf);
+    }
+  }
+
+  // Pre-group HIR closures by canonical parent key (handling functions, methods, ctors, getters, setters, static methods)
+  const closuresByParentKey = new Map();
   const allClosures = [];
   for (const hf of hirFns) {
     if (hf.kind === 'closure') {
       allClosures.push(hf);
-      const pName = shortNameFromHirId(hf.parentFnId ?? '');
-      if (!closuresByParentName.has(pName)) closuresByParentName.set(pName, []);
-      closuresByParentName.get(pName).push(hf);
+      const pKey = parentKeyFromHirId(hf.parentFnId ?? '');
+      if (!closuresByParentKey.has(pKey)) closuresByParentKey.set(pKey, []);
+      closuresByParentKey.get(pKey).push(hf);
     }
   }
+
+  const resolveParentKeyForCanonicalFn = (parentCf) => {
+    if (!parentCf) return '';
+    if (parentCf.ownerType) {
+      const pOwner = typeNameById.get(parentCf.ownerType) ?? '';
+      if (parentCf.name === 'constructor') return `ctor:${pOwner}`;
+      if (parentCf.name?.startsWith('__tsfg_get_')) {
+        return `get:${pOwner}#${parentCf.name.slice('__tsfg_get_'.length)}`;
+      }
+      if (parentCf.name?.startsWith('__tsfg_set_')) {
+        return `set:${pOwner}#${parentCf.name.slice('__tsfg_set_'.length)}`;
+      }
+      if (parentCf.name?.startsWith('__tsfg_static_')) {
+        const sh = staticHirByMlirName.get(parentCf.name);
+        return sh ? `static:${sh.name}` : `static:${pOwner}#${parentCf.name}`;
+      }
+      return pOwner ? `${pOwner}#${parentCf.name}` : (parentCf.name ?? '');
+    }
+    if (parentCf.name?.startsWith('__tsfg_static_')) {
+      const sh = staticHirByMlirName.get(parentCf.name);
+      if (sh) return `static:${sh.name}`;
+    }
+    return parentCf.name ?? '';
+  };
 
   const fnIdxByHirId = new Map();
   const hirIdByFnIdx = new Map();
@@ -344,17 +394,42 @@ function mapCompiledModuleToHir(compiled, hirMod) {
           (hf) => hf.kind === 'constructor' && !usedHirIds.has(hf.id) &&
             (hf.ownerClass?.endsWith(`:${ownerName}`) || hf.name === `${ownerName}.constructor`),
         ) ?? null;
+      } else if (mf.name.startsWith('__tsfg_get_')) {
+        const propName = mf.name.slice('__tsfg_get_'.length);
+        matched = hirFns.find(
+          (hf) => hf.kind === 'getter' && !usedHirIds.has(hf.id) &&
+            hf.ownerClass?.endsWith(`:${ownerName}`) &&
+            (hf.name === `${ownerName}#${propName}` || hf.name.endsWith(`#${propName}`)),
+        ) ?? null;
+      } else if (mf.name.startsWith('__tsfg_set_')) {
+        const propName = mf.name.slice('__tsfg_set_'.length);
+        matched = hirFns.find(
+          (hf) => hf.kind === 'setter' && !usedHirIds.has(hf.id) &&
+            hf.ownerClass?.endsWith(`:${ownerName}`) &&
+            (hf.name === `${ownerName}#${propName}` || hf.name.endsWith(`#${propName}`)),
+        ) ?? null;
+      } else if (mf.name.startsWith('__tsfg_static_')) {
+        matched = hirFns.find(
+          (hf) => hf.kind === 'static_method' && !usedHirIds.has(hf.id) &&
+            hf.ownerClass?.endsWith(`:${ownerName}`) &&
+            staticMethodMlirName(hf) === mf.name,
+        ) ?? null;
       } else {
         matched = hirFns.find(
-          (hf) => !usedHirIds.has(hf.id) &&
+          (hf) => hf.kind === 'method' && !usedHirIds.has(hf.id) &&
             hf.ownerClass?.endsWith(`:${ownerName}`) &&
             (hf.name === `${ownerName}#${mf.name}` || hf.name.endsWith(`#${mf.name}`)),
         ) ?? null;
       }
+    } else if (mf.name.startsWith('__tsfg_static_')) {
+      matched = hirFns.find(
+        (hf) => hf.kind === 'static_method' && !usedHirIds.has(hf.id) &&
+          staticMethodMlirName(hf) === mf.name,
+      ) ?? null;
     } else if (mf.name.startsWith('__tsfg_fn_')) {
       const parentCf = cf?.lexicalParent ? cFnById.get(cf.lexicalParent) : null;
-      const parentName = parentCf?.name ?? '';
-      const parentClosures = closuresByParentName.get(parentName) ?? [];
+      const parentKey = resolveParentKeyForCanonicalFn(parentCf);
+      const parentClosures = closuresByParentKey.get(parentKey) ?? [];
       matched = parentClosures.find((hf) => !usedHirIds.has(hf.id)) ??
         allClosures.find((hf) => !usedHirIds.has(hf.id)) ?? null;
     } else {
@@ -632,8 +707,21 @@ export class TsLiveHotReloadSession {
     return false;
   }
 
+  _cancelBackgroundCompiles() {
+    this._editGeneration += 1;
+    for (const ac of [...this._bgAbortControllers]) {
+      try {
+        ac.abort();
+      } catch {}
+    }
+    this._bgAbortControllers.clear();
+  }
+
   /** Roll back one function (exported, helper, class method, or closure) to its previous live target. */
   async rollback(fnNameOrId, opts = {}) {
+    if (!opts._skipBgCancel) {
+      this._cancelBackgroundCompiles();
+    }
     const hirId = this._hirIdFor(fnNameOrId);
     const req = hirId && this.fnIdxByHirId.has(hirId)
       ? { op: 'rollback', hirId, fnIdx: this.fnIdxByHirId.get(hirId) }
@@ -848,16 +936,18 @@ export class TsLiveHotReloadSession {
     // 3. Collect EVERY FunctionCell to patch:
     //    - Directly changed functions that already have a FunctionCell (exported, internal helpers,
     //      class methods/constructors/getters/setters/static methods, AND closures!)
-    //    - Exported callers whose newly added/removed unexported callee changed
-    //    - `patch_native` exported callers that transitively reach ANY changed/added/removed function
+    //    - ANY live FunctionCell (across ALL tiers!) reaching added, removed, or unmapped changed
+    //      functions (e.g., helpers added post-start() and modified in subsequent edits!)
+    //    - `patch_native` live cells that transitively reach ANY changed/added/removed function
     const dirtyAllIds = new Set([
       ...diff.changed.map((c) => c.id),
       ...diff.added.map((a) => a.id),
       ...diff.removed.map((r) => r.id),
     ]);
-    const addedOrRemovedIds = new Set([
+    const unmappedDirtyIds = new Set([
       ...diff.added.map((a) => a.id),
       ...diff.removed.map((r) => r.id),
+      ...diff.changed.filter((c) => !this.fnIdxByHirId.has(c.id)).map((c) => c.id),
     ]);
     const targetIds = new Set();
 
@@ -866,15 +956,14 @@ export class TsLiveHotReloadSession {
         targetIds.add(ch.id);
       }
     }
-    for (const expName of this.exportNames) {
-      const expId = this._hirIdFor(expName);
-      if (!expId) continue;
+    for (const liveId of this.fnIdxByHirId.keys()) {
+      if (targetIds.has(liveId)) continue;
       if (
-        this._reachesHirTargets(expId, addedOrRemovedIds, [diff.newById, diff.oldById]) ||
-        (this.activeTiers.get(expId) === 'patch_native' &&
-          this._reachesHirTargets(expId, dirtyAllIds, [diff.newById, diff.oldById]))
+        this._reachesHirTargets(liveId, unmappedDirtyIds, [diff.newById, diff.oldById]) ||
+        (this.activeTiers.get(liveId) === 'patch_native' &&
+          this._reachesHirTargets(liveId, dirtyAllIds, [diff.newById, diff.oldById]))
       ) {
-        targetIds.add(expId);
+        targetIds.add(liveId);
       }
     }
 
@@ -897,10 +986,19 @@ export class TsLiveHotReloadSession {
       };
     });
 
-    this._editGeneration += 1;
+    // Abort any stale background native compilation workers from an earlier edit generation!
+    this._cancelBackgroundCompiles();
     const myGen = this._editGeneration;
     this.patchSeq += 1;
     const seq = this.patchSeq;
+
+    const rollbackAppliedBatch = async () => {
+      for (let i = applied.length - 1; i >= 0; i--) {
+        try {
+          await this.rollback(applied[i].hirId, { _skipNativeCallerSync: true, _skipBgCancel: true });
+        } catch {}
+      }
+    };
 
     const applyBytecodeTargets = async (bcTargets, bcTag = `patch_v${seq}`) => {
       const compiled = compileTsSourceToR05Bytecode(newSource, {
@@ -958,78 +1056,105 @@ export class TsLiveHotReloadSession {
     };
 
     if (tier === 'bytecode') {
-      await applyBytecodeTargets(targets);
+      try {
+        await applyBytecodeTargets(targets);
+      } catch (err) {
+        rejected.push({
+          fn: targets[0]?.name ?? '',
+          hirId: targets[0]?.hirId ?? '',
+          code: 'r09-bytecode-compile-failed',
+          error: err?.message ?? String(err),
+        });
+      }
     } else if (tier === 'native') {
       const exportedTargets = targets.filter((t) => t.isExported && t.kind === 'function');
       const nonExportedTargets = targets.filter((t) => !(t.isExported && t.kind === 'function'));
 
-      // Patch any non-exported helpers/methods/closures via verified bytecode cells first
-      if (nonExportedTargets.length > 0) {
-        await applyBytecodeTargets(nonExportedTargets, `patch_nonexp_v${seq}`);
-      }
-      if (rejected.length === 0 && exportedTargets.length > 0) {
-        const patchDir = path.join(this.workDir, `native_patch_v${seq}`);
-        const isLinux = this.targetTriple === 'linux-x86_64-gnu';
-        const commonNativeOpts = {
-          filePath: this.filePath,
-          entries: this.exportNames,
-          profile: 'release',
-          outDir: patchDir,
-          tag: `hot_v${seq}`,
-          abiHash: this.abiHash,
-          staticSchemaHash: diff.newStaticSchemaHash,
-        };
-        const libArtifact = isLinux
-          ? await compileTsToLinuxAot(newSource, { ...commonNativeOpts, mode: 'so' })
-          : await compileTsToWindowsAot(newSource, { ...commonNativeOpts, mode: 'dll', emitPdb: false });
-        const libPath = libArtifact.outPath ?? libArtifact.dllPath;
-        const libBytes = await readFile(libPath);
-        const libSha = `sha256:${createHash('sha256').update(libBytes).digest('hex')}`;
-
-        for (const t of exportedTargets) {
-          const safeSym = t.name.replace(/[^a-zA-Z0-9_]/g, '_');
-          const nextVer = (this.codeVersions.get(t.hirId) ?? 1) + 1;
-          const res = await this._send({
-            op: 'patch_native',
-            hirId: t.hirId,
-            fnIdx: t.fnIdx,
-            dllPath: libPath,
-            sha256: libSha,
-            symbol: `tsfg_val_${safeSym}`,
-            sigHash: t.sigHash,
-            effectHash: t.effectHash,
-            captureLayoutHash: t.captureLayoutHash,
-            staticSchemaHash: diff.newStaticSchemaHash,
+      try {
+        // Patch any non-exported helpers/methods/closures via verified bytecode cells first
+        if (nonExportedTargets.length > 0) {
+          await applyBytecodeTargets(nonExportedTargets, `patch_nonexp_v${seq}`);
+        }
+        if (rejected.length === 0 && exportedTargets.length > 0) {
+          const patchDir = path.join(this.workDir, `native_patch_v${seq}`);
+          const isLinux = this.targetTriple === 'linux-x86_64-gnu';
+          const commonNativeOpts = {
+            filePath: this.filePath,
+            entries: this.exportNames,
+            profile: 'release',
+            outDir: patchDir,
+            tag: `hot_v${seq}`,
             abiHash: this.abiHash,
-            targetTriple: this.targetTriple,
-            codeVersion: nextVer,
-          });
-          if (!res.ok) {
-            rejected.push({ fn: t.name, hirId: t.hirId, code: res.error ?? 'runtime-reject', runtimeResponse: res });
-          } else {
-            this.codeVersions.set(t.hirId, res.codeVersion);
-            this.activeTiers.set(t.hirId, res.tier);
-            applied.push({
-              fn: t.name,
+            staticSchemaHash: diff.newStaticSchemaHash,
+          };
+          const compileNativeFn = opts.compileNative ?? (isLinux
+            ? (src, o) => compileTsToLinuxAot(src, { ...o, mode: 'so' })
+            : (src, o) => compileTsToWindowsAot(src, { ...o, mode: 'dll', emitPdb: false }));
+          const libArtifact = await compileNativeFn(newSource, commonNativeOpts);
+          const libPath = libArtifact.outPath ?? libArtifact.dllPath;
+          const libBytes = await readFile(libPath);
+          const libSha = `sha256:${createHash('sha256').update(libBytes).digest('hex')}`;
+
+          for (const t of exportedTargets) {
+            const safeSym = t.name.replace(/[^a-zA-Z0-9_]/g, '_');
+            const nextVer = (this.codeVersions.get(t.hirId) ?? 1) + 1;
+            const res = await this._send({
+              op: 'patch_native',
               hirId: t.hirId,
-              functionId: res.functionId,
-              kind: t.kind,
-              tier: res.tier,
-              codeVersion: res.codeVersion,
-              artifactPath: libPath,
+              fnIdx: t.fnIdx,
+              dllPath: libPath,
               sha256: libSha,
+              symbol: `tsfg_val_${safeSym}`,
+              sigHash: t.sigHash,
+              effectHash: t.effectHash,
+              captureLayoutHash: t.captureLayoutHash,
+              staticSchemaHash: diff.newStaticSchemaHash,
+              abiHash: this.abiHash,
+              targetTriple: this.targetTriple,
+              codeVersion: nextVer,
             });
+            if (!res.ok) {
+              rejected.push({ fn: t.name, hirId: t.hirId, code: res.error ?? 'runtime-reject', runtimeResponse: res });
+            } else {
+              this.codeVersions.set(t.hirId, res.codeVersion);
+              this.activeTiers.set(t.hirId, res.tier);
+              applied.push({
+                fn: t.name,
+                hirId: t.hirId,
+                functionId: res.functionId,
+                kind: t.kind,
+                tier: res.tier,
+                codeVersion: res.codeVersion,
+                artifactPath: libPath,
+                sha256: libSha,
+              });
+            }
           }
         }
+      } catch (err) {
+        rejected.push({
+          fn: exportedTargets[0]?.name ?? targets[0]?.name ?? '',
+          hirId: exportedTargets[0]?.hirId ?? targets[0]?.hirId ?? '',
+          code: 'r09-native-compile-failed',
+          error: err?.message ?? String(err),
+        });
       }
     } else if (tier === 'three_phase') {
       // Phase 1 (IMMEDIATE): Publish verified R05 bytecode for ALL changed cells
       // (atomically transitions Old Native -> Verified Bytecode with zero stall!)
-      const phase1Applied = await applyBytecodeTargets(targets, `phase1_bc_v${seq}`);
+      let phase1Applied = [];
+      try {
+        phase1Applied = await applyBytecodeTargets(targets, `phase1_bc_v${seq}`);
+      } catch (err) {
+        rejected.push({
+          fn: targets[0]?.name ?? '',
+          hirId: targets[0]?.hirId ?? '',
+          code: 'r09-bytecode-compile-failed',
+          error: err?.message ?? String(err),
+        });
+      }
       if (rejected.length > 0) {
-        for (const a of applied) {
-          await this.rollback(a.hirId, { _skipNativeCallerSync: true });
-        }
+        await rollbackAppliedBatch();
         return { status: 'rejected', applied: [], rejected };
       }
 
@@ -1072,11 +1197,14 @@ export class TsLiveHotReloadSession {
             targetTriple: this.targetTriple,
             signal: ac.signal,
           });
-          if (this._stopped || this._editGeneration !== myGen) {
+          if (this._stopped || ac.signal.aborted || this._editGeneration !== myGen) {
             return { status: 'superseded', applied: [] };
           }
           const phase2Applied = [];
           for (const t of nativeCandidates) {
+            if (this._stopped || ac.signal.aborted || this._editGeneration !== myGen) {
+              return { status: 'superseded', applied: phase2Applied };
+            }
             const safeSym = t.name.replace(/[^a-zA-Z0-9_]/g, '_');
             const nextVer = (this.codeVersions.get(t.hirId) ?? 1) + 1;
             const res = await this._send({
@@ -1115,7 +1243,7 @@ export class TsLiveHotReloadSession {
           }
           return outcome;
         } catch (err) {
-          if (this._stopped || ac.signal.aborted) {
+          if (this._stopped || ac.signal.aborted || this._editGeneration !== myGen) {
             return { status: 'aborted', applied: [] };
           }
           throw err;
@@ -1156,9 +1284,7 @@ export class TsLiveHotReloadSession {
       return { status: 'patched', applied, rejected };
     }
     // Atomic rollback of any functions applied earlier in this failed batch so session state never drifts.
-    for (const a of applied) {
-      await this.rollback(a.hirId, { _skipNativeCallerSync: true });
-    }
+    await rollbackAppliedBatch();
     return { status: 'rejected', applied: [], rejected };
   }
 
@@ -1173,6 +1299,8 @@ export class TsLiveHotReloadSession {
     if (this._stopped) {
       throw new Error('ts-live-hot-reload: session has been stopped');
     }
+    // Abort any stale background native compilation workers so they can NEVER overwrite migrated cells!
+    this._cancelBackgroundCompiles();
     const diff = diffTsFunctions(this.currentSource, newSource, this.filePath, {
       frontend: this.frontendExe,
       targetTriple: this.targetTriple,
@@ -1357,6 +1485,17 @@ export class TsLiveHotReloadSession {
    * process whenever the file is saved. All debounce timers are tracked & cleared on `stop()`.
    */
   watchFile(tsFilePath, opts = {}) {
+    if (this._watchTimer) {
+      clearTimeout(this._watchTimer);
+      this._activeTimers.delete(this._watchTimer);
+      this._watchTimer = null;
+    }
+    if (this.watcher) {
+      try {
+        this.watcher.close();
+      } catch {}
+      this.watcher = null;
+    }
     const absPath = path.resolve(tsFilePath);
     const tier = opts.tier ?? 'bytecode';
     const debounceMs = opts.debounceMs ?? 60;
@@ -1396,7 +1535,7 @@ export class TsLiveHotReloadSession {
    */
   async stop() {
     this._stopped = true;
-    this._editGeneration += 1;
+    this._cancelBackgroundCompiles();
 
     if (this._watchTimer) {
       clearTimeout(this._watchTimer);
@@ -1414,13 +1553,6 @@ export class TsLiveHotReloadSession {
       } catch {}
       this.watcher = null;
     }
-
-    for (const ac of [...this._bgAbortControllers]) {
-      try {
-        ac.abort();
-      } catch {}
-    }
-    this._bgAbortControllers.clear();
 
     if (this._ownsCompilerService && this.compilerService) {
       await this.compilerService.stop();

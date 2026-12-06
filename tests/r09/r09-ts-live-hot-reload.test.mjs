@@ -17,7 +17,12 @@ import assert from 'node:assert/strict';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { resolveTempDir } from '../../compiler/tsfg-paths.mjs';
-import { TsLiveHotReloadSession, extractTsModuleContracts } from '../../tooling/compiler-service/ts-live-hot-reload.mjs';
+import { compileHotValPatchDll } from '../../tooling/compiler-service/r09-compiler-service.mjs';
+import {
+  TsLiveHotReloadSession,
+  extractTsModuleContracts,
+  mapCompiledModuleToHir,
+} from '../../tooling/compiler-service/ts-live-hot-reload.mjs';
 
 function f64FromHex(hex) {
   const buf = Buffer.from(hex, 'hex');
@@ -876,6 +881,383 @@ export function calc(x: f64): f64 { return x * 7; }
     // Verify background promise resolves cleanly with status 'aborted' (zero unhandled rejections!)
     const bgOutcome = await r.backgroundNativePromise;
     assert.equal(bgOutcome.status, 'aborted');
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R09 H3 Regression: Live TS Hot Reload of Class Getter, Setter, Static Method & Closure-in-Method HIR Mapping', async () => {
+  const v1 = `
+class Vault {
+  _v: i32;
+  constructor(init: i32) {
+    this._v = init;
+  }
+  get current(): i32 {
+    return this._v;
+  }
+  set current(x: i32) {
+    this._v = x;
+  }
+  static baseBonus(): i32 {
+    return 5;
+  }
+}
+let vault: Vault = new Vault(10);
+export function writeVal(x: i32): i32 {
+  vault.current = x;
+  return vault.current;
+}
+export function readTotal(): i32 {
+  return vault.current + Vault.baseBonus();
+}
+`;
+  const v2Getter = v1.replace('return this._v;', 'return this._v * 2;');
+  const v3Setter = v2Getter.replace('this._v = x;', 'this._v = x + 3;');
+  const v4Static = v3Setter.replace('return 5;', 'return 50;');
+
+  const workDir = path.join(resolveTempDir('r09-live-h3-accessors'), `h3_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    await session.start(v1);
+    assert.equal((await session.call('writeVal', ['20'])).i32, 20);
+    // v1: 20 + 5 = 25
+    assert.equal((await session.call('readTotal', [])).i32, 25);
+
+    // 1. Hot-patch ONLY getter `Vault#current`: 20 * 2 + 5 = 45 (preserving live vault._v === 20!)
+    const pGet = await session.applySourceUpdate(v2Getter, { tier: 'bytecode' });
+    assert.equal(pGet.status, 'patched', JSON.stringify(pGet));
+    assert.equal(pGet.applied.length, 1);
+    assert.equal(pGet.applied[0].kind, 'getter');
+    assert.equal((await session.call('readTotal', [])).i32, 45);
+
+    // 2. Hot-patch ONLY setter `Vault#current`: writeVal(10) sets _v = 13 -> getter returns 26 -> total 31!
+    const pSet = await session.applySourceUpdate(v3Setter, { tier: 'bytecode' });
+    assert.equal(pSet.status, 'patched', JSON.stringify(pSet));
+    assert.equal(pSet.applied.length, 1);
+    assert.equal(pSet.applied[0].kind, 'setter');
+    assert.equal((await session.call('writeVal', ['10'])).i32, 26);
+    assert.equal((await session.call('readTotal', [])).i32, 31);
+
+    // 3. Hot-patch ONLY static method `Vault#baseBonus`: 26 + 50 = 76!
+    const pStatic = await session.applySourceUpdate(v4Static, { tier: 'bytecode' });
+    assert.equal(pStatic.status, 'patched', JSON.stringify(pStatic));
+    assert.equal(pStatic.applied.length, 1);
+    assert.equal(pStatic.applied[0].kind, 'static_method');
+    assert.equal((await session.call('readTotal', [])).i32, 76);
+
+    // Confirm getter, setter, and static_method all live in unified `eng.hot.cells`
+    const st = await session.status();
+    const kinds = new Set(st.slots.map((s) => s.kind));
+    assert.ok(kinds.has('getter'), `missing getter in ${JSON.stringify(st.slots)}`);
+    assert.ok(kinds.has('setter'), `missing setter in ${JSON.stringify(st.slots)}`);
+    assert.ok(kinds.has('static_method'), `missing static_method in ${JSON.stringify(st.slots)}`);
+
+    // 4. Verify `mapCompiledModuleToHir` disambiguates closures inside class methods via `parentCf.ownerType`!
+    const synthCHir = {
+      types: [
+        { id: 'tA', name: 'Alpha' },
+        { id: 'tB', name: 'Beta' },
+      ],
+      functions: [
+        { id: 'cf_mA', name: 'run', ownerType: 'tA' },
+        { id: 'cf_mB', name: 'run', ownerType: 'tB' },
+        { id: 'cf_clB', name: '__tsfg_fn_0', lexicalParent: 'cf_mB' },
+        { id: 'cf_clA', name: '__tsfg_fn_1', lexicalParent: 'cf_mA' },
+      ],
+      globals: [],
+    };
+    const syntheticMlir = [
+      '"builtin.module"() ({',
+      '  "func.func"() <{function_type = (i32) -> i32, sym_name = "fn_mA"}> ({',
+      '  ^bb0(%arg0: i32):',
+      '  }) {tsfg_program.function_id = "cf_mA", tsfg_program.role = "method"} : () -> ()',
+      '  "func.func"() <{function_type = (i32) -> i32, sym_name = "fn_mB"}> ({',
+      '  ^bb0(%arg0: i32):',
+      '  }) {tsfg_program.function_id = "cf_mB", tsfg_program.role = "method"} : () -> ()',
+      '  "func.func"() <{function_type = (i32) -> i32, sym_name = "__tsfg_fn_0"}> ({',
+      '  ^bb0(%arg0: i32):',
+      '  }) {tsfg_program.function_id = "cf_clB", tsfg_program.role = "closure"} : () -> ()',
+      '  "func.func"() <{function_type = (i32) -> i32, sym_name = "__tsfg_fn_1"}> ({',
+      '  ^bb0(%arg0: i32):',
+      '  }) {tsfg_program.function_id = "cf_clA", tsfg_program.role = "closure"} : () -> ()',
+      `}) {tsfg_program.program = {hir = ${JSON.stringify(JSON.stringify(synthCHir))}}} : () -> ()`,
+    ].join('\n');
+    const syntheticCompiled = {
+      canonicalMlir: syntheticMlir,
+      hir: synthCHir,
+    };
+    const clAHir = { id: 'closure:/src/main.ts:Alpha#run:0', name: 'clA', kind: 'closure', parentFnId: 'method:/src/main.ts:Alpha#run', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
+    const clBHir = { id: 'closure:/src/main.ts:Beta#run:0', name: 'clB', kind: 'closure', parentFnId: 'method:/src/main.ts:Beta#run', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
+    const mAHir = { id: 'method:/src/main.ts:Alpha#run', name: 'Alpha#run', kind: 'method', ownerClass: 'type:/src/main.ts:Alpha', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
+    const mBHir = { id: 'method:/src/main.ts:Beta#run', name: 'Beta#run', kind: 'method', ownerClass: 'type:/src/main.ts:Beta', exported: false, signatureHash: 'sha256:' + 'a'.repeat(64), effectHash: 'sha256:' + 'b'.repeat(64), captureLayoutHash: 'sha256:' + 'c'.repeat(64) };
+    const syntheticHirMod = {
+      staticSchemaHash: 'sha256:' + '0'.repeat(64),
+      program: { functions: [mAHir, mBHir, clAHir, clBHir] },
+      functionsById: new Map([
+        [mAHir.id, { friendlyKey: 'Alpha#run' }],
+        [mBHir.id, { friendlyKey: 'Beta#run' }],
+        [clAHir.id, { friendlyKey: clAHir.id }],
+        [clBHir.id, { friendlyKey: clBHir.id }],
+      ]),
+    };
+    const mapped = mapCompiledModuleToHir(syntheticCompiled, syntheticHirMod);
+    // Even though clB appeared BEFORE clA in MLIR, ownerType disambiguation maps fnIdx 2 -> clBHir and fnIdx 3 -> clAHir!
+    assert.equal(mapped.fnIdxByHirId.get(clBHir.id), 2);
+    assert.equal(mapped.fnIdxByHirId.get(clAHir.id), 3);
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R09 H4 Regression: Post-start() helper add -> modify updates live behavior & failed native compile atomically rolls back helper bytecode patch', async () => {
+  const v1 = `
+function h1(x: i32): i32 {
+  return x * 2;
+}
+export function compute(x: i32): i32 {
+  return h1(x) + 1;
+}
+`;
+  const v2AddH2 = `
+function h1(x: i32): i32 {
+  return x * 2;
+}
+function h2(x: i32): i32 {
+  return x + 10;
+}
+export function compute(x: i32): i32 {
+  return h1(x) + h2(x);
+}
+`;
+  const v3ModifyH2Only = `
+function h1(x: i32): i32 {
+  return x * 2;
+}
+function h2(x: i32): i32 {
+  return x + 100;
+}
+export function compute(x: i32): i32 {
+  return h1(x) + h2(x);
+}
+`;
+  const v4BothHelperAndExport = `
+function h1(x: i32): i32 {
+  return x * 50;
+}
+function h2(x: i32): i32 {
+  return x + 100;
+}
+export function compute(x: i32): i32 {
+  return h1(x) + h2(x) + 999;
+}
+`;
+
+  const workDir = path.join(resolveTempDir('r09-live-h4-helper'), `h4_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    await session.start(v1);
+    // v1: 5*2 + 1 = 11
+    assert.equal((await session.call('compute', ['5'])).i32, 11);
+
+    // v2: add new helper h2 post-start(): 5*2 + (5+10) = 25
+    const p2 = await session.applySourceUpdate(v2AddH2, { tier: 'bytecode' });
+    assert.equal(p2.status, 'patched', JSON.stringify(p2));
+    assert.equal((await session.call('compute', ['5'])).i32, 25);
+
+    // v3: modify ONLY newly added helper h2 (NOT in base fnIdxByHirId!) -> live caller `compute` MUST re-patch -> 5*2 + (5+100) = 115!
+    const p3 = await session.applySourceUpdate(v3ModifyH2Only, { tier: 'bytecode' });
+    assert.equal(p3.status, 'patched', JSON.stringify(p3));
+    assert.equal((await session.call('compute', ['5'])).i32, 115);
+
+    // v4: BOTH non-exported helper `h1` AND exported `compute` change on tier='native',
+    //     where native AOT compile throws AFTER `h1` bytecode was applied -> MUST atomically roll back `h1`!
+    const pFail = await session.applySourceUpdate(v4BothHelperAndExport, {
+      tier: 'native',
+      compileNative: async () => {
+        throw new Error('simulated-aot-compile-failure');
+      },
+    });
+    assert.equal(pFail.status, 'rejected', JSON.stringify(pFail));
+    assert.deepEqual(pFail.applied, []);
+    assert.equal(pFail.rejected[0].code, 'r09-native-compile-failed');
+    // Live behavior MUST STILL be v3 (115), NOT partial v4 helper (5*50 + 105 = 355)!
+    assert.equal((await session.call('compute', ['5'])).i32, 115);
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R09 M1 Regression: patch_native tpatchPath verifies attached_abi_hash fail-closed, mirrors cleanly on match, & unknown fnIdx returns clean JSON', async () => {
+  const v1 = `
+function leaf(x: i32): i32 { return x + 1; }
+export function calc(x: i32): i32 { return leaf(x) + 10; }
+`;
+  const workDir = path.join(resolveTempDir('r09-live-m1-abi'), `m1_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    await session.start(v1);
+    assert.equal((await session.call('calc', ['5'])).i32, 16);
+
+    const leafId = session._hirIdFor('leaf');
+    const leafIdx = session.fnIdxByHirId.get(leafId);
+    const pub = session.publishedContracts.get(leafId);
+
+    // 1. Compile a real unified_val DLL + .tpatch with a deliberately MISMATCHED abiHash!
+    const wrongAbi = 'sha256:' + 'f'.repeat(64);
+    const badCompiled = await compileHotValPatchDll(
+      {
+        name: 'tsfg_hot_leaf',
+        codeVersion: 2,
+        abiHash: wrongAbi,
+        staticSchemaHash: session.currentStaticSchemaHash,
+        signatureHash: pub.sigHash,
+        effectHash: pub.effectHash,
+        captureLayoutHash: pub.captureLayoutHash,
+        bodyC: 'out_val->tag = 3; out_val->flags = 0; out_val->aux = 0; out_val->payload = 777; return 0;',
+      },
+      path.join(workDir, 'dll_bad_abi'),
+      { tag: 'm1_wrong_abi' },
+    );
+
+    const badAbiRes = await session._send({
+      op: 'patch_native',
+      fnIdx: leafIdx,
+      dllPath: badCompiled.dllPath,
+      tpatchPath: badCompiled.tpatchPath,
+      symbol: 'tsfg_hot_leaf',
+      sigHash: pub.sigHash,
+      effectHash: pub.effectHash,
+      captureLayoutHash: pub.captureLayoutHash,
+      staticSchemaHash: session.currentStaticSchemaHash,
+    });
+    assert.equal(badAbiRes.ok, false, JSON.stringify(badAbiRes));
+    assert.equal(badAbiRes.error, 'AbiHashMismatch');
+    assert.equal(badAbiRes.reason, 'AbiHandshakeMismatch');
+
+    // 2. Compile a real unified_val DLL + .tpatch with MATCHING session.abiHash -> mirrors to attached_vm with zero split-brain!
+    const goodCompiled = await compileHotValPatchDll(
+      {
+        name: 'tsfg_hot_leaf',
+        codeVersion: 2,
+        abiHash: session.abiHash,
+        staticSchemaHash: session.currentStaticSchemaHash,
+        signatureHash: pub.sigHash,
+        effectHash: pub.effectHash,
+        captureLayoutHash: pub.captureLayoutHash,
+        bodyC: `
+          int32_t x = (argc > 0 && args) ? (int32_t)(uint32_t)args[0].payload : 0;
+          out_val->tag = 3; out_val->flags = 0; out_val->aux = 0;
+          out_val->payload = (uint64_t)(uint32_t)(x * 10);
+          return 0;`,
+      },
+      path.join(workDir, 'dll_good_abi'),
+      { tag: 'm1_good_abi' },
+    );
+    const goodRes = await session._send({
+      op: 'patch_native',
+      fnIdx: leafIdx,
+      dllPath: goodCompiled.dllPath,
+      tpatchPath: goodCompiled.tpatchPath,
+      symbol: 'tsfg_hot_leaf',
+      sigHash: pub.sigHash,
+      effectHash: pub.effectHash,
+      captureLayoutHash: pub.captureLayoutHash,
+      staticSchemaHash: session.currentStaticSchemaHash,
+    });
+    assert.equal(goodRes.ok, true, JSON.stringify(goodRes));
+    assert.equal(goodRes.tier, 'patch_native');
+    // Both direct call on `leaf` AND intra-VM call_direct from `calc` execute the unified_val DLL!
+    assert.equal((await session.call('leaf', ['5'])).i32, 50);
+    assert.equal((await session.call('calc', ['5'])).i32, 60);
+
+    // 3. Out-of-range fnIdx MUST return clean JSON error without crashing!
+    const badFnRes = await session._send({
+      op: 'patch_bytecode',
+      fnIdx: 9999,
+      bcPath: path.join(workDir, 'base.tbc'),
+    });
+    assert.equal(badFnRes.ok, false);
+    assert.equal(badFnRes.error, 'unknown-function');
+  } finally {
+    await session.stop();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('R09 M2 Regression: rollback() and applyModuleReloadTx() abort in-flight three_phase background workers & watchFile() closes prior watcher', async () => {
+  const v1 = `
+let acc: i32 = 10;
+export function calc(x: i32): i32 {
+  acc = acc + x;
+  return acc;
+}
+`;
+  const v2 = `
+let acc: i32 = 10;
+export function calc(x: i32): i32 {
+  acc = acc + x * 10;
+  return acc;
+}
+`;
+  const v2b = `
+let acc: i32 = 10;
+export function calc(x: i32): i32 {
+  acc = acc + x * 20;
+  return acc;
+}
+`;
+  const v3Migrated = `
+let acc: i32 = 10;
+let bonus: i32 = 5;
+export function calc(x: i32): i32 {
+  acc = acc + x + bonus;
+  return acc;
+}
+`;
+
+  const workDir = path.join(resolveTempDir('r09-live-m2-abort'), `m2_${Date.now()}`);
+  const session = new TsLiveHotReloadSession({ workDir });
+  try {
+    await session.start(v1);
+    // acc: 10 + 2 = 12
+    assert.equal((await session.call('calc', ['2'])).i32, 12);
+
+    // 1. Start three_phase background native compile, immediately rollback() -> stale worker MUST abort!
+    const p3a = await session.applySourceUpdate(v2, { tier: 'three_phase', waitForNative: false });
+    assert.equal(p3a.status, 'patched');
+    const rb = await session.rollback('calc');
+    assert.equal(rb.ok, true, JSON.stringify(rb));
+    const bgA = await p3a.backgroundNativePromise;
+    assert.ok(bgA.status === 'aborted' || bgA.status === 'superseded', `unexpected bgA: ${JSON.stringify(bgA)}`);
+    // Live cell MUST remain rolled-back v1 (`base_bytecode`): 12 + 3 = 15 (NOT 12 + 30)!
+    const rAfterRb = await session.call('calc', ['3']);
+    assert.equal(rAfterRb.i32, 15);
+    assert.equal(rAfterRb.tier, 'base_bytecode');
+
+    // 2. Start another three_phase background native compile, immediately run applyModuleReloadTx() -> stale worker MUST abort!
+    const p3b = await session.applySourceUpdate(v2b, { tier: 'three_phase', waitForNative: false });
+    assert.equal(p3b.status, 'patched');
+    const tx = await session.applyModuleReloadTx(v3Migrated);
+    assert.equal(tx.status, 'committed', JSON.stringify(tx));
+    assert.equal(tx.staticEpoch, 2);
+    const bgB = await p3b.backgroundNativePromise;
+    assert.ok(bgB.status === 'aborted' || bgB.status === 'superseded', `unexpected bgB: ${JSON.stringify(bgB)}`);
+    // Live cell runs epoch 2 (`acc=15`, `bonus=5`): 15 + 4 + 5 = 24!
+    const rAfterTx = await session.call('calc', ['4']);
+    assert.equal(rAfterTx.i32, 24);
+    assert.equal(rAfterTx.staticEpoch, 2);
+
+    // 3. Re-invoking watchFile() closes prior watcher cleanly without leaking handles!
+    const watchPath = path.join(workDir, 'watched.ts');
+    await writeFile(watchPath, v3Migrated, 'utf8');
+    const w1 = session.watchFile(watchPath, { debounceMs: 50 });
+    const w2 = session.watchFile(watchPath, { debounceMs: 50 });
+    assert.notEqual(w1, w2);
+    assert.equal(session.watcher, w2);
   } finally {
     await session.stop();
     await rm(workDir, { recursive: true, force: true });
