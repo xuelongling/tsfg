@@ -15,7 +15,11 @@ export function resolveSdkRoot(overrideRoot) {
   if (overrideRoot) return path.resolve(overrideRoot);
   if (process.env.TSFG_SDK_ROOT) return path.resolve(process.env.TSFG_SDK_ROOT);
   // Check if sibling `bin/` exists relative to package root (standalone unpacked SDK)
-  if (existsSync(path.join(REPO_ROOT, 'bin', 'tsfg-vm.exe')) || existsSync(path.join(REPO_ROOT, 'bin', 'tsfg-runtime.exe'))) {
+  if (
+    existsSync(path.join(REPO_ROOT, 'bin', 'tsfg-vm.exe')) ||
+    existsSync(path.join(REPO_ROOT, 'bin', 'tsfg-runtime.exe')) ||
+    existsSync(path.join(REPO_ROOT, 'bin', 'tsfg_runtime.dll'))
+  ) {
     return REPO_ROOT;
   }
   return REPO_ROOT;
@@ -94,7 +98,9 @@ export function resolveLockedClosureDir() {
         for (const entry of readdirSync(closuresRoot, { withFileTypes: true })) {
           if (!entry.isDirectory()) continue;
           const p = path.join(closuresRoot, entry.name, 'windows-x86_64-msvc');
-          if (existsSync(path.join(p, 'msvc', 'lib', 'x64')) && existsSync(path.join(p, 'winsdk', 'Lib'))) {
+          const hasFlat = existsSync(path.join(p, 'msvc', 'lib', 'x64')) && existsSync(path.join(p, 'winsdk', 'Lib'));
+          const hasLocked = existsSync(path.join(p, 'msvc-tools', 'VC', 'Tools', 'MSVC')) && existsSync(path.join(p, 'windows-sdk', 'c'));
+          if (hasFlat || hasLocked) {
             cachedClosureDir = p;
             return cachedClosureDir;
           }
@@ -248,6 +254,54 @@ export function resolveRuntimeLib(overridePath) {
   return existing ?? overridePath ?? path.join(buildRoot, 'runtime', 'tsfg_runtime.lib');
 }
 
+export function resolveNodeExe(overridePath) {
+  const sdk = resolveSdkRoot();
+  return firstExisting([
+    overridePath,
+    process.env.TSFG_LOCKED_NODE,
+    path.join(sdk, 'toolchain', 'node', 'node.exe'),
+    path.join(sdk, 'bin', 'node.exe'),
+    findClosureSubpath(path.join('node', 'node.exe')),
+    process.execPath,
+  ]);
+}
+
+export function resolveRuntimeDll(overridePath) {
+  const sdk = resolveSdkRoot();
+  const buildRoot = process.env.TSFG_BUILD_ROOT ?? path.join(resolveTempDir(), 'tsfg-build');
+  const existing = firstExistingOnly([
+    overridePath,
+    process.env.TSFG_RUNTIME_DLL,
+    path.join(sdk, 'bin', 'tsfg_runtime.dll'),
+    path.join(buildRoot, 'runtime', 'tsfg_runtime.dll'),
+    'E:\\tsfg-build\\runtime\\tsfg_runtime.dll',
+  ]);
+  return existing ?? overridePath ?? path.join(buildRoot, 'runtime', 'tsfg_runtime.dll');
+}
+
+export function resolveRuntimeImpLib(overridePath) {
+  const sdk = resolveSdkRoot();
+  const buildRoot = process.env.TSFG_BUILD_ROOT ?? path.join(resolveTempDir(), 'tsfg-build');
+  const existing = firstExistingOnly([
+    overridePath,
+    process.env.TSFG_RUNTIME_IMPLIB,
+    path.join(sdk, 'lib', 'tsfg_runtime.dll.lib'),
+    path.join(buildRoot, 'runtime', 'tsfg_runtime.dll.lib'),
+    'E:\\tsfg-build\\runtime\\tsfg_runtime.dll.lib',
+  ]);
+  return existing ?? overridePath ?? path.join(buildRoot, 'runtime', 'tsfg_runtime.dll.lib');
+}
+
+export function resolveLavapipeDir(overrideDir) {
+  const sdk = resolveSdkRoot();
+  return firstExistingOnly([
+    overrideDir,
+    process.env.TSFG_LAVAPIPE_DIR,
+    path.join(sdk, 'redist', 'lavapipe'),
+    'E:\\tsfg-cache\\lavapipe',
+  ]);
+}
+
 export function resolveCommonEngineLib(overridePath) {
   const sdk = resolveSdkRoot();
   const buildRoot = process.env.TSFG_BUILD_ROOT ?? path.join(resolveTempDir(), 'tsfg-build');
@@ -334,17 +388,16 @@ export function resolveWindowsSdkPaths() {
 export function resolveVulkanConfig(opts = {}) {
   const sdk = resolveSdkRoot();
   const systemLoader = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'vulkan-1.dll');
-  const lavapipeDir = opts.lavapipeDir ?? process.env.TSFG_LAVAPIPE_DIR ?? path.join(sdk, 'redist', 'lavapipe');
-  const devLavapipeDir = existsSync(lavapipeDir) ? lavapipeDir : 'E:\\tsfg-cache\\lavapipe';
+  const lavapipeDir = resolveLavapipeDir(opts.lavapipeDir) ?? path.join(sdk, 'redist', 'lavapipe');
 
   const loaderPath = opts.loaderPath
     ?? process.env.TSFG_VK_LOADER
-    ?? (existsSync(systemLoader) ? systemLoader : firstExisting([path.join(devLavapipeDir, 'vulkan-1.dll')]));
+    ?? (existsSync(systemLoader) ? systemLoader : firstExisting([path.join(lavapipeDir, 'vulkan-1.dll')]));
 
   const fallbackIcdPath = opts.icdPath
     ?? process.env.TSFG_VK_ICD
     ?? firstExisting([
-      path.join(devLavapipeDir, 'lvp_icd.x86_64.json'),
+      path.join(lavapipeDir, 'lvp_icd.x86_64.json'),
     ]);
 
   return { loaderPath, fallbackIcdPath };

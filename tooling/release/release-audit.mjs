@@ -254,6 +254,13 @@ export async function auditSpdxAndGenerateSbom(repoRoot, relFiles = null, opts =
         downloadLocation: 'NOASSERTION',
         licenseConcluded: 'MIT',
       },
+      {
+        name: 'nodejs-portable-runtime',
+        SPDXID: 'SPDXRef-Package-nodejs',
+        versionInfo: '24.x-locked',
+        downloadLocation: 'NOASSERTION',
+        licenseConcluded: 'MIT',
+      },
     ],
     files: fileEntries,
   };

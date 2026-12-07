@@ -27,3 +27,15 @@ third-party components:
    - License: MIT License (SPDX-License-Identifier: MIT)
    - Used as: Explicit/fallback Vulkan 1.3 software compute ICD when a host lacks
      a hardware Vulkan 1.3 GPU driver.
+
+5. Node.js Runtime (OpenJS Foundation and Node.js contributors)
+   - License: MIT License (SPDX-License-Identifier: MIT)
+   - Used in: Self-contained Windows x64 SDK CLI launcher (`toolchain/node/node.exe`)
+     for `tsfgc`, `tsfg-lsp`, `tsfg-dap`, and compiler service orchestration.
+   - Note: The shipping tsfg runtime (`tsfg-runtime.exe`, `tsfg-vm.exe`,
+     `tsfg_runtime.lib`, `tsfg_runtime.dll`) has ZERO runtime dependency on Node.js.
+
+6. Microsoft Visual C++ Runtime & Windows SDK Headers/Import Libraries
+   - License: Microsoft Software License Terms (Visual Studio Build Tools / Windows SDK)
+   - Used in: Self-contained Windows x64 AOT compilation and native linking
+     (`toolchain/msvc/`, `toolchain/winsdk/`).
