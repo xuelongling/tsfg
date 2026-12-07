@@ -23,7 +23,7 @@ followed by external-matrix R13/W7 **Certified Release**. See the
   - `tsfgc aot <file.ts> [--entry fn] [--mode exe|dll] [--profile debug|release] [--run]`
   - `tsfgc inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg>`
   - `tsfgc lsp` / `tsfgc dap` — live stdio JSON-RPC 2.0 Language Server (`tsfg-lsp`) and Debug Adapter Protocol (`tsfg-dap`) with VS Code extension in `tooling/vscode-tsfg/`.
-- **Standalone Windows x64 SDK Packager**: `npm run sdk:windows` (`eng/build-windows-sdk.mjs`) packages a self-contained portable Windows x64 SDK `.zip` containing native tools, static & dynamic runtime libraries, C headers, portable Node.js + Clang/LLD + MSVC/WinSDK AOT toolchain, Mesa Lavapipe Vulkan fallback, SDK documentation & examples ([Windows SDK Guide](docs/windows-sdk-guide.md)), PE32+ zero-compiler-dependency audit, full-repo SPDX 2.3 SBOM, `NOTICE`, SHA-256 manifest, and Ed25519 provenance signature.
+- **Standalone Windows x64 SDK Packager**: `npm run sdk:windows` (`eng/build-windows-sdk.mjs`) packages a self-contained portable Windows x64 SDK `.zip` containing native tools, static & dynamic runtime libraries, C headers, portable Node.js + Clang/LLD + MSVC/WinSDK AOT toolchain, Mesa Lavapipe Vulkan fallback, user-facing SDK documentation & examples ([SDK User Docs](docs/sdk/README.md)), PE32+ zero-compiler-dependency audit, full-repo SPDX 2.3 SBOM, `NOTICE`, SHA-256 manifest, and Ed25519 provenance signature.
 
 For the implemented Windows-host check driver, see
 [Windows development checks](docs/windows-development.md). It provides focused

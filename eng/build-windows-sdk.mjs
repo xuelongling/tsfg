@@ -67,15 +67,13 @@ const WINSDK_UM_CORE_LIBS = [
   'synchronization.lib',
 ];
 
-const SDK_DOC_FILES = [
-  'windows-sdk-guide.md',
-  'tsfg-architecture.md',
-  'r01-language-contract.md',
-  'core-aot-compiler.md',
-  'frontend-diagnostics-v1.md',
-  'query-tmeta.md',
-  'r13-release-and-rollback-runbook.md',
-  'tsfg-roadmap.md',
+const SDK_USER_DOC_FILES = [
+  'README.md',
+  'getting-started.md',
+  'language-guide.md',
+  'cli-and-project.md',
+  'embedding-c-abi.md',
+  'gpu-and-deployment.md',
 ];
 
 const SDK_README_MD = `<!-- SPDX-License-Identifier: MIT -->
@@ -93,7 +91,7 @@ Self-contained Windows x64 (\`windows-x86_64-msvc\`, baseline \`x86-64-v2\`) bin
 - \`stdlib/\` — \`tsfg-prelude.d.ts\` built-in language type & marker declarations
 - \`toolchain/\` — portable \`node/\`, \`llvm/\` (\`clang-cl.exe\`, \`lld-link.exe\`, builtins & headers), \`msvc/\`, and \`winsdk/\`
 - \`redist/lavapipe/\` — optional Mesa Lavapipe Vulkan 1.3 software compute fallback (\`vulkan-1.dll\`, \`vulkan_lvp.dll\`, \`lvp_icd.x86_64.json\`)
-- \`docs/\` — full developer guide, architecture, language contract, AOT design, diagnostics, release runbook, and ADRs
+- \`docs/\` — user documentation ([Documentation Index](docs/README.md))
 - \`examples/\` — runnable TypeScript (\`examples/hello/hello.ts\`) and C host (\`examples/c-host/main.c\`) samples
 - \`sdk-manifest.json\`, \`sdk-provenance.sig.json\`, \`spdx-sbom.json\`, \`LICENSE\`, \`NOTICE\`
 
@@ -110,7 +108,14 @@ bin\\tsfgc.cmd aot examples\\hello\\hello.ts --entry main --mode exe --profile r
 bin\\tsfg-runtime.exe --info
 \`\`\`
 
-For C/C++ static/dynamic embedding commands, C-ABI API reference, Vulkan Lavapipe setup, and environment variables, read [docs/windows-sdk-guide.md](docs/windows-sdk-guide.md).
+## Documentation
+
+- [Documentation Index](docs/README.md)
+- [Getting Started](docs/getting-started.md)
+- [Language & Type Guide](docs/language-guide.md)
+- [CLI & Project Workflow](docs/cli-and-project.md)
+- [C/C++ Embedding & ABI Reference](docs/embedding-c-abi.md)
+- [GPU Compute, Deployment & Verification](docs/gpu-and-deployment.md)
 `;
 
 const EXAMPLE_HELLO_TS = `// SPDX-License-Identifier: MIT
@@ -368,17 +373,13 @@ async function stageDocsAndExamples(sdkDir) {
   ];
 
   const copiedDocs = [];
-  for (const docFile of SDK_DOC_FILES) {
-    const src = path.join(REPO_ROOT, 'docs', docFile);
-    if (existsSync(src)) {
-      ops.push(cp(src, path.join(docsDst, docFile)));
-      copiedDocs.push(docFile);
+  for (const docFile of SDK_USER_DOC_FILES) {
+    const src = path.join(REPO_ROOT, 'docs', 'sdk', docFile);
+    if (!existsSync(src)) {
+      throw new Error(`sdk: required user doc missing: ${src}`);
     }
-  }
-
-  const adrSrc = path.join(REPO_ROOT, 'docs', 'adr');
-  if (existsSync(adrSrc)) {
-    ops.push(cp(adrSrc, path.join(docsDst, 'adr'), { recursive: true }));
+    ops.push(cp(src, path.join(docsDst, docFile)));
+    copiedDocs.push(docFile);
   }
 
   await Promise.all(ops);

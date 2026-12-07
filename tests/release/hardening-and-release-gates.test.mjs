@@ -123,14 +123,20 @@ test('R13 Standalone Unpacked Windows x64 Product SDK Clean-Directory E2E Proof 
       'redist/lavapipe/vulkan-1.dll',
       'redist/lavapipe/vulkan_lvp.dll',
       'redist/lavapipe/lvp_icd.x86_64.json',
-      'docs/windows-sdk-guide.md',
-      'docs/tsfg-architecture.md',
-      'docs/r01-language-contract.md',
+      'docs/README.md',
+      'docs/getting-started.md',
+      'docs/language-guide.md',
+      'docs/cli-and-project.md',
+      'docs/embedding-c-abi.md',
+      'docs/gpu-and-deployment.md',
       'examples/hello/hello.ts',
       'examples/c-host/main.c',
     ];
     for (const rel of requiredFiles) {
       assert.ok(existsSync(path.join(sdkRoot, rel)), `missing required SDK file: ${rel}`);
+    }
+    for (const forbiddenDevDoc of ['docs/tsfg-architecture.md', 'docs/r01-language-contract.md', 'docs/tsfg-roadmap.md', 'docs/adr']) {
+      assert.equal(existsSync(path.join(sdkRoot, forbiddenDevDoc)), false, `internal dev doc must not ship in SDK: ${forbiddenDevDoc}`);
     }
     assert.ok(built.zipPath && existsSync(built.zipPath), 'missing SDK .zip archive');
 
