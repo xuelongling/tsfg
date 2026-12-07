@@ -115,7 +115,13 @@ void scanExprEffects(const HirExpr *e, std::set<std::string> &effs, bool &mutArr
     if (e->op == "new") effs.insert("alloc");
   } else if (e->kind == "str_op") {
     effs.insert("managed_ref");
-    if (e->op == "concat" || e->op == "slice" || e->op == "to_string") effs.insert("alloc");
+    if (e->op == "concat" || e->op == "slice" || e->op == "to_string" ||
+        e->op == "toUpperCase" || e->op == "toLowerCase" || e->op == "trim" ||
+        e->op == "repeat" || e->op == "split") {
+      effs.insert("alloc");
+    }
+  } else if (e->kind == "seq" && e->op.rfind("console.", 0) == 0) {
+    effs.insert("host_call");
   } else if (e->kind == "arr_op" && isStructurallyMutatingArrOp(e->op)) {
     mutArr = true;
     effs.insert("alloc");

@@ -20,6 +20,7 @@ pub const bytecode = @import("tsfg-bytecode.zig");
 pub const vm = @import("tsfg-vm.zig");
 pub const gc = @import("gen-gc.zig");
 pub const core_rt = @import("tsfg-core-runtime.zig");
+pub const platform = @import("tsfg-platform.zig");
 pub const hot_reload = @import("hot-reload.zig");
 pub const ecs = @import("ecs-jobs.zig");
 pub const gpu = @import("vulkan-gpu.zig");
@@ -755,6 +756,32 @@ pub export fn tsfg_rt_string_slice(handle: ?*anyopaque, s_raw: ?*anyopaque, star
     };
 }
 
+pub export fn tsfg_rt_string_to_case(handle: ?*anyopaque, s_raw: ?*anyopaque, to_upper: i32) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    var s_slot: ?*gc.GcObject = unwrapObj(s_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return null;
+    };
+    return eng.rt.stringCaseConvert(&s_slot, to_upper != 0) catch |err| {
+        eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
+        return null;
+    };
+}
+
+pub export fn tsfg_rt_console_write(handle: ?*anyopaque, str_raw: ?*anyopaque, level: i32) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code != TRAP_NONE) return;
+    if (unwrapObj(str_raw)) |obj| {
+        if (obj.kind == .string_obj) {
+            platform.writeConsole(level, obj.bytes);
+            platform.writeConsole(level, "\n");
+            return;
+        }
+    }
+    platform.writeConsole(level, "\n");
+}
+
 pub export fn tsfg_rt_string_to_strict_view(handle: ?*anyopaque, str_raw: ?*anyopaque, out_view: ?*TsfgStringView) callconv(.c) i32 {
     const eng = unwrapEngine(handle) orelse return TRAP_INVALID_HANDLE;
     const obj = unwrapObj(str_raw) orelse {
@@ -1306,6 +1333,8 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .enter_nested_budget = &tsfg_rt_enter_nested_budget,
     .leave_nested_budget = &tsfg_rt_leave_nested_budget,
     .call_hot_local = &tsfg_rt_call_hot_local,
+    .string_to_case = &tsfg_rt_string_to_case,
+    .console_write = &tsfg_rt_console_write,
 };
 
 // ============================================================================

@@ -171,6 +171,8 @@ uint32_t tsfg_rt_string_len(void* str);
 uint32_t tsfg_rt_string_char_code_at(TsfgEngineHandle eng, void* str, uint32_t idx);
 void* tsfg_rt_string_concat(TsfgEngineHandle eng, void* a, void* b);
 void* tsfg_rt_string_slice(TsfgEngineHandle eng, void* s, int32_t start, int32_t end);
+void* tsfg_rt_string_to_case(TsfgEngineHandle eng, void* s, int32_t to_upper);
+void tsfg_rt_console_write(TsfgEngineHandle eng, void* str, int32_t level);
 int32_t tsfg_rt_string_to_strict_view(TsfgEngineHandle eng, void* str, TsfgStringView* out_view);
 void* tsfg_rt_val_to_string_parts(TsfgEngineHandle eng, uint16_t tag, uint64_t payload);
 void* tsfg_rt_val_to_string(TsfgEngineHandle eng, TsfgVal val);
@@ -294,6 +296,8 @@ typedef struct TsfgHostApi {
     uint32_t (*enter_nested_budget)(TsfgEngineHandle eng, uint64_t fuel, uint32_t rem_depth);
     void     (*leave_nested_budget)(TsfgEngineHandle eng, uint32_t prev_max_depth);
     int32_t  (*call_hot_local)(TsfgEngineHandle eng, TsfgHotNativeFn fn_ptr, void* env_obj, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
+    void*    (*string_to_case)(TsfgEngineHandle eng, void* s, int32_t to_upper);
+    void     (*console_write)(TsfgEngineHandle eng, void* str, int32_t level);
 } TsfgHostApi;
 
 #ifdef __cplusplus

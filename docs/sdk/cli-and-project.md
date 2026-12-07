@@ -10,24 +10,31 @@ SDK 提供统一的开发者 CLI `bin\tsfgc.cmd` 以及独立的生产运行时 
 bin\tsfgc.cmd <command> [options]
 ```
 
-### 1.1 `tsfgc run` — 解释执行单个 `.ts` 文件
+### 1.1 `tsfgc run` — 解释执行单个 `.ts` 文件或预编译 `.tbc` 字节码
 
 ```cmd
-bin\tsfgc.cmd run <file.ts> [--entry <fn>] [--args a,b] [--fuel N] [--profile-trace <path>] [--breakpoint-pc N]
+bin\tsfgc.cmd run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]
 ```
 
 | 参数 | 说明 |
 | --- | --- |
-| `--entry <fn>` | 指定入口导出函数名，默认为 `main` |
-| `--args a,b` | 逗号分隔的实参列表（支持类型前缀，见下节） |
-| `--fuel N` | 指定最大执行燃料步数，超限时触发燃料 Trap |
-| `--profile-trace <path>` | 输出 Chrome Trace 兼容的 JSON 性能采样文件 |
+| `--entry <fn>` | 指定入口导出函数名（或 `.tbc` 函数序号），默认为 `main` |
+| `--args a,b` | 逗号分隔的实参列表（支持类型前缀并校验形参类型，见下节） |
+| `--fuel N` | 指定最大执行燃料步数（默认 `100000`），超限时触发 `r01-t-fuel` Trap |
+| `--profile-trace <path>` | 输出 Chrome Trace 兼容的 JSON 性能采样文件（成功与 Trap 路径均落盘） |
 | `--breakpoint-pc N` | 在指定字节码 PC 位置触发断点并返回调试状态 |
 
-**`--args` 参数语法**：
-- 裸整数默认解析为 `i32`（如 `6,4`、`-12`）
-- 显式类型前缀：`i64:100`、`u32:42`、`f32:1.5`、`f64:3.14`、`string:hello`
-- 关键字：`true`、`false`、`null`、`undefined`
+**`--args` 参数语法与类型校验**：
+- 裸整数（如 `6,4`、`-12`）自动按目标形参整数类型检查范围并绑定；裸小数仅可绑定到浮点形参。
+- 显式类型前缀：`i8:`、`i16:`、`i32:`、`i64:`、`isize:`、`u8:`、`u16:`、`u32:`、`u64:`、`usize:`、`f16:`、`f32:`、`f64:`、`bool:`、`string:`。
+- 关键字：`true`、`false`、`null`、`undefined`。
+- 若显式前缀与入口函数静态形参类型不匹配或整数字面量越界，CLI 返回 `{"status":"reject","code":"r05-arg-type-mismatch",...}` 并以退出码 `2` 结束，不做静默截断。
+
+**结果 JSON 字段与退出码**：
+- 退出码：`0` 表示执行成功（`status: "ok"`）；`2` 表示用法错误、编译拒绝、参数类型不匹配、运行期 Trap 或未捕获异常。
+- 若脚本调用 `console.log(...)`，输出行会先写入 `stdout`，最后一行仍为完整结果 JSON 对象；`console.warn`/`console.error` 写入 `stderr`。
+- 结果字段按 `tag`（见 `include\tsfg_runtime.h` 中 `TsfgValTag`）解释：`i32`/`u32` 为 32 位整数视图，`i64Str`/`u64Str` 为无损十进制 64 位整数字符串（避免 JSON 超过 $2^{53}$ 的精度损失），`f32Bits`/`f64Bits` 为 IEEE-754 十六进制位模式，`bool` 为布尔值，`str` 为字符串内容，`fuelConsumed` 为本次请求消耗的燃料步数。
+- Trap 时 VM 与 AOT 统一输出 `status: "trap"`、`code: "r01-t-*"`（对照表见 `contracts\traps.json`）与 `fuelConsumed`。
 
 ### 1.2 `tsfgc aot` — 编译为原生可执行文件或动态库
 
@@ -60,10 +67,10 @@ bin\tsfgc.cmd build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot
 ### 1.4 `tsfgc inspect` — 检查编译产物
 
 ```cmd
-bin\tsfgc.cmd inspect <artifact.tbc | .tmeta | .tsfgabi | .tpkg>
+bin\tsfgc.cmd inspect <artifact.tbc | .tmeta | .tsfgabi | .tpkg | .d.ts>
 ```
 
-以 JSON 格式打印字节码函数表与指令统计、组件/系统元数据、ABI 摘要或 `.tpkg` 导出清单。
+以 JSON 格式打印字节码函数表与指令统计、组件/系统元数据、ABI 摘要、`.tpkg` 导出清单或 `.d.ts` 导出摘要。
 
 ### 1.5 `tsfgc lsp` / `tsfgc dap` / `tsfgc service`
 
@@ -116,7 +123,7 @@ bin\tsfgc.cmd help
 | `entries` | 是 | 参与编译的 `.ts` 源文件相对路径列表 |
 | `entryFile` | 否 | 指定主入口文件（默认取 `entries` 第一项） |
 | `entryFunction` | 否 | 指定默认导出入口函数 |
-| `dependencies` | 否 | 依赖的预编译 `.tpkg` 本地包列表 |
+| `dependencies` | 否 | 依赖的预编译 `.tpkg` 本地包列表（使用 `path` 指定包路径，同时兼容旧字段名 `packagePath`） |
 | `components` / `systems` | 否 | 可选覆盖项；省略时编译器自动从源码的 `@component`/`@system` 声明提取 |
 
 ## 3. 独立运行时 `tsfg-runtime.exe` 用法
@@ -131,9 +138,17 @@ bin\tsfg-runtime.exe --version
 :: 校验字节码合法性
 bin\tsfg-runtime.exe --verify .\dist\my_game.tbc
 
-:: 直接运行指定索引函数（可选 --init-fns、--args、--frames、--profile-trace）
+:: 直接运行指定函数（支持导出函数名或数字序号；可选 --init-fns、--args、--frames、--profile-trace）
+bin\tsfg-runtime.exe --run .\dist\my_game.tbc main --args 6,4
 bin\tsfg-runtime.exe --run .\dist\my_game.tbc 0 --args 6,4
 
 :: 启动持久化 JSON-RPC 宿主会话（支持热更新、回滚、断点与 Schema 迁移事务）
 bin\tsfg-runtime.exe --serve .\dist\my_game.tbc
 ```
+
+> 底层解释器 `bin\tsfg-vm.exe` 从 `stdin` 读取 `.tbc` 二进制流（如 `type .\dist\my_game.tbc | bin\tsfg-vm.exe --run 0`），运行 `bin\tsfg-vm.exe --help` 查看完整选项。
+>
+> 如需离线自检随包一致性语料，可执行：
+> ```cmd
+> "%SDK%\toolchain\node\node.exe" "%SDK%\tooling\conformance\run-conformance.mjs"
+> ```

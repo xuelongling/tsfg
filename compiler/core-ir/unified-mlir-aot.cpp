@@ -698,6 +698,8 @@ struct MlirModuleBuilder {
       declareExtern("tsfg_rt_string_char_code_at", i32Ty, {ptrTy, ptrTy, i32Ty});
       declareExtern("tsfg_rt_string_concat", ptrTy, {ptrTy, ptrTy, ptrTy});
       declareExtern("tsfg_rt_string_slice", ptrTy, {ptrTy, ptrTy, i32Ty, i32Ty});
+      declareExtern("tsfg_rt_string_to_case", ptrTy, {ptrTy, ptrTy, i32Ty});
+      declareExtern("tsfg_rt_console_write", voidTy, {ptrTy, ptrTy, i32Ty});
       declareExtern("tsfg_rt_val_to_string_parts", ptrTy, {ptrTy, i16Ty, i64Ty});
       declareExtern("tsfg_rt_alloc_env", ptrTy, {ptrTy, i32Ty, ptrTy});
       declareExtern("tsfg_rt_alloc_closure", ptrTy, {ptrTy, i32Ty, ptrTy});
@@ -800,6 +802,8 @@ struct MlirModuleBuilder {
       declareExtern("tsfg_eng_str_len", i32Ty, {ptrTy, i64Ty});
       declareExtern("tsfg_eng_str_concat", i64Ty, {ptrTy, i64Ty, i64Ty});
       declareExtern("tsfg_eng_str_slice", i64Ty, {ptrTy, i64Ty, i32Ty, i32Ty});
+      declareExtern("tsfg_eng_str_to_case", i64Ty, {ptrTy, i64Ty, i32Ty});
+      declareExtern("tsfg_eng_console_write", voidTy, {ptrTy, i64Ty, i32Ty});
       declareExtern("tsfg_eng_str_char_code_at", i32Ty, {ptrTy, i64Ty, i32Ty});
       declareExtern("tsfg_eng_val_to_string", i64Ty, {ptrTy, i16Ty, i64Ty});
     }
@@ -2004,6 +2008,29 @@ struct MlirModuleBuilder {
       auto h = mb.callRet("tsfg_eng_str_slice", mb.i64Ty, {engArg, s.pay, st32, en32});
       emitCheckTrapOrExc();
       return {mb.cI16(TAG_STRING), h};
+    }
+
+    BoxedVal emitStrToCaseSlot(const LocalSlot &sSlot, bool toUpper) {
+      BoxedVal s = loadSlot(sSlot);
+      auto flag = mb.cI32(toUpper ? 1 : 0);
+      if (mb.isTsfgRt) {
+        auto p = mb.callRet("tsfg_rt_string_to_case", mb.ptrTy, {engArg, mb.payToPtr(s.pay), flag});
+        emitCheckTrapOrExc();
+        return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
+      }
+      auto h = mb.callRet("tsfg_eng_str_to_case", mb.i64Ty, {engArg, s.pay, flag});
+      emitCheckTrapOrExc();
+      return {mb.cI16(TAG_STRING), h};
+    }
+
+    void emitConsoleWriteSlot(const LocalSlot &strSlot, int32_t level) {
+      BoxedVal s = loadSlot(strSlot);
+      auto lvl = mb.cI32(level);
+      if (mb.isTsfgRt) {
+        mb.callVoid("tsfg_rt_console_write", {engArg, mb.payToPtr(s.pay), lvl});
+      } else {
+        mb.callVoid("tsfg_eng_console_write", {engArg, s.pay, lvl});
+      }
     }
 
     BoxedVal emitValToStringBoxed(BoxedVal v) {
@@ -3840,6 +3867,67 @@ struct MlirModuleBuilder {
             mb.b.setInsertionPointToStart(sliceB);
             return emitStrSliceSlot(sSlot, mb.payToI32(loadSlot(stSlot).pay), mb.payToI32(loadSlot(enSlot).pay));
           }
+          if (e->op == "toUpperCase") {
+            return emitStrToCaseSlot(sSlot, true);
+          }
+          if (e->op == "toLowerCase") {
+            return emitStrToCaseSlot(sSlot, false);
+          }
+          if (e->op == "split") {
+            auto outArr = rootVal(emitAllocEmptyArray(), "string[]");
+            if (e->args.empty() || !e->args[0] || e->args[0]->kind == "undef") {
+              emitArrayPushSlot(outArr, loadSlot(sSlot));
+              return loadSlot(outArr);
+            }
+            auto sepSlot = rootVal(lowerExpr(e->args[0].get()), "string");
+            auto sLen = emitStrLenVal(loadSlot(sSlot));
+            auto sepLen = emitStrLenVal(loadSlot(sepSlot));
+            auto posSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            auto isEmptySep = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, sepLen, mb.cI32(0));
+            auto *charHdr = createBlock();
+            auto *charBody = createBlock();
+            auto *loopHdr = createBlock();
+            auto *loopFound = createBlock();
+            auto *loopTail = createBlock();
+            auto *doneB = createBlock();
+            mlir::cf::CondBranchOp::create(mb.b, loc(), isEmptySep, charHdr, loopHdr);
+
+            // Empty separator: split by UTF-16 code units
+            mb.b.setInsertionPointToStart(charHdr);
+            emitFuelCheck(2);
+            auto curCharPos = mb.payToI32(loadSlot(posSlot).pay);
+            auto hasMoreChar = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, curCharPos, sLen);
+            mlir::cf::CondBranchOp::create(mb.b, loc(), hasMoreChar, charBody, doneB);
+            mb.b.setInsertionPointToStart(charBody);
+            auto nextCharPos = mlir::arith::AddIOp::create(mb.b, loc(), curCharPos, mb.cI32(1));
+            auto chPart = emitStrSliceSlot(sSlot, curCharPos, nextCharPos);
+            emitArrayPushSlot(outArr, chPart);
+            storeSlot(posSlot, {mb.cI16(TAG_I32), mb.i32ToPay(nextCharPos)});
+            mlir::cf::BranchOp::create(mb.b, loc(), charHdr);
+
+            // Non-empty separator
+            mb.b.setInsertionPointToStart(loopHdr);
+            emitFuelCheck(2);
+            auto curPos = mb.payToI32(loadSlot(posSlot).pay);
+            auto foundBox = emitStrSearchImpl(sSlot, sepSlot, curPos, false, false);
+            auto foundIdx = mb.payToI32(foundBox.pay);
+            auto notFound = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, foundIdx, mb.cI32(-1));
+            mlir::cf::CondBranchOp::create(mb.b, loc(), notFound, loopTail, loopFound);
+            mb.b.setInsertionPointToStart(loopFound);
+            auto segPart = emitStrSliceSlot(sSlot, curPos, foundIdx);
+            emitArrayPushSlot(outArr, segPart);
+            auto advPos = mlir::arith::AddIOp::create(mb.b, loc(), foundIdx, sepLen);
+            storeSlot(posSlot, {mb.cI16(TAG_I32), mb.i32ToPay(advPos)});
+            mlir::cf::BranchOp::create(mb.b, loc(), loopHdr);
+            mb.b.setInsertionPointToStart(loopTail);
+            auto tailPart = emitStrSliceSlot(sSlot, curPos, sLen);
+            emitArrayPushSlot(outArr, tailPart);
+            mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+
+            mb.b.setInsertionPointToStart(doneB);
+            return loadSlot(outArr);
+          }
+          mb.error = "[unified-mlir-unsupported-expr] unsupported string op '" + e->op + "'";
           return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         });
       }
@@ -4802,6 +4890,59 @@ struct MlirModuleBuilder {
       }
 
       if (e->kind == "seq") {
+        if (e->op.rfind("console.", 0) == 0) {
+          int32_t level = (e->op == "console.warn") ? 1
+                          : (e->op == "console.error" || e->op == "console.assert") ? 2 : 0;
+          if (e->op == "console.assert") {
+            size_t argStart = 0;
+            mlir::Block *failB = nullptr;
+            mlir::Block *doneB = nullptr;
+            if (!e->args.empty()) {
+              BoxedVal condVal = lowerExpr(e->args[0].get());
+              mlir::Value truthy = toCondI1(condVal);
+              failB = createBlock();
+              doneB = createBlock();
+              mlir::cf::CondBranchOp::create(mb.b, loc(), truthy, doneB, failB);
+              mb.b.setInsertionPointToStart(failB);
+              argStart = 1;
+            }
+            if (argStart >= e->args.size()) {
+              auto msgSlot = rootVal(emitMakeStrLit("Assertion failed"), "string");
+              emitConsoleWriteSlot(msgSlot, level);
+            } else {
+              auto msgSlot = rootVal(emitMakeStrLit("Assertion failed:"), "string");
+              auto spSlot = rootVal(emitMakeStrLit(" "), "string");
+              for (size_t i = argStart; i < e->args.size(); ++i) {
+                auto av = lowerExpr(e->args[i].get());
+                auto asSlot = rootVal(emitValToStringBoxed(av), "string");
+                storeSlot(msgSlot, emitStrConcatSlots(msgSlot, spSlot));
+                storeSlot(msgSlot, emitStrConcatSlots(msgSlot, asSlot));
+              }
+              emitConsoleWriteSlot(msgSlot, level);
+            }
+            if (doneB) {
+              mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+              mb.b.setInsertionPointToStart(doneB);
+            }
+          } else {
+            if (e->args.empty()) {
+              auto msgSlot = rootVal(emitMakeStrLit(""), "string");
+              emitConsoleWriteSlot(msgSlot, level);
+            } else {
+              auto spSlot = rootVal(emitMakeStrLit(" "), "string");
+              auto firstStr = emitValToStringBoxed(lowerExpr(e->args[0].get()));
+              auto msgSlot = rootVal(firstStr, "string");
+              for (size_t i = 1; i < e->args.size(); ++i) {
+                auto av = lowerExpr(e->args[i].get());
+                auto asSlot = rootVal(emitValToStringBoxed(av), "string");
+                storeSlot(msgSlot, emitStrConcatSlots(msgSlot, spSlot));
+                storeSlot(msgSlot, emitStrConcatSlots(msgSlot, asSlot));
+              }
+              emitConsoleWriteSlot(msgSlot, level);
+            }
+          }
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        }
         BoxedVal last{mb.cI16(TAG_UNDEF), mb.cI64(0)};
         for (const auto &a : e->args) last = lowerExpr(a.get());
         return last;

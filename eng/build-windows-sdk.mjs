@@ -168,6 +168,8 @@ async function ensureRuntimeBinaries(opts = {}) {
     path.join(REPO_ROOT, 'runtime', 'tsfg-runtime.zig'),
     path.join(REPO_ROOT, 'runtime', 'tsfg-platform.zig'),
     path.join(REPO_ROOT, 'runtime', 'tsfg-vm.zig'),
+    path.join(REPO_ROOT, 'runtime', 'tsfg-bytecode.zig'),
+    path.join(REPO_ROOT, 'runtime', 'tsfg-core-runtime.zig'),
   ];
   const runtimeCliSources = [
     path.join(REPO_ROOT, 'runtime', 'tsfg-runtime-cli.zig'),

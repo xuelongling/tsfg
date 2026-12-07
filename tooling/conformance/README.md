@@ -2,7 +2,13 @@
 
 # Conformance Corpus validation
 
-The [R01 foundation acceptance entry](../../tests/r01/README.md) runs the complete
+For standalone SDK execution, run the bundled conformance starter corpus (`sdk-corpus.json`):
+
+```cmd
+toolchain\node\node.exe tooling\conformance\run-conformance.mjs
+```
+
+In a full source repository checkout, the [R01 foundation acceptance entry](../../tests/r01/README.md) runs the complete
 engineering fixture, maps all twelve spec scenarios and records repeatability
 and source/oracle integrity. Its pass is separate from actual language execution
 and full Roadmap R01 maturity.

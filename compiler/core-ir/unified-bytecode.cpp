@@ -181,6 +181,8 @@ enum Op : uint8_t {
   OP_INSTANCEOF_OP = 151,
   OP_ECS_COL_GET = 152,
   OP_ECS_COL_SET = 153,
+  OP_STR_TO_CASE = 154,
+  OP_CONSOLE_LOG = 155,
 };
 
 struct RawOp {
@@ -508,7 +510,7 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, std:
     errOut = "[unified-bc-verify] function '" + fn.name + "' register count out of bounds: " + std::to_string(fn.regCount);
     return false;
   }
-  const uint8_t maxOp = (wireVer >= 3) ? 153 : 105;
+  const uint8_t maxOp = (wireVer >= 3) ? 155 : 105;
   const uint32_t n = static_cast<uint32_t>(fn.ops.size());
   for (uint32_t pc = 0; pc < n; ++pc) {
     const auto &ins = fn.ops[pc];
@@ -2603,7 +2605,64 @@ struct ModuleCompiler {
           patchJump(brTrailBreak2, trailDone);
           emit(OP_STR_SLICE, dst, s, st, static_cast<int32_t>(en), sp);
           nextReg = mark;
+        } else if (e->op == "toUpperCase") {
+          emit(OP_STR_TO_CASE, dst, s, 0, 1, sp);
+        } else if (e->op == "toLowerCase") {
+          emit(OP_STR_TO_CASE, dst, s, 0, 0, sp);
+        } else if (e->op == "split") {
+          uint16_t sep = (!e->args.empty() && e->args[0] && e->args[0]->kind != "undef")
+                             ? compileExpr(e->args[0].get())
+                             : 0xFFFF;
+          emit(OP_ARRAY_NEW, dst, 0, 0, 0, sp);
+          if (sep == 0xFFFF) {
+            emitArrayPushVal(dst, dst, s, sp);
+          } else {
+            uint16_t mark = nextReg;
+            uint16_t sLen = allocReg(), sepLen = allocReg(), zero = allocReg(), one = allocReg();
+            uint16_t pos = allocReg(), found = allocReg(), nextPos = allocReg(), part = allocReg();
+            uint16_t cmp = allocReg(), notCmp = allocReg(), negOne = allocReg(), pushTmp = allocReg();
+            emit(OP_STR_LEN, sLen, s, 0, 0, sp);
+            emit(OP_STR_LEN, sepLen, sep, 0, 0, sp);
+            emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+            emit(OP_CONST_I32, one, 0, 0, 1, sp);
+            emit(OP_CONST_I32, negOne, 0, 0, -1, sp);
+            emit(OP_STRICT_EQ, cmp, sepLen, zero, 0, sp);
+            size_t brEmptySep = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+            // Non-empty separator loop
+            emit(OP_MOV, pos, zero, 0, 0, sp);
+            uint32_t loopHdr = curPc();
+            emit(OP_FUEL, 0, 2, 0, 0, sp);
+            emitStrIndexOfImpl(found, s, sep, pos, false, false, sp);
+            emit(OP_STRICT_EQ, cmp, found, negOne, 0, sp);
+            size_t brNotFound = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+            emit(OP_STR_SLICE, part, s, pos, static_cast<int32_t>(found), sp);
+            emitArrayPushVal(pushTmp, dst, part, sp);
+            emit(OP_ADD_I32, pos, found, sepLen, 0, sp);
+            emit(OP_BR, 0, 0, 0, static_cast<int32_t>(loopHdr), sp);
+            patchJump(brNotFound, curPc());
+            emit(OP_STR_SLICE, part, s, pos, static_cast<int32_t>(sLen), sp);
+            emitArrayPushVal(pushTmp, dst, part, sp);
+            size_t brDone1 = emit(OP_BR, 0, 0, 0, 0, sp);
+            // Empty separator: split into single UTF-16 code units
+            patchJump(brEmptySep, curPc());
+            emit(OP_MOV, pos, zero, 0, 0, sp);
+            uint32_t charHdr = curPc();
+            emit(OP_FUEL, 0, 2, 0, 0, sp);
+            emit(OP_LT_I32, cmp, pos, sLen, 0, sp);
+            emit(OP_BOOL_NOT, notCmp, cmp, 0, 0, sp);
+            size_t brCharDone = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
+            emit(OP_ADD_I32, nextPos, pos, one, 0, sp);
+            emit(OP_STR_SLICE, part, s, pos, static_cast<int32_t>(nextPos), sp);
+            emitArrayPushVal(pushTmp, dst, part, sp);
+            emit(OP_MOV, pos, nextPos, 0, 0, sp);
+            emit(OP_BR, 0, 0, 0, static_cast<int32_t>(charHdr), sp);
+            uint32_t donePc = curPc();
+            patchJump(brDone1, donePc);
+            patchJump(brCharDone, donePc);
+            nextReg = mark;
+          }
         } else {
+          error = "r05-bytecode-unsupported-expr: unsupported string op '" + e->op + "'";
           emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
         }
         if (e->optional) finishOptNullCheck(dst, optBrs, sp);
@@ -3299,6 +3358,64 @@ struct ModuleCompiler {
         return dst;
       }
       if (e->kind == "seq") {
+        if (e->op.rfind("console.", 0) == 0) {
+          int32_t level = (e->op == "console.warn") ? 1
+                          : (e->op == "console.error" || e->op == "console.assert") ? 2 : 0;
+          uint16_t mark = nextReg;
+          if (e->op == "console.assert") {
+            size_t argStart = 0;
+            size_t brPass = SIZE_MAX;
+            if (!e->args.empty()) {
+              uint16_t condVal = compileExpr(e->args[0].get());
+              brPass = emit(OP_COND_BR, 0, condVal, 0, 0, sp);
+              argStart = 1;
+            }
+            uint16_t msg = allocReg();
+            if (argStart >= e->args.size()) {
+              emit(OP_CONST_STR, msg, 0, 0, static_cast<int32_t>(mc.internStrUtf8("Assertion failed")), sp);
+            } else {
+              emit(OP_CONST_STR, msg, 0, 0, static_cast<int32_t>(mc.internStrUtf8("Assertion failed:")), sp);
+              uint16_t spStr = allocReg();
+              emit(OP_CONST_STR, spStr, 0, 0, static_cast<int32_t>(mc.internStrUtf8(" ")), sp);
+              for (size_t i = argStart; i < e->args.size(); ++i) {
+                uint16_t av = compileExpr(e->args[i].get());
+                uint16_t as = allocReg();
+                if (mc.isV3) emit(OP_STR_TO_STRING, as, av, 0, 0, sp);
+                else emit(OP_MOV, as, av, 0, 0, sp);
+                emit(OP_STR_CONCAT, msg, msg, spStr, 0, sp);
+                emit(OP_STR_CONCAT, msg, msg, as, 0, sp);
+              }
+            }
+            emit(OP_CONSOLE_LOG, 0, msg, 0, level, sp);
+            if (brPass != SIZE_MAX) patchJump(brPass, curPc());
+          } else {
+            uint16_t msg = allocReg();
+            if (e->args.empty()) {
+              emit(OP_CONST_STR, msg, 0, 0, static_cast<int32_t>(mc.internStrUtf8("")), sp);
+            } else {
+              uint16_t spStr = allocReg();
+              if (e->args.size() > 1) {
+                emit(OP_CONST_STR, spStr, 0, 0, static_cast<int32_t>(mc.internStrUtf8(" ")), sp);
+              }
+              for (size_t i = 0; i < e->args.size(); ++i) {
+                uint16_t av = compileExpr(e->args[i].get());
+                uint16_t as = allocReg();
+                if (mc.isV3) emit(OP_STR_TO_STRING, as, av, 0, 0, sp);
+                else emit(OP_MOV, as, av, 0, 0, sp);
+                if (i == 0) {
+                  emit(OP_MOV, msg, as, 0, 0, sp);
+                } else {
+                  emit(OP_STR_CONCAT, msg, msg, spStr, 0, sp);
+                  emit(OP_STR_CONCAT, msg, msg, as, 0, sp);
+                }
+              }
+            }
+            emit(OP_CONSOLE_LOG, 0, msg, 0, level, sp);
+          }
+          nextReg = mark;
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
         if (e->args.empty()) {
           emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
         } else {
@@ -3994,7 +4111,14 @@ bool emitUnifiedBytecode(const HirProgram &prog, const VerifiedEffects &effects,
   llvm::json::Array initIndices;
   for (const auto &initId : prog.initOrder) {
     auto fit = prog.fnIndexById.find(initId);
-    if (fit != prog.fnIndexById.end()) initIndices.push_back(static_cast<int64_t>(fit->second));
+    if (fit != prog.fnIndexById.end()) {
+      const auto &cf = compiledFns[fit->second];
+      bool isEmptyStub = (cf.ops.size() == 2 && cf.ops[0].op == OP_FUEL && cf.ops[1].op == OP_RET) ||
+                         (cf.ops.size() == 3 && cf.ops[0].op == OP_FUEL && cf.ops[1].op == OP_CONST_UNDEF &&
+                          cf.ops[2].op == OP_RET);
+      if (isEmptyStub) continue;
+      initIndices.push_back(static_cast<int64_t>(fit->second));
+    }
   }
 
   llvm::json::Array fnsArr;

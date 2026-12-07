@@ -2991,6 +2991,33 @@ pub const VmInstance = struct {
                     if (self.failed) return TypedVal.undef();
                     pc += 1;
                 },
+                .str_to_case => {
+                    var s_slot: ?*gc_mod.GcObject = getStringObj(regs[ins.a]) orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-strings", span);
+                        return TypedVal.undef();
+                    };
+                    const converted = self.rt.stringCaseConvert(&s_slot, ins.imm32 != 0) catch {
+                        self.setAbort("r05-execution-abort-oom", span);
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = TypedVal.fromStringObj(converted);
+                    self.maybeGcSafepoint(false, span);
+                    pc += 1;
+                },
+                .console_log => {
+                    if (getStringObj(regs[ins.a])) |sobj| {
+                        platform.writeConsole(ins.imm32, sobj.bytes);
+                        platform.writeConsole(ins.imm32, "\n");
+                    } else {
+                        const tmp = self.formatValToString(regs[ins.a], span);
+                        if (self.failed) return TypedVal.undef();
+                        if (getStringObj(tmp)) |ts| {
+                            platform.writeConsole(ins.imm32, ts.bytes);
+                            platform.writeConsole(ins.imm32, "\n");
+                        }
+                    }
+                    pc += 1;
+                },
                 .typeof_op => {
                     const v = regs[ins.a];
                     const tname: []const u8 = switch (v.tag) {

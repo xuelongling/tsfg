@@ -3229,7 +3229,11 @@ export async function buildTsfgProject(projectDir, opts = {}) {
   const depHirVirtualFiles = [];
   const depRewriteSpecs = [];
   for (const dep of [...(manifest.dependencies ?? [])].sort((a, b) => a.name.localeCompare(b.name))) {
-    const pkgPath = path.isAbsolute(dep.packagePath) ? dep.packagePath : path.resolve(projectDir, dep.packagePath);
+    const depRelPath = dep.path ?? dep.packagePath;
+    if (typeof depRelPath !== 'string' || depRelPath.length === 0) {
+      throw new TypeError(`r12-dep-path-missing: dependency '${dep.name}' requires a non-empty string 'path' (or 'packagePath')`);
+    }
+    const pkgPath = path.isAbsolute(depRelPath) ? depRelPath : path.resolve(projectDir, depRelPath);
     const raw = await readFile(pkgPath);
     const loaded = loadLocalPackage(raw, {
       abiHash: dep.expectedAbiHash,
@@ -3348,12 +3352,22 @@ export async function buildTsfgProject(projectDir, opts = {}) {
     const zigBindings = generateZigBindings(abiArtifact.payload);
     const baseDts = generateTsDeclarations(abiArtifact.payload);
 
+    // Compute relative virtual module specifier from `/src/${sourceRel}` to `/src/${relTarget}`
+    const resolveDepRelTarget = (sourceRel, relTarget) => {
+      const fromDir = path.posix.dirname(`/src/${String(sourceRel ?? '').replace(/\\/g, '/')}`);
+      const depAbs = `/src/${String(relTarget ?? '').replace(/^\.\//, '')}`;
+      let rel = path.posix.relative(fromDir, depAbs);
+      if (!rel.startsWith('.')) rel = `./${rel}`;
+      return rel;
+    };
+
     // Rewrite bare `.tpkg` import specifiers for Go `--tsfg-hir-v1` type-checking
-    const rewriteBareDepPaths = (text) => {
+    const rewriteBareDepPaths = (text, sourceRel = '') => {
       let cur = text;
       for (const spec of depRewriteSpecs) {
         const escaped = spec.pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        cur = cur.replace(new RegExp(`(from\\s+['"])${escaped}(['"])`, 'g'), `$1${spec.relTarget}$2`);
+        const target = resolveDepRelTarget(sourceRel, spec.relTarget);
+        cur = cur.replace(new RegExp(`(from\\s+['"])${escaped}(['"])`, 'g'), `$1${target}$2`);
       }
       return cur;
     };
@@ -3366,7 +3380,7 @@ export async function buildTsfgProject(projectDir, opts = {}) {
     let genericTemplates = [];
 
     if (compileRealTs) {
-      const hirSources = sources.map((s) => ({ ...s, text: rewriteBareDepPaths(s.text) }));
+      const hirSources = sources.map((s) => ({ ...s, text: rewriteBareDepPaths(s.text, s.rel) }));
       const rootVirtualPath = `/src/${primarySource.rel}`;
       const hirFiles = [
         ...hirSources.map((s) => ({ path: `/src/${s.rel}`, content: s.text })),
@@ -3567,10 +3581,16 @@ export async function buildTsfgProject(projectDir, opts = {}) {
           mangledByTemplate: mangledByDepTemplate.get(r.depName),
         }));
 
-      const concreteConsumerFiles = rewrittenConsumerTexts.map((s) => ({
-        path: `/src/${s.rel}`,
-        content: rewriteDepImportsForConcrete(s.text, depPlans),
-      }));
+      const concreteConsumerFiles = rewrittenConsumerTexts.map((s) => {
+        const perSourceDepPlans = depPlans.map((p) => ({
+          ...p,
+          relTarget: resolveDepRelTarget(s.rel, p.relTarget),
+        }));
+        return {
+          path: `/src/${s.rel}`,
+          content: rewriteDepImportsForConcrete(s.text, perSourceDepPlans),
+        };
+      });
 
       const dtsOnlyRecords = loadedPkgRecords.filter((r) => r.hasDtsOnly);
       const dtsRelTargets = dtsOnlyRecords.map((r) => r.relTarget);

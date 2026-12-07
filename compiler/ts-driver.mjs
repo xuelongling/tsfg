@@ -7,6 +7,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
+import { inspectTbcBytecode } from '../tooling/debugger/inspector-debugger.mjs';
 import {
   REPO_ROOT,
   resolveCoreIrExe,
@@ -335,6 +336,190 @@ export function compileTsSourceToR05Bytecode(sourceText, opts = {}) {
   );
 }
 
+const INT_TYPE_RANGES = {
+  i8: [-128n, 127n],
+  i16: [-32768n, 32767n],
+  i32: [-2147483648n, 2147483647n],
+  i64: [-9223372036854775808n, 9223372036854775807n],
+  isize: [-9223372036854775808n, 9223372036854775807n],
+  u8: [0n, 255n],
+  u16: [0n, 65535n],
+  u32: [0n, 4294967295n],
+  u64: [0n, 18446744073709551615n],
+  usize: [0n, 18446744073709551615n],
+};
+
+const FLOAT_TYPES = new Set(['f16', 'f32', 'f64']);
+const EXPLICIT_PREFIXES = new Set([
+  'i8', 'i16', 'i32', 'i64', 'isize',
+  'u8', 'u16', 'u32', 'u64', 'usize',
+  'f16', 'f32', 'f64', 'bool', 'string',
+]);
+
+function normalizeTypeMember(t) {
+  const s = String(t ?? '').trim();
+  if (s === 'number') return 'f64';
+  if (s === 'boolean') return 'bool';
+  return s;
+}
+
+function splitUnionMembers(typeStr) {
+  return String(typeStr ?? '')
+    .split('|')
+    .map(normalizeTypeMember)
+    .filter(Boolean);
+}
+
+function makeArgRejectError(message) {
+  return Object.assign(new TypeError(`r05-arg-type-mismatch: ${message}`), {
+    code: 'r05-arg-type-mismatch',
+    status: 'reject',
+  });
+}
+
+/**
+ * Validate CLI `--args` tokens against the target entry function's static parameter types.
+ * Rejects mismatched explicit type prefixes (e.g. `i64:...` or `f64:...` or `true` for an `i32` param)
+ * and out-of-range integer literals instead of silently truncating.
+ */
+export function validateAndNormalizeCliArgs(rawArgs, paramTypes, entryName = 'main') {
+  if (!Array.isArray(rawArgs) || rawArgs.length === 0) return [];
+  if (!Array.isArray(paramTypes)) return [...rawArgs];
+  const out = [];
+  for (let i = 0; i < rawArgs.length; i++) {
+    const tok = String(rawArgs[i]);
+    if (i >= paramTypes.length) {
+      out.push(tok);
+      continue;
+    }
+    const members = splitUnionMembers(paramTypes[i]);
+    const allowAny = members.length === 0 || members.includes('unknown');
+    const colonIdx = tok.indexOf(':');
+    const maybePrefix = colonIdx > 0 ? tok.slice(0, colonIdx) : null;
+
+    if (maybePrefix && EXPLICIT_PREFIXES.has(maybePrefix)) {
+      const valStr = tok.slice(colonIdx + 1);
+      if (maybePrefix in INT_TYPE_RANGES) {
+        if (!/^-?\d+$/.test(valStr)) {
+          throw makeArgRejectError(`argument #${i} for '${entryName}' has invalid ${maybePrefix} integer literal '${tok}'`);
+        }
+        const n = BigInt(valStr);
+        const [lo, hi] = INT_TYPE_RANGES[maybePrefix];
+        if (n < lo || n > hi) {
+          throw makeArgRejectError(`argument #${i} for '${entryName}' value '${tok}' out of range for ${maybePrefix}`);
+        }
+      } else if (FLOAT_TYPES.has(maybePrefix)) {
+        if (!Number.isFinite(Number(valStr)) && valStr !== 'NaN' && valStr !== 'Infinity' && valStr !== '-Infinity') {
+          throw makeArgRejectError(`argument #${i} for '${entryName}' has invalid ${maybePrefix} float literal '${tok}'`);
+        }
+      } else if (maybePrefix === 'bool') {
+        if (valStr !== 'true' && valStr !== 'false') {
+          throw makeArgRejectError(`argument #${i} for '${entryName}' has invalid bool literal '${tok}'`);
+        }
+      }
+      if (!allowAny && !members.includes(maybePrefix)) {
+        throw makeArgRejectError(
+          `argument #${i} for '${entryName}' has type '${maybePrefix}' (${tok}), expected '${paramTypes[i]}'`,
+        );
+      }
+      out.push(tok);
+      continue;
+    }
+
+    if (tok === 'true' || tok === 'false') {
+      if (!allowAny && !members.includes('bool')) {
+        throw makeArgRejectError(
+          `argument #${i} for '${entryName}' has type 'bool' (${tok}), expected '${paramTypes[i]}'`,
+        );
+      }
+      out.push(tok);
+      continue;
+    }
+    if (tok === 'null') {
+      if (!allowAny && !members.includes('null')) {
+        throw makeArgRejectError(
+          `argument #${i} for '${entryName}' is 'null', expected '${paramTypes[i]}'`,
+        );
+      }
+      out.push(tok);
+      continue;
+    }
+    if (tok === 'undefined') {
+      if (!allowAny && !members.includes('undefined')) {
+        throw makeArgRejectError(
+          `argument #${i} for '${entryName}' is 'undefined', expected '${paramTypes[i]}'`,
+        );
+      }
+      out.push(tok);
+      continue;
+    }
+
+    // Unprefixed integer literal
+    if (/^-?\d+$/.test(tok)) {
+      if (allowAny) {
+        out.push(tok);
+        continue;
+      }
+      const n = BigInt(tok);
+      const targetInt = members.find((m) => m in INT_TYPE_RANGES);
+      if (targetInt) {
+        const [lo, hi] = INT_TYPE_RANGES[targetInt];
+        if (n < lo || n > hi) {
+          throw makeArgRejectError(
+            `argument #${i} for '${entryName}' integer '${tok}' out of range for '${targetInt}'`,
+          );
+        }
+        out.push(targetInt === 'i32' ? tok : `${targetInt}:${tok}`);
+        continue;
+      }
+      const targetFloat = members.find((m) => FLOAT_TYPES.has(m));
+      if (targetFloat) {
+        out.push(`${targetFloat}:${tok}`);
+        continue;
+      }
+      throw makeArgRejectError(
+        `argument #${i} for '${entryName}' numeric literal '${tok}' is not assignable to '${paramTypes[i]}'`,
+      );
+    }
+
+    // Unprefixed float literal
+    if (/^-?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(tok)) {
+      if (allowAny) {
+        out.push(`f64:${tok}`);
+        continue;
+      }
+      const targetFloat = members.find((m) => FLOAT_TYPES.has(m));
+      if (targetFloat) {
+        out.push(`${targetFloat}:${tok}`);
+        continue;
+      }
+      throw makeArgRejectError(
+        `argument #${i} for '${entryName}' float literal '${tok}' is not assignable to '${paramTypes[i]}'`,
+      );
+    }
+
+    throw makeArgRejectError(
+      `argument #${i} for '${entryName}' has unrecognized token '${tok}' (expected '${paramTypes[i]}')`,
+    );
+  }
+  return out;
+}
+
+/**
+ * Separate console output lines written before the final JSON result line on stdout.
+ */
+export function parseStdoutWithJsonResult(rawStdout) {
+  const text = String(rawStdout ?? '');
+  const trimmedEnd = text.replace(/[\r\n]+$/, '');
+  const lastNl = trimmedEnd.lastIndexOf('\n');
+  if (lastNl < 0) {
+    return { result: JSON.parse(trimmedEnd.trim()), consoleOutput: '' };
+  }
+  const lastLine = trimmedEnd.slice(lastNl + 1).trim();
+  const prefix = trimmedEnd.slice(0, lastNl + 1);
+  return { result: JSON.parse(lastLine), consoleOutput: prefix };
+}
+
 /**
  * Compile a `.ts` file or source string and execute an exported function on the Zig R05 VM (`tsfg-vm.exe`).
  */
@@ -358,6 +543,9 @@ export async function runTsOnR05ZigVm(input, opts = {}) {
     throw new TypeError(`r05-driver-entry: exported function '${entry}' not found`);
   }
 
+  const exportMeta = compiled.tmeta?.exports?.[entry];
+  const normalizedArgs = validateAndNormalizeCliArgs(opts.args ?? [], exportMeta?.paramTypes, entry);
+
   const vmExe = await ensureR05VmBinary(opts.vm);
   const vmArgs = ['--run', String(fnIdx)];
   if (compiled.initFnIndices && compiled.initFnIndices.length > 0) {
@@ -370,7 +558,7 @@ export async function runTsOnR05ZigVm(input, opts = {}) {
   }
   if (opts.unfused) vmArgs.push('--unfused');
   if (opts.fuel !== undefined) vmArgs.push('--fuel', String(opts.fuel));
-  if (opts.args && opts.args.length > 0) vmArgs.push('--args', opts.args.join(','));
+  if (normalizedArgs.length > 0) vmArgs.push('--args', normalizedArgs.join(','));
   if (opts.breakpointPc !== undefined) vmArgs.push('--breakpoint-pc', String(opts.breakpointPc));
   if (opts.breakpointOffset !== undefined) vmArgs.push('--breakpoint-offset', String(opts.breakpointOffset));
   if (opts.debugStep) vmArgs.push('--debug-step');
@@ -384,9 +572,73 @@ export async function runTsOnR05ZigVm(input, opts = {}) {
   if (run.status !== 0) {
     throw new Error(`r05-vm-exec-error (exit ${run.status}): ${run.stderr.toString('utf8').trim()}`);
   }
-  const result = JSON.parse(run.stdout.toString('utf8').trim());
-  if (typeof opts.profileTrace === 'string' && result.trace) {
-    await writeFile(opts.profileTrace, JSON.stringify(result.trace, null, 2), 'utf8');
+  const { result, consoleOutput } = parseStdoutWithJsonResult(run.stdout.toString('utf8'));
+  if (typeof opts.profileTrace === 'string') {
+    mkdirSync(path.dirname(path.resolve(opts.profileTrace)), { recursive: true });
+    const tracePayload = result.trace ?? { traceEvents: [] };
+    await writeFile(opts.profileTrace, JSON.stringify(tracePayload, null, 2), 'utf8');
   }
-  return { compiled, result };
+  return { compiled, result, consoleOutput };
+}
+
+/**
+ * Execute a precompiled `.tbc` bytecode artifact directly on the Zig R05 VM (`tsfg-vm.exe`).
+ */
+export async function runTbcOnR05ZigVm(tbcPath, opts = {}) {
+  const bytes = await readFile(tbcPath);
+  const inspected = inspectTbcBytecode(bytes);
+  const entry = opts.entry ?? 'main';
+
+  let fnIdx = -1;
+  if (/^\d+$/.test(String(entry))) {
+    fnIdx = Number(entry);
+  } else {
+    fnIdx = inspected.functions.findIndex((f) => f.name === entry && f.isExported);
+    if (fnIdx < 0) {
+      fnIdx = inspected.functions.findIndex((f) => f.name === entry);
+    }
+  }
+  if (fnIdx < 0 || fnIdx >= inspected.functions.length) {
+    throw new TypeError(`r05-driver-entry: exported function '${entry}' not found in '${tbcPath}'`);
+  }
+
+  const initFnIndices = [];
+  for (let i = 0; i < inspected.functions.length; i++) {
+    const f = inspected.functions[i];
+    if (i === fnIdx) continue;
+    if (f.name === '$moduleInit' || f.name.endsWith('::$moduleInit')) {
+      const ops = f.instructions ?? [];
+      const isEmptyStub =
+        (ops.length === 2 && ops[0].op === 'fuel' && ops[1].op === 'ret') ||
+        (ops.length === 3 && ops[0].op === 'fuel' && ops[1].op === 'const_undef' && ops[2].op === 'ret');
+      if (!isEmptyStub) initFnIndices.push(i);
+    }
+  }
+
+  const vmExe = await ensureR05VmBinary(opts.vm);
+  const vmArgs = ['--run', String(fnIdx)];
+  if (initFnIndices.length > 0) vmArgs.push('--init-fns', initFnIndices.join(','));
+  if (opts.unfused) vmArgs.push('--unfused');
+  if (opts.fuel !== undefined) vmArgs.push('--fuel', String(opts.fuel));
+  if (opts.args && opts.args.length > 0) vmArgs.push('--args', opts.args.join(','));
+  if (opts.breakpointPc !== undefined) vmArgs.push('--breakpoint-pc', String(opts.breakpointPc));
+  if (opts.breakpointOffset !== undefined) vmArgs.push('--breakpoint-offset', String(opts.breakpointOffset));
+  if (opts.debugStep) vmArgs.push('--debug-step');
+  if (opts.profileTrace) vmArgs.push('--profile-trace');
+
+  const run = spawnSync(vmExe, vmArgs, {
+    input: bytes,
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (run.status !== 0) {
+    throw new Error(`r05-vm-exec-error (exit ${run.status}): ${run.stderr.toString('utf8').trim()}`);
+  }
+  const { result, consoleOutput } = parseStdoutWithJsonResult(run.stdout.toString('utf8'));
+  if (typeof opts.profileTrace === 'string') {
+    mkdirSync(path.dirname(path.resolve(opts.profileTrace)), { recursive: true });
+    const tracePayload = result.trace ?? { traceEvents: [] };
+    await writeFile(opts.profileTrace, JSON.stringify(tracePayload, null, 2), 'utf8');
+  }
+  return { inspected, result, consoleOutput };
 }

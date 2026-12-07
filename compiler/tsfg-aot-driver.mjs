@@ -17,7 +17,9 @@ import {
   collectTsModuleGraphFromDisk,
   compileTsFilesToHir,
   compileTsSourceToR05Bytecode,
+  parseStdoutWithJsonResult,
   runCoreIrUnified,
+  validateAndNormalizeCliArgs,
 } from './ts-driver.mjs';
 import {
   REPO_ROOT,
@@ -202,6 +204,7 @@ typedef struct TsfgStringView {
 extern void *tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads);
 extern void tsfg_engine_destroy(void *eng);
 extern void tsfg_rt_reset_call(void *eng, uint64_t fuel, uint32_t max_depth);
+extern uint64_t tsfg_rt_get_fuel(void *eng);
 extern int32_t tsfg_rt_get_trap(void *eng);
 extern int32_t tsfg_rt_has_exc(void *eng);
 extern TsfgVal tsfg_rt_take_exc(void *eng);
@@ -230,6 +233,7 @@ extern void *tsfg_eng_create(void);
 extern void tsfg_eng_destroy(void *);
 extern void tsfg_eng_reset(void *, uint64_t, uint32_t);
 extern uint32_t tsfg_eng_trap(const void *);
+extern uint64_t tsfg_eng_fuel_consumed(const void *);
 extern int32_t tsfg_eng_has_exc(const void *);
 extern uint16_t tsfg_eng_take_exc_tag(const void *);
 extern uint64_t tsfg_eng_take_exc_payload(void *);
@@ -246,18 +250,41 @@ extern void aot_cmn_bootstrap(void *);
 `;
 
 const ARG_PARSER_C = `
+static const char *tsfg_trap_code_name(int32_t tr) {
+  switch (tr) {
+    case 0: return "";
+    case 1: return "r01-t-fuel";
+    case 2: return "r01-t-depth";
+    case 3: return "r01-t-divide-zero";
+    case 4: return "r01-t-bounds";
+    case 5: return "r01-t-borrow-conflict";
+    case 6: return "r01-t-span-expired";
+    case 7: return "r01-t-span-readonly";
+    case 8: return "r01-t-span-escape";
+    case 9: return "r01-t-undefined-numeric-use";
+    case 10: return "r01-t-tdz";
+    case 11: return "r01-t-narrow";
+    case 12: return "r05-execution-abort-oom";
+    case 13: return "r01-t-invalid-handle";
+    case 14: return "r01-t-remainder-zero";
+    case 15: return "r01-t-shift-count";
+    case 16: return "r01-t-invalid-utf8";
+    default: return "r01-t-invalid-handle";
+  }
+}
+
 static void parse_arg_token(const char *tok, uint16_t *out_tag, uint64_t *out_pay) {
   if (strcmp(tok, "undefined") == 0) { *out_tag = 0; *out_pay = 0; return; }
   if (strcmp(tok, "null") == 0) { *out_tag = 1; *out_pay = 0; return; }
-  if (strcmp(tok, "true") == 0) { *out_tag = 2; *out_pay = 1; return; }
-  if (strcmp(tok, "false") == 0) { *out_tag = 2; *out_pay = 0; return; }
+  if (strcmp(tok, "true") == 0 || strcmp(tok, "bool:true") == 0) { *out_tag = 2; *out_pay = 1; return; }
+  if (strcmp(tok, "false") == 0 || strcmp(tok, "bool:false") == 0) { *out_tag = 2; *out_pay = 0; return; }
   if (strncmp(tok, "f64:", 4) == 0) {
     double d = strtod(tok + 4, NULL);
     uint64_t bits = 0;
     memcpy(&bits, &d, sizeof(bits));
     *out_tag = 4; *out_pay = bits; return;
   }
-  if (strncmp(tok, "f32:", 4) == 0) {
+  if (strncmp(tok, "f32:", 4) == 0 || strncmp(tok, "f16:", 4) == 0) {
     float f = (float)strtod(tok + 4, NULL);
     uint32_t bits = 0;
     memcpy(&bits, &f, sizeof(bits));
@@ -267,17 +294,41 @@ static void parse_arg_token(const char *tok, uint16_t *out_tag, uint64_t *out_pa
     long long v = strtoll(tok + 4, NULL, 10);
     *out_tag = 10; *out_pay = (uint64_t)v; return;
   }
+  if (strncmp(tok, "isize:", 6) == 0) {
+    long long v = strtoll(tok + 6, NULL, 10);
+    *out_tag = 10; *out_pay = (uint64_t)v; return;
+  }
   if (strncmp(tok, "u64:", 4) == 0) {
     unsigned long long v = strtoull(tok + 4, NULL, 10);
+    *out_tag = 12; *out_pay = (uint64_t)v; return;
+  }
+  if (strncmp(tok, "usize:", 6) == 0) {
+    unsigned long long v = strtoull(tok + 6, NULL, 10);
     *out_tag = 12; *out_pay = (uint64_t)v; return;
   }
   if (strncmp(tok, "u32:", 4) == 0) {
     unsigned long v = strtoul(tok + 4, NULL, 10);
     *out_tag = 11; *out_pay = (uint64_t)(uint32_t)v; return;
   }
+  if (strncmp(tok, "u16:", 4) == 0) {
+    unsigned long v = strtoul(tok + 4, NULL, 10);
+    *out_tag = 11; *out_pay = (uint64_t)(uint16_t)v; return;
+  }
+  if (strncmp(tok, "u8:", 3) == 0) {
+    unsigned long v = strtoul(tok + 3, NULL, 10);
+    *out_tag = 11; *out_pay = (uint64_t)(uint8_t)v; return;
+  }
   if (strncmp(tok, "i32:", 4) == 0) {
     long long v = strtoll(tok + 4, NULL, 10);
     *out_tag = 3; *out_pay = (uint64_t)(uint32_t)(int32_t)v; return;
+  }
+  if (strncmp(tok, "i16:", 4) == 0) {
+    long long v = strtoll(tok + 4, NULL, 10);
+    *out_tag = 3; *out_pay = (uint64_t)(uint32_t)(int32_t)(int16_t)v; return;
+  }
+  if (strncmp(tok, "i8:", 3) == 0) {
+    long long v = strtoll(tok + 3, NULL, 10);
+    *out_tag = 3; *out_pay = (uint64_t)(uint32_t)(int32_t)(int8_t)v; return;
   }
   long long v = strtoll(tok, NULL, 10);
   *out_tag = 3;
@@ -311,6 +362,10 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[i], "--fuel") == 0 && i + 1 < argc) fuel = strtoull(argv[++i], NULL, 10);
   }
 
+  void *e = tsfg_engine_create(16 * 1024 * 1024, 65536, 1);
+  if (!e) { fprintf(stderr, "tsfg-aot: failed to create runtime engine\\n"); return 11; }
+  tsfg_rt_reset_call(e, fuel, 64);
+
   TsfgVal call_args[64];
   memset(call_args, 0, sizeof(call_args));
   int arg_count = 0;
@@ -322,26 +377,37 @@ int main(int argc, char **argv) {
     while (p && *p && arg_count < 64) {
       char *comma = strchr(p, ',');
       if (comma) *comma = '\\0';
-      parse_arg_token(p, &call_args[arg_count].tag, &call_args[arg_count].payload);
+      if (strncmp(p, "string:", 7) == 0) {
+        const char *s = p + 7;
+        uint32_t slen = (uint32_t)strlen(s);
+        uint16_t u16buf[1024];
+        uint32_t n = slen < 1024 ? slen : 1024;
+        for (uint32_t k = 0; k < n; k++) u16buf[k] = (uint16_t)(unsigned char)s[k];
+        void *sobj = tsfg_rt_alloc_string_u16(e, u16buf, n);
+        call_args[arg_count].tag = 9;
+        call_args[arg_count].payload = (uint64_t)(uintptr_t)sobj;
+      } else {
+        parse_arg_token(p, &call_args[arg_count].tag, &call_args[arg_count].payload);
+      }
       arg_count++;
       p = comma ? (comma + 1) : NULL;
     }
   }
 
-  void *e = tsfg_engine_create(16 * 1024 * 1024, 65536, 1);
-  if (!e) { fprintf(stderr, "tsfg-aot: failed to create runtime engine\\n"); return 11; }
-  tsfg_rt_reset_call(e, fuel, 64);
   tsfg_aot_bootstrap(e);
   if (tsfg_rt_get_trap(e) != 0) {
-    printf("{\\"status\\":\\"trap\\",\\"trap\\":%d}\\n", tsfg_rt_get_trap(e));
+    int32_t btr = tsfg_rt_get_trap(e);
+    uint64_t rem = tsfg_rt_get_fuel(e);
+    uint64_t consumed = fuel >= rem ? (fuel - rem) : 0;
+    printf("{\\"status\\":\\"trap\\",\\"trap\\":%d,\\"code\\":\\"%s\\",\\"fuelConsumed\\":%llu}\\n", btr, tsfg_trap_code_name(btr), (unsigned long long)consumed);
     tsfg_engine_destroy(e);
-    return 0;
+    return 2;
   }
   if (tsfg_rt_has_exc(e) != 0) {
     TsfgVal ex = tsfg_rt_take_exc(e);
     printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d}\\n", (unsigned)ex.tag, (int32_t)(uint32_t)ex.payload);
     tsfg_engine_destroy(e);
-    return 0;
+    return 2;
   }
 
   TsfgVal out_val = {0, 0, 0, 0};
@@ -353,22 +419,30 @@ ${cases.join(' else ')}
     return 2;
   }
 
+  int exit_code = 0;
   int32_t tr = tsfg_rt_get_trap(e);
+  uint64_t rem_fuel = tsfg_rt_get_fuel(e);
+  uint64_t fuel_consumed = fuel >= rem_fuel ? (fuel - rem_fuel) : 0;
   if (tr != 0) {
-    printf("{\\"status\\":\\"trap\\",\\"trap\\":%d}\\n", tr);
+    printf("{\\"status\\":\\"trap\\",\\"trap\\":%d,\\"code\\":\\"%s\\",\\"fuelConsumed\\":%llu}\\n", tr, tsfg_trap_code_name(tr), (unsigned long long)fuel_consumed);
+    exit_code = 2;
   } else if (tsfg_rt_has_exc(e) != 0) {
     TsfgVal ex = tsfg_rt_take_exc(e);
-    printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d}\\n", (unsigned)ex.tag, (int32_t)(uint32_t)ex.payload);
+    printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu}\\n", (unsigned)ex.tag, (int32_t)(uint32_t)ex.payload, (unsigned long long)fuel_consumed);
+    exit_code = 2;
   } else {
-    printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"u32\\":%u,\\"u64\\":%llu,\\"f32Bits\\":\\"%08x\\",\\"f64Bits\\":\\"%016llx\\",\\"bool\\":%s",
+    printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"i64Str\\":\\"%lld\\",\\"u32\\":%u,\\"u64\\":%llu,\\"u64Str\\":\\"%llu\\",\\"f32Bits\\":\\"%08x\\",\\"f64Bits\\":\\"%016llx\\",\\"bool\\":%s,\\"fuelConsumed\\":%llu",
       (unsigned)out_val.tag,
       (int32_t)(uint32_t)out_val.payload,
       (long long)(int64_t)out_val.payload,
+      (long long)(int64_t)out_val.payload,
       (unsigned)(uint32_t)out_val.payload,
+      (unsigned long long)out_val.payload,
       (unsigned long long)out_val.payload,
       (unsigned)(uint32_t)out_val.payload,
       (unsigned long long)out_val.payload,
-      out_val.payload != 0 ? "true" : "false");
+      out_val.payload != 0 ? "true" : "false",
+      (unsigned long long)fuel_consumed);
     if (out_val.tag == 9 && out_val.payload != 0) {
       void *sptr = (void *)(uintptr_t)out_val.payload;
       uint32_t slen = tsfg_rt_string_len(sptr);
@@ -382,7 +456,7 @@ ${cases.join(' else ')}
     printf("}\\n");
   }
   tsfg_engine_destroy(e);
-  return 0;
+  return exit_code;
 }
 `;
 }
@@ -420,6 +494,13 @@ int main(int argc, char **argv) {
     else if (strcmp(argv[i], "--fuel") == 0 && i + 1 < argc) fuel = strtoull(argv[++i], NULL, 10);
   }
 
+  void *e = tsfg_eng_create();
+  if (!e) {
+    fprintf(stderr, "tsfg-aot: failed to create runtime engine\\n");
+    return 11;
+  }
+  tsfg_eng_reset(e, fuel, 64);
+
   uint16_t arg_tags[32];
   uint64_t arg_pays[32];
   for (int i = 0; i < 32; i++) { arg_tags[i] = 0; arg_pays[i] = 0; }
@@ -432,30 +513,35 @@ int main(int argc, char **argv) {
     while (p && *p && idx < 32) {
       char *comma = strchr(p, ',');
       if (comma) *comma = '\\0';
-      parse_arg_token(p, &arg_tags[idx], &arg_pays[idx]);
+      if (strncmp(p, "string:", 7) == 0) {
+        const char *s = p + 7;
+        uint32_t slen = (uint32_t)strlen(s);
+        uint16_t u16buf[1024];
+        uint32_t n = slen < 1024 ? slen : 1024;
+        for (uint32_t k = 0; k < n; k++) u16buf[k] = (uint16_t)(unsigned char)s[k];
+        arg_tags[idx] = 9;
+        arg_pays[idx] = tsfg_eng_str_from_u16(e, u16buf, n);
+      } else {
+        parse_arg_token(p, &arg_tags[idx], &arg_pays[idx]);
+      }
       idx++;
       p = comma ? (comma + 1) : NULL;
     }
   }
 
-  void *e = tsfg_eng_create();
-  if (!e) {
-    fprintf(stderr, "tsfg-aot: failed to create runtime engine\\n");
-    return 11;
-  }
-  tsfg_eng_reset(e, fuel, 64);
   aot_cmn_bootstrap(e);
   if (tsfg_eng_trap(e) != 0) {
-    printf("{\\"status\\":\\"trap\\",\\"trap\\":%u}\\n", tsfg_eng_trap(e));
+    uint32_t btr = tsfg_eng_trap(e);
+    printf("{\\"status\\":\\"trap\\",\\"trap\\":%u,\\"code\\":\\"%s\\",\\"fuelConsumed\\":%llu}\\n", btr, tsfg_trap_code_name((int32_t)btr), (unsigned long long)tsfg_eng_fuel_consumed(e));
     tsfg_eng_destroy(e);
-    return 0;
+    return 2;
   }
   if (tsfg_eng_has_exc(e) != 0) {
     uint16_t et = tsfg_eng_take_exc_tag(e);
     uint64_t ep = tsfg_eng_take_exc_payload(e);
     printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d}\\n", (unsigned)et, (int32_t)(uint32_t)ep);
     tsfg_eng_destroy(e);
-    return 0;
+    return 2;
   }
 
   uint16_t ot = 0;
@@ -468,20 +554,30 @@ ${cases.join(' else ')}
     return 2;
   }
 
+  int exit_code = 0;
   uint32_t tr = tsfg_eng_trap(e);
+  uint64_t fuel_consumed = tsfg_eng_fuel_consumed(e);
   if (tr != 0) {
-    printf("{\\"status\\":\\"trap\\",\\"trap\\":%u}\\n", tr);
+    printf("{\\"status\\":\\"trap\\",\\"trap\\":%u,\\"code\\":\\"%s\\",\\"fuelConsumed\\":%llu}\\n", tr, tsfg_trap_code_name((int32_t)tr), (unsigned long long)fuel_consumed);
+    exit_code = 2;
   } else if (tsfg_eng_has_exc(e) != 0) {
     uint16_t et = tsfg_eng_take_exc_tag(e);
     uint64_t ep = tsfg_eng_take_exc_payload(e);
-    printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d}\\n", (unsigned)et, (int32_t)(uint32_t)ep);
+    printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu}\\n", (unsigned)et, (int32_t)(uint32_t)ep, (unsigned long long)fuel_consumed);
+    exit_code = 2;
   } else {
-    printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"u32\\":%u,\\"f64Bits\\":\\"%016llx\\"",
+    printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"i64Str\\":\\"%lld\\",\\"u32\\":%u,\\"u64\\":%llu,\\"u64Str\\":\\"%llu\\",\\"f32Bits\\":\\"%08x\\",\\"f64Bits\\":\\"%016llx\\",\\"bool\\":%s,\\"fuelConsumed\\":%llu",
       (unsigned)ot,
       (int32_t)(uint32_t)op,
       (long long)(int64_t)op,
+      (long long)(int64_t)op,
       (unsigned)(uint32_t)op,
-      (unsigned long long)op);
+      (unsigned long long)op,
+      (unsigned long long)op,
+      (unsigned)(uint32_t)op,
+      (unsigned long long)op,
+      op != 0 ? "true" : "false",
+      (unsigned long long)fuel_consumed);
     if (ot == 9) {
       uint32_t slen = tsfg_eng_str_len(e, op);
       printf(",\\"stringLen\\":%u,\\"stringUnits\\":[", slen);
@@ -494,7 +590,7 @@ ${cases.join(' else ')}
     printf("}\\n");
   }
   tsfg_eng_destroy(e);
-  return 0;
+  return exit_code;
 }
 `;
 }
@@ -622,6 +718,8 @@ typedef struct TsfgHostApi {
   uint32_t (*enter_nested_budget)(void *eng, uint64_t fuel, uint32_t rem_depth);
   void     (*leave_nested_budget)(void *eng, uint32_t prev_max_depth);
   int32_t  (*call_hot_local)(void *eng, TsfgHotNativeFn fn_ptr, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
+  void*    (*string_to_case)(void *eng, void *s, int32_t to_upper);
+  void     (*console_write)(void *eng, void *str, int32_t level);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
@@ -735,6 +833,8 @@ uint32_t tsfg_rt_string_len(void *str) { return g_host_api ? g_host_api->string_
 uint32_t tsfg_rt_string_char_code_at(void *eng, void *str, uint32_t idx) { return g_host_api ? g_host_api->string_char_code_at(eng, str, idx) : 0u; }
 void *tsfg_rt_string_concat(void *eng, void *a, void *b) { return g_host_api ? g_host_api->string_concat(eng, a, b) : NULL; }
 void *tsfg_rt_string_slice(void *eng, void *s, int32_t start, int32_t end) { return g_host_api ? g_host_api->string_slice(eng, s, start, end) : NULL; }
+void *tsfg_rt_string_to_case(void *eng, void *s, int32_t to_upper) { return g_host_api ? g_host_api->string_to_case(eng, s, to_upper) : NULL; }
+void tsfg_rt_console_write(void *eng, void *str, int32_t level) { if (g_host_api) g_host_api->console_write(eng, str, level); }
 int32_t tsfg_rt_string_to_strict_view(void *eng, void *str, TsfgStringView *out_view) { return g_host_api ? g_host_api->string_to_strict_view(eng, str, out_view) : 13; }
 void *tsfg_rt_val_to_string_parts(void *eng, uint16_t tag, uint64_t payload) { return g_host_api ? g_host_api->val_to_string_parts(eng, tag, payload) : NULL; }
 void *tsfg_rt_alloc_env(void *eng, uint32_t slot_count, void *parent_env) { return g_host_api ? g_host_api->alloc_env(eng, slot_count, parent_env) : NULL; }
@@ -1426,19 +1526,33 @@ export async function compileTsToWindowsAot(input, opts = {}) {
 export async function runTsOnWindowsAot(input, opts = {}) {
   const entry = opts.entry ?? 'main';
   const artifact = await compileTsToWindowsAot(input, { ...opts, mode: 'exe', entry });
+  const exportMeta = artifact.aotMeta?.exports?.[entry] ?? artifact.compiled?.tmeta?.exports?.[entry];
+  const normalizedArgs = validateAndNormalizeCliArgs(opts.args ?? [], exportMeta?.paramTypes, entry);
   const runArgs = ['--entry', entry];
-  if (opts.args && opts.args.length > 0) runArgs.push('--args', opts.args.join(','));
+  if (normalizedArgs.length > 0) runArgs.push('--args', normalizedArgs.join(','));
   if (opts.fuel !== undefined) runArgs.push('--fuel', String(opts.fuel));
 
   const run = spawnSync(artifact.exePath, runArgs, {
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
   });
+  const rawOut = run.stdout.toString('utf8');
+  let parsed = null;
+  try {
+    parsed = parseStdoutWithJsonResult(rawOut);
+  } catch {
+    parsed = null;
+  }
   if (run.status !== 0) {
+    if (run.status === 2 && parsed && (parsed.result.status === 'trap' || parsed.result.status === 'managed_exception')) {
+      return { artifact, result: parsed.result, consoleOutput: parsed.consoleOutput };
+    }
     throw new Error(`tsfg-aot exe failed (exit ${run.status}): ${run.stderr.toString('utf8').trim()}`);
   }
-  const result = JSON.parse(run.stdout.toString('utf8').trim());
-  return { artifact, result };
+  if (!parsed) {
+    throw new Error(`tsfg-aot exe produced invalid JSON output: ${rawOut.trim()}`);
+  }
+  return { artifact, result: parsed.result, consoleOutput: parsed.consoleOutput };
 }
 
 /**

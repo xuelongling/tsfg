@@ -24,13 +24,91 @@ fn readStdinAll(allocator: std.mem.Allocator, io: std.Io) ![]u8 {
     return reader.interface.allocRemaining(allocator, .limited(8 * 1024 * 1024));
 }
 
+fn parseVmArgToken(rt: *rt_mod.R06Runtime, tok: []const u8) !vm.TypedVal {
+    if (std.mem.eql(u8, tok, "undefined")) return vm.TypedVal.undef();
+    if (std.mem.eql(u8, tok, "null")) return vm.TypedVal.nullVal();
+    if (std.mem.eql(u8, tok, "true")) return vm.TypedVal.fromBool(true);
+    if (std.mem.eql(u8, tok, "false")) return vm.TypedVal.fromBool(false);
+    if (std.mem.startsWith(u8, tok, "bool:")) {
+        const v = tok[5..];
+        if (std.mem.eql(u8, v, "true")) return vm.TypedVal.fromBool(true);
+        if (std.mem.eql(u8, v, "false")) return vm.TypedVal.fromBool(false);
+        return error.InvalidCharacter;
+    }
+    if (std.mem.startsWith(u8, tok, "f64:")) {
+        const f = try std.fmt.parseFloat(f64, tok[4..]);
+        return vm.TypedVal.fromF64Bits(@bitCast(f));
+    }
+    if (std.mem.startsWith(u8, tok, "f32:")) {
+        const f = try std.fmt.parseFloat(f32, tok[4..]);
+        return vm.TypedVal.fromF32Bits(@bitCast(f));
+    }
+    if (std.mem.startsWith(u8, tok, "f16:")) {
+        const f = try std.fmt.parseFloat(f32, tok[4..]);
+        const h: f16 = @floatCast(f);
+        const f32v: f32 = @floatCast(h);
+        return vm.TypedVal.fromF32Bits(@bitCast(f32v));
+    }
+    if (std.mem.startsWith(u8, tok, "i8:")) {
+        const n = try std.fmt.parseInt(i8, tok[3..], 10);
+        return vm.TypedVal.fromI32(n);
+    }
+    if (std.mem.startsWith(u8, tok, "i16:")) {
+        const n = try std.fmt.parseInt(i16, tok[4..], 10);
+        return vm.TypedVal.fromI32(n);
+    }
+    if (std.mem.startsWith(u8, tok, "i32:")) {
+        const n = try std.fmt.parseInt(i32, tok[4..], 10);
+        return vm.TypedVal.fromI32(n);
+    }
+    if (std.mem.startsWith(u8, tok, "i64:")) {
+        const n = try std.fmt.parseInt(i64, tok[4..], 10);
+        return vm.TypedVal.fromI64(n);
+    }
+    if (std.mem.startsWith(u8, tok, "isize:")) {
+        const n = try std.fmt.parseInt(i64, tok[6..], 10);
+        return vm.TypedVal.fromI64(n);
+    }
+    if (std.mem.startsWith(u8, tok, "u8:")) {
+        const n = try std.fmt.parseInt(u8, tok[3..], 10);
+        return vm.TypedVal.fromU32(n);
+    }
+    if (std.mem.startsWith(u8, tok, "u16:")) {
+        const n = try std.fmt.parseInt(u16, tok[4..], 10);
+        return vm.TypedVal.fromU32(n);
+    }
+    if (std.mem.startsWith(u8, tok, "u32:")) {
+        const n = try std.fmt.parseInt(u32, tok[4..], 10);
+        return vm.TypedVal.fromU32(n);
+    }
+    if (std.mem.startsWith(u8, tok, "u64:")) {
+        const n = try std.fmt.parseInt(u64, tok[4..], 10);
+        return vm.TypedVal.fromU64(n);
+    }
+    if (std.mem.startsWith(u8, tok, "usize:")) {
+        const n = try std.fmt.parseInt(u64, tok[6..], 10);
+        return vm.TypedVal.fromU64(n);
+    }
+    if (std.mem.startsWith(u8, tok, "string:")) {
+        const sobj = try rt.allocStringUtf8(tok[7..]);
+        return vm.TypedVal.fromStringObj(sobj);
+    }
+    const n = try std.fmt.parseInt(i32, tok, 10);
+    return vm.TypedVal.fromI32(n);
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
-    if (args.len < 2) {
-        std.debug.print("r05-vm-usage: --verify-only | --run <fn_idx> [--unfused] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace] | --bench <fn_idx> <iters> [--args a,b]\n", .{});
+    if (args.len < 2 or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
+        const usage = "tsfg-vm usage (reads .tbc bytecode module from stdin):\n  --verify-only\n  --run <fn_idx> [--unfused] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace]\n  --bench <fn_idx> <iters> [--args a,b]\n";
+        if (args.len >= 2) {
+            try writeStdout(io, usage);
+            return;
+        }
+        std.debug.print("r05-vm-usage: {s}", .{usage});
         std.process.exit(2);
     }
 
@@ -64,6 +142,8 @@ pub fn main(init: std.process.Init) !void {
     defer init_fn_indices.deinit(allocator);
     var breakpoints: std.ArrayListUnmanaged(vm.DebugBreakpoint) = .empty;
     defer breakpoints.deinit(allocator);
+    var raw_arg_tokens: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer raw_arg_tokens.deinit(allocator);
     var call_args: std.ArrayListUnmanaged(vm.TypedVal) = .empty;
     defer call_args.deinit(allocator);
 
@@ -105,33 +185,7 @@ pub fn main(init: std.process.Init) !void {
             var it = std.mem.splitScalar(u8, args[ai], ',');
             while (it.next()) |tok| {
                 if (tok.len == 0) continue;
-                if (std.mem.eql(u8, tok, "undefined")) {
-                    try call_args.append(allocator, vm.TypedVal.undef());
-                } else if (std.mem.eql(u8, tok, "null")) {
-                    try call_args.append(allocator, vm.TypedVal.nullVal());
-                } else if (std.mem.eql(u8, tok, "true")) {
-                    try call_args.append(allocator, vm.TypedVal.fromBool(true));
-                } else if (std.mem.eql(u8, tok, "false")) {
-                    try call_args.append(allocator, vm.TypedVal.fromBool(false));
-                } else if (std.mem.startsWith(u8, tok, "f64:")) {
-                    const f = try std.fmt.parseFloat(f64, tok[4..]);
-                    try call_args.append(allocator, vm.TypedVal.fromF64Bits(@bitCast(f)));
-                } else if (std.mem.startsWith(u8, tok, "f32:")) {
-                    const f = try std.fmt.parseFloat(f32, tok[4..]);
-                    try call_args.append(allocator, vm.TypedVal.fromF32Bits(@bitCast(f)));
-                } else if (std.mem.startsWith(u8, tok, "i64:")) {
-                    const n = try std.fmt.parseInt(i64, tok[4..], 10);
-                    try call_args.append(allocator, vm.TypedVal.fromI64(n));
-                } else if (std.mem.startsWith(u8, tok, "u32:")) {
-                    const n = try std.fmt.parseInt(u32, tok[4..], 10);
-                    try call_args.append(allocator, vm.TypedVal.fromU32(n));
-                } else if (std.mem.startsWith(u8, tok, "u64:")) {
-                    const n = try std.fmt.parseInt(u64, tok[4..], 10);
-                    try call_args.append(allocator, vm.TypedVal.fromU64(n));
-                } else {
-                    const n = try std.fmt.parseInt(i32, tok, 10);
-                    try call_args.append(allocator, vm.TypedVal.fromI32(n));
-                }
+                try raw_arg_tokens.append(allocator, tok);
             }
         }
     }
@@ -155,6 +209,10 @@ pub fn main(init: std.process.Init) !void {
     const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
     defer rt.destroy();
     if (profile_trace) rt.trace.setEnabled(true);
+
+    for (raw_arg_tokens.items) |tok| {
+        try call_args.append(allocator, try parseVmArgToken(rt, tok));
+    }
 
     if (is_bench) {
         var timer = std.Io.Timestamp.now(io, .awake);
@@ -199,13 +257,15 @@ pub fn main(init: std.process.Init) !void {
     defer out.deinit(allocator);
     try out.print(
         allocator,
-        "{{\"status\":\"{s}\",\"tag\":{d},\"i32\":{d},\"i64\":{d},\"u32\":{d},\"u64\":{d},\"f32Bits\":\"{x:0>8}\",\"f64Bits\":\"{x:0>16}\",\"bool\":{},\"str\":",
+        "{{\"status\":\"{s}\",\"tag\":{d},\"i32\":{d},\"i64\":{d},\"i64Str\":\"{d}\",\"u32\":{d},\"u64\":{d},\"u64Str\":\"{d}\",\"f32Bits\":\"{x:0>8}\",\"f64Bits\":\"{x:0>16}\",\"bool\":{},\"str\":",
         .{
             @tagName(res.status),
             @intFromEnum(res.value.tag),
             res.value.asI32(),
             res.value.asI64(),
+            res.value.asI64(),
             res.value.asU32(),
+            res.value.asU64(),
             res.value.asU64(),
             @as(u32, @truncate(res.value.payload)),
             res.value.payload,

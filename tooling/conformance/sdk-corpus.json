@@ -1,0 +1,63 @@
+{
+  "schema": "tsfg-sdk-conformance/1",
+  "about": "Self-contained executable SDK conformance starter corpus (runs directly from an unpacked tsfg-windows-x64-sdk).",
+  "cases": [
+    {
+      "id": "sdk-num-wrap",
+      "title": "i32 wrapping multiplication",
+      "source": "export function main(): i32 { const a: i32 = 100000; return a * a; }",
+      "expect": { "status": "ok", "tag": 3, "i32": 1410065408, "exitCode": 0 }
+    },
+    {
+      "id": "sdk-num-divzero",
+      "title": "i32 divide-by-zero deterministic trap + non-zero exit code",
+      "source": "export function main(b: i32): i32 { return 10 / b; }",
+      "args": ["0"],
+      "expect": { "status": "trap", "code": "r01-t-divide-zero", "exitCode": 2 }
+    },
+    {
+      "id": "sdk-str-case",
+      "title": "string toUpperCase and toLowerCase",
+      "source": "export function main(): string { const s: string = \"AbC\"; return s.toUpperCase() + \":\" + s.toLowerCase(); }",
+      "expect": { "status": "ok", "tag": 9, "str": "ABC:abc", "exitCode": 0 }
+    },
+    {
+      "id": "sdk-str-split",
+      "title": "string split returns dense string array",
+      "source": "export function main(): i32 { const parts: string[] = \"a,b,c\".split(\",\"); return toI32(parts.length); }",
+      "expect": { "status": "ok", "tag": 3, "i32": 3, "exitCode": 0 }
+    },
+    {
+      "id": "sdk-console-log",
+      "title": "console.log writes observable output to stdout",
+      "source": "export function main(): i32 { console.log(\"hello-sdk\"); return 1; }",
+      "expect": { "status": "ok", "tag": 3, "i32": 1, "stdoutIncludes": "hello-sdk", "exitCode": 0 }
+    },
+    {
+      "id": "sdk-args-string",
+      "title": "CLI --args string: prefix round-trips UTF-16 string",
+      "source": "export function main(s: string): string { return s; }",
+      "args": ["string:hello"],
+      "expect": { "status": "ok", "tag": 9, "str": "hello", "exitCode": 0 }
+    },
+    {
+      "id": "sdk-args-type-reject",
+      "title": "CLI --args rejects mismatched explicit type prefix",
+      "source": "export function main(a: i32): i32 { return a * 2; }",
+      "args": ["i64:4294967297"],
+      "expect": { "status": "reject", "exitCode": 2 }
+    },
+    {
+      "id": "sdk-fuel-accounting",
+      "title": "Fuel accounting on pure loop without empty init overhead",
+      "source": "export function main(): i32 { let i: i32 = 0; while (i < 3) { i = i + 1; } return i; }",
+      "expect": { "status": "ok", "tag": 3, "i32": 3, "fuelConsumed": 5, "exitCode": 0 }
+    },
+    {
+      "id": "sdk-u64-exact-str",
+      "title": "u64 max value preserved losslessly in u64Str",
+      "source": "export function main(): u64 { return 18446744073709551615; }",
+      "expect": { "status": "ok", "tag": 12, "u64Str": "18446744073709551615", "exitCode": 0 }
+    }
+  ]
+}

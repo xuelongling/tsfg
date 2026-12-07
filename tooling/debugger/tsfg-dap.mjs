@@ -265,6 +265,14 @@ export function startDapStdioServer() {
       });
     }
   });
+
+  let resolveClosed;
+  const closed = new Promise((r) => { resolveClosed = r; });
+  process.stdin.on('end', () => {
+    queue.finally(() => resolveClosed(0));
+  });
+  server.closed = closed;
+  return server;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

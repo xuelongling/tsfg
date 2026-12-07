@@ -31,6 +31,16 @@ SDK 在 `stdlib/tsfg-prelude.d.ts` 提供了所有内置数值类型、借用视
 | `bool` / `boolean` | 布尔值；跨越原生 ABI 时固定占 1 字节（`0` 或 `1`） |
 | `void` / `undefined` / `null` | 严格空值检查始终开启，禁止隐式空值转换 |
 
+### 显式标量转换函数
+tsfg 禁止不同定宽数值之间的隐式混算，需通过内置转换函数显式转换（声明位于 `stdlib/tsfg-prelude.d.ts`）：
+- **范围检查转换**（越界、NaN 或 Inf 触发 `r01-t-narrow`）：`toI8`、`toU8`、`toI16`、`toU16`、`toI32`、`toU32`、`toI64`、`toU64`、`toIsize`、`toUsize`、`toF16`、`toF32`、`toF64`（以及等价 `i32Checked`、`checked_<dst>_from_<src>`）。
+- **回绕截断转换**：`wrapI8`、`wrapU8`、`wrapI16`、`wrapU16`、`wrapI32`、`wrapU32`、`wrapI64`、`wrapU64`、`wrapIsize`、`wrapUsize`。
+- **等宽位重解释**：`f16ToU16Bits`、`u16BitsToF16`、`f32ToU32Bits`、`u32BitsToF32`、`f64ToU64Bits`、`u64BitsToF64`。
+
+### 执行预算与控制台输出
+- **燃料（Fuel）与调用深度**：默认单次调用上限为 `fuel = 100000`、`maxDepth = 64`。每次函数入口计费 1、每次循环回边/条件检查计费 1，超限时分别触发 `r01-t-fuel` 与 `r01-t-depth` Trap。
+- **控制台输出**：支持 `console.log`（写入 `stdout`）、`console.warn` / `console.error` / `console.assert`（写入 `stderr`）。`@system` 与 `@gpu_kernel` 内仍禁止调用宿主 I/O。
+
 ## 3. 数组、借用视图与字符串
 
 ### 密集数组 `T[]` / `Array<T>`
@@ -54,7 +64,7 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 借用期间底层容器结构受借用检查保护，防止并发扩容或悬挂视图，且视图不可逃逸其借用作用域。
 
 ### 字符串 `string` 与 `StringView`
-- `string` 是由运行时 GC 管理的不可变文本类型，保持 TypeScript UTF-16 码元索引与切片语义。
+- `string` 是由运行时 GC 管理的不可变文本类型，保持 TypeScript UTF-16 码元索引与切片语义，支持 `length`、`charCodeAt`、`slice`、`substring`、`indexOf`、`lastIndexOf`、`startsWith`、`endsWith`、`includes`、`repeat`、`trim`、`toUpperCase`、`toLowerCase`、`concat`、`split`。
 - `StringView` 用于向原生宿主暴露零拷贝严格 UTF-8 字节视图；当字符串含孤立代理项时，严格视图转换返回错误码或触发 `TSFG_TRAP_INVALID_UTF8`。
 
 ### 集合类型 `Map<K, V>` 与 `Set<T>`

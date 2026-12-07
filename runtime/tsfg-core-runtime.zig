@@ -894,6 +894,8 @@ pub const TsfgHostApi = extern struct {
     enter_nested_budget: *const fn (?*anyopaque, u64, u32) callconv(.c) u32,
     leave_nested_budget: *const fn (?*anyopaque, u32) callconv(.c) void,
     call_hot_local: *const fn (?*anyopaque, ?TsfgHotNativeFn, ?*anyopaque, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
+    string_to_case: *const fn (?*anyopaque, ?*anyopaque, i32) callconv(.c) ?*anyopaque,
+    console_write: *const fn (?*anyopaque, ?*anyopaque, i32) callconv(.c) void,
 };
 
 // ============================================================================
@@ -1139,6 +1141,71 @@ pub const R06Runtime = struct {
             }
             pos += step.byte_len;
             u16_pos += step.u16_units;
+        }
+        const res = try self.allocStringU16(tmp_u16[0..out_idx]);
+        s_slot.* = pin[0].ptr;
+        return res;
+    }
+
+    /// Converts a canonical WTF-8 `string_obj` to uppercase or lowercase (ASCII + Latin-1 simple mapping),
+    /// preserving all non-cased code points and lone surrogates losslessly.
+    pub fn stringCaseConvert(self: *R06Runtime, s_slot: *?*GcObject, to_upper: bool) RuntimeError!*GcObject {
+        const s0 = s_slot.* orelse return error.InvalidObject;
+        if (s0.kind != .string_obj) return error.InvalidObject;
+
+        var pin = [_]RootSlot{.{ .kind = .live_ref, .ptr = s0 }};
+        var frame = RootFrame{ .slots = &pin };
+        self.gc.pushRootFrame(&frame);
+        defer self.gc.popRootFrame(&frame);
+
+        // Fast ASCII path
+        if (s0.bytes.len == s0.aux_u32) {
+            const out_obj = try self.gc.allocFull(0, .string_obj, 0, 0, s0.bytes.len);
+            const s = pin[0].ptr.?;
+            s_slot.* = s;
+            for (s.bytes, 0..) |b, i| {
+                out_obj.bytes[i] = if (to_upper)
+                    (if (b >= 'a' and b <= 'z') b - 32 else b)
+                else
+                    (if (b >= 'A' and b <= 'Z') b + 32 else b);
+            }
+            out_obj.aux_u32 = s.aux_u32;
+            out_obj.aux_u64 = hashBytes64(out_obj.bytes);
+            return out_obj;
+        }
+
+        // General WTF-8 path: map UTF-16 code units while preserving surrogate pairs
+        const u16_len: usize = s0.aux_u32;
+        var tmp_u16 = self.allocator.alloc(u16, u16_len) catch return error.OutOfMemory;
+        defer self.allocator.free(tmp_u16);
+        var out_idx: usize = 0;
+        var pos: usize = 0;
+        while (pos < s0.bytes.len) {
+            const step = decodeWtf8Step(s0.bytes, pos);
+            if (step.u16_units == 1) {
+                var cu: u16 = @intCast(step.cp);
+                if (to_upper) {
+                    if (cu >= 'a' and cu <= 'z') {
+                        cu -= 32;
+                    } else if ((cu >= 0x00E0 and cu <= 0x00F6) or (cu >= 0x00F8 and cu <= 0x00FE)) {
+                        cu -= 32;
+                    }
+                } else {
+                    if (cu >= 'A' and cu <= 'Z') {
+                        cu += 32;
+                    } else if ((cu >= 0x00C0 and cu <= 0x00D6) or (cu >= 0x00D8 and cu <= 0x00DE)) {
+                        cu += 32;
+                    }
+                }
+                tmp_u16[out_idx] = cu;
+                out_idx += 1;
+            } else {
+                const adj = step.cp - 0x10000;
+                tmp_u16[out_idx] = @intCast(0xD800 + (adj >> 10));
+                tmp_u16[out_idx + 1] = @intCast(0xDC00 + (adj & 0x3FF));
+                out_idx += 2;
+            }
+            pos += step.byte_len;
         }
         const res = try self.allocStringU16(tmp_u16[0..out_idx]);
         s_slot.* = pin[0].ptr;

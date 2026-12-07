@@ -50,6 +50,12 @@ fn parseArgToken(inst: *engine.vm.VmInstance, allocator: std.mem.Allocator, tok:
     if (std.mem.eql(u8, tok, "null")) return engine.vm.TypedVal.nullVal();
     if (std.mem.eql(u8, tok, "true")) return engine.vm.TypedVal.fromBool(true);
     if (std.mem.eql(u8, tok, "false")) return engine.vm.TypedVal.fromBool(false);
+    if (std.mem.startsWith(u8, tok, "bool:")) {
+        const v = tok[5..];
+        if (std.mem.eql(u8, v, "true")) return engine.vm.TypedVal.fromBool(true);
+        if (std.mem.eql(u8, v, "false")) return engine.vm.TypedVal.fromBool(false);
+        return error.InvalidCharacter;
+    }
     if (std.mem.startsWith(u8, tok, "f64:")) {
         const d = try std.fmt.parseFloat(f64, tok[4..]);
         return engine.vm.TypedVal.fromF64Bits(@bitCast(d));
@@ -58,13 +64,51 @@ fn parseArgToken(inst: *engine.vm.VmInstance, allocator: std.mem.Allocator, tok:
         const f = try std.fmt.parseFloat(f32, tok[4..]);
         return engine.vm.TypedVal.fromF32Bits(@bitCast(f));
     }
+    if (std.mem.startsWith(u8, tok, "f16:")) {
+        const f = try std.fmt.parseFloat(f32, tok[4..]);
+        const h: f16 = @floatCast(f);
+        const f32v: f32 = @floatCast(h);
+        return engine.vm.TypedVal.fromF32Bits(@bitCast(f32v));
+    }
+    if (std.mem.startsWith(u8, tok, "i8:")) {
+        const v = try std.fmt.parseInt(i8, tok[3..], 10);
+        return engine.vm.TypedVal.fromI32(v);
+    }
+    if (std.mem.startsWith(u8, tok, "i16:")) {
+        const v = try std.fmt.parseInt(i16, tok[4..], 10);
+        return engine.vm.TypedVal.fromI32(v);
+    }
+    if (std.mem.startsWith(u8, tok, "i32:")) {
+        const v = try std.fmt.parseInt(i32, tok[4..], 10);
+        return engine.vm.TypedVal.fromI32(v);
+    }
     if (std.mem.startsWith(u8, tok, "i64:")) {
         const v = try std.fmt.parseInt(i64, tok[4..], 10);
         return engine.vm.TypedVal.fromI64(v);
     }
+    if (std.mem.startsWith(u8, tok, "isize:")) {
+        const v = try std.fmt.parseInt(i64, tok[6..], 10);
+        return engine.vm.TypedVal.fromI64(v);
+    }
+    if (std.mem.startsWith(u8, tok, "u8:")) {
+        const v = try std.fmt.parseInt(u8, tok[3..], 10);
+        return engine.vm.TypedVal.fromU32(v);
+    }
+    if (std.mem.startsWith(u8, tok, "u16:")) {
+        const v = try std.fmt.parseInt(u16, tok[4..], 10);
+        return engine.vm.TypedVal.fromU32(v);
+    }
     if (std.mem.startsWith(u8, tok, "u32:")) {
         const v = try std.fmt.parseInt(u32, tok[4..], 10);
         return engine.vm.TypedVal.fromU32(v);
+    }
+    if (std.mem.startsWith(u8, tok, "u64:")) {
+        const v = try std.fmt.parseInt(u64, tok[4..], 10);
+        return engine.vm.TypedVal.fromU64(v);
+    }
+    if (std.mem.startsWith(u8, tok, "usize:")) {
+        const v = try std.fmt.parseInt(u64, tok[6..], 10);
+        return engine.vm.TypedVal.fromU64(v);
     }
     if (std.mem.startsWith(u8, tok, "string:")) {
         const utf16 = try std.unicode.utf8ToUtf16LeAlloc(allocator, tok[7..]);
@@ -935,12 +979,24 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
-    if (args.len < 2 or std.mem.eql(u8, args[1], "--version") or std.mem.eql(u8, args[1], "--info")) {
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "--version")) {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         defer out.deinit(allocator);
         try out.print(
             allocator,
-            "{{\"runtime\":\"tsfg-runtime\",\"abiVersion\":{d},\"target\":\"{s}\",\"subsystems\":[\"r04-abi\",\"r05-vm\",\"r06-gen-gc\",\"r09-hot-reload\",\"r10-ecs-jobs\",\"r11-vulkan-gpu\",\"qpc-profiler\",\"live-serve\"]}}\n",
+            "{{\"name\":\"tsfg-runtime\",\"version\":\"1.0.0\",\"abiVersion\":{d},\"target\":\"{s}\"}}\n",
+            .{ engine.ABI_VERSION, platform.TARGET_NAME },
+        );
+        try writeStdout(io, out.items);
+        return;
+    }
+
+    if (args.len < 2 or std.mem.eql(u8, args[1], "--info")) {
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(allocator);
+        try out.print(
+            allocator,
+            "{{\"runtime\":\"tsfg-runtime\",\"version\":\"1.0.0\",\"abiVersion\":{d},\"target\":\"{s}\",\"subsystems\":[\"r04-abi\",\"r05-vm\",\"r06-gen-gc\",\"r09-hot-reload\",\"r10-ecs-jobs\",\"r11-vulkan-gpu\",\"qpc-profiler\",\"live-serve\"]}}\n",
             .{ engine.ABI_VERSION, platform.TARGET_NAME },
         );
         try writeStdout(io, out.items);
@@ -970,7 +1026,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "--run") and args.len >= 4) {
         const bc_bytes = try std.Io.Dir.cwd().readFileAlloc(io, args[2], allocator, .limited(8 * 1024 * 1024));
         defer allocator.free(bc_bytes);
-        const fn_idx = try std.fmt.parseInt(usize, args[3], 10);
+        const fn_selector = args[3];
 
         var frames: usize = 1;
         var profile = false;
@@ -984,6 +1040,18 @@ pub fn main(init: std.process.Init) !void {
         defer eng.destroy();
 
         const inst = try eng.loadBytecodeInstance(bc_bytes, null);
+
+        var fn_idx: usize = inst.mod.functions.len;
+        if (std.fmt.parseInt(usize, fn_selector, 10)) |parsed_idx| {
+            fn_idx = parsed_idx;
+        } else |_| {
+            for (inst.mod.functions, 0..) |f, i| {
+                if (std.mem.eql(u8, f.name, fn_selector)) {
+                    fn_idx = i;
+                    break;
+                }
+            }
+        }
 
         var ai: usize = 4;
         while (ai < args.len) : (ai += 1) {
@@ -1010,7 +1078,10 @@ pub fn main(init: std.process.Init) !void {
         }
         eng.enableProfiling(profile);
 
-        if (fn_idx >= inst.mod.functions.len) std.process.exit(5);
+        if (fn_idx >= inst.mod.functions.len) {
+            std.debug.print("tsfg-runtime: function '{s}' not found\n", .{fn_selector});
+            std.process.exit(5);
+        }
         for (init_indices.items) |ii| {
             if (ii < inst.mod.functions.len) {
                 _ = inst.callFunction(inst.mod.functions[ii].function_id, &.{}, .{}, null);
@@ -1030,8 +1101,27 @@ pub fn main(init: std.process.Init) !void {
         defer out.deinit(allocator);
         try out.print(
             allocator,
-            "{{\"status\":\"{s}\",\"frames\":{d},\"i32\":{d},\"code\":\"{s}\",\"gcMinor\":{d},\"gcRelocated\":{d}",
-            .{ @tagName(last.status), frames, last.value.asI32(), last.code, eng.rt.gc.stats.minor_collections, eng.rt.gc.stats.objects_relocated },
+            "{{\"status\":\"{s}\",\"frames\":{d},\"tag\":{d},\"i32\":{d},\"i64\":{d},\"i64Str\":\"{d}\",\"u32\":{d},\"u64\":{d},\"u64Str\":\"{d}\",\"f32Bits\":\"{x:0>8}\",\"f64Bits\":\"{x:0>16}\",\"bool\":{},\"str\":",
+            .{
+                @tagName(last.status),
+                frames,
+                @intFromEnum(last.value.tag),
+                last.value.asI32(),
+                last.value.asI64(),
+                last.value.asI64(),
+                last.value.asU32(),
+                last.value.asU64(),
+                last.value.asU64(),
+                @as(u32, @truncate(last.value.payload)),
+                last.value.payload,
+                last.value.payload != 0,
+            },
+        );
+        try appendJsonEscaped(&out, allocator, str_buf.items);
+        try out.print(
+            allocator,
+            ",\"code\":\"{s}\",\"fuelConsumed\":{d},\"gcMinor\":{d},\"gcRelocated\":{d}",
+            .{ last.code, last.fuel_consumed, eng.rt.gc.stats.minor_collections, eng.rt.gc.stats.objects_relocated },
         );
         if (profile) {
             const tj = try eng.exportChromeTraceJsonAlloc(allocator);
@@ -1041,9 +1131,10 @@ pub fn main(init: std.process.Init) !void {
         }
         try out.appendSlice(allocator, "}\n");
         try writeStdout(io, out.items);
+        if (last.status != .ok) std.process.exit(2);
         return;
     }
 
-    std.debug.print("tsfg-runtime-usage: --info | --verify <file.tbc> | --run <file.tbc> <fn_idx> | --serve <file.tbc>\n", .{});
+    std.debug.print("tsfg-runtime-usage: --info | --version | --verify <file.tbc> | --run <file.tbc> <fn_idx_or_name> [--args a,b] [--frames N] [--profile-trace] | --serve <file.tbc>\n", .{});
     std.process.exit(2);
 }

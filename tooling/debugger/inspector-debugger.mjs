@@ -170,6 +170,8 @@ export const R05_OP_NAMES = Object.freeze({
   151: 'instanceof_op',
   152: 'ecs_col_get',
   153: 'ecs_col_set',
+  154: 'str_to_case',
+  155: 'console_log',
   // Internal predecoded superinstructions (never serialized on disk)
   200: 'super_add_i32_imm',
   201: 'super_br_if_lt_i32',
@@ -2112,6 +2114,22 @@ export class InteractiveVmSession {
         } else {
           return this._trap('r01-t-invalid-handle');
         }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'str_to_case': {
+        const tv = regs[ins.a];
+        if (!tv || tv.tag !== 'str') return this._trap('r01-t-invalid-handle');
+        const s = String(tv.val ?? '');
+        regs[ins.dst] = { tag: 'str', val: ins.imm32 !== 0 ? s.toUpperCase() : s.toLowerCase() };
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'console_log': {
+        const tv = regs[ins.a];
+        const line = tv && tv.tag === 'str' ? String(tv.val ?? '') : String(tv?.val ?? '');
+        if (ins.imm32 === 0) process.stdout.write(line + '\n');
+        else process.stderr.write(line + '\n');
         frame.pc += 1;
         return { status: 'ok' };
       }

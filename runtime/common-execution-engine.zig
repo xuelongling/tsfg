@@ -16,6 +16,7 @@
 const std = @import("std");
 const managed = @import("managed-heap.zig");
 const rt_mod = @import("tsfg-core-runtime.zig");
+const platform = @import("tsfg-platform.zig");
 const Heap = managed.ManagedHeap;
 const Handle = managed.Handle;
 
@@ -150,6 +151,7 @@ pub const Engine = struct {
     global_init: [64]bool = [_]bool{false} ** 64,
     // Request state
     fuel: u64 = 10000,
+    fuel_consumed: u64 = 0,
     depth_limit: u32 = 32,
     depth: u32 = 0,
     // Request trap (FATAL: never enters catch or finally!)
@@ -203,6 +205,7 @@ pub const Engine = struct {
 
     pub fn resetRequest(self: *Engine, fuel: u64, depth_limit: u32) void {
         self.fuel = fuel;
+        self.fuel_consumed = 0;
         self.depth_limit = depth_limit;
         self.depth = 0;
         self.trap = .none;
@@ -229,6 +232,7 @@ pub const Engine = struct {
             return false;
         }
         self.fuel -= 1;
+        self.fuel_consumed += 1;
         return true;
     }
 
@@ -1331,6 +1335,76 @@ export fn tsfg_eng_str_concat(e: ?*Engine, a: u64, b: u64) u64 {
 export fn tsfg_eng_str_slice(e: ?*Engine, id: u64, start: i32, end: i32) u64 {
     return if (e) |eng| eng.strSlice(id, start, end) else 0;
 }
+export fn tsfg_eng_str_to_case(e: ?*Engine, id: u64, to_upper: i32) u64 {
+    const eng = e orelse return 0;
+    if (eng.isAborted()) return 0;
+    if (id == 0 or id > eng.strings.items.len) {
+        eng.setTrap(.invalid_handle);
+        return 0;
+    }
+    const src = eng.strings.items[@intCast(id - 1)];
+    const dst = eng.allocator.alloc(u16, src.len) catch {
+        eng.setTrap(.oom);
+        return 0;
+    };
+    const upper = to_upper != 0;
+    for (src, 0..) |cu, i| {
+        if (upper) {
+            if (cu >= 'a' and cu <= 'z') {
+                dst[i] = cu - 32;
+            } else if ((cu >= 0x00E0 and cu <= 0x00F6) or (cu >= 0x00F8 and cu <= 0x00FE)) {
+                dst[i] = cu - 32;
+            } else {
+                dst[i] = cu;
+            }
+        } else {
+            if (cu >= 'A' and cu <= 'Z') {
+                dst[i] = cu + 32;
+            } else if ((cu >= 0x00C0 and cu <= 0x00D6) or (cu >= 0x00D8 and cu <= 0x00DE)) {
+                dst[i] = cu + 32;
+            } else {
+                dst[i] = cu;
+            }
+        }
+    }
+    eng.strings.append(eng.allocator, dst) catch {
+        eng.allocator.free(dst);
+        eng.setTrap(.oom);
+        return 0;
+    };
+    return @intCast(eng.strings.items.len);
+}
+export fn tsfg_eng_console_write(e: ?*Engine, id: u64, level: i32) void {
+    const eng = e orelse return;
+    if (eng.isAborted()) return;
+    if (id == 0 or id > eng.strings.items.len) {
+        platform.writeConsole(level, "\n");
+        return;
+    }
+    const units = eng.strings.items[@intCast(id - 1)];
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(eng.allocator);
+    var i: usize = 0;
+    while (i < units.len) {
+        const cu = units[i];
+        var cp: u21 = cu;
+        if (cu >= 0xD800 and cu <= 0xDBFF and i + 1 < units.len and units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((@as(u21, cu - 0xD800) << 10) | @as(u21, units[i + 1] - 0xDC00));
+            i += 2;
+        } else {
+            if (cu >= 0xD800 and cu <= 0xDFFF) cp = 0xFFFD;
+            i += 1;
+        }
+        var enc: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &enc) catch 0;
+        if (n > 0) buf.appendSlice(eng.allocator, enc[0..n]) catch break;
+    }
+    buf.append(eng.allocator, '\n') catch {};
+    platform.writeConsole(level, buf.items);
+}
+export fn tsfg_eng_fuel_consumed(e: ?*const Engine) u64 {
+    return if (e) |eng| eng.fuel_consumed else 0;
+}
 export fn tsfg_eng_str_char_code_at(e: ?*Engine, id: u64, idx: i32) i32 {
     return if (e) |eng| eng.strCharCodeAt(id, idx) else -1;
 }
@@ -1374,6 +1448,7 @@ export fn tsfg_eng_global_is_init(e: ?*const Engine, idx: u32) i32 {
 export fn tsfg_eng_clear_call_state(e: ?*Engine, fuel: u64, depth: u32) void {
     const eng = e orelse return;
     eng.fuel = fuel;
+    eng.fuel_consumed = 0;
     eng.depth_limit = depth;
     eng.depth = 0;
     eng.trap = .none;

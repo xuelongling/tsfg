@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import { open, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { compileHir, compileProgram, compileSourceCore, compileOwnedCore, compileOwnedHir, compileOwnedStaticProgram, compileStaticProgram, compileSystemQuery, compileCommonBorrowProof, runBytecode } from "../compiler/pipeline.mjs";
@@ -15,7 +15,7 @@ import { referenceHirFormat } from '../compiler/reference-hir.mjs';
 import { familyOf } from '../compiler/module-callable-common.mjs';
 import { checkSystemQueryFileSize, systemQueryRequestContext } from '../compiler/system-query-facts.mjs';
 import { canonical } from '../compiler/identity.mjs';
-import { compileTsSourceToR05Bytecode, runTsOnR05ZigVm } from '../compiler/ts-driver.mjs';
+import { compileTsSourceToR05Bytecode, runTbcOnR05ZigVm, runTsOnR05ZigVm } from '../compiler/ts-driver.mjs';
 import { compileTsToLinuxAot, compileTsToWindowsAot, runTsOnWindowsAot } from '../compiler/tsfg-aot-driver.mjs';
 import { buildTsfgProject, loadLocalPackage } from './project-and-pkg.mjs';
 import { inspectAbi, inspectTbcBytecode, inspectTmeta } from './debugger/inspector-debugger.mjs';
@@ -59,39 +59,65 @@ try {
   const rawArgs = process.argv.slice(2);
   const subcmd = rawArgs[0];
 
+  const HELP_TEXT =
+    "Usage: tsfgc <command> [options]\n" +
+    "  build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release]\n" +
+    "  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]\n" +
+    "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--run] [--args a,b] [--fuel N]\n" +
+    "  inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg|.d.ts>\n" +
+    "  lsp              Start JSON-RPC 2.0 tsfg-lsp over stdio\n" +
+    "  dap              Start Debug Adapter Protocol tsfg-dap over stdio\n" +
+    "  service [--watch <file.ts>] [--tier bytecode|native]  Start CompilerService / live hot-reload daemon\n" +
+    "  version          Print toolchain version and contractSetId\n" +
+    "\nExit codes: 0 = ok, 2 = usage / compile / argument / runtime trap or exception failure.\n";
+
+  const requireOptionValue = (cmd, argv, idx) => {
+    const flag = argv[idx];
+    const next = argv[idx + 1];
+    if (next === undefined || next.startsWith("--")) {
+      throw new TypeError(`tsfgc ${cmd} usage: option '${flag}' requires a value`);
+    }
+    return next;
+  };
+
   // Unified Developer Product Subcommands (preserves all legacy `--ts` / `--input` CLI flags!)
   if (subcmd === "version" || subcmd === "--version" || subcmd === "-v") {
     process.stdout.write(JSON.stringify({ name: "tsfgc", version: "1.0.0", target: WINDOWS_X64_TARGET.target, contractSetId: contractSetId() }) + "\n");
     process.exit(0);
   }
-  if (subcmd === "help" || subcmd === "--help" || subcmd === "-h") {
-    process.stdout.write(
-      "Usage: tsfgc <command> [options]\n" +
-      "  build <project-dir> [--out <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release]\n" +
-      "  run <file.ts> [--entry <fn>] [--args a,b] [--fuel N] [--profile-trace <path>] [--breakpoint-pc N]\n" +
-      "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--run] [--args a,b]\n" +
-      "  inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg>\n" +
-      "  lsp              Start JSON-RPC 2.0 tsfg-lsp over stdio\n" +
-      "  dap              Start Debug Adapter Protocol tsfg-dap over stdio\n" +
-      "  service [--watch <file.ts>] [--tier bytecode|native]  Start CompilerService / live hot-reload daemon\n" +
-      "  version          Print toolchain version and contractSetId\n",
-    );
-    process.exit(0);
+  if (!subcmd || subcmd === "help" || subcmd === "--help" || subcmd === "-h") {
+    process.stdout.write(HELP_TEXT);
+    process.exit(subcmd ? 0 : 2);
   }
   if (subcmd === "lsp") {
-    startLspStdioServer();
-    await new Promise(() => {});
+    if (rawArgs.includes("--help") || rawArgs.includes("-h")) {
+      process.stdout.write("Usage: tsfgc lsp  (JSON-RPC 2.0 Language Server over stdio)\n");
+      process.exit(0);
+    }
+    const server = startLspStdioServer();
+    await server.closed;
+    process.exit(0);
   }
   if (subcmd === "dap") {
-    startDapStdioServer();
-    await new Promise(() => {});
+    if (rawArgs.includes("--help") || rawArgs.includes("-h")) {
+      process.stdout.write("Usage: tsfgc dap  (Debug Adapter Protocol server over stdio)\n");
+      process.exit(0);
+    }
+    const server = startDapStdioServer();
+    await server.closed;
+    process.exit(0);
   }
   if (subcmd === "service") {
+    if (rawArgs.includes("--help") || rawArgs.includes("-h")) {
+      process.stdout.write("Usage: tsfgc service [--watch <file.ts>] [--tier bytecode|native]\n");
+      process.exit(0);
+    }
     let watchFile = null;
     let tier = "bytecode";
     for (let i = 1; i < rawArgs.length; i++) {
-      if (rawArgs[i] === "--watch") watchFile = rawArgs[++i];
-      else if (rawArgs[i] === "--tier") tier = rawArgs[++i];
+      if (rawArgs[i] === "--watch") { watchFile = requireOptionValue("service", rawArgs, i); i++; }
+      else if (rawArgs[i] === "--tier") { tier = requireOptionValue("service", rawArgs, i); i++; }
+      else throw new TypeError(`tsfgc service usage: unknown option '${rawArgs[i]}'`);
     }
     if (!watchFile) {
       const svc = new R09CompilerService();
@@ -99,6 +125,7 @@ try {
       process.exit(0);
     }
     const absWatch = path.resolve(watchFile);
+    if (!existsSync(absWatch)) throw new TypeError(`r01-d-input: file not found '${watchFile}'`);
     const initialSource = await readFile(absWatch, "utf8");
     const session = new TsLiveHotReloadSession({ filePath: absWatch });
     const ready = await session.start(initialSource);
@@ -114,7 +141,13 @@ try {
   }
   if (subcmd === "inspect") {
     const file = rawArgs[1];
-    if (!file) throw new TypeError("tsfgc inspect: artifact file path required");
+    if (file === "--help" || file === "-h") {
+      process.stdout.write("Usage: tsfgc inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg|.d.ts>\n");
+      process.exit(0);
+    }
+    if (!file || file.startsWith("-")) throw new TypeError("tsfgc inspect usage: artifact file path required");
+    if (rawArgs.length > 2) throw new TypeError(`tsfgc inspect usage: unexpected argument '${rawArgs[2]}'`);
+    if (!existsSync(file)) throw new TypeError(`r01-d-input: file not found '${file}'`);
     const bytes = await readFile(file);
     let info;
     if (file.endsWith(".tbc")) info = inspectTbcBytecode(bytes);
@@ -123,6 +156,10 @@ try {
     else if (file.endsWith(".tpkg")) {
       const pkg = loadLocalPackage(bytes);
       info = { name: pkg.name, version: pkg.version, abiHash: pkg.abiHash, exports: pkg.exports, digest: pkg.digest };
+    } else if (file.endsWith(".d.ts")) {
+      const text = bytes.toString("utf8");
+      const exportsList = [...text.matchAll(/export\s+declare\s+(?:function|class|interface|type|const)\s+([A-Za-z0-9_$]+)/g)].map((m) => m[1]);
+      info = { kind: "d.ts", path: path.resolve(file), bytes: bytes.length, lines: text.split(/\r?\n/).length, exports: exportsList };
     } else {
       throw new TypeError(`tsfgc inspect: unsupported extension for '${file}'`);
     }
@@ -130,15 +167,26 @@ try {
     process.exit(0);
   }
   if (subcmd === "build") {
-    const projectDir = rawArgs[1] ?? ".";
+    if (rawArgs[1] === "--help" || rawArgs[1] === "-h") {
+      process.stdout.write("Usage: tsfgc build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release]\n");
+      process.exit(0);
+    }
+    const projectDir = rawArgs[1] && !rawArgs[1].startsWith("-") ? rawArgs[1] : ".";
+    const startIdx = rawArgs[1] && !rawArgs[1].startsWith("-") ? 2 : 1;
     const opts = { clean: false, emitAot: false, profile: "release", aotMode: "exe" };
-    for (let i = 2; i < rawArgs.length; i++) {
+    for (let i = startIdx; i < rawArgs.length; i++) {
       if (rawArgs[i] === "--clean") opts.clean = true;
       else if (rawArgs[i] === "--aot") opts.emitAot = true;
-      else if (rawArgs[i] === "--out") opts.outDir = rawArgs[++i];
-      else if (rawArgs[i] === "--cache") opts.cacheDir = rawArgs[++i];
-      else if (rawArgs[i] === "--profile") opts.profile = rawArgs[++i];
-      else if (rawArgs[i] === "--mode") opts.aotMode = rawArgs[++i];
+      else if (rawArgs[i] === "--out") { opts.outDir = requireOptionValue("build", rawArgs, i); i++; }
+      else if (rawArgs[i] === "--cache") { opts.cacheDir = requireOptionValue("build", rawArgs, i); i++; }
+      else if (rawArgs[i] === "--profile") { opts.profile = requireOptionValue("build", rawArgs, i); i++; }
+      else if (rawArgs[i] === "--mode") { opts.aotMode = requireOptionValue("build", rawArgs, i); i++; }
+      else if (rawArgs[i] === "--help" || rawArgs[i] === "-h") {
+        process.stdout.write("Usage: tsfgc build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release]\n");
+        process.exit(0);
+      } else {
+        throw new TypeError(`tsfgc build usage: unknown option '${rawArgs[i]}'`);
+      }
     }
     const built = await buildTsfgProject(path.resolve(projectDir), opts);
     process.stdout.write(JSON.stringify({
@@ -153,47 +201,89 @@ try {
   }
   if (subcmd === "run") {
     const tsFile = rawArgs[1];
-    if (!tsFile) throw new TypeError("tsfgc run: .ts file path required");
+    if (tsFile === "--help" || tsFile === "-h") {
+      process.stdout.write("Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]\n");
+      process.exit(0);
+    }
+    if (!tsFile || tsFile.startsWith("-")) throw new TypeError("tsfgc run usage: .ts or .tbc file path required");
     const runOpts = { isFile: true, entry: "main", args: [] };
     for (let i = 2; i < rawArgs.length; i++) {
-      if (rawArgs[i] === "--entry") runOpts.entry = rawArgs[++i];
-      else if (rawArgs[i] === "--args") runOpts.args = rawArgs[++i].split(",").filter(Boolean);
-      else if (rawArgs[i] === "--fuel") runOpts.fuel = Number(rawArgs[++i]);
+      if (rawArgs[i] === "--entry") { runOpts.entry = requireOptionValue("run", rawArgs, i); i++; }
+      else if (rawArgs[i] === "--args") { runOpts.args = requireOptionValue("run", rawArgs, i).split(",").filter(Boolean); i++; }
+      else if (rawArgs[i] === "--fuel") {
+        const rawFuel = requireOptionValue("run", rawArgs, i); i++;
+        runOpts.fuel = Number(rawFuel);
+        if (!Number.isFinite(runOpts.fuel) || runOpts.fuel < 0) throw new TypeError(`tsfgc run usage: invalid --fuel value '${rawFuel}'`);
+      }
       else if (rawArgs[i] === "--unfused") runOpts.unfused = true;
-      else if (rawArgs[i] === "--profile-trace") runOpts.profileTrace = rawArgs[++i];
-      else if (rawArgs[i] === "--breakpoint-pc") runOpts.breakpointPc = Number(rawArgs[++i]);
+      else if (rawArgs[i] === "--profile-trace") { runOpts.profileTrace = requireOptionValue("run", rawArgs, i); i++; }
+      else if (rawArgs[i] === "--breakpoint-pc") {
+        const rawPc = requireOptionValue("run", rawArgs, i); i++;
+        runOpts.breakpointPc = Number(rawPc);
+      }
+      else if (rawArgs[i] === "--help" || rawArgs[i] === "-h") {
+        process.stdout.write("Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]\n");
+        process.exit(0);
+      } else {
+        throw new TypeError(`tsfgc run usage: unknown option '${rawArgs[i]}'`);
+      }
     }
-    const { result } = await runTsOnR05ZigVm(path.resolve(tsFile), runOpts);
+    const absInput = path.resolve(tsFile);
+    if (!existsSync(absInput)) {
+      throw new TypeError(`r01-d-input: file not found '${tsFile}'`);
+    }
+    const { result, consoleOutput } = absInput.endsWith(".tbc")
+      ? await runTbcOnR05ZigVm(absInput, runOpts)
+      : await runTsOnR05ZigVm(absInput, runOpts);
+    if (consoleOutput) process.stdout.write(consoleOutput);
     process.stdout.write(JSON.stringify(result) + "\n");
-    process.exit(0);
+    process.exit(result.status === "ok" ? 0 : 2);
   }
   if (subcmd === "aot") {
     const tsFile = rawArgs[1];
-    if (!tsFile) throw new TypeError("tsfgc aot: .ts file path required");
-    /** @type {{ isFile: boolean, target: string, entry: string, entries?: string[], mode: string, outPath?: string, profile: string, args: string[], run: boolean }} */
+    if (tsFile === "--help" || tsFile === "-h") {
+      process.stdout.write("Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--run] [--args a,b] [--fuel N]\n");
+      process.exit(0);
+    }
+    if (!tsFile || tsFile.startsWith("-")) throw new TypeError("tsfgc aot usage: .ts file path required");
+    /** @type {{ isFile: boolean, target: string, entry: string, entries?: string[], mode: string, outPath?: string, profile: string, args: string[], fuel?: number, run: boolean }} */
     const aotOpts = { isFile: true, target: WINDOWS_X64_TARGET.target, entry: "main", mode: "exe", profile: "release", args: [], run: false };
     for (let i = 2; i < rawArgs.length; i++) {
-      if (rawArgs[i] === "--target") aotOpts.target = rawArgs[++i];
-      else if (rawArgs[i] === "--entry") aotOpts.entry = rawArgs[++i];
-      else if (rawArgs[i] === "--entries") aotOpts.entries = rawArgs[++i].split(",").filter(Boolean);
-      else if (rawArgs[i] === "--mode") aotOpts.mode = rawArgs[++i];
-      else if (rawArgs[i] === "--out") aotOpts.outPath = path.resolve(rawArgs[++i]);
-      else if (rawArgs[i] === "--profile") aotOpts.profile = rawArgs[++i];
-      else if (rawArgs[i] === "--args") aotOpts.args = rawArgs[++i].split(",").filter(Boolean);
+      if (rawArgs[i] === "--target") { aotOpts.target = requireOptionValue("aot", rawArgs, i); i++; }
+      else if (rawArgs[i] === "--entry") { aotOpts.entry = requireOptionValue("aot", rawArgs, i); i++; }
+      else if (rawArgs[i] === "--entries") { aotOpts.entries = requireOptionValue("aot", rawArgs, i).split(",").filter(Boolean); i++; }
+      else if (rawArgs[i] === "--mode") { aotOpts.mode = requireOptionValue("aot", rawArgs, i); i++; }
+      else if (rawArgs[i] === "--out") { aotOpts.outPath = path.resolve(requireOptionValue("aot", rawArgs, i)); i++; }
+      else if (rawArgs[i] === "--profile") { aotOpts.profile = requireOptionValue("aot", rawArgs, i); i++; }
+      else if (rawArgs[i] === "--args") { aotOpts.args = requireOptionValue("aot", rawArgs, i).split(",").filter(Boolean); i++; }
+      else if (rawArgs[i] === "--fuel") { aotOpts.fuel = Number(requireOptionValue("aot", rawArgs, i)); i++; }
       else if (rawArgs[i] === "--run") aotOpts.run = true;
+      else if (rawArgs[i] === "--help" || rawArgs[i] === "-h") {
+        process.stdout.write("Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--run] [--args a,b] [--fuel N]\n");
+        process.exit(0);
+      } else {
+        throw new TypeError(`tsfgc aot usage: unknown option '${rawArgs[i]}'`);
+      }
+    }
+    const absInput = path.resolve(tsFile);
+    if (!existsSync(absInput)) {
+      throw new TypeError(`r01-d-input: file not found '${tsFile}'`);
     }
     if (aotOpts.target === "linux-x86_64-gnu") {
       const linuxMode = aotOpts.mode === "dll" ? "so" : aotOpts.mode;
-      const artifact = await compileTsToLinuxAot(path.resolve(tsFile), { ...aotOpts, mode: linuxMode });
+      const artifact = await compileTsToLinuxAot(absInput, { ...aotOpts, mode: linuxMode });
       process.stdout.write(JSON.stringify({ status: "ok", target: artifact.target, triple: artifact.triple, mode: artifact.mode, profile: artifact.profile, outPath: artifact.outPath, objPath: artifact.objPath }) + "\n");
+      process.exit(0);
     } else if (aotOpts.run) {
-      const { artifact, result } = await runTsOnWindowsAot(path.resolve(tsFile), aotOpts);
+      const { artifact, result, consoleOutput } = await runTsOnWindowsAot(absInput, aotOpts);
+      if (consoleOutput) process.stdout.write(consoleOutput);
       process.stdout.write(JSON.stringify({ ...result, exePath: artifact.exePath, pdbPath: artifact.pdbPath }) + "\n");
+      process.exit(result.status === "ok" ? 0 : 2);
     } else {
-      const artifact = await compileTsToWindowsAot(path.resolve(tsFile), aotOpts);
+      const artifact = await compileTsToWindowsAot(absInput, aotOpts);
       process.stdout.write(JSON.stringify({ status: "ok", target: WINDOWS_X64_TARGET.target, mode: artifact.mode, profile: artifact.profile, outPath: artifact.outPath, pdbPath: artifact.pdbPath }) + "\n");
+      process.exit(0);
     }
-    process.exit(0);
   }
 
   const optionNames = ["--input", "--input-kind", "--frontend", "--core", "--vm", "--emit", "--requests", "--query-request", "--publication", "--kernel-request", "--gpu-request", "--package-response", "--ts", "--entry", "--args", "--fuel", "--unfused", "--out", "--profile", "--optimize"];
@@ -393,6 +483,9 @@ try {
   }
   }
 } catch (error) {
+  if (error instanceof Error && 'status' in error && error.status === 'reject' && 'code' in error) {
+    process.stdout.write(JSON.stringify({ status: "reject", code: error.code, message: error.message }) + "\n");
+  }
   const chain=error instanceof Error&&'callChain' in error?'; callChain='+canonical(error.callChain):'';
   const primary=error instanceof Error&&'ruleId' in error&&error.ruleId==='r01-gpu'&&'primary' in error
     ?/** @type {import('../compiler/common-program-gpu-bindings.mjs').GpuSource|undefined} */(error.primary):undefined;

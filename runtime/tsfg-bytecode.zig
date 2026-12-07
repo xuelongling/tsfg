@@ -323,6 +323,8 @@ pub const Op = enum(u8) {
     instanceof_op = 151, // dst, a=obj_reg, imm32=target_type_id
     ecs_col_get = 152, // dst, a=chunk_ctx_reg, b=row_reg, imm32=col_idx_and_field
     ecs_col_set = 153, // a=chunk_ctx_reg, b=row_reg, dst=val_reg, imm32=col_idx_and_field
+    str_to_case = 154, // dst, a=str_reg, imm32=0(lower)|1(upper)
+    console_log = 155, // a=str_reg, imm32=0(log/stdout)|1(warn/stderr)|2(error/stderr)
 
     // --- Internal-only predecoded superinstructions (NEVER serialized on disk!) ---
     super_add_i32_imm = 200, // fused: const_i32 + add_i32 (dst = a + imm32; const_i32.dst provably dead!)
@@ -637,7 +639,7 @@ const Cursor = struct {
 fn isDiskOpcode(raw: u8, ver: u32) bool {
     if (ver >= VERSION_V3) {
         return switch (raw) {
-            0...7, 10...153 => true,
+            0...7, 10...155 => true,
             else => false,
         };
     }
@@ -810,6 +812,7 @@ fn opReadsReg(ins: DecodedOp, reg: u16) bool {
         .conv_scalar,
         .str_view,
         .str_to_string,
+        .str_to_case,
         .typeof_op,
         .instanceof_op,
         .cond_br,
@@ -819,6 +822,7 @@ fn opReadsReg(ins: DecodedOp, reg: u16) bool {
         .mark_uninit,
         .mark_init,
         .check_init,
+        .console_log,
         => ins.a == reg,
 
         .field_set, .env_set => ins.a == reg or ins.dst == reg,
@@ -948,6 +952,7 @@ fn opKillsRegOnNormalFlow(ins: DecodedOp, reg: u16) bool {
         .set_add,
         .span_set,
         .ecs_col_set,
+        .console_log,
         => false,
         else => ins.dst == reg,
     };
@@ -1377,6 +1382,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                 .array_pop,
                 .str_view,
                 .str_to_string,
+                .str_to_case,
                 .typeof_op,
                 .instanceof_op,
                 => {
@@ -1388,7 +1394,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                     if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
                     if (ins.imm32 != 0 and ins.imm32 != 1) return error.InvalidOpcode;
                 },
-                .throw_exc, .span_release, .mark_uninit, .mark_init, .check_init => {
+                .throw_exc, .span_release, .mark_uninit, .mark_init, .check_init, .console_log => {
                     if (ins.a >= reg_count) return error.InvalidRegister;
                 },
                 .new_obj => {

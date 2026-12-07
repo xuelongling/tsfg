@@ -908,12 +908,17 @@ export function startLspStdioServer(opts = {}) {
     }
   });
 
+  let resolveClosed;
+  const closed = new Promise((r) => { resolveClosed = r; });
+
   process.stdin.on('end', () => {
     processing.finally(async () => {
       await server.closeAsync();
+      resolveClosed(0);
     });
   });
 
+  server.closed = closed;
   return server;
 }
 

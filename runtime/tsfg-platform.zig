@@ -37,6 +37,14 @@ const Win32 = struct {
     extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) c_int;
     extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
     extern "kernel32" fn GetCurrentProcessId() callconv(.winapi) u32;
+    extern "kernel32" fn GetStdHandle(nStdHandle: u32) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn WriteFile(
+        hFile: *anyopaque,
+        lpBuffer: [*]const u8,
+        nNumberOfBytesToWrite: u32,
+        lpNumberOfBytesWritten: ?*u32,
+        lpOverlapped: ?*anyopaque,
+    ) callconv(.winapi) c_int;
 };
 
 const Posix = struct {
@@ -133,5 +141,32 @@ pub fn currentThreadId() u32 {
         return @intCast(@max(0, std.os.linux.gettid()));
     } else {
         return 0;
+    }
+}
+
+/// Write UTF-8 console output bytes directly to OS stdout (level==0) or stderr (level!=0)
+/// using only kernel32.dll / Linux syscall (zero extra runtime DLL dependencies).
+pub fn writeConsole(level: i32, bytes: []const u8) void {
+    if (bytes.len == 0) return;
+    if (comptime IS_WINDOWS) {
+        const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
+        const STD_ERROR_HANDLE: u32 = @bitCast(@as(i32, -12));
+        const h = Win32.GetStdHandle(if (level == 0) STD_OUTPUT_HANDLE else STD_ERROR_HANDLE) orelse return;
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const chunk: u32 = @intCast(@min(bytes.len - off, 65536));
+            var written: u32 = 0;
+            if (Win32.WriteFile(h, bytes.ptr + off, chunk, &written, null) == 0) break;
+            if (written == 0) break;
+            off += written;
+        }
+    } else if (comptime IS_LINUX) {
+        const fd: i32 = if (level == 0) 1 else 2;
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const rc = std.os.linux.write(fd, bytes.ptr + off, bytes.len - off);
+            if (@as(isize, @bitCast(rc)) <= 0) break;
+            off += rc;
+        }
     }
 }

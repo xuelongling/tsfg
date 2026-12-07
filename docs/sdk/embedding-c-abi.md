@@ -90,7 +90,27 @@ cl /O2 /MT /I"%SDK%\include" main.c "%SDK%\lib\tsfg_runtime.lib" kernel32.lib nt
 
 - **`TsfgEngineHandle` / `TsfgModuleHandle`**：不透明引擎实例句柄与持久化模块句柄。
 - **`TsfgVal`**：16 字节统一值表示，包含 `tag`（`TsfgValTag`：`UNDEFINED`、`NULL`、`BOOL`、`I32`、`F64`、`REF`、`CLOSURE`、`ARRAY`、`SPAN`、`STRING`、`I64`、`U32`、`U64`、`F32`、`MAP`、`SET`）、`flags`、`aux` 与 64 位 `payload`。
-- **`TsfgTrapCode`**：确定性 Trap 枚举（`0` 为无错误；包含燃料耗尽、调用深度超限、除零、越界、借用冲突、Span 过期/只读/逃逸、未定义数值、TDZ、窄化溢出、OOM、非法句柄、取余零、移位越界、非法 UTF-8）。
+- **`TsfgTrapCode`**：确定性 Trap 枚举（机器可读对照表见 `contracts\traps.json`）：
+
+| 值 | C 枚举名 | 规范 Trap 码（VM / AOT） | 含义 |
+| --- | --- | --- | --- |
+| 0 | `TSFG_TRAP_NONE` | `""` | 无错误 |
+| 1 | `TSFG_TRAP_FUEL` | `r01-t-fuel` | 语义燃料耗尽 |
+| 2 | `TSFG_TRAP_DEPTH` | `r01-t-depth` | 活动调用栈深度超限 |
+| 3 | `TSFG_TRAP_DIVIDE_ZERO` | `r01-t-divide-zero` | 整数除以零 |
+| 4 | `TSFG_TRAP_BOUNDS` | `r01-t-bounds` | 数组 / Span / 字符串下标越界 |
+| 5 | `TSFG_TRAP_BORROW_CONFLICT` | `r01-t-borrow-conflict` | 活跃 Span 借用期间发生结构变更冲突 |
+| 6 | `TSFG_TRAP_SPAN_EXPIRED` | `r01-t-span-expired` | 访问已失效 Span |
+| 7 | `TSFG_TRAP_SPAN_READONLY` | `r01-t-span-readonly` | 写入只读 `ReadSpan` |
+| 8 | `TSFG_TRAP_SPAN_ESCAPE` | `r01-t-span-escape` | 非逃逸 Span 试图逃逸词法作用域 |
+| 9 | `TSFG_TRAP_UNDEF_NUMERIC` | `r01-t-undefined-numeric-use` | 对 `undefined` 进行数值运算 |
+| 10 | `TSFG_TRAP_TDZ` | `r01-t-tdz` | 暂时性死区 / 未初始化访问 |
+| 11 | `TSFG_TRAP_NARROW` | `r01-t-narrow` | 范围检查窄化溢出或非空断言失败 |
+| 12 | `TSFG_TRAP_OOM` | `r05-execution-abort-oom` | 受管堆或内存预算耗尽 |
+| 13 | `TSFG_TRAP_INVALID_HANDLE` | `r01-t-invalid-handle` | 非法或类型不匹配的受管句柄 |
+| 14 | `TSFG_TRAP_REMAINDER_ZERO` | `r01-t-remainder-zero` | 整数取余零 |
+| 15 | `TSFG_TRAP_SHIFT_COUNT` | `r01-t-shift-count` | 移位计数为负或大于等于位宽 |
+| 16 | `TSFG_TRAP_INVALID_UTF8` | `r01-t-invalid-utf8` | 含孤立代理项无法转为严格 UTF-8 视图 |
 - **`TsfgStringView`**：`{ const uint8_t* ptr; size_t len; }`，表示严格 UTF-8 字节视图。
 - **`TsfgAotShadowFrame`**：移动 GC 阴影栈帧节点，用于向运行时注册原生栈上的受管对象指针。
 - **`TsfgHostApi`**：版本化宿主函数指针表（`TSFG_HOST_API_ABI_VERSION = 1`），用于向热更新补丁 DLL 注入运行时回调。
@@ -119,7 +139,7 @@ cl /O2 /MT /I"%SDK%\include" main.c "%SDK%\lib\tsfg_runtime.lib" kernel32.lib nt
 ### 4.4 数组、Span、字符串与集合
 - **数组**：`tsfg_rt_alloc_array`、`tsfg_rt_array_len`、`tsfg_rt_array_get`、`tsfg_rt_array_set`、`tsfg_rt_array_push`、`tsfg_rt_array_pop`、`tsfg_rt_array_resize`
 - **借用 Span**：`tsfg_rt_alloc_span`、`tsfg_rt_span_release`、`tsfg_rt_span_len`、`tsfg_rt_span_get`、`tsfg_rt_span_set`
-- **字符串**：`tsfg_rt_alloc_string_u16`、`tsfg_rt_string_len`、`tsfg_rt_string_char_code_at`、`tsfg_rt_string_concat`、`tsfg_rt_string_slice`、`tsfg_rt_string_to_strict_view`、`tsfg_rt_val_to_string`、`tsfg_rt_val_to_string_parts`
+- **字符串与控制台**：`tsfg_rt_alloc_string_u16`、`tsfg_rt_string_len`、`tsfg_rt_string_char_code_at`、`tsfg_rt_string_concat`、`tsfg_rt_string_slice`、`tsfg_rt_string_to_case`、`tsfg_rt_string_to_strict_view`、`tsfg_rt_val_to_string`、`tsfg_rt_val_to_string_parts`、`tsfg_rt_console_write`
 - **Map / Set**：`tsfg_rt_alloc_map`、`tsfg_rt_map_get/set/has/delete/size/clear`、`tsfg_rt_alloc_set`、`tsfg_rt_set_add/has/delete/size/clear`
 - **闭包与全局槽**：`tsfg_rt_alloc_env`、`tsfg_rt_alloc_closure`、`tsfg_rt_global_get`、`tsfg_rt_global_set`
 
