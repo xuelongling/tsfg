@@ -15,7 +15,7 @@ followed by external-matrix R13/W7 **Certified Release**. See the
 
 `tcfg` ships a unified Windows x64 (`windows-x86_64-msvc`, baseline `x86-64-v2`) toolchain and zero-compiler-dependency Zig runtime:
 
-- **Single Unified TypeScript Pipeline**: Single-file and multi-file `.ts` modules compile through the Go TypeScript frontend (`tsfg-frontend.exe`), HIR, and C++ MLIR Core IR (`tsfg-core-ir.exe`) into BOTH verified `TSFGR05B` bytecode (`tsfg-r05-vm.exe`) and native Windows x64 AOT executables/DLLs with detached `.pdb` symbols (`clang-cl` + `lld-link`).
+- **Single Unified TypeScript Pipeline**: Single-file and multi-file `.ts` modules compile through the Go TypeScript frontend (`tsfg-frontend.exe`), HIR, and C++ MLIR Core IR (`tsfg-core-ir.exe`) into BOTH verified `TSFGR05B` bytecode (`tsfg-vm.exe`) and native Windows x64 AOT executables/DLLs with detached `.pdb` symbols (`clang-cl` + `lld-link`).
 - **Unified Embeddable Runtime**: `runtime/tsfg-runtime.zig` (`tsfg-runtime.exe`, `tsfg_runtime.lib`, `include/tsfg_runtime.h`) integrates the moving generational GC (`r06`), persistent multi-frame register VM (`r05`), 3-phase hot-reload `FunctionCell` (`r09`), dynamic `@component` ECS + persistent work-stealing thread pool (`r10`), hardware-first Vulkan 1.3 compute backend with Lavapipe fallback (`r11`), and Win32 `QueryPerformanceCounter` Chrome Trace profiler.
 - **Developer CLI (`bin/tsfgc.cmd` / `tooling/tsfgc.mjs`)**:
   - `tsfgc build <project-dir> [--aot] [--mode exe|dll] [--profile debug|release]` — builds `.tbc`, `.tsfgabi`, `.tmeta`, `.tpkg`, Zig/TS bindings, and optional native `.exe`/`.dll` + `.pdb`

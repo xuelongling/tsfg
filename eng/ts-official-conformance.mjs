@@ -11,7 +11,7 @@ import {
   checkTsfgForbiddenSyntax,
   compileTsSourceToR05Bytecode,
   runTsOnR05ZigVm,
-} from '../compiler/r05-ts-driver.mjs';
+} from '../compiler/ts-driver.mjs';
 import { runTsOnWindowsAot } from '../compiler/tsfg-aot-driver.mjs';
 
 const JS_EXT_RE = /\.(?:js|jsx|mjs|cjs)$/i;

@@ -21,16 +21,16 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, watch } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { canonical, sha256 } from '../../compiler/r04-identity.mjs';
-import { emitCompilerServiceMessage } from '../../compiler/r04-protocols.mjs';
-import { compileTsSourceToR05Bytecode } from '../../compiler/r05-ts-driver.mjs';
+import { canonical, sha256 } from '../../compiler/tsfg-identity.mjs';
+import { emitCompilerServiceMessage } from '../../compiler/protocols.mjs';
+import { compileTsSourceToR05Bytecode } from '../../compiler/ts-driver.mjs';
 import { compileTsToLinuxAot, compileTsToWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
 import {
   resolveFrontendExe,
   resolveRuntimeExe,
   resolveTempDir,
 } from '../../compiler/tsfg-paths.mjs';
-import { R09CompilerService } from './r09-compiler-service.mjs';
+import { R09CompilerService } from './compiler-service.mjs';
 
 function canonicalHostTriple() {
   if (process.platform === 'linux') return 'linux-x86_64-gnu';
@@ -102,8 +102,10 @@ export function extractTsHirProgram(sourceText, filePath = '/src/main.ts', opts 
   const parsed = JSON.parse(res.stdout);
   if (parsed.status !== 'ok' || !parsed.program) {
     const diagText = (parsed.diagnostics ?? []).map((d) => `${d.code}: ${d.message}`).join('; ');
-    const err = new Error(`ts-live-hot-reload: tsfg-frontend HIR error: ${diagText || 'unknown error'}`);
-    err.diagnostics = parsed.diagnostics ?? [];
+    const err = Object.assign(
+      new Error(`ts-live-hot-reload: tsfg-frontend HIR error: ${diagText || 'unknown error'}`),
+      { diagnostics: parsed.diagnostics ?? [] },
+    );
     throw err;
   }
   return { program: parsed.program, rootFile };
@@ -671,7 +673,7 @@ export class TsLiveHotReloadSession {
    *   - `tier: 'three_phase'` (true 3-phase: Old Native -> Immediate Verified Bytecode -> Background Native DLL -> Atomic Swap & Reclaim)
    *
    * @param {string} newSource
-   * @param {{ tier?: 'bytecode' | 'native' | 'three_phase', onBytecodePhase?: Function, onNativePhase?: Function, waitForNative?: boolean }} [opts]
+   * @param {{ tier?: 'bytecode' | 'native' | 'three_phase', onBytecodePhase?: Function, onNativePhase?: Function, waitForNative?: boolean, compileNative?: Function }} [opts]
    */
   async applySourceUpdate(newSource, opts = {}) {
     if (this._stopped) {

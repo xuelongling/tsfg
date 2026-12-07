@@ -3,10 +3,10 @@
 // Implements Content-Length framed JSON-RPC over stdio (and programmatic `handleMessage`)
 // driving live interactive `InteractiveVmSession` execution (`next`, `stepIn`, `stepOut`,
 // `continue`, dynamic `setBreakpoints`, multi-frame `stackTrace`, scoped `scopes`/`variables`,
-// and live `evaluate`), verified against `tsfg-r05-vm.exe` with Win32 QPC Chrome tracing!
+// and live `evaluate`), verified against `tsfg-vm.exe` with Win32 QPC Chrome tracing!
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { UnifiedDebugSession } from './r12-inspector-debugger.mjs';
+import { UnifiedDebugSession } from './inspector-debugger.mjs';
 
 export class TsfgDapServer {
   constructor() {

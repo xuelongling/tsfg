@@ -3,7 +3,7 @@
 // Removes any runtime dependency on `tests/r03/common-program-positive.json` so `tsfgc`
 // operates cleanly inside standalone Windows x64 SDK distributions.
 import { createHash } from 'node:crypto';
-import { WINDOWS_X64_TARGET } from '../r04-identity.mjs';
+import { WINDOWS_X64_TARGET } from '../tsfg-identity.mjs';
 
 export const TSFG_PRELUDE_VIRTUAL_PATH = '/src/minimal-arrays-v8.d.ts';
 

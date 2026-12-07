@@ -3,15 +3,15 @@
 //   Assembles a complete, self-contained Windows x64 `tsfg` SDK layout (`bin/`, `lib/`, `include/`,
 //   `stdlib/`, `compiler/`, `tooling/`, `contracts/`, `LICENSE`, `NOTICE`, `spdx-sbom.json`,
 //   `sdk-manifest.json`, `sdk-provenance.sig.json`) that runs `tsfgc`, `tsfg-runtime.exe`, and
-//   `tsfg-r05-vm.exe` from an isolated directory with ZERO repository checkout!
+//   `tsfg-vm.exe` from an isolated directory with ZERO repository checkout!
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { canonical, contractSetId, sha256, WINDOWS_X64_TARGET } from '../compiler/r04-identity.mjs';
-import { ensureR05VmBinary } from '../compiler/r05-ts-driver.mjs';
+import { canonical, contractSetId, sha256, WINDOWS_X64_TARGET } from '../compiler/tsfg-identity.mjs';
+import { ensureR05VmBinary } from '../compiler/ts-driver.mjs';
 import { ensureCommonEngineLib } from '../compiler/tsfg-aot-driver.mjs';
 import {
   REPO_ROOT,
@@ -27,7 +27,7 @@ import {
   auditRuntimeDependencyClosure,
   auditSpdxAndGenerateSbom,
   signAndVerifyReleaseBundle,
-} from '../tooling/release/r13-release-audit.mjs';
+} from '../tooling/release/release-audit.mjs';
 
 async function ensureRuntimeBinaries(opts = {}) {
   const zigExe = resolveZigExe(opts.zig);
@@ -90,7 +90,7 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   // 1. Copy native executables, static libraries, headers, prelude, and launchers
   await Promise.all([
     cp(bins.runtimeExe, path.join(sdkDir, 'bin', 'tsfg-runtime.exe')),
-    cp(bins.vmExe, path.join(sdkDir, 'bin', 'tsfg-r05-vm.exe')),
+    cp(bins.vmExe, path.join(sdkDir, 'bin', 'tsfg-vm.exe')),
     cp(frontendExe, path.join(sdkDir, 'bin', 'tsfg-frontend.exe')),
     cp(coreIrExe, path.join(sdkDir, 'bin', 'tsfg-core-ir.exe')),
     cp(path.join(REPO_ROOT, 'bin', 'tsfgc.cmd'), path.join(sdkDir, 'bin', 'tsfgc.cmd')),
@@ -127,7 +127,7 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   const depAudit = await auditRuntimeDependencyClosure(REPO_ROOT, {
     binaries: [
       path.join(sdkDir, 'bin', 'tsfg-runtime.exe'),
-      path.join(sdkDir, 'bin', 'tsfg-r05-vm.exe'),
+      path.join(sdkDir, 'bin', 'tsfg-vm.exe'),
     ],
   });
   if (!depAudit.ok) {

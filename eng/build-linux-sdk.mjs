@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Cross-Platform Linux x86_64 GNU (`linux-x86_64-gnu`) Product SDK Packager:
-//   Cross-compiles native ELF64 x86-64 binaries (`tsfg-runtime`, `tsfg-r05-vm`, `tsfg-frontend`)
+//   Cross-compiles native ELF64 x86-64 binaries (`tsfg-runtime`, `tsfg-vm`, `tsfg-frontend`)
 //   and static archives (`libtsfg_runtime.a`, `libtsfg_common_engine.a`) directly from Windows or Linux,
 //   audits ELF64 headers & dynamic dependencies (zero LLVM/Clang/Go/Node/MLIR imports in runtime),
 //   and emits a self-contained Linux x64 SDK layout with SPDX 2.3 SBOM, SHA-256 manifest, and Ed25519 provenance.
@@ -10,7 +10,7 @@ import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { canonical, contractSetId, LINUX_X64_TARGET, sha256 } from '../compiler/r04-identity.mjs';
+import { canonical, contractSetId, LINUX_X64_TARGET, sha256 } from '../compiler/tsfg-identity.mjs';
 import { ensureLinuxCommonEngineLib } from '../compiler/tsfg-aot-driver.mjs';
 import {
   REPO_ROOT,
@@ -21,7 +21,7 @@ import {
 import {
   auditSpdxAndGenerateSbom,
   signAndVerifyReleaseBundle,
-} from '../tooling/release/r13-release-audit.mjs';
+} from '../tooling/release/release-audit.mjs';
 
 const FORBIDDEN_ELF_NEEDED_RE = /(?:llvm|clang|mlir|node|v8|kernel32|msvcrt|ucrtbase)/i;
 
@@ -130,7 +130,7 @@ function resolveTsFrontendGoRoot(overrideRoot = undefined) {
 }
 
 /**
- * Cross-compile all Linux x86_64 GNU native artifacts (`tsfg-runtime`, `tsfg-r05-vm`,
+ * Cross-compile all Linux x86_64 GNU native artifacts (`tsfg-runtime`, `tsfg-vm`,
  * `libtsfg_runtime.a`, `libtsfg_common_engine.a`, and Go `tsfg-frontend`).
  */
 export async function ensureLinuxRuntimeArtifacts(opts = {}) {
@@ -144,7 +144,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
 
   const commonLib = await ensureLinuxCommonEngineLib(path.join(outRoot, 'libtsfg_common_engine.a'), opts);
   const runtimeLib = path.join(outRoot, 'libtsfg_runtime.a');
-  const vmExe = path.join(outRoot, 'tsfg-r05-vm');
+  const vmExe = path.join(outRoot, 'tsfg-vm');
   const runtimeExe = path.join(outRoot, 'tsfg-runtime');
   const frontendExe = path.join(outRoot, 'tsfg-frontend');
 
@@ -163,7 +163,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
     isStale(runtimeLib, [
       path.join(REPO_ROOT, 'runtime', 'tsfg-runtime.zig'),
       path.join(REPO_ROOT, 'runtime', 'tsfg-platform.zig'),
-      path.join(REPO_ROOT, 'runtime', 'r05-vm.zig'),
+      path.join(REPO_ROOT, 'runtime', 'tsfg-vm.zig'),
     ])
   ) {
     const r = spawnSync(
@@ -176,25 +176,25 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
 
   if (
     isStale(vmExe, [
-      path.join(REPO_ROOT, 'runtime', 'r05-vm-cli.zig'),
-      path.join(REPO_ROOT, 'runtime', 'r05-vm.zig'),
-      path.join(REPO_ROOT, 'runtime', 'r05-bytecode.zig'),
+      path.join(REPO_ROOT, 'runtime', 'tsfg-vm-cli.zig'),
+      path.join(REPO_ROOT, 'runtime', 'tsfg-vm.zig'),
+      path.join(REPO_ROOT, 'runtime', 'tsfg-bytecode.zig'),
       path.join(REPO_ROOT, 'runtime', 'tsfg-platform.zig'),
     ])
   ) {
     const r = spawnSync(
       zigExe,
-      ['build-exe', 'r05-vm-cli.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${vmExe}`],
+      ['build-exe', 'tsfg-vm-cli.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${vmExe}`],
       { cwd: path.join(REPO_ROOT, 'runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() },
     );
-    if (r.status !== 0) throw new Error(`linux-sdk: build tsfg-r05-vm failed:\n${r.stderr.toString('utf8')}`);
+    if (r.status !== 0) throw new Error(`linux-sdk: build tsfg-vm failed:\n${r.stderr.toString('utf8')}`);
   }
 
   if (
     isStale(runtimeExe, [
       path.join(REPO_ROOT, 'runtime', 'tsfg-runtime-cli.zig'),
       path.join(REPO_ROOT, 'runtime', 'tsfg-runtime.zig'),
-      path.join(REPO_ROOT, 'runtime', 'r05-vm.zig'),
+      path.join(REPO_ROOT, 'runtime', 'tsfg-vm.zig'),
       path.join(REPO_ROOT, 'runtime', 'tsfg-platform.zig'),
     ])
   ) {
@@ -266,7 +266,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
 
   await Promise.all([
     cp(bins.runtimeExe, path.join(sdkDir, 'bin', 'tsfg-runtime')),
-    cp(bins.vmExe, path.join(sdkDir, 'bin', 'tsfg-r05-vm')),
+    cp(bins.vmExe, path.join(sdkDir, 'bin', 'tsfg-vm')),
     cp(bins.frontendExe, path.join(sdkDir, 'bin', 'tsfg-frontend')),
     cp(path.join(REPO_ROOT, 'bin', 'tsfgc'), path.join(sdkDir, 'bin', 'tsfgc')),
     cp(bins.runtimeLib, path.join(sdkDir, 'lib', 'libtsfg_runtime.a')),
@@ -299,7 +299,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   // ELF64 binary & archive audits (Zero compiler/LLVM/Go/Node runtime dependencies)
   const elfAudits = await Promise.all([
     inspectElf64Binary(path.join(sdkDir, 'bin', 'tsfg-runtime')),
-    inspectElf64Binary(path.join(sdkDir, 'bin', 'tsfg-r05-vm')),
+    inspectElf64Binary(path.join(sdkDir, 'bin', 'tsfg-vm')),
     inspectElf64Binary(path.join(sdkDir, 'bin', 'tsfg-frontend')),
   ]);
   for (const a of elfAudits) {

@@ -3,7 +3,7 @@
 # `tsfg.package` (`.tpkg`) Precompiled Package Contract
 
 `tsfg.package` defines the canonical, content-addressed local precompiled package envelope
-produced by `tsfgc build` (`tooling/r12-project-and-pkg.mjs:sealLocalPackage`) and consumed
+produced by `tsfgc build` (`tooling/project-and-pkg.mjs:sealLocalPackage`) and consumed
 detached from original `.ts` sources by `loadLocalPackage`.
 
 ## Invariants

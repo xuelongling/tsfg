@@ -15,15 +15,15 @@ import { referenceHirFormat } from '../compiler/reference-hir.mjs';
 import { familyOf } from '../compiler/module-callable-common.mjs';
 import { checkSystemQueryFileSize, systemQueryRequestContext } from '../compiler/system-query-facts.mjs';
 import { canonical } from '../compiler/identity.mjs';
-import { compileTsSourceToR05Bytecode, runTsOnR05ZigVm } from '../compiler/r05-ts-driver.mjs';
+import { compileTsSourceToR05Bytecode, runTsOnR05ZigVm } from '../compiler/ts-driver.mjs';
 import { compileTsToLinuxAot, compileTsToWindowsAot, runTsOnWindowsAot } from '../compiler/tsfg-aot-driver.mjs';
-import { buildTsfgProject, loadLocalPackage } from './r12-project-and-pkg.mjs';
-import { inspectAbi, inspectTbcBytecode, inspectTmeta } from './debugger/r12-inspector-debugger.mjs';
-import { startLspStdioServer } from './lsp/r12-tsfg-lsp.mjs';
+import { buildTsfgProject, loadLocalPackage } from './project-and-pkg.mjs';
+import { inspectAbi, inspectTbcBytecode, inspectTmeta } from './debugger/inspector-debugger.mjs';
+import { startLspStdioServer } from './lsp/tsfg-lsp.mjs';
 import { startDapStdioServer } from './debugger/tsfg-dap.mjs';
-import { R09CompilerService } from './compiler-service/r09-compiler-service.mjs';
+import { R09CompilerService } from './compiler-service/compiler-service.mjs';
 import { TsLiveHotReloadSession } from './compiler-service/ts-live-hot-reload.mjs';
-import { contractSetId, WINDOWS_X64_TARGET } from '../compiler/r04-identity.mjs';
+import { contractSetId, WINDOWS_X64_TARGET } from '../compiler/tsfg-identity.mjs';
 
 /** @param {string} file @param {(size: bigint) => number} checkSize @param {'Query'|'HIR'|'Common'|'Generic package RPC'} kind */
 async function readStableInputFile(file,checkSize,kind){

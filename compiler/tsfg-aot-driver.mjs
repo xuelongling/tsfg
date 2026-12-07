@@ -18,7 +18,7 @@ import {
   compileTsFilesToHir,
   compileTsSourceToR05Bytecode,
   runCoreIrUnified,
-} from './r05-ts-driver.mjs';
+} from './ts-driver.mjs';
 import {
   REPO_ROOT,
   resolveClangClExe,
@@ -645,12 +645,36 @@ ${exportAttr} int32_t tsfg_hot_bind_host_api(const TsfgHostApi *api) {
   return 0;
 }
 
+static void tsfg_hot_free_cell_map(void) {
+  if (g_cell_map_ptr != g_cell_map_static) {
+    free(g_cell_map_ptr);
+    g_cell_map_ptr = g_cell_map_static;
+  }
+  g_cell_map_len = 0u;
+}
+
+#if defined(_WIN32)
+int __stdcall DllMain(void *hinst, unsigned long reason, void *reserved) {
+  (void)hinst;
+  (void)reserved;
+  if (reason == 0ul) {
+    tsfg_hot_free_cell_map();
+  }
+  return 1;
+}
+#else
+__attribute__((destructor)) static void tsfg_hot_so_fini(void) {
+  tsfg_hot_free_cell_map();
+}
+#endif
+
 ${exportAttr} void tsfg_hot_bind_cell_map(const uint32_t *map, uint32_t count) {
   if (!map || count == 0u) {
-    g_cell_map_len = 0u;
+    tsfg_hot_free_cell_map();
     return;
   }
   if (count <= 8192u) {
+    tsfg_hot_free_cell_map();
     memcpy(g_cell_map_static, map, (size_t)count * sizeof(uint32_t));
     g_cell_map_ptr = g_cell_map_static;
     g_cell_map_len = count;

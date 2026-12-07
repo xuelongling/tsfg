@@ -15,7 +15,7 @@ export function resolveSdkRoot(overrideRoot) {
   if (overrideRoot) return path.resolve(overrideRoot);
   if (process.env.TSFG_SDK_ROOT) return path.resolve(process.env.TSFG_SDK_ROOT);
   // Check if sibling `bin/` exists relative to package root (standalone unpacked SDK)
-  if (existsSync(path.join(REPO_ROOT, 'bin', 'tsfg-r05-vm.exe')) || existsSync(path.join(REPO_ROOT, 'bin', 'tsfg-runtime.exe'))) {
+  if (existsSync(path.join(REPO_ROOT, 'bin', 'tsfg-vm.exe')) || existsSync(path.join(REPO_ROOT, 'bin', 'tsfg-runtime.exe'))) {
     return REPO_ROOT;
   }
   return REPO_ROOT;
@@ -206,18 +206,21 @@ export function resolveLldLinkExe(overridePath) {
   ]);
 }
 
-export function resolveR05VmExe(overridePath) {
+export function resolveVmExe(overridePath) {
   const sdk = resolveSdkRoot();
   const buildRoot = process.env.TSFG_BUILD_ROOT ?? path.join(resolveTempDir(), 'tsfg-build');
   const existing = firstExistingOnly([
     overridePath,
+    process.env.TSFG_VM_EXE,
     process.env.TSFG_R05_VM_EXE,
-    path.join(sdk, 'bin', 'tsfg-r05-vm.exe'),
-    path.join(buildRoot, 'r05', 'tsfg-r05-vm.exe'),
-    'E:\\tsfg-build\\r05\\tsfg-r05-vm.exe',
+    path.join(sdk, 'bin', 'tsfg-vm.exe'),
+    path.join(buildRoot, 'runtime', 'tsfg-vm.exe'),
+    'E:\\tsfg-build\\runtime\\tsfg-vm.exe',
   ]);
-  return existing ?? overridePath ?? path.join(buildRoot, 'r05', 'tsfg-r05-vm.exe');
+  return existing ?? overridePath ?? path.join(buildRoot, 'runtime', 'tsfg-vm.exe');
 }
+
+export const resolveR05VmExe = resolveVmExe;
 
 export function resolveRuntimeExe(overridePath) {
   const sdk = resolveSdkRoot();

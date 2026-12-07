@@ -15,7 +15,7 @@
 //!     non-escaping ReadSpan/MutSpan borrows with Q11/Q13 conflict & escape guards.
 const std = @import("std");
 const managed = @import("managed-heap.zig");
-const rt_mod = @import("r06-runtime.zig");
+const rt_mod = @import("tsfg-core-runtime.zig");
 const Heap = managed.ManagedHeap;
 const Handle = managed.Handle;
 

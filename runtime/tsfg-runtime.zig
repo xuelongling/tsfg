@@ -13,16 +13,16 @@
 //!   - Complete C-ABI AOT Runtime (`tsfg_rt_*`, `TsfgVal`, `TsfgAotShadowFrame`, `tsfg_rt_call_hot`)
 const std = @import("std");
 
-pub const r04_identity = @import("r04-identity.zig");
-pub const r04_abi = @import("r04-abi.zig");
-pub const r04_protocols = @import("r04-protocols.zig");
-pub const bytecode = @import("r05-bytecode.zig");
-pub const vm = @import("r05-vm.zig");
-pub const gc = @import("r06-gen-gc.zig");
-pub const core_rt = @import("r06-runtime.zig");
-pub const hot_reload = @import("r09-hot-reload.zig");
-pub const ecs = @import("r10-ecs-jobs.zig");
-pub const gpu = @import("r11-vulkan-gpu.zig");
+pub const r04_identity = @import("identity.zig");
+pub const r04_abi = @import("abi.zig");
+pub const r04_protocols = @import("protocols.zig");
+pub const bytecode = @import("tsfg-bytecode.zig");
+pub const vm = @import("tsfg-vm.zig");
+pub const gc = @import("gen-gc.zig");
+pub const core_rt = @import("tsfg-core-runtime.zig");
+pub const hot_reload = @import("hot-reload.zig");
+pub const ecs = @import("ecs-jobs.zig");
+pub const gpu = @import("vulkan-gpu.zig");
 pub const profiler = @import("tsfg-profiler.zig");
 
 pub const ABI_VERSION: u32 = 1;

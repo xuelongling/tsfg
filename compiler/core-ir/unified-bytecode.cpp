@@ -240,7 +240,7 @@ void pushBytes(std::vector<uint8_t> &buf, const void *p, size_t n) {
 }
 
 int32_t flatConvScalarCode(llvm::StringRef dstType, llvm::StringRef srcType, llvm::StringRef convKind) {
-  // Exact flat `ConvCode` enum matching `runtime/r05-bytecode.zig:112-139` (0..25).
+  // Exact flat `ConvCode` enum matching `runtime/tsfg-bytecode.zig:112-139` (0..25).
   if (convKind == "wrap") {
     if (dstType == "i8") return 10;
     if (dstType == "i16") return 11;
@@ -494,7 +494,7 @@ uint16_t resolveCallbackArity(const HirExpr *cbExpr, const HirProgram &prog,
   return std::min<uint16_t>(arity, maxArity);
 }
 
-// Strict fuel-stripped CFG verifier matching `r05-bytecode.zig` soundness rules!
+// Strict fuel-stripped CFG verifier matching `tsfg-bytecode.zig` soundness rules!
 bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, std::string &errOut) {
   if (fn.ops.empty()) {
     errOut = "[unified-bc-verify] function '" + fn.name + "' has zero instructions";
@@ -1546,7 +1546,7 @@ struct ModuleCompiler {
       if (op == "|") { emit(OP_BIT_OR, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
       if (op == "^") { emit(OP_BIT_XOR, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
       if (op == "<<" || op == ">>" || op == ">>>") {
-        // In v3, M2's r05-vm.zig natively traps `r01-t-shift-count` on count < 0 || count >= 32!
+        // In v3, M2's tsfg-vm.zig natively traps `r01-t-shift-count` on count < 0 || count >= 32!
         if (!mc.isV3) {
           uint16_t lim = allocReg(), inRange = allocReg();
           emit(OP_CONST_U32, lim, 0, 0, 32, sp);
@@ -3315,6 +3315,7 @@ struct ModuleCompiler {
         emit(OP_CONST_U32, dst, 0, 0, 0, sp);
         return dst;
       }
+      error = "r05-bytecode-unsupported-expr: unknown HIR expr kind '" + e->kind + "'";
       emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
       return dst;
     }
@@ -3783,6 +3784,7 @@ struct ModuleCompiler {
         }
         return;
       }
+      error = "r05-bytecode-unsupported-stmt: unknown HIR stmt kind '" + s.kind + "'";
     }
 
     void compileStmts(const std::vector<HirStmt> &stmts) {
@@ -3918,7 +3920,7 @@ bool emitUnifiedBytecode(const HirProgram &prog, const VerifiedEffects &effects,
     }
   }
 
-  // functions (exact wire layout matching `runtime/r05-bytecode.zig:565-577`)
+  // functions (exact wire layout matching `runtime/tsfg-bytecode.zig:565-577`)
   pushU16(payload, static_cast<uint16_t>(compiledFns.size()));
   for (const auto &f : compiledFns) {
     pushBytes(payload, f.functionId.data(), 32);

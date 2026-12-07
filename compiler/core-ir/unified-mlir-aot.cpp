@@ -306,7 +306,7 @@ enum RtTrapCode : int32_t {
   RT_TRAP_INVALID_UTF8 = 16,
 };
 
-// Unified ValTag enum matching `r05-bytecode.zig` & `m2-m5-frozen-contracts.md` §3.
+// Unified ValTag enum matching `tsfg-bytecode.zig` & `m2-m5-frozen-contracts.md` §3.
 enum ValTag : uint16_t {
   TAG_UNDEF = 0,
   TAG_NULL = 1,
@@ -3270,7 +3270,7 @@ struct MlirModuleBuilder {
           return {mb.cI16(TAG_F32), mb.canonF32(f)};
         }
 
-        // 2. Checked integer conversions (`toI8`..`toU64`) matching `r05-vm.zig:1547-1658` bit-for-bit!
+        // 2. Checked integer conversions (`toI8`..`toU64`) matching `tsfg-vm.zig:1547-1658` bit-for-bit!
         if (isChecked && (dstTy == "i8" || dstTy == "i16" || dstTy == "i32" || dstTy == "i64" || dstTy == "isize" ||
                           dstTy == "u8" || dstTy == "u16" || dstTy == "u32" || dstTy == "u64" || dstTy == "usize")) {
           auto emitTrapIf = [&](mlir::Value cond) {
@@ -4807,6 +4807,7 @@ struct MlirModuleBuilder {
         return last;
       }
 
+      mb.error = "[unified-mlir-unsupported-expr] unknown HIR expr kind '" + e->kind + "'";
       return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
     }
 
@@ -5283,6 +5284,7 @@ struct MlirModuleBuilder {
         mb.b.setInsertionPointToStart(afterBlk);
         return;
       }
+      mb.error = "[unified-mlir-unsupported-stmt] unknown HIR stmt kind '" + s.kind + "'";
     }
 
     void lowerStmts(const std::vector<HirStmt> &stmts) {
