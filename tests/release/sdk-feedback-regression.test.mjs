@@ -635,6 +635,29 @@ export function explicitSubAsBase(): string {
     assert.equal(rCatchAs.status, 2);
     assert.ok(rCatchAs.stderr.includes("instanceof Error"), rCatchAs.stderr);
     assert.ok(!rCatchAs.stderr.includes("class:tsfg:Error"), rCatchAs.stderr);
+
+    // 16. Round-7: Math.sign bit-exact ECMA-262 parity (-3 -> -1, 3 -> 1, +0 -> +0, -0 -> -0, NaN -> canonical NaN) (VM === AOT)
+    const r7MathSignSrc = `
+export function signNeg(): f64 { return Math.sign(-3.0); }
+export function signPos(): f64 { return Math.sign(3.0); }
+export function signPosZero(): f64 { return Math.sign(0.0); }
+export function signNegZero(): f64 { const z: f64 = 0.0; return Math.sign(z * -1.0); }
+export function signNan(): f64 { const z: f64 = 0.0; return Math.sign(z / z); }
+`;
+    for (const [entry, expectedBits] of [
+      ['signNeg', 'bff0000000000000'],
+      ['signPos', '3ff0000000000000'],
+      ['signPosZero', '0000000000000000'],
+      ['signNegZero', '8000000000000000'],
+      ['signNan', '7ff8000000000000'],
+    ]) {
+      const vmRes = await runTsOnR05ZigVm(r7MathSignSrc, { entry });
+      assert.equal(vmRes.result.status, 'ok', `VM ${entry}`);
+      assert.equal(vmRes.result.f64Bits, expectedBits, `VM ${entry}`);
+      const aotRes = await runTsOnWindowsAot(r7MathSignSrc, { entry, emitPdb: false });
+      assert.equal(aotRes.result.status, 'ok', `AOT ${entry}`);
+      assert.equal(aotRes.result.f64Bits, expectedBits, `AOT ${entry}`);
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

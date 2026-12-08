@@ -4747,6 +4747,18 @@ struct MlirModuleBuilder {
                                     .getResult();
           return {mb.cI16(TAG_F32), mb.canonF32(f)};
         }
+        if (e->op == "sign" && !e->args.empty()) {
+          BoxedVal a = lowerExpr(e->args[0].get());
+          auto x = extractMathF64(a, e->args[0] ? llvm::StringRef(e->args[0]->type) : llvm::StringRef("f64"));
+          auto zero = cF64(0.0);
+          auto posOne = cF64(1.0);
+          auto negOne = cF64(-1.0);
+          auto isPos = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OGT, x, zero);
+          auto isNeg = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLT, x, zero);
+          mlir::Value res = mlir::arith::SelectOp::create(mb.b, loc(), isNeg, negOne, x).getResult();
+          res = mlir::arith::SelectOp::create(mb.b, loc(), isPos, posOne, res).getResult();
+          return {mb.cI16(TAG_F64), mb.canonF64(res)};
+        }
         if (e->op == "abs" && !e->args.empty()) {
           BoxedVal a = lowerExpr(e->args[0].get());
           if (e->type == "i32") {

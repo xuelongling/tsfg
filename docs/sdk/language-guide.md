@@ -36,6 +36,7 @@ tsfg 禁止不同定宽数值之间的隐式混算，需通过内置转换函数
 - **范围检查转换**（越界、NaN 或 Inf 触发 `r01-t-narrow`）：`toI8`、`toU8`、`toI16`、`toU16`、`toI32`、`toU32`、`toI64`、`toU64`、`toIsize`、`toUsize`、`toF16`、`toF32`、`toF64`（以及等价 `i32Checked`、`checked_<dst>_from_<src>`）。
 - **回绕截断转换**：`wrapI8`、`wrapU8`、`wrapI16`、`wrapU16`、`wrapI32`、`wrapU32`、`wrapI64`、`wrapU64`、`wrapIsize`、`wrapUsize`。
 - **等宽位重解释**：`f16ToU16Bits`、`u16BitsToF16`、`f32ToU32Bits`、`u32BitsToF32`、`f64ToU64Bits`、`u64BitsToF64`。
+- **内置 `Math` 数学库**：支持常量 `PI`、`E`、`SQRT2`、`LN2`、`LN10`，以及方法 `abs`、`min`、`max`、`floor`、`ceil`、`round`、`trunc`、`sqrt`、`pow`、`sin`、`cos`、`tan`、`atan2`、`log`、`exp`、`imul`、`clz32`、`fround`、`sign`（为保证确定性执行，不包含非确定性的 `Math.random`）。
 
 ### 执行预算与控制台输出
 - **燃料（Fuel）与调用深度**：默认单次调用上限为 `fuel = 100000`、`maxDepth = 64`。每次函数入口计费 1、每次循环回边/条件检查计费 1，超限时分别触发 `r01-t-fuel` 与 `r01-t-depth` Trap。
@@ -96,7 +97,7 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 
 | 分类 | 特性范围 | 说明 |
 | --- | --- | --- |
-| **完整支持** | 标量（`i8..u64`、`isize`/`usize`、`f16`/`f32`/`f64`/`number`、`bool`）、显式转换与位重解释、数组与元组、`ReadSpan`/`Span`、`string` 常用方法、`StringView`（`byteLength`/`byteAt`/`stringFromUtf8`/`stringViewToString`）、`Map`/`Set` 及 `for-of` 迭代、对象/数组解构（含可选属性、元素默认值与数组剩余解构 `...rest`）、数组/对象展开（`[...a]`、`{ ...o }`）、`switch`（含 fall-through）、可选链（`?.`、`?.()`、`?.[i]`）、空值合并 `??`、非空断言 `!`、闭包与词法捕获、`class` 单继承/多态/`abstract`/访问器、`interface`/联合与判别联合/泛型单态化/类型守卫、`enum`（含 `const enum`）、`try`/`catch`/`finally`/`throw`（含内置 `Error`）、多文件 ES 模块与 `.tpkg` 依赖、`@value`/`@component`/`@system`/`@abi`/`@gpu_kernel` | VM 与 AOT 保持一致语义 |
+| **完整支持** | 标量（`i8..u64`、`isize`/`usize`、`f16`/`f32`/`f64`/`number`、`bool`）、显式转换与位重解释、内置 `Math` 数学子集、数组与元组、`ReadSpan`/`Span`、`string` 常用方法、`StringView`（`byteLength`/`byteAt`/`stringFromUtf8`/`stringViewToString`）、`Map`/`Set` 及 `for-of` 迭代、对象/数组解构（含可选属性、元素默认值与数组剩余解构 `...rest`）、数组/对象展开（`[...a]`、`{ ...o }`）、`switch`（含 fall-through）、可选链（`?.`、`?.()`、`?.[i]`）、空值合并 `??`、非空断言 `!`、闭包与词法捕获、`class` 单继承/多态/`abstract`/访问器、`interface`/联合与判别联合/泛型单态化/类型守卫、`enum`（含 `const enum`）、`try`/`catch`/`finally`/`throw`（含内置 `Error`）、多文件 ES 模块与 `.tpkg` 依赖、`@value`/`@component`/`@system`/`@abi`/`@gpu_kernel` | VM 与 AOT 保持一致语义 |
 | **受限支持** | 静态数值混算与隐式转换 | 禁止不同定宽数值之间隐式混算，需使用 `toI32` / `wrapI32` 等显式转换；幂运算 `**` 按 IEEE-754 `f64` 求值并返回 `f64` |
 | **受限支持** | 类字段与对象结构 | 对象字段布局在编译期固定，不支持动态增删属性或原型链修改 |
 | **显式禁止** | `.js`/`.mjs`/`.cjs` 输入或导入、`any`、`eval`、`new Function`、`Proxy`、`Reflect`、`delete`、`with`、`==`/`!=`、动态 `import()`、`var`、原型链篡改（`__proto__`） | 编译器返回确定性 `r01-*` 拒绝诊断 |

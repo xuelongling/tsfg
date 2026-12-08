@@ -3291,6 +3291,24 @@ struct ModuleCompiler {
           emit(OP_MUL_I32, dst, compileExpr(e->args[0].get()), compileExpr(e->args[1].get()), 0, sp);
         } else if (e->op == "fround" && !e->args.empty()) {
           emit(OP_F32_ROUND, dst, compileExpr(e->args[0].get()), 0, 0, sp);
+        } else if (e->op == "sign" && !e->args.empty()) {
+          uint16_t x = compileExpr(e->args[0].get());
+          uint16_t z = allocReg(), cmp = allocReg();
+          emit(OP_CONST_F64, z, 0, 0, static_cast<int32_t>(mc.internF64(0ULL)), sp);
+          emit(OP_LT_F64, cmp, z, x, 0, sp);
+          size_t brPos = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+          emit(OP_LT_F64, cmp, x, z, 0, sp);
+          size_t brNeg = emit(OP_COND_BR, 0, cmp, 0, 0, sp);
+          emit(OP_MOV, dst, x, 0, 0, sp);
+          size_t brDone1 = emit(OP_BR, 0, 0, 0, 0, sp);
+          patchJump(brPos, curPc());
+          emit(OP_CONST_F64, dst, 0, 0, static_cast<int32_t>(mc.internF64(0x3ff0000000000000ULL)), sp);
+          size_t brDone2 = emit(OP_BR, 0, 0, 0, 0, sp);
+          patchJump(brNeg, curPc());
+          emit(OP_CONST_F64, dst, 0, 0, static_cast<int32_t>(mc.internF64(0xbff0000000000000ULL)), sp);
+          uint32_t endPc = curPc();
+          patchJump(brDone1, endPc);
+          patchJump(brDone2, endPc);
         } else if (e->op == "abs" && !e->args.empty()) {
           uint16_t x = compileExpr(e->args[0].get());
           uint16_t z = allocReg(), isNeg = allocReg();
