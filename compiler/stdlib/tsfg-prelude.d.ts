@@ -75,6 +75,14 @@ interface StringView {
 declare function stringView(s: string): StringView;
 declare function stringViewLossy(s: string): StringView;
 declare function stringFromUtf8(v: StringView): string;
+declare function stringViewToString(v: StringView): string;
+
+// Built-in managed Error class
+declare class Error {
+  name: string;
+  message: string;
+  constructor(message?: string);
+}
 
 // Non-escaping array borrow views
 interface ReadSpan<T> {

@@ -2282,11 +2282,19 @@ struct ModuleCompiler {
       }
       if (e->kind == "cast") {
         uint16_t src = compileExpr(e->left.get(), dst);
-        if (e->type == "i32") {
+        llvm::StringRef srcTy = e->left ? llvm::StringRef(e->left->type) : llvm::StringRef("");
+        if (srcTy == e->type) {
+          if (dst != src) emit(OP_MOV, dst, src, 0, 0, sp);
+        } else if (e->type == "u8" || e->type == "u16" || e->type == "i8" || e->type == "i16") {
+          if (mc.isV3) {
+            emit(OP_CONV_SCALAR, dst, src, 0, flatConvScalarCode(e->type, srcTy, "wrap"), sp);
+          } else {
+            if (e->type == "i8" || e->type == "i16") emit(OP_NARROW_I32, dst, src, 0, 0, sp);
+            else if (dst != src) emit(OP_MOV, dst, src, 0, 0, sp);
+            emitSubIntWrapIfNeeded(dst, e->type, sp);
+          }
+        } else if (e->type == "i32") {
           emit(OP_NARROW_I32, dst, src, 0, 0, sp);
-        } else if (intWrapImmForType(e->type) != 0) {
-          emit(OP_NARROW_I32, dst, src, 0, 0, sp);
-          emitSubIntWrapIfNeeded(dst, e->type, sp);
         } else if (dst != src) {
           emit(OP_MOV, dst, src, 0, 0, sp);
         }

@@ -65,7 +65,7 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 
 ### 字符串 `string` 与 `StringView`
 - `string` 是由运行时 GC 管理的不可变文本类型，保持 TypeScript UTF-16 码元索引与切片语义，支持 `length`、`charCodeAt`、`slice`、`substring`、`indexOf`、`lastIndexOf`、`startsWith`、`endsWith`、`includes`、`repeat`、`trim`、`toUpperCase`、`toLowerCase`、`concat`、`split`。
-- `StringView` 通过 `stringView(s)`（严格 UTF-8，含孤立代理项触发 `r01-t-invalid-utf8`）或 `stringViewLossy(s)`（孤立代理项替换为 U+FFFD）构造，支持只读属性 `byteLength: u32`、方法 `byteAt(index: u32): u8`（越界触发 `r01-t-bounds`）以及 `stringViewToString(v)`。
+- `StringView` 通过 `stringView(s)`（严格 UTF-8，含孤立代理项触发 `r01-t-invalid-utf8`）或 `stringViewLossy(s)`（孤立代理项替换为 U+FFFD）构造，支持只读属性 `byteLength: u32`、方法 `byteAt(index: u32): u8`（越界触发 `r01-t-bounds`）以及 `stringFromUtf8(v)` / `stringViewToString(v)`。
 
 ### 集合类型 `Map<K, V>` 与 `Set<T>`
 支持运行时管理的 `Map` 与 `Set`，提供 `get`、`set`、`has`、`delete`、`size`、`clear`、`add`，并支持 `for (const [k, v] of map)` 与 `for (const v of set)` 按插入顺序迭代。
@@ -96,7 +96,7 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 
 | 分类 | 特性范围 | 说明 |
 | --- | --- | --- |
-| **完整支持** | 标量（`i8..u64`、`isize`/`usize`、`f16`/`f32`/`f64`/`number`、`bool`）、显式转换与位重解释、数组与元组、`ReadSpan`/`Span`、`string` 常用方法、`StringView`（`byteLength`/`byteAt`）、`Map`/`Set` 及 `for-of` 迭代、对象/数组解构（含可选属性与元素默认值）、展开、`switch`（含 fall-through）、可选链（`?.`、`?.()`、`?.[i]`）、空值合并 `??`、非空断言 `!`、闭包与词法捕获、`class` 单继承/多态/`abstract`/访问器、`interface`/联合与判别联合/泛型单态化/类型守卫、`enum`（含 `const enum`）、`try`/`catch`/`finally`/`throw`、多文件 ES 模块与 `.tpkg` 依赖、`@value`/`@component`/`@system`/`@abi`/`@gpu_kernel` | VM 与 AOT 保持一致语义 |
+| **完整支持** | 标量（`i8..u64`、`isize`/`usize`、`f16`/`f32`/`f64`/`number`、`bool`）、显式转换与位重解释、数组与元组、`ReadSpan`/`Span`、`string` 常用方法、`StringView`（`byteLength`/`byteAt`/`stringFromUtf8`/`stringViewToString`）、`Map`/`Set` 及 `for-of` 迭代、对象/数组解构（含可选属性、元素默认值与数组剩余解构 `...rest`）、数组/对象展开（`[...a]`、`{ ...o }`）、`switch`（含 fall-through）、可选链（`?.`、`?.()`、`?.[i]`）、空值合并 `??`、非空断言 `!`、闭包与词法捕获、`class` 单继承/多态/`abstract`/访问器、`interface`/联合与判别联合/泛型单态化/类型守卫、`enum`（含 `const enum`）、`try`/`catch`/`finally`/`throw`（含内置 `Error`）、多文件 ES 模块与 `.tpkg` 依赖、`@value`/`@component`/`@system`/`@abi`/`@gpu_kernel` | VM 与 AOT 保持一致语义 |
 | **受限支持** | 静态数值混算与隐式转换 | 禁止不同定宽数值之间隐式混算，需使用 `toI32` / `wrapI32` 等显式转换；幂运算 `**` 按 IEEE-754 `f64` 求值并返回 `f64` |
 | **受限支持** | 类字段与对象结构 | 对象字段布局在编译期固定，不支持动态增删属性或原型链修改 |
 | **显式禁止** | `.js`/`.mjs`/`.cjs` 输入或导入、`any`、`eval`、`new Function`、`Proxy`、`Reflect`、`delete`、`with`、`==`/`!=`、动态 `import()`、`var`、原型链篡改（`__proto__`） | 编译器返回确定性 `r01-*` 拒绝诊断 |

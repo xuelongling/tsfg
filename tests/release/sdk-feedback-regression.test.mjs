@@ -521,6 +521,69 @@ export function optCallNonNull(): i32 {
       assert.ok(r.stderr.includes(expectCode), `${name}: expected ${expectCode} in stderr=${r.stderr}`);
       assert.ok(!r.stderr.includes('r01-d-scalar-type'), `${name}: unexpected cascading r01-d-scalar-type in stderr=${r.stderr}`);
     }
+
+    // 14. Round-5: stringViewToString alias, narrow integer literal `as u8`/`as u16`/`as i8`/`as i16`, array rest destructuring, and built-in Error (VM === AOT)
+    const r5Src = `
+export function svAlias(): string {
+  const v: StringView = stringView("abc");
+  return stringViewToString(v);
+}
+export function litAsU16(): u16 { return 5 as u16; }
+export function litAsU8(): u8 { return 255 as u8; }
+export function litAsI16(): i16 { return -42 as i16; }
+export function litAsI8(): i8 { return -7 as i8; }
+export function unionNarrowU16(x: u16 | null): u16 {
+  if (x === null) return 0 as u16;
+  return x as u16;
+}
+export function arrRestDestr(): i32 {
+  const [first, ...rest] = [1, 2, 3];
+  let a: i32 = 0;
+  let tail: i32[] = [];
+  [a, ...tail] = [10, 20, 30, 40];
+  return first + toI32(rest.length) + rest[1] + a + toI32(tail.length) + tail[2];
+}
+export function throwBuiltinError(): string {
+  try {
+    throw new Error("boom");
+  } catch (e) {
+    if (e instanceof Error) {
+      return e.name + ":" + e.message;
+    }
+    return "miss";
+  }
+}
+`;
+    const vmSvAlias = await runTsOnR05ZigVm(r5Src, { entry: 'svAlias' });
+    assert.equal(vmSvAlias.result.status, 'ok');
+    assert.equal(vmSvAlias.result.str, 'abc');
+    const aotSvAlias = await runTsOnWindowsAot(r5Src, { entry: 'svAlias', emitPdb: false });
+    assert.equal(aotSvAlias.result.status, 'ok');
+    assert.equal(String.fromCharCode(...aotSvAlias.result.stringUnits), 'abc');
+
+    for (const [entry, field, expected, expectedTag] of [
+      ['litAsU16', 'u32', 5, 11],
+      ['litAsU8', 'u32', 255, 11],
+      ['litAsI16', 'i32', -42, 3],
+      ['litAsI8', 'i32', -7, 3],
+      ['arrRestDestr', 'i32', 59, 3],
+    ]) {
+      const vmRes = await runTsOnR05ZigVm(r5Src, { entry });
+      assert.equal(vmRes.result.status, 'ok', `VM ${entry}: ${JSON.stringify(vmRes.result)}`);
+      assert.equal(vmRes.result[field], expected, `VM ${entry}`);
+      assert.equal(vmRes.result.tag, expectedTag, `VM ${entry} tag`);
+      const aotRes = await runTsOnWindowsAot(r5Src, { entry, emitPdb: false });
+      assert.equal(aotRes.result.status, 'ok', `AOT ${entry}: ${JSON.stringify(aotRes.result)}`);
+      assert.equal(aotRes.result[field], expected, `AOT ${entry}`);
+      assert.equal(aotRes.result.tag, expectedTag, `AOT ${entry} tag`);
+    }
+
+    const vmErr = await runTsOnR05ZigVm(r5Src, { entry: 'throwBuiltinError' });
+    assert.equal(vmErr.result.status, 'ok');
+    assert.equal(vmErr.result.str, 'Error:boom');
+    const aotErr = await runTsOnWindowsAot(r5Src, { entry: 'throwBuiltinError', emitPdb: false });
+    assert.equal(aotErr.result.status, 'ok');
+    assert.equal(String.fromCharCode(...aotErr.result.stringUnits), 'Error:boom');
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }
