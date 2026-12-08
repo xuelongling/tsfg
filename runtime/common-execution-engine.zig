@@ -1455,3 +1455,87 @@ export fn tsfg_eng_clear_call_state(e: ?*Engine, fuel: u64, depth: u32) void {
     eng.exception_active = false;
     eng.exception_payload = TaggedValue.undef();
 }
+export fn tsfg_eng_str_view_byte_len(e: ?*Engine, id: u64) u32 {
+    const eng = e orelse return 0;
+    if (eng.isAborted()) return 0;
+    if (id == 0 or id > eng.strings.items.len) {
+        eng.setTrap(.invalid_handle);
+        return 0;
+    }
+    const units = eng.strings.items[@intCast(id - 1)];
+    var total: u32 = 0;
+    var i: usize = 0;
+    while (i < units.len) {
+        const cu = units[i];
+        if (cu < 0x80) {
+            total += 1;
+            i += 1;
+        } else if (cu < 0x800) {
+            total += 2;
+            i += 1;
+        } else if (cu >= 0xD800 and cu <= 0xDBFF and i + 1 < units.len and units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF) {
+            total += 4;
+            i += 2;
+        } else {
+            total += 3;
+            i += 1;
+        }
+    }
+    return total;
+}
+export fn tsfg_eng_str_view_byte_at(e: ?*Engine, id: u64, idx: i32) u32 {
+    const eng = e orelse return 0;
+    if (eng.isAborted()) return 0;
+    if (id == 0 or id > eng.strings.items.len) {
+        eng.setTrap(.invalid_handle);
+        return 0;
+    }
+    if (idx < 0) {
+        eng.setTrap(.bounds);
+        return 0;
+    }
+    const units = eng.strings.items[@intCast(id - 1)];
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(eng.allocator);
+    var i: usize = 0;
+    while (i < units.len) {
+        const cu = units[i];
+        var cp: u21 = cu;
+        if (cu >= 0xD800 and cu <= 0xDBFF and i + 1 < units.len and units[i + 1] >= 0xDC00 and units[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((@as(u21, cu - 0xD800) << 10) | @as(u21, units[i + 1] - 0xDC00));
+            i += 2;
+        } else {
+            if (cu >= 0xD800 and cu <= 0xDFFF) cp = 0xFFFD;
+            i += 1;
+        }
+        var enc: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &enc) catch 0;
+        if (n > 0) buf.appendSlice(eng.allocator, enc[0..n]) catch break;
+    }
+    const u_idx: usize = @intCast(idx);
+    if (u_idx >= buf.items.len) {
+        eng.setTrap(.bounds);
+        return 0;
+    }
+    return buf.items[u_idx];
+}
+export fn tsfg_eng_round_f16(val: f64) f32 {
+    @setFloatMode(.strict);
+    const h: f16 = @floatCast(val);
+    const f: f32 = @floatCast(h);
+    if (std.math.isNan(f)) return @bitCast(@as(u32, 0x7FC0_0000));
+    return f;
+}
+export fn tsfg_eng_f16_to_u16_bits(val: f32) u32 {
+    @setFloatMode(.strict);
+    const h: f16 = @floatCast(val);
+    const bits: u16 = @bitCast(h);
+    return @as(u32, bits);
+}
+export fn tsfg_eng_u16_bits_to_f16(bits: u32) f32 {
+    @setFloatMode(.strict);
+    const h: f16 = @bitCast(@as(u16, @truncate(bits)));
+    const f: f32 = @floatCast(h);
+    if (std.math.isNan(f)) return @bitCast(@as(u32, 0x7FC0_0000));
+    return f;
+}

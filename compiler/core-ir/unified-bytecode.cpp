@@ -183,6 +183,10 @@ enum Op : uint8_t {
   OP_ECS_COL_SET = 153,
   OP_STR_TO_CASE = 154,
   OP_CONSOLE_LOG = 155,
+  OP_STR_VIEW_LEN = 156,
+  OP_STR_VIEW_BYTE_AT = 157,
+  OP_COLLECTION_ENTRIES = 158,
+  OP_F16_ROUND = 159,
 };
 
 struct RawOp {
@@ -342,7 +346,7 @@ std::vector<llvm::StringRef> splitUnionArms(llvm::StringRef t) {
 }
 
 bool isFloat32Or64Arm(llvm::StringRef t) {
-  return t == "f64" || t == "number" || t == "f32";
+  return t == "f64" || t == "number" || t == "f32" || t == "f16";
 }
 
 bool isInt32OrSubArm(llvm::StringRef t) {
@@ -427,7 +431,7 @@ std::string unwrapArrayElemType(llvm::StringRef rawType) {
 int numericTagBucket(llvm::StringRef t) {
   if (t == "i32" || t == "i16" || t == "i8") return 1;
   if (t == "u32" || t == "u16" || t == "u8") return 2;
-  if (t == "f32") return 3;
+  if (t == "f32" || t == "f16") return 3;
   if (t == "f64" || t == "number") return 4;
   return 0;
 }
@@ -510,7 +514,7 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, std:
     errOut = "[unified-bc-verify] function '" + fn.name + "' register count out of bounds: " + std::to_string(fn.regCount);
     return false;
   }
-  const uint8_t maxOp = (wireVer >= 3) ? 155 : 105;
+  const uint8_t maxOp = (wireVer >= 3) ? 159 : 105;
   const uint32_t n = static_cast<uint32_t>(fn.ops.size());
   for (uint32_t pc = 0; pc < n; ++pc) {
     const auto &ins = fn.ops[pc];
@@ -1459,6 +1463,21 @@ struct ModuleCompiler {
       llvm::StringRef opType = (op == "<" || op == "<=" || op == ">" || op == ">=") ? lhsType : resType;
       if (opType.empty() || isUnionType(opType)) opType = lhsType;
 
+      // f16 (IEEE-754 binary16: compute in f32 then round to binary16; exact with zero double-rounding for p=11 in p=24)
+      if (opType == "f16") {
+        if (mc.isV3) {
+          if (op == "+") { emit(OP_ADD_F32, dst, lReg, rReg, 0, sp); emit(OP_F16_ROUND, dst, dst, 0, 0, sp); return; }
+          if (op == "-") { emit(OP_SUB_F32, dst, lReg, rReg, 0, sp); emit(OP_F16_ROUND, dst, dst, 0, 0, sp); return; }
+          if (op == "*") { emit(OP_MUL_F32, dst, lReg, rReg, 0, sp); emit(OP_F16_ROUND, dst, dst, 0, 0, sp); return; }
+          if (op == "/") { emit(OP_DIV_F32, dst, lReg, rReg, 0, sp); emit(OP_F16_ROUND, dst, dst, 0, 0, sp); return; }
+          if (op == "%") { emit(OP_REM_F32, dst, lReg, rReg, 0, sp); emit(OP_F16_ROUND, dst, dst, 0, 0, sp); return; }
+          if (op == "<") { emit(OP_LT_F32, dst, lReg, rReg, 0, sp); return; }
+          if (op == "<=") { emit(OP_LE_F32, dst, lReg, rReg, 0, sp); return; }
+          if (op == ">") { emit(OP_GT_F32, dst, lReg, rReg, 0, sp); return; }
+          if (op == ">=") { emit(OP_GE_F32, dst, lReg, rReg, 0, sp); return; }
+        }
+      }
+
       // f32
       if (opType == "f32") {
         if (mc.isV3) {
@@ -1548,18 +1567,19 @@ struct ModuleCompiler {
       if (op == "|") { emit(OP_BIT_OR, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
       if (op == "^") { emit(OP_BIT_XOR, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
       if (op == "<<" || op == ">>" || op == ">>>") {
-        // In v3, M2's tsfg-vm.zig natively traps `r01-t-shift-count` on count < 0 || count >= 32!
+        int32_t shiftWidth = (opType == "i8" || opType == "u8") ? 8
+                           : (opType == "i16" || opType == "u16") ? 16 : 32;
         if (!mc.isV3) {
           uint16_t lim = allocReg(), inRange = allocReg();
-          emit(OP_CONST_U32, lim, 0, 0, 32, sp);
+          emit(OP_CONST_U32, lim, 0, 0, shiftWidth, sp);
           emit(OP_LT_U32, inRange, rReg, lim, 0, sp);
           size_t brOk = emit(OP_COND_BR, 0, inRange, 0, 0, sp);
           emit(OP_UNREACHABLE_TRAP, 0, 0, 0, 0, sp);
           patchJump(brOk, curPc());
         }
-        if (op == "<<") emit(OP_SHL_I32, dst, lReg, rReg, 0, sp);
-        else if (op == ">>>" || opType == "u32" || opType == "u16" || opType == "u8") emit(OP_USHR_I32, dst, lReg, rReg, 0, sp);
-        else emit(OP_SHR_I32, dst, lReg, rReg, 0, sp);
+        if (op == "<<") emit(OP_SHL_I32, dst, lReg, rReg, shiftWidth, sp);
+        else if (op == ">>>" || opType == "u32" || opType == "u16" || opType == "u8") emit(OP_USHR_I32, dst, lReg, rReg, shiftWidth, sp);
+        else emit(OP_SHR_I32, dst, lReg, rReg, shiftWidth, sp);
         emitSubIntWrapIfNeeded(dst, opType, sp);
         return;
       }
@@ -1634,6 +1654,9 @@ struct ModuleCompiler {
           uint32_t u = static_cast<uint32_t>(parseUint64Val(e->intVal));
           emit(OP_CONST_U32, dst, 0, 0, static_cast<int32_t>(u), sp);
           emitSubIntWrapIfNeeded(dst, e->type, sp);
+        } else if (e->type == "f16") {
+          uint32_t bits = parseFloat16AsF32Bits(*e);
+          emit(OP_CONST_F32, dst, 0, 0, static_cast<int32_t>(bits), sp);
         } else if (e->type == "f32") {
           uint32_t bits = parseFloat32Bits(*e);
           emit(OP_CONST_F32, dst, 0, 0, static_cast<int32_t>(bits), sp);
@@ -1649,7 +1672,10 @@ struct ModuleCompiler {
         return dst;
       }
       if (e->kind == "float_lit") {
-        if (e->type == "f32") {
+        if (e->type == "f16") {
+          uint32_t bits = parseFloat16AsF32Bits(*e);
+          emit(OP_CONST_F32, dst, 0, 0, static_cast<int32_t>(bits), sp);
+        } else if (e->type == "f32") {
           uint32_t bits = parseFloat32Bits(*e);
           emit(OP_CONST_F32, dst, 0, 0, static_cast<int32_t>(bits), sp);
         } else {
@@ -1721,7 +1747,7 @@ struct ModuleCompiler {
           if (e->type == "f64" || e->type == "number") {
             uint64_t bits = 0x3ff0000000000000ULL;
             emit(OP_CONST_F64, one, 0, 0, static_cast<int32_t>(mc.internF64(bits)), sp);
-          } else if (e->type == "f32") {
+          } else if (e->type == "f32" || e->type == "f16") {
             emit(OP_CONST_F32, one, 0, 0, 0x3f800000, sp);
           } else if (e->type == "i64" || e->type == "isize") {
             emit(OP_CONST_I64, one, 0, 0, static_cast<int32_t>(mc.internF64(1ULL)), sp);
@@ -1745,7 +1771,10 @@ struct ModuleCompiler {
           emit(OP_BIT_NOT, dst, src, 0, 0, sp);
           emitSubIntWrapIfNeeded(dst, e->type, sp);
         } else if (e->op == "-") {
-          if (e->type == "f32") {
+          if (e->type == "f16") {
+            if (mc.isV3) { emit(OP_NEG_F32, dst, src, 0, 0, sp); emit(OP_F16_ROUND, dst, dst, 0, 0, sp); }
+            else { emit(OP_NEG_DYN, dst, src, 0, 0, sp); emit(OP_F32_ROUND, dst, dst, 0, 0, sp); }
+          } else if (e->type == "f32") {
             if (mc.isV3) emit(OP_NEG_F32, dst, src, 0, 0, sp);
             else { emit(OP_NEG_DYN, dst, src, 0, 0, sp); emit(OP_F32_ROUND, dst, dst, 0, 0, sp); }
           } else if (e->type == "f64" || e->type == "number") {
@@ -2265,9 +2294,18 @@ struct ModuleCompiler {
       }
       if (e->kind == "convert") {
         uint16_t src = compileExpr(e->left.get());
+        llvm::StringRef srcTy = e->left ? llvm::StringRef(e->left->type) : llvm::StringRef("");
         if (mc.isV3) {
-          int32_t code = flatConvScalarCode(e->type, e->left ? llvm::StringRef(e->left->type) : llvm::StringRef(""), e->convKind);
-          emit(OP_CONV_SCALAR, dst, src, 0, code, sp);
+          if (e->convKind == "reinterpret" && srcTy == "f16" && e->type == "u16") {
+            emit(OP_F16_ROUND, dst, src, 0, 1, sp);
+          } else if (e->convKind == "reinterpret" && e->type == "f16") {
+            emit(OP_F16_ROUND, dst, src, 0, 2, sp);
+          } else if (e->type == "f16") {
+            emit(OP_F16_ROUND, dst, src, 0, e->convKind == "checked" ? 3 : 0, sp);
+          } else {
+            int32_t code = flatConvScalarCode(e->type, srcTy, e->convKind);
+            emit(OP_CONV_SCALAR, dst, src, 0, code, sp);
+          }
         } else {
           if (e->type == "f32") {
             emit(OP_F32_ROUND, dst, src, 0, 0, sp);
@@ -2302,7 +2340,31 @@ struct ModuleCompiler {
         return dst;
       }
       if (e->kind == "string_view") {
-        uint16_t src = compileExpr(e->left.get());
+        if (e->op == "byte_length") {
+          uint16_t recv = compileExpr(e->receiver ? e->receiver.get() : e->left.get());
+          std::pair<size_t, size_t> optBrs{0, 0};
+          if (e->optional) optBrs = emitOptNullCheck(recv, sp);
+          if (mc.isV3) emit(OP_STR_VIEW_LEN, dst, recv, 0, 0, sp);
+          else emit(OP_STR_LEN, dst, recv, 0, 0, sp);
+          if (e->optional) finishOptNullCheck(dst, optBrs, sp);
+          return dst;
+        }
+        if (e->op == "byte_at") {
+          uint16_t recv = compileExpr(e->receiver ? e->receiver.get() : e->left.get());
+          std::pair<size_t, size_t> optBrs{0, 0};
+          if (e->optional) optBrs = emitOptNullCheck(recv, sp);
+          uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+          if (mc.isV3) emit(OP_STR_VIEW_BYTE_AT, dst, recv, idx, 0, sp);
+          else emit(OP_STR_CHAR_CODE_AT, dst, recv, idx, 0, sp);
+          if (e->optional) finishOptNullCheck(dst, optBrs, sp);
+          return dst;
+        }
+        if (e->op == "to_string") {
+          uint16_t src = compileExpr(e->left ? e->left.get() : e->receiver.get());
+          emit(OP_MOV, dst, src, 0, 0, sp);
+          return dst;
+        }
+        uint16_t src = compileExpr(e->left ? e->left.get() : e->receiver.get());
         if (mc.isV3) {
           emit(OP_STR_VIEW, dst, src, 0, e->op == "from_string_lossy" ? 1 : 0, sp);
         } else {
@@ -3689,6 +3751,12 @@ struct ModuleCompiler {
         auto loopLabels = takeLoopLabels(s.label);
         pushScope();
         uint16_t iter = compileExpr(s.expr.get());
+        std::string iterTy = s.expr ? stripNullish(s.expr->type) : "";
+        if (mc.isV3 && (isMapType(iterTy) || isSetType(iterTy))) {
+          uint16_t snap = allocReg();
+          emit(OP_COLLECTION_ENTRIES, snap, iter, 0, isSetType(iterTy) ? 1 : 0, sp);
+          iter = snap;
+        }
         uint16_t len = allocReg(), idx = allocReg(), one = allocReg();
         emit(OP_ARRAY_LEN, len, iter, 0, 0, sp);
         emit(OP_CONST_I32, idx, 0, 0, 0, sp);

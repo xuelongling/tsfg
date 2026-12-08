@@ -362,7 +362,7 @@ pub const DebugHook = struct {
 pub const RequestLimits = struct {
     semantic_fuel: u64 = 4097,
     call_depth: u32 = 64,
-    physical_instructions: u64 = 200_000,
+    physical_instructions: u64 = 10_000_000,
     use_superinstructions: bool = true,
     gc_stress_interval: u32 = 0,
     debug_hook: ?*DebugHook = null,
@@ -2023,7 +2023,8 @@ pub const VmInstance = struct {
                 },
                 .shl_i32 => {
                     const cnt = regs[ins.b].asI32();
-                    if (cnt < 0 or cnt >= 32) {
+                    const limit: i32 = if (ins.imm32 > 0) ins.imm32 else 32;
+                    if (cnt < 0 or cnt >= limit) {
                         self.setTrap("r01-t-shift-count", "r01-shifts", span);
                         return TypedVal.undef();
                     }
@@ -2033,7 +2034,8 @@ pub const VmInstance = struct {
                 },
                 .shr_i32 => {
                     const cnt = regs[ins.b].asI32();
-                    if (cnt < 0 or cnt >= 32) {
+                    const limit: i32 = if (ins.imm32 > 0) ins.imm32 else 32;
+                    if (cnt < 0 or cnt >= limit) {
                         self.setTrap("r01-t-shift-count", "r01-shifts", span);
                         return TypedVal.undef();
                     }
@@ -2043,7 +2045,8 @@ pub const VmInstance = struct {
                 },
                 .ushr_i32 => {
                     const cnt = regs[ins.b].asI32();
-                    if (cnt < 0 or cnt >= 32) {
+                    const limit: i32 = if (ins.imm32 > 0) ins.imm32 else 32;
+                    if (cnt < 0 or cnt >= limit) {
                         self.setTrap("r01-t-shift-count", "r01-shifts", span);
                         return TypedVal.undef();
                     }
@@ -2975,15 +2978,121 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .str_view => {
+                    var s_slot: ?*gc_mod.GcObject = getStringObj(regs[ins.a]) orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-strings", span);
+                        return TypedVal.undef();
+                    };
+                    if (ins.imm32 != 0) {
+                        const lossy = self.rt.stringToLossyUtf8(&s_slot) catch {
+                            self.setAbort("r05-execution-abort-oom", span);
+                            return TypedVal.undef();
+                        };
+                        regs[ins.dst] = TypedVal.fromStringObj(lossy);
+                    } else {
+                        _ = rt_mod.stringToStrictView(s_slot.?) catch {
+                            self.setTrap("r01-t-invalid-utf8", "r01-strings", span);
+                            return TypedVal.undef();
+                        };
+                        regs[ins.dst] = regs[ins.a];
+                    }
+                    pc += 1;
+                },
+                .str_view_len => {
                     const sobj = getStringObj(regs[ins.a]) orelse {
                         self.setTrap("r01-t-invalid-handle", "r01-strings", span);
                         return TypedVal.undef();
                     };
-                    _ = rt_mod.stringToStrictView(sobj) catch {
-                        self.setTrap("r01-t-invalid-utf8", "r01-strings", span);
+                    const blen = rt_mod.stringViewByteLen(sobj) catch {
+                        self.setTrap("r01-t-invalid-handle", "r01-strings", span);
                         return TypedVal.undef();
                     };
-                    regs[ins.dst] = regs[ins.a];
+                    regs[ins.dst] = TypedVal.fromU32(blen);
+                    pc += 1;
+                },
+                .str_view_byte_at => {
+                    const sobj = getStringObj(regs[ins.a]) orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-strings", span);
+                        return TypedVal.undef();
+                    };
+                    const idx_i = regs[ins.b].asI32();
+                    if (idx_i < 0) {
+                        self.setTrap("r01-t-bounds", "r01-strings", span);
+                        return TypedVal.undef();
+                    }
+                    const bval = rt_mod.stringViewByteAt(sobj, @intCast(idx_i)) catch |err| {
+                        if (err == error.IndexOutOfBounds) {
+                            self.setTrap("r01-t-bounds", "r01-strings", span);
+                        } else {
+                            self.setTrap("r01-t-invalid-handle", "r01-strings", span);
+                        }
+                        return TypedVal.undef();
+                    };
+                    regs[ins.dst] = TypedVal.fromU32(bval);
+                    pc += 1;
+                },
+                .collection_entries => {
+                    const c_v = regs[ins.a];
+                    var c_slot: ?*gc_mod.GcObject = c_v.obj_ptr orelse {
+                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        return TypedVal.undef();
+                    };
+                    const arr_obj = if (ins.imm32 == 1) blk: {
+                        if (c_v.tag != .set or c_slot.?.kind != .set_obj) {
+                            self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                            return TypedVal.undef();
+                        }
+                        break :blk self.rt.setValuesArray(&c_slot) catch |err| {
+                            if (err == error.OutOfMemory) {
+                                self.setAbort("r05-execution-abort-oom", span);
+                            } else {
+                                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                            }
+                            return TypedVal.undef();
+                        };
+                    } else blk: {
+                        if (c_v.tag != .map or c_slot.?.kind != .map_obj) {
+                            self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                            return TypedVal.undef();
+                        }
+                        break :blk self.rt.mapEntriesArray(&c_slot) catch |err| {
+                            if (err == error.OutOfMemory) {
+                                self.setAbort("r05-execution-abort-oom", span);
+                            } else {
+                                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                            }
+                            return TypedVal.undef();
+                        };
+                    };
+                    regs[ins.a].obj_ptr = c_slot;
+                    regs[ins.dst] = TypedVal.fromArrayObj(arr_obj);
+                    self.maybeGcSafepoint(false, span);
+                    pc += 1;
+                },
+                .f16_round => {
+                    @setFloatMode(.strict);
+                    if (ins.imm32 == 1) {
+                        const h: f16 = @floatCast(asNumF64(regs[ins.a]));
+                        const bits: u16 = @bitCast(h);
+                        regs[ins.dst] = TypedVal.fromU32(@as(u32, bits));
+                    } else if (ins.imm32 == 2) {
+                        const bits: u16 = @truncate(regs[ins.a].asU32());
+                        const h: f16 = @bitCast(bits);
+                        const f: f32 = @floatCast(h);
+                        regs[ins.dst] = TypedVal.fromF32Bits(canonF32(f));
+                    } else if (ins.imm32 == 3) {
+                        const d = asNumF64(regs[ins.a]);
+                        const h: f16 = @floatCast(d);
+                        const f: f32 = @floatCast(h);
+                        if (!std.math.isNan(d) and !std.math.isInf(d) and std.math.isInf(f)) {
+                            self.setTrap("r01-t-narrow", "r01-conversions", span);
+                            return TypedVal.undef();
+                        }
+                        regs[ins.dst] = TypedVal.fromF32Bits(canonF32(f));
+                    } else {
+                        const h: f16 = @floatCast(asNumF64(regs[ins.a]));
+                        const f: f32 = @floatCast(h);
+                        regs[ins.dst] = TypedVal.fromF32Bits(canonF32(f));
+                    }
                     pc += 1;
                 },
                 .str_to_string => {

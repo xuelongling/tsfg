@@ -473,6 +473,17 @@ pub fn stringToStrictView(str_obj: *const GcObject) RuntimeError!StringView {
     return StringView.fromStrictUtf8(str_obj.bytes);
 }
 
+pub fn stringViewByteLen(str_obj: *const GcObject) RuntimeError!u32 {
+    if (str_obj.kind != .string_obj) return error.InvalidObject;
+    return @intCast(str_obj.bytes.len);
+}
+
+pub fn stringViewByteAt(str_obj: *const GcObject, idx: u32) RuntimeError!u8 {
+    if (str_obj.kind != .string_obj) return error.InvalidObject;
+    if (idx >= str_obj.bytes.len) return error.IndexOutOfBounds;
+    return str_obj.bytes[idx];
+}
+
 pub fn stringDecodeU16Alloc(allocator: std.mem.Allocator, str_obj: *const GcObject) RuntimeError![]u16 {
     if (str_obj.kind != .string_obj) return error.InvalidObject;
     const out = allocator.alloc(u16, str_obj.aux_u32) catch return error.OutOfMemory;
@@ -896,6 +907,14 @@ pub const TsfgHostApi = extern struct {
     call_hot_local: *const fn (?*anyopaque, ?TsfgHotNativeFn, ?*anyopaque, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
     string_to_case: *const fn (?*anyopaque, ?*anyopaque, i32) callconv(.c) ?*anyopaque,
     console_write: *const fn (?*anyopaque, ?*anyopaque, i32) callconv(.c) void,
+    string_view_byte_len: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) u32,
+    string_view_byte_at: *const fn (?*anyopaque, ?*anyopaque, i32) callconv(.c) u32,
+    string_to_lossy_view: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque,
+    map_entries: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque,
+    set_values: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque,
+    round_f16: *const fn (f64) callconv(.c) f32,
+    f16_to_u16_bits: *const fn (f32) callconv(.c) u32,
+    u16_bits_to_f16: *const fn (u32) callconv(.c) f32,
 };
 
 // ============================================================================
@@ -1210,6 +1229,38 @@ pub const R06Runtime = struct {
         const res = try self.allocStringU16(tmp_u16[0..out_idx]);
         s_slot.* = pin[0].ptr;
         return res;
+    }
+
+    /// Lossy UTF-8 conversion: returns `s0` unchanged when already valid UTF-8, otherwise
+    /// replaces every 3-byte WTF-8 lone surrogate with U+FFFD (`EF BF BD`).
+    pub fn stringToLossyUtf8(self: *R06Runtime, s_slot: *?*GcObject) RuntimeError!*GcObject {
+        const s0 = s_slot.* orelse return error.InvalidObject;
+        if (s0.kind != .string_obj) return error.InvalidObject;
+        if (std.unicode.utf8ValidateSlice(s0.bytes)) return s0;
+
+        var pin = [_]RootSlot{.{ .kind = .live_ref, .ptr = s0 }};
+        var frame = RootFrame{ .slots = &pin };
+        self.gc.pushRootFrame(&frame);
+        defer self.gc.popRootFrame(&frame);
+
+        const out_obj = try self.gc.allocFull(0, .string_obj, 0, 0, s0.bytes.len);
+        const s = pin[0].ptr.?;
+        s_slot.* = s;
+        var pos: usize = 0;
+        while (pos < s.bytes.len) {
+            const step = decodeWtf8Step(s.bytes, pos);
+            if (step.cp >= 0xD800 and step.cp <= 0xDFFF) {
+                out_obj.bytes[pos + 0] = 0xEF;
+                out_obj.bytes[pos + 1] = 0xBF;
+                out_obj.bytes[pos + 2] = 0xBD;
+            } else {
+                @memcpy(out_obj.bytes[pos .. pos + step.byte_len], s.bytes[pos .. pos + step.byte_len]);
+            }
+            pos += step.byte_len;
+        }
+        out_obj.aux_u32 = s.aux_u32;
+        out_obj.aux_u64 = hashBytes64(out_obj.bytes);
+        return out_obj;
     }
 
     // ------------------------------------------------------------------------
@@ -1694,6 +1745,51 @@ pub const R06Runtime = struct {
         m.aux_u32_2 += 1;
     }
 
+    /// Snapshot live `Map<K,V>` entries in insertion order as a dense GC `Array<[K, V]>`.
+    pub fn mapEntriesArray(self: *R06Runtime, map_slot: *?*GcObject) RuntimeError!*GcObject {
+        const m0 = map_slot.* orelse return error.InvalidObject;
+        if (m0.kind != .map_obj) return error.InvalidObject;
+
+        var pin = [_]RootSlot{
+            .{ .kind = .live_ref, .ptr = m0 },
+            .{ .kind = .nullable_ref, .ptr = null }, // out_arr
+            .{ .kind = .nullable_ref, .ptr = null }, // key_gc
+            .{ .kind = .nullable_ref, .ptr = null }, // val_gc
+            .{ .kind = .nullable_ref, .ptr = null }, // pair_arr
+        };
+        var frame = RootFrame{ .slots = &pin };
+        self.gc.pushRootFrame(&frame);
+        defer self.gc.popRootFrame(&frame);
+
+        const out0 = try self.allocArray(0, m0.aux_u32);
+        pin[1].ptr = out0;
+
+        const used: usize = pin[0].ptr.?.aux_u32_2;
+        for (0..used) |r| {
+            const m = pin[0].ptr.?;
+            const k0 = unpackVal(m.scalars[4 * r], m.scalars[4 * r + 1], m.edges[2 * r]);
+            if (k0.tag == TAG_DELETED_SLOT) continue;
+            const v0 = unpackVal(m.scalars[4 * r + 2], m.scalars[4 * r + 3], m.edges[2 * r + 1]);
+            pin[2].ptr = k0.asGcPtr();
+            pin[3].ptr = v0.asGcPtr();
+
+            const pair0 = try self.allocArray(0, 2);
+            pin[4].ptr = pair0;
+            const k1 = if (k0.isManaged()) k0.withGcPtr(pin[2].ptr) else k0;
+            _ = try self.arrayPush(&pin[4].ptr, k1);
+            const v1 = if (v0.isManaged()) v0.withGcPtr(pin[3].ptr) else v0;
+            _ = try self.arrayPush(&pin[4].ptr, v1);
+
+            const pair_val = TsfgVal.fromManaged(TAG_ARRAY, pin[4].ptr.?);
+            _ = try self.arrayPush(&pin[1].ptr, pair_val);
+            pin[2].ptr = null;
+            pin[3].ptr = null;
+            pin[4].ptr = null;
+        }
+        map_slot.* = pin[0].ptr;
+        return pin[1].ptr.?;
+    }
+
     // ------------------------------------------------------------------------
     // Managed Hash-Indexed `Set<T>` under GenGc (`.set_obj`)
     // ------------------------------------------------------------------------
@@ -1862,6 +1958,33 @@ pub const R06Runtime = struct {
         }
         s.aux_u32 += 1;
         s.aux_u32_2 += 1;
+    }
+
+    /// Snapshot live `Set<T>` values in insertion order as a dense GC `Array<T>`.
+    pub fn setValuesArray(self: *R06Runtime, set_slot: *?*GcObject) RuntimeError!*GcObject {
+        const s0 = set_slot.* orelse return error.InvalidObject;
+        if (s0.kind != .set_obj) return error.InvalidObject;
+
+        var pin = [_]RootSlot{
+            .{ .kind = .live_ref, .ptr = s0 },
+            .{ .kind = .nullable_ref, .ptr = null }, // out_arr
+        };
+        var frame = RootFrame{ .slots = &pin };
+        self.gc.pushRootFrame(&frame);
+        defer self.gc.popRootFrame(&frame);
+
+        const out0 = try self.allocArray(0, s0.aux_u32);
+        pin[1].ptr = out0;
+
+        const used: usize = pin[0].ptr.?.aux_u32_2;
+        for (0..used) |r| {
+            const s = pin[0].ptr.?;
+            const elem = unpackVal(s.scalars[2 * r], s.scalars[2 * r + 1], s.edges[r]);
+            if (elem.tag == TAG_DELETED_SLOT) continue;
+            _ = try self.arrayPush(&pin[1].ptr, elem);
+        }
+        set_slot.* = pin[0].ptr;
+        return pin[1].ptr.?;
     }
 
     // ------------------------------------------------------------------------

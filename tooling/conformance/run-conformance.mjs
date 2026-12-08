@@ -17,7 +17,8 @@ const DEFAULT_CORPUS = path.join(HERE, 'sdk-corpus.json');
 
 export function runSdkConformanceCorpus(corpusPath = DEFAULT_CORPUS) {
   const corpus = JSON.parse(readFileSync(corpusPath, 'utf8'));
-  const workDir = path.join(os.tmpdir(), `tsfg-sdk-conformance-${process.pid}-${Date.now()}`);
+  const tempBase = process.env.TSFG_TEMP_DIR || process.env.TEMP || process.env.TMP || os.tmpdir();
+  const workDir = path.join(tempBase, `tsfg-sdk-conformance-${process.pid}-${Date.now()}`);
   mkdirSync(workDir, { recursive: true });
 
   const rows = [];

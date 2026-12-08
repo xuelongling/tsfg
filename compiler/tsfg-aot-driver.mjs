@@ -720,6 +720,14 @@ typedef struct TsfgHostApi {
   int32_t  (*call_hot_local)(void *eng, TsfgHotNativeFn fn_ptr, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
   void*    (*string_to_case)(void *eng, void *s, int32_t to_upper);
   void     (*console_write)(void *eng, void *str, int32_t level);
+  uint32_t (*string_view_byte_len)(void *eng, void *str);
+  uint32_t (*string_view_byte_at)(void *eng, void *str, int32_t idx);
+  void*    (*string_to_lossy_view)(void *eng, void *str);
+  void*    (*map_entries)(void *eng, void *map_obj);
+  void*    (*set_values)(void *eng, void *set_obj);
+  float    (*round_f16)(double val);
+  uint32_t (*f16_to_u16_bits)(float val);
+  float    (*u16_bits_to_f16)(uint32_t bits);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
@@ -836,6 +844,14 @@ void *tsfg_rt_string_slice(void *eng, void *s, int32_t start, int32_t end) { ret
 void *tsfg_rt_string_to_case(void *eng, void *s, int32_t to_upper) { return g_host_api ? g_host_api->string_to_case(eng, s, to_upper) : NULL; }
 void tsfg_rt_console_write(void *eng, void *str, int32_t level) { if (g_host_api) g_host_api->console_write(eng, str, level); }
 int32_t tsfg_rt_string_to_strict_view(void *eng, void *str, TsfgStringView *out_view) { return g_host_api ? g_host_api->string_to_strict_view(eng, str, out_view) : 13; }
+uint32_t tsfg_rt_string_view_byte_len(void *eng, void *str) { return g_host_api ? g_host_api->string_view_byte_len(eng, str) : 0u; }
+uint32_t tsfg_rt_string_view_byte_at(void *eng, void *str, int32_t idx) { return g_host_api ? g_host_api->string_view_byte_at(eng, str, idx) : 0u; }
+void *tsfg_rt_string_to_lossy_view(void *eng, void *str) { return g_host_api ? g_host_api->string_to_lossy_view(eng, str) : NULL; }
+void *tsfg_rt_map_entries(void *eng, void *map_obj) { return g_host_api ? g_host_api->map_entries(eng, map_obj) : NULL; }
+void *tsfg_rt_set_values(void *eng, void *set_obj) { return g_host_api ? g_host_api->set_values(eng, set_obj) : NULL; }
+float tsfg_rt_round_f16(double val) { return g_host_api ? g_host_api->round_f16(val) : (float)val; }
+uint32_t tsfg_rt_f16_to_u16_bits(float val) { return g_host_api ? g_host_api->f16_to_u16_bits(val) : 0u; }
+float tsfg_rt_u16_bits_to_f16(uint32_t bits) { return g_host_api ? g_host_api->u16_bits_to_f16(bits) : 0.0f; }
 void *tsfg_rt_val_to_string_parts(void *eng, uint16_t tag, uint64_t payload) { return g_host_api ? g_host_api->val_to_string_parts(eng, tag, payload) : NULL; }
 void *tsfg_rt_alloc_env(void *eng, uint32_t slot_count, void *parent_env) { return g_host_api ? g_host_api->alloc_env(eng, slot_count, parent_env) : NULL; }
 
@@ -1537,6 +1553,7 @@ export async function runTsOnWindowsAot(input, opts = {}) {
     maxBuffer: 16 * 1024 * 1024,
   });
   const rawOut = run.stdout.toString('utf8');
+  const consoleStderr = run.stderr ? run.stderr.toString('utf8') : '';
   let parsed = null;
   try {
     parsed = parseStdoutWithJsonResult(rawOut);
@@ -1545,14 +1562,14 @@ export async function runTsOnWindowsAot(input, opts = {}) {
   }
   if (run.status !== 0) {
     if (run.status === 2 && parsed && (parsed.result.status === 'trap' || parsed.result.status === 'managed_exception')) {
-      return { artifact, result: parsed.result, consoleOutput: parsed.consoleOutput };
+      return { artifact, result: parsed.result, consoleOutput: parsed.consoleOutput, consoleStderr };
     }
-    throw new Error(`tsfg-aot exe failed (exit ${run.status}): ${run.stderr.toString('utf8').trim()}`);
+    throw new Error(`tsfg-aot exe failed (exit ${run.status}): ${consoleStderr.trim()}`);
   }
   if (!parsed) {
     throw new Error(`tsfg-aot exe produced invalid JSON output: ${rawOut.trim()}`);
   }
-  return { artifact, result: parsed.result, consoleOutput: parsed.consoleOutput };
+  return { artifact, result: parsed.result, consoleOutput: parsed.consoleOutput, consoleStderr };
 }
 
 /**

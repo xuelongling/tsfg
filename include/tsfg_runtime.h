@@ -174,6 +174,14 @@ void* tsfg_rt_string_slice(TsfgEngineHandle eng, void* s, int32_t start, int32_t
 void* tsfg_rt_string_to_case(TsfgEngineHandle eng, void* s, int32_t to_upper);
 void tsfg_rt_console_write(TsfgEngineHandle eng, void* str, int32_t level);
 int32_t tsfg_rt_string_to_strict_view(TsfgEngineHandle eng, void* str, TsfgStringView* out_view);
+void* tsfg_rt_string_to_lossy_view(TsfgEngineHandle eng, void* str);
+uint32_t tsfg_rt_string_view_byte_len(TsfgEngineHandle eng, void* str);
+uint32_t tsfg_rt_string_view_byte_at(TsfgEngineHandle eng, void* str, int32_t idx);
+void* tsfg_rt_map_entries(TsfgEngineHandle eng, void* map_obj);
+void* tsfg_rt_set_values(TsfgEngineHandle eng, void* set_obj);
+float tsfg_rt_round_f16(double val);
+uint32_t tsfg_rt_f16_to_u16_bits(float val);
+float tsfg_rt_u16_bits_to_f16(uint32_t bits);
 void* tsfg_rt_val_to_string_parts(TsfgEngineHandle eng, uint16_t tag, uint64_t payload);
 void* tsfg_rt_val_to_string(TsfgEngineHandle eng, TsfgVal val);
 
@@ -298,6 +306,14 @@ typedef struct TsfgHostApi {
     int32_t  (*call_hot_local)(TsfgEngineHandle eng, TsfgHotNativeFn fn_ptr, void* env_obj, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
     void*    (*string_to_case)(TsfgEngineHandle eng, void* s, int32_t to_upper);
     void     (*console_write)(TsfgEngineHandle eng, void* str, int32_t level);
+    uint32_t (*string_view_byte_len)(TsfgEngineHandle eng, void* str);
+    uint32_t (*string_view_byte_at)(TsfgEngineHandle eng, void* str, int32_t idx);
+    void*    (*string_to_lossy_view)(TsfgEngineHandle eng, void* str);
+    void*    (*map_entries)(TsfgEngineHandle eng, void* map_obj);
+    void*    (*set_values)(TsfgEngineHandle eng, void* set_obj);
+    float    (*round_f16)(double val);
+    uint32_t (*f16_to_u16_bits)(float val);
+    float    (*u16_bits_to_f16)(uint32_t bits);
 } TsfgHostApi;
 
 #ifdef __cplusplus

@@ -25,9 +25,9 @@ SDK 在 `stdlib/tsfg-prelude.d.ts` 提供了所有内置数值类型、借用视
 
 | 类型 | 说明与运行时语义 |
 | --- | --- |
-| `i8`、`i16`、`i32`、`i64`、`isize` | 有符号定宽整数；加减乘按位宽回绕，除以零、取余零及越界移位触发确定性 Trap |
-| `u8`、`u16`、`u32`、`u64`、`usize` | 无符号定宽整数；算术按位宽回绕，除以零、取余零及越界移位触发确定性 Trap |
-| `f16`、`f32`、`f64`、`number` | IEEE-754 浮点数；`number` 固定等价于 `f64`，禁用 fast-math 与隐式 FMA |
+| `i8`、`i16`、`i32`、`i64`、`isize` | 有符号定宽整数；加减乘按位宽回绕，除以零、取余零及移位计数超出声明位宽（`< 0` 或 `>= 8/16/32/64`）触发确定性 Trap |
+| `u8`、`u16`、`u32`、`u64`、`usize` | 无符号定宽整数；算术按位宽回绕，除以零、取余零及移位计数超出声明位宽（`< 0` 或 `>= 8/16/32/64`）触发确定性 Trap |
+| `f16`、`f32`、`f64`、`number` | IEEE-754 浮点数（含 binary16 精确舍入）；`number` 固定等价于 `f64`，禁用 fast-math 与隐式 FMA |
 | `bool` / `boolean` | 布尔值；跨越原生 ABI 时固定占 1 字节（`0` 或 `1`） |
 | `void` / `undefined` / `null` | 严格空值检查始终开启，禁止隐式空值转换 |
 
@@ -65,10 +65,10 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 
 ### 字符串 `string` 与 `StringView`
 - `string` 是由运行时 GC 管理的不可变文本类型，保持 TypeScript UTF-16 码元索引与切片语义，支持 `length`、`charCodeAt`、`slice`、`substring`、`indexOf`、`lastIndexOf`、`startsWith`、`endsWith`、`includes`、`repeat`、`trim`、`toUpperCase`、`toLowerCase`、`concat`、`split`。
-- `StringView` 用于向原生宿主暴露零拷贝严格 UTF-8 字节视图；当字符串含孤立代理项时，严格视图转换返回错误码或触发 `TSFG_TRAP_INVALID_UTF8`。
+- `StringView` 通过 `stringView(s)`（严格 UTF-8，含孤立代理项触发 `r01-t-invalid-utf8`）或 `stringViewLossy(s)`（孤立代理项替换为 U+FFFD）构造，支持只读属性 `byteLength: u32`、方法 `byteAt(index: u32): u8`（越界触发 `r01-t-bounds`）以及 `stringViewToString(v)`。
 
 ### 集合类型 `Map<K, V>` 与 `Set<T>`
-支持运行时管理的 `Map` 与 `Set`，提供 `get`、`set`、`has`、`delete`、`size`、`clear` 及 `add` 操作。
+支持运行时管理的 `Map` 与 `Set`，提供 `get`、`set`、`has`、`delete`、`size`、`clear`、`add`，并支持 `for (const [k, v] of map)` 与 `for (const v of set)` 按插入顺序迭代。
 
 ## 4. 类、泛型与函数
 
@@ -90,12 +90,14 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 | `@gpu_kernel` | 声明可编译为 SPIR-V 并在 Vulkan 1.3 后端执行的计算内核函数 |
 | `Handle<T>` | 带 `index` 与 `generation` 的安全代际句柄，避免悬空引用 |
 
-## 6. 不支持的动态 JavaScript 特性
+## 6. 语言支持矩阵
 
-为了保证确定性语义、固定布局和零 JS 引擎依赖，编译器会显式拒绝以下用法：
+为了保证确定性语义、固定布局和零 JS 引擎依赖，语言特性按以下边界分级：
 
-- `.js`、`.mjs`、`.cjs` 源文件或模块导入
-- `any` 类型（包括 `: any` 与 `as any`）
-- `eval(...)` 与 `new Function(...)`
-- `new Proxy(...)`、运行时动态增删对象属性或修改原型链
-- 依赖 ECMAScript 浏览器/Node 宿主 API（如 DOM、`require`、`process`）
+| 分类 | 特性范围 | 说明 |
+| --- | --- | --- |
+| **完整支持** | 标量（`i8..u64`、`isize`/`usize`、`f16`/`f32`/`f64`/`number`、`bool`）、显式转换与位重解释、数组与元组、`ReadSpan`/`Span`、`string` 常用方法、`StringView`（`byteLength`/`byteAt`）、`Map`/`Set` 及 `for-of` 迭代、解构、展开、可选链 `?.`、空值合并 `??`、非空断言 `!`、闭包与词法捕获、`class` 单继承/多态/`abstract`/访问器、`interface`/联合与判别联合/泛型单态化/类型守卫、`enum`（含 `const enum`）、`try`/`catch`/`finally`/`throw`、多文件 ES 模块与 `.tpkg` 依赖、`@value`/`@component`/`@system`/`@abi`/`@gpu_kernel` | VM 与 AOT 保持一致语义 |
+| **受限支持** | 静态数值混算与隐式转换 | 禁止不同定宽数值之间隐式混算，需使用 `toI32` / `wrapI32` 等显式转换 |
+| **受限支持** | 类字段与对象结构 | 对象字段布局在编译期固定，不支持动态增删属性或原型链修改 |
+| **显式禁止** | `.js`/`.mjs`/`.cjs` 输入或导入、`any`、`eval`、`new Function`、`Proxy`、`Reflect`、`delete`、`with`、`==`/`!=`、动态 `import()`、`var`、原型链篡改（`__proto__`） | 编译器返回确定性 `r01-*` 拒绝诊断 |
+| **未实现** | `async`/`await`、生成器（`function*`/`yield`）、`RegExp`、`BigInt`（`1n`）、`Symbol`、TypedArray（`Int32Array` 等）、`JSON.parse`/`JSON.stringify`、`Promise`、`Date`、`for-in`、`Object.keys`/`Object.entries`、`switch` fall-through、浏览器/Node 宿主 API | 编译期拒绝，不依赖外部 JS 运行时 |

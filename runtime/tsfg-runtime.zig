@@ -796,6 +796,99 @@ pub export fn tsfg_rt_string_to_strict_view(handle: ?*anyopaque, str_raw: ?*anyo
     return TRAP_NONE;
 }
 
+pub export fn tsfg_rt_string_to_lossy_view(handle: ?*anyopaque, str_raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    var s_slot: ?*gc.GcObject = unwrapObj(str_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return null;
+    };
+    return eng.rt.stringToLossyUtf8(&s_slot) catch |err| {
+        eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
+        return null;
+    };
+}
+
+pub export fn tsfg_rt_string_view_byte_len(handle: ?*anyopaque, str_raw: ?*anyopaque) callconv(.c) u32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const obj = unwrapObj(str_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    return core_rt.stringViewByteLen(obj) catch {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+}
+
+pub export fn tsfg_rt_string_view_byte_at(handle: ?*anyopaque, str_raw: ?*anyopaque, idx: i32) callconv(.c) u32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const obj = unwrapObj(str_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    if (idx < 0) {
+        eng.aot.setTrap(TRAP_BOUNDS);
+        return 0;
+    }
+    const b = core_rt.stringViewByteAt(obj, @intCast(idx)) catch |err| {
+        eng.aot.setTrap(if (err == error.IndexOutOfBounds) TRAP_BOUNDS else TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    return b;
+}
+
+pub export fn tsfg_rt_map_entries(handle: ?*anyopaque, map_raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    var m_slot: ?*gc.GcObject = unwrapObj(map_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return null;
+    };
+    return eng.rt.mapEntriesArray(&m_slot) catch |err| {
+        eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
+        return null;
+    };
+}
+
+pub export fn tsfg_rt_set_values(handle: ?*anyopaque, set_raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    var s_slot: ?*gc.GcObject = unwrapObj(set_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return null;
+    };
+    return eng.rt.setValuesArray(&s_slot) catch |err| {
+        eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
+        return null;
+    };
+}
+
+pub export fn tsfg_rt_round_f16(val: f64) callconv(.c) f32 {
+    @setFloatMode(.strict);
+    const h: f16 = @floatCast(val);
+    const f: f32 = @floatCast(h);
+    if (std.math.isNan(f)) return @bitCast(@as(u32, 0x7FC0_0000));
+    return f;
+}
+
+pub export fn tsfg_rt_f16_to_u16_bits(val: f32) callconv(.c) u32 {
+    @setFloatMode(.strict);
+    const h: f16 = @floatCast(val);
+    const bits: u16 = @bitCast(h);
+    return @as(u32, bits);
+}
+
+pub export fn tsfg_rt_u16_bits_to_f16(bits: u32) callconv(.c) f32 {
+    @setFloatMode(.strict);
+    const h: f16 = @bitCast(@as(u16, @truncate(bits)));
+    const f: f32 = @floatCast(h);
+    if (std.math.isNan(f)) return @bitCast(@as(u32, 0x7FC0_0000));
+    return f;
+}
+
 pub export fn tsfg_rt_val_to_string_parts(handle: ?*anyopaque, tag: u16, payload: u64) callconv(.c) ?*anyopaque {
     const eng = unwrapEngine(handle) orelse return null;
     if (eng.aot.trap_code != TRAP_NONE) return null;
@@ -1335,6 +1428,14 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .call_hot_local = &tsfg_rt_call_hot_local,
     .string_to_case = &tsfg_rt_string_to_case,
     .console_write = &tsfg_rt_console_write,
+    .string_view_byte_len = &tsfg_rt_string_view_byte_len,
+    .string_view_byte_at = &tsfg_rt_string_view_byte_at,
+    .string_to_lossy_view = &tsfg_rt_string_to_lossy_view,
+    .map_entries = &tsfg_rt_map_entries,
+    .set_values = &tsfg_rt_set_values,
+    .round_f16 = &tsfg_rt_round_f16,
+    .f16_to_u16_bits = &tsfg_rt_f16_to_u16_bits,
+    .u16_bits_to_f16 = &tsfg_rt_u16_bits_to_f16,
 };
 
 // ============================================================================

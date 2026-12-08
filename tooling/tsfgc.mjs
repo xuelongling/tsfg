@@ -232,10 +232,11 @@ try {
     if (!existsSync(absInput)) {
       throw new TypeError(`r01-d-input: file not found '${tsFile}'`);
     }
-    const { result, consoleOutput } = absInput.endsWith(".tbc")
+    const { result, consoleOutput, consoleStderr } = absInput.endsWith(".tbc")
       ? await runTbcOnR05ZigVm(absInput, runOpts)
       : await runTsOnR05ZigVm(absInput, runOpts);
     if (consoleOutput) process.stdout.write(consoleOutput);
+    if (consoleStderr) process.stderr.write(consoleStderr);
     process.stdout.write(JSON.stringify(result) + "\n");
     process.exit(result.status === "ok" ? 0 : 2);
   }
@@ -275,8 +276,9 @@ try {
       process.stdout.write(JSON.stringify({ status: "ok", target: artifact.target, triple: artifact.triple, mode: artifact.mode, profile: artifact.profile, outPath: artifact.outPath, objPath: artifact.objPath }) + "\n");
       process.exit(0);
     } else if (aotOpts.run) {
-      const { artifact, result, consoleOutput } = await runTsOnWindowsAot(absInput, aotOpts);
+      const { artifact, result, consoleOutput, consoleStderr } = await runTsOnWindowsAot(absInput, aotOpts);
       if (consoleOutput) process.stdout.write(consoleOutput);
+      if (consoleStderr) process.stderr.write(consoleStderr);
       process.stdout.write(JSON.stringify({ ...result, exePath: artifact.exePath, pdbPath: artifact.pdbPath }) + "\n");
       process.exit(result.status === "ok" ? 0 : 2);
     } else {
@@ -284,6 +286,10 @@ try {
       process.stdout.write(JSON.stringify({ status: "ok", target: WINDOWS_X64_TARGET.target, mode: artifact.mode, profile: artifact.profile, outPath: artifact.outPath, pdbPath: artifact.pdbPath }) + "\n");
       process.exit(0);
     }
+  }
+
+  if (subcmd && !subcmd.startsWith("-")) {
+    throw new TypeError(`tsfgc usage: unknown command '${subcmd}'. Available commands: build, run, aot, inspect, lsp, dap, service, version, help`);
   }
 
   const optionNames = ["--input", "--input-kind", "--frontend", "--core", "--vm", "--emit", "--requests", "--query-request", "--publication", "--kernel-request", "--gpu-request", "--package-response", "--ts", "--entry", "--args", "--fuel", "--unfused", "--out", "--profile", "--optimize"];

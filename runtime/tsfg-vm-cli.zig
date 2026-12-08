@@ -220,7 +220,7 @@ pub fn main(init: std.process.Init) !void {
         for (0..bench_iters) |_| {
             const o = vm.eval_bytecode_with_inits(rt, &mod, init_fids.items, mod.functions[fn_idx].function_id, call_args.items, &rt.capabilities, .{
                 .semantic_fuel = fuel,
-                .physical_instructions = 10_000_000,
+                .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
                 .use_superinstructions = !unfused,
             }, null);
             last_val = o.value.asI32();
@@ -249,6 +249,7 @@ pub fn main(init: std.process.Init) !void {
     defer str_buf.deinit(allocator);
     const res = vm.eval_bytecode_with_inits(rt, &mod, init_fids.items, mod.functions[fn_idx].function_id, call_args.items, &rt.capabilities, .{
         .semantic_fuel = fuel,
+        .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
         .use_superinstructions = !unfused and !use_debug,
         .debug_hook = if (use_debug) &debug_hook else null,
     }, &str_buf);

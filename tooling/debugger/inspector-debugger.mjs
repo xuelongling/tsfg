@@ -172,6 +172,10 @@ export const R05_OP_NAMES = Object.freeze({
   153: 'ecs_col_set',
   154: 'str_to_case',
   155: 'console_log',
+  156: 'str_view_len',
+  157: 'str_view_byte_at',
+  158: 'collection_entries',
+  159: 'f16_round',
   // Internal predecoded superinstructions (never serialized on disk)
   200: 'super_add_i32_imm',
   201: 'super_br_if_lt_i32',
@@ -1103,9 +1107,11 @@ export class InteractiveVmSession {
       case 'shl_i32':
       case 'shr_i32':
       case 'ushr_i32': {
-        const s = asI32(regs[ins.b]) & 31;
+        const cnt = asI32(regs[ins.b]);
+        const limit = ins.imm32 > 0 ? ins.imm32 : 32;
+        if (cnt < 0 || cnt >= limit) return this._trap('r01-t-shift-count');
         const a = asI32(regs[ins.a]);
-        regs[ins.dst] = op === 'shl_i32' ? tvI32(a << s) : op === 'shr_i32' ? tvI32(a >> s) : tvI32(a >>> s);
+        regs[ins.dst] = op === 'shl_i32' ? tvI32(a << cnt) : op === 'shr_i32' ? tvI32(a >> cnt) : tvI32(a >>> cnt);
         frame.pc += 1;
         return { status: 'ok' };
       }
@@ -2130,6 +2136,69 @@ export class InteractiveVmSession {
         const line = tv && tv.tag === 'str' ? String(tv.val ?? '') : String(tv?.val ?? '');
         if (ins.imm32 === 0) process.stdout.write(line + '\n');
         else process.stderr.write(line + '\n');
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'str_view_len': {
+        const tv = regs[ins.a];
+        if (!tv || (tv.tag !== 'string' && tv.tag !== 'str')) return this._trap('r01-t-invalid-handle');
+        regs[ins.dst] = tvU32(Buffer.byteLength(String(tv.val ?? ''), 'utf8'));
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'str_view_byte_at': {
+        const tv = regs[ins.a];
+        if (!tv || (tv.tag !== 'string' && tv.tag !== 'str')) return this._trap('r01-t-invalid-handle');
+        const buf = Buffer.from(String(tv.val ?? ''), 'utf8');
+        const idx = asI32(regs[ins.b]);
+        if (idx < 0 || idx >= buf.length) return this._trap('r01-t-bounds');
+        regs[ins.dst] = tvU32(buf[idx]);
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'collection_entries': {
+        const tv = regs[ins.a];
+        if (ins.imm32 === 1) {
+          if (!tv || tv.tag !== 'set') return this._trap('r01-t-invalid-handle');
+          const setObj = this.heap.sets.get(tv.val);
+          if (!setObj) return this._trap('r01-t-invalid-handle');
+          const id = this.heap.nextArrId++;
+          this.heap.arrays.set(id, { elems: [...setObj.values()], activeBorrows: 0 });
+          regs[ins.dst] = tvArray(id);
+        } else {
+          if (!tv || tv.tag !== 'map') return this._trap('r01-t-invalid-handle');
+          const mapObj = this.heap.maps.get(tv.val);
+          if (!mapObj) return this._trap('r01-t-invalid-handle');
+          const elems = [];
+          for (const entry of mapObj.values()) {
+            const pairId = this.heap.nextArrId++;
+            this.heap.arrays.set(pairId, { elems: [entry.key, entry.val], activeBorrows: 0 });
+            elems.push(tvArray(pairId));
+          }
+          const id = this.heap.nextArrId++;
+          this.heap.arrays.set(id, { elems, activeBorrows: 0 });
+          regs[ins.dst] = tvArray(id);
+        }
+        frame.pc += 1;
+        return { status: 'ok' };
+      }
+      case 'f16_round': {
+        const v = asNum(regs[ins.a]);
+        const f16a = typeof Float16Array !== 'undefined' ? new Float16Array(1) : null;
+        if (f16a) {
+          if (ins.imm32 === 1) {
+            f16a[0] = v;
+            regs[ins.dst] = tvU32(new Uint16Array(f16a.buffer)[0]);
+          } else if (ins.imm32 === 2) {
+            new Uint16Array(f16a.buffer)[0] = asU32(regs[ins.a]) & 0xffff;
+            regs[ins.dst] = tvF32(f16a[0]);
+          } else {
+            f16a[0] = v;
+            regs[ins.dst] = tvF32(f16a[0]);
+          }
+        } else {
+          regs[ins.dst] = tvF32(v);
+        }
         frame.pc += 1;
         return { status: 'ok' };
       }

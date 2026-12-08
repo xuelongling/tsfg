@@ -228,3 +228,202 @@ test('SDK Feedback P1+P2: --args string: & type check, CLI validation, .tbc run,
     rmSync(workDir, { recursive: true, force: true });
   }
 });
+
+test('SDK Feedback Round 3: budget fuel=100k, StringView members, Map/Set for-of, stderr console, unknown cmd, AOT fuel parity, null optional chain, f16 binary16, narrow shift, TSFG_TEMP_DIR', async () => {
+  const workDir = path.join(os.tmpdir(), `tsfg-sdk-fb3-${process.pid}-${Date.now()}`);
+  mkdirSync(workDir, { recursive: true });
+  try {
+    // 1. bud-095: default fuel=100000 loop hits r01-t-fuel (not execution_abort)
+    const budTs = path.join(workDir, 'bud095.ts');
+    writeFileSync(budTs, 'export function main(): i32 { let i: i32 = 0; while (i < 99998) { i = i + 1; } return i; }\n', 'utf8');
+    const rBudOk = runTsfgc(['run', budTs, '--entry', 'main'], workDir);
+    assert.equal(rBudOk.status, 0, rBudOk.stderr);
+    assert.equal(rBudOk.json?.status, 'ok');
+    assert.equal(rBudOk.json?.i32, 99998);
+
+    const budTrapTs = path.join(workDir, 'bud095_trap.ts');
+    writeFileSync(budTrapTs, 'export function main(): i32 { let i: i32 = 0; while (true) { i = i + 1; } return i; }\n', 'utf8');
+    const rBudTrap = runTsfgc(['run', budTrapTs, '--entry', 'main'], workDir);
+    assert.equal(rBudTrap.status, 2);
+    assert.equal(rBudTrap.json?.status, 'trap');
+    assert.equal(rBudTrap.json?.code, 'r01-t-fuel');
+
+    // 2. txt-097: StringView byteLength / byteAt / bounds trap (VM === AOT)
+    const svSrc = `
+export function testSv(): i32 {
+  const v: StringView = stringView("abc");
+  const n: u32 = v.byteLength;
+  const b0: u8 = v.byteAt(0);
+  const b2: u8 = v.byteAt(2);
+  return toI32(n) + toI32(b0) - 97 + toI32(b2) - 99;
+}
+export function testSvOob(): u8 {
+  const v: StringView = stringView("ab");
+  return v.byteAt(5);
+}
+`;
+    const vmSv = await runTsOnR05ZigVm(svSrc, { entry: 'testSv' });
+    assert.equal(vmSv.result.status, 'ok');
+    assert.equal(vmSv.result.i32, 3);
+    const aotSv = await runTsOnWindowsAot(svSrc, { entry: 'testSv', emitPdb: false });
+    assert.equal(aotSv.result.status, 'ok');
+    assert.equal(aotSv.result.i32, 3);
+
+    const vmSvOob = await runTsOnR05ZigVm(svSrc, { entry: 'testSvOob' });
+    assert.equal(vmSvOob.result.status, 'trap');
+    assert.equal(vmSvOob.result.code, 'r01-t-bounds');
+    const aotSvOob = await runTsOnWindowsAot(svSrc, { entry: 'testSvOob', emitPdb: false });
+    assert.equal(aotSvOob.result.status, 'trap');
+    assert.equal(aotSvOob.result.code, 'r01-t-bounds');
+
+    // 3. arr-17: Map & Set for-of iteration (VM === AOT)
+    const collSrc = `
+export function sumMap(): i32 {
+  const m: Map<string, i32> = new Map<string, i32>();
+  m.set("a", 1);
+  m.set("b", 2);
+  m.set("c", 10);
+  m.delete("b");
+  let s: i32 = 0;
+  for (const [k, v] of m) {
+    s = s + v + toI32(k.length);
+  }
+  return s;
+}
+export function sumSet(): i32 {
+  const st: Set<i32> = new Set<i32>();
+  st.add(4);
+  st.add(9);
+  st.add(4);
+  let s: i32 = 0;
+  for (const v of st) {
+    s = s + v;
+  }
+  return s;
+}
+`;
+    const vmMap = await runTsOnR05ZigVm(collSrc, { entry: 'sumMap' });
+    assert.equal(vmMap.result.status, 'ok');
+    assert.equal(vmMap.result.i32, 13);
+    const aotMap = await runTsOnWindowsAot(collSrc, { entry: 'sumMap', emitPdb: false });
+    assert.equal(aotMap.result.status, 'ok');
+    assert.equal(aotMap.result.i32, 13);
+
+    const vmSet = await runTsOnR05ZigVm(collSrc, { entry: 'sumSet' });
+    assert.equal(vmSet.result.status, 'ok');
+    assert.equal(vmSet.result.i32, 13);
+    const aotSet = await runTsOnWindowsAot(collSrc, { entry: 'sumSet', emitPdb: false });
+    assert.equal(aotSet.result.status, 'ok');
+    assert.equal(aotSet.result.i32, 13);
+
+    // 4. cli-14: console.warn / error / assert(false) -> stderr (VM & AOT CLI)
+    const warnTs = path.join(workDir, 'warn.ts');
+    writeFileSync(warnTs, 'export function main(): i32 { console.warn("w1"); console.error("e1"); console.assert(false, "a1"); return 1; }\n', 'utf8');
+    const rWarnVm = runTsfgc(['run', warnTs, '--entry', 'main'], workDir);
+    assert.equal(rWarnVm.status, 0);
+    assert.ok(rWarnVm.stderr.includes('w1'), `VM stderr missing w1: ${rWarnVm.stderr}`);
+    assert.ok(rWarnVm.stderr.includes('e1'), `VM stderr missing e1: ${rWarnVm.stderr}`);
+    assert.ok(rWarnVm.stderr.includes('a1'), `VM stderr missing a1: ${rWarnVm.stderr}`);
+
+    const rWarnAot = runTsfgc(['aot', warnTs, '--entry', 'main', '--run'], workDir);
+    assert.equal(rWarnAot.status, 0);
+    assert.ok(rWarnAot.stderr.includes('w1'), `AOT stderr missing w1: ${rWarnAot.stderr}`);
+    assert.ok(rWarnAot.stderr.includes('e1'), `AOT stderr missing e1: ${rWarnAot.stderr}`);
+
+    // 5. cli-16: unknown subcommand
+    const rUnknown = runTsfgc(['frobnicate'], workDir);
+    assert.equal(rUnknown.status, 2);
+    assert.ok(rUnknown.stderr.includes('unknown command'), `expected 'unknown command', got: ${rUnknown.stderr}`);
+
+    // 6. cli-17: AOT fuelConsumed matches VM fuelConsumed
+    const fuelTs = path.join(workDir, 'fuel_eq.ts');
+    writeFileSync(fuelTs, 'export function main(a: i32, b: i32): i32 { return a * b; }\n', 'utf8');
+    const rFuelVm = runTsfgc(['run', fuelTs, '--entry', 'main', '--args', '6,7'], workDir);
+    const rFuelAot = runTsfgc(['aot', fuelTs, '--entry', 'main', '--args', '6,7', '--run'], workDir);
+    assert.equal(rFuelVm.status, 0);
+    assert.equal(rFuelAot.status, 0);
+    assert.equal(rFuelAot.json?.fuelConsumed, rFuelVm.json?.fuelConsumed);
+
+    // 7. expr-09: optional chaining on narrowed null (VM === AOT)
+    const optSrc = `
+class C { x: i32 = 5; }
+export function main(): i32 {
+  const c: C | null = null;
+  return c?.x ?? 9;
+}
+`;
+    const vmOpt = await runTsOnR05ZigVm(optSrc, { entry: 'main' });
+    assert.equal(vmOpt.result.status, 'ok');
+    assert.equal(vmOpt.result.i32, 9);
+    const aotOpt = await runTsOnWindowsAot(optSrc, { entry: 'main', emitPdb: false });
+    assert.equal(aotOpt.result.status, 'ok');
+    assert.equal(aotOpt.result.i32, 9);
+
+    // 8. flt-09: IEEE-754 binary16 rounding + bit reinterpret + overflow trap (VM === AOT)
+    const f16Src = `
+export function checkRound(): bool {
+  const x: f16 = toF16(1.1);
+  const a: f16 = 1.5;
+  const b: f16 = 0.1;
+  const prod: f16 = a * b;
+  const fromF64: f16 = toF16(1.5 * 0.1);
+  const bits: u16 = f16ToU16Bits(x);
+  const rt: f16 = u16BitsToF16(bits);
+  return x === 1.099609375 && prod === 0.14990234375 && fromF64 === 0.1500244140625 && rt === x;
+}
+export function checkOverflow(): f16 {
+  return toF16(100000.0);
+}
+`;
+    const vmF16 = await runTsOnR05ZigVm(f16Src, { entry: 'checkRound' });
+    assert.equal(vmF16.result.status, 'ok');
+    assert.equal(vmF16.result.bool, true);
+    const aotF16 = await runTsOnWindowsAot(f16Src, { entry: 'checkRound', emitPdb: false });
+    assert.equal(aotF16.result.status, 'ok');
+    assert.equal(aotF16.result.bool, true);
+
+    const vmF16Ov = await runTsOnR05ZigVm(f16Src, { entry: 'checkOverflow' });
+    assert.equal(vmF16Ov.result.status, 'trap');
+    assert.equal(vmF16Ov.result.code, 'r01-t-narrow');
+    const aotF16Ov = await runTsOnWindowsAot(f16Src, { entry: 'checkOverflow', emitPdb: false });
+    assert.equal(aotF16Ov.result.status, 'trap');
+    assert.equal(aotF16Ov.result.code, 'r01-t-narrow');
+
+    // 9. num-15: 8/16-bit narrow shift count bounds (VM === AOT)
+    const shiftSrc = `
+export function shU8(n: i32): u8 { const a: u8 = 1; return a << n; }
+export function shI16(n: i32): i16 { const a: i16 = 1; return a << n; }
+`;
+    const vmShOk = await runTsOnR05ZigVm(shiftSrc, { entry: 'shU8', args: ['7'] });
+    assert.equal(vmShOk.result.status, 'ok');
+    assert.equal(vmShOk.result.u32, 128);
+    const vmShTrap = await runTsOnR05ZigVm(shiftSrc, { entry: 'shU8', args: ['8'] });
+    assert.equal(vmShTrap.result.status, 'trap');
+    assert.equal(vmShTrap.result.code, 'r01-t-shift-count');
+    const aotShTrap = await runTsOnWindowsAot(shiftSrc, { entry: 'shU8', args: ['8'], emitPdb: false });
+    assert.equal(aotShTrap.result.status, 'trap');
+    assert.equal(aotShTrap.result.code, 'r01-t-shift-count');
+
+    const vmSh16Trap = await runTsOnR05ZigVm(shiftSrc, { entry: 'shI16', args: ['16'] });
+    assert.equal(vmSh16Trap.result.status, 'trap');
+    assert.equal(vmSh16Trap.result.code, 'r01-t-shift-count');
+    const aotSh16Trap = await runTsOnWindowsAot(shiftSrc, { entry: 'shI16', args: ['16'], emitPdb: false });
+    assert.equal(aotSh16Trap.result.status, 'trap');
+    assert.equal(aotSh16Trap.result.code, 'r01-t-shift-count');
+
+    // 10. TSFG_TEMP_DIR honored by run-conformance.mjs
+    const customTmp = path.join(workDir, 'custom-tmp');
+    mkdirSync(customTmp, { recursive: true });
+    const prevTmp = process.env.TSFG_TEMP_DIR;
+    process.env.TSFG_TEMP_DIR = customTmp;
+    try {
+      const conf = runSdkConformanceCorpus();
+      assert.equal(conf.status, 'passed');
+    } finally {
+      if (prevTmp === undefined) delete process.env.TSFG_TEMP_DIR;
+      else process.env.TSFG_TEMP_DIR = prevTmp;
+    }
+  } finally {
+    rmSync(workDir, { recursive: true, force: true });
+  }
+});

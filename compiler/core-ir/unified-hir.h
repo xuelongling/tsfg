@@ -303,9 +303,10 @@ std::string stripNullish(llvm::StringRef t);
 bool isManagedRefType(llvm::StringRef t, const HirProgram &prog);
 bool isValueType(llvm::StringRef t, const HirProgram &prog);
 
-// Parse float64 / float32 raw IEEE 754 bit patterns from `floatBits` or `floatVal`.
+// Parse float64 / float32 / float16 raw IEEE 754 bit patterns from `floatBits` or `floatVal`.
 uint64_t parseFloat64Bits(const HirExpr &expr);
 uint32_t parseFloat32Bits(const HirExpr &expr);
+uint32_t parseFloat16AsF32Bits(const HirExpr &expr);
 int64_t parseInt64Val(llvm::StringRef s);
 uint64_t parseUint64Val(llvm::StringRef s);
 

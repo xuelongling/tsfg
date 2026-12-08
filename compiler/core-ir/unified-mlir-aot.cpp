@@ -344,7 +344,7 @@ uint16_t defaultTagForType(llvm::StringRef t) {
   if (t == "u32" || t == "u8" || t == "u16") return TAG_U32;
   if (t == "i64" || t == "isize") return TAG_I64;
   if (t == "u64" || t == "usize") return TAG_U64;
-  if (t == "f32") return TAG_F32;
+  if (t == "f32" || t == "f16") return TAG_F32;
   if (t == "f64" || t == "number") return TAG_F64;
   if (t == "bool" || t == "boolean") return TAG_BOOL;
   if (t == "string") return TAG_STRING;
@@ -700,6 +700,15 @@ struct MlirModuleBuilder {
       declareExtern("tsfg_rt_string_slice", ptrTy, {ptrTy, ptrTy, i32Ty, i32Ty});
       declareExtern("tsfg_rt_string_to_case", ptrTy, {ptrTy, ptrTy, i32Ty});
       declareExtern("tsfg_rt_console_write", voidTy, {ptrTy, ptrTy, i32Ty});
+      declareExtern("tsfg_rt_string_to_strict_view", i32Ty, {ptrTy, ptrTy, ptrTy});
+      declareExtern("tsfg_rt_string_to_lossy_view", ptrTy, {ptrTy, ptrTy});
+      declareExtern("tsfg_rt_string_view_byte_len", i32Ty, {ptrTy, ptrTy});
+      declareExtern("tsfg_rt_string_view_byte_at", i32Ty, {ptrTy, ptrTy, i32Ty});
+      declareExtern("tsfg_rt_map_entries", ptrTy, {ptrTy, ptrTy});
+      declareExtern("tsfg_rt_set_values", ptrTy, {ptrTy, ptrTy});
+      declareExtern("tsfg_rt_round_f16", f32Ty, {f64Ty});
+      declareExtern("tsfg_rt_f16_to_u16_bits", i32Ty, {f32Ty});
+      declareExtern("tsfg_rt_u16_bits_to_f16", f32Ty, {i32Ty});
       declareExtern("tsfg_rt_val_to_string_parts", ptrTy, {ptrTy, i16Ty, i64Ty});
       declareExtern("tsfg_rt_alloc_env", ptrTy, {ptrTy, i32Ty, ptrTy});
       declareExtern("tsfg_rt_alloc_closure", ptrTy, {ptrTy, i32Ty, ptrTy});
@@ -804,6 +813,11 @@ struct MlirModuleBuilder {
       declareExtern("tsfg_eng_str_slice", i64Ty, {ptrTy, i64Ty, i32Ty, i32Ty});
       declareExtern("tsfg_eng_str_to_case", i64Ty, {ptrTy, i64Ty, i32Ty});
       declareExtern("tsfg_eng_console_write", voidTy, {ptrTy, i64Ty, i32Ty});
+      declareExtern("tsfg_eng_str_view_byte_len", i32Ty, {ptrTy, i64Ty});
+      declareExtern("tsfg_eng_str_view_byte_at", i32Ty, {ptrTy, i64Ty, i32Ty});
+      declareExtern("tsfg_eng_round_f16", f32Ty, {f64Ty});
+      declareExtern("tsfg_eng_f16_to_u16_bits", i32Ty, {f32Ty});
+      declareExtern("tsfg_eng_u16_bits_to_f16", f32Ty, {i32Ty});
       declareExtern("tsfg_eng_str_char_code_at", i32Ty, {ptrTy, i64Ty, i32Ty});
       declareExtern("tsfg_eng_val_to_string", i64Ty, {ptrTy, i16Ty, i64Ty});
     }
@@ -869,7 +883,7 @@ struct MlirModuleBuilder {
 
   mlir::Value payToF64(mlir::Value pay, llvm::StringRef tsfgTy) {
     if (tsfgTy == "f64" || tsfgTy == "number") return mlir::arith::BitcastOp::create(b, loc, f64Ty, pay);
-    if (tsfgTy == "f32") {
+    if (tsfgTy == "f32" || tsfgTy == "f16") {
       auto t32 = mlir::arith::TruncIOp::create(b, loc, i32Ty, pay);
       mlir::Value f = mlir::arith::BitcastOp::create(b, loc, f32Ty, t32).getResult();
       return mlir::arith::ExtFOp::create(b, loc, f64Ty, f, mlir::arith::FastMathFlagsAttr{}).getResult();
@@ -885,7 +899,7 @@ struct MlirModuleBuilder {
   }
 
   mlir::Value payToF32(mlir::Value pay, llvm::StringRef tsfgTy) {
-    if (tsfgTy == "f32") {
+    if (tsfgTy == "f32" || tsfgTy == "f16") {
       auto t32 = mlir::arith::TruncIOp::create(b, loc, i32Ty, pay);
       return mlir::arith::BitcastOp::create(b, loc, f32Ty, t32);
     }
@@ -1712,7 +1726,7 @@ struct MlirModuleBuilder {
           auto lf = mb.payToF64(l.pay, lhsTy);
           auto rf = mb.payToF64(r.pay, rhsTy);
           eqBool = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OEQ, lf, rf);
-        } else if (pureL && pureR && lhsTy == "f32" && rhsTy == "f32") {
+        } else if (pureL && pureR && (lhsTy == "f32" || lhsTy == "f16") && (rhsTy == "f32" || rhsTy == "f16")) {
           auto lf = mb.payToF32(l.pay, lhsTy);
           auto rf = mb.payToF32(r.pay, rhsTy);
           eqBool = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OEQ, lf, rf);
@@ -1749,6 +1763,26 @@ struct MlirModuleBuilder {
 
       llvm::StringRef opTy = (op == "<" || op == "<=" || op == ">" || op == ">=") ? lhsTy : resTy;
       if (opTy.empty() || isUnionType(opTy)) opTy = lhsTy;
+
+      // Strict IEEE f16 (compute in f32 then round to binary16 via runtime helper; zero double-rounding)
+      if (opTy == "f16") {
+        auto lf = mb.payToF32(l.pay, lhsTy);
+        auto rf = mb.payToF32(r.pay, rhsTy);
+        auto roundF16 = [&](mlir::Value f32Val) -> BoxedVal {
+          auto d = mlir::arith::ExtFOp::create(mb.b, loc(), mb.f64Ty, f32Val, mlir::arith::FastMathFlagsAttr{}).getResult();
+          auto r = mb.callRet(mb.isTsfgRt ? "tsfg_rt_round_f16" : "tsfg_eng_round_f16", mb.f32Ty, {d});
+          return {mb.cI16(TAG_F32), mb.canonF32(r)};
+        };
+        if (op == "+") return roundF16(mlir::arith::AddFOp::create(mb.b, loc(), lf, rf));
+        if (op == "-") return roundF16(mlir::arith::SubFOp::create(mb.b, loc(), lf, rf));
+        if (op == "*") return roundF16(mlir::arith::MulFOp::create(mb.b, loc(), lf, rf));
+        if (op == "/") return roundF16(mlir::arith::DivFOp::create(mb.b, loc(), lf, rf));
+        if (op == "%") return roundF16(mlir::arith::RemFOp::create(mb.b, loc(), lf, rf));
+        if (op == "<") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLT, lf, rf))};
+        if (op == "<=") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLE, lf, rf))};
+        if (op == ">") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OGT, lf, rf))};
+        if (op == ">=") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OGE, lf, rf))};
+      }
 
       // Strict IEEE f32 (NO FMA, canonical quiet NaN)
       if (opTy == "f32") {
@@ -1910,6 +1944,8 @@ struct MlirModuleBuilder {
       }
 
       if (op == "<<" || op == ">>" || op == ">>>") {
+        int32_t shiftWidth = (opTy == "i8" || opTy == "u8") ? 8
+                           : (opTy == "i16" || opTy == "u16") ? 16 : 32;
         if (mb.isTsfgRt) {
           mlir::Value cnt64;
           if (rhsTy == "i64" || rhsTy == "isize" || rhsTy == "u64" || rhsTy == "usize") {
@@ -1920,14 +1956,14 @@ struct MlirModuleBuilder {
             cnt64 = mlir::arith::ExtSIOp::create(mb.b, loc(), mb.i64Ty, ri).getResult();
           }
           // `tsfg_rt_shift_check` returns 1 on valid, 0 + TRAP_SHIFT_COUNT(15) on invalid!
-          auto chk = mb.callRet("tsfg_rt_shift_check", mb.i32Ty, {engArg, cnt64, mb.cI32(32)});
+          auto chk = mb.callRet("tsfg_rt_shift_check", mb.i32Ty, {engArg, cnt64, mb.cI32(shiftWidth)});
           auto bad = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, chk, mb.cI32(0));
           auto *okB = createBlock();
           mlir::cf::CondBranchOp::create(mb.b, loc(), bad, exitBlk, okB);
           mb.b.setInsertionPointToStart(okB);
         } else {
-          auto width32 = mb.cI32(32);
-          auto outOfRange = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::uge, ri, width32);
+          auto widthVal = mb.cI32(shiftWidth);
+          auto outOfRange = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::uge, ri, widthVal);
           auto *trapB = createBlock();
           auto *okB = createBlock();
           mlir::cf::CondBranchOp::create(mb.b, loc(), outOfRange, trapB, okB);
@@ -2434,6 +2470,7 @@ struct MlirModuleBuilder {
         if (e->type == "u64" || e->type == "usize") return {mb.cI16(TAG_U64), mb.cI64(static_cast<int64_t>(parseUint64Val(e->intVal)))};
         if (e->type == "u32") return {mb.cI16(TAG_U32), mb.cI64(static_cast<uint32_t>(parseUint64Val(e->intVal)))};
         if (e->type == "u8" || e->type == "u16") return emitSubIntWrap({mb.cI16(TAG_U32), mb.cI64(static_cast<uint32_t>(parseUint64Val(e->intVal)))}, e->type);
+        if (e->type == "f16") return {mb.cI16(TAG_F32), mb.cI64(parseFloat16AsF32Bits(*e))};
         if (e->type == "f32") return {mb.cI16(TAG_F32), mb.cI64(parseFloat32Bits(*e))};
         if (e->type == "f64" || e->type == "number") return {mb.cI16(TAG_F64), mb.cI64(static_cast<int64_t>(parseFloat64Bits(*e)))};
         int32_t v = static_cast<int32_t>(parseInt64Val(e->intVal));
@@ -2441,6 +2478,7 @@ struct MlirModuleBuilder {
       }
 
       if (e->kind == "float_lit") {
+        if (e->type == "f16") return {mb.cI16(TAG_F32), mb.cI64(parseFloat16AsF32Bits(*e))};
         if (e->type == "f32") return {mb.cI16(TAG_F32), mb.cI64(parseFloat32Bits(*e))};
         return {mb.cI16(TAG_F64), mb.cI64(static_cast<int64_t>(parseFloat64Bits(*e)))};
       }
@@ -2498,7 +2536,7 @@ struct MlirModuleBuilder {
           BoxedVal oldV = lowerExpr(e->left.get());
           BoxedVal one = (e->type == "f64" || e->type == "number")
                              ? BoxedVal{mb.cI16(TAG_F64), mb.cI64(0x3ff0000000000000ULL)}
-                             : (e->type == "f32" ? BoxedVal{mb.cI16(TAG_F32), mb.cI64(0x3f800000)}
+                             : ((e->type == "f32" || e->type == "f16") ? BoxedVal{mb.cI16(TAG_F32), mb.cI64(0x3f800000)}
                                                  : BoxedVal{mb.cI16(defaultTagForType(e->type)), mb.cI64(1)});
           BoxedVal newV = emitBinary(e->op == "++" ? "+" : "-", e->type, e->type, e->type, oldV, one);
           emitStoreToLValue(e->left.get(), newV);
@@ -2518,7 +2556,7 @@ struct MlirModuleBuilder {
             auto nf = mlir::arith::NegFOp::create(mb.b, loc(), mb.payToF64(src.pay, e->left ? e->left->type : "f64"));
             return {mb.cI16(TAG_F64), mb.canonF64(nf)};
           }
-          if (e->type == "f32") {
+          if (e->type == "f32" || e->type == "f16") {
             auto nf = mlir::arith::NegFOp::create(mb.b, loc(), mb.payToF32(src.pay, e->left ? e->left->type : "f32"));
             return {mb.cI16(TAG_F32), mb.canonF32(nf)};
           }
@@ -3237,6 +3275,16 @@ struct MlirModuleBuilder {
 
         // 1. Exact bit-preserving reinterpretations (NO NaN canonicalization per R01 §4.3!).
         if (isReinterpret) {
+          if (srcTy == "f16" && dstTy == "u16") {
+            auto bits = mb.callRet(mb.isTsfgRt ? "tsfg_rt_f16_to_u16_bits" : "tsfg_eng_f16_to_u16_bits",
+                                   mb.i32Ty, {mb.payToF32(v.pay, "f16")});
+            return {mb.cI16(TAG_U32), mb.i32ToPay(bits)};
+          }
+          if (dstTy == "f16") {
+            auto f = mb.callRet(mb.isTsfgRt ? "tsfg_rt_u16_bits_to_f16" : "tsfg_eng_u16_bits_to_f16",
+                                mb.f32Ty, {mb.payToI32(v.pay)});
+            return {mb.cI16(TAG_F32), mb.canonF32(f)};
+          }
           if (dstTy == "u32") return {mb.cI16(TAG_U32), mb.i32ToPay(mb.payToI32(v.pay))};
           if (dstTy == "i32") return {mb.cI16(TAG_I32), mb.i32ToPay(mb.payToI32(v.pay))};
           if (dstTy == "f32") return {mb.cI16(TAG_F32), mb.i32ToPay(mb.payToI32(v.pay))};
@@ -3271,6 +3319,27 @@ struct MlirModuleBuilder {
         if (dstTy == "f64" || dstTy == "number") {
           auto d = extractAnyToF64(v);
           return {mb.cI16(TAG_F64), mb.canonF64(d)};
+        }
+
+        if (dstTy == "f16") {
+          auto d = extractAnyToF64(v);
+          auto f = mb.callRet(mb.isTsfgRt ? "tsfg_rt_round_f16" : "tsfg_eng_round_f16", mb.f32Ty, {d});
+          if (isChecked) {
+            auto dBits = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i64Ty, d);
+            auto dAbs = mlir::arith::AndIOp::create(mb.b, loc(), dBits, mb.cI64(0x7fffffffffffffffLL));
+            auto dIsFinite = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, dAbs, mb.cI64(0x7ff0000000000000LL));
+            auto fBits = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i32Ty, f);
+            auto fAbs = mlir::arith::AndIOp::create(mb.b, loc(), fBits, mb.cI32(0x7fffffff));
+            auto fIsInf = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, fAbs, mb.cI32(0x7f800000));
+            auto bad = mlir::arith::AndIOp::create(mb.b, loc(), dIsFinite, fIsInf);
+            auto *trapB = createBlock();
+            auto *okB = createBlock();
+            mlir::cf::CondBranchOp::create(mb.b, loc(), bad, trapB, okB);
+            mb.b.setInsertionPointToStart(trapB);
+            emitSetTrap(narrowTrap);
+            mb.b.setInsertionPointToStart(okB);
+          }
+          return {mb.cI16(TAG_F32), mb.canonF32(f)};
         }
 
         if (dstTy == "f32") {
@@ -3371,7 +3440,7 @@ struct MlirModuleBuilder {
           };
 
           if (!dynSrc) {
-            if (srcTy == "f64" || srcTy == "number" || srcTy == "f32") {
+            if (srcTy == "f64" || srcTy == "number" || srcTy == "f32" || srcTy == "f16") {
               return emitFloatChecked(mb.payToF64(v.pay, srcTy));
             }
             if (srcTy == "u64" || srcTy == "usize") {
@@ -3634,7 +3703,48 @@ struct MlirModuleBuilder {
       }
 
       if (e->kind == "string_view") {
-        return lowerExpr(e->left.get());
+        if (e->op == "byte_length") {
+          BoxedVal rawRecv = lowerExpr(e->receiver ? e->receiver.get() : e->left.get());
+          return withOptionalRecv(rawRecv, e->optional, e->type, [&](BoxedVal rv) -> BoxedVal {
+            auto blen = mb.isTsfgRt
+                            ? mb.callRet("tsfg_rt_string_view_byte_len", mb.i32Ty, {engArg, mb.payToPtr(rv.pay)})
+                            : mb.callRet("tsfg_eng_str_view_byte_len", mb.i32Ty, {engArg, rv.pay});
+            emitCheckTrapOrExc();
+            return {mb.cI16(TAG_U32), mb.i32ToPay(blen)};
+          });
+        }
+        if (e->op == "byte_at") {
+          BoxedVal rawRecv = lowerExpr(e->receiver ? e->receiver.get() : e->left.get());
+          return withOptionalRecv(rawRecv, e->optional, e->type, [&](BoxedVal rv) -> BoxedVal {
+            auto recvSlot = rootVal(rv, "string");
+            BoxedVal idx = lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+            auto freshRecv = loadSlot(recvSlot);
+            auto bval = mb.isTsfgRt
+                            ? mb.callRet("tsfg_rt_string_view_byte_at", mb.i32Ty,
+                                         {engArg, mb.payToPtr(freshRecv.pay), mb.payToI32(idx.pay)})
+                            : mb.callRet("tsfg_eng_str_view_byte_at", mb.i32Ty,
+                                         {engArg, freshRecv.pay, mb.payToI32(idx.pay)});
+            emitCheckTrapOrExc();
+            return {mb.cI16(TAG_U32), mb.i32ToPay(bval)};
+          });
+        }
+        if (e->op == "to_string") {
+          return lowerExpr(e->left ? e->left.get() : e->receiver.get());
+        }
+        BoxedVal src = lowerExpr(e->left ? e->left.get() : e->receiver.get());
+        if (mb.isTsfgRt) {
+          if (e->op == "from_string_lossy") {
+            auto p = mb.callRet("tsfg_rt_string_to_lossy_view", mb.ptrTy, {engArg, mb.payToPtr(src.pay)});
+            emitCheckTrapOrExc();
+            return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
+          }
+          auto srcSlot = rootVal(src, "string");
+          auto svBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 8);
+          mb.callRet("tsfg_rt_string_to_strict_view", mb.i32Ty, {engArg, mb.payToPtr(loadSlot(srcSlot).pay), svBuf});
+          emitCheckTrapOrExc();
+          return loadSlot(srcSlot);
+        }
+        return src;
       }
 
       if (e->kind == "str_op") {
@@ -5206,7 +5316,15 @@ struct MlirModuleBuilder {
         pushScope();
         BoxedVal iterable = lowerExpr(s.expr.get());
         if (isTerminated()) { popScope(); return; }
-        auto iterSlot = allocLocalSlot(s.expr ? s.expr->type : "");
+        std::string iterTy = s.expr ? stripNullish(s.expr->type) : "";
+        bool isColl = isMapType(iterTy) || isSetType(iterTy);
+        if (mb.isTsfgRt && isColl) {
+          auto arrPtr = mb.callRet(isMapType(iterTy) ? "tsfg_rt_map_entries" : "tsfg_rt_set_values",
+                                   mb.ptrTy, {engArg, mb.payToPtr(iterable.pay)});
+          emitCheckTrapOrExc();
+          iterable = {mb.cI16(TAG_ARRAY), mb.ptrToPay(arrPtr)};
+        }
+        auto iterSlot = allocLocalSlot(isColl ? "Array<unknown>" : (s.expr ? s.expr->type : ""));
         storeSlot(iterSlot, iterable);
         auto idxSlot = allocLocalSlot("i32");
         storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
@@ -5678,6 +5796,8 @@ struct MlirModuleBuilder {
       }
       auto tmpOut = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, tsfgValTy, cI32(1), 16);
       for (const auto &initId : prog.initOrder) {
+        auto fit = prog.fnIndexById.find(initId);
+        if (fit != prog.fnIndexById.end() && prog.functions[fit->second].body.empty()) continue;
         auto it = fnSymById.find(initId);
         if (it == fnSymById.end()) continue;
         auto st = callFuncRet(it->second, i32Ty, {eng, cNullPtr(), cNullPtr(), cI32(0), tmpOut});
@@ -5774,6 +5894,8 @@ struct MlirModuleBuilder {
       auto bt = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i16Ty, cI32(1), 2);
       auto bp = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i64Ty, cI32(1), 8);
       for (const auto &initId : prog.initOrder) {
+        auto fit = prog.fnIndexById.find(initId);
+        if (fit != prog.fnIndexById.end() && prog.functions[fit->second].body.empty()) continue;
         auto it = fnSymById.find(initId);
         if (it == fnSymById.end()) continue;
         callFuncVoid(it->second, {eng, bt, bp});

@@ -325,6 +325,10 @@ pub const Op = enum(u8) {
     ecs_col_set = 153, // a=chunk_ctx_reg, b=row_reg, dst=val_reg, imm32=col_idx_and_field
     str_to_case = 154, // dst, a=str_reg, imm32=0(lower)|1(upper)
     console_log = 155, // a=str_reg, imm32=0(log/stdout)|1(warn/stderr)|2(error/stderr)
+    str_view_len = 156, // dst, a=str_view_reg (UTF-8 byte length)
+    str_view_byte_at = 157, // dst, a=str_view_reg, b=idx_reg (u8 byte; traps r01-t-bounds)
+    collection_entries = 158, // dst, a=coll_reg, imm32=0(map entries)|1(set values)
+    f16_round = 159, // dst, a=val_reg, imm32=0(round->f32)|1(f16->u16 bits)|2(u16 bits->f16)
 
     // --- Internal-only predecoded superinstructions (NEVER serialized on disk!) ---
     super_add_i32_imm = 200, // fused: const_i32 + add_i32 (dst = a + imm32; const_i32.dst provably dead!)
@@ -639,7 +643,7 @@ const Cursor = struct {
 fn isDiskOpcode(raw: u8, ver: u32) bool {
     if (ver >= VERSION_V3) {
         return switch (raw) {
-            0...7, 10...155 => true,
+            0...7, 10...159 => true,
             else => false,
         };
     }
@@ -813,6 +817,9 @@ fn opReadsReg(ins: DecodedOp, reg: u16) bool {
         .str_view,
         .str_to_string,
         .str_to_case,
+        .str_view_len,
+        .collection_entries,
+        .f16_round,
         .typeof_op,
         .instanceof_op,
         .cond_br,
@@ -869,6 +876,7 @@ fn opReadsReg(ins: DecodedOp, reg: u16) bool {
         .host_call,
         .str_concat,
         .str_char_code_at,
+        .str_view_byte_at,
         .add_dyn,
         .sub_dyn,
         .mul_dyn,
@@ -1383,6 +1391,9 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                 .str_view,
                 .str_to_string,
                 .str_to_case,
+                .str_view_len,
+                .collection_entries,
+                .f16_round,
                 .typeof_op,
                 .instanceof_op,
                 => {

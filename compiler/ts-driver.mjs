@@ -229,7 +229,13 @@ export function compileTsFilesToCoreAndR05(files, opts = {}) {
 
   const wireVer = opts.bytecodeVersion ?? 3;
   const metaDir = resolveTempDir('tsfg-unified-meta');
-  mkdirSync(metaDir, { recursive: true });
+  try {
+    mkdirSync(metaDir, { recursive: true });
+  } catch (err) {
+    throw new Error(
+      `r05-temp-dir: failed to create temporary directory '${metaDir}' (${err?.message ?? err}); set TSFG_TEMP_DIR to a writable directory`,
+    );
+  }
   const metaPath = path.join(
     metaDir,
     `tmeta_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.json`,
@@ -249,7 +255,15 @@ export function compileTsFilesToCoreAndR05(files, opts = {}) {
   let bytes;
   let tmeta = null;
   try {
-    bytes = runCoreIrUnified(hirJson, coreArgs, opts);
+    try {
+      bytes = runCoreIrUnified(hirJson, coreArgs, opts);
+    } catch (err) {
+      const msg = String(err?.message ?? err);
+      if (msg.includes('cannot open output file') || msg.includes(metaPath)) {
+        throw new Error(`${msg} (check temp directory permissions or set TSFG_TEMP_DIR to a writable directory)`);
+      }
+      throw err;
+    }
     if (existsSync(metaPath)) {
       tmeta = JSON.parse(readFileSync(metaPath, 'utf8'));
     }
@@ -573,12 +587,13 @@ export async function runTsOnR05ZigVm(input, opts = {}) {
     throw new Error(`r05-vm-exec-error (exit ${run.status}): ${run.stderr.toString('utf8').trim()}`);
   }
   const { result, consoleOutput } = parseStdoutWithJsonResult(run.stdout.toString('utf8'));
+  const consoleStderr = run.stderr ? run.stderr.toString('utf8') : '';
   if (typeof opts.profileTrace === 'string') {
     mkdirSync(path.dirname(path.resolve(opts.profileTrace)), { recursive: true });
     const tracePayload = result.trace ?? { traceEvents: [] };
     await writeFile(opts.profileTrace, JSON.stringify(tracePayload, null, 2), 'utf8');
   }
-  return { compiled, result, consoleOutput };
+  return { compiled, result, consoleOutput, consoleStderr };
 }
 
 /**
@@ -635,10 +650,11 @@ export async function runTbcOnR05ZigVm(tbcPath, opts = {}) {
     throw new Error(`r05-vm-exec-error (exit ${run.status}): ${run.stderr.toString('utf8').trim()}`);
   }
   const { result, consoleOutput } = parseStdoutWithJsonResult(run.stdout.toString('utf8'));
+  const consoleStderr = run.stderr ? run.stderr.toString('utf8') : '';
   if (typeof opts.profileTrace === 'string') {
     mkdirSync(path.dirname(path.resolve(opts.profileTrace)), { recursive: true });
     const tracePayload = result.trace ?? { traceEvents: [] };
     await writeFile(opts.profileTrace, JSON.stringify(tracePayload, null, 2), 'utf8');
   }
-  return { inspected, result, consoleOutput };
+  return { inspected, result, consoleOutput, consoleStderr };
 }

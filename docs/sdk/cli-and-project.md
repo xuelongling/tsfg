@@ -30,11 +30,23 @@ bin\tsfgc.cmd run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--u
 - 关键字：`true`、`false`、`null`、`undefined`。
 - 若显式前缀与入口函数静态形参类型不匹配或整数字面量越界，CLI 返回 `{"status":"reject","code":"r05-arg-type-mismatch",...}` 并以退出码 `2` 结束，不做静默截断。
 
-**结果 JSON 字段与退出码**：
+**结果 JSON 字段、状态码与退出码**：
 - 退出码：`0` 表示执行成功（`status: "ok"`）；`2` 表示用法错误、编译拒绝、参数类型不匹配、运行期 Trap 或未捕获异常。
-- 若脚本调用 `console.log(...)`，输出行会先写入 `stdout`，最后一行仍为完整结果 JSON 对象；`console.warn`/`console.error` 写入 `stderr`。
+- 若脚本调用 `console.log(...)`，输出行会先写入 `stdout`，最后一行仍为完整结果 JSON 对象；`console.warn`/`console.error`/`console.assert(false)` 写入 `stderr`。
 - 结果字段按 `tag`（见 `include\tsfg_runtime.h` 中 `TsfgValTag`）解释：`i32`/`u32` 为 32 位整数视图，`i64Str`/`u64Str` 为无损十进制 64 位整数字符串（避免 JSON 超过 $2^{53}$ 的精度损失），`f32Bits`/`f64Bits` 为 IEEE-754 十六进制位模式，`bool` 为布尔值，`str` 为字符串内容，`fuelConsumed` 为本次请求消耗的燃料步数。
 - Trap 时 VM 与 AOT 统一输出 `status: "trap"`、`code: "r01-t-*"`（对照表见 `contracts\traps.json`）与 `fuelConsumed`。
+
+| `status` | 常见 `code` | 退出码 | 含义 |
+| --- | --- | --- | --- |
+| `ok` | `""` | `0` | 入口函数正常返回 |
+| `trap` | `r01-t-*`（见 `contracts\traps.json`） | `2` | 触发确定性运行时 Trap（除零、越界、燃料耗尽、移位越界、非法 UTF-8 等） |
+| `managed_exception` | `r01-e-uncaught` | `2` | 抛出未捕获的受管异常 |
+| `reject` | `r05-arg-type-mismatch` | `2` | CLI 参数与入口函数静态形参类型不匹配或整数字面量越界 |
+| `invalid_request` | `r05-request-arity` / `r05-request-function` | `2` | 实参数量不匹配或入口函数不存在 |
+| `execution_abort` | `r05-execution-abort-budget` / `r05-execution-abort-oom` | `2` | 超出物理指令硬上限或受管堆内存上限 |
+
+**临时目录与环境变量**：
+- 编译器与随包一致性工具按优先级读取 `TSFG_TEMP_DIR` -> `TEMP` -> `TMP` -> 系统默认临时目录。若默认 `%TEMP%` 不可写或受沙箱限制，可显式设置 `TSFG_TEMP_DIR=<可写目录>`。
 
 ### 1.2 `tsfgc aot` — 编译为原生可执行文件或动态库
 

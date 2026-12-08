@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "unified-hir.h"
+#include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
@@ -767,6 +768,27 @@ uint32_t parseFloat32Bits(const HirExpr &expr) {
   uint32_t bits = 0;
   std::memcpy(&bits, &f, sizeof(bits));
   return bits;
+}
+
+uint32_t parseFloat16AsF32Bits(const HirExpr &expr) {
+  auto halfToCanonF32Bits = [](llvm::APFloat hf) -> uint32_t {
+    if (hf.isNaN()) return 0x7fc00000U;
+    bool loses = false;
+    hf.convert(llvm::APFloat::IEEEsingle(), llvm::APFloat::rmNearestTiesToEven, &loses);
+    return static_cast<uint32_t>(hf.bitcastToAPInt().getZExtValue());
+  };
+  if (expr.floatBits.size() == 4) {
+    uint32_t bits16 = 0;
+    if (!llvm::StringRef(expr.floatBits).getAsInteger(16, bits16)) {
+      return halfToCanonF32Bits(llvm::APFloat(llvm::APFloat::IEEEhalf(), llvm::APInt(16, bits16)));
+    }
+  }
+  uint64_t bits64 = parseFloat64Bits(expr);
+  llvm::APFloat df(llvm::APFloat::IEEEdouble(), llvm::APInt(64, bits64));
+  if (df.isNaN()) return 0x7fc00000U;
+  bool loses = false;
+  df.convert(llvm::APFloat::IEEEhalf(), llvm::APFloat::rmNearestTiesToEven, &loses);
+  return halfToCanonF32Bits(df);
 }
 
 int64_t parseInt64Val(llvm::StringRef s) {
