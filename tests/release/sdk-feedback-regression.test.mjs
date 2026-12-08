@@ -584,6 +584,57 @@ export function throwBuiltinError(): string {
     const aotErr = await runTsOnWindowsAot(r5Src, { entry: 'throwBuiltinError', emitPdb: false });
     assert.equal(aotErr.result.status, 'ok');
     assert.equal(String.fromCharCode(...aotErr.result.stringUnits), 'Error:boom');
+
+    // 15. Round-6: Error subclass inheritance (implicit & explicit super), instanceof Error/Sub, and unnarrowed catch diagnostics (VM === AOT)
+    const r6ErrSubSrc = `
+class ImplicitSub extends Error { code: i32 = 7; }
+class ExplicitSub extends Error {
+  code: i32;
+  constructor(m: string, c: i32) { super(m); this.code = c; }
+}
+export function implicitSubTest(): string {
+  try { throw new ImplicitSub("hello"); }
+  catch (e) {
+    if (e instanceof ImplicitSub && e instanceof Error) {
+      return e.name + ":" + e.message + ":" + e.code.toString();
+    }
+    return "miss";
+  }
+}
+export function explicitSubAsBase(): string {
+  try { throw new ExplicitSub("yo", 9); }
+  catch (e) {
+    if (e instanceof Error) {
+      return e.name + ":" + e.message;
+    }
+    return "miss";
+  }
+}
+`;
+    for (const [entry, expected] of [
+      ['implicitSubTest', 'Error:hello:7'],
+      ['explicitSubAsBase', 'Error:yo'],
+    ]) {
+      const vmRes = await runTsOnR05ZigVm(r6ErrSubSrc, { entry });
+      assert.equal(vmRes.result.status, 'ok', `VM ${entry}: ${JSON.stringify(vmRes.result)}`);
+      assert.equal(vmRes.result.str, expected, `VM ${entry}`);
+      const aotRes = await runTsOnWindowsAot(r6ErrSubSrc, { entry, emitPdb: false });
+      assert.equal(aotRes.result.status, 'ok', `AOT ${entry}: ${JSON.stringify(aotRes.result)}`);
+      assert.equal(String.fromCharCode(...aotRes.result.stringUnits), expected, `AOT ${entry}`);
+    }
+    const catchUnnarrowedFile = path.join(workDir, 'catch_unnarrowed.ts');
+    writeFileSync(catchUnnarrowedFile, 'export function main(): string { try { throw new Error("bad"); } catch (e) { return e.message; } }\n', 'utf8');
+    const rCatchUnnarrowed = spawnSync(process.execPath, [TSFGC, 'run', catchUnnarrowedFile, '--entry', 'main'], { encoding: 'utf8' });
+    assert.equal(rCatchUnnarrowed.status, 2);
+    assert.ok(rCatchUnnarrowed.stderr.includes('r01-unknown-narrowing'), rCatchUnnarrowed.stderr);
+    assert.ok(!rCatchUnnarrowed.stderr.includes('r01-d-scalar-type'), rCatchUnnarrowed.stderr);
+
+    const catchAsFile = path.join(workDir, 'catch_as_err.ts');
+    writeFileSync(catchAsFile, 'export function main(): string { try { throw new Error("bad"); } catch (e) { const err: Error = e as Error; return err.message; } }\n', 'utf8');
+    const rCatchAs = spawnSync(process.execPath, [TSFGC, 'run', catchAsFile, '--entry', 'main'], { encoding: 'utf8' });
+    assert.equal(rCatchAs.status, 2);
+    assert.ok(rCatchAs.stderr.includes("instanceof Error"), rCatchAs.stderr);
+    assert.ok(!rCatchAs.stderr.includes("class:tsfg:Error"), rCatchAs.stderr);
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

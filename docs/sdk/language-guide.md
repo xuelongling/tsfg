@@ -75,7 +75,7 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 - **普通 `class`**：字段集合在声明结束后固定，由分代移动 GC 管理，支持单继承、方法覆写与构造函数。
 - **泛型与 `interface`**：`interface`、类型别名、条件类型、映射类型和泛型在编译期完成类型检查与单态化特化，零运行时反射开销。跨原生 ABI 导出的函数必须使用具体类型（不能导出未特化泛型）。
 - **闭包**：支持词法作用域捕获；修改外层变量时自动分配受管环境槽。
-- **异常**：支持 `try` / `catch` / `finally` / `throw`。受管异常仅在 tsfg 受管逻辑内部传播，跨越 C/Zig ABI 边界时通过运行时状态接口查询（`tsfg_rt_has_exc` / `tsfg_rt_take_exc`）。
+- **异常与内置 `Error`**：支持 `try` / `catch` / `finally` / `throw` 及内置受管 `Error` 类（`new Error(message?)`，包含 `name: string` 与 `message: string`，支持 `class MyError extends Error` 子类继承与 `instanceof Error` 判断）。严格模式下 `catch (e)` 绑定变量默认为 `unknown`，访问成员前需使用 `instanceof`（如 `if (e instanceof Error) { return e.message; }`）或类型守卫收窄，直接读取未收窄 `unknown` 属性触发 `r01-unknown-narrowing`；不支持未经收窄的 `e as Error` 强制断言。受管异常仅在 tsfg 受管逻辑内部传播，跨越 C/Zig ABI 边界时通过运行时状态接口查询（`tsfg_rt_has_exc` / `tsfg_rt_take_exc`）。
 
 ## 5. 编译期标记与 ECS / GPU 声明
 
