@@ -423,6 +423,104 @@ export function shI16(n: i32): i16 { const a: i16 = 1; return a << n; }
       if (prevTmp === undefined) delete process.env.TSFG_TEMP_DIR;
       else process.env.TSFG_TEMP_DIR = prevTmp;
     }
+
+    // 11. Round-4: optional property missing-slot reads, reversed-order interface literals, object & array destructuring defaults (VM === AOT)
+    const r4DestrSrc = `
+interface O { a: i32; b?: i32; }
+interface Rev { b?: i32; a: i32; }
+class Impl implements O { a: i32 = 4; }
+export function optRead(): i32 {
+  const o: O = { a: 1 };
+  return o.b ?? 9;
+}
+export function optDestr(): i32 {
+  const o: O = { a: 1 };
+  const { a, b = 9 } = o;
+  return a + b;
+}
+export function revOrder(): i32 {
+  const r: Rev = { a: 7 };
+  return r.a * 10 + (r.b ?? 3);
+}
+export function implMissingOpt(): i32 {
+  const o: O = new Impl();
+  return o.a * 10 + (o.b ?? 5);
+}
+export function arrDestrDef(): i32 {
+  const [p, q = 2] = [1];
+  const [r, s = 8] = [10, 20];
+  let x: i32 = 0;
+  let y: i32 = 0;
+  [x, y = 6] = [4];
+  return p + q + r + s + x + y;
+}
+export function explicitOobStillTraps(): i32 {
+  const xs: i32[] = [1];
+  return xs[1];
+}
+`;
+    for (const [entry, expected] of [
+      ['optRead', 9],
+      ['optDestr', 10],
+      ['revOrder', 73],
+      ['implMissingOpt', 45],
+      ['arrDestrDef', 43],
+    ]) {
+      const vmRes = await runTsOnR05ZigVm(r4DestrSrc, { entry });
+      assert.equal(vmRes.result.status, 'ok', `VM ${entry}: ${JSON.stringify(vmRes.result)}`);
+      assert.equal(vmRes.result.i32, expected, `VM ${entry}`);
+      const aotRes = await runTsOnWindowsAot(r4DestrSrc, { entry, emitPdb: false });
+      assert.equal(aotRes.result.status, 'ok', `AOT ${entry}: ${JSON.stringify(aotRes.result)}`);
+      assert.equal(aotRes.result.i32, expected, `AOT ${entry}`);
+    }
+    const vmOob = await runTsOnR05ZigVm(r4DestrSrc, { entry: 'explicitOobStillTraps' });
+    assert.equal(vmOob.result.status, 'trap');
+    assert.equal(vmOob.result.code, 'r01-t-bounds');
+    const aotOob = await runTsOnWindowsAot(r4DestrSrc, { entry: 'explicitOobStillTraps', emitPdb: false });
+    assert.equal(aotOob.result.status, 'trap');
+    assert.equal(aotOob.result.code, 'r01-t-bounds');
+
+    // 12. Round-4: optional call f?.() on null-narrowed and non-null receivers (VM === AOT)
+    const r4OptCallSrc = `
+export function optCallNull(): i32 {
+  const f: (() => i32) | null = null;
+  return f?.() ?? 8;
+}
+export function optCallNonNull(): i32 {
+  const f: (() => i32) | null = (): i32 => 5;
+  return f?.() ?? 8;
+}
+`;
+    for (const [entry, expected] of [['optCallNull', 8], ['optCallNonNull', 5]]) {
+      const vmRes = await runTsOnR05ZigVm(r4OptCallSrc, { entry });
+      assert.equal(vmRes.result.status, 'ok', `VM ${entry}`);
+      assert.equal(vmRes.result.i32, expected, `VM ${entry}`);
+      const aotRes = await runTsOnWindowsAot(r4OptCallSrc, { entry, emitPdb: false });
+      assert.equal(aotRes.result.status, 'ok', `AOT ${entry}`);
+      assert.equal(aotRes.result.i32, expected, `AOT ${entry}`);
+    }
+
+    // 13. Round-4: deterministic r01-forbid-* / r01-unsupported-* diagnostics without TS noise
+    const diagCases = [
+      ['with_stmt', 'export function main(): i32 { const o = { a: 1 }; with (o) { return 1; } }', 'r01-forbid-with'],
+      ['reflect', 'export function main(): i32 { const o = { a: 1 }; return Reflect.has(o, "a") ? 1 : 0; }', 'r01-forbid-reflect'],
+      ['dyn_import', 'export function main(): i32 { const p = import("./x"); return 1; }', 'r01-forbid-dynamic-import'],
+      ['json', 'export function main(): string { return JSON.stringify(1); }', 'r01-unsupported-stdlib'],
+      ['date', 'export function main(): i32 { return toI32(Date.now()); }', 'r01-unsupported-stdlib'],
+      ['obj_keys', 'export function main(): i32 { const o = { a: 1, b: 2 }; return toI32(Object.keys(o).length); }', 'r01-unsupported-stdlib'],
+      ['arr_isarr', 'export function main(): bool { const xs: i32[] = [1]; return Array.isArray(xs); }', 'r01-unsupported-stdlib'],
+      ['bigint', 'export function main(): i32 { const x = BigInt(1); return 1; }', 'r01-unsupported-stdlib'],
+      ['symbol', 'export function main(): i32 { const s = Symbol("a"); return 1; }', 'r01-unsupported-stdlib'],
+      ['promise', 'export function main(): i32 { const p = Promise.resolve(1); return 1; }', 'r01-unsupported-async'],
+    ];
+    for (const [name, src, expectCode] of diagCases) {
+      const f = path.join(workDir, `diag_${name}.ts`);
+      writeFileSync(f, src, 'utf8');
+      const r = spawnSync(process.execPath, [TSFGC, 'run', f, '--entry', 'main'], { encoding: 'utf8' });
+      assert.equal(r.status, 2, `${name}: expected check exit 2, got ${r.status} stderr=${r.stderr}`);
+      assert.ok(r.stderr.includes(expectCode), `${name}: expected ${expectCode} in stderr=${r.stderr}`);
+      assert.ok(!r.stderr.includes('r01-d-scalar-type'), `${name}: unexpected cascading r01-d-scalar-type in stderr=${r.stderr}`);
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

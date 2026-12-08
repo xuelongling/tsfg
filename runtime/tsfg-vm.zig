@@ -2234,8 +2234,9 @@ pub const VmInstance = struct {
                     _ = self.field_caches[cslot].lookup(self.effectiveCodeVersion(active_mod), obj.type_id, ins.b);
                     const fidx: usize = ins.b;
                     if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
-                        self.setTrap("r01-t-bounds", "r01-references", span);
-                        return TypedVal.undef();
+                        regs[ins.dst] = TypedVal.undef();
+                        pc += 1;
+                        continue;
                     }
                     const raw_tag: u8 = @truncate(obj.scalars[1 + 2 * fidx]);
                     const tag: ValTag = std.enums.fromInt(ValTag, raw_tag) orelse .@"undefined";

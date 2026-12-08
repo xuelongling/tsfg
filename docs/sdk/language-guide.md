@@ -45,7 +45,7 @@ tsfg 禁止不同定宽数值之间的隐式混算，需通过内置转换函数
 
 ### 密集数组 `T[]` / `Array<T>`
 - 同构、连续内存存储，带长度与容量。
-- 下标读取在越界时触发确定性 `TSFG_TRAP_BOUNDS` Trap，不存在稀疏数组洞。
+- 下标读取 `xs[i]` 在越界时触发确定性 `r01-t-bounds`（`TSFG_TRAP_BOUNDS`）Trap，不存在稀疏数组洞；数组解构中的带默认值绑定（如 `const [p, q = 2] = [1]`）在元素缺失或为 `undefined` 时安全回退到默认值。
 
 ### 借用视图 `ReadSpan<T>` / `Span<T>`
 通过 `readSpan(owner, start, length)` 和 `mutSpan(owner, start, length)` 创建对数组切片的只读或可变借用视图：
@@ -85,7 +85,7 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 | --- | --- |
 | `@value` / `@tsfgValue` | 将类声明为固定内存布局的值类型 |
 | `@component` / `@tsfgComponent` | 声明固定布局的 ECS 组件，供列式存储与系统查询使用 |
-| `@abi` | 声明跨宿主稳定内存布局的 ABI 数据结构 |
+| `@abi` | 声明跨宿主稳定内存布局的 ABI 数据结构（需配合 `@value` 固定布局值类使用，如 `@value @abi class V { ... }`） |
 | `@system` | 声明 ECS 系统函数，配合 `Query<[Read<A>, Write<B>]>` 表达读写依赖以支持并行调度 |
 | `@gpu_kernel` | 声明可编译为 SPIR-V 并在 Vulkan 1.3 后端执行的计算内核函数 |
 | `Handle<T>` | 带 `index` 与 `generation` 的安全代际句柄，避免悬空引用 |
@@ -96,8 +96,8 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 
 | 分类 | 特性范围 | 说明 |
 | --- | --- | --- |
-| **完整支持** | 标量（`i8..u64`、`isize`/`usize`、`f16`/`f32`/`f64`/`number`、`bool`）、显式转换与位重解释、数组与元组、`ReadSpan`/`Span`、`string` 常用方法、`StringView`（`byteLength`/`byteAt`）、`Map`/`Set` 及 `for-of` 迭代、解构、展开、可选链 `?.`、空值合并 `??`、非空断言 `!`、闭包与词法捕获、`class` 单继承/多态/`abstract`/访问器、`interface`/联合与判别联合/泛型单态化/类型守卫、`enum`（含 `const enum`）、`try`/`catch`/`finally`/`throw`、多文件 ES 模块与 `.tpkg` 依赖、`@value`/`@component`/`@system`/`@abi`/`@gpu_kernel` | VM 与 AOT 保持一致语义 |
-| **受限支持** | 静态数值混算与隐式转换 | 禁止不同定宽数值之间隐式混算，需使用 `toI32` / `wrapI32` 等显式转换 |
+| **完整支持** | 标量（`i8..u64`、`isize`/`usize`、`f16`/`f32`/`f64`/`number`、`bool`）、显式转换与位重解释、数组与元组、`ReadSpan`/`Span`、`string` 常用方法、`StringView`（`byteLength`/`byteAt`）、`Map`/`Set` 及 `for-of` 迭代、对象/数组解构（含可选属性与元素默认值）、展开、`switch`（含 fall-through）、可选链（`?.`、`?.()`、`?.[i]`）、空值合并 `??`、非空断言 `!`、闭包与词法捕获、`class` 单继承/多态/`abstract`/访问器、`interface`/联合与判别联合/泛型单态化/类型守卫、`enum`（含 `const enum`）、`try`/`catch`/`finally`/`throw`、多文件 ES 模块与 `.tpkg` 依赖、`@value`/`@component`/`@system`/`@abi`/`@gpu_kernel` | VM 与 AOT 保持一致语义 |
+| **受限支持** | 静态数值混算与隐式转换 | 禁止不同定宽数值之间隐式混算，需使用 `toI32` / `wrapI32` 等显式转换；幂运算 `**` 按 IEEE-754 `f64` 求值并返回 `f64` |
 | **受限支持** | 类字段与对象结构 | 对象字段布局在编译期固定，不支持动态增删属性或原型链修改 |
 | **显式禁止** | `.js`/`.mjs`/`.cjs` 输入或导入、`any`、`eval`、`new Function`、`Proxy`、`Reflect`、`delete`、`with`、`==`/`!=`、动态 `import()`、`var`、原型链篡改（`__proto__`） | 编译器返回确定性 `r01-*` 拒绝诊断 |
-| **未实现** | `async`/`await`、生成器（`function*`/`yield`）、`RegExp`、`BigInt`（`1n`）、`Symbol`、TypedArray（`Int32Array` 等）、`JSON.parse`/`JSON.stringify`、`Promise`、`Date`、`for-in`、`Object.keys`/`Object.entries`、`switch` fall-through、浏览器/Node 宿主 API | 编译期拒绝，不依赖外部 JS 运行时 |
+| **未实现** | `async`/`await`、生成器（`function*`/`yield`）、`RegExp`、`BigInt`（`1n`）、`Symbol`、TypedArray（`Int32Array` 等）、`JSON.parse`/`JSON.stringify`、`Promise`、`Date`、`for-in`、`Object.keys`/`Object.entries`、`Array.isArray`、浏览器/Node 宿主 API | 编译期拒绝，不依赖外部 JS 运行时 |
