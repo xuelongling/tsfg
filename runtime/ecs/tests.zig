@@ -2,6 +2,7 @@
 //! Embedded R10 Unit, Borrow-Conflict, Dynamic SoA, Conflict-Graph & Pool Tests.
 const std = @import("std");
 const ecs = @import("../ecs-jobs.zig");
+const core_values = @import("../core/values.zig");
 
 const EcsWorld = ecs.EcsWorld;
 const Chunk = ecs.Chunk;
@@ -481,4 +482,180 @@ test "R10 Multi-chunk deterministic post-trap isolation (70+ entities) & i32_che
     try std.testing.expectEqual(@as(i32, 1), try world.getFieldI32(rem_handles[4], rem_id, 2));
     try std.testing.expectEqual(@as(i32, 0), try world.getFieldI32(rem_handles[5], rem_id, 2)); // MIN_I32 % -1 == 0 in second stripe!
     for (6..10) |k| try std.testing.expectEqual(@as(i32, -999), try world.getFieldI32(rem_handles[k], rem_id, 2));
+}
+
+test "S1 PersistentThreadPool per-worker ValueArena: 4-thread 256-chunk batch scratch matches scalar oracle bit-for-bit" {
+    const allocator = std.testing.allocator;
+    const CHUNKS: usize = 256;
+    const ROWS: usize = 64;
+    const TOTAL: usize = CHUNKS * ROWS;
+
+    // Verify default 64 KiB scratch capacity and custom configurable capacity
+    const default_pool = try PersistentThreadPool.create(allocator, 4);
+    defer default_pool.deinit();
+    try std.testing.expectEqual(@as(usize, 64 * 1024), default_pool.getWorkerScratchBytes());
+    for (0..4) |w| {
+        const wa = default_pool.getWorkerArena(w).?;
+        try std.testing.expectEqual(@as(usize, 64 * 1024), wa.capacityBytes());
+    }
+
+    const pool = try PersistentThreadPool.createWithConfig(allocator, 4, false, 32 * 1024);
+    defer pool.deinit();
+    try std.testing.expectEqual(@as(usize, 32 * 1024), pool.getWorkerScratchBytes());
+    try std.testing.expectEqual(@as(usize, 3), pool.getSpawnedThreadCount());
+
+    const in_pos = try allocator.alloc(f32, TOTAL);
+    defer allocator.free(in_pos);
+    const in_vel = try allocator.alloc(f32, TOTAL);
+    defer allocator.free(in_vel);
+    const in_weight = try allocator.alloc(i32, TOTAL);
+    defer allocator.free(in_weight);
+
+    const oracle_f32 = try allocator.alloc(f32, TOTAL);
+    defer allocator.free(oracle_f32);
+    const oracle_i32 = try allocator.alloc(i32, TOTAL);
+    defer allocator.free(oracle_i32);
+
+    const par_f32 = try allocator.alloc(f32, TOTAL);
+    defer allocator.free(par_f32);
+    const par_i32 = try allocator.alloc(i32, TOTAL);
+    defer allocator.free(par_i32);
+
+    const det_f32 = try allocator.alloc(f32, TOTAL);
+    defer allocator.free(det_f32);
+    const det_i32 = try allocator.alloc(i32, TOTAL);
+    defer allocator.free(det_i32);
+
+    for (0..TOTAL) |i| {
+        const fi: f32 = @floatFromInt(@as(i32, @intCast((i * 17) % 1021)) - 510);
+        const fv: f32 = @floatFromInt(@as(i32, @intCast((i * 31) % 257)) - 128);
+        in_pos[i] = fi * 0.125;
+        in_vel[i] = fv * 0.0625;
+        in_weight[i] = @as(i32, @intCast((i * 13 + 7) % 97)) - 48;
+    }
+
+    // Scalar oracle: per-chunk two-stage computation using temporary arrays
+    const dt: f32 = 0.25;
+    for (0..CHUNKS) |c| {
+        const base = c * ROWS;
+        var tmp_pos: [ROWS]f32 = undefined;
+        var tmp_acc: [ROWS]i32 = undefined;
+        var chunk_bias: f32 = 0.0;
+        for (0..ROWS) |r| {
+            const p = in_pos[base + r] + in_vel[base + r] * dt;
+            tmp_pos[r] = p;
+            chunk_bias += p * 0.015625;
+            tmp_acc[r] = in_weight[base + r] *% 3 +% @as(i32, @intCast(r));
+        }
+        for (0..ROWS) |r| {
+            const prev_w: i32 = if (r == 0) 0 else tmp_acc[r - 1];
+            oracle_f32[base + r] = tmp_pos[r] + chunk_bias;
+            oracle_i32[base + r] = tmp_acc[r] +% prev_w;
+        }
+    }
+
+    const ScratchJobCtx = struct {
+        in_pos: []const f32,
+        in_vel: []const f32,
+        in_weight: []const i32,
+        out_f32: []f32,
+        out_i32: []i32,
+        dt: f32,
+        entry_reset_violations: *std.atomic.Value(u32),
+
+        fn run(c: @This(), chunk_idx: usize, arena: *core_values.ValueArena) !void {
+            // Arena MUST be cleanly reset to 0 bytes at every chunk batch task entry!
+            if (arena.usedBytes() != 0 or PersistentThreadPool.currentWorkerArena() != arena) {
+                _ = c.entry_reset_violations.fetchAdd(1, .acq_rel);
+                return error.ArenaNotReset;
+            }
+            const base = chunk_idx * ROWS;
+            const m_outer = arena.mark();
+            const sp_pos = try arena.allocScratchSpan(core_values.TAG_F32, ROWS, true);
+
+            const m_inner = arena.mark();
+            const sp_acc = try arena.allocScratchSpan(core_values.TAG_I32, ROWS, true);
+
+            var chunk_bias: f32 = 0.0;
+            for (0..ROWS) |r| {
+                const idx32: u32 = @intCast(r);
+                const p = c.in_pos[base + r] + c.in_vel[base + r] * c.dt;
+                try arena.scratchSpanSet(sp_pos, idx32, core_values.TsfgVal.fromF32Bits(@bitCast(p)));
+                chunk_bias += p * 0.015625;
+                const w = c.in_weight[base + r] *% 3 +% @as(i32, @intCast(r));
+                try arena.scratchSpanSet(sp_acc, idx32, core_values.TsfgVal.fromI32(w));
+            }
+            for (0..ROWS) |r| {
+                const idx32: u32 = @intCast(r);
+                const prev_w: i32 = if (r == 0) 0 else (try arena.scratchSpanGet(sp_acc, idx32 - 1)).asI32();
+                const cur_w = (try arena.scratchSpanGet(sp_acc, idx32)).asI32();
+                c.out_i32[base + r] = cur_w +% prev_w;
+            }
+
+            // Rewind inner mark: sp_acc MUST expire while parent sp_pos stays live!
+            try arena.rewindToMark(m_inner);
+            if (arena.scratchSpanGet(sp_acc, 0)) |_| {
+                return error.ExpectedExpiredScratchSpan;
+            } else |err| {
+                if (err != error.SpanExpired) return err;
+            }
+
+            for (0..ROWS) |r| {
+                const idx32: u32 = @intCast(r);
+                const p = (try arena.scratchSpanGet(sp_pos, idx32)).asF32();
+                c.out_f32[base + r] = p + chunk_bias;
+            }
+
+            try arena.rewindToMark(m_outer);
+            // Leave dirty allocation after m_outer to verify next chunk's automatic entry reset()!
+            _ = try arena.allocScratchSpan(core_values.TAG_I32, 8, true);
+        }
+    };
+
+    var violations = std.atomic.Value(u32).init(0);
+    // Run 4 consecutive 256-chunk dispatches on the SAME 4-thread persistent pool!
+    for (0..4) |_| {
+        const st = try pool.parallelForWithScratch(CHUNKS, null, ScratchJobCtx{
+            .in_pos = in_pos,
+            .in_vel = in_vel,
+            .in_weight = in_weight,
+            .out_f32 = par_f32,
+            .out_i32 = par_i32,
+            .dt = dt,
+            .entry_reset_violations = &violations,
+        }, ScratchJobCtx.run);
+        try std.testing.expectEqual(@as(usize, CHUNKS), st.tasks_completed);
+        try std.testing.expect(!st.failed);
+        try std.testing.expect(!st.cancelled);
+    }
+    try std.testing.expectEqual(@as(u32, 0), violations.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 4), pool.getTotalDispatches());
+    try std.testing.expectEqual(@as(usize, 3), pool.getSpawnedThreadCount());
+
+    // Bit-for-bit verification against scalar oracle!
+    for (0..TOTAL) |i| {
+        try std.testing.expectEqual(@as(u32, @bitCast(oracle_f32[i])), @as(u32, @bitCast(par_f32[i])));
+        try std.testing.expectEqual(oracle_i32[i], par_i32[i]);
+    }
+
+    // Verify deterministic single-thread pool mode matches bit-for-bit as well!
+    const det_pool = try PersistentThreadPool.createWithConfig(allocator, 4, true, 32 * 1024);
+    defer det_pool.deinit();
+    const det_st = try det_pool.parallelForWithScratch(CHUNKS, null, ScratchJobCtx{
+        .in_pos = in_pos,
+        .in_vel = in_vel,
+        .in_weight = in_weight,
+        .out_f32 = det_f32,
+        .out_i32 = det_i32,
+        .dt = dt,
+        .entry_reset_violations = &violations,
+    }, ScratchJobCtx.run);
+    try std.testing.expect(det_st.deterministic);
+    try std.testing.expectEqual(@as(usize, CHUNKS), det_st.tasks_completed);
+    try std.testing.expectEqual(@as(u32, 0), violations.load(.acquire));
+    try std.testing.expect(det_pool.getWorkerArena(0).?.peakBytes() > 0);
+    for (0..TOTAL) |i| {
+        try std.testing.expectEqual(@as(u32, @bitCast(oracle_f32[i])), @as(u32, @bitCast(det_f32[i])));
+        try std.testing.expectEqual(oracle_i32[i], det_i32[i]);
+    }
 }

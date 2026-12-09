@@ -66,6 +66,22 @@ typedef struct TsfgStringView {
     size_t len;
 } TsfgStringView;
 
+typedef struct TsfgArenaMark {
+    size_t   offset;
+    uint32_t slot_count;
+    uint32_t reserved;
+    uint64_t mark_gen;
+} TsfgArenaMark;
+
+typedef struct TsfgScratchSpan {
+    uint32_t slot_index;
+    uint32_t len;
+    uint64_t born_gen;
+    uint16_t elem_tag;
+    uint16_t is_mut;
+    uint32_t reserved;
+} TsfgScratchSpan;
+
 typedef struct TsfgVal {
     uint16_t tag;      /* matches r05-bytecode.ValTag (0..15) */
     uint16_t flags;
@@ -235,6 +251,18 @@ int32_t tsfg_rt_call_hot_local(
     TsfgVal* out_val
 );
 
+/* ========================================================================= */
+/* Epoch-Guarded Value-Plane Scratch Arena (Zero GenGc Allocation)           */
+/* ========================================================================= */
+TsfgArenaMark   tsfg_rt_arena_mark(TsfgEngineHandle eng);
+int32_t         tsfg_rt_arena_rewind(TsfgEngineHandle eng, TsfgArenaMark mark);
+void            tsfg_rt_arena_reset(TsfgEngineHandle eng);
+size_t          tsfg_rt_arena_used_bytes(TsfgEngineHandle eng);
+size_t          tsfg_rt_arena_peak_bytes(TsfgEngineHandle eng);
+TsfgScratchSpan tsfg_rt_arena_alloc_span(TsfgEngineHandle eng, uint16_t elem_tag, uint32_t len, uint32_t is_mut);
+TsfgVal         tsfg_rt_arena_span_get(TsfgEngineHandle eng, TsfgScratchSpan span, uint32_t idx);
+void            tsfg_rt_arena_span_set(TsfgEngineHandle eng, TsfgScratchSpan span, uint32_t idx, TsfgVal val);
+
 #define TSFG_HOST_API_ABI_VERSION 1u
 
 typedef struct TsfgHostApi {
@@ -314,6 +342,14 @@ typedef struct TsfgHostApi {
     float    (*round_f16)(double val);
     uint32_t (*f16_to_u16_bits)(float val);
     float    (*u16_bits_to_f16)(uint32_t bits);
+    TsfgArenaMark   (*arena_mark)(TsfgEngineHandle eng);
+    int32_t         (*arena_rewind)(TsfgEngineHandle eng, TsfgArenaMark mark);
+    void            (*arena_reset)(TsfgEngineHandle eng);
+    size_t          (*arena_used_bytes)(TsfgEngineHandle eng);
+    size_t          (*arena_peak_bytes)(TsfgEngineHandle eng);
+    TsfgScratchSpan (*arena_alloc_span)(TsfgEngineHandle eng, uint16_t elem_tag, uint32_t len, uint32_t is_mut);
+    TsfgVal         (*arena_span_get)(TsfgEngineHandle eng, TsfgScratchSpan span, uint32_t idx);
+    void            (*arena_span_set)(TsfgEngineHandle eng, TsfgScratchSpan span, uint32_t idx, TsfgVal val);
 } TsfgHostApi;
 
 #ifdef __cplusplus

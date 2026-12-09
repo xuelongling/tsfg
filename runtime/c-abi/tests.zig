@@ -11,6 +11,8 @@ const TsfgEngine = rt.TsfgEngine;
 const TsfgVal = rt.TsfgVal;
 const TsfgAotShadowFrame = rt.TsfgAotShadowFrame;
 const TsfgStringView = rt.TsfgStringView;
+const TsfgArenaMark = rt.TsfgArenaMark;
+const TsfgScratchSpan = rt.TsfgScratchSpan;
 const TRAP_NONE = rt.TRAP_NONE;
 const TRAP_FUEL = rt.TRAP_FUEL;
 const TRAP_DEPTH = rt.TRAP_DEPTH;
@@ -19,6 +21,8 @@ const TRAP_BOUNDS = rt.TRAP_BOUNDS;
 const TRAP_BORROW_CONFLICT = rt.TRAP_BORROW_CONFLICT;
 const TRAP_SPAN_EXPIRED = rt.TRAP_SPAN_EXPIRED;
 const TRAP_SPAN_READONLY = rt.TRAP_SPAN_READONLY;
+const TRAP_OOM = rt.TRAP_OOM;
+const TRAP_INVALID_HANDLE = rt.TRAP_INVALID_HANDLE;
 const TRAP_REMAINDER_ZERO = rt.TRAP_REMAINDER_ZERO;
 const TRAP_SHIFT_COUNT = rt.TRAP_SHIFT_COUNT;
 const TRAP_INVALID_UTF8 = rt.TRAP_INVALID_UTF8;
@@ -72,6 +76,15 @@ const tsfg_rt_rem_i64 = rt.tsfg_rt_rem_i64;
 const tsfg_rt_shift_check = rt.tsfg_rt_shift_check;
 const tsfg_rt_register_hot_native = rt.tsfg_rt_register_hot_native;
 const tsfg_rt_call_hot = rt.tsfg_rt_call_hot;
+const tsfg_runtime_abi_version = rt.tsfg_runtime_abi_version;
+const tsfg_rt_arena_mark = rt.tsfg_rt_arena_mark;
+const tsfg_rt_arena_rewind = rt.tsfg_rt_arena_rewind;
+const tsfg_rt_arena_reset = rt.tsfg_rt_arena_reset;
+const tsfg_rt_arena_used_bytes = rt.tsfg_rt_arena_used_bytes;
+const tsfg_rt_arena_peak_bytes = rt.tsfg_rt_arena_peak_bytes;
+const tsfg_rt_arena_alloc_span = rt.tsfg_rt_arena_alloc_span;
+const tsfg_rt_arena_span_get = rt.tsfg_rt_arena_span_get;
+const tsfg_rt_arena_span_set = rt.tsfg_rt_arena_span_set;
 
 // ============================================================================
 test "Unified TsfgEngine: persistent multi-frame VM + GC relocation + ECS + Profiler in ONE process" {
@@ -327,5 +340,230 @@ test "C-ABI tsfg_rt_*: AotShadowFrame moving-GC relocation, WTF-8 strings, colle
     try std.testing.expectEqual(@as(i32, 20), tsfg_rt_array_get(h, sp_arr, 1).asI32());
     tsfg_rt_array_resize(h, sp_arr, 5);
     try std.testing.expectEqual(TRAP_BOUNDS, tsfg_rt_get_trap(h));
+}
+
+test "S1 Epoch-Guarded Scratch Arena: 10,000 zero-GC frames, nested mark/rewind parent-lives/child-invalidated, and TsfgHostApi" {
+    const alloc = std.testing.allocator;
+    const schema = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 65536, 2, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+
+    try std.testing.expectEqual(@as(u32, 1), tsfg_runtime_abi_version());
+    try std.testing.expectEqual(@as(u32, 1), rt.HOST_API_TABLE.abi_version);
+    try std.testing.expectEqual(@as(u32, @sizeOf(rt.TsfgHostApi)), rt.HOST_API_TABLE.struct_size);
+
+    // 1. 10,000 frame alloc + read/write + reset cycles with EXACT 0 GenGc allocation delta!
+    const gc_next_id_before = eng.rt.gc.next_id;
+    const gc_live_before = eng.rt.gc.stats.live_bytes;
+    const gc_young_before = eng.rt.gc.stats.young_count;
+    const gc_old_before = eng.rt.gc.stats.old_count;
+
+    for (0..10_000) |frame| {
+        tsfg_rt_reset_call(h, 1000, 32);
+        const f_i32: i32 = @intCast(frame);
+        const f_u32: u32 = @intCast(frame * 3 + 1);
+        const f_i64: i64 = -@as(i64, @intCast(frame)) * 1_000_000_007;
+        const f_u64: u64 = 0xCAFE_0000_0000_0000 | @as(u64, frame);
+        const f_f32_bits: u32 = if (frame == 0) 0x8000_0000 else @bitCast(@as(f32, @floatFromInt(frame)) + 0.25);
+        const f_f64_bits: u64 = if (frame == 0) 0x8000_0000_0000_0000 else @bitCast(@as(f64, @floatFromInt(frame)) * 1.125);
+
+        const s_bool = tsfg_rt_arena_alloc_span(h, core_rt.TAG_BOOL, 2, 1);
+        const s_i32 = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 4, 1);
+        const s_u32 = tsfg_rt_arena_alloc_span(h, core_rt.TAG_U32, 2, 1);
+        const s_i64 = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I64, 2, 1);
+        const s_u64 = tsfg_rt_arena_alloc_span(h, core_rt.TAG_U64, 2, 1);
+        const s_f32 = tsfg_rt_arena_alloc_span(h, core_rt.TAG_F32, 2, 1);
+        const s_f64 = tsfg_rt_arena_alloc_span(h, core_rt.TAG_F64, 2, 1);
+
+        tsfg_rt_arena_span_set(h, s_bool, 0, TsfgVal.fromBool((frame & 1) == 1));
+        tsfg_rt_arena_span_set(h, s_i32, 3, TsfgVal.fromI32(f_i32));
+        tsfg_rt_arena_span_set(h, s_u32, 1, TsfgVal.fromU32(f_u32));
+        tsfg_rt_arena_span_set(h, s_i64, 1, TsfgVal.fromI64(f_i64));
+        tsfg_rt_arena_span_set(h, s_u64, 1, TsfgVal.fromU64(f_u64));
+        tsfg_rt_arena_span_set(h, s_f32, 1, TsfgVal.fromF32Bits(f_f32_bits));
+        tsfg_rt_arena_span_set(h, s_f64, 1, TsfgVal.fromF64Bits(f_f64_bits));
+
+        try std.testing.expectEqual(@as(u64, if ((frame & 1) == 1) 1 else 0), tsfg_rt_arena_span_get(h, s_bool, 0).payload);
+        try std.testing.expectEqual(f_i32, tsfg_rt_arena_span_get(h, s_i32, 3).asI32());
+        try std.testing.expectEqual(f_u32, tsfg_rt_arena_span_get(h, s_u32, 1).asU32());
+        try std.testing.expectEqual(f_i64, tsfg_rt_arena_span_get(h, s_i64, 1).asI64());
+        try std.testing.expectEqual(f_u64, tsfg_rt_arena_span_get(h, s_u64, 1).payload);
+        try std.testing.expectEqual(@as(u64, f_f32_bits), tsfg_rt_arena_span_get(h, s_f32, 1).payload);
+        try std.testing.expectEqual(f_f64_bits, tsfg_rt_arena_span_get(h, s_f64, 1).payload);
+        try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+        try std.testing.expect(tsfg_rt_arena_used_bytes(h) > 0);
+        try std.testing.expect(tsfg_rt_arena_peak_bytes(h) >= tsfg_rt_arena_used_bytes(h));
+
+        tsfg_rt_arena_reset(h);
+        try std.testing.expectEqual(@as(usize, 0), tsfg_rt_arena_used_bytes(h));
+    }
+
+    try std.testing.expectEqual(gc_next_id_before, eng.rt.gc.next_id);
+    try std.testing.expectEqual(gc_live_before, eng.rt.gc.stats.live_bytes);
+    try std.testing.expectEqual(gc_young_before, eng.rt.gc.stats.young_count);
+    try std.testing.expectEqual(gc_old_before, eng.rt.gc.stats.old_count);
+    try std.testing.expectEqual(@as(usize, 0), tsfg_rt_arena_used_bytes(h));
+    try std.testing.expect(tsfg_rt_arena_peak_bytes(h) > 0);
+
+    // 2. Nested m1 -> s1 -> m2 -> s2 -> rewind(m2) -> s3:
+    //    s1 stays valid (read & write), s3 reuses slot 1 with newer gen, s2 traps TRAP_SPAN_EXPIRED!
+    tsfg_rt_reset_call(h, 1000, 32);
+    const m1 = rt.HOST_API_TABLE.arena_mark(h);
+    const s1 = rt.HOST_API_TABLE.arena_alloc_span(h, core_rt.TAG_I32, 4, 1);
+    rt.HOST_API_TABLE.arena_span_set(h, s1, 0, TsfgVal.fromI32(101));
+    rt.HOST_API_TABLE.arena_span_set(h, s1, 3, TsfgVal.fromI32(404));
+
+    const m2 = rt.HOST_API_TABLE.arena_mark(h);
+    const s2 = rt.HOST_API_TABLE.arena_alloc_span(h, core_rt.TAG_F64, 2, 1);
+    rt.HOST_API_TABLE.arena_span_set(h, s2, 0, TsfgVal.fromF64Bits(@bitCast(@as(f64, 12.5))));
+    try std.testing.expectEqual(@as(f64, 12.5), rt.HOST_API_TABLE.arena_span_get(h, s2, 0).asF64());
+
+    try std.testing.expectEqual(TRAP_NONE, rt.HOST_API_TABLE.arena_rewind(h, m2));
+    // Parent s1 remains completely valid after child rewind!
+    try std.testing.expectEqual(@as(i32, 101), rt.HOST_API_TABLE.arena_span_get(h, s1, 0).asI32());
+    rt.HOST_API_TABLE.arena_span_set(h, s1, 1, TsfgVal.fromI32(202));
+    try std.testing.expectEqual(@as(i32, 202), rt.HOST_API_TABLE.arena_span_get(h, s1, 1).asI32());
+
+    // New child s3 reuses s2's slot_index with a strictly higher born_gen
+    const s3 = rt.HOST_API_TABLE.arena_alloc_span(h, core_rt.TAG_I32, 2, 1);
+    try std.testing.expectEqual(s2.slot_index, s3.slot_index);
+    try std.testing.expect(s3.born_gen > s2.born_gen);
+    rt.HOST_API_TABLE.arena_span_set(h, s3, 0, TsfgVal.fromI32(777));
+    try std.testing.expectEqual(@as(i32, 777), rt.HOST_API_TABLE.arena_span_get(h, s3, 0).asI32());
+    try std.testing.expectEqual(@as(i32, 404), rt.HOST_API_TABLE.arena_span_get(h, s1, 3).asI32());
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+
+    // Accessing expired s2 after slot reuse MUST trap TRAP_SPAN_EXPIRED!
+    _ = rt.HOST_API_TABLE.arena_span_get(h, s2, 0);
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+
+    tsfg_rt_reset_call(h, 1000, 32);
+    rt.HOST_API_TABLE.arena_span_set(h, s2, 0, TsfgVal.fromF64Bits(@bitCast(@as(f64, 99.0))));
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+
+    // Rewind to m1 invalidates BOTH s1 and s3, and renders m2 stale even after re-allocating!
+    tsfg_rt_reset_call(h, 1000, 32);
+    try std.testing.expectEqual(TRAP_NONE, rt.HOST_API_TABLE.arena_rewind(h, m1));
+    try std.testing.expectEqual(@as(usize, 0), rt.HOST_API_TABLE.arena_used_bytes(h));
+
+    _ = tsfg_rt_arena_span_get(h, s1, 0);
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+
+    tsfg_rt_reset_call(h, 1000, 32);
+    _ = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 4, 1);
+    _ = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 4, 1);
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_arena_rewind(h, m2));
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+
+    // Zero GC delta held through all nested operations too!
+    try std.testing.expectEqual(gc_next_id_before, eng.rt.gc.next_id);
+}
+
+test "S1 Epoch-Guarded Scratch Arena negative traps: stale marks, managed tags/vals, readonly, bounds, and byte/slot OOM" {
+    const alloc = std.testing.allocator;
+    const schema = "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 128, 1, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+
+    // 1. Stale ArenaMark after reset -> TRAP_SPAN_EXPIRED
+    tsfg_rt_reset_call(h, 1000, 32);
+    const m_pre_reset = tsfg_rt_arena_mark(h);
+    _ = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 4, 1);
+    tsfg_rt_arena_reset(h);
+    _ = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 4, 1);
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_arena_rewind(h, m_pre_reset));
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+
+    // Zeroed / forged ArenaMark -> TRAP_SPAN_EXPIRED
+    tsfg_rt_reset_call(h, 1000, 32);
+    const zero_mark = TsfgArenaMark{ .offset = 0, .slot_count = 0, .reserved = 0, .mark_gen = 0 };
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_arena_rewind(h, zero_mark));
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+
+    // Empty nested mark invalidated by outer rewind -> TRAP_SPAN_EXPIRED
+    tsfg_rt_reset_call(h, 1000, 32);
+    tsfg_rt_arena_reset(h);
+    const m_outer = tsfg_rt_arena_mark(h);
+    const m_inner = tsfg_rt_arena_mark(h);
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_arena_rewind(h, m_outer));
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_arena_rewind(h, m_inner));
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+
+    // 2. Managed elem_tag and non-scalar tags -> TRAP_INVALID_HANDLE
+    const forbidden_tags = [_]u16{
+        core_rt.TAG_UNDEFINED,
+        core_rt.TAG_NULL,
+        core_rt.TAG_REF,
+        core_rt.TAG_CLOSURE,
+        core_rt.TAG_ARRAY,
+        core_rt.TAG_SPAN,
+        core_rt.TAG_STRING,
+        core_rt.TAG_MAP,
+        core_rt.TAG_SET,
+        999,
+    };
+    for (forbidden_tags) |bad_tag| {
+        tsfg_rt_reset_call(h, 1000, 32);
+        const bad_sp = tsfg_rt_arena_alloc_span(h, bad_tag, 4, 1);
+        try std.testing.expectEqual(@as(u64, 0), bad_sp.born_gen);
+        try std.testing.expectEqual(TRAP_INVALID_HANDLE, tsfg_rt_get_trap(h));
+    }
+
+    // 3. Writing a managed TsfgVal into a mutable scalar ScratchSpan -> TRAP_INVALID_HANDLE
+    tsfg_rt_reset_call(h, 1000, 32);
+    tsfg_rt_arena_reset(h);
+    const obj = tsfg_rt_alloc_obj(h, 1, 1, 0).?;
+    const mut_sp = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 4, 1);
+    tsfg_rt_arena_span_set(h, mut_sp, 0, TsfgVal.fromManaged(core_rt.TAG_REF, @ptrCast(@alignCast(obj))));
+    try std.testing.expectEqual(TRAP_INVALID_HANDLE, tsfg_rt_get_trap(h));
+
+    // Mismatched scalar tag -> TRAP_INVALID_HANDLE
+    tsfg_rt_reset_call(h, 1000, 32);
+    tsfg_rt_arena_span_set(h, mut_sp, 0, TsfgVal.fromF64Bits(@bitCast(@as(f64, 1.5))));
+    try std.testing.expectEqual(TRAP_INVALID_HANDLE, tsfg_rt_get_trap(h));
+
+    // 4. Read-only ScratchSpan read succeeds (zero-init) and write traps TRAP_SPAN_READONLY
+    tsfg_rt_reset_call(h, 1000, 32);
+    const ro_sp = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 4, 0);
+    try std.testing.expectEqual(@as(i32, 0), tsfg_rt_arena_span_get(h, ro_sp, 0).asI32());
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+    tsfg_rt_arena_span_set(h, ro_sp, 0, TsfgVal.fromI32(123));
+    try std.testing.expectEqual(TRAP_SPAN_READONLY, tsfg_rt_get_trap(h));
+
+    // 5. Out-of-bounds get and set -> TRAP_BOUNDS
+    tsfg_rt_reset_call(h, 1000, 32);
+    _ = tsfg_rt_arena_span_get(h, mut_sp, 4);
+    try std.testing.expectEqual(TRAP_BOUNDS, tsfg_rt_get_trap(h));
+
+    tsfg_rt_reset_call(h, 1000, 32);
+    tsfg_rt_arena_span_set(h, mut_sp, 4, TsfgVal.fromI32(55));
+    try std.testing.expectEqual(TRAP_BOUNDS, tsfg_rt_get_trap(h));
+
+    // 6. Byte-capacity overflow & integer-mul overflow -> TRAP_OOM
+    tsfg_rt_reset_call(h, 1000, 32);
+    tsfg_rt_arena_reset(h);
+    const oom_bytes = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 64, 1); // 256B > 128B arena
+    try std.testing.expectEqual(@as(u64, 0), oom_bytes.born_gen);
+    try std.testing.expectEqual(TRAP_OOM, tsfg_rt_get_trap(h));
+
+    tsfg_rt_reset_call(h, 1000, 32);
+    const oom_mul = tsfg_rt_arena_alloc_span(h, core_rt.TAG_F64, 0x4000_0000, 1);
+    try std.testing.expectEqual(@as(u64, 0), oom_mul.born_gen);
+    try std.testing.expectEqual(TRAP_OOM, tsfg_rt_get_trap(h));
+
+    // 7. Slot-capacity overflow -> TRAP_OOM (128B arena has 64 preallocated metadata slots)
+    tsfg_rt_reset_call(h, 1000, 32);
+    tsfg_rt_arena_reset(h);
+    const slot_cap = eng.rt.arena.slotCapacity();
+    for (0..slot_cap) |_| {
+        const sp = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 0, 1);
+        try std.testing.expect(sp.born_gen != 0);
+    }
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+    const oom_slot = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 0, 1);
+    try std.testing.expectEqual(@as(u64, 0), oom_slot.born_gen);
+    try std.testing.expectEqual(TRAP_OOM, tsfg_rt_get_trap(h));
 }
 
