@@ -126,7 +126,7 @@
 
 **目标**：建立字节码和 AOT 唯一共享的语义中枢。
 
-**澄清规范**：[`r03-ir-normalization.md`](r03-ir-normalization.md)。完整交付要求及 Q3–Q13 已确认，采用 C++/MLIR 基础设施、明确 Compilation Closure 和泛型包定义、强制静态安全证明、语言异常与请求终止分流、宿主语义契约和固定发布调用上界，以及无损字符串/严格 UTF-8 视图和活跃借用结构稳定规则，以及 Q12 受检查 T 读取/Q13 动态密集与 Span 边界政策；完整树及共享理解已确认，完整规范/40票任务总集已发布（见[规划](../../.scratch/tsfg_r03/spec.md)），尚未启动实施，不表示源码准入或功能验收完成。
+**关键决策与当前状态**：完整交付要求及 Q3–Q13 已固化至 [ADR-0015](adr/0015-mlir-backed-core-ir.md)–[ADR-0022](adr/0022-dynamic-dense-container-boundaries.md)，采用 C++/MLIR 基础设施、明确 Compilation Closure 和泛型包定义、强制静态安全证明、语言异常与请求终止分流、宿主语义契约和固定发布调用上界，以及无损字符串/严格 UTF-8 视图和活跃借用结构稳定规则。当前统一 HIR/Core IR 管线已落地，历史垂直切片清理与模块化重构进度统一追踪于 [docs/plans/](plans/README.md)。
 
 **范围与完成口径**：R03 的设计、spec 和任务总集必须覆盖本节全部职责，不以当前前端仅支持的 i32/bool 子集缩减交付范围。纵向切片只决定实施与联调顺序；每个切片都是正式实现的组成部分，不建设临时 IR、替代执行器或占位分析来凑验收。前序或后续领域的能力缺口列为对应任务的真实依赖，不能把本领域尚未完成的职责移出范围或记为完成。此口径于 2026-09-29 经用户明确纠正。
 
@@ -376,7 +376,7 @@ R 编号继续表示责任领域；W 编号表示推进和集成顺序。各 W �
 
 2026-09-14 用户批准将选择性复用评估纳入后续规划。此项补充实施选择，不改变现有架构、R/W 依赖或阶段验收；不成为当前 R02a TypeScript intake 的前置。官方 Go TypeScript 前端、共同 Core IR、Zig Runtime 与单一公开控制面保持不变。
 
-参考项目为 [ASDAlexander77/TypeScriptCompiler](https://github.com/ASDAlexander77/TypeScriptCompiler/tree/29b33118d0a6ba79b2c9df7b7942a19a14861fa6)，静态考察固定提交 `29b33118d0a6ba79b2c9df7b7942a19a14861fa6`。工作区补充资料：[能力迁移报告](../../.scratch/tsfg-research/typescriptcompiler-reuse-20260914.md)、[R02a 交接](../../.scratch/tsfg_r02a/reuse-followup-20260914.md)。这些是本地研究记录；在其他检出中不可用时，依据本节候选和固定上游源码重新核查适用部分，不以资料缺失阻断无关实现。尚无提取后的构建、兼容性、性能或完整来源链验证结论。
+参考项目为 [ASDAlexander77/TypeScriptCompiler](https://github.com/ASDAlexander77/TypeScriptCompiler/tree/29b33118d0a6ba79b2c9df7b7942a19a14861fa6)，静态考察固定提交 `29b33118d0a6ba79b2c9df7b7942a19a14861fa6`。在其他检出中缺少原本地研究记录时，依据本节候选和固定上游源码重新核查适用部分，不以资料缺失阻断无关实现。尚无提取后的构建、兼容性、性能或完整来源链验证结论。
 
 | 候选与归属 | 启动条件和实验范围 | 止损与后续处理 |
 | --- | --- | --- |

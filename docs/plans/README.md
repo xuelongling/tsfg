@@ -1,0 +1,41 @@
+<!-- SPDX-License-Identifier: MIT -->
+
+# tsfg Vibecoding Plans & Progress Hub
+
+本目录是 tsfg 多仓工作区（`tcfg`、`typescript`、`.agents`）所有工程专项方案、分阶段执行单与实时进度的唯一 Git 版本化真源。
+
+依据 [ADR-0001](../adr/0001-single-first-party-repository.md)，`tcfg` 是唯一自研主产品仓，且 `docs/**` 已被 `eng/build-entry-native-identity.mjs` 排除出 `Build Input Set`，同时 `eng/build-windows-sdk.mjs` 仅打包 `docs/sdk/*`。因此在本目录维护方案与进度具有零重编开销、零 SDK 发版泄漏，并享有完整 Git 历史与远端备份。
+
+## 目录结构
+
+```text
+docs/plans/
+├── README.md                              # 本总台账与 Vibecoding 协作规约
+├── active/                                # 进行中的工程专项
+│   └── <yyyy-mm-slug>/
+│       ├── plan.md                        # 锁定的总体方案、边界、指标与门禁要求
+│       ├── progress.md                    # 实时跨仓进度看板、commit OID、指标对比与接力入口
+│       └── phases/
+│           └── phase-<n>-<slug>.md        # 分阶段执行单、改动清单与验收证据
+└── archive/                               # 已完结专项归档（由 active/ 经 git mv 迁入）
+    └── README.md
+```
+
+## 活跃专项（Active）
+
+| 专项 | 周期 | 当前阶段 | 入口 |
+| :--- | :--- | :--- | :--- |
+| 代码质量与 Vibecoding 文档治理 | 2026-12 | Phase 0 → Phase 1 | [plan.md](active/2026-12-codebase-governance/plan.md) / [progress.md](active/2026-12-codebase-governance/progress.md) |
+
+## 已归档专项（Archive）
+
+见 [archive/README.md](archive/README.md)。
+
+## Vibecoding 跨会话协作规约
+
+1. **启动立项**：任何多步骤或跨仓工程专项开工前，在 `docs/plans/active/<yyyy-mm-slug>/` 建立 `plan.md`、`progress.md` 与 `phases/phase-*.md` 并提交入 Git。
+2. **过程同步**：每完成一个阶段或独立交付单元，立即更新对应 `progress.md` 与 `phases/phase-*.md`，如实记录实际修改范围、`tcfg` / `typescript` / `.agents` commit OID、关键指标变化、验证命令与结果，以及下一会话的精确接力点。
+3. **会话恢复**：新开 AI 会话按 `docs/plans/README.md` → `active/<effort>/progress.md` → 当前 `phases/phase-*.md` 顺序读取，即可直接衔接上下文。
+4. **完结归档**：专项全部验收通过后，先同步校准架构文档与子系统 `README.md` 代码地图，再使用 `git mv` 将专项目录迁至 `docs/plans/archive/<yyyy-mm-slug>/` 并更新本索引表与 `archive/README.md`。
+5. **`.scratch/` 边界**：未受 Git 管理的工作区 `.scratch/` 目录仅用于一次性临时草稿、复现脚本、临时构建日志与崩溃转储；正式方案、阶段计划与进度台账一律不放 `.scratch/`。
+6. **仓库策略要求**：本目录下全部文件遵守 `eng/workspace-policy.json`：无 BOM UTF-8、LF (`\n`) 换行、首行 `<!-- SPDX-License-Identifier: MIT -->`、ASCII 小写 kebab-case 路径（`README.md` 除外），且不写入本机绝对路径或机密信息。

@@ -1,0 +1,48 @@
+<!-- SPDX-License-Identifier: MIT -->
+
+# tsfg Documentation Index
+
+本文件是 `tcfg`（tsfg 自研主产品仓）全部版本化文档的总入口。
+
+## 1. Vibecoding 专项方案与实时进度（Git 管理）
+
+所有跨仓专项方案、阶段执行单、commit OID 映射与会话接力看板统一维护在 [`plans/`](plans/README.md)：
+
+- **专项总台账与协作规约**：[`plans/README.md`](plans/README.md)
+- **当前活跃专项**：[代码质量与 Vibecoding 文档治理方案](plans/active/2026-12-codebase-governance/plan.md) | [实时进度看板](plans/active/2026-12-codebase-governance/progress.md)
+- **历史归档专项**：[`plans/archive/README.md`](plans/archive/README.md)
+
+## 2. 长效架构与工程规范
+
+| 文档 | 职责 |
+| :--- | :--- |
+| [`tsfg-architecture.md`](tsfg-architecture.md) | 整体架构方案：语言模型、双内存平面、统一 IR、VM/AOT、热更新与 ECS/GPU 计算模型 |
+| [`r01-language-contract.md`](r01-language-contract.md) | 语言契约与可执行语义规范（Rule ID、Semantic Oracle、Diagnostic/Trap Code） |
+| [`r00-engineering-charter.md`](r00-engineering-charter.md) | 工程章程、仓库拓扑、构建身份、工具链闭包与发布门禁（`eng/ecp-gate.mjs` 校验路径） |
+| [`tsfg-roadmap.md`](tsfg-roadmap.md) | 产品宏观里程碑（W0–W7）与领域责任（R00–R13） |
+| [`execution-boundary-acceptance.md`](execution-boundary-acceptance.md) | GC 根生命周期、目标 ABI 与跨 Tier 调用联合验收边界 |
+| [`interpreter-execution-design.md`](interpreter-execution-design.md) | Zig 解释器执行布局、预解码、缓存与批处理优化设计 |
+| [`r13-release-and-rollback-runbook.md`](r13-release-and-rollback-runbook.md) | 发布、升级、漏洞响应与回滚运行手册 |
+
+## 3. 架构决策（ADR）与工程变更提案（ECP）
+
+- **ADR（`adr/0001..0022`）**：长期不可逆架构决策，见 [`adr/`](adr/0001-single-first-party-repository.md)。纯 Agent 运行基础设施 ADR 归属 `.agents/docs/adr/`。
+- **ECP（`proposals/`）**：工程边界变更提案与审批流程，见 [`proposals/README.md`](proposals/README.md) 与 [`proposals/template.md`](proposals/template.md)。
+
+## 4. 源码准入与开发基线手册
+
+- [`r02a-source-intake.md`](r02a-source-intake.md) / [`r02a-workspace-materialization.md`](r02a-workspace-materialization.md) / [`r02b-frontend.md`](r02b-frontend.md)
+- [`source-admission-policy.md`](source-admission-policy.md) / [`intake-ledger.md`](intake-ledger.md) / [`mlir-source-intake.md`](mlir-source-intake.md) / [`typescript-intake-verification.md`](typescript-intake-verification.md)
+- [`source-generation.md`](source-generation.md) / [`source-reproducibility.md`](source-reproducibility.md) / [`source-built-ast.md`](source-built-ast.md) / [`go-dependency-prefetch.md`](go-dependency-prefetch.md)
+- [`frontend-diagnostics-v1.md`](frontend-diagnostics-v1.md) / [`windows-development.md`](windows-development.md) / [`upgrade-review.md`](upgrade-review.md)
+
+## 5. 用户侧 SDK 文档（唯一随二进制 SDK 发行）
+
+[`sdk/README.md`](sdk/README.md) 及其子文档（`getting-started.md`、`language-guide.md`、`cli-and-project.md`、`embedding-c-abi.md`、`gpu-and-deployment.md`）是唯一打包进最终用户 SDK 的文档目录。
+
+## 6. 子系统 AI 代码地图
+
+- **编译器前端驱动与 Core IR 后端**：[`../compiler/README.md`](../compiler/README.md)
+- **Zig 运行时、VM、GC、热更、ECS 与 GPU**：[`../runtime/README.md`](../runtime/README.md)
+- **CLI、项目包管理、LSP、调试器与工具链**：[`../tooling/README.md`](../tooling/README.md)
+- **领域术语表**：[`../CONTEXT.md`](../CONTEXT.md)
