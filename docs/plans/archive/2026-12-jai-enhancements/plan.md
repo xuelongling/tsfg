@@ -2,7 +2,7 @@
 
 # Jai 工程特性吸收与安全增强实施方案（S1–S5）
 
-状态：in-progress（Phase 0 立项完成，Wave A 切片并行实施中）
+状态：已完成并归档（Phase 0–Phase 3、S1–S5 全量验收通过）
 权威规格：[docs/spec/jai-inspired-enhancements.md](../../../spec/jai-inspired-enhancements.md)
 进度看板：[progress.md](progress.md)
 覆盖仓库：`tcfg`（集成与远端审计分支 `dev`，基线 `b727f30`）、`typescript`（活跃开发分支 `dev`，基线 `6fb9e1c1db`）

@@ -9,7 +9,7 @@
 所有跨仓专项方案、阶段执行单、commit OID 映射与会话接力看板统一维护在 [`plans/`](plans/README.md)：
 
 - **专项总台账与协作规约**：[`plans/README.md`](plans/README.md)
-- **已归档专项**：[`plans/archive/README.md`](plans/archive/README.md)（含已收口的 [2026-12 代码质量与 Vibecoding 文档治理专项](plans/archive/2026-12-codebase-governance/progress.md)）
+- **已归档专项**：[`plans/archive/README.md`](plans/archive/README.md)（含已收口的 [2026-12 代码质量与 Vibecoding 文档治理专项](plans/archive/2026-12-codebase-governance/progress.md) 与 [2026-12 Jai 工程特性吸收与安全增强专项（S1–S5）](plans/archive/2026-12-jai-enhancements/progress.md)，规格见 [`spec/jai-inspired-enhancements.md`](spec/jai-inspired-enhancements.md)）
 
 ## 2. 长效架构与工程规范
 

@@ -27,13 +27,14 @@ docs/plans/
 
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
-| Jai 工程特性吸收与安全增强（S1–S5） | 2026-12 | Phase 1–2 并行推进中 | [plan.md](active/2026-12-jai-enhancements/plan.md) / [progress.md](active/2026-12-jai-enhancements/progress.md) |
+| 暂无进行中专项 | - | - | 新专项按下方规约建立于 [`active/`](active/README.md) |
 
 ## 已归档专项（Archive）
 
 | 专项 | 归档日期 | 最终状态 | 入口 |
 | :--- | :--- | :--- | :--- |
 | 代码质量与 Vibecoding 文档治理 | 2026-12-09 | Phase 0–4 全量验收通过 | [plan.md](archive/2026-12-codebase-governance/plan.md) / [progress.md](archive/2026-12-codebase-governance/progress.md) |
+| Jai 工程特性吸收与安全增强（S1–S5） | 2026-12-09 | Phase 0–3 / S1–S5 全量验收通过 | [plan.md](archive/2026-12-jai-enhancements/plan.md) / [progress.md](archive/2026-12-jai-enhancements/progress.md) |
 
 完整归档索引见 [archive/README.md](archive/README.md)。
 

@@ -4,7 +4,7 @@
 
 专项方案：[plan.md](plan.md)
 权威规格：[docs/spec/jai-inspired-enhancements.md](../../../spec/jai-inspired-enhancements.md)
-状态：**in-progress（Phase 0–2 全部切片 S1–S5 已合入 `origin/dev`，进入 Phase 3 文档刷新、全量门禁与归档）**
+状态：**已完成并归档（Phase 0–Phase 3、S1–S5 全量验收通过并推送双仓 `origin/dev`）**
 最后更新：2026-12-09
 
 ## 1. 阶段与切片进度总览
@@ -17,7 +17,7 @@
 | Phase 1 / `S4`：固定 `fn_id` 极速原生链接与五段耗时 | `s4-fast-aot` → `verifier` → `integrator` | done | `tcfg` (`feat/jai-s4-fast-aot` → `dev`) | `ed44398` / `a193772` | `@verifier` #25 通过；AOT/hot-reload/S3/S1 41/41、`tsc` 0 err；已推送 `origin/dev` |
 | Phase 2 / `S2-FE + S5-FE`：Go 前端效果门禁与安全守卫 | `ts-frontend` → `verifier` | done | `typescript` (`dev`) | `3ed5f9c` | `@verifier` #10 通过；7/7 Go 测试包全绿；已推送 `typescript` `origin/dev` (#16) |
 | Phase 2 / `S2-TCFG` + `S5-TCFG`：Wave B `tcfg` 侧联动 | `s2-s5-tcfg` → `verifier` → `integrator` | done | `tcfg` (`feat/jai-s2-s5-tcfg` → `dev`) | `aaf9a13` / `c46ab97` | `@verifier` #38 通过；S1–S5 组合回归 28/28、`tsc` 0 err；已推送 `origin/dev` |
-| Phase 3：SDK 文档、代码地图、全量门禁与归档 | `integrator` | in-progress | `tcfg` (`dev`) | pending | 刷新 SDK 文档/代码地图并执行全量 DoD 门禁 |
+| Phase 3：SDK 文档、代码地图、全量门禁与归档 | `integrator` | done | `tcfg` (`dev`) | `38a1f31`, `b166302`, 归档提交 | SDK 文档与代码地图刷新、全量 DoD 门禁通过、归档至 `docs/plans/archive/2026-12-jai-enhancements/` |
 
 ## 2. 活跃工作树登记与回收规则
 
@@ -28,16 +28,16 @@
 | `tcfg` | `<worktrees-root>/s1-arena` | `feat/jai-s1-arena` | `s1-arena` | `S1` | `b727f30` | removed | 已合入 `3a5fc80` 推送并移除工作树与分支 |
 | `tcfg` | `<worktrees-root>/s3-tmeta-tweak` | `feat/jai-s3-tmeta-tweak` | `s3-tmeta-tweak` | `S3` | `b727f30` | removed | 已合入 `a75dcfc` 推送并移除工作树与分支 |
 | `tcfg` | `<worktrees-root>/s4-fast-aot` | `feat/jai-s4-fast-aot` | `s4-fast-aot` | `S4` | `b727f30` | removed | 已合入 `a193772` 推送并移除工作树、分支与临时构建物 |
-| `tcfg` | `<worktrees-root>/s2-s5-tcfg` | `feat/jai-s2-s5-tcfg` | `s2-s5-tcfg` | `S2-TCFG + S5-TCFG` | `0ac58a7` | retired（随本轮集成回收） | 已合入 `c46ab97` 并推送 `origin/dev`，经 `git worktree remove`（无 `--force`）及 `git branch -d` 回收，同步清理临时 `s2s5-core-ir-build` 与 staged 前端副本 |
-| `typescript` | 现有主检出（非附加 worktree） | `dev` | `ts-frontend` | `S2-FE + S5-FE` | `6fb9e1c1db` | done（主检出保留） | 已验收并推送 `3ed5f9c` 至 `typescript` `origin/dev`；临时 staged 前端二进制于 Phase 3 收口后回收 |
+| `tcfg` | `<worktrees-root>/s2-s5-tcfg` | `feat/jai-s2-s5-tcfg` | `s2-s5-tcfg` | `S2-TCFG + S5-TCFG` | `0ac58a7` | removed | 已合入 `c46ab97` 推送并移除工作树、分支与临时构建物 |
+| `typescript` | 现有主检出（非附加 worktree） | `dev` | `ts-frontend` | `S2-FE + S5-FE` | `6fb9e1c1db` | done（主检出保留） | 已验收并推送 `3ed5f9c` 至 `typescript` `origin/dev`；临时 staged 前端副本已回收 |
 
 ## 3. 关键治理指标追踪
 
 | 指标 | 基线（Phase 0） | 当前值 | 目标红线 |
 | :--- | :--- | :--- | :--- |
-| `tcfg` 生产文件最大行数 | `1,183` (`unified-verify.cpp`) | `1,183`（`live-reload-session.mjs` / `unified-verify.cpp`） | `<= 1,200` |
-| `tcfg` 测试文件最大行数 | `1,356` (`run-deep-areas.mjs`) | `1,356` | `<= 1,500` |
-| `typescript` `.go` 文件最大行数 | `1,457` 生产 / `1,246` 测试 | `1,457` / `1,246` | `<= 1,500` |
+| `tcfg` 生产文件最大行数 | `1,183` (`unified-verify.cpp`) | **`1,183`**（`unified-verify.cpp` / `live-reload-session.mjs`，0 生产文件超标） | `<= 1,200` |
+| `tcfg` 测试文件最大行数 | `1,356` (`run-deep-areas.mjs`) | **`1,388`**（`run-deep-areas.mjs`；变更测试最大 `917` 行 `runtime/ecs/tests.zig`） | `<= 1,500` |
+| `typescript` `.go` 文件最大行数 | `1,457` 生产 / `1,246` 测试 | **`1,457`** / **`1,246`**（0 `.go` 文件超标） | `<= 1,500` |
 | `contracts/` 注册契约变更 | 0 改动（9 族 26 文件） | 0 改动 | `ECP: none`（零变更） |
 | `S1` 暂存区 10,000 次循环 GC 增量 | pending | **`0`**（`25105dd` / `3a5fc80` 实测） | `0` |
 | `S2` `@no_gc` 1,000 次循环 GC 增量 | pending | **`0`**（VM & AOT 双后端 `c46ab97` 实测） | `0` |
@@ -51,4 +51,5 @@
 - **2026-12-09（Phase 1 `S3`，`tcfg` `9a1498f` → `a75dcfc`）**：合入 `.tmeta` 双层列原子热调、`--serve` JSON-RPC `tweak_components`、`--tweak-file` 与 `--strip-reflection`（仅解 `runtime/ecs/tests.zig` 1 处测试合并）；集成后 `tsc --noEmit` 0 err、`zig build test` 83/83 PASS、hot-reload/ECS/release/ABI 39/39 PASS；推送 `origin/dev` 并回收 `s3-tmeta-tweak` 工作树。
 - **2026-12-09（Phase 1 `S4`，`tcfg` `ed44398` → `a193772`）**：合入 `--emit-only-fn-ids` 固定槽局部 AOT 发射、`--fast-dev`/`--fast-link` 快速开发链接与发布守卫、以及五段单调时钟 `timingsMs` 侧车（完成 `tooling/cli/{args,commands}.mjs` 与 `tooling/project/build-cache.mjs` 3 处 S3+S4 共用文件整合）；集成后 `tsc --noEmit` 0 err、AOT/hot-reload/S3/S1 41/41 PASS；推送 `origin/dev` 并回收 `s4-fast-aot` 工作树与临时构建目录。至此 Phase 1（S1、S3、S4）全量收口。
 - **2026-12-09（Phase 2 Wave B `S2+S5`，`tcfg` `aaf9a13` → `c46ab97`）**：零冲突合入双端 Prelude 同步、`effectPolicies` 与 `.tpkg` 跨包效果契约、热更效果上界守卫、`assertNever`（VM+AOT `r01-t-narrow`）、单位步长 `+1` 静态循环边界消除与 `Query` 行视图防逃逸；同步更新开发二进制并用默认路径跑通 S1–S5 组合回归 28/28 PASS 与 `tsc --noEmit` 0 err；推送 `origin/dev` 并回收 `s2-s5-tcfg` 工作树。至此 Phase 2（S2、S5 双仓）全量收口。
-- **当前接力点**：执行 Phase 3（更新 `docs/sdk/` 与子系统 `README.md`、运行全量 DoD 门禁并归档计划至 `docs/plans/archive/2026-12-jai-enhancements/`）。
+- **2026-12-09（Phase 3 文档、全量门禁与归档，`tcfg` `38a1f31`、`b166302` 与归档提交）**：同步更新 `docs/sdk/{language-guide,cli-and-project,embedding-c-abi}.md` 与 `{compiler,runtime,tooling}/README.md`；加固 `tests/diff/s5-ergonomics-and-bounds-elision.test.mjs` Windows 清理重试并复验 4/4 PASS；通过全量 DoD 门禁（`typescript` `go test` 7/7 包 OK、`tcfg/runtime` `zig build test` 83/83 PASS、`tsc --noEmit` 0 err、全产品线/验收/AOT 差分 184/184/Linux 交叉构建/R13 PE32+ 零编译器闭包审计与 `upgrade-cli` 27/27 PASS、`sdk:windows` 3,408 文件打包通过；注：`tests/r00/windows-check.test.mjs` 3 项依赖宿主机 PATH 的 PowerShell 7 `pwsh.exe`，当前 PowerShell 5.1 环境未安装）；经 `git mv` 归档至 `docs/plans/archive/2026-12-jai-enhancements/` 并清理临时 SDK 构建目录。
+- **最终状态**：`tcfg` 与 `typescript` 均已推送至 `origin/dev` 并核验远端 HEAD；`dev -> main` 发布留待人工决策处理。
