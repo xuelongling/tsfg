@@ -220,7 +220,7 @@ export function badScore(c: Color): i32 {
     assert.equal(missingResp.status, 'error', 'non-exhaustive switch with assertNever MUST fail compile-time typecheck');
     assert.ok((missingResp.diagnostics ?? []).length > 0);
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
   }
 });
 
@@ -310,7 +310,7 @@ export function main(x: i32): i32 {
     assert.equal(aot.i32, 41);
     assert.equal(aot.fuelConsumed, vm.fuelConsumed);
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
   }
 });
 
@@ -467,7 +467,7 @@ export function runConstBoundOk(): i32 {
     assert.equal(aotConst.i32, 100);
     assert.equal(aotConst.fuelConsumed, vmConst.fuelConsumed);
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
   }
 });
 
@@ -639,6 +639,6 @@ export function zeroTripConstBound(): i32 {
     assert.equal(aotZeroTrip.i32, 0);
     assert.equal(aotZeroTrip.fuelConsumed, vmZeroTrip.fuelConsumed, 'zero-trip const bound fuel mismatch');
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
   }
 });
