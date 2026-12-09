@@ -964,4 +964,12 @@ BoxedVal FnLowerer::lowerMathOpExpr(const HirExpr *e) {
   return {mb.cI16(TAG_F64), mb.cI64(0)};
 }
 
+BoxedVal FnLowerer::lowerBuiltinAssertNever() {
+  // Deterministic `TSFG_TRAP_NARROW` (11 / `r01-t-narrow`) with zero heap allocation.
+  emitSetTrap(RT_TRAP_NARROW);
+  auto *deadB = createBlock();
+  mb.b.setInsertionPointToStart(deadB);
+  return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+}
+
 } // namespace tsfg::unified::aot

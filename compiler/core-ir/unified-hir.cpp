@@ -457,6 +457,7 @@ bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string 
         if (const auto *ol = fo->getArray("ownEnvSlots")) {
           for (const auto &cv : *ol) hf.ownEnvSlots.push_back(parseCapture(cv.getAsObject()));
         }
+        hf.markers = getStrVec(fo, "markers");
         hf.effects = getStrVec(fo, "effects");
         hf.directCalls = getStrVec(fo, "directCalls");
         hf.signatureKey = getStr(fo, "signatureKey");

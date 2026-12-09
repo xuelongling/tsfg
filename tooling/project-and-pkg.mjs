@@ -2,7 +2,11 @@
 // R12 Production Project Build & Package Workflow Facade.
 export {
   checkSourceTsfgCompliance,
+  enforceProjectEffectPolicies,
+  evaluateHirEffectPolicies,
+  extractExportEffectsFromHir,
   mangleGenericName,
+  normalizeEffectPolicies,
   resolveProjectReflectionMode,
 } from './project/manifest.mjs';
 export {

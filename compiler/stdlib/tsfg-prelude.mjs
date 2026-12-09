@@ -41,6 +41,11 @@ export const TSFG_PRELUDE_DTS = [
   '}',
   'declare function tsfgValue<C>(target: C, context: ClassDecoratorContext<C>): void;',
   'declare function tsfgComponent<C>(target: C, context: ClassDecoratorContext<C>): void;',
+  'declare function no_alloc<F>(target: F, context?: unknown): void;',
+  'declare function no_gc<F>(target: F, context?: unknown): void;',
+  'declare function no_host_io<F>(target: F, context?: unknown): void;',
+  'declare function must_use<F>(target: F, context?: unknown): void;',
+  'declare function assertNever(value: never, message?: string): never;',
   '',
 ].join('\n');
 

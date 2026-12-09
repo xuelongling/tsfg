@@ -347,7 +347,8 @@ void FnCompiler::compileStmt(const HirStmt &s) {
       }
       uint16_t tv = compileExpr(s.cases[i].test.get());
       uint16_t eq = allocReg();
-      emit(OP_STRICT_EQ, eq, disc, tv, 0, s.cases[i].span);
+      emitStrictEqNumericSafe(eq, disc, tv, s.expr ? s.expr->type : "", s.cases[i].test->type,
+                              false, false, s.cases[i].span);
       caseBr[i] = emit(OP_COND_BR, 0, eq, 0, 0, s.cases[i].span);
     }
     size_t brDefaultOrEnd = emit(OP_BR, 0, 0, 0, 0, sp);

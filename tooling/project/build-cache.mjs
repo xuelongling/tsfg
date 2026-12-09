@@ -22,7 +22,9 @@ import {
 } from '../../compiler/ecs-query-compiler.mjs';
 import { encodeDialectToR05Bytecode } from '../diff-platform/generator.mjs';
 import {
+  enforceProjectEffectPolicies,
   extractConcreteExportedFunctions,
+  extractExportEffectsFromHir,
   loadProjectManifestAndSources,
   resolveProjectReflectionMode,
 } from './manifest.mjs';
@@ -59,6 +61,7 @@ export function computeProjectBuildKey({
           components: effectiveComponents,
           systems: effectiveSystems,
           abiFunctions: manifest.abiFunctions ?? [],
+          effectPolicies: manifest.effectPolicies ?? [],
           irProgram: manifest.irProgram ?? null,
           compileRealTs,
           reflectionMode: reflectionMode ?? 'full',
@@ -71,6 +74,7 @@ export function computeProjectBuildKey({
           digest: d.digest,
           abiHash: d.abiHash,
           exports: d.exports,
+          exportEffects: d.exportEffects ?? {},
           genericTemplates: d.genericTemplates,
         })),
         target: WINDOWS_X64_TARGET,
@@ -280,6 +284,7 @@ export async function buildTsfgProject(projectDir, opts = {}) {
         throw new TypeError(`r12-hir-typecheck-failed: ${msg}`);
       }
       hirProgram = hirResp.program;
+      enforceProjectEffectPolicies(hirProgram, manifest.effectPolicies ?? [], loadedPkgRecords);
       tmetaFunctions = buildTmetaFunctionEntries(hirProgram, manifest.name, rootVirtualPath);
     }
 
@@ -362,6 +367,7 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       tmetaBytes: tmetaArtifact.bytes,
       bytecodeBytes,
       exports: [...new Set([...compiledExports, ...genericTemplates.map((t) => t.name), ...schemas.map((s) => s.name)])],
+      exportEffects: extractExportEffectsFromHir(hirProgram),
       zigBindings,
       dtsDeclarations,
       hirProgram,

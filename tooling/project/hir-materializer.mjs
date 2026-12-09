@@ -801,6 +801,11 @@ export function materializeDetachedPackageModule(loadedPkg, opts = {}) {
       if (forV3 && (fn.kind === 'ecs_system' || fn.kind === 'gpu_kernel')) continue;
       if (fn.kind === 'ecs_system') bodyLines.push('@system');
       else if (fn.kind === 'gpu_kernel') bodyLines.push('@gpu_kernel');
+      for (const mk of fn.markers ?? []) {
+        if (mk === 'no_alloc' || mk === 'no_gc' || mk === 'no_host_io' || mk === 'must_use') {
+          bodyLines.push(`@${mk}`);
+        }
+      }
       const exp = fn.exported ? 'export ' : '';
       const ps = (fn.params ?? []).map((p) => `${p.name}: ${tyStr(p.type)}`).join(', ');
       bodyLines.push(`${exp}function ${fn.name}(${ps}): ${tyStr(fn.returnType)} {`);

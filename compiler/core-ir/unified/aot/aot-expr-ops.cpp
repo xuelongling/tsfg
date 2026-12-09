@@ -418,13 +418,20 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
   }
 
   if (e->kind == "elem_get" || e->kind == "opt_elem") {
-    BoxedVal rawRecv = lowerExpr(e->receiver.get());
     bool isOpt = (e->kind == "opt_elem" || e->optional);
+    const HirExpr *idxExpr = !e->args.empty() ? e->args[0].get() : e->right.get();
+    if (!isOpt) {
+      if (const auto *elided = findElidedViewAccess(e->receiver.get(), idxExpr)) {
+        BoxedVal idx = lowerExpr(idxExpr);
+        return emitElidedSpanGet(*elided, mb.payToI32(idx.pay), e->type);
+      }
+    }
+    BoxedVal rawRecv = lowerExpr(e->receiver.get());
     std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
     return withOptionalRecv(rawRecv, isOpt, e->type, [&](BoxedVal recv) -> BoxedVal {
       LocalSlot recvSlot;
       recvSlot = rootVal(recv);
-      BoxedVal idx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
+      BoxedVal idx = lowerExpr(idxExpr);
       recv = loadSlot(recvSlot);
       auto idx32 = mb.payToI32(idx.pay);
       if (recvBaseTy == "string") {
@@ -444,13 +451,50 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
   }
 
   if (e->kind == "elem_set") {
+    const HirExpr *idxExpr = !e->args.empty() ? e->args[0].get() : e->left.get();
+    const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
+    if (const auto *elided = findElidedViewAccess(e->receiver.get(), idxExpr)) {
+      BoxedVal idx = lowerExpr(idxExpr);
+      LocalSlot idxSlot = rootVal(idx);
+      if (e->op == "||=" || e->op == "&&=" || e->op == "??" "=") {
+        BoxedVal oldV = emitElidedSpanGet(*elided, mb.payToI32(loadSlot(idxSlot).pay), e->type);
+        auto resSlot = allocLocalSlot(e->type);
+        storeSlot(resSlot, oldV);
+        auto needRhs = logicalAssignNeedsRhsI1(e->op, oldV);
+        auto *rhsB = createBlock();
+        auto *doneB = createBlock();
+        mlir::cf::CondBranchOp::create(mb.b, loc(), needRhs, rhsB, doneB);
+        mb.b.setInsertionPointToStart(rhsB);
+        BoxedVal rhs = emitObjCloneIfValue(lowerExpr(rhsNode), e->type, rhsNode);
+        if (!isTerminated()) {
+          storeSlot(resSlot, rhs);
+          emitElidedSpanSet(*elided, mb.payToI32(loadSlot(idxSlot).pay), rhs, e->type);
+          mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+        }
+        mb.b.setInsertionPointToStart(doneB);
+        return loadSlot(resSlot);
+      }
+      BoxedVal rv;
+      if (!e->op.empty() && e->op != "=") {
+        std::string binOp = e->op.substr(0, e->op.size() - 1);
+        BoxedVal oldV = emitElidedSpanGet(*elided, mb.payToI32(loadSlot(idxSlot).pay), e->type);
+        LocalSlot oldSlot = rootVal(oldV);
+        BoxedVal rhs = lowerExpr(rhsNode);
+        rv = emitBinary(binOp, e->type, e->type, rhsNode ? rhsNode->type : e->type, loadSlot(oldSlot), rhs);
+      } else {
+        rv = emitObjCloneIfValue(lowerExpr(rhsNode), e->type, rhsNode);
+      }
+      if (!isTerminated()) {
+        emitElidedSpanSet(*elided, mb.payToI32(loadSlot(idxSlot).pay), rv, e->type);
+      }
+      return rv;
+    }
     BoxedVal recv = lowerExpr(e->receiver.get());
     LocalSlot recvSlot;
     recvSlot = rootVal(recv);
-    BoxedVal idx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->left.get());
+    BoxedVal idx = lowerExpr(idxExpr);
     LocalSlot idxSlot;
     idxSlot = rootVal(idx);
-    const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
     std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
     bool isSp = isSpanType(recvBaseTy);
     BoxedVal rv;
@@ -711,6 +755,9 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
 }
 
   if (e->kind == "call" || e->kind == "super_ctor" || e->kind == "super_method") {
+    if (e->kind == "call" && e->target == "builtin:assertNever") {
+      return lowerBuiltinAssertNever();
+    }
     auto fit = mb.fnIdxById.find(e->target);
     if (fit == mb.fnIdxById.end()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
     std::vector<BoxedVal> cargs;
