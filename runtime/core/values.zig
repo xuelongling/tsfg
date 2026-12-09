@@ -316,21 +316,14 @@ pub inline fn scratchElemLayout(elem_tag: u16) RuntimeError!ScratchElemLayout {
     };
 }
 
-const DeadGenRange = struct {
-    lo: u64,
-    hi: u64,
-};
-
 pub const ValueArena = struct {
     buf: []align(16) u8,
     slots: []ScratchSlotMeta,
     offset: usize = 0,
     slot_count: u32 = 0,
     next_gen: u64 = 1,
-    epoch_gen: u64 = 0,
     peak_bytes: usize = 0,
-    dead_ranges: [32]DeadGenRange = undefined,
-    dead_range_len: usize = 0,
+    active_marks: std.ArrayListUnmanaged(ArenaMark) = .empty,
     allocator: std.mem.Allocator,
 
     pub fn defaultSlotCapacity(capacity: usize) usize {
@@ -353,14 +346,14 @@ pub const ValueArena = struct {
             .offset = 0,
             .slot_count = 0,
             .next_gen = 1,
-            .epoch_gen = 0,
             .peak_bytes = 0,
-            .dead_range_len = 0,
+            .active_marks = .empty,
             .allocator = allocator,
         };
     }
 
     pub fn deinit(self: *ValueArena) void {
+        self.active_marks.deinit(self.allocator);
         self.allocator.free(self.slots);
         self.allocator.free(self.buf);
         self.* = undefined;
@@ -403,48 +396,36 @@ pub const ValueArena = struct {
         return slice[0..count];
     }
 
-    pub fn mark(self: *ValueArena) ArenaMark {
+    pub fn mark(self: *ValueArena) RuntimeError!ArenaMark {
         const mg = self.allocGen();
-        return .{
+        const m = ArenaMark{
             .offset = self.offset,
             .slot_count = self.slot_count,
             .reserved = 0,
             .mark_gen = mg,
         };
+        self.active_marks.append(self.allocator, m) catch return error.OutOfMemory;
+        return m;
     }
 
     pub fn rewindToMark(self: *ValueArena, m: ArenaMark) RuntimeError!void {
         if (m.mark_gen == 0 or m.reserved != 0) return error.SpanExpired;
-        if (m.mark_gen <= self.epoch_gen or m.mark_gen >= self.next_gen) return error.SpanExpired;
-        if (m.slot_count > self.slot_count or m.offset > self.offset) return error.SpanExpired;
-        for (self.dead_ranges[0..self.dead_range_len]) |r| {
-            if (m.mark_gen > r.lo and m.mark_gen < r.hi) return error.SpanExpired;
-        }
-        if (m.slot_count > 0) {
-            const prev = self.slots[m.slot_count - 1];
-            if (prev.generation == 0 or prev.generation >= m.mark_gen) return error.SpanExpired;
-            const prev_end: usize = @as(usize, prev.byte_offset) + @as(usize, prev.byte_len);
-            if (prev_end > m.offset) return error.SpanExpired;
-        }
-        if (m.slot_count < self.slot_count) {
-            const next = self.slots[m.slot_count];
-            if (next.generation == 0 or next.generation <= m.mark_gen) return error.SpanExpired;
-        }
-        const rewind_hi = self.next_gen;
-        if (rewind_hi > m.mark_gen + 1) {
-            while (self.dead_range_len > 0 and self.dead_ranges[self.dead_range_len - 1].lo >= m.mark_gen) {
-                self.dead_range_len -= 1;
+        var found_idx: ?usize = null;
+        var i = self.active_marks.items.len;
+        while (i > 0) {
+            i -= 1;
+            const entry = self.active_marks.items[i];
+            if (entry.offset == m.offset and
+                entry.slot_count == m.slot_count and
+                entry.mark_gen == m.mark_gen and
+                entry.reserved == m.reserved)
+            {
+                found_idx = i;
+                break;
             }
-            if (self.dead_range_len == self.dead_ranges.len) {
-                var i: usize = 0;
-                while (i + 1 < self.dead_range_len) : (i += 1) {
-                    self.dead_ranges[i] = self.dead_ranges[i + 1];
-                }
-                self.dead_range_len -= 1;
-            }
-            self.dead_ranges[self.dead_range_len] = .{ .lo = m.mark_gen, .hi = rewind_hi };
-            self.dead_range_len += 1;
         }
+        const k = found_idx orelse return error.SpanExpired;
+        self.active_marks.items.len = k;
         self.offset = m.offset;
         self.slot_count = m.slot_count;
     }
@@ -452,8 +433,8 @@ pub const ValueArena = struct {
     pub fn reset(self: *ValueArena) void {
         self.offset = 0;
         self.slot_count = 0;
-        self.dead_range_len = 0;
-        self.epoch_gen = self.allocGen();
+        self.active_marks.clearRetainingCapacity();
+        _ = self.allocGen();
     }
 
     pub fn allocScratchSpan(self: *ValueArena, elem_tag: u16, len: u32, is_mut: bool) RuntimeError!ScratchSpan {
@@ -859,6 +840,9 @@ pub const TsfgHostApi = extern struct {
     arena_alloc_span: *const fn (?*anyopaque, u16, u32, u32) callconv(.c) ScratchSpan,
     arena_span_get: *const fn (?*anyopaque, ScratchSpan, u32) callconv(.c) TsfgVal,
     arena_span_set: *const fn (?*anyopaque, ScratchSpan, u32, TsfgVal) callconv(.c) void,
+    span_is_mutable: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) i32,
+    span_get_unchecked: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) TsfgVal,
+    span_set_unchecked: *const fn (?*anyopaque, ?*anyopaque, u32, TsfgVal) callconv(.c) void,
 };
 
 // ============================================================================

@@ -416,9 +416,14 @@ export function runConstBoundOk(): i32 {
       const fnIr = extractLlvmFunctionBody(llO2, sym);
       assert.doesNotMatch(fnIr, /@tsfg_rt_span_get\b/, `${sym} MUST elide @tsfg_rt_span_get in LLVM IR`);
       assert.doesNotMatch(fnIr, /@tsfg_rt_span_set\b/, `${sym} MUST elide @tsfg_rt_span_set in LLVM IR`);
+      assert.doesNotMatch(fnIr, /@tsfg_rt_obj_get_scalar\b/, `${sym} MUST NOT couple to internal GcObject scalar layout`);
+      assert.doesNotMatch(fnIr, /@tsfg_rt_obj_get_ref\b/, `${sym} MUST NOT couple to internal GcObject ref layout`);
       assert.match(fnIr, /@tsfg_rt_fuel_step\b/, `${sym} MUST preserve loop-header @tsfg_rt_fuel_step`);
-      assert.match(fnIr, /@tsfg_rt_obj_get_scalar\b/, `${sym} must emit direct unchecked backing load`);
+      assert.match(fnIr, /@tsfg_rt_span_get_unchecked\b/, `${sym} must emit dedicated @tsfg_rt_span_get_unchecked C-ABI call`);
     }
+    const mutFnIr = extractLlvmFunctionBody(llO2, 'tsfg_hot_doubleMutSpanPreInc');
+    assert.match(mutFnIr, /@tsfg_rt_span_set_unchecked\b/, 'doubleMutSpanPreInc must emit @tsfg_rt_span_set_unchecked');
+    assert.match(mutFnIr, /@tsfg_rt_span_is_mutable\b/, 'doubleMutSpanPreInc must verify mutability via @tsfg_rt_span_is_mutable');
 
     // Also verify signed `i32` function includes preheader `2147483647` guard (`icmp ugt i32 ..., 2147483647` or `icmp slt i32 ..., 0`)
     const i32Ir = extractLlvmFunctionBody(llO2, 'tsfg_hot_sumSignedI32AndConstBound');
@@ -555,9 +560,24 @@ export function zeroTripConstBound(): i32 {
   }
   return sum;
 }
+
+export function shadowedViewBoundTrap(): i32 {
+  const big: i32[] = [1, 2, 3, 4, 5, 6, 7, 8];
+  const small: i32[] = [10, 20];
+  const v: ReadSpan<i32> = readSpan(big, 0, 8);
+  const n: u32 = v.length;
+  let sum: i32 = 0;
+  {
+    const v: ReadSpan<i32> = readSpan(small, 0, 2);
+    for (let i: u32 = 0; i < n; i++) {
+      sum = sum + v[i];
+    }
+  }
+  return sum;
+}
 `;
 
-    // Verify LLVM IR RETAINS `@tsfg_rt_span_get` on all non-elidable patterns (incl. nullable span)!
+    // Verify LLVM IR RETAINS `@tsfg_rt_span_get` on all non-elidable patterns (incl. nullable & shadowed span)!
     const { hirJson } = compileTsFilesToHir([{ path: '/src/main.ts', content: retainedSrc }], { rootFile: '/src/main.ts' });
     const llPath = path.join(workDir, 'retained.ll');
     runCoreIrUnified(hirJson, ['--emit=llvm-ir', '--opt=O2', '--target=x86_64-pc-windows-msvc', `--out=${llPath}`]);
@@ -568,6 +588,7 @@ export function zeroTripConstBound(): i32 {
       'tsfg_hot_mutatedIndexOob',
       'tsfg_hot_mutableLetViewRetained',
       'tsfg_hot_sumIfPresent',
+      'tsfg_hot_shadowedViewBoundTrap',
     ]) {
       const fnIr = extractLlvmFunctionBody(llText, sym);
       assert.match(fnIr, /@tsfg_rt_span_get\b/, `${sym} MUST retain @tsfg_rt_span_get bounds check`);
@@ -581,6 +602,7 @@ export function zeroTripConstBound(): i32 {
       'constBoundExceedsLenOob',
       'sumNullableSpan',
       'zeroTripConstBound',
+      'shadowedViewBoundTrap',
     ];
 
     const retainedBin = await compileTsToWindowsAot(retainedSrc, {
@@ -592,8 +614,8 @@ export function zeroTripConstBound(): i32 {
       emitPdb: false,
     });
 
-    // All 4 OOB traps MUST fire `r01-t-bounds` identically on VM & AOT with exact same `fuelConsumed`!
-    for (const fnName of ['strideTwoOob', 'offsetIndexOob', 'mutatedIndexOob', 'constBoundExceedsLenOob']) {
+    // All 5 OOB traps (incl. shadowed-view `n = outerV.length`) MUST fire `r01-t-bounds` identically on VM & AOT with exact same `fuelConsumed`!
+    for (const fnName of ['strideTwoOob', 'offsetIndexOob', 'mutatedIndexOob', 'constBoundExceedsLenOob', 'shadowedViewBoundTrap']) {
       const vm = (await runTsOnR05ZigVm(retainedSrc, { entry: fnName, args: [], entries })).result;
       const aot = runAotExe(retainedBin.exePath, fnName, []);
       assert.equal(vm.status, 'trap', `${fnName} VM must trap: ${JSON.stringify(vm)}`);

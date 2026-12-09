@@ -233,6 +233,38 @@ pub fn span_set(handle: ?*anyopaque, span_raw: ?*anyopaque, idx: u32, val: TsfgV
     };
 }
 
+pub fn span_is_mutable(handle: ?*anyopaque, span_raw: ?*anyopaque) i32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const sp = unwrapObj(span_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    if (sp.kind != .span_obj) {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    }
+    if (!core_rt.R06Runtime.spanIsLive(sp)) {
+        eng.aot.setTrap(TRAP_SPAN_EXPIRED);
+        return 0;
+    }
+    return if (core_rt.R06Runtime.spanIsMutable(sp)) 1 else 0;
+}
+
+pub fn span_get_unchecked(handle: ?*anyopaque, span_raw: ?*anyopaque, idx: u32) TsfgVal {
+    _ = handle;
+    const sp = unwrapObj(span_raw) orelse return TsfgVal.undef();
+    return core_rt.R06Runtime.spanGetUnchecked(sp, idx);
+}
+
+pub fn span_set_unchecked(handle: ?*anyopaque, span_raw: ?*anyopaque, idx: u32, val: TsfgVal) void {
+    const eng = unwrapEngine(handle) orelse return;
+    const sp = unwrapObj(span_raw) orelse return;
+    eng.rt.spanSetUnchecked(sp, idx, val) catch |err| {
+        eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
+    };
+}
+
 // ----------------------------------------------------------------------------
 // Managed Canonical WTF-8 Strings under GenGc
 // ----------------------------------------------------------------------------

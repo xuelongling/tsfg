@@ -570,10 +570,10 @@ test "S1 PersistentThreadPool per-worker ValueArena: 4-thread 256-chunk batch sc
                 return error.ArenaNotReset;
             }
             const base = chunk_idx * ROWS;
-            const m_outer = arena.mark();
+            const m_outer = try arena.mark();
             const sp_pos = try arena.allocScratchSpan(core_values.TAG_F32, ROWS, true);
 
-            const m_inner = arena.mark();
+            const m_inner = try arena.mark();
             const sp_acc = try arena.allocScratchSpan(core_values.TAG_I32, ROWS, true);
 
             var chunk_bias: f32 = 0.0;

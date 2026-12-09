@@ -458,7 +458,10 @@ const INVALID_SCRATCH_SPAN = TsfgScratchSpan{
 pub fn arenaMark(handle: ?*anyopaque) TsfgArenaMark {
     const eng = unwrapEngine(handle) orelse return INVALID_ARENA_MARK;
     if (eng.aot.trap_code != TRAP_NONE) return INVALID_ARENA_MARK;
-    return eng.rt.arena.mark();
+    return eng.rt.arena.mark() catch {
+        eng.aot.setTrap(TRAP_OOM);
+        return INVALID_ARENA_MARK;
+    };
 }
 
 pub fn arenaRewind(handle: ?*anyopaque, mark: TsfgArenaMark) i32 {

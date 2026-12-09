@@ -36,7 +36,7 @@ import { encodeDialectToR05Bytecode } from '../diff-platform/generator.mjs';
  */
 export async function compileHotValPatchDll(spec, outDir, opts = {}) {
   const totalStartNs = process.hrtime.bigint();
-  const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev);
+  const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev || opts.fastLink);
   const tag = opts.tag ?? `hot_val_v${spec.codeVersion ?? 1}`;
   const codeVersion = spec.codeVersion ?? 1;
   const abiHash = spec.abiHash ?? sha256(Buffer.from('r09-hot-val-abi-v1'));

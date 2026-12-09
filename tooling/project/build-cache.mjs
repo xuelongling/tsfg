@@ -184,7 +184,7 @@ function sanitizeHirForStrippedDts(hirProgram, abiTypeNames) {
  * Clean build and incremental build ALWAYS produce byte-identical artifacts.
  */
 export async function buildTsfgProject(projectDir, opts = {}) {
-  if (opts.fastDev || opts.fastDevLink) {
+  if (opts.fastDev || opts.fastDevLink || opts.fastLink) {
     throw new TypeError('r13-fast-dev-forbidden: --fast-dev is forbidden in release/project packaging builds');
   }
   const totalStartNs = process.hrtime.bigint();

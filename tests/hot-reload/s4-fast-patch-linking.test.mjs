@@ -9,13 +9,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdir, readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { sha256 } from '../../compiler/tsfg-identity.mjs';
 import { emitCompilerServiceMessage, validateCompilerServiceMessage, validateNativePatch } from '../../compiler/protocols.mjs';
 import { compileTsToWindowsAot, runTsOnWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
 import { runTsOnR05ZigVm } from '../../compiler/ts-driver.mjs';
-import { resolveTempDir } from '../../compiler/tsfg-paths.mjs';
+import { REPO_ROOT, resolveTempDir } from '../../compiler/tsfg-paths.mjs';
 import { R09CompilerService } from '../../tooling/compiler-service/compiler-service.mjs';
 import { TsLiveHotReloadSession } from '../../tooling/compiler-service/ts-live-hot-reload.mjs';
 import { parseTsfgcArgs } from '../../tooling/cli/args.mjs';
@@ -302,5 +303,101 @@ test('S4 three_phase background native promotion + R09CompilerService fastDevLin
   } finally {
     await svc.stop();
     await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test('S4 CLI `tsfgc service --timings` attaches timingsMs to ready, watching startup, and hot-reload JSON events', async () => {
+  const tsfgcScript = path.join(REPO_ROOT, 'tooling', 'tsfgc.mjs');
+  const workDir = path.join(resolveTempDir('s4-svc-cli-timings'), `run_${Date.now()}`);
+  await mkdir(workDir, { recursive: true });
+  try {
+    // 1. One-shot `tsfgc service` without `--timings` omits timingsMs; with `--timings` includes timingsMs
+    const plain = spawnSync(process.execPath, [tsfgcScript, 'service', '--fast-link'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(plain.status, 0, plain.stderr);
+    const plainJson = JSON.parse(plain.stdout.trim());
+    assert.equal(plainJson.status, 'ready');
+    assert.equal(plainJson.fastLink, true);
+    assert.equal(plainJson.timingsMs, undefined);
+
+    const timed = spawnSync(process.execPath, [tsfgcScript, 'service', '--fast-link', '--timings'], {
+      cwd: REPO_ROOT,
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(timed.status, 0, timed.stderr);
+    const timedJson = JSON.parse(timed.stdout.trim());
+    assert.equal(timedJson.status, 'ready');
+    assert.equal(timedJson.fastLink, true);
+    assertValidTimingsMs(timedJson.timingsMs, 'service-ready');
+
+    // 2. Watch mode `tsfgc service --watch <file> --tier bytecode --fast-link --timings` emits timingsMs on startup & hot-reload
+    const watchTs = path.join(workDir, 'live_service.ts');
+    await writeFile(watchTs, 'export function score(x: i32): i32 { return x + 1; }\n', 'utf8');
+
+    const child = spawn(
+      process.execPath,
+      [tsfgcScript, 'service', '--watch', watchTs, '--tier', 'bytecode', '--fast-link', '--timings'],
+      { cwd: REPO_ROOT, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    let stderrBuf = '';
+    child.stderr.on('data', (c) => { stderrBuf += c; });
+
+    const lines = [];
+    let stdoutBuf = '';
+    const waiters = [];
+    child.stdout.on('data', (chunk) => {
+      stdoutBuf += chunk;
+      let nl;
+      while ((nl = stdoutBuf.indexOf('\n')) !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (!line) continue;
+        lines.push(line);
+        while (waiters.length > 0 && lines.length > 0) {
+          waiters.shift()(lines.shift());
+        }
+      }
+    });
+    const nextJsonLine = (timeoutMs = 15000) => new Promise((resolve, reject) => {
+      if (lines.length > 0) {
+        resolve(JSON.parse(lines.shift()));
+        return;
+      }
+      const timer = setTimeout(() => {
+        reject(new Error(`timed out waiting for tsfgc service JSON line; stderr=${stderrBuf}`));
+      }, timeoutMs);
+      waiters.push((line) => {
+        clearTimeout(timer);
+        resolve(JSON.parse(line));
+      });
+    });
+
+    try {
+      const startupEvt = await nextJsonLine();
+      assert.equal(startupEvt.status, 'watching', JSON.stringify(startupEvt));
+      assert.equal(startupEvt.fastLink, true);
+      assertValidTimingsMs(startupEvt.timingsMs, 'service-watching-startup');
+
+      await writeFile(watchTs, 'export function score(x: i32): i32 { return x + 42; }\n', 'utf8');
+      const reloadEvt = await nextJsonLine();
+      assert.equal(reloadEvt.event, 'hot-reload', JSON.stringify(reloadEvt));
+      assert.equal(reloadEvt.status, 'patched', JSON.stringify(reloadEvt));
+      assertValidTimingsMs(reloadEvt.timingsMs, 'service-hot-reload');
+    } finally {
+      try { child.kill(); } catch {}
+      await new Promise((resolve) => {
+        if (child.exitCode !== null || child.signalCode !== null) return resolve();
+        const t = setTimeout(resolve, 2000);
+        child.once('exit', () => { clearTimeout(t); resolve(); });
+      });
+    }
+  } finally {
+    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 }).catch(() => {});
   }
 });

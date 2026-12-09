@@ -358,13 +358,24 @@ export function analyzeQueryConflictGraph(systems, componentSchemas) {
  */
 export function checkHirQueryRowNonEscape(hirProgram) {
   const fns = Array.isArray(hirProgram?.functions) ? hirProgram.functions : [];
+  const fnById = new Map();
   const childrenByParent = new Map();
   for (const fn of fns) {
+    if (fn?.id) fnById.set(fn.id, fn);
     if (fn?.parentFnId) {
       if (!childrenByParent.has(fn.parentFnId)) childrenByParent.set(fn.parentFnId, []);
       childrenByParent.get(fn.parentFnId).push(fn);
     }
   }
+
+  const spanWithin = (inner, outer) => {
+    if (!inner || !outer) return false;
+    if (typeof inner.start !== 'number' || typeof inner.end !== 'number') return false;
+    if (typeof outer.start !== 'number' || typeof outer.end !== 'number') return false;
+    if (outer.end <= outer.start) return false;
+    if (inner.file && outer.file && inner.file !== outer.file) return false;
+    return inner.start >= outer.start && inner.end <= outer.end;
+  };
 
   const diagnostics = [];
 
@@ -396,6 +407,7 @@ export function checkHirQueryRowNonEscape(hirProgram) {
 
   for (const fn of fns) {
     const childClosures = childrenByParent.get(fn.id) ?? [];
+    let activeCheckedClosures = null;
 
     const report = (binding, reason, span) => {
       diagnostics.push({
@@ -406,6 +418,20 @@ export function checkHirQueryRowNonEscape(hirProgram) {
         span: span ?? fn.span ?? null,
         message: `r10-query-row-escape: query row binding '${binding}' in @system '${fn.name}' cannot escape via ${reason}`,
       });
+    };
+
+    const checkClosureTree = (closureFn, rowVars, span, checkedIds, visited = new Set()) => {
+      if (!closureFn || visited.has(closureFn.id)) return;
+      visited.add(closureFn.id);
+      if (checkedIds) checkedIds.add(closureFn.id);
+      for (const cap of closureFn.captures ?? []) {
+        if (rowVars.has(cap.name)) {
+          report(cap.name, 'closure capture', span ?? closureFn.span);
+        }
+      }
+      for (const nested of childrenByParent.get(closureFn.id) ?? []) {
+        checkClosureTree(nested, rowVars, span ?? nested.span, checkedIds, visited);
+      }
     };
 
     const inspectExpr = (expr, rowVars, allowDirectFieldRecv) => {
@@ -476,12 +502,10 @@ export function checkHirQueryRowNonEscape(hirProgram) {
         inspectExpr(expr.left, rowVars, false);
         return;
       }
-      if (expr.kind === 'closure' || expr.kind === 'alloc_closure') {
-        const targetClosure = childClosures.find((c) => c.id === expr.target);
-        for (const cap of targetClosure?.captures ?? []) {
-          if (rowVars.has(cap.name)) {
-            report(cap.name, 'closure capture', expr.span);
-          }
+      if (expr.kind === 'closure' || expr.kind === 'alloc_closure' || expr.kind === 'fn_ref') {
+        const targetClosure = childClosures.find((c) => c.id === expr.target) ?? fnById.get(expr.target);
+        if (targetClosure) {
+          checkClosureTree(targetClosure, rowVars, expr.span, activeCheckedClosures);
         }
         return;
       }
@@ -508,12 +532,19 @@ export function checkHirQueryRowNonEscape(hirProgram) {
           for (const iv of st.iterVars ?? []) {
             if (typeof iv === 'string' && iv.length > 0) nextRows.add(iv);
           }
+          const prevChecked = activeCheckedClosures;
+          const loopChecked = new Set();
+          activeCheckedClosures = loopChecked;
+          inspectStmts(st.body, nextRows);
           for (const ch of childClosures) {
-            for (const cap of ch.captures ?? []) {
-              if (nextRows.has(cap.name)) report(cap.name, 'closure capture', st.span);
+            if (!loopChecked.has(ch.id) && spanWithin(ch.span, st.span)) {
+              checkClosureTree(ch, nextRows, ch.span ?? st.span, loopChecked);
             }
           }
-          inspectStmts(st.body, nextRows);
+          if (prevChecked) {
+            for (const cid of loopChecked) prevChecked.add(cid);
+          }
+          activeCheckedClosures = prevChecked;
           continue;
         }
         if (scopedRows.size === 0) {

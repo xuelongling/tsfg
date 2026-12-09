@@ -245,3 +245,154 @@ test('S5 ecs-query-compiler.mjs mirrors r10-query-row-escape on canonical HIR fo
     );
   }
 });
+
+test('S5 Regression: sibling closure outside ecs_for_query capturing same-named local is allowed while inner closure capturing row is rejected', () => {
+  // 1. tsfg-frontend also never emits `r10-query-row-escape` for a sibling closure outside `for (const [p, v] of q)`
+  const siblingSrc = `${COMP_HEADER}
+@system
+export function siblingClosureAllowed(q: Query<[Read<Pos>, Write<Vel>]>): void {
+  const p: f32 = 2.5;
+  const getBias = (): f32 => p;
+  for (const [p, v] of q) {
+    v.vx = v.vx + p.x + getBias();
+  }
+}
+`;
+  const feResp = runFrontendHir(siblingSrc);
+  const feEscapeDiags = (feResp.diagnostics ?? []).filter((d) => d.code === 'r10-query-row-escape');
+  assert.deepEqual(feEscapeDiags, [], `tsfg-frontend must not emit r10-query-row-escape for sibling closure: ${JSON.stringify(feEscapeDiags)}`);
+
+  // 2. Canonical HIR direct check (`ecs-query-compiler.mjs`): sibling closure OUTSIDE `ecs_for_query`
+  //    capturing an unrelated same-named local `p` (both with spans outside st.span and without spans) is ALLOWED!
+  const siblingHir = {
+    functions: [
+      {
+        id: 'fn:/src/ecs.ts:siblingSys',
+        name: 'siblingSys',
+        kind: 'ecs_system',
+        body: [
+          { kind: 'var', name: 'p', expr: { kind: 'float_lit', floatVal: '2.5' } },
+          { kind: 'var', name: 'getBias', expr: { kind: 'closure', target: 'fn:/src/ecs.ts:siblingSys$c0' } },
+          {
+            kind: 'ecs_for_query',
+            span: { file: '/src/ecs.ts', start: 200, end: 300 },
+            iterVars: ['p', 'v'],
+            body: [
+              {
+                kind: 'expr',
+                expr: {
+                  kind: 'prop_set',
+                  receiver: { kind: 'local', name: 'v' },
+                  name: 'vx',
+                  right: { kind: 'prop_get', receiver: { kind: 'local', name: 'p' }, name: 'x' },
+                },
+              },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'fn:/src/ecs.ts:siblingSys$c0',
+        parentFnId: 'fn:/src/ecs.ts:siblingSys',
+        span: { file: '/src/ecs.ts', start: 50, end: 120 },
+        captures: [{ name: 'p' }],
+        body: [],
+      },
+    ],
+  };
+  assert.deepEqual(checkHirQueryRowNonEscape(siblingHir), []);
+  assert.equal(validateHirQueryRowNonEscape(siblingHir).ok, true);
+
+  const siblingHirNoSpans = {
+    functions: [
+      {
+        id: 'fn:/src/ecs.ts:siblingNoSpan',
+        name: 'siblingNoSpan',
+        kind: 'ecs_system',
+        body: [
+          { kind: 'var', name: 'p', expr: { kind: 'float_lit', floatVal: '2.5' } },
+          { kind: 'var', name: 'getBias', expr: { kind: 'closure', target: 'fn:/src/ecs.ts:siblingNoSpan$c0' } },
+          {
+            kind: 'ecs_for_query',
+            iterVars: ['p', 'v'],
+            body: [
+              {
+                kind: 'expr',
+                expr: {
+                  kind: 'prop_set',
+                  receiver: { kind: 'local', name: 'v' },
+                  name: 'vx',
+                  right: { kind: 'prop_get', receiver: { kind: 'local', name: 'p' }, name: 'x' },
+                },
+              },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'fn:/src/ecs.ts:siblingNoSpan$c0',
+        parentFnId: 'fn:/src/ecs.ts:siblingNoSpan',
+        captures: [{ name: 'p' }],
+        body: [],
+      },
+    ],
+  };
+  assert.deepEqual(checkHirQueryRowNonEscape(siblingHirNoSpans), []);
+  assert.equal(validateHirQueryRowNonEscape(siblingHirNoSpans).ok, true);
+
+  // 3. Closure INSIDE `ecs_for_query` capturing query row `p` is REJECTED with `r10-query-row-escape`
+  const innerEscapeHir = {
+    functions: [
+      {
+        id: 'fn:/src/ecs.ts:innerEscapeSys',
+        name: 'innerEscapeSys',
+        kind: 'ecs_system',
+        body: [
+          {
+            kind: 'ecs_for_query',
+            span: { file: '/src/ecs.ts', start: 200, end: 300 },
+            iterVars: ['p', 'v'],
+            body: [
+              { kind: 'var', name: 'reader', expr: { kind: 'closure', target: 'fn:/src/ecs.ts:innerEscapeSys$c0' } },
+            ],
+          },
+        ],
+      },
+      {
+        id: 'fn:/src/ecs.ts:innerEscapeSys$c0',
+        parentFnId: 'fn:/src/ecs.ts:innerEscapeSys',
+        span: { file: '/src/ecs.ts', start: 220, end: 260 },
+        captures: [{ name: 'p' }],
+        body: [],
+      },
+    ],
+  };
+  assert.throws(() => validateHirQueryRowNonEscape(innerEscapeHir), /r10-query-row-escape/);
+
+  // 4. Unreferenced nested closure whose span lies INSIDE `st.span` capturing query row `p` is also REJECTED
+  const innerSpanOnlyHir = {
+    functions: [
+      {
+        id: 'fn:/src/ecs.ts:innerSpanSys',
+        name: 'innerSpanSys',
+        kind: 'ecs_system',
+        body: [
+          {
+            kind: 'ecs_for_query',
+            span: { file: '/src/ecs.ts', start: 200, end: 300 },
+            iterVars: ['p', 'v'],
+            body: [],
+          },
+        ],
+      },
+      {
+        id: 'fn:/src/ecs.ts:innerSpanSys$c0',
+        parentFnId: 'fn:/src/ecs.ts:innerSpanSys',
+        span: { file: '/src/ecs.ts', start: 220, end: 260 },
+        captures: [{ name: 'p' }],
+        body: [],
+      },
+    ],
+  };
+  assert.throws(() => validateHirQueryRowNonEscape(innerSpanOnlyHir), /r10-query-row-escape/);
+});

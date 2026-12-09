@@ -326,6 +326,14 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
       storeSlot(vSlot, elemV);
       scopes.back()[s.name] = vSlot;
     }
+    if (!s.name.empty()) {
+      recordLocalBinding(s.name, s.type, false, s.captured || s.envSlot >= 0, nullptr);
+    }
+    for (size_t k = 0; k < s.iterVars.size(); ++k) {
+      if (s.iterVars[k].empty() || s.iterVars[k] == s.name) continue;
+      std::string itTy = (k < s.iterTypes.size()) ? s.iterTypes[k] : "";
+      recordLocalBinding(s.iterVars[k], itTy, false, s.captured || s.envSlot >= 0, nullptr);
+    }
     FnLowerer::lowerStmts(s.body);
     popScope();
     if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), stepB);
@@ -449,6 +457,9 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
         auto cSlot = allocLocalSlot(s.catchType);
         storeSlot(cSlot, excVal);
         scopes.back()[s.catchVar] = cSlot;
+      }
+      if (!s.catchVar.empty()) {
+        recordLocalBinding(s.catchVar, s.catchType, false, s.captured || s.envSlot >= 0, nullptr);
       }
       FnLowerer::lowerStmts(s.catchBody);
       popScope();

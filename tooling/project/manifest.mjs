@@ -712,7 +712,7 @@ export function extractExportEffectsFromHir(hirProgram) {
   return Object.fromEntries(entries);
 }
 
-const ALLOC_ARR_OPS = new Set(['push', 'unshift', 'splice', 'slice', 'concat', 'map', 'filter', 'join', 'set_length']);
+const ALLOC_ARR_OPS = new Set(['push', 'unshift', 'splice', 'slice', 'concat', 'map', 'filter', 'join', 'set_length', 'sort']);
 const ALLOC_STR_OPS = new Set([
   'concat', 'to_string', 'slice', 'substring', 'repeat', 'trim', 'toUpperCase', 'toLowerCase',
   'split', 'padStart', 'padEnd', 'replace', 'replaceAll', 'charAt', 'index',
@@ -778,7 +778,7 @@ function isValueStructType(ty, typeById) {
 function isManagedHeapRefType(ty, typeById) {
   if (
     !ty || ty === 'void' || ty === 'never' || ty === 'null' || ty === 'undefined' ||
-    ty === 'bool' || ty === 'boolean' || ty === 'StringView' || PRIMITIVE_SCALAR_TYPES.has(ty)
+    ty === 'bool' || ty === 'boolean' || ty === 'StringView'
   ) {
     return false;
   }
@@ -786,12 +786,18 @@ function isManagedHeapRefType(ty, typeById) {
   if (parts.length > 1) return parts.some((p) => isManagedHeapRefType(p, typeById));
   const clean = stripReadonlyPrefix(parts[0]);
   if (clean === 'string' || clean === 'unknown') return true;
+  if (
+    !clean || clean === 'void' || clean === 'never' || clean === 'null' || clean === 'undefined' ||
+    clean === 'StringView' || PRIMITIVE_SCALAR_TYPES.has(clean)
+  ) {
+    return false;
+  }
   if (VALUE_VIEW_PREFIXES.some((p) => clean.startsWith(p))) return false;
   if (MANAGED_CONTAINER_PREFIXES.some((p) => clean.startsWith(p))) return true;
   if (clean.startsWith('fn(') || clean.includes('=>')) return true;
   const td = typeById.get(clean);
   if (td) return td.kind !== 'value' && td.kind !== 'component';
-  return !PRIMITIVE_SCALAR_TYPES.has(clean);
+  return true;
 }
 
 function resolveFieldTypeOnReceiver(recvType, fieldName, typeById) {

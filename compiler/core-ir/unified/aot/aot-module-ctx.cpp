@@ -461,6 +461,7 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
     MlirModuleBuilder::declareExtern("tsfg_rt_alloc_span", ptrTy, {ptrTy, ptrTy, i32Ty, i32Ty, i32Ty});
     MlirModuleBuilder::declareExtern("tsfg_rt_span_release", voidTy, {ptrTy, ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_span_len", i32Ty, {ptrTy, ptrTy});
+    MlirModuleBuilder::declareExtern("tsfg_rt_span_is_mutable", i32Ty, {ptrTy, ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_alloc_string_u16", ptrTy, {ptrTy, ptrTy, i32Ty});
     MlirModuleBuilder::declareExtern("tsfg_rt_string_len", i32Ty, {ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_string_char_code_at", i32Ty, {ptrTy, ptrTy, i32Ty});
@@ -504,6 +505,8 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("tsfg_rt_array_pop", voidTy, {ptrTy, ptrTy, ptrTy}, true);
       MlirModuleBuilder::declareExtern("tsfg_rt_span_get", voidTy, {ptrTy, ptrTy, ptrTy, i32Ty}, true);
       MlirModuleBuilder::declareExtern("tsfg_rt_span_set", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_span_get_unchecked", voidTy, {ptrTy, ptrTy, ptrTy, i32Ty}, true);
+      MlirModuleBuilder::declareExtern("tsfg_rt_span_set_unchecked", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
       MlirModuleBuilder::declareExtern("tsfg_rt_global_get", voidTy, {ptrTy, ptrTy, i32Ty}, true);
       MlirModuleBuilder::declareExtern("tsfg_rt_global_set", voidTy, {ptrTy, i32Ty, ptrTy});
       MlirModuleBuilder::declareExtern("tsfg_rt_map_get", voidTy, {ptrTy, ptrTy, ptrTy, ptrTy}, true);
@@ -522,6 +525,8 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("tsfg_rt_array_pop", sysvPairTy, {ptrTy, ptrTy});
       MlirModuleBuilder::declareExtern("tsfg_rt_span_get", sysvPairTy, {ptrTy, ptrTy, i32Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_span_set", voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_span_get_unchecked", sysvPairTy, {ptrTy, ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_span_set_unchecked", voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_global_get", sysvPairTy, {ptrTy, i32Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_global_set", voidTy, {ptrTy, i32Ty, i64Ty, i64Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_map_get", sysvPairTy, {ptrTy, ptrTy, i64Ty, i64Ty});

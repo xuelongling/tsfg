@@ -701,3 +701,82 @@ export function entryGc(n: Node, m: Node): i32 {
   assert.equal(byEntry.get('entryGc')?.code, 'r03-effect-no-gc');
   assert.deepEqual(byEntry.get('entryGc')?.callChain, ['entryGc', 'midGc']);
 });
+
+test('S2 Regression: manifest.mjs detects arr.sort() heap_alloc/gc_touch and string field/element write shortest-chain gc_touch', () => {
+  const src = `
+class LabelBox {
+  label: string = "";
+}
+
+function deepSort(arr: i32[]): u32 {
+  arr.sort();
+  return arr.length;
+}
+function midSort(arr: i32[]): u32 {
+  arr.sort();
+  return deepSort(arr);
+}
+export function entrySort(arr: i32[]): u32 {
+  return midSort(arr);
+}
+
+function deepStrField(box: LabelBox, s: string): i32 {
+  box.label = s;
+  return 1;
+}
+function midStrField(box: LabelBox, s: string): i32 {
+  box.label = s;
+  return deepStrField(box, s);
+}
+export function entryStrField(box: LabelBox, s: string): i32 {
+  return midStrField(box, s);
+}
+
+function deepStrElem(arr: string[], s: string): i32 {
+  arr[0] = s;
+  return 1;
+}
+function midStrElem(arr: string[], s: string): i32 {
+  arr[0] = s;
+  return deepStrElem(arr, s);
+}
+export function entryStrElem(arr: string[], s: string): i32 {
+  return midStrElem(arr, s);
+}
+`;
+  const resp = runFrontendHirFiles([{ path: '/src/main.ts', content: src }], '/src/main.ts');
+  assert.equal(resp.status, 'ok', JSON.stringify(resp.diagnostics));
+
+  // 1. effectPolicies catches arr.sort() (heap_alloc & gc_touch) and string writes (gc_touch) with 2-hop shortest chain
+  const violations = evaluateHirEffectPolicies(resp.program, [
+    { entry: 'entrySort', forbid: ['heap_alloc', 'gc_touch'] },
+    { entry: 'entryStrField', forbid: ['gc_touch'] },
+    { entry: 'entryStrElem', forbid: ['gc_touch'] },
+  ]);
+  const sortAlloc = violations.find((v) => v.entry === 'entrySort' && v.forbid === 'heap_alloc');
+  const sortGc = violations.find((v) => v.entry === 'entrySort' && v.forbid === 'gc_touch');
+  const strFieldGc = violations.find((v) => v.entry === 'entryStrField' && v.forbid === 'gc_touch');
+  const strElemGc = violations.find((v) => v.entry === 'entryStrElem' && v.forbid === 'gc_touch');
+
+  assert.equal(sortAlloc?.code, 'r03-effect-no-alloc');
+  assert.deepEqual(sortAlloc?.callChain, ['entrySort', 'midSort']);
+  assert.equal(sortGc?.code, 'r03-effect-no-gc');
+  assert.deepEqual(sortGc?.callChain, ['entrySort', 'midSort']);
+
+  assert.equal(strFieldGc?.code, 'r03-effect-no-gc');
+  assert.deepEqual(strFieldGc?.callChain, ['entryStrField', 'midStrField']);
+  assert.equal(strElemGc?.code, 'r03-effect-no-gc');
+  assert.deepEqual(strElemGc?.callChain, ['entryStrElem', 'midStrElem']);
+
+  // 2. `@no_alloc` marker on entrySort is also enforced via manifest.mjs evaluateHirEffectPolicies
+  const markedProgram = {
+    ...resp.program,
+    functions: resp.program.functions.map((fn) =>
+      fn.name === 'entrySort' ? { ...fn, markers: ['no_alloc'] } : fn,
+    ),
+  };
+  const markerViolations = evaluateHirEffectPolicies(markedProgram, []);
+  const sortMarker = markerViolations.find((v) => v.entry === 'entrySort');
+  assert.equal(sortMarker?.code, 'r03-effect-no-alloc');
+  assert.deepEqual(sortMarker?.callChain, ['entrySort', 'midSort']);
+});

@@ -196,6 +196,24 @@ pub fn spanSet(rt: *R06Runtime, sp: *GcObject, idx: u32, val: TsfgVal) RuntimeEr
     try writeArraySlot(rt, arr, start + idx, val);
 }
 
+/// Unchecked fast-path span read for statically bounds-elided loops where the preheader
+/// already validated span liveness and `idx < len`.
+pub inline fn spanGetUnchecked(sp: *const GcObject, idx: u32) TsfgVal {
+    const start: u32 = @truncate(sp.scalars[0]);
+    const arr = sp.edges[0].?;
+    const i: usize = @as(usize, start) + @as(usize, idx);
+    return unpackVal(arr.scalars[2 * i], arr.scalars[2 * i + 1], arr.edges[i]);
+}
+
+/// Unchecked fast-path span write for statically bounds-elided loops where the preheader
+/// already validated span liveness, mutability, and `idx < len`.
+pub fn spanSetUnchecked(rt: *R06Runtime, sp: *GcObject, idx: u32, val: TsfgVal) RuntimeError!void {
+    const start: u32 = @truncate(sp.scalars[0]);
+    const arr = sp.edges[0].?;
+    const i: usize = @as(usize, start) + @as(usize, idx);
+    try writeArraySlot(rt, arr, i, val);
+}
+
 pub fn spanRelease(sp: *GcObject) void {
     if (sp.kind != .span_obj or sp.scalars.len < 2) return;
     if ((sp.scalars[1] & 1) == 0) return;

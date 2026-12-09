@@ -270,7 +270,7 @@ export function lowerTsfgDialectToLlvm(pipelineResult, opts = {}) {
  */
 export async function compileTsfgPatchDll(dialectMod, outDir, opts = {}) {
   const totalStartNs = process.hrtime.bigint();
-  const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev);
+  const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev || opts.fastLink);
   const tag = opts.tag ?? 'r07_patch';
   const optLevel = fastDevLink ? 'O0' : (opts.optLevel ?? 'O2');
   const emitPdb = fastDevLink ? false : Boolean(opts.emitPdb);

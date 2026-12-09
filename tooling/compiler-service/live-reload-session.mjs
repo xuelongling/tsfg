@@ -152,6 +152,7 @@ export class TsLiveHotReloadSession {
       staticSchemaHash: hirMod.staticSchemaHash,
       frontend: this.frontendExe,
     });
+    this.lastStartTimingsMs = compiled.timingsMs ?? null;
     this.abiHash = compiled.abiHash ? `sha256:${Buffer.from(compiled.abiHash).toString('hex')}` : '';
     const mapping = mapCompiledModuleToHir(compiled, hirMod);
     this._bindModuleState(hirMod, mapping);
@@ -724,6 +725,7 @@ export class TsLiveHotReloadSession {
         applied: batchApplied,
         mapping,
         fnCount: compiled.tmeta?.functions?.length ?? mapping.hirIdByFnIdx.size,
+        timingsMs: compiled.timingsMs ?? null,
       };
     };
 
@@ -731,10 +733,11 @@ export class TsLiveHotReloadSession {
         ...targets.map((t) => t.hirId),
         ...diff.added.map((a) => a.id),
       ])];
-      let nativeTimingsMs = null;
+      let patchTimingsMs = null;
       if (tier === 'bytecode') {
       try {
-        await applyBytecodeTargets(targets);
+        const bcRes = await applyBytecodeTargets(targets);
+        patchTimingsMs = bcRes.timingsMs ?? null;
       } catch (err) {
         rejected.push({
           fn: targets[0]?.name ?? '',
@@ -766,7 +769,7 @@ export class TsLiveHotReloadSession {
           ? (src, o) => compileTsToLinuxAot(src, { ...o, mode: 'hot-so' })
           : (src, o) => compileTsToWindowsAot(src, { ...o, mode: 'hot-dll', emitPdb: false }));
         const libArtifact = await compileNativeFn(newSource, commonNativeOpts);
-        nativeTimingsMs = libArtifact.timingsMs ?? null;
+        patchTimingsMs = libArtifact.timingsMs ?? null;
         const libPath = libArtifact.outPath ?? libArtifact.dllPath;
         const libBytes = await readFile(libPath);
         const libSha = `sha256:${createHash('sha256').update(libBytes).digest('hex')}`;
@@ -880,11 +883,13 @@ export class TsLiveHotReloadSession {
       let phase1Applied = [];
       let phase1Mapping = null;
       let phase1FnCount = 0;
+      let phase1TimingsMs = null;
       try {
         const bcRes = await applyBytecodeTargets(targets, `phase1_bc_v${seq}`);
         phase1Applied = bcRes.applied;
         phase1Mapping = bcRes.mapping;
         phase1FnCount = bcRes.fnCount;
+        phase1TimingsMs = bcRes.timingsMs ?? null;
       } catch (err) {
         rejected.push({
           fn: targets[0]?.name ?? '',
@@ -1016,6 +1021,7 @@ export class TsLiveHotReloadSession {
         applied: phase1Applied,
         rejected: [],
         backgroundNativePromise: bgPromise,
+        ...(phase1TimingsMs ? { timingsMs: phase1TimingsMs } : {}),
       };
     } else {
       throw new Error(`ts-live-hot-reload: unsupported tier '${tier}'`);
@@ -1030,7 +1036,7 @@ export class TsLiveHotReloadSession {
         status: 'patched',
         applied,
         rejected,
-        ...(nativeTimingsMs ? { timingsMs: nativeTimingsMs } : {}),
+        ...(patchTimingsMs ? { timingsMs: patchTimingsMs } : {}),
       };
     }
     await rollbackAppliedBatch();

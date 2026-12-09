@@ -3,7 +3,7 @@
 import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { compileTsSourceToR05Bytecode, runTbcOnR05ZigVm, runTsOnR05ZigVm } from '../../compiler/ts-driver.mjs';
+import { buildTimingsMs, compileTsSourceToR05Bytecode, runTbcOnR05ZigVm, runTsOnR05ZigVm } from '../../compiler/ts-driver.mjs';
 import { compileTsToLinuxAot, compileTsToWindowsAot, runTsOnWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
 import { contractSetId, WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
 import { buildTsfgProject, loadLocalPackage } from '../project-and-pkg.mjs';
@@ -39,16 +39,21 @@ export async function runTsfgcCommand(parsed) {
     }
     case 'service': {
       const fastDevLink = Boolean(parsed.fastLink);
+      const includeTimings = Boolean(parsed.timings);
       if (!parsed.watchFile) {
+        const startNs = process.hrtime.bigint();
         const svc = new R09CompilerService({ fastDevLink });
+        const totalNs = process.hrtime.bigint() - startNs;
         process.stdout.write(JSON.stringify({
           status: 'ready',
           service: 'tsfg-compiler-service',
           workRoot: svc.workRoot,
           fastLink: fastDevLink,
+          ...(includeTimings ? { timingsMs: buildTimingsMs({ totalNs }) } : {}),
         }) + '\n');
         return 0;
       }
+      const startNs = process.hrtime.bigint();
       const absWatch = path.resolve(parsed.watchFile);
       if (!existsSync(absWatch)) throw new TypeError(`r01-d-input: file not found '${parsed.watchFile}'`);
       const absTweak = parsed.tweakFile ? path.resolve(parsed.tweakFile) : null;
@@ -62,10 +67,19 @@ export async function runTsfgcCommand(parsed) {
       const initialSource = await readFile(absWatch, 'utf8');
       const session = new TsLiveHotReloadSession({ filePath: absWatch, tmetaPath: absTmeta, fastDevLink });
       const ready = await session.start(initialSource);
+      const startupTotalNs = process.hrtime.bigint() - startNs;
+      const startupTimingsMs = session.lastStartTimingsMs ?? buildTimingsMs({ totalNs: startupTotalNs });
       session.watchFile(absWatch, {
         tier: parsed.tier,
         fastDevLink,
-        onUpdate: (u) => process.stdout.write(JSON.stringify({ event: 'hot-reload', ...u }) + '\n'),
+        onUpdate: (u) => {
+          const { timingsMs, ...rest } = u ?? {};
+          process.stdout.write(JSON.stringify({
+            event: 'hot-reload',
+            ...rest,
+            ...(includeTimings ? { timingsMs: timingsMs ?? buildTimingsMs({}) } : {}),
+          }) + '\n');
+        },
         onError: (e) => process.stderr.write(JSON.stringify({ event: 'hot-reload-error', message: String(e?.message ?? e) }) + '\n'),
       });
       if (absTweak) {
@@ -82,6 +96,7 @@ export async function runTsfgcCommand(parsed) {
         ...(absTweak ? { tweakFile: absTweak } : {}),
         ...(absTmeta ? { tmetaFile: absTmeta } : {}),
         fastLink: fastDevLink,
+        ...(includeTimings ? { timingsMs: startupTimingsMs } : {}),
         runtime: ready,
       }) + '\n');
       process.on('SIGINT', async () => { await session.stop(); process.exit(0); });

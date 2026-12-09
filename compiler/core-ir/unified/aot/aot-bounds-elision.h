@@ -14,12 +14,17 @@ namespace tsfg::unified::aot {
 struct LocalSlot;
 struct FnLowerer;
 
+using LexicalBindingId = uint64_t;
+static constexpr LexicalBindingId kInvalidBindingId = 0;
+
 struct LocalBindingInfo {
+  LexicalBindingId bindingId = kInvalidBindingId;
   std::string type;
   bool isConst = false;
   bool isCaptured = false;
   // Set when bound as `const n = view.length` (optionally via checked convert).
   std::string lengthOfView;
+  LexicalBindingId lengthOfViewBindingId = kInvalidBindingId;
   bool lengthNeedsI32Check = false;
   // Set when bound to a compile-time integer constant.
   bool hasConstInt = false;
@@ -28,11 +33,18 @@ struct LocalBindingInfo {
 
 struct ElidedViewCtx {
   std::string viewVar;
+  LexicalBindingId viewBindingId = kInvalidBindingId;
   std::string viewType;
   std::string elemType;
   std::string indexVar;
-  mlir::Value start32;
+  LexicalBindingId indexBindingId = kInvalidBindingId;
   bool isWritable = false;
+};
+
+struct ConstBoundViewPlan {
+  std::string viewVar;
+  std::string viewType;
+  LexicalBindingId viewBindingId = kInvalidBindingId;
 };
 
 struct UnitStrideLoopPlan {
@@ -44,11 +56,12 @@ struct UnitStrideLoopPlan {
   bool boundIsViewLength = false;
   std::string boundViewVar;
   std::string boundViewType;
+  LexicalBindingId boundViewBindingId = kInvalidBindingId;
 
   // True when loop bound is a compile-time constant `0 <= boundConst`.
   bool boundIsConst = false;
   int64_t boundConst = 0;
-  std::vector<std::pair<std::string, std::string>> constBoundViews; // (varName, viewType)
+  std::vector<ConstBoundViewPlan> constBoundViews;
 };
 
 bool isLengthInvariantBorrowViewType(llvm::StringRef ty);

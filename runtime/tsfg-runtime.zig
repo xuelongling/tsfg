@@ -293,6 +293,9 @@ pub export fn tsfg_rt_span_release(handle: ?*anyopaque, span_raw: ?*anyopaque) c
 pub export fn tsfg_rt_span_len(handle: ?*anyopaque, span_raw: ?*anyopaque) callconv(.c) u32 { return c_coll.span_len(handle, span_raw); }
 pub export fn tsfg_rt_span_get(handle: ?*anyopaque, span_raw: ?*anyopaque, idx: u32) callconv(.c) TsfgVal { return c_coll.span_get(handle, span_raw, idx); }
 pub export fn tsfg_rt_span_set(handle: ?*anyopaque, span_raw: ?*anyopaque, idx: u32, val: TsfgVal) callconv(.c) void { c_coll.span_set(handle, span_raw, idx, val); }
+pub export fn tsfg_rt_span_is_mutable(handle: ?*anyopaque, span_raw: ?*anyopaque) callconv(.c) i32 { return c_coll.span_is_mutable(handle, span_raw); }
+pub export fn tsfg_rt_span_get_unchecked(handle: ?*anyopaque, span_raw: ?*anyopaque, idx: u32) callconv(.c) TsfgVal { return c_coll.span_get_unchecked(handle, span_raw, idx); }
+pub export fn tsfg_rt_span_set_unchecked(handle: ?*anyopaque, span_raw: ?*anyopaque, idx: u32, val: TsfgVal) callconv(.c) void { c_coll.span_set_unchecked(handle, span_raw, idx, val); }
 pub export fn tsfg_rt_alloc_string_u16(handle: ?*anyopaque, units: ?[*]const u16, len: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_string_u16(handle, units, len); }
 pub export fn tsfg_rt_string_len(str_raw: ?*anyopaque) callconv(.c) u32 { return c_coll.string_len(str_raw); }
 pub export fn tsfg_rt_string_char_code_at(handle: ?*anyopaque, str_raw: ?*anyopaque, idx: u32) callconv(.c) u32 { return c_coll.string_char_code_at(handle, str_raw, idx); }
@@ -431,6 +434,9 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .arena_alloc_span = &tsfg_rt_arena_alloc_span,
     .arena_span_get = &tsfg_rt_arena_span_get,
     .arena_span_set = &tsfg_rt_arena_span_set,
+    .span_is_mutable = &tsfg_rt_span_is_mutable,
+    .span_get_unchecked = &tsfg_rt_span_get_unchecked,
+    .span_set_unchecked = &tsfg_rt_span_set_unchecked,
 };
 
 // ============================================================================

@@ -153,6 +153,7 @@ struct FnLowerer {
   uint32_t nextFrameSlot = 0;
   std::vector<std::map<std::string, LocalSlot>> scopes;
   std::vector<std::map<std::string, LocalBindingInfo>> bindingScopes;
+  LexicalBindingId nextBindingId = 1;
   std::vector<std::vector<LocalSlot>> spanScopes;
   std::vector<ElidedViewCtx> elidedViewStack;
 

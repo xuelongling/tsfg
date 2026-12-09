@@ -15,11 +15,17 @@ import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { compileTsFilesToHir, runCoreIrUnified, runTsOnR05ZigVm } from '../../compiler/ts-driver.mjs';
-import { compileTsToWindowsAot, runTsOnWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
+import {
+  compileTsToLinuxAot,
+  compileTsToUnifiedArtifacts,
+  compileTsToWindowsAot,
+  runTsOnWindowsAot,
+} from '../../compiler/tsfg-aot-driver.mjs';
 import { REPO_ROOT, resolveClangClExe, resolveCoreIrExe, resolveTempDir } from '../../compiler/tsfg-paths.mjs';
 import { buildWindowsX64ProductSdk } from '../../eng/build-windows-sdk.mjs';
 import { buildLinuxX64ProductSdk } from '../../eng/build-linux-sdk.mjs';
 import { parseTsfgcArgs } from '../../tooling/cli/args.mjs';
+import { buildTsfgProject } from '../../tooling/project-and-pkg.mjs';
 
 const TSFGC_SCRIPT = path.join(REPO_ROOT, 'tooling', 'tsfgc.mjs');
 const TSFG_BUILD_SCRIPT = path.join(REPO_ROOT, 'eng', 'tsfg-build.mjs');
@@ -426,19 +432,48 @@ test('S4 Release / Repro / Packaging guards deterministically reject --fast-dev'
       assert.match(res.stdout + res.stderr, /forbidden-fast-dev|--fast-dev is forbidden/i);
     }
 
-    // 3. tsfgc build --fast-dev & tsfgc aot --profile release --fast-dev rejected deterministically
+    // 3. tsfgc build --fast-dev / --fast-link & tsfgc aot --profile release --fast-dev rejected deterministically
     assert.throws(
       () => parseTsfgcArgs(['build', '.', '--fast-dev']),
       /--fast-dev is forbidden/i,
+    );
+    assert.throws(
+      () => parseTsfgcArgs(['build', '.', '--fast-link']),
+      /--fast-link is forbidden/i,
     );
     assert.throws(
       () => parseTsfgcArgs(['aot', 'app.ts', '--profile', 'release', '--fast-dev']),
       /--fast-dev cannot be combined with --profile release/i,
     );
     await assert.rejects(
+      () => buildTsfgProject(workDir, { fastLink: true }),
+      /r13-fast-dev-forbidden/i,
+    );
+    assert.throws(
+      () => compileTsToUnifiedArtifacts('export function main(): i32 { return 1; }\n', {
+        profile: 'release',
+        fastLink: true,
+      }),
+      /fastDevLink is forbidden/i,
+    );
+    await assert.rejects(
       () => compileTsToWindowsAot('export function main(): i32 { return 1; }\n', {
         profile: 'release',
         fastDevLink: true,
+      }),
+      /fastDevLink is forbidden/i,
+    );
+    await assert.rejects(
+      () => compileTsToWindowsAot('export function main(): i32 { return 1; }\n', {
+        profile: 'release',
+        fastLink: true,
+      }),
+      /fastDevLink is forbidden/i,
+    );
+    await assert.rejects(
+      () => compileTsToLinuxAot('export function main(): i32 { return 1; }\n', {
+        profile: 'release',
+        fastLink: true,
       }),
       /fastDevLink is forbidden/i,
     );

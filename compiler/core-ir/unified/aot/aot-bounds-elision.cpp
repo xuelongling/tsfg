@@ -146,6 +146,11 @@ bool exprWritesOrCapturesVar(const HirExpr *e, llvm::StringRef varName) {
 bool stmtWritesOrCapturesVar(const HirStmt &s, llvm::StringRef varName) {
   if (s.kind == "var" && s.name == varName) return true;
   if (s.kind == "for_of" && s.name == varName) return true;
+  if (s.kind == "for_of" || s.kind == "ecs_for_query") {
+    for (const auto &iv : s.iterVars) {
+      if (iv == varName) return true;
+    }
+  }
   if (s.kind == "try" && s.hasCatch && s.catchVar == varName) return true;
   if (exprWritesOrCapturesVar(s.expr.get(), varName)) return true;
   if (exprWritesOrCapturesVar(s.cond.get(), varName)) return true;
@@ -165,6 +170,11 @@ bool stmtWritesOrCapturesVar(const HirStmt &s, llvm::StringRef varName) {
 
 bool stmtShadowsVar(const HirStmt &s, llvm::StringRef varName) {
   if ((s.kind == "var" || s.kind == "for_of") && s.name == varName) return true;
+  if (s.kind == "for_of" || s.kind == "ecs_for_query") {
+    for (const auto &iv : s.iterVars) {
+      if (iv == varName) return true;
+    }
+  }
   if (s.kind == "try" && s.hasCatch && s.catchVar == varName) return true;
   if (s.init && stmtShadowsVar(*s.init, varName)) return true;
   if (isVarShadowedInStmts(varName, s.body)) return true;
@@ -335,8 +345,10 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
   std::string viewVar;
   bool needsI32 = false;
   if (tryExtractViewLengthOrChecked(rhs, viewVar, needsI32)) {
+    if (viewVar == init.name) return false;
     const auto *vb = fl.lookupBinding(viewVar);
-    if (!vb || !vb->isConst || vb->isCaptured || !isLengthInvariantBorrowViewType(vb->type)) {
+    if (!vb || vb->bindingId == kInvalidBindingId || !vb->isConst || vb->isCaptured ||
+        !isLengthInvariantBorrowViewType(vb->type)) {
       return false;
     }
     if (!isStrictSpanType(vb->type)) return false; // CPU AOT non-nullish spans (`ReadSpan`/`Span`)
@@ -345,10 +357,12 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
     out.boundIsViewLength = true;
     out.boundViewVar = viewVar;
     out.boundViewType = vb->type;
+    out.boundViewBindingId = vb->bindingId;
     return true;
   }
 
-  // Case 4b: `i < n` where `const n = view.length` (or checked convert thereof).
+  // Case 4b: `i < n` where `const n = view.length` (or checked convert thereof),
+  // matching exact lexical binding identity so a shadowed inner `view` is never aliased!
   const HirExpr *boundVarExpr = rhs;
   if (rhs->kind == "convert" && rhs->convKind == "checked" && rhs->left &&
       isEligibleIndexType(rhs->type)) {
@@ -356,14 +370,16 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
   }
   if (boundVarExpr && boundVarExpr->kind == "local") {
     const auto *nb = fl.lookupBinding(boundVarExpr->name);
-    if (nb && nb->isConst && !nb->isCaptured && !nb->lengthOfView.empty()) {
+    if (nb && nb->isConst && !nb->isCaptured && !nb->lengthOfView.empty() &&
+        nb->lengthOfViewBindingId != kInvalidBindingId && nb->lengthOfView != init.name) {
       const auto *vb = fl.lookupBinding(nb->lengthOfView);
-      if (vb && vb->isConst && !vb->isCaptured && isStrictSpanType(vb->type) &&
-          !isVarShadowedInStmts(nb->lengthOfView, s.body) &&
+      if (vb && vb->bindingId == nb->lengthOfViewBindingId && vb->isConst && !vb->isCaptured &&
+          isStrictSpanType(vb->type) && !isVarShadowedInStmts(nb->lengthOfView, s.body) &&
           (!bodyWritesViewIndex(nb->lengthOfView, init.name, s.body) || isMutSpanType(vb->type))) {
         out.boundIsViewLength = true;
         out.boundViewVar = nb->lengthOfView;
         out.boundViewType = vb->type;
+        out.boundViewBindingId = vb->bindingId;
         return true;
       }
     }
@@ -378,10 +394,14 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
     std::set<std::string> candidateViews;
     collectIndexedViewsStmts(s.body, init.name, candidateViews);
     for (const auto &vName : candidateViews) {
+      if (vName == init.name) continue;
       const auto *vb = fl.lookupBinding(vName);
-      if (!vb || !vb->isConst || vb->isCaptured || !isStrictSpanType(vb->type)) continue;
+      if (!vb || vb->bindingId == kInvalidBindingId || !vb->isConst || vb->isCaptured ||
+          !isStrictSpanType(vb->type)) {
+        continue;
+      }
       if (isVarShadowedInStmts(vName, s.body)) continue;
-      out.constBoundViews.push_back({vName, vb->type});
+      out.constBoundViews.push_back({vName, vb->type, vb->bindingId});
     }
     if (!out.constBoundViews.empty()) {
       out.boundIsConst = true;
@@ -397,6 +417,7 @@ void FnLowerer::recordLocalBinding(const std::string &name, const std::string &t
                                    bool isConst, bool isCaptured, const HirExpr *initExpr) {
   if (bindingScopes.empty() || name.empty()) return;
   LocalBindingInfo info;
+  info.bindingId = nextBindingId++;
   info.type = type;
   info.isConst = isConst;
   info.isCaptured = isCaptured;
@@ -405,8 +426,10 @@ void FnLowerer::recordLocalBinding(const std::string &name, const std::string &t
     bool needsI32 = false;
     if (tryExtractViewLengthOrChecked(initExpr, viewName, needsI32)) {
       const auto *vb = lookupBinding(viewName);
-      if (vb && vb->isConst && !vb->isCaptured && isLengthInvariantBorrowViewType(vb->type)) {
+      if (vb && vb->bindingId != kInvalidBindingId && vb->isConst && !vb->isCaptured &&
+          isLengthInvariantBorrowViewType(vb->type)) {
         info.lengthOfView = viewName;
+        info.lengthOfViewBindingId = vb->bindingId;
         info.lengthNeedsI32Check = needsI32;
       }
     }
@@ -432,8 +455,13 @@ const ElidedViewCtx *FnLowerer::findElidedViewAccess(const HirExpr *recvExpr,
   if (!recvExpr || !idxExpr || recvExpr->kind != "local" || idxExpr->kind != "local") {
     return nullptr;
   }
+  const auto *vb = lookupBinding(recvExpr->name);
+  const auto *ib = lookupBinding(idxExpr->name);
+  if (!vb || !ib || vb->bindingId == kInvalidBindingId || ib->bindingId == kInvalidBindingId) {
+    return nullptr;
+  }
   for (auto it = elidedViewStack.rbegin(); it != elidedViewStack.rend(); ++it) {
-    if (it->viewVar == recvExpr->name && it->indexVar == idxExpr->name) {
+    if (it->viewBindingId == vb->bindingId && it->indexBindingId == ib->bindingId) {
       return &(*it);
     }
   }
@@ -442,25 +470,16 @@ const ElidedViewCtx *FnLowerer::findElidedViewAccess(const HirExpr *recvExpr,
 
 BoxedVal FnLowerer::emitElidedSpanGet(const ElidedViewCtx &ctx, mlir::Value idx32,
                                       llvm::StringRef elemTy) {
+  (void)elemTy;
   const auto *vSlot = lookupLocal(ctx.viewVar);
   BoxedVal spVal = loadSlot(*vSlot);
   mlir::Value spPtr = mb.payToPtr(spVal.pay);
-  mlir::Value arrPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {spPtr, mb.cI32(0)});
-  mlir::Value rawIdx = mlir::arith::AddIOp::create(mb.b, loc(), ctx.start32, idx32);
-  mlir::Value slot2 = mlir::arith::ShLIOp::create(mb.b, loc(), rawIdx, mb.cI32(1));
-  mlir::Value slot2p1 = mlir::arith::OrIOp::create(mb.b, loc(), slot2, mb.cI32(1));
-  mlir::Value meta = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {arrPtr, slot2});
-  mlir::Value tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, meta);
-  mlir::Value scalarPay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {arrPtr, slot2p1});
-  std::string effElemTy = !ctx.elemType.empty() ? ctx.elemType : elemTy.str();
-  if (isPureScalarElemType(effElemTy)) {
-    return {tag, scalarPay};
+  if (mb.isWin64) {
+    mb.callVoid("tsfg_rt_span_get_unchecked", {tmpValBuf, engArg, spPtr, idx32});
+    return mb.loadTsfgVal(tmpValBuf);
   }
-  mlir::Value refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {arrPtr, rawIdx});
-  mlir::Value isRef = mb.isGcPtrTag(tag);
-  mlir::Value finalPay =
-      mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), scalarPay);
-  return {tag, finalPay};
+  auto pair = mb.callRet("tsfg_rt_span_get_unchecked", mb.sysvPairTy, {engArg, spPtr, idx32});
+  return mb.unpackSysvTsfgVal(pair);
 }
 
 void FnLowerer::emitElidedSpanSet(const ElidedViewCtx &ctx, mlir::Value idx32, BoxedVal v,
@@ -468,19 +487,16 @@ void FnLowerer::emitElidedSpanSet(const ElidedViewCtx &ctx, mlir::Value idx32, B
   const auto *vSlot = lookupLocal(ctx.viewVar);
   BoxedVal spVal = loadSlot(*vSlot);
   mlir::Value spPtr = mb.payToPtr(spVal.pay);
-  mlir::Value arrPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {spPtr, mb.cI32(0)});
-  mlir::Value rawIdx = mlir::arith::AddIOp::create(mb.b, loc(), ctx.start32, idx32);
-  mlir::Value slot2 = mlir::arith::ShLIOp::create(mb.b, loc(), rawIdx, mb.cI32(1));
-  mlir::Value slot2p1 = mlir::arith::OrIOp::create(mb.b, loc(), slot2, mb.cI32(1));
-  mlir::Value meta = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, v.tag);
-  mb.callVoid("tsfg_rt_obj_set_scalar", {arrPtr, slot2, meta});
-  mb.callVoid("tsfg_rt_obj_set_scalar", {arrPtr, slot2p1, v.pay});
+  if (mb.isWin64) {
+    mb.storeTsfgVal(tmpValBuf, v);
+    mb.callVoid("tsfg_rt_span_set_unchecked", {engArg, spPtr, idx32, tmpValBuf});
+  } else {
+    auto [lo, hi] = mb.packSysvTsfgVal(v);
+    mb.callVoid("tsfg_rt_span_set_unchecked", {engArg, spPtr, idx32, lo, hi});
+  }
   std::string effElemTy = !ctx.elemType.empty() ? ctx.elemType : elemTy.str();
   if (!isPureScalarElemType(effElemTy)) {
-    mlir::Value isRef = mb.isGcPtrTag(v.tag);
-    mlir::Value child =
-        mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
-    mb.callVoid("tsfg_rt_obj_set_ref", {engArg, arrPtr, rawIdx, child});
+    emitCheckTrapOrExc();
   }
 }
 
@@ -495,11 +511,13 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     return true;
   }
   const LocalSlot *iSlotPtr = lookupLocal(plan.indexVar);
-  if (!iSlotPtr) {
+  const LocalBindingInfo *iBinding = lookupBinding(plan.indexVar);
+  if (!iSlotPtr || !iBinding || iBinding->bindingId == kInvalidBindingId) {
     popScope();
     return false;
   }
   LocalSlot iSlot = *iSlotPtr;
+  LexicalBindingId indexBindingId = iBinding->bindingId;
 
   auto emitLoopBodyWithCond = [&](auto &&emitCond, const std::vector<ElidedViewCtx> &ctxs) {
     auto *hdrB = createBlock();
@@ -543,10 +561,6 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     mlir::Value spPtr = mb.payToPtr(spVal.pay);
     mlir::Value len32 = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, spPtr});
     emitCheckTrapOrExc();
-    // Reload after potential safepoint/trap check; extract immutable start offset.
-    spPtr = mb.payToPtr(loadSlot(*viewSlot).pay);
-    mlir::Value packed0 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {spPtr, mb.cI32(0)});
-    mlir::Value start32 = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i32Ty, packed0);
 
     // Condition 4 (signed i32): preheader guard `bound <= 2147483647` proves zero signed overflow wrap.
     if (plan.indexType == "i32") {
@@ -560,18 +574,18 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
       mb.b.setInsertionPointToStart(okB);
     }
 
-    // If loop writes `view[i]`, verify mutability once in preheader when trip count > 0.
+    // If loop writes `view[i]`, verify mutability once in preheader via C-ABI when trip count > 0.
     bool writesView = bodyWritesViewIndex(plan.boundViewVar, plan.indexVar, s.body);
     bool isWritable = isMutSpanType(plan.boundViewType);
     if (writesView) {
       auto hasTrip = mlir::arith::CmpIOp::create(
           mb.b, loc(), mlir::arith::CmpIPredicate::ult,
           mb.cI32(static_cast<int32_t>(plan.initConst)), len32);
-      mlir::Value flags = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty,
-                                     {mb.payToPtr(loadSlot(*viewSlot).pay), mb.cI32(1)});
-      mlir::Value mutBit = mlir::arith::AndIOp::create(mb.b, loc(), flags, mb.cI64(2));
+      mlir::Value isMutI32 = mb.callRet("tsfg_rt_span_is_mutable", mb.i32Ty,
+                                        {engArg, mb.payToPtr(loadSlot(*viewSlot).pay)});
+      emitCheckTrapOrExc();
       mlir::Value isRo = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq,
-                                                     mutBit, mb.cI64(0));
+                                                     isMutI32, mb.cI32(0));
       mlir::Value badRo = mlir::arith::AndIOp::create(mb.b, loc(), hasTrip, isRo);
       auto *roTrapB = createBlock();
       auto *roOkB = createBlock();
@@ -583,10 +597,11 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
 
     ElidedViewCtx ctx;
     ctx.viewVar = plan.boundViewVar;
+    ctx.viewBindingId = plan.boundViewBindingId;
     ctx.viewType = plan.boundViewType;
     ctx.elemType = unwrapViewElemType(plan.boundViewType);
     ctx.indexVar = plan.indexVar;
-    ctx.start32 = start32;
+    ctx.indexBindingId = indexBindingId;
     ctx.isWritable = isWritable;
 
     emitLoopBodyWithCond(
@@ -609,33 +624,32 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
   // Case 4c: constant bound `0 <= boundConst` — prove `boundConst <= view.length` once in preheader.
   mlir::Value allOk = mb.cI1(true);
   std::vector<ElidedViewCtx> ctxs;
-  for (const auto &[vName, vTy] : plan.constBoundViews) {
-    const LocalSlot *vSlot = lookupLocal(vName);
+  for (const auto &cv : plan.constBoundViews) {
+    const LocalSlot *vSlot = lookupLocal(cv.viewVar);
     if (!vSlot) continue;
     mlir::Value spPtr = mb.payToPtr(loadSlot(*vSlot).pay);
     mlir::Value len32 = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, spPtr});
     emitCheckTrapOrExc();
-    spPtr = mb.payToPtr(loadSlot(*vSlot).pay);
-    mlir::Value packed0 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {spPtr, mb.cI32(0)});
-    mlir::Value start32 = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i32Ty, packed0);
     mlir::Value boundOk = mlir::arith::CmpIOp::create(
         mb.b, loc(), mlir::arith::CmpIPredicate::ule,
         mb.cI64(plan.boundConst), mb.i32ToPay(len32));
     allOk = mlir::arith::AndIOp::create(mb.b, loc(), allOk, boundOk);
-    if (bodyWritesViewIndex(vName, plan.indexVar, s.body)) {
-      mlir::Value flags = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {spPtr, mb.cI32(1)});
-      mlir::Value mutBit = mlir::arith::AndIOp::create(mb.b, loc(), flags, mb.cI64(2));
+    if (bodyWritesViewIndex(cv.viewVar, plan.indexVar, s.body)) {
+      mlir::Value isMutI32 = mb.callRet("tsfg_rt_span_is_mutable", mb.i32Ty,
+                                        {engArg, mb.payToPtr(loadSlot(*vSlot).pay)});
+      emitCheckTrapOrExc();
       mlir::Value isMut = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne,
-                                                      mutBit, mb.cI64(0));
+                                                      isMutI32, mb.cI32(0));
       allOk = mlir::arith::AndIOp::create(mb.b, loc(), allOk, isMut);
     }
     ElidedViewCtx ctx;
-    ctx.viewVar = vName;
-    ctx.viewType = vTy;
-    ctx.elemType = unwrapViewElemType(vTy);
+    ctx.viewVar = cv.viewVar;
+    ctx.viewBindingId = cv.viewBindingId;
+    ctx.viewType = cv.viewType;
+    ctx.elemType = unwrapViewElemType(cv.viewType);
     ctx.indexVar = plan.indexVar;
-    ctx.start32 = start32;
-    ctx.isWritable = isMutSpanType(vTy);
+    ctx.indexBindingId = indexBindingId;
+    ctx.isWritable = isMutSpanType(cv.viewType);
     ctxs.push_back(std::move(ctx));
   }
 

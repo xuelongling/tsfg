@@ -140,6 +140,8 @@ pub const R06Runtime = struct {
     pub const spanLen = array_ops.spanLen;
     pub const spanGet = array_ops.spanGet;
     pub fn spanSet(self: *R06Runtime, sp: *GcObject, idx: u32, val: TsfgVal) RuntimeError!void { return array_ops.spanSet(self, sp, idx, val); }
+    pub const spanGetUnchecked = array_ops.spanGetUnchecked;
+    pub fn spanSetUnchecked(self: *R06Runtime, sp: *GcObject, idx: u32, val: TsfgVal) RuntimeError!void { return array_ops.spanSetUnchecked(self, sp, idx, val); }
     pub const spanRelease = array_ops.spanRelease;
     pub fn allocEnv(self: *R06Runtime, slot_count: u32, parent_slot: *?*GcObject) RuntimeError!*GcObject { return array_ops.allocEnv(self, slot_count, parent_slot); }
     pub const envGet = array_ops.envGet;

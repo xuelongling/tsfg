@@ -518,6 +518,9 @@ typedef struct TsfgHostApi {
   TsfgScratchSpan (*arena_alloc_span)(void *eng, uint16_t elem_tag, uint32_t len, uint32_t is_mut);
   TsfgVal         (*arena_span_get)(void *eng, TsfgScratchSpan span, uint32_t idx);
   void            (*arena_span_set)(void *eng, TsfgScratchSpan span, uint32_t idx, TsfgVal val);
+  int32_t         (*span_is_mutable)(void *eng, void *span_obj);
+  TsfgVal         (*span_get_unchecked)(void *eng, void *span_obj, uint32_t idx);
+  void            (*span_set_unchecked)(void *eng, void *span_obj, uint32_t idx, TsfgVal val);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
@@ -625,6 +628,9 @@ void tsfg_rt_span_release(void *eng, void *span_obj) { if (g_host_api) g_host_ap
 uint32_t tsfg_rt_span_len(void *eng, void *span_obj) { return g_host_api ? g_host_api->span_len(eng, span_obj) : 0u; }
 TsfgVal tsfg_rt_span_get(void *eng, void *span_obj, uint32_t idx) { TsfgVal u = {0,0,0,0}; return g_host_api ? g_host_api->span_get(eng, span_obj, idx) : u; }
 void tsfg_rt_span_set(void *eng, void *span_obj, uint32_t idx, TsfgVal val) { if (g_host_api) g_host_api->span_set(eng, span_obj, idx, val); }
+int32_t tsfg_rt_span_is_mutable(void *eng, void *span_obj) { return g_host_api ? g_host_api->span_is_mutable(eng, span_obj) : 0; }
+TsfgVal tsfg_rt_span_get_unchecked(void *eng, void *span_obj, uint32_t idx) { TsfgVal u = {0,0,0,0}; return g_host_api ? g_host_api->span_get_unchecked(eng, span_obj, idx) : u; }
+void tsfg_rt_span_set_unchecked(void *eng, void *span_obj, uint32_t idx, TsfgVal val) { if (g_host_api) g_host_api->span_set_unchecked(eng, span_obj, idx, val); }
 
 void *tsfg_rt_alloc_string_u16(void *eng, const uint16_t *units, uint32_t len) { return g_host_api ? g_host_api->alloc_string_u16(eng, units, len) : NULL; }
 uint32_t tsfg_rt_string_len(void *str) { return g_host_api ? g_host_api->string_len(str) : 0u; }

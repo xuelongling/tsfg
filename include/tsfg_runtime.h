@@ -181,6 +181,9 @@ void tsfg_rt_span_release(TsfgEngineHandle eng, void* span_obj);
 uint32_t tsfg_rt_span_len(TsfgEngineHandle eng, void* span_obj);
 TsfgVal tsfg_rt_span_get(TsfgEngineHandle eng, void* span_obj, uint32_t idx);
 void tsfg_rt_span_set(TsfgEngineHandle eng, void* span_obj, uint32_t idx, TsfgVal val);
+int32_t tsfg_rt_span_is_mutable(TsfgEngineHandle eng, void* span_obj);
+TsfgVal tsfg_rt_span_get_unchecked(TsfgEngineHandle eng, void* span_obj, uint32_t idx);
+void tsfg_rt_span_set_unchecked(TsfgEngineHandle eng, void* span_obj, uint32_t idx, TsfgVal val);
 
 void* tsfg_rt_alloc_string_u16(TsfgEngineHandle eng, const uint16_t* units, uint32_t len);
 uint32_t tsfg_rt_string_len(void* str);
@@ -350,6 +353,9 @@ typedef struct TsfgHostApi {
     TsfgScratchSpan (*arena_alloc_span)(TsfgEngineHandle eng, uint16_t elem_tag, uint32_t len, uint32_t is_mut);
     TsfgVal         (*arena_span_get)(TsfgEngineHandle eng, TsfgScratchSpan span, uint32_t idx);
     void            (*arena_span_set)(TsfgEngineHandle eng, TsfgScratchSpan span, uint32_t idx, TsfgVal val);
+    int32_t         (*span_is_mutable)(TsfgEngineHandle eng, void* span_obj);
+    TsfgVal         (*span_get_unchecked)(TsfgEngineHandle eng, void* span_obj, uint32_t idx);
+    void            (*span_set_unchecked)(TsfgEngineHandle eng, void* span_obj, uint32_t idx, TsfgVal val);
 } TsfgHostApi;
 
 #ifdef __cplusplus

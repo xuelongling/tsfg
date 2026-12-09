@@ -53,6 +53,9 @@ const tsfg_rt_alloc_span = rt.tsfg_rt_alloc_span;
 const tsfg_rt_span_len = rt.tsfg_rt_span_len;
 const tsfg_rt_span_get = rt.tsfg_rt_span_get;
 const tsfg_rt_span_set = rt.tsfg_rt_span_set;
+const tsfg_rt_span_is_mutable = rt.tsfg_rt_span_is_mutable;
+const tsfg_rt_span_get_unchecked = rt.tsfg_rt_span_get_unchecked;
+const tsfg_rt_span_set_unchecked = rt.tsfg_rt_span_set_unchecked;
 const tsfg_rt_span_release = rt.tsfg_rt_span_release;
 const tsfg_rt_alloc_string_u16 = rt.tsfg_rt_alloc_string_u16;
 const tsfg_rt_string_len = rt.tsfg_rt_string_len;
@@ -565,5 +568,92 @@ test "S1 Epoch-Guarded Scratch Arena negative traps: stale marks, managed tags/v
     const oom_slot = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 0, 1);
     try std.testing.expectEqual(@as(u64, 0), oom_slot.born_gen);
     try std.testing.expectEqual(TRAP_OOM, tsfg_rt_get_trap(h));
+}
+
+test "S1 ValueArena exact active_marks stack: expired outer mark stays TRAP_SPAN_EXPIRED after 100 inner cycles while active outer mark remains valid" {
+    const alloc = std.testing.allocator;
+    const schema = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 4096, 1, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+
+    tsfg_rt_reset_call(h, 1000, 32);
+    const m_active_outer = tsfg_rt_arena_mark(h);
+    const s_outer = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 4, 1);
+    tsfg_rt_arena_span_set(h, s_outer, 0, TsfgVal.fromI32(1234));
+
+    const m_branch = tsfg_rt_arena_mark(h);
+    const s_branch = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 2, 1);
+    tsfg_rt_arena_span_set(h, s_branch, 0, TsfgVal.fromI32(5678));
+    const m_expired_outer = tsfg_rt_arena_mark(h);
+    _ = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 2, 1);
+
+    // Rewinding to m_branch permanently invalidates both m_branch and m_expired_outer.
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_arena_rewind(h, m_branch));
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+
+    // Run 100 inner mark/alloc/rewind cycles (far beyond the old 32-entry FIFO buffer!).
+    for (0..100) |cycle| {
+        const m_inner = tsfg_rt_arena_mark(h);
+        const s_inner = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 2, 1);
+        try std.testing.expect(s_inner.born_gen != 0);
+        tsfg_rt_arena_span_set(h, s_inner, 0, TsfgVal.fromI32(@intCast(cycle)));
+        try std.testing.expectEqual(@as(i32, @intCast(cycle)), tsfg_rt_arena_span_get(h, s_inner, 0).asI32());
+        try std.testing.expectEqual(TRAP_NONE, tsfg_rt_arena_rewind(h, m_inner));
+    }
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+
+    // Re-allocate beyond m_expired_outer's old offset/slot_count so geometry alone cannot distinguish it.
+    _ = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 2, 1);
+    _ = tsfg_rt_arena_alloc_span(h, core_rt.TAG_I32, 2, 1);
+
+    // Expired marks MUST still deterministically trap TRAP_SPAN_EXPIRED after 100 inner cycles.
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_arena_rewind(h, m_expired_outer));
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+
+    tsfg_rt_reset_call(h, 1000, 32);
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_arena_rewind(h, m_branch));
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+
+    // The still-active outer mark and outer span remain completely valid!
+    tsfg_rt_reset_call(h, 1000, 32);
+    try std.testing.expectEqual(@as(i32, 1234), tsfg_rt_arena_span_get(h, s_outer, 0).asI32());
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_arena_rewind(h, m_active_outer));
+    try std.testing.expectEqual(@as(usize, 0), tsfg_rt_arena_used_bytes(h));
+
+    // Rewinding m_active_outer a second time MUST trap TRAP_SPAN_EXPIRED.
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_arena_rewind(h, m_active_outer));
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+}
+
+test "S5 C-ABI tsfg_rt_span_is_mutable / span_get_unchecked / span_set_unchecked and TsfgHostApi tail" {
+    const alloc = std.testing.allocator;
+    const schema = "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 4096, 1, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+
+    tsfg_rt_reset_call(h, 1000, 32);
+    const arr = tsfg_rt_alloc_array(h, 4).?;
+    _ = tsfg_rt_array_push(h, arr, TsfgVal.fromI32(10));
+    const sp_ro = tsfg_rt_alloc_span(h, arr, 1, 3, 0).?;
+    const sp_mut = tsfg_rt_alloc_span(h, arr, 1, 3, 1).?;
+
+    try std.testing.expectEqual(@as(i32, 0), tsfg_rt_span_is_mutable(h, sp_ro));
+    try std.testing.expectEqual(@as(i32, 1), tsfg_rt_span_is_mutable(h, sp_mut));
+    try std.testing.expectEqual(@as(i32, 0), rt.HOST_API_TABLE.span_is_mutable(h, sp_ro));
+    try std.testing.expectEqual(@as(i32, 1), rt.HOST_API_TABLE.span_is_mutable(h, sp_mut));
+
+    tsfg_rt_span_set_unchecked(h, sp_mut, 0, TsfgVal.fromI32(77));
+    rt.HOST_API_TABLE.span_set_unchecked(h, sp_mut, 2, TsfgVal.fromI32(99));
+    try std.testing.expectEqual(@as(i32, 77), tsfg_rt_span_get_unchecked(h, sp_ro, 0).asI32());
+    try std.testing.expectEqual(@as(i32, 99), rt.HOST_API_TABLE.span_get_unchecked(h, sp_mut, 2).asI32());
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+
+    // Released span traps TRAP_SPAN_EXPIRED on span_is_mutable.
+    tsfg_rt_span_release(h, sp_ro);
+    try std.testing.expectEqual(@as(i32, 0), tsfg_rt_span_is_mutable(h, sp_ro));
+    try std.testing.expectEqual(TRAP_SPAN_EXPIRED, tsfg_rt_get_trap(h));
+    tsfg_rt_span_release(h, sp_mut);
 }
 

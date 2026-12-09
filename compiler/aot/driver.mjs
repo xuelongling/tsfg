@@ -20,7 +20,7 @@ export {
  */
 export function compileTsToUnifiedArtifacts(sourceText, opts = {}) {
   const totalStartNs = process.hrtime.bigint();
-  const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev);
+  const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev || opts.fastLink);
   if (fastDevLink && (opts.forbidFastDev || opts.profile === 'release')) {
     throw new TypeError('tsfg-aot: --fast-dev / fastDevLink is forbidden with release profile or release packaging');
   }
