@@ -48,8 +48,8 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
     b.setInsertionPointToStart(blk);
     mlir::Value eng = blk->getArgument(0);
     for (size_t i = 0; i < prog.functions.size(); ++i) {
+      if (!shouldEmitFn(static_cast<uint32_t>(i))) continue;
       const auto &hf = prog.functions[i];
-      if (hf.kind == "gpu_kernel") continue;
       auto it = fnSymById.find(hf.id);
       if (it == fnSymById.end()) continue;
       auto fnAddrOp = TsfgFnAddrOp::create(b, loc, mlir::TypeRange{ptrTy}, mlir::ValueRange{});
@@ -63,7 +63,17 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
       if (fit != prog.fnIndexById.end() && prog.functions[fit->second].body.empty()) continue;
       auto it = fnSymById.find(initId);
       if (it == fnSymById.end()) continue;
-      auto st = callFuncRet(it->second, i32Ty, {eng, cNullPtr(), cNullPtr(), cI32(0), tmpOut});
+      mlir::Value st;
+      if (fit != prog.fnIndexById.end() && !shouldEmitFn(static_cast<uint32_t>(fit->second))) {
+        auto callOp = TsfgCallHotOp::create(
+            b, loc, mlir::TypeRange{i32Ty},
+            mlir::ValueRange{eng, cNullPtr(), cNullPtr(), cI32(0), tmpOut});
+        callOp->setAttr("fn_id", b.getI32IntegerAttr(static_cast<int32_t>(fit->second)));
+        callOp->setAttr("target_sym", b.getStringAttr(it->second));
+        st = callOp->getResult(0);
+      } else {
+        st = callFuncRet(it->second, i32Ty, {eng, cNullPtr(), cNullPtr(), cI32(0), tmpOut});
+      }
       auto bad = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ne, st, cI32(0));
       auto *abortB = new mlir::Block();
       auto *nextB = new mlir::Block();
@@ -76,11 +86,11 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
     }
     mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{cI32(0)});
 
-    // 2. Emit stable `TsfgHotNativeFn` aliases (`tsfg_hot_<exportName>`) for every exported CPU function!
+    // 2. Emit stable `TsfgHotNativeFn` aliases (`tsfg_hot_<exportName>`) for emitted exported CPU functions!
     for (const auto &[expName, targetId] : prog.exports) {
       auto fit = prog.fnIndexById.find(targetId);
       if (fit == prog.fnIndexById.end()) continue;
-      if (prog.functions[fit->second].kind == "gpu_kernel") continue;
+      if (!shouldEmitFn(static_cast<uint32_t>(fit->second))) continue;
       auto it = fnSymById.find(targetId);
       if (it == fnSymById.end()) continue;
       std::string aliasSym = "tsfg_hot_" + sanitizeSym(expName);
@@ -117,8 +127,8 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
       llvm::SmallVector<mlir::Block *, 64> caseBlks;
       llvm::SmallVector<mlir::ValueRange, 64> caseOperands;
       for (size_t i = 0; i < prog.functions.size(); ++i) {
+        if (!shouldEmitFn(static_cast<uint32_t>(i))) continue;
         const auto &hf = prog.functions[i];
-        if (hf.kind == "gpu_kernel") continue;
         auto it = fnSymById.find(hf.id);
         if (it == fnSymById.end()) continue;
         auto *caseBlk = new mlir::Block();
@@ -176,15 +186,17 @@ void MlirModuleBuilder::lowerTsfgDomainOps() {
 }
 
 bool MlirModuleBuilder::run(AotEmitResult &out) {
+  if (!computeEmitFnMask()) return false;
+
   declareRuntimeSymbols();
   emitTsfgRtStrEqHelper();
   emitStrictEqHelper();
   emitValToStringHelper();
 
-  // Lower every non-GPU function to MLIR.
+  // Lower every selected non-GPU function to MLIR while preserving frozen module fn_id & global slots.
   for (size_t i = 0; i < prog.functions.size(); ++i) {
+    if (!shouldEmitFn(static_cast<uint32_t>(i))) continue;
     const auto &hf = prog.functions[i];
-    if (hf.kind == "gpu_kernel") continue;
     FnLowerer fl(*this, hf, static_cast<uint32_t>(i));
     if (!fl.build() || !error.empty()) {
       if (error.empty()) error = "[unified-mlir-build] failed lowering function '" + hf.name + "'";
@@ -214,6 +226,13 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   }
 
   // Build metadata table for drivers/callers.
+  llvm::json::Array emittedFnIndices;
+  llvm::json::Array emittedFnIds;
+  for (size_t i = 0; i < prog.functions.size(); ++i) {
+    if (!shouldEmitFn(static_cast<uint32_t>(i))) continue;
+    emittedFnIndices.push_back(static_cast<int64_t>(i));
+    emittedFnIds.push_back(prog.functions[i].id);
+  }
   llvm::json::Object exportsObj;
   for (const auto &[expName, targetId] : prog.exports) {
     auto fit = prog.fnIndexById.find(targetId);
@@ -227,6 +246,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
         {"functionId", hf.id},
         {"sym", fnSymById[hf.id]},
         {"hotSym", "tsfg_hot_" + sanitizeSym(expName)},
+        {"emitted", shouldEmitFn(static_cast<uint32_t>(fit->second))},
         {"paramCount", static_cast<int64_t>(hf.params.size())},
         {"paramTypes", std::move(pTypes)},
         {"returnType", hf.returnType},
@@ -244,6 +264,10 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
       {"abiHash", prog.abiHash},
       {"staticSchemaHash", prog.staticSchemaHash},
       {"globalCount", static_cast<int64_t>(totalGlobals)},
+      {"partialEmit", isPartialEmit},
+      {"totalFunctionCount", static_cast<int64_t>(prog.functions.size())},
+      {"emittedFnIndices", std::move(emittedFnIndices)},
+      {"emittedFnIds", std::move(emittedFnIds)},
       {"exports", std::move(exportsObj)},
   };
 

@@ -248,6 +248,9 @@ async function listFilesRecursive(dir, relBase = '') {
  * Assemble a complete standalone Linux x86_64 GNU Product SDK in `outDir`.
  */
 export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
+  if (opts.fastDev || opts.fastDevLink || opts.fastLink) {
+    throw new Error('linux-sdk: --fast-dev is forbidden in release Linux SDK packaging');
+  }
   const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-linux-x64-sdk'));
   await rm(sdkDir, { recursive: true, force: true });
   for (const sub of ['bin', 'lib', 'include', 'stdlib', 'compiler', 'tooling', 'contracts', 'eng']) {
@@ -364,6 +367,9 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.argv.includes('--fast-dev') || process.argv.includes('--fast-link')) {
+    throw new Error('linux-sdk: --fast-dev is forbidden in release Linux SDK packaging');
+  }
   const outIdx = process.argv.indexOf('--out');
   const outDir = outIdx >= 0 ? process.argv[outIdx + 1] : undefined;
   const res = await buildLinuxX64ProductSdk(outDir);

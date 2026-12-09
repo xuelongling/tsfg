@@ -12,6 +12,7 @@ import { sha256, WINDOWS_X64_TARGET } from './tsfg-identity.mjs';
 import { emitNativePatch } from './protocols.mjs';
 import { runR07OptimizationPipeline } from './tsfg-dialect.mjs';
 import { resolveClangClExe, resolveLldLinkExe } from './tsfg-paths.mjs';
+import { buildTimingsMs } from './ts-driver.mjs';
 
 const RUNTIME_CALLBACK_STRUCT = `%struct.R07RtCallbacks = type {
   ptr, ; 0: fn(rt, type_id, scalars, edges) -> ptr (gc_alloc)
@@ -268,12 +269,16 @@ export function lowerTsfgDialectToLlvm(pipelineResult, opts = {}) {
  *   5. Sealed R04 `.tpatch` envelope binding DLL SHA-256 + AOT GC StackMaps
  */
 export async function compileTsfgPatchDll(dialectMod, outDir, opts = {}) {
+  const totalStartNs = process.hrtime.bigint();
+  const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev);
   const tag = opts.tag ?? 'r07_patch';
-  const optLevel = opts.optLevel ?? 'O2';
+  const optLevel = fastDevLink ? 'O0' : (opts.optLevel ?? 'O2');
+  const emitPdb = fastDevLink ? false : Boolean(opts.emitPdb);
   const codeVersion = opts.codeVersion ?? 1;
   const codeId = opts.codeId ?? 1001;
 
   await mkdir(outDir, { recursive: true });
+  const codegenStartNs = process.hrtime.bigint();
   const pipeline = runR07OptimizationPipeline(dialectMod, { optLevel });
   const llvmIr = lowerTsfgDialectToLlvm(pipeline, { codeId, codeVersion });
 
@@ -287,23 +292,27 @@ export async function compileTsfgPatchDll(dialectMod, outDir, opts = {}) {
   const clangCl = resolveClangClExe(opts.clangCl);
   const lldLink = resolveLldLinkExe(opts.lldLink);
   const optFlag = optLevel === 'O0' ? '/Od' : '/O2';
-  const debugFlags = opts.emitPdb ? ['/Zi', `/Fd${path.join(outDir, `${tag}.compiler.pdb`)}`] : [];
+  const debugFlags = emitPdb ? ['/Zi', `/Fd${path.join(outDir, `${tag}.compiler.pdb`)}`] : [];
   const cc = spawnSync(clangCl, ['/c', optFlag, ...debugFlags, '-x', 'ir', llPath, `/Fo${objPath}`], {
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
   });
   if (cc.status !== 0) throw new Error(`r07 clang-cl failed:\n${cc.stderr.toString('utf8')}`);
+  const codegenEndNs = process.hrtime.bigint();
 
+  const linkStartNs = process.hrtime.bigint();
   const pdbPath = path.join(outDir, `${tag}.pdb`);
   const linkFlags = ['/DLL', '/NOENTRY', '/MACHINE:X64', `/OUT:${dllPath}`];
-  if (opts.emitPdb) {
-    linkFlags.push('/DEBUG:FULL', `/PDB:${pdbPath}`, '/PDBALTPATH:%_PDB%');
-  }
+  const linkModeFlags = fastDevLink
+    ? ['/DEBUG:NONE', '/INCREMENTAL:NO', '/OPT:NOREF', '/OPT:NOICF']
+    : (emitPdb ? ['/DEBUG:FULL', `/PDB:${pdbPath}`, '/PDBALTPATH:%_PDB%'] : []);
+  linkFlags.push(...linkModeFlags);
   const ld = spawnSync(lldLink, [...linkFlags, objPath], {
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
   });
   if (ld.status !== 0) throw new Error(`r07 lld-link /DLL failed:\n${ld.stderr.toString('utf8')}`);
+  const linkEndNs = process.hrtime.bigint();
 
   const dllBytes = await readFile(dllPath);
   const dllSha = `sha256:${createHash('sha256').update(dllBytes).digest('hex')}`;
@@ -329,15 +338,24 @@ export async function compileTsfgPatchDll(dialectMod, outDir, opts = {}) {
   });
   await writeFile(tpatchPath, patch.bytes);
 
+  const stageTimingsNs = {
+    mlirLlvmCodegenNs: codegenEndNs - codegenStartNs,
+    lldLinkNs: linkEndNs - linkStartNs,
+    totalNs: process.hrtime.bigint() - totalStartNs,
+  };
   return {
     audit: pipeline.audit,
     dllBytes,
     dllPath,
     dllSha,
+    fastDevLink,
+    linkModeFlags,
     llPath,
     llvmIr,
     objPath,
     patch,
     tpatchPath,
+    stageTimingsNs,
+    timingsMs: buildTimingsMs(stageTimingsNs),
   };
 }

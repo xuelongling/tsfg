@@ -258,6 +258,140 @@ bool MlirModuleBuilder::fnExpectsEnvParam(uint32_t idx) const {
   return idx < fnNeedsEnvParam.size() ? fnNeedsEnvParam[idx] : false;
 }
 
+static void collectClosureTargetIdsInExpr(const HirExpr *e, std::vector<std::string> &out) {
+  if (!e) return;
+  if (e->kind == "closure" && !e->target.empty()) {
+    out.push_back(e->target);
+  }
+  collectClosureTargetIdsInExpr(e->left.get(), out);
+  collectClosureTargetIdsInExpr(e->right.get(), out);
+  collectClosureTargetIdsInExpr(e->cond.get(), out);
+  collectClosureTargetIdsInExpr(e->thenExpr.get(), out);
+  collectClosureTargetIdsInExpr(e->elseExpr.get(), out);
+  collectClosureTargetIdsInExpr(e->receiver.get(), out);
+  for (const auto &a : e->args) collectClosureTargetIdsInExpr(a.get(), out);
+  for (const auto &p : e->props) collectClosureTargetIdsInExpr(p.value.get(), out);
+}
+
+static void collectClosureTargetIdsInStmt(const HirStmt &s, std::vector<std::string> &out) {
+  collectClosureTargetIdsInExpr(s.expr.get(), out);
+  if (s.init) collectClosureTargetIdsInStmt(*s.init, out);
+  collectClosureTargetIdsInExpr(s.cond.get(), out);
+  collectClosureTargetIdsInExpr(s.update.get(), out);
+  for (const auto &st : s.thenStmts) collectClosureTargetIdsInStmt(st, out);
+  for (const auto &st : s.elseStmts) collectClosureTargetIdsInStmt(st, out);
+  for (const auto &st : s.body) collectClosureTargetIdsInStmt(st, out);
+  for (const auto &cs : s.cases) {
+    collectClosureTargetIdsInExpr(cs.test.get(), out);
+    for (const auto &st : cs.body) collectClosureTargetIdsInStmt(st, out);
+  }
+  for (const auto &st : s.catchBody) collectClosureTargetIdsInStmt(st, out);
+  for (const auto &st : s.finallyBody) collectClosureTargetIdsInStmt(st, out);
+}
+
+bool MlirModuleBuilder::computeEmitFnMask() {
+  const size_t n = prog.functions.size();
+  emitFnMask.assign(n, false);
+  if (opts.emitOnlyFnIds.empty()) {
+    isPartialEmit = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (prog.functions[i].kind != "gpu_kernel") emitFnMask[i] = true;
+    }
+    return true;
+  }
+
+  isPartialEmit = true;
+  for (const auto &rawTok : opts.emitOnlyFnIds) {
+    llvm::StringRef tok = llvm::StringRef(rawTok).trim();
+    if (tok.empty()) continue;
+    bool matched = false;
+    // 1. Exact HIR function ID match.
+    if (auto it = fnIdxById.find(tok.str()); it != fnIdxById.end()) {
+      if (prog.functions[it->second].kind != "gpu_kernel") {
+        emitFnMask[it->second] = true;
+        matched = true;
+      }
+    }
+    // 2. Exact exported function name match.
+    if (!matched) {
+      if (auto expIt = prog.exports.find(tok.str()); expIt != prog.exports.end()) {
+        if (auto fit = fnIdxById.find(expIt->second); fit != fnIdxById.end()) {
+          if (prog.functions[fit->second].kind != "gpu_kernel") {
+            emitFnMask[fit->second] = true;
+            matched = true;
+          }
+        }
+      }
+    }
+    // 3. Function name, friendly key (`get:`/`set:`/`static:`), or `Class.method` match.
+    if (!matched) {
+      for (size_t i = 0; i < n; ++i) {
+        const auto &hf = prog.functions[i];
+        if (hf.kind == "gpu_kernel") continue;
+        bool nameHit = (hf.name == tok);
+        if (!nameHit && hf.kind == "getter" && tok == ("get:" + hf.name)) nameHit = true;
+        if (!nameHit && hf.kind == "setter" && tok == ("set:" + hf.name)) nameHit = true;
+        if (!nameHit && hf.kind == "static_method" && tok == ("static:" + hf.name)) nameHit = true;
+        if (!nameHit && !hf.ownerClass.empty() && tok == (hf.ownerClass + "." + hf.name)) nameHit = true;
+        if (nameHit) {
+          emitFnMask[i] = true;
+          matched = true;
+        }
+      }
+    }
+    // 4. Fallback: numeric pinned fn_id index (`0 .. N-1`).
+    if (!matched) {
+      uint32_t parsedIdx = 0;
+      if (!tok.getAsInteger(10, parsedIdx) && parsedIdx < n &&
+          prog.functions[parsedIdx].kind != "gpu_kernel") {
+        emitFnMask[parsedIdx] = true;
+        matched = true;
+      }
+    }
+    if (!matched) {
+      error = "[unified-mlir-filter] --emit-only-fn-ids target '" + tok.str() + "' not found in module";
+      return false;
+    }
+  }
+
+  // Transitively include nested closures and nested inner functions owned by emitted functions.
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (size_t i = 0; i < n; ++i) {
+      const auto &hf = prog.functions[i];
+      if (hf.kind == "gpu_kernel") continue;
+      if (!emitFnMask[i] && !hf.parentFnId.empty()) {
+        auto pit = fnIdxById.find(hf.parentFnId);
+        if (pit != fnIdxById.end() && emitFnMask[pit->second]) {
+          emitFnMask[i] = true;
+          changed = true;
+        }
+      }
+      if (emitFnMask[i]) {
+        std::vector<std::string> closureTargets;
+        for (const auto &st : hf.body) collectClosureTargetIdsInStmt(st, closureTargets);
+        for (const auto &cid : closureTargets) {
+          auto cit = fnIdxById.find(cid);
+          if (cit != fnIdxById.end() && !emitFnMask[cit->second] &&
+              prog.functions[cit->second].kind == "closure") {
+            emitFnMask[cit->second] = true;
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool MlirModuleBuilder::shouldEmitFn(uint32_t idx) const {
+  if (idx >= prog.functions.size()) return false;
+  if (prog.functions[idx].kind == "gpu_kernel") return false;
+  if (!isPartialEmit) return true;
+  return idx < emitFnMask.size() && emitFnMask[idx];
+}
+
 MlirModuleBuilder::MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &o, mlir::MLIRContext &c)
     : prog(p), opts(o), ctx(c), b(&c), loc(b.getUnknownLoc()),
       module(mlir::ModuleOp::create(b.getUnknownLoc())),

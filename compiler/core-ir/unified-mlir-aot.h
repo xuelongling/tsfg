@@ -30,6 +30,7 @@ struct AotEmitOptions {
   int optLevel = 2; // 0 = -O0 debug, 2 = -O2 release
   bool useHotCalls = true;
   uint64_t codeIdBase = 1000;
+  std::vector<std::string> emitOnlyFnIds; // Empty = emit full module; non-empty = pinned fn_id partial emit
 };
 
 struct AotEmitResult {

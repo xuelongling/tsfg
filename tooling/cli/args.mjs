@@ -5,24 +5,24 @@ import { WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
 
 export const HELP_TEXT =
   'Usage: tsfgc <command> [options]\n' +
-  '  build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release]\n' +
+  '  build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--timings] [--report <path>]\n' +
   '  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]\n' +
-  '  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--run] [--args a,b] [--fuel N]\n' +
+  '  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n' +
   '  inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg|.d.ts>\n' +
   '  lsp              Start JSON-RPC 2.0 tsfg-lsp over stdio\n' +
   '  dap              Start Debug Adapter Protocol tsfg-dap over stdio\n' +
-  '  service [--watch <file.ts>] [--tier bytecode|native]  Start CompilerService / live hot-reload daemon\n' +
+  '  service [--watch <file.ts>] [--tier bytecode|native|three_phase] [--fast-link] [--timings]  Start CompilerService / live hot-reload daemon\n' +
   '  version          Print toolchain version and contractSetId\n' +
   '\nExit codes: 0 = ok, 2 = usage / compile / argument / runtime trap or exception failure.\n';
 
 export const SUBCOMMAND_HELP = Object.freeze({
   lsp: 'Usage: tsfgc lsp  (JSON-RPC 2.0 Language Server over stdio)\n',
   dap: 'Usage: tsfgc dap  (Debug Adapter Protocol server over stdio)\n',
-  service: 'Usage: tsfgc service [--watch <file.ts>] [--tier bytecode|native]\n',
+  service: 'Usage: tsfgc service [--watch <file.ts>] [--tier bytecode|native|three_phase] [--fast-link] [--timings]\n',
   inspect: 'Usage: tsfgc inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg|.d.ts>\n',
-  build: 'Usage: tsfgc build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release]\n',
+  build: 'Usage: tsfgc build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--timings] [--report <path>]\n',
   run: 'Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]\n',
-  aot: 'Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--run] [--args a,b] [--fuel N]\n',
+  aot: 'Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n',
 });
 
 export function requireOptionValue(cmd, argv, idx) {
@@ -60,12 +60,16 @@ export function parseTsfgcArgs(rawArgs) {
     }
     let watchFile = null;
     let tier = 'bytecode';
+    let fastLink = false;
+    let timings = false;
     for (let i = 1; i < rawArgs.length; i++) {
       if (rawArgs[i] === '--watch') { watchFile = requireOptionValue('service', rawArgs, i); i++; }
       else if (rawArgs[i] === '--tier') { tier = requireOptionValue('service', rawArgs, i); i++; }
+      else if (rawArgs[i] === '--fast-link') fastLink = true;
+      else if (rawArgs[i] === '--timings') timings = true;
       else throw new TypeError(`tsfgc service usage: unknown option '${rawArgs[i]}'`);
     }
-    return { kind: 'service', watchFile, tier };
+    return { kind: 'service', watchFile, tier, fastLink, timings };
   }
   if (subcmd === 'inspect') {
     const file = rawArgs[1];
@@ -82,8 +86,8 @@ export function parseTsfgcArgs(rawArgs) {
     }
     const projectDir = rawArgs[1] && !rawArgs[1].startsWith('-') ? rawArgs[1] : '.';
     const startIdx = rawArgs[1] && !rawArgs[1].startsWith('-') ? 2 : 1;
-    /** @type {{ clean: boolean, emitAot: boolean, profile: string, aotMode: string, outDir?: string, cacheDir?: string }} */
-    const opts = { clean: false, emitAot: false, profile: 'release', aotMode: 'exe' };
+    /** @type {{ clean: boolean, emitAot: boolean, profile: string, aotMode: string, outDir?: string, cacheDir?: string, timings: boolean, reportPath?: string }} */
+    const opts = { clean: false, emitAot: false, profile: 'release', aotMode: 'exe', timings: false };
     for (let i = startIdx; i < rawArgs.length; i++) {
       if (rawArgs[i] === '--clean') opts.clean = true;
       else if (rawArgs[i] === '--aot') opts.emitAot = true;
@@ -91,6 +95,11 @@ export function parseTsfgcArgs(rawArgs) {
       else if (rawArgs[i] === '--cache') { opts.cacheDir = requireOptionValue('build', rawArgs, i); i++; }
       else if (rawArgs[i] === '--profile') { opts.profile = requireOptionValue('build', rawArgs, i); i++; }
       else if (rawArgs[i] === '--mode') { opts.aotMode = requireOptionValue('build', rawArgs, i); i++; }
+      else if (rawArgs[i] === '--timings') opts.timings = true;
+      else if (rawArgs[i] === '--report') { opts.reportPath = path.resolve(requireOptionValue('build', rawArgs, i)); i++; }
+      else if (rawArgs[i] === '--fast-dev' || rawArgs[i] === '--fast-link') {
+        throw new TypeError(`tsfgc build: ${rawArgs[i]} is forbidden in release/project packaging builds`);
+      }
       else if (rawArgs[i] === '--help' || rawArgs[i] === '-h') {
         return { kind: 'help', text: SUBCOMMAND_HELP.build, exitCode: 0 };
       } else {
@@ -137,15 +146,25 @@ export function parseTsfgcArgs(rawArgs) {
       return { kind: 'help', text: SUBCOMMAND_HELP.aot, exitCode: 0 };
     }
     if (!tsFile || tsFile.startsWith('-')) throw new TypeError('tsfgc aot usage: .ts file path required');
-    /** @type {{ isFile: boolean, target: string, entry: string, entries?: string[], mode: string, outPath?: string, profile: string, args: string[], fuel?: number, run: boolean }} */
-    const aotOpts = { isFile: true, target: WINDOWS_X64_TARGET.target, entry: 'main', mode: 'exe', profile: 'release', args: [], run: false };
+    /** @type {{ isFile: boolean, target: string, entry: string, entries?: string[], mode: string, outPath?: string, profile: string, args: string[], fuel?: number, run: boolean, fastDevLink: boolean, emitOnlyFnIds?: string[], timings: boolean, reportPath?: string }} */
+    const aotOpts = { isFile: true, target: WINDOWS_X64_TARGET.target, entry: 'main', mode: 'exe', profile: 'release', args: [], run: false, fastDevLink: false, timings: false };
+    let explicitProfile = false;
     for (let i = 2; i < rawArgs.length; i++) {
       if (rawArgs[i] === '--target') { aotOpts.target = requireOptionValue('aot', rawArgs, i); i++; }
       else if (rawArgs[i] === '--entry') { aotOpts.entry = requireOptionValue('aot', rawArgs, i); i++; }
       else if (rawArgs[i] === '--entries') { aotOpts.entries = requireOptionValue('aot', rawArgs, i).split(',').filter(Boolean); i++; }
       else if (rawArgs[i] === '--mode') { aotOpts.mode = requireOptionValue('aot', rawArgs, i); i++; }
       else if (rawArgs[i] === '--out') { aotOpts.outPath = path.resolve(requireOptionValue('aot', rawArgs, i)); i++; }
-      else if (rawArgs[i] === '--profile') { aotOpts.profile = requireOptionValue('aot', rawArgs, i); i++; }
+      else if (rawArgs[i] === '--profile') { aotOpts.profile = requireOptionValue('aot', rawArgs, i); explicitProfile = true; i++; }
+      else if (rawArgs[i] === '--fast-dev') aotOpts.fastDevLink = true;
+      else if (rawArgs[i] === '--emit-only-fn-ids') {
+        aotOpts.emitOnlyFnIds = requireOptionValue('aot', rawArgs, i).split(',').map((s) => s.trim()).filter(Boolean);
+        i++;
+      } else if (rawArgs[i].startsWith('--emit-only-fn-ids=')) {
+        aotOpts.emitOnlyFnIds = rawArgs[i].slice(19).split(',').map((s) => s.trim()).filter(Boolean);
+      }
+      else if (rawArgs[i] === '--timings') aotOpts.timings = true;
+      else if (rawArgs[i] === '--report') { aotOpts.reportPath = path.resolve(requireOptionValue('aot', rawArgs, i)); i++; }
       else if (rawArgs[i] === '--args') { aotOpts.args = requireOptionValue('aot', rawArgs, i).split(',').filter(Boolean); i++; }
       else if (rawArgs[i] === '--fuel') { aotOpts.fuel = Number(requireOptionValue('aot', rawArgs, i)); i++; }
       else if (rawArgs[i] === '--run') aotOpts.run = true;
@@ -154,6 +173,12 @@ export function parseTsfgcArgs(rawArgs) {
       } else {
         throw new TypeError(`tsfgc aot usage: unknown option '${rawArgs[i]}'`);
       }
+    }
+    if (aotOpts.fastDevLink) {
+      if (explicitProfile && aotOpts.profile === 'release') {
+        throw new TypeError('tsfgc aot: --fast-dev cannot be combined with --profile release');
+      }
+      if (!explicitProfile) aotOpts.profile = 'debug';
     }
     return { kind: 'aot', tsFile, aotOpts };
   }

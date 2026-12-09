@@ -25,6 +25,12 @@ function compareReproBytes(member, left, right, issueCode = "member-mismatch") {
 }
 
 export function validateReproOptions(options) {
+  if (options.has("--fast-dev") || options.has("--fast-link")) {
+    throw new ConfigurationError(
+      "--fast-dev is forbidden in repro-check release verification",
+      "forbidden-fast-dev",
+    );
+  }
   const target = options.get("--target");
   const profile = options.get("--profile");
   const producerA = options.get("--producer-a");
