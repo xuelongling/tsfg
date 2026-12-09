@@ -200,6 +200,7 @@ export function generateTsfgRtExeHarnessC(aotMeta, defaultEntry) {
   const decls = [];
   const cases = [];
   for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
+    if (info?.emitted === false) continue;
     decls.push(`extern int32_t ${info.hotSym}(void *eng, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);`);
     const safeName = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     cases.push(`  if (strcmp(entry_name, "${safeName}") == 0) {
@@ -374,6 +375,7 @@ export function generateHotHostShimC(aotMeta, exportAttr, meta = {}) {
   const exportDecls = [];
   const exportWrappers = [];
   for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
+    if (info?.emitted === false) continue;
     const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
     exportDecls.push(`extern int32_t ${info.hotSym}(void *eng, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);`);
     exportWrappers.push(`${exportAttr} int32_t tsfg_hot_export_${safeSym}(void *eng, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) {
@@ -721,6 +723,7 @@ export function generateSharedLibHarnessC(aotMeta, exportAttr, callPrefix, meta 
   const moduleGlobalCount = Number.isInteger(meta.globalCount) ? meta.globalCount : 0;
 
   for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
+    if (info?.emitted === false) continue;
     const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
     const pTypes = info.paramTypes ?? Array.from({ length: info.paramCount }, () => 'i32');
     const rSpec = cAbiTypeSpec(info.returnType ?? 'i32');

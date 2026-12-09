@@ -41,7 +41,11 @@ export class TsLiveHotReloadSession {
     this.filePath = opts.filePath ?? '/src/main.ts';
     this.tmetaPath = opts.tmetaPath ? path.resolve(opts.tmetaPath) : null;
     this.targetTriple = opts.targetTriple ?? canonicalHostTriple();
-    this.compilerService = opts.compilerService ?? new R09CompilerService({ workRoot: path.join(this.workDir, 'svc') });
+    this.fastDevLink = Boolean(opts.fastDevLink ?? opts.fastLink);
+    this.compilerService = opts.compilerService ?? new R09CompilerService({
+      workRoot: path.join(this.workDir, 'svc'),
+      fastDevLink: this.fastDevLink,
+    });
     this._ownsCompilerService = !opts.compilerService;
 
     this.proc = null;
@@ -394,7 +398,7 @@ export class TsLiveHotReloadSession {
    * invariance (`forbidDataMigration`), and hot-patch ALL changed function units in `eng.hot.cells`.
    *
    * @param {string} newSource
-   * @param {{ tier?: 'bytecode' | 'native' | 'three_phase', onBytecodePhase?: Function, onNativePhase?: Function, waitForNative?: boolean, compileNative?: Function }} [opts]
+   * @param {{ tier?: 'bytecode' | 'native' | 'three_phase', onBytecodePhase?: Function, onNativePhase?: Function, waitForNative?: boolean, compileNative?: Function, fastDevLink?: boolean, fastLink?: boolean, emitOnlyFnIds?: string[] }} [opts]
    */
   async applySourceUpdate(newSource, opts = {}) {
     if (this._stopped) {
@@ -648,7 +652,12 @@ export class TsLiveHotReloadSession {
       };
     };
 
-    if (tier === 'bytecode') {
+      const patchEmitFnIds = [...new Set([
+        ...targets.map((t) => t.hirId),
+        ...diff.added.map((a) => a.id),
+      ])];
+      let nativeTimingsMs = null;
+      if (tier === 'bytecode') {
       try {
         await applyBytecodeTargets(targets);
       } catch (err) {
@@ -663,10 +672,16 @@ export class TsLiveHotReloadSession {
       try {
         const patchDir = path.join(this.workDir, `native_patch_v${seq}`);
         const isLinux = this.targetTriple === 'linux-x86_64-gnu';
+        const fastDevLink = opts.fastDevLink !== undefined
+          ? Boolean(opts.fastDevLink)
+          : (opts.fastLink !== undefined ? Boolean(opts.fastLink) : this.fastDevLink);
+        const emitOnlyFnIds = opts.emitOnlyFnIds ?? (fastDevLink ? patchEmitFnIds : undefined);
         const commonNativeOpts = {
           filePath: this.filePath,
           entries: this.exportNames,
-          profile: 'release',
+          profile: fastDevLink ? 'debug' : 'release',
+          fastDevLink,
+          ...(Array.isArray(emitOnlyFnIds) && emitOnlyFnIds.length > 0 ? { emitOnlyFnIds } : {}),
           outDir: patchDir,
           tag: `hot_v${seq}`,
           abiHash: this.abiHash,
@@ -676,6 +691,7 @@ export class TsLiveHotReloadSession {
           ? (src, o) => compileTsToLinuxAot(src, { ...o, mode: 'hot-so' })
           : (src, o) => compileTsToWindowsAot(src, { ...o, mode: 'hot-dll', emitPdb: false }));
         const libArtifact = await compileNativeFn(newSource, commonNativeOpts);
+        nativeTimingsMs = libArtifact.timingsMs ?? null;
         const libPath = libArtifact.outPath ?? libArtifact.dllPath;
         const libBytes = await readFile(libPath);
         const libSha = `sha256:${createHash('sha256').update(libBytes).digest('hex')}`;
@@ -819,6 +835,10 @@ export class TsLiveHotReloadSession {
       const nativeCandidates = targets;
       const cellMap = buildCellMap(phase1Mapping, phase1FnCount);
 
+      const bgFastDevLink = opts.fastDevLink !== undefined
+        ? Boolean(opts.fastDevLink)
+        : (opts.fastLink !== undefined ? Boolean(opts.fastLink) : true);
+      const bgEmitOnlyFnIds = opts.emitOnlyFnIds ?? patchEmitFnIds;
       const ac = new AbortController();
       this._bgAbortControllers.add(ac);
       const patchDir = path.join(this.workDir, `phase2_native_v${seq}`);
@@ -833,6 +853,8 @@ export class TsLiveHotReloadSession {
             abiHash: this.abiHash,
             staticSchemaHash: diff.newStaticSchemaHash,
             targetTriple: this.targetTriple,
+            fastDevLink: bgFastDevLink,
+            emitOnlyFnIds: bgEmitOnlyFnIds,
             signal: ac.signal,
           });
           if (this._stopped || ac.signal.aborted || this._editGeneration !== myGen) {
@@ -878,7 +900,12 @@ export class TsLiveHotReloadSession {
             }
           }
           const rec = await this.reclaim();
-          const outcome = { status: 'native_live', applied: phase2Applied, reclaim: rec };
+          const outcome = {
+            status: 'native_live',
+            applied: phase2Applied,
+            reclaim: rec,
+            ...(compiledNative.timingsMs ? { timingsMs: compiledNative.timingsMs } : {}),
+          };
           if (typeof opts.onNativePhase === 'function') {
             await opts.onNativePhase(outcome);
           }
@@ -896,6 +923,7 @@ export class TsLiveHotReloadSession {
       bgPromise.then(() => { this._bgPromises.delete(bgPromise); }, () => { this._bgPromises.delete(bgPromise); });
 
       if (opts.waitForNative) {
+        /** @type {any} */
         const p2 = await bgPromise;
         return {
           status: 'patched',
@@ -904,6 +932,7 @@ export class TsLiveHotReloadSession {
           reclaim: p2.reclaim,
           applied: [...phase1Applied, ...(p2.applied ?? [])],
           rejected: [],
+          ...(p2.timingsMs ? { timingsMs: p2.timingsMs } : {}),
         };
       }
       return {
@@ -922,7 +951,12 @@ export class TsLiveHotReloadSession {
       this.currentHir = diff.newMod;
       this.currentSigs = diff.newMap;
       this.currentById = diff.newById;
-      return { status: 'patched', applied, rejected };
+      return {
+        status: 'patched',
+        applied,
+        rejected,
+        ...(nativeTimingsMs ? { timingsMs: nativeTimingsMs } : {}),
+      };
     }
     await rollbackAppliedBatch();
     return { status: 'rejected', applied: [], rejected };
@@ -972,7 +1006,8 @@ export class TsLiveHotReloadSession {
           try {
             const nextText = await readFile(absPath, 'utf8');
             if (this._stopped) return;
-            const outcome = await this.applySourceUpdate(nextText, { tier });
+            const fastDevLink = opts.fastDevLink ?? opts.fastLink ?? this.fastDevLink;
+            const outcome = await this.applySourceUpdate(nextText, { tier, fastDevLink });
             if (opts.onUpdate && !this._stopped) opts.onUpdate(outcome);
           } catch (err) {
             if (opts.onError && !this._stopped) opts.onError(err);

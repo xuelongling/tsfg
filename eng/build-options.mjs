@@ -19,6 +19,12 @@ export function parseOptions(arguments_, allowed, flags = new Set()) {
     if (!name?.startsWith("--")) {
       throw new ConfigurationError(`invalid argument: ${name ?? "<missing>"}`);
     }
+    if (name === "--fast-dev" || name === "--fast-link") {
+      throw new ConfigurationError(
+        `${name} is forbidden in release build, package, and repro-check paths`,
+        "forbidden-fast-dev",
+      );
+    }
     if (!allowed.has(name)) {
       throw new ConfigurationError(`unknown option: ${name}`);
     }
@@ -64,6 +70,12 @@ export function validateVmConfiguration(options) {
 }
 
 export function validateSmokeOptions(options, command, requireInput = false) {
+  if (options.has("--fast-dev") || options.has("--fast-link")) {
+    throw new ConfigurationError(
+      "--fast-dev is forbidden in release build and package paths",
+      "forbidden-fast-dev",
+    );
+  }
   const target = options.get("--target");
   const profile = options.get("--profile");
   const output = options.get("--out");

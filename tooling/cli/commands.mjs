@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Subcommand Dispatch & Executors for `tsfgc`.
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { compileTsSourceToR05Bytecode, runTbcOnR05ZigVm, runTsOnR05ZigVm } from '../../compiler/ts-driver.mjs';
 import { compileTsToLinuxAot, compileTsToWindowsAot, runTsOnWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
@@ -12,6 +12,12 @@ import { startLspStdioServer } from '../lsp/tsfg-lsp.mjs';
 import { startDapStdioServer } from '../debugger/tsfg-dap.mjs';
 import { R09CompilerService } from '../compiler-service/compiler-service.mjs';
 import { TsLiveHotReloadSession } from '../compiler-service/ts-live-hot-reload.mjs';
+
+async function writeSidecarReport(reportPath, payload) {
+  if (!reportPath) return;
+  await mkdir(path.dirname(reportPath), { recursive: true });
+  await writeFile(reportPath, JSON.stringify(payload, null, 2) + '\n', 'utf8');
+}
 
 export async function runTsfgcCommand(parsed) {
   switch (parsed.kind) {
@@ -32,9 +38,15 @@ export async function runTsfgcCommand(parsed) {
       return 0;
     }
     case 'service': {
+      const fastDevLink = Boolean(parsed.fastLink);
       if (!parsed.watchFile) {
-        const svc = new R09CompilerService();
-        process.stdout.write(JSON.stringify({ status: 'ready', service: 'tsfg-compiler-service', workRoot: svc.workRoot }) + '\n');
+        const svc = new R09CompilerService({ fastDevLink });
+        process.stdout.write(JSON.stringify({
+          status: 'ready',
+          service: 'tsfg-compiler-service',
+          workRoot: svc.workRoot,
+          fastLink: fastDevLink,
+        }) + '\n');
         return 0;
       }
       const absWatch = path.resolve(parsed.watchFile);
@@ -48,10 +60,11 @@ export async function runTsfgcCommand(parsed) {
         throw new TypeError(`r01-d-input: tmeta file not found '${parsed.tmetaFile}'`);
       }
       const initialSource = await readFile(absWatch, 'utf8');
-      const session = new TsLiveHotReloadSession({ filePath: absWatch, tmetaPath: absTmeta });
+      const session = new TsLiveHotReloadSession({ filePath: absWatch, tmetaPath: absTmeta, fastDevLink });
       const ready = await session.start(initialSource);
       session.watchFile(absWatch, {
         tier: parsed.tier,
+        fastDevLink,
         onUpdate: (u) => process.stdout.write(JSON.stringify({ event: 'hot-reload', ...u }) + '\n'),
         onError: (e) => process.stderr.write(JSON.stringify({ event: 'hot-reload-error', message: String(e?.message ?? e) }) + '\n'),
       });
@@ -68,6 +81,7 @@ export async function runTsfgcCommand(parsed) {
         tier: parsed.tier,
         ...(absTweak ? { tweakFile: absTweak } : {}),
         ...(absTmeta ? { tmetaFile: absTmeta } : {}),
+        fastLink: fastDevLink,
         runtime: ready,
       }) + '\n');
       process.on('SIGINT', async () => { await session.stop(); process.exit(0); });
@@ -98,7 +112,7 @@ export async function runTsfgcCommand(parsed) {
     }
     case 'build': {
       const built = await buildTsfgProject(path.resolve(parsed.projectDir), parsed.opts);
-      process.stdout.write(JSON.stringify({
+      const summary = {
         status: 'ok',
         buildKey: built.buildKey,
         cacheHit: built.cacheHit,
@@ -106,7 +120,12 @@ export async function runTsfgcCommand(parsed) {
         reflectionMode: built.outputs.reflectionMode ?? 'full',
         usedRealTsPipeline: built.outputs.usedRealTsPipeline,
         paths: built.paths,
-      }) + '\n');
+        ...(parsed.opts.timings ? { timingsMs: built.timingsMs } : {}),
+      };
+      if (parsed.opts.reportPath) {
+        await writeSidecarReport(parsed.opts.reportPath, { ...summary, timingsMs: built.timingsMs });
+      }
+      process.stdout.write(JSON.stringify(summary) + '\n');
       return 0;
     }
     case 'run': {
@@ -131,18 +150,55 @@ export async function runTsfgcCommand(parsed) {
       if (aotOpts.target === 'linux-x86_64-gnu') {
         const linuxMode = aotOpts.mode === 'dll' ? 'so' : aotOpts.mode;
         const artifact = await compileTsToLinuxAot(absInput, { ...aotOpts, mode: linuxMode });
-        process.stdout.write(JSON.stringify({ status: 'ok', target: artifact.target, triple: artifact.triple, mode: artifact.mode, profile: artifact.profile, outPath: artifact.outPath, objPath: artifact.objPath }) + '\n');
+        const summary = {
+          status: 'ok',
+          target: artifact.target,
+          triple: artifact.triple,
+          mode: artifact.mode,
+          profile: artifact.profile,
+          ...(artifact.fastDevLink ? { fastDevLink: true } : {}),
+          outPath: artifact.outPath,
+          objPath: artifact.objPath,
+          ...(aotOpts.timings ? { timingsMs: artifact.timingsMs } : {}),
+        };
+        if (aotOpts.reportPath) {
+          await writeSidecarReport(aotOpts.reportPath, { ...summary, timingsMs: artifact.timingsMs });
+        }
+        process.stdout.write(JSON.stringify(summary) + '\n');
         return 0;
       }
       if (aotOpts.run) {
         const { artifact, result, consoleOutput, consoleStderr } = await runTsOnWindowsAot(absInput, aotOpts);
         if (consoleOutput) process.stdout.write(consoleOutput);
         if (consoleStderr) process.stderr.write(consoleStderr);
-        process.stdout.write(JSON.stringify({ ...result, exePath: artifact.exePath, pdbPath: artifact.pdbPath }) + '\n');
+        const summary = {
+          ...result,
+          exePath: artifact.exePath,
+          pdbPath: artifact.pdbPath,
+          ...(artifact.fastDevLink ? { fastDevLink: true } : {}),
+          ...(aotOpts.timings ? { timingsMs: artifact.timingsMs } : {}),
+        };
+        if (aotOpts.reportPath) {
+          await writeSidecarReport(aotOpts.reportPath, { ...summary, timingsMs: artifact.timingsMs });
+        }
+        process.stdout.write(JSON.stringify(summary) + '\n');
         return result.status === 'ok' ? 0 : 2;
       }
       const artifact = await compileTsToWindowsAot(absInput, aotOpts);
-      process.stdout.write(JSON.stringify({ status: 'ok', target: WINDOWS_X64_TARGET.target, mode: artifact.mode, profile: artifact.profile, outPath: artifact.outPath, pdbPath: artifact.pdbPath }) + '\n');
+      const summary = {
+        status: 'ok',
+        target: WINDOWS_X64_TARGET.target,
+        mode: artifact.mode,
+        profile: artifact.profile,
+        ...(artifact.fastDevLink ? { fastDevLink: true } : {}),
+        outPath: artifact.outPath,
+        pdbPath: artifact.pdbPath,
+        ...(aotOpts.timings ? { timingsMs: artifact.timingsMs } : {}),
+      };
+      if (aotOpts.reportPath) {
+        await writeSidecarReport(aotOpts.reportPath, { ...summary, timingsMs: artifact.timingsMs });
+      }
+      process.stdout.write(JSON.stringify(summary) + '\n');
       return 0;
     }
     case 'legacy': {

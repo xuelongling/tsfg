@@ -6,6 +6,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import {
+  buildTimingsMs,
   compileTsSourceToR05Bytecode,
   isRuntimeArtifactStale,
   parseStdoutWithJsonResult,
@@ -82,14 +83,27 @@ export async function ensureTsfgRuntimeLib(overridePath = undefined, opts = {}) 
  * (`--tsfg-unified-v1 --emit=obj`) + `lld-link` pipeline.
  */
 export async function compileTsToWindowsAot(input, opts = {}) {
+  const totalStartNs = process.hrtime.bigint();
+  const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev);
+  if (fastDevLink && (opts.forbidFastDev || opts.profile === 'release')) {
+    throw new TypeError('tsfg-aot: --fast-dev / fastDevLink is forbidden with release profile or release packaging');
+  }
+  const emitOnlyFnIds = Array.isArray(opts.emitOnlyFnIds)
+    ? opts.emitOnlyFnIds.map((s) => String(s).trim()).filter(Boolean)
+    : (typeof opts.emitOnlyFnIds === 'string'
+        ? opts.emitOnlyFnIds.split(',').map((s) => s.trim()).filter(Boolean)
+        : []);
+
+  const readStartNs = process.hrtime.bigint();
   const isFile = Boolean(opts.isFile);
   const filePath = isFile ? input : (opts.filePath ?? '/src/main.ts');
   const sourceText = isFile ? await readFile(input, 'utf8') : input;
+  const readEndNs = process.hrtime.bigint();
   const entry = opts.entry ?? 'main';
   const entries = opts.entries ?? [entry];
   const mode = opts.mode ?? 'exe'; // 'exe' | 'dll' | 'hot-dll'
-  const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
-  const emitPdb = opts.emitPdb !== false;
+  const profile = opts.profile ?? (fastDevLink || opts.optLevel === 'O0' ? 'debug' : 'release');
+  const emitPdb = fastDevLink ? false : (opts.emitPdb !== false);
   const runtimeAbi = 'tsfg_rt';
 
   const compiled = compileTsSourceToR05Bytecode(sourceText, {
@@ -110,10 +124,10 @@ export async function compileTsToWindowsAot(input, opts = {}) {
     throw new Error('tsfg-aot: could not locate MSVC/Windows SDK headers and libs in active toolchain closure');
   }
 
-  const optArg = profile === 'debug' ? '--opt=O0' : '--opt=O2';
+  const optArg = (fastDevLink || profile === 'debug') ? '--opt=O0' : '--opt=O2';
   const effectiveAbi = runtimeAbi;
   const hashTag = createHash('sha256')
-    .update(`${mode}:${profile}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
+    .update(`${mode}:${profile}:${fastDevLink ? 'fastdev' : 'std'}:${emitOnlyFnIds.join(',')}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
     .slice(0, 12);
   const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot'), `${opts.tag ?? 'app'}_${hashTag}`);
@@ -129,20 +143,23 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   const pdbPath = opts.pdbPath ?? outPath.replace(/\.(exe|dll)$/i, '.pdb');
   await mkdir(path.dirname(outPath), { recursive: true });
 
-  runCoreIrUnified(
-    compiled.hirJson,
-    [
-      '--emit=obj',
-      '--target=x86_64-pc-windows-msvc',
-      optArg,
-      `--runtime-abi=${effectiveAbi}`,
-      `--out=${irObjPath}`,
-      `--out-meta=${aotMetaPath}`,
-    ],
-    opts,
-  );
+  const codegenStartNs = process.hrtime.bigint();
+  const coreArgs = [
+    '--emit=obj',
+    '--target=x86_64-pc-windows-msvc',
+    optArg,
+    `--runtime-abi=${effectiveAbi}`,
+    `--out=${irObjPath}`,
+    `--out-meta=${aotMetaPath}`,
+  ];
+  if (emitOnlyFnIds.length > 0) {
+    coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
+  }
+  runCoreIrUnified(compiled.hirJson, coreArgs, opts);
   const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
+  const codegenEndNs = process.hrtime.bigint();
 
+  const linkStartNs = process.hrtime.bigint();
   const dllMeta = {
     abiHash: compiled.abiHashHex || (compiled.abiHash ? `sha256:${Buffer.from(compiled.abiHash).toString('hex')}` : ''),
     staticSchemaHash: compiled.staticSchemaHashHex || (compiled.staticSchemaHash ? `sha256:${Buffer.from(compiled.staticSchemaHash).toString('hex')}` : ''),
@@ -157,7 +174,7 @@ export async function compileTsToWindowsAot(input, opts = {}) {
 
   const clangCl = resolveClangClExe(opts.clangCl);
   const lldLink = resolveLldLinkExe(opts.lldLink);
-  const optFlag = profile === 'debug' ? '/Od' : '/O2';
+  const optFlag = (fastDevLink || profile === 'debug') ? '/Od' : '/O2';
   const strictArchFlags = [
     '/clang:-march=x86-64-v2',
     '/clang:-mtune=generic',
@@ -182,25 +199,32 @@ export async function compileTsToWindowsAot(input, opts = {}) {
 
   let hotExportFlags = [];
   if (isHotDll) {
-    const cpuFnIndices = (compiled.tmeta?.functions ?? [])
-      .map((f, idx) => ({ idx: Number.isInteger(f.index) ? f.index : idx, kind: f.kind }))
-      .filter((f) => f.kind !== 'gpu_kernel')
-      .map((f) => f.idx);
+    const emittedIndices = (aotMeta.partialEmit && Array.isArray(aotMeta.emittedFnIndices))
+      ? aotMeta.emittedFnIndices
+      : (compiled.tmeta?.functions ?? [])
+          .map((f, idx) => ({ idx: Number.isInteger(f.index) ? f.index : idx, kind: f.kind }))
+          .filter((f) => f.kind !== 'gpu_kernel')
+          .map((f) => f.idx);
     hotExportFlags = [
-      ...cpuFnIndices.map((idx) => `/EXPORT:tsfg_hot_fn_${idx}`),
+      ...emittedIndices.map((idx) => `/EXPORT:tsfg_hot_fn_${idx}`),
       '/EXPORT:tsfg_hot_module_fn_count',
       '/EXPORT:tsfg_hot_module_get_fn',
     ];
   } else if (mode === 'dll' && effectiveAbi === 'tsfg_rt') {
-    hotExportFlags = Object.values(aotMeta.exports ?? {}).map((info) => `/EXPORT:${info.hotSym}`);
+    hotExportFlags = Object.values(aotMeta.exports ?? {})
+      .filter((info) => info?.emitted !== false)
+      .map((info) => `/EXPORT:${info.hotSym}`);
   }
+  const linkModeFlags = fastDevLink
+    ? ['/DEBUG:NONE', '/INCREMENTAL:NO', '/OPT:NOREF', '/OPT:NOICF']
+    : (emitPdb ? ['/DEBUG:FULL', `/PDB:${pdbPath}`, '/PDBALTPATH:%_PDB%'] : []);
   const linkArgs = [
     ...((mode === 'dll' || isHotDll) ? ['/DLL'] : []),
     ...hotExportFlags,
     '/MACHINE:X64',
     '/NODEFAULTLIB',
     `/OUT:${outPath}`,
-    ...(emitPdb ? ['/DEBUG:FULL', `/PDB:${pdbPath}`, '/PDBALTPATH:%_PDB%'] : []),
+    ...linkModeFlags,
     `/LIBPATH:${winSdk.msvcLib}`,
     `/LIBPATH:${winSdk.ucrtLib}`,
     `/LIBPATH:${winSdk.umLib}`,
@@ -218,10 +242,21 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   if (ld.status !== 0) {
     throw new Error(`tsfg-aot lld-link failed:\n${ld.stderr.toString('utf8')}`);
   }
+  const linkEndNs = process.hrtime.bigint();
+  const stageTimingsNs = {
+    frontendSnapshotNs: (readEndNs - readStartNs) + (compiled.stageTimingsNs?.frontendSnapshotNs ?? 0n),
+    hirCoreIrNs: compiled.stageTimingsNs?.hirCoreIrNs ?? 0n,
+    bytecodeEmitNs: compiled.stageTimingsNs?.bytecodeEmitNs ?? 0n,
+    mlirLlvmCodegenNs: codegenEndNs - codegenStartNs,
+    lldLinkNs: linkEndNs - linkStartNs,
+    totalNs: linkEndNs - totalStartNs,
+  };
 
   return {
     mode,
     profile,
+    fastDevLink,
+    linkModeFlags,
     runtimeAbi: effectiveAbi,
     outPath,
     exePath: mode === 'exe' ? outPath : null,
@@ -231,6 +266,8 @@ export async function compileTsToWindowsAot(input, opts = {}) {
     aotMeta,
     exports: aotMeta.exports,
     compiled,
+    stageTimingsNs,
+    timingsMs: buildTimingsMs(stageTimingsNs),
   };
 }
 
@@ -275,11 +312,21 @@ export async function runTsOnWindowsAot(input, opts = {}) {
  * via `tsfg-core-ir.exe --tsfg-unified-v1 --emit=obj --runtime-abi=tsfg_rt` + `tsfg_runtime.lib`.
  */
 export async function compileHirJsonToWindowsAotExe(hirJsonInput, opts = {}) {
+  const totalStartNs = process.hrtime.bigint();
+  const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev);
+  if (fastDevLink && (opts.forbidFastDev || opts.profile === 'release')) {
+    throw new TypeError('tsfg-aot: --fast-dev / fastDevLink is forbidden with release profile or release packaging');
+  }
+  const emitOnlyFnIds = Array.isArray(opts.emitOnlyFnIds)
+    ? opts.emitOnlyFnIds.map((s) => String(s).trim()).filter(Boolean)
+    : (typeof opts.emitOnlyFnIds === 'string'
+        ? opts.emitOnlyFnIds.split(',').map((s) => s.trim()).filter(Boolean)
+        : []);
   const hirBuf = Buffer.isBuffer(hirJsonInput)
     ? hirJsonInput
     : Buffer.from(typeof hirJsonInput === 'string' ? hirJsonInput : JSON.stringify(hirJsonInput), 'utf8');
   const entry = opts.entry ?? 'main';
-  const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
+  const profile = opts.profile ?? (fastDevLink || opts.optLevel === 'O0' ? 'debug' : 'release');
   const runtimeAbi = 'tsfg_rt';
   const libPath = await ensureTsfgRuntimeLib(opts.runtimeLib, opts);
   const winSdk = resolveWindowsSdkPaths();
@@ -294,26 +341,28 @@ export async function compileHirJsonToWindowsAotExe(hirJsonInput, opts = {}) {
   const drvObjPath = path.join(workDir, `${baseName}_entry.obj`);
   const exePath = opts.outPath ?? path.join(workDir, `${baseName}.exe`);
 
-  runCoreIrUnified(
-    hirBuf,
-    [
-      '--emit=obj',
-      '--target=x86_64-pc-windows-msvc',
-      profile === 'debug' ? '--opt=O0' : '--opt=O2',
-      `--runtime-abi=${runtimeAbi}`,
-      `--out=${irObjPath}`,
-      `--out-meta=${aotMetaPath}`,
-    ],
-    opts,
-  );
+  const codegenStartNs = process.hrtime.bigint();
+  const coreArgs = [
+    '--emit=obj',
+    '--target=x86_64-pc-windows-msvc',
+    (fastDevLink || profile === 'debug') ? '--opt=O0' : '--opt=O2',
+    `--runtime-abi=${runtimeAbi}`,
+    `--out=${irObjPath}`,
+    `--out-meta=${aotMetaPath}`,
+  ];
+  if (emitOnlyFnIds.length > 0) coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
+  runCoreIrUnified(hirBuf, coreArgs, opts);
   const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
+  const codegenEndNs = process.hrtime.bigint();
+
+  const linkStartNs = process.hrtime.bigint();
   const harnessC = generateTsfgRtExeHarnessC(aotMeta, entry);
   await writeFile(drvCPath, harnessC, 'utf8');
 
   const cc = spawnSync(
     resolveClangClExe(opts.clangCl),
     [
-      '/c', profile === 'debug' ? '/Od' : '/O2', '/MT',
+      '/c', (fastDevLink || profile === 'debug') ? '/Od' : '/O2', '/MT',
       '/clang:-march=x86-64-v2', '/clang:-mtune=generic', '/clang:-mno-avx', '/clang:-fno-lto', '/clang:-fno-fast-math',
       `/I${winSdk.msvcInc}`, `/I${winSdk.ucrtInc}`, `/I${winSdk.umInc}`, `/I${winSdk.sharedInc}`,
       drvCPath, `/Fo${drvObjPath}`,
@@ -322,10 +371,12 @@ export async function compileHirJsonToWindowsAotExe(hirJsonInput, opts = {}) {
   );
   if (cc.status !== 0) throw new Error(`tsfg-aot-hir clang-cl failed:\n${cc.stderr.toString('utf8')}`);
 
+  const linkModeFlags = fastDevLink ? ['/DEBUG:NONE', '/INCREMENTAL:NO', '/OPT:NOREF', '/OPT:NOICF'] : [];
   const ld = spawnSync(
     resolveLldLinkExe(opts.lldLink),
     [
       '/MACHINE:X64', '/NODEFAULTLIB', `/OUT:${exePath}`,
+      ...linkModeFlags,
       `/LIBPATH:${winSdk.msvcLib}`, `/LIBPATH:${winSdk.ucrtLib}`, `/LIBPATH:${winSdk.umLib}`,
       drvObjPath, irObjPath, libPath,
       ...(winSdk.builtinsLib ? [winSdk.builtinsLib] : []),
@@ -334,5 +385,17 @@ export async function compileHirJsonToWindowsAotExe(hirJsonInput, opts = {}) {
     { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
   );
   if (ld.status !== 0) throw new Error(`tsfg-aot-hir lld-link failed:\n${ld.stderr.toString('utf8')}`);
-  return { exePath, objPath: irObjPath, aotMeta };
+  const linkEndNs = process.hrtime.bigint();
+  return {
+    exePath,
+    objPath: irObjPath,
+    aotMeta,
+    fastDevLink,
+    linkModeFlags,
+    timingsMs: buildTimingsMs({
+      mlirLlvmCodegenNs: codegenEndNs - codegenStartNs,
+      lldLinkNs: linkEndNs - linkStartNs,
+      totalNs: linkEndNs - totalStartNs,
+    }),
+  };
 }

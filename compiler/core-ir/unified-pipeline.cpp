@@ -93,6 +93,20 @@ std::string normalizeTargetTripleArg(llvm::StringRef arg) {
   return "x86_64-pc-windows-msvc";
 }
 
+bool appendEmitOnlyTokens(llvm::StringRef raw, std::vector<std::string> &out) {
+  bool added = false;
+  while (!raw.empty()) {
+    auto [head, tail] = raw.split(',');
+    llvm::StringRef tok = head.trim();
+    if (!tok.empty()) {
+      out.push_back(tok.str());
+      added = true;
+    }
+    raw = tail;
+  }
+  return added;
+}
+
 } // namespace
 
 int runUnifiedPipelineCommand(int argc, char **argv) {
@@ -105,6 +119,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   std::string moduleIdOverride;
   std::string abiHashOverride;
   std::string staticSchemaHashOverride;
+  std::vector<std::string> emitOnlyFnIds;
   int optLevel = 2;
   uint32_t bytecodeVersion = 3;
   uint64_t codeVersion = 1;
@@ -165,6 +180,16 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       abiHashOverride = arg.drop_front(11).str();
     } else if (arg.starts_with("--static-schema-hash=")) {
       staticSchemaHashOverride = arg.drop_front(21).str();
+    } else if (arg.starts_with("--emit-only-fn-ids=")) {
+      if (!appendEmitOnlyTokens(arg.drop_front(19), emitOnlyFnIds)) {
+        llvm::errs() << "[tsfg-unified-cli] --emit-only-fn-ids requires at least one function id or name\n";
+        return 2;
+      }
+    } else if (arg == "--emit-only-fn-ids" && i + 1 < argc) {
+      if (!appendEmitOnlyTokens(argv[++i], emitOnlyFnIds)) {
+        llvm::errs() << "[tsfg-unified-cli] --emit-only-fn-ids requires at least one function id or name\n";
+        return 2;
+      }
     } else if (arg == "--spirv-json") {
       spirvJson = true;
     } else {
@@ -341,6 +366,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   aotOpts.targetTriple = targetTriple;
   aotOpts.optLevel = optLevel;
   aotOpts.useHotCalls = useHotCalls;
+  aotOpts.emitOnlyFnIds = emitOnlyFnIds;
 
   AotEmitResult aotRes;
   std::string aotErr;

@@ -6,6 +6,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import {
+  buildTimingsMs,
   compileTsSourceToR05Bytecode,
   isRuntimeArtifactStale,
   runCoreIrUnified,
@@ -74,13 +75,26 @@ export async function ensureLinuxTsfgRuntimeLib(overridePath = undefined, opts =
  * + Zig's cross-target C/ELF linker (`zig cc -target x86_64-linux-gnu`).
  */
 export async function compileTsToLinuxAot(input, opts = {}) {
+  const totalStartNs = process.hrtime.bigint();
+  const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev);
+  if (fastDevLink && (opts.forbidFastDev || opts.profile === 'release')) {
+    throw new TypeError('tsfg-aot-linux: --fast-dev / fastDevLink is forbidden with release profile or release packaging');
+  }
+  const emitOnlyFnIds = Array.isArray(opts.emitOnlyFnIds)
+    ? opts.emitOnlyFnIds.map((s) => String(s).trim()).filter(Boolean)
+    : (typeof opts.emitOnlyFnIds === 'string'
+        ? opts.emitOnlyFnIds.split(',').map((s) => s.trim()).filter(Boolean)
+        : []);
+
+  const readStartNs = process.hrtime.bigint();
   const isFile = Boolean(opts.isFile);
   const filePath = isFile ? input : (opts.filePath ?? '/src/main.ts');
   const sourceText = isFile ? await readFile(input, 'utf8') : input;
+  const readEndNs = process.hrtime.bigint();
   const entry = opts.entry ?? 'main';
   const entries = opts.entries ?? [entry];
   const mode = opts.mode ?? 'exe'; // 'exe' | 'so' | 'hot-so'
-  const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
+  const profile = opts.profile ?? (fastDevLink || opts.optLevel === 'O0' ? 'debug' : 'release');
   const runtimeAbi = 'tsfg_rt';
 
   const compiled = compileTsSourceToR05Bytecode(sourceText, {
@@ -98,7 +112,7 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     : await ensureLinuxTsfgRuntimeLib(opts.runtimeLib, opts);
 
   const hashTag = createHash('sha256')
-    .update(`linux:${mode}:${profile}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
+    .update(`linux:${mode}:${profile}:${fastDevLink ? 'fastdev' : 'std'}:${emitOnlyFnIds.join(',')}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
     .slice(0, 12);
   const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot-linux'), `${opts.tag ?? 'app'}_${hashTag}`);
@@ -111,21 +125,22 @@ export async function compileTsToLinuxAot(input, opts = {}) {
   const outPath = opts.outPath ?? path.join(workDir, (mode === 'so' || isHotSo) ? `lib${baseName}.so` : baseName);
   await mkdir(path.dirname(outPath), { recursive: true });
 
-  const optArg = profile === 'debug' ? '--opt=O0' : '--opt=O2';
-  runCoreIrUnified(
-    compiled.hirJson,
-    [
-      '--emit=obj',
-      '--target=x86_64-unknown-linux-gnu',
-      optArg,
-      `--runtime-abi=${effectiveAbi}`,
-      `--out=${irObjPath}`,
-      `--out-meta=${aotMetaPath}`,
-    ],
-    opts,
-  );
+  const codegenStartNs = process.hrtime.bigint();
+  const optArg = (fastDevLink || profile === 'debug') ? '--opt=O0' : '--opt=O2';
+  const coreArgs = [
+    '--emit=obj',
+    '--target=x86_64-unknown-linux-gnu',
+    optArg,
+    `--runtime-abi=${effectiveAbi}`,
+    `--out=${irObjPath}`,
+    `--out-meta=${aotMetaPath}`,
+  ];
+  if (emitOnlyFnIds.length > 0) coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
+  runCoreIrUnified(compiled.hirJson, coreArgs, opts);
   const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
+  const codegenEndNs = process.hrtime.bigint();
 
+  const linkStartNs = process.hrtime.bigint();
   const soMeta = {
     abiHash: compiled.abiHashHex || (compiled.abiHash ? `sha256:${Buffer.from(compiled.abiHash).toString('hex')}` : ''),
     staticSchemaHash: compiled.staticSchemaHashHex || (compiled.staticSchemaHash ? `sha256:${Buffer.from(compiled.staticSchemaHash).toString('hex')}` : ''),
@@ -139,7 +154,7 @@ export async function compileTsToLinuxAot(input, opts = {}) {
   await writeFile(drvCPath, harnessC, 'utf8');
 
   const zigExe = resolveZigExe(opts.zig);
-  const optFlag = profile === 'debug' ? '-O0' : '-O2';
+  const optFlag = (fastDevLink || profile === 'debug') ? '-O0' : '-O2';
 
   const linkArgs = [
     'cc',
@@ -165,12 +180,22 @@ export async function compileTsToLinuxAot(input, opts = {}) {
   if (linkRes.status !== 0) {
     throw new Error(`tsfg-aot-linux link failed:\n${linkRes.stderr.toString('utf8')}`);
   }
+  const linkEndNs = process.hrtime.bigint();
+  const stageTimingsNs = {
+    frontendSnapshotNs: (readEndNs - readStartNs) + (compiled.stageTimingsNs?.frontendSnapshotNs ?? 0n),
+    hirCoreIrNs: compiled.stageTimingsNs?.hirCoreIrNs ?? 0n,
+    bytecodeEmitNs: compiled.stageTimingsNs?.bytecodeEmitNs ?? 0n,
+    mlirLlvmCodegenNs: codegenEndNs - codegenStartNs,
+    lldLinkNs: linkEndNs - linkStartNs,
+    totalNs: linkEndNs - totalStartNs,
+  };
 
   return {
     target: 'linux-x86_64-gnu',
     triple: 'x86_64-unknown-linux-gnu',
     mode,
     profile,
+    fastDevLink,
     outPath,
     exePath: mode === 'exe' ? outPath : null,
     soPath: (mode === 'so' || isHotSo) ? outPath : null,
@@ -178,5 +203,7 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     aotMeta,
     exports: aotMeta.exports,
     compiled,
+    stageTimingsNs,
+    timingsMs: buildTimingsMs(stageTimingsNs),
   };
 }

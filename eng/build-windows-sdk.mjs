@@ -442,6 +442,9 @@ async function createZipArchive(sdkDir, zipPath) {
  * Assemble a complete standalone Windows x64 Product SDK in `outDir` (and optional `.zip`).
  */
 export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
+  if (opts.fastDev || opts.fastDevLink || opts.fastLink) {
+    throw new Error('sdk: --fast-dev is forbidden in release Windows SDK packaging');
+  }
   const includeToolchain = opts.includeToolchain !== false;
   const includeLavapipe = opts.includeLavapipe !== false;
   const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-windows-x64-sdk'));
@@ -593,6 +596,9 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.argv.includes('--fast-dev') || process.argv.includes('--fast-link')) {
+    throw new Error('sdk: --fast-dev is forbidden in release Windows SDK packaging');
+  }
   const outIdx = process.argv.indexOf('--out');
   const outDir = outIdx >= 0 ? process.argv[outIdx + 1] : undefined;
   const zipIdx = process.argv.indexOf('--zip');

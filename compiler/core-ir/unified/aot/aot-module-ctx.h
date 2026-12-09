@@ -66,6 +66,8 @@ struct MlirModuleBuilder {
   uint32_t totalGlobals = 0;
   uint32_t safepointCounter = 1;
   std::vector<bool> fnNeedsEnvParam;
+  bool isPartialEmit = false;
+  std::vector<bool> emitFnMask;
   std::string error;
 
   MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &o, mlir::MLIRContext &c);
@@ -77,6 +79,8 @@ struct MlirModuleBuilder {
   int32_t envHopsFromParent(const HirFunction &caller, const std::string &targetParentId) const;
   void computeTransitiveEnvParams();
   bool fnExpectsEnvParam(uint32_t idx) const;
+  bool computeEmitFnMask();
+  bool shouldEmitFn(uint32_t idx) const;
 
   mlir::LLVM::LLVMFuncOp declareExtern(llvm::StringRef name, mlir::Type retTy,
                                        llvm::ArrayRef<mlir::Type> paramTys,

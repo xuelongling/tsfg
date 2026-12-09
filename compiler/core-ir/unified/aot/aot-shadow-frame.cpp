@@ -780,7 +780,8 @@ BoxedVal FnLowerer::emitCallToFunction(uint32_t targetIdx, llvm::StringRef targe
     FnLowerer::emitSafepoint();
     // Reload potentially GC-relocated closureEnv from `callEnvScratch`!
     mlir::Value envPtr = closureEnv ? mb.payToPtr(mb.loadTsfgVal(callEnvScratch).pay) : mb.cNullPtr();
-    if (hotEligible && mb.opts.useHotCalls) {
+    bool forceHotCall = !mb.shouldEmitFn(targetIdx);
+    if (forceHotCall || (hotEligible && mb.opts.useHotCalls)) {
       auto callOp = TsfgCallHotOp::create(
           mb.b, loc(), mlir::TypeRange{mb.i32Ty},
           mlir::ValueRange{engArg, envPtr, argsPtr, mb.cI32(argc), tmpValBuf});

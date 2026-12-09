@@ -21,6 +21,7 @@ import {
   validateCompilerServiceMessage,
 } from '../../compiler/protocols.mjs';
 import { compileTsfgPatchDll } from '../../compiler/aot-backend.mjs';
+import { buildTimingsMs } from '../../compiler/ts-driver.mjs';
 import {
   REPO_ROOT,
   resolveClangClExe,
@@ -34,6 +35,8 @@ import { encodeDialectToR05Bytecode } from '../diff-platform/generator.mjs';
  * `TsfgHotNativeFn` C-ABI into a real Windows x64 DLL + sealed R04 `.tpatch`.
  */
 export async function compileHotValPatchDll(spec, outDir, opts = {}) {
+  const totalStartNs = process.hrtime.bigint();
+  const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev);
   const tag = opts.tag ?? `hot_val_v${spec.codeVersion ?? 1}`;
   const codeVersion = spec.codeVersion ?? 1;
   const abiHash = spec.abiHash ?? sha256(Buffer.from('r09-hot-val-abi-v1'));
@@ -90,23 +93,28 @@ ${bodyC}
 
   const clangCl = resolveClangClExe(opts.clangCl);
   const lldLink = resolveLldLinkExe(opts.lldLink);
+  const codegenStartNs = process.hrtime.bigint();
   const cc = spawnSync(
     clangCl,
-    ['/c', '/O2', '/GS-', '-fno-stack-protector', '-march=x86-64-v2', '-mno-avx', cPath, `/Fo${objPath}`],
+    ['/c', fastDevLink ? '/Od' : '/O2', '/GS-', '-fno-stack-protector', '-march=x86-64-v2', '-mno-avx', cPath, `/Fo${objPath}`],
     { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
   );
   if (cc.status !== 0) {
     throw new Error(`r09-hot-val clang-cl failed:\n${cc.stderr.toString('utf8')}\n${cc.stdout.toString('utf8')}`);
   }
+  const codegenEndNs = process.hrtime.bigint();
 
+  const linkStartNs = process.hrtime.bigint();
+  const linkModeFlags = fastDevLink ? ['/DEBUG:NONE', '/INCREMENTAL:NO', '/OPT:NOREF', '/OPT:NOICF'] : [];
   const ld = spawnSync(
     lldLink,
-    ['/DLL', '/NOENTRY', '/MACHINE:X64', `/OUT:${dllPath}`, objPath],
+    ['/DLL', '/NOENTRY', '/MACHINE:X64', ...linkModeFlags, `/OUT:${dllPath}`, objPath],
     { windowsHide: true, maxBuffer: 16 * 1024 * 1024 },
   );
   if (ld.status !== 0) {
     throw new Error(`r09-hot-val lld-link /DLL failed:\n${ld.stderr.toString('utf8')}\n${ld.stdout.toString('utf8')}`);
   }
+  const linkEndNs = process.hrtime.bigint();
 
   const dllBytes = await readFile(dllPath);
   const dllSha = `sha256:${createHash('sha256').update(dllBytes).digest('hex')}`;
@@ -134,13 +142,29 @@ ${bodyC}
   });
   await writeFile(tpatchPath, patch.bytes);
 
-  return { dllPath, tpatchPath, dllSha, dllBytes, patch };
+  const stageTimingsNs = {
+    mlirLlvmCodegenNs: codegenEndNs - codegenStartNs,
+    lldLinkNs: linkEndNs - linkStartNs,
+    totalNs: process.hrtime.bigint() - totalStartNs,
+  };
+  return {
+    dllPath,
+    tpatchPath,
+    dllSha,
+    dllBytes,
+    patch,
+    fastDevLink,
+    linkModeFlags,
+    stageTimingsNs,
+    timingsMs: buildTimingsMs(stageTimingsNs),
+  };
 }
 
 export class R09CompilerService {
   constructor(opts = {}) {
     this.workRoot = opts.workRoot ?? resolveTempDir('r09-service');
     this.abiHash = opts.abiHash ?? sha256(Buffer.from('r09-service-abi-v1'));
+    this.fastDevLink = Boolean(opts.fastDevLink ?? opts.fastLink);
     this.publishedContracts = new Map(); // functionId -> { signatureHash, effectHash, captureLayoutHash, staticSchemaHash, codeVersion }
     this.irCache = new Map(); // irDigest -> compiled artifact entry
     this.crashed = false;
@@ -189,10 +213,13 @@ let raw = '';
 for await (const chunk of process.stdin) raw += chunk;
 const cfg = JSON.parse(raw);
 const isLinux = cfg.targetTriple === 'linux-x86_64-gnu';
+const fastDevLink = Boolean(cfg.fastDevLink);
 const commonOpts = {
   filePath: cfg.filePath,
   entries: cfg.entries,
-  profile: 'release',
+  profile: fastDevLink ? 'debug' : 'release',
+  fastDevLink,
+  ...(Array.isArray(cfg.emitOnlyFnIds) && cfg.emitOnlyFnIds.length > 0 ? { emitOnlyFnIds: cfg.emitOnlyFnIds } : {}),
   outDir: cfg.outDir,
   tag: cfg.tag,
   abiHash: cfg.abiHash,
@@ -204,7 +231,16 @@ const art = isLinux
 const libPath = art.outPath ?? art.dllPath;
 const libBytes = await readFile(libPath);
 const libSha = 'sha256:' + createHash('sha256').update(libBytes).digest('hex');
-process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode }) + '\\n');
+process.stdout.write(JSON.stringify({
+  ok: true,
+  libPath,
+  libSha,
+  mode: art.mode,
+  fastDevLink: Boolean(art.fastDevLink),
+  linkModeFlags: art.linkModeFlags ?? [],
+  emittedFnIndices: art.aotMeta?.emittedFnIndices ?? null,
+  timingsMs: art.timingsMs ?? null,
+}) + '\\n');
 `;
 
     return new Promise((resolve, reject) => {
@@ -265,6 +301,9 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
         }
       });
 
+      const fastDevLink = opts.fastDevLink !== undefined
+        ? Boolean(opts.fastDevLink)
+        : (opts.fastLink !== undefined ? Boolean(opts.fastLink) : this.fastDevLink);
       child.stdin.end(JSON.stringify({
         sourceText: opts.sourceText,
         filePath: opts.filePath,
@@ -274,6 +313,8 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
         abiHash: opts.abiHash,
         staticSchemaHash: opts.staticSchemaHash,
         targetTriple: opts.targetTriple,
+        fastDevLink,
+        emitOnlyFnIds: Array.isArray(opts.emitOnlyFnIds) ? opts.emitOnlyFnIds : [],
       }));
     });
   }
@@ -313,6 +354,7 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
 
   /** Process an R04 `tsfg.compiler-service` request envelope and return a sealed response envelope. */
   async handleRequest(reqBytes, extra = {}) {
+    const reqStartNs = process.hrtime.bigint();
     this.requestCount += 1;
     const { payload: req } = validateCompilerServiceMessage(reqBytes);
     if (req.direction !== 'request') {
@@ -330,6 +372,7 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
           diagnosticCode: this.stopped ? 'r09-service-stopped' : 'r09-service-crashed',
         }),
         artifacts: null,
+        timingsMs: buildTimingsMs({ totalNs: process.hrtime.bigint() - reqStartNs }),
       };
     }
 
@@ -344,6 +387,7 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
           artifactDigest: sha256(Buffer.from(`healthy:${this.requestCount}:${this.cacheHits}`)),
         }),
         artifacts: { cacheHits: this.cacheHits, requestCount: this.requestCount },
+        timingsMs: buildTimingsMs({ totalNs: process.hrtime.bigint() - reqStartNs }),
       };
     }
 
@@ -358,21 +402,22 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
           artifactDigest: this.abiHash,
         }),
         artifacts: { target: WINDOWS_X64_TARGET, abiHash: this.abiHash },
+        timingsMs: buildTimingsMs({ totalNs: process.hrtime.bigint() - reqStartNs }),
       };
     }
 
     if (req.operation === 'compile_patch') {
-      return this.#compilePatch(req, extra);
+      return this.#compilePatch(req, extra, reqStartNs);
     }
 
     if (req.operation === 'compile_module_reload') {
-      return this.#compileModuleReload(req, extra);
+      return this.#compileModuleReload(req, extra, reqStartNs);
     }
 
     throw new TypeError(`r09-service: unsupported operation ${req.operation}`);
   }
 
-  async #compilePatch(req, extra) {
+  async #compilePatch(req, extra, reqStartNs = process.hrtime.bigint()) {
     const {
       functionId,
       contract,
@@ -382,6 +427,9 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
       patchName = `patch_v${codeVersion}`,
       nativeAbi = 'legacy_i32',
     } = extra;
+    const fastDevLink = extra.fastDevLink !== undefined
+      ? Boolean(extra.fastDevLink)
+      : (extra.fastLink !== undefined ? Boolean(extra.fastLink) : this.fastDevLink);
     const baseline = this.publishedContracts.get(functionId);
 
     // Enforce Published Call Contract, signature, capture layout, and static schema invariants
@@ -396,6 +444,7 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
           diagnosticCode: code,
         }),
         artifacts: null,
+        timingsMs: buildTimingsMs({ totalNs: process.hrtime.bigint() - reqStartNs }),
       });
 
       if (codeVersion <= baseline.codeVersion) {
@@ -415,8 +464,11 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
       }
     }
 
-    // Incremental cache lookup keyed by canonical program + contract + codeVersion + phase + nativeAbi
-    const irDigest = sha256(Buffer.from(canonical({ program, contract, codeVersion, phase, nativeAbi })));
+    // Incremental cache lookup keyed by canonical program + contract + codeVersion + phase + nativeAbi (+ fastDevLink when enabled)
+    const cacheKeyObj = fastDevLink
+      ? { program, contract, codeVersion, phase, nativeAbi, fastDevLink: true }
+      : { program, contract, codeVersion, phase, nativeAbi };
+    const irDigest = sha256(Buffer.from(canonical(cacheKeyObj)));
     if (this.irCache.has(irDigest)) {
       this.cacheHits += 1;
       const cached = this.irCache.get(irDigest);
@@ -430,9 +482,11 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
           artifactDigest: cached.artifactDigest,
         }),
         artifacts: { ...cached, cacheHit: true },
+        timingsMs: buildTimingsMs({ totalNs: process.hrtime.bigint() - reqStartNs }),
       };
     }
 
+    const hirStartNs = process.hrtime.bigint();
     const outDir = path.join(this.workRoot, patchName);
     await mkdir(outDir, { recursive: true });
 
@@ -441,6 +495,10 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
     let dllPath = null;
     let tpatchPath = null;
     let artifactDigest = irDigest;
+    let bytecodeEmitNs = 0n;
+    let mlirLlvmCodegenNs = 0n;
+    let lldLinkNs = 0n;
+    let linkModeFlags = [];
 
     const canonicalFnId = functionId.startsWith('sha256:') ? functionId : sha256(Buffer.from(functionId));
     const mod = {
@@ -467,9 +525,11 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
         },
       ],
     };
+    const hirEndNs = process.hrtime.bigint();
 
     // Emit verified R05 bytecode (Phase 2) from the SAME Core IR program
     if (phase === 'bytecode' || phase === 'both') {
+      const bcStartNs = process.hrtime.bigint();
       const bcOps = program.ops[0]?.op === 'tsfg.fuel' ? program.ops : [{ op: 'tsfg.fuel' }, ...program.ops];
       const bcMod = { ...mod, functions: [{ ...mod.functions[0], ops: bcOps }] };
       const bcBytes = encodeDialectToR05Bytecode(bcMod);
@@ -477,6 +537,7 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
       await writeFile(bytecodePath, bcBytes);
       bytecodeFnHex = createHash('sha256').update(mod.functions[0].functionId).digest('hex');
       artifactDigest = sha256(bcBytes);
+      bytecodeEmitNs = process.hrtime.bigint() - bcStartNs;
     }
 
     // Emit REAL Windows x64 LLD `.dll` + R04 `.tpatch` (Phase 1 / Phase 3)
@@ -496,20 +557,27 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
             stackMap: program.stackMap ?? [],
           },
           outDir,
-          { tag: patchName, epoch: req.epoch },
+          { tag: patchName, epoch: req.epoch, fastDevLink },
         );
         dllPath = compiled.dllPath;
         tpatchPath = compiled.tpatchPath;
         artifactDigest = compiled.dllSha;
+        linkModeFlags = compiled.linkModeFlags ?? [];
+        mlirLlvmCodegenNs = compiled.stageTimingsNs?.mlirLlvmCodegenNs ?? 0n;
+        lldLinkNs = compiled.stageTimingsNs?.lldLinkNs ?? 0n;
       } else {
         const compiled = await compileTsfgPatchDll(mod, outDir, {
           tag: patchName,
-          optLevel: 'O2',
+          optLevel: fastDevLink ? 'O0' : 'O2',
+          fastDevLink,
           codeVersion,
         });
         dllPath = compiled.dllPath;
         tpatchPath = compiled.tpatchPath;
         artifactDigest = compiled.dllSha;
+        linkModeFlags = compiled.linkModeFlags ?? [];
+        mlirLlvmCodegenNs = compiled.stageTimingsNs?.mlirLlvmCodegenNs ?? 0n;
+        lldLinkNs = compiled.stageTimingsNs?.lldLinkNs ?? 0n;
       }
     }
 
@@ -526,10 +594,20 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
       tpatchPath,
       artifactDigest,
       codeVersion,
+      fastDevLink,
+      linkModeFlags,
       cacheHit: false,
     };
     this.irCache.set(irDigest, artifacts);
 
+    const timingsMs = buildTimingsMs({
+      frontendSnapshotNs: hirStartNs - reqStartNs,
+      hirCoreIrNs: hirEndNs - hirStartNs,
+      bytecodeEmitNs,
+      mlirLlvmCodegenNs,
+      lldLinkNs,
+      totalNs: process.hrtime.bigint() - reqStartNs,
+    });
     return {
       envelope: emitCompilerServiceMessage({
         direction: 'response',
@@ -540,10 +618,11 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
         artifactDigest,
       }),
       artifacts,
+      timingsMs,
     };
   }
 
-  async #compileModuleReload(req, extra) {
+  async #compileModuleReload(req, extra, reqStartNs = process.hrtime.bigint()) {
     const previousSchemaHash = extra.previousSchemaHash ?? extra.oldSchemaHash;
     const nextSchemaHash = extra.nextSchemaHash ?? extra.newSchemaHash;
     const hookFnId = extra.migrationHookFunctionId ?? (
@@ -583,6 +662,7 @@ process.stdout.write(JSON.stringify({ ok: true, libPath, libSha, mode: art.mode 
         artifactDigest: sha256(tx.bytes),
       }),
       artifacts: { reloadEnvelope: tx },
+      timingsMs: buildTimingsMs({ totalNs: process.hrtime.bigint() - reqStartNs }),
     };
   }
 }

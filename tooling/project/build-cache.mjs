@@ -12,7 +12,7 @@ import {
 } from '../../compiler/tsfg-identity.mjs';
 import { emitAbiArtifact } from '../../compiler/abi.mjs';
 import { generateTsDeclarations, generateZigBindings } from '../../compiler/bindgen.mjs';
-import { compileTsFilesToCoreAndR05 } from '../../compiler/ts-driver.mjs';
+import { buildTimingsMs, compileTsFilesToCoreAndR05 } from '../../compiler/ts-driver.mjs';
 import { compileTsToWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
 import {
   analyzeQueryConflictGraph,
@@ -180,6 +180,11 @@ function sanitizeHirForStrippedDts(hirProgram, abiTypeNames) {
  * Clean build and incremental build ALWAYS produce byte-identical artifacts.
  */
 export async function buildTsfgProject(projectDir, opts = {}) {
+  if (opts.fastDev || opts.fastDevLink) {
+    throw new TypeError('r13-fast-dev-forbidden: --fast-dev is forbidden in release/project packaging builds');
+  }
+  const totalStartNs = process.hrtime.bigint();
+  const snapStartNs = totalStartNs;
   const outDir = opts.outDir ?? path.join(projectDir, 'dist');
   const cacheDir = opts.cacheDir ?? path.join(projectDir, '.tsfg-cache');
 
@@ -216,8 +221,14 @@ export async function buildTsfgProject(projectDir, opts = {}) {
   /** @type {any} */
   let outputs = opts.clean ? null : await readBuildCache(cacheFile, buildKey);
   const cacheHit = outputs !== null;
+  let frontendSnapshotNs = process.hrtime.bigint() - snapStartNs;
+  let hirCoreIrNs = 0n;
+  let bytecodeEmitNs = 0n;
+  let mlirLlvmCodegenNs = 0n;
+  let lldLinkNs = 0n;
 
   if (!outputs) {
+    const prepStartNs = process.hrtime.bigint();
     const schemas = compileComponentSchemas(effectiveComponents);
     const conflictGraph = analyzeQueryConflictGraph(effectiveSystems, schemas);
     const abiTypeNames = new Set(schemas.filter((c) => c.abi).map((c) => c.name));
@@ -237,6 +248,7 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       ],
     });
     const abiHash = abiArtifact.payload.abiHash;
+    hirCoreIrNs += process.hrtime.bigint() - prepStartNs;
 
     let bytecodeBytes;
     let compiledExports = [];
@@ -248,7 +260,9 @@ export async function buildTsfgProject(projectDir, opts = {}) {
     let rootVirtualPath = null;
     let hirSources = null;
 
+    let hirStartNs = 0n;
     if (compileRealTs) {
+      hirStartNs = process.hrtime.bigint();
       hirSources = sources.map((s) => ({ ...s, text: rewriteBareDepPaths(s.text, s.rel, depRewriteSpecs) }));
       rootVirtualPath = `/src/${primarySource.rel}`;
       const hirFiles = [
@@ -288,6 +302,7 @@ export async function buildTsfgProject(projectDir, opts = {}) {
         genericTemplates,
         rootVirtualPath,
       });
+      hirCoreIrNs += process.hrtime.bigint() - hirStartNs;
 
       const compiled = compileTsFilesToCoreAndR05(unit.files, {
         rootFile: rootVirtualPath,
@@ -298,12 +313,16 @@ export async function buildTsfgProject(projectDir, opts = {}) {
         staticSchemaHash: tmetaArtifact.payload.reflectionDigest,
         optimize: opts.profile === 'release',
       });
+      frontendSnapshotNs += compiled.stageTimingsNs?.frontendSnapshotNs ?? 0n;
+      hirCoreIrNs += compiled.stageTimingsNs?.hirCoreIrNs ?? 0n;
+      bytecodeEmitNs += compiled.stageTimingsNs?.bytecodeEmitNs ?? 0n;
 
       bytecodeBytes = compiled.bytes;
       compiledExports = [...compiled.exportsByName.keys()].sort();
       exportIndices = Object.fromEntries([...compiled.exportsByName.entries()].sort((a, b) => a[0].localeCompare(b[0])));
       usedRealTsPipeline = true;
     } else {
+      const bcStartNs = process.hrtime.bigint();
       const irProg = manifest.irProgram ?? {
         name: 'step_frame',
         returnType: 'i32',
@@ -328,8 +347,10 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       bytecodeBytes = encodeDialectToR05Bytecode(bcMod);
       compiledExports = [irProg.name];
       exportIndices = { [irProg.name]: 0 };
+      bytecodeEmitNs += process.hrtime.bigint() - bcStartNs;
     }
 
+    const sealStartNs = process.hrtime.bigint();
     const dtsHir = reflectionMode === 'stripped' ? sanitizeHirForStrippedDts(hirProgram, abiTypeNames) : hirProgram;
     const dtsDeclarations = buildCombinedPackageDts(baseDts, dtsHir, genericTemplates);
 
@@ -347,6 +368,7 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       genericTemplates,
       reflectionMode,
     });
+    bytecodeEmitNs += process.hrtime.bigint() - sealStartNs;
 
     outputs = {
       abiBytes: abiArtifact.bytes,
@@ -406,9 +428,15 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       outDir,
       outPath: path.join(outDir, `${manifest.name}.${aotMode}`),
       emitPdb: true,
+      forbidFastDev: true,
     });
     paths.aotPath = aotArtifact.outPath;
     paths.pdbPath = aotArtifact.pdbPath;
+    frontendSnapshotNs += aotArtifact.stageTimingsNs?.frontendSnapshotNs ?? 0n;
+    hirCoreIrNs += aotArtifact.stageTimingsNs?.hirCoreIrNs ?? 0n;
+    bytecodeEmitNs += aotArtifact.stageTimingsNs?.bytecodeEmitNs ?? 0n;
+    mlirLlvmCodegenNs += aotArtifact.stageTimingsNs?.mlirLlvmCodegenNs ?? 0n;
+    lldLinkNs += aotArtifact.stageTimingsNs?.lldLinkNs ?? 0n;
   }
 
   const outputDigest = sha256(
@@ -421,6 +449,15 @@ export async function buildTsfgProject(projectDir, opts = {}) {
     ]),
   );
 
+  const timingsMs = buildTimingsMs({
+    frontendSnapshotNs,
+    hirCoreIrNs,
+    bytecodeEmitNs,
+    mlirLlvmCodegenNs,
+    lldLinkNs,
+    totalNs: process.hrtime.bigint() - totalStartNs,
+  });
+
   return {
     aotArtifact,
     buildKey,
@@ -429,5 +466,6 @@ export async function buildTsfgProject(projectDir, opts = {}) {
     outputDigest,
     outputs,
     paths,
+    timingsMs,
   };
 }

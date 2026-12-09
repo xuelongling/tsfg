@@ -169,11 +169,40 @@ function digestToRaw32(hashStr) {
   return Buffer.alloc(32);
 }
 
+/** Convert monotonic nanosecond duration to milliseconds rounded to 2 decimal places. */
+export function nsToMs2(ns) {
+  const ms = Number(ns ?? 0n) / 1e6;
+  return Math.max(0, Math.round(ms * 100) / 100);
+}
+
+/** Build canonical 5-stage + total monotonic timing telemetry (milliseconds, 2 decimal places). */
+export function buildTimingsMs({
+  frontendSnapshotNs = 0n,
+  hirCoreIrNs = 0n,
+  bytecodeEmitNs = 0n,
+  mlirLlvmCodegenNs = 0n,
+  lldLinkNs = 0n,
+  totalNs = 0n,
+} = {}) {
+  const effectiveTotalNs = totalNs > 0n
+    ? totalNs
+    : (frontendSnapshotNs + hirCoreIrNs + bytecodeEmitNs + mlirLlvmCodegenNs + lldLinkNs);
+  return {
+    frontendSnapshot: nsToMs2(frontendSnapshotNs),
+    hirCoreIr: nsToMs2(hirCoreIrNs),
+    bytecodeEmit: nsToMs2(bytecodeEmitNs),
+    mlirLlvmCodegen: nsToMs2(mlirLlvmCodegenNs),
+    lldLink: nsToMs2(lldLinkNs),
+    total: nsToMs2(effectiveTotalNs),
+  };
+}
+
 /**
  * Lower one or more TypeScript files through the frozen official Go TypeScript 7.0.2 frontend
  * (`tsfg-frontend.exe --tsfg-hir-v1`) into canonical typed HIR JSON (`tsfg.hir.v1`).
  */
 export function compileTsFilesToHir(files, opts = {}) {
+  const snapStartNs = process.hrtime.bigint();
   if (!Array.isArray(files) || files.length === 0) {
     throw new TypeError('r05-driver: at least one TypeScript source file is required');
   }
@@ -198,8 +227,10 @@ export function compileTsFilesToHir(files, opts = {}) {
   };
 
   const frontendExe = resolveFrontendExe(opts.frontend);
+  const reqBuf = Buffer.from(JSON.stringify(req), 'utf8');
+  const snapEndNs = process.hrtime.bigint();
   const fe = spawnSync(frontendExe, ['--tsfg-hir-v1'], {
-    input: Buffer.from(JSON.stringify(req), 'utf8'),
+    input: reqBuf,
     windowsHide: true,
     maxBuffer: 64 * 1024 * 1024,
   });
@@ -221,10 +252,15 @@ export function compileTsFilesToHir(files, opts = {}) {
     const summary = diags.map((d) => `${d.code}: ${d.message}`).join('; ') || fe.stderr.toString('utf8').trim() || 'unknown frontend error';
     throw Object.assign(new TypeError(`r05-frontend-reject: ${summary}`), { diagnostics: diags });
   }
+  const hirEndNs = process.hrtime.bigint();
   return {
     hir: parsed.program,
     hirJson: Buffer.from(rawStdout, 'utf8'),
     rootFile,
+    stageTimingsNs: {
+      frontendSnapshotNs: snapEndNs - snapStartNs,
+      hirCoreIrNs: hirEndNs - snapEndNs,
+    },
   };
 }
 
@@ -256,8 +292,10 @@ export function runCoreIrUnified(hirJsonBuffer, extraArgs = [], opts = {}) {
  * only when explicitly targeting a legacy v2-only VM binary).
  */
 export function compileTsFilesToCoreAndR05(files, opts = {}) {
-  const { hir, hirJson, rootFile } = compileTsFilesToHir(files, opts);
+  const totalStartNs = process.hrtime.bigint();
+  const { hir, hirJson, rootFile, stageTimingsNs: hirStageNs } = compileTsFilesToHir(files, opts);
 
+  const bcStartNs = process.hrtime.bigint();
   const wireVer = opts.bytecodeVersion ?? 3;
   const metaDir = resolveTempDir('tsfg-unified-meta');
   try {
@@ -318,6 +356,16 @@ export function compileTsFilesToCoreAndR05(files, opts = {}) {
   const abiHashHex = tmeta?.abiHash ?? hir.abiHash ?? '';
   const staticSchemaHashHex = tmeta?.staticSchemaHash ?? hir.staticSchemaHash ?? '';
 
+  const bcEndNs = process.hrtime.bigint();
+  const stageTimingsNs = {
+    frontendSnapshotNs: hirStageNs?.frontendSnapshotNs ?? 0n,
+    hirCoreIrNs: hirStageNs?.hirCoreIrNs ?? 0n,
+    bytecodeEmitNs: bcEndNs - bcStartNs,
+    mlirLlvmCodegenNs: 0n,
+    lldLinkNs: 0n,
+    totalNs: bcEndNs - totalStartNs,
+  };
+
   return {
     hir,
     hirJson,
@@ -334,6 +382,8 @@ export function compileTsFilesToCoreAndR05(files, opts = {}) {
     staticSchemaHash: digestToRaw32(staticSchemaHashHex),
     abiHashHex,
     staticSchemaHashHex,
+    stageTimingsNs,
+    timingsMs: buildTimingsMs(stageTimingsNs),
   };
 }
 
@@ -367,15 +417,21 @@ export function compileTsSourceToR05Bytecode(sourceText, opts = {}) {
   }
 
   if (opts.resolveImports && filePath && existsSync(filePath)) {
+    const graphStartNs = process.hrtime.bigint();
     const graph = collectTsModuleGraphFromDisk(
       filePath,
       opts.projectRoot ?? path.dirname(filePath),
       { frontend: opts.frontend },
     );
-    return compileTsFilesToCoreAndR05(
+    const graphNs = process.hrtime.bigint() - graphStartNs;
+    const res = compileTsFilesToCoreAndR05(
       graph.files.map((f) => ({ path: f.virtualPath, content: f.content })),
       { ...opts, rootFile: graph.rootVirtualPath },
     );
+    res.stageTimingsNs.frontendSnapshotNs += graphNs;
+    res.stageTimingsNs.totalNs += graphNs;
+    res.timingsMs = buildTimingsMs(res.stageTimingsNs);
+    return res;
   }
 
   const rootVirtual = normalizeVirtualTsPath(filePath);
