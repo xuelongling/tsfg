@@ -1587,13 +1587,16 @@ struct MlirModuleBuilder {
       if (mb.isTsfgRt) {
         if (mb.isWin64) {
           mb.callVoid("tsfg_rt_global_get", {tmpValBuf, engArg, mb.cI32(slot)});
+          emitCheckTrapOrExc();
           return mb.loadTsfgVal(tmpValBuf);
         }
         auto pair = mb.callRet("tsfg_rt_global_get", mb.sysvPairTy, {engArg, mb.cI32(slot)});
+        emitCheckTrapOrExc();
         return mb.unpackSysvTsfgVal(pair);
       }
       auto tag = mb.callRet("tsfg_eng_global_get_tag", mb.i16Ty, {engArg, mb.cI32(slot)});
       auto pay = mb.callRet("tsfg_eng_global_get_payload", mb.i64Ty, {engArg, mb.cI32(slot)});
+      emitCheckTrapOrExc();
       return {tag, pay};
     }
 
@@ -1660,6 +1663,53 @@ struct MlirModuleBuilder {
       }
       mb.callVoid(isInit ? "tsfg_eng_env_init_admitted" : "tsfg_eng_env_store_admitted",
                   {engArg, curEnv, mb.cI32(envSlot), v.tag, v.pay});
+    }
+
+    void emitCloneOwnEnv() {
+      if (!fn.needsEnv) return;
+      uint32_t nSlots = static_cast<uint32_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
+      if (mb.isTsfgRt) {
+        auto parentEnv = loadEnvArgPtr();
+        auto newEnv = mb.callRet("tsfg_rt_alloc_env", mb.ptrTy, {engArg, mb.cI32(nSlots), parentEnv});
+        emitCheckTrapOrExc();
+        auto newEnvSlot = rootVal({mb.cI16(TAG_REF), mb.ptrToPay(newEnv)});
+        for (uint32_t k = 0; k < static_cast<uint32_t>(fn.ownEnvSlots.size()); ++k) {
+          BoxedVal v = emitEnvLoad(0, static_cast<int32_t>(k));
+          auto newEnvPtr = mb.payToPtr(loadSlot(newEnvSlot).pay);
+          auto tag64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, v.tag);
+          mb.callVoid("tsfg_rt_obj_set_scalar", {newEnvPtr, mb.cI32(2 * static_cast<int32_t>(k)), tag64});
+          mb.callVoid("tsfg_rt_obj_set_scalar", {newEnvPtr, mb.cI32(2 * static_cast<int32_t>(k) + 1), v.pay});
+          auto isRef = mb.isGcPtrTag(v.tag);
+          auto childPtr = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
+          mb.callVoid("tsfg_rt_obj_set_ref", {engArg, newEnvPtr, mb.cI32(1 + static_cast<int32_t>(k)), childPtr});
+        }
+        storeSlot(ownEnvLocal, loadSlot(newEnvSlot));
+        return;
+      }
+      if (!ownEnvSlot) return;
+      auto oldId = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, ownEnvSlot).getResult();
+      auto parentId = mb.callRet("tsfg_eng_env_parent", mb.i64Ty, {engArg, oldId});
+      auto newId = mb.callRet("tsfg_eng_env_alloc", mb.i64Ty, {engArg, parentId, mb.cI32(nSlots)});
+      for (uint32_t k = 0; k < static_cast<uint32_t>(fn.ownEnvSlots.size()); ++k) {
+        auto t = mb.callRet("tsfg_eng_env_load_tag", mb.i16Ty, {engArg, oldId, mb.cI32(k)});
+        auto p = mb.callRet("tsfg_eng_env_load_payload", mb.i64Ty, {engArg, oldId, mb.cI32(k)});
+        mb.callVoid("tsfg_eng_env_init_admitted", {engArg, newId, mb.cI32(k), t, p});
+      }
+      mlir::LLVM::StoreOp::create(mb.b, loc(), newId, ownEnvSlot);
+    }
+
+    mlir::Value logicalAssignNeedsRhsI1(const std::string &op, BoxedVal cur) {
+      if (op == "||=") {
+        auto t = toCondI1(cur);
+        return mlir::arith::XOrIOp::create(mb.b, loc(), t, mb.cI1(true)).getResult();
+      }
+      if (op == "&&=") {
+        return toCondI1(cur);
+      }
+      // "??" "="
+      auto isU = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, cur.tag, mb.cI16(TAG_UNDEF));
+      auto isN = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, cur.tag, mb.cI16(TAG_NULL));
+      return mlir::arith::OrIOp::create(mb.b, loc(), isU, isN).getResult();
     }
 
     BoxedVal emitObjCloneIfValue(BoxedVal v, llvm::StringRef type, const HirExpr *srcExpr) {
@@ -2648,6 +2698,24 @@ struct MlirModuleBuilder {
           emitStoreToLValue(e->left.get(), rv);
           return rv;
         }
+        if (e->op == "||=" || e->op == "&&=" || e->op == "??" "=") {
+          BoxedVal cur = lowerExpr(e->left.get());
+          auto resSlot = allocLocalSlot(e->type);
+          storeSlot(resSlot, cur);
+          auto needRhs = logicalAssignNeedsRhsI1(e->op, cur);
+          auto *rhsB = createBlock();
+          auto *doneB = createBlock();
+          mlir::cf::CondBranchOp::create(mb.b, loc(), needRhs, rhsB, doneB);
+          mb.b.setInsertionPointToStart(rhsB);
+          BoxedVal rv = emitObjCloneIfValue(lowerExpr(e->right.get()), e->type, e->right.get());
+          if (!isTerminated()) {
+            emitStoreToLValue(e->left.get(), rv);
+            storeSlot(resSlot, rv);
+            mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+          }
+          mb.b.setInsertionPointToStart(doneB);
+          return loadSlot(resSlot);
+        }
         std::string binOp = e->op.substr(0, e->op.size() - 1);
         BoxedVal cur = lowerExpr(e->left.get());
         BoxedVal rhs = lowerExpr(e->right.get());
@@ -2707,9 +2775,87 @@ struct MlirModuleBuilder {
         BoxedVal recv = lowerExpr(e->receiver.get());
         LocalSlot recvSlot;
         if (mb.isTsfgRt) recvSlot = rootVal(recv);
+        std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
+        bool isSetterCall = !e->target.empty() && mb.fnIdxById.count(e->target);
+        if (e->op == "||=" || e->op == "&&=" || e->op == "??" "=") {
+          BoxedVal oldV;
+          if (isSetterCall) {
+            std::string getterId;
+            std::string ownerTy = !e->ownerType.empty() ? e->ownerType : recvBaseTy;
+            for (const HirTypeDecl *td = mb.prog.findType(ownerTy); td != nullptr;
+                 td = td->baseClass.empty() ? nullptr : mb.prog.findType(td->baseClass)) {
+              for (const auto &m : td->methods) {
+                if (m.kind == "getter" && m.name == e->name && mb.fnIdxById.count(m.functionId)) {
+                  getterId = m.functionId;
+                  break;
+                }
+              }
+              if (!getterId.empty()) break;
+            }
+            if (!getterId.empty()) {
+              oldV = emitCallToFunction(mb.fnIdxById.at(getterId), getterId, nullptr, {recv}, true);
+              if (mb.isTsfgRt) recv = loadSlot(recvSlot);
+            } else if (e->fieldIndex >= 0) {
+              if (mb.isTsfgRt) {
+                mlir::Value objPtr = mb.payToPtr(recv.pay);
+                auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex)});
+                auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1)});
+                auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
+                auto isRef = mb.isGcPtrTag(tag);
+                auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(e->fieldIndex)});
+                oldV = {tag, mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay)};
+              } else {
+                oldV = {mb.callRet("tsfg_eng_obj_get_field_tag", mb.i16Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)}),
+                        mb.callRet("tsfg_eng_obj_get_field_payload", mb.i64Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)})};
+              }
+            } else {
+              mb.error = "[unified-aot-prop-set] logical assignment on write-only setter '" + e->name + "' without getter";
+              return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+            }
+          } else if (mb.isTsfgRt) {
+            mlir::Value objPtr = mb.payToPtr(recv.pay);
+            auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex)});
+            auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1)});
+            auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
+            auto isRef = mb.isGcPtrTag(tag);
+            auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(e->fieldIndex)});
+            oldV = {tag, mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay)};
+          } else {
+            oldV = {mb.callRet("tsfg_eng_obj_get_field_tag", mb.i16Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)}),
+                    mb.callRet("tsfg_eng_obj_get_field_payload", mb.i64Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)})};
+          }
+          auto resSlot = allocLocalSlot(e->type);
+          storeSlot(resSlot, oldV);
+          auto needRhs = logicalAssignNeedsRhsI1(e->op, oldV);
+          auto *rhsB = createBlock();
+          auto *doneB = createBlock();
+          mlir::cf::CondBranchOp::create(mb.b, loc(), needRhs, rhsB, doneB);
+          mb.b.setInsertionPointToStart(rhsB);
+          BoxedVal rv = emitObjCloneIfValue(lowerExpr(e->right.get()), e->type, e->right.get());
+          if (!isTerminated()) {
+            if (mb.isTsfgRt) recv = loadSlot(recvSlot);
+            storeSlot(resSlot, rv);
+            if (isSetterCall) {
+              auto fit = mb.fnIdxById.find(e->target);
+              emitCallToFunction(fit->second, e->target, nullptr, {recv, rv}, true);
+            } else if (mb.isTsfgRt) {
+              mlir::Value objPtr = mb.payToPtr(recv.pay);
+              auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, rv.tag);
+              mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * e->fieldIndex), t64});
+              mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1), rv.pay});
+              auto isRef = mb.isGcPtrTag(rv.tag);
+              auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(rv.pay), mb.cNullPtr());
+              mb.callVoid("tsfg_rt_obj_set_ref", {engArg, objPtr, mb.cI32(e->fieldIndex), child});
+            } else {
+              mb.callVoid("tsfg_eng_obj_set_field", {engArg, recv.pay, mb.cI32(e->fieldIndex), rv.tag, rv.pay, mb.cI32(1)});
+            }
+            if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+          }
+          mb.b.setInsertionPointToStart(doneB);
+          return loadSlot(resSlot);
+        }
         BoxedVal rv = lowerExpr(e->right.get());
         if (mb.isTsfgRt) recv = loadSlot(recvSlot);
-        std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
         if (e->name == "length" && isArrayType(recvBaseTy)) {
           if (!e->op.empty() && e->op != "=") {
             std::string binOp = e->op.substr(0, e->op.size() - 1);
@@ -2738,7 +2884,6 @@ struct MlirModuleBuilder {
           emitCheckTrapOrExc();
           return rv;
         }
-        bool isSetterCall = !e->target.empty() && mb.fnIdxById.count(e->target);
         if (!e->op.empty() && e->op != "=") {
           std::string binOp = e->op.substr(0, e->op.size() - 1);
           BoxedVal oldV;
@@ -2864,6 +3009,63 @@ struct MlirModuleBuilder {
         std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
         bool isSp = isSpanType(recvBaseTy);
         BoxedVal rv;
+        if (e->op == "||=" || e->op == "&&=" || e->op == "??" "=") {
+          if (mb.isTsfgRt) {
+            recv = loadSlot(recvSlot);
+            idx = loadSlot(idxSlot);
+          }
+          auto idx32Read = mb.payToI32(idx.pay);
+          BoxedVal oldV;
+          if (mb.isTsfgRt) {
+            const char *getSym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
+            if (mb.isWin64) {
+              mb.callVoid(getSym, {tmpValBuf, engArg, mb.payToPtr(recv.pay), idx32Read});
+              emitCheckTrapOrExc();
+              oldV = mb.loadTsfgVal(tmpValBuf);
+            } else {
+              auto pair = mb.callRet(getSym, mb.sysvPairTy, {engArg, mb.payToPtr(recv.pay), idx32Read});
+              emitCheckTrapOrExc();
+              oldV = mb.unpackSysvTsfgVal(pair);
+            }
+          } else {
+            auto tag = mb.callRet("tsfg_eng_read_elem_tag", mb.i16Ty, {engArg, recv.tag, recv.pay, idx32Read});
+            auto pay = mb.callRet("tsfg_eng_read_elem_payload", mb.i64Ty, {engArg, recv.tag, recv.pay, idx32Read});
+            emitCheckTrapOrExc();
+            oldV = {tag, pay};
+          }
+          auto resSlot = allocLocalSlot(e->type);
+          storeSlot(resSlot, oldV);
+          auto needRhs = logicalAssignNeedsRhsI1(e->op, oldV);
+          auto *rhsB = createBlock();
+          auto *doneB = createBlock();
+          mlir::cf::CondBranchOp::create(mb.b, loc(), needRhs, rhsB, doneB);
+          mb.b.setInsertionPointToStart(rhsB);
+          BoxedVal rhs = emitObjCloneIfValue(lowerExpr(rhsNode), e->type, rhsNode);
+          if (!isTerminated()) {
+            storeSlot(resSlot, rhs);
+            if (mb.isTsfgRt) {
+              recv = loadSlot(recvSlot);
+              idx = loadSlot(idxSlot);
+            }
+            auto idx32W = mb.payToI32(idx.pay);
+            if (mb.isTsfgRt) {
+              const char *setSym = isSp ? "tsfg_rt_span_set" : "tsfg_rt_array_set";
+              if (mb.isWin64) {
+                mb.storeTsfgVal(tmpValBuf, rhs);
+                mb.callVoid(setSym, {engArg, mb.payToPtr(recv.pay), idx32W, tmpValBuf});
+              } else {
+                auto [lo, hi] = mb.packSysvTsfgVal(rhs);
+                mb.callVoid(setSym, {engArg, mb.payToPtr(recv.pay), idx32W, lo, hi});
+              }
+            } else {
+              mb.callVoid("tsfg_eng_arr_set", {engArg, recv.pay, idx32W, rhs.tag, rhs.pay});
+            }
+            emitCheckTrapOrExc();
+            if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+          }
+          mb.b.setInsertionPointToStart(doneB);
+          return loadSlot(resSlot);
+        }
         if (!e->op.empty() && e->op != "=") {
           std::string binOp = e->op.substr(0, e->op.size() - 1);
           if (mb.isTsfgRt) {
@@ -4883,6 +5085,89 @@ struct MlirModuleBuilder {
           auto res = mb.callRet("atan2", mb.f64Ty, {da, db});
           return {mb.cI16(TAG_F64), mb.canonF64(res)};
         }
+        if ((e->op == "isNaN" || e->op == "Number.isNaN" ||
+             e->op == "isFinite" || e->op == "Number.isFinite" ||
+             e->op == "Number.isInteger") && !e->args.empty()) {
+          BoxedVal a = lowerExpr(e->args[0].get());
+          auto resSlot = allocLocalSlot("bool");
+          storeSlot(resSlot, {mb.cI16(TAG_BOOL), mb.cI64(0)});
+          auto isF64 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, a.tag, mb.cI16(TAG_F64));
+          auto isF32 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, a.tag, mb.cI16(TAG_F32));
+          auto isInt = mlir::arith::OrIOp::create(
+              mb.b, loc(),
+              mlir::arith::OrIOp::create(
+                  mb.b, loc(),
+                  mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, a.tag, mb.cI16(TAG_I32)),
+                  mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, a.tag, mb.cI16(TAG_I64))),
+              mlir::arith::OrIOp::create(
+                  mb.b, loc(),
+                  mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, a.tag, mb.cI16(TAG_U32)),
+                  mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, a.tag, mb.cI16(TAG_U64))));
+          auto *f64B = createBlock();
+          auto *chkF32B = createBlock();
+          auto *f32B = createBlock();
+          auto *chkIntB = createBlock();
+          auto *doneB = createBlock();
+          mlir::cf::CondBranchOp::create(mb.b, loc(), isF64, f64B, chkF32B);
+
+          mb.b.setInsertionPointToStart(f64B);
+          mlir::Value r64;
+          if (e->op == "isNaN" || e->op == "Number.isNaN") {
+            auto d = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f64Ty, a.pay).getResult();
+            r64 = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::UNO, d, d).getResult();
+          } else {
+            auto expMask = mb.cI64(0x7ff0000000000000LL);
+            auto expBits = mlir::arith::AndIOp::create(mb.b, loc(), a.pay, expMask);
+            auto fin = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, expBits, expMask).getResult();
+            if (e->op == "Number.isInteger") {
+              auto d = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f64Ty, a.pay).getResult();
+              mb.declareExtern("trunc", mb.f64Ty, {mb.f64Ty});
+              auto tr = mb.callRet("trunc", mb.f64Ty, {d});
+              auto eqTr = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OEQ, tr, d).getResult();
+              r64 = mlir::arith::AndIOp::create(mb.b, loc(), fin, eqTr).getResult();
+            } else {
+              r64 = fin;
+            }
+          }
+          storeSlot(resSlot, {mb.cI16(TAG_BOOL), mb.boolToPay(r64)});
+          mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+
+          mb.b.setInsertionPointToStart(chkF32B);
+          mlir::cf::CondBranchOp::create(mb.b, loc(), isF32, f32B, chkIntB);
+
+          mb.b.setInsertionPointToStart(f32B);
+          mlir::Value r32;
+          auto bits32 = mb.payToI32(a.pay);
+          if (e->op == "isNaN" || e->op == "Number.isNaN") {
+            auto f = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f32Ty, bits32).getResult();
+            r32 = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::UNO, f, f).getResult();
+          } else {
+            auto expMask32 = mb.cI32(0x7f800000);
+            auto expBits32 = mlir::arith::AndIOp::create(mb.b, loc(), bits32, expMask32);
+            auto fin = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, expBits32, expMask32).getResult();
+            if (e->op == "Number.isInteger") {
+              auto f = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f32Ty, bits32).getResult();
+              auto d = mlir::arith::ExtFOp::create(mb.b, loc(), mb.f64Ty, f).getResult();
+              mb.declareExtern("trunc", mb.f64Ty, {mb.f64Ty});
+              auto tr = mb.callRet("trunc", mb.f64Ty, {d});
+              auto eqTr = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OEQ, tr, d).getResult();
+              r32 = mlir::arith::AndIOp::create(mb.b, loc(), fin, eqTr).getResult();
+            } else {
+              r32 = fin;
+            }
+          }
+          storeSlot(resSlot, {mb.cI16(TAG_BOOL), mb.boolToPay(r32)});
+          mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+
+          mb.b.setInsertionPointToStart(chkIntB);
+          if (e->op == "isFinite" || e->op == "Number.isFinite" || e->op == "Number.isInteger") {
+            storeSlot(resSlot, {mb.cI16(TAG_BOOL), mb.boolToPay(isInt)});
+          }
+          mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+
+          mb.b.setInsertionPointToStart(doneB);
+          return loadSlot(resSlot);
+        }
         return {mb.cI16(TAG_F64), mb.cI64(0)};
       }
 
@@ -5290,6 +5575,7 @@ struct MlirModuleBuilder {
       if (s.kind == "while" || s.kind == "for" || s.kind == "do_while") {
         auto loopLabels = takeLoopLabels(s.label);
         pushScope();
+        if (s.kind == "for" && s.freshEnv) emitCloneOwnEnv();
         if (s.kind == "for" && s.init) lowerStmt(*s.init);
         auto *hdrB = createBlock();
         auto *bodyB = createBlock();
@@ -5298,7 +5584,7 @@ struct MlirModuleBuilder {
         if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), s.kind == "do_while" ? bodyB : hdrB);
 
         mb.b.setInsertionPointToStart(hdrB);
-        emitFuelCheck(2);
+        if (s.kind != "do_while") emitFuelCheck(2);
         if (s.cond) {
           mlir::Value c = toCondI1(lowerExpr(s.cond.get()));
           if (!isTerminated()) mlir::cf::CondBranchOp::create(mb.b, loc(), c, bodyB, exitLoopB);
@@ -5309,6 +5595,7 @@ struct MlirModuleBuilder {
         loopStack.push_back({std::move(loopLabels), stepB, exitLoopB, tryStack.size(), spanScopes.size()});
         mb.b.setInsertionPointToStart(bodyB);
         if (s.kind == "do_while") emitFuelCheck(2);
+        if ((s.kind == "while" || s.kind == "do_while") && s.freshEnv) emitCloneOwnEnv();
         pushScope();
         lowerStmts(s.body);
         popScope();
@@ -5316,6 +5603,7 @@ struct MlirModuleBuilder {
         loopStack.pop_back();
 
         mb.b.setInsertionPointToStart(stepB);
+        if (s.kind == "for" && s.freshEnv) emitCloneOwnEnv();
         if (s.update) lowerExpr(s.update.get());
         if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
 
@@ -5371,6 +5659,7 @@ struct MlirModuleBuilder {
 
         loopStack.push_back({std::move(loopLabels), stepB, exitLoopB, tryStack.size(), spanScopes.size()});
         mb.b.setInsertionPointToStart(bodyB);
+        if (s.freshEnv) emitCloneOwnEnv();
         pushScope();
         BoxedVal curIt = loadSlot(iterSlot);
         auto ci = mb.payToI32(loadSlot(idxSlot).pay);

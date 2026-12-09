@@ -63,12 +63,14 @@ pub const AotExecState = struct {
     has_exc: bool = false,
     exc_val: TsfgVal = TsfgVal.undef(),
     globals: std.ArrayListUnmanaged(TsfgVal) = .empty,
+    global_init: std.ArrayListUnmanaged(bool) = .empty,
     hot_native_cells: std.AutoHashMapUnmanaged(u32, TsfgHotNativeFn) = .empty,
     next_dynamic_hot_id: u32 = 0x1000_0000,
     hook_attached: bool = false,
 
     pub fn deinit(self: *AotExecState, allocator: std.mem.Allocator) void {
         self.globals.deinit(allocator);
+        self.global_init.deinit(allocator);
         self.hot_native_cells.deinit(allocator);
     }
 
@@ -1081,11 +1083,23 @@ pub export fn tsfg_rt_global_get(handle: ?*anyopaque, slot: u32) callconv(.c) Ts
     const eng = unwrapEngine(handle) orelse return TsfgVal.undef();
     if (eng.hot.attached_vm) |vm_inst| {
         if (slot < vm_inst.globals.len) {
+            if (slot >= vm_inst.global_init.len or !vm_inst.global_init[slot]) {
+                eng.aot.setTrap(TRAP_TDZ);
+                return TsfgVal.undef();
+            }
             return vm_inst.globals[slot].toTsfgVal();
         }
+        eng.aot.setTrap(TRAP_TDZ);
         return TsfgVal.undef();
     }
-    if (slot >= eng.aot.globals.items.len) return TsfgVal.undef();
+    if (slot >= eng.aot.global_init.items.len or !eng.aot.global_init.items[slot]) {
+        eng.aot.setTrap(TRAP_TDZ);
+        return TsfgVal.undef();
+    }
+    if (slot >= eng.aot.globals.items.len) {
+        eng.aot.setTrap(TRAP_TDZ);
+        return TsfgVal.undef();
+    }
     return eng.aot.globals.items[slot];
 }
 
@@ -1107,7 +1121,16 @@ pub export fn tsfg_rt_global_set(handle: ?*anyopaque, slot: u32, val: TsfgVal) c
         };
         @memset(eng.aot.globals.items[old_len..needed], TsfgVal.undef());
     }
+    if (needed > eng.aot.global_init.items.len) {
+        const old_init = eng.aot.global_init.items.len;
+        eng.aot.global_init.resize(eng.allocator, needed) catch {
+            eng.aot.setTrap(TRAP_OOM);
+            return;
+        };
+        @memset(eng.aot.global_init.items[old_init..needed], false);
+    }
     eng.aot.globals.items[slot] = val;
+    eng.aot.global_init.items[slot] = true;
 }
 
 // ----------------------------------------------------------------------------

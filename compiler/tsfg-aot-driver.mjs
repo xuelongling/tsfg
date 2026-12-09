@@ -405,7 +405,9 @@ int main(int argc, char **argv) {
   }
   if (tsfg_rt_has_exc(e) != 0) {
     TsfgVal ex = tsfg_rt_take_exc(e);
-    printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d}\\n", (unsigned)ex.tag, (int32_t)(uint32_t)ex.payload);
+    uint64_t rem = tsfg_rt_get_fuel(e);
+    uint64_t consumed = fuel >= rem ? (fuel - rem) : 0;
+    printf("{\\"status\\":\\"managed_exception\\",\\"code\\":\\"r01-e-uncaught\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu}\\n", (unsigned)ex.tag, ex.tag == 9 ? 0 : (int32_t)(uint32_t)ex.payload, (unsigned long long)consumed);
     tsfg_engine_destroy(e);
     return 2;
   }
@@ -428,25 +430,61 @@ ${cases.join(' else ')}
     exit_code = 2;
   } else if (tsfg_rt_has_exc(e) != 0) {
     TsfgVal ex = tsfg_rt_take_exc(e);
-    printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu}\\n", (unsigned)ex.tag, (int32_t)(uint32_t)ex.payload, (unsigned long long)fuel_consumed);
+    printf("{\\"status\\":\\"managed_exception\\",\\"code\\":\\"r01-e-uncaught\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu}\\n", (unsigned)ex.tag, ex.tag == 9 ? 0 : (int32_t)(uint32_t)ex.payload, (unsigned long long)fuel_consumed);
     exit_code = 2;
   } else {
+    uint64_t spay = (out_val.tag == 9) ? 0ULL : out_val.payload;
     printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"i64Str\\":\\"%lld\\",\\"u32\\":%u,\\"u64\\":%llu,\\"u64Str\\":\\"%llu\\",\\"f32Bits\\":\\"%08x\\",\\"f64Bits\\":\\"%016llx\\",\\"bool\\":%s,\\"fuelConsumed\\":%llu",
       (unsigned)out_val.tag,
-      (int32_t)(uint32_t)out_val.payload,
-      (long long)(int64_t)out_val.payload,
-      (long long)(int64_t)out_val.payload,
-      (unsigned)(uint32_t)out_val.payload,
-      (unsigned long long)out_val.payload,
-      (unsigned long long)out_val.payload,
-      (unsigned)(uint32_t)out_val.payload,
-      (unsigned long long)out_val.payload,
-      out_val.payload != 0 ? "true" : "false",
+      (int32_t)(uint32_t)spay,
+      (long long)(int64_t)spay,
+      (long long)(int64_t)spay,
+      (unsigned)(uint32_t)spay,
+      (unsigned long long)spay,
+      (unsigned long long)spay,
+      (unsigned)(uint32_t)spay,
+      (unsigned long long)spay,
+      spay != 0 ? "true" : "false",
       (unsigned long long)fuel_consumed);
-    if (out_val.tag == 9 && out_val.payload != 0) {
+    if (out_val.tag == 9) {
       void *sptr = (void *)(uintptr_t)out_val.payload;
-      uint32_t slen = tsfg_rt_string_len(sptr);
-      printf(",\\"stringLen\\":%u,\\"stringUnits\\":[", slen);
+      uint32_t slen = sptr ? tsfg_rt_string_len(sptr) : 0u;
+      printf(",\\"str\\":\\"");
+      for (uint32_t si = 0; si < slen; si++) {
+        uint16_t cu = (uint16_t)tsfg_rt_string_char_code_at(e, sptr, si);
+        if (cu == '"') fputs("\\\\\\"", stdout);
+        else if (cu == '\\\\') fputs("\\\\\\\\", stdout);
+        else if (cu == '\\b') fputs("\\\\b", stdout);
+        else if (cu == '\\f') fputs("\\\\f", stdout);
+        else if (cu == '\\n') fputs("\\\\n", stdout);
+        else if (cu == '\\r') fputs("\\\\r", stdout);
+        else if (cu == '\\t') fputs("\\\\t", stdout);
+        else if (cu < 0x20u) printf("\\\\u%04x", (unsigned)cu);
+        else if (cu < 0x80u) putchar((int)cu);
+        else if (cu >= 0xD800u && cu <= 0xDBFFu && si + 1u < slen) {
+          uint16_t lo = (uint16_t)tsfg_rt_string_char_code_at(e, sptr, si + 1u);
+          if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+            uint32_t cp = 0x10000u + (((uint32_t)(cu - 0xD800u) << 10) | (uint32_t)(lo - 0xDC00u));
+            putchar((int)(0xF0u | (cp >> 18)));
+            putchar((int)(0x80u | ((cp >> 12) & 0x3Fu)));
+            putchar((int)(0x80u | ((cp >> 6) & 0x3Fu)));
+            putchar((int)(0x80u | (cp & 0x3Fu)));
+            si++;
+          } else {
+            printf("\\\\u%04x", (unsigned)cu);
+          }
+        } else if (cu >= 0xD800u && cu <= 0xDFFFu) {
+          printf("\\\\u%04x", (unsigned)cu);
+        } else if (cu < 0x800u) {
+          putchar((int)(0xC0u | (cu >> 6)));
+          putchar((int)(0x80u | (cu & 0x3Fu)));
+        } else {
+          putchar((int)(0xE0u | (cu >> 12)));
+          putchar((int)(0x80u | ((cu >> 6) & 0x3Fu)));
+          putchar((int)(0x80u | (cu & 0x3Fu)));
+        }
+      }
+      printf("\\",\\"stringLen\\":%u,\\"stringUnits\\":[", slen);
       for (uint32_t si = 0; si < slen; si++) {
         if (si > 0) printf(",");
         printf("%u", (unsigned)tsfg_rt_string_char_code_at(e, sptr, si));
@@ -539,7 +577,7 @@ int main(int argc, char **argv) {
   if (tsfg_eng_has_exc(e) != 0) {
     uint16_t et = tsfg_eng_take_exc_tag(e);
     uint64_t ep = tsfg_eng_take_exc_payload(e);
-    printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d}\\n", (unsigned)et, (int32_t)(uint32_t)ep);
+    printf("{\\"status\\":\\"managed_exception\\",\\"code\\":\\"r01-e-uncaught\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu}\\n", (unsigned)et, et == 9 ? 0 : (int32_t)(uint32_t)ep, (unsigned long long)tsfg_eng_fuel_consumed(e));
     tsfg_eng_destroy(e);
     return 2;
   }
@@ -563,24 +601,60 @@ ${cases.join(' else ')}
   } else if (tsfg_eng_has_exc(e) != 0) {
     uint16_t et = tsfg_eng_take_exc_tag(e);
     uint64_t ep = tsfg_eng_take_exc_payload(e);
-    printf("{\\"status\\":\\"managed_exception\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu}\\n", (unsigned)et, (int32_t)(uint32_t)ep, (unsigned long long)fuel_consumed);
+    printf("{\\"status\\":\\"managed_exception\\",\\"code\\":\\"r01-e-uncaught\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu}\\n", (unsigned)et, et == 9 ? 0 : (int32_t)(uint32_t)ep, (unsigned long long)fuel_consumed);
     exit_code = 2;
   } else {
+    uint64_t spay = (ot == 9) ? 0ULL : op;
     printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"i64Str\\":\\"%lld\\",\\"u32\\":%u,\\"u64\\":%llu,\\"u64Str\\":\\"%llu\\",\\"f32Bits\\":\\"%08x\\",\\"f64Bits\\":\\"%016llx\\",\\"bool\\":%s,\\"fuelConsumed\\":%llu",
       (unsigned)ot,
-      (int32_t)(uint32_t)op,
-      (long long)(int64_t)op,
-      (long long)(int64_t)op,
-      (unsigned)(uint32_t)op,
-      (unsigned long long)op,
-      (unsigned long long)op,
-      (unsigned)(uint32_t)op,
-      (unsigned long long)op,
-      op != 0 ? "true" : "false",
+      (int32_t)(uint32_t)spay,
+      (long long)(int64_t)spay,
+      (long long)(int64_t)spay,
+      (unsigned)(uint32_t)spay,
+      (unsigned long long)spay,
+      (unsigned long long)spay,
+      (unsigned)(uint32_t)spay,
+      (unsigned long long)spay,
+      spay != 0 ? "true" : "false",
       (unsigned long long)fuel_consumed);
     if (ot == 9) {
       uint32_t slen = tsfg_eng_str_len(e, op);
-      printf(",\\"stringLen\\":%u,\\"stringUnits\\":[", slen);
+      printf(",\\"str\\":\\"");
+      for (uint32_t si = 0; si < slen; si++) {
+        uint16_t cu = tsfg_eng_str_get_u16(e, op, si);
+        if (cu == '"') fputs("\\\\\\"", stdout);
+        else if (cu == '\\\\') fputs("\\\\\\\\", stdout);
+        else if (cu == '\\b') fputs("\\\\b", stdout);
+        else if (cu == '\\f') fputs("\\\\f", stdout);
+        else if (cu == '\\n') fputs("\\\\n", stdout);
+        else if (cu == '\\r') fputs("\\\\r", stdout);
+        else if (cu == '\\t') fputs("\\\\t", stdout);
+        else if (cu < 0x20u) printf("\\\\u%04x", (unsigned)cu);
+        else if (cu < 0x80u) putchar((int)cu);
+        else if (cu >= 0xD800u && cu <= 0xDBFFu && si + 1u < slen) {
+          uint16_t lo = tsfg_eng_str_get_u16(e, op, si + 1u);
+          if (lo >= 0xDC00u && lo <= 0xDFFFu) {
+            uint32_t cp = 0x10000u + (((uint32_t)(cu - 0xD800u) << 10) | (uint32_t)(lo - 0xDC00u));
+            putchar((int)(0xF0u | (cp >> 18)));
+            putchar((int)(0x80u | ((cp >> 12) & 0x3Fu)));
+            putchar((int)(0x80u | ((cp >> 6) & 0x3Fu)));
+            putchar((int)(0x80u | (cp & 0x3Fu)));
+            si++;
+          } else {
+            printf("\\\\u%04x", (unsigned)cu);
+          }
+        } else if (cu >= 0xD800u && cu <= 0xDFFFu) {
+          printf("\\\\u%04x", (unsigned)cu);
+        } else if (cu < 0x800u) {
+          putchar((int)(0xC0u | (cu >> 6)));
+          putchar((int)(0x80u | (cu & 0x3Fu)));
+        } else {
+          putchar((int)(0xE0u | (cu >> 12)));
+          putchar((int)(0x80u | ((cu >> 6) & 0x3Fu)));
+          putchar((int)(0x80u | (cu & 0x3Fu)));
+        }
+      }
+      printf("\\",\\"stringLen\\":%u,\\"stringUnits\\":[", slen);
       for (uint32_t si = 0; si < slen; si++) {
         if (si > 0) printf(",");
         printf("%u", (unsigned)tsfg_eng_str_get_u16(e, op, si));

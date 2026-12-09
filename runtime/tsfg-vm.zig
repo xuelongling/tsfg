@@ -2010,15 +2010,45 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .bit_and => {
-                    regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() & regs[ins.b].asI32());
+                    const a = regs[ins.a];
+                    const b = regs[ins.b];
+                    if (a.tag == .u64 or b.tag == .u64) {
+                        regs[ins.dst] = TypedVal.fromU64(a.asU64() & b.asU64());
+                    } else if (a.tag == .i64 or b.tag == .i64) {
+                        regs[ins.dst] = TypedVal.fromI64(a.asI64() & b.asI64());
+                    } else if (a.tag == .u32 or b.tag == .u32) {
+                        regs[ins.dst] = TypedVal.fromU32(a.asU32() & b.asU32());
+                    } else {
+                        regs[ins.dst] = TypedVal.fromI32(a.asI32() & b.asI32());
+                    }
                     pc += 1;
                 },
                 .bit_or => {
-                    regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() | regs[ins.b].asI32());
+                    const a = regs[ins.a];
+                    const b = regs[ins.b];
+                    if (a.tag == .u64 or b.tag == .u64) {
+                        regs[ins.dst] = TypedVal.fromU64(a.asU64() | b.asU64());
+                    } else if (a.tag == .i64 or b.tag == .i64) {
+                        regs[ins.dst] = TypedVal.fromI64(a.asI64() | b.asI64());
+                    } else if (a.tag == .u32 or b.tag == .u32) {
+                        regs[ins.dst] = TypedVal.fromU32(a.asU32() | b.asU32());
+                    } else {
+                        regs[ins.dst] = TypedVal.fromI32(a.asI32() | b.asI32());
+                    }
                     pc += 1;
                 },
                 .bit_xor => {
-                    regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() ^ regs[ins.b].asI32());
+                    const a = regs[ins.a];
+                    const b = regs[ins.b];
+                    if (a.tag == .u64 or b.tag == .u64) {
+                        regs[ins.dst] = TypedVal.fromU64(a.asU64() ^ b.asU64());
+                    } else if (a.tag == .i64 or b.tag == .i64) {
+                        regs[ins.dst] = TypedVal.fromI64(a.asI64() ^ b.asI64());
+                    } else if (a.tag == .u32 or b.tag == .u32) {
+                        regs[ins.dst] = TypedVal.fromU32(a.asU32() ^ b.asU32());
+                    } else {
+                        regs[ins.dst] = TypedVal.fromI32(a.asI32() ^ b.asI32());
+                    }
                     pc += 1;
                 },
                 .shl_i32 => {
@@ -2162,7 +2192,7 @@ pub const VmInstance = struct {
                 .global_get => {
                     const slot: usize = @intCast(ins.imm32);
                     if (!self.global_init[slot]) {
-                        self.setTrap("r01-e-reference", "r01-modules", span);
+                        self.setTrap("r01-t-tdz", "r01-modules", span);
                         return TypedVal.undef();
                     }
                     regs[ins.dst] = self.globals[slot];
@@ -2820,7 +2850,16 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .bit_not => {
-                    regs[ins.dst] = TypedVal.fromI32(~regs[ins.a].asI32());
+                    const a = regs[ins.a];
+                    if (a.tag == .u64) {
+                        regs[ins.dst] = TypedVal.fromU64(~a.asU64());
+                    } else if (a.tag == .i64) {
+                        regs[ins.dst] = TypedVal.fromI64(~a.asI64());
+                    } else if (a.tag == .u32) {
+                        regs[ins.dst] = TypedVal.fromU32(~a.asU32());
+                    } else {
+                        regs[ins.dst] = TypedVal.fromI32(~a.asI32());
+                    }
                     pc += 1;
                 },
                 .neg_f64 => {
@@ -3352,8 +3391,12 @@ pub const VmInstance = struct {
                         regs[ins.dst] = TypedVal.fromF64Bits(strictNegF64(v.asF64()));
                     } else if (v.tag == .f32) {
                         regs[ins.dst] = TypedVal.fromF32Bits(strictNegF32(v.asF32()));
+                    } else if (v.tag == .u64) {
+                        regs[ins.dst] = TypedVal.fromU64(0 -% v.asU64());
                     } else if (v.tag == .i64) {
                         regs[ins.dst] = TypedVal.fromI64(0 -% v.asI64());
+                    } else if (v.tag == .u32) {
+                        regs[ins.dst] = TypedVal.fromU32(0 -% v.asU32());
                     } else {
                         regs[ins.dst] = TypedVal.fromI32(0 -% v.asI32());
                     }
@@ -3578,6 +3621,8 @@ pub const VmInstance = struct {
                         16 => TypedVal.fromI32(@as(i32, @as(i16, @bitCast(@as(u16, @truncate(raw)))))),
                         -16 => TypedVal.fromU32(@as(u32, @as(u16, @truncate(raw)))),
                         -32 => TypedVal.fromU32(@as(u32, @truncate(raw))),
+                        -64 => TypedVal.fromU64(raw),
+                        64 => TypedVal.fromI64(@bitCast(raw)),
                         else => TypedVal.fromI32(@bitCast(@as(u32, @truncate(raw)))),
                     };
                     pc += 1;
@@ -3588,6 +3633,38 @@ pub const VmInstance = struct {
                     if (mop == .clz32) {
                         const u: u32 = regs[ins.a].asU32();
                         regs[ins.dst] = TypedVal.fromI32(@intCast(@clz(u)));
+                    } else if (mop == .is_nan) {
+                        const v = regs[ins.a];
+                        const r = switch (v.tag) {
+                            .f64 => std.math.isNan(v.asF64()),
+                            .f32 => std.math.isNan(v.asF32()),
+                            else => false,
+                        };
+                        regs[ins.dst] = TypedVal.fromBool(r);
+                    } else if (mop == .is_finite) {
+                        const v = regs[ins.a];
+                        const r = switch (v.tag) {
+                            .i32, .i64, .u32, .u64 => true,
+                            .f64 => std.math.isFinite(v.asF64()),
+                            .f32 => std.math.isFinite(v.asF32()),
+                            else => false,
+                        };
+                        regs[ins.dst] = TypedVal.fromBool(r);
+                    } else if (mop == .is_integer) {
+                        const v = regs[ins.a];
+                        const r = switch (v.tag) {
+                            .i32, .i64, .u32, .u64 => true,
+                            .f64 => blk: {
+                                const x = v.asF64();
+                                break :blk std.math.isFinite(x) and @trunc(x) == x;
+                            },
+                            .f32 => blk: {
+                                const x = v.asF32();
+                                break :blk std.math.isFinite(x) and @trunc(x) == x;
+                            },
+                            else => false,
+                        };
+                        regs[ins.dst] = TypedVal.fromBool(r);
                     } else {
                         const x = regs[ins.a].asF64();
                         const res: f64 = switch (mop) {
@@ -3602,7 +3679,7 @@ pub const VmInstance = struct {
                             .tan => @tan(x),
                             .exp => @exp(x),
                             .log => @log(x),
-                            .clz32 => unreachable,
+                            .clz32, .is_nan, .is_finite, .is_integer => unreachable,
                         };
                         regs[ins.dst] = TypedVal.fromF64Bits(canonF64(res));
                     }

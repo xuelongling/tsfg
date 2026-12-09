@@ -23,6 +23,7 @@ import { REPO_ROOT, resolveRuntimeExe } from '../../compiler/tsfg-paths.mjs';
 import { runTsOnR05ZigVm } from '../../compiler/ts-driver.mjs';
 import { runTsOnWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
 import { runSdkConformanceCorpus } from '../../tooling/conformance/run-conformance.mjs';
+import { TsfgLspServer } from '../../tooling/lsp/tsfg-lsp.mjs';
 
 const TSFGC = path.join(REPO_ROOT, 'tooling', 'tsfgc.mjs');
 
@@ -658,6 +659,251 @@ export function signNan(): f64 { const z: f64 = 0.0; return Math.sign(z / z); }
       assert.equal(aotRes.result.status, 'ok', `AOT ${entry}`);
       assert.equal(aotRes.result.f64Bits, expectedBits, `AOT ${entry}`);
     }
+
+    // 17. Round-9: tsfg-prelude.d.ts strong-typed Math/Number/console/Error parity & tsfg-lsp verification
+    const preludeText = readFileSync(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), 'utf8');
+    const mathBlockMatch = preludeText.match(/interface Math \{([\s\S]*?)\n\}/);
+    assert.ok(mathBlockMatch, 'tsfg-prelude.d.ts must declare interface Math');
+    const mathBlock = mathBlockMatch[1];
+    for (const c of ['PI', 'E', 'SQRT2', 'LN2', 'LN10']) {
+      assert.match(mathBlock, new RegExp(`readonly\\s+${c}:\\s*f64;`), `Math missing constant ${c}`);
+    }
+    const expectedMathMethods = [
+      'abs', 'min', 'max', 'floor', 'ceil', 'round', 'trunc', 'sqrt', 'pow',
+      'sin', 'cos', 'tan', 'atan2', 'log', 'exp', 'imul', 'clz32', 'fround', 'sign',
+    ];
+    for (const m of expectedMathMethods) {
+      assert.match(mathBlock, new RegExp(`\\b${m}\\(`), `Math missing method ${m}`);
+    }
+    const declaredMathMethods = [...mathBlock.matchAll(/^\s*([a-zA-Z0-9_]+)\(/gm)].map((x) => x[1]);
+    assert.equal(declaredMathMethods.length, 19, `expected exact 19 Math methods, got ${declaredMathMethods.length}: ${declaredMathMethods.join(',')}`);
+    assert.ok(!/\brandom\s*\(/.test(mathBlock), 'Math must NOT declare non-deterministic random()');
+    assert.match(preludeText, /declare var Math: Math;/);
+
+    const numBlockMatch = preludeText.match(/interface NumberConstructor \{([\s\S]*?)\n\}/);
+    assert.ok(numBlockMatch, 'tsfg-prelude.d.ts must declare interface NumberConstructor');
+    for (const k of ['NaN', 'POSITIVE_INFINITY', 'NEGATIVE_INFINITY', 'MAX_SAFE_INTEGER', 'MIN_SAFE_INTEGER', 'isNaN', 'isFinite', 'isInteger']) {
+      assert.ok(numBlockMatch[1].includes(k), `NumberConstructor missing ${k}`);
+    }
+    assert.match(preludeText, /declare var Number: NumberConstructor;/);
+
+    const consoleBlockMatch = preludeText.match(/interface Console \{([\s\S]*?)\n\}/);
+    assert.ok(consoleBlockMatch, 'tsfg-prelude.d.ts must declare interface Console');
+    for (const k of ['log(', 'warn(', 'error(', 'assert(']) {
+      assert.ok(consoleBlockMatch[1].includes(k), `Console missing ${k}`);
+    }
+    assert.match(preludeText, /declare var console: Console;/);
+    // Ensure declaration-merging compatibility with standard TS lib.d.ts (no conflicting `declare const` or `declare class Error`)
+    assert.ok(!/declare\s+const\s+(Math|Number|console)\b/.test(preludeText));
+    assert.ok(!/declare\s+class\s+Error\b/.test(preludeText));
+    assert.match(preludeText, /interface ErrorConstructor \{/);
+    assert.match(preludeText, /declare var Error: ErrorConstructor;/);
+    // Round-10 P1-6: Read<T>/Write<T>/Query<T> unwrap directly to component fields (no .value wrapper)
+    assert.match(preludeText, /type UnwrapAccess<A>/);
+    assert.match(preludeText, /type QueryRow<T extends readonly unknown\[\]>/);
+    assert.match(preludeText, /interface Query<T extends readonly unknown\[\]> \{\s*\[Symbol\.iterator\]\(\): Iterator<QueryRow<T>>;/);
+    assert.ok(!/interface Read<T> \{[^}]*?\bvalue:/.test(preludeText), 'Read<T> must not wrap component in .value');
+    assert.ok(!/interface Write<T> \{[^}]*?\bvalue:/.test(preludeText), 'Write<T> must not wrap component in .value');
+
+    const lsp = new TsfgLspServer();
+    try {
+      lsp.handleMessage({ id: 1, jsonrpc: '2.0', method: 'initialize', params: {} });
+      const lspGood = lsp.handleMessage({
+        jsonrpc: '2.0',
+        method: 'textDocument/didOpen',
+        params: {
+          textDocument: {
+            uri: 'file:///prelude-check/ok.ts',
+            text: [
+              'export function ok(x: f64): f64 {',
+              '  const a: i32 = Math.imul(3, 4);',
+              '  const b: i32 = Math.clz32(16);',
+              '  const c: f32 = Math.fround(1.5);',
+              '  const d: f64 = Math.sign(x) + Math.PI + Math.E + Math.SQRT2 + Math.LN2 + Math.LN10;',
+              '  if (Number.isInteger(a) && Number.isFinite(Number.MAX_SAFE_INTEGER)) {',
+              '    console.log(a, b, c, d);',
+              '    console.warn("w");',
+              '    console.error("e");',
+              '    console.assert(true, "a");',
+              '  }',
+              '  return d;',
+              '}',
+            ].join('\n'),
+          },
+        },
+      });
+      assert.equal(lspGood.params.diagnostics.length, 0, JSON.stringify(lspGood.params.diagnostics));
+
+      const lspBad = lsp.handleMessage({
+        jsonrpc: '2.0',
+        method: 'textDocument/didOpen',
+        params: {
+          textDocument: {
+            uri: 'file:///prelude-check/bad.ts',
+            text: 'export function bad(): f64 { return Math.random(); }\n',
+          },
+        },
+      });
+      assert.ok(lspBad.params.diagnostics.length > 0, 'tsfg-lsp must reject Math.random()');
+    } finally {
+      lsp.close();
+    }
+
+    // 18. Round-9 AOT-vs-VM parity: AOT string "str" output, AOT managed_exception "r01-e-uncaught", AOT do-while fuel parity, VM u64/u32 tag preservation
+    const r9StrTs = path.join(workDir, 'r9_str.ts');
+    writeFileSync(r9StrTs, 'export function main(): string { return "boom\\n\\"ok\\""; }\n', 'utf8');
+    const r9StrVm = runTsfgc(['run', r9StrTs, '--entry', 'main'], workDir);
+    const r9StrAot = runTsfgc(['aot', r9StrTs, '--entry', 'main', '--run'], workDir);
+    assert.equal(r9StrVm.status, 0);
+    assert.equal(r9StrAot.status, 0);
+    assert.equal(r9StrAot.json?.tag, 9);
+    assert.equal(r9StrAot.json?.str, 'boom\n"ok"');
+    assert.equal(r9StrAot.json?.str, r9StrVm.json?.str);
+    assert.equal(r9StrAot.json?.i32, 0);
+
+    const r9ExcTs = path.join(workDir, 'r9_exc.ts');
+    writeFileSync(r9ExcTs, 'export function main(): i32 { throw new Error("unhandled"); }\n', 'utf8');
+    const r9ExcVm = runTsfgc(['run', r9ExcTs, '--entry', 'main'], workDir);
+    const r9ExcAot = runTsfgc(['aot', r9ExcTs, '--entry', 'main', '--run'], workDir);
+    assert.equal(r9ExcVm.status, 2);
+    assert.equal(r9ExcAot.status, 2);
+    assert.equal(r9ExcAot.json?.status, 'managed_exception');
+    assert.equal(r9ExcAot.json?.code, 'r01-e-uncaught');
+    assert.equal(r9ExcAot.json?.code, r9ExcVm.json?.code);
+
+    const r9DoWhileTs = path.join(workDir, 'r9_dowhile.ts');
+    writeFileSync(r9DoWhileTs, 'export function main(): i32 { let i: i32 = 0; do { i = i + 1; } while (i < 3); return i; }\n', 'utf8');
+    const r9DwVm = runTsfgc(['run', r9DoWhileTs, '--entry', 'main'], workDir);
+    const r9DwAot = runTsfgc(['aot', r9DoWhileTs, '--entry', 'main', '--run'], workDir);
+    assert.equal(r9DwVm.status, 0);
+    assert.equal(r9DwAot.status, 0);
+    assert.equal(r9DwVm.json?.i32, 3);
+    assert.equal(r9DwAot.json?.i32, 3);
+    assert.equal(r9DwVm.json?.fuelConsumed, 4);
+    assert.equal(r9DwAot.json?.fuelConsumed, 4);
+
+    const r9U64Src = `
+export function u64WrapAdd(): u64 { const a: u64 = 18446744073709551615; return a + 1; }
+export function u64Sub(): u64 { const a: u64 = 0; return a - 1; }
+export function u64BitAnd(): u64 { const a: u64 = 4294967297; const b: u64 = 4294967296; return a & b; }
+export function u64Shl(): u64 { const a: u64 = 1; return a << 40; }
+export function u32BitOr(): u32 { const a: u32 = 1; const b: u32 = 2; return a | b; }
+`;
+    for (const [entry, expectedTag, expectedU64] of [
+      ['u64WrapAdd', 12, '0'],
+      ['u64Sub', 12, '18446744073709551615'],
+      ['u64BitAnd', 12, '4294967296'],
+      ['u64Shl', 12, '1099511627776'],
+      ['u32BitOr', 11, '3'],
+    ]) {
+      const vmRes = await runTsOnR05ZigVm(r9U64Src, { entry });
+      const aotRes = await runTsOnWindowsAot(r9U64Src, { entry, emitPdb: false });
+      assert.equal(vmRes.result.status, 'ok', `VM ${entry}`);
+      assert.equal(aotRes.result.status, 'ok', `AOT ${entry}`);
+      assert.equal(vmRes.result.tag, expectedTag, `VM ${entry} tag`);
+      assert.equal(aotRes.result.tag, expectedTag, `AOT ${entry} tag`);
+      assert.equal(vmRes.result.u64Str, expectedU64, `VM ${entry} val`);
+      assert.equal(aotRes.result.u64Str, expectedU64, `AOT ${entry} val`);
+    }
+
+    // 19. Round-10: Loop closure capture (for/while/do-while/for-of + continue), Number.isNaN/isFinite/isInteger, logical assignment short-circuit, and cyclic module TDZ (VM === AOT)
+    const r10Src = `
+export function loopForOfVar(): i32 {
+  const fns: (() => i32)[] = [];
+  for (const v of [1, 2, 3]) { fns.push((): i32 => v); }
+  return fns[0]() * 100 + fns[1]() * 10 + fns[2]();
+}
+export function loopForBodyConst(): i32 {
+  const fns: (() => i32)[] = [];
+  for (let i: i32 = 0; i < 3; i = i + 1) { const x: i32 = i * 10; fns.push((): i32 => x); }
+  return fns[0]() * 100 + fns[1]() * 10 + fns[2]();
+}
+export function loopForContinue(): i32 {
+  const fns: (() => i32)[] = [];
+  for (let i: i32 = 0; i < 3; i = i + 1) { if (i === 1) continue; fns.push((): i32 => i); }
+  return fns[0]() * 100 + fns[1]() * 10;
+}
+export function loopWhileConst(): i32 {
+  const fns: (() => i32)[] = [];
+  let i: i32 = 0;
+  while (i < 3) { const x: i32 = i * 10; fns.push((): i32 => x); i = i + 1; }
+  return fns[0]() * 100 + fns[1]() * 10 + fns[2]();
+}
+export function loopDoWhileConst(): i32 {
+  const fns: (() => i32)[] = [];
+  let i: i32 = 0;
+  do { const x: i32 = i * 10; fns.push((): i32 => x); i = i + 1; } while (i < 3);
+  return fns[0]() * 100 + fns[1]() * 10 + fns[2]();
+}
+export function loopForOfBodyConst(): i32 {
+  const fns: (() => i32)[] = [];
+  for (const v of [1, 2, 3]) { const x: i32 = v * 10; fns.push((): i32 => x); }
+  return fns[0]() * 100 + fns[1]() * 10 + fns[2]();
+}
+export function numberPredicates(): i32 {
+  const nan: f64 = 0.0 / 0.0;
+  const inf: f64 = 1.0 / 0.0;
+  let r: i32 = 0;
+  if (Number.isNaN(nan)) r += 1;
+  if (Number.isFinite(1.5)) r += 10;
+  if (!Number.isFinite(inf)) r += 100;
+  if (Number.isInteger(3.0)) r += 1000;
+  if (!Number.isInteger(3.5)) r += 10000;
+  if (!Number.isNaN("abc")) r += 100000;
+  if (Number.isInteger(42 as i32)) r += 1000000;
+  return r;
+}
+let laCalls: i32 = 0;
+function laBump(v: i32): i32 { laCalls = laCalls + 1; return v; }
+export function logicalAssignShortCircuit(): i32 {
+  laCalls = 0;
+  let a: i32 = 1;
+  a ||= laBump(5);
+  let b: i32 = 0;
+  b &&= laBump(7);
+  let c: i32 | null = 9;
+  c ??= laBump(3);
+  let d: i32 | null = null;
+  d ??= laBump(100);
+  const arr: (i32 | null)[] = [7, null];
+  arr[0] ??= laBump(50);
+  arr[1] ??= laBump(20);
+  return d + (arr[1] ?? 0) + laCalls;
+}
+`;
+    for (const [entry, expected] of [
+      ['loopForOfVar', 123],
+      ['loopForBodyConst', 120],
+      ['loopForContinue', 20],
+      ['loopWhileConst', 120],
+      ['loopDoWhileConst', 120],
+      ['loopForOfBodyConst', 1230],
+      ['numberPredicates', 1111111],
+      ['logicalAssignShortCircuit', 122],
+    ]) {
+      const vmRes = await runTsOnR05ZigVm(r10Src, { entry });
+      const aotRes = await runTsOnWindowsAot(r10Src, { entry, emitPdb: false });
+      assert.equal(vmRes.result.status, 'ok', `VM ${entry}: ${JSON.stringify(vmRes.result)}`);
+      assert.equal(aotRes.result.status, 'ok', `AOT ${entry}: ${JSON.stringify(aotRes.result)}`);
+      assert.equal(vmRes.result.i32, expected, `VM ${entry}`);
+      assert.equal(aotRes.result.i32, expected, `AOT ${entry}`);
+    }
+
+    // Cyclic module const init -> BOTH VM and AOT trap r01-t-tdz
+    const cycDir = path.join(workDir, 'cyclic-tdz');
+    mkdirSync(cycDir, { recursive: true });
+    writeFileSync(path.join(cycDir, 'a.ts'), 'import { b } from "./b"; export const a: i32 = b + 1;\n', 'utf8');
+    writeFileSync(path.join(cycDir, 'b.ts'), 'import { c } from "./c"; export const b: i32 = c + 1;\n', 'utf8');
+    writeFileSync(path.join(cycDir, 'c.ts'), 'import { a } from "./a"; export const c: i32 = a + 1;\n', 'utf8');
+    writeFileSync(path.join(cycDir, 'main.ts'), 'import { a } from "./a"; export function main(): i32 { return a; }\n', 'utf8');
+    const rCycVm = runTsfgc(['run', path.join(cycDir, 'main.ts'), '--entry', 'main'], cycDir);
+    const rCycAot = runTsfgc(['aot', path.join(cycDir, 'main.ts'), '--entry', 'main', '--run'], cycDir);
+    assert.equal(rCycVm.status, 2);
+    assert.equal(rCycAot.status, 2);
+    assert.equal(rCycVm.json?.status, 'trap');
+    assert.equal(rCycAot.json?.status, 'trap');
+    assert.equal(rCycVm.json?.code, 'r01-t-tdz');
+    assert.equal(rCycAot.json?.code, 'r01-t-tdz');
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

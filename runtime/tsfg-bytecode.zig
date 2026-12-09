@@ -99,6 +99,9 @@ pub const MathUnaryOp = enum(u32) {
     exp = 9,
     log = 10,
     clz32 = 11,
+    is_nan = 12,
+    is_finite = 13,
+    is_integer = 14,
 };
 
 pub const MathBinaryOp = enum(u32) {
@@ -1355,7 +1358,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                 },
                 .math_unary => {
                     if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
-                    if (ins.imm32 < 0 or ins.imm32 > 11) return error.InvalidOpcode;
+                    if (ins.imm32 < 0 or ins.imm32 > 14) return error.InvalidOpcode;
                 },
                 .math_binary => {
                     if (ins.dst >= reg_count or ins.a >= reg_count or ins.b >= reg_count) return error.InvalidRegister;

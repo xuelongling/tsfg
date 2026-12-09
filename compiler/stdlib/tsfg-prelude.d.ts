@@ -77,12 +77,71 @@ declare function stringViewLossy(s: string): StringView;
 declare function stringFromUtf8(v: StringView): string;
 declare function stringViewToString(v: StringView): string;
 
-// Built-in managed Error class
-declare class Error {
+// Built-in managed Error class (declaration-merging compatible with TS lib.d.ts)
+interface Error {
   name: string;
   message: string;
-  constructor(message?: string);
 }
+interface ErrorConstructor {
+  new (message?: string): Error;
+}
+declare var Error: ErrorConstructor;
+
+// Deterministic built-in Math subset (5 constants + 19 methods; excludes non-deterministic Math.random)
+interface Math {
+  readonly PI: f64;
+  readonly E: f64;
+  readonly SQRT2: f64;
+  readonly LN2: f64;
+  readonly LN10: f64;
+  abs(x: number): number;
+  min(...values: number[]): number;
+  max(...values: number[]): number;
+  floor(x: number): number;
+  ceil(x: number): number;
+  round(x: number): number;
+  trunc(x: number): number;
+  sqrt(x: number): number;
+  pow(x: number, y: number): number;
+  sin(x: number): number;
+  cos(x: number): number;
+  tan(x: number): number;
+  atan2(y: number, x: number): number;
+  log(x: number): number;
+  exp(x: number): number;
+  imul(a: number, b: number): i32;
+  clz32(x: number): i32;
+  fround(x: number): f32;
+  sign(x: number): number;
+}
+declare var Math: Math;
+
+// Built-in Number constants and predicates
+interface NumberConstructor {
+  readonly NaN: f64;
+  readonly POSITIVE_INFINITY: f64;
+  readonly NEGATIVE_INFINITY: f64;
+  readonly MAX_SAFE_INTEGER: f64;
+  readonly MIN_SAFE_INTEGER: f64;
+  isNaN(x: unknown): boolean;
+  isFinite(x: unknown): boolean;
+  isInteger(x: unknown): boolean;
+}
+declare var Number: NumberConstructor;
+
+declare var Infinity: f64;
+declare var NaN: f64;
+declare function isNaN(x: number): boolean;
+declare function isFinite(x: number): boolean;
+
+// Built-in host console diagnostics
+interface Console {
+  log(...args: unknown[]): void;
+  warn(...args: unknown[]): void;
+  error(...args: unknown[]): void;
+  assert(cond?: boolean, ...args: unknown[]): void;
+}
+declare var console: Console;
 
 // Non-escaping array borrow views
 interface ReadSpan<T> {
@@ -108,17 +167,28 @@ interface Handle<T> {
 
 // ECS Query & Component access markers
 interface Read<T> {
-  readonly value: T;
   readonly __tsfgEcsRead?: T;
 }
 
 interface Write<T> {
-  value: T;
   readonly __tsfgEcsWrite?: T;
 }
 
+type DeepReadonly<T> =
+  T extends number | string | boolean | bigint | symbol | void | null | undefined | Handle<unknown> | StringView ? T :
+  T extends (...args: infer A) => infer R ? (...args: A) => DeepReadonly<R> :
+  T extends readonly unknown[] ? { readonly [P in keyof T]: DeepReadonly<T[P]> } :
+  T extends ReadonlyMap<infer K, infer V> ? ReadonlyMap<DeepReadonly<K>, DeepReadonly<V>> :
+  T extends ReadonlySet<infer V> ? ReadonlySet<DeepReadonly<V>> :
+  T extends ReadSpan<infer V> ? ReadSpan<DeepReadonly<V>> :
+  T extends StorageReadBuffer<infer V> ? StorageReadBuffer<DeepReadonly<V>> :
+  { readonly [P in keyof T]: DeepReadonly<T[P]> };
+
+type UnwrapAccess<A> = A extends Read<infer T> ? DeepReadonly<T> : A extends Write<infer T> ? T : A;
+type QueryRow<T extends readonly unknown[]> = { [K in keyof T]: UnwrapAccess<T[K]> };
+
 interface Query<T extends readonly unknown[]> {
-  [Symbol.iterator](): Iterator<T>;
+  [Symbol.iterator](): Iterator<QueryRow<T>>;
 }
 
 // GPU Compute Kernel resource views

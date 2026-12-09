@@ -301,6 +301,9 @@ int mathUnaryId(llvm::StringRef op) {
   if (op == "exp") return 9;
   if (op == "log") return 10;
   if (op == "clz32") return 11;
+  if (op == "isNaN" || op == "Number.isNaN") return 12;
+  if (op == "isFinite" || op == "Number.isFinite") return 13;
+  if (op == "Number.isInteger") return 14;
   return -1;
 }
 
@@ -1011,12 +1014,69 @@ struct ModuleCompiler {
       emit(OP_FIELD_SET, valReg, cur, static_cast<uint16_t>(1 + envSlot), static_cast<int32_t>(mc.nextCacheSlot++), sp);
     }
 
+    void emitCloneOwnEnv(const HirSpan &sp) {
+      if (ownEnvReg == 0xFFFF) return;
+      uint16_t slotCount = static_cast<uint16_t>(std::max<size_t>(1, fn.ownEnvSlots.size()));
+      uint16_t newEnv = allocReg();
+      if (mc.isV3) {
+        emit(OP_ENV_NEW, newEnv, slotCount, parentEnvReg != 0xFFFF ? parentEnvReg : 0, parentEnvReg != 0xFFFF ? 1 : 0, sp);
+      } else {
+        emit(OP_NEW_OBJ, newEnv, static_cast<uint16_t>(slotCount + 1), static_cast<uint16_t>(slotCount + 1), 0, sp);
+        if (parentEnvReg != 0xFFFF) {
+          emit(OP_FIELD_SET, parentEnvReg, newEnv, 0, static_cast<int32_t>(mc.nextCacheSlot++), sp);
+        }
+      }
+      uint16_t tmp = allocReg();
+      for (uint16_t k = 0; k < static_cast<uint16_t>(fn.ownEnvSlots.size()); ++k) {
+        emitEnvRead(tmp, 0, k, sp);
+        if (mc.isV3) {
+          emit(OP_ENV_SET, tmp, newEnv, 0, k, sp);
+        } else {
+          emit(OP_FIELD_SET, tmp, newEnv, static_cast<uint16_t>(k + 1), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+        }
+      }
+      emit(OP_MOV, ownEnvReg, newEnv, 0, 0, sp);
+    }
+
+    // Emit short-circuit check for logical assignments (`||=`, `&&=`, `??=`).
+    // Returns jump patch indices that jump to `donePc` (skipping RHS evaluation and store).
+    std::vector<size_t> emitLogicalAssignSkipCheck(const std::string &op, uint16_t curReg, const HirSpan &sp) {
+      std::vector<size_t> skipJumps;
+      if (op == "||=") {
+        skipJumps.push_back(emit(OP_COND_BR, 0, curReg, 0, 0, sp));
+      } else if (op == "&&=") {
+        uint16_t notCur = allocReg();
+        emit(OP_BOOL_NOT, notCur, curReg, 0, 0, sp);
+        skipJumps.push_back(emit(OP_COND_BR, 0, notCur, 0, 0, sp));
+      } else if (op == "??" "=") {
+        uint16_t uReg = allocReg(), nReg = allocReg(), isU = allocReg(), isN = allocReg();
+        emit(OP_CONST_UNDEF, uReg, 0, 0, 0, sp);
+        emit(OP_STRICT_EQ, isU, curReg, uReg, 0, sp);
+        size_t brEval1 = emit(OP_COND_BR, 0, isU, 0, 0, sp);
+        emit(OP_CONST_NULL, nReg, 0, 0, 0, sp);
+        emit(OP_STRICT_EQ, isN, curReg, nReg, 0, sp);
+        size_t brEval2 = emit(OP_COND_BR, 0, isN, 0, 0, sp);
+        skipJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+        uint32_t evalPc = curPc();
+        patchJump(brEval1, evalPc);
+        patchJump(brEval2, evalPc);
+      }
+      return skipJumps;
+    }
+
     void emitValueCloneIfNeeded(uint16_t dst, uint16_t src, const std::string &type, const HirExpr *srcExpr, const HirSpan &sp) {
       if (isValueType(type, mc.prog) && (!srcExpr || srcExpr->kind != "new")) {
         emit(OP_CLONE_OBJ, dst, src, 0, 0, sp);
       } else if (dst != src) {
         emit(OP_MOV, dst, src, 0, 0, sp);
       }
+    }
+
+    void emitIntTagWrapIfNeeded(uint16_t reg, llvm::StringRef type, const HirSpan &sp) {
+      int32_t w = intWrapImmForType(type);
+      if (w != 0) emit(OP_INT_WRAP, reg, reg, 0, w, sp);
+      else if (type == "u32") emit(OP_INT_WRAP, reg, reg, 0, -32, sp);
+      else if (type == "u64" || type == "usize") emit(OP_INT_WRAP, reg, reg, 0, -64, sp);
     }
 
     void emitSubIntWrapIfNeeded(uint16_t reg, llvm::StringRef type, const HirSpan &sp) {
@@ -1519,18 +1579,18 @@ struct ModuleCompiler {
 
       // u64 / usize
       if (opType == "u64" || opType == "usize") {
-        if (op == "+") { emit(OP_ADD_I64, dst, lReg, rReg, 0, sp); return; }
-        if (op == "-") { emit(OP_SUB_I64, dst, lReg, rReg, 0, sp); return; }
-        if (op == "*") { emit(OP_MUL_I64, dst, lReg, rReg, 0, sp); return; }
+        if (op == "+") { emit(OP_ADD_I64, dst, lReg, rReg, 0, sp); emit(OP_INT_WRAP, dst, dst, 0, -64, sp); return; }
+        if (op == "-") { emit(OP_SUB_I64, dst, lReg, rReg, 0, sp); emit(OP_INT_WRAP, dst, dst, 0, -64, sp); return; }
+        if (op == "*") { emit(OP_MUL_I64, dst, lReg, rReg, 0, sp); emit(OP_INT_WRAP, dst, dst, 0, -64, sp); return; }
         if (op == "/") { emit(mc.isV3 ? OP_DIV_U64 : OP_DIV_I64, dst, lReg, rReg, 0, sp); return; }
         if (op == "%") { emit(mc.isV3 ? OP_REM_U64 : OP_REM_I64, dst, lReg, rReg, 0, sp); return; }
         if (op == "<") { emit(mc.isV3 ? OP_LT_U64 : OP_LT_I64, dst, lReg, rReg, 0, sp); return; }
         if (op == "<=") { emit(mc.isV3 ? OP_LE_U64 : OP_LE_I64, dst, lReg, rReg, 0, sp); return; }
         if (op == ">") { emit(mc.isV3 ? OP_GT_U64 : OP_GT_I64, dst, lReg, rReg, 0, sp); return; }
         if (op == ">=") { emit(mc.isV3 ? OP_GE_U64 : OP_GE_I64, dst, lReg, rReg, 0, sp); return; }
-        if (op == "<<") { emit(mc.isV3 ? OP_SHL_I64 : OP_SHL_I32, dst, lReg, rReg, 0, sp); return; }
-        if (op == ">>") { emit(mc.isV3 ? OP_USHR_I64 : OP_USHR_I32, dst, lReg, rReg, 0, sp); return; }
-        if (op == ">>>") { emit(mc.isV3 ? OP_USHR_I64 : OP_USHR_I32, dst, lReg, rReg, 0, sp); return; }
+        if (op == "<<") { emit(mc.isV3 ? OP_SHL_I64 : OP_SHL_I32, dst, lReg, rReg, 0, sp); emit(OP_INT_WRAP, dst, dst, 0, -64, sp); return; }
+        if (op == ">>") { emit(mc.isV3 ? OP_USHR_I64 : OP_USHR_I32, dst, lReg, rReg, 0, sp); emit(OP_INT_WRAP, dst, dst, 0, -64, sp); return; }
+        if (op == ">>>") { emit(mc.isV3 ? OP_USHR_I64 : OP_USHR_I32, dst, lReg, rReg, 0, sp); emit(OP_INT_WRAP, dst, dst, 0, -64, sp); return; }
       }
 
       // i64 / isize
@@ -1563,9 +1623,9 @@ struct ModuleCompiler {
       }
 
       // i32 / i8 / i16 / bitwise
-      if (op == "&") { emit(OP_BIT_AND, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
-      if (op == "|") { emit(OP_BIT_OR, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
-      if (op == "^") { emit(OP_BIT_XOR, dst, lReg, rReg, 0, sp); emitSubIntWrapIfNeeded(dst, opType, sp); return; }
+      if (op == "&") { emit(OP_BIT_AND, dst, lReg, rReg, 0, sp); emitIntTagWrapIfNeeded(dst, opType, sp); return; }
+      if (op == "|") { emit(OP_BIT_OR, dst, lReg, rReg, 0, sp); emitIntTagWrapIfNeeded(dst, opType, sp); return; }
+      if (op == "^") { emit(OP_BIT_XOR, dst, lReg, rReg, 0, sp); emitIntTagWrapIfNeeded(dst, opType, sp); return; }
       if (op == "<<" || op == ">>" || op == ">>>") {
         int32_t shiftWidth = (opType == "i8" || opType == "u8") ? 8
                            : (opType == "i16" || opType == "u16") ? 16 : 32;
@@ -1580,7 +1640,7 @@ struct ModuleCompiler {
         if (op == "<<") emit(OP_SHL_I32, dst, lReg, rReg, shiftWidth, sp);
         else if (op == ">>>" || opType == "u32" || opType == "u16" || opType == "u8") emit(OP_USHR_I32, dst, lReg, rReg, shiftWidth, sp);
         else emit(OP_SHR_I32, dst, lReg, rReg, shiftWidth, sp);
-        emitSubIntWrapIfNeeded(dst, opType, sp);
+        emitIntTagWrapIfNeeded(dst, opType, sp);
         return;
       }
 
@@ -1769,7 +1829,7 @@ struct ModuleCompiler {
           emit(OP_BOOL_NOT, dst, src, 0, 0, sp);
         } else if (e->op == "~") {
           emit(OP_BIT_NOT, dst, src, 0, 0, sp);
-          emitSubIntWrapIfNeeded(dst, e->type, sp);
+          emitIntTagWrapIfNeeded(dst, e->type, sp);
         } else if (e->op == "-") {
           if (e->type == "f16") {
             if (mc.isV3) { emit(OP_NEG_F32, dst, src, 0, 0, sp); emit(OP_F16_ROUND, dst, dst, 0, 0, sp); }
@@ -1857,6 +1917,17 @@ struct ModuleCompiler {
           emitStoreToLValue(e->left.get(), dst, sp);
           return dst;
         }
+        if (e->op == "||=" || e->op == "&&=" || e->op == "??" "=") {
+          uint16_t cur = compileExpr(e->left.get());
+          if (cur != dst) emit(OP_MOV, dst, cur, 0, 0, sp);
+          auto skips = emitLogicalAssignSkipCheck(e->op, dst, sp);
+          uint16_t r = compileExpr(e->right.get());
+          emitValueCloneIfNeeded(dst, r, e->type, e->right.get(), sp);
+          emitStoreToLValue(e->left.get(), dst, sp);
+          uint32_t donePc = curPc();
+          for (size_t j : skips) patchJump(j, donePc);
+          return dst;
+        }
         // Compound assignment: `+=`, `-=`, etc.
         std::string binOp = e->op.substr(0, e->op.size() - 1);
         uint16_t cur = compileExpr(e->left.get());
@@ -1917,9 +1988,10 @@ struct ModuleCompiler {
           }
         }
         uint16_t recv = compileExpr(e->receiver.get());
-        uint16_t valReg = compileExpr(e->right.get());
+        bool isLogicalAssign = (e->op == "||=" || e->op == "&&=" || e->op == "??" "=");
         std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
         if (e->name == "length" && isArrayType(recvBaseTy)) {
+          uint16_t valReg = compileExpr(e->right.get());
           if (!e->op.empty() && e->op != "=") {
             std::string binOp = e->op.substr(0, e->op.size() - 1);
             uint16_t oldLen = allocReg();
@@ -1932,6 +2004,54 @@ struct ModuleCompiler {
           return dst;
         }
         bool isSetterCall = !e->target.empty() && mc.prog.fnIndexById.count(e->target);
+        if (isLogicalAssign) {
+          uint16_t oldVal = allocReg();
+          if (isSetterCall) {
+            std::string getterId;
+            std::string ownerTy = !e->ownerType.empty() ? e->ownerType : recvBaseTy;
+            for (const HirTypeDecl *td = mc.prog.findType(ownerTy); td != nullptr;
+                 td = td->baseClass.empty() ? nullptr : mc.prog.findType(td->baseClass)) {
+              for (const auto &m : td->methods) {
+                if (m.kind == "getter" && m.name == e->name && mc.prog.fnIndexById.count(m.functionId)) {
+                  getterId = m.functionId;
+                  break;
+                }
+              }
+              if (!getterId.empty()) break;
+            }
+            if (!getterId.empty()) {
+              uint16_t gArg = allocContig(1);
+              emit(OP_MOV, gArg, recv, 0, 0, sp);
+              uint32_t gIdx = static_cast<uint32_t>(mc.prog.fnIndexById.at(getterId));
+              emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT, oldVal, gArg, 1, static_cast<int32_t>(gIdx), sp);
+            } else if (e->fieldIndex >= 0) {
+              emit(OP_FIELD_GET, oldVal, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+            } else {
+              error = "[unified-bc-prop-set] logical assignment on write-only setter '" + e->name + "' without getter";
+              emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+              return dst;
+            }
+          } else {
+            emit(OP_FIELD_GET, oldVal, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+          }
+          if (oldVal != dst) emit(OP_MOV, dst, oldVal, 0, 0, sp);
+          auto skips = emitLogicalAssignSkipCheck(e->op, dst, sp);
+          uint16_t rhs = compileExpr(e->right.get());
+          emitValueCloneIfNeeded(dst, rhs, e->type, e->right.get(), sp);
+          if (isSetterCall) {
+            uint16_t argBase = allocContig(2);
+            emit(OP_MOV, argBase, recv, 0, 0, sp);
+            emit(OP_MOV, argBase + 1, dst, 0, 0, sp);
+            uint32_t fnIdx = static_cast<uint32_t>(mc.prog.fnIndexById.at(e->target));
+            emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT, allocReg(), argBase, 2, static_cast<int32_t>(fnIdx), sp);
+          } else {
+            emit(OP_FIELD_SET, dst, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+          }
+          uint32_t donePc = curPc();
+          for (size_t j : skips) patchJump(j, donePc);
+          return dst;
+        }
+        uint16_t valReg = compileExpr(e->right.get());
         if (!e->op.empty() && e->op != "=") {
           std::string binOp = e->op.substr(0, e->op.size() - 1);
           uint16_t oldVal = allocReg();
@@ -1997,6 +2117,22 @@ struct ModuleCompiler {
         uint16_t recv = compileExpr(e->receiver.get());
         uint16_t idx = compileExpr(!e->args.empty() ? e->args[0].get() : e->left.get());
         const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
+        if (e->op == "||=" || e->op == "&&=" || e->op == "??" "=") {
+          uint16_t oldVal = allocReg();
+          emit(OP_ARRAY_GET, oldVal, recv, idx, 0, sp);
+          if (oldVal != dst) emit(OP_MOV, dst, oldVal, 0, 0, sp);
+          auto skips = emitLogicalAssignSkipCheck(e->op, dst, sp);
+          uint16_t rhs = compileExpr(rhsNode);
+          emitValueCloneIfNeeded(dst, rhs, e->type, rhsNode, sp);
+          if (mc.isV3 && e->receiver && isMutSpanType(e->receiver->type)) {
+            emit(OP_SPAN_SET, dst, recv, idx, 0, sp);
+          } else {
+            emit(OP_ARRAY_SET, dst, recv, idx, 0, sp);
+          }
+          uint32_t donePc = curPc();
+          for (size_t j : skips) patchJump(j, donePc);
+          return dst;
+        }
         uint16_t rhs = compileExpr(rhsNode);
         if (!e->op.empty() && e->op != "=") {
           std::string binOp = e->op.substr(0, e->op.size() - 1);
@@ -3718,6 +3854,7 @@ struct ModuleCompiler {
         emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
         size_t brExit = emit(OP_COND_BR, 0, notC, 0, 0, sp);
         pushScope();
+        if (s.freshEnv) emitCloneOwnEnv(sp);
         compileStmts(s.body);
         popScope(sp);
         for (size_t cp : loopStack.back().continuePatches) patchJump(cp, headerPc);
@@ -3734,6 +3871,7 @@ struct ModuleCompiler {
         uint32_t bodyPc = curPc();
         emit(OP_FUEL, 0, 2, 0, 0, sp);
         pushScope();
+        if (s.freshEnv) emitCloneOwnEnv(sp);
         compileStmts(s.body);
         popScope(sp);
         uint32_t condPc = curPc();
@@ -3748,6 +3886,7 @@ struct ModuleCompiler {
       if (s.kind == "for") {
         auto loopLabels = takeLoopLabels(s.label);
         pushScope();
+        if (s.freshEnv) emitCloneOwnEnv(sp);
         if (s.init) compileStmt(*s.init);
         loopStack.push_back({std::move(loopLabels), {}, {}, activeFinallyStack.size(), spanScopes.size(), true});
         uint32_t headerPc = curPc();
@@ -3764,6 +3903,7 @@ struct ModuleCompiler {
         popScope(sp);
         uint32_t updatePc = curPc();
         for (size_t cp : loopStack.back().continuePatches) patchJump(cp, updatePc);
+        if (s.freshEnv) emitCloneOwnEnv(sp);
         if (s.update) compileExpr(s.update.get());
         emit(OP_BR, 0, 0, 0, static_cast<int32_t>(headerPc), sp);
         uint32_t exitPc = curPc();
@@ -3795,9 +3935,11 @@ struct ModuleCompiler {
         emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
         size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
         pushScope();
+        if (s.freshEnv) emitCloneOwnEnv(sp);
         uint16_t elem = allocReg();
         emit(OP_ARRAY_GET, elem, iter, idx, 0, sp);
-        if (!s.name.empty()) defineLocal(s.name, elem, s.type);
+        if (s.captured && s.envSlot >= 0) emitEnvWrite(elem, 0, s.envSlot, sp);
+        else if (!s.name.empty()) defineLocal(s.name, elem, s.type);
         else if (!s.iterVars.empty()) defineLocal(s.iterVars[0], elem, s.iterTypes.empty() ? "" : s.iterTypes[0]);
         compileStmts(s.body);
         popScope(sp);
