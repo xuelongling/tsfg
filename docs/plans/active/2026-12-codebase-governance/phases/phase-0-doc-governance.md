@@ -36,7 +36,7 @@
 ## 验收门禁与证据
 
 - **`.agents`（`main` 提交 `9651ce0cc746df79fcf784f3a01248dd9ccc0e98`）**：全套 7 项验证通过（`format`、`tsc --noEmit`、`40/40 tests`、`secret-scan`、`source-integrity`、`license-policy`、`workflow-policy`）。
-- **`tcfg`（`dev`）**：
+- **`tcfg`（`dev` 提交 `5cc2db4857ea2a1f956e646ac41e4a399c19cbcc`）**：
   - 21 份新增/修改文件字节级审计：0 BOM、0 CRLF、0 尾随空格、100% `<!-- SPDX-License-Identifier: MIT -->`、`verifyPortablePaths` 全通过。
   - `tests/r00/{ecp-gate,ecp-governance-workflow,product-topology,verify-workspace}.test.mjs` + `tests/r01/*.test.mjs`：164/164 PASS（修复子系统 `README.md` 标题满足 `product-topology.test.mjs` 2/2 PASS）。
   - `tests/r00/workspace-policy-cli.test.mjs`：38 PASS / 1 SKIP / 0 FAIL。
