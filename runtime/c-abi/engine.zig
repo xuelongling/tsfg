@@ -14,6 +14,8 @@ pub const ABI_VERSION: u32 = 1;
 pub const TsfgVal = core_rt.TsfgVal;
 pub const TsfgAotShadowFrame = gc.CAotShadowFrame;
 pub const TsfgStringView = core_rt.StringView;
+pub const TsfgArenaMark = core_rt.ArenaMark;
+pub const TsfgScratchSpan = core_rt.ScratchSpan;
 
 pub const TsfgHotNativeFn = core_rt.TsfgHotNativeFn;
 pub const TsfgHostApi = core_rt.TsfgHostApi;
@@ -432,5 +434,103 @@ pub fn callHot(
 
     eng.aot.setTrap(TRAP_INVALID_HANDLE);
     return TRAP_INVALID_HANDLE;
+}
+
+// ============================================================================
+// Epoch-Guarded Value-Plane Scratch Arena (Zero GenGc Allocation)
+// ============================================================================
+const INVALID_ARENA_MARK = TsfgArenaMark{
+    .offset = 0,
+    .slot_count = 0,
+    .reserved = 0,
+    .mark_gen = 0,
+};
+
+const INVALID_SCRATCH_SPAN = TsfgScratchSpan{
+    .slot_index = 0,
+    .len = 0,
+    .born_gen = 0,
+    .elem_tag = 0,
+    .is_mut = 0,
+    .reserved = 0,
+};
+
+pub fn arenaMark(handle: ?*anyopaque) TsfgArenaMark {
+    const eng = unwrapEngine(handle) orelse return INVALID_ARENA_MARK;
+    if (eng.aot.trap_code != TRAP_NONE) return INVALID_ARENA_MARK;
+    return eng.rt.arena.mark();
+}
+
+pub fn arenaRewind(handle: ?*anyopaque, mark: TsfgArenaMark) i32 {
+    const eng = unwrapEngine(handle) orelse return TRAP_INVALID_HANDLE;
+    if (eng.aot.trap_code != TRAP_NONE) return eng.aot.trap_code;
+    eng.rt.arena.rewindToMark(mark) catch |err| {
+        const tc = switch (err) {
+            error.SpanExpired => TRAP_SPAN_EXPIRED,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
+        return tc;
+    };
+    return TRAP_NONE;
+}
+
+pub fn arenaReset(handle: ?*anyopaque) void {
+    const eng = unwrapEngine(handle) orelse return;
+    eng.rt.arena.reset();
+}
+
+pub fn arenaUsedBytes(handle: ?*anyopaque) usize {
+    const eng = unwrapEngine(handle) orelse return 0;
+    return eng.rt.arena.usedBytes();
+}
+
+pub fn arenaPeakBytes(handle: ?*anyopaque) usize {
+    const eng = unwrapEngine(handle) orelse return 0;
+    return eng.rt.arena.peakBytes();
+}
+
+pub fn arenaAllocSpan(handle: ?*anyopaque, elem_tag: u16, len: u32, is_mut: u32) TsfgScratchSpan {
+    const eng = unwrapEngine(handle) orelse return INVALID_SCRATCH_SPAN;
+    if (eng.aot.trap_code != TRAP_NONE) return INVALID_SCRATCH_SPAN;
+    return eng.rt.arena.allocScratchSpan(elem_tag, len, is_mut != 0) catch |err| {
+        const tc = switch (err) {
+            error.ArenaOverflow, error.OutOfMemory => TRAP_OOM,
+            error.InvalidHandle => TRAP_INVALID_HANDLE,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
+        return INVALID_SCRATCH_SPAN;
+    };
+}
+
+pub fn arenaSpanGet(handle: ?*anyopaque, span: TsfgScratchSpan, idx: u32) TsfgVal {
+    const eng = unwrapEngine(handle) orelse return TsfgVal.undef();
+    if (eng.aot.trap_code != TRAP_NONE) return TsfgVal.undef();
+    return eng.rt.arena.scratchSpanGet(span, idx) catch |err| {
+        const tc = switch (err) {
+            error.SpanExpired => TRAP_SPAN_EXPIRED,
+            error.IndexOutOfBounds => TRAP_BOUNDS,
+            error.InvalidHandle => TRAP_INVALID_HANDLE,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
+        return TsfgVal.undef();
+    };
+}
+
+pub fn arenaSpanSet(handle: ?*anyopaque, span: TsfgScratchSpan, idx: u32, val: TsfgVal) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code != TRAP_NONE) return;
+    eng.rt.arena.scratchSpanSet(span, idx, val) catch |err| {
+        const tc = switch (err) {
+            error.SpanExpired => TRAP_SPAN_EXPIRED,
+            error.SpanReadOnly => TRAP_SPAN_READONLY,
+            error.IndexOutOfBounds => TRAP_BOUNDS,
+            error.InvalidHandle => TRAP_INVALID_HANDLE,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
+    };
 }
 

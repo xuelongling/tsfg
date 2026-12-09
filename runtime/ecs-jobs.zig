@@ -35,6 +35,8 @@ pub const DynamicChunk = archetype_storage.DynamicChunk;
 pub const DynamicEcsWorld = archetype_storage.DynamicEcsWorld;
 
 // Persistent work-stealing thread pool & job system
+pub const DEFAULT_WORKER_SCRATCH_BYTES = work_stealing_pool.DEFAULT_WORKER_SCRATCH_BYTES;
+pub const WorkerValueArena = work_stealing_pool.ValueArena;
 pub const CancelToken = work_stealing_pool.CancelToken;
 pub const JobStats = work_stealing_pool.JobStats;
 pub const PersistentThreadPool = work_stealing_pool.PersistentThreadPool;

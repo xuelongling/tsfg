@@ -22,6 +22,8 @@ pub const ABI_VERSION = c_eng.ABI_VERSION;
 pub const TsfgVal = c_eng.TsfgVal;
 pub const TsfgAotShadowFrame = c_eng.TsfgAotShadowFrame;
 pub const TsfgStringView = c_eng.TsfgStringView;
+pub const TsfgArenaMark = c_eng.TsfgArenaMark;
+pub const TsfgScratchSpan = c_eng.TsfgScratchSpan;
 pub const TsfgHotNativeFn = c_eng.TsfgHotNativeFn;
 pub const TsfgHostApi = c_eng.TsfgHostApi;
 pub const TRAP_NONE = c_eng.TRAP_NONE;
@@ -335,6 +337,14 @@ pub export fn tsfg_rt_register_hot_native(handle: ?*anyopaque, fn_id: u32, fn_pt
 pub export fn tsfg_rt_register_dynamic_hot_fn(handle: ?*anyopaque, fn_ptr: ?TsfgHotNativeFn) callconv(.c) u32 { return c_eng.registerDynamicHotFn(handle, fn_ptr); }
 pub export fn tsfg_rt_call_hot_local(handle: ?*anyopaque, fn_ptr: ?TsfgHotNativeFn, env_obj: ?*anyopaque, args_ptr: ?[*]const TsfgVal, argc: u32, out_val: ?*TsfgVal) callconv(.c) i32 { return c_eng.callHotLocal(handle, fn_ptr, env_obj, args_ptr, argc, out_val); }
 pub export fn tsfg_rt_call_hot(handle: ?*anyopaque, fn_id: u32, env_obj: ?*anyopaque, args_ptr: ?[*]const TsfgVal, argc: u32, out_val: ?*TsfgVal) callconv(.c) i32 { return c_eng.callHot(handle, fn_id, env_obj, args_ptr, argc, out_val); }
+pub export fn tsfg_rt_arena_mark(handle: ?*anyopaque) callconv(.c) TsfgArenaMark { return c_eng.arenaMark(handle); }
+pub export fn tsfg_rt_arena_rewind(handle: ?*anyopaque, mark: TsfgArenaMark) callconv(.c) i32 { return c_eng.arenaRewind(handle, mark); }
+pub export fn tsfg_rt_arena_reset(handle: ?*anyopaque) callconv(.c) void { c_eng.arenaReset(handle); }
+pub export fn tsfg_rt_arena_used_bytes(handle: ?*anyopaque) callconv(.c) usize { return c_eng.arenaUsedBytes(handle); }
+pub export fn tsfg_rt_arena_peak_bytes(handle: ?*anyopaque) callconv(.c) usize { return c_eng.arenaPeakBytes(handle); }
+pub export fn tsfg_rt_arena_alloc_span(handle: ?*anyopaque, elem_tag: u16, len: u32, is_mut: u32) callconv(.c) TsfgScratchSpan { return c_eng.arenaAllocSpan(handle, elem_tag, len, is_mut); }
+pub export fn tsfg_rt_arena_span_get(handle: ?*anyopaque, span: TsfgScratchSpan, idx: u32) callconv(.c) TsfgVal { return c_eng.arenaSpanGet(handle, span, idx); }
+pub export fn tsfg_rt_arena_span_set(handle: ?*anyopaque, span: TsfgScratchSpan, idx: u32, val: TsfgVal) callconv(.c) void { c_eng.arenaSpanSet(handle, span, idx, val); }
 
 pub const HOST_API_TABLE = TsfgHostApi{
     .abi_version = core_rt.TSFG_HOST_API_ABI_VERSION,
@@ -413,6 +423,14 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .round_f16 = &tsfg_rt_round_f16,
     .f16_to_u16_bits = &tsfg_rt_f16_to_u16_bits,
     .u16_bits_to_f16 = &tsfg_rt_u16_bits_to_f16,
+    .arena_mark = &tsfg_rt_arena_mark,
+    .arena_rewind = &tsfg_rt_arena_rewind,
+    .arena_reset = &tsfg_rt_arena_reset,
+    .arena_used_bytes = &tsfg_rt_arena_used_bytes,
+    .arena_peak_bytes = &tsfg_rt_arena_peak_bytes,
+    .arena_alloc_span = &tsfg_rt_arena_alloc_span,
+    .arena_span_get = &tsfg_rt_arena_span_get,
+    .arena_span_set = &tsfg_rt_arena_span_set,
 };
 
 // ============================================================================

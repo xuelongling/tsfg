@@ -28,6 +28,7 @@ pub const RuntimeError = gc_mod.GcError || error{
     BorrowConflict,
     SpanExpired,
     SpanReadOnly,
+    InvalidHandle,
     InvalidEnvDepth,
     InvalidSlot,
 };
@@ -258,35 +259,277 @@ pub fn sameValueZero(a: TsfgVal, b: TsfgVal) bool {
 }
 
 // ============================================================================
-// 1. Value Plane: Bump Arena, Typed ValueSpan, Strict UTF-8 StringView
+// 1. Value Plane: Epoch-Guarded Scratch Arena, Typed ScratchSpan, Strict UTF-8 StringView
 // ============================================================================
+pub const ScratchSlotMeta = struct {
+    generation: u64,
+    byte_offset: u32,
+    byte_len: u32,
+};
+
+pub const ArenaMark = extern struct {
+    offset: usize,
+    slot_count: u32,
+    reserved: u32 = 0,
+    mark_gen: u64,
+};
+
+pub const ScratchSpan = extern struct {
+    slot_index: u32,
+    len: u32,
+    born_gen: u64,
+    elem_tag: u16,
+    is_mut: u16,
+    reserved: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(ArenaMark) != 24) @compileError("ArenaMark size must be 24 bytes on 64-bit");
+        if (@alignOf(ArenaMark) != 8) @compileError("ArenaMark align must be 8 bytes");
+        if (@offsetOf(ArenaMark, "offset") != 0) @compileError("ArenaMark.offset offset must be 0");
+        if (@offsetOf(ArenaMark, "slot_count") != 8) @compileError("ArenaMark.slot_count offset must be 8");
+        if (@offsetOf(ArenaMark, "reserved") != 12) @compileError("ArenaMark.reserved offset must be 12");
+        if (@offsetOf(ArenaMark, "mark_gen") != 16) @compileError("ArenaMark.mark_gen offset must be 16");
+    }
+    if (@sizeOf(ScratchSpan) != 24) @compileError("ScratchSpan size must be 24 bytes");
+    if (@alignOf(ScratchSpan) != 8) @compileError("ScratchSpan align must be 8 bytes");
+    if (@offsetOf(ScratchSpan, "slot_index") != 0) @compileError("ScratchSpan.slot_index offset must be 0");
+    if (@offsetOf(ScratchSpan, "len") != 4) @compileError("ScratchSpan.len offset must be 4");
+    if (@offsetOf(ScratchSpan, "born_gen") != 8) @compileError("ScratchSpan.born_gen offset must be 8");
+    if (@offsetOf(ScratchSpan, "elem_tag") != 16) @compileError("ScratchSpan.elem_tag offset must be 16");
+    if (@offsetOf(ScratchSpan, "is_mut") != 18) @compileError("ScratchSpan.is_mut offset must be 18");
+    if (@offsetOf(ScratchSpan, "reserved") != 20) @compileError("ScratchSpan.reserved offset must be 20");
+}
+
+pub const ScratchElemLayout = struct {
+    size: usize,
+    align_val: usize,
+};
+
+pub inline fn scratchElemLayout(elem_tag: u16) RuntimeError!ScratchElemLayout {
+    return switch (elem_tag) {
+        TAG_BOOL => .{ .size = 1, .align_val = 1 },
+        TAG_I32, TAG_U32, TAG_F32 => .{ .size = 4, .align_val = 4 },
+        TAG_I64, TAG_U64, TAG_F64 => .{ .size = 8, .align_val = 8 },
+        else => error.InvalidHandle,
+    };
+}
+
+const DeadGenRange = struct {
+    lo: u64,
+    hi: u64,
+};
+
 pub const ValueArena = struct {
-    buf: []u8,
+    buf: []align(16) u8,
+    slots: []ScratchSlotMeta,
     offset: usize = 0,
+    slot_count: u32 = 0,
+    next_gen: u64 = 1,
+    epoch_gen: u64 = 0,
+    peak_bytes: usize = 0,
+    dead_ranges: [32]DeadGenRange = undefined,
+    dead_range_len: usize = 0,
     allocator: std.mem.Allocator,
 
+    pub fn defaultSlotCapacity(capacity: usize) usize {
+        if (capacity == 0) return 0;
+        return std.math.clamp(capacity / 16, 64, 4096);
+    }
+
     pub fn init(allocator: std.mem.Allocator, capacity: usize) RuntimeError!ValueArena {
-        const buf = allocator.alloc(u8, capacity) catch return error.OutOfMemory;
-        return .{ .buf = buf, .offset = 0, .allocator = allocator };
+        return initWithSlots(allocator, capacity, defaultSlotCapacity(capacity));
+    }
+
+    pub fn initWithSlots(allocator: std.mem.Allocator, capacity: usize, slot_capacity: usize) RuntimeError!ValueArena {
+        const buf = allocator.alignedAlloc(u8, .@"16", capacity) catch return error.OutOfMemory;
+        errdefer allocator.free(buf);
+        const slots = allocator.alloc(ScratchSlotMeta, slot_capacity) catch return error.OutOfMemory;
+        @memset(slots, .{ .generation = 0, .byte_offset = 0, .byte_len = 0 });
+        return .{
+            .buf = buf,
+            .slots = slots,
+            .offset = 0,
+            .slot_count = 0,
+            .next_gen = 1,
+            .epoch_gen = 0,
+            .peak_bytes = 0,
+            .dead_range_len = 0,
+            .allocator = allocator,
+        };
     }
 
     pub fn deinit(self: *ValueArena) void {
+        self.allocator.free(self.slots);
         self.allocator.free(self.buf);
         self.* = undefined;
     }
 
+    inline fn allocGen(self: *ValueArena) u64 {
+        const g = self.next_gen;
+        self.next_gen +%= 1;
+        if (self.next_gen == 0) self.next_gen = 1;
+        return g;
+    }
+
+    pub fn usedBytes(self: *const ValueArena) usize {
+        return self.offset;
+    }
+
+    pub fn peakBytes(self: *const ValueArena) usize {
+        return self.peak_bytes;
+    }
+
+    pub fn capacityBytes(self: *const ValueArena) usize {
+        return self.buf.len;
+    }
+
+    pub fn slotCapacity(self: *const ValueArena) usize {
+        return self.slots.len;
+    }
+
     pub fn allocSlice(self: *ValueArena, comptime T: type, count: usize) RuntimeError![]T {
-        const align_val = @alignOf(T);
-        const start = std.mem.alignForward(usize, self.offset, align_val);
-        const byte_len = count * @sizeOf(T);
-        if (start + byte_len > self.buf.len) return error.ArenaOverflow;
-        self.offset = start + byte_len;
+        const align_val: usize = @alignOf(T);
+        const align_mask: usize = align_val - 1;
+        const raw_start = std.math.add(usize, self.offset, align_mask) catch return error.ArenaOverflow;
+        const start = raw_start & ~align_mask;
+        const byte_len = std.math.mul(usize, count, @sizeOf(T)) catch return error.ArenaOverflow;
+        const end = std.math.add(usize, start, byte_len) catch return error.ArenaOverflow;
+        if (end > self.buf.len) return error.ArenaOverflow;
+        self.offset = end;
+        if (self.offset > self.peak_bytes) self.peak_bytes = self.offset;
         const slice: [*]T = @ptrCast(@alignCast(self.buf.ptr + start));
         return slice[0..count];
     }
 
+    pub fn mark(self: *ValueArena) ArenaMark {
+        const mg = self.allocGen();
+        return .{
+            .offset = self.offset,
+            .slot_count = self.slot_count,
+            .reserved = 0,
+            .mark_gen = mg,
+        };
+    }
+
+    pub fn rewindToMark(self: *ValueArena, m: ArenaMark) RuntimeError!void {
+        if (m.mark_gen == 0 or m.reserved != 0) return error.SpanExpired;
+        if (m.mark_gen <= self.epoch_gen or m.mark_gen >= self.next_gen) return error.SpanExpired;
+        if (m.slot_count > self.slot_count or m.offset > self.offset) return error.SpanExpired;
+        for (self.dead_ranges[0..self.dead_range_len]) |r| {
+            if (m.mark_gen > r.lo and m.mark_gen < r.hi) return error.SpanExpired;
+        }
+        if (m.slot_count > 0) {
+            const prev = self.slots[m.slot_count - 1];
+            if (prev.generation == 0 or prev.generation >= m.mark_gen) return error.SpanExpired;
+            const prev_end: usize = @as(usize, prev.byte_offset) + @as(usize, prev.byte_len);
+            if (prev_end > m.offset) return error.SpanExpired;
+        }
+        if (m.slot_count < self.slot_count) {
+            const next = self.slots[m.slot_count];
+            if (next.generation == 0 or next.generation <= m.mark_gen) return error.SpanExpired;
+        }
+        const rewind_hi = self.next_gen;
+        if (rewind_hi > m.mark_gen + 1) {
+            while (self.dead_range_len > 0 and self.dead_ranges[self.dead_range_len - 1].lo >= m.mark_gen) {
+                self.dead_range_len -= 1;
+            }
+            if (self.dead_range_len == self.dead_ranges.len) {
+                var i: usize = 0;
+                while (i + 1 < self.dead_range_len) : (i += 1) {
+                    self.dead_ranges[i] = self.dead_ranges[i + 1];
+                }
+                self.dead_range_len -= 1;
+            }
+            self.dead_ranges[self.dead_range_len] = .{ .lo = m.mark_gen, .hi = rewind_hi };
+            self.dead_range_len += 1;
+        }
+        self.offset = m.offset;
+        self.slot_count = m.slot_count;
+    }
+
     pub fn reset(self: *ValueArena) void {
         self.offset = 0;
+        self.slot_count = 0;
+        self.dead_range_len = 0;
+        self.epoch_gen = self.allocGen();
+    }
+
+    pub fn allocScratchSpan(self: *ValueArena, elem_tag: u16, len: u32, is_mut: bool) RuntimeError!ScratchSpan {
+        const layout = try scratchElemLayout(elem_tag);
+        if (self.slot_count >= self.slots.len) return error.ArenaOverflow;
+        const elem_bytes = std.math.mul(usize, len, layout.size) catch return error.ArenaOverflow;
+        const align_mask = layout.align_val - 1;
+        const raw_start = std.math.add(usize, self.offset, align_mask) catch return error.ArenaOverflow;
+        const aligned_start = raw_start & ~align_mask;
+        const end = std.math.add(usize, aligned_start, elem_bytes) catch return error.ArenaOverflow;
+        if (end > self.buf.len) return error.ArenaOverflow;
+        if (aligned_start > std.math.maxInt(u32) or elem_bytes > std.math.maxInt(u32)) return error.ArenaOverflow;
+        if (elem_bytes > 0) {
+            @memset(self.buf[aligned_start..end], 0);
+        }
+        const slot_idx = self.slot_count;
+        const gen = self.allocGen();
+        self.slots[slot_idx] = .{
+            .generation = gen,
+            .byte_offset = @intCast(aligned_start),
+            .byte_len = @intCast(elem_bytes),
+        };
+        self.slot_count = slot_idx + 1;
+        self.offset = end;
+        if (self.offset > self.peak_bytes) self.peak_bytes = self.offset;
+        return .{
+            .slot_index = slot_idx,
+            .len = len,
+            .born_gen = gen,
+            .elem_tag = elem_tag,
+            .is_mut = if (is_mut) 1 else 0,
+            .reserved = 0,
+        };
+    }
+
+    fn validateScratchSpan(self: *const ValueArena, span: ScratchSpan) RuntimeError!struct { meta: ScratchSlotMeta, layout: ScratchElemLayout } {
+        if (span.born_gen == 0 or span.reserved != 0 or span.is_mut > 1) return error.SpanExpired;
+        if (span.slot_index >= self.slot_count) return error.SpanExpired;
+        const meta = self.slots[span.slot_index];
+        if (meta.generation == 0 or meta.generation != span.born_gen) return error.SpanExpired;
+        const layout = try scratchElemLayout(span.elem_tag);
+        const expected_bytes = std.math.mul(usize, span.len, layout.size) catch return error.SpanExpired;
+        if (expected_bytes != meta.byte_len) return error.SpanExpired;
+        const end = std.math.add(usize, meta.byte_offset, meta.byte_len) catch return error.SpanExpired;
+        if (end > self.buf.len) return error.SpanExpired;
+        return .{ .meta = meta, .layout = layout };
+    }
+
+    pub fn scratchSpanGet(self: *const ValueArena, span: ScratchSpan, idx: u32) RuntimeError!TsfgVal {
+        const checked = try self.validateScratchSpan(span);
+        if (idx >= span.len) return error.IndexOutOfBounds;
+        const off: usize = @as(usize, checked.meta.byte_offset) + @as(usize, idx) * checked.layout.size;
+        return switch (span.elem_tag) {
+            TAG_BOOL => TsfgVal.fromBool(self.buf[off] != 0),
+            TAG_I32 => TsfgVal.fromI32(std.mem.readInt(i32, self.buf[off..][0..4], .little)),
+            TAG_U32 => TsfgVal.fromU32(std.mem.readInt(u32, self.buf[off..][0..4], .little)),
+            TAG_I64 => TsfgVal.fromI64(std.mem.readInt(i64, self.buf[off..][0..8], .little)),
+            TAG_U64 => TsfgVal.fromU64(std.mem.readInt(u64, self.buf[off..][0..8], .little)),
+            TAG_F32 => TsfgVal.fromF32Bits(std.mem.readInt(u32, self.buf[off..][0..4], .little)),
+            TAG_F64 => TsfgVal.fromF64Bits(std.mem.readInt(u64, self.buf[off..][0..8], .little)),
+            else => error.InvalidHandle,
+        };
+    }
+
+    pub fn scratchSpanSet(self: *ValueArena, span: ScratchSpan, idx: u32, val: TsfgVal) RuntimeError!void {
+        const checked = try self.validateScratchSpan(span);
+        if (span.is_mut == 0) return error.SpanReadOnly;
+        if (val.isManaged() or val.tag != span.elem_tag) return error.InvalidHandle;
+        if (idx >= span.len) return error.IndexOutOfBounds;
+        const off: usize = @as(usize, checked.meta.byte_offset) + @as(usize, idx) * checked.layout.size;
+        switch (span.elem_tag) {
+            TAG_BOOL => self.buf[off] = if (val.payload != 0) 1 else 0,
+            TAG_I32, TAG_U32, TAG_F32 => std.mem.writeInt(u32, self.buf[off..][0..4], @truncate(val.payload), .little),
+            TAG_I64, TAG_U64, TAG_F64 => std.mem.writeInt(u64, self.buf[off..][0..8], val.payload, .little),
+            else => return error.InvalidHandle,
+        }
     }
 };
 
@@ -608,6 +851,14 @@ pub const TsfgHostApi = extern struct {
     round_f16: *const fn (f64) callconv(.c) f32,
     f16_to_u16_bits: *const fn (f32) callconv(.c) u32,
     u16_bits_to_f16: *const fn (u32) callconv(.c) f32,
+    arena_mark: *const fn (?*anyopaque) callconv(.c) ArenaMark,
+    arena_rewind: *const fn (?*anyopaque, ArenaMark) callconv(.c) i32,
+    arena_reset: *const fn (?*anyopaque) callconv(.c) void,
+    arena_used_bytes: *const fn (?*anyopaque) callconv(.c) usize,
+    arena_peak_bytes: *const fn (?*anyopaque) callconv(.c) usize,
+    arena_alloc_span: *const fn (?*anyopaque, u16, u32, u32) callconv(.c) ScratchSpan,
+    arena_span_get: *const fn (?*anyopaque, ScratchSpan, u32) callconv(.c) TsfgVal,
+    arena_span_set: *const fn (?*anyopaque, ScratchSpan, u32, TsfgVal) callconv(.c) void,
 };
 
 // ============================================================================

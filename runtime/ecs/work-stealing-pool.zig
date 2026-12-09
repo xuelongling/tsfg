@@ -2,6 +2,12 @@
 //! Persistent Work-Stealing CPU Thread Pool (`PersistentThreadPool`, `WorkStealingJobSystem`, `CancelToken`).
 const std = @import("std");
 const platform = @import("../tsfg-platform.zig");
+const values = @import("../core/values.zig");
+
+pub const ValueArena = values.ValueArena;
+pub const DEFAULT_WORKER_SCRATCH_BYTES: usize = 64 * 1024;
+
+threadlocal var tls_current_worker_arena: ?*ValueArena = null;
 
 pub const CancelToken = struct {
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -106,10 +112,12 @@ const WorkDeque = struct {
 pub const PersistentThreadPool = struct {
     allocator: std.mem.Allocator,
     worker_count: usize,
+    worker_scratch_bytes: usize = DEFAULT_WORKER_SCRATCH_BYTES,
     deterministic: bool = false,
     threads_spawned: usize = 0,
     threads: []std.Thread,
     deques: []WorkDeque,
+    worker_arenas: []ValueArena,
     // Job dispatch coordination
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -118,7 +126,7 @@ pub const PersistentThreadPool = struct {
     current_n_workers: usize = 0,
     current_cancel: ?*CancelToken = null,
     current_ctx: ?*anyopaque = null,
-    current_fn: ?*const fn (?*anyopaque, usize) anyerror!void = null,
+    current_fn: ?*const fn (?*anyopaque, usize, *ValueArena) anyerror!void = null,
     completed: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     stolen: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -128,16 +136,36 @@ pub const PersistentThreadPool = struct {
     worker_thread_ids: [32]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** 32,
 
     pub fn create(allocator: std.mem.Allocator, worker_count: usize) !*PersistentThreadPool {
-        return createWithMode(allocator, worker_count, false);
+        return createWithConfig(allocator, worker_count, false, DEFAULT_WORKER_SCRATCH_BYTES);
     }
 
     pub fn createWithMode(allocator: std.mem.Allocator, worker_count: usize, deterministic: bool) !*PersistentThreadPool {
+        return createWithConfig(allocator, worker_count, deterministic, DEFAULT_WORKER_SCRATCH_BYTES);
+    }
+
+    pub fn createWithConfig(
+        allocator: std.mem.Allocator,
+        worker_count: usize,
+        deterministic: bool,
+        worker_scratch_bytes: usize,
+    ) !*PersistentThreadPool {
         const wc = if (deterministic) 1 else @max(worker_count, 1);
+        const scratch_bytes = if (worker_scratch_bytes == 0) DEFAULT_WORKER_SCRATCH_BYTES else worker_scratch_bytes;
         const self = try allocator.create(PersistentThreadPool);
         errdefer allocator.destroy(self);
         const deques = try allocator.alloc(WorkDeque, wc);
         errdefer allocator.free(deques);
         for (deques) |*d| d.* = .{};
+        const worker_arenas = try allocator.alloc(ValueArena, wc);
+        errdefer allocator.free(worker_arenas);
+        var arenas_initialized: usize = 0;
+        errdefer {
+            for (worker_arenas[0..arenas_initialized]) |*a| a.deinit();
+        }
+        for (0..wc) |w| {
+            worker_arenas[w] = try ValueArena.init(allocator, scratch_bytes);
+            arenas_initialized += 1;
+        }
         const bg_threads = if (wc > 1) wc - 1 else 0;
         const threads = try allocator.alloc(std.Thread, bg_threads);
         errdefer allocator.free(threads);
@@ -145,10 +173,12 @@ pub const PersistentThreadPool = struct {
         self.* = .{
             .allocator = allocator,
             .worker_count = wc,
+            .worker_scratch_bytes = scratch_bytes,
             .deterministic = deterministic,
             .threads_spawned = 0,
             .threads = threads,
             .deques = deques,
+            .worker_arenas = worker_arenas,
         };
         self.worker_thread_ids[0].store(platform.currentThreadId(), .release);
 
@@ -172,6 +202,8 @@ pub const PersistentThreadPool = struct {
         self.shutdown.store(true, .release);
         _ = self.epoch.fetchAdd(1, .acq_rel);
         for (self.threads) |th| th.join();
+        for (self.worker_arenas) |*a| a.deinit();
+        self.allocator.free(self.worker_arenas);
         for (self.deques) |*d| d.deinit(self.allocator);
         self.allocator.free(self.deques);
         self.allocator.free(self.threads);
@@ -190,6 +222,19 @@ pub const PersistentThreadPool = struct {
         return self.threads_spawned;
     }
 
+    pub fn getWorkerScratchBytes(self: *const PersistentThreadPool) usize {
+        return self.worker_scratch_bytes;
+    }
+
+    pub fn getWorkerArena(self: *PersistentThreadPool, worker_idx: usize) ?*ValueArena {
+        if (worker_idx >= self.worker_arenas.len) return null;
+        return &self.worker_arenas[worker_idx];
+    }
+
+    pub fn currentWorkerArena() ?*ValueArena {
+        return tls_current_worker_arena;
+    }
+
     pub fn getWorkerThreadId(self: *const PersistentThreadPool, worker_idx: usize) u32 {
         if (worker_idx >= 32) return 0;
         return self.worker_thread_ids[worker_idx].load(.acquire);
@@ -199,6 +244,10 @@ pub const PersistentThreadPool = struct {
         const func = self.current_fn orelse return;
         const n_active = self.current_n_workers;
         if (id >= n_active) return;
+        const arena = &self.worker_arenas[id];
+        const prev_tls = tls_current_worker_arena;
+        tls_current_worker_arena = arena;
+        defer tls_current_worker_arena = prev_tls;
         while (true) {
             if (self.failed.load(.acquire)) return;
             if (self.current_cancel) |ct| {
@@ -223,7 +272,8 @@ pub const PersistentThreadPool = struct {
             const t_idx = task orelse return;
             if (id < 32) _ = self.worker_active[id].fetchAdd(1, .monotonic);
             if (was_stolen) _ = self.stolen.fetchAdd(1, .monotonic);
-            func(self.current_ctx, t_idx) catch |err| {
+            arena.reset();
+            func(self.current_ctx, t_idx, arena) catch |err| {
                 if (err == error.BorrowConflict) self.borrow_conflict.store(true, .release);
                 self.failed.store(true, .release);
                 return;
@@ -264,12 +314,32 @@ pub const PersistentThreadPool = struct {
         ctx: anytype,
         comptime worker_fn: fn (@TypeOf(ctx), usize) anyerror!void,
     ) !JobStats {
+        const CtxT = @TypeOf(ctx);
+        const Adapter = struct {
+            fn run(inner: CtxT, idx: usize, _: *ValueArena) anyerror!void {
+                return worker_fn(inner, idx);
+            }
+        };
+        return self.parallelForWithScratch(task_count, cancel_token, ctx, Adapter.run);
+    }
+
+    pub fn parallelForWithScratch(
+        self: *PersistentThreadPool,
+        task_count: usize,
+        cancel_token: ?*CancelToken,
+        ctx: anytype,
+        comptime worker_fn: fn (@TypeOf(ctx), usize, *ValueArena) anyerror!void,
+    ) !JobStats {
         if (task_count == 0) return .{ .deterministic = self.deterministic };
         _ = self.total_dispatches.fetchAdd(1, .acq_rel);
 
         // Deterministic single-thread fallback mode (exact 0..task_count sequential execution)
         if (self.deterministic or self.worker_count == 1) {
             var stats = JobStats{ .distinct_workers = 1, .deterministic = true };
+            const arena = &self.worker_arenas[0];
+            const prev_tls = tls_current_worker_arena;
+            tls_current_worker_arena = arena;
+            defer tls_current_worker_arena = prev_tls;
             for (0..task_count) |i| {
                 if (cancel_token) |ct| {
                     if (ct.isCancelled()) {
@@ -277,7 +347,8 @@ pub const PersistentThreadPool = struct {
                         return stats;
                     }
                 }
-                worker_fn(ctx, i) catch |err| {
+                arena.reset();
+                worker_fn(ctx, i, arena) catch |err| {
                     stats.failed = true;
                     if (err == error.BorrowConflict) return error.BorrowConflict;
                     return error.JobFailed;
@@ -308,9 +379,9 @@ pub const PersistentThreadPool = struct {
         self.current_cancel = cancel_token;
         self.current_ctx = @ptrCast(&local_ctx);
         self.current_fn = struct {
-            fn thunk(raw: ?*anyopaque, idx: usize) anyerror!void {
+            fn thunk(raw: ?*anyopaque, idx: usize, arena: *ValueArena) anyerror!void {
                 const typed: *CtxT = @ptrCast(@alignCast(raw.?));
-                return worker_fn(typed.*, idx);
+                return worker_fn(typed.*, idx, arena);
             }
         }.thunk;
 
@@ -349,6 +420,7 @@ pub const WorkStealingJobSystem = struct {
     allocator: std.mem.Allocator,
     worker_count: usize,
     deterministic: bool,
+    worker_scratch_bytes: usize = DEFAULT_WORKER_SCRATCH_BYTES,
     attached_pool: ?*PersistentThreadPool = null,
 
     pub fn init(allocator: std.mem.Allocator, worker_count: usize, deterministic: bool) WorkStealingJobSystem {
@@ -356,6 +428,7 @@ pub const WorkStealingJobSystem = struct {
             .allocator = allocator,
             .worker_count = if (worker_count == 0) 1 else worker_count,
             .deterministic = deterministic,
+            .worker_scratch_bytes = DEFAULT_WORKER_SCRATCH_BYTES,
             .attached_pool = null,
         };
     }
@@ -374,8 +447,23 @@ pub const WorkStealingJobSystem = struct {
         if (self.attached_pool) |pool| {
             return pool.parallelFor(task_count, cancel_token, ctx, worker_fn);
         }
-        const pool = try PersistentThreadPool.createWithMode(self.allocator, self.worker_count, self.deterministic);
+        const pool = try PersistentThreadPool.createWithConfig(self.allocator, self.worker_count, self.deterministic, self.worker_scratch_bytes);
         defer pool.deinit();
         return pool.parallelFor(task_count, cancel_token, ctx, worker_fn);
+    }
+
+    pub fn parallelForWithScratch(
+        self: *WorkStealingJobSystem,
+        task_count: usize,
+        cancel_token: ?*CancelToken,
+        ctx: anytype,
+        comptime worker_fn: fn (@TypeOf(ctx), usize, *ValueArena) anyerror!void,
+    ) !JobStats {
+        if (self.attached_pool) |pool| {
+            return pool.parallelForWithScratch(task_count, cancel_token, ctx, worker_fn);
+        }
+        const pool = try PersistentThreadPool.createWithConfig(self.allocator, self.worker_count, self.deterministic, self.worker_scratch_bytes);
+        defer pool.deinit();
+        return pool.parallelForWithScratch(task_count, cancel_token, ctx, worker_fn);
     }
 };

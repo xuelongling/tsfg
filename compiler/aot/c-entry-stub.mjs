@@ -77,6 +77,22 @@ typedef struct TsfgStringView {
   size_t len;
 } TsfgStringView;
 
+typedef struct TsfgArenaMark {
+  size_t   offset;
+  uint32_t slot_count;
+  uint32_t reserved;
+  uint64_t mark_gen;
+} TsfgArenaMark;
+
+typedef struct TsfgScratchSpan {
+  uint32_t slot_index;
+  uint32_t len;
+  uint64_t born_gen;
+  uint16_t elem_tag;
+  uint16_t is_mut;
+  uint32_t reserved;
+} TsfgScratchSpan;
+
 extern void *tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads);
 extern void tsfg_engine_destroy(void *eng);
 extern void tsfg_rt_reset_call(void *eng, uint64_t fuel, uint32_t max_depth);
@@ -382,6 +398,22 @@ typedef struct TsfgStringView {
   size_t len;
 } TsfgStringView;
 
+typedef struct TsfgArenaMark {
+  size_t   offset;
+  uint32_t slot_count;
+  uint32_t reserved;
+  uint64_t mark_gen;
+} TsfgArenaMark;
+
+typedef struct TsfgScratchSpan {
+  uint32_t slot_index;
+  uint32_t len;
+  uint64_t born_gen;
+  uint16_t elem_tag;
+  uint16_t is_mut;
+  uint32_t reserved;
+} TsfgScratchSpan;
+
 typedef struct TsfgAotShadowFrame {
   uint64_t code_id;
   uint32_t pc_offset;
@@ -476,6 +508,14 @@ typedef struct TsfgHostApi {
   float    (*round_f16)(double val);
   uint32_t (*f16_to_u16_bits)(float val);
   float    (*u16_bits_to_f16)(uint32_t bits);
+  TsfgArenaMark   (*arena_mark)(void *eng);
+  int32_t         (*arena_rewind)(void *eng, TsfgArenaMark mark);
+  void            (*arena_reset)(void *eng);
+  size_t          (*arena_used_bytes)(void *eng);
+  size_t          (*arena_peak_bytes)(void *eng);
+  TsfgScratchSpan (*arena_alloc_span)(void *eng, uint16_t elem_tag, uint32_t len, uint32_t is_mut);
+  TsfgVal         (*arena_span_get)(void *eng, TsfgScratchSpan span, uint32_t idx);
+  void            (*arena_span_set)(void *eng, TsfgScratchSpan span, uint32_t idx, TsfgVal val);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
@@ -492,7 +532,7 @@ ${exportAttr} const char *tsfg_aot_static_schema_hash(void) { return "${staticSc
 ${exportAttr} uint32_t tsfg_aot_module_global_count(void) { return ${moduleGlobalCount}u; }
 
 ${exportAttr} int32_t tsfg_hot_bind_host_api(const TsfgHostApi *api) {
-  if (!api || api->abi_version != 1u || api->struct_size != (uint32_t)sizeof(TsfgHostApi)) {
+  if (!api || api->abi_version != 1u || api->struct_size < (uint32_t)sizeof(TsfgHostApi)) {
     return -1;
   }
   g_host_api = api;
@@ -660,6 +700,15 @@ int32_t tsfg_rt_call_hot(void *eng, uint32_t fn_id, void *env_obj, const TsfgVal
   g_host_api->set_trap(eng, 13);
   return 13;
 }
+
+TsfgArenaMark tsfg_rt_arena_mark(void *eng) { TsfgArenaMark m = {0,0,0,0}; return g_host_api ? g_host_api->arena_mark(eng) : m; }
+int32_t tsfg_rt_arena_rewind(void *eng, TsfgArenaMark mark) { return g_host_api ? g_host_api->arena_rewind(eng, mark) : 13; }
+void tsfg_rt_arena_reset(void *eng) { if (g_host_api) g_host_api->arena_reset(eng); }
+size_t tsfg_rt_arena_used_bytes(void *eng) { return g_host_api ? g_host_api->arena_used_bytes(eng) : 0u; }
+size_t tsfg_rt_arena_peak_bytes(void *eng) { return g_host_api ? g_host_api->arena_peak_bytes(eng) : 0u; }
+TsfgScratchSpan tsfg_rt_arena_alloc_span(void *eng, uint16_t elem_tag, uint32_t len, uint32_t is_mut) { TsfgScratchSpan s = {0,0,0,0,0,0}; return g_host_api ? g_host_api->arena_alloc_span(eng, elem_tag, len, is_mut) : s; }
+TsfgVal tsfg_rt_arena_span_get(void *eng, TsfgScratchSpan span, uint32_t idx) { TsfgVal u = {0,0,0,0}; return g_host_api ? g_host_api->arena_span_get(eng, span, idx) : u; }
+void tsfg_rt_arena_span_set(void *eng, TsfgScratchSpan span, uint32_t idx, TsfgVal val) { if (g_host_api) g_host_api->arena_span_set(eng, span, idx, val); }
 ${exportWrappers.join('\n')}
 `;
 }
