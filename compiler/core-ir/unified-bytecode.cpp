@@ -3130,6 +3130,98 @@ struct ModuleCompiler {
           else emit(OP_MOV, dst, idx, 0, 0, sp);
           patchJump(brExit, curPc());
           nextReg = mark;
+        } else if (e->op == "lastIndexOf") {
+          uint16_t val = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+          uint16_t fromRaw = (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef")
+                                 ? compileExpr(e->args[1].get())
+                                 : 0xFFFF;
+          uint16_t mark = nextReg;
+          uint16_t len = allocReg(), zero = allocReg(), one = allocReg(), lastIdx = allocReg(), idx = allocReg();
+          uint16_t cond = allocReg(), notCond = allocReg(), elem = allocReg(), eq = allocReg();
+          emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
+          emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          emit(OP_CONST_I32, dst, 0, 0, -1, sp);
+          emit(OP_LE_I32, cond, len, zero, 0, sp);
+          size_t brEmpty = emit(OP_COND_BR, 0, cond, 0, 0, sp);
+          emit(OP_SUB_I32, lastIdx, len, one, 0, sp);
+          if (fromRaw == 0xFFFF) {
+            emit(OP_MOV, idx, lastIdx, 0, 0, sp);
+          } else {
+            size_t brFromUndef = SIZE_MAX;
+            if (mayBeUndefinedType(e->args[1]->type)) {
+              uint16_t uR = allocReg(), isU = allocReg();
+              emit(OP_CONST_UNDEF, uR, 0, 0, 0, sp);
+              emit(OP_STRICT_EQ, isU, fromRaw, uR, 0, sp);
+              brFromUndef = emit(OP_COND_BR, 0, isU, 0, 0, sp);
+            }
+            emit(OP_LT_I32, cond, fromRaw, zero, 0, sp);
+            size_t brNeg = emit(OP_COND_BR, 0, cond, 0, 0, sp);
+            emit(OP_GT_I32, cond, fromRaw, lastIdx, 0, sp);
+            size_t brTooHi = emit(OP_COND_BR, 0, cond, 0, 0, sp);
+            emit(OP_MOV, idx, fromRaw, 0, 0, sp);
+            size_t brD1 = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brTooHi, curPc());
+            emit(OP_MOV, idx, lastIdx, 0, 0, sp);
+            size_t brD2 = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brNeg, curPc());
+            emit(OP_ADD_I32, idx, len, fromRaw, 0, sp);
+            size_t brD3 = emit(OP_BR, 0, 0, 0, 0, sp);
+            if (brFromUndef != SIZE_MAX) {
+              patchJump(brFromUndef, curPc());
+              emit(OP_MOV, idx, lastIdx, 0, 0, sp);
+            }
+            uint32_t joinPc = curPc();
+            patchJump(brD1, joinPc);
+            patchJump(brD2, joinPc);
+            patchJump(brD3, joinPc);
+          }
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_GE_I32, cond, idx, zero, 0, sp);
+          emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+          size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+          emit(OP_ARRAY_GET, elem, arr, idx, 0, sp);
+          llvm::StringRef valTy = (!e->args.empty() && e->args[0]) ? llvm::StringRef(e->args[0]->type) : llvm::StringRef("");
+          emitStrictEqNumericSafe(eq, elem, val, arrElemTy, valTy, false, false, sp);
+          size_t brFound = emit(OP_COND_BR, 0, eq, 0, 0, sp);
+          emit(OP_SUB_I32, idx, idx, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          patchJump(brFound, curPc());
+          emit(OP_MOV, dst, idx, 0, 0, sp);
+          uint32_t endPc = curPc();
+          patchJump(brEmpty, endPc);
+          patchJump(brExit, endPc);
+          nextReg = mark;
+        } else if (e->op == "fill") {
+          uint16_t val = compileExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+          uint16_t stRaw = (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef")
+                               ? compileExpr(e->args[1].get())
+                               : 0xFFFF;
+          uint16_t enRaw = (e->args.size() > 2 && e->args[2] && e->args[2]->kind != "undef")
+                               ? compileExpr(e->args[2].get())
+                               : 0xFFFF;
+          uint16_t mark = nextReg;
+          uint16_t len = allocReg(), zero = allocReg(), one = allocReg();
+          uint16_t st = allocReg(), en = allocReg(), cond = allocReg(), notCond = allocReg();
+          emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
+          emit(OP_CONST_I32, zero, 0, 0, 0, sp);
+          emit(OP_CONST_I32, one, 0, 0, 1, sp);
+          if (stRaw == 0xFFFF) emit(OP_MOV, st, zero, 0, 0, sp);
+          else emitClampArrIndex(st, stRaw, e->args[1]->type, len, zero, sp);
+          if (enRaw == 0xFFFF) emit(OP_MOV, en, len, 0, 0, sp);
+          else emitClampArrIndex(en, enRaw, e->args[2]->type, len, len, sp);
+          uint32_t hdrPc = curPc();
+          emit(OP_FUEL, 0, 2, 0, 0, sp);
+          emit(OP_LT_I32, cond, st, en, 0, sp);
+          emit(OP_BOOL_NOT, notCond, cond, 0, 0, sp);
+          size_t brExit = emit(OP_COND_BR, 0, notCond, 0, 0, sp);
+          emit(OP_ARRAY_SET, val, arr, st, 0, sp);
+          emit(OP_ADD_I32, st, st, one, 0, sp);
+          emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
+          patchJump(brExit, curPc());
+          emit(OP_MOV, dst, arr, 0, 0, sp);
+          nextReg = mark;
         } else if (e->op == "slice") {
           uint16_t stRaw = (e->args.size() > 0 && e->args[0] && e->args[0]->kind != "undef")
                                ? compileExpr(e->args[0].get())
@@ -3331,7 +3423,7 @@ struct ModuleCompiler {
             emit(OP_ARRAY_LEN, dst, arr, 0, 0, sp);
             nextReg = mark;
           }
-        } else if (e->op == "map" || e->op == "filter" || e->op == "find" ||
+        } else if (e->op == "map" || e->op == "filter" || e->op == "find" || e->op == "findIndex" ||
                    e->op == "every" || e->op == "some" || e->op == "forEach") {
           const HirExpr *cbExpr = !e->args.empty() ? e->args[0].get() : nullptr;
           uint16_t cbReg = compileExpr(cbExpr);
@@ -3343,6 +3435,7 @@ struct ModuleCompiler {
           emit(OP_CONST_I32, idx, 0, 0, 0, sp);
           emit(OP_CONST_I32, one, 0, 0, 1, sp);
           if (e->op == "map" || e->op == "filter") emit(OP_ARRAY_NEW, dst, 0, 0, 0, sp);
+          else if (e->op == "findIndex") emit(OP_CONST_I32, dst, 0, 0, -1, sp);
           else if (e->op == "every") emit(OP_CONST_BOOL, dst, 0, 0, 1, sp);
           else if (e->op == "some") emit(OP_CONST_BOOL, dst, 0, 0, 0, sp);
           else emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
@@ -3369,6 +3462,13 @@ struct ModuleCompiler {
             emit(OP_BOOL_NOT, notHit, cbRes, 0, 0, sp);
             size_t brCont = emit(OP_COND_BR, 0, notHit, 0, 0, sp);
             emit(OP_MOV, dst, elem, 0, 0, sp);
+            brShortCircuit = emit(OP_BR, 0, 0, 0, 0, sp);
+            patchJump(brCont, curPc());
+          } else if (e->op == "findIndex") {
+            uint16_t notHit = allocReg();
+            emit(OP_BOOL_NOT, notHit, cbRes, 0, 0, sp);
+            size_t brCont = emit(OP_COND_BR, 0, notHit, 0, 0, sp);
+            emit(OP_MOV, dst, idx, 0, 0, sp);
             brShortCircuit = emit(OP_BR, 0, 0, 0, 0, sp);
             patchJump(brCont, curPc());
           } else if (e->op == "every") {

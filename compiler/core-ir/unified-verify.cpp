@@ -31,7 +31,8 @@ void addDiag(std::vector<HirDiagnostic> &diags, llvm::StringRef code, llvm::Stri
 
 bool isStructurallyMutatingArrOp(llvm::StringRef op) {
   return op == "push" || op == "pop" || op == "shift" || op == "unshift" ||
-         op == "splice" || op == "resize" || op == "clear" || op == "reverse";
+         op == "splice" || op == "resize" || op == "clear" || op == "reverse" ||
+         op == "sort" || op == "fill";
 }
 
 bool isNonEscapingViewType(llvm::StringRef t) {

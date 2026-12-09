@@ -4530,6 +4530,86 @@ struct MlirModuleBuilder {
             mb.b.setInsertionPointToStart(doneB);
             return loadSlot(resSlot);
           }
+          if (e->op == "lastIndexOf") {
+            auto valSlot = rootVal(lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr));
+            BoxedVal fromRaw = (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef")
+                                   ? lowerExpr(e->args[1].get())
+                                   : BoxedVal{mb.cI16(TAG_UNDEF), mb.cI64(0)};
+            auto len32 = emitContainerLenVal(loadSlot(arrSlot), recvBaseTy);
+            auto last32 = mlir::arith::SubIOp::create(mb.b, loc(), len32, mb.cI32(1));
+            mlir::Value startIdx = last32;
+            if (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef") {
+              auto isU = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, fromRaw.tag, mb.cI16(TAG_UNDEF));
+              auto f32 = mb.payToI32(fromRaw.pay);
+              auto isNeg = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, f32, mb.cI32(0));
+              auto fromNeg = mlir::arith::AddIOp::create(mb.b, loc(), len32, f32);
+              auto tooHi = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sgt, f32, last32);
+              auto fromPos = mlir::arith::SelectOp::create(mb.b, loc(), tooHi, last32, f32);
+              auto computed = mlir::arith::SelectOp::create(mb.b, loc(), isNeg, fromNeg, fromPos);
+              startIdx = mlir::arith::SelectOp::create(mb.b, loc(), isU, last32, computed);
+            }
+            auto idxSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(startIdx)}, "i32");
+            auto resSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(mb.cI32(-1))}, "i32");
+            auto *hdrB = createBlock();
+            auto *bodyB = createBlock();
+            auto *foundB = createBlock();
+            auto *stepB = createBlock();
+            auto *doneB = createBlock();
+            auto hasEl = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sgt, len32, mb.cI32(0));
+            mlir::cf::CondBranchOp::create(mb.b, loc(), hasEl, hdrB, doneB);
+            mb.b.setInsertionPointToStart(hdrB);
+            emitFuelCheck(2);
+            auto ci = mb.payToI32(loadSlot(idxSlot).pay);
+            auto cont = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sge, ci, mb.cI32(0));
+            mlir::cf::CondBranchOp::create(mb.b, loc(), cont, bodyB, doneB);
+            mb.b.setInsertionPointToStart(bodyB);
+            auto el = emitContainerGetVal(loadSlot(arrSlot), ci, recvBaseTy);
+            auto targetV = loadSlot(valSlot);
+            auto eq = mb.callFuncRet("tsfg_strict_eq_helper", mb.i1Ty,
+                                     {engArg, el.tag, el.pay, targetV.tag, targetV.pay, mb.cI1(false)});
+            mlir::cf::CondBranchOp::create(mb.b, loc(), eq, foundB, stepB);
+            mb.b.setInsertionPointToStart(foundB);
+            storeSlot(resSlot, loadSlot(idxSlot));
+            mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+            mb.b.setInsertionPointToStart(stepB);
+            auto ni = mlir::arith::SubIOp::create(mb.b, loc(), mb.payToI32(loadSlot(idxSlot).pay), mb.cI32(1));
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(ni)});
+            mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+            mb.b.setInsertionPointToStart(doneB);
+            return loadSlot(resSlot);
+          }
+          if (e->op == "fill") {
+            auto valSlot = rootVal(lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr), arrElemTy);
+            BoxedVal stRaw = (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef")
+                                 ? lowerExpr(e->args[1].get())
+                                 : BoxedVal{mb.cI16(TAG_UNDEF), mb.cI64(0)};
+            auto stRawSlot = rootVal(stRaw, "i32");
+            BoxedVal enRaw = (e->args.size() > 2 && e->args[2] && e->args[2]->kind != "undef")
+                                 ? lowerExpr(e->args[2].get())
+                                 : BoxedVal{mb.cI16(TAG_UNDEF), mb.cI64(0)};
+            auto len32 = emitContainerLenVal(loadSlot(arrSlot), recvBaseTy);
+            auto st32 = emitClampArrIndexVal(loadSlot(stRawSlot), len32, mb.cI32(0));
+            auto en32 = emitClampArrIndexVal(enRaw, len32, len32);
+            auto idxSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(st32)}, "i32");
+            auto enSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(en32)}, "i32");
+            auto *hdrB = createBlock();
+            auto *bodyB = createBlock();
+            auto *doneB = createBlock();
+            mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+            mb.b.setInsertionPointToStart(hdrB);
+            emitFuelCheck(2);
+            auto ci = mb.payToI32(loadSlot(idxSlot).pay);
+            auto ce = mb.payToI32(loadSlot(enSlot).pay);
+            auto cont = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, ci, ce);
+            mlir::cf::CondBranchOp::create(mb.b, loc(), cont, bodyB, doneB);
+            mb.b.setInsertionPointToStart(bodyB);
+            emitArraySetSlot(arrSlot, ci, loadSlot(valSlot));
+            auto ni = mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(idxSlot).pay), mb.cI32(1));
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(ni)});
+            mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+            mb.b.setInsertionPointToStart(doneB);
+            return loadSlot(arrSlot);
+          }
           if (e->op == "slice") {
             BoxedVal stRaw = (e->args.size() > 0 && e->args[0] && e->args[0]->kind != "undef")
                                  ? lowerExpr(e->args[0].get())
@@ -4767,7 +4847,7 @@ struct MlirModuleBuilder {
             mb.b.setInsertionPointToStart(doneB);
             return {mb.cI16(TAG_U32), mb.i32ToPay(emitContainerLenVal(loadSlot(arrSlot), recvBaseTy))};
           }
-          if (e->op == "map" || e->op == "filter" || e->op == "find" ||
+          if (e->op == "map" || e->op == "filter" || e->op == "find" || e->op == "findIndex" ||
               e->op == "every" || e->op == "some" || e->op == "forEach") {
             const HirExpr *cbExpr = !e->args.empty() ? e->args[0].get() : nullptr;
             auto cbSlot = rootVal(lowerExpr(cbExpr));
@@ -4777,6 +4857,7 @@ struct MlirModuleBuilder {
             auto elemSlot = allocLocalSlot(arrElemTy);
             LocalSlot resSlot;
             if (e->op == "map" || e->op == "filter") resSlot = rootVal(emitAllocEmptyArray(), e->type);
+            else if (e->op == "findIndex") resSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(mb.cI32(-1))}, "i32");
             else if (e->op == "every") resSlot = rootVal({mb.cI16(TAG_BOOL), mb.cI64(1)}, "bool");
             else if (e->op == "some") resSlot = rootVal({mb.cI16(TAG_BOOL), mb.cI64(0)}, "bool");
             else resSlot = rootVal({mb.cI16(TAG_UNDEF), mb.cI64(0)}, e->type);
@@ -4811,6 +4892,12 @@ struct MlirModuleBuilder {
               mlir::cf::CondBranchOp::create(mb.b, loc(), toCondI1(cbRes), hitB, stepB);
               mb.b.setInsertionPointToStart(hitB);
               storeSlot(resSlot, loadSlot(elemSlot));
+              mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+            } else if (e->op == "findIndex") {
+              auto *hitB = createBlock();
+              mlir::cf::CondBranchOp::create(mb.b, loc(), toCondI1(cbRes), hitB, stepB);
+              mb.b.setInsertionPointToStart(hitB);
+              storeSlot(resSlot, loadSlot(idxSlot));
               mlir::cf::BranchOp::create(mb.b, loc(), doneB);
             } else if (e->op == "every") {
               auto *failB = createBlock();

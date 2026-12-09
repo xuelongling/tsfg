@@ -1123,6 +1123,45 @@ export function testMapSetIterators(): string {
     emptyCount.toString(),
   ].join("|");
 }
+
+export function testArrayLastIndexOfFindIndexFill(): string {
+  const xs: i32[] = [5, 6, 5, 6, 5];
+  const l1 = xs.lastIndexOf(6);
+  const l2 = xs.lastIndexOf(6, 2);
+  const l3 = xs.lastIndexOf(5, -2);
+  const l4 = xs.lastIndexOf(9);
+  const l5 = xs.lastIndexOf(5, -99);
+  const l6 = xs.lastIndexOf(5, 99);
+
+  const ys: i32[] = [10, 20, 42, 50];
+  const f1 = ys.findIndex((x: i32): bool => x > 30);
+  const f2 = ys.findIndex((x: i32): bool => x > 100);
+  const f3 = ys.findIndex((x: i32, idx: i32): bool => idx === 1 && x === 20);
+
+  const a: i32[] = [1, 2, 3, 4];
+  const ref = a.fill(9, 1, 3);
+  const sameRef = ref === a ? "same" : "diff";
+  const a1 = a.join(",");
+  a.fill(7, -2);
+  const a2 = a.join(",");
+  const strs: string[] = ["a", "b", "c"];
+  strs.fill("z");
+  return [
+    l1.toString(),
+    l2.toString(),
+    l3.toString(),
+    l4.toString(),
+    l5.toString(),
+    l6.toString(),
+    f1.toString(),
+    f2.toString(),
+    f3.toString(),
+    sameRef,
+    a1,
+    a2,
+    strs.join(","),
+  ].join("|");
+}
 `;
   const r11Expected = [
     ['testStringCharAt', 'a|b||||a|\uD83D\uDE00|z'],
@@ -1131,6 +1170,7 @@ export function testMapSetIterators(): string {
     ['testArraySplice', '10,99|20,30|40|100,101,50|start,x,p,q,y,z,end|||'],
     ['testArraySort', 'same|1,10,2,20,3|9,7,5,2,1|1.1,1.2,1.5,1.8,1.9|0:6,1:2,1:4,1:7,2:1,2:3,2:5|0|42|cmp-boom'],
     ['testMapSetIterators', 'a,c,b|1,3,20|a=1,c=3,b=20|x,z,y|x,z,y|x:x,z:z,y:y|0'],
+    ['testArrayLastIndexOfFindIndexFill', '3|1|2|-1|-1|4|2|-1|1|same|1,9,9,4|1,9,7,7|z,z,z'],
   ];
   for (const [entry, expected] of r11Expected) {
     const vmRes = await runTsOnR05ZigVm(r11StdlibSrc, { entry });
@@ -1139,5 +1179,22 @@ export function testMapSetIterators(): string {
     assert.equal(aotRes.result.status, 'ok', `AOT ${entry}: ${JSON.stringify(aotRes.result)}`);
     assert.equal(vmRes.result.str, expected, `VM ${entry} str mismatch`);
     assert.equal(aotRes.result.str, expected, `AOT ${entry} str mismatch`);
+  }
+
+  // P1-9: sort() and fill() must be rejected under an active ReadSpan/Span borrow
+  for (const [label, src] of [
+    ['sort under ReadSpan', 'export function main(): i32 { const xs: i32[] = [3, 1, 2]; const v: ReadSpan<i32> = readSpan(xs, 0, 2); xs.sort(); return v[0]; }'],
+    ['fill under ReadSpan', 'export function main(): i32 { const xs: i32[] = [3, 1, 2]; const v: ReadSpan<i32> = readSpan(xs, 0, 2); xs.fill(9); return v[0]; }'],
+  ]) {
+    let rejected = false;
+    let errMsg = '';
+    try {
+      await runTsOnR05ZigVm(src, { entry: 'main' });
+    } catch (err) {
+      rejected = true;
+      errMsg = String(err?.message || err);
+    }
+    assert.equal(rejected, true, `${label} must be rejected`);
+    assert.match(errMsg, /r01-span-borrow-conflict|r03-span-mut-conflict/, `${label} error: ${errMsg}`);
   }
 });
