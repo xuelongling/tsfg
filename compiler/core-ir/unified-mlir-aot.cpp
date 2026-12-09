@@ -1323,8 +1323,9 @@ struct MlirModuleBuilder {
     uint32_t countExprsInExpr(const HirExpr *e) const {
       if (!e) return 0;
       uint32_t c = 1;
-      if (e->kind == "arr_op") c += 4;
-      else if (e->kind == "str_op") c += 3;
+      if (e->kind == "arr_op") c += 28;
+      else if (e->kind == "str_op") c += 16;
+      else if (e->kind == "map_op" || e->kind == "set_op") c += 10;
       else if (e->kind == "array_lit" || e->kind == "tuple_lit" || e->kind == "object_lit") c += 2;
       c += countExprsInExpr(e->left.get());
       c += countExprsInExpr(e->right.get());
@@ -4005,6 +4006,193 @@ struct MlirModuleBuilder {
             BoxedVal idx = lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr);
             return emitStringIndexBoundsChecked(loadSlot(sSlot), mb.payToI32(idx.pay));
           }
+          if (e->op == "charAt") {
+            mlir::Value idx32 = mb.cI32(0);
+            if (e->args.size() > 0 && e->args[0] && e->args[0]->kind != "undef") {
+              BoxedVal iv = lowerExpr(e->args[0].get());
+              auto isU = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, iv.tag, mb.cI16(TAG_UNDEF));
+              idx32 = mlir::arith::SelectOp::create(mb.b, loc(), isU, mb.cI32(0), mb.payToI32(iv.pay));
+            }
+            auto len32 = emitStrLenVal(loadSlot(sSlot));
+            auto neg = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, idx32, mb.cI32(0));
+            auto ge = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sge, idx32, len32);
+            auto oob = mlir::arith::OrIOp::create(mb.b, loc(), neg, ge);
+            auto resSlot = rootVal(emitMakeStrLit(""), "string");
+            auto *inB = createBlock();
+            auto *doneB = createBlock();
+            mlir::cf::CondBranchOp::create(mb.b, loc(), oob, doneB, inB);
+            mb.b.setInsertionPointToStart(inB);
+            auto end32 = mlir::arith::AddIOp::create(mb.b, loc(), idx32, mb.cI32(1));
+            storeSlot(resSlot, emitStrSliceSlot(sSlot, idx32, end32));
+            mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+            mb.b.setInsertionPointToStart(doneB);
+            return loadSlot(resSlot);
+          }
+          if (e->op == "padStart" || e->op == "padEnd") {
+            bool isStart = (e->op == "padStart");
+            BoxedVal targetV = lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+            auto targetSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(mb.payToI32(targetV.pay))}, "i32");
+            auto padSlot = allocLocalSlot("string");
+            if (e->args.size() > 1 && e->args[1] && e->args[1]->kind != "undef") {
+              BoxedVal rawP = lowerExpr(e->args[1].get());
+              storeSlot(padSlot, rawP);
+              auto isU = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, rawP.tag, mb.cI16(TAG_UNDEF));
+              auto *defB = createBlock();
+              auto *contB = createBlock();
+              mlir::cf::CondBranchOp::create(mb.b, loc(), isU, defB, contB);
+              mb.b.setInsertionPointToStart(defB);
+              storeSlot(padSlot, emitMakeStrLit(" "));
+              mlir::cf::BranchOp::create(mb.b, loc(), contB);
+              mb.b.setInsertionPointToStart(contB);
+            } else {
+              storeSlot(padSlot, emitMakeStrLit(" "));
+            }
+            auto resSlot = rootVal(loadSlot(sSlot), "string");
+            auto sLen = emitStrLenVal(loadSlot(sSlot));
+            auto padLen = emitStrLenVal(loadSlot(padSlot));
+            auto tLen = mb.payToI32(loadSlot(targetSlot).pay);
+            auto noop1 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sle, tLen, sLen);
+            auto noop2 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sle, padLen, mb.cI32(0));
+            auto noop = mlir::arith::OrIOp::create(mb.b, loc(), noop1, noop2);
+            auto *doB = createBlock();
+            auto *repHdr = createBlock();
+            auto *repBody = createBlock();
+            auto *remChk = createBlock();
+            auto *remB = createBlock();
+            auto *joinB = createBlock();
+            auto *doneB = createBlock();
+            mlir::cf::CondBranchOp::create(mb.b, loc(), noop, doneB, doB);
+            mb.b.setInsertionPointToStart(doB);
+            auto needed = mlir::arith::SubIOp::create(mb.b, loc(), tLen, sLen);
+            auto fullReps = mlir::arith::DivSIOp::create(mb.b, loc(), needed, padLen);
+            auto rem = mlir::arith::RemSIOp::create(mb.b, loc(), needed, padLen);
+            auto fullSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(fullReps)}, "i32");
+            auto remSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(rem)}, "i32");
+            auto accSlot = rootVal(emitMakeStrLit(""), "string");
+            auto kSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            mlir::cf::BranchOp::create(mb.b, loc(), repHdr);
+            mb.b.setInsertionPointToStart(repHdr);
+            emitFuelCheck(2);
+            auto ck = mb.payToI32(loadSlot(kSlot).pay);
+            auto cf = mb.payToI32(loadSlot(fullSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, ck, cf),
+                repBody, remChk);
+            mb.b.setInsertionPointToStart(repBody);
+            storeSlot(accSlot, emitStrConcatSlots(accSlot, padSlot));
+            storeSlot(kSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), ck, mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), repHdr);
+            mb.b.setInsertionPointToStart(remChk);
+            auto cr = mb.payToI32(loadSlot(remSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sgt, cr, mb.cI32(0)),
+                remB, joinB);
+            mb.b.setInsertionPointToStart(remB);
+            auto remSlSlot = rootVal(emitStrSliceSlot(padSlot, mb.cI32(0), cr), "string");
+            storeSlot(accSlot, emitStrConcatSlots(accSlot, remSlSlot));
+            mlir::cf::BranchOp::create(mb.b, loc(), joinB);
+            mb.b.setInsertionPointToStart(joinB);
+            storeSlot(resSlot, isStart ? emitStrConcatSlots(accSlot, sSlot) : emitStrConcatSlots(sSlot, accSlot));
+            mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+            mb.b.setInsertionPointToStart(doneB);
+            return loadSlot(resSlot);
+          }
+          if (e->op == "replace") {
+            auto needleSlot = rootVal(lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr), "string");
+            auto repSlot = rootVal(lowerExpr(e->args.size() > 1 ? e->args[1].get() : nullptr), "string");
+            auto resSlot = rootVal(loadSlot(sSlot), "string");
+            auto sLen = emitStrLenVal(loadSlot(sSlot));
+            auto nLen = emitStrLenVal(loadSlot(needleSlot));
+            auto sLenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(sLen)}, "i32");
+            auto nLenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(nLen)}, "i32");
+            auto isEmpty = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, nLen, mb.cI32(0));
+            auto *emptyB = createBlock();
+            auto *searchB = createBlock();
+            auto *hitB = createBlock();
+            auto *doneB = createBlock();
+            mlir::cf::CondBranchOp::create(mb.b, loc(), isEmpty, emptyB, searchB);
+            mb.b.setInsertionPointToStart(emptyB);
+            storeSlot(resSlot, emitStrConcatSlots(repSlot, sSlot));
+            mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+            mb.b.setInsertionPointToStart(searchB);
+            auto foundIdx = mb.payToI32(emitStrSearchImpl(sSlot, needleSlot, mb.cI32(0), false, false).pay);
+            auto foundSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(foundIdx)}, "i32");
+            auto isMiss = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, foundIdx, mb.cI32(-1));
+            mlir::cf::CondBranchOp::create(mb.b, loc(), isMiss, doneB, hitB);
+            mb.b.setInsertionPointToStart(hitB);
+            auto fPos = mb.payToI32(loadSlot(foundSlot).pay);
+            auto preSlot = rootVal(emitStrSliceSlot(sSlot, mb.cI32(0), fPos), "string");
+            auto midSlot = rootVal(emitStrConcatSlots(preSlot, repSlot), "string");
+            auto endPos = mlir::arith::AddIOp::create(mb.b, loc(), fPos, mb.payToI32(loadSlot(nLenSlot).pay));
+            auto tailSlot = rootVal(emitStrSliceSlot(sSlot, endPos, mb.payToI32(loadSlot(sLenSlot).pay)), "string");
+            storeSlot(resSlot, emitStrConcatSlots(midSlot, tailSlot));
+            mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+            mb.b.setInsertionPointToStart(doneB);
+            return loadSlot(resSlot);
+          }
+          if (e->op == "replaceAll") {
+            auto needleSlot = rootVal(lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr), "string");
+            auto repSlot = rootVal(lowerExpr(e->args.size() > 1 ? e->args[1].get() : nullptr), "string");
+            auto sLen = emitStrLenVal(loadSlot(sSlot));
+            auto nLen = emitStrLenVal(loadSlot(needleSlot));
+            auto sLenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(sLen)}, "i32");
+            auto nLenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(nLen)}, "i32");
+            auto accSlot = rootVal(emitMakeStrLit(""), "string");
+            auto posSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            auto isEmpty = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, nLen, mb.cI32(0));
+            auto *emptyInit = createBlock();
+            auto *chHdr = createBlock();
+            auto *chBody = createBlock();
+            auto *loopHdr = createBlock();
+            auto *loopHit = createBlock();
+            auto *loopTail = createBlock();
+            auto *doneB = createBlock();
+            mlir::cf::CondBranchOp::create(mb.b, loc(), isEmpty, emptyInit, loopHdr);
+
+            // Empty needle: rep + s[0] + rep + ...
+            mb.b.setInsertionPointToStart(emptyInit);
+            storeSlot(accSlot, loadSlot(repSlot));
+            mlir::cf::BranchOp::create(mb.b, loc(), chHdr);
+            mb.b.setInsertionPointToStart(chHdr);
+            emitFuelCheck(2);
+            auto cp = mb.payToI32(loadSlot(posSlot).pay);
+            auto sl = mb.payToI32(loadSlot(sLenSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, cp, sl),
+                chBody, doneB);
+            mb.b.setInsertionPointToStart(chBody);
+            auto np = mlir::arith::AddIOp::create(mb.b, loc(), cp, mb.cI32(1));
+            auto chSlot = rootVal(emitStrSliceSlot(sSlot, cp, np), "string");
+            storeSlot(accSlot, emitStrConcatSlots(accSlot, chSlot));
+            storeSlot(accSlot, emitStrConcatSlots(accSlot, repSlot));
+            storeSlot(posSlot, {mb.cI16(TAG_I32), mb.i32ToPay(np)});
+            mlir::cf::BranchOp::create(mb.b, loc(), chHdr);
+
+            // Non-empty needle: all non-overlapping matches
+            mb.b.setInsertionPointToStart(loopHdr);
+            emitFuelCheck(2);
+            auto curP = mb.payToI32(loadSlot(posSlot).pay);
+            auto foundIdx = mb.payToI32(emitStrSearchImpl(sSlot, needleSlot, curP, false, false).pay);
+            auto foundSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(foundIdx)}, "i32");
+            auto notFound = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, foundIdx, mb.cI32(-1));
+            mlir::cf::CondBranchOp::create(mb.b, loc(), notFound, loopTail, loopHit);
+            mb.b.setInsertionPointToStart(loopHit);
+            auto curP2 = mb.payToI32(loadSlot(posSlot).pay);
+            auto fPos = mb.payToI32(loadSlot(foundSlot).pay);
+            auto segSlot = rootVal(emitStrSliceSlot(sSlot, curP2, fPos), "string");
+            storeSlot(accSlot, emitStrConcatSlots(accSlot, segSlot));
+            storeSlot(accSlot, emitStrConcatSlots(accSlot, repSlot));
+            auto advP = mlir::arith::AddIOp::create(mb.b, loc(), fPos, mb.payToI32(loadSlot(nLenSlot).pay));
+            storeSlot(posSlot, {mb.cI16(TAG_I32), mb.i32ToPay(advP)});
+            mlir::cf::BranchOp::create(mb.b, loc(), loopHdr);
+            mb.b.setInsertionPointToStart(loopTail);
+            auto curP3 = mb.payToI32(loadSlot(posSlot).pay);
+            auto tailSlot = rootVal(emitStrSliceSlot(sSlot, curP3, mb.payToI32(loadSlot(sLenSlot).pay)), "string");
+            storeSlot(accSlot, emitStrConcatSlots(accSlot, tailSlot));
+            mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+            mb.b.setInsertionPointToStart(doneB);
+            return loadSlot(accSlot);
+          }
           if (e->op == "charCodeAt") {
             BoxedVal idx = lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr);
             auto cu = emitStrCharCodeAtVal(loadSlot(sSlot), mb.payToI32(idx.pay));
@@ -4744,6 +4932,478 @@ struct MlirModuleBuilder {
             mb.b.setInsertionPointToStart(doneB);
             return loadSlot(outSlot);
           }
+          if (e->op == "splice") {
+            auto len32 = emitContainerLenVal(loadSlot(arrSlot), recvBaseTy);
+            auto lenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(len32)}, "i32");
+            auto delArrSlot = rootVal(emitAllocEmptyArray());
+            auto startSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(len32)}, "i32");
+            auto delCntSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            if (!e->args.empty()) {
+              BoxedVal stRaw = lowerExpr(e->args[0].get());
+              auto st32 = mb.payToI32(stRaw.pay);
+              auto curLen = mb.payToI32(loadSlot(lenSlot).pay);
+              auto isNeg = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, st32, mb.cI32(0));
+              auto negAdj = mlir::arith::AddIOp::create(mb.b, loc(), curLen, st32);
+              auto negClamped = mlir::arith::SelectOp::create(
+                  mb.b, loc(),
+                  mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, negAdj, mb.cI32(0)),
+                  mb.cI32(0), negAdj);
+              auto posClamped = mlir::arith::SelectOp::create(
+                  mb.b, loc(),
+                  mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sgt, st32, curLen),
+                  curLen, st32);
+              auto normSt = mlir::arith::SelectOp::create(mb.b, loc(), isNeg, negClamped, posClamped);
+              storeSlot(startSlot, {mb.cI16(TAG_I32), mb.i32ToPay(normSt)});
+              auto maxDel = mlir::arith::SubIOp::create(mb.b, loc(), curLen, normSt);
+              if (e->args.size() < 2 || !e->args[1] || e->args[1]->kind == "undef") {
+                storeSlot(delCntSlot, {mb.cI16(TAG_I32), mb.i32ToPay(maxDel)});
+              } else {
+                auto maxDelSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(maxDel)}, "i32");
+                BoxedVal dRaw = lowerExpr(e->args[1].get());
+                auto md = mb.payToI32(loadSlot(maxDelSlot).pay);
+                auto isU = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, dRaw.tag, mb.cI16(TAG_UNDEF));
+                auto d32 = mb.payToI32(dRaw.pay);
+                auto dLo = mlir::arith::SelectOp::create(
+                    mb.b, loc(),
+                    mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, d32, mb.cI32(0)),
+                    mb.cI32(0), d32);
+                auto dHi = mlir::arith::SelectOp::create(
+                    mb.b, loc(),
+                    mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sgt, dLo, md),
+                    md, dLo);
+                auto normDel = mlir::arith::SelectOp::create(mb.b, loc(), isU, md, dHi);
+                storeSlot(delCntSlot, {mb.cI16(TAG_I32), mb.i32ToPay(normDel)});
+              }
+            }
+            auto insSlot = rootVal(emitAllocEmptyArray());
+            for (size_t ai = 2; ai < e->args.size(); ++ai) {
+              const auto &a = e->args[ai];
+              if (a && a->kind == "spread") {
+                auto srcSlot = rootVal(lowerExpr(a->left.get()), a->left ? a->left->type : "");
+                emitArrayCopyIntoSlot(insSlot, srcSlot, a->left ? llvm::StringRef(a->left->type) : llvm::StringRef(""));
+              } else {
+                BoxedVal ev = lowerExpr(a.get());
+                emitArrayPushSlot(insSlot, ev);
+              }
+            }
+            auto insLen32 = emitContainerLenVal(loadSlot(insSlot), "");
+            auto insLenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(insLen32)}, "i32");
+            auto idxSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+
+            // 1. Copy deleted elements into delArrSlot
+            auto *delHdr = createBlock();
+            auto *delBody = createBlock();
+            auto *shiftCheck = createBlock();
+            mlir::cf::BranchOp::create(mb.b, loc(), delHdr);
+            mb.b.setInsertionPointToStart(delHdr);
+            emitFuelCheck(2);
+            auto di = mb.payToI32(loadSlot(idxSlot).pay);
+            auto dc = mb.payToI32(loadSlot(delCntSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, di, dc),
+                delBody, shiftCheck);
+            mb.b.setInsertionPointToStart(delBody);
+            auto dSrc = mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(startSlot).pay), di);
+            emitArrayPushSlot(delArrSlot, emitContainerGetVal(loadSlot(arrSlot), dSrc, recvBaseTy));
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), di, mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), delHdr);
+
+            // 2. Shift tail left (shrink) or right (grow)
+            mb.b.setInsertionPointToStart(shiftCheck);
+            auto stV = mb.payToI32(loadSlot(startSlot).pay);
+            auto delV = mb.payToI32(loadSlot(delCntSlot).pay);
+            auto insV = mb.payToI32(loadSlot(insLenSlot).pay);
+            auto origLenV = mb.payToI32(loadSlot(lenSlot).pay);
+            auto tailStartV = mlir::arith::AddIOp::create(mb.b, loc(), stV, delV);
+            auto tailLenV = mlir::arith::SubIOp::create(mb.b, loc(), origLenV, tailStartV);
+            auto newLenV = mlir::arith::AddIOp::create(mb.b, loc(), mlir::arith::SubIOp::create(mb.b, loc(), origLenV, delV), insV);
+            auto tailStartSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(tailStartV)}, "i32");
+            auto tailLenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(tailLenV)}, "i32");
+            auto newLenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(newLenV)}, "i32");
+
+            auto isShrink = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, insV, delV);
+            auto *shrinkInit = createBlock();
+            auto *shLHdr = createBlock();
+            auto *shLBody = createBlock();
+            auto *shLResize = createBlock();
+            auto *growChk = createBlock();
+            auto *growInit = createBlock();
+            auto *grHdr = createBlock();
+            auto *grBody = createBlock();
+            auto *shRInit = createBlock();
+            auto *shRHdr = createBlock();
+            auto *shRBody = createBlock();
+            auto *insInit = createBlock();
+            auto *insHdr = createBlock();
+            auto *insBody = createBlock();
+            auto *doneB = createBlock();
+            mlir::cf::CondBranchOp::create(mb.b, loc(), isShrink, shrinkInit, growChk);
+
+            mb.b.setInsertionPointToStart(shrinkInit);
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
+            mlir::cf::BranchOp::create(mb.b, loc(), shLHdr);
+            mb.b.setInsertionPointToStart(shLHdr);
+            emitFuelCheck(2);
+            auto sli = mb.payToI32(loadSlot(idxSlot).pay);
+            auto sln = mb.payToI32(loadSlot(tailLenSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, sli, sln),
+                shLBody, shLResize);
+            mb.b.setInsertionPointToStart(shLBody);
+            auto srcI = mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(tailStartSlot).pay), sli);
+            auto valL = emitContainerGetVal(loadSlot(arrSlot), srcI, recvBaseTy);
+            auto dstI = mlir::arith::AddIOp::create(
+                mb.b, loc(),
+                mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(startSlot).pay), mb.payToI32(loadSlot(insLenSlot).pay)),
+                sli);
+            emitArraySetSlot(arrSlot, dstI, valL);
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), sli, mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), shLHdr);
+            mb.b.setInsertionPointToStart(shLResize);
+            emitArrayResizeShrinkSlot(arrSlot, mb.payToI32(loadSlot(newLenSlot).pay));
+            mlir::cf::BranchOp::create(mb.b, loc(), insInit);
+
+            mb.b.setInsertionPointToStart(growChk);
+            auto isGrow = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sgt,
+                                                     mb.payToI32(loadSlot(insLenSlot).pay), mb.payToI32(loadSlot(delCntSlot).pay));
+            mlir::cf::CondBranchOp::create(mb.b, loc(), isGrow, growInit, insInit);
+
+            mb.b.setInsertionPointToStart(growInit);
+            auto diffV = mlir::arith::SubIOp::create(mb.b, loc(), mb.payToI32(loadSlot(insLenSlot).pay), mb.payToI32(loadSlot(delCntSlot).pay));
+            auto diffSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(diffV)}, "i32");
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
+            mlir::cf::BranchOp::create(mb.b, loc(), grHdr);
+            mb.b.setInsertionPointToStart(grHdr);
+            emitFuelCheck(2);
+            auto gi = mb.payToI32(loadSlot(idxSlot).pay);
+            auto gd = mb.payToI32(loadSlot(diffSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, gi, gd),
+                grBody, shRInit);
+            mb.b.setInsertionPointToStart(grBody);
+            emitArrayPushSlot(arrSlot, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), gi, mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), grHdr);
+
+            mb.b.setInsertionPointToStart(shRInit);
+            auto lastTail = mlir::arith::SubIOp::create(mb.b, loc(), mb.payToI32(loadSlot(tailLenSlot).pay), mb.cI32(1));
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(lastTail)});
+            mlir::cf::BranchOp::create(mb.b, loc(), shRHdr);
+            mb.b.setInsertionPointToStart(shRHdr);
+            emitFuelCheck(2);
+            auto sri = mb.payToI32(loadSlot(idxSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sge, sri, mb.cI32(0)),
+                shRBody, insInit);
+            mb.b.setInsertionPointToStart(shRBody);
+            auto rSrcI = mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(tailStartSlot).pay), sri);
+            auto valR = emitContainerGetVal(loadSlot(arrSlot), rSrcI, recvBaseTy);
+            auto rDstI = mlir::arith::AddIOp::create(
+                mb.b, loc(),
+                mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(startSlot).pay), mb.payToI32(loadSlot(insLenSlot).pay)),
+                sri);
+            emitArraySetSlot(arrSlot, rDstI, valR);
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::SubIOp::create(mb.b, loc(), sri, mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), shRHdr);
+
+            // 3. Write inserted items into arrSlot[start .. start + insLen)
+            mb.b.setInsertionPointToStart(insInit);
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
+            mlir::cf::BranchOp::create(mb.b, loc(), insHdr);
+            mb.b.setInsertionPointToStart(insHdr);
+            emitFuelCheck(2);
+            auto ii = mb.payToI32(loadSlot(idxSlot).pay);
+            auto in = mb.payToI32(loadSlot(insLenSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, ii, in),
+                insBody, doneB);
+            mb.b.setInsertionPointToStart(insBody);
+            auto iv = emitContainerGetVal(loadSlot(insSlot), ii, "");
+            auto iDst = mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(startSlot).pay), ii);
+            emitArraySetSlot(arrSlot, iDst, iv);
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), ii, mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), insHdr);
+
+            mb.b.setInsertionPointToStart(doneB);
+            return loadSlot(delArrSlot);
+          }
+          if (e->op == "sort") {
+            const HirExpr *cbExpr = (e->args.size() > 0 && e->args[0] && e->args[0]->kind != "undef")
+                                        ? e->args[0].get()
+                                        : nullptr;
+            LocalSlot cbSlot;
+            uint16_t cbArity = 0;
+            if (cbExpr) {
+              cbSlot = rootVal(lowerExpr(cbExpr));
+              cbArity = resolveCallbackArityAot(cbExpr, mb.prog, 2, 2);
+            }
+            auto len32 = emitContainerLenVal(loadSlot(arrSlot), recvBaseTy);
+            auto lenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(len32)}, "i32");
+            auto trivial = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sle, len32, mb.cI32(1));
+            auto *allocInit = createBlock();
+            auto *allocHdr = createBlock();
+            auto *allocBody = createBlock();
+            auto *wInit = createBlock();
+            auto *wHdr = createBlock();
+            auto *lInit = createBlock();
+            auto *lHdr = createBlock();
+            auto *lBody = createBlock();
+            auto *mrgHdr = createBlock();
+            auto *mrgBody = createBlock();
+            auto *drLHdr = createBlock();
+            auto *drLBody = createBlock();
+            auto *drRHdr = createBlock();
+            auto *drRBody = createBlock();
+            auto *cpInit = createBlock();
+            auto *cpHdr = createBlock();
+            auto *cpBody = createBlock();
+            auto *lStep = createBlock();
+            auto *wStep = createBlock();
+            auto *doneB = createBlock();
+            auto tmpSlot = rootVal(emitAllocEmptyArray());
+            auto wSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(1)}, "i32");
+            auto lSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            auto midSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            auto rightSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            auto iSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            auto jSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            auto kSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            auto aSlot = allocLocalSlot(arrElemTy);
+            auto bSlot = allocLocalSlot(arrElemTy);
+            auto takeRSlot = rootVal({mb.cI16(TAG_BOOL), mb.cI64(0)}, "bool");
+            mlir::cf::CondBranchOp::create(mb.b, loc(), trivial, doneB, allocInit);
+
+            mb.b.setInsertionPointToStart(allocInit);
+            storeSlot(kSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
+            mlir::cf::BranchOp::create(mb.b, loc(), allocHdr);
+            mb.b.setInsertionPointToStart(allocHdr);
+            emitFuelCheck(2);
+            auto ak = mb.payToI32(loadSlot(kSlot).pay);
+            auto al = mb.payToI32(loadSlot(lenSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, ak, al),
+                allocBody, wInit);
+            mb.b.setInsertionPointToStart(allocBody);
+            emitArrayPushSlot(tmpSlot, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
+            storeSlot(kSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), ak, mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), allocHdr);
+
+            mb.b.setInsertionPointToStart(wInit);
+            storeSlot(wSlot, {mb.cI16(TAG_I32), mb.cI64(1)});
+            mlir::cf::BranchOp::create(mb.b, loc(), wHdr);
+            mb.b.setInsertionPointToStart(wHdr);
+            emitFuelCheck(2);
+            auto cw = mb.payToI32(loadSlot(wSlot).pay);
+            auto clen = mb.payToI32(loadSlot(lenSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, cw, clen),
+                lInit, doneB);
+
+            mb.b.setInsertionPointToStart(lInit);
+            storeSlot(lSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
+            mlir::cf::BranchOp::create(mb.b, loc(), lHdr);
+            mb.b.setInsertionPointToStart(lHdr);
+            emitFuelCheck(2);
+            auto cl = mb.payToI32(loadSlot(lSlot).pay);
+            auto clen2 = mb.payToI32(loadSlot(lenSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, cl, clen2),
+                lBody, wStep);
+
+            mb.b.setInsertionPointToStart(lBody);
+            auto curW = mb.payToI32(loadSlot(wSlot).pay);
+            auto rawMid = mlir::arith::AddIOp::create(mb.b, loc(), cl, curW);
+            auto cmid = mlir::arith::SelectOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sgt, rawMid, clen2),
+                clen2, rawMid);
+            auto rawRight = mlir::arith::AddIOp::create(mb.b, loc(), cmid, curW);
+            auto cright = mlir::arith::SelectOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sgt, rawRight, clen2),
+                clen2, rawRight);
+            storeSlot(midSlot, {mb.cI16(TAG_I32), mb.i32ToPay(cmid)});
+            storeSlot(rightSlot, {mb.cI16(TAG_I32), mb.i32ToPay(cright)});
+            storeSlot(iSlot, {mb.cI16(TAG_I32), mb.i32ToPay(cl)});
+            storeSlot(jSlot, {mb.cI16(TAG_I32), mb.i32ToPay(cmid)});
+            storeSlot(kSlot, {mb.cI16(TAG_I32), mb.i32ToPay(cl)});
+            mlir::cf::BranchOp::create(mb.b, loc(), mrgHdr);
+
+            mb.b.setInsertionPointToStart(mrgHdr);
+            emitFuelCheck(2);
+            auto ci = mb.payToI32(loadSlot(iSlot).pay);
+            auto cj = mb.payToI32(loadSlot(jSlot).pay);
+            auto m1 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, ci, mb.payToI32(loadSlot(midSlot).pay));
+            auto m2 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, cj, mb.payToI32(loadSlot(rightSlot).pay));
+            mlir::cf::CondBranchOp::create(mb.b, loc(), mlir::arith::AndIOp::create(mb.b, loc(), m1, m2), mrgBody, drLHdr);
+
+            mb.b.setInsertionPointToStart(mrgBody);
+            storeSlot(aSlot, emitContainerGetVal(loadSlot(arrSlot), ci, recvBaseTy));
+            storeSlot(bSlot, emitContainerGetVal(loadSlot(arrSlot), cj, recvBaseTy));
+            auto emitDefaultStrCompare = [&]() {
+              storeSlot(takeRSlot, {mb.cI16(TAG_BOOL), mb.cI64(0)});
+              BoxedVal av = loadSlot(aSlot);
+              BoxedVal bv = loadSlot(bSlot);
+              auto bIsU = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, bv.tag, mb.cI16(TAG_UNDEF));
+              auto *chkA = createBlock();
+              auto *setT = createBlock();
+              auto *strB = createBlock();
+              auto *scHdr = createBlock();
+              auto *scBody = createBlock();
+              auto *scLen = createBlock();
+              auto *scEnd = createBlock();
+              mlir::cf::CondBranchOp::create(mb.b, loc(), bIsU, scEnd, chkA);
+              mb.b.setInsertionPointToStart(chkA);
+              auto aIsU = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, av.tag, mb.cI16(TAG_UNDEF));
+              mlir::cf::CondBranchOp::create(mb.b, loc(), aIsU, setT, strB);
+              mb.b.setInsertionPointToStart(strB);
+              auto saSlot = rootVal(emitValToStringBoxed(loadSlot(aSlot)), "string");
+              auto sbSlot = rootVal(emitValToStringBoxed(loadSlot(bSlot)), "string");
+              auto la = emitStrLenVal(loadSlot(saSlot));
+              auto lb = emitStrLenVal(loadSlot(sbSlot));
+              auto laSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(la)}, "i32");
+              auto lbSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(lb)}, "i32");
+              auto ml = mlir::arith::SelectOp::create(
+                  mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, la, lb), la, lb);
+              auto mlSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(ml)}, "i32");
+              auto sciSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+              mlir::cf::BranchOp::create(mb.b, loc(), scHdr);
+              mb.b.setInsertionPointToStart(scHdr);
+              emitFuelCheck(2);
+              auto sci = mb.payToI32(loadSlot(sciSlot).pay);
+              auto sml = mb.payToI32(loadSlot(mlSlot).pay);
+              mlir::cf::CondBranchOp::create(
+                  mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, sci, sml),
+                  scBody, scLen);
+              mb.b.setInsertionPointToStart(scBody);
+              auto ca = emitStrCharCodeAtVal(loadSlot(saSlot), sci);
+              auto cb = emitStrCharCodeAtVal(loadSlot(sbSlot), sci);
+              auto *chkLt = createBlock();
+              auto *scNext = createBlock();
+              mlir::cf::CondBranchOp::create(
+                  mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sgt, ca, cb),
+                  setT, chkLt);
+              mb.b.setInsertionPointToStart(chkLt);
+              mlir::cf::CondBranchOp::create(
+                  mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, ca, cb),
+                  scEnd, scNext);
+              mb.b.setInsertionPointToStart(scNext);
+              storeSlot(sciSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), sci, mb.cI32(1)))});
+              mlir::cf::BranchOp::create(mb.b, loc(), scHdr);
+              mb.b.setInsertionPointToStart(scLen);
+              auto gtLen = mlir::arith::CmpIOp::create(
+                  mb.b, loc(), mlir::arith::CmpIPredicate::sgt,
+                  mb.payToI32(loadSlot(laSlot).pay), mb.payToI32(loadSlot(lbSlot).pay));
+              storeSlot(takeRSlot, {mb.cI16(TAG_BOOL), mb.boolToPay(gtLen)});
+              mlir::cf::BranchOp::create(mb.b, loc(), scEnd);
+              mb.b.setInsertionPointToStart(setT);
+              storeSlot(takeRSlot, {mb.cI16(TAG_BOOL), mb.cI64(1)});
+              mlir::cf::BranchOp::create(mb.b, loc(), scEnd);
+              mb.b.setInsertionPointToStart(scEnd);
+            };
+            if (cbExpr) {
+              auto cbVal = loadSlot(cbSlot);
+              auto cbIsU = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, cbVal.tag, mb.cI16(TAG_UNDEF));
+              auto *useDefB = createBlock();
+              auto *useCbB = createBlock();
+              auto *cmpJoin = createBlock();
+              mlir::cf::CondBranchOp::create(mb.b, loc(), cbIsU, useDefB, useCbB);
+              mb.b.setInsertionPointToStart(useDefB);
+              emitDefaultStrCompare();
+              mlir::cf::BranchOp::create(mb.b, loc(), cmpJoin);
+              mb.b.setInsertionPointToStart(useCbB);
+              BoxedVal cmpRes = emitInvokeClosureSlots(cbSlot, {aSlot, bSlot}, cbArity, "");
+              auto fromI32 = mlir::arith::SIToFPOp::create(mb.b, loc(), mb.f64Ty, mb.payToI32(cmpRes.pay)).getResult();
+              auto fromU32 = mlir::arith::UIToFPOp::create(mb.b, loc(), mb.f64Ty, mb.payToI32(cmpRes.pay)).getResult();
+              auto fromI64 = mlir::arith::SIToFPOp::create(mb.b, loc(), mb.f64Ty, cmpRes.pay).getResult();
+              auto fromU64 = mlir::arith::UIToFPOp::create(mb.b, loc(), mb.f64Ty, cmpRes.pay).getResult();
+              auto fromF32 = mb.payToF64(cmpRes.pay, "f32");
+              auto asF64 = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f64Ty, cmpRes.pay).getResult();
+              mlir::Value d = fromI32;
+              d = mlir::arith::SelectOp::create(mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, cmpRes.tag, mb.cI16(TAG_U32)), fromU32, d);
+              d = mlir::arith::SelectOp::create(mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, cmpRes.tag, mb.cI16(TAG_I64)), fromI64, d);
+              d = mlir::arith::SelectOp::create(mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, cmpRes.tag, mb.cI16(TAG_U64)), fromU64, d);
+              d = mlir::arith::SelectOp::create(mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, cmpRes.tag, mb.cI16(TAG_F32)), fromF32, d);
+              d = mlir::arith::SelectOp::create(mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, cmpRes.tag, mb.cI16(TAG_F64)), asF64, d);
+              auto zeroF = mlir::arith::ConstantFloatOp::create(mb.b, loc(), llvm::cast<mlir::FloatType>(mb.f64Ty), llvm::APFloat(0.0));
+              auto gtZero = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OGT, d, zeroF);
+              storeSlot(takeRSlot, {mb.cI16(TAG_BOOL), mb.boolToPay(gtZero)});
+              mlir::cf::BranchOp::create(mb.b, loc(), cmpJoin);
+              mb.b.setInsertionPointToStart(cmpJoin);
+            } else {
+              emitDefaultStrCompare();
+            }
+
+            auto *pickL = createBlock();
+            auto *pickR = createBlock();
+            auto *picked = createBlock();
+            mlir::cf::CondBranchOp::create(mb.b, loc(), toCondI1(loadSlot(takeRSlot)), pickR, pickL);
+            mb.b.setInsertionPointToStart(pickL);
+            emitArraySetSlot(tmpSlot, mb.payToI32(loadSlot(kSlot).pay), loadSlot(aSlot));
+            storeSlot(iSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(iSlot).pay), mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), picked);
+            mb.b.setInsertionPointToStart(pickR);
+            emitArraySetSlot(tmpSlot, mb.payToI32(loadSlot(kSlot).pay), loadSlot(bSlot));
+            storeSlot(jSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(jSlot).pay), mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), picked);
+            mb.b.setInsertionPointToStart(picked);
+            storeSlot(kSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(kSlot).pay), mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), mrgHdr);
+
+            // Drain left
+            mb.b.setInsertionPointToStart(drLHdr);
+            emitFuelCheck(2);
+            auto dli = mb.payToI32(loadSlot(iSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, dli, mb.payToI32(loadSlot(midSlot).pay)),
+                drLBody, drRHdr);
+            mb.b.setInsertionPointToStart(drLBody);
+            auto dlv = emitContainerGetVal(loadSlot(arrSlot), dli, recvBaseTy);
+            emitArraySetSlot(tmpSlot, mb.payToI32(loadSlot(kSlot).pay), dlv);
+            storeSlot(iSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), dli, mb.cI32(1)))});
+            storeSlot(kSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(kSlot).pay), mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), drLHdr);
+
+            // Drain right
+            mb.b.setInsertionPointToStart(drRHdr);
+            emitFuelCheck(2);
+            auto drj = mb.payToI32(loadSlot(jSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, drj, mb.payToI32(loadSlot(rightSlot).pay)),
+                drRBody, cpInit);
+            mb.b.setInsertionPointToStart(drRBody);
+            auto drv = emitContainerGetVal(loadSlot(arrSlot), drj, recvBaseTy);
+            emitArraySetSlot(tmpSlot, mb.payToI32(loadSlot(kSlot).pay), drv);
+            storeSlot(jSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), drj, mb.cI32(1)))});
+            storeSlot(kSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(kSlot).pay), mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), drRHdr);
+
+            // Copy back tmp[left..right) -> arr[left..right)
+            mb.b.setInsertionPointToStart(cpInit);
+            storeSlot(kSlot, loadSlot(lSlot));
+            mlir::cf::BranchOp::create(mb.b, loc(), cpHdr);
+            mb.b.setInsertionPointToStart(cpHdr);
+            emitFuelCheck(2);
+            auto cpk = mb.payToI32(loadSlot(kSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, cpk, mb.payToI32(loadSlot(rightSlot).pay)),
+                cpBody, lStep);
+            mb.b.setInsertionPointToStart(cpBody);
+            auto cpv = emitContainerGetVal(loadSlot(tmpSlot), cpk, "");
+            emitArraySetSlot(arrSlot, cpk, cpv);
+            storeSlot(kSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), cpk, mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), cpHdr);
+
+            mb.b.setInsertionPointToStart(lStep);
+            storeSlot(lSlot, loadSlot(rightSlot));
+            mlir::cf::BranchOp::create(mb.b, loc(), lHdr);
+
+            mb.b.setInsertionPointToStart(wStep);
+            auto nextW = mlir::arith::MulIOp::create(mb.b, loc(), mb.payToI32(loadSlot(wSlot).pay), mb.cI32(2));
+            storeSlot(wSlot, {mb.cI16(TAG_I32), mb.i32ToPay(nextW)});
+            mlir::cf::BranchOp::create(mb.b, loc(), wHdr);
+
+            mb.b.setInsertionPointToStart(doneB);
+            return loadSlot(arrSlot);
+          }
           return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         });
       }
@@ -4763,7 +5423,7 @@ struct MlirModuleBuilder {
           mb.error = "[unified-mlir-map-op] invalid or unsupported map_op '" + e->op + "' (missing receiver)";
           return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         }
-        const bool isRecvOnly = (e->op == "size" || e->op == "clear");
+        const bool isRecvOnly = (e->op == "size" || e->op == "clear" || e->op == "keys" || e->op == "values" || e->op == "entries");
         const bool isArg1Op = (e->op == "get" || e->op == "has" || e->op == "delete");
         const bool isSetOp = (e->op == "set");
         if ((!isRecvOnly && !isArg1Op && !isSetOp) ||
@@ -4781,6 +5441,36 @@ struct MlirModuleBuilder {
             mb.callVoid("tsfg_rt_map_clear", {engArg, mb.payToPtr(m.pay)});
             emitCheckTrapOrExc();
             return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+          }
+          if (e->op == "entries" || e->op == "keys" || e->op == "values") {
+            auto entPtr = mb.callRet("tsfg_rt_map_entries", mb.ptrTy, {engArg, mb.payToPtr(m.pay)});
+            emitCheckTrapOrExc();
+            BoxedVal entArr{mb.cI16(TAG_ARRAY), mb.ptrToPay(entPtr)};
+            if (e->op == "entries") return entArr;
+            auto entSlot = rootVal(entArr);
+            auto outSlot = rootVal(emitAllocEmptyArray());
+            auto len32 = emitContainerLenVal(loadSlot(entSlot), "");
+            auto lenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(len32)}, "i32");
+            auto idxSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            auto *hdrB = createBlock();
+            auto *bodyB = createBlock();
+            auto *doneB = createBlock();
+            mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+            mb.b.setInsertionPointToStart(hdrB);
+            emitFuelCheck(2);
+            auto ci = mb.payToI32(loadSlot(idxSlot).pay);
+            auto cl = mb.payToI32(loadSlot(lenSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, ci, cl),
+                bodyB, doneB);
+            mb.b.setInsertionPointToStart(bodyB);
+            auto pairSlot = rootVal(emitContainerGetVal(loadSlot(entSlot), ci, ""));
+            auto el = emitContainerGetVal(loadSlot(pairSlot), mb.cI32(e->op == "keys" ? 0 : 1), "");
+            emitArrayPushSlot(outSlot, el);
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), ci, mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+            mb.b.setInsertionPointToStart(doneB);
+            return loadSlot(outSlot);
           }
           auto mSlot = rootVal(m);
           BoxedVal k = lowerExpr(e->args[0].get());
@@ -4845,7 +5535,7 @@ struct MlirModuleBuilder {
           mb.error = "[unified-mlir-set-op] invalid or unsupported set_op '" + e->op + "' (missing receiver)";
           return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         }
-        const bool isRecvOnly = (e->op == "size" || e->op == "clear");
+        const bool isRecvOnly = (e->op == "size" || e->op == "clear" || e->op == "keys" || e->op == "values" || e->op == "entries");
         const bool isArg1Op = (e->op == "add" || e->op == "has" || e->op == "delete");
         if ((!isRecvOnly && !isArg1Op) || (isArg1Op && (e->args.size() < 1 || !e->args[0]))) {
           mb.error = "[unified-mlir-set-op] invalid or unsupported set_op '" + e->op + "'";
@@ -4860,6 +5550,38 @@ struct MlirModuleBuilder {
             mb.callVoid("tsfg_rt_set_clear", {engArg, mb.payToPtr(s.pay)});
             emitCheckTrapOrExc();
             return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+          }
+          if (e->op == "keys" || e->op == "values" || e->op == "entries") {
+            auto valsPtr = mb.callRet("tsfg_rt_set_values", mb.ptrTy, {engArg, mb.payToPtr(s.pay)});
+            emitCheckTrapOrExc();
+            BoxedVal valsArr{mb.cI16(TAG_ARRAY), mb.ptrToPay(valsPtr)};
+            if (e->op == "keys" || e->op == "values") return valsArr;
+            auto valsSlot = rootVal(valsArr);
+            auto outSlot = rootVal(emitAllocEmptyArray());
+            auto len32 = emitContainerLenVal(loadSlot(valsSlot), "");
+            auto lenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(len32)}, "i32");
+            auto idxSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
+            auto *hdrB = createBlock();
+            auto *bodyB = createBlock();
+            auto *doneB = createBlock();
+            mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+            mb.b.setInsertionPointToStart(hdrB);
+            emitFuelCheck(2);
+            auto ci = mb.payToI32(loadSlot(idxSlot).pay);
+            auto cl = mb.payToI32(loadSlot(lenSlot).pay);
+            mlir::cf::CondBranchOp::create(
+                mb.b, loc(), mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, ci, cl),
+                bodyB, doneB);
+            mb.b.setInsertionPointToStart(bodyB);
+            auto elSlot = rootVal(emitContainerGetVal(loadSlot(valsSlot), ci, ""));
+            auto pairSlot = rootVal(emitAllocEmptyArray());
+            emitArrayPushSlot(pairSlot, loadSlot(elSlot));
+            emitArrayPushSlot(pairSlot, loadSlot(elSlot));
+            emitArrayPushSlot(outSlot, loadSlot(pairSlot));
+            storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(mlir::arith::AddIOp::create(mb.b, loc(), ci, mb.cI32(1)))});
+            mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+            mb.b.setInsertionPointToStart(doneB);
+            return loadSlot(outSlot);
           }
           auto sSlot = rootVal(s);
           BoxedVal v = lowerExpr(e->args[0].get());

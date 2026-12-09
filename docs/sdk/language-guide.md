@@ -45,7 +45,7 @@ tsfg 禁止不同定宽数值之间的隐式混算，需通过内置转换函数
 ## 3. 数组、借用视图与字符串
 
 ### 密集数组 `T[]` / `Array<T>`
-- 同构、连续内存存储，带长度与容量。
+- 同构、连续内存存储，带长度与容量，支持 `push`、`pop`、`shift`、`unshift`、`slice`、`splice`、`sort`（稳定排序，支持自定义比较函数或默认 UTF-16 字典序）、`reverse`、`concat`、`join`、`indexOf`、`lastIndexOf`、`includes`、`map`、`filter`、`reduce`、`forEach`、`find`、`findIndex`、`some`、`every`、`fill` 等常用方法。
 - 下标读取 `xs[i]` 在越界时触发确定性 `r01-t-bounds`（`TSFG_TRAP_BOUNDS`）Trap，不存在稀疏数组洞；数组解构中的带默认值绑定（如 `const [p, q = 2] = [1]`）在元素缺失或为 `undefined` 时安全回退到默认值。
 
 ### 借用视图 `ReadSpan<T>` / `Span<T>`
@@ -65,11 +65,11 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 借用期间底层容器结构受借用检查保护，防止并发扩容或悬挂视图，且视图不可逃逸其借用作用域。
 
 ### 字符串 `string` 与 `StringView`
-- `string` 是由运行时 GC 管理的不可变文本类型，保持 TypeScript UTF-16 码元索引与切片语义，支持 `length`、`charCodeAt`、`slice`、`substring`、`indexOf`、`lastIndexOf`、`startsWith`、`endsWith`、`includes`、`repeat`、`trim`、`toUpperCase`、`toLowerCase`、`concat`、`split`。
+- `string` 是由运行时 GC 管理的不可变文本类型，保持 TypeScript UTF-16 码元索引与切片语义，支持 `length`、`charAt`、`charCodeAt`、`slice`、`substring`、`indexOf`、`lastIndexOf`、`startsWith`、`endsWith`、`includes`、`repeat`、`padStart`、`padEnd`、`replace`、`replaceAll`、`trim`、`toUpperCase`、`toLowerCase`、`concat`、`split`。
 - `StringView` 通过 `stringView(s)`（严格 UTF-8，含孤立代理项触发 `r01-t-invalid-utf8`）或 `stringViewLossy(s)`（孤立代理项替换为 U+FFFD）构造，支持只读属性 `byteLength: u32`、方法 `byteAt(index: u32): u8`（越界触发 `r01-t-bounds`）以及 `stringFromUtf8(v)` / `stringViewToString(v)`。
 
 ### 集合类型 `Map<K, V>` 与 `Set<T>`
-支持运行时管理的 `Map` 与 `Set`，提供 `get`、`set`、`has`、`delete`、`size`、`clear`、`add`，并支持 `for (const [k, v] of map)` 与 `for (const v of set)` 按插入顺序迭代。
+支持运行时管理的 `Map` 与 `Set`，提供 `get`、`set`、`has`、`delete`、`size`、`clear`、`add` 以及 `keys()`、`values()`、`entries()`，并支持 `for (const [k, v] of map)`、`for (const [k, v] of map.entries())` 与 `for (const v of set)` 等按插入顺序迭代。
 
 ## 4. 类、泛型与函数
 

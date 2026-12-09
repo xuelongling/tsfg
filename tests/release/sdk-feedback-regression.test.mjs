@@ -940,7 +940,204 @@ export function finallyOverridesThrow(): i32 {
       assert.equal(vmRes.result.i32, expected, `VM ${entry}`);
       assert.equal(aotRes.result.i32, expected, `AOT ${entry}`);
     }
+
   } finally {
     rmSync(workDir, { recursive: true, force: true });
+  }
+});
+
+test('SDK Feedback Round 11: String (charAt, padStart, padEnd, replace, replaceAll), Array (splice, stable sort), Map/Set (keys, values, entries) parity (VM === AOT)', async () => {
+  const r11StdlibSrc = `
+class Tagged {
+  key: i32;
+  id: i32;
+  constructor(key: i32, id: i32) {
+    this.key = key;
+    this.id = id;
+  }
+}
+
+export function testStringCharAt(): string {
+  const s = "a\uD83D\uDE00z";
+  return [
+    "abc".charAt(),
+    "abc".charAt(1),
+    "abc".charAt(-1),
+    "abc".charAt(9),
+    "".charAt(0),
+    s.charAt(0),
+    s.charAt(1) + s.charAt(2),
+    s.charAt(3),
+  ].join("|");
+}
+
+export function testStringPad(): string {
+  return [
+    "5".padStart(3),
+    "5".padStart(3, "0"),
+    "5".padStart(5, "ab"),
+    "abc".padStart(2, "0"),
+    "abc".padStart(-5, "0"),
+    "abc".padStart(6, ""),
+    "5".padEnd(3),
+    "5".padEnd(3, "0"),
+    "5".padEnd(6, "xy"),
+    "abc".padEnd(2, "0"),
+    "abc".padEnd(-3, "0"),
+    "abc".padEnd(6, ""),
+  ].join("|");
+}
+
+export function testStringReplace(): string {
+  return [
+    "a-b-a-b".replace("a", "X"),
+    "a-b-a-b".replace("z", "X"),
+    "abc".replace("", "!"),
+    "".replace("", "hi"),
+    "a-b-a-b".replaceAll("a", "XX"),
+    "aaaa".replaceAll("aa", "b"),
+    "abc".replaceAll("z", "Q"),
+    "ab".replaceAll("", "-"),
+    "".replaceAll("", "!"),
+  ].join("|");
+}
+
+export function testArraySplice(): string {
+  const a: i32[] = [10, 20, 30, 40, 50];
+  const d1 = a.splice(1, 2, 99, 100, 101);
+  const d2 = a.splice(-2, 1);
+  const d3 = a.splice(2);
+  const b: string[] = ["x", "y", "z"];
+  const extra: string[] = ["p", "q"];
+  const d4 = b.splice(1, 0, ...extra);
+  const d5 = b.splice(10, 5, "end");
+  const d6 = b.splice(-100, -5, "start");
+  return [
+    a.join(","),
+    d1.join(","),
+    d2.join(","),
+    d3.join(","),
+    b.join(","),
+    d4.join(","),
+    d5.join(","),
+    d6.join(","),
+  ].join("|");
+}
+
+export function testArraySort(): string {
+  const nums: i32[] = [10, 2, 1, 20, 3];
+  const ref = nums.sort();
+  const sameRef = ref === nums ? "same" : "diff";
+  const defOrder = nums.join(",");
+
+  const desc: i32[] = [5, 1, 9, 2, 7];
+  desc.sort((a: i32, b: i32): i32 => (b - a) as i32);
+
+  const floats: f64[] = [1.8, 1.2, 1.5, 1.1, 1.9];
+  floats.sort((a: f64, b: f64): f64 => a - b);
+
+  const items: Tagged[] = [
+    new Tagged(2, 1),
+    new Tagged(1, 2),
+    new Tagged(2, 3),
+    new Tagged(1, 4),
+    new Tagged(2, 5),
+    new Tagged(0, 6),
+    new Tagged(1, 7),
+  ];
+  let bias: i32 = 0;
+  items.sort((x: Tagged, y: Tagged): i32 => ((x.key + bias) - (y.key + bias)) as i32);
+  const stableIds: string[] = [];
+  for (let i: u32 = 0; i < items.length; i = (i + 1) as u32) {
+    stableIds.push(items[i].key.toString() + ":" + items[i].id.toString());
+  }
+
+  const empty: i32[] = [];
+  empty.sort((a: i32, b: i32): i32 => (a - b) as i32);
+  const single: i32[] = [42];
+  single.sort((a: i32, b: i32): i32 => (a - b) as i32);
+
+  let caught = "none";
+  try {
+    const boom: i32[] = [3, 1, 2];
+    boom.sort((a: i32, b: i32): i32 => {
+      if (a === 1 || b === 1) throw new Error("cmp-boom");
+      return (a - b) as i32;
+    });
+  } catch (e) {
+    if (e instanceof Error) caught = e.message;
+  }
+
+  return [
+    sameRef,
+    defOrder,
+    desc.join(","),
+    floats.join(","),
+    stableIds.join(","),
+    empty.length.toString(),
+    single.join(","),
+    caught,
+  ].join("|");
+}
+
+export function testMapSetIterators(): string {
+  const m = new Map<string, i32>();
+  m.set("a", 1);
+  m.set("b", 2);
+  m.set("c", 3);
+  m.delete("b");
+  m.set("b", 20);
+  const mk: string[] = [];
+  for (const k of m.keys()) mk.push(k);
+  const mv: i32[] = [];
+  for (const v of m.values()) mv.push(v);
+  const me: string[] = [];
+  for (const [k, v] of m.entries()) me.push(k + "=" + v.toString());
+
+  const s = new Set<string>();
+  s.add("x");
+  s.add("y");
+  s.add("z");
+  s.delete("y");
+  s.add("y");
+  const sk: string[] = [];
+  for (const k of s.keys()) sk.push(k);
+  const sv: string[] = [];
+  for (const v of s.values()) sv.push(v);
+  const se: string[] = [];
+  for (const [a, b] of s.entries()) se.push(a + ":" + b);
+
+  m.clear();
+  s.clear();
+  let emptyCount: i32 = 0;
+  for (const _k of m.keys()) emptyCount = (emptyCount + 1) as i32;
+  for (const _v of s.values()) emptyCount = (emptyCount + 1) as i32;
+
+  return [
+    mk.join(","),
+    mv.join(","),
+    me.join(","),
+    sk.join(","),
+    sv.join(","),
+    se.join(","),
+    emptyCount.toString(),
+  ].join("|");
+}
+`;
+  const r11Expected = [
+    ['testStringCharAt', 'a|b||||a|\uD83D\uDE00|z'],
+    ['testStringPad', '  5|005|abab5|abc|abc|abc|5  |500|5xyxyx|abc|abc|abc'],
+    ['testStringReplace', 'X-b-a-b|a-b-a-b|!abc|hi|XX-b-XX-b|bb|abc|-a-b-|!'],
+    ['testArraySplice', '10,99|20,30|40|100,101,50|start,x,p,q,y,z,end|||'],
+    ['testArraySort', 'same|1,10,2,20,3|9,7,5,2,1|1.1,1.2,1.5,1.8,1.9|0:6,1:2,1:4,1:7,2:1,2:3,2:5|0|42|cmp-boom'],
+    ['testMapSetIterators', 'a,c,b|1,3,20|a=1,c=3,b=20|x,z,y|x,z,y|x:x,z:z,y:y|0'],
+  ];
+  for (const [entry, expected] of r11Expected) {
+    const vmRes = await runTsOnR05ZigVm(r11StdlibSrc, { entry });
+    const aotRes = await runTsOnWindowsAot(r11StdlibSrc, { entry, emitPdb: false });
+    assert.equal(vmRes.result.status, 'ok', `VM ${entry}: ${JSON.stringify(vmRes.result)}`);
+    assert.equal(aotRes.result.status, 'ok', `AOT ${entry}: ${JSON.stringify(aotRes.result)}`);
+    assert.equal(vmRes.result.str, expected, `VM ${entry} str mismatch`);
+    assert.equal(aotRes.result.str, expected, `AOT ${entry} str mismatch`);
   }
 });
