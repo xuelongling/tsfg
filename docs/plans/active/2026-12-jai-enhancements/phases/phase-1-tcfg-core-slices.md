@@ -32,11 +32,11 @@
   - `compiler/protocols.mjs`、`tooling/project/{manifest,packager}.mjs`：`emitTmetaArtifact(spec, { reflectionMode: 'full' | 'stripped' })` 与 `tsfg.project.json` `"reflection"` 配置，保持 `contracts/tmeta.schema.json` 零改动。
   - 回归测试：`runtime/ecs/tests.zig`、`tests/hot-reload/*.test.mjs`、`tests/ecs/*.test.mjs`、`tests/release/*.test.mjs`。
 - **任务与验收检查表**：
-  - [ ] 1,024 实体运行态热调 `Velocity` 后 `field_buffers` 与 `col.data` 逐字节同步，SIMD VM 与向量化 AOT 均读到新值
-  - [ ] 批量热调负例（未知组件 `r09-tweak-unknown-component`、未知字段 `r09-tweak-unknown-field`、越界/类型错 `r09-tweak-type-range`、过期实体 `r01-t-invalid-handle`、列借用冲突 `r01-t-borrow-conflict`、剥离元数据 `r09-tweak-stripped-metadata`）全批零字节写入回滚
-  - [ ] 双目录 `tsfgc build --strip-reflection` 产物满足 RF-01 逐字节一致、零私有字段名残留且正常调度 ECS Queries
-  - [ ] `zig build test`（`runtime/`）与 `node --test tests/hot-reload/*.test.mjs tests/ecs/*.test.mjs tests/release/*.test.mjs` 全绿
-  - [ ] `@verifier [verified]` 后合入 `tcfg` `dev`、推送 `origin/dev`、更新 `progress.md` 并回收工作树
+  - [x] 1,024 实体运行态热调 `Velocity` 后 `field_buffers` 与 `col.data` 逐字节同步，SIMD VM 与向量化 AOT 均读到新值
+  - [x] 批量热调负例（未知组件 `r09-tweak-unknown-component`、未知字段 `r09-tweak-unknown-field`、越界/类型错 `r09-tweak-type-range`、过期实体 `r01-t-invalid-handle`、列借用冲突 `r01-t-borrow-conflict`、剥离元数据 `r09-tweak-stripped-metadata`）全批零字节写入回滚
+  - [x] 双目录 `tsfgc build --strip-reflection` 产物满足 RF-01 逐字节一致、零私有字段名残留且正常调度 ECS Queries
+  - [x] `zig build test`（`runtime/`，83/83 PASS）与 `node --test tests/hot-reload/*.test.mjs tests/ecs/*.test.mjs tests/release/s3-strip-reflection.test.mjs tests/abi/protocols-and-rf01.test.mjs tests/abi/scratch-arena.test.mjs`（39/39 PASS）及 `tsc --noEmit` 全绿
+  - [x] `@verifier [verified]`（#24，`9a1498f`）后合入 `tcfg` `dev`（`a75dcfc`）、推送 `origin/dev`、更新 `progress.md` 并回收工作树
 
 ## 3. 切片 S4：原生补丁极速链接通道与五段式编译耗时分账
 
