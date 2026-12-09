@@ -15,12 +15,12 @@
   - `runtime/ecs/work-stealing-pool.zig`：`PersistentThreadPool` 每 Worker 独立 `ValueArena`（默认 64 KiB），批次入口无锁 `reset()`。
   - 回归测试：`runtime/c-abi/tests.zig`、`runtime/ecs/tests.zig`、`tests/abi/scratch-arena.test.mjs`。
 - **任务与验收检查表**：
-  - [ ] 10,000 次 `tsfg_rt_arena_alloc_span` + 读写 + `reset` 后 `GenGc` 分配增量为 `0` 且 `used_bytes == 0`
-  - [ ] 嵌套 `m1 -> s1 -> m2 -> s2 -> rewind(m2) -> s3` 后 `s1` 有效、`s2` 稳定触发 `TSFG_TRAP_SPAN_EXPIRED`
-  - [ ] 负例覆盖：`TSFG_TRAP_SPAN_EXPIRED`（过期 mark/span）、`TSFG_TRAP_INVALID_HANDLE`（受管引用 tag/值）、`TSFG_TRAP_SPAN_READONLY`、`TSFG_TRAP_BOUNDS`、`TSFG_TRAP_OOM`
-  - [ ] 4 线程 `PersistentThreadPool` 256 Chunks 暂存计算与标量 Oracle 按位一致
-  - [ ] `zig build test`（`runtime/`）与 `node --test tests/abi/*.test.mjs tests/vm/*.test.mjs tests/ecs/*.test.mjs` 全绿
-  - [ ] `@verifier [verified]` 后合入 `tcfg` `dev`、推送 `origin/dev`、更新 `progress.md` 并回收工作树
+  - [x] 10,000 次 `tsfg_rt_arena_alloc_span` + 读写 + `reset` 后 `GenGc` 分配增量为 `0` 且 `used_bytes == 0`
+  - [x] 嵌套 `m1 -> s1 -> m2 -> s2 -> rewind(m2) -> s3` 后 `s1` 有效、`s2` 稳定触发 `TSFG_TRAP_SPAN_EXPIRED`
+  - [x] 负例覆盖：`TSFG_TRAP_SPAN_EXPIRED`（过期 mark/span）、`TSFG_TRAP_INVALID_HANDLE`（受管引用 tag/值）、`TSFG_TRAP_SPAN_READONLY`、`TSFG_TRAP_BOUNDS`、`TSFG_TRAP_OOM`
+  - [x] 4 线程 `PersistentThreadPool` 256 Chunks 暂存计算与标量 Oracle 按位一致
+  - [x] `zig build test`（`runtime/`，77/77 PASS）与 `node --test tests/abi/*.test.mjs tests/vm/*.test.mjs tests/ecs/*.test.mjs`（51/51 PASS）及 `tsc --noEmit` 全绿
+  - [x] `@verifier [verified]`（#18，`25105dd`）后合入 `tcfg` `dev`（`3a5fc80`）、推送 `origin/dev`、更新 `progress.md` 并回收工作树
 
 ## 2. 切片 S3：`.tmeta` 双层列零胶水实时参数热调与 `--strip-reflection`
 

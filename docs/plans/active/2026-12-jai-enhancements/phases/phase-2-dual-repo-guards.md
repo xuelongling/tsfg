@@ -11,13 +11,13 @@
 - **Owner / 分支**：`ts-frontend` / `typescript` `dev`（独占修改，不建附加工作树）
 - **架构不变量**：保持 `tsc/cmd/tsfg-frontend/` `< 100` LOC、无环包 DAG、`<= 1,500` LOC/文件、`// SPDX-License-Identifier: Apache-2.0`、UTF-8 无 BOM、LF。
 - **任务清单**：
-  - [ ] `tsc/internal/tsfg/prelude/prelude.go`：新增 `no_alloc`、`no_gc`、`no_host_io`、`must_use` 与 `assertNever` 标准前奏声明
-  - [ ] `tsc/internal/tsfg/schema/hir_schema.go`：`Function` 新增 `Markers []string`（`json:"markers,omitempty"`），复用 `Effects` 与 `DirectCalls`
-  - [ ] `tsc/internal/tsfg/hir/effect_guards.go`（及测试）：收集 `heap_alloc`（含 `NeedsEnv == true` 闭包环境、`Map`/`Set` 迭代快照、新建字符串等全集）、`gc_touch`、`host_io`，执行 SCC 调用图不动点传递闭包，输出 `r03-effect-no-alloc` / `r03-effect-no-gc` / `r03-effect-no-host-io` 与最短调用链；实现 `@must_use` 及内置视图构造器丢弃检查（`r01-must-use-ignored`）
-  - [ ] `tsc/internal/tsfg/hir/expr_call.go`：类型检查器完成穷尽证明后，将 `assertNever(val, msg?)` 降级为契约兼容的内置调用节点（零 `hir.schema.json` 破坏）
-  - [ ] `tsc/internal/tsfg/borrow/escape_check.go`：`@system` `ecs_for_query` 解构组件行绑定严格词法白名单，拒绝外泄/返回/闭包捕获/传参/对象展开并输出 `r10-query-row-escape`
-  - [ ] `tsc/internal/tsfg/lsp/{hover_def,server}.go`：`textDocument/hover` 展示推导效果摘要，`--tsfg-lsp-v1 --serve` 实时输出全部新增诊断码
-  - [ ] 在 `typescript/tsc` 执行 `go test -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` 全绿，经 `@verifier [verified]` 后提交并同步远端 `typescript` `dev`
+  - [x] `tsc/internal/tsfg/prelude/prelude.go`：新增 `no_alloc`、`no_gc`、`no_host_io`、`must_use` 与 `assertNever` 标准前奏声明
+  - [x] `tsc/internal/tsfg/schema/hir_schema.go`：`Function` 新增 `Markers []string`（`json:"markers,omitempty"`），复用 `Effects` 与 `DirectCalls`
+  - [x] `tsc/internal/tsfg/hir/effect_guards.go`（826 LOC，及测试 694 LOC）：收集 `heap_alloc`（含 `NeedsEnv == true` 闭包环境、`Map`/`Set` 迭代快照、新建字符串等全集）、`gc_touch`、`host_io`，执行 SCC 调用图不动点传递闭包，输出 `r03-effect-no-alloc` / `r03-effect-no-gc` / `r03-effect-no-host-io` 与最短调用链；实现 `@must_use` 及内置视图构造器丢弃检查（`r01-must-use-ignored`）
+  - [x] `tsc/internal/tsfg/hir/expr_call.go`：类型检查器完成穷尽证明后，将 `assertNever(val, msg?)` 降级为契约兼容的内置调用节点（零 `hir.schema.json` 破坏）
+  - [x] `tsc/internal/tsfg/borrow/escape_check.go`：`@system` `ecs_for_query` 解构组件行绑定严格词法白名单，拒绝外泄/返回/闭包捕获/传参/对象展开并输出 `r10-query-row-escape`
+  - [x] `tsc/internal/tsfg/lsp/{hover_def,completion}.go`：`textDocument/hover` 展示推导效果摘要，`--tsfg-lsp-v1 --serve` 实时输出全部新增诊断码
+  - [x] 在 `typescript/tsc` 执行 `go test -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` 全绿（7/7 包 OK），经 `@verifier [verified]`（#10）后提交 `3ed5f9c` 并推送 `typescript` `origin/dev`（#16）
 
 ## 2. `tcfg` 仓 Wave B — S2 联动（S2-TCFG）
 
