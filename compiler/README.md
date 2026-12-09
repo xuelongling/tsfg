@@ -32,7 +32,7 @@ tsfg HIR JSON
 | `ecs-query-compiler.mjs` / `gpu-kernel-compiler.mjs` | ECS Query 元数据与显式 GPU Kernel 编译支持 |
 | `stdlib/tsfg-prelude.d.ts` / `stdlib/tsfg-prelude.mjs` | 用户侧 tsfg 类型声明（与 `tsfg-frontend --tsfg-prelude-v1` 由 AST 双向一致性测试锁定同步） |
 | `core-ir/main.cpp` / `unified-pipeline.{h,cpp}` / `unified-hir.{h,cpp}` / `unified-verify.{h,cpp}` / `unified-spirv.{h,cpp}` | `tsfg-core-ir.exe` CLI、统一管线、HIR 反序列化、静态校验与 SPIR-V 发射 |
-| `core-ir/unified/aot/` | MLIR/LLVM AOT 后端深模块：`aot-dialect.h`、`aot-module-ctx.{h,cpp}`、`aot-shadow-frame.cpp`、`aot-control-exc.cpp`、`aot-expr-ops.cpp`、`aot-cast-arith.cpp`、`aot-array-ops.cpp`、`aot-stdlib-calls.cpp`、`aot-llvm-emit.cpp`（由 `unified-mlir-aot.{h,cpp}` 编排） |
+| `core-ir/unified/aot/` | MLIR/LLVM AOT 后端深模块：`aot-dialect.h`、`aot-module-ctx.{h,cpp}`、`aot-bounds-elision.{h,cpp}`、`aot-shadow-frame.cpp`、`aot-control-exc.cpp`、`aot-expr-ops.cpp`、`aot-cast-arith.cpp`、`aot-array-ops.cpp`、`aot-stdlib-calls.cpp`、`aot-llvm-emit.cpp`（由 `unified-mlir-aot.{h,cpp}` 编排，支持 `--emit-only-fn-ids` 局部发射与单位步长循环边界消除） |
 | `core-ir/unified/bytecode/` | `.tbc` 字节码降低与编码深模块：`bc-builder.{h,cpp}`、`bc-lower-stmt.cpp`、`bc-lower-expr.cpp`、`bc-lower-array.cpp`、`bc-lower-builtins.cpp`、`bc-encode-tbc.cpp`（由 `unified-bytecode.{h,cpp}` 编排） |
 | `core-ir/CMakeLists.txt` / `core-ir/sources.json` | `tsfg-core-ir.exe` CMake 构建与源文件清单 |
 

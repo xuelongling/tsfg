@@ -62,7 +62,7 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 }
 ```
 
-借用期间底层容器结构受借用检查保护，防止并发扩容或悬挂视图，且视图不可逃逸其借用作用域。
+借用期间底层容器结构受借用检查保护，防止并发扩容或悬挂视图，且视图不可逃逸其借用作用域。对不可重绑 `const` 借用视图（`ReadSpan<T>`、`Span<T>`、`StorageReadBuffer<T>`、`StorageBuffer<T>` 或 `Query` 列切片），当循环满足非负常量初值、精确单位步长 `+1`、无体内修改归纳变量、条件 `i < bound`（`i32` 附带非溢出预头守卫）与精确访问 `view[i]` 时，AOT 后端会消除循环体内重复越界分支并完整保留 `Semantic Fuel` 与 `VM === AOT` 等价性。
 
 ### 字符串 `string` 与 `StringView`
 - `string` 是由运行时 GC 管理的不可变文本类型，保持 TypeScript UTF-16 码元索引与切片语义，支持 `length`、`charAt`、`charCodeAt`、`slice`、`substring`、`indexOf`、`lastIndexOf`、`startsWith`、`endsWith`、`includes`、`repeat`、`padStart`、`padEnd`、`replace`、`replaceAll`、`trim`、`toUpperCase`、`toLowerCase`、`concat`、`split`。
@@ -89,7 +89,15 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 | `@abi` | 声明跨宿主稳定内存布局的 ABI 数据结构（需配合 `@value` 固定布局值类使用，如 `@value @abi class V { ... }`） |
 | `@system` | 声明 ECS 系统函数，配合 `Query<[Read<A>, Write<B>]>` 表达读写依赖以支持并行调度 |
 | `@gpu_kernel` | 声明可编译为 SPIR-V 并在 Vulkan 1.3 后端执行的计算内核函数 |
+| `@no_alloc` / `@no_gc` / `@no_host_io` | 声明业务热路径函数的静态调用图效果门禁，分别禁止传递性堆分配（`heap_alloc`）、GC 触碰/写屏障/受管异常（`gc_touch`）与宿主控制台 I/O（`host_io`） |
+| `@must_use` | 标记返回值必须被消费的函数；直接作为表达式语句丢弃返回值时触发 `r01-must-use-ignored`（可用显式 `void expr` 抑制） |
+| `assertNever(v, msg?)` | 零开销编译期穷尽守卫（参数类型为 `never`）；遗漏枚举或判别联合分支时编译期报错，运行期若异常触达则触发零分配 `r01-t-narrow` Trap |
 | `Handle<T>` | 带 `index` 与 `generation` 的安全代际句柄，避免悬空引用 |
+
+### 静态效果门禁与 `Query` 行视图防逃逸
+- **调用图效果闭包**：`@no_alloc`、`@no_gc`、`@no_host_io` 覆盖整条跨模块调用链（含隐式闭包环境分配 `alloc_env`、`Map`/`Set` `for-of` 迭代快照、新建字符串及写屏障引用赋值），违规时 `tsfgc` 与 `tsfg-lsp` 分别输出 `r03-effect-no-alloc`、`r03-effect-no-gc`、`r03-effect-no-host-io` 及最短违规调用链；LSP `hover` 会直接展示函数推导效果摘要。
+- **必检返回值**：除标注 `@must_use` 的自定义函数外，内置借用视图构造器（`readSpan`、`mutSpan`、`stringView`、`stringViewLossy`）同样受 `r01-must-use-ignored` 保护。
+- **`Query` 行视图非逃逸**：在 `@system` 的 `for (const [a, b] of query)` 循环中，解构出的组件行绑定仅允许直接字段读取（`a.x`）与在 `Write<T>` 授权下的直接字段写入（`b.x = ...`）；任何赋值给外部/局部变量别名、`return` 返回、闭包捕获、作为函数实参传递或对象展开拷贝（`{ ...a }`）均在编译期与 LSP 中报 `r10-query-row-escape`。
 
 ## 6. 语言支持矩阵
 

@@ -21,12 +21,12 @@ AOT 原生对象 / 补丁 DLL ──► hot-reload/ (FunctionCell 热更) ──
 | 路径 | 职责 |
 | :--- | :--- |
 | `build.zig` | Zig 0.16 统一构建图：声明 `tsfg_runtime`（`.lib`/`.a`/`.dll`/`.so`）、`tsfg-runtime`、`tsfg-vm`（支持 `--release=safe`、`-Dflat=true`、Linux 交叉编译）与 `zig build test` |
-| `core/` | VM 与 AOT 共享标准库唯一真源：`values.zig`、`numeric-ops.zig`、`string-ops.zig`、`array-ops.zig`、`collection-ops.zig`（由 `tsfg-core-runtime.zig` 导出） |
+| `core/` | VM 与 AOT 共享标准库唯一真源：`values.zig`（含受纪元保护的值平面 `ValueArena` / `ScratchSpan`）、`numeric-ops.zig`、`string-ops.zig`、`array-ops.zig`、`collection-ops.zig`（由 `tsfg-core-runtime.zig` 导出） |
 | `c-abi/` | 统一 `tsfg_rt_*` C-ABI 宿主引擎：`engine.zig`、`collections.zig`、`tests.zig`（由 `tsfg-runtime.zig` / `tsfg-runtime-cli.zig` 暴露） |
 | `bytecode/` | `.tbc` 编码与加载前静态验证器：`encoder.zig`、`verifier.zig`（由 `tsfg-bytecode.zig` / `validator-cli.zig` 暴露） |
 | `vm/` | 寄存器字节码解释器：`types.zig`、`interpreter.zig`、`dispatch-numeric.zig`、`dispatch-objects.zig`、`dispatch-collections.zig`、`patch-manager.zig`、`eval-bridge.zig`（由 `tsfg-vm.zig` / `tsfg-vm-cli.zig` 暴露） |
 | `hot-reload/` | `FunctionCell` 三阶段热更新与回收：`types.zig`、`cross-tier.zig`、`publish-cell.zig`、`dll-lifecycle.zig`、`reclaim.zig`、`schema-migrate.zig`、`manager.zig`、`tests-{core,regressions}.zig`（由 `hot-reload.zig` / `hot-reload-cli.zig` 暴露） |
-| `ecs/` | 数据导向存储与并行调度：`archetype-storage.zig`、`query-engine.zig`、`work-stealing-pool.zig`、`legacy-world.zig`、`tests.zig`（由 `ecs-jobs.zig` / `ecs-cli.zig` 暴露） |
+| `ecs/` | 数据导向存储与并行调度：`archetype-storage.zig`、`tweak-tx.zig`（双层列原子热调事务）、`serve-rpc.zig`（`--serve` JSON-RPC 宿主扩展）、`query-engine.zig`、`work-stealing-pool.zig`（每 Worker 独立 `ValueArena`）、`legacy-world.zig`、`tests.zig`（由 `ecs-jobs.zig` / `ecs-cli.zig` 暴露） |
 | `gpu/` | Vulkan GPU 计算后端：`types.zig`、`vk-loader.zig`、`pipeline.zig`、`compute-dispatch.zig`、`tests.zig`（由 `vulkan-gpu.zig` / `gpu-cli.zig` 暴露） |
 | `gen-gc.zig` / `aot-loader.zig` / `abi.zig` / `abi-export.zig` / `tsfg-platform.zig` / `tsfg-profiler.zig` / `identity.zig` / `protocols.zig` | 增量分代 GC、动态补丁加载器、C-ABI 布局断言、平台抽象与性能采样器 |
 

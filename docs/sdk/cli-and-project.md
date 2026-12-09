@@ -51,30 +51,34 @@ bin\tsfgc.cmd run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--u
 ### 1.2 `tsfgc aot` — 编译为原生可执行文件或动态库
 
 ```cmd
-bin\tsfgc.cmd aot <file.ts> [--entry <fn>] [--entries a,b] [--mode exe|dll] [--out <path>] [--profile debug|release] [--run] [--args a,b]
+bin\tsfgc.cmd aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]
 ```
 
 | 参数 | 说明 |
 | --- | --- |
-| `--mode exe\|dll` | 生成独立可执行文件（`.exe`）或共享动态库（`.dll`），默认 `exe` |
+| `--mode exe\|dll\|so` | 生成独立可执行文件（`.exe`）或共享动态库（`.dll`/`.so`），默认 `exe` |
 | `--profile debug\|release` | `debug` 使用 `/Od`；`release` 使用 `/O2` 并保留安全检查与分离 `.pdb` 符号（默认 `release`） |
-| `--out <path>` | 指定输出 `.exe` 或 `.dll` 路径，同目录自动生成配套 `.pdb` 符号文件 |
-| `--entries a,b` | 在 `dll` 模式下同时导出多个入口函数 |
+| `--out <path>` | 指定输出 `.exe` 或 `.dll` 路径，标准模式同目录自动生成配套 `.pdb` 符号文件 |
+| `--entries a,b` | 在 `dll`/`so` 模式下同时导出多个入口函数 |
+| `--fast-dev` | 仅限开发态快速原生链接（`--opt=O0` + `/DEBUG:NONE`，无 `.pdb`），禁止与 `--profile release`、`tsfgc build` 或发布打包混用 |
+| `--emit-only-fn-ids a,b` | 冻结全模块 `fn_id`/闭包/全局槽序号，仅重编指定函数（兄弟函数经 `tsfg_rt_call_hot` 调用），用于极速原生热更补丁 |
+| `--timings` / `--report <path>` | 在 CLI 终端 JSON 或侧车报告中输出五段单调时钟耗时 `timingsMs`（`frontendSnapshot`、`hirCoreIr`、`bytecodeEmit`、`mlirLlvmCodegen`、`lldLink`、`total`），不写入任何编译产物字节流 |
 | `--run` | 在 `exe` 模式下编译完成后立即执行，并配合 `--args` 传递参数 |
 
 ### 1.3 `tsfgc build` — 构建项目与 `.tpkg` 包
 
 ```cmd
-bin\tsfgc.cmd build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release]
+bin\tsfgc.cmd build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]
 ```
 
 读取 `<project-dir>\tsfg.project.json`，默认启用基于内容哈希的增量编译缓存，输出：
 - `.tbc` — 经验证的字节码模块
-- `.tmeta` — ABI、反射、ECS 组件与系统查询元数据
+- `.tmeta` — ABI、反射、ECS 组件与系统查询元数据；开启 `--strip-reflection`（或 `--reflection stripped`）时，在保持 `tsfg.tmeta` v1.0.0 契约、导出函数名、`@abi` 字段名、物理布局与 `queries` 冲突图不变的前提下，将非 `@abi` 内部字段归一化为 `f0..fN`、非导出函数归一化为 `fn_<ordinal>` 并保持双目录 RF-01 逐字节一致
 - `.tsfgabi` — 稳定 ABI 契约描述
-- `.tpkg` — 自包含预编译包（内含 `.tbc`、`.tmeta`、`.tsfgabi`、`.d.ts` 及预验证泛型模板；下游项目可在无原始 `.ts` 源码的情况下直接依赖）
+- `.tpkg` — 自包含预编译包（内含 `.tbc`、`.tmeta`、`.tsfgabi`、`.d.ts`、导出函数已验证效果契约及预验证泛型模板；下游项目可在无原始 `.ts` 源码的情况下直接依赖并校验跨包效果门禁）
 - Zig `extern` 绑定文件与 `.d.ts` 声明
-- 当指定 `--aot` 时，额外生成原生 `.exe`/`.dll` 与 `.pdb`
+- 当指定 `--aot` 时，额外生成原生 `.exe`/`.dll` 与 `.pdb`（正式项目构建显式拒绝 `--fast-dev`）
+- 指定 `--timings` / `--report <path>` 时仅在终端 JSON 或侧车报告输出 `timingsMs`，不影响产物 SHA-256 确定性
 
 ### 1.4 `tsfgc inspect` — 检查编译产物
 
@@ -93,11 +97,12 @@ bin\tsfgc.cmd lsp
 :: 启动 Debug Adapter Protocol 调试服务（stdio）
 bin\tsfgc.cmd dap
 
-:: 启动文件监听热重载编译服务
-bin\tsfgc.cmd service --watch .\src\game.ts --tier bytecode
+:: 启动文件监听热重载与实时参数热调服务
+bin\tsfgc.cmd service --watch .\src\game.ts --tier three_phase --fast-link --tweak-file .\params.json --tmeta .\dist\game.tmeta
 ```
 
-- `--tier bytecode` 监听保存事件并增量重编译为热更新字节码；`--tier native` 生成原生热更补丁。
+- `--tier bytecode` 监听保存事件并增量重编译为热更新字节码；`--tier native` / `--tier three_phase` 生成原生热更补丁，配合 `--fast-link` 启用局部 `--emit-only-fn-ids` 与快速开发链接，`--timings` 在响应中附带五段耗时。
+- `--tweak-file <params.json>` 与 `--tmeta <file.tmeta>` 监听参数文件变更，经 `tsfg-runtime.exe --serve` 的 `tweak_components` 事务原子刷新 ECS 组件双层存储（SoA 列缓冲 + AoS 镜像），在任何校验或借用冲突失败时零字节回滚并返回 `r09-tweak-*` / `r01-t-borrow-conflict` / `r01-t-invalid-handle`。
 - VS Code 扩展位于 SDK 的 `tooling\vscode-tsfg\` 目录，可直接在 VS Code 中加载并连接 `tsfgc lsp` 与 `tsfgc dap`。
 
 ### 1.6 `tsfgc version` / `tsfgc help`
@@ -119,6 +124,13 @@ bin\tsfgc.cmd help
   ],
   "entryFile": "src/main.ts",
   "entryFunction": "tick",
+  "reflection": "full",
+  "effectPolicies": [
+    {
+      "entry": "tick",
+      "forbid": ["heap_alloc", "gc_touch", "host_io"]
+    }
+  ],
   "dependencies": [
     {
       "name": "math_pkg",
@@ -137,6 +149,8 @@ bin\tsfgc.cmd help
 | `entryFunction` | 否 | 指定默认导出入口函数 |
 | `dependencies` | 否 | 依赖的预编译 `.tpkg` 本地包列表（使用 `path` 指定包路径，同时兼容旧字段名 `packagePath`） |
 | `components` / `systems` | 否 | 可选覆盖项；省略时编译器自动从源码的 `@component`/`@system` 声明提取 |
+| `reflection` | 否 | `.tmeta` 反射模式：`"full"`（默认）或 `"stripped"`（发行裁剪非 `@abi` 内部符号名） |
+| `effectPolicies` | 否 | 项目入口效果策略数组 `[{ "entry": "<fn>", "forbid": ["heap_alloc"\|"gc_touch"\|"host_io"] }]`，按最短违规调用链静态拦截 |
 
 ## 3. 独立运行时 `tsfg-runtime.exe` 用法
 
@@ -154,8 +168,8 @@ bin\tsfg-runtime.exe --verify .\dist\my_game.tbc
 bin\tsfg-runtime.exe --run .\dist\my_game.tbc main --args 6,4
 bin\tsfg-runtime.exe --run .\dist\my_game.tbc 0 --args 6,4
 
-:: 启动持久化 JSON-RPC 宿主会话（支持热更新、回滚、断点与 Schema 迁移事务）
-bin\tsfg-runtime.exe --serve .\dist\my_game.tbc
+:: 启动持久化 JSON-RPC 宿主会话（支持热更新、回滚、断点、Schema 迁移事务与 --tmeta 实时参数热调）
+bin\tsfg-runtime.exe --serve .\dist\my_game.tbc --tmeta .\dist\my_game.tmeta
 ```
 
 > 底层解释器 `bin\tsfg-vm.exe` 从 `stdin` 读取 `.tbc` 二进制流（如 `type .\dist\my_game.tbc | bin\tsfg-vm.exe --run 0`），运行 `bin\tsfg-vm.exe --help` 查看完整选项。

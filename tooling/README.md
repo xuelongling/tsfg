@@ -14,7 +14,7 @@ R00 defines the boundary but intentionally ships no tooling implementation; the 
 | `project-and-pkg.mjs` / `project/` | 项目与包管理薄门面及深模块：`project/manifest.mjs`、`project/dependency-graph.mjs`、`project/build-cache.mjs`、`project/packager.mjs`、`project/generic-templates.mjs`、`project/hir-materializer.mjs`、`project/hir-inline-conv.mjs` |
 | `lsp/tsfg-lsp.mjs` | 语言服务桥接：转发 `tsfg-frontend --tsfg-lsp-v1 --serve` 并合并 tsfg 语义、内核与热更诊断 |
 | `debugger/` | `.tbc` 反汇编、调试会话与 DAP 服务：`inspector-debugger.mjs`（薄门面）、`tbc-disasm.mjs`、`vm-values.mjs`、`vm-numeric-ops.mjs`、`vm-step-ops.mjs`、`debug-session.mjs`、`dap-protocol.mjs`、`tsfg-dap.mjs` |
-| `compiler-service/` | 热更增量编译与模块事务：`compiler-service.mjs`、`ts-live-hot-reload.mjs`（薄门面）、`hir-contract-diff.mjs`、`module-reload-tx.mjs`、`live-reload-session.mjs` |
+| `compiler-service/` | 热更增量编译、效果契约与模块事务：`compiler-service.mjs`、`ts-live-hot-reload.mjs`（薄门面）、`hir-contract-diff.mjs`、`module-reload-tx.mjs`、`tmeta-tweak-client.mjs`、`live-reload-session.mjs` |
 | `conformance/` | 语言一致性测试语料运行器与 Semantic Oracle 校验（`run-conformance.mjs`、`corpus.mjs`、`sdk-corpus.json`） |
 | `diff-platform/` | VM/AOT 双后端差分测试、随机程序生成与最小化约简（`diff-runner.mjs`、`generator.mjs`、`reducer.mjs`） |
 | `contract-kit/contract-kit.mjs` | 跨层契约格式读写、schema 校验与负例验证工具包 |

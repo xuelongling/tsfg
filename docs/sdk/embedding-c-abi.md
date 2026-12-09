@@ -112,8 +112,10 @@ cl /O2 /MT /I"%SDK%\include" main.c "%SDK%\lib\tsfg_runtime.lib" kernel32.lib nt
 | 15 | `TSFG_TRAP_SHIFT_COUNT` | `r01-t-shift-count` | 移位计数为负或大于等于位宽 |
 | 16 | `TSFG_TRAP_INVALID_UTF8` | `r01-t-invalid-utf8` | 含孤立代理项无法转为严格 UTF-8 视图 |
 - **`TsfgStringView`**：`{ const uint8_t* ptr; size_t len; }`，表示严格 UTF-8 字节视图。
+- **`TsfgArenaMark`**：24 字节值平面暂存区水位线句柄（`{ size_t offset; uint32_t slot_count; uint32_t reserved; uint64_t mark_gen; }`），支持 `O(1)` 嵌套作用域回卷与过期检测。
+- **`TsfgScratchSpan`**：24 字节受纪元保护的值平面暂存切片描述符（`{ uint32_t slot_index; uint32_t len; uint64_t born_gen; uint16_t elem_tag; uint16_t is_mut; uint32_t reserved; }`），与 GC `*GcObject` 指针完全隔离，仅允许定宽标量 `elem_tag`。
 - **`TsfgAotShadowFrame`**：移动 GC 阴影栈帧节点，用于向运行时注册原生栈上的受管对象指针。
-- **`TsfgHostApi`**：版本化宿主函数指针表（`TSFG_HOST_API_ABI_VERSION = 1`），用于向热更新补丁 DLL 注入运行时回调。
+- **`TsfgHostApi`**：版本化宿主函数指针表（`TSFG_HOST_API_ABI_VERSION = 1`），用于向热更新补丁 DLL 注入运行时回调；新增指针统一追加至结构体末尾，调用方通过 `struct_size` 保持向后兼容。
 
 ## 4. `tsfg_runtime.h` 函数分组参考
 
@@ -147,8 +149,14 @@ cl /O2 /MT /I"%SDK%\include" main.c "%SDK%\lib\tsfg_runtime.lib" kernel32.lib nt
 - **定宽检查**：`tsfg_rt_div_i32`、`tsfg_rt_rem_i32`、`tsfg_rt_div_i64`、`tsfg_rt_rem_i64`、`tsfg_rt_shift_check`
 - **热更新分发**：`tsfg_rt_register_hot_native`、`tsfg_rt_register_dynamic_hot_fn`、`tsfg_rt_call_hot`、`tsfg_rt_call_hot_local`
 
+### 4.6 纪元保护值平面暂存区（Value-Plane Scratch Arena）
+- `tsfg_rt_arena_mark(eng)` / `tsfg_rt_arena_rewind(eng, mark)` / `tsfg_rt_arena_reset(eng)` — 记录水位线、按 `O(1)` 回卷子作用域或整帧重置暂存区（过期 `mark` 触发 `TSFG_TRAP_SPAN_EXPIRED`）。
+- `tsfg_rt_arena_used_bytes(eng)` / `tsfg_rt_arena_peak_bytes(eng)` — 查询当前已用字节与历史峰值水位。
+- `tsfg_rt_arena_alloc_span(eng, elem_tag, len, is_mut)` / `tsfg_rt_arena_span_get(eng, span, idx)` / `tsfg_rt_arena_span_set(eng, span, idx, val)` — 零 `GenGc` 分配并读写定宽标量切片：子作用域回卷后父作用域视图仍有效，子视图即便槽位被复用仍稳定触发 `TSFG_TRAP_SPAN_EXPIRED`；受管引用 `elem_tag`/值触发 `TSFG_TRAP_INVALID_HANDLE`；写入只读切片触发 `TSFG_TRAP_SPAN_READONLY`；越界触发 `TSFG_TRAP_BOUNDS`；字节或槽位耗尽触发 `TSFG_TRAP_OOM`。
+
 ## 5. 内存与生命周期注意事项
 
 1. **GC 移动安全**：tsfg 使用分代移动 GC。原生代码若跨分配或 `tsfg_rt_gc_safepoint` 持有受管对象指针，必须将其放入已注册的 `TsfgAotShadowFrame` 中，禁止在原生堆或全局变量里裸存未注册的 GC 指针。
 2. **错误检查顺序**：调用脚本入口或运行时操作后，优先检查 `tsfg_rt_get_trap(eng) != TSFG_TRAP_NONE`，再检查 `tsfg_rt_has_exc(eng)`。
 3. **Span 释放**：通过 `tsfg_rt_alloc_span` 创建的借用视图在使用完毕后必须成对调用 `tsfg_rt_span_release`，以解除底层数组的借用锁定。
+4. **值平面暂存区隔离**：`TsfgScratchSpan` 属于值平面线性暂存区，严禁将其地址伪装为 `TSFG_TAG_SPAN` 或传入期望 `*GcObject` 的 `tsfg_rt_span_get` / `tsfg_rt_span_set`。
