@@ -140,7 +140,7 @@ cl /O2 /MT /I"%SDK%\include" main.c "%SDK%\lib\tsfg_runtime.lib" kernel32.lib nt
 
 ### 4.4 数组、Span、字符串与集合
 - **数组**：`tsfg_rt_alloc_array`、`tsfg_rt_array_len`、`tsfg_rt_array_get`、`tsfg_rt_array_set`、`tsfg_rt_array_push`、`tsfg_rt_array_pop`、`tsfg_rt_array_resize`
-- **借用 Span**：`tsfg_rt_alloc_span`、`tsfg_rt_span_release`、`tsfg_rt_span_len`、`tsfg_rt_span_get`、`tsfg_rt_span_set`
+- **借用 Span**：`tsfg_rt_alloc_span`、`tsfg_rt_span_release`、`tsfg_rt_span_len`、`tsfg_rt_span_get`、`tsfg_rt_span_set`，以及供静态边界消除循环使用的版本化 C-ABI 快速路径辅助函数 `tsfg_rt_span_is_mutable(eng, span_obj)`（校验存活并返回是否可写）、`tsfg_rt_span_get_unchecked(eng, span_obj, idx)` 与 `tsfg_rt_span_set_unchecked(eng, span_obj, idx, val)`（仅限循环前置块已验证存活、可写性与 `idx < len` 的场景调用，且已追加至 `TsfgHostApi` 末尾保持 `ABI_VERSION = 1` 向后兼容）
 - **字符串与控制台**：`tsfg_rt_alloc_string_u16`、`tsfg_rt_string_len`、`tsfg_rt_string_char_code_at`、`tsfg_rt_string_concat`、`tsfg_rt_string_slice`、`tsfg_rt_string_to_case`、`tsfg_rt_string_to_strict_view`、`tsfg_rt_val_to_string`、`tsfg_rt_val_to_string_parts`、`tsfg_rt_console_write`
 - **Map / Set**：`tsfg_rt_alloc_map`、`tsfg_rt_map_get/set/has/delete/size/clear`、`tsfg_rt_alloc_set`、`tsfg_rt_set_add/has/delete/size/clear`
 - **闭包与全局槽**：`tsfg_rt_alloc_env`、`tsfg_rt_alloc_closure`、`tsfg_rt_global_get`、`tsfg_rt_global_set`
