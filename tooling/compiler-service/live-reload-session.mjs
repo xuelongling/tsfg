@@ -20,6 +20,13 @@ import {
   mapCompiledModuleToHir,
 } from './hir-contract-diff.mjs';
 import { executeModuleReloadTx } from './module-reload-tx.mjs';
+import {
+  applyTmetaTweakRpc,
+  closeTweakWatcher,
+  loadEcsTmetaRpc,
+  sendEcsJsonRpc,
+  watchTweakFileOnSession,
+} from './tmeta-tweak-client.mjs';
 
 /**
  * Live persistent TypeScript function-level hot-reload session backed by `tsfg-runtime --serve`
@@ -32,6 +39,7 @@ export class TsLiveHotReloadSession {
     this.runtimeExe = resolveRuntimeExe(opts.runtimeExe);
     this.frontendExe = resolveFrontendExe(opts.frontendExe ?? opts.frontend);
     this.filePath = opts.filePath ?? '/src/main.ts';
+    this.tmetaPath = opts.tmetaPath ? path.resolve(opts.tmetaPath) : null;
     this.targetTriple = opts.targetTriple ?? canonicalHostTriple();
     this.compilerService = opts.compilerService ?? new R09CompilerService({ workRoot: path.join(this.workDir, 'svc') });
     this._ownsCompilerService = !opts.compilerService;
@@ -53,8 +61,11 @@ export class TsLiveHotReloadSession {
     this.publishedContracts = new Map();
     this.exportNames = [];
     this.patchSeq = 0;
+    this._rpcSeq = 0;
     this.watcher = null;
     this._watchTimer = null;
+    this._tweakWatcher = null;
+    this._tweakWatchTimer = null;
     this._activeTimers = new Set();
     this._bgAbortControllers = new Set();
     this._bgPromises = new Set();
@@ -152,6 +163,9 @@ export class TsLiveHotReloadSession {
     if (compiled.initFnIndices && compiled.initFnIndices.length > 0) {
       cliArgs.push('--init-fns', compiled.initFnIndices.join(','));
     }
+    if (this.tmetaPath) {
+      cliArgs.push('--tmeta', this.tmetaPath);
+    }
 
     this.proc = spawn(this.runtimeExe, cliArgs, {
       windowsHide: true,
@@ -222,6 +236,55 @@ export class TsLiveHotReloadSession {
   /** Trigger explicit epoch reclamation on the running runtime. */
   async reclaim() {
     return this._send({ op: 'reclaim' });
+  }
+
+  /** Load `.tmeta` component schemas (full or stripped) into the live runtime's `DynamicEcsWorld`. */
+  async loadEcsTmeta(tmetaOrPath) {
+    return loadEcsTmetaRpc(this, tmetaOrPath);
+  }
+
+  /** Register dynamic `@component` schemas directly on the live `--serve` `DynamicEcsWorld`. */
+  async registerEcsComponents(components) {
+    return sendEcsJsonRpc(this, 'ecs_register_components', { components });
+  }
+
+  /** Spawn entities into the live `--serve` `DynamicEcsWorld`. */
+  async spawnEcsEntities(spec) {
+    return sendEcsJsonRpc(this, 'ecs_spawn', spec);
+  }
+
+  /** Despawn an entity handle in the live `--serve` `DynamicEcsWorld`. */
+  async despawnEcsEntity(entity) {
+    return sendEcsJsonRpc(this, 'ecs_despawn', { entity });
+  }
+
+  /** Acquire/release a column borrow lock on the live `--serve` `DynamicEcsWorld` (for conflict verification). */
+  async lockEcsColumn(spec) {
+    return sendEcsJsonRpc(this, 'ecs_lock_column', spec);
+  }
+
+  async unlockEcsColumns() {
+    return sendEcsJsonRpc(this, 'ecs_unlock_column', {});
+  }
+
+  /** Execute SIMD batch VM or vectorized AOT DLL ECS systems on the live `--serve` `DynamicEcsWorld`. */
+  async stepEcsSystems(spec) {
+    return sendEcsJsonRpc(this, 'ecs_step', spec);
+  }
+
+  /** Inspect live SoA + packed AoS entity bytes and verify bit-exact dual-layer sync. */
+  async inspectEcsEntities(spec = {}) {
+    return sendEcsJsonRpc(this, 'ecs_inspect', spec);
+  }
+
+  /** Apply an atomic `.tmeta`-validated dual-layer component tweak packet via `--serve` JSON-RPC `tweak_components`. */
+  async applyTmetaTweak(tweakPacket) {
+    return applyTmetaTweakRpc(this, tweakPacket);
+  }
+
+  /** Watch a live JSON tweak parameter file (`--tweak-file <params.json>`) and atomically apply changes. */
+  watchTweakFile(tweakFilePath, opts = {}) {
+    return watchTweakFileOnSession(this, tweakFilePath, opts);
   }
 
   _reachesHirTargets(startHirId, targetHirIds, byIdMaps) {
@@ -929,6 +992,8 @@ export class TsLiveHotReloadSession {
   async stop() {
     this._stopped = true;
     this._cancelBackgroundCompiles();
+
+    closeTweakWatcher(this);
 
     if (this._watchTimer) {
       clearTimeout(this._watchTimer);

@@ -2,7 +2,14 @@
 // Content-Addressed Incremental Project Build Cache & Orchestrator (`buildTsfgProject`).
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { canonical, sha256, WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
+import {
+  canonical,
+  effectHash,
+  functionId,
+  sha256,
+  signatureHash,
+  WINDOWS_X64_TARGET,
+} from '../../compiler/tsfg-identity.mjs';
 import { emitAbiArtifact } from '../../compiler/abi.mjs';
 import { generateTsDeclarations, generateZigBindings } from '../../compiler/bindgen.mjs';
 import { compileTsFilesToCoreAndR05 } from '../../compiler/ts-driver.mjs';
@@ -17,6 +24,7 @@ import { encodeDialectToR05Bytecode } from '../diff-platform/generator.mjs';
 import {
   extractConcreteExportedFunctions,
   loadProjectManifestAndSources,
+  resolveProjectReflectionMode,
 } from './manifest.mjs';
 import { buildCombinedPackageDts } from './hir-materializer.mjs';
 import {
@@ -36,6 +44,7 @@ export function computeProjectBuildKey({
   effectiveComponents,
   effectiveSystems,
   compileRealTs,
+  reflectionMode,
   sources,
   loadedDeps,
 }) {
@@ -52,6 +61,7 @@ export function computeProjectBuildKey({
           abiFunctions: manifest.abiFunctions ?? [],
           irProgram: manifest.irProgram ?? null,
           compileRealTs,
+          reflectionMode: reflectionMode ?? 'full',
         },
         sources: [...sources]
           .sort((a, b) => a.rel.localeCompare(b.rel))
@@ -86,6 +96,7 @@ export async function readBuildCache(cacheFile, buildKey) {
       exportIndices: cached.exportIndices ?? {},
       genericTemplates: cached.genericTemplates ?? [],
       hirProgram: cached.hirProgram ?? null,
+      reflectionMode: cached.reflectionMode ?? 'full',
       usedRealTsPipeline: Boolean(cached.usedRealTsPipeline),
     };
   } catch {
@@ -110,10 +121,58 @@ export async function writeBuildCache(cacheFile, buildKey, outputs) {
       exportIndices: outputs.exportIndices,
       genericTemplates: outputs.genericTemplates,
       hirProgram: outputs.hirProgram,
+      reflectionMode: outputs.reflectionMode ?? 'full',
       usedRealTsPipeline: outputs.usedRealTsPipeline,
     }),
     'utf8',
   );
+}
+
+function buildTmetaFunctionEntries(hirProgram, manifestName, rootVirtualPath) {
+  if (!hirProgram || !Array.isArray(hirProgram.functions)) return [];
+  const staticSchema = sha256(`tsfg.static-schema\0${manifestName}`);
+  const seen = new Set();
+  const entries = [];
+  for (const fn of hirProgram.functions) {
+    if (fn.kind !== 'function' && fn.kind !== 'ecs_system' && fn.kind !== 'gpu_kernel') continue;
+    if (!fn.name) continue;
+    const paramTypes = (fn.params ?? []).map((p) => String(p.type ?? 'void'));
+    const retType = String(fn.returnType ?? 'void');
+    const sourcePath = fn.modulePath ?? fn.filePath ?? rootVirtualPath ?? '/src/main.ts';
+    const fnId = functionId(sourcePath, fn.name, retType, paramTypes);
+    if (seen.has(fnId)) continue;
+    seen.add(fnId);
+    const effList = Array.isArray(fn.effects) ? fn.effects : [];
+    entries.push({
+      captureLayoutHash: sha256(`tsfg.capture\0${fn.id ?? fn.name}`),
+      effectHash: effectHash({
+        mayAllocate: effList.includes('heap_alloc'),
+        mayCallHost: effList.includes('host_io'),
+        mayThrow: effList.includes('throw'),
+      }),
+      exported: Boolean(fn.exported),
+      functionId: fnId,
+      name: fn.name,
+      signatureHash: signatureHash(retType, paramTypes),
+      staticSchemaHash: staticSchema,
+    });
+  }
+  return entries;
+}
+
+function sanitizeHirForStrippedDts(hirProgram, abiTypeNames) {
+  if (!hirProgram) return null;
+  return {
+    ...hirProgram,
+    types: (hirProgram.types ?? []).map((td) => {
+      if (abiTypeNames.has(td.name) || td.abi === true || td.isAbi === true) return td;
+      return {
+        ...td,
+        fields: (td.fields ?? []).map((f, idx) => ({ ...f, name: `f${idx}` })),
+      };
+    }),
+    functions: (hirProgram.functions ?? []).filter((fn) => Boolean(fn.exported)),
+  };
 }
 
 /**
@@ -137,6 +196,7 @@ export async function buildTsfgProject(projectDir, opts = {}) {
   const effectiveComponents = manifest.components ?? extractedEcs.components;
   const effectiveSystems = manifest.systems ?? extractedEcs.systems;
   const compileRealTs = !manifest.irProgram && sources.length > 0;
+  const reflectionMode = resolveProjectReflectionMode(manifest, opts);
 
   const buildKey = computeProjectBuildKey({
     manifest,
@@ -144,6 +204,7 @@ export async function buildTsfgProject(projectDir, opts = {}) {
     effectiveComponents,
     effectiveSystems,
     compileRealTs,
+    reflectionMode,
     sources,
     loadedDeps,
   });
@@ -159,22 +220,23 @@ export async function buildTsfgProject(projectDir, opts = {}) {
   if (!outputs) {
     const schemas = compileComponentSchemas(effectiveComponents);
     const conflictGraph = analyzeQueryConflictGraph(effectiveSystems, schemas);
+    const abiTypeNames = new Set(schemas.filter((c) => c.abi).map((c) => c.name));
 
     const abiArtifact = emitAbiArtifact({
       moduleId: sha256(Buffer.from(`mod:${manifest.name}`)),
       types: schemas.map((c) => ({
         kind: 'struct',
         name: c.name,
-        fields: c.fields.map((f) => ({ name: f.name, type: f.type })),
+        fields: c.fields.map((f, fi) => ({
+          name: reflectionMode === 'stripped' && !c.abi ? `f${fi}` : f.name,
+          type: f.type,
+        })),
       })),
       functions: manifest.abiFunctions ?? [
         { name: 'step_frame', params: [{ name: 'dt_ms', type: 'i32' }, { name: 'flags', type: 'i32' }], returnType: 'i32' },
       ],
     });
     const abiHash = abiArtifact.payload.abiHash;
-    const tmetaArtifact = emitEcsTmeta(schemas, conflictGraph, { abiHash });
-    const zigBindings = generateZigBindings(abiArtifact.payload);
-    const baseDts = generateTsDeclarations(abiArtifact.payload);
 
     let bytecodeBytes;
     let compiledExports = [];
@@ -182,10 +244,13 @@ export async function buildTsfgProject(projectDir, opts = {}) {
     let usedRealTsPipeline = false;
     let hirProgram = null;
     let genericTemplates = [];
+    let tmetaFunctions = [];
+    let rootVirtualPath = null;
+    let hirSources = null;
 
     if (compileRealTs) {
-      const hirSources = sources.map((s) => ({ ...s, text: rewriteBareDepPaths(s.text, s.rel, depRewriteSpecs) }));
-      const rootVirtualPath = `/src/${primarySource.rel}`;
+      hirSources = sources.map((s) => ({ ...s, text: rewriteBareDepPaths(s.text, s.rel, depRewriteSpecs) }));
+      rootVirtualPath = `/src/${primarySource.rel}`;
       const hirFiles = [
         ...hirSources.map((s) => ({ path: `/src/${s.rel}`, content: s.text })),
         ...depHirVirtualFiles,
@@ -201,7 +266,18 @@ export async function buildTsfgProject(projectDir, opts = {}) {
         throw new TypeError(`r12-hir-typecheck-failed: ${msg}`);
       }
       hirProgram = hirResp.program;
+      tmetaFunctions = buildTmetaFunctionEntries(hirProgram, manifest.name, rootVirtualPath);
+    }
 
+    const tmetaArtifact = emitEcsTmeta(schemas, conflictGraph, {
+      abiHash,
+      functions: tmetaFunctions,
+      reflectionMode,
+    });
+    const zigBindings = generateZigBindings(abiArtifact.payload);
+    const baseDts = generateTsDeclarations(abiArtifact.payload);
+
+    if (compileRealTs) {
       genericTemplates = extractGenericHirTemplates(hirSources, { frontendExe: opts.frontendExe });
 
       const unit = prepareConcreteCompilationUnit({
@@ -254,7 +330,8 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       exportIndices = { [irProg.name]: 0 };
     }
 
-    const dtsDeclarations = buildCombinedPackageDts(baseDts, hirProgram, genericTemplates);
+    const dtsHir = reflectionMode === 'stripped' ? sanitizeHirForStrippedDts(hirProgram, abiTypeNames) : hirProgram;
+    const dtsDeclarations = buildCombinedPackageDts(baseDts, dtsHir, genericTemplates);
 
     const pkg = sealLocalPackage({
       name: manifest.name,
@@ -268,6 +345,7 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       dtsDeclarations,
       hirProgram,
       genericTemplates,
+      reflectionMode,
     });
 
     outputs = {
@@ -282,7 +360,8 @@ export async function buildTsfgProject(projectDir, opts = {}) {
       compiledExports,
       exportIndices,
       genericTemplates,
-      hirProgram,
+      hirProgram: reflectionMode === 'stripped' ? null : hirProgram,
+      reflectionMode,
       usedRealTsPipeline,
     };
 

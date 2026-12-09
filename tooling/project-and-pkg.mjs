@@ -3,6 +3,7 @@
 export {
   checkSourceTsfgCompliance,
   mangleGenericName,
+  resolveProjectReflectionMode,
 } from './project/manifest.mjs';
 export {
   compileSourcesToTsfgHirV1,

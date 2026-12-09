@@ -26,6 +26,19 @@ export const INT_SCALAR_TYPES = new Set([
 ]);
 
 export const FLOAT_SCALAR_TYPES = new Set(['f16', 'f32', 'f64', 'number']);
+export const VALID_REFLECTION_MODES = new Set(['full', 'stripped']);
+
+export function resolveProjectReflectionMode(manifest, opts = {}) {
+  const manifestMode = manifest?.reflection;
+  if (manifestMode !== undefined && !VALID_REFLECTION_MODES.has(manifestMode)) {
+    throw new TypeError(`r12-manifest-reflection: invalid manifest reflection '${manifestMode}' (expected 'full' or 'stripped')`);
+  }
+  const overrideMode = opts.stripReflection ? 'stripped' : opts.reflectionMode;
+  if (overrideMode !== undefined && !VALID_REFLECTION_MODES.has(overrideMode)) {
+    throw new TypeError(`r12-manifest-reflection: invalid reflection mode '${overrideMode}' (expected 'full' or 'stripped')`);
+  }
+  return overrideMode ?? manifestMode ?? 'full';
+}
 
 export function checkSourceTsfgCompliance(filePath, sourceText) {
   if (/\.(?:m?js|cjs)$/i.test(filePath)) {
@@ -602,6 +615,7 @@ export function extractConcreteExportedFunctions(sourceText, moduleRel = 'main.t
 export async function loadProjectManifestAndSources(projectDir) {
   const manifestPath = path.join(projectDir, 'tsfg.project.json');
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  resolveProjectReflectionMode(manifest);
 
   const resolvedRoot = path.resolve(projectDir);
   const sources = [];

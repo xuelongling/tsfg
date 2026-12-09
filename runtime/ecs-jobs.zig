@@ -6,6 +6,7 @@
 //! Top-level facade re-exporting all public ECS & job-system symbols from `runtime/ecs/`.
 pub const legacy_world = @import("ecs/legacy-world.zig");
 pub const archetype_storage = @import("ecs/archetype-storage.zig");
+pub const tweak_tx = @import("ecs/tweak-tx.zig");
 pub const work_stealing_pool = @import("ecs/work-stealing-pool.zig");
 pub const query_engine = @import("ecs/query-engine.zig");
 
@@ -33,6 +34,11 @@ pub const DynamicComponentDesc = archetype_storage.DynamicComponentDesc;
 pub const DynamicColumn = archetype_storage.DynamicColumn;
 pub const DynamicChunk = archetype_storage.DynamicChunk;
 pub const DynamicEcsWorld = archetype_storage.DynamicEcsWorld;
+pub const TweakRawValue = tweak_tx.TweakRawValue;
+pub const ComponentFieldTweak = tweak_tx.ComponentFieldTweak;
+pub const TweakTxStats = tweak_tx.TweakTxStats;
+pub const tweakErrorCode = tweak_tx.tweakErrorCode;
+pub const coerceTweakValue = tweak_tx.coerceTweakValue;
 
 // Persistent work-stealing thread pool & job system
 pub const DEFAULT_WORKER_SCRATCH_BYTES = work_stealing_pool.DEFAULT_WORKER_SCRATCH_BYTES;
