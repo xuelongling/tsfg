@@ -526,9 +526,38 @@ export function constBoundExceedsLenOob(): i32 {
   }
   return sum;
 }
+
+export function sumIfPresent(v: ReadSpan<i32> | null): i32 {
+  let s: i32 = 0;
+  for (let i: u32 = 0; i < 4; i++) {
+    if (v !== null) {
+      s = s + v[i];
+    }
+  }
+  return s;
+}
+
+export function sumNullableSpan(useNull: i32): i32 {
+  if (useNull !== 0) {
+    return sumIfPresent(null);
+  }
+  const arr: i32[] = [10, 20, 30, 40];
+  const view: ReadSpan<i32> = readSpan(arr, 0, arr.length);
+  return sumIfPresent(view);
+}
+
+export function zeroTripConstBound(): i32 {
+  const arr: i32[] = [10, 20];
+  const view: ReadSpan<i32> = readSpan(arr, 0, arr.length);
+  let sum: i32 = 0;
+  for (let i: u32 = 4; i < 4; i++) {
+    sum = sum + view[i];
+  }
+  return sum;
+}
 `;
 
-    // Verify LLVM IR RETAINS `@tsfg_rt_span_get` on all 4 non-elidable patterns!
+    // Verify LLVM IR RETAINS `@tsfg_rt_span_get` on all non-elidable patterns (incl. nullable span)!
     const { hirJson } = compileTsFilesToHir([{ path: '/src/main.ts', content: retainedSrc }], { rootFile: '/src/main.ts' });
     const llPath = path.join(workDir, 'retained.ll');
     runCoreIrUnified(hirJson, ['--emit=llvm-ir', '--opt=O2', '--target=x86_64-pc-windows-msvc', `--out=${llPath}`]);
@@ -538,6 +567,7 @@ export function constBoundExceedsLenOob(): i32 {
       'tsfg_hot_offsetIndexOob',
       'tsfg_hot_mutatedIndexOob',
       'tsfg_hot_mutableLetViewRetained',
+      'tsfg_hot_sumIfPresent',
     ]) {
       const fnIr = extractLlvmFunctionBody(llText, sym);
       assert.match(fnIr, /@tsfg_rt_span_get\b/, `${sym} MUST retain @tsfg_rt_span_get bounds check`);
@@ -549,6 +579,8 @@ export function constBoundExceedsLenOob(): i32 {
       'mutatedIndexOob',
       'mutableLetViewRetained',
       'constBoundExceedsLenOob',
+      'sumNullableSpan',
+      'zeroTripConstBound',
     ];
 
     const retainedBin = await compileTsToWindowsAot(retainedSrc, {
@@ -580,6 +612,32 @@ export function constBoundExceedsLenOob(): i32 {
     assert.equal(vmLet.i32, 18);
     assert.equal(aotLet.i32, 18);
     assert.equal(aotLet.fuelConsumed, vmLet.fuelConsumed);
+
+    // Nullable `ReadSpan<i32> | null` with constant bound MUST NOT hoist `tsfg_rt_span_len` into preheader!
+    const vmNull = (await runTsOnR05ZigVm(retainedSrc, { entry: 'sumNullableSpan', args: ['1'], entries })).result;
+    const aotNull = runAotExe(retainedBin.exePath, 'sumNullableSpan', ['1']);
+    assert.equal(vmNull.status, 'ok', `VM null span failed: ${JSON.stringify(vmNull)}`);
+    assert.equal(aotNull.status, 'ok', `AOT null span must not trap: ${JSON.stringify(aotNull)}`);
+    assert.equal(vmNull.i32, 0);
+    assert.equal(aotNull.i32, 0);
+    assert.equal(aotNull.fuelConsumed, vmNull.fuelConsumed, 'null span fuel mismatch');
+
+    const vmPresent = (await runTsOnR05ZigVm(retainedSrc, { entry: 'sumNullableSpan', args: ['0'], entries })).result;
+    const aotPresent = runAotExe(retainedBin.exePath, 'sumNullableSpan', ['0']);
+    assert.equal(vmPresent.status, 'ok');
+    assert.equal(aotPresent.status, 'ok');
+    assert.equal(vmPresent.i32, 100);
+    assert.equal(aotPresent.i32, 100);
+    assert.equal(aotPresent.fuelConsumed, vmPresent.fuelConsumed, 'present nullable span fuel mismatch');
+
+    // 0-trip constant-bound loop skips Case 4c preheader elision cleanly with exact VM === AOT parity
+    const vmZeroTrip = (await runTsOnR05ZigVm(retainedSrc, { entry: 'zeroTripConstBound', args: [], entries })).result;
+    const aotZeroTrip = runAotExe(retainedBin.exePath, 'zeroTripConstBound', []);
+    assert.equal(vmZeroTrip.status, 'ok');
+    assert.equal(aotZeroTrip.status, 'ok');
+    assert.equal(vmZeroTrip.i32, 0);
+    assert.equal(aotZeroTrip.i32, 0);
+    assert.equal(aotZeroTrip.fuelConsumed, vmZeroTrip.fuelConsumed, 'zero-trip const bound fuel mismatch');
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

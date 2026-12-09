@@ -712,24 +712,137 @@ export function extractExportEffectsFromHir(hirProgram) {
   return Object.fromEntries(entries);
 }
 
-const ALLOC_ARR_OPS = new Set(['push', 'splice', 'slice', 'concat', 'map', 'filter', 'unshift']);
+const ALLOC_ARR_OPS = new Set(['push', 'unshift', 'splice', 'slice', 'concat', 'map', 'filter', 'join', 'set_length']);
 const ALLOC_STR_OPS = new Set([
-  'slice', 'substring', 'repeat', 'trim', 'toUpperCase', 'toLowerCase',
-  'concat', 'split', 'padStart', 'padEnd', 'replace', 'charAt', 'toString',
+  'concat', 'to_string', 'slice', 'substring', 'repeat', 'trim', 'toUpperCase', 'toLowerCase',
+  'split', 'padStart', 'padEnd', 'replace', 'replaceAll', 'charAt', 'index',
 ]);
-const ALLOC_MAP_OPS = new Set(['set', 'entries', 'keys', 'values']);
-const ALLOC_SET_OPS = new Set(['add', 'values', 'keys', 'entries']);
+const ALLOC_MAP_OPS = new Set(['new', 'set', 'keys', 'values', 'entries']);
+const ALLOC_SET_OPS = new Set(['new', 'add', 'keys', 'values', 'entries']);
+const VALUE_VIEW_PREFIXES = [
+  'Span<', 'ReadSpan<', 'Handle<', 'Query<', 'StorageBuffer<', 'StorageReadBuffer<', 'UniformBuffer<',
+];
+const MANAGED_CONTAINER_PREFIXES = ['Array<', 'ReadonlyArray<', 'Map<', 'ReadonlyMap<', 'Set<', 'ReadonlySet<', '['];
 
-function collectFnBodyCallsAndDirectEffects(fn, typeById) {
+function stripReadonlyPrefix(ty) {
+  if (typeof ty !== 'string') return '';
+  if (ty.startsWith('ro:deep:')) return ty.slice(8);
+  if (ty.startsWith('ro:')) return ty.slice(3);
+  return ty;
+}
+
+function splitUnionTopLevel(ty) {
+  if (typeof ty !== 'string' || !ty.includes('|')) return [ty ? ty.trim() : ''];
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < ty.length; i++) {
+    const ch = ty[i];
+    if (ch === '<' || ch === '(' || ch === '[') depth++;
+    else if (ch === '>' || ch === ')' || ch === ']') depth--;
+    else if (ch === '|' && depth === 0) {
+      const part = ty.slice(start, i).trim();
+      if (part) parts.push(part);
+      start = i + 1;
+    }
+  }
+  const tail = ty.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts.length > 0 ? parts : [ty.trim()];
+}
+
+function nonNullishUnionArms(ty) {
+  return splitUnionTopLevel(ty).filter((arm) => arm && arm !== 'null' && arm !== 'undefined');
+}
+
+function isMapOrSetType(ty) {
+  if (!ty) return false;
+  for (const arm of nonNullishUnionArms(ty)) {
+    const clean = stripReadonlyPrefix(arm);
+    if (
+      clean.startsWith('Map<') || clean.startsWith('ReadonlyMap<') ||
+      clean.startsWith('Set<') || clean.startsWith('ReadonlySet<')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isValueStructType(ty, typeById) {
+  if (!ty) return false;
+  const td = typeById.get(stripReadonlyPrefix(ty));
+  return Boolean(td && (td.kind === 'value' || td.kind === 'component'));
+}
+
+function isManagedHeapRefType(ty, typeById) {
+  if (
+    !ty || ty === 'void' || ty === 'never' || ty === 'null' || ty === 'undefined' ||
+    ty === 'bool' || ty === 'boolean' || ty === 'StringView' || PRIMITIVE_SCALAR_TYPES.has(ty)
+  ) {
+    return false;
+  }
+  const parts = splitUnionTopLevel(ty);
+  if (parts.length > 1) return parts.some((p) => isManagedHeapRefType(p, typeById));
+  const clean = stripReadonlyPrefix(parts[0]);
+  if (clean === 'string' || clean === 'unknown') return true;
+  if (VALUE_VIEW_PREFIXES.some((p) => clean.startsWith(p))) return false;
+  if (MANAGED_CONTAINER_PREFIXES.some((p) => clean.startsWith(p))) return true;
+  if (clean.startsWith('fn(') || clean.includes('=>')) return true;
+  const td = typeById.get(clean);
+  if (td) return td.kind !== 'value' && td.kind !== 'component';
+  return !PRIMITIVE_SCALAR_TYPES.has(clean);
+}
+
+function resolveFieldTypeOnReceiver(recvType, fieldName, typeById) {
+  if (!recvType || !fieldName) return '';
+  for (const arm of nonNullishUnionArms(recvType)) {
+    let td = typeById.get(stripReadonlyPrefix(arm));
+    while (td) {
+      for (const f of td.fields ?? []) {
+        if (f?.name === fieldName) return f.type ?? '';
+      }
+      td = td.baseClass ? typeById.get(td.baseClass) : undefined;
+    }
+  }
+  return '';
+}
+
+function resolveContainerElemType(recvType) {
+  if (!recvType) return '';
+  for (const arm of nonNullishUnionArms(recvType)) {
+    const clean = stripReadonlyPrefix(arm);
+    for (const prefix of ['Array<', 'ReadonlyArray<', 'Span<', 'ReadSpan<']) {
+      if (clean.startsWith(prefix) && clean.endsWith('>')) {
+        return clean.slice(prefix.length, -1).trim();
+      }
+    }
+    if (clean.endsWith('[]')) return clean.slice(0, -2).trim();
+  }
+  return '';
+}
+
+function collectFnBodyCallsAndDirectEffects(fn, typeById, fnById, pkgExportById) {
   const calls = new Set(Array.isArray(fn.directCalls) ? fn.directCalls : []);
   const direct = new Set();
-  if (fn.needsEnv) {
-    direct.add('heap_alloc');
-    direct.add('gc_touch');
-  }
   const addAlloc = () => {
     direct.add('heap_alloc');
     direct.add('gc_touch');
+  };
+  if (typeof fn.id === 'string' && fn.id.startsWith('extern:') && !pkgExportById.has(fn.id)) {
+    direct.add('host_io');
+  }
+  if (fn.needsEnv || (Array.isArray(fn.ownEnvSlots) && fn.ownEnvSlots.length > 0)) {
+    addAlloc();
+  }
+  const recordTarget = (target) => {
+    if (typeof target !== 'string' || !target) return;
+    if (target.startsWith('extern:')) {
+      if (pkgExportById.has(target)) calls.add(target);
+      else direct.add('host_io');
+    } else if (!target.startsWith('builtin:')) {
+      calls.add(target);
+    }
   };
   const walk = (node) => {
     if (!node || typeof node !== 'object') return;
@@ -738,44 +851,77 @@ function collectFnBodyCallsAndDirectEffects(fn, typeById) {
       return;
     }
     const kind = node.kind;
-    if ((kind === 'call' || kind === 'method_call' || kind === 'super_method' || kind === 'new_obj') && typeof node.target === 'string') {
-      if (node.target.startsWith('builtin:console.')) {
-        direct.add('host_io');
-      } else if (node.target === 'builtin:String' || node.target === 'builtin:stringViewLossy' || node.target === 'builtin:Error') {
-        addAlloc();
-      } else if (!node.target.startsWith('builtin:')) {
-        calls.add(node.target);
-      }
-    }
-    if (kind === 'new_obj') {
-      const td = typeById.get(node.target);
-      if (!td || td.kind !== 'value') addAlloc();
+    if (kind === 'throw') {
+      direct.add('gc_touch');
     } else if (
-      kind === 'arr_lit' || kind === 'map_new' || kind === 'set_new' ||
-      kind === 'closure' || kind === 'alloc_closure' || kind === 'str_concat' ||
-      kind === 'template_lit' || kind === 'obj_lit' || kind === 'spread' || kind === 'value_box'
+      kind === 'for' || kind === 'while' || kind === 'do_while' ||
+      kind === 'for_of' || kind === 'ecs_for_query'
     ) {
+      if (node.freshEnv) addAlloc();
+      if (kind === 'for_of' && node.expr && isMapOrSetType(node.expr.type)) addAlloc();
+    } else if (kind === 'var') {
+      if (node.expr && isValueStructType(node.expr.type, typeById) && isManagedHeapRefType(node.type, typeById)) {
+        addAlloc();
+      }
+    } else if (kind === 'return') {
+      if (node.expr && isValueStructType(node.expr.type, typeById) && isManagedHeapRefType(fn.returnType, typeById)) {
+        addAlloc();
+      }
+    } else if (kind === 'new') {
+      recordTarget(node.target);
+      const typeId = node.ownerType || node.type || '';
+      const td = typeById.get(typeId);
+      if (!td || (td.kind !== 'value' && td.kind !== 'component')) addAlloc();
+    } else if (kind === 'array_lit' || kind === 'tuple_lit' || kind === 'object_lit' || kind === 'closure') {
       addAlloc();
-    } else if (kind === 'arr_op' && ALLOC_ARR_OPS.has(node.op)) {
+    } else if (kind === 'fn_ref') {
       addAlloc();
-    } else if (kind === 'str_op' && ALLOC_STR_OPS.has(node.op)) {
-      addAlloc();
+      recordTarget(node.target);
+    } else if (kind === 'call') {
+      recordTarget(node.target);
+      if (node.name === 'String') addAlloc();
+      const callee = fnById.get(node.target);
+      if (callee && Array.isArray(callee.captures) && callee.captures.length > 0) addAlloc();
+    } else if (kind === 'method_call' || kind === 'super_method' || kind === 'super_ctor') {
+      recordTarget(node.target);
+    } else if (kind === 'arr_op') {
+      if (ALLOC_ARR_OPS.has(node.op)) addAlloc();
+      else if (node.op === 'fill' && Array.isArray(node.args) && node.args[0] && isManagedHeapRefType(node.args[0].type, typeById)) {
+        direct.add('gc_touch');
+      }
     } else if (kind === 'map_op' && ALLOC_MAP_OPS.has(node.op)) {
       addAlloc();
     } else if (kind === 'set_op' && ALLOC_SET_OPS.has(node.op)) {
       addAlloc();
-    } else if (kind === 'string_view' && node.op === 'lossy') {
+    } else if (kind === 'str_op' && ALLOC_STR_OPS.has(node.op)) {
       addAlloc();
-    } else if (kind === 'for_of' && typeof node.expr?.type === 'string' && /^(?:Map|Set)</.test(node.expr.type)) {
+    } else if (kind === 'string_view' && (node.op === 'from_string_lossy' || node.op === 'to_string')) {
       addAlloc();
-    } else if (kind === 'throw') {
-      direct.add('gc_touch');
-    } else if (kind === 'field_set') {
-      const vt = String(node.value?.type ?? node.expr?.type ?? '');
-      if (vt && !PRIMITIVE_SCALAR_TYPES.has(vt) && !vt.startsWith('Handle<')) {
-        direct.add('gc_touch');
+    } else if (kind === 'prop_set') {
+      if (node.receiver && isManagedHeapRefType(node.receiver.type, typeById)) {
+        const fieldTy = resolveFieldTypeOnReceiver(node.receiver.type, node.name, typeById);
+        const rhsTy = node.right?.type ?? '';
+        if (isManagedHeapRefType(fieldTy, typeById) || isManagedHeapRefType(rhsTy, typeById)) {
+          direct.add('gc_touch');
+        }
       }
-    } else if (kind === 'console_log' || kind === 'host_call') {
+    } else if (kind === 'elem_set') {
+      if (node.receiver) {
+        const elemTy = resolveContainerElemType(node.receiver.type);
+        const rhsTy = node.right?.type ?? '';
+        if (isManagedHeapRefType(elemTy, typeById) || isManagedHeapRefType(rhsTy, typeById)) {
+          direct.add('gc_touch');
+        }
+      }
+    } else if (kind === 'cast') {
+      if (node.left && isValueStructType(node.left.type, typeById) && isManagedHeapRefType(node.type, typeById)) {
+        addAlloc();
+      }
+    } else if (kind === 'assign') {
+      if (node.left && node.right && isValueStructType(node.right.type, typeById) && isManagedHeapRefType(node.left.type, typeById)) {
+        addAlloc();
+      }
+    } else if (kind === 'seq' && typeof node.op === 'string' && node.op.startsWith('console.')) {
       direct.add('host_io');
     }
     for (const v of Object.values(node)) walk(v);
@@ -827,7 +973,7 @@ export function evaluateHirEffectPolicies(hirProgram, rawPolicies = [], loadedPk
   }
 
   for (const fn of fns) {
-    const { calls, direct } = collectFnBodyCallsAndDirectEffects(fn, typeById);
+    const { calls, direct } = collectFnBodyCallsAndDirectEffects(fn, typeById, fnById, pkgExportById);
     const pkgInfo = pkgExportById.get(fn.id);
     if (pkgInfo) {
       for (const e of pkgInfo.effects) direct.add(e);

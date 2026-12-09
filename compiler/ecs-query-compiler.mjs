@@ -492,8 +492,8 @@ export function checkHirQueryRowNonEscape(hirProgram) {
       inspectExpr(expr.left, rowVars, false);
       inspectExpr(expr.right, rowVars, false);
       inspectExpr(expr.cond, rowVars, false);
-      inspectExpr(expr.thenExpr, rowVars, false);
-      inspectExpr(expr.elseExpr, rowVars, false);
+      inspectExpr(expr.then ?? expr.thenExpr, rowVars, false);
+      inspectExpr(expr.else ?? expr.elseExpr, rowVars, false);
       inspectExpr(expr.receiver, rowVars, false);
       for (const a of expr.args ?? []) inspectExpr(a, rowVars, false);
     };
@@ -518,21 +518,21 @@ export function checkHirQueryRowNonEscape(hirProgram) {
         }
         if (scopedRows.size === 0) {
           inspectStmts(st.body, scopedRows);
-          inspectStmts(st.thenStmts, scopedRows);
-          inspectStmts(st.elseStmts, scopedRows);
+          inspectStmts(st.then ?? st.thenStmts, scopedRows);
+          inspectStmts(st.else ?? st.elseStmts, scopedRows);
           inspectStmts(st.tryBody, scopedRows);
           inspectStmts(st.catchBody, scopedRows);
-          inspectStmts(st.finallyBody, scopedRows);
+          inspectStmts(st.finally ?? st.finallyBody, scopedRows);
           for (const sc of st.cases ?? []) inspectStmts(sc.body, scopedRows);
           continue;
         }
         if (st.kind === 'var') {
           if (isRowExpr(st.expr, scopedRows)) {
-            scopedRows.add(st.name);
+            report(rowExprName(st.expr, scopedRows), 'local alias binding', st.span);
           } else {
-            scopedRows.delete(st.name);
             inspectExpr(st.expr, scopedRows, false);
           }
+          if (st.name) scopedRows.delete(st.name);
           continue;
         }
         if (st.kind === 'return') {
@@ -548,11 +548,11 @@ export function checkHirQueryRowNonEscape(hirProgram) {
         inspectExpr(st.update, scopedRows, false);
         if (st.init) inspectStmts([st.init], scopedRows);
         inspectStmts(st.body, scopedRows);
-        inspectStmts(st.thenStmts, scopedRows);
-        inspectStmts(st.elseStmts, scopedRows);
+        inspectStmts(st.then ?? st.thenStmts, scopedRows);
+        inspectStmts(st.else ?? st.elseStmts, scopedRows);
         inspectStmts(st.tryBody, scopedRows);
         inspectStmts(st.catchBody, scopedRows);
-        inspectStmts(st.finallyBody, scopedRows);
+        inspectStmts(st.finally ?? st.finallyBody, scopedRows);
         for (const sc of st.cases ?? []) {
           inspectExpr(sc.test, scopedRows, false);
           inspectStmts(sc.body, scopedRows);

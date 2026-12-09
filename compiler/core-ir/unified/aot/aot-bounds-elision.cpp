@@ -13,6 +13,10 @@ bool isEligibleIndexType(llvm::StringRef ty) {
   return ty == "u32" || ty == "usize" || ty == "i32";
 }
 
+bool isStrictSpanType(llvm::StringRef ty) {
+  return !isUnionType(ty) && isSpanType(ty);
+}
+
 bool isPureScalarElemType(llvm::StringRef elemTy) {
   std::string t = elemTy.trim().str();
   if (t.empty() || isUnionType(t) || t == "string" || t == "unknown" || t == "any") return false;
@@ -267,9 +271,9 @@ void collectIndexedViewsStmts(const std::vector<HirStmt> &stmts, llvm::StringRef
 } // namespace
 
 bool isLengthInvariantBorrowViewType(llvm::StringRef ty) {
-  std::string base = stripNullish(ty);
-  return isReadSpanType(base) || isMutSpanType(base) ||
-         isStorageReadBufferType(base) || isStorageBufferType(base);
+  if (isUnionType(ty)) return false;
+  return isReadSpanType(ty) || isMutSpanType(ty) ||
+         isStorageReadBufferType(ty) || isStorageBufferType(ty);
 }
 
 bool isVarAssignedOrCapturedInStmts(llvm::StringRef varName, const std::vector<HirStmt> &stmts) {
@@ -335,8 +339,9 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
     if (!vb || !vb->isConst || vb->isCaptured || !isLengthInvariantBorrowViewType(vb->type)) {
       return false;
     }
-    if (!isSpanType(stripNullish(vb->type))) return false; // CPU AOT spans (`ReadSpan`/`Span`)
+    if (!isStrictSpanType(vb->type)) return false; // CPU AOT non-nullish spans (`ReadSpan`/`Span`)
     if (isVarShadowedInStmts(viewVar, s.body)) return false;
+    if (bodyWritesViewIndex(viewVar, init.name, s.body) && !isMutSpanType(vb->type)) return false;
     out.boundIsViewLength = true;
     out.boundViewVar = viewVar;
     out.boundViewType = vb->type;
@@ -353,8 +358,9 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
     const auto *nb = fl.lookupBinding(boundVarExpr->name);
     if (nb && nb->isConst && !nb->isCaptured && !nb->lengthOfView.empty()) {
       const auto *vb = fl.lookupBinding(nb->lengthOfView);
-      if (vb && vb->isConst && !vb->isCaptured && isSpanType(stripNullish(vb->type)) &&
-          !isVarShadowedInStmts(nb->lengthOfView, s.body)) {
+      if (vb && vb->isConst && !vb->isCaptured && isStrictSpanType(vb->type) &&
+          !isVarShadowedInStmts(nb->lengthOfView, s.body) &&
+          (!bodyWritesViewIndex(nb->lengthOfView, init.name, s.body) || isMutSpanType(vb->type))) {
         out.boundIsViewLength = true;
         out.boundViewVar = nb->lengthOfView;
         out.boundViewType = vb->type;
@@ -363,16 +369,17 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
     }
   }
 
-  // Case 4c: `i < K` where `K` is a compile-time non-negative constant (preheader proves K <= view.length).
+  // Case 4c: `i < K` where `K` is a compile-time constant with `initConst < K`
+  // (skip 0-trip constant loops; preheader proves `K <= view.length` on non-nullish spans).
   int64_t boundConst = 0;
-  if (tryExtractConstIntExpr(rhs, fl, boundConst) && boundConst >= 0) {
+  if (tryExtractConstIntExpr(rhs, fl, boundConst) && boundConst > initConst && boundConst >= 0) {
     if (init.type == "i32" && boundConst > std::numeric_limits<int32_t>::max()) return false;
     if (init.type == "u32" && boundConst > 0xFFFFFFFFLL) return false;
     std::set<std::string> candidateViews;
     collectIndexedViewsStmts(s.body, init.name, candidateViews);
     for (const auto &vName : candidateViews) {
       const auto *vb = fl.lookupBinding(vName);
-      if (!vb || !vb->isConst || vb->isCaptured || !isSpanType(stripNullish(vb->type))) continue;
+      if (!vb || !vb->isConst || vb->isCaptured || !isStrictSpanType(vb->type)) continue;
       if (isVarShadowedInStmts(vName, s.body)) continue;
       out.constBoundViews.push_back({vName, vb->type});
     }
@@ -555,7 +562,7 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
 
     // If loop writes `view[i]`, verify mutability once in preheader when trip count > 0.
     bool writesView = bodyWritesViewIndex(plan.boundViewVar, plan.indexVar, s.body);
-    bool isWritable = isMutSpanType(stripNullish(plan.boundViewType));
+    bool isWritable = isMutSpanType(plan.boundViewType);
     if (writesView) {
       auto hasTrip = mlir::arith::CmpIOp::create(
           mb.b, loc(), mlir::arith::CmpIPredicate::ult,
@@ -628,7 +635,7 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     ctx.elemType = unwrapViewElemType(vTy);
     ctx.indexVar = plan.indexVar;
     ctx.start32 = start32;
-    ctx.isWritable = isMutSpanType(stripNullish(vTy));
+    ctx.isWritable = isMutSpanType(vTy);
     ctxs.push_back(std::move(ctx));
   }
 

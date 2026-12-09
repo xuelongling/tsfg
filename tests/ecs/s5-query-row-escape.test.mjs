@@ -139,6 +139,18 @@ export function badSpread(q: Query<[Read<Pos>, Write<Vel>]>): void {
 }
 `,
     },
+    {
+      name: 'local alias binding',
+      code: `${COMP_HEADER}
+@system
+export function badAlias(q: Query<[Write<Pos>, Read<Vel>]>): void {
+  for (const [p, v] of q) {
+    const alias = p;
+    alias.x = alias.x + v.vx;
+  }
+}
+`,
+    },
   ];
 
   const lsp = new TsfgLspServer();
@@ -206,13 +218,14 @@ test('S5 ecs-query-compiler.mjs mirrors r10-query-row-escape on canonical HIR fo
   ]);
   assert.equal(validateHirQueryRowNonEscape(goodProg).ok, true);
 
-  // 5 negative HIR cases
+  // 6 negative HIR cases (incl. local alias binding matching tsfg-frontend borrow/escape_check.go)
   const badPrograms = [
     ['outer var', makeSys('badOuter', [{ kind: 'expr', expr: { kind: 'assign', left: { kind: 'local', name: 'out' }, right: { kind: 'local', name: 'p' } } }])],
     ['return', makeSys('badRet', [{ kind: 'return', expr: { kind: 'local', name: 'p' } }])],
     ['closure capture', makeSys('badCap', [{ kind: 'expr', expr: { kind: 'closure', target: 'fn:/src/ecs.ts:badCap$c0' } }], [{ id: 'fn:/src/ecs.ts:badCap$c0', parentFnId: 'fn:/src/ecs.ts:badCap', captures: [{ name: 'p' }], body: [] }])],
     ['fn arg', makeSys('badArg', [{ kind: 'expr', expr: { kind: 'call', target: 'fn:/src/ecs.ts:sink', args: [{ kind: 'local', name: 'p' }] } }])],
     ['object spread', makeSys('badSpread', [{ kind: 'expr', expr: { kind: 'object_lit', props: [{ name: '...spread', value: { kind: 'spread', left: { kind: 'local', name: 'p' } } }] } }])],
+    ['local alias', makeSys('badAlias', [{ kind: 'var', name: 'alias', expr: { kind: 'local', name: 'p' } }])],
   ];
 
   for (const [label, prog] of badPrograms) {

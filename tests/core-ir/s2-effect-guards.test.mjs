@@ -33,6 +33,7 @@ import {
   loadLocalPackage,
   sealLocalPackage,
 } from '../../tooling/project-and-pkg.mjs';
+import { evaluateHirEffectPolicies } from '../../tooling/project/manifest.mjs';
 import { TsfgLspServer } from '../../tooling/lsp/tsfg-lsp.mjs';
 import { TsLiveHotReloadSession } from '../../tooling/compiler-service/ts-live-hot-reload.mjs';
 
@@ -637,4 +638,66 @@ export function touchBox(x: i32): i32 {
     await session.stop();
     await rm(workDir, { recursive: true, force: true });
   }
+});
+
+test('S2 Shortest Violation Call Chain: evaluateHirEffectPolicies reports 2-hop entry -> mid on canonical HIR direct hits', () => {
+  const src = `
+class Node {
+  next: Node | null = null;
+}
+
+function deepAlloc(x: i32): i32 {
+  const d: i32[] = [x, 9];
+  return d[0];
+}
+function midAlloc(x: i32): i32 {
+  const m: i32[] = [1, 2];
+  return m[0] + deepAlloc(x);
+}
+export function entryAlloc(x: i32): i32 {
+  return midAlloc(x);
+}
+
+function deepIo(x: i32): i32 {
+  console.warn("deep");
+  return x;
+}
+function midIo(x: i32): i32 {
+  console.log("mid");
+  return deepIo(x);
+}
+export function entryIo(x: i32): i32 {
+  return midIo(x);
+}
+
+function deepGc(n: Node, m: Node): i32 {
+  n.next = m;
+  return 1;
+}
+function midGc(n: Node, m: Node): i32 {
+  n.next = m;
+  return deepGc(n, m);
+}
+export function entryGc(n: Node, m: Node): i32 {
+  return midGc(n, m);
+}
+`;
+  const resp = runFrontendHirFiles([{ path: '/src/main.ts', content: src }], '/src/main.ts');
+  assert.equal(resp.status, 'ok', JSON.stringify(resp.diagnostics));
+
+  const violations = evaluateHirEffectPolicies(resp.program, [
+    { entry: 'entryAlloc', forbid: ['heap_alloc'] },
+    { entry: 'entryIo', forbid: ['host_io'] },
+    { entry: 'entryGc', forbid: ['gc_touch'] },
+  ]);
+  const byEntry = new Map(violations.map((v) => [v.entry, v]));
+
+  assert.equal(byEntry.get('entryAlloc')?.code, 'r03-effect-no-alloc');
+  assert.deepEqual(byEntry.get('entryAlloc')?.callChain, ['entryAlloc', 'midAlloc']);
+
+  assert.equal(byEntry.get('entryIo')?.code, 'r03-effect-no-host-io');
+  assert.deepEqual(byEntry.get('entryIo')?.callChain, ['entryIo', 'midIo']);
+
+  assert.equal(byEntry.get('entryGc')?.code, 'r03-effect-no-gc');
+  assert.deepEqual(byEntry.get('entryGc')?.callChain, ['entryGc', 'midGc']);
 });
