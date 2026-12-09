@@ -3,7 +3,7 @@
 # Phase 2：`typescript` 与 `tcfg` 双仓静态安全门禁协同落地（S2、S5）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md)
-状态：in-progress（`typescript` 前端 Wave A 进行中，`tcfg` Wave B 待前端验收后衔接）
+状态：done（`typescript` 前端 `3ed5f9c` 与 `tcfg` Wave B `aaf9a13` → `c46ab97` 均独立评审通过并推送 `origin/dev`）
 涉及仓库：`typescript`（`dev`，基线 `6fb9e1c1db`）、`tcfg`（`dev`）
 
 ## 1. 上游 `typescript` 前端实现（S2-FE + S5-FE）
@@ -23,18 +23,18 @@
 
 - **前置依赖**：`S2-FE` 验收通过并产出新版 `tsfg-frontend.exe`。
 - **任务清单**：
-  - [ ] `compiler/stdlib/tsfg-prelude.{d.ts,mjs}`：与 `typescript` `prelude.go` 逐声明同步，通过 `tests/devtools/module-graph-and-prelude-parity.test.mjs`
-  - [ ] `tooling/project/{manifest,packager}.mjs`：支持 `tsfg.project.json` 可选 `"effectPolicies"`；在 `.tpkg` 导出清单持久化已验证导出函数效果集并支持跨包传递性校验
-  - [ ] `tooling/compiler-service/{hir-contract-diff,live-reload-session}.mjs`：热更补丁突破既有 `Published Call Contract` 效果上界时在预检阶段拒绝发布并保留旧版本
-  - [ ] 回归测试：`node --test tests/devtools/module-graph-and-prelude-parity.test.mjs tests/core-ir/*.test.mjs tests/devtools/*.test.mjs tests/hot-reload/*.test.mjs`，核验 `@no_gc @no_host_io` 1,000 次执行 `GenGc` 分配增量为 `0`
-  - [ ] `@verifier [verified]` 后合入 `tcfg` `dev`、推送 `origin/dev` 并记录双仓 commit OID
+  - [x] `compiler/stdlib/tsfg-prelude.{d.ts,mjs}`：与 `typescript` `prelude.go` 逐声明同步，通过 `tests/devtools/module-graph-and-prelude-parity.test.mjs`
+  - [x] `tooling/project/{manifest,packager,build-cache,dependency-graph,hir-materializer}.mjs`：支持 `tsfg.project.json` 可选 `"effectPolicies"`（含最短调用链诊断）；在 `.tpkg` 导出清单持久化已验证导出函数效果集并支持跨包传递性校验
+  - [x] `tooling/compiler-service/{hir-contract-diff,live-reload-session}.mjs`：热更补丁突破既有 `Published Call Contract` 效果上界时在预检阶段拒绝发布并保留旧版本
+  - [x] 回归测试：`tests/devtools/module-graph-and-prelude-parity.test.mjs` + `tests/core-ir/s2-effect-guards.test.mjs` 全绿，核验 `@no_gc @no_host_io` 1,000 次执行在 VM 与 AOT 双后端 `GenGc` 分配增量均为 `0`
+  - [x] `@verifier [verified]`（#38，`aaf9a13`）后合入 `tcfg` `dev`（`c46ab97`）、推送 `origin/dev` 并记录双仓 commit OID（`typescript` `3ed5f9c` / `tcfg` `c46ab97`）
 
 ## 3. `tcfg` 仓 Wave B — S5 联动（S5-TCFG）
 
 - **前置依赖**：`S5-FE`、`S2-TCFG` 与 `S4` 全部落地。
 - **任务清单**：
-  - [ ] `compiler/core-ir/unified/bytecode/bc-lower-builtins.cpp` 与 `unified/aot/aot-stdlib-calls.cpp`：`assertNever` 双后端统一降级为零堆分配 `TSFG_TRAP_NARROW`（`r01-t-narrow`）不可达陷门
-  - [ ] `compiler/core-ir/unified/aot/aot-array-ops.cpp`（必要时拆分 `aot-bounds-elision.cpp` 并同步 `CMakeLists.txt`、`sources.json`、`eng/build-inputs.json`）与 `compiler/ecs-query-compiler.mjs`：严格满足 5 项完备静态条件的精确单位步长 `+1` 循环消除 `view[i]` 单次迭代越界分支，100% 保留 `Semantic Fuel` 与 `i32` 非溢出预头守卫
-  - [ ] `compiler/ecs-query-compiler.mjs`：配合前端 `r10-query-row-escape` 护栏确保 `Query` 行视图非逃逸语义闭环
-  - [ ] 双后端差分与负例验收：`node --test tests/devtools/module-graph-and-prelude-parity.test.mjs tests/diff/*.test.mjs tests/ecs/*.test.mjs tests/acceptance/*.test.mjs`，验证单位步长循环在 LLVM IR 消除重复边界检查且空切片/单元素/16,384 元素与 VM 返回值及 `fuelConsumed` 一致，非单位步长（`i += 2`）与 `view[i + 1]` 越界在同一步触发 `r01-t-bounds`
-  - [ ] `@verifier [verified]` 后合入 `tcfg` `dev`、推送 `origin/dev` 并回收工作树
+  - [x] `compiler/core-ir/unified/bytecode/bc-lower-builtins.cpp` 与 `unified/aot/aot-stdlib-calls.cpp`：`assertNever` 双后端统一降级为零堆分配 `TSFG_TRAP_NARROW`（`r01-t-narrow`）不可达陷门
+  - [x] `compiler/core-ir/unified/aot/aot-bounds-elision.{h,cpp}`（已同步登记 `sources.json` 与 `eng/build-inputs.json`）与 `compiler/ecs-query-compiler.mjs`：严格满足 5 项完备静态条件的精确单位步长 `+1` 循环消除 `view[i]` 单次迭代越界分支，拒绝可空/联合 Span 与零行程常量循环，100% 保留 `Semantic Fuel` 与 `i32` 非溢出预头守卫
+  - [x] `compiler/ecs-query-compiler.mjs`：镜像前端 `r10-query-row-escape` 护栏（含局部别名逃逸拦截）确保 `Query` 行视图非逃逸语义闭环
+  - [x] 双后端差分与负例验收：`tests/diff/s5-ergonomics-and-bounds-elision.test.mjs`、`tests/ecs/s5-query-row-escape.test.mjs` 与 S1–S5 组合 28/28 全绿，验证单位步长循环在 LLVM IR 消除重复边界检查且空切片/单元素/16,384 元素与 VM 返回值及 `fuelConsumed` 一致，非单位步长（`i += 2`）与 `view[i + 1]` 越界在同一步触发 `r01-t-bounds`
+  - [x] `@verifier [verified]`（#38，`aaf9a13`）后合入 `tcfg` `dev`（`c46ab97`）、推送 `origin/dev` 并回收 `s2-s5-tcfg` 工作树
