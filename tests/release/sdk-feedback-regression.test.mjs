@@ -904,6 +904,42 @@ export function logicalAssignShortCircuit(): i32 {
     assert.equal(rCycAot.json?.status, 'trap');
     assert.equal(rCycVm.json?.code, 'r01-t-tdz');
     assert.equal(rCycAot.json?.code, 'r01-t-tdz');
+
+    // 20. Round-10 P0-3: AOT finally executes with clean exception state and restores pending exception on normal completion (or overrides on return/throw)
+    const finExcSrc = `
+let seq: i32 = 0;
+function step(n: i32): i32 { seq = seq * 10 + n; return seq; }
+export function nestedFinally(): i32 {
+  seq = 0;
+  try {
+    try { step(1); throw 0; } finally { step(2); }
+  } catch (e) { step(3); } finally { step(4); }
+  return seq;
+}
+export function catchThrowFinally(): i32 {
+  seq = 0;
+  try {
+    try { step(1); throw 10; } catch (e) { step(2); throw 20; } finally { step(3); }
+  } catch (e2) { step(4); }
+  return seq;
+}
+export function finallyOverridesThrow(): i32 {
+  seq = 0;
+  try { step(1); throw 99; } finally { step(2); return seq; }
+}
+`;
+    for (const [entry, expected] of [
+      ['nestedFinally', 1234],
+      ['catchThrowFinally', 1234],
+      ['finallyOverridesThrow', 12],
+    ]) {
+      const vmRes = await runTsOnR05ZigVm(finExcSrc, { entry });
+      const aotRes = await runTsOnWindowsAot(finExcSrc, { entry, emitPdb: false });
+      assert.equal(vmRes.result.status, 'ok', `VM ${entry}: ${JSON.stringify(vmRes.result)}`);
+      assert.equal(aotRes.result.status, 'ok', `AOT ${entry}: ${JSON.stringify(aotRes.result)}`);
+      assert.equal(vmRes.result.i32, expected, `VM ${entry}`);
+      assert.equal(aotRes.result.i32, expected, `AOT ${entry}`);
+    }
   } finally {
     rmSync(workDir, { recursive: true, force: true });
   }

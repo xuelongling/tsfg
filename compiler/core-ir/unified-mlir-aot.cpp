@@ -1301,6 +1301,8 @@ struct MlirModuleBuilder {
       uint32_t c = 0;
       if (s.kind == "var") c++;
       if (s.hasCatch && !s.catchVar.empty()) c++;
+      if (s.kind == "try" && !s.finallyBody.empty()) c += 2 + 2 * countVarsInStmts(s.finallyBody);
+      if (s.freshEnv) c += 2;
       if (s.kind == "for_of" || s.kind == "ecs_for_query") c += 4;
       if (s.init) c += countVarsInStmt(*s.init);
       c += countVarsInStmts(s.thenStmts);
@@ -1346,7 +1348,7 @@ struct MlirModuleBuilder {
         c += countExprsInStmts(cs.body);
       }
       c += countExprsInStmts(s.catchBody);
-      c += countExprsInStmts(s.finallyBody);
+      c += 3 * countExprsInStmts(s.finallyBody);
       return c;
     }
 
@@ -5781,24 +5783,40 @@ struct MlirModuleBuilder {
           if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), afterBlk);
         }
 
-        if (s.hasCatch && catchBlk) {
-          mb.b.setInsertionPointToStart(catchBlk);
-          BoxedVal excVal;
+        auto emitTakeExc = [&]() -> BoxedVal {
           if (mb.isTsfgRt) {
             if (mb.isWin64) {
               mb.callVoid("tsfg_rt_take_exc", {tmpValBuf, engArg});
-              excVal = mb.loadTsfgVal(tmpValBuf);
+              return mb.loadTsfgVal(tmpValBuf);
+            }
+            return mb.unpackSysvTsfgVal(mb.callRet("tsfg_rt_take_exc", mb.sysvPairTy, {engArg}));
+          }
+          return {mb.callRet("tsfg_eng_take_exc_tag", mb.i16Ty, {engArg}),
+                  mb.callRet("tsfg_eng_take_exc_payload", mb.i64Ty, {engArg})};
+        };
+        auto emitRestoreExc = [&](BoxedVal v) {
+          if (mb.isTsfgRt) {
+            if (mb.isWin64) {
+              mb.storeTsfgVal(tmpValBuf, v);
+              mb.callVoid("tsfg_rt_throw", {engArg, tmpValBuf});
             } else {
-              excVal = mb.unpackSysvTsfgVal(mb.callRet("tsfg_rt_take_exc", mb.sysvPairTy, {engArg}));
+              auto [lo, hi] = mb.packSysvTsfgVal(v);
+              mb.callVoid("tsfg_rt_throw", {engArg, lo, hi});
             }
           } else {
-            excVal = {mb.callRet("tsfg_eng_take_exc_tag", mb.i16Ty, {engArg}),
-                      mb.callRet("tsfg_eng_take_exc_payload", mb.i64Ty, {engArg})};
+            mb.callVoid("tsfg_eng_throw", {engArg, v.tag, v.pay});
           }
+        };
+
+        if (s.hasCatch && catchBlk) {
+          mb.b.setInsertionPointToStart(catchBlk);
+          BoxedVal excVal = emitTakeExc();
           auto *rethrowFinBlk = hasFin ? createBlock() : nullptr;
           if (hasFin) tryStack.push_back({rethrowFinBlk, &s.finallyBody, spanScopes.size()});
           pushScope();
-          if (!s.catchVar.empty()) {
+          if (s.captured && s.envSlot >= 0) {
+            emitEnvStore(0, s.envSlot, excVal, true);
+          } else if (!s.catchVar.empty()) {
             auto cSlot = allocLocalSlot(s.catchType);
             storeSlot(cSlot, excVal);
             scopes.back()[s.catchVar] = cSlot;
@@ -5812,10 +5830,14 @@ struct MlirModuleBuilder {
           }
           if (rethrowFinBlk) {
             mb.b.setInsertionPointToStart(rethrowFinBlk);
+            BoxedVal pendingExc = emitTakeExc();
+            auto savedExcSlot = allocLocalSlot("unknown");
+            storeSlot(savedExcSlot, pendingExc);
             pushScope();
             lowerStmts(s.finallyBody);
             popScope();
             if (!isTerminated()) {
+              emitRestoreExc(loadSlot(savedExcSlot));
               mlir::Block *outerDest = exitBlk;
               size_t outerDepth = 0;
               for (auto it = tryStack.rbegin(); it != tryStack.rend(); ++it) {
@@ -5827,10 +5849,14 @@ struct MlirModuleBuilder {
           }
         } else if (hasFin && catchBlk) {
           mb.b.setInsertionPointToStart(catchBlk);
+          BoxedVal pendingExc = emitTakeExc();
+          auto savedExcSlot = allocLocalSlot("unknown");
+          storeSlot(savedExcSlot, pendingExc);
           pushScope();
           lowerStmts(s.finallyBody);
           popScope();
           if (!isTerminated()) {
+            emitRestoreExc(loadSlot(savedExcSlot));
             mlir::Block *outerDest = exitBlk;
             size_t outerDepth = 0;
             for (auto it = tryStack.rbegin(); it != tryStack.rend(); ++it) {
