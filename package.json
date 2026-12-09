@@ -9,7 +9,6 @@
   },
   "packageManager": "pnpm@11.25.0",
   "scripts": {
-    "test:core-metadata": "node --test tests/r03/common-program-metadata-models.test.mjs",
     "test": "node --experimental-test-module-mocks --test tests/r00/*.test.mjs tests/r01/*.test.mjs",
     "test:product": "node --test tests/core-ir/*.test.mjs tests/abi/*.test.mjs tests/vm/*.test.mjs tests/aot/*.test.mjs tests/diff/*.test.mjs tests/hot-reload/*.test.mjs tests/ecs/*.test.mjs tests/gpu/*.test.mjs tests/devtools/*.test.mjs tests/release/*.test.mjs tests/acceptance/*.test.mjs",
     "test:acceptance": "node --test tests/acceptance/sdk-acceptance.test.mjs",

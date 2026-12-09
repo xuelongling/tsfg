@@ -1,97 +1,16 @@
 // SPDX-License-Identifier: MIT
-// R05 & R06 End-to-End Parity, Bytecode Fuzzing, and Superinstruction Measurement Suite:
-//   Real TypeScript Source -> Go Frontend -> HIR -> Core IR (tsfg-core-ir.exe)
-//     -> R05 Bytecode Lowering (bytecode-lower.mjs)
+// R05 & R06 End-to-End Parity, Bytecode Fuzzing, Language Edge Cases, and Superinstruction Measurement:
+//   Real TypeScript Source -> tsfg-frontend (--tsfg-hir-v1) -> tsfg-core-ir (--tsfg-unified-v1)
 //     -> Pre-Load Verifier + Zig Predecoded Register Interpreter (tsfg-vm.exe, unfused AND fused)
-//     === CommonCoreVm === Independent Semantic Oracle
+//     === Native Windows x64 AOT (`tsfg_runtime.lib`) === Independent Semantic Oracle
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { mkdir } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
-import path from 'node:path';
-import { resolveZigCacheEnv } from '../../compiler/tsfg-paths.mjs';
-import { canonical } from '../../compiler/identity.mjs';
-import { commonSourceFormatV3 } from '../../compiler/common-program-common.mjs';
-import { readCommonProgramFacts } from '../../compiler/common-program-facts.mjs';
-import { projectCommonProgram } from '../../compiler/common-program-hir.mjs';
-import { createCommonProgramPublication } from '../../compiler/common-program-analysis.mjs';
-import { emitCommonProgramCore } from '../../compiler/common-program-core.mjs';
-import { CommonCoreVm } from '../../compiler/common-vm.mjs';
-import { lowerCommonCoreToR05Bytecode } from '../../compiler/bytecode-lower.mjs';
-
-const FRONTEND_EXE = process.env.TSFG_FRONTEND_EXE ?? 'E:\\tsfg-artifacts\\r03-baseline\\tsfg-frontend-m24-8443e0f.exe';
-const CORE_EXE = process.env.TSFG_CORE_IR_EXE ?? 'E:\\tsfg-build\\mlir-sdk\\bin\\tsfg-core-ir.exe';
-const ZIG_EXE = process.env.TSFG_LOCKED_ZIG ?? 'E:\\tsfg-cache\\win-cache\\closures\\sha256\\a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85\\windows-x86_64-msvc\\zig\\zig.exe';
-const BUILD_DIR = process.env.TSFG_VM_BUILD_DIR ?? 'E:\\tsfg-build\\runtime';
-
-let cachedVmExe = null;
-async function ensureR05VmExe() {
-  if (cachedVmExe) return cachedVmExe;
-  const envExe = process.env.TSFG_VM_EXE ?? process.env.TSFG_R05_VM_EXE;
-  if (envExe && existsSync(envExe)) {
-    cachedVmExe = envExe;
-    return cachedVmExe;
-  }
-  await mkdir(BUILD_DIR, { recursive: true });
-  const exe = path.join(BUILD_DIR, 'tsfg-vm.exe');
-  if (existsSync(exe)) {
-    cachedVmExe = exe;
-    return cachedVmExe;
-  }
-  const res = spawnSync(ZIG_EXE, [
-    'build-exe', 'tsfg-vm-cli.zig',
-    '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto',
-    `-femit-bin=${exe}`,
-  ], { cwd: path.resolve('runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() });
-  assert.equal(res.status, 0, `zig build-exe r05-vm-cli failed:\n${res.stderr.toString('utf8')}`);
-  cachedVmExe = exe;
-  return exe;
-}
-
-function compileRawTsToCoreMlir(rawTs, exportedRootNames) {
-  const sha = (s) => createHash('sha256').update(Buffer.from(s, 'utf8')).digest('hex');
-  const pos = JSON.parse(readFileSync(new URL('../r03/common-program-positive.json', import.meta.url), 'utf8'));
-  const dts = pos.payload.files.find((f) => f.path.endsWith('.d.ts'));
-  const req = {
-    family: 'tsfg.program-facts-request-candidate',
-    version: commonSourceFormatV3.version,
-    schemaHash: commonSourceFormatV3.schemaHash,
-    input: {
-      sourceRoot: '/src',
-      rootFile: '/src/main.ts',
-      files: [
-        { path: '/src/main.ts', content: rawTs, sha256: sha(rawTs) },
-        { path: dts.path, content: dts.content, sha256: dts.sha256 },
-      ],
-      declarations: pos.payload.declarations,
-      config: pos.payload.config,
-      target: pos.payload.target,
-      compilationClosure: {
-        roots: [
-          ...exportedRootNames.map((name) => ({ kind: 'application', sourcePath: '/src/main.ts', name })),
-          { kind: 'module-initialization', sourcePath: '/src/main.ts', name: '$moduleInit' },
-        ],
-        requiredRoots: [],
-      },
-      hostImports: [],
-    },
-  };
-  const fe = spawnSync(FRONTEND_EXE, ['--program-facts-io-v3'], {
-    input: Buffer.from(canonical(req) + '\n', 'utf8'), windowsHide: true, maxBuffer: 32 * 1024 * 1024,
-  });
-  assert.equal(fe.status, 0, `Go frontend failed:\n${fe.stderr.toString('utf8')}`);
-  const facts = readCommonProgramFacts(fe.stdout);
-  const hir = projectCommonProgram(facts);
-  const pub = createCommonProgramPublication(hir);
-  const core = emitCommonProgramCore(hir, pub, { targets: [] });
-  const canon = spawnSync(CORE_EXE, ['--common-program', '--canonicalize'], {
-    input: Buffer.from(core, 'utf8'), windowsHide: true, maxBuffer: 64 * 1024 * 1024,
-  });
-  assert.equal(canon.status, 0, `--canonicalize failed:\n${canon.stderr.toString('utf8')}`);
-  return canon.stdout.toString('utf8');
-}
+import {
+  compileTsSourceToR05Bytecode,
+  ensureR05VmBinary,
+} from '../../compiler/ts-driver.mjs';
+import { runTsOnWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
 
 function runZigVm(vmExe, tbcBytes, args) {
   const res = spawnSync(vmExe, args, { input: tbcBytes, windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
@@ -99,8 +18,8 @@ function runZigVm(vmExe, tbcBytes, args) {
   return { status: res.status, stderr: res.stderr.toString('utf8').trim(), stdout: res.stdout.toString('utf8').trim() };
 }
 
-test('R05 E2E: Real TypeScript -> Go Frontend -> Core IR -> TSFGR05B -> Zig Predecoded VM (unfused === fused === CommonCoreVm === Oracle)', async () => {
-  const vmExe = await ensureR05VmExe();
+test('R05 E2E: Unified TypeScript -> TSFGR05B -> Zig Predecoded VM (unfused === fused === AOT === Oracle) + Fuzz', async () => {
+  const vmExe = await ensureR05VmBinary();
   const rawTs = `
 export function arraySpanCalc(idx: u32): i32 {
   const arr: i32[] = [10, 20, 30, 40];
@@ -129,44 +48,54 @@ export function sumLoop(n: i32): i32 {
 }
 `;
 
-  const mlir = compileRawTsToCoreMlir(rawTs, ['arraySpanCalc', 'divSafe', 'sumLoop']);
-  const lowered = lowerCommonCoreToR05Bytecode(mlir);
+  const lowered = compileTsSourceToR05Bytecode(rawTs, { entry: 'sumLoop' });
 
-  // 1. Standalone Zig pre-load verifier accepts lowered bytecode
+  // 1. Standalone Zig pre-load verifier accepts unified bytecode
   const ver = runZigVm(vmExe, lowered.bytes, ['--verify-only']);
-  assert.equal(ver.status, 0, `R05 verifier rejected lowered bytecode: ${ver.stderr}`);
+  assert.equal(ver.status, 0, `R05 verifier rejected bytecode: ${ver.stderr}`);
   const verJson = JSON.parse(ver.stdout);
   assert.equal(verJson.status, 'verified');
 
-  // 2. Compare unfused Zig VM === fused Zig VM === CommonCoreVm === Independent Oracle
-  const refVm = new CommonCoreVm(mlir);
+  // 2. Compare unfused Zig VM === fused Zig VM === Native AOT === Independent Oracle
   const sumIdx = lowered.exportsByName.get('sumLoop');
   const arrIdx = lowered.exportsByName.get('arraySpanCalc');
   const divIdx = lowered.exportsByName.get('divSafe');
+  assert.notEqual(sumIdx, undefined);
+  assert.notEqual(arrIdx, undefined);
+  assert.notEqual(divIdx, undefined);
 
   const uSum = JSON.parse(runZigVm(vmExe, lowered.bytes, ['--run', String(sumIdx), '--unfused', '--args', '50']).stdout);
   const fSum = JSON.parse(runZigVm(vmExe, lowered.bytes, ['--run', String(sumIdx), '--args', '50']).stdout);
-  const rSum = refVm.callExport('sumLoop', [50]);
+  const aotSum = await runTsOnWindowsAot(rawTs, { entry: 'sumLoop', args: ['50'], emitPdb: false });
   assert.equal(uSum.status, 'ok');
   assert.equal(uSum.i32, 1225);
   assert.equal(fSum.i32, uSum.i32);
   assert.equal(fSum.fuelConsumed, uSum.fuelConsumed);
-  assert.equal(rSum.i32, 1225);
+  assert.equal(aotSum.result.status, 'ok');
+  assert.equal(aotSum.result.i32, 1225);
 
   // Array + ReadSpan positive & OOB trap parity
   const arrOk = JSON.parse(runZigVm(vmExe, lowered.bytes, ['--run', String(arrIdx), '--args', '1']).stdout);
   assert.equal(arrOk.status, 'ok');
   assert.equal(arrOk.i32, 80); // (20 + 30) + 30 = 80
-  assert.equal(refVm.callExport('arraySpanCalc', [1]).i32, 80);
+  const aotArr = await runTsOnWindowsAot(rawTs, { entry: 'arraySpanCalc', args: ['1'], emitPdb: false });
+  assert.equal(aotArr.result.status, 'ok');
+  assert.equal(aotArr.result.i32, 80);
 
   const arrTrap = JSON.parse(runZigVm(vmExe, lowered.bytes, ['--run', String(arrIdx), '--args', '5']).stdout);
   assert.equal(arrTrap.status, 'trap');
   assert.equal(arrTrap.code, 'r01-t-bounds');
+  const aotArrTrap = await runTsOnWindowsAot(rawTs, { entry: 'arraySpanCalc', args: ['5'], emitPdb: false });
+  assert.equal(aotArrTrap.result.status, 'trap');
+  assert.equal(aotArrTrap.result.code, 'r01-t-bounds');
 
   // Div-zero trap + Fuel exhaustion trap parity
   const divTrap = JSON.parse(runZigVm(vmExe, lowered.bytes, ['--run', String(divIdx), '--args', '10,0']).stdout);
   assert.equal(divTrap.status, 'trap');
   assert.equal(divTrap.code, 'r01-t-divide-zero');
+  const aotDivTrap = await runTsOnWindowsAot(rawTs, { entry: 'divSafe', args: ['10', '0'], emitPdb: false });
+  assert.equal(aotDivTrap.result.status, 'trap');
+  assert.equal(aotDivTrap.result.code, 'r01-t-divide-zero');
 
   const fuelTrapU = JSON.parse(runZigVm(vmExe, lowered.bytes, ['--run', String(sumIdx), '--unfused', '--fuel', '10', '--args', '50']).stdout);
   const fuelTrapF = JSON.parse(runZigVm(vmExe, lowered.bytes, ['--run', String(sumIdx), '--fuel', '10', '--args', '50']).stdout);
@@ -182,7 +111,7 @@ export function sumLoop(n: i32): i32 {
   assert.equal(benchF.value, 19900);
   assert.ok(benchF.expandedBytes > 0);
 
-  // 4. 50-case CLI bytecode fuzz campaign (zero crashes, structured exit code 4 on corruption!)
+  // 4. 50-case CLI bytecode fuzz campaign (zero crashes, structured exit code 4 on corruption)
   let state = 0x12345678;
   const nextU32 = () => {
     state = (Math.imul(state ^ (state >>> 15), 0x85ebca6b) + 0xc2b2ae35) >>> 0;
@@ -194,5 +123,66 @@ export function sumLoop(n: i32): i32 {
     mutated[pos] ^= 1 << (nextU32() % 8);
     const fuzzRes = runZigVm(vmExe, mutated, ['--verify-only']);
     assert.equal(fuzzRes.status, 4, `corrupted bytecode fuzz #${i} must reject with exit 4, got ${fuzzRes.status}`);
+  }
+});
+
+test('R03-preserved language edge cases: short-circuit trap suppression, shadowing, closures, IEEE-754 floats, try/catch/finally (VM === AOT)', async () => {
+  const vmExe = await ensureR05VmBinary();
+  const edgeTs = `
+export function shortCircuitNoTrap(flag: bool, denom: i32): i32 {
+  const safe: bool = flag && ((100 / denom) > 1);
+  return safe ? 1 : 0;
+}
+
+export function blockShadowAndClosure(seed: i32): i32 {
+  let acc: i32 = seed;
+  {
+    const seed: i32 = 7;
+    const add = (x: i32): i32 => {
+      acc = acc + x + seed;
+      return acc;
+    };
+    add(3);
+  }
+  return acc + seed;
+}
+
+export function floatAndExceptionEdge(trigger: bool): i32 {
+  const negZero: f64 = -0.0;
+  const isZero: bool = (negZero === 0.0) && (1.0 / negZero < 0.0);
+  let score: i32 = isZero ? 10 : 0;
+  try {
+    if (trigger) {
+      throw 30;
+    }
+    score = score + 5;
+  } catch (e) {
+    if (e === 30) {
+      score = score + 30;
+    }
+  } finally {
+    score = score + 2;
+  }
+  return score;
+}
+`;
+
+  const lowered = compileTsSourceToR05Bytecode(edgeTs, { entry: 'shortCircuitNoTrap' });
+  const cases = [
+    { fn: 'shortCircuitNoTrap', args: ['false', '0'], expected: 0 },
+    { fn: 'blockShadowAndClosure', args: ['5'], expected: 20 },
+    { fn: 'floatAndExceptionEdge', args: ['true'], expected: 42 },
+    { fn: 'floatAndExceptionEdge', args: ['false'], expected: 17 },
+  ];
+
+  for (const c of cases) {
+    const fnIdx = lowered.exportsByName.get(c.fn);
+    assert.notEqual(fnIdx, undefined, `missing export ${c.fn}`);
+    const vmOut = JSON.parse(runZigVm(vmExe, lowered.bytes, ['--run', String(fnIdx), '--args', c.args.join(',')]).stdout);
+    const aotOut = await runTsOnWindowsAot(edgeTs, { entry: c.fn, args: c.args, emitPdb: false });
+    assert.equal(vmOut.status, 'ok', `VM ${c.fn} failed: ${JSON.stringify(vmOut)}`);
+    assert.equal(aotOut.result.status, 'ok', `AOT ${c.fn} failed: ${JSON.stringify(aotOut.result)}`);
+    assert.equal(vmOut.i32, c.expected, `VM ${c.fn} mismatch`);
+    assert.equal(aotOut.result.i32, c.expected, `AOT ${c.fn} mismatch`);
   }
 });

@@ -333,10 +333,9 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   else if (emitMode == "llvm-ir") aotOpts.emitKind = AotEmitKind::LlvmIr;
   else aotOpts.emitKind = AotEmitKind::Object;
 
-  if (runtimeAbiStr == "common_engine") aotOpts.runtimeAbi = RuntimeAbi::CommonEngine;
-  else if (runtimeAbiStr == "tsfg_rt") aotOpts.runtimeAbi = RuntimeAbi::TsfgRt;
+  if (runtimeAbiStr == "tsfg_rt") aotOpts.runtimeAbi = RuntimeAbi::TsfgRt;
   else {
-    llvm::errs() << "[tsfg-unified-cli] unsupported --runtime-abi value: " << runtimeAbiStr << '\n';
+    llvm::errs() << "[tsfg-unified-cli] unsupported --runtime-abi value: " << runtimeAbiStr << " (only tsfg_rt is supported)\n";
     return 2;
   }
   aotOpts.targetTriple = targetTriple;

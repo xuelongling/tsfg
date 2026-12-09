@@ -157,28 +157,12 @@ export async function createVmLinkObjectRetention({stage,logPath,output,counterO
       catch(error){fail(error);}return result;}};
   return observer;
 }
-export const runtimeSources = [...["root", "bytecode", "bytecode_model", "bytecode_decode", "bytecode_view", "nullable-bytecode", "nullable-model", "nullable-decode", "nullable-cfg", "nullable-tags", "string-candidate", "string-candidate-model", "string-candidate-decode", "string-candidate-verify", "array-candidate", "array-candidate-model", "array-candidate-decode", "array-candidate-metadata", "array-candidate-body", "array-candidate-owner", "array-candidate-roots", "array-candidate-graph", "array-candidate-publication", "vm", "runtime", "main", "contract", "module-plan", "aot-instance", "module_format", "module", "request", "host_counter", "clock", "execution_frame", "scalar", "conversions", "managed-heap", "managed-payload", "string-codec", "host-bindings", "host-semantic-contract", "floating-environment", "outcome-writer", "string-arguments", "string-budget", "string-frame", "string-instructions", "string-output", "string-value", "vm-execution", "vm-instance", "runtime-state", "request-values", "request-json", "module-outcome-writer"].map(name => `runtime/${name}.zig`), "runtime/host_counter.c", "runtime/host_counter_bridge.c", "runtime/admitted-entry.c"];
-
-runtimeSources.push(...['array-element','managed-array','managed-handles','managed-heap-model','managed-heap-arrays','managed-heap-collector',
-  'managed-cell','managed-heap-cells','managed-heap-roots','typed-layout-input','typed-layout-canonical','typed-layout-registry',
-  'typed-reference-views','managed-reference-view','typed-field-backing','finite-backing-domain','typed-backing-value','typed-array-backing']
-  .map(name => `runtime/${name}.zig`));
-
-// Exact passive Common18 Counter-material import closure. The active wire12
-// request root is unchanged; source staging alone does not establish that Zig
-// analyzed these function bodies or that any checker/Host call was executed.
-runtimeSources.push(...['wire-program-checked-reader','wire-program-control','wire-program-decoder','wire-program-host-artifact-check','wire-program-host-binding-check',
-  'wire-program-instruction','wire-program-members','wire-program-model','wire-program-publication','wire18-json-reader',
-  'wire-program-refcheck-context','wire-program-storage','wire-program-tables','wire-program-types']
-  .map(name => `runtime/${name}.zig`));
-
-// Exact additional closure of the public passive typed check entry. These share
-// the model/context already staged above; the active wire12 root stays intact.
-// Staging is not proof of lazy body analysis, linking or Runtime admission.
-runtimeSources.push(...['wire-program-actual-data','wire-program-actual-facts','wire-program-borrow-check',
-  'wire-program-effects-check','wire-program-effect-environments','wire-program-identity-check','wire-program-layout-check','wire-program-publication-refs',
-  'wire-program-refcheck','wire-program-region-holding','wire-program-source-correspondence','wire-program-ssa-check','wire-program-table-refs',
-  'wire-program-targets-check','wire-program-fixed-publication-check','wire-program-kernel-request-check','wire-program-dependencies-check','wire-program-reference-contracts-check','wire-program-fixed-callable-domain','wire-program-fixed-targets-check','wire-program-effective-dependencies-check','wire-program-construction-contracts-check','wire-program-construction-body-check','wire-program-module-contracts-check','wire-program-return-origin-body','wire-program-return-origin-construction','wire-program-return-origin-model','wire-program-return-origin-owners','wire-program-return-origins','wire-program-receiver-protocol-check','wire-program-receiver-actual','wire-program-storage-bounds'].map(name => `runtime/${name}.zig`));
+export const runtimeSources = [
+  "abi-export", "abi", "aot-loader", "ecs-cli", "ecs-jobs", "gen-gc", "gpu-cli",
+  "hot-reload-cli", "hot-reload", "identity", "protocols", "tsfg-bytecode",
+  "tsfg-core-runtime", "tsfg-platform", "tsfg-profiler", "tsfg-runtime-cli",
+  "tsfg-runtime", "tsfg-vm-cli", "tsfg-vm", "validator-cli", "vulkan-gpu",
+].map(name => `runtime/${name}.zig`);
 
 /** Actual production copy boundary, also exercised without starting the VM. */
 export async function stageVmRuntimeSources({productRoot,product,identity,sha256}) {

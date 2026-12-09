@@ -5,7 +5,7 @@
 //   -> C++ MLIR Core IR (`tsfg-core-ir.exe --tsfg-unified-v1 --emit=obj --opt=O0|O2`)
 //      (genuine MLIR canonicalize/CSE/inline -> `mlir::translateModuleToLLVMIR` -> `llvm::TargetMachine`
 //       x86-64-v2, -mno-avx, strict IEEE float, NO FMA, `TsfgAotShadowFrame`, `tsfg_rt_call_hot`)
-//   -> `lld-link` (`/DEBUG:FULL /PDB:... /PDBALTPATH:%_PDB%`) linking `tsfg_runtime.lib` (or `tsfg_common_engine.lib`)
+//   -> `lld-link` (`/DEBUG:FULL /PDB:... /PDBALTPATH:%_PDB%`) linking `tsfg_runtime.lib`
 //   -> Standalone Windows x64 `.exe` + `.pdb` OR native `.dll` + `.pdb` (with `TsfgHotNativeFn` exports!)
 //   -> OR Linux x86_64 GNU ELF64 executable / `.so`!
 import { createHash } from 'node:crypto';
@@ -24,7 +24,6 @@ import {
 import {
   REPO_ROOT,
   resolveClangClExe,
-  resolveCommonEngineLib,
   resolveLldLinkExe,
   resolveRuntimeLib,
   resolveTempDir,
@@ -34,10 +33,9 @@ import {
 } from './tsfg-paths.mjs';
 
 /**
- * Unified Milestone 2 `tsfg_runtime.lib` exports the frozen `tsfg_rt_*` C-ABI by default.
+ * Unified Milestone 2 `tsfg_runtime.lib` exports the frozen `tsfg_rt_*` C-ABI.
  */
 export function detectRuntimeSupportsTsfgRtAbi() {
-  if (process.env.TSFG_AOT_RUNTIME_ABI === 'common_engine') return false;
   return true;
 }
 
@@ -79,48 +77,6 @@ export async function ensureTsfgRuntimeLib(overridePath = undefined, opts = {}) 
   );
   if (res.status !== 0) {
     throw new Error(`tsfg-aot: failed to build tsfg_runtime.lib:\n${res.stderr.toString('utf8')}`);
-  }
-  return targetLib;
-}
-
-/**
- * Ensure `tsfg_common_engine.lib` exists and is fresher than `runtime/common-execution-engine.zig`.
- */
-export async function ensureCommonEngineLib(overridePath = undefined, opts = {}) {
-  const targetLib = resolveCommonEngineLib(overridePath);
-  const srcPath = path.join(REPO_ROOT, 'runtime', 'common-execution-engine.zig');
-  let needsBuild = Boolean(opts.forceRebuild) || !existsSync(targetLib);
-  if (!needsBuild && existsSync(srcPath)) {
-    try {
-      if (statSync(srcPath).mtimeMs > statSync(targetLib).mtimeMs) needsBuild = true;
-    } catch {
-      needsBuild = true;
-    }
-  }
-  if (!needsBuild) return targetLib;
-
-  const zigExe = resolveZigExe(opts.zig);
-  await mkdir(path.dirname(targetLib), { recursive: true });
-  const res = spawnSync(
-    zigExe,
-    [
-      'build-lib',
-      'common-execution-engine.zig',
-      '-target', 'x86_64-windows-msvc',
-      '-mcpu', 'x86_64_v2',
-      '-O', 'ReleaseSafe',
-      '-fno-lto',
-      `-femit-bin=${targetLib}`,
-    ],
-    {
-      cwd: path.join(REPO_ROOT, 'runtime'),
-      windowsHide: true,
-      maxBuffer: 16 * 1024 * 1024,
-      env: resolveZigCacheEnv(),
-    },
-  );
-  if (res.status !== 0) {
-    throw new Error(`tsfg-aot: failed to build tsfg_common_engine.lib:\n${res.stderr.toString('utf8')}`);
   }
   return targetLib;
 }
@@ -215,38 +171,6 @@ extern int32_t tsfg_rt_string_to_strict_view(void *eng, void *str, TsfgStringVie
 extern TsfgVal tsfg_rt_global_get(void *eng, uint32_t slot);
 extern void tsfg_rt_global_set(void *eng, uint32_t slot, TsfgVal val);
 extern int32_t tsfg_aot_bootstrap(void *eng);
-`;
-
-const C_COMMON_ENGINE_EXTERNS = `#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-typedef struct TsfgVal {
-  uint16_t tag;
-  uint16_t flags;
-  uint32_t aux;
-  uint64_t payload;
-} TsfgVal;
-
-extern void *tsfg_eng_create(void);
-extern void tsfg_eng_destroy(void *);
-extern void tsfg_eng_reset(void *, uint64_t, uint32_t);
-extern uint32_t tsfg_eng_trap(const void *);
-extern uint64_t tsfg_eng_fuel_consumed(const void *);
-extern int32_t tsfg_eng_has_exc(const void *);
-extern uint16_t tsfg_eng_take_exc_tag(const void *);
-extern uint64_t tsfg_eng_take_exc_payload(void *);
-extern uint32_t tsfg_eng_str_len(void *, uint64_t);
-extern uint16_t tsfg_eng_str_get_u16(const void *, uint64_t, uint32_t);
-extern uint64_t tsfg_eng_str_from_u16(void *, const uint16_t *, uint32_t);
-extern uint32_t tsfg_eng_global_count(const void *);
-extern int32_t tsfg_eng_global_is_init(const void *, uint32_t);
-extern uint16_t tsfg_eng_global_get_tag(void *, uint32_t);
-extern uint64_t tsfg_eng_global_get_payload(void *, uint32_t);
-extern void tsfg_eng_global_set(void *, uint32_t, uint16_t, uint64_t);
-extern void tsfg_eng_clear_call_state(void *, uint64_t, uint32_t);
-extern void aot_cmn_bootstrap(void *);
 `;
 
 const ARG_PARSER_C = `
@@ -494,176 +418,6 @@ ${cases.join(' else ')}
     printf("}\\n");
   }
   tsfg_engine_destroy(e);
-  return exit_code;
-}
-`;
-}
-
-function generateCommonExeHarnessC(aotMeta, defaultEntry) {
-  const decls = [];
-  const cases = [];
-
-  for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
-    const params = ['void *', 'uint16_t *', 'uint64_t *'];
-    const callArgs = ['e', '&ot', '&op'];
-    for (let i = 0; i < info.paramCount; i++) {
-      params.push('uint16_t', 'uint64_t');
-      callArgs.push(`arg_tags[${i}]`, `arg_pays[${i}]`);
-    }
-    decls.push(`extern void ${info.sym}(${params.join(', ')});`);
-    const safeName = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-    cases.push(`  if (strcmp(entry_name, "${safeName}") == 0) {
-    matched = 1;
-    ${info.sym}(${callArgs.join(', ')});
-  }`);
-  }
-
-  return `${C_COMMON_ENGINE_EXTERNS}
-${decls.join('\n')}
-${ARG_PARSER_C}
-
-int main(int argc, char **argv) {
-  const char *entry_name = "${defaultEntry.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}";
-  const char *args_csv = NULL;
-  uint64_t fuel = 100000;
-  for (int i = 1; i < argc; i++) {
-    if (strcmp(argv[i], "--entry") == 0 && i + 1 < argc) entry_name = argv[++i];
-    else if (strcmp(argv[i], "--args") == 0 && i + 1 < argc) args_csv = argv[++i];
-    else if (strcmp(argv[i], "--fuel") == 0 && i + 1 < argc) fuel = strtoull(argv[++i], NULL, 10);
-  }
-
-  void *e = tsfg_eng_create();
-  if (!e) {
-    fprintf(stderr, "tsfg-aot: failed to create runtime engine\\n");
-    return 11;
-  }
-  tsfg_eng_reset(e, fuel, 64);
-
-  uint16_t arg_tags[32];
-  uint64_t arg_pays[32];
-  for (int i = 0; i < 32; i++) { arg_tags[i] = 0; arg_pays[i] = 0; }
-  if (args_csv != NULL && args_csv[0] != '\\0') {
-    char buf[4096];
-    strncpy(buf, args_csv, sizeof(buf) - 1);
-    buf[sizeof(buf) - 1] = '\\0';
-    int idx = 0;
-    char *p = buf;
-    while (p && *p && idx < 32) {
-      char *comma = strchr(p, ',');
-      if (comma) *comma = '\\0';
-      if (strncmp(p, "string:", 7) == 0) {
-        const char *s = p + 7;
-        uint32_t slen = (uint32_t)strlen(s);
-        uint16_t u16buf[1024];
-        uint32_t n = slen < 1024 ? slen : 1024;
-        for (uint32_t k = 0; k < n; k++) u16buf[k] = (uint16_t)(unsigned char)s[k];
-        arg_tags[idx] = 9;
-        arg_pays[idx] = tsfg_eng_str_from_u16(e, u16buf, n);
-      } else {
-        parse_arg_token(p, &arg_tags[idx], &arg_pays[idx]);
-      }
-      idx++;
-      p = comma ? (comma + 1) : NULL;
-    }
-  }
-
-  aot_cmn_bootstrap(e);
-  if (tsfg_eng_trap(e) != 0) {
-    uint32_t btr = tsfg_eng_trap(e);
-    printf("{\\"status\\":\\"trap\\",\\"trap\\":%u,\\"code\\":\\"%s\\",\\"fuelConsumed\\":%llu}\\n", btr, tsfg_trap_code_name((int32_t)btr), (unsigned long long)tsfg_eng_fuel_consumed(e));
-    tsfg_eng_destroy(e);
-    return 2;
-  }
-  if (tsfg_eng_has_exc(e) != 0) {
-    uint16_t et = tsfg_eng_take_exc_tag(e);
-    uint64_t ep = tsfg_eng_take_exc_payload(e);
-    printf("{\\"status\\":\\"managed_exception\\",\\"code\\":\\"r01-e-uncaught\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu}\\n", (unsigned)et, et == 9 ? 0 : (int32_t)(uint32_t)ep, (unsigned long long)tsfg_eng_fuel_consumed(e));
-    tsfg_eng_destroy(e);
-    return 2;
-  }
-
-  uint16_t ot = 0;
-  uint64_t op = 0;
-  int matched = 0;
-${cases.join(' else ')}
-  if (!matched) {
-    fprintf(stderr, "tsfg-aot: exported function '%s' not found\\n", entry_name);
-    tsfg_eng_destroy(e);
-    return 2;
-  }
-
-  int exit_code = 0;
-  uint32_t tr = tsfg_eng_trap(e);
-  uint64_t fuel_consumed = tsfg_eng_fuel_consumed(e);
-  if (tr != 0) {
-    printf("{\\"status\\":\\"trap\\",\\"trap\\":%u,\\"code\\":\\"%s\\",\\"fuelConsumed\\":%llu}\\n", tr, tsfg_trap_code_name((int32_t)tr), (unsigned long long)fuel_consumed);
-    exit_code = 2;
-  } else if (tsfg_eng_has_exc(e) != 0) {
-    uint16_t et = tsfg_eng_take_exc_tag(e);
-    uint64_t ep = tsfg_eng_take_exc_payload(e);
-    printf("{\\"status\\":\\"managed_exception\\",\\"code\\":\\"r01-e-uncaught\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu}\\n", (unsigned)et, et == 9 ? 0 : (int32_t)(uint32_t)ep, (unsigned long long)fuel_consumed);
-    exit_code = 2;
-  } else {
-    uint64_t spay = (ot == 9) ? 0ULL : op;
-    printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"i64Str\\":\\"%lld\\",\\"u32\\":%u,\\"u64\\":%llu,\\"u64Str\\":\\"%llu\\",\\"f32Bits\\":\\"%08x\\",\\"f64Bits\\":\\"%016llx\\",\\"bool\\":%s,\\"fuelConsumed\\":%llu",
-      (unsigned)ot,
-      (int32_t)(uint32_t)spay,
-      (long long)(int64_t)spay,
-      (long long)(int64_t)spay,
-      (unsigned)(uint32_t)spay,
-      (unsigned long long)spay,
-      (unsigned long long)spay,
-      (unsigned)(uint32_t)spay,
-      (unsigned long long)spay,
-      spay != 0 ? "true" : "false",
-      (unsigned long long)fuel_consumed);
-    if (ot == 9) {
-      uint32_t slen = tsfg_eng_str_len(e, op);
-      printf(",\\"str\\":\\"");
-      for (uint32_t si = 0; si < slen; si++) {
-        uint16_t cu = tsfg_eng_str_get_u16(e, op, si);
-        if (cu == '"') fputs("\\\\\\"", stdout);
-        else if (cu == '\\\\') fputs("\\\\\\\\", stdout);
-        else if (cu == '\\b') fputs("\\\\b", stdout);
-        else if (cu == '\\f') fputs("\\\\f", stdout);
-        else if (cu == '\\n') fputs("\\\\n", stdout);
-        else if (cu == '\\r') fputs("\\\\r", stdout);
-        else if (cu == '\\t') fputs("\\\\t", stdout);
-        else if (cu < 0x20u) printf("\\\\u%04x", (unsigned)cu);
-        else if (cu < 0x80u) putchar((int)cu);
-        else if (cu >= 0xD800u && cu <= 0xDBFFu && si + 1u < slen) {
-          uint16_t lo = tsfg_eng_str_get_u16(e, op, si + 1u);
-          if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-            uint32_t cp = 0x10000u + (((uint32_t)(cu - 0xD800u) << 10) | (uint32_t)(lo - 0xDC00u));
-            putchar((int)(0xF0u | (cp >> 18)));
-            putchar((int)(0x80u | ((cp >> 12) & 0x3Fu)));
-            putchar((int)(0x80u | ((cp >> 6) & 0x3Fu)));
-            putchar((int)(0x80u | (cp & 0x3Fu)));
-            si++;
-          } else {
-            printf("\\\\u%04x", (unsigned)cu);
-          }
-        } else if (cu >= 0xD800u && cu <= 0xDFFFu) {
-          printf("\\\\u%04x", (unsigned)cu);
-        } else if (cu < 0x800u) {
-          putchar((int)(0xC0u | (cu >> 6)));
-          putchar((int)(0x80u | (cu & 0x3Fu)));
-        } else {
-          putchar((int)(0xE0u | (cu >> 12)));
-          putchar((int)(0x80u | ((cu >> 6) & 0x3Fu)));
-          putchar((int)(0x80u | (cu & 0x3Fu)));
-        }
-      }
-      printf("\\",\\"stringLen\\":%u,\\"stringUnits\\":[", slen);
-      for (uint32_t si = 0; si < slen; si++) {
-        if (si > 0) printf(",");
-        printf("%u", (unsigned)tsfg_eng_str_get_u16(e, op, si));
-      }
-      printf("]");
-    }
-    printf("}\\n");
-  }
-  tsfg_eng_destroy(e);
   return exit_code;
 }
 `;
@@ -990,14 +744,14 @@ ${exportWrappers.join('\n')}
 `;
 }
 
-function generateSharedLibHarnessC(aotMeta, exportAttr, callPrefix, runtimeAbi, meta = {}) {
+function generateSharedLibHarnessC(aotMeta, exportAttr, callPrefix, meta = {}) {
   const decls = [];
   const wrappers = [];
   const abiHashStr = typeof meta.abiHash === 'string' ? meta.abiHash : '';
   const staticSchemaHashStr = typeof meta.staticSchemaHash === 'string' ? meta.staticSchemaHash : '';
   const moduleGlobalCount = Number.isInteger(meta.globalCount) ? meta.globalCount : 0;
 
-  if (runtimeAbi === 'tsfg_rt') {
+  {
     for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
       const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
       const pTypes = info.paramTypes ?? Array.from({ length: info.paramCount }, () => 'i32');
@@ -1223,203 +977,6 @@ ${exportAttr} int32_t tsfg_aot_str_to_strict_view(void *e, TsfgStringHandle h, T
 ${wrappers.join('\n')}
 `;
   }
-
-  for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
-    const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
-    const pTypes = info.paramTypes ?? Array.from({ length: info.paramCount }, () => 'i32');
-    const rSpec = cAbiTypeSpec(info.returnType ?? 'i32');
-
-    const externParams = ['void *', 'uint16_t *', 'uint64_t *'];
-    const cParams = ['void *e'];
-    const typedCallArgs = ['e', '&ot', '&op'];
-    const valCallArgs = ['e', 'out_tag', 'out_pay'];
-    const hotCallArgs = ['e', '&ot', '&op'];
-    for (let i = 0; i < info.paramCount; i++) {
-      const pSpec = cAbiTypeSpec(pTypes[i] ?? 'i32');
-      externParams.push('uint16_t', 'uint64_t');
-      cParams.push(`${pSpec.cType} a${i}`);
-      typedCallArgs.push(String(pSpec.tag), pSpec.toPay(`a${i}`));
-      valCallArgs.push(`(argc > ${i}u ? arg_tags[${i}] : 0u)`, `(argc > ${i}u ? arg_pays[${i}] : 0ull)`);
-      hotCallArgs.push(`(argc > ${i}u ? args[${i}].tag : 0u)`, `(argc > ${i}u ? args[${i}].payload : 0ull)`);
-    }
-    decls.push(`extern void ${info.sym}(${externParams.join(', ')});`);
-
-    const retLine = rSpec.cType === 'void' ? '' : `\n  return ${rSpec.fromPay('op')};`;
-    wrappers.push(`${exportAttr} ${rSpec.cType} ${callPrefix}${safeSym}(${cParams.join(', ')}) {
-  uint16_t ot = 0;
-  uint64_t op = 0;
-  ${info.sym}(${typedCallArgs.join(', ')});${retLine}
-}
-${exportAttr} void tsfg_val_${safeSym}(void *e, uint16_t *out_tag, uint64_t *out_pay, uint32_t argc, const uint16_t *arg_tags, const uint64_t *arg_pays) {
-  *out_tag = 0;
-  *out_pay = 0;
-  ${info.sym}(${valCallArgs.join(', ')});
-}
-${exportAttr} int32_t tsfg_hot_${safeSym}(void *e, void *env_obj, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) {
-  (void)env_obj;
-  uint16_t ot = 0;
-  uint64_t op = 0;
-  ${info.sym}(${hotCallArgs.join(', ')});
-  if (out_val) { out_val->tag = ot; out_val->flags = 0; out_val->aux = 0; out_val->payload = op; }
-  return (int32_t)(tsfg_eng_trap(e) | (uint32_t)tsfg_eng_has_exc(e));
-}`);
-  }
-  return `${C_COMMON_ENGINE_EXTERNS}
-typedef uint64_t TsfgHandle;
-typedef uint64_t TsfgStringHandle;
-static uint64_t tsfg_f64_to_bits(double v) { uint64_t b = 0; memcpy(&b, &v, sizeof(b)); return b; }
-static double tsfg_bits_to_f64(uint64_t b) { double v = 0; memcpy(&v, &b, sizeof(v)); return v; }
-static uint32_t tsfg_f32_to_bits(float v) { uint32_t b = 0; memcpy(&b, &v, sizeof(b)); return b; }
-static float tsfg_bits_to_f32(uint32_t b) { float v = 0; memcpy(&v, &b, sizeof(v)); return v; }
-
-${decls.join('\n')}
-
-${exportAttr} void *tsfg_aot_create(void) {
-  void *e = tsfg_eng_create();
-  if (e) {
-    tsfg_eng_reset(e, 100000, 64);
-    aot_cmn_bootstrap(e);
-  }
-  return e;
-}
-${exportAttr} void tsfg_aot_destroy(void *e) { tsfg_eng_destroy(e); }
-${exportAttr} uint32_t tsfg_aot_trap(const void *e) { return tsfg_eng_trap(e); }
-${exportAttr} int32_t tsfg_aot_has_exc(const void *e) { return tsfg_eng_has_exc(e); }
-${exportAttr} uint16_t tsfg_aot_take_exc_tag(const void *e) { return tsfg_eng_take_exc_tag(e); }
-${exportAttr} uint64_t tsfg_aot_take_exc_payload(void *e) { return tsfg_eng_take_exc_payload(e); }
-${exportAttr} void tsfg_aot_clear_call_state(void *e, uint64_t fuel, uint32_t depth) { tsfg_eng_clear_call_state(e, fuel, depth); }
-${exportAttr} const char *tsfg_aot_abi_hash(void) { return "${abiHashStr}"; }
-${exportAttr} const char *tsfg_aot_static_schema_hash(void) { return "${staticSchemaHashStr}"; }
-${exportAttr} uint32_t tsfg_aot_module_global_count(void) { return ${moduleGlobalCount}u; }
-${exportAttr} uint32_t tsfg_aot_global_count(const void *e) { return tsfg_eng_global_count(e); }
-${exportAttr} int32_t tsfg_aot_global_is_init(const void *e, uint32_t idx) { return tsfg_eng_global_is_init(e, idx); }
-${exportAttr} uint16_t tsfg_aot_global_get_tag(void *e, uint32_t idx) { return tsfg_eng_global_get_tag(e, idx); }
-${exportAttr} uint64_t tsfg_aot_global_get_payload(void *e, uint32_t idx) { return tsfg_eng_global_get_payload(e, idx); }
-${exportAttr} void tsfg_aot_global_set(void *e, uint32_t idx, uint16_t tag, uint64_t payload) { tsfg_eng_global_set(e, idx, tag, payload); }
-${exportAttr} uint32_t tsfg_aot_str_len(void *e, TsfgStringHandle h) { return tsfg_eng_str_len(e, h); }
-${exportAttr} uint16_t tsfg_aot_str_get_u16(const void *e, TsfgStringHandle h, uint32_t idx) { return tsfg_eng_str_get_u16(e, h, idx); }
-${exportAttr} TsfgStringHandle tsfg_aot_str_from_u16(void *e, const uint16_t *units, uint32_t len) { return tsfg_eng_str_from_u16(e, units, len); }
-/* ADR-0019: Strict RFC-3629 UTF-8 -> UTF-16 decode; returns 0 on any invalid UTF-8 sequence or null/oversized input. */
-${exportAttr} TsfgStringHandle tsfg_aot_str_from_utf8(void *e, const char *s, uint32_t len) {
-  if (!e || len > 0x3FFFFFFFu) return 0;
-  if (len == 0) return tsfg_eng_str_from_u16(e, NULL, 0);
-  if (!s) return 0;
-  uint16_t stack_buf[512];
-  uint16_t *buf = len <= 512 ? stack_buf : (uint16_t *)malloc((size_t)len * sizeof(uint16_t));
-  if (!buf) return 0;
-  const uint8_t *p = (const uint8_t *)s;
-  uint32_t i = 0, out_len = 0;
-  while (i < len) {
-    uint8_t b0 = p[i];
-    uint32_t cp = 0;
-    if (b0 < 0x80u) { cp = b0; i += 1; }
-    else if ((b0 & 0xE0u) == 0xC0u) {
-      if (len - i < 2u) { if (buf != stack_buf) free(buf); return 0; }
-      uint8_t b1 = p[i + 1];
-      if ((b1 & 0xC0u) != 0x80u) { if (buf != stack_buf) free(buf); return 0; }
-      cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
-      if (cp < 0x80u) { if (buf != stack_buf) free(buf); return 0; }
-      i += 2;
-    } else if ((b0 & 0xF0u) == 0xE0u) {
-      if (len - i < 3u) { if (buf != stack_buf) free(buf); return 0; }
-      uint8_t b1 = p[i + 1], b2 = p[i + 2];
-      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) { if (buf != stack_buf) free(buf); return 0; }
-      cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
-      if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) { if (buf != stack_buf) free(buf); return 0; }
-      i += 3;
-    } else if ((b0 & 0xF8u) == 0xF0u) {
-      if (len - i < 4u) { if (buf != stack_buf) free(buf); return 0; }
-      uint8_t b1 = p[i + 1], b2 = p[i + 2], b3 = p[i + 3];
-      if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) { if (buf != stack_buf) free(buf); return 0; }
-      cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) | ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
-      if (cp < 0x10000u || cp > 0x10FFFFu) { if (buf != stack_buf) free(buf); return 0; }
-      i += 4;
-    } else {
-      if (buf != stack_buf) free(buf);
-      return 0;
-    }
-    if (cp <= 0xFFFFu) {
-      buf[out_len++] = (uint16_t)cp;
-    } else {
-      uint32_t v = cp - 0x10000u;
-      buf[out_len++] = (uint16_t)(0xD800u + (v >> 10));
-      buf[out_len++] = (uint16_t)(0xDC00u + (v & 0x3FFu));
-    }
-  }
-  TsfgStringHandle h = tsfg_eng_str_from_u16(e, buf, out_len);
-  if (buf != stack_buf) free(buf);
-  return h;
-}
-static int32_t tsfg_utf16_to_utf8_impl(void *e, TsfgStringHandle h, char *out_buf, uint32_t cap, int strict) {
-  if (!e || h == 0) return -1;
-  uint32_t u16_len = tsfg_eng_str_len(e, h);
-  if (tsfg_eng_trap(e) != 0) return -1;
-  uint64_t needed = 0;
-  for (uint32_t i = 0; i < u16_len; i++) {
-    uint16_t cu = tsfg_eng_str_get_u16(e, h, i);
-    uint32_t cp = cu;
-    if (cu >= 0xD800u && cu <= 0xDBFFu) {
-      if (i + 1 < u16_len) {
-        uint16_t lo = tsfg_eng_str_get_u16(e, h, i + 1);
-        if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-          cp = 0x10000u + (((uint32_t)(cu - 0xD800u) << 10) | (uint32_t)(lo - 0xDC00u));
-          i += 1;
-        } else if (strict) { return -1; } else { cp = 0xFFFDu; }
-      } else if (strict) { return -1; } else { cp = 0xFFFDu; }
-    } else if (cu >= 0xDC00u && cu <= 0xDFFFu) {
-      if (strict) return -1;
-      cp = 0xFFFDu;
-    }
-    if (cp < 0x80u) needed += 1;
-    else if (cp < 0x800u) needed += 2;
-    else if (cp < 0x10000u) needed += 3;
-    else needed += 4;
-  }
-  if (needed >= (uint64_t)0x7FFFFFFFu) return -1;
-  if (!out_buf && cap == 0) return (int32_t)needed;
-  if (!out_buf || cap == 0 || (needed + 1ull) > (uint64_t)cap) return -2;
-  uint8_t *dst = (uint8_t *)out_buf;
-  uint32_t pos = 0;
-  for (uint32_t i = 0; i < u16_len; i++) {
-    uint16_t cu = tsfg_eng_str_get_u16(e, h, i);
-    uint32_t cp = cu;
-    if (cu >= 0xD800u && cu <= 0xDBFFu) {
-      if (i + 1 < u16_len) {
-        uint16_t lo = tsfg_eng_str_get_u16(e, h, i + 1);
-        if (lo >= 0xDC00u && lo <= 0xDFFFu) {
-          cp = 0x10000u + (((uint32_t)(cu - 0xD800u) << 10) | (uint32_t)(lo - 0xDC00u));
-          i += 1;
-        } else { cp = 0xFFFDu; }
-      } else { cp = 0xFFFDu; }
-    } else if (cu >= 0xDC00u && cu <= 0xDFFFu) {
-      cp = 0xFFFDu;
-    }
-    if (cp < 0x80u) dst[pos++] = (uint8_t)cp;
-    else if (cp < 0x800u) {
-      dst[pos++] = (uint8_t)(0xC0u | (cp >> 6));
-      dst[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
-    } else if (cp < 0x10000u) {
-      dst[pos++] = (uint8_t)(0xE0u | (cp >> 12));
-      dst[pos++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-      dst[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
-    } else {
-      dst[pos++] = (uint8_t)(0xF0u | (cp >> 18));
-      dst[pos++] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
-      dst[pos++] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-      dst[pos++] = (uint8_t)(0x80u | (cp & 0x3Fu));
-    }
-  }
-  dst[pos] = 0;
-  return (int32_t)pos;
-}
-${exportAttr} int32_t tsfg_aot_str_to_utf8(void *e, TsfgStringHandle h, char *out_buf, uint32_t cap) {
-  return tsfg_utf16_to_utf8_impl(e, h, out_buf, cap, 1);
-}
-${exportAttr} int32_t tsfg_aot_str_to_utf8_lossy(void *e, TsfgStringHandle h, char *out_buf, uint32_t cap) {
-  return tsfg_utf16_to_utf8_impl(e, h, out_buf, cap, 0);
-}
-${wrappers.join('\n')}
-`;
 }
 
 /**
@@ -1459,7 +1016,7 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   const mode = opts.mode ?? 'exe'; // 'exe' | 'dll'
   const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
   const emitPdb = opts.emitPdb !== false;
-  const runtimeAbi = opts.runtimeAbi ?? (process.env.TSFG_AOT_RUNTIME_ABI === 'common_engine' ? 'common_engine' : 'tsfg_rt');
+  const runtimeAbi = 'tsfg_rt';
 
   const compiled = compileTsSourceToR05Bytecode(sourceText, {
     ...opts,
@@ -1472,9 +1029,7 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   const isHotDll = mode === 'hot-dll';
   const libPath = isHotDll
     ? null
-    : (runtimeAbi === 'tsfg_rt'
-        ? await ensureTsfgRuntimeLib(opts.runtimeLib, opts)
-        : await ensureCommonEngineLib(opts.engineLib, opts));
+    : await ensureTsfgRuntimeLib(opts.runtimeLib, opts);
 
   const winSdk = resolveWindowsSdkPaths();
   if (!winSdk) {
@@ -1482,7 +1037,7 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   }
 
   const optArg = profile === 'debug' ? '--opt=O0' : '--opt=O2';
-  const effectiveAbi = isHotDll ? 'tsfg_rt' : runtimeAbi;
+  const effectiveAbi = runtimeAbi;
   const hashTag = createHash('sha256')
     .update(`${mode}:${profile}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
@@ -1524,10 +1079,8 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   const harnessC = isHotDll
     ? generateHotHostShimC(aotMeta, '__declspec(dllexport)', dllMeta)
     : (mode === 'dll'
-        ? generateSharedLibHarnessC(aotMeta, '__declspec(dllexport)', 'tsfg_aot_call_', effectiveAbi, dllMeta)
-        : (effectiveAbi === 'tsfg_rt'
-            ? generateTsfgRtExeHarnessC(aotMeta, entry)
-            : generateCommonExeHarnessC(aotMeta, entry)));
+        ? generateSharedLibHarnessC(aotMeta, '__declspec(dllexport)', 'tsfg_aot_call_', dllMeta)
+        : generateTsfgRtExeHarnessC(aotMeta, entry));
   await writeFile(drvCPath, harnessC, 'utf8');
 
   const clangCl = resolveClangClExe(opts.clangCl);
@@ -1647,50 +1200,6 @@ export async function runTsOnWindowsAot(input, opts = {}) {
 }
 
 /**
- * Ensure Linux x86_64 GNU `libtsfg_common_engine.a` exists and is up to date.
- */
-export async function ensureLinuxCommonEngineLib(overridePath = undefined, opts = {}) {
-  const defaultOut = path.join(resolveTempDir('linux-x64'), 'libtsfg_common_engine.a');
-  const targetLib = overridePath ? path.resolve(overridePath) : defaultOut;
-  const srcPath = path.join(REPO_ROOT, 'runtime', 'common-execution-engine.zig');
-  let needsBuild = Boolean(opts.forceRebuild) || !existsSync(targetLib);
-  if (!needsBuild && existsSync(srcPath)) {
-    try {
-      if (statSync(srcPath).mtimeMs > statSync(targetLib).mtimeMs) needsBuild = true;
-    } catch {
-      needsBuild = true;
-    }
-  }
-  if (!needsBuild) return targetLib;
-
-  const zigExe = resolveZigExe(opts.zig);
-  await mkdir(path.dirname(targetLib), { recursive: true });
-  const res = spawnSync(
-    zigExe,
-    [
-      'build-lib',
-      'common-execution-engine.zig',
-      '-target', 'x86_64-linux-gnu',
-      '-mcpu', 'x86_64_v2',
-      '-O', 'ReleaseSafe',
-      '-fPIC',
-      '-fno-lto',
-      `-femit-bin=${targetLib}`,
-    ],
-    {
-      cwd: path.join(REPO_ROOT, 'runtime'),
-      windowsHide: true,
-      maxBuffer: 16 * 1024 * 1024,
-      env: resolveZigCacheEnv(),
-    },
-  );
-  if (res.status !== 0) {
-    throw new Error(`tsfg-aot-linux: failed to build libtsfg_common_engine.a:\n${res.stderr.toString('utf8')}`);
-  }
-  return targetLib;
-}
-
-/**
  * Compile a `tsfg.hir.v1` JSON payload directly to a standalone Windows x64 `.exe`
  * via `tsfg-core-ir.exe --tsfg-unified-v1 --emit=obj --runtime-abi=tsfg_rt` + `tsfg_runtime.lib`.
  */
@@ -1700,10 +1209,8 @@ export async function compileHirJsonToWindowsAotExe(hirJsonInput, opts = {}) {
     : Buffer.from(typeof hirJsonInput === 'string' ? hirJsonInput : JSON.stringify(hirJsonInput), 'utf8');
   const entry = opts.entry ?? 'main';
   const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
-  const runtimeAbi = opts.runtimeAbi ?? 'tsfg_rt';
-  const libPath = runtimeAbi === 'tsfg_rt'
-    ? await ensureTsfgRuntimeLib(opts.runtimeLib, opts)
-    : await ensureCommonEngineLib(opts.engineLib, opts);
+  const runtimeAbi = 'tsfg_rt';
+  const libPath = await ensureTsfgRuntimeLib(opts.runtimeLib, opts);
   const winSdk = resolveWindowsSdkPaths();
   if (!winSdk) throw new Error('tsfg-aot: could not locate MSVC/Windows SDK headers and libs');
 
@@ -1729,9 +1236,7 @@ export async function compileHirJsonToWindowsAotExe(hirJsonInput, opts = {}) {
     opts,
   );
   const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
-  const harnessC = runtimeAbi === 'tsfg_rt'
-    ? generateTsfgRtExeHarnessC(aotMeta, entry)
-    : generateCommonExeHarnessC(aotMeta, entry);
+  const harnessC = generateTsfgRtExeHarnessC(aotMeta, entry);
   await writeFile(drvCPath, harnessC, 'utf8');
 
   const cc = spawnSync(
@@ -1819,7 +1324,7 @@ export async function compileTsToLinuxAot(input, opts = {}) {
   const entries = opts.entries ?? [entry];
   const mode = opts.mode ?? 'exe'; // 'exe' | 'so'
   const profile = opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release');
-  const runtimeAbi = opts.runtimeAbi ?? (process.env.TSFG_AOT_RUNTIME_ABI === 'common_engine' ? 'common_engine' : 'tsfg_rt');
+  const runtimeAbi = 'tsfg_rt';
 
   const compiled = compileTsSourceToR05Bytecode(sourceText, {
     ...opts,
@@ -1830,12 +1335,10 @@ export async function compileTsToLinuxAot(input, opts = {}) {
   });
 
   const isHotSo = mode === 'hot-so';
-  const effectiveAbi = isHotSo ? 'tsfg_rt' : runtimeAbi;
+  const effectiveAbi = runtimeAbi;
   const libPath = isHotSo
     ? null
-    : (effectiveAbi === 'tsfg_rt'
-        ? await ensureLinuxTsfgRuntimeLib(opts.runtimeLib, opts)
-        : await ensureLinuxCommonEngineLib(opts.engineLib, opts));
+    : await ensureLinuxTsfgRuntimeLib(opts.runtimeLib, opts);
 
   const hashTag = createHash('sha256')
     .update(`linux:${mode}:${profile}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
@@ -1874,10 +1377,8 @@ export async function compileTsToLinuxAot(input, opts = {}) {
   const harnessC = isHotSo
     ? generateHotHostShimC(aotMeta, '__attribute__((visibility("default")))', soMeta)
     : (mode === 'so'
-        ? generateSharedLibHarnessC(aotMeta, '__attribute__((visibility("default")))', 'tsfg_aot_call_', effectiveAbi, soMeta)
-        : (effectiveAbi === 'tsfg_rt'
-            ? generateTsfgRtExeHarnessC(aotMeta, entry)
-            : generateCommonExeHarnessC(aotMeta, entry)));
+        ? generateSharedLibHarnessC(aotMeta, '__attribute__((visibility("default")))', 'tsfg_aot_call_', soMeta)
+        : generateTsfgRtExeHarnessC(aotMeta, entry));
   await writeFile(drvCPath, harnessC, 'utf8');
 
   const zigExe = resolveZigExe(opts.zig);

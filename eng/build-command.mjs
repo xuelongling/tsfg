@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 import process from "node:process";
-import { executeAotTarget } from "./aot-build.mjs";
 import { FrontendBuildError } from "./frontend-build.mjs";
 import { IntakeLedgerError } from "./intake-ledger.mjs";
 import { MlirBuildError, executeMlirTarget } from "./mlir-build.mjs";
@@ -43,29 +42,6 @@ export async function runBuildCommand(arguments_, command, sourceTarget, runtime
         process.exitCode = await succeed(command, await executeIntakeLedgerTarget(options), reportPath, "offline");
       } else if (options.get("--source-target") === "typescript-frontend") {
         process.exitCode = await succeed(command, await runFrontendTarget(options, runtimeClosure, command), reportPath, "offline");
-      } else if (options.get("--source-target") === "tsfg-aot") {
-        const workspaceState = inspectProductWorkspace(options, true, command);
-        const result = await executeAotTarget({ options, runtime: runtimeClosure,
-          tools: runtimeClosure ? windowsToolchain(runtimeClosure) : undefined,
-          productRoot: workspaceState.root, workspaceState, serialize: canonicalize, sha256: digest,
-          corePath: options.get("--program-core"), coreExecutable: options.get("--core"),
-          normalize: async ({ executable, pdb, stage, product, environment, identity, tools, runtime }) => {
-            const guid = await normalizeWindowsPdb(pdb, tools.pdbutil,
-              [[product, "."], [runtime.closurePath, ".toolchain"], [stage, ".build"],
-                [/^(\s+(?:- Module|ObjFile):\s+')\.build\\zig-local\\tmp\\[0-9a-f]{16}\\tsfg-aot_zcu\.obj'$/gm,
-                  "$1.build/tsfg-aot_zcu.obj'"]], stage, environment);
-            await writeFile(executable, await normalizeWindowsExecutable(executable, guid,
-              Number.parseInt(identity.buildIdentity.source_date_epoch, 10)));
-          },
-          createIdentity: (runtime, root, programCore) => createBuildIdentity(runtime, "windows-x86_64-msvc", "debug", root,
-            { sourceTarget: "tsfg-aot", simdDispatch: "runtime-detected", programCore }),
-          verifyTools: async () => {
-            const current = await verifyRuntimeClosure(process.env.TSFG_RUNTIME_LOCK, runtimeClosure.cachePath,
-              "windows-x86_64-msvc", { nativeControls: false });
-            if (current.lockDigest !== runtimeClosure.lockDigest)
-              throw new VmBuildError("Tool closure changed during static AOT build", "aot-tool-integrity");
-          } });
-        process.exitCode = await succeed(command, result, reportPath, "offline");
       } else if (options.get("--source-target") === "tsfg-vm") {
         const workspaceState = inspectProductWorkspace(options, true, command);
         const result = await executeVmTarget({ options, runtime: runtimeClosure,

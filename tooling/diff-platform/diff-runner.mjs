@@ -476,9 +476,12 @@ export async function runFiveWayDiff(program, arg0, arg1, { r05VmExe, workDir })
 
   const runAot = (compiled) => {
     const res = spawnSync(compiled.exePath, ['--entry', fn.name, '--args', cliArgs], { windowsHide: true });
-    if (res.status !== 0) throw new Error(`Unified AOT exe failed: ${res.stderr.toString('utf8')}`);
-    const j = JSON.parse(res.stdout.toString('utf8'));
-    const trap = j.status === 'trap' ? (j.trap ?? 1) : 0;
+    const stdoutText = res.stdout.toString('utf8').trim();
+    if ((res.status !== 0 && res.status !== 2) || !stdoutText) {
+      throw new Error(`Unified AOT exe failed (exit ${res.status}): ${res.stderr.toString('utf8')}`);
+    }
+    const j = JSON.parse(stdoutText);
+    const trap = j.status === 'trap' ? (TRAP_KIND_TO_NUM[normalizeTrapKind(j)] ?? j.trap ?? 1) : 0;
     return isF64
       ? { status: j.status, trap, bits: String(j.f64Bits ?? '').toLowerCase().padStart(16, '0') }
       : { status: j.status, trap, value: j.i32 | 0 };

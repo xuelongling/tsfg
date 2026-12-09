@@ -505,7 +505,6 @@ struct MlirModuleBuilder {
   mlir::LLVM::LLVMStructType tsfgValTy;     // { i16, i16, i32, i64 } = 16B
   mlir::LLVM::LLVMStructType shadowFrameTy; // { i64, i32, i32, ptr, i64, ptr } = 40B
   mlir::LLVM::LLVMStructType sysvPairTy;    // { i64, i64 } for Linux SysV 16B struct return
-  bool isTsfgRt;
   bool isWin64;
 
   std::map<std::string, mlir::LLVM::LLVMFuncOp> externDecls;
@@ -631,7 +630,6 @@ struct MlirModuleBuilder {
         tsfgValTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i16Ty, i16Ty, i32Ty, i64Ty})),
         shadowFrameTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i64Ty, i32Ty, i32Ty, ptrTy, i64Ty, ptrTy})),
         sysvPairTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i64Ty, i64Ty})),
-        isTsfgRt(o.runtimeAbi == RuntimeAbi::TsfgRt),
         isWin64(o.targetTriple.find("linux") == std::string::npos) {
     totalGlobals = static_cast<uint32_t>(prog.globals.size());
     for (const auto &g : prog.globals) {
@@ -648,10 +646,8 @@ struct MlirModuleBuilder {
     for (size_t i = 0; i < prog.functions.size(); ++i) {
       const auto &fn = prog.functions[i];
       fnIdxById[fn.id] = static_cast<uint32_t>(i);
-      if (isTsfgRt) {
+      {
         fnSymById[fn.id] = "tsfg_hot_fn_" + std::to_string(i);
-      } else {
-        fnSymById[fn.id] = "aot_cmn_f" + std::to_string(i) + "_" + sanitizeSym(fn.name);
       }
     }
     computeTransitiveEnvParams();
@@ -672,7 +668,7 @@ struct MlirModuleBuilder {
   }
 
   void declareRuntimeSymbols() {
-    if (isTsfgRt) {
+    {
       declareExtern("tsfg_rt_reset_call", voidTy, {ptrTy, i64Ty, i32Ty});
       declareExtern("tsfg_rt_fuel_step", i32Ty, {ptrTy, i32Ty});
       declareExtern("tsfg_rt_set_trap", voidTy, {ptrTy, i32Ty});
@@ -764,62 +760,6 @@ struct MlirModuleBuilder {
         declareExtern("tsfg_rt_set_has", i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty});
         declareExtern("tsfg_rt_set_delete", i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty});
       }
-    } else {
-      // `tsfg_common_engine.lib` C-ABI symbols
-      declareExtern("tsfg_eng_fuel", i32Ty, {ptrTy});
-      declareExtern("tsfg_eng_enter", i32Ty, {ptrTy});
-      declareExtern("tsfg_eng_exit", voidTy, {ptrTy});
-      declareExtern("tsfg_eng_trap", i32Ty, {ptrTy});
-      declareExtern("tsfg_eng_set_trap", voidTy, {ptrTy, i32Ty});
-      declareExtern("tsfg_eng_reg_class", i32Ty, {ptrTy, i64Ty, i64Ty, i16Ty, i16Ty, i32Ty, i32Ty});
-      declareExtern("tsfg_eng_alloc_obj", i64Ty, {ptrTy, i64Ty});
-      declareExtern("tsfg_eng_mark_init", voidTy, {ptrTy, i64Ty});
-      declareExtern("tsfg_eng_clone_obj", i64Ty, {ptrTy, i64Ty});
-      declareExtern("tsfg_eng_obj_type_id", i64Ty, {ptrTy, i64Ty});
-      declareExtern("tsfg_eng_obj_set_field", voidTy, {ptrTy, i64Ty, i32Ty, i16Ty, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_obj_get_field_tag", i16Ty, {ptrTy, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_obj_get_field_payload", i64Ty, {ptrTy, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_global_set", voidTy, {ptrTy, i32Ty, i16Ty, i64Ty});
-      declareExtern("tsfg_eng_global_get_tag", i16Ty, {ptrTy, i32Ty});
-      declareExtern("tsfg_eng_global_get_payload", i64Ty, {ptrTy, i32Ty});
-      declareExtern("tsfg_eng_gc", i64Ty, {ptrTy});
-      declareExtern("tsfg_eng_env_alloc", i64Ty, {ptrTy, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_env_parent", i64Ty, {ptrTy, i64Ty});
-      declareExtern("tsfg_eng_env_init_admitted", voidTy, {ptrTy, i64Ty, i32Ty, i16Ty, i64Ty});
-      declareExtern("tsfg_eng_env_store_admitted", voidTy, {ptrTy, i64Ty, i32Ty, i16Ty, i64Ty});
-      declareExtern("tsfg_eng_env_load_tag", i16Ty, {ptrTy, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_env_load_payload", i64Ty, {ptrTy, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_closure_make", i64Ty, {ptrTy, i32Ty, i64Ty});
-      declareExtern("tsfg_eng_closure_fn", i32Ty, {ptrTy, i64Ty});
-      declareExtern("tsfg_eng_closure_env", i64Ty, {ptrTy, i64Ty});
-      declareExtern("tsfg_eng_union_eq", i32Ty, {ptrTy, i16Ty, i64Ty, i16Ty, i64Ty});
-      declareExtern("tsfg_eng_throw", voidTy, {ptrTy, i16Ty, i64Ty});
-      declareExtern("tsfg_eng_has_exc", i32Ty, {ptrTy});
-      declareExtern("tsfg_eng_take_exc_tag", i16Ty, {ptrTy});
-      declareExtern("tsfg_eng_take_exc_payload", i64Ty, {ptrTy});
-      declareExtern("tsfg_eng_arr_create", i64Ty, {ptrTy, i32Ty});
-      declareExtern("tsfg_eng_arr_len", i32Ty, {ptrTy, i64Ty});
-      declareExtern("tsfg_eng_recv_len", i32Ty, {ptrTy, i16Ty, i64Ty});
-      declareExtern("tsfg_eng_arr_push", i32Ty, {ptrTy, i64Ty, i16Ty, i64Ty});
-      declareExtern("tsfg_eng_arr_set", voidTy, {ptrTy, i64Ty, i32Ty, i16Ty, i64Ty});
-      declareExtern("tsfg_eng_arr_resize", voidTy, {ptrTy, i64Ty, i32Ty, i16Ty, i64Ty});
-      declareExtern("tsfg_eng_span_begin", i64Ty, {ptrTy, i64Ty, i32Ty, i32Ty, i32Ty});
-      declareExtern("tsfg_eng_span_release", voidTy, {ptrTy, i64Ty});
-      declareExtern("tsfg_eng_read_elem_tag", i16Ty, {ptrTy, i16Ty, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_read_elem_payload", i64Ty, {ptrTy, i16Ty, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_str_from_u16", i64Ty, {ptrTy, ptrTy, i32Ty});
-      declareExtern("tsfg_eng_str_len", i32Ty, {ptrTy, i64Ty});
-      declareExtern("tsfg_eng_str_concat", i64Ty, {ptrTy, i64Ty, i64Ty});
-      declareExtern("tsfg_eng_str_slice", i64Ty, {ptrTy, i64Ty, i32Ty, i32Ty});
-      declareExtern("tsfg_eng_str_to_case", i64Ty, {ptrTy, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_console_write", voidTy, {ptrTy, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_str_view_byte_len", i32Ty, {ptrTy, i64Ty});
-      declareExtern("tsfg_eng_str_view_byte_at", i32Ty, {ptrTy, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_round_f16", f32Ty, {f64Ty});
-      declareExtern("tsfg_eng_f16_to_u16_bits", i32Ty, {f32Ty});
-      declareExtern("tsfg_eng_u16_bits_to_f16", f32Ty, {i32Ty});
-      declareExtern("tsfg_eng_str_char_code_at", i32Ty, {ptrTy, i64Ty, i32Ty});
-      declareExtern("tsfg_eng_val_to_string", i64Ty, {ptrTy, i16Ty, i64Ty});
     }
   }
 
@@ -932,8 +872,7 @@ struct MlirModuleBuilder {
   }
 
   void emitTsfgRtStrEqHelper() {
-    if (!isTsfgRt) return;
-    mlir::OpBuilder::InsertionGuard g(b);
+mlir::OpBuilder::InsertionGuard g(b);
     b.setInsertionPointToEnd(module->getBody());
     auto fnTy = b.getFunctionType({ptrTy, ptrTy, ptrTy}, {i1Ty});
     auto eqFn = mlir::func::FuncOp::create(b, loc, "tsfg_rt_str_eq_helper", fnTy);
@@ -1007,7 +946,6 @@ struct MlirModuleBuilder {
     auto *chkStrBlk = new mlir::Block();
     auto *strBlk = new mlir::Block();
     auto *chkRefBlk = new mlir::Block();
-    auto *refBlk = isTsfgRt ? nullptr : new mlir::Block();
     auto *payEqBlk = new mlir::Block();
     auto *retTrueBlk = new mlir::Block();
     auto *retFalseBlk = new mlir::Block();
@@ -1017,7 +955,6 @@ struct MlirModuleBuilder {
     eqFn.getBody().push_back(chkStrBlk);
     eqFn.getBody().push_back(strBlk);
     eqFn.getBody().push_back(chkRefBlk);
-    if (refBlk) eqFn.getBody().push_back(refBlk);
     eqFn.getBody().push_back(payEqBlk);
     eqFn.getBody().push_back(retTrueBlk);
     eqFn.getBody().push_back(retFalseBlk);
@@ -1087,26 +1024,13 @@ struct MlirModuleBuilder {
     mlir::cf::CondBranchOp::create(b, loc, isStr, strBlk, chkRefBlk);
 
     b.setInsertionPointToStart(strBlk);
-    if (isTsfgRt) {
+    {
       auto se = callFuncRet("tsfg_rt_str_eq_helper", i1Ty, {eng, payToPtr(lp), payToPtr(rp)});
       mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{se});
-    } else {
-      auto eq32 = callRet("tsfg_eng_union_eq", i32Ty, {eng, lt, lp, rt, rp});
-      auto eq1 = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ne, eq32, cI32(0));
-      mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{eq1});
     }
 
     b.setInsertionPointToStart(chkRefBlk);
-    if (refBlk) {
-      auto isRef = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, lt, cI16(TAG_REF));
-      mlir::cf::CondBranchOp::create(b, loc, isRef, refBlk, payEqBlk);
-      b.setInsertionPointToStart(refBlk);
-      auto eq32 = callRet("tsfg_eng_union_eq", i32Ty, {eng, lt, lp, rt, rp});
-      auto eq1 = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ne, eq32, cI32(0));
-      mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{eq1});
-    } else {
-      mlir::cf::BranchOp::create(b, loc, payEqBlk);
-    }
+    mlir::cf::BranchOp::create(b, loc, payEqBlk);
 
     b.setInsertionPointToStart(payEqBlk);
     auto payEq = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, lp, rp);
@@ -1129,14 +1053,10 @@ struct MlirModuleBuilder {
 
     auto *entry = fn.addEntryBlock();
     b.setInsertionPointToStart(entry);
-    if (isTsfgRt) {
+    {
       auto p = callRet("tsfg_rt_val_to_string_parts", ptrTy,
                        {entry->getArgument(0), entry->getArgument(1), entry->getArgument(2)});
       mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{ptrToPay(p)});
-    } else {
-      auto s = callRet("tsfg_eng_val_to_string", i64Ty,
-                       {entry->getArgument(0), entry->getArgument(1), entry->getArgument(2)});
-      mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{s});
     }
   }
 
@@ -1198,11 +1118,8 @@ struct MlirModuleBuilder {
     mlir::Block *exitBlk = nullptr;
 
     mlir::Value engArg;
-    mlir::Value envArg;        // ptr (TsfgRt) or i64 (CommonEngine)
+    mlir::Value envArg;        // ptr (TsfgRt)
     mlir::Value outValPtr;     // ptr to TsfgVal (TsfgRt)
-    mlir::Value outTagPtr;     // ptr to i16 (CommonEngine)
-    mlir::Value outPayPtr;     // ptr to i64 (CommonEngine)
-    mlir::Value ownEnvSlot;    // ptr to i64 (CommonEngine only)
     LocalSlot envArgLocal;     // GC-rooted frame_mem slot 0 (TsfgRt)
     LocalSlot ownEnvLocal;     // GC-rooted frame_mem slot 1 (TsfgRt)
     mlir::Value shadowFramePtr;
@@ -1212,8 +1129,6 @@ struct MlirModuleBuilder {
     mlir::Value callEnvScratch; // GC-rooted frame_mem slot (2+argBufCapacity) (TsfgRt)
     mlir::Value tmpValBuf;      // GC-rooted frame_mem slot (2+argBufCapacity+1) (TsfgRt)
     mlir::Value tmpValBuf2;     // GC-rooted frame_mem slot (2+argBufCapacity+2) (TsfgRt)
-    mlir::Value callOutTagPtr;  // scratch i16 (CommonEngine)
-    mlir::Value callOutPayPtr;  // scratch i64 (CommonEngine)
 
     uint32_t argBufCapacity = 16;
     uint32_t frameSlotCount = 0;
@@ -1384,7 +1299,7 @@ struct MlirModuleBuilder {
     }
 
     LocalSlot allocLocalSlot(const std::string &tsfgTy) {
-      if (mb.isTsfgRt && nextFrameSlot < frameSlotCount) {
+      if (nextFrameSlot < frameSlotCount) {
         // Place local inside `frame_mem` (with GEP anchored in entryBlk) so GenGc traces & relocates live GcObject*!
         return makeFrameSlotAt(nextFrameSlot++, tsfgTy);
       }
@@ -1451,10 +1366,8 @@ struct MlirModuleBuilder {
       for (auto it = slots.rbegin(); it != slots.rend(); ++it) {
         auto spanPay = loadSlot(*it).pay;
         TsfgBorrowEndOp::create(mb.b, mb.loc, mlir::TypeRange{}, mlir::ValueRange{spanPay});
-        if (mb.isTsfgRt) {
+        {
           mb.callVoid("tsfg_rt_span_release", {engArg, mb.payToPtr(spanPay)});
-        } else {
-          mb.callVoid("tsfg_eng_span_release", {engArg, spanPay});
         }
         if (clearAfter) {
           storeSlot(*it, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
@@ -1472,7 +1385,7 @@ struct MlirModuleBuilder {
     // Update TsfgAotShadowFrame.pc_offset & emit tsfg.safepoint domain op!
     void emitSafepoint() {
       uint32_t pcId = mb.safepointCounter++;
-      if (mb.isTsfgRt && shadowFramePtr) {
+      if (shadowFramePtr) {
         auto pcPtr = mlir::LLVM::GEPOp::create(mb.b, mb.loc, mb.ptrTy, mb.shadowFrameTy,
                                                     shadowFramePtr,
                                                     llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 1});
@@ -1495,16 +1408,14 @@ struct MlirModuleBuilder {
     }
 
     void emitCheckTrapOrExc() {
-      mlir::Value tr = mb.isTsfgRt ? mb.callRet("tsfg_rt_get_trap", mb.i32Ty, {engArg})
-                                   : mb.callRet("tsfg_eng_trap", mb.i32Ty, {engArg});
+      mlir::Value tr = mb.callRet("tsfg_rt_get_trap", mb.i32Ty, {engArg});
       auto isTrapped = mlir::arith::CmpIOp::create(mb.b, mb.loc, mlir::arith::CmpIPredicate::ne, tr, mb.cI32(0));
       mlir::Block *noTrap = createBlock();
       // Traps ALWAYS skip user catch/finally and exit immediately!
       mlir::cf::CondBranchOp::create(mb.b, mb.loc, isTrapped, exitBlk, noTrap);
       mb.b.setInsertionPointToStart(noTrap);
 
-      mlir::Value hasExc = mb.isTsfgRt ? mb.callRet("tsfg_rt_has_exc", mb.i32Ty, {engArg})
-                                       : mb.callRet("tsfg_eng_has_exc", mb.i32Ty, {engArg});
+      mlir::Value hasExc = mb.callRet("tsfg_rt_has_exc", mb.i32Ty, {engArg});
       auto isExc = mlir::arith::CmpIOp::create(mb.b, mb.loc, mlir::arith::CmpIPredicate::ne, hasExc, mb.cI32(0));
       mlir::Block *noExc = createBlock();
       mlir::Block *unwindDest = exitBlk;
@@ -1529,8 +1440,7 @@ struct MlirModuleBuilder {
     }
 
     void emitSetTrap(int32_t code) {
-      if (mb.isTsfgRt) mb.callVoid("tsfg_rt_set_trap", {engArg, mb.cI32(code)});
-      else mb.callVoid("tsfg_eng_set_trap", {engArg, mb.cI32(code)});
+      mb.callVoid("tsfg_rt_set_trap", {engArg, mb.cI32(code)});
       mlir::cf::BranchOp::create(mb.b, mb.loc, exitBlk);
     }
 
@@ -1544,7 +1454,7 @@ struct MlirModuleBuilder {
       auto resSlot = allocLocalSlot(resTy.str());
       storeSlot(resSlot, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
       LocalSlot recvSlot;
-      if (mb.isTsfgRt) recvSlot = rootVal(recv);
+      recvSlot = rootVal(recv);
       auto isUndef = mlir::arith::CmpIOp::create(mb.b, mb.loc, mlir::arith::CmpIPredicate::eq, recv.tag, mb.cI16(TAG_UNDEF));
       auto isNull = mlir::arith::CmpIOp::create(mb.b, mb.loc, mlir::arith::CmpIPredicate::eq, recv.tag, mb.cI16(TAG_NULL));
       auto isNullish = mlir::arith::OrIOp::create(mb.b, mb.loc, isUndef, isNull);
@@ -1552,7 +1462,7 @@ struct MlirModuleBuilder {
       auto *doneB = createBlock();
       mlir::cf::CondBranchOp::create(mb.b, mb.loc, isNullish, doneB, nonNullB);
       mb.b.setInsertionPointToStart(nonNullB);
-      BoxedVal liveRecv = mb.isTsfgRt ? loadSlot(recvSlot) : recv;
+      BoxedVal liveRecv = loadSlot(recvSlot);
       BoxedVal val = body(liveRecv);
       if (!isTerminated()) {
         storeSlot(resSlot, val);
@@ -1564,9 +1474,8 @@ struct MlirModuleBuilder {
 
     BoxedVal emitStringIndexBoundsChecked(BoxedVal s, mlir::Value idx32) {
       LocalSlot sSlot;
-      if (mb.isTsfgRt) sSlot = rootVal(s);
-      auto strLen = mb.isTsfgRt ? mb.callRet("tsfg_rt_string_len", mb.i32Ty, {mb.payToPtr(s.pay)})
-                                : mb.callRet("tsfg_eng_str_len", mb.i32Ty, {engArg, s.pay});
+      sSlot = rootVal(s);
+      auto strLen = mb.callRet("tsfg_rt_string_len", mb.i32Ty, {mb.payToPtr(s.pay)});
       auto oob = mlir::arith::CmpIOp::create(mb.b, mb.loc, mlir::arith::CmpIPredicate::uge, idx32, strLen);
       auto *trapB = createBlock();
       auto *okB = createBlock();
@@ -1575,20 +1484,14 @@ struct MlirModuleBuilder {
       emitSetTrap(RT_TRAP_BOUNDS);
       mb.b.setInsertionPointToStart(okB);
       auto end32 = mlir::arith::AddIOp::create(mb.b, mb.loc, idx32, mb.cI32(1));
-      if (mb.isTsfgRt) {
-        s = loadSlot(sSlot);
-        auto p = mb.callRet("tsfg_rt_string_slice", mb.ptrTy, {engArg, mb.payToPtr(s.pay), idx32, end32});
-        emitCheckTrapOrExc();
-        return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
-      }
-      auto h = mb.callRet("tsfg_eng_str_slice", mb.i64Ty, {engArg, s.pay, idx32, end32});
+      s = loadSlot(sSlot);
+      auto p = mb.callRet("tsfg_rt_string_slice", mb.ptrTy, {engArg, mb.payToPtr(s.pay), idx32, end32});
       emitCheckTrapOrExc();
-      return {mb.cI16(TAG_STRING), h};
+      return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
     }
 
     BoxedVal emitGlobalGet(uint32_t slot) {
-      if (mb.isTsfgRt) {
-        if (mb.isWin64) {
+              if (mb.isWin64) {
           mb.callVoid("tsfg_rt_global_get", {tmpValBuf, engArg, mb.cI32(slot)});
           emitCheckTrapOrExc();
           return mb.loadTsfgVal(tmpValBuf);
@@ -1596,16 +1499,10 @@ struct MlirModuleBuilder {
         auto pair = mb.callRet("tsfg_rt_global_get", mb.sysvPairTy, {engArg, mb.cI32(slot)});
         emitCheckTrapOrExc();
         return mb.unpackSysvTsfgVal(pair);
-      }
-      auto tag = mb.callRet("tsfg_eng_global_get_tag", mb.i16Ty, {engArg, mb.cI32(slot)});
-      auto pay = mb.callRet("tsfg_eng_global_get_payload", mb.i64Ty, {engArg, mb.cI32(slot)});
-      emitCheckTrapOrExc();
-      return {tag, pay};
-    }
+}
 
     void emitGlobalSet(uint32_t slot, BoxedVal v) {
-      if (mb.isTsfgRt) {
-        if (mb.isWin64) {
+              if (mb.isWin64) {
           mb.storeTsfgVal(tmpValBuf, v);
           mb.callVoid("tsfg_rt_global_set", {engArg, mb.cI32(slot), tmpValBuf});
         } else {
@@ -1613,40 +1510,26 @@ struct MlirModuleBuilder {
           mb.callVoid("tsfg_rt_global_set", {engArg, mb.cI32(slot), lo, hi});
         }
         return;
-      }
-      mb.callVoid("tsfg_eng_global_set", {engArg, mb.cI32(slot), v.tag, v.pay});
-    }
+}
 
     BoxedVal emitEnvLoad(int32_t envDepth, int32_t envSlot) {
-      if (mb.isTsfgRt) {
-        mlir::Value curEnv = (envDepth == 0) ? loadOwnEnvPtr() : loadEnvArgPtr();
-        for (int32_t hop = 1; hop < envDepth; ++hop) {
-          curEnv = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curEnv, mb.cI32(0)});
-        }
-        auto tag64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curEnv, mb.cI32(2 * envSlot)});
-        auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curEnv, mb.cI32(2 * envSlot + 1)});
-        auto tag = mlir::arith::TruncIOp::create(mb.b, mb.loc, mb.i16Ty, tag64);
-        // If GC-managed pointer, refresh potentially relocated GcObject* from GC edge table!
-        auto isRef = mb.isGcPtrTag(tag);
-        auto edgePtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curEnv, mb.cI32(1 + envSlot)});
-        auto edgePay = mb.ptrToPay(edgePtr);
-        auto finalPay = mlir::arith::SelectOp::create(mb.b, mb.loc, isRef, edgePay, pay);
-        return {tag, finalPay};
-      }
-      mlir::Value curEnv = (envDepth == 0)
-                               ? mlir::LLVM::LoadOp::create(mb.b, mb.loc, mb.i64Ty, ownEnvSlot).getResult()
-                               : envArg;
+      mlir::Value curEnv = (envDepth == 0) ? loadOwnEnvPtr() : loadEnvArgPtr();
       for (int32_t hop = 1; hop < envDepth; ++hop) {
-        curEnv = mb.callRet("tsfg_eng_env_parent", mb.i64Ty, {engArg, curEnv});
+        curEnv = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curEnv, mb.cI32(0)});
       }
-      auto tag = mb.callRet("tsfg_eng_env_load_tag", mb.i16Ty, {engArg, curEnv, mb.cI32(envSlot)});
-      auto pay = mb.callRet("tsfg_eng_env_load_payload", mb.i64Ty, {engArg, curEnv, mb.cI32(envSlot)});
-      return {tag, pay};
+      auto tag64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curEnv, mb.cI32(2 * envSlot)});
+      auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curEnv, mb.cI32(2 * envSlot + 1)});
+      auto tag = mlir::arith::TruncIOp::create(mb.b, mb.loc, mb.i16Ty, tag64);
+      // If GC-managed pointer, refresh potentially relocated GcObject* from GC edge table!
+      auto isRef = mb.isGcPtrTag(tag);
+      auto edgePtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curEnv, mb.cI32(1 + envSlot)});
+      auto edgePay = mb.ptrToPay(edgePtr);
+      auto finalPay = mlir::arith::SelectOp::create(mb.b, mb.loc, isRef, edgePay, pay);
+      return {tag, finalPay};
     }
 
     void emitEnvStore(int32_t envDepth, int32_t envSlot, BoxedVal v, bool isInit = false) {
-      if (mb.isTsfgRt) {
-        mlir::Value curEnv = (envDepth == 0) ? loadOwnEnvPtr() : loadEnvArgPtr();
+              mlir::Value curEnv = (envDepth == 0) ? loadOwnEnvPtr() : loadEnvArgPtr();
         for (int32_t hop = 1; hop < envDepth; ++hop) {
           curEnv = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curEnv, mb.cI32(0)});
         }
@@ -1657,22 +1540,12 @@ struct MlirModuleBuilder {
         auto childPtr = mlir::arith::SelectOp::create(mb.b, mb.loc, isRef, mb.payToPtr(v.pay), mb.cNullPtr());
         mb.callVoid("tsfg_rt_obj_set_ref", {engArg, curEnv, mb.cI32(1 + envSlot), childPtr});
         return;
-      }
-      mlir::Value curEnv = (envDepth == 0)
-                               ? mlir::LLVM::LoadOp::create(mb.b, mb.loc, mb.i64Ty, ownEnvSlot).getResult()
-                               : envArg;
-      for (int32_t hop = 1; hop < envDepth; ++hop) {
-        curEnv = mb.callRet("tsfg_eng_env_parent", mb.i64Ty, {engArg, curEnv});
-      }
-      mb.callVoid(isInit ? "tsfg_eng_env_init_admitted" : "tsfg_eng_env_store_admitted",
-                  {engArg, curEnv, mb.cI32(envSlot), v.tag, v.pay});
-    }
+}
 
     void emitCloneOwnEnv() {
       if (!fn.needsEnv) return;
       uint32_t nSlots = static_cast<uint32_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
-      if (mb.isTsfgRt) {
-        auto parentEnv = loadEnvArgPtr();
+              auto parentEnv = loadEnvArgPtr();
         auto newEnv = mb.callRet("tsfg_rt_alloc_env", mb.ptrTy, {engArg, mb.cI32(nSlots), parentEnv});
         emitCheckTrapOrExc();
         auto newEnvSlot = rootVal({mb.cI16(TAG_REF), mb.ptrToPay(newEnv)});
@@ -1688,18 +1561,7 @@ struct MlirModuleBuilder {
         }
         storeSlot(ownEnvLocal, loadSlot(newEnvSlot));
         return;
-      }
-      if (!ownEnvSlot) return;
-      auto oldId = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, ownEnvSlot).getResult();
-      auto parentId = mb.callRet("tsfg_eng_env_parent", mb.i64Ty, {engArg, oldId});
-      auto newId = mb.callRet("tsfg_eng_env_alloc", mb.i64Ty, {engArg, parentId, mb.cI32(nSlots)});
-      for (uint32_t k = 0; k < static_cast<uint32_t>(fn.ownEnvSlots.size()); ++k) {
-        auto t = mb.callRet("tsfg_eng_env_load_tag", mb.i16Ty, {engArg, oldId, mb.cI32(k)});
-        auto p = mb.callRet("tsfg_eng_env_load_payload", mb.i64Ty, {engArg, oldId, mb.cI32(k)});
-        mb.callVoid("tsfg_eng_env_init_admitted", {engArg, newId, mb.cI32(k), t, p});
-      }
-      mlir::LLVM::StoreOp::create(mb.b, loc(), newId, ownEnvSlot);
-    }
+}
 
     mlir::Value logicalAssignNeedsRhsI1(const std::string &op, BoxedVal cur) {
       if (op == "||=") {
@@ -1717,7 +1579,7 @@ struct MlirModuleBuilder {
 
     BoxedVal emitObjCloneIfValue(BoxedVal v, llvm::StringRef type, const HirExpr *srcExpr) {
       if (!isValueType(type, mb.prog) || (srcExpr && srcExpr->kind == "new")) return v;
-      if (mb.isTsfgRt) {
+      {
         const auto *td = mb.prog.findType(type);
         uint32_t nFields = td ? static_cast<uint32_t>(std::max<size_t>(td->fields.size(), 1)) : 1;
         // Root source object before alloc in case minor GC relocates it!
@@ -1736,8 +1598,6 @@ struct MlirModuleBuilder {
         }
         return {mb.cI16(TAG_REF), mb.ptrToPay(dstPtr)};
       }
-      auto cloned = mb.callRet("tsfg_eng_clone_obj", mb.i64Ty, {engArg, v.pay});
-      return {mb.cI16(TAG_REF), cloned};
     }
 
     BoxedVal emitSubIntWrap(BoxedVal v, llvm::StringRef type) {
@@ -1806,12 +1666,8 @@ struct MlirModuleBuilder {
 
       // String concat
       if (op == "+" && (resTy == "string" || lhsTy == "string" || rhsTy == "string")) {
-        if (mb.isTsfgRt) {
-          auto res = mb.callRet("tsfg_rt_string_concat", mb.ptrTy, {engArg, mb.payToPtr(l.pay), mb.payToPtr(r.pay)});
-          return {mb.cI16(TAG_STRING), mb.ptrToPay(res)};
-        }
-        auto res = mb.callRet("tsfg_eng_str_concat", mb.i64Ty, {engArg, l.pay, r.pay});
-        return {mb.cI16(TAG_STRING), res};
+        auto res = mb.callRet("tsfg_rt_string_concat", mb.ptrTy, {engArg, mb.payToPtr(l.pay), mb.payToPtr(r.pay)});
+        return {mb.cI16(TAG_STRING), mb.ptrToPay(res)};
       }
 
       llvm::StringRef opTy = (op == "<" || op == "<=" || op == ">" || op == ">=") ? lhsTy : resTy;
@@ -1823,7 +1679,7 @@ struct MlirModuleBuilder {
         auto rf = mb.payToF32(r.pay, rhsTy);
         auto roundF16 = [&](mlir::Value f32Val) -> BoxedVal {
           auto d = mlir::arith::ExtFOp::create(mb.b, loc(), mb.f64Ty, f32Val, mlir::arith::FastMathFlagsAttr{}).getResult();
-          auto r = mb.callRet(mb.isTsfgRt ? "tsfg_rt_round_f16" : "tsfg_eng_round_f16", mb.f32Ty, {d});
+          auto r = mb.callRet("tsfg_rt_round_f16", mb.f32Ty, {d});
           return {mb.cI16(TAG_F32), mb.canonF32(r)};
         };
         if (op == "+") return roundF16(mlir::arith::AddFOp::create(mb.b, loc(), lf, rf));
@@ -1878,7 +1734,7 @@ struct MlirModuleBuilder {
         if (op == "|") return {mb.cI16(tag), mlir::arith::OrIOp::create(mb.b, loc(), l.pay, r.pay)};
         if (op == "^") return {mb.cI16(tag), mlir::arith::XOrIOp::create(mb.b, loc(), l.pay, r.pay)};
         if (op == "/" || op == "%") {
-          if (!isU && mb.isTsfgRt) {
+          if (!isU) {
             auto res = mb.callRet(op == "/" ? "tsfg_rt_div_i64" : "tsfg_rt_rem_i64", mb.i64Ty, {engArg, l.pay, r.pay});
             emitCheckTrapOrExc();
             return {mb.cI16(tag), res};
@@ -1888,7 +1744,7 @@ struct MlirModuleBuilder {
           auto *okB = createBlock();
           mlir::cf::CondBranchOp::create(mb.b, loc(), isZero, trapB, okB);
           mb.b.setInsertionPointToStart(trapB);
-          emitSetTrap(mb.isTsfgRt ? (op == "/" ? RT_TRAP_DIVIDE_ZERO : RT_TRAP_REMAINDER_ZERO) : 3);
+          emitSetTrap((op == "/" ? RT_TRAP_DIVIDE_ZERO : RT_TRAP_REMAINDER_ZERO));
           mb.b.setInsertionPointToStart(okB);
           if (isU) {
             auto res = (op == "/") ? mlir::arith::DivUIOp::create(mb.b, loc(), l.pay, r.pay).getResult()
@@ -1920,20 +1776,12 @@ struct MlirModuleBuilder {
                         ? mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, r32).getResult()
                         : mlir::arith::ExtSIOp::create(mb.b, loc(), mb.i64Ty, r32).getResult();
           }
-          if (mb.isTsfgRt) {
+          {
             // `tsfg_rt_shift_check` returns 1 if valid, 0 + sets TRAP_SHIFT_COUNT(15) if invalid!
             auto chk = mb.callRet("tsfg_rt_shift_check", mb.i32Ty, {engArg, cnt64, mb.cI32(64)});
             auto bad = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, chk, mb.cI32(0));
             auto *okB = createBlock();
             mlir::cf::CondBranchOp::create(mb.b, loc(), bad, exitBlk, okB);
-            mb.b.setInsertionPointToStart(okB);
-          } else {
-            auto outOfRange = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::uge, cnt64, mb.cI64(64));
-            auto *trapB = createBlock();
-            auto *okB = createBlock();
-            mlir::cf::CondBranchOp::create(mb.b, loc(), outOfRange, trapB, okB);
-            mb.b.setInsertionPointToStart(trapB);
-            emitSetTrap(4);
             mb.b.setInsertionPointToStart(okB);
           }
           auto amt64 = mlir::arith::AndIOp::create(mb.b, loc(), cnt64, mb.cI64(63));
@@ -1961,7 +1809,7 @@ struct MlirModuleBuilder {
       if (op == "^") return emitSubIntWrap({mb.cI16(resTag), mb.i32ToPay(mlir::arith::XOrIOp::create(mb.b, loc(), li, ri))}, opTy);
 
       if (op == "/" || op == "%") {
-        if (!isU32 && mb.isTsfgRt) {
+        if (!isU32) {
           auto res = mb.callRet(op == "/" ? "tsfg_rt_div_i32" : "tsfg_rt_rem_i32", mb.i32Ty, {engArg, li, ri});
           emitCheckTrapOrExc();
           return emitSubIntWrap({mb.cI16(resTag), mb.i32ToPay(res)}, opTy);
@@ -1971,7 +1819,7 @@ struct MlirModuleBuilder {
         auto *okB = createBlock();
         mlir::cf::CondBranchOp::create(mb.b, loc(), isZero, trapB, okB);
         mb.b.setInsertionPointToStart(trapB);
-        emitSetTrap(mb.isTsfgRt ? (op == "/" ? RT_TRAP_DIVIDE_ZERO : RT_TRAP_REMAINDER_ZERO) : 3);
+        emitSetTrap((op == "/" ? RT_TRAP_DIVIDE_ZERO : RT_TRAP_REMAINDER_ZERO));
         mb.b.setInsertionPointToStart(okB);
         if (isU32) {
           auto res = (op == "/") ? mlir::arith::DivUIOp::create(mb.b, loc(), li, ri).getResult()
@@ -1999,7 +1847,7 @@ struct MlirModuleBuilder {
       if (op == "<<" || op == ">>" || op == ">>>") {
         int32_t shiftWidth = (opTy == "i8" || opTy == "u8") ? 8
                            : (opTy == "i16" || opTy == "u16") ? 16 : 32;
-        if (mb.isTsfgRt) {
+        {
           mlir::Value cnt64;
           if (rhsTy == "i64" || rhsTy == "isize" || rhsTy == "u64" || rhsTy == "usize") {
             cnt64 = r.pay;
@@ -2013,15 +1861,6 @@ struct MlirModuleBuilder {
           auto bad = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, chk, mb.cI32(0));
           auto *okB = createBlock();
           mlir::cf::CondBranchOp::create(mb.b, loc(), bad, exitBlk, okB);
-          mb.b.setInsertionPointToStart(okB);
-        } else {
-          auto widthVal = mb.cI32(shiftWidth);
-          auto outOfRange = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::uge, ri, widthVal);
-          auto *trapB = createBlock();
-          auto *okB = createBlock();
-          mlir::cf::CondBranchOp::create(mb.b, loc(), outOfRange, trapB, okB);
-          mb.b.setInsertionPointToStart(trapB);
-          emitSetTrap(4);
           mb.b.setInsertionPointToStart(okB);
         }
         auto sh32 = mlir::arith::AndIOp::create(mb.b, loc(), ri, mb.cI32(31));
@@ -2050,25 +1889,17 @@ struct MlirModuleBuilder {
       mlir::Value dataPtr = (len > 0)
                                 ? mlir::LLVM::AddressOfOp::create(mb.b, loc(), mb.ptrTy, sym).getResult()
                                 : mb.cNullPtr();
-      if (mb.isTsfgRt) {
-        auto p = mb.callRet("tsfg_rt_alloc_string_u16", mb.ptrTy, {engArg, dataPtr, mb.cI32(len)});
-        emitCheckTrapOrExc();
-        return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
-      }
-      auto h = mb.callRet("tsfg_eng_str_from_u16", mb.i64Ty, {engArg, dataPtr, mb.cI32(len)});
+      auto p = mb.callRet("tsfg_rt_alloc_string_u16", mb.ptrTy, {engArg, dataPtr, mb.cI32(len)});
       emitCheckTrapOrExc();
-      return {mb.cI16(TAG_STRING), h};
+      return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
     }
 
     mlir::Value emitStrLenVal(BoxedVal s) {
-      return mb.isTsfgRt ? mb.callRet("tsfg_rt_string_len", mb.i32Ty, {mb.payToPtr(s.pay)})
-                         : mb.callRet("tsfg_eng_str_len", mb.i32Ty, {engArg, s.pay});
+      return mb.callRet("tsfg_rt_string_len", mb.i32Ty, {mb.payToPtr(s.pay)});
     }
 
     mlir::Value emitStrCharCodeAtVal(BoxedVal s, mlir::Value idx32) {
-      auto cu = mb.isTsfgRt
-                    ? mb.callRet("tsfg_rt_string_char_code_at", mb.i32Ty, {engArg, mb.payToPtr(s.pay), idx32})
-                    : mb.callRet("tsfg_eng_str_char_code_at", mb.i32Ty, {engArg, s.pay, idx32});
+      auto cu = mb.callRet("tsfg_rt_string_char_code_at", mb.i32Ty, {engArg, mb.payToPtr(s.pay), idx32});
       emitCheckTrapOrExc();
       return cu;
     }
@@ -2076,49 +1907,32 @@ struct MlirModuleBuilder {
     BoxedVal emitStrConcatSlots(const LocalSlot &aSlot, const LocalSlot &bSlot) {
       BoxedVal a = loadSlot(aSlot);
       BoxedVal bVal = loadSlot(bSlot);
-      if (mb.isTsfgRt) {
-        auto p = mb.callRet("tsfg_rt_string_concat", mb.ptrTy,
-                            {engArg, mb.payToPtr(a.pay), mb.payToPtr(bVal.pay)});
-        emitCheckTrapOrExc();
-        return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
-      }
-      auto h = mb.callRet("tsfg_eng_str_concat", mb.i64Ty, {engArg, a.pay, bVal.pay});
+      auto p = mb.callRet("tsfg_rt_string_concat", mb.ptrTy,
+                          {engArg, mb.payToPtr(a.pay), mb.payToPtr(bVal.pay)});
       emitCheckTrapOrExc();
-      return {mb.cI16(TAG_STRING), h};
+      return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
     }
 
     BoxedVal emitStrSliceSlot(const LocalSlot &sSlot, mlir::Value st32, mlir::Value en32) {
       BoxedVal s = loadSlot(sSlot);
-      if (mb.isTsfgRt) {
-        auto p = mb.callRet("tsfg_rt_string_slice", mb.ptrTy, {engArg, mb.payToPtr(s.pay), st32, en32});
-        emitCheckTrapOrExc();
-        return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
-      }
-      auto h = mb.callRet("tsfg_eng_str_slice", mb.i64Ty, {engArg, s.pay, st32, en32});
+      auto p = mb.callRet("tsfg_rt_string_slice", mb.ptrTy, {engArg, mb.payToPtr(s.pay), st32, en32});
       emitCheckTrapOrExc();
-      return {mb.cI16(TAG_STRING), h};
+      return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
     }
 
     BoxedVal emitStrToCaseSlot(const LocalSlot &sSlot, bool toUpper) {
       BoxedVal s = loadSlot(sSlot);
       auto flag = mb.cI32(toUpper ? 1 : 0);
-      if (mb.isTsfgRt) {
-        auto p = mb.callRet("tsfg_rt_string_to_case", mb.ptrTy, {engArg, mb.payToPtr(s.pay), flag});
-        emitCheckTrapOrExc();
-        return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
-      }
-      auto h = mb.callRet("tsfg_eng_str_to_case", mb.i64Ty, {engArg, s.pay, flag});
+      auto p = mb.callRet("tsfg_rt_string_to_case", mb.ptrTy, {engArg, mb.payToPtr(s.pay), flag});
       emitCheckTrapOrExc();
-      return {mb.cI16(TAG_STRING), h};
+      return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
     }
 
     void emitConsoleWriteSlot(const LocalSlot &strSlot, int32_t level) {
       BoxedVal s = loadSlot(strSlot);
       auto lvl = mb.cI32(level);
-      if (mb.isTsfgRt) {
+      {
         mb.callVoid("tsfg_rt_console_write", {engArg, mb.payToPtr(s.pay), lvl});
-      } else {
-        mb.callVoid("tsfg_eng_console_write", {engArg, s.pay, lvl});
       }
     }
 
@@ -2129,35 +1943,24 @@ struct MlirModuleBuilder {
     }
 
     BoxedVal emitAllocEmptyArray() {
-      if (mb.isTsfgRt) {
-        auto p = mb.callRet("tsfg_rt_alloc_array", mb.ptrTy, {engArg, mb.cI32(0)});
-        emitCheckTrapOrExc();
-        return {mb.cI16(TAG_ARRAY), mb.ptrToPay(p)};
-      }
-      auto id = mb.callRet("tsfg_eng_arr_create", mb.i64Ty, {engArg, mb.cI32(0)});
+      auto p = mb.callRet("tsfg_rt_alloc_array", mb.ptrTy, {engArg, mb.cI32(0)});
       emitCheckTrapOrExc();
-      return {mb.cI16(TAG_ARRAY), id};
+      return {mb.cI16(TAG_ARRAY), mb.ptrToPay(p)};
     }
 
     mlir::Value emitContainerLenVal(BoxedVal c, llvm::StringRef ty) {
       bool isSp = isSpanType(stripNullish(ty));
-      if (mb.isTsfgRt) {
-        if (isSp) {
-          auto l = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, mb.payToPtr(c.pay)});
-          emitCheckTrapOrExc();
-          return l;
-        }
-        return mb.callRet("tsfg_rt_array_len", mb.i32Ty, {mb.payToPtr(c.pay)});
+      if (isSp) {
+        auto l = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, mb.payToPtr(c.pay)});
+        emitCheckTrapOrExc();
+        return l;
       }
-      auto l = mb.callRet("tsfg_eng_recv_len", mb.i32Ty, {engArg, c.tag, c.pay});
-      emitCheckTrapOrExc();
-      return l;
+      return mb.callRet("tsfg_rt_array_len", mb.i32Ty, {mb.payToPtr(c.pay)});
     }
 
     BoxedVal emitContainerGetVal(BoxedVal c, mlir::Value idx32, llvm::StringRef ty) {
       bool isSp = isSpanType(stripNullish(ty));
-      if (mb.isTsfgRt) {
-        const char *sym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
+              const char *sym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
         if (mb.isWin64) {
           mb.callVoid(sym, {tmpValBuf, engArg, mb.payToPtr(c.pay), idx32});
           emitCheckTrapOrExc();
@@ -2166,16 +1969,10 @@ struct MlirModuleBuilder {
         auto pair = mb.callRet(sym, mb.sysvPairTy, {engArg, mb.payToPtr(c.pay), idx32});
         emitCheckTrapOrExc();
         return mb.unpackSysvTsfgVal(pair);
-      }
-      auto tag = mb.callRet("tsfg_eng_read_elem_tag", mb.i16Ty, {engArg, c.tag, c.pay, idx32});
-      auto pay = mb.callRet("tsfg_eng_read_elem_payload", mb.i64Ty, {engArg, c.tag, c.pay, idx32});
-      emitCheckTrapOrExc();
-      return {tag, pay};
-    }
+}
 
     void emitArraySetSlot(const LocalSlot &arrSlot, mlir::Value idx32, BoxedVal v) {
-      if (mb.isTsfgRt) {
-        if (mb.isWin64) {
+              if (mb.isWin64) {
           mb.storeTsfgVal(tmpValBuf, v);
           auto arrPtr = mb.payToPtr(loadSlot(arrSlot).pay);
           mb.callVoid("tsfg_rt_array_set", {engArg, arrPtr, idx32, tmpValBuf});
@@ -2186,15 +1983,11 @@ struct MlirModuleBuilder {
         }
         emitCheckTrapOrExc();
         return;
-      }
-      mb.callVoid("tsfg_eng_arr_set", {engArg, loadSlot(arrSlot).pay, idx32, v.tag, v.pay});
-      emitCheckTrapOrExc();
-    }
+}
 
     mlir::Value emitArrayPushSlot(const LocalSlot &arrSlot, BoxedVal v) {
       mlir::Value newLen;
-      if (mb.isTsfgRt) {
-        if (mb.isWin64) {
+              if (mb.isWin64) {
           mb.storeTsfgVal(tmpValBuf, v);
           auto arrPtr = mb.payToPtr(loadSlot(arrSlot).pay);
           newLen = mb.callRet("tsfg_rt_array_push", mb.i32Ty, {engArg, arrPtr, tmpValBuf});
@@ -2205,18 +1998,11 @@ struct MlirModuleBuilder {
         }
         emitCheckTrapOrExc();
         return newLen;
-      }
-      newLen = mb.callRet("tsfg_eng_arr_push", mb.i32Ty, {engArg, loadSlot(arrSlot).pay, v.tag, v.pay});
-      emitCheckTrapOrExc();
-      return newLen;
-    }
+}
 
     void emitArrayResizeShrinkSlot(const LocalSlot &arrSlot, mlir::Value newLen32) {
-      if (mb.isTsfgRt) {
+      {
         mb.callVoid("tsfg_rt_array_resize", {engArg, mb.payToPtr(loadSlot(arrSlot).pay), newLen32});
-      } else {
-        mb.callVoid("tsfg_eng_arr_resize",
-                    {engArg, loadSlot(arrSlot).pay, newLen32, mb.cI16(TAG_UNDEF), mb.cI64(0)});
       }
       emitCheckTrapOrExc();
     }
@@ -2270,8 +2056,7 @@ struct MlirModuleBuilder {
     BoxedVal emitInvokeClosureSlots(const LocalSlot &cbSlot, const std::vector<LocalSlot> &argSlots,
                                     uint16_t cbArity, llvm::StringRef resTy) {
       uint32_t argc = std::min<uint32_t>(cbArity, static_cast<uint32_t>(argSlots.size()));
-      if (mb.isTsfgRt) {
-        BoxedVal clVal = loadSlot(cbSlot);
+              BoxedVal clVal = loadSlot(cbSlot);
         auto clPtr = mb.payToPtr(clVal.pay);
         auto fnId64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {clPtr, mb.cI32(0)});
         auto fnId32 = mb.payToI32(fnId64);
@@ -2295,38 +2080,7 @@ struct MlirModuleBuilder {
         mb.callRet("tsfg_rt_call_hot", mb.i32Ty, {engArg, fnId32, envPtr, argsPtr, mb.cI32(argc), tmpValBuf});
         emitCheckTrapOrExc();
         return mb.loadTsfgVal(tmpValBuf);
-      }
-      BoxedVal clVal = loadSlot(cbSlot);
-      std::vector<BoxedVal> cargs;
-      cargs.reserve(argc);
-      for (uint32_t i = 0; i < argc; ++i) cargs.push_back(loadSlot(argSlots[i]));
-      auto resSlot = allocLocalSlot(resTy.str());
-      storeSlot(resSlot, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
-      auto fnId = mb.callRet("tsfg_eng_closure_fn", mb.i32Ty, {engArg, clVal.pay});
-      auto clEnv = mb.callRet("tsfg_eng_closure_env", mb.i64Ty, {engArg, clVal.pay});
-      auto *doneB = createBlock();
-      for (size_t i = 0; i < mb.prog.functions.size(); ++i) {
-        const auto &cand = mb.prog.functions[i];
-        if (cand.kind == "gpu_kernel") continue;
-        if (cand.params.size() > cargs.size()) continue;
-        auto isMatch = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, fnId,
-                                                   mb.cI32(static_cast<int32_t>(i)));
-        auto *callB = createBlock();
-        auto *nextB = createBlock();
-        mlir::cf::CondBranchOp::create(mb.b, loc(), isMatch, callB, nextB);
-        mb.b.setInsertionPointToStart(callB);
-        std::vector<BoxedVal> subArgs(cargs.begin(), cargs.begin() + cand.params.size());
-        BoxedVal rv = emitCallToFunction(static_cast<uint32_t>(i), cand.id, clEnv, subArgs, false);
-        if (!isTerminated()) {
-          storeSlot(resSlot, rv);
-          mlir::cf::BranchOp::create(mb.b, loc(), doneB);
-        }
-        mb.b.setInsertionPointToStart(nextB);
-      }
-      mlir::cf::BranchOp::create(mb.b, loc(), doneB);
-      mb.b.setInsertionPointToStart(doneB);
-      return loadSlot(resSlot);
-    }
+}
 
     BoxedVal emitStrSearchImpl(const LocalSlot &sSlot, const LocalSlot &qSlot,
                                mlir::Value startPos32, bool isIncludes, bool isLast) {
@@ -2419,8 +2173,7 @@ struct MlirModuleBuilder {
     mlir::Value resolveEnvForCallee(uint32_t targetIdx) {
       if (!mb.fnExpectsEnvParam(targetIdx)) return nullptr;
       const auto &calleeFn = mb.prog.functions[targetIdx];
-      if (mb.isTsfgRt) {
-        if (calleeFn.parentFnId == fn.id) {
+              if (calleeFn.parentFnId == fn.id) {
           return fn.needsEnv ? loadOwnEnvPtr() : loadEnvArgPtr();
         }
         mlir::Value curEnv = loadEnvArgPtr();
@@ -2429,24 +2182,12 @@ struct MlirModuleBuilder {
           curEnv = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curEnv, mb.cI32(0)});
         }
         return curEnv;
-      }
-      if (calleeFn.parentFnId == fn.id) {
-        return ownEnvSlot ? mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, ownEnvSlot).getResult()
-                          : (envArg ? envArg : mb.cI64(0));
-      }
-      mlir::Value curEnv = envArg ? envArg : mb.cI64(0);
-      int32_t hops = mb.envHopsFromParent(fn, calleeFn.parentFnId);
-      for (int32_t h = 0; h < hops; ++h) {
-        curEnv = mb.callRet("tsfg_eng_env_parent", mb.i64Ty, {engArg, curEnv});
-      }
-      return curEnv;
-    }
+}
 
     BoxedVal emitCallToFunction(uint32_t targetIdx, llvm::StringRef targetId,
                                 mlir::Value closureEnv, const std::vector<BoxedVal> &callArgs,
                                 bool hotEligible) {
-      if (mb.isTsfgRt) {
-        // Pack arguments AND closureEnv into GC-rooted `frame_mem` slots BEFORE safepoint!
+              // Pack arguments AND closureEnv into GC-rooted `frame_mem` slots BEFORE safepoint!
         uint32_t argc = static_cast<uint32_t>(callArgs.size());
         mlir::Value argsPtr = mb.cNullPtr();
         if (argc > 0) {
@@ -2481,35 +2222,7 @@ struct MlirModuleBuilder {
         }
         emitCheckTrapOrExc();
         return mb.loadTsfgVal(tmpValBuf);
-      }
-
-      emitSafepoint();
-      // CommonEngine mode: direct call `void @aot_cmn_...(ptr eng, ptr out_tag, ptr out_pay, ...)`
-      llvm::SmallVector<mlir::Value, 12> llvmArgs;
-      llvmArgs.push_back(engArg);
-      llvmArgs.push_back(callOutTagPtr);
-      llvmArgs.push_back(callOutPayPtr);
-      const auto &calleeFn = mb.prog.functions[targetIdx];
-      if (mb.fnExpectsEnvParam(targetIdx)) {
-        llvmArgs.push_back(mb.cI16(TAG_REF));
-        llvmArgs.push_back(closureEnv ? closureEnv : mb.cI64(0));
-      }
-      for (const auto &a : callArgs) {
-        llvmArgs.push_back(a.tag);
-        llvmArgs.push_back(a.pay);
-      }
-      // Pad any missing default args with undef
-      size_t expectedUserParams = calleeFn.params.size();
-      for (size_t i = callArgs.size(); i < expectedUserParams; ++i) {
-        llvmArgs.push_back(mb.cI16(TAG_UNDEF));
-        llvmArgs.push_back(mb.cI64(0));
-      }
-      mb.callFuncVoid(mb.fnSymById[targetId.str()], llvmArgs);
-      emitCheckTrapOrExc();
-      auto rt = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i16Ty, callOutTagPtr);
-      auto rp = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, callOutPayPtr);
-      return {rt, rp};
-    }
+}
 
     BoxedVal lowerExpr(const HirExpr *e) {
       if (!e || isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
@@ -2544,12 +2257,8 @@ struct MlirModuleBuilder {
         mlir::Value dataPtr = (len > 0)
                                   ? mlir::LLVM::AddressOfOp::create(mb.b, loc(), mb.ptrTy, sym).getResult()
                                   : mb.cNullPtr();
-        if (mb.isTsfgRt) {
-          auto p = mb.callRet("tsfg_rt_alloc_string_u16", mb.ptrTy, {engArg, dataPtr, mb.cI32(len)});
-          return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
-        }
-        auto h = mb.callRet("tsfg_eng_str_from_u16", mb.i64Ty, {engArg, dataPtr, mb.cI32(len)});
-        return {mb.cI16(TAG_STRING), h};
+        auto p = mb.callRet("tsfg_rt_alloc_string_u16", mb.ptrTy, {engArg, dataPtr, mb.cI32(len)});
+        return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
       }
 
       if (e->kind == "this") {
@@ -2574,14 +2283,9 @@ struct MlirModuleBuilder {
         if (fit == mb.fnIdxById.end()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         uint32_t tidx = fit->second;
         mlir::Value resolvedEnv = resolveEnvForCallee(tidx);
-        if (mb.isTsfgRt) {
-          mlir::Value envPtr = resolvedEnv ? resolvedEnv : mb.cNullPtr();
-          auto clPtr = mb.callRet("tsfg_rt_alloc_closure", mb.ptrTy, {engArg, mb.cI32(tidx), envPtr});
-          return {mb.cI16(TAG_CLOSURE), mb.ptrToPay(clPtr)};
-        }
-        mlir::Value envId = resolvedEnv ? resolvedEnv : mb.cI64(0);
-        auto clId = mb.callRet("tsfg_eng_closure_make", mb.i64Ty, {engArg, mb.cI32(tidx), envId});
-        return {mb.cI16(TAG_CLOSURE), clId};
+        mlir::Value envPtr = resolvedEnv ? resolvedEnv : mb.cNullPtr();
+        auto clPtr = mb.callRet("tsfg_rt_alloc_closure", mb.ptrTy, {engArg, mb.cI32(tidx), envPtr});
+        return {mb.cI16(TAG_CLOSURE), mb.ptrToPay(clPtr)};
       }
 
       if (e->kind == "unary") {
@@ -2642,15 +2346,11 @@ struct MlirModuleBuilder {
           return loadSlot(resSlot);
         }
         BoxedVal lv = lowerExpr(e->left.get());
-        if (mb.isTsfgRt) {
-          auto lvSlot = rootVal(lv);
+                  auto lvSlot = rootVal(lv);
           BoxedVal rv = lowerExpr(e->right.get());
           lv = loadSlot(lvSlot);
           return emitBinary(e->op, e->type, e->left ? e->left->type : "", e->right ? e->right->type : "", lv, rv);
-        }
-        BoxedVal rv = lowerExpr(e->right.get());
-        return emitBinary(e->op, e->type, e->left ? e->left->type : "", e->right ? e->right->type : "", lv, rv);
-      }
+}
 
       if (e->kind == "nullish") {
         auto resSlot = allocLocalSlot(e->type);
@@ -2733,23 +2433,16 @@ struct MlirModuleBuilder {
         std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
         return withOptionalRecv(rawRecv, isOpt, e->type, [&](BoxedVal recv) -> BoxedVal {
           if (e->name == "length" && recvBaseTy == "string") {
-            auto l = mb.isTsfgRt ? mb.callRet("tsfg_rt_string_len", mb.i32Ty, {mb.payToPtr(recv.pay)})
-                                 : mb.callRet("tsfg_eng_str_len", mb.i32Ty, {engArg, recv.pay});
+            auto l = mb.callRet("tsfg_rt_string_len", mb.i32Ty, {mb.payToPtr(recv.pay)});
             return {mb.cI16(TAG_I32), mb.i32ToPay(l)};
           }
           if (e->name == "length" && isSpanType(recvBaseTy)) {
-            if (mb.isTsfgRt) {
-              auto l = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, mb.payToPtr(recv.pay)});
-              emitCheckTrapOrExc();
-              return {mb.cI16(TAG_U32), mb.i32ToPay(l)};
-            }
-            auto l = mb.callRet("tsfg_eng_recv_len", mb.i32Ty, {engArg, recv.tag, recv.pay});
+            auto l = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, mb.payToPtr(recv.pay)});
             emitCheckTrapOrExc();
             return {mb.cI16(TAG_U32), mb.i32ToPay(l)};
           }
           if (e->name == "length" && isArrayType(recvBaseTy)) {
-            auto l = mb.isTsfgRt ? mb.callRet("tsfg_rt_array_len", mb.i32Ty, {mb.payToPtr(recv.pay)})
-                                 : mb.callRet("tsfg_eng_recv_len", mb.i32Ty, {engArg, recv.tag, recv.pay});
+            auto l = mb.callRet("tsfg_rt_array_len", mb.i32Ty, {mb.payToPtr(recv.pay)});
             return {mb.cI16(TAG_U32), mb.i32ToPay(l)};
           }
           if (!e->target.empty()) {
@@ -2758,26 +2451,21 @@ struct MlirModuleBuilder {
               return emitCallToFunction(fit->second, e->target, nullptr, {recv}, true);
             }
           }
-          if (mb.isTsfgRt) {
-            mlir::Value objPtr = mb.payToPtr(recv.pay);
-            auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex)});
-            auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1)});
-            auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
-            auto isRef = mb.isGcPtrTag(tag);
-            auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(e->fieldIndex)});
-            auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
-            return {tag, finalPay};
-          }
-          auto tag = mb.callRet("tsfg_eng_obj_get_field_tag", mb.i16Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)});
-          auto pay = mb.callRet("tsfg_eng_obj_get_field_payload", mb.i64Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)});
-          return {tag, pay};
+          mlir::Value objPtr = mb.payToPtr(recv.pay);
+          auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex)});
+          auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1)});
+          auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
+          auto isRef = mb.isGcPtrTag(tag);
+          auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(e->fieldIndex)});
+          auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
+          return {tag, finalPay};
         });
       }
 
       if (e->kind == "prop_set") {
         BoxedVal recv = lowerExpr(e->receiver.get());
         LocalSlot recvSlot;
-        if (mb.isTsfgRt) recvSlot = rootVal(recv);
+        recvSlot = rootVal(recv);
         std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
         bool isSetterCall = !e->target.empty() && mb.fnIdxById.count(e->target);
         if (e->op == "||=" || e->op == "&&=" || e->op == "??" "=") {
@@ -2797,9 +2485,9 @@ struct MlirModuleBuilder {
             }
             if (!getterId.empty()) {
               oldV = emitCallToFunction(mb.fnIdxById.at(getterId), getterId, nullptr, {recv}, true);
-              if (mb.isTsfgRt) recv = loadSlot(recvSlot);
+              recv = loadSlot(recvSlot);
             } else if (e->fieldIndex >= 0) {
-              if (mb.isTsfgRt) {
+              {
                 mlir::Value objPtr = mb.payToPtr(recv.pay);
                 auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex)});
                 auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1)});
@@ -2807,15 +2495,12 @@ struct MlirModuleBuilder {
                 auto isRef = mb.isGcPtrTag(tag);
                 auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(e->fieldIndex)});
                 oldV = {tag, mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay)};
-              } else {
-                oldV = {mb.callRet("tsfg_eng_obj_get_field_tag", mb.i16Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)}),
-                        mb.callRet("tsfg_eng_obj_get_field_payload", mb.i64Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)})};
               }
             } else {
               mb.error = "[unified-aot-prop-set] logical assignment on write-only setter '" + e->name + "' without getter";
               return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
             }
-          } else if (mb.isTsfgRt) {
+          } else {
             mlir::Value objPtr = mb.payToPtr(recv.pay);
             auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex)});
             auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1)});
@@ -2823,9 +2508,6 @@ struct MlirModuleBuilder {
             auto isRef = mb.isGcPtrTag(tag);
             auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(e->fieldIndex)});
             oldV = {tag, mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay)};
-          } else {
-            oldV = {mb.callRet("tsfg_eng_obj_get_field_tag", mb.i16Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)}),
-                    mb.callRet("tsfg_eng_obj_get_field_payload", mb.i64Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)})};
           }
           auto resSlot = allocLocalSlot(e->type);
           storeSlot(resSlot, oldV);
@@ -2836,12 +2518,12 @@ struct MlirModuleBuilder {
           mb.b.setInsertionPointToStart(rhsB);
           BoxedVal rv = emitObjCloneIfValue(lowerExpr(e->right.get()), e->type, e->right.get());
           if (!isTerminated()) {
-            if (mb.isTsfgRt) recv = loadSlot(recvSlot);
+            recv = loadSlot(recvSlot);
             storeSlot(resSlot, rv);
             if (isSetterCall) {
               auto fit = mb.fnIdxById.find(e->target);
               emitCallToFunction(fit->second, e->target, nullptr, {recv, rv}, true);
-            } else if (mb.isTsfgRt) {
+            } else {
               mlir::Value objPtr = mb.payToPtr(recv.pay);
               auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, rv.tag);
               mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * e->fieldIndex), t64});
@@ -2849,8 +2531,6 @@ struct MlirModuleBuilder {
               auto isRef = mb.isGcPtrTag(rv.tag);
               auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(rv.pay), mb.cNullPtr());
               mb.callVoid("tsfg_rt_obj_set_ref", {engArg, objPtr, mb.cI32(e->fieldIndex), child});
-            } else {
-              mb.callVoid("tsfg_eng_obj_set_field", {engArg, recv.pay, mb.cI32(e->fieldIndex), rv.tag, rv.pay, mb.cI32(1)});
             }
             if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
           }
@@ -2858,15 +2538,14 @@ struct MlirModuleBuilder {
           return loadSlot(resSlot);
         }
         BoxedVal rv = lowerExpr(e->right.get());
-        if (mb.isTsfgRt) recv = loadSlot(recvSlot);
+        recv = loadSlot(recvSlot);
         if (e->name == "length" && isArrayType(recvBaseTy)) {
           if (!e->op.empty() && e->op != "=") {
             std::string binOp = e->op.substr(0, e->op.size() - 1);
-            auto curLen = mb.isTsfgRt ? mb.callRet("tsfg_rt_array_len", mb.i32Ty, {mb.payToPtr(recv.pay)})
-                                      : mb.callRet("tsfg_eng_arr_len", mb.i32Ty, {engArg, recv.pay});
+            auto curLen = mb.callRet("tsfg_rt_array_len", mb.i32Ty, {mb.payToPtr(recv.pay)});
             BoxedVal oldV{mb.cI16(TAG_U32), mb.i32ToPay(curLen)};
             rv = emitBinary(binOp, e->type, "u32", e->right ? e->right->type : e->type, oldV, rv);
-            if (mb.isTsfgRt) recv = loadSlot(recvSlot);
+            recv = loadSlot(recvSlot);
           }
           auto newLen32 = mb.payToI32(rv.pay);
           if (e->right && (e->right->type == "i32" || e->right->type == "i16" || e->right->type == "i8")) {
@@ -2877,12 +2556,10 @@ struct MlirModuleBuilder {
             mb.b.setInsertionPointToStart(trapB);
             emitSetTrap(RT_TRAP_BOUNDS);
             mb.b.setInsertionPointToStart(okB);
-            if (mb.isTsfgRt) recv = loadSlot(recvSlot);
+            recv = loadSlot(recvSlot);
           }
-          if (mb.isTsfgRt) {
+          {
             mb.callVoid("tsfg_rt_array_resize", {engArg, mb.payToPtr(recv.pay), newLen32});
-          } else {
-            mb.callVoid("tsfg_eng_arr_resize", {engArg, recv.pay, newLen32, mb.cI16(TAG_UNDEF), mb.cI64(0)});
           }
           emitCheckTrapOrExc();
           return rv;
@@ -2905,14 +2582,14 @@ struct MlirModuleBuilder {
             }
             if (!getterId.empty()) {
               LocalSlot rvPreSlot;
-              if (mb.isTsfgRt) rvPreSlot = rootVal(rv);
+              rvPreSlot = rootVal(rv);
               oldV = emitCallToFunction(mb.fnIdxById.at(getterId), getterId, nullptr, {recv}, true);
-              if (mb.isTsfgRt) {
+              {
                 recv = loadSlot(recvSlot);
                 rv = loadSlot(rvPreSlot);
               }
             } else if (e->fieldIndex >= 0) {
-              if (mb.isTsfgRt) {
+              {
                 mlir::Value objPtr = mb.payToPtr(recv.pay);
                 auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex)});
                 auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1)});
@@ -2921,15 +2598,12 @@ struct MlirModuleBuilder {
                 auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(e->fieldIndex)});
                 auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
                 oldV = {tag, finalPay};
-              } else {
-                oldV = {mb.callRet("tsfg_eng_obj_get_field_tag", mb.i16Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)}),
-                        mb.callRet("tsfg_eng_obj_get_field_payload", mb.i64Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)})};
               }
             } else {
               mb.error = "[unified-aot-prop-set] compound assignment on write-only setter '" + e->name + "' without getter";
               return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
             }
-          } else if (mb.isTsfgRt) {
+          } else {
             mlir::Value objPtr = mb.payToPtr(recv.pay);
             auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex)});
             auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1)});
@@ -2938,24 +2612,21 @@ struct MlirModuleBuilder {
             auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(e->fieldIndex)});
             auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
             oldV = {tag, finalPay};
-          } else {
-            oldV = {mb.callRet("tsfg_eng_obj_get_field_tag", mb.i16Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)}),
-                    mb.callRet("tsfg_eng_obj_get_field_payload", mb.i64Ty, {engArg, recv.pay, mb.cI32(e->fieldIndex)})};
           }
           rv = emitBinary(binOp, e->type, e->type, e->right ? e->right->type : e->type, oldV, rv);
-          if (mb.isTsfgRt) recv = loadSlot(recvSlot);
+          recv = loadSlot(recvSlot);
         } else {
           rv = emitObjCloneIfValue(rv, e->type, e->right.get());
-          if (mb.isTsfgRt) recv = loadSlot(recvSlot);
+          recv = loadSlot(recvSlot);
         }
         if (isSetterCall) {
           auto fit = mb.fnIdxById.find(e->target);
           LocalSlot rvSlot;
-          if (mb.isTsfgRt) rvSlot = rootVal(rv);
+          rvSlot = rootVal(rv);
           emitCallToFunction(fit->second, e->target, nullptr, {recv, rv}, true);
-          return mb.isTsfgRt ? loadSlot(rvSlot) : rv;
+          return loadSlot(rvSlot);
         }
-        if (mb.isTsfgRt) {
+        {
           mlir::Value objPtr = mb.payToPtr(recv.pay);
           auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, rv.tag);
           mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * e->fieldIndex), t64});
@@ -2963,8 +2634,6 @@ struct MlirModuleBuilder {
           auto isRef = mb.isGcPtrTag(rv.tag);
           auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(rv.pay), mb.cNullPtr());
           mb.callVoid("tsfg_rt_obj_set_ref", {engArg, objPtr, mb.cI32(e->fieldIndex), child});
-        } else {
-          mb.callVoid("tsfg_eng_obj_set_field", {engArg, recv.pay, mb.cI32(e->fieldIndex), rv.tag, rv.pay, mb.cI32(1)});
         }
         return rv;
       }
@@ -2975,15 +2644,14 @@ struct MlirModuleBuilder {
         std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
         return withOptionalRecv(rawRecv, isOpt, e->type, [&](BoxedVal recv) -> BoxedVal {
           LocalSlot recvSlot;
-          if (mb.isTsfgRt) recvSlot = rootVal(recv);
+          recvSlot = rootVal(recv);
           BoxedVal idx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
-          if (mb.isTsfgRt) recv = loadSlot(recvSlot);
+          recv = loadSlot(recvSlot);
           auto idx32 = mb.payToI32(idx.pay);
           if (recvBaseTy == "string") {
             return emitStringIndexBoundsChecked(recv, idx32);
           }
-          if (mb.isTsfgRt) {
-            mlir::Value targetPtr = mb.payToPtr(recv.pay);
+                      mlir::Value targetPtr = mb.payToPtr(recv.pay);
             const char *getSym = isSpanType(recvBaseTy) ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
             if (mb.isWin64) {
               mb.callVoid(getSym, {tmpValBuf, engArg, targetPtr, idx32});
@@ -2993,33 +2661,28 @@ struct MlirModuleBuilder {
             auto pair = mb.callRet(getSym, mb.sysvPairTy, {engArg, targetPtr, idx32});
             emitCheckTrapOrExc();
             return mb.unpackSysvTsfgVal(pair);
-          }
-          auto tag = mb.callRet("tsfg_eng_read_elem_tag", mb.i16Ty, {engArg, recv.tag, recv.pay, idx32});
-          auto pay = mb.callRet("tsfg_eng_read_elem_payload", mb.i64Ty, {engArg, recv.tag, recv.pay, idx32});
-          emitCheckTrapOrExc();
-          return {tag, pay};
-        });
+});
       }
 
       if (e->kind == "elem_set") {
         BoxedVal recv = lowerExpr(e->receiver.get());
         LocalSlot recvSlot;
-        if (mb.isTsfgRt) recvSlot = rootVal(recv);
+        recvSlot = rootVal(recv);
         BoxedVal idx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->left.get());
         LocalSlot idxSlot;
-        if (mb.isTsfgRt) idxSlot = rootVal(idx);
+        idxSlot = rootVal(idx);
         const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
         std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
         bool isSp = isSpanType(recvBaseTy);
         BoxedVal rv;
         if (e->op == "||=" || e->op == "&&=" || e->op == "??" "=") {
-          if (mb.isTsfgRt) {
+          {
             recv = loadSlot(recvSlot);
             idx = loadSlot(idxSlot);
           }
           auto idx32Read = mb.payToI32(idx.pay);
           BoxedVal oldV;
-          if (mb.isTsfgRt) {
+          {
             const char *getSym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
             if (mb.isWin64) {
               mb.callVoid(getSym, {tmpValBuf, engArg, mb.payToPtr(recv.pay), idx32Read});
@@ -3030,11 +2693,6 @@ struct MlirModuleBuilder {
               emitCheckTrapOrExc();
               oldV = mb.unpackSysvTsfgVal(pair);
             }
-          } else {
-            auto tag = mb.callRet("tsfg_eng_read_elem_tag", mb.i16Ty, {engArg, recv.tag, recv.pay, idx32Read});
-            auto pay = mb.callRet("tsfg_eng_read_elem_payload", mb.i64Ty, {engArg, recv.tag, recv.pay, idx32Read});
-            emitCheckTrapOrExc();
-            oldV = {tag, pay};
           }
           auto resSlot = allocLocalSlot(e->type);
           storeSlot(resSlot, oldV);
@@ -3046,12 +2704,12 @@ struct MlirModuleBuilder {
           BoxedVal rhs = emitObjCloneIfValue(lowerExpr(rhsNode), e->type, rhsNode);
           if (!isTerminated()) {
             storeSlot(resSlot, rhs);
-            if (mb.isTsfgRt) {
+            {
               recv = loadSlot(recvSlot);
               idx = loadSlot(idxSlot);
             }
             auto idx32W = mb.payToI32(idx.pay);
-            if (mb.isTsfgRt) {
+            {
               const char *setSym = isSp ? "tsfg_rt_span_set" : "tsfg_rt_array_set";
               if (mb.isWin64) {
                 mb.storeTsfgVal(tmpValBuf, rhs);
@@ -3060,8 +2718,6 @@ struct MlirModuleBuilder {
                 auto [lo, hi] = mb.packSysvTsfgVal(rhs);
                 mb.callVoid(setSym, {engArg, mb.payToPtr(recv.pay), idx32W, lo, hi});
               }
-            } else {
-              mb.callVoid("tsfg_eng_arr_set", {engArg, recv.pay, idx32W, rhs.tag, rhs.pay});
             }
             emitCheckTrapOrExc();
             if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
@@ -3071,13 +2727,13 @@ struct MlirModuleBuilder {
         }
         if (!e->op.empty() && e->op != "=") {
           std::string binOp = e->op.substr(0, e->op.size() - 1);
-          if (mb.isTsfgRt) {
+          {
             recv = loadSlot(recvSlot);
             idx = loadSlot(idxSlot);
           }
           auto idx32Read = mb.payToI32(idx.pay);
           BoxedVal oldV;
-          if (mb.isTsfgRt) {
+          {
             const char *getSym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
             if (mb.isWin64) {
               mb.callVoid(getSym, {tmpValBuf, engArg, mb.payToPtr(recv.pay), idx32Read});
@@ -3088,27 +2744,21 @@ struct MlirModuleBuilder {
               emitCheckTrapOrExc();
               oldV = mb.unpackSysvTsfgVal(pair);
             }
-          } else {
-            auto tag = mb.callRet("tsfg_eng_read_elem_tag", mb.i16Ty, {engArg, recv.tag, recv.pay, idx32Read});
-            auto pay = mb.callRet("tsfg_eng_read_elem_payload", mb.i64Ty, {engArg, recv.tag, recv.pay, idx32Read});
-            emitCheckTrapOrExc();
-            oldV = {tag, pay};
           }
           LocalSlot oldSlot;
-          if (mb.isTsfgRt) oldSlot = rootVal(oldV);
+          oldSlot = rootVal(oldV);
           BoxedVal rhs = lowerExpr(rhsNode);
-          if (mb.isTsfgRt) oldV = loadSlot(oldSlot);
+          oldV = loadSlot(oldSlot);
           rv = emitBinary(binOp, e->type, e->type, rhsNode ? rhsNode->type : e->type, oldV, rhs);
         } else {
           rv = emitObjCloneIfValue(lowerExpr(rhsNode), e->type, rhsNode);
         }
-        if (mb.isTsfgRt) {
+        {
           recv = loadSlot(recvSlot);
           idx = loadSlot(idxSlot);
         }
         auto idx32 = mb.payToI32(idx.pay);
-        if (mb.isTsfgRt) {
-          mlir::Value targetPtr = mb.payToPtr(recv.pay);
+                  mlir::Value targetPtr = mb.payToPtr(recv.pay);
           const char *setSym = isSp ? "tsfg_rt_span_set" : "tsfg_rt_array_set";
           if (mb.isWin64) {
             mb.storeTsfgVal(tmpValBuf, rv);
@@ -3119,11 +2769,7 @@ struct MlirModuleBuilder {
           }
           emitCheckTrapOrExc();
           return rv;
-        }
-        mb.callVoid("tsfg_eng_arr_set", {engArg, recv.pay, idx32, rv.tag, rv.pay});
-        emitCheckTrapOrExc();
-        return rv;
-      }
+}
 
       if (e->kind == "array_lit" || e->kind == "tuple_lit") {
         auto arrSlot = rootVal(emitAllocEmptyArray(), e->type);
@@ -3151,16 +2797,13 @@ struct MlirModuleBuilder {
           }
         }
         LocalSlot objSlot;
-        if (mb.isTsfgRt) {
+        {
           auto p0 = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
                                {engArg, mb.cI64(tid), mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
           objSlot = rootVal({mb.cI16(TAG_REF), mb.ptrToPay(p0)}, e->type);
-        } else {
-          auto id = mb.callRet("tsfg_eng_alloc_obj", mb.i64Ty, {engArg, mb.cI64(tid)});
-          objSlot = rootVal({mb.cI16(TAG_REF), id}, e->type);
         }
         auto storeObjField = [&](int32_t fIdx, BoxedVal fv) {
-          if (mb.isTsfgRt) {
+          {
             auto p = mb.payToPtr(loadSlot(objSlot).pay);
             auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, fv.tag);
             mb.callVoid("tsfg_rt_obj_set_scalar", {p, mb.cI32(1 + 2 * fIdx), t64});
@@ -3168,9 +2811,6 @@ struct MlirModuleBuilder {
             auto isRef = mb.isGcPtrTag(fv.tag);
             auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(fv.pay), mb.cNullPtr());
             mb.callVoid("tsfg_rt_obj_set_ref", {engArg, p, mb.cI32(fIdx), child});
-          } else {
-            mb.callVoid("tsfg_eng_obj_set_field",
-                        {engArg, loadSlot(objSlot).pay, mb.cI32(fIdx), fv.tag, fv.pay, mb.cI32(1)});
           }
         };
         auto copyFieldsFromDecl = [&](const LocalSlot &srcSlot, const HirTypeDecl *srcTd) {
@@ -3183,7 +2823,7 @@ struct MlirModuleBuilder {
             }
             if (dstIdx < 0) continue;
             BoxedVal fv;
-            if (mb.isTsfgRt) {
+            {
               auto spPtr = mb.payToPtr(loadSlot(srcSlot).pay);
               auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {spPtr, mb.cI32(1 + 2 * sf.index)});
               auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {spPtr, mb.cI32(1 + 2 * sf.index + 1)});
@@ -3192,10 +2832,6 @@ struct MlirModuleBuilder {
               auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {spPtr, mb.cI32(sf.index)});
               auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
               fv = {tag, finalPay};
-            } else {
-              auto sId = loadSlot(srcSlot).pay;
-              fv = {mb.callRet("tsfg_eng_obj_get_field_tag", mb.i16Ty, {engArg, sId, mb.cI32(sf.index)}),
-                    mb.callRet("tsfg_eng_obj_get_field_payload", mb.i64Ty, {engArg, sId, mb.cI32(sf.index)})};
             }
             fv = emitObjCloneIfValue(fv, sf.type, nullptr);
             storeObjField(dstIdx, fv);
@@ -3228,9 +2864,7 @@ struct MlirModuleBuilder {
               copyFieldsFromDecl(srcSlot, srcDecls[0]);
             } else {
               BoxedVal liveSrc = loadSlot(srcSlot);
-              auto srcTid = mb.isTsfgRt
-                                ? mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(liveSrc.pay)})
-                                : mb.callRet("tsfg_eng_obj_type_id", mb.i64Ty, {engArg, liveSrc.pay});
+              auto srcTid = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(liveSrc.pay)});
               auto *doneDispatchB = createBlock();
               for (size_t ai = 0; ai < srcDecls.size(); ++ai) {
                 auto *armB = createBlock();
@@ -3266,9 +2900,7 @@ struct MlirModuleBuilder {
           if (!fieldTy.empty()) pv = emitObjCloneIfValue(pv, fieldTy, e->props[i].value.get());
           storeObjField(fIdx, pv);
         }
-        if (!mb.isTsfgRt) {
-          mb.callVoid("tsfg_eng_mark_init", {engArg, loadSlot(objSlot).pay});
-        }
+        
         return loadSlot(objSlot);
       }
 
@@ -3279,50 +2911,37 @@ struct MlirModuleBuilder {
         std::string ctorId = e->target.empty() && td ? td->constructorId : e->target;
         BoxedVal obj;
         LocalSlot objSlot;
-        if (mb.isTsfgRt) {
+        {
           auto p = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
                               {engArg, mb.cI64(tid), mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
           obj = {mb.cI16(TAG_REF), mb.ptrToPay(p)};
           objSlot = rootVal(obj);
-        } else {
-          auto id = mb.callRet("tsfg_eng_alloc_obj", mb.i64Ty, {engArg, mb.cI64(tid)});
-          obj = {mb.cI16(TAG_REF), id};
         }
         auto fit = mb.fnIdxById.find(ctorId);
         if (fit != mb.fnIdxById.end()) {
           std::vector<BoxedVal> cargs;
-          if (mb.isTsfgRt) {
+          {
             std::vector<LocalSlot> argSlots;
             for (const auto &a : e->args) argSlots.push_back(rootVal(lowerExpr(a.get())));
             cargs.push_back(loadSlot(objSlot));
             for (const auto &s : argSlots) cargs.push_back(loadSlot(s));
-          } else {
-            cargs.push_back(obj);
-            for (const auto &a : e->args) cargs.push_back(lowerExpr(a.get()));
           }
           emitCallToFunction(fit->second, ctorId, nullptr, cargs, true);
         }
-        if (mb.isTsfgRt) return loadSlot(objSlot);
-        mb.callVoid("tsfg_eng_mark_init", {engArg, obj.pay});
-        return obj;
-      }
+        return loadSlot(objSlot);
+}
 
       if (e->kind == "call" || e->kind == "super_ctor" || e->kind == "super_method") {
         auto fit = mb.fnIdxById.find(e->target);
         if (fit == mb.fnIdxById.end()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         std::vector<BoxedVal> cargs;
-        if (mb.isTsfgRt) {
+        {
           std::vector<LocalSlot> argSlots;
           if (e->kind == "super_method" && e->receiver) argSlots.push_back(rootVal(lowerExpr(e->receiver.get())));
           for (const auto &a : e->args) {
             argSlots.push_back(rootVal(emitObjCloneIfValue(lowerExpr(a.get()), a ? a->type : "", a.get())));
           }
           for (const auto &s : argSlots) cargs.push_back(loadSlot(s));
-        } else {
-          if (e->kind == "super_method" && e->receiver) cargs.push_back(lowerExpr(e->receiver.get()));
-          for (const auto &a : e->args) {
-            cargs.push_back(emitObjCloneIfValue(lowerExpr(a.get()), a ? a->type : "", a.get()));
-          }
         }
         mlir::Value resolvedEnv = (e->kind == "call") ? resolveEnvForCallee(fit->second) : nullptr;
         return emitCallToFunction(fit->second, e->target, resolvedEnv, cargs, true);
@@ -3332,7 +2951,7 @@ struct MlirModuleBuilder {
         BoxedVal rawRecv = lowerExpr(e->receiver.get());
         return withOptionalRecv(rawRecv, e->optional, e->type, [&](BoxedVal recv) -> BoxedVal {
           std::vector<BoxedVal> cargs;
-          if (mb.isTsfgRt) {
+          {
             std::vector<LocalSlot> argSlots;
             argSlots.push_back(rootVal(recv));
             for (const auto &a : e->args) {
@@ -3340,11 +2959,6 @@ struct MlirModuleBuilder {
             }
             for (const auto &s : argSlots) cargs.push_back(loadSlot(s));
             recv = cargs[0];
-          } else {
-            cargs.push_back(recv);
-            for (const auto &a : e->args) {
-              cargs.push_back(emitObjCloneIfValue(lowerExpr(a.get()), a ? a->type : "", a.get()));
-            }
           }
           std::vector<std::pair<int64_t, uint32_t>> overrides;
           if (!e->ownerType.empty() && e->vtableSlot >= 0) {
@@ -3362,8 +2976,7 @@ struct MlirModuleBuilder {
           }
           if (overrides.size() > 1) {
             auto resSlot = allocLocalSlot(e->type);
-            auto tid = mb.isTsfgRt ? mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(recv.pay)})
-                                   : mb.callRet("tsfg_eng_obj_type_id", mb.i64Ty, {engArg, recv.pay});
+            auto tid = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(recv.pay)});
             auto *doneB = createBlock();
             for (size_t i = 0; i < overrides.size(); ++i) {
               auto *callB = createBlock();
@@ -3395,8 +3008,7 @@ struct MlirModuleBuilder {
         BoxedVal rawCl = lowerExpr(e->receiver ? e->receiver.get() : e->left.get());
         bool isOpt = (e->kind == "opt_call" || e->optional);
         return withOptionalRecv(rawCl, isOpt, e->type, [&](BoxedVal clVal) -> BoxedVal {
-          if (mb.isTsfgRt) {
-            auto clSlot = rootVal(clVal);
+                      auto clSlot = rootVal(clVal);
             std::vector<LocalSlot> argSlots;
             for (const auto &a : e->args) argSlots.push_back(rootVal(lowerExpr(a.get())));
             clVal = loadSlot(clSlot);
@@ -3425,35 +3037,7 @@ struct MlirModuleBuilder {
             mb.callRet("tsfg_rt_call_hot", mb.i32Ty, {engArg, fnId32, envPtr, argsPtr, mb.cI32(argc), tmpValBuf});
             emitCheckTrapOrExc();
             return mb.loadTsfgVal(tmpValBuf);
-          }
-          std::vector<BoxedVal> cargs;
-          for (const auto &a : e->args) cargs.push_back(lowerExpr(a.get()));
-          // CommonEngine indirect closure dispatch switch across candidate closure functions!
-          auto resSlot = allocLocalSlot(e->type);
-          auto fnId = mb.callRet("tsfg_eng_closure_fn", mb.i32Ty, {engArg, clVal.pay});
-          auto clEnv = mb.callRet("tsfg_eng_closure_env", mb.i64Ty, {engArg, clVal.pay});
-          auto *doneB = createBlock();
-          for (size_t i = 0; i < mb.prog.functions.size(); ++i) {
-            const auto &cand = mb.prog.functions[i];
-            if (cand.kind == "gpu_kernel") continue;
-            if (cand.params.size() > cargs.size()) continue;
-            auto isMatch = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, fnId, mb.cI32(static_cast<int32_t>(i)));
-            auto *callB = createBlock();
-            auto *nextB = createBlock();
-            mlir::cf::CondBranchOp::create(mb.b, loc(), isMatch, callB, nextB);
-            mb.b.setInsertionPointToStart(callB);
-            std::vector<BoxedVal> subArgs(cargs.begin(), cargs.begin() + cand.params.size());
-            BoxedVal rv = emitCallToFunction(static_cast<uint32_t>(i), cand.id, clEnv, subArgs, false);
-            if (!isTerminated()) {
-              storeSlot(resSlot, rv);
-              mlir::cf::BranchOp::create(mb.b, loc(), doneB);
-            }
-            mb.b.setInsertionPointToStart(nextB);
-          }
-          mlir::cf::BranchOp::create(mb.b, loc(), doneB);
-          mb.b.setInsertionPointToStart(doneB);
-          return loadSlot(resSlot);
-        });
+});
       }
 
       if (e->kind == "non_null") {
@@ -3465,7 +3049,7 @@ struct MlirModuleBuilder {
         auto *okB = createBlock();
         mlir::cf::CondBranchOp::create(mb.b, loc(), bad, trapB, okB);
         mb.b.setInsertionPointToStart(trapB);
-        emitSetTrap(mb.isTsfgRt ? RT_TRAP_NARROW : 6); // r01-t-narrow
+        emitSetTrap(RT_TRAP_NARROW); // r01-t-narrow
         mb.b.setInsertionPointToStart(okB);
         return v;
       }
@@ -3476,17 +3060,17 @@ struct MlirModuleBuilder {
         llvm::StringRef dstTy = e->type;
         bool isChecked = (e->kind == "convert" && e->convKind == "checked");
         bool isReinterpret = (e->kind == "convert" && e->convKind == "reinterpret");
-        int32_t narrowTrap = mb.isTsfgRt ? RT_TRAP_NARROW : 6;
+        int32_t narrowTrap = RT_TRAP_NARROW;
 
         // 1. Exact bit-preserving reinterpretations (NO NaN canonicalization per R01 §4.3!).
         if (isReinterpret) {
           if (srcTy == "f16" && dstTy == "u16") {
-            auto bits = mb.callRet(mb.isTsfgRt ? "tsfg_rt_f16_to_u16_bits" : "tsfg_eng_f16_to_u16_bits",
+            auto bits = mb.callRet("tsfg_rt_f16_to_u16_bits",
                                    mb.i32Ty, {mb.payToF32(v.pay, "f16")});
             return {mb.cI16(TAG_U32), mb.i32ToPay(bits)};
           }
           if (dstTy == "f16") {
-            auto f = mb.callRet(mb.isTsfgRt ? "tsfg_rt_u16_bits_to_f16" : "tsfg_eng_u16_bits_to_f16",
+            auto f = mb.callRet("tsfg_rt_u16_bits_to_f16",
                                 mb.f32Ty, {mb.payToI32(v.pay)});
             return {mb.cI16(TAG_F32), mb.canonF32(f)};
           }
@@ -3528,7 +3112,7 @@ struct MlirModuleBuilder {
 
         if (dstTy == "f16") {
           auto d = extractAnyToF64(v);
-          auto f = mb.callRet(mb.isTsfgRt ? "tsfg_rt_round_f16" : "tsfg_eng_round_f16", mb.f32Ty, {d});
+          auto f = mb.callRet("tsfg_rt_round_f16", mb.f32Ty, {d});
           if (isChecked) {
             auto dBits = mlir::arith::BitcastOp::create(mb.b, loc(), mb.i64Ty, d);
             auto dAbs = mlir::arith::AndIOp::create(mb.b, loc(), dBits, mb.cI64(0x7fffffffffffffffLL));
@@ -3864,19 +3448,19 @@ struct MlirModuleBuilder {
       if (e->kind == "read_span" || e->kind == "mut_span") {
         BoxedVal arr = lowerExpr(e->receiver.get());
         LocalSlot arrSlot;
-        if (mb.isTsfgRt) arrSlot = rootVal(arr);
+        arrSlot = rootVal(arr);
         BoxedVal st = lowerExpr(e->args.size() > 0 ? e->args[0].get() : nullptr);
         LocalSlot stSlot;
-        if (mb.isTsfgRt) stSlot = rootVal(st);
+        stSlot = rootVal(st);
         BoxedVal ln = lowerExpr(e->args.size() > 1 ? e->args[1].get() : nullptr);
-        if (mb.isTsfgRt) {
+        {
           arr = loadSlot(arrSlot);
           st = loadSlot(stSlot);
         }
         auto bOp = TsfgBorrowBeginOp::create(mb.b, loc(), mlir::TypeRange{}, mlir::ValueRange{arr.pay});
         bOp->setAttr("mutable", mb.b.getBoolAttr(e->kind == "mut_span"));
         BoxedVal spVal;
-        if (mb.isTsfgRt) {
+        {
           auto st32 = mb.payToI32(st.pay);
           auto ln32 = mb.payToI32(ln.pay);
           auto stNeg = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, st32, mb.cI32(0));
@@ -3894,12 +3478,6 @@ struct MlirModuleBuilder {
                                    mb.cI32(e->kind == "mut_span" ? 1 : 0)});
           emitCheckTrapOrExc();
           spVal = {mb.cI16(TAG_SPAN), mb.ptrToPay(spObj)};
-        } else {
-          auto sid = mb.callRet("tsfg_eng_span_begin", mb.i64Ty,
-                                {engArg, arr.pay, mb.payToI32(st.pay), mb.payToI32(ln.pay),
-                                 mb.cI32(e->kind == "mut_span" ? 1 : 0)});
-          emitCheckTrapOrExc();
-          spVal = {mb.cI16(TAG_SPAN), sid};
         }
         auto slot = allocLocalSlot(e->type);
         storeSlot(slot, spVal);
@@ -3911,9 +3489,7 @@ struct MlirModuleBuilder {
         if (e->op == "byte_length") {
           BoxedVal rawRecv = lowerExpr(e->receiver ? e->receiver.get() : e->left.get());
           return withOptionalRecv(rawRecv, e->optional, e->type, [&](BoxedVal rv) -> BoxedVal {
-            auto blen = mb.isTsfgRt
-                            ? mb.callRet("tsfg_rt_string_view_byte_len", mb.i32Ty, {engArg, mb.payToPtr(rv.pay)})
-                            : mb.callRet("tsfg_eng_str_view_byte_len", mb.i32Ty, {engArg, rv.pay});
+            auto blen = mb.callRet("tsfg_rt_string_view_byte_len", mb.i32Ty, {engArg, mb.payToPtr(rv.pay)});
             emitCheckTrapOrExc();
             return {mb.cI16(TAG_U32), mb.i32ToPay(blen)};
           });
@@ -3924,11 +3500,8 @@ struct MlirModuleBuilder {
             auto recvSlot = rootVal(rv, "string");
             BoxedVal idx = lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr);
             auto freshRecv = loadSlot(recvSlot);
-            auto bval = mb.isTsfgRt
-                            ? mb.callRet("tsfg_rt_string_view_byte_at", mb.i32Ty,
-                                         {engArg, mb.payToPtr(freshRecv.pay), mb.payToI32(idx.pay)})
-                            : mb.callRet("tsfg_eng_str_view_byte_at", mb.i32Ty,
-                                         {engArg, freshRecv.pay, mb.payToI32(idx.pay)});
+            auto bval = mb.callRet("tsfg_rt_string_view_byte_at", mb.i32Ty,
+                                         {engArg, mb.payToPtr(freshRecv.pay), mb.payToI32(idx.pay)});
             emitCheckTrapOrExc();
             return {mb.cI16(TAG_U32), mb.i32ToPay(bval)};
           });
@@ -3937,8 +3510,7 @@ struct MlirModuleBuilder {
           return lowerExpr(e->left ? e->left.get() : e->receiver.get());
         }
         BoxedVal src = lowerExpr(e->left ? e->left.get() : e->receiver.get());
-        if (mb.isTsfgRt) {
-          if (e->op == "from_string_lossy") {
+                  if (e->op == "from_string_lossy") {
             auto p = mb.callRet("tsfg_rt_string_to_lossy_view", mb.ptrTy, {engArg, mb.payToPtr(src.pay)});
             emitCheckTrapOrExc();
             return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
@@ -3948,9 +3520,7 @@ struct MlirModuleBuilder {
           mb.callRet("tsfg_rt_string_to_strict_view", mb.i32Ty, {engArg, mb.payToPtr(loadSlot(srcSlot).pay), svBuf});
           emitCheckTrapOrExc();
           return loadSlot(srcSlot);
-        }
-        return src;
-      }
+}
 
       if (e->kind == "str_op") {
         if (e->op == "concat" && e->left && e->right) {
@@ -4462,8 +4032,7 @@ struct MlirModuleBuilder {
             return {mb.cI16(TAG_U32), mb.i32ToPay(newLen)};
           }
           if (e->op == "pop") {
-            if (mb.isTsfgRt) {
-              auto arrPtr = mb.payToPtr(loadSlot(arrSlot).pay);
+                          auto arrPtr = mb.payToPtr(loadSlot(arrSlot).pay);
               if (mb.isWin64) {
                 mb.callVoid("tsfg_rt_array_pop", {tmpValBuf, engArg, arrPtr});
                 emitCheckTrapOrExc();
@@ -4472,22 +4041,7 @@ struct MlirModuleBuilder {
               auto pair = mb.callRet("tsfg_rt_array_pop", mb.sysvPairTy, {engArg, arrPtr});
               emitCheckTrapOrExc();
               return mb.unpackSysvTsfgVal(pair);
-            }
-            auto resSlot = rootVal({mb.cI16(TAG_UNDEF), mb.cI64(0)}, e->type);
-            auto l = mb.callRet("tsfg_eng_arr_len", mb.i32Ty, {engArg, loadSlot(arrSlot).pay});
-            auto hasEl = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sgt, l, mb.cI32(0));
-            auto *nonEmptyB = createBlock();
-            auto *doneB = createBlock();
-            mlir::cf::CondBranchOp::create(mb.b, loc(), hasEl, nonEmptyB, doneB);
-            mb.b.setInsertionPointToStart(nonEmptyB);
-            auto last = mlir::arith::SubIOp::create(mb.b, loc(), l, mb.cI32(1));
-            auto lv = emitContainerGetVal(loadSlot(arrSlot), last, recvBaseTy);
-            storeSlot(resSlot, lv);
-            emitArrayResizeShrinkSlot(arrSlot, last);
-            mlir::cf::BranchOp::create(mb.b, loc(), doneB);
-            mb.b.setInsertionPointToStart(doneB);
-            return loadSlot(resSlot);
-          }
+}
           if (e->op == "includes" || e->op == "indexOf") {
             bool isInc = (e->op == "includes");
             auto valSlot = rootVal(lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr));
@@ -5496,11 +5050,7 @@ struct MlirModuleBuilder {
       }
 
       if (e->kind == "map_op") {
-        if (!mb.isTsfgRt) {
-          mb.error = "[unified-mlir-common-engine] map_op '" + e->op +
-                     "' requires --runtime-abi=tsfg_rt (unsupported on common_engine ABI)";
-          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
-        }
+        
         if (e->op == "new") {
           auto mp = mb.callRet("tsfg_rt_alloc_map", mb.ptrTy, {engArg});
           emitCheckTrapOrExc();
@@ -5608,11 +5158,7 @@ struct MlirModuleBuilder {
       }
 
       if (e->kind == "set_op") {
-        if (!mb.isTsfgRt) {
-          mb.error = "[unified-mlir-common-engine] set_op '" + e->op +
-                     "' requires --runtime-abi=tsfg_rt (unsupported on common_engine ABI)";
-          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
-        }
+        
         if (e->op == "new") {
           auto sp = mb.callRet("tsfg_rt_alloc_set", mb.ptrTy, {engArg});
           emitCheckTrapOrExc();
@@ -6004,8 +5550,7 @@ struct MlirModuleBuilder {
         auto *doneB = createBlock();
         mlir::cf::CondBranchOp::create(mb.b, loc(), isRef, chkB, doneB);
         mb.b.setInsertionPointToStart(chkB);
-        auto tid = mb.isTsfgRt ? mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(obj.pay)})
-                               : mb.callRet("tsfg_eng_obj_type_id", mb.i64Ty, {engArg, obj.pay});
+        auto tid = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(obj.pay)});
         mlir::Value matched = mb.cI1(false);
         for (const auto *d : desc) {
           auto eq = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, tid, mb.cI64(d->numericTypeId));
@@ -6023,10 +5568,7 @@ struct MlirModuleBuilder {
           auto units = utf8ToUtf16(s);
           auto [sym, len] = mb.internUtf16Global(units);
           auto dataPtr = mlir::LLVM::AddressOfOp::create(mb.b, loc(), mb.ptrTy, sym).getResult();
-          if (mb.isTsfgRt) {
-            return {mb.cI16(TAG_STRING), mb.ptrToPay(mb.callRet("tsfg_rt_alloc_string_u16", mb.ptrTy, {engArg, dataPtr, mb.cI32(len)}))};
-          }
-          return {mb.cI16(TAG_STRING), mb.callRet("tsfg_eng_str_from_u16", mb.i64Ty, {engArg, dataPtr, mb.cI32(len)})};
+          return {mb.cI16(TAG_STRING), mb.ptrToPay(mb.callRet("tsfg_rt_alloc_string_u16", mb.ptrTy, {engArg, dataPtr, mb.cI32(len)}))};
         };
         llvm::StringRef t = e->left ? llvm::StringRef(e->left->type) : llvm::StringRef("");
         if (t.empty() || t == "unknown" || t == "any" || isUnionType(t)) {
@@ -6183,9 +5725,9 @@ struct MlirModuleBuilder {
         emitGlobalSet(slot, v);
       } else if (lhs->kind == "prop_get") {
         LocalSlot vSlot;
-        if (mb.isTsfgRt) vSlot = rootVal(v);
+        vSlot = rootVal(v);
         BoxedVal recv = lowerExpr(lhs->receiver.get());
-        if (mb.isTsfgRt) {
+        {
           v = loadSlot(vSlot);
           mlir::Value objPtr = mb.payToPtr(recv.pay);
           auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, v.tag);
@@ -6194,17 +5736,15 @@ struct MlirModuleBuilder {
           auto isRef = mb.isGcPtrTag(v.tag);
           auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
           mb.callVoid("tsfg_rt_obj_set_ref", {engArg, objPtr, mb.cI32(lhs->fieldIndex), child});
-        } else {
-          mb.callVoid("tsfg_eng_obj_set_field", {engArg, recv.pay, mb.cI32(lhs->fieldIndex), v.tag, v.pay, mb.cI32(1)});
         }
       } else if (lhs->kind == "elem_get") {
         LocalSlot vSlot, recvSlot;
-        if (mb.isTsfgRt) vSlot = rootVal(v);
+        vSlot = rootVal(v);
         BoxedVal recv = lowerExpr(lhs->receiver.get());
-        if (mb.isTsfgRt) recvSlot = rootVal(recv);
+        recvSlot = rootVal(recv);
         BoxedVal idx = lowerExpr(!lhs->args.empty() ? lhs->args[0].get() : lhs->right.get());
         auto idx32 = mb.payToI32(idx.pay);
-        if (mb.isTsfgRt) {
+        {
           v = loadSlot(vSlot);
           recv = loadSlot(recvSlot);
           const char *setSym = (lhs->receiver && isSpanType(stripNullish(lhs->receiver->type)))
@@ -6217,9 +5757,6 @@ struct MlirModuleBuilder {
             auto [lo, hi] = mb.packSysvTsfgVal(v);
             mb.callVoid(setSym, {engArg, mb.payToPtr(recv.pay), idx32, lo, hi});
           }
-          emitCheckTrapOrExc();
-        } else {
-          mb.callVoid("tsfg_eng_arr_set", {engArg, recv.pay, idx32, v.tag, v.pay});
           emitCheckTrapOrExc();
         }
       }
@@ -6299,15 +5836,12 @@ struct MlirModuleBuilder {
                              : BoxedVal{mb.cI16(TAG_UNDEF), mb.cI64(0)};
         if (isTerminated()) return;
         LocalSlot rvSlot;
-        if (mb.isTsfgRt) rvSlot = rootVal(rv);
+        rvSlot = rootVal(rv);
         runFinallyDownTo(0);
         if (isTerminated()) return;
         emitSpanReleases();
-        if (mb.isTsfgRt) {
+        {
           mb.storeTsfgVal(outValPtr, loadSlot(rvSlot));
-        } else {
-          mlir::LLVM::StoreOp::create(mb.b, loc(), rv.tag, outTagPtr);
-          mlir::LLVM::StoreOp::create(mb.b, loc(), rv.pay, outPayPtr);
         }
         mlir::cf::BranchOp::create(mb.b, loc(), exitBlk);
         return;
@@ -6315,7 +5849,7 @@ struct MlirModuleBuilder {
       if (s.kind == "throw") {
         BoxedVal v = lowerExpr(s.expr.get());
         if (isTerminated()) return;
-        if (mb.isTsfgRt) {
+        {
           if (mb.isWin64) {
             mb.storeTsfgVal(tmpValBuf, v);
             mb.callVoid("tsfg_rt_throw", {engArg, tmpValBuf});
@@ -6323,8 +5857,6 @@ struct MlirModuleBuilder {
             auto [lo, hi] = mb.packSysvTsfgVal(v);
             mb.callVoid("tsfg_rt_throw", {engArg, lo, hi});
           }
-        } else {
-          mb.callVoid("tsfg_eng_throw", {engArg, v.tag, v.pay});
         }
         mlir::Block *dest = exitBlk;
         size_t targetDepth = 0;
@@ -6429,7 +5961,7 @@ struct MlirModuleBuilder {
         if (isTerminated()) { popScope(); return; }
         std::string iterTy = s.expr ? stripNullish(s.expr->type) : "";
         bool isColl = isMapType(iterTy) || isSetType(iterTy);
-        if (mb.isTsfgRt && isColl) {
+        if (isColl) {
           auto arrPtr = mb.callRet(isMapType(iterTy) ? "tsfg_rt_map_entries" : "tsfg_rt_set_values",
                                    mb.ptrTy, {engArg, mb.payToPtr(iterable.pay)});
           emitCheckTrapOrExc();
@@ -6442,16 +5974,13 @@ struct MlirModuleBuilder {
         auto lenSlot = allocLocalSlot("i32");
         bool isSp = s.expr && isSpanType(stripNullish(s.expr->type));
         mlir::Value len32;
-        if (mb.isTsfgRt) {
+        {
           if (isSp) {
             len32 = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, mb.payToPtr(iterable.pay)});
             emitCheckTrapOrExc();
           } else {
             len32 = mb.callRet("tsfg_rt_array_len", mb.i32Ty, {mb.payToPtr(iterable.pay)});
           }
-        } else {
-          len32 = mb.callRet("tsfg_eng_recv_len", mb.i32Ty, {engArg, iterable.tag, iterable.pay});
-          emitCheckTrapOrExc();
         }
         storeSlot(lenSlot, {mb.cI16(TAG_I32), mb.i32ToPay(len32)});
 
@@ -6475,7 +6004,7 @@ struct MlirModuleBuilder {
         BoxedVal curIt = loadSlot(iterSlot);
         auto ci = mb.payToI32(loadSlot(idxSlot).pay);
         BoxedVal elemV;
-        if (mb.isTsfgRt) {
+        {
           mlir::Value targetPtr = mb.payToPtr(curIt.pay);
           const char *getSym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
           if (mb.isWin64) {
@@ -6487,11 +6016,6 @@ struct MlirModuleBuilder {
             emitCheckTrapOrExc();
             elemV = mb.unpackSysvTsfgVal(pair);
           }
-        } else {
-          auto et = mb.callRet("tsfg_eng_read_elem_tag", mb.i16Ty, {engArg, curIt.tag, curIt.pay, ci});
-          auto ep = mb.callRet("tsfg_eng_read_elem_payload", mb.i64Ty, {engArg, curIt.tag, curIt.pay, ci});
-          emitCheckTrapOrExc();
-          elemV = {et, ep};
         }
         if (s.captured && s.envSlot >= 0) {
           emitEnvStore(0, s.envSlot, elemV, true);
@@ -6593,18 +6117,14 @@ struct MlirModuleBuilder {
         }
 
         auto emitTakeExc = [&]() -> BoxedVal {
-          if (mb.isTsfgRt) {
-            if (mb.isWin64) {
-              mb.callVoid("tsfg_rt_take_exc", {tmpValBuf, engArg});
-              return mb.loadTsfgVal(tmpValBuf);
-            }
-            return mb.unpackSysvTsfgVal(mb.callRet("tsfg_rt_take_exc", mb.sysvPairTy, {engArg}));
+          if (mb.isWin64) {
+            mb.callVoid("tsfg_rt_take_exc", {tmpValBuf, engArg});
+            return mb.loadTsfgVal(tmpValBuf);
           }
-          return {mb.callRet("tsfg_eng_take_exc_tag", mb.i16Ty, {engArg}),
-                  mb.callRet("tsfg_eng_take_exc_payload", mb.i64Ty, {engArg})};
+          return mb.unpackSysvTsfgVal(mb.callRet("tsfg_rt_take_exc", mb.sysvPairTy, {engArg}));
         };
         auto emitRestoreExc = [&](BoxedVal v) {
-          if (mb.isTsfgRt) {
+          {
             if (mb.isWin64) {
               mb.storeTsfgVal(tmpValBuf, v);
               mb.callVoid("tsfg_rt_throw", {engArg, tmpValBuf});
@@ -6612,8 +6132,6 @@ struct MlirModuleBuilder {
               auto [lo, hi] = mb.packSysvTsfgVal(v);
               mb.callVoid("tsfg_rt_throw", {engArg, lo, hi});
             }
-          } else {
-            mb.callVoid("tsfg_eng_throw", {engArg, v.tag, v.pay});
           }
         };
 
@@ -6694,8 +6212,7 @@ struct MlirModuleBuilder {
       mlir::OpBuilder::InsertionGuard g(mb.b);
       mb.b.setInsertionPointToEnd(mb.module->getBody());
 
-      if (mb.isTsfgRt) {
-        // Frozen `TsfgHotNativeFn`: int32_t fn(ptr eng, ptr env_obj, ptr args, i32 argc, ptr out_val)
+              // Frozen `TsfgHotNativeFn`: int32_t fn(ptr eng, ptr env_obj, ptr args, i32 argc, ptr out_val)
         auto fnTy = mb.b.getFunctionType({mb.ptrTy, mb.ptrTy, mb.ptrTy, mb.i32Ty, mb.ptrTy}, {mb.i32Ty});
         funcOp = mlir::func::FuncOp::create(mb.b, loc(), sym, fnTy);
         entryBlk = funcOp.addEntryBlock();
@@ -6830,89 +6347,14 @@ struct MlirModuleBuilder {
         auto status = mlir::arith::OrIOp::create(mb.b, loc(), tr, ex);
         mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{status});
         return true;
-      }
-
-      // CommonEngine mode: void aot_cmn_...(ptr eng, ptr out_tag, ptr out_pay, [env_tag, env_pay], p0_tag, p0_pay, ...)
-      llvm::SmallVector<mlir::Type, 16> pTypes;
-      pTypes.push_back(mb.ptrTy);
-      pTypes.push_back(mb.ptrTy);
-      pTypes.push_back(mb.ptrTy);
-      bool hasEnvParam = mb.fnExpectsEnvParam(fnIdx);
-      if (hasEnvParam) { pTypes.push_back(mb.i16Ty); pTypes.push_back(mb.i64Ty); }
-      for (size_t i = 0; i < fn.params.size(); ++i) { pTypes.push_back(mb.i16Ty); pTypes.push_back(mb.i64Ty); }
-
-      auto fnTy = mb.b.getFunctionType(pTypes, {});
-      funcOp = mlir::func::FuncOp::create(mb.b, loc(), sym, fnTy);
-      entryBlk = funcOp.addEntryBlock();
-      exitBlk = createBlock();
-      mb.b.setInsertionPointToStart(entryBlk);
-
-      engArg = entryBlk->getArgument(0);
-      outTagPtr = entryBlk->getArgument(1);
-      outPayPtr = entryBlk->getArgument(2);
-      callOutTagPtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i16Ty, mb.cI32(1), 2);
-      callOutPayPtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i64Ty, mb.cI32(1), 8);
-      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI16(TAG_UNDEF), outTagPtr);
-      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI64(0), outPayPtr);
-
-      unsigned argCursor = 3;
-      if (hasEnvParam) {
-        envArg = entryBlk->getArgument(argCursor + 1);
-        argCursor += 2;
-      }
-      for (size_t i = 0; i < fn.params.size(); ++i) {
-        auto slot = allocLocalSlot(fn.params[i].type);
-        storeSlot(slot, {entryBlk->getArgument(argCursor), entryBlk->getArgument(argCursor + 1)});
-        argCursor += 2;
-        scopes.back()[fn.params[i].name] = slot;
-      }
-
-      auto enterOk = mb.callRet("tsfg_eng_enter", mb.i32Ty, {engArg});
-      auto enterBad = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, enterOk, mb.cI32(0));
-      auto *bodyStart = createBlock();
-      mlir::cf::CondBranchOp::create(mb.b, loc(), enterBad, exitBlk, bodyStart);
-      mb.b.setInsertionPointToStart(bodyStart);
-
-      emitFuelCheck(1);
-
-      if (fn.needsEnv) {
-        ownEnvSlot = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i64Ty, mb.cI32(1), 8);
-        uint32_t nSlots = static_cast<uint32_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
-        auto parentId = envArg ? envArg : mb.cI64(0);
-        auto envId = mb.callRet("tsfg_eng_env_alloc", mb.i64Ty, {engArg, parentId, mb.cI32(nSlots)});
-        mlir::LLVM::StoreOp::create(mb.b, loc(), envId, ownEnvSlot);
-        for (const auto &p : fn.params) {
-          if (p.captured && p.envSlot >= 0) {
-            if (const auto *s = lookupLocal(p.name)) emitEnvStore(0, p.envSlot, loadSlot(*s), true);
-          }
-        }
-      }
-
-      lowerStmts(fn.body);
-      if (!isTerminated()) {
-        emitSpanReleases();
-        if (fn.kind == "constructor") {
-          if (const auto *ts = lookupLocal("this")) {
-            auto tv = loadSlot(*ts);
-            mlir::LLVM::StoreOp::create(mb.b, loc(), tv.tag, outTagPtr);
-            mlir::LLVM::StoreOp::create(mb.b, loc(), tv.pay, outPayPtr);
-          }
-        }
-        mlir::cf::BranchOp::create(mb.b, loc(), exitBlk);
-      }
-
-      mb.b.setInsertionPointToStart(exitBlk);
-      mb.callVoid("tsfg_eng_exit", {engArg});
-      mlir::func::ReturnOp::create(mb.b, loc());
-      return true;
-    }
+}
   };
 
   void emitBootstrapAndExportWrappers() {
     mlir::OpBuilder::InsertionGuard g(b);
     b.setInsertionPointToEnd(module->getBody());
 
-    if (isTsfgRt) {
+    {
       // 1. Emit `tsfg_aot_bootstrap(ptr eng)`: register EVERY compiled function in the engine's
       //    FunctionCell hot-dispatch table (`tsfg_rt_register_hot_native`), THEN run `prog.initOrder`!
       auto bootTy = b.getFunctionType({ptrTy}, {i32Ty});
@@ -7010,45 +6452,6 @@ struct MlirModuleBuilder {
         mlir::cf::SwitchOp::create(b, loc, entry->getArgument(0), defBlk, mlir::ValueRange{},
                                    caseVals, caseBlks, caseOperands);
       }
-    } else {
-      // CommonEngine bootstrap: register classes + run topological module initializers!
-      auto bootTy = b.getFunctionType({ptrTy}, {});
-      auto bootFn = mlir::func::FuncOp::create(b, loc, "aot_cmn_bootstrap", bootTy);
-      auto *blk = bootFn.addEntryBlock();
-      b.setInsertionPointToStart(blk);
-      mlir::Value eng = blk->getArgument(0);
-      callRet("tsfg_eng_reg_class", i32Ty, {eng, cI64(1), cI64(0), cI16(2), cI16(0), cI32(0), cI32(0)});
-      for (const auto &td : prog.types) {
-        int64_t parentNum = 0;
-        if (!td.baseClass.empty()) {
-          if (const auto *baseTd = prog.findType(td.baseClass)) parentNum = baseTd->numericTypeId;
-        }
-        int16_t nf = static_cast<int16_t>(std::max<size_t>(td.fields.size(), 1));
-        callRet("tsfg_eng_reg_class", i32Ty,
-                {eng, cI64(td.numericTypeId), cI64(parentNum), cI16(nf), cI16(nf), cI32(0), cI32(0)});
-      }
-      auto bt = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i16Ty, cI32(1), 2);
-      auto bp = mlir::LLVM::AllocaOp::create(b, loc, ptrTy, i64Ty, cI32(1), 8);
-      for (const auto &initId : prog.initOrder) {
-        auto fit = prog.fnIndexById.find(initId);
-        if (fit != prog.fnIndexById.end() && prog.functions[fit->second].body.empty()) continue;
-        auto it = fnSymById.find(initId);
-        if (it == fnSymById.end()) continue;
-        callFuncVoid(it->second, {eng, bt, bp});
-        auto tr = callRet("tsfg_eng_trap", i32Ty, {eng});
-        auto ex = callRet("tsfg_eng_has_exc", i32Ty, {eng});
-        auto bad = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::ne,
-                                                 mlir::arith::OrIOp::create(b, loc, tr, ex), cI32(0));
-        auto *abortB = new mlir::Block();
-        auto *nextB = new mlir::Block();
-        bootFn.getBody().push_back(abortB);
-        bootFn.getBody().push_back(nextB);
-        mlir::cf::CondBranchOp::create(b, loc, bad, abortB, nextB);
-        b.setInsertionPointToStart(abortB);
-        mlir::func::ReturnOp::create(b, loc);
-        b.setInsertionPointToStart(nextB);
-      }
-      mlir::func::ReturnOp::create(b, loc);
     }
   }
 
@@ -7061,18 +6464,14 @@ struct MlirModuleBuilder {
         int32_t cost = 1;
         if (auto ca = fuel->getAttrOfType<mlir::IntegerAttr>("cost")) cost = static_cast<int32_t>(ca.getInt());
         mlir::Value res;
-        if (isTsfgRt) {
+        {
           res = callRet("tsfg_rt_fuel_step", i32Ty, {fuel->getOperand(0), cI32(cost)});
-        } else {
-          auto ok = callRet("tsfg_eng_fuel", i32Ty, {fuel->getOperand(0)});
-          auto isBad = mlir::arith::CmpIOp::create(b, loc, mlir::arith::CmpIPredicate::eq, ok, cI32(0));
-          res = mlir::arith::ExtUIOp::create(b, loc, i32Ty, isBad);
         }
         fuel->getResult(0).replaceAllUsesWith(res);
         toErase.push_back(op);
       } else if (auto sp = llvm::dyn_cast<TsfgSafepointOp>(op)) {
         b.setInsertionPoint(sp);
-        if (isTsfgRt) callVoid("tsfg_rt_gc_safepoint", {sp->getOperand(0)});
+        callVoid("tsfg_rt_gc_safepoint", {sp->getOperand(0)});
         toErase.push_back(op);
       } else if (auto hot = llvm::dyn_cast<TsfgCallHotOp>(op)) {
         b.setInsertionPoint(hot);
@@ -7154,9 +6553,9 @@ struct MlirModuleBuilder {
     out.metadata = llvm::json::Object{
         {"family", "tsfg.unified-aot-meta"},
         {"targetTriple", opts.targetTriple},
-        {"runtimeAbi", isTsfgRt ? "tsfg_rt" : "common_engine"},
+        {"runtimeAbi", "tsfg_rt"},
         {"optLevel", opts.optLevel},
-        {"bootstrapSym", isTsfgRt ? "tsfg_aot_bootstrap" : "aot_cmn_bootstrap"},
+        {"bootstrapSym", "tsfg_aot_bootstrap"},
         {"abiHash", prog.abiHash},
         {"staticSchemaHash", prog.staticSchemaHash},
         {"globalCount", static_cast<int64_t>(totalGlobals)},
@@ -7216,7 +6615,7 @@ struct MlirModuleBuilder {
     }
 
     // Stamp exact Windows x64 `sret(%TsfgVal)` attributes on declarations & calls returning 16B TsfgVal!
-    if (isTsfgRt && isWin64 && !win64SretFns.empty()) {
+    if (isWin64 && !win64SretFns.empty()) {
       auto *llvmTsfgVal = llvm::StructType::get(
           llvmCtx,
           {llvm::Type::getInt16Ty(llvmCtx), llvm::Type::getInt16Ty(llvmCtx),

@@ -382,6 +382,8 @@ export class TsfgLspServer {
     this.shutdownRequested = false;
     this._bridge = null;
     this._asyncQueue = Promise.resolve();
+    /** @type {Promise<number> | null} */
+    this.closed = null;
   }
 
   _ensureBridge() {

@@ -14,8 +14,7 @@
 namespace tsfg::unified {
 
 enum class RuntimeAbi {
-  TsfgRt,       // Frozen M2 C-ABI `tsfg_rt_*` + `TsfgVal` + `TsfgAotShadowFrame` + `tsfg_rt_call_hot` (DEFAULT)
-  CommonEngine, // Legacy `tsfg_eng_*` (`tsfg_common_engine.lib`) compatibility mode
+  TsfgRt, // Frozen M2 C-ABI `tsfg_rt_*` + `TsfgVal` + `TsfgAotShadowFrame` + `tsfg_rt_call_hot`
 };
 
 enum class AotEmitKind {

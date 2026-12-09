@@ -302,19 +302,6 @@ export function resolveLavapipeDir(overrideDir) {
   ]);
 }
 
-export function resolveCommonEngineLib(overridePath) {
-  const sdk = resolveSdkRoot();
-  const buildRoot = process.env.TSFG_BUILD_ROOT ?? path.join(resolveTempDir(), 'tsfg-build');
-  const existing = firstExistingOnly([
-    overridePath,
-    process.env.TSFG_COMMON_ENGINE_LIB,
-    path.join(sdk, 'lib', 'tsfg_common_engine.lib'),
-    path.join(buildRoot, 'runtime', 'tsfg_common_engine.lib'),
-    'E:\\tsfg-build\\runtime\\tsfg_common_engine.lib',
-  ]);
-  return existing ?? overridePath ?? path.join(buildRoot, 'runtime', 'tsfg_common_engine.lib');
-}
-
 function firstSubdir(dir) {
   if (!dir || !existsSync(dir)) return null;
   try {

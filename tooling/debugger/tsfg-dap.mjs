@@ -15,6 +15,8 @@ export class TsfgDapServer {
     this.session = new UnifiedDebugSession();
     this.interactive = null; // live InteractiveVmSession
     this.lastRun = null; // { compiled, vmResult, trace, session }
+    /** @type {Promise<number> | null} */
+    this.closed = null;
   }
 
   _event(event, body = {}) {

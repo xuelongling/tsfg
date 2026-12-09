@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Linux x86_64 GNU Cross-Platform Build & ELF64 SDK Verification Suite:
 // Verifies real cross-compiled ELF64 binaries (`tsfg-runtime`, `tsfg-vm`, `tsfg-frontend`),
-// Unix static libraries (`libtsfg_runtime.a`, `libtsfg_common_engine.a`),
+// Unix static library (`libtsfg_runtime.a`),
 // real TypeScript -> Core MLIR -> Linux x86_64 LLVM IR -> ELF64 executable & `.so` AOT builds,
 // and full portable Linux x64 Product SDK packaging + Ed25519 provenance.
 import test from 'node:test';
@@ -89,7 +89,7 @@ test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 
       assert.deepEqual(audit.forbidden, []);
     }
 
-    for (const lib of ['libtsfg_runtime.a', 'libtsfg_common_engine.a']) {
+    for (const lib of ['libtsfg_runtime.a']) {
       const p = path.join(sdkDir, 'lib', lib);
       assert.ok(existsSync(p), `missing Linux SDK archive: ${lib}`);
       const audit = await inspectUnixStaticArchive(p);

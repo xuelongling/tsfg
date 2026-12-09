@@ -14,7 +14,6 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { canonical, contractSetId, sha256, WINDOWS_X64_TARGET } from '../compiler/tsfg-identity.mjs';
 import { ensureR05VmBinary } from '../compiler/ts-driver.mjs';
-import { ensureCommonEngineLib } from '../compiler/tsfg-aot-driver.mjs';
 import {
   REPO_ROOT,
   resolveClangClExe,
@@ -85,7 +84,7 @@ Self-contained Windows x64 (\`windows-x86_64-msvc\`, baseline \`x86-64-v2\`) bin
 ## Contents
 
 - \`bin/\` — \`tsfgc.cmd\`, \`tsfg-frontend.exe\`, \`tsfg-core-ir.exe\`, \`tsfg-runtime.exe\`, \`tsfg-vm.exe\`, \`tsfg_runtime.dll\`
-- \`lib/\` — \`tsfg_runtime.lib\`, \`tsfg_runtime.dll.lib\`, \`tsfg_common_engine.lib\`
+- \`lib/\` — \`tsfg_runtime.lib\`, \`tsfg_runtime.dll.lib\`
 - \`symbols/\` — detached \`tsfg_runtime.pdb\` debug symbols
 - \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header
 - \`stdlib/\` — \`tsfg-prelude.d.ts\` built-in language type & marker declarations
@@ -157,7 +156,6 @@ function isStale(outFile, srcFiles, forceRebuild = false) {
 async function ensureRuntimeBinaries(opts = {}) {
   const zigExe = resolveZigExe(opts.zig);
   const vmExe = await ensureR05VmBinary(opts.vmExe, opts);
-  const commonLib = await ensureCommonEngineLib(opts.commonLib, opts);
   const runtimeExe = resolveRuntimeExe(opts.runtimeExe);
   const runtimeLib = resolveRuntimeLib(opts.runtimeLib);
   const runtimeDll = resolveRuntimeDll(opts.runtimeDll);
@@ -227,7 +225,6 @@ async function ensureRuntimeBinaries(opts = {}) {
     runtimeDll,
     runtimeImpLib,
     runtimePdb: existsSync(runtimePdb) ? runtimePdb : null,
-    commonLib,
   };
 }
 
@@ -459,7 +456,6 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     cp(path.join(REPO_ROOT, 'bin', 'tsfgc.cmd'), path.join(sdkDir, 'bin', 'tsfgc.cmd')),
     cp(bins.runtimeLib, path.join(sdkDir, 'lib', 'tsfg_runtime.lib')),
     cp(bins.runtimeImpLib, path.join(sdkDir, 'lib', 'tsfg_runtime.dll.lib')),
-    cp(bins.commonLib, path.join(sdkDir, 'lib', 'tsfg_common_engine.lib')),
     cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(sdkDir, 'include', 'tsfg_runtime.h')),
     cp(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts')),
     cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE')),

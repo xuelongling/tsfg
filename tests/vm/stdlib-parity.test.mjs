@@ -359,9 +359,6 @@ export function main(): i32 {
   return 42;
 }`;
   await assertVmAndAotParity(src, 'main', 42);
-  const cmn = await runTsOnWindowsAot(src, { entry: 'main', runtimeAbi: 'common_engine' });
-  assert.equal(cmn.result.status, 'ok', `common_engine AOT expected ok, got ${JSON.stringify(cmn.result)}`);
-  assert.equal(cmn.result.i32, 42, `common_engine AOT i32 mismatch`);
 });
 
 test('Stdlib Parity (R4 High-1 & Medium-1): Self-Recursive Capturing Named FunctionExpression (scalar, object, mutable) + instanceof Map / Set (VM === AOT)', async () => {
@@ -428,7 +425,7 @@ export function main(): i32 {
   await assertVmAndAotParity(src, 'main', 42);
 });
 
-test('Stdlib Parity (R5 High-2 & Medium-1): Map.clear() & Set.clear() (VM === AOT) + common_engine fail-closed', async () => {
+test('Stdlib Parity (R5 High-2 & Medium-1): Map.clear() & Set.clear() (VM === AOT)', async () => {
   const src = `
 class Item {
   v: i32;
@@ -461,15 +458,6 @@ export function main(): i32 {
   return (m.get("k3") ?? 0) + (s.has(12) ? 12 : 0);
 }`;
   await assertVmAndAotParity(src, 'main', 42);
-
-  // common_engine ABI MUST reject Map/Set fail-closed instead of silently lowering to undef
-  await assert.rejects(
-    async () => {
-      await runTsOnWindowsAot(src, { entry: 'main', runtimeAbi: 'common_engine' });
-    },
-    /common_engine|tsfg_rt|map_op|set_op/i,
-    'expected common_engine ABI to reject Map/Set fail-closed',
-  );
 });
 
 test('Stdlib Parity (R6 Medium-1): Optional Chaining (?.) on Map and Set with null short-circuit & arg side-effect skip (VM === AOT)', async () => {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Cross-Platform Linux x86_64 GNU (`linux-x86_64-gnu`) Product SDK Packager:
 //   Cross-compiles native ELF64 x86-64 binaries (`tsfg-runtime`, `tsfg-vm`, `tsfg-frontend`)
-//   and static archives (`libtsfg_runtime.a`, `libtsfg_common_engine.a`) directly from Windows or Linux,
+//   and static archive (`libtsfg_runtime.a`) directly from Windows or Linux,
 //   audits ELF64 headers & dynamic dependencies (zero LLVM/Clang/Go/Node/MLIR imports in runtime),
 //   and emits a self-contained Linux x64 SDK layout with SPDX 2.3 SBOM, SHA-256 manifest, and Ed25519 provenance.
 import { createHash } from 'node:crypto';
@@ -11,7 +11,6 @@ import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { canonical, contractSetId, LINUX_X64_TARGET, sha256 } from '../compiler/tsfg-identity.mjs';
-import { ensureLinuxCommonEngineLib } from '../compiler/tsfg-aot-driver.mjs';
 import {
   REPO_ROOT,
   resolveTempDir,
@@ -131,7 +130,7 @@ function resolveTsFrontendGoRoot(overrideRoot = undefined) {
 
 /**
  * Cross-compile all Linux x86_64 GNU native artifacts (`tsfg-runtime`, `tsfg-vm`,
- * `libtsfg_runtime.a`, `libtsfg_common_engine.a`, and Go `tsfg-frontend`).
+ * `libtsfg_runtime.a`, and Go `tsfg-frontend`).
  */
 export async function ensureLinuxRuntimeArtifacts(opts = {}) {
   const zigExe = resolveZigExe(opts.zig);
@@ -142,7 +141,6 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
   );
   await mkdir(outRoot, { recursive: true });
 
-  const commonLib = await ensureLinuxCommonEngineLib(path.join(outRoot, 'libtsfg_common_engine.a'), opts);
   const runtimeLib = path.join(outRoot, 'libtsfg_runtime.a');
   const vmExe = path.join(outRoot, 'tsfg-vm');
   const runtimeExe = path.join(outRoot, 'tsfg-runtime');
@@ -235,7 +233,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
     }
   }
 
-  return { vmExe, runtimeExe, runtimeLib, commonLib, frontendExe };
+  return { vmExe, runtimeExe, runtimeLib, frontendExe };
 }
 
 async function listFilesRecursive(dir, relBase = '') {
@@ -270,7 +268,6 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     cp(bins.frontendExe, path.join(sdkDir, 'bin', 'tsfg-frontend')),
     cp(path.join(REPO_ROOT, 'bin', 'tsfgc'), path.join(sdkDir, 'bin', 'tsfgc')),
     cp(bins.runtimeLib, path.join(sdkDir, 'lib', 'libtsfg_runtime.a')),
-    cp(bins.commonLib, path.join(sdkDir, 'lib', 'libtsfg_common_engine.a')),
     cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(sdkDir, 'include', 'tsfg_runtime.h')),
     cp(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts')),
     cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE')),
@@ -307,7 +304,6 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   }
   const archiveAudits = await Promise.all([
     inspectUnixStaticArchive(path.join(sdkDir, 'lib', 'libtsfg_runtime.a')),
-    inspectUnixStaticArchive(path.join(sdkDir, 'lib', 'libtsfg_common_engine.a')),
   ]);
   for (const a of archiveAudits) {
     if (!a.ok) throw new Error(`linux-sdk: archive audit failed for ${a.path}: ${JSON.stringify(a)}`);
