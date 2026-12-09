@@ -130,7 +130,7 @@ export async function ensureR05VmBinary(vmExePath = undefined, opts = {}) {
     ? [
         'build',
         '-Dflat=true',
-        '-Doptimize=ReleaseSafe',
+        '--release=safe',
         '--prefix', path.dirname(targetExe),
         ...(zigEnv.ZIG_LOCAL_CACHE_DIR ? ['--cache-dir', zigEnv.ZIG_LOCAL_CACHE_DIR] : []),
       ]

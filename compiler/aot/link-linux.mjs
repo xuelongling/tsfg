@@ -40,7 +40,7 @@ export async function ensureLinuxTsfgRuntimeLib(overridePath = undefined, opts =
         'build',
         '-Dtarget=x86_64-linux-gnu',
         '-Dcpu=x86_64_v2',
-        '-Doptimize=ReleaseSafe',
+        '--release=safe',
         '-Dflat=true',
         '--prefix', path.dirname(targetLib),
         ...(zigEnv.ZIG_LOCAL_CACHE_DIR ? ['--cache-dir', zigEnv.ZIG_LOCAL_CACHE_DIR] : []),

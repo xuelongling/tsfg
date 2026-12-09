@@ -51,7 +51,7 @@ export async function ensureTsfgRuntimeLib(overridePath = undefined, opts = {}) 
     ? [
         'build',
         '-Dflat=true',
-        '-Doptimize=ReleaseSafe',
+        '--release=safe',
         '--prefix', path.dirname(targetLib),
         ...(zigEnv.ZIG_LOCAL_CACHE_DIR ? ['--cache-dir', zigEnv.ZIG_LOCAL_CACHE_DIR] : []),
       ]
