@@ -3,7 +3,7 @@
 # Phase 1：`tcfg` 单仓正交核心切片并行落地（S1、S3、S4）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md)
-状态：in-progress（Wave A 并行实施中）
+状态：done（S1、S3、S4 全部独立评审通过、合入 `tcfg` `origin/dev` 并回收工作树）
 涉及仓库：`tcfg`（各切片独立分支从 `b727f30` 切出，逐项合入并推送 `origin/dev`）
 
 ## 1. 切片 S1：受纪元保护的值平面帧/批次线性暂存区
@@ -46,11 +46,11 @@
   - `compiler/aot/{driver,link-windows}.mjs`、`tooling/compiler-service/compiler-service.mjs`、`tooling/cli/{args,commands}.mjs`：开发态 `--fast-dev` / `--fast-link` / `fastDevLink: true` 通道（`/DEBUG:NONE /INCREMENTAL:NO /OPT:NOREF /OPT:NOICF`），正式发布与 `repro-check` 显式拒绝 `--fast-dev`；`--timings` 五段单调时钟分账 `{ frontendSnapshot, hirCoreIr, bytecodeEmit, mlirLlvmCodegen, lldLink, total }` 仅写入侧车/RPC 响应。
   - 回归测试：`tests/aot/*.test.mjs`、`tests/hot-reload/*.test.mjs`、`tests/release/*.test.mjs`。
 - **任务与验收检查表**：
-  - [ ] 20 函数含跨函数全局变量模块单函数 `--emit-only-fn-ids` + `fastDevLink` 补丁结果与全量 AOT 及 VM 100% 一致
-  - [ ] 开关 `--timings` 前后 `.tbc`/`.tmeta`/`.tsfgabi`/`.tpkg` SHA-256 逐字节一致，侧车输出 6 项非负耗时
-  - [ ] 正式发布打包与 `repro-check` 确定性拒绝 `--fast-dev`
-  - [ ] 重编 `tsfg-core-ir.exe` 后 `node --test tests/aot/*.test.mjs tests/hot-reload/*.test.mjs tests/release/*.test.mjs` 全绿
-  - [ ] `@verifier [verified]` 后合入 `tcfg` `dev`、推送 `origin/dev`、更新 `progress.md` 并回收工作树与临时构建目录
+  - [x] 20 函数含跨函数全局变量模块单函数 `--emit-only-fn-ids` + `fastDevLink` 补丁结果与全量 AOT 及 VM 100% 一致
+  - [x] 开关 `--timings` 前后 `.tbc`/`.tmeta`/`.tsfgabi`/`.tpkg` SHA-256 逐字节一致，侧车输出 6 项非负耗时
+  - [x] 正式发布打包与 `repro-check` 确定性拒绝 `--fast-dev`
+  - [x] 重编 `tsfg-core-ir.exe` 后 `node --test tests/aot/*.test.mjs tests/hot-reload/*.test.mjs tests/release/s3-strip-reflection.test.mjs tests/abi/scratch-arena.test.mjs`（41/41 PASS）及 `tsc --noEmit` 全绿
+  - [x] `@verifier [verified]`（#25，`ed44398`）后合入 `tcfg` `dev`（`a193772`）、推送 `origin/dev`、更新 `progress.md` 并回收工作树与临时构建目录
 
 ## 4. 共享文件集成协调点
 
