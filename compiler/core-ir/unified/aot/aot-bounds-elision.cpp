@@ -36,7 +36,8 @@ bool isLocalNamed(const HirExpr *e, llvm::StringRef name) {
   return e && e->kind == "local" && e->name == name;
 }
 
-bool tryExtractConstIntExpr(const HirExpr *e, const FnLowerer &fl, int64_t &outVal) {
+bool tryExtractConstIntExpr(const HirExpr *e, const FnLowerer &fl, int64_t &outVal,
+                            llvm::StringRef shadowedVar = {}) {
   if (!e) return false;
   if (e->kind == "int_lit") {
     outVal = parseInt64Val(e->intVal);
@@ -44,7 +45,7 @@ bool tryExtractConstIntExpr(const HirExpr *e, const FnLowerer &fl, int64_t &outV
   }
   if (e->kind == "convert" && e->convKind == "checked" && e->left) {
     int64_t inner = 0;
-    if (!tryExtractConstIntExpr(e->left.get(), fl, inner)) return false;
+    if (!tryExtractConstIntExpr(e->left.get(), fl, inner, shadowedVar)) return false;
     if (e->type == "i32" && (inner < std::numeric_limits<int32_t>::min() ||
                              inner > std::numeric_limits<int32_t>::max())) {
       return false;
@@ -55,6 +56,7 @@ bool tryExtractConstIntExpr(const HirExpr *e, const FnLowerer &fl, int64_t &outV
     return true;
   }
   if (e->kind == "local") {
+    if (!shadowedVar.empty() && e->name == shadowedVar) return false;
     const auto *b = fl.lookupBinding(e->name);
     if (b && b->isConst && !b->isCaptured && b->hasConstInt) {
       outVal = b->constIntVal;
@@ -102,18 +104,18 @@ bool isExactUnitStrideUpdate(const HirExpr *upd, llvm::StringRef iName, const Fn
   }
   if (upd->kind == "assign" && upd->op == "+=" && isLocalNamed(upd->left.get(), iName)) {
     int64_t step = 0;
-    return tryExtractConstIntExpr(upd->right.get(), fl, step) && step == 1;
+    return tryExtractConstIntExpr(upd->right.get(), fl, step, iName) && step == 1;
   }
   if (upd->kind == "assign" && (upd->op.empty() || upd->op == "=") &&
       isLocalNamed(upd->left.get(), iName) && upd->right && upd->right->kind == "binary" &&
       upd->right->op == "+") {
     int64_t step = 0;
     if (isLocalNamed(upd->right->left.get(), iName) &&
-        tryExtractConstIntExpr(upd->right->right.get(), fl, step) && step == 1) {
+        tryExtractConstIntExpr(upd->right->right.get(), fl, step, iName) && step == 1) {
       return true;
     }
     if (isLocalNamed(upd->right->right.get(), iName) &&
-        tryExtractConstIntExpr(upd->right->left.get(), fl, step) && step == 1) {
+        tryExtractConstIntExpr(upd->right->left.get(), fl, step, iName) && step == 1) {
       return true;
     }
   }
@@ -321,7 +323,7 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
 
   // Condition 3: Initial value is a compile-time non-negative constant c >= 0.
   int64_t initConst = 0;
-  if (!tryExtractConstIntExpr(init.expr.get(), fl, initConst)) return false;
+  if (!tryExtractConstIntExpr(init.expr.get(), fl, initConst, init.name)) return false;
   if (initConst < 0) return false;
   if (init.type == "i32" && initConst > std::numeric_limits<int32_t>::max()) return false;
   if (init.type == "u32" && initConst > 0xFFFFFFFFLL) return false;
@@ -368,7 +370,7 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
       isEligibleIndexType(rhs->type)) {
     boundVarExpr = rhs->left.get();
   }
-  if (boundVarExpr && boundVarExpr->kind == "local") {
+  if (boundVarExpr && boundVarExpr->kind == "local" && boundVarExpr->name != init.name) {
     const auto *nb = fl.lookupBinding(boundVarExpr->name);
     if (nb && nb->isConst && !nb->isCaptured && !nb->lengthOfView.empty() &&
         nb->lengthOfViewBindingId != kInvalidBindingId && nb->lengthOfView != init.name) {
@@ -388,7 +390,7 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
   // Case 4c: `i < K` where `K` is a compile-time constant with `initConst < K`
   // (skip 0-trip constant loops; preheader proves `K <= view.length` on non-nullish spans).
   int64_t boundConst = 0;
-  if (tryExtractConstIntExpr(rhs, fl, boundConst) && boundConst > initConst && boundConst >= 0) {
+  if (tryExtractConstIntExpr(rhs, fl, boundConst, init.name) && boundConst > initConst && boundConst >= 0) {
     if (init.type == "i32" && boundConst > std::numeric_limits<int32_t>::max()) return false;
     if (init.type == "u32" && boundConst > 0xFFFFFFFFLL) return false;
     std::set<std::string> candidateViews;
@@ -434,7 +436,7 @@ void FnLowerer::recordLocalBinding(const std::string &name, const std::string &t
       }
     }
     int64_t cv = 0;
-    if (tryExtractConstIntExpr(initExpr, *this, cv)) {
+    if (tryExtractConstIntExpr(initExpr, *this, cv, name)) {
       info.hasConstInt = true;
       info.constIntVal = cv;
     }

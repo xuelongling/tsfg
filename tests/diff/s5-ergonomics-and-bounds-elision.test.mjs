@@ -575,6 +575,43 @@ export function shadowedViewBoundTrap(): i32 {
   }
   return sum;
 }
+
+export function selfShadowBound(): i32 {
+  const big: i32[] = [1, 2, 3, 4, 5, 6, 7, 8];
+  const v: ReadSpan<i32> = readSpan(big, 0, 8);
+  const n: u32 = v.length;
+  let sum: i32 = 0;
+  for (let n: u32 = 0; n < n; n++) {
+    sum = sum + v[n];
+  }
+  void n;
+  return sum;
+}
+
+export function selfShadowConst(): i32 {
+  const big: i32[] = [1, 2, 3, 4, 5, 6, 7, 8];
+  const v: ReadSpan<i32> = readSpan(big, 0, 8);
+  const k: u32 = 4;
+  let sum: i32 = 0;
+  for (let k: u32 = 0; k < k; k++) {
+    sum = sum + v[k];
+  }
+  void k;
+  return sum;
+}
+
+export function selfShadowStep(): i32 {
+  const big: i32[] = [1, 2, 3, 4, 5, 6, 7, 8];
+  const v: ReadSpan<i32> = readSpan(big, 0, 8);
+  const i: u32 = 1;
+  let sum: i32 = 0;
+  for (let i: u32 = 0; i < v.length; i += i) {
+    sum = sum + v[i];
+    if (i === 0) break;
+  }
+  void i;
+  return sum;
+}
 `;
 
     // Verify LLVM IR RETAINS `@tsfg_rt_span_get` on all non-elidable patterns (incl. nullable & shadowed span)!
@@ -589,9 +626,15 @@ export function shadowedViewBoundTrap(): i32 {
       'tsfg_hot_mutableLetViewRetained',
       'tsfg_hot_sumIfPresent',
       'tsfg_hot_shadowedViewBoundTrap',
+      'tsfg_hot_selfShadowStep',
     ]) {
       const fnIr = extractLlvmFunctionBody(llText, sym);
       assert.match(fnIr, /@tsfg_rt_span_get\b/, `${sym} MUST retain @tsfg_rt_span_get bounds check`);
+      assert.doesNotMatch(fnIr, /@tsfg_rt_span_get_unchecked\b/, `${sym} MUST NOT elide bounds checks`);
+    }
+    for (const sym of ['tsfg_hot_selfShadowBound', 'tsfg_hot_selfShadowConst']) {
+      const fnIr = extractLlvmFunctionBody(llText, sym);
+      assert.doesNotMatch(fnIr, /@tsfg_rt_span_get_unchecked\b/, `${sym} MUST NOT elide self-shadowed loop`);
     }
 
     const entries = [
@@ -603,6 +646,9 @@ export function shadowedViewBoundTrap(): i32 {
       'sumNullableSpan',
       'zeroTripConstBound',
       'shadowedViewBoundTrap',
+      'selfShadowBound',
+      'selfShadowConst',
+      'selfShadowStep',
     ];
 
     const retainedBin = await compileTsToWindowsAot(retainedSrc, {
@@ -660,6 +706,17 @@ export function shadowedViewBoundTrap(): i32 {
     assert.equal(vmZeroTrip.i32, 0);
     assert.equal(aotZeroTrip.i32, 0);
     assert.equal(aotZeroTrip.fuelConsumed, vmZeroTrip.fuelConsumed, 'zero-trip const bound fuel mismatch');
+
+    // For-init self-shadowing outer bound/const/step MUST match VM === AOT exactly (never resolve outer binding)
+    for (const [fnName, expected] of [['selfShadowBound', 0], ['selfShadowConst', 0], ['selfShadowStep', 1]]) {
+      const vm = (await runTsOnR05ZigVm(retainedSrc, { entry: fnName, args: [], entries })).result;
+      const aot = runAotExe(retainedBin.exePath, fnName, []);
+      assert.equal(vm.status, 'ok', `${fnName} VM failed: ${JSON.stringify(vm)}`);
+      assert.equal(aot.status, 'ok', `${fnName} AOT failed: ${JSON.stringify(aot)}`);
+      assert.equal(vm.i32, expected, `${fnName} VM value`);
+      assert.equal(aot.i32, expected, `${fnName} AOT value`);
+      assert.equal(aot.fuelConsumed, vm.fuelConsumed, `${fnName} fuel mismatch`);
+    }
   } finally {
     await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
   }
