@@ -3,7 +3,7 @@
 # Phase 1：全仓历史双轨与死代码破坏性清淤
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md)
-状态：in_progress（1.1 已完成并验证，1.2 待启动）
+状态：done（1.1 与 1.2 均已独立验收通过）
 涉及仓库：`typescript`（`r03-unified`）、`tcfg`（`dev`）
 
 ## 目标
@@ -38,4 +38,6 @@
 - **Phase 1.1（已完成并经独立验收）**：
   - `typescript`（`r03-unified`）：`7cc2c1ae998a2ccc495bf1a2036aabca61b2aaf0`（1,147 files changed, +91/-134,868；`tsc/cmd/tsfg-frontend` 生产 Go 162→12、测试 Go 311→2、删除 `profiles/`+`testdata/` 680 文件 / 26.4 MB）。
   - 验证：`go test -v -count=1 ./cmd/tsfg-frontend/...` 115 PASS / 0 FAIL、`go vet ./cmd/tsfg-frontend/...` exit 0、`go build ./internal/checker/... ./cmd/tsfg-ast/... ./cmd/tsfg-frontend/...` exit 0；`tsfg-frontend.exe`（27,645,952 B）smoke 通过。
-- **Phase 1.2（待执行）**：`pnpm run verify` + `pnpm run test:product`（将在本阶段完成后回填 `tcfg` 提交 OID 与删减统计）。
+- **Phase 1.2（已完成并经独立验收）**：
+  - `tcfg`（`dev`）：`b705b099688d08b906df5a4efcd2e0e803b0de9b`（3,429 files changed, +489/-4,089,511；彻底删除 `tests/r03/`、退役 `tsfg_common_engine` 双 ABI、清理 `compiler/`/`compiler/core-ir/`/`runtime/` 历史 R03 切片与 `eng/workspace-policy.json` 过期映射，修复 4 处既有 `tsc --noEmit` 报错）。
+  - 验证：`tsc --noEmit` 0 errors、`pnpm run test:product` **129 PASS / 0 FAIL**、`tests/r00/{build-entry-native,ecp-gate,product-topology,package-cli,workspace-policy-cli}` + `tests/r01/*` **182 PASS / 0 FAIL / 5 SKIPPED**、`tests/r02b/frontend-build.test.mjs` **3 PASS / 0 FAIL**；5 份本机原生二进制全量重编通过。

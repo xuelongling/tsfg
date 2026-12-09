@@ -4,35 +4,34 @@
 
 R00 defines the boundary but intentionally ships no runtime implementation; the Zig runtime, VM, GC, hot-reload, ECS, and GPU implementation documented below was added in subsequent milestones.
 
-本目录承载 tsfg 的 Zig 运行时、字节码验证器与解释器、分代追踪 GC、函数级热更新、ECS/JobSystem 调度器以及 Vulkan GPU 执行宿主。发布运行时严禁依赖 TypeScript 前端、MLIR 或 LLVM。
+本目录承载 tsfg 的 Zig 运行时、字节码验证器与解释器、分代追踪 GC、函数级热更新、ECS/JobSystem 调度器与 Vulkan GPU 执行宿主。全目录由 `build.zig` 统一构建与测试，仅暴露唯一 `tsfg_rt_*` C-ABI，发布运行时严禁依赖 TypeScript 前端、MLIR 或 LLVM。
 
-## 执行与内存边界
+## 执行与共享原语架构
 
 ```text
-.tbc 字节码 ──► tsfg-bytecode.zig (加载前验证) ──► tsfg-vm.zig (Zig 寄存器解释器) ──┐
-                                                                                     ├──► tsfg-runtime.zig / tsfg_rt_* C-ABI
-AOT 原生对象 / 热更补丁 DLL ──────────────────────► hot-reload.zig (FunctionCell)  ──┘     ├── gen-gc.zig (引用平面分代 GC + Handle<T>)
-                                                                                           ├── ecs-jobs.zig (Archetype 存储 + Work-Stealing Jobs)
-                                                                                           └── vulkan-gpu.zig (GPU 设备与队列执行)
+.tbc 字节码 ──► bytecode/ (解码与加载前验证) ──► vm/ (Zig 寄存器解释器) ──┐
+                                                                           ├──► core/ (VM === AOT 共享标准库原语)
+AOT 原生对象 / 补丁 DLL ──► hot-reload/ (FunctionCell 热更) ──► c-abi/  ──┘     ├── gen-gc.zig (分代 GC + Handle<T>)
+                                                                                 ├── ecs/ (Archetype + Work-Stealing Jobs)
+                                                                                 └── gpu/ (Vulkan 设备与计算调度)
 ```
 
-## 核心入口索引
+## 目录与模块索引
 
 | 路径 | 职责 |
 | :--- | :--- |
-| `tsfg-runtime.zig` / `tsfg-core-runtime.zig` | 统一 C-ABI（`tsfg_rt_*`）核心运行时入口，供 AOT 原生代码与嵌入式宿主链接（`tsfg_runtime.lib` / `.dll`） |
-| `tsfg-runtime-cli.zig` | 运行时 CLI 宿主包装器（`tsfg-runtime.exe`） |
-| `tsfg-vm.zig` / `tsfg-vm-cli.zig` | 类型化寄存器字节码解释器与独立执行入口（`tsfg-vm.exe`） |
-| `tsfg-bytecode.zig` | `.tbc` 解码、类型/CFG/预算/根图加载前验证器 |
-| `gen-gc.zig` | 增量分代追踪 GC、写屏障、影子根帧与 `Handle<T>` 代数校验 |
-| `hot-reload.zig` / `hot-reload-cli.zig` | `FunctionCell` 函数级热更新（旧 native → bytecode → 新 native）、epoch 回收与模块状态迁移 |
-| `ecs-jobs.zig` / `ecs-cli.zig` | Archetype/Chunk 连续列存储、Query 迭代、访问冲突图与工作窃取 JobSystem |
-| `vulkan-gpu.zig` / `gpu-cli.zig` | 显式 GPU Kernel 加载、资源上传下载与设备调度 |
-| `tsfg-platform.zig` / `tsfg-profiler.zig` | 平台抽象层（动态库加载、时间、内存）与运行时采样分析器 |
-| `abi.zig` / `abi-export.zig` | 值平面固定布局与 C-ABI 布局断言 |
+| `build.zig` | Zig 0.16 统一构建图：声明 `tsfg_runtime`（`.lib`/`.a`/`.dll`/`.so`）、`tsfg-runtime`、`tsfg-vm`（支持 `--release=safe`、`-Dflat=true`、Linux 交叉编译）与 `zig build test` |
+| `core/` | VM 与 AOT 共享标准库唯一真源：`values.zig`、`numeric-ops.zig`、`string-ops.zig`、`array-ops.zig`、`collection-ops.zig`（由 `tsfg-core-runtime.zig` 导出） |
+| `c-abi/` | 统一 `tsfg_rt_*` C-ABI 宿主引擎：`engine.zig`、`collections.zig`、`tests.zig`（由 `tsfg-runtime.zig` / `tsfg-runtime-cli.zig` 暴露） |
+| `bytecode/` | `.tbc` 编码与加载前静态验证器：`encoder.zig`、`verifier.zig`（由 `tsfg-bytecode.zig` / `validator-cli.zig` 暴露） |
+| `vm/` | 寄存器字节码解释器：`types.zig`、`interpreter.zig`、`dispatch-numeric.zig`、`dispatch-objects.zig`、`dispatch-collections.zig`、`patch-manager.zig`、`eval-bridge.zig`（由 `tsfg-vm.zig` / `tsfg-vm-cli.zig` 暴露） |
+| `hot-reload/` | `FunctionCell` 三阶段热更新与回收：`types.zig`、`cross-tier.zig`、`publish-cell.zig`、`dll-lifecycle.zig`、`reclaim.zig`、`schema-migrate.zig`、`manager.zig`、`tests-{core,regressions}.zig`（由 `hot-reload.zig` / `hot-reload-cli.zig` 暴露） |
+| `ecs/` | 数据导向存储与并行调度：`archetype-storage.zig`、`query-engine.zig`、`work-stealing-pool.zig`、`legacy-world.zig`、`tests.zig`（由 `ecs-jobs.zig` / `ecs-cli.zig` 暴露） |
+| `gpu/` | Vulkan GPU 计算后端：`types.zig`、`vk-loader.zig`、`pipeline.zig`、`compute-dispatch.zig`、`tests.zig`（由 `vulkan-gpu.zig` / `gpu-cli.zig` 暴露） |
+| `gen-gc.zig` / `aot-loader.zig` / `abi.zig` / `abi-export.zig` / `tsfg-platform.zig` / `tsfg-profiler.zig` / `identity.zig` / `protocols.zig` | 增量分代 GC、动态补丁加载器、C-ABI 布局断言、平台抽象与性能采样器 |
 
 ## 模块边界与禁令
 
-- **双内存平面隔离**：值平面（固定布局值类型、组件、`Span`、`StringView`）零 GC、零装箱；引用平面（密封类、闭包环境、字符串）经 `Handle<T>` 跨界，禁止向 Zig 暴露受管裸指针。
-- **验证前置**：`eval_bytecode` 与解释器执行前必须通过 `tsfg-bytecode.zig` 验证；受管异常不跨越 `tsfg_rt_*` C-ABI。
-- **构建控制面**：跨仓 hermetic 构建控制面归属 `eng/`，运行时自身构建图与子目录分层（`build.zig`、`core/`、`vm/`、`gc/`、`hot_reload/`、`ecs/`、`gpu/`）按 [`../docs/plans/active/2026-12-codebase-governance/plan.md`](../docs/plans/active/2026-12-codebase-governance/plan.md) Phase 1.2–3.3 推进。
+- **VM/AOT 共享真源**：`Array`、`String`、`Map`/`Set`、`Number`/`Math` 语义统一在 `core/` 实现，严禁在 `vm/` 与 `c-abi/` 各自维护重复算法。
+- **双内存平面隔离**：值平面（固定布局值类型、组件、`Span`、`StringView`）零 GC、零装箱；引用平面对象经 `Handle<T>` 跨界，禁止向 Zig 暴露受管裸指针。
+- **验证前置与单 ABI**：`eval_bytecode` 执行前必须通过 `bytecode/verifier.zig` 验证；受管异常不跨越 `tsfg_rt_*` C-ABI；构建控制面归属 `eng/`。

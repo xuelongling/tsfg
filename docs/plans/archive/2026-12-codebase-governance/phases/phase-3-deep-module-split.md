@@ -3,7 +3,7 @@
 # Phase 3：超大单体文件拆分与深模块重构
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md)
-状态：pending
+状态：done（3.1 / 3.1b / 3.2 / 3.3 / 3.4 均已独立验收通过）
 涉及仓库：`typescript`（`r03-unified`）、`tcfg`（`dev`）
 
 ## 目标
@@ -45,6 +45,13 @@
 
 ## 验收门禁与证据
 
-- 静态行数核验：双仓所有生产文件 ≤ 1,500 行（目标 ≤ 1,200 行），测试文件 ≤ 1,500 行。
-- 行为零回退：`go test ./...`（`typescript`）、`zig build test`、`pnpm run verify`、`pnpm run test:product`、`pnpm run test:acceptance:aot-diff`。
-- 提交 OID 与体量对比将在本阶段完成后回填。
+- **Phase 3.1（`typescript` 超大文件拆分，`r03-unified`）**：`83737b655c2075bccf219438a5b1ac9a5623f149`
+  - 96 个 Go 文件（`cmd/tsfg-frontend` + `internal/tsfg`）**0 文件 > 1,500 LOC**（生产最大 1,457 `hir/stmt_fn_body.go`；测试最大 1,246 `regressions_008_013_test.go`），`go test` **121 PASS / 0 FAIL**。
+- **Phase 3.1b（`typescript` `--tsfg-prelude-v1` 与分支清理，`r03-unified`）**：`d47609d8d2ec70ec72a36fd5b36cece40c09b852`
+  - 暴露 `--tsfg-prelude-v1`，`go test` **123 PASS / 0 FAIL**；清理 152 个历史切片本地分支（仅留 `main`, `r03-unified`）。
+- **Phase 3.2（`tcfg/compiler/core-ir` 拆分，`dev`）**：`093529deaf1e0eb0c0209a7b43b8b6604fa93b99`
+  - 21 files changed (+12,398/-11,961)，`unified-mlir-aot.cpp` → `unified/aot/*`、`unified-bytecode.cpp` → `unified/bytecode/*`；全目录 ≤ 1,183 LOC；重编 `tsfg-core-ir.exe`。
+- **Phase 3.3（`tcfg/runtime` 共享标准库与拆分，`dev`）**：`2d51f7bbf84ee6d2f1697b55f531c2a51a5c4d60`
+  - 44 files changed (+20,550/-19,083)，共享 `runtime/core/{values,numeric-ops,string-ops,array-ops,collection-ops}.zig` 由 VM 与 AOT 共用；全部 60 个 `.zig` 文件 ≤ 1,160 LOC；`zig build test` **73/73 PASS**。
+- **Phase 3.4（`tcfg/tooling` 与驱动拆分，`dev`）**：`081b83cbc572c993629d8d944512425e5c12a307` + `6ee10c4d73567cc77502da17133c49abe738959b`
+  - 34 files changed (+13,162/-12,815)，`compiler/aot/*`、`tooling/{cli,project,debugger,compiler-service}/*` 与测试文件拆分，生产最大 1,008 LOC、测试最大 1,126 LOC；`tsc --noEmit` 0 errors、`pnpm run test:product` **132 PASS / 0 FAIL**。

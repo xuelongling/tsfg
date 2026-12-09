@@ -3,7 +3,7 @@
 # Phase 2：包/目录分层与构建基础设施加固
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md)
-状态：pending
+状态：done（2.1 / 2.1b / 2.2a / 2.2b 均已独立验收通过）
 涉及仓库：`typescript`（`r03-unified`）、`tcfg`（`dev`）
 
 ## 目标
@@ -33,6 +33,14 @@
 
 ## 验收门禁与证据
 
-- `typescript`：`go test ./cmd/tsfg-frontend/... ./internal/tsfg/... ./internal/checker/...`
-- `tcfg`：`zig build test`（在 `tcfg/runtime`）+ `pnpm run verify` + `pnpm run test:product`
-- 提交 OID 与实测证据将在本阶段完成后回填。
+- **Phase 2.1（`typescript` 包分层，`r03-unified`）**：`0f0cc12e16aaeb58a9f7e70e31ad53509b6eab83`
+  - `tsc/cmd/tsfg-frontend/` 收缩为 47 生产 LOC 薄 CLI；核心逻辑拆入严格无环 DAG `tsc/internal/tsfg/{prelude,types,schema,compat,borrow,hir,lsp}` 并入库 `tsc/internal/tsfg/README.md`。
+  - 验证：`go test -v -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` **121 PASS / 0 FAIL**，`go vet` exit 0，重编 `tsfg-frontend.exe`。
+- **Phase 2.1b（`typescript` AST 模块图，`r03-unified`）**：`6fb9e1c1dba41e0bb0e1299448dce90a2bdd7bdf`
+  - 新增 `tsc/internal/tsfg/modulegraph/` 与 `--tsfg-module-graph-v1`（使用官方 TypeScript 7.0.2 AST 解析器替代正则扫盘，`cmd/tsfg-frontend` 为 56 生产 LOC）。
+  - 验证：`go test -v -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` **128 PASS / 0 FAIL**，`go vet` exit 0。
+- **Phase 2.2a（`tcfg/runtime/build.zig` 与子目录分层，`dev`）**：`2d51f7bbf84ee6d2f1697b55f531c2a51a5c4d60`
+  - 新增 `runtime/build.zig`（Zig 0.16，`--release=safe`、`-Dflat=true`、Windows + Linux 交叉构建）并分层为 `bytecode/`、`c-abi/`、`core/`、`ecs/`、`gpu/`、`hot-reload/`、`vm/`；`zig build test --summary all` **13/13 steps, 73/73 PASS**。
+- **Phase 2.2b（`tcfg` AST 模块图接入、`build.zig` 联动与 prelude 双向一致性，`dev`）**：`081b83cbc572c993629d8d944512425e5c12a307` + `6ee10c4d73567cc77502da17133c49abe738959b`
+  - `compiler/ts-driver.mjs` 切换至 `--tsfg-module-graph-v1` 并按 `runtime/**/*.zig` 传递时间戳调用 `runtime/build.zig --release=safe`；新增 `tests/devtools/module-graph-and-prelude-parity.test.mjs` 校验 `compiler/stdlib/tsfg-prelude.d.ts` 与 `--tsfg-prelude-v1` 双向一致。
+  - 验证：`tsc --noEmit` 0 errors、`pnpm run test:product` **132 PASS / 0 FAIL**。

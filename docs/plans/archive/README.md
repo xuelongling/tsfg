@@ -10,4 +10,4 @@
 
 | 专项 | 归档日期 | 最终状态 | 入口 |
 | :--- | :--- | :--- | :--- |
-| 暂无已归档专项 | - | - | 活跃专项见 [`../README.md`](../README.md) |
+| 代码质量与 Vibecoding 文档治理 | 2026-12-09 | Phase 0–4 全量验收通过 | [plan.md](2026-12-codebase-governance/plan.md) / [progress.md](2026-12-codebase-governance/progress.md) |

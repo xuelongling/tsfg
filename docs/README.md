@@ -9,8 +9,7 @@
 所有跨仓专项方案、阶段执行单、commit OID 映射与会话接力看板统一维护在 [`plans/`](plans/README.md)：
 
 - **专项总台账与协作规约**：[`plans/README.md`](plans/README.md)
-- **当前活跃专项**：[代码质量与 Vibecoding 文档治理方案](plans/active/2026-12-codebase-governance/plan.md) | [实时进度看板](plans/active/2026-12-codebase-governance/progress.md)
-- **历史归档专项**：[`plans/archive/README.md`](plans/archive/README.md)
+- **已归档专项**：[`plans/archive/README.md`](plans/archive/README.md)（含已收口的 [2026-12 代码质量与 Vibecoding 文档治理专项](plans/archive/2026-12-codebase-governance/progress.md)）
 
 ## 2. 长效架构与工程规范
 
@@ -27,7 +26,7 @@
 ## 3. 架构决策（ADR）与工程变更提案（ECP）
 
 - **ADR（`adr/0001..0022`）**：长期不可逆架构决策，见 [`adr/`](adr/0001-single-first-party-repository.md)。纯 Agent 运行基础设施 ADR 归属 `.agents/docs/adr/`。
-- **ECP（`proposals/`）**：工程边界变更提案与审批流程，见 [`proposals/README.md`](proposals/README.md) 与 [`proposals/template.md`](proposals/template.md)。
+- **ECP（`proposals/`）**：工程边界变更提案与审批流程，见 [`proposals/README.md`](proposals/README.md)、[`proposals/template.md`](proposals/template.md) 及最新契约收口提案 [`proposals/2026-0011-codebase-governance-and-contract-consolidation.md`](proposals/2026-0011-codebase-governance-and-contract-consolidation.md)。
 
 ## 4. 源码准入与开发基线手册
 
@@ -45,4 +44,6 @@
 - **编译器前端驱动与 Core IR 后端**：[`../compiler/README.md`](../compiler/README.md)
 - **Zig 运行时、VM、GC、热更、ECS 与 GPU**：[`../runtime/README.md`](../runtime/README.md)
 - **CLI、项目包管理、LSP、调试器与工具链**：[`../tooling/README.md`](../tooling/README.md)
+- **上游 Go TypeScript 前端内部包地图**：`../typescript/tsc/internal/tsfg/README.md`
+- **契约注册表（26 文件，9 注册族）**：[`../contracts/registry.json`](../contracts/registry.json)
 - **领域术语表**：[`../CONTEXT.md`](../CONTEXT.md)

@@ -3,7 +3,7 @@
 # Phase 4：契约注册表、本地分支清理与发布级门禁收口
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md)
-状态：pending
+状态：done（4A 已完成验证，4B 完成模块地图刷新与归档）
 涉及仓库：`tcfg`（`dev`）、`typescript`（`r03-unified`）
 
 ## 目标
@@ -31,4 +31,10 @@
 
 ## 验收门禁与证据
 
-- 全量门禁输出、最终体量对比与归档提交 OID 将在本阶段完成后回填。
+- **Phase 4A（ECP + 契约注册表 + `build-inputs.json` + SDK + 本地分支清理，`tcfg dev`）**：
+  - ECP 前置提交：`5fd7f93366fecaefeae52f3ff76398e6fa08860e`（`docs/proposals/2026-0011-codebase-governance-and-contract-consolidation.md`，`Status: accepted`，覆盖 `contract-schema, compatibility-window`）。
+  - 契约与构建输入同步提交：`5f1d77239e538bae33b092a4680cbfa79b7d96ac`（53 files changed, +141/-906；`contracts/` 75→26 文件，保留全部 9 注册族与活跃数据表；`contracts/registry.json` 刷新路径且 0 `semver`/`schemaHash` 变更；`eng/build-inputs.json` 207→235 项；`eng/build-{windows,linux}-sdk.mjs` 接入 `runtime/build.zig --release=safe` 并排除 `compiler/core-ir/`）。
+  - 本地分支清理：`tcfg` 清理 458 个退役分支（460→2，仅留 `dev`, `main`）；`typescript` 已于 `d47609d` 清理 152 个分支（154→2，仅留 `r03-unified`, `main`）。
+  - 验证：`eng/ecp-gate.mjs` `status: passed`、`tsc --noEmit` 0 errors、`pnpm run sdk:windows` E2E PASS（3,407 文件 / 233.5 MB ZIP，解包运行 `hello.ts` OK）、`pnpm run test:product`（含 `test:ts-official`、`linux-cross-build`、`hardening-and-release-gates`）**132 PASS / 0 FAIL / 0 SKIPPED**、clean-env `tests/r00`+`tests/r01` **195 PASS / 0 FAIL / 1 SKIPPED**；全仓 0 文件 > 1,500 LOC（生产 0 文件 > 1,200 LOC）。
+- **Phase 4B（最终模块地图刷新与专项归档，`tcfg dev`）**：
+  - 刷新 `docs/README.md` 与 `{compiler,runtime,tooling}/README.md` 反映最终目录树，更新 `progress.md` 与 `phases/phase-0..4.md`，经 `git mv` 将本专项归档至 `docs/plans/archive/2026-12-codebase-governance/` 并同步更新 `docs/plans/README.md` 与 `docs/plans/archive/README.md`。

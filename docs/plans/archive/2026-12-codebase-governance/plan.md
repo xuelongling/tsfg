@@ -2,7 +2,7 @@
 
 # tsfg 代码质量与 Vibecoding 文档治理方案
 
-状态：已批准执行（Phase 0 进行中）
+状态：已完成并归档（Phase 0–Phase 4 全量验收通过）
 覆盖仓库：`tcfg`（`dev`）、`typescript`（`r03-unified`）、`.agents`（`main`）
 进度看板：[progress.md](progress.md)
 

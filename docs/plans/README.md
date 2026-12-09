@@ -12,24 +12,30 @@
 docs/plans/
 ├── README.md                              # 本总台账与 Vibecoding 协作规约
 ├── active/                                # 进行中的工程专项
+│   ├── README.md
 │   └── <yyyy-mm-slug>/
 │       ├── plan.md                        # 锁定的总体方案、边界、指标与门禁要求
 │       ├── progress.md                    # 实时跨仓进度看板、commit OID、指标对比与接力入口
 │       └── phases/
 │           └── phase-<n>-<slug>.md        # 分阶段执行单、改动清单与验收证据
 └── archive/                               # 已完结专项归档（由 active/ 经 git mv 迁入）
-    └── README.md
+    ├── README.md
+    └── <yyyy-mm-slug>/
 ```
 
 ## 活跃专项（Active）
 
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
-| 代码质量与 Vibecoding 文档治理 | 2026-12 | Phase 0 → Phase 1 | [plan.md](active/2026-12-codebase-governance/plan.md) / [progress.md](active/2026-12-codebase-governance/progress.md) |
+| 暂无进行中专项 | - | - | 新专项按下方规约建立于 [`active/`](active/README.md) |
 
 ## 已归档专项（Archive）
 
-见 [archive/README.md](archive/README.md)。
+| 专项 | 归档日期 | 最终状态 | 入口 |
+| :--- | :--- | :--- | :--- |
+| 代码质量与 Vibecoding 文档治理 | 2026-12-09 | Phase 0–4 全量验收通过 | [plan.md](archive/2026-12-codebase-governance/plan.md) / [progress.md](archive/2026-12-codebase-governance/progress.md) |
+
+完整归档索引见 [archive/README.md](archive/README.md)。
 
 ## Vibecoding 跨会话协作规约
 
