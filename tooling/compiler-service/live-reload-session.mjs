@@ -941,8 +941,6 @@ export class TsLiveHotReloadSession {
    */
   watchFile(tsFilePath, opts = {}) {
     if (this._stopped) return null;
-    closeTweakWatcher(this);
-
     if (this._watchTimer) {
       clearTimeout(this._watchTimer);
       this._activeTimers.delete(this._watchTimer);
@@ -961,9 +959,7 @@ export class TsLiveHotReloadSession {
 
     this.watcher = watch(absPath, () => {
       if (this._stopped) return;
-      closeTweakWatcher(this);
-
-    if (this._watchTimer) {
+      if (this._watchTimer) {
         clearTimeout(this._watchTimer);
         this._activeTimers.delete(this._watchTimer);
       }

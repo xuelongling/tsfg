@@ -138,7 +138,7 @@ function buildTmetaFunctionEntries(hirProgram, manifestName, rootVirtualPath) {
     if (!fn.name) continue;
     const paramTypes = (fn.params ?? []).map((p) => String(p.type ?? 'void'));
     const retType = String(fn.returnType ?? 'void');
-    const sourcePath = fn.filePath ?? rootVirtualPath ?? '/src/main.ts';
+    const sourcePath = fn.modulePath ?? fn.filePath ?? rootVirtualPath ?? '/src/main.ts';
     const fnId = functionId(sourcePath, fn.name, retType, paramTypes);
     if (seen.has(fnId)) continue;
     seen.add(fnId);

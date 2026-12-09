@@ -357,7 +357,9 @@ test('S3 Live `--tweak-file <params.json>` Watcher (`session.watchTweakFile` + `
   const graph = analyzeQueryConflictGraph([], schemas);
   await writeFile(tmetaPath, emitEcsTmeta(schemas, graph).bytes);
 
-  // 2. Direct `TsLiveHotReloadSession.watchTweakFile` disk-save E2E
+  // 2. Direct `TsLiveHotReloadSession.watchTweakFile` + `watchFile` coexistence regression:
+  //    Calling `watchTweakFile` before `watchFile`, saving `.ts` (triggering hot-reload),
+  //    and then saving `params.json` MUST keep the tweak watcher alive and apply live tweaks!
   const session = new TsLiveHotReloadSession({ workDir: path.join(workDir, 'sess'), tmetaPath });
   try {
     await session.start(BASE_TS);
@@ -365,25 +367,46 @@ test('S3 Live `--tweak-file <params.json>` Watcher (`session.watchTweakFile` + `
     assert.equal(sp.ok, true);
 
     const events = [];
-    let resolveSecond;
-    const secondEvent = new Promise((resolve) => { resolveSecond = resolve; });
+    const codeEvents = [];
+    let resolveCodeReload;
+    const codeReloaded = new Promise((resolve) => { resolveCodeReload = resolve; });
+    let resolvePostReloadTweak;
+    const postReloadTweaked = new Promise((resolve) => { resolvePostReloadTweak = resolve; });
+
     session.watchTweakFile(paramsPath, {
       applyInitial: true,
       debounceMs: 30,
       onTweak: (res) => {
         events.push(res);
-        if (events.length >= 2) resolveSecond(res);
+        if (codeEvents.length >= 1 && res.ok) resolvePostReloadTweak(res);
+      },
+    });
+    session.watchFile(tsPath, {
+      tier: 'bytecode',
+      debounceMs: 30,
+      onUpdate: (u) => {
+        codeEvents.push(u);
+        if (u.status === 'patched') resolveCodeReload(u);
       },
     });
 
-    // Wait briefly for initial apply, then save new values to params.json on disk
+    // Wait briefly for initial tweak apply, then edit & save game.ts to fire watchFile's callback
     await new Promise((r) => setTimeout(r, 150));
     assert.ok(events.length >= 1 && events[0].ok, JSON.stringify(events));
-    await writeFile(paramsPath, JSON.stringify({ components: { Velocity: { vx: 42.5, vy: -9.5 } } }), 'utf8');
-
+    await writeFile(tsPath, 'export function tick(x: i32): i32 {\n  return x + 10;\n}\n', 'utf8');
     await Promise.race([
-      secondEvent,
-      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for tweak-file watch event')), 4000)),
+      codeReloaded,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for .ts watchFile hot-reload')), 4000)),
+    ]);
+    const callRes = await session.call('tick', ['i32:5']);
+    assert.equal(callRes.ok, true);
+    assert.equal(callRes.i32, 15);
+
+    // Now edit & save params.json AFTER the .ts reload — tweak watcher MUST still be alive!
+    await writeFile(paramsPath, JSON.stringify({ components: { Velocity: { vx: 42.5, vy: -9.5 } } }), 'utf8');
+    await Promise.race([
+      postReloadTweaked,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('Timed out waiting for post-reload tweak-file watch event')), 4000)),
     ]);
 
     const insp = await session.inspectEcsEntities({ limit: 4 });
@@ -396,7 +419,10 @@ test('S3 Live `--tweak-file <params.json>` Watcher (`session.watchTweakFile` + `
     await session.stop();
   }
 
-  // 3. Real `tsfgc service --watch <file.ts> --tweak-file <params.json> --tmeta <file.tmeta>` daemon smoke
+  // 3. Real `tsfgc service --watch <file.ts> --tweak-file <params.json> --tmeta <file.tmeta>` daemon regression:
+  //    Edit & save game.ts once (hot-reload), then edit & save params.json -> subsequent tweak event MUST fire!
+  await writeFile(tsPath, BASE_TS, 'utf8');
+  await writeFile(paramsPath, JSON.stringify({ components: { Velocity: { vx: 5.0, vy: -2.0 } } }), 'utf8');
   const child = spawn(process.execPath, [TSFGC_CLI, 'service', '--watch', tsPath, '--tweak-file', paramsPath, '--tmeta', tmetaPath], {
     cwd: REPO_ROOT,
     windowsHide: true,
@@ -417,20 +443,35 @@ test('S3 Live `--tweak-file <params.json>` Watcher (`session.watchTweakFile` + `
       if (onLine) onLine();
     }
   });
+  const waitForCond = (pred, label) => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}; got ${JSON.stringify(lines)}`)), 10000);
+    const check = () => {
+      if (pred()) {
+        clearTimeout(timer);
+        onLine = null;
+        resolve();
+      }
+    };
+    onLine = check;
+    check();
+  });
   try {
-    await new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`Timed out waiting for service events; got ${JSON.stringify(lines)}`)), 10000);
-      const check = () => {
-        const hasWatch = lines.some((l) => l.status === 'watching' && l.tweakFile === paramsPath);
-        const hasTweak = lines.some((l) => l.event === 'tmeta-tweak' && l.ok === true);
-        if (hasWatch && hasTweak) {
-          clearTimeout(timer);
-          resolve();
-        }
-      };
-      onLine = check;
-      check();
-    });
+    await waitForCond(
+      () => lines.some((l) => l.status === 'watching' && l.tweakFile === paramsPath) &&
+            lines.some((l) => l.event === 'tmeta-tweak' && l.ok === true),
+      'initial service watching + tweak',
+    );
+    const tweaksBeforeReload = lines.filter((l) => l.event === 'tmeta-tweak').length;
+    await writeFile(tsPath, 'export function tick(x: i32): i32 {\n  return x + 25;\n}\n', 'utf8');
+    await waitForCond(
+      () => lines.some((l) => l.event === 'hot-reload' && l.status === 'patched'),
+      'service hot-reload after .ts save',
+    );
+    await writeFile(paramsPath, JSON.stringify({ components: { Velocity: { vx: 77.0, vy: -3.0 } } }), 'utf8');
+    await waitForCond(
+      () => lines.filter((l) => l.event === 'tmeta-tweak' && l.ok === true).length > tweaksBeforeReload,
+      'service tmeta-tweak after .ts hot-reload',
+    );
   } finally {
     child.kill();
     await new Promise((r) => child.once('exit', r));

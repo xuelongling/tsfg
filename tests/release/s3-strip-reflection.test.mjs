@@ -388,6 +388,46 @@ test('S3 Dual-Directory `tsfgc build --strip-reflection` & `"reflection": "strip
     assert.equal(abiTweakOk.ok, true, JSON.stringify(abiTweakOk));
     const inspAfterAbiTweak = await session.inspectEcsEntities({ entities: [e0] });
     assert.equal(inspAfterAbiTweak.entities[0].components.PublicNetState.fields.netScore, 777);
+
+    // 4. Multi-file project regression: identically-named unexported helpers in two separate modules
+    //    MUST preserve distinct `functionId`s via `fn.modulePath` (no collision / drop) and strip cleanly!
+    const multiDir = path.join(workDir, 'multi_mod');
+    await mkdir(multiDir, { recursive: true });
+    await writeFile(
+      path.join(multiDir, 'helper.ts'),
+      'function privateCalc(x: i32): i32 { return x * 3; }\nexport function helperEntry(x: i32): i32 { return privateCalc(x); }\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(multiDir, 'main.ts'),
+      'import { helperEntry } from "./helper";\nfunction privateCalc(x: i32): i32 { return x * 5; }\nexport function mainEntry(x: i32): i32 { return privateCalc(x) + helperEntry(x); }\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(multiDir, 'tsfg.project.json'),
+      JSON.stringify({
+        name: 'multi_mod_strip',
+        version: '1.0.0',
+        entryFile: 'main.ts',
+        entries: ['main.ts', 'helper.ts'],
+        reflection: 'stripped',
+        components: [{ name: 'TagComp', fields: [{ name: 'secretTag', type: 'i32' }] }],
+        systems: [],
+      }),
+      'utf8',
+    );
+    const multiBuilt = await buildTsfgProject(multiDir, {
+      outDir: path.join(workDir, 'multi-out'),
+      cacheDir: path.join(workDir, 'multi-cache'),
+      clean: true,
+    });
+    const multiMeta = validateTmetaArtifact(multiBuilt.outputs.tmetaBytes).payload;
+    assert.equal(multiMeta.functions.length, 4, `Expected 4 distinct functions (2 exported + 2 unexported privateCalc), got ${JSON.stringify(multiMeta.functions)}`);
+    const strippedHelperFns = multiMeta.functions.filter((f) => /^fn_\d+$/.test(f.name));
+    assert.equal(strippedHelperFns.length, 2, 'Both unexported privateCalc helpers across main.ts & helper.ts must remain distinct');
+    assert.notEqual(strippedHelperFns[0].functionId, strippedHelperFns[1].functionId);
+    assert.equal(multiBuilt.outputs.tmetaBytes.toString('utf8').includes('privateCalc'), false);
+    assert.equal(multiBuilt.outputs.tmetaBytes.toString('utf8').includes('secretTag'), false);
   } finally {
     await session.stop();
     await rm(workDir, { recursive: true, force: true });
