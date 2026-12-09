@@ -10,6 +10,10 @@ import { validateTmetaArtifact } from '../../compiler/protocols.mjs';
  * detached after original `.ts` sources are deleted).
  */
 export function sealLocalPackage(pkgSpec) {
+  const reflectionMode = pkgSpec.reflectionMode ?? 'full';
+  if (reflectionMode !== 'full' && reflectionMode !== 'stripped') {
+    throw new TypeError(`r12-tpkg-reflection: invalid reflectionMode '${reflectionMode}' (expected 'full' or 'stripped')`);
+  }
   const genericTemplates = [...(pkgSpec.genericTemplates ?? [])].sort((a, b) => a.name.localeCompare(b.name));
   const genericTemplatesDigest = sha256(Buffer.from(canonical(genericTemplates), 'utf8'));
   const payload = {
@@ -23,7 +27,7 @@ export function sealLocalPackage(pkgSpec) {
     formatVersion: 1,
     genericTemplates,
     genericTemplatesDigest,
-    hirProgram: pkgSpec.hirProgram ?? null,
+    hirProgram: reflectionMode === 'stripped' ? null : (pkgSpec.hirProgram ?? null),
     name: pkgSpec.name,
     target: WINDOWS_X64_TARGET,
     tmetaBase64: Buffer.from(pkgSpec.tmetaBytes).toString('base64'),
@@ -77,7 +81,7 @@ export function loadLocalPackage(rawBytes, expected = {}) {
   const tmetaBytes = Buffer.from(payload.tmetaBase64, 'base64');
   const bytecodeBytes = Buffer.from(payload.bytecodeBase64, 'base64');
   validateAbiArtifact(abiBytes, { abiHash: payload.abiHash });
-  validateTmetaArtifact(tmetaBytes, { abiHash: payload.abiHash });
+  const { payload: tmetaPayload } = validateTmetaArtifact(tmetaBytes, { abiHash: payload.abiHash });
   if (bytecodeBytes.subarray(0, 8).toString('ascii') !== 'TSFGR05B') {
     throw new TypeError('r12-tpkg-bad-bytecode: invalid TSFGR05B magic inside package');
   }
@@ -105,6 +109,7 @@ export function loadLocalPackage(rawBytes, expected = {}) {
     genericTemplates,
     hirProgram: payload.hirProgram ?? null,
     name: payload.name,
+    reflectionStripped: Boolean(tmetaPayload.types?.some((t) => t.stripped === true)),
     tmetaBytes,
     version: payload.version,
     zigBindings: payload.zigBindings,

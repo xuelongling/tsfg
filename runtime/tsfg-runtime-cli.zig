@@ -12,6 +12,7 @@
 const std = @import("std");
 const engine = @import("tsfg-runtime.zig");
 const platform = @import("tsfg-platform.zig");
+const ecs_rpc_mod = @import("ecs/serve-rpc.zig");
 
 const hr = engine.hot_reload;
 const r04_id = engine.r04_identity;
@@ -343,10 +344,16 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
     try eng.hot.attachVmInstance(inst, null);
     eng.hot.setRollbackHistoryDepth(8);
 
+    var ecs_rpc = ecs_rpc_mod.ServeEcsState.init(allocator);
+    defer ecs_rpc.deinit();
+
     var ai: usize = 3;
     while (ai < args.len) : (ai += 1) {
         if (std.mem.eql(u8, args[ai], "--static-schema") and ai + 1 < args.len) {
             ai += 1;
+        } else if (std.mem.eql(u8, args[ai], "--tmeta") and ai + 1 < args.len) {
+            ai += 1;
+            _ = try ecs_rpc_mod.loadTmetaFileIntoWorld(allocator, io, eng, args[ai]);
         } else if (std.mem.eql(u8, args[ai], "--init-fns") and ai + 1 < args.len) {
             ai += 1;
             var it = std.mem.splitScalar(u8, args[ai], ',');
@@ -438,6 +445,10 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
 
     while (try readNextLine(&reader, allocator, &line_buf)) {
         out.clearRetainingCapacity();
+        if (try ecs_rpc_mod.tryHandleLine(allocator, io, eng, &ecs_rpc, line_buf.items, &out)) {
+            try writeStdout(io, out.items);
+            continue;
+        }
         const parsed = std.json.parseFromSlice(ServeReq, allocator, line_buf.items, .{ .ignore_unknown_fields = true }) catch |err| {
             try out.print(allocator, "{{\"ok\":false,\"error\":\"json-parse:{s}\"}}\n", .{@errorName(err)});
             try writeStdout(io, out.items);

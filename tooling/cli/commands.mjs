@@ -39,15 +39,37 @@ export async function runTsfgcCommand(parsed) {
       }
       const absWatch = path.resolve(parsed.watchFile);
       if (!existsSync(absWatch)) throw new TypeError(`r01-d-input: file not found '${parsed.watchFile}'`);
+      const absTweak = parsed.tweakFile ? path.resolve(parsed.tweakFile) : null;
+      if (absTweak && !existsSync(absTweak)) {
+        throw new TypeError(`r01-d-input: tweak file not found '${parsed.tweakFile}'`);
+      }
+      const absTmeta = parsed.tmetaFile ? path.resolve(parsed.tmetaFile) : null;
+      if (absTmeta && !existsSync(absTmeta)) {
+        throw new TypeError(`r01-d-input: tmeta file not found '${parsed.tmetaFile}'`);
+      }
       const initialSource = await readFile(absWatch, 'utf8');
-      const session = new TsLiveHotReloadSession({ filePath: absWatch });
+      const session = new TsLiveHotReloadSession({ filePath: absWatch, tmetaPath: absTmeta });
       const ready = await session.start(initialSource);
       session.watchFile(absWatch, {
         tier: parsed.tier,
         onUpdate: (u) => process.stdout.write(JSON.stringify({ event: 'hot-reload', ...u }) + '\n'),
         onError: (e) => process.stderr.write(JSON.stringify({ event: 'hot-reload-error', message: String(e?.message ?? e) }) + '\n'),
       });
-      process.stdout.write(JSON.stringify({ status: 'watching', file: absWatch, tier: parsed.tier, runtime: ready }) + '\n');
+      if (absTweak) {
+        session.watchTweakFile(absTweak, {
+          applyInitial: true,
+          onTweak: (r) => process.stdout.write(JSON.stringify({ event: 'tmeta-tweak', ...r }) + '\n'),
+          onError: (e) => process.stderr.write(JSON.stringify({ event: 'tmeta-tweak-error', message: String(e?.message ?? e) }) + '\n'),
+        });
+      }
+      process.stdout.write(JSON.stringify({
+        status: 'watching',
+        file: absWatch,
+        tier: parsed.tier,
+        ...(absTweak ? { tweakFile: absTweak } : {}),
+        ...(absTmeta ? { tmetaFile: absTmeta } : {}),
+        runtime: ready,
+      }) + '\n');
       process.on('SIGINT', async () => { await session.stop(); process.exit(0); });
       process.on('SIGTERM', async () => { await session.stop(); process.exit(0); });
       await new Promise(() => {});
@@ -81,6 +103,7 @@ export async function runTsfgcCommand(parsed) {
         buildKey: built.buildKey,
         cacheHit: built.cacheHit,
         outputDigest: built.outputDigest,
+        reflectionMode: built.outputs.reflectionMode ?? 'full',
         usedRealTsPipeline: built.outputs.usedRealTsPipeline,
         paths: built.paths,
       }) + '\n');

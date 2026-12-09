@@ -2,6 +2,7 @@
 //! Dynamic Schema-Driven SoA ECS Archetype Storage (`DynamicEcsWorld`, `DynamicChunk`, `DynamicColumn`).
 const std = @import("std");
 const legacy = @import("legacy-world.zig");
+const tweak_tx = @import("tweak-tx.zig");
 
 const EcsError = legacy.EcsError;
 const EntityHandle = legacy.EntityHandle;
@@ -86,6 +87,7 @@ pub const ComponentSchema = struct {
     stride: usize,
     alignment: usize,
     fields: []ComponentFieldSpec,
+    metadata_stripped: bool = false,
 
     pub fn findField(self: *const ComponentSchema, field_name: []const u8) ?usize {
         for (self.fields, 0..) |f, i| {
@@ -369,6 +371,15 @@ pub const DynamicEcsWorld = struct {
         name: []const u8,
         fields_in: []const ComponentFieldInit,
     ) EcsError!u32 {
+        return self.registerComponentSchemaWithOptions(name, fields_in, false);
+    }
+
+    pub fn registerComponentSchemaWithOptions(
+        self: *DynamicEcsWorld,
+        name: []const u8,
+        fields_in: []const ComponentFieldInit,
+        metadata_stripped: bool,
+    ) EcsError!u32 {
         if (self.schemas.items.len >= 64 or name.len == 0 or fields_in.len == 0) return error.InvalidSchema;
         if (self.findComponentByName(name) != null) return error.InvalidSchema;
 
@@ -412,8 +423,23 @@ pub const DynamicEcsWorld = struct {
             .stride = stride,
             .alignment = max_align,
             .fields = specs,
+            .metadata_stripped = metadata_stripped,
         }) catch return error.OutOfMemory;
         return id;
+    }
+
+    pub fn setComponentMetadataStripped(self: *DynamicEcsWorld, comp_id: u32, stripped: bool) EcsError!void {
+        if (comp_id >= self.schemas.items.len) return error.UnknownComponent;
+        self.schemas.items[comp_id].metadata_stripped = stripped;
+    }
+
+    /// Transactional two-phase live component field tweak (all-or-nothing across dual SoA + AoS layers).
+    pub fn applyComponentTweaks(self: *DynamicEcsWorld, tweaks: []const tweak_tx.ComponentFieldTweak) EcsError!void {
+        return tweak_tx.applyComponentTweaks(self, tweaks);
+    }
+
+    pub fn applyComponentTweaksWithStats(self: *DynamicEcsWorld, tweaks: []const tweak_tx.ComponentFieldTweak) EcsError!tweak_tx.TweakTxStats {
+        return tweak_tx.applyComponentTweaksWithStats(self, tweaks);
     }
 
     pub fn findComponentByName(self: *const DynamicEcsWorld, name: []const u8) ?u32 {
@@ -440,7 +466,7 @@ pub const DynamicEcsWorld = struct {
         }
     }
 
-    fn validateEntity(self: *const DynamicEcsWorld, e: EntityHandle) EcsError!*const EntityRecord {
+    pub fn validateEntity(self: *const DynamicEcsWorld, e: EntityHandle) EcsError!*const EntityRecord {
         if (e.index >= self.records.items.len) return error.StaleEntity;
         const rec = &self.records.items[e.index];
         if (!rec.alive or rec.generation != e.generation) return error.StaleEntity;

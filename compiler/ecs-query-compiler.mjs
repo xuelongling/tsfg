@@ -16,11 +16,12 @@ function computeComponentLayout(fields) {
   let offset = 0;
   let maxAlign = 1;
   const outFields = [];
-  for (const f of fields) {
+  for (let fieldIndex = 0; fieldIndex < fields.length; fieldIndex++) {
+    const f = fields[fieldIndex];
     const sc = WIN64_DL.scalars[f.type];
     if (!sc) throw new TypeError(`r10-component-nonvalue: unknown scalar '${f.type}'`);
     offset = Math.ceil(offset / sc.align) * sc.align;
-    outFields.push({ name: f.name, type: f.type, offset, size: sc.size, align: sc.align });
+    outFields.push({ name: f.name, type: f.type, offset, size: sc.size, align: sc.align, fieldIndex });
     offset += sc.size;
     if (sc.align > maxAlign) maxAlign = sc.align;
   }
@@ -37,18 +38,21 @@ const ALLOWED_KERNEL_FIELD_TYPES = new Set(['f32', 'f64', 'i8', 'i16', 'i32', 'i
 export function extractEcsFromTsSource(sourceText) {
   const stripped = sourceText.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
   const components = [];
-  const compRe = /@(?:component|tsfgComponent)\s+(?:export\s+)?class\s+([A-Za-z_]\w*)\s*\{([^}]*)\}/g;
+  const compRe = /((?:@[A-Za-z_]\w*(?:\([^)]*\))?\s+)+)(?:export\s+)?class\s+([A-Za-z_]\w*)\s*\{([^}]*)\}/g;
   let cm;
   while ((cm = compRe.exec(stripped)) !== null) {
-    const name = cm[1];
-    const body = cm[2];
+    const decs = cm[1];
+    if (!/@(?:component|tsfgComponent)\b/.test(decs)) continue;
+    const isAbi = /@abi\b/.test(decs);
+    const name = cm[2];
+    const body = cm[3];
     const fields = [];
     const fieldRe = /([A-Za-z_]\w*)\s*:\s*([A-Za-z_]\w*)(?:\s*=\s*[^;]+)?\s*;/g;
     let fm;
     while ((fm = fieldRe.exec(body)) !== null) {
       fields.push({ name: fm[1], type: fm[2] });
     }
-    components.push({ name, fields });
+    components.push({ name, fields, ...(isAbi ? { abi: true } : {}) });
   }
 
   const systems = [];
@@ -180,10 +184,13 @@ export function compileComponentSchemas(components) {
       }
     }
     const layout = computeComponentLayout(comp.fields);
+    const isAbi = Boolean(comp.abi || comp.isAbi);
     layouts.push({
       id: `comp:${comp.name}`,
+      componentId: 0,
       name: comp.name,
       kind: 'component',
+      ...(isAbi ? { abi: true } : {}),
       size: layout.size,
       align: layout.align,
       stride: Math.ceil(layout.size / layout.align) * layout.align,
@@ -192,7 +199,51 @@ export function compileComponentSchemas(components) {
     });
   }
   layouts.sort((a, b) => a.name.localeCompare(b.name));
+  for (let i = 0; i < layouts.length; i++) {
+    layouts[i].componentId = i;
+  }
   return layouts;
+}
+
+/**
+ * Bind query accesses strictly by numeric `componentId` + positional `fieldIndex` (`0..N-1`)
+ * from either compiled schemas or a `.tmeta` payload (`full` or `stripped`), with zero
+ * runtime reliance on stripped private field names.
+ */
+export function bindQueryColumnsByIndex(tmetaOrSchemas, querySpec) {
+  const typeList = Array.isArray(tmetaOrSchemas)
+    ? tmetaOrSchemas
+    : [...(tmetaOrSchemas?.types ?? [])].filter((t) => Array.isArray(t.fields) && t.fields.length > 0);
+  const sorted = [...typeList].sort((a, b) => a.name.localeCompare(b.name));
+  const byName = new Map(sorted.map((t, idx) => [t.name, { comp: t, componentId: t.componentId ?? idx }]));
+
+  const accesses = [];
+  const list = Array.isArray(querySpec)
+    ? querySpec
+    : [
+        ...(querySpec?.writes ?? []).map((c) => ({ component: c, access: 'write' })),
+        ...(querySpec?.reads ?? []).map((c) => ({ component: c, access: 'read' })),
+      ];
+  for (const item of list) {
+    const found = byName.get(item.component);
+    if (!found) {
+      throw new TypeError(`r10-query-unknown-component: unknown component '${item.component}'`);
+    }
+    accesses.push({
+      componentId: found.componentId,
+      access: item.access,
+      size: found.comp.size,
+      align: found.comp.align,
+      fields: found.comp.fields.map((f, fi) => ({
+        fieldIndex: f.fieldIndex ?? fi,
+        offset: f.offset,
+        size: f.size,
+        align: f.align,
+        type: f.type,
+      })),
+    });
+  }
+  return accesses;
 }
 
 /**
@@ -301,26 +352,36 @@ export function analyzeQueryConflictGraph(systems, componentSchemas) {
  */
 export function emitEcsTmeta(componentSchemas, conflictGraph, opts = {}) {
   const abiHash = opts.abiHash ?? sha256(Buffer.from(canonical(componentSchemas)));
-  return emitTmetaArtifact({
-    abiHash,
-    inputIdentity: sha256(Buffer.from(canonical({ componentSchemas, systems: conflictGraph.systems }))),
-    components: componentSchemas.map((c) => c.name),
-    types: componentSchemas.map((c) => ({
-      id: c.id,
-      name: c.name,
-      size: c.size,
-      align: c.align,
-      fields: c.fields,
-    })),
-    queries: conflictGraph.systems.map((s) => ({
-      name: s.name,
-      reads: s.reads,
-      writes: s.writes,
-      conflictsWith: s.conflictsWith,
-      queryTmetaDigest: sha256(Buffer.from(canonical(s))),
-    })),
-    functions: [],
-  });
+  const reflectionMode = opts.reflectionMode ?? 'full';
+  const extraTypes = opts.extraTypes ?? [];
+  const functions = opts.functions ?? [];
+  return emitTmetaArtifact(
+    {
+      abiHash,
+      inputIdentity: sha256(Buffer.from(canonical({ componentSchemas, systems: conflictGraph.systems, functions }))),
+      components: componentSchemas.map((c) => c.name),
+      types: [
+        ...componentSchemas.map((c) => ({
+          id: c.id,
+          name: c.name,
+          ...(c.abi ? { abi: true } : {}),
+          size: c.size,
+          align: c.align,
+          fields: c.fields,
+        })),
+        ...extraTypes,
+      ],
+      queries: conflictGraph.systems.map((s) => ({
+        name: s.name,
+        reads: s.reads,
+        writes: s.writes,
+        conflictsWith: s.conflictsWith,
+        queryTmetaDigest: sha256(Buffer.from(canonical(s))),
+      })),
+      functions,
+    },
+    { reflectionMode },
+  );
 }
 
 /**

@@ -5,22 +5,22 @@ import { WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
 
 export const HELP_TEXT =
   'Usage: tsfgc <command> [options]\n' +
-  '  build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release]\n' +
+  '  build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--strip-reflection] [--reflection full|stripped]\n' +
   '  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]\n' +
   '  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--run] [--args a,b] [--fuel N]\n' +
   '  inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg|.d.ts>\n' +
   '  lsp              Start JSON-RPC 2.0 tsfg-lsp over stdio\n' +
   '  dap              Start Debug Adapter Protocol tsfg-dap over stdio\n' +
-  '  service [--watch <file.ts>] [--tier bytecode|native]  Start CompilerService / live hot-reload daemon\n' +
+  '  service [--watch <file.ts>] [--tier bytecode|native] [--tweak-file <params.json>] [--tmeta <file.tmeta>]  Start CompilerService / live hot-reload daemon\n' +
   '  version          Print toolchain version and contractSetId\n' +
   '\nExit codes: 0 = ok, 2 = usage / compile / argument / runtime trap or exception failure.\n';
 
 export const SUBCOMMAND_HELP = Object.freeze({
   lsp: 'Usage: tsfgc lsp  (JSON-RPC 2.0 Language Server over stdio)\n',
   dap: 'Usage: tsfgc dap  (Debug Adapter Protocol server over stdio)\n',
-  service: 'Usage: tsfgc service [--watch <file.ts>] [--tier bytecode|native]\n',
+  service: 'Usage: tsfgc service [--watch <file.ts>] [--tier bytecode|native] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n',
   inspect: 'Usage: tsfgc inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg|.d.ts>\n',
-  build: 'Usage: tsfgc build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release]\n',
+  build: 'Usage: tsfgc build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--strip-reflection] [--reflection full|stripped]\n',
   run: 'Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]\n',
   aot: 'Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--run] [--args a,b] [--fuel N]\n',
 });
@@ -60,12 +60,16 @@ export function parseTsfgcArgs(rawArgs) {
     }
     let watchFile = null;
     let tier = 'bytecode';
+    let tweakFile = null;
+    let tmetaFile = null;
     for (let i = 1; i < rawArgs.length; i++) {
       if (rawArgs[i] === '--watch') { watchFile = requireOptionValue('service', rawArgs, i); i++; }
       else if (rawArgs[i] === '--tier') { tier = requireOptionValue('service', rawArgs, i); i++; }
+      else if (rawArgs[i] === '--tweak-file') { tweakFile = requireOptionValue('service', rawArgs, i); i++; }
+      else if (rawArgs[i] === '--tmeta') { tmetaFile = requireOptionValue('service', rawArgs, i); i++; }
       else throw new TypeError(`tsfgc service usage: unknown option '${rawArgs[i]}'`);
     }
-    return { kind: 'service', watchFile, tier };
+    return { kind: 'service', watchFile, tier, tweakFile, tmetaFile };
   }
   if (subcmd === 'inspect') {
     const file = rawArgs[1];
@@ -82,11 +86,20 @@ export function parseTsfgcArgs(rawArgs) {
     }
     const projectDir = rawArgs[1] && !rawArgs[1].startsWith('-') ? rawArgs[1] : '.';
     const startIdx = rawArgs[1] && !rawArgs[1].startsWith('-') ? 2 : 1;
-    /** @type {{ clean: boolean, emitAot: boolean, profile: string, aotMode: string, outDir?: string, cacheDir?: string }} */
+    /** @type {{ clean: boolean, emitAot: boolean, profile: string, aotMode: string, outDir?: string, cacheDir?: string, stripReflection?: boolean, reflectionMode?: string }} */
     const opts = { clean: false, emitAot: false, profile: 'release', aotMode: 'exe' };
     for (let i = startIdx; i < rawArgs.length; i++) {
       if (rawArgs[i] === '--clean') opts.clean = true;
       else if (rawArgs[i] === '--aot') opts.emitAot = true;
+      else if (rawArgs[i] === '--strip-reflection') { opts.stripReflection = true; opts.reflectionMode = 'stripped'; }
+      else if (rawArgs[i] === '--reflection') {
+        const mode = requireOptionValue('build', rawArgs, i); i++;
+        if (mode !== 'full' && mode !== 'stripped') {
+          throw new TypeError(`tsfgc build usage: invalid --reflection '${mode}' (expected 'full' or 'stripped')`);
+        }
+        opts.reflectionMode = mode;
+        opts.stripReflection = mode === 'stripped';
+      }
       else if (rawArgs[i] === '--out') { opts.outDir = requireOptionValue('build', rawArgs, i); i++; }
       else if (rawArgs[i] === '--cache') { opts.cacheDir = requireOptionValue('build', rawArgs, i); i++; }
       else if (rawArgs[i] === '--profile') { opts.profile = requireOptionValue('build', rawArgs, i); i++; }

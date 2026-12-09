@@ -26,15 +26,78 @@ const VALID_RELOAD_PHASES = new Set(['begin', 'commit', 'rollback', 'stage', 'va
 const VALID_MIGRATION_MODES = new Set(['explicit_transform', 'none', 'reset_state']);
 const VALID_SERVICE_OPS = new Set(['compile_module_reload', 'compile_patch', 'health', 'inspect_abi']);
 const VALID_SERVICE_STATUSES = new Set(['error', 'ok', 'rejected']);
+const VALID_REFLECTION_MODES = new Set(['full', 'stripped']);
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+function isAbiTypeEntry(t) {
+  return Boolean(
+    t &&
+      (t.abi === true ||
+        t.isAbi === true ||
+        t.kind === 'abi_struct' ||
+        (Array.isArray(t.decorators) && t.decorators.some((d) => d === '@abi' || d === 'abi'))),
+  );
+}
+
+function normalizeTmetaType(t, reflectionMode) {
+  if (reflectionMode !== 'stripped') return t;
+  if (isAbiTypeEntry(t)) {
+    const fields = Array.isArray(t.fields)
+      ? t.fields.map((f, idx) => ({
+          ...(f.align !== undefined ? { align: f.align } : {}),
+          fieldIndex: f.fieldIndex ?? idx,
+          name: f.name,
+          offset: f.offset,
+          ...(f.size !== undefined ? { size: f.size } : {}),
+          type: f.type,
+        }))
+      : [];
+    return {
+      ...(t.align !== undefined ? { align: t.align } : {}),
+      abi: true,
+      fields,
+      id: t.id,
+      ...(t.kind !== undefined ? { kind: t.kind } : {}),
+      name: t.name,
+      ...(t.size !== undefined ? { size: t.size } : {}),
+      ...(t.stride !== undefined ? { stride: t.stride } : {}),
+    };
+  }
+  const fields = Array.isArray(t.fields)
+    ? t.fields.map((f, idx) => ({
+        ...(f.align !== undefined ? { align: f.align } : {}),
+        fieldIndex: idx,
+        name: `f${idx}`,
+        offset: f.offset,
+        ...(f.size !== undefined ? { size: f.size } : {}),
+        type: f.type,
+      }))
+    : [];
+  return {
+    ...(t.align !== undefined ? { align: t.align } : {}),
+    fields,
+    id: t.id,
+    ...(t.kind !== undefined ? { kind: t.kind } : {}),
+    name: t.name,
+    ...(t.size !== undefined ? { size: t.size } : {}),
+    ...(t.stride !== undefined ? { stride: t.stride } : {}),
+    stripped: true,
+  };
+}
 
 // ============================================================================
 // 1. tsfg.tmeta (v1) + RF-01 Reflection Digest
 // ============================================================================
-export function emitTmetaArtifact(spec) {
+export function emitTmetaArtifact(spec, opts = {}) {
+  const reflectionMode = opts.reflectionMode ?? spec.reflectionMode ?? 'full';
+  if (!VALID_REFLECTION_MODES.has(reflectionMode)) {
+    throw new TypeError(`r04-tmeta-reflection-mode: invalid reflectionMode '${reflectionMode}' (expected 'full' or 'stripped')`);
+  }
   const target = spec.target ?? WINDOWS_X64_TARGET;
   const components = [...(spec.components ?? [])].sort();
-  const types = [...(spec.types ?? [])].sort((a, b) => a.id.localeCompare(b.id));
+  const types = [...(spec.types ?? [])]
+    .sort((a, b) => a.id.localeCompare(b.id))
+    .map((t) => normalizeTmetaType(t, reflectionMode));
   const queries = [...(spec.queries ?? [])]
     .map((q) => ({
       conflictsWith: [...(q.conflictsWith ?? [])].sort(),
@@ -45,15 +108,19 @@ export function emitTmetaArtifact(spec) {
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
   const functions = [...(spec.functions ?? [])]
-    .map((f) => ({
-      captureLayoutHash: f.captureLayoutHash,
-      effectHash: f.effectHash ?? effectHash(f.effects ?? {}),
-      functionId: f.functionId,
-      name: f.name,
-      signatureHash: f.signatureHash,
-      staticSchemaHash: f.staticSchemaHash,
-    }))
-    .sort((a, b) => a.functionId.localeCompare(b.functionId));
+    .sort((a, b) => a.functionId.localeCompare(b.functionId))
+    .map((f, ordinal) => {
+      const isExported = Boolean(f.exported ?? f.isExported ?? false);
+      const emittedName = reflectionMode === 'stripped' && !isExported ? `fn_${ordinal}` : f.name;
+      return {
+        captureLayoutHash: f.captureLayoutHash,
+        effectHash: f.effectHash ?? effectHash(f.effects ?? {}),
+        functionId: f.functionId,
+        name: emittedName,
+        signatureHash: f.signatureHash,
+        staticSchemaHash: f.staticSchemaHash,
+      };
+    });
 
   const core = {
     abiHash: spec.abiHash,
@@ -106,9 +173,9 @@ export function validateTmetaArtifact(bytes, expected = {}) {
  * RF-01 helper: emit `.tmeta` into an isolated output directory and return the written path + reflectionDigest.
  * Guarantees zero output-path contamination in the canonical `.tmeta` bytes or reflectionDigest.
  */
-export async function emitTmetaToDirectory(outDir, spec) {
+export async function emitTmetaToDirectory(outDir, spec, opts = {}) {
   await mkdir(outDir, { recursive: true });
-  const artifact = emitTmetaArtifact(spec);
+  const artifact = emitTmetaArtifact(spec, opts);
   const outPath = path.join(outDir, 'module.tmeta');
   await writeFile(outPath, artifact.bytes);
   return { bytes: artifact.bytes, outPath, reflectionDigest: artifact.payload.reflectionDigest };

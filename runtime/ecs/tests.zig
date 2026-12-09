@@ -482,3 +482,259 @@ test "R10 Multi-chunk deterministic post-trap isolation (70+ entities) & i32_che
     try std.testing.expectEqual(@as(i32, 0), try world.getFieldI32(rem_handles[5], rem_id, 2)); // MIN_I32 % -1 == 0 in second stripe!
     for (6..10) |k| try std.testing.expectEqual(@as(i32, -999), try world.getFieldI32(rem_handles[k], rem_id, 2));
 }
+
+fn expectSoaAndPackedBitExact(world: *const DynamicEcsWorld) !void {
+    for (world.archetypes.items) |arch| {
+        for (arch.chunks.items) |chunk| {
+            for (chunk.columns) |col| {
+                for (0..chunk.len) |row| {
+                    const base = row * col.stride;
+                    for (col.field_specs, 0..) |f, fi| {
+                        const fsz = f.kind.byteSize();
+                        const soa = col.field_buffers[fi][row * fsz .. (row + 1) * fsz];
+                        const aos = col.data[base + f.offset .. base + f.offset + fsz];
+                        try std.testing.expectEqualSlices(u8, soa, aos);
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "S3 DynamicEcsWorld.applyComponentTweaks 1,024-entity atomic Velocity tweak syncs field_buffers & col.data bit-exact and feeds SIMD batch VM" {
+    const allocator = std.testing.allocator;
+    var world = DynamicEcsWorld.init(allocator);
+    defer world.deinit();
+
+    const pos_id = try world.registerComponentSchema("Position", &.{
+        .{ .name = "x", .kind = .f32 },
+        .{ .name = "y", .kind = .f32 },
+    });
+    const vel_id = try world.registerComponentSchema("Velocity", &.{
+        .{ .name = "vx", .kind = .f32 },
+        .{ .name = "vy", .kind = .f32 },
+    });
+    const mask = DynamicEcsWorld.maskFor(pos_id) | DynamicEcsWorld.maskFor(vel_id);
+
+    var handles: [1024]EntityHandle = undefined;
+    for (0..1024) |i| {
+        const e = try world.spawn(mask);
+        handles[i] = e;
+        const fi: f32 = @floatFromInt(i);
+        try world.setFieldF32(e, pos_id, 0, fi);
+        try world.setFieldF32(e, pos_id, 1, -fi);
+        try world.setFieldF32(e, vel_id, 0, 1.0);
+        try world.setFieldF32(e, vel_id, 1, 2.0);
+    }
+
+    var tweaks: [2048]ecs.ComponentFieldTweak = undefined;
+    for (0..1024) |i| {
+        tweaks[i * 2] = .{
+            .entity = handles[i],
+            .component_name = "Velocity",
+            .field_name = "vx",
+            .value = .{ .float = 12.5 },
+        };
+        tweaks[i * 2 + 1] = .{
+            .entity = handles[i],
+            .component_name = "Velocity",
+            .field_name = "vy",
+            .value = .{ .float = -6.0 },
+        };
+    }
+
+    const tx = try world.applyComponentTweaksWithStats(&tweaks);
+    try std.testing.expectEqual(@as(usize, 2048), tx.applied_count);
+    try std.testing.expectEqual(@as(usize, 16), tx.locked_columns); // 1024 / 64 chunks
+    try expectSoaAndPackedBitExact(&world);
+
+    for (0..1024) |i| {
+        try std.testing.expectEqual(@as(f32, 12.5), try world.getFieldF32(handles[i], vel_id, 0));
+        try std.testing.expectEqual(@as(f32, -6.0), try world.getFieldF32(handles[i], vel_id, 1));
+    }
+
+    const ops = [_]ChunkBatchOp{
+        .{ .kind = .f32_scale_add, .dst = .{ .access_idx = 0, .field_idx = 0 }, .a = .{ .access_idx = 1, .field_idx = 0 }, .param_idx = 0 },
+        .{ .kind = .f32_scale_add, .dst = .{ .access_idx = 0, .field_idx = 1 }, .a = .{ .access_idx = 1, .field_idx = 1 }, .param_idx = 0 },
+    };
+    const systems = [_]SystemDesc{
+        .{
+            .name = "integrate_tweaked",
+            .accesses = &.{ .{ .comp_id = pos_id, .access = .write }, .{ .comp_id = vel_id, .access = .read } },
+            .kernel = .{ .bytecode_ops = &ops },
+            .params_f32 = &.{0.5},
+        },
+    };
+    var sched = try buildConflictGraphSchedule(allocator, &systems);
+    defer sched.deinit();
+    const pool = try PersistentThreadPool.create(allocator, 4);
+    defer pool.deinit();
+    const st = try executeSchedule(&world, pool, &sched, null);
+    try std.testing.expect(st.used_simd);
+    try std.testing.expect(!st.trapped);
+    try std.testing.expectEqual(@as(usize, 16), st.chunks_processed);
+    try expectSoaAndPackedBitExact(&world);
+
+    for ([_]usize{ 0, 63, 64, 511, 1023 }) |idx| {
+        const fi: f32 = @floatFromInt(idx);
+        try std.testing.expectEqual(fi + 6.25, try world.getFieldF32(handles[idx], pos_id, 0));
+        try std.testing.expectEqual(-fi - 3.0, try world.getFieldF32(handles[idx], pos_id, 1));
+    }
+}
+
+test "S3 DynamicEcsWorld.applyComponentTweaks multi-entry transactional rollback writes ZERO bytes on entry 2 failure" {
+    const allocator = std.testing.allocator;
+    var world = DynamicEcsWorld.init(allocator);
+    defer world.deinit();
+
+    const vel_id = try world.registerComponentSchema("Velocity", &.{
+        .{ .name = "vx", .kind = .f32 },
+        .{ .name = "vy", .kind = .f32 },
+    });
+    const stats_id = try world.registerComponentSchema("Stats", &.{
+        .{ .name = "hp", .kind = .i32 },
+        .{ .name = "flags", .kind = .u8 },
+        .{ .name = "active", .kind = .bool },
+        .{ .name = "speed", .kind = .f32 },
+    });
+    const mask = DynamicEcsWorld.maskFor(vel_id) | DynamicEcsWorld.maskFor(stats_id);
+    const e0 = try world.spawn(mask);
+    const e1 = try world.spawn(mask);
+
+    try world.setFieldF32(e0, vel_id, 0, 3.5);
+    try world.setFieldF32(e0, vel_id, 1, -1.25);
+    try world.setFieldI32(e0, stats_id, 0, 100);
+    try world.setFieldValue(e0, stats_id, 1, .{ .u8 = 7 });
+    try world.setFieldBool(e0, stats_id, 2, true);
+    try world.setFieldF32(e0, stats_id, 3, 2.0);
+
+    // 1. Out-of-range u8=256 on entry 2 -> error.TweakTypeRange + ZERO bytes written to entry 1!
+    const bad_u8 = [_]ecs.ComponentFieldTweak{
+        .{ .entity = e0, .component_name = "Velocity", .field_name = "vx", .value = .{ .float = 999.0 } },
+        .{ .entity = e0, .component_name = "Stats", .field_name = "flags", .value = .{ .int = 256 } },
+    };
+    try std.testing.expectError(error.TweakTypeRange, world.applyComponentTweaks(&bad_u8));
+    try std.testing.expectEqualStrings("r09-tweak-type-range", ecs.tweakErrorCode(error.TweakTypeRange));
+    try std.testing.expectEqual(@as(f32, 3.5), try world.getFieldF32(e0, vel_id, 0));
+
+    // 2. NaN/Inf for integer, f32 overflow, fractional float for int, float-to-bool, int-to-bool -> ZERO writes!
+    const invalid_cases = [_]struct { field: []const u8, val: ecs.TweakRawValue }{
+        .{ .field = "hp", .val = .{ .float = std.math.nan(f64) } },
+        .{ .field = "hp", .val = .{ .float = std.math.inf(f64) } },
+        .{ .field = "hp", .val = .{ .float = 12.5 } },
+        .{ .field = "hp", .val = .{ .int = @as(i64, std.math.maxInt(i32)) + 1 } },
+        .{ .field = "flags", .val = .{ .int = -1 } },
+        .{ .field = "active", .val = .{ .float = 1.0 } },
+        .{ .field = "active", .val = .{ .int = 1 } },
+        .{ .field = "speed", .val = .{ .float = std.math.nan(f64) } },
+        .{ .field = "speed", .val = .{ .float = 1.0e300 } },
+    };
+    for (invalid_cases) |ic| {
+        const batch = [_]ecs.ComponentFieldTweak{
+            .{ .entity = e0, .component_name = "Velocity", .field_name = "vx", .value = .{ .float = 777.0 } },
+            .{ .entity = e0, .component_name = "Stats", .field_name = ic.field, .value = ic.val },
+        };
+        try std.testing.expectError(error.TweakTypeRange, world.applyComponentTweaks(&batch));
+        try std.testing.expectEqual(@as(f32, 3.5), try world.getFieldF32(e0, vel_id, 0));
+    }
+
+    // 3. Stale entity handle generation after despawn (+ slot reuse!) -> error.StaleEntity + ZERO writes!
+    try world.despawn(e1);
+    const e1_reused = try world.spawn(mask);
+    try std.testing.expectEqual(e1.index, e1_reused.index);
+    try std.testing.expect(e1_reused.generation != e1.generation);
+    const stale_batch = [_]ecs.ComponentFieldTweak{
+        .{ .entity = e0, .component_name = "Velocity", .field_name = "vx", .value = .{ .float = 555.0 } },
+        .{ .entity = e1, .component_name = "Velocity", .field_name = "vx", .value = .{ .float = 1.0 } },
+    };
+    try std.testing.expectError(error.StaleEntity, world.applyComponentTweaks(&stale_batch));
+    try std.testing.expectEqualStrings("r01-t-invalid-handle", ecs.tweakErrorCode(error.StaleEntity));
+    try std.testing.expectEqual(@as(f32, 3.5), try world.getFieldF32(e0, vel_id, 0));
+
+    // 4. Active column borrow lock on entry 2 -> error.BorrowConflict, entry 1 unlocked & ZERO bytes written!
+    var chunks: std.ArrayListUnmanaged(*DynamicChunk) = .empty;
+    defer chunks.deinit(allocator);
+    try world.queryChunks(mask, &chunks);
+    const vel_col = chunks.items[0].findColumn(vel_id).?;
+    const stats_col = chunks.items[0].findColumn(stats_id).?;
+    try stats_col.acquireRead();
+    const borrow_batch = [_]ecs.ComponentFieldTweak{
+        .{ .entity = e0, .component_name = "Velocity", .field_name = "vx", .value = .{ .float = 888.0 } },
+        .{ .entity = e0, .component_name = "Stats", .field_name = "hp", .value = .{ .int = 200 } },
+    };
+    try std.testing.expectError(error.BorrowConflict, world.applyComponentTweaks(&borrow_batch));
+    try std.testing.expectEqualStrings("r01-t-borrow-conflict", ecs.tweakErrorCode(error.BorrowConflict));
+    try std.testing.expect(!vel_col.isBorrowed());
+    try std.testing.expectEqual(@as(f32, 3.5), try world.getFieldF32(e0, vel_id, 0));
+    stats_col.releaseRead();
+
+    // 5. Unknown component & unknown field -> exact error & ZERO writes!
+    const unk_comp = [_]ecs.ComponentFieldTweak{
+        .{ .entity = e0, .component_name = "Velocity", .field_name = "vx", .value = .{ .float = 333.0 } },
+        .{ .entity = e0, .component_name = "MissingComp", .field_name = "x", .value = .{ .int = 1 } },
+    };
+    try std.testing.expectError(error.UnknownComponent, world.applyComponentTweaks(&unk_comp));
+    try std.testing.expectEqualStrings("r09-tweak-unknown-component", ecs.tweakErrorCode(error.UnknownComponent));
+    try std.testing.expectEqual(@as(f32, 3.5), try world.getFieldF32(e0, vel_id, 0));
+
+    const unk_field = [_]ecs.ComponentFieldTweak{
+        .{ .entity = e0, .component_name = "Velocity", .field_name = "vx", .value = .{ .float = 333.0 } },
+        .{ .entity = e0, .component_name = "Stats", .field_name = "missing_field", .value = .{ .int = 1 } },
+    };
+    try std.testing.expectError(error.UnknownField, world.applyComponentTweaks(&unk_field));
+    try std.testing.expectEqualStrings("r09-tweak-unknown-field", ecs.tweakErrorCode(error.UnknownField));
+    try std.testing.expectEqual(@as(f32, 3.5), try world.getFieldF32(e0, vel_id, 0));
+    try expectSoaAndPackedBitExact(&world);
+}
+
+test "S3 Stripped component metadata executes queries strictly by comp_id + field_idx and rejects source-name tweaks" {
+    const allocator = std.testing.allocator;
+    var world = DynamicEcsWorld.init(allocator);
+    defer world.deinit();
+
+    const pos_id = try world.registerComponentSchemaWithOptions("Position", &.{
+        .{ .name = "f0", .kind = .f32 },
+        .{ .name = "f1", .kind = .f32 },
+    }, true);
+    const vel_id = try world.registerComponentSchemaWithOptions("Velocity", &.{
+        .{ .name = "f0", .kind = .f32 },
+        .{ .name = "f1", .kind = .f32 },
+    }, true);
+
+    const e0 = try world.spawn(DynamicEcsWorld.maskFor(pos_id) | DynamicEcsWorld.maskFor(vel_id));
+    try world.setFieldF32(e0, pos_id, 0, 10.0);
+    try world.setFieldF32(e0, pos_id, 1, 20.0);
+    try world.setFieldF32(e0, vel_id, 0, 4.0);
+    try world.setFieldF32(e0, vel_id, 1, -2.0);
+
+    // Query execution binds strictly by comp_id + field_idx (zero field-name dependence!)
+    const ops = [_]ChunkBatchOp{
+        .{ .kind = .f32_scale_add, .dst = .{ .access_idx = 0, .field_idx = 0 }, .a = .{ .access_idx = 1, .field_idx = 0 }, .param_idx = 0 },
+        .{ .kind = .f32_scale_add, .dst = .{ .access_idx = 0, .field_idx = 1 }, .a = .{ .access_idx = 1, .field_idx = 1 }, .param_idx = 0 },
+    };
+    const systems = [_]SystemDesc{
+        .{
+            .name = "stripped_integrate",
+            .accesses = &.{ .{ .comp_id = pos_id, .access = .write }, .{ .comp_id = vel_id, .access = .read } },
+            .kernel = .{ .bytecode_ops = &ops },
+            .params_f32 = &.{0.5},
+        },
+    };
+    var sched = try buildConflictGraphSchedule(allocator, &systems);
+    defer sched.deinit();
+    const det_pool = try PersistentThreadPool.createWithMode(allocator, 1, true);
+    defer det_pool.deinit();
+    const st = try executeSchedule(&world, det_pool, &sched, null);
+    try std.testing.expect(!st.trapped);
+    try std.testing.expectEqual(@as(f32, 12.0), try world.getFieldF32(e0, pos_id, 0));
+    try std.testing.expectEqual(@as(f32, 19.0), try world.getFieldF32(e0, pos_id, 1));
+
+    // Source-name tweak on stripped component MUST reject with error.StrippedMetadata (`r09-tweak-stripped-metadata`)!
+    const stripped_tw = [_]ecs.ComponentFieldTweak{
+        .{ .entity = e0, .component_name = "Velocity", .field_name = "vx", .value = .{ .float = 99.0 } },
+    };
+    try std.testing.expectError(error.StrippedMetadata, world.applyComponentTweaks(&stripped_tw));
+    try std.testing.expectEqualStrings("r09-tweak-stripped-metadata", ecs.tweakErrorCode(error.StrippedMetadata));
+    try std.testing.expectEqual(@as(f32, 4.0), try world.getFieldF32(e0, vel_id, 0));
+    try expectSoaAndPackedBitExact(&world);
+}
