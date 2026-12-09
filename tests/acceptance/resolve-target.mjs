@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
-// Shared target and temporary workdir resolution for `tests/acceptance/*`.
+// Shared target, concurrency pool, and temporary workdir resolution for `tests/acceptance/*`.
 // Works identically against:
 //   1. The `tcfg` source repository (default when running `npm/pnpm test` in repo)
 //   2. Any unpacked Windows x64 SDK (`--sdk <dir>` or `TSFG_SDK_ROOT=<dir>`)
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   REPO_ROOT,
@@ -22,6 +24,58 @@ import {
 export function argOf(argv, name) {
   const i = argv.indexOf(name);
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : null;
+}
+
+export function resolveJobs(argv = process.argv.slice(2), defaultCap = 12) {
+  const raw = argOf(argv, '--jobs') ?? process.env.TSFG_ACCEPTANCE_JOBS ?? null;
+  if (raw !== null) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 1) return Math.floor(n);
+  }
+  const cores = typeof os.availableParallelism === 'function' ? os.availableParallelism() : 4;
+  return Math.max(2, Math.min(cores, defaultCap));
+}
+
+export async function runPool(items, concurrency, workerFn) {
+  const results = new Array(items.length);
+  if (items.length === 0) return results;
+  let cursor = 0;
+  const n = Math.max(1, Math.min(concurrency, items.length));
+  await Promise.all(Array.from({ length: n }, async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= items.length) break;
+      results[idx] = await workerFn(items[idx], idx);
+    }
+  }));
+  return results;
+}
+
+export function spawnAsync(exe, args, { cwd, env, timeout = 120_000 } = {}) {
+  return new Promise((resolvePromise) => {
+    const child = spawn(exe, args, {
+      cwd,
+      env,
+      windowsHide: true,
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill(); } catch { /* ignore */ }
+    }, timeout);
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+    child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+    child.on('error', (err) => {
+      clearTimeout(timer);
+      resolvePromise({ status: -1, stdout, stderr: stderr || err.message, timedOut });
+    });
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolvePromise({ status: code, stdout, stderr, timedOut });
+    });
+  });
 }
 
 export function resolveAcceptanceTarget(argv = process.argv.slice(2)) {

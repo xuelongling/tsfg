@@ -14,16 +14,22 @@
 import { spawnSync, spawn } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, rmSync, existsSync, copyFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   argOf,
   cleanupWorkDir,
   createWorkDir,
   resolveAcceptanceTarget,
+  resolveJobs,
   resolveResultsDir,
+  runPool,
+  spawnAsync,
 } from '../resolve-target.mjs';
 
+const selfScript = fileURLToPath(import.meta.url);
 const argv = process.argv.slice(2);
 const onlyArea = argOf(argv, '--area');
+const jobs = resolveJobs(argv, 8);
 const target = resolveAcceptanceTarget(argv);
 const resultsDir = resolveResultsDir(argv);
 const work = createWorkDir('deep-areas', argv);
@@ -1278,13 +1284,53 @@ const areaMap = {
 
 try {
   const areasToRun = onlyArea ? [onlyArea] : Object.keys(areaMap);
-  const t0 = Date.now();
   for (const a of areasToRun) {
     if (!areaMap[a]) {
       console.error(`Unknown area: ${a}`);
       process.exit(1);
     }
-    await areaMap[a]();
+  }
+
+  const t0 = Date.now();
+  if (!onlyArea && jobs > 1 && areasToRun.length > 1) {
+    // 8 个深度区域彼此独立：多进程并发执行并按原顺序汇总结果
+    const subResultsDir = join(work.dir, '_sub_results');
+    mkdirSync(subResultsDir, { recursive: true });
+    const childBatches = await runPool(areasToRun, Math.min(jobs, areasToRun.length), async (areaName) => {
+      const areaWorkDir = join(workRoot, `_worker_${areaName}`);
+      const childArgs = [
+        selfScript,
+        '--area', areaName,
+        '--jobs', '1',
+        '--work-dir', areaWorkDir,
+        '--results-dir', subResultsDir,
+      ];
+      if (target.isPackagedSdk) childArgs.push('--sdk', target.sdkRoot);
+      const r = await spawnAsync(nodeExe, childArgs, {
+        cwd: workRoot,
+        timeout: 300_000,
+        env: process.env,
+      });
+      const jsonPath = join(subResultsDir, `deep-areas-${areaName}.json`);
+      if (!existsSync(jsonPath)) {
+        return [{
+          area: areaName,
+          id: `${areaName}-worker`,
+          title: `${areaName} worker execution`,
+          verdict: 'BUG',
+          detail: `exit=${r.status} timedOut=${r.timedOut} ${r.stderr.split(/\r?\n/)[0] ?? ''}`,
+        }];
+      }
+      const parsed = JSON.parse(readFileSync(jsonPath, 'utf8'));
+      return parsed.results ?? [];
+    });
+    for (const batch of childBatches) {
+      results.push(...batch);
+    }
+  } else {
+    for (const a of areasToRun) {
+      await areaMap[a]();
+    }
   }
   const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
 
@@ -1299,7 +1345,7 @@ try {
     }
   }
   console.log('');
-  console.log(`  深度区域合计 ${results.length}（耗时 ${elapsedSec}s）：PASS ${tally('PASS')} / GAP ${tally('GAP')} / WRONG ${tally('WRONG')} / BUG ${tally('BUG')} / ACCEPTED ${tally('ACCEPTED')} / REJECTED ${tally('REJECTED')}`);
+  console.log(`  深度区域合计 ${results.length}（耗时 ${elapsedSec}s, jobs=${jobs}）：PASS ${tally('PASS')} / GAP ${tally('GAP')} / WRONG ${tally('WRONG')} / BUG ${tally('BUG')} / ACCEPTED ${tally('ACCEPTED')} / REJECTED ${tally('REJECTED')}`);
 
   if (resultsDir) {
     const suffix = onlyArea ? `-${onlyArea}` : '';

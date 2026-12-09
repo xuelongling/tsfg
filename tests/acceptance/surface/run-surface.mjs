@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// 语言特性全量探测执行器（支持直接针对 tcfg 仓库运行，也支持 --sdk <dir> 针对打包 SDK 运行）。
+// 语言特性全量探测执行器（支持仓库原生模式与 --sdk <dir> 模式，默认按 CPU 核数并发执行）。
 //
 //   node tests/acceptance/surface/run-surface.mjs                      # 全部
 //   node tests/acceptance/surface/run-surface.mjs --group expressions  # 单组
 //   node tests/acceptance/surface/run-surface.mjs --id expr-07         # 单条
+//   node tests/acceptance/surface/run-surface.mjs --jobs 16            # 指定并发度
 //   node tests/acceptance/surface/run-surface.mjs --sdk <sdk-dir>      # 针对指定 SDK 包运行
 //   node tests/acceptance/surface/run-surface.mjs --results-dir <dir>  # 额外输出 surface.json / surface.md
 
-import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -16,22 +16,26 @@ import {
   cleanupWorkDir,
   createWorkDir,
   resolveAcceptanceTarget,
+  resolveJobs,
   resolveResultsDir,
+  runPool,
+  spawnAsync,
 } from '../resolve-target.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
 const onlyGroup = argOf(argv, '--group');
 const onlyId = argOf(argv, '--id');
+const jobs = resolveJobs(argv, 12);
 const target = resolveAcceptanceTarget(argv);
 const resultsDir = resolveResultsDir(argv);
 const work = createWorkDir('surface', argv);
 const nodeExe = process.execPath;
 
 const casesDir = join(work.dir, 'surface-cases');
-const tempDir = join(work.dir, 'tmp');
+const tempRoot = join(work.dir, 'tmp');
 mkdirSync(casesDir, { recursive: true });
-mkdirSync(tempDir, { recursive: true });
+mkdirSync(tempRoot, { recursive: true });
 
 const parts = await Promise.all([
   import(pathToFileURL(join(here, 'probes-expr.mjs')).href),
@@ -41,8 +45,8 @@ const parts = await Promise.all([
 ]);
 const probes = parts.flatMap((m) => m.probes);
 
-function runOne(p) {
-  const dir = p.files ? join(casesDir, p.id) : casesDir;
+async function runOne(p) {
+  const dir = join(casesDir, p.id);
   mkdirSync(dir, { recursive: true });
   if (p.files) {
     for (const [rel, content] of Object.entries(p.files)) {
@@ -53,15 +57,16 @@ function runOne(p) {
   }
   const file = join(dir, p.files ? 'main.ts' : `${p.id}.ts`);
   writeFileSync(file, `// ${p.note}\n${p.code}\n`);
+  const itemTmp = join(tempRoot, p.id);
+  mkdirSync(itemTmp, { recursive: true });
+
   const args = ['run', file, '--entry', p.entry ?? 'main'];
   if (p.args?.length) args.push('--args', p.args.join(','));
   if (p.fuel !== undefined) args.push('--fuel', String(p.fuel));
-  const r = spawnSync(nodeExe, [target.tsfgc, ...args], {
+  const r = await spawnAsync(nodeExe, [target.tsfgc, ...args], {
     cwd: work.dir,
-    encoding: 'utf8',
     timeout: 90_000,
-    windowsHide: true,
-    env: target.childEnv(tempDir),
+    env: target.childEnv(itemTmp),
   });
   const stdout = r.stdout ?? '';
   const stderr = r.stderr ?? '';
@@ -72,7 +77,7 @@ function runOne(p) {
   }
   const codes = [...stderr.matchAll(/r\d\d-[a-z0-9-]+/g)].map((m) => m[0]);
   const uniq = [...new Set(codes)];
-  return { p, file, status: r.status, json, stderr: stderr.trim(), codes: uniq, timedOut: r.error?.code === 'ETIMEDOUT' };
+  return { p, file, status: r.status, json, stderr: stderr.trim(), codes: uniq, timedOut: r.timedOut };
 }
 
 function classify(r) {
@@ -112,13 +117,14 @@ function pick(j) {
 }
 
 try {
+  const t0 = Date.now();
   const selected = probes.filter((p) => (!onlyGroup || p.group === onlyGroup) && (!onlyId || p.id === onlyId));
-  const results = [];
-  for (const p of selected) {
-    const r = runOne(p);
+  const results = await runPool(selected, jobs, async (p) => {
+    const r = await runOne(p);
     const c = classify(r);
-    results.push({ id: p.id, group: p.group, note: p.note, expect: p.expect ?? 'explore', ...c, raw: r.json ? { status: r.json.status, code: r.json.code } : null, stderr: r.stderr.split(/\r?\n/)[0] ?? '' });
-  }
+    return { id: p.id, group: p.group, note: p.note, expect: p.expect ?? 'explore', ...c, raw: r.json ? { status: r.json.status, code: r.json.code } : null, stderr: r.stderr.split(/\r?\n/)[0] ?? '' };
+  });
+  const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
 
   const pad = (s, n) => String(s ?? '').padEnd(n);
   const groups = [...new Set(results.map((r) => r.group))];
@@ -130,7 +136,7 @@ try {
   }
   const tally = (v) => results.filter((r) => r.verdict === v).length;
   console.log('');
-  console.log(`  合计 ${results.length}：PASS ${tally('PASS')} / GAP ${tally('GAP')} / WRONG ${tally('WRONG')} / BUG ${tally('BUG')} / ACCEPTED ${tally('ACCEPTED')} / REJECTED ${tally('REJECTED')}`);
+  console.log(`  合计 ${results.length}（耗时 ${elapsedSec}s, jobs=${jobs}）：PASS ${tally('PASS')} / GAP ${tally('GAP')} / WRONG ${tally('WRONG')} / BUG ${tally('BUG')} / ACCEPTED ${tally('ACCEPTED')} / REJECTED ${tally('REJECTED')}`);
 
   if (resultsDir) {
     const suffix = onlyGroup || onlyId ? `-${onlyId ?? onlyGroup}` : '';
@@ -142,11 +148,13 @@ try {
     writeFileSync(join(resultsDir, `surface${suffix}.json`), JSON.stringify({
       generatedAt: new Date().toISOString(),
       target: target.label,
-      summary: { total: results.length, pass: tally('PASS'), gap: tally('GAP'), wrong: tally('WRONG'), bug: tally('BUG'), accepted: tally('ACCEPTED'), rejected: tally('REJECTED') },
+      elapsedSec: Number(elapsedSec),
+      jobs,
+      summary: { total: results.length, pass: tally('PASS'), gap: tally('GAP'), wrong: tally('WRONG'), bug: tally('BUG'), accepted: tCount('ACCEPTED'), rejected: tCount('REJECTED') },
       byGroup, results,
     }, null, 2));
 
-    const md = ['# 语言特性全量探测结果（自动生成）', '', `- 生成时间：${new Date().toISOString()}`, `- 目标：\`${target.label}\``, '',
+    const md = ['# 语言特性全量探测结果（自动生成）', '', `- 生成时间：${new Date().toISOString()}`, `- 目标：\`${target.label}\`（耗时 ${elapsedSec}s, jobs=${jobs}）`, '',
       `**PASS ${tally('PASS')} / GAP ${tally('GAP')} / WRONG ${tally('WRONG')} / BUG ${tally('BUG')} / ACCEPTED ${tally('ACCEPTED')} / REJECTED ${tally('REJECTED')}**`, '',
       '| 组 | 总数 | PASS | GAP | WRONG | BUG | 能用(explore) | 被拒(explore) |', '| --- | --- | --- | --- | --- | --- | --- | --- |'];
     for (const g of byGroup) md.push(`| ${g.group} | ${g.total} | ${g.pass} | ${g.gap} | ${g.wrong} | ${g.bug} | ${g.accepted} | ${g.rejected} |`);
@@ -156,6 +164,8 @@ try {
   }
 
   if (tally('GAP') + tally('WRONG') + tally('BUG') > 0) process.exitCode = 1;
+
+  function tCount(v) { return results.filter((r) => r.verdict === v).length; }
 } finally {
   cleanupWorkDir(work);
 }

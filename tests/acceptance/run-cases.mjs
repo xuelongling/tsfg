@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// tsfg 一致性用例执行器（支持直接针对 tcfg 仓库运行，也支持 --sdk <dir> 针对打包 SDK 运行）。
+// tsfg 一致性用例执行器（支持仓库原生模式与 --sdk <dir> 模式，默认按 CPU 核数并发执行）。
 //
-//   node tests/acceptance/run-cases.mjs                      # 跑全部（默认 repo 模式，产物落临时目录）
+//   node tests/acceptance/run-cases.mjs                      # 跑全部
 //   node tests/acceptance/run-cases.mjs --group numeric      # 只跑一组
 //   node tests/acceptance/run-cases.mjs --id num-024         # 只跑一条
+//   node tests/acceptance/run-cases.mjs --jobs 16            # 指定并发度
 //   node tests/acceptance/run-cases.mjs --sdk <sdk-dir>      # 针对指定 SDK 包运行
 //   node tests/acceptance/run-cases.mjs --results-dir <dir>  # 额外输出 results.json / SUMMARY.md
 
-import { spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -16,7 +16,10 @@ import {
   cleanupWorkDir,
   createWorkDir,
   resolveAcceptanceTarget,
+  resolveJobs,
   resolveResultsDir,
+  runPool,
+  spawnAsync,
 } from './resolve-target.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -26,13 +29,14 @@ const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
 const argv = process.argv.slice(2);
 const onlyGroup = argOf(argv, '--group');
 const onlyId = argOf(argv, '--id');
+const jobs = resolveJobs(argv, 12);
 const target = resolveAcceptanceTarget(argv);
 const resultsDir = resolveResultsDir(argv);
 const work = createWorkDir('cases', argv);
 const nodeExe = process.execPath;
 
-const tmpDir = join(work.dir, 'tmp');
-mkdirSync(tmpDir, { recursive: true });
+const tmpRoot = join(work.dir, 'tmp');
+mkdirSync(tmpRoot, { recursive: true });
 cpSync(join(here, 'proj-demo'), join(work.dir, 'proj-demo'), { recursive: true });
 cpSync(join(here, 'proj-consumer'), join(work.dir, 'proj-consumer'), { recursive: true });
 
@@ -43,14 +47,14 @@ function rewriteArg(a) {
   return a;
 }
 
-function runTsfgc(args) {
+async function runTsfgc(args, tag) {
+  const itemTmp = join(tmpRoot, tag);
+  mkdirSync(itemTmp, { recursive: true });
   const mappedArgs = args.map(rewriteArg);
-  const r = spawnSync(nodeExe, [target.tsfgc, ...mappedArgs], {
+  const r = await spawnAsync(nodeExe, [target.tsfgc, ...mappedArgs], {
     cwd: work.dir,
-    encoding: 'utf8',
     timeout: 120_000,
-    windowsHide: true,
-    env: target.childEnv(tmpDir),
+    env: target.childEnv(itemTmp),
   });
   const stdout = r.stdout ?? '';
   const stderr = r.stderr ?? '';
@@ -89,84 +93,82 @@ function shape(actual) {
   return out;
 }
 
-const rows = [];
-let pass = 0, known = 0, fail = 0, xpass = 0, skip = 0;
-
-function record(kind, id, title, verdict, detail) {
-  rows.push({ kind, id, title, verdict, ...detail });
-  if (verdict === 'PASS') pass++;
-  else if (verdict === 'KNOWN') known++;
-  else if (verdict === 'FAIL') fail++;
-  else if (verdict === 'XPASS') xpass++;
-  else skip++;
-}
-
-function judge(item, expected, actual, extra = {}) {
+function judgeRow(kind, item, expected, actual, extra = {}) {
   const devHit = item.deviation ? matches(item.deviation.observed, actual) : false;
   const okHit = matches(expected, actual);
   let verdict;
   if (okHit) verdict = item.deviation ? 'XPASS' : 'PASS';
   else if (devHit) verdict = 'KNOWN';
   else verdict = 'FAIL';
-  record(item.kind ?? 'case', item.id, item.title, verdict, {
-    expected, actual: shape(actual), note: item.deviation?.note ?? '', ...extra,
-  });
+  return {
+    kind,
+    id: item.id,
+    title: item.title,
+    verdict,
+    expected,
+    actual: shape(actual),
+    note: item.deviation?.note ?? '',
+    ...extra,
+  };
 }
 
 try {
-  // ---- 语言用例 ----
-  for (const c of manifest.cases) {
-    if (onlyGroup && c.group !== onlyGroup) continue;
-    if (onlyId && c.id !== onlyId) continue;
+  const t0 = Date.now();
+
+  // ---- 1. 语言用例（完全独立，并发执行） ----
+  const selectedCases = manifest.cases.filter((c) => (!onlyGroup || c.group === onlyGroup) && (!onlyId || c.id === onlyId));
+  const caseRows = await runPool(selectedCases, jobs, async (c) => {
     const args = ['run', c.file, '--entry', c.entry ?? 'main'];
     if (c.args?.length) args.push('--args', c.args.join(','));
     if (c.fuel !== undefined) args.push('--fuel', String(c.fuel));
-    const r = runTsfgc(args);
+    const r = await runTsfgc(args, `case-${c.id}`);
     const actual = { ...(r.json ?? {}), exitCode: r.status, __stderr: r.stderr, __stdout: r.stdout };
-
     const expected = c.expect;
     if (expected.status === 'reject') {
       const ok = r.status === 2 && (expected.codes ?? []).every((code) => r.stderr.includes(code)) &&
         (!r.json || r.json.status !== 'ok');
       if (ok) {
-        pass++;
-        rows.push({ kind: 'case', id: c.id, title: c.title, verdict: 'PASS', expected, actual: { exitCode: r.status, stderr: firstLine(r.stderr) }, note: '' });
-      } else {
-        const devHit = c.deviation ? matches(c.deviation.observed, actual) : false;
-        const v = devHit ? 'KNOWN' : 'FAIL';
-        if (v === 'KNOWN') known++; else fail++;
-        rows.push({ kind: 'case', id: c.id, title: c.title, verdict: v, expected, actual: { exitCode: r.status, stderr: firstLine(r.stderr) }, note: c.deviation?.note ?? '' });
+        return { kind: 'case', id: c.id, title: c.title, verdict: 'PASS', expected, actual: { exitCode: r.status, stderr: firstLine(r.stderr) }, note: '' };
       }
-      continue;
+      const devHit = c.deviation ? matches(c.deviation.observed, actual) : false;
+      return {
+        kind: 'case',
+        id: c.id,
+        title: c.title,
+        verdict: devHit ? 'KNOWN' : 'FAIL',
+        expected,
+        actual: { exitCode: r.status, stderr: firstLine(r.stderr) },
+        note: c.deviation?.note ?? '',
+      };
     }
-    judge({ ...c, kind: 'case' }, expected, actual);
-  }
+    return judgeRow('case', c, expected, actual);
+  });
 
-  // ---- CLI 检查 ----
-  let demoBuilt = existsSync(join(work.dir, 'out-build', 'demo.tpkg'));
-  for (const chk of manifest.cliChecks ?? []) {
-    if (onlyGroup) continue;
-    if (onlyId && chk.id !== onlyId) continue;
-    if (chk.needs === 'proj-demo' && !demoBuilt) {
-      const b = runTsfgc(['build', 'proj-demo', '--out', 'out-build']);
-      if (b.status !== 0) {
-        skip++;
-        rows.push({ kind: 'cli', id: chk.id, title: chk.title, verdict: 'SKIP', expected: chk.expect, actual: { exitCode: b.status }, note: '需要先成功构建 proj-demo' });
-        continue;
-      }
+  // ---- 2. CLI 检查（先统一构建一次 proj-demo 共享只读产物，再并发运行所有 CLI 检查） ----
+  const selectedCli = onlyGroup
+    ? []
+    : (manifest.cliChecks ?? []).filter((chk) => !onlyId || chk.id === onlyId);
+
+  let demoBuilt = false;
+  let demoBuildStatus = 0;
+  const needsDemo = selectedCli.some((chk) => chk.needs === 'proj-demo' || chk.id === 'cli-08');
+  if (needsDemo) {
+    const b = await runTsfgc(['build', 'proj-demo', '--out', 'out-build'], 'prep-proj-demo');
+    demoBuildStatus = b.status;
+    if (b.status === 0) {
       demoBuilt = true;
-    }
-    if (chk.id === 'cli-08' && !existsSync(join(work.dir, 'out', 'demo.tbc'))) {
-      if (!demoBuilt) {
-        const b = runTsfgc(['build', 'proj-demo', '--out', 'out-build']);
-        if (b.status === 0) demoBuilt = true;
-      }
       try {
         mkdirSync(join(work.dir, 'out'), { recursive: true });
         writeFileSync(join(work.dir, 'out', 'demo.tbc'), readFileSync(join(work.dir, 'out-build', 'demo.tbc')));
       } catch { /* ignore */ }
     }
-    const r = runTsfgc(chk.run);
+  }
+
+  const cliRows = await runPool(selectedCli, jobs, async (chk) => {
+    if (chk.needs === 'proj-demo' && !demoBuilt) {
+      return { kind: 'cli', id: chk.id, title: chk.title, verdict: 'SKIP', expected: chk.expect, actual: { exitCode: demoBuildStatus }, note: '需要先成功构建 proj-demo' };
+    }
+    const r = await runTsfgc(chk.run, `cli-${chk.id}`);
     const actual = { ...(r.json ?? {}), exitCode: r.status, __stderr: r.stderr, __stdout: r.stdout };
     const expected = { ...chk.expect };
     if (expected.fileCreated) {
@@ -174,10 +176,21 @@ try {
       actual.fileCreated = existsSync(join(work.dir, rel));
       expected.fileCreated = true;
     }
-    judge({ ...chk, kind: 'cli' }, expected, actual);
+    return judgeRow('cli', chk, expected, actual);
+  });
+
+  const rows = [...caseRows, ...cliRows];
+  const elapsedSec = ((Date.now() - t0) / 1000).toFixed(1);
+
+  let pass = 0, known = 0, fail = 0, xpass = 0, skip = 0;
+  for (const r of rows) {
+    if (r.verdict === 'PASS') pass++;
+    else if (r.verdict === 'KNOWN') known++;
+    else if (r.verdict === 'FAIL') fail++;
+    else if (r.verdict === 'XPASS') xpass++;
+    else skip++;
   }
 
-  // ---- 输出 ----
   const pad = (s, n) => String(s ?? '').padEnd(n);
   const lines = [];
   lines.push('');
@@ -191,20 +204,22 @@ try {
     lines.push('  ' + pad(r.id, 10) + pad(r.verdict, 8) + pad(r.title, 52) + exp);
   }
   lines.push('');
-  lines.push(`  合计 ${rows.length}：PASS ${pass} / KNOWN ${known} / FAIL ${fail} / XPASS ${xpass} / SKIP ${skip}`);
+  lines.push(`  合计 ${rows.length}（耗时 ${elapsedSec}s, jobs=${jobs}）：PASS ${pass} / KNOWN ${known} / FAIL ${fail} / XPASS ${xpass} / SKIP ${skip}`);
   console.log(lines.join('\n'));
 
   if (resultsDir) {
     writeFileSync(join(resultsDir, 'results.json'), JSON.stringify({
       generatedAt: new Date().toISOString(),
       target: target.label,
+      elapsedSec: Number(elapsedSec),
+      jobs,
       summary: { total: rows.length, pass, known, fail, xpass, skip },
       rows,
     }, null, 2));
 
     const md = [];
     md.push('# tsfg 一致性用例执行结果（自动生成）', '');
-    md.push(`- 生成时间：${new Date().toISOString()}`, `- 目标：\`${target.label}\``, '');
+    md.push(`- 生成时间：${new Date().toISOString()}`, `- 目标：\`${target.label}\`（耗时 ${elapsedSec}s, jobs=${jobs}）`, '');
     md.push(`**PASS ${pass} / KNOWN ${known} / FAIL ${fail} / XPASS ${xpass} / SKIP ${skip}**`, '');
     md.push('| ID | 结果 | 用例 | 期望 | 实际 |', '| --- | --- | --- | --- | --- |');
     for (const r of rows) {

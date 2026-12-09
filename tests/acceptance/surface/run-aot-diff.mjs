@@ -17,6 +17,7 @@ import {
   cleanupWorkDir,
   createWorkDir,
   resolveAcceptanceTarget,
+  resolveJobs,
   resolveResultsDir,
 } from '../resolve-target.mjs';
 
@@ -26,7 +27,7 @@ const hasFlag = (n) => argv.includes(n);
 const onlyGroup = argOf(argv, '--group');
 const onlyId = argOf(argv, '--id');
 const runAll = hasFlag('--all');
-const jobs = Math.max(1, Number(argOf(argv, '--jobs') ?? '4') || 4);
+const jobs = resolveJobs(argv, 10);
 const profile = argOf(argv, '--profile') ?? 'release';
 
 const target = resolveAcceptanceTarget(argv);
@@ -119,7 +120,7 @@ function execAsync(args, env, timeoutMs = 120_000) {
 }
 
 function writeProbeFiles(p) {
-  const dir = p.files ? join(casesDir, p.id) : casesDir;
+  const dir = join(casesDir, p.id);
   mkdirSync(dir, { recursive: true });
   if (p.files) {
     for (const [rel, content] of Object.entries(p.files)) {
