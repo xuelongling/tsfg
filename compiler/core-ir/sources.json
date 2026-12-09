@@ -6,7 +6,21 @@
       "unified-mlir-aot.cpp",
       "unified-pipeline.cpp",
       "unified-spirv.cpp",
-      "unified-verify.cpp"
+      "unified-verify.cpp",
+      "unified/aot/aot-array-ops.cpp",
+      "unified/aot/aot-cast-arith.cpp",
+      "unified/aot/aot-control-exc.cpp",
+      "unified/aot/aot-expr-ops.cpp",
+      "unified/aot/aot-llvm-emit.cpp",
+      "unified/aot/aot-module-ctx.cpp",
+      "unified/aot/aot-shadow-frame.cpp",
+      "unified/aot/aot-stdlib-calls.cpp",
+      "unified/bytecode/bc-builder.cpp",
+      "unified/bytecode/bc-encode-tbc.cpp",
+      "unified/bytecode/bc-lower-array.cpp",
+      "unified/bytecode/bc-lower-builtins.cpp",
+      "unified/bytecode/bc-lower-expr.cpp",
+      "unified/bytecode/bc-lower-stmt.cpp"
     ],
     "headers": [
       "unified-bytecode.h",
@@ -14,7 +28,10 @@
       "unified-mlir-aot.h",
       "unified-pipeline.h",
       "unified-spirv.h",
-      "unified-verify.h"
+      "unified-verify.h",
+      "unified/aot/aot-dialect.h",
+      "unified/aot/aot-module-ctx.h",
+      "unified/bytecode/bc-builder.h"
     ],
     "externalHeaders": []
   },

@@ -3,6 +3,7 @@ cmake_minimum_required(VERSION 3.20)
 project(tsfg-core-ir LANGUAGES C CXX)
 
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/sources.json" _tsfg_core_manifest)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/sources.json")
 function(read_tsfg_core_sources role output)
   string(JSON _tsfg_count LENGTH "${_tsfg_core_manifest}" ${role} sources)
   math(EXPR _tsfg_last "${_tsfg_count} - 1")
@@ -105,7 +106,10 @@ set(_tsfg_core_libraries
   MLIRLLVMToLLVMIRTranslation LLVMAsmParser LLVMCore)
 
 add_library(tsfg-core-common OBJECT ${_tsfg_core_common})
-target_include_directories(tsfg-core-common PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_include_directories(tsfg-core-common
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unified/aot"
+          "${CMAKE_CURRENT_SOURCE_DIR}/unified/bytecode")
 target_link_libraries(tsfg-core-common PUBLIC ${_tsfg_core_libraries})
 
 add_llvm_executable(tsfg-core-ir PARTIAL_SOURCES_INTENDED ${_tsfg_core_entry})
