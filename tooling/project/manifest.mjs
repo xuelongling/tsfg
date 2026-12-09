@@ -1,0 +1,636 @@
+// SPDX-License-Identifier: MIT
+// Project Manifest Loader, Source Compliance Checker, and Balanced TypeScript Declaration Scanner.
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { sha256 } from '../../compiler/tsfg-identity.mjs';
+
+const FORBIDDEN_SOURCE_PATTERNS = [
+  { code: 'r02b-forbid-any', re: /:\s*any\b|\bas\s+any\b/, msg: '`any` type is forbidden in tsfg' },
+  { code: 'r02b-forbid-eval', re: /\beval\s*\(|new\s+Function\s*\(/, msg: 'dynamic eval/Function is forbidden in tsfg' },
+  { code: 'r02b-forbid-js-import', re: /from\s+['"][^'"]+\.(?:m?js|cjs)['"]/, msg: 'JS module imports are forbidden in tsfg' },
+  { code: 'r02b-forbid-proxy', re: /\bnew\s+Proxy\s*\(/, msg: 'Proxy is forbidden in tsfg' },
+];
+
+export const FORBIDDEN_GENERIC_TYPE_ARGS = new Set(['any', 'unknown', 'Function', 'Object', 'object']);
+
+export const PRIMITIVE_SCALAR_TYPES = new Set([
+  'i8', 'i16', 'i32', 'i64', 'isize',
+  'u8', 'u16', 'u32', 'u64', 'usize',
+  'f16', 'f32', 'f64', 'number',
+  'bool', 'boolean', 'string', 'void', 'undefined', 'null',
+]);
+
+export const INT_SCALAR_TYPES = new Set([
+  'i8', 'i16', 'i32', 'i64', 'isize',
+  'u8', 'u16', 'u32', 'u64', 'usize',
+]);
+
+export const FLOAT_SCALAR_TYPES = new Set(['f16', 'f32', 'f64', 'number']);
+
+export function checkSourceTsfgCompliance(filePath, sourceText) {
+  if (/\.(?:m?js|cjs)$/i.test(filePath)) {
+    return [{ code: 'r02b-forbid-js-file', file: filePath, line: 0, message: 'JS files are forbidden in tsfg' }];
+  }
+  const diags = [];
+  const lines = sourceText.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    for (const rule of FORBIDDEN_SOURCE_PATTERNS) {
+      if (rule.re.test(lines[i])) {
+        diags.push({ code: rule.code, file: filePath, line: i, message: rule.msg });
+      }
+    }
+  }
+  return diags;
+}
+
+export function skipStringOrComment(text, pos) {
+  const n = text.length;
+  const ch = text[pos];
+  if (ch === '/' && text[pos + 1] === '/') {
+    let i = pos + 2;
+    while (i < n && text[i] !== '\n') i += 1;
+    return i;
+  }
+  if (ch === '/' && text[pos + 1] === '*') {
+    let i = pos + 2;
+    while (i + 1 < n && !(text[i] === '*' && text[i + 1] === '/')) i += 1;
+    return Math.min(i + 2, n);
+  }
+  if (ch === '"' || ch === "'" || ch === '`') {
+    const q = ch;
+    let i = pos + 1;
+    while (i < n) {
+      if (text[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (text[i] === q) return i + 1;
+      i += 1;
+    }
+    return n;
+  }
+  return pos;
+}
+
+export function skipWsAndComments(text, pos) {
+  const n = text.length;
+  let i = pos;
+  while (i < n) {
+    if (/\s/.test(text[i])) {
+      i += 1;
+      continue;
+    }
+    if (text[i] === '/' && (text[i + 1] === '/' || text[i + 1] === '*')) {
+      i = skipStringOrComment(text, i);
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+export function readIdentAt(text, pos) {
+  const m = text.slice(pos).match(/^[A-Za-z_$]\w*/);
+  if (!m) return null;
+  return { value: m[0], start: pos, end: pos + m[0].length };
+}
+
+/**
+ * Scan balanced delimiter pair (`<...>`, `(...)`, `{...}`, `[...]`) starting at `openPos`,
+ * skipping strings/comments and ignoring `=>` arrows inside angle-bracket type lists.
+ */
+export function readBalanced(text, openPos, openCh, closeCh) {
+  if (text[openPos] !== openCh) return null;
+  const n = text.length;
+  let depth = 1;
+  let i = openPos + 1;
+  while (i < n && depth > 0) {
+    const skipped = skipStringOrComment(text, i);
+    if (skipped !== i) {
+      i = skipped;
+      continue;
+    }
+    const ch = text[i];
+    if (openCh === '<' && ch === '=' && text[i + 1] === '>') {
+      i += 2;
+      continue;
+    }
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) depth -= 1;
+    i += 1;
+  }
+  if (depth !== 0) return null;
+  return {
+    inner: text.slice(openPos + 1, i - 1),
+    start: openPos,
+    end: i,
+  };
+}
+
+export function splitTopLevelBy(str, sepChar) {
+  const parts = [];
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let start = 0;
+  for (let i = 0; i < str.length; i++) {
+    const skipped = skipStringOrComment(str, i);
+    if (skipped !== i) {
+      i = skipped - 1;
+      continue;
+    }
+    const ch = str[i];
+    if (ch === '=' && str[i + 1] === '>') {
+      i += 1;
+      continue;
+    }
+    if (ch === '<') angle += 1;
+    else if (ch === '>' && angle > 0) angle -= 1;
+    else if (ch === '(') paren += 1;
+    else if (ch === ')' && paren > 0) paren -= 1;
+    else if (ch === '[') bracket += 1;
+    else if (ch === ']' && bracket > 0) bracket -= 1;
+    else if (ch === '{') brace += 1;
+    else if (ch === '}' && brace > 0) brace -= 1;
+    else if (ch === sepChar && angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
+      parts.push(str.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = str.slice(start).trim();
+  if (tail || parts.length > 0) parts.push(tail);
+  return parts.filter((p) => p.length > 0);
+}
+
+export function splitTopLevelCommas(str) {
+  return splitTopLevelBy(str, ',');
+}
+
+export function findTopLevelChar(str, targetChar) {
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  for (let i = 0; i < str.length; i++) {
+    const skipped = skipStringOrComment(str, i);
+    if (skipped !== i) {
+      i = skipped - 1;
+      continue;
+    }
+    const ch = str[i];
+    if (ch === '=' && str[i + 1] === '>') {
+      i += 1;
+      continue;
+    }
+    if (ch === '<') angle += 1;
+    else if (ch === '>' && angle > 0) angle -= 1;
+    else if (ch === '(') paren += 1;
+    else if (ch === ')' && paren > 0) paren -= 1;
+    else if (ch === '[') bracket += 1;
+    else if (ch === ']' && bracket > 0) bracket -= 1;
+    else if (ch === '{') brace += 1;
+    else if (ch === '}' && brace > 0) brace -= 1;
+    else if (ch === targetChar && angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export function parseGenericTypeApp(typeStr) {
+  const s = String(typeStr ?? '').trim();
+  const id = readIdentAt(s, 0);
+  if (!id) return null;
+  const restStart = skipWsAndComments(s, id.end);
+  if (restStart >= s.length) {
+    return { base: id.value, typeArgs: [] };
+  }
+  if (s[restStart] === '<') {
+    const bal = readBalanced(s, restStart, '<', '>');
+    if (bal && skipWsAndComments(s, bal.end) >= s.length) {
+      return { base: id.value, typeArgs: splitTopLevelCommas(bal.inner) };
+    }
+  }
+  return null;
+}
+
+export function mangleGenericName(baseName, typeArgs) {
+  return `${baseName}__${typeArgs.map((a) => String(a).trim().replace(/[^A-Za-z0-9_]/g, '_')).join('__')}`;
+}
+
+function parseTypeParamList(raw) {
+  return splitTopLevelCommas(raw).map((tp) => {
+    const id = readIdentAt(tp, 0);
+    if (!id) return { name: tp.trim(), constraint: null };
+    let pos = skipWsAndComments(tp, id.end);
+    let constraint = null;
+    const kw = readIdentAt(tp, pos);
+    if (kw && kw.value === 'extends') {
+      pos = skipWsAndComments(tp, kw.end);
+      const eqIdx = findTopLevelChar(tp.slice(pos), '=');
+      constraint = (eqIdx >= 0 ? tp.slice(pos, pos + eqIdx) : tp.slice(pos)).trim();
+    }
+    return { name: id.value, constraint };
+  });
+}
+
+function parseDeclParams(raw) {
+  return splitTopLevelCommas(raw)
+    .map((p) => {
+      const cleaned = p.replace(/^(?:public|private|protected|readonly)\s+/g, '').trim();
+      const eqIdx = findTopLevelChar(cleaned, '=');
+      const withoutDefault = (eqIdx >= 0 ? cleaned.slice(0, eqIdx) : cleaned).trim();
+      const colon = findTopLevelChar(withoutDefault, ':');
+      if (colon < 0) return { name: withoutDefault.replace(/\?$/, '').trim(), type: 'i32' };
+      return {
+        name: withoutDefault.slice(0, colon).trim().replace(/\?$/, ''),
+        type: withoutDefault.slice(colon + 1).trim(),
+      };
+    })
+    .filter((p) => p.name && p.name !== 'this');
+}
+
+function parseClassBodyMembers(bodyText) {
+  const fields = [];
+  let ctorParams = [];
+  const methods = [];
+  const n = bodyText.length;
+  let i = 0;
+
+  while (i < n) {
+    i = skipWsAndComments(bodyText, i);
+    if (i >= n) break;
+    if (bodyText[i] === ';') {
+      i += 1;
+      continue;
+    }
+    if (bodyText[i] === '@') {
+      i += 1;
+      const dId = readIdentAt(bodyText, i);
+      if (dId) i = dId.end;
+      const ws = skipWsAndComments(bodyText, i);
+      if (bodyText[ws] === '(') {
+        const callB = readBalanced(bodyText, ws, '(', ')');
+        if (callB) i = callB.end;
+      }
+      continue;
+    }
+    const mods = new Set();
+    let id = readIdentAt(bodyText, i);
+    while (id && ['public', 'private', 'protected', 'readonly', 'static', 'override', 'abstract', 'get', 'set'].includes(id.value)) {
+      const after = skipWsAndComments(bodyText, id.end);
+      if (bodyText[after] === '(' || bodyText[after] === ':' || bodyText[after] === '=' || bodyText[after] === ';') {
+        break;
+      }
+      mods.add(id.value);
+      i = after;
+      id = readIdentAt(bodyText, i);
+    }
+    if (!id) {
+      i += 1;
+      continue;
+    }
+    const memberName = id.value;
+    i = skipWsAndComments(bodyText, id.end);
+
+    if (bodyText[i] === '<') {
+      const tp = readBalanced(bodyText, i, '<', '>');
+      if (tp) i = skipWsAndComments(bodyText, tp.end);
+    }
+
+    if (bodyText[i] === '(') {
+      const paren = readBalanced(bodyText, i, '(', ')');
+      if (!paren) break;
+      i = skipWsAndComments(bodyText, paren.end);
+      let retType = 'void';
+      if (bodyText[i] === ':') {
+        i = skipWsAndComments(bodyText, i + 1);
+        const retStart = i;
+        let angle = 0;
+        let par = 0;
+        let brk = 0;
+        while (i < n) {
+          const sk = skipStringOrComment(bodyText, i);
+          if (sk !== i) { i = sk; continue; }
+          if (bodyText[i] === '=' && bodyText[i + 1] === '>') { i += 2; continue; }
+          if (bodyText[i] === '<') angle += 1;
+          else if (bodyText[i] === '>' && angle > 0) angle -= 1;
+          else if (bodyText[i] === '(') par += 1;
+          else if (bodyText[i] === ')' && par > 0) par -= 1;
+          else if (bodyText[i] === '[') brk += 1;
+          else if (bodyText[i] === ']' && brk > 0) brk -= 1;
+          else if ((bodyText[i] === '{' || bodyText[i] === ';') && angle === 0 && par === 0 && brk === 0) break;
+          i += 1;
+        }
+        retType = bodyText.slice(retStart, i).trim() || 'void';
+      }
+      if (bodyText[i] === '{') {
+        const mb = readBalanced(bodyText, i, '{', '}');
+        if (!mb) break;
+        i = mb.end;
+      } else if (bodyText[i] === ';') {
+        i += 1;
+      }
+      if (memberName === 'constructor') {
+        ctorParams = parseDeclParams(paren.inner);
+      } else if (!mods.has('static') && !mods.has('get') && !mods.has('set')) {
+        methods.push({ name: memberName, params: parseDeclParams(paren.inner), returnType: retType });
+      }
+      continue;
+    }
+
+    if (bodyText[i] === '?' || bodyText[i] === '!') {
+      i = skipWsAndComments(bodyText, i + 1);
+    }
+    let fieldType = 'i32';
+    if (bodyText[i] === ':') {
+      i = skipWsAndComments(bodyText, i + 1);
+      const tStart = i;
+      let angle = 0;
+      let par = 0;
+      let brk = 0;
+      let brc = 0;
+      while (i < n) {
+        const sk = skipStringOrComment(bodyText, i);
+        if (sk !== i) { i = sk; continue; }
+        if (bodyText[i] === '=' && bodyText[i + 1] === '>') { i += 2; continue; }
+        if (bodyText[i] === '<') angle += 1;
+        else if (bodyText[i] === '>' && angle > 0) angle -= 1;
+        else if (bodyText[i] === '(') par += 1;
+        else if (bodyText[i] === ')' && par > 0) par -= 1;
+        else if (bodyText[i] === '[') brk += 1;
+        else if (bodyText[i] === ']' && brk > 0) brk -= 1;
+        else if (bodyText[i] === '{') brc += 1;
+        else if (bodyText[i] === '}' && brc > 0) brc -= 1;
+        else if ((bodyText[i] === '=' || bodyText[i] === ';') && angle === 0 && par === 0 && brk === 0 && brc === 0) break;
+        i += 1;
+      }
+      fieldType = bodyText.slice(tStart, i).trim() || 'i32';
+    }
+    if (bodyText[i] === '=') {
+      i += 1;
+      let par = 0;
+      let brk = 0;
+      let brc = 0;
+      while (i < n) {
+        const sk = skipStringOrComment(bodyText, i);
+        if (sk !== i) { i = sk; continue; }
+        if (bodyText[i] === '(') par += 1;
+        else if (bodyText[i] === ')' && par > 0) par -= 1;
+        else if (bodyText[i] === '[') brk += 1;
+        else if (bodyText[i] === ']' && brk > 0) brk -= 1;
+        else if (bodyText[i] === '{') brc += 1;
+        else if (bodyText[i] === '}' && brc > 0) brc -= 1;
+        else if (bodyText[i] === ';' && par === 0 && brk === 0 && brc === 0) break;
+        i += 1;
+      }
+    }
+    if (bodyText[i] === ';') i += 1;
+    if (!mods.has('static')) {
+      fields.push({ name: memberName, type: fieldType });
+    }
+  }
+  return { fields, ctorParams, methods };
+}
+
+/**
+ * Balanced top-level TypeScript declaration scanner.
+ * Parses nested `<...>` constraints, `extends`/`implements` clauses, generic & concrete
+ * functions/classes/interfaces, and exact source span ranges.
+ */
+export function scanTopLevelDecls(sourceText, moduleRel) {
+  const decls = [];
+  const n = sourceText.length;
+  let i = 0;
+  let braceDepth = 0;
+
+  while (i < n) {
+    i = skipWsAndComments(sourceText, i);
+    if (i >= n) break;
+    const ch = sourceText[i];
+    if (ch === '{') {
+      braceDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+      i += 1;
+      continue;
+    }
+    if (braceDepth !== 0) {
+      const sk = skipStringOrComment(sourceText, i);
+      i = sk !== i ? sk : i + 1;
+      continue;
+    }
+
+    const stmtStart = i;
+    const decorators = [];
+    while (i < n && sourceText[i] === '@') {
+      const decStart = i;
+      i += 1;
+      const dId = readIdentAt(sourceText, i);
+      if (!dId) break;
+      i = dId.end;
+      const ws = skipWsAndComments(sourceText, i);
+      if (sourceText[ws] === '(') {
+        const cb = readBalanced(sourceText, ws, '(', ')');
+        if (cb) i = cb.end;
+      }
+      decorators.push(sourceText.slice(decStart, i).trim());
+      i = skipWsAndComments(sourceText, i);
+    }
+
+    let exported = false;
+    let kw = readIdentAt(sourceText, i);
+    if (kw && kw.value === 'export') {
+      exported = true;
+      i = skipWsAndComments(sourceText, kw.end);
+      kw = readIdentAt(sourceText, i);
+      if (kw && kw.value === 'default') {
+        i = skipWsAndComments(sourceText, kw.end);
+        kw = readIdentAt(sourceText, i);
+      }
+    }
+
+    if (kw && kw.value === 'function') {
+      i = skipWsAndComments(sourceText, kw.end);
+      const nameId = readIdentAt(sourceText, i);
+      if (!nameId) {
+        i += 1;
+        continue;
+      }
+      i = skipWsAndComments(sourceText, nameId.end);
+      let typeParams = [];
+      if (sourceText[i] === '<') {
+        const tpBal = readBalanced(sourceText, i, '<', '>');
+        if (!tpBal) { i += 1; continue; }
+        typeParams = parseTypeParamList(tpBal.inner);
+        i = skipWsAndComments(sourceText, tpBal.end);
+      }
+      if (sourceText[i] !== '(') {
+        i += 1;
+        continue;
+      }
+      const pBal = readBalanced(sourceText, i, '(', ')');
+      if (!pBal) { i += 1; continue; }
+      const params = parseDeclParams(pBal.inner);
+      i = skipWsAndComments(sourceText, pBal.end);
+      let returnType = 'void';
+      if (sourceText[i] === ':') {
+        i = skipWsAndComments(sourceText, i + 1);
+        const rStart = i;
+        let ang = 0;
+        let par = 0;
+        let brk = 0;
+        while (i < n) {
+          const sk = skipStringOrComment(sourceText, i);
+          if (sk !== i) { i = sk; continue; }
+          if (sourceText[i] === '=' && sourceText[i + 1] === '>') { i += 2; continue; }
+          if (sourceText[i] === '<') ang += 1;
+          else if (sourceText[i] === '>' && ang > 0) ang -= 1;
+          else if (sourceText[i] === '(') par += 1;
+          else if (sourceText[i] === ')' && par > 0) par -= 1;
+          else if (sourceText[i] === '[') brk += 1;
+          else if (sourceText[i] === ']' && brk > 0) brk -= 1;
+          else if ((sourceText[i] === '{' || sourceText[i] === ';') && ang === 0 && par === 0 && brk === 0) break;
+          i += 1;
+        }
+        returnType = sourceText.slice(rStart, i).trim() || 'void';
+      }
+      if (sourceText[i] === '{') {
+        const bBal = readBalanced(sourceText, i, '{', '}');
+        if (!bBal) { i += 1; continue; }
+        decls.push({
+          kind: 'function',
+          name: nameId.value,
+          exported,
+          decorators,
+          moduleRel,
+          typeParams,
+          params,
+          returnType,
+          declStart: stmtStart,
+          declEnd: bBal.end,
+        });
+        i = bBal.end;
+        continue;
+      }
+      if (sourceText[i] === ';') i += 1;
+      continue;
+    }
+
+    if (kw && (kw.value === 'class' || kw.value === 'interface')) {
+      const declKind = kw.value;
+      i = skipWsAndComments(sourceText, kw.end);
+      const nameId = readIdentAt(sourceText, i);
+      if (!nameId) {
+        i += 1;
+        continue;
+      }
+      i = skipWsAndComments(sourceText, nameId.end);
+      let typeParams = [];
+      if (sourceText[i] === '<') {
+        const tpBal = readBalanced(sourceText, i, '<', '>');
+        if (!tpBal) { i += 1; continue; }
+        typeParams = parseTypeParamList(tpBal.inner);
+        i = skipWsAndComments(sourceText, tpBal.end);
+      }
+      const heritageStart = i;
+      let ang = 0;
+      let par = 0;
+      while (i < n) {
+        const sk = skipStringOrComment(sourceText, i);
+        if (sk !== i) { i = sk; continue; }
+        if (sourceText[i] === '<') ang += 1;
+        else if (sourceText[i] === '>' && ang > 0) ang -= 1;
+        else if (sourceText[i] === '(') par += 1;
+        else if (sourceText[i] === ')' && par > 0) par -= 1;
+        else if (sourceText[i] === '{' && ang === 0 && par === 0) break;
+        i += 1;
+      }
+      const heritage = sourceText.slice(heritageStart, i).trim();
+      if (sourceText[i] === '{') {
+        const bBal = readBalanced(sourceText, i, '{', '}');
+        if (!bBal) { i += 1; continue; }
+        const parsedBody = parseClassBodyMembers(bBal.inner);
+        decls.push({
+          kind: declKind,
+          name: nameId.value,
+          exported,
+          decorators,
+          moduleRel,
+          typeParams,
+          heritage,
+          fields: parsedBody.fields,
+          ctorParams: parsedBody.ctorParams,
+          methods: parsedBody.methods,
+          declStart: stmtStart,
+          declEnd: bBal.end,
+        });
+        i = bBal.end;
+        continue;
+      }
+      continue;
+    }
+
+    const sk = skipStringOrComment(sourceText, i);
+    if (sk !== i) {
+      i = sk;
+    } else if (kw) {
+      i = kw.end;
+    } else {
+      i += 1;
+    }
+  }
+  return decls;
+}
+
+export function extractConcreteExportedFunctions(sourceText, moduleRel = 'main.ts') {
+  const decls = scanTopLevelDecls(sourceText, moduleRel);
+  return [...new Set(
+    decls
+      .filter((d) => d.kind === 'function' && d.exported && d.typeParams.length === 0)
+      .map((d) => d.name),
+  )].sort();
+}
+
+/**
+ * Load `tsfg.project.json`, validate all entry paths & source compliance, and resolve the primary entry.
+ */
+export async function loadProjectManifestAndSources(projectDir) {
+  const manifestPath = path.join(projectDir, 'tsfg.project.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+
+  const resolvedRoot = path.resolve(projectDir);
+  const sources = [];
+  const seenRel = new Set();
+  for (const rel of manifest.entries ?? []) {
+    const normRel = rel.replace(/\\/g, '/');
+    if (seenRel.has(normRel)) continue;
+    seenRel.add(normRel);
+    const abs = path.resolve(projectDir, rel);
+    if (!abs.startsWith(resolvedRoot + path.sep)) {
+      throw new TypeError(`r12-path-escape: entry '${rel}' escapes project root`);
+    }
+    const text = await readFile(abs, 'utf8');
+    const diags = checkSourceTsfgCompliance(rel, text);
+    if (diags.length > 0) {
+      throw new TypeError(`r12-build-diagnostics: ${diags.map((d) => `${d.code}@${d.file}:${d.line}`).join(', ')}`);
+    }
+    sources.push({ rel: normRel, abs, sha256: sha256(Buffer.from(text, 'utf8')), text });
+  }
+
+  let primarySource = sources[0] ?? null;
+  if (manifest.entryFile) {
+    const want = manifest.entryFile.replace(/\\/g, '/');
+    const found = sources.find((s) => s.rel === want);
+    if (!found) {
+      throw new TypeError(`r12-entry-missing: entryFile '${manifest.entryFile}' not found in manifest.entries`);
+    }
+    primarySource = found;
+  }
+
+  return { manifest, sources, primarySource };
+}

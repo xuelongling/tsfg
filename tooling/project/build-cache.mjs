@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: MIT
+// Content-Addressed Incremental Project Build Cache & Orchestrator (`buildTsfgProject`).
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { canonical, sha256, WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
+import { emitAbiArtifact } from '../../compiler/abi.mjs';
+import { generateTsDeclarations, generateZigBindings } from '../../compiler/bindgen.mjs';
+import { compileTsFilesToCoreAndR05 } from '../../compiler/ts-driver.mjs';
+import { compileTsToWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
+import {
+  analyzeQueryConflictGraph,
+  compileComponentSchemas,
+  emitEcsTmeta,
+  extractEcsFromTsSource,
+} from '../../compiler/ecs-query-compiler.mjs';
+import { encodeDialectToR05Bytecode } from '../diff-platform/generator.mjs';
+import {
+  extractConcreteExportedFunctions,
+  loadProjectManifestAndSources,
+} from './manifest.mjs';
+import { buildCombinedPackageDts } from './hir-materializer.mjs';
+import {
+  compileSourcesToTsfgHirV1,
+  extractGenericHirTemplates,
+} from './generic-templates.mjs';
+import {
+  loadProjectDependencies,
+  prepareConcreteCompilationUnit,
+  rewriteBareDepPaths,
+} from './dependency-graph.mjs';
+import { sealLocalPackage } from './packager.mjs';
+
+export function computeProjectBuildKey({
+  manifest,
+  primarySource,
+  effectiveComponents,
+  effectiveSystems,
+  compileRealTs,
+  sources,
+  loadedDeps,
+}) {
+  return sha256(
+    Buffer.from(
+      canonical({
+        manifest: {
+          name: manifest.name,
+          version: manifest.version,
+          entryFile: primarySource?.rel ?? null,
+          entryFunction: manifest.entryFunction ?? null,
+          components: effectiveComponents,
+          systems: effectiveSystems,
+          abiFunctions: manifest.abiFunctions ?? [],
+          irProgram: manifest.irProgram ?? null,
+          compileRealTs,
+        },
+        sources: [...sources]
+          .sort((a, b) => a.rel.localeCompare(b.rel))
+          .map((s) => ({ rel: s.rel, sha256: s.sha256 })),
+        deps: loadedDeps.map((d) => ({
+          name: d.name,
+          digest: d.digest,
+          abiHash: d.abiHash,
+          exports: d.exports,
+          genericTemplates: d.genericTemplates,
+        })),
+        target: WINDOWS_X64_TARGET,
+      }),
+    ),
+  );
+}
+
+export async function readBuildCache(cacheFile, buildKey) {
+  try {
+    const cached = JSON.parse(await readFile(cacheFile, 'utf8'));
+    if (cached.buildKey !== buildKey) return null;
+    return {
+      abiBytes: Buffer.from(cached.abiBase64, 'base64'),
+      abiHash: cached.abiHash,
+      tmetaBytes: Buffer.from(cached.tmetaBase64, 'base64'),
+      bytecodeBytes: Buffer.from(cached.bytecodeBase64, 'base64'),
+      tpkgBytes: Buffer.from(cached.tpkgBase64, 'base64'),
+      zigBindings: cached.zigBindings,
+      dtsDeclarations: cached.dtsDeclarations,
+      conflictGraph: cached.conflictGraph,
+      compiledExports: cached.compiledExports ?? [],
+      exportIndices: cached.exportIndices ?? {},
+      genericTemplates: cached.genericTemplates ?? [],
+      hirProgram: cached.hirProgram ?? null,
+      usedRealTsPipeline: Boolean(cached.usedRealTsPipeline),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function writeBuildCache(cacheFile, buildKey, outputs) {
+  await writeFile(
+    cacheFile,
+    canonical({
+      buildKey,
+      abiBase64: outputs.abiBytes.toString('base64'),
+      abiHash: outputs.abiHash,
+      tmetaBase64: outputs.tmetaBytes.toString('base64'),
+      bytecodeBase64: outputs.bytecodeBytes.toString('base64'),
+      tpkgBase64: outputs.tpkgBytes.toString('base64'),
+      zigBindings: outputs.zigBindings,
+      dtsDeclarations: outputs.dtsDeclarations,
+      conflictGraph: outputs.conflictGraph,
+      compiledExports: outputs.compiledExports,
+      exportIndices: outputs.exportIndices,
+      genericTemplates: outputs.genericTemplates,
+      hirProgram: outputs.hirProgram,
+      usedRealTsPipeline: outputs.usedRealTsPipeline,
+    }),
+    'utf8',
+  );
+}
+
+/**
+ * Build a tsfg project from `tsfg.project.json` with deterministic incremental caching.
+ * Clean build and incremental build ALWAYS produce byte-identical artifacts.
+ */
+export async function buildTsfgProject(projectDir, opts = {}) {
+  const outDir = opts.outDir ?? path.join(projectDir, 'dist');
+  const cacheDir = opts.cacheDir ?? path.join(projectDir, '.tsfg-cache');
+
+  const { manifest, sources, primarySource } = await loadProjectManifestAndSources(projectDir);
+  const {
+    loadedDeps,
+    loadedPkgRecords,
+    depHirVirtualFiles,
+    depRewriteSpecs,
+  } = await loadProjectDependencies(projectDir, manifest);
+
+  const combinedSource = sources.map((s) => s.text).join('\n');
+  const extractedEcs = extractEcsFromTsSource(combinedSource);
+  const effectiveComponents = manifest.components ?? extractedEcs.components;
+  const effectiveSystems = manifest.systems ?? extractedEcs.systems;
+  const compileRealTs = !manifest.irProgram && sources.length > 0;
+
+  const buildKey = computeProjectBuildKey({
+    manifest,
+    primarySource,
+    effectiveComponents,
+    effectiveSystems,
+    compileRealTs,
+    sources,
+    loadedDeps,
+  });
+
+  await mkdir(outDir, { recursive: true });
+  await mkdir(cacheDir, { recursive: true });
+  const cacheFile = path.join(cacheDir, `${buildKey.slice(7, 23)}.json`);
+
+  /** @type {any} */
+  let outputs = opts.clean ? null : await readBuildCache(cacheFile, buildKey);
+  const cacheHit = outputs !== null;
+
+  if (!outputs) {
+    const schemas = compileComponentSchemas(effectiveComponents);
+    const conflictGraph = analyzeQueryConflictGraph(effectiveSystems, schemas);
+
+    const abiArtifact = emitAbiArtifact({
+      moduleId: sha256(Buffer.from(`mod:${manifest.name}`)),
+      types: schemas.map((c) => ({
+        kind: 'struct',
+        name: c.name,
+        fields: c.fields.map((f) => ({ name: f.name, type: f.type })),
+      })),
+      functions: manifest.abiFunctions ?? [
+        { name: 'step_frame', params: [{ name: 'dt_ms', type: 'i32' }, { name: 'flags', type: 'i32' }], returnType: 'i32' },
+      ],
+    });
+    const abiHash = abiArtifact.payload.abiHash;
+    const tmetaArtifact = emitEcsTmeta(schemas, conflictGraph, { abiHash });
+    const zigBindings = generateZigBindings(abiArtifact.payload);
+    const baseDts = generateTsDeclarations(abiArtifact.payload);
+
+    let bytecodeBytes;
+    let compiledExports = [];
+    let exportIndices = {};
+    let usedRealTsPipeline = false;
+    let hirProgram = null;
+    let genericTemplates = [];
+
+    if (compileRealTs) {
+      const hirSources = sources.map((s) => ({ ...s, text: rewriteBareDepPaths(s.text, s.rel, depRewriteSpecs) }));
+      const rootVirtualPath = `/src/${primarySource.rel}`;
+      const hirFiles = [
+        ...hirSources.map((s) => ({ path: `/src/${s.rel}`, content: s.text })),
+        ...depHirVirtualFiles,
+      ];
+
+      const hirResp = compileSourcesToTsfgHirV1(hirFiles, {
+        rootFile: rootVirtualPath,
+        frontendExe: opts.frontendExe,
+      });
+      if (hirResp.status !== 'ok' || !hirResp.program) {
+        const msg = (hirResp.diagnostics ?? []).map((d) => `${d.code}:${d.message}`).join('; ')
+          || `status=${hirResp.status ?? 'unknown'}`;
+        throw new TypeError(`r12-hir-typecheck-failed: ${msg}`);
+      }
+      hirProgram = hirResp.program;
+
+      genericTemplates = extractGenericHirTemplates(hirSources, { frontendExe: opts.frontendExe });
+
+      const unit = prepareConcreteCompilationUnit({
+        manifest,
+        sources,
+        primarySource,
+        loadedPkgRecords,
+        genericTemplates,
+        rootVirtualPath,
+      });
+
+      const compiled = compileTsFilesToCoreAndR05(unit.files, {
+        rootFile: rootVirtualPath,
+        entries: unit.entryNames,
+        entry: unit.entryNames[0],
+        abiHash,
+        moduleId: sha256(Buffer.from(`mod:${manifest.name}`)),
+        staticSchemaHash: tmetaArtifact.payload.reflectionDigest,
+        optimize: opts.profile === 'release',
+      });
+
+      bytecodeBytes = compiled.bytes;
+      compiledExports = [...compiled.exportsByName.keys()].sort();
+      exportIndices = Object.fromEntries([...compiled.exportsByName.entries()].sort((a, b) => a[0].localeCompare(b[0])));
+      usedRealTsPipeline = true;
+    } else {
+      const irProg = manifest.irProgram ?? {
+        name: 'step_frame',
+        returnType: 'i32',
+        ops: [
+          { op: 'tsfg.fuel' },
+          { op: 'tsfg.add_i32', result: 'r0', operands: ['a', 'b'] },
+          { op: 'tsfg.return', operands: ['r0'] },
+        ],
+      };
+      const bcMod = {
+        abiHash,
+        functions: [
+          {
+            functionId: sha256(Buffer.from(`fn:${manifest.name}:${irProg.name}`)),
+            name: irProg.name,
+            returnType: irProg.returnType,
+            params: [{ name: 'a', type: irProg.returnType }, { name: 'b', type: irProg.returnType }],
+            ops: irProg.ops[0]?.op === 'tsfg.fuel' ? irProg.ops : [{ op: 'tsfg.fuel' }, ...irProg.ops],
+          },
+        ],
+      };
+      bytecodeBytes = encodeDialectToR05Bytecode(bcMod);
+      compiledExports = [irProg.name];
+      exportIndices = { [irProg.name]: 0 };
+    }
+
+    const dtsDeclarations = buildCombinedPackageDts(baseDts, hirProgram, genericTemplates);
+
+    const pkg = sealLocalPackage({
+      name: manifest.name,
+      version: manifest.version,
+      abiHash,
+      abiBytes: abiArtifact.bytes,
+      tmetaBytes: tmetaArtifact.bytes,
+      bytecodeBytes,
+      exports: [...new Set([...compiledExports, ...genericTemplates.map((t) => t.name), ...schemas.map((s) => s.name)])],
+      zigBindings,
+      dtsDeclarations,
+      hirProgram,
+      genericTemplates,
+    });
+
+    outputs = {
+      abiBytes: abiArtifact.bytes,
+      abiHash,
+      tmetaBytes: tmetaArtifact.bytes,
+      bytecodeBytes,
+      tpkgBytes: pkg.bytes,
+      zigBindings,
+      dtsDeclarations,
+      conflictGraph,
+      compiledExports,
+      exportIndices,
+      genericTemplates,
+      hirProgram,
+      usedRealTsPipeline,
+    };
+
+    await writeBuildCache(cacheFile, buildKey, outputs);
+  }
+
+  const paths = {
+    abiPath: path.join(outDir, `${manifest.name}.tsfgabi`),
+    tmetaPath: path.join(outDir, `${manifest.name}.tmeta`),
+    bytecodePath: path.join(outDir, `${manifest.name}.tbc`),
+    tpkgPath: path.join(outDir, `${manifest.name}.tpkg`),
+    zigBindingsPath: path.join(outDir, `${manifest.name}_abi.zig`),
+    dtsPath: path.join(outDir, `${manifest.name}.d.ts`),
+    aotPath: null,
+    pdbPath: null,
+  };
+  await Promise.all([
+    writeFile(paths.abiPath, outputs.abiBytes),
+    writeFile(paths.tmetaPath, outputs.tmetaBytes),
+    writeFile(paths.bytecodePath, outputs.bytecodeBytes),
+    writeFile(paths.tpkgPath, outputs.tpkgBytes),
+    writeFile(paths.zigBindingsPath, outputs.zigBindings, 'utf8'),
+    writeFile(paths.dtsPath, outputs.dtsDeclarations, 'utf8'),
+  ]);
+
+  let aotArtifact = null;
+  if ((opts.emitAot || manifest.emitAot) && primarySource) {
+    const detectedExports = extractConcreteExportedFunctions(primarySource.text, primarySource.rel);
+    const entryNames = manifest.entryFunction
+      ? [manifest.entryFunction]
+      : detectedExports.length > 0
+        ? detectedExports
+        : ['main'];
+    const aotMode = opts.aotMode ?? manifest.aotMode ?? 'exe';
+    aotArtifact = await compileTsToWindowsAot(primarySource.abs, {
+      isFile: true,
+      entries: entryNames,
+      entry: entryNames[0],
+      mode: aotMode,
+      profile: opts.profile ?? 'release',
+      tag: manifest.name,
+      outDir,
+      outPath: path.join(outDir, `${manifest.name}.${aotMode}`),
+      emitPdb: true,
+    });
+    paths.aotPath = aotArtifact.outPath;
+    paths.pdbPath = aotArtifact.pdbPath;
+  }
+
+  const outputDigest = sha256(
+    Buffer.concat([
+      outputs.abiBytes,
+      outputs.tmetaBytes,
+      outputs.bytecodeBytes,
+      outputs.tpkgBytes,
+      Buffer.from(outputs.zigBindings, 'utf8'),
+    ]),
+  );
+
+  return {
+    aotArtifact,
+    buildKey,
+    cacheHit,
+    loadedDeps,
+    outputDigest,
+    outputs,
+    paths,
+  };
+}

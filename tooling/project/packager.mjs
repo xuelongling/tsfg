@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+// Standalone Precompiled `.tpkg` Archive Sealer & Verifier.
+import { canonical, contractSetId, sha256, WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
+import { validateAbiArtifact } from '../../compiler/abi.mjs';
+import { validateTmetaArtifact } from '../../compiler/protocols.mjs';
+
+/**
+ * Seal a standalone precompiled `.tpkg` archive containing `.tbc`, `.tmeta`, `.tsfgabi`,
+ * `.d.ts`, concrete `tsfg.hir.v1` HIR, AND generic HIR templates (consumable completely
+ * detached after original `.ts` sources are deleted).
+ */
+export function sealLocalPackage(pkgSpec) {
+  const genericTemplates = [...(pkgSpec.genericTemplates ?? [])].sort((a, b) => a.name.localeCompare(b.name));
+  const genericTemplatesDigest = sha256(Buffer.from(canonical(genericTemplates), 'utf8'));
+  const payload = {
+    abiBase64: Buffer.from(pkgSpec.abiBytes).toString('base64'),
+    abiHash: pkgSpec.abiHash,
+    bytecodeBase64: Buffer.from(pkgSpec.bytecodeBytes).toString('base64'),
+    contractSetId: contractSetId(),
+    dtsDeclarations: pkgSpec.dtsDeclarations,
+    exports: [...new Set(pkgSpec.exports ?? [])].sort(),
+    format: 'tsfg.package',
+    formatVersion: 1,
+    genericTemplates,
+    genericTemplatesDigest,
+    hirProgram: pkgSpec.hirProgram ?? null,
+    name: pkgSpec.name,
+    target: WINDOWS_X64_TARGET,
+    tmetaBase64: Buffer.from(pkgSpec.tmetaBytes).toString('base64'),
+    version: pkgSpec.version,
+    zigBindings: pkgSpec.zigBindings,
+  };
+  const payloadText = canonical(payload);
+  const digest = sha256(Buffer.from(payloadText, 'utf8'));
+  const envelope = {
+    digest,
+    family: 'tsfg.package',
+    payload: payloadText,
+    version: 1,
+  };
+  return {
+    bytes: Buffer.from(canonical(envelope), 'utf8'),
+    digest,
+    payload,
+  };
+}
+
+/**
+ * Load & strictly verify a local precompiled `.tpkg` archive completely detached from source files.
+ */
+export function loadLocalPackage(rawBytes, expected = {}) {
+  let env;
+  try {
+    env = JSON.parse(Buffer.from(rawBytes).toString('utf8'));
+  } catch {
+    throw new TypeError('r12-tpkg-malformed: invalid JSON envelope');
+  }
+  if (env.family !== 'tsfg.package' || env.version !== 1 || typeof env.payload !== 'string') {
+    throw new TypeError('r12-tpkg-version: unsupported .tpkg format or version');
+  }
+  const actualDigest = sha256(Buffer.from(env.payload, 'utf8'));
+  if (actualDigest !== env.digest) {
+    throw new TypeError(`r12-tpkg-tampered: digest mismatch (${actualDigest} !== ${env.digest})`);
+  }
+  const payload = JSON.parse(env.payload);
+  if (payload.target?.target !== WINDOWS_X64_TARGET.target) {
+    throw new TypeError(`r12-tpkg-target: incompatible target ${payload.target?.target}`);
+  }
+  if (expected.contractSetId && payload.contractSetId !== expected.contractSetId) {
+    throw new TypeError('r12-tpkg-contract-set: incompatible contractSetId');
+  }
+  if (expected.abiHash && payload.abiHash !== expected.abiHash) {
+    throw new TypeError('r12-tpkg-abi-mismatch: incompatible ABI hash');
+  }
+
+  const abiBytes = Buffer.from(payload.abiBase64, 'base64');
+  const tmetaBytes = Buffer.from(payload.tmetaBase64, 'base64');
+  const bytecodeBytes = Buffer.from(payload.bytecodeBase64, 'base64');
+  validateAbiArtifact(abiBytes, { abiHash: payload.abiHash });
+  validateTmetaArtifact(tmetaBytes, { abiHash: payload.abiHash });
+  if (bytecodeBytes.subarray(0, 8).toString('ascii') !== 'TSFGR05B') {
+    throw new TypeError('r12-tpkg-bad-bytecode: invalid TSFGR05B magic inside package');
+  }
+
+  const genericTemplates = Array.isArray(payload.genericTemplates) ? payload.genericTemplates : [];
+  if (payload.genericTemplatesDigest) {
+    const actualTmplDigest = sha256(Buffer.from(canonical(genericTemplates), 'utf8'));
+    if (actualTmplDigest !== payload.genericTemplatesDigest) {
+      throw new TypeError('r12-tpkg-tampered: genericTemplatesDigest mismatch');
+    }
+  }
+  for (const tmpl of genericTemplates) {
+    if (!tmpl.name || !tmpl.hirTemplate || !Array.isArray(tmpl.typeParams)) {
+      throw new TypeError(`r12-tpkg-generic-invalid: malformed generic HIR template '${tmpl?.name}'`);
+    }
+  }
+
+  return {
+    abiBytes,
+    abiHash: payload.abiHash,
+    bytecodeBytes,
+    digest: env.digest,
+    dtsDeclarations: payload.dtsDeclarations,
+    exports: payload.exports,
+    genericTemplates,
+    hirProgram: payload.hirProgram ?? null,
+    name: payload.name,
+    tmetaBytes,
+    version: payload.version,
+    zigBindings: payload.zigBindings,
+  };
+}

@@ -3,11 +3,11 @@
 // (`--tsfg-unified-v1 --emit=bytecode`) -> Verified `TSFGR05B` v3 Bytecode -> Zig R05 VM Driver.
 // Zero regex AST scraping and zero `ts-canonical-lower.mjs` on the production path.
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { inspectTbcBytecode } from '../tooling/debugger/inspector-debugger.mjs';
+import { inspectTbcBytecode } from '../tooling/debugger/tbc-disasm.mjs';
 import {
   REPO_ROOT,
   resolveCoreIrExe,
@@ -32,58 +32,44 @@ export function checkTsfgForbiddenSyntax(filePath, _sourceText = '') {
 
 /**
  * Discover relative `.ts` imports transitively from a root `.ts` file on disk
- * so multi-module TypeScript projects compile cleanly through the Go TypeScript frontend.
+ * using the official Go TypeScript 7.0.2 AST frontend (`tsfg-frontend.exe --tsfg-module-graph-v1`).
+ * Preserves exact tsfg diagnostics (`r01-forbid-js-file`, `r01-forbid-js-import`,
+ * `r05-module-escape`, `r05-module-not-found`) without regex source scraping.
  */
-export function collectTsModuleGraphFromDisk(rootAbsPath, projectRoot = path.dirname(rootAbsPath)) {
+export function collectTsModuleGraphFromDisk(rootAbsPath, projectRoot = path.dirname(rootAbsPath), opts = {}) {
   const normRoot = path.resolve(projectRoot);
-  const visited = new Map(); // virtualPath -> { virtualPath, absPath, content }
-  const importOrder = [];
-
-  const toVirtual = (absPath) => {
-    const rel = path.relative(normRoot, absPath).replaceAll('\\', '/');
-    if (rel.startsWith('..') || path.isAbsolute(rel)) {
-      throw new TypeError(`r05-module-escape: imported module '${absPath}' escapes project root '${normRoot}'`);
-    }
-    return `/src/${rel}`;
-  };
-
-  const resolveImport = (fromAbs, spec) => {
-    if (/\.(?:m?js|cjs)$/i.test(spec)) {
-      throw new TypeError(`r01-forbid-js-import: JS module import '${spec}' is forbidden in tsfg`);
-    }
-    if (!spec.startsWith('./') && !spec.startsWith('../')) return null;
-    const base = path.resolve(path.dirname(fromAbs), spec);
-    const candidates = spec.endsWith('.ts')
-      ? [base]
-      : [`${base}.ts`, path.join(base, 'index.ts')];
-    for (const c of candidates) {
-      if (existsSync(c)) return c;
-    }
-    throw new TypeError(`r05-module-not-found: cannot resolve import '${spec}' from '${fromAbs}'`);
-  };
-
-  const visit = (absPath) => {
-    const resolved = path.resolve(absPath);
-    const vpath = toVirtual(resolved);
-    if (visited.has(vpath)) return;
-    const content = readFileSync(resolved, 'utf8');
-    visited.set(vpath, { virtualPath: vpath, absPath: resolved, content });
-
-    const stripped = content.replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
-    const re = /\b(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g;
-    let m;
-    while ((m = re.exec(stripped)) !== null) {
-      const targetAbs = resolveImport(resolved, m[1]);
-      if (targetAbs) visit(targetAbs);
-    }
-    importOrder.push(vpath);
-  };
-
-  visit(rootAbsPath);
+  const normRootFile = path.resolve(rootAbsPath);
+  const frontendExe = resolveFrontendExe(opts.frontend);
+  const req = { projectRoot: normRoot, rootFile: normRootFile };
+  const fe = spawnSync(frontendExe, ['--tsfg-module-graph-v1'], {
+    input: Buffer.from(JSON.stringify(req), 'utf8'),
+    windowsHide: true,
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (fe.error) {
+    throw new Error(`r05-frontend-spawn: ${fe.error.message}`);
+  }
+  const rawStdout = fe.stdout.toString('utf8').replace(/^\uFEFF/, '').trim();
+  if (fe.status !== 0 && !rawStdout) {
+    throw new Error(`r05-frontend-reject: ${fe.stderr.toString('utf8').trim() || `exit ${fe.status}`}`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawStdout);
+  } catch (e) {
+    throw new Error(
+      `r05-frontend-parse: invalid JSON from tsfg-frontend --tsfg-module-graph-v1 (${e.message}): ${fe.stderr.toString('utf8').trim()}`,
+    );
+  }
+  if (parsed.status !== 'ok') {
+    const code = parsed.code || 'r05-module-graph-error';
+    const message = parsed.message || fe.stderr.toString('utf8').trim() || 'unknown module graph error';
+    throw Object.assign(new TypeError(`${code}: ${message}`), { code });
+  }
   return {
-    rootVirtualPath: toVirtual(path.resolve(rootAbsPath)),
-    files: [...visited.values()],
-    importOrder,
+    rootVirtualPath: parsed.rootVirtualPath,
+    files: Array.isArray(parsed.files) ? parsed.files : [],
+    importOrder: Array.isArray(parsed.importOrder) ? parsed.importOrder : [],
   };
 }
 
@@ -95,29 +81,74 @@ export function detectR05VmSupportsV3() {
   return true;
 }
 
+/**
+ * Compute the latest modification timestamp across `runtime/build.zig` and all `.zig` sources
+ * under `runtime/` so editing any transitive runtime submodule invalidates stale binaries.
+ */
+export function latestRuntimeZigMtimeMs() {
+  const runtimeDir = path.join(REPO_ROOT, 'runtime');
+  if (!existsSync(runtimeDir)) return 0;
+  let latest = 0;
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.name === '.zig-cache' || entry.name === 'zig-out') continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile() && entry.name.endsWith('.zig')) {
+        try {
+          const mt = statSync(full).mtimeMs;
+          if (mt > latest) latest = mt;
+        } catch {
+          // ignore transient stat error
+        }
+      }
+    }
+  };
+  walk(runtimeDir);
+  return latest;
+}
+
+export function isRuntimeArtifactStale(artifactPath) {
+  if (!existsSync(artifactPath)) return true;
+  try {
+    return latestRuntimeZigMtimeMs() > statSync(artifactPath).mtimeMs;
+  } catch {
+    return true;
+  }
+}
+
 export async function ensureR05VmBinary(vmExePath = undefined, opts = {}) {
   const targetExe = resolveR05VmExe(vmExePath);
-  if (existsSync(targetExe) && !opts.forceRebuild) return targetExe;
+  if (!opts.forceRebuild && !isRuntimeArtifactStale(targetExe)) return targetExe;
   const zigExe = resolveZigExe(opts.zig);
+  const zigEnv = resolveZigCacheEnv();
+  const runtimeDir = path.join(REPO_ROOT, 'runtime');
   await mkdir(path.dirname(targetExe), { recursive: true });
-  const res = spawnSync(
-    zigExe,
-    [
-      'build-exe',
-      'tsfg-vm-cli.zig',
-      '-target', 'x86_64-windows-msvc',
-      '-mcpu', 'x86_64_v2',
-      '-O', 'ReleaseSafe',
-      '-fno-lto',
-      `-femit-bin=${targetExe}`,
-    ],
-    {
-      cwd: path.join(REPO_ROOT, 'runtime'),
-      windowsHide: true,
-      maxBuffer: 16 * 1024 * 1024,
-      env: resolveZigCacheEnv(),
-    },
-  );
+  const useBuildZig = existsSync(path.join(runtimeDir, 'build.zig')) && path.basename(targetExe) === 'tsfg-vm.exe';
+  const zigArgs = useBuildZig
+    ? [
+        'build',
+        '-Dflat=true',
+        '-Doptimize=ReleaseSafe',
+        '--prefix', path.dirname(targetExe),
+        ...(zigEnv.ZIG_LOCAL_CACHE_DIR ? ['--cache-dir', zigEnv.ZIG_LOCAL_CACHE_DIR] : []),
+      ]
+    : [
+        'build-exe',
+        'tsfg-vm-cli.zig',
+        '-target', 'x86_64-windows-msvc',
+        '-mcpu', 'x86_64_v2',
+        '-O', 'ReleaseSafe',
+        '-fno-lto',
+        `-femit-bin=${targetExe}`,
+      ];
+  const res = spawnSync(zigExe, zigArgs, {
+    cwd: runtimeDir,
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+    env: zigEnv,
+  });
   if (res.status !== 0) {
     throw new Error(`r05-driver: failed to build tsfg-vm.exe:\n${res.stderr.toString('utf8')}`);
   }
@@ -336,7 +367,11 @@ export function compileTsSourceToR05Bytecode(sourceText, opts = {}) {
   }
 
   if (opts.resolveImports && filePath && existsSync(filePath)) {
-    const graph = collectTsModuleGraphFromDisk(filePath, opts.projectRoot ?? path.dirname(filePath));
+    const graph = collectTsModuleGraphFromDisk(
+      filePath,
+      opts.projectRoot ?? path.dirname(filePath),
+      { frontend: opts.frontend },
+    );
     return compileTsFilesToCoreAndR05(
       graph.files.map((f) => ({ path: f.virtualPath, content: f.content })),
       { ...opts, rootFile: graph.rootVirtualPath },
