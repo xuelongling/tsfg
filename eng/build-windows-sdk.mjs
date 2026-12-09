@@ -7,13 +7,13 @@
 //   `tsfg-runtime.exe`, `tsfg-vm.exe`, and C/C++ host static/dynamic linking from an isolated
 //   directory with ZERO repository checkout and ZERO ambient Node.js / VS installation!
 import { createHash } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { canonical, contractSetId, sha256, WINDOWS_X64_TARGET } from '../compiler/tsfg-identity.mjs';
-import { ensureR05VmBinary } from '../compiler/ts-driver.mjs';
+import { ensureR05VmBinary, isRuntimeArtifactStale } from '../compiler/ts-driver.mjs';
 import {
   REPO_ROOT,
   resolveClangClExe,
@@ -142,17 +142,6 @@ int main(void) {
 }
 `;
 
-function isStale(outFile, srcFiles, forceRebuild = false) {
-  if (forceRebuild || !existsSync(outFile)) return true;
-  const files = Array.isArray(srcFiles) ? srcFiles : [srcFiles];
-  try {
-    const outMtime = statSync(outFile).mtimeMs;
-    return files.some((f) => existsSync(f) && statSync(f).mtimeMs > outMtime);
-  } catch {
-    return true;
-  }
-}
-
 async function ensureRuntimeBinaries(opts = {}) {
   const zigExe = resolveZigExe(opts.zig);
   const vmExe = await ensureR05VmBinary(opts.vmExe, opts);
@@ -161,61 +150,82 @@ async function ensureRuntimeBinaries(opts = {}) {
   const runtimeDll = resolveRuntimeDll(opts.runtimeDll);
   const runtimeImpLib = resolveRuntimeImpLib(opts.runtimeImpLib);
   const runtimePdb = runtimeDll.replace(/\.dll$/i, '.pdb');
+  const runtimeDir = path.join(REPO_ROOT, 'runtime');
+  const zigEnv = resolveZigCacheEnv();
 
-  const runtimeSources = [
-    path.join(REPO_ROOT, 'runtime', 'tsfg-runtime.zig'),
-    path.join(REPO_ROOT, 'runtime', 'tsfg-platform.zig'),
-    path.join(REPO_ROOT, 'runtime', 'tsfg-vm.zig'),
-    path.join(REPO_ROOT, 'runtime', 'tsfg-bytecode.zig'),
-    path.join(REPO_ROOT, 'runtime', 'tsfg-core-runtime.zig'),
-  ];
-  const runtimeCliSources = [
-    path.join(REPO_ROOT, 'runtime', 'tsfg-runtime-cli.zig'),
-    ...runtimeSources,
-  ];
+  const needsBuild =
+    opts.forceRebuild ||
+    isRuntimeArtifactStale(runtimeExe) ||
+    isRuntimeArtifactStale(runtimeLib) ||
+    isRuntimeArtifactStale(runtimeDll) ||
+    isRuntimeArtifactStale(runtimeImpLib);
 
-  if (isStale(runtimeExe, runtimeCliSources, opts.forceRebuild)) {
+  const sameOutDir =
+    path.dirname(runtimeExe) === path.dirname(runtimeLib) &&
+    path.dirname(runtimeExe) === path.dirname(runtimeDll) &&
+    path.dirname(runtimeExe) === path.dirname(runtimeImpLib) &&
+    path.basename(runtimeExe) === 'tsfg-runtime.exe' &&
+    path.basename(runtimeLib) === 'tsfg_runtime.lib' &&
+    path.basename(runtimeDll) === 'tsfg_runtime.dll' &&
+    path.basename(runtimeImpLib) === 'tsfg_runtime.dll.lib';
+
+  if (needsBuild && sameOutDir && existsSync(path.join(runtimeDir, 'build.zig'))) {
     await mkdir(path.dirname(runtimeExe), { recursive: true });
-    const r = spawnSync(
-      zigExe,
-      ['build-exe', 'tsfg-runtime-cli.zig', '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', `-femit-bin=${runtimeExe}`],
-      { cwd: path.join(REPO_ROOT, 'runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() },
-    );
-    if (r.status !== 0) throw new Error(`sdk: build tsfg-runtime.exe failed:\n${r.stderr.toString('utf8')}`);
-  }
-
-  if (isStale(runtimeLib, runtimeSources, opts.forceRebuild)) {
-    await mkdir(path.dirname(runtimeLib), { recursive: true });
-    const r = spawnSync(
-      zigExe,
-      ['build-lib', 'tsfg-runtime.zig', '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', `-femit-bin=${runtimeLib}`],
-      { cwd: path.join(REPO_ROOT, 'runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() },
-    );
-    if (r.status !== 0) throw new Error(`sdk: build tsfg_runtime.lib failed:\n${r.stderr.toString('utf8')}`);
-  }
-
-  if (
-    isStale(runtimeDll, runtimeSources, opts.forceRebuild) ||
-    isStale(runtimeImpLib, runtimeSources, opts.forceRebuild)
-  ) {
-    await mkdir(path.dirname(runtimeDll), { recursive: true });
-    await mkdir(path.dirname(runtimeImpLib), { recursive: true });
-    const r = spawnSync(
-      zigExe,
-      [
-        'build-lib',
-        'tsfg-runtime.zig',
-        '-dynamic',
-        '-target', 'x86_64-windows-msvc',
-        '-mcpu', 'x86_64_v2',
-        '-O', 'ReleaseSafe',
-        '-fno-lto',
-        `-femit-bin=${runtimeDll}`,
-        `-femit-implib=${runtimeImpLib}`,
-      ],
-      { cwd: path.join(REPO_ROOT, 'runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() },
-    );
-    if (r.status !== 0) throw new Error(`sdk: build tsfg_runtime.dll failed:\n${r.stderr.toString('utf8')}`);
+    const zigArgs = [
+      'build',
+      '-Dflat=true',
+      '--release=safe',
+      '--prefix', path.dirname(runtimeExe),
+      ...(zigEnv.ZIG_LOCAL_CACHE_DIR ? ['--cache-dir', zigEnv.ZIG_LOCAL_CACHE_DIR] : []),
+    ];
+    const r = spawnSync(zigExe, zigArgs, {
+      cwd: runtimeDir,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+      env: zigEnv,
+    });
+    if (r.status !== 0) {
+      throw new Error(`sdk: zig build runtime artifacts failed:\n${r.stderr.toString('utf8')}`);
+    }
+  } else if (needsBuild) {
+    if (opts.forceRebuild || isRuntimeArtifactStale(runtimeExe)) {
+      await mkdir(path.dirname(runtimeExe), { recursive: true });
+      const r = spawnSync(
+        zigExe,
+        ['build-exe', 'tsfg-runtime-cli.zig', '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', `-femit-bin=${runtimeExe}`],
+        { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
+      );
+      if (r.status !== 0) throw new Error(`sdk: build tsfg-runtime.exe failed:\n${r.stderr.toString('utf8')}`);
+    }
+    if (opts.forceRebuild || isRuntimeArtifactStale(runtimeLib)) {
+      await mkdir(path.dirname(runtimeLib), { recursive: true });
+      const r = spawnSync(
+        zigExe,
+        ['build-lib', 'tsfg-runtime.zig', '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', `-femit-bin=${runtimeLib}`],
+        { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
+      );
+      if (r.status !== 0) throw new Error(`sdk: build tsfg_runtime.lib failed:\n${r.stderr.toString('utf8')}`);
+    }
+    if (opts.forceRebuild || isRuntimeArtifactStale(runtimeDll) || isRuntimeArtifactStale(runtimeImpLib)) {
+      await mkdir(path.dirname(runtimeDll), { recursive: true });
+      await mkdir(path.dirname(runtimeImpLib), { recursive: true });
+      const r = spawnSync(
+        zigExe,
+        [
+          'build-lib',
+          'tsfg-runtime.zig',
+          '-dynamic',
+          '-target', 'x86_64-windows-msvc',
+          '-mcpu', 'x86_64_v2',
+          '-O', 'ReleaseSafe',
+          '-fno-lto',
+          `-femit-bin=${runtimeDll}`,
+          `-femit-implib=${runtimeImpLib}`,
+        ],
+        { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
+      );
+      if (r.status !== 0) throw new Error(`sdk: build tsfg_runtime.dll failed:\n${r.stderr.toString('utf8')}`);
+    }
   }
 
   return {
@@ -470,7 +480,12 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   await Promise.all([
     cp(path.join(REPO_ROOT, 'compiler'), path.join(sdkDir, 'compiler'), {
       recursive: true,
-      filter: (src) => !src.endsWith('.cpp') && !src.endsWith('.hpp') && !src.includes(`${path.sep}core-ir${path.sep}`),
+      filter: (src) =>
+        src !== path.join(REPO_ROOT, 'compiler', 'core-ir') &&
+        !src.includes(`${path.sep}core-ir${path.sep}`) &&
+        !src.endsWith('.cpp') &&
+        !src.endsWith('.hpp') &&
+        !src.endsWith('.h'),
     }),
     cp(path.join(REPO_ROOT, 'tooling'), path.join(sdkDir, 'tooling'), { recursive: true }),
     cp(path.join(REPO_ROOT, 'contracts'), path.join(sdkDir, 'contracts'), { recursive: true }),

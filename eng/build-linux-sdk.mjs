@@ -5,12 +5,13 @@
 //   audits ELF64 headers & dynamic dependencies (zero LLVM/Clang/Go/Node/MLIR imports in runtime),
 //   and emits a self-contained Linux x64 SDK layout with SPDX 2.3 SBOM, SHA-256 manifest, and Ed25519 provenance.
 import { createHash } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { canonical, contractSetId, LINUX_X64_TARGET, sha256 } from '../compiler/tsfg-identity.mjs';
+import { isRuntimeArtifactStale } from '../compiler/ts-driver.mjs';
 import {
   REPO_ROOT,
   resolveTempDir,
@@ -146,62 +147,55 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
   const runtimeExe = path.join(outRoot, 'tsfg-runtime');
   const frontendExe = path.join(outRoot, 'tsfg-frontend');
 
-  const isStale = (outFile, srcFiles) => {
-    if (opts.forceRebuild || !existsSync(outFile)) return true;
-    const files = Array.isArray(srcFiles) ? srcFiles : [srcFiles];
-    try {
-      const outMtime = statSync(outFile).mtimeMs;
-      return files.some((f) => statSync(f).mtimeMs > outMtime);
-    } catch {
-      return true;
+  const runtimeDir = path.join(REPO_ROOT, 'runtime');
+  const zigEnv = resolveZigCacheEnv();
+  const needsZigBuild =
+    opts.forceRebuild ||
+    isRuntimeArtifactStale(runtimeLib) ||
+    isRuntimeArtifactStale(vmExe) ||
+    isRuntimeArtifactStale(runtimeExe);
+
+  if (needsZigBuild && existsSync(path.join(runtimeDir, 'build.zig'))) {
+    const zigArgs = [
+      'build',
+      '-Dtarget=x86_64-linux-gnu',
+      '-Dflat=true',
+      '--release=safe',
+      '--prefix', outRoot,
+      ...(zigEnv.ZIG_LOCAL_CACHE_DIR ? ['--cache-dir', zigEnv.ZIG_LOCAL_CACHE_DIR] : []),
+    ];
+    const r = spawnSync(zigExe, zigArgs, {
+      cwd: runtimeDir,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+      env: zigEnv,
+    });
+    if (r.status !== 0) throw new Error(`linux-sdk: zig build runtime artifacts failed:\n${r.stderr.toString('utf8')}`);
+  } else if (needsZigBuild) {
+    if (opts.forceRebuild || isRuntimeArtifactStale(runtimeLib)) {
+      const r = spawnSync(
+        zigExe,
+        ['build-lib', 'tsfg-runtime.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeLib}`],
+        { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
+      );
+      if (r.status !== 0) throw new Error(`linux-sdk: build libtsfg_runtime.a failed:\n${r.stderr.toString('utf8')}`);
     }
-  };
-
-  if (
-    isStale(runtimeLib, [
-      path.join(REPO_ROOT, 'runtime', 'tsfg-runtime.zig'),
-      path.join(REPO_ROOT, 'runtime', 'tsfg-platform.zig'),
-      path.join(REPO_ROOT, 'runtime', 'tsfg-vm.zig'),
-    ])
-  ) {
-    const r = spawnSync(
-      zigExe,
-      ['build-lib', 'tsfg-runtime.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeLib}`],
-      { cwd: path.join(REPO_ROOT, 'runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() },
-    );
-    if (r.status !== 0) throw new Error(`linux-sdk: build libtsfg_runtime.a failed:\n${r.stderr.toString('utf8')}`);
-  }
-
-  if (
-    isStale(vmExe, [
-      path.join(REPO_ROOT, 'runtime', 'tsfg-vm-cli.zig'),
-      path.join(REPO_ROOT, 'runtime', 'tsfg-vm.zig'),
-      path.join(REPO_ROOT, 'runtime', 'tsfg-bytecode.zig'),
-      path.join(REPO_ROOT, 'runtime', 'tsfg-platform.zig'),
-    ])
-  ) {
-    const r = spawnSync(
-      zigExe,
-      ['build-exe', 'tsfg-vm-cli.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${vmExe}`],
-      { cwd: path.join(REPO_ROOT, 'runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() },
-    );
-    if (r.status !== 0) throw new Error(`linux-sdk: build tsfg-vm failed:\n${r.stderr.toString('utf8')}`);
-  }
-
-  if (
-    isStale(runtimeExe, [
-      path.join(REPO_ROOT, 'runtime', 'tsfg-runtime-cli.zig'),
-      path.join(REPO_ROOT, 'runtime', 'tsfg-runtime.zig'),
-      path.join(REPO_ROOT, 'runtime', 'tsfg-vm.zig'),
-      path.join(REPO_ROOT, 'runtime', 'tsfg-platform.zig'),
-    ])
-  ) {
-    const r = spawnSync(
-      zigExe,
-      ['build-exe', 'tsfg-runtime-cli.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${runtimeExe}`],
-      { cwd: path.join(REPO_ROOT, 'runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() },
-    );
-    if (r.status !== 0) throw new Error(`linux-sdk: build tsfg-runtime failed:\n${r.stderr.toString('utf8')}`);
+    if (opts.forceRebuild || isRuntimeArtifactStale(vmExe)) {
+      const r = spawnSync(
+        zigExe,
+        ['build-exe', 'tsfg-vm-cli.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${vmExe}`],
+        { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
+      );
+      if (r.status !== 0) throw new Error(`linux-sdk: build tsfg-vm failed:\n${r.stderr.toString('utf8')}`);
+    }
+    if (opts.forceRebuild || isRuntimeArtifactStale(runtimeExe)) {
+      const r = spawnSync(
+        zigExe,
+        ['build-exe', 'tsfg-runtime-cli.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${runtimeExe}`],
+        { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
+      );
+      if (r.status !== 0) throw new Error(`linux-sdk: build tsfg-runtime failed:\n${r.stderr.toString('utf8')}`);
+    }
   }
 
   if (!existsSync(frontendExe) || opts.forceRebuild) {
@@ -277,7 +271,12 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   await Promise.all([
     cp(path.join(REPO_ROOT, 'compiler'), path.join(sdkDir, 'compiler'), {
       recursive: true,
-      filter: (src) => !src.endsWith('.cpp') && !src.endsWith('.hpp') && !src.includes(`${path.sep}core-ir${path.sep}`),
+      filter: (src) =>
+        src !== path.join(REPO_ROOT, 'compiler', 'core-ir') &&
+        !src.includes(`${path.sep}core-ir${path.sep}`) &&
+        !src.endsWith('.cpp') &&
+        !src.endsWith('.hpp') &&
+        !src.endsWith('.h'),
     }),
     cp(path.join(REPO_ROOT, 'tooling'), path.join(sdkDir, 'tooling'), { recursive: true }),
     cp(path.join(REPO_ROOT, 'contracts'), path.join(sdkDir, 'contracts'), { recursive: true }),
