@@ -27,7 +27,7 @@ docs/plans/
 
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
-| 暂无进行中专项 | - | - | 新专项按下方规约建立于 [`active/`](active/README.md) |
+| Jai 工程特性吸收与安全增强（S1–S5） | 2026-12 | Phase 1–2 并行推进中 | [plan.md](active/2026-12-jai-enhancements/plan.md) / [progress.md](active/2026-12-jai-enhancements/progress.md) |
 
 ## 已归档专项（Archive）
 
