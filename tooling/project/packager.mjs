@@ -3,11 +3,28 @@
 import { canonical, contractSetId, sha256, WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
 import { validateAbiArtifact } from '../../compiler/abi.mjs';
 import { validateTmetaArtifact } from '../../compiler/protocols.mjs';
+import { extractExportEffectsFromHir } from './manifest.mjs';
+
+function normalizeExportEffects(rawMap, hirProgram) {
+  const src = rawMap && typeof rawMap === 'object' && !Array.isArray(rawMap)
+    ? rawMap
+    : extractExportEffectsFromHir(hirProgram);
+  /** @type {[string, string[]][]} */
+  const pairs = [];
+  for (const [k, v] of Object.entries(src ?? {})) {
+    if (!Array.isArray(v) || v.some((e) => typeof e !== 'string')) {
+      throw new TypeError(`r12-tpkg-effects-invalid: malformed exportEffects entry for '${k}'`);
+    }
+    pairs.push([k, [...new Set(v)].sort()]);
+  }
+  pairs.sort((a, b) => a[0].localeCompare(b[0]));
+  return Object.fromEntries(pairs);
+}
 
 /**
  * Seal a standalone precompiled `.tpkg` archive containing `.tbc`, `.tmeta`, `.tsfgabi`,
- * `.d.ts`, concrete `tsfg.hir.v1` HIR, AND generic HIR templates (consumable completely
- * detached after original `.ts` sources are deleted).
+ * `.d.ts`, concrete `tsfg.hir.v1` HIR, verified per-export effect sets, AND generic HIR templates
+ * (consumable completely detached after original `.ts` sources are deleted).
  */
 export function sealLocalPackage(pkgSpec) {
   const reflectionMode = pkgSpec.reflectionMode ?? 'full';
@@ -16,12 +33,14 @@ export function sealLocalPackage(pkgSpec) {
   }
   const genericTemplates = [...(pkgSpec.genericTemplates ?? [])].sort((a, b) => a.name.localeCompare(b.name));
   const genericTemplatesDigest = sha256(Buffer.from(canonical(genericTemplates), 'utf8'));
+  const exportEffects = normalizeExportEffects(pkgSpec.exportEffects, pkgSpec.hirProgram);
   const payload = {
     abiBase64: Buffer.from(pkgSpec.abiBytes).toString('base64'),
     abiHash: pkgSpec.abiHash,
     bytecodeBase64: Buffer.from(pkgSpec.bytecodeBytes).toString('base64'),
     contractSetId: contractSetId(),
     dtsDeclarations: pkgSpec.dtsDeclarations,
+    exportEffects,
     exports: [...new Set(pkgSpec.exports ?? [])].sort(),
     format: 'tsfg.package',
     formatVersion: 1,
@@ -99,12 +118,15 @@ export function loadLocalPackage(rawBytes, expected = {}) {
     }
   }
 
+  const exportEffects = normalizeExportEffects(payload.exportEffects, payload.hirProgram);
+
   return {
     abiBytes,
     abiHash: payload.abiHash,
     bytecodeBytes,
     digest: env.digest,
     dtsDeclarations: payload.dtsDeclarations,
+    exportEffects,
     exports: payload.exports,
     genericTemplates,
     hirProgram: payload.hirProgram ?? null,

@@ -29,11 +29,18 @@ void FnLowerer::emitStoreToLValue(const HirExpr *lhs, BoxedVal v) {
       mb.callVoid("tsfg_rt_obj_set_ref", {engArg, objPtr, mb.cI32(lhs->fieldIndex), child});
     }
   } else if (lhs->kind == "elem_get") {
+    const HirExpr *idxExpr = !lhs->args.empty() ? lhs->args[0].get() : lhs->right.get();
+    if (const auto *elided = findElidedViewAccess(lhs->receiver.get(), idxExpr)) {
+      LocalSlot vSlot = rootVal(v);
+      BoxedVal idx = lowerExpr(idxExpr);
+      emitElidedSpanSet(*elided, mb.payToI32(idx.pay), loadSlot(vSlot), lhs->type);
+      return;
+    }
     LocalSlot vSlot, recvSlot;
     vSlot = rootVal(v);
     BoxedVal recv = lowerExpr(lhs->receiver.get());
     recvSlot = rootVal(recv);
-    BoxedVal idx = lowerExpr(!lhs->args.empty() ? lhs->args[0].get() : lhs->right.get());
+    BoxedVal idx = lowerExpr(idxExpr);
     auto idx32 = mb.payToI32(idx.pay);
     {
       v = loadSlot(vSlot);
@@ -116,6 +123,7 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
       storeSlot(slot, initV);
       scopes.back()[s.name] = slot;
     }
+    recordLocalBinding(s.name, s.type, !s.mutableVar, s.captured || s.envSlot >= 0, s.expr.get());
     return;
   }
   if (s.kind == "expr") {
@@ -208,6 +216,9 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
   }
   if (s.kind == "while" || s.kind == "for" || s.kind == "do_while") {
     auto loopLabels = takeLoopLabels(s.label);
+    if (s.kind == "for" && tryLowerUnitStrideForLoop(s, loopLabels)) {
+      return;
+    }
     pushScope();
     if (s.kind == "for" && s.freshEnv) emitCloneOwnEnv();
     if (s.kind == "for" && s.init) lowerStmt(*s.init);
@@ -361,7 +372,7 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     return;
   }
   if (s.kind == "switch") {
-    BoxedVal disc = lowerExpr(s.expr.get());
+    LocalSlot discSlot = rootVal(lowerExpr(s.expr.get()), s.expr ? s.expr->type : "");
     auto *endB = createBlock();
     std::vector<std::string> swLabels;
     if (!s.label.empty()) swLabels.push_back(s.label);
@@ -372,7 +383,7 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     for (size_t i = 0; i < s.cases.size(); ++i) {
       if (!s.cases[i].test) { defBlk = caseBlks[i]; continue; }
       BoxedVal tv = lowerExpr(s.cases[i].test.get());
-      auto eq = toCondI1(emitBinary("===", "bool", s.expr ? s.expr->type : "", s.cases[i].test->type, disc, tv));
+      auto eq = toCondI1(emitBinary("===", "bool", s.expr ? s.expr->type : "", s.cases[i].test->type, loadSlot(discSlot), tv));
       auto *nextCmp = createBlock();
       mlir::cf::CondBranchOp::create(mb.b, loc(), eq, caseBlks[i], nextCmp);
       mb.b.setInsertionPointToStart(nextCmp);
@@ -603,6 +614,10 @@ bool FnLowerer::build() {
       mlir::cf::BranchOp::create(mb.b, loc(), afterB);
       mb.b.setInsertionPointToStart(afterB);
       scopes.back()[fn.params[i].name] = slot;
+      bool paramImm = !fn.params[i].captured && fn.params[i].envSlot < 0 &&
+                      !isVarAssignedOrCapturedInStmts(fn.params[i].name, fn.body);
+      recordLocalBinding(fn.params[i].name, fn.params[i].type, paramImm,
+                         fn.params[i].captured || fn.params[i].envSlot >= 0, nullptr);
     }
 
     emitFuelCheck(1);

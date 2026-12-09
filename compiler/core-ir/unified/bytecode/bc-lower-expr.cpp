@@ -633,6 +633,9 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     return dst;
   }
   if (e->kind == "call" || e->kind == "super_ctor" || e->kind == "super_method") {
+    if (e->kind == "call" && e->target == "builtin:assertNever") {
+      return compileBuiltinAssertNever(dst, sp);
+    }
     auto fit = mc.prog.fnIndexById.find(e->target);
     if (fit == mc.prog.fnIndexById.end()) {
       emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);

@@ -2,6 +2,7 @@
 // Shared module & function lowering context for Unified HIR -> MLIR -> LLVM AOT.
 #pragma once
 
+#include "aot-bounds-elision.h"
 #include "aot-dialect.h"
 #include "unified-mlir-aot.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
@@ -151,7 +152,9 @@ struct FnLowerer {
   uint32_t frameSlotCount = 0;
   uint32_t nextFrameSlot = 0;
   std::vector<std::map<std::string, LocalSlot>> scopes;
+  std::vector<std::map<std::string, LocalBindingInfo>> bindingScopes;
   std::vector<std::vector<LocalSlot>> spanScopes;
+  std::vector<ElidedViewCtx> elidedViewStack;
 
   struct LoopCtx {
     std::vector<std::string> labels;
@@ -290,6 +293,16 @@ struct FnLowerer {
   BoxedVal lowerMapOpExpr(const HirExpr *e);
   BoxedVal lowerSetOpExpr(const HirExpr *e);
   BoxedVal lowerMathOpExpr(const HirExpr *e);
+  BoxedVal lowerBuiltinAssertNever();
+
+  // Unit-stride (+1) static loop bounds-check elision (`aot-bounds-elision.cpp`).
+  void recordLocalBinding(const std::string &name, const std::string &type,
+                          bool isConst, bool isCaptured, const HirExpr *initExpr);
+  const LocalBindingInfo *lookupBinding(const std::string &name) const;
+  const ElidedViewCtx *findElidedViewAccess(const HirExpr *recvExpr, const HirExpr *idxExpr) const;
+  BoxedVal emitElidedSpanGet(const ElidedViewCtx &ctx, mlir::Value idx32, llvm::StringRef elemTy);
+  void emitElidedSpanSet(const ElidedViewCtx &ctx, mlir::Value idx32, BoxedVal v, llvm::StringRef elemTy);
+  bool tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::string> loopLabels);
 
   // Statement, control-flow, exception & function lowering (`aot-control-exc.cpp`).
   void emitStoreToLValue(const HirExpr *lhs, BoxedVal v);

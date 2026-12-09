@@ -6,6 +6,7 @@ namespace tsfg::unified::aot {
 FnLowerer::FnLowerer(MlirModuleBuilder &m, const HirFunction &f, uint32_t idx)
     : mb(m), fn(f), fnIdx(idx) {
   scopes.emplace_back();
+  bindingScopes.emplace_back();
   spanScopes.emplace_back();
 }
 
@@ -188,6 +189,7 @@ const LocalSlot *FnLowerer::lookupLocal(const std::string &name) const {
 
 void FnLowerer::pushScope() {
   scopes.emplace_back();
+  bindingScopes.emplace_back();
   spanScopes.emplace_back();
 }
 void FnLowerer::popScope() {
@@ -197,6 +199,7 @@ void FnLowerer::popScope() {
     }
     spanScopes.pop_back();
   }
+  if (bindingScopes.size() > 1) bindingScopes.pop_back();
   if (scopes.size() > 1) scopes.pop_back();
 }
 

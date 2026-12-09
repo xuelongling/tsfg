@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: MIT
+// S5 ECS Query Row Non-Escape Static Enforcement Tests (`r10-query-row-escape`)
+// Covers `tsfg-frontend --tsfg-hir-v1`, `tsfg-lsp` (`--tsfg-lsp-v1 --serve`), and
+// `compiler/ecs-query-compiler.mjs` HIR-driven validator.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  analyzeQueryConflictGraph,
+  checkHirQueryRowNonEscape,
+  compileComponentSchemas,
+  validateHirQueryRowNonEscape,
+} from '../../compiler/ecs-query-compiler.mjs';
+import { compileTsFilesToHir } from '../../compiler/ts-driver.mjs';
+import { resolveFrontendExe } from '../../compiler/tsfg-paths.mjs';
+import { TsfgLspServer } from '../../tooling/lsp/tsfg-lsp.mjs';
+
+const COMP_HEADER = `
+@component
+export class Pos {
+  x: f32 = 0.0;
+  y: f32 = 0.0;
+}
+@component
+export class Vel {
+  vx: f32 = 1.0;
+  vy: f32 = 2.0;
+}
+`;
+
+function runFrontendHir(source) {
+  const frontendExe = resolveFrontendExe();
+  const res = spawnSync(frontendExe, ['--tsfg-hir-v1'], {
+    input: JSON.stringify({ rootFile: '/src/ecs.ts', files: [{ path: '/src/ecs.ts', content: source }] }),
+    encoding: 'utf8',
+    windowsHide: true,
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  assert.equal(res.status, 0, `tsfg-frontend --tsfg-hir-v1 crashed (${res.status}): ${res.stderr}`);
+  return JSON.parse(res.stdout);
+}
+
+test('S5 Query Row Non-Escape: Positive direct field read/write passes tsfgc, tsfg-lsp & ecs-query-compiler', () => {
+  const positiveSrc = `${COMP_HEADER}
+@system
+export function integrate(q: Query<[Read<Pos>, Write<Vel>]>, dt: f32): void {
+  for (const [p, v] of q) {
+    v.vx = v.vx + p.x * dt;
+    v.vy = v.vy + p.y * dt;
+  }
+}
+`;
+  const { hir } = compileTsFilesToHir([{ path: '/src/ecs.ts', content: positiveSrc }], {
+    rootFile: '/src/ecs.ts',
+  });
+  assert.equal(checkHirQueryRowNonEscape(hir).length, 0);
+  assert.equal(validateHirQueryRowNonEscape(hir).ok, true);
+
+  const lsp = new TsfgLspServer();
+  try {
+    lsp.handleMessage({ id: 1, jsonrpc: '2.0', method: 'initialize', params: {} });
+    const open = lsp.handleMessage({
+      jsonrpc: '2.0',
+      method: 'textDocument/didOpen',
+      params: { textDocument: { uri: 'file:///ecs/good.ts', text: positiveSrc } },
+    });
+    assert.equal(open.params.diagnostics.length, 0, JSON.stringify(open.params.diagnostics));
+  } finally {
+    lsp.close();
+  }
+});
+
+test('S5 Query Row Non-Escape: All 5 escape forms rejected with r10-query-row-escape on BOTH tsfgc and tsfg-lsp', () => {
+  const cases = [
+    {
+      name: 'outer variable assignment',
+      code: `${COMP_HEADER}
+@system
+export function badOuter(q: Query<[Read<Pos>, Write<Vel>]>): void {
+  let leaked: unknown = null;
+  for (const [p, v] of q) {
+    leaked = p;
+    v.vx = v.vx + toF32(1.0);
+  }
+  void leaked;
+}
+`,
+    },
+    {
+      name: 'return row binding',
+      code: `${COMP_HEADER}
+@system
+export function badReturn(q: Query<[Read<Pos>, Write<Vel>]>): unknown {
+  for (const [p, v] of q) {
+    v.vx = p.x;
+    return p;
+  }
+  return null;
+}
+`,
+    },
+    {
+      name: 'closure capture',
+      code: `${COMP_HEADER}
+@system
+export function badClosure(q: Query<[Read<Pos>, Write<Vel>]>): void {
+  for (const [p, v] of q) {
+    const reader = (): f32 => p.x;
+    v.vx = reader();
+  }
+}
+`,
+    },
+    {
+      name: 'function argument escape',
+      code: `${COMP_HEADER}
+function consume(item: unknown): void {
+  void item;
+}
+@system
+export function badFnArg(q: Query<[Read<Pos>, Write<Vel>]>): void {
+  for (const [p, v] of q) {
+    consume(p);
+    v.vx = p.x;
+  }
+}
+`,
+    },
+    {
+      name: 'object spread escape',
+      code: `${COMP_HEADER}
+@system
+export function badSpread(q: Query<[Read<Pos>, Write<Vel>]>): void {
+  for (const [p, v] of q) {
+    const copy = { ...p };
+    v.vx = v.vx + toF32(1.0);
+    void copy;
+  }
+}
+`,
+    },
+  ];
+
+  const lsp = new TsfgLspServer();
+  try {
+    lsp.handleMessage({ id: 1, jsonrpc: '2.0', method: 'initialize', params: {} });
+
+    for (let i = 0; i < cases.length; i++) {
+      const c = cases[i];
+      // 1. tsfgc frontend (`--tsfg-hir-v1`)
+      const hirResp = runFrontendHir(c.code);
+      assert.equal(hirResp.status, 'error', `[${c.name}] expected tsfgc error, got: ${JSON.stringify(hirResp.status)}`);
+      const hasHirEscape = (hirResp.diagnostics ?? []).some((d) => d.code === 'r10-query-row-escape');
+      assert.ok(hasHirEscape, `[${c.name}] expected r10-query-row-escape from tsfgc, got: ${JSON.stringify(hirResp.diagnostics)}`);
+
+      // 2. tsfg-lsp (`--tsfg-lsp-v1 --serve`)
+      const uri = `file:///ecs/bad_${i}.ts`;
+      const open = lsp.handleMessage({
+        jsonrpc: '2.0',
+        method: 'textDocument/didOpen',
+        params: { textDocument: { uri, text: c.code } },
+      });
+      const hasLspEscape = (open.params?.diagnostics ?? []).some((d) => d.code === 'r10-query-row-escape');
+      assert.ok(hasLspEscape, `[${c.name}] expected r10-query-row-escape from tsfg-lsp, got: ${JSON.stringify(open.params?.diagnostics)}`);
+    }
+  } finally {
+    lsp.close();
+  }
+});
+
+test('S5 ecs-query-compiler.mjs mirrors r10-query-row-escape on canonical HIR for all 5 escape forms', () => {
+  const schemas = compileComponentSchemas([
+    { name: 'Pos', fields: [{ name: 'x', type: 'f32' }] },
+    { name: 'Vel', fields: [{ name: 'vx', type: 'f32' }] },
+  ]);
+
+  const makeSys = (name, body, extraFns = []) => ({
+    functions: [
+      {
+        id: `fn:/src/ecs.ts:${name}`,
+        name,
+        kind: 'ecs_system',
+        body: [
+          {
+            kind: 'ecs_for_query',
+            iterVars: ['p', 'v'],
+            body,
+          },
+        ],
+      },
+      ...extraFns,
+    ],
+  });
+
+  // Positive: direct field read/write
+  const goodProg = makeSys('goodSys', [
+    {
+      kind: 'expr',
+      expr: {
+        kind: 'prop_set',
+        receiver: { kind: 'local', name: 'v' },
+        name: 'vx',
+        right: { kind: 'prop_get', receiver: { kind: 'local', name: 'p' }, name: 'x' },
+      },
+    },
+  ]);
+  assert.equal(validateHirQueryRowNonEscape(goodProg).ok, true);
+
+  // 5 negative HIR cases
+  const badPrograms = [
+    ['outer var', makeSys('badOuter', [{ kind: 'expr', expr: { kind: 'assign', left: { kind: 'local', name: 'out' }, right: { kind: 'local', name: 'p' } } }])],
+    ['return', makeSys('badRet', [{ kind: 'return', expr: { kind: 'local', name: 'p' } }])],
+    ['closure capture', makeSys('badCap', [{ kind: 'expr', expr: { kind: 'closure', target: 'fn:/src/ecs.ts:badCap$c0' } }], [{ id: 'fn:/src/ecs.ts:badCap$c0', parentFnId: 'fn:/src/ecs.ts:badCap', captures: [{ name: 'p' }], body: [] }])],
+    ['fn arg', makeSys('badArg', [{ kind: 'expr', expr: { kind: 'call', target: 'fn:/src/ecs.ts:sink', args: [{ kind: 'local', name: 'p' }] } }])],
+    ['object spread', makeSys('badSpread', [{ kind: 'expr', expr: { kind: 'object_lit', props: [{ name: '...spread', value: { kind: 'spread', left: { kind: 'local', name: 'p' } } }] } }])],
+  ];
+
+  for (const [label, prog] of badPrograms) {
+    assert.throws(
+      () => validateHirQueryRowNonEscape(prog),
+      /r10-query-row-escape/,
+      `[${label}] validateHirQueryRowNonEscape must reject with r10-query-row-escape`,
+    );
+    assert.throws(
+      () => analyzeQueryConflictGraph([{
+        name: prog.functions[0].name,
+        query: [{ component: 'Pos', access: 'read' }, { component: 'Vel', access: 'write' }],
+        hirProgram: prog,
+      }], schemas),
+      /r10-query-row-escape/,
+      `[${label}] analyzeQueryConflictGraph must reject with r10-query-row-escape`,
+    );
+  }
+});

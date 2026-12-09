@@ -236,6 +236,7 @@ export async function loadProjectDependencies(projectDir, manifest) {
       digest: loaded.digest,
       abiHash: loaded.abiHash,
       exports: loaded.exports,
+      exportEffects: loaded.exportEffects ?? {},
       dtsDeclarations: loaded.dtsDeclarations,
       genericTemplates: loaded.genericTemplates.map((t) => t.name),
     });

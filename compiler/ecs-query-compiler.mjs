@@ -257,6 +257,11 @@ export function analyzeQueryConflictGraph(systems, componentSchemas) {
 
   const normalized = [];
   for (const sys of systems) {
+    if (sys.hirProgram) {
+      validateHirQueryRowNonEscape(sys.hirProgram);
+    } else if (sys.hirFunction) {
+      validateHirQueryRowNonEscape({ functions: [sys.hirFunction] });
+    }
     for (const eff of sys.effects ?? []) {
       if (FORBIDDEN_EFFECTS.has(eff)) {
         throw new TypeError(`r10-kernel-illegal-effect: @system ${sys.name} uses forbidden kernel effect '${eff}'`);
@@ -345,6 +350,232 @@ export function analyzeQueryConflictGraph(systems, componentSchemas) {
   }
 
   return { systems: normalized, conflicts, waves, fusedGroups };
+}
+
+/**
+ * Pure HIR-driven validator mirroring `r10-query-row-escape` for `@system` `ecs_for_query` loops
+ * (zero regex scraping; inspects canonical `tsfg.hir.v1` statements, expressions, and child closures).
+ */
+export function checkHirQueryRowNonEscape(hirProgram) {
+  const fns = Array.isArray(hirProgram?.functions) ? hirProgram.functions : [];
+  const childrenByParent = new Map();
+  for (const fn of fns) {
+    if (fn?.parentFnId) {
+      if (!childrenByParent.has(fn.parentFnId)) childrenByParent.set(fn.parentFnId, []);
+      childrenByParent.get(fn.parentFnId).push(fn);
+    }
+  }
+
+  const diagnostics = [];
+
+  const isRowExpr = (expr, rowVars) => {
+    if (!expr || typeof expr !== 'object') return false;
+    if ((expr.kind === 'local' || expr.kind === 'env_var') && rowVars.has(expr.name)) return true;
+    if (expr.kind === 'cast' || expr.kind === 'convert' || expr.kind === 'non_null') {
+      return isRowExpr(expr.left ?? expr.expr, rowVars);
+    }
+    if (expr.kind === 'ternary') {
+      return isRowExpr(expr.thenExpr, rowVars) || isRowExpr(expr.elseExpr, rowVars);
+    }
+    return false;
+  };
+
+  const rowExprName = (expr, rowVars) => {
+    if (!expr || typeof expr !== 'object') return '<row>';
+    if ((expr.kind === 'local' || expr.kind === 'env_var') && rowVars.has(expr.name)) return expr.name;
+    if (expr.kind === 'cast' || expr.kind === 'convert' || expr.kind === 'non_null') {
+      return rowExprName(expr.left ?? expr.expr, rowVars);
+    }
+    if (expr.kind === 'ternary') {
+      return isRowExpr(expr.thenExpr, rowVars)
+        ? rowExprName(expr.thenExpr, rowVars)
+        : rowExprName(expr.elseExpr, rowVars);
+    }
+    return '<row>';
+  };
+
+  for (const fn of fns) {
+    const childClosures = childrenByParent.get(fn.id) ?? [];
+
+    const report = (binding, reason, span) => {
+      diagnostics.push({
+        code: 'r10-query-row-escape',
+        fn: fn.name,
+        binding,
+        reason,
+        span: span ?? fn.span ?? null,
+        message: `r10-query-row-escape: query row binding '${binding}' in @system '${fn.name}' cannot escape via ${reason}`,
+      });
+    };
+
+    const inspectExpr = (expr, rowVars, allowDirectFieldRecv) => {
+      if (!expr || typeof expr !== 'object') return;
+      if (expr.kind === 'prop_get' || expr.kind === 'opt_prop') {
+        if (!isRowExpr(expr.receiver, rowVars)) inspectExpr(expr.receiver, rowVars, false);
+        return;
+      }
+      if (expr.kind === 'prop_set') {
+        if (!isRowExpr(expr.receiver, rowVars)) inspectExpr(expr.receiver, rowVars, false);
+        if (isRowExpr(expr.right ?? expr.value, rowVars)) {
+          report(rowExprName(expr.right ?? expr.value, rowVars), 'property assignment', expr.span);
+        } else {
+          inspectExpr(expr.right ?? expr.value, rowVars, false);
+        }
+        return;
+      }
+      if (expr.kind === 'elem_set') {
+        inspectExpr(expr.receiver, rowVars, false);
+        for (const a of expr.args ?? []) {
+          if (isRowExpr(a, rowVars)) report(rowExprName(a, rowVars), 'element assignment', expr.span);
+          else inspectExpr(a, rowVars, false);
+        }
+        if (isRowExpr(expr.right, rowVars)) report(rowExprName(expr.right, rowVars), 'element assignment', expr.span);
+        else inspectExpr(expr.right, rowVars, false);
+        return;
+      }
+      if (expr.kind === 'assign') {
+        if (isRowExpr(expr.right, rowVars)) {
+          report(rowExprName(expr.right, rowVars), 'outer variable assignment', expr.span);
+        } else {
+          inspectExpr(expr.right, rowVars, false);
+        }
+        inspectExpr(expr.left, rowVars, false);
+        return;
+      }
+      if (
+        expr.kind === 'call' || expr.kind === 'method_call' || expr.kind === 'call_indirect' ||
+        expr.kind === 'opt_call' || expr.kind === 'new' || expr.kind === 'super_method' ||
+        expr.kind === 'arr_op' || expr.kind === 'map_op' || expr.kind === 'set_op'
+      ) {
+        if (isRowExpr(expr.receiver, rowVars)) {
+          report(rowExprName(expr.receiver, rowVars), 'method/call receiver escape', expr.span);
+        } else {
+          inspectExpr(expr.receiver, rowVars, false);
+        }
+        for (const a of expr.args ?? []) {
+          if (isRowExpr(a, rowVars)) report(rowExprName(a, rowVars), 'function argument', expr.span);
+          else inspectExpr(a, rowVars, false);
+        }
+        return;
+      }
+      if (expr.kind === 'object_lit' || expr.kind === 'array_lit' || expr.kind === 'tuple_lit' || expr.kind === 'spread') {
+        if (isRowExpr(expr.left ?? expr.expr, rowVars)) {
+          report(rowExprName(expr.left ?? expr.expr, rowVars), 'object/array spread', expr.span);
+        }
+        for (const p of expr.props ?? []) {
+          if (isRowExpr(p?.value, rowVars)) {
+            report(rowExprName(p.value, rowVars), 'object literal/spread', p.span ?? expr.span);
+          } else {
+            inspectExpr(p?.value, rowVars, false);
+          }
+        }
+        for (const a of expr.args ?? []) {
+          if (isRowExpr(a, rowVars)) report(rowExprName(a, rowVars), 'array/tuple literal', expr.span);
+          else inspectExpr(a, rowVars, false);
+        }
+        inspectExpr(expr.left, rowVars, false);
+        return;
+      }
+      if (expr.kind === 'closure' || expr.kind === 'alloc_closure') {
+        const targetClosure = childClosures.find((c) => c.id === expr.target);
+        for (const cap of targetClosure?.captures ?? []) {
+          if (rowVars.has(cap.name)) {
+            report(cap.name, 'closure capture', expr.span);
+          }
+        }
+        return;
+      }
+      if (!allowDirectFieldRecv && isRowExpr(expr, rowVars)) {
+        report(rowExprName(expr, rowVars), 'value escape', expr.span);
+        return;
+      }
+      inspectExpr(expr.left, rowVars, false);
+      inspectExpr(expr.right, rowVars, false);
+      inspectExpr(expr.cond, rowVars, false);
+      inspectExpr(expr.thenExpr, rowVars, false);
+      inspectExpr(expr.elseExpr, rowVars, false);
+      inspectExpr(expr.receiver, rowVars, false);
+      for (const a of expr.args ?? []) inspectExpr(a, rowVars, false);
+    };
+
+    const inspectStmts = (stmts, rowVars) => {
+      if (!Array.isArray(stmts)) return;
+      const scopedRows = new Set(rowVars);
+      for (const st of stmts) {
+        if (!st || typeof st !== 'object') continue;
+        if (st.kind === 'ecs_for_query') {
+          const nextRows = new Set(scopedRows);
+          for (const iv of st.iterVars ?? []) {
+            if (typeof iv === 'string' && iv.length > 0) nextRows.add(iv);
+          }
+          for (const ch of childClosures) {
+            for (const cap of ch.captures ?? []) {
+              if (nextRows.has(cap.name)) report(cap.name, 'closure capture', st.span);
+            }
+          }
+          inspectStmts(st.body, nextRows);
+          continue;
+        }
+        if (scopedRows.size === 0) {
+          inspectStmts(st.body, scopedRows);
+          inspectStmts(st.thenStmts, scopedRows);
+          inspectStmts(st.elseStmts, scopedRows);
+          inspectStmts(st.tryBody, scopedRows);
+          inspectStmts(st.catchBody, scopedRows);
+          inspectStmts(st.finallyBody, scopedRows);
+          for (const sc of st.cases ?? []) inspectStmts(sc.body, scopedRows);
+          continue;
+        }
+        if (st.kind === 'var') {
+          if (isRowExpr(st.expr, scopedRows)) {
+            scopedRows.add(st.name);
+          } else {
+            scopedRows.delete(st.name);
+            inspectExpr(st.expr, scopedRows, false);
+          }
+          continue;
+        }
+        if (st.kind === 'return') {
+          if (isRowExpr(st.expr, scopedRows)) {
+            report(rowExprName(st.expr, scopedRows), 'return statement', st.span);
+          } else {
+            inspectExpr(st.expr, scopedRows, false);
+          }
+          continue;
+        }
+        inspectExpr(st.expr, scopedRows, false);
+        inspectExpr(st.cond, scopedRows, false);
+        inspectExpr(st.update, scopedRows, false);
+        if (st.init) inspectStmts([st.init], scopedRows);
+        inspectStmts(st.body, scopedRows);
+        inspectStmts(st.thenStmts, scopedRows);
+        inspectStmts(st.elseStmts, scopedRows);
+        inspectStmts(st.tryBody, scopedRows);
+        inspectStmts(st.catchBody, scopedRows);
+        inspectStmts(st.finallyBody, scopedRows);
+        for (const sc of st.cases ?? []) {
+          inspectExpr(sc.test, scopedRows, false);
+          inspectStmts(sc.body, scopedRows);
+        }
+      }
+    };
+
+    inspectStmts(fn.body, new Set());
+  }
+
+  return diagnostics;
+}
+
+export function validateHirQueryRowNonEscape(hirProgram) {
+  const diagnostics = checkHirQueryRowNonEscape(hirProgram);
+  if (diagnostics.length > 0) {
+    const err = Object.assign(
+      new TypeError(diagnostics.map((d) => d.message).join('; ')),
+      { code: 'r10-query-row-escape', diagnostics },
+    );
+    throw err;
+  }
+  return { ok: true, diagnostics: [] };
 }
 
 /**

@@ -407,6 +407,7 @@ struct FnCompiler {
   uint16_t compileMapOpExpr(const HirExpr *e, uint16_t dst, const HirSpan &sp);
   uint16_t compileSetOpExpr(const HirExpr *e, uint16_t dst, const HirSpan &sp);
   uint16_t compileMathOpExpr(const HirExpr *e, uint16_t dst, const HirSpan &sp);
+  uint16_t compileBuiltinAssertNever(uint16_t dst, const HirSpan &sp);
 
   // Statement & function lowering (`bc-lower-stmt.cpp`).
   void emitStoreToLValue(const HirExpr *lhs, uint16_t valReg, const HirSpan &sp);

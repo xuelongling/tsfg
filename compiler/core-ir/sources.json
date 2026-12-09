@@ -8,6 +8,7 @@
       "unified-spirv.cpp",
       "unified-verify.cpp",
       "unified/aot/aot-array-ops.cpp",
+      "unified/aot/aot-bounds-elision.cpp",
       "unified/aot/aot-cast-arith.cpp",
       "unified/aot/aot-control-exc.cpp",
       "unified/aot/aot-expr-ops.cpp",
@@ -29,6 +30,7 @@
       "unified-pipeline.h",
       "unified-spirv.h",
       "unified-verify.h",
+      "unified/aot/aot-bounds-elision.h",
       "unified/aot/aot-dialect.h",
       "unified/aot/aot-module-ctx.h",
       "unified/bytecode/bc-builder.h"

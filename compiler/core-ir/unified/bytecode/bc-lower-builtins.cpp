@@ -748,4 +748,11 @@ uint16_t FnCompiler::compileMathOpExpr(const HirExpr *e, uint16_t dst, const Hir
   return dst;
 }
 
+uint16_t FnCompiler::compileBuiltinAssertNever(uint16_t dst, const HirSpan &sp) {
+  // Deterministic `r01-t-narrow` (trap code 11) with source span anchor and zero heap allocation.
+  emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+  emit(OP_ASSERT_NON_NULL, dst, dst, 0, 0, sp);
+  return dst;
+}
+
 } // namespace tsfg::unified::bc

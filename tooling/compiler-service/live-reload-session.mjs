@@ -15,10 +15,13 @@ import {
 import { R09CompilerService } from './compiler-service.mjs';
 import {
   canonicalHostTriple,
+  classifyHotReloadForbiddenEffect,
   diffTsFunctions,
+  evaluateHotReloadPolicyViolations,
   extractTsModuleContracts,
   mapCompiledModuleToHir,
 } from './hir-contract-diff.mjs';
+import { normalizeEffectPolicies } from '../project/manifest.mjs';
 import { executeModuleReloadTx } from './module-reload-tx.mjs';
 import {
   applyTmetaTweakRpc,
@@ -47,6 +50,7 @@ export class TsLiveHotReloadSession {
       fastDevLink: this.fastDevLink,
     });
     this._ownsCompilerService = !opts.compilerService;
+    this.effectPolicies = normalizeEffectPolicies(opts.effectPolicies);
 
     this.proc = null;
     this.currentSource = '';
@@ -61,7 +65,7 @@ export class TsLiveHotReloadSession {
     this.fnIdxByHirId = new Map();
     this.hirIdByName = new Map();
     this.globalSlotsByName = new Map();
-    /** @type {Map<string, { hirId: string, name: string, sigHash: string, effectHash: string, effectKey: string, effectSet: Set<string>, captureLayoutHash: string }>} */
+    /** @type {Map<string, { hirId: string, name: string, sigHash: string, effectHash: string, effectKey: string, effectSet: Set<string>, markers?: string[], captureLayoutHash: string }>} */
     this.publishedContracts = new Map();
     this.exportNames = [];
     this.patchSeq = 0;
@@ -111,6 +115,7 @@ export class TsLiveHotReloadSession {
         effectHash: entry.effectHash,
         effectKey: entry.effectKey,
         effectSet: new Set(entry.effects ?? []),
+        markers: [...(entry.markers ?? [])],
         captureLayoutHash: entry.captureLayoutHash,
       });
     }
@@ -398,20 +403,43 @@ export class TsLiveHotReloadSession {
    * invariance (`forbidDataMigration`), and hot-patch ALL changed function units in `eng.hot.cells`.
    *
    * @param {string} newSource
-   * @param {{ tier?: 'bytecode' | 'native' | 'three_phase', onBytecodePhase?: Function, onNativePhase?: Function, waitForNative?: boolean, compileNative?: Function, fastDevLink?: boolean, fastLink?: boolean, emitOnlyFnIds?: string[] }} [opts]
+   * @param {{ tier?: 'bytecode' | 'native' | 'three_phase', onBytecodePhase?: Function, onNativePhase?: Function, waitForNative?: boolean, compileNative?: Function, fastDevLink?: boolean, fastLink?: boolean, emitOnlyFnIds?: string[], effectPolicies?: Array<{ entry: string, forbid: string[] }> }} [opts]
    */
   async applySourceUpdate(newSource, opts = {}) {
     if (this._stopped) {
       throw new Error('ts-live-hot-reload: session has been stopped');
     }
     const tier = opts.tier ?? 'bytecode';
-    const diff = diffTsFunctions(this.currentSource, newSource, this.filePath, {
-      frontend: this.frontendExe,
-      targetTriple: this.targetTriple,
-    });
+    const activePolicies = opts.effectPolicies !== undefined
+      ? normalizeEffectPolicies(opts.effectPolicies)
+      : this.effectPolicies;
 
     const applied = [];
     const rejected = [];
+
+    let diff;
+    try {
+      diff = diffTsFunctions(this.currentSource, newSource, this.filePath, {
+        frontend: this.frontendExe,
+        targetTriple: this.targetTriple,
+      });
+    } catch (err) {
+      const effectDiags = Array.isArray(err?.diagnostics)
+        ? err.diagnostics.filter((d) => typeof d?.code === 'string' && d.code.startsWith('r03-effect-'))
+        : [];
+      if (effectDiags.length > 0) {
+        for (const d of effectDiags) {
+          rejected.push({
+            fn: d.fn ?? '',
+            code: d.code,
+            message: d.message,
+            diagnostic: d,
+          });
+        }
+        return { status: 'rejected', applied, rejected };
+      }
+      throw err;
+    }
 
     if (!diff.staticSchemaCompatible) {
       const targetName = this.exportNames[0];
@@ -487,12 +515,59 @@ export class TsLiveHotReloadSession {
           runtimeResponse: undefined,
         });
       } else if (!effectOk) {
+        const s2Violation = classifyHotReloadForbiddenEffect({
+          ch,
+          curMeta,
+          pub,
+          diff,
+          publishedContracts: this.publishedContracts,
+          effectPolicies: activePolicies,
+        });
         rejected.push({
           fn: ch.friendlyKey,
           hirId: ch.id,
-          code: 'r09-effect-mismatch',
+          code: s2Violation ? s2Violation.code : 'r09-effect-mismatch',
+          forbiddenEffect: s2Violation?.forbiddenEffect,
+          callChain: s2Violation?.callChain,
+          message: s2Violation?.message,
           oldEffect: pub.effectKey,
           newEffect: ch.newEffectKey,
+          runtimeResponse: undefined,
+        });
+      } else if (activePolicies.length > 0) {
+        const s2Violation = classifyHotReloadForbiddenEffect({
+          ch,
+          curMeta,
+          pub,
+          diff,
+          publishedContracts: this.publishedContracts,
+          effectPolicies: activePolicies,
+        });
+        if (s2Violation) {
+          rejected.push({
+            fn: ch.friendlyKey,
+            hirId: ch.id,
+            code: s2Violation.code,
+            forbiddenEffect: s2Violation.forbiddenEffect,
+            callChain: s2Violation.callChain,
+            message: s2Violation.message,
+            oldEffect: pub.effectKey,
+            newEffect: ch.newEffectKey,
+            runtimeResponse: undefined,
+          });
+        }
+      }
+    }
+
+    if (rejected.length === 0 && activePolicies.length > 0) {
+      for (const v of evaluateHotReloadPolicyViolations(diff.newMod?.program, activePolicies)) {
+        rejected.push({
+          fn: v.entry,
+          hirId: v.hirId ?? '',
+          code: v.code,
+          forbiddenEffect: v.forbid,
+          callChain: v.callChain,
+          message: v.message,
           runtimeResponse: undefined,
         });
       }

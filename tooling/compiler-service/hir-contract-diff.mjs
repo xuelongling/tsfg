@@ -5,6 +5,12 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { canonical, sha256 } from '../../compiler/tsfg-identity.mjs';
 import { resolveFrontendExe } from '../../compiler/tsfg-paths.mjs';
+import {
+  EFFECT_TO_DIAG_CODE,
+  MARKER_TO_FORBIDDEN_EFFECT,
+  effectViolatesForbidden,
+  evaluateHirEffectPolicies,
+} from '../project/manifest.mjs';
 
 export function canonicalHostTriple() {
   if (process.platform === 'linux') return 'linux-x86_64-gnu';
@@ -124,6 +130,7 @@ export function extractTsModuleContracts(sourceText, filePath = '/src/main.ts', 
       signatureKey: fn.signatureKey,
       signatureHash: fn.signatureHash,
       sigHash: fn.signatureHash,
+      markers: [...(fn.markers ?? [])].sort(),
       effects,
       effectKey,
       effectHash: fn.effectHash,
@@ -196,6 +203,8 @@ export function diffTsFunctions(oldSource, newSource, filePath = '/src/main.ts',
         parentFnId: cur.parentFnId,
         oldSigHash: prev.sigHash,
         newSigHash: cur.sigHash,
+        oldMarkers: prev.markers ?? [],
+        newMarkers: cur.markers ?? [],
         oldEffects: prev.effects ?? [],
         newEffects: cur.effects ?? [],
         oldEffectKey: prev.effectKey,
@@ -323,4 +332,106 @@ export function mapCompiledModuleToHir(compiled, hirMod) {
     if (g?.name) globalSlotsByName.set(g.name, slotIdx);
   }
   return { fnIdxByHirId, hirIdByFnIdx, manifest, globalSlotsByName };
+}
+
+/**
+ * Classify whether a changed function violates an S2 forbidden effect upper bound
+ * (`heap_alloc`, `gc_touch`, `host_io`) derived from its own markers, restricted callers,
+ * session `effectPolicies`, or its Published Call Contract.
+ * Returns null if the effect widening is not an S2 forbidden-effect expansion (e.g. `global_write`).
+ */
+export function classifyHotReloadForbiddenEffect({
+  ch,
+  curMeta,
+  pub,
+  diff,
+  publishedContracts,
+  effectPolicies = [],
+}) {
+  const curEffects = new Set(curMeta?.effects ?? ch.newEffects ?? []);
+  const pubEffects = pub?.effectSet ?? new Set(ch.oldEffects ?? []);
+
+  // 1. Collect explicit forbidden effects from this function's published/current markers
+  //    AND from any transitive caller carrying @no_alloc / @no_gc / @no_host_io.
+  const explicitForbids = new Set();
+  const addMarkers = (markers) => {
+    for (const mk of markers ?? []) {
+      const f = MARKER_TO_FORBIDDEN_EFFECT[mk];
+      if (f) explicitForbids.add(f);
+    }
+  };
+  addMarkers(pub?.markers);
+  addMarkers(curMeta?.markers);
+
+  const reverseCallers = new Map();
+  for (const map of [diff?.newById, diff?.oldById]) {
+    if (!map) continue;
+    for (const [callerId, meta] of map.entries()) {
+      for (const calleeId of meta.directCalls ?? []) {
+        if (!reverseCallers.has(calleeId)) reverseCallers.set(calleeId, new Set());
+        reverseCallers.get(calleeId).add(callerId);
+      }
+    }
+  }
+  const visitedCallers = new Set([ch.id]);
+  const stack = [...(reverseCallers.get(ch.id) ?? [])];
+  while (stack.length > 0) {
+    const cid = stack.pop();
+    if (visitedCallers.has(cid)) continue;
+    visitedCallers.add(cid);
+    addMarkers(publishedContracts?.get(cid)?.markers);
+    addMarkers(diff?.newById?.get(cid)?.markers);
+    for (const up of reverseCallers.get(cid) ?? []) {
+      if (!visitedCallers.has(up)) stack.push(up);
+    }
+  }
+
+  for (const pol of effectPolicies ?? []) {
+    const entryMeta = diff?.newById?.get(pol.entry) ?? diff?.newMap?.get(pol.entry) ?? diff?.oldMap?.get(pol.entry);
+    if (entryMeta && visitedCallers.has(entryMeta.id)) {
+      for (const f of pol.forbid ?? []) explicitForbids.add(f);
+    }
+  }
+
+  // Check explicit marker / restricted-caller / policy prohibitions first (priority: no_alloc -> no_gc -> no_host_io).
+  for (const forbidEff of ['heap_alloc', 'gc_touch', 'host_io']) {
+    if (explicitForbids.has(forbidEff) && effectViolatesForbidden(curEffects, forbidEff)) {
+      const policyDiags = evaluateHirEffectPolicies(
+        diff?.newMod?.program,
+        [{ entry: ch.id, forbid: [forbidEff] }],
+      );
+      const chain = policyDiags[0]?.callChain ?? [ch.friendlyKey ?? ch.name];
+      return {
+        code: EFFECT_TO_DIAG_CODE[forbidEff],
+        forbiddenEffect: forbidEff,
+        callChain: chain,
+        message: `${EFFECT_TO_DIAG_CODE[forbidEff]}: hot-reload patch for '${ch.friendlyKey}' introduces forbidden effect '${forbidEff}' (call chain: ${chain.join(' -> ')} [${forbidEff}])`,
+      };
+    }
+  }
+
+  // 2. Published Call Contract upper bound for S2 effects (`heap_alloc`, `gc_touch`, `host_io`):
+  //    expanding beyond a published contract that forbade these effects emits the S2 code.
+  for (const forbidEff of ['heap_alloc', 'gc_touch', 'host_io']) {
+    if (!pubEffects.has(forbidEff) && curEffects.has(forbidEff)) {
+      const policyDiags = evaluateHirEffectPolicies(
+        diff?.newMod?.program,
+        [{ entry: ch.id, forbid: [forbidEff] }],
+      );
+      const chain = policyDiags[0]?.callChain ?? [ch.friendlyKey ?? ch.name];
+      return {
+        code: EFFECT_TO_DIAG_CODE[forbidEff],
+        forbiddenEffect: forbidEff,
+        callChain: chain,
+        message: `${EFFECT_TO_DIAG_CODE[forbidEff]}: hot-reload patch for '${ch.friendlyKey}' widens Published Call Contract into '${forbidEff}' (call chain: ${chain.join(' -> ')} [${forbidEff}])`,
+      };
+    }
+  }
+
+  return null;
+}
+
+export function evaluateHotReloadPolicyViolations(hirProgram, effectPolicies = []) {
+  if (!hirProgram || !Array.isArray(effectPolicies) || effectPolicies.length === 0) return [];
+  return evaluateHirEffectPolicies(hirProgram, effectPolicies);
 }

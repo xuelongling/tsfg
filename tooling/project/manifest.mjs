@@ -646,5 +646,298 @@ export async function loadProjectManifestAndSources(projectDir) {
     primarySource = found;
   }
 
-  return { manifest, sources, primarySource };
+  const effectPolicies = normalizeEffectPolicies(manifest.effectPolicies);
+  const normalizedManifest = effectPolicies.length > 0 ? { ...manifest, effectPolicies } : manifest;
+
+  return { manifest: normalizedManifest, sources, primarySource };
+}
+
+const VALID_FORBIDDEN_EFFECTS = new Set(['heap_alloc', 'gc_touch', 'host_io']);
+
+export const EFFECT_TO_DIAG_CODE = Object.freeze({
+  heap_alloc: 'r03-effect-no-alloc',
+  gc_touch: 'r03-effect-no-gc',
+  host_io: 'r03-effect-no-host-io',
+});
+
+export const MARKER_TO_FORBIDDEN_EFFECT = Object.freeze({
+  no_alloc: 'heap_alloc',
+  no_gc: 'gc_touch',
+  no_host_io: 'host_io',
+});
+
+export function effectViolatesForbidden(effectSet, forbidEff) {
+  if (!effectSet) return false;
+  if (effectSet.has(forbidEff)) return true;
+  if (forbidEff === 'gc_touch' && effectSet.has('heap_alloc')) return true;
+  return false;
+}
+
+export function normalizeEffectPolicies(rawPolicies) {
+  if (rawPolicies === undefined || rawPolicies === null) return [];
+  if (!Array.isArray(rawPolicies)) {
+    throw new TypeError('r12-invalid-effect-policy: effectPolicies must be an array');
+  }
+  const normalized = [];
+  for (let i = 0; i < rawPolicies.length; i++) {
+    const item = rawPolicies[i];
+    if (!item || typeof item !== 'object' || typeof item.entry !== 'string' || item.entry.trim().length === 0) {
+      throw new TypeError(`r12-invalid-effect-policy: effectPolicies[${i}].entry must be a non-empty string`);
+    }
+    if (!Array.isArray(item.forbid) || item.forbid.length === 0) {
+      throw new TypeError(`r12-invalid-effect-policy: effectPolicies[${i}].forbid must be a non-empty array`);
+    }
+    const forbid = [];
+    for (const eff of item.forbid) {
+      if (typeof eff !== 'string' || !VALID_FORBIDDEN_EFFECTS.has(eff)) {
+        throw new TypeError(
+          `r12-invalid-effect-policy: unsupported forbidden effect '${String(eff)}' in effectPolicies[${i}] (expected heap_alloc|gc_touch|host_io)`,
+        );
+      }
+      if (!forbid.includes(eff)) forbid.push(eff);
+    }
+    normalized.push({ entry: item.entry.trim(), forbid });
+  }
+  return normalized;
+}
+
+export function extractExportEffectsFromHir(hirProgram) {
+  if (!hirProgram || !Array.isArray(hirProgram.functions)) return {};
+  const entries = [];
+  for (const fn of hirProgram.functions) {
+    if (!fn || !fn.exported || !fn.name) continue;
+    entries.push([fn.name, [...new Set(fn.effects ?? [])].sort()]);
+  }
+  entries.sort((a, b) => a[0].localeCompare(b[0]));
+  return Object.fromEntries(entries);
+}
+
+const ALLOC_ARR_OPS = new Set(['push', 'splice', 'slice', 'concat', 'map', 'filter', 'unshift']);
+const ALLOC_STR_OPS = new Set([
+  'slice', 'substring', 'repeat', 'trim', 'toUpperCase', 'toLowerCase',
+  'concat', 'split', 'padStart', 'padEnd', 'replace', 'charAt', 'toString',
+]);
+const ALLOC_MAP_OPS = new Set(['set', 'entries', 'keys', 'values']);
+const ALLOC_SET_OPS = new Set(['add', 'values', 'keys', 'entries']);
+
+function collectFnBodyCallsAndDirectEffects(fn, typeById) {
+  const calls = new Set(Array.isArray(fn.directCalls) ? fn.directCalls : []);
+  const direct = new Set();
+  if (fn.needsEnv) {
+    direct.add('heap_alloc');
+    direct.add('gc_touch');
+  }
+  const addAlloc = () => {
+    direct.add('heap_alloc');
+    direct.add('gc_touch');
+  };
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item);
+      return;
+    }
+    const kind = node.kind;
+    if ((kind === 'call' || kind === 'method_call' || kind === 'super_method' || kind === 'new_obj') && typeof node.target === 'string') {
+      if (node.target.startsWith('builtin:console.')) {
+        direct.add('host_io');
+      } else if (node.target === 'builtin:String' || node.target === 'builtin:stringViewLossy' || node.target === 'builtin:Error') {
+        addAlloc();
+      } else if (!node.target.startsWith('builtin:')) {
+        calls.add(node.target);
+      }
+    }
+    if (kind === 'new_obj') {
+      const td = typeById.get(node.target);
+      if (!td || td.kind !== 'value') addAlloc();
+    } else if (
+      kind === 'arr_lit' || kind === 'map_new' || kind === 'set_new' ||
+      kind === 'closure' || kind === 'alloc_closure' || kind === 'str_concat' ||
+      kind === 'template_lit' || kind === 'obj_lit' || kind === 'spread' || kind === 'value_box'
+    ) {
+      addAlloc();
+    } else if (kind === 'arr_op' && ALLOC_ARR_OPS.has(node.op)) {
+      addAlloc();
+    } else if (kind === 'str_op' && ALLOC_STR_OPS.has(node.op)) {
+      addAlloc();
+    } else if (kind === 'map_op' && ALLOC_MAP_OPS.has(node.op)) {
+      addAlloc();
+    } else if (kind === 'set_op' && ALLOC_SET_OPS.has(node.op)) {
+      addAlloc();
+    } else if (kind === 'string_view' && node.op === 'lossy') {
+      addAlloc();
+    } else if (kind === 'for_of' && typeof node.expr?.type === 'string' && /^(?:Map|Set)</.test(node.expr.type)) {
+      addAlloc();
+    } else if (kind === 'throw') {
+      direct.add('gc_touch');
+    } else if (kind === 'field_set') {
+      const vt = String(node.value?.type ?? node.expr?.type ?? '');
+      if (vt && !PRIMITIVE_SCALAR_TYPES.has(vt) && !vt.startsWith('Handle<')) {
+        direct.add('gc_touch');
+      }
+    } else if (kind === 'console_log' || kind === 'host_call') {
+      direct.add('host_io');
+    }
+    for (const v of Object.values(node)) walk(v);
+  };
+  walk(fn.body);
+  return { calls: [...calls].sort(), direct };
+}
+
+export function evaluateHirEffectPolicies(hirProgram, rawPolicies = [], loadedPkgRecords = []) {
+  const policies = normalizeEffectPolicies(rawPolicies);
+  const fns = Array.isArray(hirProgram?.functions) ? hirProgram.functions : [];
+  const typeById = new Map((hirProgram?.types ?? []).map((t) => [t.id, t]));
+  const fnById = new Map();
+  const fnByName = new Map();
+  for (const fn of fns) {
+    if (!fn?.id) continue;
+    fnById.set(fn.id, fn);
+    if (fn.name && !fnByName.has(fn.name)) fnByName.set(fn.name, fn);
+  }
+
+  /** @type {Map<string, { label: string, effects: Set<string> }>} */
+  const pkgExportById = new Map();
+  for (const rec of loadedPkgRecords ?? []) {
+    const expMap = rec?.loaded?.exportEffects ?? rec?.exportEffects ?? {};
+    const safeName = rec?.safeName ?? String(rec?.depName ?? rec?.name ?? '').replace(/[^a-zA-Z0-9_]/g, '_');
+    const pkgName = rec?.depName ?? rec?.name ?? safeName;
+    for (const [expName, effs] of Object.entries(expMap)) {
+      const effSet = new Set(Array.isArray(effs) ? effs : []);
+      const entry = { label: `${pkgName}.${expName}`, effects: effSet };
+      pkgExportById.set(`extern:/src/__tpkg_${safeName}.d.ts:${expName}`, entry);
+      pkgExportById.set(`fn:/src/__tpkg_${safeName}.ts:${expName}`, entry);
+    }
+  }
+
+  /** @type {Map<string, string[]>} */
+  const edges = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const directEffects = new Map();
+  /** @type {Map<string, Set<string>>} */
+  const transEffects = new Map();
+  /** @type {Map<string, string>} */
+  const labelById = new Map();
+
+  for (const [extId, info] of pkgExportById.entries()) {
+    edges.set(extId, []);
+    directEffects.set(extId, new Set(info.effects));
+    transEffects.set(extId, new Set(info.effects));
+    labelById.set(extId, info.label);
+  }
+
+  for (const fn of fns) {
+    const { calls, direct } = collectFnBodyCallsAndDirectEffects(fn, typeById);
+    const pkgInfo = pkgExportById.get(fn.id);
+    if (pkgInfo) {
+      for (const e of pkgInfo.effects) direct.add(e);
+    }
+    edges.set(fn.id, calls);
+    directEffects.set(fn.id, direct);
+    const initial = new Set([...(fn.effects ?? []), ...direct]);
+    transEffects.set(fn.id, initial);
+    labelById.set(fn.id, pkgInfo ? pkgInfo.label : fn.name);
+  }
+
+  // Fixed-point transitive effect propagation across internal HIR + .tpkg Published Call Contracts.
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const [id, callees] of edges.entries()) {
+      const cur = transEffects.get(id);
+      for (const cid of callees) {
+        const ce = transEffects.get(cid);
+        if (!ce) continue;
+        for (const eff of ce) {
+          if (!cur.has(eff)) {
+            cur.add(eff);
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+
+  const findShortestChain = (startId, forbidEff) => {
+    const queue = [{ id: startId, path: [labelById.get(startId) ?? startId] }];
+    const visited = new Set([startId]);
+    let fallbackLeaf = null;
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      if (effectViolatesForbidden(directEffects.get(cur.id), forbidEff)) {
+        return cur.path;
+      }
+      const nextCallees = (edges.get(cur.id) ?? []).filter((cid) =>
+        effectViolatesForbidden(transEffects.get(cid), forbidEff),
+      );
+      if (nextCallees.length === 0 && !fallbackLeaf) {
+        fallbackLeaf = cur.path;
+      }
+      for (const cid of nextCallees) {
+        if (visited.has(cid)) continue;
+        visited.add(cid);
+        queue.push({ id: cid, path: [...cur.path, labelById.get(cid) ?? cid] });
+      }
+    }
+    return fallbackLeaf ?? [labelById.get(startId) ?? startId];
+  };
+
+  const violations = [];
+  const seenKeys = new Set();
+  const checkEntry = (fn, forbidEff, source) => {
+    const effs = transEffects.get(fn.id);
+    if (!effectViolatesForbidden(effs, forbidEff)) return;
+    const key = `${fn.id}|${forbidEff}`;
+    if (seenKeys.has(key)) return;
+    seenKeys.add(key);
+    const code = EFFECT_TO_DIAG_CODE[forbidEff];
+    const callChain = findShortestChain(fn.id, forbidEff);
+    violations.push({
+      code,
+      entry: fn.name,
+      hirId: fn.id,
+      forbid: forbidEff,
+      source,
+      callChain,
+      message: `${code}: entry '${fn.name}' forbids '${forbidEff}' (call chain: ${callChain.join(' -> ')} [${forbidEff}])`,
+    });
+  };
+
+  for (const pol of policies) {
+    const fn = fnById.get(pol.entry) ?? fnByName.get(pol.entry);
+    if (!fn) {
+      violations.push({
+        code: 'r12-effect-policy-entry-missing',
+        entry: pol.entry,
+        hirId: '',
+        forbid: pol.forbid[0],
+        source: 'project-policy',
+        callChain: [pol.entry],
+        message: `r12-effect-policy-entry-missing: effectPolicies entry '${pol.entry}' not found in compiled program`,
+      });
+      continue;
+    }
+    for (const eff of pol.forbid) checkEntry(fn, eff, 'project-policy');
+  }
+
+  for (const fn of fns) {
+    for (const mk of fn.markers ?? []) {
+      const forbidEff = MARKER_TO_FORBIDDEN_EFFECT[mk];
+      if (forbidEff) checkEntry(fn, forbidEff, `marker:@${mk}`);
+    }
+  }
+
+  return violations;
+}
+
+export function enforceProjectEffectPolicies(hirProgram, rawPolicies = [], loadedPkgRecords = []) {
+  const violations = evaluateHirEffectPolicies(hirProgram, rawPolicies, loadedPkgRecords);
+  if (violations.length > 0) {
+    const err = Object.assign(
+      new TypeError(violations.map((v) => v.message).join('; ')),
+      { code: violations[0].code, violations },
+    );
+    throw err;
+  }
+  return { ok: true, violations: [] };
 }

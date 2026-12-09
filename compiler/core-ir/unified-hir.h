@@ -218,6 +218,7 @@ struct HirFunction {
   std::vector<HirCapture> captures;
   bool needsEnv = false;
   std::vector<HirCapture> ownEnvSlots;
+  std::vector<std::string> markers;
   std::vector<std::string> effects;
   std::vector<std::string> directCalls;
   std::string signatureKey;
