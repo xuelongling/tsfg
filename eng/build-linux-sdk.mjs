@@ -547,7 +547,10 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   }
 
   const manifest = {
-    archiveAudits,
+    archiveAudits: archiveAudits.map(({ path: archPath, ...rest }) => ({
+      ...rest,
+      path: path.isAbsolute(archPath) ? path.relative(sdkDir, archPath).replace(/\\/g, '/') : archPath,
+    })),
     components: {
       coreIrSharedLib: Boolean(compiler.coreIrSo),
       docs: docsInfo,

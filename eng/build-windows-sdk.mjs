@@ -720,7 +720,10 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     fileCount: entries.length,
     files: entries,
     ...(isaAudit ? { isaBaselineAudits: isaAudit.binaries } : {}),
-    peBinaryAudits: depAudit.binaryAudits,
+    peBinaryAudits: depAudit.binaryAudits.map(({ path: binPath, ...rest }) => ({
+      ...rest,
+      path: path.relative(sdkDir, binPath).replace(/\\/g, '/'),
+    })),
     sbomDigest: spdxAudit.sbomDigest,
     sdkName: 'tsfg-windows-x64-sdk',
     target: WINDOWS_X64_TARGET,
