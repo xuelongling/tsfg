@@ -124,6 +124,9 @@ pub const SdkPaths = struct {
     pub fn resolveCoreIrLibAlloc(self: *const SdkPaths, override: ?[]const u8) !?[]u8 {
         if (override) |o| return try self.allocator.dupe(u8, o);
         var env_buf: [1024]u8 = undefined;
+        if (rt.platform.getEnvBuf("TSFG_CORE_IR_DLL", &env_buf)) |v| {
+            if (ju.fileExists(self.io, v)) return try self.allocator.dupe(u8, v);
+        }
         if (rt.platform.getEnvBuf("TSFG_CORE_IR_LIB", &env_buf)) |v| {
             if (ju.fileExists(self.io, v)) return try self.allocator.dupe(u8, v);
         }
