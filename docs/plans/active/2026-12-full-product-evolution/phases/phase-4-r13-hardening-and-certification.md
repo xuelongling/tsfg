@@ -3,7 +3,7 @@
 # Phase 4：R13 系统加固、对抗性 Fuzz 与跨平台发布认证闭环（E9、E10）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/full-product-evolution.md](../../../../spec/full-product-evolution.md)
-状态：pending
+状态：in_progress（`E9` 已合入 `tcfg` `dev` @ `d7a85adcd8`；`E10` 待 `E1`–`E8` 全部收口）
 前置条件：`E9` 基础部分可并行先行，全量联调依赖 `E4`/`E5`；`E10` 依赖 `E1`–`E9` 全部合入 `dev`
 涉及仓库：`tcfg`（`dev`）
 
@@ -16,10 +16,10 @@
     - **字节码结构与位翻转 Fuzz**：以确定性 PRNG 种子（默认固定种子，支持 `TSFG_FUZZ_SEED` 与 `TSFG_FUZZ_ITERS` 覆盖）对合法 `.tbc` 的魔数、节偏移、寄存器索引、跳转目标、异常表区间、常量池 UTF-8/标量标签执行单点与多点变异（>= 200 轮），断言 `runtime/bytecode/verifier.zig` 100% 结构化拒绝、零进程崩溃、零未释放内存。
     - **预解码/向量化随机程序双后端差分 Fuzz**：扩展 `tooling/diff-platform/generator.mjs` 覆盖 `withScratch`、`ScratchSpan`、`Vec2f..Vec4f`、`ByteReader`/`ByteWriter` 与嵌套循环，随机生成 >= 100 个程序在融合 VM、`AOT(x86-64-v2)` 与 `AOT(avx2)` 三路对账；一旦检出偏差自动调用 `reducer.mjs` 缩减并输出最小重放源码与种子。
     - **并发热更 × 高频移动 GC × ECS 取消/OOM 混合长稳压力**：在开启极小年轻代阈值（高频触发移动 GC 重定位）与多线程 ECS Worker 调度的同时，连续注入高频合法/非法 `FunctionCell` 补丁、`.tmeta` 热调事务、Worker 取消令牌与 `ValueArena` OOM 边界，断言零悬垂指针、零句柄代数误判、旧补丁纪元全部安全回收。
-- **验收检查表**：
-  - [ ] `node --experimental-test-module-mocks --test tests/r00/*.test.mjs tests/r01/*.test.mjs` 全量通过且 **`skip == 0`**
-  - [ ] `node --test tests/release/r13-adversarial-fuzz.test.mjs` 100% 通过，指定任意失败模拟用例时 `reducer` 能自动产出最小复现片段
-  - [ ] 合入推送 `tcfg` `origin/dev` 并回收工作树
+- **验收检查表**（`E9` Wave 1 已合入推送 `tcfg` `origin/dev` @ `d7a85adcd8`）：
+  - [x] `tests/r00/windows-check.test.mjs` 在标准 Windows PowerShell 5.1 宿主机 3/3 通过且 **`skip == 0`**（全量 `tests/r00/*.test.mjs tests/r01/*.test.mjs` 将于 `E10` 终验复核）
+  - [x] `node --test tests/release/r13-adversarial-fuzz.test.mjs` 100% 通过（4/4 pass，含 `reducer` 合成失败用例自动缩减自检）
+  - [x] 合入推送 `tcfg` `origin/dev`（`d7a85adcd8`）并回收工作树与分支 `feat/e9-fuzz-r13`
 
 ## 2. 切片 E10：双平台 SDK 对齐、二进制 ISA/依赖闭包审计、文档刷新与完结归档
 
