@@ -8,4 +8,4 @@
 
 ## 当前活跃专项
 
-- **原生增量前端、C-ABI 合流与 Zig 主控 CLI（N1–N8，阶段 A+B）**：[`2026-12-zig-cli-frontend-convergence/plan.md`](2026-12-zig-cli-frontend-convergence/plan.md) | [`progress.md`](2026-12-zig-cli-frontend-convergence/progress.md)（权威技术规格：[`../../spec/zig-cli-and-native-frontend-convergence.md`](../../spec/zig-cli-and-native-frontend-convergence.md)，变更提案：[`../../proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md`](../../proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)）
+- 当前无进行中的活跃专项；最近收口的 `2026-12-zig-cli-frontend-convergence`（`N1`–`N8`）已全量验收并归档至 [`../archive/2026-12-zig-cli-frontend-convergence/progress.md`](../archive/2026-12-zig-cli-frontend-convergence/progress.md)。

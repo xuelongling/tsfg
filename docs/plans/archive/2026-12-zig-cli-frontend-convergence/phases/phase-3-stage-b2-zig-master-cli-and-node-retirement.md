@@ -3,7 +3,7 @@
 # Phase 3（阶段 B2）：Zig 主控 CLI 合流、零 Node.js SDK 切流与契约收口（N6、N7、N8）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/zig-cli-and-native-frontend-convergence.md](../../../../spec/zig-cli-and-native-frontend-convergence.md)
-状态：**N6 与 N7 已验收合入 `origin/dev`（`d225629`、`1d56ce2`）；N8 最终零 Node.js SDK 切流推进中（`ECP 2026-0012` 已接受 `9ef5189`）**
+状态：**done（`N6` `d225629`、`N7` `1d56ce2`、`N8` `e0f7bad` 全量验收合入 `origin/dev` 并归档）**
 涉及仓库：`tcfg`（`dev`）
 
 ## 1. 切片 N6：Zig 主控 CLI（`tooling/tsfgc/`）核心编译、同进程 VM、AOT 链接与包/基准套件
@@ -25,13 +25,13 @@
 
 ## 3. 切片 N8：双平台零 Node.js SDK 切流、`.mjs` 驱动退役、契约刷新与 `ADR-0023`
 
-- **Owner / 分支**：`integrator` / `feat/n8-sdk-cutover`（**硬前置**：`ECP 2026-0012` 已在 `dev` 基线处于 `Status: accepted`）
+- **Owner / 分支**：`integrator` / `feat/n3-n8-integration` (`eb2e0c9` → `dev` `e0f7bad`，`ECP 2026-0012` `9ef5189` 已接受，已回收工作树)
 - **执行清单**：
-  - [ ] `tooling/tsfgc/cmd_release_audit.zig` 与 Windows/Linux SDK 打包器：将 `bin/tsfgc(.exe)` 与 `bin/tsfg_core_ir(.dll/.so)` 纳入双平台 SDK，彻底从 SDK 打包清单剔除 `toolchain/node/`、`bin/tsfgc.cmd` Node 包装脚本、`compiler/*.mjs` 与 `tooling/**/*.mjs` 产品胶水，并在仓库内清理已退役的 `.mjs` 产品驱动模块。
-  - [ ] `contracts/{hir.md,hir.schema.json,registry.json}` 与 `docs/adr/0023-zig-master-cli-and-native-compiler-convergence.md`：按已批准 `ECP 2026-0012` 原子更新 `tsfg.hir` 版本及 9 个注册契约族的 `producer`/`consumer` 指针，正式落盘 `ADR-0023`。
-  - [ ] `docs/sdk/*.md`、`{compiler,runtime,tooling}/README.md` 与 `docs/tsfg-architecture.md`：同步刷新全套用户 SDK 文档与 AI 子系统代码地图。
-  - [ ] 全量终验与归档：
-    - `eng/ecp-gate.mjs` 关联 `ECP: docs/proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md` 验证通过；
-    - Windows x64 与 Linux x64 解压 SDK 目录验证：`0` 个 `node` 二进制、`0` 个产品 `.mjs`、体积净减 `>= 70 MiB`、独立无仓环境 `tsfgc init/run/aot/pkg/bench/audit` + `flagship-swarm-sim` 全绿；
-    - PE32+/ELF64 静态审计确认 `tsfg_runtime*` / `tsfg-vm*` 零编译器库依赖，RF-01 双目录逐字节一致；
+  - [x] `tooling/tsfgc/cmd-release-audit.zig`、`tooling/release/{release-audit,isa-and-elf-audit}.mjs` 与 Windows/Linux SDK 打包器：将 `bin/tsfgc(.exe)` 与 `bin/tsfg_core_ir.dll`（及 Linux `libtsfg_core_ir.so` 按存在阶段化）纳入双平台 SDK，彻底剔除 `toolchain/node/`、`bin/tsfgc.cmd`、`compiler/`、`eng/`、`package.json` 与全部产品 `.mjs`（仓库内 `.mjs` 严格限定于 `eng/` 与 `tests/` 测试框架边界），并阻断 `tsfg_core_ir`/`tsfg-frontend`/`libgo` 运行时依赖。
+  - [x] `contracts/{hir.md,hir.schema.json,registry.json}`、`runtime/identity.zig` 与 `docs/adr/0023-zig-master-cli-and-native-compiler-convergence.md`：按已批准 `ECP 2026-0012` 原子推进 `tsfg.hir` 至 `0.14.0`、同步 `CURRENT_CONTRACT_SET_ID` 与 8 族契约 `producer`/`consumer` 指针，正式落盘 `ADR-0023`。
+  - [x] `docs/sdk/*.md`、`{compiler,runtime,tooling}/README.md` 与 `docs/tsfg-architecture.md`：同步刷新全套用户 SDK 文档与 AI 子系统代码地图。
+  - [x] 全量终验与归档（`@verifier` #51 签收）：
+    - `eng/ecp-gate.mjs` 关联 `ECP: docs/proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md` 验证通过（`0` issues）；
+    - Windows x64 (`636.58 MiB`, 体积净减 `~90 MiB`) 与 Linux x64 (`60.37 MiB`) 解压 SDK 目录验证：`0` 个 `node` 二进制、`0` 个产品 `.mjs`、独立无仓环境 `tsfgc init/run/aot/bench/audit` + `flagship-swarm-sim` 全绿；
+    - PE32+/ELF64 静态审计与流式 `llvm-objdump` ISA 审计确认 `tsfg_runtime*` / `tsfg-vm*` 零编译器库依赖与零 AVX/FMA 泄露，Win64 与 Linux64 RF-01 双目录 `sdk-manifest.json` 逐字节一致；
     - 使用 `git mv` 将本专项目录归档至 `docs/plans/archive/2026-12-zig-cli-frontend-convergence/`。

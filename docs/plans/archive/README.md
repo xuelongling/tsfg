@@ -13,3 +13,4 @@
 | 代码质量与 Vibecoding 文档治理 | 2026-12-09 | Phase 0–4 全量验收通过 | [plan.md](2026-12-codebase-governance/plan.md) / [progress.md](2026-12-codebase-governance/progress.md) |
 | Jai 工程特性吸收与安全增强（S1–S5） | 2026-12-09 | Phase 0–3 / S1–S5 全量验收通过 | [plan.md](2026-12-jai-enhancements/plan.md) / [progress.md](2026-12-jai-enhancements/progress.md) |
 | tsfg 全栈产品演进与认证收口（E1–E10） | 2026-12-10 | Phase 0–4 / E1–E10 全量验收通过 | [plan.md](2026-12-full-product-evolution/plan.md) / [progress.md](2026-12-full-product-evolution/progress.md) |
+| 原生增量前端、C-ABI 合流与 Zig 主控 CLI（N1–N8，阶段 A+B） | 2026-12-10 | Phase 0–3 / N1–N8 全量验收通过（零 Node SDK 切流与 `ADR-0023`） | [plan.md](2026-12-zig-cli-frontend-convergence/plan.md) / [progress.md](2026-12-zig-cli-frontend-convergence/progress.md) |

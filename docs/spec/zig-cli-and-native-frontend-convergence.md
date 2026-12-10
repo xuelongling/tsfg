@@ -2,11 +2,11 @@
 
 # tsfg 原生前端增量引擎、C-ABI 合流与 Zig 主控 CLI 技术规格（阶段 A + B）
 
-状态：draft-ready（待 `E1–E10` 收口后按阶段启动；阶段 B2 受控边界变更关联 [`ECP 2026-0012`](../proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)）
+状态：implemented & archived（`N1`–`N8` 全量验收落地双仓 `origin/dev`；[`ECP 2026-0012`](../proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md) `Status: accepted`，决策见 [`ADR-0023`](../adr/0023-zig-master-cli-and-native-compiler-convergence.md)）
 日期：2026-12-10
 涉及仓库：`tcfg`（自研主产品仓，分支 `dev`）、`typescript`（官方 Go TypeScript 7.0.2 前端 fork，分支 `dev`）
 关联基线：[`docs/tsfg-architecture.md`](../tsfg-architecture.md)、[`docs/r01-language-contract.md`](../r01-language-contract.md)、[`docs/r00-engineering-charter.md`](../r00-engineering-charter.md)、[`docs/r02b-frontend.md`](../r02b-frontend.md)、[`docs/proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md`](../proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)
-专项台账：[`docs/plans/active/2026-12-zig-cli-frontend-convergence/plan.md`](../plans/active/2026-12-zig-cli-frontend-convergence/plan.md)
+专项台账：[`docs/plans/archive/2026-12-zig-cli-frontend-convergence/plan.md`](../plans/archive/2026-12-zig-cli-frontend-convergence/plan.md)
 
 ---
 
