@@ -5,7 +5,7 @@
 专项方案：[plan.md](plan.md)
 权威规格：[docs/spec/zig-cli-and-native-frontend-convergence.md](../../../spec/zig-cli-and-native-frontend-convergence.md)
 变更提案：[docs/proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md](../../../proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)
-状态：**Phase 1–3 并行推进中（`E1–E10` 已归档，`ECP 2026-0012` 已由 Owner `@ifeuille` 签批 `Status: accepted` 并提交 `9ef5189`，`N1`–`N7` 并行开发中）**
+状态：**Phase 1（`N1`–`N3`）与 `N4` Go 端已验收落地 `origin/dev`；Phase 2–3（`N4`/`N5` C++、`N6`/`N7` Zig、`N8` 预备）并行推进中**
 最后更新：2026-12-10
 
 ## 1. 阶段与切片进度总览
@@ -13,14 +13,14 @@
 | 阶段 / 切片 | 负责角色 | 状态 | 涉及仓库与分支 | Commit OID | 验证与集成状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Phase 0：调研收口、`ECP 2026-0012` 起草、签批接受与全栈规格立项 | `integrator` | done | `tcfg` (`dev`) | `9ef5189` (`ECP 2026-0012` `Status: accepted`) | `ecp-gate` `passed`（`baaddeb..9ef5189`，0 issues）、`parseProposal(..., true)` 全边界校验通过；已同步 `origin/dev` |
-| Phase 1 / `N1`：Go 前端 `ParseCache`、`OverlayFS` 与多核确定性 `checkerPool` | `ts-frontend` | in_progress | `typescript` (`dev`) | BASE `b2026b0044` | 并行开发中（`ECP: none`） |
-| Phase 1 / `N2`：模块图+HIR 单通合流与 `--serve-native` 二进制帧守护 | `ts-frontend` | in_progress | `typescript` (`dev`) | BASE `b2026b0044` | 并行开发中（`ECP: none`） |
-| Phase 1 / `N3`：原生 Go `--lsp` 标准 JSON-RPC 2.0 服务与 VS Code 直连 | `ts-frontend` + `dx-lsp` | pending | `typescript` (`dev`) + `tcfg` (`dev`) | - | 紧随 `N1`、`N2` 推进（`ECP: none`） |
-| Phase 2 / `N4`：`TSFGHIR2` 二进制 HIR 编解码器与 JSON 双向逐位对账 | `ts-frontend` + `core-ir` | in_progress | `typescript` (`dev`) + `tcfg` (`feat/n4-n5-core-ir`) | BASE `baaddeb` | 隔离工作树开发中（`ECP: none`） |
-| Phase 2 / `N5`：`libtsfg_core_ir` C-ABI 库化、上下文复用与原生 AOT 入口桩 | `core-ir` | in_progress | `tcfg` (`feat/n4-n5-core-ir`) | BASE `baaddeb` | 隔离工作树开发中（`ECP: none`） |
-| Phase 3 / `N6`：Zig 主控 CLI（`tooling/tsfgc/`）核心编译、同进程 VM、AOT 与包/基准套件 | `zig-cli` | in_progress | `tcfg` (`feat/n6-n7-zig-cli`) | BASE `baaddeb` | 隔离工作树开发中（`ECP: none` 建设期） |
-| Phase 3 / `N7`：Zig 主控 CLI 原生 DAP 调试器与三阶段热更编译服务 | `zig-cli` | in_progress | `tcfg` (`feat/n6-n7-zig-cli`) | BASE `baaddeb` | 隔离工作树开发中（`ECP: none` 建设期） |
-| Phase 3 / `N8`：双平台零 Node.js SDK 切流、`.mjs` 驱动退役、契约刷新与 `ADR-0023` | `integrator` | pending | `tcfg` (`feat/n8-sdk-cutover` → `dev`) | - | `ECP 2026-0012` 已就绪（`9ef5189`）；待 `N3`、`N6`、`N7` 合入后执行切流 |
+| Phase 1 / `N1`：Go 前端 `ParseCache`、`OverlayFS` 与多核确定性 `checkerPool` | `ts-frontend` | done | `typescript` (`dev`) | `94b4c15dbb` + `a7ad43c469` | `@verifier` #25 签收：`go vet` + `go test -race` 12/12 包全绿、100 轮冷热多核逐字节一致、防缓存投毒通过；已同步 `typescript` `origin/dev` |
+| Phase 1 / `N2`：模块图+HIR 单通合流与 `--serve-native` 二进制帧守护 | `ts-frontend` | done | `typescript` (`dev`) | `94b4c15dbb` + `a7ad43c469` | `@verifier` #25 签收：热增量 `TSFGIPC1` 往返中位数 **`1.285 ms`**（`< 5 ms`）、400 轮对抗 Fuzz 0 panic；已同步 `typescript` `origin/dev` |
+| Phase 1 / `N3`：原生 Go `--lsp` 标准 JSON-RPC 2.0 服务与 VS Code 直连 | `ts-frontend` + `integrator` | done | `typescript` (`dev`) + `tcfg` (`dev`) | `typescript` `831e788319` + `a7ad43c469`；`tcfg` `3c6eee1` | `@verifier` #25 签收：`> 16 MiB` 工作区增量响应 **`1.453 ms`** / Hover `< 0.5 ms`；`tcfg` `native-lsp-launch.test.mjs` 3/3 + 扩展激活 1/1 全绿，双仓已同步 `origin/dev` |
+| Phase 2 / `N4`：`TSFGHIR2` 二进制 HIR 编解码器与 JSON 双向逐位对账 | `ts-frontend` + `core-ir` | in_progress | `typescript` (`dev` done) + `tcfg` (`feat/n4-n5-core-ir`) | `typescript` `831e788319` + `a7ad43c469`；`tcfg` 修复 #26 中 | Go 编码器已签收并同步 `origin/dev`（77/77 R01 + 20/20 AOT + flagship + SPIR-V 跨仓逐位一致）；C++ 解码器正在修复 `@verifier` #26 两项阻塞后复验合入 |
+| Phase 2 / `N5`：`libtsfg_core_ir` C-ABI 库化、上下文复用与原生 AOT 入口桩 | `core-ir` | in_progress | `tcfg` (`feat/n4-n5-core-ir`) | `24b59a5`（修复 #26 中） | 78/78 回归、380 轮 Fuzz 与 256 轮上下文复用均过，正在修复 #26 SPDX 头格式与 `nullarg` 崩溃后复验合入 |
+| Phase 3 / `N6`：Zig 主控 CLI（`tooling/tsfgc/`）核心编译、同进程 VM、AOT 与包/基准套件 | `zig-cli` | in_progress | `tcfg` (`feat/n6-n7-zig-cli`) | `720a7b3`（AOT/DLL E2E 推进中） | `zig build test` 9/9 + `runtime/` 129/129 全绿，正在完成 `tsfg_core_ir.dll` + AOT E2E 与 `< 15 ms` / `< 85 ms` 性能门禁 |
+| Phase 3 / `N7`：Zig 主控 CLI 原生 DAP 调试器与三阶段热更编译服务 | `zig-cli` + `core-ir` | in_progress | `tcfg` (`feat/n6-n7-zig-cli` + `feat/n7-zig-dap-watch`) | `720a7b3` 起分支 | DAP 全流程已通过；`watch/*.zig` + `cmd-release-audit.zig` 实测加固中 |
+| Phase 3 / `N8`：双平台零 Node.js SDK 切流、`.mjs` 驱动退役、契约刷新与 `ADR-0023` | `integrator` | in_progress | `tcfg` (`feat/n3-n8-integration`) | 预备提交待复验 | `ECP 2026-0012` 已接受（`9ef5189`）；`ADR-0023`、零 Node SDK 打包器、契约 `0.14.0` 与文档刷新已备齐，待 `N4`–`N7` 全部合入后最终切流 |
 
 ## 2. 活跃工作树登记与回收规则
 
@@ -30,18 +30,21 @@
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `tcfg` | `<worktrees-root>/zig-cli-docs` | `docs/zig-cli-native-frontend-convergence` | `integrator` | Phase 0 文档起草与门禁验证 | `7632ffc` | removed（已合入 `origin/dev` 并回收） | 已完成 `git worktree remove` 并删除临时分支 |
 | `tcfg` | `<worktrees-root>/n4-n5-core-ir` | `feat/n4-n5-core-ir` | `core-ir` | `N4`–`N5` 二进制 HIR 解码与 C-ABI 库化 | `baaddeb` | active | 经 `verifier` 签收并由 `integrator` 合入 `tcfg` `dev` 后执行 `git worktree remove` 与分支清理 |
-| `tcfg` | `<worktrees-root>/n6-n7-zig-cli` | `feat/n6-n7-zig-cli` | `zig-cli` | `N6`–`N7` Zig 主控 CLI、原生 DAP 与热更服务 | `baaddeb` | active | 经 `verifier` 签收并由 `integrator` 合入 `tcfg` `dev` 后执行 `git worktree remove` 与分支清理 |
+| `tcfg` | `<worktrees-root>/n6-n7-zig-cli` | `feat/n6-n7-zig-cli` | `zig-cli` | `N6` + `dap/*` Zig 主控 CLI 与原生 DAP | `baaddeb` | active | 经 `verifier` 签收并由 `integrator` 合入 `tcfg` `dev` 后执行 `git worktree remove` 与分支清理 |
+| `tcfg` | `<worktrees-root>/n7-zig-dap-watch` | `feat/n7-zig-dap-watch` | `core-ir` | `N7` `watch/*.zig` 与 `cmd-release-audit.zig` | `720a7b3` | active | 经 `verifier` 签收并由 `integrator` 合入 `tcfg` `dev` 后执行 `git worktree remove` 与分支清理 |
+| `tcfg` | `<worktrees-root>/n3-n8-integration` | `feat/n3-n8-integration` | `integrator` | `N8` 零 Node SDK 切流、契约 `0.14.0` 与文档预备 | `4795172` | active | `N8` 切流签收合入 `tcfg` `dev` 后执行 `git worktree remove` 与分支清理 |
 
 ## 3. 关键治理与性能指标看板
 
 | 指标 | 现状基线（`0dc4794` / `ed7bf049a4`） | 当前值 | 目标红线 / 验收门槛 |
 | :--- | :--- | :--- | :--- |
-| 单模块热增量编译耗时（`.ts` → `.tbc` + `.tmeta`） | `175.9–185.4 ms`（4 进程 + 3x JSON） | 基线已测 | **`< 15 ms`**（提速 `>= 12x`） |
-| 单模块冷启动编译执行（`tsfgc run hello.ts`） | `~210+ ms` | 基线已测 | **`< 85 ms`**（同进程 `libtsfg_core_ir` + Zig VM） |
-| LSP 工作区容量与单次增量响应 | `8 MiB` `SharedArrayBuffer` 硬上限 | 待切流 | **`> 16 MiB` 工作区 100% 通过且 `< 25 ms`** |
-| 发行版 Binary SDK Node.js / 产品 `.mjs` 数量 | `toolchain/node/node.exe`（`~70–90 MiB`）+ `24,102` LOC `.mjs` | 待切流 | **`0` 个 `node` 二进制、`0` 个产品 `.mjs`，体积净减 `>= 70 MiB`** |
+| 前端热增量 `TSFGIPC1` 往返耗时（`N2`） | `~100+ ms`（每次进程冷启 + 全量扫描） | **`1.285 ms`**（`a7ad43c469`，`@verifier` 实测） | **`< 5 ms`** |
+| 单模块热增量编译耗时（`.ts` → `.tbc` + `.tmeta`） | `175.9–185.4 ms`（4 进程 + 3x JSON） | 待 `N6` 合流实测 | **`< 15 ms`**（提速 `>= 12x`） |
+| 单模块冷启动编译执行（`tsfgc run hello.ts`） | `~210+ ms` | 待 `N6` 合流实测 | **`< 85 ms`**（同进程 `libtsfg_core_ir` + Zig VM） |
+| LSP 工作区容量与单次增量响应 | `8 MiB` `SharedArrayBuffer` 硬上限 | **`> 16 MiB` 全绿，增量 `1.453 ms` / Hover `< 0.5 ms`** | **`> 16 MiB` 工作区 100% 通过且 `< 25 ms`** |
+| 发行版 Binary SDK Node.js / 产品 `.mjs` 数量 | `toolchain/node/node.exe`（`~70–90 MiB`）+ `24,102` LOC `.mjs` | `N8` 预备已就绪（待切流） | **`0` 个 `node` 二进制、`0` 个产品 `.mjs`，体积净减 `>= 70 MiB`** |
 | `tcfg` 生产文件最大行数 | `1,189` LOC | `1,189` LOC | `<= 1,200` LOC（0 文件超标） |
-| `typescript` `.go` 文件最大行数 | `1,457` LOC | `1,457` LOC | `<= 1,500` LOC（0 文件超标） |
+| `typescript` `.go` 文件最大行数 | `1,457` LOC | **`1,077` LOC**（`a7ad43c469`） | `<= 1,500` LOC（0 文件超标） |
 | `ECP 2026-0012` 状态 | - | **`Status: accepted`（`9ef5189`）** | `ecp-gate` `passed` + `parseProposal(..., true)` 通过（已满足 `N8` 准入前提） |
 
 ## 4. 人工待确认事项
@@ -51,7 +54,8 @@
 ## 5. 集成日志与下一会话接力入口
 
 - **2026-12-10（Phase 0 立项与全套文档起草）**：完成编译器前端替代路线一手调研与仓内性能取证；选定**「阶段 A + 阶段 B + 新增 Zig 主控 CLI（`tooling/tsfgc/`）合流」**方案；起草完整 [`ECP 2026-0012`](../../../proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)、权威技术规格 [`docs/spec/zig-cli-and-native-frontend-convergence.md`](../../../spec/zig-cli-and-native-frontend-convergence.md) 及 Phase 1–Phase 3 分阶段执行单。
-- **2026-12-10（`ECP 2026-0012` 签批落地与 Phase 1–3 并行启动）**：在 `E1–E10` 归档基线（`baaddeb`）上完成纯提案提交 `9ef5189`（`Status: draft` → `Status: accepted`，`ecp-gate` `passed` 且 `parseProposal(..., true)` 校验 4 项受控边界全部通过）；登记活跃隔离工作树 `<worktrees-root>/n4-n5-core-ir` 与 `<worktrees-root>/n6-n7-zig-cli` 并同步 `origin/dev`。
+- **2026-12-10（`ECP 2026-0012` 签批落地与 Phase 1–3 并行启动）**：在 `E1–E10` 归档基线（`baaddeb`）上完成纯提案提交 `9ef5189`（`Status: draft` → `Status: accepted`，`ecp-gate` `passed` 且 `parseProposal(..., true)` 校验 4 项受控边界全部通过）；登记活跃隔离工作树并同步 `origin/dev`。
+- **2026-12-10（Phase 1 `N1`–`N3` 及 `N4` Go 端全量签收落地）**：`typescript` `origin/dev` 推进至 `a7ad43c469`（含 `94b4c15dbb`、`831e788319` 与缓存投毒修复，重建 `tsfg-frontend.exe`），热增量 `TSFGIPC1` 往返中位数 `1.285 ms`、`> 16 MiB` LSP 增量响应 `1.453 ms`、Go `TSFGHIR2` 与 JSON 跨仓逐位一致；`tcfg` `dev` 合入 `N3` VS Code 直连客户端与原生 `--lsp` 联调测试（`3c6eee1`，`native-lsp-launch.test.mjs` 3/3 + 扩展激活 1/1 全绿）并同步 `origin/dev`。
 - **下一接力入口**：
-  1. 待 `@verifier` 逐切片签收 `typescript` `N1`–`N4`、`tcfg` `feat/n4-n5-core-ir` 与 `feat/n6-n7-zig-cli` 后，由 `@integrator` 依序合入 `tcfg` `dev`、重建二进制产物、复验测试、推送 `origin/dev` 并回收工作树；
-  2. `N3`、`N6`、`N7` 全部落地后，引用已接受的 `ECP 2026-0012`（`9ef5189`）执行 `N8` 零 Node.js 双平台 SDK 切流与 `ADR-0023` 归档。
+  1. 待 `@verifier` 签收 `feat/n4-n5-core-ir`、`feat/n6-n7-zig-cli` 与 `feat/n7-zig-dap-watch` 后，由 `@integrator` 依序合入 `tcfg` `dev`、重建二进制产物、推送 `origin/dev` 并回收工作树；
+  2. 随后将已预备并验收的 `feat/n3-n8-integration`（`ADR-0023`、零 Node 双平台 SDK 打包器、契约 `0.14.0` 与文档刷新）合入 `tcfg` `dev` 完成 `N8` 切流与双目录 RF-01 重现验收。
