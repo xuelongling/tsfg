@@ -3,7 +3,7 @@
 # Phase 4：R13 系统加固、对抗性 Fuzz 与跨平台发布认证闭环（E9、E10）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/full-product-evolution.md](../../../../spec/full-product-evolution.md)
-状态：in_progress（`E9` 已合入 `tcfg` `dev` @ `d7a85adcd8`；`E10` 待 `E1`–`E8` 全部收口）
+状态：in_progress（`E9` Wave 1 `d7a85adcd8` + Wave 2 `af0f2337ff` 已全部合入推送 `tcfg` `origin/dev`；`E10` 进行中，`typescript` 侧 `b2026b0044` 已推送）
 前置条件：`E9` 基础部分可并行先行，全量联调依赖 `E4`/`E5`；`E10` 依赖 `E1`–`E9` 全部合入 `dev`
 涉及仓库：`tcfg`（`dev`）
 
@@ -16,10 +16,10 @@
     - **字节码结构与位翻转 Fuzz**：以确定性 PRNG 种子（默认固定种子，支持 `TSFG_FUZZ_SEED` 与 `TSFG_FUZZ_ITERS` 覆盖）对合法 `.tbc` 的魔数、节偏移、寄存器索引、跳转目标、异常表区间、常量池 UTF-8/标量标签执行单点与多点变异（>= 200 轮），断言 `runtime/bytecode/verifier.zig` 100% 结构化拒绝、零进程崩溃、零未释放内存。
     - **预解码/向量化随机程序双后端差分 Fuzz**：扩展 `tooling/diff-platform/generator.mjs` 覆盖 `withScratch`、`ScratchSpan`、`Vec2f..Vec4f`、`ByteReader`/`ByteWriter` 与嵌套循环，随机生成 >= 100 个程序在融合 VM、`AOT(x86-64-v2)` 与 `AOT(avx2)` 三路对账；一旦检出偏差自动调用 `reducer.mjs` 缩减并输出最小重放源码与种子。
     - **并发热更 × 高频移动 GC × ECS 取消/OOM 混合长稳压力**：在开启极小年轻代阈值（高频触发移动 GC 重定位）与多线程 ECS Worker 调度的同时，连续注入高频合法/非法 `FunctionCell` 补丁、`.tmeta` 热调事务、Worker 取消令牌与 `ValueArena` OOM 边界，断言零悬垂指针、零句柄代数误判、旧补丁纪元全部安全回收。
-- **验收检查表**（`E9` Wave 1 已合入推送 `tcfg` `origin/dev` @ `d7a85adcd8`）：
+- **验收检查表**（`E9` Wave 1 `d7a85adcd8` + Wave 2 `af0f2337ff` 已全部合入推送 `tcfg` `origin/dev`）：
   - [x] `tests/r00/windows-check.test.mjs` 在标准 Windows PowerShell 5.1 宿主机 3/3 通过且 **`skip == 0`**（全量 `tests/r00/*.test.mjs tests/r01/*.test.mjs` 将于 `E10` 终验复核）
-  - [x] `node --test tests/release/r13-adversarial-fuzz.test.mjs` 100% 通过（4/4 pass，含 `reducer` 合成失败用例自动缩减自检）
-  - [x] 合入推送 `tcfg` `origin/dev`（`d7a85adcd8`）并回收工作树与分支 `feat/e9-fuzz-r13`
+  - [x] `node --test tests/release/r13-adversarial-fuzz.test.mjs tests/diff/diff-platform.test.mjs` 100% 通过（9/9 pass，覆盖 270 轮含 E1/E2 操作码 `160..171` 的 `.tbc` 变异、`>= 100` 个 E1–E3 4 路 VM/双 ISA 差分程序 + `reducer` 自动缩减自检、以及含 E5 `CommandBuffer`/`CancelToken`/`Changed<T>` 的并发长稳压测）
+  - [x] 合入推送 `tcfg` `origin/dev`（`d7a85adcd8` + `af0f2337ff`）并回收工作树与分支 `feat/e9-fuzz-r13` / `feat/e9-fuzz-wave2`
 
 ## 2. 切片 E10：双平台 SDK 对齐、二进制 ISA/依赖闭包审计、文档刷新与完结归档
 
@@ -34,7 +34,7 @@
     - 用户 SDK 文档：`docs/sdk/{README,getting-started,language-guide,cli-and-project,embedding-c-abi,gpu-and-deployment}.md`；
     - 工程与子系统地图：`docs/README.md`、`docs/r13-release-and-rollback-runbook.md`、`compiler/README.md`、`runtime/README.md`、`tooling/README.md` 以及 `typescript` 仓 `tsc/internal/tsfg/README.md`。
 - **全量 DoD 终验与归档检查表**：
-  - [ ] `typescript/tsc`：`go test -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` 全绿（且全部 `.go` `<= 1,500` LOC）
+  - [x] `typescript/tsc`：`go test -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` 全绿（115 个 `.go` 文件最大 1,457 `<= 1,500` LOC，`tsc/internal/tsfg/README.md` 已刷新并推送 `origin/dev` @ `b2026b0044`）
   - [ ] `tcfg/runtime`：`zig build test` 全绿
   - [ ] `tcfg`：`pnpm run verify`（`0 err, 0 skip`）、`pnpm run test:all`、`pnpm run test:acceptance:aot-diff-all`、`node tooling/tsfgc.mjs bench --json` 全绿
   - [ ] `tcfg`：`pnpm run test:linux-cross`、`pnpm run sdk:windows`、`pnpm run sdk:linux` 全绿（且全部 `tcfg` 生产文件 `<= 1,200` LOC、测试文件 `<= 1,500` LOC、`contracts/` `0` 破坏）
