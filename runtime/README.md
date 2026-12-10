@@ -34,4 +34,4 @@ AOT 原生对象 / 补丁 DLL ──► hot-reload/ (FunctionCell 热更) ──
 
 - **VM/AOT 共享真源**：`Array`、`String`、`Map`/`Set`、`Number`/`Math`、`Vec2f..Mat4f` 与 `ByteReader`/`ByteWriter` 语义统一在 `core/` 实现，严禁在 `vm/` 与 `c-abi/` 各自维护重复算法。
 - **双内存平面隔离**：值平面（固定布局值类型、组件、`ValueArena`/`ScratchSpan`、`Vec2f..Mat4f`、`ByteReader`/`ByteWriter`、`StringView`）零 GC、零装箱；引用平面对象经 `Handle<T>` 或已注册 `TsfgAotShadowFrame` 跨界，禁止向 Zig 暴露未注册受管裸指针。
-- **验证前置与单 ABI**：`eval_bytecode` 执行前必须通过 `bytecode/verifier.zig` 验证；受管异常不跨越 `tsfg_rt_*` C-ABI；构建控制面归属 `eng/`。
+- **验证前置、单 ABI 与单向复用铁律**：`eval_bytecode` 执行前必须通过 `bytecode/verifier.zig` 验证；受管异常不跨越 `tsfg_rt_*` C-ABI；构建控制面归属 `eng/`。开发期主控 CLI `tooling/tsfgc/` 可单向导入 `runtime/` 模块（`bytecode/`、`vm/`、`tsfg-profiler.zig`）以实现零子进程同进程执行与 DAP 调试，但 `runtime/build.zig` 的全部发布目标（`tsfg_runtime`、`tsfg-runtime`、`tsfg-vm`）**严禁**反向依赖 `tooling/tsfgc/`、`libtsfg_core_ir`、LLVM、MLIR 或 Go 运行时（[ADR-0023](../docs/adr/0023-zig-master-cli-and-native-compiler-convergence.md)）。

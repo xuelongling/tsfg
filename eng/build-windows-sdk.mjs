@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
-// Hermetic Windows x64 Product SDK Packager:
+// Hermetic Windows x64 Product SDK Packager (zero-Node layout, ECP 2026-0012 / ADR-0023):
 //   Assembles a complete, self-contained Windows x64 `tsfg` SDK layout (`bin/`, `lib/`, `symbols/`,
-//   `include/`, `stdlib/`, `toolchain/`, `redist/lavapipe/`, `docs/`, `examples/`, `compiler/`,
-//   `tooling/`, `contracts/`, `eng/`, `README.md`, `LICENSE`, `NOTICE`, `spdx-sbom.json`,
-//   `sdk-manifest.json`, `sdk-provenance.sig.json`) that runs `tsfgc run`, `tsfgc aot`,
+//   `include/`, `stdlib/`, `toolchain/`, `redist/lavapipe/`, `docs/`, `examples/`,
+//   `tooling/vscode-tsfg/`, `contracts/`, `README.md`, `LICENSE`, `NOTICE`, `spdx-sbom.json`,
+//   `sdk-manifest.json`, `sdk-provenance.sig.json`) that runs native `tsfgc.exe run`/`aot`,
 //   `tsfg-runtime.exe`, `tsfg-vm.exe`, and C/C++ host static/dynamic linking from an isolated
-//   directory with ZERO repository checkout and ZERO ambient Node.js / VS installation!
+//   directory with ZERO repository checkout, ZERO Node.js runtime, and ZERO product `.mjs` scripts!
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -21,7 +21,6 @@ import {
   resolveFrontendExe,
   resolveLavapipeDir,
   resolveLldLinkExe,
-  resolveNodeExe,
   resolveRuntimeDll,
   resolveRuntimeExe,
   resolveRuntimeImpLib,
@@ -93,22 +92,19 @@ const REQUIRED_RUNTIME_VM_SOURCES = [
 ];
 
 const REQUIRED_SDK_TOOLING_FILES = [
-  'tooling/cli/args.mjs',
-  'tooling/cli/cmd-bench.mjs',
-  'tooling/cli/cmd-init-trace.mjs',
-  'tooling/cli/commands.mjs',
-  'tooling/diff-platform/e1-e3-generators.mjs',
-  'tooling/fuzz/adversarial-runner.mjs',
-  'tooling/fuzz/bytecode-mutation.mjs',
-  'tooling/fuzz/churn-stress.mjs',
-  'tooling/release/isa-and-elf-audit.mjs',
-  'tooling/release/release-audit.mjs',
   'tooling/vscode-tsfg/disasm-tweak-panel.js',
   'tooling/vscode-tsfg/extension.js',
   'tooling/vscode-tsfg/lsp-client.js',
   'tooling/vscode-tsfg/package.json',
   'tooling/vscode-tsfg/status-telemetry.js',
   'tooling/vscode-tsfg/syntaxes/tsfg.tm-language.json',
+];
+
+const REQUIRED_CORE_IR_HEADER_SYMBOLS = [
+  'TSFG_CORE_IR_ABI_VERSION',
+  'tsfg_core_ir_context_create',
+  'tsfg_core_ir_compile_hir_bin',
+  'tsfg_core_ir_result_destroy',
 ];
 
 const REQUIRED_HEADER_SYMBOLS = [
@@ -149,13 +145,15 @@ Self-contained Windows x64 (\`windows-x86_64-msvc\`, baseline \`x86-64-v2\`) bin
 
 ## Contents
 
-- \`bin/\` — \`tsfgc.cmd\`, \`tsfg-frontend.exe\`, \`tsfg-core-ir.exe\`, \`tsfg-runtime.exe\`, \`tsfg-vm.exe\`, \`tsfg_runtime.dll\`
+- \`bin/\` — \`tsfgc.exe\`, \`tsfg-frontend.exe\`, \`tsfg_core_ir.dll\`, \`tsfg-runtime.exe\`, \`tsfg-vm.exe\`, \`tsfg_runtime.dll\`
 - \`lib/\` — \`tsfg_runtime.lib\`, \`tsfg_runtime.dll.lib\`
 - \`symbols/\` — detached \`tsfg_runtime.pdb\` debug symbols
-- \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header
+- \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header, \`tsfg_core_ir.h\` compiler toolchain embedding ABI header
 - \`stdlib/\` — \`tsfg-prelude.d.ts\` built-in language type & marker declarations
-- \`toolchain/\` — portable \`node/\`, \`llvm/\` (\`clang-cl.exe\`, \`lld-link.exe\`, builtins & headers), \`msvc/\`, and \`winsdk/\`
+- \`toolchain/\` — \`llvm/\` (\`clang-cl.exe\`, \`lld-link.exe\`, builtins & headers), \`msvc/\`, and \`winsdk/\`
 - \`redist/lavapipe/\` — optional Mesa Lavapipe Vulkan 1.3 software compute fallback (\`vulkan-1.dll\`, \`vulkan_lvp.dll\`, \`lvp_icd.x86_64.json\`)
+- \`tooling/vscode-tsfg/\` — VS Code extension (native \`tsfgc lsp\` / \`tsfgc dap\` over stdio)
+- \`contracts/\` — registered contract schemas and specifications
 - \`docs/\` — user documentation ([Documentation Index](docs/README.md))
 - \`examples/\` — runnable TypeScript (\`examples/hello/hello.ts\`), C host (\`examples/c-host/main.c\`), and 100k-entity swarm showcase (\`examples/flagship-swarm-sim/\`)
 - \`sdk-manifest.json\`, \`sdk-provenance.sig.json\`, \`spdx-sbom.json\`, \`LICENSE\`, \`NOTICE\`
@@ -163,11 +161,11 @@ Self-contained Windows x64 (\`windows-x86_64-msvc\`, baseline \`x86-64-v2\`) bin
 ## Quick Start
 
 \`\`\`cmd
-:: Run TypeScript via Bytecode VM (zero external Node.js required)
-bin\\tsfgc.cmd run examples\\hello\\hello.ts --entry main --args 6,4
+:: Run TypeScript via the in-process Bytecode VM (native tsfgc, zero Node.js)
+bin\\tsfgc.exe run examples\\hello\\hello.ts --entry main --args 6,4
 
 :: Compile & run native Windows x64 AOT executable + detached PDB
-bin\\tsfgc.cmd aot examples\\hello\\hello.ts --entry main --mode exe --profile release --args 6,4 --run
+bin\\tsfgc.exe aot examples\\hello\\hello.ts --entry main --mode exe --profile release --args 6,4 --run
 
 :: Inspect runtime binary info
 bin\\tsfg-runtime.exe --info
@@ -304,6 +302,69 @@ async function ensureRuntimeBinaries(opts = {}) {
   };
 }
 
+function firstExistingPath(candidates) {
+  return candidates.find((candidate) => candidate && existsSync(candidate)) ?? null;
+}
+
+/**
+ * Resolve the native Zig master CLI `tsfgc.exe` (building `tooling/tsfgc` when absent or forced),
+ * plus the `tsfg_core_ir.dll` C-ABI compiler backend and its `include/tsfg_core_ir.h` header.
+ */
+async function ensureNativeCompilerBinaries(opts = {}) {
+  const buildRoot = process.env.TSFG_BUILD_ROOT ?? path.resolve(REPO_ROOT, '..', '..', '..', 'tsfg-build');
+  const tsfgcOutDir = path.join(buildRoot, 'tsfgc');
+  const tsfgcSrcDir = path.join(REPO_ROOT, 'tooling', 'tsfgc');
+  let tsfgcExe = firstExistingPath([opts.tsfgcExe, process.env.TSFG_TSFGC_EXE, path.join(tsfgcOutDir, 'tsfgc.exe')]);
+  if ((!tsfgcExe || opts.forceRebuild) && existsSync(path.join(tsfgcSrcDir, 'build.zig'))) {
+    const zigEnv = resolveZigCacheEnv();
+    await mkdir(tsfgcOutDir, { recursive: true });
+    const r = spawnSync(
+      resolveZigExe(opts.zig),
+      [
+        'build',
+        '-Dflat=true',
+        '--release=safe',
+        '--prefix', tsfgcOutDir,
+        ...(zigEnv.ZIG_LOCAL_CACHE_DIR ? ['--cache-dir', zigEnv.ZIG_LOCAL_CACHE_DIR] : []),
+      ],
+      { cwd: tsfgcSrcDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
+    );
+    if (r.status !== 0) throw new Error(`sdk: zig build tooling/tsfgc failed:\n${r.stderr.toString('utf8')}`);
+    tsfgcExe = path.join(tsfgcOutDir, 'tsfgc.exe');
+  }
+  if (!tsfgcExe || !existsSync(tsfgcExe)) {
+    throw new Error('sdk: native tsfgc.exe not found (set TSFG_TSFGC_EXE or build tooling/tsfgc)');
+  }
+
+  const coreIrExe = resolveCoreIrExe(opts.coreIrExe);
+  const coreIrDll = firstExistingPath([
+    opts.coreIrDll,
+    process.env.TSFG_CORE_IR_DLL,
+    coreIrExe ? path.join(path.dirname(coreIrExe), 'tsfg_core_ir.dll') : null,
+    path.join(buildRoot, 'core-ir-unified', 'bin', 'tsfg_core_ir.dll'),
+  ]);
+  if (!coreIrDll) throw new Error('sdk: tsfg_core_ir.dll not found (set TSFG_CORE_IR_DLL or build compiler/core-ir)');
+  const coreIrHeader = path.join(REPO_ROOT, 'include', 'tsfg_core_ir.h');
+  if (!existsSync(coreIrHeader)) throw new Error(`sdk: required header missing: ${coreIrHeader}`);
+  return { tsfgcExe, coreIrDll, coreIrHeader };
+}
+
+/**
+ * Reject any Node.js runtime, Node launcher, or product `.mjs`/`.cjs` script in the staged SDK.
+ */
+function auditZeroNodeSdkFiles(sdkFiles) {
+  const nodeFiles = sdkFiles.filter((rel) => /(^|\/)node(\.exe)?$/i.test(rel) || rel.startsWith('toolchain/node/'));
+  const scriptFiles = sdkFiles.filter((rel) => /\.(mjs|cjs)$/i.test(rel));
+  const launcherFiles = sdkFiles.filter((rel) => /^bin\/tsfgc\.(cmd|bat|ps1)$/i.test(rel));
+  const violations = [...new Set([...nodeFiles, ...scriptFiles, ...launcherFiles])].sort();
+  return {
+    ok: violations.length === 0,
+    nodeBinaries: nodeFiles.length,
+    productScripts: scriptFiles.length,
+    violations,
+  };
+}
+
 async function copyFileList(srcDir, dstDir, fileNames, requiredNames = []) {
   await mkdir(dstDir, { recursive: true });
   const copied = [];
@@ -320,17 +381,14 @@ async function copyFileList(srcDir, dstDir, fileNames, requiredNames = []) {
 }
 
 async function stagePortableToolchain(sdkDir, opts = {}) {
-  const nodeExe = resolveNodeExe(opts.nodeExe);
   const clangClExe = resolveClangClExe(opts.clangCl);
   const lldLinkExe = resolveLldLinkExe(opts.lldLink);
   const winSdk = resolveWindowsSdkPaths();
 
-  if (!nodeExe || !existsSync(nodeExe)) throw new Error('sdk: node.exe not found for portable toolchain');
   if (!clangClExe || !existsSync(clangClExe)) throw new Error('sdk: clang-cl.exe not found for portable toolchain');
   if (!lldLinkExe || !existsSync(lldLinkExe)) throw new Error('sdk: lld-link.exe not found for portable toolchain');
   if (!winSdk) throw new Error('sdk: MSVC/Windows SDK headers and libraries not found in toolchain closure');
 
-  const nodeDstDir = path.join(sdkDir, 'toolchain', 'node');
   const llvmBinDstDir = path.join(sdkDir, 'toolchain', 'llvm', 'bin');
   const msvcIncDstDir = path.join(sdkDir, 'toolchain', 'msvc', 'include');
   const msvcLibDstDir = path.join(sdkDir, 'toolchain', 'msvc', 'lib', 'x64');
@@ -341,7 +399,6 @@ async function stagePortableToolchain(sdkDir, opts = {}) {
   const winSdkUmLibDst = path.join(sdkDir, 'toolchain', 'winsdk', 'Lib', winSdkVer, 'um', 'x64');
 
   await Promise.all([
-    mkdir(nodeDstDir, { recursive: true }),
     mkdir(llvmBinDstDir, { recursive: true }),
     mkdir(msvcIncDstDir, { recursive: true }),
     mkdir(msvcLibDstDir, { recursive: true }),
@@ -351,7 +408,6 @@ async function stagePortableToolchain(sdkDir, opts = {}) {
   ]);
 
   const copyOps = [
-    cp(nodeExe, path.join(nodeDstDir, 'node.exe')),
     cp(clangClExe, path.join(llvmBinDstDir, 'clang-cl.exe')),
     cp(lldLinkExe, path.join(llvmBinDstDir, 'lld-link.exe')),
     cp(winSdk.msvcInc, msvcIncDstDir, { recursive: true }),
@@ -362,11 +418,6 @@ async function stagePortableToolchain(sdkDir, opts = {}) {
     copyFileList(winSdk.ucrtLib, winSdkUcrtLibDst, UCRT_CORE_LIBS, ['libucrt.lib']),
     copyFileList(winSdk.umLib, winSdkUmLibDst, WINSDK_UM_CORE_LIBS, ['kernel32.lib', 'ntdll.lib']),
   ];
-
-  const nodeLicense = path.join(path.dirname(nodeExe), 'LICENSE');
-  if (existsSync(nodeLicense)) {
-    copyOps.push(cp(nodeLicense, path.join(nodeDstDir, 'LICENSE')));
-  }
 
   let clangVer = null;
   if (winSdk.builtinsLib && existsSync(winSdk.builtinsLib)) {
@@ -546,7 +597,7 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   const includeLavapipe = opts.includeLavapipe !== false;
   const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-windows-x64-sdk'));
   await rm(sdkDir, { recursive: true, force: true });
-  for (const sub of ['bin', 'lib', 'symbols', 'include', 'stdlib', 'compiler', 'tooling', 'contracts', 'eng']) {
+  for (const sub of ['bin', 'lib', 'symbols', 'include', 'stdlib', 'tooling', 'contracts']) {
     await mkdir(path.join(sdkDir, sub), { recursive: true });
   }
 
@@ -556,22 +607,22 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     }
   }
   const bins = await ensureRuntimeBinaries(opts);
+  const compiler = await ensureNativeCompilerBinaries(opts);
   const frontendExe = resolveFrontendExe(opts.frontendExe);
-  const coreIrExe = resolveCoreIrExe(opts.coreIrExe);
   if (!frontendExe || !existsSync(frontendExe)) throw new Error('sdk: tsfg-frontend.exe not found');
-  if (!coreIrExe || !existsSync(coreIrExe)) throw new Error('sdk: tsfg-core-ir.exe not found');
 
-  // 1. Copy native executables, static & dynamic libraries, symbols, headers, prelude, and launchers
+  // 1. Copy native executables, static & dynamic libraries, symbols, headers, and prelude
   const coreCopies = [
+    cp(compiler.tsfgcExe, path.join(sdkDir, 'bin', 'tsfgc.exe')),
     cp(bins.runtimeExe, path.join(sdkDir, 'bin', 'tsfg-runtime.exe')),
     cp(bins.vmExe, path.join(sdkDir, 'bin', 'tsfg-vm.exe')),
     cp(bins.runtimeDll, path.join(sdkDir, 'bin', 'tsfg_runtime.dll')),
     cp(frontendExe, path.join(sdkDir, 'bin', 'tsfg-frontend.exe')),
-    cp(coreIrExe, path.join(sdkDir, 'bin', 'tsfg-core-ir.exe')),
-    cp(path.join(REPO_ROOT, 'bin', 'tsfgc.cmd'), path.join(sdkDir, 'bin', 'tsfgc.cmd')),
+    cp(compiler.coreIrDll, path.join(sdkDir, 'bin', 'tsfg_core_ir.dll')),
     cp(bins.runtimeLib, path.join(sdkDir, 'lib', 'tsfg_runtime.lib')),
     cp(bins.runtimeImpLib, path.join(sdkDir, 'lib', 'tsfg_runtime.dll.lib')),
     cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(sdkDir, 'include', 'tsfg_runtime.h')),
+    cp(compiler.coreIrHeader, path.join(sdkDir, 'include', 'tsfg_core_ir.h')),
     cp(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts')),
     cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE')),
     cp(path.join(REPO_ROOT, 'NOTICE'), path.join(sdkDir, 'NOTICE')),
@@ -581,23 +632,10 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   }
   await Promise.all(coreCopies);
 
-  // 2. Copy JS compiler drivers, tooling (`tsfgc`, `tsfg-lsp`, `tsfg-dap`, `compiler-service`, `fuzz`, `release`), contracts, and shared `eng/` contract modules
+  // 2. Copy the VS Code extension (run by the editor's own extension host) and registered contracts
   await Promise.all([
-    cp(path.join(REPO_ROOT, 'compiler'), path.join(sdkDir, 'compiler'), {
-      recursive: true,
-      filter: (src) =>
-        src !== path.join(REPO_ROOT, 'compiler', 'core-ir') &&
-        !src.includes(`${path.sep}core-ir${path.sep}`) &&
-        !src.endsWith('.cpp') &&
-        !src.endsWith('.hpp') &&
-        !src.endsWith('.h'),
-    }),
-    cp(path.join(REPO_ROOT, 'tooling'), path.join(sdkDir, 'tooling'), { recursive: true }),
+    cp(path.join(REPO_ROOT, 'tooling', 'vscode-tsfg'), path.join(sdkDir, 'tooling', 'vscode-tsfg'), { recursive: true }),
     cp(path.join(REPO_ROOT, 'contracts'), path.join(sdkDir, 'contracts'), { recursive: true }),
-    cp(path.join(REPO_ROOT, 'eng'), path.join(sdkDir, 'eng'), {
-      recursive: true,
-      filter: (src) => src === path.join(REPO_ROOT, 'eng') || src.endsWith('.mjs') || src.endsWith('.json'),
-    }),
   ]);
   for (const rel of REQUIRED_SDK_TOOLING_FILES) {
     if (!existsSync(path.join(sdkDir, ...rel.split('/')))) {
@@ -608,6 +646,12 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   for (const sym of REQUIRED_HEADER_SYMBOLS) {
     if (!stagedHeaderText.includes(sym)) {
       throw new Error(`sdk: staged include/tsfg_runtime.h missing required symbol: ${sym}`);
+    }
+  }
+  const stagedCoreIrHeaderText = await readFile(path.join(sdkDir, 'include', 'tsfg_core_ir.h'), 'utf8');
+  for (const sym of REQUIRED_CORE_IR_HEADER_SYMBOLS) {
+    if (!stagedCoreIrHeaderText.includes(sym)) {
+      throw new Error(`sdk: staged include/tsfg_core_ir.h missing required symbol: ${sym}`);
     }
   }
   const stagedPreludeText = await readFile(path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts'), 'utf8');
@@ -624,14 +668,7 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     stageDocsAndExamples(sdkDir),
   ]);
 
-  // 4. Minimal package.json (`"type": "module"`) so ESM `.mjs` tooling runs cleanly from the unpacked SDK!
-  await writeFile(
-    path.join(sdkDir, 'package.json'),
-    JSON.stringify({ name: 'tsfg-windows-x64-sdk', version: '1.0.0', type: 'module', private: true }, null, 2) + '\n',
-    'utf8',
-  );
-
-  // 5. Run Zero-Compiler-Dependency PE32+ closure audit (exe + dll), baseline x86-64-v2 ISA audit & SPDX 2.3 SBOM generation
+  // 4. Run Zero-Compiler-Dependency PE32+ closure audit (exe + dll), baseline x86-64-v2 ISA audit & SPDX 2.3 SBOM generation
   const shippingPeBinaries = [
     path.join(sdkDir, 'bin', 'tsfg-runtime.exe'),
     path.join(sdkDir, 'bin', 'tsfg-vm.exe'),
@@ -654,8 +691,12 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   const spdxAudit = await auditSpdxAndGenerateSbom(REPO_ROOT);
   await writeFile(path.join(sdkDir, 'spdx-sbom.json'), JSON.stringify(spdxAudit.sbom, null, 2) + '\n', 'utf8');
 
-  // 6. Build canonical SHA-256 manifest for every SDK file + Ed25519 provenance signature
+  // 5. Zero-Node audit + canonical SHA-256 manifest for every SDK file + Ed25519 provenance signature
   const sdkFiles = await listFilesRecursive(sdkDir);
+  const zeroNodeAudit = auditZeroNodeSdkFiles(sdkFiles);
+  if (!zeroNodeAudit.ok) {
+    throw new Error(`sdk: zero-Node SDK violation: ${JSON.stringify(zeroNodeAudit.violations)}`);
+  }
   const entries = [];
   let totalBytes = 0;
   for (const rel of sdkFiles) {
@@ -679,12 +720,16 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     fileCount: entries.length,
     files: entries,
     ...(isaAudit ? { isaBaselineAudits: isaAudit.binaries } : {}),
-    peBinaryAudits: depAudit.binaryAudits,
+    peBinaryAudits: depAudit.binaryAudits.map(({ path: binPath, ...rest }) => ({
+      ...rest,
+      path: path.relative(sdkDir, binPath).replace(/\\/g, '/'),
+    })),
     sbomDigest: spdxAudit.sbomDigest,
     sdkName: 'tsfg-windows-x64-sdk',
     target: WINDOWS_X64_TARGET,
     totalBytes,
     version: '1.0.0',
+    zeroNodeAudit: { nodeBinaries: zeroNodeAudit.nodeBinaries, productScripts: zeroNodeAudit.productScripts },
   };
   await writeFile(path.join(sdkDir, 'sdk-manifest.json'), canonical(manifest) + '\n', 'utf8');
 
@@ -705,7 +750,7 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     'utf8',
   );
 
-  // 7. Optional Windows ZIP archive
+  // 6. Optional Windows ZIP archive
   let zipPath = null;
   if (opts.zip) {
     zipPath = typeof opts.zip === 'string' ? path.resolve(opts.zip) : `${sdkDir}.zip`;

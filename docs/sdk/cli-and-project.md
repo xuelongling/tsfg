@@ -2,18 +2,18 @@
 
 # 命令行与项目构建指南
 
-SDK 提供统一的开发者 CLI `bin\tsfgc.cmd`（Linux x64 SDK 为 `bin/tsfgc`）以及独立的生产运行时 CLI `bin\tsfg-runtime.exe`（Linux x64 SDK 为 `bin/tsfg-runtime`）。
+SDK 提供纯原生 Zig 0.16 开发者主控 CLI `bin\tsfgc.exe`（Linux x64 SDK 为 `bin/tsfgc`）以及零编译器依赖的独立生产运行时 CLI `bin\tsfg-runtime.exe`（Linux x64 SDK 为 `bin/tsfg-runtime`）。`tsfgc` 在同一进程内调用 `libtsfg_core_ir` C-ABI 与 Zig 字节码校验器/解释器，并通过 `TSFGIPC1` 二进制帧守护与 `tsfg-frontend --serve-native` 通信，全程不依赖 Node.js。
 
 ## 1. `tsfgc` 命令行参考
 
 ```cmd
-bin\tsfgc.cmd <command> [options]
+bin\tsfgc.exe <command> [options]
 ```
 
 ### 1.1 `tsfgc init` — 初始化标准项目脚手架
 
 ```cmd
-bin\tsfgc.cmd init <target-dir> [--template minimal|ecs-game|c-host] [--force]
+bin\tsfgc.exe init <target-dir> [--template minimal|ecs-game|c-host] [--force]
 ```
 
 | 参数 | 说明 |
@@ -27,7 +27,7 @@ bin\tsfgc.cmd init <target-dir> [--template minimal|ecs-game|c-host] [--force]
 ### 1.2 `tsfgc run` — 解释执行单个 `.ts` 文件或预编译 `.tbc` 字节码
 
 ```cmd
-bin\tsfgc.cmd run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]
+bin\tsfgc.exe run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]
 ```
 
 | 参数 | 说明 |
@@ -63,7 +63,7 @@ bin\tsfgc.cmd run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--u
 ### 1.3 `tsfgc aot` — 编译为原生可执行文件或动态库
 
 ```cmd
-bin\tsfgc.cmd aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]
+bin\tsfgc.exe aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]
 ```
 
 | 参数 | 说明 |
@@ -86,7 +86,7 @@ bin\tsfgc.cmd aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--e
 ### 1.4 `tsfgc build` — 构建项目与 `.tpkg` 包
 
 ```cmd
-bin\tsfgc.cmd build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]
+bin\tsfgc.exe build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]
 ```
 
 读取 `<project-dir>\tsfg.project.json`，默认启用基于内容哈希的增量编译缓存，输出：
@@ -101,7 +101,7 @@ bin\tsfgc.cmd build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot
 ### 1.5 `tsfgc bench` — 标准化性能基准与双后端等价验证
 
 ```cmd
-bin\tsfgc.cmd bench [filter|file.ts|dir] [--json] [--report <path>] [--iters N] [--warmup W]
+bin\tsfgc.exe bench [filter|file.ts|dir] [--json] [--report <path>] [--iters N] [--warmup W]
 ```
 
 | 参数 | 说明 |
@@ -117,7 +117,7 @@ bin\tsfgc.cmd bench [filter|file.ts|dir] [--json] [--report <path>] [--iters N] 
 ### 1.6 `tsfgc trace` — 统一 Perfetto / Chrome Tracing 火焰图导出
 
 ```cmd
-bin\tsfgc.cmd trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] --out <trace.json>
+bin\tsfgc.exe trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] --out <trace.json>
 ```
 
 | 参数 | 说明 |
@@ -133,22 +133,31 @@ bin\tsfgc.cmd trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fu
 ### 1.7 `tsfgc inspect` — 检查编译产物
 
 ```cmd
-bin\tsfgc.cmd inspect <artifact.tbc | .tmeta | .tsfgabi | .tpkg | .d.ts>
+bin\tsfgc.exe inspect <artifact.tbc | .tmeta | .tsfgabi | .tpkg | .d.ts>
 ```
 
 以 JSON 格式打印字节码函数表与指令统计、组件/系统元数据、ABI 摘要、`.tpkg` 导出清单或 `.d.ts` 导出摘要。
 
-### 1.8 `tsfgc lsp` / `tsfgc dap` / `tsfgc service`
+### 1.8 `tsfgc check` / `tsfgc pkg` / `tsfgc lsp` / `tsfgc dap` / `tsfgc service` / `tsfgc audit`
 
 ```cmd
-:: 启动 JSON-RPC 2.0 Language Server（stdio）
-bin\tsfgc.cmd lsp
+:: 仅执行静态类型、借用、效果与 Core IR 校验（不落盘运行）
+bin\tsfgc.exe check .\src\main.ts
 
-:: 启动 Debug Adapter Protocol 调试服务（stdio）
-bin\tsfgc.cmd dap
+:: 预编译包打包与完整性校验（.tpkg）
+bin\tsfgc.exe pkg verify .\dist\my_pkg.tpkg
 
-:: 启动文件监听热重载与实时参数热调服务
-bin\tsfgc.cmd service --watch .\src\game.ts --tier three_phase --fast-link --timings --tweak-file .\tweaks\live.tweak.json --tmeta .\dist\game.tmeta
+:: 启动原生 JSON-RPC 2.0 Language Server（stdio，拉起并监管 tsfg-frontend --lsp）
+bin\tsfgc.exe lsp
+
+:: 启动原生进程内 Zig VM Debug Adapter Protocol 调试服务（stdio）
+bin\tsfgc.exe dap
+
+:: 启动原生三阶段文件监听热重载与实时参数热调服务
+bin\tsfgc.exe service --watch .\src\game.ts --tier three_phase --fast-link --timings --tweak-file .\tweaks\live.tweak.json --tmeta .\dist\game.tmeta
+
+:: 审计发行版 SDK（零 Node.js、PE32+/ELF64 运行时隔离与 x86-64-v2 ISA 边界；无 llvm-objdump 时可加 --skip-isa）
+bin\tsfgc.exe audit --sdk "%SDK%" --skip-isa
 ```
 
 - `--tier bytecode` 监听保存事件并增量重编译为热更新字节码；`--tier native` / `--tier three_phase` 生成原生热更补丁，配合 `--fast-link` 启用局部 `--emit-only-fn-ids` 与快速开发链接，`--timings` 在响应中附带五段耗时。
@@ -157,8 +166,8 @@ bin\tsfgc.cmd service --watch .\src\game.ts --tier three_phase --fast-link --tim
 ### 1.9 `tsfgc version` / `tsfgc help`
 
 ```cmd
-bin\tsfgc.cmd version
-bin\tsfgc.cmd help
+bin\tsfgc.exe version
+bin\tsfgc.exe help
 ```
 
 **临时目录环境变量**：编译器与随包一致性工具按优先级读取 `TSFG_TEMP_DIR` -> `TEMP` -> `TMP` -> 系统默认临时目录。若默认 `%TEMP%` 不可写或受沙箱限制，可显式设置 `TSFG_TEMP_DIR=<writable-dir>`。
@@ -167,7 +176,7 @@ bin\tsfgc.cmd help
 
 SDK 随包附带零外部 npm 运行期依赖的 VS Code 扩展（`tooling/vscode-tsfg/`，v1.1.0，要求 VS Code `^1.90.0`），提供端到端 IDE 开发体验：
 
-- **持久双向 LSP 客户端（`lsp-client.js` → `tsfgc lsp`）**：实现标准 stdio `Content-Length` 帧 JSON-RPC 2.0 协议，完整支持 `initialize`、`didOpen`/`didChange`/`didSave`/`didClose`、实时 `DiagnosticCollection` 诊断渲染、`HoverProvider`（显示函数推导效果卡片）、`DefinitionProvider`、`CompletionItemProvider` 与进程异常退出后的指数退避自动重连。
+- **持久双向 LSP 客户端（`lsp-client.js`）**：按顺序优先拉起 `bin/tsfgc(.exe) lsp` 或原生 `tsfg-frontend --lsp`（消除历史 `8 MiB` 缓冲上限），实现标准 stdio `Content-Length` 帧 JSON-RPC 2.0 协议，完整支持 `initialize`、`didOpen`/`didChange`/`didSave`/`didClose`、实时 `DiagnosticCollection` 诊断渲染、`HoverProvider`（显示函数推导效果卡片）、`DefinitionProvider`、`CompletionItemProvider` 与进程异常退出后的指数退避自动重连。
 - **函数效果与热更兼容性 CodeLens**：在每个函数定义上方直接展示推导出的静态效果摘要（如 `no_alloc`、`no_gc`、`no_host_io`）与热更新兼容状态，可由 `tsfg.lsp.enableCodeLens` 开关控制。
 - **热更五段耗时实时状态栏（`status-telemetry.js` → `tsfgc service --watch --timings`）**：在底部状态栏持续显示当前执行 Tier（`VM` / `AOT` / `VM/AOT`）、监听状态及最近一次热更补丁的五段耗时明细（`frontendSnapshot`、`hirCoreIr`、`bytecodeEmit`、`mlirLlvmCodegen`、`lldLink`、`total`）。
 - **只读虚拟 `.tbc` / `.tmeta` 反汇编预览与 `.tweak.json` 实时调参面板（`disasm-tweak-panel.js`）**：通过 `TextDocumentContentProvider` 一键以只读虚拟文档预览当前 `.ts` 对应的 `.tbc` 字节码反汇编和 `.tmeta` 组件/Query 布局，并通过内置 Webview 参数面板实时编辑 `.tweak.json` 触发热调。
@@ -184,7 +193,7 @@ SDK 随包附带零外部 npm 运行期依赖的 VS Code 扩展（`tooling/vscod
 | `tsfg.initProject` | — | 交互式调用 `tsfgc init` 初始化新项目 |
 | `tsfg.captureTrace` | — | 调用 `tsfgc trace` 采集 Perfetto / Chrome Trace 火焰图 |
 
-常用扩展配置项：`tsfg.tsfgcPath`、`tsfg.hotReload.tier`（`three_phase` 默认）、`tsfg.hotReload.fastLink`、`tsfg.hotReload.autoStart`、`tsfg.lsp.enableCodeLens`、`tsfg.lsp.maxReconnectAttempts`、`tsfg.tweak.filePath`（默认 `tweaks/live.tweak.json`）。
+常用扩展配置项：`tsfg.tsfgcPath`、`tsfg.frontendPath`（可选，直连 `tsfg-frontend --lsp`）、`tsfg.hotReload.tier`（`three_phase` 默认）、`tsfg.hotReload.fastLink`、`tsfg.hotReload.autoStart`、`tsfg.lsp.enableCodeLens`、`tsfg.lsp.maxReconnectAttempts`、`tsfg.tweak.filePath`（默认 `tweaks/live.tweak.json`）。
 
 ## 3. `tsfg.project.json` 配置格式
 
@@ -248,7 +257,7 @@ bin\tsfg-runtime.exe --serve .\dist\my_game.tbc --tmeta .\dist\my_game.tmeta
 
 > 底层解释器 `bin\tsfg-vm.exe` 从 `stdin` 读取 `.tbc` 二进制流（如 `type .\dist\my_game.tbc | bin\tsfg-vm.exe --run 0`，支持 `--unfused`、`--bench <fnIdx> <iters> --warmup <W>`、`--verify-only` 与 `--profile-trace`），运行 `bin\tsfg-vm.exe --help` 查看完整选项。
 >
-> 如需离线自检随包一致性语料，可执行：
+> 如需对解压后的 SDK 目录执行离线完整性、零 Node.js 与运行时依赖隔离自检，可执行（设置 `TSFG_LLVM_OBJDUMP` 时可省略 `--skip-isa` 执行完整 ISA 审计）：
 > ```cmd
-> "%SDK%\toolchain\node\node.exe" "%SDK%\tooling\conformance\run-conformance.mjs"
+> "%SDK%\bin\tsfgc.exe" audit --sdk "%SDK%" --skip-isa
 > ```

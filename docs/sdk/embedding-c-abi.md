@@ -4,10 +4,12 @@
 
 tsfg 运行时可通过标准 C-ABI 嵌入任意 C、C++ 或 Zig 宿主程序，运行时本身不依赖任何编译器、LLVM/MLIR 或 Node.js 组件。
 
-SDK 提供以下链接形态，共用同一份公开头文件 `include/tsfg_runtime.h`（`TSFG_RUNTIME_ABI_VERSION = 1u`）：
+SDK 提供以下游戏运行时链接形态，共用同一份公开头文件 `include/tsfg_runtime.h`（`TSFG_RUNTIME_ABI_VERSION = 1u`）：
 - **Windows x64 静态链接**：`lib\tsfg_runtime.lib`（单一自包含静态库，部署宿主程序时无需附带额外 DLL）
 - **Windows x64 动态链接**：`lib\tsfg_runtime.dll.lib`（链接期导入库）+ `bin\tsfg_runtime.dll`（运行期动态库）+ `symbols\tsfg_runtime.pdb`（调试符号）
-- **Linux x64 静态链接**：`lib/libtsfg_runtime.a`（基于 `x86-64-v2` 与 `GLIBC <= 2.36` 基线构建，搭配 `-lpthread -lm -ldl` 链接）
+- **Linux x64 静态/动态链接**：`lib/libtsfg_runtime.a` 与 `lib/libtsfg_runtime.so`（基于 `x86-64-v2` 与 `GLIBC <= 2.36` 基线构建，搭配 `-lpthread -lm -ldl` 链接）
+
+> **编译器嵌入 C-ABI（与游戏运行时物理隔离）**：SDK 同时在 `include/tsfg_core_ir.h` 与 `bin/tsfg_core_ir.dll`（Linux 为 `bin/libtsfg_core_ir.so`）提供面向开发工具链的进程内编译后端 C-ABI（`TSFG_CORE_IR_ABI_VERSION = 1u`，支持 `TSFGHIR2` 二进制 HIR 与复用 `TsfgCoreIrContext`）。该动态库仅供 `tsfgc` 或自定义编辑器工具使用，**严禁**链接入最终游戏发布运行时。
 
 ## 1. 宿主示例
 

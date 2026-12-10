@@ -8,11 +8,11 @@
 
 | 文档 | 内容摘要 |
 | --- | --- |
-| [快速开始](getting-started.md) | SDK 目录结构、使用 `tsfgc init` 初始化工程、运行脚本与 `tsfgc bench` 基准测试、`tsfgc trace` 火焰图导出、编译原生 `.exe`/`.dll`、体验 10 万实体 `examples/flagship-swarm-sim/` 与升级版 VS Code 扩展工作流（`tooling/vscode-tsfg/`） |
+| [快速开始](getting-started.md) | 零 Node.js 原生 SDK 目录结构、使用原生 `tsfgc init` 初始化工程、运行脚本与 `tsfgc bench` 基准测试、`tsfgc trace` 火焰图导出、编译原生 `.exe`/`.dll`、体验 10 万实体 `examples/flagship-swarm-sim/` 与 VS Code 扩展工作流（`tooling/vscode-tsfg/`） |
 | [语言与类型指南](language-guide.md) | 定宽数值类型、数组与 `Span`/`ReadSpan` 借用、纪元保护暂存区（`withScratch`/`ScratchArena`/`ScratchSpan<T>`/`ReadScratchSpan<T>`）、SIMD 值平面数学（`Vec2f..Mat4f`）与显式端序零分配编解码（`ByteReader`/`ByteWriter`）、`string`/`StringView`、ECS 过滤器（`With`/`Without`/`Changed`）与确定性 `CommandBuffer`、GPU Compute v2（3D `@gpu_kernel`/`WorkgroupShared`/`gpuAtomic*`）、静态效果门禁及语言边界 |
-| [命令行与项目构建](cli-and-project.md) | `tsfgc` 全部子命令（`init`/`build`/`run`/`aot`/`bench`/`trace`/`inspect`/`lsp`/`dap`/`service`/`version`）、`tsfg.project.json`、`TSFG_FORCE_ISA=x86-64-v2`、升级版 VS Code 扩展（持久双向 LSP、效果 CodeLens、热更五段耗时状态栏、`.tbc`/`.tmeta` 虚拟预览、`.tweak.json` 实时调参面板）与 `tsfg-runtime.exe` 用法 |
-| [C/C++ 嵌入与 ABI 参考](embedding-c-abi.md) | 静态库与动态库链接指南、`include/tsfg_runtime.h` 完整 C-ABI 参考（含 `TsfgArenaMark`/`TsfgScratchSpan`、值平面 `vec`/`byte` 导出、动态 ECS 与确定性 `CommandBuffer` `tsfg_ecs_*` 接口、`ABI v1` `TsfgHostApi` 尾部扩展稳定性）与 GC 阴影栈规则 |
-| [GPU 计算、部署与校验](gpu-and-deployment.md) | GPU Compute v2（3D 工作组、16 KiB `WorkgroupShared`、9 个 32 位整型原子算子、多 Pass ECS↔Vulkan 批量桥接）、Vulkan 1.3 硬件与内置 Lavapipe 软件回退、产品精简分发清单、环境变量参考、PE32+/ELF64 与原生 ISA 审计及 Ed25519 完整性验签 |
+| [命令行与项目构建](cli-and-project.md) | 原生 Zig 0.16 主控 CLI `tsfgc` 全部子命令（`init`/`check`/`build`/`run`/`aot`/`pkg`/`bench`/`trace`/`inspect`/`lsp`/`dap`/`service`/`audit`/`version`）、`tsfg.project.json`、`TSFG_FORCE_ISA=x86-64-v2`、VS Code 扩展（直连 `tsfgc lsp` / `tsfg-frontend --lsp`、效果 CodeLens、热更状态栏、`.tbc`/`.tmeta` 预览、`.tweak.json` 面板）与 `tsfg-runtime` 用法 |
+| [C/C++ 嵌入与 ABI 参考](embedding-c-abi.md) | 静态库与动态库链接指南、`include/tsfg_runtime.h` 游戏宿主完整 C-ABI 参考（含 `TsfgArenaMark`/`TsfgScratchSpan`、值平面 `vec`/`byte` 导出、动态 ECS 与确定性 `CommandBuffer` `tsfg_ecs_*` 接口、`ABI v1` `TsfgHostApi` 尾部扩展稳定性）、GC 阴影栈规则，以及独立编译器嵌入头文件 `include/tsfg_core_ir.h` 说明 |
+| [GPU 计算、部署与校验](gpu-and-deployment.md) | GPU Compute v2（3D 工作组、16 KiB `WorkgroupShared`、9 个 32 位整型原子算子、多 Pass ECS↔Vulkan 批量桥接）、Vulkan 1.3 硬件与内置 Lavapipe 软件回退、产品精简分发清单、环境变量参考、原生 `tsfgc audit`（零 Node.js、PE32+/ELF64 与 ISA 审计）及 Ed25519 完整性验签 |
 
 ## 自带示例与工具扩展
 

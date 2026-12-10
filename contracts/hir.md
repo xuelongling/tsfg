@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# tsfg.hir 0.13.0
+# tsfg.hir 0.14.0
 
 M10 includes ordinary scalar assignment, compound/update results and bool/nullish
 short circuit assignment; see docs/r03-ordinary-expressions.md. Bare locals own
@@ -237,3 +237,12 @@ Every ordinary scalar and module HIR owns the complete admitted `inputScope`; th
 The current official Snapshot0.10 producer has no complete multi-file module facts. Its ordinary output is not restamped or supplemented with invented empty module tables. Module Source acceptance remains open until genuine producer facts are available and accepted.
 
 The separately selected String-facts profile retains its existing exact single-source, all-string, zero-parameter, single-return shape and independently verified caller-selected facts context. It has no scalar `inputScope` or `parameterInitializers`; it cannot carry module tables or mix scalar functions. This profile does not admit Source module facts or relax scalar/default/presence validation.
+
+## Binary HIR v2 framing (`TSFGHIR2`, 0.14.0)
+
+Under accepted [ECP 2026-0012](../docs/proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md) and [ADR-0023](../docs/adr/0023-zig-master-cli-and-native-compiler-convergence.md), `tsfg.hir` `0.14.0` registers the exact-match `TSFGHIR2` compact binary envelope alongside canonical `tsfg.hir.v1` JSON (`0.13.0` inspection/conformance baseline):
+
+- **Header (64 bytes, little-endian)**: `magic` = ASCII `"TSFGHIR2"`, `version_major = 2` (`u16`), `version_minor = 0` (`u16`), `section_count` (`u32`), `total_byte_len` (`u64`), `payload_sha256` (`[32]u8` SHA-256 over bytes `[64..total_byte_len)`), and `flags` (`u64`, `bit0 = HasErrorDiagnostics`).
+- **Section directory & tables**: immediately followed at offset `64` by `SectionEntry[section_count]` (16 bytes each) pointing to 4-byte aligned, non-overlapping sections `1..27` (`STRINGS`, `SPANS`, `DIAGS`, `TYPES`, `GLOBALS`, `MODULES`, `FUNCTIONS`, `STMTS`, `EXPRS`, `PROGRAM`, string/stmt/expr reference slices, key-value pairs, fields, methods, params, captures, ECS systems/accesses/filters, GPU kernels/bindings/shared, switch cases, object properties, and UTF-16LE `CODE_UNITS`).
+- **Bounds & integrity**: string pool entries are deduplicated, sorted UTF-8 with `id 0 == ""`; statement and expression records use single-ownership pre-order tree encoding (`kInvalidId = 0xFFFFFFFFu`, max nesting depth `512`); decoders reject non-canonical offsets, overlaps, cardinality overflows, invalid UTF-8, cycles, and digest mismatches before Core IR construction.
+- **Transport & in-process consumer**: produced by `typescript/tsc/internal/tsfg/binhir` (`tsfg-frontend --serve-native` over `TSFGIPC1` or `--tsfg-hir-bin-v2`) and consumed in-process through `include/tsfg_core_ir.h` (`tsfg_core_ir_compile_hir_bin` in `libtsfg_core_ir`). For identical source inputs, `TSFGHIR2` and `tsfg.hir.v1` JSON must yield bit-for-bit identical `.tbc`, `.tmeta`, AOT `.obj`, and SPIR-V outputs.

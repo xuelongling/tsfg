@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
-// Cross-Platform Linux x86_64 GNU (`linux-x86_64-gnu`) Product SDK Packager:
-//   Cross-compiles native ELF64 x86-64 binaries (`tsfg-runtime`, `tsfg-vm`, `tsfg-frontend`),
+// Cross-Platform Linux x86_64 GNU (`linux-x86_64-gnu`) Product SDK Packager (zero-Node layout, ECP 2026-0012 / ADR-0023):
+//   Cross-compiles native ELF64 x86-64 binaries (`tsfgc`, `tsfg-runtime`, `tsfg-vm`, `tsfg-frontend`),
 //   shared runtime (`libtsfg_runtime.so`), and static archive (`libtsfg_runtime.a`) directly from Windows or Linux,
+//   stages the `libtsfg_core_ir.so` C-ABI compiler backend,
 //   audits ELF64 headers, `DT_NEEDED` dynamic closure, R13 Debian 12 GLIBC baseline (`<= GLIBC_2.36`),
 //   and strict `x86-64-v2` baseline ISA disassembly (zero VEX/EVEX/AVX/FMA leakage),
-//   and emits a self-contained Linux x64 SDK layout with docs, examples, SPDX 2.3 SBOM, SHA-256 manifest, and Ed25519 provenance.
+//   and emits a self-contained Linux x64 SDK layout (zero Node.js runtime, zero product `.mjs`) with docs,
+//   examples, SPDX 2.3 SBOM, SHA-256 manifest, and Ed25519 provenance.
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -59,22 +61,19 @@ const REQUIRED_RUNTIME_VM_SOURCES = [
 ];
 
 const REQUIRED_SDK_TOOLING_FILES = [
-  'tooling/cli/args.mjs',
-  'tooling/cli/cmd-bench.mjs',
-  'tooling/cli/cmd-init-trace.mjs',
-  'tooling/cli/commands.mjs',
-  'tooling/diff-platform/e1-e3-generators.mjs',
-  'tooling/fuzz/adversarial-runner.mjs',
-  'tooling/fuzz/bytecode-mutation.mjs',
-  'tooling/fuzz/churn-stress.mjs',
-  'tooling/release/isa-and-elf-audit.mjs',
-  'tooling/release/release-audit.mjs',
   'tooling/vscode-tsfg/disasm-tweak-panel.js',
   'tooling/vscode-tsfg/extension.js',
   'tooling/vscode-tsfg/lsp-client.js',
   'tooling/vscode-tsfg/package.json',
   'tooling/vscode-tsfg/status-telemetry.js',
   'tooling/vscode-tsfg/syntaxes/tsfg.tm-language.json',
+];
+
+const REQUIRED_CORE_IR_HEADER_SYMBOLS = [
+  'TSFG_CORE_IR_ABI_VERSION',
+  'tsfg_core_ir_context_create',
+  'tsfg_core_ir_compile_hir_bin',
+  'tsfg_core_ir_result_destroy',
 ];
 
 const REQUIRED_FLAGSHIP_EXAMPLE_FILES = [
@@ -115,10 +114,12 @@ Self-contained Linux x64 (\`linux-x86_64-gnu\`, baseline \`x86-64-v2\`, Debian 1
 
 ## Contents
 
-- \`bin/\` — \`tsfgc\`, \`tsfg-frontend\`, \`tsfg-runtime\`, \`tsfg-vm\`
+- \`bin/\` — \`tsfgc\`, \`tsfg-frontend\`, \`libtsfg_core_ir.so\`, \`tsfg-runtime\`, \`tsfg-vm\`
 - \`lib/\` — \`libtsfg_runtime.a\`, \`libtsfg_runtime.so\`
-- \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header
+- \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header, \`tsfg_core_ir.h\` compiler toolchain embedding ABI header
 - \`stdlib/\` — \`tsfg-prelude.d.ts\` built-in language type & marker declarations
+- \`tooling/vscode-tsfg/\` — VS Code extension (native \`tsfgc lsp\` / \`tsfgc dap\` over stdio)
+- \`contracts/\` — registered contract schemas and specifications
 - \`docs/\` — user documentation ([Documentation Index](docs/README.md))
 - \`examples/\` — runnable TypeScript (\`examples/hello/hello.ts\`), C host (\`examples/c-host/main.c\`), and 100k-entity swarm showcase (\`examples/flagship-swarm-sim/\`)
 - \`sdk-manifest.json\`, \`sdk-provenance.sig.json\`, \`spdx-sbom.json\`, \`LICENSE\`, \`NOTICE\`
@@ -286,6 +287,66 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
   return { vmExe, runtimeExe, runtimeLib, runtimeSo, frontendExe };
 }
 
+/**
+ * Cross-compile the native Zig master CLI (`tsfgc`) for Linux x86_64 GNU and resolve the
+ * `libtsfg_core_ir.so` C-ABI compiler backend plus its `include/tsfg_core_ir.h` header.
+ */
+export async function ensureLinuxCompilerArtifacts(opts = {}) {
+  const outRoot = path.resolve(
+    opts.artifactDir ??
+      process.env.TSFG_LINUX_BUILD_DIR ??
+      path.join(process.env.TSFG_BUILD_ROOT ?? path.resolve(REPO_ROOT, '..', '..', '..', 'tsfg-build'), 'linux-x64'),
+  );
+  await mkdir(outRoot, { recursive: true });
+  const tsfgcExe = path.join(outRoot, 'tsfgc');
+  const tsfgcSrcDir = path.join(REPO_ROOT, 'tooling', 'tsfgc');
+  if ((!existsSync(tsfgcExe) || opts.forceRebuild) && existsSync(path.join(tsfgcSrcDir, 'build.zig'))) {
+    const zigEnv = resolveZigCacheEnv();
+    const r = spawnSync(
+      resolveZigExe(opts.zig),
+      [
+        'build',
+        '-Dtarget=x86_64-linux-gnu',
+        '-Dcpu=x86_64_v2',
+        '-Dflat=true',
+        '--release=safe',
+        '--prefix', outRoot,
+        ...(zigEnv.ZIG_LOCAL_CACHE_DIR ? ['--cache-dir', zigEnv.ZIG_LOCAL_CACHE_DIR] : []),
+      ],
+      { cwd: tsfgcSrcDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
+    );
+    if (r.status !== 0) throw new Error(`linux-sdk: zig build tooling/tsfgc failed:\n${r.stderr.toString('utf8')}`);
+  }
+  if (!existsSync(tsfgcExe)) {
+    throw new Error('linux-sdk: native tsfgc Linux binary not found and tooling/tsfgc/build.zig absent');
+  }
+
+  const coreIrSo = [opts.coreIrSo, process.env.TSFG_LINUX_CORE_IR_SO, path.join(outRoot, 'libtsfg_core_ir.so')]
+    .find((candidate) => candidate && existsSync(candidate)) ?? null;
+  if (!coreIrSo && opts.requireCoreIrSo) {
+    throw new Error('linux-sdk: libtsfg_core_ir.so not found (set TSFG_LINUX_CORE_IR_SO or cross-build compiler/core-ir)');
+  }
+  const coreIrHeader = path.join(REPO_ROOT, 'include', 'tsfg_core_ir.h');
+  if (!existsSync(coreIrHeader)) throw new Error(`linux-sdk: required header missing: ${coreIrHeader}`);
+  return { tsfgcExe, coreIrSo, coreIrHeader };
+}
+
+/**
+ * Reject any Node.js runtime, Node launcher, or product `.mjs`/`.cjs` script in the staged SDK.
+ */
+function auditZeroNodeSdkFiles(sdkFiles) {
+  const nodeFiles = sdkFiles.filter((rel) => /(^|\/)node(\.exe)?$/i.test(rel) || rel.startsWith('toolchain/node/'));
+  const scriptFiles = sdkFiles.filter((rel) => /\.(mjs|cjs)$/i.test(rel));
+  const launcherFiles = sdkFiles.filter((rel) => /^bin\/tsfgc\.(cmd|bat|ps1)$/i.test(rel));
+  const violations = [...new Set([...nodeFiles, ...scriptFiles, ...launcherFiles])].sort();
+  return {
+    ok: violations.length === 0,
+    nodeBinaries: nodeFiles.length,
+    productScripts: scriptFiles.length,
+    violations,
+  };
+}
+
 async function stageLinuxDocsAndExamples(sdkDir) {
   const docsDst = path.join(sdkDir, 'docs');
   const examplesHelloDst = path.join(sdkDir, 'examples', 'hello');
@@ -371,7 +432,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   }
   const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-linux-x64-sdk'));
   await rm(sdkDir, { recursive: true, force: true });
-  for (const sub of ['bin', 'lib', 'include', 'stdlib', 'compiler', 'tooling', 'contracts', 'eng']) {
+  for (const sub of ['bin', 'lib', 'include', 'stdlib', 'tooling', 'contracts']) {
     await mkdir(path.join(sdkDir, sub), { recursive: true });
   }
 
@@ -381,36 +442,29 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     }
   }
   const bins = await ensureLinuxRuntimeArtifacts(opts);
+  const compiler = await ensureLinuxCompilerArtifacts(opts);
 
-  await Promise.all([
+  const binaryCopies = [
+    cp(compiler.tsfgcExe, path.join(sdkDir, 'bin', 'tsfgc')),
     cp(bins.runtimeExe, path.join(sdkDir, 'bin', 'tsfg-runtime')),
     cp(bins.vmExe, path.join(sdkDir, 'bin', 'tsfg-vm')),
     cp(bins.frontendExe, path.join(sdkDir, 'bin', 'tsfg-frontend')),
-    cp(path.join(REPO_ROOT, 'bin', 'tsfgc'), path.join(sdkDir, 'bin', 'tsfgc')),
     cp(bins.runtimeLib, path.join(sdkDir, 'lib', 'libtsfg_runtime.a')),
     cp(bins.runtimeSo, path.join(sdkDir, 'lib', 'libtsfg_runtime.so')),
     cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(sdkDir, 'include', 'tsfg_runtime.h')),
+    cp(compiler.coreIrHeader, path.join(sdkDir, 'include', 'tsfg_core_ir.h')),
     cp(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts')),
     cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE')),
     cp(path.join(REPO_ROOT, 'NOTICE'), path.join(sdkDir, 'NOTICE')),
-  ]);
+  ];
+  if (compiler.coreIrSo) {
+    binaryCopies.push(cp(compiler.coreIrSo, path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')));
+  }
+  await Promise.all(binaryCopies);
 
   await Promise.all([
-    cp(path.join(REPO_ROOT, 'compiler'), path.join(sdkDir, 'compiler'), {
-      recursive: true,
-      filter: (src) =>
-        src !== path.join(REPO_ROOT, 'compiler', 'core-ir') &&
-        !src.includes(`${path.sep}core-ir${path.sep}`) &&
-        !src.endsWith('.cpp') &&
-        !src.endsWith('.hpp') &&
-        !src.endsWith('.h'),
-    }),
-    cp(path.join(REPO_ROOT, 'tooling'), path.join(sdkDir, 'tooling'), { recursive: true }),
+    cp(path.join(REPO_ROOT, 'tooling', 'vscode-tsfg'), path.join(sdkDir, 'tooling', 'vscode-tsfg'), { recursive: true }),
     cp(path.join(REPO_ROOT, 'contracts'), path.join(sdkDir, 'contracts'), { recursive: true }),
-    cp(path.join(REPO_ROOT, 'eng'), path.join(sdkDir, 'eng'), {
-      recursive: true,
-      filter: (src) => src === path.join(REPO_ROOT, 'eng') || src.endsWith('.mjs') || src.endsWith('.json'),
-    }),
   ]);
   for (const rel of REQUIRED_SDK_TOOLING_FILES) {
     if (!existsSync(path.join(sdkDir, ...rel.split('/')))) {
@@ -423,6 +477,12 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
       throw new Error(`linux-sdk: staged include/tsfg_runtime.h missing required symbol: ${sym}`);
     }
   }
+  const stagedCoreIrHeaderText = await readFile(path.join(sdkDir, 'include', 'tsfg_core_ir.h'), 'utf8');
+  for (const sym of REQUIRED_CORE_IR_HEADER_SYMBOLS) {
+    if (!stagedCoreIrHeaderText.includes(sym)) {
+      throw new Error(`linux-sdk: staged include/tsfg_core_ir.h missing required symbol: ${sym}`);
+    }
+  }
   const stagedPreludeText = await readFile(path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts'), 'utf8');
   for (const sym of REQUIRED_PRELUDE_SYMBOLS) {
     if (!stagedPreludeText.includes(sym)) {
@@ -432,12 +492,6 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
 
   const docsInfo = await stageLinuxDocsAndExamples(sdkDir);
 
-  await writeFile(
-    path.join(sdkDir, 'package.json'),
-    JSON.stringify({ name: 'tsfg-linux-x64-sdk', version: '1.0.0', type: 'module', private: true }, null, 2) + '\n',
-    'utf8',
-  );
-
   // ELF64 binary dependency closure + R13 Debian 12 GLIBC baseline (`<= GLIBC_2.36`) + x86-64-v2 ISA audit
   const shippingElfRuntimeBinaries = [
     path.join(sdkDir, 'bin', 'tsfg-runtime'),
@@ -445,7 +499,12 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     path.join(sdkDir, 'lib', 'libtsfg_runtime.so'),
   ];
   const elfDepAudit = await auditElf64DependencyAndGlibcBaseline(
-    [...shippingElfRuntimeBinaries, path.join(sdkDir, 'bin', 'tsfg-frontend')],
+    [
+      ...shippingElfRuntimeBinaries,
+      path.join(sdkDir, 'bin', 'tsfg-frontend'),
+      path.join(sdkDir, 'bin', 'tsfgc'),
+      ...(compiler.coreIrSo ? [path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')] : []),
+    ],
     { maxGlibc: opts.maxGlibc ?? R13_LINUX_GLIBC_BASELINE },
   );
   if (!elfDepAudit.ok) {
@@ -471,6 +530,10 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   await writeFile(path.join(sdkDir, 'spdx-sbom.json'), JSON.stringify(spdxAudit.sbom, null, 2) + '\n', 'utf8');
 
   const sdkFiles = await listFilesRecursive(sdkDir);
+  const zeroNodeAudit = auditZeroNodeSdkFiles(sdkFiles);
+  if (!zeroNodeAudit.ok) {
+    throw new Error(`linux-sdk: zero-Node SDK violation: ${JSON.stringify(zeroNodeAudit.violations)}`);
+  }
   const entries = [];
   let totalBytes = 0;
   for (const rel of sdkFiles) {
@@ -484,8 +547,12 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   }
 
   const manifest = {
-    archiveAudits,
+    archiveAudits: archiveAudits.map(({ path: archPath, ...rest }) => ({
+      ...rest,
+      path: path.isAbsolute(archPath) ? path.relative(sdkDir, archPath).replace(/\\/g, '/') : archPath,
+    })),
     components: {
+      coreIrSharedLib: Boolean(compiler.coreIrSo),
       docs: docsInfo,
       sharedRuntime: true,
     },
@@ -500,6 +567,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     target: LINUX_X64_TARGET,
     totalBytes,
     version: '1.0.0',
+    zeroNodeAudit: { nodeBinaries: zeroNodeAudit.nodeBinaries, productScripts: zeroNodeAudit.productScripts },
   };
   await writeFile(path.join(sdkDir, 'sdk-manifest.json'), canonical(manifest) + '\n', 'utf8');
 

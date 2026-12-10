@@ -118,7 +118,13 @@ test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 
     assert.equal(res.manifest.target.target, 'linux-x86_64-gnu');
     assert.equal(res.manifest.target.triple, 'x86_64-unknown-linux-gnu');
     assert.equal(res.manifest.glibcBaseline, `GLIBC_${R13_LINUX_GLIBC_BASELINE}`);
-    assert.ok(res.manifest.fileCount >= 100, `expected >=100 SDK files, got ${res.manifest.fileCount}`);
+    assert.ok(res.manifest.fileCount >= 60, `expected >=60 SDK files, got ${res.manifest.fileCount}`);
+    assert.deepEqual(res.manifest.zeroNodeAudit, { nodeBinaries: 0, productScripts: 0 });
+    const shippedScripts = res.manifest.files.filter((entry) => /\.(mjs|cjs)$/i.test(entry.path) || /(^|\/)node$/i.test(entry.path));
+    assert.deepEqual(shippedScripts, [], 'zero-Node Linux SDK must contain 0 node binaries and 0 product .mjs scripts');
+    for (const forbidden of ['compiler', 'eng', 'package.json', 'tooling/tsfgc.mjs', 'tooling/cli', 'tooling/lsp']) {
+      assert.equal(existsSync(path.join(sdkDir, forbidden)), false, `zero-Node Linux SDK must not ship: ${forbidden}`);
+    }
     assert.equal(res.provenance.valid, true);
     assert.equal(res.provenance.tamperedRejected, true);
 
@@ -127,9 +133,17 @@ test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 
       path.join(sdkDir, 'bin', 'tsfg-vm'),
       path.join(sdkDir, 'lib', 'libtsfg_runtime.so'),
     ];
-    for (const p of [...shippingElfRuntime, path.join(sdkDir, 'bin', 'tsfg-frontend')]) {
+    for (const p of [
+      ...shippingElfRuntime,
+      path.join(sdkDir, 'bin', 'tsfg-frontend'),
+      path.join(sdkDir, 'bin', 'tsfgc'),
+      ...(res.manifest.components.coreIrSharedLib ? [path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')] : []),
+    ]) {
       assert.ok(existsSync(p), `missing Linux SDK ELF64 artifact: ${p}`);
     }
+    const tsfgcAudit = res.elfAudits.find((audit) => audit.path.endsWith('tsfgc'));
+    assert.ok(tsfgcAudit, 'native tsfgc must be part of the ELF64/GLIBC audit');
+    assert.equal(tsfgcAudit.isElf64, true);
 
     const elfDepAudit = await auditElf64DependencyAndGlibcBaseline(shippingElfRuntime);
     assert.equal(elfDepAudit.ok, true, `ELF64/GLIBC audit failed: ${JSON.stringify(elfDepAudit.violations)}`);
@@ -179,6 +193,7 @@ test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 
       'lib/libtsfg_runtime.a',
       'lib/libtsfg_runtime.so',
       'include/tsfg_runtime.h',
+      'include/tsfg_core_ir.h',
       'stdlib/tsfg-prelude.d.ts',
       'docs/README.md',
       'docs/getting-started.md',
@@ -191,12 +206,6 @@ test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 
       'examples/flagship-swarm-sim/tsfg.project.json',
       'examples/flagship-swarm-sim/src/main.ts',
       'examples/flagship-swarm-sim/host/host-main.c',
-      'tooling/cli/cmd-bench.mjs',
-      'tooling/cli/cmd-init-trace.mjs',
-      'tooling/diff-platform/e1-e3-generators.mjs',
-      'tooling/fuzz/adversarial-runner.mjs',
-      'tooling/release/isa-and-elf-audit.mjs',
-      'tooling/release/release-audit.mjs',
       'tooling/vscode-tsfg/package.json',
       'tooling/vscode-tsfg/extension.js',
       'sdk-manifest.json',
