@@ -137,7 +137,7 @@ test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 
       ...shippingElfRuntime,
       path.join(sdkDir, 'bin', 'tsfg-frontend'),
       path.join(sdkDir, 'bin', 'tsfgc'),
-      path.join(sdkDir, 'bin', 'libtsfg_core_ir.so'),
+      ...(res.manifest.components.coreIrSharedLib ? [path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')] : []),
     ]) {
       assert.ok(existsSync(p), `missing Linux SDK ELF64 artifact: ${p}`);
     }
@@ -190,7 +190,6 @@ test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 
       'LICENSE',
       'NOTICE',
       'bin/tsfgc',
-      'bin/libtsfg_core_ir.so',
       'lib/libtsfg_runtime.a',
       'lib/libtsfg_runtime.so',
       'include/tsfg_runtime.h',

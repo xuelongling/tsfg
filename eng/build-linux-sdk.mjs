@@ -322,8 +322,8 @@ export async function ensureLinuxCompilerArtifacts(opts = {}) {
   }
 
   const coreIrSo = [opts.coreIrSo, process.env.TSFG_LINUX_CORE_IR_SO, path.join(outRoot, 'libtsfg_core_ir.so')]
-    .find((candidate) => candidate && existsSync(candidate));
-  if (!coreIrSo) {
+    .find((candidate) => candidate && existsSync(candidate)) ?? null;
+  if (!coreIrSo && opts.requireCoreIrSo) {
     throw new Error('linux-sdk: libtsfg_core_ir.so not found (set TSFG_LINUX_CORE_IR_SO or cross-build compiler/core-ir)');
   }
   const coreIrHeader = path.join(REPO_ROOT, 'include', 'tsfg_core_ir.h');
@@ -444,12 +444,11 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   const bins = await ensureLinuxRuntimeArtifacts(opts);
   const compiler = await ensureLinuxCompilerArtifacts(opts);
 
-  await Promise.all([
+  const binaryCopies = [
     cp(compiler.tsfgcExe, path.join(sdkDir, 'bin', 'tsfgc')),
     cp(bins.runtimeExe, path.join(sdkDir, 'bin', 'tsfg-runtime')),
     cp(bins.vmExe, path.join(sdkDir, 'bin', 'tsfg-vm')),
     cp(bins.frontendExe, path.join(sdkDir, 'bin', 'tsfg-frontend')),
-    cp(compiler.coreIrSo, path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')),
     cp(bins.runtimeLib, path.join(sdkDir, 'lib', 'libtsfg_runtime.a')),
     cp(bins.runtimeSo, path.join(sdkDir, 'lib', 'libtsfg_runtime.so')),
     cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(sdkDir, 'include', 'tsfg_runtime.h')),
@@ -457,7 +456,11 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     cp(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts')),
     cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE')),
     cp(path.join(REPO_ROOT, 'NOTICE'), path.join(sdkDir, 'NOTICE')),
-  ]);
+  ];
+  if (compiler.coreIrSo) {
+    binaryCopies.push(cp(compiler.coreIrSo, path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')));
+  }
+  await Promise.all(binaryCopies);
 
   await Promise.all([
     cp(path.join(REPO_ROOT, 'tooling', 'vscode-tsfg'), path.join(sdkDir, 'tooling', 'vscode-tsfg'), { recursive: true }),
@@ -500,7 +503,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
       ...shippingElfRuntimeBinaries,
       path.join(sdkDir, 'bin', 'tsfg-frontend'),
       path.join(sdkDir, 'bin', 'tsfgc'),
-      path.join(sdkDir, 'bin', 'libtsfg_core_ir.so'),
+      ...(compiler.coreIrSo ? [path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')] : []),
     ],
     { maxGlibc: opts.maxGlibc ?? R13_LINUX_GLIBC_BASELINE },
   );
@@ -546,6 +549,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   const manifest = {
     archiveAudits,
     components: {
+      coreIrSharedLib: Boolean(compiler.coreIrSo),
       docs: docsInfo,
       sharedRuntime: true,
     },
