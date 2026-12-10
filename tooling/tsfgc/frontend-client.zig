@@ -97,11 +97,71 @@ pub fn isForbiddenJsPath(file_path: []const u8) bool {
     return false;
 }
 
+const WinPipe = if (rt.platform.IS_WINDOWS) struct {
+    const GENERIC_READ: u32 = 0x80000000;
+    const GENERIC_WRITE: u32 = 0x40000000;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE: usize = @bitCast(@as(isize, -1));
+    extern "kernel32" fn CreateFileW(
+        lpFileName: [*:0]const u16,
+        dwDesiredAccess: u32,
+        dwShareMode: u32,
+        lpSecurityAttributes: ?*anyopaque,
+        dwCreationDisposition: u32,
+        dwFlagsAndAttributes: u32,
+        hTemplateFile: ?*anyopaque,
+    ) callconv(.winapi) ?*anyopaque;
+    extern "kernel32" fn ReadFile(
+        hFile: *anyopaque,
+        lpBuffer: [*]u8,
+        nNumberOfBytesToRead: u32,
+        lpNumberOfBytesRead: ?*u32,
+        lpOverlapped: ?*anyopaque,
+    ) callconv(.winapi) c_int;
+    extern "kernel32" fn WriteFile(
+        hFile: *anyopaque,
+        lpBuffer: [*]const u8,
+        nNumberOfBytesToWrite: u32,
+        lpNumberOfBytesWritten: ?*u32,
+        lpOverlapped: ?*anyopaque,
+    ) callconv(.winapi) c_int;
+    extern "kernel32" fn CloseHandle(hObject: *anyopaque) callconv(.winapi) c_int;
+
+    fn tryOpen(allocator: std.mem.Allocator, pipe_name: []const u8) ?*anyopaque {
+        const wp = std.unicode.utf8ToUtf16LeAllocZ(allocator, pipe_name) catch return null;
+        defer allocator.free(wp);
+        const h = CreateFileW(wp, GENERIC_READ | GENERIC_WRITE, 0, null, OPEN_EXISTING, 0, null) orelse return null;
+        if (@intFromPtr(h) == INVALID_HANDLE) return null;
+        return h;
+    }
+
+    fn writeAll(h: *anyopaque, data: []const u8) !void {
+        var off: usize = 0;
+        while (off < data.len) {
+            const chunk: u32 = @intCast(@min(data.len - off, 65536));
+            var written: u32 = 0;
+            if (WriteFile(h, data.ptr + off, chunk, &written, null) == 0 or written == 0) return error.BrokenPipe;
+            off += written;
+        }
+    }
+
+    fn readExactHandle(h: *anyopaque, dst: []u8) !void {
+        var off: usize = 0;
+        while (off < dst.len) {
+            const chunk: u32 = @intCast(@min(dst.len - off, 65536));
+            var got: u32 = 0;
+            if (ReadFile(h, dst.ptr + off, chunk, &got, null) == 0 or got == 0) return error.UnexpectedEndOfStream;
+            off += got;
+        }
+    }
+} else struct {};
+
 pub const FrontendClient = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     sdk: *const paths.SdkPaths,
     override_exe: ?[]const u8 = null,
+    pipe_handle: ?*anyopaque = null,
     daemon_child: ?std.process.Child = null,
     daemon_supported: ?bool = null,
     bin_hir_supported: ?bool = null,
@@ -115,8 +175,33 @@ pub const FrontendClient = struct {
         self.shutdownDaemon();
     }
 
-    pub fn shutdownDaemon(self: *FrontendClient) void {
+    /// Close the daemon's stdin early (for one-shot CLI invocations) so `tsfg-frontend --serve-native`
+    /// begins graceful EOF shutdown in parallel while Core IR and the VM execute.
+    pub fn closeInputAsync(self: *FrontendClient) void {
+        if (comptime rt.platform.IS_WINDOWS) {
+            if (self.pipe_handle) |h| {
+                _ = WinPipe.CloseHandle(h);
+                self.pipe_handle = null;
+            }
+        }
         if (self.daemon_child) |*child| {
+            if (child.stdin) |*sin| {
+                sin.close(self.io);
+                child.stdin = null;
+            }
+        }
+    }
+
+    pub fn shutdownDaemon(self: *FrontendClient) void {
+        if (comptime rt.platform.IS_WINDOWS) {
+            if (self.pipe_handle) |h| {
+                // Closing our client handle leaves a shared `--listen` daemon alive for subsequent CLI runs
+                _ = WinPipe.CloseHandle(h);
+                self.pipe_handle = null;
+            }
+        }
+        if (self.daemon_child) |*child| {
+            const had_stdin = child.stdin != null;
             if (child.stdin) |*sin| {
                 const hdr = (FrameHeader{
                     .op = @intFromEnum(IpcOp.shutdown),
@@ -128,9 +213,10 @@ pub const FrontendClient = struct {
                 child.stdin = null;
             }
             if (child.stdout) |*sout| {
-                // Drain optional ack frame before closing
-                var ack: [IPC_HEADER_LEN]u8 = undefined;
-                _ = readExact(self.io, sout.*, &ack) catch {};
+                if (had_stdin) {
+                    var ack: [IPC_HEADER_LEN]u8 = undefined;
+                    _ = readExact(self.io, sout.*, &ack) catch {};
+                }
                 sout.close(self.io);
                 child.stdout = null;
             }
@@ -147,9 +233,23 @@ pub const FrontendClient = struct {
 
     fn ensureDaemon(self: *FrontendClient) !bool {
         if (!self.use_persistent) return false;
-        if (self.daemon_child != null) return true;
+        if (self.pipe_handle != null or self.daemon_child != null) return true;
         if (self.daemon_supported) |sup| {
             if (!sup) return false;
+        }
+
+        // Fast path on Windows: connect to an already-listening local named pipe (`TSFG_FRONTEND_PIPE` or `\\.\pipe\tsfg-fe-v1`)
+        if (comptime rt.platform.IS_WINDOWS) {
+            var env_buf: [256]u8 = undefined;
+            const no_pipe = rt.platform.getEnvBuf("TSFG_FRONTEND_NO_PIPE", &env_buf) != null;
+            if (!no_pipe) {
+                const pipe_addr = rt.platform.getEnvBuf("TSFG_FRONTEND_PIPE", &env_buf) orelse "\\\\.\\pipe\\tsfg-fe-v1";
+                if (WinPipe.tryOpen(self.allocator, pipe_addr)) |h| {
+                    self.pipe_handle = h;
+                    self.daemon_supported = true;
+                    return true;
+                }
+            }
         }
 
         const exe = try self.sdk.resolveFrontendExeAlloc(self.override_exe);
@@ -160,7 +260,7 @@ pub const FrontendClient = struct {
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .ignore,
-            .create_no_window = true,
+            .create_no_window = false,
         }) catch {
             self.daemon_supported = false;
             return false;
@@ -171,7 +271,7 @@ pub const FrontendClient = struct {
     }
 
     pub fn invalidatePaths(self: *FrontendClient, changed_paths: []const []const u8) !void {
-        if (self.daemon_child == null) return;
+        if (self.pipe_handle == null and self.daemon_child == null) return;
         var req: std.ArrayListUnmanaged(u8) = .empty;
         defer req.deinit(self.allocator);
         try req.appendSlice(self.allocator, "{\"paths\":[");
@@ -193,20 +293,80 @@ pub const FrontendClient = struct {
         payload: []u8,
     };
 
-    fn sendFrame(self: *FrontendClient, op: IpcOp, flags: u16, payload: []const u8) !RawFrame {
-        if (payload.len > IPC_MAX_PAYLOAD_LEN) return error.FramePayloadTooLarge;
-        const child = &(self.daemon_child orelse return error.DaemonNotRunning);
-        const sin = child.stdin orelse return error.DaemonPipeClosed;
-        const sout = child.stdout orelse return error.DaemonPipeClosed;
+    pub const PendingCompile = struct {
+        opts: CompileFrontendOpts,
+        t0: std.Io.Timestamp,
+        snap_ns: u64 = 0,
+        t_hir: std.Io.Timestamp,
+        req_json: ?[]u8 = null,
+        flags: u16 = 0,
+        op: IpcOp = .compile_hir_bin,
+        in_flight: bool = false,
+        early_result: ?FrontendCompileResult = null,
 
+        pub fn deinit(self: *PendingCompile, allocator: std.mem.Allocator) void {
+            if (self.req_json) |r| {
+                allocator.free(r);
+                self.req_json = null;
+            }
+            if (self.early_result) |*er| {
+                er.deinit();
+                self.early_result = null;
+            }
+        }
+    };
+
+    fn writeFrameOnly(self: *FrontendClient, op: IpcOp, flags: u16, payload: []const u8) !void {
+        if (payload.len > IPC_MAX_PAYLOAD_LEN) return error.FramePayloadTooLarge;
         const hdr = (FrameHeader{
             .op = @intFromEnum(op),
             .flags = flags,
             .payload_len = @intCast(payload.len),
         }).encode();
-        try sin.writeStreamingAll(self.io, &hdr);
-        if (payload.len > 0) try sin.writeStreamingAll(self.io, payload);
 
+        if (comptime rt.platform.IS_WINDOWS) {
+            if (self.pipe_handle) |h| {
+                if (payload.len <= 8192) {
+                    var stack_buf: [IPC_HEADER_LEN + 8192]u8 = undefined;
+                    @memcpy(stack_buf[0..IPC_HEADER_LEN], &hdr);
+                    if (payload.len > 0) @memcpy(stack_buf[IPC_HEADER_LEN .. IPC_HEADER_LEN + payload.len], payload);
+                    try WinPipe.writeAll(h, stack_buf[0 .. IPC_HEADER_LEN + payload.len]);
+                } else {
+                    try WinPipe.writeAll(h, &hdr);
+                    try WinPipe.writeAll(h, payload);
+                }
+                return;
+            }
+        }
+
+        const child = &(self.daemon_child orelse return error.DaemonNotRunning);
+        const sin = child.stdin orelse return error.DaemonPipeClosed;
+        if (payload.len <= 8192) {
+            var stack_buf: [IPC_HEADER_LEN + 8192]u8 = undefined;
+            @memcpy(stack_buf[0..IPC_HEADER_LEN], &hdr);
+            if (payload.len > 0) @memcpy(stack_buf[IPC_HEADER_LEN .. IPC_HEADER_LEN + payload.len], payload);
+            try sin.writeStreamingAll(self.io, stack_buf[0 .. IPC_HEADER_LEN + payload.len]);
+        } else {
+            try sin.writeStreamingAll(self.io, &hdr);
+            try sin.writeStreamingAll(self.io, payload);
+        }
+    }
+
+    fn readFrameOnly(self: *FrontendClient) !RawFrame {
+        if (comptime rt.platform.IS_WINDOWS) {
+            if (self.pipe_handle) |h| {
+                var resp_hdr_raw: [IPC_HEADER_LEN]u8 = undefined;
+                try WinPipe.readExactHandle(h, &resp_hdr_raw);
+                const resp_hdr = try FrameHeader.decode(&resp_hdr_raw);
+                const resp_body = try self.allocator.alloc(u8, resp_hdr.payload_len);
+                errdefer self.allocator.free(resp_body);
+                if (resp_hdr.payload_len > 0) try WinPipe.readExactHandle(h, resp_body);
+                return .{ .header = resp_hdr, .payload = resp_body };
+            }
+        }
+
+        const child = &(self.daemon_child orelse return error.DaemonNotRunning);
+        const sout = child.stdout orelse return error.DaemonPipeClosed;
         var resp_hdr_raw: [IPC_HEADER_LEN]u8 = undefined;
         try readExact(self.io, sout, &resp_hdr_raw);
         const resp_hdr = try FrameHeader.decode(&resp_hdr_raw);
@@ -218,35 +378,50 @@ pub const FrontendClient = struct {
         return .{ .header = resp_hdr, .payload = resp_body };
     }
 
-    pub fn compile(self: *FrontendClient, opts: CompileFrontendOpts) !FrontendCompileResult {
+    fn sendFrame(self: *FrontendClient, op: IpcOp, flags: u16, payload: []const u8) !RawFrame {
+        try self.writeFrameOnly(op, flags, payload);
+        return self.readFrameOnly();
+    }
+
+    /// Start a frontend compilation by spawning/connecting to `tsfg-frontend --serve-native` and
+    /// immediately transmitting the `TSFGIPC1` request frame. Callers may perform local work (such
+    /// as loading `tsfg_core_ir.dll`) while the frontend compiles in parallel, then call `finishCompile`.
+    pub fn beginCompile(self: *FrontendClient, opts: CompileFrontendOpts) !PendingCompile {
         const t0 = std.Io.Timestamp.now(self.io, .awake);
+        var pending = PendingCompile{
+            .opts = opts,
+            .t0 = t0,
+            .t_hir = t0,
+        };
 
         if (opts.root_file) |rf| {
             if (isForbiddenJsPath(rf)) {
-                return .{
+                pending.early_result = .{
                     .allocator = self.allocator,
                     .ok = false,
                     .error_code = try self.allocator.dupe(u8, "r01-forbid-js-file"),
                     .error_message = try std.fmt.allocPrint(self.allocator, "r01-forbid-js-file: JS input file '{s}' is forbidden in tsfg", .{rf}),
                 };
+                return pending;
             }
         }
         for (opts.files) |f| {
             if (isForbiddenJsPath(f.path)) {
-                return .{
+                pending.early_result = .{
                     .allocator = self.allocator,
                     .ok = false,
                     .error_code = try self.allocator.dupe(u8, "r01-forbid-js-file"),
                     .error_message = try std.fmt.allocPrint(self.allocator, "r01-forbid-js-file: JS input file '{s}' is forbidden in tsfg", .{f.path}),
                 };
+                return pending;
             }
         }
 
         if (try self.ensureDaemon()) {
             const req_json = try self.buildDaemonRequestJson(opts);
-            defer self.allocator.free(req_json);
-            const snap_ns = ju.elapsedNs(t0, self.io);
-            const t_hir = std.Io.Timestamp.now(self.io, .awake);
+            errdefer self.allocator.free(req_json);
+            pending.snap_ns = ju.elapsedNs(t0, self.io);
+            pending.t_hir = std.Io.Timestamp.now(self.io, .awake);
 
             var flags: u16 = 0;
             if (opts.emit_timings) flags |= IpcFlags.EMIT_TIMINGS;
@@ -255,8 +430,39 @@ pub const FrontendClient = struct {
 
             const want_bin = opts.prefer_binary_hir and (self.bin_hir_supported orelse true);
             const op: IpcOp = if (want_bin) .compile_hir_bin else .compile_hir_json;
-            if (self.sendFrame(op, flags, req_json)) |frame| {
-                // If Wave 1 daemon does not yet support op=1 (TSFGHIR2), cache capability and retry seamlessly with op=2 (JSON)
+            if (self.writeFrameOnly(op, flags, req_json)) {
+                pending.req_json = req_json;
+                pending.flags = flags;
+                pending.op = op;
+                pending.in_flight = true;
+                return pending;
+            } else |_| {
+                self.allocator.free(req_json);
+                self.daemon_supported = false;
+                self.shutdownDaemon();
+            }
+        }
+        return pending;
+    }
+
+    pub fn finishCompile(self: *FrontendClient, pending: *PendingCompile) !FrontendCompileResult {
+        if (pending.early_result) |er| {
+            pending.early_result = null;
+            return er;
+        }
+        defer {
+            if (pending.req_json) |r| {
+                self.allocator.free(r);
+                pending.req_json = null;
+            }
+            pending.in_flight = false;
+        }
+
+        if (pending.in_flight) {
+            const req_json = pending.req_json.?;
+            const flags = pending.flags;
+            const op = pending.op;
+            if (self.readFrameOnly()) |frame| {
                 if (op == .compile_hir_bin and (frame.header.flags & IpcFlags.RESP_ERROR) != 0 and
                     (std.mem.indexOf(u8, frame.payload, "not enabled") != null or
                     std.mem.indexOf(u8, frame.payload, "not implemented") != null or
@@ -266,8 +472,8 @@ pub const FrontendClient = struct {
                     self.allocator.free(frame.payload);
                     if (self.sendFrame(.compile_hir_json, flags, req_json)) |json_frame| {
                         self.daemon_supported = true;
-                        const hir_ns = ju.elapsedNs(t_hir, self.io);
-                        return self.decodeDaemonResponse(json_frame, snap_ns, hir_ns);
+                        const hir_ns = ju.elapsedNs(pending.t_hir, self.io);
+                        return self.decodeDaemonResponse(json_frame, pending.snap_ns, hir_ns);
                     } else |_| {
                         self.daemon_supported = false;
                         self.shutdownDaemon();
@@ -277,17 +483,33 @@ pub const FrontendClient = struct {
                     if (op == .compile_hir_bin and (frame.header.flags & IpcFlags.RESP_ERROR) == 0) {
                         self.bin_hir_supported = true;
                     }
-                    const hir_ns = ju.elapsedNs(t_hir, self.io);
-                    return self.decodeDaemonResponse(frame, snap_ns, hir_ns);
+                    // If binary HIR carries error diagnostics (flags bit 0), fetch structured JSON diagnostics via op=2
+                    if (op == .compile_hir_bin and frame.payload.len >= 64 and std.mem.eql(u8, frame.payload[0..8], "TSFGHIR2")) {
+                        const bin_flags = std.mem.readInt(u64, frame.payload[56..64], .little);
+                        if ((bin_flags & 1) != 0) {
+                            if (self.sendFrame(.compile_hir_json, flags, req_json)) |diag_frame| {
+                                self.allocator.free(frame.payload);
+                                const hir_ns = ju.elapsedNs(pending.t_hir, self.io);
+                                return self.decodeDaemonResponse(diag_frame, pending.snap_ns, hir_ns);
+                            } else |_| {}
+                        }
+                    }
+                    const hir_ns = ju.elapsedNs(pending.t_hir, self.io);
+                    return self.decodeDaemonResponse(frame, pending.snap_ns, hir_ns);
                 }
             } else |_| {
-                // Daemon died or does not speak TSFGIPC1; clean up and fall back to one-shot invocation
                 self.daemon_supported = false;
                 self.shutdownDaemon();
             }
         }
 
-        return self.compileOneShot(opts, t0);
+        return self.compileOneShot(pending.opts, pending.t0);
+    }
+
+    pub fn compile(self: *FrontendClient, opts: CompileFrontendOpts) !FrontendCompileResult {
+        var pending = try self.beginCompile(opts);
+        errdefer pending.deinit(self.allocator);
+        return self.finishCompile(&pending);
     }
 
     fn buildDaemonRequestJson(self: *FrontendClient, opts: CompileFrontendOpts) ![]u8 {

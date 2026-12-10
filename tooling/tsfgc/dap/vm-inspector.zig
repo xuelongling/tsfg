@@ -306,7 +306,17 @@ pub const VmDebugSession = struct {
 
     pub fn continueRun(self: *VmDebugSession) StepOutcome {
         if (self.terminated) return self.terminatedOutcome();
-        return self.continueFrom(self.cursor + 1);
+        var next_idx = self.cursor + 1;
+        if (self.paused and self.cursor < self.events.items.len) {
+            const cur = self.events.items[self.cursor];
+            const cur_line = offsetToLineCol(self.source_text, cur.source_start).line;
+            while (next_idx < self.events.items.len) : (next_idx += 1) {
+                const ev = self.events.items[next_idx];
+                if (ev.fn_idx != cur.fn_idx or ev.call_depth != cur.call_depth) break;
+                if (offsetToLineCol(self.source_text, ev.source_start).line != cur_line) break;
+            }
+        }
+        return self.continueFrom(next_idx);
     }
 
     fn continueFrom(self: *VmDebugSession, start_idx: usize) StepOutcome {
@@ -345,13 +355,14 @@ pub const VmDebugSession = struct {
         var i = self.cursor + 1;
         while (i < self.events.items.len) : (i += 1) {
             const ev = self.events.items[i];
-            if (self.matchesBreakpoint(ev)) {
+            const ev_line = offsetToLineCol(self.source_text, ev.source_start).line;
+            const same_line_visit = (ev.fn_idx == cur.fn_idx and ev.call_depth == cur.call_depth and ev_line == cur_line);
+            if (!same_line_visit and self.matchesBreakpoint(ev)) {
                 self.cursor = i;
                 self.paused = true;
                 return .{ .stopped = true, .reason = "breakpoint" };
             }
             if (ev.call_depth <= cur.call_depth) {
-                const ev_line = offsetToLineCol(self.source_text, ev.source_start).line;
                 if (ev.call_depth < cur.call_depth or ev_line != cur_line or ev.fn_idx != cur.fn_idx) {
                     self.cursor = i;
                     self.paused = true;
@@ -442,12 +453,18 @@ pub const VmDebugSession = struct {
                 self.mod.functions[fidx].name
             else
                 self.entry_name;
+            const caller_lc: LineCol = if (i == 0)
+                lc
+            else if (fidx < self.mod.functions.len and self.mod.functions[fidx].cold_spans.len > 0)
+                offsetToLineCol(self.source_text, self.mod.functions[fidx].cold_spans[0].start)
+            else
+                .{ .line = 1, .col = 1 };
             frames[i] = .{
                 .id = @intCast(i + 1),
                 .name = fname,
                 .source_path = self.source_path,
-                .line = if (i == 0) lc.line else 1,
-                .column = if (i == 0) lc.col else 1,
+                .line = caller_lc.line,
+                .column = caller_lc.col,
                 .fn_idx = fidx,
                 .pc = if (i == 0) ev.pc else 0,
             };

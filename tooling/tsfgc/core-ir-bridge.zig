@@ -177,6 +177,12 @@ pub const CoreIrBridge = struct {
         return self.ctx != null and self.vtable != null;
     }
 
+    /// Preload `libtsfg_core_ir` and create its reusable `TsfgCoreIrContext` (safe to run on a
+    /// worker thread concurrently with `tsfg-frontend` startup before joining for `compileHir`).
+    pub fn preload(self: *CoreIrBridge) void {
+        self.ensureLoaded() catch {};
+    }
+
     fn ensureLoaded(self: *CoreIrBridge) !void {
         if (self.ctx != null and self.vtable != null) return;
         if (comptime build_opts.direct_link_core_ir) {

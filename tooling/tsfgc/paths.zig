@@ -70,15 +70,13 @@ pub const SdkPaths = struct {
         };
         errdefer allocator.free(sdk_root);
 
-        const closure_dir = try findLockedClosureDir(allocator, io, repo_root);
-
         return .{
             .allocator = allocator,
             .io = io,
             .exe_dir = exe_dir,
             .sdk_root = sdk_root,
             .repo_root = repo_root,
-            .closure_dir = closure_dir,
+            .closure_dir = null,
         };
     }
 
@@ -140,9 +138,12 @@ pub const SdkPaths = struct {
             const p1 = try std.fs.path.join(self.allocator, &.{ br, "mlir-sdk", "bin", name });
             if (ju.fileExists(self.io, p1)) return p1;
             self.allocator.free(p1);
-            const p2 = try std.fs.path.join(self.allocator, &.{ br, "core-ir", name });
+            const p2 = try std.fs.path.join(self.allocator, &.{ br, "core-ir-unified", "bin", name });
             if (ju.fileExists(self.io, p2)) return p2;
             self.allocator.free(p2);
+            const p3 = try std.fs.path.join(self.allocator, &.{ br, "core-ir", name });
+            if (ju.fileExists(self.io, p3)) return p3;
+            self.allocator.free(p3);
         }
         return null;
     }
@@ -160,9 +161,12 @@ pub const SdkPaths = struct {
         };
         if (try self.firstExistingJoin(&candidates)) |p| return p;
         if (rt.platform.getEnvBuf("TSFG_BUILD_ROOT", &env_buf)) |br| {
-            const p = try std.fs.path.join(self.allocator, &.{ br, "mlir-sdk", "bin", name });
-            if (ju.fileExists(self.io, p)) return p;
-            self.allocator.free(p);
+            const p1 = try std.fs.path.join(self.allocator, &.{ br, "mlir-sdk", "bin", name });
+            if (ju.fileExists(self.io, p1)) return p1;
+            self.allocator.free(p1);
+            const p2 = try std.fs.path.join(self.allocator, &.{ br, "core-ir-unified", "bin", name });
+            if (ju.fileExists(self.io, p2)) return p2;
+            self.allocator.free(p2);
         }
         return null;
     }
@@ -210,6 +214,11 @@ pub const SdkPaths = struct {
         return null;
     }
 
+    fn resolveClosureDirAlloc(self: *const SdkPaths) !?[]u8 {
+        if (self.closure_dir) |cd| return try self.allocator.dupe(u8, cd);
+        return findLockedClosureDir(self.allocator, self.io, self.repo_root);
+    }
+
     pub fn resolveLldLinkExeAlloc(self: *const SdkPaths) ![]u8 {
         var env_buf: [1024]u8 = undefined;
         if (rt.platform.getEnvBuf("TSFG_LLD_LINK", &env_buf)) |v| {
@@ -226,7 +235,8 @@ pub const SdkPaths = struct {
             &.{ self.exe_dir, name },
         };
         if (try self.firstExistingJoin(&candidates)) |p| return p;
-        if (self.closure_dir) |cd| {
+        if (try self.resolveClosureDirAlloc()) |cd| {
+            defer self.allocator.free(cd);
             const p = try std.fs.path.join(self.allocator, &.{ cd, "llvm", "bin", name });
             if (ju.fileExists(self.io, p)) return p;
             self.allocator.free(p);
@@ -247,7 +257,8 @@ pub const SdkPaths = struct {
             &.{ self.exe_dir, name },
         };
         if (try self.firstExistingJoin(&candidates)) |p| return p;
-        if (self.closure_dir) |cd| {
+        if (try self.resolveClosureDirAlloc()) |cd| {
+            defer self.allocator.free(cd);
             const p = try std.fs.path.join(self.allocator, &.{ cd, "llvm", "bin", name });
             if (ju.fileExists(self.io, p)) return p;
             self.allocator.free(p);
@@ -266,7 +277,8 @@ pub const SdkPaths = struct {
             &.{ self.exe_dir, name },
         };
         if (try self.firstExistingJoin(&candidates)) |p| return p;
-        if (self.closure_dir) |cd| {
+        if (try self.resolveClosureDirAlloc()) |cd| {
+            defer self.allocator.free(cd);
             const p = try std.fs.path.join(self.allocator, &.{ cd, "zig", name });
             if (ju.fileExists(self.io, p)) return p;
             self.allocator.free(p);
@@ -290,7 +302,8 @@ pub const SdkPaths = struct {
             &.{ self.exe_dir, name },
         };
         if (try self.firstExistingJoin(&candidates)) |p| return p;
-        if (self.closure_dir) |cd| {
+        if (try self.resolveClosureDirAlloc()) |cd| {
+            defer self.allocator.free(cd);
             const p = try std.fs.path.join(self.allocator, &.{ cd, "llvm", "bin", name });
             if (ju.fileExists(self.io, p)) return p;
             self.allocator.free(p);
@@ -324,9 +337,11 @@ pub const SdkPaths = struct {
         } else {
             self.allocator.free(tc_dir);
         }
-        if (self.closure_dir) |cd| {
+        if (try self.resolveClosureDirAlloc()) |cd| {
             if (ju.dirExists(self.io, cd)) {
-                try roots.append(self.allocator, try self.allocator.dupe(u8, cd));
+                try roots.append(self.allocator, cd);
+            } else {
+                self.allocator.free(cd);
             }
         }
 
@@ -530,6 +545,23 @@ fn findLockedClosureDir(allocator: std.mem.Allocator, io: std.Io, repo_root: ?[]
                 }
             } else |_| {}
         } else |_| {}
+    }
+
+    // Scan installed closures for a complete windows-x86_64-msvc closure (matches tsfg-paths.mjs)
+    const closures_root = try std.fs.path.join(allocator, &.{ cache_dir, "closures", "sha256" });
+    defer allocator.free(closures_root);
+    var root_dir = std.Io.Dir.cwd().openDir(io, closures_root, .{ .iterate = true }) catch return null;
+    defer root_dir.close(io);
+    var it = root_dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        const cand = try std.fs.path.join(allocator, &.{ closures_root, entry.name, "windows-x86_64-msvc" });
+        const flat_a = try std.fs.path.join(allocator, &.{ cand, "msvc", "lib", "x64" });
+        defer allocator.free(flat_a);
+        const locked_a = try std.fs.path.join(allocator, &.{ cand, "msvc-tools", "VC", "Tools", "MSVC" });
+        defer allocator.free(locked_a);
+        if (ju.dirExists(io, flat_a) or ju.dirExists(io, locked_a)) return cand;
+        allocator.free(cand);
     }
     return null;
 }

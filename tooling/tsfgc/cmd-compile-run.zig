@@ -341,6 +341,7 @@ pub fn runCheckCommand(
         .emit_timings = opts.timings,
     });
     defer res.deinit();
+    fe.closeInputAsync();
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(allocator);
@@ -692,6 +693,25 @@ pub fn runRunCommand(
     sdk: *const paths.SdkPaths,
     opts: args_mod.RunOpts,
 ) !u8 {
+    return runRunCommandImpl(allocator, io, sdk, opts, false);
+}
+
+pub fn runRunCommandCli(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    opts: args_mod.RunOpts,
+) !u8 {
+    return runRunCommandImpl(allocator, io, sdk, opts, true);
+}
+
+fn runRunCommandImpl(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    opts: args_mod.RunOpts,
+    fast_process_exit: bool,
+) !u8 {
     const abs_input = try ju.resolvePathAlloc(allocator, io, opts.input_file);
     defer allocator.free(abs_input);
     if (!ju.fileExists(io, abs_input)) {
@@ -727,17 +747,27 @@ pub fn runRunCommand(
 
     const t_total = std.Io.Timestamp.now(io, .awake);
     var fe = fe_mod.FrontendClient.init(allocator, io, sdk);
-    defer fe.deinit();
+    defer if (!fast_process_exit) fe.deinit();
     var bridge = core_mod.CoreIrBridge.init(allocator, io, sdk);
-    defer bridge.deinit();
+    defer if (!fast_process_exit) bridge.deinit();
 
-    var fe_res = try fe.compile(.{
+    // Pipeline: spawn `tsfg-frontend --serve-native` and write the TSFGIPC1 request FIRST (zero
+    // Windows Loader Lock contention), then load `tsfg_core_ir.dll` + create `TsfgCoreIrContext`
+    // synchronously while the Go frontend boots and compiles in its own process!
+    var pending = try fe.beginCompile(.{
         .project_root = std.fs.path.dirname(abs_input),
         .root_file = abs_input,
         .prefer_binary_hir = true,
         .emit_timings = opts.timings,
     });
+    errdefer pending.deinit(allocator);
+    if (pending.in_flight) {
+        bridge.preload();
+    }
+    var fe_res = try fe.finishCompile(&pending);
     defer fe_res.deinit();
+    fe.closeInputAsync();
+
     if (!fe_res.ok) {
         try ju.writeStderr(io, fe_res.error_message);
         try ju.writeStderr(io, "\n");
@@ -786,6 +816,11 @@ pub fn runRunCommand(
     );
     defer allocator.free(exec.result_json);
     if (exec.result_json.len > 0) try ju.writeStdout(io, exec.result_json);
+    if (fast_process_exit) {
+        // Stdout is flushed and frontend stdin is already closed for clean EOF exit; exit directly
+        // so the OS reclaims the 51 MB Core IR DLL mapping without blocking on C++ global dtors.
+        std.process.exit(exec.exit_code);
+    }
     return exec.exit_code;
 }
 

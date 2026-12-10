@@ -328,6 +328,41 @@ const VmTimedBench = struct {
     gc_live_bytes: usize,
 };
 
+fn runVmSingleCallWithInits(
+    allocator: std.mem.Allocator,
+    mod: *const rt.bytecode.VerifiedModule,
+    fn_idx: usize,
+    init_fids: []const [32]u8,
+    raw_args: []const []const u8,
+    fuel: u64,
+    unfused: bool,
+) !rt.vm.ExecutionOutcome {
+    const runtime = try rt.core_rt.R06Runtime.create(allocator, 32 * 1024 * 1024, 65536);
+    defer runtime.destroy();
+
+    var call_args: std.ArrayListUnmanaged(rt.vm.TypedVal) = .empty;
+    defer call_args.deinit(allocator);
+    for (raw_args) |tok| try call_args.append(allocator, try inspector.parseVmArgToken(runtime, tok));
+
+    var str_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer str_buf.deinit(allocator);
+
+    return rt.vm.eval_bytecode_with_inits(
+        runtime,
+        mod,
+        init_fids,
+        mod.functions[fn_idx].function_id,
+        call_args.items,
+        &runtime.capabilities,
+        .{
+            .semantic_fuel = fuel,
+            .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
+            .use_superinstructions = !unfused,
+        },
+        &str_buf,
+    );
+}
+
 fn runVmInProcessBench(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -375,6 +410,85 @@ fn runVmInProcessBench(
         .gc_minor = runtime.gc.stats.minor_collections - gc_min0,
         .gc_major = runtime.gc.stats.major_collections - gc_maj0,
         .gc_live_bytes = runtime.gc.stats.live_bytes,
+    };
+}
+
+const AotTimedBench = struct {
+    available: bool = false,
+    ok: bool = false,
+    tag: u16 = 0,
+    payload: u64 = 0,
+    fuel_consumed: u64 = 0,
+    elapsed_ns: u64 = 1000,
+};
+
+fn runAotExeBench(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    exe_path: []const u8,
+    entry: []const u8,
+    raw_args: []const []const u8,
+    fuel: u64,
+    iters: usize,
+    warmup: usize,
+) !AotTimedBench {
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    const fuel_s = try std.fmt.allocPrint(allocator, "{d}", .{fuel});
+    defer allocator.free(fuel_s);
+    const iters_s = try std.fmt.allocPrint(allocator, "{d}", .{iters});
+    defer allocator.free(iters_s);
+    const warmup_s = try std.fmt.allocPrint(allocator, "{d}", .{warmup});
+    defer allocator.free(warmup_s);
+    var args_joined: ?[]u8 = null;
+    defer if (args_joined) |aj| allocator.free(aj);
+
+    try argv.appendSlice(allocator, &.{ exe_path, "--entry", entry, "--fuel", fuel_s, "--bench-iters", iters_s, "--bench-warmup", warmup_s });
+    if (raw_args.len > 0) {
+        args_joined = try std.mem.join(allocator, ",", raw_args);
+        try argv.appendSlice(allocator, &.{ "--args", args_joined.? });
+    }
+
+    var cap = try ju.runProcessCapture(allocator, io, argv.items, null, null);
+    defer cap.deinit(allocator);
+    const split = ju.splitStdoutJsonLine(cap.stdout);
+    const line = std.mem.trim(u8, split.json_line, " \t\r\n");
+    if (cap.exit_code != 0 or line.len == 0) return .{ .available = true, .ok = false };
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, line, .{}) catch return .{ .available = true, .ok = false };
+    defer parsed.deinit();
+    if (parsed.value != .object) return .{ .available = true, .ok = false };
+    const obj = parsed.value.object;
+    const status_ok = if (obj.get("status")) |sv| (sv == .string and std.mem.eql(u8, sv.string, "ok")) else false;
+    const tag: u16 = if (obj.get("tag")) |tv| (if (tv == .integer and tv.integer >= 0) @intCast(tv.integer) else 0) else 0;
+    const fuel_c: u64 = if (obj.get("fuelConsumed")) |fv| (if (fv == .integer and fv.integer >= 0) @intCast(fv.integer) else 0) else 0;
+    const el_ns: u64 = if (obj.get("elapsedNs")) |ev| (if (ev == .integer and ev.integer > 0) @intCast(ev.integer) else 1000) else 1000;
+    var payload: u64 = 0;
+    if (obj.get("u64Str")) |uv| {
+        if (uv == .string) payload = std.fmt.parseInt(u64, uv.string, 10) catch 0;
+    } else if (obj.get("i32")) |iv| {
+        if (iv == .integer) payload = @as(u64, @as(u32, @bitCast(@as(i32, @intCast(iv.integer)))));
+    }
+    return .{
+        .available = true,
+        .ok = status_ok,
+        .tag = tag,
+        .payload = payload,
+        .fuel_consumed = fuel_c,
+        .elapsed_ns = @max(el_ns, 1000),
+    };
+}
+
+fn vmMatchesAot(vm_out: rt.vm.ExecutionOutcome, aot_res: AotTimedBench) bool {
+    if (!aot_res.available) return true;
+    if (!aot_res.ok or vm_out.status != .ok) return false;
+    const vm_tag: u16 = @intFromEnum(vm_out.value.tag);
+    if (vm_tag != aot_res.tag) return false;
+    if (vm_out.fuel_consumed != aot_res.fuel_consumed) return false;
+    return switch (vm_out.value.tag) {
+        .bool, .i32, .u32, .f32 => (@as(u32, @truncate(vm_out.value.payload)) == @as(u32, @truncate(aot_res.payload))),
+        .i64, .u64, .f64 => vm_out.value.payload == aot_res.payload,
+        else => true,
     };
 }
 
@@ -429,9 +543,20 @@ pub fn runBenchCommand(
     var bridge = core_mod.CoreIrBridge.init(allocator, io, sdk);
     defer bridge.deinit();
 
+    const bench_tmp_root = try sdk.tempDirAlloc("tsfgc-bench");
+    defer allocator.free(bench_tmp_root);
+    const run_dir_name = try std.fmt.allocPrint(allocator, "run-{d}", .{std.Io.Timestamp.now(io, .real).toMilliseconds()});
+    defer allocator.free(run_dir_name);
+    const bench_work_dir = try std.fs.path.join(allocator, &.{ bench_tmp_root, run_dir_name });
+    defer {
+        std.Io.Dir.cwd().deleteTree(io, bench_work_dir) catch {};
+        allocator.free(bench_work_dir);
+    }
+
     var report_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer report_buf.deinit(allocator);
     var all_eq = true;
+    var any_aot = false;
     var total_fused_ops: u64 = 0;
     var total_predecode_bytes: usize = 0;
     var total_gc_allocs: u64 = 0;
@@ -447,35 +572,71 @@ pub fn runBenchCommand(
         const warmup = opts.warmup orelse 1;
         const vpath = try std.fmt.allocPrint(allocator, "/src/bench_{s}.ts", .{w.id});
         defer allocator.free(vpath);
+        const w_dir = try std.fs.path.join(allocator, &.{ bench_work_dir, w.id });
+        defer allocator.free(w_dir);
 
-        const t_comp = std.Io.Timestamp.now(io, .awake);
-        var fe_res = try fe.compile(.{
-            .root_file = vpath,
-            .files = &.{.{ .path = vpath, .content = w.source }},
-            .prefer_binary_hir = true,
-            .resolve_imports_from_disk = false,
-        });
-        defer fe_res.deinit();
-        if (!fe_res.ok) {
-            try ju.writeStderr(io, fe_res.error_message);
-            try ju.writeStderr(io, "\n");
-            return 2;
+        var aot_art: ?aot_mod.AotArtifact = aot_mod.compileAotArtifact(allocator, io, sdk, &fe, &bridge, .{
+            .virtual_source = w.source,
+            .virtual_path = vpath,
+            .target = rt.platform.TARGET_NAME,
+            .entry = w.entry,
+            .mode = "exe",
+            .profile = "release",
+            .emit_pdb = false,
+            .emit_also_bytecode = true,
+            .out_dir = w_dir,
+            .tag = w.id,
+        }) catch null;
+        defer if (aot_art) |*a| a.deinit();
+
+        var fallback_core: ?core_mod.CompileOutput = null;
+        defer if (fallback_core) |*fc| fc.deinit();
+        var c_timings = ju.StageTimingsNs{};
+        var bc_bytes: []const u8 = &.{};
+        var tmeta_bytes: []const u8 = &.{};
+
+        if (aot_art) |*a| {
+            bc_bytes = a.bytecode;
+            tmeta_bytes = a.tmeta;
+            c_timings = a.timings;
         }
-        const t_bc = std.Io.Timestamp.now(io, .awake);
-        var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
-            .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA,
-            .bytecode_version = 3,
-        });
-        defer core_out.deinit();
-        const bc_ns = ju.elapsedNs(t_bc, io);
-        if (core_out.status != 0 or core_out.bytecode.len == 0) {
-            try ju.writeStderr(io, "tsfgc bench: core-ir compile failed\n");
-            return 2;
+        if (bc_bytes.len == 0) {
+            const t_comp = std.Io.Timestamp.now(io, .awake);
+            var fe_res = try fe.compile(.{
+                .root_file = vpath,
+                .files = &.{.{ .path = vpath, .content = w.source }},
+                .prefer_binary_hir = true,
+                .resolve_imports_from_disk = false,
+            });
+            defer fe_res.deinit();
+            if (!fe_res.ok) {
+                try ju.writeStderr(io, fe_res.error_message);
+                try ju.writeStderr(io, "\n");
+                return 2;
+            }
+            const t_bc = std.Io.Timestamp.now(io, .awake);
+            fallback_core = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
+                .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA,
+                .bytecode_version = 3,
+            });
+            const bc_ns = ju.elapsedNs(t_bc, io);
+            if (fallback_core.?.status != 0 or fallback_core.?.bytecode.len == 0) {
+                try ju.writeStderr(io, "tsfgc bench: core-ir compile failed\n");
+                return 2;
+            }
+            bc_bytes = fallback_core.?.bytecode;
+            tmeta_bytes = fallback_core.?.tmeta;
+            c_timings = .{
+                .frontend_snapshot_ns = fe_res.frontend_snapshot_ns,
+                .hir_core_ir_ns = fe_res.hir_compile_ns,
+                .bytecode_emit_ns = bc_ns,
+                .total_ns = ju.elapsedNs(t_comp, io),
+            };
         }
 
-        var mod = try rt.bytecode.verifyAndPredecode(allocator, core_out.bytecode, null);
+        var mod = try rt.bytecode.verifyAndPredecode(allocator, bc_bytes, null);
         defer mod.deinit();
-        var meta = try compile_run.parseTmetaExports(allocator, core_out.tmeta, w.entry);
+        var meta = try compile_run.parseTmetaExports(allocator, tmeta_bytes, w.entry);
         defer meta.deinit();
         const fn_idx = meta.entry_fn_idx orelse compile_run.resolveEntryFnIndex(&mod, w.entry) orelse return 2;
 
@@ -485,22 +646,37 @@ pub fn runBenchCommand(
             if (ii < mod.functions.len and ii != fn_idx) try init_fids.append(allocator, mod.functions[ii].function_id);
         }
 
+        const single_fused = try runVmSingleCallWithInits(allocator, &mod, fn_idx, init_fids.items, w.args, w.fuel, false);
+        const single_unfused = try runVmSingleCallWithInits(allocator, &mod, fn_idx, init_fids.items, w.args, w.fuel, true);
         const fused = try runVmInProcessBench(allocator, io, &mod, fn_idx, init_fids.items, w.args, w.fuel, false, iters, warmup);
         const unfused = try runVmInProcessBench(allocator, io, &mod, fn_idx, init_fids.items, w.args, w.fuel, true, iters, warmup);
+        const aot_res: AotTimedBench = if (aot_art) |*a| blk: {
+            any_aot = true;
+            break :blk try runAotExeBench(allocator, io, a.out_path, w.entry, w.args, w.fuel, iters, warmup);
+        } else .{};
 
-        const eq_ok = fused.outcome.status == .ok and
+        const vm_eq = single_fused.status == .ok and
+            single_unfused.status == .ok and
+            single_fused.value.tag == single_unfused.value.tag and
+            single_fused.value.payload == single_unfused.value.payload and
+            single_fused.fuel_consumed == single_unfused.fuel_consumed and
+            single_fused.instructions_executed == single_unfused.instructions_executed and
+            fused.outcome.status == .ok and
             unfused.outcome.status == .ok and
             fused.outcome.value.tag == unfused.outcome.value.tag and
-            fused.outcome.value.payload == unfused.outcome.value.payload and
-            fused.outcome.fuel_consumed == unfused.outcome.fuel_consumed and
-            fused.outcome.instructions_executed == unfused.outcome.instructions_executed;
+            fused.outcome.value.payload == unfused.outcome.value.payload;
+        const aot_eq = vmMatchesAot(single_fused, aot_res);
+        const eq_ok = vm_eq and aot_eq;
         if (!eq_ok) all_eq = false;
 
         const fused_ms = @max(0.001, @as(f64, @floatFromInt(fused.elapsed_ns)) / 1_000_000.0);
         const unfused_ms = @max(0.001, @as(f64, @floatFromInt(unfused.elapsed_ns)) / 1_000_000.0);
+        const aot_ms = @max(0.001, @as(f64, @floatFromInt(aot_res.elapsed_ns)) / 1_000_000.0);
         const fused_avg = fused_ms / @as(f64, @floatFromInt(iters));
         const unfused_avg = unfused_ms / @as(f64, @floatFromInt(iters));
+        const aot_avg = aot_ms / @as(f64, @floatFromInt(iters));
         const ratio = unfused_ms / fused_ms;
+        const aot_ratio = if (aot_res.available) fused_ms / aot_ms else 0.0;
         speedup_sum += ratio;
 
         const ps = mod.predecode_stats;
@@ -508,23 +684,17 @@ pub fn runBenchCommand(
         total_predecode_bytes += ps.total_predecode_bytes;
         total_gc_allocs += fused.gc_allocs;
 
-        const c_timings = ju.StageTimingsNs{
-            .frontend_snapshot_ns = fe_res.frontend_snapshot_ns,
-            .hir_core_ir_ns = fe_res.hir_compile_ns,
-            .bytecode_emit_ns = bc_ns,
-            .total_ns = ju.elapsedNs(t_comp, io),
-        };
-
         if (wi > 0) try workloads_json.append(allocator, ',');
         try workloads_json.print(
             allocator,
-            "{{\"id\":\"{s}\",\"title\":\"{s}\",\"category\":\"{s}\",\"equivalence\":{{\"ok\":{s},\"vmFusedVsUnfused\":{s}}},\"vmFused\":{{\"iters\":{d},\"elapsedMs\":{d:.3},\"avgMs\":{d:.3},\"instructions\":{d},\"fuelConsumed\":{d}}},\"vmUnfused\":{{\"iters\":{d},\"elapsedMs\":{d:.3},\"avgMs\":{d:.3},\"instructions\":{d},\"fuelConsumed\":{d}}},\"speedup\":{{\"fusedVsUnfused\":{d:.3}}},\"predecode\":{{\"rawTbcBytes\":{d},\"totalPredecodeBytes\":{d},\"fusedSuperinstructions\":{d}}},\"gc\":{{\"allocCount\":{d},\"minorCollections\":{d},\"majorCollections\":{d},\"liveBytes\":{d}}},\"compileTimingsMs\":",
+            "{{\"id\":\"{s}\",\"title\":\"{s}\",\"category\":\"{s}\",\"equivalence\":{{\"ok\":{s},\"vmFusedVsUnfused\":{s},\"vmVsAot\":{s}}},\"vmFused\":{{\"iters\":{d},\"elapsedMs\":{d:.3},\"avgMs\":{d:.3},\"instructions\":{d},\"fuelConsumed\":{d}}},\"vmUnfused\":{{\"iters\":{d},\"elapsedMs\":{d:.3},\"avgMs\":{d:.3},\"instructions\":{d},\"fuelConsumed\":{d}}},\"aot\":{{\"available\":{s},\"iters\":{d},\"elapsedMs\":{d:.3},\"avgMs\":{d:.3},\"fuelConsumed\":{d}}},\"speedup\":{{\"fusedVsUnfused\":{d:.3},\"aotVsVmFused\":{d:.3}}},\"predecode\":{{\"rawTbcBytes\":{d},\"totalPredecodeBytes\":{d},\"fusedSuperinstructions\":{d}}},\"gc\":{{\"allocCount\":{d},\"minorCollections\":{d},\"majorCollections\":{d},\"liveBytes\":{d}}},\"compileTimingsMs\":",
             .{
                 w.id,
                 w.title,
                 w.category,
                 if (eq_ok) "true" else "false",
-                if (eq_ok) "true" else "false",
+                if (vm_eq) "true" else "false",
+                if (aot_res.available) (if (aot_eq) "true" else "false") else "null",
                 iters,
                 fused_ms,
                 fused_avg,
@@ -535,7 +705,13 @@ pub fn runBenchCommand(
                 unfused_avg,
                 unfused.outcome.instructions_executed,
                 unfused.outcome.fuel_consumed,
+                if (aot_res.available) "true" else "false",
+                iters,
+                aot_ms,
+                aot_avg,
+                aot_res.fuel_consumed,
                 ratio,
+                aot_ratio,
                 ps.raw_tbc_bytes,
                 ps.total_predecode_bytes,
                 ps.superinstructions_fused,
@@ -550,13 +726,14 @@ pub fn runBenchCommand(
 
         try table.print(
             allocator,
-            "{s:<20} | {s:<4} | {d:>12.3} | {d:>14.3} | {d:>8.2}x | {d:>9} | {d:>8} | {d:>9} | {d:>10.2}\n",
+            "{s:<20} | {s:<4} | {d:>12.3} | {d:>14.3} | {d:>8.2}x | {d:>7.3} | {d:>9} | {d:>8} | {d:>9} | {d:>10.2}\n",
             .{
                 w.id,
                 if (eq_ok) "OK" else "FAIL",
                 fused_avg,
                 unfused_avg,
                 ratio,
+                if (aot_res.available) aot_avg else 0.0,
                 ps.total_predecode_bytes,
                 ps.superinstructions_fused,
                 fused.gc_allocs,
@@ -595,11 +772,11 @@ pub fn runBenchCommand(
         defer hdr.deinit(allocator);
         try hdr.print(
             allocator,
-            "tsfgc bench ({s}) — {d} workload(s), equivalence: {s}\nWorkload             | Eq   | VM Fused(ms) | VM Unfused(ms) | Fused/Unf | Predec(B) | FusedOps | GC Allocs | Compile(ms)\n---------------------+------+--------------+----------------+-----------+-----------+----------+-----------+-----------\n{s}Summary: fusedSuperinstructions={d}, predecodeBytes={d}, gcAllocs={d}, avgFusedVsUnfused={d:.2}x\n",
+            "tsfgc bench ({s}) — {d} workload(s), equivalence: {s}\nWorkload             | Eq   | VM Fused(ms) | VM Unfused(ms) | Fused/Unf | AOT(ms) | Predec(B) | FusedOps | GC Allocs | Compile(ms)\n---------------------+------+--------------+----------------+-----------+---------+-----------+----------+-----------+-----------\n{s}Summary: fusedSuperinstructions={d}, predecodeBytes={d}, gcAllocs={d}, avgFusedVsUnfused={d:.2}x\n",
             .{
                 rt.platform.TARGET_NAME,
                 selected.items.len,
-                if (all_eq) "PASS" else "FAIL",
+                if (all_eq) (if (any_aot) "PASS (VM === AOT)" else "PASS") else "FAIL",
                 table.items,
                 total_fused_ops,
                 total_predecode_bytes,

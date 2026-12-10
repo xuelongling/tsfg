@@ -216,7 +216,7 @@ pub fn runProcessCapture(
         .stdin = if (stdin_data != null) .pipe else .ignore,
         .stdout = .pipe,
         .stderr = .pipe,
-        .create_no_window = true,
+        .create_no_window = false,
     });
     errdefer child.kill(io);
 

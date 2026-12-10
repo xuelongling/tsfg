@@ -174,10 +174,29 @@ pub const DapServer = struct {
 
             var raw_args: std.ArrayListUnmanaged([]const u8) = .empty;
             defer raw_args.deinit(self.allocator);
+            var owned_args: std.ArrayListUnmanaged([]u8) = .empty;
+            defer {
+                for (owned_args.items) |s| self.allocator.free(s);
+                owned_args.deinit(self.allocator);
+            }
             if (ao.get("args")) |av| {
                 if (av == .array) {
                     for (av.array.items) |it| {
-                        if (it == .string) try raw_args.append(self.allocator, it.string);
+                        switch (it) {
+                            .string => |s| try raw_args.append(self.allocator, s),
+                            .integer => |iv| {
+                                const s = try std.fmt.allocPrint(self.allocator, "{d}", .{iv});
+                                try owned_args.append(self.allocator, s);
+                                try raw_args.append(self.allocator, s);
+                            },
+                            .float => |fv| {
+                                const s = try std.fmt.allocPrint(self.allocator, "{d}", .{fv});
+                                try owned_args.append(self.allocator, s);
+                                try raw_args.append(self.allocator, s);
+                            },
+                            .bool => |bv| try raw_args.append(self.allocator, if (bv) "true" else "false"),
+                            else => {},
+                        }
                     }
                 }
             }
@@ -297,7 +316,17 @@ pub const DapServer = struct {
             defer body.deinit(self.allocator);
             try body.appendSlice(self.allocator, "{\"instructions\":[");
             if (self.session) |*s| {
-                const fn_idx: usize = if (s.currentEvent()) |ev| ev.fn_idx else 0;
+                var fn_idx: usize = if (s.currentEvent()) |ev| ev.fn_idx else 0;
+                if (args_obj) |ao| {
+                    if (ao.get("memoryReference")) |mr| {
+                        if (mr == .string and std.mem.startsWith(u8, mr.string, "fn")) {
+                            const end = std.mem.indexOfScalar(u8, mr.string, ':') orelse mr.string.len;
+                            if (std.fmt.parseInt(usize, mr.string[2..end], 10)) |parsed_fn| {
+                                if (parsed_fn < s.mod.functions.len) fn_idx = parsed_fn;
+                            } else |_| {}
+                        }
+                    }
+                }
                 if (fn_idx < s.mod.functions.len) {
                     const f = s.mod.functions[fn_idx];
                     for (f.unfused_ops, 0..) |ins, pc| {

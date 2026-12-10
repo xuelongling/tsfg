@@ -130,7 +130,7 @@ pub fn main(init: std.process.Init) !void {
         .init => |o| try init_bench_trace.runInitCommand(allocator, io, &sdk, o),
         .check => |o| try compile_run.runCheckCommand(allocator, io, &sdk, o),
         .build => |o| try pkg_mod.runBuildCommand(allocator, io, &sdk, o),
-        .run => |o| try compile_run.runRunCommand(allocator, io, &sdk, o),
+        .run => |o| try compile_run.runRunCommandCli(allocator, io, &sdk, o),
         .aot => |o| try aot_mod.runAotCommand(allocator, io, &sdk, o),
         .pkg => |o| try pkg_mod.runPkgCommand(allocator, io, &sdk, o),
         .bench => |o| try init_bench_trace.runBenchCommand(allocator, io, &sdk, o),

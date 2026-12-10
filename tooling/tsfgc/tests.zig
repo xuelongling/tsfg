@@ -408,3 +408,187 @@ test "CompileOptionsC & AOT target triple helpers match C-ABI header" {
     defer std.testing.allocator.free(td);
     try std.testing.expect(td.len > 0);
 }
+
+test "TSFGHIR2 64-byte header error-flag detection and DapServer setBreakpoints state" {
+    const alloc = std.testing.allocator;
+    var ok_hdr: [64]u8 = [_]u8{0} ** 64;
+    @memcpy(ok_hdr[0..8], "TSFGHIR2");
+    std.mem.writeInt(u16, ok_hdr[8..10], 2, .little);
+    std.mem.writeInt(u64, ok_hdr[56..64], 0, .little);
+    try std.testing.expectEqual(@as(u64, 0), std.mem.readInt(u64, ok_hdr[56..64], .little) & 1);
+
+    var err_hdr = ok_hdr;
+    std.mem.writeInt(u64, err_hdr[56..64], 1, .little);
+    try std.testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, err_hdr[56..64], .little) & 1);
+
+    var sdk = try paths.SdkPaths.discover(alloc, std.testing.io);
+    defer sdk.deinit();
+    var srv = dap_server.DapServer.init(alloc, std.testing.io, &sdk);
+    defer srv.deinit();
+    const replies = try srv.handleMessageAlloc("{\"seq\":2,\"type\":\"request\",\"command\":\"setBreakpoints\",\"arguments\":{\"breakpoints\":[{\"line\":4},{\"line\":12}]}}");
+    defer {
+        for (replies) |r| alloc.free(r);
+        alloc.free(replies);
+    }
+    try std.testing.expectEqual(@as(usize, 1), replies.len);
+    try std.testing.expect(std.mem.indexOf(u8, replies[0], "\"line\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, replies[0], "\"line\":12") != null);
+    try std.testing.expectEqual(@as(usize, 2), srv.breakpoints.items.len);
+}
+
+test "DAP session skips duplicate unfused ops on same line visit and supports memoryReference disassemble" {
+    const alloc = std.testing.allocator;
+    var fn_id: [32]u8 = [_]u8{0} ** 32;
+    fn_id[0] = 0x77;
+    const src =
+        "export function main(a: i32, b: i32): i32 {\n" ++
+        "  const c = a + b;\n" ++
+        "  return c + 1;\n" ++
+        "}\n";
+    // Line 2 starts at offset 44, line 3 starts at offset 63
+    const ops = [_]rt.bytecode.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 46, .end = 61 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1, .start = 46, .end = 61 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 1, .start = 65, .end = 77 },
+        .{ .op = .add_i32, .dst = 4, .a = 2, .b = 3, .start = 65, .end = 77 },
+        .{ .op = .ret, .a = 4, .start = 65, .end = 77 },
+    };
+    const fns = [_]rt.bytecode.RawFnSpec{.{
+        .function_id = fn_id,
+        .param_count = 2,
+        .reg_count = 5,
+        .is_exported = true,
+        .name = "main",
+        .ops = &ops,
+    }};
+    const tbc = try rt.bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{4} ** 32,
+        .abi_hash = [_]u8{5} ** 32,
+        .static_schema_hash = [_]u8{6} ** 32,
+        .functions = &fns,
+        .force_v3 = true,
+    });
+    defer alloc.free(tbc);
+
+    var sess = try inspector.VmDebugSession.initFromBytecode(
+        alloc,
+        "/src/multi.ts",
+        src,
+        "main",
+        tbc,
+        &.{},
+        0,
+        &.{ "10", "31" },
+        10_000,
+    );
+    defer sess.deinit();
+
+    // Breakpoint on line 2 (which has 2 bytecode ops) and line 3 (which has 3 bytecode ops)
+    try sess.setBreakpoints(&.{ 2, 3 });
+    const b1 = sess.start(false);
+    try std.testing.expect(b1.stopped);
+    try std.testing.expectEqualStrings("breakpoint", b1.reason);
+    try std.testing.expectEqual(@as(u32, 0), sess.currentEvent().?.pc);
+
+    // Continue from line 2 MUST advance to line 3 (pc=2), NOT stop on line 2's second op (pc=1)
+    const b2 = sess.continueRun();
+    try std.testing.expect(b2.stopped);
+    try std.testing.expectEqualStrings("breakpoint", b2.reason);
+    try std.testing.expectEqual(@as(u32, 2), sess.currentEvent().?.pc);
+
+    // Continue from line 3 MUST run to termination (return 42), NOT stop on pc=3 or pc=4
+    const fin = sess.continueRun();
+    try std.testing.expect(!fin.stopped);
+    try std.testing.expectEqualStrings("exited", fin.reason);
+    try std.testing.expectEqual(@as(i32, 42), fin.return_i32);
+
+    // Verify DapServer disassemble honors memoryReference "fn0:pc0"
+    var sdk = try paths.SdkPaths.discover(alloc, std.testing.io);
+    defer sdk.deinit();
+    var srv = dap_server.DapServer.init(alloc, std.testing.io, &sdk);
+    defer srv.deinit();
+    srv.session = try inspector.VmDebugSession.initFromBytecode(alloc, "/src/multi.ts", src, "main", tbc, &.{}, 0, &.{ "1", "2" }, 10_000);
+    _ = srv.session.?.start(true);
+    const dis = try srv.handleMessageAlloc("{\"seq\":9,\"type\":\"request\",\"command\":\"disassemble\",\"arguments\":{\"memoryReference\":\"fn0:pc0\"}}");
+    defer {
+        for (dis) |r| alloc.free(r);
+        alloc.free(dis);
+    }
+    try std.testing.expectEqual(@as(usize, 1), dis.len);
+    try std.testing.expect(std.mem.indexOf(u8, dis[0], "\"address\":\"fn0:pc0\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dis[0], "add_i32") != null);
+}
+
+test "Live TSFGIPC1 op=1 binary HIR -> in-process libtsfg_core_ir C-ABI (.tbc/.tmeta/AOT .obj/entry .obj)" {
+    const alloc = std.testing.allocator;
+    var env_fe: [1024]u8 = undefined;
+    var env_lib: [1024]u8 = undefined;
+    const fe_exe = rt.platform.getEnvBuf("TSFG_FRONTEND_EXE", &env_fe) orelse return;
+    const core_lib = rt.platform.getEnvBuf("TSFG_CORE_IR_LIB", &env_lib) orelse return;
+    if (!ju.fileExists(std.testing.io, fe_exe) or !ju.fileExists(std.testing.io, core_lib)) return;
+
+    var sdk = try paths.SdkPaths.discover(alloc, std.testing.io);
+    defer sdk.deinit();
+    var fe = fe_mod.FrontendClient.init(alloc, std.testing.io, &sdk);
+    defer fe.deinit();
+    var bridge = core_mod.CoreIrBridge.init(alloc, std.testing.io, &sdk);
+    defer bridge.deinit();
+
+    const src = "// SPDX-License-Identifier: MIT\nexport function main(x: i32): i32 { return x * 2 + 2; }\n";
+    var pending = try fe.beginCompile(.{
+        .root_file = "/src/cabi_live_test.ts",
+        .files = &.{.{ .path = "/src/cabi_live_test.ts", .content = src }},
+        .prefer_binary_hir = true,
+        .resolve_imports_from_disk = false,
+    });
+    errdefer pending.deinit(alloc);
+    bridge.preload();
+    var fe_res = try fe.finishCompile(&pending);
+    defer fe_res.deinit();
+
+    try std.testing.expect(fe_res.ok);
+    try std.testing.expect(fe_res.is_binary_hir);
+    try std.testing.expect(fe_res.hir_payload.len >= 64);
+    try std.testing.expectEqualStrings("TSFGHIR2", fe_res.hir_payload[0..8]);
+    try std.testing.expect(try bridge.hasInProcessLibrary());
+
+    // Emit bytecode + tmeta + AOT module .obj + native AOT entry .obj in ONE in-process C-ABI call
+    var out = try bridge.compileHir(fe_res.hir_payload, true, .{
+        .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA |
+            core_mod.EmitFlags.AOT_OBJ | core_mod.EmitFlags.AOT_ENTRY_OBJ | core_mod.EmitFlags.RELEASE_O2,
+        .bytecode_version = 3,
+        .entry_export_name = "main",
+    });
+    defer out.deinit();
+
+    try std.testing.expectEqual(@as(i32, 0), out.status);
+    try std.testing.expect(out.bytecode.len > 64);
+    try std.testing.expectEqualStrings("TSFGR05B", out.bytecode[0..8]);
+    try std.testing.expect(out.tmeta.len > 16);
+    try std.testing.expect(out.aot_obj.len > 128);
+    try std.testing.expect(out.aot_entry_obj.len > 128);
+    try std.testing.expect(out.aot_meta.len > 16);
+
+    // Execute the in-memory bytecode directly in the in-process Zig VM
+    var meta = try compile_run.parseTmetaExports(alloc, out.tmeta, "main");
+    defer meta.deinit();
+    const ptypes: ?[]const []const u8 = if (meta.param_types.len > 0) meta.param_types else null;
+    const exec = try compile_run.executeBytecodeInProcess(
+        alloc,
+        std.testing.io,
+        out.bytecode,
+        "main",
+        meta.init_fn_indices,
+        meta.entry_fn_idx,
+        &.{"20"},
+        ptypes,
+        10_000,
+        false,
+        null,
+        null,
+        null,
+    );
+    defer alloc.free(exec.result_json);
+    try std.testing.expectEqual(@as(u8, 0), exec.exit_code);
+    try std.testing.expectEqual(@as(i32, 42), exec.i32_val);
+}

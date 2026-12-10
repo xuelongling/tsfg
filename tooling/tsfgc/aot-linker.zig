@@ -87,11 +87,11 @@ pub fn compileAotArtifact(
     const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so");
     const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
 
-    // 1. Frontend -> HIR (TSFGHIR2 or JSON)
+    // 1. Frontend -> HIR (TSFGHIR2 or JSON), pipelining Core IR library load behind frontend boot
     var abs_ts: ?[]u8 = null;
     defer if (abs_ts) |p| allocator.free(p);
-    var fe_res = if (params.virtual_source) |src|
-        try fe.compile(.{
+    var pending = if (params.virtual_source) |src|
+        try fe.beginCompile(.{
             .root_file = params.virtual_path,
             .files = &.{.{ .path = params.virtual_path, .content = src }},
             .target = params.target,
@@ -101,7 +101,7 @@ pub fn compileAotArtifact(
     else blk: {
         const ts_p = params.ts_file orelse return error.MissingInputFile;
         abs_ts = try ju.resolvePathAlloc(allocator, io, ts_p);
-        break :blk try fe.compile(.{
+        break :blk try fe.beginCompile(.{
             .project_root = std.fs.path.dirname(abs_ts.?),
             .root_file = abs_ts.?,
             .target = params.target,
@@ -109,6 +109,11 @@ pub fn compileAotArtifact(
             .resolve_imports_from_disk = true,
         });
     };
+    errdefer pending.deinit(allocator);
+    if (pending.in_flight and bridge.ctx == null) {
+        bridge.preload();
+    }
+    var fe_res = try fe.finishCompile(&pending);
     defer fe_res.deinit();
     if (!fe_res.ok) {
         try ju.writeStderr(io, fe_res.error_message);
@@ -216,6 +221,7 @@ pub fn compileAotArtifact(
         return error.MissingAotEntryObject;
     }
     try ju.writeFileBytes(io, entry_obj_path, core_out.aot_entry_obj);
+    defer std.Io.Dir.cwd().deleteFile(io, entry_obj_path) catch {};
 
     const out_path = if (params.out_path) |op|
         try ju.resolvePathAlloc(allocator, io, op)
