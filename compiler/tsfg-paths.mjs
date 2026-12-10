@@ -212,6 +212,25 @@ export function resolveLldLinkExe(overridePath) {
   ]);
 }
 
+export function resolveLlvmObjdumpExe(overridePath) {
+  const sdk = resolveSdkRoot();
+  const exeName = process.platform === 'win32' ? 'llvm-objdump.exe' : 'llvm-objdump';
+  const clangDir = (() => {
+    const clang = resolveClangClExe();
+    return clang && existsSync(clang) ? path.dirname(clang) : null;
+  })();
+  return firstExisting([
+    overridePath,
+    process.env.TSFG_LLVM_OBJDUMP,
+    process.env.TSFG_LOCKED_LLVM ? path.join(process.env.TSFG_LOCKED_LLVM, exeName) : null,
+    path.join(sdk, 'toolchain', 'llvm', 'bin', exeName),
+    path.join(sdk, 'bin', exeName),
+    findClosureSubpath(path.join('llvm', 'bin', exeName)),
+    clangDir ? path.join(clangDir, exeName) : null,
+    exeName,
+  ]);
+}
+
 export function resolveVmExe(overridePath) {
   const sdk = resolveSdkRoot();
   const buildRoot = process.env.TSFG_BUILD_ROOT ?? path.join(resolveTempDir(), 'tsfg-build');

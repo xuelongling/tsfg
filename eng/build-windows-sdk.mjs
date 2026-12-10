@@ -33,6 +33,7 @@ import {
 } from '../compiler/tsfg-paths.mjs';
 import {
   auditRuntimeDependencyClosure,
+  auditShippingRuntimeIsaBaseline,
   auditSpdxAndGenerateSbom,
   signAndVerifyReleaseBundle,
 } from '../tooling/release/release-audit.mjs';
@@ -83,6 +84,7 @@ const REQUIRED_RUNTIME_VM_SOURCES = [
   'runtime/vm/dispatch-super.zig',
   'runtime/vm/predecode.zig',
   'runtime/vm/superinstructions.zig',
+  'runtime/ecs/isa-dispatch.zig',
   'runtime/ecs/query-filters.zig',
   'runtime/ecs/command-buffer.zig',
   'runtime/c-abi/ecs-abi.zig',
@@ -99,12 +101,30 @@ const REQUIRED_SDK_TOOLING_FILES = [
   'tooling/fuzz/adversarial-runner.mjs',
   'tooling/fuzz/bytecode-mutation.mjs',
   'tooling/fuzz/churn-stress.mjs',
+  'tooling/release/isa-and-elf-audit.mjs',
+  'tooling/release/release-audit.mjs',
   'tooling/vscode-tsfg/disasm-tweak-panel.js',
   'tooling/vscode-tsfg/extension.js',
   'tooling/vscode-tsfg/lsp-client.js',
   'tooling/vscode-tsfg/package.json',
   'tooling/vscode-tsfg/status-telemetry.js',
   'tooling/vscode-tsfg/syntaxes/tsfg.tm-language.json',
+];
+
+const REQUIRED_HEADER_SYMBOLS = [
+  'tsfg_rt_scratch_mark_gen',
+  'tsfg_rt_vec_op',
+  'tsfg_rt_byte_op',
+  'tsfg_ecs_cmd_queue_create',
+];
+
+const REQUIRED_PRELUDE_SYMBOLS = [
+  'withScratch',
+  'Vec2f',
+  'ByteReader',
+  'CommandBuffer',
+  'WorkgroupShared',
+  'gpuAtomicAdd',
 ];
 
 const REQUIRED_FLAGSHIP_EXAMPLE_FILES = [
@@ -584,6 +604,18 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
       throw new Error(`sdk: required tooling file missing from staged SDK: ${rel}`);
     }
   }
+  const stagedHeaderText = await readFile(path.join(sdkDir, 'include', 'tsfg_runtime.h'), 'utf8');
+  for (const sym of REQUIRED_HEADER_SYMBOLS) {
+    if (!stagedHeaderText.includes(sym)) {
+      throw new Error(`sdk: staged include/tsfg_runtime.h missing required symbol: ${sym}`);
+    }
+  }
+  const stagedPreludeText = await readFile(path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts'), 'utf8');
+  for (const sym of REQUIRED_PRELUDE_SYMBOLS) {
+    if (!stagedPreludeText.includes(sym)) {
+      throw new Error(`sdk: staged stdlib/tsfg-prelude.d.ts missing required symbol: ${sym}`);
+    }
+  }
 
   // 3. Stage portable toolchain, Lavapipe Vulkan software fallback, and full documentation & examples
   const [toolchainInfo, lavapipeInfo, docsInfo] = await Promise.all([
@@ -599,16 +631,24 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     'utf8',
   );
 
-  // 5. Run Zero-Compiler-Dependency PE32+ closure audit (exe + dll) + SPDX 2.3 SBOM generation
+  // 5. Run Zero-Compiler-Dependency PE32+ closure audit (exe + dll), baseline x86-64-v2 ISA audit & SPDX 2.3 SBOM generation
+  const shippingPeBinaries = [
+    path.join(sdkDir, 'bin', 'tsfg-runtime.exe'),
+    path.join(sdkDir, 'bin', 'tsfg-vm.exe'),
+    path.join(sdkDir, 'bin', 'tsfg_runtime.dll'),
+  ];
   const depAudit = await auditRuntimeDependencyClosure(REPO_ROOT, {
-    binaries: [
-      path.join(sdkDir, 'bin', 'tsfg-runtime.exe'),
-      path.join(sdkDir, 'bin', 'tsfg-vm.exe'),
-      path.join(sdkDir, 'bin', 'tsfg_runtime.dll'),
-    ],
+    binaries: shippingPeBinaries,
   });
   if (!depAudit.ok) {
     throw new Error(`sdk: runtime dependency closure violation: ${JSON.stringify(depAudit.violations)}`);
+  }
+
+  const isaAudit = opts.auditIsa === false
+    ? null
+    : auditShippingRuntimeIsaBaseline(shippingPeBinaries, { objdumpExe: opts.objdumpExe });
+  if (isaAudit && !isaAudit.ok) {
+    throw new Error(`sdk: x86-64-v2 ISA baseline violation: ${JSON.stringify(isaAudit.violations)}`);
   }
 
   const spdxAudit = await auditSpdxAndGenerateSbom(REPO_ROOT);
@@ -638,6 +678,7 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     contractSetId: contractSetId(),
     fileCount: entries.length,
     files: entries,
+    ...(isaAudit ? { isaBaselineAudits: isaAudit.binaries } : {}),
     peBinaryAudits: depAudit.binaryAudits,
     sbomDigest: spdxAudit.sbomDigest,
     sdkName: 'tsfg-windows-x64-sdk',
@@ -677,6 +718,7 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     manifest,
     provenance,
     depAudit,
+    isaAudit,
     spdxAudit,
     sdkDigest: sha256(Buffer.from(canonical(manifest), 'utf8')),
   };

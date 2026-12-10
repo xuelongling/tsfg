@@ -1,18 +1,50 @@
 // SPDX-License-Identifier: MIT
 // R13 System Hardening, Release Governance & Audit Toolkit:
-//   1. Runtime Zero-Compiler-Dependency Closure Audit (source imports + real Windows PE32+ Import Table inspection)
-//   2. Full-Repo SPDX Header & License Compliance Audit + Valid SPDX 2.3 SBOM Generator (with ISO created + Git OID)
-//   3. Dual-Directory Reproducible Build Proof (byte-exact determinism)
-//   4. Cross-Version Artifact Compatibility Matrix & Explicit Migration/Rollback Tool
-//   5. Ed25519 Release Provenance Bundle Signing, Public Key Export & Optional Windows Authenticode Hook
+//   1. Runtime Zero-Compiler-Dependency Closure Audit (source imports + real PE32+ & ELF64/GLIBC inspection)
+//   2. Native Binary ISA Static Disassembly Audit (`x86-64-v2` zero VEX/EVEX + `_avx2` zero FMA)
+//   3. Full-Repo SPDX Header & License Compliance Audit + Valid SPDX 2.3 SBOM Generator (with ISO created + Git OID)
+//   4. Dual-Directory Reproducible Build Proof (byte-exact determinism)
+//   5. Cross-Version Artifact Compatibility Matrix & Explicit Migration/Rollback Tool
+//   6. Ed25519 Release Provenance Bundle Signing, Public Key Export & Optional Windows Authenticode Hook
 import { createHash, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { canonical, contractSetId, sha256, WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
-import { resolveR05VmExe, resolveRuntimeExe } from '../../compiler/tsfg-paths.mjs';
+import { resolveR05VmExe, resolveRuntimeDll, resolveRuntimeExe } from '../../compiler/tsfg-paths.mjs';
 import { buildTsfgProject, loadLocalPackage, sealLocalPackage } from '../project-and-pkg.mjs';
+import {
+  auditAvx2NoFmaSymbols,
+  auditBaselineV2Binary,
+  auditDisassemblyForAvx2NoFma,
+  auditDisassemblyForBaselineV2,
+  auditDualIsaAotObject,
+  auditElf64DependencyAndGlibcBaseline,
+  auditShippingRuntimeIsaBaseline,
+  compareGlibcVersions,
+  inspectElf64Binary,
+  inspectElf64Bytes,
+  inspectUnixStaticArchive,
+  parseDisassemblyText,
+  R13_LINUX_GLIBC_BASELINE,
+} from './isa-and-elf-audit.mjs';
+
+export {
+  auditAvx2NoFmaSymbols,
+  auditBaselineV2Binary,
+  auditDisassemblyForAvx2NoFma,
+  auditDisassemblyForBaselineV2,
+  auditDualIsaAotObject,
+  auditElf64DependencyAndGlibcBaseline,
+  auditShippingRuntimeIsaBaseline,
+  compareGlibcVersions,
+  inspectElf64Binary,
+  inspectElf64Bytes,
+  inspectUnixStaticArchive,
+  parseDisassemblyText,
+  R13_LINUX_GLIBC_BASELINE,
+};
 
 const FORBIDDEN_DEPENDENCY_TOKENS = [
   { name: 'llvm', re: /llvm/i },
@@ -131,11 +163,38 @@ export async function auditRuntimeDependencyClosure(repoRoot, opts = {}) {
     }
   }
 
-  // Real binary PE32+ import-table inspection for shipping runtime executables!
+  // Real binary PE32+ & ELF64 import-table / GLIBC baseline inspection for shipping runtime artifacts!
   const binaryAudits = [];
-  const binariesToCheck = opts.binaries ?? [resolveRuntimeExe(), resolveR05VmExe()].filter((p) => p && existsSync(p));
-  for (const binPath of binariesToCheck) {
+  const elfBinaryAudits = [];
+  const defaultPeBinaries = [resolveRuntimeExe(), resolveR05VmExe(), resolveRuntimeDll()].filter((p) => p && existsSync(p));
+  const binariesToCheck = opts.binaries ?? defaultPeBinaries;
+  const allBinaries = [...binariesToCheck, ...(opts.elfBinaries ?? [])];
+  for (const binPath of allBinaries) {
     const raw = await readFile(binPath);
+    const isElf = raw.length >= 4 && raw[0] === 0x7f && raw[1] === 0x45 && raw[2] === 0x4c && raw[3] === 0x46;
+    if (isElf) {
+      const elfInfo = inspectElf64Bytes(raw, binPath, { maxGlibc: opts.maxGlibc });
+      if (!elfInfo.isElf64 || !elfInfo.isX86_64) {
+        violations.push({ file: binPath, dependency: `eMachine=${elfInfo.eMachine}`, forbidden: 'invalid_elf64_arch' });
+      }
+      for (const lib of elfInfo.forbidden) {
+        violations.push({ file: binPath, dependency: lib, forbidden: 'forbidden_elf_dt_needed' });
+      }
+      for (const gv of elfInfo.glibcViolations) {
+        violations.push({ file: binPath, dependency: `${gv.file}:${gv.version}`, forbidden: 'glibc_baseline_exceeded' });
+      }
+      elfBinaryAudits.push({
+        binary: path.basename(binPath),
+        path: binPath,
+        needed: elfInfo.needed,
+        glibcVersions: elfInfo.glibcVersions,
+        maxGlibcVersion: elfInfo.maxGlibcVersion,
+        maxGlibcBaseline: elfInfo.maxGlibcBaseline,
+        ok: elfInfo.ok,
+      });
+      continue;
+    }
+
     const importedDlls = inspectPeImportedDlls(raw);
     for (const dll of importedDlls) {
       for (const rule of FORBIDDEN_DEPENDENCY_TOKENS) {
@@ -150,7 +209,38 @@ export async function auditRuntimeDependencyClosure(repoRoot, opts = {}) {
   return {
     auditedFiles: targetFiles.map((f) => `runtime/${f}`),
     binaryAudits,
+    elfBinaryAudits,
     ok: violations.length === 0,
+    violations,
+  };
+}
+
+/**
+ * Run combined R13 native binary ISA static disassembly compliance:
+ *   - Baseline `x86-64-v2` runtime binaries (PE32+ / ELF64): ZERO VEX/EVEX/AVX/AVX2/AVX-512/FMA
+ *   - Optional dual-ISA AOT objects (`<sym>_v2` zero VEX/EVEX + `<sym>_avx2` YMM AVX2 zero FMA)
+ * @param {{
+ *   runtimeBinaries?: string[],
+ *   dualIsaObjects?: Array<{ objectPath: string, symbolPairs?: Array<{ v2: string, avx2: string }> }>,
+ *   objdumpExe?: string,
+ * }} [opts]
+ */
+export function auditNativeReleaseIsaCompliance(opts = {}) {
+  const runtimeBinaries = opts.runtimeBinaries ??
+    [resolveRuntimeExe(), resolveR05VmExe(), resolveRuntimeDll()].filter((p) => p && existsSync(p));
+  const runtimeBaseline = auditShippingRuntimeIsaBaseline(runtimeBinaries, { objdumpExe: opts.objdumpExe });
+  const dualIsaAudits = [];
+  for (const entry of opts.dualIsaObjects ?? []) {
+    dualIsaAudits.push(auditDualIsaAotObject(entry.objectPath, entry.symbolPairs ?? null, { objdumpExe: opts.objdumpExe }));
+  }
+  const violations = [
+    ...runtimeBaseline.violations,
+    ...dualIsaAudits.flatMap((a) => a.violations),
+  ];
+  return {
+    ok: runtimeBaseline.ok && dualIsaAudits.every((a) => a.ok),
+    runtimeBaseline,
+    dualIsaAudits,
     violations,
   };
 }
