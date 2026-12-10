@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: MIT
+#include "c-abi/core-ir-context.h"
+#include "c-abi/aot-entry-emit.h"
+#include "unified-bytecode.h"
+#include "unified-mlir-aot.h"
+#include "unified-spirv.h"
+#include "unified-verify.h"
+#include "llvm/ADT/StringRef.h"
+#include <sstream>
+
+namespace {
+
+std::string normalizeTriple(const char *raw) {
+  if (!raw || raw[0] == '\0') return "x86_64-pc-windows-msvc";
+  llvm::StringRef s(raw);
+  if (s == "linux-x86_64-gnu" || s == "x86_64-unknown-linux-gnu") {
+    return "x86_64-unknown-linux-gnu";
+  }
+  if (s == "windows-x86_64-msvc" || s == "x86_64-pc-windows-msvc") {
+    return "x86_64-pc-windows-msvc";
+  }
+  return s.str();
+}
+
+std::vector<std::string> splitCsv(const char *raw) {
+  std::vector<std::string> out;
+  if (!raw || raw[0] == '\0') return out;
+  llvm::StringRef rem(raw);
+  while (!rem.empty()) {
+    auto [head, tail] = rem.split(',');
+    llvm::StringRef tok = head.trim();
+    if (!tok.empty()) out.push_back(tok.str());
+    rem = tail;
+  }
+  return out;
+}
+
+} // namespace
+
+TsfgCoreIrContext::TsfgCoreIrContext() {
+  tsfg::unified::cabi::ensureLlvmX86TargetsInitialized();
+  tsfg::unified::registerUnifiedMlirDialects(dialectRegistry);
+  tsfg::unified::registerUnifiedSpirvDialects(dialectRegistry);
+}
+
+TsfgCoreIrContext::~TsfgCoreIrContext() = default;
+
+mlir::MLIRContext &TsfgCoreIrContext::acquireMlirContextLocked() {
+  if (!mlirCtx || mlirCompileCount >= kMaxMlirCompilesPerContext) {
+    mlirCtx = std::make_unique<mlir::MLIRContext>(dialectRegistry);
+    mlirCtx->disableMultithreading();
+    tsfg::unified::loadUnifiedMlirDialects(*mlirCtx);
+    tsfg::unified::loadUnifiedSpirvDialects(*mlirCtx);
+    mlirCompileCount = 0;
+  }
+  ++mlirCompileCount;
+  return *mlirCtx;
+}
+
+int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
+                                          const TsfgCoreIrCompileOptions &opts,
+                                          TsfgCoreIrResult &outRes) {
+  using namespace tsfg::unified;
+
+  if (opts.abi_version != TSFG_CORE_IR_ABI_VERSION) {
+    outRes.errorUtf8 = "[tsfg-core-ir-abi] unsupported abi_version";
+    return TSFG_CORE_IR_ERR_INVALID_ARG;
+  }
+  if (opts.bytecode_version != 0 && opts.bytecode_version != 2 && opts.bytecode_version != 3) {
+    outRes.errorUtf8 = "[tsfg-core-ir-abi] bytecode_version must be 0, 2, or 3";
+    return TSFG_CORE_IR_ERR_INVALID_ARG;
+  }
+
+  VerifiedEffects effects;
+  std::vector<HirDiagnostic> verifyDiags;
+  if (!verifyUnifiedHir(prog, effects, verifyDiags)) {
+    std::string msg;
+    for (const auto &d : verifyDiags) {
+      if (!msg.empty()) msg.push_back('\n');
+      msg += "[" + d.code + "] " + d.message;
+      if (!d.span.file.empty()) {
+        msg += " (" + d.span.file + ":" + std::to_string(d.span.startLine) + ":" +
+               std::to_string(d.span.startCol) + ")";
+      }
+    }
+    if (msg.empty()) msg = "[tsfg-unified-verify] HIR verification failed";
+    outRes.errorUtf8 = std::move(msg);
+    return TSFG_CORE_IR_ERR_VERIFY;
+  }
+
+  const uint32_t flags = opts.emit_flags;
+  const bool wantBytecode = (flags & TSFG_EMIT_BYTECODE) != 0;
+  const bool wantTmeta = (flags & TSFG_EMIT_TMETA) != 0;
+  const bool wantAotObj = (flags & TSFG_EMIT_AOT_OBJ) != 0;
+  const bool wantAotEntry = (flags & TSFG_EMIT_AOT_ENTRY_OBJ) != 0;
+  const bool wantSpirv = (flags & TSFG_EMIT_SPIRV) != 0;
+  const bool useHotCalls = (flags & TSFG_EMIT_DIRECT_CALLS) == 0;
+  const int optLevel = (flags & TSFG_EMIT_RELEASE_O2) ? 2 : 0;
+  const std::string targetTriple = normalizeTriple(opts.target_triple);
+  const std::string targetIsa = (flags & TSFG_EMIT_ISA_AVX2) ? "avx2" : "x86-64-v2";
+  const std::vector<std::string> emitOnly = splitCsv(opts.emit_only_fn_ids);
+
+  if (wantBytecode || wantTmeta) {
+    BytecodeEmitOptions bcOpts;
+    bcOpts.wireVersion = (opts.bytecode_version == 2) ? 2u : 3u;
+    bcOpts.codeVersion = (opts.code_version == 0) ? 1ULL : static_cast<uint64_t>(opts.code_version);
+    bcOpts.useHotCalls = useHotCalls;
+    if (opts.module_id && opts.module_id[0] != '\0') {
+      bcOpts.moduleIdOverride = opts.module_id;
+    }
+    BytecodeEmitResult bcRes;
+    std::string bcErr;
+    if (!emitUnifiedBytecode(prog, effects, bcOpts, bcRes, bcErr)) {
+      outRes.errorUtf8 = std::move(bcErr);
+      return TSFG_CORE_IR_ERR_EMIT;
+    }
+    if (wantBytecode) {
+      outRes.bytecode = std::move(bcRes.bytes);
+    }
+    if (wantTmeta) {
+      std::string text = canonicalJson(bcRes.tmetaJson) + "\n";
+      outRes.tmeta.assign(reinterpret_cast<const uint8_t *>(text.data()),
+                          reinterpret_cast<const uint8_t *>(text.data()) + text.size());
+    }
+  }
+
+  if (wantAotObj || wantSpirv) {
+    std::lock_guard<std::mutex> lock(mu);
+    mlir::MLIRContext &mctx = acquireMlirContextLocked();
+
+    if (wantAotObj) {
+      AotEmitOptions aotOpts;
+      aotOpts.emitKind = AotEmitKind::Object;
+      aotOpts.runtimeAbi = RuntimeAbi::TsfgRt;
+      aotOpts.targetTriple = targetTriple;
+      aotOpts.targetIsa = targetIsa;
+      aotOpts.optLevel = optLevel;
+      aotOpts.useHotCalls = useHotCalls;
+      aotOpts.emitOnlyFnIds = emitOnly;
+
+      AotEmitResult aotRes;
+      std::string aotErr;
+      if (!emitUnifiedMlirOrAotWithContext(prog, effects, aotOpts, mctx, aotRes, aotErr)) {
+        outRes.errorUtf8 = std::move(aotErr);
+        return TSFG_CORE_IR_ERR_EMIT;
+      }
+      outRes.aotObj = std::move(aotRes.objBytes);
+      std::string metaText = canonicalJson(aotRes.metadata) + "\n";
+      outRes.aotMeta.assign(reinterpret_cast<const uint8_t *>(metaText.data()),
+                            reinterpret_cast<const uint8_t *>(metaText.data()) + metaText.size());
+    }
+
+    if (wantSpirv) {
+      llvm::StringRef kernelName;
+      if (!wantAotEntry && opts.entry_export_name && opts.entry_export_name[0] != '\0') {
+        kernelName = opts.entry_export_name;
+      }
+      SpirvEmitResult spvRes;
+      std::string spvErr;
+      if (!emitUnifiedSpirvWithContext(prog, kernelName, mctx, spvRes, spvErr)) {
+        outRes.errorUtf8 = std::move(spvErr);
+        return TSFG_CORE_IR_ERR_EMIT;
+      }
+      outRes.spirv.clear();
+      outRes.spirv.reserve(spvRes.words.size() * 4);
+      for (uint32_t w : spvRes.words) {
+        outRes.spirv.push_back(static_cast<uint8_t>(w & 0xFFu));
+        outRes.spirv.push_back(static_cast<uint8_t>((w >> 8) & 0xFFu));
+        outRes.spirv.push_back(static_cast<uint8_t>((w >> 16) & 0xFFu));
+        outRes.spirv.push_back(static_cast<uint8_t>((w >> 24) & 0xFFu));
+      }
+    }
+  }
+
+  if (wantAotEntry) {
+    cabi::AotEntryEmitOptions entryOpts;
+    if ((flags & TSFG_EMIT_AOT_ENTRY_HOT) != 0) {
+      entryOpts.kind = cabi::AotEntryKind::HotHostDll;
+    } else if ((flags & TSFG_EMIT_AOT_ENTRY_DLL) != 0) {
+      entryOpts.kind = cabi::AotEntryKind::SharedLib;
+    } else {
+      entryOpts.kind = cabi::AotEntryKind::ExeMain;
+    }
+    entryOpts.targetTriple = targetTriple;
+    entryOpts.optLevel = optLevel;
+    entryOpts.defaultEntry =
+        (opts.entry_export_name && opts.entry_export_name[0] != '\0') ? opts.entry_export_name : "main";
+    entryOpts.emitOnlyFnIds = emitOnly;
+
+    std::string entryErr;
+    if (!cabi::emitNativeAotEntryObj(prog, entryOpts, outRes.aotEntryObj, entryErr)) {
+      outRes.errorUtf8 = std::move(entryErr);
+      return TSFG_CORE_IR_ERR_EMIT;
+    }
+  }
+
+  return TSFG_CORE_IR_OK;
+}

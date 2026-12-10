@@ -934,8 +934,17 @@ struct SpirvKernelBuilder {
 
 } // namespace
 
-bool emitUnifiedSpirv(const HirProgram &prog, llvm::StringRef kernelName,
-                      SpirvEmitResult &out, std::string &errorOut) {
+void registerUnifiedSpirvDialects(mlir::DialectRegistry &registry) {
+  registry.insert<spv::SPIRVDialect>();
+}
+
+void loadUnifiedSpirvDialects(mlir::MLIRContext &ctx) {
+  ctx.getOrLoadDialect<spv::SPIRVDialect>();
+}
+
+bool emitUnifiedSpirvWithContext(const HirProgram &prog, llvm::StringRef kernelName,
+                                 mlir::MLIRContext &ctx, SpirvEmitResult &out,
+                                 std::string &errorOut) {
   const HirFunction *selected = nullptr;
   for (const auto &fn : prog.functions) {
     if (fn.kind != "gpu_kernel" && !fn.gpuKernel.has_value()) continue;
@@ -949,18 +958,22 @@ bool emitUnifiedSpirv(const HirProgram &prog, llvm::StringRef kernelName,
     return false;
   }
 
-  mlir::DialectRegistry registry;
-  registry.insert<spv::SPIRVDialect>();
-  mlir::MLIRContext ctx(registry);
-  ctx.disableMultithreading();
-  ctx.getOrLoadDialect<spv::SPIRVDialect>();
-
   SpirvKernelBuilder builder(prog, *selected, *selected->gpuKernel, ctx);
   if (!builder.build(out)) {
     errorOut = builder.error;
     return false;
   }
   return true;
+}
+
+bool emitUnifiedSpirv(const HirProgram &prog, llvm::StringRef kernelName,
+                      SpirvEmitResult &out, std::string &errorOut) {
+  mlir::DialectRegistry registry;
+  registerUnifiedSpirvDialects(registry);
+  mlir::MLIRContext ctx(registry);
+  ctx.disableMultithreading();
+  loadUnifiedSpirvDialects(ctx);
+  return emitUnifiedSpirvWithContext(prog, kernelName, ctx, out, errorOut);
 }
 
 } // namespace tsfg::unified

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "unified-pipeline.h"
+#include "c-abi/aot-entry-emit.h"
 #include "unified-bytecode.h"
 #include "unified-hir.h"
 #include "unified-mlir-aot.h"
 #include "unified-spirv.h"
 #include "unified-verify.h"
+#include "unified/binhir/binhir-decode.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/Program.h"
 #include "llvm/Support/raw_ostream.h"
@@ -18,7 +20,7 @@ namespace tsfg::unified {
 
 namespace {
 
-constexpr size_t kMaxUnifiedInputBytes = 32 * 1024 * 1024;
+constexpr size_t kMaxUnifiedInputBytes = 128 * 1024 * 1024;
 
 bool readAllStdin(std::string &out, std::string &errOut) {
   if (llvm::sys::ChangeStdinToBinary()) {
@@ -35,7 +37,7 @@ bool readAllStdin(std::string &out, std::string &errOut) {
       return false;
     }
     if (out.size() + static_cast<size_t>(n) > kMaxUnifiedInputBytes) {
-      errOut = "[tsfg-unified-io] stdin input exceeds 32MiB limit";
+      errOut = "[tsfg-unified-io] stdin input exceeds 128MiB limit";
       return false;
     }
     out.append(buf, static_cast<size_t>(n));
@@ -111,6 +113,9 @@ bool appendEmitOnlyTokens(llvm::StringRef raw, std::vector<std::string> &out) {
 
 int runUnifiedPipelineCommand(int argc, char **argv) {
   std::string emitMode = "bytecode";
+  std::string hirFormat = "auto";
+  std::string entryName = "main";
+  std::string entryKind = "exe";
   std::string targetTriple = "x86_64-pc-windows-msvc";
   std::string targetIsa = "x86-64-v2";
   std::string runtimeAbiStr = "tsfg_rt";
@@ -209,16 +214,43 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       }
     } else if (arg == "--spirv-json") {
       spirvJson = true;
+    } else if (arg.starts_with("--hir-format=")) {
+      hirFormat = arg.drop_front(13).str();
+      if (hirFormat != "auto" && hirFormat != "json" && hirFormat != "bin") {
+        llvm::errs() << "[tsfg-unified-cli] unsupported --hir-format value: " << hirFormat
+                     << " (expected auto|json|bin)\n";
+        return 2;
+      }
+    } else if (arg == "--hir-format" && i + 1 < argc) {
+      hirFormat = argv[++i];
+      if (hirFormat != "auto" && hirFormat != "json" && hirFormat != "bin") {
+        llvm::errs() << "[tsfg-unified-cli] unsupported --hir-format value: " << hirFormat
+                     << " (expected auto|json|bin)\n";
+        return 2;
+      }
+    } else if (arg.starts_with("--entry=")) {
+      entryName = arg.drop_front(8).str();
+    } else if (arg == "--entry" && i + 1 < argc) {
+      entryName = argv[++i];
+    } else if (arg.starts_with("--entry-kind=")) {
+      entryKind = arg.drop_front(13).str();
+      if (entryKind != "exe" && entryKind != "hot" && entryKind != "dll") {
+        llvm::errs() << "[tsfg-unified-cli] unsupported --entry-kind value: " << entryKind
+                     << " (expected exe|hot|dll)\n";
+        return 2;
+      }
     } else {
       llvm::errs() << "[tsfg-unified-cli] unknown option: " << arg << '\n';
       return 2;
     }
   }
 
+  if (emitMode == "aot-obj") emitMode = "obj";
   if (emitMode != "bytecode" && emitMode != "mlir" && emitMode != "llvm-ir" &&
-      emitMode != "obj" && emitMode != "spirv" && emitMode != "abi") {
+      emitMode != "obj" && emitMode != "aot-entry-obj" && emitMode != "spirv" &&
+      emitMode != "abi") {
     llvm::errs() << "[tsfg-unified-cli] unsupported --emit mode '" << emitMode
-                 << "' (expected bytecode|mlir|llvm-ir|obj|spirv|abi)\n";
+                 << "' (expected bytecode|mlir|llvm-ir|obj|aot-obj|aot-entry-obj|spirv|abi)\n";
     return 2;
   }
 
@@ -230,7 +262,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   }
 
   // Fast path: standalone R04 ABI spec layout request on `--emit=abi`!
-  if (emitMode == "abi") {
+  if (emitMode == "abi" && hirFormat != "bin" && !binhir::isBinaryHirMagic(stdinBytes)) {
     llvm::StringRef trimmed(stdinBytes);
     if (trimmed.size() >= 3 && static_cast<uint8_t>(trimmed[0]) == 0xEF &&
         static_cast<uint8_t>(trimmed[1]) == 0xBB && static_cast<uint8_t>(trimmed[2]) == 0xBF) {
@@ -262,12 +294,21 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     }
   }
 
-  // 1. Parse `tsfg.hir.v1` JSON.
+  // 1. Parse `TSFGHIR2` binary or `tsfg.hir.v1` JSON (auto-detected by magic unless forced).
   HirProgram prog;
   std::string parseErr;
-  if (!parseHirProgramJson(stdinBytes, prog, parseErr)) {
-    llvm::errs() << parseErr << '\n';
-    return 3;
+  const bool useBinHir =
+      (hirFormat == "bin") || (hirFormat == "auto" && binhir::isBinaryHirMagic(stdinBytes));
+  if (useBinHir) {
+    if (!binhir::decodeHirProgramBin(stdinBytes, prog, parseErr)) {
+      llvm::errs() << parseErr << '\n';
+      return 3;
+    }
+  } else {
+    if (!parseHirProgramJson(stdinBytes, prog, parseErr)) {
+      llvm::errs() << parseErr << '\n';
+      return 3;
+    }
   }
 
   // 2. Interprocedural borrow/escape/stability, effect, and @abi verification!
@@ -363,6 +404,29 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       rawBytes.push_back(static_cast<uint8_t>((w >> 24) & 0xFF));
     }
     if (!writeBinaryOutput(outPath, rawBytes.data(), rawBytes.size(), ioErr)) {
+      llvm::errs() << ioErr << '\n';
+      return 2;
+    }
+    return 0;
+  }
+
+  if (emitMode == "aot-entry-obj") {
+    cabi::AotEntryEmitOptions entryOpts;
+    if (entryKind == "hot") entryOpts.kind = cabi::AotEntryKind::HotHostDll;
+    else if (entryKind == "dll") entryOpts.kind = cabi::AotEntryKind::SharedLib;
+    else entryOpts.kind = cabi::AotEntryKind::ExeMain;
+    entryOpts.targetTriple = targetTriple;
+    entryOpts.optLevel = optLevel;
+    entryOpts.defaultEntry = entryName;
+    entryOpts.emitOnlyFnIds = emitOnlyFnIds;
+
+    std::vector<uint8_t> entryBytes;
+    std::string entryErr;
+    if (!cabi::emitNativeAotEntryObj(prog, entryOpts, entryBytes, entryErr)) {
+      llvm::errs() << entryErr << '\n';
+      return 3;
+    }
+    if (!writeBinaryOutput(outPath, entryBytes.data(), entryBytes.size(), ioErr)) {
       llvm::errs() << ioErr << '\n';
       return 2;
     }

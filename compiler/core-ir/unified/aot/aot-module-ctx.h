@@ -324,5 +324,10 @@ struct FnLowerer {
 bool emitUnifiedMlirOrAotImpl(const HirProgram &prog, const VerifiedEffects &effects,
                               const AotEmitOptions &opts, AotEmitResult &out,
                               std::string &errorOut);
+void registerUnifiedMlirDialectsImpl(mlir::DialectRegistry &registry);
+void loadUnifiedMlirDialectsImpl(mlir::MLIRContext &ctx);
+bool emitUnifiedMlirOrAotWithContextImpl(const HirProgram &prog, const VerifiedEffects &effects,
+                                         const AotEmitOptions &opts, mlir::MLIRContext &ctx,
+                                         AotEmitResult &out, std::string &errorOut);
 
 } // namespace tsfg::unified::aot
