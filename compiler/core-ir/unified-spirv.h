@@ -8,6 +8,11 @@
 #include <string>
 #include <vector>
 
+namespace mlir {
+class DialectRegistry;
+class MLIRContext;
+} // namespace mlir
+
 namespace tsfg::unified {
 
 struct SpirvEmitResult {
@@ -25,5 +30,11 @@ struct SpirvEmitResult {
 // If `kernelName` is empty, lowers the first `@gpu_kernel` found in `prog`.
 bool emitUnifiedSpirv(const HirProgram &prog, llvm::StringRef kernelName,
                       SpirvEmitResult &out, std::string &errorOut);
+
+void registerUnifiedSpirvDialects(mlir::DialectRegistry &registry);
+void loadUnifiedSpirvDialects(mlir::MLIRContext &ctx);
+bool emitUnifiedSpirvWithContext(const HirProgram &prog, llvm::StringRef kernelName,
+                                 mlir::MLIRContext &ctx, SpirvEmitResult &out,
+                                 std::string &errorOut);
 
 } // namespace tsfg::unified

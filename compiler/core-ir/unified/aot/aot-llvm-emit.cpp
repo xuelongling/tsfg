@@ -22,6 +22,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
+#include "c-abi/aot-entry-emit.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/TargetSelect.h"
@@ -29,8 +30,17 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Triple.h"
+#include <mutex>
 
 namespace tsfg::unified::aot {
+
+namespace {
+
+void ensureAotX86TargetInitialized() {
+  tsfg::unified::cabi::ensureLlvmX86TargetsInitialized();
+}
+
+} // namespace
 
 void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
   mlir::OpBuilder::InsertionGuard g(b);
@@ -341,11 +351,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   }
 
   // Configure genuine `llvm::TargetMachine`: x86-64-v2, -mno-avx, strict IEEE float, NO FMA!
-  LLVMInitializeX86TargetInfo();
-  LLVMInitializeX86Target();
-  LLVMInitializeX86TargetMC();
-  LLVMInitializeX86AsmPrinter();
-  LLVMInitializeX86AsmParser();
+  ensureAotX86TargetInitialized();
 
   llvm::Triple triple(opts.targetTriple);
   llvmMod->setTargetTriple(triple);
@@ -461,11 +467,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   return true;
 }
 
-bool emitUnifiedMlirOrAotImpl(const HirProgram &prog, const VerifiedEffects &effects,
-                          const AotEmitOptions &opts, AotEmitResult &out,
-                          std::string &errorOut) {
-  (void)effects;
-  mlir::DialectRegistry registry;
+void registerUnifiedMlirDialectsImpl(mlir::DialectRegistry &registry) {
   registry.insert<TsfgUnifiedDialect, mlir::func::FuncDialect, mlir::arith::ArithDialect,
                   mlir::cf::ControlFlowDialect, mlir::scf::SCFDialect, mlir::LLVM::LLVMDialect>();
   mlir::LLVM::registerInlinerInterface(registry);
@@ -475,22 +477,38 @@ bool emitUnifiedMlirOrAotImpl(const HirProgram &prog, const VerifiedEffects &eff
   });
   mlir::registerBuiltinDialectTranslation(registry);
   mlir::registerLLVMDialectTranslation(registry);
+}
 
-  mlir::MLIRContext ctx(registry);
-  ctx.disableMultithreading();
+void loadUnifiedMlirDialectsImpl(mlir::MLIRContext &ctx) {
   ctx.getOrLoadDialect<TsfgUnifiedDialect>();
   ctx.getOrLoadDialect<mlir::func::FuncDialect>();
   ctx.getOrLoadDialect<mlir::arith::ArithDialect>();
   ctx.getOrLoadDialect<mlir::cf::ControlFlowDialect>();
   ctx.getOrLoadDialect<mlir::scf::SCFDialect>();
   ctx.getOrLoadDialect<mlir::LLVM::LLVMDialect>();
+}
 
+bool emitUnifiedMlirOrAotWithContextImpl(const HirProgram &prog, const VerifiedEffects &effects,
+                                         const AotEmitOptions &opts, mlir::MLIRContext &ctx,
+                                         AotEmitResult &out, std::string &errorOut) {
+  (void)effects;
   MlirModuleBuilder builder(prog, opts, ctx);
   if (!builder.run(out)) {
     errorOut = builder.error;
     return false;
   }
   return true;
+}
+
+bool emitUnifiedMlirOrAotImpl(const HirProgram &prog, const VerifiedEffects &effects,
+                              const AotEmitOptions &opts, AotEmitResult &out,
+                              std::string &errorOut) {
+  mlir::DialectRegistry registry;
+  registerUnifiedMlirDialectsImpl(registry);
+  mlir::MLIRContext ctx(registry);
+  ctx.disableMultithreading();
+  loadUnifiedMlirDialectsImpl(ctx);
+  return emitUnifiedMlirOrAotWithContextImpl(prog, effects, opts, ctx, out, errorOut);
 }
 
 } // namespace tsfg::unified::aot

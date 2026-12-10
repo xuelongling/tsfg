@@ -11,6 +11,11 @@
 #include <string>
 #include <vector>
 
+namespace mlir {
+class DialectRegistry;
+class MLIRContext;
+} // namespace mlir
+
 namespace tsfg::unified {
 
 enum class RuntimeAbi {
@@ -43,5 +48,11 @@ struct AotEmitResult {
 bool emitUnifiedMlirOrAot(const HirProgram &prog, const VerifiedEffects &effects,
                           const AotEmitOptions &opts, AotEmitResult &out,
                           std::string &errorOut);
+
+void registerUnifiedMlirDialects(mlir::DialectRegistry &registry);
+void loadUnifiedMlirDialects(mlir::MLIRContext &ctx);
+bool emitUnifiedMlirOrAotWithContext(const HirProgram &prog, const VerifiedEffects &effects,
+                                     const AotEmitOptions &opts, mlir::MLIRContext &ctx,
+                                     AotEmitResult &out, std::string &errorOut);
 
 } // namespace tsfg::unified

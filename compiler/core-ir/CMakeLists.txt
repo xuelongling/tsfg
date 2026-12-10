@@ -95,6 +95,7 @@ include_directories(${LLVM_INCLUDE_DIRS}
   ${LLVM_BINARY_DIR}/tools/mlir/include)
 
 read_tsfg_core_sources(common _tsfg_core_common)
+read_tsfg_core_sources(cabi _tsfg_core_cabi)
 read_tsfg_core_sources(native _tsfg_core_entry)
 
 set(_tsfg_core_libraries
@@ -105,18 +106,44 @@ set(_tsfg_core_libraries
   MLIRTargetLLVMIRExport MLIRBuiltinToLLVMIRTranslation
   MLIRLLVMToLLVMIRTranslation LLVMAsmParser LLVMCore)
 
-add_library(tsfg-core-common OBJECT ${_tsfg_core_common})
-target_include_directories(tsfg-core-common
-  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
-  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unified"
-          "${CMAKE_CURRENT_SOURCE_DIR}/unified/aot"
-          "${CMAKE_CURRENT_SOURCE_DIR}/unified/bytecode"
-          "${CMAKE_CURRENT_SOURCE_DIR}/unified/spirv")
-target_link_libraries(tsfg-core-common PUBLIC ${_tsfg_core_libraries})
-
-add_llvm_executable(tsfg-core-ir PARTIAL_SOURCES_INTENDED ${_tsfg_core_entry})
-target_link_libraries(tsfg-core-ir PRIVATE tsfg-core-common
+set(_tsfg_core_backend_libraries
   MLIRLLVMCommonConversion MLIRLLVMIRTransforms MLIRTransforms MLIRPass
   MLIRSPIRVDialect MLIRSPIRVSerialization MLIRSPIRVBinaryUtils
   LLVMObject LLVMTarget LLVMMC LLVMAnalysis LLVMScalarOpts LLVMInstCombine LLVMTransformUtils
   LLVMX86CodeGen LLVMX86Desc LLVMX86Info LLVMX86Disassembler LLVMX86AsmParser)
+
+add_library(tsfg-core-common OBJECT ${_tsfg_core_common})
+set_target_properties(tsfg-core-common PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(tsfg-core-common
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
+         "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unified"
+          "${CMAKE_CURRENT_SOURCE_DIR}/unified/aot"
+          "${CMAKE_CURRENT_SOURCE_DIR}/unified/binhir"
+          "${CMAKE_CURRENT_SOURCE_DIR}/unified/bytecode"
+          "${CMAKE_CURRENT_SOURCE_DIR}/unified/spirv"
+          "${CMAKE_CURRENT_SOURCE_DIR}/c-abi")
+target_link_libraries(tsfg-core-common PUBLIC ${_tsfg_core_libraries})
+
+add_library(tsfg_core_ir SHARED ${_tsfg_core_cabi})
+target_compile_definitions(tsfg_core_ir PRIVATE TSFG_CORE_IR_BUILD_DLL)
+target_include_directories(tsfg_core_ir PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
+target_link_libraries(tsfg_core_ir PRIVATE tsfg-core-common ${_tsfg_core_backend_libraries})
+set_target_properties(tsfg_core_ir PROPERTIES
+  RUNTIME_OUTPUT_DIRECTORY "${LLVM_RUNTIME_OUTPUT_INTDIR}"
+  LIBRARY_OUTPUT_DIRECTORY "${LLVM_LIBRARY_OUTPUT_INTDIR}"
+  ARCHIVE_OUTPUT_DIRECTORY "${LLVM_LIBRARY_OUTPUT_INTDIR}"
+  CXX_VISIBILITY_PRESET hidden
+  VISIBILITY_INLINES_HIDDEN ON)
+
+add_library(tsfg_core_ir_static STATIC ${_tsfg_core_cabi} $<TARGET_OBJECTS:tsfg-core-common>)
+target_compile_definitions(tsfg_core_ir_static PUBLIC TSFG_CORE_IR_STATIC)
+target_include_directories(tsfg_core_ir_static
+  PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(tsfg_core_ir_static PUBLIC ${_tsfg_core_libraries} ${_tsfg_core_backend_libraries})
+set_target_properties(tsfg_core_ir_static PROPERTIES
+  ARCHIVE_OUTPUT_DIRECTORY "${LLVM_LIBRARY_OUTPUT_INTDIR}")
+
+add_llvm_executable(tsfg-core-ir PARTIAL_SOURCES_INTENDED ${_tsfg_core_entry})
+target_link_libraries(tsfg-core-ir PRIVATE tsfg-core-common ${_tsfg_core_backend_libraries})

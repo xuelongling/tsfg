@@ -301,6 +301,10 @@ struct SpirvKernelBuilder {
       if (!idx) return nullptr;
       llvm::SmallVector<mlir::Value, 2> valArgs;
       for (size_t ai = 1; ai < wantArgs; ++ai) {
+        if (!e->args[ai]) {
+          error = "[r11-gpu-atomic-type] null atomic argument expression";
+          return nullptr;
+        }
         mlir::Value av = lowerExpr(e->args[ai].get());
         if (!av) return nullptr;
         av = coerceValue(av, e->args[ai]->type, e->ownerType.empty() ? e->type : e->ownerType);
@@ -339,8 +343,9 @@ struct SpirvKernelBuilder {
     }
     if (e->kind == "vec_op") {
       auto lowerF32Arg = [&](size_t i) -> mlir::Value {
-        if (i >= e->args.size()) return nullptr;
+        if (i >= e->args.size() || !e->args[i]) return nullptr;
         mlir::Value v = lowerExpr(e->args[i].get());
+        if (!v) return nullptr;
         return coerceValue(v, e->args[i]->type, "f32");
       };
       if (e->op == "vec2f" && e->args.size() == 2) {
@@ -366,6 +371,7 @@ struct SpirvKernelBuilder {
           if (!stTy) return nullptr;
           llvm::SmallVector<mlir::Value, 8> fvals;
           for (size_t fi = 0; fi < td->fields.size(); ++fi) {
+            if (!e->args[fi]) return nullptr;
             mlir::Value fv = lowerExpr(e->args[fi].get());
             if (!fv) return nullptr;
             fv = coerceValue(fv, e->args[fi]->type, td->fields[fi].type);
@@ -596,8 +602,10 @@ struct SpirvKernelBuilder {
       return coerceValue(src, e->left ? e->left->type : "", e->type);
     }
     if (e->kind == "math_op") {
-      if (e->args.size() >= 1) {
-        mlir::Value a0 = coerceValue(lowerExpr(e->args[0].get()), e->args[0]->type, "f32");
+      if (e->args.size() >= 1 && e->args[0]) {
+        mlir::Value a0Raw = lowerExpr(e->args[0].get());
+        if (!a0Raw) return nullptr;
+        mlir::Value a0 = coerceValue(a0Raw, e->args[0]->type, "f32");
         if (!a0) return nullptr;
         if (e->op == "abs") return spv::GLFAbsOp::create(b, loc, f32Ty, a0).getResult();
         if (e->op == "sqrt") return spv::GLSqrtOp::create(b, loc, f32Ty, a0).getResult();
@@ -607,8 +615,10 @@ struct SpirvKernelBuilder {
         if (e->op == "ceil") return spv::GLCeilOp::create(b, loc, f32Ty, a0).getResult();
         if (e->op == "exp") return spv::GLExpOp::create(b, loc, f32Ty, a0).getResult();
         if (e->op == "log") return spv::GLLogOp::create(b, loc, f32Ty, a0).getResult();
-        if (e->args.size() >= 2) {
-          mlir::Value a1 = coerceValue(lowerExpr(e->args[1].get()), e->args[1]->type, "f32");
+        if (e->args.size() >= 2 && e->args[1]) {
+          mlir::Value a1Raw = lowerExpr(e->args[1].get());
+          if (!a1Raw) return nullptr;
+          mlir::Value a1 = coerceValue(a1Raw, e->args[1]->type, "f32");
           if (!a1) return nullptr;
           if (e->op == "min") return spv::GLFMinOp::create(b, loc, f32Ty, a0, a1).getResult();
           if (e->op == "max") return spv::GLFMaxOp::create(b, loc, f32Ty, a0, a1).getResult();
@@ -934,8 +944,17 @@ struct SpirvKernelBuilder {
 
 } // namespace
 
-bool emitUnifiedSpirv(const HirProgram &prog, llvm::StringRef kernelName,
-                      SpirvEmitResult &out, std::string &errorOut) {
+void registerUnifiedSpirvDialects(mlir::DialectRegistry &registry) {
+  registry.insert<spv::SPIRVDialect>();
+}
+
+void loadUnifiedSpirvDialects(mlir::MLIRContext &ctx) {
+  ctx.getOrLoadDialect<spv::SPIRVDialect>();
+}
+
+bool emitUnifiedSpirvWithContext(const HirProgram &prog, llvm::StringRef kernelName,
+                                 mlir::MLIRContext &ctx, SpirvEmitResult &out,
+                                 std::string &errorOut) {
   const HirFunction *selected = nullptr;
   for (const auto &fn : prog.functions) {
     if (fn.kind != "gpu_kernel" && !fn.gpuKernel.has_value()) continue;
@@ -949,18 +968,22 @@ bool emitUnifiedSpirv(const HirProgram &prog, llvm::StringRef kernelName,
     return false;
   }
 
-  mlir::DialectRegistry registry;
-  registry.insert<spv::SPIRVDialect>();
-  mlir::MLIRContext ctx(registry);
-  ctx.disableMultithreading();
-  ctx.getOrLoadDialect<spv::SPIRVDialect>();
-
   SpirvKernelBuilder builder(prog, *selected, *selected->gpuKernel, ctx);
   if (!builder.build(out)) {
     errorOut = builder.error;
     return false;
   }
   return true;
+}
+
+bool emitUnifiedSpirv(const HirProgram &prog, llvm::StringRef kernelName,
+                      SpirvEmitResult &out, std::string &errorOut) {
+  mlir::DialectRegistry registry;
+  registerUnifiedSpirvDialects(registry);
+  mlir::MLIRContext ctx(registry);
+  ctx.disableMultithreading();
+  loadUnifiedSpirvDialects(ctx);
+  return emitUnifiedSpirvWithContext(prog, kernelName, ctx, out, errorOut);
 }
 
 } // namespace tsfg::unified
