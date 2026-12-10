@@ -9,7 +9,11 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
   if (e->optional) optBrs = emitOptNullCheck(arr, sp);
   std::string arrElemTy = e->receiver ? unwrapArrayElemType(e->receiver->type) : "";
   if (e->op == "length") {
-    emit(OP_ARRAY_LEN, dst, arr, 0, 0, sp);
+    if (mc.isV3 && e->receiver && isScratchSpanType(stripNullish(e->receiver->type))) {
+      emit(OP_SCRATCH_SPAN_LEN, dst, arr, 0, 0, sp);
+    } else {
+      emit(OP_ARRAY_LEN, dst, arr, 0, 0, sp);
+    }
   } else if (e->op == "push") {
     if (e->args.empty()) {
       emit(OP_ARRAY_LEN, dst, arr, 0, 0, sp);

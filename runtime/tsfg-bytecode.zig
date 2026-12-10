@@ -69,6 +69,14 @@ pub const ValTag = enum(u8) {
     f32 = 13,
     map = 14,
     set = 15,
+    scratch_span = 16,
+    vec2f = 17,
+    vec3f = 18,
+    vec4f = 19,
+    quatf = 20,
+    mat4f = 21,
+    byte_reader = 22,
+    byte_writer = 23,
 
     pub inline fn isManagedRef(self: ValTag) bool {
         return switch (self) {
@@ -332,6 +340,18 @@ pub const Op = enum(u8) {
     str_view_byte_at = 157, // dst, a=str_view_reg, b=idx_reg (u8 byte; traps r01-t-bounds)
     collection_entries = 158, // dst, a=coll_reg, imm32=0(map entries)|1(set values)
     f16_round = 159, // dst, a=val_reg, imm32=0(round->f32)|1(f16->u16 bits)|2(u16 bits->f16)
+    scratch_mark = 160, // dst=mark_gen(u64)
+    scratch_rewind = 161, // a=mark_gen_reg
+    scratch_alloc_span = 162, // dst=scratch_span, a=len_reg, b=elem_kind(0..13), imm32=is_mut(0|1)
+    scratch_alloc_read_span = 163, // dst=scratch_span, a=src_reg, b=elem_kind(0..13)
+    scratch_span_len = 164, // dst=u32, a=scratch_span_reg
+    scratch_span_get = 165, // dst, a=scratch_span_reg, b=idx_reg
+    scratch_span_set = 166, // a=scratch_span_reg, b=idx_reg, dst=val_reg
+    vec_op = 167, // dst, a=arg_base, b=argc(0..8), imm32=(vec_kind<<8)|base_op
+    vec_field_get = 168, // dst, a=vec_reg, b=field_idx(0..3), imm32=vec_kind(0..4)
+    byte_view_new = 169, // dst=byte_reader|byte_writer, a=view_reg, b=is_writer(0|1)
+    byte_view_release = 170, // a=cursor_reg
+    byte_op = 171, // dst(or 0xFFFF), a=cursor_reg, b=arg_reg(or 0xFFFF), imm32=byte_op_code(0..38)
 
     // --- Internal-only predecoded superinstructions (NEVER serialized on disk!) ---
     super_add_i32_imm = 200, // fused: const_i32 + add_i32 (dst = a + imm32; const_i32.dst provably dead!)

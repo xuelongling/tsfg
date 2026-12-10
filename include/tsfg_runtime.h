@@ -28,8 +28,16 @@ enum TsfgValTag {
     TSFG_TAG_U32       = 11,
     TSFG_TAG_U64       = 12,
     TSFG_TAG_F32       = 13,
-    TSFG_TAG_MAP       = 14,
-    TSFG_TAG_SET       = 15
+    TSFG_TAG_MAP          = 14,
+    TSFG_TAG_SET          = 15,
+    TSFG_TAG_SCRATCH_SPAN = 16,
+    TSFG_TAG_VEC2F        = 17,
+    TSFG_TAG_VEC3F        = 18,
+    TSFG_TAG_VEC4F        = 19,
+    TSFG_TAG_QUATF        = 20,
+    TSFG_TAG_MAT4F        = 21,
+    TSFG_TAG_BYTE_READER  = 22,
+    TSFG_TAG_BYTE_WRITER  = 23
 };
 
 /* Unified R01/R06 Runtime Trap Codes */
@@ -265,6 +273,19 @@ size_t          tsfg_rt_arena_peak_bytes(TsfgEngineHandle eng);
 TsfgScratchSpan tsfg_rt_arena_alloc_span(TsfgEngineHandle eng, uint16_t elem_tag, uint32_t len, uint32_t is_mut);
 TsfgVal         tsfg_rt_arena_span_get(TsfgEngineHandle eng, TsfgScratchSpan span, uint32_t idx);
 void            tsfg_rt_arena_span_set(TsfgEngineHandle eng, TsfgScratchSpan span, uint32_t idx, TsfgVal val);
+uint64_t        tsfg_rt_gc_alloc_count(TsfgEngineHandle eng);
+uint64_t        tsfg_rt_scratch_mark_gen(TsfgEngineHandle eng);
+int32_t         tsfg_rt_scratch_rewind_gen(TsfgEngineHandle eng, uint64_t mark_gen);
+uint64_t        tsfg_rt_scratch_alloc_span_h(TsfgEngineHandle eng, uint32_t elem_kind, uint32_t len, uint32_t is_mut);
+uint64_t        tsfg_rt_scratch_alloc_read_span_h(TsfgEngineHandle eng, uint32_t elem_kind, const TsfgVal* src);
+uint32_t        tsfg_rt_scratch_span_len_h(TsfgEngineHandle eng, uint64_t span_h);
+void            tsfg_rt_scratch_span_get_h(TsfgEngineHandle eng, uint64_t span_h, uint32_t idx, TsfgVal* out_val);
+void            tsfg_rt_scratch_span_set_h(TsfgEngineHandle eng, uint64_t span_h, uint32_t idx, const TsfgVal* val);
+void            tsfg_rt_vec_op(TsfgEngineHandle eng, uint32_t op_code, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
+void            tsfg_rt_vec_field_get(TsfgEngineHandle eng, uint32_t vec_kind, uint32_t field_idx, const TsfgVal* vec_val, TsfgVal* out_val);
+void            tsfg_rt_byte_view_new(TsfgEngineHandle eng, const TsfgVal* view, uint32_t is_writer, TsfgVal* out_val);
+void            tsfg_rt_byte_view_release(TsfgEngineHandle eng, const TsfgVal* cursor);
+void            tsfg_rt_byte_op(TsfgEngineHandle eng, uint32_t op_code, const TsfgVal* cursor, const TsfgVal* arg, TsfgVal* out_val);
 
 #define TSFG_HOST_API_ABI_VERSION 1u
 
@@ -356,6 +377,18 @@ typedef struct TsfgHostApi {
     int32_t         (*span_is_mutable)(TsfgEngineHandle eng, void* span_obj);
     TsfgVal         (*span_get_unchecked)(TsfgEngineHandle eng, void* span_obj, uint32_t idx);
     void            (*span_set_unchecked)(TsfgEngineHandle eng, void* span_obj, uint32_t idx, TsfgVal val);
+    uint64_t        (*scratch_mark_gen)(TsfgEngineHandle eng);
+    int32_t         (*scratch_rewind_gen)(TsfgEngineHandle eng, uint64_t mark_gen);
+    uint64_t        (*scratch_alloc_span_h)(TsfgEngineHandle eng, uint32_t elem_kind, uint32_t len, uint32_t is_mut);
+    uint64_t        (*scratch_alloc_read_span_h)(TsfgEngineHandle eng, uint32_t elem_kind, const TsfgVal* src);
+    uint32_t        (*scratch_span_len_h)(TsfgEngineHandle eng, uint64_t span_h);
+    void            (*scratch_span_get_h)(TsfgEngineHandle eng, uint64_t span_h, uint32_t idx, TsfgVal* out_val);
+    void            (*scratch_span_set_h)(TsfgEngineHandle eng, uint64_t span_h, uint32_t idx, const TsfgVal* val);
+    void            (*vec_op)(TsfgEngineHandle eng, uint32_t op_code, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
+    void            (*vec_field_get)(TsfgEngineHandle eng, uint32_t vec_kind, uint32_t field_idx, const TsfgVal* vec_val, TsfgVal* out_val);
+    void            (*byte_view_new)(TsfgEngineHandle eng, const TsfgVal* view, uint32_t is_writer, TsfgVal* out_val);
+    void            (*byte_view_release)(TsfgEngineHandle eng, const TsfgVal* cursor);
+    void            (*byte_op)(TsfgEngineHandle eng, uint32_t op_code, const TsfgVal* cursor, const TsfgVal* arg, TsfgVal* out_val);
 } TsfgHostApi;
 
 #ifdef __cplusplus

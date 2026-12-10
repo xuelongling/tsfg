@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "aot-module-ctx.h"
+#include "aot-vec-scratch.h"
 
 namespace tsfg::unified::aot {
 
@@ -45,6 +46,10 @@ void FnLowerer::emitStoreToLValue(const HirExpr *lhs, BoxedVal v) {
     {
       v = loadSlot(vSlot);
       recv = loadSlot(recvSlot);
+      if (lhs->receiver && isScratchSpanType(stripNullish(lhs->receiver->type))) {
+        lowerScratchSpanSet(*this, recv, idx32, v);
+        return;
+      }
       const char *setSym = (lhs->receiver && isSpanType(stripNullish(lhs->receiver->type)))
                                ? "tsfg_rt_span_set"
                                : "tsfg_rt_array_set";
@@ -66,9 +71,15 @@ void FnLowerer::runFinallyDownTo(size_t targetDepth) {
     const auto &tc = tryStack[i];
     if (tc.scopeDepth < releasedDownTo && !isTerminated()) {
       for (size_t d = releasedDownTo; d-- > tc.scopeDepth;) {
+        if (d < byteViewScopes.size() && !byteViewScopes[d].empty()) {
+          emitReleaseByteViewsList(*this, byteViewScopes[d], false);
+        }
         if (!spanScopes[d].empty()) emitReleaseSpansList(spanScopes[d], false);
       }
       releasedDownTo = tc.scopeDepth;
+    }
+    if (tc.hasScratchMark && !isTerminated()) {
+      emitScratchRewindMarkSlot(*this, tc.scratchMarkSlot);
     }
     const auto *fin = tc.finallyStmts;
     if (fin && !fin->empty() && !isTerminated()) {
@@ -274,10 +285,13 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     auto idxSlot = allocLocalSlot("i32");
     storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
     auto lenSlot = allocLocalSlot("i32");
+    bool isScSp = s.expr && isScratchSpanType(stripNullish(s.expr->type));
     bool isSp = s.expr && isSpanType(stripNullish(s.expr->type));
     mlir::Value len32;
     {
-      if (isSp) {
+      if (isScSp) {
+        len32 = lowerScratchSpanLen(*this, iterable);
+      } else if (isSp) {
         len32 = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, mb.payToPtr(iterable.pay)});
         emitCheckTrapOrExc();
       } else {
@@ -306,7 +320,9 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     BoxedVal curIt = loadSlot(iterSlot);
     auto ci = mb.payToI32(loadSlot(idxSlot).pay);
     BoxedVal elemV;
-    {
+    if (isScSp) {
+      elemV = lowerScratchSpanGet(*this, curIt, ci);
+    } else {
       mlir::Value targetPtr = mb.payToPtr(curIt.pay);
       const char *getSym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
       if (mb.isWin64) {
@@ -408,6 +424,10 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     }
     loopStack.pop_back();
     mb.b.setInsertionPointToStart(endB);
+    return;
+  }
+  if (s.kind == "scratch_scope") {
+    lowerScratchScopeStmt(*this, s);
     return;
   }
   if (s.kind == "try") {

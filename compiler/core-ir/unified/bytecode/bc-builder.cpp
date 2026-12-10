@@ -9,7 +9,8 @@ void ModuleCompiler::scanEnvAndClosuresInExpr(const HirExpr *e, uint32_t &maxDep
   if (e->kind == "env_var" && e->envDepth > 0) {
     maxDepth = std::max<uint32_t>(maxDepth, static_cast<uint32_t>(e->envDepth));
   }
-  if ((e->kind == "closure" || e->kind == "fn_ref" || e->kind == "call") && !e->target.empty()) {
+  if ((e->kind == "closure" || e->kind == "fn_ref" || e->kind == "call" ||
+       (e->kind == "scratch_op" && e->op == "with_scratch_call")) && !e->target.empty()) {
     childIds.push_back(e->target);
   }
   ModuleCompiler::scanEnvAndClosuresInExpr(e->left.get(), maxDepth, childIds);
@@ -213,6 +214,7 @@ FnCompiler::FnCompiler(ModuleCompiler &m, const HirFunction &f) : mc(m), fn(f) {
   out.captureLayoutHash = digestOrHash32(f.captureLayoutHash.empty() ? f.id + ":cap" : f.captureLayoutHash);
   scopes.emplace_back();
   spanScopes.emplace_back();
+  byteViewScopes.emplace_back();
 }
 
 uint16_t FnCompiler::allocReg() {
@@ -258,8 +260,13 @@ void FnCompiler::patchJump(size_t opIdx, uint32_t targetPc) {
 void FnCompiler::pushScope() {
   scopes.emplace_back();
   spanScopes.emplace_back();
+  byteViewScopes.emplace_back();
 }
 void FnCompiler::popScope(const HirSpan &sp) {
+  if (byteViewScopes.size() > 1) {
+    FnCompiler::emitReleaseByteViewsList(byteViewScopes.back(), sp);
+    byteViewScopes.pop_back();
+  }
   if (spanScopes.size() > 1) {
     FnCompiler::emitReleaseSpansList(spanScopes.back(), sp);
     spanScopes.pop_back();
@@ -422,8 +429,15 @@ void FnCompiler::emitReleaseSpansList(const std::vector<uint16_t> &regs, const H
   }
 }
 
+void FnCompiler::emitReleaseByteViewsList(const std::vector<uint16_t> &regs, const HirSpan &sp) {
+  for (auto it = regs.rbegin(); it != regs.rend(); ++it) {
+    FnCompiler::emit(OP_BYTE_VIEW_RELEASE, 0, *it, 0, 0, sp);
+  }
+}
+
 void FnCompiler::emitReleaseSpansDownTo(size_t targetScopeDepth, const HirSpan &sp) {
   for (size_t d = spanScopes.size(); d-- > targetScopeDepth;) {
+    if (d < byteViewScopes.size()) FnCompiler::emitReleaseByteViewsList(byteViewScopes[d], sp);
     FnCompiler::emitReleaseSpansList(spanScopes[d], sp);
   }
 }

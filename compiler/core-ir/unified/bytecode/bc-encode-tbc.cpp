@@ -292,7 +292,7 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, std:
     errOut = "[unified-bc-verify] function '" + fn.name + "' register count out of bounds: " + std::to_string(fn.regCount);
     return false;
   }
-  const uint8_t maxOp = (wireVer >= 3) ? 159 : 105;
+  const uint8_t maxOp = (wireVer >= 3) ? 171 : 105;
   const uint32_t n = static_cast<uint32_t>(fn.ops.size());
   for (uint32_t pc = 0; pc < n; ++pc) {
     const auto &ins = fn.ops[pc];

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "aot-module-ctx.h"
+#include "aot-vec-scratch.h"
 
 namespace tsfg::unified::aot {
 
@@ -8,6 +9,7 @@ FnLowerer::FnLowerer(MlirModuleBuilder &m, const HirFunction &f, uint32_t idx)
   scopes.emplace_back();
   bindingScopes.emplace_back();
   spanScopes.emplace_back();
+  byteViewScopes.emplace_back();
 }
 
 uint32_t FnLowerer::maxCallArgCountExpr(const HirExpr *e) const {
@@ -23,6 +25,10 @@ uint32_t FnLowerer::maxCallArgCountExpr(const HirExpr *e) const {
     m = std::max<uint32_t>(m, 1u);
   } else if (e->kind == "prop_set" && !e->target.empty()) {
     m = std::max<uint32_t>(m, 2u);
+  } else if (e->kind == "vec_op") {
+    m = std::max<uint32_t>(m, static_cast<uint32_t>(e->args.size()));
+  } else if (e->kind == "scratch_op" && e->op == "with_scratch_call") {
+    m = std::max<uint32_t>(m, 1u);
   }
   m = std::max(m, maxCallArgCountExpr(e->left.get()));
   m = std::max(m, maxCallArgCountExpr(e->right.get()));
@@ -64,7 +70,7 @@ uint32_t FnLowerer::countVarsInStmt(const HirStmt &s) const {
   if (s.hasCatch && !s.catchVar.empty()) c++;
   if (s.kind == "try" && !s.finallyBody.empty()) c += 2 + 2 * countVarsInStmts(s.finallyBody);
   if (s.freshEnv) c += 2;
-  if (s.kind == "for_of" || s.kind == "ecs_for_query") c += 4;
+  if (s.kind == "for_of" || s.kind == "ecs_for_query" || s.kind == "scratch_scope") c += 4;
   if (s.init) c += countVarsInStmt(*s.init);
   c += countVarsInStmts(s.thenStmts);
   c += countVarsInStmts(s.elseStmts);
@@ -87,6 +93,7 @@ uint32_t FnLowerer::countExprsInExpr(const HirExpr *e) const {
   if (e->kind == "arr_op") c += 28;
   else if (e->kind == "str_op") c += 16;
   else if (e->kind == "map_op" || e->kind == "set_op") c += 10;
+  else if (e->kind == "scratch_op" || e->kind == "vec_op" || e->kind == "byte_op") c += 8;
   else if (e->kind == "array_lit" || e->kind == "tuple_lit" || e->kind == "object_lit") c += 2;
   c += countExprsInExpr(e->left.get());
   c += countExprsInExpr(e->right.get());
@@ -191,8 +198,15 @@ void FnLowerer::pushScope() {
   scopes.emplace_back();
   bindingScopes.emplace_back();
   spanScopes.emplace_back();
+  byteViewScopes.emplace_back();
 }
 void FnLowerer::popScope() {
+  if (byteViewScopes.size() > 1) {
+    if (!isTerminated() && !byteViewScopes.back().empty()) {
+      emitReleaseByteViewsList(*this, byteViewScopes.back(), true);
+    }
+    byteViewScopes.pop_back();
+  }
   if (spanScopes.size() > 1) {
     if (!isTerminated() && !spanScopes.back().empty()) {
       FnLowerer::emitReleaseSpansList(spanScopes.back(), true);
@@ -206,6 +220,7 @@ void FnLowerer::popScope() {
 bool FnLowerer::hasSpansAbove(size_t targetDepth) const {
   for (size_t d = spanScopes.size(); d-- > targetDepth;) {
     if (!spanScopes[d].empty()) return true;
+    if (d < byteViewScopes.size() && !byteViewScopes[d].empty()) return true;
   }
   return false;
 }
@@ -226,6 +241,9 @@ void FnLowerer::emitReleaseSpansList(const std::vector<LocalSlot> &slots, bool c
 void FnLowerer::emitReleaseSpansDownTo(size_t targetDepth) {
   if (isTerminated()) return;
   for (size_t d = spanScopes.size(); d-- > targetDepth;) {
+    if (d < byteViewScopes.size() && !byteViewScopes[d].empty()) {
+      emitReleaseByteViewsList(*this, byteViewScopes[d], false);
+    }
     if (!spanScopes[d].empty()) emitReleaseSpansList(spanScopes[d], false);
   }
 }
@@ -522,8 +540,9 @@ BoxedVal FnLowerer::emitAllocEmptyArray() {
 }
 
 mlir::Value FnLowerer::emitContainerLenVal(BoxedVal c, llvm::StringRef ty) {
-  bool isSp = isSpanType(stripNullish(ty));
-  if (isSp) {
+  std::string baseTy = stripNullish(ty);
+  if (isScratchSpanType(baseTy)) return lowerScratchSpanLen(*this, c);
+  if (isSpanType(baseTy)) {
     auto l = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, mb.payToPtr(c.pay)});
     FnLowerer::emitCheckTrapOrExc();
     return l;
@@ -532,7 +551,9 @@ mlir::Value FnLowerer::emitContainerLenVal(BoxedVal c, llvm::StringRef ty) {
 }
 
 BoxedVal FnLowerer::emitContainerGetVal(BoxedVal c, mlir::Value idx32, llvm::StringRef ty) {
-  bool isSp = isSpanType(stripNullish(ty));
+  std::string baseTy = stripNullish(ty);
+  if (isScratchSpanType(baseTy)) return lowerScratchSpanGet(*this, c, idx32);
+  bool isSp = isSpanType(baseTy);
           const char *sym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
     if (mb.isWin64) {
       mb.callVoid(sym, {tmpValBuf, engArg, mb.payToPtr(c.pay), idx32});

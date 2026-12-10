@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bc-builder.h"
+#include "bc-lower-vec-scratch.h"
 
 namespace tsfg::unified::bc {
 
@@ -34,9 +35,13 @@ void FnCompiler::runFinallyDownTo(size_t targetDepth, const HirSpan &sp) {
     const auto &af = activeFinallyStack[i];
     if (af.scopeDepthAtTry < releasedDownTo) {
       for (size_t d = releasedDownTo; d-- > af.scopeDepthAtTry;) {
+        if (d < byteViewScopes.size()) emitReleaseByteViewsList(byteViewScopes[d], sp);
         emitReleaseSpansList(spanScopes[d], sp);
       }
       releasedDownTo = af.scopeDepthAtTry;
+    }
+    if (af.scratchMarkReg != 0xFFFF) {
+      emit(OP_SCRATCH_REWIND, 0, af.scratchMarkReg, 0, 0, sp);
     }
     if (af.stmts && !af.stmts->empty()) {
       auto saved = activeFinallyStack;
@@ -82,6 +87,7 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     if (s.captured && s.envSlot >= 0) {
       uint16_t stmtMark = nextReg;
       size_t spanCnt = spanScopes.back().size();
+      size_t bvCnt = byteViewScopes.back().size();
       uint16_t val = allocReg();
       if (s.expr) {
         uint16_t raw = compileExpr(s.expr.get());
@@ -90,18 +96,19 @@ void FnCompiler::compileStmt(const HirStmt &s) {
         emit(OP_CONST_UNDEF, val, 0, 0, 0, sp);
       }
       emitEnvWrite(val, 0, s.envSlot, sp);
-      if (spanScopes.back().size() == spanCnt) nextReg = stmtMark;
+      if (spanScopes.back().size() == spanCnt && byteViewScopes.back().size() == bvCnt) nextReg = stmtMark;
     } else {
       uint16_t r = allocReg();
       uint16_t stmtMark = nextReg;
       size_t spanCnt = spanScopes.back().size();
+      size_t bvCnt = byteViewScopes.back().size();
       if (s.expr) {
         uint16_t raw = compileExpr(s.expr.get());
         emitValueCloneIfNeeded(r, raw, s.type, s.expr.get(), sp);
       } else {
         emit(OP_CONST_UNDEF, r, 0, 0, 0, sp);
       }
-      if (spanScopes.back().size() == spanCnt) nextReg = stmtMark;
+      if (spanScopes.back().size() == spanCnt && byteViewScopes.back().size() == bvCnt) nextReg = stmtMark;
       defineLocal(s.name, r, s.type);
     }
     return;
@@ -109,8 +116,9 @@ void FnCompiler::compileStmt(const HirStmt &s) {
   if (s.kind == "expr") {
     uint16_t stmtMark = nextReg;
     size_t spanCnt = spanScopes.back().size();
+    size_t bvCnt = byteViewScopes.back().size();
     compileExpr(s.expr.get());
-    if (spanScopes.back().size() == spanCnt) nextReg = stmtMark;
+    if (spanScopes.back().size() == spanCnt && byteViewScopes.back().size() == bvCnt) nextReg = stmtMark;
     return;
   }
   if (s.kind == "return") {
@@ -390,12 +398,17 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     }
     return;
   }
+  if (s.kind == "scratch_scope") {
+    compileScratchScopeStmt(*this, s);
+    return;
+  }
   if (s.kind == "try") {
     bool hasFin = !s.finallyBody.empty();
     size_t tryScopeDepth = spanScopes.size();
     if (hasFin) activeFinallyStack.push_back({&s.finallyBody, tryScopeDepth});
     tryScopeDepthStack.push_back(tryScopeDepth);
     tryOwnedSpansStack.emplace_back();
+    tryOwnedByteViewsStack.emplace_back();
 
     uint32_t tryStart = curPc();
     pushScope();
@@ -405,6 +418,8 @@ void FnCompiler::compileStmt(const HirStmt &s) {
 
     std::vector<uint16_t> tryBodySpans = std::move(tryOwnedSpansStack.back());
     tryOwnedSpansStack.pop_back();
+    std::vector<uint16_t> tryBodyByteViews = std::move(tryOwnedByteViewsStack.back());
+    tryOwnedByteViewsStack.pop_back();
     tryScopeDepthStack.pop_back();
     if (hasFin) activeFinallyStack.pop_back();
 
@@ -421,10 +436,12 @@ void FnCompiler::compileStmt(const HirStmt &s) {
       if (tryEnd > tryStart) {
         out.handlers.push_back({tryStart, tryEnd, catchPc, false});
       }
+      emitReleaseByteViewsList(tryBodyByteViews, sp);
       emitReleaseSpansList(tryBodySpans, sp);
       if (hasFin) activeFinallyStack.push_back({&s.finallyBody, spanScopes.size()});
       if (hasFin) tryScopeDepthStack.push_back(spanScopes.size());
       if (hasFin) tryOwnedSpansStack.emplace_back();
+      if (hasFin) tryOwnedByteViewsStack.emplace_back();
       uint32_t catchBodyStart = curPc();
       pushScope();
       uint16_t excReg = allocReg();
@@ -434,9 +451,12 @@ void FnCompiler::compileStmt(const HirStmt &s) {
       popScope(sp);
       uint32_t catchBodyEnd = curPc();
       std::vector<uint16_t> catchBodySpans;
+      std::vector<uint16_t> catchBodyByteViews;
       if (hasFin) {
         catchBodySpans = std::move(tryOwnedSpansStack.back());
         tryOwnedSpansStack.pop_back();
+        catchBodyByteViews = std::move(tryOwnedByteViewsStack.back());
+        tryOwnedByteViewsStack.pop_back();
         tryScopeDepthStack.pop_back();
         activeFinallyStack.pop_back();
       }
@@ -451,6 +471,7 @@ void FnCompiler::compileStmt(const HirStmt &s) {
       if (hasFin && catchBodyEnd > catchBodyStart) {
         uint32_t finHandlerPc = curPc();
         out.handlers.push_back({catchBodyStart, catchBodyEnd, finHandlerPc, true});
+        emitReleaseByteViewsList(catchBodyByteViews, sp);
         emitReleaseSpansList(catchBodySpans, sp);
         uint16_t savedExc = allocReg();
         emit(OP_CATCH_TAKE, savedExc, 0, 0, 0, sp);
@@ -467,6 +488,7 @@ void FnCompiler::compileStmt(const HirStmt &s) {
       if (tryEnd > tryStart) {
         out.handlers.push_back({tryStart, tryEnd, finHandlerPc, true});
       }
+      emitReleaseByteViewsList(tryBodyByteViews, sp);
       emitReleaseSpansList(tryBodySpans, sp);
       uint16_t savedExc = allocReg();
       emit(OP_CATCH_TAKE, savedExc, 0, 0, 0, sp);

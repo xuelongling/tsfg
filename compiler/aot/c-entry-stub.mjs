@@ -106,6 +106,9 @@ extern uint32_t tsfg_rt_string_char_code_at(void *eng, void *str, uint32_t idx);
 extern int32_t tsfg_rt_string_to_strict_view(void *eng, void *str, TsfgStringView *out_view);
 extern TsfgVal tsfg_rt_global_get(void *eng, uint32_t slot);
 extern void tsfg_rt_global_set(void *eng, uint32_t slot, TsfgVal val);
+extern uint64_t tsfg_rt_gc_alloc_count(void *eng);
+extern size_t tsfg_rt_arena_used_bytes(void *eng);
+extern size_t tsfg_rt_arena_peak_bytes(void *eng);
 extern int32_t tsfg_aot_bootstrap(void *eng);
 `;
 
@@ -273,6 +276,7 @@ int main(int argc, char **argv) {
     return 2;
   }
 
+  uint64_t gc_before = tsfg_rt_gc_alloc_count(e);
   TsfgVal out_val = {0, 0, 0, 0};
   int matched = 0;
 ${cases.join(' else ')}
@@ -281,21 +285,25 @@ ${cases.join(' else ')}
     tsfg_engine_destroy(e);
     return 2;
   }
+  uint64_t gc_after = tsfg_rt_gc_alloc_count(e);
+  uint64_t gc_alloc_delta = gc_after >= gc_before ? (gc_after - gc_before) : 0ULL;
+  size_t arena_used = tsfg_rt_arena_used_bytes(e);
+  size_t arena_peak = tsfg_rt_arena_peak_bytes(e);
 
   int exit_code = 0;
   int32_t tr = tsfg_rt_get_trap(e);
   uint64_t rem_fuel = tsfg_rt_get_fuel(e);
   uint64_t fuel_consumed = fuel >= rem_fuel ? (fuel - rem_fuel) : 0;
   if (tr != 0) {
-    printf("{\\"status\\":\\"trap\\",\\"trap\\":%d,\\"code\\":\\"%s\\",\\"fuelConsumed\\":%llu}\\n", tr, tsfg_trap_code_name(tr), (unsigned long long)fuel_consumed);
+    printf("{\\"status\\":\\"trap\\",\\"trap\\":%d,\\"code\\":\\"%s\\",\\"fuelConsumed\\":%llu,\\"gcAllocDelta\\":%llu,\\"arenaUsedBytes\\":%llu,\\"arenaPeakBytes\\":%llu}\\n", tr, tsfg_trap_code_name(tr), (unsigned long long)fuel_consumed, (unsigned long long)gc_alloc_delta, (unsigned long long)arena_used, (unsigned long long)arena_peak);
     exit_code = 2;
   } else if (tsfg_rt_has_exc(e) != 0) {
     TsfgVal ex = tsfg_rt_take_exc(e);
-    printf("{\\"status\\":\\"managed_exception\\",\\"code\\":\\"r01-e-uncaught\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu}\\n", (unsigned)ex.tag, ex.tag == 9 ? 0 : (int32_t)(uint32_t)ex.payload, (unsigned long long)fuel_consumed);
+    printf("{\\"status\\":\\"managed_exception\\",\\"code\\":\\"r01-e-uncaught\\",\\"tag\\":%u,\\"i32\\":%d,\\"fuelConsumed\\":%llu,\\"gcAllocDelta\\":%llu,\\"arenaUsedBytes\\":%llu,\\"arenaPeakBytes\\":%llu}\\n", (unsigned)ex.tag, ex.tag == 9 ? 0 : (int32_t)(uint32_t)ex.payload, (unsigned long long)fuel_consumed, (unsigned long long)gc_alloc_delta, (unsigned long long)arena_used, (unsigned long long)arena_peak);
     exit_code = 2;
   } else {
     uint64_t spay = (out_val.tag == 9) ? 0ULL : out_val.payload;
-    printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"i64Str\\":\\"%lld\\",\\"u32\\":%u,\\"u64\\":%llu,\\"u64Str\\":\\"%llu\\",\\"f32Bits\\":\\"%08x\\",\\"f64Bits\\":\\"%016llx\\",\\"bool\\":%s,\\"fuelConsumed\\":%llu",
+    printf("{\\"status\\":\\"ok\\",\\"tag\\":%u,\\"i32\\":%d,\\"i64\\":%lld,\\"i64Str\\":\\"%lld\\",\\"u32\\":%u,\\"u64\\":%llu,\\"u64Str\\":\\"%llu\\",\\"f32Bits\\":\\"%08x\\",\\"f64Bits\\":\\"%016llx\\",\\"bool\\":%s,\\"fuelConsumed\\":%llu,\\"gcAllocDelta\\":%llu,\\"arenaUsedBytes\\":%llu,\\"arenaPeakBytes\\":%llu",
       (unsigned)out_val.tag,
       (int32_t)(uint32_t)spay,
       (long long)(int64_t)spay,
@@ -306,7 +314,10 @@ ${cases.join(' else ')}
       (unsigned)(uint32_t)spay,
       (unsigned long long)spay,
       spay != 0 ? "true" : "false",
-      (unsigned long long)fuel_consumed);
+      (unsigned long long)fuel_consumed,
+      (unsigned long long)gc_alloc_delta,
+      (unsigned long long)arena_used,
+      (unsigned long long)arena_peak);
     if (out_val.tag == 9) {
       void *sptr = (void *)(uintptr_t)out_val.payload;
       uint32_t slen = sptr ? tsfg_rt_string_len(sptr) : 0u;
@@ -521,6 +532,18 @@ typedef struct TsfgHostApi {
   int32_t         (*span_is_mutable)(void *eng, void *span_obj);
   TsfgVal         (*span_get_unchecked)(void *eng, void *span_obj, uint32_t idx);
   void            (*span_set_unchecked)(void *eng, void *span_obj, uint32_t idx, TsfgVal val);
+  uint64_t        (*scratch_mark_gen)(void *eng);
+  int32_t         (*scratch_rewind_gen)(void *eng, uint64_t mark_gen);
+  uint64_t        (*scratch_alloc_span_h)(void *eng, uint32_t elem_kind, uint32_t len, uint32_t is_mut);
+  uint64_t        (*scratch_alloc_read_span_h)(void *eng, uint32_t elem_kind, const TsfgVal *src);
+  uint32_t        (*scratch_span_len_h)(void *eng, uint64_t span_h);
+  void            (*scratch_span_get_h)(void *eng, uint64_t span_h, uint32_t idx, TsfgVal *out_val);
+  void            (*scratch_span_set_h)(void *eng, uint64_t span_h, uint32_t idx, const TsfgVal *val);
+  void            (*vec_op)(void *eng, uint32_t op_code, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
+  void            (*vec_field_get)(void *eng, uint32_t vec_kind, uint32_t field_idx, const TsfgVal *vec_val, TsfgVal *out_val);
+  void            (*byte_view_new)(void *eng, const TsfgVal *view, uint32_t is_writer, TsfgVal *out_val);
+  void            (*byte_view_release)(void *eng, const TsfgVal *cursor);
+  void            (*byte_op)(void *eng, uint32_t op_code, const TsfgVal *cursor, const TsfgVal *arg, TsfgVal *out_val);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
@@ -717,6 +740,18 @@ size_t tsfg_rt_arena_peak_bytes(void *eng) { return g_host_api ? g_host_api->are
 TsfgScratchSpan tsfg_rt_arena_alloc_span(void *eng, uint16_t elem_tag, uint32_t len, uint32_t is_mut) { TsfgScratchSpan s = {0,0,0,0,0,0}; return g_host_api ? g_host_api->arena_alloc_span(eng, elem_tag, len, is_mut) : s; }
 TsfgVal tsfg_rt_arena_span_get(void *eng, TsfgScratchSpan span, uint32_t idx) { TsfgVal u = {0,0,0,0}; return g_host_api ? g_host_api->arena_span_get(eng, span, idx) : u; }
 void tsfg_rt_arena_span_set(void *eng, TsfgScratchSpan span, uint32_t idx, TsfgVal val) { if (g_host_api) g_host_api->arena_span_set(eng, span, idx, val); }
+uint64_t tsfg_rt_scratch_mark_gen(void *eng) { return g_host_api ? g_host_api->scratch_mark_gen(eng) : 0ULL; }
+int32_t tsfg_rt_scratch_rewind_gen(void *eng, uint64_t mark_gen) { return g_host_api ? g_host_api->scratch_rewind_gen(eng, mark_gen) : 13; }
+uint64_t tsfg_rt_scratch_alloc_span_h(void *eng, uint32_t elem_kind, uint32_t len, uint32_t is_mut) { return g_host_api ? g_host_api->scratch_alloc_span_h(eng, elem_kind, len, is_mut) : 0ULL; }
+uint64_t tsfg_rt_scratch_alloc_read_span_h(void *eng, uint32_t elem_kind, const TsfgVal *src) { return g_host_api ? g_host_api->scratch_alloc_read_span_h(eng, elem_kind, src) : 0ULL; }
+uint32_t tsfg_rt_scratch_span_len_h(void *eng, uint64_t span_h) { return g_host_api ? g_host_api->scratch_span_len_h(eng, span_h) : 0u; }
+void tsfg_rt_scratch_span_get_h(void *eng, uint64_t span_h, uint32_t idx, TsfgVal *out_val) { if (g_host_api) g_host_api->scratch_span_get_h(eng, span_h, idx, out_val); else if (out_val) { TsfgVal u = {0,0,0,0}; *out_val = u; } }
+void tsfg_rt_scratch_span_set_h(void *eng, uint64_t span_h, uint32_t idx, const TsfgVal *val) { if (g_host_api) g_host_api->scratch_span_set_h(eng, span_h, idx, val); }
+void tsfg_rt_vec_op(void *eng, uint32_t op_code, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) { if (g_host_api) g_host_api->vec_op(eng, op_code, args, argc, out_val); else if (out_val) { TsfgVal u = {0,0,0,0}; *out_val = u; } }
+void tsfg_rt_vec_field_get(void *eng, uint32_t vec_kind, uint32_t field_idx, const TsfgVal *vec_val, TsfgVal *out_val) { if (g_host_api) g_host_api->vec_field_get(eng, vec_kind, field_idx, vec_val, out_val); else if (out_val) { TsfgVal u = {0,0,0,0}; *out_val = u; } }
+void tsfg_rt_byte_view_new(void *eng, const TsfgVal *view, uint32_t is_writer, TsfgVal *out_val) { if (g_host_api) g_host_api->byte_view_new(eng, view, is_writer, out_val); else if (out_val) { TsfgVal u = {0,0,0,0}; *out_val = u; } }
+void tsfg_rt_byte_view_release(void *eng, const TsfgVal *cursor) { if (g_host_api) g_host_api->byte_view_release(eng, cursor); }
+void tsfg_rt_byte_op(void *eng, uint32_t op_code, const TsfgVal *cursor, const TsfgVal *arg, TsfgVal *out_val) { if (g_host_api) g_host_api->byte_op(eng, op_code, cursor, arg, out_val); else if (out_val) { TsfgVal u = {0,0,0,0}; *out_val = u; } }
 ${exportWrappers.join('\n')}
 `;
 }

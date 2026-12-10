@@ -376,6 +376,7 @@ pub const ExecutionOutcome = struct {
     fuel_remaining: u64 = 0,
     fuel_consumed: u64 = 0,
     instructions_executed: u64 = 0,
+    gc_alloc_delta: u64 = 0,
 };
 
 /// Validity-bound inline field cache (keyed by `type_id` + `code_version`, invalidated cleanly on version change).

@@ -155,6 +155,7 @@ struct FnLowerer {
   std::vector<std::map<std::string, LocalBindingInfo>> bindingScopes;
   LexicalBindingId nextBindingId = 1;
   std::vector<std::vector<LocalSlot>> spanScopes;
+  std::vector<std::vector<LocalSlot>> byteViewScopes;
   std::vector<ElidedViewCtx> elidedViewStack;
 
   struct LoopCtx {
@@ -178,6 +179,8 @@ struct FnLowerer {
     mlir::Block *catchBlk = nullptr;
     const std::vector<HirStmt> *finallyStmts = nullptr;
     size_t scopeDepth = 1;
+    LocalSlot scratchMarkSlot{};
+    bool hasScratchMark = false;
   };
   std::vector<TryCtx> tryStack;
 

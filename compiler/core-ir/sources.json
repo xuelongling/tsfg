@@ -16,12 +16,15 @@
       "unified/aot/aot-module-ctx.cpp",
       "unified/aot/aot-shadow-frame.cpp",
       "unified/aot/aot-stdlib-calls.cpp",
+      "unified/aot/aot-vec-scratch.cpp",
       "unified/bytecode/bc-builder.cpp",
       "unified/bytecode/bc-encode-tbc.cpp",
       "unified/bytecode/bc-lower-array.cpp",
       "unified/bytecode/bc-lower-builtins.cpp",
       "unified/bytecode/bc-lower-expr.cpp",
-      "unified/bytecode/bc-lower-stmt.cpp"
+      "unified/bytecode/bc-lower-stmt.cpp",
+      "unified/bytecode/bc-lower-vec-scratch.cpp",
+      "unified/verify-scratch-vec.cpp"
     ],
     "headers": [
       "unified-bytecode.h",
@@ -33,7 +36,10 @@
       "unified/aot/aot-bounds-elision.h",
       "unified/aot/aot-dialect.h",
       "unified/aot/aot-module-ctx.h",
-      "unified/bytecode/bc-builder.h"
+      "unified/aot/aot-vec-scratch.h",
+      "unified/bytecode/bc-builder.h",
+      "unified/bytecode/bc-lower-vec-scratch.h",
+      "unified/verify-scratch-vec.h"
     ],
     "externalHeaders": []
   },

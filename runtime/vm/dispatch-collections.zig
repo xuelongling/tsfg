@@ -216,7 +216,7 @@ pub fn execCollectionOp(
             const v = regs[ins.a];
             const tname: []const u8 = switch (v.tag) {
                 .@"undefined" => "undefined",
-                .@"null", .ref, .array, .span, .map, .set => "object",
+                .@"null", .ref, .array, .span, .map, .set, .scratch_span, .vec2f, .vec3f, .vec4f, .quatf, .mat4f, .byte_reader, .byte_writer => "object",
                 .bool => "boolean",
                 .i32, .u32, .i64, .u64, .f32, .f64 => "number",
                 .string => "string",

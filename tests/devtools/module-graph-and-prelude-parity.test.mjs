@@ -204,18 +204,33 @@ test('compiler/stdlib/tsfg-prelude.d.ts stays in sync with tsfg-frontend --tsfg-
   }
   assert.ok(!fe.resolveObjectMembers('Math').has('random'), 'Math.random must not be declared');
 
-  // 4. Shared domain interfaces parity (StringView, ReadSpan, Span, Handle, Read, Write, Query, GPU buffers)
+  // 4. Shared domain interfaces parity (StringView, Span, Scratch, Vec/Mat/Quat, ByteReader/Writer, ECS, GPU buffers)
   const sharedInterfaces = [
     'StringView',
     'ReadSpan',
     'Span',
+    'ReadScratchSpan',
+    'ScratchSpan',
+    'ScratchArena',
+    'Vec2f',
+    'Vec3f',
+    'Vec4f',
+    'Quatf',
+    'Mat4f',
+    'ByteReader',
+    'ByteWriter',
     'Handle',
     'Read',
     'Write',
+    'With',
+    'Without',
+    'Changed',
     'Query',
+    'CommandBuffer',
     'StorageReadBuffer',
     'StorageBuffer',
     'UniformBuffer',
+    'WorkgroupShared',
   ];
   for (const iface of sharedInterfaces) {
     assert.ok(fe.interfaces.has(iface), `Frontend prelude missing interface '${iface}'`);

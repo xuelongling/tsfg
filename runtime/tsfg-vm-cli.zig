@@ -290,13 +290,16 @@ pub fn main(init: std.process.Init) !void {
     }
     try out.print(
         allocator,
-        "\",\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"sourceStart\":{d},\"sourceEnd\":{d}",
+        "\",\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"sourceStart\":{d},\"sourceEnd\":{d},\"gcAllocDelta\":{d},\"arenaUsedBytes\":{d},\"arenaPeakBytes\":{d}",
         .{
             res.code,
             res.fuel_consumed,
             res.instructions_executed,
             res.source_start,
             res.source_end,
+            res.gc_alloc_delta,
+            rt.activeArena().usedBytes(),
+            rt.activeArena().peakBytes(),
         },
     );
     if (use_debug) {

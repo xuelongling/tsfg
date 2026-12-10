@@ -9,6 +9,8 @@ pub const numeric_ops = @import("core/numeric-ops.zig");
 pub const string_ops = @import("core/string-ops.zig");
 pub const array_ops = @import("core/array-ops.zig");
 pub const collection_ops = @import("core/collection-ops.zig");
+pub const vec_math = @import("core/vec-math.zig");
+pub const binary_codec = @import("core/binary-codec.zig");
 
 pub const ResourceHandle = values.ResourceHandle;
 pub const GenGc = values.GenGc;
@@ -35,6 +37,14 @@ pub const TAG_U64 = values.TAG_U64;
 pub const TAG_F32 = values.TAG_F32;
 pub const TAG_MAP = values.TAG_MAP;
 pub const TAG_SET = values.TAG_SET;
+pub const TAG_SCRATCH_SPAN = values.TAG_SCRATCH_SPAN;
+pub const TAG_VEC2F = values.TAG_VEC2F;
+pub const TAG_VEC3F = values.TAG_VEC3F;
+pub const TAG_VEC4F = values.TAG_VEC4F;
+pub const TAG_QUATF = values.TAG_QUATF;
+pub const TAG_MAT4F = values.TAG_MAT4F;
+pub const TAG_BYTE_READER = values.TAG_BYTE_READER;
+pub const TAG_BYTE_WRITER = values.TAG_BYTE_WRITER;
 pub const CANON_NAN_F64_BITS = values.CANON_NAN_F64_BITS;
 pub const CANON_NAN_F32_BITS = values.CANON_NAN_F32_BITS;
 pub const TsfgVal = values.TsfgVal;
@@ -73,6 +83,8 @@ pub const R06Runtime = struct {
     gc: GenGc,
     handles: HandleTable,
     arena: ValueArena,
+    vec_store: vec_math.VecStore,
+    byte_cursors: binary_codec.ByteCursorStore,
     capabilities: CapabilityTable,
     modules: ModuleRegistry,
     trace: profiler.TraceRecorder,
@@ -85,6 +97,8 @@ pub const R06Runtime = struct {
             .gc = GenGc.init(allocator, max_heap_bytes),
             .handles = HandleTable.init(allocator),
             .arena = try ValueArena.init(allocator, arena_bytes),
+            .vec_store = vec_math.VecStore.init(allocator),
+            .byte_cursors = try binary_codec.ByteCursorStore.init(allocator),
             .capabilities = CapabilityTable.init(allocator),
             .modules = ModuleRegistry.init(allocator),
             .trace = profiler.TraceRecorder.init(allocator, false),
@@ -92,11 +106,14 @@ pub const R06Runtime = struct {
         errdefer rt.gc.deinit();
         errdefer rt.handles.deinit();
         errdefer rt.arena.deinit();
+        errdefer rt.vec_store.deinit();
+        errdefer rt.byte_cursors.deinit();
         errdefer rt.capabilities.deinit();
         errdefer rt.modules.deinit();
         errdefer rt.trace.deinit();
         rt.gc.trace_recorder = &rt.trace;
         try rt.handles.attachToGc(&rt.gc);
+        try rt.byte_cursors.attachToGc(&rt.gc);
         return rt;
     }
 
@@ -104,11 +121,17 @@ pub const R06Runtime = struct {
         self.gc.trace_recorder = null;
         self.modules.deinit();
         self.capabilities.deinit();
+        self.byte_cursors.deinit();
+        self.vec_store.deinit();
         self.arena.deinit();
         self.handles.deinit();
         self.gc.deinit();
         self.trace.deinit();
         self.allocator.destroy(self);
+    }
+
+    pub inline fn activeArena(self: *R06Runtime) *ValueArena {
+        return values.activeArena(&self.arena);
     }
 
     pub fn allocManagedHandle(self: *R06Runtime, type_id: u64, kind: gc_mod.ObjectKind, scalars: usize, edges: usize) RuntimeError!ResourceHandle {

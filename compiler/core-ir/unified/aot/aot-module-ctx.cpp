@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "aot-module-ctx.h"
+#include "aot-vec-scratch.h"
 
 namespace tsfg::unified::aot {
 
@@ -29,6 +30,14 @@ uint16_t defaultTagForType(llvm::StringRef t) {
   if (t == "undefined" || t == "void") return TAG_UNDEF;
   if (isArrayType(t)) return TAG_ARRAY;
   if (isSpanType(t)) return TAG_SPAN;
+  if (isScratchSpanType(t)) return TAG_SCRATCH_SPAN;
+  if (t == "Vec2f") return TAG_VEC2F;
+  if (t == "Vec3f") return TAG_VEC3F;
+  if (t == "Vec4f") return TAG_VEC4F;
+  if (t == "Quatf") return TAG_QUATF;
+  if (t == "Mat4f") return TAG_MAT4F;
+  if (t == "ByteReader") return TAG_BYTE_READER;
+  if (t == "ByteWriter") return TAG_BYTE_WRITER;
   if (isMapType(t)) return TAG_MAP;
   if (isSetType(t)) return TAG_SET;
   if (isFunctionType(t)) return TAG_CLOSURE;
@@ -163,7 +172,8 @@ void MlirModuleBuilder::scanEnvAndClosuresInExpr(const HirExpr *e, uint32_t &max
   if (e->kind == "env_var" && e->envDepth > 0) {
     maxDepth = std::max<uint32_t>(maxDepth, static_cast<uint32_t>(e->envDepth));
   }
-  if ((e->kind == "closure" || e->kind == "fn_ref" || e->kind == "call") && !e->target.empty()) {
+  if ((e->kind == "closure" || e->kind == "fn_ref" || e->kind == "call" ||
+       (e->kind == "scratch_op" && e->op == "with_scratch_call")) && !e->target.empty()) {
     childIds.push_back(e->target);
   }
   MlirModuleBuilder::scanEnvAndClosuresInExpr(e->left.get(), maxDepth, childIds);
@@ -537,6 +547,7 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("tsfg_rt_set_has", i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_delete", i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty});
     }
+    declareScratchVecRuntimeSymbols(*this);
   }
 }
 

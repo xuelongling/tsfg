@@ -254,7 +254,7 @@ pub fn mapTrapNameToCode(code: []const u8, fallback: i32) i32 {
     if (std.mem.eql(u8, code, "r01-t-undefined-numeric")) return TRAP_UNDEF_NUMERIC;
     if (std.mem.eql(u8, code, "r01-t-tdz")) return TRAP_TDZ;
     if (std.mem.eql(u8, code, "r01-t-narrow")) return TRAP_NARROW;
-    if (std.mem.eql(u8, code, "r05-execution-abort-oom")) return TRAP_OOM;
+    if (std.mem.eql(u8, code, "r05-execution-abort-oom") or std.mem.eql(u8, code, "r01-t-oom")) return TRAP_OOM;
     if (std.mem.eql(u8, code, "r01-t-invalid-handle")) return TRAP_INVALID_HANDLE;
     if (std.mem.eql(u8, code, "r01-t-remainder-zero")) return TRAP_REMAINDER_ZERO;
     if (std.mem.eql(u8, code, "r01-t-shift-count")) return TRAP_SHIFT_COUNT;
@@ -458,7 +458,7 @@ const INVALID_SCRATCH_SPAN = TsfgScratchSpan{
 pub fn arenaMark(handle: ?*anyopaque) TsfgArenaMark {
     const eng = unwrapEngine(handle) orelse return INVALID_ARENA_MARK;
     if (eng.aot.trap_code != TRAP_NONE) return INVALID_ARENA_MARK;
-    return eng.rt.arena.mark() catch {
+    return eng.rt.activeArena().mark() catch {
         eng.aot.setTrap(TRAP_OOM);
         return INVALID_ARENA_MARK;
     };
@@ -467,7 +467,7 @@ pub fn arenaMark(handle: ?*anyopaque) TsfgArenaMark {
 pub fn arenaRewind(handle: ?*anyopaque, mark: TsfgArenaMark) i32 {
     const eng = unwrapEngine(handle) orelse return TRAP_INVALID_HANDLE;
     if (eng.aot.trap_code != TRAP_NONE) return eng.aot.trap_code;
-    eng.rt.arena.rewindToMark(mark) catch |err| {
+    eng.rt.activeArena().rewindToMark(mark) catch |err| {
         const tc = switch (err) {
             error.SpanExpired => TRAP_SPAN_EXPIRED,
             else => TRAP_INVALID_HANDLE,
@@ -480,23 +480,23 @@ pub fn arenaRewind(handle: ?*anyopaque, mark: TsfgArenaMark) i32 {
 
 pub fn arenaReset(handle: ?*anyopaque) void {
     const eng = unwrapEngine(handle) orelse return;
-    eng.rt.arena.reset();
+    eng.rt.activeArena().reset();
 }
 
 pub fn arenaUsedBytes(handle: ?*anyopaque) usize {
     const eng = unwrapEngine(handle) orelse return 0;
-    return eng.rt.arena.usedBytes();
+    return eng.rt.activeArena().usedBytes();
 }
 
 pub fn arenaPeakBytes(handle: ?*anyopaque) usize {
     const eng = unwrapEngine(handle) orelse return 0;
-    return eng.rt.arena.peakBytes();
+    return eng.rt.activeArena().peakBytes();
 }
 
 pub fn arenaAllocSpan(handle: ?*anyopaque, elem_tag: u16, len: u32, is_mut: u32) TsfgScratchSpan {
     const eng = unwrapEngine(handle) orelse return INVALID_SCRATCH_SPAN;
     if (eng.aot.trap_code != TRAP_NONE) return INVALID_SCRATCH_SPAN;
-    return eng.rt.arena.allocScratchSpan(elem_tag, len, is_mut != 0) catch |err| {
+    return eng.rt.activeArena().allocScratchSpan(elem_tag, len, is_mut != 0) catch |err| {
         const tc = switch (err) {
             error.ArenaOverflow, error.OutOfMemory => TRAP_OOM,
             error.InvalidHandle => TRAP_INVALID_HANDLE,
@@ -510,7 +510,7 @@ pub fn arenaAllocSpan(handle: ?*anyopaque, elem_tag: u16, len: u32, is_mut: u32)
 pub fn arenaSpanGet(handle: ?*anyopaque, span: TsfgScratchSpan, idx: u32) TsfgVal {
     const eng = unwrapEngine(handle) orelse return TsfgVal.undef();
     if (eng.aot.trap_code != TRAP_NONE) return TsfgVal.undef();
-    return eng.rt.arena.scratchSpanGet(span, idx) catch |err| {
+    return eng.rt.activeArena().scratchSpanGet(span, idx) catch |err| {
         const tc = switch (err) {
             error.SpanExpired => TRAP_SPAN_EXPIRED,
             error.IndexOutOfBounds => TRAP_BOUNDS,
@@ -525,7 +525,7 @@ pub fn arenaSpanGet(handle: ?*anyopaque, span: TsfgScratchSpan, idx: u32) TsfgVa
 pub fn arenaSpanSet(handle: ?*anyopaque, span: TsfgScratchSpan, idx: u32, val: TsfgVal) void {
     const eng = unwrapEngine(handle) orelse return;
     if (eng.aot.trap_code != TRAP_NONE) return;
-    eng.rt.arena.scratchSpanSet(span, idx, val) catch |err| {
+    eng.rt.activeArena().scratchSpanSet(span, idx, val) catch |err| {
         const tc = switch (err) {
             error.SpanExpired => TRAP_SPAN_EXPIRED,
             error.SpanReadOnly => TRAP_SPAN_READONLY,

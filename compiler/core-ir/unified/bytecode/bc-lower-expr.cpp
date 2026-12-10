@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bc-builder.h"
+#include "bc-lower-vec-scratch.h"
 
 namespace tsfg::unified::bc {
 
@@ -287,8 +288,11 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
     if (e->name == "length" && recvBaseTy == "string") {
       emit(OP_STR_LEN, dst, recv, 0, 0, sp);
+    } else if (e->name == "length" && isScratchSpanType(recvBaseTy)) {
+      emit(OP_SCRATCH_SPAN_LEN, dst, recv, 0, 0, sp);
     } else if (e->name == "length" && (isArrayType(recvBaseTy) || isSpanType(recvBaseTy))) {
       emit(OP_ARRAY_LEN, dst, recv, 0, 0, sp);
+    } else if (tryCompileVecFieldGet(*this, e, dst, recv, recvBaseTy, sp)) {
     } else if (!e->target.empty() && mc.prog.fnIndexById.count(e->target)) {
       // Getter call
       uint16_t argBase = allocContig(1);
@@ -511,6 +515,8 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
     if (recvBaseTy == "string") {
       emitStringIndexBoundsChecked(dst, recv, idx, sp);
+    } else if (isScratchSpanType(recvBaseTy)) {
+      emit(OP_SCRATCH_SPAN_GET, dst, recv, idx, 0, sp);
     } else {
       emit(OP_ARRAY_GET, dst, recv, idx, 0, sp);
     }
@@ -528,7 +534,9 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
       auto skips = emitLogicalAssignSkipCheck(e->op, dst, sp);
       uint16_t rhs = compileExpr(rhsNode);
       emitValueCloneIfNeeded(dst, rhs, e->type, rhsNode, sp);
-      if (mc.isV3 && e->receiver && isMutSpanType(e->receiver->type)) {
+      if (mc.isV3 && e->receiver && isScratchSpanType(stripNullish(e->receiver->type))) {
+        emit(OP_SCRATCH_SPAN_SET, dst, recv, idx, 0, sp);
+      } else if (mc.isV3 && e->receiver && isMutSpanType(e->receiver->type)) {
         emit(OP_SPAN_SET, dst, recv, idx, 0, sp);
       } else {
         emit(OP_ARRAY_SET, dst, recv, idx, 0, sp);
@@ -546,7 +554,9 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     } else {
       emitValueCloneIfNeeded(dst, rhs, e->type, rhsNode, sp);
     }
-    if (mc.isV3 && e->receiver && isMutSpanType(e->receiver->type)) {
+    if (mc.isV3 && e->receiver && isScratchSpanType(stripNullish(e->receiver->type))) {
+      emit(OP_SCRATCH_SPAN_SET, dst, recv, idx, 0, sp);
+    } else if (mc.isV3 && e->receiver && isMutSpanType(e->receiver->type)) {
       emit(OP_SPAN_SET, dst, recv, idx, 0, sp);
     } else {
       emit(OP_ARRAY_SET, dst, recv, idx, 0, sp);
@@ -928,6 +938,9 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
   if (e->kind == "map_op") return compileMapOpExpr(e, dst, sp);
   if (e->kind == "set_op") return compileSetOpExpr(e, dst, sp);
   if (e->kind == "math_op") return compileMathOpExpr(e, dst, sp);
+  if (e->kind == "scratch_op") return compileScratchOpExpr(*this, e, dst, sp);
+  if (e->kind == "vec_op") return compileVecOpExpr(*this, e, dst, sp);
+  if (e->kind == "byte_op") return compileByteOpExpr(*this, e, dst, sp);
   if (e->kind == "typeof") {
     uint16_t v = compileExpr(e->left.get());
     if (mc.isV3) {

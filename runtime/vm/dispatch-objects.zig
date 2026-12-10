@@ -178,6 +178,19 @@ pub fn execObjectOp(
         },
         .array_len => {
             const recv = regs[ins.a];
+            if (recv.tag == .scratch_span) {
+                const slen = self.rt.activeArena().scratchHandleLen(recv.payload) catch |err| {
+                    if (err == error.SpanExpired) {
+                        self.setTrap("r01-t-span-expired", "r01-scratch", span);
+                    } else {
+                        self.setTrap("r01-t-invalid-handle", "r01-scratch", span);
+                    }
+                    return TypedVal.undef();
+                };
+                regs[ins.dst] = TypedVal.fromU32(slen);
+                pc.* += 1;
+                return null;
+            }
             const obj = recv.obj_ptr orelse {
                 self.setTrap("r01-t-invalid-handle", "r01-vector", span);
                 return TypedVal.undef();
@@ -202,6 +215,26 @@ pub fn execObjectOp(
         },
         .array_get => {
             const recv = regs[ins.a];
+            if (recv.tag == .scratch_span) {
+                const idx_i = regs[ins.b].asI64();
+                if (idx_i < 0 or idx_i > 0xFFFF_FFFF) {
+                    self.setTrap("r01-t-bounds", "r01-scratch", span);
+                    return TypedVal.undef();
+                }
+                const elem = self.rt.activeArena().scratchHandleGet(recv.payload, @intCast(idx_i)) catch |err| {
+                    if (err == error.SpanExpired) {
+                        self.setTrap("r01-t-span-expired", "r01-scratch", span);
+                    } else if (err == error.IndexOutOfBounds) {
+                        self.setTrap("r01-t-bounds", "r01-scratch", span);
+                    } else {
+                        self.setTrap("r01-t-invalid-handle", "r01-scratch", span);
+                    }
+                    return TypedVal.undef();
+                };
+                regs[ins.dst] = TypedVal.fromTsfgVal(elem);
+                pc.* += 1;
+                return null;
+            }
             const obj = recv.obj_ptr orelse {
                 self.setTrap("r01-t-invalid-handle", "r01-vector", span);
                 return TypedVal.undef();
@@ -236,6 +269,24 @@ pub fn execObjectOp(
         },
         .array_set => {
             const recv = regs[ins.a];
+            if (recv.tag == .scratch_span) {
+                const idx_i = regs[ins.b].asI64();
+                if (idx_i < 0 or idx_i > 0xFFFF_FFFF) {
+                    self.setTrap("r01-t-bounds", "r01-scratch", span);
+                    return TypedVal.undef();
+                }
+                self.rt.activeArena().scratchHandleSet(recv.payload, @intCast(idx_i), regs[ins.dst].toTsfgVal()) catch |err| {
+                    switch (err) {
+                        error.SpanExpired => self.setTrap("r01-t-span-expired", "r01-scratch", span),
+                        error.SpanReadOnly => self.setTrap("r01-t-span-readonly", "r01-scratch", span),
+                        error.IndexOutOfBounds => self.setTrap("r01-t-bounds", "r01-scratch", span),
+                        else => self.setTrap("r01-t-invalid-handle", "r01-scratch", span),
+                    }
+                    return TypedVal.undef();
+                };
+                pc.* += 1;
+                return null;
+            }
             const obj = recv.obj_ptr orelse {
                 self.setTrap("r01-t-invalid-handle", "r01-vector", span);
                 return TypedVal.undef();
@@ -366,6 +417,24 @@ pub fn execObjectOp(
         },
         .span_set => {
             const sp_v = regs[ins.a];
+            if (sp_v.tag == .scratch_span) {
+                const idx_i = regs[ins.b].asI64();
+                if (idx_i < 0 or idx_i > 0xFFFF_FFFF) {
+                    self.setTrap("r01-t-bounds", "r01-scratch", span);
+                    return TypedVal.undef();
+                }
+                self.rt.activeArena().scratchHandleSet(sp_v.payload, @intCast(idx_i), regs[ins.dst].toTsfgVal()) catch |err| {
+                    switch (err) {
+                        error.SpanExpired => self.setTrap("r01-t-span-expired", "r01-scratch", span),
+                        error.SpanReadOnly => self.setTrap("r01-t-span-readonly", "r01-scratch", span),
+                        error.IndexOutOfBounds => self.setTrap("r01-t-bounds", "r01-scratch", span),
+                        else => self.setTrap("r01-t-invalid-handle", "r01-scratch", span),
+                    }
+                    return TypedVal.undef();
+                };
+                pc.* += 1;
+                return null;
+            }
             const sp_obj = sp_v.obj_ptr orelse {
                 self.setTrap("r01-t-invalid-handle", "r01-span", span);
                 return TypedVal.undef();
