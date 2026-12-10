@@ -156,8 +156,8 @@ bin\tsfgc.exe dap
 :: 启动原生三阶段文件监听热重载与实时参数热调服务
 bin\tsfgc.exe service --watch .\src\game.ts --tier three_phase --fast-link --timings --tweak-file .\tweaks\live.tweak.json --tmeta .\dist\game.tmeta
 
-:: 审计发行版 SDK（零 Node.js、PE32+/ELF64 运行时隔离与 x86-64-v2 ISA 边界）
-bin\tsfgc.exe audit --sdk "%SDK%"
+:: 审计发行版 SDK（零 Node.js、PE32+/ELF64 运行时隔离与 x86-64-v2 ISA 边界；无 llvm-objdump 时可加 --skip-isa）
+bin\tsfgc.exe audit --sdk "%SDK%" --skip-isa
 ```
 
 - `--tier bytecode` 监听保存事件并增量重编译为热更新字节码；`--tier native` / `--tier three_phase` 生成原生热更补丁，配合 `--fast-link` 启用局部 `--emit-only-fn-ids` 与快速开发链接，`--timings` 在响应中附带五段耗时。
@@ -257,7 +257,7 @@ bin\tsfg-runtime.exe --serve .\dist\my_game.tbc --tmeta .\dist\my_game.tmeta
 
 > 底层解释器 `bin\tsfg-vm.exe` 从 `stdin` 读取 `.tbc` 二进制流（如 `type .\dist\my_game.tbc | bin\tsfg-vm.exe --run 0`，支持 `--unfused`、`--bench <fnIdx> <iters> --warmup <W>`、`--verify-only` 与 `--profile-trace`），运行 `bin\tsfg-vm.exe --help` 查看完整选项。
 >
-> 如需对解压后的 SDK 目录执行离线完整性、零 Node.js 与运行时依赖隔离自检，可执行：
+> 如需对解压后的 SDK 目录执行离线完整性、零 Node.js 与运行时依赖隔离自检，可执行（设置 `TSFG_LLVM_OBJDUMP` 时可省略 `--skip-isa` 执行完整 ISA 审计）：
 > ```cmd
-> "%SDK%\bin\tsfgc.exe" audit --sdk "%SDK%"
+> "%SDK%\bin\tsfgc.exe" audit --sdk "%SDK%" --skip-isa
 > ```

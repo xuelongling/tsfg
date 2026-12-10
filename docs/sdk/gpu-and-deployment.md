@@ -74,8 +74,8 @@ Windows x64 与 Linux x64 发行包在打包阶段均通过原生与发布治理
   - `sdk-provenance.sig.json` — 针对规范化 `sdk-manifest.json` 生成的 Ed25519 签名与 SPKI 公钥；
   - `spdx-sbom.json`、`LICENSE`、`NOTICE` — SPDX 2.3 软件物料清单与第一方/第三方开源许可声明。
 
-可使用 SDK 自带的原生 `tsfgc audit` 一键验证零 Node.js 布局、PE32+/ELF64 运行时隔离与 ISA 基线：
+可使用 SDK 自带的原生 `tsfgc audit` 一键验证零 Node.js 布局与 PE32+/ELF64 运行时隔离（传入 `TSFG_LLVM_OBJDUMP` 可同时执行完整 `x86-64-v2` ISA 反汇编审计）：
 
 ```cmd
-"%SDK%\bin\tsfgc.exe" audit --sdk "%SDK%"
+"%SDK%\bin\tsfgc.exe" audit --sdk "%SDK%" --skip-isa
 ```
