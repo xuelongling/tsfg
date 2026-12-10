@@ -25,6 +25,7 @@ import {
   runPool,
   spawnAsync,
 } from '../resolve-target.mjs';
+import { runJaiArea } from './area-jai.mjs';
 
 const selfScript = fileURLToPath(import.meta.url);
 const argv = process.argv.slice(2);
@@ -265,6 +266,9 @@ function runEcsArea() {
     if (/\brandom\s*\(/.test(prelude)) missing.push('Math.random should NOT exist');
     if (!/\bNumber\b/.test(prelude) || !/\bisNaN\b/.test(prelude) || !/\bisFinite\b/.test(prelude) || !/\bisInteger\b/.test(prelude)) missing.push('Number');
     if (!/\bconsole\b/.test(prelude)) missing.push('console');
+    for (const sym of ['no_alloc', 'no_gc', 'no_host_io', 'must_use', 'assertNever']) {
+      if (!new RegExp(`\\b${sym}\\b`).test(prelude)) missing.push(sym);
+    }
     if (/interface\s+Read<T>\s*\{[^}]*\bvalue\b/.test(prelude) || /interface\s+Write<T>\s*\{[^}]*\bvalue\b/.test(prelude)) {
       missing.push('Read<T>/Write<T> uses stale .value wrapper instead of Readonly<T>/T');
     }
@@ -1280,6 +1284,7 @@ const areaMap = {
   tooling: runToolingArea,
   cabi: runCabiArea,
   'stdlib-gaps': runStdlibGapsArea,
+  'jai-s1-s5': () => runJaiArea({ target, makeWorkDir, writeFiles, runTsfgc, runBin, parsePeExports, record }),
 };
 
 try {

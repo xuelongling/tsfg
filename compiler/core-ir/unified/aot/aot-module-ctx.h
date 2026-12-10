@@ -284,6 +284,8 @@ struct FnLowerer {
   BoxedVal lowerCastConvertExpr(const HirExpr *e);
 
   // Core expression lowering (`aot-expr-ops.cpp`).
+  BoxedVal emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm::StringRef ownerType,
+                           llvm::StringRef fieldName, llvm::StringRef resType);
   BoxedVal lowerExpr(const HirExpr *e);
 
   // Array stdlib lowering (`aot-array-ops.cpp`).

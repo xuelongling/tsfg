@@ -42,6 +42,7 @@ const parts = await Promise.all([
   import(pathToFileURL(join(here, 'probes-types.mjs')).href),
   import(pathToFileURL(join(here, 'probes-runtime.mjs')).href),
   import(pathToFileURL(join(here, 'probes-extra.mjs')).href),
+  import(pathToFileURL(join(here, 'probes-jai.mjs')).href),
 ]);
 const probes = parts.flatMap((m) => m.probes);
 

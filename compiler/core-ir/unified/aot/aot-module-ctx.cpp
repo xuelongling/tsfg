@@ -871,4 +871,80 @@ void MlirModuleBuilder::collectAllDescendants(const std::string &typeId, std::ve
   }
 }
 
+BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm::StringRef ownerType,
+                                    llvm::StringRef fieldName, llvm::StringRef resType) {
+  auto loadAt = [&](int32_t idx) -> BoxedVal {
+    auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx)});
+    auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx + 1)});
+    auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
+    auto isRef = mb.isGcPtrTag(tag);
+    auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(idx)});
+    auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
+    return {tag, finalPay};
+  };
+
+  std::vector<std::pair<int64_t, int32_t>> armSlots;
+  auto addOne = [&](const HirTypeDecl *td) {
+    for (const auto &f : td->fields) {
+      if (f.name == fieldName && f.index >= 0) {
+        for (const auto &p : armSlots) {
+          if (p.first == td->numericTypeId) return;
+        }
+        armSlots.push_back({td->numericTypeId, f.index});
+        return;
+      }
+    }
+  };
+  auto addTypeFamily = [&](const HirTypeDecl *root) {
+    addOne(root);
+    for (const auto &implId : root->implementingClasses) {
+      if (const auto *implTd = mb.prog.findType(implId)) addOne(implTd);
+    }
+    for (const auto &cand : mb.prog.types) {
+      if (cand.id == root->id) continue;
+      for (const HirTypeDecl *p = cand.baseClass.empty() ? nullptr : mb.prog.findType(cand.baseClass);
+           p != nullptr; p = p->baseClass.empty() ? nullptr : mb.prog.findType(p->baseClass)) {
+        if (p->id == root->id) { addOne(&cand); break; }
+      }
+    }
+  };
+  for (const auto &arm : splitUnionArmsAot(stripNullish(ownerType))) {
+    if (const auto *td = mb.prog.findType(arm)) addTypeFamily(td);
+  }
+
+  if (fieldIndex >= 0) {
+    bool allMatchDirect = true;
+    for (const auto &p : armSlots) {
+      if (p.second != fieldIndex) { allMatchDirect = false; break; }
+    }
+    if (allMatchDirect) return loadAt(fieldIndex);
+  } else {
+    if (armSlots.empty()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    int32_t commonIdx = armSlots[0].second;
+    bool allSame = true;
+    for (const auto &p : armSlots) {
+      if (p.second != commonIdx) { allSame = false; break; }
+    }
+    if (allSame) return loadAt(commonIdx);
+  }
+
+  auto resSlot = allocLocalSlot(resType.str());
+  storeSlot(resSlot, fieldIndex >= 0 ? loadAt(fieldIndex) : BoxedVal{mb.cI16(TAG_UNDEF), mb.cI64(0)});
+  auto tid = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {objPtr});
+  auto *doneB = createBlock();
+  for (size_t i = 0; i < armSlots.size(); ++i) {
+    auto *hitB = createBlock();
+    auto *nextB = (i + 1 < armSlots.size()) ? createBlock() : doneB;
+    auto eq = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, tid,
+                                          mb.cI64(armSlots[i].first));
+    mlir::cf::CondBranchOp::create(mb.b, loc(), eq, hitB, nextB);
+    mb.b.setInsertionPointToStart(hitB);
+    storeSlot(resSlot, loadAt(armSlots[i].second));
+    mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+    if (i + 1 < armSlots.size()) mb.b.setInsertionPointToStart(nextB);
+  }
+  mb.b.setInsertionPointToStart(doneB);
+  return loadSlot(resSlot);
+}
+
 } // namespace tsfg::unified::aot

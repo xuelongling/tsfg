@@ -296,7 +296,77 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
       uint32_t fnIdx = static_cast<uint32_t>(mc.prog.fnIndexById.at(e->target));
       emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT, dst, argBase, 1, static_cast<int32_t>(fnIdx), sp);
     } else {
-      emit(OP_FIELD_GET, dst, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+      std::string ownerTy = !e->ownerType.empty() ? e->ownerType : recvBaseTy;
+      std::vector<std::pair<int32_t, int32_t>> armSlots;
+      auto addOne = [&](const HirTypeDecl *td) {
+        for (const auto &f : td->fields) {
+          if (f.name == e->name && f.index >= 0) {
+            for (const auto &p : armSlots) {
+              if (p.first == td->numericTypeId) return;
+            }
+            armSlots.push_back({td->numericTypeId, f.index});
+            return;
+          }
+        }
+      };
+      auto addTypeFamily = [&](const HirTypeDecl *root) {
+        addOne(root);
+        for (const auto &implId : root->implementingClasses) {
+          if (const auto *implTd = mc.prog.findType(implId)) addOne(implTd);
+        }
+        for (const auto &cand : mc.prog.types) {
+          if (cand.id == root->id) continue;
+          for (const HirTypeDecl *p = cand.baseClass.empty() ? nullptr : mc.prog.findType(cand.baseClass);
+               p != nullptr; p = p->baseClass.empty() ? nullptr : mc.prog.findType(p->baseClass)) {
+            if (p->id == root->id) { addOne(&cand); break; }
+          }
+        }
+      };
+      for (const auto &arm : splitUnionArms(stripNullish(ownerTy))) {
+        if (const auto *td = mc.prog.findType(arm)) addTypeFamily(td);
+      }
+      int32_t directIdx = -1;
+      if (e->fieldIndex >= 0) {
+        bool allMatch = true;
+        for (const auto &p : armSlots) {
+          if (p.second != e->fieldIndex) { allMatch = false; break; }
+        }
+        if (allMatch) directIdx = e->fieldIndex;
+      } else if (!armSlots.empty()) {
+        int32_t commonIdx = armSlots[0].second;
+        bool allSame = true;
+        for (const auto &p : armSlots) {
+          if (p.second != commonIdx) { allSame = false; break; }
+        }
+        if (allSame) directIdx = commonIdx;
+      }
+      if (directIdx >= 0) {
+        emit(OP_FIELD_GET, dst, recv, static_cast<uint16_t>(directIdx), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+      } else if (armSlots.empty()) {
+        emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+      } else {
+        uint16_t mark = nextReg;
+        uint16_t tidReg = allocReg(), cReg = allocReg(), eqReg = allocReg(), notEq = allocReg();
+        if (e->fieldIndex >= 0) {
+          emit(OP_FIELD_GET, dst, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+        } else {
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+        }
+        emit(OP_GET_TYPE_ID, tidReg, recv, 0, 0, sp);
+        std::vector<size_t> doneJumps;
+        for (size_t ai = 0; ai < armSlots.size(); ++ai) {
+          emit(OP_CONST_I32, cReg, 0, 0, armSlots[ai].first, sp);
+          emit(OP_STRICT_EQ, eqReg, tidReg, cReg, 0, sp);
+          emit(OP_BOOL_NOT, notEq, eqReg, 0, 0, sp);
+          size_t brNext = emit(OP_COND_BR, 0, notEq, 0, 0, sp);
+          emit(OP_FIELD_GET, dst, recv, static_cast<uint16_t>(armSlots[ai].second), static_cast<int32_t>(mc.nextCacheSlot++), sp);
+          doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+          patchJump(brNext, curPc());
+        }
+        uint32_t endPc = curPc();
+        for (size_t j : doneJumps) patchJump(j, endPc);
+        nextReg = mark;
+      }
     }
     if (isOpt) finishOptNullCheck(dst, optBrs, sp);
     return dst;

@@ -53,12 +53,12 @@ test('Acceptance Regression: language & CLI conformance corpus (108 cases)', asy
   }
 });
 
-test('Acceptance Regression: language surface probe matrix (353 probes)', async () => {
+test('Acceptance Regression: language surface probe matrix (373 probes)', async () => {
   const run = await runSuiteScript(path.join('surface', 'run-surface.mjs'), [], 480_000);
   try {
     assert.equal(run.status, 0, `run-surface.mjs exited ${run.status}\n${run.stdout}\n${run.stderr}`);
     const report = JSON.parse(readFileSync(path.join(run.resultsDir, 'surface.json'), 'utf8'));
-    assert.ok(report.summary.total >= 353, `expected >=353 probes, got ${report.summary.total}`);
+    assert.ok(report.summary.total >= 373, `expected >=373 probes, got ${report.summary.total}`);
     assert.equal(report.summary.gap, 0, `unexpected GAP probes:\n${run.stdout}`);
     assert.equal(report.summary.wrong, 0, `unexpected WRONG probes:\n${run.stdout}`);
     assert.equal(report.summary.bug, 0, `unexpected BUG probes:\n${run.stdout}`);
@@ -67,12 +67,12 @@ test('Acceptance Regression: language surface probe matrix (353 probes)', async 
   }
 });
 
-test('Acceptance Regression: deep areas (ECS, GPU, modules/tpkg, Span, GC, tooling, C ABI, stdlib)', async () => {
+test('Acceptance Regression: deep areas (ECS, GPU, modules/tpkg, Span, GC, tooling, C ABI, stdlib, Jai S1-S5)', async () => {
   const run = await runSuiteScript(path.join('surface', 'run-deep-areas.mjs'), [], 360_000);
   try {
     assert.equal(run.status, 0, `run-deep-areas.mjs exited ${run.status}\n${run.stdout}\n${run.stderr}`);
     const report = JSON.parse(readFileSync(path.join(run.resultsDir, 'deep-areas.json'), 'utf8'));
-    assert.ok(report.summary.total >= 58, `expected >=58 deep-area tests, got ${report.summary.total}`);
+    assert.ok(report.summary.total >= 62, `expected >=62 deep-area tests, got ${report.summary.total}`);
     assert.equal(report.summary.gap, 0, `unexpected GAP items:\n${run.stdout}`);
     assert.equal(report.summary.wrong, 0, `unexpected WRONG items:\n${run.stdout}`);
     assert.equal(report.summary.bug, 0, `unexpected BUG items:\n${run.stdout}`);
@@ -81,7 +81,7 @@ test('Acceptance Regression: deep areas (ECS, GPU, modules/tpkg, Span, GC, tooli
   }
 });
 
-test('Acceptance Regression: AOT vs VM differential parity (184 curated; TSFG_ACCEPTANCE_AOT_ALL=1 for all 303)', async () => {
+test('Acceptance Regression: AOT vs VM differential parity (191 curated; TSFG_ACCEPTANCE_AOT_ALL=1 for all 310)', async () => {
   const runAll = process.env.TSFG_ACCEPTANCE_AOT_ALL === '1';
   const extraArgs = [...(runAll ? ['--all'] : [])];
   const run = await runSuiteScript(path.join('surface', 'run-aot-diff.mjs'), extraArgs, 900_000);
@@ -93,8 +93,8 @@ test('Acceptance Regression: AOT vs VM differential parity (184 curated; TSFG_AC
     assert.equal(report.summary.aotErr, 0, `unexpected AOT errors:\n${run.stdout}`);
     assert.equal(report.summary.vmErr, 0, `unexpected VM errors:\n${run.stdout}`);
     assert.ok(
-      report.summary.match >= (runAll ? 303 : 184),
-      `expected >=${runAll ? 303 : 184} matched probes, got ${report.summary.match}`
+      report.summary.match >= (runAll ? 310 : 191),
+      `expected >=${runAll ? 310 : 191} matched probes, got ${report.summary.match}`
     );
   } finally {
     run.cleanup();

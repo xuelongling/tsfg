@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: MIT -->
+
 # tsfg Acceptance Regression Suite (`tests/acceptance`)
 
 Migrated from the external SDK black-box acceptance corpus into `tcfg` as a first-class regression test suite. All scratch inputs, build outputs, and optional reports are written outside the Git working tree into isolated temporary directories and cleaned up automatically.
@@ -5,9 +7,9 @@ Migrated from the external SDK black-box acceptance corpus into `tcfg` as a firs
 ## Suites Included
 
 1. **`run-cases.mjs` (`cases.json` + `cases/` + `proj-demo/` + `proj-consumer/`)** — 108 language & CLI conformance cases (numeric wrapping, traps, floats, strings, objects, containers, modules, fuel budgets, CLI diagnostics, `.tbc` execution, and `.tpkg` project dependencies).
-2. **`surface/run-surface.mjs` (`surface/probes-*.mjs`)** — 353 language surface probes across 27 groups (expressions, statements, fixed-width integers, shifts, floats/f16, strings/StringView, arrays/destructuring/rest/spread, closures, classes/inheritance/Error, generics, exceptions/traps, forbidden diagnostics, `Math`/`Number`, and Round-11 everyday stdlib).
-3. **`surface/run-deep-areas.mjs`** — 58 deep integration tests across 8 areas: ECS (`@component`/`@system`/`Query`/`.tmeta`), GPU (`@gpu_kernel`/Lavapipe), multi-hop modules & detached `.tpkg`, Span/borrow safety, GC stress, CLI/LSP/DAP/`tsfg-runtime.exe`, C ABI (`tsfg_runtime.h` vs `tsfg_runtime.dll` exports + static/dynamic C host execution), and stdlib edge cases.
-4. **`surface/run-aot-diff.mjs`** — AOT-vs-VM differential parity harness comparing `tsfgc run` against `tsfgc aot --mode exe --profile release --run` across 184 curated probes (or all 303 runnable probes with `--all`), verifying `exitCode`, `status`, `code`, `tag`, return value, stdout, and `fuelConsumed`.
+2. **`surface/run-surface.mjs` (`surface/probes-*.mjs`)** — 373 language surface probes across 28 groups (expressions, statements, fixed-width integers, shifts, floats/f16, strings/StringView, arrays/destructuring/rest/spread, closures, classes/inheritance/Error, generics, exceptions/traps, forbidden diagnostics, `Math`/`Number`, Round-11 everyday stdlib, and Jai S2/S5 `@no_alloc`/`@no_gc`/`@no_host_io`/`assertNever`/`@must_use`/unit-stride bounds elision/`Query` non-escape).
+3. **`surface/run-deep-areas.mjs`** — 62 deep integration tests across 9 areas: ECS (`@component`/`@system`/`Query`/`.tmeta`), GPU (`@gpu_kernel`/Lavapipe), multi-hop modules & detached `.tpkg`, Span/borrow safety, GC stress, CLI/LSP/DAP/`tsfg-runtime.exe`, C ABI (`tsfg_runtime.h` vs `tsfg_runtime.dll` exports + static/dynamic C host execution), stdlib edge cases, and Jai S1–S5 (`area-jai.mjs`: S1 scratch arena C-ABI host, S2 `effectPolicies`, S3 `--strip-reflection`, S4 `--timings`/`--fast-dev`).
+4. **`surface/run-aot-diff.mjs`** — AOT-vs-VM differential parity harness comparing `tsfgc run` against `tsfgc aot --mode exe --profile release --run` across 191 curated probes (or all 310 runnable probes with `--all`), verifying `exitCode`, `status`, `code`, `tag`, return value, stdout, and `fuelConsumed`.
 
 ## Running
 

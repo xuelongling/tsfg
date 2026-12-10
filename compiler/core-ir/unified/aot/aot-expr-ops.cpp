@@ -231,13 +231,8 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
         }
       }
       mlir::Value objPtr = mb.payToPtr(recv.pay);
-      auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex)});
-      auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * e->fieldIndex + 1)});
-      auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
-      auto isRef = mb.isGcPtrTag(tag);
-      auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(e->fieldIndex)});
-      auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
-      return {tag, finalPay};
+      std::string ownerTy = !e->ownerType.empty() ? e->ownerType : recvBaseTy;
+      return emitObjFieldGet(objPtr, e->fieldIndex, ownerTy, e->name, e->type);
     });
   }
 
