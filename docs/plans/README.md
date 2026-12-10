@@ -27,7 +27,8 @@ docs/plans/
 
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
-| tsfg 全栈产品演进与认证收口（E1–E10） | 2026-12 | Phase 0 立项就绪 → 待进入 Phase 1 | [plan.md](active/2026-12-full-product-evolution/plan.md) / [progress.md](active/2026-12-full-product-evolution/progress.md) |
+| tsfg 全栈产品演进与认证收口（E1–E10） | 2026-12 | Phase 1–4 实施中 | [plan.md](active/2026-12-full-product-evolution/plan.md) / [progress.md](active/2026-12-full-product-evolution/progress.md) |
+| 原生增量前端、C-ABI 合流与 Zig 主控 CLI（N1–N8，阶段 A+B） | 2026-12 | Phase 0 立项就绪（待 `E1–E10` 收口后启动 Phase 1） | [plan.md](active/2026-12-zig-cli-frontend-convergence/plan.md) / [progress.md](active/2026-12-zig-cli-frontend-convergence/progress.md) |
 
 ## 已归档专项（Archive）
 
