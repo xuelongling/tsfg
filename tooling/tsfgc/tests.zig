@@ -703,3 +703,32 @@ test "Live TSFGIPC1 op=1 binary HIR -> in-process libtsfg_core_ir C-ABI (.tbc/.t
     try std.testing.expectEqual(@as(u8, 0), exec.exit_code);
     try std.testing.expectEqual(@as(i32, 42), exec.i32_val);
 }
+
+test "pkg-tmeta-policy projects ECS components/queries and enforces effectPolicies" {
+    const alloc = std.testing.allocator;
+    const pkg_tmeta = @import("pkg-tmeta-policy.zig");
+
+    const core_tmeta =
+        \\{"components":[{"name":"Velocity"},{"name":"Position"}],"ecsSystems":[{"name":"move","accesses":[{"component":"Velocity","access":"read"},{"component":"Position","access":"write"}]}],"functions":[{"id":"fn:/src/main.ts:tickFrame","name":"tickFrame","effects":["alloc","gc_touch","heap_alloc"]}]}
+    ;
+    const abi_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
+    const env_bytes = try pkg_tmeta.buildCanonicalTmetaEnvelopeFromCoreAlloc(alloc, "ecs_demo", abi_hash, core_tmeta);
+    defer alloc.free(env_bytes);
+
+    try rt.r04_protocols.validateTmetaEnvelope(alloc, env_bytes, abi_hash);
+    try std.testing.expect(std.mem.indexOf(u8, env_bytes, "\\\"Position\\\",\\\"Velocity\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_bytes, "\\\"name\\\":\\\"move\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_bytes, "\\\"reads\\\":[\\\"Velocity\\\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_bytes, "\\\"writes\\\":[\\\"Position\\\"]") != null);
+
+    const mf_json = "{\"effectPolicies\":[{\"entry\":\"tickFrame\",\"forbid\":[\"heap_alloc\"]}]}";
+    const mf_parsed = try std.json.parseFromSlice(std.json.Value, alloc, mf_json, .{});
+    defer mf_parsed.deinit();
+    var policies = try pkg_tmeta.parseEffectPoliciesAlloc(alloc, mf_parsed.value.object);
+    defer policies.deinit(alloc);
+    try std.testing.expect(policies == .ok);
+    const err_opt = try pkg_tmeta.checkEffectPoliciesAlloc(alloc, policies.ok, core_tmeta);
+    try std.testing.expect(err_opt != null);
+    defer alloc.free(err_opt.?);
+    try std.testing.expect(std.mem.indexOf(u8, err_opt.?, "r03-effect-no-alloc") != null);
+}

@@ -11,6 +11,7 @@ const fe_mod = @import("frontend-client.zig");
 const core_mod = @import("core-ir-bridge.zig");
 const aot_mod = @import("aot-linker.zig");
 const pkg_deps = @import("pkg-deps.zig");
+const pkg_tmeta = @import("pkg-tmeta-policy.zig");
 
 pub const LoadedTpkg = struct {
     allocator: std.mem.Allocator,
@@ -396,49 +397,6 @@ fn buildCanonicalAbiEnvelopeAlloc(allocator: std.mem.Allocator, project_name: []
     return .{ .bytes = try env.toOwnedSlice(allocator), .abi_hash = abi_hash };
 }
 
-fn buildCanonicalTmetaEnvelopeAlloc(
-    allocator: std.mem.Allocator,
-    project_name: []const u8,
-    abi_hash: []const u8,
-) ![]u8 {
-    const core_json = try std.fmt.allocPrint(
-        allocator,
-        "{{\"abiHash\":\"{s}\",\"components\":[],\"functions\":[],\"queries\":[],\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":[]}}",
-        .{ abi_hash, rt.r04_identity.WINDOWS_X64_DATALAYOUT, rt.r04_identity.TARGET_NAME, rt.r04_identity.TARGET_TRIPLE },
-    );
-    defer allocator.free(core_json);
-    const refl = rt.r04_identity.reflectionDigestFromCanonical(core_json);
-    const input_id = rt.r04_identity.sha256Parts(&.{ "input:", project_name });
-
-    var pay: std.ArrayListUnmanaged(u8) = .empty;
-    defer pay.deinit(allocator);
-    try pay.print(
-        allocator,
-        "{{\"abiHash\":\"{s}\",\"components\":[],\"contractSetId\":\"{s}\",\"functions\":[],\"inputIdentity\":\"{s}\",\"queries\":[],\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":[]}}",
-        .{
-            abi_hash,
-            rt.r04_identity.CURRENT_CONTRACT_SET_ID,
-            input_id,
-            refl,
-            rt.r04_identity.WINDOWS_X64_DATALAYOUT,
-            rt.r04_identity.TARGET_NAME,
-            rt.r04_identity.TARGET_TRIPLE,
-        },
-    );
-
-    const p_hash = rt.r04_identity.payloadHash("tsfg.tmeta", "1", pay.items);
-    var env: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer env.deinit(allocator);
-    try env.appendSlice(allocator, "{\"family\":\"tsfg.tmeta\",\"payload\":");
-    try ju.appendJsonString(&env, allocator, pay.items);
-    try env.print(
-        allocator,
-        ",\"payloadHash\":\"{s}\",\"schemaHash\":\"{s}\",\"version\":1}}\n",
-        .{ p_hash, rt.r04_identity.SCHEMA_TMETA },
-    );
-    return env.toOwnedSlice(allocator);
-}
-
 fn findExportedFnHeaderInSource(src: []const u8, fn_name: []const u8) ?[]const u8 {
     var pos: usize = 0;
     const prefix = "export function ";
@@ -696,6 +654,17 @@ pub fn runBuildCommand(
     const refl_mode: []const u8 = opts.reflection_mode orelse
         (if (mf.get("reflection")) |rv| (if (rv == .string) rv.string else "full") else "full");
 
+    var effect_policies = try pkg_tmeta.parseEffectPoliciesAlloc(allocator, mf);
+    defer effect_policies.deinit(allocator);
+    switch (effect_policies) {
+        .err_msg => |msg| {
+            try ju.writeStderr(io, msg);
+            try ju.writeStderr(io, "\n");
+            return 2;
+        },
+        .ok => {},
+    }
+
     // Collect entry source files from manifest
     var src_rels: std.ArrayListUnmanaged([]const u8) = .empty;
     defer src_rels.deinit(allocator);
@@ -858,10 +827,17 @@ pub fn runBuildCommand(
             return 2;
         }
 
+        if (try pkg_tmeta.checkEffectPoliciesAlloc(allocator, effect_policies.ok, core_out.tmeta)) |policy_err| {
+            defer allocator.free(policy_err);
+            try ju.writeStderr(io, policy_err);
+            try ju.writeStderr(io, "\n");
+            return 2;
+        }
+
         const abi_env = try buildCanonicalAbiEnvelopeAlloc(allocator, proj_name);
         abi_bytes = abi_env.bytes;
         defer allocator.free(abi_env.abi_hash);
-        tmeta_bytes = try buildCanonicalTmetaEnvelopeAlloc(allocator, proj_name, abi_env.abi_hash);
+        tmeta_bytes = try pkg_tmeta.buildCanonicalTmetaEnvelopeFromCoreAlloc(allocator, proj_name, abi_env.abi_hash, core_out.tmeta);
         bc_bytes = try allocator.dupe(u8, core_out.bytecode);
         zig_bindings = try std.fmt.allocPrint(
             allocator,
