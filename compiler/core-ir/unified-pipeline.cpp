@@ -112,6 +112,7 @@ bool appendEmitOnlyTokens(llvm::StringRef raw, std::vector<std::string> &out) {
 int runUnifiedPipelineCommand(int argc, char **argv) {
   std::string emitMode = "bytecode";
   std::string targetTriple = "x86_64-pc-windows-msvc";
+  std::string targetIsa = "x86-64-v2";
   std::string runtimeAbiStr = "tsfg_rt";
   std::string outPath;
   std::string outMetaPath;
@@ -148,6 +149,22 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       targetTriple = normalizeTargetTripleArg(arg.drop_front(9));
     } else if (arg == "--target" && i + 1 < argc) {
       targetTriple = normalizeTargetTripleArg(argv[++i]);
+    } else if (arg.starts_with("--isa=")) {
+      llvm::StringRef v = arg.drop_front(6);
+      if (v == "x86-64-v2" || v == "v2" || v == "baseline") targetIsa = "x86-64-v2";
+      else if (v == "avx2") targetIsa = "avx2";
+      else {
+        llvm::errs() << "[tsfg-unified-cli] unsupported --isa value: " << v << " (expected x86-64-v2|avx2)\n";
+        return 2;
+      }
+    } else if (arg == "--isa" && i + 1 < argc) {
+      llvm::StringRef v(argv[++i]);
+      if (v == "x86-64-v2" || v == "v2" || v == "baseline") targetIsa = "x86-64-v2";
+      else if (v == "avx2") targetIsa = "avx2";
+      else {
+        llvm::errs() << "[tsfg-unified-cli] unsupported --isa value: " << v << " (expected x86-64-v2|avx2)\n";
+        return 2;
+      }
     } else if (arg.starts_with("--runtime-abi=")) {
       runtimeAbiStr = arg.drop_front(14).str();
     } else if (arg.starts_with("--bytecode-version=")) {
@@ -364,6 +381,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     return 2;
   }
   aotOpts.targetTriple = targetTriple;
+  aotOpts.targetIsa = targetIsa;
   aotOpts.optLevel = optLevel;
   aotOpts.useHotCalls = useHotCalls;
   aotOpts.emitOnlyFnIds = emitOnlyFnIds;

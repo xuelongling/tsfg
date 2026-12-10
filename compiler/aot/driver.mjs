@@ -35,10 +35,11 @@ export function compileTsToUnifiedArtifacts(sourceText, opts = {}) {
         ? opts.emitOnlyFnIds.split(',').map((s) => s.trim()).filter(Boolean)
         : []);
   const emitOnlyArgs = emitOnlyFnIds.length > 0 ? [`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`] : [];
+  const isaArgs = opts.isa ? [`--isa=${opts.isa}`] : [];
 
   const emit = (mode, extra = []) => runCoreIrUnified(
     hirJson,
-    [`--emit=${mode}`, `--target=${target}`, optFlag, `--runtime-abi=${runtimeAbi}`, ...extra],
+    [`--emit=${mode}`, `--target=${target}`, optFlag, `--runtime-abi=${runtimeAbi}`, ...isaArgs, ...extra],
     opts,
   );
 

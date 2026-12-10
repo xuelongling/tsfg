@@ -4,6 +4,7 @@ const std = @import("std");
 const legacy = @import("legacy-world.zig");
 const storage = @import("archetype-storage.zig");
 const pool_mod = @import("work-stealing-pool.zig");
+const isa_dispatch = @import("isa-dispatch.zig");
 
 const EcsError = legacy.EcsError;
 const Chunk = legacy.Chunk;
@@ -185,12 +186,14 @@ pub const SystemKernel = union(enum) {
     bytecode_ops: []const ChunkBatchOp,
     native_aot_scale_add_1d: struct {
         func: NativeScaleAdd1DFn,
+        func_avx2: ?NativeScaleAdd1DFn = null,
         dst: FieldRef,
         src: FieldRef,
         param_idx: u16 = 0,
     },
     native_aot_integrate_2d: struct {
         func: NativeIntegrate2DFn,
+        func_avx2: ?NativeIntegrate2DFn = null,
         pos_x: FieldRef,
         pos_y: FieldRef,
         vel_x: FieldRef,
@@ -199,6 +202,7 @@ pub const SystemKernel = union(enum) {
     },
     native_aot_generic: struct {
         func: NativeGenericSoaFn,
+        func_avx2: ?NativeGenericSoaFn = null,
         fields: []const FieldRef,
     },
 };
@@ -240,6 +244,7 @@ pub const ScheduleStats = struct {
     tasks_stolen: usize = 0,
     distinct_workers: usize = 0,
     used_simd: bool = false,
+    active_isa: isa_dispatch.IsaTier = .x86_64_v2,
     trapped: bool = false,
     first_trap_system: usize = 0,
     first_trap_row: usize = 0,
@@ -755,8 +760,13 @@ fn executeSystemOnChunk(sys: *const SystemDesc, chunk: *DynamicChunk) EcsError!B
             const dst = try bound_cols[nat.dst.access_idx].fieldSliceF32(nat.dst.field_idx, chunk.len);
             const src = try bound_cols[nat.src.access_idx].fieldSliceF32(nat.src.field_idx, chunk.len);
             const scale = if (nat.param_idx < sys.params_f32.len) sys.params_f32[nat.param_idx] else 1.0;
-            const rc = nat.func(dst.ptr, src.ptr, @intCast(chunk.len), scale);
-            break :blk .{ .processed = @intCast(@max(rc, 0)), .used_simd = true };
+            const pair = isa_dispatch.DualIsaKernelPair(NativeScaleAdd1DFn){ .v2 = nat.func, .avx2 = nat.func_avx2 };
+            const rc = pair.select()(dst.ptr, src.ptr, @intCast(chunk.len), scale);
+            if (rc < 0) {
+                const trap_idx: usize = @intCast(-rc - 1);
+                break :blk .{ .processed = trap_idx, .used_simd = true, .trapped = true, .first_trap_index = trap_idx };
+            }
+            break :blk .{ .processed = @intCast(rc), .used_simd = true };
         },
         .native_aot_integrate_2d => |nat| blk: {
             try validateBatchOpWritePerm(sys.accesses, nat.pos_x);
@@ -768,8 +778,13 @@ fn executeSystemOnChunk(sys: *const SystemDesc, chunk: *DynamicChunk) EcsError!B
             const vx = try bound_cols[nat.vel_x.access_idx].fieldSliceF32(nat.vel_x.field_idx, chunk.len);
             const vy = try bound_cols[nat.vel_y.access_idx].fieldSliceF32(nat.vel_y.field_idx, chunk.len);
             const dt = if (nat.param_idx < sys.params_f32.len) sys.params_f32[nat.param_idx] else 1.0;
-            const rc = nat.func(px.ptr, py.ptr, vx.ptr, vy.ptr, @intCast(chunk.len), dt);
-            break :blk .{ .processed = @intCast(@max(rc, 0)), .used_simd = true };
+            const pair = isa_dispatch.DualIsaKernelPair(NativeIntegrate2DFn){ .v2 = nat.func, .avx2 = nat.func_avx2 };
+            const rc = pair.select()(px.ptr, py.ptr, vx.ptr, vy.ptr, @intCast(chunk.len), dt);
+            if (rc < 0) {
+                const trap_idx: usize = @intCast(-rc - 1);
+                break :blk .{ .processed = trap_idx, .used_simd = true, .trapped = true, .first_trap_index = trap_idx };
+            }
+            break :blk .{ .processed = @intCast(rc), .used_simd = true };
         },
         .native_aot_generic => |nat| blk: {
             if (nat.fields.len > 16) return error.InvalidSystemKernel;
@@ -780,8 +795,13 @@ fn executeSystemOnChunk(sys: *const SystemDesc, chunk: *DynamicChunk) EcsError!B
                 ptrs[fi] = raw.ptr;
             }
             const fptr: [*]const f32 = if (sys.params_f32.len > 0) sys.params_f32.ptr else @as([*]const f32, @ptrCast(&[_]f32{0}));
-            const rc = nat.func(&ptrs, @intCast(nat.fields.len), @intCast(chunk.len), fptr, @intCast(sys.params_f32.len));
-            break :blk .{ .processed = @intCast(@max(rc, 0)), .used_simd = true };
+            const pair = isa_dispatch.DualIsaKernelPair(NativeGenericSoaFn){ .v2 = nat.func, .avx2 = nat.func_avx2 };
+            const rc = pair.select()(&ptrs, @intCast(nat.fields.len), @intCast(chunk.len), fptr, @intCast(sys.params_f32.len));
+            if (rc < 0) {
+                const trap_idx: usize = @intCast(-rc - 1);
+                break :blk .{ .processed = trap_idx, .used_simd = true, .trapped = true, .first_trap_index = trap_idx };
+            }
+            break :blk .{ .processed = @intCast(rc), .used_simd = true };
         },
     };
 
@@ -801,7 +821,7 @@ pub fn executeSchedule(
     schedule: *const SystemSchedule,
     cancel_token: ?*CancelToken,
 ) EcsError!ScheduleStats {
-    var total_stats = ScheduleStats{};
+    var total_stats = ScheduleStats{ .active_isa = isa_dispatch.activeIsa() };
     const TaskItem = struct {
         sys_idx: usize,
         chunk: *DynamicChunk,

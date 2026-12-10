@@ -672,6 +672,8 @@ fn handleEcsStep(
         alloc_i32s.deinit(allocator);
     }
 
+    const active_isa_name = ecs.activeIsa().name();
+    var resolved_isa_name: []const u8 = active_isa_name;
     for (syss_v.array.items) |sv| {
         if (sv != .object) {
             try writeRpcError(out, allocator, req_obj, "ecs_step", "InvalidSystem", "ExpectedObject");
@@ -754,12 +756,12 @@ fn handleEcsStep(
                 try writeRpcError(out, allocator, req_obj, "ecs_step", "LibraryLoadFailed", "LibraryLoadFailed");
                 return;
             };
-            const sym_z = try allocator.dupeZ(u8, sym_v.string);
-            defer allocator.free(sym_z);
-            const raw = platform.lookupSymbol(hmod, sym_z.ptr) orelse {
+            const resolved = ecs.resolveKernelSymbol(allocator, hmod, sym_v.string) orelse {
                 try writeRpcError(out, allocator, req_obj, "ecs_step", "SymbolNotFound", "SymbolNotFound");
                 return;
             };
+            resolved_isa_name = resolved.isa.name();
+            const raw = resolved.ptr;
             if (std.mem.eql(u8, kind_s, "integrate_2d")) {
                 const px = if (so.get("posX")) |v| try parseFieldRef(v) else ecs.FieldRef{ .access_idx = 0, .field_idx = 0 };
                 const py = if (so.get("posY")) |v| try parseFieldRef(v) else ecs.FieldRef{ .access_idx = 0, .field_idx = 1 };
@@ -868,23 +870,37 @@ fn handleEcsStep(
     try appendRpcPrefix(out, allocator, req_obj, "ecs_step", true);
     try out.print(
         allocator,
-        ",\"wavesExecuted\":{d},\"chunksProcessed\":{d},\"tasksCompleted\":{d},\"tasksStolen\":{d},\"usedSimd\":{s},\"trapped\":{s},\"firstTrapRow\":{d}}}\n",
+        ",\"wavesExecuted\":{d},\"chunksProcessed\":{d},\"tasksCompleted\":{d},\"tasksStolen\":{d},\"usedSimd\":{s},\"activeIsa\":\"{s}\",\"resolvedIsa\":\"{s}\",\"trapped\":{s},\"firstTrapRow\":{d}}}\n",
         .{
             waves_exec,
             total_chunks,
             total_tasks,
             total_stolen,
             if (used_simd) "true" else "false",
+            active_isa_name,
+            resolved_isa_name,
             if (trapped) "true" else "false",
             first_trap_row,
         },
     );
 }
 
+fn appendFloatJson(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, v: f64) !void {
+    if (std.math.isNan(v)) {
+        try out.appendSlice(allocator, "\"NaN\"");
+    } else if (std.math.isPositiveInf(v)) {
+        try out.appendSlice(allocator, "\"Infinity\"");
+    } else if (std.math.isNegativeInf(v)) {
+        try out.appendSlice(allocator, "\"-Infinity\"");
+    } else {
+        try out.print(allocator, "{d}", .{v});
+    }
+}
+
 fn appendFieldValueJson(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, fv: ecs.FieldValue) !void {
     switch (fv) {
-        .f32 => |v| try out.print(allocator, "{d}", .{@as(f64, v)}),
-        .f64 => |v| try out.print(allocator, "{d}", .{v}),
+        .f32 => |v| try appendFloatJson(out, allocator, @as(f64, v)),
+        .f64 => |v| try appendFloatJson(out, allocator, v),
         .i32 => |v| try out.print(allocator, "{d}", .{v}),
         .u32 => |v| try out.print(allocator, "{d}", .{v}),
         .i64 => |v| try out.print(allocator, "{d}", .{v}),

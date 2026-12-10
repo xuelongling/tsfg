@@ -125,9 +125,10 @@ export async function compileTsToWindowsAot(input, opts = {}) {
   }
 
   const optArg = (fastDevLink || profile === 'debug') ? '--opt=O0' : '--opt=O2';
+  const isaTag = opts.isa ?? 'x86-64-v2';
   const effectiveAbi = runtimeAbi;
   const hashTag = createHash('sha256')
-    .update(`${mode}:${profile}:${fastDevLink ? 'fastdev' : 'std'}:${emitOnlyFnIds.join(',')}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
+    .update(`${mode}:${profile}:${isaTag}:${fastDevLink ? 'fastdev' : 'std'}:${emitOnlyFnIds.join(',')}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
     .slice(0, 12);
   const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot'), `${opts.tag ?? 'app'}_${hashTag}`);
@@ -152,6 +153,9 @@ export async function compileTsToWindowsAot(input, opts = {}) {
     `--out=${irObjPath}`,
     `--out-meta=${aotMetaPath}`,
   ];
+  if (opts.isa) {
+    coreArgs.push(`--isa=${opts.isa}`);
+  }
   if (emitOnlyFnIds.length > 0) {
     coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
   }
@@ -211,9 +215,15 @@ export async function compileTsToWindowsAot(input, opts = {}) {
       '/EXPORT:tsfg_hot_module_get_fn',
     ];
   } else if (mode === 'dll' && effectiveAbi === 'tsfg_rt') {
-    hotExportFlags = Object.values(aotMeta.exports ?? {})
-      .filter((info) => info?.emitted !== false)
-      .map((info) => `/EXPORT:${info.hotSym}`);
+    const ecsKernelExports = (aotMeta.ecsKernels ?? [])
+      .flatMap((k) => [k?.symV2, k?.symAvx2].filter(Boolean))
+      .map((sym) => `/EXPORT:${sym}`);
+    hotExportFlags = [
+      ...Object.values(aotMeta.exports ?? {})
+        .filter((info) => info?.emitted !== false)
+        .map((info) => `/EXPORT:${info.hotSym}`),
+      ...ecsKernelExports,
+    ];
   }
   const linkModeFlags = fastDevLink
     ? ['/DEBUG:NONE', '/INCREMENTAL:NO', '/OPT:NOREF', '/OPT:NOICF']
@@ -350,6 +360,7 @@ export async function compileHirJsonToWindowsAotExe(hirJsonInput, opts = {}) {
     `--out=${irObjPath}`,
     `--out-meta=${aotMetaPath}`,
   ];
+  if (opts.isa) coreArgs.push(`--isa=${opts.isa}`);
   if (emitOnlyFnIds.length > 0) coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
   runCoreIrUnified(hirBuf, coreArgs, opts);
   const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
