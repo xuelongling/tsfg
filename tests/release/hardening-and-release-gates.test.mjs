@@ -347,13 +347,13 @@ test('R13 Standalone Unpacked Windows x64 Product SDK Clean-Directory E2E Proof 
       'bin/tsfg-vm.exe',
       'bin/tsfg_runtime.dll',
       'bin/tsfg-frontend.exe',
-      'bin/tsfg-core-ir.exe',
-      'bin/tsfgc.cmd',
+      'bin/tsfg_core_ir.dll',
+      'bin/tsfgc.exe',
       'lib/tsfg_runtime.lib',
       'lib/tsfg_runtime.dll.lib',
       'include/tsfg_runtime.h',
+      'include/tsfg_core_ir.h',
       'stdlib/tsfg-prelude.d.ts',
-      'toolchain/node/node.exe',
       'toolchain/llvm/bin/clang-cl.exe',
       'toolchain/llvm/bin/lld-link.exe',
       'toolchain/msvc/lib/x64/libcmt.lib',
@@ -374,14 +374,6 @@ test('R13 Standalone Unpacked Windows x64 Product SDK Clean-Directory E2E Proof 
       'examples/flagship-swarm-sim/src/main.ts',
       'examples/flagship-swarm-sim/host/host-main.c',
       'examples/flagship-swarm-sim/tweaks/live.tweak.json',
-      'tooling/cli/cmd-bench.mjs',
-      'tooling/cli/cmd-init-trace.mjs',
-      'tooling/diff-platform/e1-e3-generators.mjs',
-      'tooling/fuzz/adversarial-runner.mjs',
-      'tooling/fuzz/bytecode-mutation.mjs',
-      'tooling/fuzz/churn-stress.mjs',
-      'tooling/release/isa-and-elf-audit.mjs',
-      'tooling/release/release-audit.mjs',
       'tooling/vscode-tsfg/package.json',
       'tooling/vscode-tsfg/extension.js',
       'tooling/vscode-tsfg/lsp-client.js',
@@ -392,6 +384,12 @@ test('R13 Standalone Unpacked Windows x64 Product SDK Clean-Directory E2E Proof 
     for (const rel of requiredFiles) {
       assert.ok(existsSync(path.join(sdkRoot, rel)), `missing required SDK file: ${rel}`);
     }
+    for (const forbidden of ['toolchain/node', 'bin/tsfgc.cmd', 'bin/tsfg-core-ir.exe', 'compiler', 'eng', 'package.json', 'tooling/tsfgc.mjs', 'tooling/cli', 'tooling/lsp']) {
+      assert.equal(existsSync(path.join(sdkRoot, forbidden)), false, `zero-Node SDK must not ship: ${forbidden}`);
+    }
+    const shippedScripts = built.manifest.files.filter((entry) => /\.(mjs|cjs)$/i.test(entry.path) || /(^|\/)node(\.exe)?$/i.test(entry.path));
+    assert.deepEqual(shippedScripts, [], 'zero-Node SDK must contain 0 node binaries and 0 product .mjs scripts');
+    assert.deepEqual(built.manifest.zeroNodeAudit, { nodeBinaries: 0, productScripts: 0 });
     assert.equal(built.isaAudit?.ok, true, 'Windows SDK shipping binaries must pass x86-64-v2 ISA baseline audit');
     assert.equal(built.manifest.isaBaselineAudits?.length, 3);
     assert.equal(built.provenance.valid, true);
@@ -404,7 +402,7 @@ test('R13 Standalone Unpacked Windows x64 Product SDK Clean-Directory E2E Proof 
     const portableIcd = JSON.parse(await readFile(path.join(sdkRoot, 'redist', 'lavapipe', 'lvp_icd.x86_64.json'), 'utf8'));
     assert.equal(portableIcd.ICD.library_path, './vulkan_lvp.dll');
 
-    // Execute `tsfgc.cmd run`, `tsfgc.cmd aot --run`, and `tsfg-runtime.exe` from an isolated directory
+    // Execute native `tsfgc.exe run`, `tsfgc.exe aot --run`, and `tsfg-runtime.exe` from an isolated directory
     // with minimal Windows System32 PATH and ZERO external TSFG_* / Node.js / VS env vars!
     await mkdir(cleanUserDir, { recursive: true });
     const sampleTs = path.join(cleanUserDir, 'hello.ts');
@@ -424,21 +422,21 @@ test('R13 Standalone Unpacked Windows x64 Product SDK Clean-Directory E2E Proof 
       TSFG_TEMP_DIR: cleanUserDir,
     };
 
-    const runCli = spawnSync('cmd.exe', ['/c', path.join(sdkRoot, 'bin', 'tsfgc.cmd'), 'run', sampleTs, '--entry', 'main', '--args', '6,4'], {
+    const runCli = spawnSync(path.join(sdkRoot, 'bin', 'tsfgc.exe'), ['run', sampleTs, '--entry', 'main', '--args', '6,4'], {
       cwd: cleanUserDir,
       env: isolatedEnv,
       encoding: 'utf8',
       windowsHide: true,
     });
-    assert.equal(runCli.status, 0, `Standalone SDK tsfgc.cmd run failed:\n${runCli.stdout}\n${runCli.stderr}`);
+    assert.equal(runCli.status, 0, `Standalone SDK tsfgc.exe run failed:\n${runCli.stdout}\n${runCli.stderr}`);
     const out = JSON.parse(runCli.stdout.trim());
     assert.equal(out.status, 'ok');
     assert.equal(out.i32, 30);
 
     const aotExeOut = path.join(cleanUserDir, 'hello_aot.exe');
     const aotCli = spawnSync(
-      'cmd.exe',
-      ['/c', path.join(sdkRoot, 'bin', 'tsfgc.cmd'), 'aot', sampleTs, '--entry', 'main', '--mode', 'exe', '--profile', 'release', '--args', '6,4', '--out', aotExeOut, '--run'],
+      path.join(sdkRoot, 'bin', 'tsfgc.exe'),
+      ['aot', sampleTs, '--entry', 'main', '--mode', 'exe', '--profile', 'release', '--args', '6,4', '--out', aotExeOut, '--run'],
       {
         cwd: cleanUserDir,
         env: isolatedEnv,
@@ -446,7 +444,7 @@ test('R13 Standalone Unpacked Windows x64 Product SDK Clean-Directory E2E Proof 
         windowsHide: true,
       },
     );
-    assert.equal(aotCli.status, 0, `Standalone SDK tsfgc.cmd aot --run failed:\n${aotCli.stdout}\n${aotCli.stderr}`);
+    assert.equal(aotCli.status, 0, `Standalone SDK tsfgc.exe aot --run failed:\n${aotCli.stdout}\n${aotCli.stderr}`);
     const aotRes = JSON.parse(aotCli.stdout.trim());
     assert.equal(aotRes.status, 'ok');
     assert.equal(aotRes.i32, 30);
@@ -464,29 +462,29 @@ test('R13 Standalone Unpacked Windows x64 Product SDK Clean-Directory E2E Proof 
 
     // Verify E7 `tsfgc init` scaffold + immediate clean-dir execution from unpacked SDK
     const initProjectDir = path.join(cleanUserDir, 'scaffold-app');
-    const initCli = spawnSync('cmd.exe', ['/c', path.join(sdkRoot, 'bin', 'tsfgc.cmd'), 'init', initProjectDir, '--template', 'minimal'], {
+    const initCli = spawnSync(path.join(sdkRoot, 'bin', 'tsfgc.exe'), ['init', initProjectDir, '--template', 'minimal'], {
       cwd: cleanUserDir,
       env: isolatedEnv,
       encoding: 'utf8',
       windowsHide: true,
     });
-    assert.equal(initCli.status, 0, `Standalone SDK tsfgc.cmd init failed:\n${initCli.stdout}\n${initCli.stderr}`);
+    assert.equal(initCli.status, 0, `Standalone SDK tsfgc.exe init failed:\n${initCli.stdout}\n${initCli.stderr}`);
     const initSummary = JSON.parse(initCli.stdout.trim());
     assert.equal(initSummary.status, 'ok');
     assert.equal(initSummary.template, 'minimal');
-    const initRunCli = spawnSync('cmd.exe', ['/c', path.join(sdkRoot, 'bin', 'tsfgc.cmd'), 'run', path.join(initProjectDir, 'src', 'main.ts'), '--entry', 'main'], {
+    const initRunCli = spawnSync(path.join(sdkRoot, 'bin', 'tsfgc.exe'), ['run', path.join(initProjectDir, 'src', 'main.ts'), '--entry', 'main'], {
       cwd: cleanUserDir,
       env: isolatedEnv,
       encoding: 'utf8',
       windowsHide: true,
     });
-    assert.equal(initRunCli.status, 0, `Standalone SDK tsfgc.cmd run on initialized project failed:\n${initRunCli.stdout}\n${initRunCli.stderr}`);
+    assert.equal(initRunCli.status, 0, `Standalone SDK tsfgc.exe run on initialized project failed:\n${initRunCli.stdout}\n${initRunCli.stderr}`);
     assert.equal(JSON.parse(initRunCli.stdout.trim()).i32, 55);
 
     // Verify E4 `tsfgc bench` VM(fused) === VM(unfused) === AOT equivalence from unpacked SDK
     const benchCli = spawnSync(
-      'cmd.exe',
-      ['/c', path.join(sdkRoot, 'bin', 'tsfgc.cmd'), 'bench', 'scalar-loop', '--iters', '1', '--warmup', '0', '--json'],
+      path.join(sdkRoot, 'bin', 'tsfgc.exe'),
+      ['bench', 'scalar-loop', '--iters', '1', '--warmup', '0', '--json'],
       {
         cwd: cleanUserDir,
         env: isolatedEnv,
@@ -495,7 +493,7 @@ test('R13 Standalone Unpacked Windows x64 Product SDK Clean-Directory E2E Proof 
         maxBuffer: 16 * 1024 * 1024,
       },
     );
-    assert.equal(benchCli.status, 0, `Standalone SDK tsfgc.cmd bench failed:\n${benchCli.stdout}\n${benchCli.stderr}`);
+    assert.equal(benchCli.status, 0, `Standalone SDK tsfgc.exe bench failed:\n${benchCli.stdout}\n${benchCli.stderr}`);
     const benchReport = JSON.parse(benchCli.stdout.trim());
     assert.equal(benchReport.status, 'ok');
     assert.equal(benchReport.allEquivalent, true);
@@ -506,8 +504,8 @@ test('R13 Standalone Unpacked Windows x64 Product SDK Clean-Directory E2E Proof 
     const flagshipDir = path.join(sdkRoot, 'examples', 'flagship-swarm-sim');
     const flagshipDist = path.join(cleanUserDir, 'flagship-dist');
     const flagshipBuildCli = spawnSync(
-      'cmd.exe',
-      ['/c', path.join(sdkRoot, 'bin', 'tsfgc.cmd'), 'build', flagshipDir, '--out', flagshipDist, '--cache', path.join(cleanUserDir, 'flagship-cache')],
+      path.join(sdkRoot, 'bin', 'tsfgc.exe'),
+      ['build', flagshipDir, '--out', flagshipDist, '--cache', path.join(cleanUserDir, 'flagship-cache')],
       {
         cwd: cleanUserDir,
         env: isolatedEnv,
@@ -520,8 +518,8 @@ test('R13 Standalone Unpacked Windows x64 Product SDK Clean-Directory E2E Proof 
     assert.ok(existsSync(path.join(flagshipDist, 'flagship_swarm_sim.tbc')), 'flagship build must emit .tbc');
     assert.ok(existsSync(path.join(flagshipDist, 'flagship_swarm_sim.tpkg')), 'flagship build must emit .tpkg');
     const flagshipRunCli = spawnSync(
-      'cmd.exe',
-      ['/c', path.join(sdkRoot, 'bin', 'tsfgc.cmd'), 'run', path.join(flagshipDir, 'src', 'main.ts'), '--entry', 'runZeroGcTileSimulation', '--args', '64,4'],
+      path.join(sdkRoot, 'bin', 'tsfgc.exe'),
+      ['run', path.join(flagshipDir, 'src', 'main.ts'), '--entry', 'runZeroGcTileSimulation', '--args', '64,4'],
       {
         cwd: cleanUserDir,
         env: isolatedEnv,
