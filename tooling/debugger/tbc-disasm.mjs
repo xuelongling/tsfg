@@ -170,6 +170,18 @@ export const R05_OP_NAMES = Object.freeze({
   157: 'str_view_byte_at',
   158: 'collection_entries',
   159: 'f16_round',
+  160: 'scratch_mark',
+  161: 'scratch_rewind',
+  162: 'scratch_alloc_span',
+  163: 'scratch_alloc_read_span',
+  164: 'scratch_span_len',
+  165: 'scratch_span_get',
+  166: 'scratch_span_set',
+  167: 'vec_op',
+  168: 'vec_field_get',
+  169: 'byte_view_new',
+  170: 'byte_view_release',
+  171: 'byte_op',
   // Internal predecoded superinstructions (never serialized on disk)
   200: 'super_add_i32_imm',
   201: 'super_br_if_lt_i32',
@@ -203,6 +215,14 @@ export const R05_VAL_TAG_NAMES = Object.freeze({
   13: 'f32',
   14: 'map',
   15: 'set',
+  16: 'scratch_span',
+  17: 'vec2f',
+  18: 'vec3f',
+  19: 'vec4f',
+  20: 'quatf',
+  21: 'mat4f',
+  22: 'byte_reader',
+  23: 'byte_writer',
 });
 
 export function inspectTbcBytecode(bytes) {

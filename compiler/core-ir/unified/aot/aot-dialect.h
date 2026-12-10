@@ -278,6 +278,14 @@ enum ValTag : uint16_t {
   TAG_F32 = 13,
   TAG_MAP = 14,
   TAG_SET = 15,
+  TAG_SCRATCH_SPAN = 16,
+  TAG_VEC2F = 17,
+  TAG_VEC3F = 18,
+  TAG_VEC4F = 19,
+  TAG_QUATF = 20,
+  TAG_MAT4F = 21,
+  TAG_BYTE_READER = 22,
+  TAG_BYTE_WRITER = 23,
 };
 
 struct BoxedVal {

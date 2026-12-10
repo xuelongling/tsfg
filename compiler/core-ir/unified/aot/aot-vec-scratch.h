@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT
+// AOT MLIR/LLVM lowering declarations for E1 (withScratch / ScratchSpan)
+// and E2 (Vec2f..Mat4f / ByteReader / ByteWriter).
+#pragma once
+
+#include "aot-module-ctx.h"
+
+namespace tsfg::unified::aot {
+
+void declareScratchVecRuntimeSymbols(MlirModuleBuilder &mb);
+void lowerScratchScopeStmt(FnLowerer &fl, const HirStmt &s);
+BoxedVal lowerScratchOpExpr(FnLowerer &fl, const HirExpr *e);
+BoxedVal lowerVecOpExpr(FnLowerer &fl, const HirExpr *e);
+bool tryLowerVecFieldGet(FnLowerer &fl, const HirExpr *e, BoxedVal recv,
+                         llvm::StringRef recvBaseTy, BoxedVal &outVal);
+BoxedVal lowerByteOpExpr(FnLowerer &fl, const HirExpr *e);
+mlir::Value lowerScratchSpanLen(FnLowerer &fl, BoxedVal recv);
+BoxedVal lowerScratchSpanGet(FnLowerer &fl, BoxedVal recv, BoxedVal idx);
+void lowerScratchSpanSet(FnLowerer &fl, BoxedVal recv, BoxedVal idx, BoxedVal val);
+BoxedVal lowerScratchElemSet(FnLowerer &fl, const HirExpr *e);
+void emitReleaseByteViewsList(FnLowerer &fl, const std::vector<LocalSlot> &slots, bool clearAfter);
+void emitScratchRewindMarkSlot(FnLowerer &fl, const LocalSlot &markSlot);
+
+} // namespace tsfg::unified::aot

@@ -665,6 +665,38 @@ bool isSpanType(llvm::StringRef t) {
   return isReadSpanType(t) || isMutSpanType(t);
 }
 
+bool isReadScratchSpanType(llvm::StringRef t) {
+  return t.starts_with("ReadScratchSpan<") && t.ends_with(">");
+}
+
+bool isMutScratchSpanType(llvm::StringRef t) {
+  return t.starts_with("ScratchSpan<") && t.ends_with(">");
+}
+
+bool isScratchSpanType(llvm::StringRef t) {
+  return isReadScratchSpanType(t) || isMutScratchSpanType(t);
+}
+
+bool isScratchArenaType(llvm::StringRef t) {
+  return t == "ScratchArena";
+}
+
+bool isVecMathType(llvm::StringRef t) {
+  return t == "Vec2f" || t == "Vec3f" || t == "Vec4f" || t == "Quatf" || t == "Mat4f";
+}
+
+bool isByteReaderType(llvm::StringRef t) {
+  return t == "ByteReader";
+}
+
+bool isByteWriterType(llvm::StringRef t) {
+  return t == "ByteWriter";
+}
+
+bool isByteViewType(llvm::StringRef t) {
+  return isByteReaderType(t) || isByteWriterType(t);
+}
+
 bool isStringViewType(llvm::StringRef t) {
   return t == "StringView";
 }
@@ -744,7 +776,6 @@ std::string stripNullish(llvm::StringRef t) {
 }
 
 bool isValueType(llvm::StringRef t, const HirProgram &prog) {
-  if (isSimdMathValueType(t)) return true;
   if (const auto *td = prog.findType(t)) {
     return td->kind == "value" || td->kind == "component";
   }

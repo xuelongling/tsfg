@@ -1,53 +1,14 @@
 // SPDX-License-Identifier: MIT
 // Embedded Official tsfg Core Prelude & Windows x64 Frontend Configuration.
-// Removes any runtime dependency on `tests/r03/common-program-positive.json` so `tsfgc`
-// operates cleanly inside standalone Windows x64 SDK distributions.
+// Mirrors `compiler/stdlib/tsfg-prelude.d.ts` directly so standalone SDK
+// distributions stay in exact parity with `tsfg-frontend --tsfg-prelude-v1`.
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { WINDOWS_X64_TARGET } from '../tsfg-identity.mjs';
 
-export const TSFG_PRELUDE_VIRTUAL_PATH = '/src/minimal-arrays-v8.d.ts';
+export const TSFG_PRELUDE_VIRTUAL_PATH = '/src/tsfg-prelude.d.ts';
 
-export const TSFG_PRELUDE_DTS = [
-  '// SPDX-License-Identifier: MIT',
-  'interface Object {}',
-  'interface Function {}',
-  'interface CallableFunction {}',
-  'interface NewableFunction {}',
-  'interface IArguments {}',
-  'interface String {}',
-  'interface Number {}',
-  'interface Boolean {}',
-  'interface RegExp {}',
-  'interface Array<T> { [n: number]: T; length: number; }',
-  'type i8 = number;',
-  'type i16 = number;',
-  'type i32 = number;',
-  'type i64 = number;',
-  'type isize = number;',
-  'type u8 = number;',
-  'type u16 = number;',
-  'type u32 = number;',
-  'type u64 = number;',
-  'type usize = number;',
-  'type f32 = number;',
-  'type f64 = number;',
-  'type bool = boolean;',
-  'interface ReadSpan<T> { readonly [n: number]: T; readonly length: u32; }',
-  'declare function readSpan<T>(owner: T[], start: u32, length: u32): ReadSpan<T>;',
-  'interface ClassDecoratorContext<C> {',
-  '  readonly kind: "class";',
-  '  readonly name: string | undefined;',
-  '  addInitializer(initializer: (this: C) => void): void;',
-  '}',
-  'declare function tsfgValue<C>(target: C, context: ClassDecoratorContext<C>): void;',
-  'declare function tsfgComponent<C>(target: C, context: ClassDecoratorContext<C>): void;',
-  'declare function no_alloc<F>(target: F, context?: unknown): void;',
-  'declare function no_gc<F>(target: F, context?: unknown): void;',
-  'declare function no_host_io<F>(target: F, context?: unknown): void;',
-  'declare function must_use<F>(target: F, context?: unknown): void;',
-  'declare function assertNever(value: never, message?: string): never;',
-  '',
-].join('\n');
+export const TSFG_PRELUDE_DTS = readFileSync(new URL('./tsfg-prelude.d.ts', import.meta.url), 'utf8');
 
 export const TSFG_PRELUDE_SHA256 = createHash('sha256')
   .update(Buffer.from(TSFG_PRELUDE_DTS, 'utf8'))
@@ -55,7 +16,7 @@ export const TSFG_PRELUDE_SHA256 = createHash('sha256')
 
 export const TSFG_FRONTEND_DECLARATIONS = Object.freeze({
   paths: [TSFG_PRELUDE_VIRTUAL_PATH],
-  version: 'minimal-arrays-v8',
+  version: 'tsfg-prelude-v1',
 });
 
 export const TSFG_FRONTEND_CONFIG = Object.freeze({

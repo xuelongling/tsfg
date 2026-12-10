@@ -11,6 +11,7 @@ const super_mod = @import("superinstructions.zig");
 const dispatch_numeric = @import("dispatch-numeric.zig");
 const dispatch_objects = @import("dispatch-objects.zig");
 const dispatch_collections = @import("dispatch-collections.zig");
+const dispatch_scratch_vec = @import("dispatch-scratch-vec.zig");
 
 pub const DEFAULT_REG_STACK_SLOTS = types.DEFAULT_REG_STACK_SLOTS;
 const HotPatchError = types.HotPatchError;
@@ -55,6 +56,9 @@ pub const VmInstance = struct {
 
     // Frame-scoped active Span/ReadSpan borrow stack (auto-released on return, throw, and trap!)
     active_borrows: std.ArrayListUnmanaged(?*gc_mod.GcObject) = .empty,
+
+    // Frame-scoped active ByteReader/ByteWriter cursor stack (auto-released on return, throw, and trap!)
+    active_byte_views: std.ArrayListUnmanaged(rt_mod.TsfgVal) = .empty,
 
     // Registered ECS chunk contexts for v3 `ecs_col_get` / `ecs_col_set`
     ecs_chunks: std.ArrayListUnmanaged(*const EcsChunkContext) = .empty,
@@ -191,6 +195,7 @@ pub const VmInstance = struct {
     }
 
     fn deinitInternal(self: *VmInstance) void {
+        self.releaseFrameByteViews(0);
         self.releaseFrameBorrows(0);
         if (self.hook_attached) {
             self.rt.gc.unregisterHandleHook(self);
@@ -211,6 +216,7 @@ pub const VmInstance = struct {
         }
         self.owned_patch_mods.deinit(self.rt.allocator);
         self.active_borrows.deinit(self.rt.allocator);
+        self.active_byte_views.deinit(self.rt.allocator);
         self.ecs_chunks.deinit(self.rt.allocator);
         self.rt.allocator.free(self.reg_stack);
         self.rt.allocator.free(self.globals);
@@ -256,6 +262,13 @@ pub const VmInstance = struct {
             if (self.active_borrows.pop().?) |sp| {
                 rt_mod.R06Runtime.spanRelease(sp);
             }
+        }
+    }
+
+    fn releaseFrameByteViews(self: *VmInstance, mark: usize) void {
+        while (self.active_byte_views.items.len > mark) {
+            const cv = self.active_byte_views.pop().?;
+            rt_mod.binary_codec.byteViewRelease(self.rt, cv);
         }
     }
 
@@ -328,8 +341,14 @@ pub const VmInstance = struct {
         const t0 = self.rt.trace.beginScope();
         defer self.rt.trace.endScope(t0, "vm", "vm_call", @intCast(fn_idx));
 
+        const gc_before = self.rt.gc.next_id;
         const rv = self.execFunction(fn_idx, arguments);
-        if (self.failed) return self.fail_outcome;
+        const gc_delta = self.rt.gc.next_id -| gc_before;
+        if (self.failed) {
+            var out = self.fail_outcome;
+            out.gc_alloc_delta = gc_delta;
+            return out;
+        }
         if (self.exc_active) {
             return .{
                 .status = .managed_exception,
@@ -338,6 +357,7 @@ pub const VmInstance = struct {
                 .fuel_remaining = self.fuel,
                 .fuel_consumed = self.fuel_consumed,
                 .instructions_executed = self.phys_ops,
+                .gc_alloc_delta = gc_delta,
             };
         }
         if (rv.tag == .string) {
@@ -357,6 +377,7 @@ pub const VmInstance = struct {
             .fuel_remaining = self.fuel,
             .fuel_consumed = self.fuel_consumed,
             .instructions_executed = self.phys_ops,
+            .gc_alloc_delta = gc_delta,
         };
     }
 
@@ -662,9 +683,11 @@ pub const VmInstance = struct {
             }
         }
 
-        // Frame-scoped Span/ReadSpan borrow cleanup: ALWAYS runs on return, exception unwind, AND trap! (ADR-0017/0020)
+        // Frame-scoped Span/ReadSpan & ByteReader/ByteWriter cleanup: ALWAYS runs on return, exception unwind, AND trap!
         const borrow_mark = self.active_borrows.items.len;
+        const byte_view_mark = self.active_byte_views.items.len;
         defer self.releaseFrameBorrows(borrow_mark);
+        defer self.releaseFrameByteViews(byte_view_mark);
 
         for (0..@min(args.len, func.param_count)) |i| regs[i] = args[i];
 
@@ -1027,6 +1050,9 @@ pub const VmInstance = struct {
                 },
                 .const_str, .str_len, .str_concat, .str_slice, .str_char_code_at, .str_view, .str_view_len, .str_view_byte_at, .collection_entries, .str_to_string, .str_to_case, .console_log, .typeof_op, .instanceof_op, .env_new, .env_get, .env_set, .map_new, .map_get, .map_set, .map_has, .map_delete, .map_size, .set_new, .set_add, .set_has, .set_delete, .set_size => {
                     if (dispatch_collections.execCollectionOp(self, active_mod, regs, ins, op_e, func.predecoded.spanAt(use_fused, pc, 0), &pc)) |ret| return ret;
+                },
+                .scratch_mark, .scratch_rewind, .scratch_alloc_span, .scratch_alloc_read_span, .scratch_span_len, .scratch_span_get, .scratch_span_set, .vec_op, .vec_field_get, .byte_view_new, .byte_view_release, .byte_op => {
+                    if (dispatch_scratch_vec.execScratchVecOp(self, regs, ins, op_e, func.predecoded.spanAt(use_fused, pc, 0), &pc)) |ret| return ret;
                 },
                 else => {
                     if (dispatch_numeric.execNumericOp(self, active_mod, regs, ins, op_e, func.predecoded.spanAt(use_fused, pc, 0), &pc)) |ret| return ret;

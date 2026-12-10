@@ -708,3 +708,102 @@ test "E5 C-ABI tsfg_ecs_* dynamic world, change_tick, deterministic CommandBuffe
     try std.testing.expectEqualSlices(u8, &digest1, &digest2);
 }
 
+test "E1/E2 C-ABI scratch/vec/byte bridge, ABI v1 tail, exception-safe rewind, and zero GenGc" {
+    const alloc = std.testing.allocator;
+    const schema = "sha256:11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 16 * 1024, 1, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+
+    try std.testing.expectEqual(@as(u32, 1), tsfg_runtime_abi_version());
+    try std.testing.expectEqual(@as(u32, 1), rt.HOST_API_TABLE.abi_version);
+    tsfg_rt_reset_call(h, 100000, 64);
+
+    const gc_before = rt.tsfg_rt_gc_alloc_count(h);
+    const vec_math = core_rt.vec_math;
+    const bc = core_rt.binary_codec;
+
+    // 1. 1,000 iterations of nested scratch + vec + byte codec via HOST_API_TABLE -> zero GenGc allocs!
+    for (0..1000) |iter| {
+        const mk = rt.HOST_API_TABLE.scratch_mark_gen(h);
+        const sh = rt.HOST_API_TABLE.scratch_alloc_span_h(h, core_rt.values.SCRATCH_ELEM_U8, 16, 1);
+        try std.testing.expect(sh != 0);
+        try std.testing.expectEqual(@as(u32, 16), rt.HOST_API_TABLE.scratch_span_len_h(h, sh));
+
+        const span_v = TsfgVal{ .tag = core_rt.TAG_SCRATCH_SPAN, .payload = sh };
+        var bw = TsfgVal.undef();
+        rt.HOST_API_TABLE.byte_view_new(h, &span_v, 1, &bw);
+
+        const f_iter: f32 = @floatFromInt(iter % 32);
+        const v_args = [_]TsfgVal{
+            TsfgVal.fromF32Bits(@bitCast(f_iter)),
+            TsfgVal.fromF32Bits(@bitCast(@as(f32, 2.5))),
+            TsfgVal.fromF32Bits(@bitCast(@as(f32, -1.25))),
+            TsfgVal.fromF32Bits(@bitCast(@as(f32, 1.0))),
+        };
+        var v4 = TsfgVal.undef();
+        rt.HOST_API_TABLE.vec_op(h, vec_math.VEC_OP_VEC4F, &v_args, 4, &v4);
+        var vx = TsfgVal.undef();
+        rt.HOST_API_TABLE.vec_field_get(h, vec_math.VEC_KIND_VEC4F, 0, &v4, &vx);
+
+        var dummy = TsfgVal.undef();
+        rt.HOST_API_TABLE.byte_op(h, bc.BYTE_OP_WRITE_F32_LE, &bw, &vx, &dummy);
+        rt.HOST_API_TABLE.byte_view_release(h, &bw);
+
+        var br = TsfgVal.undef();
+        rt.HOST_API_TABLE.byte_view_new(h, &span_v, 0, &br);
+        var read_back = TsfgVal.undef();
+        rt.HOST_API_TABLE.byte_op(h, bc.BYTE_OP_READ_F32_LE, &br, &dummy, &read_back);
+        rt.HOST_API_TABLE.byte_view_release(h, &br);
+        try std.testing.expectEqual(@as(u32, @bitCast(vx.asF32())), @as(u32, @bitCast(read_back.asF32())));
+
+        try std.testing.expectEqual(TRAP_NONE, rt.HOST_API_TABLE.scratch_rewind_gen(h, mk));
+    }
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+    try std.testing.expectEqual(gc_before, rt.tsfg_rt_gc_alloc_count(h));
+    try std.testing.expectEqual(@as(usize, 0), tsfg_rt_arena_used_bytes(h));
+
+    // 2. Exception-safe rewind: even when a managed exception is active (`has_exc = true`), scratch_rewind_gen rewinds cleanly!
+    const mk_exc = rt.tsfg_rt_scratch_mark_gen(h);
+    _ = rt.tsfg_rt_scratch_alloc_span_h(h, core_rt.values.SCRATCH_ELEM_I32, 64, 1);
+    try std.testing.expect(tsfg_rt_arena_used_bytes(h) >= 256);
+    rt.tsfg_rt_throw(h, TsfgVal.fromI32(999));
+    try std.testing.expectEqual(@as(i32, 1), rt.tsfg_rt_has_exc(h));
+    try std.testing.expectEqual(TRAP_NONE, rt.tsfg_rt_scratch_rewind_gen(h, mk_exc));
+    try std.testing.expectEqual(@as(usize, 0), tsfg_rt_arena_used_bytes(h));
+    try std.testing.expectEqual(@as(i32, 999), rt.tsfg_rt_take_exc(h).asI32());
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+
+    // 3. C-ABI OOB ByteWriter MUST set TRAP_BOUNDS with ZERO partial writes and unchanged offset!
+    const mk_oob = rt.tsfg_rt_scratch_mark_gen(h);
+    const sh_oob = rt.tsfg_rt_scratch_alloc_span_h(h, core_rt.values.SCRATCH_ELEM_U8, 6, 1);
+    const sent = TsfgVal.fromU32(0xAA);
+    rt.tsfg_rt_scratch_span_set_h(h, sh_oob, 4, &sent);
+    rt.tsfg_rt_scratch_span_set_h(h, sh_oob, 5, &sent);
+    const sp_oob_val = TsfgVal{ .tag = core_rt.TAG_SCRATCH_SPAN, .payload = sh_oob };
+    var bw_oob = TsfgVal.undef();
+    rt.tsfg_rt_byte_view_new(h, &sp_oob_val, 1, &bw_oob);
+    var out_d = TsfgVal.undef();
+    const w1 = TsfgVal.fromU32(0x12345678);
+    rt.tsfg_rt_byte_op(h, bc.BYTE_OP_WRITE_U32_LE, &bw_oob, &w1, &out_d);
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+    // Only 2 bytes left -> writeU32LE traps TRAP_BOUNDS and leaves sentinel bytes 0xAA intact!
+    const w2 = TsfgVal.fromU32(0x99887766);
+    rt.tsfg_rt_byte_op(h, bc.BYTE_OP_WRITE_U32_LE, &bw_oob, &w2, &out_d);
+    try std.testing.expectEqual(TRAP_BOUNDS, tsfg_rt_get_trap(h));
+    // Clear trap to inspect sentinel bytes and offset
+    tsfg_rt_reset_call(h, 100000, 64);
+    var b4 = TsfgVal.undef();
+    var b5 = TsfgVal.undef();
+    var off_v = TsfgVal.undef();
+    rt.tsfg_rt_scratch_span_get_h(h, sh_oob, 4, &b4);
+    rt.tsfg_rt_scratch_span_get_h(h, sh_oob, 5, &b5);
+    rt.tsfg_rt_byte_op(h, bc.BYTE_OP_OFFSET, &bw_oob, &out_d, &off_v);
+    try std.testing.expectEqual(@as(u32, 0xAA), b4.asU32());
+    try std.testing.expectEqual(@as(u32, 0xAA), b5.asU32());
+    try std.testing.expectEqual(@as(u32, 4), off_v.asU32());
+    rt.tsfg_rt_byte_view_release(h, &bw_oob);
+    try std.testing.expectEqual(TRAP_NONE, rt.tsfg_rt_scratch_rewind_gen(h, mk_oob));
+    try std.testing.expectEqual(@as(usize, 0), tsfg_rt_arena_used_bytes(h));
+}
+

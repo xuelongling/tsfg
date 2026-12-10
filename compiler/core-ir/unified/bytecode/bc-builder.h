@@ -193,6 +193,18 @@ enum Op : uint8_t {
   OP_STR_VIEW_BYTE_AT = 157,
   OP_COLLECTION_ENTRIES = 158,
   OP_F16_ROUND = 159,
+  OP_SCRATCH_MARK = 160,
+  OP_SCRATCH_REWIND = 161,
+  OP_SCRATCH_ALLOC_SPAN = 162,
+  OP_SCRATCH_ALLOC_READ_SPAN = 163,
+  OP_SCRATCH_SPAN_LEN = 164,
+  OP_SCRATCH_SPAN_GET = 165,
+  OP_SCRATCH_SPAN_SET = 166,
+  OP_VEC_OP = 167,
+  OP_VEC_FIELD_GET = 168,
+  OP_BYTE_VIEW_NEW = 169,
+  OP_BYTE_VIEW_RELEASE = 170,
+  OP_BYTE_OP = 171,
 };
 
 struct RawOp {
@@ -253,6 +265,7 @@ struct LoopTarget {
 struct ActiveFinally {
   const std::vector<HirStmt> *stmts = nullptr;
   size_t scopeDepthAtTry = 1;
+  uint16_t scratchMarkReg = 0xFFFF;
 };
 
 // Binary encoding, scalar conversion, math, type query & CFG verification helpers (`bc-encode-tbc.cpp`).
@@ -338,6 +351,8 @@ struct FnCompiler {
   std::map<std::string, std::string> localTypes;
   std::vector<std::vector<uint16_t>> spanScopes;
   std::vector<std::vector<uint16_t>> tryOwnedSpansStack;
+  std::vector<std::vector<uint16_t>> byteViewScopes;
+  std::vector<std::vector<uint16_t>> tryOwnedByteViewsStack;
   std::vector<size_t> tryScopeDepthStack;
   std::vector<LoopTarget> loopStack;
   std::vector<std::string> pendingContinueLabels;
@@ -375,6 +390,7 @@ struct FnCompiler {
   void emitIntTagWrapIfNeeded(uint16_t reg, llvm::StringRef type, const HirSpan &sp);
   void emitSubIntWrapIfNeeded(uint16_t reg, llvm::StringRef type, const HirSpan &sp);
   void emitReleaseSpansList(const std::vector<uint16_t> &regs, const HirSpan &sp);
+  void emitReleaseByteViewsList(const std::vector<uint16_t> &regs, const HirSpan &sp);
   void emitReleaseSpansDownTo(size_t targetScopeDepth, const HirSpan &sp);
   void emitSpanReleases(const HirSpan &sp);
   std::pair<size_t, size_t> emitOptNullCheck(uint16_t recvReg, const HirSpan &sp);

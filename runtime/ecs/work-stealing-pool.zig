@@ -7,7 +7,6 @@ const values = @import("../core/values.zig");
 pub const ValueArena = values.ValueArena;
 pub const DEFAULT_WORKER_SCRATCH_BYTES: usize = 64 * 1024;
 
-threadlocal var tls_current_worker_arena: ?*ValueArena = null;
 threadlocal var tls_current_worker_id: usize = 0;
 
 pub const CancelToken = struct {
@@ -233,7 +232,7 @@ pub const PersistentThreadPool = struct {
     }
 
     pub fn currentWorkerArena() ?*ValueArena {
-        return tls_current_worker_arena;
+        return values.currentWorkerArena();
     }
 
     pub fn currentWorkerId() usize {
@@ -250,12 +249,11 @@ pub const PersistentThreadPool = struct {
         const n_active = self.current_n_workers;
         if (id >= n_active) return;
         const arena = &self.worker_arenas[id];
-        const prev_tls = tls_current_worker_arena;
+        const prev_tls = values.setCurrentWorkerArena(arena);
         const prev_wid = tls_current_worker_id;
-        tls_current_worker_arena = arena;
         tls_current_worker_id = id;
         defer {
-            tls_current_worker_arena = prev_tls;
+            _ = values.setCurrentWorkerArena(prev_tls);
             tls_current_worker_id = prev_wid;
         }
         while (true) {
@@ -347,12 +345,11 @@ pub const PersistentThreadPool = struct {
         if (self.deterministic or self.worker_count == 1) {
             var stats = JobStats{ .distinct_workers = 1, .deterministic = true };
             const arena = &self.worker_arenas[0];
-            const prev_tls = tls_current_worker_arena;
+            const prev_tls = values.setCurrentWorkerArena(arena);
             const prev_wid = tls_current_worker_id;
-            tls_current_worker_arena = arena;
             tls_current_worker_id = 0;
             defer {
-                tls_current_worker_arena = prev_tls;
+                _ = values.setCurrentWorkerArena(prev_tls);
                 tls_current_worker_id = prev_wid;
             }
             for (0..task_count) |i| {

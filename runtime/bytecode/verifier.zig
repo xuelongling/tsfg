@@ -53,7 +53,7 @@ const Cursor = struct {
 fn isDiskOpcode(raw: u8, ver: u32) bool {
     if (ver >= VERSION_V3) {
         return switch (raw) {
-            0...7, 10...159 => true,
+            0...7, 10...171 => true,
             else => false,
         };
     }
@@ -508,8 +508,38 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                     if (ins.a >= reg_count or ins.b >= reg_count) return error.InvalidRegister;
                 },
                 .nop, .gc_safepoint, .unreachable_trap => {},
-                .const_i32, .const_u32, .const_f32, .const_bool, .const_undef, .const_null, .catch_take, .map_new, .set_new => {
+                .const_i32, .const_u32, .const_f32, .const_bool, .const_undef, .const_null, .catch_take, .map_new, .set_new, .scratch_mark => {
                     if (ins.dst >= reg_count) return error.InvalidRegister;
+                },
+                .scratch_alloc_span => {
+                    if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
+                    if (ins.b > 13 or (ins.imm32 != 0 and ins.imm32 != 1)) return error.InvalidOpcode;
+                },
+                .scratch_alloc_read_span => {
+                    if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
+                    if (ins.b > 13) return error.InvalidOpcode;
+                },
+                .vec_op => {
+                    if (ins.dst >= reg_count) return error.InvalidRegister;
+                    if (ins.b > 8 or @as(u32, ins.a) + @as(u32, ins.b) > reg_count) return error.InvalidRegister;
+                    const raw_op: u32 = @bitCast(ins.imm32);
+                    const base_op = raw_op & 0xFF;
+                    const vec_kind = (raw_op >> 8) & 0xFF;
+                    if (base_op > 24 or vec_kind > 4) return error.InvalidOpcode;
+                },
+                .vec_field_get => {
+                    if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
+                    if (ins.b > 3 or ins.imm32 < 0 or ins.imm32 > 4) return error.InvalidOpcode;
+                },
+                .byte_view_new => {
+                    if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
+                    if (ins.b > 1) return error.InvalidOpcode;
+                },
+                .byte_op => {
+                    if (ins.a >= reg_count) return error.InvalidRegister;
+                    if (ins.dst != 0xFFFF and ins.dst >= reg_count) return error.InvalidRegister;
+                    if (ins.b != 0xFFFF and ins.b >= reg_count) return error.InvalidRegister;
+                    if (ins.imm32 < 0 or ins.imm32 > 38) return error.InvalidOpcode;
                 },
                 .mov,
                 .neg_i32,
@@ -535,6 +565,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                 .f16_round,
                 .typeof_op,
                 .instanceof_op,
+                .scratch_span_len,
                 => {
                     if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
                 },
@@ -544,7 +575,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                     if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
                     if (ins.imm32 != 0 and ins.imm32 != 1) return error.InvalidOpcode;
                 },
-                .throw_exc, .span_release, .mark_uninit, .mark_init, .check_init, .console_log => {
+                .throw_exc, .span_release, .mark_uninit, .mark_init, .check_init, .console_log, .scratch_rewind, .byte_view_release => {
                     if (ins.a >= reg_count) return error.InvalidRegister;
                 },
                 .new_obj => {

@@ -248,7 +248,7 @@ pub fn main(init: std.process.Init) !void {
         try init_fids.append(allocator, mod.functions[ii].function_id);
     }
 
-    const rt = try rt_mod.R06Runtime.create(allocator, 32 * 1024 * 1024, 256 * 1024);
+    const rt = try rt_mod.R06Runtime.create(allocator, 32 * 1024 * 1024, 65536);
     defer rt.destroy();
     if (profile_trace) rt.trace.setEnabled(true);
 
@@ -388,7 +388,7 @@ pub fn main(init: std.process.Init) !void {
     const ps_run = mod.predecode_stats;
     try out.print(
         allocator,
-        "\",\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"sourceStart\":{d},\"sourceEnd\":{d},\"gcAllocCount\":{d},\"gcMinorCollections\":{d},\"gcMajorCollections\":{d},\"gcLiveBytes\":{d},\"predecodeBytes\":{d},\"hotUnfusedBytes\":{d},\"hotFusedBytes\":{d},\"coldSideTableBytes\":{d},\"fusedSuperinstructions\":{d}",
+        "\",\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"sourceStart\":{d},\"sourceEnd\":{d},\"gcAllocCount\":{d},\"gcAllocDelta\":{d},\"gcMinorCollections\":{d},\"gcMajorCollections\":{d},\"gcLiveBytes\":{d},\"arenaUsedBytes\":{d},\"arenaPeakBytes\":{d},\"predecodeBytes\":{d},\"hotUnfusedBytes\":{d},\"hotFusedBytes\":{d},\"coldSideTableBytes\":{d},\"fusedSuperinstructions\":{d}",
         .{
             res.code,
             res.fuel_consumed,
@@ -396,9 +396,12 @@ pub fn main(init: std.process.Init) !void {
             res.source_start,
             res.source_end,
             gc_allocs_run,
+            res.gc_alloc_delta,
             rt.gc.stats.minor_collections,
             rt.gc.stats.major_collections,
             rt.gc.stats.live_bytes,
+            rt.activeArena().usedBytes(),
+            rt.activeArena().peakBytes(),
             ps_run.total_predecode_bytes,
             ps_run.hot_unfused_bytes,
             ps_run.hot_fused_bytes,

@@ -76,6 +76,10 @@ const SDK_USER_DOC_FILES = [
 ];
 
 const REQUIRED_RUNTIME_VM_SOURCES = [
+  'runtime/core/vec-math.zig',
+  'runtime/core/binary-codec.zig',
+  'runtime/c-abi/vec-binary-abi.zig',
+  'runtime/vm/dispatch-scratch-vec.zig',
   'runtime/vm/dispatch-super.zig',
   'runtime/vm/predecode.zig',
   'runtime/vm/superinstructions.zig',

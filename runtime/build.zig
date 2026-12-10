@@ -132,6 +132,10 @@ pub fn build(b: *std.Build) void {
     //   - vm/dispatch-super.zig, vm/predecode.zig, vm/superinstructions.zig
     //   - gpu/shared-atomics.zig, gpu/ecs-gpu-bridge.zig
     const registered_runtime_sources = [_][]const u8{
+        "core/vec-math.zig",
+        "core/binary-codec.zig",
+        "c-abi/vec-binary-abi.zig",
+        "vm/dispatch-scratch-vec.zig",
         "vm/dispatch-super.zig",
         "vm/predecode.zig",
         "vm/superinstructions.zig",

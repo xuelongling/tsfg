@@ -108,7 +108,8 @@ set(_tsfg_core_libraries
 add_library(tsfg-core-common OBJECT ${_tsfg_core_common})
 target_include_directories(tsfg-core-common
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
-  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unified/aot"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/unified"
+          "${CMAKE_CURRENT_SOURCE_DIR}/unified/aot"
           "${CMAKE_CURRENT_SOURCE_DIR}/unified/bytecode"
           "${CMAKE_CURRENT_SOURCE_DIR}/unified/spirv")
 target_link_libraries(tsfg-core-common PUBLIC ${_tsfg_core_libraries})

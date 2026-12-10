@@ -18,6 +18,7 @@ pub const profiler = @import("tsfg-profiler.zig");
 const c_eng = @import("c-abi/engine.zig");
 const c_coll = @import("c-abi/collections.zig");
 pub const c_ecs = @import("c-abi/ecs-abi.zig");
+const c_vb = @import("c-abi/vec-binary-abi.zig");
 
 comptime {
     _ = c_ecs;
@@ -353,6 +354,19 @@ pub export fn tsfg_rt_arena_peak_bytes(handle: ?*anyopaque) callconv(.c) usize {
 pub export fn tsfg_rt_arena_alloc_span(handle: ?*anyopaque, elem_tag: u16, len: u32, is_mut: u32) callconv(.c) TsfgScratchSpan { return c_eng.arenaAllocSpan(handle, elem_tag, len, is_mut); }
 pub export fn tsfg_rt_arena_span_get(handle: ?*anyopaque, span: TsfgScratchSpan, idx: u32) callconv(.c) TsfgVal { return c_eng.arenaSpanGet(handle, span, idx); }
 pub export fn tsfg_rt_arena_span_set(handle: ?*anyopaque, span: TsfgScratchSpan, idx: u32, val: TsfgVal) callconv(.c) void { c_eng.arenaSpanSet(handle, span, idx, val); }
+pub export fn tsfg_rt_gc_alloc_count(handle: ?*anyopaque) callconv(.c) u64 { return c_vb.gcAllocCount(handle); }
+pub export fn tsfg_rt_scratch_mark_gen(handle: ?*anyopaque) callconv(.c) u64 { return c_vb.scratchMarkGen(handle); }
+pub export fn tsfg_rt_scratch_rewind_gen(handle: ?*anyopaque, mark_gen: u64) callconv(.c) i32 { return c_vb.scratchRewindGen(handle, mark_gen); }
+pub export fn tsfg_rt_scratch_alloc_span_h(handle: ?*anyopaque, elem_kind: u32, len: u32, is_mut: u32) callconv(.c) u64 { return c_vb.scratchAllocSpanH(handle, elem_kind, len, is_mut); }
+pub export fn tsfg_rt_scratch_alloc_read_span_h(handle: ?*anyopaque, elem_kind: u32, src: ?*const TsfgVal) callconv(.c) u64 { return c_vb.scratchAllocReadSpanH(handle, elem_kind, src); }
+pub export fn tsfg_rt_scratch_span_len_h(handle: ?*anyopaque, span_h: u64) callconv(.c) u32 { return c_vb.scratchSpanLenH(handle, span_h); }
+pub export fn tsfg_rt_scratch_span_get_h(handle: ?*anyopaque, span_h: u64, idx: u32, out_val: ?*TsfgVal) callconv(.c) void { c_vb.scratchSpanGetH(handle, span_h, idx, out_val); }
+pub export fn tsfg_rt_scratch_span_set_h(handle: ?*anyopaque, span_h: u64, idx: u32, val: ?*const TsfgVal) callconv(.c) void { c_vb.scratchSpanSetH(handle, span_h, idx, val); }
+pub export fn tsfg_rt_vec_op(handle: ?*anyopaque, op_code: u32, args: ?[*]const TsfgVal, argc: u32, out_val: ?*TsfgVal) callconv(.c) void { c_vb.vecOp(handle, op_code, args, argc, out_val); }
+pub export fn tsfg_rt_vec_field_get(handle: ?*anyopaque, vec_kind: u32, field_idx: u32, vec_val: ?*const TsfgVal, out_val: ?*TsfgVal) callconv(.c) void { c_vb.vecFieldGet(handle, vec_kind, field_idx, vec_val, out_val); }
+pub export fn tsfg_rt_byte_view_new(handle: ?*anyopaque, view: ?*const TsfgVal, is_writer: u32, out_val: ?*TsfgVal) callconv(.c) void { c_vb.byteViewNew(handle, view, is_writer, out_val); }
+pub export fn tsfg_rt_byte_view_release(handle: ?*anyopaque, cursor: ?*const TsfgVal) callconv(.c) void { c_vb.byteViewRelease(handle, cursor); }
+pub export fn tsfg_rt_byte_op(handle: ?*anyopaque, op_code: u32, cursor: ?*const TsfgVal, arg: ?*const TsfgVal, out_val: ?*TsfgVal) callconv(.c) void { c_vb.byteOp(handle, op_code, cursor, arg, out_val); }
 
 pub const HOST_API_TABLE = TsfgHostApi{
     .abi_version = core_rt.TSFG_HOST_API_ABI_VERSION,
@@ -442,6 +456,18 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .span_is_mutable = &tsfg_rt_span_is_mutable,
     .span_get_unchecked = &tsfg_rt_span_get_unchecked,
     .span_set_unchecked = &tsfg_rt_span_set_unchecked,
+    .scratch_mark_gen = &tsfg_rt_scratch_mark_gen,
+    .scratch_rewind_gen = &tsfg_rt_scratch_rewind_gen,
+    .scratch_alloc_span_h = &tsfg_rt_scratch_alloc_span_h,
+    .scratch_alloc_read_span_h = &tsfg_rt_scratch_alloc_read_span_h,
+    .scratch_span_len_h = &tsfg_rt_scratch_span_len_h,
+    .scratch_span_get_h = &tsfg_rt_scratch_span_get_h,
+    .scratch_span_set_h = &tsfg_rt_scratch_span_set_h,
+    .vec_op = &tsfg_rt_vec_op,
+    .vec_field_get = &tsfg_rt_vec_field_get,
+    .byte_view_new = &tsfg_rt_byte_view_new,
+    .byte_view_release = &tsfg_rt_byte_view_release,
+    .byte_op = &tsfg_rt_byte_op,
 };
 
 // ============================================================================

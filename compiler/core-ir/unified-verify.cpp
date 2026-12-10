@@ -2,6 +2,7 @@
 #include "unified-verify.h"
 #include "unified/ecs-v2-verify.h"
 #include "unified/spirv/spirv-shared-atomics.h"
+#include "unified/verify-scratch-vec.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/LLVMContext.h"
@@ -38,12 +39,10 @@ bool isStructurallyMutatingArrOp(llvm::StringRef op) {
 }
 
 bool isNonEscapingViewType(llvm::StringRef t) {
-  if (isSpanType(t) || isStringViewType(t)) return true;
-  if (isUnionType(t)) {
-    std::string stripped = stripNullish(t);
-    if (isSpanType(stripped) || isStringViewType(stripped)) return true;
-  }
-  return false;
+  auto check = [](llvm::StringRef s) {
+    return isSpanType(s) || isStringViewType(s) || isScratchSpanType(s) || isScratchArenaType(s) || isByteViewType(s);
+  };
+  return check(t) || (isUnionType(t) && check(stripNullish(t)));
 }
 
 bool isAbiSafeType(llvm::StringRef rawType, const HirProgram &prog, std::set<std::string> &visiting,
@@ -51,7 +50,7 @@ bool isAbiSafeType(llvm::StringRef rawType, const HirProgram &prog, std::set<std
   llvm::StringRef t = rawType.trim();
   if (t.empty() || t == "void") return true;
   if (isScalarType(t) && t != "undefined" && t != "null") return true;
-  if (isHandleType(t) || isStringViewType(t)) return true;
+  if (isHandleType(t) || isStringViewType(t) || isVecMathType(t)) return true;
   if (isReadSpanType(t)) {
     std::string elem = unwrapGenericArg(t, "ReadSpan<");
     return isAbiSafeType(elem, prog, visiting, reasonOut);
@@ -443,7 +442,7 @@ struct BorrowVerifier {
         for (const auto &fs : s.finallyBody) collectStmtUses(fs, catchLive);
         checkStmtList(s.catchBody, catchLive);
         checkStmtList(s.finallyBody, after);
-      } else if (s.kind == "block" || s.kind == "labeled") {
+      } else if (s.kind == "block" || s.kind == "labeled" || s.kind == "scratch_scope") {
         checkStmtList(s.body, after);
       }
     }
@@ -678,6 +677,7 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
     }
   }
 
+  verifyScratchVecProgram(prog, diags);
   return diags.empty();
 }
 
@@ -721,6 +721,7 @@ bool computeHirAbiReport(const HirProgram &prog, llvm::StringRef tripleIn,
     llvm::StringRef t = typeName.trim();
     if (t.empty()) return nullptr;
     if (auto *s = mapScalarToLlvmType(t, ctx, dl)) return s;
+    if (auto *vt = mapVecMathToLlvmType(t, ctx)) return vt;
     if (isHandleType(t)) {
       auto *i32 = llvm::Type::getInt32Ty(ctx);
       return llvm::StructType::get(ctx, {i32, i32}, false);

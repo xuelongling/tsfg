@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "aot-module-ctx.h"
+#include "aot-vec-scratch.h"
 
 namespace tsfg::unified::aot {
 
@@ -215,6 +216,9 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
         auto l = mb.callRet("tsfg_rt_string_len", mb.i32Ty, {mb.payToPtr(recv.pay)});
         return {mb.cI16(TAG_I32), mb.i32ToPay(l)};
       }
+      if (e->name == "length" && isScratchSpanType(recvBaseTy)) {
+        return {mb.cI16(TAG_U32), mb.i32ToPay(lowerScratchSpanLen(*this, recv))};
+      }
       if (e->name == "length" && isSpanType(recvBaseTy)) {
         auto l = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, mb.payToPtr(recv.pay)});
         emitCheckTrapOrExc();
@@ -223,6 +227,10 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       if (e->name == "length" && isArrayType(recvBaseTy)) {
         auto l = mb.callRet("tsfg_rt_array_len", mb.i32Ty, {mb.payToPtr(recv.pay)});
         return {mb.cI16(TAG_U32), mb.i32ToPay(l)};
+      }
+      BoxedVal vecFieldOut;
+      if (tryLowerVecFieldGet(*this, e, recv, recvBaseTy, vecFieldOut)) {
+        return vecFieldOut;
       }
       if (!e->target.empty()) {
         auto fit = mb.fnIdxById.find(e->target);
@@ -427,7 +435,11 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       LocalSlot recvSlot;
       recvSlot = rootVal(recv);
       BoxedVal idx = lowerExpr(idxExpr);
+      if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
       recv = loadSlot(recvSlot);
+      if (isScratchSpanType(recvBaseTy)) {
+        return lowerScratchSpanGet(*this, recv, idx);
+      }
       auto idx32 = mb.payToI32(idx.pay);
       if (recvBaseTy == "string") {
         return emitStringIndexBoundsChecked(recv, idx32);
@@ -446,6 +458,9 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
   }
 
   if (e->kind == "elem_set") {
+    if (e->receiver && isScratchSpanType(stripNullish(e->receiver->type))) {
+      return lowerScratchElemSet(*this, e);
+    }
     const HirExpr *idxExpr = !e->args.empty() ? e->args[0].get() : e->left.get();
     const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
     if (const auto *elided = findElidedViewAccess(e->receiver.get(), idxExpr)) {
@@ -959,6 +974,9 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
   if (e->kind == "map_op") return lowerMapOpExpr(e);
   if (e->kind == "set_op") return lowerSetOpExpr(e);
   if (e->kind == "math_op") return lowerMathOpExpr(e);
+  if (e->kind == "scratch_op") return lowerScratchOpExpr(*this, e);
+  if (e->kind == "vec_op") return lowerVecOpExpr(*this, e);
+  if (e->kind == "byte_op") return lowerByteOpExpr(*this, e);
 
   if (e->kind == "instanceof") {
     BoxedVal obj = lowerExpr(e->left.get());

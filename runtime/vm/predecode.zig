@@ -268,6 +268,7 @@ pub fn opReadsReg(ins: bc.DecodedOp, reg: u16) bool {
         .catch_take,
         .map_new,
         .set_new,
+        .scratch_mark,
         => false,
 
         .ret => ins.a != 0xFFFF and ins.a == reg,
@@ -313,7 +314,16 @@ pub fn opReadsReg(ins: bc.DecodedOp, reg: u16) bool {
         .mark_init,
         .check_init,
         .console_log,
+        .scratch_rewind,
+        .scratch_alloc_span,
+        .scratch_alloc_read_span,
+        .scratch_span_len,
+        .vec_field_get,
+        .byte_view_new,
+        .byte_view_release,
         => ins.a == reg,
+
+        .byte_op => ins.a == reg or (ins.b != 0xFFFF and ins.b == reg),
 
         .field_set, .env_set => ins.a == reg or ins.dst == reg,
 
@@ -321,13 +331,14 @@ pub fn opReadsReg(ins: bc.DecodedOp, reg: u16) bool {
         .span_set,
         .map_set,
         .ecs_col_set,
+        .scratch_span_set,
         => ins.a == reg or ins.b == reg or ins.dst == reg,
 
         .array_resize => ins.a == reg or ins.b == reg or (ins.dst != 0xFFFF and ins.dst == reg),
 
         .span_new, .span_mut_new, .str_slice => ins.a == reg or ins.b == reg or (ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) == reg),
 
-        .array_new, .call_direct, .call_method, .call_hot, .call_vtable => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + @as(u32, ins.b),
+        .array_new, .call_direct, .call_method, .call_hot, .call_vtable, .vec_op => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + @as(u32, ins.b),
 
         .call_indirect => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + 1 + @as(u32, ins.b),
 
@@ -411,6 +422,7 @@ pub fn opReadsReg(ins: bc.DecodedOp, reg: u16) bool {
         .ge_f32,
         .math_binary,
         .ecs_col_get,
+        .scratch_span_get,
         => ins.a == reg or ins.b == reg,
 
         else => true,
@@ -443,7 +455,11 @@ pub fn opKillsRegOnNormalFlow(ins: bc.DecodedOp, reg: u16) bool {
         .span_set,
         .ecs_col_set,
         .console_log,
+        .scratch_rewind,
+        .scratch_span_set,
+        .byte_view_release,
         => false,
+        .byte_op => ins.dst != 0xFFFF and ins.dst == reg,
         else => ins.dst == reg,
     };
 }
