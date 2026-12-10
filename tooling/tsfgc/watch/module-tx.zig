@@ -56,10 +56,53 @@ pub fn buildMigrateCommitJsonAlloc(allocator: std.mem.Allocator, new_snap: *cons
     return std.fmt.allocPrint(allocator, "{{\"op\":\"migrate_commit\",\"functions\":{s}}}", .{manifest});
 }
 
+pub fn buildMigrateRollbackJsonAlloc(allocator: std.mem.Allocator) ![]u8 {
+    return allocator.dupe(u8, "{\"op\":\"migrate_rollback\"}");
+}
+
 pub fn isRpcOk(allocator: std.mem.Allocator, resp_line: []const u8) bool {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp_line, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     const okv = parsed.value.object.get("ok") orelse return false;
     return okv == .bool and okv.bool;
+}
+
+pub fn extractRpcErrorAlloc(allocator: std.mem.Allocator, resp_line: []const u8) ![]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, resp_line, .{}) catch {
+        return allocator.dupe(u8, std.mem.trim(u8, resp_line, " \t\r\n"));
+    };
+    defer parsed.deinit();
+    if (parsed.value == .object) {
+        if (parsed.value.object.get("error")) |ev| {
+            if (ev == .string and ev.string.len > 0) {
+                if (parsed.value.object.get("reason")) |rv| {
+                    if (rv == .string and rv.string.len > 0) {
+                        return std.fmt.allocPrint(allocator, "{s} ({s})", .{ ev.string, rv.string });
+                    }
+                }
+                return allocator.dupe(u8, ev.string);
+            }
+        }
+    }
+    return allocator.dupe(u8, "runtime-rpc-rejected");
+}
+
+test "module-tx JSON builders and RPC error extraction" {
+    const alloc = std.testing.allocator;
+    const begin = try buildMigrateBeginJsonAlloc(alloc, "sha256:abc", 2);
+    defer alloc.free(begin);
+    try std.testing.expect(std.mem.indexOf(u8, begin, "\"op\":\"migrate_begin\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, begin, "\"toEpoch\":2") != null);
+
+    const rb = try buildMigrateRollbackJsonAlloc(alloc);
+    defer alloc.free(rb);
+    try std.testing.expectEqualStrings("{\"op\":\"migrate_rollback\"}", rb);
+
+    try std.testing.expect(isRpcOk(alloc, "{\"ok\":true,\"codeVersion\":2}"));
+    try std.testing.expect(!isRpcOk(alloc, "{\"ok\":false,\"error\":\"r09-signature-mismatch\"}"));
+
+    const err_s = try extractRpcErrorAlloc(alloc, "{\"ok\":false,\"error\":\"r09-target-mismatch\",\"reason\":\"TargetTripleMismatch\"}");
+    defer alloc.free(err_s);
+    try std.testing.expectEqualStrings("r09-target-mismatch (TargetTripleMismatch)", err_s);
 }
