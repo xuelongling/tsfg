@@ -37,6 +37,11 @@ tsfgc run examples/flagship-swarm-sim/src/main.ts --entry runZeroGcTileSimulatio
 # 3. Compile and run native AOT executable
 tsfgc aot examples/flagship-swarm-sim/src/main.ts --entry runSwarmSimulation --args 4096,20 --run
 
-# 4. Run full automated acceptance suite (100k x 60 frames, 1T vs 4T determinism, VM/AOT/GPU parity, hot-reload + tweak)
+# 4. Run built-in benchmarks and native SDK self-audit (zero Node.js required)
+tsfgc bench --json
+tsfgc audit --sdk .
+
+# 5. Source-repository full automated acceptance suite (100k x 60 frames, 1T vs 4T determinism, VM/AOT/GPU parity, hot-reload + tweak)
+# Run from a `tcfg` source checkout:
 node --test tests/acceptance/flagship-swarm-sim.test.mjs
 ```
