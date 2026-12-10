@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Cross-Platform Linux x86_64 GNU (`linux-x86_64-gnu`) Product SDK Packager:
-//   Cross-compiles native ELF64 x86-64 binaries (`tsfg-runtime`, `tsfg-vm`, `tsfg-frontend`)
-//   and static archive (`libtsfg_runtime.a`) directly from Windows or Linux,
-//   audits ELF64 headers & dynamic dependencies (zero LLVM/Clang/Go/Node/MLIR imports in runtime),
-//   and emits a self-contained Linux x64 SDK layout with SPDX 2.3 SBOM, SHA-256 manifest, and Ed25519 provenance.
+//   Cross-compiles native ELF64 x86-64 binaries (`tsfg-runtime`, `tsfg-vm`, `tsfg-frontend`),
+//   shared runtime (`libtsfg_runtime.so`), and static archive (`libtsfg_runtime.a`) directly from Windows or Linux,
+//   audits ELF64 headers, `DT_NEEDED` dynamic closure, R13 Debian 12 GLIBC baseline (`<= GLIBC_2.36`),
+//   and strict `x86-64-v2` baseline ISA disassembly (zero VEX/EVEX/AVX/FMA leakage),
+//   and emits a self-contained Linux x64 SDK layout with docs, examples, SPDX 2.3 SBOM, SHA-256 manifest, and Ed25519 provenance.
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -19,11 +20,27 @@ import {
   resolveZigExe,
 } from '../compiler/tsfg-paths.mjs';
 import {
+  auditElf64DependencyAndGlibcBaseline,
+  auditShippingRuntimeIsaBaseline,
+  inspectElf64Binary,
+  inspectUnixStaticArchive,
+  R13_LINUX_GLIBC_BASELINE,
+} from '../tooling/release/isa-and-elf-audit.mjs';
+import {
   auditSpdxAndGenerateSbom,
   signAndVerifyReleaseBundle,
 } from '../tooling/release/release-audit.mjs';
 
-const FORBIDDEN_ELF_NEEDED_RE = /(?:llvm|clang|mlir|node|v8|kernel32|msvcrt|ucrtbase)/i;
+export { inspectElf64Binary, inspectUnixStaticArchive };
+
+const SDK_USER_DOC_FILES = [
+  'README.md',
+  'getting-started.md',
+  'language-guide.md',
+  'cli-and-project.md',
+  'embedding-c-abi.md',
+  'gpu-and-deployment.md',
+];
 
 const REQUIRED_RUNTIME_VM_SOURCES = [
   'runtime/core/vec-math.zig',
@@ -33,6 +50,7 @@ const REQUIRED_RUNTIME_VM_SOURCES = [
   'runtime/vm/dispatch-super.zig',
   'runtime/vm/predecode.zig',
   'runtime/vm/superinstructions.zig',
+  'runtime/ecs/isa-dispatch.zig',
   'runtime/ecs/query-filters.zig',
   'runtime/ecs/command-buffer.zig',
   'runtime/c-abi/ecs-abi.zig',
@@ -49,6 +67,8 @@ const REQUIRED_SDK_TOOLING_FILES = [
   'tooling/fuzz/adversarial-runner.mjs',
   'tooling/fuzz/bytecode-mutation.mjs',
   'tooling/fuzz/churn-stress.mjs',
+  'tooling/release/isa-and-elf-audit.mjs',
+  'tooling/release/release-audit.mjs',
   'tooling/vscode-tsfg/disasm-tweak-panel.js',
   'tooling/vscode-tsfg/extension.js',
   'tooling/vscode-tsfg/lsp-client.js',
@@ -71,84 +91,63 @@ const REQUIRED_FLAGSHIP_EXAMPLE_FILES = [
   'examples/flagship-swarm-sim/tweaks/live.tweak.json',
 ];
 
-/**
- * Inspect an ELF64 binary header, machine architecture, program headers, and DT_NEEDED entries
- * (pure Node.js binary parser — works identically on Windows and Linux hosts).
- */
-export async function inspectElf64Binary(filePath) {
-  const buf = await readFile(filePath);
-  if (buf.length < 64) {
-    throw new Error(`ELF64 audit failed (${filePath}): file smaller than 64 bytes`);
-  }
-  const magic = buf.subarray(0, 4).toString('hex');
-  const isElf = magic === '7f454c46';
-  const eiClass = buf[4]; // 2 = ELFCLASS64
-  const eiData = buf[5];  // 1 = ELFDATA2LSB
-  const eType = buf.readUInt16LE(16); // 1=REL, 2=EXEC, 3=DYN
-  const eMachine = buf.readUInt16LE(18); // 62 = EM_X86_64
-  const eShoff = Number(buf.readBigUInt64LE(40));
-  const eShentsize = buf.readUInt16LE(58);
-  const eShnum = buf.readUInt16LE(60);
+const REQUIRED_HEADER_SYMBOLS = [
+  'tsfg_rt_scratch_mark_gen',
+  'tsfg_rt_vec_op',
+  'tsfg_rt_byte_op',
+  'tsfg_ecs_cmd_queue_create',
+];
 
-  // Extract DT_NEEDED shared library names from SHT_DYNAMIC (6) + linked SHT_STRTAB
-  const needed = [];
-  if (isElf && eiClass === 2 && eiData === 1 && eShoff > 0 && eShentsize >= 64 && eShnum > 0) {
-    for (let i = 0; i < eShnum; i++) {
-      const off = eShoff + i * eShentsize;
-      if (off + 64 > buf.length) break;
-      const shType = buf.readUInt32LE(off + 4);
-      if (shType !== 6) continue; // SHT_DYNAMIC
-      const dynOff = Number(buf.readBigUInt64LE(off + 24));
-      const dynSize = Number(buf.readBigUInt64LE(off + 32));
-      const strIdx = buf.readUInt32LE(off + 40);
-      if (strIdx >= eShnum) continue;
-      const strHdr = eShoff + strIdx * eShentsize;
-      const strOff = Number(buf.readBigUInt64LE(strHdr + 24));
-      const strSize = Number(buf.readBigUInt64LE(strHdr + 32));
-      for (let p = dynOff; p + 16 <= dynOff + dynSize && p + 16 <= buf.length; p += 16) {
-        const dTag = buf.readBigInt64LE(p);
-        const dVal = Number(buf.readBigUInt64LE(p + 8));
-        if (dTag === 0n) break;
-        if (dTag === 1n && dVal < strSize) { // DT_NEEDED
-          let end = strOff + dVal;
-          while (end < strOff + strSize && end < buf.length && buf[end] !== 0) end++;
-          needed.push(buf.subarray(strOff + dVal, end).toString('utf8'));
-        }
-      }
-    }
-  }
+const REQUIRED_PRELUDE_SYMBOLS = [
+  'withScratch',
+  'Vec2f',
+  'ByteReader',
+  'CommandBuffer',
+  'WorkgroupShared',
+  'gpuAtomicAdd',
+];
 
-  const forbidden = needed.filter((lib) => FORBIDDEN_ELF_NEEDED_RE.test(lib));
-  return {
-    path: path.basename(filePath),
-    bytes: buf.length,
-    sha256: `sha256:${createHash('sha256').update(buf).digest('hex')}`,
-    isElf64: isElf && eiClass === 2 && eiData === 1,
-    eType,
-    eMachine,
-    isX86_64: eMachine === 62,
-    needed,
-    forbidden,
-    ok: isElf && eiClass === 2 && eiData === 1 && eMachine === 62 && forbidden.length === 0,
-  };
+const LINUX_SDK_README_MD = `<!-- SPDX-License-Identifier: MIT -->
+
+# tsfg Linux x64 Binary SDK
+
+Self-contained Linux x64 (\`linux-x86_64-gnu\`, baseline \`x86-64-v2\`, Debian 12 \`<= GLIBC_${R13_LINUX_GLIBC_BASELINE}\`) binary distribution for **tsfg (TypeScript for Games)**.
+
+## Contents
+
+- \`bin/\` — \`tsfgc\`, \`tsfg-frontend\`, \`tsfg-runtime\`, \`tsfg-vm\`
+- \`lib/\` — \`libtsfg_runtime.a\`, \`libtsfg_runtime.so\`
+- \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header
+- \`stdlib/\` — \`tsfg-prelude.d.ts\` built-in language type & marker declarations
+- \`docs/\` — user documentation ([Documentation Index](docs/README.md))
+- \`examples/\` — runnable TypeScript (\`examples/hello/hello.ts\`), C host (\`examples/c-host/main.c\`), and 100k-entity swarm showcase (\`examples/flagship-swarm-sim/\`)
+- \`sdk-manifest.json\`, \`sdk-provenance.sig.json\`, \`spdx-sbom.json\`, \`LICENSE\`, \`NOTICE\`
+`;
+
+const EXAMPLE_HELLO_TS = `// SPDX-License-Identifier: MIT
+export function main(a: i32, b: i32): i32 {
+  return (a + b) * 3;
 }
+`;
 
-/**
- * Inspect a Unix static archive (`.a`) header (`!<arch>\n`) and verify embedded ELF64 members.
- */
-export async function inspectUnixStaticArchive(filePath) {
-  const buf = await readFile(filePath);
-  const isArchive = buf.length >= 8 && buf.subarray(0, 8).toString('ascii') === '!<arch>\n';
-  const containsElf = buf.indexOf(Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01])) !== -1;
-  return {
-    path: path.basename(filePath),
-    bytes: buf.length,
-    sha256: `sha256:${createHash('sha256').update(buf).digest('hex')}`,
-    isArchive,
-    containsElf64Member: containsElf,
-    ok: isArchive && containsElf,
-  };
+const EXAMPLE_C_HOST_C = `/* SPDX-License-Identifier: MIT */
+#include <stdio.h>
+#include "tsfg_runtime.h"
+
+int main(void) {
+  uint32_t abi = tsfg_runtime_abi_version();
+  TsfgEngineHandle eng = tsfg_engine_create(4u * 1024u * 1024u, 1024u * 1024u, 1u);
+  if (!eng) {
+    fprintf(stderr, "tsfg_engine_create failed\\n");
+    return 1;
+  }
+  tsfg_rt_reset_call(eng, 100000u, 64u);
+  uint64_t fuel = tsfg_rt_get_fuel(eng);
+  tsfg_engine_destroy(eng);
+  printf("{\\"status\\":\\"ok\\",\\"abiVersion\\":%u,\\"fuel\\":%llu}\\n", abi, (unsigned long long)fuel);
+  return 0;
 }
+`;
 
 function resolveGoExe(overridePath = undefined) {
   const candidates = [
@@ -177,7 +176,7 @@ function resolveTsFrontendGoRoot(overrideRoot = undefined) {
 
 /**
  * Cross-compile all Linux x86_64 GNU native artifacts (`tsfg-runtime`, `tsfg-vm`,
- * `libtsfg_runtime.a`, and Go `tsfg-frontend`).
+ * `libtsfg_runtime.a`, `libtsfg_runtime.so`, and Go `tsfg-frontend`).
  */
 export async function ensureLinuxRuntimeArtifacts(opts = {}) {
   const zigExe = resolveZigExe(opts.zig);
@@ -189,6 +188,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
   await mkdir(outRoot, { recursive: true });
 
   const runtimeLib = path.join(outRoot, 'libtsfg_runtime.a');
+  const runtimeSo = path.join(outRoot, 'libtsfg_runtime.so');
   const vmExe = path.join(outRoot, 'tsfg-vm');
   const runtimeExe = path.join(outRoot, 'tsfg-runtime');
   const frontendExe = path.join(outRoot, 'tsfg-frontend');
@@ -198,6 +198,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
   const needsZigBuild =
     opts.forceRebuild ||
     isRuntimeArtifactStale(runtimeLib) ||
+    isRuntimeArtifactStale(runtimeSo) ||
     isRuntimeArtifactStale(vmExe) ||
     isRuntimeArtifactStale(runtimeExe);
 
@@ -205,6 +206,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
     const zigArgs = [
       'build',
       '-Dtarget=x86_64-linux-gnu',
+      '-Dcpu=x86_64_v2',
       '-Dflat=true',
       '--release=safe',
       '--prefix', outRoot,
@@ -225,6 +227,14 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
         { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
       );
       if (r.status !== 0) throw new Error(`linux-sdk: build libtsfg_runtime.a failed:\n${r.stderr.toString('utf8')}`);
+    }
+    if (opts.forceRebuild || isRuntimeArtifactStale(runtimeSo)) {
+      const r = spawnSync(
+        zigExe,
+        ['build-lib', 'tsfg-runtime.zig', '-dynamic', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeSo}`],
+        { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
+      );
+      if (r.status !== 0) throw new Error(`linux-sdk: build libtsfg_runtime.so failed:\n${r.stderr.toString('utf8')}`);
     }
     if (opts.forceRebuild || isRuntimeArtifactStale(vmExe)) {
       const r = spawnSync(
@@ -273,7 +283,69 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
     }
   }
 
-  return { vmExe, runtimeExe, runtimeLib, frontendExe };
+  return { vmExe, runtimeExe, runtimeLib, runtimeSo, frontendExe };
+}
+
+async function stageLinuxDocsAndExamples(sdkDir) {
+  const docsDst = path.join(sdkDir, 'docs');
+  const examplesHelloDst = path.join(sdkDir, 'examples', 'hello');
+  const examplesCHostDst = path.join(sdkDir, 'examples', 'c-host');
+  const flagshipSrc = path.join(REPO_ROOT, 'examples', 'flagship-swarm-sim');
+  const flagshipDst = path.join(sdkDir, 'examples', 'flagship-swarm-sim');
+
+  await Promise.all([
+    mkdir(docsDst, { recursive: true }),
+    mkdir(examplesHelloDst, { recursive: true }),
+    mkdir(examplesCHostDst, { recursive: true }),
+  ]);
+
+  const ops = [
+    writeFile(path.join(sdkDir, 'README.md'), LINUX_SDK_README_MD, 'utf8'),
+    writeFile(path.join(examplesHelloDst, 'hello.ts'), EXAMPLE_HELLO_TS, 'utf8'),
+    writeFile(path.join(examplesCHostDst, 'main.c'), EXAMPLE_C_HOST_C, 'utf8'),
+  ];
+
+  const copiedDocs = [];
+  for (const docFile of SDK_USER_DOC_FILES) {
+    const src = path.join(REPO_ROOT, 'docs', 'sdk', docFile);
+    if (!existsSync(src)) {
+      throw new Error(`linux-sdk: required user doc missing: ${src}`);
+    }
+    ops.push(cp(src, path.join(docsDst, docFile)));
+    copiedDocs.push(docFile);
+  }
+
+  if (!existsSync(flagshipSrc)) {
+    throw new Error(`linux-sdk: required flagship example missing: ${flagshipSrc}`);
+  }
+  ops.push(
+    cp(flagshipSrc, flagshipDst, {
+      recursive: true,
+      filter: (src) => {
+        const base = path.basename(src);
+        return base !== 'dist' && base !== '.tsfg-cache' && base !== '.tmp';
+      },
+    }),
+  );
+
+  await Promise.all(ops);
+
+  const stagedTsconfigPath = path.join(flagshipDst, 'tsconfig.json');
+  if (existsSync(stagedTsconfigPath)) {
+    const rawTsconfig = await readFile(stagedTsconfigPath, 'utf8');
+    await writeFile(
+      stagedTsconfigPath,
+      rawTsconfig.replace('../../compiler/stdlib/tsfg-prelude.d.ts', '../../stdlib/tsfg-prelude.d.ts'),
+      'utf8',
+    );
+  }
+  for (const rel of REQUIRED_FLAGSHIP_EXAMPLE_FILES) {
+    if (!existsSync(path.join(sdkDir, ...rel.split('/')))) {
+      throw new Error(`linux-sdk: required flagship example file missing from staged SDK: ${rel}`);
+    }
+  }
+
+  return { included: true, docFiles: copiedDocs, flagshipExampleFiles: REQUIRED_FLAGSHIP_EXAMPLE_FILES.length };
 }
 
 async function listFilesRecursive(dir, relBase = '') {
@@ -316,6 +388,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     cp(bins.frontendExe, path.join(sdkDir, 'bin', 'tsfg-frontend')),
     cp(path.join(REPO_ROOT, 'bin', 'tsfgc'), path.join(sdkDir, 'bin', 'tsfgc')),
     cp(bins.runtimeLib, path.join(sdkDir, 'lib', 'libtsfg_runtime.a')),
+    cp(bins.runtimeSo, path.join(sdkDir, 'lib', 'libtsfg_runtime.so')),
     cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(sdkDir, 'include', 'tsfg_runtime.h')),
     cp(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts')),
     cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE')),
@@ -344,33 +417,20 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
       throw new Error(`linux-sdk: required tooling file missing from staged SDK: ${rel}`);
     }
   }
-
-  const flagshipSrc = path.join(REPO_ROOT, 'examples', 'flagship-swarm-sim');
-  const flagshipDst = path.join(sdkDir, 'examples', 'flagship-swarm-sim');
-  if (!existsSync(flagshipSrc)) {
-    throw new Error(`linux-sdk: required flagship example missing: ${flagshipSrc}`);
-  }
-  await cp(flagshipSrc, flagshipDst, {
-    recursive: true,
-    filter: (src) => {
-      const base = path.basename(src);
-      return base !== 'dist' && base !== '.tsfg-cache' && base !== '.tmp';
-    },
-  });
-  const stagedTsconfigPath = path.join(flagshipDst, 'tsconfig.json');
-  if (existsSync(stagedTsconfigPath)) {
-    const rawTsconfig = await readFile(stagedTsconfigPath, 'utf8');
-    await writeFile(
-      stagedTsconfigPath,
-      rawTsconfig.replace('../../compiler/stdlib/tsfg-prelude.d.ts', '../../stdlib/tsfg-prelude.d.ts'),
-      'utf8',
-    );
-  }
-  for (const rel of REQUIRED_FLAGSHIP_EXAMPLE_FILES) {
-    if (!existsSync(path.join(sdkDir, ...rel.split('/')))) {
-      throw new Error(`linux-sdk: required flagship example file missing from staged SDK: ${rel}`);
+  const stagedHeaderText = await readFile(path.join(sdkDir, 'include', 'tsfg_runtime.h'), 'utf8');
+  for (const sym of REQUIRED_HEADER_SYMBOLS) {
+    if (!stagedHeaderText.includes(sym)) {
+      throw new Error(`linux-sdk: staged include/tsfg_runtime.h missing required symbol: ${sym}`);
     }
   }
+  const stagedPreludeText = await readFile(path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts'), 'utf8');
+  for (const sym of REQUIRED_PRELUDE_SYMBOLS) {
+    if (!stagedPreludeText.includes(sym)) {
+      throw new Error(`linux-sdk: staged stdlib/tsfg-prelude.d.ts missing required symbol: ${sym}`);
+    }
+  }
+
+  const docsInfo = await stageLinuxDocsAndExamples(sdkDir);
 
   await writeFile(
     path.join(sdkDir, 'package.json'),
@@ -378,15 +438,28 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     'utf8',
   );
 
-  // ELF64 binary & archive audits (Zero compiler/LLVM/Go/Node runtime dependencies)
-  const elfAudits = await Promise.all([
-    inspectElf64Binary(path.join(sdkDir, 'bin', 'tsfg-runtime')),
-    inspectElf64Binary(path.join(sdkDir, 'bin', 'tsfg-vm')),
-    inspectElf64Binary(path.join(sdkDir, 'bin', 'tsfg-frontend')),
-  ]);
-  for (const a of elfAudits) {
-    if (!a.ok) throw new Error(`linux-sdk: ELF64 audit failed for ${a.path}: ${JSON.stringify(a)}`);
+  // ELF64 binary dependency closure + R13 Debian 12 GLIBC baseline (`<= GLIBC_2.36`) + x86-64-v2 ISA audit
+  const shippingElfRuntimeBinaries = [
+    path.join(sdkDir, 'bin', 'tsfg-runtime'),
+    path.join(sdkDir, 'bin', 'tsfg-vm'),
+    path.join(sdkDir, 'lib', 'libtsfg_runtime.so'),
+  ];
+  const elfDepAudit = await auditElf64DependencyAndGlibcBaseline(
+    [...shippingElfRuntimeBinaries, path.join(sdkDir, 'bin', 'tsfg-frontend')],
+    { maxGlibc: opts.maxGlibc ?? R13_LINUX_GLIBC_BASELINE },
+  );
+  if (!elfDepAudit.ok) {
+    throw new Error(`linux-sdk: ELF64/GLIBC audit failed: ${JSON.stringify(elfDepAudit.violations)}`);
   }
+  const elfAudits = elfDepAudit.binaries.map(({ fullPath: _fp, ...rest }) => rest);
+
+  const isaAudit = opts.auditIsa === false
+    ? null
+    : auditShippingRuntimeIsaBaseline(shippingElfRuntimeBinaries, { objdumpExe: opts.objdumpExe });
+  if (isaAudit && !isaAudit.ok) {
+    throw new Error(`linux-sdk: x86-64-v2 ISA baseline violation: ${JSON.stringify(isaAudit.violations)}`);
+  }
+
   const archiveAudits = await Promise.all([
     inspectUnixStaticArchive(path.join(sdkDir, 'lib', 'libtsfg_runtime.a')),
   ]);
@@ -399,8 +472,10 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
 
   const sdkFiles = await listFilesRecursive(sdkDir);
   const entries = [];
+  let totalBytes = 0;
   for (const rel of sdkFiles) {
     const raw = await readFile(path.join(sdkDir, rel));
+    totalBytes += raw.length;
     entries.push({
       path: rel,
       bytes: raw.length,
@@ -410,13 +485,20 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
 
   const manifest = {
     archiveAudits,
+    components: {
+      docs: docsInfo,
+      sharedRuntime: true,
+    },
     contractSetId: contractSetId(),
     elfBinaryAudits: elfAudits,
     fileCount: entries.length,
     files: entries,
+    glibcBaseline: elfDepAudit.maxGlibcBaseline,
+    ...(isaAudit ? { isaBaselineAudits: isaAudit.binaries } : {}),
     sbomDigest: spdxAudit.sbomDigest,
     sdkName: 'tsfg-linux-x64-sdk',
     target: LINUX_X64_TARGET,
+    totalBytes,
     version: '1.0.0',
   };
   await writeFile(path.join(sdkDir, 'sdk-manifest.json'), canonical(manifest) + '\n', 'utf8');
@@ -442,7 +524,9 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     sdkDir,
     manifest,
     provenance,
+    elfDepAudit,
     elfAudits,
+    isaAudit,
     archiveAudits,
     spdxAudit,
     sdkDigest: sha256(Buffer.from(canonical(manifest), 'utf8')),
@@ -461,7 +545,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     target: LINUX_X64_TARGET.target,
     sdkDir: res.sdkDir,
     fileCount: res.manifest.fileCount,
+    glibcBaseline: res.manifest.glibcBaseline,
     sdkDigest: res.sdkDigest,
-    elfBinaries: res.elfAudits.map((a) => ({ path: a.path, bytes: a.bytes, needed: a.needed })),
+    elfBinaries: res.elfAudits.map((a) => ({
+      path: a.path,
+      bytes: a.bytes,
+      needed: a.needed,
+      maxGlibcVersion: a.maxGlibcVersion,
+    })),
+    isaBaselineAudits: res.isaAudit?.binaries ?? [],
   }) + '\n');
 }

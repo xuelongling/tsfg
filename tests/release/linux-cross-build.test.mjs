@@ -15,6 +15,14 @@ import {
   inspectElf64Binary,
   inspectUnixStaticArchive,
 } from '../../eng/build-linux-sdk.mjs';
+import {
+  auditDualIsaAotObject,
+  auditElf64DependencyAndGlibcBaseline,
+  auditRuntimeDependencyClosure,
+  R13_LINUX_GLIBC_BASELINE,
+} from '../../tooling/release/release-audit.mjs';
+
+const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..');
 
 test('Linux x86_64 GNU cross-build: TypeScript -> Core MLIR -> LLVM IR -> ELF64 executable & .so shared library', async () => {
   const src = `
@@ -51,6 +59,7 @@ export function main(): i32 {
     assert.equal(exeAudit.isX86_64, true);
     assert.ok(exeAudit.eType === 2 || exeAudit.eType === 3, `expected ET_EXEC/ET_DYN, got ${exeAudit.eType}`);
     assert.deepEqual(exeAudit.forbidden, []);
+    assert.deepEqual(exeAudit.glibcViolations, []);
 
     const so = await compileTsToLinuxAot(src, {
       entry: 'main',
@@ -64,29 +73,94 @@ export function main(): i32 {
     assert.equal(soAudit.ok, true, `ELF64 .so audit failed: ${JSON.stringify(soAudit)}`);
     assert.equal(soAudit.eType, 3, 'expected ET_DYN shared library');
     assert.deepEqual(soAudit.forbidden, []);
+    assert.deepEqual(soAudit.glibcViolations, []);
+
+    // Verify dual-ISA Linux ELF64 AOT object (`<sym>_v2` zero VEX/EVEX + `<sym>_avx2` genuine YMM AVX2 zero FMA)
+    const dualIsaSrc = `
+@component
+class Pos { x: f32 = 0.0; y: f32 = 0.0; }
+@component
+class Vel { vx: f32 = 0.0; vy: f32 = 0.0; }
+@system
+export function integrate(q: Query<[Write<Pos>, Read<Vel>]>, dt: f32): void {
+  for (const [p, v] of q) {
+    p.x = p.x + v.vx * dt;
+    p.y = p.y + v.vy * dt;
+  }
+}
+export function main(): i32 { return 0; }`;
+    const dualSo = await compileTsToLinuxAot(dualIsaSrc, {
+      entry: 'main',
+      mode: 'so',
+      profile: 'release',
+      outDir,
+      tag: 'tsfg_linux_dual_isa',
+    });
+    const dualAudit = auditDualIsaAotObject(dualSo.objPath);
+    assert.equal(dualAudit.ok, true, `Linux ELF64 dual-ISA disassembly audit failed: ${JSON.stringify(dualAudit.violations)}`);
+    assert.ok(dualAudit.symbolPairs.some((p) => p.v2 === 'tsfg_sys_integrate_v2' && p.avx2 === 'tsfg_sys_integrate_avx2'));
+    assert.equal(dualAudit.baselineV2.vexCount, 0);
+    assert.equal(dualAudit.baselineV2.evexCount, 0);
+    assert.equal(dualAudit.baselineV2.fmaCount, 0);
+    assert.ok(dualAudit.avx2NoFma.avx2YmmCount >= 2, `expected AVX2 YMM instructions in Linux _avx2 symbol, got ${dualAudit.avx2NoFma.avx2YmmCount}`);
+    assert.equal(dualAudit.avx2NoFma.evexCount, 0);
+    assert.equal(dualAudit.avx2NoFma.fmaCount, 0);
   } finally {
     rmSync(outDir, { recursive: true, force: true });
   }
 });
 
-test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 dependency closure, SPDX SBOM & Ed25519 provenance', async () => {
+test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 dependency closure, GLIBC baseline, x86-64-v2 ISA audit, SPDX SBOM & Ed25519 provenance', async () => {
   const sdkDir = path.join(resolveTempDir('r13-linux-sdk-test'), 'tsfg-linux-x64-sdk');
   try {
     const res = await buildLinuxX64ProductSdk(sdkDir);
     assert.equal(res.manifest.sdkName, 'tsfg-linux-x64-sdk');
     assert.equal(res.manifest.target.target, 'linux-x86_64-gnu');
     assert.equal(res.manifest.target.triple, 'x86_64-unknown-linux-gnu');
+    assert.equal(res.manifest.glibcBaseline, `GLIBC_${R13_LINUX_GLIBC_BASELINE}`);
     assert.ok(res.manifest.fileCount >= 100, `expected >=100 SDK files, got ${res.manifest.fileCount}`);
     assert.equal(res.provenance.valid, true);
     assert.equal(res.provenance.tamperedRejected, true);
 
-    for (const bin of ['tsfg-runtime', 'tsfg-vm', 'tsfg-frontend']) {
-      const p = path.join(sdkDir, 'bin', bin);
-      assert.ok(existsSync(p), `missing Linux SDK binary: ${bin}`);
-      const audit = await inspectElf64Binary(p);
-      assert.equal(audit.ok, true, `ELF64 audit failed for ${bin}: ${JSON.stringify(audit)}`);
-      assert.equal(audit.isX86_64, true);
-      assert.deepEqual(audit.forbidden, []);
+    const shippingElfRuntime = [
+      path.join(sdkDir, 'bin', 'tsfg-runtime'),
+      path.join(sdkDir, 'bin', 'tsfg-vm'),
+      path.join(sdkDir, 'lib', 'libtsfg_runtime.so'),
+    ];
+    for (const p of [...shippingElfRuntime, path.join(sdkDir, 'bin', 'tsfg-frontend')]) {
+      assert.ok(existsSync(p), `missing Linux SDK ELF64 artifact: ${p}`);
+    }
+
+    const elfDepAudit = await auditElf64DependencyAndGlibcBaseline(shippingElfRuntime);
+    assert.equal(elfDepAudit.ok, true, `ELF64/GLIBC audit failed: ${JSON.stringify(elfDepAudit.violations)}`);
+    assert.equal(elfDepAudit.binaries.length, 3);
+    for (const b of elfDepAudit.binaries) {
+      assert.equal(b.isElf64, true);
+      assert.equal(b.isX86_64, true);
+      assert.deepEqual(b.forbidden, []);
+      assert.deepEqual(b.glibcViolations, []);
+      assert.ok(b.glibcVersions.length > 0, `expected versioned GLIBC imports on ${b.path}`);
+      assert.ok(b.maxGlibcVersion, `expected maxGlibcVersion on ${b.path}`);
+    }
+
+    // Verify unified release-audit closure also validates ELF64 + GLIBC baseline
+    const closureAudit = await auditRuntimeDependencyClosure(REPO_ROOT, {
+      binaries: [],
+      elfBinaries: shippingElfRuntime,
+    });
+    assert.equal(closureAudit.ok, true, `unified ELF64 closure audit failed: ${JSON.stringify(closureAudit.violations)}`);
+    assert.equal(closureAudit.elfBinaryAudits.length, 3);
+
+    // Verify baseline x86-64-v2 ISA disassembly audit across all 3 Linux ELF64 shipping runtime binaries
+    assert.equal(res.isaAudit?.ok, true, `Linux runtime ISA baseline audit failed: ${JSON.stringify(res.isaAudit?.violations)}`);
+    assert.equal(res.manifest.isaBaselineAudits?.length, 3);
+    for (const b of res.manifest.isaBaselineAudits) {
+      assert.equal(b.ok, true);
+      assert.ok(b.instructionCount > 10000);
+      assert.equal(b.vexCount, 0);
+      assert.equal(b.evexCount, 0);
+      assert.equal(b.avxCount, 0);
+      assert.equal(b.fmaCount, 0);
     }
 
     for (const lib of ['libtsfg_runtime.a']) {
@@ -96,10 +170,42 @@ test('Linux x86_64 GNU cross-build: complete portable Linux SDK assembly, ELF64 
       assert.equal(audit.ok, true, `Unix archive audit failed for ${lib}`);
     }
 
-    assert.ok(existsSync(path.join(sdkDir, 'bin', 'tsfgc')));
-    assert.ok(existsSync(path.join(sdkDir, 'sdk-manifest.json')));
-    assert.ok(existsSync(path.join(sdkDir, 'sdk-provenance.sig.json')));
-    assert.ok(existsSync(path.join(sdkDir, 'spdx-sbom.json')));
+    // Verify full E1-E9 alignment in Linux x64 SDK
+    const requiredLinuxSdkFiles = [
+      'README.md',
+      'LICENSE',
+      'NOTICE',
+      'bin/tsfgc',
+      'lib/libtsfg_runtime.a',
+      'lib/libtsfg_runtime.so',
+      'include/tsfg_runtime.h',
+      'stdlib/tsfg-prelude.d.ts',
+      'docs/README.md',
+      'docs/getting-started.md',
+      'docs/language-guide.md',
+      'docs/cli-and-project.md',
+      'docs/embedding-c-abi.md',
+      'docs/gpu-and-deployment.md',
+      'examples/hello/hello.ts',
+      'examples/c-host/main.c',
+      'examples/flagship-swarm-sim/tsfg.project.json',
+      'examples/flagship-swarm-sim/src/main.ts',
+      'examples/flagship-swarm-sim/host/host-main.c',
+      'tooling/cli/cmd-bench.mjs',
+      'tooling/cli/cmd-init-trace.mjs',
+      'tooling/diff-platform/e1-e3-generators.mjs',
+      'tooling/fuzz/adversarial-runner.mjs',
+      'tooling/release/isa-and-elf-audit.mjs',
+      'tooling/release/release-audit.mjs',
+      'tooling/vscode-tsfg/package.json',
+      'tooling/vscode-tsfg/extension.js',
+      'sdk-manifest.json',
+      'sdk-provenance.sig.json',
+      'spdx-sbom.json',
+    ];
+    for (const rel of requiredLinuxSdkFiles) {
+      assert.ok(existsSync(path.join(sdkDir, ...rel.split('/'))), `missing required Linux SDK file: ${rel}`);
+    }
   } finally {
     rmSync(path.dirname(sdkDir), { recursive: true, force: true });
   }
