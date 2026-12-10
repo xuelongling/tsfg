@@ -4,6 +4,7 @@
 // for 5-way Cross-Backend Differential Testing.
 import { createHash } from 'node:crypto';
 import { functionId, sha256, WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
+import { E1_E3_DIFFERENTIAL_CATEGORIES, generateE1E3TsProgram } from './e1-e3-generators.mjs';
 
 function makeRng(seed) {
   let state = seed >>> 0;
@@ -256,7 +257,8 @@ export function encodeDialectToR05Bytecode(mod) {
 // ============================================================================
 // Real R01 TypeScript 5-Way Differential Program Generator & Reference Oracle
 // Covers: scalars (i8..i64, u8..u64, f32, f64), classes/methods/@value,
-// closures, arrays/ReadSpan/for..of, strings, exceptions vs traps, control flow.
+// closures, arrays/ReadSpan/for..of, strings, exceptions vs traps, control flow,
+// plus E1 `scratch_arena`, E2 `vec_binary`, and E3 `bounded_loops`.
 // ============================================================================
 export const TS_DIFFERENTIAL_CATEGORIES = Object.freeze([
   'scalars',
@@ -266,6 +268,7 @@ export const TS_DIFFERENTIAL_CATEGORIES = Object.freeze([
   'strings',
   'exceptions_traps',
   'control_flow',
+  ...E1_E3_DIFFERENTIAL_CATEGORIES,
 ]);
 
 /**
@@ -277,6 +280,10 @@ export function generateSeededTsProgram(seed, opts = {}) {
   const rng = makeRng(seed);
   const category = opts.category ?? TS_DIFFERENTIAL_CATEGORIES[rng() % TS_DIFFERENTIAL_CATEGORIES.length];
   const entry = 'entry';
+
+  if (E1_E3_DIFFERENTIAL_CATEGORIES.includes(category)) {
+    return generateE1E3TsProgram(seed, rng, category, opts);
+  }
 
   if (category === 'scalars') {
     const variant = opts.variant ?? ['mixed_int_float', 'strict_f64', 'strict_f32', 'wide_i64'][rng() % 4];
@@ -835,8 +842,8 @@ export function evalTsReferenceOracle(tsProgram, argsOverride = null) {
     });
     return regenerated.oracle;
   }
-  if (tsProgram && tsProgram.oracle) {
-    return structuredClone(tsProgram.oracle);
+  if (tsProgram && 'oracle' in tsProgram) {
+    return tsProgram.oracle === null ? null : structuredClone(tsProgram.oracle);
   }
   throw new TypeError('r08-ts-oracle: program must carry a reference oracle or (seed, category)');
 }

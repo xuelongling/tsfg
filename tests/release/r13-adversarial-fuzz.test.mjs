@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 // E9 / R13 Deterministic Adversarial Fuzz & High-Churn Concurrency Stress Test Suite:
 //   1. Seeded deterministic PRNG & `TSFG_FUZZ_SEED` / `TSFG_FUZZ_ITERS` reproducibility
-//   2. >= 200 `.tbc` v3 structural (re-signed) & raw bit-flip verifier mutations -> 100% clean
-//      structured rejection (`r05-verify-reject:*`, exit 4), ZERO crashes, ZERO hangs
-//   3. >= 100 randomized differential R01 TypeScript programs (VM unfused === VM fused ===
-//      AOT -O2 === Independent Oracle) via `tooling/diff-platform/generator.mjs`, auto-invoking
-//      `reducer.mjs` on mismatch + explicit synthetic reducer shrinking self-test
-//   4. High-churn concurrent `FunctionCell` hot-reload (valid + invalid + rollback), low young-gen
-//      threshold moving GC (`gc_stress_interval = 16`), `.tmeta` live tweaks, ECS `CancelToken`
-//      worker cancellation, `ValueArena` OOM/epoch boundary checks & zero-leak verification.
+//   2. >= 240 `.tbc` v3 structural (re-signed) & raw bit-flip verifier/predecode/superinstruction
+//      mutations across core & E1/E2 (`160..171`) seeds -> 100% clean structured rejection
+//      (`r05-verify-reject:*`, exit 4), ZERO crashes, ZERO hangs
+//   3. >= 100 randomized differential R01 + E1–E3 TypeScript programs across 4-way equivalence:
+//      `VM(unfused) === VM(fused) === AOT(x86-64-v2 via TSFG_FORCE_ISA=x86-64-v2) === AOT(avx2)`
+//      (+ independent oracle where applicable + dual-ISA `@system` SoA DLL dispatch),
+//      auto-invoking `reducer.mjs` on mismatch + explicit synthetic reducer shrinking self-test
+//   4. High-churn concurrent `FunctionCell` hot-reload, moving GC (`gc_stress_interval = 16`),
+//      E5 `CommandBuffer` concurrent `spawn`/`despawn`/`addComponent`/`removeComponent` under
+//      `CancelToken` cancellation, `Changed<T>` + S3 `.tmeta` live tweaks, 1T vs 4T SHA-256
+//      determinism, `ValueArena` OOM/epoch traps & `DebugAllocator` zero-leak verification.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -23,6 +26,7 @@ import {
   runDifferentialFuzz,
   runSyntheticReducerSelfTest,
 } from '../../tooling/fuzz/adversarial-runner.mjs';
+import { E1_E2_REQUIRED_OPCODES } from '../../tooling/fuzz/bytecode-mutation.mjs';
 
 let sharedBinsPromise = null;
 function getSharedBins() {
@@ -52,6 +56,7 @@ test('R13 Adversarial Fuzz: seeded PRNG determinism & TSFG_FUZZ_SEED / TSFG_FUZZ
     const defaults = resolveFuzzConfig();
     assert.equal(defaults.seed, DEFAULT_FUZZ_SEED);
     assert.equal(defaults.bytecodeIters, DEFAULT_BYTECODE_ITERS);
+    assert.ok(defaults.bytecodeIters >= 240, `expected default bytecodeIters >= 240, got ${defaults.bytecodeIters}`);
     assert.equal(defaults.diffIters, DEFAULT_DIFF_ITERS);
 
     process.env.TSFG_FUZZ_SEED = '0xCAFEBABE';
@@ -61,9 +66,9 @@ test('R13 Adversarial Fuzz: seeded PRNG determinism & TSFG_FUZZ_SEED / TSFG_FUZZ
     assert.equal(fromEnv.bytecodeIters, 256);
     assert.equal(fromEnv.diffIters, 256);
 
-    const explicit = resolveFuzzConfig({ seed: 42, bytecodeIters: 210, diffIters: 105 });
+    const explicit = resolveFuzzConfig({ seed: 42, bytecodeIters: 240, diffIters: 105 });
     assert.equal(explicit.seed, 42);
-    assert.equal(explicit.bytecodeIters, 210);
+    assert.equal(explicit.bytecodeIters, 240);
     assert.equal(explicit.diffIters, 105);
   } finally {
     if (prevSeed === undefined) delete process.env.TSFG_FUZZ_SEED;
@@ -75,21 +80,33 @@ test('R13 Adversarial Fuzz: seeded PRNG determinism & TSFG_FUZZ_SEED / TSFG_FUZZ
   }
 });
 
-test('R13 Adversarial Fuzz: >= 200 .tbc structural & bit-flip mutations rejected cleanly with ZERO crashes/hangs', async () => {
+test('R13 Adversarial Fuzz: >= 240 .tbc structural & bit-flip mutations (incl. E1/E2 opcodes 160..171) rejected cleanly with ZERO crashes/hangs', async () => {
   const bins = await getSharedBins();
   const cfg = resolveFuzzConfig();
-  const bytecodeIters = Math.max(200, cfg.bytecodeIters);
+  const bytecodeIters = Math.max(240, cfg.bytecodeIters);
   const res = await runBytecodeMutationFuzz({ bins, seed: cfg.seed, bytecodeIters });
 
   assert.equal(res.ok, true, `unexpected verifier failures: ${JSON.stringify(res.failures.slice(0, 5))}`);
-  assert.ok(res.totalCases >= 200, `expected >= 200 mutation cases, got ${res.totalCases}`);
+  assert.ok(res.totalCases >= 240, `expected >= 240 mutation cases, got ${res.totalCases}`);
   assert.equal(res.rejectedCount, res.totalCases, '100% of mutated .tbc payloads must be rejected cleanly');
-  assert.equal(res.crashCount, 0, 'verifier must suffer ZERO crashes');
-  assert.equal(res.hangCount, 0, 'verifier must suffer ZERO hangs');
+  assert.equal(res.crashCount, 0, 'verifier/predecode/superinstructions must suffer ZERO crashes');
+  assert.equal(res.hangCount, 0, 'verifier/predecode/superinstructions must suffer ZERO hangs');
+  assert.deepEqual(
+    res.e1e2OpcodesCovered,
+    [...E1_E2_REQUIRED_OPCODES],
+    'E1/E2 seed .tbc must contain all 12 opcodes 160..171',
+  );
+  assert.equal(
+    res.e1e2BaselineParity.unfusedU32,
+    res.e1e2BaselineParity.fusedU32,
+    'E1/E2 baseline seed must produce identical output in unfused and fused VM',
+  );
+  assert.ok((res.seedCounts.core ?? 0) > 0 && (res.seedCounts.e1_e2 ?? 0) > 0, 'both core and E1/E2 seeds must be mutated');
   assert.deepEqual(
     res.categoriesCovered,
     [
       'constant_pool',
+      'e1_e2_opcodes',
       'exception_spans',
       'header',
       'jump_targets',
@@ -98,7 +115,7 @@ test('R13 Adversarial Fuzz: >= 200 .tbc structural & bit-flip mutations rejected
       'register_indices',
       'section_offsets',
     ],
-    'all 8 structural & bit-flip mutation categories must be covered',
+    'all 9 structural, E1/E2 opcode, and bit-flip mutation categories must be covered',
   );
   assert.ok(
     res.distinctVerifyErrors.length >= 10,
@@ -106,7 +123,7 @@ test('R13 Adversarial Fuzz: >= 200 .tbc structural & bit-flip mutations rejected
   );
 });
 
-test('R13 Adversarial Fuzz: >= 100 randomized VM vs AOT -O2 differential programs + automatic reducer self-test', async () => {
+test('R13 Adversarial Fuzz: >= 100 randomized 4-way VM/dual-ISA differential programs (incl. E1–E3) + automatic reducer self-test', async () => {
   const bins = await getSharedBins();
   const cfg = resolveFuzzConfig();
   const diffIters = Math.max(100, cfg.diffIters);
@@ -126,14 +143,29 @@ test('R13 Adversarial Fuzz: >= 100 randomized VM vs AOT -O2 differential program
   assert.equal(diff.ok, true, `differential mismatches: ${JSON.stringify(diff.failures.slice(0, 3))}`);
   assert.ok(diff.totalCases >= 100, `expected >= 100 differential programs, got ${diff.totalCases}`);
   assert.equal(diff.passedCount, diff.totalCases);
+  assert.ok(diff.oracleCheckedCount >= 90, `expected >= 90 oracle-checked programs, got ${diff.oracleCheckedCount}`);
+  assert.deepEqual(diff.tiersVerified, ['vm_unfused', 'vm_fused', 'aot_x86_64_v2', 'aot_avx2']);
+  assert.equal(diff.dualIsaSystem?.ok, true, `dual-ISA @system DLL diff failed: ${JSON.stringify(diff.dualIsaSystem)}`);
+  assert.equal(diff.dualIsaSystem?.v2ResolvedIsa, 'x86-64-v2');
   assert.deepEqual(
     diff.categoriesCovered,
-    ['arrays', 'classes', 'closures', 'control_flow', 'exceptions_traps', 'scalars', 'strings'],
-    'all 7 R01 TypeScript differential categories must be exercised',
+    [
+      'arrays',
+      'bounded_loops',
+      'classes',
+      'closures',
+      'control_flow',
+      'exceptions_traps',
+      'scalars',
+      'scratch_arena',
+      'strings',
+      'vec_binary',
+    ],
+    'all 10 R01 + E1–E3 TypeScript differential categories must be exercised',
   );
 });
 
-test('R13 Adversarial Stress: concurrent FunctionCell hot-reload + moving GC + .tmeta tweaks + ECS cancel & ValueArena OOM', async () => {
+test('R13 Adversarial Stress: concurrent FunctionCell hot-reload + moving GC + E5 CommandBuffer/CancelToken/Changed<T> + .tmeta tweaks + ValueArena OOM', async () => {
   const bins = await getSharedBins();
   const cfg = resolveFuzzConfig();
   const res = await runConcurrentChurnStress({ bins, seed: cfg.seed, stressRounds: cfg.stressRounds });
@@ -149,6 +181,9 @@ test('R13 Adversarial Stress: concurrent FunctionCell hot-reload + moving GC + .
   assert.ok(live.rejectedTweaks >= cfg.stressRounds);
   assert.ok(live.ecsSteps >= cfg.stressRounds);
   assert.ok(live.rollbacks >= 1);
+  assert.ok(live.changedWakeups >= 2, `expected >= 2 live Changed<Config> wake-ups, got ${live.changedWakeups}`);
+  assert.ok(live.changedSteadySkips >= 1, `expected >= 1 live Changed<Config> steady skips, got ${live.changedSteadySkips}`);
+  assert.ok(live.changedRollbackCleanChecks >= 1, 'rolled-back Config tweaks must not dirty Changed<Config>');
   assert.equal(live.retiredCount, 0, 'all retired FunctionCell descriptors must be reclaimed');
   assert.ok(live.reclaimedDescriptors > 0);
   assert.ok(live.unloadedDlls >= 1, 'rolled-back native hot-patch DLL must unload cleanly');
@@ -173,4 +208,11 @@ test('R13 Adversarial Stress: concurrent FunctionCell hot-reload + moving GC + .
   assert.ok(nat.arenaExpiredTraps >= 64, `expected >= 64 ValueArena SpanExpired traps, got ${nat.arenaExpiredTraps}`);
   assert.ok(nat.ecsStaleEntityRejects >= 1, 'stale ECS entity handle tweaks must reject transactionally');
   assert.equal(nat.ecsSoaMismatches, 0, 'SoA and packed ECS columns must remain bit-exact');
+  assert.equal(nat.e5CmdCancelAborted, true, 'mid-wave CancelToken must cleanly abort and discard partial CommandBuffer mutations');
+  assert.ok(nat.e5CmdReplayed > 100, `expected > 100 concurrent E5 CommandBuffer mutations replayed, got ${nat.e5CmdReplayed}`);
+  assert.ok(nat.e5CmdRejectedStale > 0, `expected > 0 stale CommandBuffer handles rejected cleanly, got ${nat.e5CmdRejectedStale}`);
+  assert.ok(nat.e5ChangedSteadySkips > 0, 'Changed<T> must skip unchanged chunks in steady frames');
+  assert.ok(nat.e5ChangedTweakWakeups > 0, 'valid S3 .tmeta tweak must immediately wake Changed<T>');
+  assert.equal(nat.e5ChangedRollbackClean, true, 'rolled-back S3 .tmeta tweak must not dirty Changed<T>');
+  assert.equal(nat.e5CmdDeterminismMatch, true, '1-thread and 4-thread CommandBuffer simulations must yield identical SHA-256 digests');
 });

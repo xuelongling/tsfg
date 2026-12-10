@@ -183,6 +183,13 @@ test('R08 Real R01 TypeScript 5-Way Differential Campaign (VM unfused === VM fus
       { category: 'exceptions_traps', variant: 'trap_checked_narrow', seed: 808 },
       { category: 'exceptions_traps', variant: 'trap_checked_float', seed: 809 },
       { category: 'control_flow', seed: 901 },
+      { category: 'scratch_arena', variant: 'nested_spans', seed: 1001 },
+      { category: 'scratch_arena', variant: 'scratch_oob_read', seed: 1002 },
+      { category: 'vec_binary', variant: 'vec_strict_math', seed: 1101 },
+      { category: 'vec_binary', variant: 'byte_codec_roundtrip', seed: 1102 },
+      { category: 'vec_binary', variant: 'byte_writer_oob', seed: 1103 },
+      { category: 'bounded_loops', variant: 'start_offset_f32_simd', seed: 1201 },
+      { category: 'bounded_loops', variant: 'start_offset_oob_trap', seed: 1202 },
     ];
 
     for (const spec of matrix) {
