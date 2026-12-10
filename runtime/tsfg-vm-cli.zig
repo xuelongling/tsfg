@@ -97,13 +97,33 @@ fn parseVmArgToken(rt: *rt_mod.R06Runtime, tok: []const u8) !vm.TypedVal {
     return vm.TypedVal.fromI32(n);
 }
 
+fn appendFusionBreakdownJson(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, h: bc.predecode.FusionHistogram) !void {
+    try out.print(
+        allocator,
+        "{{\"addI32Imm\":{d},\"subMulI32Imm\":{d},\"localArithMov\":{d},\"brIfCmp\":{d},\"fuelBrIfCmp\":{d},\"forIncLtBackedge\":{d},\"spanGetConst\":{d},\"spanGetAdd\":{d},\"fieldGetIcArith\":{d},\"fieldIncIc\":{d},\"ecsColGetArith\":{d}}}",
+        .{
+            h.add_i32_imm,
+            h.sub_mul_i32_imm,
+            h.local_arith_mov,
+            h.br_if_cmp,
+            h.fuel_br_if_cmp,
+            h.for_inc_lt_backedge,
+            h.span_get_const,
+            h.span_get_add,
+            h.field_get_ic_arith,
+            h.field_inc_ic,
+            h.ecs_col_get_arith,
+        },
+    );
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
-        const usage = "tsfg-vm usage (reads .tbc bytecode module from stdin):\n  --verify-only\n  --run <fn_idx> [--unfused] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace]\n  --bench <fn_idx> <iters> [--args a,b]\n";
+        const usage = "tsfg-vm usage (reads .tbc bytecode module from stdin):\n  --verify-only\n  --run <fn_idx> [--unfused] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace]\n  --bench <fn_idx> <iters> [--unfused] [--fuel N] [--warmup W] [--init-fn i | --init-fns i0,i1] [--args a,b]\n";
         if (args.len >= 2) {
             try writeStdout(io, usage);
             return;
@@ -127,15 +147,34 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, args[1], "--verify-only")) {
         var out: std.ArrayListUnmanaged(u8) = .empty;
         defer out.deinit(allocator);
-        var total_fused: u32 = 0;
-        for (mod.functions) |f| total_fused += f.fused_count;
-        try out.print(allocator, "{{\"status\":\"verified\",\"version\":{d},\"functions\":{d},\"types\":{d},\"fusedSuperinstructions\":{d}}}\n", .{ mod.version, mod.functions.len, mod.type_table.len, total_fused });
+        const ps = mod.predecode_stats;
+        try out.print(
+            allocator,
+            "{{\"status\":\"verified\",\"version\":{d},\"functions\":{d},\"types\":{d},\"fusedSuperinstructions\":{d},\"rawTbcBytes\":{d},\"hotUnfusedBytes\":{d},\"hotFusedBytes\":{d},\"coldSideTableBytes\":{d},\"predecodeBytes\":{d},\"unfusedInstCount\":{d},\"fusedInstCount\":{d},\"fusionSkippedByTarget\":{d},\"fusionBreakdown\":",
+            .{
+                mod.version,
+                mod.functions.len,
+                mod.type_table.len,
+                ps.superinstructions_fused,
+                ps.raw_tbc_bytes,
+                ps.hot_unfused_bytes,
+                ps.hot_fused_bytes,
+                ps.cold_side_table_bytes,
+                ps.total_predecode_bytes,
+                ps.unfused_inst_count,
+                ps.fused_inst_count,
+                ps.fusion_skipped_by_target,
+            },
+        );
+        try appendFusionBreakdownJson(&out, allocator, ps.fusion_counts);
+        try out.appendSlice(allocator, "}\n");
         try writeStdout(io, out.items);
         return;
     }
 
     var unfused = false;
     var fuel: u64 = 100_000;
+    var warmup_iters: usize = 0;
     var profile_trace = false;
     var debug_step = false;
     var init_fn_indices: std.ArrayListUnmanaged(usize) = .empty;
@@ -170,6 +209,9 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[ai], "--fuel") and ai + 1 < args.len) {
             ai += 1;
             fuel = try std.fmt.parseInt(u64, args[ai], 10);
+        } else if (std.mem.eql(u8, args[ai], "--warmup") and ai + 1 < args.len) {
+            ai += 1;
+            warmup_iters = try std.fmt.parseInt(usize, args[ai], 10);
         } else if (std.mem.eql(u8, args[ai], "--init-fn") and ai + 1 < args.len) {
             ai += 1;
             try init_fn_indices.append(allocator, try std.fmt.parseInt(usize, args[ai], 10));
@@ -206,7 +248,7 @@ pub fn main(init: std.process.Init) !void {
         try init_fids.append(allocator, mod.functions[ii].function_id);
     }
 
-    const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
+    const rt = try rt_mod.R06Runtime.create(allocator, 32 * 1024 * 1024, 256 * 1024);
     defer rt.destroy();
     if (profile_trace) rt.trace.setEnabled(true);
 
@@ -215,25 +257,78 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (is_bench) {
-        var timer = std.Io.Timestamp.now(io, .awake);
-        var last_val: i32 = 0;
+        const bench_limits = vm.RequestLimits{
+            .semantic_fuel = fuel,
+            .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
+            .use_superinstructions = !unfused,
+        };
+        const inst = try vm.VmInstance.create(rt, &mod, &rt.capabilities, bench_limits);
+        defer inst.destroy();
+        for (init_fids.items) |init_id| {
+            const init_out = inst.callFunction(init_id, &.{}, bench_limits, null);
+            if (init_out.status != .ok) {
+                std.debug.print("r05-vm-bench-init-fail:{s}\n", .{init_out.code});
+                std.process.exit(6);
+            }
+        }
+        const target_fid = mod.functions[fn_idx].function_id;
+        for (0..warmup_iters) |_| {
+            _ = inst.callFunction(target_fid, call_args.items, bench_limits, null);
+        }
+        const gc_allocs_before = rt.gc.next_id;
+        const gc_minor_before = rt.gc.stats.minor_collections;
+        const gc_major_before = rt.gc.stats.major_collections;
+
+        const timer = std.Io.Timestamp.now(io, .awake);
+        var last_out = vm.ExecutionOutcome{ .status = .ok };
         for (0..bench_iters) |_| {
-            const o = vm.eval_bytecode_with_inits(rt, &mod, init_fids.items, mod.functions[fn_idx].function_id, call_args.items, &rt.capabilities, .{
-                .semantic_fuel = fuel,
-                .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
-                .use_superinstructions = !unfused,
-            }, null);
-            last_val = o.value.asI32();
+            last_out = inst.callFunction(target_fid, call_args.items, bench_limits, null);
         }
         const elapsed_ns = timer.untilNow(io, .awake).toNanoseconds();
-        const expanded_bytes = mod.functions[fn_idx].fused_ops.len * @sizeOf(bc.DecodedOp);
+        const gc_allocs = rt.gc.next_id - gc_allocs_before;
+        const gc_minor = rt.gc.stats.minor_collections - gc_minor_before;
+        const gc_major = rt.gc.stats.major_collections - gc_major_before;
+        const ps = mod.predecode_stats;
+        const expanded_bytes = ps.total_predecode_bytes;
+
         var out: std.ArrayListUnmanaged(u8) = .empty;
         defer out.deinit(allocator);
         try out.print(
             allocator,
-            "{{\"mode\":\"{s}\",\"iters\":{d},\"value\":{d},\"elapsedNs\":{d},\"fusedOps\":{d},\"expandedBytes\":{d}}}\n",
-            .{ if (unfused) "unfused" else "fused", bench_iters, last_val, elapsed_ns, mod.functions[fn_idx].fused_count, expanded_bytes },
+            "{{\"mode\":\"{s}\",\"iters\":{d},\"status\":\"{s}\",\"tag\":{d},\"value\":{d},\"i32\":{d},\"i64Str\":\"{d}\",\"u32\":{d},\"u64Str\":\"{d}\",\"f32Bits\":\"{x:0>8}\",\"f64Bits\":\"{x:0>16}\",\"bool\":{},\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"elapsedNs\":{d},\"fusedOps\":{d},\"expandedBytes\":{d},\"rawTbcBytes\":{d},\"hotUnfusedBytes\":{d},\"hotFusedBytes\":{d},\"coldSideTableBytes\":{d},\"predecodeBytes\":{d},\"fusionSkippedByTarget\":{d},\"gcAllocCount\":{d},\"gcMinorCollections\":{d},\"gcMajorCollections\":{d},\"gcLiveBytes\":{d},\"fusionBreakdown\":",
+            .{
+                if (unfused) "unfused" else "fused",
+                bench_iters,
+                @tagName(last_out.status),
+                @intFromEnum(last_out.value.tag),
+                last_out.value.asI32(),
+                last_out.value.asI32(),
+                last_out.value.asI64(),
+                last_out.value.asU32(),
+                last_out.value.asU64(),
+                @as(u32, @truncate(last_out.value.payload)),
+                last_out.value.payload,
+                last_out.value.payload != 0,
+                last_out.code,
+                last_out.fuel_consumed,
+                last_out.instructions_executed,
+                elapsed_ns,
+                ps.superinstructions_fused,
+                expanded_bytes,
+                ps.raw_tbc_bytes,
+                ps.hot_unfused_bytes,
+                ps.hot_fused_bytes,
+                ps.cold_side_table_bytes,
+                ps.total_predecode_bytes,
+                ps.fusion_skipped_by_target,
+                gc_allocs,
+                gc_minor,
+                gc_major,
+                rt.gc.stats.live_bytes,
+            },
         );
+        try appendFusionBreakdownJson(&out, allocator, ps.fusion_counts);
+        try out.appendSlice(allocator, "}\n");
         try writeStdout(io, out.items);
         return;
     }
@@ -247,12 +342,14 @@ pub fn main(init: std.process.Init) !void {
 
     var str_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer str_buf.deinit(allocator);
+    const gc_allocs_run_before = rt.gc.next_id;
     const res = vm.eval_bytecode_with_inits(rt, &mod, init_fids.items, mod.functions[fn_idx].function_id, call_args.items, &rt.capabilities, .{
         .semantic_fuel = fuel,
         .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
-        .use_superinstructions = !unfused and !use_debug,
+        .use_superinstructions = !unfused,
         .debug_hook = if (use_debug) &debug_hook else null,
     }, &str_buf);
+    const gc_allocs_run = rt.gc.next_id - gc_allocs_run_before;
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(allocator);
@@ -288,15 +385,25 @@ pub fn main(init: std.process.Init) !void {
             try out.append(allocator, ch);
         }
     }
+    const ps_run = mod.predecode_stats;
     try out.print(
         allocator,
-        "\",\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"sourceStart\":{d},\"sourceEnd\":{d}",
+        "\",\"code\":\"{s}\",\"fuelConsumed\":{d},\"instructions\":{d},\"sourceStart\":{d},\"sourceEnd\":{d},\"gcAllocCount\":{d},\"gcMinorCollections\":{d},\"gcMajorCollections\":{d},\"gcLiveBytes\":{d},\"predecodeBytes\":{d},\"hotUnfusedBytes\":{d},\"hotFusedBytes\":{d},\"coldSideTableBytes\":{d},\"fusedSuperinstructions\":{d}",
         .{
             res.code,
             res.fuel_consumed,
             res.instructions_executed,
             res.source_start,
             res.source_end,
+            gc_allocs_run,
+            rt.gc.stats.minor_collections,
+            rt.gc.stats.major_collections,
+            rt.gc.stats.live_bytes,
+            ps_run.total_predecode_bytes,
+            ps_run.hot_unfused_bytes,
+            ps_run.hot_fused_bytes,
+            ps_run.cold_side_table_bytes,
+            ps_run.superinstructions_fused,
         },
     );
     if (use_debug) {

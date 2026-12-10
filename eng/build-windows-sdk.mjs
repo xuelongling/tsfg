@@ -75,6 +75,20 @@ const SDK_USER_DOC_FILES = [
   'gpu-and-deployment.md',
 ];
 
+const REQUIRED_RUNTIME_VM_SOURCES = [
+  'runtime/vm/dispatch-super.zig',
+  'runtime/vm/predecode.zig',
+  'runtime/vm/superinstructions.zig',
+];
+
+const REQUIRED_SDK_TOOLING_FILES = [
+  'tooling/cli/args.mjs',
+  'tooling/cli/cmd-bench.mjs',
+  'tooling/cli/commands.mjs',
+  'tooling/fuzz/adversarial-runner.mjs',
+  'tooling/fuzz/churn-stress.mjs',
+];
+
 const SDK_README_MD = `<!-- SPDX-License-Identifier: MIT -->
 
 # tsfg Windows x64 Binary SDK
@@ -453,6 +467,11 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     await mkdir(path.join(sdkDir, sub), { recursive: true });
   }
 
+  for (const rel of REQUIRED_RUNTIME_VM_SOURCES) {
+    if (!existsSync(path.join(REPO_ROOT, rel))) {
+      throw new Error(`sdk: required VM runtime source missing: ${rel}`);
+    }
+  }
   const bins = await ensureRuntimeBinaries(opts);
   const frontendExe = resolveFrontendExe(opts.frontendExe);
   const coreIrExe = resolveCoreIrExe(opts.coreIrExe);
@@ -497,9 +516,9 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
       filter: (src) => src === path.join(REPO_ROOT, 'eng') || src.endsWith('.mjs') || src.endsWith('.json'),
     }),
   ]);
-  for (const requiredTool of ['tooling/fuzz/adversarial-runner.mjs', 'tooling/fuzz/churn-stress.mjs']) {
-    if (!existsSync(path.join(sdkDir, ...requiredTool.split('/')))) {
-      throw new Error(`sdk: required tooling module missing in staged SDK: ${requiredTool}`);
+  for (const rel of REQUIRED_SDK_TOOLING_FILES) {
+    if (!existsSync(path.join(sdkDir, ...rel.split('/')))) {
+      throw new Error(`sdk: required tooling file missing from staged SDK: ${rel}`);
     }
   }
 

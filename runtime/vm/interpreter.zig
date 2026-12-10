@@ -7,6 +7,7 @@ const rt_mod = @import("../tsfg-core-runtime.zig");
 const platform = @import("../tsfg-platform.zig");
 const types = @import("types.zig");
 const patch_mgr = @import("patch-manager.zig");
+const super_mod = @import("superinstructions.zig");
 const dispatch_numeric = @import("dispatch-numeric.zig");
 const dispatch_objects = @import("dispatch-objects.zig");
 const dispatch_collections = @import("dispatch-collections.zig");
@@ -667,33 +668,49 @@ pub const VmInstance = struct {
 
         for (0..@min(args.len, func.param_count)) |i| regs[i] = args[i];
 
-        const ops = if (self.limits.use_superinstructions) func.fused_ops else func.unfused_ops;
+        // Seamless DebugHook unfused fallback: attaching DebugHook ALWAYS runs the unfused 1:1 stream!
+        var use_fused = self.limits.use_superinstructions and self.limits.debug_hook == null;
+        var ops = if (use_fused) func.predecoded.fused_stream else func.predecoded.unfused_stream;
+        var active_handlers = if (use_fused) func.predecoded.fused_handlers else func.handlers;
         var pc: usize = 0;
 
         while (pc < ops.len) {
             if (self.failed) return TypedVal.undef();
             const ins = ops[pc];
-            const span = func.cold_spans[ins.aux];
             if (self.limits.debug_hook) |dbg| {
-                if (dbg.matches(fn_idx, @intCast(pc), span)) {
-                    self.recordDebugPause(dbg, fn_idx, @intCast(pc), span, regs);
+                const dbg_span = func.cold_spans[pc];
+                if (dbg.matches(fn_idx, @intCast(pc), dbg_span)) {
+                    self.recordDebugPause(dbg, fn_idx, @intCast(pc), dbg_span, regs);
                 }
             }
-            const phys_cost: u64 = if (ins.flags == 1) 2 else 1;
+            const phys_cost: u64 = ins.phys_cost;
             if (self.phys_ops + phys_cost > self.limits.physical_instructions) {
-                self.setAbort("r05-execution-abort-budget", span);
+                if (use_fused and phys_cost > 1) {
+                    const orig_pc: usize = func.predecoded.cold.origPcAt(pc);
+                    use_fused = false;
+                    ops = func.predecoded.unfused_stream;
+                    active_handlers = func.handlers;
+                    pc = orig_pc;
+                    continue;
+                }
+                self.setAbort("r05-execution-abort-budget", func.predecoded.spanAt(use_fused, pc, 0));
                 return TypedVal.undef();
             }
-            self.phys_ops += phys_cost;
 
             const op_e: Op = @enumFromInt(ins.op);
+            if (ins.op >= 200) {
+                if (super_mod.execSuperOp(self, active_mod, func, regs, ins, op_e, &pc)) |ret| return ret;
+                continue;
+            }
+            self.phys_ops += 1;
+
             switch (op_e) {
                 .nop => {
                     pc += 1;
                 },
                 .fuel => {
                     if (self.fuel == 0) {
-                        self.setTrap("r01-t-fuel", "r01-fuel", span);
+                        self.setTrap("r01-t-fuel", "r01-fuel", func.predecoded.spanAt(use_fused, pc, 0));
                         return TypedVal.undef();
                     }
                     self.fuel -= 1;
@@ -713,16 +730,8 @@ pub const VmInstance = struct {
                 .ret => {
                     return if (ins.a == 0xFFFF) TypedVal.undef() else regs[ins.a];
                 },
-                .super_br_if_lt_i32 => {
-                    const cond = regs[ins.a].asI32() < regs[ins.b].asI32();
-                    regs[ins.dst] = TypedVal.fromBool(cond);
-                    if (cond) {
-                        pc = @intCast(ins.imm32);
-                    } else {
-                        pc += 2;
-                    }
-                },
                 .call_direct, .call_method => {
+                    const span = func.predecoded.spanAt(use_fused, pc, 0);
                     const callee_idx: u32 = @intCast(ins.imm32);
                     const slice = regs[ins.a .. ins.a + ins.b];
                     if (op_e == .call_method and ins.b > 0) {
@@ -758,7 +767,7 @@ pub const VmInstance = struct {
                     }
                     if (self.failed) return TypedVal.undef();
                     if (self.exc_active) {
-                        if (self.findExceptionHandler(func, pc)) |hpc| {
+                        if (findHandlerInSlice(active_handlers, pc)) |hpc| {
                             pc = hpc;
                             continue;
                         }
@@ -768,6 +777,7 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .call_hot => {
+                    const span = func.predecoded.spanAt(use_fused, pc, 0);
                     const cell_id: u32 = @intCast(ins.imm32);
                     const slice = regs[ins.a .. ins.a + ins.b];
                     var rv: TypedVal = TypedVal.undef();
@@ -796,7 +806,7 @@ pub const VmInstance = struct {
                     }
                     if (self.failed) return TypedVal.undef();
                     if (self.exc_active) {
-                        if (self.findExceptionHandler(func, pc)) |hpc| {
+                        if (findHandlerInSlice(active_handlers, pc)) |hpc| {
                             pc = hpc;
                             continue;
                         }
@@ -806,6 +816,7 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .call_vtable => {
+                    const span = func.predecoded.spanAt(use_fused, pc, 0);
                     const vslot: u32 = @intCast(ins.imm32);
                     const recv = regs[ins.a].obj_ptr orelse {
                         self.setTrap("r01-t-invalid-handle", "r01-references", span);
@@ -858,7 +869,7 @@ pub const VmInstance = struct {
                     }
                     if (self.failed) return TypedVal.undef();
                     if (self.exc_active) {
-                        if (self.findExceptionHandler(func, pc)) |hpc| {
+                        if (findHandlerInSlice(active_handlers, pc)) |hpc| {
                             pc = hpc;
                             continue;
                         }
@@ -868,6 +879,7 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .call_indirect => {
+                    const span = func.predecoded.spanAt(use_fused, pc, 0);
                     const cl_val = regs[ins.a];
                     const cl_obj = cl_val.obj_ptr orelse {
                         self.setTrap("r01-t-invalid-handle", "r01-closures", span);
@@ -893,7 +905,7 @@ pub const VmInstance = struct {
                                     regs[ins.dst] = self.applyHotDispatchResult(hr, span);
                                     if (self.failed) return TypedVal.undef();
                                     if (self.exc_active) {
-                                        if (self.findExceptionHandler(func, pc)) |hpc| {
+                                        if (findHandlerInSlice(active_handlers, pc)) |hpc| {
                                             pc = hpc;
                                             continue;
                                         }
@@ -962,7 +974,7 @@ pub const VmInstance = struct {
                     }
                     if (self.failed) return TypedVal.undef();
                     if (self.exc_active) {
-                        if (self.findExceptionHandler(func, pc)) |hpc| {
+                        if (findHandlerInSlice(active_handlers, pc)) |hpc| {
                             pc = hpc;
                             continue;
                         }
@@ -974,7 +986,7 @@ pub const VmInstance = struct {
                 .throw_exc => {
                     self.exc_active = true;
                     self.exc_val = regs[ins.a];
-                    if (self.findExceptionHandler(func, pc)) |hpc| {
+                    if (findHandlerInSlice(active_handlers, pc)) |hpc| {
                         pc = hpc;
                     } else {
                         return TypedVal.undef();
@@ -987,6 +999,7 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .host_call => {
+                    const span = func.predecoded.spanAt(use_fused, pc, 0);
                     const cap_id: u32 = @bitCast(ins.imm32);
                     if (self.fuel == 0) {
                         self.setTrap("r01-t-fuel", "r01-fuel", span);
@@ -1002,21 +1015,21 @@ pub const VmInstance = struct {
                     pc += 1;
                 },
                 .gc_safepoint => {
-                    self.maybeGcSafepoint(true, span);
+                    self.maybeGcSafepoint(true, func.predecoded.spanAt(use_fused, pc, 0));
                     pc += 1;
                 },
                 .unreachable_trap => {
-                    self.setTrap("r01-t-invalid-handle", "r01-control", span);
+                    self.setTrap("r01-t-invalid-handle", "r01-control", func.predecoded.spanAt(use_fused, pc, 0));
                     return TypedVal.undef();
                 },
                 .global_get, .global_set, .new_obj, .new_obj_dyn, .clone_obj, .field_get, .field_set, .make_closure, .array_new, .array_len, .array_get, .array_set, .array_push, .array_pop, .span_new, .span_mut_new, .span_set, .span_release, .assert_non_null, .array_resize, .get_type_id, .mark_uninit, .mark_init, .check_init, .ecs_col_get, .ecs_col_set => {
-                    if (dispatch_objects.execObjectOp(self, active_mod, regs, ins, op_e, span, &pc)) |ret| return ret;
+                    if (dispatch_objects.execObjectOp(self, active_mod, regs, ins, op_e, func.predecoded.spanAt(use_fused, pc, 0), &pc)) |ret| return ret;
                 },
                 .const_str, .str_len, .str_concat, .str_slice, .str_char_code_at, .str_view, .str_view_len, .str_view_byte_at, .collection_entries, .str_to_string, .str_to_case, .console_log, .typeof_op, .instanceof_op, .env_new, .env_get, .env_set, .map_new, .map_get, .map_set, .map_has, .map_delete, .map_size, .set_new, .set_add, .set_has, .set_delete, .set_size => {
-                    if (dispatch_collections.execCollectionOp(self, active_mod, regs, ins, op_e, span, &pc)) |ret| return ret;
+                    if (dispatch_collections.execCollectionOp(self, active_mod, regs, ins, op_e, func.predecoded.spanAt(use_fused, pc, 0), &pc)) |ret| return ret;
                 },
                 else => {
-                    if (dispatch_numeric.execNumericOp(self, active_mod, regs, ins, op_e, span, &pc)) |ret| return ret;
+                    if (dispatch_numeric.execNumericOp(self, active_mod, regs, ins, op_e, func.predecoded.spanAt(use_fused, pc, 0), &pc)) |ret| return ret;
                 },
             }
         }
@@ -1024,12 +1037,16 @@ pub const VmInstance = struct {
         return TypedVal.undef();
     }
 
-    pub fn findExceptionHandler(self: *VmInstance, func: *const bc.VerifiedFunction, pc: usize) ?usize {
-        _ = self;
+    fn findHandlerInSlice(handlers: []const bc.ExceptionHandler, pc: usize) ?usize {
         const pc32: u32 = @intCast(pc);
-        for (func.handlers) |h| {
+        for (handlers) |h| {
             if (pc32 >= h.try_start and pc32 < h.try_end) return h.handler_pc;
         }
         return null;
+    }
+
+    pub fn findExceptionHandler(self: *VmInstance, func: *const bc.VerifiedFunction, pc: usize) ?usize {
+        _ = self;
+        return findHandlerInSlice(func.handlers, pc);
     }
 };

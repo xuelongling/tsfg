@@ -174,6 +174,16 @@ export const R05_OP_NAMES = Object.freeze({
   200: 'super_add_i32_imm',
   201: 'super_br_if_lt_i32',
   202: 'super_inc_local_i32',
+  203: 'super_sub_mul_i32_imm',
+  204: 'super_local_arith_mov',
+  205: 'super_br_if_cmp_i32',
+  206: 'super_fuel_br_if_cmp',
+  207: 'super_for_inc_lt_backedge',
+  208: 'super_span_get_const',
+  209: 'super_span_get_add',
+  210: 'super_field_get_ic_arith',
+  211: 'super_field_inc_ic',
+  212: 'super_ecs_col_get_arith',
 });
 
 export const R05_VAL_TAG_NAMES = Object.freeze({

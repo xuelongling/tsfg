@@ -5,6 +5,7 @@ const bc = @import("../tsfg-bytecode.zig");
 const gc_mod = @import("../gen-gc.zig");
 const rt_mod = @import("../tsfg-core-runtime.zig");
 const platform = @import("../tsfg-platform.zig");
+const predecode = @import("predecode.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -17,7 +18,7 @@ pub fn execCollectionOp(
     self: *VmInstance,
     active_mod: *const bc.VerifiedModule,
     regs: []TypedVal,
-    ins: bc.DecodedOp,
+    ins: predecode.PredecodedInst,
     op_e: Op,
     span: bc.SourceSpan,
     pc: *usize,

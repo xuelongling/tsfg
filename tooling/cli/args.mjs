@@ -8,6 +8,7 @@ export const HELP_TEXT =
   '  build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]\n' +
   '  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]\n' +
   '  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n' +
+  '  bench [filter|file.ts|dir] [--json] [--report <path>] [--iters N] [--warmup W]\n' +
   '  inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg|.d.ts>\n' +
   '  lsp              Start JSON-RPC 2.0 tsfg-lsp over stdio\n' +
   '  dap              Start Debug Adapter Protocol tsfg-dap over stdio\n' +
@@ -23,6 +24,7 @@ export const SUBCOMMAND_HELP = Object.freeze({
   build: 'Usage: tsfgc build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]\n',
   run: 'Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]\n',
   aot: 'Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n',
+  bench: 'Usage: tsfgc bench [filter|file.ts|dir] [--json] [--report <path>] [--iters N] [--warmup W]\n',
 });
 
 export function requireOptionValue(cmd, argv, idx) {
@@ -195,9 +197,43 @@ export function parseTsfgcArgs(rawArgs) {
     }
     return { kind: 'aot', tsFile, aotOpts };
   }
+  if (subcmd === 'bench') {
+    if (rawArgs[1] === '--help' || rawArgs[1] === '-h') {
+      return { kind: 'help', text: SUBCOMMAND_HELP.bench, exitCode: 0 };
+    }
+    const hasFilter = Boolean(rawArgs[1] && !rawArgs[1].startsWith('-'));
+    const filter = hasFilter ? rawArgs[1] : null;
+    const startIdx = hasFilter ? 2 : 1;
+    /** @type {{ filter: string | null, json: boolean, reportPath?: string, iters?: number, warmup?: number }} */
+    const benchOpts = { filter, json: false };
+    for (let i = startIdx; i < rawArgs.length; i++) {
+      if (rawArgs[i] === '--json') benchOpts.json = true;
+      else if (rawArgs[i] === '--report') { benchOpts.reportPath = path.resolve(requireOptionValue('bench', rawArgs, i)); i++; }
+      else if (rawArgs[i] === '--iters') {
+        const rawN = requireOptionValue('bench', rawArgs, i); i++;
+        const n = Number(rawN);
+        if (!Number.isInteger(n) || n < 1) {
+          throw new TypeError(`tsfgc bench usage: invalid --iters value '${rawN}' (expected positive integer)`);
+        }
+        benchOpts.iters = n;
+      } else if (rawArgs[i] === '--warmup') {
+        const rawW = requireOptionValue('bench', rawArgs, i); i++;
+        const w = Number(rawW);
+        if (!Number.isInteger(w) || w < 0) {
+          throw new TypeError(`tsfgc bench usage: invalid --warmup value '${rawW}' (expected non-negative integer)`);
+        }
+        benchOpts.warmup = w;
+      } else if (rawArgs[i] === '--help' || rawArgs[i] === '-h') {
+        return { kind: 'help', text: SUBCOMMAND_HELP.bench, exitCode: 0 };
+      } else {
+        throw new TypeError(`tsfgc bench usage: unknown option '${rawArgs[i]}'`);
+      }
+    }
+    return { kind: 'bench', benchOpts };
+  }
 
   if (subcmd && !subcmd.startsWith('-')) {
-    throw new TypeError(`tsfgc usage: unknown command '${subcmd}'. Available commands: build, run, aot, inspect, lsp, dap, service, version, help`);
+    throw new TypeError(`tsfgc usage: unknown command '${subcmd}'. Available commands: build, run, aot, bench, inspect, lsp, dap, service, version, help`);
   }
 
   const options = new Map();
@@ -217,7 +253,7 @@ export function parseTsfgcArgs(rawArgs) {
     options.set(option, value);
   }
   if (!options.has('--ts')) {
-    throw new TypeError('tsfgc usage: --ts <file.ts> or a subcommand (build, run, aot, inspect, lsp, dap, service, version, help) is required');
+    throw new TypeError('tsfgc usage: --ts <file.ts> or a subcommand (build, run, aot, bench, inspect, lsp, dap, service, version, help) is required');
   }
   return { kind: 'legacy', options };
 }

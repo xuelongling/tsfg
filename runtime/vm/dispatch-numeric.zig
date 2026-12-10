@@ -5,6 +5,7 @@ const bc = @import("../tsfg-bytecode.zig");
 const gc_mod = @import("../gen-gc.zig");
 const rt_mod = @import("../tsfg-core-runtime.zig");
 const numeric_ops = @import("../core/numeric-ops.zig");
+const predecode = @import("predecode.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -182,7 +183,7 @@ pub fn execNumericOp(
     self: *VmInstance,
     active_mod: *const bc.VerifiedModule,
     regs: []TypedVal,
-    ins: bc.DecodedOp,
+    ins: predecode.PredecodedInst,
     op_e: Op,
     span: bc.SourceSpan,
     pc: *usize,
@@ -393,14 +394,6 @@ pub fn execNumericOp(
             }
             regs[ins.dst] = v;
             pc.* += 1;
-        },
-        .super_add_i32_imm => {
-            regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() +% ins.imm32);
-            pc.* += 2;
-        },
-        .super_inc_local_i32 => {
-            regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() +% ins.imm32);
-            pc.* += 2;
         },
         .bit_not => {
             const a = regs[ins.a];
