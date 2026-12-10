@@ -111,8 +111,9 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     ? null
     : await ensureLinuxTsfgRuntimeLib(opts.runtimeLib, opts);
 
+  const isaTag = opts.isa ?? 'x86-64-v2';
   const hashTag = createHash('sha256')
-    .update(`linux:${mode}:${profile}:${fastDevLink ? 'fastdev' : 'std'}:${emitOnlyFnIds.join(',')}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
+    .update(`linux:${mode}:${profile}:${isaTag}:${fastDevLink ? 'fastdev' : 'std'}:${emitOnlyFnIds.join(',')}:${effectiveAbi}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
     .slice(0, 12);
   const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot-linux'), `${opts.tag ?? 'app'}_${hashTag}`);
@@ -135,6 +136,7 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     `--out=${irObjPath}`,
     `--out-meta=${aotMetaPath}`,
   ];
+  if (opts.isa) coreArgs.push(`--isa=${opts.isa}`);
   if (emitOnlyFnIds.length > 0) coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
   runCoreIrUnified(compiled.hirJson, coreArgs, opts);
   const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));

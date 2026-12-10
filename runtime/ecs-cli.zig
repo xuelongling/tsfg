@@ -329,9 +329,8 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
                 const kind_s = if (so.get("nativeKind")) |kv| kv.string else "scale_add_1d";
                 const hmod = platform.openLibrary(allocator, dll_v.string) orelse return error.LibraryLoadFailed;
                 try loaded_dlls.append(allocator, hmod);
-                const sym_z = try allocator.dupeZ(u8, sym_s);
-                defer allocator.free(sym_z);
-                const raw = platform.lookupSymbol(hmod, sym_z.ptr) orelse return error.SymbolNotFound;
+                const resolved = ecs.resolveKernelSymbol(allocator, hmod, sym_s) orelse return error.SymbolNotFound;
+                const raw = resolved.ptr;
                 if (std.mem.eql(u8, kind_s, "integrate_2d")) {
                     const px = if (so.get("posX")) |v| try parseFieldRef(v) else ecs.FieldRef{ .access_idx = 0, .field_idx = 0 };
                     const py = if (so.get("posY")) |v| try parseFieldRef(v) else ecs.FieldRef{ .access_idx = 0, .field_idx = 1 };
@@ -439,7 +438,7 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
     }
     try out.print(
         allocator,
-        "],\"conflictCount\":{d},\"tasksCompleted\":{d},\"tasksStolen\":{d},\"threadsSpawned\":{d},\"poolDispatches\":{d},\"deterministic\":{},\"usedSimd\":{},\"trapped\":{},\"firstTrapSystem\":{d},\"firstTrapRow\":{d},\"snapshotRoundtripOk\":{},\"entities\":[",
+        "],\"conflictCount\":{d},\"tasksCompleted\":{d},\"tasksStolen\":{d},\"threadsSpawned\":{d},\"poolDispatches\":{d},\"deterministic\":{},\"usedSimd\":{},\"activeIsa\":\"{s}\",\"trapped\":{},\"firstTrapSystem\":{d},\"firstTrapRow\":{d},\"snapshotRoundtripOk\":{},\"entities\":[",
         .{
             schedule.conflicts.len,
             total_tasks,
@@ -448,6 +447,7 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
             pool.getTotalDispatches(),
             deterministic,
             used_simd,
+            ecs.activeIsa().name(),
             trapped,
             first_trap_sys,
             first_trap_row,

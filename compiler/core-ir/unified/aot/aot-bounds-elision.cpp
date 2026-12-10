@@ -23,10 +23,20 @@ bool isPureScalarElemType(llvm::StringRef elemTy) {
   return isScalarType(t);
 }
 
+bool isReadScratchSpanType(llvm::StringRef ty) {
+  return ty.starts_with("ReadScratchSpan<") && ty.ends_with(">");
+}
+
+bool isMutScratchSpanType(llvm::StringRef ty) {
+  return ty.starts_with("ScratchSpan<") && ty.ends_with(">");
+}
+
 std::string unwrapViewElemType(llvm::StringRef viewTy) {
   std::string base = stripNullish(viewTy);
   if (isReadSpanType(base)) return unwrapGenericArg(base, "ReadSpan<");
   if (isMutSpanType(base)) return unwrapGenericArg(base, "Span<");
+  if (isReadScratchSpanType(base)) return unwrapGenericArg(base, "ReadScratchSpan<");
+  if (isMutScratchSpanType(base)) return unwrapGenericArg(base, "ScratchSpan<");
   if (isStorageReadBufferType(base)) return unwrapGenericArg(base, "StorageReadBuffer<");
   if (isStorageBufferType(base)) return unwrapGenericArg(base, "StorageBuffer<");
   return "";
@@ -285,6 +295,7 @@ void collectIndexedViewsStmts(const std::vector<HirStmt> &stmts, llvm::StringRef
 bool isLengthInvariantBorrowViewType(llvm::StringRef ty) {
   if (isUnionType(ty)) return false;
   return isReadSpanType(ty) || isMutSpanType(ty) ||
+         isReadScratchSpanType(ty) || isMutScratchSpanType(ty) ||
          isStorageReadBufferType(ty) || isStorageBufferType(ty);
 }
 
@@ -321,12 +332,17 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
   if (!isEligibleIndexType(init.type)) return false;
   if (isVarAssignedOrCapturedInStmts(init.name, s.body)) return false;
 
-  // Condition 3: Initial value is a compile-time non-negative constant c >= 0.
+  // Condition 3: Initial value is either a compile-time non-negative constant c >= 0,
+  // or an arbitrary bounded start expression (guarded in preheader by `0 <= init` for signed `i32`).
   int64_t initConst = 0;
-  if (!tryExtractConstIntExpr(init.expr.get(), fl, initConst, init.name)) return false;
-  if (initConst < 0) return false;
-  if (init.type == "i32" && initConst > std::numeric_limits<int32_t>::max()) return false;
-  if (init.type == "u32" && initConst > 0xFFFFFFFFLL) return false;
+  bool hasInitConst = tryExtractConstIntExpr(init.expr.get(), fl, initConst, init.name);
+  if (hasInitConst) {
+    if (initConst < 0) return false;
+    if (init.type == "i32" && initConst > std::numeric_limits<int32_t>::max()) return false;
+    if (init.type == "u32" && initConst > 0xFFFFFFFFLL) return false;
+  }
+  const bool initNonNegStatic =
+      (init.type == "u32" || init.type == "usize") || (hasInitConst && initConst >= 0);
 
   // Condition 5 (stride part): exact unit stride +1 (`i++`, `++i`, `i += 1`, `i = i + 1`).
   if (!isExactUnitStrideUpdate(s.update.get(), init.name, fl)) return false;
@@ -341,7 +357,26 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
   out = {};
   out.indexVar = init.name;
   out.indexType = init.type;
+  out.hasInitConst = hasInitConst;
   out.initConst = initConst;
+  out.initNonNegStatic = initNonNegStatic;
+
+  auto collectCandidateViews = [&](llvm::StringRef excludeVar) {
+    std::set<std::string> candidateViews;
+    collectIndexedViewsStmts(s.body, init.name, candidateViews);
+    std::vector<ConstBoundViewPlan> views;
+    for (const auto &vName : candidateViews) {
+      if (vName == init.name || vName == excludeVar) continue;
+      const auto *vb = fl.lookupBinding(vName);
+      if (!vb || vb->bindingId == kInvalidBindingId || !vb->isConst || vb->isCaptured ||
+          !isStrictSpanType(vb->type)) {
+        continue;
+      }
+      if (isVarShadowedInStmts(vName, s.body)) continue;
+      views.push_back({vName, vb->type, vb->bindingId});
+    }
+    return views;
+  };
 
   // Case 4a: `i < view.length` or `i < toI32(view.length)` / `i < toUsize(view.length)`.
   std::string viewVar;
@@ -360,6 +395,7 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
     out.boundViewVar = viewVar;
     out.boundViewType = vb->type;
     out.boundViewBindingId = vb->bindingId;
+    out.constBoundViews = collectCandidateViews(viewVar);
     return true;
   }
 
@@ -375,40 +411,54 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
     if (nb && nb->isConst && !nb->isCaptured && !nb->lengthOfView.empty() &&
         nb->lengthOfViewBindingId != kInvalidBindingId && nb->lengthOfView != init.name) {
       const auto *vb = fl.lookupBinding(nb->lengthOfView);
-      if (vb && vb->bindingId == nb->lengthOfViewBindingId && vb->isConst && !vb->isCaptured &&
-          isStrictSpanType(vb->type) && !isVarShadowedInStmts(nb->lengthOfView, s.body) &&
+      if (!vb || vb->bindingId != nb->lengthOfViewBindingId) {
+        // Fail closed when `n` came from a shadowed outer view binding.
+        return false;
+      }
+      if (vb->isConst && !vb->isCaptured && isStrictSpanType(vb->type) &&
+          !isVarShadowedInStmts(nb->lengthOfView, s.body) &&
           (!bodyWritesViewIndex(nb->lengthOfView, init.name, s.body) || isMutSpanType(vb->type))) {
         out.boundIsViewLength = true;
         out.boundViewVar = nb->lengthOfView;
         out.boundViewType = vb->type;
         out.boundViewBindingId = vb->bindingId;
+        out.constBoundViews = collectCandidateViews(nb->lengthOfView);
         return true;
       }
+      return false;
     }
   }
 
-  // Case 4c: `i < K` where `K` is a compile-time constant with `initConst < K`
-  // (skip 0-trip constant loops; preheader proves `K <= view.length` on non-nullish spans).
+  // Case 4c: `i < K` where `K` is a compile-time constant `K >= 0`
+  // (skip guaranteed 0-trip constant loops; preheader proves `0 <= init < K && K <= view.length`).
   int64_t boundConst = 0;
-  if (tryExtractConstIntExpr(rhs, fl, boundConst, init.name) && boundConst > initConst && boundConst >= 0) {
+  if (tryExtractConstIntExpr(rhs, fl, boundConst, init.name) && boundConst >= 0 &&
+      (!hasInitConst || boundConst > initConst)) {
     if (init.type == "i32" && boundConst > std::numeric_limits<int32_t>::max()) return false;
     if (init.type == "u32" && boundConst > 0xFFFFFFFFLL) return false;
-    std::set<std::string> candidateViews;
-    collectIndexedViewsStmts(s.body, init.name, candidateViews);
-    for (const auto &vName : candidateViews) {
-      if (vName == init.name) continue;
-      const auto *vb = fl.lookupBinding(vName);
-      if (!vb || vb->bindingId == kInvalidBindingId || !vb->isConst || vb->isCaptured ||
-          !isStrictSpanType(vb->type)) {
-        continue;
-      }
-      if (isVarShadowedInStmts(vName, s.body)) continue;
-      out.constBoundViews.push_back({vName, vb->type, vb->bindingId});
-    }
+    out.constBoundViews = collectCandidateViews("");
     if (!out.constBoundViews.empty()) {
       out.boundIsConst = true;
       out.boundConst = boundConst;
       return true;
+    }
+  }
+
+  // Case 4d: `i < end` where `end` is a loop-invariant non-captured local/parameter of matching
+  // indexType (preheader proves `0 <= init && init < end && end <= view.length`).
+  if (rhs->kind == "local" && rhs->name != init.name) {
+    const auto *bb = fl.lookupBinding(rhs->name);
+    if (bb && bb->bindingId != kInvalidBindingId && bb->isConst && !bb->isCaptured &&
+        bb->type == init.type && bb->lengthOfView.empty() &&
+        !isVarShadowedInStmts(rhs->name, s.body) &&
+        !isVarAssignedOrCapturedInStmts(rhs->name, s.body)) {
+      out.constBoundViews = collectCandidateViews("");
+      if (!out.constBoundViews.empty()) {
+        out.boundIsLocal = true;
+        out.boundLocalVar = rhs->name;
+        out.boundLocalBindingId = bb->bindingId;
+        return true;
+      }
     }
   }
 
@@ -553,6 +603,26 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     mb.b.setInsertionPointToStart(exitLoopB);
   };
 
+  auto emitInitNonNegI1 = [&]() -> mlir::Value {
+    if (plan.initNonNegStatic) return mb.cI1(true);
+    mlir::Value init32 = mb.payToI32(loadSlot(iSlot).pay);
+    return mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::sge,
+                                       init32, mb.cI32(0));
+  };
+
+  auto emitInitLtBoundI1 = [&](mlir::Value boundPay) -> mlir::Value {
+    mlir::Value initPay = loadSlot(iSlot).pay;
+    if (plan.indexType == "usize") {
+      return mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult,
+                                         initPay, boundPay);
+    }
+    mlir::Value init32 = mb.payToI32(initPay);
+    mlir::Value bound32 = mb.payToI32(boundPay);
+    auto pred = (plan.indexType == "i32") ? mlir::arith::CmpIPredicate::slt
+                                          : mlir::arith::CmpIPredicate::ult;
+    return mlir::arith::CmpIOp::create(mb.b, loc(), pred, init32, bound32);
+  };
+
   if (plan.boundIsViewLength) {
     const LocalSlot *viewSlot = lookupLocal(plan.boundViewVar);
     if (!viewSlot) {
@@ -576,13 +646,14 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
       mb.b.setInsertionPointToStart(okB);
     }
 
+    mlir::Value initNonNeg = emitInitNonNegI1();
+    mlir::Value lenPay = mb.i32ToPay(len32);
+    mlir::Value hasTrip = emitInitLtBoundI1(lenPay);
+
     // If loop writes `view[i]`, verify mutability once in preheader via C-ABI when trip count > 0.
     bool writesView = bodyWritesViewIndex(plan.boundViewVar, plan.indexVar, s.body);
     bool isWritable = isMutSpanType(plan.boundViewType);
-    if (writesView) {
-      auto hasTrip = mlir::arith::CmpIOp::create(
-          mb.b, loc(), mlir::arith::CmpIPredicate::ult,
-          mb.cI32(static_cast<int32_t>(plan.initConst)), len32);
+    if (writesView && plan.initNonNegStatic && plan.constBoundViews.empty()) {
       mlir::Value isMutI32 = mb.callRet("tsfg_rt_span_is_mutable", mb.i32Ty,
                                         {engArg, mb.payToPtr(loadSlot(*viewSlot).pay)});
       emitCheckTrapOrExc();
@@ -597,33 +668,129 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
       mb.b.setInsertionPointToStart(roOkB);
     }
 
-    ElidedViewCtx ctx;
-    ctx.viewVar = plan.boundViewVar;
-    ctx.viewBindingId = plan.boundViewBindingId;
-    ctx.viewType = plan.boundViewType;
-    ctx.elemType = unwrapViewElemType(plan.boundViewType);
-    ctx.indexVar = plan.indexVar;
-    ctx.indexBindingId = indexBindingId;
-    ctx.isWritable = isWritable;
+    ElidedViewCtx primaryCtx;
+    primaryCtx.viewVar = plan.boundViewVar;
+    primaryCtx.viewBindingId = plan.boundViewBindingId;
+    primaryCtx.viewType = plan.boundViewType;
+    primaryCtx.elemType = unwrapViewElemType(plan.boundViewType);
+    primaryCtx.indexVar = plan.indexVar;
+    primaryCtx.indexBindingId = indexBindingId;
+    primaryCtx.isWritable = isWritable;
 
-    emitLoopBodyWithCond(
-        [&]() -> mlir::Value {
-          mlir::Value iv = loadSlot(iSlot).pay;
-          if (plan.indexType == "usize") {
-            return mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult,
-                                               iv, mb.i32ToPay(len32));
-          }
-          mlir::Value i32v = mb.payToI32(iv);
-          auto pred = (plan.indexType == "i32") ? mlir::arith::CmpIPredicate::slt
-                                                : mlir::arith::CmpIPredicate::ult;
-          return mlir::arith::CmpIOp::create(mb.b, loc(), pred, i32v, len32);
-        },
-        {ctx});
+    auto emitViewLenCond = [&]() -> mlir::Value {
+      mlir::Value iv = loadSlot(iSlot).pay;
+      if (plan.indexType == "usize") {
+        return mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult,
+                                           iv, lenPay);
+      }
+      mlir::Value i32v = mb.payToI32(iv);
+      auto pred = (plan.indexType == "i32") ? mlir::arith::CmpIPredicate::slt
+                                            : mlir::arith::CmpIPredicate::ult;
+      return mlir::arith::CmpIOp::create(mb.b, loc(), pred, i32v, len32);
+    };
+
+    // Fast single-path when `0 <= init` is statically proven and no secondary spans are indexed.
+    if (plan.initNonNegStatic && plan.constBoundViews.empty()) {
+      emitLoopBodyWithCond(emitViewLenCond, {primaryCtx});
+      popScope();
+      return true;
+    }
+
+    // Generalized preheader guard (`0 <= init` and secondary view `bound <= other.length` + mutability).
+    std::vector<ElidedViewCtx> allCtxs;
+    allCtxs.push_back(std::move(primaryCtx));
+    auto *checkB = createBlock();
+    auto *fastB = createBlock();
+    auto *slowB = createBlock();
+    auto *doneB = createBlock();
+    mlir::Value enterCheck = mlir::arith::AndIOp::create(mb.b, loc(), initNonNeg, hasTrip);
+    mlir::cf::CondBranchOp::create(mb.b, loc(), enterCheck, checkB, slowB);
+
+    mb.b.setInsertionPointToStart(checkB);
+    mlir::Value allOk = mb.cI1(true);
+    if (writesView) {
+      mlir::Value isMutI32 = mb.callRet("tsfg_rt_span_is_mutable", mb.i32Ty,
+                                        {engArg, mb.payToPtr(loadSlot(*viewSlot).pay)});
+      emitCheckTrapOrExc();
+      mlir::Value isMut = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne,
+                                                      isMutI32, mb.cI32(0));
+      allOk = mlir::arith::AndIOp::create(mb.b, loc(), allOk, isMut);
+    }
+    for (const auto &cv : plan.constBoundViews) {
+      const LocalSlot *vSlot = lookupLocal(cv.viewVar);
+      if (!vSlot) continue;
+      mlir::Value otherPtr = mb.payToPtr(loadSlot(*vSlot).pay);
+      mlir::Value otherLen32 = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, otherPtr});
+      emitCheckTrapOrExc();
+      mlir::Value boundOk = mlir::arith::CmpIOp::create(
+          mb.b, loc(), mlir::arith::CmpIPredicate::ule, lenPay, mb.i32ToPay(otherLen32));
+      allOk = mlir::arith::AndIOp::create(mb.b, loc(), allOk, boundOk);
+      if (bodyWritesViewIndex(cv.viewVar, plan.indexVar, s.body)) {
+        mlir::Value isMutI32 = mb.callRet("tsfg_rt_span_is_mutable", mb.i32Ty,
+                                          {engArg, mb.payToPtr(loadSlot(*vSlot).pay)});
+        emitCheckTrapOrExc();
+        mlir::Value isMut = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne,
+                                                        isMutI32, mb.cI32(0));
+        allOk = mlir::arith::AndIOp::create(mb.b, loc(), allOk, isMut);
+      }
+      ElidedViewCtx ctx;
+      ctx.viewVar = cv.viewVar;
+      ctx.viewBindingId = cv.viewBindingId;
+      ctx.viewType = cv.viewType;
+      ctx.elemType = unwrapViewElemType(cv.viewType);
+      ctx.indexVar = plan.indexVar;
+      ctx.indexBindingId = indexBindingId;
+      ctx.isWritable = isMutSpanType(cv.viewType);
+      allCtxs.push_back(std::move(ctx));
+    }
+    mlir::cf::CondBranchOp::create(mb.b, loc(), allOk, fastB, slowB);
+
+    uint32_t savedSlot = nextFrameSlot;
+    mb.b.setInsertionPointToStart(fastB);
+    emitLoopBodyWithCond(emitViewLenCond, allCtxs);
+    if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+    uint32_t afterFastSlot = nextFrameSlot;
+
+    nextFrameSlot = savedSlot;
+    mb.b.setInsertionPointToStart(slowB);
+    emitLoopBodyWithCond([&]() -> mlir::Value { return toCondI1(lowerExpr(s.cond.get())); }, {});
+    if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+    nextFrameSlot = std::max(afterFastSlot, nextFrameSlot);
+
+    mb.b.setInsertionPointToStart(doneB);
     popScope();
     return true;
   }
 
-  // Case 4c: constant bound `0 <= boundConst` — prove `boundConst <= view.length` once in preheader.
+  // Case 4c (const bound) and Case 4d (loop-invariant local bound):
+  // Preheader verifies `0 <= init && init < bound && bound <= view.length` (+ mutability if written).
+  mlir::Value boundPay;
+  if (plan.boundIsConst) {
+    boundPay = mb.cI64(plan.boundConst);
+  } else {
+    const LocalSlot *bSlot = lookupLocal(plan.boundLocalVar);
+    if (!bSlot) {
+      popScope();
+      return false;
+    }
+    boundPay = loadSlot(*bSlot).pay;
+  }
+
+  mlir::Value initNonNeg = emitInitNonNegI1();
+  mlir::Value hasTrip = emitInitLtBoundI1(boundPay);
+  mlir::Value enterCheck = mlir::arith::AndIOp::create(mb.b, loc(), initNonNeg, hasTrip);
+
+  // Normalized 64-bit unsigned bound for `bound <= view.length` comparison (valid because 0 <= init < bound).
+  mlir::Value boundU64 =
+      (plan.indexType == "usize") ? boundPay : mb.i32ToPay(mb.payToI32(boundPay));
+
+  auto *checkB = createBlock();
+  auto *fastB = createBlock();
+  auto *slowB = createBlock();
+  auto *doneB = createBlock();
+  mlir::cf::CondBranchOp::create(mb.b, loc(), enterCheck, checkB, slowB);
+
+  mb.b.setInsertionPointToStart(checkB);
   mlir::Value allOk = mb.cI1(true);
   std::vector<ElidedViewCtx> ctxs;
   for (const auto &cv : plan.constBoundViews) {
@@ -633,8 +800,7 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     mlir::Value len32 = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, spPtr});
     emitCheckTrapOrExc();
     mlir::Value boundOk = mlir::arith::CmpIOp::create(
-        mb.b, loc(), mlir::arith::CmpIPredicate::ule,
-        mb.cI64(plan.boundConst), mb.i32ToPay(len32));
+        mb.b, loc(), mlir::arith::CmpIPredicate::ule, boundU64, mb.i32ToPay(len32));
     allOk = mlir::arith::AndIOp::create(mb.b, loc(), allOk, boundOk);
     if (bodyWritesViewIndex(cv.viewVar, plan.indexVar, s.body)) {
       mlir::Value isMutI32 = mb.callRet("tsfg_rt_span_is_mutable", mb.i32Ty,
@@ -654,10 +820,6 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     ctx.isWritable = isMutSpanType(cv.viewType);
     ctxs.push_back(std::move(ctx));
   }
-
-  auto *fastB = createBlock();
-  auto *slowB = createBlock();
-  auto *doneB = createBlock();
   mlir::cf::CondBranchOp::create(mb.b, loc(), allOk, fastB, slowB);
 
   uint32_t savedSlot = nextFrameSlot;
@@ -667,13 +829,12 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
         mlir::Value iv = loadSlot(iSlot).pay;
         if (plan.indexType == "usize") {
           return mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult,
-                                             iv, mb.cI64(plan.boundConst));
+                                             iv, boundPay);
         }
         mlir::Value i32v = mb.payToI32(iv);
         auto pred = (plan.indexType == "i32") ? mlir::arith::CmpIPredicate::slt
                                               : mlir::arith::CmpIPredicate::ult;
-        return mlir::arith::CmpIOp::create(mb.b, loc(), pred, i32v,
-                                           mb.cI32(static_cast<int32_t>(plan.boundConst)));
+        return mlir::arith::CmpIOp::create(mb.b, loc(), pred, i32v, mb.payToI32(boundPay));
       },
       ctxs);
   if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
@@ -681,9 +842,7 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
 
   nextFrameSlot = savedSlot;
   mb.b.setInsertionPointToStart(slowB);
-  emitLoopBodyWithCond(
-      [&]() -> mlir::Value { return toCondI1(lowerExpr(s.cond.get())); },
-      {});
+  emitLoopBodyWithCond([&]() -> mlir::Value { return toCondI1(lowerExpr(s.cond.get())); }, {});
   if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
   nextFrameSlot = std::max(afterFastSlot, nextFrameSlot);
 

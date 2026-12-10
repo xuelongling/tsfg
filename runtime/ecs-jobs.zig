@@ -8,6 +8,7 @@ pub const legacy_world = @import("ecs/legacy-world.zig");
 pub const archetype_storage = @import("ecs/archetype-storage.zig");
 pub const tweak_tx = @import("ecs/tweak-tx.zig");
 pub const work_stealing_pool = @import("ecs/work-stealing-pool.zig");
+pub const isa_dispatch = @import("ecs/isa-dispatch.zig");
 pub const query_engine = @import("ecs/query-engine.zig");
 
 // Core types & legacy fixed-schema ECS world
@@ -72,6 +73,18 @@ pub const buildConflictGraphSchedule = query_engine.buildConflictGraphSchedule;
 pub const executeChunkBatchOps = query_engine.executeChunkBatchOps;
 pub const executeSchedule = query_engine.executeSchedule;
 
+pub const IsaTier = isa_dispatch.IsaTier;
+pub const IsaProbeResult = isa_dispatch.IsaProbeResult;
+pub const ResolvedKernelSymbol = isa_dispatch.ResolvedKernelSymbol;
+pub const DualIsaKernelPair = isa_dispatch.DualIsaKernelPair;
+pub const probeHostIsa = isa_dispatch.probeHostIsa;
+pub const activeIsa = isa_dispatch.activeIsa;
+pub const refreshActiveIsa = isa_dispatch.refreshActiveIsa;
+pub const selectIsaForEnv = isa_dispatch.selectIsaForEnv;
+pub const resolveKernelSymbol = isa_dispatch.resolveKernelSymbol;
+pub const resolveKernelSymbolForIsa = isa_dispatch.resolveKernelSymbolForIsa;
+
 test {
+    _ = @import("ecs/isa-dispatch.zig");
     _ = @import("ecs/tests.zig");
 }

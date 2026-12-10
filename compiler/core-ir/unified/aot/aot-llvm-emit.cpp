@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include "aot-loop-simd.h"
 #include "aot-module-ctx.h"
 #include "mlir/Conversion/ArithToLLVM/ArithToLLVM.h"
 #include "mlir/Conversion/ControlFlowToLLVM/ControlFlowToLLVM.h"
@@ -28,10 +29,6 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Triple.h"
-#include "llvm/Transforms/InstCombine/InstCombine.h"
-#include "llvm/Transforms/Scalar.h"
-#include "llvm/Transforms/Scalar/GVN.h"
-#include "llvm/Transforms/Utils.h"
 
 namespace tsfg::unified::aot {
 
@@ -365,12 +362,15 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   tOpts.NoNaNsFPMath = false;
   tOpts.NoSignedZerosFPMath = false;
 
+  const bool useAvx2Default = (opts.targetIsa == "avx2");
+  const char *defaultFeatures = useAvx2Default ? kIsaFeaturesAvx2 : kIsaFeaturesV2;
+
   auto cgOpt = (opts.optLevel >= 2) ? llvm::CodeGenOptLevel::Default : llvm::CodeGenOptLevel::None;
   std::unique_ptr<llvm::TargetMachine> tm(targetInfo->createTargetMachine(
-      triple, "x86-64-v2", "-avx,-avx2,-avx512f,-fma,-fma4", tOpts,
+      triple, kIsaCpuBaseline, defaultFeatures, tOpts,
       llvm::Reloc::PIC_, llvm::CodeModel::Small, cgOpt));
   if (!tm) {
-    error = "[unified-llvm-tm] failed to construct x86-64-v2 TargetMachine";
+    error = "[unified-llvm-tm] failed to construct x86-64 TargetMachine";
     return false;
   }
   llvmMod->setDataLayout(tm->createDataLayout());
@@ -378,26 +378,61 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   // Stamp strict FP & target CPU attributes on every defined function (NO FMA / NO fast-math!).
   for (auto &f : *llvmMod) {
     if (f.isDeclaration()) continue;
-    f.addFnAttr("target-cpu", "x86-64-v2");
-    f.addFnAttr("target-features", "-avx,-avx2,-avx512f,-fma,-fma4");
+    f.addFnAttr("target-cpu", kIsaCpuBaseline);
+    f.addFnAttr("target-features", defaultFeatures);
     f.addFnAttr("no-trapping-math", "true");
     f.addFnAttr("fp-contract", "off");
     if (opts.optLevel == 0) f.addFnAttr(llvm::Attribute::OptimizeNone), f.addFnAttr(llvm::Attribute::NoInline);
   }
 
-  // Run real LLVM scalar optimization passes at -O2 (strict IEEE float preserved!).
-  if (opts.optLevel >= 2) {
-    llvm::legacy::FunctionPassManager fpm(llvmMod.get());
-    fpm.add(llvm::createPromoteMemoryToRegisterPass());
-    fpm.add(llvm::createInstructionCombiningPass());
-    fpm.add(llvm::createReassociatePass());
-    fpm.add(llvm::createGVNPass());
-    fpm.add(llvm::createCFGSimplificationPass());
-    fpm.doInitialization();
-    for (auto &f : *llvmMod) {
-      if (!f.isDeclaration()) fpm.run(f);
+  // Emit dual-ISA `<sym>_v2` + `<sym>_avx2` pure-value `@system` SoA kernels, inject proven
+  // `noalias` metadata, and run the strict-IEEE-754 `-O2` loop optimization & vectorization pipeline!
+  LoopSimdPipelineReport loopReport;
+  if (!emitDualIsaEcsSoaKernels(prog, opts, *llvmMod, loopReport.ecsKernels, error)) {
+    return false;
+  }
+  annotateProvenNoAliasMetadata(prog, *llvmMod, loopReport);
+  if (!runStrictLoopSimdOptPipeline(*llvmMod, *tm, opts, loopReport, error)) {
+    return false;
+  }
+
+  if (auto *metaObj = out.metadata.getAsObject()) {
+    llvm::json::Array kernelArr;
+    for (const auto &k : loopReport.ecsKernels) {
+      llvm::json::Array colArr;
+      for (const auto &c : k.columns) {
+        colArr.push_back(llvm::json::Object{
+            {"accessIndex", static_cast<int64_t>(c.accessIndex)},
+            {"fieldIndex", static_cast<int64_t>(c.fieldIndex)},
+            {"component", c.componentName},
+            {"field", c.fieldName},
+            {"type", c.scalarType},
+            {"access", c.isWrite ? "write" : "read"},
+        });
+      }
+      llvm::json::Array spArr;
+      for (const auto &st : k.scalarParamTypes) spArr.push_back(st);
+      kernelArr.push_back(llvm::json::Object{
+          {"systemName", k.systemName},
+          {"functionId", k.functionId},
+          {"baseSym", k.baseSym},
+          {"symV2", k.symV2},
+          {"symAvx2", k.symAvx2},
+          {"columns", std::move(colArr)},
+          {"scalarParamTypes", std::move(spArr)},
+          {"canTrap", k.canTrap},
+          {"vectorizedV2", k.vectorizedV2},
+          {"vectorizedAvx2", k.vectorizedAvx2},
+      });
     }
-    fpm.doFinalization();
+    (*metaObj)["targetIsa"] = opts.targetIsa;
+    (*metaObj)["ecsKernels"] = std::move(kernelArr);
+    (*metaObj)["e3OptReport"] = llvm::json::Object{
+        {"noaliasAnnotatedFns", static_cast<int64_t>(loopReport.noaliasAnnotatedFns)},
+        {"vectorizedLoops", static_cast<int64_t>(loopReport.vectorizedLoops)},
+        {"slpVectorizedGroups", static_cast<int64_t>(loopReport.slpVectorizedGroups)},
+        {"strictFpClean", loopReport.strictFpClean},
+    };
   }
 
   if (llvm::verifyModule(*llvmMod, &llvm::errs())) {

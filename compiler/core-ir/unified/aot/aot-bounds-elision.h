@@ -50,7 +50,9 @@ struct ConstBoundViewPlan {
 struct UnitStrideLoopPlan {
   std::string indexVar;
   std::string indexType; // u32 | usize | i32
+  bool hasInitConst = false;
   int64_t initConst = 0;
+  bool initNonNegStatic = false; // true for u32/usize or compile-time initConst >= 0
 
   // True when loop bound is `view.length` (directly or via `const n = view.length`).
   bool boundIsViewLength = false;
@@ -61,6 +63,12 @@ struct UnitStrideLoopPlan {
   // True when loop bound is a compile-time constant `0 <= boundConst`.
   bool boundIsConst = false;
   int64_t boundConst = 0;
+
+  // True when loop bound is a loop-invariant non-captured local/parameter of matching indexType.
+  bool boundIsLocal = false;
+  std::string boundLocalVar;
+  LexicalBindingId boundLocalBindingId = kInvalidBindingId;
+
   std::vector<ConstBoundViewPlan> constBoundViews;
 };
 

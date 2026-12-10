@@ -11,8 +11,10 @@
       "unified/aot/aot-bounds-elision.cpp",
       "unified/aot/aot-cast-arith.cpp",
       "unified/aot/aot-control-exc.cpp",
+      "unified/aot/aot-ecs-kernels.cpp",
       "unified/aot/aot-expr-ops.cpp",
       "unified/aot/aot-llvm-emit.cpp",
+      "unified/aot/aot-loop-simd.cpp",
       "unified/aot/aot-module-ctx.cpp",
       "unified/aot/aot-shadow-frame.cpp",
       "unified/aot/aot-stdlib-calls.cpp",
@@ -32,6 +34,7 @@
       "unified-verify.h",
       "unified/aot/aot-bounds-elision.h",
       "unified/aot/aot-dialect.h",
+      "unified/aot/aot-loop-simd.h",
       "unified/aot/aot-module-ctx.h",
       "unified/bytecode/bc-builder.h"
     ],

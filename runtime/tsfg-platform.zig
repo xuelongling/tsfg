@@ -33,6 +33,7 @@ const Win32 = struct {
     extern "kernel32" fn GetProcAddress(hModule: DynLibHandle, lpProcName: [*:0]const u8) callconv(.winapi) ?SymbolPtr;
     extern "kernel32" fn FreeLibrary(hLibModule: DynLibHandle) callconv(.winapi) c_int;
     extern "kernel32" fn SetEnvironmentVariableW(lpName: [*:0]const u16, lpValue: ?[*:0]const u16) callconv(.winapi) c_int;
+    extern "kernel32" fn GetEnvironmentVariableW(lpName: [*:0]const u16, lpBuffer: ?[*]u16, nSize: u32) callconv(.winapi) u32;
     extern "kernel32" fn QueryPerformanceCounter(lpPerformanceCount: *i64) callconv(.winapi) c_int;
     extern "kernel32" fn QueryPerformanceFrequency(lpFrequency: *i64) callconv(.winapi) c_int;
     extern "kernel32" fn GetCurrentThreadId() callconv(.winapi) u32;
@@ -54,6 +55,8 @@ const Posix = struct {
     extern "c" fn dlsym(handle: DynLibHandle, symbol: [*:0]const u8) callconv(.c) ?SymbolPtr;
     extern "c" fn dlclose(handle: DynLibHandle) callconv(.c) c_int;
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) callconv(.c) c_int;
+    extern "c" fn unsetenv(name: [*:0]const u8) callconv(.c) c_int;
+    extern "c" fn getenv(name: [*:0]const u8) callconv(.c) ?[*:0]const u8;
 };
 
 pub fn openLibrary(allocator: std.mem.Allocator, path: []const u8) ?DynLibHandle {
@@ -98,6 +101,112 @@ pub fn setEnv(allocator: std.mem.Allocator, name: []const u8, value: []const u8)
         defer allocator.free(cval);
         _ = Posix.setenv(cname.ptr, cval.ptr, 1);
     }
+}
+
+pub fn unsetEnv(allocator: std.mem.Allocator, name: []const u8) void {
+    if (comptime IS_WINDOWS) {
+        const wname = std.unicode.utf8ToUtf16LeAllocZ(allocator, name) catch return;
+        defer allocator.free(wname);
+        _ = Win32.SetEnvironmentVariableW(wname, null);
+    } else {
+        const cname = allocator.dupeZ(u8, name) catch return;
+        defer allocator.free(cname);
+        _ = Posix.unsetenv(cname.ptr);
+    }
+}
+
+/// Read an environment variable into `out_buf` without allocating.
+/// Returns `null` if unset, empty, or if `name` / value exceeds buffer capacity.
+pub fn getEnvBuf(name: []const u8, out_buf: []u8) ?[]const u8 {
+    if (name.len == 0 or out_buf.len == 0) return null;
+    if (comptime IS_WINDOWS) {
+        if (name.len >= 128) return null;
+        var wname: [128:0]u16 = undefined;
+        const wn_len = std.unicode.utf8ToUtf16Le(&wname, name) catch return null;
+        wname[wn_len] = 0;
+        var wval: [256]u16 = undefined;
+        const got = Win32.GetEnvironmentVariableW(@ptrCast(&wname), &wval, @intCast(wval.len));
+        if (got == 0 or got >= wval.len) return null;
+        const utf8_len = std.unicode.utf16LeToUtf8(out_buf, wval[0..got]) catch return null;
+        return out_buf[0..utf8_len];
+    } else {
+        if (name.len >= 128) return null;
+        var cname: [128:0]u8 = undefined;
+        @memcpy(cname[0..name.len], name);
+        cname[name.len] = 0;
+        const ptr = Posix.getenv(@ptrCast(&cname)) orelse return null;
+        const slice = std.mem.span(ptr);
+        if (slice.len == 0 or slice.len > out_buf.len) return null;
+        @memcpy(out_buf[0..slice.len], slice);
+        return out_buf[0..slice.len];
+    }
+}
+
+/// Hardware CPUID + OS XGETBV YMM state probe for x86-64 ISA dispatch (`x86-64-v2` vs `AVX2`).
+pub const X86Features = struct {
+    max_cpuid_leaf: u32 = 0,
+    osxsave: bool = false,
+    avx: bool = false,
+    os_ymm_state: bool = false,
+    avx2: bool = false,
+
+    pub fn supportsAvx2(self: X86Features) bool {
+        return self.max_cpuid_leaf >= 7 and self.osxsave and self.avx and self.os_ymm_state and self.avx2;
+    }
+};
+
+fn x86Cpuid(leaf: u32, subleaf: u32) struct { eax: u32, ebx: u32, ecx: u32, edx: u32 } {
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    var edx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [eax] "={eax}" (eax),
+          [ebx] "={ebx}" (ebx),
+          [ecx] "={ecx}" (ecx),
+          [edx] "={edx}" (edx),
+        : [leaf] "{eax}" (leaf),
+          [subleaf] "{ecx}" (subleaf),
+    );
+    return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
+}
+
+fn x86Xgetbv(xcr: u32) u64 {
+    var eax: u32 = undefined;
+    var edx: u32 = undefined;
+    // Raw encoding of `xgetbv` (`0F 01 D0`) so `-mcpu=x86_64_v2` builds cleanly without `+xsave`;
+    // callers strictly guard invocation with `CPUID.1:ECX.OSXSAVE[bit 27] == 1`.
+    asm volatile (".byte 0x0f, 0x01, 0xd0"
+        : [eax] "={eax}" (eax),
+          [edx] "={edx}" (edx),
+        : [ecx] "{ecx}" (xcr),
+    );
+    return (@as(u64, edx) << 32) | @as(u64, eax);
+}
+
+pub fn probeX86Features() X86Features {
+    if (comptime builtin.cpu.arch != .x86_64) {
+        return .{};
+    }
+    const leaf0 = x86Cpuid(0, 0);
+    var feats = X86Features{ .max_cpuid_leaf = leaf0.eax };
+    if (leaf0.eax < 1) return feats;
+
+    const leaf1 = x86Cpuid(1, 0);
+    feats.osxsave = (leaf1.ecx & (@as(u32, 1) << 27)) != 0;
+    feats.avx = (leaf1.ecx & (@as(u32, 1) << 28)) != 0;
+
+    if (feats.osxsave) {
+        const xcr0 = x86Xgetbv(0);
+        // XCR0 bits 1 (XMM/SSE) and 2 (YMM/AVX) MUST both be enabled by the OS kernel.
+        feats.os_ymm_state = (xcr0 & 0x06) == 0x06;
+    }
+
+    if (leaf0.eax >= 7) {
+        const leaf7 = x86Cpuid(7, 0);
+        feats.avx2 = (leaf7.ebx & (@as(u32, 1) << 5)) != 0;
+    }
+    return feats;
 }
 
 pub fn monotonicTicks() i64 {

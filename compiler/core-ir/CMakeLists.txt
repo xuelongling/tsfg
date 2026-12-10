@@ -116,5 +116,5 @@ add_llvm_executable(tsfg-core-ir PARTIAL_SOURCES_INTENDED ${_tsfg_core_entry})
 target_link_libraries(tsfg-core-ir PRIVATE tsfg-core-common
   MLIRLLVMCommonConversion MLIRLLVMIRTransforms MLIRTransforms MLIRPass
   MLIRSPIRVDialect MLIRSPIRVSerialization MLIRSPIRVBinaryUtils
-  LLVMObject LLVMTarget LLVMMC LLVMScalarOpts LLVMInstCombine LLVMTransformUtils
+  LLVMObject LLVMTarget LLVMMC LLVMAnalysis LLVMScalarOpts LLVMInstCombine LLVMTransformUtils
   LLVMX86CodeGen LLVMX86Desc LLVMX86Info LLVMX86Disassembler LLVMX86AsmParser)
