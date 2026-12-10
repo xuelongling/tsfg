@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "unified-verify.h"
+#include "unified/ecs-v2-verify.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/LLVMContext.h"
@@ -100,10 +101,10 @@ bool isAbiSafeType(llvm::StringRef rawType, const HirProgram &prog, std::set<std
 }
 
 // Collect expression-level effects and array mutations.
-void scanExprEffects(const HirExpr *e, std::set<std::string> &effs, bool &mutArr) {
+void scanExprEffects(const HirExpr *e, const HirProgram &prog, std::set<std::string> &effs, bool &mutArr) {
   if (!e) return;
-  if (e->kind == "new" || e->kind == "array_lit" || e->kind == "object_lit" ||
-      e->kind == "obj_lit" || e->kind == "tuple_lit" || e->kind == "closure") {
+  if ((e->kind == "new" && !isZeroAllocEcsV2Expr(*e, prog)) || e->kind == "array_lit" ||
+      e->kind == "object_lit" || e->kind == "obj_lit" || e->kind == "tuple_lit" || e->kind == "closure") {
     effs.insert("alloc");
     effs.insert("managed_ref");
     if (e->kind == "closure") effs.insert("closure");
@@ -129,31 +130,31 @@ void scanExprEffects(const HirExpr *e, std::set<std::string> &effs, bool &mutArr
   } else if (e->kind == "prop_set" && e->name == "length" && e->receiver && isArrayType(e->receiver->type)) {
     mutArr = true;
   }
-  scanExprEffects(e->left.get(), effs, mutArr);
-  scanExprEffects(e->right.get(), effs, mutArr);
-  scanExprEffects(e->cond.get(), effs, mutArr);
-  scanExprEffects(e->thenExpr.get(), effs, mutArr);
-  scanExprEffects(e->elseExpr.get(), effs, mutArr);
-  scanExprEffects(e->receiver.get(), effs, mutArr);
-  for (const auto &a : e->args) scanExprEffects(a.get(), effs, mutArr);
-  for (const auto &p : e->props) scanExprEffects(p.value.get(), effs, mutArr);
+  scanExprEffects(e->left.get(), prog, effs, mutArr);
+  scanExprEffects(e->right.get(), prog, effs, mutArr);
+  scanExprEffects(e->cond.get(), prog, effs, mutArr);
+  scanExprEffects(e->thenExpr.get(), prog, effs, mutArr);
+  scanExprEffects(e->elseExpr.get(), prog, effs, mutArr);
+  scanExprEffects(e->receiver.get(), prog, effs, mutArr);
+  for (const auto &a : e->args) scanExprEffects(a.get(), prog, effs, mutArr);
+  for (const auto &p : e->props) scanExprEffects(p.value.get(), prog, effs, mutArr);
 }
 
-void scanStmtEffects(const HirStmt &s, std::set<std::string> &effs, bool &mutArr) {
+void scanStmtEffects(const HirStmt &s, const HirProgram &prog, std::set<std::string> &effs, bool &mutArr) {
   if (s.kind == "throw") effs.insert("throw");
-  scanExprEffects(s.expr.get(), effs, mutArr);
-  if (s.init) scanStmtEffects(*s.init, effs, mutArr);
-  scanExprEffects(s.cond.get(), effs, mutArr);
-  scanExprEffects(s.update.get(), effs, mutArr);
-  for (const auto &st : s.thenStmts) scanStmtEffects(st, effs, mutArr);
-  for (const auto &st : s.elseStmts) scanStmtEffects(st, effs, mutArr);
-  for (const auto &st : s.body) scanStmtEffects(st, effs, mutArr);
+  scanExprEffects(s.expr.get(), prog, effs, mutArr);
+  if (s.init) scanStmtEffects(*s.init, prog, effs, mutArr);
+  scanExprEffects(s.cond.get(), prog, effs, mutArr);
+  scanExprEffects(s.update.get(), prog, effs, mutArr);
+  for (const auto &st : s.thenStmts) scanStmtEffects(st, prog, effs, mutArr);
+  for (const auto &st : s.elseStmts) scanStmtEffects(st, prog, effs, mutArr);
+  for (const auto &st : s.body) scanStmtEffects(st, prog, effs, mutArr);
   for (const auto &c : s.cases) {
-    scanExprEffects(c.test.get(), effs, mutArr);
-    for (const auto &st : c.body) scanStmtEffects(st, effs, mutArr);
+    scanExprEffects(c.test.get(), prog, effs, mutArr);
+    for (const auto &st : c.body) scanStmtEffects(st, prog, effs, mutArr);
   }
-  for (const auto &st : s.catchBody) scanStmtEffects(st, effs, mutArr);
-  for (const auto &st : s.finallyBody) scanStmtEffects(st, effs, mutArr);
+  for (const auto &st : s.catchBody) scanStmtEffects(st, prog, effs, mutArr);
+  for (const auto &st : s.finallyBody) scanStmtEffects(st, prog, effs, mutArr);
 }
 
 // Collect all local names referenced inside an expression/statement subtree (for last-use liveness).
@@ -552,7 +553,7 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
     auto &eff = outEffects.transitiveEffectsByFn[fn.id];
     for (const auto &e : fn.effects) eff.insert(e);
     bool mutArr = false;
-    for (const auto &st : fn.body) scanStmtEffects(st, eff, mutArr);
+    for (const auto &st : fn.body) scanStmtEffects(st, prog, eff, mutArr);
     outEffects.mutatesArrayStructByFn[fn.id] = mutArr;
   }
 
@@ -662,6 +663,7 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
         }
       }
     }
+    verifyEcsV2Function(fn, prog, diags);
 
     // @abi function boundary safety
     if (fn.isAbi) {

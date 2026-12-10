@@ -16,12 +16,14 @@ pub const ServeEcsState = struct {
     allocator: std.mem.Allocator,
     loaded_dlls: std.StringHashMapUnmanaged(platform.DynLibHandle) = .empty,
     held_locks: std.ArrayListUnmanaged(HeldLock) = .empty,
+    system_ticks: ecs.SystemTickTracker = .{},
 
     pub fn init(allocator: std.mem.Allocator) ServeEcsState {
         return .{ .allocator = allocator };
     }
 
     pub fn deinit(self: *ServeEcsState) void {
+        self.system_ticks.deinit(self.allocator);
         self.releaseAllLocks();
         self.held_locks.deinit(self.allocator);
         var it = self.loaded_dlls.iterator();
@@ -671,6 +673,11 @@ fn handleEcsStep(
         for (alloc_i32s.items) |p| allocator.free(p);
         alloc_i32s.deinit(allocator);
     }
+    var alloc_filters: std.ArrayListUnmanaged([]u32) = .empty;
+    defer {
+        for (alloc_filters.items) |f| allocator.free(f);
+        alloc_filters.deinit(allocator);
+    }
 
     const active_isa_name = ecs.activeIsa().name();
     var resolved_isa_name: []const u8 = active_isa_name;
@@ -819,12 +826,32 @@ fn handleEcsStep(
             break :blk .{ .bytecode_ops = ops };
         };
 
+        const with_ids = ecs.parseFilterComponentIdsJson(allocator, &eng.dynamic_world, so, "withComponents") catch |err| {
+            try writeRpcError(out, allocator, req_obj, "ecs_step", ecs.tweakErrorCode(err), @errorName(err));
+            return;
+        };
+        if (with_ids.len > 0) try alloc_filters.append(allocator, with_ids);
+        const without_ids = ecs.parseFilterComponentIdsJson(allocator, &eng.dynamic_world, so, "withoutComponents") catch |err| {
+            try writeRpcError(out, allocator, req_obj, "ecs_step", ecs.tweakErrorCode(err), @errorName(err));
+            return;
+        };
+        if (without_ids.len > 0) try alloc_filters.append(allocator, without_ids);
+        const changed_ids = ecs.parseFilterComponentIdsJson(allocator, &eng.dynamic_world, so, "changedComponents") catch |err| {
+            try writeRpcError(out, allocator, req_obj, "ecs_step", ecs.tweakErrorCode(err), @errorName(err));
+            return;
+        };
+        if (changed_ids.len > 0) try alloc_filters.append(allocator, changed_ids);
+
         try sys_descs.append(allocator, .{
             .name = sname,
             .accesses = accs,
             .kernel = kernel,
             .params_f32 = pf32,
             .params_i32 = pi32,
+            .with_components = with_ids,
+            .without_components = without_ids,
+            .changed_components = changed_ids,
+            .initial_last_seen_tick = state.system_ticks.get(sname),
         });
     }
 
@@ -843,6 +870,7 @@ fn handleEcsStep(
     } else try eng.ensureThreadPool();
 
     var total_chunks: usize = 0;
+    var total_skipped: usize = 0;
     var total_tasks: usize = 0;
     var total_stolen: usize = 0;
     var used_simd = false;
@@ -857,6 +885,7 @@ fn handleEcsStep(
         };
         waves_exec += st.waves_executed;
         total_chunks += st.chunks_processed;
+        total_skipped += st.chunks_skipped_unchanged;
         total_tasks += st.tasks_completed;
         total_stolen += st.tasks_stolen;
         if (st.used_simd) used_simd = true;
@@ -866,14 +895,19 @@ fn handleEcsStep(
             break;
         }
     }
+    for (sys_descs.items, 0..) |sd, si| {
+        try state.system_ticks.set(state.allocator, sd.name, sched.getSystemLastSeenTick(si));
+    }
 
     try appendRpcPrefix(out, allocator, req_obj, "ecs_step", true);
     try out.print(
         allocator,
-        ",\"wavesExecuted\":{d},\"chunksProcessed\":{d},\"tasksCompleted\":{d},\"tasksStolen\":{d},\"usedSimd\":{s},\"activeIsa\":\"{s}\",\"resolvedIsa\":\"{s}\",\"trapped\":{s},\"firstTrapRow\":{d}}}\n",
+        ",\"wavesExecuted\":{d},\"chunksProcessed\":{d},\"chunksSkippedUnchanged\":{d},\"changeTick\":{d},\"tasksCompleted\":{d},\"tasksStolen\":{d},\"usedSimd\":{s},\"activeIsa\":\"{s}\",\"resolvedIsa\":\"{s}\",\"trapped\":{s},\"firstTrapRow\":{d}}}\n",
         .{
             waves_exec,
             total_chunks,
+            total_skipped,
+            eng.dynamic_world.currentTick(),
             total_tasks,
             total_stolen,
             if (used_simd) "true" else "false",
@@ -913,26 +947,6 @@ fn appendFieldValueJson(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.All
     }
 }
 
-fn countSoaPackedMismatches(world: *const ecs.DynamicEcsWorld) usize {
-    var mismatches: usize = 0;
-    for (world.archetypes.items) |arch| {
-        for (arch.chunks.items) |chunk| {
-            for (chunk.columns) |col| {
-                for (0..chunk.len) |row| {
-                    const base = row * col.stride;
-                    for (col.field_specs, 0..) |f, fi| {
-                        const fsz = f.kind.byteSize();
-                        const soa = col.field_buffers[fi][row * fsz .. (row + 1) * fsz];
-                        const aos = col.data[base + f.offset .. base + f.offset + fsz];
-                        if (!std.mem.eql(u8, soa, aos)) mismatches += 1;
-                    }
-                }
-            }
-        }
-    }
-    return mismatches;
-}
-
 fn handleEcsInspect(
     allocator: std.mem.Allocator,
     eng: *engine.TsfgEngine,
@@ -941,7 +955,7 @@ fn handleEcsInspect(
     out: *std.ArrayListUnmanaged(u8),
 ) !void {
     const world = &eng.dynamic_world;
-    const mismatches = countSoaPackedMismatches(world);
+    const mismatches = ecs.countSoaPackedMismatches(world);
 
     var targets: std.ArrayListUnmanaged(ecs.EntityHandle) = .empty;
     defer targets.deinit(allocator);

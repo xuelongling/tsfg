@@ -1123,6 +1123,19 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     emit(OP_CONST_U32, dst, 0, 0, 0, sp);
     return dst;
   }
+  if (e->kind == "ecs_cmd") {
+    uint16_t mark = nextReg;
+    for (const auto &a : e->args) {
+      compileExpr(a.get(), 0xFFFF);
+    }
+    nextReg = mark;
+    if (e->op == "spawn") {
+      emit(OP_CONST_U64, dst, 0, 0, static_cast<int32_t>(mc.internF64(0ULL)), sp);
+    } else {
+      emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+    }
+    return dst;
+  }
   error = "r05-bytecode-unsupported-expr: unknown HIR expr kind '" + e->kind + "'";
   emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
   return dst;

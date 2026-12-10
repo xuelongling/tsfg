@@ -136,6 +136,9 @@ pub fn build(b: *std.Build) void {
         "vm/dispatch-super.zig",
         "vm/predecode.zig",
         "vm/superinstructions.zig",
+        "ecs/query-filters.zig",
+        "ecs/command-buffer.zig",
+        "c-abi/ecs-abi.zig",
     };
     for (vm_predecode_sources) |rel| {
         _ = b.path(rel);

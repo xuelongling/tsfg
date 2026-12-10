@@ -62,12 +62,79 @@ export function extractEcsFromTsSource(sourceText) {
     const name = sm[1];
     const params = sm[2];
     const query = [];
-    const qRe = /(Read|Write)\s*<\s*([A-Za-z_]\w*)\s*>/g;
+    const withComponents = [];
+    const withoutComponents = [];
+    const changedComponents = [];
+    const qRe = /(Read|Write|With|Without|Changed)\s*<\s*([A-Za-z_]\w*)\s*>/g;
     let qm;
     while ((qm = qRe.exec(params)) !== null) {
-      query.push({ component: qm[2], access: qm[1].toLowerCase() });
+      const mode = qm[1].toLowerCase();
+      if (mode === 'read' || mode === 'write') {
+        query.push({ component: qm[2], access: mode });
+      } else if (mode === 'with') {
+        withComponents.push(qm[2]);
+      } else if (mode === 'without') {
+        withoutComponents.push(qm[2]);
+      } else if (mode === 'changed') {
+        changedComponents.push(qm[2]);
+      }
     }
-    systems.push({ name, query, fusable: true, effects: [] });
+    const cmdMatch = /([A-Za-z_]\w*)\s*:\s*CommandBuffer\b/.exec(params);
+    const commandParam = cmdMatch ? cmdMatch[1] : null;
+    systems.push({
+      name,
+      query,
+      withComponents,
+      withoutComponents,
+      changedComponents,
+      ...(commandParam ? { commandParam } : {}),
+      fusable: !commandParam,
+      effects: [],
+    });
+  }
+  return { components, systems };
+}
+
+/**
+ * Pure canonical `tsfg.hir.v1` ECS extractor (zero regex scraping).
+ * Reads `@component` schemas and `@system` descriptors including E5 `With`/`Without`/`Changed`
+ * filters and `CommandBuffer` parameter bindings directly from `tsfg-frontend --tsfg-hir-v1` output.
+ */
+export function extractEcsFromHir(hirProgram) {
+  const prog = hirProgram?.program ?? hirProgram ?? {};
+  const components = [];
+  for (const td of prog.types ?? []) {
+    if (td?.kind !== 'component') continue;
+    components.push({
+      id: td.id,
+      name: td.name,
+      ...(td.isAbi || td.abi ? { abi: true } : {}),
+      fields: (td.fields ?? []).map((f) => ({ name: f.name, type: f.type })),
+    });
+  }
+
+  const systems = [];
+  for (const fn of prog.functions ?? []) {
+    if (fn?.kind !== 'ecs_system' && !fn?.ecsSystem) continue;
+    const es = fn.ecsSystem ?? {};
+    const commandParam = es.commandParam ?? null;
+    systems.push({
+      name: es.name ?? fn.name,
+      functionId: fn.id,
+      queryParam: es.queryParam ?? null,
+      ...(commandParam ? { commandParam } : {}),
+      query: (es.accesses ?? []).map((a) => ({
+        component: a.component,
+        ...(a.componentId ? { componentId: a.componentId } : {}),
+        access: a.access,
+      })),
+      withComponents: (es.withComponents ?? []).map((f) => (typeof f === 'string' ? f : f.component)),
+      withoutComponents: (es.withoutComponents ?? []).map((f) => (typeof f === 'string' ? f : f.component)),
+      changedComponents: (es.changedComponents ?? []).map((f) => (typeof f === 'string' ? f : f.component)),
+      fusable: !commandParam,
+      effects: fn.effects ?? [],
+      hirFunction: fn,
+    });
   }
   return { components, systems };
 }
@@ -247,20 +314,41 @@ export function bindQueryColumnsByIndex(tmetaOrSchemas, querySpec) {
 }
 
 /**
- * Build static Read<T>/Write<T> conflict graph & parallel scheduling waves for a set of `@system` queries.
- * Rejects intra-system aliasing (same component declared Write+Write or Read+Write in one query) and
- * disallowed kernel effects (managed_alloc, gc_ref, throw, await, lock, escape_borrow).
+ * Build static Read<T>/Write<T>/With<T>/Without<T>/Changed<T> conflict graph & parallel scheduling
+ * waves for a set of `@system` queries.
+ * - Rejects intra-system aliasing (same component declared Write+Write or Read+Write in one query)
+ *   and disallowed kernel effects (`managed_alloc`, `gc_ref`, `throw`, `await`, `lock`, `escape_borrow`).
+ * - Existence-only filters (`With<T>`, `Without<T>`) participate ONLY in archetype bitmasks
+ *   (`requiredMask` / `excludedMask`) and introduce ZERO conflict edges!
+ * - `Changed<T>` participates in `requiredMask` + `changedMask` and orders cleanly after `Write<T>`
+ *   without conflicting with `Read<T>` or other `Changed<T>` systems.
  */
 export function analyzeQueryConflictGraph(systems, componentSchemas) {
   const compSet = new Set(componentSchemas.map((c) => c.name));
+  const compIdMap = new Map(componentSchemas.map((c, idx) => [c.name, c.componentId ?? idx]));
   const FORBIDDEN_EFFECTS = new Set(['managed_alloc', 'gc_ref', 'throw', 'await', 'lock', 'escape_borrow']);
+
+  const filterCompName = (entry) => (typeof entry === 'string' ? entry : entry?.component);
+  const maskHex = (names) => {
+    let m = 0n;
+    for (const name of names) {
+      const cid = compIdMap.get(name);
+      if (typeof cid === 'number' && cid >= 0 && cid < 64) {
+        m |= 1n << BigInt(cid);
+      }
+    }
+    return `0x${m.toString(16)}`;
+  };
 
   const normalized = [];
   for (const sys of systems) {
     if (sys.hirProgram) {
       validateHirQueryRowNonEscape(sys.hirProgram);
+      validateHirCommandBufferNonEscape(sys.hirProgram);
     } else if (sys.hirFunction) {
-      validateHirQueryRowNonEscape({ functions: [sys.hirFunction] });
+      const singleProg = { functions: [sys.hirFunction] };
+      validateHirQueryRowNonEscape(singleProg);
+      validateHirCommandBufferNonEscape(singleProg);
     }
     for (const eff of sys.effects ?? []) {
       if (FORBIDDEN_EFFECTS.has(eff)) {
@@ -269,7 +357,12 @@ export function analyzeQueryConflictGraph(systems, componentSchemas) {
     }
     const reads = new Set();
     const writes = new Set();
-    for (const q of sys.query ?? []) {
+    const withSet = new Set();
+    const withoutSet = new Set();
+    const changedSet = new Set();
+
+    const rawQuery = sys.query ?? sys.accesses ?? [];
+    for (const q of rawQuery) {
       if (!compSet.has(q.component)) {
         throw new TypeError(`r10-query-unknown-component: @system ${sys.name} references unknown @component '${q.component}'`);
       }
@@ -283,31 +376,74 @@ export function analyzeQueryConflictGraph(systems, componentSchemas) {
           throw new TypeError(`r10-query-alias-conflict: @system ${sys.name} has conflicting Read/Write access to '${q.component}'`);
         }
         reads.add(q.component);
+      } else if (q.access === 'with') {
+        withSet.add(q.component);
+      } else if (q.access === 'without') {
+        withoutSet.add(q.component);
+      } else if (q.access === 'changed') {
+        changedSet.add(q.component);
       } else {
         throw new TypeError(`r10-query-access-mode: invalid access '${q.access}'`);
       }
     }
+    for (const raw of sys.withComponents ?? []) {
+      const cname = filterCompName(raw);
+      if (!compSet.has(cname)) {
+        throw new TypeError(`r10-query-unknown-component: @system ${sys.name} With<${cname}> references unknown @component`);
+      }
+      withSet.add(cname);
+    }
+    for (const raw of sys.withoutComponents ?? []) {
+      const cname = filterCompName(raw);
+      if (!compSet.has(cname)) {
+        throw new TypeError(`r10-query-unknown-component: @system ${sys.name} Without<${cname}> references unknown @component`);
+      }
+      withoutSet.add(cname);
+    }
+    for (const raw of sys.changedComponents ?? []) {
+      const cname = filterCompName(raw);
+      if (!compSet.has(cname)) {
+        throw new TypeError(`r10-query-unknown-component: @system ${sys.name} Changed<${cname}> references unknown @component`);
+      }
+      changedSet.add(cname);
+    }
+
+    const withSorted = [...withSet].sort();
+    const withoutSorted = [...withoutSet].sort();
+    const changedSorted = [...changedSet].sort();
+    const requiredComps = [...new Set([...reads, ...writes, ...withSet, ...changedSet])].sort();
+    const commandParam = sys.commandParam ?? sys.hirFunction?.ecsSystem?.commandParam ?? null;
+
     normalized.push({
       name: sys.name,
       reads: [...reads].sort(),
       writes: [...writes].sort(),
+      withComponents: withSorted,
+      withoutComponents: withoutSorted,
+      changedComponents: changedSorted,
+      requiredMask: maskHex(requiredComps),
+      excludedMask: maskHex(withoutSorted),
+      changedMask: maskHex(changedSorted),
+      ...(commandParam ? { commandParam } : {}),
       conflictsWith: [],
-      fusable: Boolean(sys.fusable),
+      fusable: Boolean(sys.fusable) && !commandParam,
     });
   }
 
-  // Pairwise conflict detection (Write-Write or Write-Read; Read-Read is conflict-free!)
+  // Pairwise conflict detection (Write-Write, Write-Read, Write-Changed; Read-Read & With/Without are conflict-free!)
   const conflicts = [];
   for (let i = 0; i < normalized.length; i++) {
     for (let j = i + 1; j < normalized.length; j++) {
       const a = normalized[i];
       const b = normalized[j];
+      const aObs = new Set([...a.reads, ...a.changedComponents]);
+      const bObs = new Set([...b.reads, ...b.changedComponents]);
       const shared = new Set();
       for (const w of a.writes) {
-        if (b.writes.includes(w) || b.reads.includes(w)) shared.add(w);
+        if (b.writes.includes(w) || bObs.has(w)) shared.add(w);
       }
       for (const w of b.writes) {
-        if (a.reads.includes(w)) shared.add(w);
+        if (aObs.has(w)) shared.add(w);
       }
       if (shared.size > 0) {
         const comps = [...shared].sort();
@@ -603,6 +739,167 @@ export function validateHirQueryRowNonEscape(hirProgram) {
     const err = Object.assign(
       new TypeError(diagnostics.map((d) => d.message).join('; ')),
       { code: 'r10-query-row-escape', diagnostics },
+    );
+    throw err;
+  }
+  return { ok: true, diagnostics: [] };
+}
+
+/**
+ * Pure HIR-driven validator mirroring `r10-cmdbuf-escape` for E5 `CommandBuffer` parameters.
+ * Rejects `CommandBuffer` parameters on non-`@system` functions and any escape of a `@system`
+ * `CommandBuffer` outside direct `ecs_cmd` receiver position.
+ */
+export function checkHirCommandBufferNonEscape(hirProgram) {
+  const prog = hirProgram?.program ?? hirProgram ?? {};
+  const fns = Array.isArray(prog?.functions) ? prog.functions : [];
+  const fnById = new Map();
+  const childrenByParent = new Map();
+  for (const fn of fns) {
+    if (fn?.id) fnById.set(fn.id, fn);
+    if (fn?.parentFnId) {
+      if (!childrenByParent.has(fn.parentFnId)) childrenByParent.set(fn.parentFnId, []);
+      childrenByParent.get(fn.parentFnId).push(fn);
+    }
+  }
+
+  const diagnostics = [];
+  const isCmdExpr = (expr, cmdVars) => {
+    if (!expr || typeof expr !== 'object') return false;
+    if ((expr.kind === 'local' || expr.kind === 'env_var') && cmdVars.has(expr.name)) return true;
+    if (expr.kind === 'cast' || expr.kind === 'convert' || expr.kind === 'non_null') {
+      return isCmdExpr(expr.left ?? expr.expr, cmdVars);
+    }
+    if (expr.kind === 'ternary') {
+      return isCmdExpr(expr.thenExpr, cmdVars) || isCmdExpr(expr.elseExpr, cmdVars);
+    }
+    return false;
+  };
+  const cmdExprName = (expr, cmdVars) => {
+    if (!expr || typeof expr !== 'object') return '<cmds>';
+    if ((expr.kind === 'local' || expr.kind === 'env_var') && cmdVars.has(expr.name)) return expr.name;
+    if (expr.kind === 'cast' || expr.kind === 'convert' || expr.kind === 'non_null') {
+      return cmdExprName(expr.left ?? expr.expr, cmdVars);
+    }
+    return '<cmds>';
+  };
+
+  for (const fn of fns) {
+    const isSystem = fn.kind === 'ecs_system' || Boolean(fn.ecsSystem);
+    const cmdVars = new Set();
+    if (fn.ecsSystem?.commandParam) cmdVars.add(fn.ecsSystem.commandParam);
+    for (const p of fn.params ?? []) {
+      if (p?.type === 'CommandBuffer') {
+        if (!isSystem) {
+          diagnostics.push({
+            code: 'r10-cmdbuf-escape',
+            fn: fn.name,
+            binding: p.name,
+            reason: 'non-@system parameter',
+            span: p.span ?? fn.span ?? null,
+            message: `r10-cmdbuf-escape: CommandBuffer parameter '${p.name}' is only permitted in @system functions`,
+          });
+        } else {
+          cmdVars.add(p.name);
+        }
+      }
+    }
+    if (cmdVars.size === 0) continue;
+
+    const report = (binding, reason, span) => {
+      diagnostics.push({
+        code: 'r10-cmdbuf-escape',
+        fn: fn.name,
+        binding,
+        reason,
+        span: span ?? fn.span ?? null,
+        message: `r10-cmdbuf-escape: CommandBuffer '${binding}' in @system '${fn.name}' cannot escape via ${reason}`,
+      });
+    };
+
+    const checkClosures = (parentId, visited = new Set()) => {
+      for (const ch of childrenByParent.get(parentId) ?? []) {
+        if (visited.has(ch.id)) continue;
+        visited.add(ch.id);
+        for (const cap of ch.captures ?? []) {
+          if (cmdVars.has(cap.name)) report(cap.name, 'closure capture', ch.span);
+        }
+        checkClosures(ch.id, visited);
+      }
+    };
+    checkClosures(fn.id);
+
+    const inspectExpr = (expr) => {
+      if (!expr || typeof expr !== 'object') return;
+      if (expr.kind === 'ecs_cmd') {
+        for (const a of expr.args ?? []) inspectExpr(a);
+        return;
+      }
+      if (isCmdExpr(expr, cmdVars)) {
+        report(cmdExprName(expr, cmdVars), 'value escape', expr.span);
+        return;
+      }
+      if (expr.kind === 'closure' || expr.kind === 'alloc_closure' || expr.kind === 'fn_ref') {
+        const target = fnById.get(expr.target);
+        if (target) {
+          for (const cap of target.captures ?? []) {
+            if (cmdVars.has(cap.name)) report(cap.name, 'closure capture', expr.span ?? target.span);
+          }
+        }
+        return;
+      }
+      inspectExpr(expr.left);
+      inspectExpr(expr.right);
+      inspectExpr(expr.value);
+      inspectExpr(expr.cond);
+      inspectExpr(expr.then ?? expr.thenExpr);
+      inspectExpr(expr.else ?? expr.elseExpr);
+      inspectExpr(expr.receiver);
+      for (const a of expr.args ?? []) inspectExpr(a);
+      for (const p of expr.props ?? []) inspectExpr(p?.value);
+    };
+
+    const inspectStmts = (stmts) => {
+      if (!Array.isArray(stmts)) return;
+      for (const st of stmts) {
+        if (!st || typeof st !== 'object') continue;
+        if (st.kind === 'return' || st.kind === 'throw') {
+          if (isCmdExpr(st.expr, cmdVars)) report(cmdExprName(st.expr, cmdVars), `${st.kind} statement`, st.span);
+          else inspectExpr(st.expr);
+          continue;
+        }
+        if (st.kind === 'var') {
+          if (isCmdExpr(st.expr, cmdVars)) report(cmdExprName(st.expr, cmdVars), 'local alias binding', st.span);
+          else inspectExpr(st.expr);
+          continue;
+        }
+        inspectExpr(st.expr);
+        inspectExpr(st.cond);
+        inspectExpr(st.update);
+        if (st.init) inspectStmts([st.init]);
+        inspectStmts(st.body);
+        inspectStmts(st.then ?? st.thenStmts);
+        inspectStmts(st.else ?? st.elseStmts);
+        inspectStmts(st.tryBody);
+        inspectStmts(st.catchBody);
+        inspectStmts(st.finally ?? st.finallyBody);
+        for (const sc of st.cases ?? []) {
+          inspectExpr(sc.test);
+          inspectStmts(sc.body);
+        }
+      }
+    };
+    inspectStmts(fn.body);
+  }
+  return diagnostics;
+}
+
+export function validateHirCommandBufferNonEscape(hirProgram) {
+  const diagnostics = checkHirCommandBufferNonEscape(hirProgram);
+  if (diagnostics.length > 0) {
+    const err = Object.assign(
+      new TypeError(diagnostics.map((d) => d.message).join('; ')),
+      { code: 'r10-cmdbuf-escape', diagnostics },
     );
     throw err;
   }

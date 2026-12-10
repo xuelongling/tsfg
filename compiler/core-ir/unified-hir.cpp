@@ -468,6 +468,7 @@ bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string 
           HirEcsSystem es;
           es.name = getStr(ecs, "name");
           es.queryParam = getStr(ecs, "queryParam");
+          es.commandParam = getStr(ecs, "commandParam");
           if (const auto *acc = ecs->getArray("accesses")) {
             for (const auto &av : *acc) {
               if (const auto *ao = av.getAsObject()) {
@@ -480,6 +481,23 @@ bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string 
               }
             }
           }
+          auto parseFilterVec = [&](llvm::StringRef key, std::vector<HirEcsFilterComponent> &dst) {
+            if (const auto *arr = ecs->getArray(key)) {
+              for (const auto &fv : *arr) {
+                if (const auto *fo2 = fv.getAsObject()) {
+                  HirEcsFilterComponent fc;
+                  fc.component = getStr(fo2, "component");
+                  fc.componentId = getStr(fo2, "componentId");
+                  dst.push_back(std::move(fc));
+                } else if (auto s = fv.getAsString()) {
+                  dst.push_back({s->str(), ""});
+                }
+              }
+            }
+          };
+          parseFilterVec("withComponents", es.withComponents);
+          parseFilterVec("withoutComponents", es.withoutComponents);
+          parseFilterVec("changedComponents", es.changedComponents);
           if (const auto *sp = ecs->getArray("scalarParams")) {
             for (const auto &pv : *sp) es.scalarParams.push_back(parseParam(pv.getAsObject()));
           }

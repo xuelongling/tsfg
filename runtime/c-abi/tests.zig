@@ -657,3 +657,54 @@ test "S5 C-ABI tsfg_rt_span_is_mutable / span_get_unchecked / span_set_unchecked
     tsfg_rt_span_release(h, sp_mut);
 }
 
+test "E5 C-ABI tsfg_ecs_* dynamic world, change_tick, deterministic CommandBuffer replay & world digest" {
+    const alloc = std.testing.allocator;
+    const schema = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 4096, 2, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+
+    const c_ecs = rt.c_ecs;
+    const pos_id_i = c_ecs.tsfg_ecs_register_component(h, "Pos", 8, 4);
+    const tag_id_i = c_ecs.tsfg_ecs_register_component(h, "Tag", 4, 4);
+    try std.testing.expectEqual(@as(i32, 0), pos_id_i);
+    try std.testing.expectEqual(@as(i32, 1), tag_id_i);
+
+    const t0 = c_ecs.tsfg_ecs_change_tick(h);
+    var e0: c_ecs.TsfgResourceHandle = undefined;
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_spawn(h, 1, &e0));
+    try std.testing.expect(c_ecs.tsfg_ecs_change_tick(h) > t0);
+    try std.testing.expectEqual(@as(usize, 1), c_ecs.tsfg_ecs_live_count(h));
+
+    const q = c_ecs.tsfg_ecs_cmd_queue_create(h, 4).?;
+    defer c_ecs.tsfg_ecs_cmd_queue_destroy(h, q);
+
+    const pos_bytes = [_]u8{ 0, 0, 0x80, 0x3f, 0, 0, 0x00, 0x40 }; // (1.0f, 2.0f)
+    const tag_bytes = [_]u8{ 7, 0, 0, 0 };
+    const comp_ids = [_]u32{0};
+    const payloads = [_]?[*]const u8{&pos_bytes};
+    const lens = [_]usize{8};
+
+    var ph: c_ecs.TsfgResourceHandle = undefined;
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_cmd_spawn(q, 2, 0, 1, 0, 0, &comp_ids, &payloads, &lens, 1, &ph));
+    try std.testing.expectEqual(@as(u32, 0), ph.generation);
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_cmd_add_component(q, 2, 0, 1, 0, 1, ph, 1, &tag_bytes, 4));
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_cmd_despawn(q, 1, 0, 1, 1, 0, e0));
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_cmd_despawn(q, 3, 0, 1, 2, 0, e0)); // duplicate stale despawn
+
+    var stats: c_ecs.TsfgEcsCmdReplayStats = undefined;
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_cmd_replay(h, q, &stats));
+    try std.testing.expectEqual(@as(u64, 4), stats.recorded);
+    try std.testing.expectEqual(@as(u64, 1), stats.spawned);
+    try std.testing.expectEqual(@as(u64, 1), stats.added_components);
+    try std.testing.expectEqual(@as(u64, 1), stats.despawned);
+    try std.testing.expectEqual(@as(u64, 1), stats.rejected_stale);
+    try std.testing.expectEqual(@as(usize, 1), c_ecs.tsfg_ecs_live_count(h));
+
+    var digest1: [32]u8 = undefined;
+    var digest2: [32]u8 = undefined;
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_world_digest(h, &digest1));
+    try std.testing.expectEqual(@as(i32, 0), c_ecs.tsfg_ecs_world_digest(h, &digest2));
+    try std.testing.expectEqualSlices(u8, &digest1, &digest2);
+}
+

@@ -5,6 +5,8 @@ const legacy = @import("legacy-world.zig");
 const storage = @import("archetype-storage.zig");
 const pool_mod = @import("work-stealing-pool.zig");
 const isa_dispatch = @import("isa-dispatch.zig");
+const query_filters = @import("query-filters.zig");
+const command_buffer = @import("command-buffer.zig");
 
 const EcsError = legacy.EcsError;
 const Chunk = legacy.Chunk;
@@ -13,6 +15,9 @@ const DynamicChunk = storage.DynamicChunk;
 const DynamicEcsWorld = storage.DynamicEcsWorld;
 const CancelToken = pool_mod.CancelToken;
 const PersistentThreadPool = pool_mod.PersistentThreadPool;
+const QueryFilter = query_filters.QueryFilter;
+const WaveCommandQueue = command_buffer.WaveCommandQueue;
+const ChunkCommandRecorder = command_buffer.ChunkCommandRecorder;
 
 // ============================================================================
 // Batch SIMD Query Interpreter (4-wide @Vector + Exact First-Failure Preservation)
@@ -115,15 +120,8 @@ pub fn runBatchSimdCheckedDivI32(dst: []i32, num: []const i32, den: []const i32)
 // ============================================================================
 // Arbitrary Compiled `@system` Execution & Automatic Static Conflict-Graph Scheduler
 // ============================================================================
-pub const AccessMode = enum(u8) {
-    read = 0,
-    write = 1,
-};
-
-pub const ColumnAccess = struct {
-    comp_id: u32,
-    access: AccessMode,
-};
+pub const AccessMode = query_filters.AccessMode;
+pub const ColumnAccess = query_filters.ColumnAccess;
 
 pub const FieldRef = struct {
     access_idx: u16,
@@ -171,6 +169,9 @@ pub const ChunkKernelCtx = struct {
     params_f32: []const f32,
     params_i32: []const i32,
     row_count: usize,
+    system_idx: u32 = 0,
+    chunk_id: u64 = 0,
+    cmds: ?*ChunkCommandRecorder = null,
 };
 
 pub const ChunkCallbackFn = *const fn (*const ChunkKernelCtx, ?*anyopaque) EcsError!BatchExecOutcome;
@@ -213,6 +214,11 @@ pub const SystemDesc = struct {
     kernel: SystemKernel,
     params_f32: []const f32 = &.{},
     params_i32: []const i32 = &.{},
+    with_components: []const u32 = &.{},
+    without_components: []const u32 = &.{},
+    changed_components: []const u32 = &.{},
+    uses_command_buffer: bool = false,
+    initial_last_seen_tick: u64 = 0,
 };
 
 pub const SystemConflictEdge = struct {
@@ -225,14 +231,31 @@ pub const SystemSchedule = struct {
     allocator: std.mem.Allocator,
     systems: []const SystemDesc,
     required_masks: []u64,
+    filters: []QueryFilter,
+    system_last_seen_ticks: []u64,
     waves: [][]usize,
     conflicts: []SystemConflictEdge,
+    has_command_buffers: bool = false,
 
     pub fn deinit(self: *SystemSchedule) void {
         for (self.waves) |w| self.allocator.free(w);
         self.allocator.free(self.waves);
         self.allocator.free(self.required_masks);
+        self.allocator.free(self.filters);
+        self.allocator.free(self.system_last_seen_ticks);
         self.allocator.free(self.conflicts);
+    }
+
+    pub fn getSystemLastSeenTick(self: *const SystemSchedule, sys_idx: usize) u64 {
+        return self.system_last_seen_ticks[sys_idx];
+    }
+
+    pub fn setSystemLastSeenTick(self: *const SystemSchedule, sys_idx: usize, tick: u64) void {
+        self.system_last_seen_ticks[sys_idx] = tick;
+    }
+
+    pub fn resetChangeTicks(self: *const SystemSchedule) void {
+        @memset(self.system_last_seen_ticks, 0);
     }
 };
 
@@ -240,6 +263,7 @@ pub const ScheduleStats = struct {
     waves_executed: usize = 0,
     systems_executed: usize = 0,
     chunks_processed: usize = 0,
+    chunks_skipped_unchanged: usize = 0,
     tasks_completed: usize = 0,
     tasks_stolen: usize = 0,
     distinct_workers: usize = 0,
@@ -249,37 +273,47 @@ pub const ScheduleStats = struct {
     first_trap_system: usize = 0,
     first_trap_row: usize = 0,
     cancelled: bool = false,
+    commands_recorded: usize = 0,
+    commands_replayed: usize = 0,
+    commands_rejected_stale: usize = 0,
+    commands_rejected_invalid: usize = 0,
+    change_tick_after: u64 = 0,
 };
 
 /// Build a deterministic conflict-free parallel wave schedule for arbitrary `@system` descriptors.
-/// Rejects intra-system Read/Write or Write/Write aliasing with `error.BorrowConflict`.
+/// Rejects intra-system Read/Write or Write/Write aliasing with `error.BorrowConflict`,
+/// applies `With`/`Without`/`Changed` query filters, and ignores existence-only `With`/`Without`
+/// when computing inter-system conflict edges.
 pub fn buildConflictGraphSchedule(allocator: std.mem.Allocator, systems: []const SystemDesc) EcsError!SystemSchedule {
     const n = systems.len;
     const req_masks = allocator.alloc(u64, n) catch return error.OutOfMemory;
     errdefer allocator.free(req_masks);
+    const filters = allocator.alloc(QueryFilter, n) catch return error.OutOfMemory;
+    errdefer allocator.free(filters);
+    const last_seen_ticks = allocator.alloc(u64, n) catch return error.OutOfMemory;
+    errdefer allocator.free(last_seen_ticks);
     const read_masks = allocator.alloc(u64, n) catch return error.OutOfMemory;
     defer allocator.free(read_masks);
     const write_masks = allocator.alloc(u64, n) catch return error.OutOfMemory;
     defer allocator.free(write_masks);
 
+    var any_cmd_buf = false;
     for (systems, 0..) |sys, si| {
-        if (sys.accesses.len == 0) return error.InvalidSystemKernel;
-        var rm: u64 = 0;
-        var wm: u64 = 0;
-        for (sys.accesses) |acc| {
-            if (acc.comp_id >= 64) return error.InvalidSchema;
-            const bit = DynamicEcsWorld.maskFor(acc.comp_id);
-            if (acc.access == .write) {
-                if ((wm & bit) != 0 or (rm & bit) != 0) return error.BorrowConflict;
-                wm |= bit;
-            } else {
-                if ((wm & bit) != 0) return error.BorrowConflict;
-                rm |= bit;
-            }
+        const built = try QueryFilter.fromSystemSpec(
+            sys.accesses,
+            sys.with_components,
+            sys.without_components,
+            sys.changed_components,
+        );
+        if (sys.accesses.len == 0 and built.filter.required_mask == 0 and built.filter.excluded_mask == 0) {
+            return error.InvalidSystemKernel;
         }
-        read_masks[si] = rm;
-        write_masks[si] = wm;
-        req_masks[si] = rm | wm;
+        read_masks[si] = built.read_mask;
+        write_masks[si] = built.write_mask;
+        filters[si] = built.filter;
+        req_masks[si] = built.filter.required_mask;
+        last_seen_ticks[si] = sys.initial_last_seen_tick;
+        if (sys.uses_command_buffer) any_cmd_buf = true;
     }
 
     var conflicts_list: std.ArrayListUnmanaged(SystemConflictEdge) = .empty;
@@ -292,10 +326,14 @@ pub fn buildConflictGraphSchedule(allocator: std.mem.Allocator, systems: []const
     var max_wave: usize = 0;
     for (0..n) |i| {
         for (i + 1..n) |j| {
-            const ww = write_masks[i] & write_masks[j];
-            const wr = write_masks[i] & read_masks[j];
-            const rw = read_masks[i] & write_masks[j];
-            const shared = ww | wr | rw;
+            const shared = QueryFilter.conflictComponents(
+                read_masks[i],
+                write_masks[i],
+                filters[i],
+                read_masks[j],
+                write_masks[j],
+                filters[j],
+            );
             if (shared != 0) {
                 var c: u32 = 0;
                 while (c < 64) : (c += 1) {
@@ -341,8 +379,11 @@ pub fn buildConflictGraphSchedule(allocator: std.mem.Allocator, systems: []const
         .allocator = allocator,
         .systems = systems,
         .required_masks = req_masks,
+        .filters = filters,
+        .system_last_seen_ticks = last_seen_ticks,
         .waves = waves,
         .conflicts = conflicts,
+        .has_command_buffers = any_cmd_buf,
     };
 }
 
@@ -696,7 +737,13 @@ pub fn executeChunkBatchOps(
     return .{ .processed = n, .used_simd = used_simd };
 }
 
-fn executeSystemOnChunk(sys: *const SystemDesc, chunk: *DynamicChunk) EcsError!BatchExecOutcome {
+fn executeSystemOnChunk(
+    sys_idx: usize,
+    sys: *const SystemDesc,
+    chunk: *DynamicChunk,
+    wave_tick: u64,
+    cmd_queue: ?*WaveCommandQueue,
+) EcsError!BatchExecOutcome {
     // Acquire atomic Read/Write column locks in canonical ascending comp_id order to eliminate deadlock!
     const acc_len = sys.accesses.len;
     if (acc_len > 16) return error.InvalidSystemKernel;
@@ -704,14 +751,16 @@ fn executeSystemOnChunk(sys: *const SystemDesc, chunk: *DynamicChunk) EcsError!B
     var lock_order: [16]usize = undefined;
     for (0..acc_len) |i| lock_order[i] = i;
     // Insertion sort indices by comp_id
-    for (1..acc_len) |i| {
-        const key = lock_order[i];
-        const key_cid = sys.accesses[key].comp_id;
-        var j = i;
-        while (j > 0 and sys.accesses[lock_order[j - 1]].comp_id > key_cid) : (j -= 1) {
-            lock_order[j] = lock_order[j - 1];
+    if (acc_len > 1) {
+        for (1..acc_len) |i| {
+            const key = lock_order[i];
+            const key_cid = sys.accesses[key].comp_id;
+            var j = i;
+            while (j > 0 and sys.accesses[lock_order[j - 1]].comp_id > key_cid) : (j -= 1) {
+                lock_order[j] = lock_order[j - 1];
+            }
+            lock_order[j] = key;
         }
-        lock_order[j] = key;
     }
 
     var bound_cols: [16]*DynamicColumn = undefined;
@@ -743,12 +792,24 @@ fn executeSystemOnChunk(sys: *const SystemDesc, chunk: *DynamicChunk) EcsError!B
         locked_count += 1;
     }
 
+    var recorder: ChunkCommandRecorder = undefined;
+    const cmds_ptr: ?*ChunkCommandRecorder = if (cmd_queue) |cq| blk: {
+        if (sys.uses_command_buffer) {
+            recorder = cq.recorderForCurrentWorker(@intCast(sys_idx), chunk.chunk_id);
+            break :blk &recorder;
+        }
+        break :blk null;
+    } else null;
+
     const ctx = ChunkKernelCtx{
         .chunk = chunk,
         .bound_columns = bound_cols[0..acc_len],
         .params_f32 = sys.params_f32,
         .params_i32 = sys.params_i32,
         .row_count = chunk.len,
+        .system_idx = @intCast(sys_idx),
+        .chunk_id = chunk.chunk_id,
+        .cmds = cmds_ptr,
     };
 
     const outcome: BatchExecOutcome = switch (sys.kernel) {
@@ -805,16 +866,21 @@ fn executeSystemOnChunk(sys: *const SystemDesc, chunk: *DynamicChunk) EcsError!B
         },
     };
 
-    // Keep packed AoS `col.data` synchronized for every written column
+    // Keep packed AoS `col.data` synchronized and advance per-column `last_changed_tick` for every written column.
     for (sys.accesses, 0..) |acc, i| {
         if (acc.access == .write) {
             bound_cols[i].syncAllToPacked(chunk.len);
+            if (!outcome.trapped or outcome.processed > 0) {
+                bound_cols[i].markChanged(wave_tick);
+            }
         }
     }
     return outcome;
 }
 
-/// Execute an automatic conflict-graph wave schedule across matching archetype chunks using `PersistentThreadPool`.
+/// Execute an automatic conflict-graph wave schedule across matching archetype chunks using `PersistentThreadPool`,
+/// applying `With`/`Without`/`Changed` filters, advancing `last_changed_tick`, and replaying per-worker
+/// `CommandBuffer` structural mutations deterministically at every wave barrier.
 pub fn executeSchedule(
     world: *DynamicEcsWorld,
     pool: *PersistentThreadPool,
@@ -828,14 +894,36 @@ pub fn executeSchedule(
         row_base: usize,
     };
 
+    var owned_cmd_queue: ?WaveCommandQueue = if (schedule.has_command_buffers)
+        try WaveCommandQueue.init(world.allocator, pool.worker_count)
+    else
+        null;
+    defer if (owned_cmd_queue) |*cq| cq.deinit();
+    const cmd_queue_ptr: ?*WaveCommandQueue = if (owned_cmd_queue) |*cq| cq else null;
+
     for (schedule.waves) |wave| {
         var tasks: std.ArrayListUnmanaged(TaskItem) = .empty;
         defer tasks.deinit(world.allocator);
 
+        var wave_has_writes = false;
         for (wave) |sys_idx| {
             var chunks: std.ArrayListUnmanaged(*DynamicChunk) = .empty;
             defer chunks.deinit(world.allocator);
-            try world.queryChunks(schedule.required_masks[sys_idx], &chunks);
+            const fq = try query_filters.queryFilteredChunks(
+                world,
+                schedule.filters[sys_idx],
+                schedule.system_last_seen_ticks[sys_idx],
+                &chunks,
+            );
+            total_stats.chunks_skipped_unchanged += fq.skipped_unchanged_chunks;
+            if (chunks.items.len > 0) {
+                for (schedule.systems[sys_idx].accesses) |acc| {
+                    if (acc.access == .write) {
+                        wave_has_writes = true;
+                        break;
+                    }
+                }
+            }
             var row_base: usize = 0;
             for (chunks.items) |ch| {
                 tasks.append(world.allocator, .{ .sys_idx = sys_idx, .chunk = ch, .row_base = row_base }) catch return error.OutOfMemory;
@@ -844,8 +932,14 @@ pub fn executeSchedule(
             total_stats.systems_executed += 1;
         }
         total_stats.waves_executed += 1;
-        if (tasks.items.len == 0) continue;
 
+        if (tasks.items.len == 0) {
+            const seen_tick = world.currentTick();
+            for (wave) |sys_idx| schedule.system_last_seen_ticks[sys_idx] = seen_tick;
+            continue;
+        }
+
+        const wave_tick = if (wave_has_writes) world.nextTick() else world.currentTick();
         const outcomes = world.allocator.alloc(BatchExecOutcome, tasks.items.len) catch return error.OutOfMemory;
         defer world.allocator.free(outcomes);
         @memset(outcomes, .{ .processed = 0, .used_simd = false });
@@ -862,7 +956,7 @@ pub fn executeSchedule(
                         break;
                     }
                 }
-                const outcome = try executeSystemOnChunk(&schedule.systems[it.sys_idx], it.chunk);
+                const outcome = try executeSystemOnChunk(it.sys_idx, &schedule.systems[it.sys_idx], it.chunk, wave_tick, cmd_queue_ptr);
                 outcomes[ti] = outcome;
                 total_stats.chunks_processed += 1;
                 total_stats.tasks_completed += 1;
@@ -883,12 +977,14 @@ pub fn executeSchedule(
                 systems: []const SystemDesc,
                 items: []const TaskItem,
                 outcomes: []BatchExecOutcome,
+                wave_tick: u64,
+                cmd_queue: ?*WaveCommandQueue,
                 wave_aborted: *std.atomic.Value(bool),
                 executed_chunks: *std.atomic.Value(usize),
                 fn run(c: @This(), idx: usize) !void {
                     if (c.wave_aborted.load(.acquire)) return;
                     const it = c.items[idx];
-                    const outcome = try executeSystemOnChunk(&c.systems[it.sys_idx], it.chunk);
+                    const outcome = try executeSystemOnChunk(it.sys_idx, &c.systems[it.sys_idx], it.chunk, c.wave_tick, c.cmd_queue);
                     c.outcomes[idx] = outcome;
                     _ = c.executed_chunks.fetchAdd(1, .acq_rel);
                     if (outcome.trapped) {
@@ -904,11 +1000,14 @@ pub fn executeSchedule(
                     .systems = schedule.systems,
                     .items = tasks.items,
                     .outcomes = outcomes,
+                    .wave_tick = wave_tick,
+                    .cmd_queue = cmd_queue_ptr,
                     .wave_aborted = &wave_aborted,
                     .executed_chunks = &executed_chunks,
                 },
                 WaveCtx.run,
             ) catch |err| {
+                if (cmd_queue_ptr) |cq| cq.reset();
                 if (err == error.BorrowConflict) return error.BorrowConflict;
                 return error.JobFailed;
             };
@@ -928,8 +1027,24 @@ pub fn executeSchedule(
                 }
             }
         }
-        if (total_stats.trapped or total_stats.cancelled) break;
+        if (total_stats.trapped or total_stats.cancelled) {
+            if (cmd_queue_ptr) |cq| cq.reset();
+            break;
+        }
+        // Advance each completed wave system's last-seen tick BEFORE wave-barrier CommandBuffer replay
+        // so structural mutations from this wave become visible to downstream waves / next frame.
+        for (wave) |sys_idx| {
+            schedule.system_last_seen_ticks[sys_idx] = wave_tick;
+        }
+        if (cmd_queue_ptr) |cq| {
+            const rstats = try cq.replayDeterministic(world);
+            total_stats.commands_recorded += rstats.recorded;
+            total_stats.commands_replayed += rstats.replayed;
+            total_stats.commands_rejected_stale += rstats.rejected_stale;
+            total_stats.commands_rejected_invalid += rstats.rejected_invalid;
+        }
     }
 
+    total_stats.change_tick_after = world.currentTick();
     return total_stats;
 }

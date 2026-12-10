@@ -1140,6 +1140,16 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     return last;
   }
 
+  if (e->kind == "ecs_cmd") {
+    for (const auto &a : e->args) {
+      (void)lowerExpr(a.get());
+    }
+    if (e->op == "spawn") {
+      return {mb.cI16(TAG_U64), mb.cI64(0)};
+    }
+    return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+  }
+
   mb.error = "[unified-mlir-unsupported-expr] unknown HIR expr kind '" + e->kind + "'";
   return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
 }

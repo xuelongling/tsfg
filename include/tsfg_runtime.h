@@ -358,6 +358,42 @@ typedef struct TsfgHostApi {
     void            (*span_set_unchecked)(TsfgEngineHandle eng, void* span_obj, uint32_t idx, TsfgVal val);
 } TsfgHostApi;
 
+/* ========================================================================= */
+/* E5 Dynamic ECS World, Change-Tick & Deterministic CommandBuffer C-ABI     */
+/* ========================================================================= */
+typedef struct TsfgEcsCmdQueueOpaque* TsfgEcsCmdQueueHandle;
+
+typedef struct TsfgEcsCmdReplayStats {
+    uint64_t recorded;
+    uint64_t replayed;
+    uint64_t spawned;
+    uint64_t despawned;
+    uint64_t added_components;
+    uint64_t updated_components;
+    uint64_t removed_components;
+    uint64_t rejected_stale;
+    uint64_t rejected_invalid;
+    uint64_t replay_tick;
+} TsfgEcsCmdReplayStats;
+
+uint64_t tsfg_ecs_change_tick(TsfgEngineHandle eng);
+uint64_t tsfg_ecs_advance_tick(TsfgEngineHandle eng);
+size_t   tsfg_ecs_live_count(TsfgEngineHandle eng);
+int32_t  tsfg_ecs_register_component(TsfgEngineHandle eng, const char* name, size_t stride, size_t alignment);
+int32_t  tsfg_ecs_spawn(TsfgEngineHandle eng, uint64_t mask, TsfgResourceHandle* out_handle);
+int32_t  tsfg_ecs_despawn(TsfgEngineHandle eng, TsfgResourceHandle entity);
+int32_t  tsfg_ecs_set_component_bytes(TsfgEngineHandle eng, TsfgResourceHandle entity, uint32_t comp_id, const uint8_t* bytes, size_t len);
+int32_t  tsfg_ecs_get_component_bytes(TsfgEngineHandle eng, TsfgResourceHandle entity, uint32_t comp_id, uint8_t* out_bytes, size_t len);
+int32_t  tsfg_ecs_world_digest(TsfgEngineHandle eng, uint8_t out_sha256[32]);
+
+TsfgEcsCmdQueueHandle tsfg_ecs_cmd_queue_create(TsfgEngineHandle eng, uint32_t worker_count);
+void    tsfg_ecs_cmd_queue_destroy(TsfgEngineHandle eng, TsfgEcsCmdQueueHandle queue);
+int32_t tsfg_ecs_cmd_spawn(TsfgEcsCmdQueueHandle queue, uint32_t worker_idx, uint32_t sys_idx, uint64_t chunk_id, uint32_t row_idx, uint32_t local_seq, const uint32_t* comp_ids, const uint8_t* const* payloads, const size_t* payload_lens, uint32_t comp_count, TsfgResourceHandle* out_placeholder);
+int32_t tsfg_ecs_cmd_despawn(TsfgEcsCmdQueueHandle queue, uint32_t worker_idx, uint32_t sys_idx, uint64_t chunk_id, uint32_t row_idx, uint32_t local_seq, TsfgResourceHandle entity);
+int32_t tsfg_ecs_cmd_add_component(TsfgEcsCmdQueueHandle queue, uint32_t worker_idx, uint32_t sys_idx, uint64_t chunk_id, uint32_t row_idx, uint32_t local_seq, TsfgResourceHandle entity, uint32_t comp_id, const uint8_t* bytes, size_t len);
+int32_t tsfg_ecs_cmd_remove_component(TsfgEcsCmdQueueHandle queue, uint32_t worker_idx, uint32_t sys_idx, uint64_t chunk_id, uint32_t row_idx, uint32_t local_seq, TsfgResourceHandle entity, uint32_t comp_id);
+int32_t tsfg_ecs_cmd_replay(TsfgEngineHandle eng, TsfgEcsCmdQueueHandle queue, TsfgEcsCmdReplayStats* out_stats);
+
 #ifdef __cplusplus
 }
 #endif

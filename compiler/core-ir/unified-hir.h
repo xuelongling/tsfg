@@ -183,10 +183,19 @@ struct HirEcsQueryParam {
   std::string access; // read | write
 };
 
+struct HirEcsFilterComponent {
+  std::string component;
+  std::string componentId;
+};
+
 struct HirEcsSystem {
   std::string name;
   std::string queryParam;
+  std::string commandParam;
   std::vector<HirEcsQueryParam> accesses;
+  std::vector<HirEcsFilterComponent> withComponents;
+  std::vector<HirEcsFilterComponent> withoutComponents;
+  std::vector<HirEcsFilterComponent> changedComponents;
   std::vector<HirParam> scalarParams;
 };
 

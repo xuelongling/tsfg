@@ -106,8 +106,17 @@ pub const DynamicColumn = struct {
     data: []u8, // CHUNK_CAP * stride packed view for AoS byte interop
     field_specs: []const ComponentFieldSpec = &.{},
     field_buffers: [][]align(16) u8 = &.{}, // True contiguous 16-byte-aligned SoA array per field!
+    last_changed_tick: u64 = 0,
     readers: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     writer: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    pub fn markChanged(self: *DynamicColumn, tick: u64) void {
+        if (tick > self.last_changed_tick) self.last_changed_tick = tick;
+    }
+
+    pub fn lastChangedTick(self: *const DynamicColumn) u64 {
+        return self.last_changed_tick;
+    }
 
     pub fn acquireRead(self: *DynamicColumn) EcsError!void {
         if (self.writer.load(.acquire)) return error.BorrowConflict;
@@ -248,10 +257,15 @@ pub const DynamicColumn = struct {
 };
 
 pub const DynamicChunk = struct {
+    chunk_id: u64 = 0,
     mask: u64,
     len: usize = 0,
     entities: [CHUNK_CAP]EntityHandle = undefined,
     columns: []DynamicColumn,
+
+    pub fn markAllColumnsChanged(self: *DynamicChunk, tick: u64) void {
+        for (self.columns) |*col| col.markChanged(tick);
+    }
 
     pub fn findColumn(self: *DynamicChunk, comp_id: u32) ?*DynamicColumn {
         for (self.columns) |*col| {
@@ -327,9 +341,20 @@ pub const DynamicEcsWorld = struct {
     records: std.ArrayListUnmanaged(EntityRecord) = .empty,
     free_indices: std.ArrayListUnmanaged(u32) = .empty,
     live_count: usize = 0,
+    change_tick: u64 = 0,
+    next_chunk_id: u64 = 1,
 
     pub fn init(allocator: std.mem.Allocator) DynamicEcsWorld {
         return .{ .allocator = allocator };
+    }
+
+    pub fn currentTick(self: *const DynamicEcsWorld) u64 {
+        return self.change_tick;
+    }
+
+    pub fn nextTick(self: *DynamicEcsWorld) u64 {
+        self.change_tick +|= 1;
+        return self.change_tick;
     }
 
     pub fn deinit(self: *DynamicEcsWorld) void {
@@ -541,11 +566,13 @@ pub const DynamicEcsWorld = struct {
             }
         }
         const chunk = self.allocator.create(DynamicChunk) catch return error.OutOfMemory;
-        chunk.* = .{ .mask = arch.mask, .len = 1, .columns = cols };
+        const cid = self.next_chunk_id;
+        chunk.* = .{ .chunk_id = cid, .mask = arch.mask, .len = 1, .columns = cols };
         arch.chunks.append(self.allocator, chunk) catch {
             self.allocator.destroy(chunk);
             return error.OutOfMemory;
         };
+        self.next_chunk_id += 1;
         return .{ .chunk_idx = arch.chunks.items.len - 1, .row = 0 };
     }
 
@@ -583,7 +610,10 @@ pub const DynamicEcsWorld = struct {
             .chunk_idx = loc.chunk_idx,
             .row = loc.row,
         };
-        self.archetypes.items[arch_idx].chunks.items[loc.chunk_idx].entities[loc.row] = handle;
+        const spawned_chunk = self.archetypes.items[arch_idx].chunks.items[loc.chunk_idx];
+        spawned_chunk.entities[loc.row] = handle;
+        const tick = self.nextTick();
+        spawned_chunk.markAllColumnsChanged(tick);
         self.live_count += 1;
         return handle;
     }
@@ -632,6 +662,8 @@ pub const DynamicEcsWorld = struct {
         self.records.items[e.index].arch_idx = new_arch;
         self.records.items[e.index].chunk_idx = new_loc.chunk_idx;
         self.records.items[e.index].row = new_loc.row;
+        const tick = self.nextTick();
+        new_chunk.markAllColumnsChanged(tick);
     }
 
     /// Structural migration: remove arbitrary component `comp_id` from entity `e`, preserving all remaining SoA columns!
@@ -665,6 +697,8 @@ pub const DynamicEcsWorld = struct {
         self.records.items[e.index].arch_idx = new_arch;
         self.records.items[e.index].chunk_idx = new_loc.chunk_idx;
         self.records.items[e.index].row = new_loc.row;
+        const tick = self.nextTick();
+        new_chunk.markAllColumnsChanged(tick);
     }
 
     pub fn hasComponent(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32) EcsError!bool {
@@ -681,6 +715,8 @@ pub const DynamicEcsWorld = struct {
         const off = rec.row * col.stride;
         @memcpy(col.data[off .. off + col.stride], bytes);
         col.scatterRowFromPacked(rec.row);
+        const tick = self.nextTick();
+        col.markChanged(tick);
     }
 
     pub fn getComponentBytes(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32) EcsError![]const u8 {
@@ -719,6 +755,8 @@ pub const DynamicEcsWorld = struct {
         }
         @memcpy(fb[foff .. foff + fsz], tmp[0..fsz]);
         @memcpy(col.data[poff .. poff + fsz], tmp[0..fsz]);
+        const tick = self.nextTick();
+        col.markChanged(tick);
     }
 
     pub fn getFieldValue(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize) EcsError!FieldValue {
