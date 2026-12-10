@@ -16,9 +16,9 @@
 | Phase 1 / `E1-TCFG + E2-TCFG`：值平面暂存区、SIMD 数学与二进制编解码双后端 | `e1-e2-value` | in_progress | `tcfg` (`feat/e1-e2-value-plane` → `dev`) | - | 进行中：`VM === AOT` 10,000 次循环 0 GC 增量与 IEEE-754 按位对账 |
 | Phase 1 / `E3`：AOT `noalias`、严格循环向量化与 `AVX2` 多版本分派 | `e3-aot-simd` | done | `tcfg` (`feat/e3-aot-simd` → `dev`) | `a45f9e481f` | 已合入推送 `origin/dev` 并重编主干 `tsfg-core-ir.exe` 与 Zig 运行时；`zig build test` 107/107、`tsc --noEmit`、aot/diff/ecs/core-ir 40/40 全绿，工作树已回收 |
 | Phase 1 / `E4`：Zig VM 加载期预解码、超级指令融合与 `tsfgc bench` | `e4-vm-bench` | done | `tcfg` (`feat/e4-vm-bench` → `dev`) | `155f6b080d` | 已合入并推送 `origin/dev` 并重编主干 Zig 运行时；`zig build test` 101/101、`tsc --noEmit`、R00 15/15、E4/diff 13/13 全绿，工作树已回收 |
-| Phase 2 / `E5-FE + E6-FE`：前端 ECS 查询过滤/`CommandBuffer` 与 GPU v2 | `ts-frontend` | in_progress | `typescript` (`dev`) | - | 进行中：`With/Without/Changed`、`CommandBuffer` 与 3D/Shared/Atomics 校验 |
-| Phase 2 / `E5-TCFG`：ECS 脏版本过滤与多线程确定性 `CommandBuffer` | `e5-ecs-v2` | pending | `tcfg` (`feat/e5-ecs-v2` → `dev`) | - | 待启动：1 线程 === 8 线程 100 帧实体代际与列状态 SHA-256 一致 |
-| Phase 2 / `E6-TCFG`：SPIR-V 3D/Shared/Atomics 与 ECS↔Vulkan 批量桥接 | `e6-gpu-v2` | pending | `tcfg` (`feat/e6-gpu-v2` → `dev`) | - | 待启动：Vulkan/Lavapipe 多 Pass 计算与 CPU Reference Oracle 对账 |
+| Phase 2 / `E5-FE + E6-FE`：前端 ECS 查询过滤/`CommandBuffer` 与 GPU v2 | `ts-frontend` | done | `typescript` (`dev`) | `ed7bf049a4` | 已推送 `origin/dev` 并重编主干 `tsfg-frontend.exe`；`go vet` 与 `go test -count=1` 全包通过，DAG 无环、最大 `.go` 1,457 LOC |
+| Phase 2 / `E5-TCFG`：ECS 脏版本过滤与多线程确定性 `CommandBuffer` | `e5-ecs-v2` | pending | `tcfg` (`feat/e5-ecs-v2` → `dev`) | - | 上游 `E5-FE` 已就绪，待启动：1 线程 === 8 线程 100 帧实体代际与列状态 SHA-256 一致 |
+| Phase 2 / `E6-TCFG`：SPIR-V 3D/Shared/Atomics 与 ECS↔Vulkan 批量桥接 | `e6-gpu-v2` | pending | `tcfg` (`feat/e6-gpu-v2` → `dev`) | - | 上游 `E6-FE` 已就绪，待启动：Vulkan/Lavapipe 多 Pass 计算与 CPU Reference Oracle 对账 |
 | Phase 3 / `E7`：`tsfgc init / trace` 与 VS Code 扩展完整产品化 | `e7-dx-vscode` | in_progress | `tcfg` (`feat/e7-dx-vscode` → `dev`) | - | 进行中：脚手架、Perfetto 火焰图、持久 LSP/CodeLens/状态栏/热调面板 |
 | Phase 3 / `E8`：10 万实体实战仿真标杆工程 `flagship-swarm-sim` | `e8-flagship` | pending | `tcfg` (`feat/e8-flagship` → `dev`) | - | 待启动：100,000 实体 C 宿主 + 多模块 TS + 热更/热调/GPU 确定性验收 |
 | Phase 4 / `E9`：PowerShell 门禁兼容与对抗性 Fuzz / 长稳压力套件 | `e9-fuzz-r13` | done | `tcfg` (`feat/e9-fuzz-r13` → `dev`) | `d7a85adcd8` | 已合入并推送 `origin/dev`；`tsc --noEmit`、`windows-check` 3/3（`0 skip`）、`r13-adversarial-fuzz` 4/4 全绿，工作树已回收 |
@@ -31,7 +31,7 @@
 | 仓库 | 工作树标识 | 分支 | Owner | 切片 | BASE OID | 当前状态 | 回收条件与执行方式 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `tcfg` | 主检出 | `dev` | `integrator` | Phase 0–4 日常集成 | `a45f9e481f` | active（主检出保留） | 常驻 `dev` 集成检出，不移除 |
-| `typescript` | 主检出 | `dev` | `ts-frontend` | 前端切片顺序落地 | `f60b11ac61` | active（`E5-FE + E6-FE` 进行中） | 常驻 `dev` 主检出，`ts-frontend-bin` 临时构建目录已回收 |
+| `typescript` | 主检出 | `dev` | `ts-frontend` | 前端切片顺序落地 | `ed7bf049a4` | idle（`E1/E2/E5/E6` 前端全部已推） | 常驻 `dev` 主检出，`ts-frontend-bin` 临时构建目录已回收 |
 | `tcfg` | `<worktrees-root>/e1-e2-value` | `feat/e1-e2-value-plane` | `e1-e2-value` | `E1-TCFG + E2-TCFG` | `d051bdbe0a` | active（实现中） | 合入 `tcfg` `dev` 并推送后执行 `git worktree remove` 并删分支 |
 | `tcfg` | `<worktrees-root>/e7-dx-vscode` | `feat/e7-dx-vscode` | `e7-dx-vscode` | `E7` | `a7f2fb1a9b` | active（实现中） | 合入 `tcfg` `dev` 并推送后执行 `git worktree remove` 并删分支 |
 | `tcfg` | `<worktrees-root>/e3-aot-simd` | `feat/e3-aot-simd` | `e3-aot-simd` | `E3` | `4685c60f8d` | removed（已合并 `a45f9e481f`） | 已完成 `git worktree remove` 并删除 `feat/e3-aot-simd` |
@@ -60,6 +60,7 @@
 - **2026-12-10（Phase 4 `E9` 提前集成推送）**：合入 `feat/e9-fuzz-r13`（`979e5580d4`）至 `tcfg` `dev`（合并提交 `d7a85adcd8`）；合并后复跑 `tsc --noEmit`、`tests/r00/windows-check.test.mjs`（3/3 pass, `0 skip`）与 `tests/release/r13-adversarial-fuzz.test.mjs`（4/4 pass，含 240 轮 `.tbc` 变异 0 崩溃、100 轮随机差分 + reducer 自检与并发热更/GC/ECS 长稳压测）全绿，推送 `origin/dev` 并回收 `e9-fuzz-r13` 工作树与分支。
 - **2026-12-10（Phase 1 `E4` 集成推送）**：合入 `feat/e4-vm-bench`（`8aebed10d0`）至 `tcfg` `dev`（合并提交 `155f6b080d`，同步规范合并 `eng/build-inputs.json` 与双平台 SDK 必检清单）；重编主干 ReleaseSafe Zig 运行时（`tsfg-runtime.exe`/`tsfg-vm.exe`/`tsfg_runtime.dll`/`tsfg_runtime.lib`），复跑 `zig build test`（101/101 pass）、`tsc --noEmit`、R00 拓扑/ECP（15/15 pass）、`e4-predecode-and-superinstructions`、`e4-tsfgc-bench` 与 `diff-platform` 5 路差分（13/13 pass）全绿，推送 `origin/dev` 并回收 `e4-vm-bench` 工作树与分支。
 - **2026-12-10（Phase 1 `E3` 集成推送）**：合入 `feat/e3-aot-simd`（`34c96ac6a2`）至 `tcfg` `dev`（合并提交 `a45f9e481f`，合并 `eng/build-inputs.json` 达 250 条）；重编主干 `tsfg-core-ir.exe` 与 ReleaseSafe Zig 运行时，复跑 `zig build test`（107/107 pass）、`tsc --noEmit` 与 `tests/{aot,diff/s5,ecs,core-ir}`（40/40 pass，含 `E3.1`–`E3.5` 双 ISA 零 FMA / `VM === AOT(v2) === AOT(avx2)` / 广义边界消除与健全性回归）全绿，推送 `origin/dev` 并回收 `e3-aot-simd` 工作树与分支。
-- **下一接力入口（Phase 1 收口与 Phase 2 推进）**：
-  1. 跟进并合入 `E1-TCFG + E2-TCFG` 完成 Phase 1 全部切片；
-  2. 跟进 `E5-FE + E6-FE` 评审与集成以解锁 Phase 2 `E5-TCFG` 与 `E6-TCFG`。
+- **2026-12-10（Phase 2 `E5-FE + E6-FE` 集成推送）**：`typescript` `dev` 完成 `E5-FE + E6-FE`（`ed7bf049a4`），通过独立评审与全量 `go test -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` 验收；已重编标准主干前端 `tsfg-frontend.exe`（含 E1/E2/E5/E6 完整前奏）、推送 `typescript` `origin/dev`（`HEAD == origin/dev == ed7bf049a4df39edfca6260d8bb49d0ea5dd2ef9`）并回收临时目录 `ts-frontend-bin`。
+- **下一接力入口（Phase 1 收口 + Phase 2 全面启动）**：
+  1. 启动 `E5-TCFG` 与 `E6-TCFG`（上游 `E5-FE + E6-FE` 与主干 `tsfg-frontend.exe` 已全部就绪）；
+  2. 跟进 `E1-TCFG + E2-TCFG` 与 `E7` 评审与集成（同步 `compiler/stdlib/tsfg-prelude.{d.ts,mjs}` 覆盖 E1/E2/E5/E6 全部前奏声明）。

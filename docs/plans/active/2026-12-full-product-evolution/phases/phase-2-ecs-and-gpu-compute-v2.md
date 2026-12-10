@@ -3,22 +3,22 @@
 # Phase 2：ECS 表达力升级与 GPU Compute v2（E5、E6）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/full-product-evolution.md](../../../../spec/full-product-evolution.md)
-状态：pending
-前置条件：Phase 1 中 `E1` 与 `E2` 已合入双仓 `dev`
-涉及仓库：`typescript`（`dev`）、`tcfg`（`dev`）
+状态：in_progress（`E5-FE + E6-FE` 已合入推送 `typescript` `origin/dev` @ `ed7bf049a4`；`E5-TCFG` 与 `E6-TCFG` 依赖已解锁）
+前置条件：`E5-FE + E6-FE` 已合入 `typescript` `dev`；`E1`–`E2` 后端正并行收口
+涉及仓库：`typescript`（`dev`，`E5-FE + E6-FE` 已合入 `ed7bf049a4`）、`tcfg`（`dev`）
 
 ## 1. 上游 `typescript` 前端扩展（E5-FE + E6-FE）
 
 - **Owner / 检出**：`ts-frontend` / `typescript` 主检出 `dev`
 - **行数护栏**：新建独立文件 `tsc/internal/tsfg/hir/ecs_gpu_v2.go`（及 `ecs_gpu_v2_test.go`），确保全部 `.go` 文件保持 `<= 1,500` LOC。
-- **执行清单**：
-  - [ ] `tsc/internal/tsfg/prelude/prelude.go`：
+- **执行清单**（已完成并推送 `typescript` `origin/dev` @ `ed7bf049a4`）：
+  - [x] `tsc/internal/tsfg/prelude/prelude.go`：
     - ECS v2：新增查询过滤标记 `With<T>`、`Without<T>`、`Changed<T>`（更新 `QueryRow<T>` 条件类型自动剔除纯过滤项，仅将 `Read<T>` / `Write<T>` 投影进 `for-of` 解构元组）与延迟结构变更句柄 `CommandBuffer`（`spawn`、`despawn`、`addComponent`、`removeComponent`）。
     - GPU v2：扩展 `@gpu_kernel({ workgroupSize: u32 | readonly [u32, u32, u32] })`，新增 `gpuLocalInvocationIdX/Y/Z`、`gpuWorkgroupIdX/Y/Z`、`gpuLocalInvocationIndex`、`WorkgroupShared<T>`、`declareWorkgroupShared<T>(count: u32)`、`gpuWorkgroupBarrier()`，以及 9 个 32 位整型原子算子（`gpuAtomicAdd/Sub/Min/Max/And/Or/Xor/Exchange/CompareExchange`）。
-  - [ ] `tsc/internal/tsfg/hir/ecs_gpu_v2.go` 与 `tsc/internal/tsfg/borrow/`：
-    - 提取 `Query` 中的 `withComponents`、`withoutComponents`、`changedComponents` 元数据；禁止 `CommandBuffer` 句柄逃逸出 `@system` 函数（违者报 `r10-cmdbuf-escape`）；校验 `With`/`Without` 组件类型必须带有 `@component` 标记。
+  - [x] `tsc/internal/tsfg/hir/ecs_gpu_v2.go` 与 `tsc/internal/tsfg/borrow/ecs_gpu_escape.go`：
+    - 提取 `Query` 中的 `withComponents`、`withoutComponents`、`changedComponents` 元数据；禁止 `CommandBuffer` 句柄逃逸出 `@system` 函数（违者报 `r10-cmdbuf-escape`）；校验 `With`/`Without`/`Changed` 组件类型必须带有 `@component` 标记。
     - 校验 `@gpu_kernel` 3D 工作组乘积 `1 <= x * y * z <= 1024`（超限报 `r11-gpu-workgroup-size`）；静态累加单 Kernel 内 `declareWorkgroupShared` 字节总量，超过 `16,384` 字节报 `r11-gpu-shared-limit`；拒绝非编译期常量长度与逃逸；对非 `i32`/`u32` 目标调用 `gpuAtomic*` 报 `r11-gpu-atomic-type`。
-  - [ ] 验收：`go test -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` 全绿，重编 `tsfg-frontend.exe` 并推送 `typescript` `origin/dev`。
+  - [x] 验收：`go test -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` 全绿，重编 `tsfg-frontend.exe` 并推送 `typescript` `origin/dev`（`ed7bf049a4df39edfca6260d8bb49d0ea5dd2ef9`）。
 
 ## 2. 切片 E5：ECS 拓扑/脏版本查询过滤与并行确定性 `CommandBuffer`
 
