@@ -435,13 +435,14 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       LocalSlot recvSlot;
       recvSlot = rootVal(recv);
       BoxedVal idx = lowerExpr(idxExpr);
+      if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
       recv = loadSlot(recvSlot);
+      if (isScratchSpanType(recvBaseTy)) {
+        return lowerScratchSpanGet(*this, recv, idx);
+      }
       auto idx32 = mb.payToI32(idx.pay);
       if (recvBaseTy == "string") {
         return emitStringIndexBoundsChecked(recv, idx32);
-      }
-      if (isScratchSpanType(recvBaseTy)) {
-        return lowerScratchSpanGet(*this, recv, idx32);
       }
                   mlir::Value targetPtr = mb.payToPtr(recv.pay);
         const char *getSym = isSpanType(recvBaseTy) ? "tsfg_rt_span_get" : "tsfg_rt_array_get";

@@ -25,7 +25,11 @@ void FnCompiler::emitStoreToLValue(const HirExpr *lhs, uint16_t valReg, const Hi
   } else if (lhs->kind == "elem_get") {
     uint16_t recv = compileExpr(lhs->receiver.get());
     uint16_t idx = compileExpr(!lhs->args.empty() ? lhs->args[0].get() : lhs->right.get());
-    emit(OP_ARRAY_SET, valReg, recv, idx, 0, sp);
+    if (mc.isV3 && lhs->receiver && isScratchSpanType(stripNullish(lhs->receiver->type))) {
+      emit(OP_SCRATCH_SPAN_SET, valReg, recv, idx, 0, sp);
+    } else {
+      emit(OP_ARRAY_SET, valReg, recv, idx, 0, sp);
+    }
   }
 }
 

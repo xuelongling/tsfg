@@ -11,11 +11,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdir, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { runTsOnR05ZigVm } from '../../compiler/ts-driver.mjs';
+import {
+  compileTsFilesToHir,
+  runCoreIrUnified,
+  runTsOnR05ZigVm,
+} from '../../compiler/ts-driver.mjs';
 import { compileTsToWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
-import { resolveFrontendExe, resolveTempDir } from '../../compiler/tsfg-paths.mjs';
+import { resolveFrontendExe, resolveTempDir, resolveVmExe } from '../../compiler/tsfg-paths.mjs';
 
 function runFrontendHirRaw(source) {
   const frontendExe = resolveFrontendExe();
@@ -653,4 +657,300 @@ export function badPushBackingWhileReaderLive(): u32 {
     'r01-span-borrow-conflict',
     'push to u8[] while ByteReader over ReadSpan<u8> is live',
   );
+});
+
+test('E1+E2 Verifier Regressions: compound OOB eval-order & fuel parity, unconditional throw/trap in idx/RHS, and 64-bit idx/len OOB parity (VM === AOT)', async () => {
+  const workDir = path.join(resolveTempDir('e1-e2-verifier-reg'), `run_${Date.now()}`);
+  await mkdir(workDir, { recursive: true });
+  try {
+    const src = `
+let sideEffectHits: i32 = 0;
+
+function sideEffectOrThrow(): i32 {
+  sideEffectHits = sideEffectHits + 1;
+  throw 999;
+}
+
+function failIdx(): i32 {
+  throw 111;
+}
+
+function failRhs(): i32 {
+  throw 222;
+}
+
+export function compoundOobFirstTrap(): i32 {
+  return withScratch((a) => {
+    const s = a.allocSpan<i32>(4);
+    s[0] = 10;
+    s[10] += sideEffectOrThrow();
+    return s[0] + sideEffectHits;
+  });
+}
+
+export function compoundValidOps(): i32 {
+  return withScratch((a) => {
+    const s = a.allocSpan<i32>(4);
+    s[1] = 10;
+    s[1] += 7;
+    s[1] -= 3;
+    return s[1];
+  });
+}
+
+export function throwInIdxAndRhsUnwind(): i32 {
+  let sum: i32 = 0;
+  try {
+    withScratch((a) => {
+      const s = a.allocSpan<i32>(8);
+      s[failIdx()] = 1;
+    });
+  } catch (e) {
+    sum = sum + 1;
+  }
+  try {
+    withScratch((a) => {
+      const s = a.allocSpan<i32>(8);
+      s[0] = failRhs();
+    });
+  } catch (e) {
+    sum = sum + 10;
+  }
+  try {
+    withScratch((a) => {
+      const s = a.allocSpan<i32>(8);
+      s[0] += failRhs();
+    });
+  } catch (e) {
+    sum = sum + 100;
+  }
+  try {
+    withScratch((a) => {
+      const s = a.allocSpan<i32>(8);
+      const v = s[failIdx()];
+      sum = sum + v;
+    });
+  } catch (e) {
+    sum = sum + 1000;
+  }
+  return sum;
+}
+
+export function uncondTrapInIdx(): i32 {
+  return withScratch((a) => {
+    const s = a.allocSpan<i32>(4);
+    const z: i32 = 0;
+    s[1 / z] = 9;
+    return s[0];
+  });
+}
+
+export function uncondTrapInRhs(): i32 {
+  return withScratch((a) => {
+    const s = a.allocSpan<i32>(4);
+    const z: i32 = 0;
+    s[0] += 1 / z;
+    return s[0];
+  });
+}
+
+enum OneCase { Only = 0 }
+
+export function uncondNeverInIdx(c: OneCase): i32 {
+  return withScratch((a) => {
+    const s = a.allocSpan<i32>(4);
+    switch (c) {
+      case OneCase.Only: return 1;
+      default:
+        s[toI32(assertNever(c))] = 5;
+        return 0;
+    }
+  });
+}
+
+export function uncondNeverInRhs(c: OneCase): i32 {
+  return withScratch((a) => {
+    const s = a.allocSpan<i32>(4);
+    switch (c) {
+      case OneCase.Only: return 1;
+      default:
+        s[0] += toI32(assertNever(c));
+        return 0;
+    }
+  });
+}
+
+export function trapGetU64Wrap0(): i32 {
+  return withScratch((a) => {
+    const s = a.allocSpan<i32>(4);
+    s[0] = 77;
+    const idx: u64 = toU64(1) << 32;
+    return s[idx];
+  });
+}
+
+export function trapSetU64Wrap0(): i32 {
+  return withScratch((a) => {
+    const s = a.allocSpan<i32>(4);
+    s[0] = 77;
+    const idx: u64 = toU64(1) << 32;
+    s[idx] = 88;
+    return s[0];
+  });
+}
+
+export function trapGetI64Neg1(): i32 {
+  return withScratch((a) => {
+    const s = a.allocSpan<i32>(4);
+    const idx: i64 = toI64(-1);
+    return s[idx];
+  });
+}
+
+export function trapGetI64Wrap0(): i32 {
+  return withScratch((a) => {
+    const s = a.allocSpan<i32>(4);
+    s[0] = 77;
+    const idx: i64 = toI64(1) << 32;
+    return s[idx];
+  });
+}
+`;
+    const entries = [
+      'compoundOobFirstTrap',
+      'compoundValidOps',
+      'throwInIdxAndRhsUnwind',
+      'uncondTrapInIdx',
+      'uncondTrapInRhs',
+      'uncondNeverInIdx',
+      'uncondNeverInRhs',
+      'trapGetU64Wrap0',
+      'trapSetU64Wrap0',
+      'trapGetI64Neg1',
+      'trapGetI64Wrap0',
+    ];
+    const aotBin = await compileTsToWindowsAot(src, {
+      entries,
+      entry: 'compoundValidOps',
+      mode: 'exe',
+      outDir: workDir,
+      tag: 'e1_e2_vreg',
+      emitPdb: false,
+    });
+
+    // (a) Compound OOB traps r01-t-bounds BEFORE evaluating RHS (exact trap + fuel parity!)
+    const vmOobComp = (await runTsOnR05ZigVm(src, { entry: 'compoundOobFirstTrap', args: [], entries })).result;
+    const aotOobComp = runAotExe(aotBin.exePath, 'compoundOobFirstTrap', []);
+    assert.equal(vmOobComp.status, 'trap', JSON.stringify(vmOobComp));
+    assert.equal(aotOobComp.status, 'trap', JSON.stringify(aotOobComp));
+    assert.equal(vmOobComp.code, 'r01-t-bounds');
+    assert.equal(aotOobComp.code, 'r01-t-bounds');
+    assert.equal(aotOobComp.trap, 4);
+    assert.equal(aotOobComp.fuelConsumed, vmOobComp.fuelConsumed, 'compound OOB fuelConsumed must match VM === AOT');
+
+    // Valid compound += / -=
+    const vmCompOk = (await runTsOnR05ZigVm(src, { entry: 'compoundValidOps', args: [], entries })).result;
+    const aotCompOk = runAotExe(aotBin.exePath, 'compoundValidOps', []);
+    assert.equal(vmCompOk.status, 'ok');
+    assert.equal(aotCompOk.status, 'ok');
+    assert.equal(vmCompOk.i32, 14);
+    assert.equal(aotCompOk.i32, 14);
+    assert.equal(vmCompOk.arenaUsedBytes, 0);
+    assert.equal(aotCompOk.arenaUsedBytes, 0);
+
+    // (b) Managed throw & unconditional trap in ScratchSpan idx/RHS
+    const vmThr = (await runTsOnR05ZigVm(src, { entry: 'throwInIdxAndRhsUnwind', args: [], entries })).result;
+    const aotThr = runAotExe(aotBin.exePath, 'throwInIdxAndRhsUnwind', []);
+    assert.equal(vmThr.status, 'ok', JSON.stringify(vmThr));
+    assert.equal(aotThr.status, 'ok', JSON.stringify(aotThr));
+    assert.equal(vmThr.i32, 1111);
+    assert.equal(aotThr.i32, 1111);
+    assert.equal(vmThr.arenaUsedBytes, 0);
+    assert.equal(aotThr.arenaUsedBytes, 0);
+
+    for (const fn of ['uncondTrapInIdx', 'uncondTrapInRhs']) {
+      const vmT = (await runTsOnR05ZigVm(src, { entry: fn, args: [], entries })).result;
+      const aotT = runAotExe(aotBin.exePath, fn, []);
+      assert.equal(vmT.status, 'trap', `${fn} VM: ${JSON.stringify(vmT)}`);
+      assert.equal(aotT.status, 'trap', `${fn} AOT: ${JSON.stringify(aotT)}`);
+      assert.equal(vmT.code, 'r01-t-divide-zero');
+      assert.equal(aotT.code, 'r01-t-divide-zero');
+    }
+
+    // Unconditional assertNever() terminator directly inside ScratchSpan elem_set idx and compound RHS!
+    for (const fn of ['uncondNeverInIdx', 'uncondNeverInRhs']) {
+      const vmN = (await runTsOnR05ZigVm(src, { entry: fn, args: ['99'], entries })).result;
+      const aotN = runAotExe(aotBin.exePath, fn, ['99']);
+      assert.equal(vmN.status, 'trap', `${fn} VM: ${JSON.stringify(vmN)}`);
+      assert.equal(aotN.status, 'trap', `${fn} AOT: ${JSON.stringify(aotN)}`);
+      assert.equal(vmN.code, 'r01-t-narrow');
+      assert.equal(aotN.code, 'r01-t-narrow');
+      assert.equal(aotN.trap, 11);
+    }
+
+    // (c) 64-bit u64/i64 index truncation traps r01-t-bounds identically on VM and AOT
+    for (const fn of ['trapGetU64Wrap0', 'trapSetU64Wrap0', 'trapGetI64Neg1', 'trapGetI64Wrap0']) {
+      const vm64 = (await runTsOnR05ZigVm(src, { entry: fn, args: [], entries })).result;
+      const aot64 = runAotExe(aotBin.exePath, fn, []);
+      assert.equal(vm64.status, 'trap', `${fn} VM: ${JSON.stringify(vm64)}`);
+      assert.equal(aot64.status, 'trap', `${fn} AOT: ${JSON.stringify(aot64)}`);
+      assert.equal(vm64.code, 'r01-t-bounds');
+      assert.equal(aot64.code, 'r01-t-bounds');
+      assert.equal(aot64.trap, 4);
+    }
+
+    // (c2) Direct HIR Core IR proof: 64-bit alloc_span length (u64 0x1_0000_0000 & i64 -1)
+    // guards ugt 0xFFFF_FFFF -> RT_TRAP_OOM (12) on BOTH AOT LLVM IR and VM!
+    const baseSrc = `
+export function allocLen64(n: u64): i32 {
+  return withScratch((a) => {
+    const s = a.allocSpan<u8>(4);
+    return toI32(s.length) + toI32(wrapU32(n));
+  });
+}
+`;
+    const { hirJson } = compileTsFilesToHir([{ path: '/src/main.ts', content: baseSrc }], { rootFile: '/src/main.ts' });
+    const root = JSON.parse(hirJson.toString('utf8'));
+    const prog = root.program;
+    const fnAlloc = prog.functions.find((f) => f.name === 'allocLen64');
+    // Patch alloc_span arg from literal 4 to param `n` (u64) so Core IR exercises 64-bit length directly!
+    const scScope = fnAlloc.body.find((st) => st.kind === 'scratch_scope');
+    scScope.body[0].expr.args[0] = {
+      kind: 'local',
+      type: 'u64',
+      name: 'n',
+      boolVal: false,
+      envDepth: 0,
+      envSlot: 0,
+      fieldIndex: 0,
+      vtableSlot: 0,
+      prefix: false,
+      optional: false,
+      span: scScope.body[0].expr.args[0].span,
+    };
+    const patchedHir = JSON.stringify(root);
+    const tbcPath = path.join(workDir, 'len64.tbc');
+    const llPath = path.join(workDir, 'len64.ll');
+    runCoreIrUnified(patchedHir, ['--emit=bytecode', `--out=${tbcPath}`]);
+    runCoreIrUnified(patchedHir, ['--emit=llvm-ir', '--opt=O0', '--target=x86_64-pc-windows-msvc', `--out=${llPath}`]);
+    const llText = await readFile(llPath, 'utf8');
+    // Confirm AOT LLVM IR checks 64-bit ugt 4294967295 -> RT_TRAP_OOM (12)!
+    assert.match(llText, /icmp ugt i64 .*, 4294967295/, 'AOT alloc_span must guard 64-bit length > 0xFFFF_FFFF');
+    assert.match(llText, /call void @tsfg_rt_set_trap\(ptr .*, i32 12\)/, 'AOT 64-bit alloc_span must trap RT_TRAP_OOM (12)');
+
+    // Run patched bytecode on VM with u64:4294967296 and i64:-1 -> both must trap r05-execution-abort-oom!
+    const tbcBytes = await readFile(tbcPath);
+    for (const argTok of ['u64:4294967296', 'i64:-1']) {
+      const vmLen64 = spawnSync(resolveVmExe(), ['--fn-idx', '0', '--args', argTok], {
+        input: tbcBytes,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      const vmLen64Res = JSON.parse(vmLen64.stdout.trim().split(/\r?\n/).pop());
+      assert.equal(vmLen64Res.status, 'trap', `${argTok}: ${JSON.stringify(vmLen64Res)}`);
+      assert.equal(vmLen64Res.code, 'r05-execution-abort-oom', `${argTok}: trap code`);
+    }
+  } finally {
+    await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }).catch(() => {});
+  }
 });

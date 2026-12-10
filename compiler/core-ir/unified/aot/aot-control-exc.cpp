@@ -40,16 +40,18 @@ void FnLowerer::emitStoreToLValue(const HirExpr *lhs, BoxedVal v) {
     LocalSlot vSlot, recvSlot;
     vSlot = rootVal(v);
     BoxedVal recv = lowerExpr(lhs->receiver.get());
+    if (isTerminated()) return;
     recvSlot = rootVal(recv);
     BoxedVal idx = lowerExpr(idxExpr);
-    auto idx32 = mb.payToI32(idx.pay);
+    if (isTerminated()) return;
     {
       v = loadSlot(vSlot);
       recv = loadSlot(recvSlot);
       if (lhs->receiver && isScratchSpanType(stripNullish(lhs->receiver->type))) {
-        lowerScratchSpanSet(*this, recv, idx32, v);
+        lowerScratchSpanSet(*this, recv, idx, v);
         return;
       }
+      auto idx32 = mb.payToI32(idx.pay);
       const char *setSym = (lhs->receiver && isSpanType(stripNullish(lhs->receiver->type)))
                                ? "tsfg_rt_span_set"
                                : "tsfg_rt_array_set";
@@ -321,7 +323,7 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     auto ci = mb.payToI32(loadSlot(idxSlot).pay);
     BoxedVal elemV;
     if (isScSp) {
-      elemV = lowerScratchSpanGet(*this, curIt, ci);
+      elemV = lowerScratchSpanGet(*this, curIt, {mb.cI16(TAG_I32), mb.i32ToPay(ci)});
     } else {
       mlir::Value targetPtr = mb.payToPtr(curIt.pay);
       const char *getSym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";

@@ -126,6 +126,34 @@ void lowerScratchScopeStmt(FnLowerer &fl, const HirStmt &s) {
   mb.b.setInsertionPointToStart(afterBlk);
 }
 
+static mlir::Value emitValidateScratchU32(FnLowerer &fl, BoxedVal v, int32_t trapCode) {
+  auto &mb = fl.mb;
+  // Exact VM parity (dispatch-scratch-vec.zig + TypedVal.asI64):
+  // - TAG_U32: always in [0, 0xFFFF_FFFF]
+  // - TAG_I64 / TAG_U64: trap iff ugt(pay, 0xFFFF_FFFF) (catches both negative i64 and >= 2^32)
+  // - TAG_I32 (and other tags): trap iff slt(trunc32(pay), 0)
+  auto isU32 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, v.tag, mb.cI16(TAG_U32));
+  auto isI64 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, v.tag, mb.cI16(TAG_I64));
+  auto isU64 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, v.tag, mb.cI16(TAG_U64));
+  auto is64 = mlir::arith::OrIOp::create(mb.b, fl.loc(), isI64, isU64);
+  auto bad64 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::ugt, v.pay, mb.cI64(0xFFFFFFFFLL));
+  auto v32 = mb.payToI32(v.pay);
+  auto neg32 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::slt, v32, mb.cI32(0));
+  auto notU32 = mlir::arith::XOrIOp::create(mb.b, fl.loc(), isU32, mb.cI1(true));
+  auto not64 = mlir::arith::XOrIOp::create(mb.b, fl.loc(), is64, mb.cI1(true));
+  auto isSigned32 = mlir::arith::AndIOp::create(mb.b, fl.loc(), notU32, not64);
+  auto badSigned32 = mlir::arith::AndIOp::create(mb.b, fl.loc(), isSigned32, neg32);
+  auto bad64Guarded = mlir::arith::AndIOp::create(mb.b, fl.loc(), is64, bad64);
+  auto isBad = mlir::arith::OrIOp::create(mb.b, fl.loc(), badSigned32, bad64Guarded);
+  auto *trapB = fl.createBlock();
+  auto *okB = fl.createBlock();
+  mlir::cf::CondBranchOp::create(mb.b, fl.loc(), isBad, trapB, okB);
+  mb.b.setInsertionPointToStart(trapB);
+  fl.emitSetTrap(trapCode);
+  mb.b.setInsertionPointToStart(okB);
+  return v32;
+}
+
 BoxedVal lowerScratchOpExpr(FnLowerer &fl, const HirExpr *e) {
   auto &mb = fl.mb;
   if (e->op == "alloc_span") {
@@ -136,18 +164,7 @@ BoxedVal lowerScratchOpExpr(FnLowerer &fl, const HirExpr *e) {
     }
     BoxedVal lenVal = fl.lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr);
     if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
-    // Reject negative i32/i64 lengths with OOM trap matching VM.
-    auto len64 = lenVal.pay;
-    auto isI32 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, lenVal.tag, mb.cI16(TAG_I32));
-    auto len32 = mb.payToI32(len64);
-    auto negI32 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::slt, len32, mb.cI32(0));
-    auto badLen = mlir::arith::AndIOp::create(mb.b, fl.loc(), isI32, negI32);
-    auto *trapB = fl.createBlock();
-    auto *okB = fl.createBlock();
-    mlir::cf::CondBranchOp::create(mb.b, fl.loc(), badLen, trapB, okB);
-    mb.b.setInsertionPointToStart(trapB);
-    fl.emitSetTrap(RT_TRAP_OOM);
-    mb.b.setInsertionPointToStart(okB);
+    auto len32 = emitValidateScratchU32(fl, lenVal, RT_TRAP_OOM);
 
     auto handle = mb.callRet("tsfg_rt_scratch_alloc_span_h", mb.i64Ty,
                              {fl.engArg, mb.cI32(elemKind), len32, mb.cI32(1)});
@@ -228,9 +245,12 @@ BoxedVal lowerScratchOpExpr(FnLowerer &fl, const HirExpr *e) {
       if (!callee.params.empty()) args.push_back({mb.cI16(TAG_UNDEF), mb.cI64(0)});
       callRes = fl.emitCallToFunction(targetIdx, e->target, cEnv, args, true);
     } else if (e->receiver) {
-      auto cbSlot = fl.rootVal(fl.lowerExpr(e->receiver.get()), e->receiver->type);
-      auto arenaSlot = fl.rootVal({mb.cI16(TAG_UNDEF), mb.cI64(0)}, "ScratchArena");
-      callRes = fl.emitInvokeClosureSlots(cbSlot, {arenaSlot}, 1, e->type);
+      BoxedVal cbVal = fl.lowerExpr(e->receiver.get());
+      if (!fl.isTerminated()) {
+        auto cbSlot = fl.rootVal(cbVal, e->receiver->type);
+        auto arenaSlot = fl.rootVal({mb.cI16(TAG_UNDEF), mb.cI64(0)}, "ScratchArena");
+        callRes = fl.emitInvokeClosureSlots(cbSlot, {arenaSlot}, 1, e->type);
+      }
     } else {
       mb.error = "r01-scratch-invalid-op: with_scratch_call missing target and receiver";
     }
@@ -349,32 +369,17 @@ mlir::Value lowerScratchSpanLen(FnLowerer &fl, BoxedVal recv) {
   return len32;
 }
 
-BoxedVal lowerScratchSpanGet(FnLowerer &fl, BoxedVal recv, mlir::Value idx32) {
+BoxedVal lowerScratchSpanGet(FnLowerer &fl, BoxedVal recv, BoxedVal idx) {
   auto &mb = fl.mb;
-  // Guard negative i32 index -> RT_TRAP_BOUNDS matching VM.
-  auto isNeg = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::slt, idx32, mb.cI32(0));
-  auto *trapB = fl.createBlock();
-  auto *okB = fl.createBlock();
-  mlir::cf::CondBranchOp::create(mb.b, fl.loc(), isNeg, trapB, okB);
-  mb.b.setInsertionPointToStart(trapB);
-  fl.emitSetTrap(RT_TRAP_BOUNDS);
-  mb.b.setInsertionPointToStart(okB);
-
+  auto idx32 = emitValidateScratchU32(fl, idx, RT_TRAP_BOUNDS);
   mb.callVoid("tsfg_rt_scratch_span_get_h", {fl.engArg, recv.pay, idx32, fl.tmpValBuf});
   fl.emitCheckTrapOrExc();
   return mb.loadTsfgVal(fl.tmpValBuf);
 }
 
-void lowerScratchSpanSet(FnLowerer &fl, BoxedVal recv, mlir::Value idx32, BoxedVal val) {
+void lowerScratchSpanSet(FnLowerer &fl, BoxedVal recv, BoxedVal idx, BoxedVal val) {
   auto &mb = fl.mb;
-  auto isNeg = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::slt, idx32, mb.cI32(0));
-  auto *trapB = fl.createBlock();
-  auto *okB = fl.createBlock();
-  mlir::cf::CondBranchOp::create(mb.b, fl.loc(), isNeg, trapB, okB);
-  mb.b.setInsertionPointToStart(trapB);
-  fl.emitSetTrap(RT_TRAP_BOUNDS);
-  mb.b.setInsertionPointToStart(okB);
-
+  auto idx32 = emitValidateScratchU32(fl, idx, RT_TRAP_BOUNDS);
   mb.storeTsfgVal(fl.tmpValBuf, val);
   mb.callVoid("tsfg_rt_scratch_span_set_h", {fl.engArg, recv.pay, idx32, fl.tmpValBuf});
   fl.emitCheckTrapOrExc();
@@ -385,12 +390,15 @@ BoxedVal lowerScratchElemSet(FnLowerer &fl, const HirExpr *e) {
   const HirExpr *idxExpr = !e->args.empty() ? e->args[0].get() : e->left.get();
   const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
   BoxedVal recv = fl.lowerExpr(e->receiver.get());
+  if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
   auto recvSlot = fl.rootVal(recv, e->receiver ? e->receiver->type : "");
   BoxedVal idx = fl.lowerExpr(idxExpr);
+  if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
   auto idxSlot = fl.rootVal(idx, idxExpr ? idxExpr->type : "i32");
 
   if (e->op == "||=" || e->op == "&&=" || e->op == "??" "=") {
-    BoxedVal oldV = lowerScratchSpanGet(fl, fl.loadSlot(recvSlot), mb.payToI32(fl.loadSlot(idxSlot).pay));
+    BoxedVal oldV = lowerScratchSpanGet(fl, fl.loadSlot(recvSlot), fl.loadSlot(idxSlot));
+    if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
     auto resSlot = fl.allocLocalSlot(e->type);
     fl.storeSlot(resSlot, oldV);
     auto needRhs = fl.logicalAssignNeedsRhsI1(e->op, oldV);
@@ -401,7 +409,7 @@ BoxedVal lowerScratchElemSet(FnLowerer &fl, const HirExpr *e) {
     BoxedVal rhs = fl.lowerExpr(rhsNode);
     if (!fl.isTerminated()) {
       fl.storeSlot(resSlot, rhs);
-      lowerScratchSpanSet(fl, fl.loadSlot(recvSlot), mb.payToI32(fl.loadSlot(idxSlot).pay), rhs);
+      lowerScratchSpanSet(fl, fl.loadSlot(recvSlot), fl.loadSlot(idxSlot), rhs);
       if (!fl.isTerminated()) mlir::cf::BranchOp::create(mb.b, fl.loc(), doneB);
     }
     mb.b.setInsertionPointToStart(doneB);
@@ -411,15 +419,17 @@ BoxedVal lowerScratchElemSet(FnLowerer &fl, const HirExpr *e) {
   BoxedVal rv;
   if (!e->op.empty() && e->op != "=") {
     std::string binOp = e->op.substr(0, e->op.size() - 1);
-    BoxedVal oldV = lowerScratchSpanGet(fl, fl.loadSlot(recvSlot), mb.payToI32(fl.loadSlot(idxSlot).pay));
+    BoxedVal oldV = lowerScratchSpanGet(fl, fl.loadSlot(recvSlot), fl.loadSlot(idxSlot));
+    if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
     auto oldSlot = fl.rootVal(oldV, e->type);
     BoxedVal rhs = fl.lowerExpr(rhsNode);
+    if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
     rv = fl.emitBinary(binOp, e->type, e->type, rhsNode ? rhsNode->type : e->type, fl.loadSlot(oldSlot), rhs);
   } else {
     rv = fl.lowerExpr(rhsNode);
   }
   if (!fl.isTerminated()) {
-    lowerScratchSpanSet(fl, fl.loadSlot(recvSlot), mb.payToI32(fl.loadSlot(idxSlot).pay), rv);
+    lowerScratchSpanSet(fl, fl.loadSlot(recvSlot), fl.loadSlot(idxSlot), rv);
   }
   return rv;
 }

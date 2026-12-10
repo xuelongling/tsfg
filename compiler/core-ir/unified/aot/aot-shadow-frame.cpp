@@ -552,7 +552,7 @@ mlir::Value FnLowerer::emitContainerLenVal(BoxedVal c, llvm::StringRef ty) {
 
 BoxedVal FnLowerer::emitContainerGetVal(BoxedVal c, mlir::Value idx32, llvm::StringRef ty) {
   std::string baseTy = stripNullish(ty);
-  if (isScratchSpanType(baseTy)) return lowerScratchSpanGet(*this, c, idx32);
+  if (isScratchSpanType(baseTy)) return lowerScratchSpanGet(*this, c, {mb.cI16(TAG_I32), mb.i32ToPay(idx32)});
   bool isSp = isSpanType(baseTy);
           const char *sym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
     if (mb.isWin64) {
