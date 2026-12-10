@@ -27,8 +27,8 @@ namespace {
 
 constexpr const char *kShimCpuBaseline = "x86-64-v2";
 constexpr const char *kShimFeaturesV2 = "-avx,-avx2,-avx512f,-fma,-fma4";
-constexpr uint32_t kHostApiFnCount = 97u;
-constexpr uint32_t kHostApiStructSize = 8u + kHostApiFnCount * 8u; // 784 bytes
+constexpr uint32_t kHostApiFnCount = 98u;
+constexpr uint32_t kHostApiStructSize = 8u + kHostApiFnCount * 8u; // 792 bytes
 
 struct ShimExport {
   std::string name;
@@ -291,14 +291,15 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
     b.CreateRet(rv);
   }
 
-  // Helper: load function pointer at slot `slotIdx` (0..96) from g_host_api.
+  // Helper: load function pointer at slot `slotIdx` (0..97) from g_host_api.
   auto loadHostFn = [&](llvm::IRBuilder<> &b, llvm::Value *api, uint32_t slotIdx) -> llvm::Value * {
     llvm::Value *slotPtr = b.CreateGEP(i8Ty, api, cI64(8ULL + static_cast<uint64_t>(slotIdx) * 8ULL));
     return b.CreateLoad(ptrTy, slotPtr);
   };
 
   auto emitForward = [&](llvm::StringRef symName, uint32_t slotIdx, llvm::Type *retTy,
-                         llvm::ArrayRef<llvm::Type *> paramTys, bool sret0 = false) {
+                         llvm::ArrayRef<llvm::Type *> paramTys, bool sret0 = false,
+                         int64_t nullRetInt = 0) {
     auto *ft = llvm::FunctionType::get(retTy, paramTys, false);
     auto *fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, symName, &mod);
     if (sret0 && isWin64) fn->addParamAttr(0, sretAttr);
@@ -322,12 +323,14 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
         b.CreateMemSet(fn->getArg(0), llvm::ConstantInt::get(i8Ty, 0), 16, llvm::MaybeAlign(8));
       }
       b.CreateRetVoid();
+    } else if (nullRetInt != 0 && retTy->isIntegerTy()) {
+      b.CreateRet(llvm::ConstantInt::get(retTy, static_cast<uint64_t>(nullRetInt)));
     } else {
       b.CreateRet(llvm::Constant::getNullValue(retTy));
     }
   };
 
-  // Standard forwarding thunks matching TsfgHostApi slots 0..96!
+  // Standard forwarding thunks matching TsfgHostApi slots 0..97!
   emitForward("tsfg_rt_reset_call", 0, voidTy, {ptrTy, i64Ty, i32Ty});
   emitForward("tsfg_rt_get_fuel", 1, i64Ty, {ptrTy});
   emitForward("tsfg_rt_fuel_step", 2, i32Ty, {ptrTy, i32Ty});
@@ -397,6 +400,7 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
   emitForward("tsfg_rt_byte_view_new", 94, voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
   emitForward("tsfg_rt_byte_view_release", 95, voidTy, {ptrTy, ptrTy});
   emitForward("tsfg_rt_byte_op", 96, voidTy, {ptrTy, i32Ty, ptrTy, ptrTy, ptrTy});
+  emitForward("tsfg_rt_call_host_fn", 97, i32Ty, {ptrTy, ptrTy, i64Ty, ptrTy, i32Ty, ptrTy}, false, 13);
 
   // ABI-sensitive TsfgVal by-value / sret forwarding thunks:
   if (isWin64) {

@@ -53,7 +53,7 @@ const Cursor = struct {
 fn isDiskOpcode(raw: u8, ver: u32) bool {
     if (ver >= VERSION_V3) {
         return switch (raw) {
-            0...7, 10...171 => true,
+            0...7, 10...172 => true,
             else => false,
         };
     }
@@ -73,7 +73,7 @@ fn findHandlerForPc(handlers: []const ExceptionHandler, pc: usize) ?usize {
 
 fn opCanThrow(op_e: Op) bool {
     return switch (op_e) {
-        .throw_exc, .call_direct, .call_indirect, .call_method, .call_hot, .call_vtable => true,
+        .throw_exc, .call_direct, .call_indirect, .call_method, .call_hot, .call_vtable, .call_host => true,
         else => false,
     };
 }
@@ -454,6 +454,11 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                 .call_hot => {
                     if (ins.dst >= reg_count) return error.InvalidRegister;
                     if (ins.imm32 < 0) return error.InvalidCallTarget;
+                    if (@as(u32, ins.a) + @as(u32, ins.b) > reg_count) return error.InvalidRegister;
+                },
+                .call_host => {
+                    if (ins.dst >= reg_count) return error.InvalidRegister;
+                    if (ins.imm32 < 0 or @as(usize, @intCast(ins.imm32)) >= str_pool.len) return error.InvalidOpcode;
                     if (@as(u32, ins.a) + @as(u32, ins.b) > reg_count) return error.InvalidRegister;
                 },
                 .call_vtable => {

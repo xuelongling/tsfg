@@ -10,6 +10,7 @@ const core_mod = @import("core-ir-bridge.zig");
 const compile_run = @import("cmd-compile-run.zig");
 const aot_mod = @import("aot-linker.zig");
 const pkg_mod = @import("pkg-manager.zig");
+const pkg_deps = @import("pkg-deps.zig");
 const init_bench_trace = @import("cmd-init-bench-trace.zig");
 const audit_mod = @import("cmd-release-audit.zig");
 const dap_proto = @import("dap/dap-protocol.zig");
@@ -94,6 +95,15 @@ test "args parser covers all N6/N7 subcommands and forbids fast-dev in build/rel
 
     const bad_trace = try args_mod.parseArgs(a, &.{ "trace", "main.ts" });
     try std.testing.expect(bad_trace == .usage_error);
+
+    // #8: CLI help documents --mode hot-dll and hot-so clearly
+    try std.testing.expect(std.mem.indexOf(u8, args_mod.HELP_TEXT, "hot-dll") != null);
+    try std.testing.expect(std.mem.indexOf(u8, args_mod.HELP_TEXT, "hot-so") != null);
+    try std.testing.expect(std.mem.indexOf(u8, args_mod.HELP_TEXT, "tsfg_hot_bind_host_api") != null);
+    const aot_help = try args_mod.parseArgs(a, &.{ "aot", "--help" });
+    try std.testing.expect(aot_help == .help and std.mem.indexOf(u8, aot_help.help.text, "hot-dll") != null);
+    const aot_hot = try args_mod.parseArgs(a, &.{ "aot", "x.ts", "--mode", "hot-dll" });
+    try std.testing.expect(aot_hot == .aot and std.mem.eql(u8, aot_hot.aot.mode, "hot-dll"));
 }
 
 test "TSFGIPC1 binary frame header encode/decode and adversarial bounds rejection" {
@@ -246,6 +256,107 @@ test "tpkg archive sealing, verification, and tamper rejection" {
     const idx = std.mem.indexOf(u8, tampered, "demo_pkg").?;
     tampered[idx] = 'X';
     try std.testing.expectError(error.TpkgTampered, pkg_mod.loadAndVerifyTpkg(alloc, tampered, null, null));
+}
+
+test "tpkg v1 sourceModules embedding, deterministic ordering, and /node_modules virtual mounting" {
+    const alloc = std.testing.allocator;
+    const tbc = try buildSampleAddTbc(alloc);
+    defer alloc.free(tbc);
+
+    const abi_hash = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    const sources_a = [_]pkg_deps.SourceModuleRef{
+        .{ .path = "src/lib.ts", .content = "import { helper } from \"./helper\";\nexport function add(a: i32): i32 { return helper(a); }\n" },
+        .{ .path = "src/helper.ts", .content = "export function helper(x: i32): i32 { return x + 1; }\n" },
+    };
+    const sources_b = [_]pkg_deps.SourceModuleRef{
+        .{ .path = "src/helper.ts", .content = "export function helper(x: i32): i32 { return x + 1; }\n" },
+        .{ .path = "src/lib.ts", .content = "import { helper } from \"./helper\";\nexport function add(a: i32): i32 { return helper(a); }\n" },
+    };
+
+    const s1 = try pkg_mod.sealTpkgWithSourcesAlloc(
+        alloc,
+        "@demo/math",
+        "1.0.0",
+        abi_hash,
+        "{\"abi\":1}\n",
+        "{\"tmeta\":1}\n",
+        tbc,
+        &.{"add"},
+        "export declare function add(a: i32): i32;\n",
+        "pub const X = 1;\n",
+        "src/lib.ts",
+        &sources_a,
+    );
+    defer alloc.free(s1.bytes);
+    defer alloc.free(s1.digest);
+
+    const s2 = try pkg_mod.sealTpkgWithSourcesAlloc(
+        alloc,
+        "@demo/math",
+        "1.0.0",
+        abi_hash,
+        "{\"abi\":1}\n",
+        "{\"tmeta\":1}\n",
+        tbc,
+        &.{"add"},
+        "export declare function add(a: i32): i32;\n",
+        "pub const X = 1;\n",
+        "src/lib.ts",
+        &sources_b,
+    );
+    defer alloc.free(s2.bytes);
+    defer alloc.free(s2.digest);
+
+    // RF-01 determinism: different input ordering produces byte-identical .tpkg
+    try std.testing.expectEqualStrings(s1.digest, s2.digest);
+    try std.testing.expectEqualSlices(u8, s1.bytes, s2.bytes);
+
+    var loaded = try pkg_mod.loadAndVerifyTpkg(alloc, s1.bytes, abi_hash, rt.r04_identity.CURRENT_CONTRACT_SET_ID);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("src/lib.ts", loaded.entry_module);
+    try std.testing.expectEqual(@as(usize, 2), loaded.source_modules.len);
+    try std.testing.expectEqualStrings("src/helper.ts", loaded.source_modules[0].path);
+    try std.testing.expectEqualStrings("src/lib.ts", loaded.source_modules[1].path);
+
+    // Virtual mounting emits /node_modules/@demo/math/{src/helper.ts,src/lib.ts,index.ts}
+    var mounted = std.StringHashMapUnmanaged(void).empty;
+    defer mounted.deinit(alloc);
+    var owned: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned.items) |s| alloc.free(s);
+        owned.deinit(alloc);
+    }
+    var vfiles: std.ArrayListUnmanaged(fe_mod.VirtualFile) = .empty;
+    defer vfiles.deinit(alloc);
+
+    try pkg_deps.mountTpkgVirtualFiles(
+        alloc,
+        "@demo/math",
+        loaded.entry_module,
+        loaded.source_modules,
+        loaded.dts_declarations,
+        &mounted,
+        &owned,
+        &vfiles,
+    );
+    try std.testing.expectEqual(@as(usize, 3), vfiles.items.len);
+    try std.testing.expectEqualStrings("/node_modules/@demo/math/src/helper.ts", vfiles.items[0].path);
+    try std.testing.expectEqualStrings("/node_modules/@demo/math/src/lib.ts", vfiles.items[1].path);
+    try std.testing.expectEqualStrings("/node_modules/@demo/math/index.ts", vfiles.items[2].path);
+    try std.testing.expect(std.mem.indexOf(u8, vfiles.items[2].content, "export * from \"./src/lib\";") != null);
+
+    // Relative import scanner ignores comments and captures relative specifiers
+    const specs = try pkg_deps.extractRelativeImportsAlloc(
+        alloc,
+        "// import { x } from \"./commented\";\n/* export * from \"./block\"; */\nimport { a } from \"./real_a\";\nexport { b } from '../sub/real_b.ts';\nimport { pkg } from \"@dong/ui\";\n",
+    );
+    defer {
+        for (specs) |sp| alloc.free(sp);
+        alloc.free(specs);
+    }
+    try std.testing.expectEqual(@as(usize, 2), specs.len);
+    try std.testing.expectEqualStrings("./real_a", specs[0]);
+    try std.testing.expectEqualStrings("../sub/real_b.ts", specs[1]);
 }
 
 test "Native DAP inspector stepping, stackTrace, variables, evaluate, and Content-Length framing" {

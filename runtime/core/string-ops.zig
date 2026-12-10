@@ -513,5 +513,45 @@ pub fn stringToLossyUtf8(rt: *R06Runtime, s_slot: *?*GcObject) RuntimeError!*GcO
     return out_obj;
 }
 
+/// Zero-allocation, non-trapping lossy UTF-8 copy from a canonical WTF-8 `string_obj`.
+/// Replaces any 3-byte WTF-8 lone surrogate with U+FFFD (`EF BF BD`), returns total UTF-8
+/// byte length (always equal to `str_obj.bytes.len`), copies up to `out_cap` bytes if
+/// `out_buf != null`, and NUL-terminates when `out_cap > total`.
+pub fn stringCopyUtf8Lossy(str_obj: *const GcObject, out_buf: ?[*]u8, out_cap: usize) usize {
+    if (str_obj.kind != .string_obj) {
+        if (out_buf) |dst| {
+            if (out_cap > 0) dst[0] = 0;
+        }
+        return 0;
+    }
+    const total = str_obj.bytes.len;
+    const dst = out_buf orelse return total;
+    if (out_cap == 0) return total;
+
+    if (std.unicode.utf8ValidateSlice(str_obj.bytes)) {
+        const to_copy = @min(total, out_cap);
+        if (to_copy > 0) @memcpy(dst[0..to_copy], str_obj.bytes[0..to_copy]);
+        if (out_cap > total) dst[total] = 0;
+        return total;
+    }
+
+    var pos: usize = 0;
+    while (pos < total and pos < out_cap) {
+        const step = decodeWtf8Step(str_obj.bytes, pos);
+        const rem = out_cap - pos;
+        if (step.cp >= 0xD800 and step.cp <= 0xDFFF) {
+            const repl = [3]u8{ 0xEF, 0xBF, 0xBD };
+            const n = @min(repl.len, rem);
+            @memcpy(dst[pos .. pos + n], repl[0..n]);
+        } else {
+            const n = @min(step.byte_len, rem);
+            @memcpy(dst[pos .. pos + n], str_obj.bytes[pos .. pos + n]);
+        }
+        pos += step.byte_len;
+    }
+    if (out_cap > total) dst[total] = 0;
+    return total;
+}
+
 // ------------------------------------------------------------------------
 // Managed Dense `Array<T>` under GenGc (`.array_backing`)

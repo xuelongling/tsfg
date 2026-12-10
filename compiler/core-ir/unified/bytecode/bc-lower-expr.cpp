@@ -727,6 +727,37 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     }
     auto fit = mc.prog.fnIndexById.find(e->target);
     if (fit == mc.prog.fnIndexById.end()) {
+      if (e->kind == "call" && llvm::StringRef(e->target).starts_with("extern:")) {
+        std::string hostName = e->name;
+        if (hostName.empty()) {
+          llvm::StringRef t(e->target);
+          size_t colon = t.rfind(':');
+          if (colon != llvm::StringRef::npos && colon + 1 < t.size()) {
+            hostName = t.drop_front(colon + 1).str();
+          }
+        }
+        if (hostName.empty()) {
+          error = "[unified-bc-call] empty extern host function name in target: " + e->target;
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        if (!mc.isV3) {
+          error = "[unified-bc-call] extern host call '" + hostName + "' requires bytecode v3";
+          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+          return dst;
+        }
+        uint32_t nameStrIdx = mc.internStrUtf8(hostName);
+        uint16_t argc = static_cast<uint16_t>(e->args.size());
+        uint16_t argBase = (argc > 0) ? allocContig(argc) : 0;
+        for (uint16_t i = 0; i < argc; ++i) {
+          uint16_t v = compileExpr(e->args[i].get());
+          emitValueCloneIfNeeded(static_cast<uint16_t>(argBase + i), v,
+                                 e->args[i] ? e->args[i]->type : "", e->args[i].get(), sp);
+        }
+        emit(OP_CALL_HOST, dst, argBase, argc, static_cast<int32_t>(nameStrIdx), sp);
+        return dst;
+      }
+      error = "[unified-bc-call] unresolved call target: " + e->target;
       emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
       return dst;
     }

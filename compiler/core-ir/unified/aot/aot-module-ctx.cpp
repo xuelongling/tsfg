@@ -504,6 +504,8 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
     MlirModuleBuilder::declareExtern("tsfg_rt_shift_check", i32Ty, {ptrTy, i64Ty, i32Ty});
     MlirModuleBuilder::declareExtern("tsfg_rt_register_hot_native", i32Ty, {ptrTy, i32Ty, ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_call_hot", i32Ty, {ptrTy, i32Ty, ptrTy, ptrTy, i32Ty, ptrTy});
+    MlirModuleBuilder::declareExtern("tsfg_rt_call_host_fn", i32Ty,
+                                     {ptrTy, ptrTy, i64Ty, ptrTy, i32Ty, ptrTy});
 
     // Functions taking or returning 16-byte TsfgVal by value follow target C ABI!
     if (isWin64) {
@@ -566,6 +568,27 @@ std::pair<std::string, uint32_t> MlirModuleBuilder::internUtf16Global(const std:
                                    mlir::LLVM::Linkage::Private, sym, dense, /*alignment=*/2);
   }
   strGlobals[units] = {sym, len};
+  return {sym, len};
+}
+
+std::pair<std::string, uint32_t> MlirModuleBuilder::internUtf8Global(llvm::StringRef text) {
+  std::string key = text.str();
+  auto it = utf8Globals.find(key);
+  if (it != utf8Globals.end()) return it->second;
+  std::string sym = ".tsfg_u8_" + std::to_string(utf8Globals.size());
+  uint32_t len = static_cast<uint32_t>(key.size());
+  if (len > 0) {
+    mlir::OpBuilder::InsertionGuard g(b);
+    b.setInsertionPointToStart(module->getBody());
+    std::vector<uint8_t> bytes(len + 1u, 0u);
+    std::memcpy(bytes.data(), key.data(), len);
+    auto arrTy = mlir::LLVM::LLVMArrayType::get(i8Ty, len + 1u);
+    auto ranked = mlir::RankedTensorType::get({static_cast<int64_t>(len + 1u)}, i8Ty);
+    auto dense = mlir::DenseElementsAttr::get(ranked, llvm::ArrayRef<uint8_t>(bytes));
+    mlir::LLVM::GlobalOp::create(b, loc, arrTy, /*isConstant=*/true,
+                                 mlir::LLVM::Linkage::Private, sym, dense, /*alignment=*/1);
+  }
+  utf8Globals[std::move(key)] = {sym, len};
   return {sym, len};
 }
 

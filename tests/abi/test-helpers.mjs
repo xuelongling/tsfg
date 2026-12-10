@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
 // Shared R04 test helpers (non-test module so importing never registers extra subtests).
 import assert from 'node:assert/strict';
-import { existsSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { existsSync, renameSync, unlinkSync } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
+import { isRuntimeArtifactStale } from '../../compiler/ts-driver.mjs';
 import {
   resolveClangClExe,
   resolveLldLinkExe,
@@ -155,8 +156,7 @@ export async function ensureR04ValidatorExe() {
   if (validatorBuilt && existsSync(validatorBuilt)) return validatorBuilt;
   await mkdir(BUILD_DIR, { recursive: true });
   const exe = path.join(BUILD_DIR, 'tsfg-r04-validator.exe');
-  const srcPath = path.resolve('runtime', 'validator-cli.zig');
-  if (existsSync(exe) && existsSync(srcPath) && statSync(exe).mtimeMs >= statSync(srcPath).mtimeMs) {
+  if (existsSync(exe) && !isRuntimeArtifactStale(exe)) {
     validatorBuilt = exe;
     return exe;
   }

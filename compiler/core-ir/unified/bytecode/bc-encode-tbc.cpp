@@ -279,7 +279,7 @@ uint16_t resolveCallbackArity(const HirExpr *cbExpr, const HirProgram &prog,
 }
 
 // Strict fuel-stripped CFG verifier matching `tsfg-bytecode.zig` soundness rules!
-bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, std::string &errOut) {
+bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint32_t strPoolSize, std::string &errOut) {
   if (fn.ops.empty()) {
     errOut = "[unified-bc-verify] function '" + fn.name + "' has zero instructions";
     return false;
@@ -292,7 +292,7 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, std:
     errOut = "[unified-bc-verify] function '" + fn.name + "' register count out of bounds: " + std::to_string(fn.regCount);
     return false;
   }
-  const uint8_t maxOp = (wireVer >= 3) ? 171 : 105;
+  const uint8_t maxOp = (wireVer >= 3) ? 172 : 105;
   const uint32_t n = static_cast<uint32_t>(fn.ops.size());
   for (uint32_t pc = 0; pc < n; ++pc) {
     const auto &ins = fn.ops[pc];
@@ -315,6 +315,16 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, std:
     if (ins.op == OP_CALL_DIRECT || ins.op == OP_CALL_METHOD || ins.op == OP_CALL_HOT) {
       if (ins.imm32 < 0 || static_cast<uint32_t>(ins.imm32) >= totalFns) {
         errOut = "[unified-bc-verify] function '" + fn.name + "' invalid call target at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+    if (ins.op == OP_CALL_HOST) {
+      if (ins.imm32 < 0 || static_cast<uint32_t>(ins.imm32) >= strPoolSize) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid call_host string index at pc=" + std::to_string(pc);
+        return false;
+      }
+      if (static_cast<uint32_t>(ins.a) + static_cast<uint32_t>(ins.b) > fn.regCount) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' call_host arg range exceeds regCount at pc=" + std::to_string(pc);
         return false;
       }
     }
@@ -392,7 +402,8 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
   }
 
   for (const auto &rf : compiledFns) {
-    if (!verifyCompiledFn(rf, wireVer, static_cast<uint32_t>(compiledFns.size()), errorOut)) {
+    if (!verifyCompiledFn(rf, wireVer, static_cast<uint32_t>(compiledFns.size()),
+                          static_cast<uint32_t>(mc.strPool.size()), errorOut)) {
       return false;
     }
   }

@@ -8,9 +8,10 @@ pub const HELP_TEXT =
     "Usage: tsfgc <command> [options]\n" ++
     "  init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n" ++
     "  check <file.ts> [--entry <fn>] [--json] [--timings]\n" ++
-    "  build [project-dir] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]\n" ++
+    "  build [project-dir] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll|so|hot-dll|hot-so] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]\n" ++
     "  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N] [--json]\n" ++
-    "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|obj] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n" ++
+    "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|obj] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n" ++
+    "    AOT modes: exe (standalone binary), dll/so (standalone private runtime), hot-dll/hot-so (shared host TsfgEngineHandle via tsfg_hot_bind_host_api), obj (unlinked object)\n" ++
     "  pkg <build|pack|verify|info> [target] [--out <path>] [--abi-hash <hash>] [--contract-set-id <id>]\n" ++
     "  bench [filter|file.ts|dir] [--compiler-incremental] [--json] [--report <path>] [--iters N] [--warmup W]\n" ++
     "  trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] --out <trace.json>\n" ++
@@ -188,9 +189,9 @@ fn isHelpFlag(s: []const u8) bool {
 fn subcommandHelp(cmd: []const u8) []const u8 {
     if (std.mem.eql(u8, cmd, "init")) return "Usage: tsfgc init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n";
     if (std.mem.eql(u8, cmd, "check")) return "Usage: tsfgc check <file.ts> [--entry <fn>] [--json] [--timings]\n";
-    if (std.mem.eql(u8, cmd, "build")) return "Usage: tsfgc build [project-dir] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]\n";
+    if (std.mem.eql(u8, cmd, "build")) return "Usage: tsfgc build [project-dir] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll|so|hot-dll|hot-so] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]\n";
     if (std.mem.eql(u8, cmd, "run")) return "Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N] [--json]\n";
-    if (std.mem.eql(u8, cmd, "aot")) return "Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|obj] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n";
+    if (std.mem.eql(u8, cmd, "aot")) return "Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|obj] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n  Modes: exe = standalone executable, dll/so = standalone private runtime library, hot-dll/hot-so = host-shared runtime module (exports tsfg_hot_bind_host_api), obj = unlinked object file\n";
     if (std.mem.eql(u8, cmd, "pkg")) return "Usage: tsfgc pkg <build|pack|verify|info> [target] [--out <path>] [--abi-hash <hash>] [--contract-set-id <id>]\n";
     if (std.mem.eql(u8, cmd, "bench")) return "Usage: tsfgc bench [filter|file.ts|dir] [--compiler-incremental] [--json] [--report <path>] [--iters N] [--warmup W]\n";
     if (std.mem.eql(u8, cmd, "trace")) return "Usage: tsfgc trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] --out <trace.json>\n";

@@ -188,7 +188,6 @@ set LLD=%SDK%\toolchain\llvm\bin\lld-link.exe
   /LIBPATH:"%SDK%\toolchain\winsdk\Lib\10.0.26100.0\um\x64" ^
   .\c_host.obj ^
   "%SDK%\lib\tsfg_runtime.lib" ^
-  "%SDK%\toolchain\llvm\lib\clang\22\lib\windows\clang_rt.builtins-x86_64.lib" ^
   libcmt.lib libvcruntime.lib libucrt.lib kernel32.lib ntdll.lib
 
 .\c_host.exe

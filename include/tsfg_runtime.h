@@ -121,6 +121,8 @@ uint32_t tsfg_runtime_abi_version(void);
 TsfgEngineHandle tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads);
 void tsfg_engine_destroy(TsfgEngineHandle engine);
 void tsfg_engine_enable_profiling(TsfgEngineHandle engine, uint8_t enabled);
+int32_t tsfg_engine_export_profile_json(TsfgEngineHandle engine, char** out_json_ptr, size_t* out_json_len);
+void tsfg_engine_free_buffer(TsfgEngineHandle engine, void* ptr, size_t len);
 
 /* Leak-free one-shot bytecode evaluation (destroys temporary module/VM after eval). */
 int32_t tsfg_engine_eval_i32(
@@ -146,6 +148,18 @@ int32_t tsfg_module_eval_i32(
     int32_t arg0,
     int32_t arg1,
     int32_t* out_val
+);
+int32_t tsfg_module_find_export(
+    TsfgModuleHandle mod,
+    const char* export_name,
+    uint32_t* out_fn_idx
+);
+int32_t tsfg_module_call(
+    TsfgModuleHandle mod,
+    const char* export_name,
+    const TsfgVal* args,
+    uint32_t argc,
+    TsfgVal* out_val
 );
 
 /* ========================================================================= */
@@ -202,6 +216,7 @@ void* tsfg_rt_string_to_case(TsfgEngineHandle eng, void* s, int32_t to_upper);
 void tsfg_rt_console_write(TsfgEngineHandle eng, void* str, int32_t level);
 int32_t tsfg_rt_string_to_strict_view(TsfgEngineHandle eng, void* str, TsfgStringView* out_view);
 void* tsfg_rt_string_to_lossy_view(TsfgEngineHandle eng, void* str);
+size_t tsfg_rt_string_copy_utf8_lossy(void* str, uint8_t* out_buf, size_t out_cap);
 uint32_t tsfg_rt_string_view_byte_len(TsfgEngineHandle eng, void* str);
 uint32_t tsfg_rt_string_view_byte_at(TsfgEngineHandle eng, void* str, int32_t idx);
 void* tsfg_rt_map_entries(TsfgEngineHandle eng, void* map_obj);
@@ -257,6 +272,15 @@ int32_t tsfg_rt_call_hot_local(
     TsfgEngineHandle eng,
     TsfgHotNativeFn fn_ptr,
     void* env_obj,
+    const TsfgVal* args,
+    uint32_t argc,
+    TsfgVal* out_val
+);
+int32_t tsfg_rt_register_host_fn(TsfgEngineHandle eng, const char* name, TsfgHotNativeFn fn_ptr);
+int32_t tsfg_rt_call_host_fn(
+    TsfgEngineHandle eng,
+    const uint8_t* name_ptr,
+    size_t name_len,
     const TsfgVal* args,
     uint32_t argc,
     TsfgVal* out_val
@@ -389,6 +413,7 @@ typedef struct TsfgHostApi {
     void            (*byte_view_new)(TsfgEngineHandle eng, const TsfgVal* view, uint32_t is_writer, TsfgVal* out_val);
     void            (*byte_view_release)(TsfgEngineHandle eng, const TsfgVal* cursor);
     void            (*byte_op)(TsfgEngineHandle eng, uint32_t op_code, const TsfgVal* cursor, const TsfgVal* arg, TsfgVal* out_val);
+    int32_t         (*call_host_fn)(TsfgEngineHandle eng, const uint8_t* name_ptr, size_t name_len, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
 } TsfgHostApi;
 
 /* ========================================================================= */

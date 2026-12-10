@@ -125,6 +125,10 @@ void scanExprEffects(const HirExpr *e, const HirProgram &prog, std::set<std::str
     }
   } else if (e->kind == "seq" && e->op.rfind("console.", 0) == 0) {
     effs.insert("host_call");
+    effs.insert("host_io");
+  } else if (e->kind == "call" && e->target.rfind("extern:", 0) == 0) {
+    effs.insert("host_call");
+    effs.insert("host_io");
   } else if (e->kind == "arr_op" && isStructurallyMutatingArrOp(e->op)) {
     mutArr = true;
     effs.insert("alloc");
@@ -566,6 +570,10 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
       auto &callerEff = outEffects.transitiveEffectsByFn[fn.id];
       bool &callerMut = outEffects.mutatesArrayStructByFn[fn.id];
       for (const auto &calleeId : fn.directCalls) {
+        if (calleeId.rfind("extern:", 0) == 0) {
+          if (callerEff.insert("host_call").second) changed = true;
+          if (callerEff.insert("host_io").second) changed = true;
+        }
         auto it = outEffects.transitiveEffectsByFn.find(calleeId);
         if (it != outEffects.transitiveEffectsByFn.end()) {
           for (const auto &e : it->second) {
@@ -615,6 +623,18 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
       verifyGpuKernelV2(prog, fn, outEffects.transitiveEffectsByFn[fn.id], diags);
     } else {
       verifyNonGpuFunctionForGpuIntrinsics(fn, diags);
+    }
+
+    // @no_host_io marker enforcement
+    for (const auto &marker : fn.markers) {
+      if (marker == "no_host_io") {
+        const auto &eff = outEffects.transitiveEffectsByFn[fn.id];
+        if (eff.count("host_call") || eff.count("host_io")) {
+          addDiag(diags, "r03-effect-no-host-io", "r03-effects", "semantic",
+                  "@no_host_io function '" + fn.name + "' forbids host call / host I/O", fn.span);
+        }
+        break;
+      }
     }
 
     // @system ECS verification

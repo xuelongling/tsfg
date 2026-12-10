@@ -266,6 +266,16 @@ pub const HotDispatchHook = struct {
     ) ?u32 = null,
 };
 
+pub const HostFnHook = struct {
+    ctx: *anyopaque,
+    call_fn: *const fn (
+        ctx: *anyopaque,
+        vm_inst: *VmInstance,
+        name_u16: []const u16,
+        args: []const TypedVal,
+    ) HotDispatchResult,
+};
+
 // ============================================================================
 // ECS Chunk Column Binding (for v3 `ecs_col_get` / `ecs_col_set` opcodes 152-153)
 // ============================================================================

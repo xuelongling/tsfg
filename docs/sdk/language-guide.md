@@ -95,7 +95,7 @@ export function histogramSum(src: ReadSpan<u32>): u32 {
   - `ScratchArena.allocSpan<T>(length: u32): ScratchSpan<T>` — 分配可写零初始化暂存切片。
   - `ScratchArena.allocReadSpan<T>(source: ReadSpan<T> | ReadScratchSpan<T> | ReadonlyArray<T>): ReadScratchSpan<T>` — 从已有只读切片或数组拷贝构造只读暂存切片。
 - **元素类型约束（`r01-scratch-managed-elem`）**：`T` 仅允许 14 种定宽数值标量（`bool`、`i8`、`u8`、`i16`、`u16`、`f16`、`i32`、`u32`、`f32`、`i64`、`u64`、`isize`、`usize`、`f64`）。传入 `string`、普通 `class`、数组、闭包、`Map`/`Set` 等受管引用类型时，前端与 Core IR 校验器静态报错 `r01-scratch-managed-elem`。
-- **编译期防逃逸（`r03-scratch-escape`）**：`arena` 形参及由此分配的任何 `ScratchSpan<T>` / `ReadScratchSpan<T>` 严禁作为 `withScratch` 回调返回值、严禁赋值给外层词法变量或模块全局槽、严禁存入对象字段或数组元素、严禁被逃逸闭包捕获；违者在编译期与 LSP 均触发 `r03-scratch-escape`。
+- **编译期防逃逸（`r03-scratch-escape`）**：`arena` 形参及由此分配的任何 `ScratchSpan<T>` / `ReadScratchSpan<T>` 严禁作为 `withScratch` 回调返回值、严禁赋值给外层词法变量或模块全局槽、严禁存入对象字段或数组元素、严禁被逃逸闭包捕获；违者在编译期与 LSP 均触发 `r03-scratch-escape`。对于返回类型不含暂存视图的环境声明宿主函数（`declare function`，见下节 5.1），允许在 `withScratch` 作用域内直接以非逃逸实参传入 `ScratchSpan<T>` / `ReadScratchSpan<T>`，在 VM 与 AOT 下均可零 GC 分配直读暂存切片数据。
 - **效果与运行期纵深防御**：`withScratch`、`allocSpan`/`allocReadSpan` 与 `ScratchSpan` 下标读写均为零 `heap_alloc`、零 `gc_touch`、零 `host_io`，在 `@no_alloc`、`@no_gc` 与 `@system` 中完全合法。运行期越界触发 `r01-t-bounds`，写入 `ReadScratchSpan` 触发 `r01-t-span-readonly`，过期水位/切片触发 `r01-t-span-expired`，暂存区容量溢出触发 `r05-execution-abort-oom`（`TSFG_TRAP_OOM`）。
 
 ### 字符串 `string` 与 `StringView`
@@ -156,6 +156,30 @@ export function encodePacket(dst: ScratchSpan<u8>, magic: u32, pos: Vec2f): u32 
 - **泛型与 `interface`**：`interface`、类型别名、条件类型、映射类型和泛型在编译期完成类型检查与单态化特化，零运行时反射开销。跨原生 ABI 导出的函数必须使用具体类型（不能导出未特化泛型）。
 - **闭包**：支持词法作用域捕获；修改外层变量时自动分配受管环境槽。
 - **异常与内置 `Error`**：支持 `try` / `catch` / `finally` / `throw` 及内置受管 `Error` 类（`new Error(message?)`，包含 `name: string` 与 `message: string`，支持 `class MyError extends Error` 子类继承与 `instanceof Error` 判断）。严格模式下 `catch (e)` 绑定变量默认为 `unknown`，访问成员前需使用 `instanceof`（如 `if (e instanceof Error) { return e.message; }`）或类型守卫收窄，直接读取未收窄 `unknown` 属性触发 `r01-unknown-narrowing`；不支持未经收窄的 `e as Error` 强制断言。受管异常仅在 tsfg 受管逻辑内部传播，跨越 C/Zig ABI 边界时通过运行时状态接口查询（`tsfg_rt_has_exc` / `tsfg_rt_take_exc`）。
+
+### 5.1 宿主原生 FFI（`declare function`）
+
+tsfg 脚本可通过顶层 `declare function` 直接声明并调用由 C/C++/Zig 宿主注册的原生函数，在 VM（`.tbc`）与 AOT（`--mode hot-dll` / `--mode hot-so`）双后端保持完全一致的调用、异常与 Trap 语义：
+
+```ts
+declare function hostAdd(a: i32, b: i32): i32;
+declare function hostSubmitBytes(buf: ReadScratchSpan<u8>, len: u32): u32;
+
+export function submitFrame(x: i32, y: i32): u32 {
+  const sum: i32 = hostAdd(x, y);
+  return withScratch((arena: ScratchArena): u32 => {
+    const pkt: ScratchSpan<u8> = arena.allocSpan<u8>(4);
+    const w: ByteWriter = byteWriter(pkt);
+    w.writeI32LE(sum);
+    return hostSubmitBytes(pkt, w.offset);
+  });
+}
+```
+
+- **宿主绑定**：嵌入宿主在执行脚本前调用 `tsfg_rt_register_host_fn(eng, "hostAdd", cb)` 注册 `TsfgHotNativeFn` 回调（详见 [C/C++ 嵌入与 ABI 参考](embedding-c-abi.md)）。VM 经 `OP_CALL_HOST`、AOT 经 `TsfgHostApi.call_host_fn` 路由到同一引擎注册表。
+- **支持的参数与返回类型**：支持全部定宽标量、`bool`、`string`、受管数组/对象以及在 `withScratch` 作用域内的非逃逸 `ScratchSpan<T>` / `ReadScratchSpan<T>` 实参（要求 `declare function` 的返回类型本身不是暂存视图类型；宿主侧可通过 `tsfg_rt_scratch_span_len_h` / `tsfg_rt_scratch_span_get_h` 零 GC 分配读取切片内容）。
+- **未注册 Fail-Closed 保护**：调用尚未注册（或已注销）的 `declare function` 不会静默返回 `undefined`，而是确定性触发 `r01-t-invalid-handle`（`TSFG_TRAP_INVALID_HANDLE`）Trap。
+- **效果约束**：调用 `declare function` 携带 `host_call` 效果，因此在 `@no_host_io`、`@system` 与 `@gpu_kernel` 内会被静态拒绝。
 
 ## 6. 编译期标记、ECS v2 与 GPU Compute v2
 

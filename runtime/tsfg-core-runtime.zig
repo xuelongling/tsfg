@@ -77,6 +77,7 @@ pub const stringViewByteLen = string_ops.stringViewByteLen;
 pub const stringViewByteAt = string_ops.stringViewByteAt;
 pub const stringDecodeU16Alloc = string_ops.stringDecodeU16Alloc;
 pub const stringToLossyUtf8Alloc = string_ops.stringToLossyUtf8Alloc;
+pub const stringCopyUtf8Lossy = string_ops.stringCopyUtf8Lossy;
 
 pub const R06Runtime = struct {
     allocator: std.mem.Allocator,

@@ -66,6 +66,9 @@ pub const HotReloadRuntime = struct {
     engine_handle: ?*anyopaque = null,
     /// Optional shared-host C-ABI runtime function table bound into shared-host hot-patch DLLs.
     host_api: ?*const rt_mod.TsfgHostApi = null,
+    /// Optional pointer to host engine's active AOT call depth (`&eng.aot.cur_depth`) so
+    /// direct C->AOT->hot_fn calls never mistake an active AOT call for an outer reset boundary.
+    aot_cur_depth_ptr: ?*const u32 = null,
     /// Re-entrancy nesting counter for `.unified_val` native calls on `engine_handle`.
     unified_call_depth: u32 = 0,
     /// Owning `NativePatchHandle` of the currently executing `.unified_val` hot-patch DLL frame,
@@ -188,6 +191,10 @@ pub const HotReloadRuntime = struct {
 
     pub fn setHostApi(self: *HotReloadRuntime, api: ?*const rt_mod.TsfgHostApi) void {
         self.host_api = api;
+    }
+
+    pub fn setAotCurDepthPtr(self: *HotReloadRuntime, ptr: ?*const u32) void {
+        self.aot_cur_depth_ptr = ptr;
     }
 
     /// Register (or deduplicate by `entry` pointer) a dynamically allocated native closure
@@ -331,6 +338,17 @@ pub const HotReloadRuntime = struct {
     ) ?u32 {
         const self: *HotReloadRuntime = @ptrCast(@alignCast(ctx));
         return self.registerOrReuseDynamicHotBytecode(mod_ptr, local_fn_idx) catch null;
+    }
+
+    pub fn dispatchVmHotCell(
+        self: *HotReloadRuntime,
+        vm_inst: *vm.VmInstance,
+        cell_id: u32,
+        env_obj: ?*gc_mod.GcObject,
+        args: []const vm.TypedVal,
+        is_explicit_hot: bool,
+    ) vm.HotDispatchResult {
+        return cross_tier.vmHotDispatchHook(self, vm_inst, cell_id, env_obj, args, is_explicit_hot);
     }
 
     pub fn detachVmInstance(self: *HotReloadRuntime) void {

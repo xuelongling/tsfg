@@ -587,6 +587,7 @@ typedef struct TsfgHostApi {
   void            (*byte_view_new)(void *eng, const TsfgVal *view, uint32_t is_writer, TsfgVal *out_val);
   void            (*byte_view_release)(void *eng, const TsfgVal *cursor);
   void            (*byte_op)(void *eng, uint32_t op_code, const TsfgVal *cursor, const TsfgVal *arg, TsfgVal *out_val);
+  int32_t         (*call_host_fn)(void *eng, const uint8_t *name_ptr, size_t name_len, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
@@ -795,6 +796,7 @@ void tsfg_rt_vec_field_get(void *eng, uint32_t vec_kind, uint32_t field_idx, con
 void tsfg_rt_byte_view_new(void *eng, const TsfgVal *view, uint32_t is_writer, TsfgVal *out_val) { if (g_host_api) g_host_api->byte_view_new(eng, view, is_writer, out_val); else if (out_val) { TsfgVal u = {0,0,0,0}; *out_val = u; } }
 void tsfg_rt_byte_view_release(void *eng, const TsfgVal *cursor) { if (g_host_api) g_host_api->byte_view_release(eng, cursor); }
 void tsfg_rt_byte_op(void *eng, uint32_t op_code, const TsfgVal *cursor, const TsfgVal *arg, TsfgVal *out_val) { if (g_host_api) g_host_api->byte_op(eng, op_code, cursor, arg, out_val); else if (out_val) { TsfgVal u = {0,0,0,0}; *out_val = u; } }
+int32_t tsfg_rt_call_host_fn(void *eng, const uint8_t *name_ptr, size_t name_len, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) { return g_host_api ? g_host_api->call_host_fn(eng, name_ptr, name_len, args, argc, out_val) : 13; }
 ${exportWrappers.join('\n')}
 `;
 }

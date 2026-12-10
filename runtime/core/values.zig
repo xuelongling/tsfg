@@ -1100,6 +1100,7 @@ pub const TsfgHostApi = extern struct {
     byte_view_new: *const fn (?*anyopaque, ?*const TsfgVal, u32, ?*TsfgVal) callconv(.c) void,
     byte_view_release: *const fn (?*anyopaque, ?*const TsfgVal) callconv(.c) void,
     byte_op: *const fn (?*anyopaque, u32, ?*const TsfgVal, ?*const TsfgVal, ?*TsfgVal) callconv(.c) void,
+    call_host_fn: *const fn (?*anyopaque, ?[*]const u8, usize, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
 };
 
 // ============================================================================

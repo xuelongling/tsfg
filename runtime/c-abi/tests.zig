@@ -807,3 +807,414 @@ test "E1/E2 C-ABI scratch/vec/byte bridge, ABI v1 tail, exception-safe rewind, a
     try std.testing.expectEqual(@as(usize, 0), tsfg_rt_arena_used_bytes(h));
 }
 
+test "RC2 #1 Regression: 100 consecutive dynamic hot callbacks inside active AOT call preserve max_depth with 0 TRAP_DEPTH" {
+    const alloc = std.testing.allocator;
+    const schema = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 4096, 1, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+
+    const DynCb = struct {
+        fn inc(_: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const x = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+            if (out) |o| o.* = TsfgVal.fromI32(x + 1);
+            return 0;
+        }
+        fn trapper(eng_raw: ?*anyopaque, _: ?*anyopaque, _: ?[*]const TsfgVal, _: u32, _: ?*TsfgVal) callconv(.c) i32 {
+            tsfg_rt_set_trap(eng_raw, TRAP_BOUNDS);
+            return TRAP_BOUNDS;
+        }
+    };
+
+    const dyn_id = rt.tsfg_rt_register_dynamic_hot_fn(h, &DynCb.inc);
+    try std.testing.expect(dyn_id >= 0x1000_0000 and dyn_id != 0xFFFF_FFFF);
+    const trap_dyn_id = rt.tsfg_rt_register_dynamic_hot_fn(h, &DynCb.trapper);
+    try std.testing.expect(trap_dyn_id >= 0x1000_0000 and trap_dyn_id != 0xFFFF_FFFF);
+
+    // Simulate direct C host -> AOT DLL call (`unified_call_depth == 0`) with active AOT frame (`cur_depth == 1`).
+    tsfg_rt_reset_call(h, 100_000, 64);
+    eng.aot.cur_depth = 1;
+    defer eng.aot.cur_depth = 0;
+
+    for (0..100) |i| {
+        const args = [_]TsfgVal{TsfgVal.fromI32(@intCast(i))};
+        var out_v = TsfgVal.undef();
+        const rc = tsfg_rt_call_hot(h, dyn_id, null, &args, 1, &out_v);
+        try std.testing.expectEqual(@as(i32, 0), rc);
+        try std.testing.expectEqual(@as(i32, @intCast(i + 1)), out_v.asI32());
+        try std.testing.expectEqual(@as(u32, 64), eng.aot.max_depth);
+        try std.testing.expectEqual(@as(u32, 1), eng.aot.cur_depth);
+        try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+    }
+
+    // Also verify trap inside nested dynamic hot callback is NOT wiped by reset_call and max_depth stays 64!
+    var trap_out = TsfgVal.undef();
+    const trc = tsfg_rt_call_hot(h, trap_dyn_id, null, null, 0, &trap_out);
+    try std.testing.expectEqual(TRAP_BOUNDS, trc);
+    try std.testing.expectEqual(TRAP_BOUNDS, tsfg_rt_get_trap(h));
+    try std.testing.expectEqual(@as(u32, 64), eng.aot.max_depth);
+    try std.testing.expectEqual(@as(u32, 1), eng.aot.cur_depth);
+}
+
+test "RC2 #2/#3/#4/#6/#10: Host FFI (VM+AOT), OP_CALL_HOST, module_call/find_export, fuel/trap/exc sync, profile JSON, lossy UTF-8" {
+    const alloc = std.testing.allocator;
+    const schema = "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 16 * 1024, 1, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+
+    // 1. TsfgHostApi ABI v1 tail stability check (slot #97 at offset 784, struct_size 792)
+    try std.testing.expectEqual(@as(u32, 1), rt.HOST_API_TABLE.abi_version);
+    try std.testing.expectEqual(@as(u32, 792), rt.HOST_API_TABLE.struct_size);
+    try std.testing.expectEqual(@as(usize, 784), @offsetOf(rt.TsfgHostApi, "call_host_fn"));
+
+    // 2. Host Native Import Registry (AOT + VM parity)
+    const HostFns = struct {
+        fn hostAdd(_: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const a = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+            const b = if (argc >= 2 and args != null) args.?[1].asI32() else 0;
+            if (out) |o| o.* = TsfgVal.fromI32(a + b);
+            return 0;
+        }
+        fn hostThrow(eng_raw: ?*anyopaque, _: ?*anyopaque, _: ?[*]const TsfgVal, _: u32, _: ?*TsfgVal) callconv(.c) i32 {
+            rt.tsfg_rt_throw(eng_raw, TsfgVal.fromI32(909));
+            return 1;
+        }
+        fn hostReadScratch(eng_raw: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            if (argc < 1 or args == null or args.?[0].tag != core_rt.TAG_SCRATCH_SPAN) {
+                tsfg_rt_set_trap(eng_raw, TRAP_INVALID_HANDLE);
+                return TRAP_INVALID_HANDLE;
+            }
+            const sh = args.?[0].payload;
+            const len = rt.tsfg_rt_scratch_span_len_h(eng_raw, sh);
+            var sum: i32 = 0;
+            for (0..len) |idx| {
+                var elem = TsfgVal.undef();
+                rt.tsfg_rt_scratch_span_get_h(eng_raw, sh, @intCast(idx), &elem);
+                sum += elem.asI32();
+            }
+            if (out) |o| o.* = TsfgVal.fromI32(sum);
+            return 0;
+        }
+        fn closureMul(_: ?*anyopaque, env_raw: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const factor: i32 = if (env_raw != null) @intCast(@as(i64, @bitCast(tsfg_rt_obj_get_scalar(env_raw, 0)))) else 1;
+            const x = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+            if (out) |o| o.* = TsfgVal.fromI32(x * factor);
+            return 0;
+        }
+    };
+
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_register_host_fn(h, "hostAdd", &HostFns.hostAdd));
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_register_host_fn(h, "hostThrow", &HostFns.hostThrow));
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_register_host_fn(h, "hostReadScratch", &HostFns.hostReadScratch));
+
+    tsfg_rt_reset_call(h, 100_000, 64);
+    const aot_args = [_]TsfgVal{ TsfgVal.fromI32(19), TsfgVal.fromI32(23) };
+    var aot_out = TsfgVal.undef();
+    try std.testing.expectEqual(@as(i32, 0), rt.HOST_API_TABLE.call_host_fn(h, "hostAdd", 7, &aot_args, 2, &aot_out));
+    try std.testing.expectEqual(@as(i32, 42), aot_out.asI32());
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+
+    // Unregistered host fn traps TRAP_INVALID_HANDLE
+    try std.testing.expectEqual(TRAP_INVALID_HANDLE, rt.tsfg_rt_call_host_fn(h, "noSuchFn", 8, null, 0, &aot_out));
+    try std.testing.expectEqual(TRAP_INVALID_HANDLE, tsfg_rt_get_trap(h));
+
+    // 3. Build a v3 module testing:
+    //    fn 0 (internal, not exported): helper
+    //    fn 1 (exported "addViaHost"): OP_CALL_HOST "hostAdd"(r0, r1)
+    //    fn 2 (exported "burnFuel"): loops r0 times burning loop fuel
+    //    fn 3 (exported "divZero"): divides r0 / 0 -> TRAP_DIVIDE_ZERO
+    //    fn 4 (exported "callClosure"): invokes closure r0 with arg r1
+    //    fn 5 (exported "tryHostThrow"): try { hostThrow() } catch (e) { return e }
+    //    fn 6 (exported "uncaughtThrow"): throw 777
+    //    fn 7 (exported "scratchHost"): withScratch -> alloc u8[3] -> OP_CALL_HOST "hostReadScratch" -> rewind (0 GC!)
+    //    fn 8 (exported "callMissingHost"): OP_CALL_HOST "missingFn" -> TRAP_INVALID_HANDLE
+    const str_host_add = [_]u16{ 'h', 'o', 's', 't', 'A', 'd', 'd' };
+    const str_host_throw = [_]u16{ 'h', 'o', 's', 't', 'T', 'h', 'r', 'o', 'w' };
+    const str_host_scratch = [_]u16{ 'h', 'o', 's', 't', 'R', 'e', 'a', 'd', 'S', 'c', 'r', 'a', 't', 'c', 'h' };
+    const str_missing = [_]u16{ 'm', 'i', 's', 's', 'i', 'n', 'g', 'F', 'n' };
+
+    var fids: [9][32]u8 = undefined;
+    for (&fids, 0..) |*f, idx| {
+        f.* = [_]u8{0} ** 32;
+        f[0] = @intCast(idx + 1);
+    }
+
+    const bc_bytes = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x44} ** 32,
+        .abi_hash = [_]u8{0x55} ** 32,
+        .static_schema_hash = [_]u8{0x66} ** 32,
+        .const_pool_str = &.{ &str_host_add, &str_host_throw, &str_host_scratch, &str_missing },
+        .force_v3 = true,
+        .functions = &.{
+            .{
+                .function_id = fids[0],
+                .param_count = 0,
+                .reg_count = 2,
+                .is_exported = false,
+                .name = "internalOnly",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i32, .dst = 0, .imm32 = 1 },
+                    .{ .op = .ret, .a = 0 },
+                },
+            },
+            .{
+                .function_id = fids[1],
+                .param_count = 2,
+                .reg_count = 4,
+                .is_exported = true,
+                .name = "addViaHost",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .call_host, .dst = 2, .a = 0, .b = 2, .imm32 = 0 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+            .{
+                .function_id = fids[2],
+                .param_count = 1,
+                .reg_count = 5,
+                .is_exported = true,
+                .name = "burnFuel",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 }, // pc 0
+                    .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, // pc 1: i = 0
+                    .{ .op = .const_i32, .dst = 2, .imm32 = 1 }, // pc 2: one = 1
+                    .{ .op = .fuel, .a = 2 }, // pc 3: loop header
+                    .{ .op = .lt_i32, .dst = 3, .a = 1, .b = 0 }, // pc 4: i < n
+                    .{ .op = .bool_not, .dst = 4, .a = 3 }, // pc 5
+                    .{ .op = .cond_br, .a = 4, .imm32 = 9 }, // pc 6: exit
+                    .{ .op = .add_i32, .dst = 1, .a = 1, .b = 2 }, // pc 7: i++
+                    .{ .op = .br, .imm32 = 3 }, // pc 8: backedge
+                    .{ .op = .ret, .a = 1 }, // pc 9
+                },
+            },
+            .{
+                .function_id = fids[3],
+                .param_count = 1,
+                .reg_count = 3,
+                .is_exported = true,
+                .name = "divZero",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i32, .dst = 1, .imm32 = 0 },
+                    .{ .op = .div_i32, .dst = 2, .a = 0, .b = 1 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+            .{
+                .function_id = fids[4],
+                .param_count = 2,
+                .reg_count = 4,
+                .is_exported = true,
+                .name = "callClosure",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .call_indirect, .dst = 2, .a = 0, .b = 1 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+            .{
+                .function_id = fids[5],
+                .param_count = 0,
+                .reg_count = 3,
+                .is_exported = true,
+                .name = "tryHostThrow",
+                .handlers = &.{.{ .try_start = 1, .try_end = 2, .handler_pc = 3, .is_finally = false }},
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 }, // pc 0
+                    .{ .op = .call_host, .dst = 0, .a = 0, .b = 0, .imm32 = 1 }, // pc 1
+                    .{ .op = .ret, .a = 0 }, // pc 2
+                    .{ .op = .catch_take, .dst = 1 }, // pc 3
+                    .{ .op = .ret, .a = 1 }, // pc 4
+                },
+            },
+            .{
+                .function_id = fids[6],
+                .param_count = 0,
+                .reg_count = 2,
+                .is_exported = true,
+                .name = "uncaughtThrow",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i32, .dst = 0, .imm32 = 777 },
+                    .{ .op = .throw_exc, .a = 0 },
+                },
+            },
+            .{
+                .function_id = fids[7],
+                .param_count = 0,
+                .reg_count = 8,
+                .is_exported = true,
+                .name = "scratchHost",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .scratch_mark, .dst = 0 },
+                    .{ .op = .const_i32, .dst = 1, .imm32 = 3 },
+                    .{ .op = .scratch_alloc_span, .dst = 2, .a = 1, .b = core_rt.values.SCRATCH_ELEM_U8, .imm32 = 1 },
+                    .{ .op = .const_i32, .dst = 3, .imm32 = 0 },
+                    .{ .op = .const_i32, .dst = 4, .imm32 = 10 },
+                    .{ .op = .scratch_span_set, .a = 2, .b = 3, .dst = 4 },
+                    .{ .op = .const_i32, .dst = 3, .imm32 = 1 },
+                    .{ .op = .const_i32, .dst = 4, .imm32 = 20 },
+                    .{ .op = .scratch_span_set, .a = 2, .b = 3, .dst = 4 },
+                    .{ .op = .const_i32, .dst = 3, .imm32 = 2 },
+                    .{ .op = .const_i32, .dst = 4, .imm32 = 30 },
+                    .{ .op = .scratch_span_set, .a = 2, .b = 3, .dst = 4 },
+                    .{ .op = .call_host, .dst = 5, .a = 2, .b = 1, .imm32 = 2 },
+                    .{ .op = .scratch_rewind, .a = 0 },
+                    .{ .op = .ret, .a = 5 },
+                },
+            },
+            .{
+                .function_id = fids[8],
+                .param_count = 0,
+                .reg_count = 2,
+                .is_exported = true,
+                .name = "callMissingHost",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .call_host, .dst = 0, .a = 0, .b = 0, .imm32 = 3 },
+                    .{ .op = .ret, .a = 0 },
+                },
+            },
+        },
+    });
+    defer alloc.free(bc_bytes);
+
+    rt.tsfg_engine_enable_profiling(h, 1);
+    const mod = tsfg_engine_load_module(h, bc_bytes.ptr, bc_bytes.len).?;
+    defer tsfg_engine_unload_module(h, mod);
+
+    // tsfg_module_find_export: finds exported, rejects non-exported & missing
+    var found_idx: u32 = 999;
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_find_export(mod, "addViaHost", &found_idx));
+    try std.testing.expectEqual(@as(u32, 1), found_idx);
+    try std.testing.expectEqual(@as(i32, -2), rt.tsfg_module_find_export(mod, "internalOnly", &found_idx));
+    try std.testing.expectEqual(@as(i32, -2), rt.tsfg_module_find_export(mod, "doesNotExist", &found_idx));
+
+    // tsfg_module_call -> OP_CALL_HOST "hostAdd"
+    tsfg_rt_reset_call(h, 100_000, 64);
+    var vm_out = TsfgVal.undef();
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod, "addViaHost", &aot_args, 2, &vm_out));
+    try std.testing.expectEqual(@as(i32, 42), vm_out.asI32());
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+
+    // #3: Custom fuel > 4097 (10,000 iterations) succeeds in BOTH tsfg_module_eval_i32 & tsfg_module_call!
+    tsfg_rt_reset_call(h, 25_000, 64);
+    var loop_i32: i32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), tsfg_module_eval_i32(mod, 2, 10_000, 0, &loop_i32));
+    try std.testing.expectEqual(@as(i32, 10_000), loop_i32);
+    try std.testing.expect(tsfg_rt_get_fuel(h) < 15_000 and tsfg_rt_get_fuel(h) > 14_000);
+
+    // Fuel exhaustion propagates exact TRAP_FUEL!
+    tsfg_rt_reset_call(h, 5, 64);
+    try std.testing.expectEqual(@as(i32, 2), tsfg_module_eval_i32(mod, 2, 100, 0, &loop_i32));
+    try std.testing.expectEqual(TRAP_FUEL, tsfg_rt_get_trap(h));
+
+    // Divide-by-zero propagates exact TRAP_DIVIDE_ZERO!
+    tsfg_rt_reset_call(h, 1000, 64);
+    const dz_args = [_]TsfgVal{TsfgVal.fromI32(10)};
+    try std.testing.expectEqual(@as(i32, 2), rt.tsfg_module_call(mod, "divZero", &dz_args, 1, &vm_out));
+    try std.testing.expectEqual(TRAP_DIVIDE_ZERO, tsfg_rt_get_trap(h));
+
+    // Unregistered OP_CALL_HOST propagates TRAP_INVALID_HANDLE!
+    tsfg_rt_reset_call(h, 1000, 64);
+    try std.testing.expectEqual(@as(i32, 2), rt.tsfg_module_call(mod, "callMissingHost", null, 0, &vm_out));
+    try std.testing.expectEqual(TRAP_INVALID_HANDLE, tsfg_rt_get_trap(h));
+
+    // Try/catch in VM catches exception thrown by host FFI callback!
+    tsfg_rt_reset_call(h, 1000, 64);
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod, "tryHostThrow", null, 0, &vm_out));
+    try std.testing.expectEqual(@as(i32, 909), vm_out.asI32());
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_has_exc(h));
+
+    // Uncaught VM exception propagates to tsfg_rt_has_exc / tsfg_rt_take_exc!
+    tsfg_rt_reset_call(h, 1000, 64);
+    try std.testing.expectEqual(@as(i32, 1), rt.tsfg_module_call(mod, "uncaughtThrow", null, 0, &vm_out));
+    try std.testing.expectEqual(@as(i32, 1), rt.tsfg_rt_has_exc(h));
+    try std.testing.expectEqual(@as(i32, 777), rt.tsfg_rt_take_exc(h).asI32());
+
+    // #4: VM persistent module invokes closures from BOTH register_hot_native AND register_dynamic_hot_fn!
+    tsfg_rt_reset_call(h, 100_000, 64);
+    const env_obj = tsfg_rt_alloc_obj(h, 1, 1, 0).?;
+    tsfg_rt_obj_set_scalar(env_obj, 0, 7);
+    try std.testing.expectEqual(@as(i32, 0), tsfg_rt_register_hot_native(h, 500, &HostFns.closureMul));
+    const cl_hot = rt.tsfg_rt_alloc_closure(h, 500, env_obj).?;
+    const cl_hot_args = [_]TsfgVal{
+        TsfgVal.fromManaged(core_rt.TAG_CLOSURE, @ptrCast(@alignCast(cl_hot))),
+        TsfgVal.fromI32(6),
+    };
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod, "callClosure", &cl_hot_args, 2, &vm_out));
+    try std.testing.expectEqual(@as(i32, 42), vm_out.asI32());
+
+    const dyn_mul_id = rt.tsfg_rt_register_dynamic_hot_fn(h, &HostFns.closureMul);
+    const cl_dyn = rt.tsfg_rt_alloc_closure(h, dyn_mul_id, env_obj).?;
+    const cl_dyn_args = [_]TsfgVal{
+        TsfgVal.fromManaged(core_rt.TAG_CLOSURE, @ptrCast(@alignCast(cl_dyn))),
+        TsfgVal.fromI32(9),
+    };
+    for (0..100) |_| {
+        try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod, "callClosure", &cl_dyn_args, 2, &vm_out));
+        try std.testing.expectEqual(@as(i32, 63), vm_out.asI32());
+        try std.testing.expectEqual(@as(u32, 64), eng.aot.max_depth);
+    }
+
+    // #9 parity in VM: ScratchSpan<u8> passed through OP_CALL_HOST with 0 GC allocs!
+    tsfg_rt_reset_call(h, 100_000, 64);
+    const gc_before_scratch = rt.tsfg_rt_gc_alloc_count(h);
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod, "scratchHost", null, 0, &vm_out));
+    try std.testing.expectEqual(@as(i32, 60), vm_out.asI32());
+    try std.testing.expectEqual(gc_before_scratch, rt.tsfg_rt_gc_alloc_count(h));
+    try std.testing.expectEqual(@as(usize, 0), tsfg_rt_arena_used_bytes(h));
+
+    // Unregister host fn cleanly
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_register_host_fn(h, "hostAdd", null));
+    tsfg_rt_reset_call(h, 1000, 64);
+    try std.testing.expectEqual(@as(i32, 2), rt.tsfg_module_call(mod, "addViaHost", &aot_args, 2, &vm_out));
+    try std.testing.expectEqual(TRAP_INVALID_HANDLE, tsfg_rt_get_trap(h));
+
+    // 4. #6: tsfg_engine_export_profile_json + tsfg_engine_free_buffer
+    tsfg_rt_gc_safepoint(h);
+    var json_ptr: ?[*]u8 = null;
+    var json_len: usize = 0;
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_engine_export_profile_json(h, &json_ptr, &json_len));
+    try std.testing.expect(json_ptr != null and json_len > 0);
+    try std.testing.expectEqual(@as(u8, 0), json_ptr.?[json_len]);
+    const json_slice = json_ptr.?[0..json_len];
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json_slice, .{});
+    defer parsed.deinit();
+    const events = parsed.value.object.get("traceEvents").?.array.items;
+    try std.testing.expect(events.len >= 2);
+    try std.testing.expect(std.mem.indexOf(u8, json_slice, "\"vm_call\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json_slice, "\"gc_minor\"") != null);
+    rt.tsfg_engine_free_buffer(h, json_ptr, json_len);
+
+    // 5. #10: tsfg_rt_string_copy_utf8_lossy — zero GC allocs, non-trapping, lone surrogates -> U+FFFD
+    tsfg_rt_reset_call(h, 1000, 64);
+    const u16_surr = [_]u16{ 'A', 0xD800, 'B', 0xDC00, 'C' };
+    const surr_str = tsfg_rt_alloc_string_u16(h, &u16_surr, u16_surr.len).?;
+    const gc_before_lossy = rt.tsfg_rt_gc_alloc_count(h);
+
+    const needed = rt.tsfg_rt_string_copy_utf8_lossy(surr_str, null, 0);
+    try std.testing.expectEqual(@as(usize, 9), needed);
+
+    var full_buf: [16]u8 = [_]u8{0xCC} ** 16;
+    const written = rt.tsfg_rt_string_copy_utf8_lossy(surr_str, &full_buf, full_buf.len);
+    try std.testing.expectEqual(@as(usize, 9), written);
+    const expected_utf8 = [_]u8{ 'A', 0xEF, 0xBF, 0xBD, 'B', 0xEF, 0xBF, 0xBD, 'C' };
+    try std.testing.expectEqualSlices(u8, &expected_utf8, full_buf[0..9]);
+    try std.testing.expectEqual(@as(u8, 0), full_buf[9]);
+
+    // Truncated buffer does not overrun and still returns total needed bytes
+    var trunc_buf: [4]u8 = [_]u8{0xDD} ** 4;
+    try std.testing.expectEqual(@as(usize, 9), rt.tsfg_rt_string_copy_utf8_lossy(surr_str, &trunc_buf, 3));
+    try std.testing.expectEqualSlices(u8, &.{ 'A', 0xEF, 0xBF }, trunc_buf[0..3]);
+    try std.testing.expectEqual(@as(u8, 0xDD), trunc_buf[3]);
+
+    // Zero GC allocations and TRAP_NONE!
+    try std.testing.expectEqual(gc_before_lossy, rt.tsfg_rt_gc_alloc_count(h));
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+}
+

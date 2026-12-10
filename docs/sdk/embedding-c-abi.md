@@ -60,9 +60,10 @@ set LLD=%SDK%\toolchain\llvm\bin\lld-link.exe
   /LIBPATH:"%SDK%\toolchain\winsdk\Lib\10.0.26100.0\um\x64" ^
   .\host.obj ^
   "%SDK%\lib\tsfg_runtime.lib" ^
-  "%SDK%\toolchain\llvm\lib\clang\22\lib\windows\clang_rt.builtins-x86_64.lib" ^
   libcmt.lib libvcruntime.lib libucrt.lib kernel32.lib ntdll.lib
 ```
+
+> `lib\tsfg_runtime.lib` 已内嵌所需编译器内建函数（`bundle_compiler_rt = true`），链接时无需额外附加 `clang_rt.builtins-x86_64.lib`。
 
 ### 2.2 Windows x64 动态链接 `tsfg_runtime.dll`
 
@@ -75,7 +76,6 @@ set LLD=%SDK%\toolchain\llvm\bin\lld-link.exe
   /LIBPATH:"%SDK%\toolchain\winsdk\Lib\10.0.26100.0\um\x64" ^
   .\host.obj ^
   "%SDK%\lib\tsfg_runtime.dll.lib" ^
-  "%SDK%\toolchain\llvm\lib\clang\22\lib\windows\clang_rt.builtins-x86_64.lib" ^
   libcmt.lib libvcruntime.lib libucrt.lib kernel32.lib ntdll.lib
 
 copy /Y "%SDK%\bin\tsfg_runtime.dll" .\
@@ -85,7 +85,7 @@ copy /Y "%SDK%\bin\tsfg_runtime.dll" .\
 ### 2.3 使用宿主机 Visual Studio（`cl.exe`）或 Linux `cc` 链接
 
 ```cmd
-:: Windows Visual Studio x64 Native Tools
+:: Windows Visual Studio x64 Native Tools（tsfg_runtime.lib 自包含，无需额外 clang_rt.builtins 库）
 cl /O2 /MT /I"%SDK%\include" main.c "%SDK%\lib\tsfg_runtime.lib" kernel32.lib ntdll.lib /Fe:host.exe
 ```
 
@@ -130,7 +130,7 @@ cc -O2 -I"$SDK/include" host-main.c "$SDK/lib/libtsfg_runtime.a" -lpthread -lm -
 - **`TsfgScratchSpan`**：24 字节受纪元保护的值平面暂存切片描述符 `{ uint32_t slot_index; uint32_t len; uint64_t born_gen; uint16_t elem_tag; uint16_t is_mut; uint32_t reserved; }`，与 GC `*GcObject` 指针完全隔离，仅允许定宽标量 `elem_tag`。
 - **`TsfgEcsCmdReplayStats`**：10 个 `uint64_t` 字段（`recorded`、`replayed`、`spawned`、`despawned`、`added_components`、`updated_components`、`removed_components`、`rejected_stale`、`rejected_invalid`、`replay_tick`），汇总一次确定性波次重放结果。
 - **`TsfgAotShadowFrame`**：移动 GC 阴影栈帧节点，用于向运行时注册原生栈上的受管对象指针。
-- **`TsfgHostApi` 与 `ABI v1` 尾部稳定保证**：版本化宿主函数指针表（`abi_version = TSFG_HOST_API_ABI_VERSION (1u)`、`struct_size = sizeof(TsfgHostApi)`），用于向热更新补丁 DLL 注入运行时回调。所有后续演进新增的函数指针（`arena_*`、`span_is_mutable`/`span_get_unchecked`/`span_set_unchecked`、`scratch_mark_gen`..`scratch_span_set_h`、`vec_op`、`vec_field_get`、`byte_view_new`、`byte_view_release`、`byte_op`）**严格追加在结构体末尾**，绝不重排、修改或删除任何既有槽位偏移；补丁侧通过校验 `abi_version == 1` 与 `struct_size` 保持与既有 `ABI v1` 宿主和补丁的二进制向后兼容。
+- **`TsfgHostApi` 与 `ABI v1` 尾部稳定保证**：版本化宿主函数指针表（`abi_version = TSFG_HOST_API_ABI_VERSION (1u)`、`struct_size = sizeof(TsfgHostApi)`，当前共 `98` 个函数槽位、`792` 字节），用于向热更新补丁与 `--mode hot-dll` / `--mode hot-so` 模块注入宿主运行时回调（`tsfg_hot_bind_host_api`）。所有后续演进新增的函数指针（`arena_*`、`span_is_mutable`/`span_get_unchecked`/`span_set_unchecked`、`scratch_mark_gen`..`scratch_span_set_h`、`vec_op`、`vec_field_get`、`byte_view_new`、`byte_view_release`、`byte_op`，以及索引 `#97` / 偏移 `784` 字节的 `call_host_fn`）**严格追加在结构体末尾**，绝不重排、修改或删除任何既有槽位偏移；补丁侧通过校验 `abi_version == 1` 与 `struct_size` 保持与既有 `ABI v1` 宿主和补丁的二进制向后兼容。
 
 ## 4. `tsfg_runtime.h` 函数分组参考
 
@@ -139,8 +139,12 @@ cc -O2 -I"$SDK/include" host-main.c "$SDK/lib/libtsfg_runtime.a" -lpthread -lm -
 - `TsfgEngineHandle tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads)` — 创建运行时引擎、分代 GC 堆、值平面暂存区与工作线程池。
 - `void tsfg_engine_destroy(TsfgEngineHandle engine)` — 释放引擎及其全部资源。
 - `void tsfg_engine_enable_profiling(TsfgEngineHandle engine, uint8_t enabled)` — 启用或关闭性能采样。
+- `int32_t tsfg_engine_export_profile_json(TsfgEngineHandle engine, char** out_json_ptr, size_t* out_json_len)` / `void tsfg_engine_free_buffer(TsfgEngineHandle engine, void* ptr, size_t len)` — 将当前引擎采集的性能采样记录导出为以 NUL 结尾的 Chrome Trace Event Format JSON 缓冲区（`*out_json_len` 为不含末尾 NUL 的有效字节长度）；宿主消费完毕后必须成对调用 `tsfg_engine_free_buffer(engine, ptr, len)` 释放内存。
 - `int32_t tsfg_engine_eval_i32(engine, bytecode_ptr, bytecode_len, fn_idx, arg0, arg1, out_val)` — 一次性校验并执行字节码函数，执行后自动回收临时模块。
-- `TsfgModuleHandle tsfg_engine_load_module(engine, bytecode_ptr, bytecode_len)` / `tsfg_engine_unload_module` / `tsfg_module_eval_i32` — 加载持久化字节码模块以供高频重复调用。
+- `TsfgModuleHandle tsfg_engine_load_module(engine, bytecode_ptr, bytecode_len)` / `tsfg_engine_unload_module` — 加载或卸载持久化字节码模块，加载时自动挂载宿主的 `hot_dispatch_hook` 与 `host_fn_hook`，使 VM 模块可直接回调宿主注册的热函数闭包与 `declare function` 原生 FFI。
+- `int32_t tsfg_module_eval_i32(TsfgModuleHandle mod, uint32_t fn_idx, int32_t arg0, int32_t arg1, int32_t* out_val)` — 按函数序号调用持久化模块；严格遵守 `tsfg_rt_reset_call` 设定的燃料上限与调用深度上限，并在返回前将剩余燃料、精确 `TsfgTrapCode` 与受管异常同步回引擎状态。
+- `int32_t tsfg_module_find_export(TsfgModuleHandle mod, const char* export_name, uint32_t* out_fn_idx)` — 按导出函数名解析持久化模块内的函数序号（返回 `0` 成功、`-1` 参数非法、`-2` 未找到导出）。
+- `int32_t tsfg_module_call(TsfgModuleHandle mod, const char* export_name, const TsfgVal* args, uint32_t argc, TsfgVal* out_val)` — 按导出函数名执行持久化模块并支持任意类型 `TsfgVal[]` 实参（`i32`、`f64`、`string`、`bool`、`closure` 等）；遵守 `tsfg_rt_reset_call` 预算并将剩余燃料、Trap 与受管异常同步回引擎（返回 `0` 正常、`1` 受管异常、`2` 运行期 Trap、`3` 执行中止、`4` 参数个数/请求错误、`-1` 参数非法、`-2` 导出不存在）。
 
 ### 4.2 燃料预算、Trap 与受管异常
 - `tsfg_rt_reset_call(eng, fuel, max_depth)` — 在单次调用前重置燃料上限、调用深度上限、Trap 与异常状态。
@@ -157,13 +161,17 @@ cc -O2 -I"$SDK/include" host-main.c "$SDK/lib/libtsfg_runtime.a" -lpthread -lm -
 ### 4.4 数组、Span、字符串与集合
 - **数组**：`tsfg_rt_alloc_array`、`tsfg_rt_array_len`、`tsfg_rt_array_get`、`tsfg_rt_array_set`、`tsfg_rt_array_push`、`tsfg_rt_array_pop`、`tsfg_rt_array_resize`
 - **借用 Span**：`tsfg_rt_alloc_span`、`tsfg_rt_span_release`、`tsfg_rt_span_len`、`tsfg_rt_span_get`、`tsfg_rt_span_set`，以及供静态边界消除循环使用的快速路径辅助函数 `tsfg_rt_span_is_mutable`、`tsfg_rt_span_get_unchecked`、`tsfg_rt_span_set_unchecked`
-- **字符串与控制台**：`tsfg_rt_alloc_string_u16`、`tsfg_rt_string_len`、`tsfg_rt_string_char_code_at`、`tsfg_rt_string_concat`、`tsfg_rt_string_slice`、`tsfg_rt_string_to_case`、`tsfg_rt_string_to_strict_view`、`tsfg_rt_string_to_lossy_view`、`tsfg_rt_string_view_byte_len`、`tsfg_rt_string_view_byte_at`、`tsfg_rt_val_to_string`、`tsfg_rt_val_to_string_parts`、`tsfg_rt_console_write`
+- **字符串与控制台**：`tsfg_rt_alloc_string_u16`、`tsfg_rt_string_len`、`tsfg_rt_string_char_code_at`、`tsfg_rt_string_concat`、`tsfg_rt_string_slice`、`tsfg_rt_string_to_case`、`tsfg_rt_string_to_strict_view`、`tsfg_rt_string_to_lossy_view`、`tsfg_rt_string_copy_utf8_lossy`、`tsfg_rt_string_view_byte_len`、`tsfg_rt_string_view_byte_at`、`tsfg_rt_val_to_string`、`tsfg_rt_val_to_string_parts`、`tsfg_rt_console_write`
+  - `size_t tsfg_rt_string_copy_utf8_lossy(void* str, uint8_t* out_buf, size_t out_cap)` — 零 `GenGc` 分配、永不触发 Trap 的宽容 UTF-8 拷贝辅助函数；遇孤立 UTF-16 代理项自动替换为 U+FFFD（`0xEF 0xBF 0xBD`），返回完整 UTF-8 字节总长度（可传 `out_buf = NULL, out_cap = 0` 查询所需容量），并在 `out_buf != NULL` 时最多写入 `out_cap` 字节（若 `out_cap > total` 则自动追加 NUL 终止符）。
 - **数值辅助与 Map / Set**：`tsfg_rt_round_f16`、`tsfg_rt_f16_to_u16_bits`、`tsfg_rt_u16_bits_to_f16`、`tsfg_rt_alloc_map`、`tsfg_rt_map_get/set/has/delete/size/clear/entries`、`tsfg_rt_alloc_set`、`tsfg_rt_set_add/has/delete/size/clear/values`
 - **闭包与全局槽**：`tsfg_rt_alloc_env`、`tsfg_rt_alloc_closure`、`tsfg_rt_global_get`、`tsfg_rt_global_set`
 
 ### 4.5 安全整数运算与热更新分发
 - **定宽检查**：`tsfg_rt_div_i32`、`tsfg_rt_rem_i32`、`tsfg_rt_div_i64`、`tsfg_rt_rem_i64`、`tsfg_rt_shift_check`
 - **热更新分发**：`tsfg_rt_register_hot_native`、`tsfg_rt_register_dynamic_hot_fn`、`tsfg_rt_call_hot`、`tsfg_rt_call_hot_local`
+- **按名宿主原生 FFI 注册表（`declare function` 统一 VM / AOT 分发）**：
+  - `int32_t tsfg_rt_register_host_fn(TsfgEngineHandle eng, const char* name, TsfgHotNativeFn fn_ptr)` — 将 C/C++ 宿主函数按精确 UTF-8 名称注册到引擎（传入 `fn_ptr == NULL` 取消注册；返回 `0` 成功，负值错误）；VM（`.tbc` `OP_CALL_HOST`）与 AOT（`--mode hot-dll` / `--mode hot-so` 经 `TsfgHostApi.call_host_fn`）共享同一注册表。
+  - `int32_t tsfg_rt_call_host_fn(TsfgEngineHandle eng, const uint8_t* name_ptr, size_t name_len, const TsfgVal* args, uint32_t argc, TsfgVal* out_val)` — 按名分派已注册的宿主原生函数并执行调用深度检查、Trap 与受管异常传播（返回 `0` 正常、`1` 抛出受管异常或对应 `TsfgTrapCode`；调用未注册函数时确定性设置并返回 `TSFG_TRAP_INVALID_HANDLE`）。
 
 ### 4.6 值平面暂存区、SIMD 数学与二进制游标（`runtime/c-abi/vec-binary-abi.zig`）
 所有接口零 `GenGc` 分配，自动路由至当前线程/Worker 绑定的 `ValueArena`：

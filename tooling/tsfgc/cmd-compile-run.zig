@@ -9,6 +9,7 @@ const paths = @import("paths.zig");
 const fe_mod = @import("frontend-client.zig");
 const core_mod = @import("core-ir-bridge.zig");
 const inspector = @import("dap/vm-inspector.zig");
+const pkg_mod = @import("pkg-manager.zig");
 
 pub const ArgValidationResult = union(enum) {
     ok: [][]u8,
@@ -331,12 +332,16 @@ pub fn runCheckCommand(
         return 2;
     }
     const t_total = std.Io.Timestamp.now(io, .awake);
+    var deps_ctx = pkg_mod.discoverEnclosingProjectDeps(allocator, io, abs_input) catch return 2;
+    defer if (deps_ctx) |*d| d.deinit();
+
     var fe = fe_mod.FrontendClient.init(allocator, io, sdk);
     defer fe.deinit();
 
     var res = try fe.compile(.{
-        .project_root = std.fs.path.dirname(abs_input),
+        .project_root = if (deps_ctx) |*d| d.project_root else std.fs.path.dirname(abs_input),
         .root_file = abs_input,
+        .package_dts = if (deps_ctx) |*d| d.virtual_files else &.{},
         .prefer_binary_hir = true,
         .emit_timings = opts.timings,
     });
@@ -746,6 +751,9 @@ fn runRunCommandImpl(
     }
 
     const t_total = std.Io.Timestamp.now(io, .awake);
+    var deps_ctx = pkg_mod.discoverEnclosingProjectDeps(allocator, io, abs_input) catch return 2;
+    defer if (deps_ctx) |*d| d.deinit();
+
     var fe = fe_mod.FrontendClient.init(allocator, io, sdk);
     defer if (!fast_process_exit) fe.deinit();
     var bridge = core_mod.CoreIrBridge.init(allocator, io, sdk);
@@ -755,8 +763,9 @@ fn runRunCommandImpl(
     // Windows Loader Lock contention), then load `tsfg_core_ir.dll` + create `TsfgCoreIrContext`
     // synchronously while the Go frontend boots and compiles in its own process!
     var pending = try fe.beginCompile(.{
-        .project_root = std.fs.path.dirname(abs_input),
+        .project_root = if (deps_ctx) |*d| d.project_root else std.fs.path.dirname(abs_input),
         .root_file = abs_input,
+        .package_dts = if (deps_ctx) |*d| d.virtual_files else &.{},
         .prefer_binary_hir = true,
         .emit_timings = opts.timings,
     });

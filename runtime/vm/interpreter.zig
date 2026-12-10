@@ -24,6 +24,7 @@ const Op = types.Op;
 const TypedVal = types.TypedVal;
 const HotDispatchResult = types.HotDispatchResult;
 const HotDispatchHook = types.HotDispatchHook;
+const HostFnHook = types.HostFnHook;
 const EcsChunkContext = types.EcsChunkContext;
 const DebugHook = types.DebugHook;
 const DebugPauseEvent = types.DebugPauseEvent;
@@ -72,8 +73,9 @@ pub const VmInstance = struct {
     global_init: []bool,
     hook_attached: bool = false,
 
-    // Zero-circular-import R09 HotReloadRuntime dispatch hook
+    // Zero-circular-import R09 HotReloadRuntime dispatch hook & host native FFI hook
     hot_dispatch_hook: ?HotDispatchHook = null,
+    host_fn_hook: ?HostFnHook = null,
 
     // Existing hot-reload table (preserved for tsfg-runtime-cli compatibility until M4 merge)
     hot_slots: []HotPatchSlot = &.{},
@@ -837,6 +839,31 @@ pub const VmInstance = struct {
                     }
                     regs[ins.dst] = rv;
                     pc += 1;
+                },
+                .call_host => {
+                    const span = func.predecoded.spanAt(use_fused, pc, 0);
+                    const str_idx: usize = @intCast(ins.imm32);
+                    const name_u16 = active_mod.const_pool_str[str_idx];
+                    const slice = regs[ins.a .. ins.a + ins.b];
+                    if (self.host_fn_hook) |hook| {
+                        const hr = hook.call_fn(hook.ctx, self, name_u16, slice);
+                        if (hr.handled) {
+                            const rv = self.applyHotDispatchResult(hr, span);
+                            if (self.failed) return TypedVal.undef();
+                            if (self.exc_active) {
+                                if (findHandlerInSlice(active_handlers, pc)) |hpc| {
+                                    pc = hpc;
+                                    continue;
+                                }
+                                return TypedVal.undef();
+                            }
+                            regs[ins.dst] = rv;
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    self.setTrap("r01-t-invalid-handle", "r05-host-call", span);
+                    return TypedVal.undef();
                 },
                 .call_vtable => {
                     const span = func.predecoded.spanAt(use_fused, pc, 0);

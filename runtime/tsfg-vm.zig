@@ -48,6 +48,7 @@ pub const CANON_NAN_F32 = types.CANON_NAN_F32;
 pub const TypedVal = types.TypedVal;
 pub const HotDispatchResult = types.HotDispatchResult;
 pub const HotDispatchHook = types.HotDispatchHook;
+pub const HostFnHook = types.HostFnHook;
 pub const EcsColKind = types.EcsColKind;
 pub const EcsColSlice = types.EcsColSlice;
 pub const EcsChunkContext = types.EcsChunkContext;

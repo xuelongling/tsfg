@@ -34,12 +34,24 @@ export function sealLocalPackage(pkgSpec) {
   const genericTemplates = [...(pkgSpec.genericTemplates ?? [])].sort((a, b) => a.name.localeCompare(b.name));
   const genericTemplatesDigest = sha256(Buffer.from(canonical(genericTemplates), 'utf8'));
   const exportEffects = normalizeExportEffects(pkgSpec.exportEffects, pkgSpec.hirProgram);
+  const rawSourceModules = Array.isArray(pkgSpec.sourceModules) ? pkgSpec.sourceModules : [];
+  const sourceModules = rawSourceModules
+    .filter((m) => m && typeof m.path === 'string' && typeof m.content === 'string' && m.path.length > 0)
+    .map((m) => ({
+      content: m.content.startsWith('\uFEFF') ? m.content.slice(1) : m.content,
+      path: m.path.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, ''),
+    }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const entryModule = typeof pkgSpec.entryModule === 'string' && pkgSpec.entryModule.length > 0
+    ? pkgSpec.entryModule.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '')
+    : (sourceModules.length > 0 ? sourceModules[0].path : undefined);
   const payload = {
     abiBase64: Buffer.from(pkgSpec.abiBytes).toString('base64'),
     abiHash: pkgSpec.abiHash,
     bytecodeBase64: Buffer.from(pkgSpec.bytecodeBytes).toString('base64'),
     contractSetId: contractSetId(),
     dtsDeclarations: pkgSpec.dtsDeclarations,
+    ...(entryModule ? { entryModule } : {}),
     exportEffects,
     exports: [...new Set(pkgSpec.exports ?? [])].sort(),
     format: 'tsfg.package',
@@ -48,6 +60,7 @@ export function sealLocalPackage(pkgSpec) {
     genericTemplatesDigest,
     hirProgram: reflectionMode === 'stripped' ? null : (pkgSpec.hirProgram ?? null),
     name: pkgSpec.name,
+    ...(sourceModules.length > 0 ? { sourceModules } : {}),
     target: WINDOWS_X64_TARGET,
     tmetaBase64: Buffer.from(pkgSpec.tmetaBytes).toString('base64'),
     version: pkgSpec.version,
@@ -120,18 +133,29 @@ export function loadLocalPackage(rawBytes, expected = {}) {
 
   const exportEffects = normalizeExportEffects(payload.exportEffects, payload.hirProgram);
 
+  const sourceModules = Array.isArray(payload.sourceModules)
+    ? payload.sourceModules
+      .filter((m) => m && typeof m.path === 'string' && typeof m.content === 'string')
+      .map((m) => ({ path: m.path, content: m.content }))
+    : [];
+  const entryModule = typeof payload.entryModule === 'string' && payload.entryModule.length > 0
+    ? payload.entryModule
+    : (sourceModules.length > 0 ? sourceModules[0].path : null);
+
   return {
     abiBytes,
     abiHash: payload.abiHash,
     bytecodeBytes,
     digest: env.digest,
     dtsDeclarations: payload.dtsDeclarations,
+    entryModule,
     exportEffects,
     exports: payload.exports,
     genericTemplates,
     hirProgram: payload.hirProgram ?? null,
     name: payload.name,
     reflectionStripped: Boolean(tmetaPayload.types?.some((t) => t.stripped === true)),
+    sourceModules,
     tmetaBytes,
     version: payload.version,
     zigBindings: payload.zigBindings,

@@ -60,6 +60,7 @@ struct MlirModuleBuilder {
   std::map<std::string, mlir::LLVM::LLVMFuncOp> externDecls;
   std::set<std::string> win64SretFns;
   std::map<std::vector<uint16_t>, std::pair<std::string, uint32_t>> strGlobals;
+  std::map<std::string, std::pair<std::string, uint32_t>> utf8Globals;
   std::map<std::string, std::string> fnSymById;
   std::map<std::string, uint32_t> fnIdxById;
   std::map<std::string, std::vector<std::string>> subclassesByBase;
@@ -88,6 +89,7 @@ struct MlirModuleBuilder {
                                        bool markWin64Sret = false);
   void declareRuntimeSymbols();
   std::pair<std::string, uint32_t> internUtf16Global(const std::vector<uint16_t> &units);
+  std::pair<std::string, uint32_t> internUtf8Global(llvm::StringRef text);
 
   mlir::Value cI1(bool v) { return mlir::arith::ConstantIntOp::create(b, loc, v ? 1 : 0, 1); }
   mlir::Value cI16(int64_t v) { return mlir::arith::ConstantIntOp::create(b, loc, v, 16); }

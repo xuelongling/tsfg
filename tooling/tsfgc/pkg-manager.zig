@@ -10,6 +10,7 @@ const paths = @import("paths.zig");
 const fe_mod = @import("frontend-client.zig");
 const core_mod = @import("core-ir-bridge.zig");
 const aot_mod = @import("aot-linker.zig");
+const pkg_deps = @import("pkg-deps.zig");
 
 pub const LoadedTpkg = struct {
     allocator: std.mem.Allocator,
@@ -20,6 +21,8 @@ pub const LoadedTpkg = struct {
     digest: []u8,
     dts_declarations: []u8,
     zig_bindings: []u8,
+    entry_module: []u8,
+    source_modules: []pkg_deps.SourceModule,
     exports: [][]u8,
     bytecode: []u8,
     abi_bytes: []u8,
@@ -33,11 +36,32 @@ pub const LoadedTpkg = struct {
         self.allocator.free(self.digest);
         self.allocator.free(self.dts_declarations);
         self.allocator.free(self.zig_bindings);
+        self.allocator.free(self.entry_module);
+        for (self.source_modules) |*m| m.deinit(self.allocator);
+        self.allocator.free(self.source_modules);
         for (self.exports) |e| self.allocator.free(e);
         self.allocator.free(self.exports);
         self.allocator.free(self.bytecode);
         self.allocator.free(self.abi_bytes);
         self.allocator.free(self.tmeta_bytes);
+        self.* = undefined;
+    }
+};
+
+pub const ProjectDepsContext = struct {
+    allocator: std.mem.Allocator,
+    project_root: []u8,
+    virtual_files: []fe_mod.VirtualFile,
+    owned: [][]u8,
+    dep_digests: [][]u8,
+
+    pub fn deinit(self: *ProjectDepsContext) void {
+        self.allocator.free(self.project_root);
+        for (self.owned) |s| self.allocator.free(s);
+        self.allocator.free(self.owned);
+        for (self.dep_digests) |d| self.allocator.free(d);
+        self.allocator.free(self.dep_digests);
+        self.allocator.free(self.virtual_files);
         self.* = undefined;
     }
 };
@@ -116,6 +140,27 @@ pub fn loadAndVerifyTpkg(
 
     const dts_s = if (pay.get("dtsDeclarations")) |v| (if (v == .string) v.string else "") else "";
     const zig_s = if (pay.get("zigBindings")) |v| (if (v == .string) v.string else "") else "";
+    const entry_s = if (pay.get("entryModule")) |v| (if (v == .string) v.string else "") else "";
+
+    var src_mods: std.ArrayListUnmanaged(pkg_deps.SourceModule) = .empty;
+    errdefer {
+        for (src_mods.items) |*m| m.deinit(allocator);
+        src_mods.deinit(allocator);
+    }
+    if (pay.get("sourceModules")) |smv| {
+        if (smv != .array) return error.TpkgMalformed;
+        for (smv.array.items) |it| {
+            if (it != .object) return error.TpkgMalformed;
+            const pv = it.object.get("path") orelse return error.TpkgMalformed;
+            const cv = it.object.get("content") orelse return error.TpkgMalformed;
+            if (pv != .string or cv != .string or pv.string.len == 0) return error.TpkgMalformed;
+            const p_dup = try allocator.dupe(u8, pv.string);
+            errdefer allocator.free(p_dup);
+            const c_dup = try allocator.dupe(u8, cv.string);
+            errdefer allocator.free(c_dup);
+            try src_mods.append(allocator, .{ .path = p_dup, .content = c_dup });
+        }
+    }
 
     return LoadedTpkg{
         .allocator = allocator,
@@ -126,6 +171,8 @@ pub fn loadAndVerifyTpkg(
         .digest = try allocator.dupe(u8, dig_v.string),
         .dts_declarations = try allocator.dupe(u8, dts_s),
         .zig_bindings = try allocator.dupe(u8, zig_s),
+        .entry_module = try allocator.dupe(u8, entry_s),
+        .source_modules = try src_mods.toOwnedSlice(allocator),
         .exports = try exports_list.toOwnedSlice(allocator),
         .bytecode = bc_bytes,
         .abi_bytes = abi_bytes,
@@ -154,14 +201,23 @@ pub fn inspectTpkgAlloc(
     try ju.appendJsonString(&out, allocator, pkg.contract_set_id);
     try out.appendSlice(allocator, ",\"digest\":");
     try ju.appendJsonString(&out, allocator, pkg.digest);
+    if (pkg.entry_module.len > 0) {
+        try out.appendSlice(allocator, ",\"entryModule\":");
+        try ju.appendJsonString(&out, allocator, pkg.entry_module);
+    }
     try out.appendSlice(allocator, ",\"exports\":[");
     for (pkg.exports, 0..) |e, i| {
         if (i > 0) try out.append(allocator, ',');
         try ju.appendJsonString(&out, allocator, e);
     }
-    try out.print(allocator, "],\"bytecodeBytes\":{d}}}", .{pkg.bytecode.len});
+    try out.print(allocator, "],\"sourceModuleCount\":{d},\"bytecodeBytes\":{d}}}", .{ pkg.source_modules.len, pkg.bytecode.len });
     return out.toOwnedSlice(allocator);
 }
+
+pub const SealedTpkg = struct {
+    bytes: []u8,
+    digest: []u8,
+};
 
 pub fn sealTpkgAlloc(
     allocator: std.mem.Allocator,
@@ -174,7 +230,37 @@ pub fn sealTpkgAlloc(
     exports: []const []const u8,
     dts_declarations: []const u8,
     zig_bindings: []const u8,
-) !struct { bytes: []u8, digest: []u8 } {
+) !SealedTpkg {
+    return sealTpkgWithSourcesAlloc(
+        allocator,
+        name,
+        version,
+        abi_hash,
+        abi_bytes,
+        tmeta_bytes,
+        bytecode_bytes,
+        exports,
+        dts_declarations,
+        zig_bindings,
+        "",
+        &.{},
+    );
+}
+
+pub fn sealTpkgWithSourcesAlloc(
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    version: []const u8,
+    abi_hash: []const u8,
+    abi_bytes: []const u8,
+    tmeta_bytes: []const u8,
+    bytecode_bytes: []const u8,
+    exports: []const []const u8,
+    dts_declarations: []const u8,
+    zig_bindings: []const u8,
+    entry_module: []const u8,
+    source_modules: []const pkg_deps.SourceModuleRef,
+) !SealedTpkg {
     const abi_b64 = try ju.base64EncodeAlloc(allocator, abi_bytes);
     defer allocator.free(abi_b64);
     const tmeta_b64 = try ju.base64EncodeAlloc(allocator, tmeta_bytes);
@@ -189,6 +275,15 @@ pub fn sealTpkgAlloc(
     std.mem.sort([]const u8, sorted_exports, {}, struct {
         fn lt(_: void, a: []const u8, b: []const u8) bool {
             return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+
+    const sorted_sources = try allocator.alloc(pkg_deps.SourceModuleRef, source_modules.len);
+    defer allocator.free(sorted_sources);
+    @memcpy(sorted_sources, source_modules);
+    std.mem.sort(pkg_deps.SourceModuleRef, sorted_sources, {}, struct {
+        fn lt(_: void, a: pkg_deps.SourceModuleRef, b: pkg_deps.SourceModuleRef) bool {
+            return std.mem.order(u8, a.path, b.path) == .lt;
         }
     }.lt);
 
@@ -207,6 +302,10 @@ pub fn sealTpkgAlloc(
     try ju.appendJsonString(&pay, allocator, rt.r04_identity.CURRENT_CONTRACT_SET_ID);
     try pay.appendSlice(allocator, ",\"dtsDeclarations\":");
     try ju.appendJsonString(&pay, allocator, dts_declarations);
+    if (entry_module.len > 0) {
+        try pay.appendSlice(allocator, ",\"entryModule\":");
+        try ju.appendJsonString(&pay, allocator, entry_module);
+    }
     try pay.appendSlice(allocator, ",\"exportEffects\":{},\"exports\":[");
     for (sorted_exports, 0..) |e, i| {
         if (i > 0) try pay.append(allocator, ',');
@@ -216,6 +315,18 @@ pub fn sealTpkgAlloc(
     try ju.appendJsonString(&pay, allocator, empty_tmpl_digest);
     try pay.appendSlice(allocator, ",\"hirProgram\":null,\"name\":");
     try ju.appendJsonString(&pay, allocator, name);
+    if (sorted_sources.len > 0) {
+        try pay.appendSlice(allocator, ",\"sourceModules\":[");
+        for (sorted_sources, 0..) |sm, i| {
+            if (i > 0) try pay.append(allocator, ',');
+            try pay.appendSlice(allocator, "{\"content\":");
+            try ju.appendJsonString(&pay, allocator, sm.content);
+            try pay.appendSlice(allocator, ",\"path\":");
+            try ju.appendJsonString(&pay, allocator, sm.path);
+            try pay.append(allocator, '}');
+        }
+        try pay.append(allocator, ']');
+    }
     try pay.print(
         allocator,
         ",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"{s}\",\"triple\":\"{s}\"}},\"tmetaBase64\":",
@@ -328,35 +439,6 @@ fn buildCanonicalTmetaEnvelopeAlloc(
     return env.toOwnedSlice(allocator);
 }
 
-fn wrapAmbientModuleDtsAlloc(allocator: std.mem.Allocator, pkg_name: []const u8, raw_dts: []const u8) ![]u8 {
-    if (std.mem.indexOf(u8, raw_dts, "declare module ") != null) {
-        return allocator.dupe(u8, raw_dts);
-    }
-    var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(allocator);
-    try out.print(allocator, "declare module \"{s}\" {{\n", .{pkg_name});
-    var lines = std.mem.splitScalar(u8, raw_dts, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or std.mem.startsWith(u8, line, "//")) continue;
-        if (std.mem.startsWith(u8, line, "export declare ")) {
-            try out.appendSlice(allocator, "  export ");
-            try out.appendSlice(allocator, line["export declare ".len..]);
-            try out.append(allocator, '\n');
-        } else if (std.mem.startsWith(u8, line, "declare ")) {
-            try out.appendSlice(allocator, "  ");
-            try out.appendSlice(allocator, line["declare ".len..]);
-            try out.append(allocator, '\n');
-        } else {
-            try out.appendSlice(allocator, "  ");
-            try out.appendSlice(allocator, line);
-            try out.append(allocator, '\n');
-        }
-    }
-    try out.appendSlice(allocator, "}\n");
-    return out.toOwnedSlice(allocator);
-}
-
 fn findExportedFnHeaderInSource(src: []const u8, fn_name: []const u8) ?[]const u8 {
     var pos: usize = 0;
     const prefix = "export function ";
@@ -384,9 +466,10 @@ fn loadSingleProjectDep(
     dep_name: []const u8,
     dep_rel: []const u8,
     expected_abi_hash: ?[]const u8,
-    key_hasher: *std.crypto.hash.sha2.Sha256,
+    mounted_paths: *std.StringHashMapUnmanaged(void),
+    dep_digests: *std.ArrayListUnmanaged([]u8),
     dep_owned: *std.ArrayListUnmanaged([]u8),
-    dep_dts: *std.ArrayListUnmanaged(fe_mod.VirtualFile),
+    dep_files: *std.ArrayListUnmanaged(fe_mod.VirtualFile),
 ) !bool {
     const dep_path = if (std.fs.path.isAbsolute(dep_rel))
         try allocator.dupe(u8, dep_rel)
@@ -409,13 +492,171 @@ fn loadSingleProjectDep(
         return false;
     };
     defer loaded.deinit();
-    key_hasher.update(loaded.digest);
-    const vp = try std.fmt.allocPrint(allocator, "/__tpkg__/{s}.d.ts", .{dep_name});
-    const dt = try wrapAmbientModuleDtsAlloc(allocator, dep_name, loaded.dts_declarations);
-    try dep_owned.append(allocator, vp);
-    try dep_owned.append(allocator, dt);
-    try dep_dts.append(allocator, .{ .path = vp, .content = dt });
+
+    try dep_digests.append(allocator, try allocator.dupe(u8, loaded.digest));
+    try pkg_deps.mountTpkgVirtualFiles(
+        allocator,
+        dep_name,
+        loaded.entry_module,
+        loaded.source_modules,
+        loaded.dts_declarations,
+        mounted_paths,
+        dep_owned,
+        dep_files,
+    );
     return true;
+}
+
+pub fn loadProjectDepsFromManifestObject(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    abs_proj: []const u8,
+    mf: std.json.ObjectMap,
+) !ProjectDepsContext {
+    var dep_files: std.ArrayListUnmanaged(fe_mod.VirtualFile) = .empty;
+    errdefer dep_files.deinit(allocator);
+    var dep_owned: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (dep_owned.items) |s| allocator.free(s);
+        dep_owned.deinit(allocator);
+    }
+    var dep_digests: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (dep_digests.items) |d| allocator.free(d);
+        dep_digests.deinit(allocator);
+    }
+    var mounted = std.StringHashMapUnmanaged(void).empty;
+    defer mounted.deinit(allocator);
+
+    if (mf.get("dependencies")) |dv| {
+        if (dv == .object) {
+            var keys: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer keys.deinit(allocator);
+            var it = dv.object.iterator();
+            while (it.next()) |dep| try keys.append(allocator, dep.key_ptr.*);
+            std.mem.sort([]const u8, keys.items, {}, struct {
+                fn lt(_: void, a: []const u8, b: []const u8) bool {
+                    return std.mem.order(u8, a, b) == .lt;
+                }
+            }.lt);
+            for (keys.items) |dep_name| {
+                const val = dv.object.get(dep_name).?;
+                if (val != .string) continue;
+                const ok = try loadSingleProjectDep(
+                    allocator,
+                    io,
+                    abs_proj,
+                    dep_name,
+                    val.string,
+                    null,
+                    &mounted,
+                    &dep_digests,
+                    &dep_owned,
+                    &dep_files,
+                );
+                if (!ok) return error.ProjectDepFailed;
+            }
+        } else if (dv == .array) {
+            for (dv.array.items) |item| {
+                if (item != .object) continue;
+                const name_v = item.object.get("name") orelse continue;
+                if (name_v != .string or name_v.string.len == 0) continue;
+                const path_v = item.object.get("path") orelse item.object.get("packagePath") orelse {
+                    const em = try std.fmt.allocPrint(allocator, "r12-dep-path-missing: dependency '{s}' requires 'path'\n", .{name_v.string});
+                    defer allocator.free(em);
+                    try ju.writeStderr(io, em);
+                    return error.ProjectDepFailed;
+                };
+                if (path_v != .string or path_v.string.len == 0) {
+                    const em = try std.fmt.allocPrint(allocator, "r12-dep-path-missing: dependency '{s}' requires non-empty string 'path'\n", .{name_v.string});
+                    defer allocator.free(em);
+                    try ju.writeStderr(io, em);
+                    return error.ProjectDepFailed;
+                }
+                const exp_abi: ?[]const u8 = if (item.object.get("expectedAbiHash")) |av|
+                    (if (av == .string and av.string.len > 0) av.string else null)
+                else
+                    null;
+                const ok = try loadSingleProjectDep(
+                    allocator,
+                    io,
+                    abs_proj,
+                    name_v.string,
+                    path_v.string,
+                    exp_abi,
+                    &mounted,
+                    &dep_digests,
+                    &dep_owned,
+                    &dep_files,
+                );
+                if (!ok) return error.ProjectDepFailed;
+            }
+        }
+    }
+
+    return ProjectDepsContext{
+        .allocator = allocator,
+        .project_root = try allocator.dupe(u8, abs_proj),
+        .virtual_files = try dep_files.toOwnedSlice(allocator),
+        .owned = try dep_owned.toOwnedSlice(allocator),
+        .dep_digests = try dep_digests.toOwnedSlice(allocator),
+    };
+}
+
+/// Walk up parent directories from `abs_file` (up to 6 levels) looking for `tsfg.project.json`.
+/// When found, loads and verifies all declared `.tpkg` dependencies so `tsfgc run`, `tsfgc aot`,
+/// and `tsfgc check` resolve `.tpkg` imports identically to `tsfgc build`.
+pub fn discoverEnclosingProjectDeps(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    abs_file: []const u8,
+) !?ProjectDepsContext {
+    const start_dir = std.fs.path.dirname(abs_file) orelse return null;
+    var cur = try allocator.dupe(u8, start_dir);
+    defer allocator.free(cur);
+
+    for (0..6) |_| {
+        const mf_path = try std.fs.path.join(allocator, &.{ cur, "tsfg.project.json" });
+        defer allocator.free(mf_path);
+        if (ju.fileExists(io, mf_path)) {
+            const raw = ju.readFileAlloc(allocator, io, mf_path, 4 * 1024 * 1024) catch return null;
+            defer allocator.free(raw);
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
+            defer parsed.deinit();
+            if (parsed.value != .object) return null;
+            return try loadProjectDepsFromManifestObject(allocator, io, cur, parsed.value.object);
+        }
+        const parent = std.fs.path.dirname(cur) orelse break;
+        if (std.mem.eql(u8, parent, cur)) break;
+        const next = try allocator.dupe(u8, parent);
+        allocator.free(cur);
+        cur = next;
+    }
+    return null;
+}
+
+fn extractTmetaRootExportNamesAlloc(allocator: std.mem.Allocator, tmeta_bytes: []const u8) ![][]u8 {
+    var names: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    if (tmeta_bytes.len == 0) return names.toOwnedSlice(allocator);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, tmeta_bytes, .{}) catch return names.toOwnedSlice(allocator);
+    defer parsed.deinit();
+    if (parsed.value != .object) return names.toOwnedSlice(allocator);
+    const ev = parsed.value.object.get("exports") orelse return names.toOwnedSlice(allocator);
+    if (ev != .object) return names.toOwnedSlice(allocator);
+    var it = ev.object.iterator();
+    while (it.next()) |ent| {
+        if (ent.key_ptr.len > 0) try names.append(allocator, try allocator.dupe(u8, ent.key_ptr.*));
+    }
+    std.mem.sort([]u8, names.items, {}, struct {
+        fn lt(_: void, a: []u8, b: []u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    return names.toOwnedSlice(allocator);
 }
 
 pub fn runBuildCommand(
@@ -473,82 +714,29 @@ pub fn runBuildCommand(
     if (primary_rel.len == 0) primary_rel = "src/main.ts";
 
     // Load dependencies (if any `.tpkg` referenced in `dependencies`)
-    var dep_dts: std.ArrayListUnmanaged(fe_mod.VirtualFile) = .empty;
-    var dep_owned: std.ArrayListUnmanaged([]u8) = .empty;
+    var deps_ctx = loadProjectDepsFromManifestObject(allocator, io, abs_proj, mf) catch return 2;
+    defer deps_ctx.deinit();
+
+    // Collect all canonical package `.ts` modules (primary + manifest entries + transitive relative imports)
+    const pkg_source_modules = try pkg_deps.collectPackageSourceModulesAlloc(allocator, io, abs_proj, primary_rel, src_rels.items);
     defer {
-        for (dep_owned.items) |s| allocator.free(s);
-        dep_owned.deinit(allocator);
-        dep_dts.deinit(allocator);
+        for (pkg_source_modules) |*m| m.deinit(allocator);
+        allocator.free(pkg_source_modules);
     }
+    const primary_norm_opt = try pkg_deps.normalizeRelPosixPathAlloc(allocator, primary_rel);
+    defer if (primary_norm_opt) |pn| allocator.free(pn);
+    const primary_norm: []const u8 = primary_norm_opt orelse primary_rel;
+
     var key_hasher = std.crypto.hash.sha2.Sha256.init(.{});
+    key_hasher.update("tsfg-pkg-build-v2\x00");
     key_hasher.update(manifest_raw);
     key_hasher.update(refl_mode);
-
-    if (mf.get("dependencies")) |dv| {
-        if (dv == .object) {
-            var it = dv.object.iterator();
-            while (it.next()) |dep| {
-                if (dep.value_ptr.* != .string) continue;
-                const ok = try loadSingleProjectDep(
-                    allocator,
-                    io,
-                    abs_proj,
-                    dep.key_ptr.*,
-                    dep.value_ptr.string,
-                    null,
-                    &key_hasher,
-                    &dep_owned,
-                    &dep_dts,
-                );
-                if (!ok) return 2;
-            }
-        } else if (dv == .array) {
-            for (dv.array.items) |item| {
-                if (item != .object) continue;
-                const name_v = item.object.get("name") orelse continue;
-                if (name_v != .string or name_v.string.len == 0) continue;
-                const path_v = item.object.get("path") orelse item.object.get("packagePath") orelse {
-                    const em = try std.fmt.allocPrint(allocator, "r12-dep-path-missing: dependency '{s}' requires 'path'\n", .{name_v.string});
-                    defer allocator.free(em);
-                    try ju.writeStderr(io, em);
-                    return 2;
-                };
-                if (path_v != .string or path_v.string.len == 0) {
-                    const em = try std.fmt.allocPrint(allocator, "r12-dep-path-missing: dependency '{s}' requires non-empty string 'path'\n", .{name_v.string});
-                    defer allocator.free(em);
-                    try ju.writeStderr(io, em);
-                    return 2;
-                }
-                const exp_abi: ?[]const u8 = if (item.object.get("expectedAbiHash")) |av|
-                    (if (av == .string and av.string.len > 0) av.string else null)
-                else
-                    null;
-                const ok = try loadSingleProjectDep(
-                    allocator,
-                    io,
-                    abs_proj,
-                    name_v.string,
-                    path_v.string,
-                    exp_abi,
-                    &key_hasher,
-                    &dep_owned,
-                    &dep_dts,
-                );
-                if (!ok) return 2;
-            }
-        }
-    }
-
-    // Hash all listed sources for deterministic content-addressed buildKey
-    for (src_rels.items) |rel| {
-        const full = try std.fs.path.join(allocator, &.{ abs_proj, rel });
-        defer allocator.free(full);
-        if (ju.fileExists(io, full)) {
-            const sb = try ju.readFileAlloc(allocator, io, full, 8 * 1024 * 1024);
-            defer allocator.free(sb);
-            key_hasher.update(rel);
-            key_hasher.update(sb);
-        }
+    for (deps_ctx.dep_digests) |d| key_hasher.update(d);
+    for (pkg_source_modules) |m| {
+        key_hasher.update(m.path);
+        key_hasher.update("\x00");
+        key_hasher.update(m.content);
+        key_hasher.update("\x00");
     }
     var raw_key: [32]u8 = undefined;
     key_hasher.final(&raw_key);
@@ -643,7 +831,7 @@ pub fn runBuildCommand(
         var fe_res = try fe.compile(.{
             .project_root = abs_proj,
             .root_file = primary_abs,
-            .package_dts = dep_dts.items,
+            .package_dts = deps_ctx.virtual_files,
             .prefer_binary_hir = true,
             .emit_timings = opts.timings,
         });
@@ -685,31 +873,67 @@ pub fn runBuildCommand(
         defer mod.deinit();
         const primary_src_opt: ?[]u8 = ju.readFileAlloc(allocator, io, primary_abs, 4 * 1024 * 1024) catch null;
         defer if (primary_src_opt) |s| allocator.free(s);
+        const root_tmeta_exports = try extractTmetaRootExportNamesAlloc(allocator, core_out.tmeta);
+        defer {
+            for (root_tmeta_exports) |en| allocator.free(en);
+            allocator.free(root_tmeta_exports);
+        }
         var exp_names: std.ArrayListUnmanaged([]const u8) = .empty;
         defer exp_names.deinit(allocator);
         var dts_buf: std.ArrayListUnmanaged(u8) = .empty;
         defer dts_buf.deinit(allocator);
         try dts_buf.print(allocator, "// SPDX-License-Identifier: MIT\n// Declarations for {s}\n", .{proj_name});
-        for (mod.functions) |f| {
-            if (f.is_exported and f.name.len > 0) {
-                try exp_names.append(allocator, f.name);
+        if (root_tmeta_exports.len > 0) {
+            for (root_tmeta_exports) |exp_n| {
+                try exp_names.append(allocator, exp_n);
                 if (primary_src_opt) |src_text| {
-                    if (findExportedFnHeaderInSource(src_text, f.name)) |sig| {
+                    if (findExportedFnHeaderInSource(src_text, exp_n)) |sig| {
                         try dts_buf.print(allocator, "export declare function {s};\n", .{sig});
                         continue;
                     }
                 }
-                try dts_buf.print(allocator, "export declare function {s}(", .{f.name});
-                for (0..f.param_count) |pi| {
+                var param_cnt: usize = 0;
+                for (mod.functions) |f| {
+                    if (f.is_exported and std.mem.eql(u8, f.name, exp_n)) {
+                        param_cnt = f.param_count;
+                        break;
+                    }
+                }
+                try dts_buf.print(allocator, "export declare function {s}(", .{exp_n});
+                for (0..param_cnt) |pi| {
                     if (pi > 0) try dts_buf.appendSlice(allocator, ", ");
                     try dts_buf.print(allocator, "p{d}: i32", .{pi});
                 }
                 try dts_buf.appendSlice(allocator, "): i32;\n");
             }
+        } else {
+            for (mod.functions) |f| {
+                if (f.is_exported and f.name.len > 0) {
+                    try exp_names.append(allocator, f.name);
+                    if (primary_src_opt) |src_text| {
+                        if (findExportedFnHeaderInSource(src_text, f.name)) |sig| {
+                            try dts_buf.print(allocator, "export declare function {s};\n", .{sig});
+                            continue;
+                        }
+                    }
+                    try dts_buf.print(allocator, "export declare function {s}(", .{f.name});
+                    for (0..f.param_count) |pi| {
+                        if (pi > 0) try dts_buf.appendSlice(allocator, ", ");
+                        try dts_buf.print(allocator, "p{d}: i32", .{pi});
+                    }
+                    try dts_buf.appendSlice(allocator, "): i32;\n");
+                }
+            }
         }
         dts_text = try dts_buf.toOwnedSlice(allocator);
 
-        const sealed = try sealTpkgAlloc(
+        var source_refs = try allocator.alloc(pkg_deps.SourceModuleRef, pkg_source_modules.len);
+        defer allocator.free(source_refs);
+        for (pkg_source_modules, 0..) |m, si| {
+            source_refs[si] = .{ .path = m.path, .content = m.content };
+        }
+
+        const sealed = try sealTpkgWithSourcesAlloc(
             allocator,
             proj_name,
             proj_ver,
@@ -720,6 +944,8 @@ pub fn runBuildCommand(
             exp_names.items,
             dts_text,
             zig_bindings,
+            primary_norm,
+            source_refs,
         );
         defer allocator.free(sealed.digest);
         tpkg_bytes = sealed.bytes;
@@ -780,10 +1006,20 @@ pub fn runBuildCommand(
     defer if (pdb_path) |p| allocator.free(p);
 
     if (opts.emit_aot) {
-        const aot_out = try std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ out_dir, proj_name, opts.aot_mode });
+        const aot_ext: []const u8 = if (std.mem.eql(u8, opts.aot_mode, "hot-dll") or std.mem.eql(u8, opts.aot_mode, "dll"))
+            "dll"
+        else if (std.mem.eql(u8, opts.aot_mode, "hot-so") or std.mem.eql(u8, opts.aot_mode, "so"))
+            "so"
+        else if (std.mem.eql(u8, opts.aot_mode, "obj"))
+            "obj"
+        else
+            "exe";
+        const aot_out = try std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ out_dir, proj_name, aot_ext });
         defer allocator.free(aot_out);
         var art = aot_mod.compileAotArtifact(allocator, io, sdk, &fe, &bridge, .{
             .ts_file = primary_abs,
+            .project_root = abs_proj,
+            .package_dts = deps_ctx.virtual_files,
             .entry = entry_fn,
             .mode = opts.aot_mode,
             .profile = opts.profile,

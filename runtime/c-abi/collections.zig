@@ -382,6 +382,16 @@ pub fn string_to_lossy_view(handle: ?*anyopaque, str_raw: ?*anyopaque) ?*anyopaq
     };
 }
 
+pub fn string_copy_utf8_lossy(str_raw: ?*anyopaque, out_buf: ?[*]u8, out_cap: usize) usize {
+    const obj = unwrapObj(str_raw) orelse {
+        if (out_buf) |dst| {
+            if (out_cap > 0) dst[0] = 0;
+        }
+        return 0;
+    };
+    return core_rt.stringCopyUtf8Lossy(obj, out_buf, out_cap);
+}
+
 pub fn string_view_byte_len(handle: ?*anyopaque, str_raw: ?*anyopaque) u32 {
     const eng = unwrapEngine(handle) orelse return 0;
     if (eng.aot.trap_code != TRAP_NONE) return 0;

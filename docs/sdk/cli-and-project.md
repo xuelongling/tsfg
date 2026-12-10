@@ -63,13 +63,13 @@ bin\tsfgc.exe run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--u
 ### 1.3 `tsfgc aot` — 编译为原生可执行文件或动态库
 
 ```cmd
-bin\tsfgc.exe aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]
+bin\tsfgc.exe aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|obj] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]
 ```
 
 | 参数 | 说明 |
 | --- | --- |
 | `--target <triple>` | 目标平台：`windows-x86_64-msvc`（默认）或 `linux-x86_64-gnu` |
-| `--mode exe\|dll\|so` | 生成独立可执行文件（`.exe`）或共享动态库（`.dll`/`.so`），默认 `exe` |
+| `--mode exe\|dll\|so\|hot-dll\|hot-so\|obj` | 输出形态（默认 `exe`）：`exe` 生成独立可执行文件；`dll`/`so` 生成自带独立私有运行时（静态链接 `tsfg_runtime`）的共享动态库；`hot-dll`（Windows）/`hot-so`（Linux）生成**宿主共享运行时动态模块**（不内置私有运行时，导出 `tsfg_hot_bind_host_api` 绑定宿主的共享 `TsfgEngineHandle`，与宿主共用 GC 堆、全局槽、宿主 FFI 注册表与热更分派）；`obj` 仅输出未链接目标文件 |
 | `--profile debug\|release` | `debug` 使用 `/Od`；`release` 使用 `-O2` 严格 IEEE-754 循环/向量化优化管线（含 `noalias`、广义边界消除、零隐式 FMA）并保留安全检查与分离 `.pdb` 符号（默认 `release`） |
 | `--out <path>` | 指定输出 `.exe`、`.dll` 或 `.so` 路径，Windows 标准模式同目录自动生成配套 `.pdb` 符号文件 |
 | `--entries a,b` | 在 `dll`/`so` 模式下同时导出多个入口函数 |
@@ -77,6 +77,10 @@ bin\tsfgc.exe aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--e
 | `--emit-only-fn-ids a,b` | 冻结全模块 `fn_id`/闭包/全局槽序号，仅重编指定函数（兄弟函数经 `tsfg_rt_call_hot` 调用），用于极速原生热更补丁 |
 | `--timings` / `--report <path>` | 在 CLI 终端 JSON 或侧车报告中输出五段单调时钟耗时 `timingsMs`（`frontendSnapshot`、`hirCoreIr`、`bytecodeEmit`、`mlirLlvmCodegen`、`lldLink`、`total`），不写入任何编译产物字节流 |
 | `--run` | 在 `exe` 模式下编译完成后立即执行，并配合 `--args` 传递参数 |
+
+- `--mode dll` / `--mode so` 与 `--mode hot-dll` / `--mode hot-so` 的选型差异：
+  - **`dll` / `so`（独立私有运行时）**：静态链接独立 `tsfg_runtime` 实例，适合外部进程通过纯 C 导出函数直接调用、无需共享 `TsfgEngineHandle` 的场景。
+  - **`hot-dll` / `hot-so`（共享宿主运行时，推荐嵌入游戏引擎使用）**：不链接私有运行时，模块导出 `tsfg_hot_bind_host_api(const TsfgHostApi*)`、`tsfg_hot_bind_cell_map`、`tsfg_hot_export_<export>` 以及 `tsfg_hot_module_fn_count` / `tsfg_hot_module_get_fn`；宿主加载动态库后先绑定宿主 `TsfgHostApi`，随后直接与宿主 `TsfgEngineHandle` 共享堆对象、ECS 状态、通过 `tsfg_rt_register_host_fn` 注册的 `declare function` 原生 FFI 以及热更新分派表。
 
 **双 ISA 自动多版本与 `TSFG_FORCE_ISA=x86-64-v2`**：
 - 在 `release` 模式下，纯值 `@system` SoA 内核同时发射 `<sym>_v2`（`x86-64-v2` 基线，无 AVX/AVX2/AVX-512）与 `<sym>_avx2`（`+avx2,-fma,-fma4,-avx512f`，零隐式 FMA）两套入口。
@@ -86,16 +90,16 @@ bin\tsfgc.exe aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--e
 ### 1.4 `tsfgc build` — 构建项目与 `.tpkg` 包
 
 ```cmd
-bin\tsfgc.exe build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]
+bin\tsfgc.exe build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll|so|hot-dll|hot-so] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]
 ```
 
 读取 `<project-dir>\tsfg.project.json`，默认启用基于内容哈希的增量编译缓存，输出：
 - `.tbc` — 经验证的字节码模块
 - `.tmeta` — ABI、反射、ECS 组件与系统查询元数据；开启 `--strip-reflection`（或 `--reflection stripped`）时，在保持 `tsfg.tmeta` v1.0.0 契约、导出函数名、`@abi` 字段名、物理布局与 `queries` 冲突图不变的前提下，将非 `@abi` 内部字段归一化为 `f0..fN`、非导出函数归一化为 `fn_<ordinal>` 并保持双目录 RF-01 逐字节一致
 - `.tsfgabi` — 稳定 ABI 契约描述
-- `.tpkg` — 自包含预编译包（内含 `.tbc`、`.tmeta`、`.tsfgabi`、`.d.ts`、导出函数已验证效果契约及预验证泛型模板；下游项目可在无原始 `.ts` 源码的情况下直接依赖并校验跨包效果门禁）
+- `.tpkg` — 自包含预编译包（内含 `.tbc`、`.tmeta`、`.tsfgabi`、`.d.ts`、规范排序的包实现模块 `sourceModules`/`entryModule`、导出函数已验证效果契约及预验证泛型模板；下游项目在 `tsfg.project.json` 声明 `dependencies` 后，无论 `tsfgc build`、`tsfgc run` 还是 `tsfgc aot --mode hot-dll` 均可直接链接调用跨包函数与类，且保持旧版 v1 `.tpkg` 向后兼容验证）
 - Zig `extern` 绑定文件与 `.d.ts` 声明
-- 当指定 `--aot` 时，额外生成原生 `.exe`/`.dll` 与 `.pdb`（正式项目构建显式拒绝 `--fast-dev`）
+- 当指定 `--aot` 时，额外生成原生 `.exe`/`.dll`/`.so`（支持 `--mode hot-dll`/`hot-so` 宿主共享模块）与 `.pdb`（正式项目构建显式拒绝 `--fast-dev`）
 - 指定 `--timings` / `--report <path>` 时仅在终端 JSON 或侧车报告输出 `timingsMs`，不影响产物 SHA-256 确定性
 
 ### 1.5 `tsfgc bench` — 标准化性能基准与双后端等价验证

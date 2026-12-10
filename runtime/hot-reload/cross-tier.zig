@@ -256,6 +256,9 @@ pub fn vmHotDispatchHook(
     call_limits.semantic_fuel = vm_inst.fuel;
     call_limits.call_depth = vm_inst.limits.call_depth - vm_inst.depth;
     const outcome = invokeWithLeaseVal(self, lease, env_obj, tv_args[0..argc], call_limits, null);
+    if (outcome.fuel_remaining < vm_inst.fuel) {
+        vm_inst.fuel = outcome.fuel_remaining;
+    }
     return switch (outcome.status) {
         .ok => .{ .handled = true, .value = outcome.value.toTypedVal() },
         .managed_exception => .{ .handled = true, .threw = true, .exc_val = outcome.value.toTypedVal() },
@@ -676,17 +679,17 @@ pub fn invokeWithLeaseVal(
                 var out_val = TsfgVal.undef();
                 const eng_ptr: ?*anyopaque = self.engine_handle orelse @as(?*anyopaque, self);
                 const use_host_api = (self.host_api != null and self.engine_handle != null);
-                const is_outer_native = (self.unified_call_depth == 0);
+                const engine_cur_depth: u32 = if (self.aot_cur_depth_ptr) |p| p.* else 0;
+                const is_outer_native = (self.unified_call_depth == 0 and engine_cur_depth == 0);
                 var nested_prev_max_depth: u32 = 0;
                 var entered_nested_budget = false;
                 if (use_host_api) {
                     const api = self.host_api.?;
                     const eff_depth = if (limits.call_depth == 0) 64 else limits.call_depth;
+                    nested_prev_max_depth = api.enter_nested_budget(eng_ptr, limits.semantic_fuel, eff_depth);
+                    entered_nested_budget = true;
                     if (is_outer_native) {
                         api.reset_call(eng_ptr, limits.semantic_fuel, eff_depth);
-                    } else {
-                        nested_prev_max_depth = api.enter_nested_budget(eng_ptr, limits.semantic_fuel, eff_depth);
-                        entered_nested_budget = true;
                     }
                 }
                 defer if (entered_nested_budget) {
@@ -707,6 +710,13 @@ pub fn invokeWithLeaseVal(
                 );
 
                 var out_fuel: u64 = limits.semantic_fuel;
+                if (!use_host_api) {
+                    if (self.attached_vm) |vm_inst| {
+                        if (vm_inst.depth > 0 and vm_inst.fuel < out_fuel) {
+                            out_fuel = vm_inst.fuel;
+                        }
+                    }
+                }
                 if (use_host_api) {
                     const api = self.host_api.?;
                     const remaining_fuel = api.get_fuel(eng_ptr);
@@ -721,7 +731,7 @@ pub fn invokeWithLeaseVal(
                         // Resetting during nested re-entrant `Native -> VM -> Native` would zero
                         // `eng.aot.cur_depth` while an outer `tsfg_rt_call_hot` still holds `defer cur_depth -= 1`.
                         if (is_outer_native) {
-                            api.reset_call(eng_ptr, remaining_fuel, if (limits.call_depth == 0) 64 else limits.call_depth);
+                            api.reset_call(eng_ptr, remaining_fuel, nested_prev_max_depth);
                         }
                         if (tr == 12) {
                             return .{
@@ -805,6 +815,7 @@ pub fn invokeWithLeaseVal(
                     .tier = .native,
                     .serve_tier = "patch_native",
                     .trap_code = leg.trap_code,
+                    .fuel_remaining = limits.semantic_fuel,
                 };
             },
             .aot_module_val => {

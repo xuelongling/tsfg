@@ -769,7 +769,52 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       return lowerBuiltinAssertNever();
     }
     auto fit = mb.fnIdxById.find(e->target);
-    if (fit == mb.fnIdxById.end()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    if (fit == mb.fnIdxById.end()) {
+      if (e->kind == "call" && llvm::StringRef(e->target).starts_with("extern:")) {
+        std::string hostName = e->name;
+        if (hostName.empty()) {
+          llvm::StringRef t(e->target);
+          size_t colon = t.rfind(':');
+          if (colon != llvm::StringRef::npos && colon + 1 < t.size()) {
+            hostName = t.drop_front(colon + 1).str();
+          }
+        }
+        if (hostName.empty()) {
+          mb.error = "[unified-mlir-call] empty extern host function name in target: " + e->target;
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        }
+        std::vector<LocalSlot> argSlots;
+        argSlots.reserve(e->args.size());
+        for (const auto &a : e->args) {
+          BoxedVal av = lowerExpr(a.get());
+          if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+          argSlots.push_back(rootVal(emitObjCloneIfValue(av, a ? a->type : "", a.get())));
+        }
+        uint32_t argc = static_cast<uint32_t>(argSlots.size());
+        mlir::Value argsPtr = mb.cNullPtr();
+        if (argc > 0) {
+          argsPtr = argArrayBuf;
+          for (uint32_t i = 0; i < argc && i < argBufCapacity; ++i) {
+            auto elemPtr = mlir::LLVM::GEPOp::create(
+                mb.b, loc(), mb.ptrTy, mb.tsfgValTy, argArrayBuf,
+                llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(i)});
+            mb.storeTsfgVal(elemPtr, loadSlot(argSlots[i]));
+          }
+        }
+        emitSafepoint();
+        auto [nameSym, nameLen] = mb.internUtf8Global(hostName);
+        mlir::Value namePtr = (nameLen > 0)
+                                  ? mlir::LLVM::AddressOfOp::create(mb.b, loc(), mb.ptrTy, nameSym).getResult()
+                                  : mb.cNullPtr();
+        mb.storeTsfgVal(tmpValBuf, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
+        mb.callRet("tsfg_rt_call_host_fn", mb.i32Ty,
+                   {engArg, namePtr, mb.cI64(nameLen), argsPtr, mb.cI32(argc), tmpValBuf});
+        emitCheckTrapOrExc();
+        return mb.loadTsfgVal(tmpValBuf);
+      }
+      mb.error = "[unified-mlir-call] unresolved call target: " + e->target;
+      return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    }
     std::vector<BoxedVal> cargs;
     {
       std::vector<LocalSlot> argSlots;

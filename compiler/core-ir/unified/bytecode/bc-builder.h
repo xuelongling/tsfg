@@ -18,7 +18,7 @@
 
 namespace tsfg::unified::bc {
 
-// Exact TSFGR05B opcodes (v1/v2: 0..105, v3: 106..159).
+// Exact TSFGR05B opcodes (v1/v2: 0..105, v3: 106..172).
 enum Op : uint8_t {
   OP_NOP = 0,
   OP_FUEL = 1,
@@ -138,7 +138,7 @@ enum Op : uint8_t {
   OP_INT_WRAP = 104,
   OP_REM_DYN = 105,
 
-  // --- v3 opcodes (106..159) ---
+  // --- v3 opcodes (106..172) ---
   OP_CALL_HOT = 106,
   OP_CALL_VTABLE = 107,
   OP_ENV_NEW = 108,
@@ -205,6 +205,7 @@ enum Op : uint8_t {
   OP_BYTE_VIEW_NEW = 169,
   OP_BYTE_VIEW_RELEASE = 170,
   OP_BYTE_OP = 171,
+  OP_CALL_HOST = 172,
 };
 
 struct RawOp {
@@ -299,7 +300,7 @@ bool needsMixedNumericEq(llvm::StringRef lhsTy, llvm::StringRef rhsTy);
 uint16_t parseFnSigParamCount(llvm::StringRef sig, uint16_t fallback);
 uint16_t resolveCallbackArity(const HirExpr *cbExpr, const HirProgram &prog,
                               uint16_t defaultArity, uint16_t maxArity);
-bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, std::string &errOut);
+bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint32_t strPoolSize, std::string &errOut);
 
 struct ModuleCompiler {
   const HirProgram &prog;

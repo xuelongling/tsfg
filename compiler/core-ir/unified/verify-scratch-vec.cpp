@@ -192,6 +192,24 @@ void verifyExpr(const HirExpr *e, std::vector<HirDiagnostic> &diags) {
       pushDiag(diags, "r01-binary-invalid-op", "r01-binary",
                "invalid byte_op '" + e->op + "'", e->span);
     }
+  } else if (e->kind == "call" && llvm::StringRef(e->target).starts_with("extern:")) {
+    // Passing ScratchSpan<T> / ReadScratchSpan<T> into synchronous `declare function` host calls
+    // is non-escaping (matching frontend `scratch_escape.go`), while returning a scratch/byte view
+    // or passing the lexical ScratchArena token directly remains forbidden.
+    if (isScratchNonEscaping(e->type)) {
+      pushDiag(diags, "r03-scratch-escape", "r01-scratch",
+               "extern host function '" + (e->name.empty() ? e->target : e->name) +
+                   "' cannot return non-escaping scratch or byte view type '" + e->type + "'",
+               e->span);
+    }
+    for (const auto &a : e->args) {
+      if (a && isScratchArenaType(stripNullish(a->type))) {
+        pushDiag(diags, "r03-scratch-escape", "r01-scratch",
+                 "cannot pass lexical ScratchArena token to extern host function '" +
+                     (e->name.empty() ? e->target : e->name) + "'",
+                 a->span);
+      }
+    }
   } else if (e->kind == "elem_set" && e->receiver &&
              isReadScratchSpanType(stripNullish(e->receiver->type))) {
     pushDiag(diags, "r03-readspan-write", "r01-scratch",

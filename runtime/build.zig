@@ -45,6 +45,7 @@ pub fn build(b: *std.Build) void {
         .root_module = static_mod,
     });
     rt_static.lto = .none;
+    rt_static.bundle_compiler_rt = true;
 
     // 2. Dynamic runtime library (`tsfg_runtime.dll` + `tsfg_runtime.dll.lib` / `libtsfg_runtime.so`)
     const shared_mod = b.createModule(.{

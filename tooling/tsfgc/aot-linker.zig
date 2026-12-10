@@ -10,6 +10,7 @@ const paths = @import("paths.zig");
 const fe_mod = @import("frontend-client.zig");
 const core_mod = @import("core-ir-bridge.zig");
 const compile_run = @import("cmd-compile-run.zig");
+const pkg_mod = @import("pkg-manager.zig");
 
 pub const AotArtifact = struct {
     allocator: std.mem.Allocator,
@@ -43,6 +44,8 @@ pub const AotArtifact = struct {
 
 pub const AotCompileParams = struct {
     ts_file: ?[]const u8 = null,
+    project_root: ?[]const u8 = null,
+    package_dts: []const fe_mod.VirtualFile = &.{},
     virtual_source: ?[]const u8 = null,
     virtual_path: []const u8 = "/src/main.ts",
     target: []const u8 = rt.platform.TARGET_NAME,
@@ -90,10 +93,14 @@ pub fn compileAotArtifact(
     // 1. Frontend -> HIR (TSFGHIR2 or JSON), pipelining Core IR library load behind frontend boot
     var abs_ts: ?[]u8 = null;
     defer if (abs_ts) |p| allocator.free(p);
+    var discovered_deps: ?pkg_mod.ProjectDepsContext = null;
+    defer if (discovered_deps) |*d| d.deinit();
+
     var pending = if (params.virtual_source) |src|
         try fe.beginCompile(.{
             .root_file = params.virtual_path,
             .files = &.{.{ .path = params.virtual_path, .content = src }},
+            .package_dts = params.package_dts,
             .target = params.target,
             .prefer_binary_hir = true,
             .resolve_imports_from_disk = false,
@@ -101,9 +108,19 @@ pub fn compileAotArtifact(
     else blk: {
         const ts_p = params.ts_file orelse return error.MissingInputFile;
         abs_ts = try ju.resolvePathAlloc(allocator, io, ts_p);
+        var eff_root: ?[]const u8 = params.project_root;
+        var eff_pkg_dts: []const fe_mod.VirtualFile = params.package_dts;
+        if (eff_root == null and eff_pkg_dts.len == 0) {
+            discovered_deps = try pkg_mod.discoverEnclosingProjectDeps(allocator, io, abs_ts.?);
+            if (discovered_deps) |*d| {
+                eff_root = d.project_root;
+                eff_pkg_dts = d.virtual_files;
+            }
+        }
         break :blk try fe.beginCompile(.{
-            .project_root = std.fs.path.dirname(abs_ts.?),
+            .project_root = eff_root orelse std.fs.path.dirname(abs_ts.?),
             .root_file = abs_ts.?,
+            .package_dts = eff_pkg_dts,
             .target = params.target,
             .prefer_binary_hir = true,
             .resolve_imports_from_disk = true,

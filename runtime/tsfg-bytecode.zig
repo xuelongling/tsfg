@@ -352,6 +352,7 @@ pub const Op = enum(u8) {
     byte_view_new = 169, // dst=byte_reader|byte_writer, a=view_reg, b=is_writer(0|1)
     byte_view_release = 170, // a=cursor_reg
     byte_op = 171, // dst(or 0xFFFF), a=cursor_reg, b=arg_reg(or 0xFFFF), imm32=byte_op_code(0..38)
+    call_host = 172, // dst=ret_reg, a=arg_base, b=argc, imm32=const_pool_str idx (host fn name)
 
     // --- Internal-only predecoded superinstructions (NEVER serialized on disk!) ---
     super_add_i32_imm = 200, // fused: const_i32 + add_i32 [+ mov] (dst = a +% imm32)
@@ -475,6 +476,13 @@ pub const VerifiedModule = struct {
     pub fn findFunctionByName(self: *const VerifiedModule, name: []const u8) ?u32 {
         for (self.functions, 0..) |f, i| {
             if (f.name.len > 0 and std.mem.eql(u8, f.name, name)) return @intCast(i);
+        }
+        return null;
+    }
+
+    pub fn findExportByName(self: *const VerifiedModule, name: []const u8) ?u32 {
+        for (self.functions, 0..) |f, i| {
+            if (f.is_exported and f.name.len > 0 and std.mem.eql(u8, f.name, name)) return @intCast(i);
         }
         return null;
     }
