@@ -3,9 +3,9 @@
 # Phase 2：ECS 表达力升级与 GPU Compute v2（E5、E6）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/full-product-evolution.md](../../../../spec/full-product-evolution.md)
-状态：in_progress（`E5-FE + E6-FE` 已合入推送 `typescript` `origin/dev` @ `ed7bf049a4`；`E5-TCFG` 与 `E6-TCFG` 依赖已解锁）
-前置条件：`E5-FE + E6-FE` 已合入 `typescript` `dev`；`E1`–`E2` 后端正并行收口
-涉及仓库：`typescript`（`dev`，`E5-FE + E6-FE` 已合入 `ed7bf049a4`）、`tcfg`（`dev`）
+状态：done（Phase 2 全部切片 `E5`–`E6` 已合入推送双仓 `origin/dev`）
+前置条件：已完成（`E1`–`E6` 双仓全部合入 `dev`）
+涉及仓库：`typescript`（`dev`，`E5-FE + E6-FE` 已合入 `ed7bf049a4`）、`tcfg`（`dev`，`E5-TCFG` `eac01583b5`、`E6-TCFG` `8c55378f74`、前奏对账 `575aec16dd`）
 
 ## 1. 上游 `typescript` 前端扩展（E5-FE + E6-FE）
 
@@ -24,7 +24,7 @@
 
 - **Owner / 分支**：`e5-ecs-v2` / `feat/e5-ecs-v2`（工作树 `<worktrees-root>/e5-ecs-v2`，前置依赖 `E5-FE`）
 - **执行清单**（`E5-TCFG` 已完成并合入推送 `tcfg` `origin/dev` @ `eac01583b5`；前奏 `tsfg-prelude.{d.ts,mjs}` 随 `E1-TCFG + E2-TCFG` 一并同步）：
-  - [ ] `compiler/stdlib/tsfg-prelude.{d.ts,mjs}`：同步 `E5` + `E6` 双端前奏声明并通过 `module-graph-and-prelude-parity.test.mjs`（由已评审 `E1-TCFG + E2-TCFG` 切片合入收口）。
+  - [x] `compiler/stdlib/tsfg-prelude.{d.ts,mjs}`：已随 `575aec16dd` 同步完整 `E1`+`E2`+`E5`+`E6` 双端前奏声明并通过 `module-graph-and-prelude-parity.test.mjs`（3/3）。
   - [x] `runtime/ecs/query-filters.zig`（新建）与 `runtime/ecs/{archetype-storage.zig,query-engine.zig}`、`compiler/ecs-query-compiler.mjs`、`compiler/core-ir/unified/ecs-v2-verify.{h,cpp}`：
     - Archetype 匹配加入 `required_mask`（`Read | Write | With | Changed`）与 `excluded_mask`（`Without`），冲突图构建忽略只作存在性判定的 `With`/`Without`；
     - `DynamicColumn` 维护单调 `last_changed_tick: u64`，仅在 `Write<T>` 系统运行或 S3 `applyComponentTweaks` 写入该列时递增；`Changed<T>` 在 Chunk 级 O(1) 比对 `last_changed_tick > system_last_seen_tick` 跳过未修改 Chunk。

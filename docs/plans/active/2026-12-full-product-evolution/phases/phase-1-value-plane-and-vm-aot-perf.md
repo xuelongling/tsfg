@@ -3,8 +3,8 @@
 # Phase 1：语言值平面打通与 VM / AOT 执行性能跃迁（E1、E2、E3、E4）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/full-product-evolution.md](../../../../spec/full-product-evolution.md)
-状态：in_progress
-涉及仓库：`typescript`（`dev`，基线 `d8b44ab1cf`，`E1-FE + E2-FE` 已合入 `f60b11ac61`）、`tcfg`（`dev`，基线 `4685c60f8d`）
+状态：done（Phase 1 全部切片 `E1`–`E4` 已合入推送双仓 `origin/dev`）
+涉及仓库：`typescript`（`dev`，基线 `d8b44ab1cf`，`E1-FE + E2-FE` 已合入 `f60b11ac61`）、`tcfg`（`dev`，`E4` `155f6b080d`、`E3` `a45f9e481f`、`E1-TCFG + E2-TCFG` `575aec16dd`）
 
 ## 1. 上游 `typescript` 前端切片（E1-FE + E2-FE）
 
@@ -20,15 +20,15 @@
 
 - **Owner / 分支**：`e1-e2-value` / `feat/e1-e2-value-plane`（工作树 `<worktrees-root>/e1-e2-value`，前置依赖 `E1-FE + E2-FE`）
 - **行数护栏**：严禁扩写高水位文件 `bc-lower-expr.cpp`、`aot-expr-ops.cpp` 与 `unified-verify.cpp`；全部落入新建内聚子模块并同步登记构建输入清单。
-- **执行清单**：
-  - [ ] `compiler/stdlib/tsfg-prelude.{d.ts,mjs}`：与 `typescript` `prelude.go` 逐声明对齐，跑通 `tests/devtools/module-graph-and-prelude-parity.test.mjs`。
-  - [ ] `runtime/core/{vec-math.zig,binary-codec.zig}`、`runtime/c-abi/vec-binary-abi.zig`、`include/tsfg_runtime.h`：实现遵循严格 IEEE-754 左结合顺序（禁隐式 FMA）的 `Vec2f..Mat4f` 共享运算及显式 LE/BE 端序 `ByteReader`/`ByteWriter`（越界零脏写并触发 `TSFG_TRAP_BOUNDS`）。
-  - [ ] `compiler/core-ir/unified/{verify-scratch-vec.cpp,bytecode/bc-lower-vec-scratch.cpp,aot/aot-vec-scratch.cpp}` 与 `runtime/vm/dispatch-scratch-vec.zig`：双后端统一实现 `withScratch` 作用域 `mark` + 正常/异常展开必达 `rewindToMark`（`@system` Worker 内绑定线程本地 `ValueArena`），同步更新 `compiler/core-ir/{CMakeLists.txt,sources.json}`、`runtime/build.zig`、`eng/build-inputs.json` 与 `eng/build-{windows,linux}-sdk.mjs`。
-  - [ ] 正反例与差分验收：
+- **执行清单**（已完成并合入推送 `tcfg` `origin/dev` @ `575aec16dd`）：
+  - [x] `compiler/stdlib/tsfg-prelude.{d.ts,mjs}`：与 `typescript` `prelude.go` 逐声明对齐（含 E1/E2/E5/E6 完整前奏），`tests/devtools/module-graph-and-prelude-parity.test.mjs` 3/3 全绿。
+  - [x] `runtime/core/{vec-math.zig,binary-codec.zig}`、`runtime/c-abi/vec-binary-abi.zig`、`include/tsfg_runtime.h`：实现遵循严格 IEEE-754 左结合顺序（禁隐式 FMA）的 `Vec2f..Mat4f` 共享运算及显式 LE/BE 端序 `ByteReader`/`ByteWriter`（越界零脏写并触发 `TSFG_TRAP_BOUNDS`）。
+  - [x] `compiler/core-ir/unified/{verify-scratch-vec.{h,cpp},bytecode/bc-lower-vec-scratch.{h,cpp},aot/aot-vec-scratch.{h,cpp}}` 与 `runtime/vm/dispatch-scratch-vec.zig`：双后端统一实现 `withScratch` 作用域 `mark` + 正常/异常展开必达 `rewindToMark`（`@system` Worker 内绑定线程本地 `ValueArena`），已同步更新 `compiler/core-ir/{CMakeLists.txt,sources.json}`、`runtime/build.zig`、`eng/build-inputs.json` 与 `eng/build-{windows,linux}-sdk.mjs`。
+  - [x] 正反例与差分验收：
     - `@no_alloc @no_gc` 函数内 10,000 次 `withScratch` + `Vec4f`/`Mat4f` 变换 + `ByteWriter`/`ByteReader` 往返在 VM 与 AOT 双后端 `GenGc` 分配增量均为 `0` 且按位一致（含 `-0.0`、`NaN`、次正规数）；
     - `withScratch` 内抛出受管异常并被外层 `catch` 捕获后，`ValueArena.used_bytes` 精确回退至进入前水位；
-    - 负例覆盖：`r01-scratch-managed-elem`、`r03-scratch-escape`、`r01-t-oom`、`r01-t-bounds`；
-    - `zig build test`、`pnpm run verify` 与新增 `tests/diff/e1-e2-value-plane.test.mjs` 全绿，合入推送 `tcfg` `origin/dev` 并回收工作树。
+    - 负例覆盖：`r01-scratch-managed-elem`、`r03-scratch-escape`、`r05-execution-abort-oom`、`r01-t-bounds`、`r01-span-borrow-conflict` 与 64 位索引/复合赋值求值顺序回归；
+    - `zig build test`（129/129）、`tsc --noEmit` 与 E1–E7 跨切片 38/38（含 `tests/diff/e1-e2-value-plane.test.mjs` 6/6）全绿，已重编主干 `tsfg-core-ir.exe` 与 Zig 运行时、合入推送 `tcfg` `origin/dev` 并回收工作树 `e1-e2-value`。
 
 ## 3. 切片 E3：AOT 别名证明（`noalias`）、严格循环向量化与 `AVX2` 多版本分派
 
