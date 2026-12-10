@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Persistent stdio Content-Length JSON-RPC 2.0 LSP Client for `tsfgc lsp`.
+// Persistent stdio Content-Length JSON-RPC 2.0 LSP Client.
+// Launch order: native `tsfgc lsp` (SDK `bin/tsfgc(.exe)`) -> native `tsfg-frontend --lsp`
+// -> legacy Node `tooling/tsfgc.mjs lsp` relay (retained until the N8 SDK cutover).
 // Zero third-party npm dependencies; handles document sync, live DiagnosticCollection,
 // Hover/Definition/Completion/CodeLens providers, and exponential-backoff reconnect on crash.
 'use strict';
@@ -46,6 +48,76 @@ function resolveTsfgcSpawn(tsfgcPath, subArgs, extensionDir = __dirname) {
   }
 
   return { command: raw, args: [...subArgs] };
+}
+
+const LEGACY_SCRIPT_EXTENSIONS = new Set(['.mjs', '.cjs', '.js', '.cmd', '.bat']);
+
+function nativeExecutableName(base, platform) {
+  return platform === 'win32' ? `${base}.exe` : base;
+}
+
+function trimmedSetting(value) {
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+/**
+ * Resolve the stdio language server process for the extension.
+ *
+ * Resolution order:
+ *   1. Explicit `tsfg.tsfgcPath` (native executable -> `tsfgc lsp`; `.mjs`/`.cmd` -> legacy relay).
+ *   2. Explicit `tsfg.frontendPath` -> `tsfg-frontend --lsp`.
+ *   3. SDK `bin/tsfgc(.exe)` -> `tsfgc lsp`.
+ *   4. SDK `bin/tsfg-frontend(.exe)` -> `tsfg-frontend --lsp`.
+ *   5. `TSFG_FRONTEND_EXE` environment override -> `tsfg-frontend --lsp`.
+ *   6. Legacy Node relay (`tooling/tsfgc.mjs lsp` -> `tooling/lsp/tsfg-lsp.mjs`).
+ *
+ * @param {{
+ *   tsfgcPath?: string,
+ *   frontendPath?: string,
+ *   sdkRoot?: string,
+ *   extensionDir?: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   platform?: NodeJS.Platform,
+ *   exists?: (p: string) => boolean,
+ * }} [options]
+ * @returns {{ command: string, args: string[], mode: 'tsfgc-native' | 'frontend-native' | 'legacy-node' }}
+ */
+function resolveLspSpawn(options = {}) {
+  const platform = options.platform ?? process.platform;
+  const env = options.env ?? process.env;
+  const extensionDir = options.extensionDir ?? __dirname;
+  const sdkRoot = options.sdkRoot ?? path.resolve(extensionDir, '..', '..');
+  const exists = options.exists ?? fs.existsSync;
+
+  const configuredTsfgc = trimmedSetting(options.tsfgcPath);
+  if (configuredTsfgc && configuredTsfgc !== 'tsfgc') {
+    if (LEGACY_SCRIPT_EXTENSIONS.has(path.extname(configuredTsfgc).toLowerCase())) {
+      return { ...resolveTsfgcSpawn(configuredTsfgc, ['lsp'], extensionDir), mode: 'legacy-node' };
+    }
+    return { command: configuredTsfgc, args: ['lsp'], mode: 'tsfgc-native' };
+  }
+
+  const configuredFrontend = trimmedSetting(options.frontendPath);
+  if (configuredFrontend) {
+    return { command: configuredFrontend, args: ['--lsp'], mode: 'frontend-native' };
+  }
+
+  const sdkTsfgc = path.join(sdkRoot, 'bin', nativeExecutableName('tsfgc', platform));
+  if (exists(sdkTsfgc)) {
+    return { command: sdkTsfgc, args: ['lsp'], mode: 'tsfgc-native' };
+  }
+
+  const sdkFrontend = path.join(sdkRoot, 'bin', nativeExecutableName('tsfg-frontend', platform));
+  if (exists(sdkFrontend)) {
+    return { command: sdkFrontend, args: ['--lsp'], mode: 'frontend-native' };
+  }
+
+  const envFrontend = trimmedSetting(env.TSFG_FRONTEND_EXE);
+  if (envFrontend && exists(envFrontend)) {
+    return { command: envFrontend, args: ['--lsp'], mode: 'frontend-native' };
+  }
+
+  return { ...resolveTsfgcSpawn('tsfgc', ['lsp'], extensionDir), mode: 'legacy-node' };
 }
 
 /**
@@ -150,6 +222,8 @@ class TsfgLspClient extends EventEmitter {
    * @param {any} vscode
    * @param {{
    *   tsfgcPath?: string,
+   *   frontendPath?: string,
+   *   sdkRoot?: string,
    *   workspaceRoot?: string,
    *   enableCodeLens?: boolean,
    *   maxReconnectAttempts?: number,
@@ -164,6 +238,9 @@ class TsfgLspClient extends EventEmitter {
     super();
     this.vscode = vscode;
     this.tsfgcPath = options.tsfgcPath || 'tsfgc';
+    this.frontendPath = options.frontendPath || '';
+    this.sdkRoot = options.sdkRoot;
+    this.launch = null;
     this.workspaceRoot = options.workspaceRoot || process.cwd();
     this.enableCodeLens = options.enableCodeLens !== false;
     this.maxReconnectAttempts = options.maxReconnectAttempts ?? 5;
@@ -231,8 +308,14 @@ class TsfgLspClient extends EventEmitter {
 
   async _startInternal() {
     this._reader.reset();
-    const spec = resolveTsfgcSpawn(this.tsfgcPath, ['lsp']);
-    this._log(`spawning ${spec.command} ${spec.args.join(' ')}`);
+    const spec = resolveLspSpawn({
+      tsfgcPath: this.tsfgcPath,
+      frontendPath: this.frontendPath,
+      sdkRoot: this.sdkRoot,
+      env: this.env,
+    });
+    this.launch = spec;
+    this._log(`spawning [${spec.mode}] ${spec.command} ${spec.args.join(' ')}`);
 
     const child = spawn(spec.command, spec.args, {
       cwd: this.workspaceRoot,
@@ -696,5 +779,6 @@ module.exports = {
   JsonRpcFrameReader,
   TsfgLspClient,
   encodeJsonRpcFrame,
+  resolveLspSpawn,
   resolveTsfgcSpawn,
 };

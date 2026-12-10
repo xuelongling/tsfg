@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// VS Code Extension Entrypoint wiring persistent `tsfg-lsp`, Effect CodeLens,
+// VS Code Extension Entrypoint wiring the persistent native LSP (`tsfgc lsp` / `tsfg-frontend --lsp`), Effect CodeLens,
 // `tsfgc service --watch --timings` Status Bar Telemetry, Virtual `.tbc`/`.tmeta` Inspectors,
 // Live `.tweak.json` Webview Panel, `tsfg-dap` Debugger, and `tsfgc init`/`trace` Commands.
 'use strict';
@@ -23,6 +23,8 @@ let activeController = null;
 function resolveDefaultTsfgcPath(config) {
   const configured = config && typeof config.get === 'function' ? config.get('tsfgcPath') : null;
   if (configured && configured !== 'tsfgc') return configured;
+  const sdkNative = path.resolve(__dirname, '..', '..', 'bin', process.platform === 'win32' ? 'tsfgc.exe' : 'tsfgc');
+  if (fs.existsSync(sdkNative)) return sdkNative;
   const localMjs = path.resolve(__dirname, '..', 'tsfgc.mjs');
   if (fs.existsSync(localMjs)) return localMjs;
   const sdkCmd = path.resolve(__dirname, '..', '..', 'bin', 'tsfgc.cmd');
@@ -71,9 +73,11 @@ function activate(context, overrides = {}) {
     : null;
   if (outputChannel) context.subscriptions.push(outputChannel);
 
-  // 1. Persistent JSON-RPC 2.0 LSP Client (`tsfgc lsp`) + Providers (Hover/Def/Completion/CodeLens/Diagnostics)
+  // 1. Persistent JSON-RPC 2.0 LSP Client (`tsfgc lsp` -> `tsfg-frontend --lsp` -> legacy relay)
+  //    + Providers (Hover/Def/Completion/CodeLens/Diagnostics)
   const lspClient = new TsfgLspClient(vscode, {
-    tsfgcPath,
+    tsfgcPath: config.get('tsfgcPath') || 'tsfgc',
+    frontendPath: config.get('frontendPath') || '',
     workspaceRoot,
     enableCodeLens: config.get('lsp.enableCodeLens') !== false,
     maxReconnectAttempts: config.get('lsp.maxReconnectAttempts') ?? 5,

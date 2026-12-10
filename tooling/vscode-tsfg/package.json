@@ -107,7 +107,12 @@
         "tsfg.tsfgcPath": {
           "type": "string",
           "default": "tsfgc",
-          "description": "Path to tsfgc CLI executable, tsfgc.cmd, or tooling/tsfgc.mjs"
+          "description": "Path to the native tsfgc executable (bin/tsfgc.exe / bin/tsfgc). Legacy tsfgc.cmd or tooling/tsfgc.mjs paths use the Node relay until the zero-Node SDK cutover."
+        },
+        "tsfg.frontendPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to tsfg-frontend(.exe); when set, the language server runs `tsfg-frontend --lsp` directly over stdio"
         },
         "tsfg.hotReload.tier": {
           "type": "string",
