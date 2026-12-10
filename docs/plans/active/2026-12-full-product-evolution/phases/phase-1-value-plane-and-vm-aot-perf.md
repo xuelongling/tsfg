@@ -33,11 +33,11 @@
 ## 3. 切片 E3：AOT 别名证明（`noalias`）、严格循环向量化与 `AVX2` 多版本分派
 
 - **Owner / 分支**：`e3-aot-simd` / `feat/e3-aot-simd`（工作树 `<worktrees-root>/e3-aot-simd`，可与 `E1-FE` 并行启动）
-- **执行清单**：
-  - [ ] `compiler/core-ir/unified/aot/aot-loop-simd.{h,cpp}`（新建并登记构建清单）与 `aot-bounds-elision.cpp`：为静态证明无写冲突的 `@system` SoA 列指针与借用视图注入 LLVM `noalias` 属性；将区间边界消除扩展至任意非负有界起点 `0 <= init <= i < bound`（覆盖 `Span`、`ReadSpan`、`ScratchSpan` 与列切片）。
-  - [ ] `compiler/core-ir/unified/aot/aot-llvm-emit.cpp`：在 `-O2` 下启用严格 IEEE-754 保护（`FPOpFusion::Strict`，禁用 fast-math 重结合）的循环优化与自动向量化 Pass 链（`SROA`、`EarlyCSE`、`LICM`、`LoopRotate`、`IndVarSimplify`、`LoopVectorize`、`SLPVectorizer`）；为纯值 `@system` SoA 内核生成 `<sym>_v2`（`x86-64-v2`）与 `<sym>_avx2`（`+avx2,-fma`）双入口。
-  - [ ] `runtime/tsfg-platform.zig` 与 `runtime/ecs/isa-dispatch.zig`（新建）：启动期检测 CPUID `AVX2` 与 OS `XGETBV` YMM 支持自动分派，支持 `TSFG_FORCE_ISA=x86-64-v2` 强制回退。
-  - [ ] 验收：LLVM IR 审计确认 `@system` 热循环生成向量指令（`<4 x float>` / `<8 x float>`）且零 `fmuladd`/FMA 指令混入；同机 `VM === AOT(x86-64-v2) === AOT(avx2)` 在边界值、首个 Trap 位置与 `Semantic Fuel` 上 100% 一致；合入推送 `tcfg` `origin/dev` 并回收工作树。
+- **执行清单**（已完成并合入推送 `tcfg` `origin/dev` @ `a45f9e481f`）：
+  - [x] `compiler/core-ir/unified/aot/aot-loop-simd.{h,cpp}`、`aot-ecs-kernels.cpp`（新建并登记构建清单）与 `aot-bounds-elision.cpp`：为静态证明无写冲突的 `@system` SoA 列指针与借用视图注入 LLVM `noalias` 属性；将区间边界消除扩展至任意非负有界起点 `0 <= init <= i < bound`（覆盖 `Span`、`ReadSpan`、`ScratchSpan` 与列切片）。
+  - [x] `compiler/core-ir/unified/aot/aot-llvm-emit.cpp`：在 `-O2` 下启用严格 IEEE-754 保护（`FPOpFusion::Strict`，禁用 fast-math 重结合）的循环优化与自动向量化 Pass 链（`SROA`、`EarlyCSE`、`LICM`、`LoopRotate`、`IndVarSimplify`、`LoopVectorize`、`SLPVectorizer`）；为纯值 `@system` SoA 内核生成 `<sym>_v2`（`x86-64-v2`）与 `<sym>_avx2`（`+avx2,-fma`）双入口。
+  - [x] `runtime/tsfg-platform.zig` 与 `runtime/ecs/isa-dispatch.zig`（新建）：启动期检测 CPUID `AVX2` 与 OS `XGETBV` YMM 支持自动分派，支持 `TSFG_FORCE_ISA=x86-64-v2` 强制回退。
+  - [x] 验收：LLVM IR 与反汇编审计确认 `@system` 热循环生成向量指令（`<4 x float>` / `<8 x float>`）且零 `fmuladd`/FMA 指令混入；同机 `VM === AOT(x86-64-v2) === AOT(avx2)` 在边界值、首个 Trap 位置与 `Semantic Fuel` 上 100% 一致（`zig build test` 107/107、aot/diff/ecs/core-ir 40/40 全绿）；已重编主干 `tsfg-core-ir.exe` 与 Zig 运行时、合入推送 `tcfg` `origin/dev` 并回收工作树 `e3-aot-simd`。
 
 ## 4. 切片 E4：Zig VM 加载期预解码、超级指令融合与 `tsfgc bench`
 
