@@ -568,11 +568,33 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
             {"access", a.access},
         });
       }
-      ecsArr.push_back(llvm::json::Object{
+      auto encodeFilters = [](const std::vector<HirEcsFilterComponent> &fs) {
+        llvm::json::Array outArr;
+        for (const auto &f : fs) {
+          llvm::json::Object fo{{"component", f.component}};
+          if (!f.componentId.empty()) fo["componentId"] = f.componentId;
+          outArr.push_back(std::move(fo));
+        }
+        return outArr;
+      };
+      llvm::json::Object sysObj{
           {"name", hf.ecsSystem->name},
           {"functionId", hf.id},
           {"accesses", std::move(acc)},
-      });
+      };
+      if (!hf.ecsSystem->commandParam.empty()) {
+        sysObj["commandParam"] = hf.ecsSystem->commandParam;
+      }
+      if (!hf.ecsSystem->withComponents.empty()) {
+        sysObj["withComponents"] = encodeFilters(hf.ecsSystem->withComponents);
+      }
+      if (!hf.ecsSystem->withoutComponents.empty()) {
+        sysObj["withoutComponents"] = encodeFilters(hf.ecsSystem->withoutComponents);
+      }
+      if (!hf.ecsSystem->changedComponents.empty()) {
+        sysObj["changedComponents"] = encodeFilters(hf.ecsSystem->changedComponents);
+      }
+      ecsArr.push_back(std::move(sysObj));
     }
     if (hf.gpuKernel) {
       llvm::json::Array binds;

@@ -38,6 +38,7 @@ pub const ComponentFieldTweak = struct {
 pub const TweakTxStats = struct {
     applied_count: usize = 0,
     locked_columns: usize = 0,
+    change_tick: u64 = 0,
 };
 
 pub fn tweakErrorCode(err: EcsError) []const u8 {
@@ -315,7 +316,9 @@ pub fn applyComponentTweaksWithStats(
         pw.typed_value = try coerceTweakValue(pw.kind, pw.raw_value);
     }
 
-    // Phase B: Atomic dual-layer commit (16-byte-aligned SoA field_buffers + packed AoS col.data).
+    // Phase B: Atomic dual-layer commit (16-byte-aligned SoA field_buffers + packed AoS col.data)
+    // and monotonic per-column change_tick advancement (only after Phase A validation succeeds!).
+    const tweak_tick = world.nextTick();
     for (pending) |pw| {
         var tmp: [8]u8 = undefined;
         const fsz = encodeFieldValueBytes(pw.typed_value, &tmp);
@@ -324,10 +327,14 @@ pub fn applyComponentTweaksWithStats(
         @memcpy(fb[foff .. foff + fsz], tmp[0..fsz]);
         pw.col.syncRowToPacked(pw.row);
     }
+    for (unique_locks) |lt| {
+        lt.col.markChanged(tweak_tick);
+    }
 
     return .{
         .applied_count = pending.len,
         .locked_columns = unique_count,
+        .change_tick = tweak_tick,
     };
 }
 

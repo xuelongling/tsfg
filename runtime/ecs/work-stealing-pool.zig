@@ -8,6 +8,7 @@ pub const ValueArena = values.ValueArena;
 pub const DEFAULT_WORKER_SCRATCH_BYTES: usize = 64 * 1024;
 
 threadlocal var tls_current_worker_arena: ?*ValueArena = null;
+threadlocal var tls_current_worker_id: usize = 0;
 
 pub const CancelToken = struct {
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -235,6 +236,10 @@ pub const PersistentThreadPool = struct {
         return tls_current_worker_arena;
     }
 
+    pub fn currentWorkerId() usize {
+        return tls_current_worker_id;
+    }
+
     pub fn getWorkerThreadId(self: *const PersistentThreadPool, worker_idx: usize) u32 {
         if (worker_idx >= 32) return 0;
         return self.worker_thread_ids[worker_idx].load(.acquire);
@@ -246,8 +251,13 @@ pub const PersistentThreadPool = struct {
         if (id >= n_active) return;
         const arena = &self.worker_arenas[id];
         const prev_tls = tls_current_worker_arena;
+        const prev_wid = tls_current_worker_id;
         tls_current_worker_arena = arena;
-        defer tls_current_worker_arena = prev_tls;
+        tls_current_worker_id = id;
+        defer {
+            tls_current_worker_arena = prev_tls;
+            tls_current_worker_id = prev_wid;
+        }
         while (true) {
             if (self.failed.load(.acquire)) return;
             if (self.current_cancel) |ct| {
@@ -338,8 +348,13 @@ pub const PersistentThreadPool = struct {
             var stats = JobStats{ .distinct_workers = 1, .deterministic = true };
             const arena = &self.worker_arenas[0];
             const prev_tls = tls_current_worker_arena;
+            const prev_wid = tls_current_worker_id;
             tls_current_worker_arena = arena;
-            defer tls_current_worker_arena = prev_tls;
+            tls_current_worker_id = 0;
+            defer {
+                tls_current_worker_arena = prev_tls;
+                tls_current_worker_id = prev_wid;
+            }
             for (0..task_count) |i| {
                 if (cancel_token) |ct| {
                     if (ct.isCancelled()) {

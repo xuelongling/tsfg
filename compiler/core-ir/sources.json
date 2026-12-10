@@ -23,7 +23,8 @@
       "unified/bytecode/bc-lower-array.cpp",
       "unified/bytecode/bc-lower-builtins.cpp",
       "unified/bytecode/bc-lower-expr.cpp",
-      "unified/bytecode/bc-lower-stmt.cpp"
+      "unified/bytecode/bc-lower-stmt.cpp",
+      "unified/ecs-v2-verify.cpp"
     ],
     "headers": [
       "unified-bytecode.h",
@@ -36,7 +37,8 @@
       "unified/aot/aot-dialect.h",
       "unified/aot/aot-loop-simd.h",
       "unified/aot/aot-module-ctx.h",
-      "unified/bytecode/bc-builder.h"
+      "unified/bytecode/bc-builder.h",
+      "unified/ecs-v2-verify.h"
     ],
     "externalHeaders": []
   },

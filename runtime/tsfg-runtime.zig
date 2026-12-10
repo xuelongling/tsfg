@@ -17,6 +17,11 @@ pub const profiler = @import("tsfg-profiler.zig");
 
 const c_eng = @import("c-abi/engine.zig");
 const c_coll = @import("c-abi/collections.zig");
+pub const c_ecs = @import("c-abi/ecs-abi.zig");
+
+comptime {
+    _ = c_ecs;
+}
 
 pub const ABI_VERSION = c_eng.ABI_VERSION;
 pub const TsfgVal = c_eng.TsfgVal;

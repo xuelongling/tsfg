@@ -285,6 +285,11 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
         for (alloc_i32s.items) |p| allocator.free(p);
         alloc_i32s.deinit(allocator);
     }
+    var alloc_filters: std.ArrayListUnmanaged([]u32) = .empty;
+    defer {
+        for (alloc_filters.items) |f| allocator.free(f);
+        alloc_filters.deinit(allocator);
+    }
 
     if (root.get("systems")) |syss_v| {
         if (syss_v != .array) return error.InvalidManifest;
@@ -372,12 +377,22 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
                 break :blk .{ .bytecode_ops = ops };
             };
 
+            const with_ids = try ecs.parseFilterComponentIdsJson(allocator, &world, so, "withComponents");
+            if (with_ids.len > 0) try alloc_filters.append(allocator, with_ids);
+            const without_ids = try ecs.parseFilterComponentIdsJson(allocator, &world, so, "withoutComponents");
+            if (without_ids.len > 0) try alloc_filters.append(allocator, without_ids);
+            const changed_ids = try ecs.parseFilterComponentIdsJson(allocator, &world, so, "changedComponents");
+            if (changed_ids.len > 0) try alloc_filters.append(allocator, changed_ids);
+
             try sys_descs.append(allocator, .{
                 .name = sname,
                 .accesses = accs,
                 .kernel = kernel,
                 .params_f32 = pf32,
                 .params_i32 = pi32,
+                .with_components = with_ids,
+                .without_components = without_ids,
+                .changed_components = changed_ids,
             });
         }
     }
@@ -388,6 +403,8 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
     const pool = try ecs.PersistentThreadPool.createWithMode(allocator, workers, deterministic);
     defer pool.deinit();
 
+    var total_chunks: usize = 0;
+    var total_skipped: usize = 0;
     var total_tasks: usize = 0;
     var total_stolen: usize = 0;
     var used_simd = false;
@@ -397,6 +414,8 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
 
     for (0..steps) |_| {
         const st = try ecs.executeSchedule(&world, pool, &schedule, null);
+        total_chunks += st.chunks_processed;
+        total_skipped += st.chunks_skipped_unchanged;
         total_tasks += st.tasks_completed;
         total_stolen += st.tasks_stolen;
         if (st.used_simd) used_simd = true;
@@ -407,6 +426,9 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
             break;
         }
     }
+
+    const digest_hex = ecs.formatDigestHex(ecs.computeWorldStateDigest(&world));
+    const soa_mismatches = ecs.countSoaPackedMismatches(&world);
 
     var snapshot_roundtrip_ok = false;
     if (verify_snapshot) {
@@ -438,9 +460,14 @@ fn runManifestMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const
     }
     try out.print(
         allocator,
-        "],\"conflictCount\":{d},\"tasksCompleted\":{d},\"tasksStolen\":{d},\"threadsSpawned\":{d},\"poolDispatches\":{d},\"deterministic\":{},\"usedSimd\":{},\"activeIsa\":\"{s}\",\"trapped\":{},\"firstTrapSystem\":{d},\"firstTrapRow\":{d},\"snapshotRoundtripOk\":{},\"entities\":[",
+        "],\"conflictCount\":{d},\"chunksProcessed\":{d},\"chunksSkippedUnchanged\":{d},\"changeTick\":{d},\"worldDigestSha256\":\"sha256:{s}\",\"soaPackedMismatches\":{d},\"tasksCompleted\":{d},\"tasksStolen\":{d},\"threadsSpawned\":{d},\"poolDispatches\":{d},\"deterministic\":{},\"usedSimd\":{},\"activeIsa\":\"{s}\",\"trapped\":{},\"firstTrapSystem\":{d},\"firstTrapRow\":{d},\"snapshotRoundtripOk\":{},\"entities\":[",
         .{
             schedule.conflicts.len,
+            total_chunks,
+            total_skipped,
+            world.currentTick(),
+            digest_hex,
+            soa_mismatches,
             total_tasks,
             total_stolen,
             pool.getSpawnedThreadCount(),

@@ -29,6 +29,9 @@ const REQUIRED_RUNTIME_VM_SOURCES = [
   'runtime/vm/dispatch-super.zig',
   'runtime/vm/predecode.zig',
   'runtime/vm/superinstructions.zig',
+  'runtime/ecs/query-filters.zig',
+  'runtime/ecs/command-buffer.zig',
+  'runtime/c-abi/ecs-abi.zig',
 ];
 
 const REQUIRED_SDK_TOOLING_FILES = [

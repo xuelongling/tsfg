@@ -9,6 +9,8 @@ pub const archetype_storage = @import("ecs/archetype-storage.zig");
 pub const tweak_tx = @import("ecs/tweak-tx.zig");
 pub const work_stealing_pool = @import("ecs/work-stealing-pool.zig");
 pub const isa_dispatch = @import("ecs/isa-dispatch.zig");
+pub const query_filters = @import("ecs/query-filters.zig");
+pub const command_buffer = @import("ecs/command-buffer.zig");
 pub const query_engine = @import("ecs/query-engine.zig");
 
 // Core types & legacy fixed-schema ECS world
@@ -73,6 +75,24 @@ pub const buildConflictGraphSchedule = query_engine.buildConflictGraphSchedule;
 pub const executeChunkBatchOps = query_engine.executeChunkBatchOps;
 pub const executeSchedule = query_engine.executeSchedule;
 
+// E5 query filters, change-tick tracking, and deterministic CommandBuffer
+pub const QueryFilter = query_filters.QueryFilter;
+pub const FilteredQueryStats = query_filters.FilteredQueryStats;
+pub const queryFilteredChunks = query_filters.queryFilteredChunks;
+pub const SystemTickTracker = query_filters.SystemTickTracker;
+pub const parseFilterComponentIdsJson = query_filters.parseFilterComponentIdsJson;
+pub const PENDING_HANDLE_GENERATION = command_buffer.PENDING_HANDLE_GENERATION;
+pub const CommandKey = command_buffer.CommandKey;
+pub const CommandKind = command_buffer.CommandKind;
+pub const ComponentPayload = command_buffer.ComponentPayload;
+pub const CommandReplayStats = command_buffer.CommandReplayStats;
+pub const WorkerCommandBuffer = command_buffer.WorkerCommandBuffer;
+pub const ChunkCommandRecorder = command_buffer.ChunkCommandRecorder;
+pub const WaveCommandQueue = command_buffer.WaveCommandQueue;
+pub const computeWorldStateDigest = command_buffer.computeWorldStateDigest;
+pub const formatDigestHex = command_buffer.formatDigestHex;
+pub const countSoaPackedMismatches = command_buffer.countSoaPackedMismatches;
+
 pub const IsaTier = isa_dispatch.IsaTier;
 pub const IsaProbeResult = isa_dispatch.IsaProbeResult;
 pub const ResolvedKernelSymbol = isa_dispatch.ResolvedKernelSymbol;
@@ -87,4 +107,5 @@ pub const resolveKernelSymbolForIsa = isa_dispatch.resolveKernelSymbolForIsa;
 test {
     _ = @import("ecs/isa-dispatch.zig");
     _ = @import("ecs/tests.zig");
+    _ = @import("ecs/tests-e5.zig");
 }
