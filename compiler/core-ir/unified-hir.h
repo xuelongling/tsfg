@@ -198,10 +198,21 @@ struct HirGpuBinding {
   std::string elementType;
 };
 
+struct HirGpuWorkgroupShared {
+  std::string name;
+  std::string elementType;
+  int32_t count = 0;
+  int32_t byteSize = 0;
+  HirSpan span;
+};
+
 struct HirGpuKernel {
   std::string name;
   int32_t workgroupSize = 1;
+  std::array<int32_t, 3> workgroupDims = {1, 1, 1};
   std::vector<HirGpuBinding> bindings;
+  std::vector<HirGpuWorkgroupShared> sharedBuffers;
+  int32_t totalSharedBytes = 0;
 };
 
 struct HirFunction {
@@ -295,6 +306,8 @@ bool isStringViewType(llvm::StringRef t);
 bool isStorageReadBufferType(llvm::StringRef t);
 bool isStorageBufferType(llvm::StringRef t);
 bool isUniformBufferType(llvm::StringRef t);
+bool isWorkgroupSharedType(llvm::StringRef t);
+bool isSimdMathValueType(llvm::StringRef t);
 bool isMapType(llvm::StringRef t);
 bool isSetType(llvm::StringRef t);
 bool isHandleType(llvm::StringRef t);

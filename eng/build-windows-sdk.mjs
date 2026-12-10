@@ -79,6 +79,8 @@ const REQUIRED_RUNTIME_VM_SOURCES = [
   'runtime/vm/dispatch-super.zig',
   'runtime/vm/predecode.zig',
   'runtime/vm/superinstructions.zig',
+  'runtime/gpu/shared-atomics.zig',
+  'runtime/gpu/ecs-gpu-bridge.zig',
 ];
 
 const REQUIRED_SDK_TOOLING_FILES = [

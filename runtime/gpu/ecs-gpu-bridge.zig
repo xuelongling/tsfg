@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: MIT
+//! E6 Zero-Glue `DynamicEcsWorld` SoA <-> Multi-Pass Vulkan Compute Pipeline Bridge.
+//! Batch-gathers matching Archetype SoA `field_buffers` into Vulkan `StorageBuffer`s,
+//! dispatches ordered multi-pass Vulkan Compute Pipelines with explicit `VkBufferMemoryBarrier`s,
+//! stages all GPU readbacks before touching host memory, and atomically commits dual-layer
+//! writeback (SoA `field_buffers` + packed AoS `col.data` + optional `last_changed_tick`)
+//! with guaranteed zero-partial-write rollback on OOM, `DeviceLost`, or borrow conflicts.
+const std = @import("std");
+const ecs_legacy = @import("../ecs/legacy-world.zig");
+const ecs_storage = @import("../ecs/archetype-storage.zig");
+const types = @import("types.zig");
+const pipeline_mod = @import("pipeline.zig");
+const dispatch = @import("compute-dispatch.zig");
+const shared_atomics = @import("shared-atomics.zig");
+
+const GpuError = types.GpuError;
+const GpuBuffer = types.GpuBuffer;
+const BoundBuffer = types.BoundBuffer;
+const KernelVersion = types.KernelVersion;
+const MAX_KERNEL_BINDINGS = types.MAX_KERNEL_BINDINGS;
+const VulkanGpuDevice = dispatch.VulkanGpuDevice;
+const ComputePassDesc = shared_atomics.ComputePassDesc;
+const MAX_MULTI_PASS_COUNT = shared_atomics.MAX_MULTI_PASS_COUNT;
+
+const EcsError = ecs_legacy.EcsError;
+const DynamicEcsWorld = ecs_storage.DynamicEcsWorld;
+const DynamicChunk = ecs_storage.DynamicChunk;
+const DynamicColumn = ecs_storage.DynamicColumn;
+
+pub const BridgeError = GpuError || EcsError;
+
+pub const ColumnAccessMode = enum(u8) {
+    read_only = 0,
+    read_write = 1,
+    write_only = 2,
+
+    pub fn isWritable(self: ColumnAccessMode) bool {
+        return self == .read_write or self == .write_only;
+    }
+};
+
+pub const EcsColumnSlot = struct {
+    comp_id: u32,
+    field_idx: usize,
+    access: ColumnAccessMode,
+};
+
+pub const PassBufferSource = union(enum) {
+    ecs_column: usize,
+    aux_buffer: GpuBuffer,
+};
+
+pub const EcsPassBinding = struct {
+    binding: u32,
+    source: PassBufferSource,
+};
+
+pub const EcsGpuPass = struct {
+    kernel: *KernelVersion,
+    bindings: []const EcsPassBinding,
+    /// When null, dispatches 1D `ceil_div(total_entities, kernel.workgroup_size[0])`.
+    groups: ?[3]u32 = null,
+    push_constants: []const u8 = &.{},
+};
+
+pub const EcsGpuBridgeOptions = struct {
+    /// Deterministic fault-injection hook for testing zero-partial-write rollback right before host commit.
+    inject_device_loss_before_commit: bool = false,
+};
+
+pub const EcsGpuBridgeStats = struct {
+    entities_processed: usize = 0,
+    chunks_processed: usize = 0,
+    columns_uploaded: usize = 0,
+    columns_written_back: usize = 0,
+    passes_executed: u32 = 0,
+    barriers_emitted: u32 = 0,
+    change_tick_updated: bool = false,
+};
+
+const ChunkRef = struct {
+    arch_idx: usize,
+    chunk_idx: usize,
+    chunk: *DynamicChunk,
+};
+
+const ColumnLock = struct {
+    comp_id: u32,
+    arch_idx: usize,
+    chunk_idx: usize,
+    col: *DynamicColumn,
+    write: bool,
+
+    fn lessThan(_: void, a: ColumnLock, b: ColumnLock) bool {
+        if (a.comp_id != b.comp_id) return a.comp_id < b.comp_id;
+        if (a.arch_idx != b.arch_idx) return a.arch_idx < b.arch_idx;
+        if (a.chunk_idx != b.chunk_idx) return a.chunk_idx < b.chunk_idx;
+        // Place write locks before read locks for the same column so deduplication keeps write.
+        return a.write and !b.write;
+    }
+
+    fn sameColumn(a: ColumnLock, b: ColumnLock) bool {
+        return a.comp_id == b.comp_id and a.arch_idx == b.arch_idx and a.chunk_idx == b.chunk_idx;
+    }
+};
+
+fn advanceWorldTickIfPresent(world: *DynamicEcsWorld) ?u64 {
+    if (@hasDecl(DynamicEcsWorld, "nextTick")) {
+        return world.nextTick();
+    }
+    if (@hasField(DynamicEcsWorld, "current_tick")) {
+        world.current_tick += 1;
+        return world.current_tick;
+    }
+    return null;
+}
+
+fn markColumnChangedTickIfPresent(col: *DynamicColumn, tick: ?u64) bool {
+    if (@hasField(DynamicColumn, "last_changed_tick")) {
+        if (tick) |t| {
+            col.last_changed_tick = t;
+            return true;
+        }
+        col.last_changed_tick += 1;
+        return true;
+    }
+    return false;
+}
+
+/// Execute a multi-pass Vulkan compute pipeline directly over `DynamicEcsWorld` SoA field columns.
+/// Guarantees transactional all-or-nothing dual-layer host writeback (SoA `field_buffers` + packed
+/// AoS `col.data` + optional `last_changed_tick`): any OOM, `DeviceLost`, layout error, or
+/// `BorrowConflict` leaves host ECS memory 100% untouched.
+pub fn executeEcsMultiPassPipeline(
+    allocator: std.mem.Allocator,
+    dev: *VulkanGpuDevice,
+    world: *DynamicEcsWorld,
+    required_mask: u64,
+    excluded_mask: u64,
+    column_slots: []const EcsColumnSlot,
+    passes: []const EcsGpuPass,
+    opts: EcsGpuBridgeOptions,
+) BridgeError!EcsGpuBridgeStats {
+    if (dev.device_lost) return error.DeviceLost;
+    if (required_mask == 0 or column_slots.len == 0) return error.InvalidLayout;
+    if (passes.len == 0 or passes.len > MAX_MULTI_PASS_COUNT) return error.InvalidLayout;
+
+    // 1. Validate column slots and pass binding references.
+    const slot_elem_sizes = allocator.alloc(usize, column_slots.len) catch return error.OutOfMemory;
+    defer allocator.free(slot_elem_sizes);
+
+    for (column_slots, 0..) |slot, si| {
+        const schema = world.getSchema(slot.comp_id) orelse return error.UnknownComponent;
+        if (slot.field_idx >= schema.fields.len) return error.FieldOutOfBounds;
+        if ((required_mask & DynamicEcsWorld.maskFor(slot.comp_id)) == 0) return error.ComponentMissing;
+        for (column_slots[0..si]) |prev| {
+            if (prev.comp_id == slot.comp_id and prev.field_idx == slot.field_idx and
+                (prev.access.isWritable() or slot.access.isWritable()))
+            {
+                return error.BorrowConflict;
+            }
+        }
+        slot_elem_sizes[si] = schema.fields[slot.field_idx].kind.byteSize();
+    }
+    for (passes) |p| {
+        if (p.bindings.len == 0 or p.bindings.len > MAX_KERNEL_BINDINGS) return error.InvalidLayout;
+        for (p.bindings) |pb| {
+            switch (pb.source) {
+                .ecs_column => |ci| if (ci >= column_slots.len) return error.InvalidLayout,
+                .aux_buffer => |ab| if (ab.buffer == 0) return error.InvalidBufferRange,
+            }
+        }
+    }
+
+    // 2. Collect all matching chunks across archetypes.
+    var matched_chunks: std.ArrayListUnmanaged(ChunkRef) = .empty;
+    defer matched_chunks.deinit(allocator);
+    var total_entities: usize = 0;
+
+    for (world.archetypes.items, 0..) |arch, ai| {
+        if ((arch.mask & required_mask) != required_mask) continue;
+        if ((arch.mask & excluded_mask) != 0) continue;
+        for (arch.chunks.items, 0..) |chunk, ci| {
+            if (chunk.len == 0) continue;
+            matched_chunks.append(allocator, .{ .arch_idx = ai, .chunk_idx = ci, .chunk = chunk }) catch return error.OutOfMemory;
+            total_entities += chunk.len;
+        }
+    }
+    if (total_entities == 0) return .{};
+
+    // 3. Build canonical deduplicated lock set across `(comp_id, arch_idx, chunk_idx)` and acquire borrows.
+    var locks: std.ArrayListUnmanaged(ColumnLock) = .empty;
+    defer locks.deinit(allocator);
+    for (matched_chunks.items) |cref| {
+        for (column_slots) |slot| {
+            const col = cref.chunk.findColumn(slot.comp_id) orelse return error.ComponentMissing;
+            if (slot.field_idx >= col.field_buffers.len) return error.FieldOutOfBounds;
+            locks.append(allocator, .{
+                .comp_id = slot.comp_id,
+                .arch_idx = cref.arch_idx,
+                .chunk_idx = cref.chunk_idx,
+                .col = col,
+                .write = slot.access.isWritable(),
+            }) catch return error.OutOfMemory;
+        }
+    }
+    std.mem.sort(ColumnLock, locks.items, {}, ColumnLock.lessThan);
+    var unique_lock_count: usize = 0;
+    for (locks.items) |lk| {
+        if (unique_lock_count == 0 or !ColumnLock.sameColumn(locks.items[unique_lock_count - 1], lk)) {
+            locks.items[unique_lock_count] = lk;
+            unique_lock_count += 1;
+        } else if (lk.write) {
+            locks.items[unique_lock_count - 1].write = true;
+        }
+    }
+    const active_locks = locks.items[0..unique_lock_count];
+
+    var acquired: usize = 0;
+    defer {
+        for (active_locks[0..acquired]) |lk| {
+            if (lk.write) lk.col.releaseWrite() else lk.col.releaseRead();
+        }
+    }
+    for (active_locks) |lk| {
+        if (lk.write) {
+            try lk.col.acquireWrite();
+        } else {
+            try lk.col.acquireRead();
+        }
+        acquired += 1;
+    }
+
+    // 4. Allocate Vulkan StorageBuffers and upload gathered contiguous SoA column batches.
+    const gpu_bufs = allocator.alloc(GpuBuffer, column_slots.len) catch return error.OutOfMemory;
+    @memset(gpu_bufs, .{});
+    defer {
+        for (gpu_bufs) |*gb| {
+            if (gb.buffer != 0) dev.destroyBuffer(gb);
+        }
+        allocator.free(gpu_bufs);
+    }
+
+    var columns_uploaded: usize = 0;
+    for (column_slots, 0..) |slot, si| {
+        const esz = slot_elem_sizes[si];
+        const total_bytes = total_entities * esz;
+        const buf_bytes = @max(total_bytes, 4);
+        gpu_bufs[si] = try dev.createBuffer(buf_bytes);
+
+        const stage = allocator.alloc(u8, buf_bytes) catch return error.OutOfMemory;
+        defer allocator.free(stage);
+        @memset(stage, 0);
+
+        if (slot.access != .write_only) {
+            var cursor: usize = 0;
+            for (matched_chunks.items) |cref| {
+                const col = cref.chunk.findColumn(slot.comp_id).?;
+                const chunk_bytes = cref.chunk.len * esz;
+                @memcpy(stage[cursor .. cursor + chunk_bytes], col.field_buffers[slot.field_idx][0..chunk_bytes]);
+                cursor += chunk_bytes;
+            }
+            columns_uploaded += 1;
+        }
+        try dev.uploadBytes(gpu_bufs[si], stage);
+    }
+
+    // 5. Build multi-pass compute descriptors and dispatch with explicit VkBufferMemoryBarriers.
+    var bound_storage: [MAX_MULTI_PASS_COUNT][MAX_KERNEL_BINDINGS]BoundBuffer = undefined;
+    var pass_descs: [MAX_MULTI_PASS_COUNT]ComputePassDesc = undefined;
+    for (passes, 0..) |p, pi| {
+        for (p.bindings, 0..) |pb, bi| {
+            const buf = switch (pb.source) {
+                .ecs_column => |ci| gpu_bufs[ci],
+                .aux_buffer => |ab| ab,
+            };
+            bound_storage[pi][bi] = .{ .binding = pb.binding, .buffer = buf };
+        }
+        const groups = if (p.groups) |g| g else try shared_atomics.computeDispatchGroups3D(
+            .{ @intCast(total_entities), 1, 1 },
+            p.kernel.workgroup_size,
+        );
+        pass_descs[pi] = .{
+            .kernel = p.kernel,
+            .bound_buffers = bound_storage[pi][0..p.bindings.len],
+            .groups = groups,
+            .push_constants = p.push_constants,
+        };
+    }
+
+    const mp_stats = try shared_atomics.dispatchMultiPass(dev, pass_descs[0..passes.len]);
+
+    // 6. Staged GPU -> Host readback into temporary buffers BEFORE mutating ANY host ECS bytes!
+    const staged_downloads = allocator.alloc(?[]u8, column_slots.len) catch return error.OutOfMemory;
+    @memset(staged_downloads, null);
+    defer {
+        for (staged_downloads) |ms| {
+            if (ms) |buf| allocator.free(buf);
+        }
+        allocator.free(staged_downloads);
+    }
+
+    var writable_count: usize = 0;
+    for (column_slots, 0..) |slot, si| {
+        if (!slot.access.isWritable()) continue;
+        const total_bytes = total_entities * slot_elem_sizes[si];
+        const tmp = allocator.alloc(u8, total_bytes) catch return error.OutOfMemory;
+        staged_downloads[si] = tmp;
+        try dev.downloadBytes(gpu_bufs[si], tmp);
+        writable_count += 1;
+    }
+
+    if (opts.inject_device_loss_before_commit) {
+        dev.simulateDeviceLost();
+        return error.DeviceLost;
+    }
+
+    // 7. Infallible atomic dual-layer commit: scatter SoA field_buffers + refresh packed AoS + tick.
+    const commit_tick: ?u64 = if (writable_count > 0) advanceWorldTickIfPresent(world) else null;
+    var tick_updated = false;
+
+    for (column_slots, 0..) |slot, si| {
+        if (!slot.access.isWritable()) continue;
+        const src = staged_downloads[si].?;
+        const esz = slot_elem_sizes[si];
+        var cursor: usize = 0;
+        for (matched_chunks.items) |cref| {
+            const col = cref.chunk.findColumn(slot.comp_id).?;
+            const chunk_bytes = cref.chunk.len * esz;
+            @memcpy(col.field_buffers[slot.field_idx][0..chunk_bytes], src[cursor .. cursor + chunk_bytes]);
+            cursor += chunk_bytes;
+        }
+    }
+
+    // Refresh packed AoS mirror (`col.data`) and `last_changed_tick` once per written column.
+    for (active_locks) |lk| {
+        if (!lk.write) continue;
+        const chunk = world.archetypes.items[lk.arch_idx].chunks.items[lk.chunk_idx];
+        lk.col.syncAllToPacked(chunk.len);
+        if (markColumnChangedTickIfPresent(lk.col, commit_tick)) {
+            tick_updated = true;
+        }
+    }
+
+    return .{
+        .entities_processed = total_entities,
+        .chunks_processed = matched_chunks.items.len,
+        .columns_uploaded = columns_uploaded,
+        .columns_written_back = writable_count,
+        .passes_executed = mp_stats.passes_executed,
+        .barriers_emitted = mp_stats.barriers_emitted,
+        .change_tick_updated = tick_updated,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Embedded Unit Tests (Multi-Pass Pos/Vel Dual-Layer Sync & OOM / DeviceLost Rollback)
+// ---------------------------------------------------------------------------
+
+/// Emit a SPIR-V 1.3 compute shader:
+///   if (gid < count) dst[gid] = dst[gid] + src[gid] * scale; (or dst[gid] = dst[gid] + scale when add_const)
+fn emitEcsTestSpirv(allocator: std.mem.Allocator, elem_count: u32, wg_x: u32, scale_val: f32, add_const_only: bool) ![]u8 {
+    var words: std.ArrayListUnmanaged(u32) = .empty;
+    errdefer words.deinit(allocator);
+    const ins = struct {
+        fn push(alloc: std.mem.Allocator, w: *std.ArrayListUnmanaged(u32), op: u16, ops: []const u32) !void {
+            const wc: u32 = @intCast(1 + ops.len);
+            try w.append(alloc, (wc << 16) | op);
+            try w.appendSlice(alloc, ops);
+        }
+    }.push;
+
+    const ID_FN: u32 = 1;
+    const ID_VOID: u32 = 2;
+    const ID_FN_TY: u32 = 3;
+    const ID_U32: u32 = 4;
+    const ID_I32: u32 = 5;
+    const ID_F32: u32 = 6;
+    const ID_BOOL: u32 = 7;
+    const ID_V3U32: u32 = 8;
+    const ID_PTR_IN_V3U32: u32 = 9;
+    const ID_PTR_IN_U32: u32 = 10;
+    const ID_ARR_F32: u32 = 11;
+    const ID_SB_STRUCT: u32 = 12;
+    const ID_PTR_SB_STRUCT: u32 = 13;
+    const ID_PTR_SB_F32: u32 = 14;
+    const ID_C0_U32: u32 = 15;
+    const ID_C0_I32: u32 = 16;
+    const ID_C_COUNT: u32 = 17;
+    const ID_C_SCALE: u32 = 18;
+    const ID_GL_GID: u32 = 19;
+    const ID_VAR_DST: u32 = 20;
+    const ID_VAR_SRC: u32 = 21;
+    const ID_ENTRY: u32 = 22;
+    const ID_GID_PTR: u32 = 23;
+    const ID_GID: u32 = 24;
+    const ID_IN_BOUNDS: u32 = 25;
+    const ID_BODY: u32 = 26;
+    const ID_MERGE: u32 = 27;
+    const ID_P_DST: u32 = 28;
+    const ID_P_SRC: u32 = 29;
+    const ID_V_DST: u32 = 30;
+    const ID_V_SRC: u32 = 31;
+    const ID_STEP: u32 = 32;
+    const ID_RES: u32 = 33;
+    const BOUND: u32 = 34;
+
+    try words.appendSlice(allocator, &.{ 0x07230203, 0x00010300, 0, BOUND, 0 });
+    try ins(allocator, &words, 17, &.{1});
+    try ins(allocator, &words, 14, &.{ 0, 1 });
+    try ins(allocator, &words, 15, &.{ 5, ID_FN, 0x6e69616d, 0, ID_GL_GID });
+    try ins(allocator, &words, 16, &.{ ID_FN, 17, wg_x, 1, 1 });
+
+    try ins(allocator, &words, 71, &.{ ID_GL_GID, 11, 28 });
+    try ins(allocator, &words, 71, &.{ ID_ARR_F32, 6, 4 });
+    try ins(allocator, &words, 71, &.{ ID_SB_STRUCT, 2 });
+    try ins(allocator, &words, 72, &.{ ID_SB_STRUCT, 0, 35, 0 });
+    try ins(allocator, &words, 71, &.{ ID_VAR_DST, 34, 0 });
+    try ins(allocator, &words, 71, &.{ ID_VAR_DST, 33, 0 });
+    if (!add_const_only) {
+        try ins(allocator, &words, 71, &.{ ID_VAR_SRC, 34, 0 });
+        try ins(allocator, &words, 71, &.{ ID_VAR_SRC, 33, 1 });
+        try ins(allocator, &words, 71, &.{ ID_VAR_SRC, 24 }); // NonWritable
+    }
+
+    try ins(allocator, &words, 19, &.{ID_VOID});
+    try ins(allocator, &words, 33, &.{ ID_FN_TY, ID_VOID });
+    try ins(allocator, &words, 21, &.{ ID_U32, 32, 0 });
+    try ins(allocator, &words, 21, &.{ ID_I32, 32, 1 });
+    try ins(allocator, &words, 22, &.{ ID_F32, 32 });
+    try ins(allocator, &words, 20, &.{ID_BOOL});
+    try ins(allocator, &words, 23, &.{ ID_V3U32, ID_U32, 3 });
+    try ins(allocator, &words, 32, &.{ ID_PTR_IN_V3U32, 1, ID_V3U32 });
+    try ins(allocator, &words, 32, &.{ ID_PTR_IN_U32, 1, ID_U32 });
+    try ins(allocator, &words, 29, &.{ ID_ARR_F32, ID_F32 });
+    try ins(allocator, &words, 30, &.{ ID_SB_STRUCT, ID_ARR_F32 });
+    try ins(allocator, &words, 32, &.{ ID_PTR_SB_STRUCT, 12, ID_SB_STRUCT });
+    try ins(allocator, &words, 32, &.{ ID_PTR_SB_F32, 12, ID_F32 });
+    try ins(allocator, &words, 43, &.{ ID_U32, ID_C0_U32, 0 });
+    try ins(allocator, &words, 43, &.{ ID_I32, ID_C0_I32, 0 });
+    try ins(allocator, &words, 43, &.{ ID_U32, ID_C_COUNT, elem_count });
+    try ins(allocator, &words, 43, &.{ ID_F32, ID_C_SCALE, @bitCast(scale_val) });
+
+    try ins(allocator, &words, 59, &.{ ID_PTR_IN_V3U32, ID_GL_GID, 1 });
+    try ins(allocator, &words, 59, &.{ ID_PTR_SB_STRUCT, ID_VAR_DST, 12 });
+    if (!add_const_only) {
+        try ins(allocator, &words, 59, &.{ ID_PTR_SB_STRUCT, ID_VAR_SRC, 12 });
+    }
+
+    try ins(allocator, &words, 54, &.{ ID_VOID, ID_FN, 0, ID_FN_TY });
+    try ins(allocator, &words, 248, &.{ID_ENTRY});
+    try ins(allocator, &words, 65, &.{ ID_PTR_IN_U32, ID_GID_PTR, ID_GL_GID, ID_C0_U32 });
+    try ins(allocator, &words, 61, &.{ ID_U32, ID_GID, ID_GID_PTR });
+    try ins(allocator, &words, 176, &.{ ID_BOOL, ID_IN_BOUNDS, ID_GID, ID_C_COUNT });
+    try ins(allocator, &words, 247, &.{ ID_MERGE, 0 });
+    try ins(allocator, &words, 250, &.{ ID_IN_BOUNDS, ID_BODY, ID_MERGE });
+
+    try ins(allocator, &words, 248, &.{ID_BODY});
+    try ins(allocator, &words, 65, &.{ ID_PTR_SB_F32, ID_P_DST, ID_VAR_DST, ID_C0_I32, ID_GID });
+    try ins(allocator, &words, 61, &.{ ID_F32, ID_V_DST, ID_P_DST });
+    if (add_const_only) {
+        try ins(allocator, &words, 129, &.{ ID_F32, ID_RES, ID_V_DST, ID_C_SCALE });
+    } else {
+        try ins(allocator, &words, 65, &.{ ID_PTR_SB_F32, ID_P_SRC, ID_VAR_SRC, ID_C0_I32, ID_GID });
+        try ins(allocator, &words, 61, &.{ ID_F32, ID_V_SRC, ID_P_SRC });
+        try ins(allocator, &words, 133, &.{ ID_F32, ID_STEP, ID_V_SRC, ID_C_SCALE });
+        try ins(allocator, &words, 129, &.{ ID_F32, ID_RES, ID_V_DST, ID_STEP });
+    }
+    try ins(allocator, &words, 62, &.{ ID_P_DST, ID_RES });
+    try ins(allocator, &words, 249, &.{ID_MERGE});
+
+    try ins(allocator, &words, 248, &.{ID_MERGE});
+    try ins(allocator, &words, 253, &.{});
+    try ins(allocator, &words, 56, &.{});
+
+    const bytes = try allocator.alloc(u8, words.items.len * 4);
+    for (words.items, 0..) |word, i| {
+        std.mem.writeInt(u32, bytes[i * 4 ..][0..4], word, .little);
+    }
+    words.deinit(allocator);
+    return bytes;
+}
+
+test "E6 DynamicEcsWorld SoA <-> Multi-Pass Vulkan Compute Bridge dual-layer sync & OOM/DeviceLost rollback" {
+    const alloc = std.testing.allocator;
+
+    var world = DynamicEcsWorld.init(alloc);
+    defer world.deinit();
+
+    const pos_id = try world.registerComponentSchema("Pos", &.{
+        .{ .name = "x", .kind = .f32 },
+        .{ .name = "y", .kind = .f32 },
+    });
+    const vel_id = try world.registerComponentSchema("Vel", &.{
+        .{ .name = "vx", .kind = .f32 },
+        .{ .name = "vy", .kind = .f32 },
+    });
+
+    const mask = DynamicEcsWorld.maskFor(pos_id) | DynamicEcsWorld.maskFor(vel_id);
+    const entity_count: usize = 200; // Spans 4 ECS chunks (64 + 64 + 64 + 8)
+    var handles: [entity_count]ecs_legacy.EntityHandle = undefined;
+    for (0..entity_count) |i| {
+        handles[i] = try world.spawn(mask);
+        const fi: f32 = @floatFromInt(i);
+        try world.setFieldF32(handles[i], pos_id, 0, fi * 1.5);
+        try world.setFieldF32(handles[i], pos_id, 1, -fi * 0.5);
+        try world.setFieldF32(handles[i], vel_id, 0, 2.0 + fi * 0.1);
+        try world.setFieldF32(handles[i], vel_id, 1, -1.0);
+    }
+
+    var dev = try VulkanGpuDevice.init(
+        alloc,
+        "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll",
+        "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json",
+        4 * 1024 * 1024,
+    );
+    defer dev.deinit();
+
+    // Pass 1: Vel.vx += 3.0; Pass 2: Vel.vy += -0.5;
+    // Pass 3: Pos.x += Vel.vx * 0.5; Pass 4: Pos.y += Vel.vy * 0.5 (depends on Pass 1 & 2 via barrier!)
+    const spv_accel_x = try emitEcsTestSpirv(alloc, entity_count, 64, 3.0, true);
+    defer alloc.free(spv_accel_x);
+    const spv_accel_y = try emitEcsTestSpirv(alloc, entity_count, 64, -0.5, true);
+    defer alloc.free(spv_accel_y);
+    const spv_integrate = try emitEcsTestSpirv(alloc, entity_count, 64, 0.5, false);
+    defer alloc.free(spv_integrate);
+
+    const layout1 = types.KernelLayoutSpec{
+        .bindings = &.{.{ .binding = 0, .kind = .storage_readwrite }},
+        .push_constant_bytes = 0,
+        .workgroup_size = .{ 64, 1, 1 },
+    };
+    const layout2 = types.KernelLayoutSpec{
+        .bindings = &.{
+            .{ .binding = 0, .kind = .storage_readwrite },
+            .{ .binding = 1, .kind = .storage_readonly },
+        },
+        .push_constant_bytes = 0,
+        .workgroup_size = .{ 64, 1, 1 },
+    };
+
+    const kv_ax = try dev.compileKernelVersion(1, spv_accel_x, layout1);
+    defer pipeline_mod.destroyKernelVersion(&dev, kv_ax);
+    const kv_ay = try dev.compileKernelVersion(2, spv_accel_y, layout1);
+    defer pipeline_mod.destroyKernelVersion(&dev, kv_ay);
+    const kv_int = try dev.compileKernelVersion(3, spv_integrate, layout2);
+    defer pipeline_mod.destroyKernelVersion(&dev, kv_int);
+
+    // Slots: 0=Pos.x, 1=Pos.y, 2=Vel.vx, 3=Vel.vy
+    const slots = [_]EcsColumnSlot{
+        .{ .comp_id = pos_id, .field_idx = 0, .access = .read_write },
+        .{ .comp_id = pos_id, .field_idx = 1, .access = .read_write },
+        .{ .comp_id = vel_id, .field_idx = 0, .access = .read_write },
+        .{ .comp_id = vel_id, .field_idx = 1, .access = .read_write },
+    };
+    const b_p1 = [_]EcsPassBinding{.{ .binding = 0, .source = .{ .ecs_column = 2 } }};
+    const b_p2 = [_]EcsPassBinding{.{ .binding = 0, .source = .{ .ecs_column = 3 } }};
+    const b_p3 = [_]EcsPassBinding{
+        .{ .binding = 0, .source = .{ .ecs_column = 0 } },
+        .{ .binding = 1, .source = .{ .ecs_column = 2 } },
+    };
+    const b_p4 = [_]EcsPassBinding{
+        .{ .binding = 0, .source = .{ .ecs_column = 1 } },
+        .{ .binding = 1, .source = .{ .ecs_column = 3 } },
+    };
+    const passes = [_]EcsGpuPass{
+        .{ .kernel = kv_ax, .bindings = &b_p1 },
+        .{ .kernel = kv_ay, .bindings = &b_p2 },
+        .{ .kernel = kv_int, .bindings = &b_p3 },
+        .{ .kernel = kv_int, .bindings = &b_p4 },
+    };
+
+    const stats = try executeEcsMultiPassPipeline(alloc, &dev, &world, mask, 0, &slots, &passes, .{});
+    try std.testing.expectEqual(entity_count, stats.entities_processed);
+    try std.testing.expectEqual(@as(usize, 4), stats.chunks_processed);
+    try std.testing.expectEqual(@as(usize, 4), stats.columns_uploaded);
+    try std.testing.expectEqual(@as(usize, 4), stats.columns_written_back);
+    try std.testing.expectEqual(@as(u32, 4), stats.passes_executed);
+    try std.testing.expect(stats.barriers_emitted >= 3);
+
+    // Verify BOTH SoA field_buffers AND packed AoS col.data match CPU Reference Oracle!
+    for (0..entity_count) |i| {
+        const fi: f32 = @floatFromInt(i);
+        const exp_vx = (2.0 + fi * 0.1) + 3.0;
+        const exp_vy = -1.0 + (-0.5);
+        const exp_x = (fi * 1.5) + exp_vx * 0.5;
+        const exp_y = (-fi * 0.5) + exp_vy * 0.5;
+
+        try std.testing.expectApproxEqAbs(exp_vx, try world.getFieldF32(handles[i], vel_id, 0), 1e-4);
+        try std.testing.expectApproxEqAbs(exp_vy, try world.getFieldF32(handles[i], vel_id, 1), 1e-4);
+        try std.testing.expectApproxEqAbs(exp_x, try world.getFieldF32(handles[i], pos_id, 0), 1e-4);
+        try std.testing.expectApproxEqAbs(exp_y, try world.getFieldF32(handles[i], pos_id, 1), 1e-4);
+
+        const pos_aos = try world.getComponentBytes(handles[i], pos_id);
+        const aos_x: f32 = @bitCast(std.mem.readInt(u32, pos_aos[0..4], .little));
+        const aos_y: f32 = @bitCast(std.mem.readInt(u32, pos_aos[4..8], .little));
+        try std.testing.expectApproxEqAbs(exp_x, aos_x, 1e-4);
+        try std.testing.expectApproxEqAbs(exp_y, aos_y, 1e-4);
+    }
+
+    // Snapshot host ECS state before adversarial failure tests.
+    var snap_x: [entity_count]f32 = undefined;
+    var snap_vx: [entity_count]f32 = undefined;
+    for (0..entity_count) |i| {
+        snap_x[i] = try world.getFieldF32(handles[i], pos_id, 0);
+        snap_vx[i] = try world.getFieldF32(handles[i], vel_id, 0);
+    }
+
+    // Negative test 1: Active borrow conflict must abort with zero GPU mutation and zero host mutation!
+    const chunk0 = world.archetypes.items[0].chunks.items[0];
+    const col_pos0 = chunk0.findColumn(pos_id).?;
+    try col_pos0.acquireRead();
+    try std.testing.expectError(
+        error.BorrowConflict,
+        executeEcsMultiPassPipeline(alloc, &dev, &world, mask, 0, &slots, &passes, .{}),
+    );
+    col_pos0.releaseRead();
+
+    // Negative test 2: Tight GPU OOM budget must roll back cleanly with ZERO partial writes to host ECS!
+    const saved_budget = dev.memory_budget_bytes;
+    dev.memory_budget_bytes = dev.memory_used_bytes + 512; // Enough for 0..1 buffers, OOM on remaining
+    try std.testing.expectError(
+        error.GpuOutOfMemory,
+        executeEcsMultiPassPipeline(alloc, &dev, &world, mask, 0, &slots, &passes, .{}),
+    );
+    dev.memory_budget_bytes = saved_budget;
+
+    // Negative test 3: Pre-commit DeviceLost must roll back cleanly with ZERO partial writes to host ECS!
+    try std.testing.expectError(
+        error.DeviceLost,
+        executeEcsMultiPassPipeline(alloc, &dev, &world, mask, 0, &slots, &passes, .{
+            .inject_device_loss_before_commit = true,
+        }),
+    );
+
+    // Negative test 4: Subsequent call on lost device fails closed immediately.
+    try std.testing.expectError(
+        error.DeviceLost,
+        executeEcsMultiPassPipeline(alloc, &dev, &world, mask, 0, &slots, &passes, .{}),
+    );
+
+    // Confirm EVERY host ECS entity (SoA & AoS) is 100% bit-identical to pre-fault snapshot!
+    for (0..entity_count) |i| {
+        try std.testing.expectEqual(@as(u32, @bitCast(snap_x[i])), @as(u32, @bitCast(try world.getFieldF32(handles[i], pos_id, 0))));
+        try std.testing.expectEqual(@as(u32, @bitCast(snap_vx[i])), @as(u32, @bitCast(try world.getFieldF32(handles[i], vel_id, 0))));
+        const pos_aos = try world.getComponentBytes(handles[i], pos_id);
+        try std.testing.expectEqual(@as(u32, @bitCast(snap_x[i])), std.mem.readInt(u32, pos_aos[0..4], .little));
+    }
+}

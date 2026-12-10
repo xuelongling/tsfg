@@ -4,6 +4,7 @@ const std = @import("std");
 const vk = @import("vk-loader.zig");
 const types = @import("types.zig");
 const dispatch = @import("compute-dispatch.zig");
+const shared_atomics = @import("shared-atomics.zig");
 
 const GpuError = types.GpuError;
 const BindingDesc = types.BindingDesc;
@@ -153,6 +154,7 @@ pub fn compileKernelVersion(
         pc_bytes = spec.push_constant_bytes;
         if (spec.workgroup_size[0] > 0) wg_size = spec.workgroup_size;
     }
+    _ = try shared_atomics.validateWorkgroupDims(wg_size);
 
     const sm_ci = vk.VkShaderModuleCreateInfo{
         .codeSize = spv_bytes.len,

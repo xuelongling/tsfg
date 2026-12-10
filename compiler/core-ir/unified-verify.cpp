@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "unified-verify.h"
+#include "unified/spirv/spirv-shared-atomics.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/LLVMContext.h"
@@ -100,10 +101,15 @@ bool isAbiSafeType(llvm::StringRef rawType, const HirProgram &prog, std::set<std
 }
 
 // Collect expression-level effects and array mutations.
-void scanExprEffects(const HirExpr *e, std::set<std::string> &effs, bool &mutArr) {
+void scanExprEffects(const HirProgram &prog, const HirExpr *e, std::set<std::string> &effs, bool &mutArr) {
   if (!e) return;
-  if (e->kind == "new" || e->kind == "array_lit" || e->kind == "object_lit" ||
-      e->kind == "obj_lit" || e->kind == "tuple_lit" || e->kind == "closure") {
+  if (e->kind == "new") {
+    if (!isValueType(e->type, prog)) {
+      effs.insert("alloc");
+      effs.insert("managed_ref");
+    }
+  } else if (e->kind == "array_lit" || e->kind == "object_lit" ||
+             e->kind == "obj_lit" || e->kind == "tuple_lit" || e->kind == "closure") {
     effs.insert("alloc");
     effs.insert("managed_ref");
     if (e->kind == "closure") effs.insert("closure");
@@ -129,31 +135,31 @@ void scanExprEffects(const HirExpr *e, std::set<std::string> &effs, bool &mutArr
   } else if (e->kind == "prop_set" && e->name == "length" && e->receiver && isArrayType(e->receiver->type)) {
     mutArr = true;
   }
-  scanExprEffects(e->left.get(), effs, mutArr);
-  scanExprEffects(e->right.get(), effs, mutArr);
-  scanExprEffects(e->cond.get(), effs, mutArr);
-  scanExprEffects(e->thenExpr.get(), effs, mutArr);
-  scanExprEffects(e->elseExpr.get(), effs, mutArr);
-  scanExprEffects(e->receiver.get(), effs, mutArr);
-  for (const auto &a : e->args) scanExprEffects(a.get(), effs, mutArr);
-  for (const auto &p : e->props) scanExprEffects(p.value.get(), effs, mutArr);
+  scanExprEffects(prog, e->left.get(), effs, mutArr);
+  scanExprEffects(prog, e->right.get(), effs, mutArr);
+  scanExprEffects(prog, e->cond.get(), effs, mutArr);
+  scanExprEffects(prog, e->thenExpr.get(), effs, mutArr);
+  scanExprEffects(prog, e->elseExpr.get(), effs, mutArr);
+  scanExprEffects(prog, e->receiver.get(), effs, mutArr);
+  for (const auto &a : e->args) scanExprEffects(prog, a.get(), effs, mutArr);
+  for (const auto &p : e->props) scanExprEffects(prog, p.value.get(), effs, mutArr);
 }
 
-void scanStmtEffects(const HirStmt &s, std::set<std::string> &effs, bool &mutArr) {
+void scanStmtEffects(const HirProgram &prog, const HirStmt &s, std::set<std::string> &effs, bool &mutArr) {
   if (s.kind == "throw") effs.insert("throw");
-  scanExprEffects(s.expr.get(), effs, mutArr);
-  if (s.init) scanStmtEffects(*s.init, effs, mutArr);
-  scanExprEffects(s.cond.get(), effs, mutArr);
-  scanExprEffects(s.update.get(), effs, mutArr);
-  for (const auto &st : s.thenStmts) scanStmtEffects(st, effs, mutArr);
-  for (const auto &st : s.elseStmts) scanStmtEffects(st, effs, mutArr);
-  for (const auto &st : s.body) scanStmtEffects(st, effs, mutArr);
+  scanExprEffects(prog, s.expr.get(), effs, mutArr);
+  if (s.init) scanStmtEffects(prog, *s.init, effs, mutArr);
+  scanExprEffects(prog, s.cond.get(), effs, mutArr);
+  scanExprEffects(prog, s.update.get(), effs, mutArr);
+  for (const auto &st : s.thenStmts) scanStmtEffects(prog, st, effs, mutArr);
+  for (const auto &st : s.elseStmts) scanStmtEffects(prog, st, effs, mutArr);
+  for (const auto &st : s.body) scanStmtEffects(prog, st, effs, mutArr);
   for (const auto &c : s.cases) {
-    scanExprEffects(c.test.get(), effs, mutArr);
-    for (const auto &st : c.body) scanStmtEffects(st, effs, mutArr);
+    scanExprEffects(prog, c.test.get(), effs, mutArr);
+    for (const auto &st : c.body) scanStmtEffects(prog, st, effs, mutArr);
   }
-  for (const auto &st : s.catchBody) scanStmtEffects(st, effs, mutArr);
-  for (const auto &st : s.finallyBody) scanStmtEffects(st, effs, mutArr);
+  for (const auto &st : s.catchBody) scanStmtEffects(prog, st, effs, mutArr);
+  for (const auto &st : s.finallyBody) scanStmtEffects(prog, st, effs, mutArr);
 }
 
 // Collect all local names referenced inside an expression/statement subtree (for last-use liveness).
@@ -552,7 +558,7 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
     auto &eff = outEffects.transitiveEffectsByFn[fn.id];
     for (const auto &e : fn.effects) eff.insert(e);
     bool mutArr = false;
-    for (const auto &st : fn.body) scanStmtEffects(st, eff, mutArr);
+    for (const auto &st : fn.body) scanStmtEffects(prog, st, eff, mutArr);
     outEffects.mutatesArrayStructByFn[fn.id] = mutArr;
   }
 
@@ -608,35 +614,11 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
     }
     bv.checkStmtList(fn.body, {});
 
-    // @gpu_kernel verification
+    // @gpu_kernel verification (E6: 3D workgroup dims, <= 16 KiB shared memory, 32-bit int atomics)
     if (fn.kind == "gpu_kernel" || fn.gpuKernel.has_value()) {
-      if (!fn.gpuKernel.has_value()) {
-        addDiag(diags, "r11-gpu-missing-metadata", "r01-gpu", "semantic",
-                "@gpu_kernel '" + fn.name + "' missing gpuKernel metadata", fn.span);
-      } else {
-        const auto &gk = *fn.gpuKernel;
-        if (gk.workgroupSize < 1 || gk.workgroupSize > 1024) {
-          addDiag(diags, "r11-gpu-invalid-workgroup", "r01-gpu", "semantic",
-                  "@gpu_kernel '" + fn.name + "' workgroupSize must be in 1..1024", fn.span);
-        }
-        for (const auto &b : gk.bindings) {
-          std::set<std::string> visiting;
-          std::string reason;
-          if (!isAbiSafeType(b.elementType, prog, visiting, reason)) {
-            addDiag(diags, "r11-gpu-illegal-param", "r01-gpu", "semantic",
-                    "@gpu_kernel '" + fn.name + "' binding '" + b.name + "' has non-ABI element type: " + reason,
-                    fn.span);
-          }
-        }
-      }
-      const auto &eff = outEffects.transitiveEffectsByFn[fn.id];
-      for (llvm::StringRef forbidden :
-           {"alloc", "managed_ref", "throw", "host_call", "indirect_call", "async", "closure"}) {
-        if (eff.count(forbidden.str())) {
-          addDiag(diags, "r11-gpu-illegal-effect", "r01-gpu", "semantic",
-                  "@gpu_kernel '" + fn.name + "' forbids effect '" + forbidden.str() + "'", fn.span);
-        }
-      }
+      verifyGpuKernelV2(prog, fn, outEffects.transitiveEffectsByFn[fn.id], diags);
+    } else {
+      verifyNonGpuFunctionForGpuIntrinsics(fn, diags);
     }
 
     // @system ECS verification

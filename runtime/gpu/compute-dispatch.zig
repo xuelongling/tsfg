@@ -5,6 +5,7 @@ const platform = @import("../tsfg-platform.zig");
 const vk = @import("vk-loader.zig");
 const types = @import("types.zig");
 const pipeline_mod = @import("pipeline.zig");
+const shared_atomics = @import("shared-atomics.zig");
 
 const GpuError = types.GpuError;
 const DescriptorKind = types.DescriptorKind;
@@ -288,6 +289,9 @@ pub const VulkanGpuDevice = struct {
         if (std.mem.eql(u8, feature, "compute_shader")) return;
         if (std.mem.eql(u8, feature, "uniform_buffer")) return;
         if (std.mem.eql(u8, feature, "push_constants")) return;
+        if (std.mem.eql(u8, feature, "workgroup_shared")) return;
+        if (std.mem.eql(u8, feature, "integer_atomics")) return;
+        if (std.mem.eql(u8, feature, "dispatch_3d")) return;
         if (std.mem.eql(u8, feature, "shader_float64")) {
             if (!self.supports_f64) return error.FeatureUnsupported;
             return;
@@ -708,6 +712,13 @@ pub const VulkanGpuDevice = struct {
                 i += 1;
             }
         }
+    }
+
+    pub fn dispatchMultiPass(
+        self: *VulkanGpuDevice,
+        passes: []const shared_atomics.ComputePassDesc,
+    ) GpuError!shared_atomics.MultiPassStats {
+        return shared_atomics.dispatchMultiPass(self, passes);
     }
 
     pub fn simulateDeviceLost(self: *VulkanGpuDevice) void {

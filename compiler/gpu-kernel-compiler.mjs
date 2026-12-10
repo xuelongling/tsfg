@@ -4,7 +4,30 @@
 import { createHash } from 'node:crypto';
 import { canonical, sha256 } from './tsfg-identity.mjs';
 
-const ALLOWED_GPU_TYPES = new Set(['i32', 'u32', 'f32', 'f64']);
+const ALLOWED_GPU_TYPES = new Set(['i32', 'u32', 'f32', 'f64', 'Vec2f', 'Vec3f', 'Vec4f', 'Quatf', 'Mat4f']);
+const ALLOWED_SHARED_TYPES = new Set(['i32', 'u32', 'f32', 'Vec2f', 'Vec3f', 'Vec4f', 'Quatf', 'Mat4f']);
+const SHARED_TYPE_STRIDES = Object.freeze({
+  i32: 4,
+  u32: 4,
+  f32: 4,
+  Vec2f: 8,
+  Vec3f: 16,
+  Vec4f: 16,
+  Quatf: 16,
+  Mat4f: 64,
+});
+const ALLOWED_ATOMIC_OPS = new Set([
+  'gpuAtomicAdd',
+  'gpuAtomicSub',
+  'gpuAtomicMin',
+  'gpuAtomicMax',
+  'gpuAtomicAnd',
+  'gpuAtomicOr',
+  'gpuAtomicXor',
+  'gpuAtomicExchange',
+  'gpuAtomicCompareExchange',
+]);
+const MAX_WORKGROUP_SHARED_BYTES = 16384;
 const ALLOWED_ADDR_SPACES = new Set(['storage_readonly', 'storage_readwrite', 'uniform']);
 const FORBIDDEN_GPU_EFFECTS = new Set([
   'gc_ref',
@@ -22,13 +45,38 @@ const FORBIDDEN_GPU_EFFECTS = new Set([
  * Rejects GC references, exceptions, implicit host pointers, recursion, write-aliasing,
  * and unsupported f64 when the negotiated device lacks `shaderFloat64`.
  */
-export function verifyGpuKernelSpec(spec, deviceFeatures = { shaderFloat64: false, maxWorkgroupSize: 1024 }) {
+export function verifyGpuKernelSpec(
+  spec,
+  deviceFeatures = { shaderFloat64: false, maxWorkgroupSize: 1024, maxWorkgroupSharedBytes: MAX_WORKGROUP_SHARED_BYTES },
+) {
   if (!spec || typeof spec.name !== 'string' || !spec.name) {
     throw new TypeError('r11-gpu-invalid: kernel name is required');
   }
-  const wg = spec.workgroupSize ?? 64;
-  if (!Number.isInteger(wg) || wg <= 0 || wg > (deviceFeatures.maxWorkgroupSize ?? 1024)) {
-    throw new TypeError(`r11-gpu-workgroup: invalid workgroupSize ${wg}`);
+  const maxWg = deviceFeatures.maxWorkgroupSize ?? 1024;
+  const maxShared = deviceFeatures.maxWorkgroupSharedBytes ?? MAX_WORKGROUP_SHARED_BYTES;
+  let wgDims = [64, 1, 1];
+  let wg = 64;
+  if (Array.isArray(spec.workgroupDims) || Array.isArray(spec.workgroupSize)) {
+    const rawDims = Array.isArray(spec.workgroupDims) ? spec.workgroupDims : spec.workgroupSize;
+    if (rawDims.length !== 3) {
+      throw new TypeError(`r11-gpu-workgroup-size: 3D workgroupDims must have length 3, got ${rawDims.length}`);
+    }
+    for (let d = 0; d < 3; d++) {
+      if (!Number.isInteger(rawDims[d]) || rawDims[d] < 1 || rawDims[d] > maxWg) {
+        throw new TypeError(`r11-gpu-workgroup-size: invalid workgroup dimension[${d}] = ${rawDims[d]}`);
+      }
+    }
+    wgDims = [rawDims[0], rawDims[1], rawDims[2]];
+    wg = wgDims[0] * wgDims[1] * wgDims[2];
+    if (wg <= 0 || wg > maxWg) {
+      throw new TypeError(`r11-gpu-workgroup-size: 3D workgroupSize [${wgDims.join(',')}] = ${wg} exceeds max ${maxWg}`);
+    }
+  } else {
+    wg = spec.workgroupSize ?? 64;
+    if (!Number.isInteger(wg) || wg <= 0 || wg > maxWg) {
+      throw new TypeError(`r11-gpu-workgroup-size: invalid workgroupSize ${wg}`);
+    }
+    wgDims = [wg, 1, 1];
   }
   for (const eff of spec.effects ?? []) {
     if (FORBIDDEN_GPU_EFFECTS.has(eff)) {
@@ -42,6 +90,7 @@ export function verifyGpuKernelSpec(spec, deviceFeatures = { shaderFloat64: fals
   const seenBindings = new Set();
   const writtenBuffers = new Set();
   const readBuffers = new Set();
+  const bindingByName = new Map();
   for (const b of spec.bindings ?? []) {
     if (!ALLOWED_ADDR_SPACES.has(b.addressSpace)) {
       throw new TypeError(`r11-gpu-addrspace: invalid addressSpace '${b.addressSpace}'`);
@@ -56,7 +105,8 @@ export function verifyGpuKernelSpec(spec, deviceFeatures = { shaderFloat64: fals
       throw new TypeError(`r11-gpu-dup-binding: duplicate binding ${b.binding}`);
     }
     seenBindings.add(b.binding);
-    const bufKey = b.bufferName ?? `b${b.binding}`;
+    const bufKey = b.bufferName ?? b.name ?? `b${b.binding}`;
+    bindingByName.set(bufKey, b);
     if (b.addressSpace === 'storage_readwrite') {
       if (writtenBuffers.has(bufKey) || readBuffers.has(bufKey)) {
         throw new TypeError(`r11-gpu-write-alias: buffer '${bufKey}' aliased with write access`);
@@ -72,10 +122,61 @@ export function verifyGpuKernelSpec(spec, deviceFeatures = { shaderFloat64: fals
   if (seenBindings.size === 0) {
     throw new TypeError('r11-gpu-empty-bindings: kernel requires at least one storage/uniform binding');
   }
+
+  const sharedByName = new Map();
+  let totalSharedBytes = 0;
+  for (const sb of spec.sharedBuffers ?? []) {
+    if (!Number.isInteger(sb.count) || sb.count <= 0) {
+      throw new TypeError(`r11-gpu-shared-limit: shared buffer '${sb.name}' requires positive integer count`);
+    }
+    let stride = sb.elementStride ?? SHARED_TYPE_STRIDES[sb.elementType];
+    if (!stride && !ALLOWED_SHARED_TYPES.has(sb.elementType)) {
+      throw new TypeError(`r11-gpu-illegal-effect: unsupported WorkgroupShared element type '${sb.elementType}'`);
+    }
+    const bytes = sb.byteSize ?? sb.count * stride;
+    totalSharedBytes += bytes;
+    if (bytes > maxShared || totalSharedBytes > maxShared) {
+      throw new TypeError(
+        `r11-gpu-shared-limit: kernel '${spec.name}' WorkgroupShared bytes (${totalSharedBytes}) exceed ${maxShared}`,
+      );
+    }
+    if (sb.name) sharedByName.set(sb.name, sb);
+  }
+  if (Number.isInteger(spec.totalSharedBytes) && spec.totalSharedBytes > maxShared) {
+    throw new TypeError(
+      `r11-gpu-shared-limit: kernel '${spec.name}' totalSharedBytes (${spec.totalSharedBytes}) exceed ${maxShared}`,
+    );
+  }
+
+  for (const at of spec.atomics ?? []) {
+    if (!ALLOWED_ATOMIC_OPS.has(at.op)) {
+      throw new TypeError(`r11-gpu-atomic-type: unsupported atomic op '${at.op}'`);
+    }
+    if (at.elementType !== 'i32' && at.elementType !== 'u32') {
+      throw new TypeError(`r11-gpu-atomic-type: ${at.op} only supports i32/u32, got '${at.elementType}'`);
+    }
+    if (at.target) {
+      const b = bindingByName.get(at.target);
+      const s = sharedByName.get(at.target);
+      if (!b && !s) {
+        throw new TypeError(`r11-gpu-atomic-type: unknown atomic target '${at.target}'`);
+      }
+      if (b && b.addressSpace !== 'storage_readwrite') {
+        throw new TypeError(`r11-gpu-atomic-type: ${at.op} cannot target read-only/uniform '${at.target}'`);
+      }
+      const targetElem = b ? b.elementType : s.elementType;
+      if (targetElem !== 'i32' && targetElem !== 'u32') {
+        throw new TypeError(`r11-gpu-atomic-type: ${at.op} target '${at.target}' has non-integer type '${targetElem}'`);
+      }
+    }
+  }
+
   return {
     ok: true,
     kernelDigest: sha256(Buffer.from(canonical(spec))),
     workgroupSize: wg,
+    workgroupDims: wgDims,
+    totalSharedBytes: Math.max(totalSharedBytes, spec.totalSharedBytes ?? 0),
   };
 }
 
@@ -246,6 +347,10 @@ export function validateSpirvBinary(bytes) {
   const totalWords = bytes.length / 4;
   let instructionCount = 0;
   let hasEntryPoint = false;
+  let workgroupSize = [1, 1, 1];
+  let hasWorkgroupShared = false;
+  let hasBarrier = false;
+  let atomicOpCount = 0;
   while (pos < totalWords) {
     const first = bytes.readUInt32LE(pos * 4);
     const wc = first >>> 16;
@@ -254,11 +359,33 @@ export function validateSpirvBinary(bytes) {
       throw new TypeError(`r11-spirv-truncated: bad wordCount ${wc} at word ${pos}`);
     }
     if (op === 15) hasEntryPoint = true;
+    else if (op === 16 && wc >= 6 && bytes.readUInt32LE((pos + 2) * 4) === 17) {
+      workgroupSize = [
+        bytes.readUInt32LE((pos + 3) * 4),
+        bytes.readUInt32LE((pos + 4) * 4),
+        bytes.readUInt32LE((pos + 5) * 4),
+      ];
+    } else if (op === 59 && wc >= 4 && bytes.readUInt32LE((pos + 3) * 4) === 4) {
+      hasWorkgroupShared = true; // OpVariable StorageClass::Workgroup (4)
+    } else if (op === 224) {
+      hasBarrier = true; // OpControlBarrier
+    } else if (op >= 229 && op <= 242) {
+      atomicOpCount += 1; // OpAtomicExchange..OpAtomicXor
+    }
     pos += wc;
     instructionCount += 1;
   }
   if (!hasEntryPoint) throw new TypeError('r11-spirv-no-entry: missing OpEntryPoint');
-  return { valid: true, version, bound, instructionCount };
+  return {
+    valid: true,
+    version,
+    bound,
+    instructionCount,
+    workgroupSize,
+    hasWorkgroupShared,
+    hasBarrier,
+    atomicOpCount,
+  };
 }
 
 /**

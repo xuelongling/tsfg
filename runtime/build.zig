@@ -128,16 +128,17 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(vm_exe);
     }
 
-    // Registered VM predecode & superinstruction production modules (transitive under tsfg-vm.zig):
-    //   - vm/dispatch-super.zig
-    //   - vm/predecode.zig
-    //   - vm/superinstructions.zig
-    const vm_predecode_sources = [_][]const u8{
+    // Registered VM predecode & GPU Compute v2 production modules:
+    //   - vm/dispatch-super.zig, vm/predecode.zig, vm/superinstructions.zig
+    //   - gpu/shared-atomics.zig, gpu/ecs-gpu-bridge.zig
+    const registered_runtime_sources = [_][]const u8{
         "vm/dispatch-super.zig",
         "vm/predecode.zig",
         "vm/superinstructions.zig",
+        "gpu/shared-atomics.zig",
+        "gpu/ecs-gpu-bridge.zig",
     };
-    for (vm_predecode_sources) |rel| {
+    for (registered_runtime_sources) |rel| {
         _ = b.path(rel);
     }
 

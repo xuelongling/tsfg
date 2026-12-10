@@ -489,6 +489,14 @@ bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string 
           HirGpuKernel gk;
           gk.name = getStr(gpu, "name");
           gk.workgroupSize = getI32(gpu, "workgroupSize", 1);
+          gk.workgroupDims = {gk.workgroupSize, 1, 1};
+          if (const auto *dims = gpu->getArray("workgroupDims"); dims && dims->size() == 3) {
+            for (size_t di = 0; di < 3; ++di) {
+              if (auto v = (*dims)[di].getAsInteger()) {
+                gk.workgroupDims[di] = static_cast<int32_t>(*v);
+              }
+            }
+          }
           if (const auto *bl = gpu->getArray("bindings")) {
             for (const auto &bv : *bl) {
               if (const auto *bo = bv.getAsObject()) {
@@ -502,6 +510,20 @@ bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string 
               }
             }
           }
+          if (const auto *sl = gpu->getArray("sharedBuffers")) {
+            for (const auto &sv : *sl) {
+              if (const auto *so = sv.getAsObject()) {
+                HirGpuWorkgroupShared gs;
+                gs.name = getStr(so, "name");
+                gs.elementType = getStr(so, "elementType");
+                gs.count = getI32(so, "count");
+                gs.byteSize = getI32(so, "byteSize");
+                gs.span = parseSpan(so->getObject("span"));
+                gk.sharedBuffers.push_back(std::move(gs));
+              }
+            }
+          }
+          gk.totalSharedBytes = getI32(gpu, "totalSharedBytes", 0);
           hf.gpuKernel = std::move(gk);
         }
         hf.body = parseStmtList(fo->getArray("body"));
@@ -641,6 +663,14 @@ bool isUniformBufferType(llvm::StringRef t) {
   return t.starts_with("UniformBuffer<") && t.ends_with(">");
 }
 
+bool isWorkgroupSharedType(llvm::StringRef t) {
+  return t.starts_with("WorkgroupShared<") && t.ends_with(">");
+}
+
+bool isSimdMathValueType(llvm::StringRef t) {
+  return t == "Vec2f" || t == "Vec3f" || t == "Vec4f" || t == "Quatf" || t == "Mat4f";
+}
+
 bool isMapType(llvm::StringRef t) {
   return (t.starts_with("Map<") || t.starts_with("ReadonlyMap<")) && t.ends_with(">");
 }
@@ -696,6 +726,7 @@ std::string stripNullish(llvm::StringRef t) {
 }
 
 bool isValueType(llvm::StringRef t, const HirProgram &prog) {
+  if (isSimdMathValueType(t)) return true;
   if (const auto *td = prog.findType(t)) {
     return td->kind == "value" || td->kind == "component";
   }
