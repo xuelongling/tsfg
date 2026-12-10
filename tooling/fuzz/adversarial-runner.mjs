@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: MIT
 // E9 / R13 Deterministic Adversarial Fuzz & High-Churn Concurrency Stress Runner:
 //   1. Seeded PRNG (`TSFG_FUZZ_SEED`, `TSFG_FUZZ_ITERS`) for 100% reproducible campaigns
-//   2. >= 200 `.tbc` v3 structural (re-signed) & raw bit-flip mutations across magic, header,
-//      section framing, register indices, jump targets, exception table spans & constant pools
-//   3. >= 100 randomized differential R01 TypeScript programs (VM unfused === VM fused ===
-//      AOT -O2 === Independent Oracle) via `tooling/diff-platform/generator.mjs`, automatically
-//      invoking `reducer.mjs` on mismatch + synthetic reducer self-test
-//   4. High-churn concurrent `FunctionCell` hot-reload (valid + invalid), low young-gen threshold
-//      moving GC (`gc_stress_interval = 16`), `.tmeta` live tweaks, ECS `CancelToken` worker
-//      cancellation & `ValueArena` OOM / epoch boundary checks with leak verification.
-import { createHash } from 'node:crypto';
+//   2. >= 240 `.tbc` v3 structural (re-signed) & raw bit-flip mutations across core & E1/E2
+//      (`160..171`) seeds verifying `verifier.zig` + `predecode.zig` + `superinstructions.zig`
+//   3. >= 100 randomized differential R01 + E1–E3 TypeScript programs across 4-way equivalence:
+//      `VM(unfused) === VM(fused) === AOT(x86-64-v2 via TSFG_FORCE_ISA=x86-64-v2) === AOT(avx2)`
+//      (plus independent oracle where applicable + dual-ISA `@system` SoA DLL check),
+//      automatically invoking `reducer.mjs` on any mismatch + synthetic reducer self-test
+//   4. High-churn concurrent `FunctionCell` hot-reload, moving GC (`gc_stress_interval = 16`),
+//      E5 `CommandBuffer` + `CancelToken` + `Changed<T>`, S3 `.tmeta` live tweaks, and zero leaks.
 import { existsSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -23,9 +22,9 @@ import {
   validateAndNormalizeCliArgs,
 } from '../../compiler/ts-driver.mjs';
 import {
+  compileHirJsonToWindowsAotExe,
   compileTsToWindowsAot,
   ensureTsfgRuntimeLib,
-  runTsOnWindowsAot,
 } from '../../compiler/tsfg-aot-driver.mjs';
 import {
   REPO_ROOT,
@@ -51,10 +50,16 @@ import {
   reduceFailingProgram,
   reduceFailingTsProgram,
 } from '../diff-platform/reducer.mjs';
+import {
+  parseTbcSectionLayout,
+  runBytecodeMutationFuzzWithDeps,
+} from './bytecode-mutation.mjs';
 import { runConcurrentChurnStressWithDeps } from './churn-stress.mjs';
 
+export { parseTbcSectionLayout };
+
 export const DEFAULT_FUZZ_SEED = 0x54534647; // 'TSFG'
-export const DEFAULT_BYTECODE_ITERS = 240;
+export const DEFAULT_BYTECODE_ITERS = 270; // 9 categories x 30 rounds (>= 240)
 export const DEFAULT_DIFF_ITERS = 100;
 export const DEFAULT_STRESS_ROUNDS = 16;
 
@@ -117,7 +122,6 @@ function resolveCompilerToolWithFallback(resolver, overridePath, subPath) {
     if (!buildRoot || !subPath) return direct;
     const inBuild = path.join(buildRoot, ...subPath);
     if (existsSync(inBuild) || direct === inBuild) return direct;
-    // Avoid picking stale legacy baseline when TSFG_BUILD_ROOT points to an empty worktree build dir.
     const saved = process.env.TSFG_BUILD_ROOT;
     delete process.env.TSFG_BUILD_ROOT;
     try {
@@ -204,548 +208,27 @@ export async function ensureFuzzBinaries(opts = {}) {
 }
 
 // ============================================================================
-// Campaign 1: `.tbc` Structural & Bit-Flip Verifier Fuzz (>= 200 mutations)
+// Campaign 1: `.tbc` Structural & Bit-Flip Verifier Fuzz (>= 240 mutations)
 // ============================================================================
-const SEED_BYTECODE_TS = `
-let gAcc: i32 = 7;
-
-class Counter {
-  val: i32;
-  constructor(v: i32) { this.val = v; }
-  add(d: i32): i32 {
-    this.val = this.val + d;
-    return this.val;
-  }
-}
-
-function helperMix(x: i32, y: i32): i32 {
-  const f: f64 = toF64(x) * 1.25 + 3.5;
-  const tag: string = "mix:" + "v3";
-  let sum: i32 = toI32(f) + tag.length + gAcc;
-  let i: i32 = 0;
-  while (i < y) {
-    sum = sum + i;
-    i = i + 1;
-  }
-  return sum;
-}
-
-export function entry(a: i32, b: i32): i32 {
-  const c: Counter = new Counter(a);
-  let out: i32 = 0;
-  try {
-    if (a < 0) {
-      throw a + b;
-    }
-    out = c.add(helperMix(a, b));
-  } catch (e) {
-    if (typeof e === "number") {
-      out = toI32(e) + 11;
-    }
-  } finally {
-    gAcc = gAcc + 1;
-  }
-  return out;
-}
-`;
-
-function resignTbc(buf) {
-  const out = Buffer.from(buf);
-  if (out.length >= 48) {
-    out.writeUInt32LE(out.length >>> 0, 12);
-    const sha = createHash('sha256').update(out.subarray(48)).digest();
-    sha.copy(out, 16);
-  }
-  return out;
-}
-
 /**
- * Parse exact byte offsets of every section in a valid `TSFGR05B` v3 buffer so structural
- * mutations can accurately corrupt headers, pools, type tables, registers, jumps, and handlers.
- * @param {Buffer} buf
- */
-export function parseTbcSectionLayout(buf) {
-  let off = 48;
-  off += 96; // module_id (32) + abi_hash (32) + static_schema_hash (32)
-  off += 8; // code_version
-  const globalCountOff = off;
-  const globalCount = buf.readUInt16LE(off);
-  off += 2;
-  const capCountOff = off;
-  const capCount = buf.readUInt16LE(off);
-  off += 2 + capCount * 4;
-
-  const f64CountOff = off;
-  const f64Count = buf.readUInt16LE(off);
-  off += 2;
-  const f64PoolOff = off;
-  off += f64Count * 8;
-
-  const strCountOff = off;
-  const strCount = buf.readUInt16LE(off);
-  off += 2;
-  const strEntries = [];
-  for (let i = 0; i < strCount; i++) {
-    const lenOff = off;
-    const len = buf.readUInt32LE(off);
-    off += 4;
-    strEntries.push({ lenOff, dataOff: off, len });
-    off += len * 2;
-  }
-
-  const typeCountOff = off;
-  const typeCount = buf.readUInt16LE(off);
-  off += 2;
-  const typeEntries = [];
-  for (let i = 0; i < typeCount; i++) {
-    const entryOff = off;
-    const kindOff = off + 4;
-    const vtableLenOff = off + 9;
-    const vtableLen = buf.readUInt16LE(vtableLenOff);
-    const vtableOff = off + 11;
-    typeEntries.push({ entryOff, kindOff, vtableLenOff, vtableLen, vtableOff });
-    off = vtableOff + vtableLen * 4;
-  }
-
-  const fnCountOff = off;
-  const fnCount = buf.readUInt16LE(off);
-  off += 2;
-  const functions = [];
-  for (let fi = 0; fi < fnCount; fi++) {
-    const fnStartOff = off;
-    const fnIdOff = off;
-    off += 32;
-    const paramCountOff = off;
-    const paramCount = buf.readUInt16LE(off);
-    off += 2;
-    const regCountOff = off;
-    const regCount = buf.readUInt16LE(off);
-    off += 2;
-    const refMaskOff = off;
-    off += 8;
-    const exportedOff = off;
-    off += 1;
-    const nameLenOff = off;
-    const nameLen = buf.readUInt16LE(off);
-    off += 2 + nameLen + 96; // name + sig(32) + eff(32) + cap(32)
-    const handlerCountOff = off;
-    const handlerCount = buf.readUInt16LE(off);
-    off += 2;
-    const handlers = [];
-    for (let hi = 0; hi < handlerCount; hi++) {
-      handlers.push({
-        off,
-        tryStart: buf.readUInt32LE(off),
-        tryEnd: buf.readUInt32LE(off + 4),
-        handlerPc: buf.readUInt32LE(off + 8),
-        isFinally: buf[off + 12],
-      });
-      off += 13;
-    }
-    const opCountOff = off;
-    const opCount = buf.readUInt32LE(off);
-    off += 4;
-    const ops = [];
-    for (let pc = 0; pc < opCount; pc++) {
-      ops.push({
-        pc,
-        off,
-        op: buf[off],
-        dst: buf.readUInt16LE(off + 2),
-        a: buf.readUInt16LE(off + 4),
-        b: buf.readUInt16LE(off + 6),
-        imm32: buf.readInt32LE(off + 8),
-      });
-      off += 20;
-    }
-    functions.push({
-      fi,
-      fnStartOff,
-      fnIdOff,
-      paramCountOff,
-      paramCount,
-      regCountOff,
-      regCount,
-      refMaskOff,
-      exportedOff,
-      nameLenOff,
-      handlerCountOff,
-      handlerCount,
-      handlers,
-      opCountOff,
-      opCount,
-      ops,
-    });
-  }
-
-  return {
-    globalCountOff,
-    globalCount,
-    capCountOff,
-    f64CountOff,
-    f64Count,
-    f64PoolOff,
-    strCountOff,
-    strCount,
-    strEntries,
-    typeCountOff,
-    typeCount,
-    typeEntries,
-    fnCountOff,
-    fnCount,
-    functions,
-  };
-}
-
-function buildBytecodeMutationCase(baseBuf, layout, category, rng) {
-  const b = Buffer.from(baseBuf);
-  const fnsWithHandlers = layout.functions.filter((f) => f.handlers.length > 0);
-  const fnsWithLoopFuel = layout.functions.filter((f) => f.ops.some((o) => o.op === 1 && o.a === 2));
-  const fnsWithBranches = layout.functions.filter((f) => f.ops.some((o) => o.op === 34 || o.op === 35));
-  const fnsWithPoolOps = layout.functions.filter((f) => f.ops.some((o) => o.op === 6 || o.op === 70 || o.op === 40 || o.op === 41));
-
-  if (category === 'magic') {
-    const pos = rng.nextInt(0, 8);
-    b[pos] ^= 1 << rng.nextInt(0, 8);
-    return { category, detail: `magic_flip@${pos}`, bytes: b };
-  }
-
-  if (category === 'header') {
-    const mode = rng.nextInt(0, 6);
-    if (mode === 0) {
-      b.writeUInt32LE(rng.pick([0, 4, 99, 0xffffffff]), 8);
-      return { category, detail: 'bad_version', bytes: b };
-    }
-    if (mode === 1) {
-      b.writeUInt32LE((b.length + rng.pick([-1, 1, 16, 4096])) >>> 0, 12);
-      return { category, detail: 'bad_total_len', bytes: b };
-    }
-    if (mode === 2) {
-      b.writeUInt16LE(129 + rng.nextInt(0, 50), layout.capCountOff);
-      return { category, detail: 'cap_count_overflow', bytes: resignTbc(b) };
-    }
-    if (mode === 3) {
-      b.writeUInt16LE(0, layout.fnCountOff);
-      return { category, detail: 'fn_count_zero', bytes: resignTbc(b) };
-    }
-    if (mode === 4 && layout.functions.length >= 2) {
-      b.copy(b, layout.functions[1].fnIdOff, layout.functions[0].fnIdOff, layout.functions[0].fnIdOff + 32);
-      return { category, detail: 'duplicate_fn_id', bytes: resignTbc(b) };
-    }
-    const extra = Buffer.concat([b, Buffer.from([0xde, 0xad, 0xbe, 0xef])]);
-    return { category, detail: 'trailing_bytes', bytes: resignTbc(extra) };
-  }
-
-  if (category === 'section_offsets') {
-    const mode = rng.nextInt(0, 5);
-    if (mode === 0) {
-      const cut = rng.pick([
-        12,
-        47,
-        layout.f64PoolOff + 3,
-        layout.strCountOff + 1,
-        layout.typeCountOff + 1,
-        layout.functions[0].opCountOff + 2,
-        b.length - rng.nextInt(1, 19),
-      ]);
-      const trunc = b.subarray(0, Math.max(4, Math.min(b.length - 1, cut)));
-      return { category, detail: `truncated@${trunc.length}`, bytes: trunc.length >= 48 ? resignTbc(trunc) : trunc };
-    }
-    if (mode === 1 && layout.typeEntries.length > 0) {
-      const te = rng.pick(layout.typeEntries);
-      b[te.kindOff] = 5 + rng.nextInt(0, 20);
-      return { category, detail: 'invalid_type_kind', bytes: resignTbc(b) };
-    }
-    if (mode === 2) {
-      b.writeUInt16LE(4097 + rng.nextInt(0, 100), layout.typeCountOff);
-      return { category, detail: 'type_count_overflow', bytes: resignTbc(b) };
-    }
-    if (mode === 3 && layout.typeEntries.some((t) => t.vtableLen > 0)) {
-      const te = layout.typeEntries.find((t) => t.vtableLen > 0);
-      b.writeUInt32LE(layout.fnCount + rng.nextInt(1, 50), te.vtableOff);
-      return { category, detail: 'vtable_target_oob', bytes: resignTbc(b) };
-    }
-    const fn = rng.pick(layout.functions);
-    b.writeUInt32LE(rng.pick([0, 16385, 99999]), fn.opCountOff);
-    return { category, detail: 'op_count_invalid', bytes: resignTbc(b) };
-  }
-
-  if (category === 'register_indices') {
-    const fn = rng.pick(layout.functions);
-    const mode = rng.nextInt(0, 5);
-    if (mode === 0) {
-      b.writeUInt16LE(0, fn.regCountOff);
-      return { category, detail: 'reg_count_zero', bytes: resignTbc(b) };
-    }
-    if (mode === 1) {
-      b.writeUInt16LE(fn.regCount + 1 + rng.nextInt(0, 8), fn.paramCountOff);
-      return { category, detail: 'param_gt_reg', bytes: resignTbc(b) };
-    }
-    if (mode === 2 && fn.regCount < 64) {
-      b.writeBigUInt64LE(1n << BigInt(fn.regCount), fn.refMaskOff);
-      return { category, detail: 'ref_mask_high_bit', bytes: resignTbc(b) };
-    }
-    const regOps = fn.ops.filter((o) => o.op !== 0 && o.op !== 1 && o.op !== 34 && o.op !== 56 && o.op !== 69);
-    const ins = regOps.length > 0 ? rng.pick(regOps) : fn.ops[fn.ops.length - 1];
-    const badReg = fn.regCount + rng.nextInt(0, 40);
-    if (mode === 3) {
-      b.writeUInt16LE(badReg, ins.off + 2); // dst
-      b.writeUInt16LE(badReg, ins.off + 4); // a
-      return { category, detail: `reg_oob_op${ins.op}`, bytes: resignTbc(b) };
-    }
-    b.writeUInt16LE(513 + rng.nextInt(0, 200), fn.regCountOff);
-    return { category, detail: 'reg_count_max_overflow', bytes: resignTbc(b) };
-  }
-
-  if (category === 'jump_targets') {
-    const mode = rng.nextInt(0, 7);
-    if (mode === 0 && fnsWithBranches.length > 0) {
-      const fn = rng.pick(fnsWithBranches);
-      const br = rng.pick(fn.ops.filter((o) => o.op === 34 || o.op === 35));
-      b.writeInt32LE(rng.pick([-1, -42, fn.opCount, fn.opCount + 100]), br.off + 8);
-      return { category, detail: 'jump_target_oob', bytes: resignTbc(b) };
-    }
-    if (mode === 1 && fnsWithLoopFuel.length > 0) {
-      const fn = rng.pick(fnsWithLoopFuel);
-      const lf = rng.pick(fn.ops.filter((o) => o.op === 1 && o.a === 2));
-      b[lf.off] = 0; // replace loop fuel with nop -> unmetered CFG cycle
-      return { category, detail: 'unmetered_loop', bytes: resignTbc(b) };
-    }
-    if (mode === 2) {
-      const fn = rng.pick(layout.functions);
-      b[fn.ops[0].off] = 0; // replace entry fuel with nop
-      return { category, detail: 'missing_entry_fuel', bytes: resignTbc(b) };
-    }
-    if (mode === 3) {
-      const fn = rng.pick(layout.functions);
-      const last = fn.ops[fn.ops.length - 1];
-      b[last.off] = 0; // non-terminating last op
-      return { category, detail: 'unterminated_fn', bytes: resignTbc(b) };
-    }
-    if (mode === 4) {
-      const fn = rng.pick(layout.functions);
-      const ins = rng.pick(fn.ops);
-      b[ins.off] = rng.pick([8, 9, 160, 200, 255]); // invalid disk opcode or internal superinstruction
-      return { category, detail: 'invalid_opcode', bytes: resignTbc(b) };
-    }
-    if (mode === 5) {
-      const fn = rng.pick(layout.functions);
-      const ins = rng.pick(fn.ops);
-      b[ins.off + 1] = 1 + rng.nextInt(0, 7); // non-zero flags
-      return { category, detail: 'nonzero_flags', bytes: resignTbc(b) };
-    }
-    const fn = rng.pick(layout.functions);
-    const ins = rng.pick(fn.ops);
-    b.writeUInt32LE(500, ins.off + 12); // span.start > span.end
-    b.writeUInt32LE(100, ins.off + 16);
-    return { category, detail: 'inverted_source_span', bytes: resignTbc(b) };
-  }
-
-  if (category === 'exception_spans') {
-    if (fnsWithHandlers.length > 0) {
-      const fn = rng.pick(fnsWithHandlers);
-      const h = rng.pick(fn.handlers);
-      const mode = rng.nextInt(0, 5);
-      if (mode === 0) {
-        b.writeUInt32LE(h.tryEnd, h.off); // try_start >= try_end
-        return { category, detail: 'handler_start_ge_end', bytes: resignTbc(b) };
-      }
-      if (mode === 1) {
-        b.writeUInt32LE(fn.opCount + 1 + rng.nextInt(0, 10), h.off + 4); // try_end > op_count
-        return { category, detail: 'handler_end_oob', bytes: resignTbc(b) };
-      }
-      if (mode === 2) {
-        b.writeUInt32LE(fn.opCount + rng.nextInt(0, 20), h.off + 8); // handler_pc >= op_count
-        return { category, detail: 'handler_pc_oob', bytes: resignTbc(b) };
-      }
-      if (mode === 3) {
-        b[h.off + 12] = 2 + rng.nextInt(0, 10); // invalid is_finally bool
-        return { category, detail: 'handler_bad_finally_flag', bytes: resignTbc(b) };
-      }
-      b.writeUInt16LE(257 + rng.nextInt(0, 50), fn.handlerCountOff);
-      return { category, detail: 'handler_count_overflow', bytes: resignTbc(b) };
-    }
-    const fn = rng.pick(layout.functions);
-    b.writeUInt16LE(300, fn.handlerCountOff);
-    return { category, detail: 'handler_count_overflow', bytes: resignTbc(b) };
-  }
-
-  if (category === 'constant_pool') {
-    const mode = rng.nextInt(0, 5);
-    if (mode === 0) {
-      b.writeUInt16LE(4097 + rng.nextInt(0, 100), layout.f64CountOff);
-      return { category, detail: 'f64_count_overflow', bytes: resignTbc(b) };
-    }
-    if (mode === 1) {
-      b.writeUInt16LE(4097 + rng.nextInt(0, 100), layout.strCountOff);
-      return { category, detail: 'str_count_overflow', bytes: resignTbc(b) };
-    }
-    if (mode === 2 && layout.strEntries.length > 0) {
-      const se = rng.pick(layout.strEntries);
-      b.writeUInt32LE(65537 + rng.nextInt(0, 1000), se.lenOff);
-      return { category, detail: 'str_len_overflow', bytes: resignTbc(b) };
-    }
-    if (mode === 3 && fnsWithPoolOps.length > 0) {
-      const fn = rng.pick(fnsWithPoolOps);
-      const ins = rng.pick(fn.ops.filter((o) => o.op === 6 || o.op === 70 || o.op === 40 || o.op === 41));
-      b.writeInt32LE(rng.pick([-1, 4099, 10000]), ins.off + 8);
-      return { category, detail: `pool_idx_oob_op${ins.op}`, bytes: resignTbc(b) };
-    }
-    b.writeUInt16LE(0, layout.globalCountOff);
-    const fn = layout.functions.find((f) => f.ops.some((o) => o.op === 40 || o.op === 41));
-    if (fn) return { category, detail: 'global_count_shrunk', bytes: resignTbc(b) };
-    b.writeUInt16LE(4097, layout.f64CountOff);
-    return { category, detail: 'f64_count_overflow_fallback', bytes: resignTbc(b) };
-  }
-
-  // raw_bitflip: flip 1..4 random bits without re-signing -> verifies integrity / header rejection
-  const flips = 1 + rng.nextInt(0, 4);
-  for (let k = 0; k < flips; k++) {
-    const pos = rng.nextInt(0, b.length);
-    b[pos] ^= 1 << rng.nextInt(0, 8);
-  }
-  return { category: 'raw_bitflip', detail: `raw_${flips}bit`, bytes: b };
-}
-
-function runVmVerifyAsync(vmExe, inputBytes, timeoutMs = 5000) {
-  return new Promise((resolve) => {
-    const child = spawn(vmExe, ['--verify-only'], {
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    const outChunks = [];
-    const errChunks = [];
-    let settled = false;
-    let timedOut = false;
-
-    const timer = setTimeout(() => {
-      if (settled) return;
-      timedOut = true;
-      try { child.kill(); } catch { /* ignore */ }
-    }, timeoutMs);
-
-    child.stdout.on('data', (c) => outChunks.push(c));
-    child.stderr.on('data', (c) => errChunks.push(c));
-    child.on('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({ status: null, signal: null, timedOut, error: err.message, stdout: '', stderr: '' });
-    });
-    child.on('close', (code, signal) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        status: code,
-        signal,
-        timedOut,
-        stdout: Buffer.concat(outChunks).toString('utf8').trim(),
-        stderr: Buffer.concat(errChunks).toString('utf8').trim(),
-      });
-    });
-    child.stdin.on('error', () => { /* child may exit early on bad header */ });
-    child.stdin.end(inputBytes);
-  });
-}
-
-/**
- * Execute >= 200 deterministic structural & bit-flip `.tbc` verifier fuzz cases.
+ * Execute >= 240 deterministic structural & bit-flip `.tbc` verifier/predecode/superinstruction
+ * fuzz cases across both core and E1/E2 (`160..171`) seed modules.
  */
 export async function runBytecodeMutationFuzz(opts = {}) {
   const cfg = resolveFuzzConfig(opts);
   const rng = createSeededRng(cfg.seed ^ 0x1a2b3c4d);
   const bins = opts.bins ?? await ensureFuzzBinaries(opts);
-  const compiled = compileTsSourceToR05Bytecode(SEED_BYTECODE_TS, {
-    filePath: '/src/fuzz_seed.ts',
-    entries: ['entry'],
-    frontend: bins.frontendExe,
-    core: bins.coreIrExe,
+  return runBytecodeMutationFuzzWithDeps({
+    cfg,
+    rng,
+    bins,
+    concurrency: opts.concurrency,
+    timeoutMs: opts.timeoutMs,
   });
-
-  // Sanity: unmutated seed MUST verify cleanly with exit 0
-  const baseline = await runVmVerifyAsync(bins.vmExe, compiled.bytes, 5000);
-  if (baseline.status !== 0) {
-    throw new Error(`e9-bytecode-fuzz: baseline seed failed verification: ${baseline.stderr}`);
-  }
-
-  const layout = parseTbcSectionLayout(compiled.bytes);
-  const categories = [
-    'magic',
-    'header',
-    'section_offsets',
-    'register_indices',
-    'jump_targets',
-    'exception_spans',
-    'constant_pool',
-    'raw_bitflip',
-  ];
-
-  const cases = [];
-  for (let i = 0; i < cfg.bytecodeIters; i++) {
-    const category = categories[i % categories.length];
-    const mutated = buildBytecodeMutationCase(compiled.bytes, layout, category, rng);
-    cases.push({ index: i, ...mutated });
-  }
-
-  const errorCodeHistogram = Object.create(null);
-  const categoryCounts = Object.create(null);
-  const failures = [];
-  let rejectedCount = 0;
-  let crashCount = 0;
-  let hangCount = 0;
-
-  const concurrency = Math.min(8, Math.max(1, opts.concurrency ?? 8));
-  let cursor = 0;
-  const worker = async () => {
-    while (cursor < cases.length) {
-      const c = cases[cursor++];
-      const res = await runVmVerifyAsync(bins.vmExe, c.bytes, opts.timeoutMs ?? 5000);
-      categoryCounts[c.category] = (categoryCounts[c.category] ?? 0) + 1;
-      if (res.timedOut) {
-        hangCount++;
-        failures.push({ index: c.index, category: c.category, detail: c.detail, reason: 'timeout' });
-        continue;
-      }
-      if (res.signal || res.status === null) {
-        crashCount++;
-        failures.push({ index: c.index, category: c.category, detail: c.detail, reason: `crash:${res.signal ?? res.error}` });
-        continue;
-      }
-      const match = res.stderr.match(/r05-verify-reject:([A-Za-z0-9_]+)/);
-      if (res.status !== 4 || !match) {
-        failures.push({
-          index: c.index,
-          category: c.category,
-          detail: c.detail,
-          reason: `unexpected status=${res.status} stderr=${res.stderr} stdout=${res.stdout}`,
-        });
-        continue;
-      }
-      rejectedCount++;
-      const code = match[1];
-      errorCodeHistogram[code] = (errorCodeHistogram[code] ?? 0) + 1;
-    }
-  };
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-
-  return {
-    ok: failures.length === 0 && crashCount === 0 && hangCount === 0 && rejectedCount === cases.length,
-    seed: cfg.seed,
-    totalCases: cases.length,
-    rejectedCount,
-    crashCount,
-    hangCount,
-    categoriesCovered: Object.keys(categoryCounts).sort(),
-    categoryCounts,
-    distinctVerifyErrors: Object.keys(errorCodeHistogram).sort(),
-    errorCodeHistogram,
-    failures,
-  };
 }
 
 // ============================================================================
-// Campaign 2: >= 100 Randomized Differential Programs (VM vs AOT -O2) + Reducer
+// Campaign 2: >= 100 Randomized 4-Way Differential Programs + Dual-ISA DLL + Reducer
 // ============================================================================
 const DIFF_SCHEDULE = Object.freeze([
   { category: 'scalars', variant: 'mixed_int_float' },
@@ -769,6 +252,24 @@ const DIFF_SCHEDULE = Object.freeze([
   { category: 'exceptions_traps', variant: 'trap_checked_narrow' },
   { category: 'exceptions_traps', variant: 'trap_checked_float' },
   { category: 'control_flow', variant: undefined },
+  // E1: withScratch + nested ScratchSpan / ReadScratchSpan + unwind + OOB traps
+  { category: 'scratch_arena', variant: 'nested_spans' },
+  { category: 'scratch_arena', variant: 'scratch_multi_scalar' },
+  { category: 'scratch_arena', variant: 'scratch_unwind_catch' },
+  { category: 'scratch_arena', variant: 'scratch_oob_read' },
+  { category: 'scratch_arena', variant: 'scratch_oob_write' },
+  // E2: Vec2f..Mat4f strict math + ByteWriter/ByteReader LE/BE round-trip + OOB traps
+  { category: 'vec_binary', variant: 'vec_strict_math' },
+  { category: 'vec_binary', variant: 'quat_mat4_algebraic' },
+  { category: 'vec_binary', variant: 'quat_mat4_full' },
+  { category: 'vec_binary', variant: 'byte_codec_roundtrip' },
+  { category: 'vec_binary', variant: 'byte_writer_oob' },
+  { category: 'vec_binary', variant: 'byte_reader_oob' },
+  // E3: generalized start-offset bounded loops + strict f32 SIMD + scratch + OOB fallback
+  { category: 'bounded_loops', variant: 'start_offset_span' },
+  { category: 'bounded_loops', variant: 'start_offset_f32_simd' },
+  { category: 'bounded_loops', variant: 'start_offset_scratch' },
+  { category: 'bounded_loops', variant: 'start_offset_oob_trap' },
 ]);
 
 function runVmCaseFromCompiled(vmExe, compiled, entryName, rawArgs, unfused, fuel = 100000) {
@@ -796,15 +297,24 @@ function runVmCaseFromCompiled(vmExe, compiled, entryName, rawArgs, unfused, fue
   return parseStdoutWithJsonResult(run.stdout.toString('utf8')).result;
 }
 
-function runAotCaseFromArtifact(artifact, entryName, rawArgs, fuel = 100000) {
-  const exportMeta = artifact.aotMeta?.exports?.[entryName] ?? artifact.compiled?.tmeta?.exports?.[entryName];
+function runAotCaseFromArtifact(artifact, entryName, rawArgs, opts = {}) {
+  const fuel = opts.fuel ?? 100000;
+  const exportMeta = artifact.aotMeta?.exports?.[entryName] ?? opts.compiled?.tmeta?.exports?.[entryName];
   const normalizedArgs = validateAndNormalizeCliArgs(rawArgs, exportMeta?.paramTypes, entryName);
   const runArgs = ['--entry', entryName, '--fuel', String(fuel)];
   if (normalizedArgs.length > 0) runArgs.push('--args', normalizedArgs.join(','));
 
+  const env = { ...process.env };
+  if (opts.forceIsa) {
+    env.TSFG_FORCE_ISA = opts.forceIsa;
+  } else {
+    delete env.TSFG_FORCE_ISA;
+  }
+
   const run = spawnSync(artifact.exePath, runArgs, {
     windowsHide: true,
     maxBuffer: 16 * 1024 * 1024,
+    env,
   });
   const rawOut = run.stdout.toString('utf8');
   const parsed = parseStdoutWithJsonResult(rawOut);
@@ -814,7 +324,147 @@ function runAotCaseFromArtifact(artifact, entryName, rawArgs, fuel = 100000) {
   return parsed.result;
 }
 
-async function runSingleIsolatedMismatchCheck(source, prog, bins, workDir) {
+function runServeBatch(runtimeExe, bcPath, requests, extraEnv = {}) {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = { ...process.env, ...extraEnv };
+  if (!('TSFG_FORCE_ISA' in extraEnv)) delete env.TSFG_FORCE_ISA;
+  const input = `${requests.map((r) => JSON.stringify(r)).join('\n')}\n`;
+  const res = spawnSync(runtimeExe, ['--serve', bcPath], {
+    input,
+    encoding: 'utf8',
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+    env,
+  });
+  if (res.status !== 0) {
+    throw new Error(`e9-diff: tsfg-runtime --serve failed (${res.status}): ${res.stderr}`);
+  }
+  const byId = new Map();
+  for (const line of res.stdout.trim().split(/\r?\n/).filter(Boolean)) {
+    const obj = JSON.parse(line);
+    if (obj.id !== undefined) byId.set(obj.id, obj);
+  }
+  return byId;
+}
+
+/**
+ * Compile a dual-ISA `@system` SoA DLL (`_v2` + `_avx2`) and verify bit-exact 3-way parity:
+ *   `VM === AOT(TSFG_FORCE_ISA=x86-64-v2) === AOT(auto/avx2)`
+ * Also returns real hardware `hostSupportsAvx2` probed via CPUID + OS XGETBV.
+ */
+async function runDualIsaSystemDllDiff(bins, rng, workDir) {
+  const sysDir = path.join(workDir, 'dual_isa_sys');
+  await mkdir(sysDir, { recursive: true });
+  const src = `
+@component
+class Pos { x: f32 = 0.0; y: f32 = 0.0; }
+@component
+class Vel { vx: f32 = 0.0; vy: f32 = 0.0; }
+@system
+export function integrate(q: Query<[Write<Pos>, Read<Vel>]>, dt: f32): void {
+  for (const [p, v] of q) {
+    p.x = p.x + v.vx * dt;
+    p.y = p.y + v.vy * dt;
+  }
+}
+export function main(): i32 { return 0; }
+`;
+  const dllArt = await compileTsToWindowsAot(src, {
+    entry: 'main',
+    mode: 'dll',
+    outDir: sysDir,
+    tag: 'e9_dual_isa_sys',
+    emitPdb: false,
+    frontend: bins.frontendExe,
+    core: bins.coreIrExe,
+    runtimeLib: bins.runtimeLib,
+  });
+  const bcPath = path.join(sysDir, 'host.tbc');
+  await writeFile(bcPath, dllArt.compiled.bytes);
+
+  const entities = [
+    { Pos: { x: -1.0000002384185791, y: -0.0 }, Vel: { vx: 1.0000001192092896, vy: -0.0 } },
+    { Pos: { x: 1.401298464324817e-45, y: -1.401298464324817e-45 }, Vel: { vx: 1.0e-40, vy: -1.0e-40 } },
+  ];
+  for (let i = entities.length; i < 21; i++) {
+    const rx = ((rng.nextU32() % 40) - 20) * 0.25;
+    const ry = ((rng.nextU32() % 40) - 20) * 0.125;
+    const rvx = ((rng.nextU32() % 20) - 10) * 0.5 + 0.0009765625;
+    const rvy = ((rng.nextU32() % 20) - 10) * 0.25;
+    entities.push({ Pos: { x: rx, y: ry }, Vel: { vx: rvx, vy: rvy } });
+  }
+  const dt = 1.0000001192092896;
+  const setup = [
+    {
+      id: 1,
+      method: 'ecs_register_components',
+      params: {
+        components: [
+          { name: 'Pos', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }] },
+          { name: 'Vel', fields: [{ name: 'vx', type: 'f32' }, { name: 'vy', type: 'f32' }] },
+        ],
+      },
+    },
+    { id: 2, method: 'ecs_spawn', params: { entities } },
+  ];
+  const runCase = (sys, env) => {
+    const byId = runServeBatch(bins.runtimeExe, bcPath, [
+      ...setup,
+      { id: 3, method: 'ecs_step', params: { steps: 2, deterministic: true, workers: 1, systems: [sys] } },
+      { id: 4, method: 'ecs_inspect', params: { limit: 64 } },
+    ], env);
+    return { step: byId.get(3), inspect: byId.get(4) };
+  };
+
+  const vmOut = runCase({
+    name: 'integrate',
+    accesses: [{ component: 'Pos', access: 'write' }, { component: 'Vel', access: 'read' }],
+    paramsF32: [dt],
+    ops: [
+      { kind: 'f32_scale_add', dst: [0, 0], a: [1, 0], param: 0 },
+      { kind: 'f32_scale_add', dst: [0, 1], a: [1, 1], param: 0 },
+    ],
+  }, {});
+  const v2Out = runCase({
+    name: 'integrate',
+    accesses: [{ component: 'Pos', access: 'write' }, { component: 'Vel', access: 'read' }],
+    paramsF32: [dt],
+    nativeDll: dllArt.dllPath,
+    nativeSymbol: 'tsfg_sys_integrate',
+    nativeKind: 'integrate_2d',
+  }, { TSFG_FORCE_ISA: 'x86-64-v2' });
+  const autoOut = runCase({
+    name: 'integrate',
+    accesses: [{ component: 'Pos', access: 'write' }, { component: 'Vel', access: 'read' }],
+    paramsF32: [dt],
+    nativeDll: dllArt.dllPath,
+    nativeSymbol: 'tsfg_sys_integrate',
+    nativeKind: 'integrate_2d',
+  }, {});
+
+  const vmHex = JSON.stringify((vmOut.inspect?.entities ?? []).map((e) => e.components.Pos.packedHex));
+  const v2Hex = JSON.stringify((v2Out.inspect?.entities ?? []).map((e) => e.components.Pos.packedHex));
+  const autoHex = JSON.stringify((autoOut.inspect?.entities ?? []).map((e) => e.components.Pos.packedHex));
+  const hostSupportsAvx2 = autoOut.step?.activeIsa === 'avx2';
+  const ok =
+    Boolean(vmOut.step?.ok) &&
+    Boolean(v2Out.step?.ok) &&
+    Boolean(autoOut.step?.ok) &&
+    v2Out.step?.resolvedIsa === 'x86-64-v2' &&
+    autoOut.step?.resolvedIsa === autoOut.step?.activeIsa &&
+    vmHex === v2Hex &&
+    vmHex === autoHex;
+
+  return {
+    ok,
+    hostSupportsAvx2,
+    v2ResolvedIsa: v2Out.step?.resolvedIsa ?? 'unknown',
+    autoResolvedIsa: autoOut.step?.resolvedIsa ?? 'unknown',
+    entityCount: entities.length,
+  };
+}
+
+async function runSingleIsolatedMismatchCheck(source, prog, bins, workDir, useAvx2) {
   try {
     const compiled = compileTsSourceToR05Bytecode(source, {
       filePath: '/src/reduce_cand.ts',
@@ -822,32 +472,60 @@ async function runSingleIsolatedMismatchCheck(source, prog, bins, workDir) {
       frontend: bins.frontendExe,
       core: bins.coreIrExe,
     });
+    const vmUnfused = normalizeTsTierOutcome(
+      runVmCaseFromCompiled(bins.vmExe, compiled, prog.entry, prog.args, true),
+      prog.returnKind,
+    );
     const vmFused = normalizeTsTierOutcome(
       runVmCaseFromCompiled(bins.vmExe, compiled, prog.entry, prog.args, false),
       prog.returnKind,
     );
-    const aotRun = await runTsOnWindowsAot(source, {
+    const aotV2Art = await compileTsToWindowsAot(source, {
       entry: prog.entry,
       entries: [prog.entry],
-      args: prog.args,
       profile: 'release',
+      isa: 'x86-64-v2',
       emitPdb: false,
-      outDir: path.join(workDir, `red_${Date.now()}`),
-      tag: 'reduce_o2',
+      outDir: path.join(workDir, `red_v2_${Date.now()}`),
+      tag: 'reduce_v2',
       frontend: bins.frontendExe,
       core: bins.coreIrExe,
       runtimeLib: bins.runtimeLib,
     });
-    const aotO2 = normalizeTsTierOutcome(aotRun.result, prog.returnKind);
-    return !compareStrictTsOutcomes(vmFused, { aot_release_o2: aotO2 }).ok;
+    const aotV2 = normalizeTsTierOutcome(
+      runAotCaseFromArtifact(aotV2Art, prog.entry, prog.args, { forceIsa: 'x86-64-v2', compiled: aotV2Art.compiled }),
+      prog.returnKind,
+    );
+    const aotFastArt = useAvx2
+      ? await compileHirJsonToWindowsAotExe(aotV2Art.compiled.hirJson, {
+          entry: prog.entry,
+          profile: 'release',
+          isa: 'avx2',
+          outDir: path.join(workDir, `red_avx2_${Date.now()}`),
+          tag: 'reduce_avx2',
+          core: bins.coreIrExe,
+          runtimeLib: bins.runtimeLib,
+        })
+      : aotV2Art;
+    const aotAvx2 = normalizeTsTierOutcome(
+      runAotCaseFromArtifact(aotFastArt, prog.entry, prog.args, { compiled: aotV2Art.compiled }),
+      prog.returnKind,
+    );
+    return !compareStrictTsOutcomes(vmUnfused, {
+      vm_fused: vmFused,
+      aot_x86_64_v2: aotV2,
+      aot_avx2: aotAvx2,
+    }).ok;
   } catch {
     return false;
   }
 }
 
 /**
- * Execute >= 100 randomized differential R01 TypeScript programs (VM unfused === VM fused ===
- * AOT -O2 === Independent Oracle) via `generator.mjs`, auto-invoking `reducer.mjs` on mismatch.
+ * Execute >= 100 randomized differential R01 + E1–E3 TypeScript programs across 4-way equivalence:
+ *   `VM(unfused) === VM(fused) === AOT(x86-64-v2 via TSFG_FORCE_ISA=x86-64-v2) === AOT(avx2)`
+ * (plus independent oracle where applicable + dual-ISA `@system` SoA DLL check),
+ * automatically invoking `reducer.mjs` on any mismatch.
  */
 export async function runDifferentialFuzz(opts = {}) {
   const cfg = resolveFuzzConfig(opts);
@@ -871,8 +549,13 @@ export async function runDifferentialFuzz(opts = {}) {
   const categoryCounts = Object.create(null);
   const failures = [];
   let passedCount = 0;
+  let oracleCheckedCount = 0;
+  let dualIsaSystem = null;
 
   try {
+    dualIsaSystem = await runDualIsaSystemDllDiff(bins, rng, workDir);
+    const useAvx2Exe = dualIsaSystem.hostSupportsAvx2;
+
     for (let start = 0; start < programs.length; start += batchSize) {
       const batch = programs.slice(start, start + batchSize);
       const batchId = Math.floor(start / batchSize);
@@ -893,33 +576,54 @@ export async function runDifferentialFuzz(opts = {}) {
 
       const batchSource = `${wrapperLines.join('\n')}\n`;
       const batchDir = path.join(workDir, `batch_${batchId}`);
-      const artifact = await compileTsToWindowsAot(batchSource, {
+      const artifactV2 = await compileTsToWindowsAot(batchSource, {
         filePath: '/src/batch.ts',
         additionalFiles,
         entry: entries[0],
         entries,
         mode: 'exe',
         profile: 'release',
+        isa: 'x86-64-v2',
         emitPdb: false,
-        outDir: batchDir,
-        tag: `diff_b${batchId}`,
+        outDir: path.join(batchDir, 'v2'),
+        tag: `diff_v2_b${batchId}`,
         frontend: bins.frontendExe,
         core: bins.coreIrExe,
         runtimeLib: bins.runtimeLib,
       });
 
+      const artifactAvx2 = useAvx2Exe
+        ? await compileHirJsonToWindowsAotExe(artifactV2.compiled.hirJson, {
+            entry: entries[0],
+            profile: 'release',
+            isa: 'avx2',
+            outDir: path.join(batchDir, 'avx2'),
+            tag: `diff_avx2_b${batchId}`,
+            core: bins.coreIrExe,
+            runtimeLib: bins.runtimeLib,
+          })
+        : artifactV2;
+
       for (let j = 0; j < batch.length; j++) {
         const p = batch[j];
         const caseName = entries[j];
         const oracle = evalTsReferenceOracle(p);
-        const vmUnfusedRaw = runVmCaseFromCompiled(bins.vmExe, artifact.compiled, caseName, p.args, true);
-        const vmFusedRaw = runVmCaseFromCompiled(bins.vmExe, artifact.compiled, caseName, p.args, false);
-        const aotO2Raw = runAotCaseFromArtifact(artifact, caseName, p.args);
+        if (oracle !== null) oracleCheckedCount++;
+        const vmUnfusedRaw = runVmCaseFromCompiled(bins.vmExe, artifactV2.compiled, caseName, p.args, true);
+        const vmFusedRaw = runVmCaseFromCompiled(bins.vmExe, artifactV2.compiled, caseName, p.args, false);
+        const aotV2Raw = runAotCaseFromArtifact(artifactV2, caseName, p.args, {
+          forceIsa: 'x86-64-v2',
+          compiled: artifactV2.compiled,
+        });
+        const aotAvx2Raw = runAotCaseFromArtifact(artifactAvx2, caseName, p.args, {
+          compiled: artifactV2.compiled,
+        });
 
         const backends = {
           vm_unfused: normalizeTsTierOutcome(vmUnfusedRaw, p.returnKind),
           vm_fused: normalizeTsTierOutcome(vmFusedRaw, p.returnKind),
-          aot_release_o2: normalizeTsTierOutcome(aotO2Raw, p.returnKind),
+          aot_x86_64_v2: normalizeTsTierOutcome(aotV2Raw, p.returnKind),
+          aot_avx2: normalizeTsTierOutcome(aotAvx2Raw, p.returnKind),
         };
         const verdict = compareStrictTsOutcomes(oracle, backends);
         categoryCounts[p.category] = (categoryCounts[p.category] ?? 0) + 1;
@@ -931,7 +635,7 @@ export async function runDifferentialFuzz(opts = {}) {
           try {
             reduced = await reduceFailingTsProgram(
               p.source,
-              (cand) => runSingleIsolatedMismatchCheck(cand, p, bins, path.join(workDir, `reduce_${p.index}`)),
+              (cand) => runSingleIsolatedMismatchCheck(cand, p, bins, path.join(workDir, `reduce_${p.index}`), useAvx2Exe),
               { frontendExe: bins.frontendExe },
             );
           } catch {
@@ -956,10 +660,13 @@ export async function runDifferentialFuzz(opts = {}) {
   }
 
   return {
-    ok: failures.length === 0 && passedCount === programs.length,
+    ok: failures.length === 0 && passedCount === programs.length && Boolean(dualIsaSystem?.ok),
     seed: cfg.seed,
     totalCases: programs.length,
     passedCount,
+    oracleCheckedCount,
+    tiersVerified: ['vm_unfused', 'vm_fused', 'aot_x86_64_v2', 'aot_avx2'],
+    dualIsaSystem,
     categoriesCovered: Object.keys(categoryCounts).sort(),
     categoryCounts,
     failures,
@@ -1025,16 +732,8 @@ export function entry(a: i32, b: i32): i32 {
 }
 
 // ============================================================================
-// Campaign 3: Concurrent Hot-Reload + Moving GC + .tmeta + ECS Cancel / Arena OOM
+// Campaign 3: Concurrent Hot-Reload + Moving GC + E5 CommandBuffer + Changed<T> + .tmeta
 // ============================================================================
-/**
- * High-churn stress campaign delegating to `./churn-stress.mjs`:
- *   A. Live `tsfg-runtime --serve` hot-reload (valid bytecode/native/rollback + invalid rejections),
- *      `.tmeta` live tweaks (valid + transactional rollback + stale handles), and 4-worker ECS steps;
- *   B. Native multi-threaded Zig runtime stress probe with `gc_stress_interval = 16`, concurrent
- *      `FunctionCell` readers vs writer patches, ECS `CancelToken` cancellation, `ValueArena`
- *      OOM/epoch traps, and `DebugAllocator` zero-leak verification.
- */
 export async function runConcurrentChurnStress(opts = {}) {
   const cfg = resolveFuzzConfig(opts);
   const rng = createSeededRng(cfg.seed ^ 0x77cc55aa);
