@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "unified-verify.h"
 #include "unified/ecs-v2-verify.h"
+#include "unified/spirv/spirv-shared-atomics.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/LLVMContext.h"
@@ -103,8 +104,9 @@ bool isAbiSafeType(llvm::StringRef rawType, const HirProgram &prog, std::set<std
 // Collect expression-level effects and array mutations.
 void scanExprEffects(const HirExpr *e, const HirProgram &prog, std::set<std::string> &effs, bool &mutArr) {
   if (!e) return;
-  if ((e->kind == "new" && !isZeroAllocEcsV2Expr(*e, prog)) || e->kind == "array_lit" ||
-      e->kind == "object_lit" || e->kind == "obj_lit" || e->kind == "tuple_lit" || e->kind == "closure") {
+  if ((e->kind == "new" && !isValueType(e->type, prog) && !isZeroAllocEcsV2Expr(*e, prog)) ||
+      e->kind == "array_lit" || e->kind == "object_lit" || e->kind == "obj_lit" ||
+      e->kind == "tuple_lit" || e->kind == "closure") {
     effs.insert("alloc");
     effs.insert("managed_ref");
     if (e->kind == "closure") effs.insert("closure");
@@ -609,35 +611,11 @@ bool verifyUnifiedHir(const HirProgram &prog, VerifiedEffects &outEffects,
     }
     bv.checkStmtList(fn.body, {});
 
-    // @gpu_kernel verification
+    // @gpu_kernel verification (E6: 3D workgroup dims, <= 16 KiB shared memory, 32-bit int atomics)
     if (fn.kind == "gpu_kernel" || fn.gpuKernel.has_value()) {
-      if (!fn.gpuKernel.has_value()) {
-        addDiag(diags, "r11-gpu-missing-metadata", "r01-gpu", "semantic",
-                "@gpu_kernel '" + fn.name + "' missing gpuKernel metadata", fn.span);
-      } else {
-        const auto &gk = *fn.gpuKernel;
-        if (gk.workgroupSize < 1 || gk.workgroupSize > 1024) {
-          addDiag(diags, "r11-gpu-invalid-workgroup", "r01-gpu", "semantic",
-                  "@gpu_kernel '" + fn.name + "' workgroupSize must be in 1..1024", fn.span);
-        }
-        for (const auto &b : gk.bindings) {
-          std::set<std::string> visiting;
-          std::string reason;
-          if (!isAbiSafeType(b.elementType, prog, visiting, reason)) {
-            addDiag(diags, "r11-gpu-illegal-param", "r01-gpu", "semantic",
-                    "@gpu_kernel '" + fn.name + "' binding '" + b.name + "' has non-ABI element type: " + reason,
-                    fn.span);
-          }
-        }
-      }
-      const auto &eff = outEffects.transitiveEffectsByFn[fn.id];
-      for (llvm::StringRef forbidden :
-           {"alloc", "managed_ref", "throw", "host_call", "indirect_call", "async", "closure"}) {
-        if (eff.count(forbidden.str())) {
-          addDiag(diags, "r11-gpu-illegal-effect", "r01-gpu", "semantic",
-                  "@gpu_kernel '" + fn.name + "' forbids effect '" + forbidden.str() + "'", fn.span);
-        }
-      }
+      verifyGpuKernelV2(prog, fn, outEffects.transitiveEffectsByFn[fn.id], diags);
+    } else {
+      verifyNonGpuFunctionForGpuIntrinsics(fn, diags);
     }
 
     // @system ECS verification

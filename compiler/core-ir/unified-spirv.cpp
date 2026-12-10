@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "unified-spirv.h"
+#include "unified/spirv/spirv-shared-atomics.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVAttributes.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVDialect.h"
 #include "mlir/Dialect/SPIRV/IR/SPIRVOps.h"
@@ -51,8 +52,8 @@ struct SpirvKernelBuilder {
   mlir::Type i1Ty, i32Ty, f32Ty;
   mlir::VectorType vec3I32Ty;
 
-  spv::GlobalVariableOp gidVar;
-  bool usedGid = false;
+  SpirvBuiltinsState builtins;
+  SpirvWorkgroupSharedState sharedVars;
   std::map<std::string, SpirvBindingInfo> bindingsByName;
   std::map<std::string, SpirvLocal> locals;
   std::vector<std::pair<mlir::Block *, mlir::Block *>> loopBlocks; // {continueBlk, mergeBlk}
@@ -64,43 +65,12 @@ struct SpirvKernelBuilder {
         i1Ty(b.getI1Type()), i32Ty(b.getI32Type()), f32Ty(b.getF32Type()),
         vec3I32Ty(mlir::VectorType::get({3}, b.getI32Type())) {}
 
-  mlir::Type mapElemType(llvm::StringRef tsfgTy, uint32_t &strideOut) {
-    if (tsfgTy == "f32" || tsfgTy == "f64" || tsfgTy == "number") {
-      strideOut = 4;
-      return f32Ty;
-    }
-    if (tsfgTy == "bool" || tsfgTy == "boolean") {
-      strideOut = 4;
-      return i32Ty;
-    }
-    if (isIntScalarType(tsfgTy)) {
-      strideOut = 4;
-      return i32Ty;
-    }
-    if (const auto *td = prog.findType(tsfgTy)) {
-      llvm::SmallVector<mlir::Type, 8> memberTypes;
-      llvm::SmallVector<spv::StructType::OffsetInfo, 8> offsets;
-      uint32_t off = 0;
-      for (const auto &fld : td->fields) {
-        uint32_t fs = 4;
-        mlir::Type ft = mapElemType(fld.type, fs);
-        if (!ft) return nullptr;
-        uint32_t align = std::max<uint32_t>(fs, 4);
-        off = (off + align - 1) & ~(align - 1);
-        offsets.push_back(off);
-        memberTypes.push_back(ft);
-        off += fs;
-      }
-      if (memberTypes.empty()) {
-        memberTypes.push_back(i32Ty);
-        offsets.push_back(0);
-        off = 4;
-      }
-      strideOut = (off + 3) & ~3u;
-      return spv::StructType::get(memberTypes, offsets);
-    }
-    error = "[unified-spirv-type] unsupported GPU element type '" + tsfgTy.str() + "'";
-    return nullptr;
+  mlir::Type mapElemType(llvm::StringRef tsfgTy, uint32_t &strideOut, bool explicitLayout = true) {
+    uint32_t sz = 4, al = 4;
+    mlir::Type t = mapSpirvElementType(prog, b, tsfgTy, explicitLayout, sz, al, error);
+    if (!t) return nullptr;
+    strideOut = spirvAlignedStride(sz, al);
+    return t;
   }
 
   mlir::Type mapLocalType(llvm::StringRef tsfgTy) {
@@ -108,7 +78,7 @@ struct SpirvKernelBuilder {
     if (tsfgTy == "f32" || tsfgTy == "f64" || tsfgTy == "number") return f32Ty;
     if (isIntScalarType(tsfgTy)) return i32Ty;
     uint32_t stride = 4;
-    return mapElemType(tsfgTy, stride);
+    return mapElemType(tsfgTy, stride, /*explicitLayout=*/false);
   }
 
   mlir::Value constI32(int32_t v) {
@@ -124,13 +94,19 @@ struct SpirvKernelBuilder {
   }
 
   // Hoist all local variable declarations to function entry block (SPIR-V spec requirement!).
+  // `WorkgroupShared<T>` locals bind directly to module-scope `StorageClass::Workgroup` globals.
   void collectLocalVarStmt(const HirStmt &s) {
     if (s.kind == "var" && !s.name.empty() && !locals.count(s.name)) {
-      mlir::Type lt = mapLocalType(s.type);
-      if (lt) {
-        auto ptrTy = spv::PointerType::get(lt, spv::StorageClass::Function);
-        auto varOp = spv::VariableOp::create(b, loc, ptrTy, spv::StorageClass::Function, mlir::Value{});
-        locals[s.name] = {varOp.getResult(), lt, s.type};
+      if (isWorkgroupSharedType(s.type) || sharedVars.isSharedLocal(s.name) ||
+          (s.expr && s.expr->kind == "gpu_shared")) {
+        // Bound via `sharedVars.localToSharedName`, not a Function-scope variable.
+      } else {
+        mlir::Type lt = mapLocalType(s.type);
+        if (lt) {
+          auto ptrTy = spv::PointerType::get(lt, spv::StorageClass::Function);
+          auto varOp = spv::VariableOp::create(b, loc, ptrTy, spv::StorageClass::Function, mlir::Value{});
+          locals[s.name] = {varOp.getResult(), lt, s.type};
+        }
       }
     }
     if (s.init) collectLocalVarStmt(*s.init);
@@ -161,6 +137,46 @@ struct SpirvKernelBuilder {
     }
     if (val.getType().isInteger(32) && targetTy.isInteger(1)) {
       return spv::INotEqualOp::create(b, loc, val, constI32(0)).getResult();
+    }
+    if (auto srcSt = llvm::dyn_cast<spv::StructType>(val.getType())) {
+      if (auto dstSt = llvm::dyn_cast<spv::StructType>(targetTy);
+          dstSt && srcSt.getNumElements() == dstSt.getNumElements()) {
+        llvm::SmallVector<mlir::Value, 8> fields;
+        for (unsigned i = 0; i < srcSt.getNumElements(); ++i) {
+          mlir::Value f = spv::CompositeExtractOp::create(
+                              b, loc, val, llvm::ArrayRef<int32_t>{static_cast<int32_t>(i)})
+                              .getResult();
+          if (f.getType() != dstSt.getElementType(i)) {
+            // Recursive re-pack for nested struct / Mat4f arrays
+            if (auto sa = llvm::dyn_cast<spv::ArrayType>(f.getType())) {
+              if (auto da = llvm::dyn_cast<spv::ArrayType>(dstSt.getElementType(i));
+                  da && sa.getNumElements() == da.getNumElements()) {
+                llvm::SmallVector<mlir::Value, 4> elems;
+                for (unsigned k = 0; k < sa.getNumElements(); ++k) {
+                  elems.push_back(spv::CompositeExtractOp::create(
+                                      b, loc, f, llvm::ArrayRef<int32_t>{static_cast<int32_t>(k)})
+                                      .getResult());
+                }
+                f = spv::CompositeConstructOp::create(b, loc, da, elems).getResult();
+              }
+            }
+          }
+          fields.push_back(f);
+        }
+        return spv::CompositeConstructOp::create(b, loc, dstSt, fields).getResult();
+      }
+    }
+    if (auto srcArr = llvm::dyn_cast<spv::ArrayType>(val.getType())) {
+      if (auto dstArr = llvm::dyn_cast<spv::ArrayType>(targetTy);
+          dstArr && srcArr.getNumElements() == dstArr.getNumElements()) {
+        llvm::SmallVector<mlir::Value, 4> elems;
+        for (unsigned k = 0; k < srcArr.getNumElements(); ++k) {
+          elems.push_back(spv::CompositeExtractOp::create(
+                              b, loc, val, llvm::ArrayRef<int32_t>{static_cast<int32_t>(k)})
+                              .getResult());
+        }
+        return spv::CompositeConstructOp::create(b, loc, dstArr, elems).getResult();
+      }
     }
     return val;
   }
@@ -264,13 +280,100 @@ struct SpirvKernelBuilder {
       return constBool(e->boolVal);
     }
     if (e->kind == "gpu_builtin") {
-      usedGid = true;
-      int32_t compIdx = 0;
-      if (e->op == "gpuGlobalInvocationIdY") compIdx = 1;
-      else if (e->op == "gpuGlobalInvocationIdZ") compIdx = 2;
-      auto addr = spv::AddressOfOp::create(b, loc, gidVar).getResult();
-      auto vec = spv::LoadOp::create(b, loc, addr).getResult();
-      return spv::CompositeExtractOp::create(b, loc, vec, llvm::ArrayRef<int32_t>{compIdx}).getResult();
+      bool isVoid = false;
+      return builtins.emitBuiltin(e->op, b, loc, isVoid, error);
+    }
+    if (e->kind == "gpu_shared") {
+      // Module-level Workgroup GlobalVariable is already declared; declaration stmt is a no-op.
+      return nullptr;
+    }
+    if (e->kind == "gpu_atomic") {
+      if (!e->receiver || e->receiver->kind != "local") {
+        error = "[r11-gpu-atomic-type] gpuAtomic receiver must be a StorageBuffer or WorkgroupShared local";
+        return nullptr;
+      }
+      const size_t wantArgs = (e->op == "gpuAtomicCompareExchange") ? 3u : 2u;
+      if (e->args.size() != wantArgs) {
+        error = "[r11-gpu-atomic-type] " + e->op + " invalid argument count";
+        return nullptr;
+      }
+      mlir::Value idx = lowerExpr(e->args[0].get());
+      if (!idx) return nullptr;
+      llvm::SmallVector<mlir::Value, 2> valArgs;
+      for (size_t ai = 1; ai < wantArgs; ++ai) {
+        mlir::Value av = lowerExpr(e->args[ai].get());
+        if (!av) return nullptr;
+        av = coerceValue(av, e->args[ai]->type, e->ownerType.empty() ? e->type : e->ownerType);
+        valArgs.push_back(av);
+      }
+      mlir::Value elemPtr;
+      bool isShared = false;
+      std::string elemTsfg;
+      if (const auto *si = sharedVars.findByLocal(e->receiver->name)) {
+        elemPtr = sharedVars.emitElemPtr(*si, idx, b, loc);
+        isShared = true;
+        elemTsfg = si->tsfgElemType;
+      } else {
+        auto bit = bindingsByName.find(e->receiver->name);
+        if (bit == bindingsByName.end() || !bit->second.isBuffer) {
+          error = "[r11-gpu-atomic-type] unresolved atomic buffer '" + e->receiver->name + "'";
+          return nullptr;
+        }
+        if (bit->second.addressSpace == "storage_readonly") {
+          error = "[r11-gpu-atomic-type] cannot run atomic op on StorageReadBuffer '" + bit->first + "'";
+          return nullptr;
+        }
+        elemPtr = emitBufferElemPtr(bit->second, idx);
+        elemTsfg = bit->second.tsfgElemType;
+      }
+      return emitSpirvAtomicOp(e->op, elemTsfg, elemPtr, isShared, valArgs, b, loc, error);
+    }
+    if (e->kind == "arr_op" && e->op == "length") {
+      if (e->receiver && e->receiver->kind == "local") {
+        if (const auto *si = sharedVars.findByLocal(e->receiver->name)) {
+          return constI32(si->count);
+        }
+      }
+      error = "[unified-spirv-op] unsupported length query in @gpu_kernel";
+      return nullptr;
+    }
+    if (e->kind == "vec_op") {
+      auto lowerF32Arg = [&](size_t i) -> mlir::Value {
+        if (i >= e->args.size()) return nullptr;
+        mlir::Value v = lowerExpr(e->args[i].get());
+        return coerceValue(v, e->args[i]->type, "f32");
+      };
+      if (e->op == "vec2f" && e->args.size() == 2) {
+        mlir::Value x = lowerF32Arg(0), y = lowerF32Arg(1);
+        if (!x || !y) return nullptr;
+        return spv::CompositeConstructOp::create(b, loc, mlir::VectorType::get({2}, f32Ty), mlir::ValueRange{x, y}).getResult();
+      }
+      if (e->op == "vec3f" && e->args.size() == 3) {
+        mlir::Value x = lowerF32Arg(0), y = lowerF32Arg(1), z = lowerF32Arg(2);
+        if (!x || !y || !z) return nullptr;
+        return spv::CompositeConstructOp::create(b, loc, mlir::VectorType::get({3}, f32Ty), mlir::ValueRange{x, y, z}).getResult();
+      }
+      if (e->op == "vec4f" && e->args.size() == 4) {
+        mlir::Value x = lowerF32Arg(0), y = lowerF32Arg(1), z = lowerF32Arg(2), w = lowerF32Arg(3);
+        if (!x || !y || !z || !w) return nullptr;
+        return spv::CompositeConstructOp::create(b, loc, mlir::VectorType::get({4}, f32Ty), mlir::ValueRange{x, y, z, w}).getResult();
+      }
+    }
+    if (e->kind == "new") {
+      if (const auto *td = prog.findType(e->type)) {
+        if ((td->kind == "value" || td->kind == "component") && td->fields.size() == e->args.size()) {
+          mlir::Type stTy = mapLocalType(e->type);
+          if (!stTy) return nullptr;
+          llvm::SmallVector<mlir::Value, 8> fvals;
+          for (size_t fi = 0; fi < td->fields.size(); ++fi) {
+            mlir::Value fv = lowerExpr(e->args[fi].get());
+            if (!fv) return nullptr;
+            fv = coerceValue(fv, e->args[fi]->type, td->fields[fi].type);
+            fvals.push_back(fv);
+          }
+          return spv::CompositeConstructOp::create(b, loc, stTy, fvals).getResult();
+        }
+      }
     }
     if (e->kind == "local") {
       auto lit = locals.find(e->name);
@@ -315,10 +418,24 @@ struct SpirvKernelBuilder {
       if (llvm::isa<spv::StructType>(recvVal.getType())) {
         return spv::CompositeExtractOp::create(b, loc, recvVal, llvm::ArrayRef<int32_t>{e->fieldIndex}).getResult();
       }
+      if (llvm::isa<mlir::VectorType>(recvVal.getType())) {
+        int32_t idx = e->fieldIndex;
+        if (e->name == "x") idx = 0;
+        else if (e->name == "y") idx = 1;
+        else if (e->name == "z") idx = 2;
+        else if (e->name == "w") idx = 3;
+        return spv::CompositeExtractOp::create(b, loc, recvVal, llvm::ArrayRef<int32_t>{idx}).getResult();
+      }
       return recvVal;
     }
     if (e->kind == "elem_get") {
       if (e->receiver && e->receiver->kind == "local") {
+        if (const auto *si = sharedVars.findByLocal(e->receiver->name)) {
+          mlir::Value idx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
+          if (!idx) return nullptr;
+          auto elemPtr = sharedVars.emitElemPtr(*si, idx, b, loc);
+          return spv::LoadOp::create(b, loc, elemPtr).getResult();
+        }
         auto bit = bindingsByName.find(e->receiver->name);
         if (bit != bindingsByName.end() && bit->second.isBuffer) {
           mlir::Value idx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->right.get());
@@ -327,11 +444,27 @@ struct SpirvKernelBuilder {
           return spv::LoadOp::create(b, loc, elemPtr).getResult();
         }
       }
-      error = "[unified-spirv-elem] elem_get requires a GPU StorageBuffer/StorageReadBuffer parameter";
+      error = "[unified-spirv-elem] elem_get requires a GPU StorageBuffer/StorageReadBuffer/WorkgroupShared target";
       return nullptr;
     }
     if (e->kind == "elem_set") {
       if (e->receiver && e->receiver->kind == "local") {
+        if (const auto *si = sharedVars.findByLocal(e->receiver->name)) {
+          mlir::Value idx = lowerExpr(!e->args.empty() ? e->args[0].get() : e->left.get());
+          const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
+          mlir::Value rhs = lowerExpr(rhsNode);
+          if (!idx || !rhs) return nullptr;
+          auto elemPtr = sharedVars.emitElemPtr(*si, idx, b, loc);
+          if (!e->op.empty() && e->op != "=") {
+            std::string binOp = e->op.substr(0, e->op.size() - 1);
+            mlir::Value oldVal = spv::LoadOp::create(b, loc, elemPtr).getResult();
+            rhs = emitBinary(binOp, si->tsfgElemType, si->tsfgElemType, oldVal, rhs);
+            if (!rhs) return nullptr;
+          }
+          rhs = coerceValue(rhs, rhsNode ? rhsNode->type : e->type, si->tsfgElemType);
+          spv::StoreOp::create(b, loc, elemPtr, rhs);
+          return rhs;
+        }
         auto bit = bindingsByName.find(e->receiver->name);
         if (bit != bindingsByName.end() && bit->second.isBuffer) {
           if (bit->second.addressSpace == "storage_readonly") {
@@ -349,12 +482,51 @@ struct SpirvKernelBuilder {
             rhs = emitBinary(binOp, bit->second.tsfgElemType, bit->second.tsfgElemType, oldVal, rhs);
             if (!rhs) return nullptr;
           }
-          rhs = coerceValue(rhs, rhsNode ? rhsNode->type : e->type, bit->second.tsfgElemType);
+          if (rhs.getType() != bit->second.elemType) {
+            if (auto srcSt = llvm::dyn_cast<spv::StructType>(rhs.getType())) {
+              if (auto dstSt = llvm::dyn_cast<spv::StructType>(bit->second.elemType);
+                  dstSt && srcSt.getNumElements() == dstSt.getNumElements()) {
+                llvm::SmallVector<mlir::Value, 8> fields;
+                for (unsigned i = 0; i < srcSt.getNumElements(); ++i) {
+                  mlir::Value f = spv::CompositeExtractOp::create(
+                                      b, loc, rhs, llvm::ArrayRef<int32_t>{static_cast<int32_t>(i)})
+                                      .getResult();
+                  if (auto sa = llvm::dyn_cast<spv::ArrayType>(f.getType())) {
+                    if (auto da = llvm::dyn_cast<spv::ArrayType>(dstSt.getElementType(i));
+                        da && sa != da && sa.getNumElements() == da.getNumElements()) {
+                      llvm::SmallVector<mlir::Value, 4> elems;
+                      for (unsigned k = 0; k < sa.getNumElements(); ++k) {
+                        elems.push_back(spv::CompositeExtractOp::create(
+                                            b, loc, f, llvm::ArrayRef<int32_t>{static_cast<int32_t>(k)})
+                                            .getResult());
+                      }
+                      f = spv::CompositeConstructOp::create(b, loc, da, elems).getResult();
+                    }
+                  }
+                  fields.push_back(f);
+                }
+                rhs = spv::CompositeConstructOp::create(b, loc, dstSt, fields).getResult();
+              }
+            } else if (auto srcArr = llvm::dyn_cast<spv::ArrayType>(rhs.getType())) {
+              if (auto dstArr = llvm::dyn_cast<spv::ArrayType>(bit->second.elemType);
+                  dstArr && srcArr.getNumElements() == dstArr.getNumElements()) {
+                llvm::SmallVector<mlir::Value, 4> elems;
+                for (unsigned k = 0; k < srcArr.getNumElements(); ++k) {
+                  elems.push_back(spv::CompositeExtractOp::create(
+                                      b, loc, rhs, llvm::ArrayRef<int32_t>{static_cast<int32_t>(k)})
+                                      .getResult());
+                }
+                rhs = spv::CompositeConstructOp::create(b, loc, dstArr, elems).getResult();
+              }
+            } else {
+              rhs = coerceValue(rhs, rhsNode ? rhsNode->type : e->type, bit->second.tsfgElemType);
+            }
+          }
           spv::StoreOp::create(b, loc, elemPtr, rhs);
           return rhs;
         }
       }
-      error = "[unified-spirv-elem] elem_set requires a GPU StorageBuffer parameter";
+      error = "[unified-spirv-elem] elem_set requires a GPU StorageBuffer or WorkgroupShared target";
       return nullptr;
     }
     if (e->kind == "unary") {
@@ -635,16 +807,15 @@ struct SpirvKernelBuilder {
     auto &modBody = mod->getBodyRegion().front();
     b.setInsertionPointToStart(&modBody);
 
-    // 1. Declare BuiltIn GlobalInvocationId input variable (`vec3<u32>`).
-    auto gidPtrTy = spv::PointerType::get(vec3I32Ty, spv::StorageClass::Input);
-    gidVar = spv::GlobalVariableOp::create(b, loc, gidPtrTy, "tsfg_global_invocation_id",
-                                             spv::BuiltIn::GlobalInvocationId);
+    // 1. Declare BuiltIn input variables (`GlobalInvocationId`, `LocalInvocationId`,
+    //    `WorkgroupId`, `LocalInvocationIndex`). Unused variables are erased before EntryPoint.
+    builtins.declareAll(b, loc);
 
     // 2. Declare StorageBuffer / Uniform descriptor bindings.
     llvm::json::Array bindingsMeta;
     for (const auto &gb : gk.bindings) {
       uint32_t elemStride = 4;
-      mlir::Type elemTy = mapElemType(gb.elementType, elemStride);
+      mlir::Type elemTy = mapElemType(gb.elementType, elemStride, /*explicitLayout=*/true);
       if (!elemTy) return false;
       bool isBuf = (gb.addressSpace == "storage_readonly" || gb.addressSpace == "storage_readwrite");
       mlir::Type blockTy;
@@ -675,6 +846,13 @@ struct SpirvKernelBuilder {
       });
     }
 
+    // 2b. Declare StorageClass::Workgroup fixed-length array globals for `declareWorkgroupShared<T>(count)`.
+    llvm::json::Array sharedMeta;
+    if (!sharedVars.declareGlobals(prog, gk, b, loc, sharedMeta, error)) {
+      return false;
+    }
+    sharedVars.collectLocalBindings(fn.body);
+
     // 3. Emit kernel entry function.
     auto spvFn = spv::FuncOp::create(b, loc, gk.name, b.getFunctionType({}, {}));
     auto *entryBlk = new mlir::Block();
@@ -693,17 +871,16 @@ struct SpirvKernelBuilder {
       spv::ReturnOp::create(b, loc);
     }
 
-    // 4. Emit EntryPoint + LocalSize ExecutionMode.
+    // 4. Emit EntryPoint + 3D LocalSize ExecutionMode.
     b.setInsertionPointToEnd(&modBody);
-    llvm::SmallVector<mlir::Attribute, 4> iface;
-    if (usedGid) {
-      iface.push_back(mlir::SymbolRefAttr::get(&ctx, gidVar.getSymName()));
-    } else {
-      gidVar.erase();
-    }
+    llvm::SmallVector<mlir::Attribute, 8> iface;
+    builtins.finalizeInterface(ctx, iface);
+    const int32_t wgX = gk.workgroupDims[0] > 0 ? gk.workgroupDims[0] : gk.workgroupSize;
+    const int32_t wgY = gk.workgroupDims[1] > 0 ? gk.workgroupDims[1] : 1;
+    const int32_t wgZ = gk.workgroupDims[2] > 0 ? gk.workgroupDims[2] : 1;
     spv::EntryPointOp::create(b, loc, spv::ExecutionModel::GLCompute, spvFn, iface);
     spv::ExecutionModeOp::create(b, loc, spvFn, spv::ExecutionMode::LocalSize,
-                                   llvm::ArrayRef<int32_t>{gk.workgroupSize, 1, 1});
+                                 llvm::ArrayRef<int32_t>{wgX, wgY, wgZ});
 
     // 5. Verify genuine MLIR `spirv.module`.
     if (mlir::failed(mlir::verify(mod->getOperation()))) {
@@ -734,14 +911,19 @@ struct SpirvKernelBuilder {
     }
 
     out.kernelName = gk.name;
-    out.workgroupSize = gk.workgroupSize;
+    out.workgroupSize = wgX * wgY * wgZ;
+    out.workgroupDims = {wgX, wgY, wgZ};
+    out.totalSharedBytes = gk.totalSharedBytes;
     out.words.assign(words.begin(), words.end());
     out.metadata = llvm::json::Object{
         {"family", "tsfg.unified-spirv"},
         {"spirvVersion", "1.3"},
         {"magic", "0x07230203"},
         {"kernel", gk.name},
-        {"workgroupSize", llvm::json::Array{gk.workgroupSize, 1, 1}},
+        {"workgroupSize", llvm::json::Array{wgX, wgY, wgZ}},
+        {"workgroupDims", llvm::json::Array{wgX, wgY, wgZ}},
+        {"sharedBuffers", std::move(sharedMeta)},
+        {"totalSharedBytes", static_cast<int64_t>(gk.totalSharedBytes)},
         {"wordCount", static_cast<int64_t>(out.words.size())},
         {"byteSize", static_cast<int64_t>(out.words.size() * 4)},
         {"bindings", std::move(bindingsMeta)},

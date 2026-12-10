@@ -13,6 +13,8 @@ namespace tsfg::unified {
 struct SpirvEmitResult {
   std::string kernelName;
   int32_t workgroupSize = 1;
+  std::array<int32_t, 3> workgroupDims = {1, 1, 1};
+  int32_t totalSharedBytes = 0;
   std::vector<uint32_t> words;
   std::string spirvMlirText;
   llvm::json::Value metadata = nullptr;

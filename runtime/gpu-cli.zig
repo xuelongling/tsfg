@@ -8,6 +8,9 @@
 //!        tsfg-r11-gpu.exe --dispatch-spec-stdin
 //!      Executes arbitrary `StorageBuffer<T>` readonly/readwrite + `UniformBuffer<T>` + PushConstant
 //!      SPIR-V 1.3 compute kernels with fence-guarded `GpuKernelCell` hot-reload on Lavapipe!
+//!   3. Multi-Pass 3D Compute Pipeline Mode (E6 `dispatchMultiPass` with `VkBufferMemoryBarrier`):
+//!        tsfg-r11-gpu.exe --multi-pass-spec <spec.json>
+//!        tsfg-r11-gpu.exe --multi-pass-spec-stdin
 const std = @import("std");
 const gpu = @import("vulkan-gpu.zig");
 
@@ -298,6 +301,191 @@ fn runDispatchSpecMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []c
     try writeStdout(io, out.items);
 }
 
+fn runMultiPassSpecMode(allocator: std.mem.Allocator, io: std.Io, json_bytes: []const u8) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidSpec;
+    const root = parsed.value.object;
+
+    const loader_path = if (root.get("loaderPath")) |v| v.string else "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll";
+    const icd_path = if (root.get("icdPath")) |v| v.string else "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json";
+    const budget: usize = if (root.get("memoryBudgetBytes")) |v| @intCast(try jsonAsU64(v)) else 16 * 1024 * 1024;
+
+    var dev = try gpu.VulkanGpuDevice.init(allocator, loader_path, icd_path, budget);
+    defer dev.deinit();
+
+    const bufs_v = root.get("buffers") orelse return error.MissingBuffers;
+    if (bufs_v != .array or bufs_v.array.items.len == 0) return error.MissingBuffers;
+    const nbuf = bufs_v.array.items.len;
+
+    const buf_names = try allocator.alloc([]const u8, nbuf);
+    defer allocator.free(buf_names);
+    const gpu_bufs = try allocator.alloc(gpu.GpuBuffer, nbuf);
+    @memset(gpu_bufs, .{});
+    defer {
+        for (gpu_bufs) |*b| {
+            if (b.buffer != 0) dev.destroyBuffer(b);
+        }
+        allocator.free(gpu_bufs);
+    }
+    const out_paths = try allocator.alloc(?[]const u8, nbuf);
+    defer allocator.free(out_paths);
+
+    for (bufs_v.array.items, 0..) |bv, bi| {
+        if (bv != .object) return error.InvalidSpec;
+        const bo = bv.object;
+        buf_names[bi] = (bo.get("name") orelse return error.InvalidSpec).string;
+        const is_uniform = if (bo.get("kind")) |kv| std.mem.eql(u8, kv.string, "uniform") else false;
+
+        var init_bytes: std.ArrayListUnmanaged(u8) = .empty;
+        defer init_bytes.deinit(allocator);
+        if (bo.get("f32Data")) |dv| {
+            for (dv.array.items) |it| {
+                const f: f32 = @floatCast(try jsonAsF64(it));
+                var b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b, @bitCast(f), .little);
+                try init_bytes.appendSlice(allocator, &b);
+            }
+        } else if (bo.get("i32Data")) |dv| {
+            for (dv.array.items) |it| {
+                const x: i32 = @intCast(try jsonAsI64(it));
+                var b: [4]u8 = undefined;
+                std.mem.writeInt(i32, &b, x, .little);
+                try init_bytes.appendSlice(allocator, &b);
+            }
+        } else if (bo.get("u32Data")) |dv| {
+            for (dv.array.items) |it| {
+                const x: u32 = @intCast(try jsonAsU64(it));
+                var b: [4]u8 = undefined;
+                std.mem.writeInt(u32, &b, x, .little);
+                try init_bytes.appendSlice(allocator, &b);
+            }
+        } else if (bo.get("inputPath")) |ip| {
+            if (ip == .string) {
+                const raw = try std.Io.Dir.cwd().readFileAlloc(io, ip.string, allocator, .limited(32 * 1024 * 1024));
+                defer allocator.free(raw);
+                try init_bytes.appendSlice(allocator, raw);
+            }
+        }
+
+        const byte_size: usize = if (bo.get("byteSize")) |bs|
+            @intCast(try jsonAsU64(bs))
+        else
+            @max(init_bytes.items.len, 16);
+
+        gpu_bufs[bi] = if (is_uniform) try dev.createUniformBuffer(byte_size) else try dev.createBuffer(byte_size);
+        if (init_bytes.items.len > 0) {
+            try dev.uploadBytes(gpu_bufs[bi], init_bytes.items);
+        } else {
+            const zeros = try allocator.alloc(u8, byte_size);
+            defer allocator.free(zeros);
+            @memset(zeros, 0);
+            try dev.uploadBytes(gpu_bufs[bi], zeros);
+        }
+        out_paths[bi] = if (bo.get("outputPath")) |op| (if (op == .string) op.string else null) else null;
+    }
+
+    const passes_v = root.get("passes") orelse return error.MissingPasses;
+    if (passes_v != .array or passes_v.array.items.len == 0 or passes_v.array.items.len > gpu.MAX_MULTI_PASS_COUNT) {
+        return error.InvalidSpec;
+    }
+    const npass = passes_v.array.items.len;
+
+    const kvs = try allocator.alloc(?*gpu.KernelVersion, npass);
+    @memset(kvs, null);
+    defer {
+        for (kvs) |mkv| {
+            if (mkv) |kv| gpu.pipeline.destroyKernelVersion(&dev, kv);
+        }
+        allocator.free(kvs);
+    }
+
+    var pass_bound: [gpu.MAX_MULTI_PASS_COUNT][gpu.MAX_KERNEL_BINDINGS]gpu.BoundBuffer = undefined;
+    var pass_descs: [gpu.MAX_MULTI_PASS_COUNT]gpu.ComputePassDesc = undefined;
+
+    for (passes_v.array.items, 0..) |pv, pi| {
+        if (pv != .object) return error.InvalidSpec;
+        const po = pv.object;
+        const spv_path = (po.get("spirvPath") orelse return error.MissingSpirvPath).string;
+        const spv_bytes = try std.Io.Dir.cwd().readFileAlloc(io, spv_path, allocator, .limited(4 * 1024 * 1024));
+        defer allocator.free(spv_bytes);
+        const feats = try gpu.inspectSpirvV2(spv_bytes);
+
+        const pb_v = po.get("bindings") orelse return error.MissingBindings;
+        if (pb_v != .array or pb_v.array.items.len == 0 or pb_v.array.items.len > gpu.MAX_KERNEL_BINDINGS) {
+            return error.InvalidSpec;
+        }
+        const nbp = pb_v.array.items.len;
+        const layout_b = try allocator.alloc(gpu.BindingDesc, nbp);
+        defer allocator.free(layout_b);
+
+        for (pb_v.array.items, 0..) |bv, bi| {
+            const bo = bv.object;
+            const b_idx: u32 = if (bo.get("binding")) |v| @intCast(try jsonAsU64(v)) else @intCast(bi);
+            const as_str = (bo.get("addressSpace") orelse return error.InvalidSpec).string;
+            const kind = gpu.DescriptorKind.fromAddressSpace(as_str) orelse return error.InvalidSpec;
+            const target_name = (bo.get("buffer") orelse return error.InvalidSpec).string;
+
+            var found_idx: ?usize = null;
+            for (buf_names, 0..) |nm, idx| {
+                if (std.mem.eql(u8, nm, target_name)) {
+                    found_idx = idx;
+                    break;
+                }
+            }
+            const buf_i = found_idx orelse return error.InvalidSpec;
+            layout_b[bi] = .{ .binding = b_idx, .kind = kind };
+            pass_bound[pi][bi] = .{ .binding = b_idx, .buffer = gpu_bufs[buf_i] };
+        }
+
+        var groups: [3]u32 = .{ 1, 1, 1 };
+        if (po.get("groups")) |gv| {
+            if (gv == .array) {
+                for (0..@min(gv.array.items.len, 3)) |gi| {
+                    groups[gi] = @intCast(@max(1, try jsonAsU64(gv.array.items[gi])));
+                }
+            }
+        }
+        const entry_point: ?[]const u8 = if (po.get("entryPoint")) |ep|
+            (if (ep == .string and ep.string.len > 0) ep.string else null)
+        else
+            null;
+
+        kvs[pi] = try dev.compileKernelVersion(pi + 1, spv_bytes, .{
+            .bindings = layout_b,
+            .push_constant_bytes = 0,
+            .entry_point = entry_point,
+            .workgroup_size = feats.base.workgroup_size,
+        });
+        pass_descs[pi] = .{
+            .kernel = kvs[pi].?,
+            .bound_buffers = pass_bound[pi][0..nbp],
+            .groups = groups,
+        };
+    }
+
+    const mp_stats = try dev.dispatchMultiPass(pass_descs[0..npass]);
+
+    for (0..nbuf) |bi| {
+        if (out_paths[bi]) |op| {
+            const tmp = try allocator.alloc(u8, gpu_bufs[bi].byte_size);
+            defer allocator.free(tmp);
+            try dev.downloadBytes(gpu_bufs[bi], tmp);
+            try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = op, .data = tmp });
+        }
+    }
+
+    const dev_name = std.mem.sliceTo(&dev.device_name, 0);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(allocator);
+    try out.print(
+        allocator,
+        "{{\"status\":\"ok\",\"deviceName\":\"{s}\",\"apiVersion\":{d},\"passesExecuted\":{d},\"barriersEmitted\":{d},\"bufferCount\":{d}}}\n",
+        .{ dev_name, dev.api_version, mp_stats.passes_executed, mp_stats.barriers_emitted, nbuf },
+    );
+    try writeStdout(io, out.items);
+}
+
 pub fn main(init: std.process.Init) !void {
     const allocator = init.gpa;
     const io = init.io;
@@ -321,6 +509,22 @@ pub fn main(init: std.process.Init) !void {
         const bytes = try std.Io.Dir.cwd().readFileAlloc(io, args[2], allocator, .limited(16 * 1024 * 1024));
         defer allocator.free(bytes);
         try runDispatchSpecMode(allocator, io, bytes);
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "--multi-pass-spec-stdin")) {
+        const bytes = try readStdinAll(allocator, io);
+        defer allocator.free(bytes);
+        try runMultiPassSpecMode(allocator, io, bytes);
+        return;
+    }
+    if (std.mem.eql(u8, args[1], "--multi-pass-spec")) {
+        if (args.len < 3) {
+            std.debug.print("r11-gpu-cli: --multi-pass-spec requires a JSON file path\n", .{});
+            std.process.exit(2);
+        }
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, args[2], allocator, .limited(16 * 1024 * 1024));
+        defer allocator.free(bytes);
+        try runMultiPassSpecMode(allocator, io, bytes);
         return;
     }
 

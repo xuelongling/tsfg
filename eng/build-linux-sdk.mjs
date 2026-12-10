@@ -32,6 +32,8 @@ const REQUIRED_RUNTIME_VM_SOURCES = [
   'runtime/ecs/query-filters.zig',
   'runtime/ecs/command-buffer.zig',
   'runtime/c-abi/ecs-abi.zig',
+  'runtime/gpu/shared-atomics.zig',
+  'runtime/gpu/ecs-gpu-bridge.zig',
 ];
 
 const REQUIRED_SDK_TOOLING_FILES = [
