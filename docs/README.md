@@ -10,9 +10,8 @@
 
 - **专项总台账与协作规约**：[`plans/README.md`](plans/README.md)
 - **当前活跃专项**：
-  - [2026-12 tsfg 全栈产品演进与认证收口专项（E1–E10）](plans/active/2026-12-full-product-evolution/plan.md)（实时进度 [`progress.md`](plans/active/2026-12-full-product-evolution/progress.md)，权威规格 [`spec/full-product-evolution.md`](spec/full-product-evolution.md)）
   - [2026-12 原生增量前端、C-ABI 合流与 Zig 主控 CLI 专项（N1–N8，阶段 A+B）](plans/active/2026-12-zig-cli-frontend-convergence/plan.md)（实时进度 [`progress.md`](plans/active/2026-12-zig-cli-frontend-convergence/progress.md)，权威规格 [`spec/zig-cli-and-native-frontend-convergence.md`](spec/zig-cli-and-native-frontend-convergence.md)）
-- **已归档专项**：[`plans/archive/README.md`](plans/archive/README.md)（含已收口的 [2026-12 代码质量与 Vibecoding 文档治理专项](plans/archive/2026-12-codebase-governance/progress.md) 与 [2026-12 Jai 工程特性吸收与安全增强专项（S1–S5）](plans/archive/2026-12-jai-enhancements/progress.md)，规格见 [`spec/jai-inspired-enhancements.md`](spec/jai-inspired-enhancements.md)）
+- **已归档专项**：[`plans/archive/README.md`](plans/archive/README.md)（含已收口的 [2026-12 代码质量与 Vibecoding 文档治理专项](plans/archive/2026-12-codebase-governance/progress.md)、[2026-12 Jai 工程特性吸收与安全增强专项（S1–S5）](plans/archive/2026-12-jai-enhancements/progress.md) 与 [2026-12 tsfg 全栈产品演进与认证收口专项（E1–E10）](plans/archive/2026-12-full-product-evolution/progress.md)，规格见 [`spec/full-product-evolution.md`](spec/full-product-evolution.md)）
 
 ## 2. 长效架构与工程规范
 

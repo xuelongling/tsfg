@@ -3,7 +3,7 @@
 # Phase 4：R13 系统加固、对抗性 Fuzz 与跨平台发布认证闭环（E9、E10）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/full-product-evolution.md](../../../../spec/full-product-evolution.md)
-状态：in_progress（`E9` Wave 1 `d7a85adcd8` + Wave 2 `af0f2337ff` 已全部合入推送 `tcfg` `origin/dev`；`E10` 进行中，`typescript` 侧 `b2026b0044` 已推送）
+状态：done（Phase 4 全部切片 `E9` `d7a85adcd8` / `af0f2337ff` 与 `E10` `b2026b0044` / `742b619dd7` / `efb4a6e64f` 已全量验收通过并归档）
 前置条件：`E9` 基础部分可并行先行，全量联调依赖 `E4`/`E5`；`E10` 依赖 `E1`–`E9` 全部合入 `dev`
 涉及仓库：`tcfg`（`dev`）
 
@@ -33,9 +33,9 @@
   - 文档与代码地图全面刷新：
     - 用户 SDK 文档：`docs/sdk/{README,getting-started,language-guide,cli-and-project,embedding-c-abi,gpu-and-deployment}.md`；
     - 工程与子系统地图：`docs/README.md`、`docs/r13-release-and-rollback-runbook.md`、`compiler/README.md`、`runtime/README.md`、`tooling/README.md` 以及 `typescript` 仓 `tsc/internal/tsfg/README.md`。
-- **全量 DoD 终验与归档检查表**：
+- **全量 DoD 终验与归档检查表**（全部实测通过，2026-12-10）：
   - [x] `typescript/tsc`：`go test -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` 全绿（115 个 `.go` 文件最大 1,457 `<= 1,500` LOC，`tsc/internal/tsfg/README.md` 已刷新并推送 `origin/dev` @ `b2026b0044`）
-  - [ ] `tcfg/runtime`：`zig build test` 全绿
-  - [ ] `tcfg`：`pnpm run verify`（`0 err, 0 skip`）、`pnpm run test:all`、`pnpm run test:acceptance:aot-diff-all`、`node tooling/tsfgc.mjs bench --json` 全绿
-  - [ ] `tcfg`：`pnpm run test:linux-cross`、`pnpm run sdk:windows`、`pnpm run sdk:linux` 全绿（且全部 `tcfg` 生产文件 `<= 1,200` LOC、测试文件 `<= 1,500` LOC、`contracts/` `0` 破坏）
-  - [ ] 使用 `git mv` 将 `docs/plans/active/2026-12-full-product-evolution` 归档至 `docs/plans/archive/2026-12-full-product-evolution`，同步更新 `docs/plans/{README,active/README,archive/README}.md`，推送双仓 `origin/dev` 并确认工作树与 `.scratch/` 临时产物全部清理完毕
+  - [x] `tcfg/runtime`：`zig build test --summary all` 全绿（15/15 步骤，129/129 测试全通过）
+  - [x] `tcfg`：`tsc --noEmit`（0 err）、R00/R01 `verify`（400 pass / 0 fail，`windows-check` 3/3 `0 skip`）、`test:product`（202/202 pass / 0 fail / 0 skip）、`test:acceptance:aot-diff-all`（340 项：MATCH 310 / DIFF 0 / ERR 0 / SKIP_REJECT 30）、`node tooling/tsfgc.mjs bench --json`（`allEquivalent: true`）全绿
+  - [x] `tcfg`：`tests/release/linux-cross-build.test.mjs`、`tests/release/hardening-and-release-gates.test.mjs`、`sdk:windows`（3,430 文件）与 `sdk:linux`（228 文件，实测 `<= GLIBC_2.28`、`x86-64-v2` 0 VEX/EVEX/AVX/FMA）全绿；全仓生产文件最大 `1,189`（本专项触达最大 `1,175`）`<= 1,200` LOC、测试文件最大 `1,393` `<= 1,500` LOC、`contracts/*` `0` diff、`llvm-project` `0` diff、SPDX 2.3 SBOM 全绿
+  - [x] 使用 `git mv` 将 `docs/plans/active/2026-12-full-product-evolution` 归档至 `docs/plans/archive/2026-12-full-product-evolution`，同步更新 `docs/plans/{README,active/README,archive/README}.md` 与 `docs/README.md`，推送双仓 `origin/dev` 并确认全部专项工作树与临时 SDK 产物清理完毕

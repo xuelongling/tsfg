@@ -2,10 +2,10 @@
 
 # tsfg 全栈产品演进与认证收口专项方案（E1–E10）
 
-状态：in_progress（Phase 0 立项完成，待进入 Phase 1 并行实施）
+状态：archived（Phase 0–4 / E1–E10 全量验收通过并归档，2026-12-10）
 权威规格：[docs/spec/full-product-evolution.md](../../../spec/full-product-evolution.md)
 进度看板：[progress.md](progress.md)
-覆盖仓库：`tcfg`（集成与远端审计分支 `dev`，立项基线 `19da2bbb7f`）、`typescript`（活跃开发分支 `dev`，立项基线 `d8b44ab1cf`）
+覆盖仓库：`tcfg`（集成与远端审计分支 `dev`，立项基线 `19da2bbb7f`，E10 终验合并 `efb4a6e64f`）、`typescript`（活跃开发分支 `dev`，立项基线 `d8b44ab1cf`，终态 `b2026b0044`）
 
 ## 1. 专项目标与双仓边界
 
