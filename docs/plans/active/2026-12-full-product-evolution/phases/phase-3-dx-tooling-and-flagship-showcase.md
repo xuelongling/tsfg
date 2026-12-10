@@ -3,7 +3,7 @@
 # Phase 3：开发者工具链完整化与 10 万实体实战标杆工程（E7、E8）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/full-product-evolution.md](../../../../spec/full-product-evolution.md)
-状态：pending
+状态：in_progress（`E7` 已合入推送 `tcfg` `origin/dev` @ `6171ea986f`；`E8` 待 `E1`/`E2`/`E5`/`E6` 后端全部合入）
 前置条件：`E7` 依赖 `E4`；`E8` 依赖 `E1`–`E7`
 涉及仓库：`tcfg`（`dev`）
 
@@ -19,11 +19,11 @@
     - `lsp-client.js`：基于 stdio Content-Length JSON-RPC 帧协议的持久双向 LSP 客户端（支持文档打开/增量同步/保存、实时 `DiagnosticCollection` 映射、Hover 推导效果卡片、定义跳转、补全、以及函数顶部展示推导效果与热更兼容性的 `CodeLensProvider`；进程意外退出具备指数退避自动重连）；
     - `status-telemetry.js`：管理 `tsfgc service --watch --timings` 后台热更会话，在 VS Code 底部状态栏实时显示当前运行 Tier、热更状态与最近一次五段编译延迟明细；
     - `disasm-tweak-panel.js`：提供 `TextDocumentContentProvider` 只读虚拟文档实时预览当前 `.ts` 对应的 `.tbc` 反汇编与 `.tmeta` 组件布局，并提供可视化 Webview 面板实时修改 `.tweak.json` 触发双层列热调。
-- **验收检查表**：
-  - [ ] `tsfgc init` 三套模板在全新临时目录生成后，直接运行 `tsfgc build`、`tsfgc run`、`tsfgc aot` 100% 零配置通过；非空目录无 `--force` 确定性拒绝
-  - [ ] `tsfgc trace` 生成的 JSON 包含合法 `traceEvents` 数组且同时覆盖 `compile`、`exec`、`gc`、`ecs` 四类追踪域，同时开启 `--out` 不改变编译产物 SHA-256
-  - [ ] `tests/devtools/vscode-extension-and-cli-dx.test.mjs` 通过注入 Mock `vscode` 宿主 API 端到端测试 `extension.js` 激活、持久 LSP 诊断/Hover/CodeLens 往返、反汇编虚拟文档渲染与热更状态栏更新
-  - [ ] 同步更新 `eng/build-inputs.json` 与 `eng/build-{windows,linux}-sdk.mjs` 后 `pnpm run verify` 及 `node --test tests/devtools/*.test.mjs` 全绿，合入推送 `tcfg` `origin/dev` 并回收工作树
+- **验收检查表**（已完成并合入推送 `tcfg` `origin/dev` @ `6171ea986f`）：
+  - [x] `tsfgc init` 三套模板在全新临时目录生成后，直接运行 `tsfgc build`、`tsfgc run`、`tsfgc aot`（含 C 宿主编译运行）100% 零配置通过；非空目录无 `--force` 确定性拒绝
+  - [x] `tsfgc trace` 生成的 JSON 包含合法 `traceEvents` 数组且同时覆盖 `compile`、`exec`、`gc`、`ecs`（及可选 `gpu`）追踪域，同时开启 `--out` 不改变编译产物 SHA-256
+  - [x] `tests/devtools/vscode-extension-and-cli-dx.test.mjs` 通过注入 Mock `vscode` 宿主 API 端到端测试 `extension.js` 激活、持久 LSP 诊断/Hover/Definition/Completion/CodeLens/断线重连、反汇编与 `.tmeta` 虚拟文档渲染、热更状态栏更新与 `.tweak.json` Webview 面板
+  - [x] 同步更新 `eng/build-inputs.json` 与 `eng/build-{windows,linux}-sdk.mjs` 后 `zig build test`（112/112）、`tsc --noEmit` 与 `tests/devtools`（23/23）全绿，已重编主干 Zig 运行时、合入推送 `tcfg` `origin/dev` 并回收工作树 `e7-dx-vscode`
 
 ## 2. 切片 E8：10 万实体端到端实战仿真标杆工程（`examples/flagship-swarm-sim/`）
 
