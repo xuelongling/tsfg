@@ -26,6 +26,7 @@ import {
   spawnAsync,
 } from '../resolve-target.mjs';
 import { runJaiArea } from './area-jai.mjs';
+import { runEvolutionArea } from './area-evolution.mjs';
 
 const selfScript = fileURLToPath(import.meta.url);
 const argv = process.argv.slice(2);
@@ -266,7 +267,11 @@ function runEcsArea() {
     if (/\brandom\s*\(/.test(prelude)) missing.push('Math.random should NOT exist');
     if (!/\bNumber\b/.test(prelude) || !/\bisNaN\b/.test(prelude) || !/\bisFinite\b/.test(prelude) || !/\bisInteger\b/.test(prelude)) missing.push('Number');
     if (!/\bconsole\b/.test(prelude)) missing.push('console');
-    for (const sym of ['no_alloc', 'no_gc', 'no_host_io', 'must_use', 'assertNever']) {
+    for (const sym of [
+      'no_alloc', 'no_gc', 'no_host_io', 'must_use', 'assertNever',
+      'withScratch', 'ScratchSpan', 'Vec3f', 'Mat4f', 'ByteReader', 'ByteWriter',
+      'With', 'Without', 'Changed', 'CommandBuffer', 'WorkgroupShared', 'gpuWorkgroupBarrier', 'gpuAtomicAdd',
+    ]) {
       if (!new RegExp(`\\b${sym}\\b`).test(prelude)) missing.push(sym);
     }
     if (/interface\s+Read<T>\s*\{[^}]*\bvalue\b/.test(prelude) || /interface\s+Write<T>\s*\{[^}]*\bvalue\b/.test(prelude)) {
@@ -1285,6 +1290,7 @@ const areaMap = {
   cabi: runCabiArea,
   'stdlib-gaps': runStdlibGapsArea,
   'jai-s1-s5': () => runJaiArea({ target, makeWorkDir, writeFiles, runTsfgc, runBin, parsePeExports, record }),
+  'evolution-e1-e7': () => runEvolutionArea({ makeWorkDir, writeFiles, runTsfgc, record }),
 };
 
 try {

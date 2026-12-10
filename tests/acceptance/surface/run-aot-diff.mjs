@@ -60,6 +60,7 @@ const CURATED_IDS = [
   'r11-10', 'r11-11', 'r11-12', 'r11-13', 'r11-14', 'r11-15', 'r11-16', 'r11-17', 'r11-18',
   'r11-19', 'r11-20', 'r11-21', 'r11-22', 'r11-23', 'r11-24', 'r11-25', 'r11-26', 'r11-27', 'r11-28', 'r11-29', 'r11-30',
   'jai-01', 'jai-10', 'jai-11', 'jai-13', 'jai-16', 'jai-17', 'jai-18',
+  'evo-01', 'evo-02', 'evo-03', 'evo-06', 'evo-07', 'evo-08', 'evo-09', 'evo-10', 'evo-11',
   'mod-01', 'mod-02', 'mod-03', 'mod-04', 'mod-08', 'mark-01', 'mark-02', 'new-13', 'unk-01',
 ];
 
@@ -69,6 +70,7 @@ const parts = await Promise.all([
   import(pathToFileURL(join(here, 'probes-runtime.mjs')).href),
   import(pathToFileURL(join(here, 'probes-extra.mjs')).href),
   import(pathToFileURL(join(here, 'probes-jai.mjs')).href),
+  import(pathToFileURL(join(here, 'probes-evolution.mjs')).href),
 ]);
 const allProbes = parts.flatMap((m) => m.probes);
 const curatedSet = new Set(CURATED_IDS);
