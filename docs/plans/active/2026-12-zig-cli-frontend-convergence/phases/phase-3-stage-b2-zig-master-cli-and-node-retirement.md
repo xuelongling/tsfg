@@ -3,25 +3,25 @@
 # Phase 3（阶段 B2）：Zig 主控 CLI 合流、零 Node.js SDK 切流与契约收口（N6、N7、N8）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/zig-cli-and-native-frontend-convergence.md](../../../../spec/zig-cli-and-native-frontend-convergence.md)
-状态：pending（`N6`、`N7` 为 `ECP: none`；`N8` 切流以 [`ECP 2026-0012`](../../../../proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md) `Status: accepted` 为硬前置）
+状态：**N6 与 N7 已验收合入 `origin/dev`（`d225629`、`1d56ce2`）；N8 最终零 Node.js SDK 切流推进中（`ECP 2026-0012` 已接受 `9ef5189`）**
 涉及仓库：`tcfg`（`dev`）
 
 ## 1. 切片 N6：Zig 主控 CLI（`tooling/tsfgc/`）核心编译、同进程 VM、AOT 链接与包/基准套件
 
-- **Owner / 分支**：`zig-cli` / `feat/n6-zig-master-cli`（工作树 `<worktrees-root>/n6-zig-master-cli`）
-- **行数与隔离护栏**：全部 `.zig` 文件 `<= 1,200` LOC；`tooling/tsfgc/build.zig` 可编译期复用 `runtime/bytecode/`、`runtime/vm/`、`runtime/core/` 与链接 `libtsfg_core_ir`，但**严禁反向污染** `runtime/build.zig` 的纯运行时目标（`tsfg_runtime`、`tsfg-runtime`、`tsfg-vm`）。
+- **Owner / 分支**：`zig-cli` / `zig-cli-2`（`feat/n6-n7-zig-cli` `0220a7e` → `dev` `d225629`，已回收工作树）
+- **行数与隔离护栏**：全部 `.zig` 生产文件 `<= 961` LOC（上限 `1,200`）；`tooling/tsfgc/build.zig` 单向导入 `runtime/` 模块，`runtime/build.zig` 零反向依赖（129/129 运行时测试全绿）。
 - **执行清单**：
-  - [ ] `tooling/tsfgc/{build.zig,main.zig,args.zig,paths.zig,frontend_client.zig,core_ir_bridge.zig}`：完成跨平台（`x86_64-windows-msvc` / `x86_64-linux-gnu`，基线 `x86-64-v2`）`tsfgc` 构建图、自包含 SDK 路径发现、`TSFGIPC1` 常驻前端客户端与 `tsfg_core_ir.h` C-ABI 桥。
-  - [ ] `tooling/tsfgc/{cmd_compile_run.zig,aot_linker.zig,pkg_manager.zig,cmd_init_bench_trace.zig}`：原生实现 `check`、`build`、`run`（进程内直接验证并执行 `.tbc`，保留完整 CLI `--args` 静态位宽校验）、`aot`（内存发射 `.obj` + 入口 `.obj` 直调 `lld-link` / `ld.lld`）、`pkg`（`tsfg.project.json` 图构建与 `.tpkg` 打包校验）、`lsp`（直转/监管 `tsfg-frontend --lsp`）、`init`、`bench` 与 `trace`。
-  - [ ] 验收：所有子命令在输出协议、退出码、`timingsMs` 五段遥测与错误诊断码上 100% 兼容既有契约；单模块热增量编译 `< 15 ms`、冷启动 `tsfgc run hello.ts` `< 85 ms`。
+  - [x] `tooling/tsfgc/{build.zig,main.zig,args.zig,paths.zig,frontend-client.zig,core-ir-bridge.zig}`：完成跨平台（`x86_64-windows-msvc` / `x86_64-linux-gnu`，基线 `x86-64-v2`）`tsfgc` 构建图、自包含 SDK 路径发现（支持 `TSFG_CORE_IR_DLL`/`TSFG_CORE_IR_LIB`）、`TSFGIPC1 op=1` 常驻二进制帧客户端与 `tsfg_core_ir.h` C-ABI 桥。
+  - [x] `tooling/tsfgc/{cmd-compile-run.zig,aot-linker.zig,pkg-manager.zig,cmd-lsp.zig,cmd-init-bench-trace.zig}`：原生实现 `check`、`build`、`run`（进程内直接验证并执行 `.tbc`，保留 CLI `--args` 静态位宽校验）、`aot`（零 `clang-cl` 直调 `lld-link`/`ld.lld`）、`pkg`、`lsp`（直连 `tsfg-frontend --lsp`）、`init`、`bench`（5 套标准基准 `VM === AOT` + `--compiler-incremental`）与 `trace`。
+  - [x] 验收：37/37 实测 E2E 全绿；单模块热增量编译中位数 **`0.783–0.806 ms`**（p95 `2.026–2.223 ms`，门槛 `< 15 ms`）、冷启动 `tsfgc run hello.ts` 中位数 **`73.16 ms`**（门槛 `< 85 ms`）；`@verifier` #39 签收并合入 `origin/dev`。
 
 ## 2. 切片 N7：Zig 主控 CLI 原生 DAP 调试器与三阶段热更编译服务
 
-- **Owner / 分支**：`zig-cli` / `feat/n7-zig-dap-watch`（工作树 `<worktrees-root>/n7-zig-dap-watch`）
+- **Owner / 分支**：`zig-cli-2`（`dap/*` → `d225629`）+ `core-ir`（`feat/n7-zig-dap-watch` `4171f11` → `dev` `1d56ce2`，已回收工作树）
 - **执行清单**：
-  - [ ] `tooling/tsfgc/dap/{dap_protocol.zig,dap_server.zig,vm_inspector.zig}`：实现 `tsfgc dap` 原生 stdio DAP 服务，直挂 Zig VM `DebugHook` 支持源码行/字节码偏移断点、单步（自动回退未融合指令视图）、栈帧/寄存器/GC `Handle<T>` 对象检视与 `.tbc` 反汇编面板协议。
-  - [ ] `tooling/tsfgc/watch/{hot_reload_service.zig,hir_contract_diff.zig,module_tx.zig,tweak_rpc.zig}`：实现 `tsfgc watch` 原生三阶段函数级热更新（Published Call Contract 静态效果与捕获布局门禁 → 内存直出 `.tbc` 切解释器 → 后台线程 `libtsfg_core_ir` `--emit-only-fn-ids` + `lld` 生成 `.tpatch` 切新原生代码）及 `.tmeta` 双层列实时热调。
-  - [ ] 验收：VS Code 扩展联调、DAP 断点单步回归、热更三阶段切换与高频并发热更 × 移动 GC × ECS 压力测试 100% 通过。
+  - [x] `tooling/tsfgc/dap/{dap-protocol.zig,dap-server.zig,vm-inspector.zig}`：实现 `tsfgc dap` 原生 stdio DAP 服务，直挂 Zig VM `DebugHook` 支持源码行/字节码偏移断点、单步（未融合指令视图）、栈帧/变量/求值与 `.tbc` 反汇编。
+  - [x] `tooling/tsfgc/watch/{hot-reload-service.zig,hir-contract-diff.zig,module-tx.zig,tweak-rpc.zig}` 与 `tooling/tsfgc/cmd-release-audit.zig`：实现 `tsfgc watch` 原生三阶段热更（`.tbc` 语义指纹、`patch_bytecode` + 后台 `patch_native` + `cellMap` + `reclaim`、契约拒绝与恢复、`--tmeta` + `--tweak-file` 共存）及原生 `tsfgc audit`（零 Node.js、PE32+/ELF64 依赖隔离、流式 `llvm-objdump` `x86-64-v2` ISA 与 SPDX 2.3 SBOM）。
+  - [x] 验收：合并后 `tooling/tsfgc/` `zig build test` **16/16 PASS**、`runtime/` **129/129 PASS**、实测 `tests/devtools/zig-watch-and-audit.test.mjs` **5/5 PASS**（`@verifier` #33/#39 签收并合入 `origin/dev`）。
 
 ## 3. 切片 N8：双平台零 Node.js SDK 切流、`.mjs` 驱动退役、契约刷新与 `ADR-0023`
 
