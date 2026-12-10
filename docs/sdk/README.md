@@ -9,9 +9,9 @@
 | 文档 | 内容摘要 |
 | --- | --- |
 | [快速开始](getting-started.md) | 目录结构、5 分钟运行第一个 TypeScript 脚本、编译原生 `.exe`/`.dll` 及 C 宿主程序 |
-| [语言与类型指南](language-guide.md) | 定宽数值类型、数组与 `Span`/`ReadSpan` 借用、`string`/`StringView`、泛型、ECS/GPU 标记及语言边界 |
-| [命令行与项目构建](cli-and-project.md) | `tsfgc` 全部子命令、`tsfg.project.json` 配置、`.tpkg` 包构建与离线复用、LSP/DAP/热重载及 `tsfg-runtime.exe` 用法 |
-| [C/C++ 嵌入与 ABI 参考](embedding-c-abi.md) | 静态库与动态库链接指南、`include/tsfg_runtime.h` 完整 C-ABI 接口参考与 GC 阴影栈规则 |
+| [语言与类型指南](language-guide.md) | 定宽数值类型、数组与 `Span`/`ReadSpan` 借用、`string`/`StringView`、泛型、ECS/GPU 标记、静态效果与防误用门禁（`@no_alloc`/`@no_gc`/`@no_host_io`/`@must_use`/`assertNever`）及语言边界 |
+| [命令行与项目构建](cli-and-project.md) | `tsfgc` 全部子命令（含 `--fast-dev`/`--strip-reflection`/`--timings`/`--tweak-file`）、`tsfg.project.json`（含 `effectPolicies`）、`.tpkg` 复用、LSP/DAP/热重载与 `tsfg-runtime.exe` 用法 |
+| [C/C++ 嵌入与 ABI 参考](embedding-c-abi.md) | 静态库与动态库链接指南、`include/tsfg_runtime.h` 完整 C-ABI 参考、`TsfgArenaMark`/`TsfgScratchSpan` 值平面暂存区与 GC 阴影栈规则 |
 | [GPU 计算、部署与校验](gpu-and-deployment.md) | Vulkan 1.3 硬件加速与内置 Lavapipe 软件回退、产品精简分发清单、环境变量参考与 Ed25519 完整性验签 |
 
 ## 自带示例

@@ -40,7 +40,7 @@ set TSFG_VK_ICD=%SDK%\redist\lavapipe\lvp_icd.x86_64.json
 | `TSFG_LOCKED_NODE` | 覆盖 `tsfgc.cmd` 使用的 Node.js 路径（默认优先使用 `toolchain\node\node.exe`） |
 | `TSFG_FRONTEND_EXE` / `TSFG_CORE_IR_EXE` | 覆盖前端或 Core IR 编译器可执行文件路径 |
 | `TSFG_VM_EXE` / `TSFG_RUNTIME_EXE` | 覆盖字节码 VM 或独立运行时可执行文件路径 |
-| `TSFG_RUNTIME_LIB` / `TSFG_COMMON_ENGINE_LIB` | 覆盖 AOT 链接使用的运行时静态库路径 |
+| `TSFG_RUNTIME_LIB` | 覆盖 AOT 链接使用的运行时静态库路径 |
 | `TSFG_CLANG_CL` / `TSFG_LLD_LINK` | 覆盖 AOT 编译与链接器路径 |
 | `TSFG_LAVAPIPE_DIR` / `TSFG_VK_LOADER` / `TSFG_VK_ICD` | 配置 Vulkan Loader 与软件 ICD 路径 |
 

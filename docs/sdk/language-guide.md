@@ -95,7 +95,7 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 | `Handle<T>` | 带 `index` 与 `generation` 的安全代际句柄，避免悬空引用 |
 
 ### 静态效果门禁与 `Query` 行视图防逃逸
-- **调用图效果闭包**：`@no_alloc`、`@no_gc`、`@no_host_io` 覆盖整条跨模块调用链（含隐式闭包环境分配 `alloc_env`、`Map`/`Set` `for-of` 迭代快照、新建字符串及写屏障引用赋值），违规时 `tsfgc` 与 `tsfg-lsp` 分别输出 `r03-effect-no-alloc`、`r03-effect-no-gc`、`r03-effect-no-host-io` 及最短违规调用链；LSP `hover` 会直接展示函数推导效果摘要。
+- **调用图效果闭包**：`@no_alloc`、`@no_gc`、`@no_host_io` 覆盖整条跨模块调用链（含隐式闭包环境分配 `alloc_env`、`Map`/`Set` `for-of` 迭代快照、`arr.sort()` 临时排序缓冲、`@value` 装箱（`value_box`，含传入 `unknown`/接口/联合形参及字段/元素存储）、新建字符串及写屏障引用赋值），违规时 `tsfgc` 与 `tsfg-lsp` 分别输出 `r03-effect-no-alloc`、`r03-effect-no-gc`、`r03-effect-no-host-io` 及最短违规调用链；LSP `hover` 会直接展示函数推导效果摘要。
 - **必检返回值**：除标注 `@must_use` 的自定义函数外，内置借用视图构造器（`readSpan`、`mutSpan`、`stringView`、`stringViewLossy`）同样受 `r01-must-use-ignored` 保护。
 - **`Query` 行视图非逃逸**：在 `@system` 的 `for (const [a, b] of query)` 循环中，解构出的组件行绑定仅允许直接字段读取（`a.x`）与在 `Write<T>` 授权下的直接字段写入（`b.x = ...`）；任何赋值给外部/局部变量别名、`return` 返回、闭包捕获、作为函数实参传递或对象展开拷贝（`{ ...a }`）均在编译期与 LSP 中报 `r10-query-row-escape`。
 
@@ -105,7 +105,7 @@ export function sumSlice(data: i32[], start: u32, len: u32): i32 {
 
 | 分类 | 特性范围 | 说明 |
 | --- | --- | --- |
-| **完整支持** | 标量（`i8..u64`、`isize`/`usize`、`f16`/`f32`/`f64`/`number`、`bool`）、显式转换与位重解释、内置 `Math` 数学子集、数组与元组、`ReadSpan`/`Span`、`string` 常用方法、`StringView`（`byteLength`/`byteAt`/`stringFromUtf8`/`stringViewToString`）、`Map`/`Set` 及 `for-of` 迭代、对象/数组解构（含可选属性、元素默认值与数组剩余解构 `...rest`）、数组/对象展开（`[...a]`、`{ ...o }`）、`switch`（含 fall-through）、可选链（`?.`、`?.()`、`?.[i]`）、空值合并 `??`、非空断言 `!`、闭包与词法捕获、`class` 单继承/多态/`abstract`/访问器、`interface`/联合与判别联合/泛型单态化/类型守卫、`enum`（含 `const enum`）、`try`/`catch`/`finally`/`throw`（含内置 `Error`）、多文件 ES 模块与 `.tpkg` 依赖、`@value`/`@component`/`@system`/`@abi`/`@gpu_kernel` | VM 与 AOT 保持一致语义 |
+| **完整支持** | 标量（`i8..u64`、`isize`/`usize`、`f16`/`f32`/`f64`/`number`、`bool`）、显式转换与位重解释、内置 `Math` 数学子集、数组与元组、`ReadSpan`/`Span`、`string` 常用方法、`StringView`（`byteLength`/`byteAt`/`stringFromUtf8`/`stringViewToString`）、`Map`/`Set` 及 `for-of` 迭代、对象/数组解构（含可选属性、元素默认值与数组剩余解构 `...rest`）、数组/对象展开（`[...a]`、`{ ...o }`）、`switch`（含 fall-through）、可选链（`?.`、`?.()`、`?.[i]`）、空值合并 `??`、非空断言 `!`、闭包与词法捕获、`class` 单继承/多态/`abstract`/访问器、`interface`/联合与判别联合/泛型单态化/类型守卫、`enum`（含 `const enum`）、`try`/`catch`/`finally`/`throw`（含内置 `Error`）、多文件 ES 模块与 `.tpkg` 依赖、`@value`/`@component`/`@system`/`@abi`/`@gpu_kernel`/`@no_alloc`/`@no_gc`/`@no_host_io`/`@must_use`/`assertNever` | VM 与 AOT 保持一致语义 |
 | **受限支持** | 静态数值混算与隐式转换 | 禁止不同定宽数值之间隐式混算，需使用 `toI32` / `wrapI32` 等显式转换；幂运算 `**` 按 IEEE-754 `f64` 求值并返回 `f64` |
 | **受限支持** | 类字段与对象结构 | 对象字段布局在编译期固定，不支持动态增删属性或原型链修改 |
 | **显式禁止** | `.js`/`.mjs`/`.cjs` 输入或导入、`any`、`eval`、`new Function`、`Proxy`、`Reflect`、`delete`、`with`、`==`/`!=`、动态 `import()`、`var`、原型链篡改（`__proto__`） | 编译器返回确定性 `r01-*` 拒绝诊断 |

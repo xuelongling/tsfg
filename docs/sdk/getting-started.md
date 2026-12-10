@@ -22,8 +22,7 @@ tsfg-windows-x64-sdk/
 │   └── tsfg_runtime.dll         # 运行时动态库（C-ABI）
 ├── lib/
 │   ├── tsfg_runtime.lib         # 运行时静态库（C-ABI）
-│   ├── tsfg_runtime.dll.lib     # tsfg_runtime.dll 导入库
-│   └── tsfg_common_engine.lib   # 通用执行引擎静态库
+│   └── tsfg_runtime.dll.lib     # tsfg_runtime.dll 导入库
 ├── symbols/
 │   └── tsfg_runtime.pdb         # tsfg_runtime.dll 调试符号
 ├── include/
