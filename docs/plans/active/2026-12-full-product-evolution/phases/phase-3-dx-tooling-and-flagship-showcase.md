@@ -3,7 +3,7 @@
 # Phase 3：开发者工具链完整化与 10 万实体实战标杆工程（E7、E8）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/full-product-evolution.md](../../../../spec/full-product-evolution.md)
-状态：in_progress（`E7` 已合入推送 `tcfg` `origin/dev` @ `6171ea986f`；`E8` 待 `E1`/`E2`/`E5`/`E6` 后端全部合入）
+状态：done（Phase 3 全部切片 `E7` `6171ea986f` 与 `E8` `2ec3e77915` 已合入推送 `tcfg` `origin/dev`）
 前置条件：`E7` 依赖 `E4`；`E8` 依赖 `E1`–`E7`
 涉及仓库：`tcfg`（`dev`）
 
@@ -38,9 +38,9 @@
     - `src/codec-snapshot.ts`：运用 `ByteWriter` / `ByteReader` 将仿真世界摘要编码为紧凑小端二进制帧快照并计算确定性 FNV-1a/CRC32 帧指纹；
     - `host/host_main.c` & `tweaks/live.tweak.json` & `README.md`：通过 `include/tsfg_runtime.h` 驱动 100,000 实体仿真循环、打印吞吐 FPS / `ValueArena` 峰值 / GC 零增量指标，并支持命令行参数 `--entities <N> --frames <F> --threads <T> --gpu --verify-determinism`。
   - 自动化端到端验收测试：`tests/acceptance/flagship-swarm-sim.test.mjs`。
-- **验收检查表**：
-  - [ ] 100,000 实体规模下连续运行 60 帧，主循环期间 `GenGc` 分配增量为 **`0`**，`ValueArena` 每帧水位平稳归零无泄漏
-  - [ ] 多线程确定性验证：1 线程与 4 线程（含每帧 `CommandBuffer` 动态弹体生成与回收）运行 60 帧后的二进制快照指纹 100% 一致
-  - [ ] 双后端与双 ISA 一致性：在中小规模验证集（4,096 实体 × 20 帧）上 `VM === AOT(x86-64-v2) === AOT(avx2)` 快照指纹逐位相等；`--gpu`（Vulkan / Lavapipe）积分结果在声明浮点容差内与 CPU Reference 一致
-  - [ ] 热更与热调闭环：仿真运行中途应用行为函数原生热补丁（`native -> bytecode -> native`）及 `tweaks/live.tweak.json` 参数热调均零崩溃实时生效
-  - [ ] 全部测试通过后合入推送 `tcfg` `origin/dev` 并回收工作树
+- **验收检查表**（已完成并合入推送 `tcfg` `origin/dev` @ `2ec3e77915`）：
+  - [x] 100,000 实体规模下连续运行 60 帧，主循环期间 `GenGc` 分配增量为 **`0`**，`ValueArena` 每帧水位平稳归零无泄漏（`arenaLeakedFrames === 0`）
+  - [x] 多线程确定性验证：1 线程与 4 线程（含每帧 `CommandBuffer` 动态弹体生成与回收）运行 60 帧后的二进制快照指纹与 ECS 世界摘要 SHA-256 100% 一致
+  - [x] 双后端与双 ISA 一致性：在中小规模验证集（4,096 实体 × 20 帧）上 `VM === AOT(x86-64-v2) === AOT(avx2)` 快照指纹逐位相等；`--gpu`（Vulkan / Lavapipe）积分结果在声明浮点容差内与 CPU Reference 一致
+  - [x] 热更与热调闭环：仿真运行中途应用行为函数三阶段热补丁（`native -> bytecode -> native`）及 `tweaks/live.tweak.json` 参数热调均零崩溃实时生效
+  - [x] `tsc --noEmit` 与 `tests/acceptance/flagship-swarm-sim.test.mjs`（4/4）全部通过，合入推送 `tcfg` `origin/dev` 并回收工作树 `e8-flagship`
