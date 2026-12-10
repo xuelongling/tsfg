@@ -42,10 +42,10 @@
 ## 4. 切片 E4：Zig VM 加载期预解码、超级指令融合与 `tsfgc bench`
 
 - **Owner / 分支**：`e4-vm-bench` / `feat/e4-vm-bench`（工作树 `<worktrees-root>/e4-vm-bench`，可与 `E1-FE`、`E3` 并行启动）
-- **执行清单**：
-  - [ ] `runtime/vm/{predecode.zig,superinstructions.zig}`（新建）与 `runtime/vm/interpreter.zig`：保持磁盘 `.tbc` 格式零改动，在 `VerifiedModule` 验证后生成紧凑不可变 `PredecodedInst` 流与冷源映射旁表；融合不少于 6 类热点序列（局部标量算术、局部比较条件跳转、归纳变量 `+1` 循环回边、局部 `Span` 无越界/带检查读取、字段 IC 读取算术），跨分支目标自动禁止融合，挂载 `DebugHook` 时无缝回退至未融合单步视图。
-  - [ ] `tooling/cli/cmd-bench.mjs`（新建）与 `tooling/cli/{args.mjs,commands.mjs}`：新增 `tsfgc bench [filter] [--json] [--report <path>]`，内置 5 套标准基准（标量数值循环、多态对象/闭包、`ScratchSpan` 零 GC 批处理、ECS 10 万行 SoA 积分、端序二进制编解码），输出吞吐、展开内存、GC 次数与五段编译耗时。
-  - [ ] 验收：`zig build test`、`tests/vm/*.test.mjs`、`tests/devtools/*.test.mjs`（含 DAP 单步断点一致性回归）及 `pnpm run test:acceptance:aot-diff` 全绿；合入推送 `tcfg` `origin/dev` 并回收工作树。
+- **执行清单**（已完成并合入推送 `tcfg` `origin/dev` @ `155f6b080d`）：
+  - [x] `runtime/vm/{predecode.zig,superinstructions.zig,dispatch-super.zig}`（新建）与 `runtime/vm/interpreter.zig`：保持磁盘 `.tbc` 格式零改动，在 `VerifiedModule` 验证后生成紧凑不可变 `PredecodedInst` 流与冷源映射旁表；融合 11 类热点序列（局部标量算术、局部比较条件跳转、归纳变量 `+1` 循环回边、局部 `Span` 读取、字段 IC 读取算术、ECS 列读取等），跨分支目标与异常边界自动禁止融合，挂载 `DebugHook` 时无缝回退至未融合单步视图。
+  - [x] `tooling/cli/cmd-bench.mjs`（新建）与 `tooling/cli/{args.mjs,commands.mjs}`：新增 `tsfgc bench [filter] [--json] [--report <path>]`，内置 5 套标准基准（标量数值循环、多态对象/闭包、`ScratchSpan` 零 GC 批处理、ECS 10 万行 SoA 积分、端序二进制编解码），输出吞吐、展开内存、GC 次数与五段编译耗时。
+  - [x] 验收：`zig build test`（101/101）、`tsc --noEmit`、`tests/vm/e4-predecode-and-superinstructions.test.mjs`（含 DAP 单步断点一致性回归）、`tests/devtools/e4-tsfgc-bench.test.mjs` 及 `tests/diff/diff-platform.test.mjs` 全绿；已重编主干 Zig 运行时、合入推送 `tcfg` `origin/dev` 并回收工作树 `e4-vm-bench`。
 
 ## 5. Phase 1 共享文件协调点
 

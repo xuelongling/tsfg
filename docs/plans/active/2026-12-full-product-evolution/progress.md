@@ -15,7 +15,7 @@
 | Phase 1 / `E1-FE + E2-FE`：前端 `ScratchSpan`、`Vec2f..Mat4f` 与 `ByteCodec` | `ts-frontend` | done | `typescript` (`dev`) | `f60b11ac61` | 已推送 `origin/dev` 并重编主干 `tsfg-frontend.exe`；`go vet` 与 `go test -count=1` 全包通过，DAG 无环、最大 `.go` 1,457 LOC |
 | Phase 1 / `E1-TCFG + E2-TCFG`：值平面暂存区、SIMD 数学与二进制编解码双后端 | `e1-e2-value` | in_progress | `tcfg` (`feat/e1-e2-value-plane` → `dev`) | - | 进行中：`VM === AOT` 10,000 次循环 0 GC 增量与 IEEE-754 按位对账 |
 | Phase 1 / `E3`：AOT `noalias`、严格循环向量化与 `AVX2` 多版本分派 | `e3-aot-simd` | in_progress | `tcfg` (`feat/e3-aot-simd` → `dev`) | `34c96ac6a2` | 独立评审已通过（待合入 `dev`）：`x86-64-v2` + `AVX2` 双 ISA 分派与广义区间边界消除 |
-| Phase 1 / `E4`：Zig VM 加载期预解码、超级指令融合与 `tsfgc bench` | `e4-vm-bench` | in_progress | `tcfg` (`feat/e4-vm-bench` → `dev`) | `8aebed10d0` | 独立评审已通过（待合入 `dev`）：零 `.tbc` 破坏预解码/融合、DAP 未融合调试等价与 5 套标准基准 |
+| Phase 1 / `E4`：Zig VM 加载期预解码、超级指令融合与 `tsfgc bench` | `e4-vm-bench` | done | `tcfg` (`feat/e4-vm-bench` → `dev`) | `155f6b080d` | 已合入并推送 `origin/dev` 并重编主干 Zig 运行时；`zig build test` 101/101、`tsc --noEmit`、R00 15/15、E4/diff 13/13 全绿，工作树已回收 |
 | Phase 2 / `E5-FE + E6-FE`：前端 ECS 查询过滤/`CommandBuffer` 与 GPU v2 | `ts-frontend` | in_progress | `typescript` (`dev`) | - | 进行中：`With/Without/Changed`、`CommandBuffer` 与 3D/Shared/Atomics 校验 |
 | Phase 2 / `E5-TCFG`：ECS 脏版本过滤与多线程确定性 `CommandBuffer` | `e5-ecs-v2` | pending | `tcfg` (`feat/e5-ecs-v2` → `dev`) | - | 待启动：1 线程 === 8 线程 100 帧实体代际与列状态 SHA-256 一致 |
 | Phase 2 / `E6-TCFG`：SPIR-V 3D/Shared/Atomics 与 ECS↔Vulkan 批量桥接 | `e6-gpu-v2` | pending | `tcfg` (`feat/e6-gpu-v2` → `dev`) | - | 待启动：Vulkan/Lavapipe 多 Pass 计算与 CPU Reference Oracle 对账 |
@@ -30,11 +30,11 @@
 
 | 仓库 | 工作树标识 | 分支 | Owner | 切片 | BASE OID | 当前状态 | 回收条件与执行方式 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| `tcfg` | 主检出 | `dev` | `integrator` | Phase 0–4 日常集成 | `d7a85adcd8` | active（主检出保留） | 常驻 `dev` 集成检出，不移除 |
+| `tcfg` | 主检出 | `dev` | `integrator` | Phase 0–4 日常集成 | `155f6b080d` | active（主检出保留） | 常驻 `dev` 集成检出，不移除 |
 | `typescript` | 主检出 | `dev` | `ts-frontend` | 前端切片顺序落地 | `f60b11ac61` | active（`E5-FE + E6-FE` 进行中） | 常驻 `dev` 主检出，`ts-frontend-bin` 临时构建目录已回收 |
 | `tcfg` | `<worktrees-root>/e1-e2-value` | `feat/e1-e2-value-plane` | `e1-e2-value` | `E1-TCFG + E2-TCFG` | `d051bdbe0a` | active（实现中） | 合入 `tcfg` `dev` 并推送后执行 `git worktree remove` 并删分支 |
 | `tcfg` | `<worktrees-root>/e3-aot-simd` | `feat/e3-aot-simd` | `e3-aot-simd` | `E3` | `4685c60f8d` | verified（待合入） | 合入 `tcfg` `dev` 并推送后执行 `git worktree remove` 并删分支 |
-| `tcfg` | `<worktrees-root>/e4-vm-bench` | `feat/e4-vm-bench` | `e4-vm-bench` | `E4` | `4685c60f8d` | verified（待合入） | 合入 `tcfg` `dev` 并推送后执行 `git worktree remove` 并删分支 |
+| `tcfg` | `<worktrees-root>/e4-vm-bench` | `feat/e4-vm-bench` | `e4-vm-bench` | `E4` | `4685c60f8d` | removed（已合并 `155f6b080d`） | 已完成 `git worktree remove` 并删除 `feat/e4-vm-bench` |
 | `tcfg` | `<worktrees-root>/e9-fuzz-r13` | `feat/e9-fuzz-r13` | `e9-fuzz-r13` | `E9` | `4685c60f8d` | removed（已合并 `d7a85adcd8`） | 已完成 `git worktree remove` 并删除 `feat/e9-fuzz-r13` |
 
 ## 3. 关键治理与性能指标看板
@@ -57,6 +57,7 @@
 - **2026-12-09（Phase 0 立项）**：完成全仓现状摸底与高水位文件 LOC 盘点；建立权威技术规格 [`docs/spec/full-product-evolution.md`](../../../spec/full-product-evolution.md)、本专项总体方案 [`plan.md`](plan.md) 及 Phase 1–Phase 4 四份分阶段执行单，并在 [`docs/plans/README.md`](../../README.md)、[`docs/plans/active/README.md`](../README.md) 与 [`docs/README.md`](../../../README.md) 登记。
 - **2026-12-10（Phase 1 `E1-FE + E2-FE` 集成推送）**：`typescript` `dev` 完成 `E1-FE + E2-FE`（`cf2f6e0aa5` + `f60b11ac61`），通过独立评审与全量 `go test -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` 验收；已重编标准主干前端 `tsfg-frontend.exe`、推送 `typescript` `origin/dev`（`HEAD == origin/dev == f60b11ac61ba2aa627f569ddd05ffe4715c5856c`）并回收临时目录 `ts-frontend-bin`。
 - **2026-12-10（Phase 4 `E9` 提前集成推送）**：合入 `feat/e9-fuzz-r13`（`979e5580d4`）至 `tcfg` `dev`（合并提交 `d7a85adcd8`）；合并后复跑 `tsc --noEmit`、`tests/r00/windows-check.test.mjs`（3/3 pass, `0 skip`）与 `tests/release/r13-adversarial-fuzz.test.mjs`（4/4 pass，含 240 轮 `.tbc` 变异 0 崩溃、100 轮随机差分 + reducer 自检与并发热更/GC/ECS 长稳压测）全绿，推送 `origin/dev` 并回收 `e9-fuzz-r13` 工作树与分支。
+- **2026-12-10（Phase 1 `E4` 集成推送）**：合入 `feat/e4-vm-bench`（`8aebed10d0`）至 `tcfg` `dev`（合并提交 `155f6b080d`，同步规范合并 `eng/build-inputs.json` 与双平台 SDK 必检清单）；重编主干 ReleaseSafe Zig 运行时（`tsfg-runtime.exe`/`tsfg-vm.exe`/`tsfg_runtime.dll`/`tsfg_runtime.lib`），复跑 `zig build test`（101/101 pass）、`tsc --noEmit`、R00 拓扑/ECP（15/15 pass）、`e4-predecode-and-superinstructions`、`e4-tsfgc-bench` 与 `diff-platform` 5 路差分（13/13 pass）全绿，推送 `origin/dev` 并回收 `e4-vm-bench` 工作树与分支。
 - **下一接力入口（Phase 1 集成队列）**：
-  1. 顺序合入已通过评审的 `E4`（`8aebed10d0`）与 `E3`（`34c96ac6a2`），重编主干 Zig 运行时与 `tsfg-core-ir.exe`；
+  1. 合入已通过评审的 `E3`（`34c96ac6a2`），重编主干 `tsfg-core-ir.exe` 与 Zig 运行时；
   2. 跟进 `E1-TCFG + E2-TCFG` 与 `E5-FE + E6-FE` 实现与评审。
