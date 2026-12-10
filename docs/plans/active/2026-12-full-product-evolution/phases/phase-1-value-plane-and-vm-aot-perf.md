@@ -3,18 +3,18 @@
 # Phase 1：语言值平面打通与 VM / AOT 执行性能跃迁（E1、E2、E3、E4）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/full-product-evolution.md](../../../../spec/full-product-evolution.md)
-状态：pending
-涉及仓库：`typescript`（`dev`，基线 `d8b44ab1cf`）、`tcfg`（`dev`，基线 `19da2bbb7f`）
+状态：in_progress
+涉及仓库：`typescript`（`dev`，基线 `d8b44ab1cf`，`E1-FE + E2-FE` 已合入 `f60b11ac61`）、`tcfg`（`dev`，基线 `4685c60f8d`）
 
 ## 1. 上游 `typescript` 前端切片（E1-FE + E2-FE）
 
 - **Owner / 检出**：`ts-frontend` / `typescript` 主检出 `dev`
 - **行数与依赖护栏**：所有 `.go` 文件严格 `<= 1,500` LOC；由于 `borrow/model.go`（~1,410 LOC）与 `hir/expr_call.go`（~1,380 LOC）接近上限，新增逻辑必须拆入独立新文件 `borrow/scratch_escape.go`、`compat/builtins_vec_binary.go` 与 `hir/vec_scratch_calls.go`，保持单向无环包 DAG。
-- **执行清单**：
-  - [ ] `tsc/internal/tsfg/prelude/prelude.go`：新增 `ReadScratchSpan<T>`、`ScratchSpan<T>`、`ScratchArena`、`withScratch`、`Vec2f`、`Vec3f`、`Vec4f`、`Quatf`、`Mat4f` 及向量/矩阵纯函数族、`ByteReader`、`ByteWriter`、`byteReader`、`byteWriter` 前奏声明。
-  - [ ] `tsc/internal/tsfg/borrow/scratch_escape.go`：静态限制 `ScratchSpan<T>` 元素类型为定宽标量（受管引用元素报 `r01-scratch-managed-elem`）；追踪 `withScratch((arena) => body)` 词法作用域，静态拦截 `arena` 或 `ScratchSpan` 返回、外层赋值、字段/数组存入与逃逸闭包捕获（报 `r03-scratch-escape`）；将 `ByteReader`/`ByteWriter` 纳入活跃借用冲突保护。
-  - [ ] `tsc/internal/tsfg/compat/builtins_vec_binary.go` 与 `tsc/internal/tsfg/hir/{vec_scratch_calls.go,effect_guards.go}`：完成类型检查与 `tsfg.hir.v1` 降级，并将 `withScratch`、`ScratchSpan`、`Vec2f..Mat4f`、`ByteReader`/`ByteWriter` 全部标记为零 `heap_alloc`、零 `gc_touch`、零 `host_io`（在 `@no_alloc`、`@no_gc`、`@system` 中放行）。
-  - [ ] 验收：在 `typescript/tsc` 执行 `go test -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` 全绿，重编 `tsfg-frontend.exe` 并推送 `typescript` `origin/dev`。
+- **执行清单**（已完成并推送 `typescript` `origin/dev` @ `f60b11ac61`）：
+  - [x] `tsc/internal/tsfg/prelude/prelude.go`：新增 `ReadScratchSpan<T>`、`ScratchSpan<T>`、`ScratchArena`、`withScratch`、`Vec2f`、`Vec3f`、`Vec4f`、`Quatf`、`Mat4f` 及向量/矩阵纯函数族、`ByteReader`、`ByteWriter`、`byteReader`、`byteWriter` 前奏声明。
+  - [x] `tsc/internal/tsfg/borrow/scratch_escape.go` 与 `byte_view_conflict.go`：静态限制 `ScratchSpan<T>` 元素类型为定宽标量（受管引用元素报 `r01-scratch-managed-elem`）；追踪 `withScratch((arena) => body)` 词法作用域，静态拦截 `arena` 或 `ScratchSpan` 返回、外层赋值、字段/数组存入与逃逸闭包捕获（报 `r03-scratch-escape`）；将 `ByteReader`/`ByteWriter` 纳入活跃借用冲突保护。
+  - [x] `tsc/internal/tsfg/compat/builtins_vec_binary.go` 与 `tsc/internal/tsfg/hir/{vec_scratch_calls.go,effect_guards.go}`：完成类型检查与 `tsfg.hir.v1` 降级，并将 `withScratch`、`ScratchSpan`、`Vec2f..Mat4f`、`ByteReader`/`ByteWriter` 全部标记为零 `heap_alloc`、零 `gc_touch`、零 `host_io`（在 `@no_alloc`、`@no_gc`、`@system` 中放行，且对 `Vec2f..Mat4f` 装箱施加 `value_box` 守卫）。
+  - [x] 验收：在 `typescript/tsc` 执行 `go test -count=1 ./cmd/tsfg-frontend/... ./internal/tsfg/...` 全绿，重编 `tsfg-frontend.exe` 并推送 `typescript` `origin/dev`（`f60b11ac61ba2aa627f569ddd05ffe4715c5856c`）。
 
 ## 2. `tcfg` 侧值平面暂存区、向量数学与二进制编解码（E1-TCFG + E2-TCFG）
 
