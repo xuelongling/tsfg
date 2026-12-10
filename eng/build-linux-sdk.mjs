@@ -288,6 +288,11 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
       filter: (src) => src === path.join(REPO_ROOT, 'eng') || src.endsWith('.mjs') || src.endsWith('.json'),
     }),
   ]);
+  for (const requiredTool of ['tooling/fuzz/adversarial-runner.mjs', 'tooling/fuzz/churn-stress.mjs']) {
+    if (!existsSync(path.join(sdkDir, ...requiredTool.split('/')))) {
+      throw new Error(`linux-sdk: required tooling module missing in staged SDK: ${requiredTool}`);
+    }
+  }
 
   await writeFile(
     path.join(sdkDir, 'package.json'),

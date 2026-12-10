@@ -479,7 +479,7 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   }
   await Promise.all(coreCopies);
 
-  // 2. Copy JS compiler drivers, tooling (`tsfgc`, `tsfg-lsp`, `tsfg-dap`, `compiler-service`, `release`), contracts, and shared `eng/` contract modules
+  // 2. Copy JS compiler drivers, tooling (`tsfgc`, `tsfg-lsp`, `tsfg-dap`, `compiler-service`, `fuzz`, `release`), contracts, and shared `eng/` contract modules
   await Promise.all([
     cp(path.join(REPO_ROOT, 'compiler'), path.join(sdkDir, 'compiler'), {
       recursive: true,
@@ -497,6 +497,11 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
       filter: (src) => src === path.join(REPO_ROOT, 'eng') || src.endsWith('.mjs') || src.endsWith('.json'),
     }),
   ]);
+  for (const requiredTool of ['tooling/fuzz/adversarial-runner.mjs', 'tooling/fuzz/churn-stress.mjs']) {
+    if (!existsSync(path.join(sdkDir, ...requiredTool.split('/')))) {
+      throw new Error(`sdk: required tooling module missing in staged SDK: ${requiredTool}`);
+    }
+  }
 
   // 3. Stage portable toolchain, Lavapipe Vulkan software fallback, and full documentation & examples
   const [toolchainInfo, lavapipeInfo, docsInfo] = await Promise.all([
