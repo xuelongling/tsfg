@@ -4,13 +4,17 @@
 
 tsfg 运行时可通过标准 C-ABI 嵌入任意 C、C++ 或 Zig 宿主程序，运行时本身不依赖任何编译器、LLVM/MLIR 或 Node.js 组件。
 
-SDK 提供两种链接形态，共用同一份头文件 `include\tsfg_runtime.h`：
-- **静态链接**：`lib\tsfg_runtime.lib`（单一自包含静态库，部署宿主程序时无需附带额外 DLL）
-- **动态链接**：`lib\tsfg_runtime.dll.lib`（链接期导入库）+ `bin\tsfg_runtime.dll`（运行期动态库）+ `symbols\tsfg_runtime.pdb`（调试符号）
+SDK 提供以下链接形态，共用同一份公开头文件 `include/tsfg_runtime.h`（`TSFG_RUNTIME_ABI_VERSION = 1u`）：
+- **Windows x64 静态链接**：`lib\tsfg_runtime.lib`（单一自包含静态库，部署宿主程序时无需附带额外 DLL）
+- **Windows x64 动态链接**：`lib\tsfg_runtime.dll.lib`（链接期导入库）+ `bin\tsfg_runtime.dll`（运行期动态库）+ `symbols\tsfg_runtime.pdb`（调试符号）
+- **Linux x64 静态链接**：`lib/libtsfg_runtime.a`（基于 `x86-64-v2` 与 `GLIBC <= 2.36` 基线构建，搭配 `-lpthread -lm -ldl` 链接）
 
-## 1. 宿主最小示例
+## 1. 宿主示例
 
-参见 `examples\c-host\main.c`：
+- 最小引擎初始化示例见 `examples/c-host/main.c`；
+- 100,000 实体多线程确定性 `CommandBuffer` + 零 GC `ValueArena` + 二进制快照指纹 + `--gpu` 完整 C11 宿主实战见 `examples/flagship-swarm-sim/host/host-main.c`。
+
+`examples/c-host/main.c` 核心代码：
 
 ```c
 #include <stdio.h>
@@ -33,10 +37,10 @@ int main(void) {
 
 ## 2. 编译与链接命令
 
-### 2.1 使用 SDK 内置工具链（静态链接）
+### 2.1 Windows x64 使用 SDK 内置工具链（静态链接）
 
 ```cmd
-set SDK=E:\sdk\tsfg-windows-x64-sdk
+set SDK=<sdk-dir>
 set CLANG=%SDK%\toolchain\llvm\bin\clang-cl.exe
 set LLD=%SDK%\toolchain\llvm\bin\lld-link.exe
 
@@ -58,7 +62,7 @@ set LLD=%SDK%\toolchain\llvm\bin\lld-link.exe
   libcmt.lib libvcruntime.lib libucrt.lib kernel32.lib ntdll.lib
 ```
 
-### 2.2 动态链接 `tsfg_runtime.dll`
+### 2.2 Windows x64 动态链接 `tsfg_runtime.dll`
 
 将链接命令中的 `tsfg_runtime.lib` 替换为 `tsfg_runtime.dll.lib`，并在运行目录放置 `bin\tsfg_runtime.dll`：
 
@@ -76,21 +80,28 @@ copy /Y "%SDK%\bin\tsfg_runtime.dll" .\
 .\host_dynamic.exe
 ```
 
-### 2.3 使用宿主机 Visual Studio（`cl.exe`）链接
-
-若宿主项目使用 Visual Studio x64 Native Tools 命令行，可直接添加头文件目录 `%SDK%\include` 并链接 `%SDK%\lib\tsfg_runtime.lib`（或 `%SDK%\lib\tsfg_runtime.dll.lib`）以及 `kernel32.lib`、`ntdll.lib`：
+### 2.3 使用宿主机 Visual Studio（`cl.exe`）或 Linux `cc` 链接
 
 ```cmd
+:: Windows Visual Studio x64 Native Tools
 cl /O2 /MT /I"%SDK%\include" main.c "%SDK%\lib\tsfg_runtime.lib" kernel32.lib ntdll.lib /Fe:host.exe
 ```
 
-## 3. 核心数据结构
+```sh
+# Linux x64 (Debian 12 / GLIBC <= 2.36)
+cc -O2 -I"$SDK/include" host-main.c "$SDK/lib/libtsfg_runtime.a" -lpthread -lm -ldl -o host_linux
+```
 
-定义于 `include\tsfg_runtime.h`（`TSFG_RUNTIME_ABI_VERSION = 1`）：
+## 3. 核心数据结构与 `ABI v1` 尾部稳定契约
 
-- **`TsfgEngineHandle` / `TsfgModuleHandle`**：不透明引擎实例句柄与持久化模块句柄。
-- **`TsfgVal`**：16 字节统一值表示，包含 `tag`（`TsfgValTag`：`UNDEFINED`、`NULL`、`BOOL`、`I32`、`F64`、`REF`、`CLOSURE`、`ARRAY`、`SPAN`、`STRING`、`I64`、`U32`、`U64`、`F32`、`MAP`、`SET`）、`flags`、`aux` 与 64 位 `payload`。
-- **`TsfgTrapCode`**：确定性 Trap 枚举（机器可读对照表见 `contracts\traps.json`）：
+定义于 `include/tsfg_runtime.h`（`TSFG_RUNTIME_ABI_VERSION = 1u`，`TSFG_HOST_API_ABI_VERSION = 1u`）：
+
+- **`TsfgEngineHandle` / `TsfgModuleHandle` / `TsfgEcsCmdQueueHandle`**：不透明引擎实例句柄、持久化字节码模块句柄与 ECS 波次命令队列句柄。
+- **`TsfgResourceHandle`**：8 字节代际安全句柄 `{ uint32_t index; uint32_t generation; }`，用于 ECS 实体与受管资源引用，防 ABA 悬垂访问。
+- **`TsfgVal`**：16 字节统一值表示 `{ uint16_t tag; uint16_t flags; uint32_t aux; uint64_t payload; }`，完整 `TsfgValTag` 枚举如下：
+  - 基础与引用平面标签（`0..15`）：`TSFG_TAG_UNDEFINED` (0)、`TSFG_TAG_NULL` (1)、`TSFG_TAG_BOOL` (2)、`TSFG_TAG_I32` (3)、`TSFG_TAG_F64` (4)、`TSFG_TAG_REF` (5)、`TSFG_TAG_CLOSURE` (6)、`TSFG_TAG_ARRAY` (7)、`TSFG_TAG_SPAN` (8)、`TSFG_TAG_STRING` (9)、`TSFG_TAG_I64` (10)、`TSFG_TAG_U32` (11)、`TSFG_TAG_U64` (12)、`TSFG_TAG_F32` (13)、`TSFG_TAG_MAP` (14)、`TSFG_TAG_SET` (15)。
+  - 值平面暂存区、SIMD 数学与二进制游标标签（`16..23`）：`TSFG_TAG_SCRATCH_SPAN` (16)、`TSFG_TAG_VEC2F` (17)、`TSFG_TAG_VEC3F` (18)、`TSFG_TAG_VEC4F` (19)、`TSFG_TAG_QUATF` (20)、`TSFG_TAG_MAT4F` (21)、`TSFG_TAG_BYTE_READER` (22)、`TSFG_TAG_BYTE_WRITER` (23)。
+- **`TsfgTrapCode`**：确定性 Trap 枚举（机器可读对照表见 `contracts/traps.json`）：
 
 | 值 | C 枚举名 | 规范 Trap 码（VM / AOT） | 含义 |
 | --- | --- | --- | --- |
@@ -98,30 +109,32 @@ cl /O2 /MT /I"%SDK%\include" main.c "%SDK%\lib\tsfg_runtime.lib" kernel32.lib nt
 | 1 | `TSFG_TRAP_FUEL` | `r01-t-fuel` | 语义燃料耗尽 |
 | 2 | `TSFG_TRAP_DEPTH` | `r01-t-depth` | 活动调用栈深度超限 |
 | 3 | `TSFG_TRAP_DIVIDE_ZERO` | `r01-t-divide-zero` | 整数除以零 |
-| 4 | `TSFG_TRAP_BOUNDS` | `r01-t-bounds` | 数组 / Span / 字符串下标越界 |
+| 4 | `TSFG_TRAP_BOUNDS` | `r01-t-bounds` | 数组 / Span / ScratchSpan / ByteCursor / 字符串下标越界 |
 | 5 | `TSFG_TRAP_BORROW_CONFLICT` | `r01-t-borrow-conflict` | 活跃 Span 借用期间发生结构变更冲突 |
-| 6 | `TSFG_TRAP_SPAN_EXPIRED` | `r01-t-span-expired` | 访问已失效 Span |
-| 7 | `TSFG_TRAP_SPAN_READONLY` | `r01-t-span-readonly` | 写入只读 `ReadSpan` |
+| 6 | `TSFG_TRAP_SPAN_EXPIRED` | `r01-t-span-expired` | 访问已失效 Span 或已回卷 `TsfgScratchSpan` / `TsfgArenaMark` |
+| 7 | `TSFG_TRAP_SPAN_READONLY` | `r01-t-span-readonly` | 写入只读 `ReadSpan` 或 `ReadScratchSpan` |
 | 8 | `TSFG_TRAP_SPAN_ESCAPE` | `r01-t-span-escape` | 非逃逸 Span 试图逃逸词法作用域 |
 | 9 | `TSFG_TRAP_UNDEF_NUMERIC` | `r01-t-undefined-numeric-use` | 对 `undefined` 进行数值运算 |
 | 10 | `TSFG_TRAP_TDZ` | `r01-t-tdz` | 暂时性死区 / 未初始化访问 |
 | 11 | `TSFG_TRAP_NARROW` | `r01-t-narrow` | 范围检查窄化溢出或非空断言失败 |
-| 12 | `TSFG_TRAP_OOM` | `r05-execution-abort-oom` | 受管堆或内存预算耗尽 |
-| 13 | `TSFG_TRAP_INVALID_HANDLE` | `r01-t-invalid-handle` | 非法或类型不匹配的受管句柄 |
+| 12 | `TSFG_TRAP_OOM` | `r05-execution-abort-oom` | 受管堆或值平面暂存区内存预算耗尽 |
+| 13 | `TSFG_TRAP_INVALID_HANDLE` | `r01-t-invalid-handle` | 非法或类型不匹配的受管句柄 / 向量或暂存区句柄 |
 | 14 | `TSFG_TRAP_REMAINDER_ZERO` | `r01-t-remainder-zero` | 整数取余零 |
 | 15 | `TSFG_TRAP_SHIFT_COUNT` | `r01-t-shift-count` | 移位计数为负或大于等于位宽 |
 | 16 | `TSFG_TRAP_INVALID_UTF8` | `r01-t-invalid-utf8` | 含孤立代理项无法转为严格 UTF-8 视图 |
+
 - **`TsfgStringView`**：`{ const uint8_t* ptr; size_t len; }`，表示严格 UTF-8 字节视图。
-- **`TsfgArenaMark`**：24 字节值平面暂存区水位线句柄（`{ size_t offset; uint32_t slot_count; uint32_t reserved; uint64_t mark_gen; }`），支持 `O(1)` 嵌套作用域回卷与过期检测。
-- **`TsfgScratchSpan`**：24 字节受纪元保护的值平面暂存切片描述符（`{ uint32_t slot_index; uint32_t len; uint64_t born_gen; uint16_t elem_tag; uint16_t is_mut; uint32_t reserved; }`），与 GC `*GcObject` 指针完全隔离，仅允许定宽标量 `elem_tag`。
+- **`TsfgArenaMark`**：24 字节值平面暂存区水位线句柄 `{ size_t offset; uint32_t slot_count; uint32_t reserved; uint64_t mark_gen; }`，支持 `O(1)` 嵌套作用域回卷与过期检测。
+- **`TsfgScratchSpan`**：24 字节受纪元保护的值平面暂存切片描述符 `{ uint32_t slot_index; uint32_t len; uint64_t born_gen; uint16_t elem_tag; uint16_t is_mut; uint32_t reserved; }`，与 GC `*GcObject` 指针完全隔离，仅允许定宽标量 `elem_tag`。
+- **`TsfgEcsCmdReplayStats`**：10 个 `uint64_t` 字段（`recorded`、`replayed`、`spawned`、`despawned`、`added_components`、`updated_components`、`removed_components`、`rejected_stale`、`rejected_invalid`、`replay_tick`），汇总一次确定性波次重放结果。
 - **`TsfgAotShadowFrame`**：移动 GC 阴影栈帧节点，用于向运行时注册原生栈上的受管对象指针。
-- **`TsfgHostApi`**：版本化宿主函数指针表（`TSFG_HOST_API_ABI_VERSION = 1`），用于向热更新补丁 DLL 注入运行时回调；新增指针统一追加至结构体末尾，调用方通过 `struct_size` 保持向后兼容。
+- **`TsfgHostApi` 与 `ABI v1` 尾部稳定保证**：版本化宿主函数指针表（`abi_version = TSFG_HOST_API_ABI_VERSION (1u)`、`struct_size = sizeof(TsfgHostApi)`），用于向热更新补丁 DLL 注入运行时回调。所有后续演进新增的函数指针（`arena_*`、`span_is_mutable`/`span_get_unchecked`/`span_set_unchecked`、`scratch_mark_gen`..`scratch_span_set_h`、`vec_op`、`vec_field_get`、`byte_view_new`、`byte_view_release`、`byte_op`）**严格追加在结构体末尾**，绝不重排、修改或删除任何既有槽位偏移；补丁侧通过校验 `abi_version == 1` 与 `struct_size` 保持与既有 `ABI v1` 宿主和补丁的二进制向后兼容。
 
 ## 4. `tsfg_runtime.h` 函数分组参考
 
 ### 4.1 引擎与模块生命周期
-- `uint32_t tsfg_runtime_abi_version(void)` — 返回运行时 ABI 版本号。
-- `TsfgEngineHandle tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads)` — 创建运行时引擎、分代 GC 堆与工作线程池。
+- `uint32_t tsfg_runtime_abi_version(void)` — 返回运行时 ABI 版本号（`1`）。
+- `TsfgEngineHandle tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads)` — 创建运行时引擎、分代 GC 堆、值平面暂存区与工作线程池。
 - `void tsfg_engine_destroy(TsfgEngineHandle engine)` — 释放引擎及其全部资源。
 - `void tsfg_engine_enable_profiling(TsfgEngineHandle engine, uint8_t enabled)` — 启用或关闭性能采样。
 - `int32_t tsfg_engine_eval_i32(engine, bytecode_ptr, bytecode_len, fn_idx, arg0, arg1, out_val)` — 一次性校验并执行字节码函数，执行后自动回收临时模块。
@@ -136,27 +149,52 @@ cl /O2 /MT /I"%SDK%\include" main.c "%SDK%\lib\tsfg_runtime.lib" kernel32.lib nt
 
 ### 4.3 GC 阴影栈与受管堆对象
 - `tsfg_rt_push_shadow_frame` / `tsfg_rt_pop_shadow_frame` / `tsfg_rt_gc_safepoint` — 注册/弹出原生阴影栈帧并触发安全点。
+- `tsfg_rt_gc_alloc_count(eng)` — 返回当前引擎累计 `GenGc` 分配计数（便于宿主与验收测试断言热循环期间 `gcAllocDelta == 0`）。
 - `tsfg_rt_alloc_obj`、`tsfg_rt_obj_type_id`、`tsfg_rt_obj_get_scalar`、`tsfg_rt_obj_set_scalar`、`tsfg_rt_obj_get_ref`、`tsfg_rt_obj_set_ref` — 分配并读写受管对象的标量与引用字段（写引用字段自动维护写屏障）。
 
 ### 4.4 数组、Span、字符串与集合
 - **数组**：`tsfg_rt_alloc_array`、`tsfg_rt_array_len`、`tsfg_rt_array_get`、`tsfg_rt_array_set`、`tsfg_rt_array_push`、`tsfg_rt_array_pop`、`tsfg_rt_array_resize`
-- **借用 Span**：`tsfg_rt_alloc_span`、`tsfg_rt_span_release`、`tsfg_rt_span_len`、`tsfg_rt_span_get`、`tsfg_rt_span_set`，以及供静态边界消除循环使用的版本化 C-ABI 快速路径辅助函数 `tsfg_rt_span_is_mutable(eng, span_obj)`（校验存活并返回是否可写）、`tsfg_rt_span_get_unchecked(eng, span_obj, idx)` 与 `tsfg_rt_span_set_unchecked(eng, span_obj, idx, val)`（仅限循环前置块已验证存活、可写性与 `idx < len` 的场景调用，且已追加至 `TsfgHostApi` 末尾保持 `ABI_VERSION = 1` 向后兼容）
-- **字符串与控制台**：`tsfg_rt_alloc_string_u16`、`tsfg_rt_string_len`、`tsfg_rt_string_char_code_at`、`tsfg_rt_string_concat`、`tsfg_rt_string_slice`、`tsfg_rt_string_to_case`、`tsfg_rt_string_to_strict_view`、`tsfg_rt_val_to_string`、`tsfg_rt_val_to_string_parts`、`tsfg_rt_console_write`
-- **Map / Set**：`tsfg_rt_alloc_map`、`tsfg_rt_map_get/set/has/delete/size/clear`、`tsfg_rt_alloc_set`、`tsfg_rt_set_add/has/delete/size/clear`
+- **借用 Span**：`tsfg_rt_alloc_span`、`tsfg_rt_span_release`、`tsfg_rt_span_len`、`tsfg_rt_span_get`、`tsfg_rt_span_set`，以及供静态边界消除循环使用的快速路径辅助函数 `tsfg_rt_span_is_mutable`、`tsfg_rt_span_get_unchecked`、`tsfg_rt_span_set_unchecked`
+- **字符串与控制台**：`tsfg_rt_alloc_string_u16`、`tsfg_rt_string_len`、`tsfg_rt_string_char_code_at`、`tsfg_rt_string_concat`、`tsfg_rt_string_slice`、`tsfg_rt_string_to_case`、`tsfg_rt_string_to_strict_view`、`tsfg_rt_string_to_lossy_view`、`tsfg_rt_string_view_byte_len`、`tsfg_rt_string_view_byte_at`、`tsfg_rt_val_to_string`、`tsfg_rt_val_to_string_parts`、`tsfg_rt_console_write`
+- **数值辅助与 Map / Set**：`tsfg_rt_round_f16`、`tsfg_rt_f16_to_u16_bits`、`tsfg_rt_u16_bits_to_f16`、`tsfg_rt_alloc_map`、`tsfg_rt_map_get/set/has/delete/size/clear/entries`、`tsfg_rt_alloc_set`、`tsfg_rt_set_add/has/delete/size/clear/values`
 - **闭包与全局槽**：`tsfg_rt_alloc_env`、`tsfg_rt_alloc_closure`、`tsfg_rt_global_get`、`tsfg_rt_global_set`
 
 ### 4.5 安全整数运算与热更新分发
 - **定宽检查**：`tsfg_rt_div_i32`、`tsfg_rt_rem_i32`、`tsfg_rt_div_i64`、`tsfg_rt_rem_i64`、`tsfg_rt_shift_check`
 - **热更新分发**：`tsfg_rt_register_hot_native`、`tsfg_rt_register_dynamic_hot_fn`、`tsfg_rt_call_hot`、`tsfg_rt_call_hot_local`
 
-### 4.6 纪元保护值平面暂存区（Value-Plane Scratch Arena）
-- `tsfg_rt_arena_mark(eng)` / `tsfg_rt_arena_rewind(eng, mark)` / `tsfg_rt_arena_reset(eng)` — 记录水位线、按 `O(1)` 回卷子作用域或整帧重置暂存区（过期 `mark` 触发 `TSFG_TRAP_SPAN_EXPIRED`）。
-- `tsfg_rt_arena_used_bytes(eng)` / `tsfg_rt_arena_peak_bytes(eng)` — 查询当前已用字节与历史峰值水位。
-- `tsfg_rt_arena_alloc_span(eng, elem_tag, len, is_mut)` / `tsfg_rt_arena_span_get(eng, span, idx)` / `tsfg_rt_arena_span_set(eng, span, idx, val)` — 零 `GenGc` 分配并读写定宽标量切片：子作用域回卷后父作用域视图仍有效，子视图即便槽位被复用仍稳定触发 `TSFG_TRAP_SPAN_EXPIRED`；受管引用 `elem_tag`/值触发 `TSFG_TRAP_INVALID_HANDLE`；写入只读切片触发 `TSFG_TRAP_SPAN_READONLY`；越界触发 `TSFG_TRAP_BOUNDS`；字节或槽位耗尽触发 `TSFG_TRAP_OOM`。
+### 4.6 值平面暂存区、SIMD 数学与二进制游标（`runtime/c-abi/vec-binary-abi.zig`）
+所有接口零 `GenGc` 分配，自动路由至当前线程/Worker 绑定的 `ValueArena`：
+- **低层水位线与描述符 API**：`tsfg_rt_arena_mark`、`tsfg_rt_arena_rewind`、`tsfg_rt_arena_reset`、`tsfg_rt_arena_used_bytes`、`tsfg_rt_arena_peak_bytes`、`tsfg_rt_arena_alloc_span`、`tsfg_rt_arena_span_get`、`tsfg_rt_arena_span_set`。
+- **语言层 `withScratch` 纪元句柄 API**：
+  - `uint64_t tsfg_rt_scratch_mark_gen(TsfgEngineHandle eng)` / `int32_t tsfg_rt_scratch_rewind_gen(TsfgEngineHandle eng, uint64_t mark_gen)` — 轻量 64 位纪元标记与回卷（即使受管异常正在展开期间仍允许安全回卷）。
+  - `uint64_t tsfg_rt_scratch_alloc_span_h(eng, elem_kind, len, is_mut)` / `uint64_t tsfg_rt_scratch_alloc_read_span_h(eng, elem_kind, src)` — 分配或拷贝构造纪元保护暂存切片句柄（`elem_kind` 对应 14 种定宽标量 `0..13`）。
+  - `uint32_t tsfg_rt_scratch_span_len_h(eng, span_h)` / `void tsfg_rt_scratch_span_get_h(eng, span_h, idx, out_val)` / `void tsfg_rt_scratch_span_set_h(eng, span_h, idx, val)` — 长度查询与带纪元/越界/只读校验的元素读写。
+- **值平面 SIMD 数学与二进制游标 API**：
+  - `void tsfg_rt_vec_op(eng, op_code, args, argc, out_val)` — 分派 25 个 `Vec2f..Mat4f` 严格 IEEE-754 零 FMA 运算（`op_code` `0..24`）。
+  - `void tsfg_rt_vec_field_get(eng, vec_kind, field_idx, vec_val, out_val)` — 读取向量标量分量或 `Mat4f` 列向量 `c0..c3`。
+  - `void tsfg_rt_byte_view_new(eng, view, is_writer, out_val)` / `void tsfg_rt_byte_view_release(eng, cursor)` / `void tsfg_rt_byte_op(eng, op_code, cursor, arg, out_val)` — 创建、释放并执行 `ByteReader` / `ByteWriter` 显式端序操作（`op_code` `0..38`，越界零脏写触发 `TSFG_TRAP_BOUNDS`）。
+
+### 4.7 动态 ECS 世界与确定性 `CommandBuffer`（`runtime/c-abi/ecs-abi.zig`）
+用于原生宿主直接操作 `DynamicEcsWorld`、脏版本时钟与多线程无锁 `WaveCommandQueue`：
+- **世界状态、组件与脏版本时钟**：
+  - `uint64_t tsfg_ecs_change_tick(TsfgEngineHandle eng)` / `uint64_t tsfg_ecs_advance_tick(TsfgEngineHandle eng)` — 查询或单调推进世界脏版本时钟。
+  - `size_t tsfg_ecs_live_count(TsfgEngineHandle eng)` — 返回当前存活实体数量。
+  - `int32_t tsfg_ecs_register_component(eng, name, stride, alignment)` — 注册固定布局组件类型，成功返回非负 `comp_id`（失败返回负错误码）。
+  - `int32_t tsfg_ecs_spawn(eng, mask, out_handle)` / `int32_t tsfg_ecs_despawn(eng, entity)` — 按组件位掩码直接生成或销毁实体（过期句柄返回 `-3`）。
+  - `int32_t tsfg_ecs_set_component_bytes(eng, entity, comp_id, bytes, len)` / `int32_t tsfg_ecs_get_component_bytes(eng, entity, comp_id, out_bytes, len)` — 读写实体组件原始字节（自动维护双层存储与 `last_changed_tick`；返回 `0` 成功、`-1` 空引擎、`-2` 参数错误、`-3` 过期实体、`-4` 输出缓冲长度不足）。
+  - `int32_t tsfg_ecs_world_digest(eng, uint8_t out_sha256[32])` — 计算确定性 32 字节 SHA-256 世界状态快照指纹（用于跨线程/跨后端一致性验证）。
+- **多线程确定性 `CommandBuffer` 队列**：
+  - `TsfgEcsCmdQueueHandle tsfg_ecs_cmd_queue_create(eng, worker_count)` / `void tsfg_ecs_cmd_queue_destroy(eng, queue)` — 创建与销毁每 Worker 独立分段命令队列。
+  - `int32_t tsfg_ecs_cmd_spawn(queue, worker_idx, sys_idx, chunk_id, row_idx, local_seq, comp_ids, payloads, payload_lens, comp_count, out_placeholder)` — 在 `worker_idx` 队列无锁记录实体生成（单条命令最多 `64` 个组件），返回确定性占位句柄。
+  - `int32_t tsfg_ecs_cmd_despawn(queue, worker_idx, sys_idx, chunk_id, row_idx, local_seq, entity)` — 记录实体销毁命令。
+  - `int32_t tsfg_ecs_cmd_add_component(queue, worker_idx, sys_idx, chunk_id, row_idx, local_seq, entity, comp_id, bytes, len)` — 记录添加/覆盖组件命令。
+  - `int32_t tsfg_ecs_cmd_remove_component(queue, worker_idx, sys_idx, chunk_id, row_idx, local_seq, entity, comp_id)` — 记录移除组件命令。
+  - `int32_t tsfg_ecs_cmd_replay(eng, queue, TsfgEcsCmdReplayStats* out_stats)` — 在波次屏障处按 `(sys_idx, chunk_id, row_idx, local_seq)` 全序归并重放全部命令，刷新双层列存储并填充统计结构。
 
 ## 5. 内存与生命周期注意事项
 
 1. **GC 移动安全**：tsfg 使用分代移动 GC。原生代码若跨分配或 `tsfg_rt_gc_safepoint` 持有受管对象指针，必须将其放入已注册的 `TsfgAotShadowFrame` 中，禁止在原生堆或全局变量里裸存未注册的 GC 指针。
 2. **错误检查顺序**：调用脚本入口或运行时操作后，优先检查 `tsfg_rt_get_trap(eng) != TSFG_TRAP_NONE`，再检查 `tsfg_rt_has_exc(eng)`。
-3. **Span 释放**：通过 `tsfg_rt_alloc_span` 创建的借用视图在使用完毕后必须成对调用 `tsfg_rt_span_release`，以解除底层数组的借用锁定。
-4. **值平面暂存区隔离**：`TsfgScratchSpan` 属于值平面线性暂存区，严禁将其地址伪装为 `TSFG_TAG_SPAN` 或传入期望 `*GcObject` 的 `tsfg_rt_span_get` / `tsfg_rt_span_set`。
+3. **Span 与游标释放**：通过 `tsfg_rt_alloc_span` 创建的借用视图在使用完毕后必须成对调用 `tsfg_rt_span_release`；通过 `tsfg_rt_byte_view_new` 创建的二进制游标使用完毕后必须成对调用 `tsfg_rt_byte_view_release`。
+4. **值平面隔离**：`TsfgScratchSpan` 及 `TSFG_TAG_SCRATCH_SPAN..TSFG_TAG_BYTE_WRITER` 属于值平面，严禁将其伪装为 `TSFG_TAG_SPAN` 或传入期望 `*GcObject` 的 `tsfg_rt_span_get` / `tsfg_rt_span_set`。
