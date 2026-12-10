@@ -2,7 +2,7 @@
 
 # 快速开始
 
-`tsfg-windows-x64-sdk`（Windows x64）与 `tsfg-linux-x64-sdk`（Linux x64）是自包含发行包（CPU 基线 `x86-64-v2`，在支持 AVX2 与 OS YMM 状态的处理器上自动对纯值 `@system` SoA 内核启用零 FMA 的 `AVX2` 路径）。解压后即可使用，无需在 Windows 宿主机额外安装 Node.js、LLVM 或 Visual Studio。
+`tsfg-windows-x64-sdk`（Windows x64）与 `tsfg-linux-x64-sdk`（Linux x64）是纯原生、零 Node.js 依赖的自包含发行包（CPU 基线 `x86-64-v2`，在支持 AVX2 与 OS YMM 状态的处理器上自动对纯值 `@system` SoA 内核启用零 FMA 的 `AVX2` 路径）。解压后即可使用，无需在宿主机额外安装 Node.js、LLVM 或 Visual Studio。
 
 ## 1. 目录结构
 
@@ -16,24 +16,26 @@ tsfg-windows-x64-sdk/
 ├── sdk-provenance.sig.json      # Ed25519 来源签名与公钥
 ├── spdx-sbom.json               # SPDX 2.3 物料清单
 ├── bin/
-│   ├── tsfgc.cmd                # 开发者命令行入口（Linux SDK 为 bin/tsfgc）
-│   ├── tsfg-frontend.exe        # TypeScript 静态子集前端
-│   ├── tsfg-core-ir.exe         # Core IR 与本地代码生成编译器
-│   ├── tsfg-runtime.exe         # 独立原生运行时
-│   ├── tsfg-vm.exe              # 字节码解释器（加载期预解码 + 超级指令）
-│   └── tsfg_runtime.dll         # 运行时动态库（C-ABI）
+│   ├── tsfgc.exe                # 原生 Zig 0.16 主控 CLI（Linux SDK 为 bin/tsfgc）
+│   ├── tsfg-frontend.exe        # Go TypeScript 7.0.2 增量前端（--serve-native / --lsp）
+│   ├── tsfg_core_ir.dll         # C++20/MLIR/LLVM 统一编译后端 C-ABI 动态库（Linux 为 bin/libtsfg_core_ir.so）
+│   ├── tsfg-runtime.exe         # 纯 Zig 独立原生运行时（零编译器依赖）
+│   ├── tsfg-vm.exe              # 纯 Zig 字节码解释器（加载期预解码 + 超级指令，零编译器依赖）
+│   └── tsfg_runtime.dll         # 纯 Zig 运行时动态库（C-ABI，零编译器依赖）
 ├── lib/
 │   ├── tsfg_runtime.lib         # 运行时静态库（Linux SDK 为 lib/libtsfg_runtime.a）
 │   └── tsfg_runtime.dll.lib     # tsfg_runtime.dll 导入库
 ├── symbols/
 │   └── tsfg_runtime.pdb         # tsfg_runtime.dll 调试符号
 ├── include/
-│   └── tsfg_runtime.h           # 公开 C/C++ 头文件（ABI v1）
+│   ├── tsfg_runtime.h           # 游戏宿主公开 C/C++ 头文件（ABI v1）
+│   └── tsfg_core_ir.h           # 编译器工具链嵌入 C-ABI 头文件（ABI v1）
 ├── stdlib/
 │   └── tsfg-prelude.d.ts        # 内置标量、暂存区、SIMD 数学、ECS 与 GPU 声明
-├── toolchain/                   # 便携 Node.js、Clang/LLD、MSVC 与 Windows SDK 头文件/库
+├── toolchain/                   # Clang/LLD（lld-link/clang-cl）、MSVC 与 Windows SDK 头文件/库（无 Node.js）
+├── contracts/                   # 注册契约 Schema 与规范
 ├── tooling/
-│   └── vscode-tsfg/             # 升级版 VS Code 扩展（LSP/CodeLens/热更状态栏/反汇编/热调面板/DAP）
+│   └── vscode-tsfg/             # VS Code 扩展（直连 tsfgc lsp / tsfg-frontend --lsp / tsfgc dap）
 ├── redist/lavapipe/             # 可选 Vulkan 1.3 软件计算回退驱动
 ├── docs/                        # 本套用户手册
 └── examples/
@@ -53,7 +55,7 @@ set SDK=<sdk-dir>
 验证安装是否正常：
 
 ```cmd
-"%SDK%\bin\tsfgc.cmd" version
+"%SDK%\bin\tsfgc.exe" version
 "%SDK%\bin\tsfg-runtime.exe" --info
 ```
 
@@ -63,13 +65,13 @@ set SDK=<sdk-dir>
 
 ```cmd
 :: 最小零分配计算模板（默认）
-"%SDK%\bin\tsfgc.cmd" init .\my-minimal --template minimal
+"%SDK%\bin\tsfgc.exe" init .\my-minimal --template minimal
 
 :: ECS 游戏逻辑与实时热调模板（含 src/components.ts、src/main.ts、tweaks/live.tweak.json）
-"%SDK%\bin\tsfgc.cmd" init .\my-ecs-game --template ecs-game
+"%SDK%\bin\tsfgc.exe" init .\my-ecs-game --template ecs-game
 
 :: C 原生宿主嵌入模板（含 @abi 导出与 host/main.c）
-"%SDK%\bin\tsfgc.cmd" init .\my-c-host --template c-host
+"%SDK%\bin\tsfgc.exe" init .\my-c-host --template c-host
 ```
 
 若目标目录非空，`tsfgc init` 会返回结构化诊断 `r12-init-dir-not-empty` 拒绝覆盖；显式传入 `--force` 可覆盖已有目录。
@@ -77,8 +79,8 @@ set SDK=<sdk-dir>
 生成后可直接构建并运行：
 
 ```cmd
-"%SDK%\bin\tsfgc.cmd" build .\my-ecs-game --out .\my-ecs-game\dist --timings
-"%SDK%\bin\tsfgc.cmd" run .\my-ecs-game\src\main.ts --entry main
+"%SDK%\bin\tsfgc.exe" build .\my-ecs-game --out .\my-ecs-game\dist --timings
+"%SDK%\bin\tsfgc.exe" run .\my-ecs-game\src\main.ts --entry main
 ```
 
 ## 4. 运行与编译单文件程序（VM 与 AOT）
@@ -94,7 +96,7 @@ export function main(a: i32, b: i32): i32 {
 通过字节码虚拟机执行（默认启用加载期预解码与超级指令融合；传入 `--unfused` 可切回未融合视图）：
 
 ```cmd
-"%SDK%\bin\tsfgc.cmd" run "%SDK%\examples\hello\hello.ts" --entry main --args 6,4
+"%SDK%\bin\tsfgc.exe" run "%SDK%\examples\hello\hello.ts" --entry main --args 6,4
 ```
 
 输出 JSON 结果中的 `"i32": 30` 即为返回值。
@@ -103,13 +105,13 @@ export function main(a: i32, b: i32): i32 {
 
 ```cmd
 :: 编译为独立 .exe 并立即运行
-"%SDK%\bin\tsfgc.cmd" aot "%SDK%\examples\hello\hello.ts" --entry main --mode exe --profile release --args 6,4 --run
+"%SDK%\bin\tsfgc.exe" aot "%SDK%\examples\hello\hello.ts" --entry main --mode exe --profile release --args 6,4 --run
 
 :: 输出原生 .exe 与 .pdb 到指定位置
-"%SDK%\bin\tsfgc.cmd" aot "%SDK%\examples\hello\hello.ts" --entry main --mode exe --profile release --out .\out\hello.exe
+"%SDK%\bin\tsfgc.exe" aot "%SDK%\examples\hello\hello.ts" --entry main --mode exe --profile release --out .\out\hello.exe
 
 :: 输出原生 .dll 与 .pdb
-"%SDK%\bin\tsfgc.cmd" aot "%SDK%\examples\hello\hello.ts" --entry main --mode dll --profile release --out .\out\hello.dll
+"%SDK%\bin\tsfgc.exe" aot "%SDK%\examples\hello\hello.ts" --entry main --mode dll --profile release --out .\out\hello.dll
 ```
 
 ## 5. 运行标准性能基准（`tsfgc bench`）与火焰图追踪（`tsfgc trace`）
@@ -120,13 +122,13 @@ export function main(a: i32, b: i32): i32 {
 
 ```cmd
 :: 运行全部 5 组内置基准并输出表格摘要
-"%SDK%\bin\tsfgc.cmd" bench
+"%SDK%\bin\tsfgc.exe" bench
 
 :: 按名称筛选并输出机器可读 JSON 报告
-"%SDK%\bin\tsfgc.cmd" bench scalar-loop,ecs-soa-integrate --json --report .\bench-report.json
+"%SDK%\bin\tsfgc.exe" bench scalar-loop,ecs-soa-integrate --json --report .\bench-report.json
 
 :: 对自定义 .ts 文件或目录执行基准测试
-"%SDK%\bin\tsfgc.cmd" bench .\my-ecs-game\src\main.ts --iters 10 --warmup 2
+"%SDK%\bin\tsfgc.exe" bench .\my-ecs-game\src\main.ts --iters 10 --warmup 2
 ```
 
 ### 5.2 `tsfgc trace` 导出 Perfetto / Chrome Tracing 时间轴
@@ -135,10 +137,10 @@ export function main(a: i32, b: i32): i32 {
 
 ```cmd
 :: 采集 VM 路径火焰图（含编译五阶段、执行、GC、ECS 调度分析）
-"%SDK%\bin\tsfgc.cmd" trace .\my-ecs-game\src\main.ts --tier vm --entry main --out .\trace-vm.json
+"%SDK%\bin\tsfgc.exe" trace .\my-ecs-game\src\main.ts --tier vm --entry main --out .\trace-vm.json
 
 :: 采集 AOT 路径火焰图并强制记录 GPU Kernel 区间
-"%SDK%\bin\tsfgc.cmd" trace "%SDK%\examples\flagship-swarm-sim\src\main.ts" --tier aot --entry runZeroGcTileSimulation --args 256,10 --gpu --out .\trace-aot.json
+"%SDK%\bin\tsfgc.exe" trace "%SDK%\examples\flagship-swarm-sim\src\main.ts" --tier aot --entry runZeroGcTileSimulation --args 256,10 --gpu --out .\trace-aot.json
 ```
 
 ## 6. 体验 10 万实体实战标杆工程（`examples/flagship-swarm-sim/`）
@@ -155,13 +157,13 @@ export function main(a: i32, b: i32): i32 {
 
 ```cmd
 :: 构建标杆项目并校验 tsfg.project.json 中的严格 effectPolicies
-"%SDK%\bin\tsfgc.cmd" build "%SDK%\examples\flagship-swarm-sim" --out .\swarm-dist --timings
+"%SDK%\bin\tsfgc.exe" build "%SDK%\examples\flagship-swarm-sim" --out .\swarm-dist --timings
 
 :: 在 Zig VM 上运行零 GC 分块仿真入口
-"%SDK%\bin\tsfgc.cmd" run "%SDK%\examples\flagship-swarm-sim\src\main.ts" --entry runZeroGcTileSimulation --args 256,10
+"%SDK%\bin\tsfgc.exe" run "%SDK%\examples\flagship-swarm-sim\src\main.ts" --entry runZeroGcTileSimulation --args 256,10
 
 :: 编译并运行原生 AOT 可执行程序
-"%SDK%\bin\tsfgc.cmd" aot "%SDK%\examples\flagship-swarm-sim\src\main.ts" --entry runSwarmSimulation --args 4096,20 --run
+"%SDK%\bin\tsfgc.exe" aot "%SDK%\examples\flagship-swarm-sim\src\main.ts" --entry runSwarmSimulation --args 4096,20 --run
 ```
 
 ## 7. 在 C 程序中嵌入 tsfg 运行时
@@ -200,7 +202,7 @@ set LLD=%SDK%\toolchain\llvm\bin\lld-link.exe
 
 ## 8. 启用升级版 VS Code 扩展工作流
 
-SDK 在 `tooling\vscode-tsfg\` 目录提供零外部 npm 依赖的完整 VS Code 扩展（v1.1.0）。在 VS Code 中加载该扩展目录，并在工作区设置中将 `tsfg.tsfgcPath` 指向 `"%SDK%\bin\tsfgc.cmd"`（Linux 下指向 `"$SDK/bin/tsfgc"`）即可启用：
+SDK 在 `tooling\vscode-tsfg\` 目录提供零外部 npm 依赖的完整 VS Code 扩展（v1.1.0）。在 VS Code 中加载该扩展目录，并在工作区设置中将 `tsfg.tsfgcPath` 指向 `"%SDK%\bin\tsfgc.exe"`（Linux 下指向 `"$SDK/bin/tsfgc"`；也可按需设置 `tsfg.frontendPath` 直连 `tsfg-frontend --lsp`）即可启用：
 
 1. **持久双向 LSP 与效果 CodeLens**：自动启动 `tsfgc lsp`，提供实时语义诊断、Hover 效果卡片、定义跳转、补全与函数顶部推导效果/热更兼容性 CodeLens（崩溃时按指数退避自动重连）。
 2. **热更五段耗时状态栏**：执行 `tsfg: Start Live Hot-Reload Watcher`（`Ctrl+Alt+R`）启动 `tsfgc service --watch --timings`，底部状态栏实时显示运行 Tier 与最新热补丁耗时。

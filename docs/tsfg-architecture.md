@@ -58,7 +58,7 @@ flowchart TD
 | `.tmeta` | ABI、反射、组件、查询、读写集合、热更签名 | Zig Runtime 与工具链 |
 | 原生对象 | 平台机器码、重定位、调试信息 | Zig 宿主与代码加载器 |
 
-发布运行时只包含 Zig Runtime、解释器、字节码验证器、GC、函数注册表、任务调度器和 ABI 桥。编译器进程包含 TypeScript 前端、tsfg IR、MLIR、LLVM 与原生链接服务。
+发布运行时只包含纯 Zig Runtime、解释器、字节码验证器、GC、函数注册表、任务调度器和 ABI 桥（`tsfg_runtime`、`tsfg-runtime`、`tsfg-vm`，零 `tsfg_core_ir`/LLVM/MLIR/Go 依赖）。开发者工具链收敛为原生 Zig 0.16 主控 CLI（`bin/tsfgc(.exe)`）、常驻增量 Go TypeScript 7.0.2 前端（`bin/tsfg-frontend(.exe)`，`--serve-native` / `--lsp`）、进程内 C-ABI 编译中后端动态库 `libtsfg_core_ir`（`include/tsfg_core_ir.h`，消费 `TSFGHIR2` 二进制 HIR 并内存直出 `.tbc`/`.tmeta`/AOT `.obj` 与原生入口桩/SPIR-V）与 `lld-link`/`ld.lld` 链接器，发行版 Binary SDK 零 Node.js、零产品 `.mjs`；取舍与边界见 [ADR-0023](adr/0023-zig-master-cli-and-native-compiler-convergence.md) 与 [ECP 2026-0012](proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)。
 
 ## 语言模型
 
@@ -270,13 +270,12 @@ R02a 已确认：fork 新建 tsfg 特性分支后直接修改必要源码，不�
 
 | 模块 | 职责 |
 |---|---|
-| `tsfgc` | TypeScript 前端、语义检查、HIR/Core IR、字节码与原生编译 |
-| `tsfg-vm` | Zig 寄存器解释器、验证器、调试器接口 |
-| `tsfg-runtime` | GC、FunctionCell、模块加载、句柄、异常和宿主服务 |
-| `tsfg-jobs` | chunk、查询、访问冲突图、工作窃取调度器 |
+| `tsfgc` (`tooling/tsfgc/`) | 原生 Zig 0.16 统一主控 CLI：通过 `TSFGIPC1` 驱动 `tsfg-frontend`，同进程经 `include/tsfg_core_ir.h` 调用 `libtsfg_core_ir`，内嵌 `runtime/` 字节码校验与 VM 执行、直接调用 `lld-link`/`ld.lld`、原生 `dap`/`service`/`pkg`/`bench`/`trace`/`audit` |
+| `tsfg-frontend` (`typescript/tsc/`) | 官方 Go TypeScript 7.0.2 增量前端（`ParseCache`、`OverlayFS`、多核确定性 `checkerPool`、`--serve-native` 发射 `TSFGHIR2`、`--lsp` 标准 JSON-RPC 2.0 语言服务） |
+| `libtsfg_core_ir` (`compiler/core-ir/`) | C++20/MLIR/LLVM 统一中后端 C-ABI 库（`include/tsfg_core_ir.h`）：解码 `TSFGHIR2` / `tsfg.hir.v1`，复用 `TsfgCoreIrContext`，内存直出 `.tbc`、`.tmeta`、AOT `.obj`（含原生 LLVM 入口桩）与 SPIR-V |
+| `tsfg-vm` (`runtime/`) | 纯 Zig 独立字节码解释器与加载前验证器（零编译器依赖） |
+| `tsfg-runtime` (`runtime/`) | 纯 Zig 游戏宿主运行时：GC、FunctionCell、模块加载、句柄、异常、ECS/JobSystem、Vulkan Compute v2 与 `include/tsfg_runtime.h` C-ABI（零编译器依赖） |
 | `tsfg-abi` | `.tsfgabi`、Zig/TypeScript 绑定和布局断言 |
-| `tsfg-compiler-service` | 热更编译、对象链接、补丁打包和代码回收协调 |
-| `tsfg-lsp` | TypeScript 语言服务与 tsfg 语义诊断合并 |
 
 ## 必须保持的工程不变量
 
