@@ -4,14 +4,14 @@
 
 专项方案：[plan.md](plan.md)
 权威规格：[docs/spec/full-product-evolution.md](../../../spec/full-product-evolution.md)
-状态：**Phase 0 立项就绪（待启动 Phase 1）**
+状态：**Phase 0 已完成并推送 `origin/dev`（待启动 Phase 1）**
 最后更新：2026-12-09
 
 ## 1. 阶段与切片进度总览
 
 | 阶段 / 切片 | 负责角色 | 状态 | 涉及仓库与分支 | Commit OID | 验证与集成状态 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| Phase 0：Vibecoding 立项与全栈规格锁定 | `integrator` | in_progress | `tcfg` (`dev`) | pending-commit | 建立 `docs/spec/full-product-evolution.md` 与 `2026-12-full-product-evolution/` 全套计划台账 |
+| Phase 0：Vibecoding 立项与全栈规格锁定 | `integrator` | done | `tcfg` (`dev`) | `d48580824a` | 已推送 `origin/dev`；`tsc --noEmit` 0 err、R00 策略/ECP/拓扑 72/72 pass、SPDX 228 文件审计全绿 |
 | Phase 1 / `E1-FE + E2-FE`：前端 `ScratchSpan`、`Vec2f..Mat4f` 与 `ByteCodec` | `ts-frontend` | pending | `typescript` (`dev`) | - | 待启动：双端前奏声明、防逃逸分析、零分配效果集与 HIR 降级 |
 | Phase 1 / `E1-TCFG + E2-TCFG`：值平面暂存区、SIMD 数学与二进制编解码双后端 | `e1-e2-value` | pending | `tcfg` (`feat/e1-e2-value-plane` → `dev`) | - | 待启动：`VM === AOT` 10,000 次循环 0 GC 增量与 IEEE-754 按位对账 |
 | Phase 1 / `E3`：AOT `noalias`、严格循环向量化与 `AVX2` 多版本分派 | `e3-aot-simd` | pending | `tcfg` (`feat/e3-aot-simd` → `dev`) | - | 待启动：`x86-64-v2` + `AVX2` 双 ISA 分派与广义区间边界消除 |
