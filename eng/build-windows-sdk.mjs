@@ -105,6 +105,20 @@ const REQUIRED_SDK_TOOLING_FILES = [
   'tooling/vscode-tsfg/syntaxes/tsfg.tm-language.json',
 ];
 
+const REQUIRED_FLAGSHIP_EXAMPLE_FILES = [
+  'examples/flagship-swarm-sim/README.md',
+  'examples/flagship-swarm-sim/host/host-main.c',
+  'examples/flagship-swarm-sim/src/codec-snapshot.ts',
+  'examples/flagship-swarm-sim/src/components.ts',
+  'examples/flagship-swarm-sim/src/kernels-gpu.ts',
+  'examples/flagship-swarm-sim/src/main.ts',
+  'examples/flagship-swarm-sim/src/spatial-grid.ts',
+  'examples/flagship-swarm-sim/src/systems-cpu.ts',
+  'examples/flagship-swarm-sim/tsconfig.json',
+  'examples/flagship-swarm-sim/tsfg.project.json',
+  'examples/flagship-swarm-sim/tweaks/live.tweak.json',
+];
+
 const SDK_README_MD = `<!-- SPDX-License-Identifier: MIT -->
 
 # tsfg Windows x64 Binary SDK
@@ -121,7 +135,7 @@ Self-contained Windows x64 (\`windows-x86_64-msvc\`, baseline \`x86-64-v2\`) bin
 - \`toolchain/\` — portable \`node/\`, \`llvm/\` (\`clang-cl.exe\`, \`lld-link.exe\`, builtins & headers), \`msvc/\`, and \`winsdk/\`
 - \`redist/lavapipe/\` — optional Mesa Lavapipe Vulkan 1.3 software compute fallback (\`vulkan-1.dll\`, \`vulkan_lvp.dll\`, \`lvp_icd.x86_64.json\`)
 - \`docs/\` — user documentation ([Documentation Index](docs/README.md))
-- \`examples/\` — runnable TypeScript (\`examples/hello/hello.ts\`) and C host (\`examples/c-host/main.c\`) samples
+- \`examples/\` — runnable TypeScript (\`examples/hello/hello.ts\`), C host (\`examples/c-host/main.c\`), and 100k-entity swarm showcase (\`examples/flagship-swarm-sim/\`)
 - \`sdk-manifest.json\`, \`sdk-provenance.sig.json\`, \`spdx-sbom.json\`, \`LICENSE\`, \`NOTICE\`
 
 ## Quick Start
@@ -398,6 +412,8 @@ async function stageDocsAndExamples(sdkDir) {
   const docsDst = path.join(sdkDir, 'docs');
   const examplesHelloDst = path.join(sdkDir, 'examples', 'hello');
   const examplesCHostDst = path.join(sdkDir, 'examples', 'c-host');
+  const flagshipSrc = path.join(REPO_ROOT, 'examples', 'flagship-swarm-sim');
+  const flagshipDst = path.join(sdkDir, 'examples', 'flagship-swarm-sim');
 
   await Promise.all([
     mkdir(docsDst, { recursive: true }),
@@ -421,8 +437,37 @@ async function stageDocsAndExamples(sdkDir) {
     copiedDocs.push(docFile);
   }
 
+  if (!existsSync(flagshipSrc)) {
+    throw new Error(`sdk: required flagship example missing: ${flagshipSrc}`);
+  }
+  ops.push(
+    cp(flagshipSrc, flagshipDst, {
+      recursive: true,
+      filter: (src) => {
+        const base = path.basename(src);
+        return base !== 'dist' && base !== '.tsfg-cache' && base !== '.tmp';
+      },
+    }),
+  );
+
   await Promise.all(ops);
-  return { included: true, docFiles: copiedDocs };
+
+  const stagedTsconfigPath = path.join(flagshipDst, 'tsconfig.json');
+  if (existsSync(stagedTsconfigPath)) {
+    const rawTsconfig = await readFile(stagedTsconfigPath, 'utf8');
+    await writeFile(
+      stagedTsconfigPath,
+      rawTsconfig.replace('../../compiler/stdlib/tsfg-prelude.d.ts', '../../stdlib/tsfg-prelude.d.ts'),
+      'utf8',
+    );
+  }
+  for (const rel of REQUIRED_FLAGSHIP_EXAMPLE_FILES) {
+    if (!existsSync(path.join(sdkDir, ...rel.split('/')))) {
+      throw new Error(`sdk: required flagship example file missing from staged SDK: ${rel}`);
+    }
+  }
+
+  return { included: true, docFiles: copiedDocs, flagshipExampleFiles: REQUIRED_FLAGSHIP_EXAMPLE_FILES.length };
 }
 
 async function listFilesRecursive(dir, relBase = '') {

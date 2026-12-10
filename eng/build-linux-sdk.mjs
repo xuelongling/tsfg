@@ -55,6 +55,20 @@ const REQUIRED_SDK_TOOLING_FILES = [
   'tooling/vscode-tsfg/syntaxes/tsfg.tm-language.json',
 ];
 
+const REQUIRED_FLAGSHIP_EXAMPLE_FILES = [
+  'examples/flagship-swarm-sim/README.md',
+  'examples/flagship-swarm-sim/host/host-main.c',
+  'examples/flagship-swarm-sim/src/codec-snapshot.ts',
+  'examples/flagship-swarm-sim/src/components.ts',
+  'examples/flagship-swarm-sim/src/kernels-gpu.ts',
+  'examples/flagship-swarm-sim/src/main.ts',
+  'examples/flagship-swarm-sim/src/spatial-grid.ts',
+  'examples/flagship-swarm-sim/src/systems-cpu.ts',
+  'examples/flagship-swarm-sim/tsconfig.json',
+  'examples/flagship-swarm-sim/tsfg.project.json',
+  'examples/flagship-swarm-sim/tweaks/live.tweak.json',
+];
+
 /**
  * Inspect an ELF64 binary header, machine architecture, program headers, and DT_NEEDED entries
  * (pure Node.js binary parser — works identically on Windows and Linux hosts).
@@ -326,6 +340,33 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   for (const rel of REQUIRED_SDK_TOOLING_FILES) {
     if (!existsSync(path.join(sdkDir, ...rel.split('/')))) {
       throw new Error(`linux-sdk: required tooling file missing from staged SDK: ${rel}`);
+    }
+  }
+
+  const flagshipSrc = path.join(REPO_ROOT, 'examples', 'flagship-swarm-sim');
+  const flagshipDst = path.join(sdkDir, 'examples', 'flagship-swarm-sim');
+  if (!existsSync(flagshipSrc)) {
+    throw new Error(`linux-sdk: required flagship example missing: ${flagshipSrc}`);
+  }
+  await cp(flagshipSrc, flagshipDst, {
+    recursive: true,
+    filter: (src) => {
+      const base = path.basename(src);
+      return base !== 'dist' && base !== '.tsfg-cache' && base !== '.tmp';
+    },
+  });
+  const stagedTsconfigPath = path.join(flagshipDst, 'tsconfig.json');
+  if (existsSync(stagedTsconfigPath)) {
+    const rawTsconfig = await readFile(stagedTsconfigPath, 'utf8');
+    await writeFile(
+      stagedTsconfigPath,
+      rawTsconfig.replace('../../compiler/stdlib/tsfg-prelude.d.ts', '../../stdlib/tsfg-prelude.d.ts'),
+      'utf8',
+    );
+  }
+  for (const rel of REQUIRED_FLAGSHIP_EXAMPLE_FILES) {
+    if (!existsSync(path.join(sdkDir, ...rel.split('/')))) {
+      throw new Error(`linux-sdk: required flagship example file missing from staged SDK: ${rel}`);
     }
   }
 
