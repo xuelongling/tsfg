@@ -113,7 +113,7 @@ export async function reduceFailingTsProgram(tsSource, isFailing, opts = {}) {
       try {
         compileTsFilesToHir([{ path: '/src/main.ts', content: candidate }], {
           rootFile: '/src/main.ts',
-          frontendExe: opts.frontendExe,
+          frontend: opts.frontend ?? opts.frontendExe,
         });
       } catch {
         return false;
@@ -175,7 +175,7 @@ export async function reduceFailingTsProgram(tsSource, isFailing, opts = {}) {
           try {
             compileTsFilesToHir([{ path: '/src/main.ts', content: cand }], {
               rootFile: '/src/main.ts',
-              frontendExe: opts.frontendExe,
+              frontend: opts.frontend ?? opts.frontendExe,
             });
           } catch {
             valid = false;

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-#Requires -Version 7.0
+#Requires -Version 5.1
 
 param(
     [Parameter(Mandatory)][ValidateSet('Quick', 'Development', 'Integration')][string]$Mode,
