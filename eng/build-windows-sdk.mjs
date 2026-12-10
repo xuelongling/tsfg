@@ -75,6 +75,18 @@ const SDK_USER_DOC_FILES = [
   'gpu-and-deployment.md',
 ];
 
+const REQUIRED_RUNTIME_VM_SOURCES = [
+  'runtime/vm/dispatch-super.zig',
+  'runtime/vm/predecode.zig',
+  'runtime/vm/superinstructions.zig',
+];
+
+const REQUIRED_SDK_TOOLING_FILES = [
+  'tooling/cli/args.mjs',
+  'tooling/cli/cmd-bench.mjs',
+  'tooling/cli/commands.mjs',
+];
+
 const SDK_README_MD = `<!-- SPDX-License-Identifier: MIT -->
 
 # tsfg Windows x64 Binary SDK
@@ -453,6 +465,11 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     await mkdir(path.join(sdkDir, sub), { recursive: true });
   }
 
+  for (const rel of REQUIRED_RUNTIME_VM_SOURCES) {
+    if (!existsSync(path.join(REPO_ROOT, rel))) {
+      throw new Error(`sdk: required VM runtime source missing: ${rel}`);
+    }
+  }
   const bins = await ensureRuntimeBinaries(opts);
   const frontendExe = resolveFrontendExe(opts.frontendExe);
   const coreIrExe = resolveCoreIrExe(opts.coreIrExe);
@@ -497,6 +514,11 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
       filter: (src) => src === path.join(REPO_ROOT, 'eng') || src.endsWith('.mjs') || src.endsWith('.json'),
     }),
   ]);
+  for (const rel of REQUIRED_SDK_TOOLING_FILES) {
+    if (!existsSync(path.join(sdkDir, rel))) {
+      throw new Error(`sdk: required CLI tooling file missing from staged SDK: ${rel}`);
+    }
+  }
 
   // 3. Stage portable toolchain, Lavapipe Vulkan software fallback, and full documentation & examples
   const [toolchainInfo, lavapipeInfo, docsInfo] = await Promise.all([

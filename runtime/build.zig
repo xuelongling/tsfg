@@ -128,12 +128,26 @@ pub fn build(b: *std.Build) void {
         b.installArtifact(vm_exe);
     }
 
+    // Registered VM predecode & superinstruction production modules (transitive under tsfg-vm.zig):
+    //   - vm/dispatch-super.zig
+    //   - vm/predecode.zig
+    //   - vm/superinstructions.zig
+    const vm_predecode_sources = [_][]const u8{
+        "vm/dispatch-super.zig",
+        "vm/predecode.zig",
+        "vm/superinstructions.zig",
+    };
+    for (vm_predecode_sources) |rel| {
+        _ = b.path(rel);
+    }
+
     // 5. Unit & integration test suite (`zig build test`)
     const test_step = b.step("test", "Run all tsfg runtime Zig unit and integration tests");
     const host_target = b.graph.host;
     const test_entries = [_]struct { name: []const u8, path: []const u8 }{
         .{ .name = "test-core-runtime", .path = "tsfg-core-runtime-test.zig" },
         .{ .name = "test-vm", .path = "tsfg-vm-test.zig" },
+        .{ .name = "test-vm-predecode-super", .path = "tsfg-vm.zig" },
         .{ .name = "test-ecs", .path = "ecs-jobs.zig" },
         .{ .name = "test-gpu", .path = "vulkan-gpu.zig" },
         .{ .name = "test-hot-reload", .path = "hot-reload.zig" },

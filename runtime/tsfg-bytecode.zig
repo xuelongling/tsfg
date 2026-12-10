@@ -334,9 +334,19 @@ pub const Op = enum(u8) {
     f16_round = 159, // dst, a=val_reg, imm32=0(round->f32)|1(f16->u16 bits)|2(u16 bits->f16)
 
     // --- Internal-only predecoded superinstructions (NEVER serialized on disk!) ---
-    super_add_i32_imm = 200, // fused: const_i32 + add_i32 (dst = a + imm32; const_i32.dst provably dead!)
+    super_add_i32_imm = 200, // fused: const_i32 + add_i32 [+ mov] (dst = a +% imm32)
     super_br_if_lt_i32 = 201, // fused: lt_i32 + cond_br (if reg[a] < reg[b] jump imm32)
-    super_inc_local_i32 = 202, // fused: const_i32(1) + add_i32(r, r, tmp) -> reg[dst] = reg[a] + imm32
+    super_inc_local_i32 = 202, // fused: const_i32 + add_i32 (dst = a +% imm32)
+    super_sub_mul_i32_imm = 203, // fused: const_i32 + (sub_i32 | mul_i32) [+ mov]
+    super_local_arith_mov = 204, // fused: (add|sub|mul)_{i32|f32|f64} + mov
+    super_br_if_cmp_i32 = 205, // fused: (lt|le|gt|ge)_{i32|u32} [+ bool_not] + cond_br
+    super_fuel_br_if_cmp = 206, // fused: fuel(2) + (lt|le|gt|ge)_{i32|u32} [+ bool_not] + cond_br
+    super_for_inc_lt_backedge = 207, // fused: inc + br/cond_br loop backedge with exact Semantic Fuel
+    super_span_get_const = 208, // fused: const_i32(>=0) + array_get (local Span or Array)
+    super_span_get_add = 209, // fused: array_get (local Span or Array) + add_{i32|f32|f64} [+ mov]
+    super_field_get_ic_arith = 210, // fused: field_get IC + (add|sub|mul)_{i32|f32|f64} [+ mov]
+    super_field_inc_ic = 211, // fused: field_get IC + (add|sub|mul)_{i32|f32|f64} + field_set IC
+    super_ecs_col_get_arith = 212, // fused: ecs_col_get + (add|sub|mul)_{i32|f32|f64} [+ mov]
 };
 
 /// Compact 16-byte hot decoded instruction (separated from cold source spans & metadata).
@@ -386,13 +396,13 @@ pub const VerifiedFunction = struct {
     sig_hash: [32]u8 = [_]u8{0} ** 32,
     effect_hash: [32]u8 = [_]u8{0} ** 32,
     capture_layout_hash: [32]u8 = [_]u8{0} ** 32,
-    /// Original unfused predecoded instructions (for debug mode & exact differential baseline)
+    /// Original unfused decoded instructions (retained for verification/arity checks)
     unfused_ops: []DecodedOp,
-    /// Superinstruction-fused hot instruction stream
-    fused_ops: []DecodedOp,
-    /// Cold side table: original UTF-16 source anchors indexed by `aux` (original_pc)
+    /// Post-verification immutable 16-byte aligned predecoded hot/cold streams & superinstructions
+    predecoded: predecode.PredecodedFunction = .{},
+    /// Cold side table: original UTF-16 source anchors indexed by original PC
     cold_spans: []SourceSpan,
-    /// Cold side table: exception handlers (catch/finally ranges)
+    /// Cold side table: exception handlers (catch/finally ranges in unfused PC space)
     handlers: []ExceptionHandler,
     /// Count of superinstructions fused in this function
     fused_count: u32 = 0,
@@ -412,12 +422,13 @@ pub const VerifiedModule = struct {
     type_table: []TypeEntry = &.{},
     functions: []VerifiedFunction,
     raw_bytes: []u8,
+    predecode_stats: predecode.PredecodeMemoryStats = .{},
 
     pub fn deinit(self: *VerifiedModule) void {
-        for (self.functions) |f| {
+        for (self.functions) |*f| {
             if (f.name.len > 0) self.allocator.free(f.name);
+            f.predecoded.deinit(self.allocator);
             self.allocator.free(f.unfused_ops);
-            self.allocator.free(f.fused_ops);
             self.allocator.free(f.cold_spans);
             self.allocator.free(f.handlers);
         }
@@ -507,6 +518,7 @@ pub const RawModuleSpec = struct {
 
 const encoder = @import("bytecode/encoder.zig");
 const verifier = @import("bytecode/verifier.zig");
+pub const predecode = @import("vm/predecode.zig");
 
 pub const encodeModule = encoder.encodeModule;
 pub const verifyAndPredecode = verifier.verifyAndPredecode;

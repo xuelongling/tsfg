@@ -64,6 +64,24 @@ const C_TSFG_RT_EXTERNS = `#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+extern __declspec(dllimport) int __stdcall QueryPerformanceCounter(long long *lpPerformanceCount);
+extern __declspec(dllimport) int __stdcall QueryPerformanceFrequency(long long *lpFrequency);
+static uint64_t tsfg_bench_now_ns(void) {
+  long long cnt = 0, freq = 1;
+  QueryPerformanceCounter(&cnt);
+  QueryPerformanceFrequency(&freq);
+  if (freq <= 0) return 0;
+  return (uint64_t)((cnt / freq) * 1000000000LL + ((cnt % freq) * 1000000000LL) / freq);
+}
+#else
+#include <time.h>
+static uint64_t tsfg_bench_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+#endif
 
 typedef struct TsfgVal {
   uint16_t tag;
@@ -205,22 +223,27 @@ export function generateTsfgRtExeHarnessC(aotMeta, defaultEntry) {
     const safeName = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     cases.push(`  if (strcmp(entry_name, "${safeName}") == 0) {
     matched = 1;
-    ${info.hotSym}(e, NULL, call_args, (uint32_t)arg_count, &out_val);
+    entry_fn = ${info.hotSym};
   }`);
   }
 
   return `${C_TSFG_RT_EXTERNS}
 ${decls.join('\n')}
 ${ARG_PARSER_C}
+typedef int32_t (*TsfgHotEntryFn)(void *eng, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
 
 int main(int argc, char **argv) {
   const char *entry_name = "${defaultEntry.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}";
   const char *args_csv = NULL;
   uint64_t fuel = 100000;
+  uint32_t bench_iters = 0;
+  uint32_t bench_warmup = 0;
   for (int i = 1; i < argc; i++) {
     if (strcmp(argv[i], "--entry") == 0 && i + 1 < argc) entry_name = argv[++i];
     else if (strcmp(argv[i], "--args") == 0 && i + 1 < argc) args_csv = argv[++i];
     else if (strcmp(argv[i], "--fuel") == 0 && i + 1 < argc) fuel = strtoull(argv[++i], NULL, 10);
+    else if (strcmp(argv[i], "--bench-iters") == 0 && i + 1 < argc) bench_iters = (uint32_t)strtoul(argv[++i], NULL, 10);
+    else if (strcmp(argv[i], "--bench-warmup") == 0 && i + 1 < argc) bench_warmup = (uint32_t)strtoul(argv[++i], NULL, 10);
   }
 
   void *e = tsfg_engine_create(16 * 1024 * 1024, 65536, 1);
@@ -275,17 +298,34 @@ int main(int argc, char **argv) {
 
   TsfgVal out_val = {0, 0, 0, 0};
   int matched = 0;
+  TsfgHotEntryFn entry_fn = NULL;
 ${cases.join(' else ')}
-  if (!matched) {
+  if (!matched || entry_fn == NULL) {
     fprintf(stderr, "tsfg-aot: exported function '%s' not found\\n", entry_name);
     tsfg_engine_destroy(e);
     return 2;
   }
+  entry_fn(e, NULL, call_args, (uint32_t)arg_count, &out_val);
 
   int exit_code = 0;
   int32_t tr = tsfg_rt_get_trap(e);
   uint64_t rem_fuel = tsfg_rt_get_fuel(e);
   uint64_t fuel_consumed = fuel >= rem_fuel ? (fuel - rem_fuel) : 0;
+  uint64_t bench_elapsed_ns = 0;
+  if (tr == 0 && tsfg_rt_has_exc(e) == 0 && bench_iters > 0) {
+    TsfgVal bench_out = {0, 0, 0, 0};
+    for (uint32_t w = 0; w < bench_warmup; w++) {
+      tsfg_rt_reset_call(e, fuel, 64);
+      entry_fn(e, NULL, call_args, (uint32_t)arg_count, &bench_out);
+    }
+    uint64_t t0 = tsfg_bench_now_ns();
+    for (uint32_t it = 0; it < bench_iters; it++) {
+      tsfg_rt_reset_call(e, fuel, 64);
+      entry_fn(e, NULL, call_args, (uint32_t)arg_count, &bench_out);
+    }
+    uint64_t t1 = tsfg_bench_now_ns();
+    bench_elapsed_ns = (t1 >= t0) ? (t1 - t0) : 0;
+  }
   if (tr != 0) {
     printf("{\\"status\\":\\"trap\\",\\"trap\\":%d,\\"code\\":\\"%s\\",\\"fuelConsumed\\":%llu}\\n", tr, tsfg_trap_code_name(tr), (unsigned long long)fuel_consumed);
     exit_code = 2;
@@ -351,6 +391,9 @@ ${cases.join(' else ')}
         printf("%u", (unsigned)tsfg_rt_string_char_code_at(e, sptr, si));
       }
       printf("]");
+    }
+    if (bench_iters > 0) {
+      printf(",\\"benchIters\\":%u,\\"elapsedNs\\":%llu", (unsigned)bench_iters, (unsigned long long)bench_elapsed_ns);
     }
     printf("}\\n");
   }

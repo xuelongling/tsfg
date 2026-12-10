@@ -12,6 +12,7 @@ import { startLspStdioServer } from '../lsp/tsfg-lsp.mjs';
 import { startDapStdioServer } from '../debugger/tsfg-dap.mjs';
 import { R09CompilerService } from '../compiler-service/compiler-service.mjs';
 import { TsLiveHotReloadSession } from '../compiler-service/ts-live-hot-reload.mjs';
+import { formatBenchHumanSummary, runBenchSuite } from './cmd-bench.mjs';
 
 async function writeSidecarReport(reportPath, payload) {
   if (!reportPath) return;
@@ -215,6 +216,15 @@ export async function runTsfgcCommand(parsed) {
       }
       process.stdout.write(JSON.stringify(summary) + '\n');
       return 0;
+    }
+    case 'bench': {
+      const { report, exitCode } = await runBenchSuite(parsed.benchOpts);
+      if (parsed.benchOpts.json) {
+        process.stdout.write(JSON.stringify(report) + '\n');
+      } else {
+        process.stdout.write(formatBenchHumanSummary(report));
+      }
+      return exitCode;
     }
     case 'legacy': {
       const options = parsed.options;

@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
+const predecode = @import("../vm/predecode.zig");
 
 const MAGIC = bc.MAGIC;
 const VERSION = bc.VERSION;
@@ -170,283 +171,9 @@ fn verifyFuelStrippedCfgAcyclic(
     }
 }
 
-/// Exact exhaustive register-read predicate over every `Op` for sound liveness analysis.
-fn opReadsReg(ins: DecodedOp, reg: u16) bool {
-    const op_e: Op = @enumFromInt(ins.op);
-    return switch (op_e) {
-        .nop,
-        .fuel,
-        .br,
-        .gc_safepoint,
-        .unreachable_trap,
-        .const_i32,
-        .const_bool,
-        .const_undef,
-        .const_null,
-        .const_f64,
-        .const_str,
-        .const_i64,
-        .const_u32,
-        .const_u64,
-        .const_f32,
-        .global_get,
-        .new_obj,
-        .catch_take,
-        .map_new,
-        .set_new,
-        => false,
-
-        .ret => ins.a != 0xFFFF and ins.a == reg,
-        .make_closure => ins.a != 0xFFFF and ins.a == reg,
-        .env_new => ins.b != 0xFFFF and ins.b == reg,
-        .new_obj_dyn => ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) == reg,
-
-        .mov,
-        .neg_i32,
-        .bit_not,
-        .neg_f64,
-        .neg_f32,
-        .neg_dyn,
-        .bool_not,
-        .narrow_i32,
-        .assert_non_null,
-        .clone_obj,
-        .field_get,
-        .array_len,
-        .get_type_id,
-        .str_len,
-        .f32_round,
-        .int_wrap,
-        .env_get,
-        .map_size,
-        .set_size,
-        .array_pop,
-        .math_unary,
-        .conv_scalar,
-        .str_view,
-        .str_to_string,
-        .str_to_case,
-        .str_view_len,
-        .collection_entries,
-        .f16_round,
-        .typeof_op,
-        .instanceof_op,
-        .cond_br,
-        .global_set,
-        .span_release,
-        .throw_exc,
-        .mark_uninit,
-        .mark_init,
-        .check_init,
-        .console_log,
-        => ins.a == reg,
-
-        .field_set, .env_set => ins.a == reg or ins.dst == reg,
-
-        .array_set,
-        .span_set,
-        .map_set,
-        .ecs_col_set,
-        => ins.a == reg or ins.b == reg or ins.dst == reg,
-
-        .array_resize => ins.a == reg or ins.b == reg or (ins.dst != 0xFFFF and ins.dst == reg),
-
-        .span_new, .span_mut_new, .str_slice => ins.a == reg or ins.b == reg or (ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) == reg),
-
-        .array_new, .call_direct, .call_method, .call_hot, .call_vtable => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + @as(u32, ins.b),
-
-        .call_indirect => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + 1 + @as(u32, ins.b),
-
-        .add_i32,
-        .sub_i32,
-        .mul_i32,
-        .div_i32,
-        .rem_i32,
-        .bit_and,
-        .bit_or,
-        .bit_xor,
-        .shl_i32,
-        .shr_i32,
-        .ushr_i32,
-        .lt_i32,
-        .le_i32,
-        .gt_i32,
-        .ge_i32,
-        .add_f64,
-        .sub_f64,
-        .mul_f64,
-        .div_f64,
-        .lt_f64,
-        .le_f64,
-        .gt_f64,
-        .ge_f64,
-        .strict_eq,
-        .array_get,
-        .host_call,
-        .str_concat,
-        .str_char_code_at,
-        .str_view_byte_at,
-        .add_dyn,
-        .sub_dyn,
-        .mul_dyn,
-        .div_dyn,
-        .rem_dyn,
-        .lt_dyn,
-        .le_dyn,
-        .gt_dyn,
-        .ge_dyn,
-        .add_i64,
-        .sub_i64,
-        .mul_i64,
-        .div_i64,
-        .rem_i64,
-        .lt_i64,
-        .le_i64,
-        .gt_i64,
-        .ge_i64,
-        .div_u32,
-        .rem_u32,
-        .lt_u32,
-        .le_u32,
-        .gt_u32,
-        .ge_u32,
-        .map_get,
-        .map_has,
-        .map_delete,
-        .set_add,
-        .set_has,
-        .set_delete,
-        .array_push,
-        .shl_i64,
-        .shr_i64,
-        .ushr_i64,
-        .div_u64,
-        .rem_u64,
-        .lt_u64,
-        .le_u64,
-        .gt_u64,
-        .ge_u64,
-        .add_f32,
-        .sub_f32,
-        .mul_f32,
-        .div_f32,
-        .rem_f32,
-        .lt_f32,
-        .le_f32,
-        .gt_f32,
-        .ge_f32,
-        .math_binary,
-        .ecs_col_get,
-        => ins.a == reg or ins.b == reg,
-
-        .super_add_i32_imm, .super_inc_local_i32 => ins.a == reg,
-        .super_br_if_lt_i32 => ins.a == reg or ins.b == reg,
-    };
-}
-
-/// True iff `ins` unconditionally overwrites `reg` (and does NOT fail/branch away before writing).
-fn opKillsRegOnNormalFlow(ins: DecodedOp, reg: u16) bool {
-    const op_e: Op = @enumFromInt(ins.op);
-    return switch (op_e) {
-        .nop,
-        .fuel,
-        .br,
-        .cond_br,
-        .ret,
-        .global_set,
-        .field_set,
-        .array_set,
-        .span_release,
-        .throw_exc,
-        .gc_safepoint,
-        .array_resize,
-        .mark_uninit,
-        .mark_init,
-        .check_init,
-        .unreachable_trap,
-        .env_set,
-        .map_set,
-        .set_add,
-        .span_set,
-        .ecs_col_set,
-        .console_log,
-        => false,
-        else => ins.dst == reg,
-    };
-}
-
-/// Sound CFG forward-reachability proof that `reg` is NEVER read along ANY reachable execution
-/// path (including exception handler edges) starting at `start_pc` before being redefined.
-fn isRegDeadAfter(
-    allocator: std.mem.Allocator,
-    ops: []const DecodedOp,
-    handlers: []const ExceptionHandler,
-    start_pc: usize,
-    reg: u16,
-) VerifyError!bool {
-    if (start_pc >= ops.len) return true;
-    const visited = allocator.alloc(bool, ops.len) catch return error.OutOfMemory;
-    defer allocator.free(visited);
-    @memset(visited, false);
-
-    var work: std.ArrayListUnmanaged(usize) = .empty;
-    defer work.deinit(allocator);
-    visited[start_pc] = true;
-    work.append(allocator, start_pc) catch return error.OutOfMemory;
-
-    while (work.pop()) |u| {
-        const ins = ops[u];
-        const op_e: Op = @enumFromInt(ins.op);
-
-        // If `ins` reads `reg`, `reg` is LIVE -> NOT dead!
-        if (opReadsReg(ins, reg)) return false;
-
-        // If `ins` can throw to a handler BEFORE writing `dst`, explore handler even if `ins` kills `reg` on normal path!
-        if (opCanThrow(op_e)) {
-            if (findHandlerForPc(handlers, u)) |hpc| {
-                if (!visited[hpc]) {
-                    visited[hpc] = true;
-                    work.append(allocator, hpc) catch return error.OutOfMemory;
-                }
-            }
-        }
-
-        // If `ins` unconditionally overwrites `reg`, stop tracing normal flow past `u`!
-        if (opKillsRegOnNormalFlow(ins, reg)) continue;
-
-        switch (op_e) {
-            .br => {
-                const tgt: usize = @intCast(ins.imm32);
-                if (!visited[tgt]) {
-                    visited[tgt] = true;
-                    work.append(allocator, tgt) catch return error.OutOfMemory;
-                }
-            },
-            .cond_br => {
-                const tgt: usize = @intCast(ins.imm32);
-                if (!visited[tgt]) {
-                    visited[tgt] = true;
-                    work.append(allocator, tgt) catch return error.OutOfMemory;
-                }
-                if (u + 1 < ops.len and !visited[u + 1]) {
-                    visited[u + 1] = true;
-                    work.append(allocator, u + 1) catch return error.OutOfMemory;
-                }
-            },
-            .ret, .throw_exc, .unreachable_trap => {},
-            else => {
-                if (u + 1 < ops.len and !visited[u + 1]) {
-                    visited[u + 1] = true;
-                    work.append(allocator, u + 1) catch return error.OutOfMemory;
-                }
-            },
-        }
-    }
-    return true;
-}
-
 /// Strictly verify `bytes`, reject ANY malformed/unverified module, then predecode
-/// into compact 16-byte hot instructions + cold side tables + liveness-proved fused superinstructions.
+/// into 16-byte aligned compact hot `PredecodedInst` streams + cold diagnostic side tables
+/// + branch-target-aware, liveness-proved fused superinstructions.
 pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expected_abi_hash: ?[32]u8) VerifyError!VerifiedModule {
     if (bytes.len < 48 or bytes.len > MAX_BYTES) return error.SizeLimit;
     var cur = Cursor{ .bytes = bytes };
@@ -552,15 +279,18 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
     var functions = allocator.alloc(VerifiedFunction, fn_count) catch return error.OutOfMemory;
     var parsed_fns: usize = 0;
     errdefer {
-        for (functions[0..parsed_fns]) |f| {
+        for (functions[0..parsed_fns]) |*f| {
             if (f.name.len > 0) allocator.free(f.name);
+            f.predecoded.deinit(allocator);
             allocator.free(f.unfused_ops);
-            allocator.free(f.fused_ops);
             allocator.free(f.cold_spans);
             allocator.free(f.handlers);
         }
         allocator.free(functions);
     }
+    var mod_predecode_stats = predecode.PredecodeMemoryStats{
+        .raw_tbc_bytes = bytes.len,
+    };
 
     for (0..fn_count) |fi| {
         const fid = try cur.readBytes32();
@@ -832,61 +562,11 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         // Sound fuel-stripped CFG cycle check (rejects ANY cycle without loop fuel!)
         try verifyFuelStrippedCfgAcyclic(allocator, unfused, handlers);
 
-        // Build semantics-preserving superinstruction-fused hot stream
-        const fused = allocator.dupe(DecodedOp, unfused) catch return error.OutOfMemory;
-        errdefer allocator.free(fused);
-        var fused_count: u32 = 0;
-
-        var pc: usize = 0;
-        while (pc + 1 < fused.len) : (pc += 1) {
-            if (is_target[pc + 1]) continue; // NEVER fuse into a branch or exception boundary!
-            const c0 = fused[pc];
-            const c1 = fused[pc + 1];
-
-            // Pattern 1: const_i32(tmp, imm) + add_i32(dst, x, tmp) [or add_i32(dst, tmp, x)]
-            // Soundness: fuse ONLY when `c0.dst` is provably dead after `pc + 1`!
-            if (c0.op == @intFromEnum(Op.const_i32) and c1.op == @intFromEnum(Op.add_i32)) {
-                const rhs_match = (c1.b == c0.dst and c1.a != c0.dst);
-                const lhs_match = (c1.a == c0.dst and c1.b != c0.dst);
-                if (rhs_match or lhs_match) {
-                    const other_reg = if (rhs_match) c1.a else c1.b;
-                    const dead_after = (c1.dst == c0.dst) or try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst);
-                    if (dead_after) {
-                        fused[pc] = .{
-                            .op = @intFromEnum(Op.super_add_i32_imm),
-                            .flags = 1, // charge 2 physical ops
-                            .dst = c1.dst,
-                            .a = other_reg,
-                            .b = c0.dst,
-                            .imm32 = c0.imm32,
-                            .aux = c1.aux,
-                        };
-                        fused[pc + 1] = .{ .op = @intFromEnum(Op.nop), .aux = c1.aux };
-                        fused_count += 1;
-                        pc += 1;
-                        continue;
-                    }
-                }
-            }
-
-            // Pattern 2: lt_i32(cond, a, b) + cond_br(cond, tgt) -> super_br_if_lt_i32(a, b, tgt)
-            // Always updates `regs[c0.dst]` with boolean result so register state is 100% identical!
-            if (c0.op == @intFromEnum(Op.lt_i32) and c1.op == @intFromEnum(Op.cond_br) and c1.a == c0.dst) {
-                fused[pc] = .{
-                    .op = @intFromEnum(Op.super_br_if_lt_i32),
-                    .flags = 1,
-                    .dst = c0.dst,
-                    .a = c0.a,
-                    .b = c0.b,
-                    .imm32 = c1.imm32,
-                    .aux = c1.aux,
-                };
-                fused[pc + 1] = .{ .op = @intFromEnum(Op.nop), .aux = c1.aux };
-                fused_count += 1;
-                pc += 1;
-                continue;
-            }
-        }
+        // Build post-verification immutable 16-byte aligned predecoded hot streams,
+        // cold diagnostic side table, and branch-target/liveness-safe superinstructions.
+        var predecoded_fn = try predecode.buildPredecodedFunction(allocator, unfused, spans, handlers, is_target);
+        errdefer predecoded_fn.deinit(allocator);
+        mod_predecode_stats.addFunctionStats(predecoded_fn.stats);
 
         functions[fi] = .{
             .function_id = fid,
@@ -899,10 +579,10 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
             .effect_hash = effect_hash,
             .capture_layout_hash = capture_layout_hash,
             .unfused_ops = unfused,
-            .fused_ops = fused,
+            .predecoded = predecoded_fn,
             .cold_spans = spans,
             .handlers = handlers,
-            .fused_count = fused_count,
+            .fused_count = predecoded_fn.stats.superinstructions_fused,
         };
         parsed_fns += 1;
     }
@@ -934,5 +614,6 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         .type_table = type_table,
         .functions = functions,
         .raw_bytes = raw_copy,
+        .predecode_stats = mod_predecode_stats,
     };
 }

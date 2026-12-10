@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: MIT
 // Unified R05 Zig VM top-level facade re-exporting public VM types, interpreter, and cross-tier bridge.
 
+const std = @import("std");
 pub const types = @import("vm/types.zig");
+pub const predecode = @import("vm/predecode.zig");
+pub const superinstructions = @import("vm/superinstructions.zig");
+pub const dispatch_super = @import("vm/dispatch-super.zig");
 pub const interpreter = @import("vm/interpreter.zig");
 pub const eval_bridge = @import("vm/eval-bridge.zig");
 pub const patch_manager = @import("vm/patch-manager.zig");
@@ -66,3 +70,12 @@ pub const NativeCallBridge = eval_bridge.NativeCallBridge;
 pub const callNativeFromVm = eval_bridge.callNativeFromVm;
 pub const invokeVmFromNativeArgs = eval_bridge.invokeVmFromNativeArgs;
 pub const invokeVmFromNative = eval_bridge.invokeVmFromNative;
+pub const PredecodedInst = predecode.PredecodedInst;
+pub const PredecodeMemoryStats = predecode.PredecodeMemoryStats;
+pub const FusionHistogram = predecode.FusionHistogram;
+
+test {
+    std.testing.refAllDecls(predecode);
+    std.testing.refAllDecls(superinstructions);
+    std.testing.refAllDecls(dispatch_super);
+}

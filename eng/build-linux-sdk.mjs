@@ -25,6 +25,18 @@ import {
 
 const FORBIDDEN_ELF_NEEDED_RE = /(?:llvm|clang|mlir|node|v8|kernel32|msvcrt|ucrtbase)/i;
 
+const REQUIRED_RUNTIME_VM_SOURCES = [
+  'runtime/vm/dispatch-super.zig',
+  'runtime/vm/predecode.zig',
+  'runtime/vm/superinstructions.zig',
+];
+
+const REQUIRED_SDK_TOOLING_FILES = [
+  'tooling/cli/args.mjs',
+  'tooling/cli/cmd-bench.mjs',
+  'tooling/cli/commands.mjs',
+];
+
 /**
  * Inspect an ELF64 binary header, machine architecture, program headers, and DT_NEEDED entries
  * (pure Node.js binary parser — works identically on Windows and Linux hosts).
@@ -257,6 +269,11 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     await mkdir(path.join(sdkDir, sub), { recursive: true });
   }
 
+  for (const rel of REQUIRED_RUNTIME_VM_SOURCES) {
+    if (!existsSync(path.join(REPO_ROOT, rel))) {
+      throw new Error(`linux-sdk: required VM runtime source missing: ${rel}`);
+    }
+  }
   const bins = await ensureLinuxRuntimeArtifacts(opts);
 
   await Promise.all([
@@ -288,6 +305,11 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
       filter: (src) => src === path.join(REPO_ROOT, 'eng') || src.endsWith('.mjs') || src.endsWith('.json'),
     }),
   ]);
+  for (const rel of REQUIRED_SDK_TOOLING_FILES) {
+    if (!existsSync(path.join(sdkDir, rel))) {
+      throw new Error(`linux-sdk: required CLI tooling file missing from staged SDK: ${rel}`);
+    }
+  }
 
   await writeFile(
     path.join(sdkDir, 'package.json'),
