@@ -50,6 +50,9 @@ const FORBIDDEN_DEPENDENCY_TOKENS = [
   { name: 'llvm', re: /llvm/i },
   { name: 'mlir', re: /mlir/i },
   { name: 'clang', re: /clang/i },
+  { name: 'tsfg_core_ir', re: /tsfg[_-]core[_-]ir/i },
+  { name: 'tsfg_frontend', re: /tsfg[_-]frontend/i },
+  { name: 'go_runtime', re: /\blibgo\b|libgo\.|go-runtime/i },
   { name: 'typescript', re: /typescript|tsserver|tsc\.js/i },
   { name: 'js_vm', re: /quickjs|\bv8\b|hermes|node/i },
 ];

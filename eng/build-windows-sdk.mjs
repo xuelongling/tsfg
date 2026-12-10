@@ -353,12 +353,16 @@ async function ensureNativeCompilerBinaries(opts = {}) {
  * Reject any Node.js runtime, Node launcher, or product `.mjs`/`.cjs` script in the staged SDK.
  */
 function auditZeroNodeSdkFiles(sdkFiles) {
-  const violations = sdkFiles.filter((rel) =>
-    /(^|\/)node(\.exe)?$/i.test(rel) ||
-    rel.startsWith('toolchain/node/') ||
-    /\.(mjs|cjs)$/i.test(rel) ||
-    /^bin\/tsfgc\.(cmd|bat|ps1)$/i.test(rel));
-  return { ok: violations.length === 0, nodeBinaries: 0, productScripts: 0, violations };
+  const nodeFiles = sdkFiles.filter((rel) => /(^|\/)node(\.exe)?$/i.test(rel) || rel.startsWith('toolchain/node/'));
+  const scriptFiles = sdkFiles.filter((rel) => /\.(mjs|cjs)$/i.test(rel));
+  const launcherFiles = sdkFiles.filter((rel) => /^bin\/tsfgc\.(cmd|bat|ps1)$/i.test(rel));
+  const violations = [...new Set([...nodeFiles, ...scriptFiles, ...launcherFiles])].sort();
+  return {
+    ok: violations.length === 0,
+    nodeBinaries: nodeFiles.length,
+    productScripts: scriptFiles.length,
+    violations,
+  };
 }
 
 async function copyFileList(srcDir, dstDir, fileNames, requiredNames = []) {
