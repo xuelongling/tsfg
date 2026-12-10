@@ -27,7 +27,7 @@ docs/plans/
 
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
-| 暂无进行中专项 | - | - | 新专项按下方规约建立于 [`active/`](active/README.md) |
+| tsfg 全栈产品演进与认证收口（E1–E10） | 2026-12 | Phase 0 立项就绪 → 待进入 Phase 1 | [plan.md](active/2026-12-full-product-evolution/plan.md) / [progress.md](active/2026-12-full-product-evolution/progress.md) |
 
 ## 已归档专项（Archive）
 
