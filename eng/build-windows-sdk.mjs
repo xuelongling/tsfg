@@ -84,9 +84,16 @@ const REQUIRED_RUNTIME_VM_SOURCES = [
 const REQUIRED_SDK_TOOLING_FILES = [
   'tooling/cli/args.mjs',
   'tooling/cli/cmd-bench.mjs',
+  'tooling/cli/cmd-init-trace.mjs',
   'tooling/cli/commands.mjs',
   'tooling/fuzz/adversarial-runner.mjs',
   'tooling/fuzz/churn-stress.mjs',
+  'tooling/vscode-tsfg/disasm-tweak-panel.js',
+  'tooling/vscode-tsfg/extension.js',
+  'tooling/vscode-tsfg/lsp-client.js',
+  'tooling/vscode-tsfg/package.json',
+  'tooling/vscode-tsfg/status-telemetry.js',
+  'tooling/vscode-tsfg/syntaxes/tsfg.tm-language.json',
 ];
 
 const SDK_README_MD = `<!-- SPDX-License-Identifier: MIT -->

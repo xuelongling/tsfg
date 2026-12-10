@@ -1,38 +1,175 @@
 {
   "name": "tsfg-vscode",
-  "displayName": "tsfg Language & Debugger (Windows x64)",
-  "description": "TypeScript-for-Games (tsfg) Language Server (tsfg-lsp) and Unified VM/AOT Debugger (tsfg-dap) for VS Code.",
-  "version": "1.0.0",
+  "displayName": "tsfg Language, Hot-Reload & Debugger",
+  "description": "TypeScript-for-Games (tsfg) Language Server (tsfg-lsp), Effect CodeLens, Live Hot-Reload Telemetry, .tbc/.tmeta Inspector, Live .tweak.json Panel, and Unified VM/AOT Debugger (tsfg-dap).",
+  "version": "1.1.0",
   "publisher": "tsfg",
   "license": "MIT",
   "engines": {
     "vscode": "^1.90.0"
   },
-  "categories": ["Programming Languages", "Debuggers", "Linters"],
+  "categories": [
+    "Programming Languages",
+    "Debuggers",
+    "Linters",
+    "Visualization"
+  ],
   "activationEvents": [
     "onLanguage:typescript",
-    "workspaceContains:tsfg.project.json"
+    "workspaceContains:tsfg.project.json",
+    "onCommand:tsfg.restartLanguageServer",
+    "onCommand:tsfg.inspectBytecode",
+    "onCommand:tsfg.inspectTmeta",
+    "onCommand:tsfg.openTweakPanel",
+    "onCommand:tsfg.startHotReload",
+    "onCommand:tsfg.stopHotReload",
+    "onCommand:tsfg.initProject",
+    "onCommand:tsfg.captureTrace"
   ],
   "main": "./extension.js",
   "contributes": {
+    "commands": [
+      {
+        "command": "tsfg.restartLanguageServer",
+        "title": "tsfg: Restart Language Server"
+      },
+      {
+        "command": "tsfg.inspectBytecode",
+        "title": "tsfg: Inspect .tbc Bytecode Disassembly"
+      },
+      {
+        "command": "tsfg.inspectTmeta",
+        "title": "tsfg: Inspect .tmeta Component & Query Layout"
+      },
+      {
+        "command": "tsfg.openTweakPanel",
+        "title": "tsfg: Open Live .tweak.json Parameter Panel"
+      },
+      {
+        "command": "tsfg.startHotReload",
+        "title": "tsfg: Start Live Hot-Reload Watcher"
+      },
+      {
+        "command": "tsfg.stopHotReload",
+        "title": "tsfg: Stop Live Hot-Reload Watcher"
+      },
+      {
+        "command": "tsfg.initProject",
+        "title": "tsfg: Initialize New Project"
+      },
+      {
+        "command": "tsfg.captureTrace",
+        "title": "tsfg: Capture Perfetto / Chrome Trace"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "tsfg.inspectBytecode",
+        "key": "ctrl+alt+b",
+        "when": "editorLangId == typescript"
+      },
+      {
+        "command": "tsfg.inspectTmeta",
+        "key": "ctrl+alt+m",
+        "when": "editorLangId == typescript"
+      },
+      {
+        "command": "tsfg.openTweakPanel",
+        "key": "ctrl+alt+t"
+      },
+      {
+        "command": "tsfg.startHotReload",
+        "key": "ctrl+alt+r",
+        "when": "editorLangId == typescript"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "tsfg.inspectBytecode",
+          "when": "editorLangId == typescript",
+          "group": "navigation"
+        },
+        {
+          "command": "tsfg.inspectTmeta",
+          "when": "editorLangId == typescript",
+          "group": "navigation"
+        },
+        {
+          "command": "tsfg.openTweakPanel",
+          "group": "navigation"
+        }
+      ]
+    },
     "configuration": {
       "title": "tsfg",
       "properties": {
         "tsfg.tsfgcPath": {
           "type": "string",
           "default": "tsfgc",
-          "description": "Path to tsfgc CLI executable or tsfgc.cmd"
+          "description": "Path to tsfgc CLI executable, tsfgc.cmd, or tooling/tsfgc.mjs"
+        },
+        "tsfg.hotReload.tier": {
+          "type": "string",
+          "enum": [
+            "bytecode",
+            "native",
+            "three_phase"
+          ],
+          "default": "three_phase",
+          "description": "Default hot-reload patch tier for `tsfgc service --watch`"
+        },
+        "tsfg.hotReload.fastLink": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable --fast-link partial function re-emission during dev hot-reload"
+        },
+        "tsfg.hotReload.autoStart": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically start `tsfgc service --watch --timings` on activation"
+        },
+        "tsfg.lsp.enableCodeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Display inferred effect summaries and hot-reload compatibility CodeLens above functions"
+        },
+        "tsfg.lsp.maxReconnectAttempts": {
+          "type": "integer",
+          "default": 5,
+          "minimum": 0,
+          "maximum": 20,
+          "description": "Maximum exponential-backoff reconnect attempts if tsfg-lsp exits unexpectedly"
+        },
+        "tsfg.tweak.filePath": {
+          "type": "string",
+          "default": "tweaks/live.tweak.json",
+          "description": "Workspace-relative path to the live .tweak.json parameter file"
         }
       }
     },
+    "grammars": [
+      {
+        "scopeName": "tsfg.injection",
+        "path": "./syntaxes/tsfg.tm-language.json",
+        "injectTo": [
+          "source.ts",
+          "source.tsx"
+        ]
+      }
+    ],
     "debuggers": [
       {
         "type": "tsfg",
         "label": "tsfg Debugger (VM / Windows x64 AOT)",
-        "languages": ["typescript"],
+        "languages": [
+          "typescript"
+        ],
         "configurationAttributes": {
           "launch": {
-            "required": ["program"],
+            "required": [
+              "program"
+            ],
             "properties": {
               "program": {
                 "type": "string",
@@ -50,11 +187,48 @@
               },
               "stopOnEntry": {
                 "type": "boolean",
-                "default": true
+                "default": true,
+                "description": "Pause execution on the first instruction of the entry function"
+              },
+              "fuel": {
+                "type": "integer",
+                "default": 100000,
+                "description": "Semantic execution fuel budget"
               }
             }
           }
-        }
+        },
+        "configurationSnippets": [
+          {
+            "label": "tsfg: Launch Entry Function (VM)",
+            "description": "Launch and debug a tsfg TypeScript entry file in tsfg-dap",
+            "body": {
+              "type": "tsfg",
+              "request": "launch",
+              "name": "tsfg: Debug Current File",
+              "program": "^\"\\${workspaceFolder}/src/main.ts\"",
+              "entry": "main",
+              "args": [],
+              "stopOnEntry": true
+            }
+          },
+          {
+            "label": "tsfg: Launch with Typed Args",
+            "description": "Launch a specific exported function with typed CLI arguments",
+            "body": {
+              "type": "tsfg",
+              "request": "launch",
+              "name": "tsfg: Debug Function",
+              "program": "^\"\\${file}\"",
+              "entry": "${1:step_frame}",
+              "args": [
+                "${2:16}",
+                "${3:0}"
+              ],
+              "stopOnEntry": true
+            }
+          }
+        ]
       }
     ]
   }
