@@ -96,28 +96,58 @@ struct EcsSoaLowerCtx {
     if (col.noAliasList) memInst->setMetadata(llvm::LLVMContext::MD_noalias, col.noAliasList);
   }
 
-  llvm::Value *convertValue(llvm::Value *v, llvm::StringRef fromTy, llvm::StringRef toTy) {
-    if (!v || fromTy == toTy || toTy.empty()) return v;
+  llvm::Value *convertValue(llvm::Value *v, llvm::StringRef fromTy, llvm::StringRef toTy,
+                            llvm::StringRef convKind = "") {
+    if (!v || toTy.empty()) return v;
     llvm::Type *dstTy = scalarLlvmType(ctx, toTy);
-    if (!dstTy || v->getType() == dstTy) return v;
+    if (!dstTy) return nullptr;
+    if (convKind == "reinterpret") {
+      if (fromTy == "bool" || fromTy == "boolean" || toTy == "bool" || toTy == "boolean") {
+        return nullptr;
+      }
+      if (v->getType()->getPrimitiveSizeInBits() != dstTy->getPrimitiveSizeInBits()) {
+        return nullptr;
+      }
+      if (v->getType() == dstTy) return v;
+      return ir.CreateBitCast(v, dstTy);
+    }
+    if (fromTy == toTy && v->getType() == dstTy) return v;
     bool srcF = v->getType()->isFloatingPointTy();
     bool dstF = dstTy->isFloatingPointTy();
+    bool isChecked = (convKind == "checked");
+    if (!convKind.empty() && convKind != "checked" && convKind != "wrap" && convKind != "widen") {
+      return nullptr;
+    }
     if (srcF && dstF) {
+      if (v->getType()->getPrimitiveSizeInBits() == dstTy->getPrimitiveSizeInBits()) return v;
       if (v->getType()->getPrimitiveSizeInBits() < dstTy->getPrimitiveSizeInBits()) {
         return ir.CreateFPExt(v, dstTy);
       }
+      // Checked f64->f32 must trap on finite overflow to +/-Inf; bail out to standard lowering.
+      if (isChecked) return nullptr;
       return ir.CreateFPTrunc(v, dstTy);
     }
     if (!srcF && dstF) {
       return isUnsignedScalarType(fromTy) ? ir.CreateUIToFP(v, dstTy) : ir.CreateSIToFP(v, dstTy);
     }
     if (srcF && !dstF) {
-      return isUnsignedScalarType(toTy) ? ir.CreateFPToUI(v, dstTy) : ir.CreateFPToSI(v, dstTy);
+      // Float-to-int requires NaN/range trap or saturation checks; bail out to standard lowering.
+      return nullptr;
     }
     unsigned srcBits = v->getType()->getIntegerBitWidth();
     unsigned dstBits = dstTy->getIntegerBitWidth();
+    bool srcU = isUnsignedScalarType(fromTy);
+    bool dstU = isUnsignedScalarType(toTy);
+    if (isChecked) {
+      // Only allow guaranteed-lossless integer widening when `checked`.
+      if (srcBits < dstBits && (srcU == dstU || (srcU && !dstU))) {
+        return srcU ? ir.CreateZExt(v, dstTy) : ir.CreateSExt(v, dstTy);
+      }
+      if (srcBits == dstBits && srcU == dstU) return v;
+      return nullptr;
+    }
     if (srcBits < dstBits) {
-      return isUnsignedScalarType(fromTy) ? ir.CreateZExt(v, dstTy) : ir.CreateSExt(v, dstTy);
+      return srcU ? ir.CreateZExt(v, dstTy) : ir.CreateSExt(v, dstTy);
     }
     if (srcBits > dstBits) {
       return ir.CreateTrunc(v, dstTy);
@@ -283,7 +313,7 @@ struct EcsSoaLowerCtx {
       }
       if (e->op == "!") {
         llvm::Value *isZero = lv->getType()->isFloatingPointTy()
-                                  ? ir.CreateFCmpOEQ(lv, llvm::ConstantFP::get(lv->getType(), 0.0))
+                                  ? ir.CreateFCmpUEQ(lv, llvm::ConstantFP::get(lv->getType(), 0.0))
                                   : ir.CreateICmpEQ(lv, llvm::ConstantInt::get(lv->getType(), 0));
         valOut = ir.CreateZExt(isZero, ir.getInt8Ty());
         tyOut = "bool";
@@ -295,7 +325,7 @@ struct EcsSoaLowerCtx {
       llvm::Value *lv = nullptr;
       std::string lTy;
       if (!lowerExpr(e->left.get(), lv, lTy)) return false;
-      llvm::Value *cv = convertValue(lv, lTy, e->type);
+      llvm::Value *cv = convertValue(lv, lTy, e->type, e->convKind);
       if (!cv) return false;
       valOut = cv;
       tyOut = e->type;
@@ -327,9 +357,16 @@ struct EcsSoaLowerCtx {
           !lowerExpr(e->elseExpr.get(), fv, fTy)) {
         return false;
       }
-      llvm::Value *condI1 = cv->getType()->isIntegerTy(1)
-                                ? cv
-                                : ir.CreateICmpNE(cv, llvm::ConstantInt::get(cv->getType(), 0));
+      llvm::Value *condI1 = nullptr;
+      if (cv->getType()->isIntegerTy(1)) {
+        condI1 = cv;
+      } else if (cv->getType()->isFloatingPointTy()) {
+        condI1 = ir.CreateFCmpONE(cv, llvm::ConstantFP::get(cv->getType(), 0.0));
+      } else if (cv->getType()->isIntegerTy()) {
+        condI1 = ir.CreateICmpNE(cv, llvm::ConstantInt::get(cv->getType(), 0));
+      } else {
+        return false;
+      }
       std::string resTy = e->type.empty() ? tTy : e->type;
       llvm::Value *tc = convertValue(tv, tTy, resTy);
       llvm::Value *fc = convertValue(fv, fTy, resTy);
@@ -455,14 +492,13 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     const auto &es = *fn.ecsSystem;
     if (es.accesses.empty()) continue;
 
-    const HirStmt *queryLoop = nullptr;
-    for (const auto &st : fn.body) {
-      if (st.kind == "ecs_for_query") {
-        queryLoop = &st;
-        break;
-      }
+    const std::vector<HirStmt> *bodyStmts = &fn.body;
+    while (bodyStmts->size() == 1 && (*bodyStmts)[0].kind == "block") {
+      bodyStmts = &(*bodyStmts)[0].body;
     }
-    if (!queryLoop || queryLoop->iterVars.size() != es.accesses.size()) continue;
+    if (bodyStmts->size() != 1 || (*bodyStmts)[0].kind != "ecs_for_query") continue;
+    const HirStmt *queryLoop = &(*bodyStmts)[0];
+    if (queryLoop->iterVars.size() != es.accesses.size()) continue;
 
     std::vector<EcsSoaColumnSpec> colSpecs;
     std::vector<llvm::Type *> paramTys;

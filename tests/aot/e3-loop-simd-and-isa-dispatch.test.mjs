@@ -747,3 +747,169 @@ export function runStartConst(len: i32, start: u32): u32 {
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('E3.5 Verifier Soundness Regressions: ECS Kernel Bailout (Pre-Loop Guard & Checked Narrowing), Reinterpret Bitcast, Falsy NaN / Float Ternary, and Strict Vectorizer Guards', async () => {
+  const workDir = path.join(resolveTempDir('e3-soundness-reg'), `run_${Date.now()}`);
+  await mkdir(workDir, { recursive: true });
+  try {
+    const src = `
+@component
+class FloatCell { v: f32 = 0.0; }
+
+@component
+class BitsCell { bits: u32 = 0; }
+
+@component
+class I16Cell { s: i16 = 0; }
+
+@component
+class I32Cell { n: i32 = 0; }
+
+@component
+class OutFloatCell { v: f32 = 0.0; }
+
+@component
+class FlagCell { f: bool = false; }
+
+// 1. Pre-loop guard MUST NOT be discarded by dual-ISA SoA lowering (bails out cleanly).
+@system
+export function guardedIntegrate(q: Query<[Write<FloatCell>]>, dt: f32): void {
+  if (dt <= 0.0) {
+    return;
+  }
+  for (const [c] of q) {
+    c.v = c.v + dt;
+  }
+}
+
+// 2. Checked narrowing (f32 -> i32 / i32 -> i16) MUST bail out cleanly so r01-t-narrow traps are preserved.
+@system
+export function checkedNarrowSys(q: Query<[Write<I16Cell>, Read<I32Cell>]>): void {
+  for (const [o, inp] of q) {
+    o.s = toI16(inp.n);
+  }
+}
+
+@system
+export function checkedFloatToIntSys(q: Query<[Write<I32Cell>, Read<FloatCell>]>): void {
+  for (const [o, inp] of q) {
+    o.n = toI32(inp.v);
+  }
+}
+
+// 3. Reinterpret conversion MUST emit bitcast (NOT fptoui/uitofp) and remain strict-FP clean.
+@system
+export function reinterpretFlipSign(q: Query<[Write<BitsCell>, Read<FloatCell>]>): void {
+  for (const [b, f] of q) {
+    b.bits = f32ToU32Bits(f.v) ^ toU32(0x80000000);
+  }
+}
+
+// 4. Unary !float (falsy NaN => ueq 0.0) and float ternary condition (one 0.0) MUST emit valid strict IR.
+@system
+export function floatTruthiness(q: Query<[Write<OutFloatCell>, Write<FlagCell>, Read<FloatCell>]>): void {
+  for (const [dst, fl, src] of q) {
+    fl.f = !src.v;
+    dst.v = src.v ? src.v : 1.0;
+  }
+}
+
+// 5. General TS loops exercising WAR aliasing with a[0] and induction arithmetic (sext/zext of iv) under -O2.
+export function warAliasWithZero(n: i32): f32 {
+  const arr: f32[] = [];
+  for (let k: i32 = 0; k < n; k++) arr.push(toF32(k + 1));
+  const sp: Span<f32> = mutSpan(arr, 0, arr.length);
+  for (let i: i32 = 0; i < toI32(sp.length); i++) {
+    sp[i] = sp[i] + sp[0] + toF32(i);
+  }
+  let sum: f32 = 0.0;
+  for (let i: u32 = 0; i < sp.length; i++) sum = sum + sp[i];
+  return sum;
+}
+`;
+    const { hirJson } = compileTsFilesToHir([{ path: '/src/e3_soundness.ts', content: src }]);
+    const metaPath = path.join(workDir, 'soundness.meta.json');
+    const llText = runCoreIrUnified(hirJson, [
+      '--emit=llvm-ir',
+      '--opt=O2',
+      '--target=x86_64-pc-windows-msvc',
+      '--runtime-abi=tsfg_rt',
+      `--out-meta=${metaPath}`,
+    ]).toString('utf8');
+    const meta = JSON.parse(await readFile(metaPath, 'utf8'));
+
+    assert.equal(meta.e3OptReport?.strictFpClean, true);
+
+    const emittedNames = new Set((meta.ecsKernels ?? []).map((k) => k.systemName));
+    // Negative bailouts: guardedIntegrate, checkedNarrowSys, checkedFloatToIntSys MUST NOT emit dual-ISA shortcuts.
+    assert.equal(emittedNames.has('guardedIntegrate'), false, 'pre-loop guard system must bail out of SoA shortcut');
+    assert.equal(emittedNames.has('checkedNarrowSys'), false, 'checked i32->i16 system must bail out to preserve r01-t-narrow');
+    assert.equal(emittedNames.has('checkedFloatToIntSys'), false, 'checked f32->i32 system must bail out to preserve r01-t-narrow');
+
+    // Positive: reinterpretFlipSign emits bitcast at -O0 (folded to raw i32 load + xor at -O2; zero fptoui/fptosi)!
+    assert.equal(emittedNames.has('reinterpretFlipSign'), true);
+    const llO0 = runCoreIrUnified(hirJson, [
+      '--emit=llvm-ir',
+      '--opt=O0',
+      '--target=x86_64-pc-windows-msvc',
+      '--runtime-abi=tsfg_rt',
+    ]).toString('utf8');
+    const irReinterpO0 = extractLlvmFunctionBody(llO0, 'tsfg_sys_reinterpretFlipSign_v2');
+    assert.match(irReinterpO0, /bitcast float .* to i32/);
+    const irReinterpV2 = extractLlvmFunctionBody(llText, 'tsfg_sys_reinterpretFlipSign_v2');
+    assert.match(irReinterpV2, /xor i32 .*, -2147483648/);
+    assert.doesNotMatch(irReinterpV2, /\bfptoui\b|\bfptosi\b/);
+
+    // Positive: floatTruthiness emits fcmp ueq (falsy NaN) and fcmp one (float ternary) and compiles cleanly to obj!
+    assert.equal(emittedNames.has('floatTruthiness'), true);
+    const irTruthV2 = extractLlvmFunctionBody(llText, 'tsfg_sys_floatTruthiness_v2');
+    assert.match(irTruthV2, /fcmp ueq/);
+    assert.match(irTruthV2, /fcmp one/);
+
+    // Emit native x86-64 COFF object to prove LLVM IR verifier + SelectionDAG + X86 backend accept every function cleanly.
+    const objPath = path.join(workDir, 'soundness.obj');
+    runCoreIrUnified(hirJson, [
+      '--emit=obj',
+      '--opt=O2',
+      '--target=x86_64-pc-windows-msvc',
+      '--runtime-abi=tsfg_rt',
+      `--out=${objPath}`,
+    ]);
+    assert.ok(existsSync(objPath), 'COFF object must emit cleanly with zero LLVM errors');
+
+    // Verify WAR aliasing + induction arithmetic loop matches bit-exact VM === AOT(v2) === AOT(avx2).
+    const entries = ['warAliasWithZero'];
+    const aotV2 = await compileTsToWindowsAot(src, {
+      entries,
+      entry: 'warAliasWithZero',
+      mode: 'exe',
+      isa: 'x86-64-v2',
+      outDir: path.join(workDir, 'v2'),
+      tag: 'e3_war_v2',
+      emitPdb: false,
+    });
+    const aotAvx2 = await compileTsToWindowsAot(src, {
+      entries,
+      entry: 'warAliasWithZero',
+      mode: 'exe',
+      isa: 'avx2',
+      outDir: path.join(workDir, 'avx2'),
+      tag: 'e3_war_avx2',
+      emitPdb: false,
+    });
+    for (const n of ['1', '8', '19']) {
+      const vm = (await runTsOnR05ZigVm(src, { entry: 'warAliasWithZero', entries, args: [n] })).result;
+      const v2 = runAotExe(aotV2.exePath, 'warAliasWithZero', [n]);
+      const avx2 = runAotExe(aotAvx2.exePath, 'warAliasWithZero', [n]);
+      assert.equal(vm.status, 'ok');
+      assert.equal(v2.status, 'ok');
+      assert.equal(avx2.status, 'ok');
+      assert.equal(v2.f32Bits, vm.f32Bits, `warAliasWithZero(${n}) v2 mismatch`);
+      assert.equal(avx2.f32Bits, vm.f32Bits, `warAliasWithZero(${n}) avx2 mismatch`);
+      assert.equal(v2.fuelConsumed, vm.fuelConsumed);
+      assert.equal(avx2.fuelConsumed, vm.fuelConsumed);
+    }
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

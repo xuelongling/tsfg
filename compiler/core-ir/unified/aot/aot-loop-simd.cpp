@@ -135,27 +135,45 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
     return aa.isNoAlias(llvm::MemoryLocation::get(instA), llvm::MemoryLocation::get(instB));
   }
 
+  static bool isVectorizableScalarTy(llvm::Type *ty) {
+    if (!ty || ty->isVectorTy() || ty->isPointerTy()) return false;
+    return ty->isFloatTy() || ty->isDoubleTy() || ty->isIntegerTy(1) ||
+           ty->isIntegerTy(8) || ty->isIntegerTy(16) || ty->isIntegerTy(32) ||
+           ty->isIntegerTy(64);
+  }
+
   static bool extractUnitStrideGep(llvm::Value *ptr, llvm::PHINode *iv, llvm::Loop *L,
                                    llvm::Type *expectedElemTy, llvm::Value *&baseOut,
-                                   llvm::Type *&elemTyOut) {
+                                   llvm::Type *&elemTyOut, bool &isZExtOut) {
     auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr);
     if (!gep || gep->getNumIndices() != 1) return false;
     llvm::Value *base = gep->getPointerOperand();
     if (!L->isLoopInvariant(base)) return false;
     llvm::Value *idx = gep->getOperand(1);
-    if (auto *sext = llvm::dyn_cast<llvm::SExtInst>(idx)) idx = sext->getOperand(0);
-    else if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(idx)) idx = zext->getOperand(0);
+    bool isZExt = false;
+    if (auto *sext = llvm::dyn_cast<llvm::SExtInst>(idx)) {
+      idx = sext->getOperand(0);
+    } else if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(idx)) {
+      idx = zext->getOperand(0);
+      isZExt = true;
+    }
     if (idx == iv && gep->getSourceElementType() == expectedElemTy) {
       baseOut = base;
       elemTyOut = expectedElemTy;
+      isZExtOut = isZExt;
       return true;
     }
     if (gep->getSourceElementType()->isIntegerTy(8) && expectedElemTy) {
       unsigned elemBytes = expectedElemTy->getPrimitiveSizeInBits() / 8;
       if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(idx)) {
         llvm::Value *op0 = bo->getOperand(0);
-        if (auto *se = llvm::dyn_cast<llvm::SExtInst>(op0)) op0 = se->getOperand(0);
-        else if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(op0)) op0 = ze->getOperand(0);
+        bool innerZExt = false;
+        if (auto *se = llvm::dyn_cast<llvm::SExtInst>(op0)) {
+          op0 = se->getOperand(0);
+        } else if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(op0)) {
+          op0 = ze->getOperand(0);
+          innerZExt = true;
+        }
         if (op0 == iv) {
           if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
             uint64_t c = ci->getZExtValue();
@@ -163,6 +181,7 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
                 (bo->getOpcode() == llvm::Instruction::Mul && c == elemBytes)) {
               baseOut = base;
               elemTyOut = expectedElemTy;
+              isZExtOut = isZExt || innerZExt;
               return true;
             }
           }
@@ -251,11 +270,32 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       llvm::Value *base;
       llvm::Type *elemTy;
       bool isStore;
+      bool isZExt;
     };
     llvm::SmallVector<MemAccess, 16> memAccesses;
+    llvm::SmallVector<llvm::LoadInst *, 8> invLoads;
+    llvm::DenseMap<llvm::Instruction *, bool> memIsZExt;
     llvm::SmallVector<llvm::Instruction *, 32> bodyInsts;
+    llvm::SmallPtrSet<llvm::Value *, 32> bodyInstSet;
     unsigned maxElemBits = 0;
     bool hasMemOp = false;
+
+    auto isIndexingScaleOp = [&](llvm::Value *v) -> bool {
+      auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+      if (!bo) return false;
+      if (bo->getOpcode() != llvm::Instruction::Shl && bo->getOpcode() != llvm::Instruction::Mul) {
+        return false;
+      }
+      llvm::Value *op0 = bo->getOperand(0);
+      if (auto *se = llvm::dyn_cast<llvm::SExtInst>(op0)) op0 = se->getOperand(0);
+      else if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(op0)) op0 = ze->getOperand(0);
+      if (op0 != iv || !llvm::isa<llvm::ConstantInt>(bo->getOperand(1))) return false;
+      if (bo->use_empty()) return false;
+      for (llvm::User *bu : bo->users()) {
+        if (!llvm::isa<llvm::GetElementPtrInst>(bu)) return false;
+      }
+      return true;
+    };
 
     for (auto &inst : *bodyBB) {
       if (llvm::isa<llvm::PHINode>(&inst) || &inst == br || &inst == cmp || &inst == stepAdd) continue;
@@ -267,15 +307,20 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
           return false;
         }
         if (L->isLoopInvariant(ld->getPointerOperand())) {
+          invLoads.push_back(ld);
           bodyInsts.push_back(&inst);
+          bodyInstSet.insert(&inst);
           continue;
         }
         llvm::Value *base = nullptr;
         llvm::Type *elemTy = nullptr;
-        if (!extractUnitStrideGep(ld->getPointerOperand(), iv, L, ty, base, elemTy)) return false;
+        bool isZExt = false;
+        if (!extractUnitStrideGep(ld->getPointerOperand(), iv, L, ty, base, elemTy, isZExt)) return false;
         maxElemBits = std::max<unsigned>(maxElemBits, ty->getPrimitiveSizeInBits());
-        memAccesses.push_back({ld, base, elemTy, false});
+        memAccesses.push_back({ld, base, elemTy, false, isZExt});
+        memIsZExt[ld] = isZExt;
         bodyInsts.push_back(&inst);
+        bodyInstSet.insert(&inst);
         hasMemOp = true;
         continue;
       }
@@ -287,10 +332,13 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
         }
         llvm::Value *base = nullptr;
         llvm::Type *elemTy = nullptr;
-        if (!extractUnitStrideGep(st->getPointerOperand(), iv, L, ty, base, elemTy)) return false;
+        bool isZExt = false;
+        if (!extractUnitStrideGep(st->getPointerOperand(), iv, L, ty, base, elemTy, isZExt)) return false;
         maxElemBits = std::max<unsigned>(maxElemBits, ty->getPrimitiveSizeInBits());
-        memAccesses.push_back({st, base, elemTy, true});
+        memAccesses.push_back({st, base, elemTy, true, isZExt});
+        memIsZExt[st] = isZExt;
         bodyInsts.push_back(&inst);
+        bodyInstSet.insert(&inst);
         hasMemOp = true;
         continue;
       }
@@ -311,7 +359,9 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       if (auto *zext = llvm::dyn_cast<llvm::ZExtInst>(&inst)) {
         if (zext->getOperand(0) == iv) continue;
       }
+      if (isIndexingScaleOp(&inst)) continue;
       if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+        if (!isVectorizableScalarTy(bo->getType())) return false;
         switch (bo->getOpcode()) {
         case llvm::Instruction::FAdd:
         case llvm::Instruction::FSub:
@@ -327,21 +377,71 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
         case llvm::Instruction::LShr:
         case llvm::Instruction::AShr:
           bodyInsts.push_back(&inst);
+          bodyInstSet.insert(&inst);
           continue;
         default:
           return false;
         }
       }
       if (auto *uo = llvm::dyn_cast<llvm::UnaryOperator>(&inst)) {
-        if (uo->getOpcode() == llvm::Instruction::FNeg) {
+        if (uo->getOpcode() == llvm::Instruction::FNeg && isVectorizableScalarTy(uo->getType())) {
           bodyInsts.push_back(&inst);
+          bodyInstSet.insert(&inst);
           continue;
         }
         return false;
       }
-      if (llvm::isa<llvm::CastInst>(&inst) || llvm::isa<llvm::SelectInst>(&inst) ||
-          llvm::isa<llvm::ICmpInst>(&inst) || llvm::isa<llvm::FCmpInst>(&inst)) {
+      if (auto *ci = llvm::dyn_cast<llvm::CastInst>(&inst)) {
+        if (!isVectorizableScalarTy(ci->getSrcTy()) || !isVectorizableScalarTy(ci->getDestTy())) {
+          return false;
+        }
+        switch (ci->getOpcode()) {
+        case llvm::Instruction::Trunc:
+        case llvm::Instruction::ZExt:
+        case llvm::Instruction::SExt:
+        case llvm::Instruction::FPTrunc:
+        case llvm::Instruction::FPExt:
+        case llvm::Instruction::SIToFP:
+        case llvm::Instruction::UIToFP:
+        case llvm::Instruction::FPToSI:
+        case llvm::Instruction::FPToUI:
+          break;
+        case llvm::Instruction::BitCast:
+          if (ci->getSrcTy()->getPrimitiveSizeInBits() != ci->getDestTy()->getPrimitiveSizeInBits()) {
+            return false;
+          }
+          break;
+        default:
+          return false;
+        }
         bodyInsts.push_back(&inst);
+        bodyInstSet.insert(&inst);
+        continue;
+      }
+      if (auto *si = llvm::dyn_cast<llvm::SelectInst>(&inst)) {
+        if (!si->getCondition()->getType()->isIntegerTy(1) || !isVectorizableScalarTy(si->getType())) {
+          return false;
+        }
+        bodyInsts.push_back(&inst);
+        bodyInstSet.insert(&inst);
+        continue;
+      }
+      if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(&inst)) {
+        if (!isVectorizableScalarTy(ic->getOperand(0)->getType()) ||
+            !isVectorizableScalarTy(ic->getOperand(1)->getType())) {
+          return false;
+        }
+        bodyInsts.push_back(&inst);
+        bodyInstSet.insert(&inst);
+        continue;
+      }
+      if (auto *fc = llvm::dyn_cast<llvm::FCmpInst>(&inst)) {
+        if (!isVectorizableScalarTy(fc->getOperand(0)->getType()) ||
+            !isVectorizableScalarTy(fc->getOperand(1)->getType())) {
+          return false;
+        }
+        bodyInsts.push_back(&inst);
+        bodyInstSet.insert(&inst);
         continue;
       }
       return false;
@@ -353,26 +453,37 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       if (u == stepAdd || llvm::isa<llvm::GetElementPtrInst>(u)) return true;
       if (auto *ext = llvm::dyn_cast<llvm::CastInst>(u)) {
         if (llvm::isa<llvm::SExtInst>(ext) || llvm::isa<llvm::ZExtInst>(ext)) {
+          if (ext->use_empty()) return false;
           for (llvm::User *eu : ext->users()) {
-            if (!llvm::isa<llvm::GetElementPtrInst>(eu) && !llvm::isa<llvm::BinaryOperator>(eu)) {
+            if (!llvm::isa<llvm::GetElementPtrInst>(eu) && !isIndexingScaleOp(eu)) {
               return false;
             }
           }
           return true;
         }
       }
-      if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(u)) {
-        if (bo->getOpcode() == llvm::Instruction::Shl || bo->getOpcode() == llvm::Instruction::Mul) {
-          for (llvm::User *bu : bo->users()) {
-            if (!llvm::isa<llvm::GetElementPtrInst>(bu)) return false;
-          }
-          return true;
-        }
-      }
+      if (isIndexingScaleOp(u)) return true;
       return false;
     };
     for (llvm::User *u : iv->users()) {
       if (!isOnlyIndexingUser(u)) return false;
+    }
+
+    // Verify every non-pointer operand of every vectorized body instruction is either
+    // loop-invariant or produced earlier in `bodyInsts` (prevents any non-dominating splat).
+    llvm::SmallPtrSet<llvm::Value *, 32> definedBefore;
+    for (llvm::Instruction *inst : bodyInsts) {
+      if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(inst)) {
+        (void)ld;
+      } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+        llvm::Value *valOp = st->getValueOperand();
+        if (!definedBefore.count(valOp) && !L->isLoopInvariant(valOp)) return false;
+      } else {
+        for (llvm::Value *op : inst->operands()) {
+          if (!definedBefore.count(op) && !L->isLoopInvariant(op)) return false;
+        }
+      }
+      definedBefore.insert(inst);
     }
 
     for (auto &inst : *bodyBB) {
@@ -393,6 +504,22 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
         }
         if (!arePointersProvenDisjoint(memAccesses[i].base, memAccesses[j].base,
                                        memAccesses[i].inst, memAccesses[j].inst, AA)) {
+          return false;
+        }
+      }
+      // Hoisted loop-invariant loads MUST be proven disjoint from every store in the loop!
+      auto stripBasePtr = [](llvm::Value *p) -> llvm::Value * {
+        p = p->stripPointerCasts();
+        while (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(p)) {
+          p = gep->getPointerOperand()->stripPointerCasts();
+        }
+        return p;
+      };
+      llvm::Value *storeBase = stripBasePtr(memAccesses[i].base);
+      for (llvm::LoadInst *invLd : invLoads) {
+        llvm::Value *invBase = stripBasePtr(invLd->getPointerOperand());
+        if (invBase == storeBase ||
+            !arePointersProvenDisjoint(invBase, storeBase, invLd, memAccesses[i].inst, AA)) {
           return false;
         }
       }
@@ -441,16 +568,20 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
           continue;
         }
         auto *origGep = llvm::cast<llvm::GetElementPtrInst>(ld->getPointerOperand());
-        llvm::Value *idx64 = vecIv->getType()->isIntegerTy(64) ? static_cast<llvm::Value *>(vecIv)
-                                                               : vb.CreateSExt(vecIv, vb.getInt64Ty());
+        llvm::Value *idx64 = vecIv->getType()->isIntegerTy(64)
+                                 ? static_cast<llvm::Value *>(vecIv)
+                                 : (memIsZExt[ld] ? vb.CreateZExt(vecIv, vb.getInt64Ty())
+                                                  : vb.CreateSExt(vecIv, vb.getInt64Ty()));
         llvm::Value *vgep = vb.CreateInBoundsGEP(ld->getType(), origGep->getPointerOperand(), idx64);
         auto *vld = vb.CreateAlignedLoad(llvm::FixedVectorType::get(ld->getType(), vf), vgep, ld->getAlign());
         vld->copyMetadata(*ld);
         vmap[ld] = vld;
       } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(inst)) {
         auto *origGep = llvm::cast<llvm::GetElementPtrInst>(st->getPointerOperand());
-        llvm::Value *idx64 = vecIv->getType()->isIntegerTy(64) ? static_cast<llvm::Value *>(vecIv)
-                                                               : vb.CreateSExt(vecIv, vb.getInt64Ty());
+        llvm::Value *idx64 = vecIv->getType()->isIntegerTy(64)
+                                 ? static_cast<llvm::Value *>(vecIv)
+                                 : (memIsZExt[st] ? vb.CreateZExt(vecIv, vb.getInt64Ty())
+                                                  : vb.CreateSExt(vecIv, vb.getInt64Ty()));
         llvm::Value *vgep = vb.CreateInBoundsGEP(st->getValueOperand()->getType(), origGep->getPointerOperand(), idx64);
         auto *vst = vb.CreateAlignedStore(getVecOperand(st->getValueOperand()), vgep, st->getAlign());
         vst->copyMetadata(*st);
@@ -552,7 +683,10 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
 
     for (auto &BB : F) {
       llvm::SmallVector<llvm::StoreInst *, 16> stores;
+      llvm::DenseMap<llvm::Instruction *, size_t> instPos;
+      size_t posIdx = 0;
       for (auto &I : BB) {
+        instPos[&I] = posIdx++;
         if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
           if (!st->isVolatile() && !st->isAtomic()) stores.push_back(st);
         }
@@ -590,8 +724,10 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
         if (width < 2) continue;
         group.resize(width);
 
+        llvm::SmallVector<llvm::LoadInst *, 8> srcLoads;
         auto checkOperandContiguous = [&](unsigned opIdx, llvm::Value *&srcBaseOut,
-                                          int64_t &srcIdx0Out, llvm::Value *&splatValOut) -> bool {
+                                          int64_t &srcIdx0Out, llvm::Value *&splatValOut,
+                                          llvm::LoadInst *&ld0Out) -> bool {
           llvm::Value *v0 = llvm::cast<llvm::BinaryOperator>(group[0]->getValueOperand())->getOperand(opIdx);
           if (auto *ld0 = llvm::dyn_cast<llvm::LoadInst>(v0)) {
             if (ld0->getParent() != &BB || ld0->isVolatile() || ld0->isAtomic()) return false;
@@ -599,14 +735,8 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
             llvm::Type *st0 = nullptr;
             int64_t si0 = 0;
             if (!extractConstOffsetGep(ld0->getPointerOperand(), sb0, st0, si0) || st0 != elemTy) return false;
-            if (sb0 == dstBase || !AA.isNoAlias(llvm::MemoryLocation::get(group[0]), llvm::MemoryLocation::get(ld0))) {
-              if (!(llvm::isa<llvm::Argument>(sb0) && llvm::isa<llvm::Argument>(dstBase) &&
-                    sb0 != dstBase &&
-                    (llvm::cast<llvm::Argument>(sb0)->hasNoAliasAttr() ||
-                     llvm::cast<llvm::Argument>(dstBase)->hasNoAliasAttr()))) {
-                return false;
-              }
-            }
+            llvm::SmallVector<llvm::LoadInst *, 4> opLoads;
+            opLoads.push_back(ld0);
             for (unsigned k = 1; k < width; ++k) {
               auto *ldk = llvm::dyn_cast<llvm::LoadInst>(
                   llvm::cast<llvm::BinaryOperator>(group[k]->getValueOperand())->getOperand(opIdx));
@@ -616,10 +746,25 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
               int64_t sik = 0;
               if (!extractConstOffsetGep(ldk->getPointerOperand(), sbk, stk, sik)) return false;
               if (sbk != sb0 || stk != elemTy || sik != si0 + static_cast<int64_t>(k)) return false;
+              opLoads.push_back(ldk);
             }
+            for (llvm::StoreInst *gst : group) {
+              for (llvm::LoadInst *old : opLoads) {
+                if (sb0 == dstBase || !AA.isNoAlias(llvm::MemoryLocation::get(gst), llvm::MemoryLocation::get(old))) {
+                  if (!(llvm::isa<llvm::Argument>(sb0) && llvm::isa<llvm::Argument>(dstBase) &&
+                        sb0 != dstBase &&
+                        (llvm::cast<llvm::Argument>(sb0)->hasNoAliasAttr() ||
+                         llvm::cast<llvm::Argument>(dstBase)->hasNoAliasAttr()))) {
+                    return false;
+                  }
+                }
+              }
+            }
+            for (llvm::LoadInst *old : opLoads) srcLoads.push_back(old);
             srcBaseOut = sb0;
             srcIdx0Out = si0;
             splatValOut = nullptr;
+            ld0Out = ld0;
             return true;
           }
           for (unsigned k = 1; k < width; ++k) {
@@ -630,6 +775,7 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
           srcBaseOut = nullptr;
           srcIdx0Out = 0;
           splatValOut = v0;
+          ld0Out = nullptr;
           return true;
         };
 
@@ -637,20 +783,57 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
         llvm::Value *rhsBase = nullptr;
         llvm::Value *lhsSplat = nullptr;
         llvm::Value *rhsSplat = nullptr;
+        llvm::LoadInst *lhsLd0 = nullptr;
+        llvm::LoadInst *rhsLd0 = nullptr;
         int64_t lhsIdx0 = 0;
         int64_t rhsIdx0 = 0;
-        if (!checkOperandContiguous(0, lhsBase, lhsIdx0, lhsSplat) ||
-            !checkOperandContiguous(1, rhsBase, rhsIdx0, rhsSplat)) {
+        if (!checkOperandContiguous(0, lhsBase, lhsIdx0, lhsSplat, lhsLd0) ||
+            !checkOperandContiguous(1, rhsBase, rhsIdx0, rhsSplat, rhsLd0)) {
           continue;
         }
 
+        llvm::Instruction *earliest = group.front();
+        size_t earliestPos = instPos[earliest];
+        const size_t firstStorePos = instPos[group.front()];
+        for (llvm::LoadInst *ld : srcLoads) {
+          size_t lp = instPos[ld];
+          if (lp < earliestPos) {
+            earliest = ld;
+            earliestPos = lp;
+          }
+        }
         bool hasHazard = false;
-        for (auto it = group.front()->getIterator(); it != group.back()->getIterator(); ++it) {
-          if (llvm::isa<llvm::CallBase>(&*it)) { hasHazard = true; break; }
-          if (auto *midSt = llvm::dyn_cast<llvm::StoreInst>(&*it)) {
+        for (auto it = earliest->getIterator(); it != group.back()->getIterator(); ++it) {
+          llvm::Instruction *cur = &*it;
+          const size_t curPos = instPos[cur];
+          if (llvm::isa<llvm::CallBase>(cur)) { hasHazard = true; break; }
+          if (auto *midSt = llvm::dyn_cast<llvm::StoreInst>(cur)) {
             if (std::find(group.begin(), group.end(), midSt) == group.end()) {
-              hasHazard = true;
-              break;
+              if (curPos >= firstStorePos) {
+                hasHazard = true;
+                break;
+              }
+              // Store between earliestSrcLoad and group.front(): reject if it may alias any source load.
+              for (llvm::LoadInst *ld : srcLoads) {
+                if (curPos > instPos[ld] &&
+                    !AA.isNoAlias(llvm::MemoryLocation::get(midSt), llvm::MemoryLocation::get(ld))) {
+                  hasHazard = true;
+                  break;
+                }
+              }
+              if (hasHazard) break;
+            }
+          } else if (auto *midLd = llvm::dyn_cast<llvm::LoadInst>(cur)) {
+            if (curPos > firstStorePos &&
+                std::find(srcLoads.begin(), srcLoads.end(), midLd) == srcLoads.end()) {
+              // Sinking group[0..w-2] stores past midLd: reject if midLd may alias dstBase.
+              for (llvm::StoreInst *gst : group) {
+                if (!AA.isNoAlias(llvm::MemoryLocation::get(gst), llvm::MemoryLocation::get(midLd))) {
+                  hasHazard = true;
+                  break;
+                }
+              }
+              if (hasHazard) break;
             }
           }
         }
@@ -658,13 +841,17 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
 
         llvm::IRBuilder<> b(group.back());
         auto *vecTy = llvm::FixedVectorType::get(elemTy, width);
-        auto makeOpVec = [&](llvm::Value *base, int64_t off, llvm::Value *splat) -> llvm::Value * {
+        auto makeOpVec = [&](llvm::Value *base, int64_t off, llvm::Value *splat,
+                             llvm::LoadInst *srcLd0) -> llvm::Value * {
           if (splat) return b.CreateVectorSplat(width, splat);
           llvm::Value *gep = b.CreateInBoundsGEP(elemTy, base, b.getInt64(off));
-          return b.CreateAlignedLoad(vecTy, gep, group.front()->getAlign());
+          auto *vld = b.CreateAlignedLoad(vecTy, gep, srcLd0->getAlign());
+          vld->copyMetadata(*srcLd0);
+          return vld;
         };
-        llvm::Value *vres = b.CreateBinOp(bo0->getOpcode(), makeOpVec(lhsBase, lhsIdx0, lhsSplat),
-                                          makeOpVec(rhsBase, rhsIdx0, rhsSplat));
+        llvm::Value *vres = b.CreateBinOp(bo0->getOpcode(),
+                                          makeOpVec(lhsBase, lhsIdx0, lhsSplat, lhsLd0),
+                                          makeOpVec(rhsBase, rhsIdx0, rhsSplat, rhsLd0));
         if (auto *vi = llvm::dyn_cast<llvm::Instruction>(vres); vi && llvm::isa<llvm::FPMathOperator>(vi)) {
           vi->setFastMathFlags(llvm::FastMathFlags{});
         }
