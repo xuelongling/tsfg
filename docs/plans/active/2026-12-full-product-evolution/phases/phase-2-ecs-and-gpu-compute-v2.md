@@ -40,14 +40,14 @@
 ## 3. 切片 E6：GPU Compute v2 与 ECS↔Vulkan 零胶水批量桥接
 
 - **Owner / 分支**：`e6-gpu-v2` / `feat/e6-gpu-v2`（工作树 `<worktrees-root>/e6-gpu-v2`，前置依赖 `E6-FE`，可与 `E5-TCFG` 并行）
-- **执行清单**：
-  - [ ] `compiler/core-ir/unified/spirv/spirv-shared-atomics.{h,cpp}`（新建）与 `compiler/core-ir/unified-spirv.cpp`、`compiler/gpu-kernel-compiler.mjs`：
+- **执行清单**（已完成并合入推送 `tcfg` `origin/dev` @ `8c55378f74`）：
+  - [x] `compiler/core-ir/unified/spirv/spirv-shared-atomics.{h,cpp}`（新建）与 `compiler/core-ir/unified-spirv.cpp`、`compiler/gpu-kernel-compiler.mjs`：
     - 发射 3D `ExecutionMode LocalSize(x, y, z)` 及 `LocalInvocationId`、`WorkgroupId`、`LocalInvocationIndex` BuiltIn 变量；
     - 发射 `StorageClass::Workgroup` 定长数组全局变量、`OpControlBarrier`（Workgroup 执行与内存栅栏）及 9 类 `OpAtomic*` 指令，通过 MLIR SPIR-V Verifier 严格校验。
-  - [ ] `runtime/gpu/{shared-atomics.zig,ecs-gpu-bridge.zig}`（新建）与 `runtime/gpu/{pipeline.zig,compute-dispatch.zig}`：
+  - [x] `runtime/gpu/{shared-atomics.zig,ecs-gpu-bridge.zig}`（新建）与 `runtime/gpu/{pipeline.zig,compute-dispatch.zig}`：
     - 支持 3D `vkCmdDispatch(groupCountX, groupCountY, groupCountZ)` 与多 Pass 间 `VkBufferMemoryBarrier`（`SHADER_WRITE_BIT -> SHADER_READ_BIT | SHADER_WRITE_BIT`）；
     - 实现 `DynamicEcsWorld` 指定 `@component` SoA 字段列到 Vulkan `StorageBuffer` 的批量上传、多 Kernel 串联执行与原子回写事务（回写时同步刷新 packed AoS 缓冲与 `last_changed_tick`；故障/OOM 时零部分写入回滚）。
-  - [ ] 正反例验收：
-    - 在硬件 Vulkan 1.3 / 内置 Lavapipe 软件后端上运行：① 2D 分块共享内存矩阵/邻域卷积（含 `gpuWorkgroupBarrier`）、② 65,536 元素并行直方图/空间哈希桶计数（含 `gpuAtomicAdd`/`Max`/`CAS`）、③ ECS 双 Pass `Pos/Vel` GPU 批处理回写，结果与 CPU Reference Oracle 严格一致；
-    - 负例覆盖：`r11-gpu-shared-limit`（`> 16 KiB`）、`r11-gpu-workgroup-size`（`> 1024`）、`r11-gpu-atomic-type`（浮点原子拒绝）及设备 OOM 回滚完好性；
-    - `zig build test` 与 `node --test tests/gpu/*.test.mjs` 全绿，合入推送 `tcfg` `origin/dev` 并回收工作树。
+  - [x] 正反例验收：
+    - 在硬件 Vulkan 1.3 / 内置 Lavapipe 软件后端上运行：① 2D/3D 分块共享内存矩阵/邻域卷积与树状归约（含 `gpuWorkgroupBarrier`）、② 65,536 元素并行直方图/空间哈希桶计数（含 9 类 `gpuAtomic*`）、③ ECS 双 Pass `Pos/Vel` GPU 批处理回写，结果与 CPU Reference Oracle 严格一致；
+    - 负例覆盖：`r11-gpu-shared-limit`（`> 16 KiB`）、`r11-gpu-workgroup-size`（`> 1024`）、`r11-gpu-atomic-type`（浮点/布尔/只读原子拒绝）及 `BorrowConflict`/`GpuOutOfMemory`/`DeviceLost` 回滚完好性；
+    - `zig build test`（125/125）、`tsc --noEmit` 与 `tests/gpu/*.test.mjs`（9/9）全绿，已重编主干 `tsfg-core-ir.exe` 与 Zig 运行时、合入推送 `tcfg` `origin/dev` 并回收工作树 `e6-gpu-v2`。
