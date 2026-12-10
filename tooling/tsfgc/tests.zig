@@ -1,0 +1,410 @@
+// SPDX-License-Identifier: MIT
+//! Comprehensive Unit & Integration Test Suite for the Zig 0.16 Master CLI (`tooling/tsfgc/`).
+const std = @import("std");
+const rt = @import("tsfg_runtime");
+const args_mod = @import("args.zig");
+const ju = @import("json-util.zig");
+const paths = @import("paths.zig");
+const fe_mod = @import("frontend-client.zig");
+const core_mod = @import("core-ir-bridge.zig");
+const compile_run = @import("cmd-compile-run.zig");
+const aot_mod = @import("aot-linker.zig");
+const pkg_mod = @import("pkg-manager.zig");
+const init_bench_trace = @import("cmd-init-bench-trace.zig");
+const audit_mod = @import("cmd-release-audit.zig");
+const dap_proto = @import("dap/dap-protocol.zig");
+const dap_server = @import("dap/dap-server.zig");
+const inspector = @import("dap/vm-inspector.zig");
+const diff_mod = @import("watch/hir-contract-diff.zig");
+const tx_mod = @import("watch/module-tx.zig");
+const tweak_mod = @import("watch/tweak-rpc.zig");
+
+fn buildSampleAddTbc(allocator: std.mem.Allocator) ![]u8 {
+    var fn_id: [32]u8 = [_]u8{0} ** 32;
+    fn_id[0] = 0x42;
+    const ops = [_]rt.bytecode.RawOpSpec{
+        .{ .op = .fuel, .a = 1, .start = 0, .end = 10 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1, .start = 11, .end = 25 },
+        .{ .op = .ret, .a = 2, .start = 26, .end = 35 },
+    };
+    const fns = [_]rt.bytecode.RawFnSpec{.{
+        .function_id = fn_id,
+        .param_count = 2,
+        .reg_count = 3,
+        .is_exported = true,
+        .name = "main",
+        .ops = &ops,
+    }};
+    return rt.bytecode.encodeModule(allocator, .{
+        .module_id = [_]u8{1} ** 32,
+        .abi_hash = [_]u8{2} ** 32,
+        .static_schema_hash = [_]u8{3} ** 32,
+        .functions = &fns,
+        .force_v3 = true,
+    });
+}
+
+test "args parser covers all N6/N7 subcommands and forbids fast-dev in build/release" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const v = try args_mod.parseArgs(a, &.{"version"});
+    try std.testing.expect(v == .version);
+
+    const h0 = try args_mod.parseArgs(a, &.{});
+    try std.testing.expect(h0 == .help and h0.help.exit_code == 2);
+
+    const h1 = try args_mod.parseArgs(a, &.{"--help"});
+    try std.testing.expect(h1 == .help and h1.help.exit_code == 0);
+
+    const chk = try args_mod.parseArgs(a, &.{ "check", "foo.ts", "--timings" });
+    try std.testing.expect(chk == .check and chk.check.timings);
+
+    const run_cmd = try args_mod.parseArgs(a, &.{ "run", "a.ts", "--entry", "add", "--args", "10,20", "--fuel", "5000", "--unfused" });
+    try std.testing.expect(run_cmd == .run);
+    try std.testing.expectEqualStrings("add", run_cmd.run.entry);
+    try std.testing.expectEqual(@as(usize, 2), run_cmd.run.args.len);
+    try std.testing.expectEqual(@as(u64, 5000), run_cmd.run.fuel.?);
+    try std.testing.expect(run_cmd.run.unfused);
+
+    const bad_build = try args_mod.parseArgs(a, &.{ "build", ".", "--fast-dev" });
+    try std.testing.expect(bad_build == .usage_error);
+
+    const bad_aot = try args_mod.parseArgs(a, &.{ "aot", "x.ts", "--fast-dev", "--profile", "release" });
+    try std.testing.expect(bad_aot == .usage_error);
+
+    const aot_fd = try args_mod.parseArgs(a, &.{ "aot", "x.ts", "--fast-dev", "--mode", "obj" });
+    try std.testing.expect(aot_fd == .aot);
+    try std.testing.expectEqualStrings("debug", aot_fd.aot.profile);
+    try std.testing.expectEqualStrings("obj", aot_fd.aot.mode);
+
+    const bench_inc = try args_mod.parseArgs(a, &.{ "bench", "--compiler-incremental", "--iters", "10", "--warmup", "2", "--json" });
+    try std.testing.expect(bench_inc == .bench and bench_inc.bench.compiler_incremental and bench_inc.bench.json);
+    try std.testing.expectEqual(@as(usize, 10), bench_inc.bench.iters.?);
+
+    const w = try args_mod.parseArgs(a, &.{ "watch", "app.ts", "--fast-link", "--timings" });
+    try std.testing.expect(w == .service and w.service.fast_link);
+    try std.testing.expectEqualStrings("app.ts", w.service.watch_file.?);
+    try std.testing.expectEqualStrings("three_phase", w.service.tier);
+
+    const aud = try args_mod.parseArgs(a, &.{ "audit", "--sdk", "dist/sdk", "--skip-isa" });
+    try std.testing.expect(aud == .audit and aud.audit.skip_isa);
+    try std.testing.expectEqualStrings("dist/sdk", aud.audit.sdk_dir.?);
+
+    const bad_trace = try args_mod.parseArgs(a, &.{ "trace", "main.ts" });
+    try std.testing.expect(bad_trace == .usage_error);
+}
+
+test "TSFGIPC1 binary frame header encode/decode and adversarial bounds rejection" {
+    const hdr = fe_mod.FrameHeader{
+        .op = @intFromEnum(fe_mod.IpcOp.compile_hir_bin),
+        .flags = fe_mod.IpcFlags.EMIT_TIMINGS | fe_mod.IpcFlags.INCLUDE_MODULE_GRAPH,
+        .payload_len = 4096,
+    };
+    const encoded = hdr.encode();
+    const decoded = try fe_mod.FrameHeader.decode(&encoded);
+    try std.testing.expectEqual(hdr.op, decoded.op);
+    try std.testing.expectEqual(hdr.flags, decoded.flags);
+    try std.testing.expectEqual(hdr.payload_len, decoded.payload_len);
+
+    // Bad magic rejected
+    var bad_magic = encoded;
+    bad_magic[0] = 'X';
+    try std.testing.expectError(error.InvalidFrameMagic, fe_mod.FrameHeader.decode(&bad_magic));
+
+    // Truncated rejected
+    try std.testing.expectError(error.TruncatedFrameHeader, fe_mod.FrameHeader.decode(encoded[0..12]));
+
+    // Oversized (> 128 MiB) rejected
+    var huge = encoded;
+    std.mem.writeInt(u32, huge[12..16], fe_mod.IPC_MAX_PAYLOAD_LEN + 1, .little);
+    try std.testing.expectError(error.FramePayloadTooLarge, fe_mod.FrameHeader.decode(&huge));
+
+    // JS extension gate
+    try std.testing.expect(fe_mod.isForbiddenJsPath("foo/bar.js"));
+    try std.testing.expect(fe_mod.isForbiddenJsPath("foo/bar.mjs"));
+    try std.testing.expect(!fe_mod.isForbiddenJsPath("foo/bar.ts"));
+}
+
+test "CLI --args static type & bit-width range validation parity" {
+    const alloc = std.testing.allocator;
+
+    // Valid i8 + u32 + f32 + bool
+    const ptypes = [_][]const u8{ "i8", "u32", "f32", "bool" };
+    switch (try compile_run.validateAndNormalizeCliArgs(alloc, &.{ "-128", "4294967295", "3.5", "true" }, &ptypes, "compute")) {
+        .ok => |norm| {
+            defer {
+                for (norm) |s| alloc.free(s);
+                alloc.free(norm);
+            }
+            try std.testing.expectEqualStrings("i8:-128", norm[0]);
+            try std.testing.expectEqualStrings("u32:4294967295", norm[1]);
+            try std.testing.expectEqualStrings("f32:3.5", norm[2]);
+            try std.testing.expectEqualStrings("true", norm[3]);
+        },
+        .reject => |msg| {
+            alloc.free(msg);
+            return error.UnexpectedReject;
+        },
+    }
+
+    // Out-of-range u8 rejected
+    const u8_pt = [_][]const u8{"u8"};
+    switch (try compile_run.validateAndNormalizeCliArgs(alloc, &.{"256"}, &u8_pt, "f")) {
+        .ok => |norm| {
+            for (norm) |s| alloc.free(s);
+            alloc.free(norm);
+            return error.ExpectedReject;
+        },
+        .reject => |msg| {
+            defer alloc.free(msg);
+            try std.testing.expect(std.mem.indexOf(u8, msg, "r05-arg-type-mismatch") != null);
+        },
+    }
+
+    // Mismatched explicit prefix rejected
+    const i32_pt = [_][]const u8{"i32"};
+    switch (try compile_run.validateAndNormalizeCliArgs(alloc, &.{"i64:42"}, &i32_pt, "f")) {
+        .ok => |norm| {
+            for (norm) |s| alloc.free(s);
+            alloc.free(norm);
+            return error.ExpectedReject;
+        },
+        .reject => |msg| {
+            defer alloc.free(msg);
+            try std.testing.expect(std.mem.indexOf(u8, msg, "r05-arg-type-mismatch") != null);
+        },
+    }
+}
+
+test "In-process Zig VM executes TSFGR05B v3 bytecode without spawning tsfg-vm.exe" {
+    const alloc = std.testing.allocator;
+    const tbc = try buildSampleAddTbc(alloc);
+    defer alloc.free(tbc);
+
+    const exec = try compile_run.executeBytecodeInProcess(
+        alloc,
+        std.testing.io,
+        tbc,
+        "main",
+        &.{},
+        null,
+        &.{ "19", "23" },
+        &.{ "i32", "i32" },
+        10_000,
+        false,
+        null,
+        null,
+        null,
+    );
+    defer alloc.free(exec.result_json);
+
+    try std.testing.expectEqual(@as(u8, 0), exec.exit_code);
+    try std.testing.expectEqual(rt.vm.OutcomeStatus.ok, exec.status);
+    try std.testing.expectEqual(@as(i32, 42), exec.i32_val);
+    try std.testing.expect(std.mem.indexOf(u8, exec.result_json, "\"i32\":42") != null);
+
+    // Disassembly check
+    const disasm_json = try inspector.inspectTbcToJsonAlloc(alloc, tbc);
+    defer alloc.free(disasm_json);
+    try std.testing.expect(std.mem.indexOf(u8, disasm_json, "\"op\":\"add_i32\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disasm_json, "\"name\":\"main\"") != null);
+}
+
+test "tpkg archive sealing, verification, and tamper rejection" {
+    const alloc = std.testing.allocator;
+    const tbc = try buildSampleAddTbc(alloc);
+    defer alloc.free(tbc);
+
+    const abi_hash = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+    const sealed = try pkg_mod.sealTpkgAlloc(
+        alloc,
+        "demo_pkg",
+        "1.0.0",
+        abi_hash,
+        "{\"abi\":1}\n",
+        "{\"tmeta\":1}\n",
+        tbc,
+        &.{"main"},
+        "export declare function main(a: i32, b: i32): i32;\n",
+        "pub const X = 1;\n",
+    );
+    defer alloc.free(sealed.bytes);
+    defer alloc.free(sealed.digest);
+
+    var loaded = try pkg_mod.loadAndVerifyTpkg(alloc, sealed.bytes, abi_hash, rt.r04_identity.CURRENT_CONTRACT_SET_ID);
+    defer loaded.deinit();
+    try std.testing.expectEqualStrings("demo_pkg", loaded.name);
+    try std.testing.expectEqualStrings("1.0.0", loaded.version);
+    try std.testing.expectEqual(@as(usize, 1), loaded.exports.len);
+    try std.testing.expectEqualSlices(u8, tbc, loaded.bytecode);
+
+    // Tampered archive rejected
+    var tampered = try alloc.dupe(u8, sealed.bytes);
+    defer alloc.free(tampered);
+    const idx = std.mem.indexOf(u8, tampered, "demo_pkg").?;
+    tampered[idx] = 'X';
+    try std.testing.expectError(error.TpkgTampered, pkg_mod.loadAndVerifyTpkg(alloc, tampered, null, null));
+}
+
+test "Native DAP inspector stepping, stackTrace, variables, evaluate, and Content-Length framing" {
+    const alloc = std.testing.allocator;
+    const tbc = try buildSampleAddTbc(alloc);
+    defer alloc.free(tbc);
+
+    const src = "export function main(a: i32, b: i32): i32 {\n  return a + b;\n}\n";
+    var sess = try inspector.VmDebugSession.initFromBytecode(
+        alloc,
+        "/src/main.ts",
+        src,
+        "main",
+        tbc,
+        &.{},
+        0,
+        &.{ "7", "8" },
+        10_000,
+    );
+    defer sess.deinit();
+
+    const s0 = sess.start(true);
+    try std.testing.expect(s0.stopped);
+    try std.testing.expectEqualStrings("entry", s0.reason);
+
+    const frames = try sess.getStackTraceAlloc(alloc);
+    defer alloc.free(frames);
+    try std.testing.expect(frames.len >= 1);
+    try std.testing.expectEqualStrings("main", frames[0].name);
+
+    const vars = try sess.getVariablesAlloc(alloc, 11);
+    defer {
+        for (vars) |*v| v.deinit(alloc);
+        alloc.free(vars);
+    }
+    try std.testing.expect(vars.len >= 2);
+
+    const ev = try sess.evaluateAlloc(alloc, "$pc");
+    defer alloc.free(ev.result);
+    try std.testing.expectEqualStrings("0", ev.result);
+
+    const s1 = sess.stepIn();
+    try std.testing.expect(s1.stopped);
+
+    const end_out = sess.continueRun();
+    try std.testing.expect(!end_out.stopped);
+    try std.testing.expectEqual(@as(i32, 15), end_out.return_i32);
+
+    // DAP framing & server protocol check
+    const frame = try dap_proto.encodeDapFrameAlloc(alloc, "{\"seq\":1,\"command\":\"initialize\"}");
+    defer alloc.free(frame);
+    try std.testing.expectEqual(@as(?usize, 32), dap_proto.parseContentLength(frame));
+
+    var sdk = try paths.SdkPaths.discover(alloc, std.testing.io);
+    defer sdk.deinit();
+    var srv = dap_server.DapServer.init(alloc, std.testing.io, &sdk);
+    defer srv.deinit();
+    const replies = try srv.handleMessageAlloc("{\"seq\":1,\"type\":\"request\",\"command\":\"initialize\"}");
+    defer {
+        for (replies) |r| alloc.free(r);
+        alloc.free(replies);
+    }
+    try std.testing.expectEqual(@as(usize, 2), replies.len);
+    try std.testing.expect(std.mem.indexOf(u8, replies[0], "\"supportsDisassembleRequest\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, replies[1], "\"event\":\"initialized\"") != null);
+}
+
+test "Watch hot-reload HIR contract diff, ModuleReloadTx, and tweak RPC normalization" {
+    const alloc = std.testing.allocator;
+    const base_tmeta =
+        \\{"abiHash":"sha256:aa","staticSchemaHash":"sha256:ss1","initFnIndices":[],"globals":[{"name":"g","slot":0,"type":"i32"}],"functions":[{"index":0,"id":"fn:tick","name":"tick","kind":"function","exported":true,"signatureHash":"sha256:sig1","effectHash":"sha256:eff1","captureLayoutHash":"sha256:cap1","effects":[]}]}
+    ;
+    const good_tmeta =
+        \\{"abiHash":"sha256:aa","staticSchemaHash":"sha256:ss1","initFnIndices":[],"globals":[{"name":"g","slot":0,"type":"i32"}],"functions":[{"index":0,"id":"fn:tick","name":"tick","kind":"function","exported":true,"signatureHash":"sha256:sig1","effectHash":"sha256:eff1","captureLayoutHash":"sha256:cap1","effects":[]}]}
+    ;
+    const bad_eff_tmeta =
+        \\{"abiHash":"sha256:aa","staticSchemaHash":"sha256:ss1","initFnIndices":[],"globals":[{"name":"g","slot":0,"type":"i32"}],"functions":[{"index":0,"id":"fn:tick","name":"tick","kind":"function","exported":true,"signatureHash":"sha256:sig1","effectHash":"sha256:eff2","captureLayoutHash":"sha256:cap1","effects":["heap_alloc"]}]}
+    ;
+    const bad_schema_tmeta =
+        \\{"abiHash":"sha256:aa","staticSchemaHash":"sha256:ss2","initFnIndices":[],"globals":[{"name":"g","slot":1,"type":"i32"}],"functions":[{"index":0,"id":"fn:tick","name":"tick","kind":"function","exported":true,"signatureHash":"sha256:sig1","effectHash":"sha256:eff1","captureLayoutHash":"sha256:cap1","effects":[]}]}
+    ;
+
+    var base = try diff_mod.parseModuleSnapshotFromTmeta(alloc, base_tmeta);
+    defer base.deinit();
+    var good = try diff_mod.parseModuleSnapshotFromTmeta(alloc, good_tmeta);
+    defer good.deinit();
+    var bad_eff = try diff_mod.parseModuleSnapshotFromTmeta(alloc, bad_eff_tmeta);
+    defer bad_eff.deinit();
+    var bad_schema = try diff_mod.parseModuleSnapshotFromTmeta(alloc, bad_schema_tmeta);
+    defer bad_schema.deinit();
+
+    var d_ok = try diff_mod.diffModuleContracts(alloc, &base, &good);
+    defer d_ok.deinit();
+    try std.testing.expectEqual(@as(usize, 0), d_ok.rejections.len);
+    try std.testing.expectEqual(@as(usize, 1), d_ok.changed.len);
+
+    var d_eff = try diff_mod.diffModuleContracts(alloc, &base, &bad_eff);
+    defer d_eff.deinit();
+    try std.testing.expectEqual(@as(usize, 1), d_eff.rejections.len);
+    try std.testing.expectEqualStrings("r03-effect-no-alloc", d_eff.rejections[0].code);
+
+    var d_sch = try diff_mod.diffModuleContracts(alloc, &base, &bad_schema);
+    defer d_sch.deinit();
+    try std.testing.expect(!d_sch.static_schema_compatible);
+    try std.testing.expectEqualStrings("r09-static-schema-mismatch", d_sch.rejections[0].code);
+    try std.testing.expectEqual(@as(usize, 1), d_sch.preserve_slots.len);
+    try std.testing.expectEqual(@as(u32, 0), d_sch.preserve_slots[0].from_slot);
+    try std.testing.expectEqual(@as(u32, 1), d_sch.preserve_slots[0].to_slot);
+
+    const tx_stage = try tx_mod.buildMigrateStageJsonAlloc(alloc, "patch.tbc", d_sch.preserve_slots, &.{});
+    defer alloc.free(tx_stage);
+    try std.testing.expect(std.mem.indexOf(u8, tx_stage, "\"fromSlot\":0,\"toSlot\":1") != null);
+
+    const tweak_line = try tweak_mod.buildTweakRpcLineAlloc(alloc, 7, "{\"components\":{\"Velocity\":{\"vx\":2.0}}}");
+    defer alloc.free(tweak_line);
+    try std.testing.expect(std.mem.indexOf(u8, tweak_line, "\"method\":\"tweak_components\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tweak_line, "\"Velocity\"") != null);
+}
+
+test "Release audit: PE/ELF forbidden deps, GLIBC ceiling, and x86-64-v2 disassembly check" {
+    try std.testing.expect(audit_mod.isForbiddenRuntimeDep("tsfg_core_ir.dll"));
+    try std.testing.expect(audit_mod.isForbiddenRuntimeDep("libLLVM-20.so"));
+    try std.testing.expect(audit_mod.isForbiddenRuntimeDep("node.dll"));
+    try std.testing.expect(!audit_mod.isForbiddenRuntimeDep("KERNEL32.dll"));
+    try std.testing.expect(!audit_mod.isForbiddenRuntimeDep("libc.so.6"));
+
+    try std.testing.expect(audit_mod.compareGlibcVersions("GLIBC_2.36", "2.36") == 0);
+    try std.testing.expect(audit_mod.compareGlibcVersions("GLIBC_2.2.5", "2.36") < 0);
+    try std.testing.expect(audit_mod.compareGlibcVersions("GLIBC_2.38", "2.36") > 0);
+
+    const clean_disasm =
+        "0000000000001000 <foo>:\n" ++
+        "    1000:\t55                   \tpushq\t%rbp\n" ++
+        "    1001:\t48 89 e5             \tmovq\t%rsp, %rbp\n" ++
+        "    1004:\t01 f8                \taddl\t%edi, %eax\n" ++
+        "    1006:\tc3                   \tretq\n";
+    const s_clean = audit_mod.auditDisassemblyBaselineV2(clean_disasm);
+    try std.testing.expect(s_clean.isBaselineV2Ok());
+    try std.testing.expectEqual(@as(usize, 4), s_clean.instruction_count);
+
+    const bad_avx_disasm =
+        "0000000000001000 <bad>:\n" ++
+        "    1000:\tc5 fc 58 c1          \tvaddps\t%ymm1, %ymm0, %ymm0\n" ++
+        "    1004:\tc4 e2 7d b8 c2       \tvfmadd231ps\t%ymm2, %ymm0, %ymm0\n";
+    const s_bad = audit_mod.auditDisassemblyBaselineV2(bad_avx_disasm);
+    try std.testing.expect(!s_bad.isBaselineV2Ok());
+    try std.testing.expectEqual(@as(usize, 2), s_bad.vex_count);
+    try std.testing.expectEqual(@as(usize, 1), s_bad.fma_count);
+}
+
+test "CompileOptionsC & AOT target triple helpers match C-ABI header" {
+    const opts = core_mod.CompileOptionsC{};
+    try std.testing.expectEqual(@as(u32, 1), opts.abi_version);
+    try std.testing.expectEqualStrings("x86_64-pc-windows-msvc", aot_mod.targetToTriple("windows-x86_64-msvc"));
+    try std.testing.expectEqualStrings("x86_64-unknown-linux-gnu", aot_mod.targetToTriple("linux-x86_64-gnu"));
+
+    var sdk = try paths.SdkPaths.discover(std.testing.allocator, std.testing.io);
+    defer sdk.deinit();
+    const td = try sdk.tempDirAlloc("unit-probe");
+    defer std.testing.allocator.free(td);
+    try std.testing.expect(td.len > 0);
+}

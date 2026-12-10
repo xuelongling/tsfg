@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: MIT
+//! In-Process `.tbc` Disassembler, Source Line/Offset Mapper, and Live Zig VM Debug Inspector.
+//! Drives `runtime/vm` directly via `DebugHook` with automatic unfused instruction view.
+const std = @import("std");
+const rt = @import("tsfg_runtime");
+const ju = @import("../json-util.zig");
+
+pub fn opName(raw_op: u8) []const u8 {
+    if (std.enums.fromInt(rt.bytecode.Op, raw_op)) |e| {
+        return @tagName(e);
+    }
+    return "unknown_op";
+}
+
+pub fn valTagName(tag: rt.bytecode.ValTag) []const u8 {
+    return @tagName(tag);
+}
+
+pub const LineCol = struct {
+    line: u32,
+    col: u32,
+};
+
+pub fn offsetToLineCol(source_text: []const u8, byte_offset: u32) LineCol {
+    var line: u32 = 1;
+    var col: u32 = 1;
+    const lim = @min(@as(usize, byte_offset), source_text.len);
+    for (source_text[0..lim]) |ch| {
+        if (ch == '\n') {
+            line += 1;
+            col = 1;
+        } else {
+            col += 1;
+        }
+    }
+    return .{ .line = line, .col = col };
+}
+
+pub fn lineToOffset(source_text: []const u8, target_line: u32) u32 {
+    if (target_line <= 1) return 0;
+    var cur_line: u32 = 1;
+    var i: usize = 0;
+    while (i < source_text.len and cur_line < target_line) : (i += 1) {
+        if (source_text[i] == '\n') cur_line += 1;
+    }
+    while (i < source_text.len and (source_text[i] == ' ' or source_text[i] == '\t')) : (i += 1) {}
+    return @intCast(i);
+}
+
+/// Disassemble verified `TSFGR05B` v1/v2/v3 bytecode into JSON matching `tbc-disasm.mjs`.
+pub fn inspectTbcToJsonAlloc(allocator: std.mem.Allocator, bytes: []const u8) ![]u8 {
+    var mod = try rt.bytecode.verifyAndPredecode(allocator, bytes, null);
+    defer mod.deinit();
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    const mod_hex = std.fmt.bytesToHex(mod.module_id, .lower);
+    const abi_hex = std.fmt.bytesToHex(mod.abi_hash, .lower);
+    const sch_hex = std.fmt.bytesToHex(mod.static_schema_hash, .lower);
+
+    try out.print(
+        allocator,
+        "{{\"formatVersion\":{d},\"magic\":\"TSFGR05B\",\"totalBytes\":{d},\"moduleIdHex\":\"{s}\",\"abiHashHex\":\"{s}\",\"staticSchemaHashHex\":\"{s}\",\"codeVersion\":{d},\"globalCount\":{d},\"capCount\":{d},\"requiredCapabilities\":[",
+        .{
+            mod.version,
+            bytes.len,
+            mod_hex,
+            abi_hex,
+            sch_hex,
+            mod.code_version,
+            mod.global_count,
+            mod.required_capabilities.len,
+        },
+    );
+    for (mod.required_capabilities, 0..) |cap, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try out.print(allocator, "{d}", .{cap});
+    }
+    try out.appendSlice(allocator, "],\"f64PoolBits\":[");
+    for (mod.const_pool_f64, 0..) |bits, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try out.print(allocator, "\"{x:0>16}\"", .{bits});
+    }
+    try out.print(allocator, "],\"strCount\":{d},\"strPool\":[", .{mod.const_pool_str.len});
+    for (mod.const_pool_str, 0..) |u16s, i| {
+        if (i > 0) try out.append(allocator, ',');
+        const utf8 = std.unicode.utf16LeToUtf8Alloc(allocator, u16s) catch try allocator.dupe(u8, "");
+        defer allocator.free(utf8);
+        try ju.appendJsonString(&out, allocator, utf8);
+    }
+    try out.appendSlice(allocator, "],\"typeTable\":[");
+    for (mod.type_table, 0..) |t, i| {
+        if (i > 0) try out.append(allocator, ',');
+        try out.print(
+            allocator,
+            "{{\"numericTypeId\":{d},\"kind\":{d},\"scalarFields\":{d},\"refFields\":{d},\"vtableFnIndices\":[",
+            .{ t.numeric_type_id, @intFromEnum(t.kind), t.scalar_fields, t.ref_fields },
+        );
+        for (t.vtable_fn_indices, 0..) |vfn, vi| {
+            if (vi > 0) try out.append(allocator, ',');
+            try out.print(allocator, "{d}", .{vfn});
+        }
+        try out.appendSlice(allocator, "]}");
+    }
+    try out.appendSlice(allocator, "],\"functions\":[");
+    for (mod.functions, 0..) |f, fi| {
+        if (fi > 0) try out.append(allocator, ',');
+        const fn_hex = std.fmt.bytesToHex(f.function_id, .lower);
+        try out.print(allocator, "{{\"index\":{d},\"fnIdHex\":\"{s}\"", .{ fi, fn_hex });
+        if (f.name.len > 0) {
+            try out.appendSlice(allocator, ",\"name\":");
+            try ju.appendJsonString(&out, allocator, f.name);
+            const sig_hex = std.fmt.bytesToHex(f.sig_hash, .lower);
+            const eff_hex = std.fmt.bytesToHex(f.effect_hash, .lower);
+            const cap_hex = std.fmt.bytesToHex(f.capture_layout_hash, .lower);
+            try out.print(
+                allocator,
+                ",\"isExported\":{s},\"sigHashHex\":\"{s}\",\"effectHashHex\":\"{s}\",\"captureLayoutHashHex\":\"{s}\"",
+                .{ if (f.is_exported) "true" else "false", sig_hex, eff_hex, cap_hex },
+            );
+        }
+        try out.print(
+            allocator,
+            ",\"paramCount\":{d},\"regCount\":{d},\"refRegMask\":\"0x{x}\",\"handlers\":[",
+            .{ f.param_count, f.reg_count, f.ref_reg_mask },
+        );
+        for (f.handlers, 0..) |h, hi| {
+            if (hi > 0) try out.append(allocator, ',');
+            try out.print(
+                allocator,
+                "{{\"tryStart\":{d},\"tryEnd\":{d},\"handlerPc\":{d},\"isFinally\":{s}}}",
+                .{ h.try_start, h.try_end, h.handler_pc, if (h.is_finally) "true" else "false" },
+            );
+        }
+        try out.appendSlice(allocator, "],\"instructions\":[");
+        for (f.unfused_ops, 0..) |ins, pc| {
+            if (pc > 0) try out.append(allocator, ',');
+            const span = if (pc < f.cold_spans.len) f.cold_spans[pc] else rt.bytecode.SourceSpan{ .start = 0, .end = 0 };
+            try out.print(
+                allocator,
+                "{{\"pc\":{d},\"opcode\":{d},\"op\":\"{s}\",\"dst\":{d},\"a\":{d},\"b\":{d},\"imm32\":{d},\"span\":{{\"start\":{d},\"end\":{d}}}}}",
+                .{ pc, ins.op, opName(ins.op), ins.dst, ins.a, ins.b, ins.imm32, span.start, span.end },
+            );
+        }
+        try out.appendSlice(allocator, "]}");
+    }
+    try out.appendSlice(allocator, "]}");
+    return out.toOwnedSlice(allocator);
+}
+
+pub const StepOutcome = struct {
+    stopped: bool = false,
+    reason: []const u8 = "exited",
+    trap_code: []const u8 = "",
+    return_i32: i32 = 0,
+    has_return: bool = false,
+};
+
+pub const DapStackFrame = struct {
+    id: u32,
+    name: []const u8,
+    source_path: []const u8,
+    line: u32,
+    column: u32,
+    fn_idx: u32,
+    pc: u32,
+};
+
+pub const DapVariable = struct {
+    name: []u8,
+    value: []u8,
+    type_name: []const u8,
+    variables_reference: u32 = 0,
+
+    pub fn deinit(self: *DapVariable, allocator: std.mem.Allocator) void {
+        allocator.free(self.name);
+        allocator.free(self.value);
+    }
+};
+
+/// Live In-Process Zig VM Debugging Session backed by `runtime/vm` `DebugHook`.
+/// Captures a complete unfused trace of pauses directly from the real Zig VM interpreter,
+/// allowing deterministic `continue`, `next` (stepOver), `stepIn`, `stepOut`, `stackTrace`,
+/// `scopes`, `variables` (including registers & GC handles), `evaluate`, and `disassemble`.
+pub const VmDebugSession = struct {
+    allocator: std.mem.Allocator,
+    source_path: []u8,
+    source_text: []u8,
+    entry_name: []u8,
+    mod: rt.bytecode.VerifiedModule,
+    runtime: *rt.core_rt.R06Runtime,
+    events: std.ArrayListUnmanaged(rt.vm.DebugPauseEvent) = .empty,
+    outcome: rt.vm.ExecutionOutcome = .{ .status = .ok },
+    cursor: usize = 0,
+    paused: bool = false,
+    terminated: bool = false,
+    breakpoint_lines: std.ArrayListUnmanaged(u32) = .empty,
+
+    pub fn initFromBytecode(
+        allocator: std.mem.Allocator,
+        source_path: []const u8,
+        source_text: []const u8,
+        entry_name: []const u8,
+        tbc_bytes: []const u8,
+        init_fn_indices: []const usize,
+        entry_fn_idx: usize,
+        raw_args: []const []const u8,
+        fuel: u64,
+    ) !VmDebugSession {
+        var mod = try rt.bytecode.verifyAndPredecode(allocator, tbc_bytes, null);
+        errdefer mod.deinit();
+
+        const runtime = try rt.core_rt.R06Runtime.create(allocator, 32 * 1024 * 1024, 65536);
+        errdefer runtime.destroy();
+
+        var init_fids: std.ArrayListUnmanaged([32]u8) = .empty;
+        defer init_fids.deinit(allocator);
+        for (init_fn_indices) |ii| {
+            if (ii < mod.functions.len and ii != entry_fn_idx) {
+                try init_fids.append(allocator, mod.functions[ii].function_id);
+            }
+        }
+
+        var call_args: std.ArrayListUnmanaged(rt.vm.TypedVal) = .empty;
+        defer call_args.deinit(allocator);
+        for (raw_args) |tok| {
+            try call_args.append(allocator, parseVmArgToken(runtime, tok) catch rt.vm.TypedVal.fromI32(0));
+        }
+
+        var dbg_hook = rt.vm.DebugHook{
+            .step_all = true,
+            .max_events = 4096,
+        };
+        errdefer dbg_hook.deinit(allocator);
+
+        var str_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer str_buf.deinit(allocator);
+
+        const target_fid = mod.functions[entry_fn_idx].function_id;
+        const exec_out = rt.vm.eval_bytecode_with_inits(
+            runtime,
+            &mod,
+            init_fids.items,
+            target_fid,
+            call_args.items,
+            &runtime.capabilities,
+            .{
+                .semantic_fuel = fuel,
+                .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
+                .use_superinstructions = false, // Always unfused view for exact PC/line debugging
+                .debug_hook = &dbg_hook,
+            },
+            &str_buf,
+        );
+
+        const sp_copy = try allocator.dupe(u8, source_path);
+        errdefer allocator.free(sp_copy);
+        const st_copy = try allocator.dupe(u8, source_text);
+        errdefer allocator.free(st_copy);
+        const en_copy = try allocator.dupe(u8, entry_name);
+        errdefer allocator.free(en_copy);
+
+        return .{
+            .allocator = allocator,
+            .source_path = sp_copy,
+            .source_text = st_copy,
+            .entry_name = en_copy,
+            .mod = mod,
+            .runtime = runtime,
+            .events = dbg_hook.events,
+            .outcome = exec_out,
+        };
+    }
+
+    pub fn deinit(self: *VmDebugSession) void {
+        self.events.deinit(self.allocator);
+        self.breakpoint_lines.deinit(self.allocator);
+        self.runtime.destroy();
+        self.mod.deinit();
+        self.allocator.free(self.source_path);
+        self.allocator.free(self.source_text);
+        self.allocator.free(self.entry_name);
+        self.* = undefined;
+    }
+
+    pub fn setBreakpoints(self: *VmDebugSession, lines: []const u32) !void {
+        self.breakpoint_lines.clearRetainingCapacity();
+        for (lines) |l| try self.breakpoint_lines.append(self.allocator, l);
+    }
+
+    pub fn start(self: *VmDebugSession, stop_on_entry: bool) StepOutcome {
+        self.cursor = 0;
+        if (self.events.items.len == 0) {
+            self.paused = false;
+            self.terminated = true;
+            return self.terminatedOutcome();
+        }
+        if (stop_on_entry) {
+            self.paused = true;
+            self.terminated = false;
+            return .{ .stopped = true, .reason = "entry" };
+        }
+        return self.continueFrom(0);
+    }
+
+    pub fn continueRun(self: *VmDebugSession) StepOutcome {
+        if (self.terminated) return self.terminatedOutcome();
+        return self.continueFrom(self.cursor + 1);
+    }
+
+    fn continueFrom(self: *VmDebugSession, start_idx: usize) StepOutcome {
+        var i = start_idx;
+        while (i < self.events.items.len) : (i += 1) {
+            if (self.matchesBreakpoint(self.events.items[i])) {
+                self.cursor = i;
+                self.paused = true;
+                return .{ .stopped = true, .reason = "breakpoint" };
+            }
+        }
+        self.paused = false;
+        self.terminated = true;
+        return self.terminatedOutcome();
+    }
+
+    pub fn stepIn(self: *VmDebugSession) StepOutcome {
+        if (self.terminated or self.cursor + 1 >= self.events.items.len) {
+            self.paused = false;
+            self.terminated = true;
+            return self.terminatedOutcome();
+        }
+        self.cursor += 1;
+        self.paused = true;
+        return .{ .stopped = true, .reason = "step" };
+    }
+
+    pub fn stepOver(self: *VmDebugSession) StepOutcome {
+        if (self.terminated or self.cursor >= self.events.items.len) {
+            self.paused = false;
+            self.terminated = true;
+            return self.terminatedOutcome();
+        }
+        const cur = self.events.items[self.cursor];
+        const cur_line = offsetToLineCol(self.source_text, cur.source_start).line;
+        var i = self.cursor + 1;
+        while (i < self.events.items.len) : (i += 1) {
+            const ev = self.events.items[i];
+            if (self.matchesBreakpoint(ev)) {
+                self.cursor = i;
+                self.paused = true;
+                return .{ .stopped = true, .reason = "breakpoint" };
+            }
+            if (ev.call_depth <= cur.call_depth) {
+                const ev_line = offsetToLineCol(self.source_text, ev.source_start).line;
+                if (ev.call_depth < cur.call_depth or ev_line != cur_line or ev.fn_idx != cur.fn_idx) {
+                    self.cursor = i;
+                    self.paused = true;
+                    return .{ .stopped = true, .reason = "step" };
+                }
+            }
+        }
+        self.paused = false;
+        self.terminated = true;
+        return self.terminatedOutcome();
+    }
+
+    pub fn stepOut(self: *VmDebugSession) StepOutcome {
+        if (self.terminated or self.cursor >= self.events.items.len) {
+            self.paused = false;
+            self.terminated = true;
+            return self.terminatedOutcome();
+        }
+        const cur_depth = self.events.items[self.cursor].call_depth;
+        var i = self.cursor + 1;
+        while (i < self.events.items.len) : (i += 1) {
+            const ev = self.events.items[i];
+            if (self.matchesBreakpoint(ev)) {
+                self.cursor = i;
+                self.paused = true;
+                return .{ .stopped = true, .reason = "breakpoint" };
+            }
+            if (ev.call_depth < cur_depth) {
+                self.cursor = i;
+                self.paused = true;
+                return .{ .stopped = true, .reason = "step" };
+            }
+        }
+        self.paused = false;
+        self.terminated = true;
+        return self.terminatedOutcome();
+    }
+
+    fn matchesBreakpoint(self: *const VmDebugSession, ev: rt.vm.DebugPauseEvent) bool {
+        if (self.breakpoint_lines.items.len == 0) return false;
+        const lc = offsetToLineCol(self.source_text, ev.source_start);
+        for (self.breakpoint_lines.items) |bp_line| {
+            if (lc.line == bp_line) return true;
+        }
+        return false;
+    }
+
+    fn terminatedOutcome(self: *const VmDebugSession) StepOutcome {
+        return switch (self.outcome.status) {
+            .ok => .{
+                .stopped = false,
+                .reason = "exited",
+                .return_i32 = self.outcome.value.asI32(),
+                .has_return = true,
+            },
+            .trap => .{
+                .stopped = false,
+                .reason = "trapped",
+                .trap_code = self.outcome.code,
+            },
+            .managed_exception => .{
+                .stopped = false,
+                .reason = "exception",
+                .trap_code = self.outcome.code,
+            },
+            else => .{
+                .stopped = false,
+                .reason = "aborted",
+                .trap_code = self.outcome.code,
+            },
+        };
+    }
+
+    pub fn currentEvent(self: *const VmDebugSession) ?rt.vm.DebugPauseEvent {
+        if (!self.paused or self.cursor >= self.events.items.len) return null;
+        return self.events.items[self.cursor];
+    }
+
+    pub fn getStackTraceAlloc(self: *const VmDebugSession, allocator: std.mem.Allocator) ![]DapStackFrame {
+        const ev = self.currentEvent() orelse return allocator.alloc(DapStackFrame, 0);
+        const lc = offsetToLineCol(self.source_text, ev.source_start);
+        const count = @max(@as(usize, 1), @as(usize, ev.call_stack_len));
+        var frames = try allocator.alloc(DapStackFrame, count);
+        for (0..count) |i| {
+            const rev_idx = count - 1 - i;
+            const fidx = if (ev.call_stack_len > 0) ev.call_stack[rev_idx] else ev.fn_idx;
+            const fname: []const u8 = if (fidx < self.mod.functions.len and self.mod.functions[fidx].name.len > 0)
+                self.mod.functions[fidx].name
+            else
+                self.entry_name;
+            frames[i] = .{
+                .id = @intCast(i + 1),
+                .name = fname,
+                .source_path = self.source_path,
+                .line = if (i == 0) lc.line else 1,
+                .column = if (i == 0) lc.col else 1,
+                .fn_idx = fidx,
+                .pc = if (i == 0) ev.pc else 0,
+            };
+        }
+        return frames;
+    }
+
+    pub fn getVariablesAlloc(self: *const VmDebugSession, allocator: std.mem.Allocator, var_ref: u32) ![]DapVariable {
+        const ev = self.currentEvent() orelse return allocator.alloc(DapVariable, 0);
+        var list: std.ArrayListUnmanaged(DapVariable) = .empty;
+        errdefer {
+            for (list.items) |*v| v.deinit(allocator);
+            list.deinit(allocator);
+        }
+        if (var_ref == 11 or var_ref == 1) {
+            for (0..ev.local_count) |i| {
+                const loc = ev.locals[i];
+                const name = try std.fmt.allocPrint(allocator, "r{d}", .{loc.reg});
+                errdefer allocator.free(name);
+                const val_str = try formatLocalSnapshotAlloc(allocator, loc);
+                try list.append(allocator, .{
+                    .name = name,
+                    .value = val_str,
+                    .type_name = valTagName(loc.tag),
+                    .variables_reference = 0,
+                });
+            }
+        } else if (var_ref == 12) {
+            const stats = self.runtime.gc.stats;
+            try list.append(allocator, .{
+                .name = try allocator.dupe(u8, "gc.liveBytes"),
+                .value = try std.fmt.allocPrint(allocator, "{d}", .{stats.live_bytes}),
+                .type_name = "u64",
+            });
+            try list.append(allocator, .{
+                .name = try allocator.dupe(u8, "gc.minorCollections"),
+                .value = try std.fmt.allocPrint(allocator, "{d}", .{stats.minor_collections}),
+                .type_name = "u64",
+            });
+            try list.append(allocator, .{
+                .name = try allocator.dupe(u8, "pc"),
+                .value = try std.fmt.allocPrint(allocator, "{d}", .{ev.pc}),
+                .type_name = "u32",
+            });
+        }
+        return list.toOwnedSlice(allocator);
+    }
+
+    pub fn evaluateAlloc(self: *const VmDebugSession, allocator: std.mem.Allocator, expr: []const u8) !struct { result: []u8, type_name: []const u8 } {
+        const ev = self.currentEvent() orelse return error.NotPaused;
+        const trimmed = std.mem.trim(u8, expr, " \t\r\n");
+        if (trimmed.len >= 2 and trimmed[0] == 'r') {
+            if (std.fmt.parseInt(u16, trimmed[1..], 10)) |reg| {
+                for (0..ev.local_count) |i| {
+                    if (ev.locals[i].reg == reg) {
+                        return .{
+                            .result = try formatLocalSnapshotAlloc(allocator, ev.locals[i]),
+                            .type_name = valTagName(ev.locals[i].tag),
+                        };
+                    }
+                }
+            } else |_| {}
+        }
+        if (std.mem.eql(u8, trimmed, "$pc") or std.mem.eql(u8, trimmed, "pc")) {
+            return .{ .result = try std.fmt.allocPrint(allocator, "{d}", .{ev.pc}), .type_name = "u32" };
+        }
+        if (std.mem.eql(u8, trimmed, "$depth")) {
+            return .{ .result = try std.fmt.allocPrint(allocator, "{d}", .{ev.call_depth}), .type_name = "u32" };
+        }
+        if (std.mem.eql(u8, trimmed, "$fnIdx")) {
+            return .{ .result = try std.fmt.allocPrint(allocator, "{d}", .{ev.fn_idx}), .type_name = "u32" };
+        }
+        if (std.fmt.parseInt(i64, trimmed, 10)) |iv| {
+            return .{ .result = try std.fmt.allocPrint(allocator, "{d}", .{iv}), .type_name = "i64" };
+        } else |_| {}
+        return error.UnknownExpression;
+    }
+};
+
+fn formatLocalSnapshotAlloc(allocator: std.mem.Allocator, loc: rt.vm.DebugLocalSnapshot) ![]u8 {
+    return switch (loc.tag) {
+        .@"undefined" => allocator.dupe(u8, "undefined"),
+        .@"null" => allocator.dupe(u8, "null"),
+        .bool => allocator.dupe(u8, if (loc.payload != 0) "true" else "false"),
+        .i32 => std.fmt.allocPrint(allocator, "{d}", .{loc.i32_val}),
+        .u32 => std.fmt.allocPrint(allocator, "{d}", .{@as(u32, @truncate(loc.payload))}),
+        .i64 => std.fmt.allocPrint(allocator, "{d}", .{@as(i64, @bitCast(loc.payload))}),
+        .u64 => std.fmt.allocPrint(allocator, "{d}", .{loc.payload}),
+        .f32 => std.fmt.allocPrint(allocator, "{d}", .{@as(f32, @bitCast(@as(u32, @truncate(loc.payload))))}),
+        .f64 => std.fmt.allocPrint(allocator, "{d}", .{@as(f64, @bitCast(loc.payload))}),
+        .ref, .closure, .array, .span, .string, .map, .set => std.fmt.allocPrint(allocator, "Handle<{s}>#{d}", .{ valTagName(loc.tag), loc.payload }),
+        else => std.fmt.allocPrint(allocator, "{s}(0x{x})", .{ valTagName(loc.tag), loc.payload }),
+    };
+}
+
+pub fn parseVmArgToken(runtime: *rt.core_rt.R06Runtime, tok: []const u8) !rt.vm.TypedVal {
+    if (std.mem.eql(u8, tok, "undefined")) return rt.vm.TypedVal.undef();
+    if (std.mem.eql(u8, tok, "null")) return rt.vm.TypedVal.nullVal();
+    if (std.mem.eql(u8, tok, "true")) return rt.vm.TypedVal.fromBool(true);
+    if (std.mem.eql(u8, tok, "false")) return rt.vm.TypedVal.fromBool(false);
+    if (std.mem.startsWith(u8, tok, "bool:")) {
+        const v = tok[5..];
+        if (std.mem.eql(u8, v, "true")) return rt.vm.TypedVal.fromBool(true);
+        if (std.mem.eql(u8, v, "false")) return rt.vm.TypedVal.fromBool(false);
+        return error.InvalidCharacter;
+    }
+    if (std.mem.startsWith(u8, tok, "f64:")) {
+        const f = try std.fmt.parseFloat(f64, tok[4..]);
+        return rt.vm.TypedVal.fromF64Bits(@bitCast(f));
+    }
+    if (std.mem.startsWith(u8, tok, "f32:")) {
+        const f = try std.fmt.parseFloat(f32, tok[4..]);
+        return rt.vm.TypedVal.fromF32Bits(@bitCast(f));
+    }
+    if (std.mem.startsWith(u8, tok, "f16:")) {
+        const f = try std.fmt.parseFloat(f32, tok[4..]);
+        const h: f16 = @floatCast(f);
+        const f32v: f32 = @floatCast(h);
+        return rt.vm.TypedVal.fromF32Bits(@bitCast(f32v));
+    }
+    if (std.mem.startsWith(u8, tok, "i8:")) return rt.vm.TypedVal.fromI32(try std.fmt.parseInt(i8, tok[3..], 10));
+    if (std.mem.startsWith(u8, tok, "i16:")) return rt.vm.TypedVal.fromI32(try std.fmt.parseInt(i16, tok[4..], 10));
+    if (std.mem.startsWith(u8, tok, "i32:")) return rt.vm.TypedVal.fromI32(try std.fmt.parseInt(i32, tok[4..], 10));
+    if (std.mem.startsWith(u8, tok, "i64:")) return rt.vm.TypedVal.fromI64(try std.fmt.parseInt(i64, tok[4..], 10));
+    if (std.mem.startsWith(u8, tok, "isize:")) return rt.vm.TypedVal.fromI64(try std.fmt.parseInt(i64, tok[6..], 10));
+    if (std.mem.startsWith(u8, tok, "u8:")) return rt.vm.TypedVal.fromU32(try std.fmt.parseInt(u8, tok[3..], 10));
+    if (std.mem.startsWith(u8, tok, "u16:")) return rt.vm.TypedVal.fromU32(try std.fmt.parseInt(u16, tok[4..], 10));
+    if (std.mem.startsWith(u8, tok, "u32:")) return rt.vm.TypedVal.fromU32(try std.fmt.parseInt(u32, tok[4..], 10));
+    if (std.mem.startsWith(u8, tok, "u64:")) return rt.vm.TypedVal.fromU64(try std.fmt.parseInt(u64, tok[4..], 10));
+    if (std.mem.startsWith(u8, tok, "usize:")) return rt.vm.TypedVal.fromU64(try std.fmt.parseInt(u64, tok[6..], 10));
+    if (std.mem.startsWith(u8, tok, "string:")) {
+        const sobj = try runtime.allocStringUtf8(tok[7..]);
+        return rt.vm.TypedVal.fromStringObj(sobj);
+    }
+    return rt.vm.TypedVal.fromI32(try std.fmt.parseInt(i32, tok, 10));
+}
