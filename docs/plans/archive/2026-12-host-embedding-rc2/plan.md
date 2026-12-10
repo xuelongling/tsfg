@@ -2,7 +2,7 @@
 
 # tsfg 宿主嵌入、FFI 与打包工程收口专项方案（v1.0.0-rc.2 / F1–F10）
 
-状态：in_progress（Phase 1 全栈 10 项缺陷修复并行推进中）
+状态：archived（Phase 1 `#1`–`#10` 与 `v1.0.0-rc.2` 零 Node SDK 全量验收通过并归档）
 进度看板：[progress.md](progress.md)
 阶段执行单：[phases/phase-1-host-embedding-fixes.md](phases/phase-1-host-embedding-fixes.md)
 覆盖仓库：`tcfg`（集成与远端审计分支 `dev`）、`typescript`（官方 Go TypeScript 7.0.2 前端 fork，分支 `dev`）

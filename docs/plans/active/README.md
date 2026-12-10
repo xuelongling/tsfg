@@ -8,4 +8,4 @@
 
 ## 当前活跃专项
 
-- 当前无进行中的活跃专项；最近收口的 `2026-12-zig-cli-frontend-convergence`（`N1`–`N8`）已全量验收并归档至 [`../archive/2026-12-zig-cli-frontend-convergence/progress.md`](../archive/2026-12-zig-cli-frontend-convergence/progress.md)。
+- 当前无进行中的活跃专项；最近收口的 `2026-12-host-embedding-rc2`（`v1.0.0-rc.2` / `#1`–`#10`）已全量验收并归档至 [`../archive/2026-12-host-embedding-rc2/progress.md`](../archive/2026-12-host-embedding-rc2/progress.md)。

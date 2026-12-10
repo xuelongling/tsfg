@@ -37,6 +37,7 @@ docs/plans/
 | Jai 工程特性吸收与安全增强（S1–S5） | 2026-12-09 | Phase 0–3 / S1–S5 全量验收通过 | [plan.md](archive/2026-12-jai-enhancements/plan.md) / [progress.md](archive/2026-12-jai-enhancements/progress.md) |
 | tsfg 全栈产品演进与认证收口（E1–E10） | 2026-12-10 | Phase 0–4 / E1–E10 全量验收通过 | [plan.md](archive/2026-12-full-product-evolution/plan.md) / [progress.md](archive/2026-12-full-product-evolution/progress.md) |
 | 原生增量前端、C-ABI 合流与 Zig 主控 CLI（N1–N8，阶段 A+B） | 2026-12-10 | Phase 0–3 / N1–N8 全量验收通过（零 Node SDK 切流与 `ADR-0023`） | [plan.md](archive/2026-12-zig-cli-frontend-convergence/plan.md) / [progress.md](archive/2026-12-zig-cli-frontend-convergence/progress.md) |
+| tsfg 宿主嵌入、FFI 与打包工程收口（`v1.0.0-rc.2` / `#1`–`#10`） | 2026-12-10 | Phase 1 `#1`–`#10` + 零 Node Windows x64 SDK 全量 4/4 解包验收通过并打标 `v1.0.0-rc.2` | [plan.md](archive/2026-12-host-embedding-rc2/plan.md) / [progress.md](archive/2026-12-host-embedding-rc2/progress.md) |
 
 完整归档索引见 [archive/README.md](archive/README.md)。
 
