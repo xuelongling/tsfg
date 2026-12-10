@@ -2,7 +2,7 @@
 
 # ECP 2026-0012: Zig Master CLI and Native Frontend-Backend Convergence
 
-Status: draft
+Status: accepted
 Owner: @ifeuille
 Affected boundaries: toolchain-major-minor, contract-schema, compatibility-window, durable-decision
 
@@ -101,4 +101,4 @@ Implementation pull requests referencing this ECP must provide green execution e
 
 ## Decision
 
-Drafted for human owner (`@ifeuille`) review following the 2026-12 compiler frontend alternatives investigation. Upon owner transition from `Status: draft` to `Status: accepted` and completion of the active `E1-E10` full-product evolution effort, proceed with Phase 1 (Stage A), Phase 2 (Stage B1), and Phase 3 (Stage B2) convergence under `docs/spec/zig-cli-and-native-frontend-convergence.md`.
+Accepted by human owner `@ifeuille` on 2026-12-10 following completion of the `E1-E10` full-product evolution baseline and compiler frontend alternatives investigation. Authorized for immediate execution of Phase 1 (Stage A), Phase 2 (Stage B1), and Phase 3 (Stage B2) convergence under `docs/spec/zig-cli-and-native-frontend-convergence.md`, including Stage B2 zero-Node Binary SDK cutover, contract registry refresh, and `ADR-0023` publication.
