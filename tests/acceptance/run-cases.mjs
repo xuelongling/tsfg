@@ -51,7 +51,7 @@ async function runTsfgc(args, tag) {
   const itemTmp = join(tmpRoot, tag);
   mkdirSync(itemTmp, { recursive: true });
   const mappedArgs = args.map(rewriteArg);
-  const r = await spawnAsync(nodeExe, [target.tsfgc, ...mappedArgs], {
+  const r = await spawnAsync(target.cliExe, target.cliArgs(mappedArgs), {
     cwd: work.dir,
     timeout: 120_000,
     env: target.childEnv(itemTmp),

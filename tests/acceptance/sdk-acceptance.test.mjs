@@ -67,12 +67,12 @@ test('Acceptance Regression: language surface probe matrix (391 probes)', async 
   }
 });
 
-test('Acceptance Regression: deep areas (ECS, GPU, modules/tpkg, Span, GC, tooling, C ABI, stdlib, Jai S1-S5, E1-E7)', async () => {
+test('Acceptance Regression: deep areas (ECS, GPU, modules/tpkg, Span, GC, tooling, C ABI, stdlib, Jai S1-S5, E1-E7, N6-N8)', async () => {
   const run = await runSuiteScript(path.join('surface', 'run-deep-areas.mjs'), [], 360_000);
   try {
     assert.equal(run.status, 0, `run-deep-areas.mjs exited ${run.status}\n${run.stdout}\n${run.stderr}`);
     const report = JSON.parse(readFileSync(path.join(run.resultsDir, 'deep-areas.json'), 'utf8'));
-    assert.ok(report.summary.total >= 66, `expected >=66 deep-area tests, got ${report.summary.total}`);
+    assert.ok(report.summary.total >= 67, `expected >=67 deep-area tests, got ${report.summary.total}`);
     assert.equal(report.summary.gap, 0, `unexpected GAP items:\n${run.stdout}`);
     assert.equal(report.summary.wrong, 0, `unexpected WRONG items:\n${run.stdout}`);
     assert.equal(report.summary.bug, 0, `unexpected BUG items:\n${run.stdout}`);

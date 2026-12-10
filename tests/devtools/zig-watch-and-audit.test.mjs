@@ -58,9 +58,10 @@ const BUILD_ROOT = resolveBuildRoot();
 
 const TSFGC_EXE = firstExisting([
   process.env.TSFG_TSFGC_EXE,
+  BUILD_ROOT && path.join(BUILD_ROOT, 'tsfgc', `tsfgc${EXE_EXT}`),
+  path.join(REPO_ROOT, 'tooling', 'tsfgc', 'zig-out', 'bin', `tsfgc${EXE_EXT}`),
   BUILD_ROOT && path.join(BUILD_ROOT, 'n7-tsfgc-test', `tsfgc${EXE_EXT}`),
   BUILD_ROOT && path.join(BUILD_ROOT, 'n6-n7-zig-cli-out', `tsfgc${EXE_EXT}`),
-  path.join(REPO_ROOT, 'tooling', 'tsfgc', 'zig-out', 'bin', `tsfgc${EXE_EXT}`),
 ]);
 
 const FRONTEND_EXE = firstExisting([

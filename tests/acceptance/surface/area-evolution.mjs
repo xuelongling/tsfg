@@ -7,7 +7,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-export function runEvolutionArea({ makeWorkDir, writeFiles, runTsfgc, record }) {
+export function runEvolutionArea({ target, makeWorkDir, writeFiles, runTsfgc, runBin, record }) {
   const area = 'evolution-e1-e7';
 
   // evo-e4: tsfgc bench scalar-loop --json
@@ -118,5 +118,36 @@ export function runEvolutionArea({ makeWorkDir, writeFiles, runTsfgc, record }) 
     record(area, 'evo-e7', 'E7 tsfgc init minimal 模板构建与 tsfgc trace Perfetto 轨迹输出',
       ok ? 'PASS' : 'WRONG',
       `init=${initRes.exitCode} build=${buildRes.exitCode} trace=${traceRes.exitCode} events=${traceEvents}`);
+  }
+
+  // evo-n6: 原生 Zig tsfgc.exe（N6/N8）version / check / run / aot --run / audit --binaries
+  {
+    const { dir, tmp } = makeWorkDir('evo_n6');
+    const nativeExe = target.nativeTsfgcExe;
+    if (!nativeExe || !existsSync(nativeExe)) {
+      record(area, 'evo-n6', 'N6-N8 原生 Zig tsfgc.exe 端到端冒烟 (version/check/run/aot/audit)',
+        'GAP', 'native tsfgc.exe not found');
+    } else {
+      const env = target.childEnv(tmp);
+      const srcPath = join(dir, 'hello.ts');
+      writeFiles(dir, {
+        'hello.ts': 'export function main(a: i32): string { return `v=${a * 6}`; }\n',
+      });
+      const ver = runBin(nativeExe, ['version'], env, dir);
+      const chk = runBin(nativeExe, ['check', srcPath, '--entry', 'main', '--json'], env, dir);
+      const runRes = runBin(nativeExe, ['run', srcPath, '--entry', 'main', '--args', '7', '--json'], env, dir);
+      const aotOut = join(dir, 'hello.exe');
+      const aotRes = runBin(nativeExe, ['aot', srcPath, '--entry', 'main', '--args', '7', '--out', aotOut, '--run'], env, dir);
+      const bins = [target.runtimeExe, target.vmExe, target.runtimeDll].filter((p) => p && existsSync(p));
+      const aud = runBin(nativeExe, ['audit', '--binaries', bins.join(',')], env, dir);
+      const ok = ver.exitCode === 0 && Boolean(ver.json?.contractSetId)
+        && chk.exitCode === 0
+        && runRes.exitCode === 0 && runRes.json?.str === 'v=42'
+        && aotRes.exitCode === 0 && aotRes.json?.str === 'v=42'
+        && aud.exitCode === 0 && aud.json?.ok === true && aud.json?.isaChecked === bins.length;
+      record(area, 'evo-n6', 'N6-N8 原生 Zig tsfgc.exe 端到端冒烟 (version/check/run/aot/audit)',
+        ok ? 'PASS' : 'WRONG',
+        `ver=${ver.exitCode} chk=${chk.exitCode} run=${runRes.json?.str ?? runRes.exitCode} aot=${aotRes.json?.str ?? aotRes.exitCode} audit=${aud.json?.ok}(isa=${aud.json?.isaChecked})`);
+    }
   }
 }

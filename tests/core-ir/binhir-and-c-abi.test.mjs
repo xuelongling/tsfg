@@ -538,10 +538,22 @@ function resolveCoreIrCAbiArtifacts() {
   const coreExe = resolveCoreIrExe();
   const binDir = path.dirname(coreExe);
   const libDir = path.resolve(binDir, '..', 'lib');
-  const dllPath = process.env.TSFG_CORE_IR_DLL ?? path.join(binDir, 'tsfg_core_ir.dll');
-  const impLibPath = process.env.TSFG_CORE_IR_LIB ?? path.join(libDir, 'tsfg_core_ir.lib');
+  const buildRoot = process.env.TSFG_BUILD_ROOT ?? path.resolve(binDir, '..', '..');
+  const dllCandidates = [
+    process.env.TSFG_CORE_IR_DLL,
+    path.join(binDir, 'tsfg_core_ir.dll'),
+    path.join(buildRoot, 'core-ir-unified', 'bin', 'tsfg_core_ir.dll'),
+  ].filter(Boolean);
+  const impLibCandidates = [
+    process.env.TSFG_CORE_IR_LIB,
+    path.join(libDir, 'tsfg_core_ir.lib'),
+    path.join(binDir, 'tsfg_core_ir.lib'),
+    path.join(buildRoot, 'core-ir-unified', 'lib', 'tsfg_core_ir.lib'),
+  ].filter(Boolean);
+  const dllPath = dllCandidates.find((p) => existsSync(p)) ?? dllCandidates[0];
+  const impLibPath = impLibCandidates.find((p) => existsSync(p)) ?? impLibCandidates[0];
   const includeDir = path.join(REPO_ROOT, 'include');
-  return { coreExe, binDir, libDir, dllPath, impLibPath, includeDir };
+  return { coreExe, binDir: path.dirname(dllPath), libDir: path.dirname(impLibPath), dllPath, impLibPath, includeDir };
 }
 
 async function buildCAbiTestDriver(workDir, artifacts) {

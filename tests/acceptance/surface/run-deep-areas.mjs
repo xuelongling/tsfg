@@ -78,7 +78,7 @@ function extractCodes(text) {
 }
 
 function runTsfgc(args, tmpDir, extraEnv = {}, cwd = workRoot, timeout = 90_000) {
-  const r = spawnSync(nodeExe, [tsfgc, ...args], {
+  const r = spawnSync(target.cliExe, target.cliArgs(args), {
     cwd,
     encoding: 'utf8',
     timeout,
@@ -893,7 +893,7 @@ async function runToolingArea() {
   {
     const { dir, tmp } = makeWorkDir('tool_03');
     const lspRes = await new Promise((resolvePromise) => {
-      const child = spawn(nodeExe, [tsfgc, 'lsp'], {
+      const child = spawn(target.cliExe, target.cliArgs(['lsp']), {
         cwd: workRoot,
         windowsHide: true,
         env: target.childEnv(tmp),
@@ -954,7 +954,7 @@ async function runToolingArea() {
   {
     const { tmp } = makeWorkDir('tool_04');
     const dapRes = await new Promise((resolvePromise) => {
-      const child = spawn(nodeExe, [tsfgc, 'dap'], {
+      const child = spawn(target.cliExe, target.cliArgs(['dap']), {
         cwd: workRoot,
         windowsHide: true,
         env: target.childEnv(tmp),
@@ -1290,7 +1290,7 @@ const areaMap = {
   cabi: runCabiArea,
   'stdlib-gaps': runStdlibGapsArea,
   'jai-s1-s5': () => runJaiArea({ target, makeWorkDir, writeFiles, runTsfgc, runBin, parsePeExports, record }),
-  'evolution-e1-e7': () => runEvolutionArea({ makeWorkDir, writeFiles, runTsfgc, record }),
+  'evolution-e1-e7': () => runEvolutionArea({ target, makeWorkDir, writeFiles, runTsfgc, runBin, record }),
 };
 
 try {
@@ -1317,6 +1317,7 @@ try {
         '--results-dir', subResultsDir,
       ];
       if (target.isPackagedSdk) childArgs.push('--sdk', target.sdkRoot);
+      childArgs.push('--cli', target.cliMode);
       const r = await spawnAsync(nodeExe, childArgs, {
         cwd: workRoot,
         timeout: 300_000,

@@ -65,7 +65,7 @@ async function runOne(p) {
   const args = ['run', file, '--entry', p.entry ?? 'main'];
   if (p.args?.length) args.push('--args', p.args.join(','));
   if (p.fuel !== undefined) args.push('--fuel', String(p.fuel));
-  const r = await spawnAsync(nodeExe, [target.tsfgc, ...args], {
+  const r = await spawnAsync(target.cliExe, target.cliArgs(args), {
     cwd: work.dir,
     timeout: 90_000,
     env: target.childEnv(itemTmp),
@@ -77,7 +77,7 @@ async function runOne(p) {
     const s = line.trim();
     if (s.startsWith('{') && s.endsWith('}')) { try { json = JSON.parse(s); break; } catch { /* keep */ } }
   }
-  const codes = [...stderr.matchAll(/r\d\d-[a-z0-9-]+/g)].map((m) => m[0]);
+  const codes = [...stderr.matchAll(/(?:r\d\d-[a-z0-9-]+|TS\d{4})/g)].map((m) => m[0]);
   const uniq = [...new Set(codes)];
   return { p, file, status: r.status, json, stderr: stderr.trim(), codes: uniq, timedOut: r.timedOut };
 }

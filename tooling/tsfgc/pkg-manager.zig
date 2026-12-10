@@ -328,6 +328,96 @@ fn buildCanonicalTmetaEnvelopeAlloc(
     return env.toOwnedSlice(allocator);
 }
 
+fn wrapAmbientModuleDtsAlloc(allocator: std.mem.Allocator, pkg_name: []const u8, raw_dts: []const u8) ![]u8 {
+    if (std.mem.indexOf(u8, raw_dts, "declare module ") != null) {
+        return allocator.dupe(u8, raw_dts);
+    }
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.print(allocator, "declare module \"{s}\" {{\n", .{pkg_name});
+    var lines = std.mem.splitScalar(u8, raw_dts, '\n');
+    while (lines.next()) |raw_line| {
+        const line = std.mem.trim(u8, raw_line, " \t\r");
+        if (line.len == 0 or std.mem.startsWith(u8, line, "//")) continue;
+        if (std.mem.startsWith(u8, line, "export declare ")) {
+            try out.appendSlice(allocator, "  export ");
+            try out.appendSlice(allocator, line["export declare ".len..]);
+            try out.append(allocator, '\n');
+        } else if (std.mem.startsWith(u8, line, "declare ")) {
+            try out.appendSlice(allocator, "  ");
+            try out.appendSlice(allocator, line["declare ".len..]);
+            try out.append(allocator, '\n');
+        } else {
+            try out.appendSlice(allocator, "  ");
+            try out.appendSlice(allocator, line);
+            try out.append(allocator, '\n');
+        }
+    }
+    try out.appendSlice(allocator, "}\n");
+    return out.toOwnedSlice(allocator);
+}
+
+fn findExportedFnHeaderInSource(src: []const u8, fn_name: []const u8) ?[]const u8 {
+    var pos: usize = 0;
+    const prefix = "export function ";
+    while (std.mem.indexOfPos(u8, src, pos, prefix)) |idx| {
+        const name_start = idx + prefix.len;
+        if (name_start + fn_name.len < src.len and
+            std.mem.eql(u8, src[name_start .. name_start + fn_name.len], fn_name))
+        {
+            const after = src[name_start + fn_name.len];
+            if (after == '(' or after == '<' or after == ' ') {
+                if (std.mem.indexOfScalarPos(u8, src, name_start, '{')) |brace| {
+                    return std.mem.trimEnd(u8, src[name_start..brace], " \t\r\n");
+                }
+            }
+        }
+        pos = name_start;
+    }
+    return null;
+}
+
+fn loadSingleProjectDep(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    abs_proj: []const u8,
+    dep_name: []const u8,
+    dep_rel: []const u8,
+    expected_abi_hash: ?[]const u8,
+    key_hasher: *std.crypto.hash.sha2.Sha256,
+    dep_owned: *std.ArrayListUnmanaged([]u8),
+    dep_dts: *std.ArrayListUnmanaged(fe_mod.VirtualFile),
+) !bool {
+    const dep_path = if (std.fs.path.isAbsolute(dep_rel))
+        try allocator.dupe(u8, dep_rel)
+    else
+        try std.fs.path.join(allocator, &.{ abs_proj, dep_rel });
+    defer allocator.free(dep_path);
+
+    if (!ju.fileExists(io, dep_path)) {
+        const em = try std.fmt.allocPrint(allocator, "r12-dep-missing: dependency '{s}' not found at '{s}'\n", .{ dep_name, dep_path });
+        defer allocator.free(em);
+        try ju.writeStderr(io, em);
+        return false;
+    }
+    const dep_bytes = try ju.readFileAlloc(allocator, io, dep_path, 16 * 1024 * 1024);
+    defer allocator.free(dep_bytes);
+    var loaded = loadAndVerifyTpkg(allocator, dep_bytes, expected_abi_hash, rt.r04_identity.CURRENT_CONTRACT_SET_ID) catch |err| {
+        const em = try std.fmt.allocPrint(allocator, "r12-dep-invalid: failed verifying '{s}': {s}\n", .{ dep_name, @errorName(err) });
+        defer allocator.free(em);
+        try ju.writeStderr(io, em);
+        return false;
+    };
+    defer loaded.deinit();
+    key_hasher.update(loaded.digest);
+    const vp = try std.fmt.allocPrint(allocator, "/__tpkg__/{s}.d.ts", .{dep_name});
+    const dt = try wrapAmbientModuleDtsAlloc(allocator, dep_name, loaded.dts_declarations);
+    try dep_owned.append(allocator, vp);
+    try dep_owned.append(allocator, dt);
+    try dep_dts.append(allocator, .{ .path = vp, .content = dt });
+    return true;
+}
+
 pub fn runBuildCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -399,25 +489,52 @@ pub fn runBuildCommand(
             var it = dv.object.iterator();
             while (it.next()) |dep| {
                 if (dep.value_ptr.* != .string) continue;
-                const dep_path = try std.fs.path.join(allocator, &.{ abs_proj, dep.value_ptr.string });
-                defer allocator.free(dep_path);
-                if (ju.fileExists(io, dep_path)) {
-                    const dep_bytes = try ju.readFileAlloc(allocator, io, dep_path, 16 * 1024 * 1024);
-                    defer allocator.free(dep_bytes);
-                    var loaded = loadAndVerifyTpkg(allocator, dep_bytes, null, null) catch |err| {
-                        const em = try std.fmt.allocPrint(allocator, "r12-dep-invalid: failed verifying '{s}': {s}\n", .{ dep.key_ptr.*, @errorName(err) });
-                        defer allocator.free(em);
-                        try ju.writeStderr(io, em);
-                        return 2;
-                    };
-                    defer loaded.deinit();
-                    key_hasher.update(loaded.digest);
-                    const vp = try std.fmt.allocPrint(allocator, "/__tpkg__/{s}.d.ts", .{loaded.name});
-                    const dt = try allocator.dupe(u8, loaded.dts_declarations);
-                    try dep_owned.append(allocator, vp);
-                    try dep_owned.append(allocator, dt);
-                    try dep_dts.append(allocator, .{ .path = vp, .content = dt });
+                const ok = try loadSingleProjectDep(
+                    allocator,
+                    io,
+                    abs_proj,
+                    dep.key_ptr.*,
+                    dep.value_ptr.string,
+                    null,
+                    &key_hasher,
+                    &dep_owned,
+                    &dep_dts,
+                );
+                if (!ok) return 2;
+            }
+        } else if (dv == .array) {
+            for (dv.array.items) |item| {
+                if (item != .object) continue;
+                const name_v = item.object.get("name") orelse continue;
+                if (name_v != .string or name_v.string.len == 0) continue;
+                const path_v = item.object.get("path") orelse item.object.get("packagePath") orelse {
+                    const em = try std.fmt.allocPrint(allocator, "r12-dep-path-missing: dependency '{s}' requires 'path'\n", .{name_v.string});
+                    defer allocator.free(em);
+                    try ju.writeStderr(io, em);
+                    return 2;
+                };
+                if (path_v != .string or path_v.string.len == 0) {
+                    const em = try std.fmt.allocPrint(allocator, "r12-dep-path-missing: dependency '{s}' requires non-empty string 'path'\n", .{name_v.string});
+                    defer allocator.free(em);
+                    try ju.writeStderr(io, em);
+                    return 2;
                 }
+                const exp_abi: ?[]const u8 = if (item.object.get("expectedAbiHash")) |av|
+                    (if (av == .string and av.string.len > 0) av.string else null)
+                else
+                    null;
+                const ok = try loadSingleProjectDep(
+                    allocator,
+                    io,
+                    abs_proj,
+                    name_v.string,
+                    path_v.string,
+                    exp_abi,
+                    &key_hasher,
+                    &dep_owned,
+                    &dep_dts,
+                );
+                if (!ok) return 2;
             }
         }
     }
@@ -566,6 +683,8 @@ pub fn runBuildCommand(
 
         var mod = try rt.bytecode.verifyAndPredecode(allocator, bc_bytes, null);
         defer mod.deinit();
+        const primary_src_opt: ?[]u8 = ju.readFileAlloc(allocator, io, primary_abs, 4 * 1024 * 1024) catch null;
+        defer if (primary_src_opt) |s| allocator.free(s);
         var exp_names: std.ArrayListUnmanaged([]const u8) = .empty;
         defer exp_names.deinit(allocator);
         var dts_buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -574,7 +693,18 @@ pub fn runBuildCommand(
         for (mod.functions) |f| {
             if (f.is_exported and f.name.len > 0) {
                 try exp_names.append(allocator, f.name);
-                try dts_buf.print(allocator, "export declare function {s}(...args: any[]): any;\n", .{f.name});
+                if (primary_src_opt) |src_text| {
+                    if (findExportedFnHeaderInSource(src_text, f.name)) |sig| {
+                        try dts_buf.print(allocator, "export declare function {s};\n", .{sig});
+                        continue;
+                    }
+                }
+                try dts_buf.print(allocator, "export declare function {s}(", .{f.name});
+                for (0..f.param_count) |pi| {
+                    if (pi > 0) try dts_buf.appendSlice(allocator, ", ");
+                    try dts_buf.print(allocator, "p{d}: i32", .{pi});
+                }
+                try dts_buf.appendSlice(allocator, "): i32;\n");
             }
         }
         dts_text = try dts_buf.toOwnedSlice(allocator);

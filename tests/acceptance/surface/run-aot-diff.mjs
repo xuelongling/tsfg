@@ -91,7 +91,7 @@ mkdirSync(aotOutRoot, { recursive: true });
 
 function execAsync(args, env, timeoutMs = 120_000) {
   return new Promise((resolvePromise) => {
-    const child = spawn(nodeExe, [target.tsfgc, ...args], {
+    const child = spawn(target.cliExe, target.cliArgs(args), {
       cwd: work.dir,
       env,
       windowsHide: true,

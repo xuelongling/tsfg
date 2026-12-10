@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Shared target, concurrency pool, and temporary workdir resolution for `tests/acceptance/*`.
 // Works identically against:
-//   1. The `tcfg` source repository (default when running `npm/pnpm test` in repo)
-//   2. Any unpacked Windows x64 SDK (`--sdk <dir>` or `TSFG_SDK_ROOT=<dir>`)
+//   1. The `tcfg` source repository (`--cli node` default, or `--cli native` / `TSFG_ACCEPTANCE_CLI=native` using `tsfgc.exe`)
+//   2. Any unpacked Windows x64 SDK (`--sdk <dir>` or `TSFG_SDK_ROOT=<dir>`), supporting BOTH
+//      N8 zero-Node SDKs (`bin/tsfgc.exe`) and legacy SDKs (`tooling/tsfgc.mjs`)
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync } from 'node:fs';
 import os from 'node:os';
@@ -11,6 +12,7 @@ import {
   REPO_ROOT,
   resolveClangClExe,
   resolveCoreIrExe,
+  resolveFrontendExe,
   resolveLavapipeDir,
   resolveLldLinkExe,
   resolveRuntimeDll,
@@ -18,6 +20,7 @@ import {
   resolveRuntimeImpLib,
   resolveRuntimeLib,
   resolveTempDir,
+  resolveVmExe,
   resolveWindowsSdkPaths,
 } from '../../compiler/tsfg-paths.mjs';
 
@@ -78,13 +81,40 @@ export function spawnAsync(exe, args, { cwd, env, timeout = 120_000 } = {}) {
   });
 }
 
+function resolveNativeTsfgcExe(sdkRoot) {
+  const buildRoot = process.env.TSFG_BUILD_ROOT ?? 'E:\\tsfg-build';
+  const candidates = [
+    process.env.TSFG_TSFGC_EXE,
+    sdkRoot ? path.join(sdkRoot, 'bin', 'tsfgc.exe') : null,
+    path.join(buildRoot, 'tsfgc', 'tsfgc.exe'),
+    path.join(REPO_ROOT, 'tooling', 'tsfgc', 'zig-out', 'bin', 'tsfgc.exe'),
+  ].filter(Boolean);
+  return candidates.find((p) => existsSync(p)) ?? null;
+}
+
+function resolveCoreIrDll(sdkRoot) {
+  const buildRoot = process.env.TSFG_BUILD_ROOT ?? 'E:\\tsfg-build';
+  const coreExe = resolveCoreIrExe();
+  const candidates = [
+    process.env.TSFG_CORE_IR_DLL,
+    sdkRoot ? path.join(sdkRoot, 'bin', 'tsfg_core_ir.dll') : null,
+    coreExe ? path.join(path.dirname(coreExe), 'tsfg_core_ir.dll') : null,
+    path.join(buildRoot, 'mlir-sdk', 'bin', 'tsfg_core_ir.dll'),
+    path.join(buildRoot, 'core-ir-unified', 'bin', 'tsfg_core_ir.dll'),
+  ].filter(Boolean);
+  return candidates.find((p) => existsSync(p)) ?? null;
+}
+
 export function resolveAcceptanceTarget(argv = process.argv.slice(2)) {
   const explicitSdk = argOf(argv, '--sdk') ?? process.env.TSFG_SDK_ROOT ?? null;
   const sdkRoot = explicitSdk ? path.resolve(explicitSdk) : null;
+  const requestedCli = argOf(argv, '--cli') ?? process.env.TSFG_ACCEPTANCE_CLI ?? null;
+  const sdkNativeExe = sdkRoot ? path.join(sdkRoot, 'bin', 'tsfgc.exe') : null;
+  const sdkMjs = sdkRoot ? path.join(sdkRoot, 'tooling', 'tsfgc.mjs') : null;
   const isPackagedSdk = Boolean(
     sdkRoot &&
     existsSync(path.join(sdkRoot, 'bin', 'tsfg-vm.exe')) &&
-    existsSync(path.join(sdkRoot, 'tooling', 'tsfgc.mjs'))
+    (existsSync(sdkNativeExe) || existsSync(sdkMjs))
   );
 
   if (isPackagedSdk) {
@@ -94,15 +124,25 @@ export function resolveAcceptanceTarget(argv = process.argv.slice(2)) {
     if (prevSdk === undefined) delete process.env.TSFG_SDK_ROOT;
     else process.env.TSFG_SDK_ROOT = prevSdk;
 
+    const useNative = requestedCli === 'native' || (!requestedCli && existsSync(sdkNativeExe));
+    const cliExe = useNative ? sdkNativeExe : process.execPath;
+
     return {
       isPackagedSdk: true,
-      label: sdkRoot,
+      cliMode: useNative ? 'native' : 'node',
+      label: `${sdkRoot} (${useNative ? 'native tsfgc.exe' : 'tsfgc.mjs'})`,
       sdkRoot,
-      tsfgc: path.join(sdkRoot, 'tooling', 'tsfgc.mjs'),
+      tsfgc: useNative ? sdkNativeExe : sdkMjs,
+      nativeTsfgcExe: existsSync(sdkNativeExe) ? sdkNativeExe : null,
+      cliExe,
+      cliArgs(args) {
+        return useNative ? [...args] : [sdkMjs, ...args];
+      },
       preludePath: path.join(sdkRoot, 'stdlib', 'tsfg-prelude.d.ts'),
       includeDir: path.join(sdkRoot, 'include'),
       headerPath: path.join(sdkRoot, 'include', 'tsfg_runtime.h'),
       runtimeExe: path.join(sdkRoot, 'bin', 'tsfg-runtime.exe'),
+      vmExe: path.join(sdkRoot, 'bin', 'tsfg-vm.exe'),
       runtimeDll: path.join(sdkRoot, 'bin', 'tsfg_runtime.dll'),
       runtimeLib: path.join(sdkRoot, 'lib', 'tsfg_runtime.lib'),
       runtimeImpLib: path.join(sdkRoot, 'lib', 'tsfg_runtime.dll.lib'),
@@ -122,19 +162,43 @@ export function resolveAcceptanceTarget(argv = process.argv.slice(2)) {
   }
 
   const coreIr = resolveCoreIrExe();
-  const baseEnv = coreIr && !process.env.TSFG_CORE_IR_BIN
-    ? { TSFG_CORE_IR_BIN: coreIr }
-    : {};
+  const coreIrDll = resolveCoreIrDll(null);
+  const nativeTsfgcExe = resolveNativeTsfgcExe(null);
+  const repoMjs = path.join(REPO_ROOT, 'tooling', 'tsfgc.mjs');
+  const useNative = requestedCli === 'native' && Boolean(nativeTsfgcExe);
+  const cliExe = useNative ? nativeTsfgcExe : process.execPath;
+  const lldLink = resolveLldLinkExe();
+  const llvmBinDir = lldLink ? path.dirname(lldLink) : null;
+  const llvmObjdump = llvmBinDir ? path.join(llvmBinDir, 'llvm-objdump.exe') : null;
+
+  const baseEnv = {
+    ...(coreIr && !process.env.TSFG_CORE_IR_BIN ? { TSFG_CORE_IR_BIN: coreIr } : {}),
+    ...(coreIrDll && !process.env.TSFG_CORE_IR_DLL ? { TSFG_CORE_IR_DLL: coreIrDll } : {}),
+    ...(resolveFrontendExe() && !process.env.TSFG_FRONTEND_EXE ? { TSFG_FRONTEND_EXE: resolveFrontendExe() } : {}),
+    ...(resolveRuntimeExe() && !process.env.TSFG_RUNTIME_EXE ? { TSFG_RUNTIME_EXE: resolveRuntimeExe() } : {}),
+    ...(resolveVmExe() && !process.env.TSFG_VM_EXE ? { TSFG_VM_EXE: resolveVmExe() } : {}),
+    ...(resolveRuntimeLib() && !process.env.TSFG_RUNTIME_LIB ? { TSFG_RUNTIME_LIB: resolveRuntimeLib() } : {}),
+    ...(lldLink && !process.env.TSFG_LLD_LINK ? { TSFG_LLD_LINK: lldLink } : {}),
+    ...(llvmBinDir && !process.env.TSFG_LOCKED_LLVM ? { TSFG_LOCKED_LLVM: llvmBinDir } : {}),
+    ...(llvmObjdump && existsSync(llvmObjdump) && !process.env.TSFG_LLVM_OBJDUMP ? { TSFG_LLVM_OBJDUMP: llvmObjdump } : {}),
+  };
 
   return {
     isPackagedSdk: false,
-    label: `repo:${REPO_ROOT}`,
+    cliMode: useNative ? 'native' : 'node',
+    label: `repo:${REPO_ROOT} (${useNative ? 'native tsfgc.exe' : 'tsfgc.mjs'})`,
     sdkRoot: REPO_ROOT,
-    tsfgc: path.join(REPO_ROOT, 'tooling', 'tsfgc.mjs'),
+    tsfgc: useNative ? nativeTsfgcExe : repoMjs,
+    nativeTsfgcExe,
+    cliExe,
+    cliArgs(args) {
+      return useNative ? [...args] : [repoMjs, ...args];
+    },
     preludePath: path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'),
     includeDir: path.join(REPO_ROOT, 'include'),
     headerPath: path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'),
     runtimeExe: resolveRuntimeExe(),
+    vmExe: resolveVmExe(),
     runtimeDll: resolveRuntimeDll(),
     runtimeLib: resolveRuntimeLib(),
     runtimeImpLib: resolveRuntimeImpLib(),
