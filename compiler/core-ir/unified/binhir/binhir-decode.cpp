@@ -118,6 +118,21 @@ struct BinHirDecoder {
   std::vector<llvm::StringRef> strings;
   std::vector<uint8_t> usedExpr;
   std::vector<uint8_t> usedStmt;
+  uint64_t decodedItemsBudget = 0;
+  uint64_t decodedBytesBudget = 0;
+
+  static constexpr uint64_t kMaxDecodedItems = 4ULL * 1024ULL * 1024ULL;
+  static constexpr uint64_t kMaxDecodedBytes = 256ULL * 1024ULL * 1024ULL;
+
+  bool consumeBudget(uint64_t items, uint64_t bytes) {
+    if (items > kMaxDecodedItems - decodedItemsBudget ||
+        bytes > kMaxDecodedBytes - decodedBytesBudget) {
+      return fail("decoded payload exceeds amplification budget");
+    }
+    decodedItemsBudget += items;
+    decodedBytesBudget += bytes;
+    return true;
+  }
 
   bool fail(llvm::StringRef msg) {
     if (err.empty()) {
@@ -149,13 +164,14 @@ struct BinHirDecoder {
     if (!sv.present || first > sv.itemCount || count > sv.itemCount - first) {
       return fail("table slice out of bounds");
     }
-    return true;
+    return consumeBudget(count, static_cast<uint64_t>(count) * 8ULL);
   }
 
   bool readStr(uint32_t strId, std::string &out) {
     if (strId >= strings.size()) {
       return fail("string id out of bounds");
     }
+    if (!consumeBudget(1, strings[strId].size())) return false;
     out.assign(strings[strId].data(), strings[strId].size());
     return true;
   }
@@ -307,6 +323,9 @@ struct BinHirDecoder {
       for (uint32_t i = 0; i < rec.args_count; ++i) {
         uint32_t argId = kInvalidId;
         if (!readRec(SECT_EXPR_REFS, rec.args_first + i, argId)) return false;
+        if (argId == kInvalidId) {
+          return fail("null expr reference (kInvalidId) in SECT_EXPR_REFS");
+        }
         std::unique_ptr<HirExpr> argExpr;
         if (!decodeExpr(argId, depth + 1, argExpr)) return false;
         e->args.push_back(std::move(argExpr));
@@ -321,6 +340,9 @@ struct BinHirDecoder {
         if (!readRec(SECT_OBJ_PROPS, rec.props_first + i, pr)) return false;
         HirObjProp op;
         if (!readStr(pr.key_str, op.key)) return false;
+        if (pr.value_expr_id == kInvalidId) {
+          return fail("null value_expr_id (kInvalidId) in SECT_OBJ_PROPS");
+        }
         if (!decodeExpr(pr.value_expr_id, depth + 1, op.value)) return false;
         op.spread = (pr.flags & kObjPropFlagSpread) != 0;
         e->props.push_back(std::move(op));

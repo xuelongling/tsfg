@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+// SPDX-License-Identifier: MIT
 /* Versioned C-ABI for the Unified `libtsfg_core_ir` Compiler Backend (N5). */
 #ifndef TSFG_CORE_IR_H
 #define TSFG_CORE_IR_H

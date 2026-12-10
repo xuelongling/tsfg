@@ -22,6 +22,7 @@
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
 #include "llvm/IR/Module.h"
+#include "c-abi/aot-entry-emit.h"
 #include "llvm/IR/Verifier.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Support/TargetSelect.h"
@@ -36,14 +37,7 @@ namespace tsfg::unified::aot {
 namespace {
 
 void ensureAotX86TargetInitialized() {
-  static std::once_flag once;
-  std::call_once(once, []() {
-    LLVMInitializeX86TargetInfo();
-    LLVMInitializeX86Target();
-    LLVMInitializeX86TargetMC();
-    LLVMInitializeX86AsmPrinter();
-    LLVMInitializeX86AsmParser();
-  });
+  tsfg::unified::cabi::ensureLlvmX86TargetsInitialized();
 }
 
 } // namespace
