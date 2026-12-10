@@ -407,9 +407,12 @@ async function stagePortableToolchain(sdkDir, opts = {}) {
     mkdir(winSdkUmLibDst, { recursive: true }),
   ]);
 
+  const llvmObjdumpExe = path.join(path.dirname(lldLinkExe), 'llvm-objdump.exe');
+
   const copyOps = [
     cp(clangClExe, path.join(llvmBinDstDir, 'clang-cl.exe')),
     cp(lldLinkExe, path.join(llvmBinDstDir, 'lld-link.exe')),
+    ...(existsSync(llvmObjdumpExe) ? [cp(llvmObjdumpExe, path.join(llvmBinDstDir, 'llvm-objdump.exe'))] : []),
     cp(winSdk.msvcInc, msvcIncDstDir, { recursive: true }),
     copyFileList(winSdk.msvcLib, msvcLibDstDir, MSVC_CORE_LIBS, ['libcmt.lib', 'libvcruntime.lib']),
     cp(winSdk.ucrtInc, path.join(winSdkIncDstRoot, 'ucrt'), { recursive: true }),
