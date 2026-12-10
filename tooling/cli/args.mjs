@@ -5,10 +5,12 @@ import { WINDOWS_X64_TARGET } from '../../compiler/tsfg-identity.mjs';
 
 export const HELP_TEXT =
   'Usage: tsfgc <command> [options]\n' +
+  '  init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n' +
   '  build <project-dir> [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]\n' +
   '  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]\n' +
   '  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n' +
   '  bench [filter|file.ts|dir] [--json] [--report <path>] [--iters N] [--warmup W]\n' +
+  '  trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] --out <trace.json>\n' +
   '  inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg|.d.ts>\n' +
   '  lsp              Start JSON-RPC 2.0 tsfg-lsp over stdio\n' +
   '  dap              Start Debug Adapter Protocol tsfg-dap over stdio\n' +
@@ -17,6 +19,7 @@ export const HELP_TEXT =
   '\nExit codes: 0 = ok, 2 = usage / compile / argument / runtime trap or exception failure.\n';
 
 export const SUBCOMMAND_HELP = Object.freeze({
+  init: 'Usage: tsfgc init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n',
   lsp: 'Usage: tsfgc lsp  (JSON-RPC 2.0 Language Server over stdio)\n',
   dap: 'Usage: tsfgc dap  (Debug Adapter Protocol server over stdio)\n',
   service: 'Usage: tsfgc service [--watch <file.ts>] [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n',
@@ -25,6 +28,7 @@ export const SUBCOMMAND_HELP = Object.freeze({
   run: 'Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N]\n',
   aot: 'Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n',
   bench: 'Usage: tsfgc bench [filter|file.ts|dir] [--json] [--report <path>] [--iters N] [--warmup W]\n',
+  trace: 'Usage: tsfgc trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] --out <trace.json>\n',
 });
 
 export function requireOptionValue(cmd, argv, idx) {
@@ -231,9 +235,80 @@ export function parseTsfgcArgs(rawArgs) {
     }
     return { kind: 'bench', benchOpts };
   }
+  if (subcmd === 'init') {
+    const targetDir = rawArgs[1];
+    if (targetDir === '--help' || targetDir === '-h') {
+      return { kind: 'help', text: SUBCOMMAND_HELP.init, exitCode: 0 };
+    }
+    if (!targetDir || targetDir.startsWith('-')) {
+      throw new TypeError('tsfgc init usage: target directory path required');
+    }
+    /** @type {{ targetDir: string, template: string, force: boolean }} */
+    const initOpts = { targetDir, template: 'minimal', force: false };
+    for (let i = 2; i < rawArgs.length; i++) {
+      if (rawArgs[i] === '--template') {
+        initOpts.template = requireOptionValue('init', rawArgs, i);
+        i++;
+      } else if (rawArgs[i] === '--force') {
+        initOpts.force = true;
+      } else if (rawArgs[i] === '--help' || rawArgs[i] === '-h') {
+        return { kind: 'help', text: SUBCOMMAND_HELP.init, exitCode: 0 };
+      } else {
+        throw new TypeError(`tsfgc init usage: unknown option '${rawArgs[i]}'`);
+      }
+    }
+    return { kind: 'init', initOpts };
+  }
+  if (subcmd === 'trace') {
+    const tsFile = rawArgs[1];
+    if (tsFile === '--help' || tsFile === '-h') {
+      return { kind: 'help', text: SUBCOMMAND_HELP.trace, exitCode: 0 };
+    }
+    if (!tsFile || tsFile.startsWith('-')) {
+      throw new TypeError('tsfgc trace usage: .ts entry file path required');
+    }
+    /** @type {{ tsFile: string, tier: string, entry: string, args: string[], fuel?: number, outPath?: string, includeGpu: boolean }} */
+    const traceOpts = { tsFile, tier: 'vm', entry: 'main', args: [], includeGpu: false };
+    for (let i = 2; i < rawArgs.length; i++) {
+      if (rawArgs[i] === '--tier') {
+        const t = requireOptionValue('trace', rawArgs, i);
+        i++;
+        if (t !== 'vm' && t !== 'aot') {
+          throw new TypeError(`tsfgc trace usage: invalid --tier '${t}' (expected 'vm' or 'aot')`);
+        }
+        traceOpts.tier = t;
+      } else if (rawArgs[i] === '--entry') {
+        traceOpts.entry = requireOptionValue('trace', rawArgs, i);
+        i++;
+      } else if (rawArgs[i] === '--args') {
+        traceOpts.args = requireOptionValue('trace', rawArgs, i).split(',').filter(Boolean);
+        i++;
+      } else if (rawArgs[i] === '--fuel') {
+        const rawFuel = requireOptionValue('trace', rawArgs, i);
+        i++;
+        traceOpts.fuel = Number(rawFuel);
+        if (!Number.isFinite(traceOpts.fuel) || traceOpts.fuel < 0) {
+          throw new TypeError(`tsfgc trace usage: invalid --fuel value '${rawFuel}'`);
+        }
+      } else if (rawArgs[i] === '--out') {
+        traceOpts.outPath = path.resolve(requireOptionValue('trace', rawArgs, i));
+        i++;
+      } else if (rawArgs[i] === '--gpu') {
+        traceOpts.includeGpu = true;
+      } else if (rawArgs[i] === '--help' || rawArgs[i] === '-h') {
+        return { kind: 'help', text: SUBCOMMAND_HELP.trace, exitCode: 0 };
+      } else {
+        throw new TypeError(`tsfgc trace usage: unknown option '${rawArgs[i]}'`);
+      }
+    }
+    if (!traceOpts.outPath) {
+      throw new TypeError('tsfgc trace usage: --out <trace.json> is required');
+    }
+    return { kind: 'trace', traceOpts };
+  }
 
   if (subcmd && !subcmd.startsWith('-')) {
-    throw new TypeError(`tsfgc usage: unknown command '${subcmd}'. Available commands: build, run, aot, bench, inspect, lsp, dap, service, version, help`);
+    throw new TypeError(`tsfgc usage: unknown command '${subcmd}'. Available commands: init, build, run, aot, bench, trace, inspect, lsp, dap, service, version, help`);
   }
 
   const options = new Map();
@@ -253,7 +328,7 @@ export function parseTsfgcArgs(rawArgs) {
     options.set(option, value);
   }
   if (!options.has('--ts')) {
-    throw new TypeError('tsfgc usage: --ts <file.ts> or a subcommand (build, run, aot, bench, inspect, lsp, dap, service, version, help) is required');
+    throw new TypeError('tsfgc usage: --ts <file.ts> or a subcommand (init, build, run, aot, bench, trace, inspect, lsp, dap, service, version, help) is required');
   }
   return { kind: 'legacy', options };
 }

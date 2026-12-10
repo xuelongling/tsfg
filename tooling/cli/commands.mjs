@@ -13,6 +13,7 @@ import { startDapStdioServer } from '../debugger/tsfg-dap.mjs';
 import { R09CompilerService } from '../compiler-service/compiler-service.mjs';
 import { TsLiveHotReloadSession } from '../compiler-service/ts-live-hot-reload.mjs';
 import { formatBenchHumanSummary, runBenchSuite } from './cmd-bench.mjs';
+import { runInitCommand, runTraceCommand } from './cmd-init-trace.mjs';
 
 async function writeSidecarReport(reportPath, payload) {
   if (!reportPath) return;
@@ -224,6 +225,16 @@ export async function runTsfgcCommand(parsed) {
       } else {
         process.stdout.write(formatBenchHumanSummary(report));
       }
+      return exitCode;
+    }
+    case 'init': {
+      const result = await runInitCommand(parsed.initOpts);
+      process.stdout.write(JSON.stringify(result) + '\n');
+      return 0;
+    }
+    case 'trace': {
+      const { summary, exitCode } = await runTraceCommand(parsed.traceOpts);
+      process.stdout.write(JSON.stringify(summary) + '\n');
       return exitCode;
     }
     case 'legacy': {

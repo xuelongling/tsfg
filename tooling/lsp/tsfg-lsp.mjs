@@ -372,6 +372,65 @@ function makeAmbientDeclarationTwin(dtsText) {
     .replace(/^(\s*)declare\s+(interface|type)\s+/gm, '$1$2 ');
 }
 
+function collectCallableSymbols(symbols, out = []) {
+  for (const sym of symbols ?? []) {
+    if (!sym || typeof sym !== 'object') continue;
+    // LSP SymbolKind: 12 = Function, 6 = Method
+    if (sym.kind === 12 || sym.kind === 6) {
+      out.push(sym);
+    }
+    if (Array.isArray(sym.children) && sym.children.length > 0) {
+      collectCallableSymbols(sym.children, out);
+    }
+  }
+  return out;
+}
+
+function rangesOverlap(a, b) {
+  if (!a?.start || !a?.end || !b?.start || !b?.end) return false;
+  if (a.end.line < b.start.line || b.end.line < a.start.line) return false;
+  return true;
+}
+
+function buildCodeLensItem(doc, sym, hoverText) {
+  const effMatch = typeof hoverText === 'string' ? hoverText.match(/(?:^|\n)Effects:\s*([^\n]+)/i) : null;
+  const effectsSummary = effMatch ? effMatch[1].trim() : 'pure';
+  const isGpuKernel = typeof hoverText === 'string' && /@gpu_kernel\b/.test(hoverText);
+  const isEcsSystem = typeof hoverText === 'string' && /@system\b/.test(hoverText);
+
+  const hotReloadDiags = (doc.diagnostics ?? []).filter((d) => {
+    const code = String(d?.code ?? '');
+    if (!code.startsWith('r09-hot-reload')) return false;
+    return rangesOverlap(d.range, sym.range) || String(d.message ?? '').includes(sym.name);
+  });
+
+  const hotReloadCompatible = hotReloadDiags.length === 0;
+  let hotReloadStatus = 'hot-reload: compatible';
+  if (!hotReloadCompatible) {
+    const codes = [...new Set(hotReloadDiags.map((d) => String(d.code)))].join(', ');
+    hotReloadStatus = `hot-reload: incompatible (${codes})`;
+  } else if (isGpuKernel) {
+    hotReloadStatus = 'hot-reload: gpu-pipeline';
+  } else if (isEcsSystem) {
+    hotReloadStatus = 'hot-reload: compatible (ecs-system)';
+  }
+
+  return {
+    range: sym.range,
+    command: {
+      title: `tsfg effects: ${effectsSummary} | ${hotReloadStatus}`,
+      command: 'tsfg.inspectBytecode',
+      arguments: [doc.uri, sym.name],
+    },
+    data: {
+      symbol: sym.name,
+      effectsSummary,
+      hotReloadCompatible,
+      hotReloadStatus,
+    },
+  };
+}
+
 export class TsfgLspServer {
   constructor(opts = {}) {
     this.frontendExe = resolveFrontendExe(opts.frontendExe);
@@ -682,6 +741,7 @@ export class TsfgLspServer {
           jsonrpc: '2.0',
           result: {
             capabilities: {
+              codeLensProvider: { resolveProvider: false },
               completionProvider: { triggerCharacters: ['@', '.', '<'] },
               definitionProvider: true,
               documentSymbolProvider: true,
@@ -738,6 +798,31 @@ export class TsfgLspServer {
       return life.reply;
     }
 
+    if (msg.method === 'textDocument/codeLens') {
+      const doc = this.documents.get(msg.params?.textDocument?.uri);
+      if (!doc) return { id: msg.id, jsonrpc: '2.0', result: [] };
+      const bridge = this._ensureBridge();
+      const files = this._buildFilesMap();
+      const symResp = bridge.requestSync({ action: 'documentSymbol', file: doc.vpath, files });
+      if (symResp?.status === 'error') {
+        return { id: msg.id, jsonrpc: '2.0', result: [] };
+      }
+      const callables = collectCallableSymbols(symResp?.symbols ?? []);
+      const lenses = [];
+      for (const sym of callables) {
+        const pos = sym.selectionRange?.start ?? sym.range?.start ?? { line: 0, character: 0 };
+        const hovResp = bridge.requestSync({
+          action: 'hover',
+          file: doc.vpath,
+          files,
+          line: pos.line,
+          character: pos.character,
+        });
+        lenses.push(buildCodeLensItem(doc, sym, hovResp?.hover?.contents ?? ''));
+      }
+      return { id: msg.id, jsonrpc: '2.0', result: lenses };
+    }
+
     const plan = this._buildBackendPayload(msg);
     if (!plan) {
       return {
@@ -768,6 +853,31 @@ export class TsfgLspServer {
       if (life.handled) {
         if (life.shutdown) await this.closeAsync();
         return life.reply;
+      }
+
+      if (msg.method === 'textDocument/codeLens') {
+        const doc = this.documents.get(msg.params?.textDocument?.uri);
+        if (!doc) return { id: msg.id, jsonrpc: '2.0', result: [] };
+        const bridge = this._ensureBridge();
+        const files = this._buildFilesMap();
+        const symResp = await bridge.requestAsync({ action: 'documentSymbol', file: doc.vpath, files });
+        if (symResp?.status === 'error') {
+          return { id: msg.id, jsonrpc: '2.0', result: [] };
+        }
+        const callables = collectCallableSymbols(symResp?.symbols ?? []);
+        const lenses = [];
+        for (const sym of callables) {
+          const pos = sym.selectionRange?.start ?? sym.range?.start ?? { line: 0, character: 0 };
+          const hovResp = await bridge.requestAsync({
+            action: 'hover',
+            file: doc.vpath,
+            files,
+            line: pos.line,
+            character: pos.character,
+          });
+          lenses.push(buildCodeLensItem(doc, sym, hovResp?.hover?.contents ?? ''));
+        }
+        return { id: msg.id, jsonrpc: '2.0', result: lenses };
       }
 
       const plan = this._buildBackendPayload(msg);
