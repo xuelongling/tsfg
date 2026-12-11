@@ -1,0 +1,9 @@
+{
+  "name": "consumer",
+  "version": "0.1.0",
+  "entries": ["src/use.ts"],
+  "entryFunction": "main",
+  "dependencies": [
+    { "name": "demo", "path": "../out-build/demo.tpkg" }
+  ]
+}

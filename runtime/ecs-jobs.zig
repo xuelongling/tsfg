@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: MIT
+//! R10 Production ECS Archetype/Chunk Column Storage, Persistent Work-Stealing Thread Pool,
+//! Dynamic Schema-Driven SoA ECS World, Static Conflict-Graph Scheduler, and Batch SIMD
+//! Query Interpreter (Zero Compiler Dependency).
+//!
+//! Top-level facade re-exporting all public ECS & job-system symbols from `runtime/ecs/`.
+pub const legacy_world = @import("ecs/legacy-world.zig");
+pub const archetype_storage = @import("ecs/archetype-storage.zig");
+pub const tweak_tx = @import("ecs/tweak-tx.zig");
+pub const work_stealing_pool = @import("ecs/work-stealing-pool.zig");
+pub const isa_dispatch = @import("ecs/isa-dispatch.zig");
+pub const query_filters = @import("ecs/query-filters.zig");
+pub const command_buffer = @import("ecs/command-buffer.zig");
+pub const query_engine = @import("ecs/query-engine.zig");
+
+// Core types & legacy fixed-schema ECS world
+pub const EcsError = legacy_world.EcsError;
+pub const EntityHandle = legacy_world.EntityHandle;
+pub const CompMask = legacy_world.CompMask;
+pub const COMP_POS = legacy_world.COMP_POS;
+pub const COMP_VEL = legacy_world.COMP_VEL;
+pub const COMP_TAG = legacy_world.COMP_TAG;
+pub const Position = legacy_world.Position;
+pub const Velocity = legacy_world.Velocity;
+pub const Tag = legacy_world.Tag;
+pub const CHUNK_CAP = legacy_world.CHUNK_CAP;
+pub const Chunk = legacy_world.Chunk;
+pub const EcsWorld = legacy_world.EcsWorld;
+
+// Dynamic schema-driven SoA ECS world
+pub const ComponentFieldKind = archetype_storage.ComponentFieldKind;
+pub const FieldValue = archetype_storage.FieldValue;
+pub const ComponentFieldInit = archetype_storage.ComponentFieldInit;
+pub const ComponentFieldSpec = archetype_storage.ComponentFieldSpec;
+pub const ComponentSchema = archetype_storage.ComponentSchema;
+pub const DynamicComponentDesc = archetype_storage.DynamicComponentDesc;
+pub const DynamicColumn = archetype_storage.DynamicColumn;
+pub const DynamicChunk = archetype_storage.DynamicChunk;
+pub const DynamicEcsWorld = archetype_storage.DynamicEcsWorld;
+pub const TweakRawValue = tweak_tx.TweakRawValue;
+pub const ComponentFieldTweak = tweak_tx.ComponentFieldTweak;
+pub const TweakTxStats = tweak_tx.TweakTxStats;
+pub const tweakErrorCode = tweak_tx.tweakErrorCode;
+pub const coerceTweakValue = tweak_tx.coerceTweakValue;
+
+// Persistent work-stealing thread pool & job system
+pub const DEFAULT_WORKER_SCRATCH_BYTES = work_stealing_pool.DEFAULT_WORKER_SCRATCH_BYTES;
+pub const WorkerValueArena = work_stealing_pool.ValueArena;
+pub const CancelToken = work_stealing_pool.CancelToken;
+pub const JobStats = work_stealing_pool.JobStats;
+pub const PersistentThreadPool = work_stealing_pool.PersistentThreadPool;
+pub const WorkStealingJobSystem = work_stealing_pool.WorkStealingJobSystem;
+
+// Batch SIMD query interpreter & static conflict-graph scheduler
+pub const BatchExecOutcome = query_engine.BatchExecOutcome;
+pub const runScalarIntegrateChunk = query_engine.runScalarIntegrateChunk;
+pub const runBatchSimdIntegrateChunk = query_engine.runBatchSimdIntegrateChunk;
+pub const runBatchSimdCheckedDivI32 = query_engine.runBatchSimdCheckedDivI32;
+pub const AccessMode = query_engine.AccessMode;
+pub const ColumnAccess = query_engine.ColumnAccess;
+pub const FieldRef = query_engine.FieldRef;
+pub const ChunkBatchOpKind = query_engine.ChunkBatchOpKind;
+pub const ChunkBatchOp = query_engine.ChunkBatchOp;
+pub const ChunkKernelCtx = query_engine.ChunkKernelCtx;
+pub const ChunkCallbackFn = query_engine.ChunkCallbackFn;
+pub const NativeScaleAdd1DFn = query_engine.NativeScaleAdd1DFn;
+pub const NativeIntegrate2DFn = query_engine.NativeIntegrate2DFn;
+pub const NativeGenericSoaFn = query_engine.NativeGenericSoaFn;
+pub const SystemKernel = query_engine.SystemKernel;
+pub const SystemDesc = query_engine.SystemDesc;
+pub const SystemConflictEdge = query_engine.SystemConflictEdge;
+pub const SystemSchedule = query_engine.SystemSchedule;
+pub const ScheduleStats = query_engine.ScheduleStats;
+pub const buildConflictGraphSchedule = query_engine.buildConflictGraphSchedule;
+pub const executeChunkBatchOps = query_engine.executeChunkBatchOps;
+pub const executeSchedule = query_engine.executeSchedule;
+
+// E5 query filters, change-tick tracking, and deterministic CommandBuffer
+pub const QueryFilter = query_filters.QueryFilter;
+pub const FilteredQueryStats = query_filters.FilteredQueryStats;
+pub const queryFilteredChunks = query_filters.queryFilteredChunks;
+pub const SystemTickTracker = query_filters.SystemTickTracker;
+pub const parseFilterComponentIdsJson = query_filters.parseFilterComponentIdsJson;
+pub const PENDING_HANDLE_GENERATION = command_buffer.PENDING_HANDLE_GENERATION;
+pub const CommandKey = command_buffer.CommandKey;
+pub const CommandKind = command_buffer.CommandKind;
+pub const ComponentPayload = command_buffer.ComponentPayload;
+pub const CommandReplayStats = command_buffer.CommandReplayStats;
+pub const WorkerCommandBuffer = command_buffer.WorkerCommandBuffer;
+pub const ChunkCommandRecorder = command_buffer.ChunkCommandRecorder;
+pub const WaveCommandQueue = command_buffer.WaveCommandQueue;
+pub const computeWorldStateDigest = command_buffer.computeWorldStateDigest;
+pub const formatDigestHex = command_buffer.formatDigestHex;
+pub const countSoaPackedMismatches = command_buffer.countSoaPackedMismatches;
+
+pub const IsaTier = isa_dispatch.IsaTier;
+pub const IsaProbeResult = isa_dispatch.IsaProbeResult;
+pub const ResolvedKernelSymbol = isa_dispatch.ResolvedKernelSymbol;
+pub const DualIsaKernelPair = isa_dispatch.DualIsaKernelPair;
+pub const probeHostIsa = isa_dispatch.probeHostIsa;
+pub const activeIsa = isa_dispatch.activeIsa;
+pub const refreshActiveIsa = isa_dispatch.refreshActiveIsa;
+pub const selectIsaForEnv = isa_dispatch.selectIsaForEnv;
+pub const resolveKernelSymbol = isa_dispatch.resolveKernelSymbol;
+pub const resolveKernelSymbolForIsa = isa_dispatch.resolveKernelSymbolForIsa;
+
+test {
+    _ = @import("ecs/isa-dispatch.zig");
+    _ = @import("ecs/tests.zig");
+    _ = @import("ecs/tests-e5.zig");
+}

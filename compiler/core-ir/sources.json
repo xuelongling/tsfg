@@ -1,0 +1,79 @@
+{
+  "common": {
+    "sources": [
+      "c-abi/aot-entry-emit.cpp",
+      "c-abi/aot-shim-emit.cpp",
+      "c-abi/core-ir-context.cpp",
+      "unified-bytecode.cpp",
+      "unified-hir.cpp",
+      "unified-mlir-aot.cpp",
+      "unified-pipeline.cpp",
+      "unified-spirv.cpp",
+      "unified-verify.cpp",
+      "unified/aot/aot-array-ops.cpp",
+      "unified/aot/aot-bounds-elision.cpp",
+      "unified/aot/aot-cast-arith.cpp",
+      "unified/aot/aot-control-exc.cpp",
+      "unified/aot/aot-ecs-kernels.cpp",
+      "unified/aot/aot-expr-ops.cpp",
+      "unified/aot/aot-llvm-emit.cpp",
+      "unified/aot/aot-loop-simd.cpp",
+      "unified/aot/aot-module-ctx.cpp",
+      "unified/aot/aot-shadow-frame.cpp",
+      "unified/aot/aot-stdlib-calls.cpp",
+      "unified/aot/aot-vec-scratch.cpp",
+      "unified/binhir/binhir-decode.cpp",
+      "unified/bytecode/bc-builder.cpp",
+      "unified/bytecode/bc-encode-tbc.cpp",
+      "unified/bytecode/bc-lower-array.cpp",
+      "unified/bytecode/bc-lower-builtins.cpp",
+      "unified/bytecode/bc-lower-expr.cpp",
+      "unified/bytecode/bc-lower-stmt.cpp",
+      "unified/bytecode/bc-lower-vec-scratch.cpp",
+      "unified/ecs-v2-verify.cpp",
+      "unified/spirv/spirv-shared-atomics.cpp",
+      "unified/verify-scratch-vec.cpp"
+    ],
+    "headers": [
+      "c-abi/aot-entry-emit.h",
+      "c-abi/core-ir-context.h",
+      "unified-bytecode.h",
+      "unified-hir.h",
+      "unified-mlir-aot.h",
+      "unified-pipeline.h",
+      "unified-spirv.h",
+      "unified-verify.h",
+      "unified/aot/aot-bounds-elision.h",
+      "unified/aot/aot-dialect.h",
+      "unified/aot/aot-loop-simd.h",
+      "unified/aot/aot-module-ctx.h",
+      "unified/aot/aot-vec-scratch.h",
+      "unified/binhir/binhir-decode.h",
+      "unified/binhir/binhir-format.h",
+      "unified/bytecode/bc-builder.h",
+      "unified/bytecode/bc-lower-vec-scratch.h",
+      "unified/ecs-v2-verify.h",
+      "unified/spirv/spirv-shared-atomics.h",
+      "unified/verify-scratch-vec.h"
+    ],
+    "externalHeaders": [
+      "include/tsfg_core_ir.h"
+    ]
+  },
+  "cabi": {
+    "sources": [
+      "c-abi/core-ir-c-abi.cpp"
+    ],
+    "headers": [],
+    "externalHeaders": [
+      "include/tsfg_core_ir.h"
+    ]
+  },
+  "native": {
+    "sources": [
+      "main.cpp"
+    ],
+    "headers": [],
+    "externalHeaders": []
+  }
+}

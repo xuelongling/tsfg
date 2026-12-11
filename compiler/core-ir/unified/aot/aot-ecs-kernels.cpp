@@ -1,0 +1,662 @@
+// SPDX-License-Identifier: MIT
+// Pure-Value `@system` SoA Kernel Lowering and Dual-ISA (`x86-64-v2` + `AVX2` without FMA)
+// Entry Point Emission with Proven LLVM `noalias` / `readonly` & Scoped Alias Metadata.
+#include "aot-loop-simd.h"
+#include "aot-module-ctx.h"
+
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Attributes.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/MDBuilder.h"
+#include "llvm/IR/Module.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+
+#include <cstring>
+#include <map>
+
+namespace tsfg::unified::aot {
+
+namespace {
+
+llvm::Type *scalarLlvmType(llvm::LLVMContext &ctx, llvm::StringRef ty) {
+  if (ty == "f32") return llvm::Type::getFloatTy(ctx);
+  if (ty == "f64" || ty == "number") return llvm::Type::getDoubleTy(ctx);
+  if (ty == "i32" || ty == "u32") return llvm::Type::getInt32Ty(ctx);
+  if (ty == "i64" || ty == "u64" || ty == "isize" || ty == "usize") {
+    return llvm::Type::getInt64Ty(ctx);
+  }
+  if (ty == "i16" || ty == "u16") return llvm::Type::getInt16Ty(ctx);
+  if (ty == "i8" || ty == "u8" || ty == "bool" || ty == "boolean") {
+    return llvm::Type::getInt8Ty(ctx);
+  }
+  return nullptr;
+}
+
+unsigned scalarAlignBytes(llvm::StringRef ty) {
+  if (ty == "f64" || ty == "number" || ty == "i64" || ty == "u64" ||
+      ty == "isize" || ty == "usize") {
+    return 8;
+  }
+  if (ty == "f32" || ty == "i32" || ty == "u32") return 4;
+  if (ty == "i16" || ty == "u16") return 2;
+  return 1;
+}
+
+bool isUnsignedScalarType(llvm::StringRef ty) {
+  return ty == "u8" || ty == "u16" || ty == "u32" || ty == "u64" ||
+         ty == "usize" || ty == "bool" || ty == "boolean";
+}
+
+bool isFloatTypeName(llvm::StringRef ty) {
+  return ty == "f32" || ty == "f64" || ty == "number";
+}
+
+void stampStrictIsaAttrs(llvm::Function &f, const char *features, bool optNone) {
+  f.addFnAttr("target-cpu", kIsaCpuBaseline);
+  f.addFnAttr("target-features", features);
+  f.addFnAttr("no-trapping-math", "true");
+  f.addFnAttr("fp-contract", "off");
+  if (optNone) {
+    f.addFnAttr(llvm::Attribute::OptimizeNone);
+    f.addFnAttr(llvm::Attribute::NoInline);
+  }
+}
+
+struct SoaColBinding {
+  llvm::Argument *arg = nullptr;
+  llvm::Type *elemTy = nullptr;
+  unsigned align = 4;
+  std::string scalarType;
+  bool isWrite = false;
+  llvm::MDNode *scopeList = nullptr;
+  llvm::MDNode *noAliasList = nullptr;
+};
+
+struct EcsSoaLowerCtx {
+  llvm::LLVMContext &ctx;
+  llvm::IRBuilder<> &ir;
+  llvm::Function *fn = nullptr;
+  llvm::BasicBlock *trapExit = nullptr;
+  llvm::Value *curRowIdx = nullptr;
+  bool canTrap = false;
+
+  std::map<std::string, size_t> iterVarToAccessIdx;
+  std::map<std::pair<size_t, std::string>, size_t> fieldToColIdx;
+  std::map<std::pair<size_t, int32_t>, size_t> fieldIdxToColIdx;
+  std::vector<SoaColBinding> cols;
+  std::map<std::string, std::pair<llvm::Value *, std::string>> scalarEnv;
+  std::map<std::string, std::pair<llvm::AllocaInst *, std::string>> localVars;
+
+  void attachAliasMd(llvm::Instruction *memInst, const SoaColBinding &col) {
+    if (col.scopeList) memInst->setMetadata(llvm::LLVMContext::MD_alias_scope, col.scopeList);
+    if (col.noAliasList) memInst->setMetadata(llvm::LLVMContext::MD_noalias, col.noAliasList);
+  }
+
+  llvm::Value *convertValue(llvm::Value *v, llvm::StringRef fromTy, llvm::StringRef toTy,
+                            llvm::StringRef convKind = "") {
+    if (!v || toTy.empty()) return v;
+    llvm::Type *dstTy = scalarLlvmType(ctx, toTy);
+    if (!dstTy) return nullptr;
+    if (convKind == "reinterpret") {
+      if (fromTy == "bool" || fromTy == "boolean" || toTy == "bool" || toTy == "boolean") {
+        return nullptr;
+      }
+      if (v->getType()->getPrimitiveSizeInBits() != dstTy->getPrimitiveSizeInBits()) {
+        return nullptr;
+      }
+      if (v->getType() == dstTy) return v;
+      return ir.CreateBitCast(v, dstTy);
+    }
+    if (fromTy == toTy && v->getType() == dstTy) return v;
+    bool srcF = v->getType()->isFloatingPointTy();
+    bool dstF = dstTy->isFloatingPointTy();
+    bool isChecked = (convKind == "checked");
+    if (!convKind.empty() && convKind != "checked" && convKind != "wrap" && convKind != "widen") {
+      return nullptr;
+    }
+    if (srcF && dstF) {
+      if (v->getType()->getPrimitiveSizeInBits() == dstTy->getPrimitiveSizeInBits()) return v;
+      if (v->getType()->getPrimitiveSizeInBits() < dstTy->getPrimitiveSizeInBits()) {
+        return ir.CreateFPExt(v, dstTy);
+      }
+      // Checked f64->f32 must trap on finite overflow to +/-Inf; bail out to standard lowering.
+      if (isChecked) return nullptr;
+      return ir.CreateFPTrunc(v, dstTy);
+    }
+    if (!srcF && dstF) {
+      return isUnsignedScalarType(fromTy) ? ir.CreateUIToFP(v, dstTy) : ir.CreateSIToFP(v, dstTy);
+    }
+    if (srcF && !dstF) {
+      // Float-to-int requires NaN/range trap or saturation checks; bail out to standard lowering.
+      return nullptr;
+    }
+    unsigned srcBits = v->getType()->getIntegerBitWidth();
+    unsigned dstBits = dstTy->getIntegerBitWidth();
+    bool srcU = isUnsignedScalarType(fromTy);
+    bool dstU = isUnsignedScalarType(toTy);
+    if (isChecked) {
+      // Only allow guaranteed-lossless integer widening when `checked`.
+      if (srcBits < dstBits && (srcU == dstU || (srcU && !dstU))) {
+        return srcU ? ir.CreateZExt(v, dstTy) : ir.CreateSExt(v, dstTy);
+      }
+      if (srcBits == dstBits && srcU == dstU) return v;
+      return nullptr;
+    }
+    if (srcBits < dstBits) {
+      return srcU ? ir.CreateZExt(v, dstTy) : ir.CreateSExt(v, dstTy);
+    }
+    if (srcBits > dstBits) {
+      return ir.CreateTrunc(v, dstTy);
+    }
+    return v;
+  }
+
+  bool lookupColForProp(const HirExpr *e, size_t &colOut) const {
+    if (!e || !e->receiver || e->receiver->kind != "local") return false;
+    auto ait = iterVarToAccessIdx.find(e->receiver->name);
+    if (ait == iterVarToAccessIdx.end()) return false;
+    if (!e->name.empty()) {
+      auto fit = fieldToColIdx.find({ait->second, e->name});
+      if (fit != fieldToColIdx.end()) {
+        colOut = fit->second;
+        return true;
+      }
+    }
+    auto iit = fieldIdxToColIdx.find({ait->second, e->fieldIndex});
+    if (iit != fieldIdxToColIdx.end()) {
+      colOut = iit->second;
+      return true;
+    }
+    return false;
+  }
+
+  llvm::Value *loadColumnAtRow(size_t colIdx) {
+    const auto &col = cols[colIdx];
+    llvm::Value *idx64 = ir.CreateSExt(curRowIdx, ir.getInt64Ty());
+    llvm::Value *gep = ir.CreateInBoundsGEP(col.elemTy, col.arg, idx64);
+    auto *ld = ir.CreateAlignedLoad(col.elemTy, gep, llvm::Align(col.align));
+    attachAliasMd(ld, col);
+    return ld;
+  }
+
+  bool storeColumnAtRow(size_t colIdx, llvm::Value *val, llvm::StringRef valTy) {
+    const auto &col = cols[colIdx];
+    if (!col.isWrite) return false;
+    llvm::Value *casted = convertValue(val, valTy, col.scalarType);
+    if (!casted || casted->getType() != col.elemTy) return false;
+    llvm::Value *idx64 = ir.CreateSExt(curRowIdx, ir.getInt64Ty());
+    llvm::Value *gep = ir.CreateInBoundsGEP(col.elemTy, col.arg, idx64);
+    auto *st = ir.CreateAlignedStore(casted, gep, llvm::Align(col.align));
+    attachAliasMd(st, col);
+    return true;
+  }
+
+  bool lowerExpr(const HirExpr *e, llvm::Value *&valOut, std::string &tyOut) {
+    if (!e) return false;
+    tyOut = e->type;
+    if (e->kind == "float_lit") {
+      if (e->type == "f32") {
+        uint32_t bits = parseFloat32Bits(*e);
+        float fv = 0.0f;
+        std::memcpy(&fv, &bits, sizeof(fv));
+        valOut = llvm::ConstantFP::get(ir.getFloatTy(), fv);
+        tyOut = "f32";
+        return true;
+      }
+      uint64_t bits = parseFloat64Bits(*e);
+      double dv = 0.0;
+      std::memcpy(&dv, &bits, sizeof(dv));
+      valOut = llvm::ConstantFP::get(ir.getDoubleTy(), dv);
+      tyOut = "f64";
+      return true;
+    }
+    if (e->kind == "int_lit") {
+      std::string t = e->type.empty() ? "i32" : e->type;
+      llvm::Type *lt = scalarLlvmType(ctx, t);
+      if (!lt) return false;
+      if (lt->isFloatingPointTy()) {
+        double dv = static_cast<double>(parseInt64Val(e->intVal));
+        valOut = (t == "f32") ? llvm::ConstantFP::get(ir.getFloatTy(), static_cast<float>(dv))
+                              : llvm::ConstantFP::get(ir.getDoubleTy(), dv);
+      } else {
+        uint64_t u = isUnsignedScalarType(t) ? parseUint64Val(e->intVal)
+                                             : static_cast<uint64_t>(parseInt64Val(e->intVal));
+        valOut = llvm::ConstantInt::get(lt, u, !isUnsignedScalarType(t));
+      }
+      tyOut = t;
+      return true;
+    }
+    if (e->kind == "bool_lit") {
+      valOut = llvm::ConstantInt::get(ir.getInt8Ty(), e->boolVal ? 1 : 0);
+      tyOut = "bool";
+      return true;
+    }
+    if (e->kind == "local") {
+      auto lit = localVars.find(e->name);
+      if (lit != localVars.end()) {
+        valOut = ir.CreateLoad(lit->second.first->getAllocatedType(), lit->second.first);
+        tyOut = lit->second.second;
+        return true;
+      }
+      auto sit = scalarEnv.find(e->name);
+      if (sit != scalarEnv.end()) {
+        valOut = sit->second.first;
+        tyOut = sit->second.second;
+        return true;
+      }
+      return false;
+    }
+    if (e->kind == "prop_get") {
+      size_t colIdx = 0;
+      if (!lookupColForProp(e, colIdx)) return false;
+      valOut = loadColumnAtRow(colIdx);
+      tyOut = cols[colIdx].scalarType;
+      return true;
+    }
+    if (e->kind == "prop_set") {
+      size_t colIdx = 0;
+      if (!lookupColForProp(e, colIdx)) return false;
+      llvm::Value *rv = nullptr;
+      std::string rTy;
+      if (!lowerExpr(e->right.get(), rv, rTy)) return false;
+      llvm::Value *finalV = rv;
+      std::string finalTy = cols[colIdx].scalarType;
+      if (!e->op.empty() && e->op != "=") {
+        llvm::Value *curV = loadColumnAtRow(colIdx);
+        std::string binOp = e->op.substr(0, e->op.size() - 1);
+        if (!emitBinaryScalar(binOp, finalTy, curV, finalTy, rv, rTy, finalV)) return false;
+      }
+      if (!storeColumnAtRow(colIdx, finalV, finalTy)) return false;
+      valOut = convertValue(finalV, finalTy, cols[colIdx].scalarType);
+      tyOut = cols[colIdx].scalarType;
+      return true;
+    }
+    if (e->kind == "assign" && e->left && e->left->kind == "local") {
+      auto lit = localVars.find(e->left->name);
+      if (lit == localVars.end()) return false;
+      llvm::Value *rv = nullptr;
+      std::string rTy;
+      if (!lowerExpr(e->right.get(), rv, rTy)) return false;
+      llvm::Value *finalV = rv;
+      if (!e->op.empty() && e->op != "=") {
+        llvm::Value *curV = ir.CreateLoad(lit->second.first->getAllocatedType(), lit->second.first);
+        std::string binOp = e->op.substr(0, e->op.size() - 1);
+        if (!emitBinaryScalar(binOp, lit->second.second, curV, lit->second.second, rv, rTy, finalV)) {
+          return false;
+        }
+      }
+      llvm::Value *casted = convertValue(finalV, rTy, lit->second.second);
+      if (!casted) return false;
+      ir.CreateStore(casted, lit->second.first);
+      valOut = casted;
+      tyOut = lit->second.second;
+      return true;
+    }
+    if (e->kind == "unary") {
+      llvm::Value *lv = nullptr;
+      std::string lTy;
+      if (!lowerExpr(e->left.get(), lv, lTy)) return false;
+      if (e->op == "+") { valOut = lv; tyOut = lTy; return true; }
+      if (e->op == "-") {
+        valOut = lv->getType()->isFloatingPointTy() ? ir.CreateFNeg(lv) : ir.CreateNeg(lv);
+        tyOut = lTy;
+        return true;
+      }
+      if (e->op == "~" && lv->getType()->isIntegerTy()) {
+        valOut = ir.CreateNot(lv);
+        tyOut = lTy;
+        return true;
+      }
+      if (e->op == "!") {
+        llvm::Value *isZero = lv->getType()->isFloatingPointTy()
+                                  ? ir.CreateFCmpUEQ(lv, llvm::ConstantFP::get(lv->getType(), 0.0))
+                                  : ir.CreateICmpEQ(lv, llvm::ConstantInt::get(lv->getType(), 0));
+        valOut = ir.CreateZExt(isZero, ir.getInt8Ty());
+        tyOut = "bool";
+        return true;
+      }
+      return false;
+    }
+    if (e->kind == "convert" || e->kind == "cast") {
+      llvm::Value *lv = nullptr;
+      std::string lTy;
+      if (!lowerExpr(e->left.get(), lv, lTy)) return false;
+      llvm::Value *cv = convertValue(lv, lTy, e->type, e->convKind);
+      if (!cv) return false;
+      valOut = cv;
+      tyOut = e->type;
+      return true;
+    }
+    if (e->kind == "binary") {
+      llvm::Value *lv = nullptr;
+      llvm::Value *rv = nullptr;
+      std::string lTy, rTy;
+      if (!lowerExpr(e->left.get(), lv, lTy) || !lowerExpr(e->right.get(), rv, rTy)) return false;
+      bool isCmp = (e->op == "<" || e->op == "<=" || e->op == ">" || e->op == ">=" ||
+                    e->op == "===" || e->op == "!==");
+      std::string opTy = e->type;
+      if (isCmp) {
+        opTy = isFloatTypeName(lTy) || isFloatTypeName(rTy)
+                   ? ((lTy == "f64" || rTy == "f64") ? "f64" : "f32")
+                   : lTy;
+      }
+      if (!emitBinaryScalar(e->op, opTy, lv, lTy, rv, rTy, valOut)) return false;
+      tyOut = isCmp ? "bool" : opTy;
+      return true;
+    }
+    if (e->kind == "ternary" && e->cond && e->thenExpr && e->elseExpr) {
+      llvm::Value *cv = nullptr;
+      llvm::Value *tv = nullptr;
+      llvm::Value *fv = nullptr;
+      std::string cTy, tTy, fTy;
+      if (!lowerExpr(e->cond.get(), cv, cTy) || !lowerExpr(e->thenExpr.get(), tv, tTy) ||
+          !lowerExpr(e->elseExpr.get(), fv, fTy)) {
+        return false;
+      }
+      llvm::Value *condI1 = nullptr;
+      if (cv->getType()->isIntegerTy(1)) {
+        condI1 = cv;
+      } else if (cv->getType()->isFloatingPointTy()) {
+        condI1 = ir.CreateFCmpONE(cv, llvm::ConstantFP::get(cv->getType(), 0.0));
+      } else if (cv->getType()->isIntegerTy()) {
+        condI1 = ir.CreateICmpNE(cv, llvm::ConstantInt::get(cv->getType(), 0));
+      } else {
+        return false;
+      }
+      std::string resTy = e->type.empty() ? tTy : e->type;
+      llvm::Value *tc = convertValue(tv, tTy, resTy);
+      llvm::Value *fc = convertValue(fv, fTy, resTy);
+      if (!tc || !fc || tc->getType() != fc->getType()) return false;
+      valOut = ir.CreateSelect(condI1, tc, fc);
+      tyOut = resTy;
+      return true;
+    }
+    return false;
+  }
+
+  bool emitBinaryScalar(llvm::StringRef op, llvm::StringRef opTy, llvm::Value *lv,
+                        llvm::StringRef lTy, llvm::Value *rv, llvm::StringRef rTy,
+                        llvm::Value *&out) {
+    llvm::Value *l = convertValue(lv, lTy, opTy);
+    llvm::Value *r = convertValue(rv, rTy, opTy);
+    if (!l || !r || l->getType() != r->getType()) return false;
+    if (l->getType()->isFloatingPointTy()) {
+      if (op == "+") { out = ir.CreateFAdd(l, r); return true; }
+      if (op == "-") { out = ir.CreateFSub(l, r); return true; }
+      if (op == "*") { out = ir.CreateFMul(l, r); return true; }
+      if (op == "/") { out = ir.CreateFDiv(l, r); return true; }
+      if (op == "<") { out = ir.CreateZExt(ir.CreateFCmpOLT(l, r), ir.getInt8Ty()); return true; }
+      if (op == "<=") { out = ir.CreateZExt(ir.CreateFCmpOLE(l, r), ir.getInt8Ty()); return true; }
+      if (op == ">") { out = ir.CreateZExt(ir.CreateFCmpOGT(l, r), ir.getInt8Ty()); return true; }
+      if (op == ">=") { out = ir.CreateZExt(ir.CreateFCmpOGE(l, r), ir.getInt8Ty()); return true; }
+      if (op == "===") { out = ir.CreateZExt(ir.CreateFCmpOEQ(l, r), ir.getInt8Ty()); return true; }
+      if (op == "!==") { out = ir.CreateZExt(ir.CreateFCmpUNE(l, r), ir.getInt8Ty()); return true; }
+      return false;
+    }
+    bool isU = isUnsignedScalarType(opTy);
+    if (op == "+") { out = ir.CreateAdd(l, r); return true; }
+    if (op == "-") { out = ir.CreateSub(l, r); return true; }
+    if (op == "*") { out = ir.CreateMul(l, r); return true; }
+    if (op == "&") { out = ir.CreateAnd(l, r); return true; }
+    if (op == "|") { out = ir.CreateOr(l, r); return true; }
+    if (op == "^") { out = ir.CreateXor(l, r); return true; }
+    if (op == "<<" || op == ">>" || op == ">>>") {
+      unsigned bits = l->getType()->getIntegerBitWidth();
+      llvm::Value *amt = ir.CreateAnd(r, llvm::ConstantInt::get(l->getType(), bits - 1));
+      if (op == "<<") { out = ir.CreateShl(l, amt); return true; }
+      if (op == ">>>" || isU) { out = ir.CreateLShr(l, amt); return true; }
+      out = ir.CreateAShr(l, amt);
+      return true;
+    }
+    if (op == "/" || op == "%") {
+      canTrap = true;
+      llvm::Value *zero = llvm::ConstantInt::get(l->getType(), 0);
+      llvm::Value *isZero = ir.CreateICmpEQ(r, zero);
+      llvm::Value *bad = isZero;
+      llvm::Value *isOv = nullptr;
+      if (!isU) {
+        llvm::Value *minVal = llvm::ConstantInt::get(
+            l->getType(), llvm::APInt::getSignedMinValue(l->getType()->getIntegerBitWidth()));
+        llvm::Value *neg1 = llvm::ConstantInt::getSigned(l->getType(), -1);
+        isOv = ir.CreateAnd(ir.CreateICmpEQ(l, minVal), ir.CreateICmpEQ(r, neg1));
+        if (op == "/") bad = ir.CreateOr(isZero, isOv);
+      }
+      auto *okB = llvm::BasicBlock::Create(ctx, "div.ok", fn);
+      ir.CreateCondBr(bad, trapExit, okB);
+      ir.SetInsertPoint(okB);
+      if (op == "/") {
+        out = isU ? ir.CreateUDiv(l, r) : ir.CreateSDiv(l, r);
+      } else if (!isU && isOv) {
+        llvm::Value *safeR = ir.CreateSelect(isOv, llvm::ConstantInt::get(l->getType(), 1), r);
+        out = ir.CreateSelect(isOv, zero, ir.CreateSRem(l, safeR));
+      } else {
+        out = isU ? ir.CreateURem(l, r) : ir.CreateSRem(l, r);
+      }
+      return true;
+    }
+    if (op == "<") { out = ir.CreateZExt(isU ? ir.CreateICmpULT(l, r) : ir.CreateICmpSLT(l, r), ir.getInt8Ty()); return true; }
+    if (op == "<=") { out = ir.CreateZExt(isU ? ir.CreateICmpULE(l, r) : ir.CreateICmpSLE(l, r), ir.getInt8Ty()); return true; }
+    if (op == ">") { out = ir.CreateZExt(isU ? ir.CreateICmpUGT(l, r) : ir.CreateICmpSGT(l, r), ir.getInt8Ty()); return true; }
+    if (op == ">=") { out = ir.CreateZExt(isU ? ir.CreateICmpUGE(l, r) : ir.CreateICmpSGE(l, r), ir.getInt8Ty()); return true; }
+    if (op == "===") { out = ir.CreateZExt(ir.CreateICmpEQ(l, r), ir.getInt8Ty()); return true; }
+    if (op == "!==") { out = ir.CreateZExt(ir.CreateICmpNE(l, r), ir.getInt8Ty()); return true; }
+    return false;
+  }
+
+  bool lowerStmts(const std::vector<HirStmt> &stmts) {
+    for (const auto &s : stmts) {
+      if (s.kind == "block") {
+        if (!lowerStmts(s.body)) return false;
+      } else if (s.kind == "expr") {
+        llvm::Value *v = nullptr;
+        std::string t;
+        if (!lowerExpr(s.expr.get(), v, t)) return false;
+      } else if (s.kind == "var") {
+        llvm::Type *lt = scalarLlvmType(ctx, s.type);
+        if (!lt) return false;
+        llvm::IRBuilder<> entryB(&fn->getEntryBlock(), fn->getEntryBlock().begin());
+        auto *slot = entryB.CreateAlloca(lt, nullptr, s.name);
+        llvm::Value *initV = llvm::Constant::getNullValue(lt);
+        if (s.expr) {
+          std::string initTy;
+          if (!lowerExpr(s.expr.get(), initV, initTy)) return false;
+          initV = convertValue(initV, initTy, s.type);
+          if (!initV) return false;
+        }
+        ir.CreateStore(initV, slot);
+        localVars[s.name] = {slot, s.type};
+      } else {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+} // namespace
+
+bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts,
+                              llvm::Module &llvmMod,
+                              std::vector<EcsSoaKernelMeta> &outKernels,
+                              std::string &errorOut) {
+  (void)errorOut;
+  llvm::LLVMContext &ctx = llvmMod.getContext();
+  llvm::MDBuilder mdb(ctx);
+
+  for (const auto &fn : prog.functions) {
+    if (fn.kind != "ecs_system" || !fn.ecsSystem.has_value()) continue;
+    const auto &es = *fn.ecsSystem;
+    if (es.accesses.empty()) continue;
+
+    const std::vector<HirStmt> *bodyStmts = &fn.body;
+    while (bodyStmts->size() == 1 && (*bodyStmts)[0].kind == "block") {
+      bodyStmts = &(*bodyStmts)[0].body;
+    }
+    if (bodyStmts->size() != 1 || (*bodyStmts)[0].kind != "ecs_for_query") continue;
+    const HirStmt *queryLoop = &(*bodyStmts)[0];
+    if (queryLoop->iterVars.size() != es.accesses.size()) continue;
+
+    std::vector<EcsSoaColumnSpec> colSpecs;
+    std::vector<llvm::Type *> paramTys;
+    bool allValid = true;
+    for (size_t ai = 0; ai < es.accesses.size(); ++ai) {
+      const auto &acc = es.accesses[ai];
+      const HirTypeDecl *td = !acc.componentId.empty() ? prog.findType(acc.componentId) : nullptr;
+      if (!td) td = prog.findType(acc.component);
+      if (!td || td->fields.empty()) {
+        allValid = false;
+        break;
+      }
+      for (const auto &f : td->fields) {
+        if (!scalarLlvmType(ctx, f.type)) {
+          allValid = false;
+          break;
+        }
+        colSpecs.push_back({
+            static_cast<int32_t>(ai), f.index, td->name, f.name, f.type, acc.access == "write",
+        });
+        paramTys.push_back(llvm::PointerType::getUnqual(ctx));
+      }
+      if (!allValid) break;
+    }
+    if (!allValid || colSpecs.empty()) continue;
+
+    const size_t countParamIdx = paramTys.size();
+    paramTys.push_back(llvm::Type::getInt32Ty(ctx));
+    std::vector<std::string> scalarParamTypes;
+    for (const auto &sp : es.scalarParams) {
+      llvm::Type *st = scalarLlvmType(ctx, sp.type);
+      if (!st) {
+        allValid = false;
+        break;
+      }
+      paramTys.push_back(st);
+      scalarParamTypes.push_back(sp.type);
+    }
+    if (!allValid) continue;
+
+    std::string baseSym = "tsfg_sys_" + sanitizeSym(fn.name);
+    std::string symV2 = baseSym + "_v2";
+    std::string symAvx2 = baseSym + "_avx2";
+    if (llvmMod.getFunction(symV2) || llvmMod.getFunction(symAvx2)) continue;
+
+    auto *fnTy = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), paramTys, false);
+    auto *v2Fn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage, symV2, llvmMod);
+
+    llvm::MDNode *domain = mdb.createAnonymousAliasScopeDomain(baseSym + ".soa");
+    std::vector<llvm::Metadata *> allScopes;
+    allScopes.reserve(colSpecs.size());
+    for (size_t ci = 0; ci < colSpecs.size(); ++ci) {
+      std::string colName = colSpecs[ci].componentName + "." + colSpecs[ci].fieldName;
+      v2Fn->getArg(static_cast<unsigned>(ci))->setName("col_" + sanitizeSym(colName));
+      v2Fn->addParamAttr(static_cast<unsigned>(ci), llvm::Attribute::NoAlias);
+      if (!colSpecs[ci].isWrite) {
+        v2Fn->addParamAttr(static_cast<unsigned>(ci), llvm::Attribute::ReadOnly);
+      }
+      allScopes.push_back(mdb.createAnonymousAliasScope(domain, colName));
+    }
+    v2Fn->getArg(static_cast<unsigned>(countParamIdx))->setName("count");
+    for (size_t si = 0; si < es.scalarParams.size(); ++si) {
+      v2Fn->getArg(static_cast<unsigned>(countParamIdx + 1 + si))->setName(es.scalarParams[si].name);
+    }
+
+    auto *entryBB = llvm::BasicBlock::Create(ctx, "entry", v2Fn);
+    auto *prehdrBB = llvm::BasicBlock::Create(ctx, "loop.ph", v2Fn);
+    auto *bodyBB = llvm::BasicBlock::Create(ctx, "loop.body", v2Fn);
+    auto *exitBB = llvm::BasicBlock::Create(ctx, "exit", v2Fn);
+    auto *trapBB = llvm::BasicBlock::Create(ctx, "trap.exit", v2Fn);
+
+    llvm::IRBuilder<> ir(entryBB);
+    llvm::Value *countArg = v2Fn->getArg(static_cast<unsigned>(countParamIdx));
+    ir.CreateCondBr(ir.CreateICmpSGT(countArg, ir.getInt32(0)), prehdrBB, exitBB);
+
+    ir.SetInsertPoint(prehdrBB);
+    ir.CreateBr(bodyBB);
+
+    ir.SetInsertPoint(bodyBB);
+    auto *rowPhi = ir.CreatePHI(ir.getInt32Ty(), 2, "row");
+    rowPhi->addIncoming(ir.getInt32(0), prehdrBB);
+
+    EcsSoaLowerCtx lctx{ctx, ir, v2Fn, trapBB, rowPhi, false, {}, {}, {}, {}, {}, {}};
+    for (size_t ai = 0; ai < queryLoop->iterVars.size(); ++ai) {
+      lctx.iterVarToAccessIdx[queryLoop->iterVars[ai]] = ai;
+    }
+    lctx.cols.resize(colSpecs.size());
+    for (size_t ci = 0; ci < colSpecs.size(); ++ci) {
+      auto &cb = lctx.cols[ci];
+      cb.arg = v2Fn->getArg(static_cast<unsigned>(ci));
+      cb.elemTy = scalarLlvmType(ctx, colSpecs[ci].scalarType);
+      cb.align = scalarAlignBytes(colSpecs[ci].scalarType);
+      cb.scalarType = colSpecs[ci].scalarType;
+      cb.isWrite = colSpecs[ci].isWrite;
+      cb.scopeList = llvm::MDNode::get(ctx, {allScopes[ci]});
+      llvm::SmallVector<llvm::Metadata *, 16> others;
+      for (size_t oj = 0; oj < colSpecs.size(); ++oj) {
+        if (oj != ci) others.push_back(allScopes[oj]);
+      }
+      cb.noAliasList = others.empty() ? nullptr : llvm::MDNode::get(ctx, others);
+      lctx.fieldToColIdx[{static_cast<size_t>(colSpecs[ci].accessIndex), colSpecs[ci].fieldName}] = ci;
+      lctx.fieldIdxToColIdx[{static_cast<size_t>(colSpecs[ci].accessIndex), colSpecs[ci].fieldIndex}] = ci;
+    }
+    for (size_t si = 0; si < es.scalarParams.size(); ++si) {
+      lctx.scalarEnv[es.scalarParams[si].name] = {
+          v2Fn->getArg(static_cast<unsigned>(countParamIdx + 1 + si)),
+          es.scalarParams[si].type,
+      };
+    }
+
+    if (!lctx.lowerStmts(queryLoop->body)) {
+      v2Fn->eraseFromParent();
+      continue;
+    }
+
+    llvm::Value *nextRow = ir.CreateAdd(rowPhi, ir.getInt32(1), "row.next", true, true);
+    rowPhi->addIncoming(nextRow, ir.GetInsertBlock());
+    ir.CreateCondBr(ir.CreateICmpSLT(nextRow, countArg, "row.cont"), bodyBB, exitBB);
+
+    ir.SetInsertPoint(exitBB);
+    llvm::Value *safeCount = ir.CreateSelect(
+        ir.CreateICmpSGT(countArg, ir.getInt32(0)), countArg, ir.getInt32(0));
+    ir.CreateRet(safeCount);
+
+    if (trapBB->hasNPredecessors(0)) {
+      trapBB->eraseFromParent();
+    } else {
+      ir.SetInsertPoint(trapBB);
+      ir.CreateRet(ir.CreateSub(ir.getInt32(-1), rowPhi));
+    }
+
+    llvm::ValueToValueMapTy vmap;
+    auto *avx2Fn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage, symAvx2, llvmMod);
+    for (auto argIt = v2Fn->arg_begin(), dstIt = avx2Fn->arg_begin(); argIt != v2Fn->arg_end(); ++argIt, ++dstIt) {
+      dstIt->setName(argIt->getName());
+      vmap[&*argIt] = &*dstIt;
+    }
+    llvm::SmallVector<llvm::ReturnInst *, 4> clonedRets;
+    llvm::CloneFunctionInto(avx2Fn, v2Fn, vmap, llvm::CloneFunctionChangeType::LocalChangesOnly, clonedRets);
+
+    const bool isO0 = (opts.optLevel == 0);
+    stampStrictIsaAttrs(*v2Fn, kIsaFeaturesV2, isO0);
+    stampStrictIsaAttrs(*avx2Fn, kIsaFeaturesAvx2, isO0);
+
+    outKernels.push_back({
+        fn.name,
+        fn.id,
+        baseSym,
+        symV2,
+        symAvx2,
+        std::move(colSpecs),
+        std::move(scalarParamTypes),
+        lctx.canTrap,
+        false,
+        false,
+    });
+  }
+  return true;
+}
+
+} // namespace tsfg::unified::aot

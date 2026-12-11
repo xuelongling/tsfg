@@ -1,0 +1,335 @@
+// SPDX-License-Identifier: MIT
+// Shared module & function lowering context for Unified HIR -> MLIR -> LLVM AOT.
+#pragma once
+
+#include "aot-bounds-elision.h"
+#include "aot-dialect.h"
+#include "unified-mlir-aot.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/MLIRContext.h"
+#include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/SmallVector.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace tsfg::unified::aot {
+
+std::string sanitizeSym(llvm::StringRef s);
+uint16_t defaultTagForType(llvm::StringRef t);
+std::vector<llvm::StringRef> splitUnionArmsAot(llvm::StringRef t);
+bool isDynamicTypeAot(llvm::StringRef t);
+bool isTupleTypeAot(llvm::StringRef t);
+bool isArrayLikeTypeAot(llvm::StringRef t);
+bool isStaticPureArrayAot(llvm::StringRef t);
+bool mayContainArrayAot(llvm::StringRef t);
+bool mayBeNullishAot(llvm::StringRef t);
+std::string unwrapArrayElemTypeAot(llvm::StringRef rawType);
+uint16_t parseFnSigParamCountAot(llvm::StringRef sig, uint16_t fallback);
+uint16_t resolveCallbackArityAot(const HirExpr *cbExpr, const HirProgram &prog,
+                                 uint16_t defaultArity, uint16_t maxArity);
+
+struct MlirModuleBuilder {
+  const HirProgram &prog;
+  const AotEmitOptions &opts;
+  mlir::MLIRContext &ctx;
+  mlir::OpBuilder b;
+  mlir::Location loc;
+  mlir::OwningOpRef<mlir::ModuleOp> module;
+
+  mlir::Type i1Ty, i8Ty, i16Ty, i32Ty, i64Ty, f32Ty, f64Ty, voidTy;
+  mlir::LLVM::LLVMPointerType ptrTy;
+  mlir::LLVM::LLVMStructType tsfgValTy;     // { i16, i16, i32, i64 } = 16B
+  mlir::LLVM::LLVMStructType shadowFrameTy; // { i64, i32, i32, ptr, i64, ptr } = 40B
+  mlir::LLVM::LLVMStructType sysvPairTy;    // { i64, i64 } for Linux SysV 16B struct return
+  bool isWin64;
+
+  std::map<std::string, mlir::LLVM::LLVMFuncOp> externDecls;
+  std::set<std::string> win64SretFns;
+  std::map<std::vector<uint16_t>, std::pair<std::string, uint32_t>> strGlobals;
+  std::map<std::string, std::pair<std::string, uint32_t>> utf8Globals;
+  std::map<std::string, std::string> fnSymById;
+  std::map<std::string, uint32_t> fnIdxById;
+  std::map<std::string, std::vector<std::string>> subclassesByBase;
+  std::map<std::string, uint32_t> staticFieldGlobalSlot;
+  uint32_t totalGlobals = 0;
+  uint32_t safepointCounter = 1;
+  std::vector<bool> fnNeedsEnvParam;
+  bool isPartialEmit = false;
+  std::vector<bool> emitFnMask;
+  std::string error;
+
+  MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &o, mlir::MLIRContext &c);
+
+  static void scanEnvAndClosuresInExpr(const HirExpr *e, uint32_t &maxDepth,
+                                       std::vector<std::string> &childIds);
+  static void scanEnvAndClosuresInStmt(const HirStmt &s, uint32_t &maxDepth,
+                                       std::vector<std::string> &childIds);
+  int32_t envHopsFromParent(const HirFunction &caller, const std::string &targetParentId) const;
+  void computeTransitiveEnvParams();
+  bool fnExpectsEnvParam(uint32_t idx) const;
+  bool computeEmitFnMask();
+  bool shouldEmitFn(uint32_t idx) const;
+
+  mlir::LLVM::LLVMFuncOp declareExtern(llvm::StringRef name, mlir::Type retTy,
+                                       llvm::ArrayRef<mlir::Type> paramTys,
+                                       bool markWin64Sret = false);
+  void declareRuntimeSymbols();
+  std::pair<std::string, uint32_t> internUtf16Global(const std::vector<uint16_t> &units);
+  std::pair<std::string, uint32_t> internUtf8Global(llvm::StringRef text);
+
+  mlir::Value cI1(bool v) { return mlir::arith::ConstantIntOp::create(b, loc, v ? 1 : 0, 1); }
+  mlir::Value cI16(int64_t v) { return mlir::arith::ConstantIntOp::create(b, loc, v, 16); }
+  mlir::Value cI32(int64_t v) { return mlir::arith::ConstantIntOp::create(b, loc, v, 32); }
+  mlir::Value cI64(int64_t v) { return mlir::arith::ConstantIntOp::create(b, loc, v, 64); }
+  mlir::Value cNullPtr() { return mlir::LLVM::ZeroOp::create(b, loc, ptrTy); }
+
+  mlir::Value callVoid(llvm::StringRef sym, mlir::ValueRange args);
+  mlir::Value callRet(llvm::StringRef sym, mlir::Type retTy, mlir::ValueRange args);
+  void callFuncVoid(llvm::StringRef sym, mlir::ValueRange args);
+  mlir::Value callFuncRet(llvm::StringRef sym, mlir::Type retTy, mlir::ValueRange args);
+
+  mlir::Value canonF64(mlir::Value f);
+  mlir::Value canonF32(mlir::Value f);
+  mlir::Value payToF64(mlir::Value pay, llvm::StringRef tsfgTy);
+  mlir::Value payToF32(mlir::Value pay, llvm::StringRef tsfgTy);
+
+  mlir::Value payToI32(mlir::Value pay) { return mlir::arith::TruncIOp::create(b, loc, i32Ty, pay); }
+  mlir::Value i32ToPay(mlir::Value v) { return mlir::arith::ExtUIOp::create(b, loc, i64Ty, v); }
+  mlir::Value boolToPay(mlir::Value v) { return mlir::arith::ExtUIOp::create(b, loc, i64Ty, v); }
+  mlir::Value ptrToPay(mlir::Value p) { return mlir::LLVM::PtrToIntOp::create(b, loc, i64Ty, p); }
+  mlir::Value payToPtr(mlir::Value v) { return mlir::LLVM::IntToPtrOp::create(b, loc, ptrTy, v); }
+
+  mlir::Value isGcPtrTag(mlir::Value tag);
+  void emitTsfgRtStrEqHelper();
+  void emitStrictEqHelper();
+  void emitValToStringHelper();
+  void storeTsfgVal(mlir::Value valPtr, BoxedVal v);
+  BoxedVal loadTsfgVal(mlir::Value valPtr);
+  std::pair<mlir::Value, mlir::Value> packSysvTsfgVal(BoxedVal v);
+  BoxedVal unpackSysvTsfgVal(mlir::Value pairVal);
+  void collectAllDescendants(const std::string &typeId,
+                             std::vector<const HirTypeDecl *> &out) const;
+
+  void emitBootstrapAndExportWrappers();
+  void lowerTsfgDomainOps();
+  bool run(AotEmitResult &out);
+};
+
+struct FnLowerer {
+  MlirModuleBuilder &mb;
+  const HirFunction &fn;
+  uint32_t fnIdx = 0;
+  mlir::func::FuncOp funcOp;
+  mlir::Block *entryBlk = nullptr;
+  mlir::Block *exitBlk = nullptr;
+
+  mlir::Value engArg;
+  mlir::Value envArg;        // ptr (TsfgRt)
+  mlir::Value outValPtr;     // ptr to TsfgVal (TsfgRt)
+  LocalSlot envArgLocal;     // GC-rooted frame_mem slot 0 (TsfgRt)
+  LocalSlot ownEnvLocal;     // GC-rooted frame_mem slot 1 (TsfgRt)
+  mlir::Value shadowFramePtr;
+  mlir::Value frameMemPtr;
+  mlir::Operation *frameMemAnchor = nullptr;
+  mlir::Value argArrayBuf;    // GC-rooted frame_mem slots 2..(2+argBufCapacity-1)
+  mlir::Value callEnvScratch; // GC-rooted frame_mem slot (2+argBufCapacity)
+  mlir::Value tmpValBuf;      // GC-rooted frame_mem slot (2+argBufCapacity+1)
+  mlir::Value tmpValBuf2;     // GC-rooted frame_mem slot (2+argBufCapacity+2)
+
+  uint32_t argBufCapacity = 16;
+  uint32_t frameSlotCount = 0;
+  uint32_t nextFrameSlot = 0;
+  std::vector<std::map<std::string, LocalSlot>> scopes;
+  std::vector<std::map<std::string, LocalBindingInfo>> bindingScopes;
+  LexicalBindingId nextBindingId = 1;
+  std::vector<std::vector<LocalSlot>> spanScopes;
+  std::vector<std::vector<LocalSlot>> byteViewScopes;
+  std::vector<ElidedViewCtx> elidedViewStack;
+
+  struct LoopCtx {
+    std::vector<std::string> labels;
+    mlir::Block *continueBlk = nullptr;
+    mlir::Block *breakBlk = nullptr;
+    size_t finallyDepth = 0;
+    size_t scopeDepth = 1;
+
+    bool hasLabel(const std::string &lbl) const {
+      for (const auto &l : labels) {
+        if (l == lbl) return true;
+      }
+      return false;
+    }
+  };
+  std::vector<LoopCtx> loopStack;
+  std::vector<std::string> pendingContinueLabels;
+
+  struct TryCtx {
+    mlir::Block *catchBlk = nullptr;
+    const std::vector<HirStmt> *finallyStmts = nullptr;
+    size_t scopeDepth = 1;
+    LocalSlot scratchMarkSlot{};
+    bool hasScratchMark = false;
+  };
+  std::vector<TryCtx> tryStack;
+
+  FnLowerer(MlirModuleBuilder &m, const HirFunction &f, uint32_t idx);
+
+  mlir::Location loc() const { return mb.loc; }
+
+  // Shadow frame, slot sizing, scope, span, safepoint, fuel, trap/exc, env/global, and runtime helpers.
+  uint32_t maxCallArgCountExpr(const HirExpr *e) const;
+  uint32_t maxCallArgCountStmt(const HirStmt &s) const;
+  uint32_t maxCallArgCountStmts(const std::vector<HirStmt> &stmts) const;
+  uint32_t countVarsInStmt(const HirStmt &s) const;
+  uint32_t countVarsInStmts(const std::vector<HirStmt> &stmts) const;
+  uint32_t countExprsInExpr(const HirExpr *e) const;
+  uint32_t countExprsInStmt(const HirStmt &s) const;
+  uint32_t countExprsInStmts(const std::vector<HirStmt> &stmts) const;
+
+  mlir::Block *createBlock();
+  bool isTerminated() const;
+  LocalSlot makeFrameSlotAt(uint32_t slotIdx, const std::string &tsfgTy);
+  LocalSlot allocLocalSlot(const std::string &tsfgTy);
+  LocalSlot rootVal(BoxedVal v, const std::string &tsfgTy = "");
+  mlir::Value loadEnvArgPtr();
+  mlir::Value loadOwnEnvPtr();
+  void storeSlot(const LocalSlot &s, BoxedVal v);
+  BoxedVal loadSlot(const LocalSlot &s);
+  const LocalSlot *lookupLocal(const std::string &name) const;
+  void pushScope();
+  void popScope();
+  bool hasSpansAbove(size_t targetDepth) const;
+  void emitReleaseSpansList(const std::vector<LocalSlot> &slots, bool clearAfter);
+  void emitReleaseSpansDownTo(size_t targetDepth);
+  void emitSafepoint();
+  void emitFuelCheck(int32_t eventKind);
+  void emitCheckTrapOrExc();
+  void emitSetTrap(int32_t code);
+  void emitSpanReleases();
+
+  template <typename BodyFn>
+  BoxedVal withOptionalRecv(BoxedVal recv, bool isOpt, llvm::StringRef resTy, BodyFn &&body) {
+    if (!isOpt) return body(recv);
+    auto resSlot = allocLocalSlot(resTy.str());
+    storeSlot(resSlot, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
+    LocalSlot recvSlot = rootVal(recv);
+    auto isUndef =
+        mlir::arith::CmpIOp::create(mb.b, mb.loc, mlir::arith::CmpIPredicate::eq, recv.tag, mb.cI16(TAG_UNDEF));
+    auto isNull =
+        mlir::arith::CmpIOp::create(mb.b, mb.loc, mlir::arith::CmpIPredicate::eq, recv.tag, mb.cI16(TAG_NULL));
+    auto isNullish = mlir::arith::OrIOp::create(mb.b, mb.loc, isUndef, isNull);
+    auto *nonNullB = createBlock();
+    auto *doneB = createBlock();
+    mlir::cf::CondBranchOp::create(mb.b, mb.loc, isNullish, doneB, nonNullB);
+    mb.b.setInsertionPointToStart(nonNullB);
+    BoxedVal liveRecv = loadSlot(recvSlot);
+    BoxedVal val = body(liveRecv);
+    if (!isTerminated()) {
+      storeSlot(resSlot, val);
+      mlir::cf::BranchOp::create(mb.b, mb.loc, doneB);
+    }
+    mb.b.setInsertionPointToStart(doneB);
+    return loadSlot(resSlot);
+  }
+
+  BoxedVal emitStringIndexBoundsChecked(BoxedVal s, mlir::Value idx32);
+  BoxedVal emitGlobalGet(uint32_t slot);
+  void emitGlobalSet(uint32_t slot, BoxedVal v);
+  BoxedVal emitEnvLoad(int32_t envDepth, int32_t envSlot);
+  void emitEnvStore(int32_t envDepth, int32_t envSlot, BoxedVal v, bool isInit = false);
+  void emitCloneOwnEnv();
+  mlir::Value logicalAssignNeedsRhsI1(const std::string &op, BoxedVal cur);
+  BoxedVal emitObjCloneIfValue(BoxedVal v, llvm::StringRef type, const HirExpr *srcExpr);
+  BoxedVal emitSubIntWrap(BoxedVal v, llvm::StringRef type);
+
+  mlir::Value toCondI1(BoxedVal v);
+  BoxedVal emitMakeStrLit(llvm::StringRef text);
+  mlir::Value emitStrLenVal(BoxedVal s);
+  mlir::Value emitStrCharCodeAtVal(BoxedVal s, mlir::Value idx32);
+  BoxedVal emitStrConcatSlots(const LocalSlot &aSlot, const LocalSlot &bSlot);
+  BoxedVal emitStrSliceSlot(const LocalSlot &sSlot, mlir::Value st32, mlir::Value en32);
+  BoxedVal emitStrToCaseSlot(const LocalSlot &sSlot, bool toUpper);
+  void emitConsoleWriteSlot(const LocalSlot &strSlot, int32_t level);
+  BoxedVal emitValToStringBoxed(BoxedVal v);
+  BoxedVal emitAllocEmptyArray();
+  mlir::Value emitContainerLenVal(BoxedVal c, llvm::StringRef ty);
+  BoxedVal emitContainerGetVal(BoxedVal c, mlir::Value idx32, llvm::StringRef ty);
+  void emitArraySetSlot(const LocalSlot &arrSlot, mlir::Value idx32, BoxedVal v);
+  mlir::Value emitArrayPushSlot(const LocalSlot &arrSlot, BoxedVal v);
+  void emitArrayResizeShrinkSlot(const LocalSlot &arrSlot, mlir::Value newLen32);
+  void emitArrayCopyIntoSlot(const LocalSlot &dstSlot, const LocalSlot &srcSlot, llvm::StringRef srcTy);
+  mlir::Value emitClampArrIndexVal(BoxedVal rawVal, mlir::Value len32, mlir::Value defVal32);
+  mlir::Value emitClampStrPosVal(BoxedVal rawVal, mlir::Value len32, mlir::Value defVal32);
+  BoxedVal emitInvokeClosureSlots(const LocalSlot &cbSlot, const std::vector<LocalSlot> &argSlots,
+                                  uint16_t cbArity, llvm::StringRef resTy);
+  BoxedVal emitStrSearchImpl(const LocalSlot &sSlot, const LocalSlot &qSlot,
+                             mlir::Value startPos32, bool isIncludes, bool isLast);
+  mlir::Value resolveEnvForCallee(uint32_t targetIdx);
+  BoxedVal emitCallToFunction(uint32_t targetIdx, llvm::StringRef targetId,
+                              mlir::Value closureEnv, const std::vector<BoxedVal> &callArgs,
+                              bool hotEligible);
+
+  // Binary arithmetic & cast/convert lowering (`aot-cast-arith.cpp`).
+  BoxedVal emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::StringRef lhsTy,
+                      llvm::StringRef rhsTy, BoxedVal l, BoxedVal r);
+  BoxedVal lowerCastConvertExpr(const HirExpr *e);
+
+  // Core expression lowering (`aot-expr-ops.cpp`).
+  BoxedVal emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm::StringRef ownerType,
+                           llvm::StringRef fieldName, llvm::StringRef resType);
+  BoxedVal lowerExpr(const HirExpr *e);
+
+  // Array stdlib lowering (`aot-array-ops.cpp`).
+  BoxedVal lowerArrOpExpr(const HirExpr *e);
+
+  // String / Map / Set / Math stdlib lowering (`aot-stdlib-calls.cpp`).
+  BoxedVal lowerStrOpExpr(const HirExpr *e);
+  BoxedVal lowerMapOpExpr(const HirExpr *e);
+  BoxedVal lowerSetOpExpr(const HirExpr *e);
+  BoxedVal lowerMathOpExpr(const HirExpr *e);
+  BoxedVal lowerBuiltinAssertNever();
+
+  // Unit-stride (+1) static loop bounds-check elision (`aot-bounds-elision.cpp`).
+  void recordLocalBinding(const std::string &name, const std::string &type,
+                          bool isConst, bool isCaptured, const HirExpr *initExpr);
+  const LocalBindingInfo *lookupBinding(const std::string &name) const;
+  const ElidedViewCtx *findElidedViewAccess(const HirExpr *recvExpr, const HirExpr *idxExpr) const;
+  BoxedVal emitElidedSpanGet(const ElidedViewCtx &ctx, mlir::Value idx32, llvm::StringRef elemTy);
+  void emitElidedSpanSet(const ElidedViewCtx &ctx, mlir::Value idx32, BoxedVal v, llvm::StringRef elemTy);
+  bool tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::string> loopLabels);
+
+  // Statement, control-flow, exception & function lowering (`aot-control-exc.cpp`).
+  void emitStoreToLValue(const HirExpr *lhs, BoxedVal v);
+  void runFinallyDownTo(size_t targetDepth);
+  static bool isLoopStmtKind(llvm::StringRef k);
+  static bool wrapsLoopChain(const HirStmt &s);
+  std::vector<std::string> takeLoopLabels(const std::string &ownLabel);
+  void lowerStmt(const HirStmt &s);
+  void lowerStmts(const std::vector<HirStmt> &stmts);
+  bool build();
+};
+
+bool emitUnifiedMlirOrAotImpl(const HirProgram &prog, const VerifiedEffects &effects,
+                              const AotEmitOptions &opts, AotEmitResult &out,
+                              std::string &errorOut);
+void registerUnifiedMlirDialectsImpl(mlir::DialectRegistry &registry);
+void loadUnifiedMlirDialectsImpl(mlir::MLIRContext &ctx);
+bool emitUnifiedMlirOrAotWithContextImpl(const HirProgram &prog, const VerifiedEffects &effects,
+                                         const AotEmitOptions &opts, mlir::MLIRContext &ctx,
+                                         AotEmitResult &out, std::string &errorOut);
+
+} // namespace tsfg::unified::aot

@@ -1,0 +1,677 @@
+// SPDX-License-Identifier: MIT
+//! Native AOT Compiler & Direct Linker Driver (`tsfgc aot` + hot-reload patch linker).
+//! Emits module `.obj` + native entry `.obj` in memory via `libtsfg_core_ir`, then directly
+//! invokes `lld-link.exe` (Windows PE32+ + detached `.pdb`) or `ld.lld` / `zig cc` (Linux ELF64).
+const std = @import("std");
+const rt = @import("tsfg_runtime");
+const args_mod = @import("args.zig");
+const ju = @import("json-util.zig");
+const paths = @import("paths.zig");
+const fe_mod = @import("frontend-client.zig");
+const core_mod = @import("core-ir-bridge.zig");
+const compile_run = @import("cmd-compile-run.zig");
+const pkg_mod = @import("pkg-manager.zig");
+
+pub const AotArtifact = struct {
+    allocator: std.mem.Allocator,
+    target: []u8,
+    triple: []u8,
+    mode: []u8,
+    profile: []u8,
+    fast_dev: bool = false,
+    out_path: []u8,
+    obj_path: []u8,
+    pdb_path: ?[]u8 = null,
+    bytecode: []u8 = &.{},
+    tmeta: []u8 = &.{},
+    aot_meta: []u8 = &.{},
+    timings: ju.StageTimingsNs = .{},
+
+    pub fn deinit(self: *AotArtifact) void {
+        self.allocator.free(self.target);
+        self.allocator.free(self.triple);
+        self.allocator.free(self.mode);
+        self.allocator.free(self.profile);
+        self.allocator.free(self.out_path);
+        self.allocator.free(self.obj_path);
+        if (self.pdb_path) |p| self.allocator.free(p);
+        if (self.bytecode.len > 0) self.allocator.free(self.bytecode);
+        if (self.tmeta.len > 0) self.allocator.free(self.tmeta);
+        if (self.aot_meta.len > 0) self.allocator.free(self.aot_meta);
+        self.* = undefined;
+    }
+};
+
+pub const AotCompileParams = struct {
+    ts_file: ?[]const u8 = null,
+    project_root: ?[]const u8 = null,
+    package_dts: []const fe_mod.VirtualFile = &.{},
+    virtual_source: ?[]const u8 = null,
+    virtual_path: []const u8 = "/src/main.ts",
+    target: []const u8 = rt.platform.TARGET_NAME,
+    entry: []const u8 = "main",
+    mode: []const u8 = "exe", // exe | dll | so | obj | hot-dll | hot-so
+    profile: []const u8 = "release",
+    fast_dev: bool = false,
+    emit_pdb: bool = true,
+    emit_also_bytecode: bool = false,
+    emit_only_fn_ids: []const []const u8 = &.{},
+    isa: ?[]const u8 = null,
+    out_path: ?[]const u8 = null,
+    out_dir: ?[]const u8 = null,
+    tag: ?[]const u8 = null,
+};
+
+pub fn targetToTriple(target: []const u8) []const u8 {
+    if (std.mem.eql(u8, target, "linux-x86_64-gnu")) return "x86_64-unknown-linux-gnu";
+    return "x86_64-pc-windows-msvc";
+}
+
+pub fn compileAotArtifact(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    fe: *fe_mod.FrontendClient,
+    bridge: *core_mod.CoreIrBridge,
+    params: AotCompileParams,
+) !AotArtifact {
+    const t_total = std.Io.Timestamp.now(io, .awake);
+    const is_linux_target = std.mem.eql(u8, params.target, "linux-x86_64-gnu");
+    const triple = targetToTriple(params.target);
+
+    const eff_mode: []const u8 = if (is_linux_target and std.mem.eql(u8, params.mode, "dll"))
+        "so"
+    else if (is_linux_target and std.mem.eql(u8, params.mode, "hot-dll"))
+        "hot-so"
+    else
+        params.mode;
+
+    const is_obj_only = std.mem.eql(u8, eff_mode, "obj");
+    const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so");
+    const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
+
+    // 1. Frontend -> HIR (TSFGHIR2 or JSON), pipelining Core IR library load behind frontend boot
+    var abs_ts: ?[]u8 = null;
+    defer if (abs_ts) |p| allocator.free(p);
+    var discovered_deps: ?pkg_mod.ProjectDepsContext = null;
+    defer if (discovered_deps) |*d| d.deinit();
+
+    var pending = if (params.virtual_source) |src|
+        try fe.beginCompile(.{
+            .root_file = params.virtual_path,
+            .files = &.{.{ .path = params.virtual_path, .content = src }},
+            .package_dts = params.package_dts,
+            .target = params.target,
+            .prefer_binary_hir = true,
+            .resolve_imports_from_disk = false,
+        })
+    else blk: {
+        const ts_p = params.ts_file orelse return error.MissingInputFile;
+        abs_ts = try ju.resolvePathAlloc(allocator, io, ts_p);
+        var eff_root: ?[]const u8 = params.project_root;
+        var eff_pkg_dts: []const fe_mod.VirtualFile = params.package_dts;
+        if (eff_root == null and eff_pkg_dts.len == 0) {
+            discovered_deps = try pkg_mod.discoverEnclosingProjectDeps(allocator, io, abs_ts.?);
+            if (discovered_deps) |*d| {
+                eff_root = d.project_root;
+                eff_pkg_dts = d.virtual_files;
+            }
+        }
+        break :blk try fe.beginCompile(.{
+            .project_root = eff_root orelse std.fs.path.dirname(abs_ts.?),
+            .root_file = abs_ts.?,
+            .package_dts = eff_pkg_dts,
+            .target = params.target,
+            .prefer_binary_hir = true,
+            .resolve_imports_from_disk = true,
+        });
+    };
+    errdefer pending.deinit(allocator);
+    if (pending.in_flight and bridge.ctx == null) {
+        bridge.preload();
+    }
+    var fe_res = try fe.finishCompile(&pending);
+    defer fe_res.deinit();
+    if (!fe_res.ok) {
+        try ju.writeStderr(io, fe_res.error_message);
+        try ju.writeStderr(io, "\n");
+        return error.FrontendCompileFailed;
+    }
+
+    // 2. Core IR -> memory .obj (+ native entry .obj + optional .tbc/.tmeta)
+    var emit_flags: u32 = core_mod.EmitFlags.AOT_OBJ;
+    if (params.emit_also_bytecode) emit_flags |= core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA;
+    if (!is_obj_only) {
+        emit_flags |= core_mod.EmitFlags.AOT_ENTRY_OBJ;
+        if (is_hot) {
+            emit_flags |= core_mod.EmitFlags.AOT_ENTRY_HOT;
+        } else if (is_shared) {
+            emit_flags |= core_mod.EmitFlags.AOT_ENTRY_DLL;
+        }
+    }
+    if (!params.fast_dev and !std.mem.eql(u8, params.profile, "debug")) {
+        emit_flags |= core_mod.EmitFlags.RELEASE_O2;
+    }
+    if (params.isa) |isa_s| {
+        if (std.mem.eql(u8, isa_s, "avx2")) emit_flags |= core_mod.EmitFlags.ISA_AVX2;
+    }
+
+    var only_joined: ?[]u8 = null;
+    defer if (only_joined) |s| allocator.free(s);
+    if (params.emit_only_fn_ids.len > 0) {
+        only_joined = try std.mem.join(allocator, ",", params.emit_only_fn_ids);
+    }
+
+    const t_cg = std.Io.Timestamp.now(io, .awake);
+    var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
+        .emit_flags = emit_flags,
+        .bytecode_version = 3,
+        .target_triple = triple,
+        .entry_export_name = params.entry,
+        .emit_only_fn_ids = only_joined,
+    });
+    defer core_out.deinit();
+    const codegen_ns = ju.elapsedNs(t_cg, io);
+
+    if (core_out.status != 0 or core_out.aot_obj.len == 0) {
+        try ju.writeStderr(io, if (core_out.error_utf8.len > 0) core_out.error_utf8 else "tsfgc aot: core-ir object emission failed");
+        try ju.writeStderr(io, "\n");
+        return error.CoreIrEmitFailed;
+    }
+
+    // 3. Prepare output paths
+    const hash_hex = try ju.sha256HexAlloc(allocator, core_out.aot_obj);
+    defer allocator.free(hash_hex);
+    const work_dir = if (params.out_dir) |od|
+        try ju.resolvePathAlloc(allocator, io, od)
+    else blk: {
+        const tb = try sdk.tempDirAlloc("tsfg-aot");
+        defer allocator.free(tb);
+        const tag = params.tag orelse "app";
+        break :blk try std.fmt.allocPrint(allocator, "{s}/{s}_{s}", .{ tb, tag, hash_hex[0..12] });
+    };
+    defer allocator.free(work_dir);
+    try std.Io.Dir.cwd().createDirPath(io, work_dir);
+
+    const stem = params.tag orelse blk: {
+        const src_name = abs_ts orelse params.virtual_path;
+        const base = std.fs.path.basename(src_name);
+        break :blk if (std.mem.endsWith(u8, base, ".ts")) base[0 .. base.len - 3] else base;
+    };
+
+    const obj_ext = if (is_linux_target) "o" else "obj";
+    const ir_obj_path = if (is_obj_only and params.out_path != null)
+        try ju.resolvePathAlloc(allocator, io, params.out_path.?)
+    else
+        try std.fmt.allocPrint(allocator, "{s}/{s}_ir.{s}", .{ work_dir, stem, obj_ext });
+    errdefer allocator.free(ir_obj_path);
+
+    try ju.writeFileBytes(io, ir_obj_path, core_out.aot_obj);
+
+    if (is_obj_only) {
+        return AotArtifact{
+            .allocator = allocator,
+            .target = try allocator.dupe(u8, params.target),
+            .triple = try allocator.dupe(u8, triple),
+            .mode = try allocator.dupe(u8, eff_mode),
+            .profile = try allocator.dupe(u8, params.profile),
+            .fast_dev = params.fast_dev,
+            .out_path = try allocator.dupe(u8, ir_obj_path),
+            .obj_path = ir_obj_path,
+            .pdb_path = null,
+            .bytecode = if (core_out.bytecode.len > 0) try allocator.dupe(u8, core_out.bytecode) else &.{},
+            .tmeta = if (core_out.tmeta.len > 0) try allocator.dupe(u8, core_out.tmeta) else &.{},
+            .aot_meta = if (core_out.aot_meta.len > 0) try allocator.dupe(u8, core_out.aot_meta) else &.{},
+            .timings = .{
+                .frontend_snapshot_ns = fe_res.frontend_snapshot_ns,
+                .hir_core_ir_ns = fe_res.hir_compile_ns,
+                .mlir_llvm_codegen_ns = codegen_ns,
+                .total_ns = ju.elapsedNs(t_total, io),
+            },
+        };
+    }
+
+    const entry_obj_path = try std.fmt.allocPrint(allocator, "{s}/{s}_entry.{s}", .{ work_dir, stem, obj_ext });
+    defer allocator.free(entry_obj_path);
+    if (core_out.aot_entry_obj.len == 0) {
+        try ju.writeStderr(io, "tsfgc aot: libtsfg_core_ir did not emit native AOT entry object (ensure N5 tsfg_core_ir library is loaded)\n");
+        return error.MissingAotEntryObject;
+    }
+    try ju.writeFileBytes(io, entry_obj_path, core_out.aot_entry_obj);
+    defer std.Io.Dir.cwd().deleteFile(io, entry_obj_path) catch {};
+
+    const out_path = if (params.out_path) |op|
+        try ju.resolvePathAlloc(allocator, io, op)
+    else if (is_linux_target)
+        if (is_shared)
+            try std.fmt.allocPrint(allocator, "{s}/lib{s}.so", .{ work_dir, stem })
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ work_dir, stem })
+    else
+        try std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ work_dir, stem, if (is_shared) "dll" else "exe" });
+    errdefer allocator.free(out_path);
+    if (std.fs.path.dirname(out_path)) |pdir| {
+        if (pdir.len > 0) try std.Io.Dir.cwd().createDirPath(io, pdir);
+    }
+
+    const t_link = std.Io.Timestamp.now(io, .awake);
+    var pdb_path: ?[]u8 = null;
+    errdefer if (pdb_path) |p| allocator.free(p);
+
+    if (is_linux_target) {
+        try linkLinuxElf(allocator, io, sdk, ir_obj_path, entry_obj_path, out_path, is_shared, is_hot, params.fast_dev, params.profile);
+    } else {
+        const want_pdb = params.emit_pdb and !params.fast_dev;
+        if (want_pdb) {
+            pdb_path = try replaceExtAlloc(allocator, out_path, ".pdb");
+        }
+        try linkWindowsPe(
+            allocator,
+            io,
+            sdk,
+            ir_obj_path,
+            entry_obj_path,
+            out_path,
+            pdb_path,
+            core_out.aot_meta,
+            is_shared,
+            is_hot,
+            params.fast_dev,
+        );
+        if (pdb_path) |pp| {
+            if (!ju.fileExists(io, pp)) {
+                allocator.free(pp);
+                pdb_path = null;
+            }
+        }
+    }
+    const link_ns = ju.elapsedNs(t_link, io);
+
+    return AotArtifact{
+        .allocator = allocator,
+        .target = try allocator.dupe(u8, params.target),
+        .triple = try allocator.dupe(u8, triple),
+        .mode = try allocator.dupe(u8, eff_mode),
+        .profile = try allocator.dupe(u8, params.profile),
+        .fast_dev = params.fast_dev,
+        .out_path = out_path,
+        .obj_path = ir_obj_path,
+        .pdb_path = pdb_path,
+        .bytecode = if (core_out.bytecode.len > 0) try allocator.dupe(u8, core_out.bytecode) else &.{},
+        .tmeta = if (core_out.tmeta.len > 0) try allocator.dupe(u8, core_out.tmeta) else &.{},
+        .aot_meta = if (core_out.aot_meta.len > 0) try allocator.dupe(u8, core_out.aot_meta) else &.{},
+        .timings = .{
+            .frontend_snapshot_ns = fe_res.frontend_snapshot_ns,
+            .hir_core_ir_ns = fe_res.hir_compile_ns,
+            .mlir_llvm_codegen_ns = codegen_ns,
+            .lld_link_ns = link_ns,
+            .total_ns = ju.elapsedNs(t_total, io),
+        },
+    };
+}
+
+fn linkWindowsPe(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    ir_obj_path: []const u8,
+    entry_obj_path: []const u8,
+    out_path: []const u8,
+    pdb_path: ?[]const u8,
+    aot_meta: []const u8,
+    is_shared: bool,
+    is_hot: bool,
+    fast_dev: bool,
+) !void {
+    const lld_link = try sdk.resolveLldLinkExeAlloc();
+    defer allocator.free(lld_link);
+
+    var win_sdk = (try sdk.resolveWindowsSdkPathsAlloc()) orelse {
+        try ju.writeStderr(io, "tsfgc aot: could not locate MSVC/Windows SDK libraries in toolchain closure\n");
+        return error.WindowsSdkNotFound;
+    };
+    defer win_sdk.deinit(allocator);
+
+    const rt_lib = if (is_hot) null else try sdk.resolveRuntimeStaticLibAlloc("windows-x86_64-msvc");
+    defer if (rt_lib) |p| allocator.free(p);
+    if (!is_hot and rt_lib == null) {
+        try ju.writeStderr(io, "tsfgc aot: tsfg_runtime.lib not found in SDK lib/ or TSFG_BUILD_ROOT\n");
+        return error.RuntimeLibNotFound;
+    }
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    var owned: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned.items) |s| allocator.free(s);
+        owned.deinit(allocator);
+    }
+
+    try argv.append(allocator, lld_link);
+    if (is_shared) try argv.append(allocator, "/DLL");
+    if (is_hot or is_shared) {
+        try collectWindowsExportFlags(allocator, aot_meta, is_hot, &argv, &owned);
+    }
+
+    try argv.appendSlice(allocator, &.{ "/MACHINE:X64", "/NODEFAULTLIB" });
+    const out_flag = try std.fmt.allocPrint(allocator, "/OUT:{s}", .{out_path});
+    try owned.append(allocator, out_flag);
+    try argv.append(allocator, out_flag);
+
+    if (fast_dev) {
+        try argv.appendSlice(allocator, &.{ "/DEBUG:NONE", "/INCREMENTAL:NO", "/OPT:NOREF", "/OPT:NOICF" });
+    } else if (pdb_path) |pp| {
+        try argv.append(allocator, "/DEBUG:FULL");
+        const pdb_flag = try std.fmt.allocPrint(allocator, "/PDB:{s}", .{pp});
+        try owned.append(allocator, pdb_flag);
+        try argv.append(allocator, pdb_flag);
+        try argv.append(allocator, "/PDBALTPATH:%_PDB%");
+    }
+
+    const lp_msvc = try std.fmt.allocPrint(allocator, "/LIBPATH:{s}", .{win_sdk.msvc_lib});
+    try owned.append(allocator, lp_msvc);
+    try argv.append(allocator, lp_msvc);
+    const lp_ucrt = try std.fmt.allocPrint(allocator, "/LIBPATH:{s}", .{win_sdk.ucrt_lib});
+    try owned.append(allocator, lp_ucrt);
+    try argv.append(allocator, lp_ucrt);
+    const lp_um = try std.fmt.allocPrint(allocator, "/LIBPATH:{s}", .{win_sdk.um_lib});
+    try owned.append(allocator, lp_um);
+    try argv.append(allocator, lp_um);
+
+    try argv.appendSlice(allocator, &.{ entry_obj_path, ir_obj_path });
+    if (rt_lib) |rl| try argv.append(allocator, rl);
+    if (win_sdk.builtins_lib) |bl| try argv.append(allocator, bl);
+    try argv.appendSlice(allocator, &.{ "libcmt.lib", "libvcruntime.lib", "libucrt.lib", "kernel32.lib", "ntdll.lib" });
+
+    var cap = try ju.runProcessCapture(allocator, io, argv.items, null, null);
+    defer cap.deinit(allocator);
+    if (cap.exit_code != 0) {
+        try ju.writeStderr(io, "tsfgc aot lld-link failed:\n");
+        try ju.writeStderr(io, if (cap.stderr.len > 0) cap.stderr else cap.stdout);
+        try ju.writeStderr(io, "\n");
+        return error.LinkerFailed;
+    }
+}
+
+fn linkLinuxElf(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    ir_obj_path: []const u8,
+    entry_obj_path: []const u8,
+    out_path: []const u8,
+    is_shared: bool,
+    is_hot: bool,
+    fast_dev: bool,
+    profile: []const u8,
+) !void {
+    const rt_lib = if (is_hot) null else try sdk.resolveRuntimeStaticLibAlloc("linux-x86_64-gnu");
+    defer if (rt_lib) |p| allocator.free(p);
+
+    // Prefer native ld.lld on Linux hosts if sysroot exists, else Zig cross-linker (`zig cc -target x86_64-linux-gnu`)
+    const zig_exe = try sdk.resolveZigExeAlloc();
+    defer allocator.free(zig_exe);
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{
+        zig_exe,
+        "cc",
+        "-target",
+        "x86_64-linux-gnu",
+        "-mcpu=x86_64_v2",
+        "-fno-lto",
+        "-fno-fast-math",
+        if (fast_dev or std.mem.eql(u8, profile, "debug")) "-O0" else "-O2",
+    });
+    if (is_shared) try argv.appendSlice(allocator, &.{ "-shared", "-fPIC" });
+    try argv.appendSlice(allocator, &.{ entry_obj_path, ir_obj_path });
+    if (rt_lib) |rl| try argv.append(allocator, rl);
+    try argv.appendSlice(allocator, &.{ "-lm", "-lpthread", "-ldl", "-o", out_path });
+
+    var cap = try ju.runProcessCapture(allocator, io, argv.items, null, null);
+    defer cap.deinit(allocator);
+    if (cap.exit_code != 0) {
+        try ju.writeStderr(io, "tsfgc aot linux link failed:\n");
+        try ju.writeStderr(io, if (cap.stderr.len > 0) cap.stderr else cap.stdout);
+        try ju.writeStderr(io, "\n");
+        return error.LinkerFailed;
+    }
+}
+
+fn collectWindowsExportFlags(
+    allocator: std.mem.Allocator,
+    aot_meta: []const u8,
+    is_hot: bool,
+    argv: *std.ArrayListUnmanaged([]const u8),
+    owned: *std.ArrayListUnmanaged([]u8),
+) !void {
+    if (is_hot) {
+        try argv.appendSlice(allocator, &.{
+            "/EXPORT:tsfg_hot_module_fn_count",
+            "/EXPORT:tsfg_hot_module_get_fn",
+        });
+    }
+    if (aot_meta.len == 0) return;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, aot_meta, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const obj = parsed.value.object;
+
+    if (is_hot) {
+        if (obj.get("emittedFnIndices")) |ev| {
+            if (ev == .array) {
+                for (ev.array.items) |it| {
+                    if (it == .integer and it.integer >= 0) {
+                        const fl = try std.fmt.allocPrint(allocator, "/EXPORT:tsfg_hot_fn_{d}", .{it.integer});
+                        try owned.append(allocator, fl);
+                        try argv.append(allocator, fl);
+                    }
+                }
+                return;
+            }
+        }
+        if (obj.get("functions")) |fv| {
+            if (fv == .array) {
+                for (fv.array.items, 0..) |fnv, idx| {
+                    if (fnv == .object) {
+                        if (fnv.object.get("kind")) |kv| {
+                            if (kv == .string and std.mem.eql(u8, kv.string, "gpu_kernel")) continue;
+                        }
+                    }
+                    const fl = try std.fmt.allocPrint(allocator, "/EXPORT:tsfg_hot_fn_{d}", .{idx});
+                    try owned.append(allocator, fl);
+                    try argv.append(allocator, fl);
+                }
+            }
+        }
+        return;
+    }
+
+    if (obj.get("exports")) |ev| {
+        if (ev == .object) {
+            var it = ev.object.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* != .object) continue;
+                if (entry.value_ptr.object.get("emitted")) |em| {
+                    if (em == .bool and !em.bool) continue;
+                }
+                if (entry.value_ptr.object.get("hotSym")) |hs| {
+                    if (hs == .string and hs.string.len > 0) {
+                        const fl = try std.fmt.allocPrint(allocator, "/EXPORT:{s}", .{hs.string});
+                        try owned.append(allocator, fl);
+                        try argv.append(allocator, fl);
+                    }
+                }
+            }
+        }
+    }
+    if (obj.get("ecsKernels")) |kv| {
+        if (kv == .array) {
+            for (kv.array.items) |item| {
+                if (item != .object) continue;
+                if (item.object.get("symV2")) |s2| {
+                    if (s2 == .string and s2.string.len > 0) {
+                        const fl = try std.fmt.allocPrint(allocator, "/EXPORT:{s}", .{s2.string});
+                        try owned.append(allocator, fl);
+                        try argv.append(allocator, fl);
+                    }
+                }
+                if (item.object.get("symAvx2")) |sa| {
+                    if (sa == .string and sa.string.len > 0) {
+                        const fl = try std.fmt.allocPrint(allocator, "/EXPORT:{s}", .{sa.string});
+                        try owned.append(allocator, fl);
+                        try argv.append(allocator, fl);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn replaceExtAlloc(allocator: std.mem.Allocator, p: []const u8, new_ext: []const u8) ![]u8 {
+    const ext = std.fs.path.extension(p);
+    const stem = if (ext.len > 0) p[0 .. p.len - ext.len] else p;
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, new_ext });
+}
+
+pub fn runAotCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    opts: args_mod.AotOpts,
+) !u8 {
+    const abs_input = try ju.resolvePathAlloc(allocator, io, opts.ts_file);
+    defer allocator.free(abs_input);
+    if (!ju.fileExists(io, abs_input)) {
+        const msg = try std.fmt.allocPrint(allocator, "r01-d-input: file not found '{s}'\n", .{opts.ts_file});
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return 2;
+    }
+
+    var fe = fe_mod.FrontendClient.init(allocator, io, sdk);
+    defer fe.deinit();
+    var bridge = core_mod.CoreIrBridge.init(allocator, io, sdk);
+    defer bridge.deinit();
+
+    var art = compileAotArtifact(allocator, io, sdk, &fe, &bridge, .{
+        .ts_file = abs_input,
+        .target = opts.target,
+        .entry = opts.entry,
+        .mode = if (opts.run) "exe" else opts.mode,
+        .profile = opts.profile,
+        .fast_dev = opts.fast_dev,
+        .emit_only_fn_ids = opts.emit_only_fn_ids,
+        .isa = opts.isa,
+        .out_path = opts.out_path,
+    }) catch return 2;
+    defer art.deinit();
+
+    if (opts.run and !std.mem.eql(u8, art.target, "linux-x86_64-gnu")) {
+        var meta = try compile_run.parseTmetaExports(allocator, if (art.aot_meta.len > 0) art.aot_meta else art.tmeta, opts.entry);
+        defer meta.deinit();
+        const ptypes: ?[]const []const u8 = if (meta.param_types.len > 0) meta.param_types else null;
+        var norm_args: [][]u8 = &.{};
+        defer {
+            for (norm_args) |s| allocator.free(s);
+            if (norm_args.len > 0) allocator.free(norm_args);
+        }
+        switch (try compile_run.validateAndNormalizeCliArgs(allocator, opts.args, ptypes, opts.entry)) {
+            .ok => |l| norm_args = l,
+            .reject => |em| {
+                defer allocator.free(em);
+                var rej: std.ArrayListUnmanaged(u8) = .empty;
+                defer rej.deinit(allocator);
+                try rej.appendSlice(allocator, "{\"status\":\"reject\",\"code\":\"r05-arg-type-mismatch\",\"message\":");
+                try ju.appendJsonString(&rej, allocator, em);
+                try rej.appendSlice(allocator, "}\n");
+                try ju.writeStdout(io, rej.items);
+                try ju.writeStderr(io, em);
+                try ju.writeStderr(io, "\n");
+                return 2;
+            },
+        }
+
+        var run_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer run_argv.deinit(allocator);
+        try run_argv.appendSlice(allocator, &.{ art.out_path, "--entry", opts.entry });
+        var args_joined: ?[]u8 = null;
+        defer if (args_joined) |aj| allocator.free(aj);
+        if (norm_args.len > 0) {
+            args_joined = try std.mem.join(allocator, ",", norm_args);
+            try run_argv.appendSlice(allocator, &.{ "--args", args_joined.? });
+        }
+        var fuel_str: ?[]u8 = null;
+        defer if (fuel_str) |fs| allocator.free(fs);
+        if (opts.fuel) |f| {
+            fuel_str = try std.fmt.allocPrint(allocator, "{d}", .{f});
+            try run_argv.appendSlice(allocator, &.{ "--fuel", fuel_str.? });
+        }
+
+        var cap = try ju.runProcessCapture(allocator, io, run_argv.items, null, null);
+        defer cap.deinit(allocator);
+        const split = ju.splitStdoutJsonLine(cap.stdout);
+        if (split.console_prefix.len > 0) try ju.writeStdout(io, split.console_prefix);
+        if (cap.stderr.len > 0) try ju.writeStderr(io, cap.stderr);
+
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        defer out.deinit(allocator);
+        const body = std.mem.trim(u8, split.json_line, " \t\r\n");
+        if (body.len >= 2 and body[0] == '{' and body[body.len - 1] == '}') {
+            try out.appendSlice(allocator, body[0 .. body.len - 1]);
+            try out.appendSlice(allocator, ",\"exePath\":");
+            try ju.appendJsonString(&out, allocator, art.out_path);
+            try out.appendSlice(allocator, ",\"pdbPath\":");
+            if (art.pdb_path) |pp| try ju.appendJsonString(&out, allocator, pp) else try out.appendSlice(allocator, "null");
+            if (art.fast_dev) try out.appendSlice(allocator, ",\"fastDevLink\":true");
+            if (opts.timings) {
+                try out.appendSlice(allocator, ",\"timingsMs\":");
+                try art.timings.appendJson(&out, allocator);
+            }
+            try out.appendSlice(allocator, "}\n");
+        } else {
+            try out.appendSlice(allocator, "{\"status\":\"error\",\"exePath\":");
+            try ju.appendJsonString(&out, allocator, art.out_path);
+            try out.appendSlice(allocator, "}\n");
+        }
+        if (opts.report_path) |rp| {
+            const abs_rp = try ju.resolvePathAlloc(allocator, io, rp);
+            defer allocator.free(abs_rp);
+            try ju.writeFileBytes(io, abs_rp, out.items);
+        }
+        try ju.writeStdout(io, out.items);
+        return if (cap.exit_code == 0) 0 else 2;
+    }
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"status\":\"ok\",\"target\":");
+    try ju.appendJsonString(&out, allocator, art.target);
+    try out.appendSlice(allocator, ",\"triple\":");
+    try ju.appendJsonString(&out, allocator, art.triple);
+    try out.appendSlice(allocator, ",\"mode\":");
+    try ju.appendJsonString(&out, allocator, art.mode);
+    try out.appendSlice(allocator, ",\"profile\":");
+    try ju.appendJsonString(&out, allocator, art.profile);
+    if (art.fast_dev) try out.appendSlice(allocator, ",\"fastDevLink\":true");
+    try out.appendSlice(allocator, ",\"outPath\":");
+    try ju.appendJsonString(&out, allocator, art.out_path);
+    try out.appendSlice(allocator, ",\"objPath\":");
+    try ju.appendJsonString(&out, allocator, art.obj_path);
+    try out.appendSlice(allocator, ",\"pdbPath\":");
+    if (art.pdb_path) |pp| try ju.appendJsonString(&out, allocator, pp) else try out.appendSlice(allocator, "null");
+    if (opts.timings) {
+        try out.appendSlice(allocator, ",\"timingsMs\":");
+        try art.timings.appendJson(&out, allocator);
+    }
+    try out.appendSlice(allocator, "}\n");
+
+    if (opts.report_path) |rp| {
+        const abs_rp = try ju.resolvePathAlloc(allocator, io, rp);
+        defer allocator.free(abs_rp);
+        try ju.writeFileBytes(io, abs_rp, out.items);
+    }
+    try ju.writeStdout(io, out.items);
+    return 0;
+}

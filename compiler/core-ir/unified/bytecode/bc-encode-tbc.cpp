@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: MIT
+#include "bc-builder.h"
+
+namespace tsfg::unified::bc {
+
+void pushU8(std::vector<uint8_t> &buf, uint8_t v) { buf.push_back(v); }
+void pushU16(std::vector<uint8_t> &buf, uint16_t v) {
+  buf.push_back(static_cast<uint8_t>(v & 0xFF));
+  buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+}
+void pushU32(std::vector<uint8_t> &buf, uint32_t v) {
+  for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+}
+void pushI32(std::vector<uint8_t> &buf, int32_t v) { pushU32(buf, static_cast<uint32_t>(v)); }
+void pushU64(std::vector<uint8_t> &buf, uint64_t v) {
+  for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+}
+void pushBytes(std::vector<uint8_t> &buf, const void *p, size_t n) {
+  const auto *b = static_cast<const uint8_t *>(p);
+  buf.insert(buf.end(), b, b + n);
+}
+
+int32_t flatConvScalarCode(llvm::StringRef dstType, llvm::StringRef srcType, llvm::StringRef convKind) {
+  // Exact flat `ConvCode` enum matching `runtime/tsfg-bytecode.zig:112-139` (0..25).
+  if (convKind == "wrap") {
+    if (dstType == "i8") return 10;
+    if (dstType == "i16") return 11;
+    if (dstType == "i32") return 12;
+    if (dstType == "i64" || dstType == "isize") return 13;
+    if (dstType == "u8") return 14;
+    if (dstType == "u16") return 15;
+    if (dstType == "u32") return 16;
+    if (dstType == "u64" || dstType == "usize") return 17;
+    return 12;
+  }
+  if (convKind == "reinterpret") {
+    if (srcType == "f32" && dstType == "u32") return 18;
+    if (srcType == "u32" && dstType == "f32") return 19;
+    if (srcType == "f64" && dstType == "u64") return 20;
+    if (srcType == "u64" && dstType == "f64") return 21;
+    if (srcType == "f32" && dstType == "i32") return 22;
+    if (srcType == "i32" && dstType == "f32") return 23;
+    if (srcType == "f64" && dstType == "i64") return 24;
+    if (srcType == "i64" && dstType == "f64") return 25;
+    if (dstType == "u32") return 18;
+    if (dstType == "f32") return (srcType == "i32") ? 23 : 19;
+    if (dstType == "u64") return 20;
+    if (dstType == "f64") return (srcType == "i64") ? 25 : 21;
+    if (dstType == "i32") return 22;
+    if (dstType == "i64") return 24;
+    return 18;
+  }
+  // Checked conversions (0..9)
+  if (dstType == "i8") return 0;
+  if (dstType == "i16") return 1;
+  if (dstType == "i32") return 2;
+  if (dstType == "i64" || dstType == "isize") return 3;
+  if (dstType == "u8") return 4;
+  if (dstType == "u16") return 5;
+  if (dstType == "u32") return 6;
+  if (dstType == "u64" || dstType == "usize") return 7;
+  if (dstType == "f32") return 8;
+  return 9; // checked_to_f64
+}
+
+int mathUnaryId(llvm::StringRef op) {
+  if (op == "abs") return 0;
+  if (op == "floor") return 1;
+  if (op == "ceil") return 2;
+  if (op == "round") return 3;
+  if (op == "trunc") return 4;
+  if (op == "sqrt") return 5;
+  if (op == "sin") return 6;
+  if (op == "cos") return 7;
+  if (op == "tan") return 8;
+  if (op == "exp") return 9;
+  if (op == "log") return 10;
+  if (op == "clz32") return 11;
+  if (op == "isNaN" || op == "Number.isNaN") return 12;
+  if (op == "isFinite" || op == "Number.isFinite") return 13;
+  if (op == "Number.isInteger") return 14;
+  return -1;
+}
+
+int mathBinaryId(llvm::StringRef op) {
+  if (op == "min") return 0;
+  if (op == "max") return 1;
+  if (op == "pow") return 2;
+  if (op == "atan2") return 3;
+  if (op == "imul") return 4;
+  return -1;
+}
+
+int32_t intWrapImmForType(llvm::StringRef t) {
+  if (t == "i8") return 8;
+  if (t == "u8") return -8;
+  if (t == "i16") return 16;
+  if (t == "u16") return -16;
+  return 0;
+}
+
+std::vector<llvm::StringRef> splitUnionArms(llvm::StringRef t) {
+  std::vector<llvm::StringRef> out;
+  int depth = 0;
+  size_t start = 0;
+  for (size_t i = 0; i <= t.size(); ++i) {
+    if (i < t.size()) {
+      char c = t[i];
+      if (c == '<' || c == '(' || c == '[') depth++;
+      else if (c == '>') {
+        if (!(i > 0 && t[i - 1] == '-')) depth--;
+      } else if (c == ')' || c == ']') depth--;
+      else if (c == '|' && depth == 0) {
+        auto part = t.slice(start, i).trim();
+        if (!part.empty()) out.push_back(part);
+        start = i + 1;
+      }
+    } else {
+      auto part = t.slice(start, i).trim();
+      if (!part.empty()) out.push_back(part);
+    }
+  }
+  return out;
+}
+
+bool isFloat32Or64Arm(llvm::StringRef t) {
+  return t == "f64" || t == "number" || t == "f32" || t == "f16";
+}
+
+bool isInt32OrSubArm(llvm::StringRef t) {
+  return t == "i32" || t == "i16" || t == "i8" || t == "u32" || t == "u16" || t == "u8";
+}
+
+bool isSmallNumericArm(llvm::StringRef t) {
+  return isFloat32Or64Arm(t) || isInt32OrSubArm(t);
+}
+
+bool isDynamicTypeStr(llvm::StringRef t) {
+  return t.empty() || t == "unknown" || t == "any";
+}
+
+bool isAllSmallNumericType(llvm::StringRef t) {
+  if (isDynamicTypeStr(t)) return false;
+  auto arms = splitUnionArms(t);
+  if (arms.empty()) return false;
+  for (auto a : arms) {
+    if (!isSmallNumericArm(a)) return false;
+  }
+  return true;
+}
+
+bool mayContainSmallNumeric(llvm::StringRef t) {
+  if (isDynamicTypeStr(t)) return true;
+  for (auto a : splitUnionArms(t)) {
+    if (isSmallNumericArm(a) || isDynamicTypeStr(a)) return true;
+  }
+  return false;
+}
+
+bool isTupleTypeStr(llvm::StringRef t) {
+  t.consume_front("ro:");
+  return t.starts_with("[") && t.ends_with("]");
+}
+
+bool isArrayLikeTypeStr(llvm::StringRef t) {
+  t.consume_front("ro:");
+  return isArrayType(t) || isTupleTypeStr(t);
+}
+
+bool isStaticPureArrayType(llvm::StringRef t) {
+  if (isDynamicTypeStr(t) || isUnionType(t)) return false;
+  return isArrayLikeTypeStr(t);
+}
+
+bool mayContainArrayType(llvm::StringRef t) {
+  if (isDynamicTypeStr(t)) return true;
+  for (auto a : splitUnionArms(t)) {
+    if (isArrayLikeTypeStr(a) || isDynamicTypeStr(a)) return true;
+  }
+  return false;
+}
+
+bool mayBeUndefinedType(llvm::StringRef t) {
+  if (isDynamicTypeStr(t)) return true;
+  for (auto a : splitUnionArms(t)) {
+    if (a == "undefined" || a == "void" || isDynamicTypeStr(a)) return true;
+  }
+  return false;
+}
+
+bool mayBeNullishType(llvm::StringRef t) {
+  if (isDynamicTypeStr(t)) return true;
+  for (auto a : splitUnionArms(t)) {
+    if (a == "undefined" || a == "null" || a == "void" || isDynamicTypeStr(a)) return true;
+  }
+  return false;
+}
+
+std::string unwrapArrayElemType(llvm::StringRef rawType) {
+  std::string s = stripNullish(rawType);
+  llvm::StringRef t = s;
+  t.consume_front("ro:");
+  if (t.starts_with("Array<") && t.ends_with(">")) return t.slice(6, t.size() - 1).str();
+  if (t.starts_with("ReadonlyArray<") && t.ends_with(">")) return t.slice(14, t.size() - 1).str();
+  if (t.ends_with("[]")) return t.drop_back(2).str();
+  return "";
+}
+
+int numericTagBucket(llvm::StringRef t) {
+  if (t == "i32" || t == "i16" || t == "i8") return 1;
+  if (t == "u32" || t == "u16" || t == "u8") return 2;
+  if (t == "f32" || t == "f16") return 3;
+  if (t == "f64" || t == "number") return 4;
+  return 0;
+}
+
+bool needsMixedNumericEq(llvm::StringRef lhsTy, llvm::StringRef rhsTy) {
+  if (!mayContainSmallNumeric(lhsTy) || !mayContainSmallNumeric(rhsTy)) return false;
+  if (!isDynamicTypeStr(lhsTy) && !isUnionType(lhsTy) &&
+      !isDynamicTypeStr(rhsTy) && !isUnionType(rhsTy)) {
+    int lb = numericTagBucket(lhsTy);
+    int rb = numericTagBucket(rhsTy);
+    if (lb != 0 && lb == rb) return false;
+  }
+  return true;
+}
+
+uint16_t parseFnSigParamCount(llvm::StringRef sig, uint16_t fallback) {
+  sig = sig.trim();
+  if (sig.starts_with("fn(")) {
+    int depth = 0;
+    size_t closeIdx = llvm::StringRef::npos;
+    for (size_t i = 2; i < sig.size(); ++i) {
+      char c = sig[i];
+      if (c == '<' || c == '(' || c == '[') depth++;
+      else if (c == '>') {
+        if (!(i > 0 && sig[i - 1] == '-')) depth--;
+      } else if (c == ')' || c == ']') {
+        depth--;
+        if (depth == 0 && c == ')') {
+          closeIdx = i;
+          break;
+        }
+      }
+    }
+    if (closeIdx != llvm::StringRef::npos) {
+      llvm::StringRef inner = sig.slice(3, closeIdx).trim();
+      if (inner.empty()) return 0;
+      uint16_t count = 1;
+      int d = 0;
+      for (size_t i = 0; i < inner.size(); ++i) {
+        char c = inner[i];
+        if (c == '<' || c == '(' || c == '[') d++;
+        else if (c == '>') {
+          if (!(i > 0 && inner[i - 1] == '-')) d--;
+        } else if (c == ')' || c == ']') d--;
+        else if (c == ',' && d == 0) count++;
+      }
+      return count;
+    }
+  }
+  return fallback;
+}
+
+uint16_t resolveCallbackArity(const HirExpr *cbExpr, const HirProgram &prog,
+                              uint16_t defaultArity, uint16_t maxArity) {
+  uint16_t arity = defaultArity;
+  if (cbExpr) {
+    if ((cbExpr->kind == "closure" || cbExpr->kind == "fn_ref") && !cbExpr->target.empty()) {
+      if (const auto *tfn = prog.findFunction(cbExpr->target)) {
+        arity = static_cast<uint16_t>(tfn->params.size());
+      }
+    } else if (!cbExpr->type.empty()) {
+      std::string stripped = stripNullish(cbExpr->type);
+      arity = parseFnSigParamCount(stripped, defaultArity);
+    }
+  }
+  return std::min<uint16_t>(arity, maxArity);
+}
+
+// Strict fuel-stripped CFG verifier matching `tsfg-bytecode.zig` soundness rules!
+bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint32_t strPoolSize, std::string &errOut) {
+  if (fn.ops.empty()) {
+    errOut = "[unified-bc-verify] function '" + fn.name + "' has zero instructions";
+    return false;
+  }
+  if (fn.ops[0].op != OP_FUEL || fn.ops[0].a != 1) {
+    errOut = "[unified-bc-verify] function '" + fn.name + "' missing entry fuel at PC 0";
+    return false;
+  }
+  if (fn.regCount == 0 || fn.regCount > 512) {
+    errOut = "[unified-bc-verify] function '" + fn.name + "' register count out of bounds: " + std::to_string(fn.regCount);
+    return false;
+  }
+  const uint8_t maxOp = (wireVer >= 3) ? 173 : 105;
+  const uint32_t n = static_cast<uint32_t>(fn.ops.size());
+  for (uint32_t pc = 0; pc < n; ++pc) {
+    const auto &ins = fn.ops[pc];
+    if (ins.op > maxOp) {
+      errOut = "[unified-bc-verify] function '" + fn.name + "' opcode " + std::to_string(ins.op) +
+               " exceeds wire version " + std::to_string(wireVer);
+      return false;
+    }
+    if (ins.op == OP_CONV_SCALAR && (ins.imm32 < 0 || ins.imm32 > 25)) {
+      errOut = "[unified-bc-verify] function '" + fn.name + "' conv_scalar ConvCode out of 0..25 range: " +
+               std::to_string(ins.imm32);
+      return false;
+    }
+    if (ins.op == OP_BR || ins.op == OP_COND_BR) {
+      if (ins.imm32 < 0 || static_cast<uint32_t>(ins.imm32) >= n) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid jump target at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+    if (ins.op == OP_CALL_DIRECT || ins.op == OP_CALL_METHOD || ins.op == OP_CALL_HOT) {
+      if (ins.imm32 < 0 || static_cast<uint32_t>(ins.imm32) >= totalFns) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid call target at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+    if (ins.op == OP_CALL_HOST) {
+      if (ins.imm32 < 0 || static_cast<uint32_t>(ins.imm32) >= strPoolSize) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid call_host string index at pc=" + std::to_string(pc);
+        return false;
+      }
+      if (static_cast<uint32_t>(ins.a) + static_cast<uint32_t>(ins.b) > fn.regCount) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' call_host arg range exceeds regCount at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+    if (ins.op == OP_SCRATCH_WRITE) {
+      if (ins.imm32 < 0 || ins.imm32 > 6 || ins.b != 3 ||
+          static_cast<uint32_t>(ins.a) + 3u > fn.regCount) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid scratch_write at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+  }
+  uint8_t lastOp = fn.ops.back().op;
+  if (lastOp != OP_RET && lastOp != OP_THROW_EXC && lastOp != OP_UNREACHABLE_TRAP && lastOp != OP_BR) {
+    errOut = "[unified-bc-verify] function '" + fn.name + "' is unterminated";
+    return false;
+  }
+  for (const auto &h : fn.handlers) {
+    if (h.tryStart >= h.tryEnd || h.tryEnd > n || h.handlerPc >= n) {
+      errOut = "[unified-bc-verify] function '" + fn.name + "' invalid exception handler bounds";
+      return false;
+    }
+  }
+
+  // Fuel-stripped 3-color DFS cycle check (rejects ANY cycle lacking an OP_FUEL instruction!).
+  std::vector<uint8_t> color(n, 0); // 0=unvisited, 1=visiting, 2=done
+  std::vector<std::pair<uint32_t, uint32_t>> stack;
+  for (uint32_t start = 0; start < n; ++start) {
+    if (color[start] != 0 || fn.ops[start].op == OP_FUEL) continue;
+    stack.push_back({start, 0});
+    color[start] = 1;
+    while (!stack.empty()) {
+      auto &[u, step] = stack.back();
+      const auto &ins = fn.ops[u];
+      uint32_t succs[2];
+      uint32_t sc = 0;
+      if (ins.op == OP_RET || ins.op == OP_THROW_EXC || ins.op == OP_UNREACHABLE_TRAP) {
+        sc = 0;
+      } else if (ins.op == OP_BR) {
+        succs[sc++] = static_cast<uint32_t>(ins.imm32);
+      } else if (ins.op == OP_COND_BR) {
+        succs[sc++] = static_cast<uint32_t>(ins.imm32);
+        if (u + 1 < n) succs[sc++] = u + 1;
+      } else {
+        if (u + 1 < n) succs[sc++] = u + 1;
+      }
+      if (step < sc) {
+        uint32_t v = succs[step++];
+        if (fn.ops[v].op == OP_FUEL) continue; // fuel edge cuts cycles!
+        if (color[v] == 1) {
+          errOut = "[unified-bc-verify] function '" + fn.name + "' contains unmetered CFG cycle at pc=" + std::to_string(v);
+          return false;
+        }
+        if (color[v] == 0) {
+          color[v] = 1;
+          stack.push_back({v, 0});
+        }
+      } else {
+        color[u] = 2;
+        stack.pop_back();
+      }
+    }
+  }
+  return true;
+}
+
+bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effects,
+                         const BytecodeEmitOptions &opts, BytecodeEmitResult &out,
+                         std::string &errorOut) {
+  (void)effects;
+  ModuleCompiler mc(prog, opts);
+  const uint32_t wireVer = (opts.wireVersion == 2) ? 2u : 3u;
+
+  std::vector<RawFn> compiledFns;
+  compiledFns.reserve(prog.functions.size());
+  for (const auto &fn : prog.functions) {
+    FnCompiler fc(mc, fn);
+    if (!fc.compile()) {
+      errorOut = fc.error;
+      return false;
+    }
+    compiledFns.push_back(std::move(fc.out));
+  }
+
+  for (const auto &rf : compiledFns) {
+    if (!verifyCompiledFn(rf, wireVer, static_cast<uint32_t>(compiledFns.size()),
+                          static_cast<uint32_t>(mc.strPool.size()), errorOut)) {
+      return false;
+    }
+  }
+
+  // Compute canonical hashes
+  std::array<uint8_t, 32> modId = digestOrHash32(opts.moduleIdOverride.empty() ? prog.rootFile : opts.moduleIdOverride);
+  std::array<uint8_t, 32> abiH = digestOrHash32(opts.abiHashOverride.empty() ? prog.abiHash : opts.abiHashOverride);
+  std::array<uint8_t, 32> schemaH =
+      digestOrHash32(opts.staticSchemaHashOverride.empty() ? prog.staticSchemaHash : opts.staticSchemaHashOverride);
+
+  // Serialize payload
+  std::vector<uint8_t> payload;
+  payload.reserve(4096);
+  pushBytes(payload, modId.data(), 32);
+  pushBytes(payload, abiH.data(), 32);
+  pushBytes(payload, schemaH.data(), 32);
+  pushU64(payload, opts.codeVersion);
+  pushU16(payload, static_cast<uint16_t>(mc.totalGlobals));
+  pushU16(payload, 0); // required_capabilities_count
+
+  // const_pool_f64
+  pushU16(payload, static_cast<uint16_t>(mc.f64Pool.size()));
+  for (uint64_t bits : mc.f64Pool) pushU64(payload, bits);
+
+  // const_pool_str (present in v2 and v3)
+  pushU16(payload, static_cast<uint16_t>(mc.strPool.size()));
+  for (const auto &s : mc.strPool) {
+    pushU32(payload, static_cast<uint32_t>(s.size()));
+    for (uint16_t cu : s) pushU16(payload, cu);
+  }
+
+  // v3 extension: type_table before functions (frozen contract §2)
+  if (wireVer >= 3) {
+    pushU16(payload, static_cast<uint16_t>(mc.typeTable.size()));
+    for (const auto &te : mc.typeTable) {
+      pushU32(payload, te.numericTypeId);
+      pushU8(payload, te.kind);
+      pushU16(payload, te.scalarFields);
+      pushU16(payload, te.refFields);
+      pushU16(payload, static_cast<uint16_t>(te.vtableFnIndices.size()));
+      for (uint32_t idx : te.vtableFnIndices) pushU32(payload, idx);
+    }
+  }
+
+  // functions (exact wire layout matching `runtime/tsfg-bytecode.zig:565-577`)
+  pushU16(payload, static_cast<uint16_t>(compiledFns.size()));
+  for (const auto &f : compiledFns) {
+    pushBytes(payload, f.functionId.data(), 32);
+    pushU16(payload, f.paramCount);
+    pushU16(payload, f.regCount);
+    pushU64(payload, f.refRegMask);
+    if (wireVer >= 3) {
+      pushU8(payload, f.isExported ? 1 : 0);
+      pushU16(payload, static_cast<uint16_t>(f.name.size()));
+      pushBytes(payload, f.name.data(), f.name.size());
+      pushBytes(payload, f.sigHash.data(), 32);
+      pushBytes(payload, f.effectHash.data(), 32);
+      pushBytes(payload, f.captureLayoutHash.data(), 32);
+    }
+    pushU16(payload, static_cast<uint16_t>(f.handlers.size()));
+    for (const auto &h : f.handlers) {
+      pushU32(payload, h.tryStart);
+      pushU32(payload, h.tryEnd);
+      pushU32(payload, h.handlerPc);
+      pushU8(payload, h.isFinally ? 1 : 0);
+    }
+    pushU32(payload, static_cast<uint32_t>(f.ops.size()));
+    for (const auto &op : f.ops) {
+      pushU8(payload, op.op);
+      pushU8(payload, 0);
+      pushU16(payload, op.dst);
+      pushU16(payload, op.a);
+      pushU16(payload, op.b);
+      pushI32(payload, op.imm32);
+      pushU32(payload, op.start);
+      pushU32(payload, op.end);
+    }
+  }
+
+  auto digest = sha256RawBytes(payload.data(), payload.size());
+  uint32_t totalLen = static_cast<uint32_t>(48 + payload.size());
+
+  out.bytes.clear();
+  out.bytes.reserve(totalLen);
+  pushBytes(out.bytes, "TSFGR05B", 8);
+  pushU32(out.bytes, wireVer);
+  pushU32(out.bytes, totalLen);
+  pushBytes(out.bytes, digest.data(), 32);
+  pushBytes(out.bytes, payload.data(), payload.size());
+  out.wireVersion = wireVer;
+
+  // Build `.tmeta` JSON sidecar
+  llvm::json::Object exportsObj;
+  for (const auto &[expName, targetId] : prog.exports) {
+    auto fit = prog.fnIndexById.find(targetId);
+    if (fit != prog.fnIndexById.end()) {
+      const auto &hf = prog.functions[fit->second];
+      llvm::json::Array pTypes;
+      for (const auto &p : hf.params) pTypes.push_back(p.type);
+      exportsObj[expName] = llvm::json::Object{
+          {"fnIdx", static_cast<int64_t>(fit->second)},
+          {"functionId", hf.id},
+          {"name", hf.name},
+          {"kind", hf.kind},
+          {"paramCount", static_cast<int64_t>(hf.params.size())},
+          {"paramTypes", std::move(pTypes)},
+          {"returnType", hf.returnType},
+          {"signatureKey", hf.signatureKey},
+          {"signatureHash", hf.signatureHash},
+          {"effectHash", hf.effectHash},
+          {"captureLayoutHash", hf.captureLayoutHash},
+      };
+    }
+  }
+
+  llvm::json::Array initIndices;
+  for (const auto &initId : prog.initOrder) {
+    auto fit = prog.fnIndexById.find(initId);
+    if (fit != prog.fnIndexById.end()) {
+      const auto &cf = compiledFns[fit->second];
+      bool isEmptyStub = (cf.ops.size() == 2 && cf.ops[0].op == OP_FUEL && cf.ops[1].op == OP_RET) ||
+                         (cf.ops.size() == 3 && cf.ops[0].op == OP_FUEL && cf.ops[1].op == OP_CONST_UNDEF &&
+                          cf.ops[2].op == OP_RET);
+      if (isEmptyStub) continue;
+      initIndices.push_back(static_cast<int64_t>(fit->second));
+    }
+  }
+
+  llvm::json::Array fnsArr;
+  for (size_t i = 0; i < prog.functions.size(); ++i) {
+    const auto &hf = prog.functions[i];
+    llvm::json::Array pTypes;
+    for (const auto &p : hf.params) pTypes.push_back(p.type);
+    llvm::json::Array effs;
+    for (const auto &e : hf.effects) effs.push_back(e);
+    fnsArr.push_back(llvm::json::Object{
+        {"index", static_cast<int64_t>(i)},
+        {"id", hf.id},
+        {"name", hf.name},
+        {"kind", hf.kind},
+        {"exported", hf.exported},
+        {"isAbi", hf.isAbi},
+        {"paramCount", static_cast<int64_t>(compiledFns[i].paramCount)},
+        {"paramTypes", std::move(pTypes)},
+        {"returnType", hf.returnType},
+        {"signatureHash", hf.signatureHash},
+        {"effectHash", hf.effectHash},
+        {"captureLayoutHash", hf.captureLayoutHash},
+        {"effects", std::move(effs)},
+    });
+  }
+
+  llvm::json::Array compArr;
+  llvm::json::Array ecsArr;
+  llvm::json::Array gpuArr;
+  for (const auto &td : prog.types) {
+    if (td.kind == "component") {
+      compArr.push_back(llvm::json::Object{
+          {"id", td.id},
+          {"name", td.name},
+          {"numericTypeId", static_cast<int64_t>(td.numericTypeId)},
+          {"layoutHash", td.layoutHash},
+      });
+    }
+  }
+  for (const auto &hf : prog.functions) {
+    if (hf.ecsSystem) {
+      llvm::json::Array acc;
+      for (const auto &a : hf.ecsSystem->accesses) {
+        acc.push_back(llvm::json::Object{
+            {"component", a.component},
+            {"componentId", a.componentId},
+            {"access", a.access},
+        });
+      }
+      auto encodeFilters = [](const std::vector<HirEcsFilterComponent> &fs) {
+        llvm::json::Array outArr;
+        for (const auto &f : fs) {
+          llvm::json::Object fo{{"component", f.component}};
+          if (!f.componentId.empty()) fo["componentId"] = f.componentId;
+          outArr.push_back(std::move(fo));
+        }
+        return outArr;
+      };
+      llvm::json::Object sysObj{
+          {"name", hf.ecsSystem->name},
+          {"functionId", hf.id},
+          {"accesses", std::move(acc)},
+      };
+      if (!hf.ecsSystem->commandParam.empty()) {
+        sysObj["commandParam"] = hf.ecsSystem->commandParam;
+      }
+      if (!hf.ecsSystem->withComponents.empty()) {
+        sysObj["withComponents"] = encodeFilters(hf.ecsSystem->withComponents);
+      }
+      if (!hf.ecsSystem->withoutComponents.empty()) {
+        sysObj["withoutComponents"] = encodeFilters(hf.ecsSystem->withoutComponents);
+      }
+      if (!hf.ecsSystem->changedComponents.empty()) {
+        sysObj["changedComponents"] = encodeFilters(hf.ecsSystem->changedComponents);
+      }
+      ecsArr.push_back(std::move(sysObj));
+    }
+    if (hf.gpuKernel) {
+      llvm::json::Array binds;
+      for (const auto &b : hf.gpuKernel->bindings) {
+        binds.push_back(llvm::json::Object{
+            {"name", b.name},
+            {"binding", static_cast<int64_t>(b.binding)},
+            {"addressSpace", b.addressSpace},
+            {"elementType", b.elementType},
+        });
+      }
+      gpuArr.push_back(llvm::json::Object{
+          {"name", hf.gpuKernel->name},
+          {"functionId", hf.id},
+          {"workgroupSize", static_cast<int64_t>(hf.gpuKernel->workgroupSize)},
+          {"bindings", std::move(binds)},
+      });
+    }
+  }
+
+  llvm::json::Array globalsArr;
+  for (const auto &g : prog.globals) {
+    globalsArr.push_back(llvm::json::Object{
+        {"id", g.id},
+        {"name", g.name},
+        {"slot", static_cast<int64_t>(g.slotIndex)},
+        {"type", g.type},
+    });
+  }
+
+  out.tmetaJson = llvm::json::Object{
+      {"family", "tsfg.unified-tmeta"},
+      {"schemaVersion", "tsfg.hir.v1"},
+      {"bytecodeVersion", static_cast<int64_t>(wireVer)},
+      {"bytecodeBytes", static_cast<int64_t>(out.bytes.size())},
+      {"bytecodeSha256", sha256Prefixed(llvm::StringRef(reinterpret_cast<const char *>(out.bytes.data()), out.bytes.size()))},
+      {"rootFile", prog.rootFile},
+      {"target", prog.target},
+      {"abiHash", prog.abiHash},
+      {"staticSchemaHash", prog.staticSchemaHash},
+      {"codeVersion", static_cast<int64_t>(opts.codeVersion)},
+      {"globalCount", static_cast<int64_t>(mc.totalGlobals)},
+      {"globals", std::move(globalsArr)},
+      {"initFnIndices", std::move(initIndices)},
+      {"exports", std::move(exportsObj)},
+      {"functions", std::move(fnsArr)},
+      {"components", std::move(compArr)},
+      {"ecsSystems", std::move(ecsArr)},
+      {"gpuKernels", std::move(gpuArr)},
+  };
+  return true;
+}
+
+} // namespace tsfg::unified::bc

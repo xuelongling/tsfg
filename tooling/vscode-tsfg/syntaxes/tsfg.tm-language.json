@@ -1,0 +1,44 @@
+{
+  "scopeName": "tsfg.injection",
+  "injectionSelector": "L:source.ts -comment -string, L:source.tsx -comment -string",
+  "patterns": [
+    {
+      "include": "#tsfg-decorators"
+    },
+    {
+      "include": "#tsfg-scalar-types"
+    },
+    {
+      "include": "#tsfg-value-views"
+    },
+    {
+      "include": "#tsfg-intrinsics"
+    }
+  ],
+  "repository": {
+    "tsfg-decorators": {
+      "name": "meta.decorator.tsfg",
+      "match": "(@)(no_alloc|no_gc|no_host_io|must_use|system|component|tsfgComponent|gpu_kernel|value|tsfgValue|abi)\\b",
+      "captures": {
+        "1": {
+          "name": "punctuation.decorator.tsfg"
+        },
+        "2": {
+          "name": "entity.name.function.decorator.tsfg storage.modifier.tsfg"
+        }
+      }
+    },
+    "tsfg-scalar-types": {
+      "name": "support.type.primitive.tsfg",
+      "match": "\\b(i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f16|f32|f64|bool|Vec2f|Vec3f|Vec4f|Quatf|Mat4f)\\b"
+    },
+    "tsfg-value-views": {
+      "name": "support.type.builtin.tsfg",
+      "match": "\\b(Span|ReadSpan|ScratchSpan|ReadScratchSpan|ScratchArena|StringView|Handle|Query|Read|Write|With|Without|Changed|CommandBuffer|StorageBuffer|StorageReadBuffer|UniformBuffer|WorkgroupShared|ByteReader|ByteWriter)\\b"
+    },
+    "tsfg-intrinsics": {
+      "name": "support.function.builtin.tsfg",
+      "match": "\\b(withScratch|readSpan|mutSpan|byteReader|byteWriter|declareWorkgroupShared|gpuGlobalInvocationId[XYZ]|gpuLocalInvocationId[XYZ]|gpuWorkgroupId[XYZ]|gpuLocalInvocationIndex|gpuWorkgroupBarrier|gpuAtomic(?:Add|Sub|Min|Max|And|Or|Xor|Exchange|CompareExchange)|(?:to|wrap)(?:I8|I16|I32|I64|Isize|U8|U16|U32|U64|Usize|F16|F32|F64)|(?:i8|i16|i32|i64|isize|u8|u16|u32|u64|usize|f16|f32|f64)Checked|f16ToU16Bits|u16BitsToF16|f32ToU32Bits|u32BitsToF32|f64ToU64Bits|u64BitsToF64|assertNever)\\b"
+    }
+  }
+}

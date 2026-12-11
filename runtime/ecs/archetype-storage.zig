@@ -1,0 +1,995 @@
+// SPDX-License-Identifier: MIT
+//! Dynamic Schema-Driven SoA ECS Archetype Storage (`DynamicEcsWorld`, `DynamicChunk`, `DynamicColumn`).
+const std = @import("std");
+const legacy = @import("legacy-world.zig");
+const tweak_tx = @import("tweak-tx.zig");
+
+const EcsError = legacy.EcsError;
+const EntityHandle = legacy.EntityHandle;
+const EntityRecord = legacy.EntityRecord;
+const CHUNK_CAP = legacy.CHUNK_CAP;
+
+pub const ComponentFieldKind = enum(u8) {
+    f32 = 0,
+    f64 = 1,
+    i32 = 2,
+    u32 = 3,
+    i64 = 4,
+    u64 = 5,
+    bool = 6,
+    i8 = 7,
+    u8 = 8,
+    i16 = 9,
+    u16 = 10,
+
+    pub fn byteSize(self: ComponentFieldKind) usize {
+        return switch (self) {
+            .bool, .i8, .u8 => 1,
+            .i16, .u16 => 2,
+            .f32, .i32, .u32 => 4,
+            .f64, .i64, .u64 => 8,
+        };
+    }
+
+    pub fn alignment(self: ComponentFieldKind) usize {
+        return self.byteSize();
+    }
+
+    pub fn fromName(name: []const u8) ?ComponentFieldKind {
+        if (std.mem.eql(u8, name, "f32")) return .f32;
+        if (std.mem.eql(u8, name, "f64") or std.mem.eql(u8, name, "number")) return .f64;
+        if (std.mem.eql(u8, name, "i32")) return .i32;
+        if (std.mem.eql(u8, name, "u32")) return .u32;
+        if (std.mem.eql(u8, name, "i64")) return .i64;
+        if (std.mem.eql(u8, name, "u64")) return .u64;
+        if (std.mem.eql(u8, name, "bool") or std.mem.eql(u8, name, "boolean")) return .bool;
+        if (std.mem.eql(u8, name, "i8")) return .i8;
+        if (std.mem.eql(u8, name, "u8")) return .u8;
+        if (std.mem.eql(u8, name, "i16")) return .i16;
+        if (std.mem.eql(u8, name, "u16")) return .u16;
+        return null;
+    }
+
+    pub fn typeName(self: ComponentFieldKind) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const FieldValue = union(ComponentFieldKind) {
+    f32: f32,
+    f64: f64,
+    i32: i32,
+    u32: u32,
+    i64: i64,
+    u64: u64,
+    bool: bool,
+    i8: i8,
+    u8: u8,
+    i16: i16,
+    u16: u16,
+};
+
+pub const ComponentFieldInit = struct {
+    name: []const u8,
+    kind: ComponentFieldKind,
+    offset: ?usize = null,
+};
+
+pub const ComponentFieldSpec = struct {
+    name: []const u8,
+    kind: ComponentFieldKind,
+    offset: usize,
+};
+
+pub const ComponentSchema = struct {
+    id: u32,
+    name: []const u8,
+    stride: usize,
+    alignment: usize,
+    fields: []ComponentFieldSpec,
+    metadata_stripped: bool = false,
+
+    pub fn findField(self: *const ComponentSchema, field_name: []const u8) ?usize {
+        for (self.fields, 0..) |f, i| {
+            if (std.mem.eql(u8, f.name, field_name)) return i;
+        }
+        return null;
+    }
+};
+
+/// Backward-compatible alias for legacy callers.
+pub const DynamicComponentDesc = ComponentSchema;
+
+pub const DynamicColumn = struct {
+    comp_id: u32,
+    stride: usize,
+    data: []u8, // CHUNK_CAP * stride packed view for AoS byte interop
+    field_specs: []const ComponentFieldSpec = &.{},
+    field_buffers: [][]align(16) u8 = &.{}, // True contiguous 16-byte-aligned SoA array per field!
+    last_changed_tick: u64 = 0,
+    readers: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    writer: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+    pub fn markChanged(self: *DynamicColumn, tick: u64) void {
+        if (tick > self.last_changed_tick) self.last_changed_tick = tick;
+    }
+
+    pub fn lastChangedTick(self: *const DynamicColumn) u64 {
+        return self.last_changed_tick;
+    }
+
+    pub fn acquireRead(self: *DynamicColumn) EcsError!void {
+        if (self.writer.load(.acquire)) return error.BorrowConflict;
+        _ = self.readers.fetchAdd(1, .acq_rel);
+        if (self.writer.load(.acquire)) {
+            _ = self.readers.fetchSub(1, .acq_rel);
+            return error.BorrowConflict;
+        }
+    }
+
+    pub fn releaseRead(self: *DynamicColumn) void {
+        _ = self.readers.fetchSub(1, .acq_rel);
+    }
+
+    pub fn acquireWrite(self: *DynamicColumn) EcsError!void {
+        if (self.writer.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return error.BorrowConflict;
+        if (self.readers.load(.acquire) > 0) {
+            self.writer.store(false, .release);
+            return error.BorrowConflict;
+        }
+    }
+
+    pub fn releaseWrite(self: *DynamicColumn) void {
+        self.writer.store(false, .release);
+    }
+
+    pub fn isBorrowed(self: *const DynamicColumn) bool {
+        return self.writer.load(.acquire) or self.readers.load(.acquire) > 0;
+    }
+
+    pub fn fieldSliceF32(self: *DynamicColumn, field_idx: usize, len: usize) EcsError![]f32 {
+        if (field_idx >= self.field_specs.len) return error.FieldOutOfBounds;
+        if (self.field_specs[field_idx].kind != .f32) return error.FieldTypeMismatch;
+        const raw = self.field_buffers[field_idx];
+        const ptr: [*]f32 = @ptrCast(@alignCast(raw.ptr));
+        return ptr[0..@min(len, CHUNK_CAP)];
+    }
+
+    pub fn fieldSliceF64(self: *DynamicColumn, field_idx: usize, len: usize) EcsError![]f64 {
+        if (field_idx >= self.field_specs.len) return error.FieldOutOfBounds;
+        if (self.field_specs[field_idx].kind != .f64) return error.FieldTypeMismatch;
+        const raw = self.field_buffers[field_idx];
+        const ptr: [*]f64 = @ptrCast(@alignCast(raw.ptr));
+        return ptr[0..@min(len, CHUNK_CAP)];
+    }
+
+    pub fn fieldSliceI32(self: *DynamicColumn, field_idx: usize, len: usize) EcsError![]i32 {
+        if (field_idx >= self.field_specs.len) return error.FieldOutOfBounds;
+        if (self.field_specs[field_idx].kind != .i32) return error.FieldTypeMismatch;
+        const raw = self.field_buffers[field_idx];
+        const ptr: [*]i32 = @ptrCast(@alignCast(raw.ptr));
+        return ptr[0..@min(len, CHUNK_CAP)];
+    }
+
+    pub fn fieldSliceU32(self: *DynamicColumn, field_idx: usize, len: usize) EcsError![]u32 {
+        if (field_idx >= self.field_specs.len) return error.FieldOutOfBounds;
+        if (self.field_specs[field_idx].kind != .u32) return error.FieldTypeMismatch;
+        const raw = self.field_buffers[field_idx];
+        const ptr: [*]u32 = @ptrCast(@alignCast(raw.ptr));
+        return ptr[0..@min(len, CHUNK_CAP)];
+    }
+
+    pub fn fieldSliceI64(self: *DynamicColumn, field_idx: usize, len: usize) EcsError![]i64 {
+        if (field_idx >= self.field_specs.len) return error.FieldOutOfBounds;
+        if (self.field_specs[field_idx].kind != .i64) return error.FieldTypeMismatch;
+        const raw = self.field_buffers[field_idx];
+        const ptr: [*]i64 = @ptrCast(@alignCast(raw.ptr));
+        return ptr[0..@min(len, CHUNK_CAP)];
+    }
+
+    pub fn fieldSliceU64(self: *DynamicColumn, field_idx: usize, len: usize) EcsError![]u64 {
+        if (field_idx >= self.field_specs.len) return error.FieldOutOfBounds;
+        if (self.field_specs[field_idx].kind != .u64) return error.FieldTypeMismatch;
+        const raw = self.field_buffers[field_idx];
+        const ptr: [*]u64 = @ptrCast(@alignCast(raw.ptr));
+        return ptr[0..@min(len, CHUNK_CAP)];
+    }
+
+    pub fn fieldSliceBool(self: *DynamicColumn, field_idx: usize, len: usize) EcsError![]u8 {
+        if (field_idx >= self.field_specs.len) return error.FieldOutOfBounds;
+        if (self.field_specs[field_idx].kind != .bool) return error.FieldTypeMismatch;
+        const raw = self.field_buffers[field_idx];
+        return raw[0..@min(len, CHUNK_CAP)];
+    }
+
+    pub fn fieldRawBytes(self: *DynamicColumn, field_idx: usize) EcsError![]align(16) u8 {
+        if (field_idx >= self.field_buffers.len) return error.FieldOutOfBounds;
+        return self.field_buffers[field_idx];
+    }
+
+    pub fn syncRowToPacked(self: *DynamicColumn, row: usize) void {
+        if (self.field_specs.len == 0) return;
+        const base = row * self.stride;
+        @memset(self.data[base .. base + self.stride], 0);
+        for (self.field_specs, 0..) |f, fi| {
+            const fsz = f.kind.byteSize();
+            const src_off = row * fsz;
+            @memcpy(self.data[base + f.offset .. base + f.offset + fsz], self.field_buffers[fi][src_off .. src_off + fsz]);
+        }
+    }
+
+    pub fn syncAllToPacked(self: *DynamicColumn, len: usize) void {
+        if (self.field_specs.len == 0) return;
+        for (0..len) |r| self.syncRowToPacked(r);
+    }
+
+    pub fn scatterRowFromPacked(self: *DynamicColumn, row: usize) void {
+        if (self.field_specs.len == 0) return;
+        const base = row * self.stride;
+        for (self.field_specs, 0..) |f, fi| {
+            const fsz = f.kind.byteSize();
+            const dst_off = row * fsz;
+            @memcpy(self.field_buffers[fi][dst_off .. dst_off + fsz], self.data[base + f.offset .. base + f.offset + fsz]);
+        }
+    }
+
+    fn copyRowFrom(dst: *DynamicColumn, dst_row: usize, src: *const DynamicColumn, src_row: usize) void {
+        const dst_off = dst_row * dst.stride;
+        const src_off = src_row * src.stride;
+        @memcpy(dst.data[dst_off .. dst_off + dst.stride], src.data[src_off .. src_off + src.stride]);
+        for (dst.field_specs, 0..) |f, fi| {
+            const fsz = f.kind.byteSize();
+            @memcpy(
+                dst.field_buffers[fi][dst_row * fsz .. (dst_row + 1) * fsz],
+                src.field_buffers[fi][src_row * fsz .. (src_row + 1) * fsz],
+            );
+        }
+    }
+
+    fn zeroRow(self: *DynamicColumn, row: usize) void {
+        const off = row * self.stride;
+        @memset(self.data[off .. off + self.stride], 0);
+        for (self.field_specs, 0..) |f, fi| {
+            const fsz = f.kind.byteSize();
+            @memset(self.field_buffers[fi][row * fsz .. (row + 1) * fsz], 0);
+        }
+    }
+};
+
+pub const DynamicChunk = struct {
+    chunk_id: u64 = 0,
+    mask: u64,
+    len: usize = 0,
+    entities: [CHUNK_CAP]EntityHandle = undefined,
+    columns: []DynamicColumn,
+
+    pub fn markAllColumnsChanged(self: *DynamicChunk, tick: u64) void {
+        for (self.columns) |*col| col.markChanged(tick);
+    }
+
+    pub fn findColumn(self: *DynamicChunk, comp_id: u32) ?*DynamicColumn {
+        for (self.columns) |*col| {
+            if (col.comp_id == comp_id) return col;
+        }
+        return null;
+    }
+
+    pub fn findColumnConst(self: *const DynamicChunk, comp_id: u32) ?*const DynamicColumn {
+        for (self.columns) |*col| {
+            if (col.comp_id == comp_id) return col;
+        }
+        return null;
+    }
+
+    pub fn hasActiveBorrows(self: *const DynamicChunk) bool {
+        for (self.columns) |*col| {
+            if (col.isBorrowed()) return true;
+        }
+        return false;
+    }
+};
+
+const DynamicArchetype = struct {
+    mask: u64,
+    chunks: std.ArrayListUnmanaged(*DynamicChunk) = .empty,
+
+    fn deinit(self: *DynamicArchetype, allocator: std.mem.Allocator) void {
+        for (self.chunks.items) |c| {
+            for (c.columns) |col| {
+                for (col.field_buffers) |fb| allocator.free(fb);
+                if (col.field_buffers.len > 0) allocator.free(col.field_buffers);
+                allocator.free(col.data);
+            }
+            allocator.free(c.columns);
+            allocator.destroy(c);
+        }
+        self.chunks.deinit(allocator);
+    }
+};
+
+fn alignUp(val: usize, align_val: usize) usize {
+    return (val + align_val - 1) & ~(align_val - 1);
+}
+
+fn appendInt(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), comptime T: type, v: T) EcsError!void {
+    var buf: [@sizeOf(T)]u8 = undefined;
+    std.mem.writeInt(T, &buf, v, .little);
+    out.appendSlice(allocator, &buf) catch return error.OutOfMemory;
+}
+
+const SnapCursor = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+
+    fn take(self: *SnapCursor, n: usize) EcsError![]const u8 {
+        if (n > self.bytes.len - self.pos) return error.CorruptSnapshot;
+        const s = self.bytes[self.pos..][0..n];
+        self.pos += n;
+        return s;
+    }
+
+    fn readInt(self: *SnapCursor, comptime T: type) EcsError!T {
+        const s = try self.take(@sizeOf(T));
+        return std.mem.readInt(T, s[0..@sizeOf(T)], .little);
+    }
+};
+
+pub const DynamicEcsWorld = struct {
+    allocator: std.mem.Allocator,
+    schemas: std.ArrayListUnmanaged(ComponentSchema) = .empty,
+    archetypes: std.ArrayListUnmanaged(DynamicArchetype) = .empty,
+    records: std.ArrayListUnmanaged(EntityRecord) = .empty,
+    free_indices: std.ArrayListUnmanaged(u32) = .empty,
+    live_count: usize = 0,
+    change_tick: u64 = 0,
+    next_chunk_id: u64 = 1,
+
+    pub fn init(allocator: std.mem.Allocator) DynamicEcsWorld {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn currentTick(self: *const DynamicEcsWorld) u64 {
+        return self.change_tick;
+    }
+
+    pub fn nextTick(self: *DynamicEcsWorld) u64 {
+        self.change_tick +|= 1;
+        return self.change_tick;
+    }
+
+    pub fn deinit(self: *DynamicEcsWorld) void {
+        for (self.archetypes.items) |*a| a.deinit(self.allocator);
+        self.archetypes.deinit(self.allocator);
+        for (self.schemas.items) |s| {
+            for (s.fields) |f| self.allocator.free(f.name);
+            if (s.fields.len > 0) self.allocator.free(s.fields);
+            self.allocator.free(s.name);
+        }
+        self.schemas.deinit(self.allocator);
+        self.records.deinit(self.allocator);
+        self.free_indices.deinit(self.allocator);
+    }
+
+    /// Register a raw-byte component schema dynamically (backward compatible).
+    pub fn registerComponent(self: *DynamicEcsWorld, name: []const u8, stride: usize, alignment: usize) EcsError!u32 {
+        if (self.schemas.items.len >= 64 or stride == 0 or name.len == 0) return error.InvalidSchema;
+        if (self.findComponentByName(name) != null) return error.InvalidSchema;
+        const id: u32 = @intCast(self.schemas.items.len);
+        const dup = self.allocator.dupe(u8, name) catch return error.OutOfMemory;
+        self.schemas.append(self.allocator, .{
+            .id = id,
+            .name = dup,
+            .stride = stride,
+            .alignment = @max(alignment, 1),
+            .fields = &.{},
+        }) catch {
+            self.allocator.free(dup);
+            return error.OutOfMemory;
+        };
+        return id;
+    }
+
+    /// Register an arbitrary compiled `@component` schema with typed SoA fields (`f32|f64|i32|u32|i64|u64|bool|...`).
+    /// Computes exact Win64 DataLayout offsets, alignment, and stride when field offsets are omitted.
+    pub fn registerComponentSchema(
+        self: *DynamicEcsWorld,
+        name: []const u8,
+        fields_in: []const ComponentFieldInit,
+    ) EcsError!u32 {
+        return self.registerComponentSchemaWithOptions(name, fields_in, false);
+    }
+
+    pub fn registerComponentSchemaWithOptions(
+        self: *DynamicEcsWorld,
+        name: []const u8,
+        fields_in: []const ComponentFieldInit,
+        metadata_stripped: bool,
+    ) EcsError!u32 {
+        if (self.schemas.items.len >= 64 or name.len == 0 or fields_in.len == 0) return error.InvalidSchema;
+        if (self.findComponentByName(name) != null) return error.InvalidSchema;
+
+        const id: u32 = @intCast(self.schemas.items.len);
+        const name_dup = self.allocator.dupe(u8, name) catch return error.OutOfMemory;
+        errdefer self.allocator.free(name_dup);
+
+        const specs = self.allocator.alloc(ComponentFieldSpec, fields_in.len) catch return error.OutOfMemory;
+        var built: usize = 0;
+        errdefer {
+            for (0..built) |k| self.allocator.free(specs[k].name);
+            self.allocator.free(specs);
+        }
+
+        var cursor: usize = 0;
+        var max_align: usize = 1;
+        for (fields_in, 0..) |fi, idx| {
+            if (fi.name.len == 0) return error.InvalidSchema;
+            for (0..built) |prev| {
+                if (std.mem.eql(u8, specs[prev].name, fi.name)) return error.InvalidSchema;
+            }
+            const f_align = fi.kind.alignment();
+            const f_size = fi.kind.byteSize();
+            const off = if (fi.offset) |explicit| blk: {
+                if ((explicit % f_align) != 0) return error.InvalidSchema;
+                if (explicit < cursor) return error.InvalidSchema;
+                break :blk explicit;
+            } else alignUp(cursor, f_align);
+            if (f_align > max_align) max_align = f_align;
+            cursor = off + f_size;
+
+            const fname_dup = self.allocator.dupe(u8, fi.name) catch return error.OutOfMemory;
+            specs[idx] = .{ .name = fname_dup, .kind = fi.kind, .offset = off };
+            built += 1;
+        }
+
+        const stride = alignUp(cursor, max_align);
+        self.schemas.append(self.allocator, .{
+            .id = id,
+            .name = name_dup,
+            .stride = stride,
+            .alignment = max_align,
+            .fields = specs,
+            .metadata_stripped = metadata_stripped,
+        }) catch return error.OutOfMemory;
+        return id;
+    }
+
+    pub fn setComponentMetadataStripped(self: *DynamicEcsWorld, comp_id: u32, stripped: bool) EcsError!void {
+        if (comp_id >= self.schemas.items.len) return error.UnknownComponent;
+        self.schemas.items[comp_id].metadata_stripped = stripped;
+    }
+
+    /// Transactional two-phase live component field tweak (all-or-nothing across dual SoA + AoS layers).
+    pub fn applyComponentTweaks(self: *DynamicEcsWorld, tweaks: []const tweak_tx.ComponentFieldTweak) EcsError!void {
+        return tweak_tx.applyComponentTweaks(self, tweaks);
+    }
+
+    pub fn applyComponentTweaksWithStats(self: *DynamicEcsWorld, tweaks: []const tweak_tx.ComponentFieldTweak) EcsError!tweak_tx.TweakTxStats {
+        return tweak_tx.applyComponentTweaksWithStats(self, tweaks);
+    }
+
+    pub fn findComponentByName(self: *const DynamicEcsWorld, name: []const u8) ?u32 {
+        for (self.schemas.items) |s| {
+            if (std.mem.eql(u8, s.name, name)) return s.id;
+        }
+        return null;
+    }
+
+    pub fn getSchema(self: *const DynamicEcsWorld, comp_id: u32) ?*const ComponentSchema {
+        if (comp_id >= self.schemas.items.len) return null;
+        return &self.schemas.items[comp_id];
+    }
+
+    pub fn maskFor(comp_id: u32) u64 {
+        return @as(u64, 1) << @intCast(comp_id);
+    }
+
+    fn validateMask(self: *const DynamicEcsWorld, mask: u64) EcsError!void {
+        if (mask == 0) return error.InvalidChunkState;
+        if (self.schemas.items.len < 64) {
+            const valid_bits = (@as(u64, 1) << @intCast(self.schemas.items.len)) - 1;
+            if ((mask & ~valid_bits) != 0) return error.InvalidChunkState;
+        }
+    }
+
+    pub fn validateEntity(self: *const DynamicEcsWorld, e: EntityHandle) EcsError!*const EntityRecord {
+        if (e.index >= self.records.items.len) return error.StaleEntity;
+        const rec = &self.records.items[e.index];
+        if (!rec.alive or rec.generation != e.generation) return error.StaleEntity;
+        return rec;
+    }
+
+    fn getOrCreateArchetype(self: *DynamicEcsWorld, mask: u64) EcsError!usize {
+        for (self.archetypes.items, 0..) |a, idx| {
+            if (a.mask == mask) return idx;
+        }
+        self.archetypes.append(self.allocator, .{ .mask = mask }) catch return error.OutOfMemory;
+        return self.archetypes.items.len - 1;
+    }
+
+    fn freeBuiltColumn(self: *DynamicEcsWorld, col: DynamicColumn) void {
+        for (col.field_buffers) |fb| self.allocator.free(fb);
+        if (col.field_buffers.len > 0) self.allocator.free(col.field_buffers);
+        self.allocator.free(col.data);
+    }
+
+    fn allocRow(self: *DynamicEcsWorld, arch_idx: usize) EcsError!struct { chunk_idx: usize, row: usize } {
+        const arch = &self.archetypes.items[arch_idx];
+        for (arch.chunks.items, 0..) |c, ci| {
+            if (c.len < CHUNK_CAP) {
+                if (c.hasActiveBorrows()) return error.BorrowConflict;
+                const row = c.len;
+                c.len += 1;
+                for (c.columns) |*col| col.zeroRow(row);
+                return .{ .chunk_idx = ci, .row = row };
+            }
+        }
+        var col_count: usize = 0;
+        for (0..self.schemas.items.len) |ci| {
+            if ((arch.mask & (@as(u64, 1) << @intCast(ci))) != 0) col_count += 1;
+        }
+        const cols = self.allocator.alloc(DynamicColumn, col_count) catch return error.OutOfMemory;
+        var built: usize = 0;
+        errdefer {
+            for (0..built) |k| self.freeBuiltColumn(cols[k]);
+            self.allocator.free(cols);
+        }
+        for (self.schemas.items, 0..) |*sc, ci| {
+            if ((arch.mask & (@as(u64, 1) << @intCast(ci))) != 0) {
+                const bytes = self.allocator.alloc(u8, CHUNK_CAP * sc.stride) catch return error.OutOfMemory;
+                errdefer self.allocator.free(bytes);
+                @memset(bytes, 0);
+
+                var fbufs: [][]align(16) u8 = &.{};
+                if (sc.fields.len > 0) {
+                    fbufs = self.allocator.alloc([]align(16) u8, sc.fields.len) catch return error.OutOfMemory;
+                    var f_built: usize = 0;
+                    errdefer {
+                        for (0..f_built) |fk| self.allocator.free(fbufs[fk]);
+                        self.allocator.free(fbufs);
+                    }
+                    for (sc.fields, 0..) |f, fi| {
+                        const fsz = f.kind.byteSize();
+                        const fmem = self.allocator.alignedAlloc(u8, .@"16", CHUNK_CAP * fsz) catch return error.OutOfMemory;
+                        @memset(fmem, 0);
+                        fbufs[fi] = fmem;
+                        f_built += 1;
+                    }
+                }
+                cols[built] = .{
+                    .comp_id = sc.id,
+                    .stride = sc.stride,
+                    .data = bytes,
+                    .field_specs = sc.fields,
+                    .field_buffers = fbufs,
+                };
+                built += 1;
+            }
+        }
+        const chunk = self.allocator.create(DynamicChunk) catch return error.OutOfMemory;
+        const cid = self.next_chunk_id;
+        chunk.* = .{ .chunk_id = cid, .mask = arch.mask, .len = 1, .columns = cols };
+        arch.chunks.append(self.allocator, chunk) catch {
+            self.allocator.destroy(chunk);
+            return error.OutOfMemory;
+        };
+        self.next_chunk_id += 1;
+        return .{ .chunk_idx = arch.chunks.items.len - 1, .row = 0 };
+    }
+
+    fn swapRemoveRow(self: *DynamicEcsWorld, arch_idx: usize, chunk_idx: usize, row: usize) void {
+        const chunk = self.archetypes.items[arch_idx].chunks.items[chunk_idx];
+        const last = chunk.len - 1;
+        if (row != last) {
+            chunk.entities[row] = chunk.entities[last];
+            for (chunk.columns) |*col| {
+                DynamicColumn.copyRowFrom(col, row, col, last);
+            }
+            self.records.items[chunk.entities[row].index].row = row;
+        }
+        chunk.len -= 1;
+    }
+
+    pub fn spawn(self: *DynamicEcsWorld, mask: u64) EcsError!EntityHandle {
+        try self.validateMask(mask);
+        const arch_idx = try self.getOrCreateArchetype(mask);
+        const loc = try self.allocRow(arch_idx);
+        const idx: u32 = if (self.free_indices.items.len > 0) self.free_indices.pop().? else blk: {
+            const next: u32 = @intCast(self.records.items.len);
+            self.records.append(self.allocator, .{}) catch {
+                self.archetypes.items[arch_idx].chunks.items[loc.chunk_idx].len -= 1;
+                return error.OutOfMemory;
+            };
+            break :blk next;
+        };
+        const gen = self.records.items[idx].generation;
+        const handle = EntityHandle{ .index = idx, .generation = gen };
+        self.records.items[idx] = .{
+            .generation = gen,
+            .alive = true,
+            .arch_idx = arch_idx,
+            .chunk_idx = loc.chunk_idx,
+            .row = loc.row,
+        };
+        const spawned_chunk = self.archetypes.items[arch_idx].chunks.items[loc.chunk_idx];
+        spawned_chunk.entities[loc.row] = handle;
+        const tick = self.nextTick();
+        spawned_chunk.markAllColumnsChanged(tick);
+        self.live_count += 1;
+        return handle;
+    }
+
+    /// Structural migration: add arbitrary component `comp_id` to entity `e`, preserving all existing SoA columns!
+    pub fn addComponent(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, init_bytes: ?[]const u8) EcsError!void {
+        const rec_ro = try self.validateEntity(e);
+        if (comp_id >= self.schemas.items.len) return error.InvalidSchema;
+        const old_arch = rec_ro.arch_idx;
+        const old_chunk_idx = rec_ro.chunk_idx;
+        const old_row = rec_ro.row;
+        const old_mask = self.archetypes.items[old_arch].mask;
+        const add_bit = maskFor(comp_id);
+        if ((old_mask & add_bit) != 0) return error.ComponentAlreadyPresent;
+        if (init_bytes) |ib| {
+            if (ib.len != self.schemas.items[comp_id].stride) return error.InvalidChunkState;
+        }
+
+        const old_chunk = self.archetypes.items[old_arch].chunks.items[old_chunk_idx];
+        if (old_chunk.hasActiveBorrows()) return error.BorrowConflict;
+
+        const new_mask = old_mask | add_bit;
+        const new_arch = try self.getOrCreateArchetype(new_mask);
+        const new_loc = try self.allocRow(new_arch);
+        const new_chunk = self.archetypes.items[new_arch].chunks.items[new_loc.chunk_idx];
+
+        new_chunk.entities[new_loc.row] = e;
+        // Migrate every existing column verbatim (SoA field_buffers + packed bytes)
+        for (old_chunk.columns) |*src_col| {
+            if (new_chunk.findColumn(src_col.comp_id)) |dst_col| {
+                DynamicColumn.copyRowFrom(dst_col, new_loc.row, src_col, old_row);
+            }
+        }
+        // Initialize newly added component column
+        if (new_chunk.findColumn(comp_id)) |added_col| {
+            if (init_bytes) |ib| {
+                const off = new_loc.row * added_col.stride;
+                @memcpy(added_col.data[off .. off + added_col.stride], ib);
+                added_col.scatterRowFromPacked(new_loc.row);
+            } else {
+                added_col.zeroRow(new_loc.row);
+            }
+        }
+
+        self.swapRemoveRow(old_arch, old_chunk_idx, old_row);
+        self.records.items[e.index].arch_idx = new_arch;
+        self.records.items[e.index].chunk_idx = new_loc.chunk_idx;
+        self.records.items[e.index].row = new_loc.row;
+        const tick = self.nextTick();
+        new_chunk.markAllColumnsChanged(tick);
+    }
+
+    /// Structural migration: remove arbitrary component `comp_id` from entity `e`, preserving all remaining SoA columns!
+    pub fn removeComponent(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32) EcsError!void {
+        const rec_ro = try self.validateEntity(e);
+        if (comp_id >= self.schemas.items.len) return error.InvalidSchema;
+        const old_arch = rec_ro.arch_idx;
+        const old_chunk_idx = rec_ro.chunk_idx;
+        const old_row = rec_ro.row;
+        const old_mask = self.archetypes.items[old_arch].mask;
+        const rem_bit = maskFor(comp_id);
+        if ((old_mask & rem_bit) == 0) return error.ComponentMissing;
+        const new_mask = old_mask & ~rem_bit;
+        if (new_mask == 0) return error.InvalidChunkState;
+
+        const old_chunk = self.archetypes.items[old_arch].chunks.items[old_chunk_idx];
+        if (old_chunk.hasActiveBorrows()) return error.BorrowConflict;
+
+        const new_arch = try self.getOrCreateArchetype(new_mask);
+        const new_loc = try self.allocRow(new_arch);
+        const new_chunk = self.archetypes.items[new_arch].chunks.items[new_loc.chunk_idx];
+
+        new_chunk.entities[new_loc.row] = e;
+        for (new_chunk.columns) |*dst_col| {
+            if (old_chunk.findColumn(dst_col.comp_id)) |src_col| {
+                DynamicColumn.copyRowFrom(dst_col, new_loc.row, src_col, old_row);
+            }
+        }
+
+        self.swapRemoveRow(old_arch, old_chunk_idx, old_row);
+        self.records.items[e.index].arch_idx = new_arch;
+        self.records.items[e.index].chunk_idx = new_loc.chunk_idx;
+        self.records.items[e.index].row = new_loc.row;
+        const tick = self.nextTick();
+        new_chunk.markAllColumnsChanged(tick);
+    }
+
+    pub fn hasComponent(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32) EcsError!bool {
+        const rec = try self.validateEntity(e);
+        if (comp_id >= self.schemas.items.len) return false;
+        return (self.archetypes.items[rec.arch_idx].mask & maskFor(comp_id)) != 0;
+    }
+
+    pub fn setComponentBytes(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, bytes: []const u8) EcsError!void {
+        const rec = try self.validateEntity(e);
+        const chunk = self.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
+        const col = chunk.findColumn(comp_id) orelse return error.ComponentMissing;
+        if (bytes.len != col.stride) return error.InvalidChunkState;
+        const off = rec.row * col.stride;
+        @memcpy(col.data[off .. off + col.stride], bytes);
+        col.scatterRowFromPacked(rec.row);
+        const tick = self.nextTick();
+        col.markChanged(tick);
+    }
+
+    pub fn getComponentBytes(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32) EcsError![]const u8 {
+        const rec = try self.validateEntity(e);
+        const chunk = self.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
+        const col = chunk.findColumnConst(comp_id) orelse return error.ComponentMissing;
+        const off = rec.row * col.stride;
+        return col.data[off .. off + col.stride];
+    }
+
+    pub fn setFieldValue(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize, val: FieldValue) EcsError!void {
+        const rec = try self.validateEntity(e);
+        const chunk = self.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
+        const col = chunk.findColumn(comp_id) orelse return error.ComponentMissing;
+        if (field_idx >= col.field_specs.len) return error.FieldOutOfBounds;
+        const spec = col.field_specs[field_idx];
+        if (std.meta.activeTag(val) != spec.kind) return error.FieldTypeMismatch;
+
+        const fb = col.field_buffers[field_idx];
+        const fsz = spec.kind.byteSize();
+        const foff = rec.row * fsz;
+        const poff = rec.row * col.stride + spec.offset;
+        var tmp: [8]u8 = undefined;
+        switch (val) {
+            .f32 => |v| std.mem.writeInt(u32, tmp[0..4], @bitCast(v), .little),
+            .f64 => |v| std.mem.writeInt(u64, tmp[0..8], @bitCast(v), .little),
+            .i32 => |v| std.mem.writeInt(i32, tmp[0..4], v, .little),
+            .u32 => |v| std.mem.writeInt(u32, tmp[0..4], v, .little),
+            .i64 => |v| std.mem.writeInt(i64, tmp[0..8], v, .little),
+            .u64 => |v| std.mem.writeInt(u64, tmp[0..8], v, .little),
+            .bool => |v| tmp[0] = if (v) 1 else 0,
+            .i8 => |v| tmp[0] = @bitCast(v),
+            .u8 => |v| tmp[0] = v,
+            .i16 => |v| std.mem.writeInt(i16, tmp[0..2], v, .little),
+            .u16 => |v| std.mem.writeInt(u16, tmp[0..2], v, .little),
+        }
+        @memcpy(fb[foff .. foff + fsz], tmp[0..fsz]);
+        @memcpy(col.data[poff .. poff + fsz], tmp[0..fsz]);
+        const tick = self.nextTick();
+        col.markChanged(tick);
+    }
+
+    pub fn getFieldValue(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize) EcsError!FieldValue {
+        const rec = try self.validateEntity(e);
+        const chunk = self.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
+        const col = chunk.findColumnConst(comp_id) orelse return error.ComponentMissing;
+        if (field_idx >= col.field_specs.len) return error.FieldOutOfBounds;
+        const spec = col.field_specs[field_idx];
+        const fb = col.field_buffers[field_idx];
+        const fsz = spec.kind.byteSize();
+        const foff = rec.row * fsz;
+        const slice = fb[foff .. foff + fsz];
+        return switch (spec.kind) {
+            .f32 => .{ .f32 = @bitCast(std.mem.readInt(u32, slice[0..4], .little)) },
+            .f64 => .{ .f64 = @bitCast(std.mem.readInt(u64, slice[0..8], .little)) },
+            .i32 => .{ .i32 = std.mem.readInt(i32, slice[0..4], .little) },
+            .u32 => .{ .u32 = std.mem.readInt(u32, slice[0..4], .little) },
+            .i64 => .{ .i64 = std.mem.readInt(i64, slice[0..8], .little) },
+            .u64 => .{ .u64 = std.mem.readInt(u64, slice[0..8], .little) },
+            .bool => .{ .bool = slice[0] != 0 },
+            .i8 => .{ .i8 = @bitCast(slice[0]) },
+            .u8 => .{ .u8 = slice[0] },
+            .i16 => .{ .i16 = std.mem.readInt(i16, slice[0..2], .little) },
+            .u16 => .{ .u16 = std.mem.readInt(u16, slice[0..2], .little) },
+        };
+    }
+
+    pub fn setFieldF32(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize, v: f32) EcsError!void {
+        return self.setFieldValue(e, comp_id, field_idx, .{ .f32 = v });
+    }
+    pub fn getFieldF32(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize) EcsError!f32 {
+        const fv = try self.getFieldValue(e, comp_id, field_idx);
+        return if (fv == .f32) fv.f32 else error.FieldTypeMismatch;
+    }
+    pub fn setFieldF64(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize, v: f64) EcsError!void {
+        return self.setFieldValue(e, comp_id, field_idx, .{ .f64 = v });
+    }
+    pub fn getFieldF64(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize) EcsError!f64 {
+        const fv = try self.getFieldValue(e, comp_id, field_idx);
+        return if (fv == .f64) fv.f64 else error.FieldTypeMismatch;
+    }
+    pub fn setFieldI32(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize, v: i32) EcsError!void {
+        return self.setFieldValue(e, comp_id, field_idx, .{ .i32 = v });
+    }
+    pub fn getFieldI32(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize) EcsError!i32 {
+        const fv = try self.getFieldValue(e, comp_id, field_idx);
+        return if (fv == .i32) fv.i32 else error.FieldTypeMismatch;
+    }
+    pub fn setFieldU32(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize, v: u32) EcsError!void {
+        return self.setFieldValue(e, comp_id, field_idx, .{ .u32 = v });
+    }
+    pub fn getFieldU32(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize) EcsError!u32 {
+        const fv = try self.getFieldValue(e, comp_id, field_idx);
+        return if (fv == .u32) fv.u32 else error.FieldTypeMismatch;
+    }
+    pub fn setFieldI64(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize, v: i64) EcsError!void {
+        return self.setFieldValue(e, comp_id, field_idx, .{ .i64 = v });
+    }
+    pub fn getFieldI64(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize) EcsError!i64 {
+        const fv = try self.getFieldValue(e, comp_id, field_idx);
+        return if (fv == .i64) fv.i64 else error.FieldTypeMismatch;
+    }
+    pub fn setFieldU64(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize, v: u64) EcsError!void {
+        return self.setFieldValue(e, comp_id, field_idx, .{ .u64 = v });
+    }
+    pub fn getFieldU64(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize) EcsError!u64 {
+        const fv = try self.getFieldValue(e, comp_id, field_idx);
+        return if (fv == .u64) fv.u64 else error.FieldTypeMismatch;
+    }
+    pub fn setFieldBool(self: *DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize, v: bool) EcsError!void {
+        return self.setFieldValue(e, comp_id, field_idx, .{ .bool = v });
+    }
+    pub fn getFieldBool(self: *const DynamicEcsWorld, e: EntityHandle, comp_id: u32, field_idx: usize) EcsError!bool {
+        const fv = try self.getFieldValue(e, comp_id, field_idx);
+        return if (fv == .bool) fv.bool else error.FieldTypeMismatch;
+    }
+
+    pub fn despawn(self: *DynamicEcsWorld, e: EntityHandle) EcsError!void {
+        const rec_ro = try self.validateEntity(e);
+        const rec = rec_ro.*;
+        const chunk = self.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
+        if (chunk.hasActiveBorrows()) return error.BorrowConflict;
+        self.swapRemoveRow(rec.arch_idx, rec.chunk_idx, rec.row);
+        self.records.items[e.index].alive = false;
+        self.records.items[e.index].generation +%= 1;
+        if (self.records.items[e.index].generation == 0) self.records.items[e.index].generation = 1;
+        self.free_indices.append(self.allocator, e.index) catch return error.OutOfMemory;
+        self.live_count -= 1;
+    }
+
+    pub fn queryChunks(self: *DynamicEcsWorld, required_mask: u64, out: *std.ArrayListUnmanaged(*DynamicChunk)) EcsError!void {
+        for (self.archetypes.items) |*arch| {
+            if ((arch.mask & required_mask) == required_mask) {
+                for (arch.chunks.items) |c| {
+                    if (c.len > 0) out.append(self.allocator, c) catch return error.OutOfMemory;
+                }
+            }
+        }
+    }
+
+    /// Deterministic SHA-256 sealed binary snapshot (`TSFGDECS` v1) preserving all schemas and live entities.
+    pub fn serialize(self: *const DynamicEcsWorld, allocator: std.mem.Allocator) EcsError![]u8 {
+        var payload: std.ArrayListUnmanaged(u8) = .empty;
+        defer payload.deinit(allocator);
+
+        // 1. Schemas
+        try appendInt(allocator, &payload, u32, @intCast(self.schemas.items.len));
+        for (self.schemas.items) |sc| {
+            try appendInt(allocator, &payload, u32, sc.id);
+            try appendInt(allocator, &payload, u32, @intCast(sc.name.len));
+            payload.appendSlice(allocator, sc.name) catch return error.OutOfMemory;
+            try appendInt(allocator, &payload, u32, @intCast(sc.stride));
+            try appendInt(allocator, &payload, u32, @intCast(sc.alignment));
+            try appendInt(allocator, &payload, u32, @intCast(sc.fields.len));
+            for (sc.fields) |f| {
+                try appendInt(allocator, &payload, u32, @intCast(f.name.len));
+                payload.appendSlice(allocator, f.name) catch return error.OutOfMemory;
+                try appendInt(allocator, &payload, u8, @intFromEnum(f.kind));
+                try appendInt(allocator, &payload, u32, @intCast(f.offset));
+            }
+        }
+
+        // 2. Live entities in deterministic index order
+        try appendInt(allocator, &payload, u32, @intCast(self.live_count));
+        for (self.records.items) |rec| {
+            if (!rec.alive) continue;
+            const arch = &self.archetypes.items[rec.arch_idx];
+            const chunk = arch.chunks.items[rec.chunk_idx];
+            try appendInt(allocator, &payload, u64, arch.mask);
+            for (0..self.schemas.items.len) |ci| {
+                const cid: u32 = @intCast(ci);
+                if ((arch.mask & maskFor(cid)) == 0) continue;
+                const col = chunk.findColumnConst(cid) orelse return error.InvalidChunkState;
+                if (col.field_specs.len > 0) {
+                    for (col.field_specs, 0..) |f, fi| {
+                        const fsz = f.kind.byteSize();
+                        const foff = rec.row * fsz;
+                        payload.appendSlice(allocator, col.field_buffers[fi][foff .. foff + fsz]) catch return error.OutOfMemory;
+                    }
+                } else {
+                    const off = rec.row * col.stride;
+                    payload.appendSlice(allocator, col.data[off .. off + col.stride]) catch return error.OutOfMemory;
+                }
+            }
+        }
+
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(payload.items, &digest, .{});
+
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(allocator);
+        out.appendSlice(allocator, "TSFGDECS") catch return error.OutOfMemory; // 8
+        try appendInt(allocator, &out, u32, 1); // 4
+        try appendInt(allocator, &out, u32, @intCast(payload.items.len)); // 4
+        out.appendSlice(allocator, &digest) catch return error.OutOfMemory; // 32 (48B header)
+        out.appendSlice(allocator, payload.items) catch return error.OutOfMemory;
+        return out.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    }
+
+    pub fn deserialize(allocator: std.mem.Allocator, bytes: []const u8) EcsError!DynamicEcsWorld {
+        if (bytes.len < 48 or !std.mem.eql(u8, bytes[0..8], "TSFGDECS")) return error.CorruptSnapshot;
+        const ver = std.mem.readInt(u32, bytes[8..12], .little);
+        if (ver != 1) return error.CorruptSnapshot;
+        const payload_len = std.mem.readInt(u32, bytes[12..16], .little);
+        if (bytes.len != 48 + @as(usize, payload_len)) return error.CorruptSnapshot;
+        var actual_digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes[48..], &actual_digest, .{});
+        if (!std.mem.eql(u8, &actual_digest, bytes[16..48])) return error.CorruptSnapshot;
+
+        var cur = SnapCursor{ .bytes = bytes[48..] };
+        var world = DynamicEcsWorld.init(allocator);
+        errdefer world.deinit();
+
+        const schema_count = try cur.readInt(u32);
+        if (schema_count > 64) return error.CorruptSnapshot;
+        for (0..schema_count) |si| {
+            const id = try cur.readInt(u32);
+            if (id != si) return error.CorruptSnapshot;
+            const nlen = try cur.readInt(u32);
+            if (nlen == 0 or nlen > 256) return error.CorruptSnapshot;
+            const sname = try cur.take(nlen);
+            const stride = try cur.readInt(u32);
+            const alignment = try cur.readInt(u32);
+            const fcount = try cur.readInt(u32);
+            if (fcount > 128) return error.CorruptSnapshot;
+            if (fcount == 0) {
+                _ = world.registerComponent(sname, stride, alignment) catch return error.CorruptSnapshot;
+            } else {
+                const finits = allocator.alloc(ComponentFieldInit, fcount) catch return error.OutOfMemory;
+                defer allocator.free(finits);
+                for (0..fcount) |fi| {
+                    const fnlen = try cur.readInt(u32);
+                    if (fnlen == 0 or fnlen > 256) return error.CorruptSnapshot;
+                    const fname = try cur.take(fnlen);
+                    const raw_kind = try cur.readInt(u8);
+                    if (raw_kind > @intFromEnum(ComponentFieldKind.u16)) return error.CorruptSnapshot;
+                    const foff = try cur.readInt(u32);
+                    finits[fi] = .{ .name = fname, .kind = @enumFromInt(raw_kind), .offset = foff };
+                }
+                const reg_id = world.registerComponentSchema(sname, finits) catch return error.CorruptSnapshot;
+                if (world.schemas.items[reg_id].stride != stride or world.schemas.items[reg_id].alignment != alignment) {
+                    return error.CorruptSnapshot;
+                }
+            }
+        }
+
+        const entity_count = try cur.readInt(u32);
+        for (0..entity_count) |_| {
+            const mask = try cur.readInt(u64);
+            world.validateMask(mask) catch return error.CorruptSnapshot;
+            const e = try world.spawn(mask);
+            const rec = world.records.items[e.index];
+            const chunk = world.archetypes.items[rec.arch_idx].chunks.items[rec.chunk_idx];
+            for (0..world.schemas.items.len) |ci| {
+                const cid: u32 = @intCast(ci);
+                if ((mask & maskFor(cid)) == 0) continue;
+                const col = chunk.findColumn(cid) orelse return error.CorruptSnapshot;
+                if (col.field_specs.len > 0) {
+                    for (col.field_specs, 0..) |f, fi| {
+                        const fsz = f.kind.byteSize();
+                        const raw = try cur.take(fsz);
+                        const foff = rec.row * fsz;
+                        @memcpy(col.field_buffers[fi][foff .. foff + fsz], raw);
+                    }
+                    col.syncRowToPacked(rec.row);
+                } else {
+                    const raw = try cur.take(col.stride);
+                    const off = rec.row * col.stride;
+                    @memcpy(col.data[off .. off + col.stride], raw);
+                }
+            }
+        }
+        if (cur.pos != cur.bytes.len) return error.CorruptSnapshot;
+        return world;
+    }
+};
