@@ -475,7 +475,7 @@ pub fn setCallBudget(handle: ?*anyopaque, fuel: u64, max_depth: u32) void {
     const eff_depth = if (max_depth == 0) @as(u32, 64) else max_depth;
     eng.aot.default_fuel = eff_fuel;
     eng.aot.default_max_depth = eff_depth;
-    if (eng.aot.call_depth == 0 and eng.aot.cur_depth == 0 and !eng.aot.explicit_call_budget_armed) {
+    if (eng.aot.call_depth == 0 and eng.aot.cur_depth == 0 and activeVmDepth(eng, null) == 0 and !eng.aot.explicit_call_budget_armed) {
         eng.aot.fuel = eff_fuel;
         eng.aot.max_depth = eff_depth;
     }
@@ -861,18 +861,40 @@ fn isEmptyInitFunction(f: *const bytecode.VerifiedFunction) bool {
     return false;
 }
 
+fn activeVmDepth(eng: *TsfgEngine, current_vm: ?*vm.VmInstance) u32 {
+    var total: u32 = 0;
+    if (current_vm) |inst| {
+        total +|= inst.depth;
+    }
+    if (eng.hot.attached_vm) |attached| {
+        if (current_vm == null or attached != current_vm.?) {
+            total +|= attached.depth;
+        }
+    }
+    for (eng.vm_instances.items) |inst| {
+        if ((current_vm != null and inst == current_vm.?) or
+            (eng.hot.attached_vm != null and inst == eng.hot.attached_vm.?))
+        {
+            continue;
+        }
+        total +|= inst.depth;
+    }
+    return total;
+}
+
 const CallBudgetGuard = struct {
     eng: *TsfgEngine,
     nested: bool = false,
     prev_max_depth: u32 = 64,
 
-    fn enter(eng: *TsfgEngine, preserve_armed: bool) CallBudgetGuard {
+    fn enter(eng: *TsfgEngine, active_vm_depth: u32, preserve_armed: bool) CallBudgetGuard {
         const armed = eng.aot.explicit_call_budget_armed;
         if (!preserve_armed) {
             eng.aot.explicit_call_budget_armed = false;
         }
         var guard = CallBudgetGuard{ .eng = eng };
-        const is_reentrant = (eng.aot.call_depth > 0 or eng.aot.cur_depth > 0);
+        const combined_depth = eng.aot.cur_depth +| active_vm_depth;
+        const is_reentrant = (eng.aot.call_depth > 0 or combined_depth > 0);
         if (!is_reentrant) {
             if (!armed) {
                 eng.aot.fuel = eng.aot.default_fuel;
@@ -886,7 +908,7 @@ const CallBudgetGuard = struct {
             guard.nested = true;
             guard.prev_max_depth = eng.aot.max_depth;
             const rem_depth: u32 = @min(if (eng.aot.default_max_depth == 0) @as(u32, 64) else eng.aot.default_max_depth, 32);
-            const capped = eng.aot.cur_depth +| rem_depth;
+            const capped = combined_depth +| rem_depth;
             eng.aot.max_depth = @min(guard.prev_max_depth, capped);
         }
         eng.aot.call_depth += 1;
@@ -913,7 +935,8 @@ fn invokeAotNativeFn(
 ) i32 {
     if (out_val) |dst| dst.* = TsfgVal.undef();
 
-    var budget = CallBudgetGuard.enter(eng, false);
+    const vm_depth = activeVmDepth(eng, null);
+    var budget = CallBudgetGuard.enter(eng, vm_depth, false);
     defer budget.leave();
 
     if (budget.nested and eng.aot.trap_code != TRAP_NONE) {
@@ -923,7 +946,7 @@ fn invokeAotNativeFn(
             @intFromEnum(vm.OutcomeStatus.trap);
     }
 
-    if (eng.aot.cur_depth >= eng.aot.max_depth) {
+    if ((eng.aot.cur_depth +| vm_depth) >= eng.aot.max_depth) {
         eng.aot.recordTrapInfo(TRAP_DEPTH, 0, 0, 0, export_name);
         eng.aot.setTrap(TRAP_DEPTH);
         return @intFromEnum(vm.OutcomeStatus.trap);
@@ -1028,7 +1051,8 @@ fn invokeModuleFn(
     const vm_inst = mh.inst orelse return -1;
     if (fn_idx >= vm_mod.functions.len) return -3;
 
-    var budget = CallBudgetGuard.enter(eng, false);
+    const vm_depth = activeVmDepth(eng, vm_inst);
+    var budget = CallBudgetGuard.enter(eng, vm_depth, false);
     defer budget.leave();
 
     if (budget.nested and eng.aot.trap_code != TRAP_NONE) {
@@ -1038,7 +1062,8 @@ fn invokeModuleFn(
             @intFromEnum(vm.OutcomeStatus.trap);
     }
     const max_d = if (eng.aot.max_depth == 0) 64 else eng.aot.max_depth;
-    const eff_depth = if (eng.aot.cur_depth > 0) max_d -| eng.aot.cur_depth else max_d;
+    const used_depth = eng.aot.cur_depth +| vm_depth;
+    const eff_depth = max_d -| used_depth;
     if (eff_depth == 0) {
         eng.aot.recordTrapInfo(TRAP_DEPTH, 0, 0, 0, vm_mod.functions[fn_idx].name);
         eng.aot.setTrap(TRAP_DEPTH);
@@ -1049,11 +1074,25 @@ fn invokeModuleFn(
         .call_depth = eff_depth,
     };
     const fid = vm_mod.functions[fn_idx].function_id;
+    var saved_vm_max_depth: u32 = 0;
+    var vm_depth_capped = false;
+    if (vm_inst.depth > 0) {
+        vm_inst.fuel = eng.aot.fuel;
+        saved_vm_max_depth = vm_inst.limits.call_depth;
+        vm_inst.limits.call_depth = @min(saved_vm_max_depth, vm_inst.depth +| eff_depth);
+        vm_depth_capped = true;
+    }
+    defer if (vm_depth_capped) {
+        vm_inst.limits.call_depth = saved_vm_max_depth;
+    };
     const out = if (vm_inst.depth > 0)
         vm_inst.callFunctionReentrant(fid, call_args, limits, null)
     else
         vm_inst.callFunction(fid, call_args, limits, null);
     eng.aot.fuel = out.fuel_remaining;
+    if (vm_inst.depth > 0) {
+        vm_inst.fuel = eng.aot.fuel;
+    }
     switch (out.status) {
         .ok => {
             if (out_val) |dst| dst.* = out.value.toTsfgVal();
@@ -1207,26 +1246,6 @@ pub fn loadHotLibraryEx(
         .native_lib = hmod,
     };
 
-    const lib_key: usize = @intFromPtr(hmod);
-    var is_first_ref = false;
-    var existing_cell_ids: []u32 = &.{};
-    {
-        g_native_lib_lock.lock();
-        defer g_native_lib_lock.unlock();
-        const gop = g_native_lib_refs.getOrPut(c_gpa.allocator(), lib_key) catch {
-            eng.allocator.destroy(mh);
-            return null;
-        };
-        if (!gop.found_existing) {
-            gop.value_ptr.* = .{ .refcount = 1, .cell_ids = &.{} };
-            is_first_ref = true;
-        } else {
-            gop.value_ptr.refcount += 1;
-            existing_cell_ids = gop.value_ptr.cell_ids;
-        }
-    }
-    keep_lib = true;
-
     // Bind local module function cell map for closure dispatch (shared safely across multiple engines).
     const BindCellMapFn = *const fn (?[*]const u32, u32) callconv(.c) void;
     const GetFnCountFn = *const fn () callconv(.c) i32;
@@ -1236,56 +1255,59 @@ pub fn loadHotLibraryEx(
     const get_cnt_opt: ?GetFnCountFn = if (platform.lookupSymbol(hmod, "tsfg_hot_module_fn_count")) |p| @ptrCast(@alignCast(p)) else null;
     const get_fn_opt: ?GetFnByIdxFn = if (platform.lookupSymbol(hmod, "tsfg_hot_module_get_fn")) |p| @ptrCast(@alignCast(p)) else null;
 
-    if (bind_map_opt) |bind_cell_map| {
-        const fn_count: i32 = if (get_cnt_opt) |gc_fn| gc_fn() else 0;
-        if (get_fn_opt != null and fn_count > 0 and fn_count <= 65536) {
-            const ucount: usize = @intCast(fn_count);
-            const get_fn = get_fn_opt.?;
-            if (!is_first_ref and existing_cell_ids.len == ucount) {
-                for (0..ucount) |i| {
-                    if (get_fn(@intCast(i))) |fp| {
-                        const cid = existing_cell_ids[i];
-                        if (cid != 0xFFFF_FFFF) {
-                            if (registerHotNative(handle, cid, fp) == 0) {
-                                mh.aot_cell_ids.append(eng.allocator, cid) catch {};
-                            }
+    const lib_key: usize = @intFromPtr(hmod);
+    var shared_cell_ids: []u32 = &.{};
+    {
+        g_native_lib_lock.lock();
+        defer g_native_lib_lock.unlock();
+        const gop = g_native_lib_refs.getOrPut(c_gpa.allocator(), lib_key) catch {
+            eng.allocator.destroy(mh);
+            return null;
+        };
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{ .refcount = 1, .cell_ids = &.{} };
+            if (bind_map_opt) |bind_cell_map| {
+                const fn_count: i32 = if (get_cnt_opt) |gc_fn| gc_fn() else 0;
+                if (get_fn_opt != null and fn_count > 0 and fn_count <= 65536) {
+                    const ucount: usize = @intCast(fn_count);
+                    const get_fn = get_fn_opt.?;
+                    const cell_map = c_gpa.allocator().alloc(u32, ucount) catch {
+                        _ = g_native_lib_refs.remove(lib_key);
+                        eng.allocator.destroy(mh);
+                        return null;
+                    };
+                    var base = g_next_aot_cell_base.fetchAdd(@intCast(ucount + 16), .monotonic);
+                    if (base >= 0x7000_0000) {
+                        base = 0x2000_0000;
+                        g_next_aot_cell_base.store(base + @as(u32, @intCast(ucount + 16)), .monotonic);
+                    }
+                    @memset(cell_map, 0xFFFF_FFFF);
+                    for (0..ucount) |i| {
+                        if (get_fn(@intCast(i)) != null) {
+                            cell_map[i] = base + @as(u32, @intCast(i));
                         }
                     }
+                    gop.value_ptr.cell_ids = cell_map;
+                    bind_cell_map(cell_map.ptr, @intCast(ucount));
+                } else {
+                    bind_cell_map(null, 0);
                 }
-            } else {
-                var base = g_next_aot_cell_base.fetchAdd(@intCast(ucount + 16), .monotonic);
-                if (base >= 0x7000_0000) {
-                    base = 0x2000_0000;
-                    g_next_aot_cell_base.store(base + @as(u32, @intCast(ucount + 16)), .monotonic);
-                }
-                const cell_map = c_gpa.allocator().alloc(u32, ucount) catch {
-                    unloadModule(handle, mh);
-                    return null;
-                };
-                @memset(cell_map, 0xFFFF_FFFF);
-                for (0..ucount) |i| {
-                    if (get_fn(@intCast(i))) |fp| {
-                        const cid: u32 = base + @as(u32, @intCast(i));
-                        if (registerHotNative(handle, cid, fp) == 0) {
-                            cell_map[i] = cid;
-                            mh.aot_cell_ids.append(eng.allocator, cid) catch {};
-                        }
-                    }
-                }
-                {
-                    g_native_lib_lock.lock();
-                    defer g_native_lib_lock.unlock();
-                    if (g_native_lib_refs.getPtr(lib_key)) |entry| {
-                        if (entry.cell_ids.len > 0) c_gpa.allocator().free(entry.cell_ids);
-                        entry.cell_ids = cell_map;
-                    } else {
-                        c_gpa.allocator().free(cell_map);
-                    }
-                }
-                bind_cell_map(cell_map.ptr, @intCast(ucount));
             }
-        } else if (is_first_ref) {
-            bind_cell_map(null, 0);
+        } else {
+            gop.value_ptr.refcount += 1;
+        }
+        shared_cell_ids = gop.value_ptr.cell_ids;
+        keep_lib = true;
+    }
+
+    if (get_fn_opt) |get_fn| {
+        for (shared_cell_ids, 0..) |cid, i| {
+            if (cid == 0xFFFF_FFFF) continue;
+            if (get_fn(@intCast(i))) |fp| {
+                if (registerHotNative(handle, cid, fp) == 0) {
+                    mh.aot_cell_ids.append(eng.allocator, cid) catch {};
+                }
+            }
         }
     }
 
@@ -1334,27 +1356,31 @@ pub fn unloadModule(handle: ?*anyopaque, mod_handle: ?*anyopaque) void {
             mh.aot_fallback_exports.deinit(eng.allocator);
             if (mh.native_lib) |hmod| {
                 const lib_key: usize = @intFromPtr(hmod);
-                var is_last_ref = false;
                 {
                     g_native_lib_lock.lock();
                     defer g_native_lib_lock.unlock();
+                    var clear_dll_map = false;
+                    var freed_cell_ids: []u32 = &.{};
                     if (g_native_lib_refs.getPtr(lib_key)) |entry| {
                         if (entry.refcount <= 1) {
-                            if (entry.cell_ids.len > 0) c_gpa.allocator().free(entry.cell_ids);
+                            freed_cell_ids = entry.cell_ids;
                             _ = g_native_lib_refs.remove(lib_key);
-                            is_last_ref = true;
+                            clear_dll_map = true;
                         } else {
                             entry.refcount -= 1;
                         }
                     } else {
-                        is_last_ref = true;
+                        clear_dll_map = true;
                     }
-                }
-                if (is_last_ref) {
-                    if (platform.lookupSymbol(hmod, "tsfg_hot_bind_cell_map")) |p| {
-                        const BindCellMapFn = *const fn (?[*]const u32, u32) callconv(.c) void;
-                        const bind_cell_map: BindCellMapFn = @ptrCast(@alignCast(p));
-                        bind_cell_map(null, 0);
+                    if (clear_dll_map) {
+                        if (platform.lookupSymbol(hmod, "tsfg_hot_bind_cell_map")) |p| {
+                            const BindCellMapFn = *const fn (?[*]const u32, u32) callconv(.c) void;
+                            const bind_cell_map: BindCellMapFn = @ptrCast(@alignCast(p));
+                            bind_cell_map(null, 0);
+                        }
+                        if (freed_cell_ids.len > 0) {
+                            c_gpa.allocator().free(freed_cell_ids);
+                        }
                     }
                 }
                 platform.closeLibrary(hmod);

@@ -767,6 +767,8 @@ test "bindgen CLI parsing, TS/DTS parser (constants, enums, decorators, 20 host 
         \\export const NEG_SENTINEL: i32 = -42;
         \\export const SCALE_FACTOR: f32 = 1.5;
         \\export const ENABLE_FAST: bool = true;
+        \\export const BIT_MASK: u32 = 0b1010_0101;
+        \\export const OCT_PERM: u32 = 0o755;
         \\export enum EventKind {
         \\  Click = 1,
         \\  KeyDown,
@@ -800,7 +802,7 @@ test "bindgen CLI parsing, TS/DTS parser (constants, enums, decorators, 20 host 
     };
     defer spec.deinit();
 
-    try std.testing.expectEqual(@as(usize, 4), spec.consts.len);
+    try std.testing.expectEqual(@as(usize, 6), spec.consts.len);
     try std.testing.expectEqualStrings("CMD_DOM_SET_TEXT", spec.consts[0].name);
     try std.testing.expectEqualStrings("NEG_SENTINEL", spec.consts[1].name);
     try std.testing.expect(spec.consts[1].is_negative);
@@ -823,6 +825,11 @@ test "bindgen CLI parsing, TS/DTS parser (constants, enums, decorators, 20 host 
     try std.testing.expect(std.mem.indexOf(u8, cpp, "constexpr int32_t NEG_SENTINEL = -42;") != null);
     try std.testing.expect(std.mem.indexOf(u8, cpp, "constexpr float SCALE_FACTOR = 1.5f;") != null);
     try std.testing.expect(std.mem.indexOf(u8, cpp, "constexpr bool ENABLE_FAST = true;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "constexpr uint32_t BIT_MASK = 0xa5u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "constexpr uint32_t OCT_PERM = 493u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "0b1010") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "0o755") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "args != nullptr && argc >") != null);
     try std.testing.expect(std.mem.indexOf(u8, cpp, "struct DongHostBindings") != null);
     try std.testing.expect(std.mem.indexOf(u8, cpp, "kFunctionCount = 7u;") != null);
     try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_engine_get_user_data(eng)") != null);
@@ -839,7 +846,19 @@ test "bindgen CLI parsing, TS/DTS parser (constants, enums, decorators, 20 host 
     const c_hdr = try bindgen_mod.generateCHeaderAlloc(alloc, &spec, "host.ts", "dong");
     defer alloc.free(c_hdr);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "typedef struct DongHostVtable") != null);
-    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "dong_register_host_vtable(TsfgEngineHandle eng, const DongHostVtable* vt)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "typedef struct DongHostContext") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "_g_host_vtable") == null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "dong_register_host_vtable(TsfgEngineHandle eng, DongHostContext* ctx)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "args != NULL && argc >") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "TSFG_TRAP_OOM") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "0b1010") == null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "0o755") == null);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "#define DONG_HOST_FN_COUNT 7u") != null);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "EventKind_Custom = 0x20") != null);
+    // Verify string return boxing precedes heap buffer free in C trampoline
+    const str_tramp_start = std.mem.indexOf(u8, c_hdr, "dong_trampoline_dong_host_get_str_prop").?;
+    const str_tramp = c_hdr[str_tramp_start..];
+    const alloc_pos = std.mem.indexOf(u8, str_tramp, "tsfg_rt_alloc_string_utf8").?;
+    const free_pos = std.mem.indexOf(u8, str_tramp, "if (p3_hbuf) free(p3_hbuf);").?;
+    try std.testing.expect(alloc_pos < free_pos);
 }

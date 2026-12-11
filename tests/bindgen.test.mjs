@@ -195,6 +195,8 @@ export const DONG_EV_MOD_TRUSTED: u32 = 32;
 export const DONG_SENTINEL_NEG: i32 = -7;
 export const DONG_DEFAULT_SCALE: f32 = 1.25;
 export const DONG_FAST_PATH: bool = true;
+export const DONG_BIT_FLAGS: u32 = 0b1010_0101;
+export const DONG_OCT_MODE: u32 = 0o755;
 
 export enum DongPropKind {
   TextContent = 0,
@@ -348,7 +350,7 @@ test('Bindgen CLI help, usage rejection, SDK packaging check, and deterministic 
     const jCpp1 = JSON.parse(rCpp1.stdout.trim());
     assert.equal(jCpp1.status, 'ok');
     assert.equal(jCpp1.lang, 'cpp');
-    assert.equal(jCpp1.constants, 7);
+    assert.equal(jCpp1.constants, 9);
     assert.equal(jCpp1.enums, 1);
     assert.equal(jCpp1.functions, 20);
 
@@ -377,6 +379,11 @@ test('Bindgen CLI help, usage rejection, SDK packaging check, and deterministic 
     assert.ok(cppText1.includes('constexpr int32_t DONG_SENTINEL_NEG = -7;'));
     assert.ok(cppText1.includes('constexpr float DONG_DEFAULT_SCALE = 1.25f;'));
     assert.ok(cppText1.includes('constexpr bool DONG_FAST_PATH = true;'));
+    assert.ok(cppText1.includes('constexpr uint32_t DONG_BIT_FLAGS = 0xa5u;'));
+    assert.ok(cppText1.includes('constexpr uint32_t DONG_OCT_MODE = 493u;'));
+    assert.ok(!cppText1.includes('0b1010'), 'generated C++ header must not emit raw 0b literals');
+    assert.ok(!cppText1.includes('0o755'), 'generated C++ header must not emit raw 0o literals');
+    assert.ok(cppText1.includes('args != nullptr && argc >'));
     assert.ok(cppText1.includes('constexpr int32_t ComputedStyle = 4;'));
     assert.ok(cppText1.includes('static constexpr uint32_t kFunctionCount = 20u;'));
     assert.ok(cppText1.includes('tsfg_engine_get_user_data(eng)'));
@@ -411,7 +418,13 @@ test('Bindgen CLI help, usage rejection, SDK packaging check, and deterministic 
     assert.ok(!cText.includes('\r\n'), 'generated C header must use LF line endings');
     assert.ok(cText.startsWith('/* SPDX-License-Identifier: MIT */\n'));
     assert.ok(cText.includes('typedef struct DongHostVtable'));
-    assert.ok(cText.includes('dong_register_host_vtable(TsfgEngineHandle eng, const DongHostVtable* vt)'));
+    assert.ok(cText.includes('typedef struct DongHostContext'));
+    assert.ok(!cText.includes('_g_host_vtable'), 'generated C header must not emit global mutable vtable state');
+    assert.ok(cText.includes('dong_register_host_vtable(TsfgEngineHandle eng, DongHostContext* ctx)'));
+    assert.ok(cText.includes('args != NULL && argc >'));
+    assert.ok(cText.includes('TSFG_TRAP_OOM'));
+    assert.ok(!cText.includes('0b1010'), 'generated C header must not emit raw 0b literals');
+    assert.ok(!cText.includes('0o755'), 'generated C header must not emit raw 0o literals');
     assert.ok(cText.includes('#define DONG_HOST_FN_COUNT 20u'));
     assert.ok(cText.includes('DongPropKind_ComputedStyle = 4'));
   } finally {
@@ -784,18 +797,17 @@ static uint8_t* read_file_bytes(const char* p, size_t* out_len) {
 
 int main(int argc, char** argv) {
     if (argc < 2) return 1;
-    if (CMD_DOM_SET_TEXT != 0x01u || DONG_HOST_FN_COUNT != 20u || DongPropKind_ComputedStyle != 4) return 2;
+    if (CMD_DOM_SET_TEXT != 0x01u || DONG_BIT_FLAGS != 0xa5u || DONG_OCT_MODE != 493u || DONG_HOST_FN_COUNT != 20u || DongPropKind_ComputedStyle != 4) return 2;
 
     TsfgEngineHandle eng = tsfg_engine_create(8u * 1024u * 1024u, 512u * 1024u, 1u);
     if (!eng) return 10;
 
     CHostState st = { 0u };
-    tsfg_engine_set_user_data(eng, &st);
-
     DongHostVtable vt;
     memset(&vt, 0, sizeof(vt));
     vt.dong_host_flush_scratch = c_flush_scratch;
-    if (dong_register_host_vtable(eng, &vt) != 0) return 11;
+    DongHostContext ctx = { &vt, &st };
+    if (dong_register_host_vtable(eng, &ctx) != 0) return 11;
 
     size_t len = 0;
     uint8_t* bytes = read_file_bytes(argv[1], &len);

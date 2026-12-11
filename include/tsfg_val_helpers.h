@@ -219,11 +219,11 @@ static inline int32_t tsfg_val_as_i32(TsfgVal v) {
             return (int32_t)v.payload;
         case TSFG_TAG_F32: {
             float f = tsfg_detail_bits_to_f32((uint32_t)v.payload);
-            return isnan(f) ? 0 : (int32_t)f;
+            return (isfinite(f) && f >= -2147483648.0f && f < 2147483648.0f) ? (int32_t)f : 0;
         }
         case TSFG_TAG_F64: {
             double d = tsfg_detail_bits_to_f64(v.payload);
-            return isnan(d) ? 0 : (int32_t)d;
+            return (isfinite(d) && d >= -2147483648.0 && d < 2147483648.0) ? (int32_t)d : 0;
         }
         default:
             return 0;
@@ -241,11 +241,11 @@ static inline uint32_t tsfg_val_as_u32(TsfgVal v) {
             return (uint32_t)v.payload;
         case TSFG_TAG_F32: {
             float f = tsfg_detail_bits_to_f32((uint32_t)v.payload);
-            return isnan(f) ? 0u : (uint32_t)f;
+            return (isfinite(f) && f >= 0.0f && f < 4294967296.0f) ? (uint32_t)f : 0u;
         }
         case TSFG_TAG_F64: {
             double d = tsfg_detail_bits_to_f64(v.payload);
-            return isnan(d) ? 0u : (uint32_t)d;
+            return (isfinite(d) && d >= 0.0 && d < 4294967296.0) ? (uint32_t)d : 0u;
         }
         default:
             return 0u;
@@ -264,11 +264,11 @@ static inline int64_t tsfg_val_as_i64(TsfgVal v) {
             return (int64_t)(uint32_t)v.payload;
         case TSFG_TAG_F32: {
             float f = tsfg_detail_bits_to_f32((uint32_t)v.payload);
-            return isnan(f) ? 0LL : (int64_t)f;
+            return (isfinite(f) && f >= -9223372036854775808.0f && f < 9223372036854775808.0f) ? (int64_t)f : 0LL;
         }
         case TSFG_TAG_F64: {
             double d = tsfg_detail_bits_to_f64(v.payload);
-            return isnan(d) ? 0LL : (int64_t)d;
+            return (isfinite(d) && d >= -9223372036854775808.0 && d < 9223372036854775808.0) ? (int64_t)d : 0LL;
         }
         default:
             return 0LL;
@@ -287,11 +287,11 @@ static inline uint64_t tsfg_val_as_u64(TsfgVal v) {
             return (uint64_t)(int64_t)(int32_t)(uint32_t)v.payload;
         case TSFG_TAG_F32: {
             float f = tsfg_detail_bits_to_f32((uint32_t)v.payload);
-            return isnan(f) ? 0ULL : (uint64_t)f;
+            return (isfinite(f) && f >= 0.0f && f < 18446744073709551616.0f) ? (uint64_t)f : 0ULL;
         }
         case TSFG_TAG_F64: {
             double d = tsfg_detail_bits_to_f64(v.payload);
-            return isnan(d) ? 0ULL : (uint64_t)d;
+            return (isfinite(d) && d >= 0.0 && d < 18446744073709551616.0) ? (uint64_t)d : 0ULL;
         }
         default:
             return 0ULL;

@@ -616,7 +616,9 @@ const Parser = struct {
             if (self.peek().kind == .semi) _ = self.advance();
             const is_hex = val_tok.text.len >= 2 and val_tok.text[0] == '0' and
                 (val_tok.text[1] == 'x' or val_tok.text[1] == 'X');
-            const is_float = !is_hex and (std.mem.indexOfAny(u8, val_tok.text, ".eE") != null);
+            const is_bin_or_oct = val_tok.text.len >= 2 and val_tok.text[0] == '0' and
+                (val_tok.text[1] == 'b' or val_tok.text[1] == 'B' or val_tok.text[1] == 'o' or val_tok.text[1] == 'O');
+            const is_float = !is_hex and !is_bin_or_oct and (std.mem.indexOfAny(u8, val_tok.text, ".eE") != null);
             return ConstDecl{
                 .name = name_tok.text,
                 .ty = explicit_ty,
@@ -867,11 +869,40 @@ fn appendConstLiteral(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Alloc
         return;
     }
     if (c.is_negative) try out.append(allocator, '-');
-    try appendCleanedNumeric(out, allocator, c.raw_value);
+
+    const is_bin = c.raw_value.len >= 3 and c.raw_value[0] == '0' and (c.raw_value[1] == 'b' or c.raw_value[1] == 'B');
+    const is_oct = c.raw_value.len >= 3 and c.raw_value[0] == '0' and (c.raw_value[1] == 'o' or c.raw_value[1] == 'O');
+    var normalized_int = false;
+    if (is_bin or is_oct or (c.is_hex and ty.isFloat())) {
+        var buf: [128]u8 = undefined;
+        var len: usize = 0;
+        for (c.raw_value[2..]) |ch| {
+            if (ch == '_') continue;
+            if (len < buf.len) {
+                buf[len] = ch;
+                len += 1;
+            }
+        }
+        const base: u8 = if (is_bin) 2 else if (is_oct) 8 else 16;
+        if (std.fmt.parseInt(u64, buf[0..len], base)) |val| {
+            if (ty.isFloat()) {
+                try out.print(allocator, "{d}", .{val});
+            } else if (is_bin) {
+                try out.print(allocator, "0x{x}", .{val});
+            } else {
+                try out.print(allocator, "{d}", .{val});
+            }
+            normalized_int = true;
+        } else |_| {}
+    }
+    if (!normalized_int) {
+        try appendCleanedNumeric(out, allocator, c.raw_value);
+    }
+
     if (ty == .f32) {
-        if (!c.is_float and !c.is_hex) try out.appendSlice(allocator, ".0f") else try out.append(allocator, 'f');
+        if (!c.is_float) try out.appendSlice(allocator, ".0f") else try out.append(allocator, 'f');
     } else if (ty == .f64) {
-        if (!c.is_float and !c.is_hex) try out.appendSlice(allocator, ".0");
+        if (!c.is_float) try out.appendSlice(allocator, ".0");
     } else if (ty == .u64) {
         try out.appendSlice(allocator, "ULL");
     } else if (ty == .i64) {
@@ -980,7 +1011,9 @@ pub fn generateCppHeaderAlloc(
             try out.print(allocator, "namespace {s} {{\n", .{e.name});
             for (e.members) |m| {
                 if (m.raw_value) |rv| {
-                    try out.print(allocator, "constexpr int32_t {s} = {s};\n", .{ m.name, rv });
+                    try out.print(allocator, "constexpr int32_t {s} = ", .{m.name});
+                    try appendCleanedNumeric(&out, allocator, rv);
+                    try out.appendSlice(allocator, ";\n");
                 } else {
                     try out.print(allocator, "constexpr int32_t {s} = {d};\n", .{ m.name, m.value });
                 }
@@ -1008,7 +1041,7 @@ pub fn generateCppHeaderAlloc(
         \\        std::string_view view;
         \\
         \\        void decode(const TsfgVal* args, uint32_t argc, uint32_t idx) {
-        \\            if (idx >= argc || args[idx].tag != TSFG_TAG_STRING || args[idx].payload == 0) {
+        \\            if (args == nullptr || idx >= argc || args[idx].tag != TSFG_TAG_STRING || args[idx].payload == 0) {
         \\                view = std::string_view();
         \\                return;
         \\            }
@@ -1037,7 +1070,7 @@ pub fn generateCppHeaderAlloc(
         \\
         \\        void decode(const TsfgVal* args, uint32_t argc, uint32_t idx) {
         \\            slice = ByteSlice{nullptr, 0u};
-        \\            if (idx >= argc || (args[idx].tag != TSFG_TAG_ARRAY && args[idx].tag != TSFG_TAG_SPAN) || args[idx].payload == 0) {
+        \\            if (args == nullptr || idx >= argc || (args[idx].tag != TSFG_TAG_ARRAY && args[idx].tag != TSFG_TAG_SPAN) || args[idx].payload == 0) {
         \\                return;
         \\            }
         \\            void* arr = tsfg_val_as_ptr(args[idx]);
@@ -1061,7 +1094,7 @@ pub fn generateCppHeaderAlloc(
         \\    };
         \\
         \\    static ByteSlice decodeScratchSpan(TsfgEngineHandle eng, const TsfgVal* args, uint32_t argc, uint32_t idx) {
-        \\        if (idx >= argc || args[idx].tag != TSFG_TAG_SCRATCH_SPAN) {
+        \\        if (args == nullptr || idx >= argc || args[idx].tag != TSFG_TAG_SCRATCH_SPAN) {
         \\            return ByteSlice{nullptr, 0u};
         \\        }
         \\        uint32_t len = 0u;
@@ -1100,18 +1133,18 @@ pub fn generateCppHeaderAlloc(
         var has_scratch_param = false;
         for (f.params, 0..) |p, idx| {
             switch (p.ty) {
-                .bool => try out.print(allocator, "        const bool p{d} = (argc > {d}u) ? tsfg_val_as_bool(args[{d}]) : false;\n", .{ idx, idx, idx }),
-                .u8 => try out.print(allocator, "        const uint8_t p{d} = static_cast<uint8_t>((argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u);\n", .{ idx, idx, idx }),
-                .i8 => try out.print(allocator, "        const int8_t p{d} = static_cast<int8_t>((argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0);\n", .{ idx, idx, idx }),
-                .u16 => try out.print(allocator, "        const uint16_t p{d} = static_cast<uint16_t>((argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u);\n", .{ idx, idx, idx }),
-                .i16 => try out.print(allocator, "        const int16_t p{d} = static_cast<int16_t>((argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0);\n", .{ idx, idx, idx }),
-                .i32 => try out.print(allocator, "        const int32_t p{d} = (argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0;\n", .{ idx, idx, idx }),
-                .u32 => try out.print(allocator, "        const uint32_t p{d} = (argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u;\n", .{ idx, idx, idx }),
-                .i64 => try out.print(allocator, "        const int64_t p{d} = (argc > {d}u) ? tsfg_val_as_i64(args[{d}]) : 0;\n", .{ idx, idx, idx }),
-                .u64 => try out.print(allocator, "        const uint64_t p{d} = (argc > {d}u) ? tsfg_val_as_u64(args[{d}]) : 0u;\n", .{ idx, idx, idx }),
-                .f32 => try out.print(allocator, "        const float p{d} = (argc > {d}u) ? tsfg_val_as_f32(args[{d}]) : 0.0f;\n", .{ idx, idx, idx }),
-                .f64 => try out.print(allocator, "        const double p{d} = (argc > {d}u) ? tsfg_val_as_f64(args[{d}]) : 0.0;\n", .{ idx, idx, idx }),
-                .vec2f => try out.print(allocator, "        const Vec2f p{d} = (argc > {d}u) ? tsfg_val_as_vec2f(args[{d}]) : Vec2f{{0.0f, 0.0f}};\n", .{ idx, idx, idx }),
+                .bool => try out.print(allocator, "        const bool p{d} = (args != nullptr && argc > {d}u) ? tsfg_val_as_bool(args[{d}]) : false;\n", .{ idx, idx, idx }),
+                .u8 => try out.print(allocator, "        const uint8_t p{d} = static_cast<uint8_t>((args != nullptr && argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u);\n", .{ idx, idx, idx }),
+                .i8 => try out.print(allocator, "        const int8_t p{d} = static_cast<int8_t>((args != nullptr && argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0);\n", .{ idx, idx, idx }),
+                .u16 => try out.print(allocator, "        const uint16_t p{d} = static_cast<uint16_t>((args != nullptr && argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u);\n", .{ idx, idx, idx }),
+                .i16 => try out.print(allocator, "        const int16_t p{d} = static_cast<int16_t>((args != nullptr && argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0);\n", .{ idx, idx, idx }),
+                .i32 => try out.print(allocator, "        const int32_t p{d} = (args != nullptr && argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0;\n", .{ idx, idx, idx }),
+                .u32 => try out.print(allocator, "        const uint32_t p{d} = (args != nullptr && argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u;\n", .{ idx, idx, idx }),
+                .i64 => try out.print(allocator, "        const int64_t p{d} = (args != nullptr && argc > {d}u) ? tsfg_val_as_i64(args[{d}]) : 0;\n", .{ idx, idx, idx }),
+                .u64 => try out.print(allocator, "        const uint64_t p{d} = (args != nullptr && argc > {d}u) ? tsfg_val_as_u64(args[{d}]) : 0u;\n", .{ idx, idx, idx }),
+                .f32 => try out.print(allocator, "        const float p{d} = (args != nullptr && argc > {d}u) ? tsfg_val_as_f32(args[{d}]) : 0.0f;\n", .{ idx, idx, idx }),
+                .f64 => try out.print(allocator, "        const double p{d} = (args != nullptr && argc > {d}u) ? tsfg_val_as_f64(args[{d}]) : 0.0;\n", .{ idx, idx, idx }),
+                .vec2f => try out.print(allocator, "        const Vec2f p{d} = (args != nullptr && argc > {d}u) ? tsfg_val_as_vec2f(args[{d}]) : Vec2f{{0.0f, 0.0f}};\n", .{ idx, idx, idx }),
                 .string => try out.print(allocator, "        StringArg p{d}_buf;\n        p{d}_buf.decode(args, argc, {d}u);\n", .{ idx, idx, idx }),
                 .arr_u8 => try out.print(allocator, "        ByteArrayArg p{d}_buf;\n        p{d}_buf.decode(args, argc, {d}u);\n", .{ idx, idx, idx }),
                 .scratch_span_u8, .read_scratch_span_u8 => {
@@ -1119,7 +1152,7 @@ pub fn generateCppHeaderAlloc(
                     try out.print(allocator, "        const ByteSlice p{d} = decodeScratchSpan(eng, args, argc, {d}u);\n", .{ idx, idx });
                 },
                 .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64 => {
-                    try out.print(allocator, "        void* p{d} = (argc > {d}u && (args[{d}].tag == TSFG_TAG_ARRAY || args[{d}].tag == TSFG_TAG_SPAN)) ? tsfg_val_as_ptr(args[{d}]) : nullptr;\n", .{ idx, idx, idx, idx, idx });
+                    try out.print(allocator, "        void* p{d} = (args != nullptr && argc > {d}u && (args[{d}].tag == TSFG_TAG_ARRAY || args[{d}].tag == TSFG_TAG_SPAN)) ? tsfg_val_as_ptr(args[{d}]) : nullptr;\n", .{ idx, idx, idx, idx, idx });
                 },
                 .void => {},
             }
@@ -1270,7 +1303,9 @@ pub fn generateCHeaderAlloc(
             for (e.members, 0..) |m, idx| {
                 const comma = if (idx + 1 < e.members.len) "," else "";
                 if (m.raw_value) |rv| {
-                    try out.print(allocator, "    {s}_{s} = {s}{s}\n", .{ e.name, m.name, rv, comma });
+                    try out.print(allocator, "    {s}_{s} = ", .{ e.name, m.name });
+                    try appendCleanedNumeric(&out, allocator, rv);
+                    try out.print(allocator, "{s}\n", .{comma});
                 } else {
                     try out.print(allocator, "    {s}_{s} = {d}{s}\n", .{ e.name, m.name, m.value, comma });
                 }
@@ -1320,16 +1355,22 @@ pub fn generateCHeaderAlloc(
             try out.appendSlice(allocator, ");\n");
         }
     }
-    try out.print(allocator, "}} {s}HostVtable;\n\n", .{pfx.pascal});
-
-    try out.print(allocator, "static {s}HostVtable {s}_g_host_vtable;\n\n", .{ pfx.pascal, pfx.snake });
+    try out.print(
+        allocator,
+        "}} {s}HostVtable;\n\n" ++
+            "typedef struct {s}HostContext {{\n" ++
+            "    const {s}HostVtable* vtable;\n" ++
+            "    void* user_data;\n" ++
+            "}} {s}HostContext;\n\n",
+        .{ pfx.pascal, pfx.pascal, pfx.pascal, pfx.pascal },
+    );
 
     // Helper for scratch span decode in C99
     try out.print(
         allocator,
         "static inline {s}ByteSlice {s}_decode_scratch_span(TsfgEngineHandle eng, const TsfgVal* args, uint32_t argc, uint32_t idx) {{\n" ++
             "    {s}ByteSlice s = {{ NULL, 0u }};\n" ++
-            "    if (idx < argc && args[idx].tag == TSFG_TAG_SCRATCH_SPAN) {{\n" ++
+            "    if (args != NULL && idx < argc && args[idx].tag == TSFG_TAG_SCRATCH_SPAN) {{\n" ++
             "        uint32_t len = 0u;\n" ++
             "        const uint8_t* ptr = tsfg_rt_scratch_span_bytes(eng, args[idx].payload, &len);\n" ++
             "        if (ptr) {{ s.data = ptr; s.len = len; }}\n" ++
@@ -1352,35 +1393,36 @@ pub fn generateCHeaderAlloc(
                 "    (void)env_obj;\n" ++
                 "    (void)args;\n" ++
                 "    (void)argc;\n" ++
-                "    if (!{s}_g_host_vtable.{s}) {{\n" ++
+                "    const {s}HostContext* ctx = (const {s}HostContext*)tsfg_engine_get_user_data(eng);\n" ++
+                "    if (!ctx || !ctx->vtable || !ctx->vtable->{s}) {{\n" ++
                 "        if (out_val) *out_val = tsfg_val_undef();\n" ++
                 "        tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);\n" ++
                 "        return TSFG_TRAP_INVALID_HANDLE;\n" ++
                 "    }}\n" ++
-                "    void* user_data = tsfg_engine_get_user_data(eng);\n",
-            .{ pfx.snake, f.name, pfx.snake, f.name },
+                "    void* user_data = ctx->user_data;\n",
+            .{ pfx.snake, f.name, pfx.pascal, pfx.pascal, f.name },
         );
 
         var has_scratch_param = false;
         for (f.params, 0..) |p, idx| {
             switch (p.ty) {
-                .bool => try out.print(allocator, "    bool p{d} = (argc > {d}u) ? tsfg_val_as_bool(args[{d}]) : false;\n", .{ idx, idx, idx }),
-                .u8 => try out.print(allocator, "    uint8_t p{d} = (uint8_t)((argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u);\n", .{ idx, idx, idx }),
-                .i8 => try out.print(allocator, "    int8_t p{d} = (int8_t)((argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0);\n", .{ idx, idx, idx }),
-                .u16 => try out.print(allocator, "    uint16_t p{d} = (uint16_t)((argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u);\n", .{ idx, idx, idx }),
-                .i16 => try out.print(allocator, "    int16_t p{d} = (int16_t)((argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0);\n", .{ idx, idx, idx }),
-                .i32 => try out.print(allocator, "    int32_t p{d} = (argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0;\n", .{ idx, idx, idx }),
-                .u32 => try out.print(allocator, "    uint32_t p{d} = (argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u;\n", .{ idx, idx, idx }),
-                .i64 => try out.print(allocator, "    int64_t p{d} = (argc > {d}u) ? tsfg_val_as_i64(args[{d}]) : 0;\n", .{ idx, idx, idx }),
-                .u64 => try out.print(allocator, "    uint64_t p{d} = (argc > {d}u) ? tsfg_val_as_u64(args[{d}]) : 0u;\n", .{ idx, idx, idx }),
-                .f32 => try out.print(allocator, "    float p{d} = (argc > {d}u) ? tsfg_val_as_f32(args[{d}]) : 0.0f;\n", .{ idx, idx, idx }),
-                .f64 => try out.print(allocator, "    double p{d} = (argc > {d}u) ? tsfg_val_as_f64(args[{d}]) : 0.0;\n", .{ idx, idx, idx }),
-                .vec2f => try out.print(allocator, "    TsfgVec2f p{d} = (argc > {d}u) ? tsfg_val_as_vec2f(args[{d}]) : (TsfgVec2f){{ 0.0f, 0.0f }};\n", .{ idx, idx, idx }),
+                .bool => try out.print(allocator, "    bool p{d} = (args != NULL && argc > {d}u) ? tsfg_val_as_bool(args[{d}]) : false;\n", .{ idx, idx, idx }),
+                .u8 => try out.print(allocator, "    uint8_t p{d} = (uint8_t)((args != NULL && argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u);\n", .{ idx, idx, idx }),
+                .i8 => try out.print(allocator, "    int8_t p{d} = (int8_t)((args != NULL && argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0);\n", .{ idx, idx, idx }),
+                .u16 => try out.print(allocator, "    uint16_t p{d} = (uint16_t)((args != NULL && argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u);\n", .{ idx, idx, idx }),
+                .i16 => try out.print(allocator, "    int16_t p{d} = (int16_t)((args != NULL && argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0);\n", .{ idx, idx, idx }),
+                .i32 => try out.print(allocator, "    int32_t p{d} = (args != NULL && argc > {d}u) ? tsfg_val_as_i32(args[{d}]) : 0;\n", .{ idx, idx, idx }),
+                .u32 => try out.print(allocator, "    uint32_t p{d} = (args != NULL && argc > {d}u) ? tsfg_val_as_u32(args[{d}]) : 0u;\n", .{ idx, idx, idx }),
+                .i64 => try out.print(allocator, "    int64_t p{d} = (args != NULL && argc > {d}u) ? tsfg_val_as_i64(args[{d}]) : 0;\n", .{ idx, idx, idx }),
+                .u64 => try out.print(allocator, "    uint64_t p{d} = (args != NULL && argc > {d}u) ? tsfg_val_as_u64(args[{d}]) : 0u;\n", .{ idx, idx, idx }),
+                .f32 => try out.print(allocator, "    float p{d} = (args != NULL && argc > {d}u) ? tsfg_val_as_f32(args[{d}]) : 0.0f;\n", .{ idx, idx, idx }),
+                .f64 => try out.print(allocator, "    double p{d} = (args != NULL && argc > {d}u) ? tsfg_val_as_f64(args[{d}]) : 0.0;\n", .{ idx, idx, idx }),
+                .vec2f => try out.print(allocator, "    TsfgVec2f p{d} = (args != NULL && argc > {d}u) ? tsfg_val_as_vec2f(args[{d}]) : (TsfgVec2f){{ 0.0f, 0.0f }};\n", .{ idx, idx, idx }),
                 .string => {
                     try out.print(allocator, "    char p{d}_sbuf[256];\n", .{idx});
                     try out.print(allocator, "    char* p{d}_hbuf = NULL;\n", .{idx});
                     try out.print(allocator, "    {s}StrView p{d} = {{ \"\", 0u }};\n", .{ pfx.pascal, idx });
-                    try out.print(allocator, "    if (argc > {d}u && args[{d}].tag == TSFG_TAG_STRING && args[{d}].payload != 0) {{\n", .{ idx, idx, idx });
+                    try out.print(allocator, "    if (args != NULL && argc > {d}u && args[{d}].tag == TSFG_TAG_STRING && args[{d}].payload != 0) {{\n", .{ idx, idx, idx });
                     try out.print(allocator, "        void* s_obj = tsfg_val_as_ptr(args[{d}]);\n", .{idx});
                     try out.appendSlice(allocator, "        if (s_obj) {\n");
                     try out.print(allocator, "            size_t need = tsfg_rt_string_copy_utf8_lossy(s_obj, (uint8_t*)p{d}_sbuf, sizeof(p{d}_sbuf));\n", .{ idx, idx });
@@ -1388,16 +1430,27 @@ pub fn generateCHeaderAlloc(
                     try out.print(allocator, "                p{d}.data = p{d}_sbuf; p{d}.len = (uint32_t)need;\n", .{ idx, idx, idx });
                     try out.appendSlice(allocator, "            } else {\n");
                     try out.print(allocator, "                p{d}_hbuf = (char*)malloc(need);\n", .{idx});
-                    try out.print(allocator, "                if (p{d}_hbuf) {{\n", .{idx});
-                    try out.print(allocator, "                    tsfg_rt_string_copy_utf8_lossy(s_obj, (uint8_t*)p{d}_hbuf, need);\n", .{idx});
-                    try out.print(allocator, "                    p{d}.data = p{d}_hbuf; p{d}.len = (uint32_t)need;\n", .{ idx, idx, idx });
-                    try out.appendSlice(allocator, "                }\n            }\n        }\n    }\n");
+                    try out.print(allocator, "                if (!p{d}_hbuf) {{\n", .{idx});
+                    for (f.params[0..idx], 0..) |prev_p, prev_idx| {
+                        if (prev_p.ty == .string or prev_p.ty == .arr_u8) {
+                            try out.print(allocator, "                    if (p{d}_hbuf) free(p{d}_hbuf);\n", .{ prev_idx, prev_idx });
+                        }
+                    }
+                    try out.appendSlice(allocator,
+                        "                    if (out_val) *out_val = tsfg_val_undef();\n" ++
+                            "                    tsfg_rt_set_trap(eng, TSFG_TRAP_OOM);\n" ++
+                            "                    return TSFG_TRAP_OOM;\n" ++
+                            "                }\n",
+                    );
+                    try out.print(allocator, "                tsfg_rt_string_copy_utf8_lossy(s_obj, (uint8_t*)p{d}_hbuf, need);\n", .{idx});
+                    try out.print(allocator, "                p{d}.data = p{d}_hbuf; p{d}.len = (uint32_t)need;\n", .{ idx, idx, idx });
+                    try out.appendSlice(allocator, "            }\n        }\n    }\n");
                 },
                 .arr_u8 => {
                     try out.print(allocator, "    uint8_t p{d}_sbuf[4096];\n", .{idx});
                     try out.print(allocator, "    uint8_t* p{d}_hbuf = NULL;\n", .{idx});
                     try out.print(allocator, "    {s}ByteSlice p{d} = {{ NULL, 0u }};\n", .{ pfx.pascal, idx });
-                    try out.print(allocator, "    if (argc > {d}u && (args[{d}].tag == TSFG_TAG_ARRAY || args[{d}].tag == TSFG_TAG_SPAN) && args[{d}].payload != 0) {{\n", .{ idx, idx, idx, idx });
+                    try out.print(allocator, "    if (args != NULL && argc > {d}u && (args[{d}].tag == TSFG_TAG_ARRAY || args[{d}].tag == TSFG_TAG_SPAN) && args[{d}].payload != 0) {{\n", .{ idx, idx, idx, idx });
                     try out.print(allocator, "        void* arr_obj = tsfg_val_as_ptr(args[{d}]);\n", .{idx});
                     try out.appendSlice(allocator, "        if (arr_obj) {\n");
                     try out.appendSlice(allocator, "            uint32_t dlen = 0u;\n");
@@ -1410,17 +1463,28 @@ pub fn generateCHeaderAlloc(
                     try out.print(allocator, "                    p{d}.data = p{d}_sbuf; p{d}.len = (uint32_t)total;\n", .{ idx, idx, idx });
                     try out.print(allocator, "                }} else if (total > sizeof(p{d}_sbuf)) {{\n", .{idx});
                     try out.print(allocator, "                    p{d}_hbuf = (uint8_t*)malloc(total);\n", .{idx});
-                    try out.print(allocator, "                    if (p{d}_hbuf) {{\n", .{idx});
-                    try out.print(allocator, "                        tsfg_rt_array_copy_u8(arr_obj, p{d}_hbuf, total);\n", .{idx});
-                    try out.print(allocator, "                        p{d}.data = p{d}_hbuf; p{d}.len = (uint32_t)total;\n", .{ idx, idx, idx });
-                    try out.appendSlice(allocator, "                    }\n                }\n            }\n        }\n    }\n");
+                    try out.print(allocator, "                    if (!p{d}_hbuf) {{\n", .{idx});
+                    for (f.params[0..idx], 0..) |prev_p, prev_idx| {
+                        if (prev_p.ty == .string or prev_p.ty == .arr_u8) {
+                            try out.print(allocator, "                        if (p{d}_hbuf) free(p{d}_hbuf);\n", .{ prev_idx, prev_idx });
+                        }
+                    }
+                    try out.appendSlice(allocator,
+                        "                        if (out_val) *out_val = tsfg_val_undef();\n" ++
+                            "                        tsfg_rt_set_trap(eng, TSFG_TRAP_OOM);\n" ++
+                            "                        return TSFG_TRAP_OOM;\n" ++
+                            "                    }\n",
+                    );
+                    try out.print(allocator, "                    tsfg_rt_array_copy_u8(arr_obj, p{d}_hbuf, total);\n", .{idx});
+                    try out.print(allocator, "                    p{d}.data = p{d}_hbuf; p{d}.len = (uint32_t)total;\n", .{ idx, idx, idx });
+                    try out.appendSlice(allocator, "                }\n            }\n        }\n    }\n");
                 },
                 .scratch_span_u8, .read_scratch_span_u8 => {
                     has_scratch_param = true;
                     try out.print(allocator, "    {s}ByteSlice p{d} = {s}_decode_scratch_span(eng, args, argc, {d}u);\n", .{ pfx.pascal, idx, pfx.snake, idx });
                 },
                 .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64 => {
-                    try out.print(allocator, "    void* p{d} = (argc > {d}u && (args[{d}].tag == TSFG_TAG_ARRAY || args[{d}].tag == TSFG_TAG_SPAN)) ? tsfg_val_as_ptr(args[{d}]) : NULL;\n", .{ idx, idx, idx, idx, idx });
+                    try out.print(allocator, "    void* p{d} = (args != NULL && argc > {d}u && (args[{d}].tag == TSFG_TAG_ARRAY || args[{d}].tag == TSFG_TAG_SPAN)) ? tsfg_val_as_ptr(args[{d}]) : NULL;\n", .{ idx, idx, idx, idx, idx });
                 },
                 .void => {},
             }
@@ -1449,20 +1513,13 @@ pub fn generateCHeaderAlloc(
             .scratch_span_u8, .read_scratch_span_u8 => try out.appendSlice(allocator, "uint64_t ret = "),
             else => try out.print(allocator, "{s} ret = ", .{f.ret.cTypeName()}),
         }
-        try out.print(allocator, "{s}_g_host_vtable.{s}(user_data", .{ pfx.snake, f.name });
+        try out.print(allocator, "ctx->vtable->{s}(user_data", .{f.name});
         for (f.params, 0..) |_, idx| {
             try out.print(allocator, ", p{d}", .{idx});
         }
         try out.appendSlice(allocator, ");\n");
 
-        // Free any heap fallbacks
-        for (f.params, 0..) |p, idx| {
-            if (p.ty == .string or p.ty == .arr_u8) {
-                try out.print(allocator, "    if (p{d}_hbuf) free(p{d}_hbuf);\n", .{ idx, idx });
-            }
-        }
-
-        // Box return
+        // Box return BEFORE freeing argument heap buffers (a callback may return a slice of an input StrView).
         switch (f.ret) {
             .void => try out.appendSlice(allocator, "    if (out_val) *out_val = tsfg_val_undef();\n"),
             .bool => try out.appendSlice(allocator, "    if (out_val) *out_val = tsfg_val_bool(ret);\n"),
@@ -1488,21 +1545,28 @@ pub fn generateCHeaderAlloc(
                 try out.appendSlice(allocator, "    if (out_val) *out_val = tsfg_val_scratch_span(ret);\n");
             },
         }
+
+        // Free any heap fallbacks AFTER return string allocation has copied ret.data.
+        for (f.params, 0..) |p, idx| {
+            if (p.ty == .string or p.ty == .arr_u8) {
+                try out.print(allocator, "    if (p{d}_hbuf) free(p{d}_hbuf);\n", .{ idx, idx });
+            }
+        }
         try out.appendSlice(allocator, "    return tsfg_rt_get_trap(eng);\n}\n\n");
     }
 
-    // Registration function
+    // Registration function (per-engine context, zero global mutable state)
     try out.print(
         allocator,
-        "static inline int32_t {s}_register_host_vtable(TsfgEngineHandle eng, const {s}HostVtable* vt) {{\n" ++
-            "    if (!eng || !vt) return -1;\n" ++
-            "    {s}_g_host_vtable = *vt;\n",
-        .{ pfx.snake, pfx.pascal, pfx.snake },
+        "static inline int32_t {s}_register_host_vtable(TsfgEngineHandle eng, {s}HostContext* ctx) {{\n" ++
+            "    if (!eng || !ctx || !ctx->vtable) return -1;\n" ++
+            "    tsfg_engine_set_user_data(eng, ctx);\n",
+        .{ pfx.snake, pfx.pascal },
     );
     for (spec.functions) |f| {
         try out.print(
             allocator,
-            "    if (vt->{s}) {{\n" ++
+            "    if (ctx->vtable->{s}) {{\n" ++
                 "        if (tsfg_rt_register_host_fn(eng, \"{s}\", {s}_trampoline_{s}) != 0) return -1;\n" ++
                 "    }}\n",
             .{ f.name, f.name, pfx.snake, f.name },
