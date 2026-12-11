@@ -51,6 +51,6 @@
 ## Workstreams
 
 - [x] `rc3-runtime`: Runtime C APIs, `tsfg_val_helpers.h`, VM/AOT unified module loader, `host-embedding-rc3.test.mjs`
-- [ ] `rc3-compiler`: `tsfg_hot_module_desc` emission, `ScratchByteWriter` & `scratchWrite*` frontend/HIR/bytecode/AOT lowering
-- [ ] `rc3-bindgen`: Native Zig `tsfgc bindgen` (`c` & `cpp`), SDK packaging for `tsfg_val_helpers.h`, `bindgen.test.mjs`
-- [ ] `rc3-verifier`: Full test suites, policy check, SDK build/audit/acceptance, `origin/dev` push, `v1.0.0-rc.3` tag & GitHub Release
+- [x] `rc3-compiler`: `tsfg_hot_module_desc` emission, `ScratchByteWriter` & `scratchWrite*` frontend/HIR/bytecode/AOT lowering
+- [x] `rc3-bindgen`: Native Zig `tsfgc bindgen` (`c` & `cpp`), SDK packaging for `tsfg_val_helpers.h`, `bindgen.test.mjs`, `tbc-disasm.mjs` opcode `173`
+- [x] `rc3-verifier`: Full test suites, policy check, SDK build/audit/acceptance, `origin/dev` push, `v1.0.0-rc.3` tag & GitHub Release
