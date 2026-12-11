@@ -428,14 +428,49 @@ export function generateHotHostShimC(aotMeta, exportAttr, meta = {}) {
 
   const exportDecls = [];
   const exportWrappers = [];
+  const descExportEntries = [];
   for (const [name, info] of Object.entries(aotMeta.exports ?? {})) {
     if (info?.emitted === false) continue;
     const safeSym = name.replace(/[^a-zA-Z0-9_]/g, '_');
+    const cName = name.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
     exportDecls.push(`extern int32_t ${info.hotSym}(void *eng, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);`);
     exportWrappers.push(`${exportAttr} int32_t tsfg_hot_export_${safeSym}(void *eng, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) {
   return ${info.hotSym}(eng, env, args, argc, out_val);
 }`);
+    descExportEntries.push(`  { "${cName}", tsfg_hot_export_${safeSym} }`);
   }
+  const initSyms = Array.isArray(aotMeta.initFnSyms) ? aotMeta.initFnSyms : [];
+  const initDecls = initSyms.map((sym) => `extern int32_t ${sym}(void *eng, void *env, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);`);
+  const descExportsDecl = descExportEntries.length > 0
+    ? `static const TsfgHotExportEntry g_tsfg_hot_exports[${descExportEntries.length}] = {\n${descExportEntries.join(',\n')}\n};`
+    : '';
+  const descInitsDecl = initSyms.length > 0
+    ? `static const TsfgHotNativeFn g_tsfg_hot_inits[${initSyms.length}] = {\n  ${initSyms.join(',\n  ')}\n};`
+    : '';
+  const descDef = `typedef struct TsfgHotExportEntry {
+  const char *name;
+  TsfgHotNativeFn fn_ptr;
+} TsfgHotExportEntry;
+
+typedef struct TsfgHotModuleDesc {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t export_count;
+  uint32_t init_count;
+  const TsfgHotExportEntry *exports;
+  const TsfgHotNativeFn *init_fns;
+} TsfgHotModuleDesc;
+
+${descExportsDecl}
+${descInitsDecl}
+${exportAttr} const TsfgHotModuleDesc tsfg_hot_module_desc = {
+  0x54534647u,
+  1u,
+  ${descExportEntries.length}u,
+  ${initSyms.length}u,
+  ${descExportEntries.length > 0 ? 'g_tsfg_hot_exports' : 'NULL'},
+  ${initSyms.length > 0 ? 'g_tsfg_hot_inits' : 'NULL'}
+};`;
 
   return `#include <stdint.h>
 #include <stddef.h>
@@ -588,11 +623,13 @@ typedef struct TsfgHostApi {
   void            (*byte_view_release)(void *eng, const TsfgVal *cursor);
   void            (*byte_op)(void *eng, uint32_t op_code, const TsfgVal *cursor, const TsfgVal *arg, TsfgVal *out_val);
   int32_t         (*call_host_fn)(void *eng, const uint8_t *name_ptr, size_t name_len, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
+  uint32_t        (*scratch_write_op)(void *eng, uint32_t op_code, uint64_t span_h, uint32_t offset, const TsfgVal *val);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
 extern void *tsfg_hot_module_get_fn(uint32_t local_idx);
 ${exportDecls.join('\n')}
+${initDecls.join('\n')}
 
 static const TsfgHostApi *g_host_api = NULL;
 static uint32_t g_cell_map_static[8192];
@@ -797,7 +834,9 @@ void tsfg_rt_byte_view_new(void *eng, const TsfgVal *view, uint32_t is_writer, T
 void tsfg_rt_byte_view_release(void *eng, const TsfgVal *cursor) { if (g_host_api) g_host_api->byte_view_release(eng, cursor); }
 void tsfg_rt_byte_op(void *eng, uint32_t op_code, const TsfgVal *cursor, const TsfgVal *arg, TsfgVal *out_val) { if (g_host_api) g_host_api->byte_op(eng, op_code, cursor, arg, out_val); else if (out_val) { TsfgVal u = {0,0,0,0}; *out_val = u; } }
 int32_t tsfg_rt_call_host_fn(void *eng, const uint8_t *name_ptr, size_t name_len, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) { return g_host_api ? g_host_api->call_host_fn(eng, name_ptr, name_len, args, argc, out_val) : 13; }
+uint32_t tsfg_rt_scratch_write_op(void *eng, uint32_t op_code, uint64_t span_h, uint32_t offset, const TsfgVal *val) { return g_host_api ? g_host_api->scratch_write_op(eng, op_code, span_h, offset, val) : 0u; }
 ${exportWrappers.join('\n')}
+${descDef}
 `;
 }
 

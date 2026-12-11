@@ -23,6 +23,17 @@ int32_t scratchElemKindFromType(llvm::StringRef raw) {
   return -1;
 }
 
+int32_t scratchWriteOpCodeFromHir(llvm::StringRef op) {
+  if (op == "write_u8") return 0;
+  if (op == "write_u16_le") return 1;
+  if (op == "write_u32_le") return 2;
+  if (op == "write_u64_le") return 3;
+  if (op == "write_f32_le") return 4;
+  if (op == "write_f64_le") return 5;
+  if (op == "write_utf8") return 6;
+  return -1;
+}
+
 int32_t vecKindFromType(llvm::StringRef raw) {
   llvm::StringRef t = raw.trim();
   if (t == "Vec2f") return VEC_KIND_VEC2F;
@@ -114,15 +125,17 @@ int32_t byteOpCodeFromHir(llvm::StringRef op) {
   if (op == "writeF32BE") return 36;
   if (op == "writeF64LE") return 37;
   if (op == "writeF64BE") return 38;
+  if (op == "writeUtf8") return 39;
+  if (op == "reset") return 40;
   return -1;
 }
 
 bool byteOpHasReturnVal(int32_t code) {
-  return code == 0 || code == 1 || (code >= 3 && code <= 20);
+  return code == 0 || code == 1 || (code >= 3 && code <= 20) || code == 39;
 }
 
 bool byteOpTakesArg(int32_t code) {
-  return code == 2 || (code >= 21 && code <= 38);
+  return code == 2 || (code >= 21 && code <= 39);
 }
 
 llvm::Type *mapVecMathToLlvmType(llvm::StringRef raw, llvm::LLVMContext &ctx) {
@@ -177,6 +190,11 @@ void verifyExpr(const HirExpr *e, std::vector<HirDiagnostic> &diags) {
                  "withScratch callback cannot return non-escaping scratch or byte view type '" +
                      e->type + "'",
                  e->span);
+      }
+    } else if (scratchWriteOpCodeFromHir(e->op) >= 0) {
+      if (e->receiver && isReadScratchSpanType(stripNullish(e->receiver->type))) {
+        pushDiag(diags, "r03-readspan-write", "r01-scratch",
+                 "cannot write through immutable ReadScratchSpan", e->span);
       }
     } else {
       pushDiag(diags, "r01-scratch-invalid-op", "r01-scratch",

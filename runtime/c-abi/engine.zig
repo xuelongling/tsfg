@@ -5,6 +5,7 @@ const bytecode = @import("../tsfg-bytecode.zig");
 const vm = @import("../tsfg-vm.zig");
 const gc = @import("../gen-gc.zig");
 const core_rt = @import("../tsfg-core-runtime.zig");
+const platform = @import("../tsfg-platform.zig");
 const hot_reload = @import("../hot-reload.zig");
 const ecs = @import("../ecs-jobs.zig");
 const gpu = @import("../vulkan-gpu.zig");
@@ -18,7 +19,36 @@ pub const TsfgArenaMark = core_rt.ArenaMark;
 pub const TsfgScratchSpan = core_rt.ScratchSpan;
 
 pub const TsfgHotNativeFn = core_rt.TsfgHotNativeFn;
+pub const TsfgHotExportEntry = core_rt.TsfgHotExportEntry;
+pub const TsfgHotModuleDesc = core_rt.TsfgHotModuleDesc;
+pub const TsfgTrapInfo = core_rt.TsfgTrapInfo;
 pub const TsfgHostApi = core_rt.TsfgHostApi;
+pub const TSFG_LOAD_AUTO_INIT = core_rt.TSFG_LOAD_AUTO_INIT;
+pub const TSFG_HOT_MODULE_DESC_MAGIC = core_rt.TSFG_HOT_MODULE_DESC_MAGIC;
+pub const TSFG_HOT_MODULE_DESC_VERSION = core_rt.TSFG_HOT_MODULE_DESC_VERSION;
+
+const NativeLibSpinLock = struct {
+    state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+
+    fn lock(self: *NativeLibSpinLock) void {
+        while (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *NativeLibSpinLock) void {
+        self.state.store(0, .release);
+    }
+};
+
+const NativeLibRefEntry = struct {
+    refcount: u32 = 0,
+    cell_ids: []u32 = &.{},
+};
+
+var g_native_lib_lock: NativeLibSpinLock = .{};
+var g_native_lib_refs: std.AutoHashMapUnmanaged(usize, NativeLibRefEntry) = .empty;
+var g_next_aot_cell_base: std.atomic.Value(u32) = std.atomic.Value(u32).init(0x2000_0000);
 
 // Unified Trap Codes matching `include/tsfg_runtime.h`
 pub const TRAP_NONE: i32 = 0;
@@ -44,10 +74,23 @@ pub const TRAP_INVALID_UTF8: i32 = 16;
 pub const AotExecState = struct {
     fuel: u64 = 100_000,
     max_depth: u32 = 64,
+    default_fuel: u64 = 100_000,
+    default_max_depth: u32 = 64,
     cur_depth: u32 = 0,
+    call_depth: u32 = 0,
+    explicit_call_budget_armed: bool = false,
     trap_code: i32 = TRAP_NONE,
     has_exc: bool = false,
     exc_val: TsfgVal = TsfgVal.undef(),
+    has_last_trap: bool = false,
+    last_trap_code: i32 = TRAP_NONE,
+    last_trap_pc: u32 = 0,
+    last_trap_line: u32 = 0,
+    last_trap_column: u32 = 0,
+    last_trap_fn_buf: [128]u8 = [_]u8{0} ** 128,
+    last_trap_msg_buf: [256]u8 = [_]u8{0} ** 256,
+    active_fn_buf: [128]u8 = [_]u8{0} ** 128,
+    active_fn_len: usize = 0,
     globals: std.ArrayListUnmanaged(TsfgVal) = .empty,
     global_init: std.ArrayListUnmanaged(bool) = .empty,
     hot_native_cells: std.AutoHashMapUnmanaged(u32, TsfgHotNativeFn) = .empty,
@@ -60,9 +103,54 @@ pub const AotExecState = struct {
         self.hot_native_cells.deinit(allocator);
     }
 
+    pub fn clearLastTrapInfo(self: *AotExecState) void {
+        self.has_last_trap = false;
+        self.last_trap_code = TRAP_NONE;
+        self.last_trap_pc = 0;
+        self.last_trap_line = 0;
+        self.last_trap_column = 0;
+        self.last_trap_fn_buf[0] = 0;
+        self.last_trap_msg_buf[0] = 0;
+    }
+
+    pub fn recordTrapInfo(
+        self: *AotExecState,
+        code: i32,
+        pc: u32,
+        line: u32,
+        column: u32,
+        fn_name: []const u8,
+    ) void {
+        if (code == TRAP_NONE) return;
+        self.has_last_trap = true;
+        self.last_trap_code = code;
+        self.last_trap_pc = pc;
+        self.last_trap_line = line;
+        self.last_trap_column = column;
+
+        const fn_copy_len = @min(fn_name.len, self.last_trap_fn_buf.len - 1);
+        if (fn_copy_len > 0) @memcpy(self.last_trap_fn_buf[0..fn_copy_len], fn_name[0..fn_copy_len]);
+        self.last_trap_fn_buf[fn_copy_len] = 0;
+
+        const tname = std.mem.span(trapCodeNameC(code));
+        const written = if (fn_copy_len > 0 and pc > 0)
+            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s} in {s} (pc={d})", .{ tname, fn_name[0..fn_copy_len], pc }) catch tname
+        else if (fn_copy_len > 0)
+            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s} in {s}", .{ tname, fn_name[0..fn_copy_len] }) catch tname
+        else if (pc > 0)
+            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s} (pc={d})", .{ tname, pc }) catch tname
+        else
+            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s}", .{tname}) catch tname;
+        const msg_len = @min(written.len, self.last_trap_msg_buf.len - 1);
+        self.last_trap_msg_buf[msg_len] = 0;
+    }
+
     pub fn setTrap(self: *AotExecState, code: i32) void {
         if (self.trap_code == TRAP_NONE and code != TRAP_NONE) {
             self.trap_code = code;
+            if (!self.has_last_trap) {
+                self.recordTrapInfo(code, 0, 0, 0, self.active_fn_buf[0..self.active_fn_len]);
+            }
         }
     }
 
@@ -87,11 +175,27 @@ pub const AotExecState = struct {
     }
 };
 
-/// Reusable loaded module + persistent VM instance handle for C-ABI callers.
+pub const TsfgModuleKind = enum(u8) {
+    vm_bytecode = 0,
+    aot_hot_lib = 1,
+};
+
+pub const AotExportCacheEntry = struct {
+    name: []u8,
+    fn_ptr: TsfgHotNativeFn,
+};
+
+/// Reusable loaded module handle unified across VM `.tbc` and AOT `hot-dll`/`hot-so`.
 pub const TsfgModule = struct {
+    kind: TsfgModuleKind = .vm_bytecode,
     engine: *TsfgEngine,
-    mod: *bytecode.VerifiedModule,
-    inst: *vm.VmInstance,
+    init_done: bool = false,
+    mod: ?*bytecode.VerifiedModule = null,
+    inst: ?*vm.VmInstance = null,
+    native_lib: ?platform.DynLibHandle = null,
+    hot_desc: ?*const TsfgHotModuleDesc = null,
+    aot_cell_ids: std.ArrayListUnmanaged(u32) = .empty,
+    aot_fallback_exports: std.ArrayListUnmanaged(AotExportCacheEntry) = .empty,
 };
 
 /// Unified in-process tsfg Engine owning GC/Runtime, Hot-Reload FunctionCells,
@@ -99,6 +203,7 @@ pub const TsfgModule = struct {
 /// and QPC Profiler.
 pub const TsfgEngine = struct {
     allocator: std.mem.Allocator,
+    user_data: ?*anyopaque = null,
     rt: *core_rt.R06Runtime,
     hot: hot_reload.HotReloadRuntime,
     aot: AotExecState = .{},
@@ -329,6 +434,66 @@ pub fn trapCodeToName(code: i32) []const u8 {
         TRAP_INVALID_UTF8 => "r01-t-invalid-utf8",
         else => "r01-t-invalid-handle",
     };
+}
+
+pub fn trapCodeNameC(code: i32) [*:0]const u8 {
+    return switch (code) {
+        TRAP_NONE => "none",
+        TRAP_FUEL => "r01-t-fuel",
+        TRAP_DEPTH => "r01-t-depth",
+        TRAP_DIVIDE_ZERO => "r01-t-divide-zero",
+        TRAP_BOUNDS => "r01-t-bounds",
+        TRAP_BORROW_CONFLICT => "r01-t-borrow-conflict",
+        TRAP_SPAN_EXPIRED => "r01-t-span-expired",
+        TRAP_SPAN_READONLY => "r01-t-span-readonly",
+        TRAP_SPAN_ESCAPE => "r01-t-span-escape",
+        TRAP_UNDEF_NUMERIC => "r01-t-undefined-numeric",
+        TRAP_TDZ => "r01-t-tdz",
+        TRAP_NARROW => "r01-t-narrow",
+        TRAP_OOM => "r05-execution-abort-oom",
+        TRAP_INVALID_HANDLE => "r01-t-invalid-handle",
+        TRAP_REMAINDER_ZERO => "r01-t-remainder-zero",
+        TRAP_SHIFT_COUNT => "r01-t-shift-count",
+        TRAP_INVALID_UTF8 => "r01-t-invalid-utf8",
+        else => "unknown-trap",
+    };
+}
+
+pub fn setUserData(handle: ?*anyopaque, user_data: ?*anyopaque) void {
+    const eng = unwrapEngine(handle) orelse return;
+    eng.user_data = user_data;
+}
+
+pub fn getUserData(handle: ?*anyopaque) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    return eng.user_data;
+}
+
+pub fn setCallBudget(handle: ?*anyopaque, fuel: u64, max_depth: u32) void {
+    const eng = unwrapEngine(handle) orelse return;
+    const eff_fuel = if (fuel == 0) @as(u64, 100_000) else fuel;
+    const eff_depth = if (max_depth == 0) @as(u32, 64) else max_depth;
+    eng.aot.default_fuel = eff_fuel;
+    eng.aot.default_max_depth = eff_depth;
+    if (eng.aot.call_depth == 0 and eng.aot.cur_depth == 0 and !eng.aot.explicit_call_budget_armed) {
+        eng.aot.fuel = eff_fuel;
+        eng.aot.max_depth = eff_depth;
+    }
+}
+
+pub fn getLastTrapInfo(handle: ?*anyopaque, out_info: ?*TsfgTrapInfo) bool {
+    const dst = out_info orelse return false;
+    dst.* = .{};
+    const eng = unwrapEngine(handle) orelse return false;
+    if (!eng.aot.has_last_trap or eng.aot.last_trap_code == TRAP_NONE) return false;
+    dst.trap_code = eng.aot.last_trap_code;
+    dst.pc = eng.aot.last_trap_pc;
+    dst.line = eng.aot.last_trap_line;
+    dst.column = eng.aot.last_trap_column;
+    dst.trap_name = trapCodeNameC(eng.aot.last_trap_code);
+    dst.function_name = @ptrCast(&eng.aot.last_trap_fn_buf[0]);
+    @memcpy(&dst.message, &eng.aot.last_trap_msg_buf);
+    return true;
 }
 
 const LocalRootSliceHook = struct {
@@ -673,6 +838,184 @@ pub fn freeBuffer(handle: ?*anyopaque, ptr: ?*anyopaque, len: usize) void {
     }
 }
 
+fn isModuleInitName(name: []const u8) bool {
+    if (std.mem.eql(u8, name, "$moduleInit")) return true;
+    return std.mem.endsWith(u8, name, "::$moduleInit");
+}
+
+fn isEmptyInitFunction(f: *const bytecode.VerifiedFunction) bool {
+    const ops = f.unfused_ops;
+    if (ops.len == 2 and
+        ops[0].op == @intFromEnum(bytecode.Op.fuel) and
+        ops[1].op == @intFromEnum(bytecode.Op.ret))
+    {
+        return true;
+    }
+    if (ops.len == 3 and
+        ops[0].op == @intFromEnum(bytecode.Op.fuel) and
+        (ops[1].op == @intFromEnum(bytecode.Op.const_undef) or ops[1].op == @intFromEnum(bytecode.Op.mov)) and
+        ops[2].op == @intFromEnum(bytecode.Op.ret))
+    {
+        return true;
+    }
+    return false;
+}
+
+const CallBudgetGuard = struct {
+    eng: *TsfgEngine,
+    nested: bool = false,
+    prev_max_depth: u32 = 64,
+
+    fn enter(eng: *TsfgEngine, preserve_armed: bool) CallBudgetGuard {
+        const armed = eng.aot.explicit_call_budget_armed;
+        if (!preserve_armed) {
+            eng.aot.explicit_call_budget_armed = false;
+        }
+        var guard = CallBudgetGuard{ .eng = eng };
+        const is_reentrant = (eng.aot.call_depth > 0 or eng.aot.cur_depth > 0);
+        if (!is_reentrant) {
+            if (!armed) {
+                eng.aot.fuel = eng.aot.default_fuel;
+                eng.aot.max_depth = if (eng.aot.default_max_depth == 0) 64 else eng.aot.default_max_depth;
+                eng.aot.trap_code = TRAP_NONE;
+                eng.aot.has_exc = false;
+                eng.aot.exc_val = TsfgVal.undef();
+                eng.aot.clearLastTrapInfo();
+            }
+        } else {
+            guard.nested = true;
+            guard.prev_max_depth = eng.aot.max_depth;
+            const rem_depth: u32 = @min(if (eng.aot.default_max_depth == 0) @as(u32, 64) else eng.aot.default_max_depth, 32);
+            const capped = eng.aot.cur_depth +| rem_depth;
+            eng.aot.max_depth = @min(guard.prev_max_depth, capped);
+        }
+        eng.aot.call_depth += 1;
+        return guard;
+    }
+
+    fn leave(self: *CallBudgetGuard) void {
+        if (self.eng.aot.call_depth > 0) {
+            self.eng.aot.call_depth -= 1;
+        }
+        if (self.nested) {
+            self.eng.aot.max_depth = self.prev_max_depth;
+        }
+    }
+};
+
+fn invokeAotNativeFn(
+    eng: *TsfgEngine,
+    fn_ptr: TsfgHotNativeFn,
+    export_name: []const u8,
+    args_ptr: ?[*]const TsfgVal,
+    argc: u32,
+    out_val: ?*TsfgVal,
+) i32 {
+    if (out_val) |dst| dst.* = TsfgVal.undef();
+
+    var budget = CallBudgetGuard.enter(eng, false);
+    defer budget.leave();
+
+    if (budget.nested and eng.aot.trap_code != TRAP_NONE) {
+        return if (eng.aot.trap_code == TRAP_OOM)
+            @intFromEnum(vm.OutcomeStatus.execution_abort)
+        else
+            @intFromEnum(vm.OutcomeStatus.trap);
+    }
+
+    if (eng.aot.cur_depth >= eng.aot.max_depth) {
+        eng.aot.recordTrapInfo(TRAP_DEPTH, 0, 0, 0, export_name);
+        eng.aot.setTrap(TRAP_DEPTH);
+        return @intFromEnum(vm.OutcomeStatus.trap);
+    }
+
+    // Save/restore active function name for trap diagnostics
+    var prev_fn_buf: [128]u8 = undefined;
+    const prev_fn_len = eng.aot.active_fn_len;
+    if (prev_fn_len > 0) @memcpy(prev_fn_buf[0..prev_fn_len], eng.aot.active_fn_buf[0..prev_fn_len]);
+    const copy_len = @min(export_name.len, eng.aot.active_fn_buf.len - 1);
+    if (copy_len > 0) @memcpy(eng.aot.active_fn_buf[0..copy_len], export_name[0..copy_len]);
+    eng.aot.active_fn_buf[copy_len] = 0;
+    eng.aot.active_fn_len = copy_len;
+    defer {
+        if (prev_fn_len > 0) @memcpy(eng.aot.active_fn_buf[0..prev_fn_len], prev_fn_buf[0..prev_fn_len]);
+        eng.aot.active_fn_buf[prev_fn_len] = 0;
+        eng.aot.active_fn_len = prev_fn_len;
+    }
+
+    const n: usize = @intCast(argc);
+    var has_managed = false;
+    if (n > 0 and args_ptr != null) {
+        for (0..n) |i| {
+            if (args_ptr.?[i].isManaged()) {
+                has_managed = true;
+                break;
+            }
+        }
+    }
+
+    var stack_args: [64]TsfgVal = undefined;
+    var heap_args: ?[]TsfgVal = null;
+    defer if (heap_args) |ha| eng.allocator.free(ha);
+    var call_args_ptr: ?[*]const TsfgVal = args_ptr;
+    var root_hook = LocalRootSliceHook{};
+    var hooked = false;
+    if (has_managed) {
+        const local_args: []TsfgVal = if (n <= stack_args.len)
+            stack_args[0..n]
+        else blk: {
+            const ha = eng.allocator.alloc(TsfgVal, n) catch {
+                eng.aot.recordTrapInfo(TRAP_OOM, 0, 0, 0, export_name);
+                eng.aot.setTrap(TRAP_OOM);
+                return @intFromEnum(vm.OutcomeStatus.execution_abort);
+            };
+            heap_args = ha;
+            break :blk ha;
+        };
+        for (0..n) |i| local_args[i] = args_ptr.?[i];
+        root_hook = .{ .env_ptr = null, .slice = local_args };
+        hooked = blk: {
+            eng.rt.gc.registerHandleHook(.{
+                .ctx = &root_hook,
+                .visit_fn = &LocalRootSliceHook.visit,
+            }) catch break :blk false;
+            break :blk true;
+        };
+        call_args_ptr = local_args.ptr;
+    }
+    defer if (hooked) eng.rt.gc.unregisterHandleHook(&root_hook);
+
+    var local_out = TsfgVal.undef();
+    const out_ptr: *TsfgVal = out_val orelse &local_out;
+
+    eng.aot.cur_depth += 1;
+    defer eng.aot.cur_depth -= 1;
+
+    const rc = fn_ptr(eng, null, call_args_ptr, argc, out_ptr);
+
+    if (eng.aot.trap_code != TRAP_NONE) {
+        if (!eng.aot.has_last_trap or eng.aot.last_trap_fn_buf[0] == 0) {
+            eng.aot.recordTrapInfo(eng.aot.trap_code, 0, 0, 0, export_name);
+        }
+        return if (eng.aot.trap_code == TRAP_OOM)
+            @intFromEnum(vm.OutcomeStatus.execution_abort)
+        else
+            @intFromEnum(vm.OutcomeStatus.trap);
+    }
+    if (eng.aot.has_exc) {
+        return @intFromEnum(vm.OutcomeStatus.managed_exception);
+    }
+    if (rc != 0) {
+        eng.aot.recordTrapInfo(rc, 0, 0, 0, export_name);
+        eng.aot.setTrap(rc);
+        return if (rc == TRAP_OOM)
+            @intFromEnum(vm.OutcomeStatus.execution_abort)
+        else
+            @intFromEnum(vm.OutcomeStatus.trap);
+    }
+    return 0;
+}
+
 fn invokeModuleFn(
     mh: *TsfgModule,
     fn_idx: u32,
@@ -681,31 +1024,35 @@ fn invokeModuleFn(
 ) i32 {
     const eng = mh.engine;
     if (out_val) |dst| dst.* = TsfgVal.undef();
-    if (fn_idx >= mh.mod.functions.len) return -3;
-    const is_reentrant_aot = (eng.aot.cur_depth > 0);
-    if (is_reentrant_aot and eng.aot.trap_code != TRAP_NONE) {
-        return @intFromEnum(vm.OutcomeStatus.trap);
+    const vm_mod = mh.mod orelse return -1;
+    const vm_inst = mh.inst orelse return -1;
+    if (fn_idx >= vm_mod.functions.len) return -3;
+
+    var budget = CallBudgetGuard.enter(eng, false);
+    defer budget.leave();
+
+    if (budget.nested and eng.aot.trap_code != TRAP_NONE) {
+        return if (eng.aot.trap_code == TRAP_OOM)
+            @intFromEnum(vm.OutcomeStatus.execution_abort)
+        else
+            @intFromEnum(vm.OutcomeStatus.trap);
     }
     const max_d = if (eng.aot.max_depth == 0) 64 else eng.aot.max_depth;
-    const eff_depth = if (is_reentrant_aot) max_d -| eng.aot.cur_depth else max_d;
+    const eff_depth = if (eng.aot.cur_depth > 0) max_d -| eng.aot.cur_depth else max_d;
     if (eff_depth == 0) {
+        eng.aot.recordTrapInfo(TRAP_DEPTH, 0, 0, 0, vm_mod.functions[fn_idx].name);
         eng.aot.setTrap(TRAP_DEPTH);
         return @intFromEnum(vm.OutcomeStatus.trap);
-    }
-    if (!is_reentrant_aot) {
-        eng.aot.trap_code = TRAP_NONE;
-        eng.aot.has_exc = false;
-        eng.aot.exc_val = TsfgVal.undef();
     }
     const limits = vm.RequestLimits{
         .semantic_fuel = eng.aot.fuel,
         .call_depth = eff_depth,
     };
-    const fid = mh.mod.functions[fn_idx].function_id;
-    const out = if (mh.inst.depth > 0)
-        mh.inst.callFunctionReentrant(fid, call_args, limits, null)
+    const fid = vm_mod.functions[fn_idx].function_id;
+    const out = if (vm_inst.depth > 0)
+        vm_inst.callFunctionReentrant(fid, call_args, limits, null)
     else
-        mh.inst.callFunction(fid, call_args, limits, null);
+        vm_inst.callFunction(fid, call_args, limits, null);
     eng.aot.fuel = out.fuel_remaining;
     switch (out.status) {
         .ok => {
@@ -718,11 +1065,339 @@ fn invokeModuleFn(
             return @intFromEnum(vm.OutcomeStatus.managed_exception);
         },
         .trap, .execution_abort => {
-            eng.aot.setTrap(mapTrapNameToCode(out.code, TRAP_INVALID_HANDLE));
+            const tc = mapTrapNameToCode(out.code, TRAP_INVALID_HANDLE);
+            const trap_fn_name: []const u8 = if (out.fail_fn_idx < vm_mod.functions.len and vm_mod.functions[out.fail_fn_idx].name.len > 0)
+                vm_mod.functions[out.fail_fn_idx].name
+            else
+                vm_mod.functions[fn_idx].name;
+            eng.aot.recordTrapInfo(tc, out.fail_pc, 0, 0, trap_fn_name);
+            eng.aot.setTrap(tc);
             return @intFromEnum(out.status);
         },
         .invalid_request => {
             return @intFromEnum(out.status);
+        },
+    }
+}
+
+fn sanitizeSymBuf(name: []const u8, out: []u8) usize {
+    const n = @min(name.len, out.len);
+    for (0..n) |i| {
+        const c = name[i];
+        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_') {
+            out[i] = c;
+        } else {
+            out[i] = '_';
+        }
+    }
+    return n;
+}
+
+fn lookupAotExportFn(mh: *TsfgModule, name: []const u8, out_idx: ?*u32) ?TsfgHotNativeFn {
+    var base_idx: u32 = 0;
+    if (mh.hot_desc) |desc| {
+        base_idx = desc.export_count;
+        if (desc.exports) |arr| {
+            for (0..desc.export_count) |i| {
+                const ename_ptr = arr[i].name orelse continue;
+                const ename = std.mem.span(ename_ptr);
+                if (std.mem.eql(u8, ename, name)) {
+                    const fp = arr[i].fn_ptr orelse continue;
+                    if (out_idx) |dst| dst.* = @intCast(i);
+                    return fp;
+                }
+            }
+        }
+    }
+    for (mh.aot_fallback_exports.items, 0..) |entry, i| {
+        if (std.mem.eql(u8, entry.name, name)) {
+            if (out_idx) |dst| dst.* = base_idx + @as(u32, @intCast(i));
+            return entry.fn_ptr;
+        }
+    }
+    const hmod = mh.native_lib orelse return null;
+    var sym_buf: [512]u8 = undefined;
+    const prefixes = [_][]const u8{ "tsfg_hot_export_", "tsfg_hot_entry_", "tsfg_hot_" };
+    for (prefixes) |pfx| {
+        if (pfx.len + name.len + 1 > sym_buf.len) continue;
+        @memcpy(sym_buf[0..pfx.len], pfx);
+        const slen = sanitizeSymBuf(name, sym_buf[pfx.len .. sym_buf.len - 1]);
+        sym_buf[pfx.len + slen] = 0;
+        const csym: [*:0]const u8 = @ptrCast(&sym_buf[0]);
+        if (platform.lookupSymbol(hmod, csym)) |raw| {
+            const fp: TsfgHotNativeFn = @ptrCast(@alignCast(raw));
+            const owned_name = mh.engine.allocator.dupe(u8, name) catch {
+                if (out_idx) |dst| dst.* = base_idx;
+                return fp;
+            };
+            mh.aot_fallback_exports.append(mh.engine.allocator, .{
+                .name = owned_name,
+                .fn_ptr = fp,
+            }) catch {
+                mh.engine.allocator.free(owned_name);
+                if (out_idx) |dst| dst.* = base_idx;
+                return fp;
+            };
+            if (out_idx) |dst| dst.* = base_idx + @as(u32, @intCast(mh.aot_fallback_exports.items.len - 1));
+            return fp;
+        }
+    }
+    return null;
+}
+
+pub fn loadModuleEx(
+    handle: ?*anyopaque,
+    bc_ptr: ?[*]const u8,
+    bc_len: usize,
+    flags: u32,
+) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    const ptr = bc_ptr orelse return null;
+    if (bc_len == 0) return null;
+
+    const mod_ptr = eng.allocator.create(bytecode.VerifiedModule) catch return null;
+    errdefer eng.allocator.destroy(mod_ptr);
+    mod_ptr.* = bytecode.verifyAndPredecode(eng.allocator, ptr[0..bc_len], null) catch return null;
+    errdefer mod_ptr.deinit();
+    const inst = vm.VmInstance.create(eng.rt, mod_ptr, &eng.rt.capabilities, .{}) catch return null;
+    errdefer inst.destroy();
+    eng.attachVmHooks(inst);
+    const mh = eng.allocator.create(TsfgModule) catch return null;
+    mh.* = .{
+        .kind = .vm_bytecode,
+        .engine = eng,
+        .init_done = false,
+        .mod = mod_ptr,
+        .inst = inst,
+    };
+    if ((flags & TSFG_LOAD_AUTO_INIT) != 0) {
+        if (moduleRunInit(handle, mh) != 0) {
+            unloadModule(handle, mh);
+            return null;
+        }
+    }
+    return mh;
+}
+
+pub fn loadHotLibraryEx(
+    handle: ?*anyopaque,
+    path_raw: ?[*:0]const u8,
+    flags: u32,
+) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    const raw_p = path_raw orelse return null;
+    const path = std.mem.span(raw_p);
+    if (path.len == 0) return null;
+
+    const hmod = platform.openLibrary(eng.allocator, path) orelse return null;
+    var keep_lib = false;
+    defer if (!keep_lib) platform.closeLibrary(hmod);
+
+    const BindHostApiFn = *const fn (*const TsfgHostApi) callconv(.c) i32;
+    const bind_raw = platform.lookupSymbol(hmod, "tsfg_hot_bind_host_api") orelse
+        platform.lookupSymbol(hmod, "tsfg_module_register_host_api") orelse return null;
+    const bind_fn: BindHostApiFn = @ptrCast(@alignCast(bind_raw));
+    if (bind_fn(&rt_facade.HOST_API_TABLE) != 0) return null;
+
+    const mh = eng.allocator.create(TsfgModule) catch return null;
+    mh.* = .{
+        .kind = .aot_hot_lib,
+        .engine = eng,
+        .init_done = false,
+        .native_lib = hmod,
+    };
+
+    const lib_key: usize = @intFromPtr(hmod);
+    var is_first_ref = false;
+    var existing_cell_ids: []u32 = &.{};
+    {
+        g_native_lib_lock.lock();
+        defer g_native_lib_lock.unlock();
+        const gop = g_native_lib_refs.getOrPut(c_gpa.allocator(), lib_key) catch {
+            eng.allocator.destroy(mh);
+            return null;
+        };
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{ .refcount = 1, .cell_ids = &.{} };
+            is_first_ref = true;
+        } else {
+            gop.value_ptr.refcount += 1;
+            existing_cell_ids = gop.value_ptr.cell_ids;
+        }
+    }
+    keep_lib = true;
+
+    // Bind local module function cell map for closure dispatch (shared safely across multiple engines).
+    const BindCellMapFn = *const fn (?[*]const u32, u32) callconv(.c) void;
+    const GetFnCountFn = *const fn () callconv(.c) i32;
+    const GetFnByIdxFn = *const fn (i32) callconv(.c) ?TsfgHotNativeFn;
+
+    const bind_map_opt: ?BindCellMapFn = if (platform.lookupSymbol(hmod, "tsfg_hot_bind_cell_map")) |p| @ptrCast(@alignCast(p)) else null;
+    const get_cnt_opt: ?GetFnCountFn = if (platform.lookupSymbol(hmod, "tsfg_hot_module_fn_count")) |p| @ptrCast(@alignCast(p)) else null;
+    const get_fn_opt: ?GetFnByIdxFn = if (platform.lookupSymbol(hmod, "tsfg_hot_module_get_fn")) |p| @ptrCast(@alignCast(p)) else null;
+
+    if (bind_map_opt) |bind_cell_map| {
+        const fn_count: i32 = if (get_cnt_opt) |gc_fn| gc_fn() else 0;
+        if (get_fn_opt != null and fn_count > 0 and fn_count <= 65536) {
+            const ucount: usize = @intCast(fn_count);
+            const get_fn = get_fn_opt.?;
+            if (!is_first_ref and existing_cell_ids.len == ucount) {
+                for (0..ucount) |i| {
+                    if (get_fn(@intCast(i))) |fp| {
+                        const cid = existing_cell_ids[i];
+                        if (cid != 0xFFFF_FFFF) {
+                            if (registerHotNative(handle, cid, fp) == 0) {
+                                mh.aot_cell_ids.append(eng.allocator, cid) catch {};
+                            }
+                        }
+                    }
+                }
+            } else {
+                var base = g_next_aot_cell_base.fetchAdd(@intCast(ucount + 16), .monotonic);
+                if (base >= 0x7000_0000) {
+                    base = 0x2000_0000;
+                    g_next_aot_cell_base.store(base + @as(u32, @intCast(ucount + 16)), .monotonic);
+                }
+                const cell_map = c_gpa.allocator().alloc(u32, ucount) catch {
+                    unloadModule(handle, mh);
+                    return null;
+                };
+                @memset(cell_map, 0xFFFF_FFFF);
+                for (0..ucount) |i| {
+                    if (get_fn(@intCast(i))) |fp| {
+                        const cid: u32 = base + @as(u32, @intCast(i));
+                        if (registerHotNative(handle, cid, fp) == 0) {
+                            cell_map[i] = cid;
+                            mh.aot_cell_ids.append(eng.allocator, cid) catch {};
+                        }
+                    }
+                }
+                {
+                    g_native_lib_lock.lock();
+                    defer g_native_lib_lock.unlock();
+                    if (g_native_lib_refs.getPtr(lib_key)) |entry| {
+                        if (entry.cell_ids.len > 0) c_gpa.allocator().free(entry.cell_ids);
+                        entry.cell_ids = cell_map;
+                    } else {
+                        c_gpa.allocator().free(cell_map);
+                    }
+                }
+                bind_cell_map(cell_map.ptr, @intCast(ucount));
+            }
+        } else if (is_first_ref) {
+            bind_cell_map(null, 0);
+        }
+    }
+
+    // Resolve optional exported `tsfg_hot_module_desc` data symbol.
+    if (platform.lookupSymbol(hmod, "tsfg_hot_module_desc")) |desc_raw| {
+        const desc: *const TsfgHotModuleDesc = @ptrCast(@alignCast(desc_raw));
+        if (desc.magic == TSFG_HOT_MODULE_DESC_MAGIC and desc.version == TSFG_HOT_MODULE_DESC_VERSION) {
+            mh.hot_desc = desc;
+        }
+    }
+
+    if ((flags & TSFG_LOAD_AUTO_INIT) != 0) {
+        if (moduleRunInit(handle, mh) != 0) {
+            unloadModule(handle, mh);
+            return null;
+        }
+    }
+    return mh;
+}
+
+pub fn loadHotLibrary(handle: ?*anyopaque, path_raw: ?[*:0]const u8) ?*anyopaque {
+    return loadHotLibraryEx(handle, path_raw, 0);
+}
+
+pub fn unloadModule(handle: ?*anyopaque, mod_handle: ?*anyopaque) void {
+    const eng = unwrapEngine(handle) orelse return;
+    const raw_m = mod_handle orelse return;
+    const mh: *TsfgModule = @ptrCast(@alignCast(raw_m));
+
+    switch (mh.kind) {
+        .vm_bytecode => {
+            if (mh.inst) |inst| inst.destroy();
+            if (mh.mod) |m| {
+                m.deinit();
+                eng.allocator.destroy(m);
+            }
+        },
+        .aot_hot_lib => {
+            for (mh.aot_cell_ids.items) |cid| {
+                _ = registerHotNative(handle, cid, null);
+            }
+            mh.aot_cell_ids.deinit(eng.allocator);
+            for (mh.aot_fallback_exports.items) |entry| {
+                eng.allocator.free(entry.name);
+            }
+            mh.aot_fallback_exports.deinit(eng.allocator);
+            if (mh.native_lib) |hmod| {
+                const lib_key: usize = @intFromPtr(hmod);
+                var is_last_ref = false;
+                {
+                    g_native_lib_lock.lock();
+                    defer g_native_lib_lock.unlock();
+                    if (g_native_lib_refs.getPtr(lib_key)) |entry| {
+                        if (entry.refcount <= 1) {
+                            if (entry.cell_ids.len > 0) c_gpa.allocator().free(entry.cell_ids);
+                            _ = g_native_lib_refs.remove(lib_key);
+                            is_last_ref = true;
+                        } else {
+                            entry.refcount -= 1;
+                        }
+                    } else {
+                        is_last_ref = true;
+                    }
+                }
+                if (is_last_ref) {
+                    if (platform.lookupSymbol(hmod, "tsfg_hot_bind_cell_map")) |p| {
+                        const BindCellMapFn = *const fn (?[*]const u32, u32) callconv(.c) void;
+                        const bind_cell_map: BindCellMapFn = @ptrCast(@alignCast(p));
+                        bind_cell_map(null, 0);
+                    }
+                }
+                platform.closeLibrary(hmod);
+            }
+        },
+    }
+    eng.allocator.destroy(mh);
+}
+
+pub fn moduleRunInit(handle: ?*anyopaque, mod_handle: ?*anyopaque) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    const raw_m = mod_handle orelse return -1;
+    const mh: *TsfgModule = @ptrCast(@alignCast(raw_m));
+    if (mh.engine != eng) return -1;
+    if (mh.init_done) return 0;
+
+    switch (mh.kind) {
+        .vm_bytecode => {
+            const vm_mod = mh.mod orelse return -1;
+            for (vm_mod.functions, 0..) |*f, fi| {
+                if (!isModuleInitName(f.name)) continue;
+                if (isEmptyInitFunction(f)) continue;
+                var dummy = TsfgVal.undef();
+                const st = invokeModuleFn(mh, @intCast(fi), &.{}, &dummy);
+                if (st != 0) return st;
+            }
+            mh.init_done = true;
+            return 0;
+        },
+        .aot_hot_lib => {
+            if (mh.hot_desc) |desc| {
+                if (desc.init_count > 0) {
+                    if (desc.init_fns) |fns| {
+                        for (0..desc.init_count) |i| {
+                            var dummy = TsfgVal.undef();
+                            const st = invokeAotNativeFn(eng, fns[i], "$moduleInit", null, 0, &dummy);
+                            if (st != 0) return st;
+                        }
+                    }
+                }
+            }
+            mh.init_done = true;
+            return 0;
         },
     }
 }
@@ -736,8 +1411,10 @@ pub fn moduleEvalI32(
 ) i32 {
     const raw_m = mod_handle orelse return -1;
     const mh: *TsfgModule = @ptrCast(@alignCast(raw_m));
-    if (fn_idx >= mh.mod.functions.len) return -3;
-    const pc = mh.mod.functions[fn_idx].param_count;
+    if (mh.kind != .vm_bytecode) return -1;
+    const vm_mod = mh.mod orelse return -1;
+    if (fn_idx >= vm_mod.functions.len) return -3;
+    const pc = vm_mod.functions[fn_idx].param_count;
     const args = [_]vm.TypedVal{ vm.TypedVal.fromI32(arg0), vm.TypedVal.fromI32(arg1) };
     var tv_out = TsfgVal.undef();
     const st = invokeModuleFn(mh, fn_idx, args[0..@min(pc, 2)], &tv_out);
@@ -756,9 +1433,18 @@ pub fn moduleFindExport(
     const name_slice = std.mem.span(raw_name);
     if (name_slice.len == 0) return -1;
     const mh: *TsfgModule = @ptrCast(@alignCast(raw_m));
-    const fn_idx = mh.mod.findExportByName(name_slice) orelse return -2;
-    if (out_fn_idx) |dst| dst.* = fn_idx;
-    return 0;
+    switch (mh.kind) {
+        .vm_bytecode => {
+            const vm_mod = mh.mod orelse return -1;
+            const fn_idx = vm_mod.findExportByName(name_slice) orelse return -2;
+            if (out_fn_idx) |dst| dst.* = fn_idx;
+            return 0;
+        },
+        .aot_hot_lib => {
+            _ = lookupAotExportFn(mh, name_slice, out_fn_idx) orelse return -2;
+            return 0;
+        },
+    }
 }
 
 pub fn moduleCall(
@@ -774,28 +1460,39 @@ pub fn moduleCall(
     if (name_slice.len == 0) return -1;
     if (argc > 0 and args_ptr == null) return -1;
     const mh: *TsfgModule = @ptrCast(@alignCast(raw_m));
-    const fn_idx = mh.mod.findExportByName(name_slice) orelse return -2;
 
-    const n: usize = @intCast(argc);
-    var stack_args: [64]vm.TypedVal = undefined;
-    var heap_args: ?[]vm.TypedVal = null;
-    defer if (heap_args) |ha| mh.engine.allocator.free(ha);
-    const call_args: []vm.TypedVal = if (n <= stack_args.len)
-        stack_args[0..n]
-    else blk: {
-        const ha = mh.engine.allocator.alloc(vm.TypedVal, n) catch {
-            mh.engine.aot.setTrap(TRAP_OOM);
-            return @intFromEnum(vm.OutcomeStatus.execution_abort);
-        };
-        heap_args = ha;
-        break :blk ha;
-    };
-    if (n > 0) {
-        for (0..n) |i| {
-            call_args[i] = vm.TypedVal.fromTsfgVal(args_ptr.?[i]);
-        }
+    switch (mh.kind) {
+        .vm_bytecode => {
+            const vm_mod = mh.mod orelse return -1;
+            const fn_idx = vm_mod.findExportByName(name_slice) orelse return -2;
+
+            const n: usize = @intCast(argc);
+            var stack_args: [64]vm.TypedVal = undefined;
+            var heap_args: ?[]vm.TypedVal = null;
+            defer if (heap_args) |ha| mh.engine.allocator.free(ha);
+            const call_args: []vm.TypedVal = if (n <= stack_args.len)
+                stack_args[0..n]
+            else blk: {
+                const ha = mh.engine.allocator.alloc(vm.TypedVal, n) catch {
+                    mh.engine.aot.recordTrapInfo(TRAP_OOM, 0, 0, 0, name_slice);
+                    mh.engine.aot.setTrap(TRAP_OOM);
+                    return @intFromEnum(vm.OutcomeStatus.execution_abort);
+                };
+                heap_args = ha;
+                break :blk ha;
+            };
+            if (n > 0) {
+                for (0..n) |i| {
+                    call_args[i] = vm.TypedVal.fromTsfgVal(args_ptr.?[i]);
+                }
+            }
+            return invokeModuleFn(mh, fn_idx, call_args, out_val);
+        },
+        .aot_hot_lib => {
+            const fn_ptr = lookupAotExportFn(mh, name_slice, null) orelse return -2;
+            return invokeAotNativeFn(mh.engine, fn_ptr, name_slice, args_ptr, argc, out_val);
+        },
     }
-    return invokeModuleFn(mh, fn_idx, call_args, out_val);
 }
 
 pub fn registerHotNative(handle: ?*anyopaque, fn_id: u32, fn_ptr: ?TsfgHotNativeFn) i32 {

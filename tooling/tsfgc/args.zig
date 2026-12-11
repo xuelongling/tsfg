@@ -20,6 +20,7 @@ pub const HELP_TEXT =
     "  dap              Start native Debug Adapter Protocol server over stdio\n" ++
     "  watch <file.ts> [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n" ++
     "  service [--watch <file.ts>] [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n" ++
+    "  bindgen --lang <c|cpp> --input <host.d.ts|host.ts> --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>]\n" ++
     "  audit [--sdk <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--skip-isa]\n" ++
     "  version          Print toolchain version and contractSetId\n" ++
     "\nExit codes: 0 = ok, 2 = usage / compile / argument / runtime trap or exception failure.\n";
@@ -129,6 +130,15 @@ pub const AuditOpts = struct {
     skip_isa: bool = false,
 };
 
+pub const BindgenOpts = struct {
+    lang: []const u8 = "cpp",
+    input_path: []const u8,
+    output_path: []const u8,
+    namespace: ?[]const u8 = null,
+    prefix: ?[]const u8 = null,
+    class_name: ?[]const u8 = null,
+};
+
 pub const LegacyOpts = struct {
     ts_file: []const u8,
     emit: []const u8 = "r05-run",
@@ -159,6 +169,7 @@ pub const Command = union(enum) {
     lsp,
     dap,
     service: WatchOpts,
+    bindgen: BindgenOpts,
     audit: AuditOpts,
     legacy: LegacyOpts,
     usage_error: []const u8,
@@ -199,6 +210,7 @@ fn subcommandHelp(cmd: []const u8) []const u8 {
     if (std.mem.eql(u8, cmd, "lsp")) return "Usage: tsfgc lsp  (JSON-RPC 2.0 Language Server over stdio)\n";
     if (std.mem.eql(u8, cmd, "dap")) return "Usage: tsfgc dap  (Debug Adapter Protocol server over stdio)\n";
     if (std.mem.eql(u8, cmd, "watch") or std.mem.eql(u8, cmd, "service")) return "Usage: tsfgc watch <file.ts> [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n";
+    if (std.mem.eql(u8, cmd, "bindgen")) return "Usage: tsfgc bindgen --lang <c|cpp> --input <host.d.ts|host.ts> --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>]\n";
     if (std.mem.eql(u8, cmd, "audit")) return "Usage: tsfgc audit [--sdk <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--skip-isa]\n";
     return HELP_TEXT;
 }
@@ -231,12 +243,13 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
     if (std.mem.eql(u8, sub, "trace")) return parseTrace(arena, raw_args);
     if (std.mem.eql(u8, sub, "inspect")) return parseInspect(arena, raw_args);
     if (std.mem.eql(u8, sub, "service") or std.mem.eql(u8, sub, "watch")) return parseWatch(arena, raw_args, std.mem.eql(u8, sub, "watch"));
+    if (std.mem.eql(u8, sub, "bindgen")) return parseBindgen(arena, raw_args);
     if (std.mem.eql(u8, sub, "audit")) return parseAudit(arena, raw_args);
 
     if (!std.mem.startsWith(u8, sub, "-")) {
         return .{ .usage_error = try std.fmt.allocPrint(
             arena,
-            "tsfgc usage: unknown command '{s}'. Available commands: init, check, build, run, aot, pkg, bench, trace, inspect, lsp, dap, watch, service, audit, version, help",
+            "tsfgc usage: unknown command '{s}'. Available commands: init, check, build, run, aot, pkg, bench, trace, inspect, lsp, dap, watch, service, bindgen, audit, version, help",
             .{sub},
         ) };
     }
@@ -843,6 +856,91 @@ fn parseWatch(arena: std.mem.Allocator, raw_args: []const []const u8, is_watch_a
     return .{ .service = opts };
 }
 
+fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
+    if (raw_args.len >= 2 and isHelpFlag(raw_args[1])) {
+        return .{ .help = .{ .text = subcommandHelp("bindgen"), .exit_code = 0 } };
+    }
+    var lang: ?[]const u8 = null;
+    var input_path: ?[]const u8 = null;
+    var output_path: ?[]const u8 = null;
+    var namespace: ?[]const u8 = null;
+    var prefix: ?[]const u8 = null;
+    var class_name: ?[]const u8 = null;
+
+    var i: usize = 1;
+    while (i < raw_args.len) : (i += 1) {
+        const a = raw_args[i];
+        if (std.mem.eql(u8, a, "--lang")) {
+            switch (try requireVal(arena, "bindgen", raw_args, i)) {
+                .val => |v| {
+                    if (!std.mem.eql(u8, v, "c") and !std.mem.eql(u8, v, "cpp")) {
+                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bindgen usage: invalid --lang '{s}' (expected 'c' or 'cpp')", .{v}) };
+                    }
+                    lang = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--input")) {
+            switch (try requireVal(arena, "bindgen", raw_args, i)) {
+                .val => |v| {
+                    input_path = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--output") or std.mem.eql(u8, a, "--out")) {
+            switch (try requireVal(arena, "bindgen", raw_args, i)) {
+                .val => |v| {
+                    output_path = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--namespace")) {
+            switch (try requireVal(arena, "bindgen", raw_args, i)) {
+                .val => |v| {
+                    namespace = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--prefix")) {
+            switch (try requireVal(arena, "bindgen", raw_args, i)) {
+                .val => |v| {
+                    prefix = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--class")) {
+            switch (try requireVal(arena, "bindgen", raw_args, i)) {
+                .val => |v| {
+                    class_name = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (isHelpFlag(a)) {
+            return .{ .help = .{ .text = subcommandHelp("bindgen"), .exit_code = 0 } };
+        } else {
+            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bindgen usage: unknown option '{s}'", .{a}) };
+        }
+    }
+
+    const final_lang = lang orelse return .{ .usage_error = "tsfgc bindgen usage: --lang <c|cpp> is required" };
+    const final_input = input_path orelse return .{ .usage_error = "tsfgc bindgen usage: --input <host.d.ts|host.ts> is required" };
+    const final_output = output_path orelse return .{ .usage_error = "tsfgc bindgen usage: --output <out.h|out.hpp> is required" };
+    return .{ .bindgen = .{
+        .lang = final_lang,
+        .input_path = final_input,
+        .output_path = final_output,
+        .namespace = namespace,
+        .prefix = prefix,
+        .class_name = class_name,
+    } };
+}
+
 fn parseAudit(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
     var opts = AuditOpts{};
     var i: usize = 1;
@@ -944,7 +1042,7 @@ fn parseLegacy(arena: std.mem.Allocator, raw_args: []const []const u8) !Command 
             fuel = std.fmt.parseInt(u64, val, 10) catch return .{ .usage_error = "tsfgc usage: invalid --fuel value" };
         } else if (std.mem.eql(u8, opt, "--out")) out_path = val else if (std.mem.eql(u8, opt, "--profile")) profile = val else if (std.mem.eql(u8, opt, "--frontend")) frontend = val else if (std.mem.eql(u8, opt, "--core")) core = val else if (std.mem.eql(u8, opt, "--vm")) vm_opt = val;
     }
-    const ts = ts_file orelse return .{ .usage_error = "tsfgc usage: --ts <file.ts> or a subcommand (init, check, build, run, aot, pkg, bench, trace, inspect, lsp, dap, watch, service, audit, version, help) is required" };
+    const ts = ts_file orelse return .{ .usage_error = "tsfgc usage: --ts <file.ts> or a subcommand (init, check, build, run, aot, pkg, bench, trace, inspect, lsp, dap, watch, service, bindgen, audit, version, help) is required" };
     return .{ .legacy = .{
         .ts_file = ts,
         .emit = emit,

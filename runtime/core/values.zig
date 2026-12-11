@@ -989,6 +989,9 @@ pub const ModuleRegistry = struct {
 
 
 pub const TSFG_HOST_API_ABI_VERSION: u32 = 1;
+pub const TSFG_LOAD_AUTO_INIT: u32 = 1;
+pub const TSFG_HOT_MODULE_DESC_MAGIC: u32 = 0x54534647; // 'TSFG'
+pub const TSFG_HOT_MODULE_DESC_VERSION: u32 = 1;
 
 pub const TsfgHotNativeFn = *const fn (
     eng: ?*anyopaque,
@@ -997,6 +1000,49 @@ pub const TsfgHotNativeFn = *const fn (
     argc: u32,
     out_val: ?*TsfgVal,
 ) callconv(.c) i32;
+
+pub const TsfgHotExportEntry = extern struct {
+    name: ?[*:0]const u8,
+    fn_ptr: ?TsfgHotNativeFn,
+};
+
+pub const TsfgHotModuleDesc = extern struct {
+    magic: u32,
+    version: u32,
+    export_count: u32,
+    init_count: u32,
+    exports: ?[*]const TsfgHotExportEntry,
+    init_fns: ?[*]const TsfgHotNativeFn,
+};
+
+pub const TsfgTrapInfo = extern struct {
+    trap_code: i32 = 0,
+    pc: u32 = 0,
+    line: u32 = 0,
+    column: u32 = 0,
+    trap_name: ?[*:0]const u8 = null,
+    function_name: ?[*:0]const u8 = null,
+    message: [256]u8 = [_]u8{0} ** 256,
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(TsfgHotExportEntry) != 16) @compileError("TsfgHotExportEntry size must be 16 bytes");
+        if (@offsetOf(TsfgHotExportEntry, "name") != 0) @compileError("TsfgHotExportEntry.name offset must be 0");
+        if (@offsetOf(TsfgHotExportEntry, "fn_ptr") != 8) @compileError("TsfgHotExportEntry.fn_ptr offset must be 8");
+        if (@sizeOf(TsfgHotModuleDesc) != 32) @compileError("TsfgHotModuleDesc size must be 32 bytes");
+        if (@offsetOf(TsfgHotModuleDesc, "magic") != 0) @compileError("TsfgHotModuleDesc.magic offset must be 0");
+        if (@offsetOf(TsfgHotModuleDesc, "version") != 4) @compileError("TsfgHotModuleDesc.version offset must be 4");
+        if (@offsetOf(TsfgHotModuleDesc, "export_count") != 8) @compileError("TsfgHotModuleDesc.export_count offset must be 8");
+        if (@offsetOf(TsfgHotModuleDesc, "init_count") != 12) @compileError("TsfgHotModuleDesc.init_count offset must be 12");
+        if (@offsetOf(TsfgHotModuleDesc, "exports") != 16) @compileError("TsfgHotModuleDesc.exports offset must be 16");
+        if (@offsetOf(TsfgHotModuleDesc, "init_fns") != 24) @compileError("TsfgHotModuleDesc.init_fns offset must be 24");
+        if (@sizeOf(TsfgTrapInfo) != 288) @compileError("TsfgTrapInfo size must be 288 bytes");
+        if (@offsetOf(TsfgTrapInfo, "trap_name") != 16) @compileError("TsfgTrapInfo.trap_name offset must be 16");
+        if (@offsetOf(TsfgTrapInfo, "function_name") != 24) @compileError("TsfgTrapInfo.function_name offset must be 24");
+        if (@offsetOf(TsfgTrapInfo, "message") != 32) @compileError("TsfgTrapInfo.message offset must be 32");
+    }
+}
 
 /// Shared-host function-pointer table bound into hot-patch DLLs (`tsfg_hot_bind_host_api`)
 /// so every patched native function allocates on the host's ONE `GenGc` heap and shares live globals!
@@ -1101,6 +1147,7 @@ pub const TsfgHostApi = extern struct {
     byte_view_release: *const fn (?*anyopaque, ?*const TsfgVal) callconv(.c) void,
     byte_op: *const fn (?*anyopaque, u32, ?*const TsfgVal, ?*const TsfgVal, ?*TsfgVal) callconv(.c) void,
     call_host_fn: *const fn (?*anyopaque, ?[*]const u8, usize, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
+    scratch_write_op: *const fn (?*anyopaque, u32, u64, u32, ?*const TsfgVal) callconv(.c) u32,
 };
 
 // ============================================================================

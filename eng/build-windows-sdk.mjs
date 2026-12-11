@@ -7,7 +7,7 @@
 //   `tsfg-runtime.exe`, `tsfg-vm.exe`, and C/C++ host static/dynamic linking from an isolated
 //   directory with ZERO repository checkout, ZERO Node.js runtime, and ZERO product `.mjs` scripts!
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
@@ -114,6 +114,13 @@ const REQUIRED_HEADER_SYMBOLS = [
   'tsfg_ecs_cmd_queue_create',
 ];
 
+const REQUIRED_VAL_HELPERS_SYMBOLS = [
+  'tsfg_val_i32',
+  'tsfg_val_as_i32',
+  'tsfg_val_vec2f',
+  'ScopedShadowFrame',
+];
+
 const REQUIRED_PRELUDE_SYMBOLS = [
   'withScratch',
   'Vec2f',
@@ -148,7 +155,7 @@ Self-contained Windows x64 (\`windows-x86_64-msvc\`, baseline \`x86-64-v2\`) bin
 - \`bin/\` — \`tsfgc.exe\`, \`tsfg-frontend.exe\`, \`tsfg_core_ir.dll\`, \`tsfg-runtime.exe\`, \`tsfg-vm.exe\`, \`tsfg_runtime.dll\`
 - \`lib/\` — \`tsfg_runtime.lib\`, \`tsfg_runtime.dll.lib\`
 - \`symbols/\` — detached \`tsfg_runtime.pdb\` debug symbols
-- \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header, \`tsfg_core_ir.h\` compiler toolchain embedding ABI header
+- \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header, \`tsfg_val_helpers.h\` C99/C++ TsfgVal & ScopedShadowFrame helpers, \`tsfg_core_ir.h\` compiler toolchain embedding ABI header
 - \`stdlib/\` — \`tsfg-prelude.d.ts\` built-in language type & marker declarations
 - \`toolchain/\` — \`llvm/\` (\`clang-cl.exe\`, \`lld-link.exe\`, builtins & headers), \`msvc/\`, and \`winsdk/\`
 - \`redist/lavapipe/\` — optional Mesa Lavapipe Vulkan 1.3 software compute fallback (\`vulkan-1.dll\`, \`vulkan_lvp.dll\`, \`lvp_icd.x86_64.json\`)
@@ -306,16 +313,40 @@ function firstExistingPath(candidates) {
   return candidates.find((candidate) => candidate && existsSync(candidate)) ?? null;
 }
 
+function isTsfgcBinaryStale(exePath, tsfgcSrcDir) {
+  if (!exePath || !existsSync(exePath)) return true;
+  if (isRuntimeArtifactStale(exePath)) return true;
+  const binMtime = statSync(exePath).mtimeMs;
+  const srcNames = [
+    'main.zig',
+    'args.zig',
+    'bindgen.zig',
+    'cmd-release-audit.zig',
+    'pkg-manager.zig',
+    'pkg-deps.zig',
+    'aot-linker.zig',
+    'cmd-compile-run.zig',
+    'frontend-client.zig',
+  ];
+  for (const name of srcNames) {
+    const p = path.join(tsfgcSrcDir, name);
+    if (existsSync(p) && statSync(p).mtimeMs > binMtime) return true;
+  }
+  return false;
+}
+
 /**
- * Resolve the native Zig master CLI `tsfgc.exe` (building `tooling/tsfgc` when absent or forced),
+ * Resolve the native Zig master CLI `tsfgc.exe` (building `tooling/tsfgc` when absent, stale, or forced),
  * plus the `tsfg_core_ir.dll` C-ABI compiler backend and its `include/tsfg_core_ir.h` header.
  */
 async function ensureNativeCompilerBinaries(opts = {}) {
   const buildRoot = process.env.TSFG_BUILD_ROOT ?? path.resolve(REPO_ROOT, '..', '..', '..', 'tsfg-build');
   const tsfgcOutDir = path.join(buildRoot, 'tsfgc');
   const tsfgcSrcDir = path.join(REPO_ROOT, 'tooling', 'tsfgc');
-  let tsfgcExe = firstExistingPath([opts.tsfgcExe, process.env.TSFG_TSFGC_EXE, path.join(tsfgcOutDir, 'tsfgc.exe')]);
-  if ((!tsfgcExe || opts.forceRebuild) && existsSync(path.join(tsfgcSrcDir, 'build.zig'))) {
+  const explicitTsfgc = firstExistingPath([opts.tsfgcExe, process.env.TSFG_TSFGC_EXE]);
+  let tsfgcExe = explicitTsfgc ?? firstExistingPath([path.join(tsfgcOutDir, 'tsfgc.exe')]);
+  const needRebuildTsfgc = !tsfgcExe || opts.forceRebuild || (!explicitTsfgc && isTsfgcBinaryStale(tsfgcExe, tsfgcSrcDir));
+  if (needRebuildTsfgc && existsSync(path.join(tsfgcSrcDir, 'build.zig'))) {
     const zigEnv = resolveZigCacheEnv();
     await mkdir(tsfgcOutDir, { recursive: true });
     const r = spawnSync(
@@ -625,6 +656,7 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     cp(bins.runtimeLib, path.join(sdkDir, 'lib', 'tsfg_runtime.lib')),
     cp(bins.runtimeImpLib, path.join(sdkDir, 'lib', 'tsfg_runtime.dll.lib')),
     cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(sdkDir, 'include', 'tsfg_runtime.h')),
+    cp(path.join(REPO_ROOT, 'include', 'tsfg_val_helpers.h'), path.join(sdkDir, 'include', 'tsfg_val_helpers.h')),
     cp(compiler.coreIrHeader, path.join(sdkDir, 'include', 'tsfg_core_ir.h')),
     cp(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts')),
     cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE')),
@@ -649,6 +681,12 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   for (const sym of REQUIRED_HEADER_SYMBOLS) {
     if (!stagedHeaderText.includes(sym)) {
       throw new Error(`sdk: staged include/tsfg_runtime.h missing required symbol: ${sym}`);
+    }
+  }
+  const stagedValHelpersText = await readFile(path.join(sdkDir, 'include', 'tsfg_val_helpers.h'), 'utf8');
+  for (const sym of REQUIRED_VAL_HELPERS_SYMBOLS) {
+    if (!stagedValHelpersText.includes(sym)) {
+      throw new Error(`sdk: staged include/tsfg_val_helpers.h missing required symbol: ${sym}`);
     }
   }
   const stagedCoreIrHeaderText = await readFile(path.join(sdkDir, 'include', 'tsfg_core_ir.h'), 'utf8');

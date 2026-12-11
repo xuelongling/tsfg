@@ -91,6 +91,8 @@ pub const VmInstance = struct {
     exc_val: TypedVal = TypedVal.undef(),
     failed: bool = false,
     fail_outcome: ExecutionOutcome = .{ .status = .ok },
+    cur_pc: u32 = 0,
+    cur_fn_idx: u32 = 0xFFFF_FFFF,
 
     pub fn create(
         rt: *rt_mod.R06Runtime,
@@ -561,6 +563,8 @@ pub const VmInstance = struct {
                 .rule_id = rule,
                 .source_start = span.start,
                 .source_end = span.end,
+                .fail_pc = self.cur_pc,
+                .fail_fn_idx = self.cur_fn_idx,
                 .fuel_remaining = self.fuel,
                 .fuel_consumed = self.fuel_consumed,
                 .instructions_executed = self.phys_ops,
@@ -576,6 +580,8 @@ pub const VmInstance = struct {
                 .code = code,
                 .source_start = span.start,
                 .source_end = span.end,
+                .fail_pc = self.cur_pc,
+                .fail_fn_idx = self.cur_fn_idx,
                 .fuel_remaining = self.fuel,
                 .fuel_consumed = self.fuel_consumed,
                 .instructions_executed = self.phys_ops,
@@ -638,6 +644,14 @@ pub const VmInstance = struct {
 
 
     pub fn execFunctionInModule(self: *VmInstance, active_mod: *const bc.VerifiedModule, fn_idx: u32, args: []const TypedVal) TypedVal {
+        const saved_fn_idx = self.cur_fn_idx;
+        const saved_pc = self.cur_pc;
+        self.cur_fn_idx = fn_idx;
+        self.cur_pc = 0;
+        defer {
+            self.cur_fn_idx = saved_fn_idx;
+            self.cur_pc = saved_pc;
+        }
         const func = &active_mod.functions[fn_idx];
         const entry_span = func.cold_spans[0];
         if (self.depth >= self.limits.call_depth) {
@@ -701,6 +715,7 @@ pub const VmInstance = struct {
 
         while (pc < ops.len) {
             if (self.failed) return TypedVal.undef();
+            self.cur_pc = if (use_fused) func.predecoded.cold.origPcAt(pc) else @intCast(pc);
             const ins = ops[pc];
             if (self.limits.debug_hook) |dbg| {
                 const dbg_span = func.cold_spans[pc];
@@ -1078,7 +1093,7 @@ pub const VmInstance = struct {
                 .const_str, .str_len, .str_concat, .str_slice, .str_char_code_at, .str_view, .str_view_len, .str_view_byte_at, .collection_entries, .str_to_string, .str_to_case, .console_log, .typeof_op, .instanceof_op, .env_new, .env_get, .env_set, .map_new, .map_get, .map_set, .map_has, .map_delete, .map_size, .set_new, .set_add, .set_has, .set_delete, .set_size => {
                     if (dispatch_collections.execCollectionOp(self, active_mod, regs, ins, op_e, func.predecoded.spanAt(use_fused, pc, 0), &pc)) |ret| return ret;
                 },
-                .scratch_mark, .scratch_rewind, .scratch_alloc_span, .scratch_alloc_read_span, .scratch_span_len, .scratch_span_get, .scratch_span_set, .vec_op, .vec_field_get, .byte_view_new, .byte_view_release, .byte_op => {
+                .scratch_mark, .scratch_rewind, .scratch_alloc_span, .scratch_alloc_read_span, .scratch_span_len, .scratch_span_get, .scratch_span_set, .vec_op, .vec_field_get, .byte_view_new, .byte_view_release, .byte_op, .scratch_write => {
                     if (dispatch_scratch_vec.execScratchVecOp(self, regs, ins, op_e, func.predecoded.spanAt(use_fused, pc, 0), &pc)) |ret| return ret;
                 },
                 else => {

@@ -183,6 +183,7 @@ export const R05_OP_NAMES = Object.freeze({
   170: 'byte_view_release',
   171: 'byte_op',
   172: 'call_host',
+  173: 'scratch_write',
   // Internal predecoded superinstructions (never serialized on disk)
   200: 'super_add_i32_imm',
   201: 'super_br_if_lt_i32',

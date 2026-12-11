@@ -863,10 +863,11 @@ test "RC2 #2/#3/#4/#6/#10: Host FFI (VM+AOT), OP_CALL_HOST, module_call/find_exp
     defer eng.destroy();
     const h: ?*anyopaque = eng;
 
-    // 1. TsfgHostApi ABI v1 tail stability check (slot #97 at offset 784, struct_size 792)
+    // 1. TsfgHostApi ABI v1 tail stability check (slot #97 at offset 784, slot #98 at offset 792, struct_size 800)
     try std.testing.expectEqual(@as(u32, 1), rt.HOST_API_TABLE.abi_version);
-    try std.testing.expectEqual(@as(u32, 792), rt.HOST_API_TABLE.struct_size);
+    try std.testing.expectEqual(@as(u32, 800), rt.HOST_API_TABLE.struct_size);
     try std.testing.expectEqual(@as(usize, 784), @offsetOf(rt.TsfgHostApi, "call_host_fn"));
+    try std.testing.expectEqual(@as(usize, 792), @offsetOf(rt.TsfgHostApi, "scratch_write_op"));
 
     // 2. Host Native Import Registry (AOT + VM parity)
     const HostFns = struct {
@@ -1217,4 +1218,195 @@ test "RC2 #2/#3/#4/#6/#10: Host FFI (VM+AOT), OP_CALL_HOST, module_call/find_exp
     try std.testing.expectEqual(gc_before_lossy, rt.tsfg_rt_gc_alloc_count(h));
     try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
 }
+
+test "RC3 P0+P1: get_host_api, user_data, alloc_string_utf8, trap_info, format_exc, scratch_bytes, scratch_write_op, byte_writer utf8/reset, auto-init, reentrant budget" {
+    const alloc = std.testing.allocator;
+    const schema = "sha256:4444444444444444444444444444444444444444444444444444444444444444";
+    const eng = try TsfgEngine.create(alloc, 2 * 1024 * 1024, 32 * 1024, 1, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+
+    // 1. tsfg_runtime_get_host_api
+    const api = rt.tsfg_runtime_get_host_api();
+    try std.testing.expectEqual(@as(u32, 1), api.abi_version);
+    try std.testing.expectEqual(@as(u32, 800), api.struct_size);
+    try std.testing.expectEqual(&rt.HOST_API_TABLE, api);
+
+    // 2. Engine user_data
+    var sentinel: u64 = 0xCAFE_BABE;
+    try std.testing.expectEqual(@as(?*anyopaque, null), rt.tsfg_engine_get_user_data(h));
+    rt.tsfg_engine_set_user_data(h, &sentinel);
+    try std.testing.expectEqual(@as(?*anyopaque, &sentinel), rt.tsfg_engine_get_user_data(h));
+
+    // 3. Symmetric UTF-8 string alloc + lossy copy roundtrip (ASCII + CJK + Emoji)
+    const utf8_in = "你好🚀Dong";
+    const s_obj = rt.tsfg_rt_alloc_string_utf8(h, utf8_in.ptr, @intCast(utf8_in.len)).?;
+    try std.testing.expectEqual(@as(u32, 8), tsfg_rt_string_len(s_obj)); // 2 CJK + 2 UTF-16 surrogates + 4 ASCII
+    var s_out: [32]u8 = [_]u8{0} ** 32;
+    const s_len = rt.tsfg_rt_string_copy_utf8_lossy(s_obj, &s_out, s_out.len);
+    try std.testing.expectEqual(utf8_in.len, s_len);
+    try std.testing.expectEqualSlices(u8, utf8_in, s_out[0..s_len]);
+
+    // 4. Trap code names
+    try std.testing.expectEqualStrings("none", std.mem.span(rt.tsfg_trap_code_name(TRAP_NONE)));
+    try std.testing.expectEqualStrings("r01-t-fuel", std.mem.span(rt.tsfg_trap_code_name(TRAP_FUEL)));
+    try std.testing.expectEqualStrings("r01-t-bounds", std.mem.span(rt.tsfg_trap_code_name(TRAP_BOUNDS)));
+    try std.testing.expectEqualStrings("unknown-trap", std.mem.span(rt.tsfg_trap_code_name(999)));
+
+    // 5. Exception formatting (Error object, string, primitive; zero GC allocs)
+    const err_obj = tsfg_rt_alloc_obj(h, 1, 0, 2).?;
+    const err_name = rt.tsfg_rt_alloc_string_utf8(h, "TypeError", 9).?;
+    const err_msg = rt.tsfg_rt_alloc_string_utf8(h, "bad input", 9).?;
+    rt.tsfg_rt_obj_set_ref(h, err_obj, 0, err_name);
+    rt.tsfg_rt_obj_set_ref(h, err_obj, 1, err_msg);
+
+    const gc_before_fmt = rt.tsfg_rt_gc_alloc_count(h);
+    var fmt_buf: [64]u8 = [_]u8{0} ** 64;
+    const err_val = TsfgVal{ .tag = core_rt.TAG_REF, .payload = @intFromPtr(err_obj) };
+    const need_err = rt.tsfg_rt_format_exception_utf8(h, err_val, null, 0);
+    try std.testing.expectEqual(@as(usize, 20), need_err);
+    const got_err = rt.tsfg_rt_format_exception_utf8(h, err_val, &fmt_buf, fmt_buf.len);
+    try std.testing.expectEqual(@as(usize, 20), got_err);
+    try std.testing.expectEqualStrings("TypeError: bad input", fmt_buf[0..got_err]);
+    try std.testing.expectEqual(@as(u8, 0), fmt_buf[got_err]);
+
+    const got_num = rt.tsfg_rt_format_exception_utf8(h, TsfgVal.fromI32(-42), &fmt_buf, fmt_buf.len);
+    try std.testing.expectEqualStrings("-42", fmt_buf[0..got_num]);
+    try std.testing.expectEqual(gc_before_fmt, rt.tsfg_rt_gc_alloc_count(h));
+
+    // 6. Array u8 fast bulk copy & byte_array_data
+    const arr = tsfg_rt_alloc_array(h, 0).?;
+    _ = tsfg_rt_array_push(h, arr, TsfgVal.fromU32(0x11));
+    _ = tsfg_rt_array_push(h, arr, TsfgVal.fromU32(0x22));
+    _ = tsfg_rt_array_push(h, arr, TsfgVal.fromU32(0xAB));
+    var ba_len: u32 = 99;
+    try std.testing.expectEqual(@as(?[*]const u8, null), rt.tsfg_rt_byte_array_data(arr, &ba_len));
+    try std.testing.expectEqual(@as(u32, 0), ba_len);
+    var copy_buf: [8]u8 = [_]u8{0} ** 8;
+    try std.testing.expectEqual(@as(usize, 3), rt.tsfg_rt_array_copy_u8(arr, &copy_buf, copy_buf.len));
+    try std.testing.expectEqualSlices(u8, &.{ 0x11, 0x22, 0xAB }, copy_buf[0..3]);
+
+    // 7. Zero-copy ScratchSpan<u8> bytes + scratch_write_op + ByteWriter writeUtf8/reset (0 GC allocs!)
+    const gc_before_scratch = rt.tsfg_rt_gc_alloc_count(h);
+    const mark = rt.tsfg_rt_scratch_mark_gen(h);
+    const sh = rt.tsfg_rt_scratch_alloc_span_h(h, core_rt.values.SCRATCH_ELEM_U8, 32, 1);
+
+    const v_u8 = TsfgVal.fromU32(0x7F);
+    const v_u32 = TsfgVal.fromU32(0x12345678);
+    const v_str = TsfgVal{ .tag = core_rt.TAG_STRING, .payload = @intFromPtr(s_obj) };
+    const off1 = rt.tsfg_rt_scratch_write_op(h, core_rt.binary_codec.SCRATCH_WRITE_OP_U8, sh, 0, &v_u8);
+    try std.testing.expectEqual(@as(u32, 1), off1);
+    const off2 = rt.tsfg_rt_scratch_write_op(h, core_rt.binary_codec.SCRATCH_WRITE_OP_U32_LE, sh, off1, &v_u32);
+    try std.testing.expectEqual(@as(u32, 5), off2);
+    const ulen = rt.tsfg_rt_scratch_write_op(h, core_rt.binary_codec.SCRATCH_WRITE_OP_UTF8, sh, off2, &v_str);
+    try std.testing.expectEqual(@as(u32, @intCast(utf8_in.len)), ulen);
+
+    var span_len: u32 = 0;
+    const raw_ptr = rt.tsfg_rt_scratch_span_bytes(h, sh, &span_len).?;
+    try std.testing.expectEqual(@as(u32, 32), span_len);
+    try std.testing.expectEqual(@as(u8, 0x7F), raw_ptr[0]);
+    try std.testing.expectEqual(@as(u32, 0x12345678), std.mem.readInt(u32, raw_ptr[1..5], .little));
+    try std.testing.expectEqualSlices(u8, utf8_in, raw_ptr[5 .. 5 + utf8_in.len]);
+
+    // ByteWriter WRITE_UTF8 + RESET on same ScratchSpan<u8>
+    const span_val = TsfgVal{ .tag = core_rt.TAG_SCRATCH_SPAN, .payload = sh };
+    var bw_val = TsfgVal.undef();
+    rt.tsfg_rt_byte_view_new(h, &span_val, 1, &bw_val);
+    var bw_out = TsfgVal.undef();
+    rt.tsfg_rt_byte_op(h, core_rt.binary_codec.BYTE_OP_WRITE_UTF8, &bw_val, &v_str, &bw_out);
+    try std.testing.expectEqual(@as(u32, @intCast(utf8_in.len)), bw_out.asU32());
+    try std.testing.expectEqualSlices(u8, utf8_in, raw_ptr[0..utf8_in.len]);
+    rt.tsfg_rt_byte_op(h, core_rt.binary_codec.BYTE_OP_RESET, &bw_val, null, &bw_out);
+    rt.tsfg_rt_byte_op(h, core_rt.binary_codec.BYTE_OP_OFFSET, &bw_val, null, &bw_out);
+    try std.testing.expectEqual(@as(u32, 0), bw_out.asU32());
+    rt.tsfg_rt_byte_view_release(h, &bw_val);
+
+    try std.testing.expectEqual(TRAP_NONE, rt.tsfg_rt_scratch_rewind_gen(h, mark));
+    // Expired handle MUST return NULL from scratch_span_bytes without trapping!
+    try std.testing.expectEqual(@as(?[*]const u8, null), rt.tsfg_rt_scratch_span_bytes(h, sh, &span_len));
+    try std.testing.expectEqual(@as(u32, 0), span_len);
+    try std.testing.expectEqual(TRAP_NONE, tsfg_rt_get_trap(h));
+    try std.testing.expectEqual(gc_before_scratch, rt.tsfg_rt_gc_alloc_count(h));
+
+    // 8. Auto-init (`TSFG_LOAD_AUTO_INIT`), idempotent `tsfg_module_run_init`, `set_call_budget`, & `TsfgTrapInfo`
+    const bc_bytes = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x51} ** 32,
+        .abi_hash = [_]u8{0x52} ** 32,
+        .static_schema_hash = [_]u8{0x53} ** 32,
+        .code_version = 1,
+        .global_count = 1,
+        .force_v3 = true,
+        .functions = &.{
+            .{
+                .function_id = [_]u8{0x61} ** 32,
+                .param_count = 0,
+                .reg_count = 2,
+                .is_exported = false,
+                .name = "$moduleInit",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i32, .dst = 0, .imm32 = 777 },
+                    .{ .op = .global_set, .a = 0, .imm32 = 0 },
+                    .{ .op = .ret, .a = 0xFFFF },
+                },
+            },
+            .{
+                .function_id = [_]u8{0x62} ** 32,
+                .param_count = 0,
+                .reg_count = 2,
+                .is_exported = true,
+                .name = "getGlobal",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .global_get, .dst = 0, .imm32 = 0 },
+                    .{ .op = .ret, .a = 0 },
+                },
+            },
+            .{
+                .function_id = [_]u8{0x63} ** 32,
+                .param_count = 0,
+                .reg_count = 3,
+                .is_exported = true,
+                .name = "trapDivZero",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_i32, .dst = 0, .imm32 = 10 },
+                    .{ .op = .const_i32, .dst = 1, .imm32 = 0 },
+                    .{ .op = .div_i32, .dst = 2, .a = 0, .b = 1 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+        },
+    });
+    defer alloc.free(bc_bytes);
+
+    rt.tsfg_engine_set_call_budget(h, 50_000, 32);
+    const mod = rt.tsfg_engine_load_module_ex(h, bc_bytes.ptr, bc_bytes.len, core_rt.TSFG_LOAD_AUTO_INIT).?;
+    defer rt.tsfg_engine_unload_module(h, mod);
+
+    // Calling run_init again is a no-op (idempotent)
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_run_init(h, mod));
+
+    // Call without manual tsfg_rt_reset_call!
+    var out_v = TsfgVal.undef();
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod, "getGlobal", null, 0, &out_v));
+    try std.testing.expectEqual(@as(i32, 777), out_v.asI32());
+
+    // Trigger trap and inspect TsfgTrapInfo (exact code, pc, trap_name, function_name, message)
+    try std.testing.expectEqual(@as(i32, 2), rt.tsfg_module_call(mod, "trapDivZero", null, 0, &out_v));
+    var tinfo = core_rt.TsfgTrapInfo{};
+    try std.testing.expect(rt.tsfg_engine_get_last_trap_info(h, &tinfo));
+    try std.testing.expectEqual(TRAP_DIVIDE_ZERO, tinfo.trap_code);
+    try std.testing.expectEqual(@as(u32, 3), tinfo.pc);
+    try std.testing.expectEqualStrings("r01-t-divide-zero", std.mem.span(tinfo.trap_name.?));
+    try std.testing.expectEqualStrings("trapDivZero", std.mem.span(tinfo.function_name.?));
+    const msg_cstr: [*:0]const u8 = @ptrCast(&tinfo.message[0]);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(msg_cstr), "trapDivZero") != null);
+
+    // Next top-level call automatically resets trap state and succeeds!
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod, "getGlobal", null, 0, &out_v));
+    try std.testing.expectEqual(@as(i32, 777), out_v.asI32());
+    try std.testing.expect(!rt.tsfg_engine_get_last_trap_info(h, &tinfo));
+}
+
 

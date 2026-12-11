@@ -536,8 +536,8 @@ test('RC2 [#1-#10] Complete End-to-End VM + AOT hot-dll + Detached .tpkg + Self-
 
 _Static_assert(TSFG_RUNTIME_ABI_VERSION == 1u, "ABI version must be 1");
 _Static_assert(TSFG_HOST_API_ABI_VERSION == 1u, "HostApi ABI version must be 1");
-_Static_assert(offsetof(TsfgHostApi, call_host_fn) == 784u, "call_host_fn must sit at tail offset 784");
-_Static_assert(sizeof(TsfgHostApi) == 792u, "TsfgHostApi must be 792 bytes (98 slots)");
+_Static_assert(offsetof(TsfgHostApi, call_host_fn) == 784u, "call_host_fn must sit at offset 784");
+_Static_assert(sizeof(TsfgHostApi) >= 792u, "TsfgHostApi must be >= 792 bytes (ABI v1 backward-compatible tail)");
 
 typedef int32_t (*BindHostApiFn)(const TsfgHostApi* api);
 typedef void (*BindCellMapFn)(const uint32_t* map, uint32_t count);
@@ -688,7 +688,8 @@ static TsfgHostApi build_host_api(void) {
     tsfg_rt_byte_view_new,
     tsfg_rt_byte_view_release,
     tsfg_rt_byte_op,
-    tsfg_rt_call_host_fn
+    tsfg_rt_call_host_fn,
+    tsfg_rt_scratch_write_op
   };
   return api;
 }

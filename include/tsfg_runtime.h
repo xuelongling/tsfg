@@ -3,6 +3,7 @@
 #ifndef TSFG_RUNTIME_H
 #define TSFG_RUNTIME_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -114,12 +115,50 @@ typedef int32_t (*TsfgHotNativeFn)(
     TsfgVal* out_val
 );
 
+/* Module load flags for tsfg_engine_load_module_ex / tsfg_engine_load_hot_library_ex */
+#define TSFG_LOAD_AUTO_INIT 1u
+
+/* Exported AOT hot-module descriptor (`const TsfgHotModuleDesc tsfg_hot_module_desc`) */
+#define TSFG_HOT_MODULE_DESC_MAGIC   0x54534647u /* 'TSFG' */
+#define TSFG_HOT_MODULE_DESC_VERSION 1u
+
+typedef struct TsfgHotExportEntry {
+    const char*     name;
+    TsfgHotNativeFn fn_ptr;
+} TsfgHotExportEntry;
+
+typedef struct TsfgHotModuleDesc {
+    uint32_t                  magic;
+    uint32_t                  version;
+    uint32_t                  export_count;
+    uint32_t                  init_count;
+    const TsfgHotExportEntry* exports;
+    const TsfgHotNativeFn*    init_fns;
+} TsfgHotModuleDesc;
+
+typedef struct TsfgTrapInfo {
+    int32_t     trap_code;
+    uint32_t    pc;
+    uint32_t    line;
+    uint32_t    column;
+    const char* trap_name;
+    const char* function_name;
+    char        message[256];
+} TsfgTrapInfo;
+
+struct TsfgHostApi;
+
 /* ========================================================================= */
 /* Engine Lifecycle & Module Evaluation                                      */
 /* ========================================================================= */
 uint32_t tsfg_runtime_abi_version(void);
+const struct TsfgHostApi* tsfg_runtime_get_host_api(void);
 TsfgEngineHandle tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads);
 void tsfg_engine_destroy(TsfgEngineHandle engine);
+void tsfg_engine_set_user_data(TsfgEngineHandle engine, void* user_data);
+void* tsfg_engine_get_user_data(TsfgEngineHandle engine);
+void tsfg_engine_set_call_budget(TsfgEngineHandle engine, uint64_t fuel, uint32_t max_depth);
+bool tsfg_engine_get_last_trap_info(TsfgEngineHandle engine, TsfgTrapInfo* out_info);
 void tsfg_engine_enable_profiling(TsfgEngineHandle engine, uint8_t enabled);
 int32_t tsfg_engine_export_profile_json(TsfgEngineHandle engine, char** out_json_ptr, size_t* out_json_len);
 void tsfg_engine_free_buffer(TsfgEngineHandle engine, void* ptr, size_t len);
@@ -135,11 +174,30 @@ int32_t tsfg_engine_eval_i32(
     int32_t* out_val
 );
 
-/* Reusable persistent module handle API. */
+/* Reusable persistent module handle API (unified across VM `.tbc` and AOT `hot-dll`/`hot-so`). */
 TsfgModuleHandle tsfg_engine_load_module(
     TsfgEngineHandle engine,
     const uint8_t* bytecode_ptr,
     size_t bytecode_len
+);
+TsfgModuleHandle tsfg_engine_load_module_ex(
+    TsfgEngineHandle engine,
+    const uint8_t* bytecode_ptr,
+    size_t bytecode_len,
+    uint32_t flags
+);
+TsfgModuleHandle tsfg_engine_load_hot_library(
+    TsfgEngineHandle engine,
+    const char* path
+);
+TsfgModuleHandle tsfg_engine_load_hot_library_ex(
+    TsfgEngineHandle engine,
+    const char* path,
+    uint32_t flags
+);
+int32_t tsfg_module_run_init(
+    TsfgEngineHandle engine,
+    TsfgModuleHandle mod
 );
 void tsfg_engine_unload_module(TsfgEngineHandle engine, TsfgModuleHandle mod);
 int32_t tsfg_module_eval_i32(
@@ -172,9 +230,11 @@ uint64_t tsfg_rt_get_fuel(TsfgEngineHandle eng);
 int32_t tsfg_rt_fuel_step(TsfgEngineHandle eng, uint32_t cost);
 void tsfg_rt_set_trap(TsfgEngineHandle eng, int32_t trap_code);
 int32_t tsfg_rt_get_trap(TsfgEngineHandle eng);
+const char* tsfg_trap_code_name(int32_t trap_code);
 void tsfg_rt_throw(TsfgEngineHandle eng, TsfgVal payload);
 int32_t tsfg_rt_has_exc(TsfgEngineHandle eng);
 TsfgVal tsfg_rt_take_exc(TsfgEngineHandle eng);
+size_t tsfg_rt_format_exception_utf8(TsfgEngineHandle eng, TsfgVal exc, uint8_t* out_buf, size_t out_cap);
 
 /* ========================================================================= */
 /* GenGc Shadow Frames, Objects, Arrays, Canonical WTF-8 Strings, Collections*/
@@ -197,6 +257,8 @@ void tsfg_rt_array_set(TsfgEngineHandle eng, void* arr, uint32_t idx, TsfgVal va
 uint32_t tsfg_rt_array_push(TsfgEngineHandle eng, void* arr, TsfgVal val);
 TsfgVal tsfg_rt_array_pop(TsfgEngineHandle eng, void* arr);
 void tsfg_rt_array_resize(TsfgEngineHandle eng, void* arr, uint32_t new_len);
+const uint8_t* tsfg_rt_byte_array_data(void* arr_obj, uint32_t* out_len);
+size_t tsfg_rt_array_copy_u8(void* arr_obj, uint8_t* out_buf, size_t out_cap);
 
 void* tsfg_rt_alloc_span(TsfgEngineHandle eng, void* arr, uint32_t start, uint32_t len, uint32_t is_mut);
 void tsfg_rt_span_release(TsfgEngineHandle eng, void* span_obj);
@@ -208,6 +270,7 @@ TsfgVal tsfg_rt_span_get_unchecked(TsfgEngineHandle eng, void* span_obj, uint32_
 void tsfg_rt_span_set_unchecked(TsfgEngineHandle eng, void* span_obj, uint32_t idx, TsfgVal val);
 
 void* tsfg_rt_alloc_string_u16(TsfgEngineHandle eng, const uint16_t* units, uint32_t len);
+void* tsfg_rt_alloc_string_utf8(TsfgEngineHandle eng, const uint8_t* utf8, uint32_t byte_len);
 uint32_t tsfg_rt_string_len(void* str);
 uint32_t tsfg_rt_string_char_code_at(TsfgEngineHandle eng, void* str, uint32_t idx);
 void* tsfg_rt_string_concat(TsfgEngineHandle eng, void* a, void* b);
@@ -305,6 +368,8 @@ uint64_t        tsfg_rt_scratch_alloc_read_span_h(TsfgEngineHandle eng, uint32_t
 uint32_t        tsfg_rt_scratch_span_len_h(TsfgEngineHandle eng, uint64_t span_h);
 void            tsfg_rt_scratch_span_get_h(TsfgEngineHandle eng, uint64_t span_h, uint32_t idx, TsfgVal* out_val);
 void            tsfg_rt_scratch_span_set_h(TsfgEngineHandle eng, uint64_t span_h, uint32_t idx, const TsfgVal* val);
+const uint8_t*  tsfg_rt_scratch_span_bytes(TsfgEngineHandle eng, uint64_t handle, uint32_t* out_len);
+uint32_t        tsfg_rt_scratch_write_op(TsfgEngineHandle eng, uint32_t op_code, uint64_t span_h, uint32_t offset, const TsfgVal* val);
 void            tsfg_rt_vec_op(TsfgEngineHandle eng, uint32_t op_code, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
 void            tsfg_rt_vec_field_get(TsfgEngineHandle eng, uint32_t vec_kind, uint32_t field_idx, const TsfgVal* vec_val, TsfgVal* out_val);
 void            tsfg_rt_byte_view_new(TsfgEngineHandle eng, const TsfgVal* view, uint32_t is_writer, TsfgVal* out_val);
@@ -414,6 +479,7 @@ typedef struct TsfgHostApi {
     void            (*byte_view_release)(TsfgEngineHandle eng, const TsfgVal* cursor);
     void            (*byte_op)(TsfgEngineHandle eng, uint32_t op_code, const TsfgVal* cursor, const TsfgVal* arg, TsfgVal* out_val);
     int32_t         (*call_host_fn)(TsfgEngineHandle eng, const uint8_t* name_ptr, size_t name_len, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
+    uint32_t        (*scratch_write_op)(TsfgEngineHandle eng, uint32_t op_code, uint64_t span_h, uint32_t offset, const TsfgVal* val);
 } TsfgHostApi;
 
 /* ========================================================================= */

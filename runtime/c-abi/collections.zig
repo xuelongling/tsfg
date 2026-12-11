@@ -155,6 +155,49 @@ pub fn array_resize(handle: ?*anyopaque, arr_raw: ?*anyopaque, new_len: u32) voi
     };
 }
 
+/// Returns a contiguous read-only byte pointer if the array uses packed u8 storage.
+/// Current GenGc arrays store tagged `TsfgVal` elements, so this returns `null` (use `tsfg_rt_array_copy_u8`).
+pub fn byte_array_data(arr_raw: ?*anyopaque, out_len: ?*u32) ?[*]const u8 {
+    _ = arr_raw;
+    if (out_len) |lp| lp.* = 0;
+    return null;
+}
+
+/// Fast native bulk copy of up to `out_cap` low-byte elements from a managed `Array<u8>` or live `Span<u8>`.
+/// Returns total element count (supports `out_buf == null` length query). Zero GC allocations.
+pub fn array_copy_u8(arr_raw: ?*anyopaque, out_buf: ?[*]u8, out_cap: usize) usize {
+    const obj = unwrapObj(arr_raw) orelse return 0;
+    var backing: *const gc.GcObject = undefined;
+    var start: usize = 0;
+    var total_len: usize = 0;
+
+    if (obj.kind == .array_backing) {
+        backing = obj;
+        start = 0;
+        total_len = obj.aux_u32;
+    } else if (obj.kind == .span_obj) {
+        if (!core_rt.R06Runtime.spanIsLive(obj)) return 0;
+        backing = if (obj.edges.len > 0) (obj.edges[0] orelse return 0) else return 0;
+        if (backing.kind != .array_backing) return 0;
+        const sp_start: u32 = @truncate(obj.scalars[0]);
+        const sp_len: u32 = @truncate(obj.scalars[0] >> 32);
+        if (@as(u64, sp_start) + @as(u64, sp_len) > backing.aux_u32) return 0;
+        start = sp_start;
+        total_len = sp_len;
+    } else {
+        return 0;
+    }
+
+    const dst = out_buf orelse return total_len;
+    const to_copy = @min(total_len, out_cap);
+    var i: usize = 0;
+    while (i < to_copy) : (i += 1) {
+        const slot = start + i;
+        dst[i] = @truncate(backing.scalars[2 * slot + 1]);
+    }
+    return total_len;
+}
+
 // ----------------------------------------------------------------------------
 // Managed Frame-Scoped Spans under GenGc (with Borrow Tracking)
 // ----------------------------------------------------------------------------
@@ -277,6 +320,107 @@ pub fn alloc_string_u16(handle: ?*anyopaque, units: ?[*]const u16, len: u32) ?*a
         return null;
     };
     return obj;
+}
+
+pub fn alloc_string_utf8(handle: ?*anyopaque, utf8: ?[*]const u8, byte_len: u32) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    const slice: []const u8 = if (byte_len == 0 or utf8 == null) &.{} else utf8.?[0..byte_len];
+    const obj = eng.rt.allocStringUtf8(slice) catch |err| {
+        eng.aot.setTrap(if (err == error.InvalidUtf8) TRAP_INVALID_UTF8 else TRAP_OOM);
+        return null;
+    };
+    return obj;
+}
+
+fn copyBytesWithOptionalNul(src: []const u8, out_buf: ?[*]u8, out_cap: usize) usize {
+    const total = src.len;
+    const dst = out_buf orelse return total;
+    if (out_cap == 0) return total;
+    const to_copy = @min(total, out_cap);
+    if (to_copy > 0) @memcpy(dst[0..to_copy], src[0..to_copy]);
+    if (out_cap > total) dst[total] = 0;
+    return total;
+}
+
+fn appendLossyStrIntoBuf(str_obj: *const gc.GcObject, dst: [*]u8, cap: usize, pos: *usize) void {
+    const n = core_rt.stringCopyUtf8Lossy(str_obj, null, 0);
+    if (pos.* < cap) {
+        const avail = cap - pos.*;
+        _ = core_rt.stringCopyUtf8Lossy(str_obj, dst + pos.*, @min(n, avail));
+    }
+    pos.* += n;
+}
+
+/// Zero-allocation exception formatter:
+/// - `TAG_STRING`: lossy UTF-8 string bytes
+/// - `TAG_REF` Error-like object (`edges[0]` name / `edges[1]` message string): `"Name: Message"` (or whichever is non-empty)
+/// - Primitives / other objects: canonical `val_to_string` representation
+/// Returns required byte count (excluding NUL); supports `out_buf == null` length query.
+pub fn format_exception_utf8(handle: ?*anyopaque, exc: TsfgVal, out_buf: ?[*]u8, out_cap: usize) usize {
+    _ = handle;
+    if (exc.tag == core_rt.TAG_STRING) {
+        if (exc.asGcPtr()) |sobj| {
+            if (sobj.kind == .string_obj) {
+                return core_rt.stringCopyUtf8Lossy(sobj, out_buf, out_cap);
+            }
+        }
+        return copyBytesWithOptionalNul("", out_buf, out_cap);
+    }
+
+    if (exc.tag == core_rt.TAG_REF) {
+        if (exc.asGcPtr()) |obj| {
+            if (obj.kind == .class_instance) {
+                const s0: ?*const gc.GcObject = if (obj.edges.len >= 1) blk: {
+                    const e0 = obj.edges[0] orelse break :blk null;
+                    break :blk if (e0.kind == .string_obj and e0.bytes.len > 0) e0 else null;
+                } else null;
+                const s1: ?*const gc.GcObject = if (obj.edges.len >= 2) blk: {
+                    const e1 = obj.edges[1] orelse break :blk null;
+                    break :blk if (e1.kind == .string_obj and e1.bytes.len > 0) e1 else null;
+                } else null;
+
+                if (s0 != null and s1 != null) {
+                    const len0 = core_rt.stringCopyUtf8Lossy(s0.?, null, 0);
+                    const len1 = core_rt.stringCopyUtf8Lossy(s1.?, null, 0);
+                    const total = len0 + 2 + len1;
+                    const dst = out_buf orelse return total;
+                    if (out_cap == 0) return total;
+                    var pos: usize = 0;
+                    appendLossyStrIntoBuf(s0.?, dst, out_cap, &pos);
+                    const sep = ": ";
+                    for (sep) |ch| {
+                        if (pos < out_cap) dst[pos] = ch;
+                        pos += 1;
+                    }
+                    appendLossyStrIntoBuf(s1.?, dst, out_cap, &pos);
+                    if (out_cap > total) dst[total] = 0;
+                    return total;
+                }
+                if (s1) |msg_obj| return core_rt.stringCopyUtf8Lossy(msg_obj, out_buf, out_cap);
+                if (s0) |name_obj| return core_rt.stringCopyUtf8Lossy(name_obj, out_buf, out_cap);
+            }
+        }
+    }
+
+    var buf: [128]u8 = undefined;
+    const text: []const u8 = switch (exc.tag) {
+        core_rt.TAG_UNDEFINED => "undefined",
+        core_rt.TAG_NULL => "null",
+        core_rt.TAG_BOOL => if (exc.payload != 0) "true" else "false",
+        core_rt.TAG_I32 => std.fmt.bufPrint(&buf, "{d}", .{exc.asI32()}) catch "0",
+        core_rt.TAG_U32 => std.fmt.bufPrint(&buf, "{d}", .{exc.asU32()}) catch "0",
+        core_rt.TAG_I64 => std.fmt.bufPrint(&buf, "{d}", .{exc.asI64()}) catch "0",
+        core_rt.TAG_U64 => std.fmt.bufPrint(&buf, "{d}", .{exc.payload}) catch "0",
+        core_rt.TAG_F32, core_rt.TAG_F64 => numeric_ops.formatF64Ecma(&buf, exc.asF64()),
+        core_rt.TAG_CLOSURE => "[Function]",
+        core_rt.TAG_MAP => "[object Map]",
+        core_rt.TAG_SET => "[object Set]",
+        core_rt.TAG_ARRAY, core_rt.TAG_SPAN => "[object Array]",
+        core_rt.TAG_REF => "[object Object]",
+        else => "",
+    };
+    return copyBytesWithOptionalNul(text, out_buf, out_cap);
 }
 
 pub fn string_len(str_raw: ?*anyopaque) u32 {

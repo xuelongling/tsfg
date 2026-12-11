@@ -6,6 +6,7 @@
 const std = @import("std");
 const values = @import("values.zig");
 const array_ops = @import("array-ops.zig");
+const string_ops = @import("string-ops.zig");
 const gc_mod = @import("../gen-gc.zig");
 const core_rt = @import("../tsfg-core-runtime.zig");
 
@@ -54,6 +55,16 @@ pub const BYTE_OP_WRITE_F32_LE: u16 = 35;
 pub const BYTE_OP_WRITE_F32_BE: u16 = 36;
 pub const BYTE_OP_WRITE_F64_LE: u16 = 37;
 pub const BYTE_OP_WRITE_F64_BE: u16 = 38;
+pub const BYTE_OP_WRITE_UTF8: u16 = 39;
+pub const BYTE_OP_RESET: u16 = 40;
+
+pub const SCRATCH_WRITE_OP_U8: u32 = 0;
+pub const SCRATCH_WRITE_OP_U16_LE: u32 = 1;
+pub const SCRATCH_WRITE_OP_U32_LE: u32 = 2;
+pub const SCRATCH_WRITE_OP_U64_LE: u32 = 3;
+pub const SCRATCH_WRITE_OP_F32_LE: u32 = 4;
+pub const SCRATCH_WRITE_OP_F64_LE: u32 = 5;
+pub const SCRATCH_WRITE_OP_UTF8: u32 = 6;
 
 pub const BackingKind = enum(u8) {
     empty = 0,
@@ -491,6 +502,130 @@ pub fn evalByteOp(rt: *R06Runtime, op_code: u32, cursor_val: TsfgVal, arg: TsfgV
             std.mem.writeInt(u64, &b, try argToF64Bits(arg), if (op == BYTE_OP_WRITE_F64_LE) .little else .big);
             try writeBytesChecked(rt, slot, 8, b);
             return TsfgVal.undef();
+        },
+        BYTE_OP_WRITE_UTF8 => {
+            if (!slot.is_writer) return error.SpanReadOnly;
+            if (arg.tag != values.TAG_STRING) return error.InvalidHandle;
+            const str_obj = arg.asGcPtr() orelse return error.InvalidHandle;
+            if (str_obj.kind != .string_obj) return error.InvalidHandle;
+            const total_len = try viewLen(rt, slot);
+            const byte_len_usize = string_ops.stringCopyUtf8Lossy(str_obj, null, 0);
+            if (byte_len_usize > std.math.maxInt(u32)) return error.IndexOutOfBounds;
+            const byte_len: u32 = @intCast(byte_len_usize);
+            const end = std.math.add(u32, slot.offset, byte_len) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            if (byte_len > 0) {
+                switch (slot.backing) {
+                    .scratch_span => {
+                        const arena = rt.activeArena();
+                        const raw = try arena.scratchHandleRawBytesMut(slot.scratch_handle);
+                        _ = string_ops.stringCopyUtf8Lossy(str_obj, raw.ptr + slot.offset, byte_len);
+                    },
+                    .gc_span => {
+                        const sp = slot.gc_span orelse return error.SpanExpired;
+                        if (!array_ops.spanIsMutable(sp)) return error.SpanReadOnly;
+                        if (std.unicode.utf8ValidateSlice(str_obj.bytes)) {
+                            var i: u32 = 0;
+                            while (i < byte_len) : (i += 1) {
+                                try array_ops.spanSet(rt, sp, slot.offset + i, TsfgVal.fromU32(str_obj.bytes[i]));
+                            }
+                        } else {
+                            const full = try string_ops.stringToLossyUtf8Alloc(rt.allocator, str_obj);
+                            defer rt.allocator.free(full);
+                            var i: u32 = 0;
+                            while (i < byte_len) : (i += 1) {
+                                try array_ops.spanSet(rt, sp, slot.offset + i, TsfgVal.fromU32(full[i]));
+                            }
+                        }
+                    },
+                    .empty => return error.SpanExpired,
+                }
+            }
+            slot.offset = end;
+            return TsfgVal.fromU32(byte_len);
+        },
+        BYTE_OP_RESET => {
+            _ = try viewLen(rt, slot);
+            slot.offset = 0;
+            return TsfgVal.undef();
+        },
+        else => return error.InvalidHandle,
+    }
+}
+
+/// Zero-allocation stateless binary writes into a mutable `ScratchSpan<u8>` at `offset`.
+/// - `op_code` 0..5 (`u8`, `u16_le`, `u32_le`, `u64_le`, `f32_le`, `f64_le`): returns `offset + width`.
+/// - `op_code` 6 (`utf8`): writes lossy UTF-8 bytes of `TAG_STRING` at `offset`, returns `bytes_written`.
+/// Validates handle generation, `elem_kind == U8`, mutability, and bounds atomically (zero partial writes).
+pub fn evalScratchWriteOp(
+    rt: *R06Runtime,
+    op_code: u32,
+    span_h: u64,
+    offset: u32,
+    val: TsfgVal,
+) RuntimeError!u32 {
+    const arena = rt.activeArena();
+    const meta = try arena.validateScratchHandle(span_h);
+    if (meta.elem_kind != values.SCRATCH_ELEM_U8) return error.InvalidHandle;
+    if (meta.is_mut == 0) return error.SpanReadOnly;
+    const raw = arena.buf[@as(usize, meta.byte_offset) .. @as(usize, meta.byte_offset) + @as(usize, meta.byte_len)];
+    const total_len: u32 = meta.len;
+
+    switch (op_code) {
+        SCRATCH_WRITE_OP_U8 => {
+            const end = std.math.add(u32, offset, 1) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            raw[offset] = @truncate(try argToU32(val));
+            return end;
+        },
+        SCRATCH_WRITE_OP_U16_LE => {
+            const end = std.math.add(u32, offset, 2) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            const v: u16 = @truncate(try argToU32(val));
+            std.mem.writeInt(u16, raw[offset..][0..2], v, .little);
+            return end;
+        },
+        SCRATCH_WRITE_OP_U32_LE => {
+            const end = std.math.add(u32, offset, 4) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            const v: u32 = try argToU32(val);
+            std.mem.writeInt(u32, raw[offset..][0..4], v, .little);
+            return end;
+        },
+        SCRATCH_WRITE_OP_U64_LE => {
+            const end = std.math.add(u32, offset, 8) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            const v: u64 = try argToU64(val);
+            std.mem.writeInt(u64, raw[offset..][0..8], v, .little);
+            return end;
+        },
+        SCRATCH_WRITE_OP_F32_LE => {
+            const end = std.math.add(u32, offset, 4) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            const bits = try argToF32Bits(val);
+            std.mem.writeInt(u32, raw[offset..][0..4], bits, .little);
+            return end;
+        },
+        SCRATCH_WRITE_OP_F64_LE => {
+            const end = std.math.add(u32, offset, 8) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            const bits = try argToF64Bits(val);
+            std.mem.writeInt(u64, raw[offset..][0..8], bits, .little);
+            return end;
+        },
+        SCRATCH_WRITE_OP_UTF8 => {
+            if (val.tag != values.TAG_STRING) return error.InvalidHandle;
+            const str_obj = val.asGcPtr() orelse return error.InvalidHandle;
+            if (str_obj.kind != .string_obj) return error.InvalidHandle;
+            const byte_len_usize = string_ops.stringCopyUtf8Lossy(str_obj, null, 0);
+            if (byte_len_usize > std.math.maxInt(u32)) return error.IndexOutOfBounds;
+            const byte_len: u32 = @intCast(byte_len_usize);
+            const end = std.math.add(u32, offset, byte_len) catch return error.IndexOutOfBounds;
+            if (end > total_len) return error.IndexOutOfBounds;
+            if (byte_len > 0) {
+                _ = string_ops.stringCopyUtf8Lossy(str_obj, raw.ptr + offset, byte_len);
+            }
+            return byte_len;
         },
         else => return error.InvalidHandle,
     }

@@ -338,7 +338,7 @@ pub fn opReadsReg(ins: bc.DecodedOp, reg: u16) bool {
 
         .span_new, .span_mut_new, .str_slice => ins.a == reg or ins.b == reg or (ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) == reg),
 
-        .array_new, .call_direct, .call_method, .call_hot, .call_vtable, .call_host, .vec_op => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + @as(u32, ins.b),
+        .array_new, .call_direct, .call_method, .call_hot, .call_vtable, .call_host, .vec_op, .scratch_write => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + @as(u32, ins.b),
 
         .call_indirect => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + 1 + @as(u32, ins.b),
 

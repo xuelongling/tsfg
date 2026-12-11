@@ -31,6 +31,9 @@ pub const TsfgStringView = c_eng.TsfgStringView;
 pub const TsfgArenaMark = c_eng.TsfgArenaMark;
 pub const TsfgScratchSpan = c_eng.TsfgScratchSpan;
 pub const TsfgHotNativeFn = c_eng.TsfgHotNativeFn;
+pub const TsfgHotExportEntry = c_eng.TsfgHotExportEntry;
+pub const TsfgHotModuleDesc = c_eng.TsfgHotModuleDesc;
+pub const TsfgTrapInfo = c_eng.TsfgTrapInfo;
 pub const TsfgHostApi = c_eng.TsfgHostApi;
 pub const TRAP_NONE = c_eng.TRAP_NONE;
 pub const TRAP_FUEL = c_eng.TRAP_FUEL;
@@ -60,6 +63,10 @@ pub export fn tsfg_runtime_abi_version() callconv(.c) u32 {
     return ABI_VERSION;
 }
 
+pub export fn tsfg_runtime_get_host_api() callconv(.c) *const TsfgHostApi {
+    return &HOST_API_TABLE;
+}
+
 pub export fn tsfg_engine_create(max_heap_bytes: usize, arena_bytes: usize, worker_threads: u32) callconv(.c) ?*anyopaque {
     const default_schema = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
     const eng = TsfgEngine.create(
@@ -75,6 +82,22 @@ pub export fn tsfg_engine_create(max_heap_bytes: usize, arena_bytes: usize, work
 pub export fn tsfg_engine_destroy(handle: ?*anyopaque) callconv(.c) void {
     const eng = unwrapEngine(handle) orelse return;
     eng.destroy();
+}
+
+pub export fn tsfg_engine_set_user_data(handle: ?*anyopaque, user_data: ?*anyopaque) callconv(.c) void {
+    c_eng.setUserData(handle, user_data);
+}
+
+pub export fn tsfg_engine_get_user_data(handle: ?*anyopaque) callconv(.c) ?*anyopaque {
+    return c_eng.getUserData(handle);
+}
+
+pub export fn tsfg_engine_set_call_budget(handle: ?*anyopaque, fuel: u64, max_depth: u32) callconv(.c) void {
+    c_eng.setCallBudget(handle, fuel, max_depth);
+}
+
+pub export fn tsfg_engine_get_last_trap_info(handle: ?*anyopaque, out_info: ?*TsfgTrapInfo) callconv(.c) bool {
+    return c_eng.getLastTrapInfo(handle, out_info);
 }
 
 pub export fn tsfg_engine_enable_profiling(handle: ?*anyopaque, enabled: u8) callconv(.c) void {
@@ -111,27 +134,27 @@ pub export fn tsfg_engine_eval_i32(
 }
 
 pub export fn tsfg_engine_load_module(handle: ?*anyopaque, bc_ptr: [*]const u8, bc_len: usize) callconv(.c) ?*anyopaque {
-    const eng = unwrapEngine(handle) orelse return null;
-    const mod_ptr = eng.allocator.create(bytecode.VerifiedModule) catch return null;
-    errdefer eng.allocator.destroy(mod_ptr);
-    mod_ptr.* = bytecode.verifyAndPredecode(eng.allocator, bc_ptr[0..bc_len], null) catch return null;
-    errdefer mod_ptr.deinit();
-    const inst = vm.VmInstance.create(eng.rt, mod_ptr, &eng.rt.capabilities, .{}) catch return null;
-    errdefer inst.destroy();
-    eng.attachVmHooks(inst);
-    const mh = eng.allocator.create(TsfgModule) catch return null;
-    mh.* = .{ .engine = eng, .mod = mod_ptr, .inst = inst };
-    return mh;
+    return c_eng.loadModuleEx(handle, bc_ptr, bc_len, 0);
+}
+
+pub export fn tsfg_engine_load_module_ex(handle: ?*anyopaque, bc_ptr: ?[*]const u8, bc_len: usize, flags: u32) callconv(.c) ?*anyopaque {
+    return c_eng.loadModuleEx(handle, bc_ptr, bc_len, flags);
+}
+
+pub export fn tsfg_engine_load_hot_library(handle: ?*anyopaque, path: ?[*:0]const u8) callconv(.c) ?*anyopaque {
+    return c_eng.loadHotLibrary(handle, path);
+}
+
+pub export fn tsfg_engine_load_hot_library_ex(handle: ?*anyopaque, path: ?[*:0]const u8, flags: u32) callconv(.c) ?*anyopaque {
+    return c_eng.loadHotLibraryEx(handle, path, flags);
+}
+
+pub export fn tsfg_module_run_init(handle: ?*anyopaque, mod_handle: ?*anyopaque) callconv(.c) i32 {
+    return c_eng.moduleRunInit(handle, mod_handle);
 }
 
 pub export fn tsfg_engine_unload_module(handle: ?*anyopaque, mod_handle: ?*anyopaque) callconv(.c) void {
-    const eng = unwrapEngine(handle) orelse return;
-    const raw_m = mod_handle orelse return;
-    const mh: *TsfgModule = @ptrCast(@alignCast(raw_m));
-    mh.inst.destroy();
-    mh.mod.deinit();
-    eng.allocator.destroy(mh.mod);
-    eng.allocator.destroy(mh);
+    c_eng.unloadModule(handle, mod_handle);
 }
 
 pub export fn tsfg_module_eval_i32(
@@ -172,6 +195,8 @@ pub export fn tsfg_rt_reset_call(handle: ?*anyopaque, fuel: u64, max_depth: u32)
     eng.aot.trap_code = TRAP_NONE;
     eng.aot.has_exc = false;
     eng.aot.exc_val = TsfgVal.undef();
+    eng.aot.clearLastTrapInfo();
+    eng.aot.explicit_call_budget_armed = true;
 }
 
 pub export fn tsfg_rt_enter_nested_budget(handle: ?*anyopaque, fuel: u64, rem_depth: u32) callconv(.c) u32 {
@@ -214,6 +239,14 @@ pub export fn tsfg_rt_set_trap(handle: ?*anyopaque, trap_code: i32) callconv(.c)
 pub export fn tsfg_rt_get_trap(handle: ?*anyopaque) callconv(.c) i32 {
     const eng = unwrapEngine(handle) orelse return TRAP_INVALID_HANDLE;
     return eng.aot.trap_code;
+}
+
+pub export fn tsfg_trap_code_name(trap_code: i32) callconv(.c) [*:0]const u8 {
+    return c_eng.trapCodeNameC(trap_code);
+}
+
+pub export fn tsfg_rt_format_exception_utf8(handle: ?*anyopaque, exc: TsfgVal, out_buf: ?[*]u8, out_cap: usize) callconv(.c) usize {
+    return c_coll.format_exception_utf8(handle, exc, out_buf, out_cap);
 }
 
 pub export fn tsfg_rt_throw(handle: ?*anyopaque, payload: TsfgVal) callconv(.c) void {
@@ -317,6 +350,8 @@ pub export fn tsfg_rt_array_set(handle: ?*anyopaque, arr_raw: ?*anyopaque, idx: 
 pub export fn tsfg_rt_array_push(handle: ?*anyopaque, arr_raw: ?*anyopaque, val: TsfgVal) callconv(.c) u32 { return c_coll.array_push(handle, arr_raw, val); }
 pub export fn tsfg_rt_array_pop(handle: ?*anyopaque, arr_raw: ?*anyopaque) callconv(.c) TsfgVal { return c_coll.array_pop(handle, arr_raw); }
 pub export fn tsfg_rt_array_resize(handle: ?*anyopaque, arr_raw: ?*anyopaque, new_len: u32) callconv(.c) void { c_coll.array_resize(handle, arr_raw, new_len); }
+pub export fn tsfg_rt_byte_array_data(arr_raw: ?*anyopaque, out_len: ?*u32) callconv(.c) ?[*]const u8 { return c_coll.byte_array_data(arr_raw, out_len); }
+pub export fn tsfg_rt_array_copy_u8(arr_raw: ?*anyopaque, out_buf: ?[*]u8, out_cap: usize) callconv(.c) usize { return c_coll.array_copy_u8(arr_raw, out_buf, out_cap); }
 pub export fn tsfg_rt_alloc_span(handle: ?*anyopaque, arr_raw: ?*anyopaque, start: u32, len: u32, is_mut: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_span(handle, arr_raw, start, len, is_mut); }
 pub export fn tsfg_rt_span_release(handle: ?*anyopaque, span_raw: ?*anyopaque) callconv(.c) void { c_coll.span_release(handle, span_raw); }
 pub export fn tsfg_rt_span_len(handle: ?*anyopaque, span_raw: ?*anyopaque) callconv(.c) u32 { return c_coll.span_len(handle, span_raw); }
@@ -326,6 +361,7 @@ pub export fn tsfg_rt_span_is_mutable(handle: ?*anyopaque, span_raw: ?*anyopaque
 pub export fn tsfg_rt_span_get_unchecked(handle: ?*anyopaque, span_raw: ?*anyopaque, idx: u32) callconv(.c) TsfgVal { return c_coll.span_get_unchecked(handle, span_raw, idx); }
 pub export fn tsfg_rt_span_set_unchecked(handle: ?*anyopaque, span_raw: ?*anyopaque, idx: u32, val: TsfgVal) callconv(.c) void { c_coll.span_set_unchecked(handle, span_raw, idx, val); }
 pub export fn tsfg_rt_alloc_string_u16(handle: ?*anyopaque, units: ?[*]const u16, len: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_string_u16(handle, units, len); }
+pub export fn tsfg_rt_alloc_string_utf8(handle: ?*anyopaque, utf8: ?[*]const u8, byte_len: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_string_utf8(handle, utf8, byte_len); }
 pub export fn tsfg_rt_string_len(str_raw: ?*anyopaque) callconv(.c) u32 { return c_coll.string_len(str_raw); }
 pub export fn tsfg_rt_string_char_code_at(handle: ?*anyopaque, str_raw: ?*anyopaque, idx: u32) callconv(.c) u32 { return c_coll.string_char_code_at(handle, str_raw, idx); }
 pub export fn tsfg_rt_string_concat(handle: ?*anyopaque, a_raw: ?*anyopaque, b_raw: ?*anyopaque) callconv(.c) ?*anyopaque { return c_coll.string_concat(handle, a_raw, b_raw); }
@@ -388,6 +424,8 @@ pub export fn tsfg_rt_scratch_alloc_read_span_h(handle: ?*anyopaque, elem_kind: 
 pub export fn tsfg_rt_scratch_span_len_h(handle: ?*anyopaque, span_h: u64) callconv(.c) u32 { return c_vb.scratchSpanLenH(handle, span_h); }
 pub export fn tsfg_rt_scratch_span_get_h(handle: ?*anyopaque, span_h: u64, idx: u32, out_val: ?*TsfgVal) callconv(.c) void { c_vb.scratchSpanGetH(handle, span_h, idx, out_val); }
 pub export fn tsfg_rt_scratch_span_set_h(handle: ?*anyopaque, span_h: u64, idx: u32, val: ?*const TsfgVal) callconv(.c) void { c_vb.scratchSpanSetH(handle, span_h, idx, val); }
+pub export fn tsfg_rt_scratch_span_bytes(handle: ?*anyopaque, span_h: u64, out_len: ?*u32) callconv(.c) ?[*]const u8 { return c_vb.scratchSpanBytes(handle, span_h, out_len); }
+pub export fn tsfg_rt_scratch_write_op(handle: ?*anyopaque, op_code: u32, span_h: u64, offset: u32, val: ?*const TsfgVal) callconv(.c) u32 { return c_vb.scratchWriteOp(handle, op_code, span_h, offset, val); }
 pub export fn tsfg_rt_vec_op(handle: ?*anyopaque, op_code: u32, args: ?[*]const TsfgVal, argc: u32, out_val: ?*TsfgVal) callconv(.c) void { c_vb.vecOp(handle, op_code, args, argc, out_val); }
 pub export fn tsfg_rt_vec_field_get(handle: ?*anyopaque, vec_kind: u32, field_idx: u32, vec_val: ?*const TsfgVal, out_val: ?*TsfgVal) callconv(.c) void { c_vb.vecFieldGet(handle, vec_kind, field_idx, vec_val, out_val); }
 pub export fn tsfg_rt_byte_view_new(handle: ?*anyopaque, view: ?*const TsfgVal, is_writer: u32, out_val: ?*TsfgVal) callconv(.c) void { c_vb.byteViewNew(handle, view, is_writer, out_val); }
@@ -495,6 +533,7 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .byte_view_release = &tsfg_rt_byte_view_release,
     .byte_op = &tsfg_rt_byte_op,
     .call_host_fn = &tsfg_rt_call_host_fn,
+    .scratch_write_op = &tsfg_rt_scratch_write_op,
 };
 
 // ============================================================================

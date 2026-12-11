@@ -180,6 +180,26 @@ uint16_t compileScratchOpExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, co
     fc.patchJump(brAfter, fc.curPc());
     return dst;
   }
+  if (int32_t wCode = scratchWriteOpCodeFromHir(e->op); wCode >= 0) {
+    uint16_t spanR = fc.allocReg();
+    uint16_t spanV = fc.compileExpr(e->receiver.get(), spanR);
+    if (spanV != spanR) fc.emit(OP_MOV, spanR, spanV, 0, 0, sp);
+
+    uint16_t offR = fc.allocReg();
+    uint16_t offV = fc.compileExpr(!e->args.empty() ? e->args[0].get() : nullptr, offR);
+    if (offV != offR) fc.emit(OP_MOV, offR, offV, 0, 0, sp);
+
+    uint16_t valR = fc.allocReg();
+    uint16_t valV = fc.compileExpr(e->args.size() >= 2 ? e->args[1].get() : nullptr, valR);
+    if (valV != valR) fc.emit(OP_MOV, valR, valV, 0, 0, sp);
+
+    uint16_t argBase = fc.allocContig(3);
+    fc.emit(OP_MOV, argBase + 0, spanR, 0, 0, sp);
+    fc.emit(OP_MOV, argBase + 1, offR, 0, 0, sp);
+    fc.emit(OP_MOV, argBase + 2, valR, 0, 0, sp);
+    fc.emit(OP_SCRATCH_WRITE, dst, argBase, 3, wCode, sp);
+    return dst;
+  }
 
   fc.error = "r05-bytecode-unsupported-expr: unknown scratch_op '" + e->op + "'";
   fc.emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);

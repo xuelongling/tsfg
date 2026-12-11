@@ -717,6 +717,8 @@ pub fn runAuditCommand(
             var has_runtime_exe = false;
             var has_vm_exe = false;
             var has_runtime_shared = false;
+            var has_runtime_h = false;
+            var has_val_helpers_h = false;
 
             var dir = try std.Io.Dir.cwd().openDir(io, abs_sd, .{ .iterate = true });
             defer dir.close(io);
@@ -738,6 +740,8 @@ pub fn runAuditCommand(
                 if (std.mem.eql(u8, base, "tsfg-runtime.exe") or std.mem.eql(u8, base, "tsfg-runtime")) has_runtime_exe = true;
                 if (std.mem.eql(u8, base, "tsfg-vm.exe") or std.mem.eql(u8, base, "tsfg-vm")) has_vm_exe = true;
                 if (std.mem.eql(u8, base, "tsfg_runtime.dll") or std.mem.eql(u8, base, "libtsfg_runtime.so")) has_runtime_shared = true;
+                if (std.mem.eql(u8, base, "tsfg_runtime.h")) has_runtime_h = true;
+                if (std.mem.eql(u8, base, "tsfg_val_helpers.h")) has_val_helpers_h = true;
 
                 if (isForbiddenNodeArtifact(base, entry.path)) {
                     sdk_res.node_binaries += 1;
@@ -773,6 +777,9 @@ pub fn runAuditCommand(
                     sdk_res.missing_native_bins += 1;
                     try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk layout violation: missing required native binary '{s}'", .{req.label}));
                 }
+            }
+            if (has_runtime_h and !has_val_helpers_h) {
+                try violations.append(allocator, try allocator.dupe(u8, "sdk layout violation: include/tsfg_runtime.h present without include/tsfg_val_helpers.h"));
             }
         }
     }

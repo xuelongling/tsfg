@@ -39,6 +39,7 @@ enum VecKind : int32_t {
 };
 
 int32_t scratchElemKindFromType(llvm::StringRef t);
+int32_t scratchWriteOpCodeFromHir(llvm::StringRef op);
 int32_t vecKindFromType(llvm::StringRef t);
 int32_t vecOpCodeFromHir(llvm::StringRef op, llvm::StringRef ownerType);
 int32_t byteOpCodeFromHir(llvm::StringRef op);

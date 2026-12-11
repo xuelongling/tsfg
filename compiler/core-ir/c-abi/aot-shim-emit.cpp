@@ -27,8 +27,10 @@ namespace {
 
 constexpr const char *kShimCpuBaseline = "x86-64-v2";
 constexpr const char *kShimFeaturesV2 = "-avx,-avx2,-avx512f,-fma,-fma4";
-constexpr uint32_t kHostApiFnCount = 98u;
-constexpr uint32_t kHostApiStructSize = 8u + kHostApiFnCount * 8u; // 792 bytes
+constexpr uint32_t kHostApiFnCount = 99u;
+constexpr uint32_t kHostApiStructSize = 8u + kHostApiFnCount * 8u; // 800 bytes
+constexpr uint32_t kHotModuleDescMagic = 0x54534647u; // 'TSFG'
+constexpr uint32_t kHotModuleDescVersion = 1u;
 
 struct ShimExport {
   std::string name;
@@ -75,11 +77,11 @@ uint32_t computeTotalGlobals(const HirProgram &prog) {
   return count;
 }
 
-void markExported(llvm::Function *fn, bool isWin64) {
+void markExported(llvm::GlobalValue *gv, bool isWin64) {
   if (isWin64) {
-    fn->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+    gv->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
   } else {
-    fn->setVisibility(llvm::GlobalValue::DefaultVisibility);
+    gv->setVisibility(llvm::GlobalValue::DefaultVisibility);
   }
 }
 
@@ -279,8 +281,17 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
   }
 
   // Exported hot wrappers: tsfg_hot_export_<safeSym> -> tsfg_hot_<safeSym>
+  // Plus exported `tsfg_hot_module_desc` metadata table (`TsfgHotModuleDesc`, 32B, align 8).
   auto *hotFnTy = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, false);
-  for (const auto &ex : collectShimExports(prog, opts.emitOnlyFnIds)) {
+  auto *exportEntryTy = llvm::StructType::create(ctx, {ptrTy, ptrTy}, "TsfgHotExportEntry");
+  auto *moduleDescTy =
+      llvm::StructType::create(ctx, {i32Ty, i32Ty, i32Ty, i32Ty, ptrTy, ptrTy}, "TsfgHotModuleDesc");
+
+  std::vector<llvm::Constant *> descExportEntries;
+  const auto shimExports = collectShimExports(prog, opts.emitOnlyFnIds);
+  descExportEntries.reserve(shimExports.size());
+  for (size_t ei = 0; ei < shimExports.size(); ++ei) {
+    const auto &ex = shimExports[ei];
     auto *targetFn = llvm::Function::Create(hotFnTy, llvm::Function::ExternalLinkage, ex.hotSym, &mod);
     auto *wrap = llvm::Function::Create(hotFnTy, llvm::Function::ExternalLinkage,
                                         "tsfg_hot_export_" + ex.safeSym, &mod);
@@ -289,7 +300,64 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
     llvm::Value *rv = b.CreateCall(targetFn, {wrap->getArg(0), wrap->getArg(1), wrap->getArg(2),
                                               wrap->getArg(3), wrap->getArg(4)});
     b.CreateRet(rv);
+
+    auto *nameData = llvm::ConstantDataArray::getString(ctx, ex.name, /*AddNull=*/true);
+    auto *nameGv = new llvm::GlobalVariable(
+        mod, nameData->getType(), /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+        nameData, ".tsfg_exp_name_" + std::to_string(ei));
+    nameGv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    descExportEntries.push_back(llvm::ConstantStruct::get(exportEntryTy, {nameGv, wrap}));
   }
+
+  std::set<std::string> emitFilter(opts.emitOnlyFnIds.begin(), opts.emitOnlyFnIds.end());
+  std::vector<llvm::Constant *> descInitFns;
+  for (const auto &initId : prog.initOrder) {
+    auto fit = prog.fnIndexById.find(initId);
+    if (fit == prog.fnIndexById.end()) continue;
+    const auto &hf = prog.functions[fit->second];
+    if (hf.kind == "gpu_kernel" || hf.body.empty()) continue;
+    if (!emitFilter.empty() && !emitFilter.count(hf.id) && !emitFilter.count(hf.name) &&
+        !emitFilter.count(std::to_string(fit->second))) {
+      continue;
+    }
+    std::string initSym = "tsfg_hot_fn_" + std::to_string(fit->second);
+    llvm::Function *initFn = mod.getFunction(initSym);
+    if (!initFn) {
+      initFn = llvm::Function::Create(hotFnTy, llvm::Function::ExternalLinkage, initSym, &mod);
+    }
+    descInitFns.push_back(initFn);
+  }
+
+  llvm::Constant *exportsTablePtr = cNull();
+  if (!descExportEntries.empty()) {
+    auto *expArrTy = llvm::ArrayType::get(exportEntryTy, descExportEntries.size());
+    auto *expArrGv = new llvm::GlobalVariable(
+        mod, expArrTy, /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantArray::get(expArrTy, descExportEntries), "g_tsfg_hot_exports");
+    expArrGv->setAlignment(llvm::Align(8));
+    exportsTablePtr = expArrGv;
+  }
+
+  llvm::Constant *initsTablePtr = cNull();
+  if (!descInitFns.empty()) {
+    auto *initArrTy = llvm::ArrayType::get(ptrTy, descInitFns.size());
+    auto *initArrGv = new llvm::GlobalVariable(
+        mod, initArrTy, /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantArray::get(initArrTy, descInitFns), "g_tsfg_hot_inits");
+    initArrGv->setAlignment(llvm::Align(8));
+    initsTablePtr = initArrGv;
+  }
+
+  auto *descInit = llvm::ConstantStruct::get(
+      moduleDescTy,
+      {cI32(kHotModuleDescMagic), cI32(kHotModuleDescVersion),
+       cI32(static_cast<int64_t>(descExportEntries.size())),
+       cI32(static_cast<int64_t>(descInitFns.size())), exportsTablePtr, initsTablePtr});
+  auto *descGv = new llvm::GlobalVariable(
+      mod, moduleDescTy, /*isConstant=*/true, llvm::GlobalValue::ExternalLinkage,
+      descInit, "tsfg_hot_module_desc");
+  descGv->setAlignment(llvm::Align(8));
+  markExported(descGv, isWin64);
 
   // Helper: load function pointer at slot `slotIdx` (0..97) from g_host_api.
   auto loadHostFn = [&](llvm::IRBuilder<> &b, llvm::Value *api, uint32_t slotIdx) -> llvm::Value * {
@@ -330,7 +398,7 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
     }
   };
 
-  // Standard forwarding thunks matching TsfgHostApi slots 0..97!
+  // Standard forwarding thunks matching TsfgHostApi slots 0..98!
   emitForward("tsfg_rt_reset_call", 0, voidTy, {ptrTy, i64Ty, i32Ty});
   emitForward("tsfg_rt_get_fuel", 1, i64Ty, {ptrTy});
   emitForward("tsfg_rt_fuel_step", 2, i32Ty, {ptrTy, i32Ty});
@@ -401,6 +469,7 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
   emitForward("tsfg_rt_byte_view_release", 95, voidTy, {ptrTy, ptrTy});
   emitForward("tsfg_rt_byte_op", 96, voidTy, {ptrTy, i32Ty, ptrTy, ptrTy, ptrTy});
   emitForward("tsfg_rt_call_host_fn", 97, i32Ty, {ptrTy, ptrTy, i64Ty, ptrTy, i32Ty, ptrTy}, false, 13);
+  emitForward("tsfg_rt_scratch_write_op", 98, i32Ty, {ptrTy, i32Ty, i64Ty, i32Ty, ptrTy});
 
   // ABI-sensitive TsfgVal by-value / sret forwarding thunks:
   if (isWin64) {

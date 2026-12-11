@@ -292,7 +292,7 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint
     errOut = "[unified-bc-verify] function '" + fn.name + "' register count out of bounds: " + std::to_string(fn.regCount);
     return false;
   }
-  const uint8_t maxOp = (wireVer >= 3) ? 172 : 105;
+  const uint8_t maxOp = (wireVer >= 3) ? 173 : 105;
   const uint32_t n = static_cast<uint32_t>(fn.ops.size());
   for (uint32_t pc = 0; pc < n; ++pc) {
     const auto &ins = fn.ops[pc];
@@ -325,6 +325,13 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint
       }
       if (static_cast<uint32_t>(ins.a) + static_cast<uint32_t>(ins.b) > fn.regCount) {
         errOut = "[unified-bc-verify] function '" + fn.name + "' call_host arg range exceeds regCount at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+    if (ins.op == OP_SCRATCH_WRITE) {
+      if (ins.imm32 < 0 || ins.imm32 > 6 || ins.b != 3 ||
+          static_cast<uint32_t>(ins.a) + 3u > fn.regCount) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid scratch_write at pc=" + std::to_string(pc);
         return false;
       }
     }

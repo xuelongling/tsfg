@@ -53,7 +53,7 @@ const Cursor = struct {
 fn isDiskOpcode(raw: u8, ver: u32) bool {
     if (ver >= VERSION_V3) {
         return switch (raw) {
-            0...7, 10...172 => true,
+            0...7, 10...173 => true,
             else => false,
         };
     }
@@ -544,7 +544,12 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                     if (ins.a >= reg_count) return error.InvalidRegister;
                     if (ins.dst != 0xFFFF and ins.dst >= reg_count) return error.InvalidRegister;
                     if (ins.b != 0xFFFF and ins.b >= reg_count) return error.InvalidRegister;
-                    if (ins.imm32 < 0 or ins.imm32 > 38) return error.InvalidOpcode;
+                    if (ins.imm32 < 0 or ins.imm32 > 40) return error.InvalidOpcode;
+                },
+                .scratch_write => {
+                    if (ins.dst >= reg_count) return error.InvalidRegister;
+                    if (ins.b != 3 or @as(u32, ins.a) + 3 > reg_count) return error.InvalidRegister;
+                    if (ins.imm32 < 0 or ins.imm32 > 6) return error.InvalidOpcode;
                 },
                 .mov,
                 .neg_i32,

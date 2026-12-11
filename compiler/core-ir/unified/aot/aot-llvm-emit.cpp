@@ -262,6 +262,15 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
         {"captureLayoutHash", hf.captureLayoutHash},
     };
   }
+  llvm::json::Array initFnSyms;
+  for (const auto &initId : prog.initOrder) {
+    auto fit = prog.fnIndexById.find(initId);
+    if (fit == prog.fnIndexById.end()) continue;
+    if (prog.functions[fit->second].body.empty()) continue;
+    if (!shouldEmitFn(static_cast<uint32_t>(fit->second))) continue;
+    auto sit = fnSymById.find(initId);
+    if (sit != fnSymById.end()) initFnSyms.push_back(sit->second);
+  }
   out.metadata = llvm::json::Object{
       {"family", "tsfg.unified-aot-meta"},
       {"targetTriple", opts.targetTriple},
@@ -275,6 +284,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
       {"totalFunctionCount", static_cast<int64_t>(prog.functions.size())},
       {"emittedFnIndices", std::move(emittedFnIndices)},
       {"emittedFnIds", std::move(emittedFnIds)},
+      {"initFnSyms", std::move(initFnSyms)},
       {"exports", std::move(exportsObj)},
   };
 

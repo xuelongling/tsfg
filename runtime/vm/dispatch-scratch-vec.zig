@@ -185,6 +185,29 @@ pub fn execScratchVecOp(
             }
             pc.* += 1;
         },
+        .scratch_write => {
+            const span_v = regs[ins.a];
+            if (span_v.tag != .scratch_span) {
+                self.setTrap("r01-t-invalid-handle", "r01-scratch", span);
+                return TypedVal.undef();
+            }
+            const off_i = regs[ins.a + 1].asI64();
+            if (off_i < 0 or off_i > 0xFFFF_FFFF) {
+                self.setTrap("r01-t-bounds", "r01-scratch", span);
+                return TypedVal.undef();
+            }
+            const ret_u32 = binary_codec.evalScratchWriteOp(
+                self.rt,
+                @bitCast(ins.imm32),
+                span_v.payload,
+                @intCast(off_i),
+                regs[ins.a + 2].toTsfgVal(),
+            ) catch |err| {
+                return trapFromRuntimeErr(self, err, "r01-scratch", span);
+            };
+            regs[ins.dst] = TypedVal.fromU32(ret_u32);
+            pc.* += 1;
+        },
         else => unreachable,
     }
     return null;

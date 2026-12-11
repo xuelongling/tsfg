@@ -110,6 +110,26 @@ pub fn scratchSpanSetH(handle: ?*anyopaque, span_h: u64, idx: u32, val_ptr: ?*co
     };
 }
 
+pub fn scratchSpanBytes(handle: ?*anyopaque, span_h: u64, out_len: ?*u32) ?[*]const u8 {
+    if (out_len) |lp| lp.* = 0;
+    const eng = unwrapEngine(handle) orelse return null;
+    const arena = eng.rt.activeArena();
+    const meta = arena.validateScratchHandle(span_h) catch return null;
+    if (meta.elem_kind != values.SCRATCH_ELEM_U8) return null;
+    if (out_len) |lp| lp.* = meta.len;
+    return arena.buf.ptr + @as(usize, meta.byte_offset);
+}
+
+pub fn scratchWriteOp(handle: ?*anyopaque, op_code: u32, span_h: u64, offset: u32, val_ptr: ?*const TsfgVal) u32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const val = if (val_ptr) |vp| vp.* else TsfgVal.undef();
+    return binary_codec.evalScratchWriteOp(eng.rt, op_code, span_h, offset, val) catch |err| {
+        eng.aot.setTrap(mapRuntimeErrToTrap(err));
+        return 0;
+    };
+}
+
 pub fn vecOp(handle: ?*anyopaque, op_code: u32, args_ptr: ?[*]const TsfgVal, argc: u32, out_val: ?*TsfgVal) void {
     const eng = unwrapEngine(handle) orelse return;
     if (out_val) |o| o.* = TsfgVal.undef();

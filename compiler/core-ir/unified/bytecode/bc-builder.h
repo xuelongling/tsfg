@@ -18,7 +18,7 @@
 
 namespace tsfg::unified::bc {
 
-// Exact TSFGR05B opcodes (v1/v2: 0..105, v3: 106..172).
+// Exact TSFGR05B opcodes (v1/v2: 0..105, v3: 106..173).
 enum Op : uint8_t {
   OP_NOP = 0,
   OP_FUEL = 1,
@@ -138,7 +138,7 @@ enum Op : uint8_t {
   OP_INT_WRAP = 104,
   OP_REM_DYN = 105,
 
-  // --- v3 opcodes (106..172) ---
+  // --- v3 opcodes (106..173) ---
   OP_CALL_HOT = 106,
   OP_CALL_VTABLE = 107,
   OP_ENV_NEW = 108,
@@ -206,6 +206,7 @@ enum Op : uint8_t {
   OP_BYTE_VIEW_RELEASE = 170,
   OP_BYTE_OP = 171,
   OP_CALL_HOST = 172,
+  OP_SCRATCH_WRITE = 173,
 };
 
 struct RawOp {

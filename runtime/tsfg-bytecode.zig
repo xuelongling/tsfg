@@ -351,8 +351,9 @@ pub const Op = enum(u8) {
     vec_field_get = 168, // dst, a=vec_reg, b=field_idx(0..3), imm32=vec_kind(0..4)
     byte_view_new = 169, // dst=byte_reader|byte_writer, a=view_reg, b=is_writer(0|1)
     byte_view_release = 170, // a=cursor_reg
-    byte_op = 171, // dst(or 0xFFFF), a=cursor_reg, b=arg_reg(or 0xFFFF), imm32=byte_op_code(0..38)
+    byte_op = 171, // dst(or 0xFFFF), a=cursor_reg, b=arg_reg(or 0xFFFF), imm32=byte_op_code(0..40)
     call_host = 172, // dst=ret_reg, a=arg_base, b=argc, imm32=const_pool_str idx (host fn name)
+    scratch_write = 173, // dst=ret_u32_reg, a=arg_base([span, offset, val]), b=3, imm32=scratch_write_op(0..6)
 
     // --- Internal-only predecoded superinstructions (NEVER serialized on disk!) ---
     super_add_i32_imm = 200, // fused: const_i32 + add_i32 [+ mov] (dst = a +% imm32)

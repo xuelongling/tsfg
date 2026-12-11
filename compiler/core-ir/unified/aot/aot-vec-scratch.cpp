@@ -59,6 +59,7 @@ void declareScratchVecRuntimeSymbols(MlirModuleBuilder &mb) {
   mb.declareExtern("tsfg_rt_scratch_span_len_h", mb.i32Ty, {mb.ptrTy, mb.i64Ty});
   mb.declareExtern("tsfg_rt_scratch_span_get_h", mb.voidTy, {mb.ptrTy, mb.i64Ty, mb.i32Ty, mb.ptrTy});
   mb.declareExtern("tsfg_rt_scratch_span_set_h", mb.voidTy, {mb.ptrTy, mb.i64Ty, mb.i32Ty, mb.ptrTy});
+  mb.declareExtern("tsfg_rt_scratch_write_op", mb.i32Ty, {mb.ptrTy, mb.i32Ty, mb.i64Ty, mb.i32Ty, mb.ptrTy});
   mb.declareExtern("tsfg_rt_vec_op", mb.voidTy, {mb.ptrTy, mb.i32Ty, mb.ptrTy, mb.i32Ty, mb.ptrTy});
   mb.declareExtern("tsfg_rt_vec_field_get", mb.voidTy, {mb.ptrTy, mb.i32Ty, mb.i32Ty, mb.ptrTy, mb.ptrTy});
   mb.declareExtern("tsfg_rt_byte_view_new", mb.voidTy, {mb.ptrTy, mb.ptrTy, mb.i32Ty, mb.ptrTy});
@@ -265,6 +266,26 @@ BoxedVal lowerScratchOpExpr(FnLowerer &fl, const HirExpr *e) {
     emitScratchUnwindBlock(fl, excBlk, markSlot);
     mb.b.setInsertionPointToStart(afterBlk);
     return fl.loadSlot(resSlot);
+  }
+  if (int32_t wCode = scratchWriteOpCodeFromHir(e->op); wCode >= 0) {
+    BoxedVal spanVal = fl.lowerExpr(e->receiver.get());
+    if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    auto spanSlot = fl.rootVal(spanVal, e->receiver ? e->receiver->type : "ScratchSpan<u8>");
+
+    BoxedVal offVal = fl.lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr);
+    if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    auto offSlot = fl.rootVal(offVal, (!e->args.empty() && e->args[0]) ? e->args[0]->type : "u32");
+
+    BoxedVal valVal = fl.lowerExpr(e->args.size() >= 2 ? e->args[1].get() : nullptr);
+    if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    auto valSlot = fl.rootVal(valVal, (e->args.size() >= 2 && e->args[1]) ? e->args[1]->type : "");
+
+    auto off32 = emitValidateScratchU32(fl, fl.loadSlot(offSlot), RT_TRAP_BOUNDS);
+    mb.storeTsfgVal(fl.tmpValBuf, fl.loadSlot(valSlot));
+    auto res32 = mb.callRet("tsfg_rt_scratch_write_op", mb.i32Ty,
+                            {fl.engArg, mb.cI32(wCode), fl.loadSlot(spanSlot).pay, off32, fl.tmpValBuf});
+    fl.emitCheckTrapOrExc();
+    return {mb.cI16(TAG_U32), mb.i32ToPay(res32)};
   }
 
   mb.error = "[unified-mlir-unsupported-expr] unknown scratch_op '" + e->op + "'";

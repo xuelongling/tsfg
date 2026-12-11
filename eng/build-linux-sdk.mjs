@@ -97,6 +97,13 @@ const REQUIRED_HEADER_SYMBOLS = [
   'tsfg_ecs_cmd_queue_create',
 ];
 
+const REQUIRED_VAL_HELPERS_SYMBOLS = [
+  'tsfg_val_i32',
+  'tsfg_val_as_i32',
+  'tsfg_val_vec2f',
+  'ScopedShadowFrame',
+];
+
 const REQUIRED_PRELUDE_SYMBOLS = [
   'withScratch',
   'Vec2f',
@@ -116,7 +123,7 @@ Self-contained Linux x64 (\`linux-x86_64-gnu\`, baseline \`x86-64-v2\`, Debian 1
 
 - \`bin/\` — \`tsfgc\`, \`tsfg-frontend\`, \`libtsfg_core_ir.so\`, \`tsfg-runtime\`, \`tsfg-vm\`
 - \`lib/\` — \`libtsfg_runtime.a\`, \`libtsfg_runtime.so\`
-- \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header, \`tsfg_core_ir.h\` compiler toolchain embedding ABI header
+- \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header, \`tsfg_val_helpers.h\` C99/C++ TsfgVal & ScopedShadowFrame helpers, \`tsfg_core_ir.h\` compiler toolchain embedding ABI header
 - \`stdlib/\` — \`tsfg-prelude.d.ts\` built-in language type & marker declarations
 - \`tooling/vscode-tsfg/\` — VS Code extension (native \`tsfgc lsp\` / \`tsfgc dap\` over stdio)
 - \`contracts/\` — registered contract schemas and specifications
@@ -452,6 +459,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     cp(bins.runtimeLib, path.join(sdkDir, 'lib', 'libtsfg_runtime.a')),
     cp(bins.runtimeSo, path.join(sdkDir, 'lib', 'libtsfg_runtime.so')),
     cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(sdkDir, 'include', 'tsfg_runtime.h')),
+    cp(path.join(REPO_ROOT, 'include', 'tsfg_val_helpers.h'), path.join(sdkDir, 'include', 'tsfg_val_helpers.h')),
     cp(compiler.coreIrHeader, path.join(sdkDir, 'include', 'tsfg_core_ir.h')),
     cp(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts')),
     cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE')),
@@ -475,6 +483,12 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   for (const sym of REQUIRED_HEADER_SYMBOLS) {
     if (!stagedHeaderText.includes(sym)) {
       throw new Error(`linux-sdk: staged include/tsfg_runtime.h missing required symbol: ${sym}`);
+    }
+  }
+  const stagedValHelpersText = await readFile(path.join(sdkDir, 'include', 'tsfg_val_helpers.h'), 'utf8');
+  for (const sym of REQUIRED_VAL_HELPERS_SYMBOLS) {
+    if (!stagedValHelpersText.includes(sym)) {
+      throw new Error(`linux-sdk: staged include/tsfg_val_helpers.h missing required symbol: ${sym}`);
     }
   }
   const stagedCoreIrHeaderText = await readFile(path.join(sdkDir, 'include', 'tsfg_core_ir.h'), 'utf8');

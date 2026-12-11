@@ -12,6 +12,7 @@ const aot_mod = @import("aot-linker.zig");
 const pkg_mod = @import("pkg-manager.zig");
 const pkg_deps = @import("pkg-deps.zig");
 const init_bench_trace = @import("cmd-init-bench-trace.zig");
+const bindgen_mod = @import("bindgen.zig");
 const audit_mod = @import("cmd-release-audit.zig");
 const dap_proto = @import("dap/dap-protocol.zig");
 const dap_server = @import("dap/dap-server.zig");
@@ -731,4 +732,114 @@ test "pkg-tmeta-policy projects ECS components/queries and enforces effectPolici
     try std.testing.expect(err_opt != null);
     defer alloc.free(err_opt.?);
     try std.testing.expect(std.mem.indexOf(u8, err_opt.?, "r03-effect-no-alloc") != null);
+}
+
+test "bindgen CLI parsing, TS/DTS parser (constants, enums, decorators, 20 host fns), and C++/C codegen" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // CLI args parsing
+    const bg_help = try args_mod.parseArgs(a, &.{ "bindgen", "--help" });
+    try std.testing.expect(bg_help == .help and bg_help.help.exit_code == 0);
+    try std.testing.expect(std.mem.indexOf(u8, args_mod.HELP_TEXT, "bindgen") != null);
+
+    const bg_bad = try args_mod.parseArgs(a, &.{ "bindgen", "--lang", "rust", "--input", "a.ts", "--output", "a.h" });
+    try std.testing.expect(bg_bad == .usage_error);
+
+    const bg_ok = try args_mod.parseArgs(a, &.{
+        "bindgen", "--lang", "cpp", "--input", "host.ts", "--output", "host_bindings.hpp",
+        "--namespace", "dong::script", "--class", "DongHostBindings", "--prefix", "dong",
+    });
+    try std.testing.expect(bg_ok == .bindgen);
+    try std.testing.expectEqualStrings("cpp", bg_ok.bindgen.lang);
+    try std.testing.expectEqualStrings("dong::script", bg_ok.bindgen.namespace.?);
+    try std.testing.expectEqualStrings("DongHostBindings", bg_ok.bindgen.class_name.?);
+    try std.testing.expectEqualStrings("dong", bg_ok.bindgen.prefix.?);
+
+    // Full host.ts fixture with comments, decorators, constants, enums, declare functions, and body code
+    const src =
+        \\// SPDX-License-Identifier: MIT
+        \\/* Multi-line comment:
+        \\   declare function ignored_in_comment(): void;
+        \\*/
+        \\export const CMD_DOM_SET_TEXT: u8 = 0x01;
+        \\export const NEG_SENTINEL: i32 = -42;
+        \\export const SCALE_FACTOR: f32 = 1.5;
+        \\export const ENABLE_FAST: bool = true;
+        \\export enum EventKind {
+        \\  Click = 1,
+        \\  KeyDown,
+        \\  Custom = 0x20,
+        \\}
+        \\declare function dong_host_get_view(name: string): u32;
+        \\declare function dong_host_query_selector_all(viewId: u32, rootId: u64, sel: string, outIds: u64[]): u32;
+        \\declare function dong_host_get_str_prop(viewId: u32, nodeId: u64, propKind: u32, key: string): string;
+        \\declare function dong_host_measure_text(viewId: u32, text: string, fontSize: f32, maxWidth: f32): Vec2f;
+        \\declare function dong_host_flush_cmds(viewId: u32, buf: u8[], byteLen: u32): u32;
+        \\declare function dong_host_flush_scratch(viewId: u32, buf: ReadScratchSpan<u8>, byteLen: u32): u32;
+        \\declare function dong_host_timer_set(viewId: u32, timerId: u32, delayMs: f64, repeat: bool): void;
+        \\
+        \\const INTERNAL_ONLY: u32 = 999;
+        \\let gCmdBuf: u8[] = [];
+        \\@no_alloc
+        \\@no_gc
+        \\export function hostFlushScratch(viewId: u32, buf: ReadScratchSpan<u8>, byteLen: u32): u32 {
+        \\  const s = "declare function fake_in_string(): void;";
+        \\  return dong_host_flush_scratch(viewId, buf, byteLen);
+        \\}
+    ;
+
+    const alloc = std.testing.allocator;
+    var spec = switch (try bindgen_mod.parseHostSourceAlloc(alloc, src)) {
+        .ok => |s| s,
+        .err => |e| {
+            alloc.free(e);
+            return error.UnexpectedParseError;
+        },
+    };
+    defer spec.deinit();
+
+    try std.testing.expectEqual(@as(usize, 4), spec.consts.len);
+    try std.testing.expectEqualStrings("CMD_DOM_SET_TEXT", spec.consts[0].name);
+    try std.testing.expectEqualStrings("NEG_SENTINEL", spec.consts[1].name);
+    try std.testing.expect(spec.consts[1].is_negative);
+    try std.testing.expectEqual(@as(usize, 1), spec.enums.len);
+    try std.testing.expectEqual(@as(usize, 3), spec.enums[0].members.len);
+    try std.testing.expectEqual(@as(i64, 2), spec.enums[0].members[1].value);
+    try std.testing.expectEqual(@as(i64, 0x20), spec.enums[0].members[2].value);
+    try std.testing.expectEqual(@as(usize, 7), spec.functions.len);
+    try std.testing.expectEqual(bindgen_mod.HostType.vec2f, spec.functions[3].ret);
+    try std.testing.expectEqual(bindgen_mod.HostType.arr_u8, spec.functions[4].params[1].ty);
+    try std.testing.expectEqual(bindgen_mod.HostType.read_scratch_span_u8, spec.functions[5].params[1].ty);
+
+    // C++ codegen verification
+    const cpp = try bindgen_mod.generateCppHeaderAlloc(alloc, &spec, "host.ts", "dong::script", "DongHostBindings");
+    defer alloc.free(cpp);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "#include \"tsfg_val_helpers.h\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "namespace dong {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "namespace script {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "constexpr uint8_t CMD_DOM_SET_TEXT = 0x01u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "constexpr int32_t NEG_SENTINEL = -42;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "constexpr float SCALE_FACTOR = 1.5f;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "constexpr bool ENABLE_FAST = true;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "struct DongHostBindings") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "kFunctionCount = 7u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_engine_get_user_data(eng)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_string_copy_utf8_lossy") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_alloc_string_utf8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_scratch_span_bytes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_byte_array_data") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_array_copy_u8") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_register_host_fn(eng, \"dong_host_flush_scratch\", &trampoline_dong_host_flush_scratch)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "ignored_in_comment") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "fake_in_string") == null);
+
+    // C99 codegen verification
+    const c_hdr = try bindgen_mod.generateCHeaderAlloc(alloc, &spec, "host.ts", "dong");
+    defer alloc.free(c_hdr);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "typedef struct DongHostVtable") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "dong_register_host_vtable(TsfgEngineHandle eng, const DongHostVtable* vt)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "#define DONG_HOST_FN_COUNT 7u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "EventKind_Custom = 0x20") != null);
 }
