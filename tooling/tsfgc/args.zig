@@ -10,7 +10,8 @@ pub const HELP_TEXT =
     "  init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n" ++
     "  check <file.ts> [--entry <fn>] [--json] [--timings]\n" ++
     "  build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|...] [--mode exe|dll|so|hot-dll|hot-so|obj] [--target windows-x86_64-msvc|linux-x86_64-gnu] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n" ++
-    "  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N] [--json]\n" ++
+    "  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--collect-profile <path.tprof>] [--emit-profile <path.tprof>] [--pgo-profile <path.tprof>] [--breakpoint-pc N] [--json]\n" ++
+    "  optimize-tbc <in.tbc> --profile <in.tprof> -o <out.tbc> [--allow-stale-profile] [--min-hot-count N] [--no-inline] [--no-macros] [--no-reg-compact] [--json]\n" ++
     "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|obj] [--emit tbc,hot-dll|tbc,hot-so|...] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n" ++
     "    AOT modes: exe (standalone binary), dll/so (standalone private runtime), hot-dll/hot-so (shared host TsfgEngineHandle via tsfg_hot_bind_host_api), obj (unlinked object)\n" ++
     "  pkg <build|pack|verify|info> [target] [--out <path>] [--abi-hash <hash>] [--contract-set-id <id>]\n" ++
@@ -69,9 +70,23 @@ pub const RunOpts = struct {
     fuel: ?u64 = null,
     unfused: bool = false,
     profile_trace: ?[]const u8 = null,
+    emit_profile: ?[]const u8 = null,
+    pgo_profile: ?[]const u8 = null,
     breakpoint_pc: ?u32 = null,
     json: bool = true,
     timings: bool = false,
+};
+
+pub const OptimizeTbcOpts = struct {
+    input_tbc: []const u8,
+    profile_path: []const u8,
+    out_path: []const u8,
+    allow_stale_profile: bool = false,
+    min_hot_count: u64 = 4,
+    no_inline: bool = false,
+    no_macros: bool = false,
+    no_reg_compact: bool = false,
+    json: bool = false,
 };
 
 pub const AotOpts = struct {
@@ -180,6 +195,7 @@ pub const Command = union(enum) {
     check: CheckOpts,
     build: BuildOpts,
     run: RunOpts,
+    optimize_tbc: OptimizeTbcOpts,
     aot: AotOpts,
     pkg: PkgOpts,
     bench: BenchOpts,
@@ -220,7 +236,8 @@ pub fn subcommandHelp(cmd: []const u8) []const u8 {
     if (std.mem.eql(u8, cmd, "init")) return "Usage: tsfgc init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n";
     if (std.mem.eql(u8, cmd, "check")) return "Usage: tsfgc check <file.ts> [--entry <fn>] [--json] [--timings]\n";
     if (std.mem.eql(u8, cmd, "build")) return "Usage: tsfgc build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|...] [--mode exe|dll|so|hot-dll|hot-so|obj] [--target windows-x86_64-msvc|linux-x86_64-gnu] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n";
-    if (std.mem.eql(u8, cmd, "run")) return "Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N] [--json]\n";
+    if (std.mem.eql(u8, cmd, "run")) return "Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--collect-profile <path.tprof>] [--emit-profile <path.tprof>] [--pgo-profile <path.tprof>] [--breakpoint-pc N] [--json]\n";
+    if (std.mem.eql(u8, cmd, "optimize-tbc") or std.mem.eql(u8, cmd, "optimize-bytecode")) return "Usage: tsfgc optimize-tbc <in.tbc> --profile <in.tprof> -o <out.tbc> [--allow-stale-profile] [--min-hot-count N] [--no-inline] [--no-macros] [--no-reg-compact] [--json]\n";
     if (std.mem.eql(u8, cmd, "aot")) return "Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|obj] [--emit tbc,hot-dll|tbc,hot-so|...] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n  Modes: exe = standalone executable, dll/so = standalone private runtime library, hot-dll/hot-so = host-shared runtime module (exports tsfg_hot_bind_host_api), obj = unlinked object file\n";
     if (std.mem.eql(u8, cmd, "pkg")) return "Usage: tsfgc pkg <build|pack|verify|info> [target] [--out <path>] [--abi-hash <hash>] [--contract-set-id <id>]\n";
     if (std.mem.eql(u8, cmd, "bench")) return "Usage: tsfgc bench [filter|file.ts|dir] [--compiler-incremental] [--json] [--report <path>] [--iters N] [--warmup W]\n";
@@ -256,6 +273,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
     if (std.mem.eql(u8, sub, "check")) return parseCheck(arena, raw_args);
     if (std.mem.eql(u8, sub, "build")) return parseBuild(arena, raw_args);
     if (std.mem.eql(u8, sub, "run")) return parseRun(arena, raw_args);
+    if (std.mem.eql(u8, sub, "optimize-tbc") or std.mem.eql(u8, sub, "optimize-bytecode")) return subcmds.parseOptimizeTbc(arena, raw_args);
     if (std.mem.eql(u8, sub, "aot")) return subcmds.parseAot(arena, raw_args);
     if (std.mem.eql(u8, sub, "pkg")) return subcmds.parsePkg(arena, raw_args);
     if (std.mem.eql(u8, sub, "bench")) return subcmds.parseBench(arena, raw_args);
@@ -268,7 +286,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
     if (!std.mem.startsWith(u8, sub, "-")) {
         return .{ .usage_error = try std.fmt.allocPrint(
             arena,
-            "tsfgc usage: unknown command '{s}'. Available commands: init, check, build, run, aot, pkg, bench, trace, inspect, lsp, dap, watch, service, bindgen, audit, version, help",
+            "tsfgc usage: unknown command '{s}'. Available commands: init, check, build, run, optimize-tbc, aot, pkg, bench, trace, inspect, lsp, dap, watch, service, bindgen, audit, version, help",
             .{sub},
         ) };
     }
@@ -594,6 +612,28 @@ fn parseRun(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
                 },
                 .err => |e| return .{ .usage_error = e },
             }
+        } else if (std.mem.eql(u8, a, "--collect-profile") or std.mem.eql(u8, a, "--emit-profile")) {
+            switch (try requireVal(arena, "run", raw_args, i)) {
+                .val => |v| {
+                    opts.emit_profile = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.startsWith(u8, a, "--collect-profile=")) {
+            opts.emit_profile = a[18..];
+        } else if (std.mem.startsWith(u8, a, "--emit-profile=")) {
+            opts.emit_profile = a[15..];
+        } else if (std.mem.eql(u8, a, "--pgo-profile")) {
+            switch (try requireVal(arena, "run", raw_args, i)) {
+                .val => |v| {
+                    opts.pgo_profile = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.startsWith(u8, a, "--pgo-profile=")) {
+            opts.pgo_profile = a[14..];
         } else if (std.mem.eql(u8, a, "--breakpoint-pc")) {
             switch (try requireVal(arena, "run", raw_args, i)) {
                 .val => |v| {

@@ -10,6 +10,7 @@ const fe_mod = @import("frontend-client.zig");
 const core_mod = @import("core-ir-bridge.zig");
 const inspector = @import("dap/vm-inspector.zig");
 const pkg_mod = @import("pkg-manager.zig");
+const optimize_tbc = @import("cmd-optimize-tbc.zig");
 
 pub const ArgValidationResult = union(enum) {
     ok: [][]u8,
@@ -399,6 +400,11 @@ pub const InProcessRunOutcome = struct {
     instructions: u64,
 };
 
+pub const RunPgoOpts = struct {
+    emit_profile: ?[]const u8 = null,
+    pgo_profile: ?[]const u8 = null,
+};
+
 pub fn executeBytecodeInProcess(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -414,7 +420,64 @@ pub fn executeBytecodeInProcess(
     profile_trace_path: ?[]const u8,
     timings_opt: ?ju.StageTimingsNs,
 ) !InProcessRunOutcome {
-    var mod = rt.bytecode.verifyAndPredecode(allocator, tbc_bytes, null) catch |err| {
+    return executeBytecodeInProcessWithPgo(
+        allocator,
+        io,
+        tbc_bytes,
+        entry,
+        init_fn_indices_hint,
+        entry_fn_idx_hint,
+        raw_args,
+        param_types_opt,
+        fuel,
+        unfused,
+        breakpoint_pc,
+        profile_trace_path,
+        timings_opt,
+        .{},
+    );
+}
+
+pub fn executeBytecodeInProcessWithPgo(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    tbc_bytes: []const u8,
+    entry: []const u8,
+    init_fn_indices_hint: []const usize,
+    entry_fn_idx_hint: ?usize,
+    raw_args: []const []const u8,
+    param_types_opt: ?[]const []const u8,
+    fuel: u64,
+    unfused: bool,
+    breakpoint_pc: ?u32,
+    profile_trace_path: ?[]const u8,
+    timings_opt: ?ju.StageTimingsNs,
+    pgo_opts: RunPgoOpts,
+) !InProcessRunOutcome {
+    var owned_opt_res: ?optimize_tbc.OptimizeResult = null;
+    defer if (owned_opt_res) |*r| r.deinit();
+
+    var exec_tbc_bytes = tbc_bytes;
+    if (pgo_opts.pgo_profile) |pp| {
+        const abs_pp = try ju.resolvePathAlloc(allocator, io, pp);
+        defer allocator.free(abs_pp);
+        const prof_bytes = ju.readFileAlloc(allocator, io, abs_pp, rt.vm.profiler_pgo.MAX_TPROF_BYTES) catch |err| {
+            const msg = try std.fmt.allocPrint(allocator, "r05-pgo-profile:{s}\n", .{@errorName(err)});
+            defer allocator.free(msg);
+            try ju.writeStderr(io, msg);
+            return .{ .exit_code = 2, .result_json = try allocator.dupe(u8, ""), .status = .invalid_request, .val_tag = .@"undefined", .i32_val = 0, .u32_val = 0, .i64_val = 0, .u64_val = 0, .f32_bits = 0, .f64_bits = 0, .bool_val = false, .fuel_consumed = 0, .instructions = 0 };
+        };
+        defer allocator.free(prof_bytes);
+        owned_opt_res = optimize_tbc.optimizeTbcBytes(allocator, tbc_bytes, prof_bytes, .{}) catch |err| {
+            const msg = try std.fmt.allocPrint(allocator, "r05-pgo-optimize:{s}\n", .{@errorName(err)});
+            defer allocator.free(msg);
+            try ju.writeStderr(io, msg);
+            return .{ .exit_code = 2, .result_json = try allocator.dupe(u8, ""), .status = .invalid_request, .val_tag = .@"undefined", .i32_val = 0, .u32_val = 0, .i64_val = 0, .u64_val = 0, .f32_bits = 0, .f64_bits = 0, .bool_val = false, .fuel_consumed = 0, .instructions = 0 };
+        };
+        exec_tbc_bytes = owned_opt_res.?.bytes;
+    }
+
+    var mod = rt.bytecode.verifyAndPredecode(allocator, exec_tbc_bytes, null) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "r05-verify-reject:{s}\n", .{@errorName(err)});
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
@@ -547,6 +610,12 @@ pub fn executeBytecodeInProcess(
     };
     defer debug_hook.deinit(allocator);
 
+    var pgo_profiler_opt: ?rt.vm.PgoProfiler = if (pgo_opts.emit_profile != null)
+        try rt.vm.PgoProfiler.init(allocator, &mod)
+    else
+        null;
+    defer if (pgo_profiler_opt) |*p| p.deinit();
+
     var str_buf: std.ArrayListUnmanaged(u8) = .empty;
     defer str_buf.deinit(allocator);
     const gc_before = runtime.gc.next_id;
@@ -562,10 +631,23 @@ pub fn executeBytecodeInProcess(
             .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
             .use_superinstructions = !unfused,
             .debug_hook = if (breakpoint_pc != null) &debug_hook else null,
+            .pgo_profiler = if (pgo_profiler_opt) |*p| p else null,
         },
         &str_buf,
     );
     const gc_allocs = runtime.gc.next_id - gc_before;
+
+    var pgo_samples_written: u64 = 0;
+    if (pgo_opts.emit_profile) |ep| {
+        if (pgo_profiler_opt) |*p| {
+            const tprof_bytes = try p.encodeAlloc(allocator);
+            defer allocator.free(tprof_bytes);
+            const abs_ep = try ju.resolvePathAlloc(allocator, io, ep);
+            defer allocator.free(abs_ep);
+            try ju.writeFileBytes(io, abs_ep, tprof_bytes);
+            pgo_samples_written = p.total_samples;
+        }
+    }
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -611,6 +693,17 @@ pub fn executeBytecodeInProcess(
             ps.superinstructions_fused,
         },
     );
+
+    if (res.status != .ok) {
+        if (mod.lookupDebugLoc(res.fail_fn_idx, res.fail_pc)) |dloc| {
+            try out.appendSlice(allocator, ",\"trapFile\":");
+            try ju.appendJsonString(&out, allocator, dloc.file);
+            try out.print(allocator, ",\"trapLine\":{d},\"trapColumn\":{d}", .{ dloc.line, dloc.column });
+        }
+    }
+    if (pgo_opts.emit_profile != null) {
+        try out.print(allocator, ",\"pgoProfileSamples\":{d}", .{pgo_samples_written});
+    }
 
     if (breakpoint_pc != null) {
         try out.appendSlice(allocator, ",\"debugPauses\":[");
@@ -727,10 +820,14 @@ fn runRunCommandImpl(
     }
 
     const fuel = opts.fuel orelse 100_000;
+    const run_pgo_opts = RunPgoOpts{
+        .emit_profile = opts.emit_profile,
+        .pgo_profile = opts.pgo_profile,
+    };
     if (std.mem.endsWith(u8, abs_input, ".tbc")) {
         const bytes = try ju.readFileAlloc(allocator, io, abs_input, 8 * 1024 * 1024);
         defer allocator.free(bytes);
-        const exec = try executeBytecodeInProcess(
+        const exec = try executeBytecodeInProcessWithPgo(
             allocator,
             io,
             bytes,
@@ -744,6 +841,7 @@ fn runRunCommandImpl(
             opts.breakpoint_pc,
             opts.profile_trace,
             null,
+            run_pgo_opts,
         );
         defer allocator.free(exec.result_json);
         if (exec.result_json.len > 0) try ju.writeStdout(io, exec.result_json);
@@ -808,7 +906,7 @@ fn runRunCommandImpl(
         .total_ns = ju.elapsedNs(t_total, io),
     } else null;
 
-    const exec = try executeBytecodeInProcess(
+    const exec = try executeBytecodeInProcessWithPgo(
         allocator,
         io,
         core_out.bytecode,
@@ -822,6 +920,7 @@ fn runRunCommandImpl(
         opts.breakpoint_pc,
         opts.profile_trace,
         timings_opt,
+        run_pgo_opts,
     );
     defer allocator.free(exec.result_json);
     if (exec.result_json.len > 0) try ju.writeStdout(io, exec.result_json);

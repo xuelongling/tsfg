@@ -12,6 +12,11 @@ pub const patch_manager = @import("vm/patch-manager.zig");
 pub const dispatch_numeric = @import("vm/dispatch-numeric.zig");
 pub const dispatch_objects = @import("vm/dispatch-objects.zig");
 pub const dispatch_collections = @import("vm/dispatch-collections.zig");
+pub const profiler_pgo = @import("vm/profiler-pgo.zig");
+pub const dispatch_macro = @import("vm/dispatch-macro.zig");
+pub const PgoProfiler = profiler_pgo.PgoProfiler;
+pub const PgoProfile = profiler_pgo.PgoProfile;
+pub const PgoDeoptState = profiler_pgo.PgoDeoptState;
 
 pub const DIGEST_LEN = types.DIGEST_LEN;
 pub const DigestBuf = types.DigestBuf;

@@ -277,7 +277,20 @@ fn markOpManagedRefReads(ins: bc.DecodedOp, mask: *RefBitSet) void {
         .set_size,
         .collection_entries,
         .instanceof_op,
+        .guard_shape,
+        .macro_field_ic,
+        .macro_array_span,
         => if (ins.a < bc.MAX_REGS) mask.set(ins.a),
+        .guard_fn_id => {
+            if (ins.a < bc.MAX_REGS) {
+                if (ins.b != @intFromEnum(bc.GuardFnMode.val_tag)) {
+                    mask.set(ins.a);
+                } else if (ins.imm32 >= 0 and ins.imm32 <= 23) {
+                    const vt: bc.ValTag = @enumFromInt(@as(u8, @intCast(ins.imm32)));
+                    if (vt.isManagedRef()) mask.set(ins.a);
+                }
+            }
+        },
         .str_concat => {
             if (ins.a < bc.MAX_REGS) mask.set(ins.a);
             if (ins.b < bc.MAX_REGS) mask.set(ins.b);
@@ -384,6 +397,15 @@ pub fn buildFusedBlocks(
                 const exit_tgt: usize = (ins.extra >> 16) & 0x3FFF;
                 if (body_tgt < n) is_leader[body_tgt] = true;
                 if (exit_tgt < n) is_leader[exit_tgt] = true;
+                if (i + 1 < n) is_leader[i + 1] = true;
+            },
+            .guard_fn_id, .guard_shape => {
+                const tgt: usize = ins.dst;
+                if (tgt < n) is_leader[tgt] = true;
+            },
+            .macro_branch_loop => {
+                const tgt: usize = ins.dst;
+                if (tgt < n) is_leader[tgt] = true;
                 if (i + 1 < n) is_leader[i + 1] = true;
             },
             .ret,
@@ -722,6 +744,75 @@ pub fn opReadsReg(ins: bc.DecodedOp, reg: u16) bool {
         .scratch_span_get,
         => ins.a == reg or ins.b == reg,
 
+        .guard_fn_id, .guard_shape => ins.a == reg,
+        .macro_arith_i32 => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroArithI32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .madd_i32, .msub_i32, .shl_add_i32, .clamp_i32 => bc.unpackMacroRegC(ins.imm32) == reg,
+                else => false,
+            };
+        },
+        .macro_arith_f32 => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroArithF32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .madd_f32, .msub_f32, .nmadd_f32, .lerp_f32, .clamp_f32, .clamp_lerp_f32 => bc.unpackMacroRegC(ins.imm32) == reg,
+                .step_damp_f32 => bc.unpackMacroRegC(ins.imm32) == reg or bc.unpackMacroRegD(ins.imm32) == reg,
+                .square_add_f32 => false,
+            };
+        },
+        .macro_arith_f64 => blk: {
+            const sub: bc.MacroArithF64 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            if (sub == .add_imm_i64) break :blk ins.a == reg;
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            break :blk switch (sub) {
+                .madd_f64, .msub_f64, .nmadd_f64, .lerp_f64, .clamp_f64, .madd_i64 => bc.unpackMacroRegC(ins.imm32) == reg,
+                else => false,
+            };
+        },
+        .macro_vec_math => blk: {
+            const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .vec2_dot_regs, .vec2_dist_sq_regs => (reg >= ins.a and reg < ins.a + 2) or (reg >= ins.b and reg < ins.b + 2),
+                .vec3_dot_regs, .vec3_dist_sq_regs => (reg >= ins.a and reg < ins.a + 3) or (reg >= ins.b and reg < ins.b + 3),
+                .vec2_madd_regs => (reg >= ins.a and reg < ins.a + 2) or (reg >= ins.b and reg < ins.b + 2) or bc.unpackMacroRegC(ins.imm32) == reg,
+                .vec3_madd_regs => (reg >= ins.a and reg < ins.a + 3) or (reg >= ins.b and reg < ins.b + 3) or bc.unpackMacroRegC(ins.imm32) == reg,
+                .vec2_val_dot => ins.a == reg or ins.b == reg,
+                .vec2_val_madd => ins.a == reg or ins.b == reg or bc.unpackMacroRegC(ins.imm32) == reg,
+            };
+        },
+        .macro_branch_loop => blk: {
+            const sub: bc.MacroBranchLoop = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk if (sub == .br_if_lt_imm_i32) ins.a == reg else (ins.a == reg or ins.b == reg);
+        },
+        .macro_field_ic => blk: {
+            if (ins.a == reg) break :blk true;
+            const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .field_get_i32_add, .field_get_f32_add, .field_get_f64_add, .field_add_i32_store, .field_add_f32_store, .field_get_mul_add_i32 => ins.b == reg,
+                .field_get2_add_i32 => false,
+                .field_get2_madd_f32 => bc.unpackMacroRegD(ins.imm32) == reg,
+            };
+        },
+        .macro_array_span => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroArraySpan = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .arr_get_add_i32, .arr_get_add_f32, .arr_get_add_f64, .arr_add_store_i32 => bc.unpackMacroRegC(ins.imm32) == reg,
+                .arr_get_madd_f32, .arr_get_madd_i32 => bc.unpackMacroRegC(ins.imm32) == reg or bc.unpackMacroRegD(ins.imm32) == reg,
+                .arr_get_const_add_i32, .arr_get_const_add_f32 => false,
+            };
+        },
+        .macro_soa_ecs => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroSoaEcs = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .soa_load_add_store_f32, .soa_load2_madd_store_f32, .soa_load_mul_store_f32, .soa_load_add_store_i32, .soa_load2_madd_f32 => ins.dst == reg,
+                else => false,
+            };
+        },
+
         else => true,
     };
 }
@@ -755,8 +846,34 @@ pub fn opKillsRegOnNormalFlow(ins: bc.DecodedOp, reg: u16) bool {
         .scratch_rewind,
         .scratch_span_set,
         .byte_view_release,
+        .guard_fn_id,
+        .guard_shape,
+        .macro_branch_loop,
         => false,
         .byte_op => ins.dst != 0xFFFF and ins.dst == reg,
+        .macro_vec_math => blk: {
+            const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .vec2_madd_regs => reg >= ins.dst and reg < ins.dst + 2,
+                .vec3_madd_regs => reg >= ins.dst and reg < ins.dst + 3,
+                else => ins.dst == reg,
+            };
+        },
+        .macro_field_ic => blk: {
+            const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .field_add_i32_store, .field_add_f32_store => ins.dst != 0xFFFF and ins.dst == reg,
+                else => ins.dst == reg,
+            };
+        },
+        .macro_array_span => blk: {
+            const sub: bc.MacroArraySpan = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk if (sub == .arr_add_store_i32) (ins.dst != 0xFFFF and ins.dst == reg) else (ins.dst == reg);
+        },
+        .macro_soa_ecs => blk: {
+            const sub: bc.MacroSoaEcs = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk sub == .soa_load2_add_i32 and ins.dst == reg;
+        },
         else => ins.dst == reg,
     };
 }
@@ -805,6 +922,17 @@ pub fn isRegDeadAfter(
             },
             .cond_br => {
                 const tgt: usize = @intCast(ins.imm32);
+                if (!visited[tgt]) {
+                    visited[tgt] = true;
+                    work.append(allocator, tgt) catch return error.OutOfMemory;
+                }
+                if (u + 1 < ops.len and !visited[u + 1]) {
+                    visited[u + 1] = true;
+                    work.append(allocator, u + 1) catch return error.OutOfMemory;
+                }
+            },
+            .guard_fn_id, .guard_shape, .macro_branch_loop => {
+                const tgt: usize = ins.dst;
                 if (!visited[tgt]) {
                     visited[tgt] = true;
                     work.append(allocator, tgt) catch return error.OutOfMemory;

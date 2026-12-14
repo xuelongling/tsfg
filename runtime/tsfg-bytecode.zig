@@ -355,6 +355,23 @@ pub const Op = enum(u8) {
     call_host = 172, // dst=ret_reg, a=arg_base, b=argc, imm32=const_pool_str idx (host fn name)
     scratch_write = 173, // dst=ret_u32_reg, a=arg_base([span, offset, val]), b=3, imm32=scratch_write_op(0..6)
 
+    // --- Phase 5 S9: Bytecode PGO Guards & Pre-Baked W^X Macro Bank (174..183) ---
+    guard_fn_id = 174, // dst=deopt_pc, a=reg, b=GuardFnMode(0=closure_fn_id,1=val_tag,2=vtable_type_id), imm32=expected
+    guard_shape = 175, // dst=deopt_pc, a=obj_reg, b=min_fields(0=any), imm32=expected_type_id
+    macro_arith_i32 = 176, // 8 pre-baked i32 compound arith/bit ops (sub = imm32 & 7)
+    macro_arith_f32 = 177, // 8 pre-baked strict non-FMA f32 game-math ops (sub = imm32 & 7)
+    macro_arith_f64 = 178, // 8 pre-baked strict non-FMA f64 + i64 ops (sub = imm32 & 7)
+    macro_vec_math = 179, // 8 pre-baked strict non-FMA Vec2f/Vec3f dot/madd/dist_sq ops (sub = imm32 & 7)
+    macro_branch_loop = 180, // 8 pre-baked cmp+branch & metered loop-inc backedge ops (dst=target_pc, sub = imm32 & 7)
+    macro_field_ic = 181, // 8 pre-baked monomorphic object field load/arith/store ops (sub = imm32 & 7)
+    macro_array_span = 182, // 8 pre-baked Array/Span/ScratchSpan load-arith-store ops (sub = imm32 & 7)
+    macro_soa_ecs = 183, // 8 pre-baked ECS DynamicChunk SoA load2-arith-store ops (sub = imm32 & 7)
+
+    // --- Reserved for Phase 5 S10: DynamicChunk vcol_* SIMD Opcodes (184..195) ---
+    // 184: ecs_chunk_len
+    // 185..195: vcol_add/sub/mul/mad/min/max/clamp_f32, vcol_integrate_2d/3d_f32,
+    //           vcol_dampen_vel_f32, vcol_cmp_mask, vcol_select_f32, vcol_div_i32
+
     // --- Internal-only predecoded superinstructions (NEVER serialized on disk!) ---
     super_add_i32_imm = 200, // fused: const_i32 + add_i32 [+ mov] (dst = a +% imm32)
     super_br_if_lt_i32 = 201, // fused: lt_i32 + cond_br (if reg[a] < reg[b] jump imm32)
@@ -370,6 +387,161 @@ pub const Op = enum(u8) {
     super_field_inc_ic = 211, // fused: field_get IC + (add|sub|mul)_{i32|f32|f64} + field_set IC
     super_ecs_col_get_arith = 212, // fused: ecs_col_get + (add|sub|mul)_{i32|f32|f64} [+ mov]
 };
+
+pub const GuardFnMode = enum(u16) {
+    closure_fn_id = 0, // guard closure object target fn_idx == imm32
+    val_tag = 1, // guard register ValTag == imm32 (monomorphic type-tag guard)
+    vtable_type_id = 2, // guard receiver GcObject.type_id == imm32 (with no active hot override)
+};
+
+pub const MacroArithI32 = enum(u3) {
+    madd_i32 = 0, // dst = (a *% b) +% c
+    msub_i32 = 1, // dst = (a *% b) -% c
+    add_mul_imm_i32 = 2, // dst = (a +% b) *% imm29
+    mul_add_imm_i32 = 3, // dst = (a *% b) +% imm29
+    scale_add_i32 = 4, // dst = (a *% imm29) +% b
+    scale_sub_i32 = 5, // dst = (a *% imm29) -% b
+    shl_add_i32 = 6, // dst = (a << (b & 31)) +% c
+    clamp_i32 = 7, // dst = min(max(a, b), c)
+};
+
+pub const MacroArithF32 = enum(u3) {
+    madd_f32 = 0, // dst = strictAdd(strictMul(a, b), c) (NO FMA)
+    msub_f32 = 1, // dst = strictSub(strictMul(a, b), c)
+    nmadd_f32 = 2, // dst = strictSub(c, strictMul(a, b))
+    lerp_f32 = 3, // dst = strictAdd(a, strictMul(strictSub(b, a), c))
+    clamp_f32 = 4, // dst = clamp(a, lo=b, hi=c)
+    clamp_lerp_f32 = 5, // t = clamp01(c); dst = a + (b - a) * t
+    step_damp_f32 = 6, // dst = strictMul(strictAdd(a, strictMul(b, c)), d)
+    square_add_f32 = 7, // dst = strictAdd(strictMul(a, a), strictMul(b, b))
+};
+
+pub const MacroArithF64 = enum(u3) {
+    madd_f64 = 0, // dst = strictAdd(strictMul(a, b), c) (NO FMA)
+    msub_f64 = 1, // dst = strictSub(strictMul(a, b), c)
+    nmadd_f64 = 2, // dst = strictSub(c, strictMul(a, b))
+    lerp_f64 = 3, // dst = strictAdd(a, strictMul(strictSub(b, a), c))
+    clamp_f64 = 4, // dst = clamp(a, lo=b, hi=c)
+    square_add_f64 = 5, // dst = strictAdd(strictMul(a, a), strictMul(b, b))
+    madd_i64 = 6, // dst = (a *% b) +% c
+    add_imm_i64 = 7, // dst = a +% imm29
+};
+
+pub const MacroVecMath = enum(u3) {
+    vec2_dot_regs = 0, // dst = a0*b0 + a1*b1 (strict non-FMA)
+    vec3_dot_regs = 1, // dst = (a0*b0 + a1*b1) + a2*b2 (strict non-FMA)
+    vec2_madd_regs = 2, // dst[0..2] = a[0..2] + b[0..2] * c
+    vec3_madd_regs = 3, // dst[0..3] = a[0..3] + b[0..3] * c
+    vec2_dist_sq_regs = 4, // dst = (a0-b0)^2 + (a1-b1)^2
+    vec3_dist_sq_regs = 5, // dst = ((a0-b0)^2 + (a1-b1)^2) + (a2-b2)^2
+    vec2_val_dot = 6, // dst = dot(Vec2f(a), Vec2f(b))
+    vec2_val_madd = 7, // dst = Vec2f(a) + Vec2f(b) * f32(c)
+};
+
+pub const MacroBranchLoop = enum(u3) {
+    br_if_lt_i32 = 0, // if i32(a) < i32(b) jump dst
+    br_if_le_i32 = 1, // if i32(a) <= i32(b) jump dst
+    br_if_ge_i32 = 2, // if i32(a) >= i32(b) jump dst
+    br_if_gt_i32 = 3, // if i32(a) > i32(b) jump dst
+    br_if_eq_i32 = 4, // if i32(a) == i32(b) jump dst
+    br_if_ne_i32 = 5, // if i32(a) != i32(b) jump dst
+    br_if_lt_imm_i32 = 6, // if i32(a) < imm29 jump dst
+    fuel_inc_lt_br_i32 = 7, // fuel(2); a += imm29; if i32(a) < i32(b) jump dst
+};
+
+pub const MacroFieldIc = enum(u3) {
+    field_get_i32_add = 0, // dst = obj.field[f0].i32 +% b
+    field_get_f32_add = 1, // dst = strictAddF32(obj.field[f0].f32, b)
+    field_get_f64_add = 2, // dst = strictAddF64(obj.field[f0].f64, b)
+    field_add_i32_store = 3, // obj.field[f0] = obj.field[f0].i32 +% b; if dst!=0xFFFF dst=res
+    field_add_f32_store = 4, // obj.field[f0] = strictAddF32(obj.field[f0].f32, b); if dst!=0xFFFF dst=res
+    field_get2_add_i32 = 5, // dst = obj.field[b].i32 +% obj.field[f0].i32
+    field_get2_madd_f32 = 6, // dst = strictAddF32(strictMulF32(obj.field[b].f32, c), obj.field[f0].f32)
+    field_get_mul_add_i32 = 7, // dst = (obj.field[f0].i32 *% b) +% obj.field[f1].i32
+};
+
+pub const MacroArraySpan = enum(u3) {
+    arr_get_add_i32 = 0, // dst = c +% a[b]
+    arr_get_add_f32 = 1, // dst = strictAddF32(c, a[b])
+    arr_get_add_f64 = 2, // dst = strictAddF64(c, a[b])
+    arr_get_madd_f32 = 3, // dst = strictAddF32(c, strictMulF32(a[b], d))
+    arr_get_madd_i32 = 4, // dst = c +% (a[b] *% d)
+    arr_add_store_i32 = 5, // a[b] = a[b] +% c; if dst!=0xFFFF dst=res
+    arr_get_const_add_i32 = 6, // dst = b +% a[imm29]
+    arr_get_const_add_f32 = 7, // dst = strictAddF32(b, a[imm29])
+};
+
+pub const MacroSoaEcs = enum(u3) {
+    soa_load_add_store_f32 = 0, // col0[row] = strictAddF32(col0[row], dst)
+    soa_load2_add_store_f32 = 1, // col0[row] = strictAddF32(col0[row], col1[row])
+    soa_load2_madd_store_f32 = 2, // col0[row] = strictAddF32(col0[row], strictMulF32(col1[row], dst))
+    soa_load2_sub_store_f32 = 3, // col0[row] = strictSubF32(col0[row], col1[row])
+    soa_load_mul_store_f32 = 4, // col0[row] = strictMulF32(col0[row], dst)
+    soa_load_add_store_i32 = 5, // col0[row] = col0[row] +% dst
+    soa_load2_add_i32 = 6, // dst = col0[row] +% col1[row]
+    soa_load2_madd_f32 = 7, // dst = strictAddF32(col0[row], strictMulF32(col1[row], dst))
+};
+
+pub const MACRO_IMM29_MIN: i32 = -(1 << 28);
+pub const MACRO_IMM29_MAX: i32 = (1 << 28) - 1;
+
+pub inline fn unpackMacroSub(imm32: i32) u3 {
+    return @truncate(@as(u32, @bitCast(imm32)) & 0x7);
+}
+
+pub inline fn unpackMacroImm29(imm32: i32) i32 {
+    return imm32 >> 3;
+}
+
+pub inline fn packMacroImm29(sub: u3, imm29: i32) i32 {
+    const shifted: u32 = @as(u32, @bitCast(imm29)) << 3;
+    return @bitCast(shifted | @as(u32, sub));
+}
+
+pub inline fn packMacroRegs(sub: u3, c: u16, d: u16, aux9: u16) i32 {
+    const bits: u32 = @as(u32, sub) |
+        ((@as(u32, c) & 0x3FF) << 3) |
+        ((@as(u32, d) & 0x3FF) << 13) |
+        ((@as(u32, aux9) & 0x1FF) << 23);
+    return @bitCast(bits);
+}
+
+pub inline fn unpackMacroRegC(imm32: i32) u16 {
+    return @truncate((@as(u32, @bitCast(imm32)) >> 3) & 0x3FF);
+}
+
+pub inline fn unpackMacroRegD(imm32: i32) u16 {
+    return @truncate((@as(u32, @bitCast(imm32)) >> 13) & 0x3FF);
+}
+
+pub inline fn unpackMacroAux9(imm32: i32) u16 {
+    return @truncate((@as(u32, @bitCast(imm32)) >> 23) & 0x1FF);
+}
+
+pub inline fn packSoaMacro(sub: u3, col0: u6, field0: u6, col1: u6, field1: u6) i32 {
+    const bits: u32 = @as(u32, sub) |
+        (@as(u32, col0) << 3) |
+        (@as(u32, field0) << 9) |
+        (@as(u32, col1) << 15) |
+        (@as(u32, field1) << 21);
+    return @bitCast(bits);
+}
+
+pub inline fn unpackSoaCol0(imm32: i32) usize {
+    return (@as(u32, @bitCast(imm32)) >> 3) & 0x3F;
+}
+
+pub inline fn unpackSoaField0(imm32: i32) usize {
+    return (@as(u32, @bitCast(imm32)) >> 9) & 0x3F;
+}
+
+pub inline fn unpackSoaCol1(imm32: i32) usize {
+    return (@as(u32, @bitCast(imm32)) >> 15) & 0x3F;
+}
+
+pub inline fn unpackSoaField1(imm32: i32) usize {
+    return (@as(u32, @bitCast(imm32)) >> 21) & 0x3F;
+}
 
 /// Compact 16-byte hot decoded instruction (separated from cold source spans & metadata).
 pub const DecodedOp = extern struct {

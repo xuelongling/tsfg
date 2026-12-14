@@ -158,6 +158,8 @@ pub fn build(b: *std.Build) void {
         "vm/dispatch-super.zig",
         "vm/predecode.zig",
         "vm/superinstructions.zig",
+        "vm/profiler-pgo.zig",
+        "vm/dispatch-macro.zig",
         "ecs/query-filters.zig",
         "ecs/command-buffer.zig",
         "ecs/schema-migrate.zig",

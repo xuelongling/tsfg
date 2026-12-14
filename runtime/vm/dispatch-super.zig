@@ -536,5 +536,8 @@ test "E4 Superinstructions: >=6 families fused, mid-sequence traps, fuel boundar
 test {
     std.testing.refAllDecls(@import("reg-file.zig"));
     std.testing.refAllDecls(@import("tests-unboxing.zig"));
+    std.testing.refAllDecls(@import("profiler-pgo.zig"));
+    std.testing.refAllDecls(@import("dispatch-macro.zig"));
+    std.testing.refAllDecls(@import("tests-pgo.zig"));
 }
 

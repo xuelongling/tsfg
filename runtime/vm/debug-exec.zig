@@ -335,6 +335,10 @@ pub fn execUnfusedDebug(
                 self.phys_ops += 1;
                 pc = tgt;
             },
+            .deopt_unfused => |tgt| {
+                self.phys_ops += 1;
+                pc = tgt;
+            },
             .call_continue => |next_pc| {
                 pc = next_pc;
             },

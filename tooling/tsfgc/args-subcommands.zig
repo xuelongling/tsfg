@@ -607,3 +607,97 @@ pub fn parseAudit(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
     }
     return .{ .audit = opts };
 }
+
+pub fn parseOptimizeTbc(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
+    if (raw_args.len >= 2 and args.isHelpFlag(raw_args[1])) {
+        return .{ .help = .{ .text = args.subcommandHelp("optimize-tbc"), .exit_code = 0 } };
+    }
+    var input_tbc: ?[]const u8 = null;
+    var profile_path: ?[]const u8 = null;
+    var out_path: ?[]const u8 = null;
+    var allow_stale = false;
+    var min_hot_count: u64 = 4;
+    var no_inline = false;
+    var no_macros = false;
+    var no_reg_compact = false;
+    var json = false;
+
+    var i: usize = 1;
+    if (i < raw_args.len and !std.mem.startsWith(u8, raw_args[i], "-")) {
+        input_tbc = raw_args[i];
+        i += 1;
+    }
+    while (i < raw_args.len) : (i += 1) {
+        const a = raw_args[i];
+        if (std.mem.eql(u8, a, "--input")) {
+            switch (try args.requireVal(arena, "optimize-tbc", raw_args, i)) {
+                .val => |v| {
+                    input_tbc = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--profile") or std.mem.eql(u8, a, "--pgo-profile")) {
+            switch (try args.requireVal(arena, "optimize-tbc", raw_args, i)) {
+                .val => |v| {
+                    profile_path = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.startsWith(u8, a, "--profile=")) {
+            profile_path = a[10..];
+        } else if (std.mem.startsWith(u8, a, "--pgo-profile=")) {
+            profile_path = a[14..];
+        } else if (std.mem.eql(u8, a, "-o") or std.mem.eql(u8, a, "--out") or std.mem.eql(u8, a, "--output")) {
+            switch (try args.requireVal(arena, "optimize-tbc", raw_args, i)) {
+                .val => |v| {
+                    out_path = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.startsWith(u8, a, "--out=")) {
+            out_path = a[6..];
+        } else if (std.mem.eql(u8, a, "--allow-stale-profile")) {
+            allow_stale = true;
+        } else if (std.mem.eql(u8, a, "--min-hot-count")) {
+            switch (try args.requireVal(arena, "optimize-tbc", raw_args, i)) {
+                .val => |v| {
+                    min_hot_count = std.fmt.parseInt(u64, v, 10) catch {
+                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc optimize-tbc usage: invalid --min-hot-count '{s}'", .{v}) };
+                    };
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--no-inline")) {
+            no_inline = true;
+        } else if (std.mem.eql(u8, a, "--no-macros")) {
+            no_macros = true;
+        } else if (std.mem.eql(u8, a, "--no-reg-compact")) {
+            no_reg_compact = true;
+        } else if (std.mem.eql(u8, a, "--json")) {
+            json = true;
+        } else if (args.isHelpFlag(a)) {
+            return .{ .help = .{ .text = args.subcommandHelp("optimize-tbc"), .exit_code = 0 } };
+        } else {
+            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc optimize-tbc usage: unknown option '{s}'", .{a}) };
+        }
+    }
+
+    const final_in = input_tbc orelse return .{ .usage_error = "tsfgc optimize-tbc usage: input .tbc file path required" };
+    const final_prof = profile_path orelse return .{ .usage_error = "tsfgc optimize-tbc usage: --profile <in.tprof> is required" };
+    const final_out = out_path orelse return .{ .usage_error = "tsfgc optimize-tbc usage: -o / --out <out.tbc> is required" };
+    return .{ .optimize_tbc = .{
+        .input_tbc = final_in,
+        .profile_path = final_prof,
+        .out_path = final_out,
+        .allow_stale_profile = allow_stale,
+        .min_hot_count = min_hot_count,
+        .no_inline = no_inline,
+        .no_macros = no_macros,
+        .no_reg_compact = no_reg_compact,
+        .json = json,
+    } };
+}

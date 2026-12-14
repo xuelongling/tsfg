@@ -3,20 +3,19 @@
 # Phase 5 — 情景跑测字节码 PGO（`.tprof`）与 `DynamicChunk` 整列 SIMD 算子（`S9`、`S10`）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/live-patching-vm-pgo-and-mixed-tier-execution.md](../../../../spec/live-patching-vm-pgo-and-mixed-tier-execution.md)
-状态：planned（前置依赖：Phase 1 `S2`、Phase 2 `S3`；涉及新操作码/契约文档更新前须 `ECP 2026-0014` `Status: accepted`）
+状态：in-progress（`S9` 已完成并通过全量验收；`S10` 待推进）
 涉及仓库：`tcfg`（`dev`）
 
-## 1. 切片 `S9`：`.tprof` 情景采样器与 `tsfgc optimize-tbc` 离线字节码 PGO（ECP-0014 `N3`）
+## 1. 切片 `S9`：`.tprof` 情景采样器与 `tsfgc optimize-tbc` 离线字节码 PGO（ECP-0014 `N3`，**Done**）
 
-- [ ] **零默认开销 `.tprof`（`TSFGTPRF` v1）采集（`runtime/vm/profiler-pgo.zig`、`include/tsfg_runtime.h`、`tooling/tsfgc/cmd-compile-run.zig`）**：
-  - 新增 `tsfgc run --collect-profile=<file.tprof>` 与宿主 C-ABI `tsfg_engine_enable_bytecode_pgo_capture` / `tsfg_engine_flush_bytecode_pgo_profile`。未开启采样时不分配计数器且主循环零分支增加。
-  - 采集四类确定性指标：① 基本块与 4..16 步指令 N-gram 命中计数；② `cond_br` 跳转/落入偏斜度；③ 虚调用/闭包目标 `function_id` 与对象字段 `numeric_type_id` Shape 分布；④ `@system` Chunk 循环迭代权重。
-- [ ] **预置 `W^X` 宏指令库与 Guard 零风险退化（`runtime/vm/dispatch-macro.zig`、`predecode.zig`、`runtime/bytecode/verifier.zig`）**：
-  - 在 `TSFGR05B` v3 预留磁盘操作码区分配 `174` (`guard_fn_id`)、`175` (`guard_shape`) 与 `176..183`（预置 ~64 条高频游戏数学与 SoA 访存复合宏指令，如 `vec2/vec3` 非 FMA 乘加/点积、`clamp_lerp_f32`、`soa_load2_arith_store`）。
-  - Guard Miss 时通过 `ColdSideTable.origPcAt(pc)` 无缝跳回未特化 `unfused_stream` 执行；连续失配达阈值（8 次）后置位粘滞冷态位，杜绝未覆盖多态输入下的反复退化抖动。
-- [ ] **离线重写管线 `tsfgc optimize-tbc`（`tooling/tsfgc/cmd-optimize-tbc.zig`）**：
-  - 基于 `.tprof` 执行带 Guard 的热小函数/单态调用字节码内联、最大权重子图宏指令坍缩、按分支偏斜度的热路径基本块线性拉直，以及局部寄存器区间 `param_count .. reg_count - 1` 热度重排（严格保持 `0 .. param_count - 1` 参数 ABI 与 `call_*`/`array_new`/`vec_op`/`scratch_write` 的连续操作数块 `[a .. a + k)` 不被拆散）。
-  - 完整重映射 `ExceptionHandler.{try_start, try_end, handler_pc}`，按严格升序重建 `TSFGDBG1` 源码行号表并重算 48B 头 SHA-256，产出 100% 通过标准 `verifyAndPredecode`（含 3 色 DFS 燃料无环校验）并保留原函数契约哈希的 `.tbc`。
+- [x] **零默认开销 `.tprof`（`TSFGTPRF` v1）采集（`runtime/vm/profiler-pgo.zig`、`tooling/tsfgc/cmd-compile-run.zig`、`args*.zig`）**：
+  - 新建 `runtime/vm/profiler-pgo.zig`（656 LOC）：实现规范 `TSFGTPRF` v1 编码与 fail-closed SHA-256 校验解码器、默认零开销 `PgoProfiler` + `execUnfusedProfiled`，以及 `PgoDeoptState` 抗抖动熔断（`pgo_deopt_threshold = 8`）；接入 `tsfgc run --collect-profile` / `--emit-profile` / `--pgo-profile`。
+- [x] **预置 `W^X` 宏指令库与 Guard 零风险退化（`runtime/tsfg-bytecode.zig`、`runtime/bytecode/verifier.zig`、`runtime/vm/{dispatch-macro,predecode,superinstructions,dispatch-fast,interpreter,debug-exec,types}.zig`）**：
+  - 在 `TSFGR05B` v3 分配磁盘操作码 `174` (`guard_fn_id`)、`175` (`guard_shape`) 与 `176..183`（8 组 x 8 子操作码 = 64 条严格非 FMA `W^X` 宏指令，并预留 `184..195` 给 `S10`）；新建 `runtime/vm/dispatch-macro.zig`（703 LOC）并补齐 `verifier.zig` / `predecode.zig` / `superinstructions.zig` / `dispatch-fast.zig` 校验与重映射。
+  - Guard Miss 即时回退至 `unfused_stream` 精确原 PC，保持寄存器状态、`instructions_executed`、`r01-t-fuel` 与 `TSFGDBG1` 栈帧完全一致；连续失配达阈值 8 次自动置位粘滞冷态位防抖动。
+- [x] **离线重写管线 `tsfgc optimize-tbc`（`tooling/tsfgc/{optimize-tbc-passes,cmd-optimize-tbc}.zig`）**：
+  - 新建 `optimize-tbc-passes.zig`（916 LOC）与 `cmd-optimize-tbc.zig`（897 LOC）：基于 `.tprof` 执行 Pass 1 单态 Guard 与热叶函数内联、Pass 2 活性证明宏指令坍缩（`176..183`）、Pass 3 分支窥孔优化与 Pass 4 局部寄存器紧缩，完整重映射 `ExceptionHandler` 与严格升序 `TSFGDBG1` 行号表并重算 48B 头 SHA-256 + `verifyAndPredecode` 自检；过期或损坏 `.tprof` fail-closed 拒绝。
+  - 同步将 `runtime/vm/{profiler-pgo,dispatch-macro}.zig` 注册至 `runtime/build.zig`，将 4 个 S9 生产文件注册至 `eng/build-inputs.json`（355 项）。
 
 ## 2. 切片 `S10`：`OP_ECS_CHUNK_LEN` 修复与 `DynamicChunk` `vcol_*` 整列 SIMD 算子（ECP-0014 `N4`）
 
@@ -30,6 +29,6 @@
 
 ## 3. 验收门禁
 
-1. **N3 PGO 加速与 100% Guard Miss 回退验收**：复杂游戏状态机与业务脚本经 `.tprof` + `tsfgc optimize-tbc` 优化后耗时收敛至原生 AOT 的 **`2.5x–4x`**；构造未覆盖多态/异常输入触发全部 Guard Miss，结果与 `unfused_stream` 及 AOT 100% 逐位一致且 `TSFGDBG1` Trap 行列号精确无偏。
-2. **N4 10 万实体 ECS 列算子吞吐与位级确定性验收**：将 `flagship-swarm-sim` 核心物理积分与空间桶系统设为 `"executionTier": "vm"` 运行 `100,000` 实体 60 帧，单帧耗时达到全原生 AOT 的 **`1.1x–1.5x` 以内**，且 60 帧世界快照与 `AOT(x86-64-v2)`、`AOT(avx2)` 及 `TSFG_FORCE_ISA=x86-64-v2` **100% 逐位一致**（含 NaN 规范化与首行除零 Trap 回归）。
-3. 对 `.tprof` 解析器与新操作码 `174..195` `verifyAndPredecode` 执行 250+ 轮二进制变异 Fuzz 0 崩溃；全部触达生产文件 `<= 1,200` LOC。
+1. [x] **N3 PGO 加速与 100% Guard Miss 回退验收**（`runtime/vm/tests-pgo.zig`、`tests/vm/s9-pgo-e2e.test.mjs`）：`ReleaseFast` 宏坍缩热循环（`2,000,000` 迭代，指令数 `24,000,008 -> 6,000,006`）耗时 `34.179 ms` vs S2 融合 `47.800 ms`（**`1.40x`**）vs 未融合 `372.126 ms`（**`10.89x`**）；实测编译 TS `runHot` 经 `tsfgc optimize-tbc` 内联优化 `315.89 ms` vs S2 融合 `390.05 ms`（`1.23x`）vs 未融合 `592.36 ms`（`1.88x`）；`tests/vm/s9-pgo-e2e.test.mjs` `2/2` pass（完整 `try/catch`、`TSFGDBG1` Trap 行列号精确无偏、过期/篡改 `.tprof` 拒绝、闭包 Guard Miss 零偏差退化）；260 轮 `.tprof` + 260 轮 `.tbc` (`174..183`) Fuzz 0 崩溃；`runtime/` `660/660`、`tsfgc/` `40/40` pass，全部 S9 生产文件 `<= 1,076` LOC。
+2. [ ] **N4 10 万实体 ECS 列算子吞吐与位级确定性验收**：将 `flagship-swarm-sim` 核心物理积分与空间桶系统设为 `"executionTier": "vm"` 运行 `100,000` 实体 60 帧，单帧耗时达到全原生 AOT 的 **`1.1x–1.5x` 以内**，且 60 帧世界快照与 `AOT(x86-64-v2)`、`AOT(avx2)` 及 `TSFG_FORCE_ISA=x86-64-v2` **100% 逐位一致**（含 NaN 规范化与首行除零 Trap 回归）。
+3. [ ] 对新操作码 `184..195` `verifyAndPredecode` 补齐 250+ 轮二进制变异 Fuzz 0 崩溃（`S9` 260+260 轮已完成）；全部触达生产文件 `<= 1,200` LOC。

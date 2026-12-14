@@ -833,6 +833,14 @@ pub fn fuseFunctionStream(
                 const preserved_bits: u32 = ins.extra & 0xC000_FFFF;
                 ins.extra = preserved_bits | (fused_exit << 16);
             },
+            .guard_fn_id, .guard_shape => {
+                const orig_fallback: u32 = ins.dst;
+                ins.extra = orig_fallback;
+                ins.dst = @intCast(orig_to_fused[orig_fallback]);
+            },
+            .macro_branch_loop => {
+                ins.dst = @intCast(orig_to_fused[ins.dst]);
+            },
             else => {},
         }
     }

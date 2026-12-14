@@ -366,6 +366,8 @@ pub const RequestLimits = struct {
     use_superinstructions: bool = true,
     gc_stress_interval: u32 = 0,
     debug_hook: ?*DebugHook = null,
+    pgo_profiler: ?*@import("profiler-pgo.zig").PgoProfiler = null,
+    pgo_deopt_threshold: u8 = 8,
 };
 
 pub const OutcomeStatus = enum(u8) {

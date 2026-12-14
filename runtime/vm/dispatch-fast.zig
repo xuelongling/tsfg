@@ -54,6 +54,7 @@ pub const FrameExecCtx = struct {
 pub const StepOutcome = union(enum) {
     next,
     jump: usize,
+    deopt_unfused: usize,
     call_continue: usize,
     ret: TypedVal,
 };
@@ -377,6 +378,11 @@ pub fn execFusedPureScalar(
                                 pc = tgt;
                                 continue :block_loop;
                             },
+                            .deopt_unfused => |fallback_orig_pc| {
+                                self.phys_ops = phys_ops + predecode.prefixPhysCost(ops, blk_start, pc, ins.phys_cost);
+                                _ = self.pgo_deopt.recordDeopt(active_mod, self.mod, self.cur_fn_idx, self.limits.pgo_deopt_threshold);
+                                return execUnfusedFrom(self, active_mod, func, fctx, fallback_orig_pc);
+                            },
                             .call_continue => |next_pc| {
                                 phys_ops = self.phys_ops;
                                 pc = next_pc;
@@ -407,6 +413,69 @@ pub fn execFusedPureScalar(
                     pc = if (cont) @intCast(ins.imm32) else exit_pc;
                     continue :block_loop;
                 },
+                .guard_fn_id => {
+                    if (ins.b == @intFromEnum(bc.GuardFnMode.val_tag)) {
+                        const exp_tag: u8 = @truncate(@as(u32, @bitCast(ins.imm32)));
+                        if (@intFromEnum(tags[ins.a]) == exp_tag) {
+                            pc += 1;
+                            continue;
+                        }
+                    }
+                    self.phys_ops = phys_ops + predecode.prefixPhysCost(ops, blk_start, pc, ins.phys_cost);
+                    _ = self.pgo_deopt.recordDeopt(active_mod, self.mod, self.cur_fn_idx, self.limits.pgo_deopt_threshold);
+                    return execUnfusedFrom(self, active_mod, func, fctx, ins.extra);
+                },
+                .macro_arith_i32 => {
+                    const sub: bc.MacroArithI32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                    const av = readI32Scalar(scalars, ins.a);
+                    const bv = readI32Scalar(scalars, ins.b);
+                    const res: i32 = switch (sub) {
+                        .madd_i32 => (av *% bv) +% readI32Scalar(scalars, bc.unpackMacroRegC(ins.imm32)),
+                        .msub_i32 => (av *% bv) -% readI32Scalar(scalars, bc.unpackMacroRegC(ins.imm32)),
+                        .add_mul_imm_i32 => (av +% bv) *% bc.unpackMacroImm29(ins.imm32),
+                        .mul_add_imm_i32 => (av *% bv) +% bc.unpackMacroImm29(ins.imm32),
+                        .scale_add_i32 => (av *% bc.unpackMacroImm29(ins.imm32)) +% bv,
+                        .scale_sub_i32 => (av *% bc.unpackMacroImm29(ins.imm32)) -% bv,
+                        .shl_add_i32 => (av << @as(u5, @truncate(@as(u32, @bitCast(bv))))) +% readI32Scalar(scalars, bc.unpackMacroRegC(ins.imm32)),
+                        .clamp_i32 => blk: {
+                            const hi = readI32Scalar(scalars, bc.unpackMacroRegC(ins.imm32));
+                            const lo_c = if (av < bv) bv else av;
+                            break :blk if (lo_c > hi) hi else lo_c;
+                        },
+                    };
+                    scalars[ins.dst] = @as(u32, @bitCast(res));
+                    tags[ins.dst] = .i32;
+                    pc += 1;
+                },
+                .macro_branch_loop => {
+                    const sub: bc.MacroBranchLoop = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                    const take = switch (sub) {
+                        .br_if_lt_i32 => readI32Scalar(scalars, ins.a) < readI32Scalar(scalars, ins.b),
+                        .br_if_le_i32 => readI32Scalar(scalars, ins.a) <= readI32Scalar(scalars, ins.b),
+                        .br_if_ge_i32 => readI32Scalar(scalars, ins.a) >= readI32Scalar(scalars, ins.b),
+                        .br_if_gt_i32 => readI32Scalar(scalars, ins.a) > readI32Scalar(scalars, ins.b),
+                        .br_if_eq_i32 => readI32Scalar(scalars, ins.a) == readI32Scalar(scalars, ins.b),
+                        .br_if_ne_i32 => readI32Scalar(scalars, ins.a) != readI32Scalar(scalars, ins.b),
+                        .br_if_lt_imm_i32 => readI32Scalar(scalars, ins.a) < bc.unpackMacroImm29(ins.imm32),
+                        .fuel_inc_lt_br_i32 => blk: {
+                            if (self.fuel == 0) {
+                                const tctx = TrapCtx{ .func = func, .use_fused = true, .blk_start = blk_start, .blk_base_phys = phys_ops, .cur_pc = pc };
+                                self.trapAt(tctx, 0, 1, "r01-t-fuel", "r01-fuel");
+                                return TypedVal.undef();
+                            }
+                            self.fuel -= 1;
+                            self.fuel_consumed += 1;
+                            self.rt.total_fuel_consumed +|= 1;
+                            const next_v = readI32Scalar(scalars, ins.a) +% bc.unpackMacroImm29(ins.imm32);
+                            scalars[ins.a] = @as(u32, @bitCast(next_v));
+                            tags[ins.a] = .i32;
+                            break :blk next_v < readI32Scalar(scalars, ins.b);
+                        },
+                    };
+                    phys_ops += blk_cost;
+                    pc = if (take) ins.dst else pc + 1;
+                    continue :block_loop;
+                },
                 else => {
                     const tctx = TrapCtx{ .func = func, .use_fused = true, .blk_start = blk_start, .blk_base_phys = phys_ops, .cur_pc = pc };
                     const step: StepOutcome = if (ins.op >= 200)
@@ -419,6 +488,11 @@ pub fn execFusedPureScalar(
                             phys_ops += blk_cost;
                             pc = tgt;
                             continue :block_loop;
+                        },
+                        .deopt_unfused => |fallback_orig_pc| {
+                            self.phys_ops = phys_ops + predecode.prefixPhysCost(ops, blk_start, pc, ins.phys_cost);
+                            _ = self.pgo_deopt.recordDeopt(active_mod, self.mod, self.cur_fn_idx, self.limits.pgo_deopt_threshold);
+                            return execUnfusedFrom(self, active_mod, func, fctx, fallback_orig_pc);
                         },
                         .call_continue => |next_pc| {
                             phys_ops = self.phys_ops;
@@ -483,6 +557,11 @@ pub fn execFusedGeneralFrom(
                     pc = tgt;
                     continue :block_loop;
                 },
+                .deopt_unfused => |fallback_orig_pc| {
+                    self.phys_ops = phys_ops + predecode.prefixPhysCost(ops, blk_start, pc, ins.phys_cost);
+                    _ = self.pgo_deopt.recordDeopt(active_mod, self.mod, self.cur_fn_idx, self.limits.pgo_deopt_threshold);
+                    return execUnfusedFrom(self, active_mod, func, fctx, fallback_orig_pc);
+                },
                 .call_continue => |next_pc| {
                     phys_ops = self.phys_ops;
                     pc = next_pc;
@@ -499,7 +578,7 @@ pub fn execFusedGeneralFrom(
 }
 
 /// Exact 1:1 unfused execution loop (used when `use_superinstructions == false` or on mid-block
-/// physical budget deoptimization from `execFusedPureScalar` / `execFusedGeneralFrom`).
+/// physical budget / guard-miss deoptimization from `execFusedPureScalar` / `execFusedGeneralFrom`).
 pub fn execUnfusedFrom(
     self: *VmInstance,
     active_mod: *const bc.VerifiedModule,
@@ -534,6 +613,10 @@ pub fn execUnfusedFrom(
                 pc += 1;
             },
             .jump => |tgt| {
+                self.phys_ops += 1;
+                pc = tgt;
+            },
+            .deopt_unfused => |tgt| {
                 self.phys_ops += 1;
                 pc = tgt;
             },

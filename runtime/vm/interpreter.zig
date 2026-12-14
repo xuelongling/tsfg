@@ -16,6 +16,8 @@ const dispatch_numeric = @import("dispatch-numeric.zig");
 const dispatch_objects = @import("dispatch-objects.zig");
 const dispatch_collections = @import("dispatch-collections.zig");
 const dispatch_scratch_vec = @import("dispatch-scratch-vec.zig");
+const profiler_pgo = @import("profiler-pgo.zig");
+const dispatch_macro = @import("dispatch-macro.zig");
 const module_globals = @import("../cross-tier/module-globals.zig");
 
 pub const ModuleGlobalBlock = module_globals.ModuleGlobalBlock;
@@ -115,6 +117,8 @@ pub const VmInstance = struct {
     cur_pc: u32 = 0,
     cur_fn_idx: u32 = 0xFFFF_FFFF,
     cur_mod: ?*const bc.VerifiedModule = null,
+    pgo_profiler: ?*profiler_pgo.PgoProfiler = null,
+    pgo_deopt: profiler_pgo.PgoDeoptState = .{},
 
     pub fn create(
         rt: *rt_mod.R06Runtime,
@@ -170,6 +174,7 @@ pub const VmInstance = struct {
             .globals = g,
             .global_init = gi,
             .hot_slots = slots,
+            .pgo_profiler = limits.pgo_profiler,
         };
     }
 
@@ -299,52 +304,19 @@ pub const VmInstance = struct {
         }
     }
 
-    pub fn registerFunctionContract(self: *VmInstance, fn_idx: u32, contract: PatchContract) HotPatchError!void {
-        return patch_mgr.registerFunctionContract(self, fn_idx, contract);
-    }
-    pub fn registerFunctionSignature(self: *VmInstance, fn_idx: u32, sig_hash: []const u8) HotPatchError!void {
-        return patch_mgr.registerFunctionSignature(self, fn_idx, sig_hash);
-    }
-    pub fn reclaimRetiredPatches(self: *VmInstance) u64 {
-        return patch_mgr.reclaimRetiredPatches(self);
-    }
-    pub fn patchFunctionBytecode(
-        self: *VmInstance,
-        fn_idx: u32,
-        patch_bytes: []const u8,
-        patch_fn_idx: u32,
-        contract: PatchContract,
-        code_version: u64,
-    ) HotPatchError!void {
-        return patch_mgr.patchFunctionBytecode(self, fn_idx, patch_bytes, patch_fn_idx, contract, code_version);
-    }
-    pub fn patchFunctionNative(
-        self: *VmInstance,
-        fn_idx: u32,
-        dll_path: []const u8,
-        expected_sha256: []const u8,
-        symbol_name: [:0]const u8,
-        contract: PatchContract,
-        code_version: u64,
-        io: std.Io,
-    ) HotPatchError!void {
-        return patch_mgr.patchFunctionNative(self, fn_idx, dll_path, expected_sha256, symbol_name, contract, code_version, io);
-    }
-    pub fn rollbackFunction(self: *VmInstance, fn_idx: u32) HotPatchError!u64 {
-        return patch_mgr.rollbackFunction(self, fn_idx);
-    }
-    pub fn applyHotDispatchResult(self: *VmInstance, res: HotDispatchResult, span: bc.SourceSpan) TypedVal {
-        return patch_mgr.applyHotDispatchResult(self, res, span);
-    }
-    pub fn execFunction(self: *VmInstance, fn_idx: u32, args: []const TypedVal) TypedVal {
-        return patch_mgr.execFunction(self, fn_idx, args);
-    }
-    pub fn execFunctionArgs(self: *VmInstance, fn_idx: u32, call_args: CallArgs) TypedVal {
-        return patch_mgr.execFunctionArgs(self, fn_idx, call_args);
-    }
+    pub fn registerFunctionContract(self: *VmInstance, fn_idx: u32, contract: PatchContract) HotPatchError!void { return patch_mgr.registerFunctionContract(self, fn_idx, contract); }
+    pub fn registerFunctionSignature(self: *VmInstance, fn_idx: u32, sig_hash: []const u8) HotPatchError!void { return patch_mgr.registerFunctionSignature(self, fn_idx, sig_hash); }
+    pub fn reclaimRetiredPatches(self: *VmInstance) u64 { return patch_mgr.reclaimRetiredPatches(self); }
+    pub fn patchFunctionBytecode(self: *VmInstance, fn_idx: u32, patch_bytes: []const u8, patch_fn_idx: u32, contract: PatchContract, code_version: u64) HotPatchError!void { return patch_mgr.patchFunctionBytecode(self, fn_idx, patch_bytes, patch_fn_idx, contract, code_version); }
+    pub fn patchFunctionNative(self: *VmInstance, fn_idx: u32, dll_path: []const u8, expected_sha256: []const u8, symbol_name: [:0]const u8, contract: PatchContract, code_version: u64, io: std.Io) HotPatchError!void { return patch_mgr.patchFunctionNative(self, fn_idx, dll_path, expected_sha256, symbol_name, contract, code_version, io); }
+    pub fn rollbackFunction(self: *VmInstance, fn_idx: u32) HotPatchError!u64 { return patch_mgr.rollbackFunction(self, fn_idx); }
+    pub fn applyHotDispatchResult(self: *VmInstance, res: HotDispatchResult, span: bc.SourceSpan) TypedVal { return patch_mgr.applyHotDispatchResult(self, res, span); }
+    pub fn execFunction(self: *VmInstance, fn_idx: u32, args: []const TypedVal) TypedVal { return patch_mgr.execFunction(self, fn_idx, args); }
+    pub fn execFunctionArgs(self: *VmInstance, fn_idx: u32, call_args: CallArgs) TypedVal { return patch_mgr.execFunctionArgs(self, fn_idx, call_args); }
 
     pub fn resetRequestBudget(self: *VmInstance, limits: RequestLimits) void {
         self.limits = limits;
+        self.pgo_profiler = limits.pgo_profiler;
         self.fuel = limits.semantic_fuel;
         self.fuel_consumed = 0;
         self.phys_ops = 0;
@@ -678,7 +650,11 @@ pub const VmInstance = struct {
         if (self.limits.debug_hook) |dbg| {
             return debug_exec.execUnfusedDebug(self, active_mod, func, fn_idx, &fctx, dbg);
         }
-        if (!self.limits.use_superinstructions) {
+        // Zero-default-overhead PGO sampler: active ONLY when explicitly attached!
+        if (self.pgo_profiler) |prof| {
+            return profiler_pgo.execUnfusedProfiled(self, active_mod, func, fn_idx, &fctx, prof);
+        }
+        if (!self.limits.use_superinstructions or self.pgo_deopt.isPinnedUnfused(active_mod, self.mod, fn_idx)) {
             return dispatch_fast.execUnfusedFrom(self, active_mod, func, &fctx, 0);
         }
         if (fctx.frame.is_pure_scalar) {
@@ -1068,6 +1044,9 @@ pub const VmInstance = struct {
             .scratch_mark, .scratch_rewind, .scratch_alloc_span, .scratch_alloc_read_span, .scratch_span_len, .scratch_span_get, .scratch_span_set, .vec_op, .vec_field_get, .byte_view_new, .byte_view_release, .byte_op, .scratch_write => {
                 return dispatch_scratch_vec.execScratchVecOp(self, frame, ins, op_e, tctx);
             },
+            .guard_fn_id, .guard_shape, .macro_arith_i32, .macro_arith_f32, .macro_arith_f64, .macro_vec_math, .macro_branch_loop, .macro_field_ic, .macro_array_span, .macro_soa_ecs => {
+                return dispatch_macro.execGuardOrMacroOp(self, active_mod, frame, ins, op_e, tctx);
+            },
             else => {
                 return dispatch_numeric.execNumericOp(self, active_mod, frame, ins, op_e, tctx);
             },
@@ -1092,4 +1071,6 @@ comptime {
     _ = debug_exec;
     _ = dispatch_fast;
     _ = reg_file_mod;
+    _ = profiler_pgo;
+    _ = dispatch_macro;
 }

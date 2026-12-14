@@ -53,7 +53,7 @@ const Cursor = struct {
 fn isDiskOpcode(raw: u8, ver: u32) bool {
     if (ver >= VERSION_V3) {
         return switch (raw) {
-            0...7, 10...173 => true,
+            0...7, 10...183 => true,
             else => false,
         };
     }
@@ -79,8 +79,9 @@ fn opCanThrow(op_e: Op) bool {
 }
 
 /// Sound Fuel-Stripped CFG 3-Color Iterative DFS Cycle Detection.
-/// Removes ALL outgoing edges from loop-fuel instructions (`Op.fuel` with `a == 2`),
-/// keeps ALL normal branch/fallthrough edges AND exception handler edges, and verifies
+/// Removes ALL outgoing edges from loop-fuel instructions (`Op.fuel` with `a == 2`,
+/// and metered `Op.macro_branch_loop` sub `fuel_inc_lt_br_i32`),
+/// keeps ALL normal branch/fallthrough/guard edges AND exception handler edges, and verifies
 /// the resulting graph is a DAG. Returns `error.UnmeteredLoop` on ANY cycle (including
 /// multi-block, irreducible, jump-over-fuel, forward-branch-only, or throw-handler cycles!).
 fn verifyFuelStrippedCfgAcyclic(
@@ -112,7 +113,10 @@ fn verifyFuelStrippedCfgAcyclic(
             const op_e: Op = @enumFromInt(ins.op);
 
             // Strip ALL outgoing edges from loop fuel metering instructions (a == 2)
-            if (op_e == .fuel and ins.a == 2) {
+            // and unconditionally-metered `macro_branch_loop.fuel_inc_lt_br_i32`
+            if ((op_e == .fuel and ins.a == 2) or
+                (op_e == .macro_branch_loop and bc.unpackMacroSub(ins.imm32) == @intFromEnum(bc.MacroBranchLoop.fuel_inc_lt_br_i32)))
+            {
                 color[u] = 2;
                 _ = stack.pop();
                 continue;
@@ -128,6 +132,14 @@ fn verifyFuelStrippedCfgAcyclic(
                 },
                 .cond_br => {
                     edges[edge_len] = @intCast(ins.imm32);
+                    edge_len += 1;
+                    if (u + 1 < n) {
+                        edges[edge_len] = u + 1;
+                        edge_len += 1;
+                    }
+                },
+                .guard_fn_id, .guard_shape, .macro_branch_loop => {
+                    edges[edge_len] = ins.dst;
                     edge_len += 1;
                     if (u + 1 < n) {
                         edges[edge_len] = u + 1;
@@ -551,6 +563,159 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                     if (ins.dst >= reg_count) return error.InvalidRegister;
                     if (ins.b != 3 or @as(u32, ins.a) + 3 > reg_count) return error.InvalidRegister;
                     if (ins.imm32 < 0 or ins.imm32 > 6) return error.InvalidOpcode;
+                },
+                .guard_fn_id => {
+                    if (ins.dst >= op_count) return error.InvalidJumpTarget;
+                    if (ins.a >= reg_count) return error.InvalidRegister;
+                    if (ins.b > 2) return error.InvalidOpcode;
+                    if (ins.b == 0) {
+                        if (ins.imm32 < 0 or @as(u32, @intCast(ins.imm32)) >= fn_count) return error.InvalidCallTarget;
+                    } else if (ins.b == 1) {
+                        if (ins.imm32 < 0 or ins.imm32 > 23) return error.InvalidOpcode;
+                    }
+                    is_target[ins.dst] = true;
+                },
+                .guard_shape => {
+                    if (ins.dst >= op_count) return error.InvalidJumpTarget;
+                    if (ins.a >= reg_count) return error.InvalidRegister;
+                    is_target[ins.dst] = true;
+                },
+                .macro_arith_i32 => {
+                    if (ins.dst >= reg_count or ins.a >= reg_count or ins.b >= reg_count) return error.InvalidRegister;
+                    const sub: bc.MacroArithI32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                    switch (sub) {
+                        .madd_i32, .msub_i32, .shl_add_i32, .clamp_i32 => {
+                            if (bc.unpackMacroRegC(ins.imm32) >= reg_count) return error.InvalidRegister;
+                        },
+                        .add_mul_imm_i32, .mul_add_imm_i32, .scale_add_i32, .scale_sub_i32 => {},
+                    }
+                },
+                .macro_arith_f32 => {
+                    if (ins.dst >= reg_count or ins.a >= reg_count or ins.b >= reg_count) return error.InvalidRegister;
+                    const sub: bc.MacroArithF32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                    switch (sub) {
+                        .madd_f32, .msub_f32, .nmadd_f32, .lerp_f32, .clamp_f32, .clamp_lerp_f32 => {
+                            if (bc.unpackMacroRegC(ins.imm32) >= reg_count) return error.InvalidRegister;
+                        },
+                        .step_damp_f32 => {
+                            if (bc.unpackMacroRegC(ins.imm32) >= reg_count or bc.unpackMacroRegD(ins.imm32) >= reg_count) {
+                                return error.InvalidRegister;
+                            }
+                        },
+                        .square_add_f32 => {},
+                    }
+                },
+                .macro_arith_f64 => {
+                    if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
+                    const sub: bc.MacroArithF64 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                    if (sub != .add_imm_i64 and ins.b >= reg_count) return error.InvalidRegister;
+                    switch (sub) {
+                        .madd_f64, .msub_f64, .nmadd_f64, .lerp_f64, .clamp_f64, .madd_i64 => {
+                            if (bc.unpackMacroRegC(ins.imm32) >= reg_count) return error.InvalidRegister;
+                        },
+                        .square_add_f64, .add_imm_i64 => {},
+                    }
+                },
+                .macro_vec_math => {
+                    const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                    switch (sub) {
+                        .vec2_dot_regs, .vec2_dist_sq_regs => {
+                            if (ins.dst >= reg_count or @as(u32, ins.a) + 2 > reg_count or @as(u32, ins.b) + 2 > reg_count) {
+                                return error.InvalidRegister;
+                            }
+                        },
+                        .vec3_dot_regs, .vec3_dist_sq_regs => {
+                            if (ins.dst >= reg_count or @as(u32, ins.a) + 3 > reg_count or @as(u32, ins.b) + 3 > reg_count) {
+                                return error.InvalidRegister;
+                            }
+                        },
+                        .vec2_madd_regs => {
+                            if (@as(u32, ins.dst) + 2 > reg_count or @as(u32, ins.a) + 2 > reg_count or
+                                @as(u32, ins.b) + 2 > reg_count or bc.unpackMacroRegC(ins.imm32) >= reg_count)
+                            {
+                                return error.InvalidRegister;
+                            }
+                        },
+                        .vec3_madd_regs => {
+                            if (@as(u32, ins.dst) + 3 > reg_count or @as(u32, ins.a) + 3 > reg_count or
+                                @as(u32, ins.b) + 3 > reg_count or bc.unpackMacroRegC(ins.imm32) >= reg_count)
+                            {
+                                return error.InvalidRegister;
+                            }
+                        },
+                        .vec2_val_dot => {
+                            if (ins.dst >= reg_count or ins.a >= reg_count or ins.b >= reg_count) return error.InvalidRegister;
+                        },
+                        .vec2_val_madd => {
+                            if (ins.dst >= reg_count or ins.a >= reg_count or ins.b >= reg_count or
+                                bc.unpackMacroRegC(ins.imm32) >= reg_count)
+                            {
+                                return error.InvalidRegister;
+                            }
+                        },
+                    }
+                },
+                .macro_branch_loop => {
+                    if (ins.dst >= op_count) return error.InvalidJumpTarget;
+                    if (ins.a >= reg_count) return error.InvalidRegister;
+                    const sub: bc.MacroBranchLoop = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                    if (sub != .br_if_lt_imm_i32 and ins.b >= reg_count) return error.InvalidRegister;
+                    is_target[ins.dst] = true;
+                },
+                .macro_field_ic => {
+                    if (ins.a >= reg_count) return error.InvalidRegister;
+                    const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                    switch (sub) {
+                        .field_get_i32_add, .field_get_f32_add, .field_get_f64_add, .field_get_mul_add_i32 => {
+                            if (ins.dst >= reg_count or ins.b >= reg_count) return error.InvalidRegister;
+                        },
+                        .field_add_i32_store, .field_add_f32_store => {
+                            if ((ins.dst != 0xFFFF and ins.dst >= reg_count) or ins.b >= reg_count) return error.InvalidRegister;
+                        },
+                        .field_get2_add_i32 => {
+                            if (ins.dst >= reg_count) return error.InvalidRegister;
+                        },
+                        .field_get2_madd_f32 => {
+                            if (ins.dst >= reg_count or bc.unpackMacroRegD(ins.imm32) >= reg_count) return error.InvalidRegister;
+                        },
+                    }
+                },
+                .macro_array_span => {
+                    if (ins.a >= reg_count or ins.b >= reg_count) return error.InvalidRegister;
+                    const sub: bc.MacroArraySpan = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                    switch (sub) {
+                        .arr_get_add_i32, .arr_get_add_f32, .arr_get_add_f64 => {
+                            if (ins.dst >= reg_count or bc.unpackMacroRegC(ins.imm32) >= reg_count) return error.InvalidRegister;
+                        },
+                        .arr_get_madd_f32, .arr_get_madd_i32 => {
+                            if (ins.dst >= reg_count or bc.unpackMacroRegC(ins.imm32) >= reg_count or
+                                bc.unpackMacroRegD(ins.imm32) >= reg_count)
+                            {
+                                return error.InvalidRegister;
+                            }
+                        },
+                        .arr_add_store_i32 => {
+                            if ((ins.dst != 0xFFFF and ins.dst >= reg_count) or bc.unpackMacroRegC(ins.imm32) >= reg_count) {
+                                return error.InvalidRegister;
+                            }
+                        },
+                        .arr_get_const_add_i32, .arr_get_const_add_f32 => {
+                            if (ins.dst >= reg_count) return error.InvalidRegister;
+                            if (bc.unpackMacroImm29(ins.imm32) < 0) return error.InvalidOpcode;
+                        },
+                    }
+                },
+                .macro_soa_ecs => {
+                    if (ins.a >= reg_count or ins.b >= reg_count) return error.InvalidRegister;
+                    const sub: bc.MacroSoaEcs = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                    switch (sub) {
+                        .soa_load2_add_store_f32, .soa_load2_sub_store_f32 => {
+                            if (ins.dst != 0xFFFF and ins.dst >= reg_count) return error.InvalidRegister;
+                        },
+                        else => {
+                            if (ins.dst >= reg_count) return error.InvalidRegister;
+                        },
+                    }
                 },
                 .mov,
                 .neg_i32,

@@ -1163,8 +1163,51 @@ test "P2 1.1 Wave A regression: unknown explicit dependsOn fails with r12-worksp
     }
 }
 
+test "S9 CLI args: optimize-tbc subcommand and run --collect-profile / --emit-profile / --pgo-profile flags" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const opt_cmd = try args_mod.parseArgs(a, &.{
+        "optimize-tbc", "in.tbc", "--profile", "in.tprof", "-o", "out.tbc", "--min-hot-count", "8", "--json",
+    });
+    switch (opt_cmd) {
+        .optimize_tbc => |o| {
+            try std.testing.expectEqualStrings("in.tbc", o.input_tbc);
+            try std.testing.expectEqualStrings("in.tprof", o.profile_path);
+            try std.testing.expectEqualStrings("out.tbc", o.out_path);
+            try std.testing.expectEqual(@as(u64, 8), o.min_hot_count);
+            try std.testing.expect(o.json);
+            try std.testing.expect(!o.allow_stale_profile);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    const run_cmd = try args_mod.parseArgs(a, &.{
+        "run", "app.tbc", "--entry", "tick", "--collect-profile=run.tprof", "--pgo-profile", "prev.tprof",
+    });
+    switch (run_cmd) {
+        .run => |r| {
+            try std.testing.expectEqualStrings("app.tbc", r.input_file);
+            try std.testing.expectEqualStrings("tick", r.entry);
+            try std.testing.expectEqualStrings("run.tprof", r.emit_profile.?);
+            try std.testing.expectEqualStrings("prev.tprof", r.pgo_profile.?);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+
+    const run_emit_cmd = try args_mod.parseArgs(a, &.{
+        "run", "app.tbc", "--emit-profile", "cap.tprof",
+    });
+    switch (run_emit_cmd) {
+        .run => |r| try std.testing.expectEqualStrings("cap.tprof", r.emit_profile.?),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 test {
     _ = @import("tests-mixed-tier.zig");
+    _ = @import("cmd-optimize-tbc.zig");
     _ = @import("watch/hir-contract-diff.zig");
     _ = @import("watch/ecs-schema-diff.zig");
     _ = @import("watch/module-tx.zig");
