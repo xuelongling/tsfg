@@ -177,10 +177,11 @@ test "R11 SPIR-V 1.3 validator inspects custom entry point, LocalSize, and rejec
 
 test "R11 Lavapipe Vulkan 1.3 UniformBuffer + StorageBuffer + PushConstants + GpuKernelCell Fence-Guarded Hot-Reload + Cache/OOM/DeviceLost" {
     const alloc = std.testing.allocator;
+    const is_win = @import("builtin").os.tag == .windows;
     var dev = try VulkanGpuDevice.init(
         alloc,
-        "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll",
-        "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json",
+        if (is_win) "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll" else "libvulkan.so.1",
+        if (is_win) "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json" else "/usr/share/vulkan/icd.d/lvp_icd.json",
         2 * 1024 * 1024,
     );
     defer dev.deinit();

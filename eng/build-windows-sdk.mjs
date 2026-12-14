@@ -36,6 +36,7 @@ import {
   auditSpdxAndGenerateSbom,
   signAndVerifyReleaseBundle,
 } from '../tooling/release/release-audit.mjs';
+import { stageNativeBuildDescriptors, writeSha256Sums } from './sdk-descriptors.mjs';
 
 const MSVC_CORE_LIBS = [
   'libcmt.lib',
@@ -702,11 +703,12 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     }
   }
 
-  // 3. Stage portable toolchain, Lavapipe Vulkan software fallback, and full documentation & examples
-  const [toolchainInfo, lavapipeInfo, docsInfo] = await Promise.all([
+  // 3. Stage portable toolchain, Lavapipe Vulkan software fallback, native build descriptors & docs
+  const [toolchainInfo, lavapipeInfo, docsInfo, descriptors] = await Promise.all([
     includeToolchain ? stagePortableToolchain(sdkDir, opts) : Promise.resolve({ included: false }),
     includeLavapipe ? stageLavapipeRedist(sdkDir, opts) : Promise.resolve({ included: false }),
     stageDocsAndExamples(sdkDir),
+    stageNativeBuildDescriptors(sdkDir, { platform: 'windows', arch: 'x64', version: '1.0.0' }),
   ]);
 
   // 4. Run Zero-Compiler-Dependency PE32+ closure audit (exe + dll), baseline x86-64-v2 ISA audit & SPDX 2.3 SBOM generation
@@ -750,8 +752,10 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     });
   }
 
+  const packageKind = includeToolchain ? 'sdk-monolith' : 'sdk-lightweight';
   const manifest = {
     components: {
+      descriptors,
       docs: docsInfo,
       dynamicRuntime: true,
       lavapipe: lavapipeInfo,
@@ -761,12 +765,13 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     fileCount: entries.length,
     files: entries,
     ...(isaAudit ? { isaBaselineAudits: isaAudit.binaries } : {}),
+    packageKind,
     peBinaryAudits: depAudit.binaryAudits.map(({ path: binPath, ...rest }) => ({
       ...rest,
       path: path.relative(sdkDir, binPath).replace(/\\/g, '/'),
     })),
     sbomDigest: spdxAudit.sbomDigest,
-    sdkName: 'tsfg-windows-x64-sdk',
+    sdkName: includeToolchain ? 'tsfg-windows-x64-sdk' : 'tsfg-sdk-windows-x64',
     target: WINDOWS_X64_TARGET,
     totalBytes,
     version: '1.0.0',
@@ -810,6 +815,62 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   };
 }
 
+/**
+ * Assemble the companion Windows x64 AOT toolchain package (`tsfg-aot-toolchain-windows-x64`)
+ * containing `toolchain/llvm/`, `toolchain/msvc/`, and `toolchain/winsdk/` plus `sdk-manifest.json`.
+ */
+export async function buildWindowsX64AotToolchain(outDir, opts = {}) {
+  const tcDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-aot-toolchain-windows-x64'));
+  await rm(tcDir, { recursive: true, force: true });
+  await mkdir(tcDir, { recursive: true });
+  await Promise.all([
+    cp(path.join(REPO_ROOT, 'LICENSE'), path.join(tcDir, 'LICENSE')),
+    cp(path.join(REPO_ROOT, 'NOTICE'), path.join(tcDir, 'NOTICE')),
+  ]);
+  const toolchainInfo = await stagePortableToolchain(tcDir, opts);
+  const files = await listFilesRecursive(tcDir);
+  const zeroNodeAudit = auditZeroNodeSdkFiles(files);
+  if (!zeroNodeAudit.ok) {
+    throw new Error(`windows-aot-toolchain: zero-Node violation: ${JSON.stringify(zeroNodeAudit.violations)}`);
+  }
+  const entries = [];
+  let totalBytes = 0;
+  for (const rel of files) {
+    const raw = await readFile(path.join(tcDir, rel));
+    totalBytes += raw.length;
+    entries.push({
+      path: rel,
+      bytes: raw.length,
+      sha256: `sha256:${createHash('sha256').update(raw).digest('hex')}`,
+    });
+  }
+  const manifest = {
+    components: { toolchain: toolchainInfo },
+    contractSetId: contractSetId(),
+    fileCount: entries.length,
+    files: entries,
+    packageKind: 'aot-toolchain',
+    sdkName: 'tsfg-aot-toolchain-windows-x64',
+    target: WINDOWS_X64_TARGET,
+    totalBytes,
+    version: '1.0.0',
+    zeroNodeAudit: { nodeBinaries: zeroNodeAudit.nodeBinaries, productScripts: zeroNodeAudit.productScripts },
+  };
+  await writeFile(path.join(tcDir, 'sdk-manifest.json'), canonical(manifest) + '\n', 'utf8');
+
+  let zipPath = null;
+  if (opts.zip) {
+    zipPath = typeof opts.zip === 'string' ? path.resolve(opts.zip) : `${tcDir}.zip`;
+    await createZipArchive(tcDir, zipPath);
+  }
+  return {
+    toolchainDir: tcDir,
+    zipPath,
+    manifest,
+    digest: sha256(Buffer.from(canonical(manifest), 'utf8')),
+  };
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (process.argv.includes('--fast-dev') || process.argv.includes('--fast-link')) {
     throw new Error('sdk: --fast-dev is forbidden in release Windows SDK packaging');
@@ -823,15 +884,32 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     const next = process.argv[zipIdx + 1];
     wantZip = next && !next.startsWith('--') ? next : true;
   }
-  const includeToolchain = !process.argv.includes('--no-toolchain');
-  const includeLavapipe = !process.argv.includes('--no-lavapipe');
+  const splitMode = process.argv.includes('--split');
+  const includeToolchain = !splitMode && !process.argv.includes('--no-toolchain');
+  const includeLavapipe = !splitMode && !process.argv.includes('--no-lavapipe');
   const forceRebuild = process.argv.includes('--force-rebuild');
+  const tcOutIdx = process.argv.indexOf('--aot-toolchain-out');
+  const tcOutDir = tcOutIdx >= 0
+    ? process.argv[tcOutIdx + 1]
+    : (splitMode ? path.join(path.dirname(path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-sdk-windows-x64'))), 'tsfg-aot-toolchain-windows-x64') : undefined);
+
   const res = await buildWindowsX64ProductSdk(outDir, {
     zip: wantZip,
     includeToolchain,
     includeLavapipe,
     forceRebuild,
   });
+  let tcRes = null;
+  if (tcOutDir) {
+    tcRes = await buildWindowsX64AotToolchain(tcOutDir, {
+      zip: Boolean(wantZip),
+    });
+  }
+  const sumTargets = [res.zipPath, tcRes?.zipPath].filter(Boolean);
+  let sha256Sums = null;
+  if (sumTargets.length > 0) {
+    sha256Sums = await writeSha256Sums(path.join(path.dirname(sumTargets[0]), 'SHA256SUMS.txt'), sumTargets);
+  }
   process.stdout.write(
     JSON.stringify({
       status: 'ok',
@@ -839,8 +917,16 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       zipPath: res.zipPath,
       fileCount: res.manifest.fileCount,
       totalBytes: res.manifest.totalBytes,
+      packageKind: res.manifest.packageKind,
       components: res.manifest.components,
       sdkDigest: res.sdkDigest,
+      aotToolchain: tcRes ? {
+        toolchainDir: tcRes.toolchainDir,
+        zipPath: tcRes.zipPath,
+        fileCount: tcRes.manifest.fileCount,
+        totalBytes: tcRes.manifest.totalBytes,
+      } : null,
+      sha256SumsPath: sha256Sums?.outFile ?? null,
     }) + '\n',
   );
 }

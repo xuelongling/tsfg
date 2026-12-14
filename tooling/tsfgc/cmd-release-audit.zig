@@ -578,10 +578,27 @@ const SdkAuditResult = struct {
     mjs_scripts: usize = 0,
     runtime_binary_violations: usize = 0,
     missing_native_bins: usize = 0,
+    missing_descriptors: usize = 0,
     isa_checked: usize = 0,
     total_files: usize = 0,
     total_bytes: u64 = 0,
+    aot_toolchain_files: usize = 0,
+    aot_toolchain_bytes: u64 = 0,
+    package_kind: []const u8 = "sdk-monolith",
 };
+
+fn readManifestPackageKindAlloc(allocator: std.mem.Allocator, io: std.Io, root_dir: []const u8) !?[]u8 {
+    const mf_path = try std.fs.path.join(allocator, &.{ root_dir, "sdk-manifest.json" });
+    defer allocator.free(mf_path);
+    const raw = ju.readFileAlloc(allocator, io, mf_path, 4 * 1024 * 1024) catch return null;
+    defer allocator.free(raw);
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch return null;
+    defer parsed.deinit();
+    if (parsed.value != .object) return null;
+    const pk = parsed.value.object.get("packageKind") orelse return null;
+    if (pk != .string or pk.string.len == 0) return null;
+    return try allocator.dupe(u8, pk.string);
+}
 
 fn isProductRuntimeBinaryName(name: []const u8) bool {
     return std.mem.eql(u8, name, "tsfg-runtime.exe") or
@@ -684,6 +701,58 @@ fn checkRuntimeSourceIsolation(
     }
 }
 
+fn auditAotToolchainDir(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    abs_tc: []const u8,
+    sdk_res: *SdkAuditResult,
+    violations: *std.ArrayListUnmanaged([]u8),
+) !void {
+    if (!ju.dirExists(io, abs_tc)) {
+        try violations.append(allocator, try std.fmt.allocPrint(allocator, "aot toolchain directory not found: {s}", .{abs_tc}));
+        return;
+    }
+    var has_linker = false;
+    var has_manifest = false;
+    var dir = try std.Io.Dir.cwd().openDir(io, abs_tc, .{ .iterate = true });
+    defer dir.close(io);
+    var walker = try dir.walk(allocator);
+    defer walker.deinit();
+    while (try walker.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        sdk_res.aot_toolchain_files += 1;
+        const full = try std.fs.path.join(allocator, &.{ abs_tc, entry.path });
+        defer allocator.free(full);
+        if (std.Io.Dir.cwd().statFile(io, full, .{})) |st| {
+            sdk_res.aot_toolchain_bytes += st.size;
+        } else |_| {}
+
+        const base = entry.basename;
+        if (std.mem.eql(u8, base, "lld-link.exe") or std.mem.eql(u8, base, "lld-link") or
+            std.mem.eql(u8, base, "ld.lld") or std.mem.eql(u8, base, "ld.lld.exe") or
+            std.mem.eql(u8, base, "ld64.lld"))
+        {
+            has_linker = true;
+        }
+        if (std.mem.eql(u8, base, "sdk-manifest.json")) has_manifest = true;
+        if (isForbiddenNodeArtifact(base, entry.path)) {
+            sdk_res.node_binaries += 1;
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation (aot-toolchain): forbidden Node artifact '{s}'", .{entry.path}));
+        }
+        if (std.mem.endsWith(u8, base, ".mjs")) {
+            sdk_res.mjs_scripts += 1;
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation (aot-toolchain): forbidden product .mjs script '{s}'", .{entry.path}));
+        }
+    }
+    if (!has_linker) {
+        sdk_res.missing_native_bins += 1;
+        try violations.append(allocator, try allocator.dupe(u8, "aot-toolchain layout violation: missing native LLD linker (lld-link / ld.lld / ld64.lld)"));
+    }
+    if (!has_manifest) {
+        try violations.append(allocator, try allocator.dupe(u8, "aot-toolchain layout violation: missing sdk-manifest.json"));
+    }
+}
+
 pub fn runAuditCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -697,6 +766,8 @@ pub fn runAuditCommand(
     }
 
     var sdk_res = SdkAuditResult{};
+    var detected_pkg_kind: ?[]u8 = null;
+    defer if (detected_pkg_kind) |k| allocator.free(k);
     var audited_bins: usize = 0;
     var spdx_checked: usize = 0;
     var spdx_missing: usize = 0;
@@ -711,77 +782,115 @@ pub fn runAuditCommand(
         if (!ju.dirExists(io, abs_sd)) {
             try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk directory not found: {s}", .{abs_sd}));
         } else {
-            var has_tsfgc = false;
-            var has_frontend = false;
-            var has_core_ir = false;
-            var has_runtime_exe = false;
-            var has_vm_exe = false;
-            var has_runtime_shared = false;
-            var has_runtime_h = false;
-            var has_val_helpers_h = false;
+            detected_pkg_kind = try readManifestPackageKindAlloc(allocator, io, abs_sd);
+            if (detected_pkg_kind) |pk| sdk_res.package_kind = pk;
 
-            var dir = try std.Io.Dir.cwd().openDir(io, abs_sd, .{ .iterate = true });
-            defer dir.close(io);
-            var walker = try dir.walk(allocator);
-            defer walker.deinit();
-            while (try walker.next(io)) |entry| {
-                if (entry.kind != .file) continue;
-                sdk_res.total_files += 1;
-                const full = try std.fs.path.join(allocator, &.{ abs_sd, entry.path });
-                defer allocator.free(full);
-                if (std.Io.Dir.cwd().statFile(io, full, .{})) |st| {
-                    sdk_res.total_bytes += st.size;
-                } else |_| {}
+            if (std.mem.eql(u8, sdk_res.package_kind, "aot-toolchain")) {
+                try auditAotToolchainDir(allocator, io, abs_sd, &sdk_res, &violations);
+                sdk_res.total_files = sdk_res.aot_toolchain_files;
+                sdk_res.total_bytes = sdk_res.aot_toolchain_bytes;
+            } else {
+                const is_lightweight = std.mem.eql(u8, sdk_res.package_kind, "sdk-lightweight");
+                var has_tsfgc = false;
+                var has_frontend = false;
+                var has_core_ir = false;
+                var has_runtime_exe = false;
+                var has_vm_exe = false;
+                var has_runtime_shared = false;
+                var has_runtime_static = false;
+                var has_runtime_h = false;
+                var has_val_helpers_h = false;
+                var has_cmake_cfg = false;
+                var has_pkg_config = false;
+                var has_zig_helper = false;
 
-                const base = entry.basename;
-                if (std.mem.eql(u8, base, "tsfgc.exe") or std.mem.eql(u8, base, "tsfgc")) has_tsfgc = true;
-                if (std.mem.eql(u8, base, "tsfg-frontend.exe") or std.mem.eql(u8, base, "tsfg-frontend")) has_frontend = true;
-                if (std.mem.eql(u8, base, "tsfg_core_ir.dll") or std.mem.eql(u8, base, "libtsfg_core_ir.so")) has_core_ir = true;
-                if (std.mem.eql(u8, base, "tsfg-runtime.exe") or std.mem.eql(u8, base, "tsfg-runtime")) has_runtime_exe = true;
-                if (std.mem.eql(u8, base, "tsfg-vm.exe") or std.mem.eql(u8, base, "tsfg-vm")) has_vm_exe = true;
-                if (std.mem.eql(u8, base, "tsfg_runtime.dll") or std.mem.eql(u8, base, "libtsfg_runtime.so")) has_runtime_shared = true;
-                if (std.mem.eql(u8, base, "tsfg_runtime.h")) has_runtime_h = true;
-                if (std.mem.eql(u8, base, "tsfg_val_helpers.h")) has_val_helpers_h = true;
+                var dir = try std.Io.Dir.cwd().openDir(io, abs_sd, .{ .iterate = true });
+                defer dir.close(io);
+                var walker = try dir.walk(allocator);
+                defer walker.deinit();
+                while (try walker.next(io)) |entry| {
+                    if (entry.kind != .file) continue;
+                    sdk_res.total_files += 1;
+                    const full = try std.fs.path.join(allocator, &.{ abs_sd, entry.path });
+                    defer allocator.free(full);
+                    if (std.Io.Dir.cwd().statFile(io, full, .{})) |st| {
+                        sdk_res.total_bytes += st.size;
+                    } else |_| {}
 
-                if (isForbiddenNodeArtifact(base, entry.path)) {
-                    sdk_res.node_binaries += 1;
-                    try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation: forbidden Node artifact '{s}'", .{entry.path}));
-                }
-                if (std.mem.endsWith(u8, base, ".mjs")) {
-                    sdk_res.mjs_scripts += 1;
-                    try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation: forbidden product .mjs script '{s}'", .{entry.path}));
-                }
-                if (isProductRuntimeBinaryName(base)) {
-                    const before = violations.items.len;
-                    try auditBinaryIsolation(allocator, io, full, opts.max_glibc, &violations);
-                    audited_bins += 1;
-                    if (!opts.skip_isa) {
-                        if (objdump_cached == null) objdump_cached = try sdk.resolveLlvmObjdumpExeAlloc();
-                        _ = try auditBinaryIsaStreaming(allocator, io, objdump_cached.?, full, &violations);
-                        sdk_res.isa_checked += 1;
+                    const base = entry.basename;
+                    if (std.mem.eql(u8, base, "tsfgc.exe") or std.mem.eql(u8, base, "tsfgc")) has_tsfgc = true;
+                    if (std.mem.eql(u8, base, "tsfg-frontend.exe") or std.mem.eql(u8, base, "tsfg-frontend")) has_frontend = true;
+                    if (std.mem.eql(u8, base, "tsfg_core_ir.dll") or std.mem.eql(u8, base, "libtsfg_core_ir.so") or std.mem.eql(u8, base, "libtsfg_core_ir.dylib")) has_core_ir = true;
+                    if (std.mem.eql(u8, base, "tsfg-runtime.exe") or std.mem.eql(u8, base, "tsfg-runtime")) has_runtime_exe = true;
+                    if (std.mem.eql(u8, base, "tsfg-vm.exe") or std.mem.eql(u8, base, "tsfg-vm")) has_vm_exe = true;
+                    if (std.mem.eql(u8, base, "tsfg_runtime.dll") or std.mem.eql(u8, base, "libtsfg_runtime.so") or std.mem.eql(u8, base, "libtsfg_runtime.dylib")) has_runtime_shared = true;
+                    if (std.mem.eql(u8, base, "tsfg_runtime.lib") or std.mem.eql(u8, base, "libtsfg_runtime.a")) has_runtime_static = true;
+                    if (std.mem.eql(u8, base, "tsfg_runtime.h")) has_runtime_h = true;
+                    if (std.mem.eql(u8, base, "tsfg_val_helpers.h")) has_val_helpers_h = true;
+                    if (std.mem.eql(u8, base, "tsfgConfig.cmake")) has_cmake_cfg = true;
+                    if (std.mem.eql(u8, base, "tsfg.pc")) has_pkg_config = true;
+                    if (std.mem.eql(u8, base, "tsfg_sdk.zig")) has_zig_helper = true;
+
+                    if (isForbiddenNodeArtifact(base, entry.path)) {
+                        sdk_res.node_binaries += 1;
+                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation: forbidden Node artifact '{s}'", .{entry.path}));
                     }
-                    if (violations.items.len > before) sdk_res.runtime_binary_violations += 1;
+                    if (std.mem.endsWith(u8, base, ".mjs")) {
+                        sdk_res.mjs_scripts += 1;
+                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation: forbidden product .mjs script '{s}'", .{entry.path}));
+                    }
+                    if (isProductRuntimeBinaryName(base)) {
+                        const before = violations.items.len;
+                        try auditBinaryIsolation(allocator, io, full, opts.max_glibc, &violations);
+                        audited_bins += 1;
+                        if (!opts.skip_isa) {
+                            if (objdump_cached == null) objdump_cached = try sdk.resolveLlvmObjdumpExeAlloc();
+                            _ = try auditBinaryIsaStreaming(allocator, io, objdump_cached.?, full, &violations);
+                            sdk_res.isa_checked += 1;
+                        }
+                        if (violations.items.len > before) sdk_res.runtime_binary_violations += 1;
+                    }
                 }
-            }
 
-            const required_checks = [_]struct { ok: bool, label: []const u8 }{
-                .{ .ok = has_tsfgc, .label = "tsfgc(.exe)" },
-                .{ .ok = has_frontend, .label = "tsfg-frontend(.exe)" },
-                .{ .ok = has_core_ir, .label = "tsfg_core_ir(.dll/.so)" },
-                .{ .ok = has_runtime_exe, .label = "tsfg-runtime(.exe)" },
-                .{ .ok = has_vm_exe, .label = "tsfg-vm(.exe)" },
-                .{ .ok = has_runtime_shared, .label = "tsfg_runtime(.dll/.so)" },
-            };
-            for (required_checks) |req| {
-                if (!req.ok) {
-                    sdk_res.missing_native_bins += 1;
-                    try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk layout violation: missing required native binary '{s}'", .{req.label}));
+                const required_checks = [_]struct { ok: bool, label: []const u8 }{
+                    .{ .ok = has_tsfgc, .label = "tsfgc(.exe)" },
+                    .{ .ok = has_frontend, .label = "tsfg-frontend(.exe)" },
+                    .{ .ok = has_core_ir or is_lightweight, .label = "tsfg_core_ir(.dll/.so)" },
+                    .{ .ok = has_runtime_exe or is_lightweight, .label = "tsfg-runtime(.exe)" },
+                    .{ .ok = has_vm_exe or is_lightweight, .label = "tsfg-vm(.exe)" },
+                    .{ .ok = has_runtime_shared or (is_lightweight and has_runtime_static), .label = "tsfg_runtime(.dll/.so/.a/.lib)" },
+                };
+                for (required_checks) |req| {
+                    if (!req.ok) {
+                        sdk_res.missing_native_bins += 1;
+                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk layout violation: missing required native binary '{s}'", .{req.label}));
+                    }
                 }
-            }
-            if (has_runtime_h and !has_val_helpers_h) {
-                try violations.append(allocator, try allocator.dupe(u8, "sdk layout violation: include/tsfg_runtime.h present without include/tsfg_val_helpers.h"));
+                if (has_runtime_h and !has_val_helpers_h) {
+                    try violations.append(allocator, try allocator.dupe(u8, "sdk layout violation: include/tsfg_runtime.h present without include/tsfg_val_helpers.h"));
+                }
+                if (is_lightweight) {
+                    const desc_checks = [_]struct { ok: bool, label: []const u8 }{
+                        .{ .ok = has_cmake_cfg, .label = "cmake/tsfgConfig.cmake" },
+                        .{ .ok = has_pkg_config, .label = "lib/pkgconfig/tsfg.pc" },
+                        .{ .ok = has_zig_helper, .label = "zig/tsfg_sdk.zig" },
+                    };
+                    for (desc_checks) |dc| {
+                        if (!dc.ok) {
+                            sdk_res.missing_descriptors += 1;
+                            try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk layout violation: missing native build descriptor '{s}'", .{dc.label}));
+                        }
+                    }
+                }
             }
         }
+    }
+
+    // 1b. Optional split AOT toolchain directory audit (`--aot-toolchain <dir>`)
+    if (opts.aot_toolchain_dir) |atd| {
+        const abs_atd = try ju.resolvePathAlloc(allocator, io, atd);
+        defer allocator.free(abs_atd);
+        try auditAotToolchainDir(allocator, io, abs_atd, &sdk_res, &violations);
     }
 
     // 2. Explicit binary PE32+/ELF64 + streaming ISA audit (`--binaries a,b`)
@@ -886,7 +995,7 @@ pub fn runAuditCommand(
     defer out.deinit(allocator);
     try out.print(
         allocator,
-        "{{\"status\":\"{s}\",\"ok\":{s},\"auditedBinaries\":{d},\"isaChecked\":{d},\"spdxChecked\":{d},\"spdxMissing\":{d},\"sdk\":{{\"totalFiles\":{d},\"totalBytes\":{d},\"nodeBinaries\":{d},\"mjsScripts\":{d},\"missingNativeBins\":{d},\"runtimeBinaryViolations\":{d}}},\"violations\":[",
+        "{{\"status\":\"{s}\",\"ok\":{s},\"auditedBinaries\":{d},\"isaChecked\":{d},\"spdxChecked\":{d},\"spdxMissing\":{d},\"sdk\":{{\"packageKind\":\"{s}\",\"totalFiles\":{d},\"totalBytes\":{d},\"nodeBinaries\":{d},\"mjsScripts\":{d},\"missingNativeBins\":{d},\"missingDescriptors\":{d},\"runtimeBinaryViolations\":{d},\"aotToolchainFiles\":{d},\"aotToolchainBytes\":{d}}},\"violations\":[",
         .{
             if (ok) "ok" else "fail",
             if (ok) "true" else "false",
@@ -894,12 +1003,16 @@ pub fn runAuditCommand(
             sdk_res.isa_checked,
             spdx_checked,
             spdx_missing,
+            sdk_res.package_kind,
             sdk_res.total_files,
             sdk_res.total_bytes,
             sdk_res.node_binaries,
             sdk_res.mjs_scripts,
             sdk_res.missing_native_bins,
+            sdk_res.missing_descriptors,
             sdk_res.runtime_binary_violations,
+            sdk_res.aot_toolchain_files,
+            sdk_res.aot_toolchain_bytes,
         },
     );
     for (violations.items, 0..) |v, i| {

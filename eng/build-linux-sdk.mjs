@@ -32,6 +32,7 @@ import {
   auditSpdxAndGenerateSbom,
   signAndVerifyReleaseBundle,
 } from '../tooling/release/release-audit.mjs';
+import { stageNativeBuildDescriptors, writeSha256Sums } from './sdk-descriptors.mjs';
 
 export { inspectElf64Binary, inspectUnixStaticArchive };
 
@@ -117,12 +118,14 @@ const LINUX_SDK_README_MD = `<!-- SPDX-License-Identifier: MIT -->
 
 # tsfg Linux x64 Binary SDK
 
-Self-contained Linux x64 (\`linux-x86_64-gnu\`, baseline \`x86-64-v2\`, Debian 12 \`<= GLIBC_${R13_LINUX_GLIBC_BASELINE}\`) binary distribution for **tsfg (TypeScript for Games)**.
+Self-contained lightweight Linux x64 (\`linux-x86_64-gnu\`, baseline \`x86-64-v2\`, Debian 12 \`<= GLIBC_${R13_LINUX_GLIBC_BASELINE}\`) binary distribution for **tsfg (TypeScript for Games)**.
 
 ## Contents
 
 - \`bin/\` — \`tsfgc\`, \`tsfg-frontend\`, \`libtsfg_core_ir.so\`, \`tsfg-runtime\`, \`tsfg-vm\`
-- \`lib/\` — \`libtsfg_runtime.a\`, \`libtsfg_runtime.so\`
+- \`lib/\` — \`libtsfg_runtime.a\`, \`libtsfg_runtime.so\`, \`lib/pkgconfig/tsfg.pc\`
+- \`cmake/\` — \`tsfgConfig.cmake\`, \`tsfgConfigVersion.cmake\`
+- \`zig/\` — \`tsfg_sdk.zig\` Zig 0.16 integration helper
 - \`include/\` — \`tsfg_runtime.h\` public C/C++ host & AOT ABI header, \`tsfg_val_helpers.h\` C99/C++ TsfgVal & ScopedShadowFrame helpers, \`tsfg_core_ir.h\` compiler toolchain embedding ABI header
 - \`stdlib/\` — \`tsfg-prelude.d.ts\` built-in language type & marker declarations
 - \`tooling/vscode-tsfg/\` — VS Code extension (native \`tsfgc lsp\` / \`tsfgc dap\` over stdio)
@@ -130,6 +133,8 @@ Self-contained Linux x64 (\`linux-x86_64-gnu\`, baseline \`x86-64-v2\`, Debian 1
 - \`docs/\` — user documentation ([Documentation Index](docs/README.md))
 - \`examples/\` — runnable TypeScript (\`examples/hello/hello.ts\`), C host (\`examples/c-host/main.c\`), and 100k-entity swarm showcase (\`examples/flagship-swarm-sim/\`)
 - \`sdk-manifest.json\`, \`sdk-provenance.sig.json\`, \`spdx-sbom.json\`, \`LICENSE\`, \`NOTICE\`
+
+For AOT native linking (\`--emit tbc,hot-so\` / \`tsfgc aot\`), extract the companion \`tsfg-aot-toolchain-linux-x64\` archive next to this directory or set \`TSFG_AOT_TOOLCHAIN_DIR\`.
 `;
 
 const EXAMPLE_HELLO_TS = `// SPDX-License-Identifier: MIT
@@ -175,6 +180,7 @@ function resolveTsFrontendGoRoot(overrideRoot = undefined) {
     overrideRoot,
     process.env.TSFG_TYPESCRIPT_GO_ROOT,
     path.resolve(REPO_ROOT, '..', 'typescript', 'tsc'),
+    path.resolve(REPO_ROOT, '..', 'TypeScript', 'tsc'),
   ].filter(Boolean);
   for (const c of candidates) {
     if (existsSync(path.join(c, 'cmd', 'tsfg-frontend', 'main.go'))) return path.resolve(c);
@@ -213,7 +219,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
   if (needsZigBuild && existsSync(path.join(runtimeDir, 'build.zig'))) {
     const zigArgs = [
       'build',
-      '-Dtarget=x86_64-linux-gnu',
+      '-Dtarget=x86_64-linux-gnu.2.36',
       '-Dcpu=x86_64_v2',
       '-Dflat=true',
       '--release=safe',
@@ -313,7 +319,7 @@ export async function ensureLinuxCompilerArtifacts(opts = {}) {
       resolveZigExe(opts.zig),
       [
         'build',
-        '-Dtarget=x86_64-linux-gnu',
+        '-Dtarget=x86_64-linux-gnu.2.36',
         '-Dcpu=x86_64_v2',
         '-Dflat=true',
         '--release=safe',
@@ -336,6 +342,41 @@ export async function ensureLinuxCompilerArtifacts(opts = {}) {
   const coreIrHeader = path.join(REPO_ROOT, 'include', 'tsfg_core_ir.h');
   if (!existsSync(coreIrHeader)) throw new Error(`linux-sdk: required header missing: ${coreIrHeader}`);
   return { tsfgcExe, coreIrSo, coreIrHeader };
+}
+
+function resolveStripExe(overrideExe = undefined) {
+  const llvmDir = process.env.TSFG_LOCKED_LLVM;
+  const candidates = [
+    overrideExe,
+    process.env.TSFG_LLVM_STRIP,
+    llvmDir ? path.join(llvmDir, 'llvm-strip') : null,
+    'llvm-strip',
+    'strip',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (c === 'llvm-strip' || c === 'strip') {
+      const probe = spawnSync(c, ['--version'], { windowsHide: true });
+      if (probe.status === 0) return c;
+    } else if (existsSync(c)) {
+      return c;
+    }
+  }
+  return null;
+}
+
+function stripElfFilesBestEffort(filePaths, opts = {}) {
+  if (opts.stripBinaries === false) return { stripped: 0, tool: null };
+  const stripExe = resolveStripExe(opts.stripExe);
+  if (!stripExe) return { stripped: 0, tool: null };
+  let stripped = 0;
+  for (const fp of filePaths) {
+    if (!fp || !existsSync(fp)) continue;
+    const isShared = fp.endsWith('.so');
+    const args = isShared ? ['--strip-unneeded', fp] : ['--strip-debug', fp];
+    const r = spawnSync(stripExe, args, { windowsHide: true, maxBuffer: 8 * 1024 * 1024 });
+    if (r.status === 0) stripped++;
+  }
+  return { stripped, tool: stripExe };
 }
 
 /**
@@ -431,13 +472,116 @@ async function listFilesRecursive(dir, relBase = '') {
 }
 
 /**
- * Assemble a complete standalone Linux x86_64 GNU Product SDK in `outDir`.
+ * Assemble the optional companion Linux x64 AOT toolchain package (`tsfg-aot-toolchain-linux-x64`)
+ * containing LLD (`ld.lld`, `llvm-objdump`) and optional Zig helper so `tsfgc` discovers it via
+ * sibling directory or `TSFG_AOT_TOOLCHAIN_DIR`.
+ */
+export async function buildLinuxX64AotToolchain(outDir, opts = {}) {
+  const version = opts.version ?? '1.0.0';
+  const tcDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-aot-toolchain-linux-x64'));
+  await rm(tcDir, { recursive: true, force: true });
+  const llvmBinDst = path.join(tcDir, 'toolchain', 'llvm', 'bin');
+  await mkdir(llvmBinDst, { recursive: true });
+
+  const llvmBinSrc = opts.llvmBinDir ?? process.env.TSFG_LOCKED_LLVM ?? null;
+  const resolveTool = (name) => {
+    if (llvmBinSrc && existsSync(path.join(llvmBinSrc, name))) return path.join(llvmBinSrc, name);
+    const w = spawnSync('which', [name], { windowsHide: true });
+    if (w.status === 0) {
+      const p = w.stdout.toString('utf8').trim();
+      if (p && existsSync(p)) return p;
+    }
+    return null;
+  };
+
+  const ldLld = resolveTool('ld.lld');
+  if (!ldLld) {
+    throw new Error('linux-aot-toolchain: ld.lld not found (set TSFG_LOCKED_LLVM or install lld)');
+  }
+  const objdump = resolveTool('llvm-objdump');
+
+  const copies = [
+    cp(ldLld, path.join(llvmBinDst, 'ld.lld'), { dereference: true }),
+    cp(path.join(REPO_ROOT, 'LICENSE'), path.join(tcDir, 'LICENSE')),
+    cp(path.join(REPO_ROOT, 'NOTICE'), path.join(tcDir, 'NOTICE')),
+  ];
+  if (objdump) copies.push(cp(objdump, path.join(llvmBinDst, 'llvm-objdump'), { dereference: true }));
+  await Promise.all(copies);
+  stripElfFilesBestEffort(
+    [
+      path.join(llvmBinDst, 'ld.lld'),
+      ...(objdump ? [path.join(llvmBinDst, 'llvm-objdump')] : []),
+    ],
+    opts,
+  );
+
+  const files = await listFilesRecursive(tcDir);
+  const zeroNodeAudit = auditZeroNodeSdkFiles(files);
+  if (!zeroNodeAudit.ok) {
+    throw new Error(`linux-aot-toolchain: zero-Node violation: ${JSON.stringify(zeroNodeAudit.violations)}`);
+  }
+  const entries = [];
+  let totalBytes = 0;
+  for (const rel of files) {
+    const raw = await readFile(path.join(tcDir, rel));
+    totalBytes += raw.length;
+    entries.push({
+      path: rel,
+      bytes: raw.length,
+      sha256: `sha256:${createHash('sha256').update(raw).digest('hex')}`,
+    });
+  }
+
+  const manifest = {
+    components: {
+      ldLld: true,
+      llvmObjdump: Boolean(objdump),
+    },
+    contractSetId: contractSetId(),
+    fileCount: entries.length,
+    files: entries,
+    packageKind: 'aot-toolchain',
+    sdkName: 'tsfg-aot-toolchain-linux-x64',
+    target: LINUX_X64_TARGET,
+    totalBytes,
+    version,
+    zeroNodeAudit: { nodeBinaries: zeroNodeAudit.nodeBinaries, productScripts: zeroNodeAudit.productScripts },
+  };
+  await writeFile(path.join(tcDir, 'sdk-manifest.json'), canonical(manifest) + '\n', 'utf8');
+
+  let archivePath = null;
+  let archiveBytes = 0;
+  if (opts.archivePath) {
+    archivePath = path.resolve(opts.archivePath);
+    await mkdir(path.dirname(archivePath), { recursive: true });
+    const tr = spawnSync('tar', ['-czf', archivePath, '-C', path.dirname(tcDir), path.basename(tcDir)], {
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (tr.status !== 0) {
+      throw new Error(`linux-aot-toolchain: tar archive failed:\n${tr.stderr.toString('utf8')}`);
+    }
+    archiveBytes = (await readFile(archivePath)).length;
+  }
+
+  return {
+    toolchainDir: tcDir,
+    manifest,
+    archivePath,
+    archiveBytes,
+    digest: sha256(Buffer.from(canonical(manifest), 'utf8')),
+  };
+}
+
+/**
+ * Assemble a complete standalone lightweight Linux x86_64 GNU Product SDK in `outDir`.
  */
 export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   if (opts.fastDev || opts.fastDevLink || opts.fastLink) {
     throw new Error('linux-sdk: --fast-dev is forbidden in release Linux SDK packaging');
   }
-  const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-linux-x64-sdk'));
+  const version = opts.version ?? '1.0.0';
+  const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-sdk-linux-x64'));
   await rm(sdkDir, { recursive: true, force: true });
   for (const sub of ['bin', 'lib', 'include', 'stdlib', 'tooling', 'contracts']) {
     await mkdir(path.join(sdkDir, sub), { recursive: true });
@@ -469,6 +613,24 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     binaryCopies.push(cp(compiler.coreIrSo, path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')));
   }
   await Promise.all(binaryCopies);
+
+  stripElfFilesBestEffort(
+    [
+      path.join(sdkDir, 'bin', 'tsfgc'),
+      path.join(sdkDir, 'bin', 'tsfg-runtime'),
+      path.join(sdkDir, 'bin', 'tsfg-vm'),
+      path.join(sdkDir, 'lib', 'libtsfg_runtime.a'),
+      path.join(sdkDir, 'lib', 'libtsfg_runtime.so'),
+      ...(compiler.coreIrSo ? [path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')] : []),
+    ],
+    opts,
+  );
+
+  const descriptors = await stageNativeBuildDescriptors(sdkDir, {
+    platform: 'linux',
+    arch: 'x64',
+    version,
+  });
 
   await Promise.all([
     cp(path.join(REPO_ROOT, 'tooling', 'vscode-tsfg'), path.join(sdkDir, 'tooling', 'vscode-tsfg'), { recursive: true }),
@@ -567,6 +729,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     })),
     components: {
       coreIrSharedLib: Boolean(compiler.coreIrSo),
+      descriptors,
       docs: docsInfo,
       sharedRuntime: true,
     },
@@ -576,11 +739,12 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     files: entries,
     glibcBaseline: elfDepAudit.maxGlibcBaseline,
     ...(isaAudit ? { isaBaselineAudits: isaAudit.binaries } : {}),
+    packageKind: 'sdk-lightweight',
     sbomDigest: spdxAudit.sbomDigest,
-    sdkName: 'tsfg-linux-x64-sdk',
+    sdkName: 'tsfg-sdk-linux-x64',
     target: LINUX_X64_TARGET,
     totalBytes,
-    version: '1.0.0',
+    version,
     zeroNodeAudit: { nodeBinaries: zeroNodeAudit.nodeBinaries, productScripts: zeroNodeAudit.productScripts },
   };
   await writeFile(path.join(sdkDir, 'sdk-manifest.json'), canonical(manifest) + '\n', 'utf8');
@@ -602,8 +766,25 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     'utf8',
   );
 
+  let archivePath = null;
+  let archiveBytes = 0;
+  if (opts.archivePath) {
+    archivePath = path.resolve(opts.archivePath);
+    await mkdir(path.dirname(archivePath), { recursive: true });
+    const tr = spawnSync('tar', ['-czf', archivePath, '-C', path.dirname(sdkDir), path.basename(sdkDir)], {
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+    if (tr.status !== 0) {
+      throw new Error(`linux-sdk: tar archive failed:\n${tr.stderr.toString('utf8')}`);
+    }
+    archiveBytes = (await readFile(archivePath)).length;
+  }
+
   return {
     sdkDir,
+    archivePath,
+    archiveBytes,
     manifest,
     provenance,
     elfDepAudit,
@@ -621,14 +802,45 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   const outIdx = process.argv.indexOf('--out');
   const outDir = outIdx >= 0 ? process.argv[outIdx + 1] : undefined;
-  const res = await buildLinuxX64ProductSdk(outDir);
+  const archIdx = process.argv.indexOf('--archive');
+  const archivePath = archIdx >= 0 ? process.argv[archIdx + 1] : undefined;
+  const tcOutIdx = process.argv.indexOf('--aot-toolchain-out');
+  const tcOutDir = tcOutIdx >= 0 ? process.argv[tcOutIdx + 1] : undefined;
+  const tcArchIdx = process.argv.indexOf('--aot-toolchain-archive');
+  const tcArchivePath = tcArchIdx >= 0 ? process.argv[tcArchIdx + 1] : undefined;
+  const sumsIdx = process.argv.indexOf('--sha256sums');
+  const sha256SumsOut = sumsIdx >= 0 ? process.argv[sumsIdx + 1] : undefined;
+
+  const res = await buildLinuxX64ProductSdk(outDir, { archivePath });
+  let tcRes = null;
+  if (tcOutDir || tcArchivePath) {
+    tcRes = await buildLinuxX64AotToolchain(tcOutDir, { archivePath: tcArchivePath });
+  }
+  const sumTargets = [res.archivePath, tcRes?.archivePath].filter(Boolean);
+  let sha256Sums = null;
+  if (sha256SumsOut && sumTargets.length > 0) {
+    sha256Sums = await writeSha256Sums(path.resolve(sha256SumsOut), sumTargets);
+  } else if (sumTargets.length > 0) {
+    sha256Sums = await writeSha256Sums(path.join(path.dirname(sumTargets[0]), 'SHA256SUMS.txt'), sumTargets);
+  }
+
   process.stdout.write(JSON.stringify({
     status: 'ok',
     target: LINUX_X64_TARGET.target,
     sdkDir: res.sdkDir,
+    archivePath: res.archivePath,
+    archiveBytes: res.archiveBytes,
     fileCount: res.manifest.fileCount,
+    totalBytes: res.manifest.totalBytes,
     glibcBaseline: res.manifest.glibcBaseline,
     sdkDigest: res.sdkDigest,
+    aotToolchain: tcRes ? {
+      toolchainDir: tcRes.toolchainDir,
+      archivePath: tcRes.archivePath,
+      archiveBytes: tcRes.archiveBytes,
+      fileCount: tcRes.manifest.fileCount,
+    } : null,
+    sha256SumsPath: sha256Sums?.outFile ?? null,
     elfBinaries: res.elfAudits.map((a) => ({
       path: a.path,
       bytes: a.bytes,

@@ -24,19 +24,25 @@ pub fn build(b: *std.Build) void {
     const flat = b.option(
         bool,
         "flat",
-        "Install binaries and libraries directly into the prefix root (matching E:\\tsfg-build\\runtime layout)",
+        "Install binaries and libraries directly into the prefix root (matching build-root layout)",
+    ) orelse false;
+    const lib_only = b.option(
+        bool,
+        "lib-only",
+        "Build and install only the static libtsfg_runtime.a / tsfg_runtime.lib archive (for cross-platform matrix targets)",
     ) orelse false;
 
     const is_windows = target.result.os.tag == .windows;
     const is_linux = target.result.os.tag == .linux;
-    const link_libc: ?bool = if (is_linux) true else null;
+    const is_posix = !is_windows;
+    const link_libc: ?bool = if (is_posix) true else null;
 
     // 1. Static runtime library (`tsfg_runtime.lib` / `libtsfg_runtime.a`)
     const static_mod = b.createModule(.{
         .root_source_file = b.path("tsfg-runtime.zig"),
         .target = target,
         .optimize = optimize,
-        .pic = if (is_linux) true else null,
+        .pic = if (is_posix) true else null,
         .link_libc = link_libc,
     });
     const rt_static = b.addLibrary(.{
@@ -47,87 +53,99 @@ pub fn build(b: *std.Build) void {
     rt_static.lto = .none;
     rt_static.bundle_compiler_rt = true;
 
-    // 2. Dynamic runtime library (`tsfg_runtime.dll` + `tsfg_runtime.dll.lib` / `libtsfg_runtime.so`)
-    const shared_mod = b.createModule(.{
-        .root_source_file = b.path("tsfg-runtime.zig"),
-        .target = target,
-        .optimize = optimize,
-        .pic = if (is_linux) true else null,
-        .link_libc = link_libc,
-    });
-    const rt_shared = b.addLibrary(.{
-        .linkage = .dynamic,
-        .name = "tsfg_runtime",
-        .root_module = shared_mod,
-    });
-    rt_shared.lto = .none;
-
-    // 3. Unified runtime CLI (`tsfg-runtime.exe` / `tsfg-runtime`)
-    const rt_cli_mod = b.createModule(.{
-        .root_source_file = b.path("tsfg-runtime-cli.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = link_libc,
-    });
-    const rt_exe = b.addExecutable(.{
-        .name = "tsfg-runtime",
-        .root_module = rt_cli_mod,
-    });
-    rt_exe.lto = .none;
-
-    // 4. Standalone VM CLI (`tsfg-vm.exe` / `tsfg-vm`)
-    const vm_cli_mod = b.createModule(.{
-        .root_source_file = b.path("tsfg-vm-cli.zig"),
-        .target = target,
-        .optimize = optimize,
-        .link_libc = link_libc,
-    });
-    const vm_exe = b.addExecutable(.{
-        .name = "tsfg-vm",
-        .root_module = vm_cli_mod,
-    });
-    vm_exe.lto = .none;
-
-    if (flat) {
-        b.getInstallStep().dependOn(&b.addInstallArtifact(rt_static, .{
-            .dest_dir = .{ .override = .prefix },
-            .pdb_dir = .disabled,
-        }).step);
-        b.getInstallStep().dependOn(&b.addInstallArtifact(rt_shared, .{
-            .dest_dir = .{ .override = .prefix },
-            .implib_dir = .disabled,
-            .pdb_dir = .disabled,
-        }).step);
-        if (is_windows) {
-            b.getInstallStep().dependOn(&b.addInstallFileWithDir(
-                rt_shared.getEmittedImplib(),
-                .prefix,
-                "tsfg_runtime.dll.lib",
-            ).step);
+    if (lib_only) {
+        if (flat) {
+            b.getInstallStep().dependOn(&b.addInstallArtifact(rt_static, .{
+                .dest_dir = .{ .override = .prefix },
+                .pdb_dir = .disabled,
+            }).step);
+        } else {
+            b.installArtifact(rt_static);
         }
-        b.getInstallStep().dependOn(&b.addInstallArtifact(rt_exe, .{
-            .dest_dir = .{ .override = .prefix },
-            .pdb_dir = .disabled,
-        }).step);
-        b.getInstallStep().dependOn(&b.addInstallArtifact(vm_exe, .{
-            .dest_dir = .{ .override = .prefix },
-            .pdb_dir = .disabled,
-        }).step);
     } else {
-        b.installArtifact(rt_static);
-        b.getInstallStep().dependOn(&b.addInstallArtifact(rt_shared, .{
-            .implib_dir = .disabled,
-        }).step);
-        if (is_windows) {
-            b.getInstallStep().dependOn(&b.addInstallFileWithDir(
-                rt_shared.getEmittedImplib(),
-                .lib,
-                "tsfg_runtime.dll.lib",
-            ).step);
+        // 2. Dynamic runtime library (`tsfg_runtime.dll` + `tsfg_runtime.dll.lib` / `libtsfg_runtime.so` / `libtsfg_runtime.dylib`)
+        const shared_mod = b.createModule(.{
+            .root_source_file = b.path("tsfg-runtime.zig"),
+            .target = target,
+            .optimize = optimize,
+            .pic = if (is_posix) true else null,
+            .link_libc = link_libc,
+        });
+        const rt_shared = b.addLibrary(.{
+            .linkage = .dynamic,
+            .name = "tsfg_runtime",
+            .root_module = shared_mod,
+        });
+        rt_shared.lto = .none;
+
+        // 3. Unified runtime CLI (`tsfg-runtime.exe` / `tsfg-runtime`)
+        const rt_cli_mod = b.createModule(.{
+            .root_source_file = b.path("tsfg-runtime-cli.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = link_libc,
+        });
+        const rt_exe = b.addExecutable(.{
+            .name = "tsfg-runtime",
+            .root_module = rt_cli_mod,
+        });
+        rt_exe.lto = .none;
+
+        // 4. Standalone VM CLI (`tsfg-vm.exe` / `tsfg-vm`)
+        const vm_cli_mod = b.createModule(.{
+            .root_source_file = b.path("tsfg-vm-cli.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = link_libc,
+        });
+        const vm_exe = b.addExecutable(.{
+            .name = "tsfg-vm",
+            .root_module = vm_cli_mod,
+        });
+        vm_exe.lto = .none;
+
+        if (flat) {
+            b.getInstallStep().dependOn(&b.addInstallArtifact(rt_static, .{
+                .dest_dir = .{ .override = .prefix },
+                .pdb_dir = .disabled,
+            }).step);
+            b.getInstallStep().dependOn(&b.addInstallArtifact(rt_shared, .{
+                .dest_dir = .{ .override = .prefix },
+                .implib_dir = .disabled,
+                .pdb_dir = .disabled,
+            }).step);
+            if (is_windows) {
+                b.getInstallStep().dependOn(&b.addInstallFileWithDir(
+                    rt_shared.getEmittedImplib(),
+                    .prefix,
+                    "tsfg_runtime.dll.lib",
+                ).step);
+            }
+            b.getInstallStep().dependOn(&b.addInstallArtifact(rt_exe, .{
+                .dest_dir = .{ .override = .prefix },
+                .pdb_dir = .disabled,
+            }).step);
+            b.getInstallStep().dependOn(&b.addInstallArtifact(vm_exe, .{
+                .dest_dir = .{ .override = .prefix },
+                .pdb_dir = .disabled,
+            }).step);
+        } else {
+            b.installArtifact(rt_static);
+            b.getInstallStep().dependOn(&b.addInstallArtifact(rt_shared, .{
+                .implib_dir = .disabled,
+            }).step);
+            if (is_windows) {
+                b.getInstallStep().dependOn(&b.addInstallFileWithDir(
+                    rt_shared.getEmittedImplib(),
+                    .lib,
+                    "tsfg_runtime.dll.lib",
+                ).step);
+            }
+            b.installArtifact(rt_exe);
+            b.installArtifact(vm_exe);
         }
-        b.installArtifact(rt_exe);
-        b.installArtifact(vm_exe);
     }
+    _ = is_linux;
 
     // Registered VM predecode & GPU Compute v2 production modules:
     //   - vm/dispatch-super.zig, vm/predecode.zig, vm/superinstructions.zig
@@ -153,6 +171,7 @@ pub fn build(b: *std.Build) void {
     // 5. Unit & integration test suite (`zig build test`)
     const test_step = b.step("test", "Run all tsfg runtime Zig unit and integration tests");
     const host_target = b.graph.host;
+    const host_is_posix = host_target.result.os.tag != .windows;
     const test_entries = [_]struct { name: []const u8, path: []const u8 }{
         .{ .name = "test-core-runtime", .path = "tsfg-core-runtime-test.zig" },
         .{ .name = "test-vm", .path = "tsfg-vm-test.zig" },
@@ -167,10 +186,12 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path(entry.path),
             .target = host_target,
             .optimize = .Debug,
+            .link_libc = if (host_is_posix) true else null,
         });
         const unit_tests = b.addTest(.{
             .name = entry.name,
             .root_module = test_mod,
+            .use_llvm = if (host_is_posix and host_target.result.cpu.arch == .x86_64) true else null,
         });
         const run_tests = b.addRunArtifact(unit_tests);
         test_step.dependOn(&run_tests.step);

@@ -133,6 +133,7 @@ pub const WatchOpts = struct {
 
 pub const AuditOpts = struct {
     sdk_dir: ?[]const u8 = null,
+    aot_toolchain_dir: ?[]const u8 = null,
     repo_dir: ?[]const u8 = null,
     binaries: []const []const u8 = &.{},
     out_sbom: ?[]const u8 = null,
@@ -1099,6 +1100,14 @@ fn parseAudit(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
             switch (try requireVal(arena, "audit", raw_args, i)) {
                 .val => |v| {
                     opts.sdk_dir = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--aot-toolchain")) {
+            switch (try requireVal(arena, "audit", raw_args, i)) {
+                .val => |v| {
+                    opts.aot_toolchain_dir = v;
                     i += 1;
                 },
                 .err => |e| return .{ .usage_error = e },

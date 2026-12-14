@@ -10,18 +10,57 @@ pub const SymbolPtr = *const anyopaque;
 
 pub const IS_WINDOWS = builtin.os.tag == .windows;
 pub const IS_LINUX = builtin.os.tag == .linux;
+pub const IS_MACOS = builtin.os.tag == .macos;
+pub const IS_IOS = builtin.os.tag == .ios;
+pub const IS_DARWIN = IS_MACOS or IS_IOS;
+pub const IS_ANDROID = IS_LINUX and builtin.abi.isAndroid();
+pub const IS_OHOS = IS_LINUX and builtin.abi.isOpenHarmony();
+pub const IS_POSIX = !IS_WINDOWS;
 
-pub const TARGET_NAME: []const u8 = if (IS_LINUX)
-    "linux-x86_64-gnu"
+pub const TARGET_NAME: []const u8 = if (IS_WINDOWS)
+    (if (builtin.cpu.arch == .aarch64) "windows-aarch64-msvc" else "windows-x86_64-msvc")
+else if (IS_MACOS)
+    (if (builtin.cpu.arch == .aarch64) "macos-arm64" else "macos-x86_64")
+else if (IS_IOS)
+    "ios-arm64"
+else if (IS_ANDROID)
+    (if (builtin.cpu.arch == .aarch64) "android-arm64" else "android-x86_64")
+else if (IS_OHOS)
+    "ohos-arm64"
+else if (IS_LINUX)
+    (if (builtin.cpu.arch == .aarch64)
+        (if (builtin.abi.isMusl()) "linux-aarch64-musl" else "linux-aarch64-gnu")
+    else if (builtin.abi.isMusl())
+        "linux-x86_64-musl"
+    else
+        "linux-x86_64-gnu")
 else
-    "windows-x86_64-msvc";
+    "unknown-posix";
 
-pub const TARGET_TRIPLE: []const u8 = if (IS_LINUX)
-    "x86_64-unknown-linux-gnu"
+pub const TARGET_TRIPLE: []const u8 = if (IS_WINDOWS)
+    (if (builtin.cpu.arch == .aarch64) "aarch64-pc-windows-msvc" else "x86_64-pc-windows-msvc")
+else if (IS_MACOS)
+    (if (builtin.cpu.arch == .aarch64) "aarch64-apple-darwin" else "x86_64-apple-darwin")
+else if (IS_IOS)
+    "aarch64-apple-ios"
+else if (IS_ANDROID)
+    "aarch64-linux-android"
+else if (IS_OHOS)
+    "aarch64-linux-ohos"
+else if (IS_LINUX)
+    (if (builtin.cpu.arch == .aarch64)
+        (if (builtin.abi.isMusl()) "aarch64-unknown-linux-musl" else "aarch64-unknown-linux-gnu")
+    else
+        "x86_64-unknown-linux-gnu")
 else
-    "x86_64-pc-windows-msvc";
+    "unknown-unknown-unknown";
 
-pub const LLVM_DATALAYOUT: []const u8 = if (IS_LINUX)
+pub const LLVM_DATALAYOUT: []const u8 = if (builtin.cpu.arch == .aarch64)
+    (if (IS_DARWIN)
+        "e-m:o-i64:64-i128:128-n32:64-S128"
+    else
+        "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128")
+else if (IS_LINUX)
     "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 else
     "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
@@ -51,12 +90,20 @@ const Win32 = struct {
 const Posix = struct {
     const RTLD_NOW: c_int = 2;
     const RTLD_LOCAL: c_int = 0;
+    const CLOCK_MONOTONIC: c_int = if (IS_DARWIN) 6 else 1;
+    const Timespec = extern struct {
+        tv_sec: i64,
+        tv_nsec: i64,
+    };
     extern "c" fn dlopen(filename: [*:0]const u8, flags: c_int) callconv(.c) ?DynLibHandle;
     extern "c" fn dlsym(handle: DynLibHandle, symbol: [*:0]const u8) callconv(.c) ?SymbolPtr;
     extern "c" fn dlclose(handle: DynLibHandle) callconv(.c) c_int;
     extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) callconv(.c) c_int;
     extern "c" fn unsetenv(name: [*:0]const u8) callconv(.c) c_int;
     extern "c" fn getenv(name: [*:0]const u8) callconv(.c) ?[*:0]const u8;
+    extern "c" fn getpid() callconv(.c) c_int;
+    extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) callconv(.c) c_int;
+    extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) callconv(.c) isize;
 };
 
 pub fn openLibrary(allocator: std.mem.Allocator, path: []const u8) ?DynLibHandle {
@@ -219,7 +266,9 @@ pub fn monotonicTicks() i64 {
         _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
         return @as(i64, @intCast(ts.sec)) * 1_000_000_000 + @as(i64, @intCast(ts.nsec));
     } else {
-        return 0;
+        var ts: Posix.Timespec = .{ .tv_sec = 0, .tv_nsec = 0 };
+        _ = Posix.clock_gettime(Posix.CLOCK_MONOTONIC, &ts);
+        return ts.tv_sec * 1_000_000_000 + ts.tv_nsec;
     }
 }
 
@@ -239,7 +288,7 @@ pub fn currentProcessId() u32 {
     } else if (comptime IS_LINUX) {
         return @intCast(@max(0, std.os.linux.getpid()));
     } else {
-        return 0;
+        return @intCast(@max(0, Posix.getpid()));
     }
 }
 
@@ -249,12 +298,12 @@ pub fn currentThreadId() u32 {
     } else if (comptime IS_LINUX) {
         return @intCast(@max(0, std.os.linux.gettid()));
     } else {
-        return 0;
+        return @intCast(@max(0, Posix.getpid()));
     }
 }
 
 /// Write UTF-8 console output bytes directly to OS stdout (level==0) or stderr (level!=0)
-/// using only kernel32.dll / Linux syscall (zero extra runtime DLL dependencies).
+/// using only kernel32.dll / Linux syscall / POSIX write (zero extra runtime DLL dependencies).
 pub fn writeConsole(level: i32, bytes: []const u8) void {
     if (bytes.len == 0) return;
     if (comptime IS_WINDOWS) {
@@ -276,6 +325,14 @@ pub fn writeConsole(level: i32, bytes: []const u8) void {
             const rc = std.os.linux.write(fd, bytes.ptr + off, bytes.len - off);
             if (@as(isize, @bitCast(rc)) <= 0) break;
             off += rc;
+        }
+    } else {
+        const fd: c_int = if (level == 0) 1 else 2;
+        var off: usize = 0;
+        while (off < bytes.len) {
+            const rc = Posix.write(fd, bytes.ptr + off, bytes.len - off);
+            if (rc <= 0) break;
+            off += @intCast(rc);
         }
     }
 }

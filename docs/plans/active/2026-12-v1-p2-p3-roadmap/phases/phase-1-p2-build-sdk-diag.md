@@ -10,11 +10,11 @@
 - [x] **热更监听（`tsfgc build --watch --json-events`）**：监听源文件变更执行增量重编，向 stdout 输出结构化 JSON 事件（供 `dong` `LiveReloader` 直接消费）。
 
 ### 1.2 SDK 拆包瘦身、多平台矩阵与原生构建包描述
-- [ ] **拆包流水线**（`eng/build-windows-sdk.mjs`、`eng/build-linux-sdk.mjs`、新增 macOS 打包脚本）：
-  - 轻量主包 `tsfg-sdk-<os>-<arch>`（目标 `< 30 MB`）：`include/`、`lib/`、`bin/tsfgc`、`bin/tsfg-frontend`、`cmake/tsfgConfig.cmake`、`lib/pkgconfig/tsfg.pc`、`zig/tsfg_sdk.zig`；
+- [x] **拆包流水线**（`eng/build-windows-sdk.mjs`、`eng/build-linux-sdk.mjs`、`eng/build-macos-sdk.mjs`、`eng/sdk-descriptors.mjs`）：
+  - 轻量主包 `tsfg-sdk-<os>-<arch>`（实测 Linux x64 27.2 MiB `< 30 MB`）：`include/`、`lib/`、`bin/tsfgc`、`bin/tsfg-frontend`、`cmake/tsfgConfig.cmake`、`lib/pkgconfig/tsfg.pc`、`zig/tsfg_sdk.zig`；
   - 可选 AOT 包 `tsfg-aot-toolchain-<os>-<arch>`：LLVM/LLD 链接器及平台支撑库；`tsfgc` 自动发现同级目录或 `TSFG_AOT_TOOLCHAIN_DIR`。
-- [ ] **跨平台运行时静态库矩阵**：产出 `linux-x64`、`linux-arm64`、`macos-arm64` 及移动端（`android-arm64`、`ios-arm64`、`ohos-arm64`）自包含 `libtsfg_runtime.a`。
-- [ ] **标准校验与审计**：发布流程统一生成 `SHA256SUMS.txt`；更新 `tooling/tsfgc/cmd-release-audit.zig` 分别审计轻量包与 AOT 扩展包（0 Node、0 `.mjs`、ISA 合规）。
+- [x] **跨平台运行时静态库矩阵**（`eng/build-runtime-matrix.mjs`）：产出 `linux-x64`、`linux-arm64`、`macos-arm64` 及移动端（`android-arm64`、`ios-arm64`、`ohos-arm64`）自包含 `libtsfg_runtime.a`。
+- [x] **标准校验与审计**：发布流程统一生成 `SHA256SUMS.txt`；更新 `tooling/tsfgc/cmd-release-audit.zig` 分别审计轻量包与 AOT 扩展包（0 Node、0 `.mjs`、ISA 合规、原生构建描述完整）。
 
 ### 1.3 调试行表、栈回溯、日志路由与指标快照
 - [ ] **源码行号表**（`typescript/tsc/internal/tsfg/` + `compiler/core-ir/` + `runtime/tsfg-bytecode.zig`）：

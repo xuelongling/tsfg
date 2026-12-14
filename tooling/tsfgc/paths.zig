@@ -39,6 +39,7 @@ pub const SdkPaths = struct {
     io: std.Io,
     exe_dir: []u8,
     sdk_root: []u8,
+    aot_toolchain_dir: ?[]u8,
     repo_root: ?[]u8,
     closure_dir: ?[]u8,
 
@@ -70,11 +71,15 @@ pub const SdkPaths = struct {
         };
         errdefer allocator.free(sdk_root);
 
+        const aot_toolchain_dir = try findAotToolchainDirAlloc(allocator, io, sdk_root);
+        errdefer if (aot_toolchain_dir) |d| allocator.free(d);
+
         return .{
             .allocator = allocator,
             .io = io,
             .exe_dir = exe_dir,
             .sdk_root = sdk_root,
+            .aot_toolchain_dir = aot_toolchain_dir,
             .repo_root = repo_root,
             .closure_dir = null,
         };
@@ -83,6 +88,7 @@ pub const SdkPaths = struct {
     pub fn deinit(self: *SdkPaths) void {
         self.allocator.free(self.exe_dir);
         self.allocator.free(self.sdk_root);
+        if (self.aot_toolchain_dir) |d| self.allocator.free(d);
         if (self.repo_root) |r| self.allocator.free(r);
         if (self.closure_dir) |c| self.allocator.free(c);
         self.* = undefined;
@@ -137,6 +143,14 @@ pub const SdkPaths = struct {
             &.{ self.sdk_root, "lib", name },
         };
         if (try self.firstExistingJoin(&candidates)) |p| return p;
+        if (self.aot_toolchain_dir) |atd| {
+            const at_cands = [_][]const []const u8{
+                &.{ atd, "bin", name },
+                &.{ atd, "lib", name },
+                &.{ atd, name },
+            };
+            if (try self.firstExistingJoin(&at_cands)) |p| return p;
+        }
         if (rt.platform.getEnvBuf("TSFG_BUILD_ROOT", &env_buf)) |br| {
             const p1 = try std.fs.path.join(self.allocator, &.{ br, "mlir-sdk", "bin", name });
             if (ju.fileExists(self.io, p1)) return p1;
@@ -238,6 +252,15 @@ pub const SdkPaths = struct {
             &.{ self.exe_dir, name },
         };
         if (try self.firstExistingJoin(&candidates)) |p| return p;
+        if (self.aot_toolchain_dir) |atd| {
+            const at_cands = [_][]const []const u8{
+                &.{ atd, "toolchain", "llvm", "bin", name },
+                &.{ atd, "llvm", "bin", name },
+                &.{ atd, "bin", name },
+                &.{ atd, name },
+            };
+            if (try self.firstExistingJoin(&at_cands)) |p| return p;
+        }
         if (try self.resolveClosureDirAlloc()) |cd| {
             defer self.allocator.free(cd);
             const p = try std.fs.path.join(self.allocator, &.{ cd, "llvm", "bin", name });
@@ -260,6 +283,15 @@ pub const SdkPaths = struct {
             &.{ self.exe_dir, name },
         };
         if (try self.firstExistingJoin(&candidates)) |p| return p;
+        if (self.aot_toolchain_dir) |atd| {
+            const at_cands = [_][]const []const u8{
+                &.{ atd, "toolchain", "llvm", "bin", name },
+                &.{ atd, "llvm", "bin", name },
+                &.{ atd, "bin", name },
+                &.{ atd, name },
+            };
+            if (try self.firstExistingJoin(&at_cands)) |p| return p;
+        }
         if (try self.resolveClosureDirAlloc()) |cd| {
             defer self.allocator.free(cd);
             const p = try std.fs.path.join(self.allocator, &.{ cd, "llvm", "bin", name });
@@ -280,6 +312,15 @@ pub const SdkPaths = struct {
             &.{ self.exe_dir, name },
         };
         if (try self.firstExistingJoin(&candidates)) |p| return p;
+        if (self.aot_toolchain_dir) |atd| {
+            const at_cands = [_][]const []const u8{
+                &.{ atd, "toolchain", "zig", name },
+                &.{ atd, "zig", name },
+                &.{ atd, "bin", name },
+                &.{ atd, name },
+            };
+            if (try self.firstExistingJoin(&at_cands)) |p| return p;
+        }
         if (try self.resolveClosureDirAlloc()) |cd| {
             defer self.allocator.free(cd);
             const p = try std.fs.path.join(self.allocator, &.{ cd, "zig", name });
@@ -305,6 +346,15 @@ pub const SdkPaths = struct {
             &.{ self.exe_dir, name },
         };
         if (try self.firstExistingJoin(&candidates)) |p| return p;
+        if (self.aot_toolchain_dir) |atd| {
+            const at_cands = [_][]const []const u8{
+                &.{ atd, "toolchain", "llvm", "bin", name },
+                &.{ atd, "llvm", "bin", name },
+                &.{ atd, "bin", name },
+                &.{ atd, name },
+            };
+            if (try self.firstExistingJoin(&at_cands)) |p| return p;
+        }
         if (try self.resolveClosureDirAlloc()) |cd| {
             defer self.allocator.free(cd);
             const p = try std.fs.path.join(self.allocator, &.{ cd, "llvm", "bin", name });
@@ -340,6 +390,17 @@ pub const SdkPaths = struct {
         } else {
             self.allocator.free(tc_dir);
         }
+        if (self.aot_toolchain_dir) |atd| {
+            const at_tc = try std.fs.path.join(self.allocator, &.{ atd, "toolchain" });
+            if (ju.dirExists(self.io, at_tc)) {
+                try roots.append(self.allocator, at_tc);
+            } else {
+                self.allocator.free(at_tc);
+            }
+            if (ju.dirExists(self.io, atd)) {
+                try roots.append(self.allocator, try self.allocator.dupe(u8, atd));
+            }
+        }
         if (try self.resolveClosureDirAlloc()) |cd| {
             if (ju.dirExists(self.io, cd)) {
                 try roots.append(self.allocator, cd);
@@ -363,6 +424,36 @@ pub const SdkPaths = struct {
         return null;
     }
 };
+
+fn hostAotToolchainDirName() []const u8 {
+    if (comptime IS_WINDOWS) return "tsfg-aot-toolchain-windows-x64";
+    if (comptime rt.platform.IS_MACOS) return "tsfg-aot-toolchain-macos-arm64";
+    return if (comptime @import("builtin").cpu.arch == .aarch64)
+        "tsfg-aot-toolchain-linux-arm64"
+    else
+        "tsfg-aot-toolchain-linux-x64";
+}
+
+/// Auto-discover an optional split AOT toolchain directory from `TSFG_AOT_TOOLCHAIN_DIR`
+/// or sibling directories (`../tsfg-aot-toolchain-<os>-<arch>`, `../tsfg-aot-toolchain`).
+pub fn findAotToolchainDirAlloc(allocator: std.mem.Allocator, io: std.Io, sdk_root: []const u8) !?[]u8 {
+    var env_buf: [1024]u8 = undefined;
+    if (rt.platform.getEnvBuf("TSFG_AOT_TOOLCHAIN_DIR", &env_buf)) |v| {
+        if (ju.dirExists(io, v)) return try allocator.dupe(u8, v);
+    }
+    if (std.fs.path.dirname(sdk_root)) |parent| {
+        const sibling_names = [_][]const u8{
+            hostAotToolchainDirName(),
+            "tsfg-aot-toolchain",
+        };
+        for (sibling_names) |sib| {
+            const cand = try std.fs.path.join(allocator, &.{ parent, sib });
+            if (ju.dirExists(io, cand)) return cand;
+            allocator.free(cand);
+        }
+    }
+    return null;
+}
 
 fn firstSubdirAlloc(allocator: std.mem.Allocator, io: std.Io, dir_path: []const u8) !?[]u8 {
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return null;

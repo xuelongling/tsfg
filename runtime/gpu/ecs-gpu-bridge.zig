@@ -508,10 +508,11 @@ test "E6 DynamicEcsWorld SoA <-> Multi-Pass Vulkan Compute Bridge dual-layer syn
         try world.setFieldF32(handles[i], vel_id, 1, -1.0);
     }
 
+    const is_win = @import("builtin").os.tag == .windows;
     var dev = try VulkanGpuDevice.init(
         alloc,
-        "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll",
-        "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json",
+        if (is_win) "E:\\tsfg-cache\\lavapipe\\vulkan-1.dll" else "libvulkan.so.1",
+        if (is_win) "E:\\tsfg-cache\\lavapipe\\lvp_icd.x86_64.json" else "/usr/share/vulkan/icd.d/lvp_icd.json",
         4 * 1024 * 1024,
     );
     defer dev.deinit();
