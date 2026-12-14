@@ -1,11 +1,11 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# tsfg.abi 1.0.0 (`.tsfgabi`)
+# tsfg.abi 1.1.0 (`.tsfgabi`)
 
 `tsfg.abi` is the canonical single source of truth for DataLayout-driven native
 layouts, target C ABI parameter/return classification, calling conventions,
-integer extension rules, enum backing types, and tsfg ↔ Zig ↔ C binding
-generation.
+integer extension rules, enum backing types, host runtime C-ABI extensions, and
+tsfg ↔ Zig ↔ C binding generation.
 
 ## Envelope & Integrity
 
@@ -53,3 +53,44 @@ generation.
      `_Static_assert`) and runtime `verifyAbiHandshake(abiHash, targetTriple)`.
    - Zig `comptime` exports existing Zig `extern` definitions into identical
      `.tsfgabi` documents.
+
+## Host Runtime C-ABI Extensions (1.1.0, ECP 2026-0013)
+
+`include/tsfg_runtime.h` keeps `TSFG_RUNTIME_ABI_VERSION == 1` and
+`TSFG_HOST_API_ABI_VERSION == 1` backward-compatible by guarding every new
+descriptor struct with a leading `uint32_t struct_size` field and exporting
+additive entrypoints (`libtsfg_runtime.a` exports 174 `tsfg_*` symbols with
+zero static Vulkan loader or compiler dependencies):
+
+- **Host Allocator & Job-System Delegation**: `TsfgAllocatorDesc`,
+  `TsfgJobDispatcherDesc` (`max_worker_slots` in `1..256`),
+  `tsfg_engine_create_with_allocator`, `tsfg_engine_set_allocator`,
+  `tsfg_engine_set_job_dispatcher`, `tsfg_engine_dispatch_parallel`, and
+  `tsfg_ecs_dispatch_chunk_wave`. Passing `NULL` restores the internal
+  allocator or `WorkStealingJobSystem`.
+- **External Vulkan 1.3 Borrowed Mode & Zero-Copy Buffers**:
+  `TsfgExternalVulkanDesc`, `TsfgGpuExternalBufferBinding`,
+  `TsfgGpuComputeDispatchDesc`, `tsfg_engine_bind_external_vulkan`,
+  `tsfg_gpu_import_external_buffer`, `tsfg_gpu_release_external_buffer`,
+  `tsfg_gpu_dispatch_external_compute`, and `tsfg_gpu_reclaim_recorded`.
+  Borrowed mode tracks explicit ownership flags (`owns_loader`,
+  `owns_instance`, `owns_device`, `owns_buffer`), never mutates process-wide
+  `VK_ICD_FILENAMES`, and never destroys host Vulkan handles on teardown.
+- **Frame-End Batch Hot-Reload**: `TsfgHotReloadFnEntry`,
+  `TsfgHotReloadBatchDesc`, `TsfgHotReloadCommitStats`,
+  `tsfg_engine_has_pending_hot_reload`, `tsfg_engine_stage_batch_reload`,
+  `tsfg_engine_commit_pending_hot_reload`, and
+  `tsfg_engine_discard_pending_hot_reload`.
+- **Signed `.tpak` Live Patching & `PatchRedirectTable`**:
+  `TsfgPatchRedirectEntry`, `TsfgTpakStatus`,
+  `tsfg_engine_set_tpak_public_key`, `tsfg_engine_set_tpak_base_hash`,
+  `tsfg_engine_bind_patch_redirect_table`, `tsfg_engine_mount_tpak`,
+  `tsfg_engine_rollback_tpak`, `tsfg_engine_get_tpak_status`,
+  `tsfg_engine_mount_patch_package`, and
+  `tsfg_engine_rollback_patch_package`.
+- **Pure-Software Deterministic Math (`runtime/core/numeric-ops.zig`)**:
+  All 13 strict IEEE-754 transcendental and root functions (`detSqrt`,
+  `detSin`, `detCos`, `detTan`, `detAsin`, `detAcos`, `detAtan`, `detAtan2`,
+  `detExp`, `detLog`, `detPow`, `detCbrt`, `detHypot` in `f64` and `f32`,
+  zero `libm`/FMA, Canonical Quiet NaN) provide cross-architecture lockstep
+  determinism between native AOT and `.tpak` bytecode execution.

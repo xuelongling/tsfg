@@ -1,11 +1,12 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# tsfg.native-patch 1.0.0 (`.tpatch`)
+# tsfg.native-patch 1.1.0 (`.tpatch`)
 
 `tsfg.native-patch` defines the versioned native hot-reload patch package
-exchanged between `tsfg-compiler-service` and the Zig Runtime loader. It binds
-cross-tier call contracts, AOT GC safepoint root maps, and FunctionCell
-publication metadata per `docs/execution-boundary-acceptance.md`.
+exchanged between the hot-reload service and the Zig Runtime loader. It binds
+cross-tier call contracts, AOT GC safepoint root maps, three-tier AOT profile
+metadata, and `FunctionCell` / `PatchRedirectTable` publication rules per
+`docs/execution-boundary-acceptance.md`.
 
 ## Envelope & Compatibility Rules
 
@@ -16,17 +17,35 @@ publication metadata per `docs/execution-boundary-acceptance.md`.
 - Payload binds:
   - `patchId`, `moduleId`, `codeVersion` (strictly monotonic u64 > 0),
     `epoch` (u64), `target`, `triple`, `abiHash`, `staticSchemaHash`.
-  - `artifact`: `format` (`"coff-dll"` | `"coff-obj"`), `byteSize`,
-    `sha256` digest of native binary bytes.
+  - `artifact`: `format` (`"coff-dll"` | `"coff-obj"` | `"elf-so"` |
+    `"macho-dylib"`), `byteSize`, `sha256` digest of native binary bytes.
   - `functions[]`: each entry binds `functionId`, `entrySymbol`,
-    `tierAdapter` (`"direct_c_abi"` | `"vm_trampoline"`), `signatureHash`,
-    `effectHash`, `captureLayoutHash`, `abiCallConv`, and `stackMap`
-    (explicit safepoint table with `pcOffset`, `frameSize`, and typed `roots[]`
-    distinguishing `live_ref`, `nullable_ref`, `union_active_ref`,
-    `derived_span`, and never marking pure scalar or uninitialized slots).
+    `tierAdapter` (`"direct_c_abi"` | `"vm_trampoline"` | `"aot_to_vm_thunk"`),
+    `signatureHash`, `effectHash`, `captureLayoutHash`, `abiCallConv`, and
+    `stackMap` (explicit safepoint table with `pcOffset`, `frameSize`, and
+    typed `roots[]` distinguishing `live_ref`, `nullable_ref`,
+    `union_active_ref`, `derived_span`, and never marking pure scalar or
+    uninitialized slots).
   - `forbidDataMigration`: `true` (function-level patches MUST reject any
     `staticSchemaHash` change; schema migration requires `tsfg.module-reload`).
 - Admission rejects mismatched `signatureHash`, `effectHash`,
   `captureLayoutHash`, `staticSchemaHash`, `abiHash`, target triple,
   non-monotonic `codeVersion`, invalid/overlapping root slots, or corrupted
   digests.
+
+## Three-Tier AOT Profiles & Batch Native Publication (1.1.0, ECP 2026-0013)
+
+1. **AOT Profiles (`include/tsfg_core_ir.h`, `tooling/tsfgc/aot-profile.zig`)**:
+   - `dev-hotreload`: full `tsfg_rt_call_hot` `FunctionCell` indirection for
+     sub-second per-function patching during development.
+   - `release-patchable`: static intra-module direct calls with post-`SROA`
+     LLVM inlining and pure-scalar shadow-frame elimination, plus a 64-byte
+     aligned flat `PatchRedirectTable` (`maxSlots: 256`, lock-free single
+     pointer load, descriptor fields `fn_id`, `param_count`, `sig_hash`,
+     `fn_name`, `original_fn_ptr`) at `@system` and module export boundaries.
+   - `release-lto`: whole-module direct static calls, `InternalLinkage` + DCE
+     on non-exported helpers, and zero redirect table.
+2. **Batch Native Publication**: `BatchReloadTx` (`patch_batch_native`) opens a
+   merged patch library once per batch behind a reference-counted
+   `NativePatchHandle`, pre-resolves every symbol, and atomically swaps all
+   target cells at the host frame-end quiescent barrier.
