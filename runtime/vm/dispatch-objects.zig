@@ -557,18 +557,29 @@ pub fn execObjectOp(
                 .f32, .i32, .u32 => 4,
                 .f64, .i64, .u64 => 8,
             };
-            if (field_off + elem_size > col.stride) {
-                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
-                return .{ .ret = TypedVal.undef() };
-            }
-            const byte_pos = @as(usize, @intCast(row_i)) * col.stride + field_off;
+            const row_u: usize = @intCast(row_i);
+            const src_ptr: [*]const u8 = if (field_idx < col.soa_field_buffers.len) blk: {
+                const fb = col.soa_field_buffers[field_idx];
+                const off = row_u * elem_size;
+                if (off + elem_size > fb.len) {
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                break :blk fb.ptr + off;
+            } else blk: {
+                if (field_off + elem_size > col.stride) {
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                break :blk col.ptr + row_u * col.stride + field_off;
+            };
             switch (kind) {
-                .f32 => frame.writeF32Bits(ins.dst, std.mem.readInt(u32, col.ptr[byte_pos..][0..4], .little)),
-                .i32 => frame.writeI32(ins.dst, std.mem.readInt(i32, col.ptr[byte_pos..][0..4], .little)),
-                .u32 => frame.writeU32(ins.dst, std.mem.readInt(u32, col.ptr[byte_pos..][0..4], .little)),
-                .f64 => frame.writeF64Bits(ins.dst, std.mem.readInt(u64, col.ptr[byte_pos..][0..8], .little)),
-                .i64 => frame.writeI64(ins.dst, std.mem.readInt(i64, col.ptr[byte_pos..][0..8], .little)),
-                .u64 => frame.writeU64(ins.dst, std.mem.readInt(u64, col.ptr[byte_pos..][0..8], .little)),
+                .f32 => frame.writeF32Bits(ins.dst, std.mem.readInt(u32, src_ptr[0..4], .little)),
+                .i32 => frame.writeI32(ins.dst, std.mem.readInt(i32, src_ptr[0..4], .little)),
+                .u32 => frame.writeU32(ins.dst, std.mem.readInt(u32, src_ptr[0..4], .little)),
+                .f64 => frame.writeF64Bits(ins.dst, std.mem.readInt(u64, src_ptr[0..8], .little)),
+                .i64 => frame.writeI64(ins.dst, std.mem.readInt(i64, src_ptr[0..8], .little)),
+                .u64 => frame.writeU64(ins.dst, std.mem.readInt(u64, src_ptr[0..8], .little)),
             }
         },
         .ecs_col_set => {
@@ -601,18 +612,34 @@ pub fn execObjectOp(
                 .f32, .i32, .u32 => 4,
                 .f64, .i64, .u64 => 8,
             };
-            if (field_off + elem_size > col.stride) {
-                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
-                return .{ .ret = TypedVal.undef() };
-            }
-            const byte_pos = @as(usize, @intCast(row_i)) * col.stride + field_off;
+            const row_u: usize = @intCast(row_i);
+            const use_soa = field_idx < col.soa_field_buffers.len;
+            const dst_ptr: [*]u8 = if (use_soa) blk: {
+                const fb = col.soa_field_buffers[field_idx];
+                const off = row_u * elem_size;
+                if (off + elem_size > fb.len) {
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                break :blk fb.ptr + off;
+            } else blk: {
+                if (field_off + elem_size > col.stride) {
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                break :blk col.ptr + row_u * col.stride + field_off;
+            };
             switch (kind) {
-                .f32 => std.mem.writeInt(u32, col.ptr[byte_pos..][0..4], @truncate(frame.readRaw(ins.dst)), .little),
-                .i32 => std.mem.writeInt(i32, col.ptr[byte_pos..][0..4], frame.readI32(ins.dst), .little),
-                .u32 => std.mem.writeInt(u32, col.ptr[byte_pos..][0..4], frame.readU32(ins.dst), .little),
-                .f64 => std.mem.writeInt(u64, col.ptr[byte_pos..][0..8], frame.readRaw(ins.dst), .little),
-                .i64 => std.mem.writeInt(i64, col.ptr[byte_pos..][0..8], frame.readI64(ins.dst), .little),
-                .u64 => std.mem.writeInt(u64, col.ptr[byte_pos..][0..8], frame.readU64(ins.dst), .little),
+                .f32 => std.mem.writeInt(u32, dst_ptr[0..4], @truncate(frame.readRaw(ins.dst)), .little),
+                .i32 => std.mem.writeInt(i32, dst_ptr[0..4], frame.readI32(ins.dst), .little),
+                .u32 => std.mem.writeInt(u32, dst_ptr[0..4], frame.readU32(ins.dst), .little),
+                .f64 => std.mem.writeInt(u64, dst_ptr[0..8], frame.readRaw(ins.dst), .little),
+                .i64 => std.mem.writeInt(i64, dst_ptr[0..8], frame.readI64(ins.dst), .little),
+                .u64 => std.mem.writeInt(u64, dst_ptr[0..8], frame.readU64(ins.dst), .little),
+            }
+            if (use_soa and col.sync_aos_on_write and field_off + elem_size <= col.stride) {
+                const aos_pos = row_u * col.stride + field_off;
+                @memcpy(col.ptr[aos_pos..][0..elem_size], dst_ptr[0..elem_size]);
             }
         },
         else => unreachable,

@@ -18,6 +18,7 @@ const dispatch_collections = @import("dispatch-collections.zig");
 const dispatch_scratch_vec = @import("dispatch-scratch-vec.zig");
 const profiler_pgo = @import("profiler-pgo.zig");
 const dispatch_macro = @import("dispatch-macro.zig");
+pub const dispatch_simd = @import("dispatch-simd.zig");
 const module_globals = @import("../cross-tier/module-globals.zig");
 
 pub const ModuleGlobalBlock = module_globals.ModuleGlobalBlock;
@@ -1047,6 +1048,9 @@ pub const VmInstance = struct {
             .guard_fn_id, .guard_shape, .macro_arith_i32, .macro_arith_f32, .macro_arith_f64, .macro_vec_math, .macro_branch_loop, .macro_field_ic, .macro_array_span, .macro_soa_ecs => {
                 return dispatch_macro.execGuardOrMacroOp(self, active_mod, frame, ins, op_e, tctx);
             },
+            .ecs_chunk_len, .vcol_add_f32, .vcol_sub_f32, .vcol_mul_f32, .vcol_div_f32, .vcol_mul_add_f32, .vcol_scale_add_f32, .vcol_add_i32, .vcol_sub_i32, .vcol_mul_i32, .vcol_div_i32, .vcol_add_f64 => {
+                return dispatch_simd.execSimdOp(self, frame, ins, op_e, tctx);
+            },
             else => {
                 return dispatch_numeric.execNumericOp(self, active_mod, frame, ins, op_e, tctx);
             },
@@ -1073,4 +1077,5 @@ comptime {
     _ = reg_file_mod;
     _ = profiler_pgo;
     _ = dispatch_macro;
+    _ = dispatch_simd;
 }

@@ -207,7 +207,40 @@ enum Op : uint8_t {
   OP_BYTE_OP = 171,
   OP_CALL_HOST = 172,
   OP_SCRATCH_WRITE = 173,
+
+  // --- Phase 5 S10: DynamicChunk `ecs_chunk_len` & Dual-ISA Zero-FMA `vcol_*` SIMD Opcodes (184..195) ---
+  OP_ECS_CHUNK_LEN = 184,
+  OP_VCOL_ADD_F32 = 185,
+  OP_VCOL_SUB_F32 = 186,
+  OP_VCOL_MUL_F32 = 187,
+  OP_VCOL_DIV_F32 = 188,
+  OP_VCOL_MUL_ADD_F32 = 189,
+  OP_VCOL_SCALE_ADD_F32 = 190,
+  OP_VCOL_ADD_I32 = 191,
+  OP_VCOL_SUB_I32 = 192,
+  OP_VCOL_MUL_I32 = 193,
+  OP_VCOL_DIV_I32 = 194,
+  OP_VCOL_ADD_F64 = 195,
 };
+
+inline constexpr uint16_t kVcolDstReservedMask = 0xE000u;
+inline constexpr uint32_t kVcolImmReservedMask = 0xF000F000u;
+
+inline uint16_t packVcolDst(uint16_t col, uint16_t field, bool deferFuel) {
+  return static_cast<uint16_t>((col & 0x3Fu) | ((field & 0x3Fu) << 6) | (deferFuel ? (1u << 12) : 0u));
+}
+
+inline int32_t packVcolSrc(uint16_t aCol, uint16_t aField, uint16_t bCol, uint16_t bField) {
+  uint32_t bits = (static_cast<uint32_t>(aCol & 0x3Fu)) |
+                  (static_cast<uint32_t>(aField & 0x3Fu) << 6) |
+                  (static_cast<uint32_t>(bCol & 0x3Fu) << 16) |
+                  (static_cast<uint32_t>(bField & 0x3Fu) << 22);
+  return static_cast<int32_t>(bits);
+}
+
+inline bool isVcolOpcode(uint8_t op) {
+  return op >= OP_VCOL_ADD_F32 && op <= OP_VCOL_ADD_F64;
+}
 
 struct RawOp {
   uint8_t op = 0;
@@ -447,12 +480,13 @@ struct FnCompiler {
   uint16_t compileMathOpExpr(const HirExpr *e, uint16_t dst, const HirSpan &sp);
   uint16_t compileBuiltinAssertNever(uint16_t dst, const HirSpan &sp);
 
-  // Statement & function lowering (`bc-lower-stmt.cpp`).
+  // Statement & function lowering (`bc-lower-stmt.cpp`, `bc-lower-calls.cpp`).
   void emitStoreToLValue(const HirExpr *lhs, uint16_t valReg, const HirSpan &sp);
   void runFinallyDownTo(size_t targetDepth, const HirSpan &sp);
   static bool isLoopStmtKind(llvm::StringRef k);
   static bool wrapsLoopChain(const HirStmt &s);
   std::vector<std::string> takeLoopLabels(const std::string &ownLabel);
+  bool tryCompileEcsForQueryVectorized(const HirStmt &s, uint16_t chunkCtxReg, const HirSpan &sp);
   void compileStmt(const HirStmt &s);
   void compileStmts(const std::vector<HirStmt> &stmts);
   bool compile();

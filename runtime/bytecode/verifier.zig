@@ -53,7 +53,7 @@ const Cursor = struct {
 fn isDiskOpcode(raw: u8, ver: u32) bool {
     if (ver >= VERSION_V3) {
         return switch (raw) {
-            0...7, 10...183 => true,
+            0...7, 10...195 => true,
             else => false,
         };
     }
@@ -321,6 +321,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         // Per-function v3 metadata
         var is_exported = false;
         var fn_name: []u8 = &.{};
+        errdefer if (fn_name.len > 0) allocator.free(fn_name);
         var sig_hash: [32]u8 = [_]u8{0} ** 32;
         var effect_hash: [32]u8 = [_]u8{0} ** 32;
         var capture_layout_hash: [32]u8 = [_]u8{0} ** 32;
@@ -338,7 +339,6 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
             effect_hash = try cur.readBytes32();
             capture_layout_hash = try cur.readBytes32();
         }
-        errdefer if (fn_name.len > 0) allocator.free(fn_name);
 
         const handler_count = try cur.readInt(u16);
         if (handler_count > MAX_HANDLERS_PER_FN) return error.InvalidHandler;
@@ -715,6 +715,35 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                         else => {
                             if (ins.dst >= reg_count) return error.InvalidRegister;
                         },
+                    }
+                },
+                .ecs_chunk_len => {
+                    if (ins.dst >= reg_count or ins.a >= reg_count) return error.InvalidRegister;
+                    if (ins.b != 0 or ins.imm32 != 0) return error.InvalidOpcode;
+                },
+                .vcol_add_f32,
+                .vcol_sub_f32,
+                .vcol_mul_f32,
+                .vcol_div_f32,
+                .vcol_mul_add_f32,
+                .vcol_scale_add_f32,
+                .vcol_add_i32,
+                .vcol_sub_i32,
+                .vcol_mul_i32,
+                .vcol_div_i32,
+                .vcol_add_f64,
+                => {
+                    if (ins.a >= reg_count) return error.InvalidRegister;
+                    if ((ins.dst & bc.VCOL_DST_RESERVED_MASK) != 0) return error.InvalidOpcode;
+                    const imm_u: u32 = @bitCast(ins.imm32);
+                    if ((imm_u & bc.VCOL_IMM_RESERVED_MASK) != 0) return error.InvalidOpcode;
+                    if (op_e == .vcol_scale_add_f32) {
+                        if (ins.b >= reg_count) return error.InvalidRegister;
+                    } else if (op_e == .vcol_mul_add_f32) {
+                        if (ins.b != 0xFFFF) return error.InvalidOpcode;
+                    } else if (ins.b != 0xFFFF) {
+                        if (ins.b >= reg_count) return error.InvalidRegister;
+                        if ((imm_u >> 16) != 0) return error.InvalidOpcode;
                     }
                 },
                 .mov,

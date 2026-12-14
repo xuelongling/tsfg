@@ -22,7 +22,7 @@ bool FnCompiler::isPureScalarHirType(llvm::StringRef ty, const HirProgram &prog)
         a == "Vec2f" || a == "Vec3f" || a == "Vec4f" || a == "Quatf" || a == "Mat4f" ||
         a == "ByteReader" || a == "ByteWriter" ||
         a.starts_with("ScratchSpan<") || a.starts_with("ReadScratchSpan<") ||
-        a.starts_with("EcsQuery<")) {
+        a.starts_with("EcsQuery<") || a.starts_with("Query<")) {
       continue;
     }
     // Numeric literal types (e.g., "0", "-1", "3.14") are pure scalars.
@@ -88,6 +88,7 @@ bool FnCompiler::opMayProduceManagedRef(uint8_t op) {
 }
 
 static bool opWritesDstReg(uint8_t op) {
+  if (isVcolOpcode(op)) return false;
   switch (op) {
     case OP_NOP:
     case OP_FUEL:
@@ -318,6 +319,14 @@ void FnCompiler::emitStoreToLValue(const HirExpr *lhs, uint16_t valReg, const Hi
     }
     emit(OP_GLOBAL_SET, 0, valReg, 0, static_cast<int32_t>(slot), sp);
   } else if (lhs->kind == "prop_get") {
+    if (mc.isV3 && lhs->receiver && lhs->receiver->kind == "local") {
+      auto eit = ecsBindings.find(lhs->receiver->name);
+      if (eit != ecsBindings.end()) {
+        int32_t colAndField = (static_cast<int32_t>(eit->second.colIdx) << 16) | (lhs->fieldIndex & 0xFFFF);
+        emit(OP_ECS_COL_SET, valReg, eit->second.chunkCtxReg, eit->second.rowReg, colAndField, sp);
+        return;
+      }
+    }
     uint16_t recv = compileExpr(lhs->receiver.get());
     emit(OP_FIELD_SET, valReg, recv, static_cast<uint16_t>(lhs->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
   } else if (lhs->kind == "elem_get") {
@@ -613,8 +622,12 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     pushScope();
     uint16_t chunkCtx = lookupLocal(fn.ecsSystem ? fn.ecsSystem->queryParam : "q");
     if (chunkCtx == 0xFFFF) chunkCtx = 0;
+    if (mc.isV3 && loopLabels.empty() && tryCompileEcsForQueryVectorized(s, chunkCtx, sp)) {
+      popScope(sp);
+      return;
+    }
     uint16_t len = allocScalarReg(), row = allocScalarReg(), one = allocScalarReg();
-    emit(OP_ARRAY_LEN, len, chunkCtx, 0, 0, sp);
+    emit(mc.isV3 ? OP_ECS_CHUNK_LEN : OP_ARRAY_LEN, len, chunkCtx, 0, 0, sp);
     emit(OP_CONST_I32, row, 0, 0, 0, sp);
     emit(OP_CONST_I32, one, 0, 0, 1, sp);
     loopStack.push_back({std::move(loopLabels), {}, {}, activeFinallyStack.size(), spanScopes.size(), true});

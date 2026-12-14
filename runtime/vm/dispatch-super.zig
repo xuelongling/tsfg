@@ -313,18 +313,29 @@ pub fn execSuperOp(
                 .f32, .i32, .u32 => 4,
                 .f64, .i64, .u64 => 8,
             };
-            if (field_off + elem_size > col.stride) {
-                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
-                return .{ .ret = TypedVal.undef() };
-            }
-            const byte_pos = @as(usize, @intCast(row_i)) * col.stride + field_off;
+            const row_u: usize = @intCast(row_i);
+            const src_ptr: [*]const u8 = if (field_idx < col.soa_field_buffers.len) blk: {
+                const fb = col.soa_field_buffers[field_idx];
+                const off = row_u * elem_size;
+                if (off + elem_size > fb.len) {
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                break :blk fb.ptr + off;
+            } else blk: {
+                if (field_off + elem_size > col.stride) {
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                break :blk col.ptr + row_u * col.stride + field_off;
+            };
             const col_val: TypedVal = switch (kind) {
-                .f32 => TypedVal.fromF32Bits(std.mem.readInt(u32, col.ptr[byte_pos..][0..4], .little)),
-                .i32 => TypedVal.fromI32(std.mem.readInt(i32, col.ptr[byte_pos..][0..4], .little)),
-                .u32 => TypedVal.fromU32(std.mem.readInt(u32, col.ptr[byte_pos..][0..4], .little)),
-                .f64 => TypedVal.fromF64Bits(std.mem.readInt(u64, col.ptr[byte_pos..][0..8], .little)),
-                .i64 => TypedVal.fromI64(std.mem.readInt(i64, col.ptr[byte_pos..][0..8], .little)),
-                .u64 => TypedVal.fromU64(std.mem.readInt(u64, col.ptr[byte_pos..][0..8], .little)),
+                .f32 => TypedVal.fromF32Bits(std.mem.readInt(u32, src_ptr[0..4], .little)),
+                .i32 => TypedVal.fromI32(std.mem.readInt(i32, src_ptr[0..4], .little)),
+                .u32 => TypedVal.fromU32(std.mem.readInt(u32, src_ptr[0..4], .little)),
+                .f64 => TypedVal.fromF64Bits(std.mem.readInt(u64, src_ptr[0..8], .little)),
+                .i64 => TypedVal.fromI64(std.mem.readInt(i64, src_ptr[0..8], .little)),
+                .u64 => TypedVal.fromU64(std.mem.readInt(u64, src_ptr[0..8], .little)),
             };
             const other_reg: u16 = @truncate(ins.extra & 0xFFFF);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 16) & 0xFF)));
@@ -539,5 +550,7 @@ test {
     std.testing.refAllDecls(@import("profiler-pgo.zig"));
     std.testing.refAllDecls(@import("dispatch-macro.zig"));
     std.testing.refAllDecls(@import("tests-pgo.zig"));
+    std.testing.refAllDecls(@import("dispatch-simd.zig"));
+    std.testing.refAllDecls(@import("tests-simd.zig"));
 }
 

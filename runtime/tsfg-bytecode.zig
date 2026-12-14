@@ -367,10 +367,19 @@ pub const Op = enum(u8) {
     macro_array_span = 182, // 8 pre-baked Array/Span/ScratchSpan load-arith-store ops (sub = imm32 & 7)
     macro_soa_ecs = 183, // 8 pre-baked ECS DynamicChunk SoA load2-arith-store ops (sub = imm32 & 7)
 
-    // --- Reserved for Phase 5 S10: DynamicChunk vcol_* SIMD Opcodes (184..195) ---
-    // 184: ecs_chunk_len
-    // 185..195: vcol_add/sub/mul/mad/min/max/clamp_f32, vcol_integrate_2d/3d_f32,
-    //           vcol_dampen_vel_f32, vcol_cmp_mask, vcol_select_f32, vcol_div_i32
+    // --- Phase 5 S10: DynamicChunk `ecs_chunk_len` & Dual-ISA Zero-FMA `vcol_*` SIMD Opcodes (184..195) ---
+    ecs_chunk_len = 184, // dst=out_len_i32_reg, a=chunk_ctx_reg, b=0, imm32=0
+    vcol_add_f32 = 185, // dst=packed(dst_col,dst_field,defer_fuel), a=chunk_ctx_reg, b=scalar_reg|0xFFFF, imm32=packed(a,b)
+    vcol_sub_f32 = 186,
+    vcol_mul_f32 = 187,
+    vcol_div_f32 = 188,
+    vcol_mul_add_f32 = 189, // dst_col[i] = strictAddF32(dst_col[i], strictMulF32(a_col[i], b_col[i])) (zero-FMA)
+    vcol_scale_add_f32 = 190, // dst_col[i] = strictAddF32(a_col[i], strictMulF32(b_col[i], f32(reg[b]))) (zero-FMA)
+    vcol_add_i32 = 191,
+    vcol_sub_i32 = 192,
+    vcol_mul_i32 = 193,
+    vcol_div_i32 = 194, // checked i32 div with exact first-trap lane stepping (0 or INT32_MIN / -1)
+    vcol_add_f64 = 195, // strictAddF64 with canonical quiet NaN 0x7ff8000000000000
 
     // --- Internal-only predecoded superinstructions (NEVER serialized on disk!) ---
     super_add_i32_imm = 200, // fused: const_i32 + add_i32 [+ mov] (dst = a +% imm32)
@@ -541,6 +550,54 @@ pub inline fn unpackSoaCol1(imm32: i32) usize {
 
 pub inline fn unpackSoaField1(imm32: i32) usize {
     return (@as(u32, @bitCast(imm32)) >> 21) & 0x3F;
+}
+
+pub const VCOL_DST_RESERVED_MASK: u16 = 0xE000;
+pub const VCOL_IMM_RESERVED_MASK: u32 = 0xF000_F000;
+
+pub inline fn packVcolDst(col: u6, field: u6, defer_fuel: bool) u16 {
+    return @as(u16, col) | (@as(u16, field) << 6) | (if (defer_fuel) @as(u16, 1 << 12) else 0);
+}
+
+pub inline fn unpackVcolDstCol(dst: u16) usize {
+    return dst & 0x3F;
+}
+
+pub inline fn unpackVcolDstField(dst: u16) usize {
+    return (dst >> 6) & 0x3F;
+}
+
+pub inline fn unpackVcolDeferFuel(dst: u16) bool {
+    return ((dst >> 12) & 1) != 0;
+}
+
+pub inline fn packVcolSrc(a_col: u6, a_field: u6, b_col: u6, b_field: u6) i32 {
+    const bits: u32 = @as(u32, a_col) |
+        (@as(u32, a_field) << 6) |
+        (@as(u32, b_col) << 16) |
+        (@as(u32, b_field) << 22);
+    return @bitCast(bits);
+}
+
+pub inline fn unpackVcolACol(imm32: i32) usize {
+    return @as(u32, @bitCast(imm32)) & 0x3F;
+}
+
+pub inline fn unpackVcolAField(imm32: i32) usize {
+    return (@as(u32, @bitCast(imm32)) >> 6) & 0x3F;
+}
+
+pub inline fn unpackVcolBCol(imm32: i32) usize {
+    return (@as(u32, @bitCast(imm32)) >> 16) & 0x3F;
+}
+
+pub inline fn unpackVcolBField(imm32: i32) usize {
+    return (@as(u32, @bitCast(imm32)) >> 22) & 0x3F;
+}
+
+pub inline fn isVcolOp(op: Op) bool {
+    const raw = @intFromEnum(op);
+    return raw >= @intFromEnum(Op.vcol_add_f32) and raw <= @intFromEnum(Op.vcol_add_f64);
 }
 
 /// Compact 16-byte hot decoded instruction (separated from cold source spans & metadata).

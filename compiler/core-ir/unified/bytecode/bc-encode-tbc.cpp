@@ -292,14 +292,43 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint
     errOut = "[unified-bc-verify] function '" + fn.name + "' register count out of bounds: " + std::to_string(fn.regCount);
     return false;
   }
-  const uint8_t maxOp = (wireVer >= 3) ? 173 : 105;
+  const uint8_t maxOp = (wireVer >= 3) ? 195 : 105;
   const uint32_t n = static_cast<uint32_t>(fn.ops.size());
   for (uint32_t pc = 0; pc < n; ++pc) {
     const auto &ins = fn.ops[pc];
-    if (ins.op > maxOp) {
+    if (ins.op > maxOp || ins.op == 8 || ins.op == 9) {
       errOut = "[unified-bc-verify] function '" + fn.name + "' opcode " + std::to_string(ins.op) +
                " exceeds wire version " + std::to_string(wireVer);
       return false;
+    }
+    if (ins.op == OP_ECS_CHUNK_LEN) {
+      if (ins.dst >= fn.regCount || ins.a >= fn.regCount || ins.b != 0 || ins.imm32 != 0) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid ecs_chunk_len at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+    if (isVcolOpcode(ins.op)) {
+      const uint32_t immU = static_cast<uint32_t>(ins.imm32);
+      if (ins.a >= fn.regCount || (ins.dst & kVcolDstReservedMask) != 0 || (immU & kVcolImmReservedMask) != 0) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid vcol_* operands at pc=" + std::to_string(pc);
+        return false;
+      }
+      if (ins.op == OP_VCOL_SCALE_ADD_F32) {
+        if (ins.b >= fn.regCount) {
+          errOut = "[unified-bc-verify] function '" + fn.name + "' invalid vcol_scale_add_f32 scalar reg at pc=" + std::to_string(pc);
+          return false;
+        }
+      } else if (ins.op == OP_VCOL_MUL_ADD_F32) {
+        if (ins.b != 0xFFFF) {
+          errOut = "[unified-bc-verify] function '" + fn.name + "' invalid vcol_mul_add_f32 b operand at pc=" + std::to_string(pc);
+          return false;
+        }
+      } else if (ins.b != 0xFFFF) {
+        if (ins.b >= fn.regCount || (immU >> 16) != 0) {
+          errOut = "[unified-bc-verify] function '" + fn.name + "' invalid vcol_* scalar operand at pc=" + std::to_string(pc);
+          return false;
+        }
+      }
     }
     if (ins.op == OP_CONV_SCALAR && (ins.imm32 < 0 || ins.imm32 > 25)) {
       errOut = "[unified-bc-verify] function '" + fn.name + "' conv_scalar ConvCode out of 0..25 range: " +

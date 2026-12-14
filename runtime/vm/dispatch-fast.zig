@@ -18,6 +18,7 @@ const numeric_ops = @import("../core/numeric-ops.zig");
 const predecode = @import("predecode.zig");
 const super_mod = @import("superinstructions.zig");
 const reg_file_mod = @import("reg-file.zig");
+const dispatch_simd = @import("dispatch-simd.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -475,6 +476,26 @@ pub fn execFusedPureScalar(
                     phys_ops += blk_cost;
                     pc = if (take) ins.dst else pc + 1;
                     continue :block_loop;
+                },
+                .ecs_chunk_len,
+                .vcol_add_f32,
+                .vcol_sub_f32,
+                .vcol_mul_f32,
+                .vcol_div_f32,
+                .vcol_mul_add_f32,
+                .vcol_scale_add_f32,
+                .vcol_add_i32,
+                .vcol_sub_i32,
+                .vcol_mul_i32,
+                .vcol_div_i32,
+                .vcol_add_f64,
+                => {
+                    const tctx = TrapCtx{ .func = func, .use_fused = true, .blk_start = blk_start, .blk_base_phys = phys_ops, .cur_pc = pc };
+                    switch (dispatch_simd.execSimdOp(self, fctx.frame, ins, op_e, tctx)) {
+                        .next => pc += 1,
+                        .ret => |rv| return rv,
+                        else => unreachable,
+                    }
                 },
                 else => {
                     const tctx = TrapCtx{ .func = func, .use_fused = true, .blk_start = blk_start, .blk_base_phys = phys_ops, .cur_pc = pc };

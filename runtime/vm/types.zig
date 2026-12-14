@@ -295,10 +295,21 @@ pub const EcsColSlice = struct {
     writable: bool = false,
     field_offsets: []const u32 = &.{},
     field_kinds: []const EcsColKind = &.{},
+    /// Optional direct binding to `DynamicColumn.field_buffers` (16B-aligned contiguous SoA per field).
+    soa_field_buffers: []const []align(16) u8 = &.{},
+    /// When true and `soa_field_buffers` is bound, writes mirror back into packed AoS `ptr`.
+    sync_aos_on_write: bool = false,
 };
 
 pub const EcsChunkContext = struct {
     cols: []const EcsColSlice,
+    /// Optional explicit chunk row count (`0..64` from `DynamicChunk.len`); defaults to `cols[0].row_count`.
+    row_count: ?usize = null,
+
+    pub inline fn rowCount(self: *const EcsChunkContext) usize {
+        if (self.row_count) |rc| return rc;
+        return if (self.cols.len > 0) self.cols[0].row_count else 0;
+    }
 };
 
 // ============================================================================

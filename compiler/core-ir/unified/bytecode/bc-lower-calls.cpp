@@ -519,4 +519,363 @@ uint16_t compileEcsCmdExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, const
   return dst;
 }
 
+namespace {
+
+struct VcolIterInfo {
+  uint16_t colIdx = 0;
+  bool writable = false;
+  const HirTypeDecl *typeDecl = nullptr;
+};
+
+struct VcolFieldRef {
+  uint16_t colIdx = 0;
+  uint16_t fieldIdx = 0;
+  std::string type;
+};
+
+struct PlannedVcolOp {
+  uint8_t op = 0;
+  uint16_t dstCol = 0;
+  uint16_t dstField = 0;
+  uint16_t aCol = 0;
+  uint16_t aField = 0;
+  uint16_t bCol = 0;
+  uint16_t bField = 0;
+  const HirExpr *scalarExpr = nullptr;
+  HirSpan span;
+  bool canTrap = false;
+};
+
+std::string normalizeVcolType(llvm::StringRef raw) {
+  auto t = raw.trim();
+  if (t == "number" || t == "f64") return "f64";
+  if (t == "f32") return "f32";
+  if (t == "i32") return "i32";
+  return t.str();
+}
+
+bool flattenVcolStmts(const std::vector<HirStmt> &stmts, std::vector<const HirStmt *> &out) {
+  for (const auto &st : stmts) {
+    if (st.kind == "block" && st.label.empty()) {
+      if (!flattenVcolStmts(st.body, out)) return false;
+    } else if (st.kind == "expr" && st.expr != nullptr) {
+      out.push_back(&st);
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+const HirExpr *stripNoopScalarCast(const HirExpr *e, llvm::StringRef expectedTy) {
+  while (e && (e->kind == "convert" || e->kind == "cast") && e->left != nullptr) {
+    if (normalizeVcolType(e->type) != expectedTy) break;
+    if (normalizeVcolType(e->left->type) != expectedTy) break;
+    e = e->left.get();
+  }
+  return e;
+}
+
+bool matchBinaryVcolOpcode(llvm::StringRef ty, llvm::StringRef op, uint8_t &opOut, bool &canTrapOut) {
+  canTrapOut = false;
+  if (ty == "f32") {
+    if (op == "+") { opOut = OP_VCOL_ADD_F32; return true; }
+    if (op == "-") { opOut = OP_VCOL_SUB_F32; return true; }
+    if (op == "*") { opOut = OP_VCOL_MUL_F32; return true; }
+    if (op == "/") { opOut = OP_VCOL_DIV_F32; return true; }
+    return false;
+  }
+  if (ty == "i32") {
+    if (op == "+") { opOut = OP_VCOL_ADD_I32; return true; }
+    if (op == "-") { opOut = OP_VCOL_SUB_I32; return true; }
+    if (op == "*") { opOut = OP_VCOL_MUL_I32; return true; }
+    if (op == "/") { opOut = OP_VCOL_DIV_I32; canTrapOut = true; return true; }
+    return false;
+  }
+  if (ty == "f64") {
+    if (op == "+") { opOut = OP_VCOL_ADD_F64; return true; }
+    return false;
+  }
+  return false;
+}
+
+} // namespace
+
+bool FnCompiler::tryCompileEcsForQueryVectorized(const HirStmt &s, uint16_t chunkCtxReg, const HirSpan &sp) {
+  if (s.iterVars.empty() || s.iterVars.size() > 64) return false;
+
+  std::vector<const HirStmt *> flatStmts;
+  if (!flattenVcolStmts(s.body, flatStmts) || flatStmts.empty()) return false;
+
+  std::map<std::string, VcolIterInfo> iterMap;
+  for (size_t i = 0; i < s.iterVars.size(); ++i) {
+    VcolIterInfo info;
+    info.colIdx = static_cast<uint16_t>(i);
+    std::string rawTy = (i < s.iterTypes.size()) ? s.iterTypes[i] : "";
+    if (fn.ecsSystem && i < fn.ecsSystem->accesses.size()) {
+      const auto &acc = fn.ecsSystem->accesses[i];
+      info.writable = (acc.access == "write");
+      if (!acc.componentId.empty()) info.typeDecl = mc.prog.findType(acc.componentId);
+      if (!info.typeDecl && !acc.component.empty()) info.typeDecl = mc.prog.findType(acc.component);
+    } else {
+      info.writable = !llvm::StringRef(rawTy).starts_with("ro:");
+    }
+    if (!info.typeDecl && !rawTy.empty()) {
+      llvm::StringRef stripped = rawTy;
+      stripped.consume_front("ro:deep:");
+      stripped.consume_front("ro:");
+      info.typeDecl = mc.prog.findType(stripped);
+    }
+    iterMap[s.iterVars[i]] = info;
+  }
+
+  auto resolveFieldType = [](const VcolIterInfo &info, int32_t fieldIdx, llvm::StringRef fallbackTy) -> std::string {
+    if (info.typeDecl) {
+      for (const auto &f : info.typeDecl->fields) {
+        if (f.index == fieldIdx) return normalizeVcolType(f.type);
+      }
+    }
+    return normalizeVcolType(fallbackTy);
+  };
+
+  auto matchColRef = [&](const HirExpr *rawExpr, llvm::StringRef expectedTy, VcolFieldRef &out) -> bool {
+    const HirExpr *e = expectedTy.empty() ? rawExpr : stripNoopScalarCast(rawExpr, expectedTy);
+    if (!e || e->kind != "prop_get" || !e->receiver || e->receiver->kind != "local") return false;
+    auto it = iterMap.find(e->receiver->name);
+    if (it == iterMap.end()) return false;
+    if (e->fieldIndex < 0 || e->fieldIndex >= 64) return false;
+    std::string fty = resolveFieldType(it->second, e->fieldIndex, e->type);
+    if (!expectedTy.empty() && fty != expectedTy) return false;
+    out = {it->second.colIdx, static_cast<uint16_t>(e->fieldIndex), std::move(fty)};
+    return true;
+  };
+
+  std::function<bool(const HirExpr *, llvm::StringRef)> isPureScalar =
+      [&](const HirExpr *rawExpr, llvm::StringRef expectedTy) -> bool {
+    const HirExpr *e = stripNoopScalarCast(rawExpr, expectedTy);
+    if (!e) return false;
+    if (e->kind == "local") {
+      if (iterMap.count(e->name)) return false;
+      if (lookupLocal(e->name) == 0xFFFF) return false;
+      std::string lty = normalizeVcolType(e->type);
+      if (lty.empty()) {
+        auto tit = localTypes.find(e->name);
+        if (tit != localTypes.end()) lty = normalizeVcolType(tit->second);
+      }
+      return lty == expectedTy;
+    }
+    if (e->kind == "float_lit" || e->kind == "int_lit") {
+      return normalizeVcolType(e->type) == expectedTy;
+    }
+    if (e->kind == "unary" && (e->op == "-" || e->op == "+") && e->left != nullptr) {
+      return normalizeVcolType(e->type) == expectedTy && isPureScalar(e->left.get(), expectedTy);
+    }
+    return false;
+  };
+
+  auto matchMulF32Term = [&](const HirExpr *term, VcolFieldRef &colA, VcolFieldRef &colB,
+                             const HirExpr *&scalarOut, bool &isColScalarOut) -> bool {
+    const HirExpr *t = stripNoopScalarCast(term, "f32");
+    if (!t || t->kind != "binary" || t->op != "*" || normalizeVcolType(t->type) != "f32") return false;
+    VcolFieldRef lhsCol, rhsCol;
+    const bool lhsIsCol = matchColRef(t->left.get(), "f32", lhsCol);
+    const bool rhsIsCol = matchColRef(t->right.get(), "f32", rhsCol);
+    if (lhsIsCol && rhsIsCol) {
+      colA = lhsCol;
+      colB = rhsCol;
+      scalarOut = nullptr;
+      isColScalarOut = false;
+      return true;
+    }
+    if (lhsIsCol && isPureScalar(t->right.get(), "f32")) {
+      colA = lhsCol;
+      scalarOut = stripNoopScalarCast(t->right.get(), "f32");
+      isColScalarOut = true;
+      return true;
+    }
+    if (rhsIsCol && isPureScalar(t->left.get(), "f32")) {
+      colA = rhsCol;
+      scalarOut = stripNoopScalarCast(t->left.get(), "f32");
+      isColScalarOut = true;
+      return true;
+    }
+    return false;
+  };
+
+  std::vector<PlannedVcolOp> planned;
+  planned.reserve(flatStmts.size());
+  bool anyTrapping = false;
+
+  for (const HirStmt *st : flatStmts) {
+    const HirExpr *ex = st->expr.get();
+    VcolFieldRef dstRef;
+    std::string assignOp;
+    const HirExpr *rhs = nullptr;
+
+    if (ex->kind == "prop_set" && ex->receiver && ex->receiver->kind == "local") {
+      auto it = iterMap.find(ex->receiver->name);
+      if (it == iterMap.end() || !it->second.writable) return false;
+      if (ex->fieldIndex < 0 || ex->fieldIndex >= 64) return false;
+      dstRef = {it->second.colIdx, static_cast<uint16_t>(ex->fieldIndex),
+                resolveFieldType(it->second, ex->fieldIndex, ex->type)};
+      assignOp = ex->op.empty() ? "=" : ex->op;
+      rhs = ex->right.get();
+    } else if (ex->kind == "assign" && ex->left && ex->left->kind == "prop_get" &&
+               ex->left->receiver && ex->left->receiver->kind == "local") {
+      auto it = iterMap.find(ex->left->receiver->name);
+      if (it == iterMap.end() || !it->second.writable) return false;
+      if (ex->left->fieldIndex < 0 || ex->left->fieldIndex >= 64) return false;
+      dstRef = {it->second.colIdx, static_cast<uint16_t>(ex->left->fieldIndex),
+                resolveFieldType(it->second, ex->left->fieldIndex, ex->left->type)};
+      assignOp = ex->op.empty() ? "=" : ex->op;
+      rhs = ex->right.get();
+    } else {
+      return false;
+    }
+
+    if (!rhs || (dstRef.type != "f32" && dstRef.type != "i32" && dstRef.type != "f64")) return false;
+    const HirExpr *cleanRhs = stripNoopScalarCast(rhs, dstRef.type);
+    if (!cleanRhs) return false;
+
+    PlannedVcolOp plan;
+    plan.dstCol = dstRef.colIdx;
+    plan.dstField = dstRef.fieldIdx;
+    plan.span = st->span;
+
+    if (assignOp == "+=" || assignOp == "-=" || assignOp == "*=" || assignOp == "/=") {
+      // Compound assignment: `dst += b * dt` or `dst += a * b` (f32) or `dst <op>= rhs`
+      if (assignOp == "+=" && dstRef.type == "f32") {
+        VcolFieldRef mA, mB;
+        const HirExpr *sc = nullptr;
+        bool isColScalar = false;
+        if (matchMulF32Term(cleanRhs, mA, mB, sc, isColScalar)) {
+          if (isColScalar) {
+            plan.op = OP_VCOL_SCALE_ADD_F32;
+            plan.aCol = dstRef.colIdx;
+            plan.aField = dstRef.fieldIdx;
+            plan.bCol = mA.colIdx;
+            plan.bField = mA.fieldIdx;
+            plan.scalarExpr = sc;
+          } else {
+            plan.op = OP_VCOL_MUL_ADD_F32;
+            plan.aCol = mA.colIdx;
+            plan.aField = mA.fieldIdx;
+            plan.bCol = mB.colIdx;
+            plan.bField = mB.fieldIdx;
+          }
+          planned.push_back(plan);
+          continue;
+        }
+      }
+      std::string binOp = assignOp.substr(0, 1);
+      if (!matchBinaryVcolOpcode(dstRef.type, binOp, plan.op, plan.canTrap)) return false;
+      plan.aCol = dstRef.colIdx;
+      plan.aField = dstRef.fieldIdx;
+      VcolFieldRef rhsCol;
+      if (matchColRef(cleanRhs, dstRef.type, rhsCol)) {
+        plan.bCol = rhsCol.colIdx;
+        plan.bField = rhsCol.fieldIdx;
+      } else if (isPureScalar(cleanRhs, dstRef.type)) {
+        plan.scalarExpr = cleanRhs;
+      } else {
+        return false;
+      }
+      if (plan.canTrap) anyTrapping = true;
+      planned.push_back(plan);
+      continue;
+    }
+
+    if (assignOp != "=" || cleanRhs->kind != "binary") return false;
+    if (normalizeVcolType(cleanRhs->type) != dstRef.type) return false;
+
+    // 1. Check strict zero-FMA two-step `scale_add_f32` / `mul_add_f32` patterns:
+    //    `dst = a + b * s`, `dst = b * s + a`, `dst = dst + a * b`, `dst = a * b + dst`
+    if (dstRef.type == "f32" && cleanRhs->op == "+") {
+      VcolFieldRef addCol, mA, mB;
+      const HirExpr *sc = nullptr;
+      bool isColScalar = false;
+      bool matchedFmaPattern = false;
+      if (matchColRef(cleanRhs->left.get(), "f32", addCol) &&
+          matchMulF32Term(cleanRhs->right.get(), mA, mB, sc, isColScalar)) {
+        matchedFmaPattern = true;
+      } else if (matchColRef(cleanRhs->right.get(), "f32", addCol) &&
+                 matchMulF32Term(cleanRhs->left.get(), mA, mB, sc, isColScalar)) {
+        matchedFmaPattern = true;
+      }
+      if (matchedFmaPattern) {
+        if (isColScalar) {
+          plan.op = OP_VCOL_SCALE_ADD_F32;
+          plan.aCol = addCol.colIdx;
+          plan.aField = addCol.fieldIdx;
+          plan.bCol = mA.colIdx;
+          plan.bField = mA.fieldIdx;
+          plan.scalarExpr = sc;
+          planned.push_back(plan);
+          continue;
+        }
+        if (addCol.colIdx == dstRef.colIdx && addCol.fieldIdx == dstRef.fieldIdx) {
+          plan.op = OP_VCOL_MUL_ADD_F32;
+          plan.aCol = mA.colIdx;
+          plan.aField = mA.fieldIdx;
+          plan.bCol = mB.colIdx;
+          plan.bField = mB.fieldIdx;
+          planned.push_back(plan);
+          continue;
+        }
+      }
+    }
+
+    // 2. Binary column-column or column-scalar vector op (`+`, `-`, `*`, `/`)
+    if (!matchBinaryVcolOpcode(dstRef.type, cleanRhs->op, plan.op, plan.canTrap)) return false;
+    VcolFieldRef lhsCol, rhsCol;
+    const bool lhsIsCol = matchColRef(cleanRhs->left.get(), dstRef.type, lhsCol);
+    const bool rhsIsCol = matchColRef(cleanRhs->right.get(), dstRef.type, rhsCol);
+    if (lhsIsCol && rhsIsCol) {
+      plan.aCol = lhsCol.colIdx;
+      plan.aField = lhsCol.fieldIdx;
+      plan.bCol = rhsCol.colIdx;
+      plan.bField = rhsCol.fieldIdx;
+    } else if (lhsIsCol && isPureScalar(cleanRhs->right.get(), dstRef.type)) {
+      plan.aCol = lhsCol.colIdx;
+      plan.aField = lhsCol.fieldIdx;
+      plan.scalarExpr = stripNoopScalarCast(cleanRhs->right.get(), dstRef.type);
+    } else if (rhsIsCol && isPureScalar(cleanRhs->left.get(), dstRef.type) &&
+               (cleanRhs->op == "+" || cleanRhs->op == "*")) {
+      plan.aCol = rhsCol.colIdx;
+      plan.aField = rhsCol.fieldIdx;
+      plan.scalarExpr = stripNoopScalarCast(cleanRhs->left.get(), dstRef.type);
+    } else {
+      return false;
+    }
+    if (plan.canTrap) anyTrapping = true;
+    planned.push_back(plan);
+  }
+
+  // Multi-statement loops containing trapping `vcol_div_i32` fall back to scalar loop so exact
+  // row-interleaved writes prior to row `k` are preserved.
+  if (anyTrapping && planned.size() > 1) return false;
+
+  // Emit `OP_ECS_CHUNK_LEN` (184) once per chunk (validates chunk handle) followed by `OP_VCOL_*`.
+  uint16_t mark = nextReg;
+  uint16_t lenReg = allocScalarReg();
+  emit(OP_ECS_CHUNK_LEN, lenReg, chunkCtxReg, 0, 0, sp);
+
+  for (size_t i = 0; i < planned.size(); ++i) {
+    const auto &p = planned[i];
+    uint16_t scalarReg = 0xFFFF;
+    if (p.scalarExpr != nullptr) {
+      scalarReg = compileExpr(p.scalarExpr);
+    }
+    const bool deferFuel = (i + 1 < planned.size());
+    const uint16_t packedDst = packVcolDst(p.dstCol, p.dstField, deferFuel);
+    const uint16_t bCol = (p.op == OP_VCOL_SCALE_ADD_F32 || scalarReg == 0xFFFF) ? p.bCol : 0;
+    const uint16_t bField = (p.op == OP_VCOL_SCALE_ADD_F32 || scalarReg == 0xFFFF) ? p.bField : 0;
+    const int32_t packedSrc = packVcolSrc(p.aCol, p.aField, bCol, bField);
+    emit(p.op, packedDst, chunkCtxReg, scalarReg, packedSrc, p.span);
+  }
+
+  rewindTempRegs(mark);
+  return true;
+}
+
 } // namespace tsfg::unified::bc
