@@ -33,6 +33,7 @@ pub const HostType = enum {
     arr_f64,
     scratch_span_u8,
     read_scratch_span_u8,
+    value_struct,
 
     pub fn isScalarInt(self: HostType) bool {
         return switch (self) {
@@ -56,6 +57,13 @@ pub const HostType = enum {
         return self == .f32 or self == .f64;
     }
 
+    pub fn isFlatFieldType(self: HostType) bool {
+        return switch (self) {
+            .bool, .u8, .i8, .u16, .i16, .i32, .u32, .i64, .u64, .f32, .f64, .string, .vec2f => true,
+            else => false,
+        };
+    }
+
     pub fn cTypeName(self: HostType) []const u8 {
         return switch (self) {
             .void => "void",
@@ -75,6 +83,7 @@ pub const HostType = enum {
             .arr_u8 => "const uint8_t*",
             .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64 => "void*",
             .scratch_span_u8, .read_scratch_span_u8 => "const uint8_t*",
+            .value_struct => "void*",
         };
     }
 };
@@ -100,22 +109,58 @@ pub const EnumDecl = struct {
     members: []EnumMember,
 };
 
+pub const StructField = struct {
+    name: []const u8,
+    ty: HostType,
+};
+
+pub const StructDecl = struct {
+    name: []const u8,
+    fields: []StructField,
+    has_string_field: bool = false,
+};
+
 pub const ParamDecl = struct {
     name: []const u8,
     ty: HostType,
+    struct_name: ?[]const u8 = null,
 };
 
 pub const FnDecl = struct {
     name: []const u8,
     params: []ParamDecl,
     ret: HostType,
+    ret_struct_name: ?[]const u8 = null,
+};
+
+pub const CppGenOpts = struct {
+    namespace: ?[]const u8 = null,
+    class_name: ?[]const u8 = null,
+    emit_exports: bool = false,
+    exports_class: ?[]const u8 = null,
+    exports_prefix: ?[]const u8 = null,
+};
+
+pub const CGenOpts = struct {
+    prefix: ?[]const u8 = null,
+    emit_exports: bool = false,
+    exports_prefix: ?[]const u8 = null,
 };
 
 pub const ParsedSpec = struct {
     allocator: std.mem.Allocator,
     consts: []ConstDecl,
     enums: []EnumDecl,
+    structs: []StructDecl = &.{},
     functions: []FnDecl,
+    exports: []FnDecl = &.{},
+
+    pub fn findStruct(self: *const ParsedSpec, name: []const u8) ?*const StructDecl {
+        for (self.structs) |*s| {
+            if (std.mem.eql(u8, s.name, name)) return s;
+        }
+        return null;
+    }
 
     pub fn deinit(self: *ParsedSpec) void {
         self.allocator.free(self.consts);
@@ -123,10 +168,18 @@ pub const ParsedSpec = struct {
             self.allocator.free(e.members);
         }
         self.allocator.free(self.enums);
+        for (self.structs) |s| {
+            self.allocator.free(s.fields);
+        }
+        self.allocator.free(self.structs);
         for (self.functions) |f| {
             self.allocator.free(f.params);
         }
         self.allocator.free(self.functions);
+        for (self.exports) |f| {
+            self.allocator.free(f.params);
+        }
+        self.allocator.free(self.exports);
         self.* = undefined;
     }
 };
@@ -338,11 +391,31 @@ fn tokenizeAlloc(allocator: std.mem.Allocator, src_raw: []const u8) ![]Token {
     return tokens.toOwnedSlice(allocator);
 }
 
+const ParsedType = struct {
+    ty: HostType,
+    struct_name: ?[]const u8 = null,
+};
+
 const Parser = struct {
     allocator: std.mem.Allocator,
     tokens: []const Token,
     pos: usize = 0,
     error_msg: ?[]u8 = null,
+    known_structs: std.ArrayListUnmanaged(StructDecl) = .empty,
+
+    fn findKnownStruct(self: *const Parser, name: []const u8) ?*const StructDecl {
+        for (self.known_structs.items) |*s| {
+            if (std.mem.eql(u8, s.name, name)) return s;
+        }
+        return null;
+    }
+
+    fn clearError(self: *Parser) void {
+        if (self.error_msg) |m| {
+            self.allocator.free(m);
+            self.error_msg = null;
+        }
+    }
 
     fn peek(self: *const Parser) Token {
         return self.tokens[self.pos];
@@ -418,7 +491,7 @@ const Parser = struct {
         }
     }
 
-    fn parseType(self: *Parser) !HostType {
+    fn parseTypeEx(self: *Parser, allow_structs: bool) error{ ParseError, OutOfMemory }!ParsedType {
         const tok = self.peek();
         if (tok.kind != .ident) {
             return self.fail(tok.line, "expected type name, got '{s}'", .{tok.text});
@@ -441,7 +514,7 @@ const Parser = struct {
                 return self.fail(self.peek().line, "expected '>' closing '{s}<u8>'", .{tok.text});
             }
             _ = self.advance();
-            return if (is_read) .read_scratch_span_u8 else .scratch_span_u8;
+            return .{ .ty = if (is_read) .read_scratch_span_u8 else .scratch_span_u8 };
         }
 
         if (std.mem.eql(u8, tok.text, "Array")) {
@@ -454,7 +527,7 @@ const Parser = struct {
                 return self.fail(self.peek().line, "expected '>' closing Array<T>", .{});
             }
             _ = self.advance();
-            return switch (elem) {
+            return .{ .ty = switch (elem) {
                 .u8 => .arr_u8,
                 .u64 => .arr_u64,
                 .i32 => .arr_i32,
@@ -462,11 +535,11 @@ const Parser = struct {
                 .i64 => .arr_i64,
                 .f32 => .arr_f32,
                 .f64 => .arr_f64,
-                else => self.fail(tok.line, "unsupported Array element type", .{}),
-            };
+                else => return self.fail(tok.line, "unsupported Array element type", .{}),
+            } };
         }
 
-        const base: HostType = if (std.mem.eql(u8, tok.text, "void"))
+        const base_opt: ?HostType = if (std.mem.eql(u8, tok.text, "void"))
             .void
         else if (std.mem.eql(u8, tok.text, "bool") or std.mem.eql(u8, tok.text, "boolean"))
             .bool
@@ -495,13 +568,24 @@ const Parser = struct {
         else if (std.mem.eql(u8, tok.text, "Vec2f"))
             .vec2f
         else
+            null;
+
+        if (base_opt == null) {
+            if (allow_structs and self.findKnownStruct(tok.text) != null) {
+                if (self.peek().kind == .lbracket and self.peekAt(1).kind == .rbracket) {
+                    return self.fail(tok.line, "unsupported struct array type '{s}[]'", .{tok.text});
+                }
+                return .{ .ty = .value_struct, .struct_name = tok.text };
+            }
             return self.fail(tok.line, "unsupported host type '{s}'", .{tok.text});
+        }
+        const base = base_opt.?;
 
         // Optional array suffix `[]`
         if (self.peek().kind == .lbracket and self.peekAt(1).kind == .rbracket) {
             _ = self.advance();
             _ = self.advance();
-            return switch (base) {
+            return .{ .ty = switch (base) {
                 .u8 => .arr_u8,
                 .u64 => .arr_u64,
                 .i32 => .arr_i32,
@@ -509,10 +593,105 @@ const Parser = struct {
                 .i64 => .arr_i64,
                 .f32 => .arr_f32,
                 .f64 => .arr_f64,
-                else => self.fail(tok.line, "unsupported array type '{s}[]'", .{tok.text}),
-            };
+                else => return self.fail(tok.line, "unsupported array type '{s}[]'", .{tok.text}),
+            } };
         }
-        return base;
+        return .{ .ty = base };
+    }
+
+    fn parseType(self: *Parser) !HostType {
+        return (try self.parseTypeEx(false)).ty;
+    }
+
+    fn parseFlatStructDecl(self: *Parser, is_type_alias: bool) !?StructDecl {
+        const name_tok = self.peek();
+        if (name_tok.kind != .ident) {
+            self.skipToStmtEnd();
+            return null;
+        }
+        _ = self.advance();
+
+        if (is_type_alias) {
+            if (self.peek().kind != .eq) {
+                self.skipToStmtEnd();
+                return null;
+            }
+            _ = self.advance();
+            if (self.peek().kind != .lbrace) {
+                self.skipToStmtEnd();
+                return null;
+            }
+        } else {
+            if (self.peek().kind != .lbrace) {
+                self.skipToStmtEnd();
+                return null;
+            }
+        }
+
+        // Capture balanced brace range so any unsupported member can bail out cleanly.
+        const brace_start = self.pos;
+        _ = self.advance(); // consume '{'
+        var fields: std.ArrayListUnmanaged(StructField) = .empty;
+        errdefer fields.deinit(self.allocator);
+        var has_string = false;
+        var valid = true;
+
+        while (self.peek().kind != .rbrace and self.peek().kind != .eof) {
+            if (isIdent(self.peek(), "readonly")) {
+                _ = self.advance();
+            }
+            const fname = self.peek();
+            if (fname.kind != .ident) {
+                valid = false;
+                break;
+            }
+            _ = self.advance();
+            if (self.peek().kind != .colon) {
+                valid = false;
+                break;
+            }
+            _ = self.advance();
+            const fty = self.parseType() catch {
+                self.clearError();
+                valid = false;
+                break;
+            };
+            if (!fty.isFlatFieldType()) {
+                valid = false;
+                break;
+            }
+            // Reject union/intersection/complex suffixes like `i32 | null`
+            const after = self.peek().kind;
+            if (after != .semi and after != .comma and after != .rbrace and after != .ident) {
+                valid = false;
+                break;
+            }
+            if (fty == .string) has_string = true;
+            try fields.append(self.allocator, .{ .name = fname.text, .ty = fty });
+            if (self.peek().kind == .semi or self.peek().kind == .comma) {
+                _ = self.advance();
+            }
+        }
+
+        if (!valid or self.peek().kind != .rbrace or fields.items.len == 0) {
+            fields.deinit(self.allocator);
+            self.pos = brace_start;
+            self.skipBalanced(.lbrace, .rbrace);
+            if (self.peek().kind == .semi) _ = self.advance();
+            return null;
+        }
+        _ = self.advance(); // consume '}'
+        if (self.peek().kind == .semi) _ = self.advance();
+
+        if (self.findKnownStruct(name_tok.text) != null) {
+            fields.deinit(self.allocator);
+            return null;
+        }
+        return StructDecl{
+            .name = name_tok.text,
+            .fields = try fields.toOwnedSlice(self.allocator),
+            .has_string_field = has_string,
+        };
     }
 
     fn parseDeclareFunction(self: *Parser) !FnDecl {
@@ -540,8 +719,12 @@ const Parser = struct {
                 return self.fail(self.peek().line, "expected ':' after parameter '{s}' in '{s}'", .{ pname.text, name_tok.text });
             }
             _ = self.advance();
-            const ptype = try self.parseType();
-            try params.append(self.allocator, .{ .name = pname.text, .ty = ptype });
+            const ptype = try self.parseTypeEx(true);
+            try params.append(self.allocator, .{
+                .name = pname.text,
+                .ty = ptype.ty,
+                .struct_name = ptype.struct_name,
+            });
             if (self.peek().kind == .comma) {
                 _ = self.advance();
             } else {
@@ -565,6 +748,118 @@ const Parser = struct {
             .name = name_tok.text,
             .params = try params.toOwnedSlice(self.allocator),
             .ret = ret,
+        };
+    }
+
+    fn isSupportedExportParam(ty: HostType) bool {
+        return ty.isFlatFieldType() or ty == .value_struct;
+    }
+
+    fn isSupportedExportReturn(self: *const Parser, pt: ParsedType) bool {
+        if (pt.ty == .void or pt.ty.isFlatFieldType()) return true;
+        if (pt.ty == .value_struct) {
+            if (pt.struct_name) |sn| {
+                if (self.findKnownStruct(sn)) |st| {
+                    return !st.has_string_field;
+                }
+            }
+        }
+        return false;
+    }
+
+    fn parseExportFunction(self: *Parser) !?FnDecl {
+        const name_tok = self.peek();
+        if (name_tok.kind != .ident) {
+            self.skipToStmtEnd();
+            return null;
+        }
+        _ = self.advance();
+
+        // Skip generic exported functions like `export function foo<T>(...)`
+        if (self.peek().kind == .langle or self.peek().kind != .lparen) {
+            self.skipToStmtEnd();
+            return null;
+        }
+        const paren_start = self.pos;
+        _ = self.advance(); // consume '('
+
+        var params: std.ArrayListUnmanaged(ParamDecl) = .empty;
+        errdefer params.deinit(self.allocator);
+        var valid = true;
+
+        while (self.peek().kind != .rparen and self.peek().kind != .eof) {
+            const pname = self.peek();
+            if (pname.kind != .ident) {
+                valid = false;
+                break;
+            }
+            _ = self.advance();
+            if (self.peek().kind != .colon) {
+                valid = false;
+                break;
+            }
+            _ = self.advance();
+            const ptype = self.parseTypeEx(true) catch {
+                self.clearError();
+                valid = false;
+                break;
+            };
+            if (!isSupportedExportParam(ptype.ty)) {
+                valid = false;
+                break;
+            }
+            if (self.peek().kind != .comma and self.peek().kind != .rparen) {
+                valid = false;
+                break;
+            }
+            try params.append(self.allocator, .{
+                .name = pname.text,
+                .ty = ptype.ty,
+                .struct_name = ptype.struct_name,
+            });
+            if (self.peek().kind == .comma) {
+                _ = self.advance();
+            } else {
+                break;
+            }
+        }
+
+        if (!valid or self.peek().kind != .rparen) {
+            params.deinit(self.allocator);
+            self.pos = paren_start;
+            self.skipToStmtEnd();
+            return null;
+        }
+        _ = self.advance(); // consume ')'
+
+        var ret = ParsedType{ .ty = .void, .struct_name = null };
+        if (self.peek().kind == .colon) {
+            _ = self.advance();
+            ret = self.parseTypeEx(true) catch {
+                self.clearError();
+                params.deinit(self.allocator);
+                self.skipToStmtEnd();
+                return null;
+            };
+            if (!self.isSupportedExportReturn(ret) or
+                (self.peek().kind != .lbrace and self.peek().kind != .semi and self.peek().kind != .eof))
+            {
+                params.deinit(self.allocator);
+                self.skipToStmtEnd();
+                return null;
+            }
+        }
+
+        if (self.peek().kind == .lbrace) {
+            self.skipBalanced(.lbrace, .rbrace);
+        } else if (self.peek().kind == .semi) {
+            _ = self.advance();
+        }
+        return FnDecl{
+            .name = name_tok.text,
+            .params = try params.toOwnedSlice(self.allocator),
+            .ret = ret.ty,
+            .ret_struct_name = ret.struct_name,
         };
     }
 
@@ -747,6 +1042,15 @@ const Parser = struct {
             for (functions.items) |f| self.allocator.free(f.params);
             functions.deinit(self.allocator);
         }
+        var exports: std.ArrayListUnmanaged(FnDecl) = .empty;
+        errdefer {
+            for (exports.items) |f| self.allocator.free(f.params);
+            exports.deinit(self.allocator);
+        }
+        errdefer {
+            for (self.known_structs.items) |s| self.allocator.free(s.fields);
+            self.known_structs.deinit(self.allocator);
+        }
 
         while (self.peek().kind != .eof) {
             self.skipDecorators();
@@ -780,6 +1084,46 @@ const Parser = struct {
                 } else if (isIdent(next, "enum")) {
                     _ = self.advance();
                     try enums.append(self.allocator, try self.parseExportEnum());
+                } else if (isIdent(next, "interface")) {
+                    _ = self.advance();
+                    if (try self.parseFlatStructDecl(false)) |sdecl| {
+                        try self.known_structs.append(self.allocator, sdecl);
+                    }
+                } else if (isIdent(next, "type")) {
+                    _ = self.advance();
+                    if (try self.parseFlatStructDecl(true)) |sdecl| {
+                        try self.known_structs.append(self.allocator, sdecl);
+                    }
+                } else if (isIdent(next, "function")) {
+                    _ = self.advance();
+                    if (try self.parseExportFunction()) |fdecl| {
+                        var dup = false;
+                        for (exports.items) |ex| {
+                            if (std.mem.eql(u8, ex.name, fdecl.name)) {
+                                dup = true;
+                                break;
+                            }
+                        }
+                        if (dup) {
+                            self.allocator.free(fdecl.params);
+                        } else {
+                            try exports.append(self.allocator, fdecl);
+                        }
+                    }
+                }
+                continue;
+            }
+            if (isIdent(tok, "interface")) {
+                _ = self.advance();
+                if (try self.parseFlatStructDecl(false)) |sdecl| {
+                    try self.known_structs.append(self.allocator, sdecl);
+                }
+                continue;
+            }
+            if (isIdent(tok, "type")) {
+                _ = self.advance();
+                if (try self.parseFlatStructDecl(true)) |sdecl| {
+                    try self.known_structs.append(self.allocator, sdecl);
                 }
                 continue;
             }
@@ -796,7 +1140,9 @@ const Parser = struct {
             .allocator = self.allocator,
             .consts = try consts.toOwnedSlice(self.allocator),
             .enums = try enums.toOwnedSlice(self.allocator),
+            .structs = try self.known_structs.toOwnedSlice(self.allocator),
             .functions = try functions.toOwnedSlice(self.allocator),
+            .exports = try exports.toOwnedSlice(self.allocator),
         };
     }
 };
@@ -950,6 +1296,115 @@ fn appendPrefixVariants(
     };
 }
 
+fn matchesExportFilter(name: []const u8, filter_prefix: ?[]const u8) bool {
+    const pfx = filter_prefix orelse return true;
+    if (pfx.len == 0) return true;
+    return std.mem.startsWith(u8, name, pfx);
+}
+
+fn cppFieldDefault(ty: HostType) []const u8 {
+    return switch (ty) {
+        .bool => "false",
+        .u8, .u16, .u32 => "0u",
+        .i8, .i16, .i32 => "0",
+        .i64 => "0LL",
+        .u64 => "0ULL",
+        .f32 => "0.0f",
+        .f64 => "0.0",
+        .string => "{}",
+        .vec2f => "{0.0f, 0.0f}",
+        else => "0",
+    };
+}
+
+fn appendCppValBoxExpr(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    ty: HostType,
+    expr: []const u8,
+) !void {
+    switch (ty) {
+        .bool => try out.print(allocator, "tsfg_val_bool({s})", .{expr}),
+        .u8, .u16 => try out.print(allocator, "tsfg_val_u32(static_cast<uint32_t>({s}))", .{expr}),
+        .i8, .i16 => try out.print(allocator, "tsfg_val_i32(static_cast<int32_t>({s}))", .{expr}),
+        .i32 => try out.print(allocator, "tsfg_val_i32({s})", .{expr}),
+        .u32 => try out.print(allocator, "tsfg_val_u32({s})", .{expr}),
+        .i64 => try out.print(allocator, "tsfg_val_i64({s})", .{expr}),
+        .u64 => try out.print(allocator, "tsfg_val_u64({s})", .{expr}),
+        .f32 => try out.print(allocator, "tsfg_val_f32({s})", .{expr}),
+        .f64 => try out.print(allocator, "tsfg_val_f64({s})", .{expr}),
+        .vec2f => try out.print(allocator, "tsfg_val_vec2f({s}.x, {s}.y)", .{ expr, expr }),
+        else => try out.appendSlice(allocator, "tsfg_val_undef()"),
+    }
+}
+
+fn appendCppValUnboxExpr(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    ty: HostType,
+    expr: []const u8,
+) !void {
+    switch (ty) {
+        .bool => try out.print(allocator, "tsfg_val_as_bool({s})", .{expr}),
+        .u8 => try out.print(allocator, "static_cast<uint8_t>(tsfg_val_as_u32({s}))", .{expr}),
+        .i8 => try out.print(allocator, "static_cast<int8_t>(tsfg_val_as_i32({s}))", .{expr}),
+        .u16 => try out.print(allocator, "static_cast<uint16_t>(tsfg_val_as_u32({s}))", .{expr}),
+        .i16 => try out.print(allocator, "static_cast<int16_t>(tsfg_val_as_i32({s}))", .{expr}),
+        .i32 => try out.print(allocator, "tsfg_val_as_i32({s})", .{expr}),
+        .u32 => try out.print(allocator, "tsfg_val_as_u32({s})", .{expr}),
+        .i64 => try out.print(allocator, "tsfg_val_as_i64({s})", .{expr}),
+        .u64 => try out.print(allocator, "tsfg_val_as_u64({s})", .{expr}),
+        .f32 => try out.print(allocator, "tsfg_val_as_f32({s})", .{expr}),
+        .f64 => try out.print(allocator, "tsfg_val_as_f64({s})", .{expr}),
+        .vec2f => try out.print(allocator, "tsfg_val_as_vec2f({s})", .{expr}),
+        else => try out.appendSlice(allocator, "0"),
+    }
+}
+
+fn appendCValBoxExpr(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    ty: HostType,
+    expr: []const u8,
+) !void {
+    switch (ty) {
+        .bool => try out.print(allocator, "tsfg_val_bool({s})", .{expr}),
+        .u8, .u16 => try out.print(allocator, "tsfg_val_u32((uint32_t){s})", .{expr}),
+        .i8, .i16 => try out.print(allocator, "tsfg_val_i32((int32_t){s})", .{expr}),
+        .i32 => try out.print(allocator, "tsfg_val_i32({s})", .{expr}),
+        .u32 => try out.print(allocator, "tsfg_val_u32({s})", .{expr}),
+        .i64 => try out.print(allocator, "tsfg_val_i64({s})", .{expr}),
+        .u64 => try out.print(allocator, "tsfg_val_u64({s})", .{expr}),
+        .f32 => try out.print(allocator, "tsfg_val_f32({s})", .{expr}),
+        .f64 => try out.print(allocator, "tsfg_val_f64({s})", .{expr}),
+        .vec2f => try out.print(allocator, "tsfg_val_vec2f({s}.x, {s}.y)", .{ expr, expr }),
+        else => try out.appendSlice(allocator, "tsfg_val_undef()"),
+    }
+}
+
+fn appendCValUnboxExpr(
+    out: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    ty: HostType,
+    expr: []const u8,
+) !void {
+    switch (ty) {
+        .bool => try out.print(allocator, "tsfg_val_as_bool({s})", .{expr}),
+        .u8 => try out.print(allocator, "(uint8_t)tsfg_val_as_u32({s})", .{expr}),
+        .i8 => try out.print(allocator, "(int8_t)tsfg_val_as_i32({s})", .{expr}),
+        .u16 => try out.print(allocator, "(uint16_t)tsfg_val_as_u32({s})", .{expr}),
+        .i16 => try out.print(allocator, "(int16_t)tsfg_val_as_i32({s})", .{expr}),
+        .i32 => try out.print(allocator, "tsfg_val_as_i32({s})", .{expr}),
+        .u32 => try out.print(allocator, "tsfg_val_as_u32({s})", .{expr}),
+        .i64 => try out.print(allocator, "tsfg_val_as_i64({s})", .{expr}),
+        .u64 => try out.print(allocator, "tsfg_val_as_u64({s})", .{expr}),
+        .f32 => try out.print(allocator, "tsfg_val_as_f32({s})", .{expr}),
+        .f64 => try out.print(allocator, "tsfg_val_as_f64({s})", .{expr}),
+        .vec2f => try out.print(allocator, "tsfg_val_as_vec2f({s})", .{expr}),
+        else => try out.appendSlice(allocator, "0"),
+    }
+}
+
 /// Generate a self-contained C++20/17 header for `tsfgc bindgen --lang cpp`.
 pub fn generateCppHeaderAlloc(
     allocator: std.mem.Allocator,
@@ -958,10 +1413,24 @@ pub fn generateCppHeaderAlloc(
     namespace: ?[]const u8,
     class_name: ?[]const u8,
 ) ![]u8 {
+    return generateCppHeaderWithOptionsAlloc(allocator, spec, input_label, .{
+        .namespace = namespace,
+        .class_name = class_name,
+    });
+}
+
+/// Generate a self-contained C++20/17 header with optional bidirectional ScriptExports (`--exports`).
+pub fn generateCppHeaderWithOptionsAlloc(
+    allocator: std.mem.Allocator,
+    spec: *const ParsedSpec,
+    input_label: []const u8,
+    opts: CppGenOpts,
+) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    const cls = class_name orelse "HostBindings";
+    const cls = opts.class_name orelse "HostBindings";
+    const exp_cls = opts.exports_class orelse "ScriptExports";
 
     try out.appendSlice(allocator, "// SPDX-License-Identifier: MIT\n");
     try out.print(allocator, "// Auto-generated by `tsfgc bindgen --lang cpp` from {s}. DO NOT EDIT.\n", .{input_label});
@@ -978,7 +1447,7 @@ pub fn generateCppHeaderAlloc(
     // Open optional nested namespace(s) (split on "::")
     var ns_parts: std.ArrayListUnmanaged([]const u8) = .empty;
     defer ns_parts.deinit(allocator);
-    if (namespace) |ns_raw| {
+    if (opts.namespace) |ns_raw| {
         const trimmed = std.mem.trim(u8, ns_raw, " \t:");
         if (trimmed.len > 0) {
             var it = std.mem.splitSequence(u8, trimmed, "::");
@@ -1029,6 +1498,31 @@ pub fn generateCppHeaderAlloc(
     try out.appendSlice(allocator, "    uint32_t len = 0;\n");
     try out.appendSlice(allocator, "};\n\n");
 
+    // Flat value struct views
+    if (spec.structs.len > 0) {
+        try out.appendSlice(allocator, "// Shared flat value structs\n");
+        for (spec.structs) |st| {
+            try out.print(allocator, "struct {s} {{\n", .{st.name});
+            for (st.fields) |fld| {
+                try out.appendSlice(allocator, "    ");
+                if (fld.ty == .string) {
+                    try out.appendSlice(allocator, "std::string_view ");
+                } else if (fld.ty == .vec2f) {
+                    try out.appendSlice(allocator, "Vec2f ");
+                } else {
+                    try out.print(allocator, "{s} ", .{fld.ty.cTypeName()});
+                }
+                try appendSanitizedIdent(&out, allocator, fld.name);
+                if (fld.ty == .string or fld.ty == .vec2f) {
+                    try out.print(allocator, "{s};\n", .{cppFieldDefault(fld.ty)});
+                } else {
+                    try out.print(allocator, " = {s};\n", .{cppFieldDefault(fld.ty)});
+                }
+            }
+            try out.appendSlice(allocator, "};\n\n");
+        }
+    }
+
     // HostBindings template
     try out.print(allocator, "template <typename Host>\nstruct {s} {{\n", .{cls});
     try out.print(allocator, "    static constexpr uint32_t kFunctionCount = {d}u;\n\n", .{spec.functions.len});
@@ -1040,12 +1534,7 @@ pub fn generateCppHeaderAlloc(
         \\        std::string heap_buf;
         \\        std::string_view view;
         \\
-        \\        void decode(const TsfgVal* args, uint32_t argc, uint32_t idx) {
-        \\            if (args == nullptr || idx >= argc || args[idx].tag != TSFG_TAG_STRING || args[idx].payload == 0) {
-        \\                view = std::string_view();
-        \\                return;
-        \\            }
-        \\            void* s = tsfg_val_as_ptr(args[idx]);
+        \\        void decodeObj(void* s) {
         \\            if (!s) {
         \\                view = std::string_view();
         \\                return;
@@ -1060,6 +1549,14 @@ pub fn generateCppHeaderAlloc(
         \\                    s, reinterpret_cast<uint8_t*>(heap_buf.data()), need);
         \\                view = std::string_view(heap_buf.data(), need);
         \\            }
+        \\        }
+        \\
+        \\        void decode(const TsfgVal* args, uint32_t argc, uint32_t idx) {
+        \\            if (args == nullptr || idx >= argc || args[idx].tag != TSFG_TAG_STRING || args[idx].payload == 0) {
+        \\                view = std::string_view();
+        \\                return;
+        \\            }
+        \\            decodeObj(tsfg_val_as_ptr(args[idx]));
         \\        }
         \\    };
         \\
@@ -1154,6 +1651,33 @@ pub fn generateCppHeaderAlloc(
                 .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64 => {
                     try out.print(allocator, "        void* p{d} = (args != nullptr && argc > {d}u && (args[{d}].tag == TSFG_TAG_ARRAY || args[{d}].tag == TSFG_TAG_SPAN)) ? tsfg_val_as_ptr(args[{d}]) : nullptr;\n", .{ idx, idx, idx, idx, idx });
                 },
+                .value_struct => {
+                    const st = spec.findStruct(p.struct_name.?) orelse unreachable;
+                    try out.print(allocator, "        {s} p{d}{{}};\n", .{ st.name, idx });
+                    for (st.fields, 0..) |fld, fi| {
+                        if (fld.ty == .string) {
+                            try out.print(allocator, "        StringArg p{d}_f{d}_str;\n", .{ idx, fi });
+                        }
+                    }
+                    try out.print(allocator, "        if (args != nullptr && argc > {d}u && args[{d}].tag == TSFG_TAG_REF && args[{d}].payload != 0) {{\n", .{ idx, idx, idx });
+                    try out.print(allocator, "            void* p{d}_obj = tsfg_val_as_ptr(args[{d}]);\n", .{ idx, idx });
+                    try out.print(allocator, "            if (p{d}_obj != nullptr) {{\n", .{idx});
+                    for (st.fields, 0..) |fld, fi| {
+                        if (fld.ty == .string) {
+                            try out.print(allocator, "                p{d}_f{d}_str.decodeObj(tsfg_rt_obj_get_ref(p{d}_obj, {d}u));\n", .{ idx, fi, idx, fi });
+                            try out.print(allocator, "                p{d}.", .{idx});
+                            try appendSanitizedIdent(&out, allocator, fld.name);
+                            try out.print(allocator, " = p{d}_f{d}_str.view;\n", .{ idx, fi });
+                        } else {
+                            try out.print(allocator, "                {{\n                    TsfgVal fv = tsfg_val_undef();\n                    fv.tag = static_cast<uint16_t>(tsfg_rt_obj_get_scalar(p{d}_obj, {d}u));\n                    fv.payload = tsfg_rt_obj_get_scalar(p{d}_obj, {d}u);\n                    p{d}.", .{ idx, 1 + 2 * fi, idx, 1 + 2 * fi + 1, idx });
+                            try appendSanitizedIdent(&out, allocator, fld.name);
+                            try out.appendSlice(allocator, " = ");
+                            try appendCppValUnboxExpr(&out, allocator, fld.ty, "fv");
+                            try out.appendSlice(allocator, ";\n                }\n");
+                        }
+                    }
+                    try out.appendSlice(allocator, "            }\n        }\n");
+                },
                 .void => {},
             }
         }
@@ -1182,7 +1706,7 @@ pub fn generateCppHeaderAlloc(
             .f64 => "        const double ret = ",
             .vec2f => "        const Vec2f ret = ",
             .string => "        const std::string ret = ",
-            .arr_u8, .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64 => "        void* ret = ",
+            .arr_u8, .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64, .value_struct => "        void* ret = ",
             .scratch_span_u8, .read_scratch_span_u8 => "        const uint64_t ret = ",
         };
         try out.print(allocator, "{s}host->{s}(", .{ call_prefix, f.name });
@@ -1220,6 +1744,9 @@ pub fn generateCppHeaderAlloc(
             .arr_u8, .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64 => {
                 try out.appendSlice(allocator, "        if (out_val) *out_val = ret ? tsfg_val_array(ret) : tsfg_val_null();\n");
             },
+            .value_struct => {
+                try out.appendSlice(allocator, "        if (out_val) *out_val = ret ? tsfg_val_ref(ret) : tsfg_val_null();\n");
+            },
             .scratch_span_u8, .read_scratch_span_u8 => {
                 try out.appendSlice(allocator, "        if (out_val) *out_val = tsfg_val_scratch_span(ret);\n");
             },
@@ -1239,6 +1766,273 @@ pub fn generateCppHeaderAlloc(
     }
     try out.appendSlice(allocator, "        return true;\n    }\n");
     try out.appendSlice(allocator, "};\n");
+
+    // Bidirectional strongly-typed ScriptExports invoker (`--exports`)
+    if (opts.emit_exports) {
+        var filtered: std.ArrayListUnmanaged(FnDecl) = .empty;
+        defer filtered.deinit(allocator);
+        for (spec.exports) |ex| {
+            if (matchesExportFilter(ex.name, opts.exports_prefix)) {
+                try filtered.append(allocator, ex);
+            }
+        }
+
+        try out.print(allocator, "\nstruct {s} {{\n", .{exp_cls});
+        try out.print(allocator, "    static constexpr uint32_t kExportCount = {d}u;\n", .{filtered.items.len});
+        try out.appendSlice(allocator, "    static constexpr uint32_t kInvalidFn = 0xFFFFFFFFu;\n\n");
+        try out.appendSlice(allocator, "    TsfgEngineHandle eng = nullptr;\n");
+        try out.appendSlice(allocator, "    TsfgModuleHandle mod = nullptr;\n");
+        try out.appendSlice(allocator, "    uint32_t bound_count = 0u;\n");
+        try out.appendSlice(allocator, "    int32_t last_status = 0;\n");
+        for (filtered.items) |ex| {
+            try out.print(allocator, "    uint32_t fn_{s} = kInvalidFn;\n", .{ex.name});
+        }
+        try out.appendSlice(allocator, "\n    bool bind(TsfgEngineHandle e, TsfgModuleHandle m) noexcept {\n");
+        try out.appendSlice(allocator, "        eng = e;\n");
+        try out.appendSlice(allocator, "        mod = m;\n");
+        try out.appendSlice(allocator, "        bound_count = 0u;\n");
+        try out.appendSlice(allocator, "        last_status = 0;\n");
+        for (filtered.items) |ex| {
+            try out.print(allocator, "        fn_{s} = kInvalidFn;\n", .{ex.name});
+        }
+        try out.appendSlice(allocator, "        if (!e || !m) return false;\n");
+        if (filtered.items.len > 0) {
+            try out.appendSlice(allocator, "        uint32_t idx = 0u;\n");
+            for (filtered.items) |ex| {
+                try out.print(
+                    allocator,
+                    "        if (tsfg_module_find_export(m, \"{s}\", &idx) == 0) {{ fn_{s} = idx; ++bound_count; }}\n",
+                    .{ ex.name, ex.name },
+                );
+            }
+        }
+        try out.appendSlice(allocator, "        return kExportCount == 0u || bound_count > 0u;\n");
+        try out.appendSlice(allocator, "    }\n\n");
+        try out.appendSlice(allocator, "    bool bindAll(TsfgEngineHandle e, TsfgModuleHandle m) noexcept {\n");
+        try out.appendSlice(allocator, "        return bind(e, m) && bound_count == kExportCount;\n");
+        try out.appendSlice(allocator, "    }\n\n");
+        try out.appendSlice(allocator, "    void reset() noexcept {\n");
+        try out.appendSlice(allocator, "        (void)bind(nullptr, nullptr);\n");
+        try out.appendSlice(allocator, "    }\n\n");
+
+        for (filtered.items) |ex| {
+            try out.print(allocator, "    bool has_{s}() const noexcept {{ return fn_{s} != kInvalidFn; }}\n", .{ ex.name, ex.name });
+        }
+
+        // String return decode helper
+        var any_str_ret = false;
+        for (filtered.items) |ex| {
+            if (ex.ret == .string) {
+                any_str_ret = true;
+                break;
+            }
+        }
+        if (any_str_ret) {
+            try out.appendSlice(allocator,
+                \\
+                \\    static std::string decodeReturnString(TsfgVal v) {
+                \\        if (v.tag != TSFG_TAG_STRING || v.payload == 0) return {};
+                \\        void* s = tsfg_val_as_ptr(v);
+                \\        if (!s) return {};
+                \\        char sbuf[256];
+                \\        const size_t need = tsfg_rt_string_copy_utf8_lossy(
+                \\            s, reinterpret_cast<uint8_t*>(sbuf), sizeof(sbuf));
+                \\        if (need <= sizeof(sbuf)) return std::string(sbuf, need);
+                \\        std::string res(need, '\0');
+                \\        tsfg_rt_string_copy_utf8_lossy(s, reinterpret_cast<uint8_t*>(res.data()), need);
+                \\        return res;
+                \\    }
+                \\
+            );
+        }
+
+        for (filtered.items) |ex| {
+            try out.append(allocator, '\n');
+            try out.appendSlice(allocator, "    ");
+            switch (ex.ret) {
+                .void => try out.appendSlice(allocator, "void "),
+                .string => try out.appendSlice(allocator, "std::string "),
+                .vec2f => try out.appendSlice(allocator, "Vec2f "),
+                .value_struct => try out.print(allocator, "{s} ", .{ex.ret_struct_name.?}),
+                else => try out.print(allocator, "{s} ", .{ex.ret.cTypeName()}),
+            }
+            try appendSanitizedIdent(&out, allocator, ex.name);
+            try out.append(allocator, '(');
+            for (ex.params, 0..) |p, idx| {
+                if (idx > 0) try out.appendSlice(allocator, ", ");
+                switch (p.ty) {
+                    .string => try out.appendSlice(allocator, "std::string_view "),
+                    .vec2f => try out.appendSlice(allocator, "Vec2f "),
+                    .value_struct => try out.print(allocator, "const {s}& ", .{p.struct_name.?}),
+                    else => try out.print(allocator, "{s} ", .{p.ty.cTypeName()}),
+                }
+                try appendSanitizedIdent(&out, allocator, p.name);
+            }
+            try out.appendSlice(allocator, ") {\n");
+
+            const default_ret_stmt: []const u8 = switch (ex.ret) {
+                .void => "return;",
+                .bool => "return false;",
+                .u8, .u16, .u32 => "return 0u;",
+                .i8, .i16, .i32 => "return 0;",
+                .i64 => "return 0LL;",
+                .u64 => "return 0ULL;",
+                .f32 => "return 0.0f;",
+                .f64 => "return 0.0;",
+                .vec2f => "return Vec2f{0.0f, 0.0f};",
+                .string => "return std::string();",
+                .value_struct => "return {};",
+                else => "return 0;",
+            };
+
+            try out.print(
+                allocator,
+                "        if (!eng || !mod || fn_{s} == kInvalidFn) {{\n" ++
+                    "            last_status = -1;\n" ++
+                    "            {s}\n" ++
+                    "        }}\n",
+                .{ ex.name, default_ret_stmt },
+            );
+
+            var has_managed_arg = false;
+            for (ex.params) |p| {
+                if (p.ty == .string or p.ty == .value_struct) {
+                    has_managed_arg = true;
+                    break;
+                }
+            }
+
+            if (ex.params.len > 0) {
+                try out.print(allocator, "        alignas(8) TsfgVal tsfg_args[{d}] = {{}};\n", .{ex.params.len});
+                if (has_managed_arg) {
+                    try out.print(allocator, "        const int32_t trap_before = tsfg_rt_get_trap(eng);\n        ::tsfg::ScopedShadowFrame sf(eng, tsfg_args, {d}u);\n", .{ex.params.len});
+                }
+                for (ex.params, 0..) |p, idx| {
+                    var pname_buf: std.ArrayListUnmanaged(u8) = .empty;
+                    defer pname_buf.deinit(allocator);
+                    try appendSanitizedIdent(&pname_buf, allocator, p.name);
+                    const pname = pname_buf.items;
+
+                    switch (p.ty) {
+                        .string => {
+                            try out.print(
+                                allocator,
+                                "        tsfg_args[{d}] = tsfg_val_string(tsfg_rt_alloc_string_utf8(\n" ++
+                                    "            eng, reinterpret_cast<const uint8_t*>({s}.data() ? {s}.data() : \"\"), static_cast<uint32_t>({s}.size())));\n",
+                                .{ idx, pname, pname, pname },
+                            );
+                        },
+                        .value_struct => {
+                            const st = spec.findStruct(p.struct_name.?) orelse unreachable;
+                            try out.print(
+                                allocator,
+                                "        {{\n            void* obj = tsfg_rt_alloc_obj(eng, 1ULL, {d}u, {d}u);\n" ++
+                                    "            tsfg_args[{d}] = tsfg_val_ref(obj);\n" ++
+                                    "            if (obj != nullptr) {{\n",
+                                .{ 1 + 2 * st.fields.len, st.fields.len, idx },
+                            );
+                            for (st.fields, 0..) |fld, fi| {
+                                var fname_buf: std.ArrayListUnmanaged(u8) = .empty;
+                                defer fname_buf.deinit(allocator);
+                                try appendSanitizedIdent(&fname_buf, allocator, fld.name);
+                                const fexpr = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ pname, fname_buf.items });
+                                defer allocator.free(fexpr);
+
+                                if (fld.ty == .string) {
+                                    try out.print(
+                                        allocator,
+                                        "                {{\n" ++
+                                            "                    void* sobj = tsfg_rt_alloc_string_utf8(\n" ++
+                                            "                        eng, reinterpret_cast<const uint8_t*>({s}.data() ? {s}.data() : \"\"), static_cast<uint32_t>({s}.size()));\n" ++
+                                            "                    obj = tsfg_val_as_ptr(tsfg_args[{d}]);\n" ++
+                                            "                    tsfg_rt_obj_set_scalar(obj, {d}u, static_cast<uint64_t>(sobj ? TSFG_TAG_STRING : TSFG_TAG_NULL));\n" ++
+                                            "                    tsfg_rt_obj_set_scalar(obj, {d}u, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sobj)));\n" ++
+                                            "                    tsfg_rt_obj_set_ref(eng, obj, {d}u, sobj);\n" ++
+                                            "                }}\n",
+                                        .{ fexpr, fexpr, fexpr, idx, 1 + 2 * fi, 1 + 2 * fi + 1, fi },
+                                    );
+                                } else {
+                                    try out.appendSlice(allocator, "                {\n                    const TsfgVal fv = ");
+                                    try appendCppValBoxExpr(&out, allocator, fld.ty, fexpr);
+                                    try out.print(
+                                        allocator,
+                                        ";\n                    obj = tsfg_val_as_ptr(tsfg_args[{d}]);\n" ++
+                                            "                    tsfg_rt_obj_set_scalar(obj, {d}u, static_cast<uint64_t>(fv.tag));\n" ++
+                                            "                    tsfg_rt_obj_set_scalar(obj, {d}u, fv.payload);\n" ++
+                                            "                }}\n",
+                                        .{ idx, 1 + 2 * fi, 1 + 2 * fi + 1 },
+                                    );
+                                }
+                            }
+                            try out.appendSlice(allocator, "            }\n        }\n");
+                        },
+                        else => {
+                            try out.print(allocator, "        tsfg_args[{d}] = ", .{idx});
+                            try appendCppValBoxExpr(&out, allocator, p.ty, pname);
+                            try out.appendSlice(allocator, ";\n");
+                        },
+                    }
+                }
+                if (has_managed_arg) {
+                    try out.print(
+                        allocator,
+                        "        const int32_t trap_after = tsfg_rt_get_trap(eng);\n" ++
+                            "        if (trap_after != TSFG_TRAP_NONE && trap_after != trap_before) {{\n" ++
+                            "            last_status = trap_after;\n" ++
+                            "            {s}\n" ++
+                            "        }}\n",
+                        .{default_ret_stmt},
+                    );
+                }
+            }
+
+            try out.appendSlice(allocator, "        TsfgVal ret = tsfg_val_undef();\n");
+            if (ex.params.len > 0) {
+                try out.print(
+                    allocator,
+                    "        last_status = tsfg_module_call(mod, \"{s}\", tsfg_args, {d}u, &ret);\n",
+                    .{ ex.name, ex.params.len },
+                );
+            } else {
+                try out.print(
+                    allocator,
+                    "        last_status = tsfg_module_call(mod, \"{s}\", nullptr, 0u, &ret);\n",
+                    .{ex.name},
+                );
+            }
+
+            switch (ex.ret) {
+                .void => {},
+                .string => try out.appendSlice(allocator, "        if (last_status != 0) return {};\n        return decodeReturnString(ret);\n"),
+                .value_struct => {
+                    const st = spec.findStruct(ex.ret_struct_name.?) orelse unreachable;
+                    try out.print(allocator, "        {s} out_s{{}};\n", .{st.name});
+                    try out.appendSlice(allocator, "        if (last_status != 0 || ret.tag != TSFG_TAG_REF || ret.payload == 0) return out_s;\n");
+                    try out.appendSlice(allocator, "        void* ret_obj = tsfg_val_as_ptr(ret);\n");
+                    try out.appendSlice(allocator, "        if (!ret_obj) return out_s;\n");
+                    for (st.fields, 0..) |fld, fi| {
+                        try out.print(
+                            allocator,
+                            "        {{\n            TsfgVal fv = tsfg_val_undef();\n            fv.tag = static_cast<uint16_t>(tsfg_rt_obj_get_scalar(ret_obj, {d}u));\n            fv.payload = tsfg_rt_obj_get_scalar(ret_obj, {d}u);\n            out_s.",
+                            .{ 1 + 2 * fi, 1 + 2 * fi + 1 },
+                        );
+                        try appendSanitizedIdent(&out, allocator, fld.name);
+                        try out.appendSlice(allocator, " = ");
+                        try appendCppValUnboxExpr(&out, allocator, fld.ty, "fv");
+                        try out.appendSlice(allocator, ";\n        }\n");
+                    }
+                    try out.appendSlice(allocator, "        return out_s;\n");
+                },
+                else => {
+                    try out.print(allocator, "        if (last_status != 0) {s}\n        return ", .{default_ret_stmt});
+                    try appendCppValUnboxExpr(&out, allocator, ex.ret, "ret");
+                    try out.appendSlice(allocator, ";\n");
+                },
+            }
+            try out.appendSlice(allocator, "    }\n");
+        }
+        try out.appendSlice(allocator, "};\n");
+    }
 
     // Close namespace(s) in reverse order
     if (ns_parts.items.len > 0) {
@@ -1260,10 +2054,22 @@ pub fn generateCHeaderAlloc(
     input_label: []const u8,
     prefix: ?[]const u8,
 ) ![]u8 {
+    return generateCHeaderWithOptionsAlloc(allocator, spec, input_label, .{
+        .prefix = prefix,
+    });
+}
+
+/// Generate a clean C99 header with optional bidirectional `<Prefix>ScriptExports` (`--exports`).
+pub fn generateCHeaderWithOptionsAlloc(
+    allocator: std.mem.Allocator,
+    spec: *const ParsedSpec,
+    input_label: []const u8,
+    opts: CGenOpts,
+) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
 
-    const pfx = try appendPrefixVariants(allocator, prefix);
+    const pfx = try appendPrefixVariants(allocator, opts.prefix);
     defer allocator.free(pfx.snake);
     defer allocator.free(pfx.pascal);
     defer allocator.free(pfx.upper);
@@ -1329,6 +2135,25 @@ pub fn generateCHeaderAlloc(
         .{ pfx.pascal, pfx.pascal, pfx.pascal, pfx.pascal },
     );
 
+    // Flat value struct views
+    if (spec.structs.len > 0) {
+        try out.appendSlice(allocator, "/* Shared flat value structs */\n");
+        for (spec.structs) |st| {
+            try out.print(allocator, "typedef struct {s} {{\n", .{st.name});
+            for (st.fields) |fld| {
+                try out.appendSlice(allocator, "    ");
+                if (fld.ty == .string) {
+                    try out.print(allocator, "{s}StrView ", .{pfx.pascal});
+                } else {
+                    try out.print(allocator, "{s} ", .{fld.ty.cTypeName()});
+                }
+                try appendSanitizedIdent(&out, allocator, fld.name);
+                try out.appendSlice(allocator, ";\n");
+            }
+            try out.print(allocator, "}} {s};\n\n", .{st.name});
+        }
+    }
+
     // Typed C vtable
     try out.print(allocator, "typedef struct {s}HostVtable {{\n", .{pfx.pascal});
     if (spec.functions.len == 0) {
@@ -1338,7 +2163,7 @@ pub fn generateCHeaderAlloc(
             try out.appendSlice(allocator, "    ");
             switch (f.ret) {
                 .string => try out.print(allocator, "{s}StrView", .{pfx.pascal}),
-                .arr_u8, .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64 => try out.appendSlice(allocator, "void*"),
+                .arr_u8, .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64, .value_struct => try out.appendSlice(allocator, "void*"),
                 .scratch_span_u8, .read_scratch_span_u8 => try out.appendSlice(allocator, "uint64_t"),
                 else => try out.appendSlice(allocator, f.ret.cTypeName()),
             }
@@ -1348,6 +2173,7 @@ pub fn generateCHeaderAlloc(
                 switch (p.ty) {
                     .string => try out.print(allocator, "{s}StrView ", .{pfx.pascal}),
                     .arr_u8, .scratch_span_u8, .read_scratch_span_u8 => try out.print(allocator, "{s}ByteSlice ", .{pfx.pascal}),
+                    .value_struct => try out.print(allocator, "const {s}* ", .{p.struct_name.?}),
                     else => try out.print(allocator, "{s} ", .{p.ty.cTypeName()}),
                 }
                 try appendSanitizedIdent(&out, allocator, p.name);
@@ -1404,6 +2230,12 @@ pub fn generateCHeaderAlloc(
         );
 
         var has_scratch_param = false;
+        var heap_buf_names: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (heap_buf_names.items) |bn| allocator.free(bn);
+            heap_buf_names.deinit(allocator);
+        }
+
         for (f.params, 0..) |p, idx| {
             switch (p.ty) {
                 .bool => try out.print(allocator, "    bool p{d} = (args != NULL && argc > {d}u) ? tsfg_val_as_bool(args[{d}]) : false;\n", .{ idx, idx, idx }),
@@ -1431,10 +2263,8 @@ pub fn generateCHeaderAlloc(
                     try out.appendSlice(allocator, "            } else {\n");
                     try out.print(allocator, "                p{d}_hbuf = (char*)malloc(need);\n", .{idx});
                     try out.print(allocator, "                if (!p{d}_hbuf) {{\n", .{idx});
-                    for (f.params[0..idx], 0..) |prev_p, prev_idx| {
-                        if (prev_p.ty == .string or prev_p.ty == .arr_u8) {
-                            try out.print(allocator, "                    if (p{d}_hbuf) free(p{d}_hbuf);\n", .{ prev_idx, prev_idx });
-                        }
+                    for (heap_buf_names.items) |prev_bn| {
+                        try out.print(allocator, "                    if ({s}) free({s});\n", .{ prev_bn, prev_bn });
                     }
                     try out.appendSlice(allocator,
                         "                    if (out_val) *out_val = tsfg_val_undef();\n" ++
@@ -1445,6 +2275,7 @@ pub fn generateCHeaderAlloc(
                     try out.print(allocator, "                tsfg_rt_string_copy_utf8_lossy(s_obj, (uint8_t*)p{d}_hbuf, need);\n", .{idx});
                     try out.print(allocator, "                p{d}.data = p{d}_hbuf; p{d}.len = (uint32_t)need;\n", .{ idx, idx, idx });
                     try out.appendSlice(allocator, "            }\n        }\n    }\n");
+                    try heap_buf_names.append(allocator, try std.fmt.allocPrint(allocator, "p{d}_hbuf", .{idx}));
                 },
                 .arr_u8 => {
                     try out.print(allocator, "    uint8_t p{d}_sbuf[4096];\n", .{idx});
@@ -1464,10 +2295,8 @@ pub fn generateCHeaderAlloc(
                     try out.print(allocator, "                }} else if (total > sizeof(p{d}_sbuf)) {{\n", .{idx});
                     try out.print(allocator, "                    p{d}_hbuf = (uint8_t*)malloc(total);\n", .{idx});
                     try out.print(allocator, "                    if (!p{d}_hbuf) {{\n", .{idx});
-                    for (f.params[0..idx], 0..) |prev_p, prev_idx| {
-                        if (prev_p.ty == .string or prev_p.ty == .arr_u8) {
-                            try out.print(allocator, "                        if (p{d}_hbuf) free(p{d}_hbuf);\n", .{ prev_idx, prev_idx });
-                        }
+                    for (heap_buf_names.items) |prev_bn| {
+                        try out.print(allocator, "                        if ({s}) free({s});\n", .{ prev_bn, prev_bn });
                     }
                     try out.appendSlice(allocator,
                         "                        if (out_val) *out_val = tsfg_val_undef();\n" ++
@@ -1478,6 +2307,7 @@ pub fn generateCHeaderAlloc(
                     try out.print(allocator, "                    tsfg_rt_array_copy_u8(arr_obj, p{d}_hbuf, total);\n", .{idx});
                     try out.print(allocator, "                    p{d}.data = p{d}_hbuf; p{d}.len = (uint32_t)total;\n", .{ idx, idx, idx });
                     try out.appendSlice(allocator, "                }\n            }\n        }\n    }\n");
+                    try heap_buf_names.append(allocator, try std.fmt.allocPrint(allocator, "p{d}_hbuf", .{idx}));
                 },
                 .scratch_span_u8, .read_scratch_span_u8 => {
                     has_scratch_param = true;
@@ -1486,16 +2316,76 @@ pub fn generateCHeaderAlloc(
                 .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64 => {
                     try out.print(allocator, "    void* p{d} = (args != NULL && argc > {d}u && (args[{d}].tag == TSFG_TAG_ARRAY || args[{d}].tag == TSFG_TAG_SPAN)) ? tsfg_val_as_ptr(args[{d}]) : NULL;\n", .{ idx, idx, idx, idx, idx });
                 },
+                .value_struct => {
+                    const st = spec.findStruct(p.struct_name.?) orelse unreachable;
+                    try out.print(allocator, "    {s} p{d};\n    memset(&p{d}, 0, sizeof(p{d}));\n", .{ st.name, idx, idx, idx });
+                    for (st.fields, 0..) |fld, fi| {
+                        if (fld.ty == .string) {
+                            try out.print(allocator, "    char p{d}_f{d}_sbuf[256];\n", .{ idx, fi });
+                            try out.print(allocator, "    char* p{d}_f{d}_hbuf = NULL;\n", .{ idx, fi });
+                            try out.print(allocator, "    p{d}.", .{idx});
+                            try appendSanitizedIdent(&out, allocator, fld.name);
+                            try out.appendSlice(allocator, ".data = \"\";\n");
+                        }
+                    }
+                    try out.print(allocator, "    if (args != NULL && argc > {d}u && args[{d}].tag == TSFG_TAG_REF && args[{d}].payload != 0) {{\n", .{ idx, idx, idx });
+                    try out.print(allocator, "        void* p{d}_obj = tsfg_val_as_ptr(args[{d}]);\n", .{ idx, idx });
+                    try out.print(allocator, "        if (p{d}_obj != NULL) {{\n", .{idx});
+                    for (st.fields, 0..) |fld, fi| {
+                        if (fld.ty == .string) {
+                            try out.print(allocator, "            void* s_f{d} = tsfg_rt_obj_get_ref(p{d}_obj, {d}u);\n", .{ fi, idx, fi });
+                            try out.print(allocator, "            if (s_f{d}) {{\n", .{fi});
+                            try out.print(allocator, "                size_t need = tsfg_rt_string_copy_utf8_lossy(s_f{d}, (uint8_t*)p{d}_f{d}_sbuf, sizeof(p{d}_f{d}_sbuf));\n", .{ fi, idx, fi, idx, fi });
+                            try out.print(allocator, "                if (need <= sizeof(p{d}_f{d}_sbuf)) {{\n", .{ idx, fi });
+                            try out.print(allocator, "                    p{d}.", .{idx});
+                            try appendSanitizedIdent(&out, allocator, fld.name);
+                            try out.print(allocator, ".data = p{d}_f{d}_sbuf;\n", .{ idx, fi });
+                            try out.print(allocator, "                    p{d}.", .{idx});
+                            try appendSanitizedIdent(&out, allocator, fld.name);
+                            try out.appendSlice(allocator, ".len = (uint32_t)need;\n");
+                            try out.appendSlice(allocator, "                } else {\n");
+                            try out.print(allocator, "                    p{d}_f{d}_hbuf = (char*)malloc(need);\n", .{ idx, fi });
+                            try out.print(allocator, "                    if (!p{d}_f{d}_hbuf) {{\n", .{ idx, fi });
+                            for (heap_buf_names.items) |prev_bn| {
+                                try out.print(allocator, "                        if ({s}) free({s});\n", .{ prev_bn, prev_bn });
+                            }
+                            try out.appendSlice(allocator,
+                                "                        if (out_val) *out_val = tsfg_val_undef();\n" ++
+                                    "                        tsfg_rt_set_trap(eng, TSFG_TRAP_OOM);\n" ++
+                                    "                        return TSFG_TRAP_OOM;\n" ++
+                                    "                    }\n",
+                            );
+                            try out.print(allocator, "                    tsfg_rt_string_copy_utf8_lossy(s_f{d}, (uint8_t*)p{d}_f{d}_hbuf, need);\n", .{ fi, idx, fi });
+                            try out.print(allocator, "                    p{d}.", .{idx});
+                            try appendSanitizedIdent(&out, allocator, fld.name);
+                            try out.print(allocator, ".data = p{d}_f{d}_hbuf;\n", .{ idx, fi });
+                            try out.print(allocator, "                    p{d}.", .{idx});
+                            try appendSanitizedIdent(&out, allocator, fld.name);
+                            try out.appendSlice(allocator, ".len = (uint32_t)need;\n");
+                            try out.appendSlice(allocator, "                }\n            }\n");
+                            try heap_buf_names.append(allocator, try std.fmt.allocPrint(allocator, "p{d}_f{d}_hbuf", .{ idx, fi }));
+                        } else {
+                            try out.print(
+                                allocator,
+                                "            {{\n                TsfgVal fv = tsfg_val_undef();\n                fv.tag = (uint16_t)tsfg_rt_obj_get_scalar(p{d}_obj, {d}u);\n                fv.payload = tsfg_rt_obj_get_scalar(p{d}_obj, {d}u);\n                p{d}.",
+                                .{ idx, 1 + 2 * fi, idx, 1 + 2 * fi + 1, idx },
+                            );
+                            try appendSanitizedIdent(&out, allocator, fld.name);
+                            try out.appendSlice(allocator, " = ");
+                            try appendCValUnboxExpr(&out, allocator, fld.ty, "fv");
+                            try out.appendSlice(allocator, ";\n            }\n");
+                        }
+                    }
+                    try out.appendSlice(allocator, "        }\n    }\n");
+                },
                 .void => {},
             }
         }
 
         if (has_scratch_param) {
             try out.appendSlice(allocator, "    if (tsfg_rt_get_trap(eng) != TSFG_TRAP_NONE) {\n");
-            for (f.params, 0..) |p, idx| {
-                if (p.ty == .string or p.ty == .arr_u8) {
-                    try out.print(allocator, "        if (p{d}_hbuf) free(p{d}_hbuf);\n", .{ idx, idx });
-                }
+            for (heap_buf_names.items) |bn| {
+                try out.print(allocator, "        if ({s}) free({s});\n", .{ bn, bn });
             }
             try out.appendSlice(allocator,
                 "        if (out_val) *out_val = tsfg_val_undef();\n" ++
@@ -1509,13 +2399,17 @@ pub fn generateCHeaderAlloc(
         switch (f.ret) {
             .void => {},
             .string => try out.print(allocator, "{s}StrView ret = ", .{pfx.pascal}),
-            .arr_u8, .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64 => try out.appendSlice(allocator, "void* ret = "),
+            .arr_u8, .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64, .value_struct => try out.appendSlice(allocator, "void* ret = "),
             .scratch_span_u8, .read_scratch_span_u8 => try out.appendSlice(allocator, "uint64_t ret = "),
             else => try out.print(allocator, "{s} ret = ", .{f.ret.cTypeName()}),
         }
         try out.print(allocator, "ctx->vtable->{s}(user_data", .{f.name});
-        for (f.params, 0..) |_, idx| {
-            try out.print(allocator, ", p{d}", .{idx});
+        for (f.params, 0..) |p, idx| {
+            if (p.ty == .value_struct) {
+                try out.print(allocator, ", &p{d}", .{idx});
+            } else {
+                try out.print(allocator, ", p{d}", .{idx});
+            }
         }
         try out.appendSlice(allocator, ");\n");
 
@@ -1541,16 +2435,17 @@ pub fn generateCHeaderAlloc(
             .arr_u8, .arr_u64, .arr_i32, .arr_u32, .arr_i64, .arr_f32, .arr_f64 => {
                 try out.appendSlice(allocator, "    if (out_val) *out_val = ret ? tsfg_val_array(ret) : tsfg_val_null();\n");
             },
+            .value_struct => {
+                try out.appendSlice(allocator, "    if (out_val) *out_val = ret ? tsfg_val_ref(ret) : tsfg_val_null();\n");
+            },
             .scratch_span_u8, .read_scratch_span_u8 => {
                 try out.appendSlice(allocator, "    if (out_val) *out_val = tsfg_val_scratch_span(ret);\n");
             },
         }
 
         // Free any heap fallbacks AFTER return string allocation has copied ret.data.
-        for (f.params, 0..) |p, idx| {
-            if (p.ty == .string or p.ty == .arr_u8) {
-                try out.print(allocator, "    if (p{d}_hbuf) free(p{d}_hbuf);\n", .{ idx, idx });
-            }
+        for (heap_buf_names.items) |bn| {
+            try out.print(allocator, "    if ({s}) free({s});\n", .{ bn, bn });
         }
         try out.appendSlice(allocator, "    return tsfg_rt_get_trap(eng);\n}\n\n");
     }
@@ -1573,6 +2468,239 @@ pub fn generateCHeaderAlloc(
         );
     }
     try out.appendSlice(allocator, "    return 0;\n}\n\n");
+
+    // Bidirectional C99 ScriptExports handle + typed call wrappers (`--exports`)
+    if (opts.emit_exports) {
+        var filtered: std.ArrayListUnmanaged(FnDecl) = .empty;
+        defer filtered.deinit(allocator);
+        for (spec.exports) |ex| {
+            if (matchesExportFilter(ex.name, opts.exports_prefix)) {
+                try filtered.append(allocator, ex);
+            }
+        }
+
+        try out.print(allocator, "#define {s}_EXPORT_FN_COUNT {d}u\n", .{ pfx.upper, filtered.items.len });
+        try out.print(allocator, "#define {s}_INVALID_FN_IDX 0xFFFFFFFFu\n\n", .{pfx.upper});
+
+        try out.print(allocator, "typedef struct {s}ScriptExports {{\n", .{pfx.pascal});
+        try out.appendSlice(allocator, "    TsfgEngineHandle eng;\n");
+        try out.appendSlice(allocator, "    TsfgModuleHandle mod;\n");
+        try out.appendSlice(allocator, "    uint32_t bound_count;\n");
+        for (filtered.items) |ex| {
+            try out.print(allocator, "    uint32_t fn_{s};\n", .{ex.name});
+        }
+        try out.print(allocator, "}} {s}ScriptExports;\n\n", .{pfx.pascal});
+
+        try out.print(
+            allocator,
+            "static inline int32_t {s}_bind_exports(TsfgEngineHandle eng, TsfgModuleHandle mod, {s}ScriptExports* out) {{\n" ++
+                "    if (!out) return -1;\n" ++
+                "    out->eng = eng;\n" ++
+                "    out->mod = mod;\n" ++
+                "    out->bound_count = 0u;\n",
+            .{ pfx.snake, pfx.pascal },
+        );
+        for (filtered.items) |ex| {
+            try out.print(allocator, "    out->fn_{s} = {s}_INVALID_FN_IDX;\n", .{ ex.name, pfx.upper });
+        }
+        try out.appendSlice(allocator, "    if (!eng || !mod) return -1;\n");
+        if (filtered.items.len > 0) {
+            try out.appendSlice(allocator, "    uint32_t idx = 0u;\n");
+            for (filtered.items) |ex| {
+                try out.print(
+                    allocator,
+                    "    if (tsfg_module_find_export(mod, \"{s}\", &idx) == 0) {{ out->fn_{s} = idx; out->bound_count += 1u; }}\n",
+                    .{ ex.name, ex.name },
+                );
+            }
+        }
+        try out.appendSlice(allocator, "    return 0;\n}\n\n");
+
+        for (filtered.items) |ex| {
+            try out.print(allocator, "static inline int32_t {s}_call_{s}(const {s}ScriptExports* exp", .{ pfx.snake, ex.name, pfx.pascal });
+            for (ex.params) |p| {
+                try out.appendSlice(allocator, ", ");
+                switch (p.ty) {
+                    .string => try out.print(allocator, "{s}StrView ", .{pfx.pascal}),
+                    .value_struct => try out.print(allocator, "const {s}* ", .{p.struct_name.?}),
+                    else => try out.print(allocator, "{s} ", .{p.ty.cTypeName()}),
+                }
+                try appendSanitizedIdent(&out, allocator, p.name);
+            }
+            switch (ex.ret) {
+                .void => {},
+                .string => try out.appendSlice(allocator, ", char* out_buf, size_t out_cap, size_t* out_len"),
+                .value_struct => try out.print(allocator, ", {s}* out_ret", .{ex.ret_struct_name.?}),
+                else => try out.print(allocator, ", {s}* out_ret", .{ex.ret.cTypeName()}),
+            }
+            try out.appendSlice(allocator, ") {\n");
+            try out.print(allocator, "    if (!exp || !exp->eng || !exp->mod || exp->fn_{s} == {s}_INVALID_FN_IDX) return -1;\n", .{ ex.name, pfx.upper });
+
+            var has_managed_arg = false;
+            for (ex.params) |p| {
+                if (p.ty == .string or p.ty == .value_struct) {
+                    has_managed_arg = true;
+                    break;
+                }
+            }
+
+            if (ex.params.len > 0) {
+                try out.print(allocator, "    TsfgVal tsfg_args[{d}];\n    memset(tsfg_args, 0, sizeof(tsfg_args));\n", .{ex.params.len});
+                if (has_managed_arg) {
+                    try out.appendSlice(allocator,
+                        "    int32_t trap_before = tsfg_rt_get_trap(exp->eng);\n" ++
+                            "    TsfgAotShadowFrame sf;\n" ++
+                            "    sf.code_id = 0u;\n" ++
+                            "    sf.pc_offset = 0u;\n" ++
+                            "    sf.reserved = 0u;\n" ++
+                            "    sf.frame_mem = (uint8_t*)tsfg_args;\n" ++
+                            "    sf.frame_len = sizeof(tsfg_args);\n" ++
+                            "    sf.prev = NULL;\n" ++
+                            "    tsfg_rt_push_shadow_frame(exp->eng, &sf);\n",
+                    );
+                }
+                for (ex.params, 0..) |p, idx| {
+                    var pname_buf: std.ArrayListUnmanaged(u8) = .empty;
+                    defer pname_buf.deinit(allocator);
+                    try appendSanitizedIdent(&pname_buf, allocator, p.name);
+                    const pname = pname_buf.items;
+
+                    switch (p.ty) {
+                        .string => {
+                            try out.print(
+                                allocator,
+                                "    tsfg_args[{d}] = tsfg_val_string(tsfg_rt_alloc_string_utf8(\n" ++
+                                    "        exp->eng, (const uint8_t*)({s}.data ? {s}.data : \"\"), {s}.len));\n",
+                                .{ idx, pname, pname, pname },
+                            );
+                        },
+                        .value_struct => {
+                            const st = spec.findStruct(p.struct_name.?) orelse unreachable;
+                            try out.print(
+                                allocator,
+                                "    if ({s} != NULL) {{\n" ++
+                                    "        void* obj = tsfg_rt_alloc_obj(exp->eng, 1ULL, {d}u, {d}u);\n" ++
+                                    "        tsfg_args[{d}] = tsfg_val_ref(obj);\n" ++
+                                    "        if (obj != NULL) {{\n",
+                                .{ pname, 1 + 2 * st.fields.len, st.fields.len, idx },
+                            );
+                            for (st.fields, 0..) |fld, fi| {
+                                var fname_buf: std.ArrayListUnmanaged(u8) = .empty;
+                                defer fname_buf.deinit(allocator);
+                                try appendSanitizedIdent(&fname_buf, allocator, fld.name);
+                                const fexpr = try std.fmt.allocPrint(allocator, "{s}->{s}", .{ pname, fname_buf.items });
+                                defer allocator.free(fexpr);
+
+                                if (fld.ty == .string) {
+                                    try out.print(
+                                        allocator,
+                                        "            {{\n" ++
+                                            "                void* sobj = tsfg_rt_alloc_string_utf8(\n" ++
+                                            "                    exp->eng, (const uint8_t*)({s}.data ? {s}.data : \"\"), {s}.len);\n" ++
+                                            "                obj = tsfg_val_as_ptr(tsfg_args[{d}]);\n" ++
+                                            "                tsfg_rt_obj_set_scalar(obj, {d}u, (uint64_t)(sobj ? TSFG_TAG_STRING : TSFG_TAG_NULL));\n" ++
+                                            "                tsfg_rt_obj_set_scalar(obj, {d}u, (uint64_t)(uintptr_t)sobj);\n" ++
+                                            "                tsfg_rt_obj_set_ref(exp->eng, obj, {d}u, sobj);\n" ++
+                                            "            }}\n",
+                                        .{ fexpr, fexpr, fexpr, idx, 1 + 2 * fi, 1 + 2 * fi + 1, fi },
+                                    );
+                                } else {
+                                    try out.appendSlice(allocator, "            {\n                TsfgVal fv = ");
+                                    try appendCValBoxExpr(&out, allocator, fld.ty, fexpr);
+                                    try out.print(
+                                        allocator,
+                                        ";\n                obj = tsfg_val_as_ptr(tsfg_args[{d}]);\n" ++
+                                            "                tsfg_rt_obj_set_scalar(obj, {d}u, (uint64_t)fv.tag);\n" ++
+                                            "                tsfg_rt_obj_set_scalar(obj, {d}u, fv.payload);\n" ++
+                                            "            }}\n",
+                                        .{ idx, 1 + 2 * fi, 1 + 2 * fi + 1 },
+                                    );
+                                }
+                            }
+                            try out.appendSlice(allocator, "        }\n    } else {\n");
+                            try out.print(allocator, "        tsfg_args[{d}] = tsfg_val_null();\n    }}\n", .{idx});
+                        },
+                        else => {
+                            try out.print(allocator, "    tsfg_args[{d}] = ", .{idx});
+                            try appendCValBoxExpr(&out, allocator, p.ty, pname);
+                            try out.appendSlice(allocator, ";\n");
+                        },
+                    }
+                }
+                if (has_managed_arg) {
+                    try out.appendSlice(allocator,
+                        "    int32_t trap_after = tsfg_rt_get_trap(exp->eng);\n" ++
+                            "    if (trap_after != TSFG_TRAP_NONE && trap_after != trap_before) {\n" ++
+                            "        tsfg_rt_pop_shadow_frame(exp->eng, &sf);\n" ++
+                            "        return trap_after;\n" ++
+                            "    }\n",
+                    );
+                }
+            }
+
+            try out.appendSlice(allocator, "    TsfgVal ret = tsfg_val_undef();\n");
+            if (ex.params.len > 0) {
+                try out.print(allocator, "    int32_t rc = tsfg_module_call(exp->mod, \"{s}\", tsfg_args, {d}u, &ret);\n", .{ ex.name, ex.params.len });
+            } else {
+                try out.print(allocator, "    int32_t rc = tsfg_module_call(exp->mod, \"{s}\", NULL, 0u, &ret);\n", .{ex.name});
+            }
+
+            switch (ex.ret) {
+                .void => {},
+                .string => {
+                    try out.appendSlice(allocator,
+                        "    if (rc == 0) {\n" ++
+                            "        size_t need = 0u;\n" ++
+                            "        if (ret.tag == TSFG_TAG_STRING && ret.payload != 0) {\n" ++
+                            "            void* s_obj = tsfg_val_as_ptr(ret);\n" ++
+                            "            if (s_obj) {\n" ++
+                            "                size_t copy_cap = (out_buf != NULL && out_cap > 0u) ? (out_cap - 1u) : 0u;\n" ++
+                            "                need = tsfg_rt_string_copy_utf8_lossy(s_obj, (uint8_t*)out_buf, copy_cap);\n" ++
+                            "                if (out_buf != NULL && out_cap > 0u) {\n" ++
+                            "                    out_buf[need < out_cap ? need : (out_cap - 1u)] = '\\0';\n" ++
+                            "                }\n" ++
+                            "            }\n" ++
+                            "        } else if (out_buf != NULL && out_cap > 0u) {\n" ++
+                            "            out_buf[0] = '\\0';\n" ++
+                            "        }\n" ++
+                            "        if (out_len != NULL) *out_len = need;\n" ++
+                            "    }\n",
+                    );
+                },
+                .value_struct => {
+                    const st = spec.findStruct(ex.ret_struct_name.?) orelse unreachable;
+                    try out.appendSlice(allocator, "    if (rc == 0 && out_ret != NULL) {\n");
+                    try out.appendSlice(allocator, "        memset(out_ret, 0, sizeof(*out_ret));\n");
+                    try out.appendSlice(allocator, "        if (ret.tag == TSFG_TAG_REF && ret.payload != 0) {\n");
+                    try out.appendSlice(allocator, "            void* ret_obj = tsfg_val_as_ptr(ret);\n");
+                    try out.appendSlice(allocator, "            if (ret_obj != NULL) {\n");
+                    for (st.fields, 0..) |fld, fi| {
+                        try out.print(
+                            allocator,
+                            "                {{\n                    TsfgVal fv = tsfg_val_undef();\n                    fv.tag = (uint16_t)tsfg_rt_obj_get_scalar(ret_obj, {d}u);\n                    fv.payload = tsfg_rt_obj_get_scalar(ret_obj, {d}u);\n                    out_ret->",
+                            .{ 1 + 2 * fi, 1 + 2 * fi + 1 },
+                        );
+                        try appendSanitizedIdent(&out, allocator, fld.name);
+                        try out.appendSlice(allocator, " = ");
+                        try appendCValUnboxExpr(&out, allocator, fld.ty, "fv");
+                        try out.appendSlice(allocator, ";\n                }\n");
+                    }
+                    try out.appendSlice(allocator, "            }\n        }\n    }\n");
+                },
+                else => {
+                    try out.appendSlice(allocator, "    if (rc == 0 && out_ret != NULL) {\n        *out_ret = ");
+                    try appendCValUnboxExpr(&out, allocator, ex.ret, "ret");
+                    try out.appendSlice(allocator, ";\n    }\n");
+                },
+            }
+
+            if (ex.params.len > 0 and has_managed_arg) {
+                try out.appendSlice(allocator, "    tsfg_rt_pop_shadow_frame(exp->eng, &sf);\n");
+            }
+            try out.appendSlice(allocator, "    return rc;\n}\n\n");
+        }
+    }
+
     try out.appendSlice(allocator, "#ifdef __cplusplus\n}\n#endif\n\n");
     try out.print(allocator, "#endif /* TSFG_BINDGEN_{s}_H */\n", .{pfx.upper});
 
@@ -1589,15 +2717,33 @@ pub fn runBindgenCommand(
     const abs_out = try ju.resolvePathAlloc(allocator, io, opts.output_path);
     defer allocator.free(abs_out);
 
-    const src = ju.readFileAlloc(allocator, io, abs_in, 16 * 1024 * 1024) catch |err| {
+    var combined: std.ArrayListUnmanaged(u8) = .empty;
+    defer combined.deinit(allocator);
+
+    const first_src = ju.readFileAlloc(allocator, io, abs_in, 16 * 1024 * 1024) catch |err| {
         const msg = try std.fmt.allocPrint(allocator, "tsfgc bindgen: failed to read input '{s}': {s}\n", .{ opts.input_path, @errorName(err) });
         defer allocator.free(msg);
         try ju.writeStderr(io, msg);
         return 2;
     };
-    defer allocator.free(src);
+    defer allocator.free(first_src);
+    try combined.appendSlice(allocator, first_src);
 
-    var spec = switch (try parseHostSourceAlloc(allocator, src)) {
+    for (opts.extra_inputs) |extra_in| {
+        const abs_extra = try ju.resolvePathAlloc(allocator, io, extra_in);
+        defer allocator.free(abs_extra);
+        const extra_src = ju.readFileAlloc(allocator, io, abs_extra, 16 * 1024 * 1024) catch |err| {
+            const msg = try std.fmt.allocPrint(allocator, "tsfgc bindgen: failed to read input '{s}': {s}\n", .{ extra_in, @errorName(err) });
+            defer allocator.free(msg);
+            try ju.writeStderr(io, msg);
+            return 2;
+        };
+        defer allocator.free(extra_src);
+        try combined.append(allocator, '\n');
+        try combined.appendSlice(allocator, extra_src);
+    }
+
+    var spec = switch (try parseHostSourceAlloc(allocator, combined.items)) {
         .ok => |s| s,
         .err => |msg| {
             defer allocator.free(msg);
@@ -1609,11 +2755,28 @@ pub fn runBindgenCommand(
     };
     defer spec.deinit();
 
+    var exported_count: usize = 0;
+    if (opts.exports) {
+        for (spec.exports) |ex| {
+            if (matchesExportFilter(ex.name, opts.exports_prefix)) exported_count += 1;
+        }
+    }
+
     const input_base = std.fs.path.basename(abs_in);
     const generated = if (std.mem.eql(u8, opts.lang, "cpp"))
-        try generateCppHeaderAlloc(allocator, &spec, input_base, opts.namespace, opts.class_name)
+        try generateCppHeaderWithOptionsAlloc(allocator, &spec, input_base, .{
+            .namespace = opts.namespace,
+            .class_name = opts.class_name,
+            .emit_exports = opts.exports,
+            .exports_class = opts.exports_class,
+            .exports_prefix = opts.exports_prefix,
+        })
     else if (std.mem.eql(u8, opts.lang, "c"))
-        try generateCHeaderAlloc(allocator, &spec, input_base, opts.prefix)
+        try generateCHeaderWithOptionsAlloc(allocator, &spec, input_base, .{
+            .prefix = opts.prefix,
+            .emit_exports = opts.exports,
+            .exports_prefix = opts.exports_prefix,
+        })
     else {
         const msg = try std.fmt.allocPrint(allocator, "tsfgc bindgen: unsupported --lang '{s}' (expected 'c' or 'cpp')\n", .{opts.lang});
         defer allocator.free(msg);
@@ -1634,8 +2797,8 @@ pub fn runBindgenCommand(
     try ju.appendJsonString(&summary, allocator, abs_out);
     try summary.print(
         allocator,
-        ",\"constants\":{d},\"enums\":{d},\"functions\":{d},\"bytes\":{d}}}\n",
-        .{ spec.consts.len, spec.enums.len, spec.functions.len, generated.len },
+        ",\"constants\":{d},\"enums\":{d},\"structs\":{d},\"functions\":{d},\"exports\":{d},\"bytes\":{d}}}\n",
+        .{ spec.consts.len, spec.enums.len, spec.structs.len, spec.functions.len, exported_count, generated.len },
     );
     try ju.writeStdout(io, summary.items);
     return 0;

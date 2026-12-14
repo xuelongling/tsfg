@@ -20,7 +20,7 @@ pub const HELP_TEXT =
     "  dap              Start native Debug Adapter Protocol server over stdio\n" ++
     "  watch <file.ts> [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n" ++
     "  service [--watch <file.ts>] [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n" ++
-    "  bindgen --lang <c|cpp> --input <host.d.ts|host.ts> --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>]\n" ++
+    "  bindgen --lang <c|cpp> --input <host.d.ts|host.ts> [--input <more.ts> ...] --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>] [--exports] [--exports-class <ExportsClass>] [--exports-prefix <pfx>]\n" ++
     "  audit [--sdk <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--skip-isa]\n" ++
     "  version          Print toolchain version and contractSetId\n" ++
     "\nExit codes: 0 = ok, 2 = usage / compile / argument / runtime trap or exception failure.\n";
@@ -144,10 +144,14 @@ pub const AuditOpts = struct {
 pub const BindgenOpts = struct {
     lang: []const u8 = "cpp",
     input_path: []const u8,
+    extra_inputs: []const []const u8 = &.{},
     output_path: []const u8,
     namespace: ?[]const u8 = null,
     prefix: ?[]const u8 = null,
     class_name: ?[]const u8 = null,
+    exports: bool = false,
+    exports_class: ?[]const u8 = null,
+    exports_prefix: ?[]const u8 = null,
 };
 
 pub const LegacyOpts = struct {
@@ -221,7 +225,7 @@ fn subcommandHelp(cmd: []const u8) []const u8 {
     if (std.mem.eql(u8, cmd, "lsp")) return "Usage: tsfgc lsp  (JSON-RPC 2.0 Language Server over stdio)\n";
     if (std.mem.eql(u8, cmd, "dap")) return "Usage: tsfgc dap  (Debug Adapter Protocol server over stdio)\n";
     if (std.mem.eql(u8, cmd, "watch") or std.mem.eql(u8, cmd, "service")) return "Usage: tsfgc watch <file.ts> [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n";
-    if (std.mem.eql(u8, cmd, "bindgen")) return "Usage: tsfgc bindgen --lang <c|cpp> --input <host.d.ts|host.ts> --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>]\n";
+    if (std.mem.eql(u8, cmd, "bindgen")) return "Usage: tsfgc bindgen --lang <c|cpp> --input <host.d.ts|host.ts> [--input <more.ts> ...] --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>] [--exports] [--exports-class <ExportsClass>] [--exports-prefix <pfx>]\n";
     if (std.mem.eql(u8, cmd, "audit")) return "Usage: tsfgc audit [--sdk <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--skip-isa]\n";
     return HELP_TEXT;
 }
@@ -1012,10 +1016,14 @@ fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
     }
     var lang: ?[]const u8 = null;
     var input_path: ?[]const u8 = null;
+    var extra_inputs: std.ArrayListUnmanaged([]const u8) = .empty;
     var output_path: ?[]const u8 = null;
     var namespace: ?[]const u8 = null;
     var prefix: ?[]const u8 = null;
     var class_name: ?[]const u8 = null;
+    var exports = false;
+    var exports_class: ?[]const u8 = null;
+    var exports_prefix: ?[]const u8 = null;
 
     var i: usize = 1;
     while (i < raw_args.len) : (i += 1) {
@@ -1034,7 +1042,11 @@ fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
         } else if (std.mem.eql(u8, a, "--input")) {
             switch (try requireVal(arena, "bindgen", raw_args, i)) {
                 .val => |v| {
-                    input_path = v;
+                    if (input_path == null) {
+                        input_path = v;
+                    } else {
+                        try extra_inputs.append(arena, v);
+                    }
                     i += 1;
                 },
                 .err => |e| return .{ .usage_error = e },
@@ -1071,6 +1083,26 @@ fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 },
                 .err => |e| return .{ .usage_error = e },
             }
+        } else if (std.mem.eql(u8, a, "--exports")) {
+            exports = true;
+        } else if (std.mem.eql(u8, a, "--exports-class")) {
+            switch (try requireVal(arena, "bindgen", raw_args, i)) {
+                .val => |v| {
+                    exports = true;
+                    exports_class = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--exports-prefix")) {
+            switch (try requireVal(arena, "bindgen", raw_args, i)) {
+                .val => |v| {
+                    exports = true;
+                    exports_prefix = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
         } else if (isHelpFlag(a)) {
             return .{ .help = .{ .text = subcommandHelp("bindgen"), .exit_code = 0 } };
         } else {
@@ -1084,10 +1116,14 @@ fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
     return .{ .bindgen = .{
         .lang = final_lang,
         .input_path = final_input,
+        .extra_inputs = try extra_inputs.toOwnedSlice(arena),
         .output_path = final_output,
         .namespace = namespace,
         .prefix = prefix,
         .class_name = class_name,
+        .exports = exports,
+        .exports_class = exports_class,
+        .exports_prefix = exports_prefix,
     } };
 }
 

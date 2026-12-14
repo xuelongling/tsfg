@@ -978,3 +978,106 @@ test "P2 1.1 workspace topological sort handles diamond .tpkg DAGs and rejects c
     try std.testing.expect(std.mem.indexOf(u8, cyc_res.cycle, "r12-workspace-cycle") != null);
 }
 
+test "P3 2.1 bidirectional bindgen --exports parses flat structs and exports for C++20 and C99" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const parsed = try args_mod.parseArgs(a, &.{
+        "bindgen",
+        "--lang",
+        "cpp",
+        "--input",
+        "host.ts",
+        "--input",
+        "events.ts",
+        "--output",
+        "out.hpp",
+        "--namespace",
+        "game::ui",
+        "--class",
+        "GameHostBindings",
+        "--exports",
+        "--exports-class",
+        "GameScriptExports",
+        "--exports-prefix",
+        "__game_",
+    });
+    try std.testing.expect(parsed == .bindgen);
+    try std.testing.expectEqualStrings("host.ts", parsed.bindgen.input_path);
+    try std.testing.expectEqual(@as(usize, 1), parsed.bindgen.extra_inputs.len);
+    try std.testing.expectEqualStrings("events.ts", parsed.bindgen.extra_inputs[0]);
+    try std.testing.expect(parsed.bindgen.exports);
+    try std.testing.expectEqualStrings("GameScriptExports", parsed.bindgen.exports_class.?);
+    try std.testing.expectEqualStrings("__game_", parsed.bindgen.exports_prefix.?);
+
+    const alloc = std.testing.allocator;
+    const src =
+        \\export interface InputEvent {
+        \\  targetId: u64;
+        \\  x: i32;
+        \\  y: i32;
+        \\  kind: string;
+        \\}
+        \\export type Point2D = {
+        \\  px: f32;
+        \\  py: f32;
+        \\};
+        \\declare function host_record_event(ev: InputEvent): i32;
+        \\export function __game_init(viewId: u32): i32 { return 0; }
+        \\export function __game_on_input(ev: InputEvent, scale: f32): string { return ev.kind; }
+        \\export function __game_step(dt: f32): Point2D { return { px: dt, py: dt }; }
+        \\export function internalHelper(cb: () => void): void {}
+    ;
+
+    var spec = switch (try bindgen_mod.parseHostSourceAlloc(alloc, src)) {
+        .ok => |s| s,
+        .err => |msg| {
+            defer alloc.free(msg);
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer spec.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), spec.structs.len);
+    try std.testing.expectEqualStrings("InputEvent", spec.structs[0].name);
+    try std.testing.expect(spec.structs[0].has_string_field);
+    try std.testing.expectEqualStrings("Point2D", spec.structs[1].name);
+    try std.testing.expect(!spec.structs[1].has_string_field);
+    try std.testing.expectEqual(@as(usize, 1), spec.functions.len);
+    try std.testing.expectEqual(bindgen_mod.HostType.value_struct, spec.functions[0].params[0].ty);
+    try std.testing.expectEqual(@as(usize, 3), spec.exports.len);
+
+    const cpp = try bindgen_mod.generateCppHeaderWithOptionsAlloc(alloc, &spec, "game.ts", .{
+        .namespace = "game::ui",
+        .class_name = "GameHostBindings",
+        .emit_exports = true,
+        .exports_class = "GameScriptExports",
+        .exports_prefix = "__game_",
+    });
+    defer alloc.free(cpp);
+
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "struct InputEvent {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "std::string_view kind{};") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "struct Point2D {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "struct GameScriptExports {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "kExportCount = 3u;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_module_find_export(m, \"__game_on_input\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "::tsfg::ScopedShadowFrame sf(eng, tsfg_args, 2u);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_alloc_obj(eng, 1ULL, 9u, 4u)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "Point2D __game_step(float dt)") != null);
+
+    const c_hdr = try bindgen_mod.generateCHeaderWithOptionsAlloc(alloc, &spec, "game.ts", .{
+        .prefix = "game",
+        .emit_exports = true,
+        .exports_prefix = "__game_",
+    });
+    defer alloc.free(c_hdr);
+
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "typedef struct InputEvent {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "typedef struct GameScriptExports {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "#define GAME_EXPORT_FN_COUNT 3u") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "game_bind_exports(TsfgEngineHandle eng, TsfgModuleHandle mod, GameScriptExports* out)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "game_call___game_on_input(const GameScriptExports* exp, const InputEvent* ev, float scale, char* out_buf, size_t out_cap, size_t* out_len)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "game_call___game_step(const GameScriptExports* exp, float dt, Point2D* out_ret)") != null);
+}
