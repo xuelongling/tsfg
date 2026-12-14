@@ -88,12 +88,46 @@ pub const ComponentSchema = struct {
     alignment: usize,
     fields: []ComponentFieldSpec,
     metadata_stripped: bool = false,
+    schema_version: u64 = 1,
+    schema_hash: [32]u8 = [_]u8{0} ** 32,
 
     pub fn findField(self: *const ComponentSchema, field_name: []const u8) ?usize {
         for (self.fields, 0..) |f, i| {
             if (std.mem.eql(u8, f.name, field_name)) return i;
         }
         return null;
+    }
+
+    pub fn computeSchemaHash(
+        name: []const u8,
+        stride: usize,
+        alignment: usize,
+        fields: []const ComponentFieldSpec,
+    ) [32]u8 {
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        var buf8: [8]u8 = undefined;
+        h.update("tsfg.ecs.schema.v1\x00");
+        std.mem.writeInt(u64, &buf8, @intCast(name.len), .little);
+        h.update(&buf8);
+        h.update(name);
+        std.mem.writeInt(u64, &buf8, @intCast(stride), .little);
+        h.update(&buf8);
+        std.mem.writeInt(u64, &buf8, @intCast(alignment), .little);
+        h.update(&buf8);
+        std.mem.writeInt(u64, &buf8, @intCast(fields.len), .little);
+        h.update(&buf8);
+        for (fields) |f| {
+            std.mem.writeInt(u64, &buf8, @intCast(f.name.len), .little);
+            h.update(&buf8);
+            h.update(f.name);
+            const kbyte = [1]u8{@intFromEnum(f.kind)};
+            h.update(&kbyte);
+            std.mem.writeInt(u64, &buf8, @intCast(f.offset), .little);
+            h.update(&buf8);
+        }
+        var out: [32]u8 = undefined;
+        h.final(&out);
+        return out;
     }
 };
 
@@ -246,6 +280,32 @@ pub const DynamicColumn = struct {
         }
     }
 
+    pub const DetachedColumnBuffers = struct {
+        data: []u8,
+        field_buffers: [][]align(16) u8,
+    };
+
+    /// Infallible Phase-2 commit swap of both AoS `data` and 16B-aligned SoA `field_buffers`.
+    pub fn swapBuffersAtomic(
+        self: *DynamicColumn,
+        new_stride: usize,
+        new_data: []u8,
+        new_field_specs: []const ComponentFieldSpec,
+        new_field_buffers: [][]align(16) u8,
+        tick: u64,
+    ) DetachedColumnBuffers {
+        const old = DetachedColumnBuffers{
+            .data = self.data,
+            .field_buffers = self.field_buffers,
+        };
+        self.stride = new_stride;
+        self.data = new_data;
+        self.field_specs = new_field_specs;
+        self.field_buffers = new_field_buffers;
+        self.markChanged(tick);
+        return old;
+    }
+
     fn zeroRow(self: *DynamicColumn, row: usize) void {
         const off = row * self.stride;
         @memset(self.data[off .. off + self.stride], 0);
@@ -289,7 +349,7 @@ pub const DynamicChunk = struct {
     }
 };
 
-const DynamicArchetype = struct {
+pub const DynamicArchetype = struct {
     mask: u64,
     chunks: std.ArrayListUnmanaged(*DynamicChunk) = .empty,
 
@@ -449,6 +509,8 @@ pub const DynamicEcsWorld = struct {
             .alignment = max_align,
             .fields = specs,
             .metadata_stripped = metadata_stripped,
+            .schema_version = 1,
+            .schema_hash = ComponentSchema.computeSchemaHash(name_dup, stride, max_align, specs),
         }) catch return error.OutOfMemory;
         return id;
     }
@@ -477,6 +539,27 @@ pub const DynamicEcsWorld = struct {
     pub fn getSchema(self: *const DynamicEcsWorld, comp_id: u32) ?*const ComponentSchema {
         if (comp_id >= self.schemas.items.len) return null;
         return &self.schemas.items[comp_id];
+    }
+
+    pub fn hasActiveBorrowsForComponent(self: *const DynamicEcsWorld, comp_id: u32) bool {
+        if (comp_id >= self.schemas.items.len) return false;
+        const bit = maskFor(comp_id);
+        for (self.archetypes.items) |*arch| {
+            if ((arch.mask & bit) == 0) continue;
+            for (arch.chunks.items) |chunk| {
+                if (chunk.hasActiveBorrows()) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn hasAnyActiveBorrows(self: *const DynamicEcsWorld) bool {
+        for (self.archetypes.items) |*arch| {
+            for (arch.chunks.items) |chunk| {
+                if (chunk.hasActiveBorrows()) return true;
+            }
+        }
+        return false;
     }
 
     pub fn maskFor(comp_id: u32) u64 {

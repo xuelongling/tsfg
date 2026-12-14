@@ -390,6 +390,197 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint
   return true;
 }
 
+namespace {
+
+uint64_t alignUpU64(uint64_t value, uint64_t align) {
+  if (align <= 1) return value;
+  const uint64_t rem = value % align;
+  return rem == 0 ? value : (value + (align - rem));
+}
+
+struct FieldLayoutMetrics {
+  uint64_t size = 8;
+  uint64_t align = 8;
+};
+
+FieldLayoutMetrics computeTypeSizeAlign(llvm::StringRef rawType, const HirProgram &prog,
+                                        std::set<std::string> &visiting) {
+  llvm::StringRef t = rawType.trim();
+  t.consume_front("ro:");
+  if (t == "bool" || t == "boolean" || t == "i8" || t == "u8") return {1, 1};
+  if (t == "i16" || t == "u16" || t == "f16") return {2, 2};
+  if (t == "i32" || t == "u32" || t == "f32") return {4, 4};
+  if (t == "i64" || t == "u64" || t == "f64" || t == "number" || t == "isize" || t == "usize") return {8, 8};
+  if (t == "Vec2f") return {8, 4};
+  if (t == "Vec3f") return {12, 4};
+  if (t == "Vec4f") return {16, 4};
+  if (t == "Mat4f") return {64, 4};
+  if (isHandleType(t)) return {8, 4};
+  if (isSpanType(t) || isStringViewType(t)) return {16, 8};
+
+  if (const HirTypeDecl *nested = prog.findType(t)) {
+    const bool isStructLike = (nested->kind == "component" || nested->kind == "value" ||
+                               nested->kind == "struct" || nested->kind == "struct_lit" || nested->isAbi);
+    if (isStructLike) {
+      std::string key = !nested->id.empty() ? nested->id : nested->name;
+      if (!key.empty() && !visiting.count(key)) {
+        visiting.insert(key);
+        uint64_t cursor = 0;
+        uint64_t maxAlign = 1;
+        for (const auto &f : nested->fields) {
+          if (f.isStatic) continue;
+          auto fm = computeTypeSizeAlign(f.type, prog, visiting);
+          cursor = alignUpU64(cursor, fm.align);
+          cursor += fm.size;
+          if (fm.align > maxAlign) maxAlign = fm.align;
+        }
+        visiting.erase(key);
+        return {alignUpU64(cursor, maxAlign), maxAlign};
+      }
+    }
+  }
+  return {8, 8};
+}
+
+std::optional<llvm::json::Value> extractConstDefaultJson(const HirExpr *expr, llvm::StringRef fieldType,
+                                                         bool negate = false) {
+  if (!expr) return std::nullopt;
+  if (expr->kind == "convert" || expr->kind == "cast" || expr->kind == "non_null") {
+    return extractConstDefaultJson(expr->left.get(), fieldType, negate);
+  }
+  if (expr->kind == "unary" && expr->op == "-") {
+    return extractConstDefaultJson(expr->left.get(), fieldType, !negate);
+  }
+  if (expr->kind == "unary" && expr->op == "+") {
+    return extractConstDefaultJson(expr->left.get(), fieldType, negate);
+  }
+  if (expr->kind == "bool_lit") {
+    if (negate) return std::nullopt;
+    return llvm::json::Value(expr->boolVal);
+  }
+  if (expr->kind == "int_lit") {
+    if (fieldType == "u64" && !negate) {
+      const uint64_t uv = parseUint64Val(expr->intVal);
+      if (uv <= static_cast<uint64_t>(INT64_MAX)) {
+        return llvm::json::Value(static_cast<int64_t>(uv));
+      }
+      return llvm::json::Value(static_cast<double>(uv));
+    }
+    int64_t iv = parseInt64Val(expr->intVal);
+    if (negate) {
+      if (iv == INT64_MIN) return std::nullopt;
+      iv = -iv;
+    }
+    return llvm::json::Value(iv);
+  }
+  if (expr->kind == "float_lit") {
+    double d = 0.0;
+    if (expr->type == "f32" && expr->floatBits.size() == 8) {
+      const uint32_t bits = parseFloat32Bits(*expr);
+      float fv = 0.0f;
+      std::memcpy(&fv, &bits, sizeof(fv));
+      d = static_cast<double>(fv);
+    } else {
+      const uint64_t bits = parseFloat64Bits(*expr);
+      std::memcpy(&d, &bits, sizeof(d));
+    }
+    if (negate) d = -d;
+    if (!std::isfinite(d)) return std::nullopt;
+    if (d == 0.0) return llvm::json::Value(static_cast<int64_t>(0));
+    if (std::trunc(d) == d && std::abs(d) <= 9007199254740991.0) {
+      return llvm::json::Value(static_cast<int64_t>(d));
+    }
+    return llvm::json::Value(d);
+  }
+  if (expr->kind == "string_lit") {
+    if (negate) return std::nullopt;
+    return llvm::json::Value(expr->strVal);
+  }
+  return std::nullopt;
+}
+
+llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgram &prog) {
+  std::set<std::string> visiting;
+  const std::string effectiveId = !td.id.empty() ? td.id : td.name;
+  if (!effectiveId.empty()) visiting.insert(effectiveId);
+
+  llvm::json::Array fieldsArr;
+  llvm::json::Array hashFieldsArr;
+  uint64_t cursor = 0;
+  uint64_t maxAlign = 1;
+  int64_t fieldIdx = 0;
+
+  for (const auto &f : td.fields) {
+    if (f.isStatic) continue;
+    const auto fm = computeTypeSizeAlign(f.type, prog, visiting);
+    cursor = alignUpU64(cursor, fm.align);
+    const uint64_t off = cursor;
+    cursor += fm.size;
+    if (fm.align > maxAlign) maxAlign = fm.align;
+
+    llvm::json::Object fobj{
+        {"align", static_cast<int64_t>(fm.align)},
+        {"fieldIndex", fieldIdx},
+        {"name", f.name},
+        {"offset", static_cast<int64_t>(off)},
+        {"readonly", f.readonly},
+        {"size", static_cast<int64_t>(fm.size)},
+        {"type", f.type},
+    };
+    llvm::json::Object hfobj{
+        {"align", static_cast<int64_t>(fm.align)},
+        {"name", f.name},
+        {"offset", static_cast<int64_t>(off)},
+        {"size", static_cast<int64_t>(fm.size)},
+        {"type", f.type},
+    };
+    if (auto defv = extractConstDefaultJson(f.defaultVal.get(), f.type)) {
+      if (auto defvCopy = extractConstDefaultJson(f.defaultVal.get(), f.type)) {
+        hfobj["defaultVal"] = std::move(*defvCopy);
+      }
+      fobj["defaultVal"] = std::move(*defv);
+    }
+    fieldsArr.push_back(std::move(fobj));
+    hashFieldsArr.push_back(std::move(hfobj));
+    ++fieldIdx;
+  }
+
+  const uint64_t stride = alignUpU64(cursor, maxAlign);
+  const bool isComponent = (td.kind == "component");
+  const llvm::json::Value schemaBasis = llvm::json::Object{
+      {"align", static_cast<int64_t>(maxAlign)},
+      {"fields", std::move(hashFieldsArr)},
+      {"isComponent", isComponent},
+      {"kind", td.kind},
+      {"name", td.name},
+      {"size", static_cast<int64_t>(stride)},
+      {"stride", static_cast<int64_t>(stride)},
+  };
+  const std::string schemaHash = sha256Prefixed(canonicalJson(schemaBasis));
+  const std::string effectiveLayoutHash = !td.layoutHash.empty() ? td.layoutHash : schemaHash;
+
+  llvm::json::Object obj{
+      {"align", static_cast<int64_t>(maxAlign)},
+      {"fields", std::move(fieldsArr)},
+      {"id", effectiveId},
+      {"isAbi", td.isAbi},
+      {"isComponent", isComponent},
+      {"kind", td.kind},
+      {"layoutHash", effectiveLayoutHash},
+      {"name", td.name},
+      {"numericTypeId", static_cast<int64_t>(td.numericTypeId)},
+      {"schemaHash", schemaHash},
+      {"size", static_cast<int64_t>(stride)},
+      {"stride", static_cast<int64_t>(stride)},
+  };
+  if (isComponent) {
+    obj["componentId"] = effectiveId;
+  }
+  return obj;
+}
+
+} // namespace
+
 bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effects,
                          const BytecodeEmitOptions &opts, BytecodeEmitResult &out,
                          std::string &errorOut) {
@@ -610,16 +801,24 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
   }
 
   llvm::json::Array compArr;
+  llvm::json::Array typesArr;
   llvm::json::Array ecsArr;
   llvm::json::Array gpuArr;
+  std::vector<const HirTypeDecl *> sortedTypes;
+  sortedTypes.reserve(prog.types.size());
   for (const auto &td : prog.types) {
-    if (td.kind == "component") {
-      compArr.push_back(llvm::json::Object{
-          {"id", td.id},
-          {"name", td.name},
-          {"numericTypeId", static_cast<int64_t>(td.numericTypeId)},
-          {"layoutHash", td.layoutHash},
-      });
+    const bool isEmittedType = (td.kind == "component" || td.kind == "value" ||
+                                td.kind == "struct" || td.kind == "struct_lit" || td.isAbi);
+    if (isEmittedType) sortedTypes.push_back(&td);
+  }
+  std::sort(sortedTypes.begin(), sortedTypes.end(), [](const HirTypeDecl *a, const HirTypeDecl *b) {
+    if (a->name != b->name) return a->name < b->name;
+    return a->id < b->id;
+  });
+  for (const HirTypeDecl *td : sortedTypes) {
+    typesArr.push_back(buildTypeDescriptorObj(*td, prog));
+    if (td->kind == "component") {
+      compArr.push_back(buildTypeDescriptorObj(*td, prog));
     }
   }
   for (const auto &hf : prog.functions) {
@@ -706,6 +905,7 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
       {"exports", std::move(exportsObj)},
       {"functions", std::move(fnsArr)},
       {"components", std::move(compArr)},
+      {"types", std::move(typesArr)},
       {"ecsSystems", std::move(ecsArr)},
       {"gpuKernels", std::move(gpuArr)},
   };

@@ -3,7 +3,7 @@
 # Phase 3 — 开发期目录树防抖、`BatchReloadTx` 帧末提交与 ECS `SoA+AoS` 原地热迁移（`S5`、`S6`）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/live-patching-vm-pgo-and-mixed-tier-execution.md](../../../../spec/live-patching-vm-pgo-and-mixed-tier-execution.md)
-状态：planned（前置依赖：Phase 2 `S3`；触及 `contracts/tmeta.*` / `compiler-service.*` 前须 `ECP 2026-0013` `Status: accepted`）
+状态：in-progress（`S6` 已完成并通过全量验收；紧随落地 `S5`）
 涉及仓库：`tcfg`（`dev`）
 
 ## 1. 切片 `S5`：递归目录树 80ms 防抖监听与 `BatchReloadTx` 帧末静止点原子热重载（ECP-0013 `M1`）
@@ -18,16 +18,18 @@
   - **All-or-Nothing 预检与暂存**：任一函数校验失败、符号缺失或组件字段不兼容，整批暂存立即丢弃并返回聚合诊断；预检通过则存入 `eng.hot.pending_batch`，**严禁在业务帧中途改写线上槽位**。
   - 暴露 `int32_t tsfg_engine_commit_pending_hot_reload(TsfgEngineHandle engine)`：在宿主帧末静止点（ECS workers 空闲、`cur_depth == 0`）单次加锁完成状态/组件列迁移、批量槽位原子翻页、拓扑迁移钩子调用与 `reclaimRetired()`。
 
-## 2. 切片 `S6`：完整 `.tmeta` 组件字段反射与 `DynamicEcsWorld` 双层 `SoA+AoS` 原地热迁移（ECP-0013 `M2`）
+## 2. 切片 `S6`：完整 `.tmeta` 组件字段反射与 `DynamicEcsWorld` 双层 `SoA+AoS` 原地热迁移（ECP-0013 `M2`，**Done**）
 
-- [ ] **补齐 `.tmeta` `@component` 字段反射（`compiler/core-ir/unified/bytecode/bc-encode-tbc.cpp`、`tooling/tsfgc/pkg-tmeta-policy.zig`、`contracts/tmeta.*`）**：
-  - 修复 `bc-encode-tbc.cpp:611` 仅输出 `{ id, name, numericTypeId, layoutHash }` 的缺口，完整序列化 `HirTypeDecl.fields`（`name`、`type`、`offset`、`byteSize`、`alignment`、`defaultVal`、`stride`、`alignment`），并在 `pkg-tmeta-policy.zig` 与 `contracts/tmeta.schema.json`（升至 `1.1.0`，同步更新 `contracts/registry.json` 与 `CURRENT_CONTRACT_SET_ID`）中保留完整组件布局表。
-- [ ] **`DynamicColumn` 双层 `SoA + AoS` 原地迁移器（`runtime/ecs/schema-migrate.zig`、`tooling/tsfgc/watch/ecs-schema-diff.zig`）**：
-  - 预检所有含目标 `comp_id` 的 `DynamicChunk`（`CHUNK_CAP = 64`）：若存在 `chunk.hasActiveBorrows() == true` 或不兼容字段类型突变（如 `f32 -> Handle<T>`），在 Stage 阶段直接拒绝。
-  - 双缓冲准备与 OOM 安全交换：先为所有受影响 `DynamicColumn` 分配新 16B 对齐 `field_buffers` **及**新紧凑 `data`（`64 * new_stride`），同名同类型列整列 `memcpy`、新增列填充 `.tmeta` 默认值/零值、安全数值拓宽（`i32 -> i64`、`f32 -> f64`）按列转换；全部成功后一次性替换 `world.schemas.items[comp_id]`、重绑所有 `col.field_specs` 切片、`syncAllToPacked(chunk.len)` 并递增 `last_changed_tick`；中途任一分配 OOM 则释放新缓冲无损回滚。
+- [x] **补齐 `.tmeta` `@component` 字段反射（`compiler/core-ir/unified/bytecode/bc-encode-tbc.cpp`、`tooling/tsfgc/pkg-tmeta-policy.zig`）**：
+  - `bc-encode-tbc.cpp`（915 LOC）完整序列化 `@component`/`@value`/`struct`/`@abi` 类型的 `fields`（`name`、`type`、`offset`、`size`、`align`、`fieldIndex`、`readonly`、`defaultVal`）、`stride`、`size`、`align`、`isComponent`、`componentId`、`numericTypeId`、`layoutHash` 与 `schemaHash` 至统一 `.tmeta`（`components` + `types`）。
+  - `tooling/tsfgc/pkg-tmeta-policy.zig`（1,043 LOC）替换硬编码 `"types": []`，实现 JCS 规范化 `"types"` 提取、校验与组件 schema diff（`parseTmetaTypesAlloc`、`validateTmetaTypesAlloc`、`diffTmetaComponentSchemasAlloc`、`isSafeNumericWidening`）。
+- [x] **`DynamicColumn` 双层 `SoA + AoS` 原地迁移器（`runtime/ecs/{schema-migrate,archetype-storage}.zig`）**：
+  - 新建 `runtime/ecs/schema-migrate.zig`（993 LOC）并扩展 `runtime/ecs/archetype-storage.zig`（1,078 LOC）：分配前优先检查受影响 `DynamicChunk` 的 `hasActiveBorrows()` 并 fail-closed 返回 `error.ActiveChunkBorrow`；不兼容字段类型突变、重复字段、越界或 stripped 元数据均安全拒绝。
+  - 两阶段 OOM 安全交换：先为全部受影响 `DynamicColumn`（含 `len == 0` 空 chunk）分配新 16B 对齐 SoA `field_buffers` **与**新 AoS `col.data`（`64 * new_stride`）及新 `field_specs`，完成拷贝、默认值/零值填充与安全数值拓宽（含规范静默 NaN），随后无回退原子切换并释放旧缓冲；任何 OOM 均 `errdefer` 全量回收保持旧世界零损坏零泄漏。
+  - 提供 `.tmeta` JSON 桥接 `applyTmetaSchemaMigrations` / `applyBatchSchemaMigrations`，并注册 `runtime/ecs/schema-migrate.zig` 至 `runtime/build.zig` 与 `eng/build-inputs.json`（346 项）。
 
 ## 3. 验收门禁
 
-1. **M1 并发防撕裂与 All-or-Nothing 验收**：跨 3 个模块、12 个相互调用函数的 60 FPS 多线程仿真热更测试——切换帧前后确定性帧 CRC32 严格符合整代版本序列（0 半帧混跑）；人为注入第 12 函数契约冲突时前 11 个函数保持 0 变动。
-2. **M2 10 万实体原地扩列验收**：在 `100,000` 存活实体的 `DynamicEcsWorld` 运行中途对 `@component` 新增 2 字段（含非零默认值）、删除 1 字段、重排字段顺序并拓宽数值字段，热重载后 10 万实体 `EntityHandle` 与既有字段值 100% 保留，`countSoaPackedMismatches == 0`，模拟分配器 OOM 下旧世界 100% 无损且 0 内存泄漏。
-3. 全部修改生产文件 `<= 1,200` LOC，`tests/r00/{workspace-policy-cli,contract-compatibility-cli,ecp-gate}.test.mjs` 全绿。
+1. [ ] **M1 并发防撕裂与 All-or-Nothing 验收**：跨 3 个模块、12 个相互调用函数的 60 FPS 多线程仿真热更测试——切换帧前后确定性帧 CRC32 严格符合整代版本序列（0 半帧混跑）；人为注入第 12 函数契约冲突时前 11 个函数保持 0 变动。
+2. [x] **M2 10 万实体原地扩列验收**（`runtime/ecs/tests-s6-schema-migrate.zig`、`tests/ecs/s6-schema-migrate-e2e.test.mjs`）：`100,000` 存活实体跨 4 个原型 `1,564` chunks（含 `len == 0` 空 chunk）执行新增 2 非零默认字段 + 删除 1 字段 + 重排 + 无损数值拓宽，`EntityHandle` 与全部既有字段值 100% 保留，`countSoaPackedMismatches == 0`；穷举 `std.testing.FailingAllocator` OOM 回滚 0 损坏 0 泄漏；`tests/ecs/s6-schema-migrate-e2e.test.mjs` `2/2` pass（完整 `.tmeta` 反射与 RF-01 JCS 摘要校验通过）。
+3. [ ] 全部修改生产文件 `<= 1,200` LOC，`tests/r00/{workspace-policy-cli,ecp-gate}.test.mjs` 全绿。

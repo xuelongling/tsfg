@@ -541,4 +541,5 @@ test "E5 Adversarial CommandBuffer rejects stale handles, double-despawn, bogus 
 
 test {
     _ = @import("tests-s7-host-jobs.zig");
+    _ = @import("tests-s6-schema-migrate.zig");
 }

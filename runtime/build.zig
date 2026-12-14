@@ -160,6 +160,7 @@ pub fn build(b: *std.Build) void {
         "vm/superinstructions.zig",
         "ecs/query-filters.zig",
         "ecs/command-buffer.zig",
+        "ecs/schema-migrate.zig",
         "c-abi/ecs-abi.zig",
         "gpu/shared-atomics.zig",
         "gpu/ecs-gpu-bridge.zig",
