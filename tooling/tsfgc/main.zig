@@ -19,6 +19,7 @@ const watch_svc = @import("watch/hot-reload-service.zig");
 const fe_mod = @import("frontend-client.zig");
 const core_mod = @import("core-ir-bridge.zig");
 const optimize_tbc = @import("cmd-optimize-tbc.zig");
+const cmd_tpak = @import("cmd-tpak.zig");
 
 fn runLegacyCommand(
     allocator: std.mem.Allocator,
@@ -134,6 +135,7 @@ pub fn main(init: std.process.Init) !void {
         .build => |o| try pkg_mod.runBuildCommand(allocator, io, &sdk, o),
         .run => |o| try compile_run.runRunCommandCli(allocator, io, &sdk, o),
         .optimize_tbc => |o| try optimize_tbc.runOptimizeTbcCommand(allocator, io, o),
+        .tpak_cli => |o| try cmd_tpak.runTpakCommand(allocator, io, o.subcmd, o.raw_args),
         .aot => |o| try aot_mod.runAotCommand(allocator, io, &sdk, o),
         .pkg => |o| try pkg_mod.runPkgCommand(allocator, io, &sdk, o),
         .bench => |o| try init_bench_trace.runBenchCommand(allocator, io, &sdk, o),

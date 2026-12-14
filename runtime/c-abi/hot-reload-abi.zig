@@ -6,11 +6,14 @@
 //!   - `tsfg_engine_discard_pending_hot_reload` (clean zero-leak discard of staged batch)
 
 const std = @import("std");
+const core_rt = @import("../tsfg-core-runtime.zig");
 const host_types = @import("../core/host-types.zig");
 const hot_reload = @import("../hot-reload.zig");
+const tpak_loader = hot_reload.tpak_loader;
 const ecs = @import("../ecs-jobs.zig");
 const ecs_migrate = @import("../ecs/schema-migrate.zig");
 const platform = @import("../tsfg-platform.zig");
+const cross_tier_thunks = @import("../cross-tier/thunks.zig");
 const c_eng = @import("engine.zig");
 
 const TsfgEngine = c_eng.TsfgEngine;
@@ -19,6 +22,8 @@ const unwrapEngine = c_eng.unwrapEngine;
 pub const TsfgHotReloadFnEntry = host_types.TsfgHotReloadFnEntry;
 pub const TsfgHotReloadBatchDesc = host_types.TsfgHotReloadBatchDesc;
 pub const TsfgHotReloadCommitStats = host_types.TsfgHotReloadCommitStats;
+pub const TsfgPatchRedirectEntry = host_types.TsfgPatchRedirectEntry;
+pub const TsfgTpakStatus = host_types.TsfgTpakStatus;
 
 pub const TSFG_HOT_RELOAD_TIER_BYTECODE = host_types.TSFG_HOT_RELOAD_TIER_BYTECODE;
 pub const TSFG_HOT_RELOAD_TIER_NATIVE = host_types.TSFG_HOT_RELOAD_TIER_NATIVE;
@@ -31,6 +36,23 @@ pub const TSFG_HOT_RELOAD_ERR_VERIFY = host_types.TSFG_HOT_RELOAD_ERR_VERIFY;
 pub const TSFG_HOT_RELOAD_ERR_STOPPED = host_types.TSFG_HOT_RELOAD_ERR_STOPPED;
 pub const TSFG_HOT_RELOAD_ERR_BUSY = host_types.TSFG_HOT_RELOAD_ERR_BUSY;
 pub const TSFG_HOT_RELOAD_ERR_MIGRATION = host_types.TSFG_HOT_RELOAD_ERR_MIGRATION;
+
+pub const TSFG_TPAK_OK = host_types.TSFG_TPAK_OK;
+pub const TSFG_TPAK_ERR_INVALID_ENG = host_types.TSFG_TPAK_ERR_INVALID_ENG;
+pub const TSFG_TPAK_ERR_INVALID_ARG = host_types.TSFG_TPAK_ERR_INVALID_ARG;
+pub const TSFG_TPAK_ERR_NO_PUBLIC_KEY = host_types.TSFG_TPAK_ERR_NO_PUBLIC_KEY;
+pub const TSFG_TPAK_ERR_FORMAT = host_types.TSFG_TPAK_ERR_FORMAT;
+pub const TSFG_TPAK_ERR_SIGNATURE = host_types.TSFG_TPAK_ERR_SIGNATURE;
+pub const TSFG_TPAK_ERR_BASE_HASH_MISMATCH = host_types.TSFG_TPAK_ERR_BASE_HASH_MISMATCH;
+pub const TSFG_TPAK_ERR_DOWNGRADE = host_types.TSFG_TPAK_ERR_DOWNGRADE;
+pub const TSFG_TPAK_ERR_DIGEST_MISMATCH = host_types.TSFG_TPAK_ERR_DIGEST_MISMATCH;
+pub const TSFG_TPAK_ERR_VERIFY = host_types.TSFG_TPAK_ERR_VERIFY;
+pub const TSFG_TPAK_ERR_NOT_COLD_MOUNT = host_types.TSFG_TPAK_ERR_NOT_COLD_MOUNT;
+pub const TSFG_TPAK_ERR_WX_FORBIDDEN = host_types.TSFG_TPAK_ERR_WX_FORBIDDEN;
+pub const TSFG_TPAK_ERR_NO_ROLLBACK = host_types.TSFG_TPAK_ERR_NO_ROLLBACK;
+pub const TSFG_TPAK_ERR_OOM = host_types.TSFG_TPAK_ERR_OOM;
+pub const TSFG_TPAK_ERR_ABI_VERSION = host_types.TSFG_TPAK_ERR_ABI_VERSION;
+pub const TSFG_TPAK_ERR_SLOT_MISMATCH = host_types.TSFG_TPAK_ERR_SLOT_MISMATCH;
 
 fn mapHotReloadErrorToC(err: hot_reload.HotReloadError) i32 {
     return switch (err) {
@@ -314,3 +336,218 @@ pub export fn tsfg_engine_discard_pending_hot_reload(handle: ?*anyopaque) callco
     _ = eng.hot.discardPendingBatch();
     return TSFG_HOT_RELOAD_OK;
 }
+
+// ============================================================================
+// Phase 6 S12: Signed `.tpak` Live-Patch C-ABI & W^X PatchRedirectTable Bridge
+// ============================================================================
+
+fn mapTpakErrorToC(err: tpak_loader.TpakError) i32 {
+    return switch (err) {
+        error.InvalidFormat => TSFG_TPAK_ERR_FORMAT,
+        error.UnsupportedVersion => TSFG_TPAK_ERR_FORMAT,
+        error.UnsupportedAbiVersion => TSFG_TPAK_ERR_ABI_VERSION,
+        error.NoPublicKey => TSFG_TPAK_ERR_NO_PUBLIC_KEY,
+        error.InvalidPublicKey => TSFG_TPAK_ERR_INVALID_ARG,
+        error.InvalidSignature => TSFG_TPAK_ERR_SIGNATURE,
+        error.BaseBuildHashMismatch => TSFG_TPAK_ERR_BASE_HASH_MISMATCH,
+        error.DowngradeRejected => TSFG_TPAK_ERR_DOWNGRADE,
+        error.DigestMismatch => TSFG_TPAK_ERR_DIGEST_MISMATCH,
+        error.NativeSectionForbidden => TSFG_TPAK_ERR_WX_FORBIDDEN,
+        error.BytecodeVerifyFailed => TSFG_TPAK_ERR_VERIFY,
+        error.SlotBindingMismatch => TSFG_TPAK_ERR_SLOT_MISMATCH,
+        error.NotColdMount, error.ExecutionBusy => TSFG_TPAK_ERR_NOT_COLD_MOUNT,
+        error.NoRollbackSlot => TSFG_TPAK_ERR_NO_ROLLBACK,
+        error.OutOfMemory => TSFG_TPAK_ERR_OOM,
+    };
+}
+
+/// Returns `true` iff engine is in cold-mount state (quiescent AND zero live ECS entities).
+pub fn isEngineColdMount(eng: *const TsfgEngine) bool {
+    if (!isEngineQuiescent(eng)) return false;
+    if (eng.dynamic_world.live_count != 0 or eng.world.live_count != 0) return false;
+    return true;
+}
+
+fn makeEngineSlotTrampoline(comptime slot_idx: u32) host_types.TsfgHotNativeFn {
+    return struct {
+        fn call(
+            eng_raw: ?*anyopaque,
+            env_obj: ?*anyopaque,
+            args: ?[*]const core_rt.TsfgVal,
+            argc: u32,
+            out_val: ?*core_rt.TsfgVal,
+        ) callconv(.c) i32 {
+            return dispatchEngineRedirectSlot(eng_raw, slot_idx, env_obj, args, argc, out_val);
+        }
+    }.call;
+}
+
+pub const ENGINE_SLOT_TRAMPOLINES: [tpak_loader.MAX_PATCH_REDIRECT_SLOTS]host_types.TsfgHotNativeFn = blk: {
+    var arr: [tpak_loader.MAX_PATCH_REDIRECT_SLOTS]host_types.TsfgHotNativeFn = undefined;
+    for (0..tpak_loader.MAX_PATCH_REDIRECT_SLOTS) |i| {
+        arr[i] = makeEngineSlotTrampoline(@intCast(i));
+    }
+    break :blk arr;
+};
+
+fn dispatchEngineRedirectSlot(
+    eng_raw: ?*anyopaque,
+    slot_idx: u32,
+    env_obj: ?*anyopaque,
+    args_ptr: ?[*]const core_rt.TsfgVal,
+    argc: u32,
+    out_val: ?*core_rt.TsfgVal,
+) i32 {
+    if (out_val) |ov| ov.* = core_rt.TsfgVal.undef();
+    const eng = unwrapEngine(eng_raw) orelse return c_eng.TRAP_INVALID_HANDLE;
+    const slot = eng.hot.tpak.active_tpak orelse {
+        eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+        return c_eng.TRAP_INVALID_HANDLE;
+    };
+    const binding = slot.findRedirectSlot(slot_idx) orelse {
+        eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+        return c_eng.TRAP_INVALID_HANDLE;
+    };
+    const m = slot.modules[binding.module_idx];
+    const cell = c_eng.CrossTierFnCell{
+        .fn_id = binding.function_id,
+        .tier = .vm,
+        .module_id = 0,
+        .local_fn_idx = binding.patch_fn_idx,
+        .vm_mod = &m.owned_mod.mod,
+        .vm_inst = m.vm_inst,
+        .aot_fn_ptr = null,
+        .global_block_idx = 0,
+        .env_param_shift = false,
+        .param_count = binding.param_count,
+        .active = true,
+    };
+    const rc = cross_tier_thunks.aotToVmThunk(eng, cell, env_obj, args_ptr, argc, out_val);
+    if (rc != 0) {
+        eng.hot.tpak.recordCrashSentinelTrap();
+    }
+    return rc;
+}
+
+/// Pin (or clear when NULL) the 32-byte Ed25519 public key used to verify `.tpak` archives.
+pub export fn tsfg_engine_set_tpak_public_key(
+    handle: ?*anyopaque,
+    ed25519_pubkey: ?*const [32]u8,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return TSFG_TPAK_ERR_INVALID_ENG;
+    const key_opt: ?[32]u8 = if (ed25519_pubkey) |pk| pk.* else null;
+    eng.hot.tpak.setPublicKey(&eng.hot, key_opt) catch |err| return mapTpakErrorToC(err);
+    return TSFG_TPAK_OK;
+}
+
+/// Pin (or clear when NULL) the expected 32-byte `base_build_hash` required by mounted `.tpak`s.
+pub export fn tsfg_engine_set_tpak_base_hash(
+    handle: ?*anyopaque,
+    base_build_hash: ?*const [32]u8,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return TSFG_TPAK_ERR_INVALID_ENG;
+    const hash_opt: ?[32]u8 = if (base_build_hash) |bh| bh.* else null;
+    eng.hot.tpak.setBaseBuildHash(&eng.hot, hash_opt);
+    return TSFG_TPAK_OK;
+}
+
+/// Bind (or unbind when NULL/0) a `release-patchable` AOT module's mutable `PatchRedirectTable`.
+pub export fn tsfg_engine_bind_patch_redirect_table(
+    handle: ?*anyopaque,
+    table_ptr: ?[*]?*anyopaque,
+    descriptors: ?[*]const TsfgPatchRedirectEntry,
+    slot_count: u32,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return TSFG_TPAK_ERR_INVALID_ENG;
+    if ((table_ptr == null) != (descriptors == null)) return TSFG_TPAK_ERR_INVALID_ARG;
+    eng.hot.tpak.bindRedirectTable(
+        &eng.hot,
+        table_ptr,
+        descriptors,
+        slot_count,
+        &ENGINE_SLOT_TRAMPOLINES,
+    ) catch |err| return mapTpakErrorToC(err);
+    return TSFG_TPAK_OK;
+}
+
+/// Cold-mount a signed `.tpak` archive using the engine's pinned Ed25519 public key (fail-closed).
+pub export fn tsfg_engine_mount_tpak(
+    handle: ?*anyopaque,
+    tpak_bytes: ?[*]const u8,
+    tpak_len: usize,
+    out_status: ?*TsfgTpakStatus,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return TSFG_TPAK_ERR_INVALID_ENG;
+    if (out_status) |st| {
+        if (st.struct_size != 0 and st.struct_size != @sizeOf(TsfgTpakStatus)) {
+            return TSFG_TPAK_ERR_INVALID_ARG;
+        }
+    }
+    const ptr = tpak_bytes orelse return TSFG_TPAK_ERR_INVALID_ARG;
+    if (tpak_len == 0) return TSFG_TPAK_ERR_FORMAT;
+
+    const cold = isEngineColdMount(eng);
+    eng.hot.tpak.mountTpak(&eng.hot, ptr[0..tpak_len], null, cold) catch |err| {
+        if (out_status) |st| st.* = eng.hot.tpak.getStatus(&eng.hot);
+        return mapTpakErrorToC(err);
+    };
+    if (out_status) |st| st.* = eng.hot.tpak.getStatus(&eng.hot);
+    return TSFG_TPAK_OK;
+}
+
+/// Atomically roll back the active `.tpak` to `last_known_good_tpak` (or unpatched base).
+pub export fn tsfg_engine_rollback_tpak(
+    handle: ?*anyopaque,
+    out_status: ?*TsfgTpakStatus,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return TSFG_TPAK_ERR_INVALID_ENG;
+    if (out_status) |st| {
+        if (st.struct_size != 0 and st.struct_size != @sizeOf(TsfgTpakStatus)) {
+            return TSFG_TPAK_ERR_INVALID_ARG;
+        }
+    }
+    eng.hot.tpak.rollbackTpak(&eng.hot, isEngineQuiescent(eng)) catch |err| {
+        if (out_status) |st| st.* = eng.hot.tpak.getStatus(&eng.hot);
+        return mapTpakErrorToC(err);
+    };
+    if (out_status) |st| st.* = eng.hot.tpak.getStatus(&eng.hot);
+    return TSFG_TPAK_OK;
+}
+
+/// Inspect current `.tpak` active/last-known-good epochs, counters, crash-sentinel traps, and hashes.
+pub export fn tsfg_engine_get_tpak_status(
+    handle: ?*anyopaque,
+    out_status: ?*TsfgTpakStatus,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return TSFG_TPAK_ERR_INVALID_ENG;
+    const st = out_status orelse return TSFG_TPAK_ERR_INVALID_ARG;
+    if (st.struct_size != 0 and st.struct_size != @sizeOf(TsfgTpakStatus)) {
+        return TSFG_TPAK_ERR_INVALID_ARG;
+    }
+    st.* = eng.hot.tpak.getStatus(&eng.hot);
+    return TSFG_TPAK_OK;
+}
+
+/// Spec convenience cold-mount entrypoint taking an explicit 32-byte Ed25519 public key.
+pub export fn tsfg_engine_mount_patch_package(
+    handle: ?*anyopaque,
+    tpak_bytes: ?[*]const u8,
+    tpak_len: usize,
+    ed25519_pubkey: ?*const [32]u8,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return TSFG_TPAK_ERR_INVALID_ENG;
+    const ptr = tpak_bytes orelse return TSFG_TPAK_ERR_INVALID_ARG;
+    const pk = ed25519_pubkey orelse return TSFG_TPAK_ERR_NO_PUBLIC_KEY;
+    if (tpak_len == 0) return TSFG_TPAK_ERR_FORMAT;
+    const cold = isEngineColdMount(eng);
+    eng.hot.tpak.mountTpak(&eng.hot, ptr[0..tpak_len], pk.*, cold) catch |err| {
+        return mapTpakErrorToC(err);
+    };
+    return TSFG_TPAK_OK;
+}
+
+/// Spec convenience rollback entrypoint delegating directly to `tsfg_engine_rollback_tpak`.
+pub export fn tsfg_engine_rollback_patch_package(handle: ?*anyopaque) callconv(.c) i32 {
+    return tsfg_engine_rollback_tpak(handle, null);
+}
+

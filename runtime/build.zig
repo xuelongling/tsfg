@@ -173,6 +173,7 @@ pub fn build(b: *std.Build) void {
         "c-abi/hot-reload-abi.zig",
         "hot-reload/batch-publish.zig",
         "hot-reload/serve-rpc.zig",
+        "hot-reload/tpak-loader.zig",
     };
     for (registered_runtime_sources) |rel| {
         _ = b.path(rel);

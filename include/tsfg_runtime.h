@@ -292,6 +292,65 @@ typedef struct TsfgHotReloadCommitStats {
     uint64_t deferred_active;
 } TsfgHotReloadCommitStats;
 
+/* ========================================================================= */
+/* Phase 6 S12: Signed `.tpak` Production Live-Patch & PatchRedirectTable    */
+/* ========================================================================= */
+#define TSFG_TPAK_MAGIC                  0x4B415054u /* "TPAK" */
+#define TSFG_TPAK_FORMAT_VERSION         1u
+#define TSFG_TPAK_FLAG_HAS_BYTECODE      0x0001u
+#define TSFG_TPAK_FLAG_HAS_METADATA      0x0002u
+#define TSFG_TPAK_FLAG_HAS_NATIVE        0x0004u
+#define TSFG_TPAK_PLATFORM_PC            0x0100u
+#define TSFG_TPAK_PLATFORM_ANDROID       0x0200u
+#define TSFG_TPAK_PLATFORM_IOS           0x0400u
+#define TSFG_TPAK_PLATFORM_CONSOLE       0x0800u
+#define TSFG_TPAK_NO_SLOT                0xFFFFFFFFu
+
+#define TSFG_TPAK_OK                      0
+#define TSFG_TPAK_ERR_INVALID_ENG        -1
+#define TSFG_TPAK_ERR_INVALID_ARG        -2
+#define TSFG_TPAK_ERR_NO_PUBLIC_KEY      -3
+#define TSFG_TPAK_ERR_FORMAT             -4
+#define TSFG_TPAK_ERR_SIGNATURE          -5
+#define TSFG_TPAK_ERR_BASE_HASH_MISMATCH -6
+#define TSFG_TPAK_ERR_DOWNGRADE          -7
+#define TSFG_TPAK_ERR_DIGEST_MISMATCH    -8
+#define TSFG_TPAK_ERR_VERIFY             -9
+#define TSFG_TPAK_ERR_NOT_COLD_MOUNT     -10
+#define TSFG_TPAK_ERR_WX_FORBIDDEN       -11
+#define TSFG_TPAK_ERR_NO_ROLLBACK        -12
+#define TSFG_TPAK_ERR_OOM                -13
+#define TSFG_TPAK_ERR_ABI_VERSION        -14
+#define TSFG_TPAK_ERR_SLOT_MISMATCH      -15
+
+#if !defined(TSFG_CORE_IR_H) && !defined(TSFG_PATCH_REDIRECT_ENTRY_DEFINED)
+#define TSFG_PATCH_REDIRECT_ENTRY_DEFINED 1
+typedef struct TsfgPatchRedirectEntry {
+    uint32_t    fn_id;
+    uint32_t    param_count;
+    uint64_t    sig_hash;
+    const char* fn_name;
+    void*       original_fn_ptr;
+} TsfgPatchRedirectEntry;
+#endif
+
+typedef struct TsfgTpakStatus {
+    uint32_t struct_size;
+    uint32_t has_public_key;
+    uint32_t has_active_tpak;
+    uint32_t has_last_known_good;
+    uint64_t active_epoch;
+    uint64_t last_known_good_epoch;
+    uint32_t active_entry_count;
+    uint32_t active_redirect_slots;
+    uint32_t mount_count;
+    uint32_t rollback_count;
+    uint32_t reject_count;
+    uint32_t crash_sentinel_traps;
+    uint8_t  active_content_sha256[32];
+    uint8_t  pinned_base_build_hash[32];
+} TsfgTpakStatus;
+
 struct TsfgHostApi;
 
 /* ========================================================================= */
@@ -335,6 +394,41 @@ int32_t tsfg_engine_commit_pending_hot_reload(
     TsfgHotReloadCommitStats* out_stats /* optional; NULL allowed */
 );
 int32_t tsfg_engine_discard_pending_hot_reload(TsfgEngineHandle engine);
+int32_t tsfg_engine_set_tpak_public_key(
+    TsfgEngineHandle engine,
+    const uint8_t ed25519_pubkey[32] /* NULL clears pinned key (mount fails closed) */
+);
+int32_t tsfg_engine_set_tpak_base_hash(
+    TsfgEngineHandle engine,
+    const uint8_t base_build_hash[32] /* NULL clears pinned base build hash */
+);
+int32_t tsfg_engine_bind_patch_redirect_table(
+    TsfgEngineHandle engine,
+    void** table_ptr,
+    const TsfgPatchRedirectEntry* descriptors,
+    uint32_t slot_count
+);
+int32_t tsfg_engine_mount_tpak(
+    TsfgEngineHandle engine,
+    const uint8_t* tpak_bytes,
+    size_t tpak_len,
+    TsfgTpakStatus* out_status /* optional; NULL allowed */
+);
+int32_t tsfg_engine_rollback_tpak(
+    TsfgEngineHandle engine,
+    TsfgTpakStatus* out_status /* optional; NULL allowed */
+);
+int32_t tsfg_engine_get_tpak_status(
+    TsfgEngineHandle engine,
+    TsfgTpakStatus* out_status
+);
+int32_t tsfg_engine_mount_patch_package(
+    TsfgEngineHandle engine,
+    const uint8_t* tpak_bytes,
+    size_t tpak_len,
+    const uint8_t ed25519_pubkey[32]
+);
+int32_t tsfg_engine_rollback_patch_package(TsfgEngineHandle engine);
 void tsfg_engine_destroy(TsfgEngineHandle engine);
 void tsfg_engine_set_user_data(TsfgEngineHandle engine, void* user_data);
 void* tsfg_engine_get_user_data(TsfgEngineHandle engine);

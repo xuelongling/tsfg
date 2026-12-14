@@ -41,6 +41,9 @@ pub const RollbackOutcome = types.RollbackOutcome;
 pub const ReclaimStats = types.ReclaimStats;
 pub const FunctionCell = types.FunctionCell;
 pub const HotReloadRuntime = manager.HotReloadRuntime;
+pub const tpak_loader = @import("hot-reload/tpak-loader.zig");
+pub const TpakManager = tpak_loader.TpakManager;
+pub const TpakError = tpak_loader.TpakError;
 
 test {
     _ = @import("hot-reload/types.zig");
@@ -50,8 +53,10 @@ test {
     _ = @import("hot-reload/dll-lifecycle.zig");
     _ = @import("hot-reload/reclaim.zig");
     _ = @import("hot-reload/schema-migrate.zig");
+    _ = @import("hot-reload/tpak-loader.zig");
     _ = @import("hot-reload/manager.zig");
     _ = @import("hot-reload/tests-core.zig");
     _ = @import("hot-reload/tests-regressions.zig");
     _ = @import("hot-reload/tests-s5-batch.zig");
+    _ = @import("hot-reload/tests-s12-tpak.zig");
 }

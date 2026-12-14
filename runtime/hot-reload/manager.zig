@@ -16,6 +16,7 @@ const dll_lifecycle = @import("dll-lifecycle.zig");
 const reclaim = @import("reclaim.zig");
 const schema_migrate = @import("schema-migrate.zig");
 const batch_publish = @import("batch-publish.zig");
+const tpak_loader = @import("tpak-loader.zig");
 
 const HotReloadError = types.HotReloadError;
 const FunctionKind = types.FunctionKind;
@@ -71,6 +72,8 @@ pub const HotReloadRuntime = struct {
     next_batch_id: u64 = 1,
     /// Optional ECS dual-layer schema migration hook invoked at frame-end commit before pointer flip.
     ecs_migration_hook: ?EcsMigrationHook = null,
+    /// Signed production `.tpak` cold-mount & dual-slot rollback state (Phase 6 S12).
+    tpak: tpak_loader.TpakManager = .{},
     publish_lock: SpinLock = .{},
     global_epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
     next_code_id: u64 = 5000,
@@ -162,6 +165,7 @@ pub const HotReloadRuntime = struct {
             self.pending_batch = null;
         }
         self.has_pending_batch.store(false, .release);
+        self.tpak.deinit(self);
         // Reclaim all retired descriptors & unload their DLLs
         for (self.retired.items) |desc| {
             if (desc.destroyOwned(self.allocator, &self.rt.gc)) {

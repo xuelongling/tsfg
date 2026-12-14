@@ -15,6 +15,9 @@ pub const HELP_TEXT =
     "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|obj] [--emit tbc,hot-dll|tbc,hot-so|...] [--out <path>] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n" ++
     "    AOT modes: exe (standalone binary), dll/so (standalone private runtime), hot-dll/hot-so (shared host TsfgEngineHandle via tsfg_hot_bind_host_api), obj (unlinked object)\n" ++
     "  pkg <build|pack|verify|info> [target] [--out <path>] [--abi-hash <hash>] [--contract-set-id <id>]\n" ++
+    "  keygen --out-priv <priv.key> --out-pub <pub.key> [--seed <hex64>] [--json]\n" ++
+    "  pack-patch --tbc <patch.tbc> --signing-key <priv.key> [--base-tmeta <shipped.tmeta>] [--base-hash <hex64>] [--epoch N] [--slot-map <map>] [--platform pc|android|ios|console] -o <patch.tpak> [--json]\n" ++
+    "  verify-patch <patch.tpak> --public-key <pub.key> [--min-epoch N] [--base-hash <hex64>] [--json]\n" ++
     "  bench [filter|file.ts|dir] [--compiler-incremental] [--json] [--report <path>] [--iters N] [--warmup W]\n" ++
     "  trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] --out <trace.json>\n" ++
     "  inspect <artifact.tbc|.tmeta|.tsfgabi|.tpkg|.d.ts>\n" ++
@@ -188,6 +191,11 @@ pub const LegacyOpts = struct {
     vm: ?[]const u8 = null,
 };
 
+pub const TpakCliOpts = struct {
+    subcmd: []const u8,
+    raw_args: []const []const u8,
+};
+
 pub const Command = union(enum) {
     version,
     help: struct { text: []const u8, exit_code: u8 },
@@ -196,6 +204,7 @@ pub const Command = union(enum) {
     build: BuildOpts,
     run: RunOpts,
     optimize_tbc: OptimizeTbcOpts,
+    tpak_cli: TpakCliOpts,
     aot: AotOpts,
     pkg: PkgOpts,
     bench: BenchOpts,
@@ -274,6 +283,9 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
     if (std.mem.eql(u8, sub, "build")) return parseBuild(arena, raw_args);
     if (std.mem.eql(u8, sub, "run")) return parseRun(arena, raw_args);
     if (std.mem.eql(u8, sub, "optimize-tbc") or std.mem.eql(u8, sub, "optimize-bytecode")) return subcmds.parseOptimizeTbc(arena, raw_args);
+    if (std.mem.eql(u8, sub, "keygen") or std.mem.eql(u8, sub, "pack-patch") or std.mem.eql(u8, sub, "verify-patch") or std.mem.eql(u8, sub, "tpak")) {
+        return .{ .tpak_cli = .{ .subcmd = sub, .raw_args = raw_args[1..] } };
+    }
     if (std.mem.eql(u8, sub, "aot")) return subcmds.parseAot(arena, raw_args);
     if (std.mem.eql(u8, sub, "pkg")) return subcmds.parsePkg(arena, raw_args);
     if (std.mem.eql(u8, sub, "bench")) return subcmds.parseBench(arena, raw_args);
@@ -286,7 +298,7 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
     if (!std.mem.startsWith(u8, sub, "-")) {
         return .{ .usage_error = try std.fmt.allocPrint(
             arena,
-            "tsfgc usage: unknown command '{s}'. Available commands: init, check, build, run, optimize-tbc, aot, pkg, bench, trace, inspect, lsp, dap, watch, service, bindgen, audit, version, help",
+            "tsfgc usage: unknown command '{s}'. Available commands: init, check, build, run, optimize-tbc, keygen, pack-patch, verify-patch, aot, pkg, bench, trace, inspect, lsp, dap, watch, service, bindgen, audit, version, help",
             .{sub},
         ) };
     }

@@ -438,6 +438,59 @@ pub const TsfgHotReloadCommitStats = extern struct {
     deferred_active: u64 = 0,
 };
 
+pub const TSFG_TPAK_MAGIC: u32 = 0x4B415054; // "TPAK"
+pub const TSFG_TPAK_FORMAT_VERSION: u16 = 1;
+pub const TSFG_TPAK_FLAG_HAS_BYTECODE: u16 = 0x0001;
+pub const TSFG_TPAK_FLAG_HAS_METADATA: u16 = 0x0002;
+pub const TSFG_TPAK_FLAG_HAS_NATIVE: u16 = 0x0004;
+pub const TSFG_TPAK_PLATFORM_PC: u16 = 0x0100;
+pub const TSFG_TPAK_PLATFORM_ANDROID: u16 = 0x0200;
+pub const TSFG_TPAK_PLATFORM_IOS: u16 = 0x0400;
+pub const TSFG_TPAK_PLATFORM_CONSOLE: u16 = 0x0800;
+pub const TSFG_TPAK_NO_SLOT: u32 = 0xFFFF_FFFF;
+
+pub const TSFG_TPAK_OK: i32 = 0;
+pub const TSFG_TPAK_ERR_INVALID_ENG: i32 = -1;
+pub const TSFG_TPAK_ERR_INVALID_ARG: i32 = -2;
+pub const TSFG_TPAK_ERR_NO_PUBLIC_KEY: i32 = -3;
+pub const TSFG_TPAK_ERR_FORMAT: i32 = -4;
+pub const TSFG_TPAK_ERR_SIGNATURE: i32 = -5;
+pub const TSFG_TPAK_ERR_BASE_HASH_MISMATCH: i32 = -6;
+pub const TSFG_TPAK_ERR_DOWNGRADE: i32 = -7;
+pub const TSFG_TPAK_ERR_DIGEST_MISMATCH: i32 = -8;
+pub const TSFG_TPAK_ERR_VERIFY: i32 = -9;
+pub const TSFG_TPAK_ERR_NOT_COLD_MOUNT: i32 = -10;
+pub const TSFG_TPAK_ERR_WX_FORBIDDEN: i32 = -11;
+pub const TSFG_TPAK_ERR_NO_ROLLBACK: i32 = -12;
+pub const TSFG_TPAK_ERR_OOM: i32 = -13;
+pub const TSFG_TPAK_ERR_ABI_VERSION: i32 = -14;
+pub const TSFG_TPAK_ERR_SLOT_MISMATCH: i32 = -15;
+
+pub const TsfgPatchRedirectEntry = extern struct {
+    fn_id: u32 = 0,
+    param_count: u32 = 0,
+    sig_hash: u64 = 0,
+    fn_name: ?[*:0]const u8 = null,
+    original_fn_ptr: ?*anyopaque = null,
+};
+
+pub const TsfgTpakStatus = extern struct {
+    struct_size: u32 = @sizeOf(TsfgTpakStatus),
+    has_public_key: u32 = 0,
+    has_active_tpak: u32 = 0,
+    has_last_known_good: u32 = 0,
+    active_epoch: u64 = 0,
+    last_known_good_epoch: u64 = 0,
+    active_entry_count: u32 = 0,
+    active_redirect_slots: u32 = 0,
+    mount_count: u32 = 0,
+    rollback_count: u32 = 0,
+    reject_count: u32 = 0,
+    crash_sentinel_traps: u32 = 0,
+    active_content_sha256: [32]u8 = [_]u8{0} ** 32,
+    pinned_base_build_hash: [32]u8 = [_]u8{0} ** 32,
+};
+
 comptime {
     if (@sizeOf(usize) == 8) {
         if (@sizeOf(TsfgHotExportEntry) != 16) @compileError("TsfgHotExportEntry size must be 16 bytes");
@@ -570,6 +623,29 @@ comptime {
         if (@offsetOf(TsfgHotReloadCommitStats, "reclaimed_descriptors") != 48) @compileError("TsfgHotReloadCommitStats.reclaimed_descriptors offset must be 48");
         if (@offsetOf(TsfgHotReloadCommitStats, "unloaded_dlls") != 56) @compileError("TsfgHotReloadCommitStats.unloaded_dlls offset must be 56");
         if (@offsetOf(TsfgHotReloadCommitStats, "deferred_active") != 64) @compileError("TsfgHotReloadCommitStats.deferred_active offset must be 64");
+        if (@sizeOf(TsfgPatchRedirectEntry) != 32) @compileError("TsfgPatchRedirectEntry size must be 32 bytes");
+        if (@alignOf(TsfgPatchRedirectEntry) != 8) @compileError("TsfgPatchRedirectEntry align must be 8 bytes");
+        if (@offsetOf(TsfgPatchRedirectEntry, "fn_id") != 0) @compileError("TsfgPatchRedirectEntry.fn_id offset must be 0");
+        if (@offsetOf(TsfgPatchRedirectEntry, "param_count") != 4) @compileError("TsfgPatchRedirectEntry.param_count offset must be 4");
+        if (@offsetOf(TsfgPatchRedirectEntry, "sig_hash") != 8) @compileError("TsfgPatchRedirectEntry.sig_hash offset must be 8");
+        if (@offsetOf(TsfgPatchRedirectEntry, "fn_name") != 16) @compileError("TsfgPatchRedirectEntry.fn_name offset must be 16");
+        if (@offsetOf(TsfgPatchRedirectEntry, "original_fn_ptr") != 24) @compileError("TsfgPatchRedirectEntry.original_fn_ptr offset must be 24");
+        if (@sizeOf(TsfgTpakStatus) != 120) @compileError("TsfgTpakStatus size must be 120 bytes");
+        if (@alignOf(TsfgTpakStatus) != 8) @compileError("TsfgTpakStatus align must be 8 bytes");
+        if (@offsetOf(TsfgTpakStatus, "struct_size") != 0) @compileError("TsfgTpakStatus.struct_size offset must be 0");
+        if (@offsetOf(TsfgTpakStatus, "has_public_key") != 4) @compileError("TsfgTpakStatus.has_public_key offset must be 4");
+        if (@offsetOf(TsfgTpakStatus, "has_active_tpak") != 8) @compileError("TsfgTpakStatus.has_active_tpak offset must be 8");
+        if (@offsetOf(TsfgTpakStatus, "has_last_known_good") != 12) @compileError("TsfgTpakStatus.has_last_known_good offset must be 12");
+        if (@offsetOf(TsfgTpakStatus, "active_epoch") != 16) @compileError("TsfgTpakStatus.active_epoch offset must be 16");
+        if (@offsetOf(TsfgTpakStatus, "last_known_good_epoch") != 24) @compileError("TsfgTpakStatus.last_known_good_epoch offset must be 24");
+        if (@offsetOf(TsfgTpakStatus, "active_entry_count") != 32) @compileError("TsfgTpakStatus.active_entry_count offset must be 32");
+        if (@offsetOf(TsfgTpakStatus, "active_redirect_slots") != 36) @compileError("TsfgTpakStatus.active_redirect_slots offset must be 36");
+        if (@offsetOf(TsfgTpakStatus, "mount_count") != 40) @compileError("TsfgTpakStatus.mount_count offset must be 40");
+        if (@offsetOf(TsfgTpakStatus, "rollback_count") != 44) @compileError("TsfgTpakStatus.rollback_count offset must be 44");
+        if (@offsetOf(TsfgTpakStatus, "reject_count") != 48) @compileError("TsfgTpakStatus.reject_count offset must be 48");
+        if (@offsetOf(TsfgTpakStatus, "crash_sentinel_traps") != 52) @compileError("TsfgTpakStatus.crash_sentinel_traps offset must be 52");
+        if (@offsetOf(TsfgTpakStatus, "active_content_sha256") != 56) @compileError("TsfgTpakStatus.active_content_sha256 offset must be 56");
+        if (@offsetOf(TsfgTpakStatus, "pinned_base_build_hash") != 88) @compileError("TsfgTpakStatus.pinned_base_build_hash offset must be 88");
     }
 }
 

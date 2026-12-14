@@ -241,3 +241,830 @@ pub fn formatF64Ecma(buf: []u8, f_in: f64) []const u8 {
     }
     return buf[0..pos];
 }
+
+// ============================================================================
+// Pure-Software Deterministic IEEE-754 Transcendental Math (Zero libm / FMA)
+// ============================================================================
+// Guarantees bit-for-bit identical `f64`/`f32` outputs across x86-64, ARM64,
+// Windows/Linux/macOS/iOS/Android and between VM `.tpak` patches and AOT
+// `release-lto`. Uses strictly rounded IEEE-754 `+`, `-`, `*`, `/` (`@setFloatMode(.strict)`),
+// integer arithmetic, and Canonical Quiet NaN (`0x7ff8000000000000` / `0x7fc00000`).
+
+const F64_SIGN_MASK: u64 = 0x8000_0000_0000_0000;
+const F64_ABS_MASK: u64 = 0x7FFF_FFFF_FFFF_FFFF;
+const F64_MANT_MASK: u64 = 0x000F_FFFF_FFFF_FFFF;
+const F64_INF_POS_BITS: u64 = 0x7FF0_0000_0000_0000;
+const F64_INF_NEG_BITS: u64 = 0xFFF0_0000_0000_0000;
+const F64_POS_INF: f64 = @bitCast(F64_INF_POS_BITS);
+const F64_NEG_INF: f64 = @bitCast(F64_INF_NEG_BITS);
+const F64_CANON_NAN: f64 = @bitCast(@as(u64, CANON_NAN_F64_BITS));
+
+const F32_SIGN_MASK: u32 = 0x8000_0000;
+const F32_ABS_MASK: u32 = 0x7FFF_FFFF;
+const F32_MANT_MASK: u32 = 0x007F_FFFF;
+const F32_INF_POS_BITS: u32 = 0x7F80_0000;
+const F32_CANON_NAN: f32 = @bitCast(@as(u32, CANON_NAN_F32_BITS));
+
+const PI_HI: f64 = @bitCast(@as(u64, 0x400921fb54442d18));
+const PI_LO: f64 = @bitCast(@as(u64, 0x3ca1a62633145c07));
+const PIO2_HI: f64 = @bitCast(@as(u64, 0x3ff921fb54442d18));
+const PIO2_LO: f64 = @bitCast(@as(u64, 0x3c91a62633145c07));
+const PIO4_HI: f64 = @bitCast(@as(u64, 0x3fe921fb54442d18));
+const INV_PIO2: f64 = @bitCast(@as(u64, 0x3fe45f306dc9c883));
+const PIO2_1: f64 = @bitCast(@as(u64, 0x3ff921fb54400000));
+const PIO2_1T: f64 = @bitCast(@as(u64, 0x3dd0b4611a626331));
+const PIO2_2: f64 = @bitCast(@as(u64, 0x3dd0b4611a600000));
+const PIO2_2T: f64 = @bitCast(@as(u64, 0x3ba3198a2e037073));
+const PIO2_3: f64 = @bitCast(@as(u64, 0x3ba3198a2e000000));
+const PIO2_3T: f64 = @bitCast(@as(u64, 0x397b839a252049c1));
+
+const LN2_HI: f64 = @bitCast(@as(u64, 0x3fe62e42fee00000));
+const LN2_LO: f64 = @bitCast(@as(u64, 0x3dea39ef35793c76));
+const INV_LN2: f64 = @bitCast(@as(u64, 0x3ff71547652b82fe));
+const TWO_54: f64 = @bitCast(@as(u64, 0x4350000000000000)); // 2^54
+const TWO_512: f64 = @bitCast(@as(u64, 0x5ff0000000000000)); // 2^512
+const TWO_M512: f64 = @bitCast(@as(u64, 0x1ff0000000000000)); // 2^-512
+
+/// Exact 1280-bit binary expansion of `2 / pi` for Payne-Hanek reduction across full `f64` range.
+const TWO_OVER_PI_U32 = [40]u32{
+    0xa2f9836e, 0x4e441529, 0xfc2757d1, 0xf534ddc0, 0xdb629599, 0x3c439041, 0xfe5163ab, 0xdebbc561,
+    0xb7246e3a, 0x424dd2e0, 0x06492eea, 0x09d1921c, 0xfe1deb1c, 0xb129a73e, 0xe88235f5, 0x2ebb4484,
+    0xe99c7026, 0xb45f7e41, 0x3991d639, 0x835339f4, 0x9c845f8b, 0xbdf9283b, 0x1ff897ff, 0xde05980f,
+    0xef2f118b, 0x5a0a6d1f, 0x6d367ecf, 0x27cb09b7, 0x4f463f66, 0x9e5fea2d, 0x7527bac7, 0xebe5f17b,
+    0x3d0739f7, 0x8a5292ea, 0x6bfb5fb1, 0x1f8d5d08, 0x56033046, 0xfc7b6bab, 0xf0cfbc20, 0x9af4361d,
+};
+
+pub inline fn canonF64Val(v: f64) f64 {
+    if (std.math.isNan(v)) return F64_CANON_NAN;
+    return v;
+}
+
+pub inline fn canonF32Val(v: f32) f32 {
+    if (std.math.isNan(v)) return F32_CANON_NAN;
+    return v;
+}
+
+inline fn copySignF64(mag: f64, sign_src: f64) f64 {
+    const mb: u64 = @bitCast(mag);
+    const sb: u64 = @bitCast(sign_src);
+    return @bitCast((mb & F64_ABS_MASK) | (sb & F64_SIGN_MASK));
+}
+
+inline fn isNegSignF64(x: f64) bool {
+    const bits: u64 = @bitCast(x);
+    return (bits & F64_SIGN_MASK) != 0;
+}
+
+/// Pure-software IEEE-754 `x * 2^n` scaling with exact subnormal, overflow, and underflow handling.
+fn ldexpF64(x_in: f64, n_in: i32) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(x_in)) return F64_CANON_NAN;
+    if (x_in == 0.0 or std.math.isInf(x_in) or n_in == 0) return x_in;
+    var x = x_in;
+    var n: i64 = n_in;
+    if (n > 2099) return copySignF64(F64_POS_INF, x);
+    if (n < -2099) return copySignF64(0.0, x);
+    while (n > 512) {
+        x = x * TWO_512;
+        n -= 512;
+    }
+    while (n < -512) {
+        x = x * TWO_M512;
+        n += 512;
+    }
+    const scale_bits: u64 = @as(u64, @intCast(n + 1023)) << 52;
+    const scale: f64 = @bitCast(scale_bits);
+    return x * scale;
+}
+
+/// Exact 0-ULP IEEE-754 binary64 `sqrt` via pure integer restoring `u128` square root.
+/// Zero reliance on `@sqrt` or host `libm`; guarantees bit-exact IEEE-754 rounding.
+pub fn detSqrtF64(x: f64) f64 {
+    if (std.math.isNan(x)) return F64_CANON_NAN;
+    const bits: u64 = @bitCast(x);
+    if ((bits & F64_ABS_MASK) == 0) return x;
+    if ((bits & F64_SIGN_MASK) != 0) return F64_CANON_NAN;
+    if (bits == F64_INF_POS_BITS) return x;
+
+    const raw_exp: u32 = @intCast((bits >> 52) & 0x7FF);
+    const frac: u64 = bits & F64_MANT_MASK;
+    var m: u64 = undefined;
+    var e: i32 = undefined;
+    if (raw_exp == 0) {
+        const shift: u6 = @intCast(@clz(frac) - 11);
+        m = frac << shift;
+        e = -1022 - @as(i32, shift);
+    } else {
+        m = (@as(u64, 1) << 52) | frac;
+        e = @as(i32, @intCast(raw_exp)) - 1023;
+    }
+    if ((e & 1) != 0) {
+        m <<= 1;
+        e -= 1;
+    }
+    const e_out: i32 = @divExact(e, 2);
+    const scaled: u128 = @as(u128, m) << 54;
+    const q: u64 = std.math.sqrt(scaled);
+    const sig: u64 = (q + 1) >> 1;
+    const biased: u64 = @intCast(e_out + 1023);
+    return @bitCast((biased << 52) | (sig & F64_MANT_MASK));
+}
+
+/// Exact 0-ULP IEEE-754 binary32 `sqrt` via pure integer restoring `u64` square root.
+pub fn detSqrtF32(x: f32) f32 {
+    if (std.math.isNan(x)) return F32_CANON_NAN;
+    const bits: u32 = @bitCast(x);
+    if ((bits & F32_ABS_MASK) == 0) return x;
+    if ((bits & F32_SIGN_MASK) != 0) return F32_CANON_NAN;
+    if (bits == F32_INF_POS_BITS) return x;
+
+    const raw_exp: u32 = (bits >> 23) & 0xFF;
+    const frac: u32 = bits & F32_MANT_MASK;
+    var m: u64 = undefined;
+    var e: i32 = undefined;
+    if (raw_exp == 0) {
+        const shift: u5 = @intCast(@clz(frac) - 8);
+        m = @as(u64, frac) << shift;
+        e = -126 - @as(i32, shift);
+    } else {
+        m = (@as(u64, 1) << 23) | @as(u64, frac);
+        e = @as(i32, @intCast(raw_exp)) - 127;
+    }
+    if ((e & 1) != 0) {
+        m <<= 1;
+        e -= 1;
+    }
+    const e_out: i32 = @divExact(e, 2);
+    const scaled: u64 = m << 25;
+    const q: u32 = std.math.sqrt(scaled);
+    const sig: u32 = (q + 1) >> 1;
+    const biased: u32 = @intCast(e_out + 127);
+    return @bitCast((biased << 23) | (sig & F32_MANT_MASK));
+}
+
+const Pio2Reduction = struct {
+    quad: u2,
+    y0: f64,
+    y1: f64,
+};
+
+/// Exact Payne-Hanek reduction of `|x| >= 2^19 * pi/2` modulo `pi/2` using `TWO_OVER_PI_U32`.
+fn remPio2Large(abs_x: f64) Pio2Reduction {
+    @setFloatMode(.strict);
+    const bits: u64 = @bitCast(abs_x);
+    const e: i32 = @as(i32, @intCast((bits >> 52) & 0x7FF)) - 1023;
+    const m: u64 = (@as(u64, 1) << 52) | (bits & F64_MANT_MASK);
+    const p: i32 = e - 52; // x = m * 2^p
+
+    // Accumulate 9 consecutive 32-bit words into 192-bit fixed-point `[2 int bits | 190 frac bits]`.
+    // Binary point sits at bit 190 (bit 62 of `acc_hi`), so `acc_hi >> 62` is `quad (mod 4)`.
+    var acc_hi: u64 = 0;
+    var acc_mid: u64 = 0;
+    var acc_lo: u64 = 0;
+
+    const k_start: usize = if (p > 2) @intCast(@divTrunc(p - 2, 32)) else 0;
+    const k_end: usize = @min(TWO_OVER_PI_U32.len, k_start + 9);
+    var k: usize = k_start;
+    while (k < k_end) : (k += 1) {
+        const prod: u128 = @as(u128, m) * @as(u128, TWO_OVER_PI_U32[k]);
+        const s: i32 = 190 + p - @as(i32, @intCast(32 * (k + 1)));
+        if (s >= 192 or s <= -128) continue;
+
+        var c_hi: u64 = 0;
+        var c_mid: u64 = 0;
+        var c_lo: u64 = 0;
+        if (s >= 128) {
+            const sh: u6 = @intCast(s - 128);
+            c_hi = @as(u64, @truncate(prod)) << sh;
+        } else if (s >= 64) {
+            const sh: u7 = @intCast(s - 64);
+            const v_mid_hi = prod << sh;
+            c_mid = @truncate(v_mid_hi);
+            c_hi = @truncate(v_mid_hi >> 64);
+        } else if (s >= 0) {
+            const sh: u7 = @intCast(s);
+            const low128 = prod << sh;
+            c_lo = @truncate(low128);
+            c_mid = @truncate(low128 >> 64);
+            if (sh > 0) {
+                const inv_sh: u7 = @intCast(@as(u8, 128) - @as(u8, sh));
+                c_hi = @truncate(prod >> inv_sh);
+            }
+        } else {
+            const rsh: u7 = @intCast(-s);
+            const shifted = prod >> rsh;
+            c_lo = @truncate(shifted);
+            c_mid = @truncate(shifted >> 64);
+        }
+
+        const r0 = @addWithOverflow(acc_lo, c_lo);
+        acc_lo = r0[0];
+        const r1a = @addWithOverflow(acc_mid, c_mid);
+        const r1b = @addWithOverflow(r1a[0], @as(u64, r0[1]));
+        acc_mid = r1b[0];
+        acc_hi = acc_hi +% c_hi +% @as(u64, r1a[1]) +% @as(u64, r1b[1]);
+    }
+
+    // Round to nearest integer quadrant: add 0.5 (= bit 61 of `acc_hi`).
+    const rounded_hi = acc_hi +% (@as(u64, 1) << 61);
+    const quad: u2 = @truncate(rounded_hi >> 62);
+
+    // Extract signed fraction in `[-0.5, 0.5)` from `acc_hi[61:0] : acc_mid[63:0]`.
+    const frac_u128: u128 = (@as(u128, acc_hi & ((@as(u64, 1) << 62) - 1)) << 64) | @as(u128, acc_mid);
+    const neg_frac = (acc_hi & (@as(u64, 1) << 61)) != 0;
+    const mag_u128: u128 = if (neg_frac)
+        ((@as(u128, 1) << 126) - frac_u128)
+    else
+        frac_u128;
+
+    if (mag_u128 == 0) return .{ .quad = quad, .y0 = 0.0, .y1 = 0.0 };
+
+    // Split `mag_u128 * 2^-126` into three <= 52-bit chunks (100% exact `f64` conversion!)
+    const top52: u64 = @truncate(mag_u128 >> 74);
+    const mid52: u64 = @truncate((mag_u128 >> 22) & ((@as(u128, 1) << 52) - 1));
+    const bot22: u64 = @truncate(mag_u128 & ((@as(u128, 1) << 22) - 1));
+    const scale_top: f64 = @bitCast(@as(u64, 1023 - 52) << 52); // 2^-52
+    const scale_mid: f64 = @bitCast(@as(u64, 1023 - 104) << 52); // 2^-104
+    const scale_bot: f64 = @bitCast(@as(u64, 1023 - 126) << 52); // 2^-126
+    const r_hi: f64 = @as(f64, @floatFromInt(top52)) * scale_top;
+    const r_mid: f64 = @as(f64, @floatFromInt(mid52)) * scale_mid;
+    const r_lo: f64 = @as(f64, @floatFromInt(bot22)) * scale_bot;
+    const sub_lo = r_mid + r_lo;
+    const f_sum = r_hi + sub_lo;
+    const f_err = (r_hi - f_sum) + sub_lo;
+    const s_hi = if (neg_frac) -f_sum else f_sum;
+    const s_lo = if (neg_frac) -f_err else f_err;
+
+    const p0 = s_hi * PIO2_HI;
+    const p1 = s_hi * PIO2_LO + s_lo * PIO2_HI;
+    const y0 = p0 + p1;
+    const y1 = (p0 - y0) + p1;
+    return .{ .quad = quad, .y0 = y0, .y1 = y1 };
+}
+
+/// Cody-Waite + Payne-Hanek range reduction of finite `x` into `x = n*(pi/2) + (y0 + y1)` with `|y0| <= pi/4`.
+fn remPio2(x: f64) Pio2Reduction {
+    @setFloatMode(.strict);
+    const neg = isNegSignF64(x);
+    const ax = @abs(x);
+    if (ax <= PIO4_HI) {
+        return .{ .quad = 0, .y0 = x, .y1 = 0.0 };
+    }
+    var red: Pio2Reduction = undefined;
+    if (ax <= 823549.664) {
+        const fn_val = @floor(ax * INV_PIO2 + 0.5);
+        const n: i32 = @intFromFloat(fn_val);
+        var r = ax - fn_val * PIO2_1;
+        var w = fn_val * PIO2_1T;
+        var y0 = r - w;
+        var y1 = (r - y0) - w;
+        // Second stage if large cancellation occurred
+        if (@abs(y0) < 0.0625) {
+            const t = r;
+            w = fn_val * PIO2_2;
+            r = t - w;
+            w = fn_val * PIO2_2T - ((t - r) - w);
+            y0 = r - w;
+            y1 = (r - y0) - w;
+            if (@abs(y0) < 1.0e-9) {
+                const t2 = r;
+                w = fn_val * PIO2_3;
+                r = t2 - w;
+                w = fn_val * PIO2_3T - ((t2 - r) - w);
+                y0 = r - w;
+                y1 = (r - y0) - w;
+            }
+        }
+        red = .{ .quad = @truncate(@as(u32, @bitCast(n))), .y0 = y0, .y1 = y1 };
+    } else {
+        red = remPio2Large(ax);
+    }
+    if (neg) {
+        const q_neg: u2 = @truncate((4 - @as(u3, red.quad)) & 3);
+        return .{ .quad = q_neg, .y0 = -red.y0, .y1 = -red.y1 };
+    }
+    return red;
+}
+
+/// fdlibm degree-13 minimax kernel `sin(x + y)` on `|x| <= pi/4`.
+fn kernelSin(x: f64, y: f64) f64 {
+    @setFloatMode(.strict);
+    const S1: f64 = @bitCast(@as(u64, 0xbfc5555555555549));
+    const S2: f64 = @bitCast(@as(u64, 0x3f8111111110f8a6));
+    const S3: f64 = @bitCast(@as(u64, 0xbf2a01a019c161d5));
+    const S4: f64 = @bitCast(@as(u64, 0x3ec71de357b1fe7d));
+    const S5: f64 = @bitCast(@as(u64, 0xbe5ae5e68a2b9ceb));
+    const S6: f64 = @bitCast(@as(u64, 0x3de5d93a5acfd57c));
+    const z = x * x;
+    const v = z * x;
+    const r = S2 + z * (S3 + z * (S4 + z * (S5 + z * S6)));
+    return x - ((z * (0.5 * y - v * r) - y) - v * S1);
+}
+
+/// fdlibm degree-14 minimax kernel `cos(x + y)` on `|x| <= pi/4`.
+fn kernelCos(x: f64, y: f64) f64 {
+    @setFloatMode(.strict);
+    const C1: f64 = @bitCast(@as(u64, 0x3fa555555555554c));
+    const C2: f64 = @bitCast(@as(u64, 0xbf56c16c16c15177));
+    const C3: f64 = @bitCast(@as(u64, 0x3efa01a019cb1590));
+    const C4: f64 = @bitCast(@as(u64, 0xbe927e4f809c52ad));
+    const C5: f64 = @bitCast(@as(u64, 0x3e21ee9ebdb4b1c4));
+    const C6: f64 = @bitCast(@as(u64, 0xbda8fae9be8838d4));
+    const z = x * x;
+    const r = z * (C1 + z * (C2 + z * (C3 + z * (C4 + z * (C5 + z * C6)))));
+    const hz = 0.5 * z;
+    const w = 1.0 - hz;
+    return w + (((1.0 - w) - hz) + (z * r - x * y));
+}
+
+pub fn detSinF64(x: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(x) or std.math.isInf(x)) return @bitCast(@as(u64, CANON_NAN_F64_BITS));
+    if (x == 0.0) return x;
+    const r = remPio2(x);
+    return switch (r.quad) {
+        0 => kernelSin(r.y0, r.y1),
+        1 => kernelCos(r.y0, r.y1),
+        2 => -kernelSin(r.y0, r.y1),
+        3 => -kernelCos(r.y0, r.y1),
+    };
+}
+
+pub fn detCosF64(x: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(x) or std.math.isInf(x)) return @bitCast(@as(u64, CANON_NAN_F64_BITS));
+    if (x == 0.0) return 1.0;
+    const r = remPio2(x);
+    return switch (r.quad) {
+        0 => kernelCos(r.y0, r.y1),
+        1 => -kernelSin(r.y0, r.y1),
+        2 => -kernelCos(r.y0, r.y1),
+        3 => kernelSin(r.y0, r.y1),
+    };
+}
+
+pub fn detTanF64(x: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(x) or std.math.isInf(x)) return @bitCast(@as(u64, CANON_NAN_F64_BITS));
+    if (x == 0.0) return x;
+    const r = remPio2(x);
+    const s = kernelSin(r.y0, r.y1);
+    const c = kernelCos(r.y0, r.y1);
+    return if ((r.quad & 1) == 0) canonF64Val(s / c) else canonF64Val(-c / s);
+}
+
+/// fdlibm 5-interval minimax `atan(x)` accurate to `< 0.7 ULP` across all finite `f64`.
+pub fn detAtanF64(x: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(x)) return @bitCast(@as(u64, CANON_NAN_F64_BITS));
+    if (x == 0.0) return x;
+    const neg = isNegSignF64(x);
+    const ax = @abs(x);
+    if (std.math.isInf(ax) or ax >= 1.8014398509481984e16) {
+        return if (neg) -(PIO2_HI + PIO2_LO) else (PIO2_HI + PIO2_LO);
+    }
+
+    const ATAN_HI = [4]f64{
+        @bitCast(@as(u64, 0x3fddac670561bb4f)), // atan(0.5) hi
+        @bitCast(@as(u64, 0x3fe921fb54442d18)), // atan(1.0) hi
+        @bitCast(@as(u64, 0x3fef730bd281f69b)), // atan(1.5) hi
+        @bitCast(@as(u64, 0x3ff921fb54442d18)), // atan(inf) hi = pi/2
+    };
+    const ATAN_LO = [4]f64{
+        @bitCast(@as(u64, 0x3c7a2b7f222f65e2)),
+        @bitCast(@as(u64, 0x3c81a62633145c07)),
+        @bitCast(@as(u64, 0x3c7007887af0cbbd)),
+        @bitCast(@as(u64, 0x3c91a62633145c07)),
+    };
+
+    const AT0: f64 = @bitCast(@as(u64, 0x3fd555555555550d));
+    const AT1: f64 = @bitCast(@as(u64, 0xbfc999999998ebc4));
+    const AT2: f64 = @bitCast(@as(u64, 0x3fc24924920083ff));
+    const AT3: f64 = @bitCast(@as(u64, 0xbfbc71c6fe231671));
+    const AT4: f64 = @bitCast(@as(u64, 0x3fb745cdc54c206e));
+    const AT5: f64 = @bitCast(@as(u64, 0xbfb3b0f2af749a6d));
+    const AT6: f64 = @bitCast(@as(u64, 0x3fb10d66a0d03d51));
+    const AT7: f64 = @bitCast(@as(u64, 0xbfadde2d52defd9a));
+    const AT8: f64 = @bitCast(@as(u64, 0x3fa97b4b24760deb));
+    const AT9: f64 = @bitCast(@as(u64, 0xbfa2b4442c6a6c2f));
+    const AT10: f64 = @bitCast(@as(u64, 0x3f90ad3ae322da11));
+
+    var id: i32 = -1;
+    var t: f64 = ax;
+    if (ax < 0.4375) {
+        if (ax < 3.725290298461914e-9) return x;
+        id = -1;
+    } else if (ax < 0.6875) {
+        id = 0;
+        t = (2.0 * ax - 1.0) / (2.0 + ax);
+    } else if (ax < 1.1875) {
+        id = 1;
+        t = (ax - 1.0) / (ax + 1.0);
+    } else if (ax < 2.4375) {
+        id = 2;
+        t = (ax - 1.5) / (1.0 + 1.5 * ax);
+    } else {
+        id = 3;
+        t = -1.0 / ax;
+    }
+
+    const z = t * t;
+    const w = z * z;
+    const s1 = z * (AT0 + w * (AT2 + w * (AT4 + w * (AT6 + w * (AT8 + w * AT10)))));
+    const s2 = w * (AT1 + w * (AT3 + w * (AT5 + w * (AT7 + w * AT9))));
+    const res = if (id < 0)
+        t - t * (s1 + s2)
+    else blk: {
+        const uid: usize = @intCast(id);
+        break :blk ATAN_HI[uid] - ((t * (s1 + s2) - ATAN_LO[uid]) - t);
+    };
+    return if (neg) -res else res;
+}
+
+/// Exact ECMA-262 / IEEE-754 `atan2(y, x)` built over pure-software `detAtanF64`.
+pub fn detAtan2F64(y: f64, x: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(y) or std.math.isNan(x)) return @bitCast(@as(u64, CANON_NAN_F64_BITS));
+    const y_neg = isNegSignF64(y);
+    const x_neg = isNegSignF64(x);
+    const y_inf = std.math.isInf(y);
+    const x_inf = std.math.isInf(x);
+
+    if (x == 1.0) return detAtanF64(y);
+    if (y == 0.0) {
+        if (!x_neg) return y;
+        return if (y_neg) -(PI_HI + PI_LO) else (PI_HI + PI_LO);
+    }
+    if (x == 0.0) {
+        return if (y_neg) -(PIO2_HI + PIO2_LO) else (PIO2_HI + PIO2_LO);
+    }
+    if (x_inf) {
+        if (y_inf) {
+            const p34 = 3.0 * PIO4_HI;
+            const p14 = PIO4_HI;
+            if (x_neg) return if (y_neg) -p34 else p34;
+            return if (y_neg) -p14 else p14;
+        }
+        if (x_neg) return if (y_neg) -(PI_HI + PI_LO) else (PI_HI + PI_LO);
+        return if (y_neg) -0.0 else 0.0;
+    }
+    if (y_inf) {
+        return if (y_neg) -(PIO2_HI + PIO2_LO) else (PIO2_HI + PIO2_LO);
+    }
+
+    const q = @abs(y / x);
+    const z = if (std.math.isInf(q)) (PIO2_HI + PIO2_LO) else detAtanF64(q);
+    if (!x_neg) {
+        return if (y_neg) -z else z;
+    }
+    const pi_sub = PI_HI - (z - PI_LO);
+    return if (y_neg) -pi_sub else pi_sub;
+}
+
+/// Rational minimax approximation `R(z) = P(z)/Q(z)` for `asin`/`acos` on `z in [0, 0.25]`.
+fn asinRational(z: f64) f64 {
+    @setFloatMode(.strict);
+    const PS0: f64 = @bitCast(@as(u64, 0x3fc5555555555555));
+    const PS1: f64 = @bitCast(@as(u64, 0xbfd4d61203eb6f7d));
+    const PS2: f64 = @bitCast(@as(u64, 0x3fc9c1550e884455));
+    const PS3: f64 = @bitCast(@as(u64, 0xbfa48228b5688f3b));
+    const PS4: f64 = @bitCast(@as(u64, 0x3f49efe07501b288));
+    const PS5: f64 = @bitCast(@as(u64, 0x3f023de10dfdf709));
+    const QS1: f64 = @bitCast(@as(u64, 0xc0033a271c8a2d4b));
+    const QS2: f64 = @bitCast(@as(u64, 0x40002ae59c598ac8));
+    const QS3: f64 = @bitCast(@as(u64, 0xbfe6066c1b8d0159));
+    const QS4: f64 = @bitCast(@as(u64, 0x3fb3b8c5b12e9282));
+    const p = z * (PS0 + z * (PS1 + z * (PS2 + z * (PS3 + z * (PS4 + z * PS5)))));
+    const q = 1.0 + z * (QS1 + z * (QS2 + z * (QS3 + z * QS4)));
+    return p / q;
+}
+
+pub fn detAsinF64(x: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(x)) return @bitCast(@as(u64, CANON_NAN_F64_BITS));
+    const ax = @abs(x);
+    if (ax > 1.0) return @bitCast(@as(u64, CANON_NAN_F64_BITS));
+    if (ax == 0.0) return x;
+    if (ax == 1.0) return if (isNegSignF64(x)) -(PIO2_HI + PIO2_LO) else (PIO2_HI + PIO2_LO);
+    if (ax < 0.5) {
+        if (ax < 7.450580596923828e-9) return x;
+        const z = ax * ax;
+        const w = asinRational(z);
+        return x + x * w;
+    }
+    const w = 1.0 - ax;
+    const t = w * 0.5;
+    const s = detSqrtF64(t);
+    const r = asinRational(t);
+    const res = PIO2_HI - (2.0 * (s + s * r) - PIO2_LO);
+    return if (isNegSignF64(x)) -res else res;
+}
+
+pub fn detAcosF64(x: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(x)) return @bitCast(@as(u64, CANON_NAN_F64_BITS));
+    const ax = @abs(x);
+    if (ax > 1.0) return @bitCast(@as(u64, CANON_NAN_F64_BITS));
+    if (x == 1.0) return 0.0;
+    if (x == -1.0) return PI_HI + PI_LO;
+    if (ax < 0.5) {
+        if (ax < 7.450580596923828e-9) return PIO2_HI + PIO2_LO;
+        const z = x * x;
+        const r = asinRational(z);
+        return PIO2_HI - (x - (PIO2_LO - x * r));
+    }
+    if (x < 0.0) {
+        const z = (1.0 + x) * 0.5;
+        const s = detSqrtF64(z);
+        const r = asinRational(z);
+        return PI_HI - 2.0 * (s + (s * r - 0.5 * PI_LO));
+    }
+    const z = (1.0 - x) * 0.5;
+    const s = detSqrtF64(z);
+    const df: f64 = @bitCast(@as(u64, @bitCast(s)) & 0xFFFF_FFFF_0000_0000);
+    const c = (z - df * df) / (s + df);
+    const r = asinRational(z);
+    return 2.0 * (df + (s * r + c));
+}
+
+/// Shared fdlibm degree-5 Pade rational `exp(r_hi - r_lo) * 2^k` kernel.
+fn expKernel(r_hi: f64, r_lo: f64, k: i32) f64 {
+    @setFloatMode(.strict);
+    const P1: f64 = @bitCast(@as(u64, 0x3fc555555555553e));
+    const P2: f64 = @bitCast(@as(u64, 0xbf66c16c16bebd93));
+    const P3: f64 = @bitCast(@as(u64, 0x3f11566aaf25de2c));
+    const P4: f64 = @bitCast(@as(u64, 0xbebbbd41c5d26bf1));
+    const P5: f64 = @bitCast(@as(u64, 0x3e66376972bea4d0));
+    const r = r_hi - r_lo;
+    const t = r * r;
+    const c = r - t * (P1 + t * (P2 + t * (P3 + t * (P4 + t * P5))));
+    const y = 1.0 - ((r_lo - (r * c) / (2.0 - c)) - r_hi);
+    return ldexpF64(y, k);
+}
+
+/// fdlibm degree-5 Pade rational `exp(x)` accurate to `< 0.7 ULP` across all `f64`.
+pub fn detExpF64(x: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(x)) return F64_CANON_NAN;
+    if (std.math.isPositiveInf(x)) return x;
+    if (std.math.isNegativeInf(x)) return 0.0;
+    if (x == 0.0) return 1.0;
+    if (x > 709.78271289338397) return F64_POS_INF;
+    if (x < -745.13321910194122) return 0.0;
+    const k_f = @floor(x * INV_LN2 + 0.5);
+    const k: i32 = @intFromFloat(k_f);
+    return expKernel(x - k_f * LN2_HI, k_f * LN2_LO, k);
+}
+
+/// Doubled-precision `(hi, lo)` natural logarithm of finite `x > 0` for `detLogF64` and `detPowF64`.
+fn logHiLo(x_in: f64) struct { hi: f64, lo: f64 } {
+    @setFloatMode(.strict);
+    var x = x_in;
+    var k: i32 = 0;
+    var bits: u64 = @bitCast(x);
+    if ((bits >> 52) == 0) {
+        x = x * TWO_54;
+        k = -54;
+        bits = @bitCast(x);
+    }
+    const raw_exp: i32 = @intCast((bits >> 52) & 0x7FF);
+    k += raw_exp - 1023;
+    var frac_bits: u64 = (bits & F64_MANT_MASK) | (@as(u64, 1023) << 52);
+    if ((frac_bits & F64_MANT_MASK) > 0x0006a09e667f3bcd) {
+        k += 1;
+        frac_bits = (bits & F64_MANT_MASK) | (@as(u64, 1022) << 52);
+    }
+    const m: f64 = @bitCast(frac_bits);
+    const f = m - 1.0;
+
+    const LG1: f64 = @bitCast(@as(u64, 0x3fe5555555555593));
+    const LG2: f64 = @bitCast(@as(u64, 0x3fd999999997fa04));
+    const LG3: f64 = @bitCast(@as(u64, 0x3fd2492494229359));
+    const LG4: f64 = @bitCast(@as(u64, 0x3fcc71c51d8e78af));
+    const LG5: f64 = @bitCast(@as(u64, 0x3fc7466496cb03de));
+    const LG6: f64 = @bitCast(@as(u64, 0x3fc39a09d078c69f));
+    const LG7: f64 = @bitCast(@as(u64, 0x3fc2f112df3e5244));
+
+    const s = f / (2.0 + f);
+    const z = s * s;
+    const w = z * z;
+    const r = z * (LG1 + w * (LG3 + w * (LG5 + w * LG7))) + w * (LG2 + w * (LG4 + w * LG6));
+    const hfsq = 0.5 * f * f;
+    const dk: f64 = @floatFromInt(k);
+    const a = dk * LN2_HI;
+    const b_hi = f - hfsq;
+    const b_lo = (f - b_hi) - hfsq + s * (hfsq + r) + dk * LN2_LO;
+    const sum_hi = a + b_hi;
+    const err = if (@abs(a) >= @abs(b_hi)) (a - sum_hi) + b_hi else (b_hi - sum_hi) + a;
+    const lo = err + b_lo;
+    const hi = sum_hi + lo;
+    return .{ .hi = hi, .lo = (sum_hi - hi) + lo };
+}
+
+/// fdlibm minimax `log(x)` accurate to `< 0.7 ULP` across all positive normal & subnormal `f64`.
+pub fn detLogF64(x_in: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(x_in)) return F64_CANON_NAN;
+    if (x_in == 0.0) return F64_NEG_INF;
+    if (x_in < 0.0) return F64_CANON_NAN;
+    if (std.math.isPositiveInf(x_in)) return x_in;
+    if (x_in == 1.0) return 0.0;
+    return logHiLo(x_in).hi;
+}
+
+fn isOddIntegerF64(y: f64) bool {
+    @setFloatMode(.strict);
+    const ay = @abs(y);
+    if (!std.math.isFinite(ay) or @trunc(ay) != ay) return false;
+    if (ay >= 9007199254740992.0) return false;
+    const yi: u64 = @intFromFloat(ay);
+    return (yi & 1) == 1;
+}
+
+/// Pure-software ECMA-262 / IEEE-754 `pow(x, y)` with exact special cases and hi+lo exponentiation.
+pub fn detPowF64(x: f64, y: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(y)) return F64_CANON_NAN;
+    if (y == 0.0) return 1.0;
+    if (std.math.isNan(x)) return F64_CANON_NAN;
+    if (y == 1.0) return x;
+    if (y == 2.0) return canonF64Val(x * x);
+    if (y == 0.5) {
+        if (x == 0.0) return 0.0;
+        if (std.math.isNegativeInf(x)) return F64_POS_INF;
+        return detSqrtF64(x);
+    }
+
+    const ax = @abs(x);
+    const y_odd = isOddIntegerF64(y);
+    const y_int = std.math.isFinite(y) and @trunc(y) == y;
+
+    if (std.math.isInf(y)) {
+        if (ax == 1.0) return F64_CANON_NAN;
+        if (y > 0.0) return if (ax > 1.0) F64_POS_INF else 0.0;
+        return if (ax > 1.0) 0.0 else F64_POS_INF;
+    }
+    if (x == 0.0) {
+        const neg_res = isNegSignF64(x) and y_odd;
+        if (y > 0.0) return if (neg_res) -0.0 else 0.0;
+        return if (neg_res) F64_NEG_INF else F64_POS_INF;
+    }
+    if (std.math.isInf(x)) {
+        const neg_res = (x < 0.0) and y_odd;
+        if (y > 0.0) return if (neg_res) F64_NEG_INF else F64_POS_INF;
+        return if (neg_res) -0.0 else 0.0;
+    }
+    if (x == 1.0) return 1.0;
+    if (x == -1.0) {
+        if (!y_int) return F64_CANON_NAN;
+        return if (y_odd) -1.0 else 1.0;
+    }
+    if (x < 0.0 and !y_int) return F64_CANON_NAN;
+
+    if (y_int and @abs(y) <= 64.0) {
+        const neg_exp = y < 0.0;
+        var n: u32 = @intFromFloat(@abs(y));
+        var base = x;
+        var acc: f64 = 1.0;
+        while (n > 0) : (n >>= 1) {
+            if ((n & 1) != 0) acc = acc * base;
+            if (n > 1) base = base * base;
+        }
+        return canonF64Val(if (neg_exp) 1.0 / acc else acc);
+    }
+
+    const sign_neg = (x < 0.0) and y_odd;
+    const lg = logHiLo(ax);
+    const y_hi: f64 = @bitCast(@as(u64, @bitCast(y)) & 0xFFFF_FFFF_F800_0000);
+    const y_lo = y - y_hi;
+    const lh_hi: f64 = @bitCast(@as(u64, @bitCast(lg.hi)) & 0xFFFF_FFFF_F800_0000);
+    const lh_lo = lg.hi - lh_hi;
+    const p_hi = y_hi * lh_hi;
+    const p_lo = y_hi * lh_lo + y_lo * lg.hi + y * lg.lo;
+    const total = p_hi + p_lo;
+
+    var mag: f64 = undefined;
+    if (total > 709.78271289338397) {
+        mag = F64_POS_INF;
+    } else if (total < -745.13321910194122) {
+        mag = 0.0;
+    } else {
+        const k_f = @floor(total * INV_LN2 + 0.5);
+        const k: i32 = @intFromFloat(k_f);
+        mag = expKernel((p_hi - k_f * LN2_HI) + p_lo, k_f * LN2_LO, k);
+    }
+    return if (sign_neg) -mag else mag;
+}
+
+/// Pure-software deterministic IEEE-754 `cbrt(x)` via exponent/bit seed + 3 Halley steps (`< 0.7 ULP`).
+pub fn detCbrtF64(x: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isNan(x)) return F64_CANON_NAN;
+    if (x == 0.0 or std.math.isInf(x)) return x;
+
+    const neg = isNegSignF64(x);
+    var ax = @abs(x);
+    var scale_out: i32 = 0;
+    const raw_exp: u32 = @intCast((@as(u64, @bitCast(ax)) >> 52) & 0x7FF);
+    if (raw_exp == 0) {
+        ax = ax * TWO_54;
+        scale_out = -18;
+    } else if (raw_exp > 1900) {
+        ax = ldexpF64(ax, -54);
+        scale_out = 18;
+    }
+
+    const hx: u32 = @intCast((@as(u64, @bitCast(ax)) >> 32) & 0x7FFF_FFFF);
+    const seed_hx: u32 = hx / 3 + 0x2a9f7893;
+    var t: f64 = @bitCast(@as(u64, seed_hx) << 32);
+
+    var iter: usize = 0;
+    while (iter < 3) : (iter += 1) {
+        const t3 = t * t * t;
+        t = t * ((t3 + 2.0 * ax) / (2.0 * t3 + ax));
+    }
+    // Final residual Newton step eliminates ratio-rounding bias (exact on perfect cubes).
+    t = t - (t * t * t - ax) / (3.0 * t * t);
+    const res = if (scale_out != 0) ldexpF64(t, scale_out) else t;
+    return if (neg) -res else res;
+}
+
+/// Pure-software overflow/underflow-safe IEEE-754 `hypot(x, y)` over exact `detSqrtF64`.
+pub fn detHypotF64(x: f64, y: f64) f64 {
+    @setFloatMode(.strict);
+    if (std.math.isInf(x) or std.math.isInf(y)) return F64_POS_INF;
+    if (std.math.isNan(x) or std.math.isNan(y)) return F64_CANON_NAN;
+    var a = @abs(x);
+    var b = @abs(y);
+    if (a < b) {
+        const tmp = a;
+        a = b;
+        b = tmp;
+    }
+    if (a == 0.0) return 0.0;
+    const exp_a: i32 = @as(i32, @intCast((@as(u64, @bitCast(a)) >> 52) & 0x7FF)) - 1023;
+    var scale: i32 = 0;
+    if (exp_a > 500) {
+        scale = 600;
+        a = ldexpF64(a, -600);
+        b = ldexpF64(b, -600);
+    } else if (exp_a < -500) {
+        scale = -600;
+        a = ldexpF64(a, 600);
+        b = ldexpF64(b, 600);
+    }
+    const w = detSqrtF64(a * a + b * b);
+    return if (scale != 0) ldexpF64(w, scale) else w;
+}
+
+// ============================================================================
+// Pure-Software Deterministic `f32` Wrappers (Canonical Quiet NaN guaranteed)
+// ============================================================================
+pub fn detSinF32(x: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detSinF64(@as(f64, x))));
+}
+pub fn detCosF32(x: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detCosF64(@as(f64, x))));
+}
+pub fn detTanF32(x: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detTanF64(@as(f64, x))));
+}
+pub fn detAsinF32(x: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detAsinF64(@as(f64, x))));
+}
+pub fn detAcosF32(x: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detAcosF64(@as(f64, x))));
+}
+pub fn detAtanF32(x: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detAtanF64(@as(f64, x))));
+}
+pub fn detAtan2F32(y: f32, x: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detAtan2F64(@as(f64, y), @as(f64, x))));
+}
+pub fn detExpF32(x: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detExpF64(@as(f64, x))));
+}
+pub fn detLogF32(x: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detLogF64(@as(f64, x))));
+}
+pub fn detPowF32(x: f32, y: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detPowF64(@as(f64, x), @as(f64, y))));
+}
+pub fn detCbrtF32(x: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detCbrtF64(@as(f64, x))));
+}
+pub fn detHypotF32(x: f32, y: f32) f32 {
+    @setFloatMode(.strict);
+    return canonF32Val(@floatCast(detHypotF64(@as(f64, x), @as(f64, y))));
+}
