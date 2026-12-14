@@ -190,7 +190,8 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
     else emitClampArrIndex(st, stRaw, e->args[0]->type, len, zero, sp);
     if (enRaw == 0xFFFF) emit(OP_MOV, en, len, 0, 0, sp);
     else emitClampArrIndex(en, enRaw, e->args[1]->type, len, len, sp);
-    int32_t resArrFlag = (unwrapArrayElemType(e->type) == "u8" || arrElemTy == "u8") ? 1 : 0;
+    std::string resElemTy = !e->type.empty() ? unwrapArrayElemType(e->type) : arrElemTy;
+    int32_t resArrFlag = (resElemTy == "u8") ? 1 : 0;
     emit(OP_ARRAY_NEW, dst, 0, 0, resArrFlag, sp);
     uint32_t hdrPc = curPc();
     emit(OP_FUEL, 0, 2, 0, 0, sp);
@@ -204,7 +205,8 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
     patchJump(brExit, curPc());
     nextReg = mark;
   } else if (e->op == "concat") {
-    int32_t resArrFlag = (unwrapArrayElemType(e->type) == "u8" || arrElemTy == "u8") ? 1 : 0;
+    std::string resElemTy = !e->type.empty() ? unwrapArrayElemType(e->type) : arrElemTy;
+    int32_t resArrFlag = (resElemTy == "u8") ? 1 : 0;
     emit(OP_ARRAY_NEW, dst, 0, 0, resArrFlag, sp);
     emitArrayCopyInto(dst, arr, sp);
     auto emitAppendConcatItem = [&](uint16_t itemReg, llvm::StringRef itemTy) {
@@ -553,7 +555,8 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
     emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
     emit(OP_CONST_I32, zero, 0, 0, 0, sp);
     emit(OP_CONST_I32, one, 0, 0, 1, sp);
-    int32_t resArrFlag = (unwrapArrayElemType(e->type) == "u8" || arrElemTy == "u8") ? 1 : 0;
+    std::string resElemTy = !e->type.empty() ? unwrapArrayElemType(e->type) : arrElemTy;
+    int32_t resArrFlag = (resElemTy == "u8") ? 1 : 0;
     emit(OP_ARRAY_NEW, dst, 0, 0, resArrFlag, sp);
     if (e->args.empty()) {
       emit(OP_MOV, startReg, len, 0, 0, sp);

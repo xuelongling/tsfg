@@ -599,11 +599,11 @@ fn recordVmTrapOutcome(
 ) void {
     const had_inner_frames = aot_state.last_trap_frame_count > 0;
     if (!had_inner_frames) {
-        const top_fn_idx = if (out.fail_fn_idx < default_mod.functions.len) out.fail_fn_idx else entry_fn_idx;
         const top_mod: *const bytecode.VerifiedModule = if (out.trap_frame_count > 0 and out.trap_frames[0].mod != null)
             out.trap_frames[0].mod.?
         else
             default_mod;
+        const top_fn_idx = if (out.fail_fn_idx < top_mod.functions.len) out.fail_fn_idx else entry_fn_idx;
         const top_fn_name: []const u8 = if (top_fn_idx < top_mod.functions.len and top_mod.functions[top_fn_idx].name.len > 0)
             top_mod.functions[top_fn_idx].name
         else if (entry_fn_idx < default_mod.functions.len)
@@ -626,6 +626,32 @@ fn recordVmTrapOutcome(
             aot_state.appendTrapFrame(fname, "", 0, 0, tf.pc);
         }
     }
+}
+
+pub fn getLastTrapInfoSized(handle: ?*anyopaque, out_info: ?*TsfgTrapInfo, out_size: usize) bool {
+    const dst = out_info orelse return false;
+    if (out_size == 0) return false;
+    var tmp: TsfgTrapInfo = .{};
+    const ok = getLastTrapInfo(handle, &tmp);
+    const copy_n = @min(out_size, @sizeOf(TsfgTrapInfo));
+    const dst_bytes: [*]u8 = @ptrCast(dst);
+    const src_bytes: [*]const u8 = @ptrCast(&tmp);
+    @memcpy(dst_bytes[0..copy_n], src_bytes[0..copy_n]);
+    return ok;
+}
+
+pub fn clearTrapIfIdle(handle: ?*anyopaque) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.cur_depth != 0) return;
+    for (eng.vm_instances.items) |inst| {
+        if (inst.depth != 0) return;
+    }
+    if (eng.hot.attached_vm) |vm_inst| {
+        if (vm_inst.depth != 0) return;
+    }
+    eng.aot.trap_code = TRAP_NONE;
+    eng.aot.has_exc = false;
+    eng.aot.exc_val = TsfgVal.undef();
 }
 
 pub fn getLastTrapInfo(handle: ?*anyopaque, out_info: ?*TsfgTrapInfo) bool {
@@ -1803,6 +1829,11 @@ pub fn callHot(
             },
             .trap, .execution_abort => {
                 const tc = mapTrapNameToCode(res.code, res.trap_code);
+                if (eng.hot.attached_vm) |vm_inst| {
+                    if (vm_inst.fail_outcome.status == .trap or vm_inst.fail_outcome.status == .execution_abort) {
+                        recordVmTrapOutcome(&eng.aot, vm_inst.mod, actual_fn_id, &vm_inst.fail_outcome, tc);
+                    }
+                }
                 eng.aot.setTrap(tc);
                 return tc;
             },
@@ -1848,6 +1879,7 @@ pub fn callHot(
                 return 1;
             }
             const tc = mapTrapNameToCode(res.code, TRAP_INVALID_HANDLE);
+            recordVmTrapOutcome(&eng.aot, inst.mod, actual_fn_id, &res, tc);
             eng.aot.setTrap(tc);
             return tc;
         }

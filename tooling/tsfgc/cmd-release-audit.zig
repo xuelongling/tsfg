@@ -168,6 +168,7 @@ pub const Elf64AuditInfo = struct {
     allocator: std.mem.Allocator,
     is_elf64: bool = false,
     is_x86_64: bool = false,
+    is_aarch64: bool = false,
     needed: [][]u8 = &.{},
     forbidden: [][]u8 = &.{},
     glibc_violations: [][]u8 = &.{},
@@ -183,7 +184,7 @@ pub const Elf64AuditInfo = struct {
     }
 
     pub fn isOk(self: *const Elf64AuditInfo) bool {
-        return self.is_elf64 and self.is_x86_64 and self.forbidden.len == 0 and self.glibc_violations.len == 0;
+        return self.is_elf64 and (self.is_x86_64 or self.is_aarch64) and self.forbidden.len == 0 and self.glibc_violations.len == 0;
     }
 };
 
@@ -220,6 +221,7 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
 
     const e_machine = std.mem.readInt(u16, buf[18..20], .little);
     info.is_x86_64 = e_machine == 62;
+    info.is_aarch64 = e_machine == 183;
     const e_shoff = std.mem.readInt(u64, buf[40..48], .little);
     const e_shentsize = std.mem.readInt(u16, buf[58..60], .little);
     const e_shnum = std.mem.readInt(u16, buf[60..62], .little);
@@ -619,7 +621,9 @@ fn isForbiddenNodeArtifact(base: []const u8, rel_path: []const u8) bool {
         std.mem.eql(u8, base, "npm") or
         std.ascii.eqlIgnoreCase(base, "npx.cmd") or
         std.mem.eql(u8, base, "npx") or
-        std.ascii.eqlIgnoreCase(base, "tsfgc.cmd"))
+        std.ascii.eqlIgnoreCase(base, "tsfgc.cmd") or
+        std.ascii.eqlIgnoreCase(base, "tsfgc.bat") or
+        std.ascii.eqlIgnoreCase(base, "tsfgc.ps1"))
     {
         return true;
     }
@@ -631,20 +635,25 @@ fn isForbiddenNodeArtifact(base: []const u8, rel_path: []const u8) bool {
     return false;
 }
 
+fn endsWithAsciiIgnoreCase(hay: []const u8, suffix: []const u8) bool {
+    if (hay.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(hay[hay.len - suffix.len ..], suffix);
+}
+
 fn auditBinaryIsolation(
     allocator: std.mem.Allocator,
     io: std.Io,
     bin_path: []const u8,
     max_glibc: []const u8,
     violations: *std.ArrayListUnmanaged([]u8),
-) !void {
+) !bool {
     const raw = try ju.readFileAlloc(allocator, io, bin_path, 128 * 1024 * 1024);
     defer allocator.free(raw);
     if (raw.len >= 4 and raw[0] == 0x7f and raw[1] == 'E' and raw[2] == 'L' and raw[3] == 'F') {
         var elf = try inspectElf64BytesAlloc(allocator, raw, max_glibc);
         defer elf.deinit();
-        if (!elf.is_elf64 or !elf.is_x86_64) {
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: invalid ELF64 x86-64 binary", .{bin_path}));
+        if (!elf.is_elf64 or (!elf.is_x86_64 and !elf.is_aarch64)) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: invalid ELF64 (expected x86-64 or aarch64)", .{bin_path}));
         }
         for (elf.forbidden) |f| {
             try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: forbidden ELF dependency '{s}'", .{ bin_path, f }));
@@ -652,6 +661,7 @@ fn auditBinaryIsolation(
         for (elf.glibc_violations) |g| {
             try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: GLIBC baseline violation '{s}'", .{ bin_path, g }));
         }
+        return elf.is_x86_64;
     } else if (raw.len >= 0x40 and raw[0] == 'M' and raw[1] == 'Z') {
         const dlls = try inspectPeImportedDllsAlloc(allocator, raw);
         defer {
@@ -663,7 +673,9 @@ fn auditBinaryIsolation(
                 try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: forbidden PE import '{s}'", .{ bin_path, d }));
             }
         }
+        return true;
     }
+    return false;
 }
 
 fn extractSpdxLicense(head: []const u8) ?[]const u8 {
@@ -835,15 +847,15 @@ pub fn runAuditCommand(
                         sdk_res.node_binaries += 1;
                         try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation: forbidden Node artifact '{s}'", .{entry.path}));
                     }
-                    if (std.mem.endsWith(u8, base, ".mjs")) {
+                    if (endsWithAsciiIgnoreCase(base, ".mjs") or endsWithAsciiIgnoreCase(base, ".cjs")) {
                         sdk_res.mjs_scripts += 1;
-                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation: forbidden product .mjs script '{s}'", .{entry.path}));
+                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation: forbidden product JS module '{s}'", .{entry.path}));
                     }
                     if (isProductRuntimeBinaryName(base)) {
                         const before = violations.items.len;
-                        try auditBinaryIsolation(allocator, io, full, opts.max_glibc, &violations);
+                        const is_x86_64_bin = try auditBinaryIsolation(allocator, io, full, opts.max_glibc, &violations);
                         audited_bins += 1;
-                        if (!opts.skip_isa) {
+                        if (!opts.skip_isa and is_x86_64_bin) {
                             if (objdump_cached == null) objdump_cached = try sdk.resolveLlvmObjdumpExeAlloc();
                             _ = try auditBinaryIsaStreaming(allocator, io, objdump_cached.?, full, &violations);
                             sdk_res.isa_checked += 1;
@@ -866,8 +878,11 @@ pub fn runAuditCommand(
                         try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk layout violation: missing required native binary '{s}'", .{req.label}));
                     }
                 }
-                if (has_runtime_h and !has_val_helpers_h) {
-                    try violations.append(allocator, try allocator.dupe(u8, "sdk layout violation: include/tsfg_runtime.h present without include/tsfg_val_helpers.h"));
+                if (!has_runtime_h) {
+                    try violations.append(allocator, try allocator.dupe(u8, "sdk layout violation: missing required header include/tsfg_runtime.h"));
+                }
+                if (!has_val_helpers_h) {
+                    try violations.append(allocator, try allocator.dupe(u8, "sdk layout violation: missing required header include/tsfg_val_helpers.h"));
                 }
                 if (is_lightweight) {
                     const desc_checks = [_]struct { ok: bool, label: []const u8 }{
@@ -901,10 +916,10 @@ pub fn runAuditCommand(
             try violations.append(allocator, try std.fmt.allocPrint(allocator, "binary not found: {s}", .{abs_bp}));
             continue;
         }
-        try auditBinaryIsolation(allocator, io, abs_bp, opts.max_glibc, &violations);
+        const is_x86_64_bin = try auditBinaryIsolation(allocator, io, abs_bp, opts.max_glibc, &violations);
         audited_bins += 1;
 
-        if (!opts.skip_isa) {
+        if (!opts.skip_isa and is_x86_64_bin) {
             if (objdump_cached == null) objdump_cached = try sdk.resolveLlvmObjdumpExeAlloc();
             _ = try auditBinaryIsaStreaming(allocator, io, objdump_cached.?, abs_bp, &violations);
             sdk_res.isa_checked += 1;
@@ -995,7 +1010,7 @@ pub fn runAuditCommand(
     defer out.deinit(allocator);
     try out.print(
         allocator,
-        "{{\"status\":\"{s}\",\"ok\":{s},\"auditedBinaries\":{d},\"isaChecked\":{d},\"spdxChecked\":{d},\"spdxMissing\":{d},\"sdk\":{{\"packageKind\":\"{s}\",\"totalFiles\":{d},\"totalBytes\":{d},\"nodeBinaries\":{d},\"mjsScripts\":{d},\"missingNativeBins\":{d},\"missingDescriptors\":{d},\"runtimeBinaryViolations\":{d},\"aotToolchainFiles\":{d},\"aotToolchainBytes\":{d}}},\"violations\":[",
+        "{{\"status\":\"{s}\",\"ok\":{s},\"auditedBinaries\":{d},\"isaChecked\":{d},\"spdxChecked\":{d},\"spdxMissing\":{d},\"sdk\":{{\"packageKind\":",
         .{
             if (ok) "ok" else "fail",
             if (ok) "true" else "false",
@@ -1003,7 +1018,13 @@ pub fn runAuditCommand(
             sdk_res.isa_checked,
             spdx_checked,
             spdx_missing,
-            sdk_res.package_kind,
+        },
+    );
+    try ju.appendJsonString(&out, allocator, sdk_res.package_kind);
+    try out.print(
+        allocator,
+        ",\"totalFiles\":{d},\"totalBytes\":{d},\"nodeBinaries\":{d},\"mjsScripts\":{d},\"missingNativeBins\":{d},\"missingDescriptors\":{d},\"runtimeBinaryViolations\":{d},\"aotToolchainFiles\":{d},\"aotToolchainBytes\":{d}}},\"violations\":[",
+        .{
             sdk_res.total_files,
             sdk_res.total_bytes,
             sdk_res.node_binaries,

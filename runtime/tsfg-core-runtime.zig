@@ -150,10 +150,31 @@ pub const R06Runtime = struct {
 
     pub fn writeLog(self: *const R06Runtime, level: i32, bytes: []const u8) void {
         if (self.log_callback) |cb| {
-            const ptr: [*]const u8 = if (bytes.len > 0) bytes.ptr else &EMPTY_LOG_STR;
             const len_u32: u32 = @intCast(@min(bytes.len, @as(usize, std.math.maxInt(u32))));
-            cb(self.log_engine_handle, level, ptr, len_u32, self.log_user_data);
-            return;
+            if (len_u32 == 0) {
+                cb(self.log_engine_handle, level, &EMPTY_LOG_STR, 0, self.log_user_data);
+                return;
+            }
+            var stack_buf: [1025]u8 = undefined;
+            if (len_u32 <= 1024) {
+                @memcpy(stack_buf[0..len_u32], bytes[0..len_u32]);
+                stack_buf[len_u32] = 0;
+                cb(self.log_engine_handle, level, &stack_buf, len_u32, self.log_user_data);
+                return;
+            }
+            if (self.allocator.alloc(u8, @as(usize, len_u32) + 1)) |heap_buf| {
+                defer self.allocator.free(heap_buf);
+                @memcpy(heap_buf[0..len_u32], bytes[0..len_u32]);
+                heap_buf[len_u32] = 0;
+                cb(self.log_engine_handle, level, heap_buf.ptr, len_u32, self.log_user_data);
+                return;
+            } else |_| {
+                // OOM fallback: pass bounded prefix in stack_buf so GC relocation still cannot UAF.
+                @memcpy(stack_buf[0..1024], bytes[0..1024]);
+                stack_buf[1024] = 0;
+                cb(self.log_engine_handle, level, &stack_buf, 1024, self.log_user_data);
+                return;
+            }
         }
         if (bytes.len > 0) platform.writeConsole(level, bytes);
         platform.writeConsole(level, "\n");

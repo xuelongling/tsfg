@@ -1063,8 +1063,8 @@ test "P3 2.1 bidirectional bindgen --exports parses flat structs and exports for
     try std.testing.expect(std.mem.indexOf(u8, cpp, "struct GameScriptExports {") != null);
     try std.testing.expect(std.mem.indexOf(u8, cpp, "kExportCount = 3u;") != null);
     try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_module_find_export(m, \"__game_on_input\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cpp, "::tsfg::ScopedShadowFrame sf(eng, tsfg_args, 2u);") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_alloc_obj(eng, 1ULL, 9u, 4u)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "::tsfg::ScopedShadowFrame tsfg__sf(this->eng, tsfg__args, 2u);") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_alloc_obj(this->eng, 1ULL, 9u, 4u)") != null);
     try std.testing.expect(std.mem.indexOf(u8, cpp, "Point2D __game_step(float dt)") != null);
 
     const c_hdr = try bindgen_mod.generateCHeaderWithOptionsAlloc(alloc, &spec, "game.ts", .{
@@ -1078,6 +1078,88 @@ test "P3 2.1 bidirectional bindgen --exports parses flat structs and exports for
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "typedef struct GameScriptExports {") != null);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "#define GAME_EXPORT_FN_COUNT 3u") != null);
     try std.testing.expect(std.mem.indexOf(u8, c_hdr, "game_bind_exports(TsfgEngineHandle eng, TsfgModuleHandle mod, GameScriptExports* out)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "game_call___game_on_input(const GameScriptExports* exp, const InputEvent* ev, float scale, char* out_buf, size_t out_cap, size_t* out_len)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "game_call___game_step(const GameScriptExports* exp, float dt, Point2D* out_ret)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "game_call___game_on_input(const GameScriptExports* tsfg__exp, const InputEvent* ev, float scale, char* tsfg__out_buf, size_t tsfg__out_cap, size_t* tsfg__out_len)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, c_hdr, "game_call___game_step(const GameScriptExports* tsfg__exp, float dt, Point2D* tsfg__out_ret)") != null);
 }
+
+test "P3 2.1 Wave A regressions: export type lexicographical slots, parser lookahead, readonly field, param collisions, union rejection" {
+    const alloc = std.testing.allocator;
+    const src =
+        \\export type EntityId = u64
+        \\export function __tick(obj: ForwardType, mod: i32, exp: i32, and: bool): ForwardRet {
+        \\    const x = ev.type;
+        \\    return { z: obj.z, a: obj.a + mod + exp };
+        \\}
+        \\
+        \\export type ForwardType = {
+        \\    z: f32;
+        \\    a: i32;
+        \\    m: string;
+        \\    readonly: bool;
+        \\};
+        \\
+        \\export type ForwardRet = {
+        \\    z: f32;
+        \\    a: i32;
+        \\};
+        \\
+        \\export type NotAFlatStruct = { a: i32 } | null;
+        \\export type NotAnArrayStruct = { a: i32 }[];
+    ;
+
+    var spec = switch (try bindgen_mod.parseHostSourceAlloc(alloc, src)) {
+        .ok => |s| s,
+        .err => |msg| {
+            defer alloc.free(msg);
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer spec.deinit();
+
+    // Only ForwardType & ForwardRet are flat value structs; NotAFlatStruct & NotAnArrayStruct are skipped
+    try std.testing.expectEqual(@as(usize, 2), spec.structs.len);
+    const st = spec.structs[0];
+    try std.testing.expectEqualStrings("ForwardType", st.name);
+    try std.testing.expect(st.is_type_alias);
+    try std.testing.expectEqual(@as(usize, 4), st.fields.len);
+    // Lexicographical field order: a(0), m(1), readonly(2), z(3)
+    try std.testing.expectEqual(@as(u32, 3), st.fields[0].slot_index); // z
+    try std.testing.expectEqual(@as(u32, 0), st.fields[1].slot_index); // a
+    try std.testing.expectEqual(@as(u32, 1), st.fields[2].slot_index); // m
+    try std.testing.expectEqual(@as(u32, 2), st.fields[3].slot_index); // readonly
+
+    // __tick was NOT swallowed by semicolon-less EntityId or `ev.type`, and resolved forward structs
+    try std.testing.expectEqual(@as(usize, 1), spec.exports.len);
+    try std.testing.expectEqualStrings("__tick", spec.exports[0].name);
+    try std.testing.expectEqual(bindgen_mod.HostType.value_struct, spec.exports[0].ret);
+
+    const cpp = try bindgen_mod.generateCppHeaderWithOptionsAlloc(alloc, &spec, "edge.ts", .{
+        .emit_exports = true,
+        .exports_prefix = "__",
+    });
+    defer alloc.free(cpp);
+    // C++ alternative operator keyword `and` sanitized to `and_`
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "bool and_") != null);
+    // ForwardType param uses slot_index 3 for `z` (tag at 1+2*3=7) and ref slot 1 for `m`
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_obj_set_scalar(tsfg__obj, 7u,") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_obj_set_ref(this->eng, tsfg__obj, 1u,") != null);
+    // ForwardRet return uses slot_index 1 for `z` (tag at 1+2*1=3) and slot_index 0 for `a` (tag at 1)
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_obj_get_scalar(tsfg__ret_obj, 3u)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cpp, "tsfg_rt_clear_trap_if_idle(this->eng);") != null);
+}
+
+test "P2 1.1 Wave A regression: unknown explicit dependsOn fails with r12-workspace-dep-missing" {
+    const alloc = std.testing.allocator;
+    const nodes = [_]workspace_build.TopoNodeInput{
+        .{ .name = "app", .rel_path = "packages/app", .depends_on = &.{"nonexistent-lib"} },
+    };
+    var res = try workspace_build.topoSortWorkspaceNodesAlloc(alloc, &nodes);
+    defer res.deinit(alloc);
+    switch (res) {
+        .ok => return error.TestUnexpectedResult,
+        .cycle => |msg| {
+            try std.testing.expect(std.mem.indexOf(u8, msg, "r12-workspace-dep-missing") != null);
+        },
+    }
+}
+

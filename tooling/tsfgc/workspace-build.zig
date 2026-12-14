@@ -17,6 +17,7 @@ const pkg_tmeta = @import("pkg-tmeta-policy.zig");
 pub const TopoNodeInput = struct {
     name: []const u8,
     rel_path: []const u8 = "",
+    project_dir: []const u8 = "",
     out_tpkg_path: []const u8 = "",
     depends_on: []const []const u8 = &.{},
     dep_pkg_names: []const []const u8 = &.{},
@@ -71,6 +72,7 @@ fn findTargetByRef(
     allocator: std.mem.Allocator,
     nodes: []const TopoNodeInput,
     norm_rels: []const []const u8,
+    norm_dirs: []const []const u8,
     norm_tpkgs: []const []const u8,
     ref: []const u8,
 ) !?usize {
@@ -82,6 +84,9 @@ fn findTargetByRef(
     defer allocator.free(norm_ref);
     for (norm_rels, 0..) |nr, i| {
         if (nr.len > 0 and std.mem.eql(u8, nr, norm_ref)) return i;
+    }
+    for (norm_dirs, 0..) |ndir, i| {
+        if (ndir.len > 0 and std.mem.eql(u8, ndir, norm_ref)) return i;
     }
     for (norm_tpkgs, 0..) |nt, i| {
         if (nt.len > 0 and std.mem.eql(u8, nt, norm_ref)) return i;
@@ -104,6 +109,11 @@ pub fn topoSortWorkspaceNodesAlloc(
         for (norm_rels) |s| allocator.free(s);
         allocator.free(norm_rels);
     }
+    var norm_dirs = try allocator.alloc([]u8, n);
+    defer {
+        for (norm_dirs) |s| allocator.free(s);
+        allocator.free(norm_dirs);
+    }
     var norm_tpkgs = try allocator.alloc([]u8, n);
     defer {
         for (norm_tpkgs) |s| allocator.free(s);
@@ -111,6 +121,7 @@ pub fn topoSortWorkspaceNodesAlloc(
     }
     for (nodes, 0..) |nd, i| {
         norm_rels[i] = try normalizeComparablePathAlloc(allocator, nd.rel_path);
+        norm_dirs[i] = try normalizeComparablePathAlloc(allocator, nd.project_dir);
         norm_tpkgs[i] = try normalizeComparablePathAlloc(allocator, nd.out_tpkg_path);
     }
 
@@ -143,7 +154,7 @@ pub fn topoSortWorkspaceNodesAlloc(
 
     for (nodes, 0..) |nd, consumer| {
         for (nd.depends_on) |dep_ref| {
-            if (try findTargetByRef(allocator, nodes, norm_rels, norm_tpkgs, dep_ref)) |dep_idx| {
+            if (try findTargetByRef(allocator, nodes, norm_rels, norm_dirs, norm_tpkgs, dep_ref)) |dep_idx| {
                 if (dep_idx == consumer) {
                     const msg = try std.fmt.allocPrint(
                         allocator,
@@ -153,10 +164,17 @@ pub fn topoSortWorkspaceNodesAlloc(
                     return .{ .cycle = msg };
                 }
                 try addEdge(allocator, adj, indeg, dep_idx, consumer);
+            } else {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "r12-workspace-dep-missing: target '{s}' dependsOn unknown target '{s}'",
+                    .{ nd.name, dep_ref },
+                );
+                return .{ .cycle = msg };
             }
         }
         for (nd.dep_pkg_names) |dep_name| {
-            if (try findTargetByRef(allocator, nodes, norm_rels, norm_tpkgs, dep_name)) |dep_idx| {
+            if (try findTargetByRef(allocator, nodes, norm_rels, norm_dirs, norm_tpkgs, dep_name)) |dep_idx| {
                 if (dep_idx == consumer) {
                     const msg = try std.fmt.allocPrint(
                         allocator,
@@ -169,7 +187,7 @@ pub fn topoSortWorkspaceNodesAlloc(
             }
         }
         for (nd.dep_pkg_paths) |dep_path| {
-            if (try findTargetByRef(allocator, nodes, norm_rels, norm_tpkgs, dep_path)) |dep_idx| {
+            if (try findTargetByRef(allocator, nodes, norm_rels, norm_dirs, norm_tpkgs, dep_path)) |dep_idx| {
                 if (dep_idx == consumer) {
                     const msg = try std.fmt.allocPrint(
                         allocator,
@@ -335,24 +353,25 @@ fn resolveManifestAndRootAlloc(
 
 fn parseManifestEmitOverride(
     mf: std.json.ObjectMap,
-    cli_has_emit: bool,
-    cli_emit_tbc: bool,
-    cli_emit_aot: bool,
-    cli_aot_mode: []const u8,
+    force_cli_override: bool,
+    default_emit_tbc: bool,
+    default_emit_aot: bool,
+    default_aot_mode: []const u8,
 ) struct { emit_tbc: bool, emit_aot: bool, aot_mode: []const u8 } {
-    if (cli_has_emit or cli_emit_aot) {
+    if (force_cli_override) {
         return .{
-            .emit_tbc = cli_emit_tbc,
-            .emit_aot = cli_emit_aot,
-            .aot_mode = cli_aot_mode,
+            .emit_tbc = default_emit_tbc,
+            .emit_aot = default_emit_aot,
+            .aot_mode = default_aot_mode,
         };
     }
-    var emit_tbc = true;
-    var emit_aot = false;
-    var aot_mode = cli_aot_mode;
+    var emit_tbc = default_emit_tbc;
+    var emit_aot = default_emit_aot;
+    var aot_mode = default_aot_mode;
     if (mf.get("emit")) |ev| {
         if (ev == .array and ev.array.items.len > 0) {
             emit_tbc = false;
+            emit_aot = false;
             for (ev.array.items) |it| {
                 if (it != .string) continue;
                 if (std.mem.eql(u8, it.string, "tbc") or std.mem.eql(u8, it.string, "tpkg") or std.mem.eql(u8, it.string, "bytecode")) {
@@ -364,6 +383,7 @@ fn parseManifestEmitOverride(
             }
         } else if (ev == .string and ev.string.len > 0) {
             emit_tbc = false;
+            emit_aot = false;
             var it = std.mem.splitScalar(u8, ev.string, ',');
             while (it.next()) |raw_tok| {
                 const tok = std.mem.trim(u8, raw_tok, " \t");
@@ -398,7 +418,15 @@ fn scanDepsMetadataFromManifest(
         if (dov == .array) {
             for (dov.array.items) |it| {
                 if (it == .string and it.string.len > 0) {
-                    try explicit_deps.append(allocator, try allocator.dupe(u8, it.string));
+                    const s = it.string;
+                    if (std.mem.startsWith(u8, s, "./") or std.mem.startsWith(u8, s, "../") or
+                        std.mem.startsWith(u8, s, ".\\") or std.mem.startsWith(u8, s, "..\\"))
+                    {
+                        const resolved = try std.fs.path.resolve(allocator, &.{ abs_proj, s });
+                        try explicit_deps.append(allocator, resolved);
+                    } else {
+                        try explicit_deps.append(allocator, try allocator.dupe(u8, s));
+                    }
                 }
             }
         }
@@ -442,6 +470,23 @@ fn scanDepsMetadataFromManifest(
     }
 }
 
+fn sanitizeArtifactStemAlloc(allocator: std.mem.Allocator, proj_name: []const u8) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    for (proj_name) |ch| {
+        if (ch == '/' or ch == '\\') {
+            try buf.append(allocator, '_');
+        } else if (ch == '@') {
+            // Strip leading scope '@' from `@scope/pkg` -> `scope_pkg`
+            continue;
+        } else {
+            try buf.append(allocator, ch);
+        }
+    }
+    if (buf.items.len == 0) try buf.appendSlice(allocator, "tsfg_app");
+    return buf.toOwnedSlice(allocator);
+}
+
 fn buildAotOutputPathAlloc(
     allocator: std.mem.Allocator,
     out_dir: []const u8,
@@ -449,17 +494,19 @@ fn buildAotOutputPathAlloc(
     target: []const u8,
     aot_mode: []const u8,
 ) ![]u8 {
+    const stem = try sanitizeArtifactStemAlloc(allocator, proj_name);
+    defer allocator.free(stem);
     const ext = aot_mod.aotOutputExt(target, aot_mode);
     const eff_mode = aot_mod.effectiveAotMode(target, aot_mode);
     const is_linux = std.mem.eql(u8, target, "linux-x86_64-gnu");
     const is_so = std.mem.eql(u8, eff_mode, "so") or std.mem.eql(u8, eff_mode, "hot-so");
     if (is_linux and is_so) {
-        return std.fmt.allocPrint(allocator, "{s}/lib{s}.so", .{ out_dir, proj_name });
+        return std.fmt.allocPrint(allocator, "{s}/lib{s}.so", .{ out_dir, stem });
     }
     if (ext.len == 0) {
-        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ out_dir, proj_name });
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ out_dir, stem });
     }
-    return std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ out_dir, proj_name, ext });
+    return std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ out_dir, stem, ext });
 }
 
 fn cacheArtifactExt(target: []const u8, aot_mode: []const u8) []const u8 {
@@ -680,36 +727,56 @@ pub fn buildSingleTargetWithClients(
                     const co = cp.value.object;
                     const ck = co.get("buildKey");
                     if (ck != null and ck.? == .string and std.mem.eql(u8, ck.?.string, build_key)) {
+                        var tmp_abi: []u8 = &.{};
+                        var tmp_tmeta: []u8 = &.{};
+                        var tmp_bc: []u8 = &.{};
+                        var tmp_tpkg: []u8 = &.{};
+                        var tmp_zig: []u8 = &.{};
+                        var tmp_dts: []u8 = &.{};
+                        var tmp_aot: []u8 = &.{};
+                        var tmp_pdb: []u8 = &.{};
+                        var committed = false;
+                        defer if (!committed) {
+                            if (tmp_abi.len > 0) allocator.free(tmp_abi);
+                            if (tmp_tmeta.len > 0) allocator.free(tmp_tmeta);
+                            if (tmp_bc.len > 0) allocator.free(tmp_bc);
+                            if (tmp_tpkg.len > 0) allocator.free(tmp_tpkg);
+                            if (tmp_zig.len > 0) allocator.free(tmp_zig);
+                            if (tmp_dts.len > 0) allocator.free(tmp_dts);
+                            if (tmp_aot.len > 0) allocator.free(tmp_aot);
+                            if (tmp_pdb.len > 0) allocator.free(tmp_pdb);
+                        };
+                        var decode_ok = true;
                         if (co.get("abiBase64")) |v| if (v == .string and v.string.len > 0) {
-                            abi_bytes = try ju.base64DecodeAlloc(allocator, v.string);
+                            if (ju.base64DecodeAlloc(allocator, v.string)) |b| tmp_abi = b else |_| decode_ok = false;
                         };
-                        if (co.get("tmetaBase64")) |v| if (v == .string and v.string.len > 0) {
-                            tmeta_bytes = try ju.base64DecodeAlloc(allocator, v.string);
+                        if (decode_ok) if (co.get("tmetaBase64")) |v| if (v == .string and v.string.len > 0) {
+                            if (ju.base64DecodeAlloc(allocator, v.string)) |b| tmp_tmeta = b else |_| decode_ok = false;
                         };
-                        if (co.get("bytecodeBase64")) |v| if (v == .string and v.string.len > 0) {
-                            bc_bytes = try ju.base64DecodeAlloc(allocator, v.string);
+                        if (decode_ok) if (co.get("bytecodeBase64")) |v| if (v == .string and v.string.len > 0) {
+                            if (ju.base64DecodeAlloc(allocator, v.string)) |b| tmp_bc = b else |_| decode_ok = false;
                         };
-                        if (co.get("tpkgBase64")) |v| if (v == .string and v.string.len > 0) {
-                            tpkg_bytes = try ju.base64DecodeAlloc(allocator, v.string);
+                        if (decode_ok) if (co.get("tpkgBase64")) |v| if (v == .string and v.string.len > 0) {
+                            if (ju.base64DecodeAlloc(allocator, v.string)) |b| tmp_tpkg = b else |_| decode_ok = false;
                         };
-                        if (co.get("zigBindings")) |v| if (v == .string) {
-                            zig_bindings = try allocator.dupe(u8, v.string);
+                        if (decode_ok) if (co.get("zigBindings")) |v| if (v == .string) {
+                            if (allocator.dupe(u8, v.string)) |b| tmp_zig = b else |_| decode_ok = false;
                         };
-                        if (co.get("dtsDeclarations")) |v| if (v == .string) {
-                            dts_text = try allocator.dupe(u8, v.string);
+                        if (decode_ok) if (co.get("dtsDeclarations")) |v| if (v == .string) {
+                            if (allocator.dupe(u8, v.string)) |b| tmp_dts = b else |_| decode_ok = false;
                         };
-                        const tbc_ok = !emit_tbc or (bc_bytes.len > 0 and tpkg_bytes.len > 0);
-                        var aot_ok = !emit_aot;
-                        if (emit_aot and ju.fileExists(io, cache_aot_file)) {
+                        const tbc_ok = decode_ok and (!emit_tbc or (tmp_bc.len > 0 and tmp_tpkg.len > 0));
+                        var aot_ok = decode_ok and !emit_aot;
+                        if (decode_ok and emit_aot and ju.fileExists(io, cache_aot_file)) {
                             if (ju.readFileAlloc(allocator, io, cache_aot_file, 128 * 1024 * 1024)) |ab| {
                                 const expected_sha = if (co.get("aotSha256")) |sv| (if (sv == .string) sv.string else "") else "";
-                                const actual_sha = try ju.sha256PrefixedAlloc(allocator, ab);
-                                defer allocator.free(actual_sha);
-                                if (expected_sha.len == 0 or std.mem.eql(u8, expected_sha, actual_sha)) {
-                                    cached_aot_bytes = ab;
+                                const actual_sha = ju.sha256PrefixedAlloc(allocator, ab) catch null;
+                                defer if (actual_sha) |s| allocator.free(s);
+                                if (expected_sha.len > 0 and actual_sha != null and std.mem.eql(u8, expected_sha, actual_sha.?)) {
+                                    tmp_aot = ab;
                                     aot_ok = true;
                                     if (ju.fileExists(io, cache_pdb_file)) {
-                                        cached_pdb_bytes = ju.readFileAlloc(allocator, io, cache_pdb_file, 128 * 1024 * 1024) catch &.{};
+                                        tmp_pdb = ju.readFileAlloc(allocator, io, cache_pdb_file, 128 * 1024 * 1024) catch &.{};
                                     }
                                 } else {
                                     allocator.free(ab);
@@ -717,6 +784,15 @@ pub fn buildSingleTargetWithClients(
                             } else |_| {}
                         }
                         if (tbc_ok and aot_ok) {
+                            abi_bytes = tmp_abi;
+                            tmeta_bytes = tmp_tmeta;
+                            bc_bytes = tmp_bc;
+                            tpkg_bytes = tmp_tpkg;
+                            zig_bindings = tmp_zig;
+                            dts_text = tmp_dts;
+                            cached_aot_bytes = tmp_aot;
+                            cached_pdb_bytes = tmp_pdb;
+                            committed = true;
                             cache_hit = true;
                             single_pass_dual = emit_tbc and emit_aot;
                         }
@@ -995,12 +1071,14 @@ pub fn buildSingleTargetWithClients(
     }
 
     if (emit_tbc) {
-        abi_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tsfgabi", .{ out_dir, proj_name });
-        tmeta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tmeta", .{ out_dir, proj_name });
-        bc_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tbc", .{ out_dir, proj_name });
-        tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, proj_name });
-        zig_path = try std.fmt.allocPrint(allocator, "{s}/{s}_abi.zig", .{ out_dir, proj_name });
-        dts_path = try std.fmt.allocPrint(allocator, "{s}/{s}.d.ts", .{ out_dir, proj_name });
+        const artifact_stem = try sanitizeArtifactStemAlloc(allocator, proj_name);
+        defer allocator.free(artifact_stem);
+        abi_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tsfgabi", .{ out_dir, artifact_stem });
+        tmeta_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tmeta", .{ out_dir, artifact_stem });
+        bc_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tbc", .{ out_dir, artifact_stem });
+        tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, artifact_stem });
+        zig_path = try std.fmt.allocPrint(allocator, "{s}/{s}_abi.zig", .{ out_dir, artifact_stem });
+        dts_path = try std.fmt.allocPrint(allocator, "{s}/{s}.d.ts", .{ out_dir, artifact_stem });
 
         try ju.writeFileBytes(io, abi_path.?, abi_bytes);
         try ju.writeFileBytes(io, tmeta_path.?, tmeta_bytes);
@@ -1018,7 +1096,7 @@ pub fn buildSingleTargetWithClients(
             if (std.mem.eql(u8, existing, cached_aot_bytes)) need_write_aot = false;
         } else |_| {}
         if (need_write_aot) {
-            try ju.writeFileBytes(io, aot_path.?, cached_aot_bytes);
+            try ju.writeFileBytesExecutable(io, aot_path.?, cached_aot_bytes);
         }
         if (cached_pdb_bytes.len > 0) {
             const ext = std.fs.path.extension(aot_path.?);
@@ -1137,8 +1215,8 @@ fn loadWorkspaceTargetsAlloc(
         targets.deinit(allocator);
     }
 
-    const cli_has_emit = opts.emit_targets.len > 0;
-    const root_emit = parseManifestEmitOverride(root_mf, cli_has_emit, opts.emit_tbc, opts.emit_aot, opts.aot_mode);
+    const cli_force_emit = opts.emit_targets.len > 0 or opts.emit_aot;
+    const root_emit = parseManifestEmitOverride(root_mf, cli_force_emit, opts.emit_tbc, opts.emit_aot, opts.aot_mode);
 
     for (arr_val.array.items) |entry| {
         if (entry == .string) {
@@ -1180,13 +1258,15 @@ fn loadWorkspaceTargetsAlloc(
             const smf = sub_parsed.value.object;
 
             const name_s = if (smf.get("name")) |v| (if (v == .string and v.string.len > 0) v.string else std.fs.path.basename(sub_dir)) else std.fs.path.basename(sub_dir);
-            const emit_ov = parseManifestEmitOverride(smf, cli_has_emit or opts.emit_aot, root_emit.emit_tbc, root_emit.emit_aot, root_emit.aot_mode);
+            const stem_s = try sanitizeArtifactStemAlloc(allocator, name_s);
+            defer allocator.free(stem_s);
+            const emit_ov = parseManifestEmitOverride(smf, cli_force_emit, root_emit.emit_tbc, root_emit.emit_aot, root_emit.aot_mode);
 
             const sub_out_rel: ?[]const u8 = if (smf.get("outDir")) |ov| (if (ov == .string and ov.string.len > 0) ov.string else null) else null;
             const out_dir = if (opts.out_dir) |cli_out| blk: {
                 const abs_cli = try ju.resolvePathAlloc(allocator, io, cli_out);
                 defer allocator.free(abs_cli);
-                break :blk try std.fs.path.join(allocator, &.{ abs_cli, name_s });
+                break :blk try std.fs.path.join(allocator, &.{ abs_cli, stem_s });
             } else if (sub_out_rel) |sor|
                 if (std.fs.path.isAbsolute(sor)) try allocator.dupe(u8, sor) else try std.fs.path.join(allocator, &.{ sub_dir, sor })
             else
@@ -1196,7 +1276,7 @@ fn loadWorkspaceTargetsAlloc(
             const cache_dir = if (opts.cache_dir) |cli_cache| blk: {
                 const abs_cc = try ju.resolvePathAlloc(allocator, io, cli_cache);
                 defer allocator.free(abs_cc);
-                break :blk try std.fs.path.join(allocator, &.{ abs_cc, name_s });
+                break :blk try std.fs.path.join(allocator, &.{ abs_cc, stem_s });
             } else try std.fs.path.join(allocator, &.{ sub_dir, ".tsfg-cache" });
             errdefer allocator.free(cache_dir);
 
@@ -1220,7 +1300,7 @@ fn loadWorkspaceTargetsAlloc(
                 .manifest_path = sub_mf_path,
                 .out_dir = out_dir,
                 .cache_dir = cache_dir,
-                .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, name_s }),
+                .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, stem_s }),
                 .inline_manifest_json = null,
                 .explicit_depends_on = try exp_deps.toOwnedSlice(allocator),
                 .dep_pkg_names = try dep_names.toOwnedSlice(allocator),
@@ -1273,16 +1353,18 @@ fn loadWorkspaceTargetsAlloc(
                     (if (nv == .string and nv.string.len > 0) nv.string else std.fs.path.basename(sub_dir))
                 else
                     std.fs.path.basename(sub_dir);
+                const stem_s = try sanitizeArtifactStemAlloc(allocator, name_s);
+                defer allocator.free(stem_s);
 
-                const emit_from_sub = parseManifestEmitOverride(smf, false, root_emit.emit_tbc, root_emit.emit_aot, root_emit.aot_mode);
-                const emit_ov = parseManifestEmitOverride(obj, cli_has_emit or opts.emit_aot, emit_from_sub.emit_tbc, emit_from_sub.emit_aot, emit_from_sub.aot_mode);
+                const emit_from_sub = parseManifestEmitOverride(smf, cli_force_emit, root_emit.emit_tbc, root_emit.emit_aot, root_emit.aot_mode);
+                const emit_ov = parseManifestEmitOverride(obj, cli_force_emit, emit_from_sub.emit_tbc, emit_from_sub.emit_aot, emit_from_sub.aot_mode);
 
                 const obj_out: ?[]const u8 = if (obj.get("outDir")) |ov| (if (ov == .string and ov.string.len > 0) ov.string else null) else null;
                 const sub_out: ?[]const u8 = if (smf.get("outDir")) |ov| (if (ov == .string and ov.string.len > 0) ov.string else null) else null;
                 const out_dir = if (opts.out_dir) |cli_out| blk: {
                     const abs_cli = try ju.resolvePathAlloc(allocator, io, cli_out);
                     defer allocator.free(abs_cli);
-                    break :blk try std.fs.path.join(allocator, &.{ abs_cli, name_s });
+                    break :blk try std.fs.path.join(allocator, &.{ abs_cli, stem_s });
                 } else if (obj_out) |oo|
                     if (std.fs.path.isAbsolute(oo)) try allocator.dupe(u8, oo) else try std.fs.path.resolve(allocator, &.{ abs_root, oo })
                 else if (sub_out) |so|
@@ -1294,7 +1376,7 @@ fn loadWorkspaceTargetsAlloc(
                 const cache_dir = if (opts.cache_dir) |cli_cache| blk: {
                     const abs_cc = try ju.resolvePathAlloc(allocator, io, cli_cache);
                     defer allocator.free(abs_cc);
-                    break :blk try std.fs.path.join(allocator, &.{ abs_cc, name_s });
+                    break :blk try std.fs.path.join(allocator, &.{ abs_cc, stem_s });
                 } else try std.fs.path.join(allocator, &.{ sub_dir, ".tsfg-cache" });
                 errdefer allocator.free(cache_dir);
 
@@ -1321,7 +1403,7 @@ fn loadWorkspaceTargetsAlloc(
                     .manifest_path = sub_mf_path,
                     .out_dir = out_dir,
                     .cache_dir = cache_dir,
-                    .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, name_s }),
+                    .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, stem_s }),
                     .inline_manifest_json = null,
                     .explicit_depends_on = try exp_deps.toOwnedSlice(allocator),
                     .dep_pkg_names = try dep_names.toOwnedSlice(allocator),
@@ -1334,23 +1416,25 @@ fn loadWorkspaceTargetsAlloc(
             } else {
                 // Inline target inside root tsfg.project.json `"targets"` array
                 const name_s = if (obj.get("name")) |nv| (if (nv == .string and nv.string.len > 0) nv.string else "target") else "target";
-                const emit_ov = parseManifestEmitOverride(obj, cli_has_emit or opts.emit_aot, root_emit.emit_tbc, root_emit.emit_aot, root_emit.aot_mode);
+                const stem_s = try sanitizeArtifactStemAlloc(allocator, name_s);
+                defer allocator.free(stem_s);
+                const emit_ov = parseManifestEmitOverride(obj, cli_force_emit, root_emit.emit_tbc, root_emit.emit_aot, root_emit.aot_mode);
                 const obj_out: ?[]const u8 = if (obj.get("outDir")) |ov| (if (ov == .string and ov.string.len > 0) ov.string else null) else null;
                 const out_dir = if (opts.out_dir) |cli_out| blk: {
                     const abs_cli = try ju.resolvePathAlloc(allocator, io, cli_out);
                     defer allocator.free(abs_cli);
-                    break :blk try std.fs.path.join(allocator, &.{ abs_cli, name_s });
+                    break :blk try std.fs.path.join(allocator, &.{ abs_cli, stem_s });
                 } else if (obj_out) |oo|
                     if (std.fs.path.isAbsolute(oo)) try allocator.dupe(u8, oo) else try std.fs.path.resolve(allocator, &.{ abs_root, oo })
                 else
-                    try std.fs.path.join(allocator, &.{ abs_root, "dist", name_s });
+                    try std.fs.path.join(allocator, &.{ abs_root, "dist", stem_s });
                 errdefer allocator.free(out_dir);
 
                 const cache_dir = if (opts.cache_dir) |cli_cache| blk: {
                     const abs_cc = try ju.resolvePathAlloc(allocator, io, cli_cache);
                     defer allocator.free(abs_cc);
-                    break :blk try std.fs.path.join(allocator, &.{ abs_cc, name_s });
-                } else try std.fs.path.join(allocator, &.{ abs_root, ".tsfg-cache", name_s });
+                    break :blk try std.fs.path.join(allocator, &.{ abs_cc, stem_s });
+                } else try std.fs.path.join(allocator, &.{ abs_root, ".tsfg-cache", stem_s });
                 errdefer allocator.free(cache_dir);
 
                 var dep_names: std.ArrayListUnmanaged([]u8) = .empty;
@@ -1381,7 +1465,7 @@ fn loadWorkspaceTargetsAlloc(
                     .manifest_path = try allocator.dupe(u8, root_manifest_path),
                     .out_dir = out_dir,
                     .cache_dir = cache_dir,
-                    .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, name_s }),
+                    .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, stem_s }),
                     .inline_manifest_json = inline_json,
                     .explicit_depends_on = try exp_deps.toOwnedSlice(allocator),
                     .dep_pkg_names = try dep_names.toOwnedSlice(allocator),
@@ -1489,6 +1573,11 @@ fn buildDownstreamAdjacency(
         for (norm_rels) |s| allocator.free(s);
         allocator.free(norm_rels);
     }
+    var norm_dirs = try allocator.alloc([]u8, n);
+    defer {
+        for (norm_dirs) |s| allocator.free(s);
+        allocator.free(norm_dirs);
+    }
     var norm_tpkgs = try allocator.alloc([]u8, n);
     defer {
         for (norm_tpkgs) |s| allocator.free(s);
@@ -1498,10 +1587,12 @@ fn buildDownstreamAdjacency(
     defer allocator.free(nodes);
     for (targets, 0..) |t, i| {
         norm_rels[i] = try normalizeComparablePathAlloc(allocator, t.rel_path);
+        norm_dirs[i] = try normalizeComparablePathAlloc(allocator, t.project_dir);
         norm_tpkgs[i] = try normalizeComparablePathAlloc(allocator, t.out_tpkg_path);
         nodes[i] = .{
             .name = t.name,
             .rel_path = t.rel_path,
+            .project_dir = t.project_dir,
             .out_tpkg_path = t.out_tpkg_path,
             .depends_on = t.explicit_depends_on,
             .dep_pkg_names = t.dep_pkg_names,
@@ -1518,17 +1609,17 @@ fn buildDownstreamAdjacency(
 
     for (nodes, 0..) |nd, consumer| {
         for (nd.depends_on) |ref| {
-            if (try findTargetByRef(allocator, nodes, norm_rels, norm_tpkgs, ref)) |dep_i| {
+            if (try findTargetByRef(allocator, nodes, norm_rels, norm_dirs, norm_tpkgs, ref)) |dep_i| {
                 if (dep_i != consumer) try adj[dep_i].append(allocator, consumer);
             }
         }
         for (nd.dep_pkg_names) |ref| {
-            if (try findTargetByRef(allocator, nodes, norm_rels, norm_tpkgs, ref)) |dep_i| {
+            if (try findTargetByRef(allocator, nodes, norm_rels, norm_dirs, norm_tpkgs, ref)) |dep_i| {
                 if (dep_i != consumer) try adj[dep_i].append(allocator, consumer);
             }
         }
         for (nd.dep_pkg_paths) |ref| {
-            if (try findTargetByRef(allocator, nodes, norm_rels, norm_tpkgs, ref)) |dep_i| {
+            if (try findTargetByRef(allocator, nodes, norm_rels, norm_dirs, norm_tpkgs, ref)) |dep_i| {
                 if (dep_i != consumer) try adj[dep_i].append(allocator, consumer);
             }
         }
@@ -1541,6 +1632,69 @@ fn markTransitiveDirty(adj: []const std.ArrayListUnmanaged(usize), dirty: []bool
     dirty[start] = true;
     for (adj[start].items) |nxt| {
         markTransitiveDirty(adj, dirty, nxt);
+    }
+}
+
+fn readTargetManifestForWatchAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    t: *const WorkspaceTarget,
+) ![]u8 {
+    if (t.inline_manifest_json) |fallback_ij| {
+        const root_raw = ju.readFileAlloc(allocator, io, t.manifest_path, 4 * 1024 * 1024) catch {
+            return allocator.dupe(u8, fallback_ij);
+        };
+        defer allocator.free(root_raw);
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, root_raw, .{}) catch {
+            return allocator.dupe(u8, fallback_ij);
+        };
+        defer parsed.deinit();
+        if (parsed.value == .object) {
+            const root_obj = parsed.value.object;
+            if (root_obj.get("workspace") orelse root_obj.get("projects") orelse root_obj.get("targets")) |arr_v| {
+                if (arr_v == .array) {
+                    for (arr_v.array.items) |entry| {
+                        if (entry != .object) continue;
+                        const eo = entry.object;
+                        if (eo.get("path") != null or eo.get("project") != null) continue;
+                        const ename = if (eo.get("name")) |nv| (if (nv == .string and nv.string.len > 0) nv.string else "target") else "target";
+                        if (std.mem.eql(u8, ename, t.name)) {
+                            var canon_buf: std.ArrayListUnmanaged(u8) = .empty;
+                            errdefer canon_buf.deinit(allocator);
+                            try ju.appendCanonicalJsonValue(&canon_buf, allocator, entry);
+                            return canon_buf.toOwnedSlice(allocator);
+                        }
+                    }
+                }
+            }
+        }
+        return allocator.dupe(u8, fallback_ij);
+    }
+    return ju.readFileAlloc(allocator, io, t.manifest_path, 4 * 1024 * 1024);
+}
+
+fn refreshWatchedHashForPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    watched: []WatchedFileState,
+    file_path: []const u8,
+) !void {
+    const norm_target = try normalizeComparablePathAlloc(allocator, file_path);
+    defer allocator.free(norm_target);
+    var fresh_hash: ?[]u8 = null;
+    defer if (fresh_hash) |fh| allocator.free(fh);
+
+    for (watched) |*wf| {
+        const norm_wf = try normalizeComparablePathAlloc(allocator, wf.path);
+        defer allocator.free(norm_wf);
+        if (std.mem.eql(u8, norm_wf, norm_target)) {
+            if (fresh_hash == null) {
+                fresh_hash = try hashFileOrEmptyAlloc(allocator, io, file_path);
+            }
+            const dup = try allocator.dupe(u8, fresh_hash.?);
+            allocator.free(wf.sha256);
+            wf.sha256 = dup;
+        }
     }
 }
 
@@ -1623,10 +1777,7 @@ fn runBuildWatchLoop(
     // 1. Initial build pass in topological order
     for (order) |idx| {
         const t = &targets[idx];
-        const mf_raw = if (t.inline_manifest_json) |ij|
-            try allocator.dupe(u8, ij)
-        else
-            try ju.readFileAlloc(allocator, io, t.manifest_path, 4 * 1024 * 1024);
+        const mf_raw = try readTargetManifestForWatchAlloc(allocator, io, t);
         defer allocator.free(mf_raw);
 
         var ancestor_tpkgs = try buildTargetAncestorTpkgMapAlloc(allocator, targets, adj, idx, &tpkg_map);
@@ -1700,6 +1851,10 @@ fn runBuildWatchLoop(
         defer allocator.free(dirty);
         @memset(dirty, false);
 
+        const failed_upstream = try allocator.alloc(bool, targets.len);
+        defer allocator.free(failed_upstream);
+        @memset(failed_upstream, false);
+
         var changed_paths: std.ArrayListUnmanaged([]const u8) = .empty;
         defer changed_paths.deinit(allocator);
 
@@ -1724,14 +1879,17 @@ fn runBuildWatchLoop(
 
         for (order) |idx| {
             if (!dirty[idx]) continue;
+            if (failed_upstream[idx]) continue;
             const t = &targets[idx];
-            const mf_raw = if (t.inline_manifest_json) |ij|
-                try allocator.dupe(u8, ij)
-            else
-                ju.readFileAlloc(allocator, io, t.manifest_path, 4 * 1024 * 1024) catch |err| {
-                    try emitWatchErrorEvent(allocator, io, t.name, t.project_dir, @errorName(err), 0);
-                    continue;
-                };
+            const mf_raw = readTargetManifestForWatchAlloc(allocator, io, t) catch |err| {
+                markTransitiveDirty(adj, failed_upstream, idx);
+                try emitWatchErrorEvent(allocator, io, t.name, t.project_dir, @errorName(err), 0);
+                rebuilt_events += 1;
+                if (opts.max_events) |limit| {
+                    if (rebuilt_events >= limit) return 0;
+                }
+                continue;
+            };
             defer allocator.free(mf_raw);
 
             var ancestor_tpkgs = try buildTargetAncestorTpkgMapAlloc(allocator, targets, adj, idx, &tpkg_map);
@@ -1756,8 +1914,12 @@ fn runBuildWatchLoop(
                 t.profile,
                 &ancestor_tpkgs,
             ) catch |err| {
+                markTransitiveDirty(adj, failed_upstream, idx);
                 try emitWatchErrorEvent(allocator, io, t.name, t.project_dir, @errorName(err), ju.elapsedNs(t_step, io));
                 rebuilt_events += 1;
+                if (opts.max_events) |limit| {
+                    if (rebuilt_events >= limit) return 0;
+                }
                 continue;
             };
             defer res.deinit();
@@ -1766,13 +1928,19 @@ fn runBuildWatchLoop(
                 const tp_copy = try allocator.dupe(u8, tp);
                 try tpkg_owned.append(allocator, tp_copy);
                 try tpkg_map.put(allocator, t.name, tp_copy);
+                // Refresh any downstream watched entry pointing at this rebuilt .tpkg
+                // so the next poll does not treat our own emitted output as a new edit.
+                try refreshWatchedHashForPath(allocator, io, watched.items, tp);
             }
 
-            // Register any newly discovered source modules for this target
+            // Register newly discovered source modules and refresh watched hashes for this target
             for (res.watched_files) |new_wf| {
                 var exists_w = false;
-                for (watched.items) |existing| {
+                for (watched.items) |*existing| {
                     if (existing.target_idx == idx and std.mem.eql(u8, existing.path, new_wf)) {
+                        const fresh_h = try hashFileOrEmptyAlloc(allocator, io, new_wf);
+                        allocator.free(existing.sha256);
+                        existing.sha256 = fresh_h;
                         exists_w = true;
                         break;
                     }
@@ -1844,6 +2012,7 @@ pub fn runBuildOrWorkspaceCommand(
             topo_nodes[i] = .{
                 .name = t.name,
                 .rel_path = t.rel_path,
+                .project_dir = t.project_dir,
                 .out_tpkg_path = t.out_tpkg_path,
                 .depends_on = t.explicit_depends_on,
                 .dep_pkg_names = t.dep_pkg_names,
@@ -2015,14 +2184,19 @@ pub fn runBuildOrWorkspaceCommand(
     const emit_ov = parseManifestEmitOverride(root_mf, opts.emit_targets.len > 0 or opts.emit_aot, opts.emit_tbc, opts.emit_aot, opts.aot_mode);
 
     if (opts.watch) {
+        const mf_out_rel: ?[]const u8 = if (root_mf.get("outDir")) |ov| (if (ov == .string and ov.string.len > 0) ov.string else null) else null;
         const out_dir = if (opts.out_dir) |od|
             try ju.resolvePathAlloc(allocator, io, od)
+        else if (mf_out_rel) |mor|
+            if (std.fs.path.isAbsolute(mor)) try allocator.dupe(u8, mor) else try std.fs.path.resolve(allocator, &.{ resolved.abs_proj, mor })
         else
             try std.fs.path.join(allocator, &.{ resolved.abs_proj, "dist" });
         const cache_dir = if (opts.cache_dir) |cd|
             try ju.resolvePathAlloc(allocator, io, cd)
         else
             try std.fs.path.join(allocator, &.{ resolved.abs_proj, ".tsfg-cache" });
+        const stem_s = try sanitizeArtifactStemAlloc(allocator, proj_name);
+        defer allocator.free(stem_s);
 
         var single = [_]WorkspaceTarget{.{
             .name = try allocator.dupe(u8, proj_name),
@@ -2031,7 +2205,7 @@ pub fn runBuildOrWorkspaceCommand(
             .manifest_path = try allocator.dupe(u8, resolved.manifest_path),
             .out_dir = out_dir,
             .cache_dir = cache_dir,
-            .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, proj_name }),
+            .out_tpkg_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tpkg", .{ out_dir, stem_s }),
             .inline_manifest_json = null,
             .explicit_depends_on = try allocator.alloc([]u8, 0),
             .dep_pkg_names = try allocator.alloc([]u8, 0),

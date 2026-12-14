@@ -131,6 +131,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
               auto lvSlot = rootVal(lv);
       BoxedVal rv = lowerExpr(e->right.get());
       lv = loadSlot(lvSlot);
+      setCurrentDebugLoc(e->span);
       return emitBinary(e->op, e->type, e->left ? e->left->type : "", e->right ? e->right->type : "", lv, rv);
 }
 
@@ -180,6 +181,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
   if (e->kind == "assign") {
     if (e->op.empty() || e->op == "=") {
       BoxedVal rv = emitObjCloneIfValue(lowerExpr(e->right.get()), e->type, e->right.get());
+      setCurrentDebugLoc(e->span);
       emitStoreToLValue(e->left.get(), rv);
       return rv;
     }
@@ -194,6 +196,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       mb.b.setInsertionPointToStart(rhsB);
       BoxedVal rv = emitObjCloneIfValue(lowerExpr(e->right.get()), e->type, e->right.get());
       if (!isTerminated()) {
+        setCurrentDebugLoc(e->span);
         emitStoreToLValue(e->left.get(), rv);
         storeSlot(resSlot, rv);
         mlir::cf::BranchOp::create(mb.b, loc(), doneB);
@@ -204,6 +207,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     std::string binOp = e->op.substr(0, e->op.size() - 1);
     BoxedVal cur = lowerExpr(e->left.get());
     BoxedVal rhs = lowerExpr(e->right.get());
+    setCurrentDebugLoc(e->span);
     BoxedVal nv = emitBinary(binOp, e->type, e->left ? e->left->type : e->type, e->right ? e->right->type : e->type, cur, rhs);
     emitStoreToLValue(e->left.get(), nv);
     return nv;
@@ -439,6 +443,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       BoxedVal idx = lowerExpr(idxExpr);
       if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
       recv = loadSlot(recvSlot);
+      setCurrentDebugLoc(e->span);
       if (isScratchSpanType(recvBaseTy)) {
         return lowerScratchSpanGet(*this, recv, idx);
       }
@@ -827,6 +832,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       for (const auto &s : argSlots) cargs.push_back(loadSlot(s));
     }
     mlir::Value resolvedEnv = (e->kind == "call") ? resolveEnvForCallee(fit->second) : nullptr;
+    setCurrentDebugLoc(e->span);
     return emitCallToFunction(fit->second, e->target, resolvedEnv, cargs, true);
   }
 
@@ -843,6 +849,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
         for (const auto &s : argSlots) cargs.push_back(loadSlot(s));
         recv = cargs[0];
       }
+      setCurrentDebugLoc(e->span);
       std::vector<std::pair<int64_t, uint32_t>> overrides;
       if (!e->ownerType.empty() && e->vtableSlot >= 0) {
         std::vector<const HirTypeDecl *> desc;
@@ -895,6 +902,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
         std::vector<LocalSlot> argSlots;
         for (const auto &a : e->args) argSlots.push_back(rootVal(lowerExpr(a.get())));
         clVal = loadSlot(clSlot);
+        setCurrentDebugLoc(e->span);
         // Closure object stores fn_id at scalar[0] and env_obj at ref[0]
         auto clPtr = mb.payToPtr(clVal.pay);
         auto fnId64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {clPtr, mb.cI32(0)});
@@ -925,6 +933,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
 
   if (e->kind == "non_null") {
     BoxedVal v = lowerExpr(e->left.get());
+    setCurrentDebugLoc(e->span);
     auto isU = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, v.tag, mb.cI16(TAG_UNDEF));
     auto isN = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, v.tag, mb.cI16(TAG_NULL));
     auto bad = mlir::arith::OrIOp::create(mb.b, loc(), isU, isN);

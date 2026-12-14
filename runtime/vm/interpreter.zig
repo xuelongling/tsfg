@@ -47,6 +47,8 @@ pub const VmInstance = struct {
     phys_ops: u64 = 0,
     depth: u32 = 0,
     call_stack_len: usize = 0,
+    base_call_stack_len: usize = 0,
+    cur_frame_pushed: bool = false,
     call_stack: [64]u32 = [_]u32{0} ** 64,
     call_stack_pcs: [64]u32 = [_]u32{0} ** 64,
     call_stack_mods: [64]?*const bc.VerifiedModule = [_]?*const bc.VerifiedModule{null} ** 64,
@@ -325,6 +327,8 @@ pub const VmInstance = struct {
         self.phys_ops = 0;
         self.depth = 0;
         self.call_stack_len = 0;
+        self.base_call_stack_len = 0;
+        self.cur_frame_pushed = false;
         self.exc_active = false;
         self.exc_val = TypedVal.undef();
         self.failed = false;
@@ -410,11 +414,14 @@ pub const VmInstance = struct {
         const saved_fail_outcome = self.fail_outcome;
         const saved_exc_active = self.exc_active;
         const saved_exc_val = self.exc_val;
+        const saved_base_stack = self.base_call_stack_len;
+        self.base_call_stack_len = self.call_stack_len;
         self.failed = false;
         self.fail_outcome = .{ .status = .ok };
         self.exc_active = false;
         self.exc_val = TypedVal.undef();
         defer {
+            self.base_call_stack_len = saved_base_stack;
             self.failed = saved_failed;
             self.fail_outcome = saved_fail_outcome;
             self.exc_active = saved_exc_active;
@@ -486,15 +493,19 @@ pub const VmInstance = struct {
         const saved_fail_outcome = self.fail_outcome;
         const saved_exc_active = self.exc_active;
         const saved_exc_val = self.exc_val;
+        const saved_base_stack = self.base_call_stack_len;
         if (!was_reentrant) {
+            self.base_call_stack_len = 0;
             self.resetRequestBudget(limits);
         } else {
+            self.base_call_stack_len = self.call_stack_len;
             self.failed = false;
             self.fail_outcome = .{ .status = .ok };
             self.exc_active = false;
             self.exc_val = TypedVal.undef();
         }
         defer if (was_reentrant) {
+            self.base_call_stack_len = saved_base_stack;
             self.failed = saved_failed;
             self.fail_outcome = saved_fail_outcome;
             self.exc_active = saved_exc_active;
@@ -560,9 +571,10 @@ pub const VmInstance = struct {
     fn captureTrapFrames(self: *const VmInstance, outcome: *ExecutionOutcome) void {
         var count: usize = 0;
         const max_f = outcome.trap_frames.len;
-        const top_matches_cur = self.call_stack_len > 0 and self.call_stack[self.call_stack_len - 1] == self.cur_fn_idx;
+        const base = @min(self.base_call_stack_len, self.call_stack_len);
+        const top_pushed = self.cur_frame_pushed and self.call_stack_len > base;
         if (self.cur_fn_idx != 0xFFFF_FFFF and count < max_f) {
-            const top_mod = if (top_matches_cur and self.call_stack_mods[self.call_stack_len - 1] != null)
+            const top_mod = if (top_pushed and self.call_stack_mods[self.call_stack_len - 1] != null)
                 self.call_stack_mods[self.call_stack_len - 1]
             else
                 (self.cur_mod orelse self.mod);
@@ -573,8 +585,8 @@ pub const VmInstance = struct {
             };
             count += 1;
         }
-        var idx: usize = if (top_matches_cur) self.call_stack_len - 1 else self.call_stack_len;
-        while (idx > 0 and count < max_f) {
+        var idx: usize = if (top_pushed) self.call_stack_len - 1 else self.call_stack_len;
+        while (idx > base and count < max_f) {
             idx -= 1;
             outcome.trap_frames[count] = .{
                 .fn_idx = self.call_stack[idx],
@@ -681,16 +693,19 @@ pub const VmInstance = struct {
         const saved_fn_idx = self.cur_fn_idx;
         const saved_pc = self.cur_pc;
         const saved_mod = self.cur_mod;
-        if (self.call_stack_len > 0 and self.call_stack_len <= self.call_stack_pcs.len) {
+        const saved_frame_pushed = self.cur_frame_pushed;
+        if (self.depth > 0 and self.depth == self.call_stack_len and self.call_stack_len <= self.call_stack_pcs.len) {
             self.call_stack_pcs[self.call_stack_len - 1] = saved_pc;
         }
         self.cur_fn_idx = fn_idx;
         self.cur_pc = 0;
         self.cur_mod = active_mod;
+        self.cur_frame_pushed = false;
         defer {
             self.cur_fn_idx = saved_fn_idx;
             self.cur_pc = saved_pc;
             self.cur_mod = saved_mod;
+            self.cur_frame_pushed = saved_frame_pushed;
         }
         const func = &active_mod.functions[fn_idx];
         const entry_span = func.cold_spans[0];
@@ -704,6 +719,7 @@ pub const VmInstance = struct {
             self.call_stack_pcs[self.call_stack_len] = 0;
             self.call_stack_mods[self.call_stack_len] = active_mod;
             self.call_stack_len += 1;
+            self.cur_frame_pushed = true;
         }
         defer if (pushed_call_stack and self.call_stack_len > 0) {
             self.call_stack_len -= 1;

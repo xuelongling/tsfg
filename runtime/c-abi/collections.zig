@@ -176,6 +176,7 @@ pub fn byte_array_data(arr_raw: ?*anyopaque, out_len: ?*u32) ?[*]const u8 {
     if (obj.kind == .array_backing) {
         if (!core_rt.R06Runtime.isPackedByteArray(obj)) return null;
         const len = obj.aux_u32;
+        if (len > obj.bytes.len) return null;
         if (out_len) |lp| lp.* = len;
         if (len == 0) return &EMPTY_PACKED_BYTES;
         return obj.bytes.ptr;
@@ -186,7 +187,8 @@ pub fn byte_array_data(arr_raw: ?*anyopaque, out_len: ?*u32) ?[*]const u8 {
         if (!core_rt.R06Runtime.isPackedByteArray(backing)) return null;
         const sp_start: u32 = @truncate(obj.scalars[0]);
         const sp_len: u32 = @truncate(obj.scalars[0] >> 32);
-        if (@as(u64, sp_start) + @as(u64, sp_len) > backing.aux_u32) return null;
+        const sp_end: u64 = @as(u64, sp_start) + @as(u64, sp_len);
+        if (sp_end > backing.aux_u32 or sp_end > backing.bytes.len) return null;
         if (out_len) |lp| lp.* = sp_len;
         if (sp_len == 0) return &EMPTY_PACKED_BYTES;
         return backing.bytes.ptr + sp_start;
@@ -223,6 +225,7 @@ pub fn array_copy_u8(arr_raw: ?*anyopaque, out_buf: ?[*]u8, out_cap: usize) usiz
     const to_copy = @min(total_len, out_cap);
     if (to_copy == 0) return total_len;
     if (core_rt.R06Runtime.isPackedByteArray(backing)) {
+        if (start + to_copy > backing.bytes.len) return 0;
         @memcpy(dst[0..to_copy], backing.bytes[start .. start + to_copy]);
         return total_len;
     }

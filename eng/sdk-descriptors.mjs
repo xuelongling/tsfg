@@ -78,7 +78,7 @@ export function renderCmakeConfigVersion(version = '1.0.0') {
   const major = String(version).split('.')[0] || '1';
   return `# SPDX-License-Identifier: MIT
 set(PACKAGE_VERSION "${version}")
-if(PACKAGE_FIND_VERSION_MAJOR EQUAL ${major})
+if(PACKAGE_FIND_VERSION_MAJOR EQUAL ${major} AND NOT PACKAGE_VERSION VERSION_LESS PACKAGE_FIND_VERSION)
   set(PACKAGE_VERSION_COMPATIBLE TRUE)
   if(PACKAGE_VERSION VERSION_EQUAL PACKAGE_FIND_VERSION)
     set(PACKAGE_VERSION_EXACT TRUE)
@@ -181,7 +181,9 @@ pub fn addTsfgRuntime(b: *std.Build, module: *std.Build.Module, opts: LinkOption
             if (target.os.tag == .linux) {
                 module.linkSystemLibrary("m", .{});
                 module.linkSystemLibrary("dl", .{});
-                module.linkSystemLibrary("pthread", .{});
+                if (!target.abi.isAndroid()) {
+                    module.linkSystemLibrary("pthread", .{});
+                }
             }
         }
     }
@@ -222,16 +224,21 @@ export async function stageNativeBuildDescriptors(sdkDir, opts) {
  * Compute and write standard GNU coreutils-compatible `SHA256SUMS.txt` (`<hex>  <filename>\n`).
  * @param {string} outFile
  * @param {string[]} artifactPaths
+ * @param {{ baseDir?: string }} [opts]
  */
-export async function writeSha256Sums(outFile, artifactPaths) {
+export async function writeSha256Sums(outFile, artifactPaths, opts = {}) {
+  const baseDir = opts.baseDir ? path.resolve(opts.baseDir) : null;
   const rows = [];
   for (const p of artifactPaths) {
     if (!p || !existsSync(p)) continue;
     const raw = await readFile(p);
     const hex = createHash('sha256').update(raw).digest('hex');
-    rows.push({ name: path.basename(p), hex, bytes: raw.length });
+    const name = baseDir
+      ? path.relative(baseDir, path.resolve(p)).split(path.sep).join('/')
+      : path.basename(p);
+    rows.push({ name, hex, bytes: raw.length });
   }
-  rows.sort((a, b) => a.name.localeCompare(b.name));
+  rows.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
   const text = rows.map((r) => `${r.hex}  ${r.name}\n`).join('');
   await mkdir(path.dirname(outFile), { recursive: true });
   await writeFile(outFile, text, 'utf8');

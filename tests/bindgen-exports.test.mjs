@@ -66,6 +66,17 @@ export type Point2D = {
   py: f32;
 };
 
+export type NonAlphaAlias = {
+  z: f32;
+  a: i32;
+  m: string;
+};
+
+export type NonAlphaOut = {
+  z: f32;
+  a: i32;
+};
+
 declare function host_record_event(ev: InputEvent, mult: i32): i32;
 declare function host_format_tag(prefix: string, id: u32): string;
 
@@ -90,6 +101,16 @@ export function __demo_step(dt: f32): Point2D {
 
 export function __demo_get_acc(): i32 {
   return gAcc;
+}
+
+export function __demo_non_alpha(obj: NonAlphaAlias, mod: i32, exp: i32): NonAlphaOut {
+  const tag: string = host_format_tag(obj.m, toU32(obj.a));
+  const nextA: i32 = obj.a + mod + exp + toI32(tag.length);
+  return { z: obj.z + 1.5, a: nextA };
+}
+
+export function __demo_div(a: i32, b: i32): i32 {
+  return a / b;
 }
 `;
 
@@ -205,6 +226,34 @@ static bool runTier(const char* tier_name, bool is_aot, const char* path) {
     demo::ui::Point2D pt = exp.__demo_step(4.5f);
     if (exp.last_status != 0 || std::fabs(pt.px - 215.5f) > 1e-4f || std::fabs(pt.py - 426.5f) > 1e-4f) {
         std::fprintf(stderr, "[%s] __demo_step mismatch: status=%d px=%f py=%f\\n", tier_name, exp.last_status, pt.px, pt.py);
+        tsfg_engine_destroy(eng);
+        return false;
+    }
+
+    // Non-alphabetical export type struct round-trip (verifies lexicographical slot order!)
+    // host_format_tag("slot", 40) == "slot#40" (len 7) => nextA = 40 + 1 + 2 + 7 = 50
+    demo::ui::NonAlphaAlias na_in{};
+    na_in.z = 10.25f;
+    na_in.a = 40;
+    na_in.m = "slot";
+    demo::ui::NonAlphaOut na_out = exp.__demo_non_alpha(na_in, 1, 2);
+    if (exp.last_status != 0 || na_out.a != 50 || std::fabs(na_out.z - 11.75f) > 1e-4f) {
+        std::fprintf(stderr, "[%s] __demo_non_alpha mismatch: status=%d a=%d z=%f\\n",
+            tier_name, exp.last_status, na_out.a, na_out.z);
+        tsfg_engine_destroy(eng);
+        return false;
+    }
+
+    // Trap-then-recover: div by zero sets last_status==2; subsequent valid call MUST succeed with last_status==0!
+    (void)exp.__demo_div(10, 0);
+    if (exp.last_status != 2) {
+        std::fprintf(stderr, "[%s] __demo_div(10,0) expected status=2, got %d\\n", tier_name, exp.last_status);
+        tsfg_engine_destroy(eng);
+        return false;
+    }
+    int32_t ok_div = exp.__demo_div(20, 4);
+    if (exp.last_status != 0 || ok_div != 5) {
+        std::fprintf(stderr, "[%s] recovery __demo_div(20,4) failed: status=%d res=%d\\n", tier_name, exp.last_status, ok_div);
         tsfg_engine_destroy(eng);
         return false;
     }
@@ -373,6 +422,32 @@ static int run_tier_pair(const char* label, int is_aot, const char* path) {
         return 0;
     }
 
+    /* Non-alphabetical export type struct round-trip in C11 */
+    /* host_format_tag("cslot", 10) == "cslot#10" (len 8) => nextA = 10 + 2 + 3 + 8 = 23 */
+    NonAlphaAlias na_in;
+    na_in.z = 4.5f;
+    na_in.a = 10;
+    na_in.m.data = "cslot";
+    na_in.m.len = 5u;
+    NonAlphaOut na_out;
+    if (demo_call___demo_non_alpha(&exp1, &na_in, 2, 3, &na_out) != 0 ||
+        na_out.a != 23 || fabsf(na_out.z - 6.0f) > 1e-4f) {
+        fprintf(stderr, "[%s] non_alpha mismatch: a=%d z=%f\\n",
+            label, na_out.a, na_out.z);
+        return 0;
+    }
+
+    /* Trap-then-recover in C11: div by 0 returns 2, next valid call returns 0 */
+    int32_t div_res = 0;
+    if (demo_call___demo_div(&exp1, 10, 0, &div_res) != 2) {
+        fprintf(stderr, "[%s] expected div-by-0 trap status 2\\n", label);
+        return 0;
+    }
+    if (demo_call___demo_div(&exp1, 21, 7, &div_res) != 0 || div_res != 3) {
+        fprintf(stderr, "[%s] expected recovery div(21,7)=3\\n", label);
+        return 0;
+    }
+
     tsfg_engine_unload_module(eng1, mod1);
     tsfg_engine_unload_module(eng2, mod2);
     tsfg_engine_destroy(eng1);
@@ -419,9 +494,9 @@ test('P3 2.1: Bidirectional bindgen --exports C++20 & C11 hosts with flat value 
     assert.equal(genCpp.status, 0, `bindgen cpp failed:\n${genCpp.stdout}\n${genCpp.stderr}`);
     const cppSummary = JSON.parse(genCpp.stdout.trim());
     assert.equal(cppSummary.status, 'ok');
-    assert.equal(cppSummary.structs, 2);
+    assert.equal(cppSummary.structs, 4);
     assert.equal(cppSummary.functions, 2);
-    assert.equal(cppSummary.exports, 4);
+    assert.equal(cppSummary.exports, 6);
 
     // 2. Generate C99 header with --exports
     const genC = spawnSync(
@@ -440,8 +515,8 @@ test('P3 2.1: Bidirectional bindgen --exports C++20 & C11 hosts with flat value 
     assert.equal(genC.status, 0, `bindgen c failed:\n${genC.stdout}\n${genC.stderr}`);
     const cSummary = JSON.parse(genC.stdout.trim());
     assert.equal(cSummary.status, 'ok');
-    assert.equal(cSummary.structs, 2);
-    assert.equal(cSummary.exports, 4);
+    assert.equal(cSummary.structs, 4);
+    assert.equal(cSummary.exports, 6);
 
     // 3. Compile script in single pass to BOTH .tbc (VM) and hot-so (AOT)
     const comp = spawnSync(
@@ -498,6 +573,21 @@ test('P3 2.1: Bidirectional bindgen --exports C++20 & C11 hosts with flat value 
     const runC = spawnSync(cExe, [outTbc, outHot], { encoding: 'utf8' });
     assert.equal(runC.status, 0, `c host failed:\n${runC.stdout}\n${runC.stderr}`);
     assert.match(runC.stdout, /C_BIDI_OK/);
+
+    // 6. Verify C99 header compiles cleanly when included from strict ISO C++20 (-pedantic -Werror)
+    const cInCpp = path.join(workDir, 'c_hdr_in_cpp.cpp');
+    await writeFile(cInCpp, '#include "bidi_c.h"\nint main() { return DEMO_EXPORT_FN_COUNT == 6u ? 0 : 1; }\n', 'utf8');
+    const ccCInCpp = spawnSync(
+      'g++',
+      [
+        '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-pedantic', '-fsyntax-only',
+        `-I${path.join(REPO_ROOT, 'include')}`,
+        `-I${workDir}`,
+        cInCpp,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.equal(ccCInCpp.status, 0, `g++ -pedantic failed on bidi_c.h:\n${ccCInCpp.stdout}\n${ccCInCpp.stderr}`);
 
     // Verify generated C header has zero global mutable state
     const cHdrText = await readFile(cHdr, 'utf8');

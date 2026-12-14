@@ -667,6 +667,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
             if (entry_count > functions[fi_idx].unfused_ops.len) return error.InvalidOpCount;
             if (entry_count > 0) {
                 const lines = allocator.alloc(bc.DebugLineEntry, entry_count) catch return error.OutOfMemory;
+                errdefer allocator.free(lines);
                 var prev_pc: u32 = 0;
                 for (0..entry_count) |ei| {
                     const entry_pc = try cur.readInt(u32);
@@ -674,15 +675,12 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                     const line = try cur.readInt(u32);
                     const column = try cur.readInt(u32);
                     if (entry_pc >= functions[fi_idx].unfused_ops.len) {
-                        allocator.free(lines);
                         return error.InvalidOpCount;
                     }
                     if (ei > 0 and entry_pc <= prev_pc) {
-                        allocator.free(lines);
                         return error.InvalidOpCount;
                     }
-                    if (file_id >= file_count and file_count > 0) {
-                        allocator.free(lines);
+                    if ((file_count > 0 and file_id >= file_count) or (file_count == 0 and file_id != 0)) {
                         return error.InvalidOpCount;
                     }
                     prev_pc = entry_pc;

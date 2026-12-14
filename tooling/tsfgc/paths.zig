@@ -7,7 +7,7 @@ const ju = @import("json-util.zig");
 
 pub const IS_WINDOWS = rt.platform.IS_WINDOWS;
 pub const EXE_EXT: []const u8 = if (IS_WINDOWS) ".exe" else "";
-pub const SHARED_EXT: []const u8 = if (IS_WINDOWS) ".dll" else ".so";
+pub const SHARED_EXT: []const u8 = if (IS_WINDOWS) ".dll" else if (rt.platform.IS_DARWIN) ".dylib" else ".so";
 pub const SHARED_PREFIX: []const u8 = if (IS_WINDOWS) "" else "lib";
 pub const STATIC_LIB_NAME: []const u8 = if (IS_WINDOWS) "tsfg_runtime.lib" else "libtsfg_runtime.a";
 

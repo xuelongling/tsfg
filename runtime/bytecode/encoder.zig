@@ -107,7 +107,14 @@ pub fn encodeModule(allocator: std.mem.Allocator, spec: RawModuleSpec) ![]u8 {
         }
     }
 
-    if (wire_ver >= VERSION_V3 and spec.debug_files.len > 0) {
+    var has_debug_lines = false;
+    for (spec.functions) |f| {
+        if (f.debug_lines.len > 0) {
+            has_debug_lines = true;
+            break;
+        }
+    }
+    if (wire_ver >= VERSION_V3 and (spec.debug_files.len > 0 or has_debug_lines)) {
         try payload.appendSlice(allocator, bc.DEBUG_MAGIC);
         try appendInt(allocator, &payload, u16, @intCast(spec.debug_files.len));
         for (spec.debug_files) |df| {

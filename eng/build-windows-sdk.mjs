@@ -7,7 +7,7 @@
 //   `tsfg-runtime.exe`, `tsfg-vm.exe`, and C/C++ host static/dynamic linking from an isolated
 //   directory with ZERO repository checkout, ZERO Node.js runtime, and ZERO product `.mjs` scripts!
 import { createHash } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
@@ -318,20 +318,18 @@ function isTsfgcBinaryStale(exePath, tsfgcSrcDir) {
   if (!exePath || !existsSync(exePath)) return true;
   if (isRuntimeArtifactStale(exePath)) return true;
   const binMtime = statSync(exePath).mtimeMs;
-  const srcNames = [
-    'main.zig',
-    'args.zig',
-    'bindgen.zig',
-    'cmd-release-audit.zig',
-    'pkg-manager.zig',
-    'pkg-deps.zig',
-    'aot-linker.zig',
-    'cmd-compile-run.zig',
-    'frontend-client.zig',
-  ];
-  for (const name of srcNames) {
-    const p = path.join(tsfgcSrcDir, name);
-    if (existsSync(p) && statSync(p).mtimeMs > binMtime) return true;
+  const stack = [tsfgcSrcDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    if (!dir || !existsSync(dir)) continue;
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        if (ent.name !== '.zig-cache' && ent.name !== 'zig-out') stack.push(full);
+      } else if (ent.name.endsWith('.zig') || ent.name === 'build.zig.zon') {
+        if (statSync(full).mtimeMs > binMtime) return true;
+      }
+    }
   }
   return false;
 }
@@ -630,7 +628,8 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   }
   const includeToolchain = opts.includeToolchain !== false;
   const includeLavapipe = opts.includeLavapipe !== false;
-  const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-windows-x64-sdk'));
+  const defaultDirName = includeToolchain ? 'tsfg-windows-x64-sdk' : 'tsfg-sdk-windows-x64';
+  const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), defaultDirName));
   await rm(sdkDir, { recursive: true, force: true });
   for (const sub of ['bin', 'lib', 'symbols', 'include', 'stdlib', 'tooling', 'contracts']) {
     await mkdir(path.join(sdkDir, sub), { recursive: true });
@@ -901,8 +900,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   });
   let tcRes = null;
   if (tcOutDir) {
+    const tcZipOpt = typeof wantZip === 'string' && res.zipPath
+      ? path.join(path.dirname(res.zipPath), 'tsfg-aot-toolchain-windows-x64.zip')
+      : Boolean(wantZip);
     tcRes = await buildWindowsX64AotToolchain(tcOutDir, {
-      zip: Boolean(wantZip),
+      zip: tcZipOpt,
     });
   }
   const sumTargets = [res.zipPath, tcRes?.zipPath].filter(Boolean);

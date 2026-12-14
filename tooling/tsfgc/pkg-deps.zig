@@ -160,22 +160,16 @@ fn resolveRelativeCandidateAlloc(
         return null;
     }
 
-    const cand1_raw = try std.fmt.allocPrint(allocator, "{s}.ts", .{joined});
-    defer allocator.free(cand1_raw);
-    if (try normalizeRelPosixPathAlloc(allocator, cand1_raw)) |norm1| {
-        const full1 = try std.fs.path.join(allocator, &.{ abs_proj, norm1 });
-        defer allocator.free(full1);
-        if (ju.fileExists(io, full1)) return norm1;
-        allocator.free(norm1);
-    }
-
-    const cand2_raw = try std.fmt.allocPrint(allocator, "{s}/index.ts", .{joined});
-    defer allocator.free(cand2_raw);
-    if (try normalizeRelPosixPathAlloc(allocator, cand2_raw)) |norm2| {
-        const full2 = try std.fs.path.join(allocator, &.{ abs_proj, norm2 });
-        defer allocator.free(full2);
-        if (ju.fileExists(io, full2)) return norm2;
-        allocator.free(norm2);
+    const suffixes = [_][]const u8{ ".ts", ".d.ts", "/index.ts", "/index.d.ts" };
+    for (suffixes) |sfx| {
+        const cand_raw = try std.fmt.allocPrint(allocator, "{s}{s}", .{ joined, sfx });
+        defer allocator.free(cand_raw);
+        if (try normalizeRelPosixPathAlloc(allocator, cand_raw)) |norm| {
+            const full = try std.fs.path.join(allocator, &.{ abs_proj, norm });
+            defer allocator.free(full);
+            if (ju.fileExists(io, full)) return norm;
+            allocator.free(norm);
+        }
     }
 
     return null;

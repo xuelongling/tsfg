@@ -93,8 +93,15 @@ fn writeArraySlot(rt: *R06Runtime, arr: *GcObject, idx: usize, val: TsfgVal) Run
 fn ensureByteArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
     const arr0 = arr_slot.* orelse return error.InvalidObject;
     if (arr0.bytes.len >= min_cap) return arr0;
-    var new_cap = @max(arr0.bytes.len * 2, 16);
-    while (new_cap < min_cap) new_cap *= 2;
+    var new_cap = @max(arr0.bytes.len *| 2, 16);
+    while (new_cap < min_cap) {
+        const doubled = new_cap *| 2;
+        if (doubled <= new_cap) {
+            new_cap = min_cap;
+            break;
+        }
+        new_cap = doubled;
+    }
 
     var pin = [_]RootSlot{.{ .kind = .live_ref, .ptr = arr0 }};
     var frame = RootFrame{ .slots = &pin };

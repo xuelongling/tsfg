@@ -162,9 +162,11 @@ export async function buildRuntimeStaticMatrix(outDir, opts = {}) {
     version,
   };
   await writeFile(path.join(stageDir, 'matrix-manifest.json'), canonical(manifest) + '\n', 'utf8');
+  const stageSums = await writeSha256Sums(path.join(stageDir, 'SHA256SUMS.txt'), sumFiles, { baseDir: stageDir });
 
   let archivePath = null;
   let archiveBytes = 0;
+  let archiveSumsPath = null;
   if (opts.archivePath) {
     archivePath = path.resolve(opts.archivePath);
     await mkdir(path.dirname(archivePath), { recursive: true });
@@ -176,16 +178,17 @@ export async function buildRuntimeStaticMatrix(outDir, opts = {}) {
       throw new Error(`runtime-matrix: tar archive failed:\n${tr.stderr.toString('utf8')}`);
     }
     archiveBytes = (await readFile(archivePath)).length;
-    sumFiles.push(archivePath);
+    const archSums = await writeSha256Sums(path.join(path.dirname(archivePath), 'SHA256SUMS.txt'), [archivePath]);
+    archiveSumsPath = archSums.outFile;
   }
 
-  const sums = await writeSha256Sums(path.join(stageDir, 'SHA256SUMS.txt'), sumFiles);
   return {
     stageDir,
     manifest,
     archivePath,
     archiveBytes,
-    sha256SumsPath: sums.outFile,
+    sha256SumsPath: archiveSumsPath ?? stageSums.outFile,
+    stageSha256SumsPath: stageSums.outFile,
     matrixDigest: sha256(Buffer.from(canonical(manifest), 'utf8')),
   };
 }

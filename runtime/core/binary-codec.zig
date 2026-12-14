@@ -199,8 +199,9 @@ pub fn allocReadScratchSpanFromVal(rt: *R06Runtime, elem_kind: u8, src: TsfgVal)
             const handle = try arena.allocScratchHandle(elem_kind, len, false);
             const arr = if (sp.edges.len > 0) sp.edges[0] else null;
             if (elem_kind == values.SCRATCH_ELEM_U8 and len > 0 and arr != null and array_ops.isPackedByteArray(arr.?)) {
-                const dst_meta = try arena.validateScratchHandle(handle);
                 const sp_start: usize = @as(u32, @truncate(sp.scalars[0]));
+                if (sp_start + len > arr.?.bytes.len) return error.IndexOutOfBounds;
+                const dst_meta = try arena.validateScratchHandle(handle);
                 const dst_start: usize = dst_meta.byte_offset;
                 @memcpy(arena.buf[dst_start .. dst_start + len], arr.?.bytes[sp_start .. sp_start + len]);
             } else {
@@ -217,6 +218,7 @@ pub fn allocReadScratchSpanFromVal(rt: *R06Runtime, elem_kind: u8, src: TsfgVal)
             const len = array_ops.arrayLen(arr);
             const handle = try arena.allocScratchHandle(elem_kind, len, false);
             if (elem_kind == values.SCRATCH_ELEM_U8 and len > 0 and array_ops.isPackedByteArray(arr)) {
+                if (len > arr.bytes.len) return error.IndexOutOfBounds;
                 const dst_meta = try arena.validateScratchHandle(handle);
                 const dst_start: usize = dst_meta.byte_offset;
                 @memcpy(arena.buf[dst_start .. dst_start + len], arr.bytes[0..len]);
@@ -297,6 +299,7 @@ fn readBytesChecked(rt: *R06Runtime, slot: *ByteCursorSlot, comptime width: u32)
             const arr = if (sp.edges.len > 0) sp.edges[0] else null;
             if (arr != null and array_ops.isPackedByteArray(arr.?)) {
                 const sp_start: usize = @as(u32, @truncate(sp.scalars[0]));
+                if (sp_start + end > arr.?.bytes.len) return error.IndexOutOfBounds;
                 @memcpy(&out, arr.?.bytes[sp_start + slot.offset .. sp_start + end]);
             } else {
                 var i: u32 = 0;
@@ -329,6 +332,7 @@ fn writeBytesChecked(rt: *R06Runtime, slot: *ByteCursorSlot, comptime width: u32
             const arr = if (sp.edges.len > 0) sp.edges[0] else null;
             if (arr != null and array_ops.isPackedByteArray(arr.?)) {
                 const sp_start: usize = @as(u32, @truncate(sp.scalars[0]));
+                if (sp_start + end > arr.?.bytes.len) return error.IndexOutOfBounds;
                 @memcpy(arr.?.bytes[sp_start + slot.offset .. sp_start + end], &bytes);
             } else {
                 var i: u32 = 0;
@@ -553,6 +557,7 @@ pub fn evalByteOp(rt: *R06Runtime, op_code: u32, cursor_val: TsfgVal, arg: TsfgV
                         const arr = if (sp.edges.len > 0) sp.edges[0] else null;
                         if (arr != null and array_ops.isPackedByteArray(arr.?)) {
                             const sp_start: usize = @as(u32, @truncate(sp.scalars[0]));
+                            if (sp_start + end > arr.?.bytes.len) return error.IndexOutOfBounds;
                             _ = string_ops.stringCopyUtf8Lossy(str_obj, arr.?.bytes.ptr + sp_start + slot.offset, byte_len);
                         } else if (std.unicode.utf8ValidateSlice(str_obj.bytes)) {
                             var i: u32 = 0;

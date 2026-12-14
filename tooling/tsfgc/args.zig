@@ -426,10 +426,8 @@ fn parseBuild(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
                 .ok => |sp| {
                     opts.emit_targets = sp.targets;
                     opts.emit_tbc = sp.emit_tbc;
-                    if (sp.emit_aot) {
-                        opts.emit_aot = true;
-                        if (sp.aot_mode) |m| opts.aot_mode = m;
-                    }
+                    opts.emit_aot = sp.emit_aot;
+                    if (sp.aot_mode) |m| opts.aot_mode = m;
                 },
                 .err => |e| return .{ .usage_error = e },
             }

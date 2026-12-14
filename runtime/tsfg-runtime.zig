@@ -111,6 +111,14 @@ pub export fn tsfg_engine_get_last_trap_info(handle: ?*anyopaque, out_info: ?*Ts
     return c_eng.getLastTrapInfo(handle, out_info);
 }
 
+pub export fn tsfg_engine_get_last_trap_info_sized(handle: ?*anyopaque, out_info: ?*TsfgTrapInfo, out_size: usize) callconv(.c) bool {
+    return c_eng.getLastTrapInfoSized(handle, out_info, out_size);
+}
+
+pub export fn tsfg_rt_clear_trap_if_idle(handle: ?*anyopaque) callconv(.c) void {
+    c_eng.clearTrapIfIdle(handle);
+}
+
 pub export fn tsfg_engine_enable_profiling(handle: ?*anyopaque, enabled: u8) callconv(.c) void {
     const eng = unwrapEngine(handle) orelse return;
     eng.enableProfiling(enabled != 0);

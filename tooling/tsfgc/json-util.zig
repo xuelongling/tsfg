@@ -31,6 +31,18 @@ pub fn writeFileBytes(io: std.Io, path: []const u8, data: []const u8) !void {
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = data });
 }
 
+pub fn writeFileBytesExecutable(io: std.Io, path: []const u8, data: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        if (parent.len > 0) {
+            std.Io.Dir.cwd().createDirPath(io, parent) catch {};
+        }
+    }
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .permissions = .executable_file });
+    defer file.close(io);
+    try file.writeStreamingAll(io, data);
+    file.setPermissions(io, .executable_file) catch {};
+}
+
 pub fn fileExists(io: std.Io, path: []const u8) bool {
     if (path.len == 0) return false;
     std.Io.Dir.cwd().access(io, path, .{}) catch return false;

@@ -624,6 +624,8 @@ typedef struct TsfgHostApi {
   void            (*byte_op)(void *eng, uint32_t op_code, const TsfgVal *cursor, const TsfgVal *arg, TsfgVal *out_val);
   int32_t         (*call_host_fn)(void *eng, const uint8_t *name_ptr, size_t name_len, const TsfgVal *args, uint32_t argc, TsfgVal *out_val);
   uint32_t        (*scratch_write_op)(void *eng, uint32_t op_code, uint64_t span_h, uint32_t offset, const TsfgVal *val);
+  void            (*record_aot_frame)(void *eng, const char *file, uint32_t line, uint32_t column, const char *function_name);
+  void*           (*alloc_byte_array)(void *eng, uint32_t initial_len);
 } TsfgHostApi;
 
 extern uint32_t tsfg_hot_module_fn_count(void);
@@ -835,6 +837,8 @@ void tsfg_rt_byte_view_release(void *eng, const TsfgVal *cursor) { if (g_host_ap
 void tsfg_rt_byte_op(void *eng, uint32_t op_code, const TsfgVal *cursor, const TsfgVal *arg, TsfgVal *out_val) { if (g_host_api) g_host_api->byte_op(eng, op_code, cursor, arg, out_val); else if (out_val) { TsfgVal u = {0,0,0,0}; *out_val = u; } }
 int32_t tsfg_rt_call_host_fn(void *eng, const uint8_t *name_ptr, size_t name_len, const TsfgVal *args, uint32_t argc, TsfgVal *out_val) { return g_host_api ? g_host_api->call_host_fn(eng, name_ptr, name_len, args, argc, out_val) : 13; }
 uint32_t tsfg_rt_scratch_write_op(void *eng, uint32_t op_code, uint64_t span_h, uint32_t offset, const TsfgVal *val) { return g_host_api ? g_host_api->scratch_write_op(eng, op_code, span_h, offset, val) : 0u; }
+void tsfg_rt_record_aot_frame(void *eng, const char *file, uint32_t line, uint32_t column, const char *function_name) { if (g_host_api && g_host_api->record_aot_frame) g_host_api->record_aot_frame(eng, file, line, column, function_name); }
+void *tsfg_rt_alloc_byte_array(void *eng, uint32_t initial_len) { return (g_host_api && g_host_api->alloc_byte_array) ? g_host_api->alloc_byte_array(eng, initial_len) : NULL; }
 ${exportWrappers.join('\n')}
 ${descDef}
 `;

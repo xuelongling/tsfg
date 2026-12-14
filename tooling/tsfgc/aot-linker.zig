@@ -489,7 +489,76 @@ fn linkLinuxElf(
     const rt_lib = if (is_hot) null else try sdk.resolveRuntimeStaticLibAlloc("linux-x86_64-gnu");
     defer if (rt_lib) |p| allocator.free(p);
 
-    // Prefer native ld.lld on Linux hosts if sysroot exists, else Zig cross-linker (`zig cc -target x86_64-linux-gnu`)
+    // For `hot-so` (calls host via TsfgHostApi table; libc/libm resolved dynamically by host),
+    // link directly with companion `ld.lld -shared` from `tsfg-aot-toolchain-linux-*` so no
+    // system `zig` or C sysroot is required.
+    if (is_shared and is_hot) {
+        if (sdk.resolveLdLldExeAlloc()) |lld_exe| {
+            defer allocator.free(lld_exe);
+            var lld_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer lld_argv.deinit(allocator);
+            try lld_argv.appendSlice(allocator, &.{
+                lld_exe,
+                "-shared",
+                "--eh-frame-hdr",
+                "-z",
+                "noexecstack",
+                entry_obj_path,
+                ir_obj_path,
+                "-o",
+                out_path,
+            });
+            if (ju.runProcessCapture(allocator, io, lld_argv.items, null, null)) |lld_cap_val| {
+                var lld_cap = lld_cap_val;
+                defer lld_cap.deinit(allocator);
+                if (lld_cap.exit_code == 0) return;
+                // Fall through to zig cc if available; otherwise emit ld.lld diagnostics.
+                const zig_fallback = sdk.resolveZigExeAlloc() catch {
+                    try ju.writeStderr(io, "tsfgc aot linux ld.lld failed:\n");
+                    try ju.writeStderr(io, if (lld_cap.stderr.len > 0) lld_cap.stderr else lld_cap.stdout);
+                    try ju.writeStderr(io, "\n");
+                    return error.LinkerFailed;
+                };
+                defer allocator.free(zig_fallback);
+                var z_argv: std.ArrayListUnmanaged([]const u8) = .empty;
+                defer z_argv.deinit(allocator);
+                try z_argv.appendSlice(allocator, &.{
+                    zig_fallback,
+                    "cc",
+                    "-target",
+                    "x86_64-linux-gnu",
+                    "-mcpu=x86_64_v2",
+                    "-fno-lto",
+                    "-fno-fast-math",
+                    if (fast_dev or std.mem.eql(u8, profile, "debug")) "-O0" else "-O2",
+                    "-shared",
+                    "-fPIC",
+                    entry_obj_path,
+                    ir_obj_path,
+                    "-lm",
+                    "-lpthread",
+                    "-ldl",
+                    "-o",
+                    out_path,
+                });
+                var z_cap = ju.runProcessCapture(allocator, io, z_argv.items, null, null) catch {
+                    try ju.writeStderr(io, "tsfgc aot linux ld.lld failed:\n");
+                    try ju.writeStderr(io, if (lld_cap.stderr.len > 0) lld_cap.stderr else lld_cap.stdout);
+                    try ju.writeStderr(io, "\n");
+                    return error.LinkerFailed;
+                };
+                defer z_cap.deinit(allocator);
+                if (z_cap.exit_code != 0) {
+                    try ju.writeStderr(io, "tsfgc aot linux link failed:\n");
+                    try ju.writeStderr(io, if (z_cap.stderr.len > 0) z_cap.stderr else z_cap.stdout);
+                    try ju.writeStderr(io, "\n");
+                    return error.LinkerFailed;
+                }
+                return;
+            } else |_| {}
+        } else |_| {}
+    }
+
     const zig_exe = try sdk.resolveZigExeAlloc();
     defer allocator.free(zig_exe);
 

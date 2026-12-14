@@ -156,7 +156,7 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
         auto chk = mb.callRet("tsfg_rt_shift_check", mb.i32Ty, {engArg, cnt64, mb.cI32(64)});
         auto bad = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, chk, mb.cI32(0));
         auto *okB = createBlock();
-        mlir::cf::CondBranchOp::create(mb.b, loc(), bad, exitBlk, okB);
+        mlir::cf::CondBranchOp::create(mb.b, loc(), bad, trapExitBlk ? trapExitBlk : exitBlk, okB);
         mb.b.setInsertionPointToStart(okB);
       }
       auto amt64 = mlir::arith::AndIOp::create(mb.b, loc(), cnt64, mb.cI64(63));
@@ -235,7 +235,7 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
       auto chk = mb.callRet("tsfg_rt_shift_check", mb.i32Ty, {engArg, cnt64, mb.cI32(shiftWidth)});
       auto bad = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, chk, mb.cI32(0));
       auto *okB = createBlock();
-      mlir::cf::CondBranchOp::create(mb.b, loc(), bad, exitBlk, okB);
+      mlir::cf::CondBranchOp::create(mb.b, loc(), bad, trapExitBlk ? trapExitBlk : exitBlk, okB);
       mb.b.setInsertionPointToStart(okB);
     }
     auto sh32 = mlir::arith::AndIOp::create(mb.b, loc(), ri, mb.cI32(31));

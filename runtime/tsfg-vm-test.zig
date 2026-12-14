@@ -1157,3 +1157,80 @@ test "R05 VM v3: GC reclamation (zero permanent pinning), vtable MethodInlineCac
     try std.testing.expectEqual(vm.OutcomeStatus.trap, ecs_oob.status);
     try std.testing.expectEqualStrings("r01-t-bounds", ecs_oob.code);
 }
+
+test "P2 1.3 Wave A regressions: truncated TSFGDBG1 leak-free rejection, direct recursion depth backtrace, sized trap info & clear_trap_if_idle" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // 1. Direct recursion function hitting call_depth = 8 must preserve call stack frames!
+    const bytes = try bc.encodeModule(alloc, .{
+        .module_id = MOD_ID,
+        .abi_hash = ABI_HASH,
+        .static_schema_hash = SCHEMA_HASH,
+        .debug_files = &.{"src/recurse.ts"},
+        .functions = &.{
+            .{
+                .function_id = makeFnId(120),
+                .is_exported = true,
+                .name = "spinForever",
+                .param_count = 0,
+                .reg_count = 2,
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .call_direct, .dst = 0, .a = 0, .b = 0, .imm32 = 0 },
+                    .{ .op = .ret, .a = 0 },
+                },
+                .debug_lines = &.{
+                    .{ .pc = 0, .file_id = 0, .line = 10, .column = 1 },
+                    .{ .pc = 1, .file_id = 0, .line = 11, .column = 5 },
+                    .{ .pc = 2, .file_id = 0, .line = 12, .column = 1 },
+                },
+            },
+        },
+    });
+    defer alloc.free(bytes);
+
+    // 1a. Truncating the TSFGDBG1 trailer (with updated header length + digest) must fail cleanly with zero allocator leaks!
+    if (bytes.len > 64) {
+        const trunc = try alloc.dupe(u8, bytes[0 .. bytes.len - 3]);
+        defer alloc.free(trunc);
+        std.mem.writeInt(u32, trunc[12..16], @intCast(trunc.len), .little);
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(trunc[48..], &digest, .{});
+        @memcpy(trunc[16..48], &digest);
+        const trunc_res = bc.verifyAndPredecode(alloc, trunc, ABI_HASH);
+        try std.testing.expectError(error.Truncated, trunc_res);
+    }
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, ABI_HASH);
+    defer mod.deinit();
+
+    const inst = try vm.VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    const out = inst.callFunction(makeFnId(120), &.{}, .{ .call_depth = 8 }, null);
+    try std.testing.expectEqual(vm.OutcomeStatus.trap, out.status);
+    try std.testing.expectEqualStrings("r01-t-depth", out.code);
+    try std.testing.expectEqual(@as(u8, 8), out.trap_frame_count);
+    try std.testing.expectEqual(@as(u32, 0), out.trap_frames[0].fn_idx);
+    const loc0 = mod.lookupDebugLoc(out.trap_frames[0].fn_idx, out.trap_frames[0].pc) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 10), loc0.line);
+    const loc1 = mod.lookupDebugLoc(out.trap_frames[1].fn_idx, out.trap_frames[1].pc) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 11), loc1.line);
+
+    // 2. C ABI: tsfg_engine_get_last_trap_info_sized + tsfg_rt_clear_trap_if_idle
+    const c_abi = @import("tsfg-runtime.zig");
+    const eng = c_abi.tsfg_engine_create(2 * 1024 * 1024, 4096, 1) orelse return error.TestUnexpectedResult;
+    defer c_abi.tsfg_engine_destroy(eng);
+
+    c_abi.tsfg_rt_set_trap(eng, 11);
+    var small_buf: [24]u8 align(@alignOf(rt_mod.values.TsfgTrapInfo)) = [_]u8{0xAA} ** 24;
+    try std.testing.expect(c_abi.tsfg_engine_get_last_trap_info_sized(eng, @ptrCast(&small_buf), small_buf.len));
+    // First 4 bytes = trap_code (11)
+    try std.testing.expectEqual(@as(i32, 11), std.mem.readInt(i32, small_buf[0..4], .little));
+    // Clearing trap when idle resets trap_code to 0
+    c_abi.tsfg_rt_clear_trap_if_idle(eng);
+    try std.testing.expectEqual(@as(i32, 0), c_abi.tsfg_rt_get_trap(eng));
+}
+

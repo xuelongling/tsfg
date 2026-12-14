@@ -194,6 +194,8 @@ void tsfg_engine_set_call_budget(TsfgEngineHandle engine, uint64_t fuel, uint32_
 void tsfg_engine_set_log_callback(TsfgEngineHandle engine, TsfgLogCallback callback, void* user_data);
 bool tsfg_engine_get_stats(TsfgEngineHandle engine, TsfgEngineStats* out_stats);
 bool tsfg_engine_get_last_trap_info(TsfgEngineHandle engine, TsfgTrapInfo* out_info);
+bool tsfg_engine_get_last_trap_info_sized(TsfgEngineHandle engine, TsfgTrapInfo* out_info, size_t out_size);
+void tsfg_rt_clear_trap_if_idle(TsfgEngineHandle engine);
 void tsfg_engine_enable_profiling(TsfgEngineHandle engine, uint8_t enabled);
 int32_t tsfg_engine_export_profile_json(TsfgEngineHandle engine, char** out_json_ptr, size_t* out_json_len);
 void tsfg_engine_free_buffer(TsfgEngineHandle engine, void* ptr, size_t len);
