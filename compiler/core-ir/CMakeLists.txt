@@ -43,6 +43,12 @@ elseif(TSFG_MLIR_SDK_DIR)
   add_definitions(${_tsfg_sdk_definitions} -DLLVM_BUILD_STATIC -D_HAS_EXCEPTIONS=0 -D_SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING)
   set(LLVM_RUNTIME_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/bin")
   set(LLVM_LIBRARY_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/lib")
+  if(UNIX AND NOT APPLE AND TARGET zstd::libzstd_static AND TARGET zstd::libzstd_shared)
+    get_target_property(_tsfg_zstd_shared zstd::libzstd_shared IMPORTED_LOCATION)
+    if(_tsfg_zstd_shared)
+      set_target_properties(zstd::libzstd_static PROPERTIES IMPORTED_LOCATION "${_tsfg_zstd_shared}")
+    endif()
+  endif()
 endif()
 
 if(NOT LLVM_MAIN_SRC_DIR OR NOT LLVM_BINARY_DIR)
@@ -114,6 +120,12 @@ set(_tsfg_core_backend_libraries
 
 add_library(tsfg-core-common OBJECT ${_tsfg_core_common})
 set_target_properties(tsfg-core-common PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(UNIX)
+  target_compile_options(tsfg-core-common PRIVATE -fno-exceptions -ffunction-sections -fdata-sections)
+  if(NOT LLVM_ENABLE_RTTI)
+    target_compile_options(tsfg-core-common PRIVATE -fno-rtti)
+  endif()
+endif()
 target_include_directories(tsfg-core-common
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}"
          "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
@@ -127,6 +139,15 @@ target_link_libraries(tsfg-core-common PUBLIC ${_tsfg_core_libraries})
 
 add_library(tsfg_core_ir SHARED ${_tsfg_core_cabi})
 target_compile_definitions(tsfg_core_ir PRIVATE TSFG_CORE_IR_BUILD_DLL)
+if(UNIX)
+  target_compile_options(tsfg_core_ir PRIVATE -fno-exceptions -ffunction-sections -fdata-sections)
+  if(NOT LLVM_ENABLE_RTTI)
+    target_compile_options(tsfg_core_ir PRIVATE -fno-rtti)
+  endif()
+  if(NOT APPLE)
+    target_link_options(tsfg_core_ir PRIVATE -Wl,--gc-sections -Wl,--exclude-libs,ALL -Wl,--no-undefined)
+  endif()
+endif()
 target_include_directories(tsfg_core_ir PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../include")
 target_link_libraries(tsfg_core_ir PRIVATE tsfg-core-common ${_tsfg_core_backend_libraries})
 set_target_properties(tsfg_core_ir PROPERTIES
@@ -138,6 +159,12 @@ set_target_properties(tsfg_core_ir PROPERTIES
 
 add_library(tsfg_core_ir_static STATIC ${_tsfg_core_cabi} $<TARGET_OBJECTS:tsfg-core-common>)
 target_compile_definitions(tsfg_core_ir_static PUBLIC TSFG_CORE_IR_STATIC)
+if(UNIX)
+  target_compile_options(tsfg_core_ir_static PRIVATE -fno-exceptions -ffunction-sections -fdata-sections)
+  if(NOT LLVM_ENABLE_RTTI)
+    target_compile_options(tsfg_core_ir_static PRIVATE -fno-rtti)
+  endif()
+endif()
 target_include_directories(tsfg_core_ir_static
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../../include"
   PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

@@ -5,9 +5,9 @@
 ## 任务清单
 
 ### 1.1 项目级增量构建、单次双产物与 `--watch`
-- [ ] **Workspace / 清单构建**（`tooling/tsfgc/`）：支持在 `tsfg.project.json` 中声明多子项目依赖图（含 `.tpkg` 拓扑排序）与内容哈希缓存（`.tsfg-cache/`），未变更目标自动跳过。
-- [ ] **单次前端双产物（`--emit tbc,hot-dll` / `--emit tbc,hot-so`）**：复用同一次前端 AST / HIR 与 Core IR 校验结果，并行产出 `.tbc` 与 AOT 原生库。
-- [ ] **热更监听（`tsfgc build --watch --json-events`）**：监听源文件变更执行增量重编，向 stdout 输出结构化 JSON 事件（供 `dong` `LiveReloader` 直接消费）。
+- [x] **Workspace / 清单构建**（`tooling/tsfgc/`）：支持在 `tsfg.project.json` 中声明多子项目依赖图（含 `.tpkg` 拓扑排序与传递依赖挂载）与内容哈希缓存（`.tsfg-cache/`），未变更目标自动跳过。
+- [x] **单次前端双产物（`--emit tbc,hot-dll` / `--emit tbc,hot-so`）**：复用同一次前端 AST / HIR 与 Core IR 校验结果，并行产出 `.tbc` 与 AOT 原生库。
+- [x] **热更监听（`tsfgc build --watch --json-events`）**：监听源文件变更执行增量重编，向 stdout 输出结构化 JSON 事件（供 `dong` `LiveReloader` 直接消费）。
 
 ### 1.2 SDK 拆包瘦身、多平台矩阵与原生构建包描述
 - [ ] **拆包流水线**（`eng/build-windows-sdk.mjs`、`eng/build-linux-sdk.mjs`、新增 macOS 打包脚本）：

@@ -872,13 +872,37 @@ uint32_t parseFloat16AsF32Bits(const HirExpr &expr) {
   return halfToCanonF32Bits(df);
 }
 
+static uint64_t parseIntegerPrefix(llvm::StringRef s, bool *outNeg) {
+  s = s.trim();
+  bool neg = false;
+  if (s.consume_front("-")) neg = true;
+  else s.consume_front("+");
+  if (outNeg) *outNeg = neg;
+  unsigned radix = 10;
+  if (s.consume_front_insensitive("0x")) radix = 16;
+  else if (s.consume_front_insensitive("0b")) radix = 2;
+  else if (s.consume_front_insensitive("0o")) radix = 8;
+  uint64_t acc = 0;
+  for (char c : s) {
+    unsigned d = 255;
+    if (c >= '0' && c <= '9') d = static_cast<unsigned>(c - '0');
+    else if (c >= 'a' && c <= 'f') d = 10u + static_cast<unsigned>(c - 'a');
+    else if (c >= 'A' && c <= 'F') d = 10u + static_cast<unsigned>(c - 'A');
+    if (d >= radix) break;
+    acc = acc * radix + d;
+  }
+  return acc;
+}
+
 int64_t parseInt64Val(llvm::StringRef s) {
   if (s.empty()) return 0;
   int64_t v = 0;
   if (!s.getAsInteger(0, v)) return v;
   uint64_t u = 0;
   if (!s.getAsInteger(0, u)) return static_cast<int64_t>(u);
-  return static_cast<int64_t>(std::strtoll(s.str().c_str(), nullptr, 0));
+  bool neg = false;
+  uint64_t mag = parseIntegerPrefix(s, &neg);
+  return neg ? static_cast<int64_t>(0ULL - mag) : static_cast<int64_t>(mag);
 }
 
 uint64_t parseUint64Val(llvm::StringRef s) {
@@ -887,7 +911,9 @@ uint64_t parseUint64Val(llvm::StringRef s) {
   if (!s.getAsInteger(0, u)) return u;
   int64_t v = 0;
   if (!s.getAsInteger(0, v)) return static_cast<uint64_t>(v);
-  return static_cast<uint64_t>(std::strtoull(s.str().c_str(), nullptr, 0));
+  bool neg = false;
+  uint64_t mag = parseIntegerPrefix(s, &neg);
+  return neg ? (0ULL - mag) : mag;
 }
 
 std::vector<uint16_t> utf8ToUtf16(llvm::StringRef s) {

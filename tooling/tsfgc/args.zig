@@ -8,9 +8,9 @@ pub const HELP_TEXT =
     "Usage: tsfgc <command> [options]\n" ++
     "  init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n" ++
     "  check <file.ts> [--entry <fn>] [--json] [--timings]\n" ++
-    "  build [project-dir] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll|so|hot-dll|hot-so] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]\n" ++
+    "  build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|...] [--mode exe|dll|so|hot-dll|hot-so|obj] [--target windows-x86_64-msvc|linux-x86_64-gnu] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n" ++
     "  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N] [--json]\n" ++
-    "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|obj] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n" ++
+    "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|obj] [--emit tbc,hot-dll|tbc,hot-so|...] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n" ++
     "    AOT modes: exe (standalone binary), dll/so (standalone private runtime), hot-dll/hot-so (shared host TsfgEngineHandle via tsfg_hot_bind_host_api), obj (unlinked object)\n" ++
     "  pkg <build|pack|verify|info> [target] [--out <path>] [--abi-hash <hash>] [--contract-set-id <id>]\n" ++
     "  bench [filter|file.ts|dir] [--compiler-incremental] [--json] [--report <path>] [--iters N] [--warmup W]\n" ++
@@ -40,16 +40,24 @@ pub const CheckOpts = struct {
 
 pub const BuildOpts = struct {
     project_dir: []const u8 = ".",
+    project_file: ?[]const u8 = null,
     out_dir: ?[]const u8 = null,
     cache_dir: ?[]const u8 = null,
     clean: bool = false,
     emit_aot: bool = false,
+    emit_tbc: bool = true,
+    emit_targets: []const []const u8 = &.{},
     aot_mode: []const u8 = "exe",
+    target: []const u8 = rt.platform.TARGET_NAME,
     profile: []const u8 = "release",
     strip_reflection: bool = false,
     reflection_mode: ?[]const u8 = null,
     timings: bool = false,
     report_path: ?[]const u8 = null,
+    watch: bool = false,
+    json_events: bool = false,
+    poll_ms: u64 = 75,
+    max_events: ?usize = null,
 };
 
 pub const RunOpts = struct {
@@ -70,6 +78,8 @@ pub const AotOpts = struct {
     entry: []const u8 = "main",
     entries: []const []const u8 = &.{},
     mode: []const u8 = "exe",
+    emit_tbc: bool = false,
+    emit_targets: []const []const u8 = &.{},
     out_path: ?[]const u8 = null,
     profile: []const u8 = "release",
     fast_dev: bool = false,
@@ -200,9 +210,9 @@ fn isHelpFlag(s: []const u8) bool {
 fn subcommandHelp(cmd: []const u8) []const u8 {
     if (std.mem.eql(u8, cmd, "init")) return "Usage: tsfgc init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n";
     if (std.mem.eql(u8, cmd, "check")) return "Usage: tsfgc check <file.ts> [--entry <fn>] [--json] [--timings]\n";
-    if (std.mem.eql(u8, cmd, "build")) return "Usage: tsfgc build [project-dir] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--mode exe|dll|so|hot-dll|hot-so] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--timings] [--report <path>]\n";
+    if (std.mem.eql(u8, cmd, "build")) return "Usage: tsfgc build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|...] [--mode exe|dll|so|hot-dll|hot-so|obj] [--target windows-x86_64-msvc|linux-x86_64-gnu] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n";
     if (std.mem.eql(u8, cmd, "run")) return "Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--breakpoint-pc N] [--json]\n";
-    if (std.mem.eql(u8, cmd, "aot")) return "Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|obj] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n  Modes: exe = standalone executable, dll/so = standalone private runtime library, hot-dll/hot-so = host-shared runtime module (exports tsfg_hot_bind_host_api), obj = unlinked object file\n";
+    if (std.mem.eql(u8, cmd, "aot")) return "Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|obj] [--emit tbc,hot-dll|tbc,hot-so|...] [--out <path>] [--profile debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n  Modes: exe = standalone executable, dll/so = standalone private runtime library, hot-dll/hot-so = host-shared runtime module (exports tsfg_hot_bind_host_api), obj = unlinked object file\n";
     if (std.mem.eql(u8, cmd, "pkg")) return "Usage: tsfgc pkg <build|pack|verify|info> [target] [--out <path>] [--abi-hash <hash>] [--contract-set-id <id>]\n";
     if (std.mem.eql(u8, cmd, "bench")) return "Usage: tsfgc bench [filter|file.ts|dir] [--compiler-incremental] [--json] [--report <path>] [--iters N] [--warmup W]\n";
     if (std.mem.eql(u8, cmd, "trace")) return "Usage: tsfgc trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] --out <trace.json>\n";
@@ -314,12 +324,66 @@ fn parseCheck(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
     return .{ .check = opts };
 }
 
+fn isValidAotModeToken(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "exe") or
+        std.mem.eql(u8, tok, "dll") or
+        std.mem.eql(u8, tok, "so") or
+        std.mem.eql(u8, tok, "hot-dll") or
+        std.mem.eql(u8, tok, "hot-so") or
+        std.mem.eql(u8, tok, "obj");
+}
+
+const ParsedEmitSpec = struct {
+    targets: []const []const u8,
+    emit_tbc: bool,
+    emit_aot: bool,
+    aot_mode: ?[]const u8,
+};
+
+fn parseEmitSpec(
+    arena: std.mem.Allocator,
+    cmd: []const u8,
+    raw: []const u8,
+) !union(enum) { ok: ParsedEmitSpec, err: []const u8 } {
+    const toks = try splitCommaAlloc(arena, raw);
+    if (toks.len == 0) {
+        return .{ .err = try std.fmt.allocPrint(arena, "tsfgc {s} usage: --emit requires at least one target (tbc, tpkg, hot-dll, hot-so, dll, so, exe, obj)", .{cmd}) };
+    }
+    var emit_tbc = false;
+    var emit_aot = false;
+    var aot_mode: ?[]const u8 = null;
+    for (toks) |tok| {
+        if (std.mem.eql(u8, tok, "tbc") or std.mem.eql(u8, tok, "bytecode") or std.mem.eql(u8, tok, "tpkg")) {
+            emit_tbc = true;
+        } else if (isValidAotModeToken(tok)) {
+            if (aot_mode != null and !std.mem.eql(u8, aot_mode.?, tok)) {
+                return .{ .err = try std.fmt.allocPrint(arena, "tsfgc {s} usage: --emit cannot specify multiple AOT modes ('{s}' and '{s}')", .{ cmd, aot_mode.?, tok }) };
+            }
+            emit_aot = true;
+            aot_mode = tok;
+        } else {
+            return .{ .err = try std.fmt.allocPrint(arena, "tsfgc {s} usage: unknown --emit target '{s}' (expected tbc, tpkg, hot-dll, hot-so, dll, so, exe, obj)", .{ cmd, tok }) };
+        }
+    }
+    return .{ .ok = .{
+        .targets = toks,
+        .emit_tbc = emit_tbc,
+        .emit_aot = emit_aot,
+        .aot_mode = aot_mode,
+    } };
+}
+
 fn parseBuild(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
     if (raw_args.len >= 2 and isHelpFlag(raw_args[1])) return .{ .help = .{ .text = subcommandHelp("build"), .exit_code = 0 } };
     var opts = BuildOpts{};
     var start_idx: usize = 1;
     if (raw_args.len >= 2 and !std.mem.startsWith(u8, raw_args[1], "-")) {
-        opts.project_dir = raw_args[1];
+        if (std.mem.endsWith(u8, raw_args[1], ".json")) {
+            opts.project_file = raw_args[1];
+            opts.project_dir = std.fs.path.dirname(raw_args[1]) orelse ".";
+        } else {
+            opts.project_dir = raw_args[1];
+        }
         start_idx = 2;
     }
     var i: usize = start_idx;
@@ -329,6 +393,73 @@ fn parseBuild(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
             opts.clean = true;
         } else if (std.mem.eql(u8, a, "--aot")) {
             opts.emit_aot = true;
+        } else if (std.mem.eql(u8, a, "--project")) {
+            switch (try requireVal(arena, "build", raw_args, i)) {
+                .val => |v| {
+                    if (std.mem.endsWith(u8, v, ".json")) {
+                        opts.project_file = v;
+                        opts.project_dir = std.fs.path.dirname(v) orelse ".";
+                    } else {
+                        opts.project_dir = v;
+                        opts.project_file = null;
+                    }
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--emit") or std.mem.startsWith(u8, a, "--emit=")) {
+            const raw_emit: []const u8 = if (std.mem.startsWith(u8, a, "--emit="))
+                a[7..]
+            else switch (try requireVal(arena, "build", raw_args, i)) {
+                .val => |v| blk: {
+                    i += 1;
+                    break :blk v;
+                },
+                .err => |e| return .{ .usage_error = e },
+            };
+            switch (try parseEmitSpec(arena, "build", raw_emit)) {
+                .ok => |sp| {
+                    opts.emit_targets = sp.targets;
+                    opts.emit_tbc = sp.emit_tbc;
+                    if (sp.emit_aot) {
+                        opts.emit_aot = true;
+                        if (sp.aot_mode) |m| opts.aot_mode = m;
+                    }
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--target")) {
+            switch (try requireVal(arena, "build", raw_args, i)) {
+                .val => |v| {
+                    opts.target = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--watch")) {
+            opts.watch = true;
+        } else if (std.mem.eql(u8, a, "--json-events")) {
+            opts.json_events = true;
+        } else if (std.mem.eql(u8, a, "--poll-ms")) {
+            switch (try requireVal(arena, "build", raw_args, i)) {
+                .val => |v| {
+                    const ms = std.fmt.parseInt(u64, v, 10) catch 0;
+                    if (ms == 0) return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --poll-ms '{s}' (expected positive integer)", .{v}) };
+                    opts.poll_ms = ms;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--max-events")) {
+            switch (try requireVal(arena, "build", raw_args, i)) {
+                .val => |v| {
+                    const n = std.fmt.parseInt(usize, v, 10) catch 0;
+                    if (n == 0) return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --max-events '{s}' (expected positive integer)", .{v}) };
+                    opts.max_events = n;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
         } else if (std.mem.eql(u8, a, "--strip-reflection")) {
             opts.strip_reflection = true;
             opts.reflection_mode = "stripped";
@@ -504,6 +635,24 @@ fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
                 .val => |v| {
                     opts.mode = v;
                     i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--emit") or std.mem.startsWith(u8, a, "--emit=")) {
+            const raw_emit: []const u8 = if (std.mem.startsWith(u8, a, "--emit="))
+                a[7..]
+            else switch (try requireVal(arena, "aot", raw_args, i)) {
+                .val => |v| blk: {
+                    i += 1;
+                    break :blk v;
+                },
+                .err => |e| return .{ .usage_error = e },
+            };
+            switch (try parseEmitSpec(arena, "aot", raw_emit)) {
+                .ok => |sp| {
+                    opts.emit_targets = sp.targets;
+                    opts.emit_tbc = sp.emit_tbc;
+                    if (sp.aot_mode) |m| opts.mode = m;
                 },
                 .err => |e| return .{ .usage_error = e },
             }

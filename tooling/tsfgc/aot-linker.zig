@@ -67,80 +67,39 @@ pub fn targetToTriple(target: []const u8) []const u8 {
     return "x86_64-pc-windows-msvc";
 }
 
-pub fn compileAotArtifact(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    sdk: *const paths.SdkPaths,
-    fe: *fe_mod.FrontendClient,
-    bridge: *core_mod.CoreIrBridge,
-    params: AotCompileParams,
-) !AotArtifact {
-    const t_total = std.Io.Timestamp.now(io, .awake);
-    const is_linux_target = std.mem.eql(u8, params.target, "linux-x86_64-gnu");
-    const triple = targetToTriple(params.target);
+pub fn effectiveAotMode(target: []const u8, mode: []const u8) []const u8 {
+    const is_linux_target = std.mem.eql(u8, target, "linux-x86_64-gnu");
+    if (is_linux_target and std.mem.eql(u8, mode, "dll")) return "so";
+    if (is_linux_target and std.mem.eql(u8, mode, "hot-dll")) return "hot-so";
+    if (!is_linux_target and std.mem.eql(u8, mode, "so")) return "dll";
+    if (!is_linux_target and std.mem.eql(u8, mode, "hot-so")) return "hot-dll";
+    return mode;
+}
 
-    const eff_mode: []const u8 = if (is_linux_target and std.mem.eql(u8, params.mode, "dll"))
-        "so"
-    else if (is_linux_target and std.mem.eql(u8, params.mode, "hot-dll"))
-        "hot-so"
-    else
-        params.mode;
+pub fn aotOutputExt(target: []const u8, mode: []const u8) []const u8 {
+    const is_linux_target = std.mem.eql(u8, target, "linux-x86_64-gnu");
+    const eff = effectiveAotMode(target, mode);
+    if (std.mem.eql(u8, eff, "obj")) return if (is_linux_target) "o" else "obj";
+    if (std.mem.eql(u8, eff, "hot-dll") or std.mem.eql(u8, eff, "dll")) return "dll";
+    if (std.mem.eql(u8, eff, "hot-so") or std.mem.eql(u8, eff, "so")) return "so";
+    return if (is_linux_target) "" else "exe";
+}
 
+pub fn buildCoreIrEmitFlags(
+    target: []const u8,
+    mode: []const u8,
+    profile: []const u8,
+    fast_dev: bool,
+    isa: ?[]const u8,
+    emit_also_bytecode: bool,
+) u32 {
+    const eff_mode = effectiveAotMode(target, mode);
     const is_obj_only = std.mem.eql(u8, eff_mode, "obj");
     const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so");
     const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
 
-    // 1. Frontend -> HIR (TSFGHIR2 or JSON), pipelining Core IR library load behind frontend boot
-    var abs_ts: ?[]u8 = null;
-    defer if (abs_ts) |p| allocator.free(p);
-    var discovered_deps: ?pkg_mod.ProjectDepsContext = null;
-    defer if (discovered_deps) |*d| d.deinit();
-
-    var pending = if (params.virtual_source) |src|
-        try fe.beginCompile(.{
-            .root_file = params.virtual_path,
-            .files = &.{.{ .path = params.virtual_path, .content = src }},
-            .package_dts = params.package_dts,
-            .target = params.target,
-            .prefer_binary_hir = true,
-            .resolve_imports_from_disk = false,
-        })
-    else blk: {
-        const ts_p = params.ts_file orelse return error.MissingInputFile;
-        abs_ts = try ju.resolvePathAlloc(allocator, io, ts_p);
-        var eff_root: ?[]const u8 = params.project_root;
-        var eff_pkg_dts: []const fe_mod.VirtualFile = params.package_dts;
-        if (eff_root == null and eff_pkg_dts.len == 0) {
-            discovered_deps = try pkg_mod.discoverEnclosingProjectDeps(allocator, io, abs_ts.?);
-            if (discovered_deps) |*d| {
-                eff_root = d.project_root;
-                eff_pkg_dts = d.virtual_files;
-            }
-        }
-        break :blk try fe.beginCompile(.{
-            .project_root = eff_root orelse std.fs.path.dirname(abs_ts.?),
-            .root_file = abs_ts.?,
-            .package_dts = eff_pkg_dts,
-            .target = params.target,
-            .prefer_binary_hir = true,
-            .resolve_imports_from_disk = true,
-        });
-    };
-    errdefer pending.deinit(allocator);
-    if (pending.in_flight and bridge.ctx == null) {
-        bridge.preload();
-    }
-    var fe_res = try fe.finishCompile(&pending);
-    defer fe_res.deinit();
-    if (!fe_res.ok) {
-        try ju.writeStderr(io, fe_res.error_message);
-        try ju.writeStderr(io, "\n");
-        return error.FrontendCompileFailed;
-    }
-
-    // 2. Core IR -> memory .obj (+ native entry .obj + optional .tbc/.tmeta)
     var emit_flags: u32 = core_mod.EmitFlags.AOT_OBJ;
-    if (params.emit_also_bytecode) emit_flags |= core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA;
+    if (emit_also_bytecode) emit_flags |= core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA;
     if (!is_obj_only) {
         emit_flags |= core_mod.EmitFlags.AOT_ENTRY_OBJ;
         if (is_hot) {
@@ -149,29 +108,47 @@ pub fn compileAotArtifact(
             emit_flags |= core_mod.EmitFlags.AOT_ENTRY_DLL;
         }
     }
-    if (!params.fast_dev and !std.mem.eql(u8, params.profile, "debug")) {
+    if (!fast_dev and !std.mem.eql(u8, profile, "debug")) {
         emit_flags |= core_mod.EmitFlags.RELEASE_O2;
     }
-    if (params.isa) |isa_s| {
+    if (isa) |isa_s| {
         if (std.mem.eql(u8, isa_s, "avx2")) emit_flags |= core_mod.EmitFlags.ISA_AVX2;
     }
+    return emit_flags;
+}
 
-    var only_joined: ?[]u8 = null;
-    defer if (only_joined) |s| allocator.free(s);
-    if (params.emit_only_fn_ids.len > 0) {
-        only_joined = try std.mem.join(allocator, ",", params.emit_only_fn_ids);
-    }
+pub const LinkCoreOutputParams = struct {
+    target: []const u8 = rt.platform.TARGET_NAME,
+    mode: []const u8 = "exe",
+    profile: []const u8 = "release",
+    fast_dev: bool = false,
+    emit_pdb: bool = true,
+    out_path: ?[]const u8 = null,
+    out_dir: ?[]const u8 = null,
+    tag: ?[]const u8 = null,
+    source_hint: []const u8 = "/src/main.ts",
+    frontend_snapshot_ns: u64 = 0,
+    hir_core_ir_ns: u64 = 0,
+    bytecode_emit_ns: u64 = 0,
+    mlir_llvm_codegen_ns: u64 = 0,
+};
 
-    const t_cg = std.Io.Timestamp.now(io, .awake);
-    var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
-        .emit_flags = emit_flags,
-        .bytecode_version = 3,
-        .target_triple = triple,
-        .entry_export_name = params.entry,
-        .emit_only_fn_ids = only_joined,
-    });
-    defer core_out.deinit();
-    const codegen_ns = ju.elapsedNs(t_cg, io);
+/// Link an already-emitted `core_mod.CompileOutput` into its native target artifact without
+/// re-running the TypeScript frontend or Core IR verification.
+pub fn linkAotFromCoreOutput(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    core_out: *const core_mod.CompileOutput,
+    params: LinkCoreOutputParams,
+) !AotArtifact {
+    const t_link_total = std.Io.Timestamp.now(io, .awake);
+    const is_linux_target = std.mem.eql(u8, params.target, "linux-x86_64-gnu");
+    const triple = targetToTriple(params.target);
+    const eff_mode = effectiveAotMode(params.target, params.mode);
+    const is_obj_only = std.mem.eql(u8, eff_mode, "obj");
+    const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so");
+    const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
 
     if (core_out.status != 0 or core_out.aot_obj.len == 0) {
         try ju.writeStderr(io, if (core_out.error_utf8.len > 0) core_out.error_utf8 else "tsfgc aot: core-ir object emission failed");
@@ -179,7 +156,6 @@ pub fn compileAotArtifact(
         return error.CoreIrEmitFailed;
     }
 
-    // 3. Prepare output paths
     const hash_hex = try ju.sha256HexAlloc(allocator, core_out.aot_obj);
     defer allocator.free(hash_hex);
     const work_dir = if (params.out_dir) |od|
@@ -194,8 +170,7 @@ pub fn compileAotArtifact(
     try std.Io.Dir.cwd().createDirPath(io, work_dir);
 
     const stem = params.tag orelse blk: {
-        const src_name = abs_ts orelse params.virtual_path;
-        const base = std.fs.path.basename(src_name);
+        const base = std.fs.path.basename(params.source_hint);
         break :blk if (std.mem.endsWith(u8, base, ".ts")) base[0 .. base.len - 3] else base;
     };
 
@@ -223,10 +198,11 @@ pub fn compileAotArtifact(
             .tmeta = if (core_out.tmeta.len > 0) try allocator.dupe(u8, core_out.tmeta) else &.{},
             .aot_meta = if (core_out.aot_meta.len > 0) try allocator.dupe(u8, core_out.aot_meta) else &.{},
             .timings = .{
-                .frontend_snapshot_ns = fe_res.frontend_snapshot_ns,
-                .hir_core_ir_ns = fe_res.hir_compile_ns,
-                .mlir_llvm_codegen_ns = codegen_ns,
-                .total_ns = ju.elapsedNs(t_total, io),
+                .frontend_snapshot_ns = params.frontend_snapshot_ns,
+                .hir_core_ir_ns = params.hir_core_ir_ns,
+                .bytecode_emit_ns = params.bytecode_emit_ns,
+                .mlir_llvm_codegen_ns = params.mlir_llvm_codegen_ns,
+                .total_ns = params.frontend_snapshot_ns +| params.hir_core_ir_ns +| params.bytecode_emit_ns +| params.mlir_llvm_codegen_ns +| ju.elapsedNs(t_link_total, io),
             },
         };
     }
@@ -301,13 +277,118 @@ pub fn compileAotArtifact(
         .tmeta = if (core_out.tmeta.len > 0) try allocator.dupe(u8, core_out.tmeta) else &.{},
         .aot_meta = if (core_out.aot_meta.len > 0) try allocator.dupe(u8, core_out.aot_meta) else &.{},
         .timings = .{
-            .frontend_snapshot_ns = fe_res.frontend_snapshot_ns,
-            .hir_core_ir_ns = fe_res.hir_compile_ns,
-            .mlir_llvm_codegen_ns = codegen_ns,
+            .frontend_snapshot_ns = params.frontend_snapshot_ns,
+            .hir_core_ir_ns = params.hir_core_ir_ns,
+            .bytecode_emit_ns = params.bytecode_emit_ns,
+            .mlir_llvm_codegen_ns = params.mlir_llvm_codegen_ns,
             .lld_link_ns = link_ns,
-            .total_ns = ju.elapsedNs(t_total, io),
+            .total_ns = params.frontend_snapshot_ns +| params.hir_core_ir_ns +| params.bytecode_emit_ns +| params.mlir_llvm_codegen_ns +| link_ns,
         },
     };
+}
+
+pub fn compileAotArtifact(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    fe: *fe_mod.FrontendClient,
+    bridge: *core_mod.CoreIrBridge,
+    params: AotCompileParams,
+) !AotArtifact {
+    const t_total = std.Io.Timestamp.now(io, .awake);
+    const triple = targetToTriple(params.target);
+
+    // 1. Frontend -> HIR (TSFGHIR2 or JSON), pipelining Core IR library load behind frontend boot
+    var abs_ts: ?[]u8 = null;
+    defer if (abs_ts) |p| allocator.free(p);
+    var discovered_deps: ?pkg_mod.ProjectDepsContext = null;
+    defer if (discovered_deps) |*d| d.deinit();
+
+    var pending = if (params.virtual_source) |src|
+        try fe.beginCompile(.{
+            .root_file = params.virtual_path,
+            .files = &.{.{ .path = params.virtual_path, .content = src }},
+            .package_dts = params.package_dts,
+            .target = params.target,
+            .prefer_binary_hir = true,
+            .resolve_imports_from_disk = false,
+        })
+    else blk: {
+        const ts_p = params.ts_file orelse return error.MissingInputFile;
+        abs_ts = try ju.resolvePathAlloc(allocator, io, ts_p);
+        var eff_root: ?[]const u8 = params.project_root;
+        var eff_pkg_dts: []const fe_mod.VirtualFile = params.package_dts;
+        if (eff_root == null and eff_pkg_dts.len == 0) {
+            discovered_deps = try pkg_mod.discoverEnclosingProjectDeps(allocator, io, abs_ts.?);
+            if (discovered_deps) |*d| {
+                eff_root = d.project_root;
+                eff_pkg_dts = d.virtual_files;
+            }
+        }
+        break :blk try fe.beginCompile(.{
+            .project_root = eff_root orelse std.fs.path.dirname(abs_ts.?),
+            .root_file = abs_ts.?,
+            .package_dts = eff_pkg_dts,
+            .target = params.target,
+            .prefer_binary_hir = true,
+            .resolve_imports_from_disk = true,
+        });
+    };
+    errdefer pending.deinit(allocator);
+    if (pending.in_flight and bridge.ctx == null) {
+        bridge.preload();
+    }
+    var fe_res = try fe.finishCompile(&pending);
+    defer fe_res.deinit();
+    if (!fe_res.ok) {
+        try ju.writeStderr(io, fe_res.error_message);
+        try ju.writeStderr(io, "\n");
+        return error.FrontendCompileFailed;
+    }
+
+    // 2. Core IR -> memory .obj (+ native entry .obj + optional .tbc/.tmeta in ONE single pass)
+    const emit_flags = buildCoreIrEmitFlags(
+        params.target,
+        params.mode,
+        params.profile,
+        params.fast_dev,
+        params.isa,
+        params.emit_also_bytecode,
+    );
+
+    var only_joined: ?[]u8 = null;
+    defer if (only_joined) |s| allocator.free(s);
+    if (params.emit_only_fn_ids.len > 0) {
+        only_joined = try std.mem.join(allocator, ",", params.emit_only_fn_ids);
+    }
+
+    const t_cg = std.Io.Timestamp.now(io, .awake);
+    var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
+        .emit_flags = emit_flags,
+        .bytecode_version = 3,
+        .target_triple = triple,
+        .entry_export_name = params.entry,
+        .emit_only_fn_ids = only_joined,
+    });
+    defer core_out.deinit();
+    const codegen_ns = ju.elapsedNs(t_cg, io);
+
+    var art = try linkAotFromCoreOutput(allocator, io, sdk, &core_out, .{
+        .target = params.target,
+        .mode = params.mode,
+        .profile = params.profile,
+        .fast_dev = params.fast_dev,
+        .emit_pdb = params.emit_pdb,
+        .out_path = params.out_path,
+        .out_dir = params.out_dir,
+        .tag = params.tag,
+        .source_hint = abs_ts orelse params.virtual_path,
+        .frontend_snapshot_ns = fe_res.frontend_snapshot_ns,
+        .hir_core_ir_ns = fe_res.hir_compile_ns,
+        .mlir_llvm_codegen_ns = codegen_ns,
+    });
+    art.timings.total_ns = ju.elapsedNs(t_total, io);
+    return art;
 }
 
 fn linkWindowsPe(
@@ -562,13 +643,23 @@ pub fn runAotCommand(
         .mode = if (opts.run) "exe" else opts.mode,
         .profile = opts.profile,
         .fast_dev = opts.fast_dev,
+        .emit_also_bytecode = opts.emit_tbc,
         .emit_only_fn_ids = opts.emit_only_fn_ids,
         .isa = opts.isa,
         .out_path = opts.out_path,
     }) catch return 2;
     defer art.deinit();
 
-    if (opts.run and !std.mem.eql(u8, art.target, "linux-x86_64-gnu")) {
+    var bc_path: ?[]u8 = null;
+    defer if (bc_path) |p| allocator.free(p);
+    if (opts.emit_tbc and art.bytecode.len > 0) {
+        bc_path = try replaceExtAlloc(allocator, art.out_path, ".tbc");
+        try ju.writeFileBytes(io, bc_path.?, art.bytecode);
+    }
+
+    const can_run_native = (rt.platform.IS_LINUX and std.mem.eql(u8, art.target, "linux-x86_64-gnu")) or
+        (!rt.platform.IS_LINUX and !std.mem.eql(u8, art.target, "linux-x86_64-gnu"));
+    if (opts.run and can_run_native) {
         var meta = try compile_run.parseTmetaExports(allocator, if (art.aot_meta.len > 0) art.aot_meta else art.tmeta, opts.entry);
         defer meta.deinit();
         const ptypes: ?[]const []const u8 = if (meta.param_types.len > 0) meta.param_types else null;
@@ -624,6 +715,11 @@ pub fn runAotCommand(
             try ju.appendJsonString(&out, allocator, art.out_path);
             try out.appendSlice(allocator, ",\"pdbPath\":");
             if (art.pdb_path) |pp| try ju.appendJsonString(&out, allocator, pp) else try out.appendSlice(allocator, "null");
+            if (bc_path) |bp| {
+                try out.appendSlice(allocator, ",\"bytecodePath\":");
+                try ju.appendJsonString(&out, allocator, bp);
+                try out.appendSlice(allocator, ",\"singlePassDualEmit\":true");
+            }
             if (art.fast_dev) try out.appendSlice(allocator, ",\"fastDevLink\":true");
             if (opts.timings) {
                 try out.appendSlice(allocator, ",\"timingsMs\":");
@@ -661,6 +757,11 @@ pub fn runAotCommand(
     try ju.appendJsonString(&out, allocator, art.obj_path);
     try out.appendSlice(allocator, ",\"pdbPath\":");
     if (art.pdb_path) |pp| try ju.appendJsonString(&out, allocator, pp) else try out.appendSlice(allocator, "null");
+    if (bc_path) |bp| {
+        try out.appendSlice(allocator, ",\"bytecodePath\":");
+        try ju.appendJsonString(&out, allocator, bp);
+        try out.appendSlice(allocator, ",\"singlePassDualEmit\":true");
+    }
     if (opts.timings) {
         try out.appendSlice(allocator, ",\"timingsMs\":");
         try art.timings.appendJson(&out, allocator);

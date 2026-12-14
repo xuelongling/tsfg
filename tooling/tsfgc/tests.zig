@@ -11,6 +11,7 @@ const compile_run = @import("cmd-compile-run.zig");
 const aot_mod = @import("aot-linker.zig");
 const pkg_mod = @import("pkg-manager.zig");
 const pkg_deps = @import("pkg-deps.zig");
+const workspace_build = @import("workspace-build.zig");
 const init_bench_trace = @import("cmd-init-bench-trace.zig");
 const bindgen_mod = @import("bindgen.zig");
 const audit_mod = @import("cmd-release-audit.zig");
@@ -862,3 +863,118 @@ test "bindgen CLI parsing, TS/DTS parser (constants, enums, decorators, 20 host 
     const free_pos = std.mem.indexOf(u8, str_tramp, "if (p3_hbuf) free(p3_hbuf);").?;
     try std.testing.expect(alloc_pos < free_pos);
 }
+
+test "P2 1.1 CLI parser supports --project, --emit tbc,hot-dll/hot-so, --watch, --json-events" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Workspace --project with dual-artifact --emit tbc,hot-dll and --watch --json-events
+    const b1 = try args_mod.parseArgs(a, &.{
+        "build",
+        "--project",
+        "workspace/tsfg.project.json",
+        "--emit",
+        "tbc,hot-dll",
+        "--watch",
+        "--json-events",
+        "--poll-ms",
+        "50",
+        "--max-events",
+        "2",
+    });
+    try std.testing.expect(b1 == .build);
+    try std.testing.expectEqualStrings("workspace/tsfg.project.json", b1.build.project_file.?);
+    try std.testing.expectEqualStrings("workspace", b1.build.project_dir);
+    try std.testing.expect(b1.build.emit_tbc);
+    try std.testing.expect(b1.build.emit_aot);
+    try std.testing.expectEqualStrings("hot-dll", b1.build.aot_mode);
+    try std.testing.expect(b1.build.watch);
+    try std.testing.expect(b1.build.json_events);
+    try std.testing.expectEqual(@as(u64, 50), b1.build.poll_ms);
+    try std.testing.expectEqual(@as(usize, 2), b1.build.max_events.?);
+
+    // --emit=tbc,hot-so on Linux or Windows
+    const b2 = try args_mod.parseArgs(a, &.{ "build", "app/tsfg.project.json", "--emit=tbc,hot-so", "--target", "linux-x86_64-gnu" });
+    try std.testing.expect(b2 == .build);
+    try std.testing.expectEqualStrings("app/tsfg.project.json", b2.build.project_file.?);
+    try std.testing.expect(b2.build.emit_tbc and b2.build.emit_aot);
+    try std.testing.expectEqualStrings("hot-so", b2.build.aot_mode);
+    try std.testing.expectEqualStrings("linux-x86_64-gnu", b2.build.target);
+
+    // Invalid --emit rejected
+    const bad_emit = try args_mod.parseArgs(a, &.{ "build", ".", "--emit", "tbc,bogus" });
+    try std.testing.expect(bad_emit == .usage_error);
+    const multi_aot = try args_mod.parseArgs(a, &.{ "build", ".", "--emit", "hot-dll,exe" });
+    try std.testing.expect(multi_aot == .usage_error);
+
+    // tsfgc aot --emit tbc,hot-so
+    const aot_dual = try args_mod.parseArgs(a, &.{ "aot", "main.ts", "--emit", "tbc,hot-so", "--out", "dist/main.so" });
+    try std.testing.expect(aot_dual == .aot);
+    try std.testing.expect(aot_dual.aot.emit_tbc);
+    try std.testing.expectEqualStrings("hot-so", aot_dual.aot.mode);
+
+    // Single-pass dual-emit flag composition
+    const flags = aot_mod.buildCoreIrEmitFlags("linux-x86_64-gnu", "hot-dll", "release", false, null, true);
+    try std.testing.expect((flags & core_mod.EmitFlags.BYTECODE) != 0);
+    try std.testing.expect((flags & core_mod.EmitFlags.TMETA) != 0);
+    try std.testing.expect((flags & core_mod.EmitFlags.AOT_OBJ) != 0);
+    try std.testing.expect((flags & core_mod.EmitFlags.AOT_ENTRY_OBJ) != 0);
+    try std.testing.expect((flags & core_mod.EmitFlags.AOT_ENTRY_HOT) != 0);
+    try std.testing.expect((flags & core_mod.EmitFlags.RELEASE_O2) != 0);
+    try std.testing.expectEqualStrings("hot-so", aot_mod.effectiveAotMode("linux-x86_64-gnu", "hot-dll"));
+    try std.testing.expectEqualStrings("hot-dll", aot_mod.effectiveAotMode("windows-x86_64-msvc", "hot-so"));
+}
+
+test "P2 1.1 workspace topological sort handles diamond .tpkg DAGs and rejects cycles" {
+    const alloc = std.testing.allocator;
+
+    // Diamond graph: app -> {ui, math}; ui -> core; math -> core (declared via .tpkg path + pkg name + dependsOn)
+    const nodes = [_]workspace_build.TopoNodeInput{
+        .{
+            .name = "app",
+            .rel_path = "apps/app",
+            .out_tpkg_path = "/ws/apps/app/dist/app.tpkg",
+            .dep_pkg_names = &.{"@ws/ui"},
+            .dep_pkg_paths = &.{"/ws/packages/math/dist/math.tpkg"},
+        },
+        .{
+            .name = "@ws/ui",
+            .rel_path = "packages/ui",
+            .out_tpkg_path = "/ws/packages/ui/dist/@ws/ui.tpkg",
+            .depends_on = &.{"packages/core"},
+        },
+        .{
+            .name = "math",
+            .rel_path = "packages/math",
+            .out_tpkg_path = "/ws/packages/math/dist/math.tpkg",
+            .dep_pkg_names = &.{"core"},
+        },
+        .{
+            .name = "core",
+            .rel_path = "packages/core",
+            .out_tpkg_path = "/ws/packages/core/dist/core.tpkg",
+        },
+    };
+    var res = try workspace_build.topoSortWorkspaceNodesAlloc(alloc, &nodes);
+    defer res.deinit(alloc);
+    try std.testing.expect(res == .ok);
+    const ord = res.ok;
+    try std.testing.expectEqual(@as(usize, 4), ord.len);
+    // core must come first; @ws/ui and math in deterministic lex order; app must come last
+    try std.testing.expectEqualStrings("core", nodes[ord[0]].name);
+    try std.testing.expectEqualStrings("@ws/ui", nodes[ord[1]].name);
+    try std.testing.expectEqualStrings("math", nodes[ord[2]].name);
+    try std.testing.expectEqualStrings("app", nodes[ord[3]].name);
+
+    // Cycle detection
+    const cyclic = [_]workspace_build.TopoNodeInput{
+        .{ .name = "alpha", .rel_path = "a", .dep_pkg_names = &.{"beta"} },
+        .{ .name = "beta", .rel_path = "b", .dep_pkg_names = &.{"alpha"} },
+    };
+    var cyc_res = try workspace_build.topoSortWorkspaceNodesAlloc(alloc, &cyclic);
+    defer cyc_res.deinit(alloc);
+    try std.testing.expect(cyc_res == .cycle);
+    try std.testing.expect(std.mem.indexOf(u8, cyc_res.cycle, "r12-workspace-cycle") != null);
+}
+
