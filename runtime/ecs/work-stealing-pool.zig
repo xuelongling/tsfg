@@ -9,6 +9,33 @@ pub const DEFAULT_WORKER_SCRATCH_BYTES: usize = 64 * 1024;
 
 threadlocal var tls_current_worker_id: usize = 0;
 
+pub fn setCurrentWorkerId(worker_id: usize) usize {
+    const prev = tls_current_worker_id;
+    tls_current_worker_id = worker_id;
+    return prev;
+}
+
+/// Unconditional TLS bind/restore guard shared across internal worker slices,
+/// single-worker deterministic execution, and external host job dispatchers.
+pub const WorkerTlsGuard = struct {
+    prev_arena: ?*ValueArena,
+    prev_worker_id: usize,
+
+    pub inline fn enter(worker_id: usize, arena: *ValueArena) WorkerTlsGuard {
+        const prev_arena = values.setCurrentWorkerArena(arena);
+        const prev_wid = setCurrentWorkerId(worker_id);
+        return .{
+            .prev_arena = prev_arena,
+            .prev_worker_id = prev_wid,
+        };
+    }
+
+    pub inline fn exit(self: WorkerTlsGuard) void {
+        _ = values.setCurrentWorkerArena(self.prev_arena);
+        _ = setCurrentWorkerId(self.prev_worker_id);
+    }
+};
+
 pub const CancelToken = struct {
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
@@ -231,6 +258,10 @@ pub const PersistentThreadPool = struct {
         return &self.worker_arenas[worker_idx];
     }
 
+    pub fn resetAllArenas(self: *PersistentThreadPool) void {
+        for (self.worker_arenas) |*a| a.reset();
+    }
+
     pub fn currentWorkerArena() ?*ValueArena {
         return values.currentWorkerArena();
     }
@@ -249,12 +280,10 @@ pub const PersistentThreadPool = struct {
         const n_active = self.current_n_workers;
         if (id >= n_active) return;
         const arena = &self.worker_arenas[id];
-        const prev_tls = values.setCurrentWorkerArena(arena);
-        const prev_wid = tls_current_worker_id;
-        tls_current_worker_id = id;
+        const tls_guard = WorkerTlsGuard.enter(id, arena);
         defer {
-            _ = values.setCurrentWorkerArena(prev_tls);
-            tls_current_worker_id = prev_wid;
+            arena.reset();
+            tls_guard.exit();
         }
         while (true) {
             if (self.failed.load(.acquire)) return;
@@ -345,12 +374,10 @@ pub const PersistentThreadPool = struct {
         if (self.deterministic or self.worker_count == 1) {
             var stats = JobStats{ .distinct_workers = 1, .deterministic = true };
             const arena = &self.worker_arenas[0];
-            const prev_tls = values.setCurrentWorkerArena(arena);
-            const prev_wid = tls_current_worker_id;
-            tls_current_worker_id = 0;
+            const tls_guard = WorkerTlsGuard.enter(0, arena);
             defer {
-                _ = values.setCurrentWorkerArena(prev_tls);
-                tls_current_worker_id = prev_wid;
+                arena.reset();
+                tls_guard.exit();
             }
             for (0..task_count) |i| {
                 if (cancel_token) |ct| {

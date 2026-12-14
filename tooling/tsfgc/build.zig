@@ -99,9 +99,11 @@ pub fn build(b: *std.Build) void {
     test_mod.addImport("tsfg_runtime", test_runtime_mod);
     test_mod.addImport("build_options", test_opts_mod);
 
+    const host_is_posix = host_target.result.os.tag != .windows;
     const unit_tests = b.addTest(.{
         .name = "test-tsfgc",
         .root_module = test_mod,
+        .use_llvm = if (host_is_posix and host_target.result.cpu.arch == .x86_64) true else null,
     });
     const run_tests = b.addRunArtifact(unit_tests);
     test_step.dependOn(&run_tests.step);

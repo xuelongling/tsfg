@@ -538,3 +538,7 @@ test "E5 Adversarial CommandBuffer rejects stale handles, double-despawn, bogus 
     try std.testing.expectError(error.StaleEntity, world.getFieldF32(e3, pos_id, 0));
     try std.testing.expectEqual(@as(usize, 0), ecs.countSoaPackedMismatches(&world));
 }
+
+test {
+    _ = @import("tests-s7-host-jobs.zig");
+}

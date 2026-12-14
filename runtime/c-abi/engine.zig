@@ -11,8 +11,13 @@ const gpu = @import("../vulkan-gpu.zig");
 const rt_facade = @import("../tsfg-runtime.zig");
 const loader_abi = @import("loader-abi.zig");
 const c_vb = @import("vec-binary-abi.zig");
+const host_types = @import("../core/host-types.zig");
+const host_alloc = @import("../core/host-allocator.zig");
+const job_disp = @import("../ecs/job-dispatcher.zig");
+const host_delegation_abi = @import("host-delegation-abi.zig");
 
 pub const ABI_VERSION: u32 = 1;
+pub const DEFAULT_INITIAL_SCHEMA = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 pub const TsfgVal = core_rt.TsfgVal;
 pub const TsfgAotShadowFrame = gc.CAotShadowFrame;
 pub const TsfgStringView = core_rt.StringView;
@@ -27,6 +32,15 @@ pub const TsfgTrapInfo = core_rt.TsfgTrapInfo;
 pub const TsfgLogCallback = core_rt.TsfgLogCallback;
 pub const TsfgEngineStats = core_rt.TsfgEngineStats;
 pub const TsfgHostApi = core_rt.TsfgHostApi;
+pub const TsfgAllocatorDesc = host_types.TsfgAllocatorDesc;
+pub const TsfgJobDispatcherDesc = host_types.TsfgJobDispatcherDesc;
+pub const TsfgParallelRangeFn = host_types.TsfgParallelRangeFn;
+pub const TsfgBatchTaskFn = host_types.TsfgBatchTaskFn;
+pub const TsfgEcsChunkView = host_types.TsfgEcsChunkView;
+pub const TsfgEcsChunkKernelFn = host_types.TsfgEcsChunkKernelFn;
+pub const HostAllocator = host_alloc.HostAllocator;
+pub const HostJobDispatcher = job_disp.HostJobDispatcher;
+pub const JobBackend = job_disp.JobBackend;
 pub const TSFG_LOAD_AUTO_INIT = core_rt.TSFG_LOAD_AUTO_INIT;
 pub const TSFG_HOT_MODULE_DESC_MAGIC = core_rt.TSFG_HOT_MODULE_DESC_MAGIC;
 pub const TSFG_HOT_MODULE_DESC_VERSION = core_rt.TSFG_HOT_MODULE_DESC_VERSION;
@@ -175,7 +189,7 @@ pub const AotExecState = struct {
         }
     }
 
-    fn visitRoots(ctx: *anyopaque, updater: *const fn (*gc.GenGc, *?*gc.GcObject) gc.GcError!void, gc_inst: *gc.GenGc) gc.GcError!void {
+    pub fn visitRoots(ctx: *anyopaque, updater: *const fn (*gc.GenGc, *?*gc.GcObject) gc.GcError!void, gc_inst: *gc.GenGc) gc.GcError!void {
         const self: *AotExecState = @ptrCast(@alignCast(ctx));
         try visitTsfgValSlice(self.globals.items, updater, gc_inst);
         if (self.has_exc) {
@@ -193,8 +207,13 @@ pub const TsfgModule = loader_abi.TsfgModule;
 /// and QPC Profiler.
 pub const TsfgEngine = struct {
     allocator: std.mem.Allocator,
+    base_allocator: std.mem.Allocator,
+    base_host_allocator: ?*HostAllocator = null,
+    sub_host_allocator: ?*HostAllocator = null,
     user_data: ?*anyopaque = null,
     loaded_module_count: u32 = 0,
+    max_heap_bytes: usize = 16 * 1024 * 1024,
+    arena_bytes: usize = 65536,
     rt: *core_rt.R06Runtime,
     hot: hot_reload.HotReloadRuntime,
     aot: AotExecState = .{},
@@ -202,6 +221,7 @@ pub const TsfgEngine = struct {
     dynamic_world: ecs.DynamicEcsWorld,
     jobs: ecs.WorkStealingJobSystem,
     pool: ?*ecs.PersistentThreadPool = null,
+    host_job_dispatcher: ?*HostJobDispatcher = null,
     worker_threads: usize = 4,
     gpu_device: ?gpu.VulkanGpuDevice = null,
     vm_modules: std.ArrayListUnmanaged(*bytecode.VerifiedModule) = .empty,
@@ -227,6 +247,9 @@ pub const TsfgEngine = struct {
 
         eng.* = .{
             .allocator = allocator,
+            .base_allocator = allocator,
+            .max_heap_bytes = max_heap_bytes,
+            .arena_bytes = arena_bytes,
             .rt = rt,
             .hot = hot,
             .aot = .{},
@@ -234,6 +257,7 @@ pub const TsfgEngine = struct {
             .dynamic_world = ecs.DynamicEcsWorld.init(allocator),
             .jobs = ecs.WorkStealingJobSystem.init(allocator, worker_threads, false),
             .pool = null,
+            .host_job_dispatcher = null,
             .worker_threads = if (worker_threads == 0) 1 else worker_threads,
             .gpu_device = null,
         };
@@ -246,6 +270,24 @@ pub const TsfgEngine = struct {
         return eng;
     }
 
+    pub fn createWithHostAllocator(
+        host_ha: *HostAllocator,
+        max_heap_bytes: usize,
+        arena_bytes: usize,
+        worker_threads: usize,
+        initial_schema_hash: []const u8,
+    ) !*TsfgEngine {
+        const eng = try create(
+            host_ha.allocator(),
+            max_heap_bytes,
+            arena_bytes,
+            worker_threads,
+            initial_schema_hash,
+        );
+        eng.base_host_allocator = host_ha;
+        return eng;
+    }
+
     pub fn ensureThreadPool(self: *TsfgEngine) !*ecs.PersistentThreadPool {
         if (self.pool) |p| return p;
         const p = try ecs.PersistentThreadPool.create(self.allocator, self.worker_threads);
@@ -253,7 +295,13 @@ pub const TsfgEngine = struct {
         return p;
     }
 
-    pub fn destroy(self: *TsfgEngine) void {
+    pub fn jobBackend(self: *TsfgEngine) !JobBackend {
+        if (self.host_job_dispatcher) |d| return .{ .host_dispatcher = d };
+        const p = try self.ensureThreadPool();
+        return .{ .internal_pool = p };
+    }
+
+    pub fn deinitSubsystems(self: *TsfgEngine) void {
         const alloc = self.allocator;
         if (self.aot.hook_attached) {
             self.rt.gc.unregisterHandleHook(&self.aot);
@@ -262,24 +310,33 @@ pub const TsfgEngine = struct {
         var hfn_it = self.host_native_fns.keyIterator();
         while (hfn_it.next()) |kp| alloc.free(kp.*);
         self.host_native_fns.deinit(alloc);
+        self.host_native_fns = .empty;
         var buf_it = self.owned_c_buffers.iterator();
         while (buf_it.next()) |kv| {
             const p: [*]u8 = @ptrFromInt(kv.key_ptr.*);
             alloc.free(p[0..kv.value_ptr.*]);
         }
         self.owned_c_buffers.deinit(alloc);
+        self.owned_c_buffers = .empty;
         self.aot.deinit(alloc);
+        self.aot = .{};
         self.hot.detachVmInstance();
         for (self.vm_instances.items) |inst| inst.destroy();
         self.vm_instances.deinit(alloc);
+        self.vm_instances = .empty;
         for (self.vm_modules.items) |m| {
             m.deinit();
             alloc.destroy(m);
         }
         self.vm_modules.deinit(alloc);
+        self.vm_modules = .empty;
         if (self.gpu_device) |*dev| {
             dev.deinit();
             self.gpu_device = null;
+        }
+        if (self.host_job_dispatcher) |d| {
+            d.destroy();
+            self.host_job_dispatcher = null;
         }
         if (self.pool) |p| {
             p.destroy();
@@ -289,7 +346,16 @@ pub const TsfgEngine = struct {
         self.world.deinit();
         self.hot.deinit();
         self.rt.destroy();
-        alloc.destroy(self);
+    }
+
+    pub fn destroy(self: *TsfgEngine) void {
+        const base_alloc = self.base_allocator;
+        const base_ha = self.base_host_allocator;
+        const sub_ha = self.sub_host_allocator;
+        self.deinitSubsystems();
+        if (sub_ha) |sha| sha.destroySelf();
+        base_alloc.destroy(self);
+        if (base_ha) |bha| bha.destroySelf();
     }
 
     pub fn enableProfiling(self: *TsfgEngine, enabled: bool) void {
@@ -855,4 +921,5 @@ pub const arenaSpanSet = c_vb.arenaSpanSet;
 comptime {
     _ = loader_abi;
     _ = c_vb;
+    _ = host_delegation_abi;
 }

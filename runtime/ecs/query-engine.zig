@@ -7,6 +7,7 @@ const pool_mod = @import("work-stealing-pool.zig");
 const isa_dispatch = @import("isa-dispatch.zig");
 const query_filters = @import("query-filters.zig");
 const command_buffer = @import("command-buffer.zig");
+const job_disp = @import("job-dispatcher.zig");
 
 const EcsError = legacy.EcsError;
 const Chunk = legacy.Chunk;
@@ -18,6 +19,7 @@ const PersistentThreadPool = pool_mod.PersistentThreadPool;
 const QueryFilter = query_filters.QueryFilter;
 const WaveCommandQueue = command_buffer.WaveCommandQueue;
 const ChunkCommandRecorder = command_buffer.ChunkCommandRecorder;
+pub const JobBackend = job_disp.JobBackend;
 
 // ============================================================================
 // Batch SIMD Query Interpreter (4-wide @Vector + Exact First-Failure Preservation)
@@ -172,6 +174,7 @@ pub const ChunkKernelCtx = struct {
     system_idx: u32 = 0,
     chunk_id: u64 = 0,
     cmds: ?*ChunkCommandRecorder = null,
+    wave_cmd_queue: ?*WaveCommandQueue = null,
 };
 
 pub const ChunkCallbackFn = *const fn (*const ChunkKernelCtx, ?*anyopaque) EcsError!BatchExecOutcome;
@@ -275,6 +278,11 @@ pub const ScheduleStats = struct {
     cancelled: bool = false,
     commands_recorded: usize = 0,
     commands_replayed: usize = 0,
+    commands_spawned: usize = 0,
+    commands_despawned: usize = 0,
+    commands_added_components: usize = 0,
+    commands_updated_components: usize = 0,
+    commands_removed_components: usize = 0,
     commands_rejected_stale: usize = 0,
     commands_rejected_invalid: usize = 0,
     change_tick_after: u64 = 0,
@@ -810,6 +818,7 @@ fn executeSystemOnChunk(
         .system_idx = @intCast(sys_idx),
         .chunk_id = chunk.chunk_id,
         .cmds = cmds_ptr,
+        .wave_cmd_queue = if (sys.uses_command_buffer) cmd_queue else null,
     };
 
     const outcome: BatchExecOutcome = switch (sys.kernel) {
@@ -878,12 +887,22 @@ fn executeSystemOnChunk(
     return outcome;
 }
 
-/// Execute an automatic conflict-graph wave schedule across matching archetype chunks using `PersistentThreadPool`,
-/// applying `With`/`Without`/`Changed` filters, advancing `last_changed_tick`, and replaying per-worker
-/// `CommandBuffer` structural mutations deterministically at every wave barrier.
+/// Execute an automatic conflict-graph wave schedule across matching archetype chunks using `PersistentThreadPool`.
 pub fn executeSchedule(
     world: *DynamicEcsWorld,
     pool: *PersistentThreadPool,
+    schedule: *const SystemSchedule,
+    cancel_token: ?*CancelToken,
+) EcsError!ScheduleStats {
+    return executeScheduleWithBackend(world, .{ .internal_pool = pool }, schedule, cancel_token);
+}
+
+/// Execute an automatic conflict-graph wave schedule across matching archetype chunks using either
+/// the built-in `PersistentThreadPool` or an externally injected `HostJobDispatcher`, binding per-slot
+/// TLS `ValueArena`s on every execution path and deterministically replaying `CommandBuffer`s at wave barriers.
+pub fn executeScheduleWithBackend(
+    world: *DynamicEcsWorld,
+    backend: JobBackend,
     schedule: *const SystemSchedule,
     cancel_token: ?*CancelToken,
 ) EcsError!ScheduleStats {
@@ -895,7 +914,7 @@ pub fn executeSchedule(
     };
 
     var owned_cmd_queue: ?WaveCommandQueue = if (schedule.has_command_buffers)
-        try WaveCommandQueue.init(world.allocator, pool.worker_count)
+        try WaveCommandQueue.init(world.allocator, backend.workerSlots())
     else
         null;
     defer if (owned_cmd_queue) |*cq| cq.deinit();
@@ -944,11 +963,18 @@ pub fn executeSchedule(
         defer world.allocator.free(outcomes);
         @memset(outcomes, .{ .processed = 0, .used_simd = false });
 
-        if (pool.deterministic or pool.worker_count == 1) {
-            // Deterministic mode: execute tasks in strict ascending (sys_idx, row_base) order
-            // and stop IMMEDIATELY on the first trapped chunk so subsequent chunks are NEVER mutated!
+        if (backend.isDeterministicSingleWorker()) {
+            // Deterministic single-worker mode: bind slot 0 TLS worker_arena + worker_id unconditionally,
+            // execute tasks in strict ascending (sys_idx, row_base) order, and stop on first trap.
+            const pool = backend.internal_pool;
             _ = pool.total_dispatches.fetchAdd(1, .acq_rel);
             if (total_stats.distinct_workers == 0) total_stats.distinct_workers = 1;
+            const arena = &pool.worker_arenas[0];
+            const tls_guard = pool_mod.WorkerTlsGuard.enter(0, arena);
+            defer {
+                arena.reset();
+                tls_guard.exit();
+            }
             for (tasks.items, 0..) |it, ti| {
                 if (cancel_token) |ct| {
                     if (ct.isCancelled()) {
@@ -956,6 +982,7 @@ pub fn executeSchedule(
                         break;
                     }
                 }
+                arena.reset();
                 const outcome = try executeSystemOnChunk(it.sys_idx, &schedule.systems[it.sys_idx], it.chunk, wave_tick, cmd_queue_ptr);
                 outcomes[ti] = outcome;
                 total_stats.chunks_processed += 1;
@@ -969,8 +996,8 @@ pub fn executeSchedule(
                 }
             }
         } else {
-            // Parallel mode: coordinate an atomic wave_aborted flag so post-trap chunks abort cleanly
-            // without mutating downstream entities once any chunk traps.
+            // Parallel mode (internal work-stealing pool OR host job dispatcher): coordinate an atomic
+            // wave_aborted flag so post-trap chunks abort cleanly without mutating downstream entities.
             var wave_aborted = std.atomic.Value(bool).init(false);
             var executed_chunks = std.atomic.Value(usize).init(0);
             const WaveCtx = struct {
@@ -993,7 +1020,7 @@ pub fn executeSchedule(
                 }
             };
 
-            const st = pool.parallelFor(
+            const st = backend.parallelFor(
                 tasks.items.len,
                 cancel_token,
                 WaveCtx{
@@ -1007,6 +1034,7 @@ pub fn executeSchedule(
                 },
                 WaveCtx.run,
             ) catch |err| {
+                backend.resetAllArenas();
                 if (cmd_queue_ptr) |cq| cq.reset();
                 if (err == error.BorrowConflict) return error.BorrowConflict;
                 return error.JobFailed;
@@ -1027,6 +1055,7 @@ pub fn executeSchedule(
                 }
             }
         }
+        backend.resetAllArenas();
         if (total_stats.trapped or total_stats.cancelled) {
             if (cmd_queue_ptr) |cq| cq.reset();
             break;
@@ -1040,6 +1069,11 @@ pub fn executeSchedule(
             const rstats = try cq.replayDeterministic(world);
             total_stats.commands_recorded += rstats.recorded;
             total_stats.commands_replayed += rstats.replayed;
+            total_stats.commands_spawned += rstats.spawned;
+            total_stats.commands_despawned += rstats.despawned;
+            total_stats.commands_added_components += rstats.added_components;
+            total_stats.commands_updated_components += rstats.updated_components;
+            total_stats.commands_removed_components += rstats.removed_components;
             total_stats.commands_rejected_stale += rstats.rejected_stale;
             total_stats.commands_rejected_invalid += rstats.rejected_invalid;
         }

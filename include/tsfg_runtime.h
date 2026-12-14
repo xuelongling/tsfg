@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: MIT */
+// SPDX-License-Identifier: MIT
 /* Public Windows x64 / Cross-Platform C-ABI Host & AOT Runtime Header for `tsfg_runtime.lib`. */
 #ifndef TSFG_RUNTIME_H
 #define TSFG_RUNTIME_H
@@ -179,6 +179,42 @@ typedef struct TsfgEngineStats {
     uint64_t total_fuel_consumed;
 } TsfgEngineStats;
 
+/* ========================================================================= */
+/* Host Resource Delegation: Custom Allocator & External Job Dispatcher      */
+/* ========================================================================= */
+#define TSFG_MAX_JOB_WORKER_SLOTS 256u
+
+typedef void* (*TsfgAllocFn)(void* user_data, size_t size, size_t alignment);
+typedef void* (*TsfgReallocFn)(void* user_data, void* ptr, size_t old_size, size_t new_size, size_t alignment);
+typedef void  (*TsfgFreeFn)(void* user_data, void* ptr, size_t size, size_t alignment);
+
+typedef struct TsfgAllocatorDesc {
+    uint32_t      struct_size;
+    uint32_t      reserved;
+    void*         user_data;
+    TsfgAllocFn   alloc;
+    TsfgReallocFn realloc; /* optional; NULL falls back to alloc + memcpy + free */
+    TsfgFreeFn    free;
+} TsfgAllocatorDesc;
+
+typedef void (*TsfgParallelRangeFn)(void* task_ctx, uint32_t batch_index, uint32_t worker_slot);
+
+typedef void (*TsfgDispatchAndWaitFn)(
+    void* host_user_data,
+    uint32_t batch_count,
+    TsfgParallelRangeFn range_fn,
+    void* task_ctx
+);
+
+typedef struct TsfgJobDispatcherDesc {
+    uint32_t              struct_size;
+    uint32_t              max_worker_slots; /* 1 .. 256 (WaveCommandQueue.MAX_PENDING_WORKERS) */
+    void*                 host_user_data;
+    TsfgDispatchAndWaitFn dispatch_and_wait;
+} TsfgJobDispatcherDesc;
+
+typedef int32_t (*TsfgBatchTaskFn)(void* user_ctx, uint32_t batch_index, uint32_t worker_slot);
+
 struct TsfgHostApi;
 
 /* ========================================================================= */
@@ -187,6 +223,26 @@ struct TsfgHostApi;
 uint32_t tsfg_runtime_abi_version(void);
 const struct TsfgHostApi* tsfg_runtime_get_host_api(void);
 TsfgEngineHandle tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads);
+TsfgEngineHandle tsfg_engine_create_with_allocator(
+    size_t max_heap_bytes,
+    size_t arena_bytes,
+    uint32_t worker_threads,
+    const TsfgAllocatorDesc* allocator_desc /* NULL uses default runtime allocator */
+);
+int32_t tsfg_engine_set_allocator(
+    TsfgEngineHandle engine,
+    const TsfgAllocatorDesc* allocator_desc /* NULL restores engine base allocator */
+);
+int32_t tsfg_engine_set_job_dispatcher(
+    TsfgEngineHandle engine,
+    const TsfgJobDispatcherDesc* dispatcher /* NULL restores internal WorkStealingJobSystem */
+);
+int32_t tsfg_engine_dispatch_parallel(
+    TsfgEngineHandle engine,
+    uint32_t batch_count,
+    TsfgBatchTaskFn task_fn,
+    void* user_ctx
+);
 void tsfg_engine_destroy(TsfgEngineHandle engine);
 void tsfg_engine_set_user_data(TsfgEngineHandle engine, void* user_data);
 void* tsfg_engine_get_user_data(TsfgEngineHandle engine);
@@ -558,6 +614,35 @@ int32_t tsfg_ecs_cmd_despawn(TsfgEcsCmdQueueHandle queue, uint32_t worker_idx, u
 int32_t tsfg_ecs_cmd_add_component(TsfgEcsCmdQueueHandle queue, uint32_t worker_idx, uint32_t sys_idx, uint64_t chunk_id, uint32_t row_idx, uint32_t local_seq, TsfgResourceHandle entity, uint32_t comp_id, const uint8_t* bytes, size_t len);
 int32_t tsfg_ecs_cmd_remove_component(TsfgEcsCmdQueueHandle queue, uint32_t worker_idx, uint32_t sys_idx, uint64_t chunk_id, uint32_t row_idx, uint32_t local_seq, TsfgResourceHandle entity, uint32_t comp_id);
 int32_t tsfg_ecs_cmd_replay(TsfgEngineHandle eng, TsfgEcsCmdQueueHandle queue, TsfgEcsCmdReplayStats* out_stats);
+
+typedef struct TsfgEcsChunkView {
+    uint64_t                  chunk_id;
+    uint32_t                  row_count;
+    uint32_t                  worker_slot;
+    uint32_t                  comp_count;
+    uint32_t                  reserved;
+    const TsfgResourceHandle* entities;
+    uint8_t* const*           comp_data;
+    const size_t*             comp_strides;
+    TsfgEcsCmdQueueHandle     cmd_queue;
+} TsfgEcsChunkView;
+
+typedef int32_t (*TsfgEcsChunkKernelFn)(
+    TsfgEngineHandle engine,
+    const TsfgEcsChunkView* chunk,
+    void* user_ctx
+);
+
+int32_t tsfg_ecs_dispatch_chunk_wave(
+    TsfgEngineHandle eng,
+    uint32_t sys_idx,
+    const uint32_t* comp_ids,
+    const uint8_t* is_write_flags,
+    uint32_t comp_count,
+    TsfgEcsChunkKernelFn kernel_fn,
+    void* user_ctx,
+    TsfgEcsCmdReplayStats* out_replay_stats
+);
 
 #ifdef __cplusplus
 }

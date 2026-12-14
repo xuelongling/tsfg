@@ -262,6 +262,82 @@ pub const TsfgEngineStats = extern struct {
     total_fuel_consumed: u64 = 0,
 };
 
+pub const TSFG_MAX_JOB_WORKER_SLOTS: u32 = 256;
+
+pub const TsfgAllocFn = *const fn (
+    user_data: ?*anyopaque,
+    size: usize,
+    alignment: usize,
+) callconv(.c) ?*anyopaque;
+
+pub const TsfgReallocFn = *const fn (
+    user_data: ?*anyopaque,
+    ptr: ?*anyopaque,
+    old_size: usize,
+    new_size: usize,
+    alignment: usize,
+) callconv(.c) ?*anyopaque;
+
+pub const TsfgFreeFn = *const fn (
+    user_data: ?*anyopaque,
+    ptr: ?*anyopaque,
+    size: usize,
+    alignment: usize,
+) callconv(.c) void;
+
+pub const TsfgAllocatorDesc = extern struct {
+    struct_size: u32 = @sizeOf(TsfgAllocatorDesc),
+    reserved: u32 = 0,
+    user_data: ?*anyopaque = null,
+    alloc: ?TsfgAllocFn = null,
+    realloc: ?TsfgReallocFn = null,
+    free: ?TsfgFreeFn = null,
+};
+
+pub const TsfgParallelRangeFn = *const fn (
+    task_ctx: ?*anyopaque,
+    batch_index: u32,
+    worker_slot: u32,
+) callconv(.c) void;
+
+pub const TsfgDispatchAndWaitFn = *const fn (
+    host_user_data: ?*anyopaque,
+    batch_count: u32,
+    range_fn: TsfgParallelRangeFn,
+    task_ctx: ?*anyopaque,
+) callconv(.c) void;
+
+pub const TsfgJobDispatcherDesc = extern struct {
+    struct_size: u32 = @sizeOf(TsfgJobDispatcherDesc),
+    max_worker_slots: u32 = 1,
+    host_user_data: ?*anyopaque = null,
+    dispatch_and_wait: ?TsfgDispatchAndWaitFn = null,
+};
+
+pub const TsfgBatchTaskFn = *const fn (
+    user_ctx: ?*anyopaque,
+    batch_index: u32,
+    worker_slot: u32,
+) callconv(.c) i32;
+
+pub const TsfgEcsChunkView = extern struct {
+    chunk_id: u64 = 0,
+    row_count: u32 = 0,
+    worker_slot: u32 = 0,
+    comp_count: u32 = 0,
+    reserved: u32 = 0,
+    entities: ?[*]const values.ResourceHandle = null,
+    comp_data: ?[*]const [*]u8 = null,
+    comp_strides: ?[*]const usize = null,
+    cmd_queue: ?*anyopaque = null,
+};
+
+pub const TsfgEcsChunkKernelFn = *const fn (
+    engine: ?*anyopaque,
+    chunk: *const TsfgEcsChunkView,
+    user_ctx: ?*anyopaque,
+) callconv(.c) i32;
+
 comptime {
     if (@sizeOf(usize) == 8) {
         if (@sizeOf(TsfgHotExportEntry) != 16) @compileError("TsfgHotExportEntry size must be 16 bytes");
@@ -294,6 +370,31 @@ comptime {
         if (@offsetOf(TsfgEngineStats, "scratch_peak_bytes") != 24) @compileError("TsfgEngineStats.scratch_peak_bytes offset must be 24");
         if (@offsetOf(TsfgEngineStats, "loaded_module_count") != 32) @compileError("TsfgEngineStats.loaded_module_count offset must be 32");
         if (@offsetOf(TsfgEngineStats, "total_fuel_consumed") != 40) @compileError("TsfgEngineStats.total_fuel_consumed offset must be 40");
+        if (@sizeOf(TsfgAllocatorDesc) != 40) @compileError("TsfgAllocatorDesc size must be 40 bytes");
+        if (@alignOf(TsfgAllocatorDesc) != 8) @compileError("TsfgAllocatorDesc align must be 8 bytes");
+        if (@offsetOf(TsfgAllocatorDesc, "struct_size") != 0) @compileError("TsfgAllocatorDesc.struct_size offset must be 0");
+        if (@offsetOf(TsfgAllocatorDesc, "reserved") != 4) @compileError("TsfgAllocatorDesc.reserved offset must be 4");
+        if (@offsetOf(TsfgAllocatorDesc, "user_data") != 8) @compileError("TsfgAllocatorDesc.user_data offset must be 8");
+        if (@offsetOf(TsfgAllocatorDesc, "alloc") != 16) @compileError("TsfgAllocatorDesc.alloc offset must be 16");
+        if (@offsetOf(TsfgAllocatorDesc, "realloc") != 24) @compileError("TsfgAllocatorDesc.realloc offset must be 24");
+        if (@offsetOf(TsfgAllocatorDesc, "free") != 32) @compileError("TsfgAllocatorDesc.free offset must be 32");
+        if (@sizeOf(TsfgJobDispatcherDesc) != 24) @compileError("TsfgJobDispatcherDesc size must be 24 bytes");
+        if (@alignOf(TsfgJobDispatcherDesc) != 8) @compileError("TsfgJobDispatcherDesc align must be 8 bytes");
+        if (@offsetOf(TsfgJobDispatcherDesc, "struct_size") != 0) @compileError("TsfgJobDispatcherDesc.struct_size offset must be 0");
+        if (@offsetOf(TsfgJobDispatcherDesc, "max_worker_slots") != 4) @compileError("TsfgJobDispatcherDesc.max_worker_slots offset must be 4");
+        if (@offsetOf(TsfgJobDispatcherDesc, "host_user_data") != 8) @compileError("TsfgJobDispatcherDesc.host_user_data offset must be 8");
+        if (@offsetOf(TsfgJobDispatcherDesc, "dispatch_and_wait") != 16) @compileError("TsfgJobDispatcherDesc.dispatch_and_wait offset must be 16");
+        if (@sizeOf(TsfgEcsChunkView) != 56) @compileError("TsfgEcsChunkView size must be 56 bytes");
+        if (@alignOf(TsfgEcsChunkView) != 8) @compileError("TsfgEcsChunkView align must be 8 bytes");
+        if (@offsetOf(TsfgEcsChunkView, "chunk_id") != 0) @compileError("TsfgEcsChunkView.chunk_id offset must be 0");
+        if (@offsetOf(TsfgEcsChunkView, "row_count") != 8) @compileError("TsfgEcsChunkView.row_count offset must be 8");
+        if (@offsetOf(TsfgEcsChunkView, "worker_slot") != 12) @compileError("TsfgEcsChunkView.worker_slot offset must be 12");
+        if (@offsetOf(TsfgEcsChunkView, "comp_count") != 16) @compileError("TsfgEcsChunkView.comp_count offset must be 16");
+        if (@offsetOf(TsfgEcsChunkView, "reserved") != 20) @compileError("TsfgEcsChunkView.reserved offset must be 20");
+        if (@offsetOf(TsfgEcsChunkView, "entities") != 24) @compileError("TsfgEcsChunkView.entities offset must be 24");
+        if (@offsetOf(TsfgEcsChunkView, "comp_data") != 32) @compileError("TsfgEcsChunkView.comp_data offset must be 32");
+        if (@offsetOf(TsfgEcsChunkView, "comp_strides") != 40) @compileError("TsfgEcsChunkView.comp_strides offset must be 40");
+        if (@offsetOf(TsfgEcsChunkView, "cmd_queue") != 48) @compileError("TsfgEcsChunkView.cmd_queue offset must be 48");
     }
 }
 
