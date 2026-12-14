@@ -35,6 +35,16 @@ pub fn alloc_array(handle: ?*anyopaque, initial_len: u32) ?*anyopaque {
     return arr;
 }
 
+pub fn alloc_byte_array(handle: ?*anyopaque, initial_len: u32) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    const arr = eng.rt.allocByteArray(initial_len, initial_len) catch {
+        eng.aot.setTrap(TRAP_OOM);
+        return null;
+    };
+    return arr;
+}
+
 pub fn array_len(arr_raw: ?*anyopaque) u32 {
     const arr = unwrapObj(arr_raw) orelse return 0;
     if (arr.kind == .array_backing) return core_rt.R06Runtime.arrayLen(arr);
@@ -155,16 +165,37 @@ pub fn array_resize(handle: ?*anyopaque, arr_raw: ?*anyopaque, new_len: u32) voi
     };
 }
 
-/// Returns a contiguous read-only byte pointer if the array uses packed u8 storage.
-/// Current GenGc arrays store tagged `TsfgVal` elements, so this returns `null` (use `tsfg_rt_array_copy_u8`).
+const EMPTY_PACKED_BYTES: [1]u8 = .{0};
+
+/// Returns a direct zero-copy read-only byte pointer when `arr_raw` is a packed `Array<u8>`
+/// or a live `Span<u8>` / `ReadSpan<u8>` viewing a packed `Array<u8>`.
+/// Returns `null` for generic tagged `TsfgVal` arrays (callers fall back to `tsfg_rt_array_copy_u8`).
 pub fn byte_array_data(arr_raw: ?*anyopaque, out_len: ?*u32) ?[*]const u8 {
-    _ = arr_raw;
     if (out_len) |lp| lp.* = 0;
+    const obj = unwrapObj(arr_raw) orelse return null;
+    if (obj.kind == .array_backing) {
+        if (!core_rt.R06Runtime.isPackedByteArray(obj)) return null;
+        const len = obj.aux_u32;
+        if (out_len) |lp| lp.* = len;
+        if (len == 0) return &EMPTY_PACKED_BYTES;
+        return obj.bytes.ptr;
+    }
+    if (obj.kind == .span_obj) {
+        if (!core_rt.R06Runtime.spanIsLive(obj)) return null;
+        const backing = if (obj.edges.len > 0) (obj.edges[0] orelse return null) else return null;
+        if (!core_rt.R06Runtime.isPackedByteArray(backing)) return null;
+        const sp_start: u32 = @truncate(obj.scalars[0]);
+        const sp_len: u32 = @truncate(obj.scalars[0] >> 32);
+        if (@as(u64, sp_start) + @as(u64, sp_len) > backing.aux_u32) return null;
+        if (out_len) |lp| lp.* = sp_len;
+        if (sp_len == 0) return &EMPTY_PACKED_BYTES;
+        return backing.bytes.ptr + sp_start;
+    }
     return null;
 }
 
 /// Fast native bulk copy of up to `out_cap` low-byte elements from a managed `Array<u8>` or live `Span<u8>`.
-/// Returns total element count (supports `out_buf == null` length query). Zero GC allocations.
+/// Uses a single `@memcpy` for packed byte arrays. Returns total element count. Zero GC allocations.
 pub fn array_copy_u8(arr_raw: ?*anyopaque, out_buf: ?[*]u8, out_cap: usize) usize {
     const obj = unwrapObj(arr_raw) orelse return 0;
     var backing: *const gc.GcObject = undefined;
@@ -190,6 +221,11 @@ pub fn array_copy_u8(arr_raw: ?*anyopaque, out_buf: ?[*]u8, out_cap: usize) usiz
 
     const dst = out_buf orelse return total_len;
     const to_copy = @min(total_len, out_cap);
+    if (to_copy == 0) return total_len;
+    if (core_rt.R06Runtime.isPackedByteArray(backing)) {
+        @memcpy(dst[0..to_copy], backing.bytes[start .. start + to_copy]);
+        return total_len;
+    }
     var i: usize = 0;
     while (i < to_copy) : (i += 1) {
         const slot = start + i;

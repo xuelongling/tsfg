@@ -197,10 +197,18 @@ pub fn allocReadScratchSpanFromVal(rt: *R06Runtime, elem_kind: u8, src: TsfgVal)
             const sp = src.asGcPtr() orelse return error.InvalidHandle;
             const len = try array_ops.spanLen(sp);
             const handle = try arena.allocScratchHandle(elem_kind, len, false);
-            var i: u32 = 0;
-            while (i < len) : (i += 1) {
-                const elem = try array_ops.spanGet(sp, i);
-                try arena.scratchHandleSetInit(handle, i, elem);
+            const arr = if (sp.edges.len > 0) sp.edges[0] else null;
+            if (elem_kind == values.SCRATCH_ELEM_U8 and len > 0 and arr != null and array_ops.isPackedByteArray(arr.?)) {
+                const dst_meta = try arena.validateScratchHandle(handle);
+                const sp_start: usize = @as(u32, @truncate(sp.scalars[0]));
+                const dst_start: usize = dst_meta.byte_offset;
+                @memcpy(arena.buf[dst_start .. dst_start + len], arr.?.bytes[sp_start .. sp_start + len]);
+            } else {
+                var i: u32 = 0;
+                while (i < len) : (i += 1) {
+                    const elem = try array_ops.spanGet(sp, i);
+                    try arena.scratchHandleSetInit(handle, i, elem);
+                }
             }
             return handle;
         },
@@ -208,10 +216,16 @@ pub fn allocReadScratchSpanFromVal(rt: *R06Runtime, elem_kind: u8, src: TsfgVal)
             const arr = src.asGcPtr() orelse return error.InvalidHandle;
             const len = array_ops.arrayLen(arr);
             const handle = try arena.allocScratchHandle(elem_kind, len, false);
-            var i: u32 = 0;
-            while (i < len) : (i += 1) {
-                const elem = try array_ops.arrayGet(arr, i);
-                try arena.scratchHandleSetInit(handle, i, elem);
+            if (elem_kind == values.SCRATCH_ELEM_U8 and len > 0 and array_ops.isPackedByteArray(arr)) {
+                const dst_meta = try arena.validateScratchHandle(handle);
+                const dst_start: usize = dst_meta.byte_offset;
+                @memcpy(arena.buf[dst_start .. dst_start + len], arr.bytes[0..len]);
+            } else {
+                var i: u32 = 0;
+                while (i < len) : (i += 1) {
+                    const elem = try array_ops.arrayGet(arr, i);
+                    try arena.scratchHandleSetInit(handle, i, elem);
+                }
             }
             return handle;
         },
@@ -280,10 +294,16 @@ fn readBytesChecked(rt: *R06Runtime, slot: *ByteCursorSlot, comptime width: u32)
         },
         .gc_span => {
             const sp = slot.gc_span orelse return error.SpanExpired;
-            var i: u32 = 0;
-            while (i < width) : (i += 1) {
-                const elem = try array_ops.spanGet(sp, slot.offset + i);
-                out[i] = @truncate(elem.payload);
+            const arr = if (sp.edges.len > 0) sp.edges[0] else null;
+            if (arr != null and array_ops.isPackedByteArray(arr.?)) {
+                const sp_start: usize = @as(u32, @truncate(sp.scalars[0]));
+                @memcpy(&out, arr.?.bytes[sp_start + slot.offset .. sp_start + end]);
+            } else {
+                var i: u32 = 0;
+                while (i < width) : (i += 1) {
+                    const elem = try array_ops.spanGet(sp, slot.offset + i);
+                    out[i] = @truncate(elem.payload);
+                }
             }
         },
         .empty => return error.SpanExpired,
@@ -306,9 +326,15 @@ fn writeBytesChecked(rt: *R06Runtime, slot: *ByteCursorSlot, comptime width: u32
         .gc_span => {
             const sp = slot.gc_span orelse return error.SpanExpired;
             if (!array_ops.spanIsMutable(sp)) return error.SpanReadOnly;
-            var i: u32 = 0;
-            while (i < width) : (i += 1) {
-                try array_ops.spanSet(rt, sp, slot.offset + i, TsfgVal.fromU32(bytes[i]));
+            const arr = if (sp.edges.len > 0) sp.edges[0] else null;
+            if (arr != null and array_ops.isPackedByteArray(arr.?)) {
+                const sp_start: usize = @as(u32, @truncate(sp.scalars[0]));
+                @memcpy(arr.?.bytes[sp_start + slot.offset .. sp_start + end], &bytes);
+            } else {
+                var i: u32 = 0;
+                while (i < width) : (i += 1) {
+                    try array_ops.spanSet(rt, sp, slot.offset + i, TsfgVal.fromU32(bytes[i]));
+                }
             }
         },
         .empty => return error.SpanExpired,
@@ -524,7 +550,11 @@ pub fn evalByteOp(rt: *R06Runtime, op_code: u32, cursor_val: TsfgVal, arg: TsfgV
                     .gc_span => {
                         const sp = slot.gc_span orelse return error.SpanExpired;
                         if (!array_ops.spanIsMutable(sp)) return error.SpanReadOnly;
-                        if (std.unicode.utf8ValidateSlice(str_obj.bytes)) {
+                        const arr = if (sp.edges.len > 0) sp.edges[0] else null;
+                        if (arr != null and array_ops.isPackedByteArray(arr.?)) {
+                            const sp_start: usize = @as(u32, @truncate(sp.scalars[0]));
+                            _ = string_ops.stringCopyUtf8Lossy(str_obj, arr.?.bytes.ptr + sp_start + slot.offset, byte_len);
+                        } else if (std.unicode.utf8ValidateSlice(str_obj.bytes)) {
                             var i: u32 = 0;
                             while (i < byte_len) : (i += 1) {
                                 try array_ops.spanSet(rt, sp, slot.offset + i, TsfgVal.fromU32(str_obj.bytes[i]));

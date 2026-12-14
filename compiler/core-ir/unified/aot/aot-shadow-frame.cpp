@@ -549,6 +549,13 @@ BoxedVal FnLowerer::emitAllocEmptyArray() {
   return {mb.cI16(TAG_ARRAY), mb.ptrToPay(p)};
 }
 
+BoxedVal FnLowerer::emitAllocEmptyArrayForType(llvm::StringRef arrTy) {
+  const char *sym = (unwrapArrayElemTypeAot(arrTy) == "u8") ? "tsfg_rt_alloc_byte_array" : "tsfg_rt_alloc_array";
+  auto p = mb.callRet(sym, mb.ptrTy, {engArg, mb.cI32(0)});
+  FnLowerer::emitCheckTrapOrExc();
+  return {mb.cI16(TAG_ARRAY), mb.ptrToPay(p)};
+}
+
 mlir::Value FnLowerer::emitContainerLenVal(BoxedVal c, llvm::StringRef ty) {
   std::string baseTy = stripNullish(ty);
   if (isScratchSpanType(baseTy)) return lowerScratchSpanLen(*this, c);

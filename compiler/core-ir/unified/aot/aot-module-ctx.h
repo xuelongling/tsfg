@@ -270,6 +270,7 @@ struct FnLowerer {
   void emitConsoleWriteSlot(const LocalSlot &strSlot, int32_t level);
   BoxedVal emitValToStringBoxed(BoxedVal v);
   BoxedVal emitAllocEmptyArray();
+  BoxedVal emitAllocEmptyArrayForType(llvm::StringRef arrTy);
   mlir::Value emitContainerLenVal(BoxedVal c, llvm::StringRef ty);
   BoxedVal emitContainerGetVal(BoxedVal c, mlir::Value idx32, llvm::StringRef ty);
   void emitArraySetSlot(const LocalSlot &arrSlot, mlir::Value idx32, BoxedVal v);

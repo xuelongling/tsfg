@@ -865,7 +865,7 @@ test "RC2 #2/#3/#4/#6/#10: Host FFI (VM+AOT), OP_CALL_HOST, module_call/find_exp
 
     // 1. TsfgHostApi ABI v1 tail stability check (slot #97 at offset 784, slot #98 at offset 792, struct_size 800)
     try std.testing.expectEqual(@as(u32, 1), rt.HOST_API_TABLE.abi_version);
-    try std.testing.expectEqual(@as(u32, 808), rt.HOST_API_TABLE.struct_size);
+    try std.testing.expectEqual(@as(u32, 816), rt.HOST_API_TABLE.struct_size);
     try std.testing.expectEqual(@as(usize, 784), @offsetOf(rt.TsfgHostApi, "call_host_fn"));
     try std.testing.expectEqual(@as(usize, 792), @offsetOf(rt.TsfgHostApi, "scratch_write_op"));
 
@@ -1229,7 +1229,7 @@ test "RC3 P0+P1: get_host_api, user_data, alloc_string_utf8, trap_info, format_e
     // 1. tsfg_runtime_get_host_api
     const api = rt.tsfg_runtime_get_host_api();
     try std.testing.expectEqual(@as(u32, 1), api.abi_version);
-    try std.testing.expectEqual(@as(u32, 808), api.struct_size);
+    try std.testing.expectEqual(@as(u32, 816), api.struct_size);
     try std.testing.expectEqual(&rt.HOST_API_TABLE, api);
 
     // 2. Engine user_data
@@ -1550,6 +1550,111 @@ test "P2 1.3: TSFGDBG1 line tables, multi-frame VM backtrace, log callback, and 
     try std.testing.expect(stats2.gc_alloc_count > 0);
     try std.testing.expect(stats2.gc_heap_bytes > 0);
     try std.testing.expect(stats2.total_fuel_consumed >= 4);
+}
+
+test "Phase 2.2: packed Array<u8> zero-copy byte_array_data, Span/ByteWriter fast-path, GC survival, and >=10x memory footprint reduction" {
+    const alloc = std.testing.allocator;
+    const schema = "sha256:6666666666666666666666666666666666666666666666666666666666666666";
+    const eng = try TsfgEngine.create(alloc, 16 * 1024 * 1024, 64 * 1024, 1, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+
+    // 1. Empty packed Array<u8> returns non-null sentinel pointer with len 0
+    const empty_ba = rt.tsfg_rt_alloc_byte_array(h, 0).?;
+    var len_out: u32 = 123;
+    const empty_ptr = rt.tsfg_rt_byte_array_data(empty_ba, &len_out);
+    try std.testing.expect(empty_ptr != null);
+    try std.testing.expectEqual(@as(u32, 0), len_out);
+
+    // 2. Generic Array<i32> returns null from tsfg_rt_byte_array_data
+    const generic_arr = tsfg_rt_alloc_array(h, 2).?;
+    try std.testing.expectEqual(@as(?[*]const u8, null), rt.tsfg_rt_byte_array_data(generic_arr, &len_out));
+    try std.testing.expectEqual(@as(u32, 0), len_out);
+
+    // 3. Push / set / get / pop on packed Array<u8>
+    const ba = rt.tsfg_rt_alloc_byte_array(h, 0).?;
+    _ = tsfg_rt_array_push(h, ba, TsfgVal.fromU32(0x10));
+    _ = tsfg_rt_array_push(h, ba, TsfgVal.fromU32(0x20));
+    _ = tsfg_rt_array_push(h, ba, TsfgVal.fromU32(0x1FF)); // truncates to 0xFF
+    try std.testing.expectEqual(@as(u32, 3), tsfg_rt_array_len(ba));
+    try std.testing.expectEqual(@as(u32, 0x10), tsfg_rt_array_get(h, ba, 0).asU32());
+    try std.testing.expectEqual(@as(u32, 0x20), tsfg_rt_array_get(h, ba, 1).asU32());
+    try std.testing.expectEqual(@as(u32, 0xFF), tsfg_rt_array_get(h, ba, 2).asU32());
+    rt.tsfg_rt_array_set(h, ba, 1, TsfgVal.fromU32(0xAB));
+    try std.testing.expectEqual(@as(u32, 0xFF), rt.tsfg_rt_array_pop(h, ba).asU32());
+    try std.testing.expectEqual(@as(u32, 2), tsfg_rt_array_len(ba));
+
+    // Zero-copy direct pointer check (0 GC allocations!)
+    const gc_before_ptr = rt.tsfg_rt_gc_alloc_count(h);
+    const direct_ptr = rt.tsfg_rt_byte_array_data(ba, &len_out).?;
+    try std.testing.expectEqual(@as(u32, 2), len_out);
+    try std.testing.expectEqualSlices(u8, &.{ 0x10, 0xAB }, direct_ptr[0..2]);
+    try std.testing.expectEqual(gc_before_ptr, rt.tsfg_rt_gc_alloc_count(h));
+
+    // 4. Span<u8> + ByteWriter writeU32LE + writeUtf8 direct fast-path into packed Array<u8>
+    const utf8_msg = "Hello🚀";
+    const s_obj = rt.tsfg_rt_alloc_string_utf8(h, utf8_msg.ptr, @intCast(utf8_msg.len)).?;
+    const ba2 = rt.tsfg_rt_alloc_byte_array(h, 32).?;
+    const sp = rt.tsfg_rt_alloc_span(h, ba2, 4, 24, 1).?;
+    const sp_val = TsfgVal{ .tag = core_rt.TAG_SPAN, .payload = @intFromPtr(sp) };
+    var bw = TsfgVal.undef();
+    rt.tsfg_rt_byte_view_new(h, &sp_val, 1, &bw);
+    var dummy = TsfgVal.undef();
+    const u32_val = TsfgVal.fromU32(0xDEADBEEF);
+    rt.tsfg_rt_byte_op(h, core_rt.binary_codec.BYTE_OP_WRITE_U32_LE, &bw, &u32_val, &dummy);
+    const str_val = TsfgVal{ .tag = core_rt.TAG_STRING, .payload = @intFromPtr(s_obj) };
+    var written = TsfgVal.undef();
+    rt.tsfg_rt_byte_op(h, core_rt.binary_codec.BYTE_OP_WRITE_UTF8, &bw, &str_val, &written);
+    try std.testing.expectEqual(@as(u32, @intCast(utf8_msg.len)), written.asU32());
+    rt.tsfg_rt_byte_view_release(h, &bw);
+
+    // Zero-copy read via live Span<u8>
+    var sp_len_out: u32 = 0;
+    const sp_ptr = rt.tsfg_rt_byte_array_data(sp, &sp_len_out).?;
+    try std.testing.expectEqual(@as(u32, 24), sp_len_out);
+    try std.testing.expectEqual(@as(u32, 0xDEADBEEF), std.mem.readInt(u32, sp_ptr[0..4], .little));
+    try std.testing.expectEqualSlices(u8, utf8_msg, sp_ptr[4 .. 4 + utf8_msg.len]);
+    rt.tsfg_rt_span_release(h, sp);
+
+    // Expired span must return null
+    try std.testing.expectEqual(@as(?[*]const u8, null), rt.tsfg_rt_byte_array_data(sp, &sp_len_out));
+
+    // 5. Minor GC evacuation preserves packed byte contents & flag
+    var root_slots: [1]TsfgVal align(8) = .{.{ .tag = core_rt.TAG_ARRAY, .payload = @intFromPtr(ba2) }};
+    var sf = TsfgAotShadowFrame{
+        .code_id = 0,
+        .pc_offset = 0,
+        .reserved = 0,
+        .frame_mem = std.mem.sliceAsBytes(&root_slots).ptr,
+        .frame_len = @sizeOf(@TypeOf(root_slots)),
+        .prev = null,
+    };
+    tsfg_rt_push_shadow_frame(h, &sf);
+    try eng.rt.gc.collectMinor();
+    tsfg_rt_pop_shadow_frame(h, &sf);
+    const moved_ba2 = root_slots[0].asGcPtr().?;
+    var after_gc_len: u32 = 0;
+    const after_gc_ptr = rt.tsfg_rt_byte_array_data(moved_ba2, &after_gc_len).?;
+    try std.testing.expectEqual(@as(u32, 32), after_gc_len);
+    try std.testing.expectEqual(@as(u32, 0xDEADBEEF), std.mem.readInt(u32, after_gc_ptr[4..8], .little));
+    try std.testing.expectEqualSlices(u8, utf8_msg, after_gc_ptr[8 .. 8 + utf8_msg.len]);
+
+    // 6. 1 MiB packed Array<u8> memory footprint vs generic Array<i32> (>= 10x smaller!)
+    const eng_packed = try TsfgEngine.create(alloc, 32 * 1024 * 1024, 64 * 1024, 1, schema);
+    defer eng_packed.destroy();
+    const eng_generic = try TsfgEngine.create(alloc, 64 * 1024 * 1024, 64 * 1024, 1, schema);
+    defer eng_generic.destroy();
+
+    const one_mib: u32 = 1024 * 1024;
+    _ = rt.tsfg_rt_alloc_byte_array(eng_packed, one_mib).?;
+    _ = tsfg_rt_alloc_array(eng_generic, one_mib).?;
+
+    var st_packed = core_rt.TsfgEngineStats{};
+    var st_generic = core_rt.TsfgEngineStats{};
+    try std.testing.expect(rt.tsfg_engine_get_stats(eng_packed, &st_packed));
+    try std.testing.expect(rt.tsfg_engine_get_stats(eng_generic, &st_generic));
+    try std.testing.expect(st_packed.gc_heap_bytes <= 2 * 1024 * 1024);
+    try std.testing.expect(st_generic.gc_heap_bytes >= st_packed.gc_heap_bytes * 10);
 }
 
 

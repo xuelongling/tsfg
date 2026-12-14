@@ -190,7 +190,8 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
     else emitClampArrIndex(st, stRaw, e->args[0]->type, len, zero, sp);
     if (enRaw == 0xFFFF) emit(OP_MOV, en, len, 0, 0, sp);
     else emitClampArrIndex(en, enRaw, e->args[1]->type, len, len, sp);
-    emit(OP_ARRAY_NEW, dst, 0, 0, 0, sp);
+    int32_t resArrFlag = (unwrapArrayElemType(e->type) == "u8" || arrElemTy == "u8") ? 1 : 0;
+    emit(OP_ARRAY_NEW, dst, 0, 0, resArrFlag, sp);
     uint32_t hdrPc = curPc();
     emit(OP_FUEL, 0, 2, 0, 0, sp);
     emit(OP_LT_I32, cond, st, en, 0, sp);
@@ -203,7 +204,8 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
     patchJump(brExit, curPc());
     nextReg = mark;
   } else if (e->op == "concat") {
-    emit(OP_ARRAY_NEW, dst, 0, 0, 0, sp);
+    int32_t resArrFlag = (unwrapArrayElemType(e->type) == "u8" || arrElemTy == "u8") ? 1 : 0;
+    emit(OP_ARRAY_NEW, dst, 0, 0, resArrFlag, sp);
     emitArrayCopyInto(dst, arr, sp);
     auto emitAppendConcatItem = [&](uint16_t itemReg, llvm::StringRef itemTy) {
       if (isStaticPureArrayType(itemTy)) {
@@ -385,7 +387,10 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
     emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
     emit(OP_CONST_I32, idx, 0, 0, 0, sp);
     emit(OP_CONST_I32, one, 0, 0, 1, sp);
-    if (e->op == "map" || e->op == "filter") emit(OP_ARRAY_NEW, dst, 0, 0, 0, sp);
+    if (e->op == "map" || e->op == "filter") {
+      int32_t resArrFlag = (unwrapArrayElemType(e->type) == "u8" || (e->op == "filter" && arrElemTy == "u8")) ? 1 : 0;
+      emit(OP_ARRAY_NEW, dst, 0, 0, resArrFlag, sp);
+    }
     else if (e->op == "findIndex") emit(OP_CONST_I32, dst, 0, 0, -1, sp);
     else if (e->op == "every") emit(OP_CONST_BOOL, dst, 0, 0, 1, sp);
     else if (e->op == "some") emit(OP_CONST_BOOL, dst, 0, 0, 0, sp);
@@ -548,7 +553,8 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
     emit(OP_ARRAY_LEN, len, arr, 0, 0, sp);
     emit(OP_CONST_I32, zero, 0, 0, 0, sp);
     emit(OP_CONST_I32, one, 0, 0, 1, sp);
-    emit(OP_ARRAY_NEW, dst, 0, 0, 0, sp);
+    int32_t resArrFlag = (unwrapArrayElemType(e->type) == "u8" || arrElemTy == "u8") ? 1 : 0;
+    emit(OP_ARRAY_NEW, dst, 0, 0, resArrFlag, sp);
     if (e->args.empty()) {
       emit(OP_MOV, startReg, len, 0, 0, sp);
       emit(OP_MOV, delReg, zero, 0, 0, sp);

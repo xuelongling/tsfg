@@ -176,7 +176,9 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
       auto en32 = emitClampArrIndexVal(enRaw, len32, len32);
       auto idxSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(st32)}, "i32");
       auto enSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(en32)}, "i32");
-      auto outSlot = rootVal(emitAllocEmptyArray(), e->type);
+      auto outSlot = rootVal(
+          emitAllocEmptyArrayForType(!e->type.empty() ? llvm::StringRef(e->type) : llvm::StringRef(recvBaseTy)),
+          e->type);
       auto *hdrB = createBlock();
       auto *bodyB = createBlock();
       auto *doneB = createBlock();
@@ -197,7 +199,9 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
       return loadSlot(outSlot);
     }
     if (e->op == "concat") {
-      auto outSlot = rootVal(emitAllocEmptyArray(), e->type);
+      auto outSlot = rootVal(
+          emitAllocEmptyArrayForType(!e->type.empty() ? llvm::StringRef(e->type) : llvm::StringRef(recvBaseTy)),
+          e->type);
       emitArrayCopyIntoSlot(outSlot, arrSlot, recvBaseTy);
       auto appendItem = [&](const LocalSlot &itemSlot, llvm::StringRef itemTy) {
         if (isStaticPureArrayAot(itemTy)) {
@@ -409,7 +413,10 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
       auto idxSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
       auto elemSlot = allocLocalSlot(arrElemTy);
       LocalSlot resSlot;
-      if (e->op == "map" || e->op == "filter") resSlot = rootVal(emitAllocEmptyArray(), e->type);
+      if (e->op == "map" || e->op == "filter") {
+        llvm::StringRef resTy = (e->op == "filter" && e->type.empty()) ? llvm::StringRef(recvBaseTy) : llvm::StringRef(e->type);
+        resSlot = rootVal(emitAllocEmptyArrayForType(resTy), e->type);
+      }
       else if (e->op == "findIndex") resSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(mb.cI32(-1))}, "i32");
       else if (e->op == "every") resSlot = rootVal({mb.cI16(TAG_BOOL), mb.cI64(1)}, "bool");
       else if (e->op == "some") resSlot = rootVal({mb.cI16(TAG_BOOL), mb.cI64(0)}, "bool");
@@ -575,7 +582,9 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
     if (e->op == "splice") {
       auto len32 = emitContainerLenVal(loadSlot(arrSlot), recvBaseTy);
       auto lenSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(len32)}, "i32");
-      auto delArrSlot = rootVal(emitAllocEmptyArray());
+      auto delArrSlot = rootVal(
+          emitAllocEmptyArrayForType(!e->type.empty() ? llvm::StringRef(e->type) : llvm::StringRef(recvBaseTy)),
+          e->type);
       auto startSlot = rootVal({mb.cI16(TAG_I32), mb.i32ToPay(len32)}, "i32");
       auto delCntSlot = rootVal({mb.cI16(TAG_I32), mb.cI64(0)}, "i32");
       if (!e->args.empty()) {

@@ -607,7 +607,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
 }
 
   if (e->kind == "array_lit" || e->kind == "tuple_lit") {
-    auto arrSlot = rootVal(emitAllocEmptyArray(), e->type);
+    auto arrSlot = rootVal(e->kind == "array_lit" ? emitAllocEmptyArrayForType(e->type) : emitAllocEmptyArray(), e->type);
     for (const auto &a : e->args) {
       if (a && a->kind == "spread") {
         BoxedVal src = lowerExpr(a->left.get());

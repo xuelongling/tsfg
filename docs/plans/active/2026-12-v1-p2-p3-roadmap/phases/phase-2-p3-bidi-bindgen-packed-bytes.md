@@ -13,13 +13,13 @@
 - [x] **回归单测**（`tests/bindgen-exports.test.mjs`）：覆盖 C++20 与 C11 双向互调（宿主打入 `ScriptExports` + 脚本回调 `HostBindings` + 值结构体 + 64 轮移动 GC 压力 + 多引擎隔离），验证 VM === AOT 与 0 内存泄漏。
 
 ### 2.2 紧凑 `Array<u8>` 存储与真零拷贝 `tsfg_rt_byte_array_data`
-- [ ] **运行时紧凑字节数组后端**（`runtime/core/` + `runtime/c-abi/collections.zig`）：
-  - 当 `tsfg_rt_alloc_array` 的元素类型标记为 `u8`（或新建专门紧凑字节数组标头位）时，底层分配连续 `[]u8` 缓冲区（1B/元素），而非 16B/元素的 `[]TsfgVal`；
-  - `tsfg_rt_array_len` / `get` / `set` / `push` / `pop` / `resize` 透明分派至紧凑字节存储，保持语言语义 100% 一致；
+- [x] **运行时紧凑字节数组后端**（`runtime/core/` + `runtime/c-abi/collections.zig`）：
+  - 当 `tsfg_rt_alloc_byte_array` / `OP_ARRAY_NEW(imm32=1)` 分配 `Array<u8>` 时，底层分配连续 `[]u8` 缓冲区（1B/元素、0 GC edges、`ARRAY_FLAG_PACKED_U8`），而非 24B/元素的通用数组槽；
+  - `tsfg_rt_array_len` / `get` / `set` / `push` / `pop` / `resize` 与 `Span<u8>` / `ByteWriter` 透明分派至紧凑字节存储，保持语言语义 100% 一致；
   - `tsfg_rt_byte_array_data(void* arr_obj, uint32_t* out_len)` 直接返回只读连续 `const uint8_t*` 与长度，`tsfg_rt_array_copy_u8` 走单次 `@memcpy`。
-- [ ] **编译器与 `bindgen` 联动**：
-  - 编译器在 `u8[]` 构造点传递紧凑 `u8` 数组标记（VM + AOT 一致）；
-  - `bindgen.zig` 的 `u8[]` 参数在 `tsfg_rt_byte_array_data` 返回非空指针时走零拷贝只读 `ByteSlice`，零 `malloc` / 零 `std::vector` 拷贝。
+- [x] **编译器与 `bindgen` 联动**：
+  - Core IR 编译器在 `Array<u8>` 字面量与 `slice`/`concat`/`map`/`filter`/`splice` 构造点传递紧凑 `u8` 数组标记（VM `OP_ARRAY_NEW(imm32=1)` + AOT `tsfg_rt_alloc_byte_array` / `TsfgHostApi` slot 100 一致）；
+  - `bindgen.zig` 的 `u8[]` 参数在 `tsfg_rt_byte_array_data` 返回非空指针时走零拷贝只读 `ByteSlice`，零 `malloc` / 零 `std::vector` 拷贝（`tests/packed-byte-array.test.mjs` 验证 VM === AOT 与 1 MiB >= 10× 内存节省）。
 
 ### 2.3 下游 `dong` 与 Godot 4 消费验证
 - [ ] `dong` 升级接入双向 `bindgen`（替换 `script_engine.cpp` 手写 `TsfgVal args[]`）与零拷贝 `u8[]` 批命令；

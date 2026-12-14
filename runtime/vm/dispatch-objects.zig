@@ -160,7 +160,10 @@ pub fn execObjectOp(
         },
         .array_new => {
             const elem_count: u32 = ins.b;
-            const arr_obj = self.rt.allocArray(elem_count, elem_count) catch {
+            const arr_obj = (if (ins.imm32 == 1)
+                self.rt.allocByteArray(elem_count, elem_count)
+            else
+                self.rt.allocArray(elem_count, elem_count)) catch {
                 self.setAbort("r05-execution-abort-oom", span);
                 return TypedVal.undef();
             };

@@ -418,6 +418,7 @@ pub const TsfgEngine = struct {
         const args = [_]vm.TypedVal{ vm.TypedVal.fromI32(arg0), vm.TypedVal.fromI32(arg1) };
         const limits = vm.RequestLimits{
             .semantic_fuel = self.aot.fuel,
+            .physical_instructions = @max(@as(u64, 10_000_000), self.aot.fuel *| 64),
             .call_depth = if (self.aot.max_depth == 0) 64 else self.aot.max_depth,
         };
         if (self.aot.cur_depth == 0) {
@@ -1230,6 +1231,7 @@ fn invokeModuleFn(
     }
     const limits = vm.RequestLimits{
         .semantic_fuel = eng.aot.fuel,
+        .physical_instructions = @max(@as(u64, 10_000_000), eng.aot.fuel *| 64),
         .call_depth = eff_depth,
     };
     const fid = vm_mod.functions[fn_idx].function_id;
@@ -1779,6 +1781,7 @@ pub fn callHot(
         };
         const res = eng.hot.invokeValWithLimits(actual_fn_id, unwrapObj(env_obj), hot_args, .{
             .semantic_fuel = eng.aot.fuel,
+            .physical_instructions = @max(@as(u64, 10_000_000), eng.aot.fuel *| 64),
             .call_depth = rem_depth,
         }) catch {
             eng.aot.setTrap(TRAP_INVALID_HANDLE);
@@ -1831,6 +1834,7 @@ pub fn callHot(
             }
             const res = inst.callFunctionReentrant(inst.mod.functions[actual_fn_id].function_id, stack_args[0..idx], .{
                 .semantic_fuel = eng.aot.fuel,
+                .physical_instructions = @max(@as(u64, 10_000_000), eng.aot.fuel *| 64),
                 .call_depth = eng.aot.max_depth -| eng.aot.cur_depth,
             }, null);
             eng.aot.fuel = res.fuel_remaining;

@@ -27,8 +27,8 @@ namespace {
 
 constexpr const char *kShimCpuBaseline = "x86-64-v2";
 constexpr const char *kShimFeaturesV2 = "-avx,-avx2,-avx512f,-fma,-fma4";
-constexpr uint32_t kHostApiFnCount = 100u;
-constexpr uint32_t kHostApiStructSize = 8u + kHostApiFnCount * 8u; // 808 bytes
+constexpr uint32_t kHostApiFnCount = 101u;
+constexpr uint32_t kHostApiStructSize = 8u + kHostApiFnCount * 8u; // 816 bytes
 constexpr uint32_t kHotModuleDescMagic = 0x54534647u; // 'TSFG'
 constexpr uint32_t kHotModuleDescVersion = 1u;
 
@@ -471,6 +471,7 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
   emitForward("tsfg_rt_call_host_fn", 97, i32Ty, {ptrTy, ptrTy, i64Ty, ptrTy, i32Ty, ptrTy}, false, 13);
   emitForward("tsfg_rt_scratch_write_op", 98, i32Ty, {ptrTy, i32Ty, i64Ty, i32Ty, ptrTy});
   emitForward("tsfg_rt_record_aot_frame", 99, voidTy, {ptrTy, ptrTy, i32Ty, i32Ty, ptrTy});
+  emitForward("tsfg_rt_alloc_byte_array", 100, ptrTy, {ptrTy, i32Ty});
 
   // ABI-sensitive TsfgVal by-value / sret forwarding thunks:
   if (isWin64) {

@@ -287,6 +287,7 @@ void* tsfg_rt_obj_get_ref(void* obj, uint32_t idx);
 void tsfg_rt_obj_set_ref(TsfgEngineHandle eng, void* obj, uint32_t idx, void* child);
 
 void* tsfg_rt_alloc_array(TsfgEngineHandle eng, uint32_t initial_len);
+void* tsfg_rt_alloc_byte_array(TsfgEngineHandle eng, uint32_t initial_len);
 uint32_t tsfg_rt_array_len(void* arr);
 TsfgVal tsfg_rt_array_get(TsfgEngineHandle eng, void* arr, uint32_t idx);
 void tsfg_rt_array_set(TsfgEngineHandle eng, void* arr, uint32_t idx, TsfgVal val);
@@ -517,6 +518,7 @@ typedef struct TsfgHostApi {
     int32_t         (*call_host_fn)(TsfgEngineHandle eng, const uint8_t* name_ptr, size_t name_len, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
     uint32_t        (*scratch_write_op)(TsfgEngineHandle eng, uint32_t op_code, uint64_t span_h, uint32_t offset, const TsfgVal* val);
     void            (*record_aot_frame)(TsfgEngineHandle eng, const char* file, uint32_t line, uint32_t column, const char* function_name);
+    void*           (*alloc_byte_array)(TsfgEngineHandle eng, uint32_t initial_len);
 } TsfgHostApi;
 
 /* ========================================================================= */

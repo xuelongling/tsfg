@@ -15,11 +15,28 @@ const TAG_UNDEFINED = values.TAG_UNDEFINED;
 const packMeta = values.packMeta;
 const unpackVal = values.unpackVal;
 
+pub const ARRAY_FLAG_PACKED_U8: u64 = 1;
+
+pub inline fn isPackedByteArray(arr: *const GcObject) bool {
+    return arr.kind == .array_backing and (arr.aux_u64 & ARRAY_FLAG_PACKED_U8) != 0;
+}
+
 pub fn allocArray(rt: *R06Runtime, initial_len: u32, initial_cap: u32) RuntimeError!*GcObject {
     const cap: usize = @max(@as(usize, initial_len), @max(@as(usize, initial_cap), 4));
     const obj = try rt.gc.allocFull(0, .array_backing, cap * 2, cap, 0);
     obj.aux_u32 = initial_len;
     obj.aux_u32_2 = 0; // active_borrows = 0
+    obj.aux_u64 = 0;
+    return obj;
+}
+
+/// Allocates a compact 1-byte-per-element `Array<u8>` backing object (zero GC edge slots).
+pub fn allocByteArray(rt: *R06Runtime, initial_len: u32, initial_cap: u32) RuntimeError!*GcObject {
+    const cap: usize = @max(@as(usize, initial_len), @max(@as(usize, initial_cap), 16));
+    const obj = try rt.gc.allocFull(0, .array_backing, 0, 0, cap);
+    obj.aux_u32 = initial_len;
+    obj.aux_u32_2 = 0; // active_borrows = 0
+    obj.aux_u64 = ARRAY_FLAG_PACKED_U8;
     return obj;
 }
 
@@ -35,10 +52,33 @@ pub fn arrayGet(arr: *const GcObject, idx: u32) RuntimeError!TsfgVal {
     if (arr.kind != .array_backing) return error.InvalidObject;
     if (idx >= arr.aux_u32) return error.IndexOutOfBounds;
     const i: usize = idx;
+    if (isPackedByteArray(arr)) {
+        return TsfgVal.fromU32(arr.bytes[i]);
+    }
     return unpackVal(arr.scalars[2 * i], arr.scalars[2 * i + 1], arr.edges[i]);
 }
 
+inline fn valToByte(val: TsfgVal) u8 {
+    return switch (val.tag) {
+        values.TAG_F32 => blk: {
+            const f = val.asF32();
+            if (std.math.isNan(f)) break :blk 0;
+            break :blk @truncate(@as(u32, @intFromFloat(@max(0.0, @min(255.0, f)))));
+        },
+        values.TAG_F64 => blk: {
+            const f = val.asF64();
+            if (std.math.isNan(f)) break :blk 0;
+            break :blk @truncate(@as(u32, @intFromFloat(@max(0.0, @min(255.0, f)))));
+        },
+        else => @truncate(val.payload),
+    };
+}
+
 fn writeArraySlot(rt: *R06Runtime, arr: *GcObject, idx: usize, val: TsfgVal) RuntimeError!void {
+    if (isPackedByteArray(arr)) {
+        arr.bytes[idx] = valToByte(val);
+        return;
+    }
     arr.scalars[2 * idx] = packMeta(val.tag, val.flags, val.aux);
     if (val.isManaged()) {
         const child = val.asGcPtr();
@@ -48,6 +88,22 @@ fn writeArraySlot(rt: *R06Runtime, arr: *GcObject, idx: usize, val: TsfgVal) Run
         arr.scalars[2 * idx + 1] = val.payload;
         try rt.gc.writeEdge(arr, idx, null);
     }
+}
+
+fn ensureByteArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
+    const arr0 = arr_slot.* orelse return error.InvalidObject;
+    if (arr0.bytes.len >= min_cap) return arr0;
+    var new_cap = @max(arr0.bytes.len * 2, 16);
+    while (new_cap < min_cap) new_cap *= 2;
+
+    var pin = [_]RootSlot{.{ .kind = .live_ref, .ptr = arr0 }};
+    var frame = RootFrame{ .slots = &pin };
+    rt.gc.pushRootFrame(&frame);
+    defer rt.gc.popRootFrame(&frame);
+
+    _ = try rt.gc.resizePayload(&pin[0].ptr, 0, 0, new_cap);
+    arr_slot.* = pin[0].ptr;
+    return pin[0].ptr.?;
 }
 
 fn ensureArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
@@ -74,6 +130,17 @@ pub fn arraySet(rt: *R06Runtime, arr_slot: *?*GcObject, idx: u32, val_in: TsfgVa
     const arr0 = arr_slot.* orelse return error.InvalidObject;
     if (arr0.kind != .array_backing) return error.InvalidObject;
     if (idx > arr0.aux_u32) return error.IndexOutOfBounds;
+    if (isPackedByteArray(arr0)) {
+        if (idx == arr0.aux_u32) {
+            if (arr0.aux_u32_2 > 0) return error.BorrowConflict;
+            const arr = try ensureByteArrayCap(rt, arr_slot, @as(usize, idx) + 1);
+            arr.bytes[idx] = valToByte(val_in);
+            arr.aux_u32 += 1;
+        } else {
+            arr0.bytes[idx] = valToByte(val_in);
+        }
+        return;
+    }
     var val_gc: ?*GcObject = val_in.asGcPtr();
     if (idx == arr0.aux_u32) {
         // ADR-0020: forbid structural growth during active Span/ReadSpan borrow!
@@ -91,8 +158,14 @@ pub fn arrayPush(rt: *R06Runtime, arr_slot: *?*GcObject, val_in: TsfgVal) Runtim
     const arr0 = arr_slot.* orelse return error.InvalidObject;
     if (arr0.kind != .array_backing) return error.InvalidObject;
     if (arr0.aux_u32_2 > 0) return error.BorrowConflict;
-    var val_gc: ?*GcObject = val_in.asGcPtr();
     const idx = arr0.aux_u32;
+    if (isPackedByteArray(arr0)) {
+        const arr = try ensureByteArrayCap(rt, arr_slot, @as(usize, idx) + 1);
+        arr.bytes[idx] = valToByte(val_in);
+        arr.aux_u32 = idx + 1;
+        return arr.aux_u32;
+    }
+    var val_gc: ?*GcObject = val_in.asGcPtr();
     const arr = try ensureArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
     const val = if (val_in.isManaged()) val_in.withGcPtr(val_gc) else val_in;
     try writeArraySlot(rt, arr, idx, val);
@@ -105,6 +178,12 @@ pub fn arrayPop(rt: *R06Runtime, arr: *GcObject) RuntimeError!TsfgVal {
     if (arr.aux_u32_2 > 0) return error.BorrowConflict;
     if (arr.aux_u32 == 0) return TsfgVal.undef();
     const last = arr.aux_u32 - 1;
+    if (isPackedByteArray(arr)) {
+        const out = TsfgVal.fromU32(arr.bytes[last]);
+        arr.bytes[last] = 0;
+        arr.aux_u32 = last;
+        return out;
+    }
     const out = unpackVal(arr.scalars[2 * last], arr.scalars[2 * last + 1], arr.edges[last]);
     arr.scalars[2 * last] = 0;
     arr.scalars[2 * last + 1] = 0;
@@ -118,6 +197,18 @@ pub fn arrayResize(rt: *R06Runtime, arr_slot: *?*GcObject, new_len: u32, fill_op
     if (arr0.kind != .array_backing) return error.InvalidObject;
     if (arr0.aux_u32_2 > 0) return error.BorrowConflict;
     const old_len = arr0.aux_u32;
+    if (isPackedByteArray(arr0)) {
+        if (new_len > old_len) {
+            const fill_in = fill_opt orelse return error.IndexOutOfBounds;
+            const arr = try ensureByteArrayCap(rt, arr_slot, new_len);
+            @memset(arr.bytes[old_len..new_len], valToByte(fill_in));
+            arr.aux_u32 = new_len;
+        } else if (new_len < old_len) {
+            @memset(arr0.bytes[new_len..old_len], 0);
+            arr0.aux_u32 = new_len;
+        }
+        return;
+    }
     if (new_len > old_len) {
         const fill_in = fill_opt orelse return error.IndexOutOfBounds;
         var fill_gc: ?*GcObject = fill_in.asGcPtr();
@@ -202,6 +293,9 @@ pub inline fn spanGetUnchecked(sp: *const GcObject, idx: u32) TsfgVal {
     const start: u32 = @truncate(sp.scalars[0]);
     const arr = sp.edges[0].?;
     const i: usize = @as(usize, start) + @as(usize, idx);
+    if (isPackedByteArray(arr)) {
+        return TsfgVal.fromU32(arr.bytes[i]);
+    }
     return unpackVal(arr.scalars[2 * i], arr.scalars[2 * i + 1], arr.edges[i]);
 }
 

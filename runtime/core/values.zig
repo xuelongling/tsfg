@@ -1198,6 +1198,7 @@ pub const TsfgHostApi = extern struct {
     call_host_fn: *const fn (?*anyopaque, ?[*]const u8, usize, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
     scratch_write_op: *const fn (?*anyopaque, u32, u64, u32, ?*const TsfgVal) callconv(.c) u32,
     record_aot_frame: *const fn (?*anyopaque, ?[*:0]const u8, u32, u32, ?[*:0]const u8) callconv(.c) void,
+    alloc_byte_array: *const fn (?*anyopaque, u32) callconv(.c) ?*anyopaque,
 };
 
 // ============================================================================

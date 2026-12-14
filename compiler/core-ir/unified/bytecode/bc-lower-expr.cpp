@@ -573,6 +573,7 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     return dst;
   }
   if (e->kind == "array_lit" || e->kind == "tuple_lit") {
+    int32_t arrFlag = (e->kind == "array_lit" && unwrapArrayElemType(e->type) == "u8") ? 1 : 0;
     bool hasSpread = false;
     for (const auto &a : e->args) {
       if (a && a->kind == "spread") { hasSpread = true; break; }
@@ -583,10 +584,10 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
       for (uint16_t i = 0; i < cnt; ++i) {
         FnCompiler::compileExpr(e->args[i].get(), base + i);
       }
-      emit(OP_ARRAY_NEW, dst, base, cnt, 0, sp);
+      emit(OP_ARRAY_NEW, dst, base, cnt, arrFlag, sp);
       return dst;
     }
-    emit(OP_ARRAY_NEW, dst, 0, 0, 0, sp);
+    emit(OP_ARRAY_NEW, dst, 0, 0, arrFlag, sp);
     for (const auto &a : e->args) {
       if (a && a->kind == "spread") {
         uint16_t src = compileExpr(a->left.get());
