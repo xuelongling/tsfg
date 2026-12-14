@@ -2,7 +2,7 @@
 
 # ECP 2026-0013: Host Resource Delegation, Frame-End Batch Hot-Reload, and Signed Production Live Patching
 
-Status: draft
+Status: accepted
 Owner: @ifeuille
 Affected boundaries: contract-schema, compatibility-window, tier-1, release-security, durable-decision
 
@@ -118,4 +118,4 @@ Implementation pull requests referencing this ECP must provide green automated e
 
 ## Decision
 
-Drafted for human owner (`@ifeuille`) review based on the `8e98f4b0` codebase audit (`ECP 2026-0013` paired with `ECP 2026-0014`). Additive internal refactoring and runtime/compiler infrastructure may proceed under `ECP: none` per `docs/spec/live-patching-vm-pgo-and-mixed-tier-execution.md`; governed `contracts/` schema updates, `.tpak` registry activation, and ADR publication remain gated until `@ifeuille` transitions this proposal to `Status: accepted`.
+Accepted by human owner `@ifeuille` on 2026-12-14 onto the `dev` baseline (`01d09bf8`, paired with `ECP 2026-0014`). Authorized for execution of Phases 1-6 under `docs/spec/live-patching-vm-pgo-and-mixed-tier-execution.md`, including host job/Vulkan delegation, frame-end `BatchReloadTx`, dual-layer ECS `SoA+AoS` column migration, three-tier AOT profiles, governed `contracts/` schema updates, `.tpak` registry activation, and ADR publication.

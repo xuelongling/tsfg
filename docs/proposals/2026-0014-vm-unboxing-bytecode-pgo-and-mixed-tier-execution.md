@@ -2,7 +2,7 @@
 
 # ECP 2026-0014: Split-Plane VM Unboxing, Profile-Guided Bytecode Optimization, Chunk SIMD Opcodes, and First-Launch Mixed-Tier Execution
 
-Status: draft
+Status: accepted
 Owner: @ifeuille
 Affected boundaries: contract-schema, compatibility-window, durable-decision
 
@@ -112,4 +112,4 @@ Implementation pull requests referencing this ECP must provide green automated e
 
 ## Decision
 
-Drafted for human owner (`@ifeuille`) review based on the `tcfg@8e98f4b0` and `typescript@e1c870e8de` codebase audit (`ECP 2026-0014` paired with `ECP 2026-0013`). Additive internal refactoring, `N1` split-plane VM optimization, and non-governed `N2` runtime/frontend scaffolding may proceed under `ECP: none` per `docs/spec/live-patching-vm-pgo-and-mixed-tier-execution.md`; governed `contracts/` schema updates and ADR publication remain gated until `@ifeuille` transitions this proposal to `Status: accepted`.
+Accepted by human owner `@ifeuille` on 2026-12-14 onto the `dev` baseline (`tcfg@01d09bf8`, `typescript@e1c870e8de`, paired with `ECP 2026-0013`). Authorized for execution of `N1`-`N4` under `docs/spec/live-patching-vm-pgo-and-mixed-tier-execution.md`, including split-plane SoA register unboxing, unified zero-copy `runtime/cross-tier/`, `.tpkg` `executionTier` and `@interpreted` mixed-tier support, `.tprof` offline bytecode PGO, `vcol_*` chunk SIMD opcodes, governed `contracts/` schema updates, and ADR publication.
