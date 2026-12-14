@@ -3,18 +3,26 @@
 # Phase 1 — 高水位文件拆解、VM 三平面 SoA 分栈与回边预算外提（`S1`、`S2`）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/live-patching-vm-pgo-and-mixed-tier-execution.md](../../../../spec/live-patching-vm-pgo-and-mixed-tier-execution.md)
-状态：planned（`ECP: none`，零受管契约变更，可立即开工）
+状态：in-progress（`ECP 2026-0013` / `ECP 2026-0014` 已于 `0b6f8ace0a19a394d72ea37e0b5a936a7bb0c0a8` 签批接受；`S1` 已完成，进入 `S2`）
 涉及仓库：`tcfg`（`dev`）
 
-## 1. 切片 `S1`：存量超限/临限文件零语义变更拆解（`<= 1,200` LOC 硬门禁前置）
+## 1. 切片 `S1`：存量超限/临限文件零语义变更拆解（`<= 1,200` LOC 硬门禁前置，**Done**）
 
-- [ ] **运行时 C-ABI 与核心值类型拆解**：
-  - 从 `runtime/c-abi/engine.zig`（当前 `1,992` LOC）拆出模块与动态库加载逻辑至 `runtime/c-abi/loader-abi.zig`（`TsfgModule`、`loadModuleEx`、`loadHotLibraryEx`、`unloadModule`、`moduleRunInit`、`moduleCall`、`callHot*`、`g_native_lib_refs`），并将 Scratch Arena C-ABI 迁入 `runtime/c-abi/vec-binary-abi.zig`，使 `engine.zig` 降至 `<= 850` LOC。
-  - 从 `runtime/core/values.zig`（当前 `1,223` LOC）拆出外部宿主 ABI 结构体定义（`TsfgHostApi`、`TsfgHotModuleDesc`、`TsfgTrapInfo`、`TsfgEngineStats`）至 `runtime/core/host-types.zig`，使 `values.zig` 降至 `<= 900` LOC。
-  - 从 `runtime/vm/interpreter.zig`（当前 `1,181` LOC）拆出 `DebugHook` 单步调试慢路径至 `runtime/vm/debug-exec.zig`（`execUnfusedDebug`），使 `interpreter.zig` 降至 `<= 800` LOC。
-- [ ] **Core IR 字节码下沉与 CLI 高水位拆解**：
-  - 从 `compiler/core-ir/unified/bytecode/bc-lower-expr.cpp`（当前 `1,198` LOC）拆出函数调用、闭包构造与 ECS 列表达式下沉至 `compiler/core-ir/unified/bytecode/bc-lower-calls.cpp`（同步更新 `compiler/core-ir/CMakeLists.txt` 与 `sources.json` / `eng/build-inputs.json`）。
-  - 从 `tooling/tsfgc/args.zig`（当前 `1,252` LOC）拆出子命令参数解析至 `tooling/tsfgc/args-subcommands.zig`；从 `tooling/tsfgc/workspace-build.zig`（当前 `2,264` LOC）抽离监听循环骨架至 `tooling/tsfgc/watch/workspace-watcher.zig` 及缓存辅助模块，确保后续触达文件全部 `<= 1,200` LOC。
+- [x] **运行时 C-ABI 与核心值类型拆解**：
+  - `runtime/c-abi/engine.zig`：`1,992 -> 858` LOC；拆出模块加载与热调用至 `runtime/c-abi/loader-abi.zig`（`888` LOC），并将 Scratch Arena C-ABI 与统计/剖析接口迁入 `runtime/c-abi/vec-binary-abi.zig`（`188 -> 337` LOC）；全部 `152/152` 导出 `tsfg_*` C-ABI 符号保持一致。
+  - `runtime/core/values.zig`：`1,223 -> 846` LOC；拆出宿主互操作/能力表/注册表/边界结构体至 `runtime/core/host-types.zig`（`426` LOC）并保留全部 `pub` 重导出。
+  - `runtime/vm/interpreter.zig`：`1,181 -> 930` LOC；拆出 `DebugHook` 单步慢路径、Trap/Abort 栈帧采集与可重入调用入口至 `runtime/vm/debug-exec.zig`（`324` LOC）。
+- [x] **Core IR 字节码下沉与 CLI 高水位拆解**：
+  - `compiler/core-ir/unified/bytecode/bc-lower-expr.cpp`：`1,199 -> 721` LOC；拆出闭包、调用、构造、属性/ECS 访问、`seq` 与 `ecs_cmd` 下沉至 `compiler/core-ir/unified/bytecode/bc-lower-calls.cpp`（`522` LOC）与 `compiler/core-ir/unified/bytecode/bc-lower-calls.h`（`19` LOC），同步更新 `compiler/core-ir/sources.json`（`CMakeLists.txt` 动态读取 `sources.json`）。
+  - `tooling/tsfgc/args.zig`：`1,253 -> 663` LOC；拆出子命令参数解析至 `tooling/tsfgc/args-subcommands.zig`（`597` LOC）。
+  - `tooling/tsfgc/workspace-build.zig`：`2,265 -> 795` LOC；拆出清单解析 `tooling/tsfgc/workspace-manifest.zig`（`654` LOC）、依赖图拓扑排序 `tooling/tsfgc/workspace-graph.zig`（`359` LOC）、增量缓存 `tooling/tsfgc/workspace-cache.zig`（`219` LOC）与监听循环 `tooling/tsfgc/watch/workspace-watcher.zig`（`348` LOC）。
+  - 同步将全部新增 `runtime/`、`compiler/core-ir/` 与 `tooling/tsfgc/` 生产源文件按规范排序注册至 `eng/build-inputs.json`（`335` 项）。
+- [x] **`S1` 验证记录**：
+  - 17 个触达/新增生产文件全部 `<= 930` LOC（均低于 `<= 1,000` 目标与 `<= 1,200` 硬门禁）。
+  - Core IR CMake 重建通过（产出 `bc-lower-calls.cpp.o`、`libtsfg_core_ir.so` 与 `tsfg-core-ir`）。
+  - `runtime/`：`zig build test` `188/188` pass（`15/15` steps）；`zig build` `10/10` steps pass；静态库 `152/152` `tsfg_*` 导出符号与拆解前完全一致。
+  - `tooling/tsfgc/`：`zig build test` `24/24` pass（0 遗漏测试）；`zig build -Dtarget=x86_64-linux-gnu` `4/4` steps pass。
+  - R00 门禁：`node --test tests/r00/ecp-gate.test.mjs tests/r00/workspace-policy-cli.test.mjs` `51/52` pass（`0` fail，`1` CI-only skip）；`eng/build-source-policy.mjs`（`verifyPortablePaths`、`verifyLineEndingAttributes`、`verifyTrackedText`、`verifyFirstPartyLicense`）与 `eng/ecp-gate.mjs` 0 错误。
 
 ## 2. 切片 `S2`：VM 三平面 SoA 寄存器文件、`may_hold_ref` 跳帧与回边物理预算外提（ECP-0014 `N1`）
 

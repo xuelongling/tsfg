@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "bc-builder.h"
+#include "bc-lower-calls.h"
 #include "bc-lower-vec-scratch.h"
 
 namespace tsfg::unified::bc {
@@ -123,16 +124,7 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     return dst;
   }
   if (e->kind == "fn_ref" || e->kind == "closure") {
-    auto fit = mc.prog.fnIndexById.find(e->target);
-    if (fit == mc.prog.fnIndexById.end()) {
-      error = "[unified-bc-fn] unknown closure/fn_ref target: " + e->target;
-      emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-      return dst;
-    }
-    const auto &targetFn = mc.prog.functions[fit->second];
-    uint16_t envR = resolveEnvRegForCallee(targetFn, sp);
-    emit(OP_MAKE_CLOSURE, dst, envR, 0, static_cast<int32_t>(fit->second), sp);
-    return dst;
+    return compileClosureExpr(*this, e, dst, sp);
   }
   if (e->kind == "unary") {
     if (e->op == "++" || e->op == "--") {
@@ -272,239 +264,10 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     return dst;
   }
   if (e->kind == "prop_get" || e->kind == "opt_prop") {
-    // Check ECS component column binding!
-    if (e->receiver && e->receiver->kind == "local") {
-      auto eit = ecsBindings.find(e->receiver->name);
-      if (eit != ecsBindings.end() && mc.isV3) {
-        int32_t colAndField = (static_cast<int32_t>(eit->second.colIdx) << 16) | (e->fieldIndex & 0xFFFF);
-        emit(OP_ECS_COL_GET, dst, eit->second.chunkCtxReg, eit->second.rowReg, colAndField, sp);
-        return dst;
-      }
-    }
-    uint16_t recv = compileExpr(e->receiver.get());
-    std::pair<size_t, size_t> optBrs{0, 0};
-    bool isOpt = (e->kind == "opt_prop" || e->optional);
-    if (isOpt) optBrs = emitOptNullCheck(recv, sp);
-    std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
-    if (e->name == "length" && recvBaseTy == "string") {
-      emit(OP_STR_LEN, dst, recv, 0, 0, sp);
-    } else if (e->name == "length" && isScratchSpanType(recvBaseTy)) {
-      emit(OP_SCRATCH_SPAN_LEN, dst, recv, 0, 0, sp);
-    } else if (e->name == "length" && (isArrayType(recvBaseTy) || isSpanType(recvBaseTy))) {
-      emit(OP_ARRAY_LEN, dst, recv, 0, 0, sp);
-    } else if (tryCompileVecFieldGet(*this, e, dst, recv, recvBaseTy, sp)) {
-    } else if (!e->target.empty() && mc.prog.fnIndexById.count(e->target)) {
-      // Getter call
-      uint16_t argBase = allocContig(1);
-      emit(OP_MOV, argBase, recv, 0, 0, sp);
-      uint32_t fnIdx = static_cast<uint32_t>(mc.prog.fnIndexById.at(e->target));
-      emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT, dst, argBase, 1, static_cast<int32_t>(fnIdx), sp);
-    } else {
-      std::string ownerTy = !e->ownerType.empty() ? e->ownerType : recvBaseTy;
-      std::vector<std::pair<int32_t, int32_t>> armSlots;
-      auto addOne = [&](const HirTypeDecl *td) {
-        for (const auto &f : td->fields) {
-          if (f.name == e->name && f.index >= 0) {
-            for (const auto &p : armSlots) {
-              if (p.first == td->numericTypeId) return;
-            }
-            armSlots.push_back({td->numericTypeId, f.index});
-            return;
-          }
-        }
-      };
-      auto addTypeFamily = [&](const HirTypeDecl *root) {
-        addOne(root);
-        for (const auto &implId : root->implementingClasses) {
-          if (const auto *implTd = mc.prog.findType(implId)) addOne(implTd);
-        }
-        for (const auto &cand : mc.prog.types) {
-          if (cand.id == root->id) continue;
-          for (const HirTypeDecl *p = cand.baseClass.empty() ? nullptr : mc.prog.findType(cand.baseClass);
-               p != nullptr; p = p->baseClass.empty() ? nullptr : mc.prog.findType(p->baseClass)) {
-            if (p->id == root->id) { addOne(&cand); break; }
-          }
-        }
-      };
-      for (const auto &arm : splitUnionArms(stripNullish(ownerTy))) {
-        if (const auto *td = mc.prog.findType(arm)) addTypeFamily(td);
-      }
-      int32_t directIdx = -1;
-      if (e->fieldIndex >= 0) {
-        bool allMatch = true;
-        for (const auto &p : armSlots) {
-          if (p.second != e->fieldIndex) { allMatch = false; break; }
-        }
-        if (allMatch) directIdx = e->fieldIndex;
-      } else if (!armSlots.empty()) {
-        int32_t commonIdx = armSlots[0].second;
-        bool allSame = true;
-        for (const auto &p : armSlots) {
-          if (p.second != commonIdx) { allSame = false; break; }
-        }
-        if (allSame) directIdx = commonIdx;
-      }
-      if (directIdx >= 0) {
-        emit(OP_FIELD_GET, dst, recv, static_cast<uint16_t>(directIdx), static_cast<int32_t>(mc.nextCacheSlot++), sp);
-      } else if (armSlots.empty()) {
-        emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-      } else {
-        uint16_t mark = nextReg;
-        uint16_t tidReg = allocReg(), cReg = allocReg(), eqReg = allocReg(), notEq = allocReg();
-        if (e->fieldIndex >= 0) {
-          emit(OP_FIELD_GET, dst, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
-        } else {
-          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-        }
-        emit(OP_GET_TYPE_ID, tidReg, recv, 0, 0, sp);
-        std::vector<size_t> doneJumps;
-        for (size_t ai = 0; ai < armSlots.size(); ++ai) {
-          emit(OP_CONST_I32, cReg, 0, 0, armSlots[ai].first, sp);
-          emit(OP_STRICT_EQ, eqReg, tidReg, cReg, 0, sp);
-          emit(OP_BOOL_NOT, notEq, eqReg, 0, 0, sp);
-          size_t brNext = emit(OP_COND_BR, 0, notEq, 0, 0, sp);
-          emit(OP_FIELD_GET, dst, recv, static_cast<uint16_t>(armSlots[ai].second), static_cast<int32_t>(mc.nextCacheSlot++), sp);
-          doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
-          patchJump(brNext, curPc());
-        }
-        uint32_t endPc = curPc();
-        for (size_t j : doneJumps) patchJump(j, endPc);
-        nextReg = mark;
-      }
-    }
-    if (isOpt) finishOptNullCheck(dst, optBrs, sp);
-    return dst;
+    return compilePropGetExpr(*this, e, dst, sp);
   }
   if (e->kind == "prop_set") {
-    // Check ECS component column binding!
-    if (e->receiver && e->receiver->kind == "local") {
-      auto eit = ecsBindings.find(e->receiver->name);
-      if (eit != ecsBindings.end() && mc.isV3) {
-        int32_t colAndField = (static_cast<int32_t>(eit->second.colIdx) << 16) | (e->fieldIndex & 0xFFFF);
-        uint16_t valReg = compileExpr(e->right.get());
-        if (!e->op.empty() && e->op != "=") {
-          std::string binOp = e->op.substr(0, e->op.size() - 1);
-          uint16_t oldVal = allocReg();
-          emit(OP_ECS_COL_GET, oldVal, eit->second.chunkCtxReg, eit->second.rowReg, colAndField, sp);
-          emitBinaryOp(dst, binOp, e->type, e->type, e->right ? e->right->type : e->type, oldVal, valReg, sp);
-          valReg = dst;
-        } else if (dst != valReg) {
-          emit(OP_MOV, dst, valReg, 0, 0, sp);
-        }
-        emit(OP_ECS_COL_SET, valReg, eit->second.chunkCtxReg, eit->second.rowReg, colAndField, sp);
-        return dst;
-      }
-    }
-    uint16_t recv = compileExpr(e->receiver.get());
-    bool isLogicalAssign = (e->op == "||=" || e->op == "&&=" || e->op == "??" "=");
-    std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
-    if (e->name == "length" && isArrayType(recvBaseTy)) {
-      uint16_t valReg = compileExpr(e->right.get());
-      if (!e->op.empty() && e->op != "=") {
-        std::string binOp = e->op.substr(0, e->op.size() - 1);
-        uint16_t oldLen = allocReg();
-        emit(OP_ARRAY_LEN, oldLen, recv, 0, 0, sp);
-        emitBinaryOp(dst, binOp, e->type, "u32", e->right ? e->right->type : e->type, oldLen, valReg, sp);
-      } else if (dst != valReg) {
-        emit(OP_MOV, dst, valReg, 0, 0, sp);
-      }
-      emit(OP_ARRAY_RESIZE, 0xFFFF, recv, dst, 0, sp);
-      return dst;
-    }
-    bool isSetterCall = !e->target.empty() && mc.prog.fnIndexById.count(e->target);
-    if (isLogicalAssign) {
-      uint16_t oldVal = allocReg();
-      if (isSetterCall) {
-        std::string getterId;
-        std::string ownerTy = !e->ownerType.empty() ? e->ownerType : recvBaseTy;
-        for (const HirTypeDecl *td = mc.prog.findType(ownerTy); td != nullptr;
-             td = td->baseClass.empty() ? nullptr : mc.prog.findType(td->baseClass)) {
-          for (const auto &m : td->methods) {
-            if (m.kind == "getter" && m.name == e->name && mc.prog.fnIndexById.count(m.functionId)) {
-              getterId = m.functionId;
-              break;
-            }
-          }
-          if (!getterId.empty()) break;
-        }
-        if (!getterId.empty()) {
-          uint16_t gArg = allocContig(1);
-          emit(OP_MOV, gArg, recv, 0, 0, sp);
-          uint32_t gIdx = static_cast<uint32_t>(mc.prog.fnIndexById.at(getterId));
-          emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT, oldVal, gArg, 1, static_cast<int32_t>(gIdx), sp);
-        } else if (e->fieldIndex >= 0) {
-          emit(OP_FIELD_GET, oldVal, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
-        } else {
-          error = "[unified-bc-prop-set] logical assignment on write-only setter '" + e->name + "' without getter";
-          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-          return dst;
-        }
-      } else {
-        emit(OP_FIELD_GET, oldVal, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
-      }
-      if (oldVal != dst) emit(OP_MOV, dst, oldVal, 0, 0, sp);
-      auto skips = emitLogicalAssignSkipCheck(e->op, dst, sp);
-      uint16_t rhs = compileExpr(e->right.get());
-      emitValueCloneIfNeeded(dst, rhs, e->type, e->right.get(), sp);
-      if (isSetterCall) {
-        uint16_t argBase = allocContig(2);
-        emit(OP_MOV, argBase, recv, 0, 0, sp);
-        emit(OP_MOV, argBase + 1, dst, 0, 0, sp);
-        uint32_t fnIdx = static_cast<uint32_t>(mc.prog.fnIndexById.at(e->target));
-        emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT, allocReg(), argBase, 2, static_cast<int32_t>(fnIdx), sp);
-      } else {
-        emit(OP_FIELD_SET, dst, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
-      }
-      uint32_t donePc = curPc();
-      for (size_t j : skips) patchJump(j, donePc);
-      return dst;
-    }
-    uint16_t valReg = compileExpr(e->right.get());
-    if (!e->op.empty() && e->op != "=") {
-      std::string binOp = e->op.substr(0, e->op.size() - 1);
-      uint16_t oldVal = allocReg();
-      if (isSetterCall) {
-        std::string getterId;
-        std::string ownerTy = !e->ownerType.empty() ? e->ownerType : recvBaseTy;
-        for (const HirTypeDecl *td = mc.prog.findType(ownerTy); td != nullptr;
-             td = td->baseClass.empty() ? nullptr : mc.prog.findType(td->baseClass)) {
-          for (const auto &m : td->methods) {
-            if (m.kind == "getter" && m.name == e->name && mc.prog.fnIndexById.count(m.functionId)) {
-              getterId = m.functionId;
-              break;
-            }
-          }
-          if (!getterId.empty()) break;
-        }
-        if (!getterId.empty()) {
-          uint16_t gArg = allocContig(1);
-          emit(OP_MOV, gArg, recv, 0, 0, sp);
-          uint32_t gIdx = static_cast<uint32_t>(mc.prog.fnIndexById.at(getterId));
-          emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT, oldVal, gArg, 1, static_cast<int32_t>(gIdx), sp);
-        } else if (e->fieldIndex >= 0) {
-          emit(OP_FIELD_GET, oldVal, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
-        } else {
-          error = "[unified-bc-prop-set] compound assignment on write-only setter '" + e->name + "' without getter";
-          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-          return dst;
-        }
-      } else {
-        emit(OP_FIELD_GET, oldVal, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
-      }
-      emitBinaryOp(dst, binOp, e->type, e->type, e->right ? e->right->type : e->type, oldVal, valReg, sp);
-    } else {
-      emitValueCloneIfNeeded(dst, valReg, e->type, e->right.get(), sp);
-    }
-    if (isSetterCall) {
-      uint16_t argBase = allocContig(2);
-      emit(OP_MOV, argBase, recv, 0, 0, sp);
-      emit(OP_MOV, argBase + 1, dst, 0, 0, sp);
-      uint32_t fnIdx = static_cast<uint32_t>(mc.prog.fnIndexById.at(e->target));
-      emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT, allocReg(), argBase, 2, static_cast<int32_t>(fnIdx), sp);
-    } else {
-      emit(OP_FIELD_SET, dst, recv, static_cast<uint16_t>(e->fieldIndex), static_cast<int32_t>(mc.nextCacheSlot++), sp);
-    }
-    return dst;
+    return compilePropSetExpr(*this, e, dst, sp);
   }
   if (e->kind == "elem_get" || e->kind == "opt_elem") {
     uint16_t recv = compileExpr(e->receiver.get());
@@ -693,181 +456,16 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     return dst;
   }
   if (e->kind == "new") {
-    const auto *td = mc.prog.findType(e->ownerType.empty() ? e->type : e->ownerType);
-    uint16_t scalarF = 1, refF = 0;
-    int32_t typeId = 1;
-    std::string ctorId = e->target;
-    if (td) {
-      typeId = td->numericTypeId;
-      if (ctorId.empty()) ctorId = td->constructorId;
-      auto tit = mc.typeTableIndexById.find(td->id);
-      if (tit != mc.typeTableIndexById.end()) {
-        scalarF = mc.typeTable[tit->second].scalarFields;
-        refF = mc.typeTable[tit->second].refFields;
-      }
-    }
-    emit(OP_NEW_OBJ, dst, scalarF, refF, typeId, sp);
-    auto fit = mc.prog.fnIndexById.find(ctorId);
-    if (fit != mc.prog.fnIndexById.end()) {
-      uint16_t argCount = static_cast<uint16_t>(1 + e->args.size());
-      uint16_t argBase = allocContig(argCount);
-      emit(OP_MOV, argBase, dst, 0, 0, sp);
-      for (size_t i = 0; i < e->args.size(); ++i) {
-        FnCompiler::compileExpr(e->args[i].get(), argBase + 1 + static_cast<uint16_t>(i));
-      }
-      uint16_t tmpRet = allocReg();
-      emit(mc.isV3 && mc.opts.useHotCalls ? OP_CALL_HOT : OP_CALL_DIRECT,
-           tmpRet, argBase, argCount, static_cast<int32_t>(fit->second), sp);
-    }
-    emit(OP_MARK_INIT, 0, dst, 0, 0, sp);
-    return dst;
+    return compileNewExpr(*this, e, dst, sp);
   }
   if (e->kind == "call" || e->kind == "super_ctor" || e->kind == "super_method") {
-    if (e->kind == "call" && e->target == "builtin:assertNever") {
-      return compileBuiltinAssertNever(dst, sp);
-    }
-    auto fit = mc.prog.fnIndexById.find(e->target);
-    if (fit == mc.prog.fnIndexById.end()) {
-      if (e->kind == "call" && llvm::StringRef(e->target).starts_with("extern:")) {
-        std::string hostName = e->name;
-        if (hostName.empty()) {
-          llvm::StringRef t(e->target);
-          size_t colon = t.rfind(':');
-          if (colon != llvm::StringRef::npos && colon + 1 < t.size()) {
-            hostName = t.drop_front(colon + 1).str();
-          }
-        }
-        if (hostName.empty()) {
-          error = "[unified-bc-call] empty extern host function name in target: " + e->target;
-          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-          return dst;
-        }
-        if (!mc.isV3) {
-          error = "[unified-bc-call] extern host call '" + hostName + "' requires bytecode v3";
-          emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-          return dst;
-        }
-        uint32_t nameStrIdx = mc.internStrUtf8(hostName);
-        uint16_t argc = static_cast<uint16_t>(e->args.size());
-        uint16_t argBase = (argc > 0) ? allocContig(argc) : 0;
-        for (uint16_t i = 0; i < argc; ++i) {
-          uint16_t v = compileExpr(e->args[i].get());
-          emitValueCloneIfNeeded(static_cast<uint16_t>(argBase + i), v,
-                                 e->args[i] ? e->args[i]->type : "", e->args[i].get(), sp);
-        }
-        emit(OP_CALL_HOST, dst, argBase, argc, static_cast<int32_t>(nameStrIdx), sp);
-        return dst;
-      }
-      error = "[unified-bc-call] unresolved call target: " + e->target;
-      emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-      return dst;
-    }
-    const auto &calleeFn = mc.prog.functions[fit->second];
-    if (e->kind == "call" && mc.fnExpectsEnvParam(calleeFn)) {
-      uint16_t userArgc = static_cast<uint16_t>(e->args.size());
-      uint16_t callUserArgc = std::max<uint16_t>(userArgc, static_cast<uint16_t>(calleeFn.params.size()));
-      uint16_t argBase = allocContig(static_cast<uint16_t>(1 + callUserArgc));
-      for (uint16_t i = 0; i < userArgc; ++i) {
-        uint16_t v = compileExpr(e->args[i].get());
-        emitValueCloneIfNeeded(static_cast<uint16_t>(argBase + 1 + i), v,
-                               e->args[i] ? e->args[i]->type : "", e->args[i].get(), sp);
-      }
-      for (uint16_t i = userArgc; i < callUserArgc; ++i) {
-        emit(OP_CONST_UNDEF, static_cast<uint16_t>(argBase + 1 + i), 0, 0, 0, sp);
-      }
-      uint16_t envReg = resolveEnvRegForCallee(calleeFn, sp);
-      emit(OP_MAKE_CLOSURE, argBase, envReg, 0, static_cast<int32_t>(fit->second), sp);
-      emit(OP_CALL_INDIRECT, dst, argBase, callUserArgc, 0, sp);
-      return dst;
-    }
-    bool hasRecv = (e->kind == "super_method" && e->receiver != nullptr);
-    uint16_t argc = static_cast<uint16_t>(e->args.size() + (hasRecv ? 1 : 0));
-    uint16_t argBase = allocContig(argc);
-    uint16_t pos = 0;
-    if (hasRecv) compileExpr(e->receiver.get(), argBase + pos++);
-    for (const auto &a : e->args) {
-      uint16_t v = compileExpr(a.get());
-      emitValueCloneIfNeeded(argBase + pos++, v, a ? a->type : "", a.get(), sp);
-    }
-    uint8_t callOp = (mc.isV3 && mc.opts.useHotCalls && e->kind == "call") ? OP_CALL_HOT : OP_CALL_DIRECT;
-    emit(callOp, dst, argBase, argc, static_cast<int32_t>(fit->second), sp);
-    return dst;
+    return compileCallExpr(*this, e, dst, sp);
   }
   if (e->kind == "method_call") {
-    uint16_t argc = static_cast<uint16_t>(1 + e->args.size());
-    uint16_t argBase = allocContig(argc);
-    FnCompiler::compileExpr(e->receiver.get(), argBase);
-    std::pair<size_t, size_t> optBrs{0, 0};
-    if (e->optional) optBrs = emitOptNullCheck(argBase, sp);
-    for (size_t i = 0; i < e->args.size(); ++i) {
-      uint16_t v = compileExpr(e->args[i].get());
-      emitValueCloneIfNeeded(argBase + 1 + static_cast<uint16_t>(i), v, e->args[i] ? e->args[i]->type : "", e->args[i].get(), sp);
-    }
-    // Check if virtual dispatch is needed across subclasses!
-    std::vector<std::pair<int32_t, uint32_t>> overrides;
-    if (!e->ownerType.empty() && e->vtableSlot >= 0) {
-      std::vector<const HirTypeDecl *> desc;
-      mc.collectAllDescendants(e->ownerType, desc);
-      for (const auto *d : desc) {
-        for (const auto &m : d->methods) {
-          if (m.vtableSlot == e->vtableSlot && m.kind == "method") {
-            auto fit = mc.prog.fnIndexById.find(m.functionId);
-            if (fit != mc.prog.fnIndexById.end()) {
-              overrides.push_back({d->numericTypeId, static_cast<uint32_t>(fit->second)});
-            }
-            break;
-          }
-        }
-      }
-    }
-    if (mc.isV3 && overrides.size() > 1) {
-      emit(OP_CALL_VTABLE, dst, argBase, argc, e->vtableSlot, sp);
-    } else if (!mc.isV3 && overrides.size() > 1) {
-      // v2 dynamic dispatch chain via `get_type_id`
-      uint16_t tidReg = allocReg();
-      emit(OP_GET_TYPE_ID, tidReg, argBase, 0, 0, sp);
-      std::vector<size_t> doneJumps;
-      for (size_t i = 0; i < overrides.size(); ++i) {
-        if (i + 1 < overrides.size()) {
-          uint16_t cReg = allocReg(), eqReg = allocReg(), neqReg = allocReg();
-          emit(OP_CONST_I32, cReg, 0, 0, overrides[i].first, sp);
-          emit(OP_STRICT_EQ, eqReg, tidReg, cReg, 0, sp);
-          emit(OP_BOOL_NOT, neqReg, eqReg, 0, 0, sp);
-          size_t brNext = emit(OP_COND_BR, 0, neqReg, 0, 0, sp);
-          emit(OP_CALL_METHOD, dst, argBase, argc, static_cast<int32_t>(overrides[i].second), sp);
-          doneJumps.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
-          patchJump(brNext, curPc());
-        } else {
-          emit(OP_CALL_METHOD, dst, argBase, argc, static_cast<int32_t>(overrides[i].second), sp);
-        }
-      }
-      uint32_t endPc = curPc();
-      for (size_t j : doneJumps) patchJump(j, endPc);
-    } else {
-      auto fit = mc.prog.fnIndexById.find(e->target);
-      if (fit != mc.prog.fnIndexById.end()) {
-        uint8_t op = (mc.isV3 && mc.opts.useHotCalls) ? OP_CALL_HOT : OP_CALL_METHOD;
-        emit(op, dst, argBase, argc, static_cast<int32_t>(fit->second), sp);
-      } else {
-        emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-      }
-    }
-    if (e->optional) finishOptNullCheck(dst, optBrs, sp);
-    return dst;
+    return compileMethodCallExpr(*this, e, dst, sp);
   }
   if (e->kind == "call_indirect" || e->kind == "opt_call") {
-    uint16_t argc = static_cast<uint16_t>(e->args.size());
-    uint16_t base = allocContig(static_cast<uint16_t>(1 + argc));
-    FnCompiler::compileExpr(e->receiver ? e->receiver.get() : e->left.get(), base);
-    bool isOpt = (e->kind == "opt_call" || e->optional);
-    std::pair<size_t, size_t> optBrs{0, 0};
-    if (isOpt) optBrs = emitOptNullCheck(base, sp);
-    for (uint16_t i = 0; i < argc; ++i) {
-      FnCompiler::compileExpr(e->args[i].get(), base + 1 + i);
-    }
-    emit(OP_CALL_INDIRECT, dst, base, argc, 0, sp);
-    if (isOpt) finishOptNullCheck(dst, optBrs, sp);
-    return dst;
+    return compileCallIndirectExpr(*this, e, dst, sp);
   }
   if (e->kind == "non_null") {
     uint16_t src = compileExpr(e->left.get());
@@ -1103,72 +701,7 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     return dst;
   }
   if (e->kind == "seq") {
-    if (e->op.rfind("console.", 0) == 0) {
-      int32_t level = (e->op == "console.warn") ? 1
-                      : (e->op == "console.error" || e->op == "console.assert") ? 2 : 0;
-      uint16_t mark = nextReg;
-      if (e->op == "console.assert") {
-        size_t argStart = 0;
-        size_t brPass = SIZE_MAX;
-        if (!e->args.empty()) {
-          uint16_t condVal = compileExpr(e->args[0].get());
-          brPass = emit(OP_COND_BR, 0, condVal, 0, 0, sp);
-          argStart = 1;
-        }
-        uint16_t msg = allocReg();
-        if (argStart >= e->args.size()) {
-          emit(OP_CONST_STR, msg, 0, 0, static_cast<int32_t>(mc.internStrUtf8("Assertion failed")), sp);
-        } else {
-          emit(OP_CONST_STR, msg, 0, 0, static_cast<int32_t>(mc.internStrUtf8("Assertion failed:")), sp);
-          uint16_t spStr = allocReg();
-          emit(OP_CONST_STR, spStr, 0, 0, static_cast<int32_t>(mc.internStrUtf8(" ")), sp);
-          for (size_t i = argStart; i < e->args.size(); ++i) {
-            uint16_t av = compileExpr(e->args[i].get());
-            uint16_t as = allocReg();
-            if (mc.isV3) emit(OP_STR_TO_STRING, as, av, 0, 0, sp);
-            else emit(OP_MOV, as, av, 0, 0, sp);
-            emit(OP_STR_CONCAT, msg, msg, spStr, 0, sp);
-            emit(OP_STR_CONCAT, msg, msg, as, 0, sp);
-          }
-        }
-        emit(OP_CONSOLE_LOG, 0, msg, 0, level, sp);
-        if (brPass != SIZE_MAX) patchJump(brPass, curPc());
-      } else {
-        uint16_t msg = allocReg();
-        if (e->args.empty()) {
-          emit(OP_CONST_STR, msg, 0, 0, static_cast<int32_t>(mc.internStrUtf8("")), sp);
-        } else {
-          uint16_t spStr = allocReg();
-          if (e->args.size() > 1) {
-            emit(OP_CONST_STR, spStr, 0, 0, static_cast<int32_t>(mc.internStrUtf8(" ")), sp);
-          }
-          for (size_t i = 0; i < e->args.size(); ++i) {
-            uint16_t av = compileExpr(e->args[i].get());
-            uint16_t as = allocReg();
-            if (mc.isV3) emit(OP_STR_TO_STRING, as, av, 0, 0, sp);
-            else emit(OP_MOV, as, av, 0, 0, sp);
-            if (i == 0) {
-              emit(OP_MOV, msg, as, 0, 0, sp);
-            } else {
-              emit(OP_STR_CONCAT, msg, msg, spStr, 0, sp);
-              emit(OP_STR_CONCAT, msg, msg, as, 0, sp);
-            }
-          }
-        }
-        emit(OP_CONSOLE_LOG, 0, msg, 0, level, sp);
-      }
-      nextReg = mark;
-      emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-      return dst;
-    }
-    if (e->args.empty()) {
-      emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-    } else {
-      for (size_t i = 0; i < e->args.size(); ++i) {
-        compileExpr(e->args[i].get(), (i + 1 == e->args.size()) ? dst : 0xFFFF);
-      }
-    }
-    return dst;
+    return compileSeqExpr(*this, e, dst, sp);
   }
   if (e->kind == "spread") {
     return compileExpr(e->left.get(), dst);
@@ -1178,17 +711,7 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     return dst;
   }
   if (e->kind == "ecs_cmd") {
-    uint16_t mark = nextReg;
-    for (const auto &a : e->args) {
-      compileExpr(a.get(), 0xFFFF);
-    }
-    nextReg = mark;
-    if (e->op == "spawn") {
-      emit(OP_CONST_U64, dst, 0, 0, static_cast<int32_t>(mc.internF64(0ULL)), sp);
-    } else {
-      emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
-    }
-    return dst;
+    return compileEcsCmdExpr(*this, e, dst, sp);
   }
   error = "r05-bytecode-unsupported-expr: unknown HIR expr kind '" + e->kind + "'";
   emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);

@@ -1,0 +1,426 @@
+// SPDX-License-Identifier: MIT
+// C-ABI host interop structs, capability table, module registry, and boundary status types.
+
+const std = @import("std");
+const gc_mod = @import("../gen-gc.zig");
+const values = @import("values.zig");
+
+const CAotShadowFrame = gc_mod.CAotShadowFrame;
+const RuntimeError = values.RuntimeError;
+const TsfgVal = values.TsfgVal;
+
+// ============================================================================
+// 1. Value-Plane C-ABI Structs (`ArenaMark`, `ScratchSpan`, `StringView`)
+// ============================================================================
+pub const ArenaMark = extern struct {
+    offset: usize,
+    slot_count: u32,
+    reserved: u32 = 0,
+    mark_gen: u64,
+};
+
+pub const ScratchSpan = extern struct {
+    slot_index: u32,
+    len: u32,
+    born_gen: u64,
+    elem_tag: u16,
+    is_mut: u16,
+    reserved: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(ArenaMark) != 24) @compileError("ArenaMark size must be 24 bytes on 64-bit");
+        if (@alignOf(ArenaMark) != 8) @compileError("ArenaMark align must be 8 bytes");
+        if (@offsetOf(ArenaMark, "offset") != 0) @compileError("ArenaMark.offset offset must be 0");
+        if (@offsetOf(ArenaMark, "slot_count") != 8) @compileError("ArenaMark.slot_count offset must be 8");
+        if (@offsetOf(ArenaMark, "reserved") != 12) @compileError("ArenaMark.reserved offset must be 12");
+        if (@offsetOf(ArenaMark, "mark_gen") != 16) @compileError("ArenaMark.mark_gen offset must be 16");
+    }
+    if (@sizeOf(ScratchSpan) != 24) @compileError("ScratchSpan size must be 24 bytes");
+    if (@alignOf(ScratchSpan) != 8) @compileError("ScratchSpan align must be 8 bytes");
+    if (@offsetOf(ScratchSpan, "slot_index") != 0) @compileError("ScratchSpan.slot_index offset must be 0");
+    if (@offsetOf(ScratchSpan, "len") != 4) @compileError("ScratchSpan.len offset must be 4");
+    if (@offsetOf(ScratchSpan, "born_gen") != 8) @compileError("ScratchSpan.born_gen offset must be 8");
+    if (@offsetOf(ScratchSpan, "elem_tag") != 16) @compileError("ScratchSpan.elem_tag offset must be 16");
+    if (@offsetOf(ScratchSpan, "is_mut") != 18) @compileError("ScratchSpan.is_mut offset must be 18");
+    if (@offsetOf(ScratchSpan, "reserved") != 20) @compileError("ScratchSpan.reserved offset must be 20");
+}
+
+pub const StringView = extern struct {
+    ptr: [*]const u8,
+    len: usize,
+
+    pub fn fromStrictUtf8(bytes: []const u8) RuntimeError!StringView {
+        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
+        return .{ .ptr = bytes.ptr, .len = bytes.len };
+    }
+
+    pub fn slice(self: StringView) []const u8 {
+        return self.ptr[0..self.len];
+    }
+};
+
+// ============================================================================
+// 2. Host Capability Table & Resource Registry
+// ============================================================================
+pub const HostCallbackFn = *const fn (ctx: *anyopaque, arg0: i64, arg1: i64) i64;
+
+pub const CapabilityGrant = struct {
+    id: u32,
+    name: []const u8,
+    ctx: *anyopaque,
+    callback: HostCallbackFn,
+    call_count: u64 = 0,
+};
+
+pub const CapabilityTable = struct {
+    allocator: std.mem.Allocator,
+    grants: std.ArrayListUnmanaged(CapabilityGrant) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) CapabilityTable {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *CapabilityTable) void {
+        self.grants.deinit(self.allocator);
+    }
+
+    pub fn grant(self: *CapabilityTable, id: u32, name: []const u8, ctx: *anyopaque, callback: HostCallbackFn) RuntimeError!void {
+        for (self.grants.items) |*g| {
+            if (g.id == id) {
+                g.name = name;
+                g.ctx = ctx;
+                g.callback = callback;
+                return;
+            }
+        }
+        self.grants.append(self.allocator, .{ .id = id, .name = name, .ctx = ctx, .callback = callback }) catch return error.OutOfMemory;
+    }
+
+    pub fn revoke(self: *CapabilityTable, id: u32) void {
+        for (self.grants.items, 0..) |g, i| {
+            if (g.id == id) {
+                _ = self.grants.swapRemove(i);
+                return;
+            }
+        }
+    }
+
+    pub fn invoke(self: *CapabilityTable, id: u32, arg0: i64, arg1: i64) RuntimeError!i64 {
+        for (self.grants.items) |*g| {
+            if (g.id == id) {
+                g.call_count += 1;
+                return g.callback(g.ctx, arg0, arg1);
+            }
+        }
+        return error.CapabilityDenied;
+    }
+};
+
+// ============================================================================
+// 3. Module Lifecycle & Static State Blocks (Schema-Hashed)
+// ============================================================================
+pub const StaticStateBlock = struct {
+    module_id: [32]u8,
+    schema_hash: [32]u8,
+    code_version: u64,
+    active_frames: u32 = 0,
+    slots: []u64,
+    slot_init: []bool,
+};
+
+pub const ModuleRegistry = struct {
+    allocator: std.mem.Allocator,
+    modules: std.ArrayListUnmanaged(StaticStateBlock) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) ModuleRegistry {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *ModuleRegistry) void {
+        for (self.modules.items) |*m| {
+            self.allocator.free(m.slots);
+            self.allocator.free(m.slot_init);
+        }
+        self.modules.deinit(self.allocator);
+    }
+
+    pub fn loadModule(self: *ModuleRegistry, module_id: [32]u8, schema_hash: [32]u8, code_version: u64, slot_count: usize) RuntimeError!*StaticStateBlock {
+        for (self.modules.items) |m| {
+            if (std.mem.eql(u8, &m.module_id, &module_id)) return error.ModuleAlreadyLoaded;
+        }
+        const slots = self.allocator.alloc(u64, slot_count) catch return error.OutOfMemory;
+        errdefer self.allocator.free(slots);
+        @memset(slots, 0);
+        const slot_init = self.allocator.alloc(bool, slot_count) catch return error.OutOfMemory;
+        errdefer self.allocator.free(slot_init);
+        @memset(slot_init, false);
+
+        self.modules.append(self.allocator, .{
+            .module_id = module_id,
+            .schema_hash = schema_hash,
+            .code_version = code_version,
+            .active_frames = 0,
+            .slots = slots,
+            .slot_init = slot_init,
+        }) catch return error.OutOfMemory;
+        return &self.modules.items[self.modules.items.len - 1];
+    }
+
+    pub fn findModule(self: *ModuleRegistry, module_id: [32]u8) ?*StaticStateBlock {
+        for (self.modules.items) |*m| {
+            if (std.mem.eql(u8, &m.module_id, &module_id)) return m;
+        }
+        return null;
+    }
+
+    pub fn unloadModule(self: *ModuleRegistry, module_id: [32]u8) RuntimeError!void {
+        for (self.modules.items, 0..) |*m, i| {
+            if (std.mem.eql(u8, &m.module_id, &module_id)) {
+                if (m.active_frames > 0) return error.ModuleBusy;
+                self.allocator.free(m.slots);
+                self.allocator.free(m.slot_init);
+                _ = self.modules.swapRemove(i);
+                return;
+            }
+        }
+        return error.ModuleNotFound;
+    }
+};
+
+// ============================================================================
+// 4. Host C-ABI Interop Tables & Diagnostics (`TsfgHostApi`, `TsfgTrapInfo`, `TsfgEngineStats`)
+// ============================================================================
+pub const TSFG_HOST_API_ABI_VERSION: u32 = 1;
+pub const TSFG_LOAD_AUTO_INIT: u32 = 1;
+pub const TSFG_HOT_MODULE_DESC_MAGIC: u32 = 0x54534647; // 'TSFG'
+pub const TSFG_HOT_MODULE_DESC_VERSION: u32 = 1;
+
+pub const TsfgHotNativeFn = *const fn (
+    eng: ?*anyopaque,
+    env_obj: ?*anyopaque,
+    args: ?[*]const TsfgVal,
+    argc: u32,
+    out_val: ?*TsfgVal,
+) callconv(.c) i32;
+
+pub const TsfgHotExportEntry = extern struct {
+    name: ?[*:0]const u8,
+    fn_ptr: ?TsfgHotNativeFn,
+};
+
+pub const TsfgHotModuleDesc = extern struct {
+    magic: u32,
+    version: u32,
+    export_count: u32,
+    init_count: u32,
+    exports: ?[*]const TsfgHotExportEntry,
+    init_fns: ?[*]const TsfgHotNativeFn,
+};
+
+pub const TSFG_MAX_TRAP_FRAMES: usize = 8;
+
+pub const TsfgStackFrame = extern struct {
+    function_name: ?[*:0]const u8 = null,
+    file: ?[*:0]const u8 = null,
+    line: u32 = 0,
+    column: u32 = 0,
+    pc: u32 = 0,
+    reserved: u32 = 0,
+};
+
+pub const TsfgTrapInfo = extern struct {
+    trap_code: i32 = 0,
+    pc: u32 = 0,
+    line: u32 = 0,
+    column: u32 = 0,
+    trap_name: ?[*:0]const u8 = null,
+    function_name: ?[*:0]const u8 = null,
+    message: [256]u8 = [_]u8{0} ** 256,
+    file: ?[*:0]const u8 = null,
+    frame_count: u32 = 0,
+    reserved: u32 = 0,
+    frames: [TSFG_MAX_TRAP_FRAMES]TsfgStackFrame = [_]TsfgStackFrame{.{}} ** TSFG_MAX_TRAP_FRAMES,
+};
+
+pub const TsfgLogCallback = *const fn (
+    engine: ?*anyopaque,
+    level: i32,
+    msg_utf8: [*]const u8,
+    byte_len: u32,
+    user_data: ?*anyopaque,
+) callconv(.c) void;
+
+pub const TsfgEngineStats = extern struct {
+    gc_alloc_count: u64 = 0,
+    gc_heap_bytes: u64 = 0,
+    gc_collection_count: u64 = 0,
+    scratch_peak_bytes: u64 = 0,
+    loaded_module_count: u32 = 0,
+    reserved: u32 = 0,
+    total_fuel_consumed: u64 = 0,
+};
+
+comptime {
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(TsfgHotExportEntry) != 16) @compileError("TsfgHotExportEntry size must be 16 bytes");
+        if (@offsetOf(TsfgHotExportEntry, "name") != 0) @compileError("TsfgHotExportEntry.name offset must be 0");
+        if (@offsetOf(TsfgHotExportEntry, "fn_ptr") != 8) @compileError("TsfgHotExportEntry.fn_ptr offset must be 8");
+        if (@sizeOf(TsfgHotModuleDesc) != 32) @compileError("TsfgHotModuleDesc size must be 32 bytes");
+        if (@offsetOf(TsfgHotModuleDesc, "magic") != 0) @compileError("TsfgHotModuleDesc.magic offset must be 0");
+        if (@offsetOf(TsfgHotModuleDesc, "version") != 4) @compileError("TsfgHotModuleDesc.version offset must be 4");
+        if (@offsetOf(TsfgHotModuleDesc, "export_count") != 8) @compileError("TsfgHotModuleDesc.export_count offset must be 8");
+        if (@offsetOf(TsfgHotModuleDesc, "init_count") != 12) @compileError("TsfgHotModuleDesc.init_count offset must be 12");
+        if (@offsetOf(TsfgHotModuleDesc, "exports") != 16) @compileError("TsfgHotModuleDesc.exports offset must be 16");
+        if (@offsetOf(TsfgHotModuleDesc, "init_fns") != 24) @compileError("TsfgHotModuleDesc.init_fns offset must be 24");
+        if (@sizeOf(TsfgStackFrame) != 32) @compileError("TsfgStackFrame size must be 32 bytes");
+        if (@offsetOf(TsfgStackFrame, "function_name") != 0) @compileError("TsfgStackFrame.function_name offset must be 0");
+        if (@offsetOf(TsfgStackFrame, "file") != 8) @compileError("TsfgStackFrame.file offset must be 8");
+        if (@offsetOf(TsfgStackFrame, "line") != 16) @compileError("TsfgStackFrame.line offset must be 16");
+        if (@offsetOf(TsfgStackFrame, "column") != 20) @compileError("TsfgStackFrame.column offset must be 20");
+        if (@offsetOf(TsfgStackFrame, "pc") != 24) @compileError("TsfgStackFrame.pc offset must be 24");
+        if (@sizeOf(TsfgTrapInfo) != 560) @compileError("TsfgTrapInfo size must be 560 bytes");
+        if (@offsetOf(TsfgTrapInfo, "trap_name") != 16) @compileError("TsfgTrapInfo.trap_name offset must be 16");
+        if (@offsetOf(TsfgTrapInfo, "function_name") != 24) @compileError("TsfgTrapInfo.function_name offset must be 24");
+        if (@offsetOf(TsfgTrapInfo, "message") != 32) @compileError("TsfgTrapInfo.message offset must be 32");
+        if (@offsetOf(TsfgTrapInfo, "file") != 288) @compileError("TsfgTrapInfo.file offset must be 288");
+        if (@offsetOf(TsfgTrapInfo, "frame_count") != 296) @compileError("TsfgTrapInfo.frame_count offset must be 296");
+        if (@offsetOf(TsfgTrapInfo, "frames") != 304) @compileError("TsfgTrapInfo.frames offset must be 304");
+        if (@sizeOf(TsfgEngineStats) != 48) @compileError("TsfgEngineStats size must be 48 bytes");
+        if (@offsetOf(TsfgEngineStats, "gc_alloc_count") != 0) @compileError("TsfgEngineStats.gc_alloc_count offset must be 0");
+        if (@offsetOf(TsfgEngineStats, "gc_heap_bytes") != 8) @compileError("TsfgEngineStats.gc_heap_bytes offset must be 8");
+        if (@offsetOf(TsfgEngineStats, "gc_collection_count") != 16) @compileError("TsfgEngineStats.gc_collection_count offset must be 16");
+        if (@offsetOf(TsfgEngineStats, "scratch_peak_bytes") != 24) @compileError("TsfgEngineStats.scratch_peak_bytes offset must be 24");
+        if (@offsetOf(TsfgEngineStats, "loaded_module_count") != 32) @compileError("TsfgEngineStats.loaded_module_count offset must be 32");
+        if (@offsetOf(TsfgEngineStats, "total_fuel_consumed") != 40) @compileError("TsfgEngineStats.total_fuel_consumed offset must be 40");
+    }
+}
+
+/// Shared-host function-pointer table bound into hot-patch DLLs (`tsfg_hot_bind_host_api`)
+/// so every patched native function allocates on the host's ONE `GenGc` heap and shares live globals!
+pub const TsfgHostApi = extern struct {
+    abi_version: u32,
+    struct_size: u32,
+    reset_call: *const fn (?*anyopaque, u64, u32) callconv(.c) void,
+    get_fuel: *const fn (?*anyopaque) callconv(.c) u64,
+    fuel_step: *const fn (?*anyopaque, u32) callconv(.c) i32,
+    set_trap: *const fn (?*anyopaque, i32) callconv(.c) void,
+    get_trap: *const fn (?*anyopaque) callconv(.c) i32,
+    throw_val: *const fn (?*anyopaque, TsfgVal) callconv(.c) void,
+    has_exc: *const fn (?*anyopaque) callconv(.c) i32,
+    take_exc: *const fn (?*anyopaque) callconv(.c) TsfgVal,
+    push_shadow_frame: *const fn (?*anyopaque, ?*CAotShadowFrame) callconv(.c) void,
+    pop_shadow_frame: *const fn (?*anyopaque, ?*CAotShadowFrame) callconv(.c) void,
+    gc_safepoint: *const fn (?*anyopaque) callconv(.c) void,
+    alloc_obj: *const fn (?*anyopaque, u64, u32, u32) callconv(.c) ?*anyopaque,
+    obj_type_id: *const fn (?*anyopaque) callconv(.c) u64,
+    obj_get_scalar: *const fn (?*anyopaque, u32) callconv(.c) u64,
+    obj_set_scalar: *const fn (?*anyopaque, u32, u64) callconv(.c) void,
+    obj_get_ref: *const fn (?*anyopaque, u32) callconv(.c) ?*anyopaque,
+    obj_set_ref: *const fn (?*anyopaque, ?*anyopaque, u32, ?*anyopaque) callconv(.c) void,
+    alloc_array: *const fn (?*anyopaque, u32) callconv(.c) ?*anyopaque,
+    array_len: *const fn (?*anyopaque) callconv(.c) u32,
+    array_get: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) TsfgVal,
+    array_set: *const fn (?*anyopaque, ?*anyopaque, u32, TsfgVal) callconv(.c) void,
+    array_push: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) u32,
+    array_pop: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) TsfgVal,
+    array_resize: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) void,
+    alloc_span: *const fn (?*anyopaque, ?*anyopaque, u32, u32, u32) callconv(.c) ?*anyopaque,
+    span_release: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
+    span_len: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) u32,
+    span_get: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) TsfgVal,
+    span_set: *const fn (?*anyopaque, ?*anyopaque, u32, TsfgVal) callconv(.c) void,
+    alloc_string_u16: *const fn (?*anyopaque, ?[*]const u16, u32) callconv(.c) ?*anyopaque,
+    string_len: *const fn (?*anyopaque) callconv(.c) u32,
+    string_char_code_at: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) u32,
+    string_concat: *const fn (?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque,
+    string_slice: *const fn (?*anyopaque, ?*anyopaque, i32, i32) callconv(.c) ?*anyopaque,
+    string_to_strict_view: *const fn (?*anyopaque, ?*anyopaque, ?*StringView) callconv(.c) i32,
+    val_to_string_parts: *const fn (?*anyopaque, u16, u64) callconv(.c) ?*anyopaque,
+    alloc_env: *const fn (?*anyopaque, u32, ?*anyopaque) callconv(.c) ?*anyopaque,
+    alloc_closure: *const fn (?*anyopaque, u32, ?*anyopaque) callconv(.c) ?*anyopaque,
+    alloc_map: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    map_get: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) TsfgVal,
+    map_set: *const fn (?*anyopaque, ?*anyopaque, TsfgVal, TsfgVal) callconv(.c) void,
+    map_has: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) i32,
+    map_delete: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) i32,
+    map_size: *const fn (?*anyopaque) callconv(.c) u32,
+    alloc_set: *const fn (?*anyopaque) callconv(.c) ?*anyopaque,
+    set_add: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) void,
+    set_has: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) i32,
+    set_delete: *const fn (?*anyopaque, ?*anyopaque, TsfgVal) callconv(.c) i32,
+    set_size: *const fn (?*anyopaque) callconv(.c) u32,
+    global_get: *const fn (?*anyopaque, u32) callconv(.c) TsfgVal,
+    global_set: *const fn (?*anyopaque, u32, TsfgVal) callconv(.c) void,
+    div_i32: *const fn (?*anyopaque, i32, i32) callconv(.c) i32,
+    rem_i32: *const fn (?*anyopaque, i32, i32) callconv(.c) i32,
+    div_i64: *const fn (?*anyopaque, i64, i64) callconv(.c) i64,
+    rem_i64: *const fn (?*anyopaque, i64, i64) callconv(.c) i64,
+    shift_check: *const fn (?*anyopaque, i64, u32) callconv(.c) i32,
+    register_hot_native: *const fn (?*anyopaque, u32, ?TsfgHotNativeFn) callconv(.c) i32,
+    register_dynamic_hot_fn: *const fn (?*anyopaque, ?TsfgHotNativeFn) callconv(.c) u32,
+    call_hot: *const fn (?*anyopaque, u32, ?*anyopaque, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
+    map_clear: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
+    set_clear: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) void,
+    enter_nested_budget: *const fn (?*anyopaque, u64, u32) callconv(.c) u32,
+    leave_nested_budget: *const fn (?*anyopaque, u32) callconv(.c) void,
+    call_hot_local: *const fn (?*anyopaque, ?TsfgHotNativeFn, ?*anyopaque, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
+    string_to_case: *const fn (?*anyopaque, ?*anyopaque, i32) callconv(.c) ?*anyopaque,
+    console_write: *const fn (?*anyopaque, ?*anyopaque, i32) callconv(.c) void,
+    string_view_byte_len: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) u32,
+    string_view_byte_at: *const fn (?*anyopaque, ?*anyopaque, i32) callconv(.c) u32,
+    string_to_lossy_view: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque,
+    map_entries: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque,
+    set_values: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) ?*anyopaque,
+    round_f16: *const fn (f64) callconv(.c) f32,
+    f16_to_u16_bits: *const fn (f32) callconv(.c) u32,
+    u16_bits_to_f16: *const fn (u32) callconv(.c) f32,
+    arena_mark: *const fn (?*anyopaque) callconv(.c) ArenaMark,
+    arena_rewind: *const fn (?*anyopaque, ArenaMark) callconv(.c) i32,
+    arena_reset: *const fn (?*anyopaque) callconv(.c) void,
+    arena_used_bytes: *const fn (?*anyopaque) callconv(.c) usize,
+    arena_peak_bytes: *const fn (?*anyopaque) callconv(.c) usize,
+    arena_alloc_span: *const fn (?*anyopaque, u16, u32, u32) callconv(.c) ScratchSpan,
+    arena_span_get: *const fn (?*anyopaque, ScratchSpan, u32) callconv(.c) TsfgVal,
+    arena_span_set: *const fn (?*anyopaque, ScratchSpan, u32, TsfgVal) callconv(.c) void,
+    span_is_mutable: *const fn (?*anyopaque, ?*anyopaque) callconv(.c) i32,
+    span_get_unchecked: *const fn (?*anyopaque, ?*anyopaque, u32) callconv(.c) TsfgVal,
+    span_set_unchecked: *const fn (?*anyopaque, ?*anyopaque, u32, TsfgVal) callconv(.c) void,
+    scratch_mark_gen: *const fn (?*anyopaque) callconv(.c) u64,
+    scratch_rewind_gen: *const fn (?*anyopaque, u64) callconv(.c) i32,
+    scratch_alloc_span_h: *const fn (?*anyopaque, u32, u32, u32) callconv(.c) u64,
+    scratch_alloc_read_span_h: *const fn (?*anyopaque, u32, ?*const TsfgVal) callconv(.c) u64,
+    scratch_span_len_h: *const fn (?*anyopaque, u64) callconv(.c) u32,
+    scratch_span_get_h: *const fn (?*anyopaque, u64, u32, ?*TsfgVal) callconv(.c) void,
+    scratch_span_set_h: *const fn (?*anyopaque, u64, u32, ?*const TsfgVal) callconv(.c) void,
+    vec_op: *const fn (?*anyopaque, u32, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) void,
+    vec_field_get: *const fn (?*anyopaque, u32, u32, ?*const TsfgVal, ?*TsfgVal) callconv(.c) void,
+    byte_view_new: *const fn (?*anyopaque, ?*const TsfgVal, u32, ?*TsfgVal) callconv(.c) void,
+    byte_view_release: *const fn (?*anyopaque, ?*const TsfgVal) callconv(.c) void,
+    byte_op: *const fn (?*anyopaque, u32, ?*const TsfgVal, ?*const TsfgVal, ?*TsfgVal) callconv(.c) void,
+    call_host_fn: *const fn (?*anyopaque, ?[*]const u8, usize, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
+    scratch_write_op: *const fn (?*anyopaque, u32, u64, u32, ?*const TsfgVal) callconv(.c) u32,
+    record_aot_frame: *const fn (?*anyopaque, ?[*:0]const u8, u32, u32, ?[*:0]const u8) callconv(.c) void,
+    alloc_byte_array: *const fn (?*anyopaque, u32) callconv(.c) ?*anyopaque,
+};
+
+// ============================================================================
+// 5. ABI Exception Isolation & Boundary Result
+// ============================================================================
+pub const BoundaryStatus = enum(u8) {
+    ok = 0,
+    managed_exception = 1,
+    trap = 2,
+    execution_abort = 3,
+};
+
+pub const BoundaryResult = struct {
+    status: BoundaryStatus,
+    value_tag: u16 = 0,
+    value_payload: u64 = 0,
+    code: []const u8 = "",
+    source_start: u32 = 0,
+    source_end: u32 = 0,
+    fuel_remaining: u64 = 0,
+};

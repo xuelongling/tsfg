@@ -10,6 +10,9 @@ const binary_codec = core_rt.binary_codec;
 const c_eng = @import("engine.zig");
 
 const TsfgVal = c_eng.TsfgVal;
+const TsfgArenaMark = c_eng.TsfgArenaMark;
+const TsfgScratchSpan = c_eng.TsfgScratchSpan;
+const TsfgEngineStats = c_eng.TsfgEngineStats;
 const unwrapEngine = c_eng.unwrapEngine;
 const TRAP_NONE = c_eng.TRAP_NONE;
 const TRAP_BOUNDS = c_eng.TRAP_BOUNDS;
@@ -31,6 +34,51 @@ fn mapRuntimeErrToTrap(err: anyerror) i32 {
 pub fn gcAllocCount(handle: ?*anyopaque) u64 {
     const eng = unwrapEngine(handle) orelse return 0;
     return eng.rt.gc.next_id;
+}
+
+pub fn getStats(handle: ?*anyopaque, out_stats: ?*TsfgEngineStats) bool {
+    const dst = out_stats orelse return false;
+    dst.* = .{};
+    const eng = unwrapEngine(handle) orelse return false;
+    dst.gc_alloc_count = eng.rt.gc.next_id -| 1;
+    dst.gc_heap_bytes = eng.rt.gc.stats.live_bytes;
+    dst.gc_collection_count = eng.rt.gc.stats.minor_collections + eng.rt.gc.stats.major_collections;
+    dst.scratch_peak_bytes = eng.rt.arena.peakBytes();
+    dst.loaded_module_count = eng.loaded_module_count +| @as(u32, @intCast(eng.vm_modules.items.len));
+    dst.total_fuel_consumed = eng.rt.total_fuel_consumed;
+    return true;
+}
+
+pub fn exportProfileJson(handle: ?*anyopaque, out_json_ptr: ?*?[*]u8, out_json_len: ?*usize) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    const dst_ptr = out_json_ptr orelse return -1;
+    const raw = eng.exportChromeTraceJsonAlloc(eng.allocator) catch return -2;
+    defer eng.allocator.free(raw);
+    const nul_buf = eng.allocator.alloc(u8, raw.len + 1) catch return -2;
+    if (raw.len > 0) @memcpy(nul_buf[0..raw.len], raw);
+    nul_buf[raw.len] = 0;
+    eng.owned_c_buffers.put(eng.allocator, @intFromPtr(nul_buf.ptr), nul_buf.len) catch {
+        eng.allocator.free(nul_buf);
+        return -2;
+    };
+    dst_ptr.* = nul_buf.ptr;
+    if (out_json_len) |lp| lp.* = raw.len;
+    return 0;
+}
+
+pub fn freeBuffer(handle: ?*anyopaque, ptr: ?*anyopaque, len: usize) void {
+    const eng = unwrapEngine(handle) orelse return;
+    const raw = ptr orelse return;
+    const addr = @intFromPtr(raw);
+    if (eng.owned_c_buffers.fetchRemove(addr)) |kv| {
+        const p: [*]u8 = @ptrFromInt(kv.key);
+        eng.allocator.free(p[0..kv.value]);
+        return;
+    }
+    if (len > 0) {
+        const p: [*]u8 = @ptrCast(raw);
+        eng.allocator.free(p[0..len]);
+    }
 }
 
 pub fn scratchMarkGen(handle: ?*anyopaque) u64 {
@@ -183,6 +231,107 @@ pub fn byteOp(handle: ?*anyopaque, op_code: u32, cursor_ptr: ?*const TsfgVal, ar
         return;
     };
     if (out_val) |o| o.* = res;
+}
+
+// ============================================================================
+// Epoch-Guarded Value-Plane Scratch Arena (Zero GenGc Allocation)
+// ============================================================================
+const INVALID_ARENA_MARK = TsfgArenaMark{
+    .offset = 0,
+    .slot_count = 0,
+    .reserved = 0,
+    .mark_gen = 0,
+};
+
+const INVALID_SCRATCH_SPAN = TsfgScratchSpan{
+    .slot_index = 0,
+    .len = 0,
+    .born_gen = 0,
+    .elem_tag = 0,
+    .is_mut = 0,
+    .reserved = 0,
+};
+
+pub fn arenaMark(handle: ?*anyopaque) TsfgArenaMark {
+    const eng = unwrapEngine(handle) orelse return INVALID_ARENA_MARK;
+    if (eng.aot.trap_code != TRAP_NONE) return INVALID_ARENA_MARK;
+    return eng.rt.activeArena().mark() catch {
+        eng.aot.setTrap(TRAP_OOM);
+        return INVALID_ARENA_MARK;
+    };
+}
+
+pub fn arenaRewind(handle: ?*anyopaque, mark: TsfgArenaMark) i32 {
+    const eng = unwrapEngine(handle) orelse return TRAP_INVALID_HANDLE;
+    if (eng.aot.trap_code != TRAP_NONE) return eng.aot.trap_code;
+    eng.rt.activeArena().rewindToMark(mark) catch |err| {
+        const tc = switch (err) {
+            error.SpanExpired => TRAP_SPAN_EXPIRED,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
+        return tc;
+    };
+    return TRAP_NONE;
+}
+
+pub fn arenaReset(handle: ?*anyopaque) void {
+    const eng = unwrapEngine(handle) orelse return;
+    eng.rt.activeArena().reset();
+}
+
+pub fn arenaUsedBytes(handle: ?*anyopaque) usize {
+    const eng = unwrapEngine(handle) orelse return 0;
+    return eng.rt.activeArena().usedBytes();
+}
+
+pub fn arenaPeakBytes(handle: ?*anyopaque) usize {
+    const eng = unwrapEngine(handle) orelse return 0;
+    return eng.rt.activeArena().peakBytes();
+}
+
+pub fn arenaAllocSpan(handle: ?*anyopaque, elem_tag: u16, len: u32, is_mut: u32) TsfgScratchSpan {
+    const eng = unwrapEngine(handle) orelse return INVALID_SCRATCH_SPAN;
+    if (eng.aot.trap_code != TRAP_NONE) return INVALID_SCRATCH_SPAN;
+    return eng.rt.activeArena().allocScratchSpan(elem_tag, len, is_mut != 0) catch |err| {
+        const tc = switch (err) {
+            error.ArenaOverflow, error.OutOfMemory => TRAP_OOM,
+            error.InvalidHandle => TRAP_INVALID_HANDLE,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
+        return INVALID_SCRATCH_SPAN;
+    };
+}
+
+pub fn arenaSpanGet(handle: ?*anyopaque, span: TsfgScratchSpan, idx: u32) TsfgVal {
+    const eng = unwrapEngine(handle) orelse return TsfgVal.undef();
+    if (eng.aot.trap_code != TRAP_NONE) return TsfgVal.undef();
+    return eng.rt.activeArena().scratchSpanGet(span, idx) catch |err| {
+        const tc = switch (err) {
+            error.SpanExpired => TRAP_SPAN_EXPIRED,
+            error.IndexOutOfBounds => TRAP_BOUNDS,
+            error.InvalidHandle => TRAP_INVALID_HANDLE,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
+        return TsfgVal.undef();
+    };
+}
+
+pub fn arenaSpanSet(handle: ?*anyopaque, span: TsfgScratchSpan, idx: u32, val: TsfgVal) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code != TRAP_NONE) return;
+    eng.rt.activeArena().scratchSpanSet(span, idx, val) catch |err| {
+        const tc = switch (err) {
+            error.SpanExpired => TRAP_SPAN_EXPIRED,
+            error.SpanReadOnly => TRAP_SPAN_READONLY,
+            error.IndexOutOfBounds => TRAP_BOUNDS,
+            error.InvalidHandle => TRAP_INVALID_HANDLE,
+            else => TRAP_INVALID_HANDLE,
+        };
+        eng.aot.setTrap(tc);
+    };
 }
 
 pub const _force_values_ref = values.TAG_SCRATCH_SPAN;

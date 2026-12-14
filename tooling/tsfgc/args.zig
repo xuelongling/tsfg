@@ -3,6 +3,7 @@
 //! `tooling/cli/args.mjs` plus native `check`, `pkg`, `watch`, `audit`, and `--compiler-incremental`).
 const std = @import("std");
 const rt = @import("tsfg_runtime");
+const subcmds = @import("args-subcommands.zig");
 
 pub const HELP_TEXT =
     "Usage: tsfgc <command> [options]\n" ++
@@ -190,7 +191,7 @@ pub const Command = union(enum) {
     usage_error: []const u8,
 };
 
-fn splitCommaAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]const []const u8 {
+pub fn splitCommaAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]const []const u8 {
     var list: std.ArrayListUnmanaged([]const u8) = .empty;
     var it = std.mem.splitScalar(u8, raw, ',');
     while (it.next()) |tok| {
@@ -200,7 +201,7 @@ fn splitCommaAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]const []con
     return list.toOwnedSlice(allocator);
 }
 
-fn requireVal(allocator: std.mem.Allocator, cmd: []const u8, argv: []const []const u8, idx: usize) !union(enum) { val: []const u8, err: []const u8 } {
+pub fn requireVal(allocator: std.mem.Allocator, cmd: []const u8, argv: []const []const u8, idx: usize) !union(enum) { val: []const u8, err: []const u8 } {
     const flag = argv[idx];
     if (idx + 1 >= argv.len or std.mem.startsWith(u8, argv[idx + 1], "--")) {
         return .{ .err = try std.fmt.allocPrint(allocator, "tsfgc {s} usage: option '{s}' requires a value", .{ cmd, flag }) };
@@ -208,11 +209,11 @@ fn requireVal(allocator: std.mem.Allocator, cmd: []const u8, argv: []const []con
     return .{ .val = argv[idx + 1] };
 }
 
-fn isHelpFlag(s: []const u8) bool {
+pub fn isHelpFlag(s: []const u8) bool {
     return std.mem.eql(u8, s, "--help") or std.mem.eql(u8, s, "-h");
 }
 
-fn subcommandHelp(cmd: []const u8) []const u8 {
+pub fn subcommandHelp(cmd: []const u8) []const u8 {
     if (std.mem.eql(u8, cmd, "init")) return "Usage: tsfgc init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n";
     if (std.mem.eql(u8, cmd, "check")) return "Usage: tsfgc check <file.ts> [--entry <fn>] [--json] [--timings]\n";
     if (std.mem.eql(u8, cmd, "build")) return "Usage: tsfgc build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|...] [--mode exe|dll|so|hot-dll|hot-so|obj] [--target windows-x86_64-msvc|linux-x86_64-gnu] [--profile debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n";
@@ -252,14 +253,14 @@ pub fn parseArgs(arena: std.mem.Allocator, raw_args: []const []const u8) !Comman
     if (std.mem.eql(u8, sub, "check")) return parseCheck(arena, raw_args);
     if (std.mem.eql(u8, sub, "build")) return parseBuild(arena, raw_args);
     if (std.mem.eql(u8, sub, "run")) return parseRun(arena, raw_args);
-    if (std.mem.eql(u8, sub, "aot")) return parseAot(arena, raw_args);
-    if (std.mem.eql(u8, sub, "pkg")) return parsePkg(arena, raw_args);
-    if (std.mem.eql(u8, sub, "bench")) return parseBench(arena, raw_args);
-    if (std.mem.eql(u8, sub, "trace")) return parseTrace(arena, raw_args);
-    if (std.mem.eql(u8, sub, "inspect")) return parseInspect(arena, raw_args);
-    if (std.mem.eql(u8, sub, "service") or std.mem.eql(u8, sub, "watch")) return parseWatch(arena, raw_args, std.mem.eql(u8, sub, "watch"));
-    if (std.mem.eql(u8, sub, "bindgen")) return parseBindgen(arena, raw_args);
-    if (std.mem.eql(u8, sub, "audit")) return parseAudit(arena, raw_args);
+    if (std.mem.eql(u8, sub, "aot")) return subcmds.parseAot(arena, raw_args);
+    if (std.mem.eql(u8, sub, "pkg")) return subcmds.parsePkg(arena, raw_args);
+    if (std.mem.eql(u8, sub, "bench")) return subcmds.parseBench(arena, raw_args);
+    if (std.mem.eql(u8, sub, "trace")) return subcmds.parseTrace(arena, raw_args);
+    if (std.mem.eql(u8, sub, "inspect")) return subcmds.parseInspect(arena, raw_args);
+    if (std.mem.eql(u8, sub, "service") or std.mem.eql(u8, sub, "watch")) return subcmds.parseWatch(arena, raw_args, std.mem.eql(u8, sub, "watch"));
+    if (std.mem.eql(u8, sub, "bindgen")) return subcmds.parseBindgen(arena, raw_args);
+    if (std.mem.eql(u8, sub, "audit")) return subcmds.parseAudit(arena, raw_args);
 
     if (!std.mem.startsWith(u8, sub, "-")) {
         return .{ .usage_error = try std.fmt.allocPrint(
@@ -338,14 +339,14 @@ fn isValidAotModeToken(tok: []const u8) bool {
         std.mem.eql(u8, tok, "obj");
 }
 
-const ParsedEmitSpec = struct {
+pub const ParsedEmitSpec = struct {
     targets: []const []const u8,
     emit_tbc: bool,
     emit_aot: bool,
     aot_mode: ?[]const u8,
 };
 
-fn parseEmitSpec(
+pub fn parseEmitSpec(
     arena: std.mem.Allocator,
     cmd: []const u8,
     raw: []const u8,
@@ -597,596 +598,6 @@ fn parseRun(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
         }
     }
     return .{ .run = opts };
-}
-
-fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
-    if (raw_args.len >= 2 and isHelpFlag(raw_args[1])) return .{ .help = .{ .text = subcommandHelp("aot"), .exit_code = 0 } };
-    if (raw_args.len < 2 or std.mem.startsWith(u8, raw_args[1], "-")) {
-        return .{ .usage_error = "tsfgc aot usage: .ts file path required" };
-    }
-    var opts = AotOpts{ .ts_file = raw_args[1] };
-    var explicit_profile = false;
-    var i: usize = 2;
-    while (i < raw_args.len) : (i += 1) {
-        const a = raw_args[i];
-        if (std.mem.eql(u8, a, "--target")) {
-            switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.target = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--entry")) {
-            switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.entry = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--entries")) {
-            switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.entries = try splitCommaAlloc(arena, v);
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--mode")) {
-            switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.mode = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--emit") or std.mem.startsWith(u8, a, "--emit=")) {
-            const raw_emit: []const u8 = if (std.mem.startsWith(u8, a, "--emit="))
-                a[7..]
-            else switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| blk: {
-                    i += 1;
-                    break :blk v;
-                },
-                .err => |e| return .{ .usage_error = e },
-            };
-            switch (try parseEmitSpec(arena, "aot", raw_emit)) {
-                .ok => |sp| {
-                    opts.emit_targets = sp.targets;
-                    opts.emit_tbc = sp.emit_tbc;
-                    if (sp.aot_mode) |m| opts.mode = m;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--out")) {
-            switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.out_path = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--profile")) {
-            switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.profile = v;
-                    explicit_profile = true;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--isa")) {
-            switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.isa = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--fast-dev")) {
-            opts.fast_dev = true;
-        } else if (std.mem.eql(u8, a, "--emit-only-fn-ids")) {
-            switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.emit_only_fn_ids = try splitCommaAlloc(arena, v);
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.startsWith(u8, a, "--emit-only-fn-ids=")) {
-            opts.emit_only_fn_ids = try splitCommaAlloc(arena, a[19..]);
-        } else if (std.mem.eql(u8, a, "--timings")) {
-            opts.timings = true;
-        } else if (std.mem.eql(u8, a, "--report")) {
-            switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.report_path = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--args")) {
-            switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.args = try splitCommaAlloc(arena, v);
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--fuel")) {
-            switch (try requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.fuel = std.fmt.parseInt(u64, v, 10) catch {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --fuel value '{s}'", .{v}) };
-                    };
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--run")) {
-            opts.run = true;
-        } else if (isHelpFlag(a)) {
-            return .{ .help = .{ .text = subcommandHelp("aot"), .exit_code = 0 } };
-        } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: unknown option '{s}'", .{a}) };
-        }
-    }
-    if (opts.fast_dev) {
-        if (explicit_profile and std.mem.eql(u8, opts.profile, "release")) {
-            return .{ .usage_error = "tsfgc aot: --fast-dev cannot be combined with --profile release" };
-        }
-        if (!explicit_profile) opts.profile = "debug";
-    }
-    return .{ .aot = opts };
-}
-
-fn parsePkg(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
-    if (raw_args.len >= 2 and isHelpFlag(raw_args[1])) return .{ .help = .{ .text = subcommandHelp("pkg"), .exit_code = 0 } };
-    var opts = PkgOpts{};
-    var idx: usize = 1;
-    if (idx < raw_args.len and !std.mem.startsWith(u8, raw_args[idx], "-")) {
-        const act = raw_args[idx];
-        if (std.mem.eql(u8, act, "build")) {
-            opts.action = .build;
-            idx += 1;
-        } else if (std.mem.eql(u8, act, "pack")) {
-            opts.action = .pack;
-            idx += 1;
-        } else if (std.mem.eql(u8, act, "verify")) {
-            opts.action = .verify;
-            idx += 1;
-        } else if (std.mem.eql(u8, act, "info")) {
-            opts.action = .info;
-            idx += 1;
-        } else {
-            opts.target = act;
-            idx += 1;
-        }
-    }
-    if (idx < raw_args.len and !std.mem.startsWith(u8, raw_args[idx], "-")) {
-        opts.target = raw_args[idx];
-        idx += 1;
-    }
-    var i = idx;
-    while (i < raw_args.len) : (i += 1) {
-        const a = raw_args[i];
-        if (std.mem.eql(u8, a, "--out")) {
-            switch (try requireVal(arena, "pkg", raw_args, i)) {
-                .val => |v| {
-                    opts.out_path = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--abi-hash")) {
-            switch (try requireVal(arena, "pkg", raw_args, i)) {
-                .val => |v| {
-                    opts.abi_hash = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--contract-set-id")) {
-            switch (try requireVal(arena, "pkg", raw_args, i)) {
-                .val => |v| {
-                    opts.contract_set_id = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--clean")) {
-            opts.clean = true;
-        } else if (isHelpFlag(a)) {
-            return .{ .help = .{ .text = subcommandHelp("pkg"), .exit_code = 0 } };
-        } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc pkg usage: unknown option '{s}'", .{a}) };
-        }
-    }
-    return .{ .pkg = opts };
-}
-
-fn parseBench(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
-    if (raw_args.len >= 2 and isHelpFlag(raw_args[1])) return .{ .help = .{ .text = subcommandHelp("bench"), .exit_code = 0 } };
-    var opts = BenchOpts{};
-    var start_idx: usize = 1;
-    if (raw_args.len >= 2 and !std.mem.startsWith(u8, raw_args[1], "-")) {
-        opts.filter = raw_args[1];
-        start_idx = 2;
-    }
-    var i: usize = start_idx;
-    while (i < raw_args.len) : (i += 1) {
-        const a = raw_args[i];
-        if (std.mem.eql(u8, a, "--json")) {
-            opts.json = true;
-        } else if (std.mem.eql(u8, a, "--compiler-incremental")) {
-            opts.compiler_incremental = true;
-        } else if (std.mem.eql(u8, a, "--report")) {
-            switch (try requireVal(arena, "bench", raw_args, i)) {
-                .val => |v| {
-                    opts.report_path = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--iters")) {
-            switch (try requireVal(arena, "bench", raw_args, i)) {
-                .val => |v| {
-                    const n = std.fmt.parseInt(usize, v, 10) catch 0;
-                    if (n < 1) return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bench usage: invalid --iters value '{s}' (expected positive integer)", .{v}) };
-                    opts.iters = n;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--warmup")) {
-            switch (try requireVal(arena, "bench", raw_args, i)) {
-                .val => |v| {
-                    opts.warmup = std.fmt.parseInt(usize, v, 10) catch {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bench usage: invalid --warmup value '{s}' (expected non-negative integer)", .{v}) };
-                    };
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (isHelpFlag(a)) {
-            return .{ .help = .{ .text = subcommandHelp("bench"), .exit_code = 0 } };
-        } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bench usage: unknown option '{s}'", .{a}) };
-        }
-    }
-    return .{ .bench = opts };
-}
-
-fn parseTrace(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
-    if (raw_args.len >= 2 and isHelpFlag(raw_args[1])) return .{ .help = .{ .text = subcommandHelp("trace"), .exit_code = 0 } };
-    if (raw_args.len < 2 or std.mem.startsWith(u8, raw_args[1], "-")) {
-        return .{ .usage_error = "tsfgc trace usage: .ts entry file path required" };
-    }
-    var tier: []const u8 = "vm";
-    var entry: []const u8 = "main";
-    var args_list: []const []const u8 = &.{};
-    var fuel: ?u64 = null;
-    var out_path: ?[]const u8 = null;
-    var include_gpu = false;
-
-    var i: usize = 2;
-    while (i < raw_args.len) : (i += 1) {
-        const a = raw_args[i];
-        if (std.mem.eql(u8, a, "--tier")) {
-            switch (try requireVal(arena, "trace", raw_args, i)) {
-                .val => |v| {
-                    if (!std.mem.eql(u8, v, "vm") and !std.mem.eql(u8, v, "aot")) {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc trace usage: invalid --tier '{s}' (expected 'vm' or 'aot')", .{v}) };
-                    }
-                    tier = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--entry")) {
-            switch (try requireVal(arena, "trace", raw_args, i)) {
-                .val => |v| {
-                    entry = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--args")) {
-            switch (try requireVal(arena, "trace", raw_args, i)) {
-                .val => |v| {
-                    args_list = try splitCommaAlloc(arena, v);
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--fuel")) {
-            switch (try requireVal(arena, "trace", raw_args, i)) {
-                .val => |v| {
-                    fuel = std.fmt.parseInt(u64, v, 10) catch {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc trace usage: invalid --fuel value '{s}'", .{v}) };
-                    };
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--out")) {
-            switch (try requireVal(arena, "trace", raw_args, i)) {
-                .val => |v| {
-                    out_path = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--gpu")) {
-            include_gpu = true;
-        } else if (isHelpFlag(a)) {
-            return .{ .help = .{ .text = subcommandHelp("trace"), .exit_code = 0 } };
-        } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc trace usage: unknown option '{s}'", .{a}) };
-        }
-    }
-    const final_out = out_path orelse return .{ .usage_error = "tsfgc trace usage: --out <trace.json> is required" };
-    return .{ .trace = .{
-        .ts_file = raw_args[1],
-        .tier = tier,
-        .entry = entry,
-        .args = args_list,
-        .fuel = fuel,
-        .out_path = final_out,
-        .include_gpu = include_gpu,
-    } };
-}
-
-fn parseInspect(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
-    if (raw_args.len >= 2 and isHelpFlag(raw_args[1])) return .{ .help = .{ .text = subcommandHelp("inspect"), .exit_code = 0 } };
-    if (raw_args.len < 2 or std.mem.startsWith(u8, raw_args[1], "-")) {
-        return .{ .usage_error = "tsfgc inspect usage: artifact file path required" };
-    }
-    if (raw_args.len > 2) {
-        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc inspect usage: unexpected argument '{s}'", .{raw_args[2]}) };
-    }
-    return .{ .inspect = raw_args[1] };
-}
-
-fn parseWatch(arena: std.mem.Allocator, raw_args: []const []const u8, is_watch_alias: bool) !Command {
-    const cmd_name = if (is_watch_alias) "watch" else "service";
-    var opts = WatchOpts{ .tier = if (is_watch_alias) "three_phase" else "bytecode" };
-    var start_idx: usize = 1;
-    if (raw_args.len >= 2 and isHelpFlag(raw_args[1])) {
-        return .{ .help = .{ .text = subcommandHelp(cmd_name), .exit_code = 0 } };
-    }
-    if (is_watch_alias and raw_args.len >= 2 and !std.mem.startsWith(u8, raw_args[1], "-")) {
-        opts.watch_file = raw_args[1];
-        start_idx = 2;
-    }
-    var i: usize = start_idx;
-    while (i < raw_args.len) : (i += 1) {
-        const a = raw_args[i];
-        if (std.mem.eql(u8, a, "--watch")) {
-            switch (try requireVal(arena, cmd_name, raw_args, i)) {
-                .val => |v| {
-                    opts.watch_file = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--tier")) {
-            switch (try requireVal(arena, cmd_name, raw_args, i)) {
-                .val => |v| {
-                    opts.tier = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--tweak-file")) {
-            switch (try requireVal(arena, cmd_name, raw_args, i)) {
-                .val => |v| {
-                    opts.tweak_file = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--tmeta")) {
-            switch (try requireVal(arena, cmd_name, raw_args, i)) {
-                .val => |v| {
-                    opts.tmeta_file = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--fast-link")) {
-            opts.fast_link = true;
-        } else if (std.mem.eql(u8, a, "--timings")) {
-            opts.timings = true;
-        } else if (isHelpFlag(a)) {
-            return .{ .help = .{ .text = subcommandHelp(cmd_name), .exit_code = 0 } };
-        } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc {s} usage: unknown option '{s}'", .{ cmd_name, a }) };
-        }
-    }
-    return .{ .service = opts };
-}
-
-fn parseBindgen(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
-    if (raw_args.len >= 2 and isHelpFlag(raw_args[1])) {
-        return .{ .help = .{ .text = subcommandHelp("bindgen"), .exit_code = 0 } };
-    }
-    var lang: ?[]const u8 = null;
-    var input_path: ?[]const u8 = null;
-    var extra_inputs: std.ArrayListUnmanaged([]const u8) = .empty;
-    var output_path: ?[]const u8 = null;
-    var namespace: ?[]const u8 = null;
-    var prefix: ?[]const u8 = null;
-    var class_name: ?[]const u8 = null;
-    var exports = false;
-    var exports_class: ?[]const u8 = null;
-    var exports_prefix: ?[]const u8 = null;
-
-    var i: usize = 1;
-    while (i < raw_args.len) : (i += 1) {
-        const a = raw_args[i];
-        if (std.mem.eql(u8, a, "--lang")) {
-            switch (try requireVal(arena, "bindgen", raw_args, i)) {
-                .val => |v| {
-                    if (!std.mem.eql(u8, v, "c") and !std.mem.eql(u8, v, "cpp")) {
-                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bindgen usage: invalid --lang '{s}' (expected 'c' or 'cpp')", .{v}) };
-                    }
-                    lang = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--input")) {
-            switch (try requireVal(arena, "bindgen", raw_args, i)) {
-                .val => |v| {
-                    if (input_path == null) {
-                        input_path = v;
-                    } else {
-                        try extra_inputs.append(arena, v);
-                    }
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--output") or std.mem.eql(u8, a, "--out")) {
-            switch (try requireVal(arena, "bindgen", raw_args, i)) {
-                .val => |v| {
-                    output_path = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--namespace")) {
-            switch (try requireVal(arena, "bindgen", raw_args, i)) {
-                .val => |v| {
-                    namespace = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--prefix")) {
-            switch (try requireVal(arena, "bindgen", raw_args, i)) {
-                .val => |v| {
-                    prefix = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--class")) {
-            switch (try requireVal(arena, "bindgen", raw_args, i)) {
-                .val => |v| {
-                    class_name = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--exports")) {
-            exports = true;
-        } else if (std.mem.eql(u8, a, "--exports-class")) {
-            switch (try requireVal(arena, "bindgen", raw_args, i)) {
-                .val => |v| {
-                    exports = true;
-                    exports_class = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--exports-prefix")) {
-            switch (try requireVal(arena, "bindgen", raw_args, i)) {
-                .val => |v| {
-                    exports = true;
-                    exports_prefix = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (isHelpFlag(a)) {
-            return .{ .help = .{ .text = subcommandHelp("bindgen"), .exit_code = 0 } };
-        } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc bindgen usage: unknown option '{s}'", .{a}) };
-        }
-    }
-
-    const final_lang = lang orelse return .{ .usage_error = "tsfgc bindgen usage: --lang <c|cpp> is required" };
-    const final_input = input_path orelse return .{ .usage_error = "tsfgc bindgen usage: --input <host.d.ts|host.ts> is required" };
-    const final_output = output_path orelse return .{ .usage_error = "tsfgc bindgen usage: --output <out.h|out.hpp> is required" };
-    return .{ .bindgen = .{
-        .lang = final_lang,
-        .input_path = final_input,
-        .extra_inputs = try extra_inputs.toOwnedSlice(arena),
-        .output_path = final_output,
-        .namespace = namespace,
-        .prefix = prefix,
-        .class_name = class_name,
-        .exports = exports,
-        .exports_class = exports_class,
-        .exports_prefix = exports_prefix,
-    } };
-}
-
-fn parseAudit(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
-    var opts = AuditOpts{};
-    var i: usize = 1;
-    while (i < raw_args.len) : (i += 1) {
-        const a = raw_args[i];
-        if (std.mem.eql(u8, a, "--sdk")) {
-            switch (try requireVal(arena, "audit", raw_args, i)) {
-                .val => |v| {
-                    opts.sdk_dir = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--aot-toolchain")) {
-            switch (try requireVal(arena, "audit", raw_args, i)) {
-                .val => |v| {
-                    opts.aot_toolchain_dir = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--repo")) {
-            switch (try requireVal(arena, "audit", raw_args, i)) {
-                .val => |v| {
-                    opts.repo_dir = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--binaries")) {
-            switch (try requireVal(arena, "audit", raw_args, i)) {
-                .val => |v| {
-                    opts.binaries = try splitCommaAlloc(arena, v);
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--out-sbom")) {
-            switch (try requireVal(arena, "audit", raw_args, i)) {
-                .val => |v| {
-                    opts.out_sbom = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--max-glibc")) {
-            switch (try requireVal(arena, "audit", raw_args, i)) {
-                .val => |v| {
-                    opts.max_glibc = v;
-                    i += 1;
-                },
-                .err => |e| return .{ .usage_error = e },
-            }
-        } else if (std.mem.eql(u8, a, "--skip-isa")) {
-            opts.skip_isa = true;
-        } else if (isHelpFlag(a)) {
-            return .{ .help = .{ .text = subcommandHelp("audit"), .exit_code = 0 } };
-        } else {
-            return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc audit usage: unknown option '{s}'", .{a}) };
-        }
-    }
-    return .{ .audit = opts };
 }
 
 fn parseLegacy(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
