@@ -22,8 +22,8 @@
   - `bindgen.zig` 的 `u8[]` 参数在 `tsfg_rt_byte_array_data` 返回非空指针时走零拷贝只读 `ByteSlice`，零 `malloc` / 零 `std::vector` 拷贝（`tests/packed-byte-array.test.mjs` 验证 VM === AOT 与 1 MiB >= 10× 内存节省）。
 
 ### 2.3 下游 `dong` 与 Godot 4 消费验证
-- [ ] `dong` 升级接入双向 `bindgen`（替换 `script_engine.cpp` 手写 `TsfgVal args[]`）与零拷贝 `u8[]` 批命令；
-- [ ] 验证 `dong-core`（`-Dbackend=none`）静态链接新 `tsfg_runtime` 后可被 Godot 4 GDExtension 无冲突加载。
+- [x] `dong` 升级接入双向 `bindgen`（`DongScriptExports` 替换 `script_engine.cpp` 全部手写 `TsfgVal args[]`）、紧凑 `Array<u8>` 倍增与零拷贝 `u8[]` 批命令、`tsfg_engine_set_log_callback`、`tsfg_engine_get_stats`，并适配拆包 SDK / 同级 AOT 工具链自动探测（`dong` `origin/dev` `2dcbd37`：`zig build tsfg-ui -Dtsfg-aot=true` 18/18 目标 VM+AOT、`tsfg_unit_tests --mode both` 26/26 PASS、`core-unit-tests` 42/42 PASS）；
+- [x] `dong-core`（`-Dbackend=none -Doptimize=ReleaseFast`）静态链接新 `tsfg_runtime` 与 Godot 4.3+ GDExtension（`dong/integrations/godot/`：`DongViewControl` + `DongScreen3D` + `DongDrawListRenderer` + `DongFileSystem` `res://` 桥接 + `demo_project`）在 Linux x64 实测编译链接 `libdong_godot.linux.template_release.x86_64.so` 0 警告、`dlopen(RTLD_NOW)` PASS、`DT_NEEDED` 仅含 `libc.so.6`/`libm.so.6`/`ld-linux-x86-64.so.2`（0 SDL3、0 `libtsfg_runtime.so`）。
 
 ## 验收标准
 
