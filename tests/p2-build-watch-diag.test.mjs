@@ -372,3 +372,246 @@ test('P2 1.1: tsfgc build --watch --json-events emits structured NDJSON rebuild 
     await rm(root, { recursive: true, force: true });
   }
 });
+
+function resolveRuntimeStaticLib(binDir) {
+  const libName = IS_WIN ? 'tsfg_runtime.lib' : 'libtsfg_runtime.a';
+  const candidates = [
+    path.join(binDir, libName),
+    path.join(path.dirname(binDir), 'lib', libName),
+    path.join(REPO_ROOT, 'runtime', 'zig-out', 'lib', libName),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
+function resolveCCompiler() {
+  const candidates = IS_WIN
+    ? ['clang-cl', 'clang', 'zig']
+    : ['clang', 'gcc', 'cc', 'zig'];
+  for (const cc of candidates) {
+    const res = spawnSync(cc, ['--version'], { encoding: 'utf8', windowsHide: true });
+    if (res.status === 0) return cc;
+  }
+  return null;
+}
+
+test('P2 1.3: VM & AOT source file/line/column traps, multi-frame backtrace, log callback, and engine stats', async () => {
+  const { binDir, tsfgc, env } = resolveToolEnv();
+  const rtLib = resolveRuntimeStaticLib(binDir);
+  const cc = resolveCCompiler();
+  assert.ok(rtLib, `static runtime library not found near ${binDir}`);
+  assert.ok(cc, 'C compiler not found in PATH');
+
+  const root = path.join(resolveTempDir('tsfg-p2-13'), `diag-${process.pid}-${Date.now()}`);
+  await rm(root, { recursive: true, force: true });
+  await mkdir(path.join(root, 'src'), { recursive: true });
+
+  try {
+    const srcTs = path.join(root, 'src', 'diag_sample.ts');
+    // Exact 1-based line numbers:
+    // 1: function inner(a: i32, b: i32): i32 {
+    // 2:   console.warn("diag-warn-msg");
+    // 3:   return a / b;
+    // 4: }
+    // 5: export function outer(x: i32): i32 {
+    // 6:   console.log("diag-log-msg");
+    // 7:   return inner(x, 0);
+    // 8: }
+    // 9: export function makeWork(n: i32): i32 {
+    // 10:   const arr: i32[] = [1, 2, 3, n];
+    // 11:   return arr[0] + arr[3];
+    // 12: }
+    await writeFile(
+      srcTs,
+      [
+        'function inner(a: i32, b: i32): i32 {',
+        '  console.warn("diag-warn-msg");',
+        '  return a / b;',
+        '}',
+        'export function outer(x: i32): i32 {',
+        '  console.log("diag-log-msg");',
+        '  return inner(x, 0);',
+        '}',
+        'export function makeWork(n: i32): i32 {',
+        '  const arr: i32[] = [1, 2, 3, n];',
+        '  return arr[0] + arr[3];',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const emitArg = IS_WIN ? 'tbc,hot-dll' : 'tbc,hot-so';
+    const aotOut = path.join(root, IS_WIN ? 'diag_sample.dll' : 'libdiag_sample.so');
+    const buildRes = runTsfgc(tsfgc, ['aot', srcTs, '--emit', emitArg, '--out', aotOut], env);
+    assert.equal(buildRes.status, 0, `tsfgc aot dual emit failed:\n${buildRes.stdout}\n${buildRes.stderr}`);
+    const buildJson = JSON.parse(buildRes.stdout.trim());
+    assert.ok(existsSync(buildJson.bytecodePath), 'missing .tbc');
+    assert.ok(existsSync(buildJson.outPath), 'missing AOT hot library');
+
+    const hostC = path.join(root, 'diag_host.c');
+    await writeFile(
+      hostC,
+      `#include "tsfg_runtime.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct LogCap {
+    int count;
+    int levels[8];
+    char msgs[8][128];
+} LogCap;
+
+static void on_log(TsfgEngineHandle eng, int32_t level, const uint8_t* msg, uint32_t len, void* ud) {
+    (void)eng;
+    LogCap* c = (LogCap*)ud;
+    if (c->count < 8) {
+        c->levels[c->count] = (int)level;
+        uint32_t n = len < 127u ? len : 127u;
+        if (n > 0) memcpy(c->msgs[c->count], msg, n);
+        c->msgs[c->count][n] = '\\0';
+    }
+    c->count++;
+}
+
+static int check_mode(const char* label, TsfgEngineHandle eng, TsfgModuleHandle mod, LogCap* cap) {
+    cap->count = 0;
+    TsfgVal arg = { TSFG_TAG_I32, 0, 0, 42 };
+    TsfgVal out = { 0, 0, 0, 0 };
+
+    /* 1. Normal call verifying fuel & GC allocation stats */
+    int32_t rc_ok = tsfg_module_call(mod, "makeWork", &arg, 1, &out);
+    if (rc_ok != 0 || (int32_t)out.payload != 43) {
+        fprintf(stderr, "[%s] makeWork failed rc=%d val=%lld\\n", label, rc_ok, (long long)out.payload);
+        return 1;
+    }
+
+    /* 2. Trap call verifying log callback + real line/col + 2-frame backtrace */
+    int32_t rc_trap = tsfg_module_call(mod, "outer", &arg, 1, &out);
+    if (rc_trap != 2) {
+        fprintf(stderr, "[%s] expected trap status 2, got %d\\n", label, rc_trap);
+        return 2;
+    }
+    if (cap->count != 2 || cap->levels[0] != 0 || strcmp(cap->msgs[0], "diag-log-msg") != 0 ||
+        cap->levels[1] != 1 || strcmp(cap->msgs[1], "diag-warn-msg") != 0) {
+        fprintf(stderr, "[%s] log capture mismatch count=%d [0]=(%d,'%s') [1]=(%d,'%s')\\n",
+                label, cap->count, cap->levels[0], cap->msgs[0], cap->levels[1], cap->msgs[1]);
+        return 3;
+    }
+
+    TsfgTrapInfo info;
+    memset(&info, 0, sizeof(info));
+    if (!tsfg_engine_get_last_trap_info(eng, &info)) {
+        fprintf(stderr, "[%s] get_last_trap_info returned false\\n", label);
+        return 4;
+    }
+    if (info.trap_code != TSFG_TRAP_DIVIDE_ZERO) {
+        fprintf(stderr, "[%s] unexpected trap_code=%d\\n", label, info.trap_code);
+        return 5;
+    }
+    if (info.line != 3u || info.column == 0u) {
+        fprintf(stderr, "[%s] bad trap loc line=%u col=%u file='%s' fn='%s'\\n",
+                label, info.line, info.column, info.file ? info.file : "", info.function_name ? info.function_name : "");
+        return 6;
+    }
+    if (!info.file || strstr(info.file, "diag_sample.ts") == NULL) {
+        fprintf(stderr, "[%s] missing diag_sample.ts in file='%s'\\n", label, info.file ? info.file : "");
+        return 7;
+    }
+    if (!info.function_name || strcmp(info.function_name, "inner") != 0) {
+        fprintf(stderr, "[%s] expected top fn 'inner', got '%s'\\n", label, info.function_name ? info.function_name : "");
+        return 8;
+    }
+    if (info.frame_count < 2u ||
+        !info.frames[0].function_name || strcmp(info.frames[0].function_name, "inner") != 0 ||
+        info.frames[0].line != 3u || info.frames[0].column == 0u ||
+        !info.frames[1].function_name || strcmp(info.frames[1].function_name, "outer") != 0 ||
+        info.frames[1].line != 7u || info.frames[1].column == 0u) {
+        fprintf(stderr, "[%s] bad frames count=%u f0=(%s:%u:%u) f1=(%s:%u:%u)\\n",
+                label, info.frame_count,
+                info.frames[0].function_name ? info.frames[0].function_name : "", info.frames[0].line, info.frames[0].column,
+                info.frames[1].function_name ? info.frames[1].function_name : "", info.frames[1].line, info.frames[1].column);
+        return 9;
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) return 99;
+    FILE* f = fopen(argv[1], "rb");
+    if (!f) return 98;
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t* bc = (uint8_t*)malloc((size_t)fsz);
+    if (!bc || fread(bc, 1, (size_t)fsz, f) != (size_t)fsz) return 97;
+    fclose(f);
+
+    TsfgEngineHandle eng = tsfg_engine_create(8u * 1024u * 1024u, 65536u, 1u);
+    if (!eng) return 96;
+    LogCap cap;
+    memset(&cap, 0, sizeof(cap));
+    tsfg_engine_set_log_callback(eng, on_log, &cap);
+
+    TsfgModuleHandle vm_mod = tsfg_engine_load_module_ex(eng, bc, (size_t)fsz, TSFG_LOAD_AUTO_INIT);
+    TsfgModuleHandle aot_mod = tsfg_engine_load_hot_library_ex(eng, argv[2], TSFG_LOAD_AUTO_INIT);
+    if (!vm_mod || !aot_mod) return 95;
+
+    TsfgEngineStats st0;
+    if (!tsfg_engine_get_stats(eng, &st0) || st0.loaded_module_count != 2u) {
+        fprintf(stderr, "expected loaded_module_count=2, got %u\\n", st0.loaded_module_count);
+        return 94;
+    }
+
+    int r_vm = check_mode("VM", eng, vm_mod, &cap);
+    if (r_vm != 0) return 100 + r_vm;
+    int r_aot = check_mode("AOT", eng, aot_mod, &cap);
+    if (r_aot != 0) return 200 + r_aot;
+
+    TsfgEngineStats st1;
+    if (!tsfg_engine_get_stats(eng, &st1) || st1.gc_alloc_count == 0u || st1.gc_heap_bytes == 0u || st1.total_fuel_consumed < 6u) {
+        fprintf(stderr, "bad stats alloc=%llu heap=%llu fuel=%llu\\n",
+                (unsigned long long)st1.gc_alloc_count,
+                (unsigned long long)st1.gc_heap_bytes,
+                (unsigned long long)st1.total_fuel_consumed);
+        return 93;
+    }
+
+    tsfg_engine_unload_module(eng, aot_mod);
+    tsfg_engine_unload_module(eng, vm_mod);
+    TsfgEngineStats st2;
+    if (!tsfg_engine_get_stats(eng, &st2) || st2.loaded_module_count != 0u) return 92;
+
+    tsfg_engine_destroy(eng);
+    free(bc);
+    printf("P2_1_3_OK\\n");
+    return 0;
+}
+`,
+      'utf8',
+    );
+
+    const hostBin = path.join(root, `diag_host${EXE_EXT}`);
+    const incDir = path.join(REPO_ROOT, 'include');
+    const compileArgs = cc === 'zig'
+      ? ['cc', '-std=c11', '-O2', `-I${incDir}`, hostC, rtLib, '-o', hostBin, ...(IS_WIN ? [] : ['-lpthread', '-ldl', '-lm'])]
+      : (cc === 'clang-cl'
+        ? ['/std:c11', '/O2', `/I${incDir}`, hostC, rtLib, `/Fe:${hostBin}`]
+        : ['-std=c11', '-O2', `-I${incDir}`, hostC, rtLib, '-o', hostBin, ...(IS_WIN ? [] : ['-lpthread', '-ldl', '-lm'])]);
+    const comp = spawnSync(cc, compileArgs, { encoding: 'utf8', windowsHide: true });
+    assert.equal(comp.status, 0, `compile diag_host.c failed:\n${comp.stdout}\n${comp.stderr}`);
+
+    const exec = spawnSync(hostBin, [buildJson.bytecodePath, buildJson.outPath], {
+      encoding: 'utf8',
+      windowsHide: true,
+    });
+    assert.equal(exec.status, 0, `diag_host exited ${exec.status}:\nstdout=${exec.stdout}\nstderr=${exec.stderr}`);
+    assert.match(exec.stdout, /P2_1_3_OK/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+

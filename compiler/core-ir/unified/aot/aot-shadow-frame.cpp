@@ -248,6 +248,16 @@ void FnLowerer::emitReleaseSpansDownTo(size_t targetDepth) {
   }
 }
 
+void FnLowerer::setCurrentDebugLoc(const HirSpan &sp) {
+  if (!curLineAlloca || !curColAlloca || isTerminated()) return;
+  if (!sp.file.empty() || sp.end > sp.start || sp.startLine > 0 || sp.startCol > 0) {
+    int32_t line = sp.startLine >= 0 ? sp.startLine + 1 : 0;
+    int32_t col = sp.startCol >= 0 ? sp.startCol + 1 : 0;
+    mlir::LLVM::StoreOp::create(mb.b, mb.loc, mb.cI32(line), curLineAlloca);
+    mlir::LLVM::StoreOp::create(mb.b, mb.loc, mb.cI32(col), curColAlloca);
+  }
+}
+
 // Update TsfgAotShadowFrame.pc_offset & emit tsfg.safepoint domain op!
 void FnLowerer::emitSafepoint() {
   uint32_t pcId = mb.safepointCounter++;
@@ -261,7 +271,7 @@ void FnLowerer::emitSafepoint() {
   spOp->setAttr("pc_offset", mb.b.getI32IntegerAttr(static_cast<int32_t>(pcId)));
 }
 
-// Emit `tsfg.fuel` domain op and abort to exitBlk if fuel/trap triggered!
+// Emit `tsfg.fuel` domain op and abort to trapExitBlk if fuel/trap triggered!
 void FnLowerer::emitFuelCheck(int32_t eventKind) {
   auto fuelOp = TsfgFuelOp::create(mb.b, mb.loc, mlir::TypeRange{mb.i32Ty}, mlir::ValueRange{engArg});
   fuelOp->setAttr("cost", mb.b.getI32IntegerAttr(1));
@@ -269,7 +279,7 @@ void FnLowerer::emitFuelCheck(int32_t eventKind) {
   mlir::Value res = fuelOp->getResult(0);
   auto trapped = mlir::arith::CmpIOp::create(mb.b, mb.loc, mlir::arith::CmpIPredicate::ne, res, mb.cI32(0));
   mlir::Block *cont = createBlock();
-  mlir::cf::CondBranchOp::create(mb.b, mb.loc, trapped, exitBlk, cont);
+  mlir::cf::CondBranchOp::create(mb.b, mb.loc, trapped, trapExitBlk ? trapExitBlk : exitBlk, cont);
   mb.b.setInsertionPointToStart(cont);
 }
 
@@ -277,8 +287,8 @@ void FnLowerer::emitCheckTrapOrExc() {
   mlir::Value tr = mb.callRet("tsfg_rt_get_trap", mb.i32Ty, {engArg});
   auto isTrapped = mlir::arith::CmpIOp::create(mb.b, mb.loc, mlir::arith::CmpIPredicate::ne, tr, mb.cI32(0));
   mlir::Block *noTrap = createBlock();
-  // Traps ALWAYS skip user catch/finally and exit immediately!
-  mlir::cf::CondBranchOp::create(mb.b, mb.loc, isTrapped, exitBlk, noTrap);
+  // Traps ALWAYS skip user catch/finally and exit immediately via trapExitBlk!
+  mlir::cf::CondBranchOp::create(mb.b, mb.loc, isTrapped, trapExitBlk ? trapExitBlk : exitBlk, noTrap);
   mb.b.setInsertionPointToStart(noTrap);
 
   mlir::Value hasExc = mb.callRet("tsfg_rt_has_exc", mb.i32Ty, {engArg});
@@ -307,7 +317,7 @@ void FnLowerer::emitCheckTrapOrExc() {
 
 void FnLowerer::emitSetTrap(int32_t code) {
   mb.callVoid("tsfg_rt_set_trap", {engArg, mb.cI32(code)});
-  mlir::cf::BranchOp::create(mb.b, mb.loc, exitBlk);
+  mlir::cf::BranchOp::create(mb.b, mb.loc, trapExitBlk ? trapExitBlk : exitBlk);
 }
 
 void FnLowerer::emitSpanReleases() {

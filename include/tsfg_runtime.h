@@ -136,15 +136,48 @@ typedef struct TsfgHotModuleDesc {
     const TsfgHotNativeFn*    init_fns;
 } TsfgHotModuleDesc;
 
-typedef struct TsfgTrapInfo {
-    int32_t     trap_code;
-    uint32_t    pc;
+#define TSFG_MAX_TRAP_FRAMES 8u
+
+typedef struct TsfgStackFrame {
+    const char* function_name;
+    const char* file;
     uint32_t    line;
     uint32_t    column;
-    const char* trap_name;
-    const char* function_name;
-    char        message[256];
+    uint32_t    pc;
+    uint32_t    reserved;
+} TsfgStackFrame;
+
+typedef struct TsfgTrapInfo {
+    int32_t        trap_code;
+    uint32_t       pc;
+    uint32_t       line;
+    uint32_t       column;
+    const char*    trap_name;
+    const char*    function_name;
+    char           message[256];
+    const char*    file;
+    uint32_t       frame_count;
+    uint32_t       reserved;
+    TsfgStackFrame frames[TSFG_MAX_TRAP_FRAMES];
 } TsfgTrapInfo;
+
+typedef void (*TsfgLogCallback)(
+    TsfgEngineHandle engine,
+    int32_t          level,
+    const uint8_t*   msg_utf8,
+    uint32_t         byte_len,
+    void*            user_data
+);
+
+typedef struct TsfgEngineStats {
+    uint64_t gc_alloc_count;
+    uint64_t gc_heap_bytes;
+    uint64_t gc_collection_count;
+    uint64_t scratch_peak_bytes;
+    uint32_t loaded_module_count;
+    uint32_t reserved;
+    uint64_t total_fuel_consumed;
+} TsfgEngineStats;
 
 struct TsfgHostApi;
 
@@ -158,6 +191,8 @@ void tsfg_engine_destroy(TsfgEngineHandle engine);
 void tsfg_engine_set_user_data(TsfgEngineHandle engine, void* user_data);
 void* tsfg_engine_get_user_data(TsfgEngineHandle engine);
 void tsfg_engine_set_call_budget(TsfgEngineHandle engine, uint64_t fuel, uint32_t max_depth);
+void tsfg_engine_set_log_callback(TsfgEngineHandle engine, TsfgLogCallback callback, void* user_data);
+bool tsfg_engine_get_stats(TsfgEngineHandle engine, TsfgEngineStats* out_stats);
 bool tsfg_engine_get_last_trap_info(TsfgEngineHandle engine, TsfgTrapInfo* out_info);
 void tsfg_engine_enable_profiling(TsfgEngineHandle engine, uint8_t enabled);
 int32_t tsfg_engine_export_profile_json(TsfgEngineHandle engine, char** out_json_ptr, size_t* out_json_len);
@@ -229,6 +264,7 @@ void tsfg_rt_leave_nested_budget(TsfgEngineHandle eng, uint32_t prev_max_depth);
 uint64_t tsfg_rt_get_fuel(TsfgEngineHandle eng);
 int32_t tsfg_rt_fuel_step(TsfgEngineHandle eng, uint32_t cost);
 void tsfg_rt_set_trap(TsfgEngineHandle eng, int32_t trap_code);
+void tsfg_rt_record_aot_frame(TsfgEngineHandle eng, const char* file, uint32_t line, uint32_t column, const char* function_name);
 int32_t tsfg_rt_get_trap(TsfgEngineHandle eng);
 const char* tsfg_trap_code_name(int32_t trap_code);
 void tsfg_rt_throw(TsfgEngineHandle eng, TsfgVal payload);
@@ -480,6 +516,7 @@ typedef struct TsfgHostApi {
     void            (*byte_op)(TsfgEngineHandle eng, uint32_t op_code, const TsfgVal* cursor, const TsfgVal* arg, TsfgVal* out_val);
     int32_t         (*call_host_fn)(TsfgEngineHandle eng, const uint8_t* name_ptr, size_t name_len, const TsfgVal* args, uint32_t argc, TsfgVal* out_val);
     uint32_t        (*scratch_write_op)(TsfgEngineHandle eng, uint32_t op_code, uint64_t span_h, uint32_t offset, const TsfgVal* val);
+    void            (*record_aot_frame)(TsfgEngineHandle eng, const char* file, uint32_t line, uint32_t column, const char* function_name);
 } TsfgHostApi;
 
 /* ========================================================================= */

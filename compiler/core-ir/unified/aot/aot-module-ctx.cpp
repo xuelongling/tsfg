@@ -454,6 +454,7 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
     MlirModuleBuilder::declareExtern("tsfg_rt_reset_call", voidTy, {ptrTy, i64Ty, i32Ty});
     MlirModuleBuilder::declareExtern("tsfg_rt_fuel_step", i32Ty, {ptrTy, i32Ty});
     MlirModuleBuilder::declareExtern("tsfg_rt_set_trap", voidTy, {ptrTy, i32Ty});
+    MlirModuleBuilder::declareExtern("tsfg_rt_record_aot_frame", voidTy, {ptrTy, ptrTy, i32Ty, i32Ty, ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_get_trap", i32Ty, {ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_has_exc", i32Ty, {ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_push_shadow_frame", voidTy, {ptrTy, ptrTy});

@@ -121,6 +121,7 @@ std::vector<std::string> FnLowerer::takeLoopLabels(const std::string &ownLabel) 
 
 void FnLowerer::lowerStmt(const HirStmt &s) {
   if (isTerminated()) return;
+  setCurrentDebugLoc(s.span);
   if (s.kind != "labeled" && !isLoopStmtKind(s.kind)) {
     pendingContinueLabels.clear();
   }
@@ -552,6 +553,7 @@ bool FnLowerer::build() {
     funcOp = mlir::func::FuncOp::create(mb.b, loc(), sym, fnTy);
     entryBlk = funcOp.addEntryBlock();
     exitBlk = createBlock();
+    trapExitBlk = createBlock();
     mb.b.setInsertionPointToStart(entryBlk);
 
     engArg = entryBlk->getArgument(0);
@@ -588,6 +590,15 @@ bool FnLowerer::build() {
     auto initIdxPtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i64Ty, mb.cI32(1), 8);
     mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI64(0), initIdxPtr);
     shadowFramePtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, mb.cI32(1), 8);
+    curLineAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
+    curColAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
+    {
+      bool hasSpan = !fn.span.file.empty() || fn.span.end > fn.span.start || fn.span.startLine > 0 || fn.span.startCol > 0;
+      int32_t initLine = (hasSpan && fn.span.startLine >= 0) ? (fn.span.startLine + 1) : 0;
+      int32_t initCol = (hasSpan && fn.span.startCol >= 0) ? (fn.span.startCol + 1) : 0;
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(initLine), curLineAlloca);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(initCol), curColAlloca);
+    }
     auto *zeroHdr = createBlock();
     auto *zeroBody = createBlock();
     auto *zeroDone = createBlock();
@@ -676,6 +687,24 @@ bool FnLowerer::build() {
       if (fn.kind == "constructor") {
         if (const auto *ts = lookupLocal("this")) mb.storeTsfgVal(outValPtr, loadSlot(*ts));
       }
+      mlir::cf::BranchOp::create(mb.b, loc(), exitBlk);
+    }
+
+    // Cold trap unwind block: records this frame's source location and function name (zero cost on normal returns).
+    mb.b.setInsertionPointToStart(trapExitBlk);
+    {
+      auto dbgLine = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, curLineAlloca);
+      auto dbgCol = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, curColAlloca);
+      std::string dbgFileStr = !fn.span.file.empty() ? fn.span.file : mb.prog.rootFile;
+      auto [dbgFileSym, dbgFileLen] = mb.internUtf8Global(dbgFileStr);
+      mlir::Value dbgFilePtr = (dbgFileLen > 0)
+                                   ? mlir::LLVM::AddressOfOp::create(mb.b, loc(), mb.ptrTy, dbgFileSym).getResult()
+                                   : mb.cNullPtr();
+      auto [dbgFnSym, dbgFnLen] = mb.internUtf8Global(fn.name);
+      mlir::Value dbgFnPtr = (dbgFnLen > 0)
+                                 ? mlir::LLVM::AddressOfOp::create(mb.b, loc(), mb.ptrTy, dbgFnSym).getResult()
+                                 : mb.cNullPtr();
+      mb.callVoid("tsfg_rt_record_aot_frame", {engArg, dbgFilePtr, dbgLine, dbgCol, dbgFnPtr});
       mlir::cf::BranchOp::create(mb.b, loc(), exitBlk);
     }
 

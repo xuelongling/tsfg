@@ -53,11 +53,13 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     return emitEnvLoad(e->envDepth, e->envSlot);
   }
   if (e->kind == "global") {
+    setCurrentDebugLoc(e->span);
     uint32_t slot = 0;
     if (const auto *g = mb.prog.findGlobal(e->target)) slot = static_cast<uint32_t>(g->slotIndex);
     else if (auto it = mb.staticFieldGlobalSlot.find(e->target); it != mb.staticFieldGlobalSlot.end()) slot = it->second;
     return emitGlobalGet(slot);
   }
+  setCurrentDebugLoc(e->span);
   if (e->kind == "fn_ref" || e->kind == "closure") {
     auto fit = mb.fnIdxById.find(e->target);
     if (fit == mb.fnIdxById.end()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};

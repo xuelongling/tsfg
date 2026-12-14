@@ -376,6 +376,12 @@ pub const OutcomeStatus = enum(u8) {
     invalid_request = 4,
 };
 
+pub const VmTrapFrame = struct {
+    fn_idx: u32 = 0xFFFF_FFFF,
+    pc: u32 = 0,
+    mod: ?*const bc.VerifiedModule = null,
+};
+
 pub const ExecutionOutcome = struct {
     status: OutcomeStatus,
     value: TypedVal = TypedVal.undef(),
@@ -385,6 +391,8 @@ pub const ExecutionOutcome = struct {
     source_end: u32 = 0,
     fail_pc: u32 = 0,
     fail_fn_idx: u32 = 0xFFFF_FFFF,
+    trap_frame_count: u8 = 0,
+    trap_frames: [rt_mod.TSFG_MAX_TRAP_FRAMES]VmTrapFrame = [_]VmTrapFrame{.{}} ** rt_mod.TSFG_MAX_TRAP_FRAMES,
     fuel_remaining: u64 = 0,
     fuel_consumed: u64 = 0,
     instructions_executed: u64 = 0,

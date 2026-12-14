@@ -217,6 +217,9 @@ struct RawOp {
   int32_t imm32 = 0;
   uint32_t start = 0;
   uint32_t end = 1;
+  uint16_t debugFileId = 0xFFFF;
+  uint32_t debugLine = 0;
+  uint32_t debugCol = 0;
 };
 
 struct RawHandler {
@@ -314,6 +317,9 @@ struct ModuleCompiler {
   std::vector<std::vector<uint16_t>> strPool;
   std::map<std::vector<uint16_t>, uint32_t> strPoolMap;
 
+  std::vector<std::string> debugFiles;
+  std::map<std::string, uint16_t> debugFileMap;
+
   std::vector<RawTypeEntry> typeTable;
   std::map<std::string, uint32_t> typeTableIndexById;
   std::map<std::string, std::vector<std::string>> subclassesByBase;
@@ -334,6 +340,7 @@ struct ModuleCompiler {
   uint32_t internF64(uint64_t bits);
   uint32_t internStr(const std::vector<uint16_t> &units);
   uint32_t internStrUtf8(llvm::StringRef s);
+  uint16_t internDebugFile(llvm::StringRef file);
   void buildTypeTable();
   void collectAllDescendants(const std::string &typeId,
                              std::vector<const HirTypeDecl *> &out) const;
@@ -349,6 +356,9 @@ struct FnCompiler {
   uint16_t parentEnvReg = 0xFFFF;
   uint16_t ownEnvReg = 0xFFFF;
   uint16_t thisReg = 0xFFFF;
+  uint16_t lastDebugFileId = 0xFFFF;
+  uint32_t lastDebugLine = 0;
+  uint32_t lastDebugCol = 0;
   std::vector<std::map<std::string, uint16_t>> scopes;
   std::map<std::string, std::string> localTypes;
   std::vector<std::vector<uint16_t>> spanScopes;

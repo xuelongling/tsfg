@@ -1015,6 +1015,17 @@ pub const TsfgHotModuleDesc = extern struct {
     init_fns: ?[*]const TsfgHotNativeFn,
 };
 
+pub const TSFG_MAX_TRAP_FRAMES: usize = 8;
+
+pub const TsfgStackFrame = extern struct {
+    function_name: ?[*:0]const u8 = null,
+    file: ?[*:0]const u8 = null,
+    line: u32 = 0,
+    column: u32 = 0,
+    pc: u32 = 0,
+    reserved: u32 = 0,
+};
+
 pub const TsfgTrapInfo = extern struct {
     trap_code: i32 = 0,
     pc: u32 = 0,
@@ -1023,6 +1034,28 @@ pub const TsfgTrapInfo = extern struct {
     trap_name: ?[*:0]const u8 = null,
     function_name: ?[*:0]const u8 = null,
     message: [256]u8 = [_]u8{0} ** 256,
+    file: ?[*:0]const u8 = null,
+    frame_count: u32 = 0,
+    reserved: u32 = 0,
+    frames: [TSFG_MAX_TRAP_FRAMES]TsfgStackFrame = [_]TsfgStackFrame{.{}} ** TSFG_MAX_TRAP_FRAMES,
+};
+
+pub const TsfgLogCallback = *const fn (
+    engine: ?*anyopaque,
+    level: i32,
+    msg_utf8: [*]const u8,
+    byte_len: u32,
+    user_data: ?*anyopaque,
+) callconv(.c) void;
+
+pub const TsfgEngineStats = extern struct {
+    gc_alloc_count: u64 = 0,
+    gc_heap_bytes: u64 = 0,
+    gc_collection_count: u64 = 0,
+    scratch_peak_bytes: u64 = 0,
+    loaded_module_count: u32 = 0,
+    reserved: u32 = 0,
+    total_fuel_consumed: u64 = 0,
 };
 
 comptime {
@@ -1037,10 +1070,26 @@ comptime {
         if (@offsetOf(TsfgHotModuleDesc, "init_count") != 12) @compileError("TsfgHotModuleDesc.init_count offset must be 12");
         if (@offsetOf(TsfgHotModuleDesc, "exports") != 16) @compileError("TsfgHotModuleDesc.exports offset must be 16");
         if (@offsetOf(TsfgHotModuleDesc, "init_fns") != 24) @compileError("TsfgHotModuleDesc.init_fns offset must be 24");
-        if (@sizeOf(TsfgTrapInfo) != 288) @compileError("TsfgTrapInfo size must be 288 bytes");
+        if (@sizeOf(TsfgStackFrame) != 32) @compileError("TsfgStackFrame size must be 32 bytes");
+        if (@offsetOf(TsfgStackFrame, "function_name") != 0) @compileError("TsfgStackFrame.function_name offset must be 0");
+        if (@offsetOf(TsfgStackFrame, "file") != 8) @compileError("TsfgStackFrame.file offset must be 8");
+        if (@offsetOf(TsfgStackFrame, "line") != 16) @compileError("TsfgStackFrame.line offset must be 16");
+        if (@offsetOf(TsfgStackFrame, "column") != 20) @compileError("TsfgStackFrame.column offset must be 20");
+        if (@offsetOf(TsfgStackFrame, "pc") != 24) @compileError("TsfgStackFrame.pc offset must be 24");
+        if (@sizeOf(TsfgTrapInfo) != 560) @compileError("TsfgTrapInfo size must be 560 bytes");
         if (@offsetOf(TsfgTrapInfo, "trap_name") != 16) @compileError("TsfgTrapInfo.trap_name offset must be 16");
         if (@offsetOf(TsfgTrapInfo, "function_name") != 24) @compileError("TsfgTrapInfo.function_name offset must be 24");
         if (@offsetOf(TsfgTrapInfo, "message") != 32) @compileError("TsfgTrapInfo.message offset must be 32");
+        if (@offsetOf(TsfgTrapInfo, "file") != 288) @compileError("TsfgTrapInfo.file offset must be 288");
+        if (@offsetOf(TsfgTrapInfo, "frame_count") != 296) @compileError("TsfgTrapInfo.frame_count offset must be 296");
+        if (@offsetOf(TsfgTrapInfo, "frames") != 304) @compileError("TsfgTrapInfo.frames offset must be 304");
+        if (@sizeOf(TsfgEngineStats) != 48) @compileError("TsfgEngineStats size must be 48 bytes");
+        if (@offsetOf(TsfgEngineStats, "gc_alloc_count") != 0) @compileError("TsfgEngineStats.gc_alloc_count offset must be 0");
+        if (@offsetOf(TsfgEngineStats, "gc_heap_bytes") != 8) @compileError("TsfgEngineStats.gc_heap_bytes offset must be 8");
+        if (@offsetOf(TsfgEngineStats, "gc_collection_count") != 16) @compileError("TsfgEngineStats.gc_collection_count offset must be 16");
+        if (@offsetOf(TsfgEngineStats, "scratch_peak_bytes") != 24) @compileError("TsfgEngineStats.scratch_peak_bytes offset must be 24");
+        if (@offsetOf(TsfgEngineStats, "loaded_module_count") != 32) @compileError("TsfgEngineStats.loaded_module_count offset must be 32");
+        if (@offsetOf(TsfgEngineStats, "total_fuel_consumed") != 40) @compileError("TsfgEngineStats.total_fuel_consumed offset must be 40");
     }
 }
 
@@ -1148,6 +1197,7 @@ pub const TsfgHostApi = extern struct {
     byte_op: *const fn (?*anyopaque, u32, ?*const TsfgVal, ?*const TsfgVal, ?*TsfgVal) callconv(.c) void,
     call_host_fn: *const fn (?*anyopaque, ?[*]const u8, usize, ?[*]const TsfgVal, u32, ?*TsfgVal) callconv(.c) i32,
     scratch_write_op: *const fn (?*anyopaque, u32, u64, u32, ?*const TsfgVal) callconv(.c) u32,
+    record_aot_frame: *const fn (?*anyopaque, ?[*:0]const u8, u32, u32, ?[*:0]const u8) callconv(.c) void,
 };
 
 // ============================================================================

@@ -33,7 +33,10 @@ pub const TsfgScratchSpan = c_eng.TsfgScratchSpan;
 pub const TsfgHotNativeFn = c_eng.TsfgHotNativeFn;
 pub const TsfgHotExportEntry = c_eng.TsfgHotExportEntry;
 pub const TsfgHotModuleDesc = c_eng.TsfgHotModuleDesc;
+pub const TsfgStackFrame = c_eng.TsfgStackFrame;
 pub const TsfgTrapInfo = c_eng.TsfgTrapInfo;
+pub const TsfgLogCallback = c_eng.TsfgLogCallback;
+pub const TsfgEngineStats = c_eng.TsfgEngineStats;
 pub const TsfgHostApi = c_eng.TsfgHostApi;
 pub const TRAP_NONE = c_eng.TRAP_NONE;
 pub const TRAP_FUEL = c_eng.TRAP_FUEL;
@@ -94,6 +97,14 @@ pub export fn tsfg_engine_get_user_data(handle: ?*anyopaque) callconv(.c) ?*anyo
 
 pub export fn tsfg_engine_set_call_budget(handle: ?*anyopaque, fuel: u64, max_depth: u32) callconv(.c) void {
     c_eng.setCallBudget(handle, fuel, max_depth);
+}
+
+pub export fn tsfg_engine_set_log_callback(handle: ?*anyopaque, callback: ?TsfgLogCallback, user_data: ?*anyopaque) callconv(.c) void {
+    c_eng.setLogCallback(handle, callback, user_data);
+}
+
+pub export fn tsfg_engine_get_stats(handle: ?*anyopaque, out_stats: ?*TsfgEngineStats) callconv(.c) bool {
+    return c_eng.getStats(handle, out_stats);
 }
 
 pub export fn tsfg_engine_get_last_trap_info(handle: ?*anyopaque, out_info: ?*TsfgTrapInfo) callconv(.c) bool {
@@ -228,12 +239,23 @@ pub export fn tsfg_rt_fuel_step(handle: ?*anyopaque, cost: u32) callconv(.c) i32
         return TRAP_FUEL;
     }
     eng.aot.fuel -= c;
+    eng.rt.total_fuel_consumed +|= c;
     return TRAP_NONE;
 }
 
 pub export fn tsfg_rt_set_trap(handle: ?*anyopaque, trap_code: i32) callconv(.c) void {
     const eng = unwrapEngine(handle) orelse return;
     eng.aot.setTrap(trap_code);
+}
+
+pub export fn tsfg_rt_record_aot_frame(
+    handle: ?*anyopaque,
+    file: ?[*:0]const u8,
+    line: u32,
+    column: u32,
+    function_name: ?[*:0]const u8,
+) callconv(.c) void {
+    c_eng.recordAotFrame(handle, file, line, column, function_name);
 }
 
 pub export fn tsfg_rt_get_trap(handle: ?*anyopaque) callconv(.c) i32 {
@@ -534,6 +556,7 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .byte_op = &tsfg_rt_byte_op,
     .call_host_fn = &tsfg_rt_call_host_fn,
     .scratch_write_op = &tsfg_rt_scratch_write_op,
+    .record_aot_frame = &tsfg_rt_record_aot_frame,
 };
 
 // ============================================================================

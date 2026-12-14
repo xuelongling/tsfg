@@ -865,7 +865,7 @@ test "RC2 #2/#3/#4/#6/#10: Host FFI (VM+AOT), OP_CALL_HOST, module_call/find_exp
 
     // 1. TsfgHostApi ABI v1 tail stability check (slot #97 at offset 784, slot #98 at offset 792, struct_size 800)
     try std.testing.expectEqual(@as(u32, 1), rt.HOST_API_TABLE.abi_version);
-    try std.testing.expectEqual(@as(u32, 800), rt.HOST_API_TABLE.struct_size);
+    try std.testing.expectEqual(@as(u32, 808), rt.HOST_API_TABLE.struct_size);
     try std.testing.expectEqual(@as(usize, 784), @offsetOf(rt.TsfgHostApi, "call_host_fn"));
     try std.testing.expectEqual(@as(usize, 792), @offsetOf(rt.TsfgHostApi, "scratch_write_op"));
 
@@ -1229,7 +1229,7 @@ test "RC3 P0+P1: get_host_api, user_data, alloc_string_utf8, trap_info, format_e
     // 1. tsfg_runtime_get_host_api
     const api = rt.tsfg_runtime_get_host_api();
     try std.testing.expectEqual(@as(u32, 1), api.abi_version);
-    try std.testing.expectEqual(@as(u32, 800), api.struct_size);
+    try std.testing.expectEqual(@as(u32, 808), api.struct_size);
     try std.testing.expectEqual(&rt.HOST_API_TABLE, api);
 
     // 2. Engine user_data
@@ -1408,5 +1408,149 @@ test "RC3 P0+P1: get_host_api, user_data, alloc_string_utf8, trap_info, format_e
     try std.testing.expectEqual(@as(i32, 777), out_v.asI32());
     try std.testing.expect(!rt.tsfg_engine_get_last_trap_info(h, &tinfo));
 }
+
+const TestLogCapture = struct {
+    count: u32 = 0,
+    last_level: i32 = -1,
+    last_len: usize = 0,
+    last_buf: [256]u8 = [_]u8{0} ** 256,
+
+    fn onLog(
+        _: ?*anyopaque,
+        level: i32,
+        msg_utf8: [*]const u8,
+        byte_len: u32,
+        user_data: ?*anyopaque,
+    ) callconv(.c) void {
+        const self: *TestLogCapture = @ptrCast(@alignCast(user_data.?));
+        self.count += 1;
+        self.last_level = level;
+        const n = @min(@as(usize, byte_len), self.last_buf.len);
+        if (n > 0) @memcpy(self.last_buf[0..n], msg_utf8[0..n]);
+        self.last_len = n;
+    }
+};
+
+test "P2 1.3: TSFGDBG1 line tables, multi-frame VM backtrace, log callback, and engine stats" {
+    const alloc = std.testing.allocator;
+    const h = rt.tsfg_engine_create(4 * 1024 * 1024, 65536, 1).?;
+    defer rt.tsfg_engine_destroy(h);
+
+    // 1. Initial engine stats snapshot
+    var stats0 = core_rt.TsfgEngineStats{};
+    try std.testing.expect(rt.tsfg_engine_get_stats(h, &stats0));
+    try std.testing.expectEqual(@as(u32, 0), stats0.loaded_module_count);
+    try std.testing.expectEqual(@as(u64, 0), stats0.total_fuel_consumed);
+
+    // 2. Encode v3 module WITH trailing TSFGDBG1 debug line table & 2-frame call chain (`outer` -> `inner`)
+    const msg_u16 = [_]u16{ 'h', 'e', 'l', 'l', 'o', '-', 'l', 'o', 'g' };
+    const bc_dbg = try bytecode.encodeModule(alloc, .{
+        .module_id = [_]u8{0x71} ** 32,
+        .abi_hash = [_]u8{0x72} ** 32,
+        .static_schema_hash = [_]u8{0x73} ** 32,
+        .code_version = 1,
+        .const_pool_str = &.{&msg_u16},
+        .debug_files = &.{"src/diag_demo.ts"},
+        .force_v3 = true,
+        .functions = &.{
+            .{
+                .function_id = [_]u8{0x81} ** 32,
+                .param_count = 2,
+                .reg_count = 4,
+                .is_exported = false,
+                .name = "inner",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .const_str, .dst = 2, .imm32 = 0 },
+                    .{ .op = .console_log, .a = 2, .imm32 = 1 }, // warn
+                    .{ .op = .div_i32, .dst = 3, .a = 0, .b = 1 }, // PC 3 -> line 12, col 10
+                    .{ .op = .ret, .a = 3 },
+                },
+                .debug_lines = &.{
+                    .{ .pc = 0, .file_id = 0, .line = 10, .column = 1 },
+                    .{ .pc = 2, .file_id = 0, .line = 11, .column = 3 },
+                    .{ .pc = 3, .file_id = 0, .line = 12, .column = 10 },
+                },
+            },
+            .{
+                .function_id = [_]u8{0x82} ** 32,
+                .param_count = 1,
+                .reg_count = 4,
+                .is_exported = true,
+                .name = "outer",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .mov, .dst = 1, .a = 0 },
+                    .{ .op = .const_i32, .dst = 2, .imm32 = 0 },
+                    .{ .op = .call_direct, .dst = 3, .a = 1, .b = 2, .imm32 = 0 }, // PC 3 -> line 25, col 10
+                    .{ .op = .ret, .a = 3 },
+                },
+                .debug_lines = &.{
+                    .{ .pc = 0, .file_id = 0, .line = 24, .column = 1 },
+                    .{ .pc = 3, .file_id = 0, .line = 25, .column = 10 },
+                },
+            },
+        },
+    });
+    defer alloc.free(bc_dbg);
+
+    // Register log callback and load module
+    var cap = TestLogCapture{};
+    rt.tsfg_engine_set_log_callback(h, &TestLogCapture.onLog, &cap);
+
+    const mod = rt.tsfg_engine_load_module(h, bc_dbg.ptr, bc_dbg.len).?;
+    defer rt.tsfg_engine_unload_module(h, mod);
+
+    var stats1 = core_rt.TsfgEngineStats{};
+    try std.testing.expect(rt.tsfg_engine_get_stats(h, &stats1));
+    try std.testing.expectEqual(@as(u32, 1), stats1.loaded_module_count);
+
+    // Call outer(42) -> logs "hello-log" at level 1 (warn), then traps div-by-zero in inner!
+    const arg0 = TsfgVal.fromI32(42);
+    var out_v = TsfgVal.undef();
+    try std.testing.expectEqual(@as(i32, 2), rt.tsfg_module_call(mod, "outer", @ptrCast(&arg0), 1, &out_v));
+
+    // Verify log callback captured VM console.warn output
+    try std.testing.expectEqual(@as(u32, 1), cap.count);
+    try std.testing.expectEqual(@as(i32, 1), cap.last_level);
+    try std.testing.expectEqualStrings("hello-log", cap.last_buf[0..cap.last_len]);
+
+    // Verify AOT/C-ABI tsfg_rt_console_write also routes through the same callback
+    rt.tsfg_rt_reset_call(h, 10_000, 32);
+    const s_obj = rt.tsfg_rt_alloc_string_utf8(h, "aot-msg".ptr, 7);
+    rt.tsfg_rt_console_write(h, s_obj, 2);
+    try std.testing.expectEqual(@as(u32, 2), cap.count);
+    try std.testing.expectEqual(@as(i32, 2), cap.last_level);
+    try std.testing.expectEqualStrings("aot-msg", cap.last_buf[0..cap.last_len]);
+
+    // Re-trigger trap and verify TsfgTrapInfo has real file, line, column, and 2-frame backtrace
+    try std.testing.expectEqual(@as(i32, 2), rt.tsfg_module_call(mod, "outer", @ptrCast(&arg0), 1, &out_v));
+    var tinfo = core_rt.TsfgTrapInfo{};
+    try std.testing.expect(rt.tsfg_engine_get_last_trap_info(h, &tinfo));
+    try std.testing.expectEqual(TRAP_DIVIDE_ZERO, tinfo.trap_code);
+    try std.testing.expectEqual(@as(u32, 12), tinfo.line);
+    try std.testing.expectEqual(@as(u32, 10), tinfo.column);
+    try std.testing.expectEqualStrings("src/diag_demo.ts", std.mem.span(tinfo.file.?));
+    try std.testing.expectEqualStrings("inner", std.mem.span(tinfo.function_name.?));
+    try std.testing.expectEqual(@as(u32, 2), tinfo.frame_count);
+    try std.testing.expectEqualStrings("inner", std.mem.span(tinfo.frames[0].function_name.?));
+    try std.testing.expectEqualStrings("src/diag_demo.ts", std.mem.span(tinfo.frames[0].file.?));
+    try std.testing.expectEqual(@as(u32, 12), tinfo.frames[0].line);
+    try std.testing.expectEqual(@as(u32, 10), tinfo.frames[0].column);
+    try std.testing.expectEqual(@as(u32, 3), tinfo.frames[0].pc);
+    try std.testing.expectEqualStrings("outer", std.mem.span(tinfo.frames[1].function_name.?));
+    try std.testing.expectEqualStrings("src/diag_demo.ts", std.mem.span(tinfo.frames[1].file.?));
+    try std.testing.expectEqual(@as(u32, 25), tinfo.frames[1].line);
+    try std.testing.expectEqual(@as(u32, 10), tinfo.frames[1].column);
+    try std.testing.expectEqual(@as(u32, 3), tinfo.frames[1].pc);
+
+    // Verify stats reflect allocations, heap bytes, and fuel consumed
+    var stats2 = core_rt.TsfgEngineStats{};
+    try std.testing.expect(rt.tsfg_engine_get_stats(h, &stats2));
+    try std.testing.expect(stats2.gc_alloc_count > 0);
+    try std.testing.expect(stats2.gc_heap_bytes > 0);
+    try std.testing.expect(stats2.total_fuel_consumed >= 4);
+}
+
 
 

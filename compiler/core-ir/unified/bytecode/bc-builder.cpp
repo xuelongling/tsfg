@@ -141,6 +141,18 @@ uint32_t ModuleCompiler::internStr(const std::vector<uint16_t> &units) {
 
 uint32_t ModuleCompiler::internStrUtf8(llvm::StringRef s) { return internStr(utf8ToUtf16(s)); }
 
+uint16_t ModuleCompiler::internDebugFile(llvm::StringRef file) {
+  if (file.empty()) return 0xFFFF;
+  std::string key = file.str();
+  auto it = debugFileMap.find(key);
+  if (it != debugFileMap.end()) return it->second;
+  if (debugFiles.size() >= 65534u) return 0xFFFF;
+  uint16_t idx = static_cast<uint16_t>(debugFiles.size());
+  debugFiles.push_back(key);
+  debugFileMap[std::move(key)] = idx;
+  return idx;
+}
+
 void ModuleCompiler::buildTypeTable() {
   for (const auto &td : prog.types) {
     RawTypeEntry te;
@@ -212,6 +224,14 @@ FnCompiler::FnCompiler(ModuleCompiler &m, const HirFunction &f) : mc(m), fn(f) {
   out.sigHash = digestOrHash32(f.signatureHash.empty() ? f.signatureKey : f.signatureHash);
   out.effectHash = digestOrHash32(f.effectHash.empty() ? f.id + ":eff" : f.effectHash);
   out.captureLayoutHash = digestOrHash32(f.captureLayoutHash.empty() ? f.id + ":cap" : f.captureLayoutHash);
+  llvm::StringRef initFile = !f.span.file.empty() ? llvm::StringRef(f.span.file) : llvm::StringRef(mc.prog.rootFile);
+  if (!initFile.empty()) {
+    lastDebugFileId = mc.internDebugFile(initFile);
+    if (!f.span.file.empty() || f.span.end > f.span.start || f.span.startLine > 0 || f.span.startCol > 0) {
+      lastDebugLine = static_cast<uint32_t>(f.span.startLine >= 0 ? f.span.startLine + 1 : 0);
+      lastDebugCol = static_cast<uint32_t>(f.span.startCol >= 0 ? f.span.startCol + 1 : 0);
+    }
+  }
   scopes.emplace_back();
   spanScopes.emplace_back();
   byteViewScopes.emplace_back();
@@ -248,6 +268,21 @@ size_t FnCompiler::emit(uint8_t op, uint16_t dst, uint16_t a, uint16_t b, int32_
   ro.imm32 = imm32;
   ro.start = sp.start >= 0 ? static_cast<uint32_t>(sp.start) : 0;
   ro.end = (sp.end > sp.start) ? static_cast<uint32_t>(sp.end) : ro.start + 1;
+  if (!sp.file.empty() || sp.end > sp.start || sp.startLine > 0 || sp.startCol > 0) {
+    llvm::StringRef fileRef = !sp.file.empty()
+                                  ? llvm::StringRef(sp.file)
+                                  : (!fn.span.file.empty() ? llvm::StringRef(fn.span.file)
+                                                           : llvm::StringRef(mc.prog.rootFile));
+    uint16_t fid = mc.internDebugFile(fileRef);
+    if (fid != 0xFFFF) {
+      lastDebugFileId = fid;
+      lastDebugLine = static_cast<uint32_t>(sp.startLine >= 0 ? sp.startLine + 1 : 0);
+      lastDebugCol = static_cast<uint32_t>(sp.startCol >= 0 ? sp.startCol + 1 : 0);
+    }
+  }
+  ro.debugFileId = lastDebugFileId;
+  ro.debugLine = lastDebugLine;
+  ro.debugCol = lastDebugCol;
   size_t idx = out.ops.size();
   out.ops.push_back(ro);
   return idx;

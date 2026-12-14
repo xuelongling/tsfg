@@ -21,11 +21,15 @@ pub const TsfgScratchSpan = core_rt.ScratchSpan;
 pub const TsfgHotNativeFn = core_rt.TsfgHotNativeFn;
 pub const TsfgHotExportEntry = core_rt.TsfgHotExportEntry;
 pub const TsfgHotModuleDesc = core_rt.TsfgHotModuleDesc;
+pub const TsfgStackFrame = core_rt.TsfgStackFrame;
 pub const TsfgTrapInfo = core_rt.TsfgTrapInfo;
+pub const TsfgLogCallback = core_rt.TsfgLogCallback;
+pub const TsfgEngineStats = core_rt.TsfgEngineStats;
 pub const TsfgHostApi = core_rt.TsfgHostApi;
 pub const TSFG_LOAD_AUTO_INIT = core_rt.TSFG_LOAD_AUTO_INIT;
 pub const TSFG_HOT_MODULE_DESC_MAGIC = core_rt.TSFG_HOT_MODULE_DESC_MAGIC;
 pub const TSFG_HOT_MODULE_DESC_VERSION = core_rt.TSFG_HOT_MODULE_DESC_VERSION;
+pub const TSFG_MAX_TRAP_FRAMES = core_rt.TSFG_MAX_TRAP_FRAMES;
 
 const NativeLibSpinLock = struct {
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
@@ -69,6 +73,21 @@ pub const TRAP_REMAINDER_ZERO: i32 = 14;
 pub const TRAP_SHIFT_COUNT: i32 = 15;
 pub const TRAP_INVALID_UTF8: i32 = 16;
 
+pub const StoredTrapFrame = struct {
+    fn_buf: [128]u8 = [_]u8{0} ** 128,
+    file_buf: [256]u8 = [_]u8{0} ** 256,
+    line: u32 = 0,
+    column: u32 = 0,
+    pc: u32 = 0,
+};
+
+fn copyCStrBuf(dst: []u8, src: []const u8) usize {
+    const n = @min(src.len, dst.len - 1);
+    if (n > 0) @memcpy(dst[0..n], src[0..n]);
+    dst[n] = 0;
+    return n;
+}
+
 /// Persistent AOT execution context attached to `TsfgEngine`, with live GC root hook
 /// so AOT globals and active exception values survive moving young-gen GC cleanly!
 pub const AotExecState = struct {
@@ -88,7 +107,10 @@ pub const AotExecState = struct {
     last_trap_line: u32 = 0,
     last_trap_column: u32 = 0,
     last_trap_fn_buf: [128]u8 = [_]u8{0} ** 128,
+    last_trap_file_buf: [256]u8 = [_]u8{0} ** 256,
     last_trap_msg_buf: [256]u8 = [_]u8{0} ** 256,
+    last_trap_frame_count: u32 = 0,
+    last_trap_frames: [TSFG_MAX_TRAP_FRAMES]StoredTrapFrame = [_]StoredTrapFrame{.{}} ** TSFG_MAX_TRAP_FRAMES,
     active_fn_buf: [128]u8 = [_]u8{0} ** 128,
     active_fn_len: usize = 0,
     globals: std.ArrayListUnmanaged(TsfgVal) = .empty,
@@ -110,7 +132,72 @@ pub const AotExecState = struct {
         self.last_trap_line = 0;
         self.last_trap_column = 0;
         self.last_trap_fn_buf[0] = 0;
+        self.last_trap_file_buf[0] = 0;
         self.last_trap_msg_buf[0] = 0;
+        self.last_trap_frame_count = 0;
+    }
+
+    fn formatTrapMessage(self: *AotExecState) void {
+        const tname = std.mem.span(trapCodeNameC(self.last_trap_code));
+        const fn_slice = std.mem.sliceTo(&self.last_trap_fn_buf, 0);
+        const file_slice = std.mem.sliceTo(&self.last_trap_file_buf, 0);
+        const written = if (fn_slice.len > 0 and file_slice.len > 0 and self.last_trap_line > 0)
+            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s} in {s} ({s}:{d}:{d})", .{
+                tname, fn_slice, file_slice, self.last_trap_line, self.last_trap_column,
+            }) catch tname
+        else if (fn_slice.len > 0 and self.last_trap_line > 0)
+            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s} in {s} (line {d}:{d})", .{
+                tname, fn_slice, self.last_trap_line, self.last_trap_column,
+            }) catch tname
+        else if (fn_slice.len > 0 and self.last_trap_pc > 0)
+            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s} in {s} (pc={d})", .{ tname, fn_slice, self.last_trap_pc }) catch tname
+        else if (fn_slice.len > 0)
+            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s} in {s}", .{ tname, fn_slice }) catch tname
+        else if (self.last_trap_pc > 0)
+            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s} (pc={d})", .{ tname, self.last_trap_pc }) catch tname
+        else
+            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s}", .{tname}) catch tname;
+        const msg_len = @min(written.len, self.last_trap_msg_buf.len - 1);
+        self.last_trap_msg_buf[msg_len] = 0;
+    }
+
+    pub fn appendTrapFrame(
+        self: *AotExecState,
+        fn_name: []const u8,
+        file: []const u8,
+        line: u32,
+        column: u32,
+        pc: u32,
+    ) void {
+        if (self.last_trap_frame_count >= TSFG_MAX_TRAP_FRAMES) return;
+        const idx: usize = self.last_trap_frame_count;
+        var slot = &self.last_trap_frames[idx];
+        _ = copyCStrBuf(&slot.fn_buf, fn_name);
+        _ = copyCStrBuf(&slot.file_buf, file);
+        slot.line = line;
+        slot.column = column;
+        slot.pc = pc;
+        self.last_trap_frame_count += 1;
+    }
+
+    pub fn recordTrapInfoWithFile(
+        self: *AotExecState,
+        code: i32,
+        pc: u32,
+        line: u32,
+        column: u32,
+        file: []const u8,
+        fn_name: []const u8,
+    ) void {
+        if (code == TRAP_NONE) return;
+        self.has_last_trap = true;
+        self.last_trap_code = code;
+        self.last_trap_pc = pc;
+        self.last_trap_line = line;
+        self.last_trap_column = column;
+        _ = copyCStrBuf(&self.last_trap_fn_buf, fn_name);
+        _ = copyCStrBuf(&self.last_trap_file_buf, file);
+        self.formatTrapMessage();
     }
 
     pub fn recordTrapInfo(
@@ -121,28 +208,7 @@ pub const AotExecState = struct {
         column: u32,
         fn_name: []const u8,
     ) void {
-        if (code == TRAP_NONE) return;
-        self.has_last_trap = true;
-        self.last_trap_code = code;
-        self.last_trap_pc = pc;
-        self.last_trap_line = line;
-        self.last_trap_column = column;
-
-        const fn_copy_len = @min(fn_name.len, self.last_trap_fn_buf.len - 1);
-        if (fn_copy_len > 0) @memcpy(self.last_trap_fn_buf[0..fn_copy_len], fn_name[0..fn_copy_len]);
-        self.last_trap_fn_buf[fn_copy_len] = 0;
-
-        const tname = std.mem.span(trapCodeNameC(code));
-        const written = if (fn_copy_len > 0 and pc > 0)
-            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s} in {s} (pc={d})", .{ tname, fn_name[0..fn_copy_len], pc }) catch tname
-        else if (fn_copy_len > 0)
-            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s} in {s}", .{ tname, fn_name[0..fn_copy_len] }) catch tname
-        else if (pc > 0)
-            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s} (pc={d})", .{ tname, pc }) catch tname
-        else
-            std.fmt.bufPrint(&self.last_trap_msg_buf, "{s}", .{tname}) catch tname;
-        const msg_len = @min(written.len, self.last_trap_msg_buf.len - 1);
-        self.last_trap_msg_buf[msg_len] = 0;
+        self.recordTrapInfoWithFile(code, pc, line, column, "", fn_name);
     }
 
     pub fn setTrap(self: *AotExecState, code: i32) void {
@@ -204,6 +270,7 @@ pub const TsfgModule = struct {
 pub const TsfgEngine = struct {
     allocator: std.mem.Allocator,
     user_data: ?*anyopaque = null,
+    loaded_module_count: u32 = 0,
     rt: *core_rt.R06Runtime,
     hot: hot_reload.HotReloadRuntime,
     aot: AotExecState = .{},
@@ -250,6 +317,7 @@ pub const TsfgEngine = struct {
             .worker_threads = if (worker_threads == 0) 1 else worker_threads,
             .gpu_device = null,
         };
+        eng.rt.log_engine_handle = eng;
         eng.hot.setEngineHandle(eng);
         eng.hot.setHostApi(&rt_facade.HOST_API_TABLE);
         eng.hot.setAotCurDepthPtr(&eng.aot.cur_depth);
@@ -356,6 +424,7 @@ pub const TsfgEngine = struct {
             self.aot.trap_code = TRAP_NONE;
             self.aot.has_exc = false;
             self.aot.exc_val = TsfgVal.undef();
+            self.aot.clearLastTrapInfo();
         }
         const out = inst.callFunction(mod.functions[fn_idx].function_id, args[0..@min(pc, 2)], limits, null);
         self.aot.fuel = out.fuel_remaining;
@@ -367,7 +436,9 @@ pub const TsfgEngine = struct {
                 return .{ .status = @intFromEnum(out.status), .value = 0 };
             },
             .trap, .execution_abort => {
-                self.aot.setTrap(mapTrapNameToCode(out.code, TRAP_INVALID_HANDLE));
+                const tc = mapTrapNameToCode(out.code, TRAP_INVALID_HANDLE);
+                recordVmTrapOutcome(&self.aot, &mod, fn_idx, &out, tc);
+                self.aot.setTrap(tc);
                 return .{ .status = @intFromEnum(out.status), .value = 0 };
             },
             .invalid_request => return .{ .status = @intFromEnum(out.status), .value = 0 },
@@ -481,6 +552,81 @@ pub fn setCallBudget(handle: ?*anyopaque, fuel: u64, max_depth: u32) void {
     }
 }
 
+pub fn setLogCallback(handle: ?*anyopaque, callback: ?TsfgLogCallback, user_data: ?*anyopaque) void {
+    const eng = unwrapEngine(handle) orelse return;
+    eng.rt.log_callback = callback;
+    eng.rt.log_user_data = user_data;
+    eng.rt.log_engine_handle = eng;
+}
+
+pub fn getStats(handle: ?*anyopaque, out_stats: ?*TsfgEngineStats) bool {
+    const dst = out_stats orelse return false;
+    dst.* = .{};
+    const eng = unwrapEngine(handle) orelse return false;
+    dst.gc_alloc_count = eng.rt.gc.next_id -| 1;
+    dst.gc_heap_bytes = eng.rt.gc.stats.live_bytes;
+    dst.gc_collection_count = eng.rt.gc.stats.minor_collections + eng.rt.gc.stats.major_collections;
+    dst.scratch_peak_bytes = eng.rt.arena.peakBytes();
+    dst.loaded_module_count = eng.loaded_module_count +| @as(u32, @intCast(eng.vm_modules.items.len));
+    dst.total_fuel_consumed = eng.rt.total_fuel_consumed;
+    return true;
+}
+
+pub fn recordAotFrame(
+    handle: ?*anyopaque,
+    file_raw: ?[*:0]const u8,
+    line: u32,
+    column: u32,
+    fn_name_raw: ?[*:0]const u8,
+) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code == TRAP_NONE) return;
+    const file_slice: []const u8 = if (file_raw) |p| std.mem.span(p) else "";
+    const fn_slice: []const u8 = if (fn_name_raw) |p| std.mem.span(p) else "";
+    if (eng.aot.last_trap_frame_count == 0) {
+        eng.aot.recordTrapInfoWithFile(eng.aot.trap_code, 0, line, column, file_slice, fn_slice);
+    }
+    eng.aot.appendTrapFrame(fn_slice, file_slice, line, column, 0);
+}
+
+fn recordVmTrapOutcome(
+    aot_state: *AotExecState,
+    default_mod: *const bytecode.VerifiedModule,
+    entry_fn_idx: u32,
+    out: *const vm.ExecutionOutcome,
+    trap_code: i32,
+) void {
+    const had_inner_frames = aot_state.last_trap_frame_count > 0;
+    if (!had_inner_frames) {
+        const top_fn_idx = if (out.fail_fn_idx < default_mod.functions.len) out.fail_fn_idx else entry_fn_idx;
+        const top_mod: *const bytecode.VerifiedModule = if (out.trap_frame_count > 0 and out.trap_frames[0].mod != null)
+            out.trap_frames[0].mod.?
+        else
+            default_mod;
+        const top_fn_name: []const u8 = if (top_fn_idx < top_mod.functions.len and top_mod.functions[top_fn_idx].name.len > 0)
+            top_mod.functions[top_fn_idx].name
+        else if (entry_fn_idx < default_mod.functions.len)
+            default_mod.functions[entry_fn_idx].name
+        else
+            "";
+        if (top_mod.lookupDebugLoc(top_fn_idx, out.fail_pc)) |loc| {
+            aot_state.recordTrapInfoWithFile(trap_code, out.fail_pc, loc.line, loc.column, loc.file, top_fn_name);
+        } else {
+            aot_state.recordTrapInfoWithFile(trap_code, out.fail_pc, 0, 0, "", top_fn_name);
+        }
+    }
+    for (0..out.trap_frame_count) |fi| {
+        const tf = out.trap_frames[fi];
+        const fmod = tf.mod orelse default_mod;
+        const fname: []const u8 = if (tf.fn_idx < fmod.functions.len) fmod.functions[tf.fn_idx].name else "";
+        if (fmod.lookupDebugLoc(tf.fn_idx, tf.pc)) |loc| {
+            aot_state.appendTrapFrame(fname, loc.file, loc.line, loc.column, tf.pc);
+        } else {
+            aot_state.appendTrapFrame(fname, "", 0, 0, tf.pc);
+        }
+    }
+}
+
 pub fn getLastTrapInfo(handle: ?*anyopaque, out_info: ?*TsfgTrapInfo) bool {
     const dst = out_info orelse return false;
     dst.* = .{};
@@ -493,6 +639,19 @@ pub fn getLastTrapInfo(handle: ?*anyopaque, out_info: ?*TsfgTrapInfo) bool {
     dst.trap_name = trapCodeNameC(eng.aot.last_trap_code);
     dst.function_name = @ptrCast(&eng.aot.last_trap_fn_buf[0]);
     @memcpy(&dst.message, &eng.aot.last_trap_msg_buf);
+    dst.file = @ptrCast(&eng.aot.last_trap_file_buf[0]);
+    const fc = @min(eng.aot.last_trap_frame_count, @as(u32, @intCast(TSFG_MAX_TRAP_FRAMES)));
+    dst.frame_count = fc;
+    for (0..fc) |i| {
+        dst.frames[i] = .{
+            .function_name = @ptrCast(&eng.aot.last_trap_frames[i].fn_buf[0]),
+            .file = @ptrCast(&eng.aot.last_trap_frames[i].file_buf[0]),
+            .line = eng.aot.last_trap_frames[i].line,
+            .column = eng.aot.last_trap_frames[i].column,
+            .pc = eng.aot.last_trap_frames[i].pc,
+            .reserved = 0,
+        };
+    }
     return true;
 }
 
@@ -1105,11 +1264,7 @@ fn invokeModuleFn(
         },
         .trap, .execution_abort => {
             const tc = mapTrapNameToCode(out.code, TRAP_INVALID_HANDLE);
-            const trap_fn_name: []const u8 = if (out.fail_fn_idx < vm_mod.functions.len and vm_mod.functions[out.fail_fn_idx].name.len > 0)
-                vm_mod.functions[out.fail_fn_idx].name
-            else
-                vm_mod.functions[fn_idx].name;
-            eng.aot.recordTrapInfo(tc, out.fail_pc, 0, 0, trap_fn_name);
+            recordVmTrapOutcome(&eng.aot, vm_mod, fn_idx, &out, tc);
             eng.aot.setTrap(tc);
             return @intFromEnum(out.status);
         },
@@ -1209,6 +1364,7 @@ pub fn loadModuleEx(
         .mod = mod_ptr,
         .inst = inst,
     };
+    eng.loaded_module_count +|= 1;
     if ((flags & TSFG_LOAD_AUTO_INIT) != 0) {
         if (moduleRunInit(handle, mh) != 0) {
             unloadModule(handle, mh);
@@ -1319,6 +1475,7 @@ pub fn loadHotLibraryEx(
         }
     }
 
+    eng.loaded_module_count +|= 1;
     if ((flags & TSFG_LOAD_AUTO_INIT) != 0) {
         if (moduleRunInit(handle, mh) != 0) {
             unloadModule(handle, mh);
@@ -1336,6 +1493,7 @@ pub fn unloadModule(handle: ?*anyopaque, mod_handle: ?*anyopaque) void {
     const eng = unwrapEngine(handle) orelse return;
     const raw_m = mod_handle orelse return;
     const mh: *TsfgModule = @ptrCast(@alignCast(raw_m));
+    eng.loaded_module_count -|= 1;
 
     switch (mh.kind) {
         .vm_bytecode => {

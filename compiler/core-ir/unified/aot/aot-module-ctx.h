@@ -136,10 +136,13 @@ struct FnLowerer {
   mlir::func::FuncOp funcOp;
   mlir::Block *entryBlk = nullptr;
   mlir::Block *exitBlk = nullptr;
+  mlir::Block *trapExitBlk = nullptr;
 
   mlir::Value engArg;
   mlir::Value envArg;        // ptr (TsfgRt)
   mlir::Value outValPtr;     // ptr to TsfgVal (TsfgRt)
+  mlir::Value curLineAlloca; // ptr to i32 (1-based source line for trap diagnostics)
+  mlir::Value curColAlloca;  // ptr to i32 (1-based source column for trap diagnostics)
   LocalSlot envArgLocal;     // GC-rooted frame_mem slot 0 (TsfgRt)
   LocalSlot ownEnvLocal;     // GC-rooted frame_mem slot 1 (TsfgRt)
   mlir::Value shadowFramePtr;
@@ -215,6 +218,7 @@ struct FnLowerer {
   bool hasSpansAbove(size_t targetDepth) const;
   void emitReleaseSpansList(const std::vector<LocalSlot> &slots, bool clearAfter);
   void emitReleaseSpansDownTo(size_t targetDepth);
+  void setCurrentDebugLoc(const HirSpan &sp);
   void emitSafepoint();
   void emitFuelCheck(int32_t eventKind);
   void emitCheckTrapOrExc();

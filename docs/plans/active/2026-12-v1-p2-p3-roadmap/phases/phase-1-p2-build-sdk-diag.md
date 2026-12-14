@@ -17,12 +17,12 @@
 - [x] **标准校验与审计**：发布流程统一生成 `SHA256SUMS.txt`；更新 `tooling/tsfgc/cmd-release-audit.zig` 分别审计轻量包与 AOT 扩展包（0 Node、0 `.mjs`、ISA 合规、原生构建描述完整）。
 
 ### 1.3 调试行表、栈回溯、日志路由与指标快照
-- [ ] **源码行号表**（`typescript/tsc/internal/tsfg/` + `compiler/core-ir/` + `runtime/tsfg-bytecode.zig`）：
+- [x] **源码行号表**（`typescript/tsc/internal/tsfg/` + `compiler/core-ir/` + `runtime/tsfg-bytecode.zig`）：
   - 在 Core IR 传递源码 `file_id/line/col`；
-  - `TSFGR05B` 尾部新增可选调试段（向后兼容 v3）；
-  - VM 触发 trap 时按 `pc` 二分查表填充 `TsfgTrapInfo` 的 `file`、`line`、`column` 与调用栈帧；AOT 在 trap 路径填充函数名与源码位置。
-- [ ] **日志回调与引擎指标**（`include/tsfg_runtime.h` + `runtime/c-abi/engine.zig`）：
-  - 新增 `tsfg_engine_set_log_callback`（接管 `tsfg_rt_console_write` 输出，未设置时保留默认 stdout/stderr 行为）；
+  - `TSFGR05B` 尾部新增可选调试段（`"TSFGDBG1"`，向后兼容 v3）；
+  - VM 触发 trap 时按 `pc` 二分查表填充 `TsfgTrapInfo` 的 `file`、`line`、`column` 与调用栈帧（最多 8 层 `TsfgStackFrame`）；AOT 在冷 trap 路径填充函数名与源码位置。
+- [x] **日志回调与引擎指标**（`include/tsfg_runtime.h` + `runtime/c-abi/engine.zig`）：
+  - 新增 `tsfg_engine_set_log_callback`（接管 `tsfg_rt_console_write` 与 VM `console_log` 输出，未设置时保留默认 stdout/stderr 行为）；
   - 新增 `tsfg_engine_get_stats` 返回 `TsfgEngineStats`（GC 分配次数、堆占用、回收次数、Scratch 峰值、模块数、总燃料消耗）。
 
 ## 验收标准

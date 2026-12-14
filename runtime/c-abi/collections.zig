@@ -491,12 +491,11 @@ pub fn console_write(handle: ?*anyopaque, str_raw: ?*anyopaque, level: i32) void
     if (eng.aot.trap_code != TRAP_NONE) return;
     if (unwrapObj(str_raw)) |obj| {
         if (obj.kind == .string_obj) {
-            platform.writeConsole(level, obj.bytes);
-            platform.writeConsole(level, "\n");
+            eng.rt.writeLog(level, obj.bytes);
             return;
         }
     }
-    platform.writeConsole(level, "\n");
+    eng.rt.writeLog(level, "");
 }
 
 pub fn string_to_strict_view(handle: ?*anyopaque, str_raw: ?*anyopaque, out_view: ?*TsfgStringView) i32 {

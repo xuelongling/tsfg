@@ -386,6 +386,21 @@ comptime {
     if (@sizeOf(DecodedOp) != 16) @compileError("DecodedOp must be compact 16 bytes");
 }
 
+pub const DEBUG_MAGIC = "TSFGDBG1";
+
+pub const DebugLineEntry = struct {
+    pc: u32,
+    file_id: u16,
+    line: u32,
+    column: u32,
+};
+
+pub const DebugLoc = struct {
+    file: []const u8,
+    line: u32,
+    column: u32,
+};
+
 pub const SourceSpan = struct {
     start: u32,
     end: u32,
@@ -426,6 +441,8 @@ pub const VerifiedFunction = struct {
     cold_spans: []SourceSpan,
     /// Cold side table: exception handlers (catch/finally ranges in unfused PC space)
     handlers: []ExceptionHandler,
+    /// Optional trailing v3 debug line table entries sorted by strictly ascending `pc`
+    debug_lines: []DebugLineEntry = &.{},
     /// Count of superinstructions fused in this function
     fused_count: u32 = 0,
 };
@@ -442,6 +459,7 @@ pub const VerifiedModule = struct {
     const_pool_f64: []u64,
     const_pool_str: [][]u16,
     type_table: []TypeEntry = &.{},
+    debug_files: [][]u8 = &.{},
     functions: []VerifiedFunction,
     raw_bytes: []u8,
     predecode_stats: predecode.PredecodeMemoryStats = .{},
@@ -453,8 +471,13 @@ pub const VerifiedModule = struct {
             self.allocator.free(f.unfused_ops);
             self.allocator.free(f.cold_spans);
             self.allocator.free(f.handlers);
+            if (f.debug_lines.len > 0) self.allocator.free(f.debug_lines);
         }
         self.allocator.free(self.functions);
+        for (self.debug_files) |df| {
+            if (df.len > 0) self.allocator.free(df);
+        }
+        if (self.debug_files.len > 0) self.allocator.free(self.debug_files);
         for (self.type_table) |t| {
             if (t.vtable_fn_indices.len > 0) self.allocator.free(t.vtable_fn_indices);
         }
@@ -465,6 +488,30 @@ pub const VerifiedModule = struct {
         self.allocator.free(self.const_pool_str);
         self.allocator.free(self.raw_bytes);
         self.* = undefined;
+    }
+
+    pub fn lookupDebugLoc(self: *const VerifiedModule, fn_idx: u32, pc: u32) ?DebugLoc {
+        if (fn_idx >= self.functions.len) return null;
+        const lines = self.functions[fn_idx].debug_lines;
+        if (lines.len == 0) return null;
+        var lo: usize = 0;
+        var hi: usize = lines.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (lines[mid].pc <= pc) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo == 0) return null;
+        const e = lines[lo - 1];
+        const file_slice: []const u8 = if (e.file_id < self.debug_files.len) self.debug_files[e.file_id] else "";
+        return .{
+            .file = file_slice,
+            .line = e.line,
+            .column = e.column,
+        };
     }
 
     pub fn findFunctionIndex(self: *const VerifiedModule, function_id: [32]u8) ?u32 {
@@ -529,6 +576,7 @@ pub const RawFnSpec = struct {
     capture_layout_hash: [32]u8 = [_]u8{0} ** 32,
     ops: []const RawOpSpec,
     handlers: []const ExceptionHandler = &.{},
+    debug_lines: []const DebugLineEntry = &.{},
 };
 
 pub const RawModuleSpec = struct {
@@ -541,6 +589,7 @@ pub const RawModuleSpec = struct {
     const_pool_f64: []const u64 = &.{},
     const_pool_str: []const []const u16 = &.{},
     type_table: []const RawTypeSpec = &.{},
+    debug_files: []const []const u8 = &.{},
     functions: []const RawFnSpec,
     force_v3: bool = false,
 };

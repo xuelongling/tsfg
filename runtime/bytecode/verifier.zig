@@ -628,6 +628,75 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         parsed_fns += 1;
     }
 
+    var debug_files: [][]u8 = &.{};
+    var parsed_dbg_files: usize = 0;
+    errdefer {
+        for (debug_files[0..parsed_dbg_files]) |df| {
+            if (df.len > 0) allocator.free(df);
+        }
+        if (debug_files.len > 0) allocator.free(debug_files);
+        for (functions[0..parsed_fns]) |f| {
+            if (f.debug_lines.len > 0) allocator.free(f.debug_lines);
+        }
+    }
+
+    if (ver >= VERSION_V3 and cur.pos < bytes.len) {
+        const rem = bytes.len - cur.pos;
+        if (rem < 8) return error.TrailingBytes;
+        const dbg_magic = try cur.take(8);
+        if (!std.mem.eql(u8, dbg_magic, bc.DEBUG_MAGIC)) return error.TrailingBytes;
+
+        const file_count = try cur.readInt(u16);
+        if (file_count > 0) {
+            debug_files = allocator.alloc([]u8, file_count) catch return error.OutOfMemory;
+            for (0..file_count) |fi_idx| {
+                const flen = try cur.readInt(u16);
+                const fbytes = try cur.take(flen);
+                debug_files[fi_idx] = if (flen > 0)
+                    (allocator.dupe(u8, fbytes) catch return error.OutOfMemory)
+                else
+                    &.{};
+                parsed_dbg_files += 1;
+            }
+        }
+        const dbg_fn_count = try cur.readInt(u16);
+        if (dbg_fn_count != functions.len) return error.InvalidFunctionCount;
+        for (0..dbg_fn_count) |fi_idx| {
+            const entry_count = try cur.readInt(u32);
+            if (entry_count > functions[fi_idx].unfused_ops.len) return error.InvalidOpCount;
+            if (entry_count > 0) {
+                const lines = allocator.alloc(bc.DebugLineEntry, entry_count) catch return error.OutOfMemory;
+                var prev_pc: u32 = 0;
+                for (0..entry_count) |ei| {
+                    const entry_pc = try cur.readInt(u32);
+                    const file_id = try cur.readInt(u16);
+                    const line = try cur.readInt(u32);
+                    const column = try cur.readInt(u32);
+                    if (entry_pc >= functions[fi_idx].unfused_ops.len) {
+                        allocator.free(lines);
+                        return error.InvalidOpCount;
+                    }
+                    if (ei > 0 and entry_pc <= prev_pc) {
+                        allocator.free(lines);
+                        return error.InvalidOpCount;
+                    }
+                    if (file_id >= file_count and file_count > 0) {
+                        allocator.free(lines);
+                        return error.InvalidOpCount;
+                    }
+                    prev_pc = entry_pc;
+                    lines[ei] = .{
+                        .pc = entry_pc,
+                        .file_id = file_id,
+                        .line = line,
+                        .column = column,
+                    };
+                }
+                functions[fi_idx].debug_lines = lines;
+            }
+        }
+    }
+
     if (cur.pos != bytes.len) return error.TrailingBytes;
 
     // Cross-function call arity verification
@@ -653,6 +722,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
         .const_pool_f64 = f64_pool,
         .const_pool_str = str_pool,
         .type_table = type_table,
+        .debug_files = debug_files,
         .functions = functions,
         .raw_bytes = raw_copy,
         .predecode_stats = mod_predecode_stats,

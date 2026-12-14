@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const gc_mod = @import("gen-gc.zig");
+const platform = @import("tsfg-platform.zig");
 const profiler = @import("tsfg-profiler.zig");
 pub const values = @import("core/values.zig");
 pub const numeric_ops = @import("core/numeric-ops.zig");
@@ -67,10 +68,14 @@ pub const TSFG_HOST_API_ABI_VERSION = values.TSFG_HOST_API_ABI_VERSION;
 pub const TSFG_LOAD_AUTO_INIT = values.TSFG_LOAD_AUTO_INIT;
 pub const TSFG_HOT_MODULE_DESC_MAGIC = values.TSFG_HOT_MODULE_DESC_MAGIC;
 pub const TSFG_HOT_MODULE_DESC_VERSION = values.TSFG_HOT_MODULE_DESC_VERSION;
+pub const TSFG_MAX_TRAP_FRAMES = values.TSFG_MAX_TRAP_FRAMES;
 pub const TsfgHotNativeFn = values.TsfgHotNativeFn;
 pub const TsfgHotExportEntry = values.TsfgHotExportEntry;
 pub const TsfgHotModuleDesc = values.TsfgHotModuleDesc;
+pub const TsfgStackFrame = values.TsfgStackFrame;
 pub const TsfgTrapInfo = values.TsfgTrapInfo;
+pub const TsfgLogCallback = values.TsfgLogCallback;
+pub const TsfgEngineStats = values.TsfgEngineStats;
 pub const TsfgHostApi = values.TsfgHostApi;
 pub const BoundaryStatus = values.BoundaryStatus;
 pub const BoundaryResult = values.BoundaryResult;
@@ -85,6 +90,8 @@ pub const stringDecodeU16Alloc = string_ops.stringDecodeU16Alloc;
 pub const stringToLossyUtf8Alloc = string_ops.stringToLossyUtf8Alloc;
 pub const stringCopyUtf8Lossy = string_ops.stringCopyUtf8Lossy;
 
+const EMPTY_LOG_STR: [1]u8 = .{0};
+
 pub const R06Runtime = struct {
     allocator: std.mem.Allocator,
     gc: GenGc,
@@ -95,6 +102,10 @@ pub const R06Runtime = struct {
     capabilities: CapabilityTable,
     modules: ModuleRegistry,
     trace: profiler.TraceRecorder,
+    log_callback: ?TsfgLogCallback = null,
+    log_user_data: ?*anyopaque = null,
+    log_engine_handle: ?*anyopaque = null,
+    total_fuel_consumed: u64 = 0,
 
     pub fn create(allocator: std.mem.Allocator, max_heap_bytes: usize, arena_bytes: usize) RuntimeError!*R06Runtime {
         const rt = allocator.create(R06Runtime) catch return error.OutOfMemory;
@@ -135,6 +146,17 @@ pub const R06Runtime = struct {
         self.gc.deinit();
         self.trace.deinit();
         self.allocator.destroy(self);
+    }
+
+    pub fn writeLog(self: *const R06Runtime, level: i32, bytes: []const u8) void {
+        if (self.log_callback) |cb| {
+            const ptr: [*]const u8 = if (bytes.len > 0) bytes.ptr else &EMPTY_LOG_STR;
+            const len_u32: u32 = @intCast(@min(bytes.len, @as(usize, std.math.maxInt(u32))));
+            cb(self.log_engine_handle, level, ptr, len_u32, self.log_user_data);
+            return;
+        }
+        if (bytes.len > 0) platform.writeConsole(level, bytes);
+        platform.writeConsole(level, "\n");
     }
 
     pub inline fn activeArena(self: *R06Runtime) *ValueArena {

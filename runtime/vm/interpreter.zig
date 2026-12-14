@@ -48,6 +48,8 @@ pub const VmInstance = struct {
     depth: u32 = 0,
     call_stack_len: usize = 0,
     call_stack: [64]u32 = [_]u32{0} ** 64,
+    call_stack_pcs: [64]u32 = [_]u32{0} ** 64,
+    call_stack_mods: [64]?*const bc.VerifiedModule = [_]?*const bc.VerifiedModule{null} ** 64,
     alloc_counter: u32 = 0,
 
     // Contiguous register stack (zero per-call heap allocation) + rare overflow chain
@@ -93,6 +95,7 @@ pub const VmInstance = struct {
     fail_outcome: ExecutionOutcome = .{ .status = .ok },
     cur_pc: u32 = 0,
     cur_fn_idx: u32 = 0xFFFF_FFFF,
+    cur_mod: ?*const bc.VerifiedModule = null,
 
     pub fn create(
         rt: *rt_mod.R06Runtime,
@@ -554,6 +557,35 @@ pub const VmInstance = struct {
         return v.asF64();
     }
 
+    fn captureTrapFrames(self: *const VmInstance, outcome: *ExecutionOutcome) void {
+        var count: usize = 0;
+        const max_f = outcome.trap_frames.len;
+        const top_matches_cur = self.call_stack_len > 0 and self.call_stack[self.call_stack_len - 1] == self.cur_fn_idx;
+        if (self.cur_fn_idx != 0xFFFF_FFFF and count < max_f) {
+            const top_mod = if (top_matches_cur and self.call_stack_mods[self.call_stack_len - 1] != null)
+                self.call_stack_mods[self.call_stack_len - 1]
+            else
+                (self.cur_mod orelse self.mod);
+            outcome.trap_frames[count] = .{
+                .fn_idx = self.cur_fn_idx,
+                .pc = self.cur_pc,
+                .mod = top_mod,
+            };
+            count += 1;
+        }
+        var idx: usize = if (top_matches_cur) self.call_stack_len - 1 else self.call_stack_len;
+        while (idx > 0 and count < max_f) {
+            idx -= 1;
+            outcome.trap_frames[count] = .{
+                .fn_idx = self.call_stack[idx],
+                .pc = self.call_stack_pcs[idx],
+                .mod = self.call_stack_mods[idx] orelse self.mod,
+            };
+            count += 1;
+        }
+        outcome.trap_frame_count = @intCast(count);
+    }
+
     pub fn setTrap(self: *VmInstance, code: []const u8, rule: []const u8, span: bc.SourceSpan) void {
         if (!self.failed) {
             self.failed = true;
@@ -569,6 +601,7 @@ pub const VmInstance = struct {
                 .fuel_consumed = self.fuel_consumed,
                 .instructions_executed = self.phys_ops,
             };
+            self.captureTrapFrames(&self.fail_outcome);
         }
     }
 
@@ -586,6 +619,7 @@ pub const VmInstance = struct {
                 .fuel_consumed = self.fuel_consumed,
                 .instructions_executed = self.phys_ops,
             };
+            self.captureTrapFrames(&self.fail_outcome);
         }
     }
 
@@ -646,11 +680,17 @@ pub const VmInstance = struct {
     pub fn execFunctionInModule(self: *VmInstance, active_mod: *const bc.VerifiedModule, fn_idx: u32, args: []const TypedVal) TypedVal {
         const saved_fn_idx = self.cur_fn_idx;
         const saved_pc = self.cur_pc;
+        const saved_mod = self.cur_mod;
+        if (self.call_stack_len > 0 and self.call_stack_len <= self.call_stack_pcs.len) {
+            self.call_stack_pcs[self.call_stack_len - 1] = saved_pc;
+        }
         self.cur_fn_idx = fn_idx;
         self.cur_pc = 0;
+        self.cur_mod = active_mod;
         defer {
             self.cur_fn_idx = saved_fn_idx;
             self.cur_pc = saved_pc;
+            self.cur_mod = saved_mod;
         }
         const func = &active_mod.functions[fn_idx];
         const entry_span = func.cold_spans[0];
@@ -658,11 +698,14 @@ pub const VmInstance = struct {
             self.setTrap("r01-t-depth", "r01-depth", entry_span);
             return TypedVal.undef();
         }
-        if (self.call_stack_len < self.call_stack.len) {
+        const pushed_call_stack = self.call_stack_len < self.call_stack.len;
+        if (pushed_call_stack) {
             self.call_stack[self.call_stack_len] = fn_idx;
+            self.call_stack_pcs[self.call_stack_len] = 0;
+            self.call_stack_mods[self.call_stack_len] = active_mod;
             self.call_stack_len += 1;
         }
-        defer if (self.call_stack_len > 0) {
+        defer if (pushed_call_stack and self.call_stack_len > 0) {
             self.call_stack_len -= 1;
         };
         self.depth += 1;
@@ -755,6 +798,7 @@ pub const VmInstance = struct {
                     }
                     self.fuel -= 1;
                     self.fuel_consumed += 1;
+                    self.rt.total_fuel_consumed +|= 1;
                     pc += 1;
                 },
                 .br => {
@@ -1072,6 +1116,7 @@ pub const VmInstance = struct {
                     }
                     self.fuel -= 1;
                     self.fuel_consumed += 1;
+                    self.rt.total_fuel_consumed +|= 1;
                     const res = self.caps.invoke(cap_id, regs[ins.a].asI32(), regs[ins.b].asI32()) catch {
                         self.setTrap("r05-capability-denied", "r05-capabilities", span);
                         return TypedVal.undef();

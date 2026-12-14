@@ -20,9 +20,9 @@ fn isZero32(buf: [32]u8) bool {
 }
 
 fn needsVersionV3(spec: RawModuleSpec) bool {
-    if (spec.force_v3 or spec.type_table.len > 0) return true;
+    if (spec.force_v3 or spec.type_table.len > 0 or spec.debug_files.len > 0) return true;
     for (spec.functions) |f| {
-        if (f.is_exported or f.name.len > 0 or !isZero32(f.sig_hash) or !isZero32(f.effect_hash) or !isZero32(f.capture_layout_hash)) {
+        if (f.is_exported or f.name.len > 0 or f.debug_lines.len > 0 or !isZero32(f.sig_hash) or !isZero32(f.effect_hash) or !isZero32(f.capture_layout_hash)) {
             return true;
         }
         for (f.ops) |o| {
@@ -104,6 +104,25 @@ pub fn encodeModule(allocator: std.mem.Allocator, spec: RawModuleSpec) ![]u8 {
             try appendInt(allocator, &payload, i32, op.imm32);
             try appendInt(allocator, &payload, u32, op.start);
             try appendInt(allocator, &payload, u32, op.end);
+        }
+    }
+
+    if (wire_ver >= VERSION_V3 and spec.debug_files.len > 0) {
+        try payload.appendSlice(allocator, bc.DEBUG_MAGIC);
+        try appendInt(allocator, &payload, u16, @intCast(spec.debug_files.len));
+        for (spec.debug_files) |df| {
+            try appendInt(allocator, &payload, u16, @intCast(df.len));
+            try payload.appendSlice(allocator, df);
+        }
+        try appendInt(allocator, &payload, u16, @intCast(spec.functions.len));
+        for (spec.functions) |f| {
+            try appendInt(allocator, &payload, u32, @intCast(f.debug_lines.len));
+            for (f.debug_lines) |dl| {
+                try appendInt(allocator, &payload, u32, dl.pc);
+                try appendInt(allocator, &payload, u16, dl.file_id);
+                try appendInt(allocator, &payload, u32, dl.line);
+                try appendInt(allocator, &payload, u32, dl.column);
+            }
         }
     }
 

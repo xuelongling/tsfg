@@ -201,14 +201,14 @@ pub fn execCollectionOp(
         },
         .console_log => {
             if (VmInstance.getStringObj(regs[ins.a])) |sobj| {
-                platform.writeConsole(ins.imm32, sobj.bytes);
-                platform.writeConsole(ins.imm32, "\n");
+                self.rt.writeLog(ins.imm32, sobj.bytes);
             } else {
                 const tmp = self.formatValToString(regs[ins.a], span);
                 if (self.failed) return TypedVal.undef();
                 if (VmInstance.getStringObj(tmp)) |ts| {
-                    platform.writeConsole(ins.imm32, ts.bytes);
-                    platform.writeConsole(ins.imm32, "\n");
+                    self.rt.writeLog(ins.imm32, ts.bytes);
+                } else {
+                    self.rt.writeLog(ins.imm32, "");
                 }
             }
             pc.* += 1;

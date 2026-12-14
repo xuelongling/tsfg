@@ -490,6 +490,48 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
     }
   }
 
+  // Optional trailing v3 debug line table section (`TSFGDBG1`, backward-compatible with v3).
+  if (wireVer >= 3 && !mc.debugFiles.empty()) {
+    pushBytes(payload, "TSFGDBG1", 8);
+    pushU16(payload, static_cast<uint16_t>(mc.debugFiles.size()));
+    for (const auto &df : mc.debugFiles) {
+      uint16_t flen = static_cast<uint16_t>(std::min<size_t>(df.size(), 65535u));
+      pushU16(payload, flen);
+      pushBytes(payload, df.data(), flen);
+    }
+    pushU16(payload, static_cast<uint16_t>(compiledFns.size()));
+    struct DbgEntry {
+      uint32_t pc;
+      uint16_t fileId;
+      uint32_t line;
+      uint32_t col;
+    };
+    std::vector<DbgEntry> entries;
+    for (const auto &f : compiledFns) {
+      entries.clear();
+      uint16_t prevFid = 0xFFFF;
+      uint32_t prevLine = 0;
+      uint32_t prevCol = 0;
+      for (uint32_t pc = 0; pc < static_cast<uint32_t>(f.ops.size()); ++pc) {
+        const auto &op = f.ops[pc];
+        if (op.debugFileId == 0xFFFF || op.debugLine == 0) continue;
+        if (entries.empty() || op.debugFileId != prevFid || op.debugLine != prevLine || op.debugCol != prevCol) {
+          entries.push_back({pc, op.debugFileId, op.debugLine, op.debugCol});
+          prevFid = op.debugFileId;
+          prevLine = op.debugLine;
+          prevCol = op.debugCol;
+        }
+      }
+      pushU32(payload, static_cast<uint32_t>(entries.size()));
+      for (const auto &e : entries) {
+        pushU32(payload, e.pc);
+        pushU16(payload, e.fileId);
+        pushU32(payload, e.line);
+        pushU32(payload, e.col);
+      }
+    }
+  }
+
   auto digest = sha256RawBytes(payload.data(), payload.size());
   uint32_t totalLen = static_cast<uint32_t>(48 + payload.size());
 

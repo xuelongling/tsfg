@@ -161,6 +161,7 @@ pub fn execSuperOp(
             }
             self.fuel -= 1;
             self.fuel_consumed += 1;
+            self.rt.total_fuel_consumed +|= 1;
             const ck: CmpKind = @enumFromInt(@as(u8, @truncate(ins.extra & 0xFF)));
             const cond = evalCmpVal(ck, regs[ins.a], regs[ins.b]);
             if (ins.dst != 0xFFFF) regs[ins.dst] = TypedVal.fromBool(cond);
@@ -206,6 +207,7 @@ pub fn execSuperOp(
                 }
                 self.fuel -= 1;
                 self.fuel_consumed += 1;
+                self.rt.total_fuel_consumed +|= 1;
             }
 
             const cont = if (is_u32)
