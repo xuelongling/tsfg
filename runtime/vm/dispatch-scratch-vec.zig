@@ -3,162 +3,151 @@
 // and E2 (value-plane SIMD math `Vec2f..Mat4f` & explicit-endian `ByteReader`/`ByteWriter`).
 // Calls the exact same `runtime/core/{values,vec-math,binary-codec}.zig` implementation as AOT.
 
-const bc = @import("../tsfg-bytecode.zig");
 const rt_mod = @import("../tsfg-core-runtime.zig");
 const predecode = @import("predecode.zig");
+const reg_file_mod = @import("reg-file.zig");
+const dispatch_fast = @import("dispatch-fast.zig");
 const types = @import("types.zig");
 const VmInstance = @import("interpreter.zig").VmInstance;
 
 const Op = types.Op;
 const TypedVal = types.TypedVal;
+const RegFrame = reg_file_mod.RegFrame;
+const TrapCtx = dispatch_fast.TrapCtx;
+const StepOutcome = dispatch_fast.StepOutcome;
 const vec_math = rt_mod.vec_math;
 const binary_codec = rt_mod.binary_codec;
 
-fn trapFromRuntimeErr(self: *VmInstance, err: anyerror, rule: []const u8, span: bc.SourceSpan) TypedVal {
+fn trapFromRuntimeErr(self: *VmInstance, err: anyerror, rule: []const u8, tctx: TrapCtx) StepOutcome {
     switch (err) {
-        error.ArenaOverflow, error.OutOfMemory => self.setTrap("r05-execution-abort-oom", "r05-memory", span),
-        error.IndexOutOfBounds => self.setTrap("r01-t-bounds", rule, span),
-        error.SpanExpired => self.setTrap("r01-t-span-expired", rule, span),
-        error.SpanReadOnly => self.setTrap("r01-t-span-readonly", rule, span),
-        else => self.setTrap("r01-t-invalid-handle", rule, span),
+        error.ArenaOverflow, error.OutOfMemory => self.trapAt(tctx, 0, 1, "r05-execution-abort-oom", "r05-memory"),
+        error.IndexOutOfBounds => self.trapAt(tctx, 0, 1, "r01-t-bounds", rule),
+        error.SpanExpired => self.trapAt(tctx, 0, 1, "r01-t-span-expired", rule),
+        error.SpanReadOnly => self.trapAt(tctx, 0, 1, "r01-t-span-readonly", rule),
+        else => self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", rule),
     }
-    return TypedVal.undef();
+    return .{ .ret = TypedVal.undef() };
 }
 
 pub fn execScratchVecOp(
     self: *VmInstance,
-    regs: []TypedVal,
+    frame: RegFrame,
     ins: predecode.PredecodedInst,
     op_e: Op,
-    span: bc.SourceSpan,
-    pc: *usize,
-) ?TypedVal {
+    tctx: TrapCtx,
+) StepOutcome {
     switch (op_e) {
         .scratch_mark => {
             const gen = self.rt.activeArena().markGen() catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-scratch", span);
+                return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
-            regs[ins.dst] = TypedVal.fromU64(gen);
-            pc.* += 1;
+            frame.writeU64(ins.dst, gen);
         },
         .scratch_rewind => {
-            const gen = regs[ins.a].asU64();
+            const gen = frame.readU64(ins.a);
             self.rt.activeArena().rewindToMarkGen(gen) catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-scratch", span);
+                return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
-            pc.* += 1;
         },
         .scratch_alloc_span => {
-            const len_i = regs[ins.a].asI64();
+            const len_i = frame.readI64(ins.a);
             if (len_i < 0 or len_i > 0xFFFF_FFFF) {
-                self.setTrap("r05-execution-abort-oom", "r05-memory", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r05-execution-abort-oom", "r05-memory");
+                return .{ .ret = TypedVal.undef() };
             }
             const elem_kind: u8 = @truncate(ins.b);
             const is_mut = ins.imm32 != 0;
             const handle = self.rt.activeArena().allocScratchHandle(elem_kind, @intCast(len_i), is_mut) catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-scratch", span);
+                return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
-            regs[ins.dst] = .{ .tag = .scratch_span, .payload = handle, .obj_ptr = null };
-            pc.* += 1;
+            frame.writeScalar(ins.dst, .scratch_span, handle);
         },
         .scratch_alloc_read_span => {
             const elem_kind: u8 = @truncate(ins.b);
-            const src_val = regs[ins.a].toTsfgVal();
+            const src_val = frame.toTsfgVal(ins.a);
             const handle = binary_codec.allocReadScratchSpanFromVal(self.rt, elem_kind, src_val) catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-scratch", span);
+                return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
-            regs[ins.dst] = .{ .tag = .scratch_span, .payload = handle, .obj_ptr = null };
-            pc.* += 1;
+            frame.writeScalar(ins.dst, .scratch_span, handle);
         },
         .scratch_span_len => {
-            const recv = regs[ins.a];
-            if (recv.tag != .scratch_span) {
-                self.setTrap("r01-t-invalid-handle", "r01-scratch", span);
-                return TypedVal.undef();
+            if (frame.readTag(ins.a) != .scratch_span) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-scratch");
+                return .{ .ret = TypedVal.undef() };
             }
-            const len = self.rt.activeArena().scratchHandleLen(recv.payload) catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-scratch", span);
+            const len = self.rt.activeArena().scratchHandleLen(frame.readRaw(ins.a)) catch |err| {
+                return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
-            regs[ins.dst] = TypedVal.fromU32(len);
-            pc.* += 1;
+            frame.writeU32(ins.dst, len);
         },
         .scratch_span_get => {
-            const recv = regs[ins.a];
-            if (recv.tag != .scratch_span) {
-                self.setTrap("r01-t-invalid-handle", "r01-scratch", span);
-                return TypedVal.undef();
+            if (frame.readTag(ins.a) != .scratch_span) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-scratch");
+                return .{ .ret = TypedVal.undef() };
             }
-            const idx_i = regs[ins.b].asI64();
+            const idx_i = frame.readI64(ins.b);
             if (idx_i < 0 or idx_i > 0xFFFF_FFFF) {
-                self.setTrap("r01-t-bounds", "r01-scratch", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-scratch");
+                return .{ .ret = TypedVal.undef() };
             }
-            const val = self.rt.activeArena().scratchHandleGet(recv.payload, @intCast(idx_i)) catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-scratch", span);
+            const val = self.rt.activeArena().scratchHandleGet(frame.readRaw(ins.a), @intCast(idx_i)) catch |err| {
+                return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
-            regs[ins.dst] = TypedVal.fromTsfgVal(val);
-            pc.* += 1;
+            frame.fromTsfgVal(ins.dst, val);
         },
         .scratch_span_set => {
-            const recv = regs[ins.a];
-            if (recv.tag != .scratch_span) {
-                self.setTrap("r01-t-invalid-handle", "r01-scratch", span);
-                return TypedVal.undef();
+            if (frame.readTag(ins.a) != .scratch_span) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-scratch");
+                return .{ .ret = TypedVal.undef() };
             }
-            const idx_i = regs[ins.b].asI64();
+            const idx_i = frame.readI64(ins.b);
             if (idx_i < 0 or idx_i > 0xFFFF_FFFF) {
-                self.setTrap("r01-t-bounds", "r01-scratch", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-scratch");
+                return .{ .ret = TypedVal.undef() };
             }
-            self.rt.activeArena().scratchHandleSet(recv.payload, @intCast(idx_i), regs[ins.dst].toTsfgVal()) catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-scratch", span);
+            self.rt.activeArena().scratchHandleSet(frame.readRaw(ins.a), @intCast(idx_i), frame.toTsfgVal(ins.dst)) catch |err| {
+                return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
-            pc.* += 1;
         },
         .vec_op => {
             var arg_buf: [8]rt_mod.TsfgVal = undefined;
             const argc: usize = @min(ins.b, 8);
             for (0..argc) |k| {
-                arg_buf[k] = regs[ins.a + k].toTsfgVal();
+                arg_buf[k] = frame.toTsfgVal(ins.a + @as(u16, @intCast(k)));
             }
             const res = vec_math.evalVecOp(&self.rt.vec_store, @bitCast(ins.imm32), arg_buf[0..argc]) catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-vec", span);
+                return trapFromRuntimeErr(self, err, "r01-vec", tctx);
             };
-            regs[ins.dst] = TypedVal.fromTsfgVal(res);
-            pc.* += 1;
+            frame.fromTsfgVal(ins.dst, res);
         },
         .vec_field_get => {
             const res = vec_math.evalVecFieldGet(
                 &self.rt.vec_store,
                 @bitCast(ins.imm32),
                 ins.b,
-                regs[ins.a].toTsfgVal(),
+                frame.toTsfgVal(ins.a),
             ) catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-vec", span);
+                return trapFromRuntimeErr(self, err, "r01-vec", tctx);
             };
-            regs[ins.dst] = TypedVal.fromTsfgVal(res);
-            pc.* += 1;
+            frame.fromTsfgVal(ins.dst, res);
         },
         .byte_view_new => {
             const is_writer = ins.b != 0;
-            const res = binary_codec.byteViewNew(self.rt, regs[ins.a].toTsfgVal(), is_writer) catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-binary", span);
+            const res = binary_codec.byteViewNew(self.rt, frame.toTsfgVal(ins.a), is_writer) catch |err| {
+                return trapFromRuntimeErr(self, err, "r01-binary", tctx);
             };
             self.active_byte_views.append(self.rt.allocator, res) catch {
                 binary_codec.byteViewRelease(self.rt, res);
-                self.setAbort("r05-execution-abort-oom", span);
-                return TypedVal.undef();
+                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromTsfgVal(res);
-            pc.* += 1;
+            frame.fromTsfgVal(ins.dst, res);
         },
         .byte_view_release => {
-            const tv = regs[ins.a];
-            if (tv.tag == .byte_reader or tv.tag == .byte_writer) {
-                const cv = tv.toTsfgVal();
+            const tag = frame.readTag(ins.a);
+            if (tag == .byte_reader or tag == .byte_writer) {
+                const cv = frame.toTsfgVal(ins.a);
                 binary_codec.byteViewRelease(self.rt, cv);
-                // Remove from frame cleanup stack if present
                 var i = self.active_byte_views.items.len;
                 while (i > 0) {
                     i -= 1;
@@ -168,47 +157,43 @@ pub fn execScratchVecOp(
                     }
                 }
             }
-            pc.* += 1;
         },
         .byte_op => {
-            const arg_val = if (ins.b == 0xFFFF) rt_mod.TsfgVal.undef() else regs[ins.b].toTsfgVal();
+            const arg_val = if (ins.b == 0xFFFF) rt_mod.TsfgVal.undef() else frame.toTsfgVal(ins.b);
             const res = binary_codec.evalByteOp(
                 self.rt,
                 @bitCast(ins.imm32),
-                regs[ins.a].toTsfgVal(),
+                frame.toTsfgVal(ins.a),
                 arg_val,
             ) catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-binary", span);
+                return trapFromRuntimeErr(self, err, "r01-binary", tctx);
             };
             if (ins.dst != 0xFFFF) {
-                regs[ins.dst] = TypedVal.fromTsfgVal(res);
+                frame.fromTsfgVal(ins.dst, res);
             }
-            pc.* += 1;
         },
         .scratch_write => {
-            const span_v = regs[ins.a];
-            if (span_v.tag != .scratch_span) {
-                self.setTrap("r01-t-invalid-handle", "r01-scratch", span);
-                return TypedVal.undef();
+            if (frame.readTag(ins.a) != .scratch_span) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-scratch");
+                return .{ .ret = TypedVal.undef() };
             }
-            const off_i = regs[ins.a + 1].asI64();
+            const off_i = frame.readI64(ins.a + 1);
             if (off_i < 0 or off_i > 0xFFFF_FFFF) {
-                self.setTrap("r01-t-bounds", "r01-scratch", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-scratch");
+                return .{ .ret = TypedVal.undef() };
             }
             const ret_u32 = binary_codec.evalScratchWriteOp(
                 self.rt,
                 @bitCast(ins.imm32),
-                span_v.payload,
+                frame.readRaw(ins.a),
                 @intCast(off_i),
-                regs[ins.a + 2].toTsfgVal(),
+                frame.toTsfgVal(ins.a + 2),
             ) catch |err| {
-                return trapFromRuntimeErr(self, err, "r01-scratch", span);
+                return trapFromRuntimeErr(self, err, "r01-scratch", tctx);
             };
-            regs[ins.dst] = TypedVal.fromU32(ret_u32);
-            pc.* += 1;
+            frame.writeU32(ins.dst, ret_u32);
         },
         else => unreachable,
     }
-    return null;
+    return .next;
 }

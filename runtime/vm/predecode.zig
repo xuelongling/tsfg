@@ -132,18 +132,44 @@ pub const PredecodeMemoryStats = struct {
     }
 };
 
+/// Static 512-bit register mask tracking which slots in a frame may ever hold a managed `GcObject*`.
+pub const RefBitSet = std.bit_set.StaticBitSet(bc.MAX_REGS);
+
+/// Compact 4-byte precomputed basic-block metadata indexed by block-leader PC in `fused_stream`.
+pub const BlockMeta = extern struct {
+    phys_cost: u16 = 1,
+    end_pc: u16 = 0,
+};
+
+comptime {
+    if (@sizeOf(BlockMeta) != 4) @compileError("BlockMeta must be 4 bytes");
+}
+
 /// Immutable post-verification predecoded function state owned by `VerifiedFunction`.
 pub const PredecodedFunction = struct {
     /// 16-byte aligned unfused hot instruction stream (1:1 with disk PCs; used under DebugHook & --unfused).
     unfused_stream: []align(16) const PredecodedInst = &.{},
     /// 16-byte aligned compacted superinstruction-fused hot instruction stream.
     fused_stream: []align(16) const PredecodedInst = &.{},
+    /// Basic-block physical budget & end-PC table indexed by fused block leader PC.
+    fused_blocks: []const BlockMeta = &.{},
     /// Exception handler table remapped into compacted `fused_stream` PC space.
     fused_handlers: []const bc.ExceptionHandler = &.{},
     /// Cold source-map and fused->original PC diagnostic side table.
     cold: ColdSideTable = .{},
+    /// Static bitset of registers that may hold a managed GC reference (computed at predecode time).
+    may_hold_ref: RefBitSet = RefBitSet.empty,
+    /// Highest register index set in `may_hold_ref` (0 when pure scalar).
+    max_ref_reg: u16 = 0,
+    /// True iff `may_hold_ref.count() == 0` (enables O(1) GC frame skip & zero ref-plane writes).
+    is_pure_scalar_frame: bool = true,
     /// Exact memory & fusion counters for this function.
     stats: PredecodeMemoryStats = .{},
+
+    pub inline fn origPcAt(self: *const PredecodedFunction, use_fused: bool, pc: usize, sub_offset: usize) u32 {
+        const base: u32 = if (use_fused) self.cold.origPcAt(pc) else @intCast(pc);
+        return base + @as(u32, @intCast(sub_offset));
+    }
 
     pub inline fn spanAt(self: *const PredecodedFunction, use_fused: bool, pc: usize, sub_offset: usize) bc.SourceSpan {
         if (use_fused) return self.cold.spanAtFused(pc, sub_offset);
@@ -153,20 +179,281 @@ pub const PredecodedFunction = struct {
     pub fn deinit(self: *PredecodedFunction, allocator: std.mem.Allocator) void {
         if (self.unfused_stream.len > 0) allocator.free(self.unfused_stream);
         if (self.fused_stream.len > 0) allocator.free(self.fused_stream);
+        if (self.fused_blocks.len > 0) allocator.free(self.fused_blocks);
         if (self.fused_handlers.len > 0) allocator.free(self.fused_handlers);
         if (self.cold.fused_meta.len > 0) allocator.free(self.cold.fused_meta);
         self.* = .{};
     }
 };
 
+/// Compute exact physical instruction count executed within `[blk_start .. cur_pc)` plus `trap_cost`.
+/// Called ONLY on cold trap/abort paths so the hot loop performs zero per-op `phys_ops` accounting.
+pub fn prefixPhysCost(ops: []const PredecodedInst, blk_start: usize, cur_pc: usize, trap_cost: u64) u64 {
+    var total: u64 = 0;
+    var k = blk_start;
+    while (k < cur_pc) : (k += 1) {
+        total += ops[k].phys_cost;
+    }
+    return total + trap_cost;
+}
+
+/// True iff `op_e` can write a managed `GcObject*` into `ins.dst` (excluding `call_direct`/`call_hot`/
+/// `call_host`, which stay pure-scalar for scalar callees and dynamically promote if a ref is returned).
+pub fn opMayWriteManagedRefStatic(op_e: bc.Op) bool {
+    return switch (op_e) {
+        .make_closure,
+        .global_get,
+        .new_obj,
+        .new_obj_dyn,
+        .clone_obj,
+        .field_get,
+        .array_new,
+        .array_get,
+        .array_pop,
+        .span_new,
+        .span_mut_new,
+        .catch_take,
+        .const_str,
+        .str_concat,
+        .str_slice,
+        .str_view,
+        .str_to_string,
+        .str_to_case,
+        .typeof_op,
+        .add_dyn,
+        .env_new,
+        .env_get,
+        .map_new,
+        .map_get,
+        .set_new,
+        .collection_entries,
+        .call_vtable,
+        .call_indirect,
+        .call_method,
+        => true,
+        else => false,
+    };
+}
+
+fn markOpManagedRefReads(ins: bc.DecodedOp, mask: *RefBitSet) void {
+    const op_e: bc.Op = @enumFromInt(ins.op);
+    switch (op_e) {
+        .clone_obj,
+        .field_get,
+        .field_set,
+        .call_vtable,
+        .call_indirect,
+        .array_len,
+        .array_get,
+        .array_set,
+        .array_push,
+        .array_pop,
+        .array_resize,
+        .span_new,
+        .span_mut_new,
+        .span_set,
+        .span_release,
+        .get_type_id,
+        .mark_uninit,
+        .mark_init,
+        .check_init,
+        .str_len,
+        .str_slice,
+        .str_char_code_at,
+        .str_view,
+        .str_view_len,
+        .str_view_byte_at,
+        .str_to_case,
+        .env_get,
+        .env_set,
+        .map_get,
+        .map_set,
+        .map_has,
+        .map_delete,
+        .map_size,
+        .set_add,
+        .set_has,
+        .set_delete,
+        .set_size,
+        .collection_entries,
+        .instanceof_op,
+        => if (ins.a < bc.MAX_REGS) mask.set(ins.a),
+        .str_concat => {
+            if (ins.a < bc.MAX_REGS) mask.set(ins.a);
+            if (ins.b < bc.MAX_REGS) mask.set(ins.b);
+        },
+        .make_closure => if (ins.a != 0xFFFF and ins.a < bc.MAX_REGS) mask.set(ins.a),
+        .env_new => if (ins.b != 0xFFFF and ins.b < bc.MAX_REGS) mask.set(ins.b),
+        else => {},
+    }
+}
+
+/// Propagate `mask` forward across `.mov` and `.assert_non_null` instructions until fixed point.
+pub fn propagateRefClosure(unfused: []const bc.DecodedOp, mask: *RefBitSet) void {
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (unfused) |ins| {
+            if (ins.op == @intFromEnum(bc.Op.mov) or ins.op == @intFromEnum(bc.Op.assert_non_null)) {
+                if (ins.a < bc.MAX_REGS and ins.dst < bc.MAX_REGS and mask.isSet(ins.a) and !mask.isSet(ins.dst)) {
+                    mask.set(ins.dst);
+                    changed = true;
+                }
+            }
+        }
+    }
+}
+
+pub const MayHoldRefAnalysis = struct {
+    mask: RefBitSet,
+    max_ref_reg: u16,
+    is_pure_scalar_frame: bool,
+};
+
+/// Compute `may_hold_ref` bitset combining bytecode `ref_reg_mask` metadata and static opcode analysis.
+pub fn analyzeMayHoldRef(unfused: []const bc.DecodedOp, ref_reg_mask: u64) MayHoldRefAnalysis {
+    var mask = RefBitSet.empty;
+    var m = ref_reg_mask;
+    while (m != 0) {
+        const bit: usize = @ctz(m);
+        m &= m - 1;
+        if (bit < bc.MAX_REGS) mask.set(bit);
+    }
+    for (unfused) |ins| {
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        if (opMayWriteManagedRefStatic(op_e) and ins.dst < bc.MAX_REGS) {
+            mask.set(ins.dst);
+        }
+        markOpManagedRefReads(ins, &mask);
+    }
+    propagateRefClosure(unfused, &mask);
+
+    var max_r: u16 = 0;
+    const count = mask.count();
+    if (count > 0) {
+        const word_bits: usize = @bitSizeOf(RefBitSet.MaskInt);
+        var wi: usize = mask.masks.len;
+        while (wi > 0) {
+            wi -= 1;
+            const w = mask.masks[wi];
+            if (w != 0) {
+                const top_bit: usize = (word_bits - 1) - @clz(w);
+                max_r = @intCast(wi * word_bits + top_bit);
+                break;
+            }
+        }
+    }
+    return .{
+        .mask = mask,
+        .max_ref_reg = max_r,
+        .is_pure_scalar_frame = (count == 0),
+    };
+}
+
+/// Partition `fused_stream` into straight-line basic blocks terminated by branches, calls, returns,
+/// throws, or incoming jump/handler labels, summing `phys_cost` per block for header hoisting.
+pub fn buildFusedBlocks(
+    allocator: std.mem.Allocator,
+    fused_stream: []const PredecodedInst,
+    fused_handlers: []const bc.ExceptionHandler,
+) bc.VerifyError![]const BlockMeta {
+    const n = fused_stream.len;
+    if (n == 0) return &.{};
+
+    const is_leader = allocator.alloc(bool, n) catch return error.OutOfMemory;
+    defer allocator.free(is_leader);
+    @memset(is_leader, false);
+    is_leader[0] = true;
+
+    for (fused_handlers) |h| {
+        if (h.try_start < n) is_leader[h.try_start] = true;
+        if (h.try_end < n) is_leader[h.try_end] = true;
+        if (h.handler_pc < n) is_leader[h.handler_pc] = true;
+    }
+
+    for (fused_stream, 0..) |ins, i| {
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        switch (op_e) {
+            .br, .cond_br, .super_br_if_lt_i32, .super_br_if_cmp_i32, .super_fuel_br_if_cmp => {
+                const tgt: usize = @intCast(ins.imm32);
+                if (tgt < n) is_leader[tgt] = true;
+                if (i + 1 < n) is_leader[i + 1] = true;
+            },
+            .super_for_inc_lt_backedge => {
+                const body_tgt: usize = @intCast(ins.imm32);
+                const exit_tgt: usize = (ins.extra >> 16) & 0x3FFF;
+                if (body_tgt < n) is_leader[body_tgt] = true;
+                if (exit_tgt < n) is_leader[exit_tgt] = true;
+                if (i + 1 < n) is_leader[i + 1] = true;
+            },
+            .ret,
+            .throw_exc,
+            .unreachable_trap,
+            .call_direct,
+            .call_method,
+            .call_hot,
+            .call_vtable,
+            .call_indirect,
+            .call_host,
+            .host_call,
+            => {
+                if (i + 1 < n) is_leader[i + 1] = true;
+            },
+            else => {},
+        }
+    }
+
+    const blocks = allocator.alloc(BlockMeta, n) catch return error.OutOfMemory;
+    @memset(blocks, .{ .phys_cost = 0, .end_pc = 0 });
+
+    var i: usize = 0;
+    while (i < n) {
+        if (!is_leader[i]) {
+            i += 1;
+            continue;
+        }
+        var sum: u32 = 0;
+        var j = i;
+        while (j < n) {
+            if (j > i and is_leader[j]) break;
+            const c: u32 = fused_stream[j].phys_cost;
+            if (j > i and sum + c > 60000) {
+                is_leader[j] = true;
+                break;
+            }
+            sum += c;
+            j += 1;
+        }
+        blocks[i] = .{
+            .phys_cost = @intCast(sum),
+            .end_pc = @intCast(j),
+        };
+        i = j;
+    }
+
+    return blocks;
+}
+
 /// Build immutable 16-byte aligned predecoded hot streams, compacted fused superinstructions,
-/// remapped exception handlers, cold side table, and memory accounting for a verified function.
+/// basic-block hoisted budget table, `may_hold_ref` bitset, remapped exception handlers,
+/// cold side table, and memory accounting for a verified function.
 pub fn buildPredecodedFunction(
     allocator: std.mem.Allocator,
     unfused_decoded: []const bc.DecodedOp,
     cold_spans: []const bc.SourceSpan,
     handlers: []const bc.ExceptionHandler,
     is_target: []const bool,
+) bc.VerifyError!PredecodedFunction {
+    return buildPredecodedFunctionWithMask(allocator, unfused_decoded, cold_spans, handlers, is_target, 0);
+}
+
+pub fn buildPredecodedFunctionWithMask(
+    allocator: std.mem.Allocator,
+    unfused_decoded: []const bc.DecodedOp,
+    cold_spans: []const bc.SourceSpan,
+    handlers: []const bc.ExceptionHandler,
+    is_target: []const bool,
+    ref_reg_mask: u64,
 ) bc.VerifyError!PredecodedFunction {
     const n = unfused_decoded.len;
     const unfused_buf = allocator.alignedAlloc(PredecodedInst, .@"16", n) catch return error.OutOfMemory;
@@ -196,12 +483,18 @@ pub fn buildPredecodedFunction(
         if (fused_res.fused_meta.len > 0) allocator.free(fused_res.fused_meta);
     }
 
+    const fused_blocks = try buildFusedBlocks(allocator, fused_res.fused_stream, fused_res.fused_handlers);
+    errdefer if (fused_blocks.len > 0) allocator.free(fused_blocks);
+
+    const ref_info = analyzeMayHoldRef(unfused_decoded, ref_reg_mask);
+
     const hot_unfused_bytes = unfused_buf.len * @sizeOf(PredecodedInst);
     const hot_fused_bytes = fused_res.fused_stream.len * @sizeOf(PredecodedInst);
     const cold_side_table_bytes =
         cold_spans.len * @sizeOf(bc.SourceSpan) +
         fused_res.fused_meta.len * @sizeOf(ColdInstMeta) +
-        fused_res.fused_handlers.len * @sizeOf(bc.ExceptionHandler);
+        fused_res.fused_handlers.len * @sizeOf(bc.ExceptionHandler) +
+        fused_blocks.len * @sizeOf(BlockMeta);
 
     const stats = PredecodeMemoryStats{
         .hot_unfused_bytes = hot_unfused_bytes,
@@ -218,11 +511,15 @@ pub fn buildPredecodedFunction(
     return .{
         .unfused_stream = unfused_buf,
         .fused_stream = fused_res.fused_stream,
+        .fused_blocks = fused_blocks,
         .fused_handlers = fused_res.fused_handlers,
         .cold = .{
             .spans = cold_spans,
             .fused_meta = fused_res.fused_meta,
         },
+        .may_hold_ref = ref_info.mask,
+        .max_ref_reg = ref_info.max_ref_reg,
+        .is_pure_scalar_frame = ref_info.is_pure_scalar_frame,
         .stats = stats,
     };
 }

@@ -353,6 +353,8 @@ struct FnCompiler {
   RawFn out;
   uint16_t nextReg = 0;
   uint16_t maxReg = 0;
+  /// Per-register bank usage tag: 0=unused, 1=scalar-only, 2=ref-capable (prevents cross-type reuse).
+  std::array<uint8_t, 512> regBankUsed{};
   uint16_t parentEnvReg = 0xFFFF;
   uint16_t ownEnvReg = 0xFFFF;
   uint16_t thisReg = 0xFFFF;
@@ -381,9 +383,17 @@ struct FnCompiler {
 
   FnCompiler(ModuleCompiler &m, const HirFunction &f);
 
-  // Register, scope, env, span, numeric, array, string & binary op helpers (`bc-builder.cpp`).
+  // Register, scope, env, span, numeric, array, string & binary op helpers (`bc-builder.cpp`, `bc-lower-stmt.cpp`).
   uint16_t allocReg();
+  uint16_t allocScalarReg();
+  uint16_t allocRefReg();
+  uint16_t allocTypedReg(llvm::StringRef ty);
   uint16_t allocContig(uint16_t count);
+  void rewindTempRegs(uint16_t mark);
+  void recordEmitRegBank(uint8_t op, uint16_t dst, uint16_t a);
+  static bool isPureScalarHirType(llvm::StringRef ty, const HirProgram &prog);
+  static bool opMayProduceManagedRef(uint8_t op);
+  uint64_t computeAccurateRefRegMask() const;
   size_t emit(uint8_t op, uint16_t dst, uint16_t a, uint16_t b, int32_t imm32, const HirSpan &sp);
   uint32_t curPc() const { return static_cast<uint32_t>(out.ops.size()); }
   void patchJump(size_t opIdx, uint32_t targetPc);

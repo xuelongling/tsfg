@@ -6,6 +6,8 @@ const gc_mod = @import("../gen-gc.zig");
 const rt_mod = @import("../tsfg-core-runtime.zig");
 const numeric_ops = @import("../core/numeric-ops.zig");
 const predecode = @import("predecode.zig");
+const reg_file_mod = @import("reg-file.zig");
+const dispatch_fast = @import("dispatch-fast.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -13,6 +15,9 @@ const VmInstance = interp.VmInstance;
 const Op = types.Op;
 const ValTag = types.ValTag;
 const TypedVal = types.TypedVal;
+const RegFrame = reg_file_mod.RegFrame;
+const TrapCtx = dispatch_fast.TrapCtx;
+const StepOutcome = dispatch_fast.StepOutcome;
 const canonF64 = numeric_ops.canonF64;
 const canonF32 = numeric_ops.canonF32;
 const strictAddF64 = numeric_ops.strictAddF64;
@@ -29,48 +34,48 @@ const strictRemF32 = numeric_ops.strictRemF32;
 const strictNegF32 = numeric_ops.strictNegF32;
 const strictJsRoundF64 = numeric_ops.strictJsRoundF64;
 
-pub fn evalConvScalar(self: *VmInstance, val: TypedVal, conv: bc.ConvCode, span: bc.SourceSpan) TypedVal {
+pub fn evalConvScalar(self: *VmInstance, val: TypedVal, conv: bc.ConvCode, tctx: TrapCtx) TypedVal {
     @setFloatMode(.strict);
     switch (conv) {
         .checked_to_i8, .checked_to_i16, .checked_to_i32, .checked_to_i64, .checked_to_u8, .checked_to_u16, .checked_to_u32, .checked_to_u64 => {
             if (val.tag == .f64 or val.tag == .f32) {
                 const f = val.asF64();
                 if (std.math.isNan(f) or std.math.isInf(f)) {
-                    self.setTrap("r01-t-narrow", "r01-conversions", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                     return TypedVal.undef();
                 }
                 const t = @trunc(f);
                 return switch (conv) {
                     .checked_to_i8 => if (t < -128.0 or t > 127.0) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromI32(@intFromFloat(t)),
                     .checked_to_i16 => if (t < -32768.0 or t > 32767.0) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromI32(@intFromFloat(t)),
                     .checked_to_i32 => if (t < -2147483648.0 or t > 2147483647.0) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromI32(@intFromFloat(t)),
                     .checked_to_i64 => if (t < -9223372036854775808.0 or t >= 9223372036854775808.0) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromI64(@intFromFloat(t)),
                     .checked_to_u8 => if (t < 0.0 or t > 255.0) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromU32(@intFromFloat(t)),
                     .checked_to_u16 => if (t < 0.0 or t > 65535.0) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromU32(@intFromFloat(t)),
                     .checked_to_u32 => if (t < 0.0 or t > 4294967295.0) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromU32(@intFromFloat(t)),
                     .checked_to_u64 => if (t < 0.0 or t >= 18446744073709551616.0) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromU64(@intFromFloat(t)),
                     else => unreachable,
@@ -80,31 +85,31 @@ pub fn evalConvScalar(self: *VmInstance, val: TypedVal, conv: bc.ConvCode, span:
                 const u = val.payload;
                 return switch (conv) {
                     .checked_to_i8 => if (u > 127) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromI32(@intCast(u)),
                     .checked_to_i16 => if (u > 32767) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromI32(@intCast(u)),
                     .checked_to_i32 => if (u > 2147483647) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromI32(@intCast(u)),
                     .checked_to_i64 => if (u > @as(u64, std.math.maxInt(i64))) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromI64(@intCast(u)),
                     .checked_to_u8 => if (u > 255) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromU32(@intCast(u)),
                     .checked_to_u16 => if (u > 65535) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromU32(@intCast(u)),
                     .checked_to_u32 => if (u > 4294967295) blk: {
-                        self.setTrap("r01-t-narrow", "r01-conversions", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                         break :blk TypedVal.undef();
                     } else TypedVal.fromU32(@intCast(u)),
                     .checked_to_u64 => TypedVal.fromU64(u),
@@ -114,32 +119,32 @@ pub fn evalConvScalar(self: *VmInstance, val: TypedVal, conv: bc.ConvCode, span:
             const iv = val.asI64();
             return switch (conv) {
                 .checked_to_i8 => if (iv < -128 or iv > 127) blk: {
-                    self.setTrap("r01-t-narrow", "r01-conversions", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                     break :blk TypedVal.undef();
                 } else TypedVal.fromI32(@intCast(iv)),
                 .checked_to_i16 => if (iv < -32768 or iv > 32767) blk: {
-                    self.setTrap("r01-t-narrow", "r01-conversions", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                     break :blk TypedVal.undef();
                 } else TypedVal.fromI32(@intCast(iv)),
                 .checked_to_i32 => if (iv < std.math.minInt(i32) or iv > std.math.maxInt(i32)) blk: {
-                    self.setTrap("r01-t-narrow", "r01-conversions", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                     break :blk TypedVal.undef();
                 } else TypedVal.fromI32(@intCast(iv)),
                 .checked_to_i64 => TypedVal.fromI64(iv),
                 .checked_to_u8 => if (iv < 0 or iv > 255) blk: {
-                    self.setTrap("r01-t-narrow", "r01-conversions", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                     break :blk TypedVal.undef();
                 } else TypedVal.fromU32(@intCast(iv)),
                 .checked_to_u16 => if (iv < 0 or iv > 65535) blk: {
-                    self.setTrap("r01-t-narrow", "r01-conversions", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                     break :blk TypedVal.undef();
                 } else TypedVal.fromU32(@intCast(iv)),
                 .checked_to_u32 => if (iv < 0 or iv > 4294967295) blk: {
-                    self.setTrap("r01-t-narrow", "r01-conversions", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                     break :blk TypedVal.undef();
                 } else TypedVal.fromU32(@intCast(iv)),
                 .checked_to_u64 => if (iv < 0) blk: {
-                    self.setTrap("r01-t-narrow", "r01-conversions", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                     break :blk TypedVal.undef();
                 } else TypedVal.fromU64(@intCast(iv)),
                 else => unreachable,
@@ -148,9 +153,8 @@ pub fn evalConvScalar(self: *VmInstance, val: TypedVal, conv: bc.ConvCode, span:
         .checked_to_f32 => {
             const f = val.asF64();
             const r: f32 = @floatCast(f);
-            // R01 §4.3: finite input rounding to +/-Inf traps!
             if (!std.math.isNan(f) and !std.math.isInf(f) and std.math.isInf(r)) {
-                self.setTrap("r01-t-narrow", "r01-conversions", span);
+                self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
                 return TypedVal.undef();
             }
             return TypedVal.fromF32Bits(canonF32(r));
@@ -166,7 +170,6 @@ pub fn evalConvScalar(self: *VmInstance, val: TypedVal, conv: bc.ConvCode, span:
         .wrap_to_u32 => return TypedVal.fromU32(@truncate(val.payload)),
         .wrap_to_u64 => return TypedVal.fromU64(val.asU64()),
 
-        // Bit reinterpretations preserve exact raw bits (including non-canonical NaNs per R01 §4.3!)
         .bits_f32_to_u32 => return TypedVal.fromU32(@truncate(val.payload)),
         .bits_u32_to_f32 => return TypedVal.fromF32Bits(@truncate(val.payload)),
         .bits_f64_to_u64 => return TypedVal.fromU64(val.payload),
@@ -178,737 +181,541 @@ pub fn evalConvScalar(self: *VmInstance, val: TypedVal, conv: bc.ConvCode, span:
     }
 }
 
-
 pub fn execNumericOp(
     self: *VmInstance,
     active_mod: *const bc.VerifiedModule,
-    regs: []TypedVal,
+    frame: RegFrame,
     ins: predecode.PredecodedInst,
     op_e: Op,
-    span: bc.SourceSpan,
-    pc: *usize,
-) ?TypedVal {
+    tctx: TrapCtx,
+) StepOutcome {
     switch (op_e) {
-        .const_i32 => {
-            regs[ins.dst] = TypedVal.fromI32(ins.imm32);
-            pc.* += 1;
-        },
-        .const_bool => {
-            regs[ins.dst] = TypedVal.fromBool(ins.imm32 != 0);
-            pc.* += 1;
-        },
-        .const_undef => {
-            regs[ins.dst] = TypedVal.undef();
-            pc.* += 1;
-        },
-        .const_null => {
-            regs[ins.dst] = TypedVal.nullVal();
-            pc.* += 1;
-        },
-        .const_f64 => {
-            regs[ins.dst] = TypedVal.fromF64Bits(active_mod.const_pool_f64[@intCast(ins.imm32)]);
-            pc.* += 1;
-        },
-        .mov => {
-            regs[ins.dst] = regs[ins.a];
-            pc.* += 1;
-        },
-        .add_i32 => {
-            regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() +% regs[ins.b].asI32());
-            pc.* += 1;
-        },
-        .sub_i32 => {
-            regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() -% regs[ins.b].asI32());
-            pc.* += 1;
-        },
-        .mul_i32 => {
-            regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() *% regs[ins.b].asI32());
-            pc.* += 1;
-        },
+        .const_i32 => frame.writeI32(ins.dst, ins.imm32),
+        .const_bool => frame.writeBool(ins.dst, ins.imm32 != 0),
+        .const_undef => frame.writeUndef(ins.dst),
+        .const_null => frame.writeNull(ins.dst),
+        .const_f64 => frame.writeF64Bits(ins.dst, active_mod.const_pool_f64[@intCast(ins.imm32)]),
+        .mov => frame.mov(ins.dst, ins.a),
+        .add_i32 => frame.writeI32(ins.dst, frame.readI32(ins.a) +% frame.readI32(ins.b)),
+        .sub_i32 => frame.writeI32(ins.dst, frame.readI32(ins.a) -% frame.readI32(ins.b)),
+        .mul_i32 => frame.writeI32(ins.dst, frame.readI32(ins.a) *% frame.readI32(ins.b)),
         .div_i32 => {
-            const res = numeric_ops.divI32(regs[ins.a].asI32(), regs[ins.b].asI32()) catch {
-                self.setTrap("r01-t-divide-zero", "r01-division", span);
-                return TypedVal.undef();
+            const res = numeric_ops.divI32(frame.readI32(ins.a), frame.readI32(ins.b)) catch {
+                self.trapAt(tctx, 0, 1, "r01-t-divide-zero", "r01-division");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromI32(res);
-            pc.* += 1;
+            frame.writeI32(ins.dst, res);
         },
         .rem_i32 => {
-            const res = numeric_ops.remI32(regs[ins.a].asI32(), regs[ins.b].asI32()) catch {
-                self.setTrap("r01-t-remainder-zero", "r01-division", span);
-                return TypedVal.undef();
+            const res = numeric_ops.remI32(frame.readI32(ins.a), frame.readI32(ins.b)) catch {
+                self.trapAt(tctx, 0, 1, "r01-t-remainder-zero", "r01-division");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromI32(res);
-            pc.* += 1;
+            frame.writeI32(ins.dst, res);
         },
-        .neg_i32 => {
-            regs[ins.dst] = TypedVal.fromI32(0 -% regs[ins.a].asI32());
-            pc.* += 1;
-        },
+        .neg_i32 => frame.writeI32(ins.dst, 0 -% frame.readI32(ins.a)),
         .bit_and => {
-            const a = regs[ins.a];
-            const b = regs[ins.b];
-            if (a.tag == .u64 or b.tag == .u64) {
-                regs[ins.dst] = TypedVal.fromU64(a.asU64() & b.asU64());
-            } else if (a.tag == .i64 or b.tag == .i64) {
-                regs[ins.dst] = TypedVal.fromI64(a.asI64() & b.asI64());
-            } else if (a.tag == .u32 or b.tag == .u32) {
-                regs[ins.dst] = TypedVal.fromU32(a.asU32() & b.asU32());
+            const ta = frame.readTag(ins.a);
+            const tb = frame.readTag(ins.b);
+            if (ta == .u64 or tb == .u64) {
+                frame.writeU64(ins.dst, frame.readU64(ins.a) & frame.readU64(ins.b));
+            } else if (ta == .i64 or tb == .i64) {
+                frame.writeI64(ins.dst, frame.readI64(ins.a) & frame.readI64(ins.b));
+            } else if (ta == .u32 or tb == .u32) {
+                frame.writeU32(ins.dst, frame.readU32(ins.a) & frame.readU32(ins.b));
             } else {
-                regs[ins.dst] = TypedVal.fromI32(a.asI32() & b.asI32());
+                frame.writeI32(ins.dst, frame.readI32(ins.a) & frame.readI32(ins.b));
             }
-            pc.* += 1;
         },
         .bit_or => {
-            const a = regs[ins.a];
-            const b = regs[ins.b];
-            if (a.tag == .u64 or b.tag == .u64) {
-                regs[ins.dst] = TypedVal.fromU64(a.asU64() | b.asU64());
-            } else if (a.tag == .i64 or b.tag == .i64) {
-                regs[ins.dst] = TypedVal.fromI64(a.asI64() | b.asI64());
-            } else if (a.tag == .u32 or b.tag == .u32) {
-                regs[ins.dst] = TypedVal.fromU32(a.asU32() | b.asU32());
+            const ta = frame.readTag(ins.a);
+            const tb = frame.readTag(ins.b);
+            if (ta == .u64 or tb == .u64) {
+                frame.writeU64(ins.dst, frame.readU64(ins.a) | frame.readU64(ins.b));
+            } else if (ta == .i64 or tb == .i64) {
+                frame.writeI64(ins.dst, frame.readI64(ins.a) | frame.readI64(ins.b));
+            } else if (ta == .u32 or tb == .u32) {
+                frame.writeU32(ins.dst, frame.readU32(ins.a) | frame.readU32(ins.b));
             } else {
-                regs[ins.dst] = TypedVal.fromI32(a.asI32() | b.asI32());
+                frame.writeI32(ins.dst, frame.readI32(ins.a) | frame.readI32(ins.b));
             }
-            pc.* += 1;
         },
         .bit_xor => {
-            const a = regs[ins.a];
-            const b = regs[ins.b];
-            if (a.tag == .u64 or b.tag == .u64) {
-                regs[ins.dst] = TypedVal.fromU64(a.asU64() ^ b.asU64());
-            } else if (a.tag == .i64 or b.tag == .i64) {
-                regs[ins.dst] = TypedVal.fromI64(a.asI64() ^ b.asI64());
-            } else if (a.tag == .u32 or b.tag == .u32) {
-                regs[ins.dst] = TypedVal.fromU32(a.asU32() ^ b.asU32());
+            const ta = frame.readTag(ins.a);
+            const tb = frame.readTag(ins.b);
+            if (ta == .u64 or tb == .u64) {
+                frame.writeU64(ins.dst, frame.readU64(ins.a) ^ frame.readU64(ins.b));
+            } else if (ta == .i64 or tb == .i64) {
+                frame.writeI64(ins.dst, frame.readI64(ins.a) ^ frame.readI64(ins.b));
+            } else if (ta == .u32 or tb == .u32) {
+                frame.writeU32(ins.dst, frame.readU32(ins.a) ^ frame.readU32(ins.b));
             } else {
-                regs[ins.dst] = TypedVal.fromI32(a.asI32() ^ b.asI32());
+                frame.writeI32(ins.dst, frame.readI32(ins.a) ^ frame.readI32(ins.b));
             }
-            pc.* += 1;
         },
         .shl_i32 => {
-            const cnt = regs[ins.b].asI32();
+            const cnt = frame.readI32(ins.b);
             const limit: i32 = if (ins.imm32 > 0) ins.imm32 else 32;
             if (cnt < 0 or cnt >= limit) {
-                self.setTrap("r01-t-shift-count", "r01-shifts", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-shift-count", "r01-shifts");
+                return .{ .ret = TypedVal.undef() };
             }
             const s: u5 = @intCast(cnt);
-            regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() << s);
-            pc.* += 1;
+            frame.writeI32(ins.dst, frame.readI32(ins.a) << s);
         },
         .shr_i32 => {
-            const cnt = regs[ins.b].asI32();
+            const cnt = frame.readI32(ins.b);
             const limit: i32 = if (ins.imm32 > 0) ins.imm32 else 32;
             if (cnt < 0 or cnt >= limit) {
-                self.setTrap("r01-t-shift-count", "r01-shifts", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-shift-count", "r01-shifts");
+                return .{ .ret = TypedVal.undef() };
             }
             const s: u5 = @intCast(cnt);
-            regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() >> s);
-            pc.* += 1;
+            frame.writeI32(ins.dst, frame.readI32(ins.a) >> s);
         },
         .ushr_i32 => {
-            const cnt = regs[ins.b].asI32();
+            const cnt = frame.readI32(ins.b);
             const limit: i32 = if (ins.imm32 > 0) ins.imm32 else 32;
             if (cnt < 0 or cnt >= limit) {
-                self.setTrap("r01-t-shift-count", "r01-shifts", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-shift-count", "r01-shifts");
+                return .{ .ret = TypedVal.undef() };
             }
             const s: u5 = @intCast(cnt);
-            const u: u32 = @bitCast(regs[ins.a].asI32());
-            regs[ins.dst] = TypedVal.fromI32(@bitCast(u >> s));
-            pc.* += 1;
+            const u: u32 = @bitCast(frame.readI32(ins.a));
+            frame.writeI32(ins.dst, @bitCast(u >> s));
         },
-        .lt_i32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asI32() < regs[ins.b].asI32());
-            pc.* += 1;
-        },
-        .le_i32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asI32() <= regs[ins.b].asI32());
-            pc.* += 1;
-        },
-        .gt_i32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asI32() > regs[ins.b].asI32());
-            pc.* += 1;
-        },
-        .ge_i32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asI32() >= regs[ins.b].asI32());
-            pc.* += 1;
-        },
-        .add_f64 => {
-            regs[ins.dst] = TypedVal.fromF64Bits(strictAddF64(regs[ins.a].asF64(), regs[ins.b].asF64()));
-            pc.* += 1;
-        },
-        .sub_f64 => {
-            regs[ins.dst] = TypedVal.fromF64Bits(strictSubF64(regs[ins.a].asF64(), regs[ins.b].asF64()));
-            pc.* += 1;
-        },
-        .mul_f64 => {
-            regs[ins.dst] = TypedVal.fromF64Bits(strictMulF64(regs[ins.a].asF64(), regs[ins.b].asF64()));
-            pc.* += 1;
-        },
-        .div_f64 => {
-            regs[ins.dst] = TypedVal.fromF64Bits(strictDivF64(regs[ins.a].asF64(), regs[ins.b].asF64()));
-            pc.* += 1;
-        },
-        .lt_f64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF64() < regs[ins.b].asF64());
-            pc.* += 1;
-        },
+        .lt_i32 => frame.writeBool(ins.dst, frame.readI32(ins.a) < frame.readI32(ins.b)),
+        .le_i32 => frame.writeBool(ins.dst, frame.readI32(ins.a) <= frame.readI32(ins.b)),
+        .gt_i32 => frame.writeBool(ins.dst, frame.readI32(ins.a) > frame.readI32(ins.b)),
+        .ge_i32 => frame.writeBool(ins.dst, frame.readI32(ins.a) >= frame.readI32(ins.b)),
+        .add_f64 => frame.writeF64Bits(ins.dst, strictAddF64(frame.readF64(ins.a), frame.readF64(ins.b))),
+        .sub_f64 => frame.writeF64Bits(ins.dst, strictSubF64(frame.readF64(ins.a), frame.readF64(ins.b))),
+        .mul_f64 => frame.writeF64Bits(ins.dst, strictMulF64(frame.readF64(ins.a), frame.readF64(ins.b))),
+        .div_f64 => frame.writeF64Bits(ins.dst, strictDivF64(frame.readF64(ins.a), frame.readF64(ins.b))),
+        .lt_f64 => frame.writeBool(ins.dst, frame.readF64(ins.a) < frame.readF64(ins.b)),
         .strict_eq => {
-            const l = regs[ins.a];
-            const r = regs[ins.b];
-            const eq = if (l.tag != r.tag) false else switch (l.tag) {
+            const tl = frame.readTag(ins.a);
+            const tr = frame.readTag(ins.b);
+            const eq = if (tl != tr) false else switch (tl) {
                 .@"undefined", .@"null" => true,
-                .f32 => l.asF32() == r.asF32(),
-                .f64 => l.asF64() == r.asF64(),
+                .f32 => frame.readF32(ins.a) == frame.readF32(ins.b),
+                .f64 => frame.readF64(ins.a) == frame.readF64(ins.b),
                 .string => blk: {
-                    const sl = VmInstance.getStringObj(l) orelse break :blk false;
-                    const sr = VmInstance.getStringObj(r) orelse break :blk false;
+                    const sl = frame.getStringObj(ins.a) orelse break :blk false;
+                    const sr = frame.getStringObj(ins.b) orelse break :blk false;
                     break :blk rt_mod.stringEquals(sl, sr);
                 },
-                .ref, .closure, .array, .span, .map, .set => if (l.obj_ptr != null and r.obj_ptr != null)
-                    l.obj_ptr.?.id == r.obj_ptr.?.id
-                else
-                    l.obj_ptr == r.obj_ptr,
-                else => l.payload == r.payload,
+                .ref, .closure, .array, .span, .map, .set => blk: {
+                    const lo = frame.getManagedObj(ins.a);
+                    const ro = frame.getManagedObj(ins.b);
+                    break :blk if (lo != null and ro != null) lo.?.id == ro.?.id else lo == ro;
+                },
+                else => frame.readRaw(ins.a) == frame.readRaw(ins.b),
             };
-            regs[ins.dst] = TypedVal.fromBool(if (ins.imm32 != 0) !eq else eq);
-            pc.* += 1;
+            frame.writeBool(ins.dst, if (ins.imm32 != 0) !eq else eq);
         },
-        .bool_not => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].payload == 0);
-            pc.* += 1;
-        },
+        .bool_not => frame.writeBool(ins.dst, frame.readRaw(ins.a) == 0),
         .narrow_i32 => {
-            const v = regs[ins.a];
-            if (v.tag == .@"undefined") {
-                self.setTrap("r01-t-undefined-numeric", "r01-unions", span);
-                return TypedVal.undef();
+            const t = frame.readTag(ins.a);
+            if (t == .@"undefined") {
+                self.trapAt(tctx, 0, 1, "r01-t-undefined-numeric", "r01-unions");
+                return .{ .ret = TypedVal.undef() };
             }
-            if (v.tag != .i32) {
-                self.setTrap("r01-t-narrow", "r01-unions", span);
-                return TypedVal.undef();
+            if (t != .i32) {
+                self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-unions");
+                return .{ .ret = TypedVal.undef() };
             }
-            regs[ins.dst] = v;
-            pc.* += 1;
+            frame.writeI32(ins.dst, frame.readI32(ins.a));
         },
         .bit_not => {
-            const a = regs[ins.a];
-            if (a.tag == .u64) {
-                regs[ins.dst] = TypedVal.fromU64(~a.asU64());
-            } else if (a.tag == .i64) {
-                regs[ins.dst] = TypedVal.fromI64(~a.asI64());
-            } else if (a.tag == .u32) {
-                regs[ins.dst] = TypedVal.fromU32(~a.asU32());
+            const ta = frame.readTag(ins.a);
+            if (ta == .u64) {
+                frame.writeU64(ins.dst, ~frame.readU64(ins.a));
+            } else if (ta == .i64) {
+                frame.writeI64(ins.dst, ~frame.readI64(ins.a));
+            } else if (ta == .u32) {
+                frame.writeU32(ins.dst, ~frame.readU32(ins.a));
             } else {
-                regs[ins.dst] = TypedVal.fromI32(~a.asI32());
+                frame.writeI32(ins.dst, ~frame.readI32(ins.a));
             }
-            pc.* += 1;
         },
-        .neg_f64 => {
-            regs[ins.dst] = TypedVal.fromF64Bits(strictNegF64(regs[ins.a].asF64()));
-            pc.* += 1;
-        },
-        .le_f64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF64() <= regs[ins.b].asF64());
-            pc.* += 1;
-        },
-        .gt_f64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF64() > regs[ins.b].asF64());
-            pc.* += 1;
-        },
-        .ge_f64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF64() >= regs[ins.b].asF64());
-            pc.* += 1;
-        },
+        .neg_f64 => frame.writeF64Bits(ins.dst, strictNegF64(frame.readF64(ins.a))),
+        .le_f64 => frame.writeBool(ins.dst, frame.readF64(ins.a) <= frame.readF64(ins.b)),
+        .gt_f64 => frame.writeBool(ins.dst, frame.readF64(ins.a) > frame.readF64(ins.b)),
+        .ge_f64 => frame.writeBool(ins.dst, frame.readF64(ins.a) >= frame.readF64(ins.b)),
         .f16_round => {
             @setFloatMode(.strict);
             if (ins.imm32 == 1) {
-                regs[ins.dst] = TypedVal.fromU32(numeric_ops.f16ToU16Bits(numeric_ops.roundF16(VmInstance.asNumF64(regs[ins.a]))));
+                frame.writeU32(ins.dst, numeric_ops.f16ToU16Bits(numeric_ops.roundF16(frame.readF64(ins.a))));
             } else if (ins.imm32 == 2) {
-                regs[ins.dst] = TypedVal.fromF32Bits(canonF32(numeric_ops.u16BitsToF16(regs[ins.a].asU32())));
+                frame.writeF32Bits(ins.dst, canonF32(numeric_ops.u16BitsToF16(frame.readU32(ins.a))));
             } else if (ins.imm32 == 3) {
-                const d = VmInstance.asNumF64(regs[ins.a]);
+                const d = frame.readF64(ins.a);
                 const f = numeric_ops.roundF16(d);
                 if (!std.math.isNan(d) and !std.math.isInf(d) and std.math.isInf(f)) {
-                    self.setTrap("r01-t-narrow", "r01-conversions", span);
-                    return TypedVal.undef();
+                    self.trapAt(tctx, 0, 1, "r01-t-narrow", "r01-conversions");
+                    return .{ .ret = TypedVal.undef() };
                 }
-                regs[ins.dst] = TypedVal.fromF32Bits(canonF32(f));
+                frame.writeF32Bits(ins.dst, canonF32(f));
             } else {
-                regs[ins.dst] = TypedVal.fromF32Bits(canonF32(numeric_ops.roundF16(VmInstance.asNumF64(regs[ins.a]))));
+                frame.writeF32Bits(ins.dst, canonF32(numeric_ops.roundF16(frame.readF64(ins.a))));
             }
-            pc.* += 1;
         },
         .add_dyn => {
-            const l = regs[ins.a];
-            const r = regs[ins.b];
-            if (l.tag == .string and r.tag == .string) {
-                var a_slot: ?*gc_mod.GcObject = VmInstance.getStringObj(l) orelse {
-                    self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                    return TypedVal.undef();
+            const tl = frame.readTag(ins.a);
+            const tr = frame.readTag(ins.b);
+            if (tl == .string and tr == .string) {
+                var a_slot: ?*gc_mod.GcObject = frame.getStringObj(ins.a) orelse {
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                    return .{ .ret = TypedVal.undef() };
                 };
-                var b_slot: ?*gc_mod.GcObject = VmInstance.getStringObj(r) orelse {
-                    self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                    return TypedVal.undef();
+                var b_slot: ?*gc_mod.GcObject = frame.getStringObj(ins.b) orelse {
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                    return .{ .ret = TypedVal.undef() };
                 };
                 const merged = self.rt.stringConcat(&a_slot, &b_slot) catch {
-                    self.setAbort("r05-execution-abort-oom", span);
-                    return TypedVal.undef();
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
                 };
-                regs[ins.dst] = TypedVal.fromStringObj(merged);
-            } else if (l.tag == .f64 or r.tag == .f64) {
-                regs[ins.dst] = TypedVal.fromF64Bits(strictAddF64(VmInstance.asNumF64(l), VmInstance.asNumF64(r)));
-            } else if (l.tag == .f32 or r.tag == .f32) {
-                const fa: f32 = if (l.tag == .f32) l.asF32() else @floatFromInt(l.asI32());
-                const fb: f32 = if (r.tag == .f32) r.asF32() else @floatFromInt(r.asI32());
-                regs[ins.dst] = TypedVal.fromF32Bits(strictAddF32(fa, fb));
-            } else if (l.tag == .u64 or r.tag == .u64) {
-                regs[ins.dst] = TypedVal.fromU64(l.asU64() +% r.asU64());
-            } else if (l.tag == .i64 or r.tag == .i64) {
-                regs[ins.dst] = TypedVal.fromI64(l.asI64() +% r.asI64());
-            } else if (l.tag == .u32 or r.tag == .u32) {
-                regs[ins.dst] = TypedVal.fromU32(l.asU32() +% r.asU32());
+                frame.writeRef(ins.dst, .string, merged);
+            } else if (tl == .f64 or tr == .f64) {
+                frame.writeF64Bits(ins.dst, strictAddF64(frame.readF64(ins.a), frame.readF64(ins.b)));
+            } else if (tl == .f32 or tr == .f32) {
+                const fa: f32 = if (tl == .f32) frame.readF32(ins.a) else @floatFromInt(frame.readI32(ins.a));
+                const fb: f32 = if (tr == .f32) frame.readF32(ins.b) else @floatFromInt(frame.readI32(ins.b));
+                frame.writeF32Bits(ins.dst, strictAddF32(fa, fb));
+            } else if (tl == .u64 or tr == .u64) {
+                frame.writeU64(ins.dst, frame.readU64(ins.a) +% frame.readU64(ins.b));
+            } else if (tl == .i64 or tr == .i64) {
+                frame.writeI64(ins.dst, frame.readI64(ins.a) +% frame.readI64(ins.b));
+            } else if (tl == .u32 or tr == .u32) {
+                frame.writeU32(ins.dst, frame.readU32(ins.a) +% frame.readU32(ins.b));
             } else {
-                regs[ins.dst] = TypedVal.fromI32(l.asI32() +% r.asI32());
+                frame.writeI32(ins.dst, frame.readI32(ins.a) +% frame.readI32(ins.b));
             }
-            pc.* += 1;
         },
         .sub_dyn => {
-            const l = regs[ins.a];
-            const r = regs[ins.b];
-            if (l.tag == .f64 or r.tag == .f64) {
-                regs[ins.dst] = TypedVal.fromF64Bits(strictSubF64(VmInstance.asNumF64(l), VmInstance.asNumF64(r)));
-            } else if (l.tag == .f32 or r.tag == .f32) {
-                const fa: f32 = if (l.tag == .f32) l.asF32() else @floatFromInt(l.asI32());
-                const fb: f32 = if (r.tag == .f32) r.asF32() else @floatFromInt(r.asI32());
-                regs[ins.dst] = TypedVal.fromF32Bits(strictSubF32(fa, fb));
-            } else if (l.tag == .u64 or r.tag == .u64) {
-                regs[ins.dst] = TypedVal.fromU64(l.asU64() -% r.asU64());
-            } else if (l.tag == .i64 or r.tag == .i64) {
-                regs[ins.dst] = TypedVal.fromI64(l.asI64() -% r.asI64());
-            } else if (l.tag == .u32 or r.tag == .u32) {
-                regs[ins.dst] = TypedVal.fromU32(l.asU32() -% r.asU32());
+            const tl = frame.readTag(ins.a);
+            const tr = frame.readTag(ins.b);
+            if (tl == .f64 or tr == .f64) {
+                frame.writeF64Bits(ins.dst, strictSubF64(frame.readF64(ins.a), frame.readF64(ins.b)));
+            } else if (tl == .f32 or tr == .f32) {
+                const fa: f32 = if (tl == .f32) frame.readF32(ins.a) else @floatFromInt(frame.readI32(ins.a));
+                const fb: f32 = if (tr == .f32) frame.readF32(ins.b) else @floatFromInt(frame.readI32(ins.b));
+                frame.writeF32Bits(ins.dst, strictSubF32(fa, fb));
+            } else if (tl == .u64 or tr == .u64) {
+                frame.writeU64(ins.dst, frame.readU64(ins.a) -% frame.readU64(ins.b));
+            } else if (tl == .i64 or tr == .i64) {
+                frame.writeI64(ins.dst, frame.readI64(ins.a) -% frame.readI64(ins.b));
+            } else if (tl == .u32 or tr == .u32) {
+                frame.writeU32(ins.dst, frame.readU32(ins.a) -% frame.readU32(ins.b));
             } else {
-                regs[ins.dst] = TypedVal.fromI32(l.asI32() -% r.asI32());
+                frame.writeI32(ins.dst, frame.readI32(ins.a) -% frame.readI32(ins.b));
             }
-            pc.* += 1;
         },
         .mul_dyn => {
-            const l = regs[ins.a];
-            const r = regs[ins.b];
-            if (l.tag == .f64 or r.tag == .f64) {
-                regs[ins.dst] = TypedVal.fromF64Bits(strictMulF64(VmInstance.asNumF64(l), VmInstance.asNumF64(r)));
-            } else if (l.tag == .f32 or r.tag == .f32) {
-                const fa: f32 = if (l.tag == .f32) l.asF32() else @floatFromInt(l.asI32());
-                const fb: f32 = if (r.tag == .f32) r.asF32() else @floatFromInt(r.asI32());
-                regs[ins.dst] = TypedVal.fromF32Bits(strictMulF32(fa, fb));
-            } else if (l.tag == .u64 or r.tag == .u64) {
-                regs[ins.dst] = TypedVal.fromU64(l.asU64() *% r.asU64());
-            } else if (l.tag == .i64 or r.tag == .i64) {
-                regs[ins.dst] = TypedVal.fromI64(l.asI64() *% r.asI64());
-            } else if (l.tag == .u32 or r.tag == .u32) {
-                regs[ins.dst] = TypedVal.fromU32(l.asU32() *% r.asU32());
+            const tl = frame.readTag(ins.a);
+            const tr = frame.readTag(ins.b);
+            if (tl == .f64 or tr == .f64) {
+                frame.writeF64Bits(ins.dst, strictMulF64(frame.readF64(ins.a), frame.readF64(ins.b)));
+            } else if (tl == .f32 or tr == .f32) {
+                const fa: f32 = if (tl == .f32) frame.readF32(ins.a) else @floatFromInt(frame.readI32(ins.a));
+                const fb: f32 = if (tr == .f32) frame.readF32(ins.b) else @floatFromInt(frame.readI32(ins.b));
+                frame.writeF32Bits(ins.dst, strictMulF32(fa, fb));
+            } else if (tl == .u64 or tr == .u64) {
+                frame.writeU64(ins.dst, frame.readU64(ins.a) *% frame.readU64(ins.b));
+            } else if (tl == .i64 or tr == .i64) {
+                frame.writeI64(ins.dst, frame.readI64(ins.a) *% frame.readI64(ins.b));
+            } else if (tl == .u32 or tr == .u32) {
+                frame.writeU32(ins.dst, frame.readU32(ins.a) *% frame.readU32(ins.b));
             } else {
-                regs[ins.dst] = TypedVal.fromI32(l.asI32() *% r.asI32());
+                frame.writeI32(ins.dst, frame.readI32(ins.a) *% frame.readI32(ins.b));
             }
-            pc.* += 1;
         },
         .div_dyn => {
-            const l = regs[ins.a];
-            const r = regs[ins.b];
-            if (l.tag == .f64 or r.tag == .f64) {
-                regs[ins.dst] = TypedVal.fromF64Bits(strictDivF64(VmInstance.asNumF64(l), VmInstance.asNumF64(r)));
-            } else if (l.tag == .f32 or r.tag == .f32) {
-                const fa: f32 = if (l.tag == .f32) l.asF32() else @floatFromInt(l.asI32());
-                const fb: f32 = if (r.tag == .f32) r.asF32() else @floatFromInt(r.asI32());
-                regs[ins.dst] = TypedVal.fromF32Bits(strictDivF32(fa, fb));
-            } else if (l.tag == .u64 or r.tag == .u64) {
-                const b = r.asU64();
+            const tl = frame.readTag(ins.a);
+            const tr = frame.readTag(ins.b);
+            if (tl == .f64 or tr == .f64) {
+                frame.writeF64Bits(ins.dst, strictDivF64(frame.readF64(ins.a), frame.readF64(ins.b)));
+            } else if (tl == .f32 or tr == .f32) {
+                const fa: f32 = if (tl == .f32) frame.readF32(ins.a) else @floatFromInt(frame.readI32(ins.a));
+                const fb: f32 = if (tr == .f32) frame.readF32(ins.b) else @floatFromInt(frame.readI32(ins.b));
+                frame.writeF32Bits(ins.dst, strictDivF32(fa, fb));
+            } else if (tl == .u64 or tr == .u64) {
+                const b = frame.readU64(ins.b);
                 if (b == 0) {
-                    self.setTrap("r01-t-divide-zero", "r01-division", span);
-                    return TypedVal.undef();
+                    self.trapAt(tctx, 0, 1, "r01-t-divide-zero", "r01-division");
+                    return .{ .ret = TypedVal.undef() };
                 }
-                regs[ins.dst] = TypedVal.fromU64(l.asU64() / b);
-            } else if (l.tag == .i64 or r.tag == .i64) {
-                const a = l.asI64();
-                const b = r.asI64();
+                frame.writeU64(ins.dst, frame.readU64(ins.a) / b);
+            } else if (tl == .i64 or tr == .i64) {
+                const a = frame.readI64(ins.a);
+                const b = frame.readI64(ins.b);
                 if (b == 0) {
-                    self.setTrap("r01-t-divide-zero", "r01-division", span);
-                    return TypedVal.undef();
+                    self.trapAt(tctx, 0, 1, "r01-t-divide-zero", "r01-division");
+                    return .{ .ret = TypedVal.undef() };
                 }
                 const res: i64 = if (a == std.math.minInt(i64) and b == -1) std.math.minInt(i64) else @divTrunc(a, b);
-                regs[ins.dst] = TypedVal.fromI64(res);
-            } else if (l.tag == .u32 or r.tag == .u32) {
-                const b = r.asU32();
+                frame.writeI64(ins.dst, res);
+            } else if (tl == .u32 or tr == .u32) {
+                const b = frame.readU32(ins.b);
                 if (b == 0) {
-                    self.setTrap("r01-t-divide-zero", "r01-division", span);
-                    return TypedVal.undef();
+                    self.trapAt(tctx, 0, 1, "r01-t-divide-zero", "r01-division");
+                    return .{ .ret = TypedVal.undef() };
                 }
-                regs[ins.dst] = TypedVal.fromU32(l.asU32() / b);
+                frame.writeU32(ins.dst, frame.readU32(ins.a) / b);
             } else {
-                const a = l.asI32();
-                const b = r.asI32();
+                const a = frame.readI32(ins.a);
+                const b = frame.readI32(ins.b);
                 if (b == 0) {
-                    self.setTrap("r01-t-divide-zero", "r01-division", span);
-                    return TypedVal.undef();
+                    self.trapAt(tctx, 0, 1, "r01-t-divide-zero", "r01-division");
+                    return .{ .ret = TypedVal.undef() };
                 }
                 const res: i32 = if (a == std.math.minInt(i32) and b == -1) std.math.minInt(i32) else @divTrunc(a, b);
-                regs[ins.dst] = TypedVal.fromI32(res);
+                frame.writeI32(ins.dst, res);
             }
-            pc.* += 1;
         },
         .rem_dyn => {
-            const l = regs[ins.a];
-            const r = regs[ins.b];
-            if (l.tag == .f64 or r.tag == .f64) {
-                regs[ins.dst] = TypedVal.fromF64Bits(strictRemF64(VmInstance.asNumF64(l), VmInstance.asNumF64(r)));
-            } else if (l.tag == .f32 or r.tag == .f32) {
-                const a32: f32 = if (l.tag == .f32) l.asF32() else @floatCast(VmInstance.asNumF64(l));
-                const b32: f32 = if (r.tag == .f32) r.asF32() else @floatCast(VmInstance.asNumF64(r));
-                regs[ins.dst] = TypedVal.fromF32Bits(strictRemF32(a32, b32));
-            } else if (l.tag == .u64 or r.tag == .u64) {
-                const b = r.asU64();
+            const tl = frame.readTag(ins.a);
+            const tr = frame.readTag(ins.b);
+            if (tl == .f64 or tr == .f64) {
+                frame.writeF64Bits(ins.dst, strictRemF64(frame.readF64(ins.a), frame.readF64(ins.b)));
+            } else if (tl == .f32 or tr == .f32) {
+                const a32: f32 = if (tl == .f32) frame.readF32(ins.a) else @floatCast(frame.readF64(ins.a));
+                const b32: f32 = if (tr == .f32) frame.readF32(ins.b) else @floatCast(frame.readF64(ins.b));
+                frame.writeF32Bits(ins.dst, strictRemF32(a32, b32));
+            } else if (tl == .u64 or tr == .u64) {
+                const b = frame.readU64(ins.b);
                 if (b == 0) {
-                    self.setTrap("r01-t-remainder-zero", "r01-division", span);
-                    return TypedVal.undef();
+                    self.trapAt(tctx, 0, 1, "r01-t-remainder-zero", "r01-division");
+                    return .{ .ret = TypedVal.undef() };
                 }
-                regs[ins.dst] = TypedVal.fromU64(l.asU64() % b);
-            } else if (l.tag == .u32 or r.tag == .u32) {
-                const b = r.asU32();
+                frame.writeU64(ins.dst, frame.readU64(ins.a) % b);
+            } else if (tl == .u32 or tr == .u32) {
+                const b = frame.readU32(ins.b);
                 if (b == 0) {
-                    self.setTrap("r01-t-remainder-zero", "r01-division", span);
-                    return TypedVal.undef();
+                    self.trapAt(tctx, 0, 1, "r01-t-remainder-zero", "r01-division");
+                    return .{ .ret = TypedVal.undef() };
                 }
-                regs[ins.dst] = TypedVal.fromU32(l.asU32() % b);
-            } else if (l.tag == .i64 or r.tag == .i64) {
-                const a = l.asI64();
-                const b = r.asI64();
+                frame.writeU32(ins.dst, frame.readU32(ins.a) % b);
+            } else if (tl == .i64 or tr == .i64) {
+                const a = frame.readI64(ins.a);
+                const b = frame.readI64(ins.b);
                 if (b == 0) {
-                    self.setTrap("r01-t-remainder-zero", "r01-division", span);
-                    return TypedVal.undef();
+                    self.trapAt(tctx, 0, 1, "r01-t-remainder-zero", "r01-division");
+                    return .{ .ret = TypedVal.undef() };
                 }
                 const res: i64 = if (a == std.math.minInt(i64) and b == -1) 0 else @rem(a, b);
-                regs[ins.dst] = TypedVal.fromI64(res);
+                frame.writeI64(ins.dst, res);
             } else {
-                const a = l.asI32();
-                const b = r.asI32();
+                const a = frame.readI32(ins.a);
+                const b = frame.readI32(ins.b);
                 if (b == 0) {
-                    self.setTrap("r01-t-remainder-zero", "r01-division", span);
-                    return TypedVal.undef();
+                    self.trapAt(tctx, 0, 1, "r01-t-remainder-zero", "r01-division");
+                    return .{ .ret = TypedVal.undef() };
                 }
                 const res: i32 = if (a == std.math.minInt(i32) and b == -1) 0 else @rem(a, b);
-                regs[ins.dst] = TypedVal.fromI32(res);
+                frame.writeI32(ins.dst, res);
             }
-            pc.* += 1;
         },
         .lt_dyn => {
-            const l = regs[ins.a];
-            const r = regs[ins.b];
-            const res = if (l.tag == .f64 or r.tag == .f64) VmInstance.asNumF64(l) < VmInstance.asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) < (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else if (l.tag == .u64 or r.tag == .u64) l.asU64() < r.asU64() else if (l.tag == .i64 or r.tag == .i64) l.asI64() < r.asI64() else l.asI32() < r.asI32();
-            regs[ins.dst] = TypedVal.fromBool(res);
-            pc.* += 1;
+            const tl = frame.readTag(ins.a);
+            const tr = frame.readTag(ins.b);
+            const res = if (tl == .f64 or tr == .f64) frame.readF64(ins.a) < frame.readF64(ins.b) else if (tl == .f32 or tr == .f32) (if (tl == .f32) frame.readF32(ins.a) else @as(f32, @floatFromInt(frame.readI32(ins.a)))) < (if (tr == .f32) frame.readF32(ins.b) else @as(f32, @floatFromInt(frame.readI32(ins.b)))) else if (tl == .u64 or tr == .u64) frame.readU64(ins.a) < frame.readU64(ins.b) else if (tl == .i64 or tr == .i64) frame.readI64(ins.a) < frame.readI64(ins.b) else frame.readI32(ins.a) < frame.readI32(ins.b);
+            frame.writeBool(ins.dst, res);
         },
         .le_dyn => {
-            const l = regs[ins.a];
-            const r = regs[ins.b];
-            const res = if (l.tag == .f64 or r.tag == .f64) VmInstance.asNumF64(l) <= VmInstance.asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) <= (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else if (l.tag == .u64 or r.tag == .u64) l.asU64() <= r.asU64() else if (l.tag == .i64 or r.tag == .i64) l.asI64() <= r.asI64() else l.asI32() <= r.asI32();
-            regs[ins.dst] = TypedVal.fromBool(res);
-            pc.* += 1;
+            const tl = frame.readTag(ins.a);
+            const tr = frame.readTag(ins.b);
+            const res = if (tl == .f64 or tr == .f64) frame.readF64(ins.a) <= frame.readF64(ins.b) else if (tl == .f32 or tr == .f32) (if (tl == .f32) frame.readF32(ins.a) else @as(f32, @floatFromInt(frame.readI32(ins.a)))) <= (if (tr == .f32) frame.readF32(ins.b) else @as(f32, @floatFromInt(frame.readI32(ins.b)))) else if (tl == .u64 or tr == .u64) frame.readU64(ins.a) <= frame.readU64(ins.b) else if (tl == .i64 or tr == .i64) frame.readI64(ins.a) <= frame.readI64(ins.b) else frame.readI32(ins.a) <= frame.readI32(ins.b);
+            frame.writeBool(ins.dst, res);
         },
         .gt_dyn => {
-            const l = regs[ins.a];
-            const r = regs[ins.b];
-            const res = if (l.tag == .f64 or r.tag == .f64) VmInstance.asNumF64(l) > VmInstance.asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) > (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else if (l.tag == .u64 or r.tag == .u64) l.asU64() > r.asU64() else if (l.tag == .i64 or r.tag == .i64) l.asI64() > r.asI64() else l.asI32() > r.asI32();
-            regs[ins.dst] = TypedVal.fromBool(res);
-            pc.* += 1;
+            const tl = frame.readTag(ins.a);
+            const tr = frame.readTag(ins.b);
+            const res = if (tl == .f64 or tr == .f64) frame.readF64(ins.a) > frame.readF64(ins.b) else if (tl == .f32 or tr == .f32) (if (tl == .f32) frame.readF32(ins.a) else @as(f32, @floatFromInt(frame.readI32(ins.a)))) > (if (tr == .f32) frame.readF32(ins.b) else @as(f32, @floatFromInt(frame.readI32(ins.b)))) else if (tl == .u64 or tr == .u64) frame.readU64(ins.a) > frame.readU64(ins.b) else if (tl == .i64 or tr == .i64) frame.readI64(ins.a) > frame.readI64(ins.b) else frame.readI32(ins.a) > frame.readI32(ins.b);
+            frame.writeBool(ins.dst, res);
         },
         .ge_dyn => {
-            const l = regs[ins.a];
-            const r = regs[ins.b];
-            const res = if (l.tag == .f64 or r.tag == .f64) VmInstance.asNumF64(l) >= VmInstance.asNumF64(r) else if (l.tag == .f32 or r.tag == .f32) (if (l.tag == .f32) l.asF32() else @as(f32, @floatFromInt(l.asI32()))) >= (if (r.tag == .f32) r.asF32() else @as(f32, @floatFromInt(r.asI32()))) else if (l.tag == .u64 or r.tag == .u64) l.asU64() >= r.asU64() else if (l.tag == .i64 or r.tag == .i64) l.asI64() >= r.asI64() else l.asI32() >= r.asI32();
-            regs[ins.dst] = TypedVal.fromBool(res);
-            pc.* += 1;
+            const tl = frame.readTag(ins.a);
+            const tr = frame.readTag(ins.b);
+            const res = if (tl == .f64 or tr == .f64) frame.readF64(ins.a) >= frame.readF64(ins.b) else if (tl == .f32 or tr == .f32) (if (tl == .f32) frame.readF32(ins.a) else @as(f32, @floatFromInt(frame.readI32(ins.a)))) >= (if (tr == .f32) frame.readF32(ins.b) else @as(f32, @floatFromInt(frame.readI32(ins.b)))) else if (tl == .u64 or tr == .u64) frame.readU64(ins.a) >= frame.readU64(ins.b) else if (tl == .i64 or tr == .i64) frame.readI64(ins.a) >= frame.readI64(ins.b) else frame.readI32(ins.a) >= frame.readI32(ins.b);
+            frame.writeBool(ins.dst, res);
         },
         .neg_dyn => {
-            const v = regs[ins.a];
-            if (v.tag == .f64) {
-                regs[ins.dst] = TypedVal.fromF64Bits(strictNegF64(v.asF64()));
-            } else if (v.tag == .f32) {
-                regs[ins.dst] = TypedVal.fromF32Bits(strictNegF32(v.asF32()));
-            } else if (v.tag == .u64) {
-                regs[ins.dst] = TypedVal.fromU64(0 -% v.asU64());
-            } else if (v.tag == .i64) {
-                regs[ins.dst] = TypedVal.fromI64(0 -% v.asI64());
-            } else if (v.tag == .u32) {
-                regs[ins.dst] = TypedVal.fromU32(0 -% v.asU32());
+            const tv = frame.readTag(ins.a);
+            if (tv == .f64) {
+                frame.writeF64Bits(ins.dst, strictNegF64(frame.readF64(ins.a)));
+            } else if (tv == .f32) {
+                frame.writeF32Bits(ins.dst, strictNegF32(frame.readF32(ins.a)));
+            } else if (tv == .u64) {
+                frame.writeU64(ins.dst, 0 -% frame.readU64(ins.a));
+            } else if (tv == .i64) {
+                frame.writeI64(ins.dst, 0 -% frame.readI64(ins.a));
+            } else if (tv == .u32) {
+                frame.writeU32(ins.dst, 0 -% frame.readU32(ins.a));
             } else {
-                regs[ins.dst] = TypedVal.fromI32(0 -% v.asI32());
+                frame.writeI32(ins.dst, 0 -% frame.readI32(ins.a));
             }
-            pc.* += 1;
         },
-        .const_i64 => {
-            regs[ins.dst] = TypedVal.fromI64(@bitCast(active_mod.const_pool_f64[@intCast(ins.imm32)]));
-            pc.* += 1;
-        },
-        .const_u32 => {
-            regs[ins.dst] = TypedVal.fromU32(@bitCast(ins.imm32));
-            pc.* += 1;
-        },
-        .const_u64 => {
-            regs[ins.dst] = TypedVal.fromU64(active_mod.const_pool_f64[@intCast(ins.imm32)]);
-            pc.* += 1;
-        },
-        .const_f32 => {
-            regs[ins.dst] = TypedVal.fromF32Bits(@bitCast(ins.imm32));
-            pc.* += 1;
-        },
-        .add_i64 => {
-            regs[ins.dst] = TypedVal.fromI64(regs[ins.a].asI64() +% regs[ins.b].asI64());
-            pc.* += 1;
-        },
-        .sub_i64 => {
-            regs[ins.dst] = TypedVal.fromI64(regs[ins.a].asI64() -% regs[ins.b].asI64());
-            pc.* += 1;
-        },
-        .mul_i64 => {
-            regs[ins.dst] = TypedVal.fromI64(regs[ins.a].asI64() *% regs[ins.b].asI64());
-            pc.* += 1;
-        },
+        .const_i64 => frame.writeI64(ins.dst, @bitCast(active_mod.const_pool_f64[@intCast(ins.imm32)])),
+        .const_u32 => frame.writeU32(ins.dst, @bitCast(ins.imm32)),
+        .const_u64 => frame.writeU64(ins.dst, active_mod.const_pool_f64[@intCast(ins.imm32)]),
+        .const_f32 => frame.writeF32Bits(ins.dst, @bitCast(ins.imm32)),
+        .add_i64 => frame.writeI64(ins.dst, frame.readI64(ins.a) +% frame.readI64(ins.b)),
+        .sub_i64 => frame.writeI64(ins.dst, frame.readI64(ins.a) -% frame.readI64(ins.b)),
+        .mul_i64 => frame.writeI64(ins.dst, frame.readI64(ins.a) *% frame.readI64(ins.b)),
         .div_i64 => {
-            const res = numeric_ops.divI64(regs[ins.a].asI64(), regs[ins.b].asI64()) catch {
-                self.setTrap("r01-t-divide-zero", "r01-division", span);
-                return TypedVal.undef();
+            const res = numeric_ops.divI64(frame.readI64(ins.a), frame.readI64(ins.b)) catch {
+                self.trapAt(tctx, 0, 1, "r01-t-divide-zero", "r01-division");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromI64(res);
-            pc.* += 1;
+            frame.writeI64(ins.dst, res);
         },
         .rem_i64 => {
-            const res = numeric_ops.remI64(regs[ins.a].asI64(), regs[ins.b].asI64()) catch {
-                self.setTrap("r01-t-remainder-zero", "r01-division", span);
-                return TypedVal.undef();
+            const res = numeric_ops.remI64(frame.readI64(ins.a), frame.readI64(ins.b)) catch {
+                self.trapAt(tctx, 0, 1, "r01-t-remainder-zero", "r01-division");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromI64(res);
-            pc.* += 1;
+            frame.writeI64(ins.dst, res);
         },
         .shl_i64 => {
-            const cnt = regs[ins.b].asI64();
+            const cnt = frame.readI64(ins.b);
             if (cnt < 0 or cnt >= 64) {
-                self.setTrap("r01-t-shift-count", "r01-shifts", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-shift-count", "r01-shifts");
+                return .{ .ret = TypedVal.undef() };
             }
             const s: u6 = @intCast(cnt);
-            regs[ins.dst] = TypedVal.fromI64(regs[ins.a].asI64() << s);
-            pc.* += 1;
+            frame.writeI64(ins.dst, frame.readI64(ins.a) << s);
         },
         .shr_i64 => {
-            const cnt = regs[ins.b].asI64();
+            const cnt = frame.readI64(ins.b);
             if (cnt < 0 or cnt >= 64) {
-                self.setTrap("r01-t-shift-count", "r01-shifts", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-shift-count", "r01-shifts");
+                return .{ .ret = TypedVal.undef() };
             }
             const s: u6 = @intCast(cnt);
-            regs[ins.dst] = TypedVal.fromI64(regs[ins.a].asI64() >> s);
-            pc.* += 1;
+            frame.writeI64(ins.dst, frame.readI64(ins.a) >> s);
         },
         .ushr_i64 => {
-            const cnt = regs[ins.b].asI64();
+            const cnt = frame.readI64(ins.b);
             if (cnt < 0 or cnt >= 64) {
-                self.setTrap("r01-t-shift-count", "r01-shifts", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-shift-count", "r01-shifts");
+                return .{ .ret = TypedVal.undef() };
             }
             const s: u6 = @intCast(cnt);
-            const u: u64 = @bitCast(regs[ins.a].asI64());
-            regs[ins.dst] = TypedVal.fromI64(@bitCast(u >> s));
-            pc.* += 1;
+            const u: u64 = @bitCast(frame.readI64(ins.a));
+            frame.writeI64(ins.dst, @bitCast(u >> s));
         },
-        .lt_i64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asI64() < regs[ins.b].asI64());
-            pc.* += 1;
-        },
-        .le_i64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asI64() <= regs[ins.b].asI64());
-            pc.* += 1;
-        },
-        .gt_i64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asI64() > regs[ins.b].asI64());
-            pc.* += 1;
-        },
-        .ge_i64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asI64() >= regs[ins.b].asI64());
-            pc.* += 1;
-        },
+        .lt_i64 => frame.writeBool(ins.dst, frame.readI64(ins.a) < frame.readI64(ins.b)),
+        .le_i64 => frame.writeBool(ins.dst, frame.readI64(ins.a) <= frame.readI64(ins.b)),
+        .gt_i64 => frame.writeBool(ins.dst, frame.readI64(ins.a) > frame.readI64(ins.b)),
+        .ge_i64 => frame.writeBool(ins.dst, frame.readI64(ins.a) >= frame.readI64(ins.b)),
         .div_u32 => {
-            const b = regs[ins.b].asU32();
+            const b = frame.readU32(ins.b);
             if (b == 0) {
-                self.setTrap("r01-t-divide-zero", "r01-division", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-divide-zero", "r01-division");
+                return .{ .ret = TypedVal.undef() };
             }
-            regs[ins.dst] = TypedVal.fromU32(regs[ins.a].asU32() / b);
-            pc.* += 1;
+            frame.writeU32(ins.dst, frame.readU32(ins.a) / b);
         },
         .rem_u32 => {
-            const b = regs[ins.b].asU32();
+            const b = frame.readU32(ins.b);
             if (b == 0) {
-                self.setTrap("r01-t-remainder-zero", "r01-division", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-remainder-zero", "r01-division");
+                return .{ .ret = TypedVal.undef() };
             }
-            regs[ins.dst] = TypedVal.fromU32(regs[ins.a].asU32() % b);
-            pc.* += 1;
+            frame.writeU32(ins.dst, frame.readU32(ins.a) % b);
         },
-        .lt_u32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU32() < regs[ins.b].asU32());
-            pc.* += 1;
-        },
-        .le_u32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU32() <= regs[ins.b].asU32());
-            pc.* += 1;
-        },
-        .gt_u32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU32() > regs[ins.b].asU32());
-            pc.* += 1;
-        },
-        .ge_u32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU32() >= regs[ins.b].asU32());
-            pc.* += 1;
-        },
+        .lt_u32 => frame.writeBool(ins.dst, frame.readU32(ins.a) < frame.readU32(ins.b)),
+        .le_u32 => frame.writeBool(ins.dst, frame.readU32(ins.a) <= frame.readU32(ins.b)),
+        .gt_u32 => frame.writeBool(ins.dst, frame.readU32(ins.a) > frame.readU32(ins.b)),
+        .ge_u32 => frame.writeBool(ins.dst, frame.readU32(ins.a) >= frame.readU32(ins.b)),
         .div_u64 => {
-            const b = regs[ins.b].asU64();
+            const b = frame.readU64(ins.b);
             if (b == 0) {
-                self.setTrap("r01-t-divide-zero", "r01-division", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-divide-zero", "r01-division");
+                return .{ .ret = TypedVal.undef() };
             }
-            regs[ins.dst] = TypedVal.fromU64(regs[ins.a].asU64() / b);
-            pc.* += 1;
+            frame.writeU64(ins.dst, frame.readU64(ins.a) / b);
         },
         .rem_u64 => {
-            const b = regs[ins.b].asU64();
+            const b = frame.readU64(ins.b);
             if (b == 0) {
-                self.setTrap("r01-t-remainder-zero", "r01-division", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-remainder-zero", "r01-division");
+                return .{ .ret = TypedVal.undef() };
             }
-            regs[ins.dst] = TypedVal.fromU64(regs[ins.a].asU64() % b);
-            pc.* += 1;
+            frame.writeU64(ins.dst, frame.readU64(ins.a) % b);
         },
-        .lt_u64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU64() < regs[ins.b].asU64());
-            pc.* += 1;
-        },
-        .le_u64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU64() <= regs[ins.b].asU64());
-            pc.* += 1;
-        },
-        .gt_u64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU64() > regs[ins.b].asU64());
-            pc.* += 1;
-        },
-        .ge_u64 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asU64() >= regs[ins.b].asU64());
-            pc.* += 1;
-        },
-        .add_f32 => {
-            regs[ins.dst] = TypedVal.fromF32Bits(strictAddF32(regs[ins.a].asF32(), regs[ins.b].asF32()));
-            pc.* += 1;
-        },
-        .sub_f32 => {
-            regs[ins.dst] = TypedVal.fromF32Bits(strictSubF32(regs[ins.a].asF32(), regs[ins.b].asF32()));
-            pc.* += 1;
-        },
-        .mul_f32 => {
-            regs[ins.dst] = TypedVal.fromF32Bits(strictMulF32(regs[ins.a].asF32(), regs[ins.b].asF32()));
-            pc.* += 1;
-        },
-        .div_f32 => {
-            regs[ins.dst] = TypedVal.fromF32Bits(strictDivF32(regs[ins.a].asF32(), regs[ins.b].asF32()));
-            pc.* += 1;
-        },
-        .rem_f32 => {
-            regs[ins.dst] = TypedVal.fromF32Bits(strictRemF32(regs[ins.a].asF32(), regs[ins.b].asF32()));
-            pc.* += 1;
-        },
-        .neg_f32 => {
-            regs[ins.dst] = TypedVal.fromF32Bits(strictNegF32(regs[ins.a].asF32()));
-            pc.* += 1;
-        },
-        .lt_f32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF32() < regs[ins.b].asF32());
-            pc.* += 1;
-        },
-        .le_f32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF32() <= regs[ins.b].asF32());
-            pc.* += 1;
-        },
-        .gt_f32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF32() > regs[ins.b].asF32());
-            pc.* += 1;
-        },
-        .ge_f32 => {
-            regs[ins.dst] = TypedVal.fromBool(regs[ins.a].asF32() >= regs[ins.b].asF32());
-            pc.* += 1;
-        },
+        .lt_u64 => frame.writeBool(ins.dst, frame.readU64(ins.a) < frame.readU64(ins.b)),
+        .le_u64 => frame.writeBool(ins.dst, frame.readU64(ins.a) <= frame.readU64(ins.b)),
+        .gt_u64 => frame.writeBool(ins.dst, frame.readU64(ins.a) > frame.readU64(ins.b)),
+        .ge_u64 => frame.writeBool(ins.dst, frame.readU64(ins.a) >= frame.readU64(ins.b)),
+        .add_f32 => frame.writeF32Bits(ins.dst, strictAddF32(frame.readF32(ins.a), frame.readF32(ins.b))),
+        .sub_f32 => frame.writeF32Bits(ins.dst, strictSubF32(frame.readF32(ins.a), frame.readF32(ins.b))),
+        .mul_f32 => frame.writeF32Bits(ins.dst, strictMulF32(frame.readF32(ins.a), frame.readF32(ins.b))),
+        .div_f32 => frame.writeF32Bits(ins.dst, strictDivF32(frame.readF32(ins.a), frame.readF32(ins.b))),
+        .rem_f32 => frame.writeF32Bits(ins.dst, strictRemF32(frame.readF32(ins.a), frame.readF32(ins.b))),
+        .neg_f32 => frame.writeF32Bits(ins.dst, strictNegF32(frame.readF32(ins.a))),
+        .lt_f32 => frame.writeBool(ins.dst, frame.readF32(ins.a) < frame.readF32(ins.b)),
+        .le_f32 => frame.writeBool(ins.dst, frame.readF32(ins.a) <= frame.readF32(ins.b)),
+        .gt_f32 => frame.writeBool(ins.dst, frame.readF32(ins.a) > frame.readF32(ins.b)),
+        .ge_f32 => frame.writeBool(ins.dst, frame.readF32(ins.a) >= frame.readF32(ins.b)),
         .f32_round => {
             @setFloatMode(.strict);
-            const f: f32 = @floatCast(regs[ins.a].asF64());
-            regs[ins.dst] = TypedVal.fromF32Bits(canonF32(f));
-            pc.* += 1;
+            const f: f32 = @floatCast(frame.readF64(ins.a));
+            frame.writeF32Bits(ins.dst, canonF32(f));
         },
         .int_wrap => {
-            const raw: u64 = regs[ins.a].payload;
-            regs[ins.dst] = switch (ins.imm32) {
-                8 => TypedVal.fromI32(@as(i32, @as(i8, @bitCast(@as(u8, @truncate(raw)))))),
-                -8 => TypedVal.fromU32(@as(u32, @as(u8, @truncate(raw)))),
-                16 => TypedVal.fromI32(@as(i32, @as(i16, @bitCast(@as(u16, @truncate(raw)))))),
-                -16 => TypedVal.fromU32(@as(u32, @as(u16, @truncate(raw)))),
-                -32 => TypedVal.fromU32(@as(u32, @truncate(raw))),
-                -64 => TypedVal.fromU64(raw),
-                64 => TypedVal.fromI64(@bitCast(raw)),
-                else => TypedVal.fromI32(@bitCast(@as(u32, @truncate(raw)))),
-            };
-            pc.* += 1;
+            const raw: u64 = frame.readRaw(ins.a);
+            switch (ins.imm32) {
+                8 => frame.writeI32(ins.dst, @as(i32, @as(i8, @bitCast(@as(u8, @truncate(raw)))))),
+                -8 => frame.writeU32(ins.dst, @as(u32, @as(u8, @truncate(raw)))),
+                16 => frame.writeI32(ins.dst, @as(i32, @as(i16, @bitCast(@as(u16, @truncate(raw)))))),
+                -16 => frame.writeU32(ins.dst, @as(u32, @as(u16, @truncate(raw)))),
+                -32 => frame.writeU32(ins.dst, @as(u32, @truncate(raw))),
+                -64 => frame.writeU64(ins.dst, raw),
+                64 => frame.writeI64(ins.dst, @bitCast(raw)),
+                else => frame.writeI32(ins.dst, @bitCast(@as(u32, @truncate(raw)))),
+            }
         },
         .math_unary => {
             @setFloatMode(.strict);
             const mop: bc.MathUnaryOp = @enumFromInt(@as(u32, @intCast(ins.imm32)));
             if (mop == .clz32) {
-                const u: u32 = regs[ins.a].asU32();
-                regs[ins.dst] = TypedVal.fromI32(@intCast(@clz(u)));
+                const u: u32 = frame.readU32(ins.a);
+                frame.writeI32(ins.dst, @intCast(@clz(u)));
             } else if (mop == .is_nan) {
-                const v = regs[ins.a];
-                const r = switch (v.tag) {
-                    .f64 => std.math.isNan(v.asF64()),
-                    .f32 => std.math.isNan(v.asF32()),
+                const r = switch (frame.readTag(ins.a)) {
+                    .f64 => std.math.isNan(frame.readF64(ins.a)),
+                    .f32 => std.math.isNan(frame.readF32(ins.a)),
                     else => false,
                 };
-                regs[ins.dst] = TypedVal.fromBool(r);
+                frame.writeBool(ins.dst, r);
             } else if (mop == .is_finite) {
-                const v = regs[ins.a];
-                const r = switch (v.tag) {
+                const r = switch (frame.readTag(ins.a)) {
                     .i32, .i64, .u32, .u64 => true,
-                    .f64 => std.math.isFinite(v.asF64()),
-                    .f32 => std.math.isFinite(v.asF32()),
+                    .f64 => std.math.isFinite(frame.readF64(ins.a)),
+                    .f32 => std.math.isFinite(frame.readF32(ins.a)),
                     else => false,
                 };
-                regs[ins.dst] = TypedVal.fromBool(r);
+                frame.writeBool(ins.dst, r);
             } else if (mop == .is_integer) {
-                const v = regs[ins.a];
-                const r = switch (v.tag) {
+                const r = switch (frame.readTag(ins.a)) {
                     .i32, .i64, .u32, .u64 => true,
                     .f64 => blk: {
-                        const x = v.asF64();
+                        const x = frame.readF64(ins.a);
                         break :blk std.math.isFinite(x) and @trunc(x) == x;
                     },
                     .f32 => blk: {
-                        const x = v.asF32();
+                        const x = frame.readF32(ins.a);
                         break :blk std.math.isFinite(x) and @trunc(x) == x;
                     },
                     else => false,
                 };
-                regs[ins.dst] = TypedVal.fromBool(r);
+                frame.writeBool(ins.dst, r);
             } else {
-                const x = regs[ins.a].asF64();
+                const x = frame.readF64(ins.a);
                 const res: f64 = switch (mop) {
                     .abs => @abs(x),
                     .floor => @floor(x),
@@ -923,18 +730,17 @@ pub fn execNumericOp(
                     .log => @log(x),
                     .clz32, .is_nan, .is_finite, .is_integer => unreachable,
                 };
-                regs[ins.dst] = TypedVal.fromF64Bits(canonF64(res));
+                frame.writeF64Bits(ins.dst, canonF64(res));
             }
-            pc.* += 1;
         },
         .math_binary => {
             @setFloatMode(.strict);
             const mop: bc.MathBinaryOp = @enumFromInt(@as(u32, @intCast(ins.imm32)));
             if (mop == .imul) {
-                regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() *% regs[ins.b].asI32());
+                frame.writeI32(ins.dst, frame.readI32(ins.a) *% frame.readI32(ins.b));
             } else {
-                const x = regs[ins.a].asF64();
-                const y = regs[ins.b].asF64();
+                const x = frame.readF64(ins.a);
+                const y = frame.readF64(ins.b);
                 const res: f64 = switch (mop) {
                     .min => blk: {
                         if (std.math.isNan(x) or std.math.isNan(y)) break :blk std.math.nan(f64);
@@ -963,18 +769,16 @@ pub fn execNumericOp(
                     .atan2 => std.math.atan2(x, y),
                     .imul => unreachable,
                 };
-                regs[ins.dst] = TypedVal.fromF64Bits(canonF64(res));
+                frame.writeF64Bits(ins.dst, canonF64(res));
             }
-            pc.* += 1;
         },
         .conv_scalar => {
             const conv: bc.ConvCode = @enumFromInt(@as(u32, @intCast(ins.imm32)));
-            regs[ins.dst] = evalConvScalar(self, regs[ins.a], conv, span);
-            if (self.failed) return TypedVal.undef();
-            pc.* += 1;
+            const res = evalConvScalar(self, frame.toTypedVal(ins.a), conv, tctx);
+            if (self.failed) return .{ .ret = TypedVal.undef() };
+            frame.fromTypedVal(ins.dst, res);
         },
-        // --- v3 Lexical Closure Environments (108-110) ---
         else => unreachable,
     }
-    return null;
+    return .next;
 }

@@ -467,8 +467,6 @@ pub const MethodInlineCache = struct {
     }
 };
 
-pub const OverflowRegFrame = struct {
-    regs: []TypedVal,
-    prev: ?*OverflowRegFrame = null,
-};
+pub const OverflowRegFrame = @import("reg-file.zig").OverflowRegFrame;
+
 

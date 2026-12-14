@@ -4,218 +4,209 @@ const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
 const gc_mod = @import("../gen-gc.zig");
 const rt_mod = @import("../tsfg-core-runtime.zig");
-const platform = @import("../tsfg-platform.zig");
 const predecode = @import("predecode.zig");
+const reg_file_mod = @import("reg-file.zig");
+const dispatch_fast = @import("dispatch-fast.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
 const VmInstance = interp.VmInstance;
 const Op = types.Op;
-const ValTag = types.ValTag;
 const TypedVal = types.TypedVal;
+const RegFrame = reg_file_mod.RegFrame;
+const TrapCtx = dispatch_fast.TrapCtx;
+const StepOutcome = dispatch_fast.StepOutcome;
 
 pub fn execCollectionOp(
     self: *VmInstance,
     active_mod: *const bc.VerifiedModule,
-    regs: []TypedVal,
+    frame: RegFrame,
     ins: predecode.PredecodedInst,
     op_e: Op,
-    span: bc.SourceSpan,
-    pc: *usize,
-) ?TypedVal {
+    tctx: TrapCtx,
+) StepOutcome {
     switch (op_e) {
         .const_str => {
             const units = active_mod.const_pool_str[@intCast(ins.imm32)];
-            regs[ins.dst] = self.allocString(units) catch {
-                self.setAbort("r05-execution-abort-oom", span);
-                return TypedVal.undef();
+            const obj = self.rt.allocStringU16(units) catch {
+                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                return .{ .ret = TypedVal.undef() };
             };
-            self.maybeGcSafepoint(false, span);
-            pc.* += 1;
+            frame.writeRef(ins.dst, .string, obj);
+            self.maybeGcSafepointAt(false, tctx);
         },
         .str_len => {
-            const sobj = VmInstance.getStringObj(regs[ins.a]) orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                return TypedVal.undef();
+            const sobj = frame.getStringObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromI32(@intCast(rt_mod.stringLenU16(sobj)));
-            pc.* += 1;
+            frame.writeI32(ins.dst, @intCast(rt_mod.stringLenU16(sobj)));
         },
         .str_concat => {
-            var a_slot: ?*gc_mod.GcObject = VmInstance.getStringObj(regs[ins.a]) orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                return TypedVal.undef();
+            var a_slot: ?*gc_mod.GcObject = frame.getStringObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             };
-            var b_slot: ?*gc_mod.GcObject = VmInstance.getStringObj(regs[ins.b]) orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                return TypedVal.undef();
+            var b_slot: ?*gc_mod.GcObject = frame.getStringObj(ins.b) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             };
             const merged = self.rt.stringConcat(&a_slot, &b_slot) catch {
-                self.setAbort("r05-execution-abort-oom", span);
-                return TypedVal.undef();
+                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromStringObj(merged);
-            self.maybeGcSafepoint(false, span);
-            pc.* += 1;
+            frame.writeRef(ins.dst, .string, merged);
+            self.maybeGcSafepointAt(false, tctx);
         },
         .str_slice => {
-            var s_slot: ?*gc_mod.GcObject = VmInstance.getStringObj(regs[ins.a]) orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                return TypedVal.undef();
+            var s_slot: ?*gc_mod.GcObject = frame.getStringObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             };
-            const st = regs[ins.b].asI32();
-            const en = regs[@intCast(ins.imm32)].asI32();
+            const st = frame.readI32(ins.b);
+            const en = frame.readI32(@intCast(ins.imm32));
             const sliced = self.rt.stringSlice(&s_slot, st, en) catch {
-                self.setAbort("r05-execution-abort-oom", span);
-                return TypedVal.undef();
+                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromStringObj(sliced);
-            self.maybeGcSafepoint(false, span);
-            pc.* += 1;
+            frame.writeRef(ins.dst, .string, sliced);
+            self.maybeGcSafepointAt(false, tctx);
         },
         .str_char_code_at => {
-            const sobj = VmInstance.getStringObj(regs[ins.a]) orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                return TypedVal.undef();
+            const sobj = frame.getStringObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             };
-            const idx_i = regs[ins.b].asI32();
+            const idx_i = frame.readI32(ins.b);
             if (idx_i < 0) {
-                self.setTrap("r01-t-bounds", "r01-strings", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             }
             const cu = rt_mod.stringCharCodeAt(sobj, @intCast(idx_i)) catch {
-                self.setTrap("r01-t-bounds", "r01-strings", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromI32(@intCast(cu));
-            pc.* += 1;
+            frame.writeI32(ins.dst, @intCast(cu));
         },
         .str_view => {
-            var s_slot: ?*gc_mod.GcObject = VmInstance.getStringObj(regs[ins.a]) orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                return TypedVal.undef();
+            var s_slot: ?*gc_mod.GcObject = frame.getStringObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             };
             if (ins.imm32 != 0) {
                 const lossy = self.rt.stringToLossyUtf8(&s_slot) catch {
-                    self.setAbort("r05-execution-abort-oom", span);
-                    return TypedVal.undef();
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
                 };
-                regs[ins.dst] = TypedVal.fromStringObj(lossy);
+                frame.writeRef(ins.dst, .string, lossy);
             } else {
                 _ = rt_mod.stringToStrictView(s_slot.?) catch {
-                    self.setTrap("r01-t-invalid-utf8", "r01-strings", span);
-                    return TypedVal.undef();
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-utf8", "r01-strings");
+                    return .{ .ret = TypedVal.undef() };
                 };
-                regs[ins.dst] = regs[ins.a];
+                frame.mov(ins.dst, ins.a);
             }
-            pc.* += 1;
         },
         .str_view_len => {
-            const sobj = VmInstance.getStringObj(regs[ins.a]) orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                return TypedVal.undef();
+            const sobj = frame.getStringObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             };
             const blen = rt_mod.stringViewByteLen(sobj) catch {
-                self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromU32(blen);
-            pc.* += 1;
+            frame.writeU32(ins.dst, blen);
         },
         .str_view_byte_at => {
-            const sobj = VmInstance.getStringObj(regs[ins.a]) orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                return TypedVal.undef();
+            const sobj = frame.getStringObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             };
-            const idx_i = regs[ins.b].asI32();
+            const idx_i = frame.readI32(ins.b);
             if (idx_i < 0) {
-                self.setTrap("r01-t-bounds", "r01-strings", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             }
             const bval = rt_mod.stringViewByteAt(sobj, @intCast(idx_i)) catch |err| {
                 if (err == error.IndexOutOfBounds) {
-                    self.setTrap("r01-t-bounds", "r01-strings", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-strings");
                 } else {
-                    self.setTrap("r01-t-invalid-handle", "r01-strings", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
                 }
-                return TypedVal.undef();
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromU32(bval);
-            pc.* += 1;
+            frame.writeU32(ins.dst, bval);
         },
         .collection_entries => {
-            const c_v = regs[ins.a];
-            var c_slot: ?*gc_mod.GcObject = c_v.obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            const c_tag = frame.readTag(ins.a);
+            var c_slot: ?*gc_mod.GcObject = frame.getManagedObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             };
             const arr_obj = if (ins.imm32 == 1) blk: {
-                if (c_v.tag != .set or c_slot.?.kind != .set_obj) {
-                    self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                    return TypedVal.undef();
+                if (c_tag != .set or c_slot.?.kind != .set_obj) {
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                    return .{ .ret = TypedVal.undef() };
                 }
                 break :blk self.rt.setValuesArray(&c_slot) catch |err| {
                     if (err == error.OutOfMemory) {
-                        self.setAbort("r05-execution-abort-oom", span);
+                        self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                     } else {
-                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                     }
-                    return TypedVal.undef();
+                    return .{ .ret = TypedVal.undef() };
                 };
             } else blk: {
-                if (c_v.tag != .map or c_slot.?.kind != .map_obj) {
-                    self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                    return TypedVal.undef();
+                if (c_tag != .map or c_slot.?.kind != .map_obj) {
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                    return .{ .ret = TypedVal.undef() };
                 }
                 break :blk self.rt.mapEntriesArray(&c_slot) catch |err| {
                     if (err == error.OutOfMemory) {
-                        self.setAbort("r05-execution-abort-oom", span);
+                        self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                     } else {
-                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                     }
-                    return TypedVal.undef();
+                    return .{ .ret = TypedVal.undef() };
                 };
             };
-            regs[ins.a].obj_ptr = c_slot;
-            regs[ins.dst] = TypedVal.fromArrayObj(arr_obj);
-            self.maybeGcSafepoint(false, span);
-            pc.* += 1;
+            frame.updateRefPtr(ins.a, c_slot);
+            frame.writeRef(ins.dst, .array, arr_obj);
+            self.maybeGcSafepointAt(false, tctx);
         },
         .str_to_string => {
-            regs[ins.dst] = self.formatValToString(regs[ins.a], span);
-            if (self.failed) return TypedVal.undef();
-            pc.* += 1;
+            const formatted = self.formatValToStringAt(frame.toTypedVal(ins.a), tctx);
+            if (self.failed) return .{ .ret = TypedVal.undef() };
+            frame.fromTypedVal(ins.dst, formatted);
         },
         .str_to_case => {
-            var s_slot: ?*gc_mod.GcObject = VmInstance.getStringObj(regs[ins.a]) orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-strings", span);
-                return TypedVal.undef();
+            var s_slot: ?*gc_mod.GcObject = frame.getStringObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-strings");
+                return .{ .ret = TypedVal.undef() };
             };
             const converted = self.rt.stringCaseConvert(&s_slot, ins.imm32 != 0) catch {
-                self.setAbort("r05-execution-abort-oom", span);
-                return TypedVal.undef();
+                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromStringObj(converted);
-            self.maybeGcSafepoint(false, span);
-            pc.* += 1;
+            frame.writeRef(ins.dst, .string, converted);
+            self.maybeGcSafepointAt(false, tctx);
         },
         .console_log => {
-            if (VmInstance.getStringObj(regs[ins.a])) |sobj| {
+            if (frame.getStringObj(ins.a)) |sobj| {
                 self.rt.writeLog(ins.imm32, sobj.bytes);
             } else {
-                const tmp = self.formatValToString(regs[ins.a], span);
-                if (self.failed) return TypedVal.undef();
+                const tmp = self.formatValToStringAt(frame.toTypedVal(ins.a), tctx);
+                if (self.failed) return .{ .ret = TypedVal.undef() };
                 if (VmInstance.getStringObj(tmp)) |ts| {
                     self.rt.writeLog(ins.imm32, ts.bytes);
                 } else {
                     self.rt.writeLog(ins.imm32, "");
                 }
             }
-            pc.* += 1;
         },
         .typeof_op => {
-            const v = regs[ins.a];
-            const tname: []const u8 = switch (v.tag) {
+            const tname: []const u8 = switch (frame.readTag(ins.a)) {
                 .@"undefined" => "undefined",
                 .@"null", .ref, .array, .span, .map, .set, .scratch_span, .vec2f, .vec3f, .vec4f, .quatf, .mat4f, .byte_reader, .byte_writer => "object",
                 .bool => "boolean",
@@ -224,287 +215,261 @@ pub fn execCollectionOp(
                 .closure => "function",
             };
             const sobj = self.rt.allocStringUtf8(tname) catch {
-                self.setAbort("r05-execution-abort-oom", span);
-                return TypedVal.undef();
+                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromStringObj(sobj);
-            pc.* += 1;
+            frame.writeRef(ins.dst, .string, sobj);
         },
         .instanceof_op => {
-            const v = regs[ins.a];
             const is_inst = if (ins.imm32 == -1)
-                (v.tag == .map and v.obj_ptr != null)
+                (frame.getManagedObjWithTag(ins.a, .map) != null)
             else if (ins.imm32 == -2)
-                (v.tag == .set and v.obj_ptr != null)
-            else
-                (v.tag == .ref and v.obj_ptr != null and v.obj_ptr.?.type_id == @as(u32, @bitCast(ins.imm32)));
-            regs[ins.dst] = TypedVal.fromBool(is_inst);
-            pc.* += 1;
+                (frame.getManagedObjWithTag(ins.a, .set) != null)
+            else blk: {
+                const obj = frame.getManagedObjWithTag(ins.a, .ref) orelse break :blk false;
+                break :blk obj.type_id == @as(u32, @bitCast(ins.imm32));
+            };
+            frame.writeBool(ins.dst, is_inst);
         },
         .env_new => {
-            var parent_slot: ?*gc_mod.GcObject = if (ins.b == 0xFFFF) null else regs[ins.b].obj_ptr;
+            var parent_slot: ?*gc_mod.GcObject = if (ins.b == 0xFFFF) null else frame.getManagedObj(ins.b);
             const env_obj = self.rt.allocEnv(ins.a, &parent_slot) catch {
-                self.setAbort("r05-execution-abort-oom", span);
-                return TypedVal.undef();
+                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                return .{ .ret = TypedVal.undef() };
             };
             if (ins.b != 0xFFFF and parent_slot != null) {
-                regs[ins.b].obj_ptr = parent_slot;
+                frame.updateRefPtr(ins.b, parent_slot);
             }
-            regs[ins.dst] = TypedVal.fromObj(env_obj);
-            self.maybeGcSafepoint(false, span);
-            pc.* += 1;
+            frame.writeRef(ins.dst, .ref, env_obj);
+            self.maybeGcSafepointAt(false, tctx);
         },
         .env_get => {
-            const env_obj = regs[ins.a].obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-closures", span);
-                return TypedVal.undef();
+            const env_obj = frame.getManagedObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-closures");
+                return .{ .ret = TypedVal.undef() };
             };
             if (ins.imm32 == -1) {
                 var cur = env_obj;
                 var d: u16 = 0;
                 while (d < ins.b) : (d += 1) {
                     if (cur.kind != .closure_env or cur.edges.len == 0) {
-                        self.setTrap("r01-t-bounds", "r01-closures", span);
-                        return TypedVal.undef();
+                        self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-closures");
+                        return .{ .ret = TypedVal.undef() };
                     }
                     cur = cur.edges[0] orelse {
-                        self.setTrap("r01-t-bounds", "r01-closures", span);
-                        return TypedVal.undef();
+                        self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-closures");
+                        return .{ .ret = TypedVal.undef() };
                     };
                 }
                 if (cur.kind != .closure_env) {
-                    self.setTrap("r01-t-bounds", "r01-closures", span);
-                    return TypedVal.undef();
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-closures");
+                    return .{ .ret = TypedVal.undef() };
                 }
-                regs[ins.dst] = TypedVal.fromObj(cur);
-                pc.* += 1;
-                return null;
+                frame.writeRef(ins.dst, .ref, cur);
+                return .next;
             }
             const val = rt_mod.R06Runtime.envGet(env_obj, ins.b, @intCast(ins.imm32)) catch {
-                self.setTrap("r01-t-bounds", "r01-closures", span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-closures");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromTsfgVal(val);
-            pc.* += 1;
+            frame.fromTsfgVal(ins.dst, val);
         },
         .env_set => {
-            const env_obj = regs[ins.a].obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-closures", span);
-                return TypedVal.undef();
+            const env_obj = frame.getManagedObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-closures");
+                return .{ .ret = TypedVal.undef() };
             };
-            self.rt.envSet(env_obj, ins.b, @intCast(ins.imm32), regs[ins.dst].toTsfgVal()) catch |err| {
+            self.rt.envSet(env_obj, ins.b, @intCast(ins.imm32), frame.toTsfgVal(ins.dst)) catch |err| {
                 if (err == error.OutOfMemory) {
-                    self.setAbort("r05-execution-abort-oom", span);
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                 } else {
-                    self.setTrap("r01-t-bounds", "r01-closures", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-closures");
                 }
-                return TypedVal.undef();
+                return .{ .ret = TypedVal.undef() };
             };
-            pc.* += 1;
         },
         // --- v3 Managed Map<K,V> (111-116) ---
         .map_new => {
             const m_obj = self.rt.allocMap() catch {
-                self.setAbort("r05-execution-abort-oom", span);
-                return TypedVal.undef();
+                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromMapObj(m_obj);
-            self.maybeGcSafepoint(false, span);
-            pc.* += 1;
+            frame.writeRef(ins.dst, .map, m_obj);
+            self.maybeGcSafepointAt(false, tctx);
         },
         .map_get => {
-            const m_v = regs[ins.a];
-            const m_obj = m_v.obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            const m_obj = frame.getManagedObjWithTag(ins.a, .map) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             };
-            if (m_v.tag != .map or m_obj.kind != .map_obj) {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            if (m_obj.kind != .map_obj) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             }
-            const got = rt_mod.R06Runtime.mapGet(m_obj, regs[ins.b].toTsfgVal()) catch {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            const got = rt_mod.R06Runtime.mapGet(m_obj, frame.toTsfgVal(ins.b)) catch {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromTsfgVal(got);
-            pc.* += 1;
+            frame.fromTsfgVal(ins.dst, got);
         },
         .map_set => {
-            const m_v = regs[ins.a];
-            const m_obj = m_v.obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            const m_obj = frame.getManagedObjWithTag(ins.a, .map) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             };
-            if (m_v.tag != .map or m_obj.kind != .map_obj) {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            if (m_obj.kind != .map_obj) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             }
             var m_slot: ?*gc_mod.GcObject = m_obj;
-            self.rt.mapSet(&m_slot, regs[ins.b].toTsfgVal(), regs[ins.dst].toTsfgVal()) catch |err| {
+            self.rt.mapSet(&m_slot, frame.toTsfgVal(ins.b), frame.toTsfgVal(ins.dst)) catch |err| {
                 if (err == error.OutOfMemory) {
-                    self.setAbort("r05-execution-abort-oom", span);
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                 } else {
-                    self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 }
-                return TypedVal.undef();
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.a].obj_ptr = m_slot;
-            pc.* += 1;
+            frame.updateRefPtr(ins.a, m_slot);
         },
         .map_has => {
-            const m_v = regs[ins.a];
-            const m_obj = m_v.obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            const m_obj = frame.getManagedObjWithTag(ins.a, .map) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             };
-            if (m_v.tag != .map or m_obj.kind != .map_obj) {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            if (m_obj.kind != .map_obj) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             }
-            const found = rt_mod.R06Runtime.mapHas(m_obj, regs[ins.b].toTsfgVal()) catch false;
-            regs[ins.dst] = TypedVal.fromBool(found);
-            pc.* += 1;
+            const found = rt_mod.R06Runtime.mapHas(m_obj, frame.toTsfgVal(ins.b)) catch false;
+            frame.writeBool(ins.dst, found);
         },
         .map_delete => {
-            const m_v = regs[ins.a];
-            const m_obj = m_v.obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            const m_obj = frame.getManagedObjWithTag(ins.a, .map) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             };
-            if (m_v.tag != .map or m_obj.kind != .map_obj) {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            if (m_obj.kind != .map_obj) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             }
-            const removed = self.rt.mapDelete(m_obj, regs[ins.b].toTsfgVal()) catch |err| {
+            const removed = self.rt.mapDelete(m_obj, frame.toTsfgVal(ins.b)) catch |err| {
                 if (err == error.OutOfMemory) {
-                    self.setAbort("r05-execution-abort-oom", span);
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                 } else {
-                    self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 }
-                return TypedVal.undef();
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromBool(removed);
-            pc.* += 1;
+            frame.writeBool(ins.dst, removed);
         },
         .map_size => {
-            const m_v = regs[ins.a];
-            const m_obj = m_v.obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            const m_obj = frame.getManagedObjWithTag(ins.a, .map) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             };
-            if (m_v.tag != .map or m_obj.kind != .map_obj) {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            if (m_obj.kind != .map_obj) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             }
             if (ins.imm32 == 1) {
                 self.rt.mapClear(m_obj) catch |err| {
                     if (err == error.OutOfMemory) {
-                        self.setAbort("r05-execution-abort-oom", span);
+                        self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                     } else {
-                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                     }
-                    return TypedVal.undef();
+                    return .{ .ret = TypedVal.undef() };
                 };
-                regs[ins.dst] = TypedVal.undef();
+                frame.writeUndef(ins.dst);
             } else {
-                regs[ins.dst] = TypedVal.fromU32(rt_mod.R06Runtime.mapSize(m_obj));
+                frame.writeU32(ins.dst, rt_mod.R06Runtime.mapSize(m_obj));
             }
-            pc.* += 1;
         },
         // --- v3 Managed Set<T> (117-121) ---
         .set_new => {
             const s_obj = self.rt.allocSet() catch {
-                self.setAbort("r05-execution-abort-oom", span);
-                return TypedVal.undef();
+                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromSetObj(s_obj);
-            self.maybeGcSafepoint(false, span);
-            pc.* += 1;
+            frame.writeRef(ins.dst, .set, s_obj);
+            self.maybeGcSafepointAt(false, tctx);
         },
         .set_add => {
-            const s_v = regs[ins.a];
-            const s_obj = s_v.obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            const s_obj = frame.getManagedObjWithTag(ins.a, .set) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             };
-            if (s_v.tag != .set or s_obj.kind != .set_obj) {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            if (s_obj.kind != .set_obj) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             }
             var s_slot: ?*gc_mod.GcObject = s_obj;
-            self.rt.setAdd(&s_slot, regs[ins.b].toTsfgVal()) catch |err| {
+            self.rt.setAdd(&s_slot, frame.toTsfgVal(ins.b)) catch |err| {
                 if (err == error.OutOfMemory) {
-                    self.setAbort("r05-execution-abort-oom", span);
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                 } else {
-                    self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 }
-                return TypedVal.undef();
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.a].obj_ptr = s_slot;
-            pc.* += 1;
+            frame.updateRefPtr(ins.a, s_slot);
         },
         .set_has => {
-            const s_v = regs[ins.a];
-            const s_obj = s_v.obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            const s_obj = frame.getManagedObjWithTag(ins.a, .set) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             };
-            if (s_v.tag != .set or s_obj.kind != .set_obj) {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            if (s_obj.kind != .set_obj) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             }
-            const found = rt_mod.R06Runtime.setHas(s_obj, regs[ins.b].toTsfgVal()) catch false;
-            regs[ins.dst] = TypedVal.fromBool(found);
-            pc.* += 1;
+            const found = rt_mod.R06Runtime.setHas(s_obj, frame.toTsfgVal(ins.b)) catch false;
+            frame.writeBool(ins.dst, found);
         },
         .set_delete => {
-            const s_v = regs[ins.a];
-            const s_obj = s_v.obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            const s_obj = frame.getManagedObjWithTag(ins.a, .set) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             };
-            if (s_v.tag != .set or s_obj.kind != .set_obj) {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            if (s_obj.kind != .set_obj) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             }
-            const removed = self.rt.setDelete(s_obj, regs[ins.b].toTsfgVal()) catch |err| {
+            const removed = self.rt.setDelete(s_obj, frame.toTsfgVal(ins.b)) catch |err| {
                 if (err == error.OutOfMemory) {
-                    self.setAbort("r05-execution-abort-oom", span);
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                 } else {
-                    self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                 }
-                return TypedVal.undef();
+                return .{ .ret = TypedVal.undef() };
             };
-            regs[ins.dst] = TypedVal.fromBool(removed);
-            pc.* += 1;
+            frame.writeBool(ins.dst, removed);
         },
         .set_size => {
-            const s_v = regs[ins.a];
-            const s_obj = s_v.obj_ptr orelse {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            const s_obj = frame.getManagedObjWithTag(ins.a, .set) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             };
-            if (s_v.tag != .set or s_obj.kind != .set_obj) {
-                self.setTrap("r01-t-invalid-handle", "r01-collections", span);
-                return TypedVal.undef();
+            if (s_obj.kind != .set_obj) {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
+                return .{ .ret = TypedVal.undef() };
             }
             if (ins.imm32 == 1) {
                 self.rt.setClear(s_obj) catch |err| {
                     if (err == error.OutOfMemory) {
-                        self.setAbort("r05-execution-abort-oom", span);
+                        self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                     } else {
-                        self.setTrap("r01-t-invalid-handle", "r01-collections", span);
+                        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-collections");
                     }
-                    return TypedVal.undef();
+                    return .{ .ret = TypedVal.undef() };
                 };
-                regs[ins.dst] = TypedVal.undef();
+                frame.writeUndef(ins.dst);
             } else {
-                regs[ins.dst] = TypedVal.fromU32(rt_mod.R06Runtime.setSize(s_obj));
+                frame.writeU32(ins.dst, rt_mod.R06Runtime.setSize(s_obj));
             }
-            pc.* += 1;
         },
-        // --- v3 ECS Chunk Column Access (152-153) ---
         else => unreachable,
     }
-    return null;
+    return .next;
 }

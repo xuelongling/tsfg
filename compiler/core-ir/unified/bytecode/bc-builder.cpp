@@ -285,6 +285,7 @@ size_t FnCompiler::emit(uint8_t op, uint16_t dst, uint16_t a, uint16_t b, int32_
   ro.debugCol = lastDebugCol;
   size_t idx = out.ops.size();
   out.ops.push_back(ro);
+  recordEmitRegBank(op, dst, a);
   return idx;
 }
 
@@ -519,7 +520,7 @@ void FnCompiler::emitToF64Reg(uint16_t dst, uint16_t src, const HirSpan &sp) {
     uint16_t z = allocReg();
     FnCompiler::emit(OP_CONST_F64, z, 0, 0, static_cast<int32_t>(mc.internF64(0ULL)), sp);
     FnCompiler::emit(OP_ADD_DYN, dst, src, z, 0, sp);
-    nextReg = mark;
+    rewindTempRegs(mark);
   }
 }
 
@@ -536,7 +537,7 @@ void FnCompiler::emitIsRuntimeNumber(uint16_t dstBool, uint16_t reg, const HirSp
     FnCompiler::emit(OP_ADD_DYN, probe, reg, z, 0, sp);
     FnCompiler::emit(OP_STRICT_EQ, dstBool, probe, reg, 0, sp);
   }
-  nextReg = mark;
+  rewindTempRegs(mark);
 }
 
 void FnCompiler::emitStrictEqNumericSafe(uint16_t dst, uint16_t lReg, uint16_t rReg,
@@ -560,7 +561,7 @@ void FnCompiler::emitStrictEqNumericSafe(uint16_t dst, uint16_t lReg, uint16_t r
     FnCompiler::patchJump(brDone1, donePc);
     FnCompiler::patchJump(brDone2, donePc);
     if (isNeq) emit(OP_BOOL_NOT, dst, dst, 0, 0, sp);
-    nextReg = mark;
+    rewindTempRegs(mark);
     return;
   }
 
@@ -577,7 +578,7 @@ void FnCompiler::emitStrictEqNumericSafe(uint16_t dst, uint16_t lReg, uint16_t r
     }
     if (!sameValueZero) {
       FnCompiler::emit(OP_STRICT_EQ, dst, lf, rf, isNeq ? 1 : 0, sp);
-      nextReg = mark;
+      rewindTempRegs(mark);
       return;
     }
     FnCompiler::emit(OP_STRICT_EQ, dst, lf, rf, 0, sp);
@@ -591,7 +592,7 @@ void FnCompiler::emitStrictEqNumericSafe(uint16_t dst, uint16_t lReg, uint16_t r
     FnCompiler::patchJump(brDone1, donePc);
     FnCompiler::patchJump(brDone2, donePc);
     if (isNeq) emit(OP_BOOL_NOT, dst, dst, 0, 0, sp);
-    nextReg = mark;
+    rewindTempRegs(mark);
     return;
   }
 
@@ -631,7 +632,7 @@ void FnCompiler::emitStrictEqNumericSafe(uint16_t dst, uint16_t lReg, uint16_t r
   uint32_t donePc = curPc();
   for (size_t j : doneJumps) patchJump(j, donePc);
   if (isNeq) emit(OP_BOOL_NOT, dst, dst, 0, 0, sp);
-  nextReg = mark;
+  rewindTempRegs(mark);
 }
 
 void FnCompiler::emitArrayPushVal(uint16_t outLenReg, uint16_t arrReg, uint16_t valReg, const HirSpan &sp) {
@@ -647,7 +648,7 @@ void FnCompiler::emitArrayPushVal(uint16_t outLenReg, uint16_t arrReg, uint16_t 
     FnCompiler::emit(OP_ARRAY_RESIZE, valReg, arrReg, newLen, 0, sp);
     if (outLenReg != 0xFFFF) emit(OP_INT_WRAP, outLenReg, newLen, 0, -32, sp);
   }
-  nextReg = mark;
+  rewindTempRegs(mark);
 }
 
 void FnCompiler::emitArrayCopyInto(uint16_t dstArr, uint16_t srcArr, const HirSpan &sp) {
@@ -667,7 +668,7 @@ void FnCompiler::emitArrayCopyInto(uint16_t dstArr, uint16_t srcArr, const HirSp
   FnCompiler::emit(OP_ADD_I32, idx, idx, one, 0, sp);
   FnCompiler::emit(OP_BR, 0, 0, 0, static_cast<int32_t>(hdrPc), sp);
   FnCompiler::patchJump(brExit, curPc());
-  nextReg = mark;
+  rewindTempRegs(mark);
 }
 
 void FnCompiler::emitIsRuntimeArray(uint16_t dstBool, uint16_t reg, const HirSpan &sp) {
@@ -713,7 +714,7 @@ void FnCompiler::emitIsRuntimeArray(uint16_t dstBool, uint16_t reg, const HirSpa
   FnCompiler::emit(OP_STRICT_EQ, dstBool, tid, zero, 0, sp);
   uint32_t donePc = curPc();
   for (size_t j : doneJumps) patchJump(j, donePc);
-  nextReg = mark;
+  rewindTempRegs(mark);
 }
 
 void FnCompiler::emitClampArrIndex(uint16_t outIdx, uint16_t rawVal, llvm::StringRef rawType,
@@ -751,7 +752,7 @@ void FnCompiler::emitClampArrIndex(uint16_t outIdx, uint16_t rawVal, llvm::Strin
   size_t brLeLen = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
   FnCompiler::emit(OP_MOV, outIdx, lenReg, 0, 0, sp);
   FnCompiler::patchJump(brLeLen, curPc());
-  nextReg = mark;
+  rewindTempRegs(mark);
 }
 
 void FnCompiler::emitClampStrPos(uint16_t outIdx, uint16_t rawVal, llvm::StringRef rawType,
@@ -782,7 +783,7 @@ void FnCompiler::emitClampStrPos(uint16_t outIdx, uint16_t rawVal, llvm::StringR
   size_t brLeLen = emit(OP_COND_BR, 0, notCmp, 0, 0, sp);
   FnCompiler::emit(OP_MOV, outIdx, lenReg, 0, 0, sp);
   FnCompiler::patchJump(brLeLen, curPc());
-  nextReg = mark;
+  rewindTempRegs(mark);
 }
 
 void FnCompiler::emitInvokeCallbackReg(uint16_t outReg, uint16_t cbReg, uint16_t cbArity,
@@ -795,7 +796,7 @@ void FnCompiler::emitInvokeCallbackReg(uint16_t outReg, uint16_t cbReg, uint16_t
     FnCompiler::emit(OP_MOV, static_cast<uint16_t>(base + 1 + k), availArgs[k], 0, 0, sp);
   }
   FnCompiler::emit(OP_CALL_INDIRECT, outReg, base, argc, 0, sp);
-  nextReg = mark;
+  rewindTempRegs(mark);
 }
 
 void FnCompiler::emitStrIndexOfImpl(uint16_t dst, uint16_t sReg, uint16_t qReg, uint16_t startReg,
@@ -882,7 +883,7 @@ void FnCompiler::emitStrIndexOfImpl(uint16_t dst, uint16_t sReg, uint16_t qReg, 
 
   uint32_t donePc = curPc();
   for (size_t j : doneJumps) patchJump(j, donePc);
-  nextReg = mark;
+  rewindTempRegs(mark);
 }
 
 void FnCompiler::emitBinaryOp(uint16_t dst, llvm::StringRef op, llvm::StringRef resType,

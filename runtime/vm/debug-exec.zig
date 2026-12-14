@@ -255,7 +255,7 @@ pub fn recordDebugPause(
     fn_idx: u32,
     pc: u32,
     span: bc.SourceSpan,
-    regs: []const TypedVal,
+    frame: @import("reg-file.zig").RegFrame,
 ) void {
     if (hook.events.items.len >= hook.max_events) return;
     var ev = DebugPauseEvent{
@@ -273,14 +273,16 @@ pub fn recordDebugPause(
         ev.call_stack[ci] = self.call_stack[ci];
     }
     var lcnt: u8 = 0;
-    for (regs, 0..) |r, ri| {
+    for (0..frame.len) |ri| {
         if (lcnt >= 16) break;
-        if (r.tag != .@"undefined") {
+        const tag = frame.tags[ri];
+        if (tag != .@"undefined") {
+            const pay = frame.scalars[ri];
             ev.locals[lcnt] = .{
                 .reg = @intCast(ri),
-                .tag = r.tag,
-                .i32_val = r.asI32(),
-                .payload = r.payload,
+                .tag = tag,
+                .i32_val = @bitCast(@as(u32, @truncate(pay))),
+                .payload = pay,
             };
             lcnt += 1;
         }
@@ -295,9 +297,10 @@ pub fn execUnfusedDebug(
     active_mod: *const bc.VerifiedModule,
     func: *const bc.VerifiedFunction,
     fn_idx: u32,
-    regs: []TypedVal,
+    fctx: *@import("dispatch-fast.zig").FrameExecCtx,
     dbg: *DebugHook,
 ) TypedVal {
+    const TrapCtx = @import("dispatch-fast.zig").TrapCtx;
     const ops = func.predecoded.unfused_stream;
     const active_handlers = func.handlers;
     var pc: usize = 0;
@@ -308,7 +311,7 @@ pub fn execUnfusedDebug(
         const ins = ops[pc];
         const dbg_span = func.cold_spans[pc];
         if (dbg.matches(fn_idx, @intCast(pc), dbg_span)) {
-            recordDebugPause(self, dbg, fn_idx, @intCast(pc), dbg_span, regs);
+            recordDebugPause(self, dbg, fn_idx, @intCast(pc), dbg_span, fctx.frame);
         }
         const phys_cost: u64 = ins.phys_cost;
         if (self.phys_ops + phys_cost > self.limits.physical_instructions) {
@@ -316,8 +319,27 @@ pub fn execUnfusedDebug(
             return TypedVal.undef();
         }
         const op_e: Op = @enumFromInt(ins.op);
-        self.phys_ops += 1;
-        if (self.execBaseOp(active_mod, func, false, active_handlers, regs, ins, op_e, &pc)) |ret| return ret;
+        const tctx = TrapCtx{
+            .func = func,
+            .use_fused = false,
+            .blk_start = pc,
+            .blk_base_phys = self.phys_ops,
+            .cur_pc = pc,
+        };
+        switch (self.execBaseOp(active_mod, func, false, active_handlers, fctx, ins, op_e, tctx, 1)) {
+            .next => {
+                self.phys_ops += 1;
+                pc += 1;
+            },
+            .jump => |tgt| {
+                self.phys_ops += 1;
+                pc = tgt;
+            },
+            .call_continue => |next_pc| {
+                pc = next_pc;
+            },
+            .ret => |rv| return rv,
+        }
     }
 
     return TypedVal.undef();

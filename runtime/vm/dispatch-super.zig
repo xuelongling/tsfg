@@ -10,6 +10,8 @@ const rt_mod = @import("../tsfg-core-runtime.zig");
 const numeric_ops = @import("../core/numeric-ops.zig");
 const predecode = @import("predecode.zig");
 const super_mod = @import("superinstructions.zig");
+const reg_file_mod = @import("reg-file.zig");
+const dispatch_fast = @import("dispatch-fast.zig");
 const types = @import("types.zig");
 const interp = @import("interpreter.zig");
 
@@ -21,6 +23,23 @@ const CmpKind = super_mod.CmpKind;
 const VmInstance = interp.VmInstance;
 const TypedVal = types.TypedVal;
 const EcsColKind = types.EcsColKind;
+const RegFrame = reg_file_mod.RegFrame;
+const TrapCtx = dispatch_fast.TrapCtx;
+const StepOutcome = dispatch_fast.StepOutcome;
+
+inline fn writeArithRegs(frame: RegFrame, kind: ArithKind, dst: u16, a: u16, b: u16) void {
+    switch (kind) {
+        .add_i32 => frame.writeI32(dst, frame.readI32(a) +% frame.readI32(b)),
+        .sub_i32 => frame.writeI32(dst, frame.readI32(a) -% frame.readI32(b)),
+        .mul_i32 => frame.writeI32(dst, frame.readI32(a) *% frame.readI32(b)),
+        .add_f32 => frame.writeF32Bits(dst, numeric_ops.strictAddF32(frame.readF32(a), frame.readF32(b))),
+        .sub_f32 => frame.writeF32Bits(dst, numeric_ops.strictSubF32(frame.readF32(a), frame.readF32(b))),
+        .mul_f32 => frame.writeF32Bits(dst, numeric_ops.strictMulF32(frame.readF32(a), frame.readF32(b))),
+        .add_f64 => frame.writeF64Bits(dst, numeric_ops.strictAddF64(frame.readF64(a), frame.readF64(b))),
+        .sub_f64 => frame.writeF64Bits(dst, numeric_ops.strictSubF64(frame.readF64(a), frame.readF64(b))),
+        .mul_f64 => frame.writeF64Bits(dst, numeric_ops.strictMulF64(frame.readF64(a), frame.readF64(b))),
+    }
+}
 
 inline fn evalArithVal(kind: ArithKind, lhs: TypedVal, rhs: TypedVal) TypedVal {
     return switch (kind) {
@@ -36,59 +55,57 @@ inline fn evalArithVal(kind: ArithKind, lhs: TypedVal, rhs: TypedVal) TypedVal {
     };
 }
 
-inline fn evalCmpVal(kind: CmpKind, lhs: TypedVal, rhs: TypedVal) bool {
+inline fn evalCmpRegs(kind: CmpKind, frame: RegFrame, a: u16, b: u16) bool {
     return switch (kind) {
-        .lt_i32 => lhs.asI32() < rhs.asI32(),
-        .le_i32 => lhs.asI32() <= rhs.asI32(),
-        .gt_i32 => lhs.asI32() > rhs.asI32(),
-        .ge_i32 => lhs.asI32() >= rhs.asI32(),
-        .lt_u32 => lhs.asU32() < rhs.asU32(),
-        .le_u32 => lhs.asU32() <= rhs.asU32(),
-        .gt_u32 => lhs.asU32() > rhs.asU32(),
-        .ge_u32 => lhs.asU32() >= rhs.asU32(),
+        .lt_i32 => frame.readI32(a) < frame.readI32(b),
+        .le_i32 => frame.readI32(a) <= frame.readI32(b),
+        .gt_i32 => frame.readI32(a) > frame.readI32(b),
+        .ge_i32 => frame.readI32(a) >= frame.readI32(b),
+        .lt_u32 => frame.readU32(a) < frame.readU32(b),
+        .le_u32 => frame.readU32(a) <= frame.readU32(b),
+        .gt_u32 => frame.readU32(a) > frame.readU32(b),
+        .ge_u32 => frame.readU32(a) >= frame.readU32(b),
     };
 }
 
 inline fn loadArrayOrSpanElem(
     self: *VmInstance,
-    recv: TypedVal,
+    frame: RegFrame,
+    recv_reg: u16,
     idx_i: i32,
-    trap_span: bc.SourceSpan,
+    tctx: TrapCtx,
+    sub_offset: usize,
     trap_phys: u64,
 ) ?TypedVal {
-    const obj = recv.obj_ptr orelse {
-        self.phys_ops += trap_phys;
-        self.setTrap("r01-t-invalid-handle", "r01-vector", trap_span);
+    const tag = frame.readTag(recv_reg);
+    const obj = frame.getManagedObj(recv_reg) orelse {
+        self.trapAt(tctx, sub_offset, trap_phys, "r01-t-invalid-handle", "r01-vector");
         return null;
     };
     if (idx_i < 0) {
-        self.phys_ops += trap_phys;
-        self.setTrap("r01-t-bounds", "r01-vector", trap_span);
+        self.trapAt(tctx, sub_offset, trap_phys, "r01-t-bounds", "r01-vector");
         return null;
     }
     const idx: u32 = @intCast(idx_i);
-    if (recv.tag == .array and obj.kind == .array_backing) {
+    if (tag == .array and obj.kind == .array_backing) {
         const elem = rt_mod.R06Runtime.arrayGet(obj, idx) catch {
-            self.phys_ops += trap_phys;
-            self.setTrap("r01-t-bounds", "r01-vector", trap_span);
+            self.trapAt(tctx, sub_offset, trap_phys, "r01-t-bounds", "r01-vector");
             return null;
         };
         return TypedVal.fromTsfgVal(elem);
     }
-    if (recv.tag == .span and obj.kind == .span_obj) {
+    if (tag == .span and obj.kind == .span_obj) {
         const elem = rt_mod.R06Runtime.spanGet(obj, idx) catch |err| {
-            self.phys_ops += trap_phys;
             if (err == error.SpanExpired) {
-                self.setTrap("r01-t-span-expired", "r01-span", trap_span);
+                self.trapAt(tctx, sub_offset, trap_phys, "r01-t-span-expired", "r01-span");
             } else {
-                self.setTrap("r01-t-bounds", "r01-span", trap_span);
+                self.trapAt(tctx, sub_offset, trap_phys, "r01-t-bounds", "r01-span");
             }
             return null;
         };
         return TypedVal.fromTsfgVal(elem);
     }
-    self.phys_ops += trap_phys;
-    self.setTrap("r01-t-invalid-handle", "r01-vector", trap_span);
+    self.trapAt(tctx, sub_offset, trap_phys, "r01-t-invalid-handle", "r01-vector");
     return null;
 }
 
@@ -109,66 +126,59 @@ pub fn execSuperOp(
     self: *VmInstance,
     active_mod: *const bc.VerifiedModule,
     func: *const bc.VerifiedFunction,
-    regs: []TypedVal,
+    frame: RegFrame,
     ins: PredecodedInst,
     op_e: Op,
-    pc: *usize,
-) ?TypedVal {
-    const cur_pc = pc.*;
+    tctx: TrapCtx,
+) StepOutcome {
+    const cur_pc = tctx.cur_pc;
     switch (op_e) {
         .super_add_i32_imm, .super_inc_local_i32 => {
-            regs[ins.dst] = TypedVal.fromI32(regs[ins.a].asI32() +% ins.imm32);
-            self.phys_ops += ins.phys_cost;
-            pc.* = cur_pc + 1;
+            frame.writeI32(ins.dst, frame.readI32(ins.a) +% ins.imm32);
+            return .next;
         },
         .super_sub_mul_i32_imm => {
-            const av = regs[ins.a].asI32();
+            const av = frame.readI32(ins.a);
             const res: i32 = switch (ins.extra) {
                 0 => av -% ins.imm32,
                 1 => ins.imm32 -% av,
                 else => av *% ins.imm32,
             };
-            regs[ins.dst] = TypedVal.fromI32(res);
-            self.phys_ops += ins.phys_cost;
-            pc.* = cur_pc + 1;
+            frame.writeI32(ins.dst, res);
+            return .next;
         },
         .super_local_arith_mov => {
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate(ins.extra)));
-            regs[ins.dst] = evalArithVal(ak, regs[ins.a], regs[ins.b]);
-            self.phys_ops += ins.phys_cost;
-            pc.* = cur_pc + 1;
+            writeArithRegs(frame, ak, ins.dst, ins.a, ins.b);
+            return .next;
         },
         .super_br_if_lt_i32 => {
-            const cond = regs[ins.a].asI32() < regs[ins.b].asI32();
-            if (ins.dst != 0xFFFF) regs[ins.dst] = TypedVal.fromBool(cond);
-            self.phys_ops += ins.phys_cost;
-            pc.* = if (cond) @intCast(ins.imm32) else cur_pc + 1;
+            const cond = frame.readI32(ins.a) < frame.readI32(ins.b);
+            if (ins.dst != 0xFFFF) frame.writeBool(ins.dst, cond);
+            return .{ .jump = if (cond) @intCast(ins.imm32) else cur_pc + 1 };
         },
         .super_br_if_cmp_i32 => {
             const ck: CmpKind = @enumFromInt(@as(u8, @truncate(ins.extra & 0xFF)));
-            const cond = evalCmpVal(ck, regs[ins.a], regs[ins.b]);
-            if (ins.dst != 0xFFFF) regs[ins.dst] = TypedVal.fromBool(cond);
+            const cond = evalCmpRegs(ck, frame, ins.a, ins.b);
+            if (ins.dst != 0xFFFF) frame.writeBool(ins.dst, cond);
             const invert = ((ins.extra >> 8) & 1) != 0;
             const take = if (invert) !cond else cond;
-            self.phys_ops += ins.phys_cost;
-            pc.* = if (take) @intCast(ins.imm32) else cur_pc + 1;
+            return .{ .jump = if (take) @intCast(ins.imm32) else cur_pc + 1 };
         },
         .super_fuel_br_if_cmp => {
             if (self.fuel == 0) {
-                self.phys_ops += 1;
-                self.setTrap("r01-t-fuel", "r01-fuel", func.predecoded.cold.spanAtFused(cur_pc, 0));
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-fuel", "r01-fuel");
+                return .{ .ret = TypedVal.undef() };
             }
             self.fuel -= 1;
             self.fuel_consumed += 1;
             self.rt.total_fuel_consumed +|= 1;
             const ck: CmpKind = @enumFromInt(@as(u8, @truncate(ins.extra & 0xFF)));
-            const cond = evalCmpVal(ck, regs[ins.a], regs[ins.b]);
-            if (ins.dst != 0xFFFF) regs[ins.dst] = TypedVal.fromBool(cond);
+            const cond = evalCmpRegs(ck, frame, ins.a, ins.b);
+            if (ins.dst != 0xFFFF) frame.writeBool(ins.dst, cond);
             const invert = ((ins.extra >> 8) & 1) != 0;
             const take = if (invert) !cond else cond;
-            self.phys_ops += ins.phys_cost;
-            pc.* = if (take) @intCast(ins.imm32) else cur_pc + 1;
+            return .{ .jump = if (take) @intCast(ins.imm32) else cur_pc + 1 };
         },
         .super_for_inc_lt_backedge => {
             const step_i32: i32 = @as(i16, @bitCast(ins.b));
@@ -178,32 +188,31 @@ pub fn execSuperOp(
             const exit_pc: usize = (ins.extra >> 16) & 0x3FFF;
 
             if (is_u32) {
-                const cur = regs[ins.dst];
+                const tag = frame.readTag(ins.dst);
                 const step_u32: u32 = @intCast(step_i32);
-                if (cur.tag == .u32 or cur.tag == .i32) {
-                    regs[ins.dst] = TypedVal.fromU32(cur.asU32() +% step_u32);
-                } else if (cur.tag == .f64) {
-                    regs[ins.dst] = TypedVal.fromF64Bits(numeric_ops.strictAddF64(cur.asF64(), @floatFromInt(step_u32)));
-                } else if (cur.tag == .f32) {
-                    regs[ins.dst] = TypedVal.fromF32Bits(numeric_ops.strictAddF32(cur.asF32(), @floatFromInt(step_u32)));
-                } else if (cur.tag == .u64) {
-                    regs[ins.dst] = TypedVal.fromU64(cur.asU64() +% step_u32);
-                } else if (cur.tag == .i64) {
-                    regs[ins.dst] = TypedVal.fromI64(cur.asI64() +% step_u32);
+                if (tag == .u32 or tag == .i32) {
+                    frame.writeU32(ins.dst, frame.readU32(ins.dst) +% step_u32);
+                } else if (tag == .f64) {
+                    frame.writeF64Bits(ins.dst, numeric_ops.strictAddF64(frame.readF64(ins.dst), @floatFromInt(step_u32)));
+                } else if (tag == .f32) {
+                    frame.writeF32Bits(ins.dst, numeric_ops.strictAddF32(frame.readF32(ins.dst), @floatFromInt(step_u32)));
+                } else if (tag == .u64) {
+                    frame.writeU64(ins.dst, frame.readU64(ins.dst) +% step_u32);
+                } else if (tag == .i64) {
+                    frame.writeI64(ins.dst, frame.readI64(ins.dst) +% step_u32);
                 } else {
-                    regs[ins.dst] = TypedVal.fromU32(cur.asU32() +% step_u32);
+                    frame.writeU32(ins.dst, frame.readU32(ins.dst) +% step_u32);
                 }
             } else {
-                regs[ins.dst] = TypedVal.fromI32(regs[ins.dst].asI32() +% step_i32);
+                frame.writeI32(ins.dst, frame.readI32(ins.dst) +% step_i32);
             }
 
             if (has_fuel) {
                 if (self.fuel == 0) {
                     const hdr_orig_pc: usize = ins.extra & 0x3FFF;
                     const trap_cost = func.predecoded.cold.trapPhysCostAt(cur_pc, ins.phys_cost);
-                    self.phys_ops += trap_cost;
-                    self.setTrap("r01-t-fuel", "r01-fuel", func.predecoded.cold.spanAtOrig(hdr_orig_pc));
-                    return TypedVal.undef();
+                    self.trapAtOrigPc(tctx, hdr_orig_pc, trap_cost, "r01-t-fuel", "r01-fuel");
+                    return .{ .ret = TypedVal.undef() };
                 }
                 self.fuel -= 1;
                 self.fuel_consumed += 1;
@@ -211,49 +220,33 @@ pub fn execSuperOp(
             }
 
             const cont = if (is_u32)
-                (if (is_le) regs[ins.dst].asU32() <= regs[ins.a].asU32() else regs[ins.dst].asU32() < regs[ins.a].asU32())
+                (if (is_le) frame.readU32(ins.dst) <= frame.readU32(ins.a) else frame.readU32(ins.dst) < frame.readU32(ins.a))
             else
-                (if (is_le) regs[ins.dst].asI32() <= regs[ins.a].asI32() else regs[ins.dst].asI32() < regs[ins.a].asI32());
-            self.phys_ops += ins.phys_cost;
-            pc.* = if (cont) @intCast(ins.imm32) else exit_pc;
+                (if (is_le) frame.readI32(ins.dst) <= frame.readI32(ins.a) else frame.readI32(ins.dst) < frame.readI32(ins.a));
+            return .{ .jump = if (cont) @intCast(ins.imm32) else exit_pc };
         },
         .super_span_get_const => {
-            const elem = loadArrayOrSpanElem(
-                self,
-                regs[ins.a],
-                ins.imm32,
-                func.predecoded.cold.spanAtFused(cur_pc, 1),
-                2,
-            ) orelse return TypedVal.undef();
-            regs[ins.dst] = elem;
-            self.phys_ops += ins.phys_cost;
-            pc.* = cur_pc + 1;
+            const elem = loadArrayOrSpanElem(self, frame, ins.a, ins.imm32, tctx, 1, 2) orelse return .{ .ret = TypedVal.undef() };
+            frame.fromTypedVal(ins.dst, elem);
+            return .next;
         },
         .super_span_get_add => {
-            const elem = loadArrayOrSpanElem(
-                self,
-                regs[ins.a],
-                regs[ins.b].asI32(),
-                func.predecoded.cold.spanAtFused(cur_pc, 0),
-                1,
-            ) orelse return TypedVal.undef();
-            const other = regs[@intCast(ins.imm32)];
+            const elem = loadArrayOrSpanElem(self, frame, ins.a, frame.readI32(ins.b), tctx, 0, 1) orelse return .{ .ret = TypedVal.undef() };
+            const other = frame.toTypedVal(@intCast(ins.imm32));
             const lhs_is_elem = ((ins.extra >> 8) & 1) != 0;
             const lhs = if (lhs_is_elem) elem else other;
             const rhs = if (lhs_is_elem) other else elem;
-            regs[ins.dst] = switch (ins.extra & 0xFF) {
-                0 => TypedVal.fromI32(lhs.asI32() +% rhs.asI32()),
-                1 => TypedVal.fromF32Bits(numeric_ops.strictAddF32(lhs.asF32(), rhs.asF32())),
-                else => TypedVal.fromF64Bits(numeric_ops.strictAddF64(lhs.asF64(), rhs.asF64())),
-            };
-            self.phys_ops += ins.phys_cost;
-            pc.* = cur_pc + 1;
+            switch (ins.extra & 0xFF) {
+                0 => frame.writeI32(ins.dst, lhs.asI32() +% rhs.asI32()),
+                1 => frame.writeF32Bits(ins.dst, numeric_ops.strictAddF32(lhs.asF32(), rhs.asF32())),
+                else => frame.writeF64Bits(ins.dst, numeric_ops.strictAddF64(lhs.asF64(), rhs.asF64())),
+            }
+            return .next;
         },
         .super_field_get_ic_arith => {
-            const obj = regs[ins.a].obj_ptr orelse {
-                self.phys_ops += 1;
-                self.setTrap("r01-t-invalid-handle", "r01-references", func.predecoded.cold.spanAtFused(cur_pc, 0));
-                return TypedVal.undef();
+            const obj = frame.getManagedObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
+                return .{ .ret = TypedVal.undef() };
             };
             const cslot: usize = ins.extra & 0x3F;
             const fidx_u16: u16 = @intCast(ins.imm32);
@@ -261,16 +254,15 @@ pub fn execSuperOp(
             const fval = loadFieldVal(obj, fidx_u16);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 8) & 0xFF)));
             const lhs_is_field = ((ins.extra >> 16) & 1) != 0;
-            const other = regs[ins.b];
-            regs[ins.dst] = if (lhs_is_field) evalArithVal(ak, fval, other) else evalArithVal(ak, other, fval);
-            self.phys_ops += ins.phys_cost;
-            pc.* = cur_pc + 1;
+            const other = frame.toTypedVal(ins.b);
+            const res = if (lhs_is_field) evalArithVal(ak, fval, other) else evalArithVal(ak, other, fval);
+            frame.fromTypedVal(ins.dst, res);
+            return .next;
         },
         .super_field_inc_ic => {
-            const obj = regs[ins.a].obj_ptr orelse {
-                self.phys_ops += 1;
-                self.setTrap("r01-t-invalid-handle", "r01-references", func.predecoded.cold.spanAtFused(cur_pc, 0));
-                return TypedVal.undef();
+            const obj = frame.getManagedObj(ins.a) orelse {
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
+                return .{ .ret = TypedVal.undef() };
             };
             const eff_ver = self.effectiveCodeVersion(active_mod);
             const cslot1: usize = ins.extra & 0x3F;
@@ -280,47 +272,40 @@ pub fn execSuperOp(
             _ = self.field_caches[cslot1].lookup(eff_ver, obj.type_id, fidx_u16);
             const old_val = loadFieldVal(obj, fidx);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 16) & 0xFF)));
-            const new_val = evalArithVal(ak, old_val, regs[ins.b]);
-            if (ins.dst != 0xFFFF) regs[ins.dst] = new_val;
+            const new_val = evalArithVal(ak, old_val, frame.toTypedVal(ins.b));
+            if (ins.dst != 0xFFFF) frame.fromTypedVal(ins.dst, new_val);
             _ = self.field_caches[cslot2].lookup(eff_ver, obj.type_id, fidx_u16);
             if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
-                self.phys_ops += 3;
-                self.setTrap("r01-t-bounds", "r01-references", func.predecoded.cold.spanAtFused(cur_pc, 2));
-                return TypedVal.undef();
+                self.trapAt(tctx, 2, 3, "r01-t-bounds", "r01-references");
+                return .{ .ret = TypedVal.undef() };
             }
             obj.scalars[1 + 2 * fidx] = @intFromEnum(new_val.tag);
             obj.scalars[1 + 2 * fidx + 1] = new_val.payload;
             self.rt.gc.writeEdge(obj, fidx, null) catch {
-                self.phys_ops += 3;
-                self.setAbort("r05-execution-abort-oom", func.predecoded.cold.spanAtFused(cur_pc, 2));
-                return TypedVal.undef();
+                self.abortAt(tctx, 2, 3, "r05-execution-abort-oom");
+                return .{ .ret = TypedVal.undef() };
             };
-            self.phys_ops += ins.phys_cost;
-            pc.* = cur_pc + 1;
+            return .next;
         },
         .super_ecs_col_get_arith => {
-            const trap_span = func.predecoded.cold.spanAtFused(cur_pc, 0);
-            const chunk_idx_i = regs[ins.a].asI32();
-            const row_i = regs[ins.b].asI32();
+            const chunk_idx_i = frame.readI32(ins.a);
+            const row_i = frame.readI32(ins.b);
             if (chunk_idx_i < 0 or @as(usize, @intCast(chunk_idx_i)) >= self.ecs_chunks.items.len) {
-                self.phys_ops += 1;
-                self.setTrap("r01-t-invalid-handle", "r10-ecs", trap_span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r10-ecs");
+                return .{ .ret = TypedVal.undef() };
             }
             const chunk = self.ecs_chunks.items[@intCast(chunk_idx_i)];
             const packed_u: u32 = @bitCast(ins.imm32);
             const col_idx: usize = (packed_u >> 16) & 0xFFFF;
             const field_idx: usize = packed_u & 0xFFFF;
             if (col_idx >= chunk.cols.len) {
-                self.phys_ops += 1;
-                self.setTrap("r01-t-bounds", "r10-ecs", trap_span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                return .{ .ret = TypedVal.undef() };
             }
             const col = chunk.cols[col_idx];
             if (row_i < 0 or @as(usize, @intCast(row_i)) >= col.row_count) {
-                self.phys_ops += 1;
-                self.setTrap("r01-t-bounds", "r10-ecs", trap_span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                return .{ .ret = TypedVal.undef() };
             }
             const field_off: usize = if (field_idx < col.field_offsets.len) col.field_offsets[field_idx] else field_idx * 4;
             const kind: EcsColKind = if (field_idx < col.field_kinds.len) col.field_kinds[field_idx] else .f32;
@@ -329,9 +314,8 @@ pub fn execSuperOp(
                 .f64, .i64, .u64 => 8,
             };
             if (field_off + elem_size > col.stride) {
-                self.phys_ops += 1;
-                self.setTrap("r01-t-bounds", "r10-ecs", trap_span);
-                return TypedVal.undef();
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                return .{ .ret = TypedVal.undef() };
             }
             const byte_pos = @as(usize, @intCast(row_i)) * col.stride + field_off;
             const col_val: TypedVal = switch (kind) {
@@ -345,14 +329,13 @@ pub fn execSuperOp(
             const other_reg: u16 = @truncate(ins.extra & 0xFFFF);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 16) & 0xFF)));
             const lhs_is_col = ((ins.extra >> 24) & 1) != 0;
-            const other = regs[other_reg];
-            regs[ins.dst] = if (lhs_is_col) evalArithVal(ak, col_val, other) else evalArithVal(ak, other, col_val);
-            self.phys_ops += ins.phys_cost;
-            pc.* = cur_pc + 1;
+            const other = frame.toTypedVal(other_reg);
+            const res = if (lhs_is_col) evalArithVal(ak, col_val, other) else evalArithVal(ak, other, col_val);
+            frame.fromTypedVal(ins.dst, res);
+            return .next;
         },
         else => unreachable,
     }
-    return null;
 }
 
 // ============================================================================
@@ -549,3 +532,9 @@ test "E4 Superinstructions: >=6 families fused, mid-sequence traps, fuel boundar
         try std.testing.expectEqual(e_u.local_count, e_f.local_count);
     }
 }
+
+test {
+    std.testing.refAllDecls(@import("reg-file.zig"));
+    std.testing.refAllDecls(@import("tests-unboxing.zig"));
+}
+

@@ -526,6 +526,10 @@ pub fn applyHotDispatchResult(self: *VmInstance, res: HotDispatchResult, span: b
 }
 
 pub fn execFunction(self: *VmInstance, fn_idx: u32, args: []const TypedVal) TypedVal {
+    return execFunctionArgs(self, fn_idx, .{ .typed = args });
+}
+
+pub fn execFunctionArgs(self: *VmInstance, fn_idx: u32, call_args: @import("reg-file.zig").CallArgs) TypedVal {
     if (fn_idx < self.hot_slots.len) {
         const slot = &self.hot_slots[fn_idx];
         slot.active_frames += 1;
@@ -535,8 +539,8 @@ pub fn execFunction(self: *VmInstance, fn_idx: u32, args: []const TypedVal) Type
         }
         const entry = slot.current;
         switch (entry.tier) {
-            .base_bytecode => return self.execFunctionInModule(self.mod, fn_idx, args),
-            .patch_bytecode => return self.execFunctionInModule(entry.patch_mod.?, entry.patch_fn_idx, args),
+            .base_bytecode => return self.execFunctionInModuleArgs(self.mod, fn_idx, call_args),
+            .patch_bytecode => return self.execFunctionInModuleArgs(entry.patch_mod.?, entry.patch_fn_idx, call_args),
             .patch_native => {
                 if (self.depth >= self.limits.call_depth) {
                     self.setTrap("r01-t-depth", "r01-depth", self.mod.functions[fn_idx].cold_spans[0]);
@@ -573,13 +577,32 @@ pub fn execFunction(self: *VmInstance, fn_idx: u32, args: []const TypedVal) Type
                     }
                 }
 
-                if (args.len > 32) {
+                const argc = call_args.totalCount();
+                if (argc > 32) {
                     self.setTrap("r09-native-abi-unsupported", "r09-native-boundary", self.mod.functions[fn_idx].cold_spans[0]);
                     return TypedVal.undef();
                 }
+                var mat_buf: [32]TypedVal = undefined;
+                const args: []const TypedVal = switch (call_args) {
+                    .typed => |s| s,
+                    .frame_slice => |fs| blk: {
+                        var out_i: usize = 0;
+                        if (fs.prepend_env) {
+                            mat_buf[0] = if (fs.env_obj) |e| TypedVal.fromObj(e) else TypedVal.nullVal();
+                            out_i = 1;
+                        }
+                        for (0..fs.count) |k| {
+                            const tag = fs.tags[k];
+                            mat_buf[out_i + k] = if (tag.isManagedRef()) blk2: {
+                                const p = fs.refs[k];
+                                break :blk2 .{ .tag = tag, .payload = if (p) |o| o.id else 0, .obj_ptr = p };
+                            } else .{ .tag = tag, .payload = fs.scalars[k], .obj_ptr = null };
+                        }
+                        break :blk mat_buf[0..argc];
+                    },
+                };
                 var arg_tags: [32]u16 = [_]u16{0} ** 32;
                 var arg_pays: [32]u64 = [_]u64{0} ** 32;
-                const argc: usize = args.len;
                 for (0..argc) |i| {
                     if (args[i].tag.isManagedRef() and args[i].tag != .string) {
                         self.setTrap("r09-native-abi-unsupported", "r09-native-boundary", self.mod.functions[fn_idx].cold_spans[0]);
@@ -674,6 +697,6 @@ pub fn execFunction(self: *VmInstance, fn_idx: u32, args: []const TypedVal) Type
             },
         }
     }
-    return self.execFunctionInModule(self.mod, fn_idx, args);
+    return self.execFunctionInModuleArgs(self.mod, fn_idx, call_args);
 }
 
