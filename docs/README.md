@@ -26,7 +26,7 @@
 
 ## 3. 架构决策（ADR）与工程变更提案（ECP）
 
-- **ADR（`adr/0001..0023`）**：长期不可逆架构决策，见 [`adr/`](adr/0001-single-first-party-repository.md)（最新 [`adr/0023-zig-master-cli-and-native-compiler-convergence.md`](adr/0023-zig-master-cli-and-native-compiler-convergence.md)）。纯 Agent 运行基础设施 ADR 归属 `.agents/docs/adr/`。
+- **ADR（`adr/0001..0025`）**：长期不可逆架构决策，见 [`adr/`](adr/0001-single-first-party-repository.md)，含原生主控 CLI 合流 [`adr/0023-zig-master-cli-and-native-compiler-convergence.md`](adr/0023-zig-master-cli-and-native-compiler-convergence.md)、宿主委托/批次热重载与签名 `.tpak` 线上热更 [`adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md`](adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md)，以及三平面分栈 VM / 字节码 PGO / `vcol_*` 列向量与首版混合执行 [`adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md`](adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md)。纯 Agent 运行基础设施 ADR 归属 `.agents/docs/adr/`。
 - **ECP（`proposals/`）**：工程边界变更提案与审批流程，见 [`proposals/README.md`](proposals/README.md)、[`proposals/template.md`](proposals/template.md)、[`proposals/2026-0011-codebase-governance-and-contract-consolidation.md`](proposals/2026-0011-codebase-governance-and-contract-consolidation.md)、[`proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md`](proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)、宿主委托与 `.tpak` 线上热更提案 [`proposals/2026-0013-host-delegation-batch-hot-reload-and-live-patching.md`](proposals/2026-0013-host-delegation-batch-hot-reload-and-live-patching.md) 及解释器去胖化、字节码 PGO 与首版混合执行提案 [`proposals/2026-0014-vm-unboxing-bytecode-pgo-and-mixed-tier-execution.md`](proposals/2026-0014-vm-unboxing-bytecode-pgo-and-mixed-tier-execution.md)。
 
 ## 4. 源码准入与开发基线手册
@@ -43,8 +43,8 @@
 ## 6. 子系统 AI 代码地图
 
 - **编译器前端驱动与 Core IR 后端**：[`../compiler/README.md`](../compiler/README.md)
-- **Zig 运行时、VM、GC、热更、ECS 与 GPU**：[`../runtime/README.md`](../runtime/README.md)
-- **CLI、项目包管理、LSP、调试器与工具链**：[`../tooling/README.md`](../tooling/README.md)
+- **Zig 运行时、VM、跨层底座、GC、热更/ `.tpak`、ECS 与 GPU**：[`../runtime/README.md`](../runtime/README.md)
+- **CLI、项目包管理、PGO/ `.tpak` 工具、LSP、调试器与工具链**：[`../tooling/README.md`](../tooling/README.md)
 - **上游 Go TypeScript 前端内部包地图**：`../typescript/tsc/internal/tsfg/README.md`
-- **契约注册表（26 文件，9 注册族）**：[`../contracts/registry.json`](../contracts/registry.json)
+- **契约注册表（28 文件，12 注册族）**：[`../contracts/registry.json`](../contracts/registry.json)
 - **领域术语表**：[`../CONTEXT.md`](../CONTEXT.md)

@@ -50,15 +50,17 @@ flowchart TD
     L --> R
 ```
 
-编译产物分为三类：
+编译产物分为五类：
 
 | 产物 | 内容 | 消费者 |
 |---|---|---|
-| `.tbc` | 类型化字节码、常量、栈图、异常表、调试映射 | Zig 解释器 |
-| `.tmeta` | ABI、反射、组件、查询、读写集合、热更签名 | Zig Runtime 与工具链 |
-| 原生对象 | 平台机器码、重定位、调试信息 | Zig 宿主与代码加载器 |
+| `.tbc` | `TSFGR05B` v3 类型化寄存器字节码、常量、精确 `refRegMask`、异常表、PGO Guard/宏与 `vcol_*` 列算子、`TSFGDBG1` 调试映射 | Zig 解释器与离线 PGO 重写器 |
+| `.tmeta` | ABI、完整 `@component` 字段反射（偏移/尺寸/默认值/`schemaHash`）、查询读写冲突图与热更发布契约 | Zig Runtime、ECS 迁移器与工具链 |
+| 原生对象 / 补丁库 | 三档 AOT（`dev-hotreload` / `release-patchable` 64B `PatchRedirectTable` / `release-lto`）机器码、双 ISA 入口与栈图 | Zig 宿主与代码加载器 |
+| `.tpkg` / `.tprof` | 内容寻址预编译包（支持 `"executionTier": "aot" \| "vm"` 与 Caller-Tier 泛型单态化）及 `TSFGTPRF` v1 情景采样档案 | `tsfgc` 混合构建与 `optimize-tbc` |
+| `.tpak` | `Ed25519.verifyStrict` 离线签名的 `W^X` 生产热更归档（Manifest + `TSFGR05B` 字节码 + `.tmeta` + 开放平台可选原生段） | `runtime/hot-reload/tpak-loader.zig` |
 
-发布运行时只包含纯 Zig Runtime、解释器、字节码验证器、GC、函数注册表、任务调度器和 ABI 桥（`tsfg_runtime`、`tsfg-runtime`、`tsfg-vm`，零 `tsfg_core_ir`/LLVM/MLIR/Go 依赖）。开发者工具链收敛为原生 Zig 0.16 主控 CLI（`bin/tsfgc(.exe)`）、常驻增量 Go TypeScript 7.0.2 前端（`bin/tsfg-frontend(.exe)`，`--serve-native` / `--lsp`）、进程内 C-ABI 编译中后端动态库 `libtsfg_core_ir`（`include/tsfg_core_ir.h`，消费 `TSFGHIR2` 二进制 HIR 并内存直出 `.tbc`/`.tmeta`/AOT `.obj` 与原生入口桩/SPIR-V）与 `lld-link`/`ld.lld` 链接器，发行版 Binary SDK 零 Node.js、零产品 `.mjs`；取舍与边界见 [ADR-0023](adr/0023-zig-master-cli-and-native-compiler-convergence.md) 与 [ECP 2026-0012](proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)。
+发布运行时只包含纯 Zig Runtime、三平面分栈解释器、统一零拷贝跨层底座、字节码验证器、GC、批次热重载与 `.tpak` 挂载器、函数注册表、ECS/宿主委托调度器、外部 Vulkan 1.3 桥接与 ABI 桥（`tsfg_runtime`、`tsfg-runtime`、`tsfg-vm`，零 `tsfg_core_ir`/LLVM/MLIR/Go/静态 Vulkan/外部密码库依赖）。开发者工具链收敛为原生 Zig 0.16 主控 CLI（`bin/tsfgc(.exe)`）、常驻增量 Go TypeScript 7.0.2 前端（`bin/tsfg-frontend(.exe)`，`--serve-native` / `--lsp`）、进程内 C-ABI 编译中后端动态库 `libtsfg_core_ir`（`include/tsfg_core_ir.h`，消费 `TSFGHIR2` 二进制 HIR 并内存直出 `.tbc`/`.tmeta`/三档 AOT `.obj` 与原生入口桩/SPIR-V）与 `lld-link`/`ld.lld` 链接器，发行版 Binary SDK 零 Node.js、零产品 `.mjs`；取舍与边界见 [ADR-0023](adr/0023-zig-master-cli-and-native-compiler-convergence.md)、[ADR-0024](adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md) 与 [ADR-0025](adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md)。
 
 ## 语言模型
 
@@ -159,23 +161,21 @@ R07 将已完成语义归一化的 Core IR 降低为适合后端的 tsfg/官方 
 
 生成 Zig 源码不作为主后端。Zig 只承载 Runtime、调度器、绑定和平台集成，避免把 Zig 前端加入热更编译链。
 
-## 字节码与解释器
+## 字节码、三平面解释器与首版混合执行
 
-tsfg Bytecode 是稳定、类型化、寄存器式指令集，包含函数签名、寄存器类型、控制流边界、异常表、GC 根图和源映射。验证器在加载前检查类型、跳转、调用签名、资源上限和 ABI 哈希。
+tsfg Bytecode（`TSFGR05B` v3）是稳定、类型化、寄存器式指令集，包含函数签名、精确 `refRegMask`、控制流边界、异常表、PGO Guard/宏与 `vcol_*` 列向量算子（`174..195`）及升序 `TSFGDBG1` 源映射。验证器在加载前检查类型、跳转、调用签名、3 色 DFS 燃料无环性、资源上限和 ABI 哈希，并拒绝任何磁盘上的内部预解码超级指令（`200..212`）。
 
-Zig 解释器采用：
+Zig 解释器（[ADR-0025](adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md)）采用：
 
-- 验证后生成内部预解码指令与紧凑寄存器帧，按实际访问测量执行数据与低频元数据分离；
-- 按标量类型区分的算术、比较、加载和存储指令；
-- 字段访问、密封类调用和原生调用缓存，按模块版本、执行上下文及实际有效期发布和失效；
-- 少量高频序列的 superinstruction，保留原求值顺序、Semantic Fuel、首次 trap、严格浮点与根状态；
-- 函数级采样计数，不在运行时执行 LLVM 编译。
-
-按[解释器执行优化与验收](interpreter-execution-design.md)推进紧凑执行数据和有限融合；尾调用分发、寄存器缓存及原地 quickening 仅在工具链可用、语义检查和实测收益成立时采用。R10 对满足合法性与失败顺序条件的 Query/Chunk 增加批量解释执行，与 AOT 向量化按各自依赖推进；优化不作为基础执行正确性的前置。
+- **三平面 SoA 寄存器文件（`runtime/vm/reg-file.zig`）**：将 24 B AoS 拆分为 `scalars: []align(16) u64`（8 B）、`refs: []?*GcObject`（8 B）与 `tags: []ValTag`（1 B），结合 `may_hold_ref` 512 位静态位图实现纯标量帧 O(1) GC 根扫描跳过与移动 GC 零 UAF；
+- **冷热解耦与基本块物理预算外提**：热分发循环移除每条指令的冷表 `origPcAt` 查找并隔离 `DebugHook` 单步，按基本块批量校验物理预算并在余量不足时精准退化至未融合流，100% 保持 `instructions_executed`、`r01-t-fuel` 与 `TSFGDBG1` 一致；
+- **零默认开销 `.tprof`（`TSFGTPRF` v1）采样与离线字节码 PGO（`tsfgc optimize-tbc`）**：在零运行期 JIT（100% `W^X`）前提下，执行带 `guard_fn_id`/`guard_shape` 的单态小函数内联（失配即时回退 `unfused_stream` 并带 8 次抗抖动熔断）、映射至 64 条预置严格非 FMA `W^X` 宏指令（`176..183`）与局部寄存器紧缩；
+- **`DynamicChunk` 双 ISA 零 FMA 列向量算子（`runtime/vm/dispatch-simd.zig`）**：`ecs_chunk_len`（`184`）与 11 条 `vcol_*` 算子（`185..195`）直接在 16 B 对齐 `field_buffers` 上通过 `isa_dispatch.activeIsa()` 分派 `x86-64-v2`（4 路）与 `avx2`（8 路），严守非 FMA 两步舍入、Canonical Quiet NaN、首行除零 Trap 顺序与 `N + 1` Semantic Fuel；
+- **引擎级统一零拷贝跨层底座（`runtime/cross-tier/`）**：为静态 AOT、动态补丁库与 `.tbc` 模块分配全局不重叠 `cell_base` 与每模块隔离/跨层共享的 `ModuleGlobalBlock`，依托共享 `GenGc` + `ValueArena` 提供零拷贝 `aotToVmThunk` / `vmToAotThunk`；配合 `tsfg.package` 1.1.0 `"executionTier": "aot" | "vm"`、Caller-Tier 泛型单态化与 `@interpreted` 装饰器支持首版 `AOT + VM` 混合打包。
 
 `eval_bytecode` 接受已经验证的模块、`FunctionId`、类型化参数帧和能力表。它不接受源码，不解析 TypeScript，不访问未授权宿主函数。指令数、内存、递归深度和宿主能力均由调用方限定。
 
-## 函数级热更新
+## 批次热更新、三档 AOT 与签名 `.tpak` 生产热更
 
 每个热更函数拥有稳定 `FunctionId` 和 `FunctionCell`：
 
@@ -189,22 +189,16 @@ FunctionCell = {
 }
 ```
 
-切换协议固定为：
+开发期与生产期采用分层切换协议（[ADR-0024](adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md)）：
 
-1. 编译器生成新字节码，并验证函数签名、闭包捕获布局和效果集合。
-2. Runtime 原子发布字节码版本；面向原生调用方的入口保持既定调用约定，并通过适配进入解释器。
-3. 旧原生栈帧继续执行；新调用进入解释器。
-4. 编译服务从同一 Core IR 生成并链接新原生补丁库。
-5. Runtime 装入补丁库，解析入口并原子地更新函数槽。
-6. epoch 回收器在旧入口调用、活动帧及相关元数据使用均结束后，注销元数据并卸载旧补丁库。
+1. **开发期目录树防抖与 `BatchReloadTx` 帧末静止点提交**：`tooling/tsfgc/watch/workspace-watcher.zig` 递归监听工作区目录树并以默认 `80 ms` 滑动静默窗口聚合批量写盘，沿 `reverse-import-graph.zig` 扩展受波及调用方，通过单次 `patch_batch_stage` / `patch_batch_native` RPC 仅校验一次 `.tbc`（共享引用计数 `OwnedBcModule`）或仅打开一次补丁库（共享 `NativePatchHandle`）。全量契约与 `.tmeta` 组件迁移预检通过后暂存 `pending_batch`（任一冲突 All-or-Nothing 丢弃，线上零改动），由宿主在帧末静止点调用 `tsfg_engine_commit_pending_hot_reload` 原子翻页，并由 epoch 回收器在旧租约归零后释放退役补丁库。
+2. **`.tmeta` 1.1.0 驱动的 `DynamicEcsWorld` 双层 `SoA+AoS` 原地扩列**：`bc-encode-tbc.cpp` 与 `pkg-tmeta-policy.zig` 输出完整 `@component` 字段反射；`runtime/ecs/schema-migrate.zig` 在静止点以 OOM 安全两阶段交换同步迁移 16 B 对齐 SoA `field_buffers` 与 64 行紧凑 AoS `data`（存在活跃借用即返回 `ActiveChunkBorrow`），保持 `EntityHandle` 100% 存活且 `countSoaPackedMismatches == 0`。
+3. **三档 AOT 配置与零锁 `PatchRedirectTable`**：`dev-hotreload` 保留全函数 `tsfg_rt_call_hot`；商业默认档 `release-patchable` 消除纯标量阴影帧、启用 post-`SROA` LLVM 模块内联器内联内部辅助函数，仅在 `@system` 与模块导出边界生成 64 B 对齐扁平 `PatchRedirectTable`（单次指针加载，稳态相对 `release-lto` 损耗 `<= 1.5%`）；`release-lto` 执行全量 `InternalLinkage` 内联与 DCE，零重定向表。
+4. **签名 `.tpak` 冷态挂载、双槽熔断回滚与纯软件确定性数学**：`tsfgc keygen/pack-patch/verify-patch` 离线生成并签发 `"TPAK"` 归档（`tsfg.patch-package` `1.0.0`，`--platform ios|console` 硬禁原生段）；`runtime/hot-reload/tpak-loader.zig` 仅在引擎静止且 ECS 实体为 0 的冷态按“头与 `W^X` → `Ed25519.verifyStrict` → `base_build_hash`/单调 `patch_epoch` → SHA-256 → `verifyAndPredecode` → 槽位绑定”顺序 fail-closed 挂载，经编译期静态 `W^X` 跳板接入 `aotToVmThunk` 并维护 `active_tpak` / `last_known_good_tpak` 双槽回滚；`runtime/core/numeric-ops.zig` 的 13 个纯软件确定性超越函数保障跨端 10,000+ 帧 `0 ULP` 锁步一致。
 
-入口所需的函数身份、闭包环境、执行上下文与版本可见性，以及四种 VM/Native 调用方向，按 [跨 Tier 调用联合验收](execution-boundary-acceptance.md#tier-calls)验证；FunctionCell 的具体槽结构由实现选择。
+入口所需的函数身份、闭包环境、执行上下文与版本可见性，以及四种 VM/Native 调用方向，按 [跨 Tier 调用联合验收](execution-boundary-acceptance.md#tier-calls)验证；闭包保存引擎级 `FunctionId`（`cell_base + local_idx`），不保存代码地址；静态状态保存于每模块独立 `ModuleGlobalBlock`。可替换函数的 Published Call Contract 保持固定保守上界（[ADR-0018](adr/0018-fixed-published-call-contracts.md)）。
 
-闭包保存 `FunctionId`，不保存代码地址。静态状态保存于独立、带 schema hash 的状态块。函数签名、捕获布局或状态 schema 变化时，函数级补丁直接拒绝；数据迁移属于模块重载，不伪装成函数热更。
-
-可替换函数的 Published Call Contract 是固定保守调用上界，与当前实现的推导摘要分开。新实现满足上界时，效果收窄保持契约及 hash 不变；超界扩展须重分析调用方并协调更新。调用方及内核/并行安全分析采用发布上界，签名/效果的 exact-match seam 仍比较契约身份，不依赖实现暂时收窄而静默放宽安全条件；取舍见 [ADR-0018](adr/0018-fixed-published-call-contracts.md)。
-
-## 高性能游戏计算框架
+## 高性能游戏计算框架与宿主资源委托
 
 计算框架直接使用 TypeScript 语法、类型系统和编译器效果分析：
 
@@ -235,14 +229,13 @@ export function integrate(
 
 其执行模型如下：
 
-- `@component` 生成固定布局、反射、序列化和 Zig ABI 元数据。
-- 世界存储采用 archetype chunk；每种组件在 chunk 中占一个连续列。
+- `@component` 生成固定布局、完整字段反射、序列化和 Zig ABI 元数据。
+- 世界存储采用 archetype chunk（`CHUNK_CAP = 64`）；每种组件在 chunk 中维护 16 B 对齐 SoA `field_buffers` 与紧凑 AoS 双层列。
 - `Read<T>` 与 `Write<T>` 形成静态访问集合；编译器据此生成冲突图和调度描述。
-- 系统按 chunk 自动拆分；Zig JobSystem 对无冲突 chunk 并行执行。
-- Query 直接产生借用视图，不创建对象、不复制组件、不执行虚调用。
-- 内核禁止受管分配、GC 引用、异常、`await`、锁和逃逸借用。
-- Core IR 将查询循环变为 `tsfg.parallel_for`；MLIR 完成循环融合、别名分析、边界消除、向量化和目标指令选择。
-- 调试构建启用越界、生命周期、并发读写和句柄代数检查；发布构建移除已经静态证明的检查。
+- 系统按 chunk 自动拆分；默认由内置 `WorkStealingJobSystem` 并行执行，亦可通过 `TsfgAllocatorDesc` 与 `TsfgJobDispatcherDesc`（`tsfg_engine_set_job_dispatcher`，上限 256 槽）无缝委托给宿主引擎线程池与分配器，每槽通过 RAII `WorkerTlsGuard` 绑定独立 `ValueArena` 并按 `CommandKey(system_idx, chunk_id, row_idx, local_seq)` 确定性重放。
+- GPU 计算支持独立 Vulkan 1.3 设备与外部借用模式（`TsfgExternalVulkanDesc`、`tsfg_engine_bind_external_vulkan`、`tsfg_gpu_import_external_buffer`）：借用模式下显式追踪所有权位、绝不改写 `VK_ICD_FILENAMES`、绝不销毁宿主句柄，并支持零拷贝宿主 `VkBuffer` 与宿主 `VkCommandBuffer` 录制。
+- Query 直接产生借用视图，不创建对象、不复制组件、不执行虚调用；内核禁止受管分配、GC 引用、异常、`await`、锁和逃逸借用。
+- Core IR 将查询循环降级为 `tsfg.parallel_for`（AOT 双 ISA 向量化）或 `vcol_*` 双 ISA 列向量字节码（VM 端）；调试构建启用越界、生命周期、并发读写和句柄代数检查，发布构建移除已经静态证明的检查。
 
 因此，用户只编写组件、查询和普通函数；不存在 `NativeArray`、Job struct、手工 `Schedule/Complete` 和独立 Burst 标记。解释执行保持相同 API；原生后端将满足内核约束的代码编译为无 GC、无装箱的机器码。
 
@@ -270,22 +263,22 @@ R02a 已确认：fork 新建 tsfg 特性分支后直接修改必要源码，不�
 
 | 模块 | 职责 |
 |---|---|
-| `tsfgc` (`tooling/tsfgc/`) | 原生 Zig 0.16 统一主控 CLI：通过 `TSFGIPC1` 驱动 `tsfg-frontend`，同进程经 `include/tsfg_core_ir.h` 调用 `libtsfg_core_ir`，内嵌 `runtime/` 字节码校验与 VM 执行、直接调用 `lld-link`/`ld.lld`、原生 `dap`/`service`/`pkg`/`bench`/`trace`/`audit` |
-| `tsfg-frontend` (`typescript/tsc/`) | 官方 Go TypeScript 7.0.2 增量前端（`ParseCache`、`OverlayFS`、多核确定性 `checkerPool`、`--serve-native` 发射 `TSFGHIR2`、`--lsp` 标准 JSON-RPC 2.0 语言服务） |
-| `libtsfg_core_ir` (`compiler/core-ir/`) | C++20/MLIR/LLVM 统一中后端 C-ABI 库（`include/tsfg_core_ir.h`）：解码 `TSFGHIR2` / `tsfg.hir.v1`，复用 `TsfgCoreIrContext`，内存直出 `.tbc`、`.tmeta`、AOT `.obj`（含原生 LLVM 入口桩）与 SPIR-V |
-| `tsfg-vm` (`runtime/`) | 纯 Zig 独立字节码解释器与加载前验证器（零编译器依赖） |
-| `tsfg-runtime` (`runtime/`) | 纯 Zig 游戏宿主运行时：GC、FunctionCell、模块加载、句柄、异常、ECS/JobSystem、Vulkan Compute v2 与 `include/tsfg_runtime.h` C-ABI（零编译器依赖） |
-| `tsfg-abi` | `.tsfgabi`、Zig/TypeScript 绑定和布局断言 |
+| `tsfgc` (`tooling/tsfgc/`) | 原生 Zig 0.16 统一主控 CLI：通过 `TSFGIPC1` 驱动 `tsfg-frontend`，同进程经 `include/tsfg_core_ir.h` 调用 `libtsfg_core_ir`，内嵌 `runtime/` 字节码校验与三平面 VM 执行、三档 AOT 直驱 `lld-link`/`ld.lld`、混合层级 `.tpkg` 构建、目录树防抖 `BatchReloadTx` 监听、离线字节码 PGO `optimize-tbc`、Ed25519 `.tpak` 签发 `keygen`/`pack-patch`/`verify-patch`、原生 `dap`/`lsp`/`bindgen`/`bench`/`trace`/`audit` |
+| `tsfg-frontend` (`typescript/tsc/`) | 官方 Go TypeScript 7.0.2 增量前端（`ParseCache`、`OverlayFS`、多核确定性 `checkerPool`、`@interpreted` 与热循环跨层诊断、`--serve-native` 发射 `TSFGHIR2`、`--lsp` 标准 JSON-RPC 2.0 语言服务） |
+| `libtsfg_core_ir` (`compiler/core-ir/`) | C++20/MLIR/LLVM 统一中后端 C-ABI 库（`include/tsfg_core_ir.h`）：解码 `TSFGHIR2` / `tsfg.hir.v1`，复用 `TsfgCoreIrContext`，内存直出 `.tbc` v3（分池寄存器 + `vcol_*`）、完整 `@component` 字段反射 `.tmeta` 1.1.0、三档 AOT `.obj`（含 `PatchRedirectTable` 与伴生 `.tbc` 桩）与 SPIR-V |
+| `tsfg-vm` (`runtime/`) | 纯 Zig 独立三平面字节码解释器（含 `.tprof` 采样、64 宏与 `vcol_*` SIMD）与加载前验证器（零编译器依赖、零运行期 JIT） |
+| `tsfg-runtime` (`runtime/`) | 纯 Zig 游戏宿主运行时：分代移动 GC、引擎级 `runtime/cross-tier/` 零拷贝底座、`BatchReloadTx` 与 Ed25519 `.tpak` 冷态加载器、ECS 双层 `SoA+AoS` 原地迁移与宿主作业委托、独立/外部借用 Vulkan 1.3 计算与 `include/tsfg_runtime.h` C-ABI（零编译器/静态 Vulkan/外部密码库依赖） |
+| `tsfg-abi` | `.tsfgabi` 1.1.0、Zig/TypeScript/C 绑定和布局断言 |
 
 ## 必须保持的工程不变量
 
-- 同一 Core IR 函数在解释器与 AOT 下通过差分测试得到相同结果。
+- 同一 Core IR 函数在解释器（未融合/融合/PGO/`vcol_*`）、三档 AOT（`x86-64-v2`/`avx2`）及 `.tpak` 字节码热修下通过差分测试得到逐位一致结果（零隐式 FMA、Canonical Quiet NaN、纯软件确定性超越数学）。
 - ABI 布局由目标 DataLayout 计算，不由手写常量推断。
-- 热更函数只通过 `FunctionCell` 发布入口；代码地址不进入持久数据。
-- 计算内核的读写集合完整进入 `.tmeta`，调度器不猜测访问关系。
-- 所有字节码在执行前完成验证；`eval_bytecode` 不绕过验证器。
+- 热更函数只通过 `FunctionCell` 或 64 B 对齐 `PatchRedirectTable` 发布入口；代码地址不进入持久数据。
+- 计算内核的读写集合与 `@component` 字段布局完整进入 `.tmeta` 1.1.0，调度器与 ECS 迁移器不猜测访问与布局关系。
+- 所有字节码与 `.tpak` 归档在执行前完成 `Ed25519.verifyStrict`/SHA-256/`verifyAndPredecode` 静态验证；运行期严禁 `PROT_EXEC` 动态机器码生成（100% `W^X` 合规）。
 - 任何 JS 语义回退均为编译错误，不加载备用 JS 引擎。
-- 发布运行时不依赖 TypeScript、Mojo、MLIR、LLVM、scriptc 或 JS VM。
+- 发布运行时不依赖 TypeScript、Mojo、MLIR、LLVM、scriptc、静态 Vulkan Loader、外部密码库或 JS VM。
 
 ## 结论
 
