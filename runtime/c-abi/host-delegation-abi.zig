@@ -333,3 +333,110 @@ pub export fn tsfg_ecs_dispatch_chunk_wave(
     }
     return 0;
 }
+
+// ============================================================================
+// Phase 4 S8: External Vulkan 1.3 Borrowed Mode & Zero-Copy VkBuffer C-ABI
+// ============================================================================
+const ext_vk = @import("../gpu/external-device.zig");
+const gpu_types = @import("../gpu/types.zig");
+
+pub const TsfgExternalVulkanDesc = host_types.TsfgExternalVulkanDesc;
+pub const TsfgGpuExternalBufferBinding = host_types.TsfgGpuExternalBufferBinding;
+pub const TsfgGpuComputeDispatchDesc = host_types.TsfgGpuComputeDispatchDesc;
+
+fn mapGpuErrorToC(err: gpu_types.GpuError) i32 {
+    return switch (err) {
+        error.InvalidExternalDesc,
+        error.InvalidBufferHandle,
+        error.InvalidBufferRange,
+        error.InvalidSpirv,
+        error.InvalidLayout,
+        error.ExternalBufferReadOnly,
+        => -2,
+        error.SymbolMissing,
+        error.NoGpuDevice,
+        error.NoComputeQueue,
+        error.NoVulkanDevice,
+        error.LoaderMissing,
+        error.FeatureUnsupported,
+        => -3,
+        error.OutOfMemory,
+        error.GpuOutOfMemory,
+        => -4,
+        error.UnsupportedApiVersion => -5,
+        else => -6,
+    };
+}
+
+pub fn bindExternalVulkanImpl(eng: *TsfgEngine, desc_opt: ?*const TsfgExternalVulkanDesc) gpu_types.GpuError!void {
+    const desc = desc_opt orelse {
+        if (eng.gpu_device) |*dev| {
+            dev.deinit();
+            eng.gpu_device = null;
+        }
+        return;
+    };
+    const opts = try ext_vk.ExternalVulkanOptions.fromCDesc(desc);
+    const new_dev = try ext_vk.initExternal(eng.allocator, opts);
+    if (eng.gpu_device) |*old| {
+        old.deinit();
+    }
+    eng.gpu_device = new_dev;
+}
+
+pub export fn tsfg_engine_bind_external_vulkan(
+    handle: ?*anyopaque,
+    vk_desc: ?*const TsfgExternalVulkanDesc,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    bindExternalVulkanImpl(eng, vk_desc) catch |err| return mapGpuErrorToC(err);
+    return 0;
+}
+
+pub export fn tsfg_gpu_import_external_buffer(
+    handle: ?*anyopaque,
+    vk_buffer: ?*anyopaque,
+    offset_bytes: u64,
+    size_bytes: u64,
+    flags: u32,
+    out_buffer_handle: ?*u32,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    const out_h = out_buffer_handle orelse return -2;
+    const raw_buf = vk_buffer orelse return -2;
+    const dev = if (eng.gpu_device) |*d| d else return -3;
+    const buf_u64: u64 = @intFromPtr(raw_buf);
+    const imported = dev.importExternalBuffer(buf_u64, offset_bytes, size_bytes, flags) catch |err| {
+        return mapGpuErrorToC(err);
+    };
+    out_h.* = imported;
+    return 0;
+}
+
+pub export fn tsfg_gpu_release_external_buffer(
+    handle: ?*anyopaque,
+    buffer_handle: u32,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    const dev = if (eng.gpu_device) |*d| d else return -3;
+    dev.releaseExternalBuffer(buffer_handle) catch |err| return mapGpuErrorToC(err);
+    return 0;
+}
+
+pub export fn tsfg_gpu_dispatch_external_compute(
+    handle: ?*anyopaque,
+    desc: ?*const TsfgGpuComputeDispatchDesc,
+) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    const d = desc orelse return -2;
+    const dev = if (eng.gpu_device) |*g| g else return -3;
+    dev.dispatchExternalCompute(d) catch |err| return mapGpuErrorToC(err);
+    return 0;
+}
+
+pub export fn tsfg_gpu_reclaim_recorded(handle: ?*anyopaque) callconv(.c) i32 {
+    const eng = unwrapEngine(handle) orelse return -1;
+    const dev = if (eng.gpu_device) |*g| g else return -3;
+    dev.reclaimRecordedResources();
+    return 0;
+}

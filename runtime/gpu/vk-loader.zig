@@ -357,22 +357,50 @@ pub const VkSubmitInfo = extern struct {
     pSignalSemaphores: ?*const anyopaque = null,
 };
 
+pub const VK_API_VERSION_1_0: u32 = (1 << 22);
+pub const VK_API_VERSION_1_2: u32 = (1 << 22) | (2 << 12);
+pub const VK_API_VERSION_1_3: u32 = (1 << 22) | (3 << 12);
+
+pub fn vkApiVersionMajor(api_version: u32) u32 {
+    return (api_version >> 22) & 0x7F;
+}
+
+pub fn vkApiVersionMinor(api_version: u32) u32 {
+    return (api_version >> 12) & 0x3FF;
+}
+
+pub fn vkApiVersionPatch(api_version: u32) u32 {
+    return api_version & 0xFFF;
+}
+
+pub fn isVulkan13OrNewer(api_version: u32) bool {
+    if ((api_version >> 29) != 0) return false;
+    return api_version >= VK_API_VERSION_1_3;
+}
+
 pub const GetInstanceProcAddrFn = *const fn (VkInstance, [*:0]const u8) callconv(VK_CC) ?FARPROC;
 pub const GetDeviceProcAddrFn = *const fn (VkDevice, [*:0]const u8) callconv(VK_CC) ?FARPROC;
+
+pub const CreateInstanceFn = *const fn (*const VkInstanceCreateInfo, ?*const anyopaque, *VkInstance) callconv(VK_CC) VkResult;
+pub const DestroyInstanceFn = *const fn (VkInstance, ?*const anyopaque) callconv(VK_CC) void;
+pub const EnumeratePhysicalDevicesFn = *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(VK_CC) VkResult;
+pub const CreateDeviceFn = *const fn (VkPhysicalDevice, *const VkDeviceCreateInfo, ?*const anyopaque, *VkDevice) callconv(VK_CC) VkResult;
+pub const DestroyDeviceFn = *const fn (VkDevice, ?*const anyopaque) callconv(VK_CC) void;
+pub const GetDeviceQueueFn = *const fn (VkDevice, u32, u32, *VkQueue) callconv(VK_CC) void;
 
 pub const VkFns = struct {
     GetInstanceProcAddr: GetInstanceProcAddrFn,
     GetDeviceProcAddr: GetDeviceProcAddrFn,
-    CreateInstance: *const fn (*const VkInstanceCreateInfo, ?*const anyopaque, *VkInstance) callconv(VK_CC) VkResult,
-    DestroyInstance: *const fn (VkInstance, ?*const anyopaque) callconv(VK_CC) void,
-    EnumeratePhysicalDevices: *const fn (VkInstance, *u32, ?[*]VkPhysicalDevice) callconv(VK_CC) VkResult,
+    CreateInstance: ?CreateInstanceFn = null,
+    DestroyInstance: ?DestroyInstanceFn = null,
+    EnumeratePhysicalDevices: ?EnumeratePhysicalDevicesFn = null,
     GetPhysicalDeviceProperties: *const fn (VkPhysicalDevice, *VkPhysicalDeviceProperties) callconv(VK_CC) void,
     GetPhysicalDeviceFeatures: *const fn (VkPhysicalDevice, *VkPhysicalDeviceFeatures) callconv(VK_CC) void,
     GetPhysicalDeviceMemoryProperties: *const fn (VkPhysicalDevice, *VkPhysicalDeviceMemoryProperties) callconv(VK_CC) void,
     GetPhysicalDeviceQueueFamilyProperties: *const fn (VkPhysicalDevice, *u32, ?[*]VkQueueFamilyProperties) callconv(VK_CC) void,
-    CreateDevice: *const fn (VkPhysicalDevice, *const VkDeviceCreateInfo, ?*const anyopaque, *VkDevice) callconv(VK_CC) VkResult,
-    DestroyDevice: *const fn (VkDevice, ?*const anyopaque) callconv(VK_CC) void,
-    GetDeviceQueue: *const fn (VkDevice, u32, u32, *VkQueue) callconv(VK_CC) void,
+    CreateDevice: ?CreateDeviceFn = null,
+    DestroyDevice: ?DestroyDeviceFn = null,
+    GetDeviceQueue: ?GetDeviceQueueFn = null,
     CreateBuffer: *const fn (VkDevice, *const VkBufferCreateInfo, ?*const anyopaque, *VkBuffer) callconv(VK_CC) VkResult,
     DestroyBuffer: *const fn (VkDevice, VkBuffer, ?*const anyopaque) callconv(VK_CC) void,
     GetBufferMemoryRequirements: *const fn (VkDevice, VkBuffer, *VkMemoryRequirements) callconv(VK_CC) void,
@@ -426,17 +454,19 @@ pub fn loadDevFn(comptime T: type, gdpa: GetDeviceProcAddrFn, dev: VkDevice, nam
     return @ptrCast(@alignCast(p));
 }
 
-pub fn loadDeviceFns(
+fn loadCommonDeviceFns(
     gipa: GetInstanceProcAddrFn,
     gdpa: GetDeviceProcAddrFn,
-    create_inst: @TypeOf(@as(VkFns, undefined).CreateInstance),
-    destroy_inst: @TypeOf(@as(VkFns, undefined).DestroyInstance),
-    enum_phys: @TypeOf(@as(VkFns, undefined).EnumeratePhysicalDevices),
+    create_inst: ?CreateInstanceFn,
+    destroy_inst: ?DestroyInstanceFn,
+    enum_phys: ?EnumeratePhysicalDevicesFn,
     get_props: @TypeOf(@as(VkFns, undefined).GetPhysicalDeviceProperties),
     get_feats: @TypeOf(@as(VkFns, undefined).GetPhysicalDeviceFeatures),
     get_mem: @TypeOf(@as(VkFns, undefined).GetPhysicalDeviceMemoryProperties),
     get_qf: @TypeOf(@as(VkFns, undefined).GetPhysicalDeviceQueueFamilyProperties),
-    create_dev: @TypeOf(@as(VkFns, undefined).CreateDevice),
+    create_dev: ?CreateDeviceFn,
+    destroy_dev: ?DestroyDeviceFn,
+    get_queue: ?GetDeviceQueueFn,
     device: VkDevice,
 ) error{SymbolMissing}!VkFns {
     return .{
@@ -450,8 +480,8 @@ pub fn loadDeviceFns(
         .GetPhysicalDeviceMemoryProperties = get_mem,
         .GetPhysicalDeviceQueueFamilyProperties = get_qf,
         .CreateDevice = create_dev,
-        .DestroyDevice = try loadDevFn(@TypeOf(@as(VkFns, undefined).DestroyDevice), gdpa, device, "vkDestroyDevice"),
-        .GetDeviceQueue = try loadDevFn(@TypeOf(@as(VkFns, undefined).GetDeviceQueue), gdpa, device, "vkGetDeviceQueue"),
+        .DestroyDevice = destroy_dev,
+        .GetDeviceQueue = get_queue,
         .CreateBuffer = try loadDevFn(@TypeOf(@as(VkFns, undefined).CreateBuffer), gdpa, device, "vkCreateBuffer"),
         .DestroyBuffer = try loadDevFn(@TypeOf(@as(VkFns, undefined).DestroyBuffer), gdpa, device, "vkDestroyBuffer"),
         .GetBufferMemoryRequirements = try loadDevFn(@TypeOf(@as(VkFns, undefined).GetBufferMemoryRequirements), gdpa, device, "vkGetBufferMemoryRequirements"),
@@ -494,6 +524,68 @@ pub fn loadDeviceFns(
         .WaitForFences = try loadDevFn(@TypeOf(@as(VkFns, undefined).WaitForFences), gdpa, device, "vkWaitForFences"),
         .DeviceWaitIdle = try loadDevFn(@TypeOf(@as(VkFns, undefined).DeviceWaitIdle), gdpa, device, "vkDeviceWaitIdle"),
     };
+}
+
+pub fn loadDeviceFns(
+    gipa: GetInstanceProcAddrFn,
+    gdpa: GetDeviceProcAddrFn,
+    create_inst: CreateInstanceFn,
+    destroy_inst: DestroyInstanceFn,
+    enum_phys: EnumeratePhysicalDevicesFn,
+    get_props: @TypeOf(@as(VkFns, undefined).GetPhysicalDeviceProperties),
+    get_feats: @TypeOf(@as(VkFns, undefined).GetPhysicalDeviceFeatures),
+    get_mem: @TypeOf(@as(VkFns, undefined).GetPhysicalDeviceMemoryProperties),
+    get_qf: @TypeOf(@as(VkFns, undefined).GetPhysicalDeviceQueueFamilyProperties),
+    create_dev: CreateDeviceFn,
+    device: VkDevice,
+) error{SymbolMissing}!VkFns {
+    const destroy_dev = try loadDevFn(DestroyDeviceFn, gdpa, device, "vkDestroyDevice");
+    const get_queue = try loadDevFn(GetDeviceQueueFn, gdpa, device, "vkGetDeviceQueue");
+    return loadCommonDeviceFns(
+        gipa,
+        gdpa,
+        create_inst,
+        destroy_inst,
+        enum_phys,
+        get_props,
+        get_feats,
+        get_mem,
+        get_qf,
+        create_dev,
+        destroy_dev,
+        get_queue,
+        device,
+    );
+}
+
+/// Resolve Vulkan function pointers for an externally owned (borrowed) host `VkInstance` and `VkDevice`.
+/// Never queries or binds `vkCreateInstance`, `vkDestroyInstance`, `vkEnumeratePhysicalDevices`,
+/// `vkCreateDevice`, `vkDestroyDevice`, or `vkGetDeviceQueue`.
+pub fn loadExternalDeviceFns(
+    gipa: GetInstanceProcAddrFn,
+    instance: VkInstance,
+    device: VkDevice,
+) error{SymbolMissing}!VkFns {
+    const gdpa = try loadInstFn(GetDeviceProcAddrFn, gipa, instance, "vkGetDeviceProcAddr");
+    const get_props = try loadInstFn(@TypeOf(@as(VkFns, undefined).GetPhysicalDeviceProperties), gipa, instance, "vkGetPhysicalDeviceProperties");
+    const get_feats = try loadInstFn(@TypeOf(@as(VkFns, undefined).GetPhysicalDeviceFeatures), gipa, instance, "vkGetPhysicalDeviceFeatures");
+    const get_mem = try loadInstFn(@TypeOf(@as(VkFns, undefined).GetPhysicalDeviceMemoryProperties), gipa, instance, "vkGetPhysicalDeviceMemoryProperties");
+    const get_qf = try loadInstFn(@TypeOf(@as(VkFns, undefined).GetPhysicalDeviceQueueFamilyProperties), gipa, instance, "vkGetPhysicalDeviceQueueFamilyProperties");
+    return loadCommonDeviceFns(
+        gipa,
+        gdpa,
+        null,
+        null,
+        null,
+        get_props,
+        get_feats,
+        get_mem,
+        get_qf,
+        null,
+        null,
+        null,
+        device,
+    );
 }
 
 pub fn rankPhysicalDeviceType(device_type: u32) u32 {

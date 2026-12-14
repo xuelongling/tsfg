@@ -338,6 +338,47 @@ pub const TsfgEcsChunkKernelFn = *const fn (
     user_ctx: ?*anyopaque,
 ) callconv(.c) i32;
 
+pub const TSFG_GPU_BUFFER_READ: u32 = 0x01;
+pub const TSFG_GPU_BUFFER_WRITE: u32 = 0x02;
+pub const TSFG_GPU_BUFFER_UNIFORM: u32 = 0x04;
+
+pub const TsfgVulkanQueueLockFn = *const fn (ctx: ?*anyopaque) callconv(.c) void;
+
+pub const TsfgExternalVulkanDesc = extern struct {
+    struct_size: u32 = @sizeOf(TsfgExternalVulkanDesc),
+    queue_family_index: u32 = 0,
+    vk_instance: ?*anyopaque = null,
+    vk_physical_device: ?*anyopaque = null,
+    vk_device: ?*anyopaque = null,
+    vk_queue: ?*anyopaque = null,
+    get_instance_proc_addr: ?*anyopaque = null,
+    host_queue_lock_ctx: ?*anyopaque = null,
+    lock_queue: ?TsfgVulkanQueueLockFn = null,
+    unlock_queue: ?TsfgVulkanQueueLockFn = null,
+};
+
+pub const TsfgGpuExternalBufferBinding = extern struct {
+    binding: u32 = 0,
+    buffer_handle: u32 = 0,
+    offset_bytes: u64 = 0,
+    range_bytes: u64 = 0,
+};
+
+pub const TsfgGpuComputeDispatchDesc = extern struct {
+    struct_size: u32 = @sizeOf(TsfgGpuComputeDispatchDesc),
+    binding_count: u32 = 0,
+    spirv_bytes: ?[*]const u8 = null,
+    spirv_len: usize = 0,
+    entry_point: ?[*:0]const u8 = null,
+    bindings: ?[*]const TsfgGpuExternalBufferBinding = null,
+    group_count_x: u32 = 1,
+    group_count_y: u32 = 1,
+    group_count_z: u32 = 1,
+    push_constant_bytes: u32 = 0,
+    push_constants: ?*const anyopaque = null,
+    host_command_buffer: ?*anyopaque = null,
+};
+
 comptime {
     if (@sizeOf(usize) == 8) {
         if (@sizeOf(TsfgHotExportEntry) != 16) @compileError("TsfgHotExportEntry size must be 16 bytes");
@@ -395,6 +436,38 @@ comptime {
         if (@offsetOf(TsfgEcsChunkView, "comp_data") != 32) @compileError("TsfgEcsChunkView.comp_data offset must be 32");
         if (@offsetOf(TsfgEcsChunkView, "comp_strides") != 40) @compileError("TsfgEcsChunkView.comp_strides offset must be 40");
         if (@offsetOf(TsfgEcsChunkView, "cmd_queue") != 48) @compileError("TsfgEcsChunkView.cmd_queue offset must be 48");
+        if (@sizeOf(TsfgExternalVulkanDesc) != 72) @compileError("TsfgExternalVulkanDesc size must be 72 bytes");
+        if (@alignOf(TsfgExternalVulkanDesc) != 8) @compileError("TsfgExternalVulkanDesc align must be 8 bytes");
+        if (@offsetOf(TsfgExternalVulkanDesc, "struct_size") != 0) @compileError("TsfgExternalVulkanDesc.struct_size offset must be 0");
+        if (@offsetOf(TsfgExternalVulkanDesc, "queue_family_index") != 4) @compileError("TsfgExternalVulkanDesc.queue_family_index offset must be 4");
+        if (@offsetOf(TsfgExternalVulkanDesc, "vk_instance") != 8) @compileError("TsfgExternalVulkanDesc.vk_instance offset must be 8");
+        if (@offsetOf(TsfgExternalVulkanDesc, "vk_physical_device") != 16) @compileError("TsfgExternalVulkanDesc.vk_physical_device offset must be 16");
+        if (@offsetOf(TsfgExternalVulkanDesc, "vk_device") != 24) @compileError("TsfgExternalVulkanDesc.vk_device offset must be 24");
+        if (@offsetOf(TsfgExternalVulkanDesc, "vk_queue") != 32) @compileError("TsfgExternalVulkanDesc.vk_queue offset must be 32");
+        if (@offsetOf(TsfgExternalVulkanDesc, "get_instance_proc_addr") != 40) @compileError("TsfgExternalVulkanDesc.get_instance_proc_addr offset must be 40");
+        if (@offsetOf(TsfgExternalVulkanDesc, "host_queue_lock_ctx") != 48) @compileError("TsfgExternalVulkanDesc.host_queue_lock_ctx offset must be 48");
+        if (@offsetOf(TsfgExternalVulkanDesc, "lock_queue") != 56) @compileError("TsfgExternalVulkanDesc.lock_queue offset must be 56");
+        if (@offsetOf(TsfgExternalVulkanDesc, "unlock_queue") != 64) @compileError("TsfgExternalVulkanDesc.unlock_queue offset must be 64");
+        if (@sizeOf(TsfgGpuExternalBufferBinding) != 24) @compileError("TsfgGpuExternalBufferBinding size must be 24 bytes");
+        if (@alignOf(TsfgGpuExternalBufferBinding) != 8) @compileError("TsfgGpuExternalBufferBinding align must be 8 bytes");
+        if (@offsetOf(TsfgGpuExternalBufferBinding, "binding") != 0) @compileError("TsfgGpuExternalBufferBinding.binding offset must be 0");
+        if (@offsetOf(TsfgGpuExternalBufferBinding, "buffer_handle") != 4) @compileError("TsfgGpuExternalBufferBinding.buffer_handle offset must be 4");
+        if (@offsetOf(TsfgGpuExternalBufferBinding, "offset_bytes") != 8) @compileError("TsfgGpuExternalBufferBinding.offset_bytes offset must be 8");
+        if (@offsetOf(TsfgGpuExternalBufferBinding, "range_bytes") != 16) @compileError("TsfgGpuExternalBufferBinding.range_bytes offset must be 16");
+        if (@sizeOf(TsfgGpuComputeDispatchDesc) != 72) @compileError("TsfgGpuComputeDispatchDesc size must be 72 bytes");
+        if (@alignOf(TsfgGpuComputeDispatchDesc) != 8) @compileError("TsfgGpuComputeDispatchDesc align must be 8 bytes");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "struct_size") != 0) @compileError("TsfgGpuComputeDispatchDesc.struct_size offset must be 0");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "binding_count") != 4) @compileError("TsfgGpuComputeDispatchDesc.binding_count offset must be 4");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "spirv_bytes") != 8) @compileError("TsfgGpuComputeDispatchDesc.spirv_bytes offset must be 8");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "spirv_len") != 16) @compileError("TsfgGpuComputeDispatchDesc.spirv_len offset must be 16");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "entry_point") != 24) @compileError("TsfgGpuComputeDispatchDesc.entry_point offset must be 24");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "bindings") != 32) @compileError("TsfgGpuComputeDispatchDesc.bindings offset must be 32");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "group_count_x") != 40) @compileError("TsfgGpuComputeDispatchDesc.group_count_x offset must be 40");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "group_count_y") != 44) @compileError("TsfgGpuComputeDispatchDesc.group_count_y offset must be 44");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "group_count_z") != 48) @compileError("TsfgGpuComputeDispatchDesc.group_count_z offset must be 48");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "push_constant_bytes") != 52) @compileError("TsfgGpuComputeDispatchDesc.push_constant_bytes offset must be 52");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "push_constants") != 56) @compileError("TsfgGpuComputeDispatchDesc.push_constants offset must be 56");
+        if (@offsetOf(TsfgGpuComputeDispatchDesc, "host_command_buffer") != 64) @compileError("TsfgGpuComputeDispatchDesc.host_command_buffer offset must be 64");
     }
 }
 

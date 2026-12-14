@@ -43,11 +43,15 @@ pub const EcsColumnSlot = struct {
     comp_id: u32,
     field_idx: usize,
     access: ColumnAccessMode,
+    /// Optional host-owned external `VkBuffer` handle (from `importExternalBuffer`).
+    /// When set, binds the host buffer zero-copy without CPU staging upload/readback or destruction.
+    external_buffer_handle: ?u32 = null,
 };
 
 pub const PassBufferSource = union(enum) {
     ecs_column: usize,
     aux_buffer: GpuBuffer,
+    external_buffer: u32,
 };
 
 pub const EcsPassBinding = struct {
@@ -73,6 +77,7 @@ pub const EcsGpuBridgeStats = struct {
     chunks_processed: usize = 0,
     columns_uploaded: usize = 0,
     columns_written_back: usize = 0,
+    external_columns_bound: usize = 0,
     passes_executed: u32 = 0,
     barriers_emitted: u32 = 0,
     change_tick_updated: bool = false,
@@ -160,6 +165,10 @@ pub fn executeEcsMultiPassPipeline(
                 return error.BorrowConflict;
             }
         }
+        if (slot.external_buffer_handle) |ext_h| {
+            const eb = try dev.getExternalBuffer(ext_h);
+            if (slot.access.isWritable() and eb.is_readonly) return error.ExternalBufferReadOnly;
+        }
         slot_elem_sizes[si] = schema.fields[slot.field_idx].kind.byteSize();
     }
     for (passes) |p| {
@@ -168,6 +177,7 @@ pub fn executeEcsMultiPassPipeline(
             switch (pb.source) {
                 .ecs_column => |ci| if (ci >= column_slots.len) return error.InvalidLayout,
                 .aux_buffer => |ab| if (ab.buffer == 0) return error.InvalidBufferRange,
+                .external_buffer => |eh| _ = try dev.getExternalBuffer(eh),
             }
         }
     }
@@ -200,7 +210,7 @@ pub fn executeEcsMultiPassPipeline(
                 .arch_idx = cref.arch_idx,
                 .chunk_idx = cref.chunk_idx,
                 .col = col,
-                .write = slot.access.isWritable(),
+                .write = slot.access.isWritable() and slot.external_buffer_handle == null,
             }) catch return error.OutOfMemory;
         }
     }
@@ -231,20 +241,28 @@ pub fn executeEcsMultiPassPipeline(
         acquired += 1;
     }
 
-    // 4. Allocate Vulkan StorageBuffers and upload gathered contiguous SoA column batches.
+    // 4. Allocate Vulkan StorageBuffers for non-external slots; wrap external VkBuffers zero-copy.
     const gpu_bufs = allocator.alloc(GpuBuffer, column_slots.len) catch return error.OutOfMemory;
     @memset(gpu_bufs, .{});
     defer {
         for (gpu_bufs) |*gb| {
-            if (gb.buffer != 0) dev.destroyBuffer(gb);
+            if (gb.buffer != 0 and gb.owns_buffer) dev.destroyBuffer(gb);
         }
         allocator.free(gpu_bufs);
     }
 
     var columns_uploaded: usize = 0;
+    var external_columns_bound: usize = 0;
     for (column_slots, 0..) |slot, si| {
         const esz = slot_elem_sizes[si];
         const total_bytes = total_entities * esz;
+        if (slot.external_buffer_handle) |ext_h| {
+            const eb = try dev.getExternalBuffer(ext_h);
+            if (eb.byte_size < total_bytes) return error.InvalidBufferRange;
+            gpu_bufs[si] = eb;
+            external_columns_bound += 1;
+            continue;
+        }
         const buf_bytes = @max(total_bytes, 4);
         gpu_bufs[si] = try dev.createBuffer(buf_bytes);
 
@@ -273,8 +291,13 @@ pub fn executeEcsMultiPassPipeline(
             const buf = switch (pb.source) {
                 .ecs_column => |ci| gpu_bufs[ci],
                 .aux_buffer => |ab| ab,
+                .external_buffer => |eh| try dev.getExternalBuffer(eh),
             };
-            bound_storage[pi][bi] = .{ .binding = pb.binding, .buffer = buf };
+            bound_storage[pi][bi] = .{
+                .binding = pb.binding,
+                .buffer = buf,
+                .owns_buffer = buf.owns_buffer,
+            };
         }
         const groups = if (p.groups) |g| g else try shared_atomics.computeDispatchGroups3D(
             .{ @intCast(total_entities), 1, 1 },
@@ -291,6 +314,7 @@ pub fn executeEcsMultiPassPipeline(
     const mp_stats = try shared_atomics.dispatchMultiPass(dev, pass_descs[0..passes.len]);
 
     // 6. Staged GPU -> Host readback into temporary buffers BEFORE mutating ANY host ECS bytes!
+    // External VkBuffer column slots bypass CPU readback completely (zero-copy in-place GPU result).
     const staged_downloads = allocator.alloc(?[]u8, column_slots.len) catch return error.OutOfMemory;
     @memset(staged_downloads, null);
     defer {
@@ -302,7 +326,7 @@ pub fn executeEcsMultiPassPipeline(
 
     var writable_count: usize = 0;
     for (column_slots, 0..) |slot, si| {
-        if (!slot.access.isWritable()) continue;
+        if (!slot.access.isWritable() or slot.external_buffer_handle != null) continue;
         const total_bytes = total_entities * slot_elem_sizes[si];
         const tmp = allocator.alloc(u8, total_bytes) catch return error.OutOfMemory;
         staged_downloads[si] = tmp;
@@ -320,7 +344,7 @@ pub fn executeEcsMultiPassPipeline(
     var tick_updated = false;
 
     for (column_slots, 0..) |slot, si| {
-        if (!slot.access.isWritable()) continue;
+        if (!slot.access.isWritable() or slot.external_buffer_handle != null) continue;
         const src = staged_downloads[si].?;
         const esz = slot_elem_sizes[si];
         var cursor: usize = 0;
@@ -347,6 +371,7 @@ pub fn executeEcsMultiPassPipeline(
         .chunks_processed = matched_chunks.items.len,
         .columns_uploaded = columns_uploaded,
         .columns_written_back = writable_count,
+        .external_columns_bound = external_columns_bound,
         .passes_executed = mp_stats.passes_executed,
         .barriers_emitted = mp_stats.barriers_emitted,
         .change_tick_updated = tick_updated,

@@ -215,6 +215,21 @@ typedef struct TsfgJobDispatcherDesc {
 
 typedef int32_t (*TsfgBatchTaskFn)(void* user_ctx, uint32_t batch_index, uint32_t worker_slot);
 
+typedef void (*TsfgVulkanQueueLockFn)(void* ctx);
+
+typedef struct TsfgExternalVulkanDesc {
+    uint32_t              struct_size;
+    uint32_t              queue_family_index;
+    void*                 vk_instance;
+    void*                 vk_physical_device;
+    void*                 vk_device;
+    void*                 vk_queue;
+    void*                 get_instance_proc_addr; /* PFN_vkGetInstanceProcAddr */
+    void*                 host_queue_lock_ctx;
+    TsfgVulkanQueueLockFn lock_queue;             /* optional host queue serialization hook */
+    TsfgVulkanQueueLockFn unlock_queue;           /* optional host queue serialization hook */
+} TsfgExternalVulkanDesc;
+
 struct TsfgHostApi;
 
 /* ========================================================================= */
@@ -242,6 +257,10 @@ int32_t tsfg_engine_dispatch_parallel(
     uint32_t batch_count,
     TsfgBatchTaskFn task_fn,
     void* user_ctx
+);
+int32_t tsfg_engine_bind_external_vulkan(
+    TsfgEngineHandle engine,
+    const TsfgExternalVulkanDesc* vk_desc /* NULL unbinds & detaches without destroying host handles */
 );
 void tsfg_engine_destroy(TsfgEngineHandle engine);
 void tsfg_engine_set_user_data(TsfgEngineHandle engine, void* user_data);
@@ -643,6 +662,59 @@ int32_t tsfg_ecs_dispatch_chunk_wave(
     void* user_ctx,
     TsfgEcsCmdReplayStats* out_replay_stats
 );
+
+/* ========================================================================= */
+/* S8 External Vulkan 1.3 Zero-Copy Buffer Interop & Compute Dispatch C-ABI  */
+/* ========================================================================= */
+#define TSFG_GPU_BUFFER_READ    0x01u
+#define TSFG_GPU_BUFFER_WRITE   0x02u
+#define TSFG_GPU_BUFFER_UNIFORM 0x04u
+
+typedef struct TsfgGpuExternalBufferBinding {
+    uint32_t binding;
+    uint32_t buffer_handle;
+    uint64_t offset_bytes; /* relative offset within imported buffer slice */
+    uint64_t range_bytes;  /* 0 means full remaining range of imported slice */
+} TsfgGpuExternalBufferBinding;
+
+typedef struct TsfgGpuComputeDispatchDesc {
+    uint32_t                            struct_size;
+    uint32_t                            binding_count;
+    const uint8_t*                      spirv_bytes;
+    size_t                              spirv_len;
+    const char*                         entry_point; /* optional; NULL uses SPIR-V OpEntryPoint */
+    const TsfgGpuExternalBufferBinding* bindings;
+    uint32_t                            group_count_x;
+    uint32_t                            group_count_y;
+    uint32_t                            group_count_z;
+    uint32_t                            push_constant_bytes;
+    const void*                         push_constants;
+    void*                               host_command_buffer; /* optional VkCommandBuffer; NULL submits on borrowed VkQueue */
+} TsfgGpuComputeDispatchDesc;
+
+/* Return codes: 0 ok, -1 invalid engine, -2 invalid arg/desc/handle/range,
+   -3 missing GPU device or required Vulkan proc/compute queue, -4 OOM,
+   -5 unsupported Vulkan API version (< 1.3), -6 Vulkan call/device-lost/fence failure. */
+int32_t tsfg_gpu_import_external_buffer(
+    TsfgEngineHandle engine,
+    void* vk_buffer,
+    uint64_t offset_bytes,
+    uint64_t size_bytes,
+    uint32_t flags,
+    uint32_t* out_buffer_handle
+);
+
+int32_t tsfg_gpu_release_external_buffer(
+    TsfgEngineHandle engine,
+    uint32_t buffer_handle
+);
+
+int32_t tsfg_gpu_dispatch_external_compute(
+    TsfgEngineHandle engine,
+    const TsfgGpuComputeDispatchDesc* desc
+);
+
+int32_t tsfg_gpu_reclaim_recorded(TsfgEngineHandle engine);
 
 #ifdef __cplusplus
 }

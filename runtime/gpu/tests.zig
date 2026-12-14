@@ -305,3 +305,8 @@ test "R11 Lavapipe Vulkan 1.3 UniformBuffer + StorageBuffer + PushConstants + Gp
     try std.testing.expectError(error.DeviceLost, dev.createBuffer(256));
     try std.testing.expectError(error.DeviceLost, cell.dispatchAsync(&dev, &binds_v2, .{ 1, 1, 1 }, std.mem.sliceAsBytes(&bias_val)));
 }
+
+test {
+    _ = @import("tests-external-vulkan.zig");
+    _ = @import("tests-w5-conformance.zig");
+}

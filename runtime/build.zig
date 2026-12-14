@@ -163,6 +163,7 @@ pub fn build(b: *std.Build) void {
         "c-abi/ecs-abi.zig",
         "gpu/shared-atomics.zig",
         "gpu/ecs-gpu-bridge.zig",
+        "gpu/external-device.zig",
         "cross-tier/module-globals.zig",
         "cross-tier/registry.zig",
         "cross-tier/thunks.zig",

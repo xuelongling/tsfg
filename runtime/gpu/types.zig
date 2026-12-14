@@ -19,6 +19,11 @@ pub const GpuError = error{
     InvalidBufferRange,
     FenceTimeout,
     OutOfMemory,
+    InvalidExternalDesc,
+    UnsupportedApiVersion,
+    NoGpuDevice,
+    InvalidBufferHandle,
+    ExternalBufferReadOnly,
 };
 
 pub const MAX_KERNEL_BINDINGS: usize = 16;
@@ -61,8 +66,11 @@ pub const GpuBuffer = struct {
     memory: vk.VkDeviceMemory = 0,
     byte_size: usize = 0,
     alloc_size: usize = 0,
+    base_offset: u64 = 0,
     is_device_local: bool = false,
     is_uniform: bool = false,
+    is_readonly: bool = false,
+    owns_buffer: bool = true,
     usage: u32 = 0,
 };
 
@@ -71,6 +79,27 @@ pub const BoundBuffer = struct {
     buffer: GpuBuffer,
     offset: u64 = 0,
     range: u64 = 0, // 0 means full remaining range (`buffer.byte_size - offset`)
+    owns_buffer: bool = true,
+
+    pub fn fromExternal(binding: u32, buffer: GpuBuffer, offset: u64, range: u64) BoundBuffer {
+        var b = buffer;
+        b.owns_buffer = false;
+        return .{
+            .binding = binding,
+            .buffer = b,
+            .offset = offset,
+            .range = range,
+            .owns_buffer = false,
+        };
+    }
+
+    pub fn isOwned(self: BoundBuffer) bool {
+        return self.owns_buffer and self.buffer.owns_buffer;
+    }
+
+    pub fn effectiveVkOffset(self: BoundBuffer) u64 {
+        return self.buffer.base_offset + self.offset;
+    }
 };
 
 pub const SpirvInfo = struct {

@@ -139,6 +139,7 @@ fn validatePassDesc(dev: *const VulkanGpuDevice, pass: ComputePassDesc) GpuError
             const kind = matched orelse return error.InvalidLayout;
             if (kind == .uniform and !bb.buffer.is_uniform) return error.InvalidLayout;
             if (kind != .uniform and bb.buffer.is_uniform) return error.InvalidLayout;
+            if (kind == .storage_readwrite and bb.buffer.is_readonly) return error.ExternalBufferReadOnly;
         } else {
             if (bb.binding >= dev.max_bindings or bb.buffer.is_uniform) return error.InvalidLayout;
         }
@@ -196,7 +197,7 @@ pub fn dispatchMultiPass(
             }
             buf_infos[bi] = .{
                 .buffer = bb.buffer.buffer,
-                .offset = bb.offset,
+                .offset = bb.effectiveVkOffset(),
                 .range = effective_range,
             };
             writes[bi] = .{
@@ -250,7 +251,7 @@ pub fn dispatchMultiPass(
                         .srcAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT,
                         .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT,
                         .buffer = gb.buffer,
-                        .offset = 0,
+                        .offset = gb.base_offset,
                         .size = gb.byte_size,
                     };
                     bcount += 1;
@@ -261,7 +262,7 @@ pub fn dispatchMultiPass(
                     // Deduplicate VkBuffer handles within the barrier list
                     var dup = false;
                     for (0..bcount) |bi| {
-                        if (barriers[bi].buffer == bb.buffer.buffer) {
+                        if (barriers[bi].buffer == bb.buffer.buffer and barriers[bi].offset == bb.effectiveVkOffset()) {
                             dup = true;
                             break;
                         }
@@ -272,7 +273,7 @@ pub fn dispatchMultiPass(
                         .srcAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT,
                         .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT,
                         .buffer = bb.buffer.buffer,
-                        .offset = bb.offset,
+                        .offset = bb.effectiveVkOffset(),
                         .size = effective_range,
                     };
                     bcount += 1;
@@ -300,7 +301,7 @@ pub fn dispatchMultiPass(
         return error.VulkanCallFailed;
     }
 
-    // Phase 4: Submit with fence and wait cleanly.
+    // Phase 4: Submit with fence (honoring host queue serialization lock) and wait cleanly.
     const fci = vk.VkFenceCreateInfo{};
     var fence: vk.VkFence = 0;
     if (dev.vk.CreateFence(dev.device, &fci, null, &fence) != vk.VK_SUCCESS) {
@@ -316,7 +317,7 @@ pub fn dispatchMultiPass(
     }
 
     const sub = vk.VkSubmitInfo{ .pCommandBuffers = &cmd };
-    const qres = dev.vk.QueueSubmit(dev.queue, 1, &sub, fence);
+    const qres = dev.submitToQueue(&sub, fence);
     if (qres == vk.VK_ERROR_DEVICE_LOST) {
         dev.device_lost = true;
         return error.DeviceLost;
