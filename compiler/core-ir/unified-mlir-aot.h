@@ -29,9 +29,28 @@ enum class AotEmitKind {
   Object,
 };
 
+enum class AotProfile : uint32_t {
+  DevHotreload = 0,
+  ReleasePatchable = 1,
+  ReleaseLto = 2,
+};
+
+inline const char *aotProfileName(AotProfile profile) {
+  switch (profile) {
+  case AotProfile::DevHotreload:
+    return "dev-hotreload";
+  case AotProfile::ReleasePatchable:
+    return "release-patchable";
+  case AotProfile::ReleaseLto:
+    return "release-lto";
+  }
+  return "dev-hotreload";
+}
+
 struct AotEmitOptions {
   AotEmitKind emitKind = AotEmitKind::Object;
   RuntimeAbi runtimeAbi = RuntimeAbi::TsfgRt;
+  AotProfile aotProfile = AotProfile::DevHotreload;
   std::string targetTriple = "x86_64-pc-windows-msvc";
   std::string targetIsa = "x86-64-v2"; // x86-64-v2 | avx2 (strict IEEE-754, zero FMA)
   int optLevel = 2; // 0 = -O0 debug, 2 = -O2 release

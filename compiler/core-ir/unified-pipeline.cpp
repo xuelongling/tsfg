@@ -147,10 +147,35 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   std::vector<std::string> vmTierPackagePrefixes;
   std::set<std::string> vmTierConcreteFns;
   int optLevel = 2;
+  bool optExplicit = false;
   uint32_t bytecodeVersion = 3;
   uint64_t codeVersion = 1;
   bool useHotCalls = true;
+  bool callModeExplicit = false;
+  AotProfile aotProfile = AotProfile::DevHotreload;
   bool spirvJson = false;
+
+  auto applyProfileArg = [&](llvm::StringRef v) -> bool {
+    if (v == "dev-hotreload" || v == "debug" || v == "dev") {
+      aotProfile = AotProfile::DevHotreload;
+      if (!callModeExplicit) useHotCalls = true;
+      if (!optExplicit) optLevel = 0;
+      return true;
+    }
+    if (v == "release-patchable" || v == "release") {
+      aotProfile = AotProfile::ReleasePatchable;
+      if (!callModeExplicit) useHotCalls = false;
+      if (!optExplicit) optLevel = 2;
+      return true;
+    }
+    if (v == "release-lto" || v == "lto") {
+      aotProfile = AotProfile::ReleaseLto;
+      if (!callModeExplicit) useHotCalls = false;
+      if (!optExplicit) optLevel = 2;
+      return true;
+    }
+    return false;
+  };
 
   for (int i = 2; i < argc; ++i) {
     llvm::StringRef arg(argv[i]);
@@ -158,18 +183,48 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       emitMode = arg.drop_front(7).str();
     } else if (arg == "--emit" && i + 1 < argc) {
       emitMode = argv[++i];
+    } else if (arg.starts_with("--profile=")) {
+      llvm::StringRef v = arg.drop_front(10);
+      if (!applyProfileArg(v)) {
+        llvm::errs() << "[tsfg-unified-cli] unsupported --profile value: " << v
+                     << " (expected dev-hotreload|release-patchable|release-lto|debug|release)\n";
+        return 2;
+      }
+    } else if (arg == "--profile" && i + 1 < argc) {
+      llvm::StringRef v(argv[++i]);
+      if (!applyProfileArg(v)) {
+        llvm::errs() << "[tsfg-unified-cli] unsupported --profile value: " << v
+                     << " (expected dev-hotreload|release-patchable|release-lto|debug|release)\n";
+        return 2;
+      }
+    } else if (arg.starts_with("--aot-profile=")) {
+      llvm::StringRef v = arg.drop_front(14);
+      if (!applyProfileArg(v)) {
+        llvm::errs() << "[tsfg-unified-cli] unsupported --aot-profile value: " << v
+                     << " (expected dev-hotreload|release-patchable|release-lto|debug|release)\n";
+        return 2;
+      }
+    } else if (arg == "--aot-profile" && i + 1 < argc) {
+      llvm::StringRef v(argv[++i]);
+      if (!applyProfileArg(v)) {
+        llvm::errs() << "[tsfg-unified-cli] unsupported --aot-profile value: " << v
+                     << " (expected dev-hotreload|release-patchable|release-lto|debug|release)\n";
+        return 2;
+      }
     } else if (arg.starts_with("--opt=")) {
       llvm::StringRef v = arg.drop_front(6);
-      if (v == "O0" || v == "0" || v == "debug") optLevel = 0;
-      else if (v == "O2" || v == "2" || v == "release") optLevel = 2;
+      if (v == "O0" || v == "0" || v == "debug") { optLevel = 0; optExplicit = true; }
+      else if (v == "O2" || v == "2" || v == "release") { optLevel = 2; optExplicit = true; }
       else {
         llvm::errs() << "[tsfg-unified-cli] unsupported --opt value: " << v << '\n';
         return 2;
       }
     } else if (arg == "-O0") {
       optLevel = 0;
+      optExplicit = true;
     } else if (arg == "-O2") {
       optLevel = 2;
+      optExplicit = true;
     } else if (arg.starts_with("--target=")) {
       targetTriple = normalizeTargetTripleArg(arg.drop_front(9));
     } else if (arg == "--target" && i + 1 < argc) {
@@ -201,8 +256,10 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       bytecodeVersion = bv;
     } else if (arg == "--direct-calls") {
       useHotCalls = false;
+      callModeExplicit = true;
     } else if (arg == "--hot-calls") {
       useHotCalls = true;
+      callModeExplicit = true;
     } else if (arg.starts_with("--kernel=")) {
       kernelName = arg.drop_front(9).str();
     } else if (arg.starts_with("--out=")) {
@@ -498,6 +555,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     llvm::errs() << "[tsfg-unified-cli] unsupported --runtime-abi value: " << runtimeAbiStr << " (only tsfg_rt is supported)\n";
     return 2;
   }
+  aotOpts.aotProfile = aotProfile;
   aotOpts.targetTriple = targetTriple;
   aotOpts.targetIsa = targetIsa;
   aotOpts.optLevel = optLevel;

@@ -17,6 +17,7 @@ const ws_manifest = @import("workspace-manifest.zig");
 const ws_graph = @import("workspace-graph.zig");
 const ws_cache = @import("workspace-cache.zig");
 const ws_watcher = @import("watch/workspace-watcher.zig");
+const aot_profile = @import("aot-profile.zig");
 
 pub const TopoNodeInput = ws_graph.TopoNodeInput;
 pub const TopoSortResult = ws_graph.TopoSortResult;
@@ -66,6 +67,11 @@ pub fn buildSingleTargetWithClients(
         try ju.writeStderr(io, "r12-execution-tier-invalid: executionTier in tsfg.project.json must be \"aot\" or \"vm\"\n");
         return error.InvalidManifest;
     };
+    const eff_aot_profile = aot_profile.resolveProfileFromManifest(mf, profile) catch {
+        try ju.writeStderr(io, "r12-aot-profile-invalid: aotProfile in tsfg.project.json must be \"dev-hotreload\", \"release-patchable\", or \"release-lto\"\n");
+        return error.InvalidManifest;
+    };
+    const eff_profile_str = eff_aot_profile.asStr();
     const eff_emit_tbc = if (execution_tier == .vm) true else emit_tbc;
     const eff_emit_aot = if (execution_tier == .vm) false else emit_aot;
 
@@ -146,7 +152,7 @@ pub fn buildSingleTargetWithClients(
         eff_emit_aot,
         opts.target,
         eff_aot_mode,
-        profile,
+        eff_profile_str,
         deps_ctx.dep_digests,
         pkg_source_modules,
     );
@@ -253,7 +259,7 @@ pub fn buildSingleTargetWithClients(
             emit_flags |= aot_mod.buildCoreIrEmitFlags(
                 opts.target,
                 eff_aot_mode,
-                profile,
+                eff_profile_str,
                 false,
                 null,
                 false,
@@ -396,7 +402,7 @@ pub fn buildSingleTargetWithClients(
             var art = try aot_mod.linkAotFromCoreOutput(allocator, io, sdk, &core_out, .{
                 .target = opts.target,
                 .mode = eff_aot_mode,
-                .profile = profile,
+                .profile = eff_profile_str,
                 .fast_dev = false,
                 .emit_pdb = true,
                 .out_dir = out_dir,
@@ -493,6 +499,7 @@ pub fn buildSingleTargetWithClients(
         .output_digest = output_digest,
         .reflection_mode = try allocator.dupe(u8, refl_mode),
         .execution_tier = try allocator.dupe(u8, execution_tier.asStr()),
+        .aot_profile = try allocator.dupe(u8, eff_profile_str),
         .cache_hit = cache_hit,
         .single_pass_dual_emit = single_pass_dual,
         .abi_path = abi_path,
@@ -681,6 +688,8 @@ pub fn runBuildOrWorkspaceCommand(
             try ju.appendJsonString(&summary, allocator, o.build_key);
             try summary.appendSlice(allocator, ",\"executionTier\":");
             try ju.appendJsonString(&summary, allocator, o.execution_tier);
+            try summary.appendSlice(allocator, ",\"aotProfile\":");
+            try ju.appendJsonString(&summary, allocator, o.aot_profile);
             try summary.print(allocator, ",\"cacheHit\":{s},\"skipped\":{s},\"singlePassDualEmit\":{s},\"outputDigest\":", .{
                 if (o.cache_hit) "true" else "false",
                 if (o.cache_hit) "true" else "false",
@@ -726,6 +735,10 @@ pub fn runBuildOrWorkspaceCommand(
     // Single-project build (or single-project watch mode)
     const proj_name = if (root_mf.get("name")) |v| (if (v == .string and v.string.len > 0) v.string else "tsfg_app") else "tsfg_app";
     const emit_ov = ws_manifest.parseManifestEmitOverride(root_mf, opts.emit_targets.len > 0 or opts.emit_aot, opts.emit_tbc, opts.emit_aot, opts.aot_mode);
+    const single_prof = aot_profile.resolveProfileFromManifest(root_mf, opts.profile) catch {
+        try ju.writeStderr(io, "r12-aot-profile-invalid: aotProfile in tsfg.project.json must be \"dev-hotreload\", \"release-patchable\", or \"release-lto\"\n");
+        return 2;
+    };
 
     if (opts.watch) {
         const mf_out_rel: ?[]const u8 = if (root_mf.get("outDir")) |ov| (if (ov == .string and ov.string.len > 0) ov.string else null) else null;
@@ -757,7 +770,7 @@ pub fn runBuildOrWorkspaceCommand(
             .emit_tbc = emit_ov.emit_tbc,
             .emit_aot = emit_ov.emit_aot,
             .aot_mode = try allocator.dupe(u8, emit_ov.aot_mode),
-            .profile = try allocator.dupe(u8, opts.profile),
+            .profile = try allocator.dupe(u8, single_prof.asStr()),
         }};
         defer single[0].deinit(allocator);
         const ord = [_]usize{0};

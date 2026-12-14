@@ -197,7 +197,11 @@ struct TsfgFuncInlinerInterface : public mlir::DialectInlinerInterface {
     auto funcOp = llvm::dyn_cast<mlir::func::FuncOp>(callable);
     if (!callOp || !funcOp) return false;
     if (callOp.getNoInline() || funcOp.getNoInline()) return false;
-    // Prevent hoisting stack allocas inside non-entry loop blocks unless callee has no allocas.
+    if (funcOp->hasAttr("tsfg.no_inline_boundary") || callOp->hasAttr("tsfg.no_inline_boundary")) {
+      return false;
+    }
+    // Defer non-entry calls targeting functions with entry `llvm.alloca`s to LLVM IR post-SROA/Mem2Reg
+    // `runPostSroaModuleInliner` (`release-patchable` / `release-lto`), avoiding stack growth in loops.
     bool callInEntry = (call->getBlock() == &call->getParentRegion()->front());
     if (!callInEntry) {
       bool hasAlloca = false;

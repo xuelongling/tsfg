@@ -36,18 +36,52 @@ typedef enum TsfgCoreIrStatus {
 
 typedef struct TsfgCoreIrContext TsfgCoreIrContext;
 
+typedef enum TsfgAotProfile {
+    TSFG_AOT_PROFILE_DEV_HOTRELOAD     = 0u,
+    TSFG_AOT_PROFILE_RELEASE_PATCHABLE = 1u,
+    TSFG_AOT_PROFILE_RELEASE_LTO       = 2u
+} TsfgAotProfile;
+
 typedef enum TsfgCoreIrEmitFlags {
-    TSFG_EMIT_BYTECODE       = 1u << 0,
-    TSFG_EMIT_TMETA          = 1u << 1,
-    TSFG_EMIT_AOT_OBJ        = 1u << 2,
-    TSFG_EMIT_AOT_ENTRY_OBJ  = 1u << 3,
-    TSFG_EMIT_SPIRV          = 1u << 4,
-    TSFG_EMIT_DIRECT_CALLS   = 1u << 5,
-    TSFG_EMIT_RELEASE_O2     = 1u << 6,
-    TSFG_EMIT_ISA_AVX2       = 1u << 7,
-    TSFG_EMIT_AOT_ENTRY_HOT  = 1u << 8,
-    TSFG_EMIT_AOT_ENTRY_DLL  = 1u << 9
+    TSFG_EMIT_BYTECODE                  = 1u << 0,
+    TSFG_EMIT_TMETA                     = 1u << 1,
+    TSFG_EMIT_AOT_OBJ                   = 1u << 2,
+    TSFG_EMIT_AOT_ENTRY_OBJ             = 1u << 3,
+    TSFG_EMIT_SPIRV                     = 1u << 4,
+    TSFG_EMIT_DIRECT_CALLS              = 1u << 5,
+    TSFG_EMIT_RELEASE_O2                = 1u << 6,
+    TSFG_EMIT_ISA_AVX2                  = 1u << 7,
+    TSFG_EMIT_AOT_ENTRY_HOT             = 1u << 8,
+    TSFG_EMIT_AOT_ENTRY_DLL             = 1u << 9,
+    TSFG_EMIT_PROFILE_EXPLICIT          = 1u << 10,
+    TSFG_EMIT_PROFILE_SHIFT             = 11u,
+    TSFG_EMIT_PROFILE_MASK              = 3u << 11,
+    TSFG_EMIT_PROFILE_DEV_HOTRELOAD     = (1u << 10) | (0u << 11),
+    TSFG_EMIT_PROFILE_RELEASE_PATCHABLE = (1u << 10) | (1u << 11),
+    TSFG_EMIT_PROFILE_RELEASE_LTO       = (1u << 10) | (2u << 11)
 } TsfgCoreIrEmitFlags;
+
+/* Cache-aligned flat PatchRedirectTable descriptor exported by `release-patchable` AOT modules.
+ * Exported symbols on `release-patchable` builds (64-byte aligned tables):
+ *   - void*  tsfg_patch_redirect_table[N]              (mutable flat function pointer table)
+ *   - const TsfgPatchRedirectEntry tsfg_patch_redirect_descriptors[N]
+ *   - void** tsfg_patch_redirect_table_ptr(void)
+ *   - uint32_t tsfg_patch_redirect_table_len(void)
+ *   - const TsfgPatchRedirectEntry* tsfg_patch_redirect_descriptors_ptr(void)
+ *   - int32_t tsfg_patch_redirect_set(uint32_t slot, void* target_fn)
+ *   - void   tsfg_patch_redirect_reset_all(void)
+ *   - int32_t tsfg_aot_profile_id(void)                (0=dev-hotreload, 1=release-patchable, 2=release-lto)
+ */
+#ifndef TSFG_PATCH_REDIRECT_ENTRY_DEFINED
+#define TSFG_PATCH_REDIRECT_ENTRY_DEFINED
+typedef struct TsfgPatchRedirectEntry {
+    uint32_t fn_id;
+    uint32_t param_count;
+    uint64_t sig_hash;
+    const char* fn_name;
+    void* original_fn_ptr;
+} TsfgPatchRedirectEntry;
+#endif
 
 typedef struct TsfgCoreIrCompileOptions {
     uint32_t abi_version;          /* Must equal TSFG_CORE_IR_ABI_VERSION */

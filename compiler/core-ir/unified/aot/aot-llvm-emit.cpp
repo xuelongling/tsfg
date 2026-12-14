@@ -46,8 +46,36 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
   mlir::OpBuilder::InsertionGuard g(b);
   b.setInsertionPointToEnd(module->getBody());
 
+  const bool hasMixedTier = std::any_of(vmTierFnMask.begin(), vmTierFnMask.end(), [](bool v) { return v; });
+  std::set<uint32_t> ltoExposedSet;
+  if (opts.aotProfile == AotProfile::ReleaseLto && !isPartialEmit && !hasMixedTier) {
+    for (const auto &[expName, targetId] : prog.exports) {
+      (void)expName;
+      auto fit = prog.fnIndexById.find(targetId);
+      if (fit != prog.fnIndexById.end()) ltoExposedSet.insert(static_cast<uint32_t>(fit->second));
+    }
+    for (const auto &initId : prog.initOrder) {
+      auto fit = prog.fnIndexById.find(initId);
+      if (fit != prog.fnIndexById.end() && !prog.functions[fit->second].body.empty()) {
+        ltoExposedSet.insert(static_cast<uint32_t>(fit->second));
+      }
+    }
+    for (uint32_t esc : escapedFnIndices) ltoExposedSet.insert(esc);
+    for (size_t i = 0; i < prog.functions.size(); ++i) {
+      if (prog.functions[i].kind == "ecs_system" || prog.functions[i].ecsSystem.has_value()) {
+        ltoExposedSet.insert(static_cast<uint32_t>(i));
+      }
+    }
+  }
+  auto shouldExposeInDispatchTables = [&](uint32_t fidx) -> bool {
+    if (opts.aotProfile == AotProfile::ReleaseLto && !isPartialEmit && !hasMixedTier) {
+      return ltoExposedSet.count(fidx) != 0;
+    }
+    return true;
+  };
+
   {
-    // 1. Emit `tsfg_aot_bootstrap(ptr eng)`: register EVERY compiled function in the engine's
+    // 1. Emit `tsfg_aot_bootstrap(ptr eng)`: register compiled functions in the engine's
     //    FunctionCell hot-dispatch table (`tsfg_rt_register_hot_native`), THEN run `prog.initOrder`!
     auto bootTy = b.getFunctionType({ptrTy}, {i32Ty});
     auto bootFn = mlir::func::FuncOp::create(b, loc, "tsfg_aot_bootstrap", bootTy);
@@ -55,12 +83,17 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
     b.setInsertionPointToStart(blk);
     mlir::Value eng = blk->getArgument(0);
     for (size_t i = 0; i < prog.functions.size(); ++i) {
-      if (!shouldEmitFn(static_cast<uint32_t>(i))) continue;
+      const uint32_t fidx = static_cast<uint32_t>(i);
+      if (!shouldEmitFn(fidx) || !shouldExposeInDispatchTables(fidx)) continue;
       const auto &hf = prog.functions[i];
       auto it = fnSymById.find(hf.id);
       if (it == fnSymById.end()) continue;
+      const std::string &regSym =
+          (patchRedirectPlan.enabled && patchRedirectPlan.stubSymByFnIdx.count(fidx))
+              ? patchRedirectPlan.stubSymByFnIdx.at(fidx)
+              : it->second;
       auto fnAddrOp = TsfgFnAddrOp::create(b, loc, mlir::TypeRange{ptrTy}, mlir::ValueRange{});
-      fnAddrOp->setAttr("target_sym", b.getStringAttr(it->second));
+      fnAddrOp->setAttr("target_sym", b.getStringAttr(regSym));
       callRet("tsfg_rt_register_hot_native", i32Ty,
               {eng, cI32(static_cast<int32_t>(i)), fnAddrOp->getResult(0)});
     }
@@ -106,6 +139,10 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
       b.setInsertionPointToEnd(module->getBody());
       auto hotTy = b.getFunctionType({ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, {i32Ty});
       auto hotFn = mlir::func::FuncOp::create(b, loc, aliasSym, hotTy);
+      if (patchRedirectPlan.enabled && patchRedirectPlan.exportSymToSlot.count(aliasSym)) {
+        hotFn.setNoInline(true);
+        hotFn->setAttr("tsfg.no_inline_boundary", b.getUnitAttr());
+      }
       auto *hb = hotFn.addEntryBlock();
       b.setInsertionPointToStart(hb);
       auto rv = callFuncRet(it->second, i32Ty,
@@ -114,8 +151,26 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
       mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{rv});
     }
 
+    // Ensure every PatchRedirectTable boundary stub (including non-exported `@system` fns) exists in MLIR.
+    if (patchRedirectPlan.enabled) {
+      for (const auto &slot : patchRedirectPlan.slots) {
+        if (module->lookupSymbol(slot.stubSym)) continue;
+        b.setInsertionPointToEnd(module->getBody());
+        auto hotTy = b.getFunctionType({ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, {i32Ty});
+        auto stubFn = mlir::func::FuncOp::create(b, loc, slot.stubSym, hotTy);
+        stubFn.setNoInline(true);
+        stubFn->setAttr("tsfg.no_inline_boundary", b.getUnitAttr());
+        auto *sb = stubFn.addEntryBlock();
+        b.setInsertionPointToStart(sb);
+        auto rv = callFuncRet(slot.origFnSym, i32Ty,
+                              {sb->getArgument(0), sb->getArgument(1), sb->getArgument(2),
+                               sb->getArgument(3), sb->getArgument(4)});
+        mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{rv});
+      }
+    }
+
     // 3. Emit `tsfg_hot_module_fn_count() -> i32` and `tsfg_hot_module_get_fn(i32 idx) -> ptr`
-    //    for single-heap full-function hot-patch DLLs (covers every function 0..N-1).
+    //    for single-heap full-function hot-patch DLLs (covers every exposed function 0..N-1).
     {
       b.setInsertionPointToEnd(module->getBody());
       auto cntTy = b.getFunctionType({}, {i32Ty});
@@ -135,7 +190,8 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
       llvm::SmallVector<mlir::Block *, 64> caseBlks;
       llvm::SmallVector<mlir::ValueRange, 64> caseOperands;
       for (size_t i = 0; i < prog.functions.size(); ++i) {
-        if (!shouldEmitFn(static_cast<uint32_t>(i))) continue;
+        const uint32_t fidx = static_cast<uint32_t>(i);
+        if (!shouldEmitFn(fidx) || !shouldExposeInDispatchTables(fidx)) continue;
         const auto &hf = prog.functions[i];
         auto it = fnSymById.find(hf.id);
         if (it == fnSymById.end()) continue;
@@ -195,6 +251,9 @@ void MlirModuleBuilder::lowerTsfgDomainOps() {
 
 bool MlirModuleBuilder::run(AotEmitResult &out) {
   if (!computeEmitFnMask()) return false;
+  escapedFnIndices = computeEscapedFnIndices(prog);
+  patchRedirectPlan = buildPatchRedirectPlan(prog, opts, emitFnMask, vmTierFnMask, isPartialEmit, fnSymById);
+  pureScalarNoGcMask = computePureScalarNoGcMask(prog, opts, emitFnMask, patchRedirectPlan.slotByFnIdx);
 
   declareRuntimeSymbols();
   emitTsfgRtStrEqHelper();
@@ -231,7 +290,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   mlir::PassManager pm(&ctx);
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
-  if (opts.optLevel >= 2) {
+  if (opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload) {
     pm.addPass(mlir::createInlinerPass());
     pm.addPass(mlir::createCanonicalizerPass());
     pm.addPass(mlir::createCSEPass());
@@ -423,12 +482,29 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     f.addFnAttr("target-features", defaultFeatures);
     f.addFnAttr("no-trapping-math", "true");
     f.addFnAttr("fp-contract", "off");
-    if (opts.optLevel == 0) f.addFnAttr(llvm::Attribute::OptimizeNone), f.addFnAttr(llvm::Attribute::NoInline);
+    if (opts.optLevel == 0) {
+      f.addFnAttr(llvm::Attribute::OptimizeNone);
+      f.addFnAttr(llvm::Attribute::NoInline);
+    } else if (opts.aotProfile == AotProfile::DevHotreload && f.getName().starts_with("tsfg_hot_fn_")) {
+      f.addFnAttr(llvm::Attribute::NoInline);
+    }
+  }
+
+  // Emit `tsfg_aot_profile_id()`, 64B-aligned `PatchRedirectTable` (`release-patchable`),
+  // and `release-lto` internal linkage before running the post-SROA optimization pipeline.
+  LoopSimdPipelineReport loopReport;
+  emitAotProfileIdFn(*llvmMod, opts.aotProfile, isWin64, defaultFeatures);
+  if (patchRedirectPlan.enabled) {
+    if (!emitPatchRedirectTableAndStubs(*llvmMod, patchRedirectPlan, isWin64, defaultFeatures, error)) {
+      return false;
+    }
+  }
+  if (opts.aotProfile == AotProfile::ReleaseLto) {
+    internalizeForReleaseLto(prog, opts, hasMixedTier, isPartialEmit, escapedFnIndices, *llvmMod, loopReport);
   }
 
   // Emit dual-ISA `<sym>_v2` + `<sym>_avx2` pure-value `@system` SoA kernels, inject proven
   // `noalias` metadata, and run the strict-IEEE-754 `-O2` loop optimization & vectorization pipeline!
-  LoopSimdPipelineReport loopReport;
   if (!emitDualIsaEcsSoaKernels(prog, opts, *llvmMod, loopReport.ecsKernels, error)) {
     return false;
   }
@@ -466,12 +542,33 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
           {"vectorizedAvx2", k.vectorizedAvx2},
       });
     }
+    if (opts.aotProfile == AotProfile::ReleaseLto) {
+      llvm::json::Array liveIndices;
+      llvm::json::Array liveIds;
+      for (size_t i = 0; i < prog.functions.size(); ++i) {
+        const uint32_t fidx = static_cast<uint32_t>(i);
+        if (!shouldEmitFn(fidx)) continue;
+        std::string sym = "tsfg_hot_fn_" + std::to_string(i);
+        if (auto *f = llvmMod->getFunction(sym); f && !f->isDeclaration() && f->hasExternalLinkage()) {
+          liveIndices.push_back(static_cast<int64_t>(i));
+          liveIds.push_back(prog.functions[i].id);
+        }
+      }
+      (*metaObj)["emittedFnIndices"] = std::move(liveIndices);
+      (*metaObj)["emittedFnIds"] = std::move(liveIds);
+    }
+    (*metaObj)["aotProfile"] = aotProfileName(opts.aotProfile);
+    (*metaObj)["aotProfileId"] = static_cast<int64_t>(static_cast<uint32_t>(opts.aotProfile));
     (*metaObj)["targetIsa"] = opts.targetIsa;
+    (*metaObj)["patchRedirectTable"] = buildPatchRedirectMetaJson(patchRedirectPlan);
     (*metaObj)["ecsKernels"] = std::move(kernelArr);
     (*metaObj)["e3OptReport"] = llvm::json::Object{
         {"noaliasAnnotatedFns", static_cast<int64_t>(loopReport.noaliasAnnotatedFns)},
         {"vectorizedLoops", static_cast<int64_t>(loopReport.vectorizedLoops)},
         {"slpVectorizedGroups", static_cast<int64_t>(loopReport.slpVectorizedGroups)},
+        {"postSroaInlinedCalls", static_cast<int64_t>(loopReport.postSroaInlinedCalls)},
+        {"internalizedFns", static_cast<int64_t>(loopReport.internalizedFns)},
+        {"eliminatedDeadFns", static_cast<int64_t>(loopReport.eliminatedDeadFns)},
         {"strictFpClean", loopReport.strictFpClean},
     };
   }

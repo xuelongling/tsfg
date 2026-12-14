@@ -74,7 +74,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 },
                 .err => |e| return .{ .usage_error = e },
             }
-        } else if (std.mem.eql(u8, a, "--profile")) {
+        } else if (std.mem.eql(u8, a, "--profile") or std.mem.eql(u8, a, "--aot-profile")) {
             switch (try args.requireVal(arena, "aot", raw_args, i)) {
                 .val => |v| {
                     opts.profile = v;

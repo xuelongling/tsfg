@@ -4,6 +4,7 @@
 const std = @import("std");
 const ju = @import("json-util.zig");
 const pkg_deps = @import("pkg-deps.zig");
+const aot_profile = @import("aot-profile.zig");
 
 pub const BuildKey = struct {
     hex: [64]u8,
@@ -47,8 +48,9 @@ pub fn computeBuildKeyAlloc(
     dep_digests: []const []const u8,
     pkg_source_modules: []const pkg_deps.SourceModule,
 ) !BuildKey {
+    const resolved_prof = aot_profile.resolveProfileString(profile, false);
     var key_hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    key_hasher.update("tsfg-pkg-build-v4\x00");
+    key_hasher.update("tsfg-pkg-build-v5\x00");
     key_hasher.update(manifest_raw);
     key_hasher.update("\x00");
     key_hasher.update(refl_mode);
@@ -57,6 +59,8 @@ pub fn computeBuildKeyAlloc(
     key_hasher.update("\x00");
     key_hasher.update(vm_tier_directives);
     key_hasher.update("\x00");
+    key_hasher.update(resolved_prof.cacheKeySalt());
+    key_hasher.update("\x00");
     key_hasher.update(if (emit_tbc) "tbc=1\x00" else "tbc=0\x00");
     if (emit_aot) {
         key_hasher.update("aot=1\x00");
@@ -64,7 +68,7 @@ pub fn computeBuildKeyAlloc(
         key_hasher.update("\x00");
         key_hasher.update(eff_aot_mode);
         key_hasher.update("\x00");
-        key_hasher.update(profile);
+        key_hasher.update(resolved_prof.asStr());
         key_hasher.update("\x00");
     } else {
         key_hasher.update("aot=0\x00");

@@ -11,6 +11,7 @@ const fe_mod = @import("frontend-client.zig");
 const core_mod = @import("core-ir-bridge.zig");
 const compile_run = @import("cmd-compile-run.zig");
 const pkg_mod = @import("pkg-manager.zig");
+const aot_profile = @import("aot-profile.zig");
 
 pub const AotArtifact = struct {
     allocator: std.mem.Allocator,
@@ -18,6 +19,7 @@ pub const AotArtifact = struct {
     triple: []u8,
     mode: []u8,
     profile: []u8,
+    aot_profile: []u8,
     fast_dev: bool = false,
     out_path: []u8,
     obj_path: []u8,
@@ -32,6 +34,7 @@ pub const AotArtifact = struct {
         self.allocator.free(self.triple);
         self.allocator.free(self.mode);
         self.allocator.free(self.profile);
+        self.allocator.free(self.aot_profile);
         self.allocator.free(self.out_path);
         self.allocator.free(self.obj_path);
         if (self.pdb_path) |p| self.allocator.free(p);
@@ -98,8 +101,9 @@ pub fn buildCoreIrEmitFlags(
     const is_obj_only = std.mem.eql(u8, eff_mode, "obj");
     const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so");
     const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
+    const resolved_profile = aot_profile.resolveProfileString(profile, fast_dev);
 
-    var emit_flags: u32 = core_mod.EmitFlags.AOT_OBJ;
+    var emit_flags: u32 = core_mod.EmitFlags.AOT_OBJ | resolved_profile.emitFlags();
     if (emit_also_bytecode) emit_flags |= core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA;
     if (!is_obj_only) {
         emit_flags |= core_mod.EmitFlags.AOT_ENTRY_OBJ;
@@ -108,9 +112,6 @@ pub fn buildCoreIrEmitFlags(
         } else if (is_shared) {
             emit_flags |= core_mod.EmitFlags.AOT_ENTRY_DLL;
         }
-    }
-    if (!fast_dev and !std.mem.eql(u8, profile, "debug")) {
-        emit_flags |= core_mod.EmitFlags.RELEASE_O2;
     }
     if (isa) |isa_s| {
         if (std.mem.eql(u8, isa_s, "avx2")) emit_flags |= core_mod.EmitFlags.ISA_AVX2;
@@ -185,12 +186,14 @@ pub fn linkAotFromCoreOutput(
     try ju.writeFileBytes(io, ir_obj_path, core_out.aot_obj);
 
     if (is_obj_only) {
+        const resolved_prof = aot_profile.resolveProfileString(params.profile, params.fast_dev);
         return AotArtifact{
             .allocator = allocator,
             .target = try allocator.dupe(u8, params.target),
             .triple = try allocator.dupe(u8, triple),
             .mode = try allocator.dupe(u8, eff_mode),
             .profile = try allocator.dupe(u8, params.profile),
+            .aot_profile = try allocator.dupe(u8, resolved_prof.asStr()),
             .fast_dev = params.fast_dev,
             .out_path = try allocator.dupe(u8, ir_obj_path),
             .obj_path = ir_obj_path,
@@ -263,6 +266,7 @@ pub fn linkAotFromCoreOutput(
         }
     }
     const link_ns = ju.elapsedNs(t_link, io);
+    const resolved_prof = aot_profile.resolveProfileString(params.profile, params.fast_dev);
 
     return AotArtifact{
         .allocator = allocator,
@@ -270,6 +274,7 @@ pub fn linkAotFromCoreOutput(
         .triple = try allocator.dupe(u8, triple),
         .mode = try allocator.dupe(u8, eff_mode),
         .profile = try allocator.dupe(u8, params.profile),
+        .aot_profile = try allocator.dupe(u8, resolved_prof.asStr()),
         .fast_dev = params.fast_dev,
         .out_path = out_path,
         .obj_path = ir_obj_path,
@@ -544,7 +549,7 @@ fn linkLinuxElf(
                     "-mcpu=x86_64_v2",
                     "-fno-lto",
                     "-fno-fast-math",
-                    if (fast_dev or std.mem.eql(u8, profile, "debug")) "-O0" else "-O2",
+                    if (aot_profile.resolveProfileString(profile, fast_dev).usesO2()) "-O2" else "-O0",
                     "-shared",
                     "-fPIC",
                     entry_obj_path,
@@ -586,7 +591,7 @@ fn linkLinuxElf(
         "-mcpu=x86_64_v2",
         "-fno-lto",
         "-fno-fast-math",
-        if (fast_dev or std.mem.eql(u8, profile, "debug")) "-O0" else "-O2",
+        if (aot_profile.resolveProfileString(profile, fast_dev).usesO2()) "-O2" else "-O0",
     });
     if (is_shared) try argv.appendSlice(allocator, &.{ "-shared", "-fPIC" });
     try argv.appendSlice(allocator, &.{ entry_obj_path, ir_obj_path });
@@ -610,6 +615,7 @@ fn collectWindowsExportFlags(
     argv: *std.ArrayListUnmanaged([]const u8),
     owned: *std.ArrayListUnmanaged([]u8),
 ) !void {
+    try argv.append(allocator, "/EXPORT:tsfg_aot_profile_id");
     if (is_hot) {
         try argv.appendSlice(allocator, &.{
             "/EXPORT:tsfg_hot_module_fn_count",
@@ -621,6 +627,20 @@ fn collectWindowsExportFlags(
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const obj = parsed.value.object;
+
+    if (obj.get("patchRedirectTable")) |prt| {
+        if (prt == .object) {
+            if (prt.object.get("enabled")) |en| {
+                if (en == .bool and en.bool) {
+                    for (aot_profile.PATCH_REDIRECT_EXPORT_SYMS) |sym| {
+                        const fl = try std.fmt.allocPrint(allocator, "/EXPORT:{s}", .{sym});
+                        try owned.append(allocator, fl);
+                        try argv.append(allocator, fl);
+                    }
+                }
+            }
+        }
+    }
 
     if (is_hot) {
         if (obj.get("emittedFnIndices")) |ev| {
@@ -705,6 +725,17 @@ pub fn runAotCommand(
     sdk: *const paths.SdkPaths,
     opts: args_mod.AotOpts,
 ) !u8 {
+    _ = aot_profile.parseProfile(opts.profile) catch {
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "r12-aot-profile-invalid: unsupported --profile '{s}' (expected dev-hotreload|release-patchable|release-lto|debug|release)\n",
+            .{opts.profile},
+        );
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return 2;
+    };
+
     const abs_input = try ju.resolvePathAlloc(allocator, io, opts.ts_file);
     defer allocator.free(abs_input);
     if (!ju.fileExists(io, abs_input)) {
@@ -794,6 +825,8 @@ pub fn runAotCommand(
         const body = std.mem.trim(u8, split.json_line, " \t\r\n");
         if (body.len >= 2 and body[0] == '{' and body[body.len - 1] == '}') {
             try out.appendSlice(allocator, body[0 .. body.len - 1]);
+            try out.appendSlice(allocator, ",\"aotProfile\":");
+            try ju.appendJsonString(&out, allocator, art.aot_profile);
             try out.appendSlice(allocator, ",\"exePath\":");
             try ju.appendJsonString(&out, allocator, art.out_path);
             try out.appendSlice(allocator, ",\"pdbPath\":");
@@ -833,6 +866,8 @@ pub fn runAotCommand(
     try ju.appendJsonString(&out, allocator, art.mode);
     try out.appendSlice(allocator, ",\"profile\":");
     try ju.appendJsonString(&out, allocator, art.profile);
+    try out.appendSlice(allocator, ",\"aotProfile\":");
+    try ju.appendJsonString(&out, allocator, art.aot_profile);
     if (art.fast_dev) try out.appendSlice(allocator, ",\"fastDevLink\":true");
     try out.appendSlice(allocator, ",\"outPath\":");
     try ju.appendJsonString(&out, allocator, art.out_path);

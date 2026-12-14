@@ -47,6 +47,9 @@ struct LoopSimdPipelineReport {
   uint32_t noaliasAnnotatedFns = 0;
   uint32_t vectorizedLoops = 0;
   uint32_t slpVectorizedGroups = 0;
+  uint32_t postSroaInlinedCalls = 0;
+  uint32_t internalizedFns = 0;
+  uint32_t eliminatedDeadFns = 0;
   bool strictFpClean = true;
 };
 

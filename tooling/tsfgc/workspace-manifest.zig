@@ -5,6 +5,7 @@ const std = @import("std");
 const args_mod = @import("args.zig");
 const ju = @import("json-util.zig");
 const aot_mod = @import("aot-linker.zig");
+const aot_profile = @import("aot-profile.zig");
 
 pub const WorkspaceTarget = struct {
     name: []u8,
@@ -52,6 +53,7 @@ pub const TargetBuildOutcome = struct {
     output_digest: []u8,
     reflection_mode: []u8,
     execution_tier: []u8,
+    aot_profile: []u8,
     cache_hit: bool = false,
     single_pass_dual_emit: bool = false,
     abi_path: ?[]u8 = null,
@@ -72,6 +74,7 @@ pub const TargetBuildOutcome = struct {
         self.allocator.free(self.output_digest);
         self.allocator.free(self.reflection_mode);
         self.allocator.free(self.execution_tier);
+        self.allocator.free(self.aot_profile);
         if (self.abi_path) |p| self.allocator.free(p);
         if (self.tmeta_path) |p| self.allocator.free(p);
         if (self.bc_path) |p| self.allocator.free(p);
@@ -320,6 +323,8 @@ pub fn appendSingleProjectSummaryJson(
     try ju.appendJsonString(out, allocator, res.output_digest);
     try out.appendSlice(allocator, ",\"executionTier\":");
     try ju.appendJsonString(out, allocator, res.execution_tier);
+    try out.appendSlice(allocator, ",\"aotProfile\":");
+    try ju.appendJsonString(out, allocator, res.aot_profile);
     try out.appendSlice(allocator, ",\"reflectionMode\":");
     try ju.appendJsonString(out, allocator, res.reflection_mode);
     try out.appendSlice(allocator, ",\"usedRealTsPipeline\":true,\"paths\":{\"abiPath\":");
@@ -365,6 +370,11 @@ pub fn loadWorkspaceTargetsAlloc(
 
     const cli_force_emit = opts.emit_targets.len > 0 or opts.emit_aot;
     const root_emit = parseManifestEmitOverride(root_mf, cli_force_emit, opts.emit_tbc, opts.emit_aot, opts.aot_mode);
+    const root_prof_resolved = aot_profile.resolveProfileFromManifest(root_mf, opts.profile) catch {
+        try ju.writeStderr(io, "r12-aot-profile-invalid: aotProfile in tsfg.project.json must be \"dev-hotreload\", \"release-patchable\", or \"release-lto\"\n");
+        return error.InvalidManifest;
+    };
+    const root_prof_cli_override = !std.mem.eql(u8, opts.profile, "release");
 
     for (arr_val.array.items) |entry| {
         if (entry == .string) {
@@ -441,6 +451,13 @@ pub fn loadWorkspaceTargetsAlloc(
             }
             try scanDepsMetadataFromManifest(allocator, sub_dir, smf, &dep_names, &dep_paths, &exp_deps);
 
+            const sub_prof = if (root_prof_cli_override)
+                root_prof_resolved
+            else (aot_profile.parseManifestAotProfile(smf) catch {
+                try ju.writeStderr(io, "r12-aot-profile-invalid: aotProfile in member tsfg.project.json must be \"dev-hotreload\", \"release-patchable\", or \"release-lto\"\n");
+                return error.InvalidManifest;
+            }) orelse root_prof_resolved;
+
             try targets.append(allocator, .{
                 .name = try allocator.dupe(u8, name_s),
                 .rel_path = try allocator.dupe(u8, sub_rel),
@@ -456,7 +473,7 @@ pub fn loadWorkspaceTargetsAlloc(
                 .emit_tbc = emit_ov.emit_tbc,
                 .emit_aot = emit_ov.emit_aot,
                 .aot_mode = try allocator.dupe(u8, emit_ov.aot_mode),
-                .profile = try allocator.dupe(u8, opts.profile),
+                .profile = try allocator.dupe(u8, sub_prof.asStr()),
             });
         } else if (entry == .object) {
             const obj = entry.object;
@@ -542,7 +559,15 @@ pub fn loadWorkspaceTargetsAlloc(
                 try scanDepsMetadataFromManifest(allocator, sub_dir, smf, &dep_names, &dep_paths, &exp_deps);
                 try scanDepsMetadataFromManifest(allocator, abs_root, obj, &dep_names, &dep_paths, &exp_deps);
 
-                const prof_s = if (obj.get("profile")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else opts.profile) else opts.profile;
+                const obj_prof = if (root_prof_cli_override)
+                    root_prof_resolved
+                else (aot_profile.parseManifestAotProfile(obj) catch {
+                    try ju.writeStderr(io, "r12-aot-profile-invalid: aotProfile in target entry must be \"dev-hotreload\", \"release-patchable\", or \"release-lto\"\n");
+                    return error.InvalidManifest;
+                }) orelse (aot_profile.parseManifestAotProfile(smf) catch {
+                    try ju.writeStderr(io, "r12-aot-profile-invalid: aotProfile in member tsfg.project.json must be \"dev-hotreload\", \"release-patchable\", or \"release-lto\"\n");
+                    return error.InvalidManifest;
+                }) orelse root_prof_resolved;
 
                 try targets.append(allocator, .{
                     .name = try allocator.dupe(u8, name_s),
@@ -559,7 +584,7 @@ pub fn loadWorkspaceTargetsAlloc(
                     .emit_tbc = emit_ov.emit_tbc,
                     .emit_aot = emit_ov.emit_aot,
                     .aot_mode = try allocator.dupe(u8, emit_ov.aot_mode),
-                    .profile = try allocator.dupe(u8, prof_s),
+                    .profile = try allocator.dupe(u8, obj_prof.asStr()),
                 });
             } else {
                 // Inline target inside root tsfg.project.json `"targets"` array
@@ -604,7 +629,12 @@ pub fn loadWorkspaceTargetsAlloc(
                 const inline_json = try canon_buf.toOwnedSlice(allocator);
                 errdefer allocator.free(inline_json);
 
-                const prof_s = if (obj.get("profile")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else opts.profile) else opts.profile;
+                const inline_prof = if (root_prof_cli_override)
+                    root_prof_resolved
+                else (aot_profile.parseManifestAotProfile(obj) catch {
+                    try ju.writeStderr(io, "r12-aot-profile-invalid: aotProfile in inline target must be \"dev-hotreload\", \"release-patchable\", or \"release-lto\"\n");
+                    return error.InvalidManifest;
+                }) orelse root_prof_resolved;
 
                 try targets.append(allocator, .{
                     .name = try allocator.dupe(u8, name_s),
@@ -621,7 +651,7 @@ pub fn loadWorkspaceTargetsAlloc(
                     .emit_tbc = emit_ov.emit_tbc,
                     .emit_aot = emit_ov.emit_aot,
                     .aot_mode = try allocator.dupe(u8, emit_ov.aot_mode),
-                    .profile = try allocator.dupe(u8, prof_s),
+                    .profile = try allocator.dupe(u8, inline_prof.asStr()),
                 });
             }
         }

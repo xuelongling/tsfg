@@ -800,18 +800,19 @@ mlir::Value FnLowerer::resolveEnvForCallee(uint32_t targetIdx) {
 BoxedVal FnLowerer::emitCallToFunction(uint32_t targetIdx, llvm::StringRef targetId,
                             mlir::Value closureEnv, const std::vector<BoxedVal> &callArgs,
                             bool hotEligible) {
-          // Pack arguments AND closureEnv into GC-rooted `frame_mem` slots BEFORE safepoint!
-    uint32_t argc = static_cast<uint32_t>(callArgs.size());
-    mlir::Value argsPtr = mb.cNullPtr();
-    if (argc > 0) {
-      argsPtr = argArrayBuf;
-      for (uint32_t i = 0; i < argc && i < argBufCapacity; ++i) {
-        auto elemPtr = mlir::LLVM::GEPOp::create(
-            mb.b, loc(), mb.ptrTy, mb.tsfgValTy, argArrayBuf,
-            llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(i)});
-        mb.storeTsfgVal(elemPtr, callArgs[i]);
-      }
+  // Pack arguments AND closureEnv into GC-rooted `frame_mem` slots BEFORE safepoint!
+  uint32_t argc = static_cast<uint32_t>(callArgs.size());
+  mlir::Value argsPtr = mb.cNullPtr();
+  if (argc > 0) {
+    argsPtr = argArrayBuf;
+    for (uint32_t i = 0; i < argc && i < argBufCapacity; ++i) {
+      auto elemPtr = mlir::LLVM::GEPOp::create(
+          mb.b, loc(), mb.ptrTy, mb.tsfgValTy, argArrayBuf,
+          llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(i)});
+      mb.storeTsfgVal(elemPtr, callArgs[i]);
     }
+  }
+  if (callEnvScratch) {
     if (closureEnv) {
       auto ep = mb.ptrToPay(closureEnv);
       auto nn = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, ep, mb.cI64(0));
@@ -820,22 +821,37 @@ BoxedVal FnLowerer::emitCallToFunction(uint32_t targetIdx, llvm::StringRef targe
     } else {
       mb.storeTsfgVal(callEnvScratch, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
     }
+  }
+  bool forceHotCall = !mb.shouldEmitFn(targetIdx);
+  bool useHotCall = forceHotCall || (hotEligible && mb.opts.useHotCalls);
+  bool usePatchStub = !useHotCall && mb.hasPatchRedirectSlot(targetIdx);
+  bool pureScalarDirect = !useHotCall && !usePatchStub &&
+                          mb.isPureScalarNoGcFn(fnIdx) && mb.isPureScalarNoGcFn(targetIdx);
+  if (!pureScalarDirect) {
     FnLowerer::emitSafepoint();
-    // Reload potentially GC-relocated closureEnv from `callEnvScratch`!
-    mlir::Value envPtr = closureEnv ? mb.payToPtr(mb.loadTsfgVal(callEnvScratch).pay) : mb.cNullPtr();
-    bool forceHotCall = !mb.shouldEmitFn(targetIdx);
-    if (forceHotCall || (hotEligible && mb.opts.useHotCalls)) {
-      auto callOp = TsfgCallHotOp::create(
-          mb.b, loc(), mlir::TypeRange{mb.i32Ty},
-          mlir::ValueRange{engArg, envPtr, argsPtr, mb.cI32(argc), tmpValBuf});
-      callOp->setAttr("fn_id", mb.b.getI32IntegerAttr(static_cast<int32_t>(targetIdx)));
-      callOp->setAttr("target_sym", mb.b.getStringAttr(mb.fnSymById[targetId.str()]));
-    } else {
-      mb.callFuncRet(mb.fnSymById[targetId.str()], mb.i32Ty,
-                     {engArg, envPtr, argsPtr, mb.cI32(argc), tmpValBuf});
-    }
-    FnLowerer::emitCheckTrapOrExc();
-    return mb.loadTsfgVal(tmpValBuf);
+  }
+  // Reload potentially GC-relocated closureEnv from `callEnvScratch`!
+  mlir::Value envPtr = (closureEnv && callEnvScratch)
+                           ? mb.payToPtr(mb.loadTsfgVal(callEnvScratch).pay)
+                           : (closureEnv ? closureEnv : mb.cNullPtr());
+  if (useHotCall) {
+    auto callOp = TsfgCallHotOp::create(
+        mb.b, loc(), mlir::TypeRange{mb.i32Ty},
+        mlir::ValueRange{engArg, envPtr, argsPtr, mb.cI32(argc), tmpValBuf});
+    callOp->setAttr("fn_id", mb.b.getI32IntegerAttr(static_cast<int32_t>(targetIdx)));
+    callOp->setAttr("target_sym", mb.b.getStringAttr(mb.fnSymById[targetId.str()]));
+  } else if (usePatchStub) {
+    const std::string &stubSym = mb.patchRedirectPlan.stubSymByFnIdx.at(targetIdx);
+    auto callOp = mlir::func::CallOp::create(
+        mb.b, loc(), stubSym, mlir::TypeRange{mb.i32Ty},
+        mlir::ValueRange{engArg, envPtr, argsPtr, mb.cI32(argc), tmpValBuf});
+    callOp->setAttr("tsfg.no_inline_boundary", mb.b.getUnitAttr());
+  } else {
+    mb.callFuncRet(mb.fnSymById[targetId.str()], mb.i32Ty,
+                   {engArg, envPtr, argsPtr, mb.cI32(argc), tmpValBuf});
+  }
+  FnLowerer::emitCheckTrapOrExc();
+  return mb.loadTsfgVal(tmpValBuf);
 }
 
 } // namespace tsfg::unified::aot

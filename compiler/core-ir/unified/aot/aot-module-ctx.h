@@ -4,6 +4,7 @@
 
 #include "aot-bounds-elision.h"
 #include "aot-dialect.h"
+#include "aot-patch-redirect.h"
 #include "unified-mlir-aot.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlowOps.h"
@@ -71,6 +72,9 @@ struct MlirModuleBuilder {
   bool isPartialEmit = false;
   std::vector<bool> emitFnMask;
   std::vector<bool> vmTierFnMask;
+  PatchRedirectPlan patchRedirectPlan;
+  std::vector<bool> pureScalarNoGcMask;
+  std::set<uint32_t> escapedFnIndices;
   std::string error;
 
   MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &o, mlir::MLIRContext &c);
@@ -85,6 +89,12 @@ struct MlirModuleBuilder {
   bool computeEmitFnMask();
   bool shouldEmitFn(uint32_t idx) const;
   bool isVmTierFn(uint32_t idx) const;
+  bool hasPatchRedirectSlot(uint32_t idx) const {
+    return patchRedirectPlan.enabled && patchRedirectPlan.slotByFnIdx.count(idx) != 0;
+  }
+  bool isPureScalarNoGcFn(uint32_t idx) const {
+    return idx < pureScalarNoGcMask.size() && pureScalarNoGcMask[idx];
+  }
   void emitVmTierCrossStub(uint32_t fnIdx);
 
   mlir::LLVM::LLVMFuncOp declareExtern(llvm::StringRef name, mlir::Type retTy,

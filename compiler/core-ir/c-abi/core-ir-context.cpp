@@ -106,8 +106,28 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
   const bool wantAotObj = (flags & TSFG_EMIT_AOT_OBJ) != 0;
   const bool wantAotEntry = (flags & TSFG_EMIT_AOT_ENTRY_OBJ) != 0;
   const bool wantSpirv = (flags & TSFG_EMIT_SPIRV) != 0;
-  const bool useHotCalls = (flags & TSFG_EMIT_DIRECT_CALLS) == 0;
-  const int optLevel = (flags & TSFG_EMIT_RELEASE_O2) ? 2 : 0;
+  AotProfile aotProfile = AotProfile::DevHotreload;
+  bool useHotCalls = (flags & TSFG_EMIT_DIRECT_CALLS) == 0;
+  int optLevel = (flags & TSFG_EMIT_RELEASE_O2) ? 2 : 0;
+  if ((flags & TSFG_EMIT_PROFILE_EXPLICIT) != 0) {
+    const uint32_t rawProfile = (flags & TSFG_EMIT_PROFILE_MASK) >> TSFG_EMIT_PROFILE_SHIFT;
+    if (rawProfile == TSFG_AOT_PROFILE_DEV_HOTRELOAD) {
+      aotProfile = AotProfile::DevHotreload;
+      useHotCalls = (flags & TSFG_EMIT_DIRECT_CALLS) == 0;
+      optLevel = (flags & TSFG_EMIT_RELEASE_O2) ? 2 : 0;
+    } else if (rawProfile == TSFG_AOT_PROFILE_RELEASE_PATCHABLE) {
+      aotProfile = AotProfile::ReleasePatchable;
+      useHotCalls = false;
+      optLevel = 2;
+    } else if (rawProfile == TSFG_AOT_PROFILE_RELEASE_LTO) {
+      aotProfile = AotProfile::ReleaseLto;
+      useHotCalls = false;
+      optLevel = 2;
+    } else {
+      outRes.errorUtf8 = "[tsfg-core-ir-abi] unsupported TsfgAotProfile value in emit_flags";
+      return TSFG_CORE_IR_ERR_INVALID_ARG;
+    }
+  }
   const std::string targetTriple = normalizeTriple(opts.target_triple);
   const std::string targetIsa = (flags & TSFG_EMIT_ISA_AVX2) ? "avx2" : "x86-64-v2";
 
@@ -155,6 +175,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       AotEmitOptions aotOpts;
       aotOpts.emitKind = AotEmitKind::Object;
       aotOpts.runtimeAbi = RuntimeAbi::TsfgRt;
+      aotOpts.aotProfile = aotProfile;
       aotOpts.targetTriple = targetTriple;
       aotOpts.targetIsa = targetIsa;
       aotOpts.optLevel = optLevel;

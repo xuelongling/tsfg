@@ -337,8 +337,9 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
                                         "tsfg_hot_export_" + ex.safeSym, &mod);
     markExported(wrap, isWin64);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", wrap));
-    llvm::Value *rv = b.CreateCall(targetFn, {wrap->getArg(0), wrap->getArg(1), wrap->getArg(2),
-                                              wrap->getArg(3), wrap->getArg(4)});
+    auto *rv = b.CreateCall(targetFn, {wrap->getArg(0), wrap->getArg(1), wrap->getArg(2),
+                                       wrap->getArg(3), wrap->getArg(4)});
+    rv->setTailCall(true);
     b.CreateRet(rv);
 
     auto *nameData = llvm::ConstantDataArray::getString(ctx, ex.name, /*AddNull=*/true);
@@ -790,8 +791,10 @@ bool emitNativeSharedLibShimObj(const HirProgram &prog, const AotEntryEmitOption
     markExported(hotWrap, isWin64);
     {
       llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", hotWrap));
-      b.CreateRet(b.CreateCall(targetFn, {hotWrap->getArg(0), hotWrap->getArg(1), hotWrap->getArg(2),
-                                          hotWrap->getArg(3), hotWrap->getArg(4)}));
+      auto *rv = b.CreateCall(targetFn, {hotWrap->getArg(0), hotWrap->getArg(1), hotWrap->getArg(2),
+                                         hotWrap->getArg(3), hotWrap->getArg(4)});
+      rv->setTailCall(true);
+      b.CreateRet(rv);
     }
 
     auto *valWrap = llvm::Function::Create(valFnTy, llvm::Function::ExternalLinkage,

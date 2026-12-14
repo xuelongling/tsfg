@@ -3,16 +3,17 @@
 # Phase 6 — 三档 AOT 配置、`PatchRedirectTable` 与签名 `.tpak` 商业线上热更（`S11`、`S12`）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/live-patching-vm-pgo-and-mixed-tier-execution.md](../../../../spec/live-patching-vm-pgo-and-mixed-tier-execution.md)
-状态：planned（前置依赖：Phase 2 `S3`、Phase 3 `S6`、Phase 5 `S10` + `ECP 2026-0013` & `ECP 2026-0014` `Status: accepted`）
+状态：in-progress（`S11` 已完成并通过全量验收；紧随落地 `S12`）
 涉及仓库：`tcfg`（`dev`）
 
-## 1. 切片 `S11`：三档 AOT 构建配置与零锁 `PatchRedirectTable`（ECP-0013 `M4`）
+## 1. 切片 `S11`：三档 AOT 构建配置与零锁 `PatchRedirectTable`（ECP-0013 `M4`，**Done**）
 
-- [ ] **中后端三档代码生成与 post-`SROA` 内联解锁（`include/tsfg_core_ir.h`、`compiler/core-ir/unified/aot/{aot-loop-simd,aot-shadow-frame,aot-llvm-emit}.cpp`、`tooling/tsfgc/{args-subcommands,aot-linker,workspace-build}.zig`）**：
-  - 贯通 `--profile=dev-hotreload | release-patchable | release-lto`（保持 `debug` -> `dev-hotreload`、`release` -> `release-patchable` 兼容映射）：
-    - **`dev-hotreload`**：全函数经由 `CrossTierRegistry` / `FunctionCell` 间接调用，保留任意内部/导出函数粒度开发期秒级热更；
-    - **`release-patchable`**：模块内部非导出函数生成直接静态 `func::CallOp`，并在 `aot-loop-simd.cpp` 的 `SROA`/`Mem2Reg` 消除入口 `llvm.alloca` 之后运行 LLVM `ModuleInlinerPass`（解除当前 `TsfgFuncInlinerInterface` 对循环体内调用的内联封锁），同时在 `@system` 核函数与模块导出入口生成 64B 对齐的静态指针数组 **`PatchRedirectTable`**（单次内存指针加载 `table[slot_id](...)`，零 `AutoHashMap` 查找、零 `SpinLock` 租约）；
-    - **`release-lto`**：全程序直接静态调用，非导出符号标记 `InternalLinkage` 执行跨函数内联、死代码消除与 LLD LTO，零跳板表开销。
+- [x] **中后端三档代码生成与 post-`SROA` 内联解锁（`include/tsfg_core_ir.h`、`compiler/core-ir/unified/aot/{aot-patch-redirect.{h,cpp},aot-loop-simd.{h,cpp},aot-dialect.h,aot-module-ctx.h,aot-control-exc.cpp,aot-shadow-frame.cpp,aot-llvm-emit.cpp}`、`compiler/core-ir/c-abi/{core-ir-context,aot-shim-emit}.cpp`、`tooling/tsfgc/{aot-profile,aot-linker,workspace-manifest,workspace-build,workspace-cache,args,args-subcommands}.zig`）**：
+  - 贯通 `--profile` / `--aot-profile` = `dev-hotreload | release-patchable | release-lto`（兼容 `debug`/`release`）及 `tsfg.project.json` `"aotProfile"` 字段与 `.tsfg-cache/` 区分盐值（`aot-profile.zig` 173 LOC）。
+  - 新建 `compiler/core-ir/unified/aot/aot-patch-redirect.{h,cpp}`（94 / 827 LOC，同步注册至 `sources.json` 与 `eng/build-inputs.json` 358 项）：
+    - **`dev-hotreload`**：保留 `tsfg_rt_call_hot` 开发期逐函数秒级热更边界，零 `PatchRedirectTable`；
+    - **`release-patchable`**：对纯标量无 GC 函数消除 1,600B 阴影帧，在 `SROA`/`Mem2Reg` 后运行自底向上多轮 LLVM 模块内联器（内联全部非导出内部辅助函数，并对 `tsfg_rt_get_trap`/`tsfg_rt_has_exc` 标注 `ReadOnly`/`NoUnwind`/`WillReturn` 触发死检查消除），同时在 `@system` 与导出边界生成 64B 对齐平铺 `tsfg_patch_redirect_table` / `tsfg_patch_redirect_descriptors`（导出 `*_ptr`/`*_len`/`set`/`reset_all`/`tsfg_aot_profile_id`，单次指针加载尾调，零锁零哈希）；
+    - **`release-lto`**：非导出辅助函数标记 `InternalLinkage` 执行全量内联与死内部函数 DCE，零 `PatchRedirectTable` 符号。
 
 ## 2. 切片 `S12`：`tsfgc pack-patch`、`.tpak` `Ed25519` 冷态挂载与熔断回滚及契约/ADR 收口（ECP-0013 `M4`）
 
@@ -32,7 +33,11 @@
 
 ## 3. 验收门禁
 
-1. **稳态损耗门禁**：`flagship-swarm-sim` 在 `release-patchable`（未挂载 `.tpak`）下的稳态单帧耗时相比 `release-lto` 损耗 **`<= 1.5%`**，且显著快于全间接 `dev-hotreload`。
-2. **密码学防篡改与 Fuzz 门禁**：篡改 `.tpak` 头、签名、Manifest、字节码或 `.tmeta` 任意 1 字节，100% 被 `Ed25519.verifyStrict` / SHA-256 拦截；250+ 轮对抗性 `.tpak` 变异 Fuzz 0 崩溃、0 内存泄漏；旧 `patch_seq` 降级包 100% 被拦截。
-3. **10,000 帧线上热修逐位等价门禁**：对 `release-patchable` 底包挂载纯字节码 `.tpak`（覆盖核心数学与 `@system` 热修逻辑）运行 `10,000` 帧，最终 `DynamicEcsWorld` 序列化快照与同源码重新全量编译的 `release-lto` 原生实例 **100% 逐字节一致**；注入热修 Trap 验证 `tsfg_engine_rollback_patch_package` 原子恢复至上一良态版本。
-4. 全量门禁：`go test`、`runtime/` 与 `tooling/tsfgc/` `zig build test`、6 平台运行时矩阵、`tsfgc audit --sdk`、`tests/r00/{workspace-policy-cli,contract-compatibility-cli,ecp-gate}.test.mjs` 100% 全绿。
+1. [x] **稳态损耗门禁**（`tests/aot/s11-aot-profiles.test.mjs` `4/4` pass）：
+   - S11.1 LLVM IR 与元数据审计：严格无 FMA / 无 fast-math，`release-patchable` 全部内部辅助函数内联且 `tsfg_hot_runSim` 仅单条 64B `PatchRedirectTable` 加载尾调，`release-lto` 完成内部化与死函数消除；
+   - S11.2 实时 C-ABI `PatchRedirectTable` 64B 对齐校验、越界 `-1`、原子切槽（`41.5 -> 777.5`）与 `reset_all` 回滚（`777.5 -> 41.5`）全绿；
+   - S11.3 工作区 `tsfg.project.json` `aotProfile` 解析与 `.tsfg-cache/` 键隔离全绿；
+   - S11.4 独立可执行文件三档 `f32Bits`/`fuelConsumed` 逐位一致；同进程 `hot-so` 7 轮交替稳态基准：`release-patchable` `250,111 ns/iter` vs `release-lto` `253,768 ns/iter`（差值 **`-1.441% <= 1.5%`**），较 `dev-hotreload` `8,396,672 ns/iter` 提速 **`33.57x`**；全部 S11 生产文件 `<= 1,075` LOC。
+2. [ ] **密码学防篡改与 Fuzz 门禁**：篡改 `.tpak` 头、签名、Manifest、字节码或 `.tmeta` 任意 1 字节，100% 被 `Ed25519.verifyStrict` / SHA-256 拦截；250+ 轮对抗性 `.tpak` 变异 Fuzz 0 崩溃、0 内存泄漏；旧 `patch_seq` 降级包 100% 被拦截。
+3. [ ] **10,000 帧线上热修逐位等价门禁**：对 `release-patchable` 底包挂载纯字节码 `.tpak`（覆盖核心数学与 `@system` 热修逻辑）运行 `10,000` 帧，最终 `DynamicEcsWorld` 序列化快照与同源码重新全量编译的 `release-lto` 原生实例 **100% 逐字节一致**；注入热修 Trap 验证 `tsfg_engine_rollback_patch_package` 原子恢复至上一良态版本。
+4. [ ] 全量门禁：`go test`、`runtime/` 与 `tooling/tsfgc/` `zig build test`、6 平台运行时矩阵、`tsfgc audit --sdk`、`tests/r00/{workspace-policy-cli,contract-compatibility-cli,ecp-gate}.test.mjs` 100% 全绿。

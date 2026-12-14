@@ -4,6 +4,7 @@
 // `SLPVectorizer`, `InstCombine`, `GVN`, `SimplifyCFG`, `ADCE`), and Strict FP Module Audit.
 #include "aot-loop-simd.h"
 #include "aot-module-ctx.h"
+#include "aot-patch-redirect.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -1013,31 +1014,52 @@ bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine &tm
     lam.registerPass([&] { return llvm::DDGAnalysis(); });
     lam.registerPass([&] { return llvm::FunctionAnalysisManagerLoopProxy(fam); });
 
-    llvm::FunctionPassManager fpm;
-    fpm.addPass(llvm::PromotePass());
-    fpm.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
-    fpm.addPass(llvm::EarlyCSEPass(/*UseMemorySSA=*/true));
-    fpm.addPass(llvm::InstCombinePass());
-    fpm.addPass(llvm::SimplifyCFGPass());
+    llvm::FunctionPassManager preInlineFpm;
+    preInlineFpm.addPass(llvm::PromotePass());
+    preInlineFpm.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+    preInlineFpm.addPass(llvm::EarlyCSEPass(/*UseMemorySSA=*/true));
+    preInlineFpm.addPass(llvm::InstCombinePass());
+    preInlineFpm.addPass(llvm::SimplifyCFGPass());
+
+    llvm::FunctionPassManager postInlineFpm;
+    postInlineFpm.addPass(llvm::PromotePass());
+    postInlineFpm.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
+    postInlineFpm.addPass(llvm::EarlyCSEPass(/*UseMemorySSA=*/true));
+    postInlineFpm.addPass(llvm::InstCombinePass());
+    postInlineFpm.addPass(llvm::SimplifyCFGPass());
 
     llvm::LoopPassManager lpm;
     lpm.addPass(llvm::LoopRotatePass());
     lpm.addPass(llvm::LICMPass(llvm::LICMOptions()));
     lpm.addPass(llvm::IndVarSimplifyPass());
-    fpm.addPass(llvm::createFunctionToLoopPassAdaptor(std::move(lpm), /*UseMemorySSA=*/true));
+    postInlineFpm.addPass(llvm::createFunctionToLoopPassAdaptor(std::move(lpm), /*UseMemorySSA=*/true));
 
-    fpm.addPass(TsfgStrictLoopVectorizePass(&report.vectorizedLoops));
-    fpm.addPass(TsfgStrictSlpVectorizePass(&report.slpVectorizedGroups));
+    postInlineFpm.addPass(TsfgStrictLoopVectorizePass(&report.vectorizedLoops));
+    postInlineFpm.addPass(TsfgStrictSlpVectorizePass(&report.slpVectorizedGroups));
 
-    fpm.addPass(llvm::InstCombinePass());
-    fpm.addPass(llvm::GVNPass());
-    fpm.addPass(llvm::SimplifyCFGPass());
-    fpm.addPass(llvm::ADCEPass());
+    postInlineFpm.addPass(llvm::InstCombinePass());
+    postInlineFpm.addPass(llvm::GVNPass());
+    postInlineFpm.addPass(llvm::SimplifyCFGPass());
+    postInlineFpm.addPass(llvm::ADCEPass());
+
+    if (opts.aotProfile != AotProfile::DevHotreload) {
+      for (auto &f : llvmMod) {
+        if (f.isDeclaration() || f.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+        preInlineFpm.run(f, fam);
+        clearAllFastMathFlags(f);
+      }
+      runPostSroaModuleInliner(llvmMod, fam, preInlineFpm, opts, report);
+      fam.clear();
+    }
 
     for (auto &f : llvmMod) {
       if (f.isDeclaration() || f.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
-      fpm.run(f, fam);
+      postInlineFpm.run(f, fam);
       clearAllFastMathFlags(f);
+    }
+
+    if (opts.aotProfile == AotProfile::ReleaseLto) {
+      eliminateDeadInternalFns(llvmMod, report);
     }
   }
 
