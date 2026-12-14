@@ -168,6 +168,9 @@ pub fn build(b: *std.Build) void {
         "cross-tier/module-globals.zig",
         "cross-tier/registry.zig",
         "cross-tier/thunks.zig",
+        "c-abi/hot-reload-abi.zig",
+        "hot-reload/batch-publish.zig",
+        "hot-reload/serve-rpc.zig",
     };
     for (registered_runtime_sources) |rel| {
         _ = b.path(rel);

@@ -230,6 +230,68 @@ typedef struct TsfgExternalVulkanDesc {
     TsfgVulkanQueueLockFn unlock_queue;           /* optional host queue serialization hook */
 } TsfgExternalVulkanDesc;
 
+/* ========================================================================= */
+/* Phase 3 S5: Batch Hot-Reload & Frame-End Quiescent Commit C-ABI           */
+/* ========================================================================= */
+#define TSFG_HOT_RELOAD_TIER_BYTECODE    0u
+#define TSFG_HOT_RELOAD_TIER_NATIVE      1u
+
+#define TSFG_HOT_RELOAD_OK                0
+#define TSFG_HOT_RELOAD_ERR_INVALID_ENG  -1
+#define TSFG_HOT_RELOAD_ERR_INVALID_ARG  -2
+#define TSFG_HOT_RELOAD_ERR_CONTRACT     -3
+#define TSFG_HOT_RELOAD_ERR_OOM          -4
+#define TSFG_HOT_RELOAD_ERR_VERIFY       -5
+#define TSFG_HOT_RELOAD_ERR_STOPPED      -6
+#define TSFG_HOT_RELOAD_ERR_BUSY         -7
+#define TSFG_HOT_RELOAD_ERR_MIGRATION    -8
+
+typedef struct TsfgHotReloadFnEntry {
+    uint32_t        function_id;
+    uint32_t        patch_fn_idx;        /* VM bytecode function index (ignored for native) */
+    uint64_t        code_version;        /* 0 = auto (current + 1), otherwise strictly > current */
+    const char*     symbol_name;         /* native hot-dll/hot-so symbol (optional if native_fn set) */
+    TsfgHotNativeFn native_fn;           /* optional in-process native replacement */
+    const char*     signature_hash;      /* 71-byte "sha256:..." digest */
+    const char*     effect_hash;         /* 71-byte "sha256:..." digest */
+    const char*     capture_layout_hash; /* 71-byte "sha256:..." digest */
+    const char*     static_schema_hash;  /* 71-byte "sha256:..." digest */
+} TsfgHotReloadFnEntry;
+
+typedef struct TsfgHotReloadBatchDesc {
+    uint32_t                    struct_size;
+    uint32_t                    tier;           /* TSFG_HOT_RELOAD_TIER_BYTECODE or TSFG_HOT_RELOAD_TIER_NATIVE */
+    uint32_t                    function_count;
+    uint32_t                    module_count;   /* 0 defaults to 1 */
+    const TsfgHotReloadFnEntry* functions;
+    const uint8_t*              bytecode_ptr;   /* single .tbc verified ONCE (tier == BYTECODE) */
+    size_t                      bytecode_len;
+    const char*                 dll_path;       /* single hot-dll/hot-so opened ONCE (tier == NATIVE) */
+    const char*                 dll_sha256;     /* expected 71-byte "sha256:..." digest for dll_path */
+    const uint32_t*             cell_map;       /* optional patchFnIdx -> baseFnIdx map for native DLL */
+    uint32_t                    cell_map_len;
+    uint32_t                    reserved;
+    const char*                 abi_hash;       /* optional 71-byte ABI digest */
+    const char*                 target_triple;  /* optional target triple (NULL defaults to host target) */
+    const uint8_t*              tmeta_json_ptr; /* optional .tmeta JSON for ECS schema migration hook */
+    size_t                      tmeta_json_len;
+} TsfgHotReloadBatchDesc;
+
+typedef struct TsfgHotReloadCommitStats {
+    uint32_t struct_size;
+    uint32_t committed;             /* 1 if a pending batch was committed, 0 if none pending */
+    uint64_t batch_id;
+    uint64_t epoch_before;
+    uint64_t epoch_after;
+    uint32_t functions_committed;
+    uint32_t modules_committed;
+    uint32_t ecs_components_migrated;
+    uint32_t reserved;
+    uint64_t reclaimed_descriptors;
+    uint64_t unloaded_dlls;
+    uint64_t deferred_active;
+} TsfgHotReloadCommitStats;
+
 struct TsfgHostApi;
 
 /* ========================================================================= */
@@ -262,6 +324,17 @@ int32_t tsfg_engine_bind_external_vulkan(
     TsfgEngineHandle engine,
     const TsfgExternalVulkanDesc* vk_desc /* NULL unbinds & detaches without destroying host handles */
 );
+int32_t tsfg_engine_has_pending_hot_reload(TsfgEngineHandle engine);
+int32_t tsfg_engine_stage_batch_reload(
+    TsfgEngineHandle engine,
+    const TsfgHotReloadBatchDesc* batch_desc,
+    uint64_t* out_batch_id /* optional; NULL allowed */
+);
+int32_t tsfg_engine_commit_pending_hot_reload(
+    TsfgEngineHandle engine,
+    TsfgHotReloadCommitStats* out_stats /* optional; NULL allowed */
+);
+int32_t tsfg_engine_discard_pending_hot_reload(TsfgEngineHandle engine);
 void tsfg_engine_destroy(TsfgEngineHandle engine);
 void tsfg_engine_set_user_data(TsfgEngineHandle engine, void* user_data);
 void* tsfg_engine_get_user_data(TsfgEngineHandle engine);

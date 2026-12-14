@@ -3,20 +3,18 @@
 # Phase 3 — 开发期目录树防抖、`BatchReloadTx` 帧末提交与 ECS `SoA+AoS` 原地热迁移（`S5`、`S6`）
 
 所属专项：[plan.md](../plan.md) | 进度看板：[progress.md](../progress.md) | 权威规格：[docs/spec/live-patching-vm-pgo-and-mixed-tier-execution.md](../../../../spec/live-patching-vm-pgo-and-mixed-tier-execution.md)
-状态：in-progress（`S6` 已完成并通过全量验收；紧随落地 `S5`）
+状态：done（`S6` 已于 `1221684020438cc381f563d6734aeae49924a8fb` 落地；`S5` 已完成并通过全量单测、联动迁移与 E2E 验收）
 涉及仓库：`tcfg`（`dev`）
 
-## 1. 切片 `S5`：递归目录树 80ms 防抖监听与 `BatchReloadTx` 帧末静止点原子热重载（ECP-0013 `M1`）
+## 1. 切片 `S5`：递归目录树 80ms 防抖监听与 `BatchReloadTx` 帧末静止点原子热重载（ECP-0013 `M1`，**Done**）
 
-- [ ] **目录树防抖与逆向依赖扩展（`tooling/tsfgc/watch/workspace-watcher.zig`、`hot-reload-service.zig`、`workspace-build.zig`）**：
-  - 将 `tsfgc watch`（原仅轮询单入口 `abs_watch`）与 `tsfgc build --watch`（原 75ms 全量读盘无静默期防抖）统一收口至递归工作区目录树监听器（Linux `inotify` / Windows `ReadDirectoryChangesW` + `(mtimeNs, size)` 快筛保底，自动捕获新增 `.ts` 文件与子项目 `tsfg.project.json`）。
-  - 实现 **80ms 滑动静默窗口（Debounce Window）**：将 IDE `Save All` / `git switch` 多文件突发写盘聚合为单一 `batch_generation`，通过 `TSFGIPC1` `OpInvalidatePaths` 批量失效 `tsfg-frontend --serve-native` 缓存。
-  - 构建模块逆向导入图（`callee -> callers`）：当被依赖模块的导出签名、闭包捕获布局、效果集或 `@component` 布局变化时，自动将传递上游调用方纳入本批次联合编译拓扑序。
-- [ ] **`BatchReloadTx` 两阶段预检与 `tsfg_engine_commit_pending_hot_reload`（`runtime/hot-reload/{batch-publish,serve-rpc,manager}.zig`、`tooling/tsfgc/watch/module-tx.zig`、`runtime/c-abi/hot-reload-abi.zig`、`include/tsfg_runtime.h`）**：
-  - 以单次批次 RPC `patch_batch_stage` / `patch_batch_native` 取代 `hot-reload-service.zig` 中的 `for (diff.changed)` 逐函数 RPC 循环：整批仅验证 `.tbc` **1 次**或 `openLibrary` `hot-dll`/`hot-so` **1 次**，共享同一份引用计数 `OwnedBcModule` 或 `NativePatchHandle`。
-  - 正式接通 `tooling/tsfgc/watch/module-tx.zig` 与 `runtime/hot-reload/schema-migrate.zig`：契约兼容走 Fast-Path 批量切槽计划；契约/静态状态/`@component` 变更自动升级为按模块 DAG 拓扑序排列的 `Multi-Module Reload Plan`。
-  - **All-or-Nothing 预检与暂存**：任一函数校验失败、符号缺失或组件字段不兼容，整批暂存立即丢弃并返回聚合诊断；预检通过则存入 `eng.hot.pending_batch`，**严禁在业务帧中途改写线上槽位**。
-  - 暴露 `int32_t tsfg_engine_commit_pending_hot_reload(TsfgEngineHandle engine)`：在宿主帧末静止点（ECS workers 空闲、`cur_depth == 0`）单次加锁完成状态/组件列迁移、批量槽位原子翻页、拓扑迁移钩子调用与 `reclaimRetired()`。
+- [x] **目录树防抖与逆向依赖扩展（`tooling/tsfgc/watch/{workspace-watcher,reverse-import-graph,ecs-schema-diff,module-tx,hot-reload-service}.zig`、`args*.zig`）**：
+  - `workspace-watcher.zig`（784 LOC）：实现递归工作区 `DirectoryTreeWatcher`（`(mtime, size)` 快筛 + racily-clean SHA-256 哈希）与默认 `80ms` 滑动 `DebounceWindow`（支持 `--debounce-ms` 与 `--migrate-schema` 参数），将多文件突发写盘聚合为单一 `BatchReloadTx`。
+  - 新建 `reverse-import-graph.zig`（349 LOC）与 `ecs-schema-diff.zig`（398 LOC）：解析相对 TS `import`/`export` 边构建传递 callee-first 拓扑序 `ReverseImportGraph`，并基于 `.tmeta` 执行 `@component` schema 分类（`unchanged`/`migratable`/`breaking`）。
+- [x] **`BatchReloadTx` 两阶段预检与 `tsfg_engine_commit_pending_hot_reload`（`include/tsfg_runtime.h`、`runtime/core/host-types.zig`、`runtime/c-abi/{engine,hot-reload-abi}.zig`、`runtime/hot-reload/{batch-publish,serve-rpc,manager,types}.zig`、`runtime/vm/patch-manager.zig`、`runtime/tsfg-runtime-cli.zig`）**：
+  - `hot-reload-service.zig`（1,063 LOC）彻底移除逐函数 `for (diff.changed)` RPC 循环，以单次 `patch_batch_stage` + `commit_pending_hot_reload` 与 `patch_batch_native` 取代；整批仅验证 `.tbc` **1 次**（共享引用计数 `OwnedBcModule`）或 `openLibrary` **1 次**（共享引用计数 `NativePatchHandle`）。
+  - 新建 `runtime/hot-reload/batch-publish.zig`（944 LOC）、`runtime/hot-reload/serve-rpc.zig`（696 LOC）与 `runtime/c-abi/hot-reload-abi.zig`（316 LOC）：实现 All-or-Nothing 预检暂存 `pending_batch`、零锁单次原子读 `tsfg_engine_has_pending_hot_reload`、帧末静止点校验（AOT/VM/统一调用深度 + 宿主作业池 + `DynamicEcsWorld.hasAnyActiveBorrows`）与 S6 `applyTmetaSchemaMigrations` 联动提交，导出 4 个新 C-ABI 符号：`tsfg_engine_has_pending_hot_reload`、`tsfg_engine_stage_batch_reload`、`tsfg_engine_commit_pending_hot_reload`、`tsfg_engine_discard_pending_hot_reload`。
+  - 同步将 3 个运行时生产文件注册至 `runtime/build.zig`，5 个 S5 生产文件注册至 `eng/build-inputs.json`（351 项）。
 
 ## 2. 切片 `S6`：完整 `.tmeta` 组件字段反射与 `DynamicEcsWorld` 双层 `SoA+AoS` 原地热迁移（ECP-0013 `M2`，**Done**）
 
@@ -28,8 +26,8 @@
   - 两阶段 OOM 安全交换：先为全部受影响 `DynamicColumn`（含 `len == 0` 空 chunk）分配新 16B 对齐 SoA `field_buffers` **与**新 AoS `col.data`（`64 * new_stride`）及新 `field_specs`，完成拷贝、默认值/零值填充与安全数值拓宽（含规范静默 NaN），随后无回退原子切换并释放旧缓冲；任何 OOM 均 `errdefer` 全量回收保持旧世界零损坏零泄漏。
   - 提供 `.tmeta` JSON 桥接 `applyTmetaSchemaMigrations` / `applyBatchSchemaMigrations`，并注册 `runtime/ecs/schema-migrate.zig` 至 `runtime/build.zig` 与 `eng/build-inputs.json`（346 项）。
 
-## 3. 验收门禁
+## 3. 验收门禁（Phase 3 全量通过）
 
-1. [ ] **M1 并发防撕裂与 All-or-Nothing 验收**：跨 3 个模块、12 个相互调用函数的 60 FPS 多线程仿真热更测试——切换帧前后确定性帧 CRC32 严格符合整代版本序列（0 半帧混跑）；人为注入第 12 函数契约冲突时前 11 个函数保持 0 变动。
-2. [x] **M2 10 万实体原地扩列验收**（`runtime/ecs/tests-s6-schema-migrate.zig`、`tests/ecs/s6-schema-migrate-e2e.test.mjs`）：`100,000` 存活实体跨 4 个原型 `1,564` chunks（含 `len == 0` 空 chunk）执行新增 2 非零默认字段 + 删除 1 字段 + 重排 + 无损数值拓宽，`EntityHandle` 与全部既有字段值 100% 保留，`countSoaPackedMismatches == 0`；穷举 `std.testing.FailingAllocator` OOM 回滚 0 损坏 0 泄漏；`tests/ecs/s6-schema-migrate-e2e.test.mjs` `2/2` pass（完整 `.tmeta` 反射与 RF-01 JCS 摘要校验通过）。
-3. [ ] 全部修改生产文件 `<= 1,200` LOC，`tests/r00/{workspace-policy-cli,ecp-gate}.test.mjs` 全绿。
+1. [x] **M1 并发防撕裂与 All-or-Nothing 验收**（`runtime/hot-reload/tests-s5-batch.zig`、`tests/hot-reload/s5-batch-hot-reload.test.mjs`）：`runtime/` `zig build test -j1` **`582/582` pass**（含 15 函数单次 `.tbc` 校验共享句柄、3 模块 12 函数 60 FPS 零半帧撕裂、第 12 函数契约冲突前 11 函数 0 变动回滚、非静止态/ECS 活跃借用 `-7` 拒绝、S5+S6 联动 `Velocity` 实时迁移及 60 轮 0 泄漏压测）；`tooling/tsfgc/` `zig build test -j1` **`34/34` pass**；`tests/hot-reload/s5-batch-hot-reload.test.mjs` **`3/3` pass**（含 `tsfg-runtime --serve` 12 函数批次提交/回滚与 `tsfgc watch` 多文件目录树防抖聚合）。
+2. [x] **M2 10 万实体原地扩列验收**（`runtime/ecs/tests-s6-schema-migrate.zig`、`tests/ecs/s6-schema-migrate-e2e.test.mjs`）：`100,000` 存活实体跨 4 个原型 `1,564` chunks（含 `len == 0` 空 chunk）执行新增 2 非零默认字段 + 删除 1 字段 + 重排 + 无损数值拓宽，`EntityHandle` 与全部既有字段值 100% 保留，`countSoaPackedMismatches == 0`；穷举 `std.testing.FailingAllocator` OOM 回滚 0 损坏 0 泄漏；`tests/ecs/s6-schema-migrate-e2e.test.mjs` **`2/2` pass**（完整 `.tmeta` 反射与 RF-01 JCS 摘要校验通过）；`tests/cross-tier/mixed-tier-e2e.test.mjs` **`3/3` pass** 无回归。
+3. [x] **符号、行数与 R00 门禁**：`libtsfg_runtime.a` 导出 **`166`** `tsfg_*` 符号（4 个 S5 新符号全部在 `TsfgHostApi` 前声明并 100% 导出）；全部触达生产文件 `<= 1,078` LOC（最大 `archetype-storage.zig` 1,078、`hot-reload-service.zig` 1,063），测试文件 `<= 1,174` LOC；`eng/build-source-policy.mjs`、`eng/ecp-gate.mjs` 与 `tests/r00/{workspace-policy-cli,ecp-gate}.test.mjs` 0 错误。

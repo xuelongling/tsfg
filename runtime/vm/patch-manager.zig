@@ -276,6 +276,192 @@ pub fn patchFunctionBytecode(
     });
 }
 
+pub const BatchBytecodeTarget = struct {
+    fn_idx: u32,
+    patch_fn_idx: u32,
+    contract: PatchContract,
+    code_version: u64 = 0, // 0 => use batch default code_version
+};
+
+/// Pure read-only contract check (ZERO mutation on rejection so batch pre-validation is 100% atomic).
+pub fn validatePatchContractReadOnly(
+    self: *const VmInstance,
+    fn_idx: u32,
+    contract: PatchContract,
+    code_version: u64,
+) HotPatchError!*HotPatchSlot {
+    if (fn_idx >= self.hot_slots.len) return error.InvalidFunctionIndex;
+    const slot = &self.hot_slots[fn_idx];
+    if (contract.target_triple.len == 0 or !std.mem.eql(u8, contract.target_triple, platform.TARGET_NAME)) {
+        return error.TargetTripleMismatch;
+    }
+    const expected_abi = r04_id.formatDigest(self.mod.abi_hash);
+    if (!r04_id.isValidDigest(contract.abi_hash) or !std.mem.eql(u8, &expected_abi, contract.abi_hash)) {
+        return error.AbiHashMismatch;
+    }
+    const expected_schema = r04_id.formatDigest(self.mod.static_schema_hash);
+    if (!r04_id.isValidDigest(contract.static_schema_hash) or !std.mem.eql(u8, &expected_schema, contract.static_schema_hash)) {
+        return error.StaticSchemaMismatch;
+    }
+    if (slot.has_static_schema and !std.mem.eql(u8, &slot.static_schema_hash, contract.static_schema_hash)) {
+        return error.StaticSchemaMismatch;
+    }
+    if (!r04_id.isValidDigest(contract.sig_hash)) return error.SignatureMismatch;
+    if (slot.has_sig and !std.mem.eql(u8, &slot.sig_hash, contract.sig_hash)) return error.SignatureMismatch;
+    if (!r04_id.isValidDigest(contract.effect_hash)) return error.ContractMismatch;
+    if (slot.has_effect and !std.mem.eql(u8, &slot.effect_hash, contract.effect_hash)) return error.ContractMismatch;
+    if (!r04_id.isValidDigest(contract.capture_layout_hash)) return error.ContractMismatch;
+    if (slot.has_capture_layout and !std.mem.eql(u8, &slot.capture_layout_hash, contract.capture_layout_hash)) {
+        return error.ContractMismatch;
+    }
+    if (code_version <= slot.current.code_version) return error.StaleCodeVersion;
+    return slot;
+}
+
+/// Atomic all-or-nothing batch bytecode swap:
+/// Verifies `bc_bytes` ONCE into ONE `VerifiedModule` shared across ALL `targets` in `self.owned_patch_mods`.
+/// Pre-validates every target contract, uniqueness, arity, and history capacity BEFORE flipping any slot.
+/// If ANY target fails, live `hot_slots` remain 100% untouched and the verified module is freed cleanly.
+pub fn patchFunctionsBytecodeBatch(
+    self: *VmInstance,
+    bc_bytes: []const u8,
+    targets: []const BatchBytecodeTarget,
+    default_code_version: u64,
+) HotPatchError!void {
+    if (targets.len == 0) return;
+
+    // 1. Validate uniqueness and every target contract BEFORE verifying bytecode.
+    for (targets, 0..) |t, i| {
+        for (targets[0..i]) |prev| {
+            if (prev.fn_idx == t.fn_idx) {
+                self.total_hot_rejections += 1;
+                return error.ContractMismatch;
+            }
+        }
+        const eff_ver = if (t.code_version != 0) t.code_version else default_code_version;
+        _ = validatePatchContractReadOnly(self, t.fn_idx, t.contract, eff_ver) catch |err| {
+            self.total_hot_rejections += 1;
+            return err;
+        };
+    }
+
+    // 2. Verify & predecode `.tbc` ONCE into ONE shared module.
+    const mod_ptr = self.rt.allocator.create(bc.VerifiedModule) catch return error.OutOfMemory;
+    var owned = false;
+    errdefer if (!owned) self.rt.allocator.destroy(mod_ptr);
+    mod_ptr.* = bc.verifyAndPredecode(self.rt.allocator, bc_bytes, self.mod.abi_hash) catch {
+        self.total_hot_rejections += 1;
+        return error.BytecodeVerificationFailed;
+    };
+    errdefer if (!owned) mod_ptr.deinit();
+
+    // 3. Validate module-wide schema and every target function index & arity all-or-nothing.
+    if (mod_ptr.global_count != self.mod.global_count or !std.mem.eql(u8, &mod_ptr.static_schema_hash, &self.mod.static_schema_hash)) {
+        self.total_hot_rejections += 1;
+        return error.StaticSchemaMismatch;
+    }
+    for (targets) |t| {
+        if (t.patch_fn_idx >= mod_ptr.functions.len or
+            mod_ptr.functions[t.patch_fn_idx].param_count != self.mod.functions[t.fn_idx].param_count)
+        {
+            self.total_hot_rejections += 1;
+            return error.ArityMismatch;
+        }
+    }
+
+    // 4. Pre-reserve ALL allocations so the publish loop is 100% infallible (zero torn state on OOM).
+    self.owned_patch_mods.ensureUnusedCapacity(self.rt.allocator, 1) catch return error.OutOfMemory;
+    for (targets) |t| {
+        self.hot_slots[t.fn_idx].history.ensureUnusedCapacity(self.rt.allocator, 1) catch return error.OutOfMemory;
+    }
+
+    // 5. Infallible atomic commit across all targets sharing ONE `OwnedPatchMod`.
+    self.owned_patch_mods.appendAssumeCapacity(.{ .mod_ptr = mod_ptr });
+    owned = true;
+
+    for (targets) |t| {
+        const slot = &self.hot_slots[t.fn_idx];
+        const eff_ver = if (t.code_version != 0) t.code_version else default_code_version;
+        const old_entry = slot.current;
+        slot.history.appendAssumeCapacity(old_entry);
+        slot.current = .{
+            .tier = .patch_bytecode,
+            .code_version = eff_ver,
+            .patch_mod = mod_ptr,
+            .patch_fn_idx = t.patch_fn_idx,
+        };
+        if (!slot.has_sig and t.contract.sig_hash.len == DIGEST_LEN) {
+            @memcpy(&slot.sig_hash, t.contract.sig_hash);
+            slot.has_sig = true;
+        }
+        if (!slot.has_effect and t.contract.effect_hash.len == DIGEST_LEN) {
+            @memcpy(&slot.effect_hash, t.contract.effect_hash);
+            slot.has_effect = true;
+        }
+        if (!slot.has_capture_layout and t.contract.capture_layout_hash.len == DIGEST_LEN) {
+            @memcpy(&slot.capture_layout_hash, t.contract.capture_layout_hash);
+            slot.has_capture_layout = true;
+        }
+        if (!slot.has_static_schema and t.contract.static_schema_hash.len == DIGEST_LEN) {
+            @memcpy(&slot.static_schema_hash, t.contract.static_schema_hash);
+            slot.has_static_schema = true;
+        }
+        markEntryRetired(self, old_entry);
+        self.total_hot_patches += 1;
+    }
+    self.invalidateInlineCaches();
+}
+
+/// Atomic batch slot swap pointing at an externally refcounted `VerifiedModule`
+/// (e.g. `HotReloadRuntime`'s shared `*OwnedBcModule`) without duplicating ownership.
+pub fn patchFunctionsBytecodeBatchShared(
+    self: *VmInstance,
+    shared_mod: *const bc.VerifiedModule,
+    targets: []const BatchBytecodeTarget,
+    default_code_version: u64,
+) HotPatchError!void {
+    if (targets.len == 0) return;
+    if (shared_mod.global_count != self.mod.global_count or !std.mem.eql(u8, &shared_mod.static_schema_hash, &self.mod.static_schema_hash)) {
+        self.total_hot_rejections += 1;
+        return error.StaticSchemaMismatch;
+    }
+    for (targets, 0..) |t, i| {
+        for (targets[0..i]) |prev| {
+            if (prev.fn_idx == t.fn_idx) {
+                self.total_hot_rejections += 1;
+                return error.ContractMismatch;
+            }
+        }
+        const eff_ver = if (t.code_version != 0) t.code_version else default_code_version;
+        _ = validatePatchContractReadOnly(self, t.fn_idx, t.contract, eff_ver) catch |err| {
+            self.total_hot_rejections += 1;
+            return err;
+        };
+        if (t.patch_fn_idx >= shared_mod.functions.len or
+            shared_mod.functions[t.patch_fn_idx].param_count != self.mod.functions[t.fn_idx].param_count)
+        {
+            self.total_hot_rejections += 1;
+            return error.ArityMismatch;
+        }
+    }
+    for (targets) |t| {
+        self.hot_slots[t.fn_idx].history.ensureUnusedCapacity(self.rt.allocator, 1) catch return error.OutOfMemory;
+    }
+    for (targets) |t| {
+        const slot = &self.hot_slots[t.fn_idx];
+        const eff_ver = if (t.code_version != 0) t.code_version else default_code_version;
+        slot.history.appendAssumeCapacity(slot.current);
+        slot.current = .{
+            .tier = .patch_bytecode,
+            .code_version = eff_ver,
+            .patch_mod = shared_mod,
+            .patch_fn_idx = t.patch_fn_idx,
+        };
+        self.total_hot_patches += 1;
+    }
+    self.invalidateInlineCaches();
+}
+
 pub fn patchFunctionNative(
     self: *VmInstance,
     fn_idx: u32,

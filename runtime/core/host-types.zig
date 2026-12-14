@@ -379,6 +379,65 @@ pub const TsfgGpuComputeDispatchDesc = extern struct {
     host_command_buffer: ?*anyopaque = null,
 };
 
+pub const TSFG_HOT_RELOAD_TIER_BYTECODE: u32 = 0;
+pub const TSFG_HOT_RELOAD_TIER_NATIVE: u32 = 1;
+
+pub const TSFG_HOT_RELOAD_OK: i32 = 0;
+pub const TSFG_HOT_RELOAD_ERR_INVALID_ENG: i32 = -1;
+pub const TSFG_HOT_RELOAD_ERR_INVALID_ARG: i32 = -2;
+pub const TSFG_HOT_RELOAD_ERR_CONTRACT: i32 = -3;
+pub const TSFG_HOT_RELOAD_ERR_OOM: i32 = -4;
+pub const TSFG_HOT_RELOAD_ERR_VERIFY: i32 = -5;
+pub const TSFG_HOT_RELOAD_ERR_STOPPED: i32 = -6;
+pub const TSFG_HOT_RELOAD_ERR_BUSY: i32 = -7;
+pub const TSFG_HOT_RELOAD_ERR_MIGRATION: i32 = -8;
+
+pub const TsfgHotReloadFnEntry = extern struct {
+    function_id: u32 = 0,
+    patch_fn_idx: u32 = 0,
+    code_version: u64 = 0,
+    symbol_name: ?[*:0]const u8 = null,
+    native_fn: ?TsfgHotNativeFn = null,
+    signature_hash: ?[*:0]const u8 = null,
+    effect_hash: ?[*:0]const u8 = null,
+    capture_layout_hash: ?[*:0]const u8 = null,
+    static_schema_hash: ?[*:0]const u8 = null,
+};
+
+pub const TsfgHotReloadBatchDesc = extern struct {
+    struct_size: u32 = @sizeOf(TsfgHotReloadBatchDesc),
+    tier: u32 = TSFG_HOT_RELOAD_TIER_BYTECODE,
+    function_count: u32 = 0,
+    module_count: u32 = 1,
+    functions: ?[*]const TsfgHotReloadFnEntry = null,
+    bytecode_ptr: ?[*]const u8 = null,
+    bytecode_len: usize = 0,
+    dll_path: ?[*:0]const u8 = null,
+    dll_sha256: ?[*:0]const u8 = null,
+    cell_map: ?[*]const u32 = null,
+    cell_map_len: u32 = 0,
+    reserved: u32 = 0,
+    abi_hash: ?[*:0]const u8 = null,
+    target_triple: ?[*:0]const u8 = null,
+    tmeta_json_ptr: ?[*]const u8 = null,
+    tmeta_json_len: usize = 0,
+};
+
+pub const TsfgHotReloadCommitStats = extern struct {
+    struct_size: u32 = @sizeOf(TsfgHotReloadCommitStats),
+    committed: u32 = 0,
+    batch_id: u64 = 0,
+    epoch_before: u64 = 0,
+    epoch_after: u64 = 0,
+    functions_committed: u32 = 0,
+    modules_committed: u32 = 0,
+    ecs_components_migrated: u32 = 0,
+    reserved: u32 = 0,
+    reclaimed_descriptors: u64 = 0,
+    unloaded_dlls: u64 = 0,
+    deferred_active: u64 = 0,
+};
+
 comptime {
     if (@sizeOf(usize) == 8) {
         if (@sizeOf(TsfgHotExportEntry) != 16) @compileError("TsfgHotExportEntry size must be 16 bytes");
@@ -468,6 +527,49 @@ comptime {
         if (@offsetOf(TsfgGpuComputeDispatchDesc, "push_constant_bytes") != 52) @compileError("TsfgGpuComputeDispatchDesc.push_constant_bytes offset must be 52");
         if (@offsetOf(TsfgGpuComputeDispatchDesc, "push_constants") != 56) @compileError("TsfgGpuComputeDispatchDesc.push_constants offset must be 56");
         if (@offsetOf(TsfgGpuComputeDispatchDesc, "host_command_buffer") != 64) @compileError("TsfgGpuComputeDispatchDesc.host_command_buffer offset must be 64");
+        if (@sizeOf(TsfgHotReloadFnEntry) != 64) @compileError("TsfgHotReloadFnEntry size must be 64 bytes");
+        if (@alignOf(TsfgHotReloadFnEntry) != 8) @compileError("TsfgHotReloadFnEntry align must be 8 bytes");
+        if (@offsetOf(TsfgHotReloadFnEntry, "function_id") != 0) @compileError("TsfgHotReloadFnEntry.function_id offset must be 0");
+        if (@offsetOf(TsfgHotReloadFnEntry, "patch_fn_idx") != 4) @compileError("TsfgHotReloadFnEntry.patch_fn_idx offset must be 4");
+        if (@offsetOf(TsfgHotReloadFnEntry, "code_version") != 8) @compileError("TsfgHotReloadFnEntry.code_version offset must be 8");
+        if (@offsetOf(TsfgHotReloadFnEntry, "symbol_name") != 16) @compileError("TsfgHotReloadFnEntry.symbol_name offset must be 16");
+        if (@offsetOf(TsfgHotReloadFnEntry, "native_fn") != 24) @compileError("TsfgHotReloadFnEntry.native_fn offset must be 24");
+        if (@offsetOf(TsfgHotReloadFnEntry, "signature_hash") != 32) @compileError("TsfgHotReloadFnEntry.signature_hash offset must be 32");
+        if (@offsetOf(TsfgHotReloadFnEntry, "effect_hash") != 40) @compileError("TsfgHotReloadFnEntry.effect_hash offset must be 40");
+        if (@offsetOf(TsfgHotReloadFnEntry, "capture_layout_hash") != 48) @compileError("TsfgHotReloadFnEntry.capture_layout_hash offset must be 48");
+        if (@offsetOf(TsfgHotReloadFnEntry, "static_schema_hash") != 56) @compileError("TsfgHotReloadFnEntry.static_schema_hash offset must be 56");
+        if (@sizeOf(TsfgHotReloadBatchDesc) != 104) @compileError("TsfgHotReloadBatchDesc size must be 104 bytes");
+        if (@alignOf(TsfgHotReloadBatchDesc) != 8) @compileError("TsfgHotReloadBatchDesc align must be 8 bytes");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "struct_size") != 0) @compileError("TsfgHotReloadBatchDesc.struct_size offset must be 0");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "tier") != 4) @compileError("TsfgHotReloadBatchDesc.tier offset must be 4");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "function_count") != 8) @compileError("TsfgHotReloadBatchDesc.function_count offset must be 8");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "module_count") != 12) @compileError("TsfgHotReloadBatchDesc.module_count offset must be 12");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "functions") != 16) @compileError("TsfgHotReloadBatchDesc.functions offset must be 16");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "bytecode_ptr") != 24) @compileError("TsfgHotReloadBatchDesc.bytecode_ptr offset must be 24");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "bytecode_len") != 32) @compileError("TsfgHotReloadBatchDesc.bytecode_len offset must be 32");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "dll_path") != 40) @compileError("TsfgHotReloadBatchDesc.dll_path offset must be 40");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "dll_sha256") != 48) @compileError("TsfgHotReloadBatchDesc.dll_sha256 offset must be 48");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "cell_map") != 56) @compileError("TsfgHotReloadBatchDesc.cell_map offset must be 56");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "cell_map_len") != 64) @compileError("TsfgHotReloadBatchDesc.cell_map_len offset must be 64");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "reserved") != 68) @compileError("TsfgHotReloadBatchDesc.reserved offset must be 68");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "abi_hash") != 72) @compileError("TsfgHotReloadBatchDesc.abi_hash offset must be 72");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "target_triple") != 80) @compileError("TsfgHotReloadBatchDesc.target_triple offset must be 80");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "tmeta_json_ptr") != 88) @compileError("TsfgHotReloadBatchDesc.tmeta_json_ptr offset must be 88");
+        if (@offsetOf(TsfgHotReloadBatchDesc, "tmeta_json_len") != 96) @compileError("TsfgHotReloadBatchDesc.tmeta_json_len offset must be 96");
+        if (@sizeOf(TsfgHotReloadCommitStats) != 72) @compileError("TsfgHotReloadCommitStats size must be 72 bytes");
+        if (@alignOf(TsfgHotReloadCommitStats) != 8) @compileError("TsfgHotReloadCommitStats align must be 8 bytes");
+        if (@offsetOf(TsfgHotReloadCommitStats, "struct_size") != 0) @compileError("TsfgHotReloadCommitStats.struct_size offset must be 0");
+        if (@offsetOf(TsfgHotReloadCommitStats, "committed") != 4) @compileError("TsfgHotReloadCommitStats.committed offset must be 4");
+        if (@offsetOf(TsfgHotReloadCommitStats, "batch_id") != 8) @compileError("TsfgHotReloadCommitStats.batch_id offset must be 8");
+        if (@offsetOf(TsfgHotReloadCommitStats, "epoch_before") != 16) @compileError("TsfgHotReloadCommitStats.epoch_before offset must be 16");
+        if (@offsetOf(TsfgHotReloadCommitStats, "epoch_after") != 24) @compileError("TsfgHotReloadCommitStats.epoch_after offset must be 24");
+        if (@offsetOf(TsfgHotReloadCommitStats, "functions_committed") != 32) @compileError("TsfgHotReloadCommitStats.functions_committed offset must be 32");
+        if (@offsetOf(TsfgHotReloadCommitStats, "modules_committed") != 36) @compileError("TsfgHotReloadCommitStats.modules_committed offset must be 36");
+        if (@offsetOf(TsfgHotReloadCommitStats, "ecs_components_migrated") != 40) @compileError("TsfgHotReloadCommitStats.ecs_components_migrated offset must be 40");
+        if (@offsetOf(TsfgHotReloadCommitStats, "reserved") != 44) @compileError("TsfgHotReloadCommitStats.reserved offset must be 44");
+        if (@offsetOf(TsfgHotReloadCommitStats, "reclaimed_descriptors") != 48) @compileError("TsfgHotReloadCommitStats.reclaimed_descriptors offset must be 48");
+        if (@offsetOf(TsfgHotReloadCommitStats, "unloaded_dlls") != 56) @compileError("TsfgHotReloadCommitStats.unloaded_dlls offset must be 56");
+        if (@offsetOf(TsfgHotReloadCommitStats, "deferred_active") != 64) @compileError("TsfgHotReloadCommitStats.deferred_active offset must be 64");
     }
 }
 

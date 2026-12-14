@@ -15,6 +15,7 @@ const publish_cell = @import("publish-cell.zig");
 const dll_lifecycle = @import("dll-lifecycle.zig");
 const reclaim = @import("reclaim.zig");
 const schema_migrate = @import("schema-migrate.zig");
+const batch_publish = @import("batch-publish.zig");
 
 const HotReloadError = types.HotReloadError;
 const FunctionKind = types.FunctionKind;
@@ -35,6 +36,11 @@ const StaticStateBlock = types.StaticStateBlock;
 const SlotCopyMapping = types.SlotCopyMapping;
 const SlotDefaultTyped = types.SlotDefaultTyped;
 const ModuleReloadTx = types.ModuleReloadTx;
+const BatchFnSpec = types.BatchFnSpec;
+const BytecodeModuleBatchInput = types.BytecodeModuleBatchInput;
+const StagedBatch = types.StagedBatch;
+const EcsMigrationHook = types.EcsMigrationHook;
+const BatchCommitStats = types.BatchCommitStats;
 const CallOutcome = types.CallOutcome;
 const ValCallOutcome = types.ValCallOutcome;
 const RollbackOutcome = types.RollbackOutcome;
@@ -58,6 +64,13 @@ pub const HotReloadRuntime = struct {
     hot_val_bridges: std.AutoHashMapUnmanaged(u32, *HotValVmBridge) = .empty,
     static_state: StaticStateBlock,
     active_tx: ?ModuleReloadTx = null,
+    /// Staged atomic `BatchReloadTx` waiting for frame-end quiescent commit (`commitPendingBatch`).
+    pending_batch: ?*StagedBatch = null,
+    /// Relaxed fast-path flag checked on steady-state frames (0 mutexes, 0 allocations).
+    has_pending_batch: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_batch_id: u64 = 1,
+    /// Optional ECS dual-layer schema migration hook invoked at frame-end commit before pointer flip.
+    ecs_migration_hook: ?EcsMigrationHook = null,
     publish_lock: SpinLock = .{},
     global_epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
     next_code_id: u64 = 5000,
@@ -87,6 +100,11 @@ pub const HotReloadRuntime = struct {
     total_patches: u64 = 0,
     total_rejections: u64 = 0,
     total_rollbacks: u64 = 0,
+    total_batches_staged: u64 = 0,
+    total_batches_committed: u64 = 0,
+    total_batches_rejected: u64 = 0,
+    total_bc_verifies: u64 = 0,
+    total_native_opens: u64 = 0,
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -122,6 +140,11 @@ pub const HotReloadRuntime = struct {
             tx.freeStaged(self.allocator);
             self.active_tx = null;
         }
+        if (self.pending_batch) |pb| {
+            pb.deinit(self.allocator, &self.rt.gc);
+            self.pending_batch = null;
+        }
+        self.has_pending_batch.store(false, .release);
         self.publish_lock.unlock();
         _ = self.reclaimRetired();
     }
@@ -134,6 +157,11 @@ pub const HotReloadRuntime = struct {
             tx.freeStaged(self.allocator);
             self.active_tx = null;
         }
+        if (self.pending_batch) |pb| {
+            pb.deinit(self.allocator, &self.rt.gc);
+            self.pending_batch = null;
+        }
+        self.has_pending_batch.store(false, .release);
         // Reclaim all retired descriptors & unload their DLLs
         for (self.retired.items) |desc| {
             if (desc.destroyOwned(self.allocator, &self.rt.gc)) {
@@ -892,5 +920,76 @@ pub const HotReloadRuntime = struct {
 
     pub fn rollbackModuleReload(self: *HotReloadRuntime) HotReloadError!void {
         return schema_migrate.rollbackModuleReload(self);
+    }
+
+    // ========================================================================
+    // Phase 3 S5: Atomic BatchReloadTx & Frame-End Quiescent Commit (`batch-publish.zig`)
+    // ========================================================================
+    pub inline fn hasPendingBatch(self: *const HotReloadRuntime) bool {
+        return self.has_pending_batch.load(.monotonic);
+    }
+
+    pub fn setEcsMigrationHook(self: *HotReloadRuntime, hook: ?EcsMigrationHook) void {
+        self.publish_lock.lock();
+        defer self.publish_lock.unlock();
+        self.ecs_migration_hook = hook;
+    }
+
+    pub fn stageBytecodeBatch(
+        self: *HotReloadRuntime,
+        bytecode_bytes: []const u8,
+        specs: []const BatchFnSpec,
+        abi_hash: []const u8,
+        target_triple: []const u8,
+        batch_code_version: u64,
+        tmeta_json_opt: ?[]const u8,
+    ) HotReloadError!u64 {
+        return batch_publish.stageBytecodeBatch(self, bytecode_bytes, specs, abi_hash, target_triple, batch_code_version, tmeta_json_opt);
+    }
+
+    pub fn stageMultiModuleBytecodeBatch(
+        self: *HotReloadRuntime,
+        modules: []const BytecodeModuleBatchInput,
+        abi_hash: []const u8,
+        target_triple: []const u8,
+        batch_code_version: u64,
+        tmeta_json_opt: ?[]const u8,
+        migration_hook_fn_ids: []const u32,
+    ) HotReloadError!u64 {
+        return batch_publish.stageMultiModuleBytecodeBatch(self, modules, abi_hash, target_triple, batch_code_version, tmeta_json_opt, migration_hook_fn_ids);
+    }
+
+    pub fn stageNativeDllBatch(
+        self: *HotReloadRuntime,
+        io: std.Io,
+        dll_path: []const u8,
+        expected_sha256: []const u8,
+        cell_map: ?[]const u32,
+        specs: []const BatchFnSpec,
+        abi_hash: []const u8,
+        target_triple: []const u8,
+        batch_code_version: u64,
+        module_count: u32,
+        tmeta_json_opt: ?[]const u8,
+    ) HotReloadError!u64 {
+        return batch_publish.stageNativeDllBatch(self, io, dll_path, expected_sha256, cell_map, specs, abi_hash, target_triple, batch_code_version, module_count, tmeta_json_opt);
+    }
+
+    pub fn stageInProcessNativeBatch(
+        self: *HotReloadRuntime,
+        specs: []const BatchFnSpec,
+        batch_code_version: u64,
+        module_count: u32,
+        tmeta_json_opt: ?[]const u8,
+    ) HotReloadError!u64 {
+        return batch_publish.stageInProcessNativeBatch(self, specs, batch_code_version, module_count, tmeta_json_opt);
+    }
+
+    pub fn commitPendingBatch(self: *HotReloadRuntime, caller_quiescent: bool) HotReloadError!BatchCommitStats {
+        return batch_publish.commitPendingBatch(self, caller_quiescent);
+    }
+
+    pub fn discardPendingBatch(self: *HotReloadRuntime) bool {
+        return batch_publish.discardPendingBatch(self);
     }
 };

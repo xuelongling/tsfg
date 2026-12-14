@@ -13,9 +13,15 @@ const std = @import("std");
 const engine = @import("tsfg-runtime.zig");
 const platform = @import("tsfg-platform.zig");
 const ecs_rpc_mod = @import("ecs/serve-rpc.zig");
+const hot_rpc_mod = @import("hot-reload/serve-rpc.zig");
 
 const hr = engine.hot_reload;
 const r04_id = engine.r04_identity;
+const FunctionBinding = hot_rpc_mod.FunctionBinding;
+const FnManifestEntry = hot_rpc_mod.FnManifestEntry;
+const mapHotErrorName = hot_rpc_mod.mapHotErrorName;
+const upsertBinding = hot_rpc_mod.upsertBinding;
+const fillRemainingCells = hot_rpc_mod.fillRemainingCells;
 
 fn writeStdout(io: std.Io, bytes: []const u8) !void {
     const stdout_file = std.Io.File.stdout();
@@ -120,41 +126,6 @@ fn parseArgToken(inst: *engine.vm.VmInstance, allocator: std.mem.Allocator, tok:
     return engine.vm.TypedVal.fromI32(n);
 }
 
-const FunctionBinding = struct {
-    fn_idx: u32,
-    name: []u8,
-    hir_id: []u8,
-    kind: hr.FunctionKind,
-    exported: bool,
-
-    fn deinit(self: *FunctionBinding, allocator: std.mem.Allocator) void {
-        allocator.free(self.name);
-        allocator.free(self.hir_id);
-    }
-};
-
-const FnManifestEntry = struct {
-    fnIdx: u32,
-    hirId: ?[]const u8 = null,
-    name: []const u8,
-    kind: ?[]const u8 = null,
-    exported: ?bool = null,
-    sigHash: ?[]const u8 = null,
-    effectHash: ?[]const u8 = null,
-    captureLayoutHash: ?[]const u8 = null,
-    staticSchemaHash: ?[]const u8 = null,
-};
-
-const PreserveSlotReq = struct {
-    fromSlot: u32,
-    toSlot: u32,
-};
-
-const DefaultValueReq = struct {
-    slot: u32,
-    value: []const u8,
-};
-
 const ServeReq = struct {
     op: []const u8,
     @"fn": ?[]const u8 = null,
@@ -176,29 +147,12 @@ const ServeReq = struct {
     abiHash: ?[]const u8 = null,
     targetTriple: ?[]const u8 = null,
     codeVersion: ?u64 = null,
-    // Transactional ModuleReloadTx fields
-    toEpoch: ?u64 = null,
-    preserveSlots: ?[]const PreserveSlotReq = null,
-    defaultValues: ?[]const DefaultValueReq = null,
-    initFnIndices: ?[]const u32 = null,
-    failTransform: ?bool = null,
-    functions: ?[]const FnManifestEntry = null,
     // Interactive debug hook fields
     fuel: ?u64 = null,
     breakpointPc: ?u32 = null,
     breakpointOffset: ?u32 = null,
     debugStep: ?bool = null,
 };
-
-fn mapHotErrorName(err: hr.HotReloadError) []const u8 {
-    return switch (err) {
-        error.DataMigrationForbidden => "StaticSchemaMismatch",
-        error.EffectContractMismatch, error.CaptureLayoutMismatch => "ContractMismatch",
-        error.AbiHandshakeMismatch => "AbiHashMismatch",
-        error.DllDigestMismatch => "DigestMismatch",
-        else => @errorName(err),
-    };
-}
 
 fn readNextLine(reader: anytype, allocator: std.mem.Allocator, line_buf: *std.ArrayListUnmanaged(u8)) !bool {
     while (true) {
@@ -252,65 +206,6 @@ fn resolveTargetFnIdx(bindings: []const FunctionBinding, req: ServeReq, fn_count
         }
     }
     return null;
-}
-
-fn upsertBinding(
-    allocator: std.mem.Allocator,
-    bindings: *std.ArrayListUnmanaged(FunctionBinding),
-    fn_idx: u32,
-    name: []const u8,
-    hir_id: []const u8,
-    kind: hr.FunctionKind,
-    exported: bool,
-) !void {
-    for (bindings.items) |*b| {
-        if (b.fn_idx == fn_idx) {
-            if (name.len > 0) {
-                allocator.free(b.name);
-                b.name = try allocator.dupe(u8, name);
-            }
-            if (hir_id.len > 0) {
-                allocator.free(b.hir_id);
-                b.hir_id = try allocator.dupe(u8, hir_id);
-            }
-            b.kind = kind;
-            b.exported = exported;
-            return;
-        }
-    }
-    const n_copy = try allocator.dupe(u8, name);
-    errdefer allocator.free(n_copy);
-    const h_copy = try allocator.dupe(u8, hir_id);
-    errdefer allocator.free(h_copy);
-    try bindings.append(allocator, .{
-        .fn_idx = fn_idx,
-        .name = n_copy,
-        .hir_id = h_copy,
-        .kind = kind,
-        .exported = exported,
-    });
-}
-
-fn fillRemainingCells(
-    allocator: std.mem.Allocator,
-    eng: *engine.TsfgEngine,
-    bindings: *std.ArrayListUnmanaged(FunctionBinding),
-    fn_count: usize,
-) !void {
-    for (0..fn_count) |fi| {
-        const fid: u32 = @intCast(fi);
-        if (!eng.hot.cells.contains(fid)) {
-            var name_buf: [32]u8 = undefined;
-            const auto_name = std.fmt.bufPrint(&name_buf, "fn_{d}", .{fid}) catch "fn";
-            try eng.hot.registerVmBaseFunction(fid, .internal_helper, false, auto_name, .{
-                .signature_hash = &hr.ZERO_DIGEST,
-                .effect_hash = &hr.ZERO_DIGEST,
-                .capture_layout_hash = &hr.ZERO_DIGEST,
-                .static_schema_hash = &eng.hot.static_state.schema_hash,
-            });
-            try upsertBinding(allocator, bindings, fid, auto_name, "", .internal_helper, false);
-        }
-    }
 }
 
 fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]const u8) !void {
@@ -449,6 +344,10 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
             try writeStdout(io, out.items);
             continue;
         }
+        if (try hot_rpc_mod.tryHandleLine(allocator, io, eng, inst, &bindings, &parseArgToken, line_buf.items, &out)) {
+            try writeStdout(io, out.items);
+            continue;
+        }
         const parsed = std.json.parseFromSlice(ServeReq, allocator, line_buf.items, .{ .ignore_unknown_fields = true }) catch |err| {
             try out.print(allocator, "{{\"ok\":false,\"error\":\"json-parse:{s}\"}}\n", .{@errorName(err)});
             try writeStdout(io, out.items);
@@ -471,7 +370,7 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
         if (std.mem.eql(u8, req.op, "status")) {
             try out.print(
                 allocator,
-                "{{\"ok\":true,\"patches\":{d},\"rejections\":{d},\"rollbacks\":{d},\"reclaimed\":{d},\"reclaimedDescriptors\":{d},\"unloadedDlls\":{d},\"retiredCount\":{d},\"staticEpoch\":{d},\"staticSchemaHash\":\"{s}\",\"txActive\":{s},\"gcMinor\":{d},\"gcRelocated\":{d},\"slots\":[",
+                "{{\"ok\":true,\"patches\":{d},\"rejections\":{d},\"rollbacks\":{d},\"reclaimed\":{d},\"reclaimedDescriptors\":{d},\"unloadedDlls\":{d},\"retiredCount\":{d},\"staticEpoch\":{d},\"staticSchemaHash\":\"{s}\",\"txActive\":{s},\"hasPendingBatch\":{s},\"batchesCommitted\":{d},\"bcVerifies\":{d},\"nativeOpens\":{d},\"gcMinor\":{d},\"gcRelocated\":{d},\"slots\":[",
                 .{
                     eng.hot.total_patches,
                     eng.hot.total_rejections,
@@ -483,6 +382,10 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                     eng.hot.static_state.epoch,
                     eng.hot.static_state.schema_hash,
                     if (eng.hot.active_tx != null) "true" else "false",
+                    if (eng.hot.hasPendingBatch()) "true" else "false",
+                    eng.hot.total_batches_committed,
+                    eng.hot.total_bc_verifies,
+                    eng.hot.total_native_opens,
                     eng.rt.gc.stats.minor_collections,
                     eng.rt.gc.stats.objects_relocated,
                 },
@@ -533,170 +436,6 @@ fn runServeMode(allocator: std.mem.Allocator, io: std.Io, args: []const [:0]cons
                     eng.hot.total_dlls_unloaded,
                     eng.hot.static_state.epoch,
                 },
-            );
-            try writeStdout(io, out.items);
-            continue;
-        }
-
-        if (std.mem.eql(u8, req.op, "migrate_begin")) {
-            const new_schema = req.staticSchemaHash orelse {
-                try out.appendSlice(allocator, "{\"ok\":false,\"error\":\"missing-staticSchemaHash\"}\n");
-                try writeStdout(io, out.items);
-                continue;
-            };
-            const to_ep = req.toEpoch orelse (eng.hot.static_state.epoch + 1);
-            eng.hot.beginModuleReload(new_schema, to_ep) catch |err| {
-                try out.print(
-                    allocator,
-                    "{{\"ok\":false,\"error\":\"{s}\",\"staticEpoch\":{d}}}\n",
-                    .{ @errorName(err), eng.hot.static_state.epoch },
-                );
-                try writeStdout(io, out.items);
-                continue;
-            };
-            try out.print(
-                allocator,
-                "{{\"ok\":true,\"fromEpoch\":{d},\"toEpoch\":{d},\"staticEpoch\":{d},\"staticSchemaHash\":\"{s}\"}}\n",
-                .{ eng.hot.static_state.epoch, to_ep, eng.hot.static_state.epoch, new_schema },
-            );
-            try writeStdout(io, out.items);
-            continue;
-        }
-
-        if (std.mem.eql(u8, req.op, "migrate_stage")) {
-            const bc_path = req.bcPath orelse {
-                try out.appendSlice(allocator, "{\"ok\":false,\"error\":\"missing-bcPath\"}\n");
-                try writeStdout(io, out.items);
-                continue;
-            };
-            const p_bytes = std.Io.Dir.cwd().readFileAlloc(io, bc_path, allocator, .limited(8 * 1024 * 1024)) catch {
-                _ = eng.hot.rollbackModuleReload() catch {};
-                try out.print(
-                    allocator,
-                    "{{\"ok\":false,\"error\":\"bc-read-failed\",\"staticEpoch\":{d}}}\n",
-                    .{eng.hot.static_state.epoch},
-                );
-                try writeStdout(io, out.items);
-                continue;
-            };
-            defer allocator.free(p_bytes);
-
-            var preserve_list: std.ArrayListUnmanaged(hr.SlotCopyMapping) = .empty;
-            defer preserve_list.deinit(allocator);
-            if (req.preserveSlots) |ps| {
-                for (ps) |m| {
-                    try preserve_list.append(allocator, .{ .from_slot = m.fromSlot, .to_slot = m.toSlot });
-                }
-            }
-
-            var default_list: std.ArrayListUnmanaged(hr.SlotDefaultTyped) = .empty;
-            defer default_list.deinit(allocator);
-            var parse_err = false;
-            if (req.defaultValues) |dvs| {
-                for (dvs) |dv| {
-                    const tv = parseArgToken(inst, allocator, dv.value) catch {
-                        parse_err = true;
-                        break;
-                    };
-                    try default_list.append(allocator, .{ .slot = dv.slot, .value = tv });
-                }
-            }
-            if (parse_err) {
-                _ = eng.hot.rollbackModuleReload() catch {};
-                try out.print(
-                    allocator,
-                    "{{\"ok\":false,\"error\":\"invalid-migration-value\",\"staticEpoch\":{d}}}\n",
-                    .{eng.hot.static_state.epoch},
-                );
-                try writeStdout(io, out.items);
-                continue;
-            }
-
-            const init_fns: []const u32 = req.initFnIndices orelse &.{};
-            const staged_globals = eng.hot.stageVmModuleMigration(
-                p_bytes,
-                preserve_list.items,
-                default_list.items,
-                init_fns,
-                req.failTransform orelse false,
-            ) catch |err| {
-                try out.print(
-                    allocator,
-                    "{{\"ok\":false,\"error\":\"{s}\",\"staticEpoch\":{d}}}\n",
-                    .{ @errorName(err), eng.hot.static_state.epoch },
-                );
-                try writeStdout(io, out.items);
-                continue;
-            };
-            const next_ep = if (eng.hot.active_tx) |tx| tx.to_epoch else eng.hot.static_state.epoch;
-            try out.print(
-                allocator,
-                "{{\"ok\":true,\"stagedGlobals\":{d},\"toEpoch\":{d},\"staticEpoch\":{d},\"validated\":true}}\n",
-                .{ staged_globals, next_ep, eng.hot.static_state.epoch },
-            );
-            try writeStdout(io, out.items);
-            continue;
-        }
-
-        if (std.mem.eql(u8, req.op, "migrate_commit")) {
-            const rec = eng.hot.commitVmModuleMigration() catch |err| {
-                try out.print(
-                    allocator,
-                    "{{\"ok\":false,\"error\":\"{s}\",\"staticEpoch\":{d}}}\n",
-                    .{ @errorName(err), eng.hot.static_state.epoch },
-                );
-                try writeStdout(io, out.items);
-                continue;
-            };
-            // Refresh function bindings & contracts for the newly committed module
-            for (bindings.items) |*b| b.deinit(allocator);
-            bindings.clearRetainingCapacity();
-            if (req.functions) |fns| {
-                for (fns) |entry| {
-                    if (entry.fnIdx >= inst.mod.functions.len) continue;
-                    const kind = if (entry.kind) |ks| hr.FunctionKind.parse(ks) else .function;
-                    const is_exp = entry.exported orelse false;
-                    eng.hot.registerVmBaseFunction(entry.fnIdx, kind, is_exp, entry.name, .{
-                        .signature_hash = entry.sigHash orelse &hr.ZERO_DIGEST,
-                        .effect_hash = entry.effectHash orelse &hr.ZERO_DIGEST,
-                        .capture_layout_hash = entry.captureLayoutHash orelse &hr.ZERO_DIGEST,
-                        .static_schema_hash = entry.staticSchemaHash orelse &eng.hot.static_state.schema_hash,
-                    }) catch {};
-                    try upsertBinding(allocator, &bindings, entry.fnIdx, entry.name, entry.hirId orelse "", kind, is_exp);
-                }
-            }
-            try fillRemainingCells(allocator, eng, &bindings, inst.mod.functions.len);
-
-            try out.print(
-                allocator,
-                "{{\"ok\":true,\"staticEpoch\":{d},\"staticSchemaHash\":\"{s}\",\"globalCount\":{d},\"functions\":{d},\"reclaimedDescriptors\":{d},\"unloadedDlls\":{d}}}\n",
-                .{
-                    eng.hot.static_state.epoch,
-                    eng.hot.static_state.schema_hash,
-                    inst.globals.len,
-                    inst.mod.functions.len,
-                    rec.reclaimed_descriptors,
-                    rec.unloaded_dlls,
-                },
-            );
-            try writeStdout(io, out.items);
-            continue;
-        }
-
-        if (std.mem.eql(u8, req.op, "migrate_rollback")) {
-            eng.hot.rollbackModuleReload() catch |err| {
-                try out.print(
-                    allocator,
-                    "{{\"ok\":false,\"error\":\"{s}\",\"staticEpoch\":{d}}}\n",
-                    .{ @errorName(err), eng.hot.static_state.epoch },
-                );
-                try writeStdout(io, out.items);
-                continue;
-            };
-            try out.print(
-                allocator,
-                "{{\"ok\":true,\"staticEpoch\":{d},\"staticSchemaHash\":\"{s}\"}}\n",
-                .{ eng.hot.static_state.epoch, eng.hot.static_state.schema_hash },
             );
             try writeStdout(io, out.items);
             continue;

@@ -28,6 +28,13 @@ pub const StaticStateBlock = types.StaticStateBlock;
 pub const SlotCopyMapping = types.SlotCopyMapping;
 pub const SlotDefaultTyped = types.SlotDefaultTyped;
 pub const ModuleReloadTx = types.ModuleReloadTx;
+pub const BatchTier = types.BatchTier;
+pub const BatchFnSpec = types.BatchFnSpec;
+pub const BytecodeModuleBatchInput = types.BytecodeModuleBatchInput;
+pub const StagedSlotSwap = types.StagedSlotSwap;
+pub const EcsMigrationHook = types.EcsMigrationHook;
+pub const BatchCommitStats = types.BatchCommitStats;
+pub const StagedBatch = types.StagedBatch;
 pub const CallOutcome = types.CallOutcome;
 pub const ValCallOutcome = types.ValCallOutcome;
 pub const RollbackOutcome = types.RollbackOutcome;
@@ -39,10 +46,12 @@ test {
     _ = @import("hot-reload/types.zig");
     _ = @import("hot-reload/cross-tier.zig");
     _ = @import("hot-reload/publish-cell.zig");
+    _ = @import("hot-reload/batch-publish.zig");
     _ = @import("hot-reload/dll-lifecycle.zig");
     _ = @import("hot-reload/reclaim.zig");
     _ = @import("hot-reload/schema-migrate.zig");
     _ = @import("hot-reload/manager.zig");
     _ = @import("hot-reload/tests-core.zig");
     _ = @import("hot-reload/tests-regressions.zig");
+    _ = @import("hot-reload/tests-s5-batch.zig");
 }

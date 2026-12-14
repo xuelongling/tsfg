@@ -406,6 +406,18 @@ pub fn parseWatch(arena: std.mem.Allocator, raw_args: []const []const u8, is_wat
             opts.fast_link = true;
         } else if (std.mem.eql(u8, a, "--timings")) {
             opts.timings = true;
+        } else if (std.mem.eql(u8, a, "--debounce-ms")) {
+            switch (try args.requireVal(arena, cmd_name, raw_args, i)) {
+                .val => |v| {
+                    opts.debounce_ms = std.fmt.parseInt(u64, v, 10) catch {
+                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc {s} usage: invalid --debounce-ms '{s}' (expected non-negative integer)", .{ cmd_name, v }) };
+                    };
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--migrate-schema")) {
+            opts.allow_schema_migration = true;
         } else if (args.isHelpFlag(a)) {
             return .{ .help = .{ .text = args.subcommandHelp(cmd_name), .exit_code = 0 } };
         } else {

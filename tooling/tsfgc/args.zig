@@ -58,6 +58,7 @@ pub const BuildOpts = struct {
     watch: bool = false,
     json_events: bool = false,
     poll_ms: u64 = 75,
+    debounce_ms: u64 = 80,
     max_events: ?usize = null,
 };
 
@@ -130,6 +131,8 @@ pub const WatchOpts = struct {
     tmeta_file: ?[]const u8 = null,
     fast_link: bool = false,
     timings: bool = false,
+    debounce_ms: u64 = 80,
+    allow_schema_migration: bool = false,
 };
 
 pub const AuditOpts = struct {
@@ -450,6 +453,16 @@ fn parseBuild(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
                     const ms = std.fmt.parseInt(u64, v, 10) catch 0;
                     if (ms == 0) return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --poll-ms '{s}' (expected positive integer)", .{v}) };
                     opts.poll_ms = ms;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.eql(u8, a, "--debounce-ms")) {
+            switch (try requireVal(arena, "build", raw_args, i)) {
+                .val => |v| {
+                    opts.debounce_ms = std.fmt.parseInt(u64, v, 10) catch {
+                        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --debounce-ms '{s}' (expected non-negative integer)", .{v}) };
+                    };
                     i += 1;
                 },
                 .err => |e| return .{ .usage_error = e },

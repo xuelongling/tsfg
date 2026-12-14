@@ -35,6 +35,11 @@ pub const HotReloadError = error{
     ReloadTxNotStaged,
     InvalidMigrationEpoch,
     MigrationTransformFailed,
+    ExecutionBusy,
+    EmptyBatch,
+    DuplicateBatchFunction,
+    SchemaMigrationFailed,
+    InvalidBatchDescriptor,
     RuntimeStopped,
     OutOfMemory,
 };
@@ -575,5 +580,94 @@ pub const FunctionCell = struct {
 
     pub fn name(self: *const FunctionCell) []const u8 {
         return self.name_buf[0..self.name_len];
+    }
+};
+
+// ============================================================================
+// Phase 3 S5: Atomic BatchReloadTx & Frame-End Quiescent Commit Types
+// ============================================================================
+pub const BatchTier = enum(u8) {
+    bytecode = 0,
+    native = 1,
+};
+
+pub const BatchFnSpec = struct {
+    function_id: u32,
+    patch_fn_idx: u32 = 0,
+    bc_fn_id: ?[32]u8 = null,
+    symbol_name: ?[:0]const u8 = null,
+    native_entry: ?TsfgHotNativeFn = null,
+    code_version: u64 = 0,
+    contract: FunctionContract,
+};
+
+pub const BytecodeModuleBatchInput = struct {
+    bytecode_bytes: []const u8,
+    specs: []const BatchFnSpec,
+};
+
+pub const StagedSlotSwap = struct {
+    function_id: u32,
+    expected_old_version: u64,
+    new_desc: *SlotDescriptor,
+};
+
+/// Optional ECS schema migration hook plugged in by `S6` (`runtime/ecs/schema-migrate.zig`)
+/// or host embeddings to execute dual-layer `SoA+AoS` column migration atomically during
+/// frame-end quiescent commit BEFORE function dispatch pointers flip.
+pub const EcsMigrationHook = struct {
+    ctx: ?*anyopaque = null,
+    migrate_fn: *const fn (ctx: ?*anyopaque, batch_id: u64, tmeta_json: []const u8) HotReloadError!u32,
+};
+
+pub const BatchCommitStats = struct {
+    batch_id: u64 = 0,
+    epoch_before: u64 = 0,
+    epoch_after: u64 = 0,
+    functions_committed: u32 = 0,
+    modules_committed: u32 = 0,
+    ecs_components_migrated: u32 = 0,
+    reclaimed_descriptors: u64 = 0,
+    unloaded_dlls: u64 = 0,
+    deferred_active: u64 = 0,
+};
+
+/// Pre-validated, self-contained atomic batch staged in `HotReloadRuntime.pending_batch`
+/// until the host invokes frame-end quiescent commit (`commitPendingBatch`).
+pub const StagedBatch = struct {
+    batch_id: u64,
+    tier: BatchTier,
+    module_count: u32 = 1,
+    swaps: []StagedSlotSwap,
+    shared_bc_mods: []*OwnedBcModule = &.{},
+    shared_native_patches: []*NativePatchHandle = &.{},
+    tmeta_json: ?[]u8 = null,
+    migration_hook_fn_ids: []u32 = &.{},
+
+    /// Full teardown for an uncommitted / discarded / superseded batch (releases all staged descriptors + handles).
+    pub fn deinit(self: *StagedBatch, allocator: std.mem.Allocator, gc: *gc_mod.GenGc) void {
+        for (self.swaps) |sw| {
+            _ = sw.new_desc.destroyOwned(allocator, gc);
+        }
+        allocator.free(self.swaps);
+        for (self.shared_bc_mods) |bm| bm.release(allocator);
+        if (self.shared_bc_mods.len > 0) allocator.free(self.shared_bc_mods);
+        for (self.shared_native_patches) |np| _ = np.release(allocator, gc);
+        if (self.shared_native_patches.len > 0) allocator.free(self.shared_native_patches);
+        if (self.tmeta_json) |tm| allocator.free(tm);
+        if (self.migration_hook_fn_ids.len > 0) allocator.free(self.migration_hook_fn_ids);
+        allocator.destroy(self);
+    }
+
+    /// Post-commit teardown AFTER every `swaps[i].new_desc` has been transferred to live `FunctionCell`s.
+    pub fn deinitAfterCommit(self: *StagedBatch, allocator: std.mem.Allocator, gc: *gc_mod.GenGc) void {
+        allocator.free(self.swaps);
+        for (self.shared_bc_mods) |bm| bm.release(allocator);
+        if (self.shared_bc_mods.len > 0) allocator.free(self.shared_bc_mods);
+        for (self.shared_native_patches) |np| _ = np.release(allocator, gc);
+        if (self.shared_native_patches.len > 0) allocator.free(self.shared_native_patches);
+        if (self.tmeta_json) |tm| allocator.free(tm);
+        if (self.migration_hook_fn_ids.len > 0) allocator.free(self.migration_hook_fn_ids);
+        allocator.destroy(self);
     }
 };

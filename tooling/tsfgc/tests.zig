@@ -1165,6 +1165,10 @@ test "P2 1.1 Wave A regression: unknown explicit dependsOn fails with r12-worksp
 
 test {
     _ = @import("tests-mixed-tier.zig");
+    _ = @import("watch/hir-contract-diff.zig");
+    _ = @import("watch/ecs-schema-diff.zig");
+    _ = @import("watch/module-tx.zig");
+    _ = @import("watch/workspace-watcher.zig");
 }
 
 

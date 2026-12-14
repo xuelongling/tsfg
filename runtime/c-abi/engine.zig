@@ -15,6 +15,7 @@ const host_types = @import("../core/host-types.zig");
 const host_alloc = @import("../core/host-allocator.zig");
 const job_disp = @import("../ecs/job-dispatcher.zig");
 const host_delegation_abi = @import("host-delegation-abi.zig");
+const hot_reload_abi = @import("hot-reload-abi.zig");
 const cross_tier_globals = @import("../cross-tier/module-globals.zig");
 const cross_tier_reg = @import("../cross-tier/registry.zig");
 const cross_tier_thunks = @import("../cross-tier/thunks.zig");
@@ -799,4 +800,5 @@ comptime {
     _ = loader_abi;
     _ = c_vb;
     _ = host_delegation_abi;
+    _ = hot_reload_abi;
 }

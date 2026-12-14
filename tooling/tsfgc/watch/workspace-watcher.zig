@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! Workspace & single-project watch loop, file-change polling, and structured NDJSON
-//! event emission (`tsfgc build --watch --json-events`) extracted from `workspace-build.zig`.
+//! Recursive Directory-Tree Watcher, 80 ms Sliding Quiet-Period Debounce Window,
+//! Module Reverse-Import Dependency Graph, and Workspace Watch Loop
+//! (`tooling/tsfgc/watch/workspace-watcher.zig`).
 const std = @import("std");
 const args_mod = @import("../args.zig");
 const ju = @import("../json-util.zig");
@@ -14,6 +15,351 @@ const ws_build = @import("../workspace-build.zig");
 const WorkspaceTarget = ws_manifest.WorkspaceTarget;
 const TargetBuildOutcome = ws_manifest.TargetBuildOutcome;
 
+pub const DEFAULT_DEBOUNCE_MS: u64 = 80;
+const NS_PER_MS: u64 = 1_000_000;
+const RACILY_CLEAN_WINDOW_NS: i96 = 2 * std.time.ns_per_s;
+
+// ============================================================================
+// 1. Deterministic Sliding Quiet-Period Debounce Window (`DebounceWindow`)
+// ============================================================================
+pub const DebouncedBatch = struct {
+    generation: u64,
+    paths: [][]u8,
+
+    pub fn deinit(self: *DebouncedBatch, allocator: std.mem.Allocator) void {
+        for (self.paths) |p| allocator.free(p);
+        allocator.free(self.paths);
+        self.* = undefined;
+    }
+};
+
+fn lessThanString(_: void, a: []u8, b: []u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
+}
+
+/// Coalesces multi-file bursts (IDE "Save All", `git switch`, codegen scripts) into a
+/// single deterministic `DebouncedBatch` once `window_ns` has elapsed since the last event.
+pub const DebounceWindow = struct {
+    allocator: std.mem.Allocator,
+    window_ns: u64,
+    dirty_paths: std.StringHashMapUnmanaged(void) = .empty,
+    first_event_ns: ?u64 = null,
+    last_event_ns: ?u64 = null,
+    batch_generation: u64 = 0,
+
+    pub fn init(allocator: std.mem.Allocator, debounce_ms: u64) DebounceWindow {
+        return .{
+            .allocator = allocator,
+            .window_ns = debounce_ms * NS_PER_MS,
+        };
+    }
+
+    pub fn deinit(self: *DebounceWindow) void {
+        var it = self.dirty_paths.keyIterator();
+        while (it.next()) |kp| self.allocator.free(kp.*);
+        self.dirty_paths.deinit(self.allocator);
+        self.dirty_paths = .empty;
+    }
+
+    pub fn recordChange(self: *DebounceWindow, path: []const u8, now_ns: u64) !void {
+        if (!self.dirty_paths.contains(path)) {
+            const copy = try self.allocator.dupe(u8, path);
+            errdefer self.allocator.free(copy);
+            try self.dirty_paths.put(self.allocator, copy, {});
+        }
+        if (self.first_event_ns == null) self.first_event_ns = now_ns;
+        self.last_event_ns = now_ns;
+    }
+
+    pub fn hasPending(self: *const DebounceWindow) bool {
+        return self.dirty_paths.count() > 0;
+    }
+
+    pub fn isReadyToFlush(self: *const DebounceWindow, now_ns: u64) bool {
+        if (self.dirty_paths.count() == 0) return false;
+        const last = self.last_event_ns orelse return false;
+        return now_ns >= last +| self.window_ns;
+    }
+
+    /// Flush all coalesced paths into a lexicographically sorted `DebouncedBatch` once quiet period expires.
+    pub fn flushAlloc(self: *DebounceWindow, allocator: std.mem.Allocator, now_ns: u64) !?DebouncedBatch {
+        if (!self.isReadyToFlush(now_ns)) return null;
+
+        var out_paths: std.ArrayListUnmanaged([]u8) = .empty;
+        errdefer {
+            for (out_paths.items) |p| allocator.free(p);
+            out_paths.deinit(allocator);
+        }
+        var it = self.dirty_paths.keyIterator();
+        while (it.next()) |kp| {
+            try out_paths.append(allocator, try allocator.dupe(u8, kp.*));
+        }
+        const slice = try out_paths.toOwnedSlice(allocator);
+        std.mem.sort([]u8, slice, {}, lessThanString);
+
+        // Clear pending state cleanly after ownership transferred.
+        var kit = self.dirty_paths.keyIterator();
+        while (kit.next()) |kp| self.allocator.free(kp.*);
+        self.dirty_paths.clearRetainingCapacity();
+        self.first_event_ns = null;
+        self.last_event_ns = null;
+        self.batch_generation += 1;
+
+        return .{
+            .generation = self.batch_generation,
+            .paths = slice,
+        };
+    }
+};
+
+// ============================================================================
+// 2. Recursive Directory-Tree Watcher (`DirectoryTreeWatcher`)
+// ============================================================================
+pub const FileFingerprint = struct {
+    mtime_ns: i96,
+    size: u64,
+    sha256: [32]u8,
+    seen_in_scan: bool = false,
+};
+
+pub const TreeScanDelta = struct {
+    changed_paths: [][]u8,
+    added_paths: [][]u8,
+    removed_paths: [][]u8,
+
+    pub fn deinit(self: *TreeScanDelta, allocator: std.mem.Allocator) void {
+        for (self.changed_paths) |p| allocator.free(p);
+        allocator.free(self.changed_paths);
+        for (self.added_paths) |p| allocator.free(p);
+        allocator.free(self.added_paths);
+        for (self.removed_paths) |p| allocator.free(p);
+        allocator.free(self.removed_paths);
+        self.* = undefined;
+    }
+
+    pub fn hasChanges(self: *const TreeScanDelta) bool {
+        return self.changed_paths.len > 0 or self.added_paths.len > 0 or self.removed_paths.len > 0;
+    }
+};
+
+pub fn isIgnoredDirSegment(seg: []const u8) bool {
+    const ignored = [_][]const u8{
+        ".git",
+        ".hg",
+        ".svn",
+        "node_modules",
+        "zig-out",
+        "zig-cache",
+        ".zig-cache",
+        ".tsfg-cache",
+        ".scratch",
+        "dist",
+        "build",
+        "tmp",
+        "out",
+    };
+    for (ignored) |ig| {
+        if (std.mem.eql(u8, seg, ig)) return true;
+    }
+    return false;
+}
+
+pub fn pathContainsIgnoredDir(rel_path: []const u8) bool {
+    var it = std.mem.tokenizeAny(u8, rel_path, "/\\");
+    while (it.next()) |seg| {
+        if (isIgnoredDirSegment(seg)) return true;
+    }
+    return false;
+}
+
+pub fn isWatchedProjectFile(basename: []const u8) bool {
+    if (std.mem.endsWith(u8, basename, ".ts")) return true;
+    if (std.mem.eql(u8, basename, "tsfg.project.json")) return true;
+    if (std.mem.eql(u8, basename, "tsfg.workspace.json")) return true;
+    return false;
+}
+
+fn sha256FileBytes(io: std.Io, allocator: std.mem.Allocator, full_path: []const u8) ![32]u8 {
+    const bytes = try ju.readFileAlloc(allocator, io, full_path, 32 * 1024 * 1024);
+    defer allocator.free(bytes);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(bytes);
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
+
+/// Recursively watches one or more root directories for `.ts` and `tsfg.{project,workspace}.json`
+/// additions, edits, and deletions using `(mtime_ns, size)` fast-screen + SHA-256 verification.
+pub const DirectoryTreeWatcher = struct {
+    allocator: std.mem.Allocator,
+    roots: std.ArrayListUnmanaged([]u8) = .empty,
+    files: std.StringHashMapUnmanaged(FileFingerprint) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, root_dirs: []const []const u8) !DirectoryTreeWatcher {
+        var self = DirectoryTreeWatcher{ .allocator = allocator };
+        errdefer self.deinit();
+        for (root_dirs) |r| {
+            try self.addRoot(r);
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *DirectoryTreeWatcher) void {
+        for (self.roots.items) |r| self.allocator.free(r);
+        self.roots.deinit(self.allocator);
+        var it = self.files.keyIterator();
+        while (it.next()) |kp| self.allocator.free(kp.*);
+        self.files.deinit(self.allocator);
+    }
+
+    pub fn addRoot(self: *DirectoryTreeWatcher, root_dir: []const u8) !void {
+        for (self.roots.items) |existing| {
+            if (std.mem.eql(u8, existing, root_dir)) return;
+        }
+        try self.roots.append(self.allocator, try self.allocator.dupe(u8, root_dir));
+    }
+
+    /// Seed initial snapshot without reporting existing files as deltas.
+    pub fn seedInitial(self: *DirectoryTreeWatcher, io: std.Io) !void {
+        var delta = try self.scanDeltaAlloc(io, self.allocator);
+        delta.deinit(self.allocator);
+    }
+
+    pub fn fileCount(self: *const DirectoryTreeWatcher) usize {
+        return self.files.count();
+    }
+
+    /// Scan all roots and return added, modified, and removed watched files since the previous scan.
+    pub fn scanDeltaAlloc(
+        self: *DirectoryTreeWatcher,
+        io: std.Io,
+        out_alloc: std.mem.Allocator,
+    ) !TreeScanDelta {
+        var changed: std.ArrayListUnmanaged([]u8) = .empty;
+        var added: std.ArrayListUnmanaged([]u8) = .empty;
+        var removed: std.ArrayListUnmanaged([]u8) = .empty;
+        errdefer {
+            for (changed.items) |p| out_alloc.free(p);
+            changed.deinit(out_alloc);
+            for (added.items) |p| out_alloc.free(p);
+            added.deinit(out_alloc);
+            for (removed.items) |p| out_alloc.free(p);
+            removed.deinit(out_alloc);
+        }
+
+        var fit = self.files.valueIterator();
+        while (fit.next()) |fp| fp.seen_in_scan = false;
+
+        const now_real_ns: i96 = std.Io.Timestamp.now(io, .real).toNanoseconds();
+
+        for (self.roots.items) |root| {
+            var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch continue;
+            defer dir.close(io);
+            var walker = dir.walk(self.allocator) catch continue;
+            defer walker.deinit();
+
+            while (walker.next(io) catch null) |entry| {
+                if (entry.kind != .file) continue;
+                if (pathContainsIgnoredDir(entry.path)) continue;
+                if (!isWatchedProjectFile(entry.basename)) continue;
+
+                const full = try std.fs.path.join(self.allocator, &.{ root, entry.path });
+                defer self.allocator.free(full);
+
+                const st = std.Io.Dir.cwd().statFile(io, full, .{}) catch continue;
+                const mtime_ns = st.mtime.toNanoseconds();
+                const sz = st.size;
+
+                if (self.files.getPtr(full)) |existing| {
+                    existing.seen_in_scan = true;
+                    const stat_changed = (existing.mtime_ns != mtime_ns or existing.size != sz);
+                    // Racily-clean check: re-hash files modified within the last 2s to defeat coarse mtime ticks.
+                    const racily_recent = (now_real_ns >= mtime_ns) and ((now_real_ns - mtime_ns) < RACILY_CLEAN_WINDOW_NS);
+                    if (stat_changed or racily_recent) {
+                        const cur_sha = sha256FileBytes(io, self.allocator, full) catch continue;
+                        existing.mtime_ns = mtime_ns;
+                        existing.size = sz;
+                        if (!std.mem.eql(u8, &cur_sha, &existing.sha256)) {
+                            existing.sha256 = cur_sha;
+                            try changed.append(out_alloc, try out_alloc.dupe(u8, full));
+                        }
+                    }
+                } else {
+                    const cur_sha = sha256FileBytes(io, self.allocator, full) catch continue;
+                    const key = try self.allocator.dupe(u8, full);
+                    errdefer self.allocator.free(key);
+                    try self.files.put(self.allocator, key, .{
+                        .mtime_ns = mtime_ns,
+                        .size = sz,
+                        .sha256 = cur_sha,
+                        .seen_in_scan = true,
+                    });
+                    try added.append(out_alloc, try out_alloc.dupe(u8, full));
+                    try changed.append(out_alloc, try out_alloc.dupe(u8, full));
+                }
+            }
+        }
+
+        // Detect deleted files
+        var to_remove: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer to_remove.deinit(self.allocator);
+        var it = self.files.iterator();
+        while (it.next()) |kv| {
+            if (!kv.value_ptr.seen_in_scan) {
+                try to_remove.append(self.allocator, kv.key_ptr.*);
+            }
+        }
+        for (to_remove.items) |rm_key| {
+            if (self.files.fetchRemove(rm_key)) |kv| {
+                try removed.append(out_alloc, try out_alloc.dupe(u8, kv.key));
+                try changed.append(out_alloc, try out_alloc.dupe(u8, kv.key));
+                self.allocator.free(kv.key);
+            }
+        }
+
+        const c_slice = try changed.toOwnedSlice(out_alloc);
+        std.mem.sort([]u8, c_slice, {}, lessThanString);
+        const a_slice = try added.toOwnedSlice(out_alloc);
+        std.mem.sort([]u8, a_slice, {}, lessThanString);
+        const r_slice = try removed.toOwnedSlice(out_alloc);
+        std.mem.sort([]u8, r_slice, {}, lessThanString);
+
+        return .{
+            .changed_paths = c_slice,
+            .added_paths = a_slice,
+            .removed_paths = r_slice,
+        };
+    }
+
+    pub fn listTrackedTsFilesAlloc(self: *const DirectoryTreeWatcher, allocator: std.mem.Allocator) ![][]u8 {
+        var out: std.ArrayListUnmanaged([]u8) = .empty;
+        errdefer {
+            for (out.items) |p| allocator.free(p);
+            out.deinit(allocator);
+        }
+        var it = self.files.keyIterator();
+        while (it.next()) |kp| {
+            if (std.mem.endsWith(u8, kp.*, ".ts")) {
+                try out.append(allocator, try allocator.dupe(u8, kp.*));
+            }
+        }
+        const slice = try out.toOwnedSlice(allocator);
+        std.mem.sort([]u8, slice, {}, lessThanString);
+        return slice;
+    }
+};
+
+// ============================================================================
+// 3. Module Reverse-Import Dependency Graph (`reverse-import-graph.zig`)
+// ============================================================================
+pub const reverse_import_graph = @import("reverse-import-graph.zig");
+pub const ReverseImportGraph = reverse_import_graph.ReverseImportGraph;
+pub const extractRelativeImportSpecifiersAlloc = reverse_import_graph.extractRelativeImportSpecifiersAlloc;
+
+// ============================================================================
+// 4. Workspace & Single-Project Build Watch Loop (`tsfgc build --watch`)
+// ============================================================================
 pub fn emitWatchRebuiltEvent(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -120,6 +466,26 @@ pub fn refreshWatchedHashForPath(
     }
 }
 
+fn matchPathToTargetIdx(
+    allocator: std.mem.Allocator,
+    targets: []const WorkspaceTarget,
+    file_path: []const u8,
+) !?usize {
+    const norm_f = try ws_graph.normalizeComparablePathAlloc(allocator, file_path);
+    defer allocator.free(norm_f);
+    var best_idx: ?usize = null;
+    var best_len: usize = 0;
+    for (targets, 0..) |t, idx| {
+        const norm_dir = try ws_graph.normalizeComparablePathAlloc(allocator, t.project_dir);
+        defer allocator.free(norm_dir);
+        if (std.mem.startsWith(u8, norm_f, norm_dir) and norm_dir.len >= best_len) {
+            best_len = norm_dir.len;
+            best_idx = idx;
+        }
+    }
+    return best_idx;
+}
+
 pub fn runBuildWatchLoop(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -154,6 +520,10 @@ pub fn runBuildWatchLoop(
         for (watched.items) |*w| w.deinit(allocator);
         watched.deinit(allocator);
     }
+
+    var tree_watcher = try DirectoryTreeWatcher.init(allocator, &.{});
+    defer tree_watcher.deinit();
+    for (targets) |t| try tree_watcher.addRoot(t.project_dir);
 
     // 1. Initial build pass in topological order
     for (order) |idx| {
@@ -204,29 +574,59 @@ pub fn runBuildWatchLoop(
         try emitWatchRebuiltEvent(allocator, io, &res, true, &.{});
     }
 
+    try tree_watcher.seedInitial(io);
+
+    var debouncer = DebounceWindow.init(allocator, opts.debounce_ms);
+    defer debouncer.deinit();
+
     // Emit ready banner for host LiveReloader
     {
         var ready_ev: std.ArrayListUnmanaged(u8) = .empty;
         defer ready_ev.deinit(allocator);
         try ready_ev.appendSlice(allocator, "{\"event\":\"watching\",\"project\":");
         try ju.appendJsonString(&ready_ev, allocator, abs_root);
-        try ready_ev.print(allocator, ",\"workspace\":{s},\"targetCount\":{d},\"watchedFiles\":{d}}}\n", .{
+        try ready_ev.print(allocator, ",\"workspace\":{s},\"targetCount\":{d},\"watchedFiles\":{d},\"debounceMs\":{d}}}\n", .{
             if (is_workspace) "true" else "false",
             targets.len,
-            watched.items.len,
+            @max(watched.items.len, tree_watcher.fileCount()),
+            opts.debounce_ms,
         });
         try ju.writeStdout(io, ready_ev.items);
     }
 
     var rebuilt_events: usize = 0;
-    const poll_ns = @max(opts.poll_ms, 10);
+    const scan_tick_ms: u64 = @max(@min(opts.poll_ms, 20), 5);
+    const t_origin = std.Io.Timestamp.now(io, .awake);
 
-    // 2. Polling watch loop
+    // 2. Directory-tree + sliding debounce watch loop
     while (true) {
         if (opts.max_events) |limit| {
             if (rebuilt_events >= limit) return 0;
         }
-        io.sleep(.fromMilliseconds(@intCast(poll_ns)), .awake) catch break;
+        io.sleep(.fromMilliseconds(@intCast(scan_tick_ms)), .awake) catch break;
+        const now_ns = ju.elapsedNs(t_origin, io);
+
+        // Scan both explicit watched files (e.g. external .tpkg deps) and recursive directory tree
+        for (watched.items) |*wf| {
+            const cur_h = try hashFileOrEmptyAlloc(allocator, io, wf.path);
+            if (!std.mem.eql(u8, cur_h, wf.sha256)) {
+                allocator.free(wf.sha256);
+                wf.sha256 = cur_h;
+                try debouncer.recordChange(wf.path, now_ns);
+            } else {
+                allocator.free(cur_h);
+            }
+        }
+        var tree_delta = try tree_watcher.scanDeltaAlloc(io, allocator);
+        defer tree_delta.deinit(allocator);
+        for (tree_delta.changed_paths) |cp| {
+            try debouncer.recordChange(cp, now_ns);
+        }
+
+        var batch_opt = try debouncer.flushAlloc(allocator, now_ns);
+        if (batch_opt == null) continue;
+        defer batch_opt.?.deinit(allocator);
+        const batch = batch_opt.?;
 
         const dirty = try allocator.alloc(bool, targets.len);
         defer allocator.free(dirty);
@@ -236,24 +636,30 @@ pub fn runBuildWatchLoop(
         defer allocator.free(failed_upstream);
         @memset(failed_upstream, false);
 
-        var changed_paths: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer changed_paths.deinit(allocator);
+        var changed_slices: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer changed_slices.deinit(allocator);
 
-        for (watched.items) |*wf| {
-            const cur_h = try hashFileOrEmptyAlloc(allocator, io, wf.path);
-            if (!std.mem.eql(u8, cur_h, wf.sha256)) {
-                allocator.free(wf.sha256);
-                wf.sha256 = cur_h;
-                ws_graph.markTransitiveDirty(adj, dirty, wf.target_idx);
-                try changed_paths.append(allocator, wf.path);
-            } else {
-                allocator.free(cur_h);
+        for (batch.paths) |bp| {
+            try changed_slices.append(allocator, bp);
+            var matched = false;
+            const norm_bp = try ws_graph.normalizeComparablePathAlloc(allocator, bp);
+            defer allocator.free(norm_bp);
+            for (watched.items) |wf| {
+                const norm_wf = try ws_graph.normalizeComparablePathAlloc(allocator, wf.path);
+                defer allocator.free(norm_wf);
+                if (std.mem.eql(u8, norm_wf, norm_bp)) {
+                    ws_graph.markTransitiveDirty(adj, dirty, wf.target_idx);
+                    matched = true;
+                }
+            }
+            if (!matched) {
+                if (try matchPathToTargetIdx(allocator, targets, bp)) |tidx| {
+                    ws_graph.markTransitiveDirty(adj, dirty, tidx);
+                }
             }
         }
 
-        if (changed_paths.items.len == 0) continue;
-
-        fe.invalidatePaths(changed_paths.items) catch {};
+        fe.invalidatePaths(changed_slices.items) catch {};
 
         var rebuild_opts = opts;
         rebuild_opts.clean = false;
@@ -309,12 +715,9 @@ pub fn runBuildWatchLoop(
                 const tp_copy = try allocator.dupe(u8, tp);
                 try tpkg_owned.append(allocator, tp_copy);
                 try tpkg_map.put(allocator, t.name, tp_copy);
-                // Refresh any downstream watched entry pointing at this rebuilt .tpkg
-                // so the next poll does not treat our own emitted output as a new edit.
                 try refreshWatchedHashForPath(allocator, io, watched.items, tp);
             }
 
-            // Register newly discovered source modules and refresh watched hashes for this target
             for (res.watched_files) |new_wf| {
                 var exists_w = false;
                 for (watched.items) |*existing| {
@@ -336,7 +739,7 @@ pub fn runBuildWatchLoop(
                 }
             }
 
-            try emitWatchRebuiltEvent(allocator, io, &res, false, changed_paths.items);
+            try emitWatchRebuiltEvent(allocator, io, &res, false, changed_slices.items);
             rebuilt_events += 1;
             if (opts.max_events) |limit| {
                 if (rebuilt_events >= limit) return 0;
@@ -345,4 +748,37 @@ pub fn runBuildWatchLoop(
     }
 
     return 0;
+}
+
+// ============================================================================
+// Unit Tests: Sliding Debounce Window, DirectoryTreeWatcher & ReverseImportGraph
+// ============================================================================
+test "DebounceWindow coalesces multi-file burst across sliding 80ms quiet window" {
+    const alloc = std.testing.allocator;
+    var db = DebounceWindow.init(alloc, DEFAULT_DEBOUNCE_MS);
+    defer db.deinit();
+
+    // Save All burst: 3 files modified at t=0ms, t=30ms, t=60ms
+    try db.recordChange("/proj/src/c.ts", 0 * NS_PER_MS);
+    try db.recordChange("/proj/src/a.ts", 30 * NS_PER_MS);
+    try db.recordChange("/proj/src/b.ts", 60 * NS_PER_MS);
+    try db.recordChange("/proj/src/a.ts", 65 * NS_PER_MS); // duplicate path slides window to 65+80=145ms
+
+    try std.testing.expect(db.hasPending());
+    try std.testing.expect(!db.isReadyToFlush(144 * NS_PER_MS));
+    try std.testing.expect((try db.flushAlloc(alloc, 144 * NS_PER_MS)) == null);
+
+    // At t=145ms quiet window expires -> ONE sorted deduplicated batch!
+    var batch = (try db.flushAlloc(alloc, 145 * NS_PER_MS)).?;
+    defer batch.deinit(alloc);
+    try std.testing.expectEqual(@as(u64, 1), batch.generation);
+    try std.testing.expectEqual(@as(usize, 3), batch.paths.len);
+    try std.testing.expectEqualStrings("/proj/src/a.ts", batch.paths[0]);
+    try std.testing.expectEqualStrings("/proj/src/b.ts", batch.paths[1]);
+    try std.testing.expectEqualStrings("/proj/src/c.ts", batch.paths[2]);
+    try std.testing.expect(!db.hasPending());
+}
+
+test {
+    _ = reverse_import_graph;
 }
