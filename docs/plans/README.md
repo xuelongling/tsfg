@@ -27,7 +27,7 @@ docs/plans/
 
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
-| （暂无活跃专项） | - | 全部专项已验收归档 | [active/README.md](active/README.md) |
+| tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Ready for Phase 1（dong P1 已验收推送，进入 P2） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
 
 ## 已归档专项（Archive）
 
@@ -38,6 +38,7 @@ docs/plans/
 | tsfg 全栈产品演进与认证收口（E1–E10） | 2026-12-10 | Phase 0–4 / E1–E10 全量验收通过 | [plan.md](archive/2026-12-full-product-evolution/plan.md) / [progress.md](archive/2026-12-full-product-evolution/progress.md) |
 | 原生增量前端、C-ABI 合流与 Zig 主控 CLI（N1–N8，阶段 A+B） | 2026-12-10 | Phase 0–3 / N1–N8 全量验收通过（零 Node SDK 切流与 `ADR-0023`） | [plan.md](archive/2026-12-zig-cli-frontend-convergence/plan.md) / [progress.md](archive/2026-12-zig-cli-frontend-convergence/progress.md) |
 | tsfg 宿主嵌入、FFI 与打包工程收口（`v1.0.0-rc.2` / `#1`–`#10`） | 2026-12-10 | Phase 1 `#1`–`#10` + 零 Node Windows x64 SDK 全量 4/4 解包验收通过并打标 `v1.0.0-rc.2` | [plan.md](archive/2026-12-host-embedding-rc2/plan.md) / [progress.md](archive/2026-12-host-embedding-rc2/progress.md) |
+| tsfg 宿主嵌入 P0 + P1 能力内化（`v1.0.0-rc.3`） | 2026-12-10 | 统一加载/自动初始化/`user_data`/`ScratchByteWriter`/`tsfgc bindgen` 全量验收通过并打标 `v1.0.0-rc.3` | [plan.md](archive/2026-12-host-embedding-rc3/plan.md) / [progress.md](archive/2026-12-host-embedding-rc3/progress.md) |
 
 完整归档索引见 [archive/README.md](archive/README.md)。
 
