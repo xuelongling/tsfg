@@ -1,13 +1,1 @@
-{
-  "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "tsfg.package",
-  "type": "object",
-  "additionalProperties": false,
-  "required": ["digest", "family", "payload", "version"],
-  "properties": {
-    "digest": { "type": "string", "pattern": "^sha256:[0-9a-f]{64}$" },
-    "family": { "const": "tsfg.package" },
-    "payload": { "type": "string", "minLength": 2 },
-    "version": { "const": 1 }
-  }
-}
+{"$schema":"https://json-schema.org/draft/2020-12/schema","additionalProperties":false,"crossTier":{"callerTierMonomorphization":true,"defaultExecutionTier":"aot","executionTiers":["aot","vm"],"interpretedDiagnostics":{"conflictingTierError":"TSFG-ERR-CONFLICTING-TIER","hotTierCrossingWarning":"TSFG-WARN-HOT-TIER-CROSSING","invalidExecutionTierError":"r12-execution-tier-invalid"},"interpretedMarkers":["interpreted","interpreted:allow_hot_loop"]},"familyId":"tsfg.package","payloadFields":["abiBase64","abiHash","bytecodeBase64","contractSetId","dtsDeclarations","entryModule","executionTier","exportEffects","exports","format","formatVersion","genericTemplates","genericTemplatesDigest","hirProgram","name","sourceModules","target","tmetaBase64","version","zigBindings"],"properties":{"digest":{"pattern":"^sha256:[0-9a-f]{64}$","type":"string"},"family":{"const":"tsfg.package"},"payload":{"minLength":2,"type":"string"},"version":{"const":1}},"required":["digest","family","payload","version"],"semver":"1.1.0","title":"tsfg.package","type":"object","version":1}

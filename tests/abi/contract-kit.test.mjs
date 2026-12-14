@@ -15,7 +15,7 @@ test('R04 Standalone Contract Test Kit: registry, golden fixtures, old-version r
     vmExe: VM_EXE,
   });
 
-  assert.equal(report.registryVerified, 10, 'all 10 registered contract families verified');
+  assert.equal(report.registryVerified, 12, 'all 12 registered contract families verified');
   assert.equal(report.goldenPassed, 7, 'all 7 R04 golden fixtures passed in JS and Zig Runtime');
   assert.equal(report.oldVersionRejected, 7, 'all 6 old R04 envelopes + old-v11.tbc cleanly rejected');
   assert.ok(report.fuzzRejected >= 150, `expected >= 150 fuzz cases rejected cleanly, got ${report.fuzzRejected}`);
