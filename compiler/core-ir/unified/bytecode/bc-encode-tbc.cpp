@@ -588,6 +588,8 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
     for (const auto &p : hf.params) pTypes.push_back(p.type);
     llvm::json::Array effs;
     for (const auto &e : hf.effects) effs.push_back(e);
+    llvm::json::Array markersArr;
+    for (const auto &mk : hf.markers) markersArr.push_back(mk);
     fnsArr.push_back(llvm::json::Object{
         {"index", static_cast<int64_t>(i)},
         {"id", hf.id},
@@ -595,6 +597,8 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
         {"kind", hf.kind},
         {"exported", hf.exported},
         {"isAbi", hf.isAbi},
+        {"executionTier", hf.isInterpreted() ? "vm" : "aot"},
+        {"markers", std::move(markersArr)},
         {"paramCount", static_cast<int64_t>(compiledFns[i].paramCount)},
         {"paramTypes", std::move(pTypes)},
         {"returnType", hf.returnType},

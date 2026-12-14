@@ -51,6 +51,7 @@ pub const TargetBuildOutcome = struct {
     build_key: []u8,
     output_digest: []u8,
     reflection_mode: []u8,
+    execution_tier: []u8,
     cache_hit: bool = false,
     single_pass_dual_emit: bool = false,
     abi_path: ?[]u8 = null,
@@ -70,6 +71,7 @@ pub const TargetBuildOutcome = struct {
         self.allocator.free(self.build_key);
         self.allocator.free(self.output_digest);
         self.allocator.free(self.reflection_mode);
+        self.allocator.free(self.execution_tier);
         if (self.abi_path) |p| self.allocator.free(p);
         if (self.tmeta_path) |p| self.allocator.free(p);
         if (self.bc_path) |p| self.allocator.free(p);
@@ -112,6 +114,17 @@ pub fn parseManifestEmitOverride(
     default_emit_aot: bool,
     default_aot_mode: []const u8,
 ) struct { emit_tbc: bool, emit_aot: bool, aot_mode: []const u8 } {
+    // A package explicitly declaring `"executionTier": "vm"` builds VM `.tbc` + `.tpkg` without
+    // forcing LLVM AOT compilation, even when a workspace build passes `--aot` / `--emit tbc,hot-so`.
+    if (mf.get("executionTier")) |etv| {
+        if (etv == .string and std.mem.eql(u8, etv.string, "vm")) {
+            return .{
+                .emit_tbc = true,
+                .emit_aot = false,
+                .aot_mode = default_aot_mode,
+            };
+        }
+    }
     if (force_cli_override) {
         return .{
             .emit_tbc = default_emit_tbc,
@@ -305,6 +318,8 @@ pub fn appendSingleProjectSummaryJson(
         if (res.single_pass_dual_emit) "true" else "false",
     });
     try ju.appendJsonString(out, allocator, res.output_digest);
+    try out.appendSlice(allocator, ",\"executionTier\":");
+    try ju.appendJsonString(out, allocator, res.execution_tier);
     try out.appendSlice(allocator, ",\"reflectionMode\":");
     try ju.appendJsonString(out, allocator, res.reflection_mode);
     try out.appendSlice(allocator, ",\"usedRealTsPipeline\":true,\"paths\":{\"abiPath\":");

@@ -302,10 +302,22 @@ static void collectClosureTargetIdsInStmt(const HirStmt &s, std::vector<std::str
 bool MlirModuleBuilder::computeEmitFnMask() {
   const size_t n = prog.functions.size();
   emitFnMask.assign(n, false);
+  vmTierFnMask.assign(n, false);
+  for (size_t i = 0; i < n; ++i) {
+    if (prog.functions[i].kind == "gpu_kernel" && prog.functions[i].isInterpreted()) {
+      error = "[TSFG-ERR-CONFLICTING-TIER] function '" + prog.functions[i].name +
+              "' cannot combine @gpu_kernel and @interpreted";
+      return false;
+    }
+    if (isFunctionVmTier(prog, static_cast<uint32_t>(i),
+                         opts.vmTierPackagePrefixes, opts.vmTierConcreteFns)) {
+      vmTierFnMask[i] = true;
+    }
+  }
   if (opts.emitOnlyFnIds.empty()) {
     isPartialEmit = false;
     for (size_t i = 0; i < n; ++i) {
-      if (prog.functions[i].kind != "gpu_kernel") emitFnMask[i] = true;
+      if (prog.functions[i].kind != "gpu_kernel" && !vmTierFnMask[i]) emitFnMask[i] = true;
     }
     return true;
   }
@@ -317,7 +329,7 @@ bool MlirModuleBuilder::computeEmitFnMask() {
     bool matched = false;
     // 1. Exact HIR function ID match.
     if (auto it = fnIdxById.find(tok.str()); it != fnIdxById.end()) {
-      if (prog.functions[it->second].kind != "gpu_kernel") {
+      if (prog.functions[it->second].kind != "gpu_kernel" && !vmTierFnMask[it->second]) {
         emitFnMask[it->second] = true;
         matched = true;
       }
@@ -326,7 +338,7 @@ bool MlirModuleBuilder::computeEmitFnMask() {
     if (!matched) {
       if (auto expIt = prog.exports.find(tok.str()); expIt != prog.exports.end()) {
         if (auto fit = fnIdxById.find(expIt->second); fit != fnIdxById.end()) {
-          if (prog.functions[fit->second].kind != "gpu_kernel") {
+          if (prog.functions[fit->second].kind != "gpu_kernel" && !vmTierFnMask[fit->second]) {
             emitFnMask[fit->second] = true;
             matched = true;
           }
@@ -337,7 +349,7 @@ bool MlirModuleBuilder::computeEmitFnMask() {
     if (!matched) {
       for (size_t i = 0; i < n; ++i) {
         const auto &hf = prog.functions[i];
-        if (hf.kind == "gpu_kernel") continue;
+        if (hf.kind == "gpu_kernel" || vmTierFnMask[i]) continue;
         bool nameHit = (hf.name == tok);
         if (!nameHit && hf.kind == "getter" && tok == ("get:" + hf.name)) nameHit = true;
         if (!nameHit && hf.kind == "setter" && tok == ("set:" + hf.name)) nameHit = true;
@@ -353,7 +365,7 @@ bool MlirModuleBuilder::computeEmitFnMask() {
     if (!matched) {
       uint32_t parsedIdx = 0;
       if (!tok.getAsInteger(10, parsedIdx) && parsedIdx < n &&
-          prog.functions[parsedIdx].kind != "gpu_kernel") {
+          prog.functions[parsedIdx].kind != "gpu_kernel" && !vmTierFnMask[parsedIdx]) {
         emitFnMask[parsedIdx] = true;
         matched = true;
       }
@@ -370,7 +382,7 @@ bool MlirModuleBuilder::computeEmitFnMask() {
     changed = false;
     for (size_t i = 0; i < n; ++i) {
       const auto &hf = prog.functions[i];
-      if (hf.kind == "gpu_kernel") continue;
+      if (hf.kind == "gpu_kernel" || vmTierFnMask[i]) continue;
       if (!emitFnMask[i] && !hf.parentFnId.empty()) {
         auto pit = fnIdxById.find(hf.parentFnId);
         if (pit != fnIdxById.end() && emitFnMask[pit->second]) {
@@ -383,7 +395,7 @@ bool MlirModuleBuilder::computeEmitFnMask() {
         for (const auto &st : hf.body) collectClosureTargetIdsInStmt(st, closureTargets);
         for (const auto &cid : closureTargets) {
           auto cit = fnIdxById.find(cid);
-          if (cit != fnIdxById.end() && !emitFnMask[cit->second] &&
+          if (cit != fnIdxById.end() && !emitFnMask[cit->second] && !vmTierFnMask[cit->second] &&
               prog.functions[cit->second].kind == "closure") {
             emitFnMask[cit->second] = true;
             changed = true;
@@ -398,8 +410,13 @@ bool MlirModuleBuilder::computeEmitFnMask() {
 bool MlirModuleBuilder::shouldEmitFn(uint32_t idx) const {
   if (idx >= prog.functions.size()) return false;
   if (prog.functions[idx].kind == "gpu_kernel") return false;
+  if (isVmTierFn(idx)) return false;
   if (!isPartialEmit) return true;
   return idx < emitFnMask.size() && emitFnMask[idx];
+}
+
+bool MlirModuleBuilder::isVmTierFn(uint32_t idx) const {
+  return idx < vmTierFnMask.size() && vmTierFnMask[idx];
 }
 
 MlirModuleBuilder::MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &o, mlir::MLIRContext &c)

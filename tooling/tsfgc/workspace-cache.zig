@@ -37,6 +37,8 @@ pub fn computeBuildKeyAlloc(
     allocator: std.mem.Allocator,
     manifest_raw: []const u8,
     refl_mode: []const u8,
+    execution_tier: []const u8,
+    vm_tier_directives: []const u8,
     emit_tbc: bool,
     emit_aot: bool,
     target: []const u8,
@@ -46,10 +48,14 @@ pub fn computeBuildKeyAlloc(
     pkg_source_modules: []const pkg_deps.SourceModule,
 ) !BuildKey {
     var key_hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    key_hasher.update("tsfg-pkg-build-v3\x00");
+    key_hasher.update("tsfg-pkg-build-v4\x00");
     key_hasher.update(manifest_raw);
     key_hasher.update("\x00");
     key_hasher.update(refl_mode);
+    key_hasher.update("\x00");
+    key_hasher.update(execution_tier);
+    key_hasher.update("\x00");
+    key_hasher.update(vm_tier_directives);
     key_hasher.update("\x00");
     key_hasher.update(if (emit_tbc) "tbc=1\x00" else "tbc=0\x00");
     if (emit_aot) {

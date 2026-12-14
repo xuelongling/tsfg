@@ -185,9 +185,11 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
   auto cI64 = [&](uint64_t v) { return llvm::ConstantInt::get(i64Ty, v); };
   auto cNull = [&]() { return llvm::ConstantPointerNull::get(ptrTy); };
 
-  // Globals: g_host_api, g_cell_map_static[8192], g_cell_map_ptr, g_cell_map_len
+  // Globals: g_host_api, g_global_base_offset, g_cell_map_static[8192], g_cell_map_ptr, g_cell_map_len
   auto *gHostApi = new llvm::GlobalVariable(mod, ptrTy, false, llvm::GlobalValue::InternalLinkage,
                                             cNull(), "g_host_api");
+  auto *gGlobalBaseOffset = new llvm::GlobalVariable(mod, i32Ty, false, llvm::GlobalValue::InternalLinkage,
+                                                     cI32(0), "g_global_base_offset");
   auto *mapArrTy = llvm::ArrayType::get(i32Ty, 8192);
   auto *gMapStatic = new llvm::GlobalVariable(mod, mapArrTy, false, llvm::GlobalValue::InternalLinkage,
                                               llvm::ConstantAggregateZero::get(mapArrTy), "g_cell_map_static");
@@ -206,6 +208,44 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
                                             llvm::Function::ExternalLinkage, "tsfg_hot_module_get_fn", &mod);
 
   emitMetadataExports(ctx, mod, isWin64, prog);
+
+  // tsfg_hot_bind_global_base(uint32_t base_offset) -> void
+  // Isolates per-module global slots `(block_idx << 16) | local_slot` across multiple hot-dll/hot-so modules
+  // and shares one ModuleGlobalBlock with companion VM bytecode.
+  {
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(voidTy, {i32Ty}, false),
+                                      llvm::Function::ExternalLinkage, "tsfg_hot_bind_global_base", &mod);
+    markExported(fn, isWin64);
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+    b.CreateStore(fn->getArg(0), gGlobalBaseOffset);
+    b.CreateRetVoid();
+  }
+
+  // Optional embedded companion VM bytecode for `@interpreted` / `"vm"` `.tpkg` functions.
+  if (!opts.companionBytecode.empty()) {
+    auto *bcData = llvm::ConstantDataArray::get(
+        ctx, llvm::ArrayRef<uint8_t>(opts.companionBytecode.data(), opts.companionBytecode.size()));
+    auto *bcGv = new llvm::GlobalVariable(
+        mod, bcData->getType(), /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+        bcData, "g_tsfg_companion_tbc");
+    bcGv->setAlignment(llvm::Align(8));
+
+    auto *ptrFn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
+                                         llvm::Function::ExternalLinkage, "tsfg_hot_companion_bytecode_ptr", &mod);
+    markExported(ptrFn, isWin64);
+    {
+      llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", ptrFn));
+      b.CreateRet(bcGv);
+    }
+
+    auto *lenFn = llvm::Function::Create(llvm::FunctionType::get(i32Ty, {}, false),
+                                         llvm::Function::ExternalLinkage, "tsfg_hot_companion_bytecode_len", &mod);
+    markExported(lenFn, isWin64);
+    {
+      llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", lenFn));
+      b.CreateRet(cI32(static_cast<int64_t>(opts.companionBytecode.size())));
+    }
+  }
 
   // tsfg_hot_bind_host_api(const TsfgHostApi *api) -> int32_t
   {
@@ -474,6 +514,44 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
   emitForward("tsfg_rt_alloc_byte_array", 100, ptrTy, {ptrTy, i32Ty});
 
   // ABI-sensitive TsfgVal by-value / sret forwarding thunks:
+  auto emitGlobalOffsetForward = [&](llvm::StringRef symName, uint32_t slotIdx, llvm::Type *retTy,
+                                     llvm::ArrayRef<llvm::Type *> paramTys, unsigned slotArgIdx,
+                                     bool sret0 = false) {
+    auto *ft = llvm::FunctionType::get(retTy, paramTys, false);
+    auto *fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, symName, &mod);
+    if (sret0 && isWin64) fn->addParamAttr(0, sretAttr);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    auto *okB = llvm::BasicBlock::Create(ctx, "ok", fn);
+    auto *nullB = llvm::BasicBlock::Create(ctx, "null", fn);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *api = b.CreateLoad(ptrTy, gHostApi);
+    b.CreateCondBr(b.CreateICmpNE(api, cNull()), okB, nullB);
+    b.SetInsertPoint(okB);
+    llvm::Value *fp = loadHostFn(b, api, slotIdx);
+    llvm::Value *baseOff = b.CreateLoad(i32Ty, gGlobalBaseOffset);
+    llvm::SmallVector<llvm::Value *, 8> args;
+    for (unsigned idx = 0; idx < fn->arg_size(); ++idx) {
+      llvm::Value *av = fn->getArg(idx);
+      if (idx == slotArgIdx) {
+        av = b.CreateAdd(av, baseOff);
+      }
+      args.push_back(av);
+    }
+    auto *call = b.CreateCall(ft, fp, args);
+    if (sret0 && isWin64) call->addParamAttr(0, sretAttr);
+    if (retTy->isVoidTy()) b.CreateRetVoid();
+    else b.CreateRet(call);
+    b.SetInsertPoint(nullB);
+    if (retTy->isVoidTy()) {
+      if (sret0 && isWin64) {
+        b.CreateMemSet(fn->getArg(0), llvm::ConstantInt::get(i8Ty, 0), 16, llvm::MaybeAlign(8));
+      }
+      b.CreateRetVoid();
+    } else {
+      b.CreateRet(llvm::Constant::getNullValue(retTy));
+    }
+  };
+
   if (isWin64) {
     emitForward("tsfg_rt_throw", 5, voidTy, {ptrTy, ptrTy});
     emitForward("tsfg_rt_take_exc", 7, voidTy, {ptrTy, ptrTy}, true);
@@ -490,8 +568,8 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
     emitForward("tsfg_rt_set_add", 45, voidTy, {ptrTy, ptrTy, ptrTy});
     emitForward("tsfg_rt_set_has", 46, i32Ty, {ptrTy, ptrTy, ptrTy});
     emitForward("tsfg_rt_set_delete", 47, i32Ty, {ptrTy, ptrTy, ptrTy});
-    emitForward("tsfg_rt_global_get", 49, voidTy, {ptrTy, ptrTy, i32Ty}, true);
-    emitForward("tsfg_rt_global_set", 50, voidTy, {ptrTy, i32Ty, ptrTy});
+    emitGlobalOffsetForward("tsfg_rt_global_get", 49, voidTy, {ptrTy, ptrTy, i32Ty}, 2, true);
+    emitGlobalOffsetForward("tsfg_rt_global_set", 50, voidTy, {ptrTy, i32Ty, ptrTy}, 1);
     emitForward("tsfg_rt_span_get_unchecked", 83, voidTy, {ptrTy, ptrTy, ptrTy, i32Ty}, true);
     emitForward("tsfg_rt_span_set_unchecked", 84, voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
   } else {
@@ -510,8 +588,8 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
     emitForward("tsfg_rt_set_add", 45, voidTy, {ptrTy, ptrTy, i64Ty, i64Ty});
     emitForward("tsfg_rt_set_has", 46, i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty});
     emitForward("tsfg_rt_set_delete", 47, i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty});
-    emitForward("tsfg_rt_global_get", 49, sysvPairTy, {ptrTy, i32Ty});
-    emitForward("tsfg_rt_global_set", 50, voidTy, {ptrTy, i32Ty, i64Ty, i64Ty});
+    emitGlobalOffsetForward("tsfg_rt_global_get", 49, sysvPairTy, {ptrTy, i32Ty}, 1);
+    emitGlobalOffsetForward("tsfg_rt_global_set", 50, voidTy, {ptrTy, i32Ty, i64Ty, i64Ty}, 1);
     emitForward("tsfg_rt_span_get_unchecked", 83, sysvPairTy, {ptrTy, ptrTy, i32Ty});
     emitForward("tsfg_rt_span_set_unchecked", 84, voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty});
   }
@@ -635,6 +713,17 @@ bool emitNativeSharedLibShimObj(const HirProgram &prog, const AotEntryEmitOption
   auto *fnBoot = decl("tsfg_aot_bootstrap", i32Ty, {ptrTy});
   auto *fnGetTrap = decl("tsfg_rt_get_trap", i32Ty, {ptrTy});
   auto *fnHasExc = decl("tsfg_rt_has_exc", i32Ty, {ptrTy});
+  llvm::Function *fnLoadModEx = nullptr;
+  llvm::GlobalVariable *gvCompanionBc = nullptr;
+  if (!opts.companionBytecode.empty()) {
+    fnLoadModEx = decl("tsfg_engine_load_module_ex", ptrTy, {ptrTy, ptrTy, i64Ty, i32Ty});
+    auto *bcData = llvm::ConstantDataArray::get(
+        ctx, llvm::ArrayRef<uint8_t>(opts.companionBytecode.data(), opts.companionBytecode.size()));
+    gvCompanionBc = new llvm::GlobalVariable(
+        mod, bcData->getType(), /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+        bcData, "g_tsfg_companion_tbc");
+    gvCompanionBc->setAlignment(llvm::Align(8));
+  }
 
   emitMetadataExports(ctx, mod, isWin64, prog);
 
@@ -651,6 +740,10 @@ bool emitNativeSharedLibShimObj(const HirProgram &prog, const AotEntryEmitOption
     b.CreateCondBr(b.CreateICmpNE(eng, cNull()), okB, retB);
     b.SetInsertPoint(okB);
     b.CreateCall(fnReset, {eng, cI64(100000ULL), cI32(64)});
+    if (fnLoadModEx && gvCompanionBc) {
+      b.CreateCall(fnLoadModEx, {eng, gvCompanionBc, cI64(opts.companionBytecode.size()),
+                                 cI32(static_cast<int64_t>(1u << 30))});
+    }
     b.CreateCall(fnBoot, {eng});
     b.CreateBr(retB);
     b.SetInsertPoint(retB);

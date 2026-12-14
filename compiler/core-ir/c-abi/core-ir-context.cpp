@@ -6,6 +6,7 @@
 #include "unified-spirv.h"
 #include "unified-verify.h"
 #include "llvm/ADT/StringRef.h"
+#include <set>
 #include <sstream>
 
 namespace {
@@ -22,17 +23,28 @@ std::string normalizeTriple(const char *raw) {
   return s.str();
 }
 
-std::vector<std::string> splitCsv(const char *raw) {
-  std::vector<std::string> out;
-  if (!raw || raw[0] == '\0') return out;
+void parseEmitFilterDirectives(const char *raw,
+                               std::vector<std::string> &emitOnlyOut,
+                               std::vector<std::string> &vmPkgPrefixesOut,
+                               std::set<std::string> &vmConcreteFnsOut) {
+  if (!raw || raw[0] == '\0') return;
   llvm::StringRef rem(raw);
   while (!rem.empty()) {
     auto [head, tail] = rem.split(',');
     llvm::StringRef tok = head.trim();
-    if (!tok.empty()) out.push_back(tok.str());
+    if (!tok.empty()) {
+      if (tok.starts_with("@vm-pkg:")) {
+        llvm::StringRef pfx = tok.drop_front(8).trim();
+        if (!pfx.empty()) vmPkgPrefixesOut.push_back(pfx.str());
+      } else if (tok.starts_with("@vm-fn:")) {
+        llvm::StringRef entry = tok.drop_front(7).trim();
+        if (!entry.empty()) vmConcreteFnsOut.insert(entry.str());
+      } else {
+        emitOnlyOut.push_back(tok.str());
+      }
+    }
     rem = tail;
   }
-  return out;
 }
 
 } // namespace
@@ -98,9 +110,17 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
   const int optLevel = (flags & TSFG_EMIT_RELEASE_O2) ? 2 : 0;
   const std::string targetTriple = normalizeTriple(opts.target_triple);
   const std::string targetIsa = (flags & TSFG_EMIT_ISA_AVX2) ? "avx2" : "x86-64-v2";
-  const std::vector<std::string> emitOnly = splitCsv(opts.emit_only_fn_ids);
 
-  if (wantBytecode || wantTmeta) {
+  std::vector<std::string> emitOnly;
+  std::vector<std::string> vmTierPrefixes;
+  std::set<std::string> vmTierConcreteFns;
+  parseEmitFilterDirectives(opts.emit_only_fn_ids, emitOnly, vmTierPrefixes, vmTierConcreteFns);
+
+  const bool hasVmTier = programHasVmTierFunctions(prog, vmTierPrefixes, vmTierConcreteFns);
+  const bool needCompanionBytecode = wantAotEntry && emitOnly.empty() && hasVmTier;
+  std::vector<uint8_t> companionBc;
+
+  if (wantBytecode || wantTmeta || needCompanionBytecode) {
     BytecodeEmitOptions bcOpts;
     bcOpts.wireVersion = (opts.bytecode_version == 2) ? 2u : 3u;
     bcOpts.codeVersion = (opts.code_version == 0) ? 1ULL : static_cast<uint64_t>(opts.code_version);
@@ -113,6 +133,9 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     if (!emitUnifiedBytecode(prog, effects, bcOpts, bcRes, bcErr)) {
       outRes.errorUtf8 = std::move(bcErr);
       return TSFG_CORE_IR_ERR_EMIT;
+    }
+    if (needCompanionBytecode) {
+      companionBc = bcRes.bytes;
     }
     if (wantBytecode) {
       outRes.bytecode = std::move(bcRes.bytes);
@@ -137,6 +160,8 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       aotOpts.optLevel = optLevel;
       aotOpts.useHotCalls = useHotCalls;
       aotOpts.emitOnlyFnIds = emitOnly;
+      aotOpts.vmTierPackagePrefixes = vmTierPrefixes;
+      aotOpts.vmTierConcreteFns = vmTierConcreteFns;
 
       AotEmitResult aotRes;
       std::string aotErr;
@@ -186,6 +211,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     entryOpts.defaultEntry =
         (opts.entry_export_name && opts.entry_export_name[0] != '\0') ? opts.entry_export_name : "main";
     entryOpts.emitOnlyFnIds = emitOnly;
+    entryOpts.companionBytecode = std::move(companionBc);
 
     std::string entryErr;
     if (!cabi::emitNativeAotEntryObj(prog, entryOpts, outRes.aotEntryObj, entryErr)) {

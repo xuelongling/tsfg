@@ -90,6 +90,7 @@ struct ExeEntryBuilder {
   // Declared C & runtime functions
   llvm::Function *fnEngineCreate = nullptr;
   llvm::Function *fnEngineDestroy = nullptr;
+  llvm::Function *fnLoadModuleEx = nullptr;
   llvm::Function *fnResetCall = nullptr;
   llvm::Function *fnGetFuel = nullptr;
   llvm::Function *fnGetTrap = nullptr;
@@ -184,6 +185,7 @@ struct ExeEntryBuilder {
   void declareExterns() {
     fnEngineCreate = declFn("tsfg_engine_create", ptrTy, {i64Ty, i64Ty, i32Ty});
     fnEngineDestroy = declFn("tsfg_engine_destroy", voidTy, {ptrTy});
+    fnLoadModuleEx = declFn("tsfg_engine_load_module_ex", ptrTy, {ptrTy, ptrTy, i64Ty, i32Ty});
     fnResetCall = declFn("tsfg_rt_reset_call", voidTy, {ptrTy, i64Ty, i32Ty});
     fnGetFuel = declFn("tsfg_rt_get_fuel", i64Ty, {ptrTy});
     fnGetTrap = declFn("tsfg_rt_get_trap", i32Ty, {ptrTy});
@@ -592,7 +594,8 @@ struct ExeEntryBuilder {
     b.CreateRetVoid();
   }
 
-  void emitMainFn(const std::string &defaultEntry, const std::vector<ExportedHotEntry> &exports) {
+  void emitMainFn(const std::string &defaultEntry, const std::vector<ExportedHotEntry> &exports,
+                  const std::vector<uint8_t> &companionBytecode) {
     auto *hotFnTy = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, false);
     std::vector<std::pair<std::string, llvm::Function *>> exportFns;
     exportFns.reserve(exports.size());
@@ -752,8 +755,18 @@ struct ExeEntryBuilder {
     b.CreateStore(nextTokPhi, curTokPtr);
     b.CreateBr(csvCondB);
 
-    // Bootstrap module
+    // Bootstrap module (load embedded companion VM bytecode first if mixed-tier!)
     b.SetInsertPoint(csvDoneB);
+    if (!companionBytecode.empty()) {
+      auto *bcData = llvm::ConstantDataArray::get(
+          ctx, llvm::ArrayRef<uint8_t>(companionBytecode.data(), companionBytecode.size()));
+      auto *bcGv = new llvm::GlobalVariable(
+          mod, bcData->getType(), /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+          bcData, "g_tsfg_companion_tbc");
+      bcGv->setAlignment(llvm::Align(8));
+      b.CreateCall(fnLoadModuleEx, {eng, bcGv, cI64(companionBytecode.size()),
+                                    cI32(static_cast<int64_t>(1u << 30))});
+    }
     b.CreateCall(fnBootstrap, {eng});
     llvm::Value *btr = b.CreateCall(fnGetTrap, {eng});
     auto *bootTrapB = llvm::BasicBlock::Create(ctx, "boot_trap", mainFn);
@@ -1011,7 +1024,7 @@ bool emitNativeAotEntryObj(const HirProgram &prog, const AotEntryEmitOptions &op
   builder.emitBenchNowNsFn();
   builder.emitParseArgTokenFn();
   builder.emitPrintJsonStringFn();
-  builder.emitMainFn(opts.defaultEntry, exports);
+  builder.emitMainFn(opts.defaultEntry, exports, opts.companionBytecode);
 
   for (auto &f : mod) {
     if (f.isDeclaration()) continue;

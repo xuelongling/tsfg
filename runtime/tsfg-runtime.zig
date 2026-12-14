@@ -14,6 +14,9 @@ pub const hot_reload = @import("hot-reload.zig");
 pub const ecs = @import("ecs-jobs.zig");
 pub const gpu = @import("vulkan-gpu.zig");
 pub const profiler = @import("tsfg-profiler.zig");
+pub const module_globals = @import("cross-tier/module-globals.zig");
+pub const cross_tier = @import("cross-tier/registry.zig");
+pub const cross_tier_thunks = @import("cross-tier/thunks.zig");
 
 const c_eng = @import("c-abi/engine.zig");
 const c_coll = @import("c-abi/collections.zig");
@@ -324,10 +327,17 @@ pub export fn tsfg_rt_gc_safepoint(handle: ?*anyopaque) callconv(.c) void {
 // ----------------------------------------------------------------------------
 // Managed Objects (with Write Barriers)
 // ----------------------------------------------------------------------------
+/// High-bit tag in `type_id` passed by AOT codegen for `@value` / `struct_lit` / `tuple`
+/// allocations so `GcObject.kind == .value_box` matches VM `OP_NEW_OBJ` 100% identically.
+pub const VALUE_BOX_TYPE_ID_FLAG: u64 = @as(u64, 1) << 63;
+
 pub export fn tsfg_rt_alloc_obj(handle: ?*anyopaque, type_id: u64, scalar_fields: u32, ref_fields: u32) callconv(.c) ?*anyopaque {
     const eng = unwrapEngine(handle) orelse return null;
     if (eng.aot.trap_code != TRAP_NONE) return null;
-    const obj = eng.rt.gc.alloc(type_id, .class_instance, scalar_fields, ref_fields) catch {
+    const is_value_box = (type_id & VALUE_BOX_TYPE_ID_FLAG) != 0;
+    const clean_tid = type_id & ~VALUE_BOX_TYPE_ID_FLAG;
+    const kind: gc.ObjectKind = if (is_value_box) .value_box else .class_instance;
+    const obj = eng.rt.gc.alloc(clean_tid, kind, scalar_fields, ref_fields) catch {
         eng.aot.setTrap(TRAP_OOM);
         return null;
     };

@@ -21,6 +21,7 @@ struct AotEntryEmitOptions {
   int optLevel = 2;
   std::string defaultEntry = "main";
   std::vector<std::string> emitOnlyFnIds;
+  std::vector<uint8_t> companionBytecode;
 };
 
 // Ensure LLVM X86 TargetInfo/Target/TargetMC/AsmPrinter/AsmParser are initialized once safely.

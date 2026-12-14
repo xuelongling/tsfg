@@ -62,6 +62,12 @@ pub fn buildSingleTargetWithClients(
     const entry_fn = if (mf.get("entryFunction")) |v| (if (v == .string and v.string.len > 0) v.string else "main") else "main";
     const refl_mode: []const u8 = opts.reflection_mode orelse
         (if (mf.get("reflection")) |rv| (if (rv == .string) rv.string else "full") else "full");
+    const execution_tier = pkg_mod.parseManifestExecutionTier(mf) catch {
+        try ju.writeStderr(io, "r12-execution-tier-invalid: executionTier in tsfg.project.json must be \"aot\" or \"vm\"\n");
+        return error.InvalidManifest;
+    };
+    const eff_emit_tbc = if (execution_tier == .vm) true else emit_tbc;
+    const eff_emit_aot = if (execution_tier == .vm) false else emit_aot;
 
     var effect_policies = try pkg_tmeta.parseEffectPoliciesAlloc(allocator, mf);
     defer effect_policies.deinit(allocator);
@@ -134,8 +140,10 @@ pub fn buildSingleTargetWithClients(
         allocator,
         manifest_raw,
         refl_mode,
-        emit_tbc,
-        emit_aot,
+        execution_tier.asStr(),
+        deps_ctx.vm_tier_directives,
+        eff_emit_tbc,
+        eff_emit_aot,
         opts.target,
         eff_aot_mode,
         profile,
@@ -188,12 +196,12 @@ pub fn buildSingleTargetWithClients(
             cache_aot_file,
             cache_pdb_file,
             build_key,
-            emit_tbc,
-            emit_aot,
+            eff_emit_tbc,
+            eff_emit_aot,
             &artifacts,
         );
         if (cache_hit) {
-            single_pass_dual = emit_tbc and emit_aot;
+            single_pass_dual = eff_emit_tbc and eff_emit_aot;
         }
     }
 
@@ -237,11 +245,11 @@ pub fn buildSingleTargetWithClients(
         timings.hir_core_ir_ns = fe_res.hir_compile_ns;
 
         // 2. SINGLE Core IR pass: emit BOTH bytecode+tmeta AND AOT obj+entry in one call!
-        const need_tmeta = emit_tbc or effect_policies.ok.len > 0;
+        const need_tmeta = eff_emit_tbc or effect_policies.ok.len > 0;
         var emit_flags: u32 = 0;
-        if (emit_tbc) emit_flags |= core_mod.EmitFlags.BYTECODE;
+        if (eff_emit_tbc) emit_flags |= core_mod.EmitFlags.BYTECODE;
         if (need_tmeta) emit_flags |= core_mod.EmitFlags.TMETA;
-        if (emit_aot) {
+        if (eff_emit_aot) {
             emit_flags |= aot_mod.buildCoreIrEmitFlags(
                 opts.target,
                 eff_aot_mode,
@@ -251,7 +259,7 @@ pub fn buildSingleTargetWithClients(
                 false,
             );
         }
-        single_pass_dual = emit_tbc and emit_aot;
+        single_pass_dual = eff_emit_tbc and eff_emit_aot;
 
         const triple = aot_mod.targetToTriple(opts.target);
         const t_core = std.Io.Timestamp.now(io, .awake);
@@ -260,16 +268,17 @@ pub fn buildSingleTargetWithClients(
             .bytecode_version = 3,
             .target_triple = triple,
             .entry_export_name = entry_fn,
+            .emit_only_fn_ids = if (eff_emit_aot and deps_ctx.vm_tier_directives.len > 0) deps_ctx.vm_tier_directives else null,
         });
         defer core_out.deinit();
         const core_ns = ju.elapsedNs(t_core, io);
-        if (emit_aot) {
+        if (eff_emit_aot) {
             timings.mlir_llvm_codegen_ns = core_ns;
         } else {
             timings.bytecode_emit_ns = core_ns;
         }
 
-        if (core_out.status != 0 or (emit_tbc and core_out.bytecode.len == 0) or (emit_aot and core_out.aot_obj.len == 0)) {
+        if (core_out.status != 0 or (eff_emit_tbc and core_out.bytecode.len == 0) or (eff_emit_aot and core_out.aot_obj.len == 0)) {
             try ju.writeStderr(io, if (core_out.error_utf8.len > 0) core_out.error_utf8 else "tsfgc build: core-ir emit failed");
             try ju.writeStderr(io, "\n");
             return error.CoreIrEmitFailed;
@@ -284,7 +293,7 @@ pub fn buildSingleTargetWithClients(
             }
         }
 
-        if (emit_tbc) {
+        if (eff_emit_tbc) {
             const abi_env = try pkg_mod.buildCanonicalAbiEnvelopeAlloc(allocator, proj_name);
             artifacts.abi_bytes = abi_env.bytes;
             defer allocator.free(abi_env.abi_hash);
@@ -360,7 +369,7 @@ pub fn buildSingleTargetWithClients(
                 source_refs[si] = .{ .path = m.path, .content = m.content };
             }
 
-            const sealed = try pkg_mod.sealTpkgWithSourcesAlloc(
+            const sealed = try pkg_mod.sealTpkgFullAlloc(
                 allocator,
                 proj_name,
                 proj_ver,
@@ -373,6 +382,7 @@ pub fn buildSingleTargetWithClients(
                 artifacts.zig_bindings,
                 primary_norm,
                 source_refs,
+                execution_tier,
             );
             defer allocator.free(sealed.digest);
             artifacts.tpkg_bytes = sealed.bytes;
@@ -380,7 +390,7 @@ pub fn buildSingleTargetWithClients(
 
         var aot_sha: ?[]u8 = null;
         defer if (aot_sha) |s| allocator.free(s);
-        if (emit_aot) {
+        if (eff_emit_aot) {
             const aot_out = try ws_manifest.buildAotOutputPathAlloc(allocator, out_dir, proj_name, opts.target, eff_aot_mode);
             defer allocator.free(aot_out);
             var art = try aot_mod.linkAotFromCoreOutput(allocator, io, sdk, &core_out, .{
@@ -434,7 +444,7 @@ pub fn buildSingleTargetWithClients(
         if (dts_path) |p| allocator.free(p);
     }
 
-    if (emit_tbc) {
+    if (eff_emit_tbc) {
         const artifact_stem = try ws_manifest.sanitizeArtifactStemAlloc(allocator, proj_name);
         defer allocator.free(artifact_stem);
         abi_path = try std.fmt.allocPrint(allocator, "{s}/{s}.tsfgabi", .{ out_dir, artifact_stem });
@@ -452,7 +462,7 @@ pub fn buildSingleTargetWithClients(
         try ju.writeFileBytes(io, dts_path.?, artifacts.dts_text);
     }
 
-    if (cache_hit and emit_aot) {
+    if (cache_hit and eff_emit_aot) {
         aot_path = try ws_manifest.buildAotOutputPathAlloc(allocator, out_dir, proj_name, opts.target, eff_aot_mode);
         var need_write_aot = true;
         if (ju.readFileAlloc(allocator, io, aot_path.?, 128 * 1024 * 1024)) |existing| {
@@ -470,7 +480,7 @@ pub fn buildSingleTargetWithClients(
         }
     }
 
-    const output_digest = try ws_cache.computeOutputDigestAlloc(allocator, io, &artifacts, emit_tbc, aot_path);
+    const output_digest = try ws_cache.computeOutputDigestAlloc(allocator, io, &artifacts, eff_emit_tbc, aot_path);
     errdefer allocator.free(output_digest);
 
     timings.total_ns = ju.elapsedNs(t_total, io);
@@ -482,6 +492,7 @@ pub fn buildSingleTargetWithClients(
         .build_key = build_key,
         .output_digest = output_digest,
         .reflection_mode = try allocator.dupe(u8, refl_mode),
+        .execution_tier = try allocator.dupe(u8, execution_tier.asStr()),
         .cache_hit = cache_hit,
         .single_pass_dual_emit = single_pass_dual,
         .abi_path = abi_path,
@@ -668,6 +679,8 @@ pub fn runBuildOrWorkspaceCommand(
             try ju.appendJsonString(&summary, allocator, o.project_dir);
             try summary.appendSlice(allocator, ",\"buildKey\":");
             try ju.appendJsonString(&summary, allocator, o.build_key);
+            try summary.appendSlice(allocator, ",\"executionTier\":");
+            try ju.appendJsonString(&summary, allocator, o.execution_tier);
             try summary.print(allocator, ",\"cacheHit\":{s},\"skipped\":{s},\"singlePassDualEmit\":{s},\"outputDigest\":", .{
                 if (o.cache_hit) "true" else "false",
                 if (o.cache_hit) "true" else "false",

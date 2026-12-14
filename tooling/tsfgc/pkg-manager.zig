@@ -14,6 +14,31 @@ const pkg_deps = @import("pkg-deps.zig");
 const pkg_tmeta = @import("pkg-tmeta-policy.zig");
 const workspace_build = @import("workspace-build.zig");
 
+pub const ExecutionTier = enum {
+    aot,
+    vm,
+
+    pub fn asStr(self: ExecutionTier) []const u8 {
+        return switch (self) {
+            .aot => "aot",
+            .vm => "vm",
+        };
+    }
+
+    pub fn parse(raw: []const u8) ?ExecutionTier {
+        if (std.mem.eql(u8, raw, "aot")) return .aot;
+        if (std.mem.eql(u8, raw, "vm")) return .vm;
+        return null;
+    }
+};
+
+pub fn parseManifestExecutionTier(mf: std.json.ObjectMap) error{InvalidExecutionTier}!ExecutionTier {
+    const raw = mf.get("executionTier") orelse return .aot;
+    if (raw == .null) return .aot;
+    if (raw != .string) return error.InvalidExecutionTier;
+    return ExecutionTier.parse(raw.string) orelse error.InvalidExecutionTier;
+}
+
 pub const LoadedTpkg = struct {
     allocator: std.mem.Allocator,
     name: []u8,
@@ -21,6 +46,7 @@ pub const LoadedTpkg = struct {
     abi_hash: []u8,
     contract_set_id: []u8,
     digest: []u8,
+    execution_tier: ExecutionTier = .aot,
     dts_declarations: []u8,
     zig_bindings: []u8,
     entry_module: []u8,
@@ -57,6 +83,7 @@ pub const ProjectDepsContext = struct {
     owned: [][]u8,
     dep_digests: [][]u8,
     dep_paths: [][]u8 = &.{},
+    vm_tier_directives: []u8 = &.{},
 
     pub fn deinit(self: *ProjectDepsContext) void {
         self.allocator.free(self.project_root);
@@ -66,6 +93,7 @@ pub const ProjectDepsContext = struct {
         self.allocator.free(self.dep_digests);
         for (self.dep_paths) |p| self.allocator.free(p);
         if (self.dep_paths.len > 0) self.allocator.free(self.dep_paths);
+        if (self.vm_tier_directives.len > 0) self.allocator.free(self.vm_tier_directives);
         self.allocator.free(self.virtual_files);
         self.* = undefined;
     }
@@ -113,6 +141,12 @@ pub fn loadAndVerifyTpkg(
     {
         return error.TpkgMalformed;
     }
+
+    const exec_tier: ExecutionTier = if (pay.get("executionTier")) |etv| blk: {
+        if (etv == .null) break :blk .aot;
+        if (etv != .string) return error.TpkgInvalidExecutionTier;
+        break :blk ExecutionTier.parse(etv.string) orelse return error.TpkgInvalidExecutionTier;
+    } else .aot;
 
     if (expected_contract_set) |ecs| {
         if (!std.mem.eql(u8, csid_v.string, ecs)) return error.TpkgContractSetMismatch;
@@ -174,6 +208,7 @@ pub fn loadAndVerifyTpkg(
         .abi_hash = try allocator.dupe(u8, abi_hash_v.string),
         .contract_set_id = try allocator.dupe(u8, csid_v.string),
         .digest = try allocator.dupe(u8, dig_v.string),
+        .execution_tier = exec_tier,
         .dts_declarations = try allocator.dupe(u8, dts_s),
         .zig_bindings = try allocator.dupe(u8, zig_s),
         .entry_module = try allocator.dupe(u8, entry_s),
@@ -200,6 +235,8 @@ pub fn inspectTpkgAlloc(
     try ju.appendJsonString(&out, allocator, pkg.name);
     try out.appendSlice(allocator, ",\"version\":");
     try ju.appendJsonString(&out, allocator, pkg.version);
+    try out.appendSlice(allocator, ",\"executionTier\":");
+    try ju.appendJsonString(&out, allocator, pkg.execution_tier.asStr());
     try out.appendSlice(allocator, ",\"abiHash\":");
     try ju.appendJsonString(&out, allocator, pkg.abi_hash);
     try out.appendSlice(allocator, ",\"contractSetId\":");
@@ -236,7 +273,7 @@ pub fn sealTpkgAlloc(
     dts_declarations: []const u8,
     zig_bindings: []const u8,
 ) !SealedTpkg {
-    return sealTpkgWithSourcesAlloc(
+    return sealTpkgFullAlloc(
         allocator,
         name,
         version,
@@ -249,6 +286,7 @@ pub fn sealTpkgAlloc(
         zig_bindings,
         "",
         &.{},
+        .aot,
     );
 }
 
@@ -265,6 +303,38 @@ pub fn sealTpkgWithSourcesAlloc(
     zig_bindings: []const u8,
     entry_module: []const u8,
     source_modules: []const pkg_deps.SourceModuleRef,
+) !SealedTpkg {
+    return sealTpkgFullAlloc(
+        allocator,
+        name,
+        version,
+        abi_hash,
+        abi_bytes,
+        tmeta_bytes,
+        bytecode_bytes,
+        exports,
+        dts_declarations,
+        zig_bindings,
+        entry_module,
+        source_modules,
+        .aot,
+    );
+}
+
+pub fn sealTpkgFullAlloc(
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    version: []const u8,
+    abi_hash: []const u8,
+    abi_bytes: []const u8,
+    tmeta_bytes: []const u8,
+    bytecode_bytes: []const u8,
+    exports: []const []const u8,
+    dts_declarations: []const u8,
+    zig_bindings: []const u8,
+    entry_module: []const u8,
+    source_modules: []const pkg_deps.SourceModuleRef,
+    execution_tier: ExecutionTier,
 ) !SealedTpkg {
     const abi_b64 = try ju.base64EncodeAlloc(allocator, abi_bytes);
     defer allocator.free(abi_b64);
@@ -311,6 +381,8 @@ pub fn sealTpkgWithSourcesAlloc(
         try pay.appendSlice(allocator, ",\"entryModule\":");
         try ju.appendJsonString(&pay, allocator, entry_module);
     }
+    try pay.appendSlice(allocator, ",\"executionTier\":");
+    try ju.appendJsonString(&pay, allocator, execution_tier.asStr());
     try pay.appendSlice(allocator, ",\"exportEffects\":{},\"exports\":[");
     for (sorted_exports, 0..) |e, i| {
         if (i > 0) try pay.append(allocator, ',');
@@ -421,6 +493,25 @@ pub fn findExportedFnHeaderInSource(src: []const u8, fn_name: []const u8) ?[]con
     return null;
 }
 
+fn appendVmTierDirectivesForDep(
+    allocator: std.mem.Allocator,
+    dep_name: []const u8,
+    bc_bytes: []const u8,
+    out: *std.ArrayListUnmanaged(u8),
+) !void {
+    if (out.items.len > 0) try out.append(allocator, ',');
+    try out.print(allocator, "@vm-pkg:/node_modules/{s}/", .{dep_name});
+
+    var mod = rt.bytecode.verifyAndPredecode(allocator, bc_bytes, null) catch return;
+    defer mod.deinit();
+    for (mod.functions) |f| {
+        if (f.name.len == 0) continue;
+        // Skip commas in synthetic names to keep CSV directive framing unambiguous.
+        if (std.mem.indexOfScalar(u8, f.name, ',') != null) continue;
+        try out.print(allocator, ",@vm-fn:/node_modules/{s}/:{s}", .{ dep_name, f.name });
+    }
+}
+
 fn loadSingleProjectDep(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -434,6 +525,7 @@ fn loadSingleProjectDep(
     dep_paths: *std.ArrayListUnmanaged([]u8),
     dep_owned: *std.ArrayListUnmanaged([]u8),
     dep_files: *std.ArrayListUnmanaged(fe_mod.VirtualFile),
+    vm_directives: *std.ArrayListUnmanaged(u8),
 ) !bool {
     const dep_path = blk: {
         if (workspace_overrides) |ov| {
@@ -477,6 +569,9 @@ fn loadSingleProjectDep(
 
     try dep_digests.append(allocator, try allocator.dupe(u8, loaded.digest));
     try dep_paths.append(allocator, try allocator.dupe(u8, dep_path));
+    if (loaded.execution_tier == .vm) {
+        try appendVmTierDirectivesForDep(allocator, dep_name, loaded.bytecode, vm_directives);
+    }
     try pkg_deps.mountTpkgVirtualFiles(
         allocator,
         dep_name,
@@ -523,6 +618,8 @@ pub fn loadProjectDepsFromManifestWithOverrides(
         for (dep_paths.items) |p| allocator.free(p);
         dep_paths.deinit(allocator);
     }
+    var vm_directives: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer vm_directives.deinit(allocator);
     var mounted = std.StringHashMapUnmanaged(void).empty;
     defer mounted.deinit(allocator);
     var loaded_names = std.StringHashMapUnmanaged(void).empty;
@@ -555,6 +652,7 @@ pub fn loadProjectDepsFromManifestWithOverrides(
                     &dep_paths,
                     &dep_owned,
                     &dep_files,
+                    &vm_directives,
                 );
                 if (!ok) return error.ProjectDepFailed;
                 try loaded_names.put(allocator, dep_name, {});
@@ -599,6 +697,7 @@ pub fn loadProjectDepsFromManifestWithOverrides(
                     &dep_paths,
                     &dep_owned,
                     &dep_files,
+                    &vm_directives,
                 );
                 if (!ok) return error.ProjectDepFailed;
                 try loaded_names.put(allocator, name_v.string, {});
@@ -634,6 +733,7 @@ pub fn loadProjectDepsFromManifestWithOverrides(
                 &dep_paths,
                 &dep_owned,
                 &dep_files,
+                &vm_directives,
             );
             if (!ok) return error.ProjectDepFailed;
         }
@@ -646,6 +746,7 @@ pub fn loadProjectDepsFromManifestWithOverrides(
         .owned = try dep_owned.toOwnedSlice(allocator),
         .dep_digests = try dep_digests.toOwnedSlice(allocator),
         .dep_paths = try dep_paths.toOwnedSlice(allocator),
+        .vm_tier_directives = try vm_directives.toOwnedSlice(allocator),
     };
 }
 

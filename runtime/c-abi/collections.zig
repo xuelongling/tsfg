@@ -833,56 +833,53 @@ pub fn set_clear(handle: ?*anyopaque, set_raw: ?*anyopaque) void {
 
 pub fn global_get(handle: ?*anyopaque, slot: u32) TsfgVal {
     const eng = unwrapEngine(handle) orelse return TsfgVal.undef();
-    if (eng.hot.attached_vm) |vm_inst| {
-        if (slot < vm_inst.globals.len) {
-            if (slot >= vm_inst.global_init.len or !vm_inst.global_init[slot]) {
-                eng.aot.setTrap(TRAP_TDZ);
-                return TsfgVal.undef();
+    const d = engine.ModuleGlobalTable.decodeSlot(slot);
+    if (d.block_idx == 0) {
+        if (eng.hot.attached_vm) |vm_inst| {
+            if (vm_inst.shared_globals) |sg| {
+                return sg.get(d.local_slot) orelse {
+                    eng.aot.setTrap(TRAP_TDZ);
+                    return TsfgVal.undef();
+                };
             }
-            return vm_inst.globals[slot].toTsfgVal();
+            if (d.local_slot < vm_inst.globals.len) {
+                if (d.local_slot >= vm_inst.global_init.len or !vm_inst.global_init[d.local_slot]) {
+                    eng.aot.setTrap(TRAP_TDZ);
+                    return TsfgVal.undef();
+                }
+                return vm_inst.globals[d.local_slot].toTsfgVal();
+            }
+            eng.aot.setTrap(TRAP_TDZ);
+            return TsfgVal.undef();
         }
+    }
+    return eng.cross_tier.globals.getEncoded(slot) orelse {
         eng.aot.setTrap(TRAP_TDZ);
         return TsfgVal.undef();
-    }
-    if (slot >= eng.aot.global_init.items.len or !eng.aot.global_init.items[slot]) {
-        eng.aot.setTrap(TRAP_TDZ);
-        return TsfgVal.undef();
-    }
-    if (slot >= eng.aot.globals.items.len) {
-        eng.aot.setTrap(TRAP_TDZ);
-        return TsfgVal.undef();
-    }
-    return eng.aot.globals.items[slot];
+    };
 }
 
 pub fn global_set(handle: ?*anyopaque, slot: u32, val: TsfgVal) void {
     const eng = unwrapEngine(handle) orelse return;
-    if (eng.hot.attached_vm) |vm_inst| {
-        if (slot < vm_inst.globals.len) {
-            vm_inst.globals[slot] = vm.TypedVal.fromTsfgVal(val);
-            vm_inst.global_init[slot] = true;
+    const d = engine.ModuleGlobalTable.decodeSlot(slot);
+    if (d.block_idx == 0) {
+        if (eng.hot.attached_vm) |vm_inst| {
+            if (vm_inst.shared_globals) |sg| {
+                sg.set(eng.allocator, d.local_slot, val) catch {
+                    eng.aot.setTrap(TRAP_OOM);
+                };
+                return;
+            }
+            if (d.local_slot < vm_inst.globals.len) {
+                vm_inst.globals[d.local_slot] = vm.TypedVal.fromTsfgVal(val);
+                vm_inst.global_init[d.local_slot] = true;
+            }
+            return;
         }
-        return;
     }
-    const needed: usize = @as(usize, slot) + 1;
-    if (needed > eng.aot.globals.items.len) {
-        const old_len = eng.aot.globals.items.len;
-        eng.aot.globals.resize(eng.allocator, needed) catch {
-            eng.aot.setTrap(TRAP_OOM);
-            return;
-        };
-        @memset(eng.aot.globals.items[old_len..needed], TsfgVal.undef());
-    }
-    if (needed > eng.aot.global_init.items.len) {
-        const old_init = eng.aot.global_init.items.len;
-        eng.aot.global_init.resize(eng.allocator, needed) catch {
-            eng.aot.setTrap(TRAP_OOM);
-            return;
-        };
-        @memset(eng.aot.global_init.items[old_init..needed], false);
-    }
-    eng.aot.globals.items[slot] = val;
-    eng.aot.global_init.items[slot] = true;
+    eng.cross_tier.globals.setEncoded(slot, val) catch {
+        eng.aot.setTrap(TRAP_OOM);
+    };
 }
 
 // ----------------------------------------------------------------------------

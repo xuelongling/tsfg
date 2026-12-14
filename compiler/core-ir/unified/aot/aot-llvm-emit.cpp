@@ -93,11 +93,12 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
     }
     mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{cI32(0)});
 
-    // 2. Emit stable `TsfgHotNativeFn` aliases (`tsfg_hot_<exportName>`) for emitted exported CPU functions!
+    // 2. Emit stable `TsfgHotNativeFn` aliases (`tsfg_hot_<exportName>`) for emitted & VM-stub exported CPU functions!
     for (const auto &[expName, targetId] : prog.exports) {
       auto fit = prog.fnIndexById.find(targetId);
       if (fit == prog.fnIndexById.end()) continue;
-      if (!shouldEmitFn(static_cast<uint32_t>(fit->second))) continue;
+      const uint32_t fidx = static_cast<uint32_t>(fit->second);
+      if (!shouldEmitFn(fidx) && !(isVmTierFn(fidx) && !isPartialEmit)) continue;
       auto it = fnSymById.find(targetId);
       if (it == fnSymById.end()) continue;
       std::string aliasSym = "tsfg_hot_" + sanitizeSym(expName);
@@ -200,11 +201,19 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   emitStrictEqHelper();
   emitValToStringHelper();
 
-  // Lower every selected non-GPU function to MLIR while preserving frozen module fn_id & global slots.
+  // Lower every AOT-tier non-GPU function to MLIR while emitting thin cross-tier call stubs
+  // for `@interpreted` / `"vm"`-package functions (which execute in the companion VM module).
   for (size_t i = 0; i < prog.functions.size(); ++i) {
-    if (!shouldEmitFn(static_cast<uint32_t>(i))) continue;
+    const uint32_t fidx = static_cast<uint32_t>(i);
+    if (isVmTierFn(fidx)) {
+      if (!isPartialEmit) {
+        emitVmTierCrossStub(fidx);
+      }
+      continue;
+    }
+    if (!shouldEmitFn(fidx)) continue;
     const auto &hf = prog.functions[i];
-    FnLowerer fl(*this, hf, static_cast<uint32_t>(i));
+    FnLowerer fl(*this, hf, fidx);
     if (!fl.build() || !error.empty()) {
       if (error.empty()) error = "[unified-mlir-build] failed lowering function '" + hf.name + "'";
       return false;
@@ -235,17 +244,28 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   // Build metadata table for drivers/callers.
   llvm::json::Array emittedFnIndices;
   llvm::json::Array emittedFnIds;
+  llvm::json::Array interpretedFnIndices;
+  llvm::json::Array interpretedFnIds;
   for (size_t i = 0; i < prog.functions.size(); ++i) {
-    if (!shouldEmitFn(static_cast<uint32_t>(i))) continue;
+    const uint32_t fidx = static_cast<uint32_t>(i);
+    if (isVmTierFn(fidx)) {
+      interpretedFnIndices.push_back(static_cast<int64_t>(i));
+      interpretedFnIds.push_back(prog.functions[i].id);
+      continue;
+    }
+    if (!shouldEmitFn(fidx)) continue;
     emittedFnIndices.push_back(static_cast<int64_t>(i));
     emittedFnIds.push_back(prog.functions[i].id);
   }
+  const bool hasMixedTier = !interpretedFnIndices.empty();
   llvm::json::Object exportsObj;
   for (const auto &[expName, targetId] : prog.exports) {
     auto fit = prog.fnIndexById.find(targetId);
     if (fit == prog.fnIndexById.end()) continue;
     const auto &hf = prog.functions[fit->second];
     if (hf.kind == "gpu_kernel") continue;
+    const uint32_t fidx = static_cast<uint32_t>(fit->second);
+    const bool vmTier = isVmTierFn(fidx);
     llvm::json::Array pTypes;
     for (const auto &p : hf.params) pTypes.push_back(p.type);
     exportsObj[expName] = llvm::json::Object{
@@ -253,7 +273,8 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
         {"functionId", hf.id},
         {"sym", fnSymById[hf.id]},
         {"hotSym", "tsfg_hot_" + sanitizeSym(expName)},
-        {"emitted", shouldEmitFn(static_cast<uint32_t>(fit->second))},
+        {"emitted", shouldEmitFn(fidx) || (vmTier && !isPartialEmit)},
+        {"tier", vmTier ? "vm" : "aot"},
         {"paramCount", static_cast<int64_t>(hf.params.size())},
         {"paramTypes", std::move(pTypes)},
         {"returnType", hf.returnType},
@@ -267,7 +288,8 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     auto fit = prog.fnIndexById.find(initId);
     if (fit == prog.fnIndexById.end()) continue;
     if (prog.functions[fit->second].body.empty()) continue;
-    if (!shouldEmitFn(static_cast<uint32_t>(fit->second))) continue;
+    const uint32_t fidx = static_cast<uint32_t>(fit->second);
+    if (!shouldEmitFn(fidx) && !(isVmTierFn(fidx) && !isPartialEmit)) continue;
     auto sit = fnSymById.find(initId);
     if (sit != fnSymById.end()) initFnSyms.push_back(sit->second);
   }
@@ -281,9 +303,12 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
       {"staticSchemaHash", prog.staticSchemaHash},
       {"globalCount", static_cast<int64_t>(totalGlobals)},
       {"partialEmit", isPartialEmit},
+      {"mixedTier", hasMixedTier},
       {"totalFunctionCount", static_cast<int64_t>(prog.functions.size())},
       {"emittedFnIndices", std::move(emittedFnIndices)},
       {"emittedFnIds", std::move(emittedFnIds)},
+      {"interpretedFnIndices", std::move(interpretedFnIndices)},
+      {"interpretedFnIds", std::move(interpretedFnIds)},
       {"initFnSyms", std::move(initFnSyms)},
       {"exports", std::move(exportsObj)},
   };

@@ -15,7 +15,14 @@ const host_types = @import("../core/host-types.zig");
 const host_alloc = @import("../core/host-allocator.zig");
 const job_disp = @import("../ecs/job-dispatcher.zig");
 const host_delegation_abi = @import("host-delegation-abi.zig");
+const cross_tier_globals = @import("../cross-tier/module-globals.zig");
+const cross_tier_reg = @import("../cross-tier/registry.zig");
+const cross_tier_thunks = @import("../cross-tier/thunks.zig");
 
+pub const CrossTierRegistry = cross_tier_reg.CrossTierRegistry;
+pub const CrossTierFnCell = cross_tier_reg.CrossTierFnCell;
+pub const ModuleGlobalBlock = cross_tier_globals.ModuleGlobalBlock;
+pub const ModuleGlobalTable = cross_tier_globals.ModuleGlobalTable;
 pub const ABI_VERSION: u32 = 1;
 pub const DEFAULT_INITIAL_SCHEMA = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 pub const TsfgVal = core_rt.TsfgVal;
@@ -105,16 +112,11 @@ pub const AotExecState = struct {
     last_trap_frames: [TSFG_MAX_TRAP_FRAMES]StoredTrapFrame = [_]StoredTrapFrame{.{}} ** TSFG_MAX_TRAP_FRAMES,
     active_fn_buf: [128]u8 = [_]u8{0} ** 128,
     active_fn_len: usize = 0,
-    globals: std.ArrayListUnmanaged(TsfgVal) = .empty,
-    global_init: std.ArrayListUnmanaged(bool) = .empty,
-    hot_native_cells: std.AutoHashMapUnmanaged(u32, TsfgHotNativeFn) = .empty,
-    next_dynamic_hot_id: u32 = 0x1000_0000,
     hook_attached: bool = false,
 
     pub fn deinit(self: *AotExecState, allocator: std.mem.Allocator) void {
-        self.globals.deinit(allocator);
-        self.global_init.deinit(allocator);
-        self.hot_native_cells.deinit(allocator);
+        _ = self;
+        _ = allocator;
     }
 
     pub fn clearLastTrapInfo(self: *AotExecState) void {
@@ -191,7 +193,6 @@ pub const AotExecState = struct {
 
     pub fn visitRoots(ctx: *anyopaque, updater: *const fn (*gc.GenGc, *?*gc.GcObject) gc.GcError!void, gc_inst: *gc.GenGc) gc.GcError!void {
         const self: *AotExecState = @ptrCast(@alignCast(ctx));
-        try visitTsfgValSlice(self.globals.items, updater, gc_inst);
         if (self.has_exc) {
             try visitTsfgValSlice(@as(*[1]TsfgVal, &self.exc_val), updater, gc_inst);
         }
@@ -216,6 +217,7 @@ pub const TsfgEngine = struct {
     arena_bytes: usize = 65536,
     rt: *core_rt.R06Runtime,
     hot: hot_reload.HotReloadRuntime,
+    cross_tier: CrossTierRegistry,
     aot: AotExecState = .{},
     world: ecs.EcsWorld,
     dynamic_world: ecs.DynamicEcsWorld,
@@ -245,6 +247,9 @@ pub const TsfgEngine = struct {
         var hot = try hot_reload.HotReloadRuntime.init(allocator, rt, initial_schema_hash, &.{});
         errdefer hot.deinit();
 
+        var ct = try CrossTierRegistry.init(allocator);
+        errdefer ct.deinit(null);
+
         eng.* = .{
             .allocator = allocator,
             .base_allocator = allocator,
@@ -252,6 +257,7 @@ pub const TsfgEngine = struct {
             .arena_bytes = arena_bytes,
             .rt = rt,
             .hot = hot,
+            .cross_tier = ct,
             .aot = .{},
             .world = ecs.EcsWorld.init(allocator),
             .dynamic_world = ecs.DynamicEcsWorld.init(allocator),
@@ -265,6 +271,7 @@ pub const TsfgEngine = struct {
         eng.hot.setEngineHandle(eng);
         eng.hot.setHostApi(&rt_facade.HOST_API_TABLE);
         eng.hot.setAotCurDepthPtr(&eng.aot.cur_depth);
+        try eng.cross_tier.attachGcHooks(&eng.rt.gc);
         try eng.rt.gc.registerHandleHook(.{ .ctx = &eng.aot, .visit_fn = &AotExecState.visitRoots });
         eng.aot.hook_attached = true;
         return eng;
@@ -321,6 +328,7 @@ pub const TsfgEngine = struct {
         self.aot.deinit(alloc);
         self.aot = .{};
         self.hot.detachVmInstance();
+        self.cross_tier.deinit(&self.rt.gc);
         for (self.vm_instances.items) |inst| inst.destroy();
         self.vm_instances.deinit(alloc);
         self.vm_instances = .empty;
@@ -362,10 +370,16 @@ pub const TsfgEngine = struct {
         self.rt.trace.setEnabled(enabled);
     }
 
+    fn vmEngineDispatchVersionHook(ctx: *anyopaque) u64 {
+        const eng: *TsfgEngine = @ptrCast(@alignCast(ctx));
+        return eng.cross_tier.generation;
+    }
+
     pub fn attachVmHooks(self: *TsfgEngine, inst: *vm.VmInstance) void {
         inst.hot_dispatch_hook = .{
             .ctx = self,
             .dispatch_fn = &loader_abi.vmEngineHotDispatchHook,
+            .version_fn = &vmEngineDispatchVersionHook,
             .register_bc_closure_fn = &loader_abi.vmEngineRegisterBcClosure,
         };
         inst.host_fn_hook = .{ .ctx = self, .call_fn = &vmEngineHostFnHook };
@@ -628,155 +642,18 @@ pub fn getLastTrapInfo(handle: ?*anyopaque, out_info: ?*TsfgTrapInfo) bool {
     return true;
 }
 
-fn visitTsfgValSlice(slice: []TsfgVal, updater: *const fn (*gc.GenGc, *?*gc.GcObject) gc.GcError!void, gc_inst: *gc.GenGc) gc.GcError!void {
-    for (slice) |*av| {
-        if (av.isManaged()) {
-            var ptr = av.asGcPtr();
-            if (ptr != null) {
-                try updater(gc_inst, &ptr);
-                av.* = av.withGcPtr(ptr);
-            }
-        }
-    }
-}
+pub const visitTsfgValSlice = cross_tier_thunks.visitTsfgValSlice;
+pub const LocalRootSliceHook = cross_tier_thunks.LocalRootSliceHook;
+pub const RootedArgs = cross_tier_thunks.RootedArgs;
 
-const LocalRootSliceHook = struct {
-    env_ptr: ?*?*gc.GcObject = null,
-    slice: []TsfgVal = &.{},
-
-    fn visit(ctx: *anyopaque, updater: *const fn (*gc.GenGc, *?*gc.GcObject) gc.GcError!void, gc_inst: *gc.GenGc) gc.GcError!void {
-        const h: *@This() = @ptrCast(@alignCast(ctx));
-        if (h.env_ptr) |ep| {
-            if (ep.* != null) try updater(gc_inst, ep);
-        }
-        try visitTsfgValSlice(h.slice, updater, gc_inst);
-    }
-};
-
-pub const RootedArgs = struct {
-    stack_buf: [64]TsfgVal = undefined,
-    heap_buf: ?[]TsfgVal = null,
-    env_slot: ?*gc.GcObject = null,
-    hook: LocalRootSliceHook = .{},
-    hooked: bool = false,
-    ptr: ?[*]const TsfgVal = null,
-
-    fn allocBuf(self: *RootedArgs, eng: *TsfgEngine, n: usize) ?[]TsfgVal {
-        if (n <= self.stack_buf.len) return self.stack_buf[0..n];
-        const ha = eng.allocator.alloc(TsfgVal, n) catch return null;
-        self.heap_buf = ha;
-        return ha;
-    }
-
-    fn attach(self: *RootedArgs, eng: *TsfgEngine, slice: []TsfgVal) void {
-        self.hook = .{ .env_ptr = if (self.env_slot != null) &self.env_slot else null, .slice = slice };
-        self.hooked = blk: {
-            eng.rt.gc.registerHandleHook(.{ .ctx = &self.hook, .visit_fn = &LocalRootSliceHook.visit }) catch break :blk false;
-            break :blk true;
-        };
-    }
-
-    pub fn prepareRaw(self: *RootedArgs, eng: *TsfgEngine, args_ptr: ?[*]const TsfgVal, argc: u32) bool {
-        const n: usize = @intCast(argc);
-        self.ptr = args_ptr;
-        var has_managed = false;
-        if (n > 0 and args_ptr != null) {
-            for (0..n) |i| {
-                if (args_ptr.?[i].isManaged()) {
-                    has_managed = true;
-                    break;
-                }
-            }
-        }
-        if (!has_managed) return true;
-        const slice = self.allocBuf(eng, n) orelse return false;
-        for (0..n) |i| slice[i] = args_ptr.?[i];
-        self.attach(eng, slice);
-        self.ptr = slice.ptr;
-        return true;
-    }
-
-    pub fn prepareTyped(self: *RootedArgs, eng: *TsfgEngine, env_obj: ?*gc.GcObject, args: []const vm.TypedVal) bool {
-        const slice = self.allocBuf(eng, args.len) orelse return false;
-        var has_managed = (env_obj != null);
-        for (args, 0..) |a, i| {
-            slice[i] = a.toTsfgVal();
-            if (slice[i].isManaged()) has_managed = true;
-        }
-        self.env_slot = env_obj;
-        if (has_managed) self.attach(eng, slice);
-        self.ptr = if (slice.len > 0) slice.ptr else null;
-        return true;
-    }
-
-    pub fn deinit(self: *RootedArgs, eng: *TsfgEngine) void {
-        if (self.hooked) eng.rt.gc.unregisterHandleHook(&self.hook);
-        if (self.heap_buf) |ha| eng.allocator.free(ha);
-    }
-};
-
-pub fn invokeEngineNativeFn(eng: *TsfgEngine, vm_inst: *vm.VmInstance, native_fn: TsfgHotNativeFn, env_obj: ?*gc.GcObject, args: []const vm.TypedVal) vm.HotDispatchResult {
-    if (vm_inst.depth >= vm_inst.limits.call_depth) {
-        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-depth" };
-    }
-    const rem_depth = vm_inst.limits.call_depth -| vm_inst.depth;
-    if (rem_depth == 0 or eng.aot.cur_depth >= eng.aot.max_depth) {
-        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-depth" };
-    }
-
-    var rooted = RootedArgs{};
-    defer rooted.deinit(eng);
-    if (!rooted.prepareTyped(eng, env_obj, args)) {
-        return .{ .handled = true, .trapped = true, .trap_code = "r05-execution-abort-oom" };
-    }
-
-    const prev_max_depth = eng.aot.max_depth;
-    const prev_trap = eng.aot.trap_code;
-    const prev_has_exc = eng.aot.has_exc;
-    const prev_exc_val = eng.aot.exc_val;
-    const was_outer = (eng.aot.cur_depth == 0);
-
-    eng.aot.fuel = vm_inst.fuel;
-    eng.aot.max_depth = @min(prev_max_depth, eng.aot.cur_depth +| rem_depth);
-    eng.aot.trap_code = TRAP_NONE;
-    eng.aot.has_exc = false;
-    eng.aot.exc_val = TsfgVal.undef();
-    eng.aot.cur_depth += 1;
-    defer {
-        eng.aot.cur_depth -= 1;
-        eng.aot.max_depth = prev_max_depth;
-    }
-
-    var out_val = TsfgVal.undef();
-    const raw_env: ?*anyopaque = if (rooted.env_slot) |ep| ep else null;
-    const rc = native_fn(eng, raw_env, rooted.ptr, @intCast(args.len), &out_val);
-    vm_inst.fuel = eng.aot.fuel;
-
-    const tr = eng.aot.trap_code;
-    if (tr != TRAP_NONE) {
-        if (was_outer) {
-            eng.aot.trap_code = TRAP_NONE;
-            eng.aot.has_exc = false;
-            eng.aot.exc_val = TsfgVal.undef();
-        }
-        return .{ .handled = true, .trapped = true, .trap_code = trapCodeToName(tr) };
-    }
-    if (eng.aot.has_exc) {
-        const exc = eng.aot.exc_val;
-        eng.aot.has_exc = false;
-        eng.aot.exc_val = TsfgVal.undef();
-        if (!was_outer) eng.aot.trap_code = prev_trap;
-        return .{ .handled = true, .threw = true, .exc_val = vm.TypedVal.fromTsfgVal(exc) };
-    }
-    if (!was_outer) {
-        eng.aot.trap_code = prev_trap;
-        eng.aot.has_exc = prev_has_exc;
-        eng.aot.exc_val = prev_exc_val;
-    }
-    if (rc != 0) {
-        return .{ .handled = true, .trapped = true, .trap_code = trapCodeToName(rc) };
-    }
-    return .{ .handled = true, .value = vm.TypedVal.fromTsfgVal(out_val) };
+pub fn invokeEngineNativeFn(
+    eng: *TsfgEngine,
+    vm_inst: *vm.VmInstance,
+    native_fn: TsfgHotNativeFn,
+    env_obj: ?*gc.GcObject,
+    args: []const vm.TypedVal,
+) vm.HotDispatchResult {
+    return cross_tier_thunks.invokeNativeFnFromVm(eng, vm_inst, native_fn, env_obj, args, false);
 }
 
 fn vmEngineHostFnHook(ctx: *anyopaque, vm_inst: *vm.VmInstance, name_u16: []const u16, args: []const vm.TypedVal) vm.HotDispatchResult {

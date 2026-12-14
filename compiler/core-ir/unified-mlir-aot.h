@@ -8,6 +8,7 @@
 #include "unified-verify.h"
 #include "llvm/Support/JSON.h"
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -37,7 +38,20 @@ struct AotEmitOptions {
   bool useHotCalls = true;
   uint64_t codeIdBase = 1000;
   std::vector<std::string> emitOnlyFnIds; // Empty = emit full module; non-empty = pinned fn_id partial emit
+  std::vector<std::string> vmTierPackagePrefixes; // Module-path prefixes for `"vm"` `.tpkg` dependencies
+  std::set<std::string> vmTierConcreteFns;        // Optional `<prefix>:<fnName>` set from `"vm"` `.tmeta`
 };
+
+// Returns true iff function `idx` executes in VM tier under `vmTierPackagePrefixes` / `vmTierConcreteFns`
+// (explicit `@interpreted`, nested closure inside VM-tier fn, or concrete non-generic fn of a `"vm"` package;
+// non-`@interpreted` monomorphized generics follow Caller-Tier Monomorphization and execute in AOT).
+bool isFunctionVmTier(const HirProgram &prog, uint32_t idx,
+                      const std::vector<std::string> &vmTierPackagePrefixes,
+                      const std::set<std::string> &vmTierConcreteFns);
+
+bool programHasVmTierFunctions(const HirProgram &prog,
+                               const std::vector<std::string> &vmTierPackagePrefixes,
+                               const std::set<std::string> &vmTierConcreteFns);
 
 struct AotEmitResult {
   std::string text;             // MLIR text or LLVM IR text

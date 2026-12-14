@@ -56,6 +56,7 @@ pub const AotCompileParams = struct {
     emit_pdb: bool = true,
     emit_also_bytecode: bool = false,
     emit_only_fn_ids: []const []const u8 = &.{},
+    vm_tier_directives: []const u8 = "",
     isa: ?[]const u8 = null,
     out_path: ?[]const u8 = null,
     out_dir: ?[]const u8 = null,
@@ -356,11 +357,24 @@ pub fn compileAotArtifact(
         params.emit_also_bytecode,
     );
 
-    var only_joined: ?[]u8 = null;
-    defer if (only_joined) |s| allocator.free(s);
-    if (params.emit_only_fn_ids.len > 0) {
-        only_joined = try std.mem.join(allocator, ",", params.emit_only_fn_ids);
+    var only_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer only_buf.deinit(allocator);
+    for (params.emit_only_fn_ids) |id| {
+        if (id.len == 0) continue;
+        if (only_buf.items.len > 0) try only_buf.append(allocator, ',');
+        try only_buf.appendSlice(allocator, id);
     }
+    if (params.vm_tier_directives.len > 0) {
+        if (only_buf.items.len > 0) try only_buf.append(allocator, ',');
+        try only_buf.appendSlice(allocator, params.vm_tier_directives);
+    }
+    if (discovered_deps) |*d| {
+        if (d.vm_tier_directives.len > 0) {
+            if (only_buf.items.len > 0) try only_buf.append(allocator, ',');
+            try only_buf.appendSlice(allocator, d.vm_tier_directives);
+        }
+    }
+    const only_joined: ?[]const u8 = if (only_buf.items.len > 0) only_buf.items else null;
 
     const t_cg = std.Io.Timestamp.now(io, .awake);
     var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{

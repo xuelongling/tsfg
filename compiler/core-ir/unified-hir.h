@@ -249,6 +249,20 @@ struct HirFunction {
   std::optional<HirGpuKernel> gpuKernel;
   std::vector<HirStmt> body;
   HirSpan span;
+
+  bool isInterpreted() const {
+    for (const auto &m : markers) {
+      if (m == "interpreted") return true;
+    }
+    return false;
+  }
+
+  bool allowsInterpretedInHotLoop() const {
+    for (const auto &m : markers) {
+      if (m == "interpreted:allow_hot_loop") return true;
+    }
+    return false;
+  }
 };
 
 struct HirModule {

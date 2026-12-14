@@ -488,7 +488,7 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
   llvm::MDBuilder mdb(ctx);
 
   for (const auto &fn : prog.functions) {
-    if (fn.kind != "ecs_system" || !fn.ecsSystem.has_value()) continue;
+    if (fn.kind != "ecs_system" || !fn.ecsSystem.has_value() || fn.isInterpreted()) continue;
     const auto &es = *fn.ecsSystem;
     if (es.accesses.empty()) continue;
 

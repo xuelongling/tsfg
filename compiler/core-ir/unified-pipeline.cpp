@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -95,14 +96,31 @@ std::string normalizeTargetTripleArg(llvm::StringRef arg) {
   return "x86_64-pc-windows-msvc";
 }
 
-bool appendEmitOnlyTokens(llvm::StringRef raw, std::vector<std::string> &out) {
+bool appendEmitOnlyTokens(llvm::StringRef raw,
+                          std::vector<std::string> &out,
+                          std::vector<std::string> &vmPkgPrefixes,
+                          std::set<std::string> &vmConcreteFns) {
   bool added = false;
   while (!raw.empty()) {
     auto [head, tail] = raw.split(',');
     llvm::StringRef tok = head.trim();
     if (!tok.empty()) {
-      out.push_back(tok.str());
-      added = true;
+      if (tok.starts_with("@vm-pkg:")) {
+        llvm::StringRef pfx = tok.drop_front(8).trim();
+        if (!pfx.empty()) {
+          vmPkgPrefixes.push_back(pfx.str());
+          added = true;
+        }
+      } else if (tok.starts_with("@vm-fn:")) {
+        llvm::StringRef entry = tok.drop_front(7).trim();
+        if (!entry.empty()) {
+          vmConcreteFns.insert(entry.str());
+          added = true;
+        }
+      } else {
+        out.push_back(tok.str());
+        added = true;
+      }
     }
     raw = tail;
   }
@@ -126,6 +144,8 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   std::string abiHashOverride;
   std::string staticSchemaHashOverride;
   std::vector<std::string> emitOnlyFnIds;
+  std::vector<std::string> vmTierPackagePrefixes;
+  std::set<std::string> vmTierConcreteFns;
   int optLevel = 2;
   uint32_t bytecodeVersion = 3;
   uint64_t codeVersion = 1;
@@ -203,14 +223,30 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     } else if (arg.starts_with("--static-schema-hash=")) {
       staticSchemaHashOverride = arg.drop_front(21).str();
     } else if (arg.starts_with("--emit-only-fn-ids=")) {
-      if (!appendEmitOnlyTokens(arg.drop_front(19), emitOnlyFnIds)) {
+      if (!appendEmitOnlyTokens(arg.drop_front(19), emitOnlyFnIds, vmTierPackagePrefixes, vmTierConcreteFns)) {
         llvm::errs() << "[tsfg-unified-cli] --emit-only-fn-ids requires at least one function id or name\n";
         return 2;
       }
     } else if (arg == "--emit-only-fn-ids" && i + 1 < argc) {
-      if (!appendEmitOnlyTokens(argv[++i], emitOnlyFnIds)) {
+      if (!appendEmitOnlyTokens(argv[++i], emitOnlyFnIds, vmTierPackagePrefixes, vmTierConcreteFns)) {
         llvm::errs() << "[tsfg-unified-cli] --emit-only-fn-ids requires at least one function id or name\n";
         return 2;
+      }
+    } else if (arg.starts_with("--vm-tier-packages=")) {
+      llvm::StringRef rem = arg.drop_front(19);
+      while (!rem.empty()) {
+        auto [head, tail] = rem.split(',');
+        llvm::StringRef tok = head.trim();
+        if (!tok.empty()) vmTierPackagePrefixes.push_back(tok.str());
+        rem = tail;
+      }
+    } else if (arg == "--vm-tier-packages" && i + 1 < argc) {
+      llvm::StringRef rem(argv[++i]);
+      while (!rem.empty()) {
+        auto [head, tail] = rem.split(',');
+        llvm::StringRef tok = head.trim();
+        if (!tok.empty()) vmTierPackagePrefixes.push_back(tok.str());
+        rem = tail;
       }
     } else if (arg == "--spirv-json") {
       spirvJson = true;
@@ -420,6 +456,24 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     entryOpts.defaultEntry = entryName;
     entryOpts.emitOnlyFnIds = emitOnlyFnIds;
 
+    if (emitOnlyFnIds.empty() &&
+        programHasVmTierFunctions(prog, vmTierPackagePrefixes, vmTierConcreteFns)) {
+      BytecodeEmitOptions bcOpts;
+      bcOpts.wireVersion = bytecodeVersion;
+      bcOpts.codeVersion = codeVersion;
+      bcOpts.useHotCalls = useHotCalls;
+      bcOpts.moduleIdOverride = moduleIdOverride;
+      bcOpts.abiHashOverride = abiHashOverride;
+      bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
+      BytecodeEmitResult bcRes;
+      std::string bcErr;
+      if (!emitUnifiedBytecode(prog, effects, bcOpts, bcRes, bcErr)) {
+        llvm::errs() << bcErr << '\n';
+        return 3;
+      }
+      entryOpts.companionBytecode = std::move(bcRes.bytes);
+    }
+
     std::vector<uint8_t> entryBytes;
     std::string entryErr;
     if (!cabi::emitNativeAotEntryObj(prog, entryOpts, entryBytes, entryErr)) {
@@ -449,6 +503,8 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   aotOpts.optLevel = optLevel;
   aotOpts.useHotCalls = useHotCalls;
   aotOpts.emitOnlyFnIds = emitOnlyFnIds;
+  aotOpts.vmTierPackagePrefixes = vmTierPackagePrefixes;
+  aotOpts.vmTierConcreteFns = vmTierConcreteFns;
 
   AotEmitResult aotRes;
   std::string aotErr;

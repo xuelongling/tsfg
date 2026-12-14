@@ -70,6 +70,7 @@ struct MlirModuleBuilder {
   std::vector<bool> fnNeedsEnvParam;
   bool isPartialEmit = false;
   std::vector<bool> emitFnMask;
+  std::vector<bool> vmTierFnMask;
   std::string error;
 
   MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &o, mlir::MLIRContext &c);
@@ -83,6 +84,8 @@ struct MlirModuleBuilder {
   bool fnExpectsEnvParam(uint32_t idx) const;
   bool computeEmitFnMask();
   bool shouldEmitFn(uint32_t idx) const;
+  bool isVmTierFn(uint32_t idx) const;
+  void emitVmTierCrossStub(uint32_t fnIdx);
 
   mlir::LLVM::LLVMFuncOp declareExtern(llvm::StringRef name, mlir::Type retTy,
                                        llvm::ArrayRef<mlir::Type> paramTys,
@@ -293,9 +296,11 @@ struct FnLowerer {
                       llvm::StringRef rhsTy, BoxedVal l, BoxedVal r);
   BoxedVal lowerCastConvertExpr(const HirExpr *e);
 
-  // Core expression lowering (`aot-expr-ops.cpp`).
+  // Core expression lowering (`aot-expr-ops.cpp`, `aot-object-alloc.cpp`).
   BoxedVal emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm::StringRef ownerType,
                            llvm::StringRef fieldName, llvm::StringRef resType);
+  BoxedVal lowerObjectLitExpr(const HirExpr *e);
+  BoxedVal lowerNewExpr(const HirExpr *e);
   BoxedVal lowerExpr(const HirExpr *e);
 
   // Array stdlib lowering (`aot-array-ops.cpp`).

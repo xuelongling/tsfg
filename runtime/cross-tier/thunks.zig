@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: MIT
+//! Zero-Copy Bidirectional Cross-Tier Thunks (`AOT -> VM`, `VM -> AOT`, `VM -> VM`).
+//! Executes directly on ONE shared `R06Runtime` (`GenGc` + `ValueArena`) with zero string
+//! re-encoding and zero deep-copy marshaling of arrays, packed `Array<u8>`, `@value` boxes,
+//! `Span<T>`, `Map`/`Set`, closures, or value-plane handles (`ScratchSpan`/`Vec*`/`Byte*`).
+//!
+//! Guarantees across arbitrary alternating `AOT -> VM -> AOT -> VM` recursion:
+//!   - Moving young-gen GC safety via `LocalRootSliceHook` (relocates `env_slot`, `args`, `out_val`).
+//!   - Exact lexical environment ABI alignment (`env_obj <-> r0` shift).
+//!   - Single shared semantic fuel counter (`eng.aot.fuel <-> vm_inst.fuel`) and combined depth cap.
+//!   - Lossless managed exception (`throw` / `try-catch`) and trap + mixed backtrace propagation.
+const std = @import("std");
+const bc = @import("../tsfg-bytecode.zig");
+const vm = @import("../tsfg-vm.zig");
+const gc = @import("../gen-gc.zig");
+const core_rt = @import("../tsfg-core-runtime.zig");
+const reg_mod = @import("registry.zig");
+const c_eng = @import("../c-abi/engine.zig");
+
+pub const TsfgVal = core_rt.TsfgVal;
+pub const TsfgHotNativeFn = core_rt.TsfgHotNativeFn;
+pub const CrossTierFnCell = reg_mod.CrossTierFnCell;
+pub const TsfgEngine = c_eng.TsfgEngine;
+
+pub fn visitTsfgValSlice(
+    slice: []TsfgVal,
+    updater: *const fn (*gc.GenGc, *?*gc.GcObject) gc.GcError!void,
+    gc_inst: *gc.GenGc,
+) gc.GcError!void {
+    for (slice) |*av| {
+        if (av.isManaged()) {
+            var ptr = av.asGcPtr();
+            if (ptr != null) {
+                try updater(gc_inst, &ptr);
+                av.* = av.withGcPtr(ptr);
+            }
+        }
+    }
+}
+
+/// Stack-allocated GC handle hook keeping `env_ptr`, `slice` arguments, and optional `out_slot`
+/// relocated in place across moving young-generation evacuations during cross-tier calls.
+pub const LocalRootSliceHook = struct {
+    env_ptr: ?*?*gc.GcObject = null,
+    slice: []TsfgVal = &.{},
+    out_slot: ?*TsfgVal = null,
+
+    pub fn visit(
+        ctx: *anyopaque,
+        updater: *const fn (*gc.GenGc, *?*gc.GcObject) gc.GcError!void,
+        gc_inst: *gc.GenGc,
+    ) gc.GcError!void {
+        const h: *@This() = @ptrCast(@alignCast(ctx));
+        if (h.env_ptr) |ep| {
+            if (ep.* != null) try updater(gc_inst, ep);
+        }
+        try visitTsfgValSlice(h.slice, updater, gc_inst);
+        if (h.out_slot) |ov| {
+            if (ov.isManaged()) {
+                var p = ov.asGcPtr();
+                if (p != null) {
+                    try updater(gc_inst, &p);
+                    ov.* = ov.withGcPtr(p);
+                }
+            }
+        }
+    }
+};
+
+/// Stack-fast (<= 64 args) / heap-fallback rooted argument buffer for cross-tier calls.
+pub const RootedArgs = struct {
+    stack_buf: [64]TsfgVal = undefined,
+    heap_buf: ?[]TsfgVal = null,
+    env_slot: ?*gc.GcObject = null,
+    hook: LocalRootSliceHook = .{},
+    hooked: bool = false,
+    ptr: ?[*]const TsfgVal = null,
+    len: usize = 0,
+
+    fn allocBuf(self: *RootedArgs, eng: *TsfgEngine, n: usize) ?[]TsfgVal {
+        if (n <= self.stack_buf.len) return self.stack_buf[0..n];
+        const ha = eng.allocator.alloc(TsfgVal, n) catch return null;
+        self.heap_buf = ha;
+        return ha;
+    }
+
+    fn attach(self: *RootedArgs, eng: *TsfgEngine, slice: []TsfgVal, out_slot: ?*TsfgVal) void {
+        self.hook = .{
+            .env_ptr = if (self.env_slot != null) &self.env_slot else null,
+            .slice = slice,
+            .out_slot = out_slot,
+        };
+        self.hooked = blk: {
+            eng.rt.gc.registerHandleHook(.{
+                .ctx = &self.hook,
+                .visit_fn = &LocalRootSliceHook.visit,
+            }) catch break :blk false;
+            break :blk true;
+        };
+    }
+
+    pub fn prepareRaw(self: *RootedArgs, eng: *TsfgEngine, args_ptr: ?[*]const TsfgVal, argc: u32) bool {
+        return self.prepareRawWithEnvAndOut(eng, null, args_ptr, argc, null);
+    }
+
+    pub fn prepareRawWithEnvAndOut(
+        self: *RootedArgs,
+        eng: *TsfgEngine,
+        env_obj: ?*gc.GcObject,
+        args_ptr: ?[*]const TsfgVal,
+        argc: u32,
+        out_slot: ?*TsfgVal,
+    ) bool {
+        const n: usize = @intCast(argc);
+        self.len = n;
+        self.ptr = args_ptr;
+        self.env_slot = env_obj;
+        var has_managed = (env_obj != null);
+        if (n > 0 and args_ptr != null) {
+            for (0..n) |i| {
+                if (args_ptr.?[i].isManaged()) {
+                    has_managed = true;
+                    break;
+                }
+            }
+        }
+        if (!has_managed and out_slot == null) return true;
+        const slice = if (n > 0 and args_ptr != null) (self.allocBuf(eng, n) orelse return false) else self.stack_buf[0..0];
+        if (n > 0 and args_ptr != null) {
+            for (0..n) |i| slice[i] = args_ptr.?[i];
+            self.ptr = slice.ptr;
+        }
+        self.attach(eng, slice, out_slot);
+        return true;
+    }
+
+    pub fn prepareTyped(
+        self: *RootedArgs,
+        eng: *TsfgEngine,
+        env_obj: ?*gc.GcObject,
+        args: []const vm.TypedVal,
+    ) bool {
+        return self.prepareTypedWithOut(eng, env_obj, args, null);
+    }
+
+    pub fn prepareTypedWithOut(
+        self: *RootedArgs,
+        eng: *TsfgEngine,
+        env_obj: ?*gc.GcObject,
+        args: []const vm.TypedVal,
+        out_slot: ?*TsfgVal,
+    ) bool {
+        const slice = self.allocBuf(eng, args.len) orelse return false;
+        var has_managed = (env_obj != null);
+        for (args, 0..) |a, i| {
+            slice[i] = a.toTsfgVal();
+            if (slice[i].isManaged()) has_managed = true;
+        }
+        self.len = slice.len;
+        self.env_slot = env_obj;
+        if (has_managed or out_slot != null) {
+            self.attach(eng, slice, out_slot);
+        }
+        self.ptr = if (slice.len > 0) slice.ptr else null;
+        return true;
+    }
+
+    pub fn deinit(self: *RootedArgs, eng: *TsfgEngine) void {
+        if (self.hooked) {
+            eng.rt.gc.unregisterHandleHook(&self.hook);
+            self.hooked = false;
+        }
+        if (self.heap_buf) |ha| {
+            eng.allocator.free(ha);
+            self.heap_buf = null;
+        }
+    }
+};
+
+/// Zero-copy `AOT -> VM` cross-tier thunk:
+///   - Places `env_obj` into VM register `r0` when the target `VerifiedFunction` expects a lexical
+///     environment parameter (`env_param_shift` or `param_count == argc + 1`), placing user args
+///     at `r1..r(argc)`; otherwise writes user args directly into `r0..r(argc-1)`.
+///   - Passes all `*GcObject` pointers and value-plane handles verbatim (zero copy).
+///   - Synchronizes `eng.aot.fuel <-> vm_inst.fuel`, enforces combined depth limits, bridges
+///     managed exceptions, and merges VM `TSFGDBG1` frames into `eng.aot.last_trap_frames`.
+/// Returns `0` on success, `1` on managed exception (`eng.aot.has_exc == true`), or a positive
+/// `TRAP_*` code on trap/abort.
+pub fn aotToVmThunk(
+    eng: *TsfgEngine,
+    cell: CrossTierFnCell,
+    env_obj: ?*anyopaque,
+    args_ptr: ?[*]const TsfgVal,
+    argc: u32,
+    out_val: ?*TsfgVal,
+) i32 {
+    if (out_val) |dst| dst.* = TsfgVal.undef();
+    if (cell.tier != .vm or !cell.active) {
+        eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+        return c_eng.TRAP_INVALID_HANDLE;
+    }
+    const vm_mod = cell.vm_mod orelse {
+        eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+        return c_eng.TRAP_INVALID_HANDLE;
+    };
+    const vm_inst = cell.vm_inst orelse {
+        eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+        return c_eng.TRAP_INVALID_HANDLE;
+    };
+    if (cell.local_fn_idx >= vm_mod.functions.len) {
+        eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+        return c_eng.TRAP_INVALID_HANDLE;
+    }
+
+    const max_d = if (eng.aot.max_depth == 0) @as(u32, 64) else eng.aot.max_depth;
+    const vm_depth = c_eng.activeVmDepth(eng, vm_inst);
+    const used_depth = eng.aot.cur_depth +| vm_depth;
+    if (used_depth >= max_d) {
+        eng.aot.recordTrapInfo(c_eng.TRAP_DEPTH, 0, 0, 0, vm_mod.functions[cell.local_fn_idx].name);
+        eng.aot.setTrap(c_eng.TRAP_DEPTH);
+        return c_eng.TRAP_DEPTH;
+    }
+    const rem_depth = max_d -| used_depth;
+
+    const func = &vm_mod.functions[cell.local_fn_idx];
+    const env_gc = c_eng.unwrapObj(env_obj);
+    const argc_usize: usize = @intCast(argc);
+    const prepend_env = (func.param_count == argc_usize + 1) and (env_gc != null or cell.env_param_shift);
+    const target_n: usize = func.param_count;
+
+    var stack_typed: [65]vm.TypedVal = undefined;
+    var heap_typed: ?[]vm.TypedVal = null;
+    defer if (heap_typed) |ht| eng.allocator.free(ht);
+
+    const call_args: []vm.TypedVal = if (target_n <= stack_typed.len)
+        stack_typed[0..target_n]
+    else blk: {
+        const ht = eng.allocator.alloc(vm.TypedVal, target_n) catch {
+            eng.aot.recordTrapInfo(c_eng.TRAP_OOM, 0, 0, 0, func.name);
+            eng.aot.setTrap(c_eng.TRAP_OOM);
+            return c_eng.TRAP_OOM;
+        };
+        heap_typed = ht;
+        break :blk ht;
+    };
+
+    var dst_idx: usize = 0;
+    if (prepend_env and dst_idx < target_n) {
+        call_args[0] = if (env_gc) |e| vm.TypedVal.fromObj(e) else vm.TypedVal.nullVal();
+        dst_idx = 1;
+    }
+    if (args_ptr) |ap| {
+        const copy_n = @min(argc_usize, target_n -| dst_idx);
+        for (0..copy_n) |k| {
+            call_args[dst_idx] = vm.TypedVal.fromTsfgVal(ap[k]);
+            dst_idx += 1;
+        }
+    }
+    while (dst_idx < target_n) : (dst_idx += 1) {
+        call_args[dst_idx] = vm.TypedVal.undef();
+    }
+
+    const limits = vm.RequestLimits{
+        .semantic_fuel = eng.aot.fuel,
+        .physical_instructions = @max(@as(u64, 10_000_000), eng.aot.fuel *| 64),
+        .call_depth = rem_depth,
+    };
+
+    var saved_vm_max_depth: u32 = 0;
+    var vm_depth_capped = false;
+    if (vm_inst.depth > 0) {
+        vm_inst.fuel = eng.aot.fuel;
+        saved_vm_max_depth = vm_inst.limits.call_depth;
+        vm_inst.limits.call_depth = @min(saved_vm_max_depth, vm_inst.depth +| rem_depth);
+        vm_depth_capped = true;
+    }
+    defer if (vm_depth_capped) {
+        vm_inst.limits.call_depth = saved_vm_max_depth;
+    };
+
+    const res = vm_inst.callFunctionInModuleReentrant(vm_mod, cell.local_fn_idx, call_args, limits, null);
+    eng.aot.fuel = res.fuel_remaining;
+    if (vm_inst.depth > 0) {
+        vm_inst.fuel = eng.aot.fuel;
+    }
+
+    switch (res.status) {
+        .ok => {
+            if (out_val) |dst| dst.* = res.value.toTsfgVal();
+            return 0;
+        },
+        .managed_exception => {
+            eng.aot.has_exc = true;
+            eng.aot.exc_val = res.value.toTsfgVal();
+            return 1;
+        },
+        .trap, .execution_abort => {
+            const tc = c_eng.mapTrapNameToCode(res.code, c_eng.TRAP_INVALID_HANDLE);
+            c_eng.recordVmTrapOutcome(&eng.aot, vm_mod, cell.local_fn_idx, &res, tc);
+            eng.aot.setTrap(tc);
+            return tc;
+        },
+        .invalid_request => {
+            eng.aot.recordTrapInfo(c_eng.TRAP_INVALID_HANDLE, 0, 0, 0, func.name);
+            eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+            return c_eng.TRAP_INVALID_HANDLE;
+        },
+    }
+}
+
+/// Zero-copy `VM -> AOT` native call adapter supporting optional `r0 -> env_obj` shift,
+/// `LocalRootSliceHook` moving-GC rooting, shared semantic fuel, combined depth cap,
+/// managed exception pass-through, and mixed trap-frame preservation.
+pub fn invokeNativeFnFromVm(
+    eng: *TsfgEngine,
+    vm_inst: *vm.VmInstance,
+    native_fn: TsfgHotNativeFn,
+    env_obj: ?*gc.GcObject,
+    args: []const vm.TypedVal,
+    env_param_shift: bool,
+) vm.HotDispatchResult {
+    if (vm_inst.depth >= vm_inst.limits.call_depth) {
+        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-depth" };
+    }
+    const rem_depth = vm_inst.limits.call_depth -| vm_inst.depth;
+    if (rem_depth == 0 or eng.aot.cur_depth >= eng.aot.max_depth) {
+        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-depth" };
+    }
+
+    // If invoked directly from VM where `r0` carries the lexical environment (not via closure `env_obj`),
+    // peel `args[0]` into `env_obj` so the native `TsfgHotNativeFn` receives `(eng, env_obj, user_args, argc, out)`.
+    var eff_env = env_obj;
+    var eff_args = args;
+    if (eff_env == null and env_param_shift and args.len > 0) {
+        eff_env = if (args[0].tag.isManagedRef()) args[0].obj_ptr else null;
+        eff_args = args[1..];
+    }
+
+    var out_val = TsfgVal.undef();
+    var rooted = RootedArgs{};
+    defer rooted.deinit(eng);
+    if (!rooted.prepareTypedWithOut(eng, eff_env, eff_args, &out_val)) {
+        return .{ .handled = true, .trapped = true, .trap_code = "r05-execution-abort-oom" };
+    }
+
+    const prev_max_depth = eng.aot.max_depth;
+    const prev_trap = eng.aot.trap_code;
+    const prev_has_exc = eng.aot.has_exc;
+    const prev_exc_val = eng.aot.exc_val;
+    const was_outer = (eng.aot.cur_depth == 0);
+
+    eng.aot.fuel = vm_inst.fuel;
+    eng.aot.max_depth = @min(prev_max_depth, eng.aot.cur_depth +| rem_depth);
+    eng.aot.trap_code = c_eng.TRAP_NONE;
+    eng.aot.has_exc = false;
+    eng.aot.exc_val = TsfgVal.undef();
+    eng.aot.cur_depth += 1;
+    defer {
+        eng.aot.cur_depth -= 1;
+        eng.aot.max_depth = prev_max_depth;
+    }
+
+    const raw_env: ?*anyopaque = if (rooted.env_slot) |ep| ep else null;
+    const rc = native_fn(eng, raw_env, rooted.ptr, @intCast(eff_args.len), &out_val);
+    vm_inst.fuel = eng.aot.fuel;
+
+    const tr = eng.aot.trap_code;
+    if (tr != c_eng.TRAP_NONE) {
+        if (was_outer) {
+            eng.aot.trap_code = c_eng.TRAP_NONE;
+            eng.aot.has_exc = false;
+            eng.aot.exc_val = TsfgVal.undef();
+        }
+        return .{ .handled = true, .trapped = true, .trap_code = c_eng.trapCodeToName(tr) };
+    }
+    if (eng.aot.has_exc) {
+        const exc = eng.aot.exc_val;
+        eng.aot.has_exc = false;
+        eng.aot.exc_val = TsfgVal.undef();
+        if (!was_outer) eng.aot.trap_code = prev_trap;
+        return .{ .handled = true, .threw = true, .exc_val = vm.TypedVal.fromTsfgVal(exc) };
+    }
+    if (!was_outer) {
+        eng.aot.trap_code = prev_trap;
+        eng.aot.has_exc = prev_has_exc;
+        eng.aot.exc_val = prev_exc_val;
+    }
+    if (rc != 0) {
+        return .{ .handled = true, .trapped = true, .trap_code = c_eng.trapCodeToName(rc) };
+    }
+    return .{ .handled = true, .value = vm.TypedVal.fromTsfgVal(out_val) };
+}
+
+/// Zero-copy `VM -> AOT` thunk driven from a `CrossTierFnCell`.
+pub fn vmToAotThunk(
+    eng: *TsfgEngine,
+    vm_inst: *vm.VmInstance,
+    cell: CrossTierFnCell,
+    env_obj: ?*gc.GcObject,
+    args: []const vm.TypedVal,
+) vm.HotDispatchResult {
+    const aot_fn = cell.aot_fn_ptr orelse {
+        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+    };
+    return invokeNativeFnFromVm(eng, vm_inst, aot_fn, env_obj, args, cell.env_param_shift);
+}
+
+/// Zero-copy `VM Module A -> VM Module B` thunk when a VM caller invokes a closure or function
+/// belonging to a DIFFERENT `VmInstance` (and its own `ModuleGlobalBlock`) within the same engine.
+pub fn vmToVmThunk(
+    eng: *TsfgEngine,
+    caller_vm: *vm.VmInstance,
+    cell: CrossTierFnCell,
+    env_obj: ?*gc.GcObject,
+    args: []const vm.TypedVal,
+) vm.HotDispatchResult {
+    const target_mod = cell.vm_mod orelse return .{ .handled = false };
+    const target_vm = cell.vm_inst orelse return .{ .handled = false };
+    if (cell.local_fn_idx >= target_mod.functions.len) {
+        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
+    }
+    if (caller_vm.depth >= caller_vm.limits.call_depth) {
+        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-depth" };
+    }
+    const rem_depth = caller_vm.limits.call_depth -| caller_vm.depth;
+    if (rem_depth == 0) {
+        return .{ .handled = true, .trapped = true, .trap_code = "r01-t-depth" };
+    }
+
+    const func = &target_mod.functions[cell.local_fn_idx];
+    const target_n: usize = func.param_count;
+    const prepend_env = (target_n == args.len + 1) and (env_obj != null or cell.env_param_shift);
+
+    var stack_typed: [65]vm.TypedVal = undefined;
+    var heap_typed: ?[]vm.TypedVal = null;
+    defer if (heap_typed) |ht| eng.allocator.free(ht);
+
+    const call_args: []vm.TypedVal = if (target_n <= stack_typed.len)
+        stack_typed[0..target_n]
+    else blk: {
+        const ht = eng.allocator.alloc(vm.TypedVal, target_n) catch {
+            return .{ .handled = true, .trapped = true, .trap_code = "r05-execution-abort-oom" };
+        };
+        heap_typed = ht;
+        break :blk ht;
+    };
+
+    var dst_idx: usize = 0;
+    if (prepend_env and dst_idx < target_n) {
+        call_args[0] = if (env_obj) |e| vm.TypedVal.fromObj(e) else vm.TypedVal.nullVal();
+        dst_idx = 1;
+    }
+    const copy_n = @min(args.len, target_n -| dst_idx);
+    for (0..copy_n) |k| {
+        call_args[dst_idx] = args[k];
+        dst_idx += 1;
+    }
+    while (dst_idx < target_n) : (dst_idx += 1) {
+        call_args[dst_idx] = vm.TypedVal.undef();
+    }
+
+    const limits = vm.RequestLimits{
+        .semantic_fuel = caller_vm.fuel,
+        .physical_instructions = @max(@as(u64, 10_000_000), caller_vm.fuel *| 64),
+        .call_depth = rem_depth,
+    };
+
+    var saved_max: u32 = 0;
+    var capped = false;
+    if (target_vm.depth > 0) {
+        target_vm.fuel = caller_vm.fuel;
+        saved_max = target_vm.limits.call_depth;
+        target_vm.limits.call_depth = @min(saved_max, target_vm.depth +| rem_depth);
+        capped = true;
+    }
+    defer if (capped) {
+        target_vm.limits.call_depth = saved_max;
+    };
+
+    const res = target_vm.callFunctionInModuleReentrant(target_mod, cell.local_fn_idx, call_args, limits, null);
+    caller_vm.fuel = res.fuel_remaining;
+    eng.aot.fuel = res.fuel_remaining;
+
+    return switch (res.status) {
+        .ok => .{ .handled = true, .value = res.value },
+        .managed_exception => .{ .handled = true, .threw = true, .exc_val = res.value },
+        .trap, .execution_abort => blk: {
+            const tc = c_eng.mapTrapNameToCode(res.code, c_eng.TRAP_INVALID_HANDLE);
+            c_eng.recordVmTrapOutcome(&eng.aot, target_mod, cell.local_fn_idx, &res, tc);
+            break :blk .{ .handled = true, .trapped = true, .trap_code = res.code };
+        },
+        .invalid_request => .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" },
+    };
+}
+
+/// Dispatch an engine-wide `CrossTierFnCell` invoked from AOT (`tsfg_rt_call_hot`).
+pub fn invokeCrossTierCellFromAot(
+    eng: *TsfgEngine,
+    cell: CrossTierFnCell,
+    env_obj: ?*anyopaque,
+    args_ptr: ?[*]const TsfgVal,
+    argc: u32,
+    out_val: ?*TsfgVal,
+) i32 {
+    switch (cell.tier) {
+        .aot => {
+            const native_fn = cell.aot_fn_ptr orelse {
+                eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
+                return c_eng.TRAP_INVALID_HANDLE;
+            };
+            const status = native_fn(eng, env_obj, args_ptr, argc, out_val);
+            if (status != 0) return status;
+            if (eng.aot.trap_code != c_eng.TRAP_NONE) return eng.aot.trap_code;
+            if (eng.aot.has_exc) return 1;
+            return 0;
+        },
+        .vm => {
+            return aotToVmThunk(eng, cell, env_obj, args_ptr, argc, out_val);
+        },
+    }
+}

@@ -437,8 +437,10 @@ BoxedVal FnLowerer::emitObjCloneIfValue(BoxedVal v, llvm::StringRef type, const 
     // Root source object before alloc in case minor GC relocates it!
     auto srcSlot = rootVal(v, type.str());
     mlir::Value srcTid = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(loadSlot(srcSlot).pay)});
+    mlir::Value taggedTid = mlir::arith::OrIOp::create(
+        mb.b, loc(), srcTid, mb.cI64(static_cast<int64_t>(1ULL << 63)));
     mlir::Value dstPtr = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
-                                    {engArg, srcTid, mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
+                                    {engArg, taggedTid, mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
     mlir::Value srcPtr = mb.payToPtr(loadSlot(srcSlot).pay);
     for (uint32_t i = 0; i < nFields; ++i) {
       auto sTag = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {srcPtr, mb.cI32(1 + 2 * i)});

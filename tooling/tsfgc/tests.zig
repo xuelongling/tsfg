@@ -1163,3 +1163,8 @@ test "P2 1.1 Wave A regression: unknown explicit dependsOn fails with r12-worksp
     }
 }
 
+test {
+    _ = @import("tests-mixed-tier.zig");
+}
+
+

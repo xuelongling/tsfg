@@ -29,17 +29,34 @@ pub fn execObjectOp(
 ) StepOutcome {
     switch (op_e) {
         .global_get => {
-            const slot: usize = @intCast(ins.imm32);
-            if (!self.global_init[slot]) {
-                self.trapAt(tctx, 0, 1, "r01-t-tdz", "r01-modules");
-                return .{ .ret = TypedVal.undef() };
+            const slot: u32 = @intCast(ins.imm32);
+            if (self.shared_globals) |sg| {
+                const gv = sg.get(slot) orelse {
+                    self.trapAt(tctx, 0, 1, "r01-t-tdz", "r01-modules");
+                    return .{ .ret = TypedVal.undef() };
+                };
+                frame.fromTsfgVal(ins.dst, gv);
+            } else {
+                const slot_idx: usize = slot;
+                if (!self.global_init[slot_idx]) {
+                    self.trapAt(tctx, 0, 1, "r01-t-tdz", "r01-modules");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                frame.fromTypedVal(ins.dst, self.globals[slot_idx]);
             }
-            frame.fromTypedVal(ins.dst, self.globals[slot]);
         },
         .global_set => {
-            const slot: usize = @intCast(ins.imm32);
-            self.globals[slot] = frame.toTypedVal(ins.a);
-            self.global_init[slot] = true;
+            const slot: u32 = @intCast(ins.imm32);
+            if (self.shared_globals) |sg| {
+                sg.set(self.rt.allocator, slot, frame.toTsfgVal(ins.a)) catch {
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
+                };
+            } else {
+                const slot_idx: usize = slot;
+                self.globals[slot_idx] = frame.toTypedVal(ins.a);
+                self.global_init[slot_idx] = true;
+            }
         },
         .new_obj => {
             const tid: u32 = @bitCast(ins.imm32);
@@ -136,7 +153,7 @@ pub fn execObjectOp(
         },
         .make_closure => {
             const local_fn_idx: u32 = @intCast(ins.imm32);
-            const live_cl_id: u32 = if (self.resolveLiveCellId(active_mod, local_fn_idx)) |lid|
+            const live_cl_id: u32 = if (self.resolveEngineCellId(active_mod, local_fn_idx)) |lid|
                 lid
             else if (self.hot_dispatch_hook) |hook|
                 (if (hook.register_bc_closure_fn) |reg_fn|

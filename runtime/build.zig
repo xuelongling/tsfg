@@ -163,6 +163,9 @@ pub fn build(b: *std.Build) void {
         "c-abi/ecs-abi.zig",
         "gpu/shared-atomics.zig",
         "gpu/ecs-gpu-bridge.zig",
+        "cross-tier/module-globals.zig",
+        "cross-tier/registry.zig",
+        "cross-tier/thunks.zig",
     };
     for (registered_runtime_sources) |rel| {
         _ = b.path(rel);
@@ -179,6 +182,7 @@ pub fn build(b: *std.Build) void {
         .{ .name = "test-ecs", .path = "ecs-jobs.zig" },
         .{ .name = "test-gpu", .path = "vulkan-gpu.zig" },
         .{ .name = "test-hot-reload", .path = "hot-reload.zig" },
+        .{ .name = "test-cross-tier", .path = "cross-tier-test.zig" },
         .{ .name = "test-runtime", .path = "tsfg-runtime.zig" },
     };
     for (test_entries) |entry| {
