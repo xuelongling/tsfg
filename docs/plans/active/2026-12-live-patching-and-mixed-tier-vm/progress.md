@@ -1,0 +1,34 @@
+<!-- SPDX-License-Identifier: MIT -->
+
+# Progress — `2026-12-live-patching-and-mixed-tier-vm`
+
+- **当前状态**：Phase 0（双仓源码基线审计、`ECP 2026-0013` + `ECP 2026-0014` 提案草案、统一技术规格与 Phase 1–6 执行单）已完成立项；准备进入 **Phase 1 / `S1`（存量高水位文件 `<= 1,200` LOC 拆解）** 与 **`S2`（VM 三平面 SoA 分栈与回边预算外提）**
+- **权威文档索引**：
+  - 总体方案：[plan.md](plan.md)
+  - 技术规格：[docs/spec/live-patching-vm-pgo-and-mixed-tier-execution.md](../../../spec/live-patching-vm-pgo-and-mixed-tier-execution.md)
+  - 工程提案：[ECP 2026-0013](../../../proposals/2026-0013-host-delegation-batch-hot-reload-and-live-patching.md)（`Status: draft`）、[ECP 2026-0014](../../../proposals/2026-0014-vm-unboxing-bytecode-pgo-and-mixed-tier-execution.md)（`Status: draft`）
+- **双仓启动基线（`origin/dev`）**：
+  - `tcfg`：`8e98f4b0968ea1f6ba81d3b164dfa2511989f1e8`
+  - `typescript`：`e1c870e8deecaef93c8db58e3250372bebb7ccdd`
+  - 下游参考 `dong`：`c89268e325b6e7c21459952ee19db6a0ff4635ab`
+- **下一会话精确接力入口**：
+  1. 先询问或检查 `@ifeuille` 是否已签批 `ECP 2026-0013` / `ECP 2026-0014` 为 `Status: accepted`（注：Phase 1 `S1`、`S2` 与 Phase 2 `S3` 均属 `ECP: none` 非受管内部改造，无需阻塞等待即可直接开工）；
+  2. 读取 [phases/phase-1-core-split-and-vm-unboxing.md](phases/phase-1-core-split-and-vm-unboxing.md)，按序执行 `S1`（拆解 `engine.zig`/`values.zig`/`interpreter.zig`/`bc-lower-expr.cpp`/`args.zig`/`workspace-build.zig` 至 `<= 1,200` LOC）→ `S2`（三平面 `VmRegFile` + `may_hold_ref` O(1) GC 跳帧 + 惰性 `cur_pc` + 基本块 `phys_ops` 外提）。
+
+## 阶段与切片进度看板
+
+| 阶段 / 切片 | 范围摘要 | ECP 门禁 | 状态 | 提交 OID (`tcfg` / `typescript`) | 关键指标与验证结果 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Phase 0** | 双仓深度源码审计、`ECP 2026-0013` / `ECP 2026-0014` 草案、统一技术规格与 6 阶段执行单 | `ECP: none` | **Done** | 本次立项提交 (`tcfg` `origin/dev`) | `r00` 策略测试、`contract-compatibility` 与 `ecp-gate` 草案解析校验全绿 |
+| **Phase 1 / `S1`** | 存量超限文件拆解（`engine.zig` 1,992、`values.zig` 1,223、`interpreter.zig` 1,181、`bc-lower-expr.cpp` 1,198、`args.zig` 1,252、`workspace-build.zig` 2,264） | `ECP: none` | Pending | — | 目标：触达生产文件 100% `<= 1,000` LOC，既有 `runtime/`（188）与 `tsfgc`（24）单测零回归 |
+| **Phase 1 / `S2`** | VM 三平面 SoA 分栈（`scalars`/`refs`/`tags`）、`FnCompiler` 分池分配、`may_hold_ref` O(1) GC 跳帧、惰性 `cur_pc` 与基本块 `phys_ops` 外提 | `ECP: none` | Pending | — | 目标：VM 标量/混合吞吐 `>= 2.2x` 基线，`GenGc` VM 栈根扫描耗时下降 `>= 50%` |
+| **Phase 2 / `S3`** | `runtime/cross-tier/` 统一 `cell_base`、共享 `ModuleGlobalBlock` 与零拷贝 `aot_to_vm_thunk` / `vm_to_aot_thunk` | `ECP: none` | Pending | — | 目标：消除全局槽位分裂与 VM 闭包 `TRAP_INVALID_HANDLE`，全类型交替栈 64+ 轮移动 GC 零错误 |
+| **Phase 2 / `S4`** | `@interpreted` 装饰器、热循环跨层告警 `TSFG-WARN-HOT-TIER-CROSSING` 与 `.tpkg` `executionTier` 首版混跑 | 触及 `contracts/` 时需 `ECP 2026-0014` `accepted` | Pending | — | 目标：双仓单测全绿，`AOT .tpkg -> VM .tpkg -> AOT .tpkg` 帧 CRC32 与全 AOT 逐位一致 |
+| **Phase 3 / `S5`** | 目录树 80ms 防抖监听、逆向依赖扩展、`BatchReloadTx` 两阶段预检与 `tsfg_engine_commit_pending_hot_reload` | 需 `ECP 2026-0013` `accepted` | Pending | — | 目标：3 模块 12 函数 60 FPS 热更零帧内撕裂，第 12 函数冲突 100% All-or-Nothing 回滚 |
+| **Phase 3 / `S6`** | 完整 `.tmeta` 组件字段反射与 `DynamicEcsWorld` 双层 `SoA+AoS` 原地扩列热迁移 | `ECP 2026-0013` `accepted` | Pending | — | 目标：10 万存活实体增删改列无损保留，`countSoaPackedMismatches == 0`，OOM 安全回滚 |
+| **Phase 4 / `S7`** | 宿主并行波 `TsfgJobDispatcherDesc` 委托与每槽 TLS `ValueArena` 确定性重放 | `ECP: none` | Pending | — | 目标：外部 8 线程宿主池与内置 `WorkStealingJobSystem` 10 万实体 60 帧 CRC32 逐位一致 |
+| **Phase 4 / `S8`** | 外部 Vulkan 1.3 借用模式、零拷贝 `VkBuffer` 导入与 W5 多厂商物理 GPU 认证套件 | `ECP 2026-0013` `accepted` | Pending | — | 目标：宿主 `VkDevice`/`VkBuffer` 零拷贝计算与零误销毁，Lavapipe + 物理 GPU `@gpu_kernel` 全绿 |
+| **Phase 5 / `S9`** | `.tprof` 情景采样器与 `tsfgc optimize-tbc` 离线字节码 PGO（带 Guard 内联 + ~64 预置宏指令 + `TSFGDBG1` 重映射） | `ECP 2026-0014` `accepted` | Pending | — | 目标：业务状态机解释耗时收敛至 AOT `2.5x–4x`，100% Guard Miss 无损回退 `unfused_stream` |
+| **Phase 5 / `S10`** | `OP_ECS_CHUNK_LEN` 修复与 `DynamicChunk` `vcol_*` 双 ISA 零 FMA 列向量算子 | `ECP 2026-0014` `accepted` | Pending | — | 目标：`flagship-swarm-sim` VM 模式 10 万实体耗时达 AOT `1.1x–1.5x`，60 帧世界快照逐位一致 |
+| **Phase 6 / `S11`** | 三档 AOT（`dev-hotreload` / `release-patchable` `PatchRedirectTable` / `release-lto` post-`SROA` LLVM 内联） | `ECP 2026-0013` `accepted` | Pending | — | 目标：`release-patchable` 未打补丁稳态耗时相比 `release-lto` 损耗 `<= 1.5%` |
+| **Phase 6 / `S12`** | `tsfgc pack-patch`、`.tpak` `Ed25519.verifyStrict` 冷态挂载与双槽熔断回滚、契约注册表刷新及双 ADR 发布 | `ECP 2026-0013` `accepted` | Pending | — | 目标：`.tpak` 1B 篡改 100% 拦截（250+ Fuzz 0 崩溃），10,000 帧 `.tpak` vs `release-lto` 快照逐位一致 |

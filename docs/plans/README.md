@@ -27,7 +27,8 @@ docs/plans/
 
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
-| tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Ready for Phase 1（dong P1 已验收推送，进入 P2） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
+| tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
+| 宿主解耦、批次热重载、`.tpak` 线上热更与解释器 PGO / 混合执行（`ECP 2026-0013` + `ECP 2026-0014`） | 2026-12 | Phase 0 立项完成（准备进入 Phase 1 `S1`–`S2`） | [plan.md](active/2026-12-live-patching-and-mixed-tier-vm/plan.md) / [progress.md](active/2026-12-live-patching-and-mixed-tier-vm/progress.md) |
 
 ## 已归档专项（Archive）
 

@@ -9,7 +9,7 @@
 所有跨仓专项方案、阶段执行单、commit OID 映射与会话接力看板统一维护在 [`plans/`](plans/README.md)：
 
 - **专项总台账与协作规约**：[`plans/README.md`](plans/README.md)
-- **当前活跃专项**：暂无（全部立项专项已收口归档，详见 [`plans/active/README.md`](plans/active/README.md)）
+- **当前活跃专项**：[`2026-12-v1-p2-p3-roadmap`](plans/active/2026-12-v1-p2-p3-roadmap/progress.md)（Linux x64 已全量验收推送，待异构环境补验归档）与 [`2026-12-live-patching-and-mixed-tier-vm`](plans/active/2026-12-live-patching-and-mixed-tier-vm/progress.md)（`ECP 2026-0013` + `ECP 2026-0014` 宿主解耦、批次热重载、`.tpak` 线上热更与解释器 PGO / 混合执行，规格见 [`spec/live-patching-vm-pgo-and-mixed-tier-execution.md`](spec/live-patching-vm-pgo-and-mixed-tier-execution.md)）
 - **已归档专项**：[`plans/archive/README.md`](plans/archive/README.md)（含已收口的 [2026-12 代码质量与 Vibecoding 文档治理专项](plans/archive/2026-12-codebase-governance/progress.md)、[2026-12 Jai 工程特性吸收与安全增强专项（S1–S5）](plans/archive/2026-12-jai-enhancements/progress.md)、[2026-12 tsfg 全栈产品演进与认证收口专项（E1–E10）](plans/archive/2026-12-full-product-evolution/progress.md) 与 [2026-12 原生增量前端、C-ABI 合流与 Zig 主控 CLI 专项（N1–N8，阶段 A+B）](plans/archive/2026-12-zig-cli-frontend-convergence/progress.md)，规格见 [`spec/full-product-evolution.md`](spec/full-product-evolution.md) 与 [`spec/zig-cli-and-native-frontend-convergence.md`](spec/zig-cli-and-native-frontend-convergence.md)）
 
 ## 2. 长效架构与工程规范
@@ -27,7 +27,7 @@
 ## 3. 架构决策（ADR）与工程变更提案（ECP）
 
 - **ADR（`adr/0001..0023`）**：长期不可逆架构决策，见 [`adr/`](adr/0001-single-first-party-repository.md)（最新 [`adr/0023-zig-master-cli-and-native-compiler-convergence.md`](adr/0023-zig-master-cli-and-native-compiler-convergence.md)）。纯 Agent 运行基础设施 ADR 归属 `.agents/docs/adr/`。
-- **ECP（`proposals/`）**：工程边界变更提案与审批流程，见 [`proposals/README.md`](proposals/README.md)、[`proposals/template.md`](proposals/template.md)、契约收口提案 [`proposals/2026-0011-codebase-governance-and-contract-consolidation.md`](proposals/2026-0011-codebase-governance-and-contract-consolidation.md) 及 Zig 主控 CLI 与原生前端合流提案 [`proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md`](proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)。
+- **ECP（`proposals/`）**：工程边界变更提案与审批流程，见 [`proposals/README.md`](proposals/README.md)、[`proposals/template.md`](proposals/template.md)、[`proposals/2026-0011-codebase-governance-and-contract-consolidation.md`](proposals/2026-0011-codebase-governance-and-contract-consolidation.md)、[`proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md`](proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)、宿主委托与 `.tpak` 线上热更提案 [`proposals/2026-0013-host-delegation-batch-hot-reload-and-live-patching.md`](proposals/2026-0013-host-delegation-batch-hot-reload-and-live-patching.md) 及解释器去胖化、字节码 PGO 与首版混合执行提案 [`proposals/2026-0014-vm-unboxing-bytecode-pgo-and-mixed-tier-execution.md`](proposals/2026-0014-vm-unboxing-bytecode-pgo-and-mixed-tier-execution.md)。
 
 ## 4. 源码准入与开发基线手册
 
