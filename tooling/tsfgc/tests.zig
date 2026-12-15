@@ -1327,6 +1327,55 @@ test "wasm32-web emit flags, variant paths, ABI spec, cache keys, and static run
     try std.testing.expect(std.mem.indexOf(u8, got_shared, "wasm32-web-shared") != null);
 }
 
+test "static-obj CLI args, validation, and STATIC_MODULE emit flags for native and wasm32-web" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const ok_linux = try args_mod.parseArgs(a, &.{
+        "aot", "mod_alpha.ts", "--target", "linux-x86_64-gnu", "--mode", "static-obj", "--static-module", "mod_alpha", "--profile", "release-patchable", "--out", "mod_alpha.o",
+    });
+    try std.testing.expect(ok_linux == .aot);
+    try std.testing.expectEqualStrings("static-obj", ok_linux.aot.mode);
+    try std.testing.expectEqualStrings("mod_alpha", ok_linux.aot.static_module.?);
+    try std.testing.expectEqualStrings("release-patchable", ok_linux.aot.profile);
+
+    const ok_wasm = try args_mod.parseArgs(a, &.{
+        "aot", "mod_beta.ts", "--target=wasm32-web", "--web-threading=single", "--mode=static-obj", "--static-module=mod_beta",
+    });
+    try std.testing.expect(ok_wasm == .aot);
+    try std.testing.expectEqualStrings("wasm32-web", ok_wasm.aot.target);
+    try std.testing.expectEqualStrings("static-obj", ok_wasm.aot.mode);
+    try std.testing.expectEqualStrings("mod_beta", ok_wasm.aot.static_module.?);
+
+    // Reject --static-module without --mode static-obj, and reject --run with --mode static-obj
+    const bad_combo = try args_mod.parseArgs(a, &.{ "aot", "a.ts", "--mode", "exe", "--static-module", "foo" });
+    try std.testing.expect(bad_combo == .usage_error);
+    const bad_run = try args_mod.parseArgs(a, &.{ "aot", "a.ts", "--mode", "static-obj", "--static-module", "foo", "--run" });
+    try std.testing.expect(bad_run == .usage_error);
+
+    // Emit flags: STATIC_MODULE set, AOT_ENTRY_OBJ unset, WASM_PIC unset
+    const flags_linux = aot_mod.buildCoreIrEmitFlagsWithThreading("linux-x86_64-gnu", "static-obj", "release-patchable", false, null, false, "single");
+    try std.testing.expect((flags_linux & core_mod.EmitFlags.STATIC_MODULE) != 0);
+    try std.testing.expect((flags_linux & core_mod.EmitFlags.AOT_OBJ) != 0);
+    try std.testing.expect((flags_linux & core_mod.EmitFlags.AOT_ENTRY_OBJ) == 0);
+    try std.testing.expectEqualStrings("static-obj", aot_mod.effectiveAotMode("linux-x86_64-gnu", "static-obj"));
+    try std.testing.expectEqualStrings("o", aot_mod.aotOutputExt("linux-x86_64-gnu", "static-obj"));
+    try std.testing.expectEqualStrings("obj", aot_mod.aotOutputExt("windows-x86_64-msvc", "static-obj"));
+
+    const flags_wasm_single = aot_mod.buildCoreIrEmitFlagsWithThreading("wasm32-web", "static-obj", "release-patchable", false, null, false, "single");
+    try std.testing.expect((flags_wasm_single & core_mod.EmitFlags.STATIC_MODULE) != 0);
+    try std.testing.expect((flags_wasm_single & core_mod.EmitFlags.AOT_ENTRY_OBJ) == 0);
+    try std.testing.expect((flags_wasm_single & core_mod.EmitFlags.WASM_PIC) == 0);
+    try std.testing.expect((flags_wasm_single & core_mod.EmitFlags.WASM_ATOMICS) == 0);
+    try std.testing.expectEqualStrings("static-obj", aot_mod.effectiveAotMode("wasm32-web", "static-obj"));
+    try std.testing.expectEqualStrings("o", aot_mod.aotOutputExt("wasm32-web", "static-obj"));
+
+    const flags_wasm_shared = aot_mod.buildCoreIrEmitFlagsWithThreading("wasm32-web", "static-obj", "release-patchable", false, null, false, "shared");
+    try std.testing.expect((flags_wasm_shared & core_mod.EmitFlags.STATIC_MODULE) != 0);
+    try std.testing.expect((flags_wasm_shared & core_mod.EmitFlags.WASM_ATOMICS) != 0);
+}
+
 test {
     _ = @import("tests-mixed-tier.zig");
     _ = @import("cmd-optimize-tbc.zig");

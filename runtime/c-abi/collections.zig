@@ -675,12 +675,17 @@ pub fn alloc_closure(handle: ?*anyopaque, fn_id: u32, env_raw: ?*anyopaque) ?*an
     const eng = unwrapEngine(handle) orelse return null;
     if (eng.aot.trap_code != TRAP_NONE) return null;
     var env_slot: ?*gc.GcObject = unwrapObj(env_raw);
+    const is_already_global = (fn_id & 0x8000_0000) != 0;
     const clean_id: u32 = fn_id & 0x7FFF_FFFF;
-    const cl = eng.rt.allocClosure(clean_id, 0, &env_slot) catch {
+    const eff_id: u32 = if (!is_already_global and eng.aot.active_static_cell_base != 0)
+        eng.aot.active_static_cell_base + clean_id
+    else
+        clean_id;
+    const cl = eng.rt.allocClosure(eff_id, 0, &env_slot) catch {
         eng.aot.setTrap(TRAP_OOM);
         return null;
     };
-    cl.scalars[0] = @as(u64, clean_id) | 0x8000_0000;
+    cl.scalars[0] = @as(u64, eff_id) | 0x8000_0000;
     return cl;
 }
 
@@ -835,6 +840,13 @@ pub fn global_get(handle: ?*anyopaque, slot: u32) TsfgVal {
     const eng = unwrapEngine(handle) orelse return TsfgVal.undef();
     const d = engine.ModuleGlobalTable.decodeSlot(slot);
     if (d.block_idx == 0) {
+        if (eng.aot.active_static_global_block_idx != 0) {
+            const eff_slot = engine.ModuleGlobalTable.encodeSlot(eng.aot.active_static_global_block_idx, d.local_slot);
+            return eng.cross_tier.globals.getEncoded(eff_slot) orelse {
+                eng.aot.setTrap(TRAP_TDZ);
+                return TsfgVal.undef();
+            };
+        }
         if (eng.hot.attached_vm) |vm_inst| {
             if (vm_inst.shared_globals) |sg| {
                 return sg.get(d.local_slot) orelse {
@@ -863,6 +875,13 @@ pub fn global_set(handle: ?*anyopaque, slot: u32, val: TsfgVal) void {
     const eng = unwrapEngine(handle) orelse return;
     const d = engine.ModuleGlobalTable.decodeSlot(slot);
     if (d.block_idx == 0) {
+        if (eng.aot.active_static_global_block_idx != 0) {
+            const eff_slot = engine.ModuleGlobalTable.encodeSlot(eng.aot.active_static_global_block_idx, d.local_slot);
+            eng.cross_tier.globals.setEncoded(eff_slot, val) catch {
+                eng.aot.setTrap(TRAP_OOM);
+            };
+            return;
+        }
         if (eng.hot.attached_vm) |vm_inst| {
             if (vm_inst.shared_globals) |sg| {
                 sg.set(eng.allocator, d.local_slot, val) catch {

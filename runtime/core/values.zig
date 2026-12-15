@@ -837,6 +837,7 @@ pub const TSFG_HOT_MODULE_DESC_VERSION = host_types.TSFG_HOT_MODULE_DESC_VERSION
 pub const TsfgHotNativeFn = host_types.TsfgHotNativeFn;
 pub const TsfgHotExportEntry = host_types.TsfgHotExportEntry;
 pub const TsfgHotModuleDesc = host_types.TsfgHotModuleDesc;
+pub const TsfgStaticHotModuleBind = host_types.TsfgStaticHotModuleBind;
 pub const TSFG_MAX_TRAP_FRAMES = host_types.TSFG_MAX_TRAP_FRAMES;
 pub const TsfgStackFrame = host_types.TsfgStackFrame;
 pub const TsfgTrapInfo = host_types.TsfgTrapInfo;

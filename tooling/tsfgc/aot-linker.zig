@@ -33,6 +33,7 @@ pub const AotArtifact = struct {
     bytecode: []u8 = &.{},
     tmeta: []u8 = &.{},
     aot_meta: []u8 = &.{},
+    static_module: ?[]u8 = null,
     timings: ju.StageTimingsNs = .{},
 
     pub fn deinit(self: *AotArtifact) void {
@@ -50,6 +51,7 @@ pub const AotArtifact = struct {
         if (self.bytecode.len > 0) self.allocator.free(self.bytecode);
         if (self.tmeta.len > 0) self.allocator.free(self.tmeta);
         if (self.aot_meta.len > 0) self.allocator.free(self.aot_meta);
+        if (self.static_module) |sm| self.allocator.free(sm);
         self.* = undefined;
     }
 };
@@ -63,7 +65,8 @@ pub const AotCompileParams = struct {
     target: []const u8 = rt.platform.TARGET_NAME,
     web_threading: []const u8 = "auto",
     entry: []const u8 = "main",
-    mode: []const u8 = "exe", // exe | dll | so | obj | hot-dll | hot-so | wasm | hot-wasm
+    mode: []const u8 = "exe", // exe | dll | so | obj | static-obj | hot-dll | hot-so | wasm | hot-wasm
+    static_module: ?[]const u8 = null,
     profile: []const u8 = "release",
     fast_dev: bool = false,
     emit_pdb: bool = true,
@@ -83,6 +86,7 @@ pub fn targetToTriple(target: []const u8) []const u8 {
 }
 
 pub fn effectiveAotMode(target: []const u8, mode: []const u8) []const u8 {
+    if (std.mem.eql(u8, mode, "static-obj")) return "static-obj";
     if (std.mem.eql(u8, target, WASM32_WEB_TARGET)) {
         if (std.mem.eql(u8, mode, "obj")) return "obj";
         if (std.mem.eql(u8, mode, "hot-dll") or std.mem.eql(u8, mode, "hot-so") or std.mem.eql(u8, mode, "hot-wasm")) {
@@ -101,11 +105,11 @@ pub fn effectiveAotMode(target: []const u8, mode: []const u8) []const u8 {
 pub fn aotOutputExt(target: []const u8, mode: []const u8) []const u8 {
     const eff = effectiveAotMode(target, mode);
     if (std.mem.eql(u8, target, WASM32_WEB_TARGET)) {
-        if (std.mem.eql(u8, eff, "obj")) return "o";
+        if (std.mem.eql(u8, eff, "obj") or std.mem.eql(u8, eff, "static-obj")) return "o";
         return "wasm";
     }
     const is_linux_target = std.mem.eql(u8, target, "linux-x86_64-gnu");
-    if (std.mem.eql(u8, eff, "obj")) return if (is_linux_target) "o" else "obj";
+    if (std.mem.eql(u8, eff, "obj") or std.mem.eql(u8, eff, "static-obj")) return if (is_linux_target) "o" else "obj";
     if (std.mem.eql(u8, eff, "hot-dll") or std.mem.eql(u8, eff, "dll")) return "dll";
     if (std.mem.eql(u8, eff, "hot-so") or std.mem.eql(u8, eff, "so")) return "so";
     return if (is_linux_target) "" else "exe";
@@ -148,13 +152,15 @@ pub fn buildCoreIrEmitFlagsWithThreading(
 ) u32 {
     const is_wasm_target = std.mem.eql(u8, target, WASM32_WEB_TARGET);
     const eff_mode = effectiveAotMode(target, mode);
-    const is_obj_only = std.mem.eql(u8, eff_mode, "obj");
+    const is_static_obj = std.mem.eql(u8, eff_mode, "static-obj");
+    const is_obj_only = std.mem.eql(u8, eff_mode, "obj") or is_static_obj;
     const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so") or std.mem.eql(u8, eff_mode, "hot-wasm");
     const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
     const resolved_profile = aot_profile.resolveProfileString(profile, fast_dev);
 
     var emit_flags: u32 = core_mod.EmitFlags.AOT_OBJ | resolved_profile.emitFlags();
     if (emit_also_bytecode) emit_flags |= core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA;
+    if (is_static_obj) emit_flags |= core_mod.EmitFlags.STATIC_MODULE;
     if (!is_obj_only) {
         emit_flags |= core_mod.EmitFlags.AOT_ENTRY_OBJ;
         if (is_hot) {
@@ -216,7 +222,7 @@ pub fn linkAotFromCoreOutput(
     const is_linux_target = std.mem.eql(u8, params.target, "linux-x86_64-gnu");
     const triple = targetToTriple(params.target);
     const eff_mode = effectiveAotMode(params.target, params.mode);
-    const is_obj_only = std.mem.eql(u8, eff_mode, "obj");
+    const is_obj_only = std.mem.eql(u8, eff_mode, "obj") or std.mem.eql(u8, eff_mode, "static-obj");
     const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so") or std.mem.eql(u8, eff_mode, "hot-wasm");
     const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
     const eff_web_variant: []const u8 = if (std.mem.eql(u8, params.web_threading, "shared")) "shared" else "single";
@@ -504,12 +510,27 @@ pub fn compileAotArtifact(
         }
     }
 
+    const is_static_obj = std.mem.eql(u8, effectiveAotMode(params.target, params.mode), "static-obj");
+    var derived_slug_buf: ?[]u8 = null;
+    defer if (derived_slug_buf) |s| allocator.free(s);
+    const effective_entry_or_slug: []const u8 = if (is_static_obj) blk: {
+        if (params.static_module) |sm| {
+            if (sm.len > 0) break :blk sm;
+        }
+        const hint = abs_ts orelse params.virtual_path;
+        const base = std.fs.path.basename(hint);
+        const ext = std.fs.path.extension(base);
+        const stem = if (ext.len > 0 and ext.len < base.len) base[0 .. base.len - ext.len] else base;
+        derived_slug_buf = try allocator.dupe(u8, if (stem.len > 0) stem else "module");
+        break :blk derived_slug_buf.?;
+    } else params.entry;
+
     const t_cg = std.Io.Timestamp.now(io, .awake);
     var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
         .emit_flags = emit_flags,
         .bytecode_version = 3,
         .target_triple = triple,
-        .entry_export_name = params.entry,
+        .entry_export_name = effective_entry_or_slug,
         .emit_only_fn_ids = only_joined,
     });
     defer core_out.deinit();
@@ -531,6 +552,9 @@ pub fn compileAotArtifact(
         .mlir_llvm_codegen_ns = codegen_ns,
     });
     errdefer art.deinit();
+    if (is_static_obj) {
+        art.static_module = try allocator.dupe(u8, effective_entry_or_slug);
+    }
 
     if (is_wasm_auto) {
         const shared_emit_flags = buildCoreIrEmitFlagsWithThreading(
@@ -547,7 +571,7 @@ pub fn compileAotArtifact(
             .emit_flags = shared_emit_flags,
             .bytecode_version = 3,
             .target_triple = triple,
-            .entry_export_name = params.entry,
+            .entry_export_name = effective_entry_or_slug,
             .emit_only_fn_ids = only_joined,
         });
         defer shared_core.deinit();
@@ -1028,6 +1052,10 @@ pub fn runAotCommand(
         try ju.writeStderr(io, "tsfgc aot usage: --run is not supported for --target wasm32-web\n");
         return 2;
     }
+    if (opts.run and std.mem.eql(u8, opts.mode, "static-obj")) {
+        try ju.writeStderr(io, "tsfgc aot usage: --run is not supported for --mode static-obj\n");
+        return 2;
+    }
 
     const abs_input = try ju.resolvePathAlloc(allocator, io, opts.ts_file);
     defer allocator.free(abs_input);
@@ -1049,6 +1077,7 @@ pub fn runAotCommand(
         .web_threading = opts.web_threading,
         .entry = opts.entry,
         .mode = if (opts.run) "exe" else opts.mode,
+        .static_module = opts.static_module,
         .profile = opts.profile,
         .fast_dev = opts.fast_dev,
         .emit_also_bytecode = opts.emit_tbc,
@@ -1159,6 +1188,10 @@ pub fn runAotCommand(
     try ju.appendJsonString(&out, allocator, art.triple);
     try out.appendSlice(allocator, ",\"mode\":");
     try ju.appendJsonString(&out, allocator, art.mode);
+    if (art.static_module) |sm| {
+        try out.appendSlice(allocator, ",\"staticModule\":");
+        try ju.appendJsonString(&out, allocator, sm);
+    }
     try out.appendSlice(allocator, ",\"profile\":");
     try ju.appendJsonString(&out, allocator, art.profile);
     try out.appendSlice(allocator, ",\"aotProfile\":");

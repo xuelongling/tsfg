@@ -30,6 +30,7 @@ pub const EmitFlags = struct {
     pub const AOT_ENTRY_DLL: u32 = 1 << 9;
     pub const WASM_PIC: u32 = 1 << 13;
     pub const WASM_ATOMICS: u32 = 1 << 14;
+    pub const STATIC_MODULE: u32 = 1 << 15;
 };
 
 pub const TsfgCoreIrContext = opaque {};
@@ -406,10 +407,26 @@ pub const CoreIrBridge = struct {
             }
             try argv.appendSlice(self.allocator, &.{ exe_path, "--tsfg-unified-v1", "--emit=obj", "--runtime-abi=tsfg_rt" });
             if (is_bin) try argv.append(self.allocator, "--hir-format=bin");
-            try argv.append(self.allocator, if ((req.emit_flags & EmitFlags.RELEASE_O2) != 0) "--opt=O2" else "--opt=O0");
+            if ((req.emit_flags & (1 << 10)) != 0) {
+                const raw_prof = (req.emit_flags & (3 << 11)) >> 11;
+                const prof_arg: []const u8 = switch (raw_prof) {
+                    1 => "--profile=release-patchable",
+                    2 => "--profile=release-lto",
+                    else => "--profile=dev-hotreload",
+                };
+                try argv.append(self.allocator, prof_arg);
+            } else {
+                try argv.append(self.allocator, if ((req.emit_flags & EmitFlags.RELEASE_O2) != 0) "--opt=O2" else "--opt=O0");
+            }
             if ((req.emit_flags & EmitFlags.ISA_AVX2) != 0) try argv.append(self.allocator, "--isa=avx2");
             if ((req.emit_flags & EmitFlags.WASM_PIC) != 0) try argv.append(self.allocator, "--pic");
             if ((req.emit_flags & EmitFlags.WASM_ATOMICS) != 0) try argv.append(self.allocator, "--wasm-atomics");
+            if ((req.emit_flags & EmitFlags.STATIC_MODULE) != 0) {
+                const slug = req.entry_export_name orelse req.module_id orelse "module";
+                const sm_arg = try std.fmt.allocPrint(self.allocator, "--static-module={s}", .{slug});
+                try owned_args.append(self.allocator, sm_arg);
+                try argv.append(self.allocator, sm_arg);
+            }
             const t_arg = try std.fmt.allocPrint(self.allocator, "--target={s}", .{req.target_triple});
             try owned_args.append(self.allocator, t_arg);
             try argv.append(self.allocator, t_arg);

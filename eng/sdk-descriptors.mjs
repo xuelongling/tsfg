@@ -138,6 +138,12 @@ pub const LinkOptions = struct {
 };
 
 pub fn targetSlug(target: std.Target) []const u8 {
+    if (target.cpu.arch == .wasm32) {
+        return if (std.Target.wasm.featureSetHas(target.cpu.features, .atomics))
+            "wasm32-web-shared"
+        else
+            "wasm32-web-single";
+    }
     return switch (target.os.tag) {
         .windows => if (target.cpu.arch == .aarch64) "windows-arm64" else "windows-x64",
         .macos => if (target.cpu.arch == .aarch64) "macos-arm64" else "macos-x64",
@@ -169,7 +175,7 @@ pub fn addTsfgRuntime(b: *std.Build, module: *std.Build.Module, opts: LinkOption
         b.pathJoin(&.{ opts.sdk_root, "lib", lib_name });
     module.addObjectFile(.{ .cwd_relative = lib_path });
 
-    if (opts.link_system_libs) {
+    if (opts.link_system_libs and target.cpu.arch != .wasm32) {
         if (target.os.tag == .windows) {
             module.linkSystemLibrary("kernel32", .{});
             module.linkSystemLibrary("advapi32", .{});

@@ -34,7 +34,8 @@ comptime {
     // Ensure compiling `runtime/web-exports.zig` directly as a build-obj root exports all
     // core C-ABI engine/module symbols (`tsfg_engine_*`, `tsfg_module_*`, `tsfg_runtime_abi_version`)
     // and deterministic software math symbols (`tsfg_rt_det_fmod_*`).
-    _ = @import("tsfg-runtime.zig");
+    const rt_mod = @import("tsfg-runtime.zig");
+    _ = rt_mod.tsfg_engine_load_static_hot_module_ex;
     _ = numeric_ops.tsfg_rt_det_fmod_f64;
     _ = numeric_ops.tsfg_rt_det_fmod_f32;
 }

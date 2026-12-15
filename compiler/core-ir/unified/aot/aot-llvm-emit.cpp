@@ -18,6 +18,8 @@
 #include "mlir/Transforms/DialectConversion.h"
 #include "mlir/Transforms/Passes.h"
 #include "llvm/IR/Attributes.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/LegacyPassManager.h"
@@ -74,11 +76,17 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
     return true;
   };
 
+  const bool isStaticMod = !opts.staticModulePrefix.empty();
+  const std::string &P = opts.staticModulePrefix;
+  const std::string bootSym = isStaticMod ? (P + "bootstrap") : std::string("tsfg_aot_bootstrap");
+  const std::string cntSym = isStaticMod ? (P + "fn_count") : std::string("tsfg_hot_module_fn_count");
+  const std::string getSym = isStaticMod ? (P + "get_fn") : std::string("tsfg_hot_module_get_fn");
+
   {
-    // 1. Emit `tsfg_aot_bootstrap(ptr eng)`: register compiled functions in the engine's
-    //    FunctionCell hot-dispatch table (`tsfg_rt_register_hot_native`), THEN run `prog.initOrder`!
+    // 1. Emit `tsfg_aot_bootstrap(ptr eng)` (or `<P>bootstrap`): register compiled functions in the
+    //    engine's FunctionCell hot-dispatch table (`tsfg_rt_register_hot_native`), THEN run `prog.initOrder`!
     auto bootTy = b.getFunctionType({ptrTy}, {i32Ty});
-    auto bootFn = mlir::func::FuncOp::create(b, loc, "tsfg_aot_bootstrap", bootTy);
+    auto bootFn = mlir::func::FuncOp::create(b, loc, bootSym, bootTy);
     auto *blk = bootFn.addEntryBlock();
     b.setInsertionPointToStart(blk);
     mlir::Value eng = blk->getArgument(0);
@@ -126,7 +134,8 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
     }
     mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{cI32(0)});
 
-    // 2. Emit stable `TsfgHotNativeFn` aliases (`tsfg_hot_<exportName>`) for emitted & VM-stub exported CPU functions!
+    // 2. Emit stable `TsfgHotNativeFn` aliases (`tsfg_hot_<exportName>` or `<P>export_<exportName>`)
+    //    for emitted & VM-stub exported CPU functions!
     for (const auto &[expName, targetId] : prog.exports) {
       auto fit = prog.fnIndexById.find(targetId);
       if (fit == prog.fnIndexById.end()) continue;
@@ -134,7 +143,8 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
       if (!shouldEmitFn(fidx) && !(isVmTierFn(fidx) && !isPartialEmit)) continue;
       auto it = fnSymById.find(targetId);
       if (it == fnSymById.end()) continue;
-      std::string aliasSym = "tsfg_hot_" + sanitizeSym(expName);
+      std::string aliasSym = isStaticMod ? (P + "export_" + sanitizeSym(expName))
+                                         : ("tsfg_hot_" + sanitizeSym(expName));
       if (aliasSym == it->second || module->lookupSymbol(aliasSym)) continue;
       b.setInsertionPointToEnd(module->getBody());
       auto hotTy = b.getFunctionType({ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, {i32Ty});
@@ -170,11 +180,11 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
     }
 
     // 3. Emit `tsfg_hot_module_fn_count() -> i32` and `tsfg_hot_module_get_fn(i32 idx) -> ptr`
-    //    for single-heap full-function hot-patch DLLs (covers every exposed function 0..N-1).
+    //    (or `<P>fn_count` / `<P>get_fn` in static-module mode).
     {
       b.setInsertionPointToEnd(module->getBody());
       auto cntTy = b.getFunctionType({}, {i32Ty});
-      auto cntFn = mlir::func::FuncOp::create(b, loc, "tsfg_hot_module_fn_count", cntTy);
+      auto cntFn = mlir::func::FuncOp::create(b, loc, cntSym, cntTy);
       auto *cb = cntFn.addEntryBlock();
       b.setInsertionPointToStart(cb);
       mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{cI32(static_cast<int32_t>(prog.functions.size()))});
@@ -182,7 +192,7 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
     {
       b.setInsertionPointToEnd(module->getBody());
       auto getTy = b.getFunctionType({i32Ty}, {ptrTy});
-      auto getFn = mlir::func::FuncOp::create(b, loc, "tsfg_hot_module_get_fn", getTy);
+      auto getFn = mlir::func::FuncOp::create(b, loc, getSym, getTy);
       auto *entry = getFn.addEntryBlock();
       auto *defBlk = new mlir::Block();
       getFn.getBody().push_back(defBlk);
@@ -220,6 +230,7 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
 
 // Lower all `tsfg.*` domain dialect ops into LLVM runtime calls right before LLVM conversion!
 void MlirModuleBuilder::lowerTsfgDomainOps() {
+  const bool isStaticMod = !opts.staticModulePrefix.empty();
   llvm::SmallVector<mlir::Operation *, 64> toErase;
   module->walk([&](mlir::Operation *op) {
     if (auto fuel = llvm::dyn_cast<TsfgFuelOp>(op)) {
@@ -240,9 +251,24 @@ void MlirModuleBuilder::lowerTsfgDomainOps() {
       b.setInsertionPoint(hot);
       int32_t fnId = 0;
       if (auto fa = hot->getAttrOfType<mlir::IntegerAttr>("fn_id")) fnId = static_cast<int32_t>(fa.getInt());
-      mlir::Value res = callRet("tsfg_rt_call_hot", i32Ty,
-                                {hot->getOperand(0), cI32(fnId), hot->getOperand(1),
-                                 hot->getOperand(2), hot->getOperand(3), hot->getOperand(4)});
+      mlir::Value res;
+      if (isStaticMod && fnId >= 0 && static_cast<size_t>(fnId) < prog.functions.size() &&
+          shouldEmitFn(static_cast<uint32_t>(fnId)) && !isVmTierFn(static_cast<uint32_t>(fnId))) {
+        const uint32_t ufn = static_cast<uint32_t>(fnId);
+        const std::string &targetSym =
+            (patchRedirectPlan.enabled && patchRedirectPlan.stubSymByFnIdx.count(ufn))
+                ? patchRedirectPlan.stubSymByFnIdx.at(ufn)
+                : fnSymById[prog.functions[ufn].id];
+        auto fnAddrOp = TsfgFnAddrOp::create(b, loc, mlir::TypeRange{ptrTy}, mlir::ValueRange{});
+        fnAddrOp->setAttr("target_sym", b.getStringAttr(targetSym));
+        res = callRet("tsfg_rt_call_hot_local", i32Ty,
+                      {hot->getOperand(0), fnAddrOp->getResult(0), hot->getOperand(1),
+                       hot->getOperand(2), hot->getOperand(3), hot->getOperand(4)});
+      } else {
+        res = callRet("tsfg_rt_call_hot", i32Ty,
+                      {hot->getOperand(0), cI32(fnId), hot->getOperand(1),
+                       hot->getOperand(2), hot->getOperand(3), hot->getOperand(4)});
+      }
       hot->getResult(0).replaceAllUsesWith(res);
       toErase.push_back(op);
     } else if (llvm::isa<TsfgBorrowBeginOp>(op) || llvm::isa<TsfgBorrowEndOp>(op) ||
@@ -326,6 +352,9 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     emittedFnIds.push_back(prog.functions[i].id);
   }
   const bool hasMixedTier = !interpretedFnIndices.empty();
+  const bool isStaticMod = !opts.staticModulePrefix.empty();
+  const std::string &P = opts.staticModulePrefix;
+  const std::string fnSymPrefix = isStaticMod ? (P + "fn_") : std::string("tsfg_hot_fn_");
   llvm::json::Object exportsObj;
   for (const auto &[expName, targetId] : prog.exports) {
     auto fit = prog.fnIndexById.find(targetId);
@@ -336,11 +365,13 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     const bool vmTier = isVmTierFn(fidx);
     llvm::json::Array pTypes;
     for (const auto &p : hf.params) pTypes.push_back(p.type);
+    const std::string hotAlias =
+        isStaticMod ? (P + "export_" + sanitizeSym(expName)) : ("tsfg_hot_" + sanitizeSym(expName));
     exportsObj[expName] = llvm::json::Object{
         {"fnIdx", static_cast<int64_t>(fit->second)},
         {"functionId", hf.id},
         {"sym", fnSymById[hf.id]},
-        {"hotSym", "tsfg_hot_" + sanitizeSym(expName)},
+        {"hotSym", hotAlias},
         {"emitted", shouldEmitFn(fidx) || (vmTier && !isPartialEmit)},
         {"tier", vmTier ? "vm" : "aot"},
         {"paramCount", static_cast<int64_t>(hf.params.size())},
@@ -361,12 +392,12 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     auto sit = fnSymById.find(initId);
     if (sit != fnSymById.end()) initFnSyms.push_back(sit->second);
   }
-  out.metadata = llvm::json::Object{
+  llvm::json::Object metaRoot{
       {"family", "tsfg.unified-aot-meta"},
       {"targetTriple", opts.targetTriple},
       {"runtimeAbi", "tsfg_rt"},
       {"optLevel", opts.optLevel},
-      {"bootstrapSym", "tsfg_aot_bootstrap"},
+      {"bootstrapSym", isStaticMod ? (P + "bootstrap") : std::string("tsfg_aot_bootstrap")},
       {"abiHash", prog.abiHash},
       {"staticSchemaHash", prog.staticSchemaHash},
       {"globalCount", static_cast<int64_t>(totalGlobals)},
@@ -380,6 +411,16 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
       {"initFnSyms", std::move(initFnSyms)},
       {"exports", std::move(exportsObj)},
   };
+  if (isStaticMod) {
+    metaRoot["staticModule"] = true;
+    metaRoot["staticModuleSlug"] = opts.staticModuleSlug;
+    metaRoot["staticModulePrefix"] = P;
+    metaRoot["descSym"] = P + "desc";
+    metaRoot["descPtrSym"] = P + "desc_ptr";
+    metaRoot["companionTbcPtrSym"] = P + "companion_tbc_ptr";
+    metaRoot["companionTbcLenSym"] = P + "companion_tbc_len";
+  }
+  out.metadata = llvm::json::Value(std::move(metaRoot));
 
   if (opts.emitKind == AotEmitKind::Mlir) {
     llvm::raw_string_ostream os(out.text);
@@ -541,21 +582,184 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     if (opts.optLevel == 0) {
       f.addFnAttr(llvm::Attribute::OptimizeNone);
       f.addFnAttr(llvm::Attribute::NoInline);
-    } else if (opts.aotProfile == AotProfile::DevHotreload && f.getName().starts_with("tsfg_hot_fn_")) {
+    } else if (opts.aotProfile == AotProfile::DevHotreload && f.getName().starts_with(fnSymPrefix)) {
       f.addFnAttr(llvm::Attribute::NoInline);
     }
   }
 
-  // Emit `tsfg_aot_profile_id()`, 64B-aligned `PatchRedirectTable` (`release-patchable`),
+  // Emit `tsfg_aot_profile_id()` / `<P>profile_id()`, 64B-aligned `PatchRedirectTable` (`release-patchable`),
   // and `release-lto` internal linkage before running the post-SROA optimization pipeline.
   LoopSimdPipelineReport loopReport;
-  emitAotProfileIdFn(*llvmMod, opts.aotProfile, isWin64, defaultFeatures, isWasm32);
-  if (patchRedirectPlan.enabled) {
+  emitAotProfileIdFn(*llvmMod, opts.aotProfile, isWin64, defaultFeatures, isWasm32, P);
+  if (patchRedirectPlan.enabled || isStaticMod) {
     if (!emitPatchRedirectTableAndStubs(*llvmMod, patchRedirectPlan, isWin64, defaultFeatures, error,
-                                        isWasm32, opts.wasmAtomics)) {
+                                        isWasm32, opts.wasmAtomics, P)) {
       return false;
     }
   }
+
+  // In static-module mode, emit `TsfgHotModuleDesc` (`<P>desc` + `<P>desc_ptr`), companion `.tbc`
+  // accessors (`<P>companion_tbc_ptr` / `<P>companion_tbc_len`), and inline closure cell registration
+  // so arbitrary N static AOT `.o` modules link into ONE native or wasm32 binary cleanly!
+  if (isStaticMod) {
+    auto *i32TyL = llvm::Type::getInt32Ty(llvmCtx);
+    auto *usizeTyL = isWasm32 ? llvm::Type::getInt32Ty(llvmCtx) : llvm::Type::getInt64Ty(llvmCtx);
+    auto *ptrTyL = llvm::PointerType::getUnqual(llvmCtx);
+    const llvm::Align ptrAlign(isWasm32 ? 4u : 8u);
+
+    auto stampHelperAttrs = [&](llvm::Function *fn) {
+      fn->setVisibility(llvm::GlobalValue::DefaultVisibility);
+      fn->addFnAttr("target-cpu", targetCpu);
+      fn->addFnAttr("target-features", defaultFeatures);
+      fn->addFnAttr("no-trapping-math", "true");
+      fn->addFnAttr("fp-contract", "off");
+      fn->addFnAttr(llvm::Attribute::NoUnwind);
+    };
+
+    auto *exportEntryTy = llvm::StructType::create(llvmCtx, {ptrTyL, ptrTyL}, "TsfgHotExportEntry");
+    auto *moduleDescTy = llvm::StructType::create(
+        llvmCtx, {i32TyL, i32TyL, i32TyL, i32TyL, ptrTyL, ptrTyL}, "TsfgHotModuleDesc");
+
+    std::vector<llvm::Constant *> descExportEntries;
+    for (const auto &[expName, targetId] : prog.exports) {
+      auto fit = prog.fnIndexById.find(targetId);
+      if (fit == prog.fnIndexById.end()) continue;
+      const uint32_t fidx = static_cast<uint32_t>(fit->second);
+      const auto &hf = prog.functions[fidx];
+      if (hf.kind == "gpu_kernel") continue;
+      if (!shouldEmitFn(fidx) && !(isVmTierFn(fidx) && !isPartialEmit)) continue;
+      const std::string aliasSym = P + "export_" + sanitizeSym(expName);
+      llvm::Function *expFn = llvmMod->getFunction(aliasSym);
+      if (!expFn) {
+        auto sit = fnSymById.find(targetId);
+        if (sit != fnSymById.end()) expFn = llvmMod->getFunction(sit->second);
+      }
+      if (!expFn) continue;
+      auto *nameArr = llvm::ConstantDataArray::getString(llvmCtx, expName, /*AddNull=*/true);
+      auto *nameGv = new llvm::GlobalVariable(
+          *llvmMod, nameArr->getType(), /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+          nameArr, ".tsfg_exp_name_" + sanitizeSym(expName));
+      nameGv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+      descExportEntries.push_back(llvm::ConstantStruct::get(exportEntryTy, {nameGv, expFn}));
+    }
+
+    std::vector<llvm::Constant *> descInitFns;
+    for (const auto &initId : prog.initOrder) {
+      auto fit = prog.fnIndexById.find(initId);
+      if (fit == prog.fnIndexById.end()) continue;
+      const uint32_t fidx = static_cast<uint32_t>(fit->second);
+      if (prog.functions[fidx].body.empty() || prog.functions[fidx].kind == "gpu_kernel") continue;
+      if (!shouldEmitFn(fidx) && !(isVmTierFn(fidx) && !isPartialEmit)) continue;
+      auto sit = fnSymById.find(initId);
+      if (sit == fnSymById.end()) continue;
+      if (llvm::Function *initFn = llvmMod->getFunction(sit->second)) {
+        descInitFns.push_back(initFn);
+      }
+    }
+
+    llvm::Constant *exportsArrPtr = llvm::ConstantPointerNull::get(ptrTyL);
+    if (!descExportEntries.empty()) {
+      auto *expArrTy = llvm::ArrayType::get(exportEntryTy, descExportEntries.size());
+      auto *expArrGv = new llvm::GlobalVariable(
+          *llvmMod, expArrTy, /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+          llvm::ConstantArray::get(expArrTy, descExportEntries), "g_" + P + "exports");
+      expArrGv->setAlignment(ptrAlign);
+      exportsArrPtr = expArrGv;
+    }
+
+    llvm::Constant *initsArrPtr = llvm::ConstantPointerNull::get(ptrTyL);
+    if (!descInitFns.empty()) {
+      auto *initArrTy = llvm::ArrayType::get(ptrTyL, descInitFns.size());
+      auto *initArrGv = new llvm::GlobalVariable(
+          *llvmMod, initArrTy, /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+          llvm::ConstantArray::get(initArrTy, descInitFns), "g_" + P + "inits");
+      initArrGv->setAlignment(ptrAlign);
+      initsArrPtr = initArrGv;
+    }
+
+    auto *descInit = llvm::ConstantStruct::get(
+        moduleDescTy,
+        {llvm::ConstantInt::get(i32TyL, 0x54534647u), // 'TSFG'
+         llvm::ConstantInt::get(i32TyL, 1u),
+         llvm::ConstantInt::get(i32TyL, static_cast<uint32_t>(descExportEntries.size())),
+         llvm::ConstantInt::get(i32TyL, static_cast<uint32_t>(descInitFns.size())),
+         exportsArrPtr,
+         initsArrPtr});
+    auto *descGv = new llvm::GlobalVariable(
+        *llvmMod, moduleDescTy, /*isConstant=*/true, llvm::GlobalValue::ExternalLinkage,
+        descInit, P + "desc");
+    descGv->setAlignment(ptrAlign);
+    descGv->setVisibility(llvm::GlobalValue::DefaultVisibility);
+
+    {
+      auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTyL, {}, false),
+                                        llvm::GlobalValue::ExternalLinkage, P + "desc_ptr", llvmMod.get());
+      stampHelperAttrs(fn);
+      llvm::IRBuilder<> irb(llvm::BasicBlock::Create(llvmCtx, "entry", fn));
+      irb.CreateRet(descGv);
+    }
+
+    llvm::GlobalVariable *compTbcGv = nullptr;
+    if (!opts.companionBytecode.empty()) {
+      auto *arr = llvm::ConstantDataArray::get(
+          llvmCtx, llvm::ArrayRef<uint8_t>(opts.companionBytecode.data(), opts.companionBytecode.size()));
+      compTbcGv = new llvm::GlobalVariable(
+          *llvmMod, arr->getType(), /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+          arr, "g_" + P + "companion_tbc");
+      compTbcGv->setAlignment(llvm::Align(8));
+    }
+    {
+      auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTyL, {}, false),
+                                        llvm::GlobalValue::ExternalLinkage, P + "companion_tbc_ptr",
+                                        llvmMod.get());
+      stampHelperAttrs(fn);
+      llvm::IRBuilder<> irb(llvm::BasicBlock::Create(llvmCtx, "entry", fn));
+      irb.CreateRet(compTbcGv ? static_cast<llvm::Value *>(compTbcGv)
+                              : static_cast<llvm::Value *>(llvm::ConstantPointerNull::get(ptrTyL)));
+    }
+    {
+      auto *fn = llvm::Function::Create(llvm::FunctionType::get(usizeTyL, {}, false),
+                                        llvm::GlobalValue::ExternalLinkage, P + "companion_tbc_len",
+                                        llvmMod.get());
+      stampHelperAttrs(fn);
+      llvm::IRBuilder<> irb(llvm::BasicBlock::Create(llvmCtx, "entry", fn));
+      irb.CreateRet(llvm::ConstantInt::get(usizeTyL, opts.companionBytecode.size()));
+    }
+
+    // Auto-register module-local AOT closure targets before every `tsfg_rt_alloc_closure(eng, tidx, env)`
+    // so closures work across multiple static modules and engines without requiring bootstrap calls!
+    if (llvm::Function *allocClFn = llvmMod->getFunction("tsfg_rt_alloc_closure")) {
+      llvm::Function *regHotFn = llvmMod->getFunction("tsfg_rt_register_hot_native");
+      if (!regHotFn) {
+        auto *regTy = llvm::FunctionType::get(i32TyL, {ptrTyL, i32TyL, ptrTyL}, false);
+        regHotFn = llvm::Function::Create(regTy, llvm::GlobalValue::ExternalLinkage,
+                                          "tsfg_rt_register_hot_native", llvmMod.get());
+      }
+      llvm::SmallVector<llvm::CallBase *, 16> clCalls;
+      for (llvm::User *u : allocClFn->users()) {
+        if (auto *cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+          if (cb->arg_size() >= 2) clCalls.push_back(cb);
+        }
+      }
+      for (llvm::CallBase *cb : clCalls) {
+        auto *ci = llvm::dyn_cast<llvm::ConstantInt>(cb->getArgOperand(1));
+        if (!ci) continue;
+        const uint64_t tidx64 = ci->getZExtValue();
+        if (tidx64 >= prog.functions.size()) continue;
+        const uint32_t tidx = static_cast<uint32_t>(tidx64);
+        if (!shouldEmitFn(tidx) || isVmTierFn(tidx)) continue;
+        const std::string &targetSym =
+            (patchRedirectPlan.enabled && patchRedirectPlan.stubSymByFnIdx.count(tidx))
+                ? patchRedirectPlan.stubSymByFnIdx.at(tidx)
+                : fnSymById[prog.functions[tidx].id];
+        if (llvm::Function *targetFn = llvmMod->getFunction(targetSym)) {
+          llvm::IRBuilder<> irb(cb);
+          irb.CreateCall(regHotFn, {cb->getArgOperand(0), cb->getArgOperand(1), targetFn});
+        }
+      }
+    }
+  }
+
   if (opts.aotProfile == AotProfile::ReleaseLto) {
     internalizeForReleaseLto(prog, opts, hasMixedTier, isPartialEmit, escapedFnIndices, *llvmMod, loopReport);
   }
@@ -568,6 +772,34 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   annotateProvenNoAliasMetadata(prog, *llvmMod, pureScalarNoGcMask, loopReport);
   if (!runStrictLoopSimdOptPipeline(*llvmMod, tm.get(), opts, loopReport, error)) {
     return false;
+  }
+
+  // Belt-and-suspenders symbol isolation pass for static-module objects:
+  // internalize module-local helper routines and verify ZERO unprefixed external symbols leak.
+  if (isStaticMod) {
+    for (const char *helperSym :
+         {"tsfg_rt_str_eq_helper", "tsfg_strict_eq_helper", "tsfg_val_to_string_helper"}) {
+      if (llvm::Function *hf = llvmMod->getFunction(helperSym); hf && !hf->isDeclaration()) {
+        hf->setLinkage(llvm::GlobalValue::InternalLinkage);
+        hf->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
+      }
+    }
+    for (llvm::Function &f : *llvmMod) {
+      if (f.isDeclaration() || f.hasLocalLinkage()) continue;
+      if (!f.getName().starts_with(P)) {
+        error = "[static-module-isolation] unprefixed external function symbol leaked: '" +
+                f.getName().str() + "' (expected prefix '" + P + "')";
+        return false;
+      }
+    }
+    for (llvm::GlobalVariable &gv : llvmMod->globals()) {
+      if (gv.isDeclaration() || gv.hasLocalLinkage()) continue;
+      if (!gv.getName().starts_with(P)) {
+        error = "[static-module-isolation] unprefixed external global symbol leaked: '" +
+                gv.getName().str() + "' (expected prefix '" + P + "')";
+        return false;
+      }
+    }
   }
 
   if (auto *metaObj = out.metadata.getAsObject()) {
@@ -610,7 +842,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
       for (size_t i = 0; i < prog.functions.size(); ++i) {
         const uint32_t fidx = static_cast<uint32_t>(i);
         if (!shouldEmitFn(fidx)) continue;
-        std::string sym = "tsfg_hot_fn_" + std::to_string(i);
+        std::string sym = fnSymPrefix + std::to_string(i);
         if (auto *f = llvmMod->getFunction(sym); f && !f->isDeclaration() && f->hasExternalLinkage()) {
           liveIndices.push_back(static_cast<int64_t>(i));
           liveIds.push_back(prog.functions[i].id);
@@ -623,7 +855,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     (*metaObj)["aotProfileId"] = static_cast<int64_t>(static_cast<uint32_t>(opts.aotProfile));
     (*metaObj)["targetIsa"] = isWasm32 ? "simd128" : opts.targetIsa;
     (*metaObj)["pointerBits"] = static_cast<int64_t>(ptrBits);
-    (*metaObj)["patchRedirectTable"] = buildPatchRedirectMetaJson(patchRedirectPlan);
+    (*metaObj)["patchRedirectTable"] = buildPatchRedirectMetaJson(patchRedirectPlan, P);
     (*metaObj)["ecsKernels"] = std::move(kernelArr);
     (*metaObj)["e3OptReport"] = llvm::json::Object{
         {"noaliasAnnotatedFns", static_cast<int64_t>(loopReport.noaliasAnnotatedFns)},

@@ -392,6 +392,44 @@ pub fn invokeNativeFnFromVm(
     return .{ .handled = true, .value = vm.TypedVal.fromTsfgVal(out_val) };
 }
 
+const StaticAotScopeGuard = struct {
+    eng: *TsfgEngine,
+    prev_gblk: u32,
+    prev_cbase: u32,
+    prev_mid: u32,
+
+    fn enter(eng: *TsfgEngine, cell: CrossTierFnCell) StaticAotScopeGuard {
+        const g = StaticAotScopeGuard{
+            .eng = eng,
+            .prev_gblk = eng.aot.active_static_global_block_idx,
+            .prev_cbase = eng.aot.active_static_cell_base,
+            .prev_mid = eng.aot.active_static_mod_id,
+        };
+        const globals_mod = @import("module-globals.zig");
+        if (cell.global_block_idx >= globals_mod.VM_BLOCK_IDX_MIN and
+            cell.global_block_idx <= globals_mod.VM_BLOCK_IDX_MAX)
+        {
+            eng.aot.active_static_global_block_idx = cell.global_block_idx;
+            eng.aot.active_static_mod_id = cell.module_id;
+            eng.aot.active_static_cell_base = if (cell.module_id != 0)
+                (if (eng.cross_tier.modules.get(cell.module_id)) |mr| mr.cell_base else 0)
+            else
+                0;
+        } else if (cell.global_block_idx >= globals_mod.AOT_BLOCK_IDX_MIN) {
+            eng.aot.active_static_global_block_idx = 0;
+            eng.aot.active_static_cell_base = 0;
+            eng.aot.active_static_mod_id = 0;
+        }
+        return g;
+    }
+
+    fn leave(self: StaticAotScopeGuard) void {
+        self.eng.aot.active_static_global_block_idx = self.prev_gblk;
+        self.eng.aot.active_static_cell_base = self.prev_cbase;
+        self.eng.aot.active_static_mod_id = self.prev_mid;
+    }
+};
+
 /// Zero-copy `VM -> AOT` thunk driven from a `CrossTierFnCell`.
 pub fn vmToAotThunk(
     eng: *TsfgEngine,
@@ -403,6 +441,8 @@ pub fn vmToAotThunk(
     const aot_fn = cell.aot_fn_ptr orelse {
         return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
     };
+    const scope = StaticAotScopeGuard.enter(eng, cell);
+    defer scope.leave();
     return invokeNativeFnFromVm(eng, vm_inst, aot_fn, env_obj, args, cell.env_param_shift);
 }
 
@@ -509,6 +549,8 @@ pub fn invokeCrossTierCellFromAot(
                 eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
                 return c_eng.TRAP_INVALID_HANDLE;
             };
+            const scope = StaticAotScopeGuard.enter(eng, cell);
+            defer scope.leave();
             const status = native_fn(eng, env_obj, args_ptr, argc, out_val);
             if (status != 0) return status;
             if (eng.aot.trap_code != c_eng.TRAP_NONE) return eng.aot.trap_code;

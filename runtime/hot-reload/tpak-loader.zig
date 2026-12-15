@@ -58,7 +58,9 @@ const SlotDescriptor = types.SlotDescriptor;
 // ============================================================================
 // Dual-Slot Mounted State & Multi-Engine Refcounted `PatchRedirectTable`
 // ============================================================================
-pub const TrampolineTable = *const [MAX_PATCH_REDIRECT_SLOTS]host_types.TsfgHotNativeFn;
+pub const MAX_BOUND_REDIRECT_TABLES: usize = 64;
+pub const MAX_REDIRECT_TRAMPOLINES: usize = 512;
+pub const TrampolineTable = *const [MAX_REDIRECT_TRAMPOLINES]host_types.TsfgHotNativeFn;
 
 pub const PatchRedirectBinding = struct {
     table_ptr: [*]?*anyopaque,
@@ -74,6 +76,14 @@ pub const PatchRedirectBinding = struct {
     }
 };
 
+pub const BoundRedirectTable = struct {
+    binding: PatchRedirectBinding,
+    vbase: u32 = 0,
+    patched_slots_mask: u256 = 0,
+    ref_count: u32 = 1,
+    is_primary: bool = false,
+};
+
 pub const TpakEngineHooks = struct {
     ctx: ?*anyopaque = null,
     init_vm_fn: *const fn (ctx: ?*anyopaque, vm_inst: *vm.VmInstance) void,
@@ -85,6 +95,7 @@ const GlobalRedirectTableEntry = struct {
     table_ptr: [*]?*anyopaque,
     descriptors: [*]const host_types.TsfgPatchRedirectEntry,
     slot_count: u32,
+    vbase: u32,
     engine_bind_count: u32 = 0,
     slot_patch_counts: [MAX_PATCH_REDIRECT_SLOTS]u32 = [_]u32{0} ** MAX_PATCH_REDIRECT_SLOTS,
 };
@@ -93,32 +104,71 @@ const MAX_GLOBAL_REDIRECT_TABLES: usize = 64;
 var global_redirect_lock: types.SpinLock = .{};
 var global_redirect_tables: [MAX_GLOBAL_REDIRECT_TABLES]?GlobalRedirectTableEntry = [_]?GlobalRedirectTableEntry{null} ** MAX_GLOBAL_REDIRECT_TABLES;
 
-fn registerGlobalRedirectTable(rb: PatchRedirectBinding) void {
+fn vrangeOverlapsLocked(cand_base: u32, cand_len: u32) bool {
+    const cand_end = cand_base +| cand_len;
+    for (&global_redirect_tables) |*slot| {
+        if (slot.*) |*ent| {
+            const ent_end = ent.vbase +| ent.slot_count;
+            if (cand_base < ent_end and ent.vbase < cand_end) return true;
+        }
+    }
+    return false;
+}
+
+fn findFreeVBaseLocked(slot_count: u32) ?u32 {
+    if (slot_count == 0 or slot_count > MAX_REDIRECT_TRAMPOLINES) return null;
+    var cand: u32 = 0;
+    const limit: u32 = @intCast(MAX_REDIRECT_TRAMPOLINES);
+    while (cand + slot_count <= limit) {
+        var blocked_end: u32 = 0;
+        for (&global_redirect_tables) |*slot| {
+            if (slot.*) |*ent| {
+                const ent_end = ent.vbase +| ent.slot_count;
+                if (cand < ent_end and ent.vbase < cand + slot_count) {
+                    if (ent_end > blocked_end) blocked_end = ent_end;
+                }
+            }
+        }
+        if (blocked_end == 0) return cand;
+        cand = blocked_end;
+    }
+    return null;
+}
+
+fn registerGlobalRedirectTable(rb: PatchRedirectBinding) TpakError!u32 {
     global_redirect_lock.lock();
     defer global_redirect_lock.unlock();
     var free_idx: ?usize = null;
     for (&global_redirect_tables, 0..) |*slot, i| {
         if (slot.*) |*ent| {
             if (ent.table_ptr == rb.table_ptr) {
-                ent.engine_bind_count += 1;
                 if (rb.slot_count > ent.slot_count) {
+                    const extra = rb.slot_count - ent.slot_count;
+                    if (ent.vbase + rb.slot_count > MAX_REDIRECT_TRAMPOLINES or
+                        vrangeOverlapsLocked(ent.vbase + ent.slot_count, extra))
+                    {
+                        return error.SlotBindingMismatch;
+                    }
                     ent.slot_count = rb.slot_count;
                     ent.descriptors = rb.descriptors;
                 }
-                return;
+                ent.engine_bind_count += 1;
+                return ent.vbase;
             }
         } else if (free_idx == null) {
             free_idx = i;
         }
     }
-    if (free_idx) |fi| {
-        global_redirect_tables[fi] = .{
-            .table_ptr = rb.table_ptr,
-            .descriptors = rb.descriptors,
-            .slot_count = rb.slot_count,
-            .engine_bind_count = 1,
-        };
-    }
+    const fi = free_idx orelse return error.SlotBindingMismatch;
+    const vbase = findFreeVBaseLocked(rb.slot_count) orelse return error.SlotBindingMismatch;
+    global_redirect_tables[fi] = .{
+        .table_ptr = rb.table_ptr,
+        .descriptors = rb.descriptors,
+        .slot_count = rb.slot_count,
+        .vbase = vbase,
+        .engine_bind_count = 1,
+    };
+    return vbase;
 }
 
 fn unregisterGlobalRedirectTable(rb: PatchRedirectBinding) void {
@@ -140,7 +190,7 @@ fn unregisterGlobalRedirectTable(rb: PatchRedirectBinding) void {
 
 /// Refcounted multi-engine transition from `old_mask` -> `new_mask` on `rb.table_ptr`.
 /// Only restores a table slot to `original_fn_ptr` when the last engine patching that slot unpatches it.
-fn syncGlobalRedirectSlots(rb: PatchRedirectBinding, engine_mask: *u256, new_mask: u256) void {
+fn syncGlobalRedirectSlots(rb: PatchRedirectBinding, vbase: u32, engine_mask: *u256, new_mask: u256) void {
     const old_mask = engine_mask.*;
     engine_mask.* = new_mask;
 
@@ -163,8 +213,10 @@ fn syncGlobalRedirectSlots(rb: PatchRedirectBinding, engine_mask: *u256, new_mas
         const was_patched = (old_mask & bit) != 0;
         const now_patched = (new_mask & bit) != 0;
         if (!was_patched and now_patched) {
+            const vslot: usize = @as(usize, vbase) + i;
+            if (vslot >= MAX_REDIRECT_TRAMPOLINES) continue;
             if (found_ent) |ent| ent.slot_patch_counts[i] += 1;
-            const tramp_ptr: ?*anyopaque = @ptrFromInt(@intFromPtr(rb.trampolines[i]));
+            const tramp_ptr: ?*anyopaque = @ptrFromInt(@intFromPtr(rb.trampolines[vslot]));
             @atomicStore(?*anyopaque, &rb.table_ptr[i], tramp_ptr, .release);
         } else if (was_patched and !now_patched) {
             var remaining: u32 = 0;
@@ -181,19 +233,22 @@ fn syncGlobalRedirectSlots(rb: PatchRedirectBinding, engine_mask: *u256, new_mas
 
 /// Fallback lookup for an unpatched engine entering a process-global trampoline slot
 /// when that engine did not explicitly bind the redirect table itself.
-pub fn lookupGlobalOriginalFn(slot_idx: u32) ?*anyopaque {
-    if (slot_idx >= MAX_PATCH_REDIRECT_SLOTS) return null;
+pub fn lookupGlobalOriginalFn(vslot: u32) ?*anyopaque {
+    if (vslot >= MAX_REDIRECT_TRAMPOLINES) return null;
     global_redirect_lock.lock();
     defer global_redirect_lock.unlock();
     var matched: ?*anyopaque = null;
-    for (global_redirect_tables) |slot| {
-        if (slot) |ent| {
-            if (slot_idx < ent.slot_count and ent.slot_patch_counts[slot_idx] > 0) {
-                const orig = ent.descriptors[slot_idx].original_fn_ptr;
-                if (matched == null) {
-                    matched = orig;
-                } else if (matched != orig) {
-                    return null;
+    for (&global_redirect_tables) |*slot| {
+        if (slot.*) |*ent| {
+            if (vslot >= ent.vbase and vslot < ent.vbase + ent.slot_count) {
+                const local_idx = vslot - ent.vbase;
+                if (local_idx < MAX_PATCH_REDIRECT_SLOTS and ent.slot_patch_counts[local_idx] > 0) {
+                    const orig = ent.descriptors[local_idx].original_fn_ptr;
+                    if (matched == null) {
+                        matched = orig;
+                    } else if (matched != orig) {
+                        return null;
+                    }
                 }
             }
         }
@@ -201,11 +256,11 @@ pub fn lookupGlobalOriginalFn(slot_idx: u32) ?*anyopaque {
     return matched;
 }
 
-fn slotMaskForTpak(rb: PatchRedirectBinding, slot: *const TpakSlot) u256 {
+fn slotMaskForTable(bt: *const BoundRedirectTable, slot: *const TpakSlot) u256 {
     var mask: u256 = 0;
-    const limit: u32 = @min(rb.slot_count, @as(u32, MAX_PATCH_REDIRECT_SLOTS));
+    const limit: u32 = @min(bt.binding.slot_count, @as(u32, MAX_PATCH_REDIRECT_SLOTS));
     for (slot.bindings) |b| {
-        if (b.slot_id != TPAK_NO_SLOT and b.slot_id < limit) {
+        if (b.slot_id != TPAK_NO_SLOT and b.slot_id < limit and b.resolved_table_ptr == bt.binding.table_ptr) {
             mask |= (@as(u256, 1) << @intCast(b.slot_id));
         }
     }
@@ -221,12 +276,15 @@ pub const TpakMountedModule = struct {
 
 pub const TpakSlotBinding = struct {
     slot_id: u32,
+    resolved_vslot: u32 = TPAK_NO_SLOT,
+    resolved_table_ptr: ?[*]?*anyopaque = null,
     function_id: u32,
     module_idx: u32,
     patch_fn_idx: u32,
     param_count: u16,
     sig_hash: u64,
     bc_fn_id: [32]u8,
+    fn_name: []u8 = &.{},
 };
 
 pub const TpakSlot = struct {
@@ -268,6 +326,12 @@ pub const TpakSlot = struct {
         return null;
     }
 
+    pub fn findRedirectVSlot(self: *const TpakSlot, vslot: u32) ?TpakSlotBinding {
+        if (vslot == TPAK_NO_SLOT) return null;
+        for (self.bindings) |b| if (b.resolved_vslot == vslot) return b;
+        return null;
+    }
+
     pub fn hasFunctionId(self: *const TpakSlot, fid: u32) bool {
         for (self.bindings) |b| if (b.function_id == fid) return true;
         return false;
@@ -286,6 +350,9 @@ pub const TpakSlot = struct {
             m.vm_inst.destroy();
             m.owned_mod.release(allocator);
         }
+        for (self.bindings) |b| {
+            if (b.fn_name.len > 0) allocator.free(b.fn_name);
+        }
         if (self.modules.len > 0) allocator.free(self.modules);
         if (self.bindings.len > 0) allocator.free(self.bindings);
         if (self.tmeta_json) |tm| allocator.free(tm);
@@ -293,23 +360,24 @@ pub const TpakSlot = struct {
     }
 };
 
-fn makeHrSlotTrampoline(comptime slot_idx: u32) host_types.TsfgHotNativeFn {
+fn makeHrSlotTrampoline(comptime vslot_idx: u32) host_types.TsfgHotNativeFn {
     return struct {
         fn call(eng_raw: ?*anyopaque, env_obj: ?*anyopaque, args: ?[*]const rt_mod.TsfgVal, argc: u32, out_val: ?*rt_mod.TsfgVal) callconv(.c) i32 {
-            return dispatchStandaloneHrSlot(eng_raw, slot_idx, env_obj, args, argc, out_val);
+            return dispatchStandaloneHrSlot(eng_raw, vslot_idx, env_obj, args, argc, out_val);
         }
     }.call;
 }
 
-pub const HR_SLOT_TRAMPOLINES: [MAX_PATCH_REDIRECT_SLOTS]host_types.TsfgHotNativeFn = blk: {
-    var arr: [MAX_PATCH_REDIRECT_SLOTS]host_types.TsfgHotNativeFn = undefined;
-    for (0..MAX_PATCH_REDIRECT_SLOTS) |i| arr[i] = makeHrSlotTrampoline(@intCast(i));
+pub const HR_SLOT_TRAMPOLINES: [MAX_REDIRECT_TRAMPOLINES]host_types.TsfgHotNativeFn = blk: {
+    @setEvalBranchQuota(4096);
+    var arr: [MAX_REDIRECT_TRAMPOLINES]host_types.TsfgHotNativeFn = undefined;
+    for (0..MAX_REDIRECT_TRAMPOLINES) |i| arr[i] = makeHrSlotTrampoline(@intCast(i));
     break :blk arr;
 };
 
 fn dispatchStandaloneHrSlot(
     eng_raw: ?*anyopaque,
-    slot_idx: u32,
+    vslot_idx: u32,
     env_obj: ?*anyopaque,
     args_ptr: ?[*]const rt_mod.TsfgVal,
     argc: u32,
@@ -319,24 +387,24 @@ fn dispatchStandaloneHrSlot(
     const hr: *HotReloadRuntime = @ptrCast(@alignCast(eng_raw orelse return 13));
     hr.publish_lock.lock();
     const slot_opt = hr.tpak.active_tpak.load(.acquire);
-    const rb_opt = hr.tpak.redirect_binding;
     var pinned_slot: ?*TpakSlot = null;
     var matched_binding: ?TpakSlotBinding = null;
+    var orig_fallback: ?*anyopaque = null;
     if (slot_opt) |s| {
-        if (s.findRedirectSlot(slot_idx)) |b| {
+        if (s.findRedirectVSlot(vslot_idx)) |b| {
             s.retain();
             s.enterCall();
             pinned_slot = s;
             matched_binding = b;
         }
     }
+    if (pinned_slot == null) {
+        orig_fallback = hr.tpak.lookupOriginalFnByVSlotLocked(vslot_idx);
+    }
     hr.publish_lock.unlock();
 
     if (pinned_slot == null) {
-        const orig_ptr: ?*anyopaque = if (rb_opt) |rb|
-            (if (slot_idx < rb.slot_count) rb.descriptors[slot_idx].original_fn_ptr else null)
-        else
-            lookupGlobalOriginalFn(slot_idx);
+        const orig_ptr: ?*anyopaque = orig_fallback orelse lookupGlobalOriginalFn(vslot_idx);
         if (orig_ptr) |op| {
             const orig_fn: host_types.TsfgHotNativeFn = @ptrFromInt(@intFromPtr(op));
             return orig_fn(eng_raw, env_obj, args_ptr, argc, out_val);
@@ -370,7 +438,9 @@ pub const TpakManager = struct {
     pinned_pubkey: ?[32]u8 = null,
     pinned_base_hash: ?[32]u8 = null,
     redirect_binding: ?PatchRedirectBinding = null,
-    patched_slots_mask: u256 = 0,
+    bound_tables: [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable = [_]?BoundRedirectTable{null} ** MAX_BOUND_REDIRECT_TABLES,
+    bound_table_count: u32 = 0,
+    bound_tables_gen: u64 = 0,
     active_tpak: std.atomic.Value(?*TpakSlot) = std.atomic.Value(?*TpakSlot).init(null),
     last_known_good_tpak: std.atomic.Value(?*TpakSlot) = std.atomic.Value(?*TpakSlot).init(null),
     base_cell_descs: std.AutoHashMapUnmanaged(u32, *SlotDescriptor) = .empty,
@@ -396,19 +466,48 @@ pub const TpakManager = struct {
             self.last_known_good_tpak.load(.acquire) != null or
             self.pinned_pubkey != null or
             self.pinned_base_hash != null or
-            self.redirect_binding != null;
+            self.redirect_binding != null or
+            self.bound_table_count > 0;
     }
 
     pub fn setEngineHooks(self: *TpakManager, hooks: ?TpakEngineHooks) void {
         self.engine_hooks = hooks;
     }
 
-    pub fn deinit(self: *TpakManager, hr: *HotReloadRuntime) void {
-        if (self.redirect_binding) |rb| {
-            syncGlobalRedirectSlots(rb, &self.patched_slots_mask, 0);
-            unregisterGlobalRedirectTable(rb);
-            self.redirect_binding = null;
+    pub fn lookupOriginalFnByVSlotLocked(self: *const TpakManager, vslot: u32) ?*anyopaque {
+        for (&self.bound_tables) |*slot| {
+            if (slot.*) |*bt| {
+                if (vslot >= bt.vbase and vslot < bt.vbase + bt.binding.slot_count) {
+                    const local_idx = vslot - bt.vbase;
+                    return bt.binding.descriptors[local_idx].original_fn_ptr;
+                }
+            }
         }
+        return null;
+    }
+
+    fn syncAllBoundTablesLocked(self: *TpakManager, active_slot: ?*TpakSlot) void {
+        if (active_slot) |s| {
+            resolveSlotBindingsForTables(&self.bound_tables, s);
+        }
+        for (&self.bound_tables) |*slot| {
+            if (slot.*) |*bt| {
+                const new_mask: u256 = if (active_slot) |s| slotMaskForTable(bt, s) else 0;
+                syncGlobalRedirectSlots(bt.binding, bt.vbase, &bt.patched_slots_mask, new_mask);
+            }
+        }
+    }
+
+    pub fn deinit(self: *TpakManager, hr: *HotReloadRuntime) void {
+        for (&self.bound_tables) |*slot| {
+            if (slot.*) |*bt| {
+                syncGlobalRedirectSlots(bt.binding, bt.vbase, &bt.patched_slots_mask, 0);
+                unregisterGlobalRedirectTable(bt.binding);
+                slot.* = null;
+            }
+        }
+        self.bound_table_count = 0;
+        self.redirect_binding = null;
         if (self.active_tpak.swap(null, .acq_rel)) |slot| {
             slot.release(hr.allocator);
         }
@@ -444,10 +543,25 @@ pub const TpakManager = struct {
     ) TpakError!void {
         hr.publish_lock.lock();
         defer hr.publish_lock.unlock();
+
+        var primary_idx: ?usize = null;
+        var free_idx: ?usize = null;
+        for (&self.bound_tables, 0..) |*slot, i| {
+            if (slot.*) |bt| {
+                if (bt.is_primary) primary_idx = i;
+            } else if (free_idx == null) {
+                free_idx = i;
+            }
+        }
+
         if (table_ptr == null or descriptors == null or slot_count == 0) {
-            if (self.redirect_binding) |prev| {
-                syncGlobalRedirectSlots(prev, &self.patched_slots_mask, 0);
-                unregisterGlobalRedirectTable(prev);
+            if (primary_idx) |pi| {
+                var prev = &self.bound_tables[pi].?;
+                syncGlobalRedirectSlots(prev.binding, prev.vbase, &prev.patched_slots_mask, 0);
+                unregisterGlobalRedirectTable(prev.binding);
+                self.bound_tables[pi] = null;
+                self.bound_table_count -|= 1;
+                self.bound_tables_gen +%= 1;
             }
             self.redirect_binding = null;
             return;
@@ -459,18 +573,117 @@ pub const TpakManager = struct {
             .slot_count = slot_count,
             .trampolines = trampolines_opt orelse &HR_SLOT_TRAMPOLINES,
         };
-        if (self.redirect_binding) |prev| {
-            if (!prev.eql(binding)) {
-                syncGlobalRedirectSlots(prev, &self.patched_slots_mask, 0);
-                unregisterGlobalRedirectTable(prev);
-                registerGlobalRedirectTable(binding);
+
+        if (primary_idx) |pi| {
+            var prev = &self.bound_tables[pi].?;
+            if (!prev.binding.eql(binding)) {
+                syncGlobalRedirectSlots(prev.binding, prev.vbase, &prev.patched_slots_mask, 0);
+                unregisterGlobalRedirectTable(prev.binding);
+                const vbase = registerGlobalRedirectTable(binding) catch |err| {
+                    self.bound_tables[pi] = null;
+                    self.bound_table_count -|= 1;
+                    self.redirect_binding = null;
+                    self.bound_tables_gen +%= 1;
+                    return err;
+                };
+                prev.* = .{
+                    .binding = binding,
+                    .vbase = vbase,
+                    .patched_slots_mask = 0,
+                    .ref_count = 1,
+                    .is_primary = true,
+                };
+                self.bound_tables_gen +%= 1;
             }
         } else {
-            registerGlobalRedirectTable(binding);
+            const fi = free_idx orelse return error.SlotBindingMismatch;
+            const vbase = try registerGlobalRedirectTable(binding);
+            self.bound_tables[fi] = .{
+                .binding = binding,
+                .vbase = vbase,
+                .patched_slots_mask = 0,
+                .ref_count = 1,
+                .is_primary = true,
+            };
+            self.bound_table_count += 1;
+            self.bound_tables_gen +%= 1;
         }
         self.redirect_binding = binding;
-        const new_mask: u256 = if (self.active_tpak.load(.acquire)) |act| slotMaskForTpak(binding, act) else 0;
-        syncGlobalRedirectSlots(binding, &self.patched_slots_mask, new_mask);
+        self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
+    }
+
+    /// Bind an additional per-module static AOT `PatchRedirectTable` (refcounted by `table_ptr`).
+    pub fn bindStaticRedirectTable(
+        self: *TpakManager,
+        hr: *HotReloadRuntime,
+        table_ptr: [*]?*anyopaque,
+        descriptors: [*]const host_types.TsfgPatchRedirectEntry,
+        slot_count: u32,
+        trampolines_opt: ?TrampolineTable,
+    ) TpakError!void {
+        if (slot_count == 0 or slot_count > MAX_PATCH_REDIRECT_SLOTS) return error.SlotBindingMismatch;
+        hr.publish_lock.lock();
+        defer hr.publish_lock.unlock();
+
+        const binding = PatchRedirectBinding{
+            .table_ptr = table_ptr,
+            .descriptors = descriptors,
+            .slot_count = slot_count,
+            .trampolines = trampolines_opt orelse &HR_SLOT_TRAMPOLINES,
+        };
+
+        var free_idx: ?usize = null;
+        for (&self.bound_tables, 0..) |*slot, i| {
+            if (slot.*) |*bt| {
+                if (!bt.is_primary and bt.binding.table_ptr == table_ptr) {
+                    if (bt.binding.descriptors != descriptors or bt.binding.slot_count != slot_count) {
+                        return error.SlotBindingMismatch;
+                    }
+                    bt.ref_count += 1;
+                    return;
+                }
+            } else if (free_idx == null) {
+                free_idx = i;
+            }
+        }
+        const fi = free_idx orelse return error.SlotBindingMismatch;
+        const vbase = try registerGlobalRedirectTable(binding);
+        self.bound_tables[fi] = .{
+            .binding = binding,
+            .vbase = vbase,
+            .patched_slots_mask = 0,
+            .ref_count = 1,
+            .is_primary = false,
+        };
+        self.bound_table_count += 1;
+        self.bound_tables_gen +%= 1;
+        self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
+    }
+
+    /// Unbind a previously bound per-module static AOT `PatchRedirectTable` on module unload.
+    pub fn unbindStaticRedirectTable(
+        self: *TpakManager,
+        hr: *HotReloadRuntime,
+        table_ptr: [*]?*anyopaque,
+    ) void {
+        hr.publish_lock.lock();
+        defer hr.publish_lock.unlock();
+        for (&self.bound_tables) |*slot| {
+            if (slot.*) |*bt| {
+                if (!bt.is_primary and bt.binding.table_ptr == table_ptr) {
+                    if (bt.ref_count > 1) {
+                        bt.ref_count -= 1;
+                        return;
+                    }
+                    syncGlobalRedirectSlots(bt.binding, bt.vbase, &bt.patched_slots_mask, 0);
+                    unregisterGlobalRedirectTable(bt.binding);
+                    slot.* = null;
+                    self.bound_table_count -|= 1;
+                    self.bound_tables_gen +%= 1;
+                    return;
+                }
+            }
+        }
     }
 
     pub fn recordCrashSentinelTrap(self: *TpakManager) void {
@@ -525,7 +738,8 @@ pub const TpakManager = struct {
         var pubkey: [32]u8 = undefined;
         var expected_base_hash: ?[32]u8 = null;
         var active_epoch: u64 = 0;
-        var redirect_snapshot: ?PatchRedirectBinding = null;
+        var tables_snapshot: [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable = [_]?BoundRedirectTable{null} ** MAX_BOUND_REDIRECT_TABLES;
+        var tables_gen_snapshot: u64 = 0;
         var hooks_snapshot: ?TpakEngineHooks = null;
         {
             hr.publish_lock.lock();
@@ -550,7 +764,8 @@ pub const TpakManager = struct {
             }
             expected_base_hash = self.pinned_base_hash;
             if (self.active_tpak.load(.acquire)) |act| active_epoch = act.patch_epoch;
-            redirect_snapshot = self.redirect_binding;
+            tables_snapshot = self.bound_tables;
+            tables_gen_snapshot = self.bound_tables_gen;
             hooks_snapshot = self.engine_hooks;
         }
 
@@ -560,12 +775,10 @@ pub const TpakManager = struct {
         };
         defer parsed.deinit(hr.allocator);
 
-        if (redirect_snapshot) |rb| {
-            validateRedirectContracts(rb, parsed.entries) catch |err| {
-                self.recordReject(hr);
-                return err;
-            };
-        }
+        validateRedirectContractsMulti(&tables_snapshot, parsed.entries) catch |err| {
+            self.recordReject(hr);
+            return err;
+        };
 
         const new_slot = buildMountedSlot(hr, &parsed, hooks_snapshot) catch |err| {
             self.recordReject(hr);
@@ -629,14 +842,11 @@ pub const TpakManager = struct {
                 self.reject_count += 1;
                 return error.DowngradeRejected;
             }
-            if (self.redirect_binding) |cur_rb| {
-                const changed = if (redirect_snapshot) |snap| !snap.eql(cur_rb) else true;
-                if (changed) {
-                    validateRedirectContracts(cur_rb, parsed.entries) catch |err| {
-                        self.reject_count += 1;
-                        return err;
-                    };
-                }
+            if (self.bound_tables_gen != tables_gen_snapshot) {
+                validateRedirectContractsMulti(&self.bound_tables, parsed.entries) catch |err| {
+                    self.reject_count += 1;
+                    return err;
+                };
             }
 
             // Verify zero active frames on every target cell and every previously patched base cell
@@ -720,15 +930,14 @@ pub const TpakManager = struct {
             }
             if (hr.attached_vm) |vi| vi.invalidateInlineCaches();
 
+            resolveSlotBindingsForTables(&self.bound_tables, new_slot);
             evicted_lkg = self.last_known_good_tpak.load(.acquire);
             self.last_known_good_tpak.store(self.active_tpak.load(.acquire), .release);
             self.active_tpak.store(new_slot, .release);
             committed = true;
             self.crash_sentinel_traps.store(0, .release);
             self.mount_count += 1;
-            if (self.redirect_binding) |rb| {
-                syncGlobalRedirectSlots(rb, &self.patched_slots_mask, slotMaskForTpak(rb, new_slot));
-            }
+            self.syncAllBoundTablesLocked(new_slot);
         }
         hr.allocator.free(cell_descs);
         if (evicted_lkg) |old| old.release(hr.allocator);
@@ -832,16 +1041,12 @@ pub const TpakManager = struct {
                         restored_descs[i] = null;
                     }
                 }
-                if (self.redirect_binding) |rb| {
-                    syncGlobalRedirectSlots(rb, &self.patched_slots_mask, slotMaskForTpak(rb, p_slot));
-                }
+                self.syncAllBoundTablesLocked(p_slot);
             } else {
                 var it = self.base_cell_descs.iterator();
                 while (it.next()) |kv| restoreBaseCellLocked(hr, kv.key_ptr.*, kv.value_ptr.*, ep);
                 self.base_cell_descs.clearRetainingCapacity();
-                if (self.redirect_binding) |rb| {
-                    syncGlobalRedirectSlots(rb, &self.patched_slots_mask, 0);
-                }
+                self.syncAllBoundTablesLocked(null);
             }
             if (hr.attached_vm) |vi| vi.invalidateInlineCaches();
         }
@@ -857,18 +1062,88 @@ pub const TpakManager = struct {
     }
 };
 
-fn validateRedirectContracts(rb: PatchRedirectBinding, entries: []const TpakManifestEntry) TpakError!void {
+fn entryMatchesTable(
+    rb: PatchRedirectBinding,
+    slot_id: u32,
+    param_count: u16,
+    sig_hash: u64,
+    fn_name: []const u8,
+) bool {
+    if (slot_id >= rb.slot_count or slot_id >= MAX_PATCH_REDIRECT_SLOTS) return false;
+    const desc = rb.descriptors[slot_id];
+    if (desc.param_count != param_count) return false;
+    // Fail closed when host descriptor requires a non-zero signature hash (even if sig_hash == 0)
+    if (desc.sig_hash != 0 and desc.sig_hash != sig_hash) return false;
+    if (desc.fn_name) |dn| {
+        const expected_name = std.mem.span(dn);
+        if (expected_name.len > 0 and !std.mem.eql(u8, expected_name, fn_name)) return false;
+    }
+    return true;
+}
+
+fn findUniqueMatchingTable(
+    tables: *const [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable,
+    slot_id: u32,
+    param_count: u16,
+    sig_hash: u64,
+    fn_name: []const u8,
+) ?BoundRedirectTable {
+    var matched: ?BoundRedirectTable = null;
+    var match_count: u32 = 0;
+    var exact_matched: ?BoundRedirectTable = null;
+    var exact_count: u32 = 0;
+    for (tables) |*slot| {
+        const bt = if (slot.*) |*b| b else continue;
+        if (!entryMatchesTable(bt.binding, slot_id, param_count, sig_hash, fn_name)) continue;
+        matched = bt.*;
+        match_count += 1;
+        const desc = bt.binding.descriptors[slot_id];
+        const has_exact_name = if (desc.fn_name) |dn|
+            (std.mem.span(dn).len > 0 and std.mem.eql(u8, std.mem.span(dn), fn_name))
+        else
+            false;
+        if (has_exact_name and desc.sig_hash != 0 and desc.sig_hash == sig_hash) {
+            exact_matched = bt.*;
+            exact_count += 1;
+        }
+    }
+    if (match_count == 1) return matched;
+    if (exact_count == 1) return exact_matched;
+    return null;
+}
+
+fn validateRedirectContractsMulti(
+    tables: *const [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable,
+    entries: []const TpakManifestEntry,
+) TpakError!void {
+    var has_any_table = false;
+    for (tables) |*slot| {
+        if (slot.* != null) {
+            has_any_table = true;
+            break;
+        }
+    }
+    if (!has_any_table) return;
     for (entries) |ent| {
         if (ent.slot_id == TPAK_NO_SLOT) continue;
-        if (ent.slot_id >= rb.slot_count or ent.slot_id >= MAX_PATCH_REDIRECT_SLOTS) return error.SlotBindingMismatch;
-        const desc = rb.descriptors[ent.slot_id];
-        if (desc.param_count != ent.param_count) return error.SlotBindingMismatch;
-        // Fail closed when host descriptor requires a non-zero signature hash (even if ent.sig_hash == 0)
-        if (desc.sig_hash != 0 and desc.sig_hash != ent.sig_hash) return error.SlotBindingMismatch;
         if (ent.sig_hash != sigHash64FromDigest(ent.sig_sha256)) return error.SlotBindingMismatch;
-        if (desc.fn_name) |dn| {
-            const expected_name = std.mem.span(dn);
-            if (expected_name.len > 0 and !std.mem.eql(u8, expected_name, ent.fn_name)) return error.SlotBindingMismatch;
+        if (findUniqueMatchingTable(tables, ent.slot_id, ent.param_count, ent.sig_hash, ent.fn_name) == null) {
+            return error.SlotBindingMismatch;
+        }
+    }
+}
+
+fn resolveSlotBindingsForTables(
+    tables: *const [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable,
+    slot: *TpakSlot,
+) void {
+    for (slot.bindings) |*b| {
+        b.resolved_table_ptr = null;
+        b.resolved_vslot = TPAK_NO_SLOT;
+        if (b.slot_id == TPAK_NO_SLOT) continue;
+        if (findUniqueMatchingTable(tables, b.slot_id, b.param_count, b.sig_hash, b.fn_name)) |bt| {
+            b.resolved_table_ptr = bt.binding.table_ptr;
+            b.resolved_vslot = bt.vbase + b.slot_id;
         }
     }
 }
@@ -888,7 +1163,13 @@ fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks:
     }
 
     const bindings = hr.allocator.alloc(TpakSlotBinding, parsed.entries.len) catch return error.OutOfMemory;
-    errdefer hr.allocator.free(bindings);
+    var initialized_bindings: usize = 0;
+    errdefer {
+        for (bindings[0..initialized_bindings]) |b| {
+            if (b.fn_name.len > 0) hr.allocator.free(b.fn_name);
+        }
+        hr.allocator.free(bindings);
+    }
 
     for (parsed.entries, 0..) |ent, idx| {
         var mod_idx: ?u32 = null;
@@ -941,6 +1222,10 @@ fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks:
         }
         if (ent.sig_hash != sigHash64FromDigest(ent.sig_sha256)) return error.SlotBindingMismatch;
 
+        const owned_fn_name: []u8 = if (ent.fn_name.len > 0)
+            (hr.allocator.dupe(u8, ent.fn_name) catch return error.OutOfMemory)
+        else
+            &.{};
         bindings[idx] = .{
             .slot_id = ent.slot_id,
             .function_id = ent.function_id,
@@ -949,7 +1234,9 @@ fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks:
             .param_count = ent.param_count,
             .sig_hash = ent.sig_hash,
             .bc_fn_id = vfn.function_id,
+            .fn_name = owned_fn_name,
         };
+        initialized_bindings = idx + 1;
     }
 
     const tmeta_copy: ?[]u8 = if (parsed.metadata_section.len > 0)

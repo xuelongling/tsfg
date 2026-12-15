@@ -925,10 +925,18 @@ bool llvmFnNeverTouchesGcOrShadowFrame(const llvm::Function &f,
       if (callee->isIntrinsic()) continue;
       llvm::StringRef cname = callee->getName();
       if (isPureNoGcExternSym(cname)) continue;
-      if (!callee->isDeclaration() && cname.starts_with("tsfg_hot_fn_")) {
+      if (!callee->isDeclaration()) {
         uint64_t idx = 0;
-        if (!cname.drop_front(12).getAsInteger(10, idx) &&
-            idx < pureScalarNoGcMask.size() && pureScalarNoGcMask[static_cast<size_t>(idx)]) {
+        bool parsedIdx = false;
+        if (cname.starts_with("tsfg_hot_fn_")) {
+          parsedIdx = !cname.drop_front(12).getAsInteger(10, idx);
+        } else if (cname.starts_with("tsfg_static_module_")) {
+          size_t fnPos = cname.rfind("_fn_");
+          if (fnPos != llvm::StringRef::npos) {
+            parsedIdx = !cname.drop_front(fnPos + 4).getAsInteger(10, idx);
+          }
+        }
+        if (parsedIdx && idx < pureScalarNoGcMask.size() && pureScalarNoGcMask[static_cast<size_t>(idx)]) {
           continue;
         }
       }
@@ -958,9 +966,20 @@ void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod
     }
   }
 
+  std::string detectedPrefix = "tsfg_hot_fn_";
+  for (const auto &fn : llvmMod) {
+    if (!fn.isDeclaration() && fn.getName().starts_with("tsfg_static_module_")) {
+      size_t fnPos = fn.getName().rfind("_fn_");
+      if (fnPos != llvm::StringRef::npos) {
+        detectedPrefix = fn.getName().slice(0, fnPos + 4).str();
+        break;
+      }
+    }
+  }
+
   for (size_t i = 0; i < prog.functions.size(); ++i) {
     if (i >= pureScalarNoGcMask.size() || !pureScalarNoGcMask[i]) continue;
-    std::string sym = "tsfg_hot_fn_" + std::to_string(i);
+    std::string sym = detectedPrefix + std::to_string(i);
     llvm::Function *f = llvmMod.getFunction(sym);
     if (!f || f->isDeclaration() || f->arg_size() != 5) continue;
     if (!llvmFnNeverTouchesGcOrShadowFrame(*f, pureScalarNoGcMask)) continue;

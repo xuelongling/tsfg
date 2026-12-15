@@ -9,6 +9,7 @@ const platform = @import("../tsfg-platform.zig");
 const hot_reload = @import("../hot-reload.zig");
 const rt_facade = @import("../tsfg-runtime.zig");
 const c_eng = @import("engine.zig");
+const hot_reload_abi = @import("hot-reload-abi.zig");
 const numeric_ops = @import("../core/numeric-ops.zig");
 const cross_tier_globals = @import("../cross-tier/module-globals.zig");
 const cross_tier_reg = @import("../cross-tier/registry.zig");
@@ -18,6 +19,7 @@ const TsfgEngine = c_eng.TsfgEngine;
 const TsfgVal = c_eng.TsfgVal;
 const TsfgHotNativeFn = c_eng.TsfgHotNativeFn;
 const TsfgHotModuleDesc = c_eng.TsfgHotModuleDesc;
+const TsfgStaticHotModuleBind = c_eng.TsfgStaticHotModuleBind;
 const TsfgHostApi = c_eng.TsfgHostApi;
 const TSFG_LOAD_AUTO_INIT = c_eng.TSFG_LOAD_AUTO_INIT;
 /// Internal loader flag emitted by static AOT entry harnesses to bind embedded companion VM bytecode
@@ -86,19 +88,23 @@ pub const AotExportCacheEntry = struct {
     fn_ptr: TsfgHotNativeFn,
 };
 
-/// Reusable loaded module handle unified across VM `.tbc` and AOT `hot-dll`/`hot-so` (plus mixed companion VM).
+/// Reusable loaded module handle unified across VM `.tbc`, dynamic AOT `hot-dll`/`hot-so`,
+/// and statically linked AOT modules (plus mixed companion VM).
 pub const TsfgModule = struct {
     kind: TsfgModuleKind = .vm_bytecode,
+    is_static_module: bool = false,
     engine: *TsfgEngine,
     init_done: bool = false,
     stable_mod_id: u32 = 0,
     cross_tier_mod_id: u32 = 0,
     companion_cross_tier_mod_id: u32 = 0,
     global_block_idx: u32 = 0,
+    aot_cell_base: u32 = 0,
     mod: ?*bytecode.VerifiedModule = null,
     inst: ?*vm.VmInstance = null,
     native_lib: ?platform.DynLibHandle = null,
     hot_desc: ?*const TsfgHotModuleDesc = null,
+    bound_redirect_table: ?[*]?*anyopaque = null,
     aot_cell_ids: std.ArrayListUnmanaged(u32) = .empty,
     aot_fallback_exports: std.ArrayListUnmanaged(AotExportCacheEntry) = .empty,
 };
@@ -216,13 +222,14 @@ const CallBudgetGuard = struct {
 };
 
 fn invokeAotNativeFn(
-    eng: *TsfgEngine,
+    mh: *const TsfgModule,
     fn_ptr: TsfgHotNativeFn,
     export_name: []const u8,
     args_ptr: ?[*]const TsfgVal,
     argc: u32,
     out_val: ?*TsfgVal,
 ) i32 {
+    const eng = mh.engine;
     if (out_val) |dst| dst.* = TsfgVal.undef();
 
     const vm_depth = c_eng.activeVmDepth(eng, null);
@@ -254,6 +261,24 @@ fn invokeAotNativeFn(
         if (prev_fn_len > 0) @memcpy(eng.aot.active_fn_buf[0..prev_fn_len], prev_fn_buf[0..prev_fn_len]);
         eng.aot.active_fn_buf[prev_fn_len] = 0;
         eng.aot.active_fn_len = prev_fn_len;
+    }
+
+    const prev_static_gblk = eng.aot.active_static_global_block_idx;
+    const prev_static_cbase = eng.aot.active_static_cell_base;
+    const prev_static_mid = eng.aot.active_static_mod_id;
+    if (mh.is_static_module) {
+        eng.aot.active_static_global_block_idx = mh.global_block_idx;
+        eng.aot.active_static_cell_base = mh.aot_cell_base;
+        eng.aot.active_static_mod_id = mh.cross_tier_mod_id;
+    } else {
+        eng.aot.active_static_global_block_idx = 0;
+        eng.aot.active_static_cell_base = 0;
+        eng.aot.active_static_mod_id = 0;
+    }
+    defer {
+        eng.aot.active_static_global_block_idx = prev_static_gblk;
+        eng.aot.active_static_cell_base = prev_static_cbase;
+        eng.aot.active_static_mod_id = prev_static_mid;
     }
 
     var rooted = c_eng.RootedArgs{};
@@ -723,6 +748,149 @@ pub fn loadHotLibrary(handle: ?*anyopaque, path_raw: ?[*:0]const u8) ?*anyopaque
     return loadHotLibraryEx(handle, path_raw, 0);
 }
 
+/// Load a statically linked AOT module (native ELF/PE/Mach-O or `wasm32`) into `TsfgEngine`
+/// without calling `dlopen` / `LoadLibrary`. Supports isolated per-module globals and closure
+/// cell ranges, optional companion `.tbc` (`@interpreted`), optional `PatchRedirectTable`
+/// binding for `.tpak` live-patching, and `TSFG_LOAD_AUTO_INIT`.
+pub fn loadStaticHotModuleEx(
+    handle: ?*anyopaque,
+    bind_raw: ?*const TsfgStaticHotModuleBind,
+    flags: u32,
+) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    const b = bind_raw orelse return null;
+    if (b.struct_size != @sizeOf(TsfgStaticHotModuleBind)) return null;
+    if (b.reserved != 0) return null;
+
+    const desc = b.desc orelse return null;
+    if (desc.magic != TSFG_HOT_MODULE_DESC_MAGIC or desc.version != TSFG_HOT_MODULE_DESC_VERSION) return null;
+    if (desc.export_count > 0 and desc.exports == null) return null;
+    if (desc.init_count > 0 and desc.init_fns == null) return null;
+
+    if (b.patch_redirect_count > 0) {
+        if (b.patch_redirect_table == null or b.patch_redirect_descs == null) return null;
+        if (b.patch_redirect_count > hot_reload.tpak_loader.MAX_PATCH_REDIRECT_SLOTS) return null;
+    } else {
+        if ((b.patch_redirect_table == null) != (b.patch_redirect_descs == null)) return null;
+    }
+
+    if (b.companion_tbc_len > 0 and b.companion_tbc_ptr == null) return null;
+
+    // Pre-verify optional companion `.tbc` bytecode before mutating engine state.
+    var comp_mod_opt: ?*bytecode.VerifiedModule = null;
+    var comp_inst_opt: ?*vm.VmInstance = null;
+    var comp_fn_count: u32 = 0;
+    var comp_global_count: usize = 0;
+    if (b.companion_tbc_len > 0) {
+        const cptr = b.companion_tbc_ptr.?;
+        const comp_mod = eng.allocator.create(bytecode.VerifiedModule) catch return null;
+        comp_mod.* = bytecode.verifyAndPredecode(eng.allocator, cptr[0..b.companion_tbc_len], null) catch {
+            eng.allocator.destroy(comp_mod);
+            return null;
+        };
+        const comp_inst = vm.VmInstance.create(eng.rt, comp_mod, &eng.rt.capabilities, .{}) catch {
+            comp_mod.deinit();
+            eng.allocator.destroy(comp_mod);
+            return null;
+        };
+        eng.attachVmHooks(comp_inst);
+        comp_mod_opt = comp_mod;
+        comp_inst_opt = comp_inst;
+        comp_fn_count = @intCast(comp_mod.functions.len);
+        comp_global_count = comp_mod.global_count;
+    }
+    errdefer {
+        if (comp_inst_opt) |ci| ci.destroy();
+        if (comp_mod_opt) |cm| {
+            cm.deinit();
+            eng.allocator.destroy(cm);
+        }
+    }
+
+    const mh = eng.allocator.create(TsfgModule) catch {
+        if (comp_inst_opt) |ci| ci.destroy();
+        if (comp_mod_opt) |cm| {
+            cm.deinit();
+            eng.allocator.destroy(cm);
+        }
+        return null;
+    };
+    mh.* = .{
+        .kind = .aot_hot_lib,
+        .is_static_module = true,
+        .engine = eng,
+        .init_done = false,
+        .native_lib = null,
+        .hot_desc = desc,
+        .mod = comp_mod_opt,
+        .inst = comp_inst_opt,
+    };
+    // Ownership of comp_mod_opt / comp_inst_opt is now transferred to `mh`.
+    comp_mod_opt = null;
+    comp_inst_opt = null;
+
+    eng.loaded_module_count +|= 1;
+    eng.loaded_modules.append(eng.allocator, mh) catch {
+        unloadModule(handle, mh);
+        return null;
+    };
+
+    const fn_span: u32 = @max(
+        @as(u32, 256),
+        @max(comp_fn_count, @max(desc.export_count +| desc.init_count, b.patch_redirect_count)),
+    );
+    const aot_reg = eng.cross_tier.registerAotModule(
+        null,
+        fn_span,
+        null,
+        comp_global_count,
+        null,
+        "",
+    ) catch {
+        unloadModule(handle, mh);
+        return null;
+    };
+    mh.stable_mod_id = aot_reg.module_id;
+    mh.cross_tier_mod_id = aot_reg.module_id;
+    mh.global_block_idx = aot_reg.global_block.block_idx;
+    mh.aot_cell_base = aot_reg.cell_base;
+
+    if (mh.mod != null and mh.inst != null) {
+        const comp_reg = eng.cross_tier.bindCompanionVmModule(
+            aot_reg.cell_base,
+            aot_reg.global_block,
+            mh.mod.?,
+            mh.inst.?,
+        ) catch {
+            unloadModule(handle, mh);
+            return null;
+        };
+        mh.companion_cross_tier_mod_id = comp_reg.module_id;
+    }
+
+    if (b.patch_redirect_count > 0) {
+        eng.hot.tpak.bindStaticRedirectTable(
+            &eng.hot,
+            b.patch_redirect_table.?,
+            b.patch_redirect_descs.?,
+            b.patch_redirect_count,
+            &hot_reload_abi.ENGINE_SLOT_TRAMPOLINES,
+        ) catch {
+            unloadModule(handle, mh);
+            return null;
+        };
+        mh.bound_redirect_table = b.patch_redirect_table.?;
+    }
+
+    if ((flags & TSFG_LOAD_AUTO_INIT) != 0) {
+        if (moduleRunInit(handle, mh) != 0) {
+            unloadModule(handle, mh);
+            return null;
+        }
+    }
+    return mh;
+}
+
 pub fn unloadModule(handle: ?*anyopaque, mod_handle: ?*anyopaque) void {
     const eng = unwrapEngine(handle) orelse return;
     const raw_m = mod_handle orelse return;
@@ -748,6 +916,10 @@ pub fn unloadModule(handle: ?*anyopaque, mod_handle: ?*anyopaque) void {
             }
         },
         .aot_hot_lib => {
+            if (mh.bound_redirect_table) |tbl| {
+                eng.hot.tpak.unbindStaticRedirectTable(&eng.hot, tbl);
+                mh.bound_redirect_table = null;
+            }
             if (mh.companion_cross_tier_mod_id != 0) {
                 eng.cross_tier.unregisterModule(mh.companion_cross_tier_mod_id);
                 mh.companion_cross_tier_mod_id = 0;
@@ -837,7 +1009,7 @@ pub fn moduleRunInit(handle: ?*anyopaque, mod_handle: ?*anyopaque) i32 {
                     if (desc.init_fns) |fns| {
                         for (0..desc.init_count) |i| {
                             var dummy = TsfgVal.undef();
-                            const st = invokeAotNativeFn(eng, fns[i], "$moduleInit", null, 0, &dummy);
+                            const st = invokeAotNativeFn(mh, fns[i], "$moduleInit", null, 0, &dummy);
                             if (st != 0) return st;
                         }
                     }
@@ -937,14 +1109,28 @@ pub fn moduleCall(
         },
         .aot_hot_lib => {
             const fn_ptr = lookupAotExportFn(mh, name_slice, null) orelse return -2;
-            return invokeAotNativeFn(mh.engine, fn_ptr, name_slice, args_ptr, argc, out_val);
+            return invokeAotNativeFn(mh, fn_ptr, name_slice, args_ptr, argc, out_val);
         },
     }
 }
 
 pub fn registerHotNative(handle: ?*anyopaque, fn_id: u32, fn_ptr: ?TsfgHotNativeFn) i32 {
     const eng = unwrapEngine(handle) orelse return -1;
+    const is_global_tagged = (fn_id & 0x8000_0000) != 0;
     const clean_id = fn_id & 0x7FFF_FFFF;
+    if (!is_global_tagged and eng.aot.active_static_cell_base != 0) {
+        const eff_id = eng.aot.active_static_cell_base + clean_id;
+        eng.cross_tier.registerAotCell(
+            eff_id,
+            fn_ptr,
+            eng.aot.active_static_mod_id,
+            clean_id,
+            eng.aot.active_static_global_block_idx,
+            false,
+            0,
+        ) catch return -2;
+        return 0;
+    }
     eng.cross_tier.registerAotCell(clean_id, fn_ptr, 0, clean_id, 0, false, 0) catch return -2;
     return 0;
 }
@@ -1002,7 +1188,15 @@ pub fn callHot(
     eng.aot.cur_depth += 1;
     defer eng.aot.cur_depth -= 1;
 
+    const is_global_tagged = (fn_id & 0x8000_0000) != 0;
     const actual_fn_id: u32 = fn_id & 0x7FFF_FFFF;
+
+    // 0. Module-local fn_id inside a statically linked AOT module -> resolve against its isolated cell_base.
+    if (!is_global_tagged and eng.aot.active_static_cell_base != 0) {
+        if (eng.cross_tier.lookup(eng.aot.active_static_cell_base + actual_fn_id)) |cell| {
+            return cross_tier_thunks.invokeCrossTierCellFromAot(eng, cell, env_obj, args_ptr, argc, out_val);
+        }
+    }
 
     // 1. Unified engine-wide CrossTierRegistry (handles BOTH AOT cells AND VM bytecode cells zero-copy!)
     if (eng.cross_tier.lookup(actual_fn_id)) |cell| {

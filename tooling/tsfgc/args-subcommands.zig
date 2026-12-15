@@ -73,9 +73,23 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 .err => |e| return .{ .usage_error = e },
             };
             if (!args.isValidAotModeToken(raw_mode)) {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --mode '{s}' (expected exe, dll, so, hot-dll, hot-so, wasm, hot-wasm, or obj)", .{raw_mode}) };
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --mode '{s}' (expected exe, dll, so, hot-dll, hot-so, wasm, hot-wasm, obj, or static-obj)", .{raw_mode}) };
             }
             opts.mode = raw_mode;
+        } else if (std.mem.eql(u8, a, "--static-module") or std.mem.startsWith(u8, a, "--static-module=")) {
+            const raw_slug: []const u8 = if (std.mem.startsWith(u8, a, "--static-module="))
+                a[16..]
+            else switch (try args.requireVal(arena, "aot", raw_args, i)) {
+                .val => |v| blk: {
+                    i += 1;
+                    break :blk v;
+                },
+                .err => |e| return .{ .usage_error = e },
+            };
+            if (raw_slug.len == 0) {
+                return .{ .usage_error = "tsfgc aot usage: --static-module requires a non-empty module slug" };
+            }
+            opts.static_module = raw_slug;
         } else if (std.mem.eql(u8, a, "--emit") or std.mem.startsWith(u8, a, "--emit=")) {
             const raw_emit: []const u8 = if (std.mem.startsWith(u8, a, "--emit="))
                 a[7..]
@@ -170,6 +184,12 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
     }
     if (explicit_web_threading and !std.mem.eql(u8, opts.target, "wasm32-web")) {
         return .{ .usage_error = "tsfgc aot usage: --web-threading is only valid for --target wasm32-web" };
+    }
+    if (opts.static_module != null and !std.mem.eql(u8, opts.mode, "static-obj")) {
+        return .{ .usage_error = "tsfgc aot usage: --static-module is only valid with --mode static-obj" };
+    }
+    if (opts.run and std.mem.eql(u8, opts.mode, "static-obj")) {
+        return .{ .usage_error = "tsfgc aot usage: --run is not supported for --mode static-obj" };
     }
     if (opts.run and std.mem.eql(u8, opts.target, "wasm32-web")) {
         return .{ .usage_error = "tsfgc aot usage: --run is not supported for --target wasm32-web" };

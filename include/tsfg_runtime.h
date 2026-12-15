@@ -11,6 +11,10 @@
 extern "C" {
 #endif
 
+#ifndef TSFG_RT_API
+#  define TSFG_RT_API
+#endif
+
 #define TSFG_RUNTIME_ABI_VERSION 1u
 
 /* Unified TsfgVal tags (matches r05-bytecode.ValTag) */
@@ -465,6 +469,17 @@ TsfgModuleHandle tsfg_engine_load_module_ex(
     size_t bytecode_len,
     uint32_t flags
 );
+typedef struct TsfgStaticHotModuleBind {
+    uint32_t                      struct_size;
+    uint32_t                      reserved;
+    const TsfgHotModuleDesc*      desc;
+    void**                        patch_redirect_table;
+    const TsfgPatchRedirectEntry* patch_redirect_descs;
+    uint32_t                      patch_redirect_count;
+    const uint8_t*                companion_tbc_ptr;
+    size_t                        companion_tbc_len;
+} TsfgStaticHotModuleBind;
+
 TsfgModuleHandle tsfg_engine_load_hot_library(
     TsfgEngineHandle engine,
     const char* path
@@ -472,6 +487,11 @@ TsfgModuleHandle tsfg_engine_load_hot_library(
 TsfgModuleHandle tsfg_engine_load_hot_library_ex(
     TsfgEngineHandle engine,
     const char* path,
+    uint32_t flags
+);
+TSFG_RT_API TsfgModuleHandle tsfg_engine_load_static_hot_module_ex(
+    TsfgEngineHandle eng,
+    const TsfgStaticHotModuleBind* bind,
     uint32_t flags
 );
 int32_t tsfg_module_run_init(

@@ -1657,5 +1657,218 @@ test "Phase 2.2: packed Array<u8> zero-copy byte_array_data, Span/ByteWriter fas
     try std.testing.expect(st_generic.gc_heap_bytes >= st_packed.gc_heap_bytes * 10);
 }
 
+test "tsfg_engine_load_static_hot_module_ex: fail-closed validation, multi-module global isolation, and multi-table .tpak patch + rollback" {
+    const alloc = std.testing.allocator;
+    const tpak_wire = @import("../hot-reload/tpak-wire.zig");
+    const host_types = @import("../core/host-types.zig");
+    const hr_abi = @import("hot-reload-abi.zig");
 
+    const StaticTestFns = struct {
+        var alpha_table: [1]?*anyopaque = .{null};
+        var beta_table: [1]?*anyopaque = .{null};
 
+        fn alphaInit(eng: ?*anyopaque, _: ?*anyopaque, _: ?[*]const TsfgVal, _: u32, _: ?*TsfgVal) callconv(.c) i32 {
+            rt.tsfg_rt_global_set(eng, 0, TsfgVal.fromI32(10));
+            return 0;
+        }
+        fn betaInit(eng: ?*anyopaque, _: ?*anyopaque, _: ?[*]const TsfgVal, _: u32, _: ?*TsfgVal) callconv(.c) i32 {
+            rt.tsfg_rt_global_set(eng, 0, TsfgVal.fromI32(100));
+            return 0;
+        }
+        fn alphaImpl(eng: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const x = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+            const g = rt.tsfg_rt_global_get(eng, 0).asI32();
+            if (out) |ov| ov.* = TsfgVal.fromI32(x + g);
+            return 0;
+        }
+        fn betaImpl(eng: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const x = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+            const g = rt.tsfg_rt_global_get(eng, 0).asI32();
+            if (out) |ov| ov.* = TsfgVal.fromI32(x * 2 + g);
+            return 0;
+        }
+        fn alphaStub(eng: ?*anyopaque, env: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const fp: core_rt.TsfgHotNativeFn = @ptrFromInt(@intFromPtr(@atomicLoad(?*anyopaque, &alpha_table[0], .acquire).?));
+            return fp(eng, env, args, argc, out);
+        }
+        fn betaStub(eng: ?*anyopaque, env: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const fp: core_rt.TsfgHotNativeFn = @ptrFromInt(@intFromPtr(@atomicLoad(?*anyopaque, &beta_table[0], .acquire).?));
+            return fp(eng, env, args, argc, out);
+        }
+    };
+
+    // Reset process-global test tables in case test is repeated
+    StaticTestFns.alpha_table[0] = @ptrFromInt(@intFromPtr(&StaticTestFns.alphaImpl));
+    StaticTestFns.beta_table[0] = @ptrFromInt(@intFromPtr(&StaticTestFns.betaImpl));
+
+    const sig_sha = [_]u8{0xAB} ** 32;
+    const sig_hash64 = tpak_wire.sigHash64FromDigest(sig_sha);
+
+    const alpha_descs = [_]host_types.TsfgPatchRedirectEntry{.{
+        .fn_id = 0,
+        .param_count = 1,
+        .sig_hash = sig_hash64,
+        .fn_name = "alphaCompute",
+        .original_fn_ptr = @ptrFromInt(@intFromPtr(&StaticTestFns.alphaImpl)),
+    }};
+    const beta_descs = [_]host_types.TsfgPatchRedirectEntry{.{
+        .fn_id = 0,
+        .param_count = 1,
+        .sig_hash = sig_hash64,
+        .fn_name = "betaCompute",
+        .original_fn_ptr = @ptrFromInt(@intFromPtr(&StaticTestFns.betaImpl)),
+    }};
+    const alpha_exports = [_]core_rt.TsfgHotExportEntry{.{
+        .name = "alphaCompute",
+        .fn_ptr = &StaticTestFns.alphaStub,
+    }};
+    const beta_exports = [_]core_rt.TsfgHotExportEntry{.{
+        .name = "betaCompute",
+        .fn_ptr = &StaticTestFns.betaStub,
+    }};
+    const alpha_inits = [_]core_rt.TsfgHotNativeFn{&StaticTestFns.alphaInit};
+    const beta_inits = [_]core_rt.TsfgHotNativeFn{&StaticTestFns.betaInit};
+
+    const alpha_desc = core_rt.TsfgHotModuleDesc{
+        .magic = core_rt.TSFG_HOT_MODULE_DESC_MAGIC,
+        .version = core_rt.TSFG_HOT_MODULE_DESC_VERSION,
+        .export_count = 1,
+        .init_count = 1,
+        .exports = &alpha_exports,
+        .init_fns = &alpha_inits,
+    };
+    const beta_desc = core_rt.TsfgHotModuleDesc{
+        .magic = core_rt.TSFG_HOT_MODULE_DESC_MAGIC,
+        .version = core_rt.TSFG_HOT_MODULE_DESC_VERSION,
+        .export_count = 1,
+        .init_count = 1,
+        .exports = &beta_exports,
+        .init_fns = &beta_inits,
+    };
+
+    const eng = rt.tsfg_engine_create(4 * 1024 * 1024, 256 * 1024, 1).?;
+    defer rt.tsfg_engine_destroy(eng);
+
+    // 1. Fail-closed invalid inputs
+    try std.testing.expect(rt.tsfg_engine_load_static_hot_module_ex(null, null, 0) == null);
+    try std.testing.expect(rt.tsfg_engine_load_static_hot_module_ex(eng, null, 0) == null);
+    var bad_bind = core_rt.TsfgStaticHotModuleBind{
+        .struct_size = @sizeOf(core_rt.TsfgStaticHotModuleBind) - 4,
+        .desc = &alpha_desc,
+    };
+    try std.testing.expect(rt.tsfg_engine_load_static_hot_module_ex(eng, &bad_bind, 0) == null);
+    var bad_magic_desc = alpha_desc;
+    bad_magic_desc.magic = 0xDEADBEEF;
+    var bad_magic_bind = core_rt.TsfgStaticHotModuleBind{ .desc = &bad_magic_desc };
+    try std.testing.expect(rt.tsfg_engine_load_static_hot_module_ex(eng, &bad_magic_bind, 0) == null);
+    var bad_redir_bind = core_rt.TsfgStaticHotModuleBind{
+        .desc = &alpha_desc,
+        .patch_redirect_table = &StaticTestFns.alpha_table,
+        .patch_redirect_descs = null,
+        .patch_redirect_count = 1,
+    };
+    try std.testing.expect(rt.tsfg_engine_load_static_hot_module_ex(eng, &bad_redir_bind, 0) == null);
+
+    // 2. Load BOTH static modules with AUTO_INIT and independent PatchRedirectTables
+    const alpha_bind = core_rt.TsfgStaticHotModuleBind{
+        .struct_size = @sizeOf(core_rt.TsfgStaticHotModuleBind),
+        .desc = &alpha_desc,
+        .patch_redirect_table = &StaticTestFns.alpha_table,
+        .patch_redirect_descs = &alpha_descs,
+        .patch_redirect_count = 1,
+    };
+    const beta_bind = core_rt.TsfgStaticHotModuleBind{
+        .struct_size = @sizeOf(core_rt.TsfgStaticHotModuleBind),
+        .desc = &beta_desc,
+        .patch_redirect_table = &StaticTestFns.beta_table,
+        .patch_redirect_descs = &beta_descs,
+        .patch_redirect_count = 1,
+    };
+    const mod_a = rt.tsfg_engine_load_static_hot_module_ex(eng, &alpha_bind, core_rt.TSFG_LOAD_AUTO_INIT).?;
+    const mod_b = rt.tsfg_engine_load_static_hot_module_ex(eng, &beta_bind, core_rt.TSFG_LOAD_AUTO_INIT).?;
+
+    // Verify isolated globals (alpha global[0] == 10, beta global[0] == 100)
+    const arg5 = [_]TsfgVal{TsfgVal.fromI32(5)};
+    var out_a = TsfgVal.undef();
+    var out_b = TsfgVal.undef();
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod_a, "alphaCompute", &arg5, 1, &out_a));
+    try std.testing.expectEqual(@as(i32, 15), out_a.asI32());
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod_b, "betaCompute", &arg5, 1, &out_b));
+    try std.testing.expectEqual(@as(i32, 110), out_b.asI32());
+
+    // 3. Build a signed .tpak overriding alphaCompute (slot 0) to return (x + 1000 + global[0])
+    const bc = @import("../tsfg-bytecode.zig");
+    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic([_]u8{0x55} ** 32) catch unreachable;
+    const base_hash = [_]u8{0x11} ** 32;
+    try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_public_key(eng, &kp.public_key.bytes));
+    try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_base_hash(eng, &base_hash));
+
+    // Patch bytecode: fuel(1); r1 = global_get(0); r2 = const 1000; r3 = r0 + r1; r4 = r3 + r2; ret r4
+    const patch_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .global_get, .dst = 1, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 1000 },
+        .{ .op = .add_i32, .dst = 3, .a = 0, .b = 1 },
+        .{ .op = .add_i32, .dst = 4, .a = 3, .b = 2 },
+        .{ .op = .ret, .a = 4 },
+    };
+    const patch_fns = [_]bc.RawFnSpec{.{
+        .function_id = [_]u8{0x77} ** 32,
+        .name = "alphaCompute",
+        .param_count = 1,
+        .reg_count = 5,
+        .is_exported = true,
+        .sig_hash = sig_sha,
+        .ops = &patch_ops,
+    }};
+    const patch_tbc = try bc.encodeModule(alloc, .{
+        .module_id = [_]u8{0x21} ** 32,
+        .abi_hash = [_]u8{0x33} ** 32,
+        .static_schema_hash = [_]u8{0} ** 32,
+        .global_count = 1,
+        .functions = &patch_fns,
+        .force_v3 = true,
+    });
+    defer alloc.free(patch_tbc);
+
+    const tpak_entries = [_]tpak_wire.TpakBuildEntry{.{
+        .module_name = "mod_alpha",
+        .fn_name = "alphaCompute",
+        .slot_id = 0,
+        .function_id = 0,
+        .patch_fn_idx = 0,
+        .param_count = 1,
+        .sig_hash = sig_hash64,
+        .sig_sha256 = sig_sha,
+        .bytecode_bytes = patch_tbc,
+    }};
+    const tpak_bytes = try tpak_wire.encodeTpakAlloc(alloc, .{
+        .patch_epoch = 1,
+        .base_build_hash = base_hash,
+        .entries = &tpak_entries,
+    }, kp);
+    defer alloc.free(tpak_bytes);
+
+    var st = host_types.TsfgTpakStatus{};
+    try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_mount_tpak(eng, tpak_bytes.ptr, tpak_bytes.len, &st));
+    try std.testing.expectEqual(@as(u32, 1), st.has_active_tpak);
+
+    // alphaCompute now executes patched VM bytecode reading alpha's isolated global[0] == 10 -> 5 + 10 + 1000 = 1015!
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod_a, "alphaCompute", &arg5, 1, &out_a));
+    try std.testing.expectEqual(@as(i32, 1015), out_a.asI32());
+    // betaCompute remains 100% native and unaffected -> 5 * 2 + 100 = 110!
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod_b, "betaCompute", &arg5, 1, &out_b));
+    try std.testing.expectEqual(@as(i32, 110), out_b.asI32());
+
+    // 4. Rollback restores alphaCompute cleanly to native 15!
+    try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_rollback_tpak(eng, &st));
+    try std.testing.expectEqual(@as(u32, 0), st.has_active_tpak);
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod_a, "alphaCompute", &arg5, 1, &out_a));
+    try std.testing.expectEqual(@as(i32, 15), out_a.asI32());
+
+    // 5. Unload alpha while beta stays alive and callable
+    rt.tsfg_engine_unload_module(eng, mod_a);
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mod_b, "betaCompute", &arg5, 1, &out_b));
+    try std.testing.expectEqual(@as(i32, 110), out_b.asI32());
+    rt.tsfg_engine_unload_module(eng, mod_b);
+}

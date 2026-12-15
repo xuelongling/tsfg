@@ -47,6 +47,22 @@ inline const char *aotProfileName(AotProfile profile) {
   return "dev-hotreload";
 }
 
+inline std::string sanitizeStaticModuleSlug(const std::string &raw) {
+  std::string out;
+  out.reserve(raw.size() + 2);
+  for (char c : raw) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_') {
+      out.push_back(c);
+    } else {
+      out.push_back('_');
+    }
+  }
+  if (out.empty()) return "module";
+  if (out[0] >= '0' && out[0] <= '9') out.insert(out.begin(), 'm');
+  return out;
+}
+
 struct AotEmitOptions {
   AotEmitKind emitKind = AotEmitKind::Object;
   RuntimeAbi runtimeAbi = RuntimeAbi::TsfgRt;
@@ -58,6 +74,9 @@ struct AotEmitOptions {
   bool wasmPic = false;     // Emit wasm32 PIC relocatable object (`llvm::Reloc::PIC_`) for dylink.0 side modules
   bool wasmAtomics = false; // Enable wasm32 `+atomics` feature & atomic ordering on PatchRedirectTable
   uint64_t codeIdBase = 1000;
+  std::string staticModuleSlug;          // Non-empty when TSFG_EMIT_STATIC_MODULE is set
+  std::string staticModulePrefix;        // "tsfg_static_module_<slug>_" when staticModuleSlug is non-empty
+  std::vector<uint8_t> companionBytecode; // Optional embedded companion .tbc for @interpreted static modules
   std::vector<std::string> emitOnlyFnIds; // Empty = emit full module; non-empty = pinned fn_id partial emit
   std::vector<std::string> vmTierPackagePrefixes; // Module-path prefixes for `"vm"` `.tpkg` dependencies
   std::set<std::string> vmTierConcreteFns;        // Optional `<prefix>:<fnName>` set from `"vm"` `.tmeta`

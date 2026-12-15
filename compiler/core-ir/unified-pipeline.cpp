@@ -160,6 +160,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   bool spirvJson = false;
   bool wasmPic = false;
   bool wasmAtomics = false;
+  std::string staticModuleSlugRaw;
 
   auto applyProfileArg = [&](llvm::StringRef v) -> bool {
     if (v == "dev-hotreload" || v == "debug" || v == "dev") {
@@ -344,6 +345,10 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       wasmPic = true;
     } else if (arg == "--wasm-atomics") {
       wasmAtomics = true;
+    } else if (arg.starts_with("--static-module=")) {
+      staticModuleSlugRaw = arg.drop_front(16).str();
+    } else if (arg == "--static-module" && i + 1 < argc) {
+      staticModuleSlugRaw = argv[++i];
     } else {
       llvm::errs() << "[tsfg-unified-cli] unknown option: " << arg << '\n';
       return 2;
@@ -580,6 +585,27 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   aotOpts.useHotCalls = useHotCalls;
   aotOpts.wasmPic = wasmPic;
   aotOpts.wasmAtomics = wasmAtomics;
+  if (!staticModuleSlugRaw.empty()) {
+    aotOpts.staticModuleSlug = sanitizeStaticModuleSlug(staticModuleSlugRaw);
+    aotOpts.staticModulePrefix = "tsfg_static_module_" + aotOpts.staticModuleSlug + "_";
+    if (emitOnlyFnIds.empty() &&
+        programHasVmTierFunctions(prog, vmTierPackagePrefixes, vmTierConcreteFns)) {
+      BytecodeEmitOptions bcOpts;
+      bcOpts.wireVersion = bytecodeVersion;
+      bcOpts.codeVersion = codeVersion;
+      bcOpts.useHotCalls = useHotCalls;
+      bcOpts.moduleIdOverride = moduleIdOverride;
+      bcOpts.abiHashOverride = abiHashOverride;
+      bcOpts.staticSchemaHashOverride = staticSchemaHashOverride;
+      BytecodeEmitResult bcRes;
+      std::string bcErr;
+      if (!emitUnifiedBytecode(prog, effects, bcOpts, bcRes, bcErr)) {
+        llvm::errs() << bcErr << '\n';
+        return 3;
+      }
+      aotOpts.companionBytecode = std::move(bcRes.bytes);
+    }
+  }
   aotOpts.emitOnlyFnIds = emitOnlyFnIds;
   aotOpts.vmTierPackagePrefixes = vmTierPackagePrefixes;
   aotOpts.vmTierConcreteFns = vmTierConcreteFns;

@@ -60,7 +60,8 @@ typedef enum TsfgCoreIrEmitFlags {
     TSFG_EMIT_PROFILE_RELEASE_PATCHABLE = (1u << 10) | (1u << 11),
     TSFG_EMIT_PROFILE_RELEASE_LTO       = (1u << 10) | (2u << 11),
     TSFG_EMIT_WASM_PIC                  = 1u << 13,
-    TSFG_EMIT_WASM_ATOMICS              = 1u << 14
+    TSFG_EMIT_WASM_ATOMICS              = 1u << 14,
+    TSFG_EMIT_STATIC_MODULE             = 1u << 15
 } TsfgCoreIrEmitFlags;
 
 /* Cache-aligned flat PatchRedirectTable descriptor exported by `release-patchable` AOT modules.
@@ -73,6 +74,18 @@ typedef enum TsfgCoreIrEmitFlags {
  *   - int32_t tsfg_patch_redirect_set(uint32_t slot, void* target_fn)
  *   - void   tsfg_patch_redirect_reset_all(void)
  *   - int32_t tsfg_aot_profile_id(void)                (0=dev-hotreload, 1=release-patchable, 2=release-lto)
+ *
+ * When `TSFG_EMIT_STATIC_MODULE` is set, `<slug>` is read from `entry_export_name` (or `module_id`)
+ * and all external symbols are isolated under `tsfg_static_module_<slug>_`:
+ *   - const TsfgHotModuleDesc tsfg_static_module_<slug>_desc
+ *   - const TsfgHotModuleDesc* tsfg_static_module_<slug>_desc_ptr(void)
+ *   - void** tsfg_static_module_<slug>_redirect_table_ptr(void)
+ *   - uint32_t tsfg_static_module_<slug>_redirect_table_len(void)
+ *   - const TsfgPatchRedirectEntry* tsfg_static_module_<slug>_redirect_descriptors_ptr(void)
+ *   - const uint8_t* tsfg_static_module_<slug>_companion_tbc_ptr(void)
+ *   - size_t tsfg_static_module_<slug>_companion_tbc_len(void)
+ *   - void* tsfg_static_module_<slug>_patch_table[N] (release-patchable)
+ *   - const TsfgPatchRedirectEntry tsfg_static_module_<slug>_redirect_descriptors[N] (release-patchable)
  */
 #ifndef TSFG_PATCH_REDIRECT_ENTRY_DEFINED
 #define TSFG_PATCH_REDIRECT_ENTRY_DEFINED
@@ -92,7 +105,7 @@ typedef struct TsfgCoreIrCompileOptions {
     uint32_t code_version;         /* Hot-reload generation counter (0 -> 1) */
     const char* target_triple;     /* e.g. "x86_64-pc-windows-msvc" or "x86_64-unknown-linux-gnu" */
     const char* module_id;         /* Optional module identity string */
-    const char* entry_export_name; /* Optional entry symbol for TSFG_EMIT_AOT_ENTRY_OBJ (or SPIR-V kernel) */
+    const char* entry_export_name; /* Optional entry symbol (or static module slug when TSFG_EMIT_STATIC_MODULE is set) */
     const char* emit_only_fn_ids;  /* Optional comma-separated fn IDs for incremental hot patch */
 } TsfgCoreIrCompileOptions;
 

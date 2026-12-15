@@ -506,8 +506,29 @@ pub const TsfgTpakStatus = extern struct {
     pinned_base_build_hash: [32]u8 = [_]u8{0} ** 32,
 };
 
+pub const TsfgStaticHotModuleBind = extern struct {
+    struct_size: u32 = @sizeOf(TsfgStaticHotModuleBind),
+    reserved: u32 = 0,
+    desc: ?*const TsfgHotModuleDesc = null,
+    patch_redirect_table: ?[*]?*anyopaque = null,
+    patch_redirect_descs: ?[*]const TsfgPatchRedirectEntry = null,
+    patch_redirect_count: u32 = 0,
+    companion_tbc_ptr: ?[*]const u8 = null,
+    companion_tbc_len: usize = 0,
+};
+
 comptime {
     if (@sizeOf(usize) == 8) {
+        if (@sizeOf(TsfgStaticHotModuleBind) != 56) @compileError("TsfgStaticHotModuleBind size must be 56 bytes on 64-bit");
+        if (@alignOf(TsfgStaticHotModuleBind) != 8) @compileError("TsfgStaticHotModuleBind align must be 8 bytes on 64-bit");
+        if (@offsetOf(TsfgStaticHotModuleBind, "struct_size") != 0) @compileError("TsfgStaticHotModuleBind.struct_size offset must be 0");
+        if (@offsetOf(TsfgStaticHotModuleBind, "reserved") != 4) @compileError("TsfgStaticHotModuleBind.reserved offset must be 4");
+        if (@offsetOf(TsfgStaticHotModuleBind, "desc") != 8) @compileError("TsfgStaticHotModuleBind.desc offset must be 8");
+        if (@offsetOf(TsfgStaticHotModuleBind, "patch_redirect_table") != 16) @compileError("TsfgStaticHotModuleBind.patch_redirect_table offset must be 16");
+        if (@offsetOf(TsfgStaticHotModuleBind, "patch_redirect_descs") != 24) @compileError("TsfgStaticHotModuleBind.patch_redirect_descs offset must be 24");
+        if (@offsetOf(TsfgStaticHotModuleBind, "patch_redirect_count") != 32) @compileError("TsfgStaticHotModuleBind.patch_redirect_count offset must be 32");
+        if (@offsetOf(TsfgStaticHotModuleBind, "companion_tbc_ptr") != 40) @compileError("TsfgStaticHotModuleBind.companion_tbc_ptr offset must be 40");
+        if (@offsetOf(TsfgStaticHotModuleBind, "companion_tbc_len") != 48) @compileError("TsfgStaticHotModuleBind.companion_tbc_len offset must be 48");
         if (@sizeOf(TsfgHotExportEntry) != 16) @compileError("TsfgHotExportEntry size must be 16 bytes");
         if (@offsetOf(TsfgHotExportEntry, "name") != 0) @compileError("TsfgHotExportEntry.name offset must be 0");
         if (@offsetOf(TsfgHotExportEntry, "fn_ptr") != 8) @compileError("TsfgHotExportEntry.fn_ptr offset must be 8");
@@ -715,6 +736,16 @@ comptime {
         if (@alignOf(TsfgPatchRedirectEntry) != 8) @compileError("TsfgPatchRedirectEntry align must be 8 bytes on wasm32");
         if (@sizeOf(TsfgTpakStatus) != 120) @compileError("TsfgTpakStatus size must be 120 bytes on wasm32");
         if (@alignOf(TsfgTpakStatus) != 8) @compileError("TsfgTpakStatus align must be 8 bytes on wasm32");
+        if (@sizeOf(TsfgStaticHotModuleBind) != 32) @compileError("TsfgStaticHotModuleBind size must be 32 bytes on wasm32");
+        if (@alignOf(TsfgStaticHotModuleBind) != 4) @compileError("TsfgStaticHotModuleBind align must be 4 bytes on wasm32");
+        if (@offsetOf(TsfgStaticHotModuleBind, "struct_size") != 0) @compileError("TsfgStaticHotModuleBind.struct_size offset must be 0 on wasm32");
+        if (@offsetOf(TsfgStaticHotModuleBind, "reserved") != 4) @compileError("TsfgStaticHotModuleBind.reserved offset must be 4 on wasm32");
+        if (@offsetOf(TsfgStaticHotModuleBind, "desc") != 8) @compileError("TsfgStaticHotModuleBind.desc offset must be 8 on wasm32");
+        if (@offsetOf(TsfgStaticHotModuleBind, "patch_redirect_table") != 12) @compileError("TsfgStaticHotModuleBind.patch_redirect_table offset must be 12 on wasm32");
+        if (@offsetOf(TsfgStaticHotModuleBind, "patch_redirect_descs") != 16) @compileError("TsfgStaticHotModuleBind.patch_redirect_descs offset must be 16 on wasm32");
+        if (@offsetOf(TsfgStaticHotModuleBind, "patch_redirect_count") != 20) @compileError("TsfgStaticHotModuleBind.patch_redirect_count offset must be 20 on wasm32");
+        if (@offsetOf(TsfgStaticHotModuleBind, "companion_tbc_ptr") != 24) @compileError("TsfgStaticHotModuleBind.companion_tbc_ptr offset must be 24 on wasm32");
+        if (@offsetOf(TsfgStaticHotModuleBind, "companion_tbc_len") != 28) @compileError("TsfgStaticHotModuleBind.companion_tbc_len offset must be 28 on wasm32");
     }
 }
 

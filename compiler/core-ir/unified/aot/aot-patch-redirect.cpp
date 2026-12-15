@@ -268,6 +268,9 @@ PatchRedirectPlan buildPatchRedirectPlan(const HirProgram &prog,
   }
   plan.enabled = true;
 
+  const bool isStaticMod = !opts.staticModulePrefix.empty();
+  const std::string &P = opts.staticModulePrefix;
+
   std::set<std::string> allOrigFnSyms;
   for (const auto &kv : fnSymById) {
     allOrigFnSyms.insert(kv.second);
@@ -278,7 +281,8 @@ PatchRedirectPlan buildPatchRedirectPlan(const HirProgram &prog,
   };
 
   auto allocUniqueStubSym = [&](uint32_t slot) -> std::string {
-    std::string base = "tsfg_patch_stub_" + std::to_string(slot);
+    std::string base = isStaticMod ? (P + "patch_stub_" + std::to_string(slot))
+                                   : ("tsfg_patch_stub_" + std::to_string(slot));
     if (!isSymTaken(base)) return base;
     for (uint32_t k = 1;; ++k) {
       std::string cand = base + "_" + std::to_string(k);
@@ -331,7 +335,8 @@ PatchRedirectPlan buildPatchRedirectPlan(const HirProgram &prog,
     uint32_t fidx = static_cast<uint32_t>(fit->second);
     const auto &hf = prog.functions[fidx];
     if (hf.kind == "gpu_kernel") continue;
-    std::string aliasSym = "tsfg_hot_" + sanitizeSym(expName);
+    std::string aliasSym = isStaticMod ? (P + "export_" + sanitizeSym(expName))
+                                       : ("tsfg_hot_" + sanitizeSym(expName));
     addBoundary(fidx, expName, aliasSym, hf.kind == "ecs_system" || hf.ecsSystem.has_value());
   }
 
@@ -339,7 +344,8 @@ PatchRedirectPlan buildPatchRedirectPlan(const HirProgram &prog,
     const auto &hf = prog.functions[i];
     if (hf.kind == "ecs_system" || hf.ecsSystem.has_value()) {
       uint32_t fidx = static_cast<uint32_t>(i);
-      std::string sysStub = "tsfg_hot_" + sanitizeSym(hf.name);
+      std::string sysStub = isStaticMod ? (P + "export_" + sanitizeSym(hf.name))
+                                        : ("tsfg_hot_" + sanitizeSym(hf.name));
       addBoundary(fidx, hf.name, sysStub, true);
     }
   }
@@ -406,7 +412,10 @@ std::vector<bool> computePureScalarNoGcMask(const HirProgram &prog,
 }
 
 void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
-                        const char *targetFeatures, bool isWasm32) {
+                        const char *targetFeatures, bool isWasm32,
+                        const std::string &staticPrefix) {
+  const bool isStaticMod = !staticPrefix.empty();
+  const bool dllExportWin = isWin64 && !isStaticMod;
   if (profile != AotProfile::DevHotreload) {
     // `tsfg_rt_get_trap` and `tsfg_rt_has_exc` strictly read `eng.aot.trap_code`/`has_exc`
     // with zero side effects and always return without unwinding; marking them read-only lets
@@ -424,19 +433,21 @@ void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
     if (!isWasm32) {
       for (auto &f : llvmMod) {
         if (f.isDeclaration()) continue;
-        if (f.getName().starts_with("tsfg_hot_")) {
+        if (f.getName().starts_with("tsfg_hot_") ||
+            (isStaticMod && f.getName().starts_with(staticPrefix))) {
           f.setAlignment(llvm::Align(32));
         }
       }
     }
   }
-  if (llvmMod.getFunction("tsfg_aot_profile_id")) return;
+  const std::string profSym = isStaticMod ? (staticPrefix + "profile_id") : std::string("tsfg_aot_profile_id");
+  if (llvmMod.getFunction(profSym)) return;
   llvm::LLVMContext &ctx = llvmMod.getContext();
   auto *i32Ty = llvm::Type::getInt32Ty(ctx);
   auto *fnTy = llvm::FunctionType::get(i32Ty, {}, false);
   auto *fn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage,
-                                    "tsfg_aot_profile_id", &llvmMod);
-  markExportedGv(fn, isWin64);
+                                    profSym, &llvmMod);
+  markExportedGv(fn, dllExportWin);
   stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
   markColdAdminSection(fn, isWin64, isWasm32);
   llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
@@ -446,8 +457,55 @@ void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
 bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPlan &plan,
                                     bool isWin64, const char *targetFeatures,
                                     std::string &errorOut, bool isWasm32,
-                                    bool wasmAtomics) {
-  if (!plan.enabled) return true;
+                                    bool wasmAtomics,
+                                    const std::string &staticPrefix) {
+  const bool isStaticMod = !staticPrefix.empty();
+  const bool dllExportWin = isWin64 && !isStaticMod;
+  const std::string tableSym = isStaticMod ? (staticPrefix + "patch_table") : std::string("tsfg_patch_redirect_table");
+  const std::string descSym = isStaticMod ? (staticPrefix + "redirect_descriptors") : std::string("tsfg_patch_redirect_descriptors");
+  const std::string tablePtrSym = isStaticMod ? (staticPrefix + "redirect_table_ptr") : std::string("tsfg_patch_redirect_table_ptr");
+  const std::string tableLenSym = isStaticMod ? (staticPrefix + "redirect_table_len") : std::string("tsfg_patch_redirect_table_len");
+  const std::string descPtrSym = isStaticMod ? (staticPrefix + "redirect_descriptors_ptr") : std::string("tsfg_patch_redirect_descriptors_ptr");
+  const std::string setSym = isStaticMod ? (staticPrefix + "redirect_set") : std::string("tsfg_patch_redirect_set");
+  const std::string resetSym = isStaticMod ? (staticPrefix + "redirect_reset_all") : std::string("tsfg_patch_redirect_reset_all");
+
+  if (!plan.enabled) {
+    // For static modules compiled without `release-patchable` (e.g. `dev-hotreload` or `release-lto`),
+    // still emit NULL/0 redirect accessors so host binding glue needs zero profile `#ifdef`s.
+    if (isStaticMod) {
+      llvm::LLVMContext &ctx = llvmMod.getContext();
+      auto *i32Ty = llvm::Type::getInt32Ty(ctx);
+      auto *ptrTy = llvm::PointerType::getUnqual(ctx);
+      {
+        auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
+                                          llvm::GlobalValue::ExternalLinkage, tablePtrSym, &llvmMod);
+        markExportedGv(fn, dllExportWin);
+        stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
+        markColdAdminSection(fn, isWin64, isWasm32);
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+        b.CreateRet(llvm::ConstantPointerNull::get(ptrTy));
+      }
+      {
+        auto *fn = llvm::Function::Create(llvm::FunctionType::get(i32Ty, {}, false),
+                                          llvm::GlobalValue::ExternalLinkage, tableLenSym, &llvmMod);
+        markExportedGv(fn, dllExportWin);
+        stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
+        markColdAdminSection(fn, isWin64, isWasm32);
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+        b.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
+      }
+      {
+        auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
+                                          llvm::GlobalValue::ExternalLinkage, descPtrSym, &llvmMod);
+        markExportedGv(fn, dllExportWin);
+        stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
+        markColdAdminSection(fn, isWin64, isWasm32);
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+        b.CreateRet(llvm::ConstantPointerNull::get(ptrTy));
+      }
+    }
+    return true;
+  }
   const bool useAtomicOrdering = !isWasm32 || wasmAtomics;
 
   llvm::LLVMContext &ctx = llvmMod.getContext();
@@ -499,24 +557,24 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
     tableArrTy = llvm::ArrayType::get(ptrTy, count);
     tableGv = new llvm::GlobalVariable(
         llvmMod, tableArrTy, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
-        llvm::ConstantArray::get(tableArrTy, tableInits), "tsfg_patch_redirect_table");
+        llvm::ConstantArray::get(tableArrTy, tableInits), tableSym);
     tableGv->setAlignment(llvm::Align(64));
-    markExportedGv(tableGv, isWin64);
+    markExportedGv(tableGv, dllExportWin);
 
     descArrTy = llvm::ArrayType::get(entryTy, count);
     descGv = new llvm::GlobalVariable(
         llvmMod, descArrTy, /*isConstant=*/true, llvm::GlobalValue::ExternalLinkage,
-        llvm::ConstantArray::get(descArrTy, descInits), "tsfg_patch_redirect_descriptors");
+        llvm::ConstantArray::get(descArrTy, descInits), descSym);
     descGv->setAlignment(llvm::Align(64));
-    markExportedGv(descGv, isWin64);
+    markExportedGv(descGv, dllExportWin);
   }
 
-  // Exported `void** tsfg_patch_redirect_table_ptr(void)`
+  // Exported `void** <tablePtrSym>(void)`
   {
     auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
                                       llvm::GlobalValue::ExternalLinkage,
-                                      "tsfg_patch_redirect_table_ptr", &llvmMod);
-    markExportedGv(fn, isWin64);
+                                      tablePtrSym, &llvmMod);
+    markExportedGv(fn, dllExportWin);
     stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
     markColdAdminSection(fn, isWin64, isWasm32);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
@@ -524,24 +582,24 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                         : static_cast<llvm::Value *>(llvm::ConstantPointerNull::get(ptrTy)));
   }
 
-  // Exported `uint32_t tsfg_patch_redirect_table_len(void)`
+  // Exported `uint32_t <tableLenSym>(void)`
   {
     auto *fn = llvm::Function::Create(llvm::FunctionType::get(i32Ty, {}, false),
                                       llvm::GlobalValue::ExternalLinkage,
-                                      "tsfg_patch_redirect_table_len", &llvmMod);
-    markExportedGv(fn, isWin64);
+                                      tableLenSym, &llvmMod);
+    markExportedGv(fn, dllExportWin);
     stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
     markColdAdminSection(fn, isWin64, isWasm32);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
     b.CreateRet(llvm::ConstantInt::get(i32Ty, count));
   }
 
-  // Exported `const TsfgPatchRedirectEntry* tsfg_patch_redirect_descriptors_ptr(void)`
+  // Exported `const TsfgPatchRedirectEntry* <descPtrSym>(void)`
   {
     auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
                                       llvm::GlobalValue::ExternalLinkage,
-                                      "tsfg_patch_redirect_descriptors_ptr", &llvmMod);
-    markExportedGv(fn, isWin64);
+                                      descPtrSym, &llvmMod);
+    markExportedGv(fn, dllExportWin);
     stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
     markColdAdminSection(fn, isWin64, isWasm32);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
@@ -549,12 +607,12 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                        : static_cast<llvm::Value *>(llvm::ConstantPointerNull::get(ptrTy)));
   }
 
-  // Exported `int32_t tsfg_patch_redirect_set(uint32_t slot, void* target_fn)`
+  // Exported `int32_t <setSym>(uint32_t slot, void* target_fn)`
   {
     auto *fn = llvm::Function::Create(llvm::FunctionType::get(i32Ty, {i32Ty, ptrTy}, false),
                                       llvm::GlobalValue::ExternalLinkage,
-                                      "tsfg_patch_redirect_set", &llvmMod);
-    markExportedGv(fn, isWin64);
+                                      setSym, &llvmMod);
+    markExportedGv(fn, dllExportWin);
     stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
     markColdAdminSection(fn, isWin64, isWasm32);
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
@@ -597,12 +655,12 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
     }
   }
 
-  // Exported `void tsfg_patch_redirect_reset_all(void)`
+  // Exported `void <resetSym>(void)`
   {
     auto *fn = llvm::Function::Create(llvm::FunctionType::get(voidTy, {}, false),
                                       llvm::GlobalValue::ExternalLinkage,
-                                      "tsfg_patch_redirect_reset_all", &llvmMod);
-    markExportedGv(fn, isWin64);
+                                      resetSym, &llvmMod);
+    markExportedGv(fn, dllExportWin);
     stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
     markColdAdminSection(fn, isWin64, isWasm32);
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
@@ -634,8 +692,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
     }
   }
 
-  // Rewrite every boundary stub (`tsfg_hot_<exportName>` / `tsfg_patch_stub_<slot>`) into a
-  // single cache-aligned table pointer load + tail call (ZERO lock, ZERO hash lookup!).
+  // Rewrite every boundary stub (`tsfg_hot_<exportName>` / `<P>export_<exportName>` / `patch_stub_<slot>`)
+  // into a single cache-aligned table pointer load + tail call (ZERO lock, ZERO hash lookup!).
   for (const auto &[stubSym, slotIdx] : plan.exportSymToSlot) {
     if (!tableGv || !tableArrTy || slotIdx >= count) continue;
     llvm::Function *stubFn = llvmMod.getFunction(stubSym);
@@ -645,7 +703,7 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
       stubFn->deleteBody();
     }
     stubFn->setLinkage(llvm::GlobalValue::ExternalLinkage);
-    markExportedGv(stubFn, isWin64);
+    markExportedGv(stubFn, dllExportWin);
     stampStrictFnAttrs(*stubFn, targetFeatures, isWasm32);
     stubFn->addFnAttr(llvm::Attribute::NoInline);
     if (!isWasm32) stubFn->setAlignment(llvm::Align(32));
@@ -693,10 +751,12 @@ void internalizeForReleaseLto(const HirProgram &prog, const AotEmitOptions &opts
     }
   }
 
+  const std::string fnSymPrefix =
+      opts.staticModulePrefix.empty() ? std::string("tsfg_hot_fn_") : (opts.staticModulePrefix + "fn_");
   for (size_t i = 0; i < prog.functions.size(); ++i) {
     uint32_t fidx = static_cast<uint32_t>(i);
     if (keepExternalIdx.count(fidx)) continue;
-    std::string sym = "tsfg_hot_fn_" + std::to_string(i);
+    std::string sym = fnSymPrefix + std::to_string(i);
     if (auto *f = llvmMod.getFunction(sym); f && !f->isDeclaration()) {
       f->setLinkage(llvm::GlobalValue::InternalLinkage);
       f->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
@@ -731,6 +791,9 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
     return fam.getResult<llvm::TargetLibraryAnalysis>(f);
   };
 
+  const std::string staticBootSym = opts.staticModulePrefix.empty() ? "" : (opts.staticModulePrefix + "bootstrap");
+  const std::string staticGetFnSym = opts.staticModulePrefix.empty() ? "" : (opts.staticModulePrefix + "get_fn");
+
   for (unsigned round = 0; round < maxRounds; ++round) {
     bool roundChanged = false;
 
@@ -738,7 +801,10 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
     llvm::SmallVector<std::pair<unsigned, llvm::Function *>, 32> order;
     for (auto &f : llvmMod) {
       if (f.isDeclaration() || f.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
-      if (f.getName() == "tsfg_aot_bootstrap" || f.getName() == "tsfg_hot_module_get_fn") continue;
+      if (f.getName() == "tsfg_aot_bootstrap" || f.getName() == "tsfg_hot_module_get_fn" ||
+          (!staticBootSym.empty() && (f.getName() == staticBootSym || f.getName() == staticGetFnSym))) {
+        continue;
+      }
       unsigned outDirectCalls = 0;
       for (auto &bb : f) {
         for (auto &inst : bb) {
@@ -835,7 +901,9 @@ void eliminateDeadInternalFns(llvm::Module &llvmMod, LoopSimdPipelineReport &rep
   }
 }
 
-llvm::json::Object buildPatchRedirectMetaJson(const PatchRedirectPlan &plan) {
+llvm::json::Object buildPatchRedirectMetaJson(const PatchRedirectPlan &plan,
+                                              const std::string &staticPrefix) {
+  const bool isStaticMod = !staticPrefix.empty();
   llvm::json::Array entries;
   entries.reserve(plan.slots.size());
   for (const auto &s : plan.slots) {
@@ -850,14 +918,24 @@ llvm::json::Object buildPatchRedirectMetaJson(const PatchRedirectPlan &plan) {
         {"isSystem", s.isSystem},
     });
   }
-  return llvm::json::Object{
+  const std::string tableSym =
+      plan.enabled ? (isStaticMod ? (staticPrefix + "patch_table") : std::string("tsfg_patch_redirect_table")) : std::string("");
+  const std::string descriptorsSym =
+      plan.enabled ? (isStaticMod ? (staticPrefix + "redirect_descriptors") : std::string("tsfg_patch_redirect_descriptors")) : std::string("");
+  llvm::json::Object obj{
       {"enabled", plan.enabled},
       {"alignment", 64},
-      {"tableSym", plan.enabled ? "tsfg_patch_redirect_table" : ""},
-      {"descriptorsSym", plan.enabled ? "tsfg_patch_redirect_descriptors" : ""},
+      {"tableSym", tableSym},
+      {"descriptorsSym", descriptorsSym},
       {"len", static_cast<int64_t>(plan.slots.size())},
       {"entries", std::move(entries)},
   };
+  if (isStaticMod) {
+    obj["tablePtrSym"] = staticPrefix + "redirect_table_ptr";
+    obj["tableLenSym"] = staticPrefix + "redirect_table_len";
+    obj["descriptorsPtrSym"] = staticPrefix + "redirect_descriptors_ptr";
+  }
+  return obj;
 }
 
 } // namespace tsfg::unified::aot

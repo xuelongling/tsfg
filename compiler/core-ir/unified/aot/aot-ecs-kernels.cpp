@@ -569,7 +569,9 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     }
     if (!allValid) continue;
 
-    std::string baseSym = "tsfg_sys_" + sanitizeSym(fn.name);
+    std::string baseSym = opts.staticModulePrefix.empty()
+                              ? ("tsfg_sys_" + sanitizeSym(fn.name))
+                              : (opts.staticModulePrefix + "sys_" + sanitizeSym(fn.name));
     std::string primarySym = isWasm32 ? baseSym : (baseSym + "_v2");
     std::string symAvx2 = isWasm32 ? "" : (baseSym + "_avx2");
     if (llvmMod.getFunction(primarySym) || (!symAvx2.empty() && llvmMod.getFunction(symAvx2))) continue;

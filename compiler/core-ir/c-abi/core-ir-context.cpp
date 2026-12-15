@@ -138,6 +138,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
   const bool wasmPic =
       ((flags & TSFG_EMIT_WASM_PIC) != 0) || (isWasm32 && ((flags & TSFG_EMIT_AOT_ENTRY_HOT) != 0));
   const bool wasmAtomics = (flags & TSFG_EMIT_WASM_ATOMICS) != 0;
+  const bool isStaticModule = (flags & TSFG_EMIT_STATIC_MODULE) != 0;
 
   std::vector<std::string> emitOnly;
   std::vector<std::string> vmTierPrefixes;
@@ -145,7 +146,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
   parseEmitFilterDirectives(opts.emit_only_fn_ids, emitOnly, vmTierPrefixes, vmTierConcreteFns);
 
   const bool hasVmTier = programHasVmTierFunctions(prog, vmTierPrefixes, vmTierConcreteFns);
-  const bool needCompanionBytecode = wantAotEntry && emitOnly.empty() && hasVmTier;
+  const bool needCompanionBytecode = (wantAotEntry || isStaticModule) && emitOnly.empty() && hasVmTier;
   std::vector<uint8_t> companionBc;
 
   if (wantBytecode || wantTmeta || needCompanionBytecode) {
@@ -190,6 +191,21 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       aotOpts.useHotCalls = useHotCalls;
       aotOpts.wasmPic = wasmPic;
       aotOpts.wasmAtomics = wasmAtomics;
+      if (isStaticModule) {
+        std::string rawSlug;
+        if (opts.entry_export_name && opts.entry_export_name[0] != '\0') {
+          rawSlug = opts.entry_export_name;
+        } else if (opts.module_id && opts.module_id[0] != '\0') {
+          rawSlug = opts.module_id;
+        } else {
+          rawSlug = "module";
+        }
+        aotOpts.staticModuleSlug = sanitizeStaticModuleSlug(rawSlug);
+        aotOpts.staticModulePrefix = "tsfg_static_module_" + aotOpts.staticModuleSlug + "_";
+        if (!companionBc.empty()) {
+          aotOpts.companionBytecode = std::move(companionBc);
+        }
+      }
       aotOpts.emitOnlyFnIds = emitOnly;
       aotOpts.vmTierPackagePrefixes = vmTierPrefixes;
       aotOpts.vmTierConcreteFns = vmTierConcreteFns;

@@ -72,6 +72,7 @@ pub const TSFG_MAX_TRAP_FRAMES = values.TSFG_MAX_TRAP_FRAMES;
 pub const TsfgHotNativeFn = values.TsfgHotNativeFn;
 pub const TsfgHotExportEntry = values.TsfgHotExportEntry;
 pub const TsfgHotModuleDesc = values.TsfgHotModuleDesc;
+pub const TsfgStaticHotModuleBind = values.TsfgStaticHotModuleBind;
 pub const TsfgStackFrame = values.TsfgStackFrame;
 pub const TsfgTrapInfo = values.TsfgTrapInfo;
 pub const TsfgLogCallback = values.TsfgLogCallback;

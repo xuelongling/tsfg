@@ -446,12 +446,12 @@ MlirModuleBuilder::MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &
       staticFieldGlobalSlot[td.id + "#" + sf.name] = totalGlobals++;
     }
   }
+  const std::string fnSymPrefix =
+      opts.staticModulePrefix.empty() ? std::string("tsfg_hot_fn_") : (opts.staticModulePrefix + "fn_");
   for (size_t i = 0; i < prog.functions.size(); ++i) {
     const auto &fn = prog.functions[i];
     fnIdxById[fn.id] = static_cast<uint32_t>(i);
-    {
-      fnSymById[fn.id] = "tsfg_hot_fn_" + std::to_string(i);
-    }
+    fnSymById[fn.id] = fnSymPrefix + std::to_string(i);
   }
   MlirModuleBuilder::computeTransitiveEnvParams();
 }
@@ -530,6 +530,7 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
     MlirModuleBuilder::declareExtern("tsfg_rt_rem_i64", i64Ty, {ptrTy, i64Ty, i64Ty});
     MlirModuleBuilder::declareExtern("tsfg_rt_shift_check", i32Ty, {ptrTy, i64Ty, i32Ty});
     MlirModuleBuilder::declareExtern("tsfg_rt_register_hot_native", i32Ty, {ptrTy, i32Ty, ptrTy});
+    MlirModuleBuilder::declareExtern("tsfg_rt_call_hot_local", i32Ty, {ptrTy, ptrTy, ptrTy, ptrTy, i32Ty, ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_call_hot", i32Ty, {ptrTy, i32Ty, ptrTy, ptrTy, i32Ty, ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_call_host_fn", i32Ty,
                                      {ptrTy, ptrTy, usizeTy, ptrTy, i32Ty, ptrTy});

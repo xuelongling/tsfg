@@ -390,9 +390,10 @@ fn makeEngineSlotTrampoline(comptime slot_idx: u32) host_types.TsfgHotNativeFn {
     }.call;
 }
 
-pub const ENGINE_SLOT_TRAMPOLINES: [tpak_loader.MAX_PATCH_REDIRECT_SLOTS]host_types.TsfgHotNativeFn = blk: {
-    var arr: [tpak_loader.MAX_PATCH_REDIRECT_SLOTS]host_types.TsfgHotNativeFn = undefined;
-    for (0..tpak_loader.MAX_PATCH_REDIRECT_SLOTS) |i| {
+pub const ENGINE_SLOT_TRAMPOLINES: [tpak_loader.MAX_REDIRECT_TRAMPOLINES]host_types.TsfgHotNativeFn = blk: {
+    @setEvalBranchQuota(4096);
+    var arr: [tpak_loader.MAX_REDIRECT_TRAMPOLINES]host_types.TsfgHotNativeFn = undefined;
+    for (0..tpak_loader.MAX_REDIRECT_TRAMPOLINES) |i| {
         arr[i] = makeEngineSlotTrampoline(@intCast(i));
     }
     break :blk arr;
@@ -433,7 +434,7 @@ fn ensureEngineTpakHooks(eng: *TsfgEngine) void {
 
 fn dispatchEngineRedirectSlot(
     eng_raw: ?*anyopaque,
-    slot_idx: u32,
+    vslot_idx: u32,
     env_obj: ?*anyopaque,
     args_ptr: ?[*]const core_rt.TsfgVal,
     argc: u32,
@@ -444,24 +445,24 @@ fn dispatchEngineRedirectSlot(
 
     eng.hot.publish_lock.lock();
     const slot_opt = eng.hot.tpak.active_tpak.load(.acquire);
-    const rb_opt = eng.hot.tpak.redirect_binding;
     var pinned_slot: ?*tpak_loader.TpakSlot = null;
     var matched_binding: ?tpak_loader.TpakSlotBinding = null;
+    var orig_fallback: ?*anyopaque = null;
     if (slot_opt) |s| {
-        if (s.findRedirectSlot(slot_idx)) |b| {
+        if (s.findRedirectVSlot(vslot_idx)) |b| {
             s.retain();
             s.enterCall();
             pinned_slot = s;
             matched_binding = b;
         }
     }
+    if (pinned_slot == null) {
+        orig_fallback = eng.hot.tpak.lookupOriginalFnByVSlotLocked(vslot_idx);
+    }
     eng.hot.publish_lock.unlock();
 
     if (pinned_slot == null) {
-        const orig_ptr: ?*anyopaque = if (rb_opt) |rb|
-            (if (slot_idx < rb.slot_count) rb.descriptors[slot_idx].original_fn_ptr else null)
-        else
-            tpak_loader.lookupGlobalOriginalFn(slot_idx);
+        const orig_ptr: ?*anyopaque = orig_fallback orelse tpak_loader.lookupGlobalOriginalFn(vslot_idx);
         if (orig_ptr) |op| {
             const orig_fn: host_types.TsfgHotNativeFn = @ptrFromInt(@intFromPtr(op));
             return orig_fn(eng_raw, env_obj, args_ptr, argc, out_val);
@@ -478,6 +479,27 @@ fn dispatchEngineRedirectSlot(
     }
 
     const m = slot.modules[binding.module_idx];
+    // Preserve static-module global block isolation if invoked from a static AOT module!
+    const prev_sg = m.vm_inst.shared_globals;
+    const prev_cb = m.vm_inst.cell_base;
+    const prev_has_cb = m.vm_inst.has_engine_cell_base;
+    var active_gblk: u32 = 0;
+    if (eng.aot.active_static_global_block_idx != 0) {
+        if (eng.cross_tier.globals.blockByIndex(eng.aot.active_static_global_block_idx)) |sg| {
+            m.vm_inst.shared_globals = sg;
+            active_gblk = sg.block_idx;
+        }
+    }
+    if (eng.aot.active_static_cell_base != 0) {
+        m.vm_inst.cell_base = eng.aot.active_static_cell_base;
+        m.vm_inst.has_engine_cell_base = true;
+    }
+    defer {
+        m.vm_inst.shared_globals = prev_sg;
+        m.vm_inst.cell_base = prev_cb;
+        m.vm_inst.has_engine_cell_base = prev_has_cb;
+    }
+
     const cell = c_eng.CrossTierFnCell{
         .fn_id = binding.function_id,
         .tier = .vm,
@@ -486,7 +508,7 @@ fn dispatchEngineRedirectSlot(
         .vm_mod = &m.owned_mod.mod,
         .vm_inst = m.vm_inst,
         .aot_fn_ptr = null,
-        .global_block_idx = 0,
+        .global_block_idx = active_gblk,
         .env_param_shift = false,
         .param_count = binding.param_count,
         .active = true,

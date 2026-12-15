@@ -41,6 +41,7 @@ pub const TsfgScratchSpan = c_eng.TsfgScratchSpan;
 pub const TsfgHotNativeFn = c_eng.TsfgHotNativeFn;
 pub const TsfgHotExportEntry = c_eng.TsfgHotExportEntry;
 pub const TsfgHotModuleDesc = c_eng.TsfgHotModuleDesc;
+pub const TsfgStaticHotModuleBind = c_eng.TsfgStaticHotModuleBind;
 pub const TsfgStackFrame = c_eng.TsfgStackFrame;
 pub const TsfgTrapInfo = c_eng.TsfgTrapInfo;
 pub const TsfgLogCallback = c_eng.TsfgLogCallback;
@@ -178,6 +179,14 @@ pub export fn tsfg_engine_load_hot_library(handle: ?*anyopaque, path: ?[*:0]cons
 
 pub export fn tsfg_engine_load_hot_library_ex(handle: ?*anyopaque, path: ?[*:0]const u8, flags: u32) callconv(.c) ?*anyopaque {
     return c_eng.loadHotLibraryEx(handle, path, flags);
+}
+
+pub export fn tsfg_engine_load_static_hot_module_ex(
+    handle: ?*anyopaque,
+    bind: ?*const TsfgStaticHotModuleBind,
+    flags: u32,
+) callconv(.c) ?*anyopaque {
+    return c_eng.loadStaticHotModuleEx(handle, bind, flags);
 }
 
 pub export fn tsfg_module_run_init(handle: ?*anyopaque, mod_handle: ?*anyopaque) callconv(.c) i32 {

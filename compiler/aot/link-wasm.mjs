@@ -471,7 +471,8 @@ export async function buildWasmDylinkPatchFromLlvmIr(llvmIrOrPath, outDir, opts 
  */
 export async function compileTsToWasmAot(input, opts = {}) {
   const totalStartNs = process.hrtime.bigint();
-  const mode = opts.mode ?? 'main'; // 'main' | 'dylink'
+  const mode = opts.mode ?? 'main'; // 'main' | 'dylink' | 'static-obj'
+  const isStaticObj = mode === 'static-obj';
   const threadingOpt = opts.webThreading ?? opts.threading ?? 'single'; // 'single' | 'shared' | 'auto'
   const profile = normalizeProfile(opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release'));
   const aotProfile = opts.aotProfile ?? (profile === 'debug' ? 'dev-hotreload' : 'release-patchable');
@@ -498,43 +499,75 @@ export async function compileTsToWasmAot(input, opts = {}) {
     target: WASM32_WEB_TARGET.target,
   });
 
+  const baseName = opts.tag ?? path.basename(filePath, path.extname(filePath)).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const staticModuleSlug = isStaticObj ? (opts.staticModule ?? opts.staticModuleSlug ?? baseName) : null;
   const hashTag = createHash('sha256')
-    .update(`wasm32:${mode}:${threadingOpt}:${profile}:${aotProfile}:${emitOnlyFnIds.join(',')}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
+    .update(`wasm32:${mode}:${staticModuleSlug ?? ''}:${threadingOpt}:${profile}:${aotProfile}:${emitOnlyFnIds.join(',')}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
     .slice(0, 12);
   const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot-wasm'), `${opts.tag ?? 'app'}_${hashTag}`);
   await mkdir(workDir, { recursive: true });
 
-  const baseName = opts.tag ?? path.basename(filePath, path.extname(filePath)).replace(/[^a-zA-Z0-9_-]/g, '_');
-  const llPath = path.join(workDir, `${baseName}.ll`);
-  const aotMetaPath = path.join(workDir, `${baseName}_aot_meta.json`);
-
-  const codegenStartNs = process.hrtime.bigint();
-  const optArg = profile === 'debug' ? '--opt=O0' : '--opt=O2';
-  const coreArgs = [
-    '--emit=llvm-ir',
-    `--target=${WASM32_WEB_TARGET.triple}`,
-    '--isa=simd128',
-    `--profile=${aotProfile}`,
-    optArg,
-    '--runtime-abi=tsfg_rt',
-    `--out=${llPath}`,
-    `--out-meta=${aotMetaPath}`,
-  ];
-  if (profile === 'release' && mode === 'main' && opts.useHotCalls !== true) {
-    coreArgs.push('--direct-calls');
-  }
-  if (emitOnlyFnIds.length > 0) coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
-  runCoreIrUnified(compiled.hirJson, coreArgs, opts);
-  const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
-  const codegenEndNs = process.hrtime.bigint();
-
   const variantsToBuild = threadingOpt === 'auto' ? ['single', 'shared'] : [normalizeThreadingMode(threadingOpt)];
   const multiVariant = variantsToBuild.length > 1;
   const variants = {};
+  let codegenNs = 0n;
   let linkNs = 0n;
+  let firstAotMeta = null;
+  let firstLlPath = null;
+
   for (const variant of variantsToBuild) {
+    const cgStart = process.hrtime.bigint();
+    const llPath = path.join(workDir, `${baseName}.${variant}.ll`);
+    const aotMetaPath = path.join(workDir, `${baseName}.${variant}_aot_meta.json`);
+    const optArg = profile === 'debug' ? '--opt=O0' : '--opt=O2';
+    const coreArgs = [
+      '--emit=llvm-ir',
+      `--target=${WASM32_WEB_TARGET.triple}`,
+      '--isa=simd128',
+      `--profile=${aotProfile}`,
+      optArg,
+      '--runtime-abi=tsfg_rt',
+      `--out=${llPath}`,
+      `--out-meta=${aotMetaPath}`,
+    ];
+    if (variant === 'shared') coreArgs.push('--wasm-atomics');
+    if (mode === 'dylink') coreArgs.push('--pic');
+    if (isStaticObj) coreArgs.push(`--static-module=${staticModuleSlug}`);
+    if (profile === 'release' && (mode === 'main' || isStaticObj) && opts.useHotCalls !== true) {
+      coreArgs.push('--direct-calls');
+    }
+    if (emitOnlyFnIds.length > 0) coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
+    runCoreIrUnified(compiled.hirJson, coreArgs, opts);
+    const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
+    codegenNs += process.hrtime.bigint() - cgStart;
+    if (!firstAotMeta) firstAotMeta = aotMeta;
+    if (!firstLlPath) firstLlPath = llPath;
+
     const vStart = process.hrtime.bigint();
+    if (isStaticObj) {
+      const outObjPath = opts.outObjPath
+        ? (multiVariant ? deriveVariantOutputPath(opts.outObjPath, variant) : opts.outObjPath)
+        : path.join(workDir, `${baseName}.${variant}.o`);
+      const compiledObj = compileIrOrCToWasmObj(llPath, outObjPath, {
+        clang: opts.clang,
+        debug: opts.debug ?? true,
+        pic: false,
+        profile,
+        threading: variant,
+      });
+      variants[variant] = {
+        ...compiledObj,
+        aotMeta,
+        llPath,
+        mode: 'static-obj',
+        staticModuleSlug,
+        variant,
+      };
+      linkNs += process.hrtime.bigint() - vStart;
+      continue;
+    }
+
     const extraObjs = variant === 'shared'
       ? (opts.sharedRuntimeObjects ?? opts.extraObjects ?? [])
       : (opts.singleRuntimeObjects ?? opts.extraObjects ?? []);
@@ -564,25 +597,27 @@ export async function compileTsToWasmAot(input, opts = {}) {
     frontendSnapshotNs: (readEndNs - readStartNs) + (compiled.stageTimingsNs?.frontendSnapshotNs ?? 0n),
     hirCoreIrNs: compiled.stageTimingsNs?.hirCoreIrNs ?? 0n,
     lldLinkNs: linkNs,
-    mlirLlvmCodegenNs: codegenEndNs - codegenStartNs,
+    mlirLlvmCodegenNs: codegenNs,
     totalNs,
   };
 
   return {
-    aotMeta,
-    brPath: primary.brPath,
+    aotMeta: firstAotMeta,
+    brPath: primary.brPath ?? null,
     compiled,
-    debugPath: primary.debugPath,
-    exports: aotMeta.exports,
-    llPath,
+    debugPath: primary.debugPath ?? null,
+    exports: firstAotMeta.exports,
+    llPath: firstLlPath,
     mode,
+    objPath: primary.objPath ?? null,
     profile,
     stageTimingsNs,
+    staticModuleSlug,
     target: WASM32_WEB_TARGET.target,
     threading: threadingOpt,
     timingsMs: buildTimingsMs(stageTimingsNs),
     triple: WASM32_WEB_TARGET.triple,
     variants,
-    wasmPath: primary.wasmPath,
+    wasmPath: primary.wasmPath ?? null,
   };
 }
