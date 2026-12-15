@@ -33,8 +33,9 @@ across PC, Android, iOS, and consoles.
      `0xFFFFFFFF`), `function_id`, `patch_fn_idx`, `param_count`,
      `entry_flags` (`0x0001` redirect slot, `0x0002` ECS system, `0x0004`
      export, `0x0008` native symbol), `sig_hash` (`u64`), `sig_sha256` (32B),
-     deduplicated `bytecode_offset`/`bytecode_len`, `entry_sha256` (32B), and
-     length-prefixed UTF-8 `module_name` and `fn_name` (each `1..256` bytes, no NUL).
+     deduplicated `bytecode_offset`/`bytecode_len`, `entry_sha256` (32B),
+     followed by `[u16 module_name_len][u16 fn_name_len][module_name_utf8][fn_name_utf8]`
+     (both lengths first, then both UTF-8 strings; each `1..256` bytes, no NUL).
 4. **Contiguous Sections**:
    - `BytecodeSection`: deduplicated `TSFGR05B` v3 bytecode modules.
    - `MetadataSection`: canonical `.tmeta` JSON (optional).
