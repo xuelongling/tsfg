@@ -16,6 +16,7 @@ import { parseReproJson } from "./build-repro-producer.mjs";
 import { reproCheck, validateReproOptions } from "./build-repro.mjs";
 import { testPackageRuntime, testSmoke } from "./build-smoke.mjs";
 import { currentSourceReproIdentity, isSourceDestinationOnE } from "./build-source-control.mjs";
+import { packageWeb, testWeb, testWebPackage } from "./build-web.mjs";
 import { verifyWorkspace } from "./build-workspace.mjs";
 
 export async function runTestCommand(arguments_, command, runtimeClosure, reportPath) {
@@ -23,7 +24,7 @@ export async function runTestCommand(arguments_, command, runtimeClosure, report
       const options = parseOptions(
         arguments_,
         new Set([
-          "--dev", "--target", "--profile", "--simd-dispatch", "--cpu-fixture", "--workspace", "--out", "--package", "--report",
+          "--dev", "--target", "--profile", "--simd-dispatch", "--web-threading", "--cpu-fixture", "--web-fixture", "--workspace", "--out", "--package", "--report",
           "--compatibility-baseline", "--compatibility-candidate",
         ]),
         new Set(["--dev"]),
@@ -39,14 +40,19 @@ export async function runTestCommand(arguments_, command, runtimeClosure, report
       else validateSmokeOptions(options, "test");
       const workspaceState = inspectProductWorkspace(options, !packageRuntimeMode, command);
       const networkCanary = await verifyOfflineBoundary();
+      const isWebTarget = options.get("--target") === "wasm32-web";
       let result;
       if (compatibilityMode) {
         result = await testCompatibility(options, workspaceState, networkCanary);
       } else if (packageRuntimeMode) {
-        result = await testPackageRuntime(options, runtimeClosure, workspaceState, networkCanary);
+        result = isWebTarget
+          ? await testWebPackage(options, runtimeClosure, workspaceState, networkCanary)
+          : await testPackageRuntime(options, runtimeClosure, workspaceState, networkCanary);
       } else {
         if (!runtimeClosure) throw new Error("locked runtime closure is unavailable");
-        result = await testSmoke(options, runtimeClosure, workspaceState, networkCanary);
+        result = isWebTarget
+          ? await testWeb(options, runtimeClosure, workspaceState, networkCanary)
+          : await testSmoke(options, runtimeClosure, workspaceState, networkCanary);
       }
       process.exitCode = await succeed(command, result, reportPath, "offline");
     } catch (error) {
@@ -102,7 +108,7 @@ export async function runPackageCommand(arguments_, command, runtimeClosure, rep
       const options = parseOptions(
         arguments_,
         new Set([
-          "--dev", "--target", "--profile", "--simd-dispatch", "--workspace", "--input", "--out", "--report",
+          "--dev", "--target", "--profile", "--simd-dispatch", "--web-threading", "--workspace", "--input", "--out", "--report",
         ]),
         new Set(["--dev"]),
       );
@@ -110,9 +116,12 @@ export async function runPackageCommand(arguments_, command, runtimeClosure, rep
       const workspaceState = inspectProductWorkspace(options, false, command);
       if (!runtimeClosure) throw new PackageFailureError("locked runtime closure is unavailable");
       const networkCanary = await verifyOfflineBoundary();
-      const result = options.get("--target") === "windows-x86_64-msvc"
+      const target = options.get("--target");
+      const result = target === "windows-x86_64-msvc"
         ? await packageWindows(options, runtimeClosure, workspaceState, networkCanary)
-        : await packageLinux(options, runtimeClosure, workspaceState, networkCanary);
+        : target === "wasm32-web"
+          ? await packageWeb(options, runtimeClosure, workspaceState, networkCanary)
+          : await packageLinux(options, runtimeClosure, workspaceState, networkCanary);
       publication = result.publication;
       process.exitCode = await succeed(command, result, reportPath, "offline");
     } catch (error) {

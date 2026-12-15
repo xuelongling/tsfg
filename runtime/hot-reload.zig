@@ -20,6 +20,7 @@ pub const AotModuleBindings = types.AotModuleBindings;
 pub const NativePatchHandle = types.NativePatchHandle;
 pub const OwnedBcModule = types.OwnedBcModule;
 pub const SlotDescriptor = types.SlotDescriptor;
+pub const WebTableSlotAllocator = types.WebTableSlotAllocator;
 pub const SlotLease = types.SlotLease;
 pub const FunctionContract = types.FunctionContract;
 pub const ZERO_DIGEST = types.ZERO_DIGEST;

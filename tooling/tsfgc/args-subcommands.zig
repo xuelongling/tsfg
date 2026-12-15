@@ -13,6 +13,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
     }
     var opts = args.AotOpts{ .ts_file = raw_args[1] };
     var explicit_profile = false;
+    var explicit_web_threading = false;
     var i: usize = 2;
     while (i < raw_args.len) : (i += 1) {
         const a = raw_args[i];
@@ -24,6 +25,21 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 },
                 .err => |e| return .{ .usage_error = e },
             }
+        } else if (std.mem.eql(u8, a, "--web-threading") or std.mem.startsWith(u8, a, "--web-threading=")) {
+            const raw_wt: []const u8 = if (std.mem.startsWith(u8, a, "--web-threading="))
+                a[16..]
+            else switch (try args.requireVal(arena, "aot", raw_args, i)) {
+                .val => |v| blk: {
+                    i += 1;
+                    break :blk v;
+                },
+                .err => |e| return .{ .usage_error = e },
+            };
+            if (!args.isValidWebThreading(raw_wt)) {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --web-threading '{s}' (expected auto, single, or shared)", .{raw_wt}) };
+            }
+            opts.web_threading = raw_wt;
+            explicit_web_threading = true;
         } else if (std.mem.eql(u8, a, "--entry")) {
             switch (try args.requireVal(arena, "aot", raw_args, i)) {
                 .val => |v| {
@@ -139,6 +155,9 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
         } else {
             return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: unknown option '{s}'", .{a}) };
         }
+    }
+    if (explicit_web_threading and !std.mem.eql(u8, opts.target, "wasm32-web")) {
+        return .{ .usage_error = "tsfgc aot usage: --web-threading is only valid for --target wasm32-web" };
     }
     if (opts.fast_dev) {
         if (explicit_profile and (std.mem.eql(u8, opts.profile, "release") or

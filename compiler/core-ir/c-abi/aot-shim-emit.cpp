@@ -88,7 +88,12 @@ void markExported(llvm::GlobalValue *gv, bool isWin64) {
 bool emitModuleToObjectBytes(llvm::Module &mod, const AotEntryEmitOptions &opts,
                              std::vector<uint8_t> &outObjBytes, std::string &errorOut) {
   ensureLlvmX86TargetsInitialized();
-  llvm::Triple triple(opts.targetTriple.empty() ? "x86_64-pc-windows-msvc" : opts.targetTriple);
+  const bool isWasm = (opts.targetTriple == "wasm32-web" || opts.targetTriple.rfind("wasm32", 0) == 0);
+  if (isWasm) {
+    ensureLlvmWebAssemblyTargetsInitialized();
+  }
+  llvm::Triple triple(isWasm ? "wasm32-unknown-unknown"
+                             : (opts.targetTriple.empty() ? "x86_64-pc-windows-msvc" : opts.targetTriple));
   mod.setTargetTriple(triple);
 
   std::string targetErr;
@@ -98,22 +103,29 @@ bool emitModuleToObjectBytes(llvm::Module &mod, const AotEntryEmitOptions &opts,
     return false;
   }
 
+  const char *cpu = isWasm ? "mvp" : kShimCpuBaseline;
+  const char *features =
+      isWasm
+          ? "+simd128,+bulk-memory,+sign-ext,+nontrapping-fptoint,+mutable-globals,-relaxed-simd,-reference-types,-multivalue"
+          : kShimFeaturesV2;
+
   llvm::TargetOptions tOpts;
   tOpts.AllowFPOpFusion = llvm::FPOpFusion::Strict;
   auto cgOpt = (opts.optLevel >= 2) ? llvm::CodeGenOptLevel::Default : llvm::CodeGenOptLevel::None;
-  std::unique_ptr<llvm::TargetMachine> tm(targetInfo->createTargetMachine(
-      triple, kShimCpuBaseline, kShimFeaturesV2, tOpts, llvm::Reloc::PIC_,
-      llvm::CodeModel::Small, cgOpt));
+  std::unique_ptr<llvm::TargetMachine> tm(
+      isWasm
+          ? targetInfo->createTargetMachine(triple, cpu, features, tOpts, llvm::Reloc::Static, std::nullopt, cgOpt)
+          : targetInfo->createTargetMachine(triple, cpu, features, tOpts, llvm::Reloc::PIC_, llvm::CodeModel::Small, cgOpt));
   if (!tm) {
-    errorOut = "[aot-shim-tm] failed to create x86-64 TargetMachine";
+    errorOut = "[aot-shim-tm] failed to create TargetMachine";
     return false;
   }
   mod.setDataLayout(tm->createDataLayout());
 
   for (auto &f : mod) {
     if (f.isDeclaration()) continue;
-    f.addFnAttr("target-cpu", kShimCpuBaseline);
-    f.addFnAttr("target-features", kShimFeaturesV2);
+    f.addFnAttr("target-cpu", cpu);
+    f.addFnAttr("target-features", features);
     f.addFnAttr("no-trapping-math", "true");
     f.addFnAttr("fp-contract", "off");
   }

@@ -11,6 +11,7 @@ const FORBIDDEN_BUILD_POLICIES = [
   ["fast-math", /(?:-ffast-math\b|-ofast\b|\/fp:fast\b)/i],
   ["native-tuning", /(?:-(?:march|mcpu|mtune)=native\b|-dcpu=native\b)/i],
   ["static-higher-simd", /(?:-mavx[^\s)"']*|\/arch:avx[^\s)"']*)/i],
+  ["relaxed-simd", /(?:-mrelaxed-simd\b|\+relaxed_simd\b|\+relaxed-simd\b)/i],
 ];
 
 function forbiddenBuildPolicy(contents) {
@@ -66,6 +67,53 @@ export async function validateDeclaredBuildPolicy(sourceRoot) {
 }
 
 export function createBuildPolicy(target, profile, buildOptions) {
+  if (target === "wasm32-web") {
+    const webThreading = buildOptions?.webThreading ?? "auto";
+    return {
+      brotli: {
+        lgblock: 0,
+        lgwin: 22,
+        mode: "generic",
+        quality: profile === "release" ? 11 : 4,
+      },
+      cpuBaseline: "wasm32-simd128",
+      cxx: {
+        assertions: true,
+        debugInformation: "full",
+        optimization: profile === "debug" ? "-O0" : "-O2",
+      },
+      detachedSymbols: "package",
+      forbidden: {
+        fastMath: false,
+        lto: false,
+        nativeTuning: false,
+        pgo: false,
+        relaxedSimd: false,
+      },
+      isa: {
+        baseFeatures: [
+          "bulk-memory",
+          "mutable-globals",
+          "nontrapping-fptoint",
+          "sign-ext",
+          "simd128",
+        ],
+        sharedFeatures: ["atomics", "shared-memory"],
+      },
+      profile,
+      simd: {
+        baselineFixture: "wasm32-simd128",
+        dispatch: "baseline-only",
+        higherFeatures: [],
+      },
+      target,
+      webThreading,
+      zig: {
+        optimization: profile === "debug" ? "Debug" : "ReleaseSafe",
+        safetyChecks: true,
+      },
+    };
+  }
   const windows = target === "windows-x86_64-msvc";
   return {
     cpuBaseline: "x86-64-v2",

@@ -526,7 +526,7 @@ BoxedVal FnLowerer::emitElidedSpanGet(const ElidedViewCtx &ctx, mlir::Value idx3
   const auto *vSlot = lookupLocal(ctx.viewVar);
   BoxedVal spVal = loadSlot(*vSlot);
   mlir::Value spPtr = mb.payToPtr(spVal.pay);
-  if (mb.isWin64) {
+  if (mb.useSret) {
     mb.callVoid("tsfg_rt_span_get_unchecked", {tmpValBuf, engArg, spPtr, idx32});
     return mb.loadTsfgVal(tmpValBuf);
   }
@@ -539,7 +539,7 @@ void FnLowerer::emitElidedSpanSet(const ElidedViewCtx &ctx, mlir::Value idx32, B
   const auto *vSlot = lookupLocal(ctx.viewVar);
   BoxedVal spVal = loadSlot(*vSlot);
   mlir::Value spPtr = mb.payToPtr(spVal.pay);
-  if (mb.isWin64) {
+  if (mb.useSret) {
     mb.storeTsfgVal(tmpValBuf, v);
     mb.callVoid("tsfg_rt_span_set_unchecked", {engArg, spPtr, idx32, tmpValBuf});
   } else {

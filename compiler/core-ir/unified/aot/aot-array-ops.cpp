@@ -32,7 +32,7 @@ BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
     }
     if (e->op == "pop") {
                     auto arrPtr = mb.payToPtr(loadSlot(arrSlot).pay);
-        if (mb.isWin64) {
+        if (mb.useSret) {
           mb.callVoid("tsfg_rt_array_pop", {tmpValBuf, engArg, arrPtr});
           emitCheckTrapOrExc();
           return mb.loadTsfgVal(tmpValBuf);

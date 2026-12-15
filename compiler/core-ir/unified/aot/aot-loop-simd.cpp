@@ -551,6 +551,17 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       return splat;
     };
 
+    const bool isPtr32 = F.getParent()->getDataLayout().getPointerSizeInBits(0) == 32;
+    auto makeVecGepIdx = [&](llvm::Value *v, bool isZExt) -> llvm::Value * {
+      if (isPtr32) {
+        if (v->getType()->isIntegerTy(32)) return v;
+        if (v->getType()->getIntegerBitWidth() > 32) return vb.CreateTrunc(v, vb.getInt32Ty());
+        return isZExt ? vb.CreateZExt(v, vb.getInt32Ty()) : vb.CreateSExt(v, vb.getInt32Ty());
+      }
+      if (v->getType()->isIntegerTy(64)) return v;
+      return isZExt ? vb.CreateZExt(v, vb.getInt64Ty()) : vb.CreateSExt(v, vb.getInt64Ty());
+    };
+
     for (llvm::Instruction *inst : bodyInsts) {
       if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(inst)) {
         if (L->isLoopInvariant(ld->getPointerOperand())) {
@@ -560,21 +571,15 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
           continue;
         }
         auto *origGep = llvm::cast<llvm::GetElementPtrInst>(ld->getPointerOperand());
-        llvm::Value *idx64 = vecIv->getType()->isIntegerTy(64)
-                                 ? static_cast<llvm::Value *>(vecIv)
-                                 : (memIsZExt[ld] ? vb.CreateZExt(vecIv, vb.getInt64Ty())
-                                                  : vb.CreateSExt(vecIv, vb.getInt64Ty()));
-        llvm::Value *vgep = vb.CreateInBoundsGEP(ld->getType(), origGep->getPointerOperand(), idx64);
+        llvm::Value *gepIdx = makeVecGepIdx(vecIv, memIsZExt[ld]);
+        llvm::Value *vgep = vb.CreateInBoundsGEP(ld->getType(), origGep->getPointerOperand(), gepIdx);
         auto *vld = vb.CreateAlignedLoad(llvm::FixedVectorType::get(ld->getType(), vf), vgep, ld->getAlign());
         vld->copyMetadata(*ld);
         vmap[ld] = vld;
       } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(inst)) {
         auto *origGep = llvm::cast<llvm::GetElementPtrInst>(st->getPointerOperand());
-        llvm::Value *idx64 = vecIv->getType()->isIntegerTy(64)
-                                 ? static_cast<llvm::Value *>(vecIv)
-                                 : (memIsZExt[st] ? vb.CreateZExt(vecIv, vb.getInt64Ty())
-                                                  : vb.CreateSExt(vecIv, vb.getInt64Ty()));
-        llvm::Value *vgep = vb.CreateInBoundsGEP(st->getValueOperand()->getType(), origGep->getPointerOperand(), idx64);
+        llvm::Value *gepIdx = makeVecGepIdx(vecIv, memIsZExt[st]);
+        llvm::Value *vgep = vb.CreateInBoundsGEP(st->getValueOperand()->getType(), origGep->getPointerOperand(), gepIdx);
         auto *vst = vb.CreateAlignedStore(getVecOperand(st->getValueOperand()), vgep, st->getAlign());
         vst->copyMetadata(*st);
       } else if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
@@ -832,11 +837,15 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
         if (hasHazard) continue;
 
         llvm::IRBuilder<> b(group.back());
+        const bool isPtr32 = F.getParent()->getDataLayout().getPointerSizeInBits(0) == 32;
+        auto makeConstIdx = [&](int64_t off) -> llvm::Value * {
+          return isPtr32 ? b.getInt32(static_cast<int32_t>(off)) : b.getInt64(off);
+        };
         auto *vecTy = llvm::FixedVectorType::get(elemTy, width);
         auto makeOpVec = [&](llvm::Value *base, int64_t off, llvm::Value *splat,
                              llvm::LoadInst *srcLd0) -> llvm::Value * {
           if (splat) return b.CreateVectorSplat(width, splat);
-          llvm::Value *gep = b.CreateInBoundsGEP(elemTy, base, b.getInt64(off));
+          llvm::Value *gep = b.CreateInBoundsGEP(elemTy, base, makeConstIdx(off));
           auto *vld = b.CreateAlignedLoad(vecTy, gep, srcLd0->getAlign());
           vld->copyMetadata(*srcLd0);
           return vld;
@@ -847,7 +856,7 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
         if (auto *vi = llvm::dyn_cast<llvm::Instruction>(vres); vi && llvm::isa<llvm::FPMathOperator>(vi)) {
           vi->setFastMathFlags(llvm::FastMathFlags{});
         }
-        llvm::Value *dstGep = b.CreateInBoundsGEP(elemTy, dstBase, b.getInt64(idx0));
+        llvm::Value *dstGep = b.CreateInBoundsGEP(elemTy, dstBase, makeConstIdx(idx0));
         auto *vst = b.CreateAlignedStore(vres, dstGep, group.front()->getAlign());
         vst->copyMetadata(*group.front());
 
@@ -908,8 +917,15 @@ void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod
   llvm::MDBuilder mdb(ctx);
 
   for (const auto &k : report.ecsKernels) {
-    if (auto *f = llvmMod.getFunction(k.symV2); f && !f->isDeclaration()) report.noaliasAnnotatedFns++;
-    if (auto *f = llvmMod.getFunction(k.symAvx2); f && !f->isDeclaration()) report.noaliasAnnotatedFns++;
+    if (!k.symV2.empty()) {
+      if (auto *f = llvmMod.getFunction(k.symV2); f && !f->isDeclaration()) report.noaliasAnnotatedFns++;
+    }
+    if (!k.symAvx2.empty()) {
+      if (auto *f = llvmMod.getFunction(k.symAvx2); f && !f->isDeclaration()) report.noaliasAnnotatedFns++;
+    }
+    if (!k.symWasmSimd128.empty()) {
+      if (auto *f = llvmMod.getFunction(k.symWasmSimd128); f && !f->isDeclaration()) report.noaliasAnnotatedFns++;
+    }
   }
 
   for (size_t i = 0; i < prog.functions.size(); ++i) {
@@ -951,6 +967,12 @@ void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod
 bool auditStrictIeee754Module(const llvm::Module &llvmMod, std::string &errorOut) {
   for (const auto &f : llvmMod) {
     if (f.isDeclaration()) continue;
+    if (f.hasFnAttribute("target-features") &&
+        f.getFnAttribute("target-features").getValueAsString().contains("+relaxed-simd")) {
+      errorOut = "[e3-strict-fp-violation] forbidden +relaxed-simd feature emitted in function '" +
+                 f.getName().str() + "'";
+      return false;
+    }
     for (const auto &bb : f) {
       for (const auto &inst : bb) {
         if (const auto *ci = llvm::dyn_cast<llvm::CallBase>(&inst)) {
@@ -958,6 +980,12 @@ bool auditStrictIeee754Module(const llvm::Module &llvmMod, std::string &errorOut
             llvm::Intrinsic::ID iid = callee->getIntrinsicID();
             if (iid == llvm::Intrinsic::fma || iid == llvm::Intrinsic::fmuladd) {
               errorOut = "[e3-strict-fp-violation] forbidden FMA intrinsic emitted in function '" +
+                         f.getName().str() + "'";
+              return false;
+            }
+            if (callee->getName().starts_with("llvm.wasm.") &&
+                callee->getName().contains("relaxed")) {
+              errorOut = "[e3-strict-fp-violation] forbidden wasm relaxed-simd intrinsic emitted in function '" +
                          f.getName().str() + "'";
               return false;
             }
@@ -976,7 +1004,7 @@ bool auditStrictIeee754Module(const llvm::Module &llvmMod, std::string &errorOut
   return true;
 }
 
-bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine &tm,
+bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm,
                                   const AotEmitOptions &opts,
                                   LoopSimdPipelineReport &report,
                                   std::string &errorOut) {
@@ -997,7 +1025,11 @@ bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine &tm
 
     fam.registerPass([&] { return llvm::PassInstrumentationAnalysis(); });
     fam.registerPass([&] { return llvm::LastRunTrackingAnalysis(); });
-    fam.registerPass([&] { return llvm::TargetIRAnalysis(tm.getTargetIRAnalysis()); });
+    if (tm) {
+      fam.registerPass([&] { return llvm::TargetIRAnalysis(tm->getTargetIRAnalysis()); });
+    } else {
+      fam.registerPass([&] { return llvm::TargetIRAnalysis(); });
+    }
     fam.registerPass([&] {
       llvm::AAManager aa;
       aa.registerFunctionAnalysis<llvm::BasicAA>();
@@ -1089,8 +1121,17 @@ bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine &tm
   }
 
   for (auto &k : report.ecsKernels) {
-    if (auto *f2 = llvmMod.getFunction(k.symV2)) k.vectorizedV2 = functionHasVectorInstructions(*f2);
-    if (auto *fa = llvmMod.getFunction(k.symAvx2)) k.vectorizedAvx2 = functionHasVectorInstructions(*fa);
+    if (!k.symV2.empty()) {
+      if (auto *f2 = llvmMod.getFunction(k.symV2)) k.vectorizedV2 = functionHasVectorInstructions(*f2);
+    }
+    if (!k.symAvx2.empty()) {
+      if (auto *fa = llvmMod.getFunction(k.symAvx2)) k.vectorizedAvx2 = functionHasVectorInstructions(*fa);
+    }
+    if (!k.symWasmSimd128.empty()) {
+      if (auto *fw = llvmMod.getFunction(k.symWasmSimd128)) {
+        k.vectorizedWasmSimd128 = functionHasVectorInstructions(*fw);
+      }
+    }
   }
 
   report.strictFpClean = auditStrictIeee754Module(llvmMod, errorOut);

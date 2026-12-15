@@ -210,6 +210,24 @@ pub const SdkPaths = struct {
 
     pub fn resolveRuntimeStaticLibAlloc(self: *const SdkPaths, target_name: []const u8) !?[]u8 {
         var env_buf: [1024]u8 = undefined;
+        if (std.mem.eql(u8, target_name, "wasm32-web")) {
+            if (rt.platform.getEnvBuf("TSFG_WASM_RUNTIME_LIB", &env_buf)) |v| {
+                if (ju.fileExists(self.io, v)) return try self.allocator.dupe(u8, v);
+            }
+            const wasm_candidates = [_][]const []const u8{
+                &.{ self.sdk_root, "lib", "wasm32-web-single", "libtsfg_runtime.a" },
+                &.{ self.sdk_root, "lib", "wasm32-web", "libtsfg_runtime.a" },
+                &.{ self.sdk_root, "lib", "libtsfg_runtime_wasm32.a" },
+                &.{ self.exe_dir, "libtsfg_runtime_wasm32.a" },
+            };
+            if (try self.firstExistingJoin(&wasm_candidates)) |p| return p;
+            if (rt.platform.getEnvBuf("TSFG_BUILD_ROOT", &env_buf)) |br| {
+                const p = try std.fs.path.join(self.allocator, &.{ br, "wasm32-web", "libtsfg_runtime.a" });
+                if (ju.fileExists(self.io, p)) return p;
+                self.allocator.free(p);
+            }
+            return null;
+        }
         const is_linux_target = std.mem.eql(u8, target_name, "linux-x86_64-gnu");
         const lib_name = if (is_linux_target) "libtsfg_runtime.a" else "tsfg_runtime.lib";
         if (!is_linux_target) {
@@ -236,12 +254,15 @@ pub const SdkPaths = struct {
         return findLockedClosureDir(self.allocator, self.io, self.repo_root);
     }
 
-    pub fn resolveLldLinkExeAlloc(self: *const SdkPaths) ![]u8 {
+    fn resolveLlvmToolExeAlloc(self: *const SdkPaths, env_override: ?[]const u8, tool_base: []const u8) ![]u8 {
         var env_buf: [1024]u8 = undefined;
-        if (rt.platform.getEnvBuf("TSFG_LLD_LINK", &env_buf)) |v| {
-            return self.allocator.dupe(u8, v);
+        if (env_override) |ev| {
+            if (rt.platform.getEnvBuf(ev, &env_buf)) |v| {
+                return self.allocator.dupe(u8, v);
+            }
         }
-        const name = "lld-link" ++ EXE_EXT;
+        const name = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ tool_base, EXE_EXT });
+        defer self.allocator.free(name);
         if (rt.platform.getEnvBuf("TSFG_LOCKED_LLVM", &env_buf)) |llvm_bin| {
             const p = try std.fs.path.join(self.allocator, &.{ llvm_bin, name });
             if (ju.fileExists(self.io, p)) return p;
@@ -270,35 +291,24 @@ pub const SdkPaths = struct {
         return self.allocator.dupe(u8, name);
     }
 
+    pub fn resolveLldLinkExeAlloc(self: *const SdkPaths) ![]u8 {
+        return self.resolveLlvmToolExeAlloc("TSFG_LLD_LINK", "lld-link");
+    }
+
     pub fn resolveLdLldExeAlloc(self: *const SdkPaths) ![]u8 {
-        var env_buf: [1024]u8 = undefined;
-        const name = "ld.lld" ++ EXE_EXT;
-        if (rt.platform.getEnvBuf("TSFG_LOCKED_LLVM", &env_buf)) |llvm_bin| {
-            const p = try std.fs.path.join(self.allocator, &.{ llvm_bin, name });
-            if (ju.fileExists(self.io, p)) return p;
-            self.allocator.free(p);
-        }
-        const candidates = [_][]const []const u8{
-            &.{ self.sdk_root, "toolchain", "llvm", "bin", name },
-            &.{ self.exe_dir, name },
-        };
-        if (try self.firstExistingJoin(&candidates)) |p| return p;
-        if (self.aot_toolchain_dir) |atd| {
-            const at_cands = [_][]const []const u8{
-                &.{ atd, "toolchain", "llvm", "bin", name },
-                &.{ atd, "llvm", "bin", name },
-                &.{ atd, "bin", name },
-                &.{ atd, name },
-            };
-            if (try self.firstExistingJoin(&at_cands)) |p| return p;
-        }
-        if (try self.resolveClosureDirAlloc()) |cd| {
-            defer self.allocator.free(cd);
-            const p = try std.fs.path.join(self.allocator, &.{ cd, "llvm", "bin", name });
-            if (ju.fileExists(self.io, p)) return p;
-            self.allocator.free(p);
-        }
-        return self.allocator.dupe(u8, name);
+        return self.resolveLlvmToolExeAlloc("TSFG_LD_LLD", "ld.lld");
+    }
+
+    pub fn resolveWasmLdExeAlloc(self: *const SdkPaths) ![]u8 {
+        return self.resolveLlvmToolExeAlloc("TSFG_WASM_LD", "wasm-ld");
+    }
+
+    pub fn resolveLlvmObjcopyExeAlloc(self: *const SdkPaths) ![]u8 {
+        return self.resolveLlvmToolExeAlloc("TSFG_LLVM_OBJCOPY", "llvm-objcopy");
+    }
+
+    pub fn resolveClangExeAlloc(self: *const SdkPaths) ![]u8 {
+        return self.resolveLlvmToolExeAlloc("TSFG_CLANG", "clang");
     }
 
     pub fn resolveZigExeAlloc(self: *const SdkPaths) ![]u8 {
@@ -331,37 +341,7 @@ pub const SdkPaths = struct {
     }
 
     pub fn resolveLlvmObjdumpExeAlloc(self: *const SdkPaths) ![]u8 {
-        var env_buf: [1024]u8 = undefined;
-        if (rt.platform.getEnvBuf("TSFG_LLVM_OBJDUMP", &env_buf)) |v| {
-            return self.allocator.dupe(u8, v);
-        }
-        const name = "llvm-objdump" ++ EXE_EXT;
-        if (rt.platform.getEnvBuf("TSFG_LOCKED_LLVM", &env_buf)) |llvm_bin| {
-            const p = try std.fs.path.join(self.allocator, &.{ llvm_bin, name });
-            if (ju.fileExists(self.io, p)) return p;
-            self.allocator.free(p);
-        }
-        const candidates = [_][]const []const u8{
-            &.{ self.sdk_root, "toolchain", "llvm", "bin", name },
-            &.{ self.exe_dir, name },
-        };
-        if (try self.firstExistingJoin(&candidates)) |p| return p;
-        if (self.aot_toolchain_dir) |atd| {
-            const at_cands = [_][]const []const u8{
-                &.{ atd, "toolchain", "llvm", "bin", name },
-                &.{ atd, "llvm", "bin", name },
-                &.{ atd, "bin", name },
-                &.{ atd, name },
-            };
-            if (try self.firstExistingJoin(&at_cands)) |p| return p;
-        }
-        if (try self.resolveClosureDirAlloc()) |cd| {
-            defer self.allocator.free(cd);
-            const p = try std.fs.path.join(self.allocator, &.{ cd, "llvm", "bin", name });
-            if (ju.fileExists(self.io, p)) return p;
-            self.allocator.free(p);
-        }
-        return self.allocator.dupe(u8, name);
+        return self.resolveLlvmToolExeAlloc("TSFG_LLVM_OBJDUMP", "llvm-objdump");
     }
 
     pub fn resolvePreludeDtsAlloc(self: *const SdkPaths) ![]u8 {

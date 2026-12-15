@@ -539,6 +539,7 @@ pub fn loadDeviceFns(
     create_dev: CreateDeviceFn,
     device: VkDevice,
 ) error{SymbolMissing}!VkFns {
+    if (comptime platform.IS_WASM) return error.SymbolMissing;
     const destroy_dev = try loadDevFn(DestroyDeviceFn, gdpa, device, "vkDestroyDevice");
     const get_queue = try loadDevFn(GetDeviceQueueFn, gdpa, device, "vkGetDeviceQueue");
     return loadCommonDeviceFns(
@@ -566,6 +567,7 @@ pub fn loadExternalDeviceFns(
     instance: VkInstance,
     device: VkDevice,
 ) error{SymbolMissing}!VkFns {
+    if (comptime platform.IS_WASM) return error.SymbolMissing;
     const gdpa = try loadInstFn(GetDeviceProcAddrFn, gipa, instance, "vkGetDeviceProcAddr");
     const get_props = try loadInstFn(@TypeOf(@as(VkFns, undefined).GetPhysicalDeviceProperties), gipa, instance, "vkGetPhysicalDeviceProperties");
     const get_feats = try loadInstFn(@TypeOf(@as(VkFns, undefined).GetPhysicalDeviceFeatures), gipa, instance, "vkGetPhysicalDeviceFeatures");
@@ -597,3 +599,20 @@ pub fn rankPhysicalDeviceType(device_type: u32) u32 {
         else => 10,
     };
 }
+
+/// Forward-compatible R11 WebGPU / WGSL opaque capability handle placeholders (`docs/tsfg-web-platform.md` §6.4).
+/// Vulkan 1.3 is disabled on `wasm32-web`; WebGPU compute device & storage-buffer handles live in a
+/// separate opaque namespace decoupled from CPU value-plane layouts.
+pub const WEB_GPU_BACKEND_AVAILABLE: bool = false;
+pub const WebGpuDeviceHandle = extern struct {
+    index: u32 = 0,
+    generation: u32 = 0,
+};
+pub const WebGpuQueueHandle = extern struct {
+    index: u32 = 0,
+    generation: u32 = 0,
+};
+pub const WebGpuBufferHandle = extern struct {
+    index: u32 = 0,
+    generation: u32 = 0,
+};

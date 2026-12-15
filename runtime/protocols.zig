@@ -48,13 +48,34 @@ pub const TargetInfo = struct {
 };
 
 fn validateTarget(t: TargetInfo) ProtocolError!void {
-    if (!std.mem.eql(u8, t.target, id.TARGET_NAME) or
-        !std.mem.eql(u8, t.triple, id.TARGET_TRIPLE) or
-        !std.mem.eql(u8, t.llvmDataLayout, id.WINDOWS_X64_DATALAYOUT) or
-        t.pointerBits != 64)
-    {
-        return error.WrongTarget;
+    if (std.mem.eql(u8, t.target, id.WINDOWS_X64_TARGET)) {
+        if (!std.mem.eql(u8, t.triple, id.WINDOWS_X64_TRIPLE) or
+            !std.mem.eql(u8, t.llvmDataLayout, id.WINDOWS_X64_DATALAYOUT) or
+            t.pointerBits != 64)
+        {
+            return error.WrongTarget;
+        }
+        return;
     }
+    if (std.mem.eql(u8, t.target, id.LINUX_X64_TARGET)) {
+        if (!std.mem.eql(u8, t.triple, id.LINUX_X64_TRIPLE) or
+            !std.mem.eql(u8, t.llvmDataLayout, id.LINUX_X64_DATALAYOUT) or
+            t.pointerBits != 64)
+        {
+            return error.WrongTarget;
+        }
+        return;
+    }
+    if (std.mem.eql(u8, t.target, id.WASM32_WEB_TARGET)) {
+        if (!std.mem.eql(u8, t.triple, id.WASM32_WEB_TRIPLE) or
+            !std.mem.eql(u8, t.llvmDataLayout, id.WASM32_WEB_DATALAYOUT) or
+            t.pointerBits != 32)
+        {
+            return error.WrongTarget;
+        }
+        return;
+    }
+    return error.WrongTarget;
 }
 
 // ============================================================================
@@ -221,6 +242,8 @@ pub const VALID_ARTIFACT_FORMATS = [_][]const u8{
     "coff-obj",
     "elf-so",
     "macho-dylib",
+    "wasm-dylink",
+    "wasm-module",
 };
 
 pub const VALID_TIER_ADAPTERS = [_][]const u8{
@@ -417,12 +440,27 @@ pub fn validateCompilerServiceMessage(
     }
 }
 
-test "protocols v1.1.0 allow-lists accept elf-so, macho-dylib, aot_to_vm_thunk, and all 12 compiler-service ops" {
+test "protocols v1.2.0 allow-lists accept elf-so, macho-dylib, wasm-module, wasm-dylink, aot_to_vm_thunk, and all 12 compiler-service ops" {
     try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "coff-dll"));
     try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "coff-obj"));
     try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "elf-so"));
     try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "macho-dylib"));
+    try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "wasm-module"));
+    try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "wasm-dylink"));
     try std.testing.expect(!inAllowList(&VALID_ARTIFACT_FORMATS, "wasm-mod"));
+
+    try validateTarget(.{
+        .target = id.WASM32_WEB_TARGET,
+        .triple = id.WASM32_WEB_TRIPLE,
+        .llvmDataLayout = id.WASM32_WEB_DATALAYOUT,
+        .pointerBits = 32,
+    });
+    try std.testing.expectError(error.WrongTarget, validateTarget(.{
+        .target = id.WASM32_WEB_TARGET,
+        .triple = id.WASM32_WEB_TRIPLE,
+        .llvmDataLayout = id.WASM32_WEB_DATALAYOUT,
+        .pointerBits = 64,
+    }));
 
     try std.testing.expect(inAllowList(&VALID_TIER_ADAPTERS, "direct_c_abi"));
     try std.testing.expect(inAllowList(&VALID_TIER_ADAPTERS, "vm_trampoline"));

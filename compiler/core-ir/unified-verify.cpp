@@ -455,6 +455,9 @@ struct BorrowVerifier {
   }
 };
 
+constexpr const char *kWasm32VerifyDataLayout =
+    "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
+
 void initX86TargetsOnce() {
   static bool initialized = false;
   if (!initialized) {
@@ -463,11 +466,22 @@ void initX86TargetsOnce() {
     LLVMInitializeX86TargetMC();
     LLVMInitializeX86AsmPrinter();
     LLVMInitializeX86AsmParser();
+#ifdef TSFG_HAS_LLVM_WASM_TARGET
+    LLVMInitializeWebAssemblyTargetInfo();
+    LLVMInitializeWebAssemblyTarget();
+    LLVMInitializeWebAssemblyTargetMC();
+    LLVMInitializeWebAssemblyAsmPrinter();
+    LLVMInitializeWebAssemblyAsmParser();
+#endif
     initialized = true;
   }
 }
 
 std::string normalizeTriple(llvm::StringRef tripleOrTarget) {
+  if (tripleOrTarget == "wasm32-web" || tripleOrTarget == "wasm32-unknown-unknown" ||
+      tripleOrTarget.starts_with("wasm32")) {
+    return "wasm32-unknown-unknown";
+  }
   if (tripleOrTarget == "linux-x86_64-gnu" || tripleOrTarget == "x86_64-unknown-linux-gnu") {
     return "x86_64-unknown-linux-gnu";
   }
@@ -475,6 +489,7 @@ std::string normalizeTriple(llvm::StringRef tripleOrTarget) {
 }
 
 std::string targetDisplayName(llvm::StringRef triple) {
+  if (triple.starts_with("wasm32")) return "wasm32-web";
   if (triple.contains("linux")) return "linux-x86_64-gnu";
   return "windows-x86_64-msvc";
 }
@@ -543,6 +558,7 @@ llvm::Type *mapScalarToLlvmType(llvm::StringRef name, llvm::LLVMContext &ctx, co
   if (name == "f16") return llvm::Type::getHalfTy(ctx);
   if (name == "f32") return llvm::Type::getFloatTy(ctx);
   if (name == "f64" || name == "number") return llvm::Type::getDoubleTy(ctx);
+  if (name == "v128") return llvm::FixedVectorType::get(llvm::Type::getInt32Ty(ctx), 4);
   if (name == "void") return llvm::Type::getVoidTy(ctx);
   return nullptr;
 }
@@ -707,6 +723,17 @@ std::string getTargetDataLayoutString(llvm::StringRef tripleStr) {
   llvm::Triple triple(norm);
   std::string err;
   const auto *target = llvm::TargetRegistry::lookupTarget(triple, err);
+  if (norm.rfind("wasm32", 0) == 0) {
+    if (target) {
+      llvm::TargetOptions opts;
+      std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
+          triple, "mvp",
+          "+simd128,+bulk-memory,+sign-ext,+nontrapping-fptoint,+mutable-globals,-relaxed-simd,-reference-types",
+          opts, llvm::Reloc::Static, std::nullopt, llvm::CodeGenOptLevel::None));
+      if (tm) return tm->createDataLayout().getStringRepresentation();
+    }
+    return kWasm32VerifyDataLayout;
+  }
   if (target) {
     llvm::TargetOptions opts;
     std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
@@ -873,12 +900,16 @@ bool computeHirAbiReport(const HirProgram &prog, llvm::StringRef tripleIn,
 
 bool emitHirAbiJson(const HirProgram &prog, llvm::StringRef primaryTriple,
                     llvm::json::Value &outJson, std::string &errorOut) {
-  AbiTargetReport winReport, linuxReport;
+  AbiTargetReport winReport, linuxReport, wasmReport;
   if (!computeHirAbiReport(prog, "x86_64-pc-windows-msvc", winReport, errorOut)) return false;
   if (!computeHirAbiReport(prog, "x86_64-unknown-linux-gnu", linuxReport, errorOut)) return false;
+  if (!computeHirAbiReport(prog, "wasm32-unknown-unknown", wasmReport, errorOut)) return false;
 
+  std::string normPrimary = normalizeTriple(primaryTriple);
   const AbiTargetReport &primary =
-      (normalizeTriple(primaryTriple).find("linux") != std::string::npos) ? linuxReport : winReport;
+      (normPrimary.rfind("wasm32", 0) == 0)
+          ? wasmReport
+          : ((normPrimary.find("linux") != std::string::npos) ? linuxReport : winReport);
 
   llvm::json::Array primaryTypes;
   for (const auto &t : primary.types) primaryTypes.push_back(abiLayoutToJson(t));
@@ -896,6 +927,7 @@ bool emitHirAbiJson(const HirProgram &prog, llvm::StringRef primaryTriple,
       {"targets", llvm::json::Object{
                       {"x86_64-pc-windows-msvc", targetReportToJson(winReport)},
                       {"x86_64-unknown-linux-gnu", targetReportToJson(linuxReport)},
+                      {"wasm32-unknown-unknown", targetReportToJson(wasmReport)},
                   }},
   };
   return true;
@@ -951,7 +983,7 @@ bool computeAbiSpecJson(const llvm::json::Object &req, llvm::json::Value &outJso
 
   // Seed canonical scalars directly from real LLVM DataLayout!
   for (llvm::StringRef sc : {"void", "bool", "i8", "u8", "i16", "u16", "i32", "u32",
-                             "i64", "u64", "isize", "usize", "f16", "f32", "f64"}) {
+                             "i64", "u64", "isize", "usize", "f16", "f32", "f64", "v128"}) {
     AbiTypeLayout l;
     l.name = sc.str();
     l.kind = "scalar";
@@ -1049,6 +1081,12 @@ bool computeAbiSpecJson(const llvm::json::Object &req, llvm::json::Value &outJso
       rec.align = dl.getABITypeAlign(ptrTy).value();
       rec.stride = rec.byteSize;
       llvmTypes[name] = ptrTy;
+    } else if (kind == "function_entry") {
+      auto *intPtrTy = dl.getIntPtrType(ctx, 0);
+      rec.byteSize = dl.getTypeAllocSize(intPtrTy).getFixedValue();
+      rec.align = dl.getABITypeAlign(intPtrTy).value();
+      rec.stride = rec.byteSize;
+      llvmTypes[name] = intPtrTy;
     } else if (kind == "struct") {
       const auto *fieldsArr = spec->getArray("fields");
       std::vector<llvm::Type *> fieldLlvmTypes;

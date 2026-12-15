@@ -10,6 +10,8 @@ pub const vm = @import("tsfg-vm.zig");
 pub const gc = @import("gen-gc.zig");
 pub const core_rt = @import("tsfg-core-runtime.zig");
 pub const platform = @import("tsfg-platform.zig");
+pub const web_host = @import("web-host.zig");
+pub const web_exports = @import("web-exports.zig");
 pub const hot_reload = @import("hot-reload.zig");
 pub const ecs = @import("ecs-jobs.zig");
 pub const gpu = @import("vulkan-gpu.zig");
@@ -25,6 +27,7 @@ const c_vb = @import("c-abi/vec-binary-abi.zig");
 
 comptime {
     _ = c_ecs;
+    _ = web_exports;
 }
 
 pub const ABI_VERSION = c_eng.ABI_VERSION;
@@ -587,4 +590,6 @@ pub const HOST_API_TABLE = TsfgHostApi{
 
 test {
     _ = @import("c-abi/tests.zig");
+    _ = @import("web-host.zig");
+    _ = @import("web-exports.zig");
 }

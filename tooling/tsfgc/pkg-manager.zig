@@ -321,6 +321,44 @@ pub fn sealTpkgWithSourcesAlloc(
     );
 }
 
+pub const WASM32_WEB_DATALAYOUT = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
+
+pub const TargetAbiSpec = struct {
+    target: []const u8,
+    triple: []const u8,
+    calling_convention: []const u8,
+    pointer_bits: u32,
+    llvm_data_layout: []const u8,
+};
+
+pub fn resolveTargetAbiSpec(target: []const u8) TargetAbiSpec {
+    if (std.mem.eql(u8, target, "wasm32-web")) {
+        return .{
+            .target = "wasm32-web",
+            .triple = "wasm32-unknown-unknown",
+            .calling_convention = "wasm32_c",
+            .pointer_bits = 32,
+            .llvm_data_layout = WASM32_WEB_DATALAYOUT,
+        };
+    }
+    if (std.mem.eql(u8, target, "linux-x86_64-gnu")) {
+        return .{
+            .target = "linux-x86_64-gnu",
+            .triple = "x86_64-unknown-linux-gnu",
+            .calling_convention = "sysv64_c",
+            .pointer_bits = 64,
+            .llvm_data_layout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+        };
+    }
+    return .{
+        .target = rt.r04_identity.TARGET_NAME,
+        .triple = rt.r04_identity.TARGET_TRIPLE,
+        .calling_convention = "win64_c",
+        .pointer_bits = 64,
+        .llvm_data_layout = rt.r04_identity.WINDOWS_X64_DATALAYOUT,
+    };
+}
+
 pub fn sealTpkgFullAlloc(
     allocator: std.mem.Allocator,
     name: []const u8,
@@ -336,6 +374,41 @@ pub fn sealTpkgFullAlloc(
     source_modules: []const pkg_deps.SourceModuleRef,
     execution_tier: ExecutionTier,
 ) !SealedTpkg {
+    return sealTpkgForTargetAlloc(
+        allocator,
+        name,
+        version,
+        abi_hash,
+        abi_bytes,
+        tmeta_bytes,
+        bytecode_bytes,
+        exports,
+        dts_declarations,
+        zig_bindings,
+        entry_module,
+        source_modules,
+        execution_tier,
+        rt.r04_identity.TARGET_NAME,
+    );
+}
+
+pub fn sealTpkgForTargetAlloc(
+    allocator: std.mem.Allocator,
+    name: []const u8,
+    version: []const u8,
+    abi_hash: []const u8,
+    abi_bytes: []const u8,
+    tmeta_bytes: []const u8,
+    bytecode_bytes: []const u8,
+    exports: []const []const u8,
+    dts_declarations: []const u8,
+    zig_bindings: []const u8,
+    entry_module: []const u8,
+    source_modules: []const pkg_deps.SourceModuleRef,
+    execution_tier: ExecutionTier,
+    target: []const u8,
+) !SealedTpkg {
+    const abi_spec = resolveTargetAbiSpec(target);
     const abi_b64 = try ju.base64EncodeAlloc(allocator, abi_bytes);
     defer allocator.free(abi_b64);
     const tmeta_b64 = try ju.base64EncodeAlloc(allocator, tmeta_bytes);
@@ -406,8 +479,8 @@ pub fn sealTpkgFullAlloc(
     }
     try pay.print(
         allocator,
-        ",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"{s}\",\"triple\":\"{s}\"}},\"tmetaBase64\":",
-        .{ rt.r04_identity.WINDOWS_X64_DATALAYOUT, rt.r04_identity.TARGET_NAME, rt.r04_identity.TARGET_TRIPLE },
+        ",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"tmetaBase64\":",
+        .{ abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple },
     );
     try ju.appendJsonString(&pay, allocator, tmeta_b64);
     try pay.appendSlice(allocator, ",\"version\":");
@@ -433,11 +506,25 @@ pub fn sealTpkgFullAlloc(
     };
 }
 
-pub fn buildCanonicalAbiEnvelopeAlloc(allocator: std.mem.Allocator, project_name: []const u8) !struct { bytes: []u8, abi_hash: []u8 } {
+pub const CanonicalAbiEnvelope = struct {
+    bytes: []u8,
+    abi_hash: []u8,
+};
+
+pub fn buildCanonicalAbiEnvelopeAlloc(allocator: std.mem.Allocator, project_name: []const u8) !CanonicalAbiEnvelope {
+    return buildCanonicalAbiEnvelopeForTargetAlloc(allocator, project_name, rt.r04_identity.TARGET_NAME);
+}
+
+pub fn buildCanonicalAbiEnvelopeForTargetAlloc(
+    allocator: std.mem.Allocator,
+    project_name: []const u8,
+    target: []const u8,
+) !CanonicalAbiEnvelope {
+    const abi_spec = resolveTargetAbiSpec(target);
     const core_json = try std.fmt.allocPrint(
         allocator,
-        "{{\"callingConvention\":\"win64_c\",\"functions\":[],\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":[]}}",
-        .{ rt.r04_identity.WINDOWS_X64_DATALAYOUT, rt.r04_identity.TARGET_NAME, rt.r04_identity.TARGET_TRIPLE },
+        "{{\"callingConvention\":\"{s}\",\"functions\":[],\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":[]}}",
+        .{ abi_spec.calling_convention, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple },
     );
     defer allocator.free(core_json);
     const ah_buf = rt.r04_identity.abiHashFromCanonical(core_json);
@@ -449,14 +536,16 @@ pub fn buildCanonicalAbiEnvelopeAlloc(allocator: std.mem.Allocator, project_name
     defer pay.deinit(allocator);
     try pay.print(
         allocator,
-        "{{\"abiHash\":\"{s}\",\"callingConvention\":\"win64_c\",\"contractSetId\":\"{s}\",\"functions\":[],\"handleLayout\":{{\"align\":4,\"fields\":[{{\"name\":\"index\",\"offset\":0,\"type\":\"u32\"}},{{\"name\":\"generation\",\"offset\":4,\"type\":\"u32\"}}],\"size\":8,\"stride\":8}},\"moduleId\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":[]}}",
+        "{{\"abiHash\":\"{s}\",\"callingConvention\":\"{s}\",\"contractSetId\":\"{s}\",\"functions\":[],\"handleLayout\":{{\"align\":4,\"fields\":[{{\"name\":\"index\",\"offset\":0,\"type\":\"u32\"}},{{\"name\":\"generation\",\"offset\":4,\"type\":\"u32\"}}],\"size\":8,\"stride\":8}},\"moduleId\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":[]}}",
         .{
             abi_hash,
+            abi_spec.calling_convention,
             rt.r04_identity.CURRENT_CONTRACT_SET_ID,
             mod_id_buf,
-            rt.r04_identity.WINDOWS_X64_DATALAYOUT,
-            rt.r04_identity.TARGET_NAME,
-            rt.r04_identity.TARGET_TRIPLE,
+            abi_spec.llvm_data_layout,
+            abi_spec.pointer_bits,
+            abi_spec.target,
+            abi_spec.triple,
         },
     );
 

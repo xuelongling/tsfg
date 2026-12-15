@@ -433,37 +433,59 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     return false;
   }
 
-  // Stamp exact Windows x64 `sret(%TsfgVal)` attributes on declarations & calls returning 16B TsfgVal!
-  if (isWin64 && !win64SretFns.empty()) {
+  // Stamp exact `sret(%TsfgVal)` (Win64 & Wasm32) and `byval(%TsfgVal)` (Wasm32) attributes!
+  if ((useSret && !win64SretFns.empty()) || (isWasm32 && !wasmByvalParams.empty())) {
     auto *llvmTsfgVal = llvm::StructType::get(
         llvmCtx,
         {llvm::Type::getInt16Ty(llvmCtx), llvm::Type::getInt16Ty(llvmCtx),
          llvm::Type::getInt32Ty(llvmCtx), llvm::Type::getInt64Ty(llvmCtx)},
         false);
     auto sretAttr = llvm::Attribute::getWithStructRetType(llvmCtx, llvmTsfgVal);
-    for (const auto &fnName : win64SretFns) {
-      if (auto *f = llvmMod->getFunction(fnName)) {
-        f->addParamAttr(0, sretAttr);
-        for (auto *u : f->users()) {
-          if (auto *cb = llvm::dyn_cast<llvm::CallBase>(u)) {
-            cb->addParamAttr(0, sretAttr);
+    auto byvalAttr = llvm::Attribute::getWithByValType(llvmCtx, llvmTsfgVal);
+    auto align8Attr = llvm::Attribute::getWithAlignment(llvmCtx, llvm::Align(8));
+    if (useSret) {
+      for (const auto &fnName : win64SretFns) {
+        if (auto *f = llvmMod->getFunction(fnName)) {
+          f->addParamAttr(0, sretAttr);
+          if (isWasm32) f->addParamAttr(0, align8Attr);
+          for (auto *u : f->users()) {
+            if (auto *cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+              cb->addParamAttr(0, sretAttr);
+              if (isWasm32) cb->addParamAttr(0, align8Attr);
+            }
+          }
+        }
+      }
+    }
+    if (isWasm32) {
+      for (const auto &[fnName, argIndices] : wasmByvalParams) {
+        if (auto *f = llvmMod->getFunction(fnName)) {
+          for (unsigned idx : argIndices) {
+            f->addParamAttr(idx, byvalAttr);
+            f->addParamAttr(idx, align8Attr);
+            for (auto *u : f->users()) {
+              if (auto *cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+                cb->addParamAttr(idx, byvalAttr);
+                cb->addParamAttr(idx, align8Attr);
+              }
+            }
           }
         }
       }
     }
   }
 
-  // Configure genuine `llvm::TargetMachine`: x86-64-v2, -mno-avx, strict IEEE float, NO FMA!
+  // Configure genuine `llvm::TargetMachine`:
+  // - x86_64: x86-64-v2 (-mno-avx, strict IEEE float, NO FMA)
+  // - wasm32: mvp +simd128,+bulk-memory,+sign-ext,+nontrapping-fptoint,+mutable-globals,-relaxed-simd,-reference-types
   ensureAotX86TargetInitialized();
-
-  llvm::Triple triple(opts.targetTriple);
-  llvmMod->setTargetTriple(triple);
-  std::string targetErr;
-  const auto *targetInfo = llvm::TargetRegistry::lookupTarget(triple, targetErr);
-  if (!targetInfo) {
-    error = "[unified-llvm-target] " + targetErr;
-    return false;
+  if (isWasm32) {
+    tsfg::unified::cabi::ensureLlvmWebAssemblyTargetsInitialized();
   }
+
+  const std::string normalizedTriple = isWasm32 ? "wasm32-unknown-unknown" : opts.targetTriple;
+  llvm::Triple triple(normalizedTriple);
+  llvmMod->setTargetTriple(triple);
 
   llvm::TargetOptions tOpts;
   tOpts.AllowFPOpFusion = llvm::FPOpFusion::Strict;
@@ -471,23 +493,44 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   tOpts.NoNaNsFPMath = false;
   tOpts.NoSignedZerosFPMath = false;
 
-  const bool useAvx2Default = (opts.targetIsa == "avx2");
-  const char *defaultFeatures = useAvx2Default ? kIsaFeaturesAvx2 : kIsaFeaturesV2;
-
+  const bool useAvx2Default = (!isWasm32 && opts.targetIsa == "avx2");
+  const char *targetCpu = isWasm32 ? kIsaCpuWasm32 : kIsaCpuBaseline;
+  const char *defaultFeatures = isWasm32
+                                    ? kIsaFeaturesWasm32
+                                    : (useAvx2Default ? kIsaFeaturesAvx2 : kIsaFeaturesV2);
   auto cgOpt = (opts.optLevel >= 2) ? llvm::CodeGenOptLevel::Default : llvm::CodeGenOptLevel::None;
-  std::unique_ptr<llvm::TargetMachine> tm(targetInfo->createTargetMachine(
-      triple, kIsaCpuBaseline, defaultFeatures, tOpts,
-      llvm::Reloc::PIC_, llvm::CodeModel::Small, cgOpt));
-  if (!tm) {
-    error = "[unified-llvm-tm] failed to construct x86-64 TargetMachine";
+
+  std::unique_ptr<llvm::TargetMachine> tm;
+  std::string targetErr;
+  const auto *targetInfo = llvm::TargetRegistry::lookupTarget(triple, targetErr);
+  if (targetInfo) {
+    if (isWasm32) {
+      tm.reset(targetInfo->createTargetMachine(
+          triple, targetCpu, defaultFeatures, tOpts,
+          llvm::Reloc::Static, std::nullopt, cgOpt));
+    } else {
+      tm.reset(targetInfo->createTargetMachine(
+          triple, targetCpu, defaultFeatures, tOpts,
+          llvm::Reloc::PIC_, llvm::CodeModel::Small, cgOpt));
+    }
+  }
+
+  if (tm) {
+    llvmMod->setDataLayout(tm->createDataLayout());
+  } else if (isWasm32 && opts.emitKind == AotEmitKind::LlvmIr) {
+    // Allow emitting verified, vectorized wasm32 LLVM IR even on x86-only MLIR SDK builds!
+    llvmMod->setDataLayout(kWasm32DataLayout);
+  } else {
+    error = targetInfo
+                ? ("[unified-llvm-tm] failed to construct TargetMachine for " + normalizedTriple)
+                : ("[unified-llvm-target] " + targetErr);
     return false;
   }
-  llvmMod->setDataLayout(tm->createDataLayout());
 
   // Stamp strict FP & target CPU attributes on every defined function (NO FMA / NO fast-math!).
   for (auto &f : *llvmMod) {
     if (f.isDeclaration()) continue;
-    f.addFnAttr("target-cpu", kIsaCpuBaseline);
+    f.addFnAttr("target-cpu", targetCpu);
     f.addFnAttr("target-features", defaultFeatures);
     f.addFnAttr("no-trapping-math", "true");
     f.addFnAttr("fp-contract", "off");
@@ -502,9 +545,9 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   // Emit `tsfg_aot_profile_id()`, 64B-aligned `PatchRedirectTable` (`release-patchable`),
   // and `release-lto` internal linkage before running the post-SROA optimization pipeline.
   LoopSimdPipelineReport loopReport;
-  emitAotProfileIdFn(*llvmMod, opts.aotProfile, isWin64, defaultFeatures);
+  emitAotProfileIdFn(*llvmMod, opts.aotProfile, isWin64, defaultFeatures, isWasm32);
   if (patchRedirectPlan.enabled) {
-    if (!emitPatchRedirectTableAndStubs(*llvmMod, patchRedirectPlan, isWin64, defaultFeatures, error)) {
+    if (!emitPatchRedirectTableAndStubs(*llvmMod, patchRedirectPlan, isWin64, defaultFeatures, error, isWasm32)) {
       return false;
     }
   }
@@ -512,13 +555,13 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     internalizeForReleaseLto(prog, opts, hasMixedTier, isPartialEmit, escapedFnIndices, *llvmMod, loopReport);
   }
 
-  // Emit dual-ISA `<sym>_v2` + `<sym>_avx2` pure-value `@system` SoA kernels, inject proven
-  // `noalias` metadata, and run the strict-IEEE-754 `-O2` loop optimization & vectorization pipeline!
+  // Emit x86 dual-ISA (`_v2` + `_avx2`) or wasm32 single-ISA (`+simd128,-relaxed-simd`) pure-value
+  // `@system` SoA kernels, inject proven `noalias` metadata, and run strict IEEE-754 `-O2` SIMD pipeline!
   if (!emitDualIsaEcsSoaKernels(prog, opts, *llvmMod, loopReport.ecsKernels, error)) {
     return false;
   }
   annotateProvenNoAliasMetadata(prog, *llvmMod, pureScalarNoGcMask, loopReport);
-  if (!runStrictLoopSimdOptPipeline(*llvmMod, *tm, opts, loopReport, error)) {
+  if (!runStrictLoopSimdOptPipeline(*llvmMod, tm.get(), opts, loopReport, error)) {
     return false;
   }
 
@@ -538,7 +581,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
       }
       llvm::json::Array spArr;
       for (const auto &st : k.scalarParamTypes) spArr.push_back(st);
-      kernelArr.push_back(llvm::json::Object{
+      llvm::json::Object kObj{
           {"systemName", k.systemName},
           {"functionId", k.functionId},
           {"baseSym", k.baseSym},
@@ -549,7 +592,12 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
           {"canTrap", k.canTrap},
           {"vectorizedV2", k.vectorizedV2},
           {"vectorizedAvx2", k.vectorizedAvx2},
-      });
+      };
+      if (!k.symWasmSimd128.empty()) {
+        kObj["symWasmSimd128"] = k.symWasmSimd128;
+        kObj["vectorizedWasmSimd128"] = k.vectorizedWasmSimd128;
+      }
+      kernelArr.push_back(std::move(kObj));
     }
     if (opts.aotProfile == AotProfile::ReleaseLto) {
       llvm::json::Array liveIndices;
@@ -568,7 +616,8 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     }
     (*metaObj)["aotProfile"] = aotProfileName(opts.aotProfile);
     (*metaObj)["aotProfileId"] = static_cast<int64_t>(static_cast<uint32_t>(opts.aotProfile));
-    (*metaObj)["targetIsa"] = opts.targetIsa;
+    (*metaObj)["targetIsa"] = isWasm32 ? "simd128" : opts.targetIsa;
+    (*metaObj)["pointerBits"] = static_cast<int64_t>(ptrBits);
     (*metaObj)["patchRedirectTable"] = buildPatchRedirectMetaJson(patchRedirectPlan);
     (*metaObj)["ecsKernels"] = std::move(kernelArr);
     (*metaObj)["e3OptReport"] = llvm::json::Object{
@@ -594,12 +643,17 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     return true;
   }
 
-  // Emit real Windows x64 COFF `.obj` (or Linux ELF64 `.o`) via `llvm::TargetMachine`!
+  if (!tm) {
+    error = "[unified-llvm-obj] TargetMachine unavailable for " + normalizedTriple;
+    return false;
+  }
+
+  // Emit real Windows x64 COFF `.obj`, Linux ELF64 `.o`, or Wasm32 `.o` via `llvm::TargetMachine`!
   llvm::SmallVector<char, 0> objBuf;
   llvm::raw_svector_ostream objStream(objBuf);
   llvm::legacy::PassManager codegenPasses;
   if (tm->addPassesToEmitFile(codegenPasses, objStream, nullptr, llvm::CodeGenFileType::ObjectFile)) {
-    error = "[unified-llvm-obj] TargetMachine cannot emit ObjectFile for " + opts.targetTriple;
+    error = "[unified-llvm-obj] TargetMachine cannot emit ObjectFile for " + normalizedTriple;
     return false;
   }
   codegenPasses.run(*llvmMod);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import path from "node:path";
+import process from "node:process";
 import { readdir, readlink } from "node:fs/promises";
 import { canonicalize, digest, digestFile } from "./build-data.mjs";
 
@@ -113,8 +114,13 @@ function selectArtifact(toolId, tool, platform) {
   return artifact;
 }
 
-export function selectToolchain(lock, platform) {
-  const configured = lock.targets?.[platform]?.tools;
+export function resolveHostPlatform() {
+  return process.platform === "win32" ? "windows-x86_64-msvc" : "linux-x86_64-gnu";
+}
+
+export function selectToolchain(lock, platform, hostPlatform) {
+  const targetConfig = lock.targets?.[platform];
+  const configured = targetConfig?.tools;
   const toolIds = configured ?? Object.keys(lock.tools).sort();
   if (
     !Array.isArray(toolIds) ||
@@ -130,10 +136,23 @@ export function selectToolchain(lock, platform) {
   if (canonicalize(toolIds) !== canonicalize(sortedToolIds)) {
     throw new Error(`tool selection for ${platform} must be sorted`);
   }
+  const isCrossHost = platform === "wasm32-web" ||
+    Array.isArray(targetConfig?.crossHostPlatforms) ||
+    targetConfig?.crossHost === true ||
+    targetConfig?.artifactPlatform === "host";
+  const artifactPlatform = isCrossHost
+    ? (hostPlatform ?? resolveHostPlatform())
+    : platform;
+  if (
+    Array.isArray(targetConfig?.crossHostPlatforms) &&
+    !targetConfig.crossHostPlatforms.includes(artifactPlatform)
+  ) {
+    throw new Error(`host platform ${artifactPlatform} is not declared for cross target ${platform}`);
+  }
   return toolIds.map((id) => ({
     id,
     tool: lock.tools[id],
-    artifact: selectArtifact(id, lock.tools[id], platform),
+    artifact: selectArtifact(id, lock.tools[id], artifactPlatform),
   }));
 }
 
@@ -209,6 +228,27 @@ export function closureToolPath(runtime, toolId, executableId = toolId) {
     path.join(runtime.closurePath, toolId),
     installPath,
   );
+}
+
+export function webToolchain(runtime) {
+  if (runtime?.webTools) {
+    return runtime.webTools;
+  }
+  const llvmSelection = runtime.selections.find(({ id }) => id === "llvm");
+  if (!llvmSelection) throw new Error("locked tool is not selected: llvm");
+  const llvmRoot = path.join(runtime.closurePath, "llvm");
+  const isWindows = llvmSelection.artifact.platform === "windows-x86_64-msvc";
+  const wasmLdRelative = llvmSelection.artifact.executables?.wasmld
+    ?? llvmSelection.artifact.executables?.["wasm-ld"]
+    ?? (isWindows ? "bin/wasm-ld.exe" : "bin/wasm-ld");
+  return {
+    clang: closureToolPath(runtime, "llvm", "clang"),
+    node: closureToolPath(runtime, "node"),
+    objcopy: closureToolPath(runtime, "llvm", "objcopy"),
+    wasmLd: checkedInstallPath(llvmRoot, wasmLdRelative),
+    zig: closureToolPath(runtime, "zig"),
+    zigLibDir: path.join(path.dirname(closureToolPath(runtime, "zig")), "lib"),
+  };
 }
 
 export function windowsToolchain(runtime) {

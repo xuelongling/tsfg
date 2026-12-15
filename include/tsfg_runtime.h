@@ -898,6 +898,39 @@ int32_t tsfg_gpu_dispatch_external_compute(
 
 int32_t tsfg_gpu_reclaim_recorded(TsfgEngineHandle engine);
 
+/* ========================================================================= */
+/* WebAssembly (wasm32-web) Freestanding Runtime Exports & LinearShadowStack */
+/* ========================================================================= */
+#define TSFG_WEB_ABI_VERSION          1u
+#define TSFG_WEB_THREADING_SINGLE     1u
+#define TSFG_WEB_THREADING_SHARED     2u
+#define TSFG_WEB_CAPABILITY_DENIED    (-100)
+#define TSFG_WEB_CAPABILITY_LOCKED    (-101)
+#define TSFG_WEB_INVALID_TABLE_SLOT   0xFFFFFFFFu
+
+typedef struct TsfgLinearRootFrameHeader {
+    uint32_t prev;
+    uint32_t descriptor_id;
+} TsfgLinearRootFrameHeader;
+
+uint32_t tsfg_web_abi_version(void);
+uint32_t tsfg_web_threading_mode(void);
+int32_t  tsfg_web_init_host_capabilities(uint32_t dynamic_native_code);
+uint32_t tsfg_web_alloc(uint32_t size, uint32_t align);
+void     tsfg_web_free(uint32_t ptr, uint32_t size, uint32_t align);
+void     tsfg_web_trap_stub(void);
+uint32_t tsfg_web_table_alloc_slot(void);
+int32_t  tsfg_web_table_free_slot(uint32_t slot);
+int32_t  tsfg_web_patch_bytecode(TsfgEngineHandle eng, uint32_t mod_id, const uint8_t* bc_ptr, uint32_t bc_len);
+int32_t  tsfg_web_prepare_native_patch(TsfgEngineHandle eng, const uint8_t* patch_ptr, uint32_t patch_len);
+int32_t  tsfg_web_commit_native_patch(TsfgEngineHandle eng, uint32_t fn_id, uint32_t table_slot);
+uint32_t tsfg_web_reclaim_epoch(TsfgEngineHandle eng);
+int32_t  tsfg_web_worker_invoke(uint32_t cb_table_idx, uint32_t task_idx, uint32_t ctx_ptr, uint32_t worker_slot);
+int32_t  tsfg_web_ecs_run_wave(TsfgEngineHandle eng, uint32_t entity_count, uint32_t iterations, uint8_t* out_hash_32);
+void     tsfg_web_gc_shadow_push(uint32_t frame_ptr);
+void     tsfg_web_gc_shadow_pop(void);
+uint32_t tsfg_web_gc_collect(TsfgEngineHandle eng);
+
 #ifdef __cplusplus
 }
 #endif

@@ -34,7 +34,11 @@ elseif(TSFG_MLIR_SDK_DIR)
   find_package(MLIR REQUIRED CONFIG PATHS
     "${TSFG_MLIR_SDK_DIR}/lib/cmake/mlir" NO_DEFAULT_PATH)
   if(NOT LLVM_MAIN_SRC_DIR)
-    set(LLVM_MAIN_SRC_DIR "${LLVM_BUILD_MAIN_SRC_DIR}")
+    if(LLVM_BUILD_MAIN_SRC_DIR)
+      set(LLVM_MAIN_SRC_DIR "${LLVM_BUILD_MAIN_SRC_DIR}")
+    else()
+      set(LLVM_MAIN_SRC_DIR "${TSFG_MLIR_SDK_DIR}")
+    endif()
   endif()
   set(LLVM_BINARY_DIR "${TSFG_MLIR_SDK_DIR}")
   list(APPEND CMAKE_MODULE_PATH "${LLVM_BINARY_DIR}/lib/cmake/llvm")
@@ -43,9 +47,12 @@ elseif(TSFG_MLIR_SDK_DIR)
   add_definitions(${_tsfg_sdk_definitions} -DLLVM_BUILD_STATIC -D_HAS_EXCEPTIONS=0 -D_SILENCE_NONFLOATING_COMPLEX_DEPRECATION_WARNING)
   set(LLVM_RUNTIME_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/bin")
   set(LLVM_LIBRARY_OUTPUT_INTDIR "${CMAKE_BINARY_DIR}/lib")
-  if(UNIX AND NOT APPLE AND TARGET zstd::libzstd_static AND TARGET zstd::libzstd_shared)
+  if(UNIX AND NOT APPLE AND TARGET zstd::libzstd_shared)
     get_target_property(_tsfg_zstd_shared zstd::libzstd_shared IMPORTED_LOCATION)
     if(_tsfg_zstd_shared)
+      if(NOT TARGET zstd::libzstd_static)
+        add_library(zstd::libzstd_static UNKNOWN IMPORTED)
+      endif()
       set_target_properties(zstd::libzstd_static PROPERTIES IMPORTED_LOCATION "${_tsfg_zstd_shared}")
     endif()
   endif()
@@ -97,6 +104,7 @@ endif()
 
 set(CMAKE_CXX_STANDARD 17)
 include_directories(${LLVM_INCLUDE_DIRS}
+  ${MLIR_INCLUDE_DIRS}
   ${LLVM_MAIN_SRC_DIR}/../mlir/include
   ${LLVM_BINARY_DIR}/tools/mlir/include)
 
@@ -118,8 +126,21 @@ set(_tsfg_core_backend_libraries
   LLVMObject LLVMTarget LLVMMC LLVMAnalysis LLVMScalarOpts LLVMInstCombine LLVMTransformUtils
   LLVMX86CodeGen LLVMX86Desc LLVMX86Info LLVMX86Disassembler LLVMX86AsmParser)
 
+set(_tsfg_has_wasm_target FALSE)
+if(TARGET LLVMWebAssemblyCodeGen AND TARGET LLVMWebAssemblyDesc AND
+   TARGET LLVMWebAssemblyInfo AND TARGET LLVMWebAssemblyDisassembler AND
+   TARGET LLVMWebAssemblyAsmParser)
+  list(APPEND _tsfg_core_backend_libraries
+    LLVMWebAssemblyCodeGen LLVMWebAssemblyDesc LLVMWebAssemblyInfo
+    LLVMWebAssemblyDisassembler LLVMWebAssemblyAsmParser)
+  set(_tsfg_has_wasm_target TRUE)
+endif()
+
 add_library(tsfg-core-common OBJECT ${_tsfg_core_common})
 set_target_properties(tsfg-core-common PROPERTIES POSITION_INDEPENDENT_CODE ON)
+if(_tsfg_has_wasm_target)
+  target_compile_definitions(tsfg-core-common PUBLIC TSFG_HAS_LLVM_WASM_TARGET=1)
+endif()
 if(UNIX)
   target_compile_options(tsfg-core-common PRIVATE -fno-exceptions -ffunction-sections -fdata-sections)
   if(NOT LLVM_ENABLE_RTTI)
@@ -139,6 +160,9 @@ target_link_libraries(tsfg-core-common PUBLIC ${_tsfg_core_libraries})
 
 add_library(tsfg_core_ir SHARED ${_tsfg_core_cabi})
 target_compile_definitions(tsfg_core_ir PRIVATE TSFG_CORE_IR_BUILD_DLL)
+if(_tsfg_has_wasm_target)
+  target_compile_definitions(tsfg_core_ir PRIVATE TSFG_HAS_LLVM_WASM_TARGET=1)
+endif()
 if(UNIX)
   target_compile_options(tsfg_core_ir PRIVATE -fno-exceptions -ffunction-sections -fdata-sections)
   if(NOT LLVM_ENABLE_RTTI)
@@ -159,6 +183,9 @@ set_target_properties(tsfg_core_ir PROPERTIES
 
 add_library(tsfg_core_ir_static STATIC ${_tsfg_core_cabi} $<TARGET_OBJECTS:tsfg-core-common>)
 target_compile_definitions(tsfg_core_ir_static PUBLIC TSFG_CORE_IR_STATIC)
+if(_tsfg_has_wasm_target)
+  target_compile_definitions(tsfg_core_ir_static PUBLIC TSFG_HAS_LLVM_WASM_TARGET=1)
+endif()
 if(UNIX)
   target_compile_options(tsfg_core_ir_static PRIVATE -fno-exceptions -ffunction-sections -fdata-sections)
   if(NOT LLVM_ENABLE_RTTI)
@@ -173,4 +200,7 @@ set_target_properties(tsfg_core_ir_static PROPERTIES
   ARCHIVE_OUTPUT_DIRECTORY "${LLVM_LIBRARY_OUTPUT_INTDIR}")
 
 add_llvm_executable(tsfg-core-ir PARTIAL_SOURCES_INTENDED ${_tsfg_core_entry})
+if(_tsfg_has_wasm_target)
+  target_compile_definitions(tsfg-core-ir PRIVATE TSFG_HAS_LLVM_WASM_TARGET=1)
+endif()
 target_link_libraries(tsfg-core-ir PRIVATE tsfg-core-common ${_tsfg_core_backend_libraries})

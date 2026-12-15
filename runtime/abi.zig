@@ -136,13 +136,56 @@ fn isForbiddenKind(kind: []const u8) bool {
         std.mem.eql(u8, kind, "unspecialized_generic");
 }
 
-fn scalarSizeAlign(name: []const u8) ?[2]u32 {
+fn scalarSizeAlign(name: []const u8, pointer_bits: u32) ?[2]u32 {
     if (std.mem.eql(u8, name, "void")) return .{ 0, 1 };
     if (std.mem.eql(u8, name, "bool") or std.mem.eql(u8, name, "i8") or std.mem.eql(u8, name, "u8")) return .{ 1, 1 };
-    if (std.mem.eql(u8, name, "i16") or std.mem.eql(u8, name, "u16")) return .{ 2, 2 };
+    if (std.mem.eql(u8, name, "i16") or std.mem.eql(u8, name, "u16") or std.mem.eql(u8, name, "f16")) return .{ 2, 2 };
     if (std.mem.eql(u8, name, "i32") or std.mem.eql(u8, name, "u32") or std.mem.eql(u8, name, "f32")) return .{ 4, 4 };
-    if (std.mem.eql(u8, name, "i64") or std.mem.eql(u8, name, "u64") or std.mem.eql(u8, name, "f64") or
-        std.mem.eql(u8, name, "isize") or std.mem.eql(u8, name, "usize")) return .{ 8, 8 };
+    if (std.mem.eql(u8, name, "i64") or std.mem.eql(u8, name, "u64") or std.mem.eql(u8, name, "f64")) return .{ 8, 8 };
+    if (std.mem.eql(u8, name, "isize") or std.mem.eql(u8, name, "usize")) {
+        const ptr_bytes: u32 = pointer_bits / 8;
+        return .{ ptr_bytes, ptr_bytes };
+    }
+    if (std.mem.eql(u8, name, "v128")) return .{ 16, 16 };
+    return null;
+}
+
+pub const TargetAbiProfile = struct {
+    target: []const u8,
+    triple: []const u8,
+    datalayout: []const u8,
+    calling_convention: []const u8,
+    pointer_bits: u32,
+};
+
+pub fn resolveTargetAbiProfile(target_name: []const u8) ?TargetAbiProfile {
+    if (std.mem.eql(u8, target_name, id.WINDOWS_X64_TARGET)) {
+        return .{
+            .target = id.WINDOWS_X64_TARGET,
+            .triple = id.WINDOWS_X64_TRIPLE,
+            .datalayout = id.WINDOWS_X64_DATALAYOUT,
+            .calling_convention = "win64_c",
+            .pointer_bits = 64,
+        };
+    }
+    if (std.mem.eql(u8, target_name, id.LINUX_X64_TARGET)) {
+        return .{
+            .target = id.LINUX_X64_TARGET,
+            .triple = id.LINUX_X64_TRIPLE,
+            .datalayout = id.LINUX_X64_DATALAYOUT,
+            .calling_convention = "sysv_c",
+            .pointer_bits = 64,
+        };
+    }
+    if (std.mem.eql(u8, target_name, id.WASM32_WEB_TARGET)) {
+        return .{
+            .target = id.WASM32_WEB_TARGET,
+            .triple = id.WASM32_WEB_TRIPLE,
+            .datalayout = id.WASM32_WEB_DATALAYOUT,
+            .calling_convention = "wasm32_c",
+            .pointer_bits = 32,
+        };
+    }
     return null;
 }
 
@@ -158,10 +201,10 @@ pub fn validateAbiEnvelope(allocator: std.mem.Allocator, bytes: []const u8) AbiE
     }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.MalformedJson;
 
     const p = parsed.value;
-    if (!std.mem.eql(u8, p.callingConvention, "win64_c")) return error.UnsupportedCallingConvention;
-    if (!std.mem.eql(u8, p.target.target, id.TARGET_NAME)) return error.WrongTarget;
-    if (!std.mem.eql(u8, p.target.triple, id.TARGET_TRIPLE)) return error.WrongTriple;
-    if (!std.mem.eql(u8, p.target.llvmDataLayout, id.WINDOWS_X64_DATALAYOUT) or p.target.pointerBits != 64) {
+    const profile = resolveTargetAbiProfile(p.target.target) orelse return error.WrongTarget;
+    if (!std.mem.eql(u8, p.callingConvention, profile.calling_convention)) return error.UnsupportedCallingConvention;
+    if (!std.mem.eql(u8, p.target.triple, profile.triple)) return error.WrongTriple;
+    if (!std.mem.eql(u8, p.target.llvmDataLayout, profile.datalayout) or p.target.pointerBits != profile.pointer_bits) {
         return error.WrongDataLayout;
     }
     if (!id.isValidDigest(p.abiHash)) return error.AbiHashMismatch;
@@ -169,9 +212,13 @@ pub fn validateAbiEnvelope(allocator: std.mem.Allocator, bytes: []const u8) AbiE
         return error.InvalidHandleLayout;
     }
 
+    const ptr_bytes: u32 = profile.pointer_bits / 8;
+    const span_bytes: u32 = ptr_bytes * 2;
+    const span_align: u32 = ptr_bytes;
+
     var verified = VerifiedAbi{ .arena = arena, .payload = p };
 
-    // Re-verify every type's layout against native x86-64 DataLayout rules
+    // Re-verify every type's layout against the target's exact DataLayout rules (32-bit or 64-bit)
     for (p.types) |t| {
         if (isForbiddenKind(t.kind)) return error.ForbiddenAbiType;
         if (!id.isValidDigest(t.id)) return error.InvalidLayout;
@@ -179,7 +226,7 @@ pub fn validateAbiEnvelope(allocator: std.mem.Allocator, bytes: []const u8) AbiE
             return error.InvalidLayout;
         }
         if (std.mem.eql(u8, t.kind, "scalar")) {
-            const sa = scalarSizeAlign(t.name) orelse return error.InvalidLayout;
+            const sa = scalarSizeAlign(t.name, profile.pointer_bits) orelse return error.InvalidLayout;
             if (t.byteSize != sa[0] or t.@"align" != sa[1]) return error.InvalidLayout;
         } else if (std.mem.eql(u8, t.kind, "struct")) {
             var off: u32 = 0;
@@ -196,7 +243,9 @@ pub fn validateAbiEnvelope(allocator: std.mem.Allocator, bytes: []const u8) AbiE
         } else if (std.mem.eql(u8, t.kind, "handle")) {
             if (t.byteSize != 8 or t.@"align" != 4) return error.InvalidHandleLayout;
         } else if (std.mem.eql(u8, t.kind, "span") or std.mem.eql(u8, t.kind, "read_span") or std.mem.eql(u8, t.kind, "string_view")) {
-            if (t.byteSize != 16 or t.@"align" != 8) return error.InvalidLayout;
+            if (t.byteSize != span_bytes or t.@"align" != span_align) return error.InvalidLayout;
+        } else if (std.mem.eql(u8, t.kind, "fn_ptr") or std.mem.eql(u8, t.kind, "function_entry")) {
+            if (t.byteSize != ptr_bytes or t.@"align" != ptr_bytes) return error.InvalidLayout;
         }
     }
 
@@ -218,4 +267,59 @@ test "r04-abi runtime handshake accepts exact match and rejects mismatch" {
     try std.testing.expect(verifyAbiHandshakeRaw(h, h, id.TARGET_TRIPLE, id.TARGET_TRIPLE));
     try std.testing.expect(!verifyAbiHandshakeRaw(h, id.SCHEMA_TMETA, id.TARGET_TRIPLE, id.TARGET_TRIPLE));
     try std.testing.expect(!verifyAbiHandshakeRaw(h, h, id.TARGET_TRIPLE, "x86_64-unknown-linux-gnu"));
+    try std.testing.expect(verifyAbiHandshakeRaw(h, h, id.WASM32_WEB_TRIPLE, id.WASM32_WEB_TRIPLE));
+}
+
+test "wasm32-web 32-bit ABI target profile and layout validation" {
+    const prof = resolveTargetAbiProfile("wasm32-web").?;
+    try std.testing.expectEqual(@as(u32, 32), prof.pointer_bits);
+    try std.testing.expectEqualStrings("wasm32_c", prof.calling_convention);
+    try std.testing.expectEqualStrings(id.WASM32_WEB_TRIPLE, prof.triple);
+    try std.testing.expectEqualStrings(id.WASM32_WEB_DATALAYOUT, prof.datalayout);
+
+    const usz32 = scalarSizeAlign("usize", 32).?;
+    try std.testing.expectEqual(@as(u32, 4), usz32[0]);
+    try std.testing.expectEqual(@as(u32, 4), usz32[1]);
+    const isz32 = scalarSizeAlign("isize", 32).?;
+    try std.testing.expectEqual(@as(u32, 4), isz32[0]);
+    try std.testing.expectEqual(@as(u32, 4), isz32[1]);
+    const usz64 = scalarSizeAlign("usize", 64).?;
+    try std.testing.expectEqual(@as(u32, 8), usz64[0]);
+
+    const alloc = std.testing.allocator;
+    const i32_id = id.typeIdScalar("i32");
+    const usize_id = id.typeIdScalar("usize");
+    const sv_id = id.typeIdStringView();
+    const h_id = id.typeIdHandle(&i32_id);
+    const sp_id = id.typeIdSpan(true, &i32_id);
+    const sig = id.signatureHash("i32", &.{"i32"});
+    const fn_id = id.typeIdFnPtr(&sig);
+    const abi_hash = id.abiHashFromCanonical("wasm32-web-test-core");
+
+    const payload = try std.fmt.allocPrint(
+        alloc,
+        "{{\"abiHash\":\"{s}\",\"callingConvention\":\"wasm32_c\",\"functions\":[],\"handleLayout\":{{\"align\":4,\"fields\":[],\"size\":8,\"stride\":8}},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":32,\"target\":\"wasm32-web\",\"triple\":\"wasm32-unknown-unknown\"}},\"types\":[{{\"align\":4,\"byteSize\":4,\"id\":\"{s}\",\"kind\":\"scalar\",\"name\":\"usize\",\"stride\":4}},{{\"align\":4,\"byteSize\":8,\"id\":\"{s}\",\"kind\":\"string_view\",\"name\":\"StringView\",\"stride\":8}},{{\"align\":4,\"byteSize\":8,\"id\":\"{s}\",\"kind\":\"span\",\"name\":\"Span<i32>\",\"stride\":8}},{{\"align\":4,\"byteSize\":8,\"id\":\"{s}\",\"kind\":\"handle\",\"name\":\"Handle<i32>\",\"stride\":8}},{{\"align\":4,\"byteSize\":4,\"id\":\"{s}\",\"kind\":\"fn_ptr\",\"name\":\"FunctionEntry\",\"stride\":4}}]}}",
+        .{ abi_hash, id.WASM32_WEB_DATALAYOUT, usize_id, sv_id, sp_id, h_id, fn_id },
+    );
+    defer alloc.free(payload);
+
+    const p_hash = id.payloadHash("tsfg.abi", "1", payload);
+    const env_obj = id.RawEnvelope{
+        .family = "tsfg.abi",
+        .payload = payload,
+        .payloadHash = &p_hash,
+        .schemaHash = id.SCHEMA_ABI,
+        .version = 1,
+    };
+    const env_json = try std.json.Stringify.valueAlloc(alloc, env_obj, .{});
+    defer alloc.free(env_json);
+    const env_lf = try std.fmt.allocPrint(alloc, "{s}\n", .{env_json});
+    defer alloc.free(env_lf);
+
+    var verified = try validateAbiEnvelope(alloc, env_lf);
+    defer verified.deinit();
+    try verified.verifyHandshake(&abi_hash, id.WASM32_WEB_TRIPLE);
+    try std.testing.expectEqual(@as(u32, 8), verified.findType("StringView").?.byteSize);
+    try std.testing.expectEqual(@as(u32, 4), verified.findType("StringView").?.@"align");
+    try std.testing.expectEqual(@as(u32, 4), verified.findType("FunctionEntry").?.byteSize);
 }

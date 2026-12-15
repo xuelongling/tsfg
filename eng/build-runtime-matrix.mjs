@@ -63,21 +63,54 @@ export const RUNTIME_MATRIX_TARGETS = Object.freeze([
     libName: 'libtsfg_runtime.a',
     category: 'mobile',
   },
+  {
+    id: 'wasm32-web-single',
+    zigTarget: 'wasm32-freestanding',
+    zigCpu: 'mvp+simd128+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals',
+    triple: 'wasm32-unknown-unknown',
+    libName: 'libtsfg_runtime.a',
+    wasmName: 'tsfg-runtime.single.wasm',
+    webThreading: 'single',
+    category: 'web',
+  },
+  {
+    id: 'wasm32-web-shared',
+    zigTarget: 'wasm32-freestanding',
+    zigCpu: 'mvp+simd128+bulk_memory+sign_ext+nontrapping_fptoint+mutable_globals+atomics',
+    triple: 'wasm32-unknown-unknown',
+    libName: 'libtsfg_runtime.a',
+    wasmName: 'tsfg-runtime.shared.wasm',
+    webThreading: 'shared',
+    category: 'web',
+  },
 ]);
 
-function inspectArchiveHeader(buf) {
+export function inspectArchiveHeader(buf) {
+  const isWasm = buf.length >= 8 &&
+    buf[0] === 0x00 && buf[1] === 0x61 && buf[2] === 0x73 && buf[3] === 0x6d &&
+    buf[4] === 0x01 && buf[5] === 0x00 && buf[6] === 0x00 && buf[7] === 0x00;
+  if (isWasm) {
+    return {
+      isArchive: false,
+      isWasm: true,
+      format: 'wasm32',
+      ok: true,
+    };
+  }
   const isArchive = buf.length >= 8 && buf.subarray(0, 8).toString('ascii') === '!<arch>\n';
   const hasElf = buf.indexOf(Buffer.from([0x7f, 0x45, 0x4c, 0x46])) !== -1;
   const hasMachO = buf.indexOf(Buffer.from([0xcf, 0xfa, 0xed, 0xfe])) !== -1;
+  const hasWasmObj = buf.indexOf(Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])) !== -1;
   return {
     isArchive,
-    format: hasElf ? 'elf64' : hasMachO ? 'macho64' : 'unknown',
-    ok: isArchive && (hasElf || hasMachO),
+    isWasm: false,
+    format: hasElf ? 'elf64' : hasMachO ? 'macho64' : hasWasmObj ? 'wasm32-ar' : 'unknown',
+    ok: isArchive && (hasElf || hasMachO || hasWasmObj),
   };
 }
 
 /**
- * Cross-build the static `libtsfg_runtime.a` matrix into `outDir`.
+ * Cross-build the static `libtsfg_runtime.a` / `wasm32-web` matrix into `outDir`.
  * @param {string} [outDir]
  * @param {{ zig?: string, targets?: string[], archivePath?: string, version?: string }} [opts]
  */
@@ -141,12 +174,14 @@ export async function buildRuntimeStaticMatrix(outDir, opts = {}) {
       throw new Error(`runtime-matrix: archive header audit failed for ${spec.id}: ${JSON.stringify(audit)}`);
     }
     sumFiles.push(libPath);
+    const relativeArtifact = path.relative(stageDir, libPath).replaceAll('\\', '/');
     results.push({
       id: spec.id,
       category: spec.category,
       triple: spec.triple,
       zigTarget: spec.zigTarget,
-      path: `lib/${spec.id}/${spec.libName}`,
+      ...(spec.webThreading ? { webThreading: spec.webThreading } : {}),
+      path: relativeArtifact,
       bytes: raw.length,
       format: audit.format,
       sha256: `sha256:${createHash('sha256').update(raw).digest('hex')}`,

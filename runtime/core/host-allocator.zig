@@ -99,7 +99,8 @@ pub const HostAllocator = struct {
         const align_bytes = alignment.toByteUnits();
         // Over-aligned allocations (> max_align_t) return null BEFORE calling host realloc so
         // `std.mem.Allocator` falls back safely to alloc+memcpy+free (preventing UAF/double-free).
-        if (align_bytes > @alignOf(std.c.max_align_t)) return null;
+        const max_c_align: usize = if (comptime @import("../tsfg-platform.zig").IS_WASM) 16 else @alignOf(std.c.max_align_t);
+        if (align_bytes > max_c_align) return null;
         const raw = realloc_fn(self.desc.user_data, memory.ptr, memory.len, new_len, align_bytes) orelse return null;
         if ((@intFromPtr(raw) & (align_bytes - 1)) == 0) {
             return @ptrCast(raw);

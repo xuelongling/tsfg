@@ -426,10 +426,15 @@ MlirModuleBuilder::MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &
       i64Ty(b.getI64Type()), f32Ty(b.getF32Type()), f64Ty(b.getF64Type()),
       voidTy(mlir::LLVM::LLVMVoidType::get(&c)),
       ptrTy(mlir::LLVM::LLVMPointerType::get(&c)),
+      isWasm32(o.targetTriple.rfind("wasm32", 0) == 0 || o.targetTriple == "wasm32-web"),
+      isWin64(!isWasm32 && o.targetTriple.find("linux") == std::string::npos),
+      useSret(isWin64 || isWasm32),
+      ptrBits(isWasm32 ? 32u : 64u),
+      usizeTy(isWasm32 ? i32Ty : i64Ty),
       tsfgValTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i16Ty, i16Ty, i32Ty, i64Ty})),
-      shadowFrameTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i64Ty, i32Ty, i32Ty, ptrTy, i64Ty, ptrTy})),
-      sysvPairTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i64Ty, i64Ty})),
-      isWin64(o.targetTriple.find("linux") == std::string::npos) {
+      shadowFrameTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i64Ty, i32Ty, i32Ty, ptrTy, usizeTy, ptrTy})),
+      rootFrameHeaderTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i32Ty, i32Ty})),
+      sysvPairTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i64Ty, i64Ty})) {
   totalGlobals = static_cast<uint32_t>(prog.globals.size());
   for (const auto &g : prog.globals) {
     if (g.slotIndex >= 0 && static_cast<uint32_t>(g.slotIndex) + 1u > totalGlobals) {
@@ -454,7 +459,8 @@ MlirModuleBuilder::MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &
 
 mlir::LLVM::LLVMFuncOp MlirModuleBuilder::declareExtern(llvm::StringRef name, mlir::Type retTy,
                                      llvm::ArrayRef<mlir::Type> paramTys,
-                                     bool markWin64Sret) {
+                                     bool markSret,
+                                     llvm::ArrayRef<unsigned> wasmByvalArgIndices) {
   auto it = externDecls.find(name.str());
   if (it != externDecls.end()) return it->second;
   mlir::OpBuilder::InsertionGuard g(b);
@@ -462,7 +468,10 @@ mlir::LLVM::LLVMFuncOp MlirModuleBuilder::declareExtern(llvm::StringRef name, ml
   auto fnTy = mlir::LLVM::LLVMFunctionType::get(retTy, paramTys);
   auto fn = mlir::LLVM::LLVMFuncOp::create(b, loc, name, fnTy, mlir::LLVM::Linkage::External);
   externDecls[name.str()] = fn;
-  if (markWin64Sret && isWin64) win64SretFns.insert(name.str());
+  if (markSret && useSret) win64SretFns.insert(name.str());
+  if (isWasm32 && !wasmByvalArgIndices.empty()) {
+    wasmByvalParams[name.str()].assign(wasmByvalArgIndices.begin(), wasmByvalArgIndices.end());
+  }
   return fn;
 }
 
@@ -524,29 +533,31 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
     MlirModuleBuilder::declareExtern("tsfg_rt_register_hot_native", i32Ty, {ptrTy, i32Ty, ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_call_hot", i32Ty, {ptrTy, i32Ty, ptrTy, ptrTy, i32Ty, ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_call_host_fn", i32Ty,
-                                     {ptrTy, ptrTy, i64Ty, ptrTy, i32Ty, ptrTy});
+                                     {ptrTy, ptrTy, usizeTy, ptrTy, i32Ty, ptrTy});
 
     // Functions taking or returning 16-byte TsfgVal by value follow target C ABI!
-    if (isWin64) {
-      MlirModuleBuilder::declareExtern("tsfg_rt_throw", voidTy, {ptrTy, ptrTy});
+    // Both Win64 (`win64_c`) and Wasm32 (`wasm32_c`) return 16B TsfgVal via `sret` in arg 0
+    // and pass 16B TsfgVal arguments via pointer (with `byval(%TsfgVal)` on wasm32).
+    if (useSret) {
+      MlirModuleBuilder::declareExtern("tsfg_rt_throw", voidTy, {ptrTy, ptrTy}, false, {1u});
       MlirModuleBuilder::declareExtern("tsfg_rt_take_exc", voidTy, {ptrTy, ptrTy}, true);
       MlirModuleBuilder::declareExtern("tsfg_rt_array_get", voidTy, {ptrTy, ptrTy, ptrTy, i32Ty}, true);
-      MlirModuleBuilder::declareExtern("tsfg_rt_array_set", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_array_push", i32Ty, {ptrTy, ptrTy, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_array_set", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy}, false, {3u});
+      MlirModuleBuilder::declareExtern("tsfg_rt_array_push", i32Ty, {ptrTy, ptrTy, ptrTy}, false, {2u});
       MlirModuleBuilder::declareExtern("tsfg_rt_array_pop", voidTy, {ptrTy, ptrTy, ptrTy}, true);
       MlirModuleBuilder::declareExtern("tsfg_rt_span_get", voidTy, {ptrTy, ptrTy, ptrTy, i32Ty}, true);
-      MlirModuleBuilder::declareExtern("tsfg_rt_span_set", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_span_set", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy}, false, {3u});
       MlirModuleBuilder::declareExtern("tsfg_rt_span_get_unchecked", voidTy, {ptrTy, ptrTy, ptrTy, i32Ty}, true);
-      MlirModuleBuilder::declareExtern("tsfg_rt_span_set_unchecked", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_span_set_unchecked", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy}, false, {3u});
       MlirModuleBuilder::declareExtern("tsfg_rt_global_get", voidTy, {ptrTy, ptrTy, i32Ty}, true);
-      MlirModuleBuilder::declareExtern("tsfg_rt_global_set", voidTy, {ptrTy, i32Ty, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_get", voidTy, {ptrTy, ptrTy, ptrTy, ptrTy}, true);
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_set", voidTy, {ptrTy, ptrTy, ptrTy, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_has", i32Ty, {ptrTy, ptrTy, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_map_delete", i32Ty, {ptrTy, ptrTy, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_set_add", voidTy, {ptrTy, ptrTy, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_set_has", i32Ty, {ptrTy, ptrTy, ptrTy});
-      MlirModuleBuilder::declareExtern("tsfg_rt_set_delete", i32Ty, {ptrTy, ptrTy, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_global_set", voidTy, {ptrTy, i32Ty, ptrTy}, false, {2u});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_get", voidTy, {ptrTy, ptrTy, ptrTy, ptrTy}, true, {3u});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_set", voidTy, {ptrTy, ptrTy, ptrTy, ptrTy}, false, {2u, 3u});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_has", i32Ty, {ptrTy, ptrTy, ptrTy}, false, {2u});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_delete", i32Ty, {ptrTy, ptrTy, ptrTy}, false, {2u});
+      MlirModuleBuilder::declareExtern("tsfg_rt_set_add", voidTy, {ptrTy, ptrTy, ptrTy}, false, {2u});
+      MlirModuleBuilder::declareExtern("tsfg_rt_set_has", i32Ty, {ptrTy, ptrTy, ptrTy}, false, {2u});
+      MlirModuleBuilder::declareExtern("tsfg_rt_set_delete", i32Ty, {ptrTy, ptrTy, ptrTy}, false, {2u});
     } else {
       MlirModuleBuilder::declareExtern("tsfg_rt_throw", voidTy, {ptrTy, i64Ty, i64Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_take_exc", sysvPairTy, {ptrTy});

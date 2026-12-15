@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
+const platform = @import("../tsfg-platform.zig");
+const web_host = @import("../web-host.zig");
 const bytecode = @import("../tsfg-bytecode.zig");
 const vm = @import("../tsfg-vm.zig");
 const gc = @import("../gen-gc.zig");
@@ -189,6 +191,10 @@ pub const AotExecState = struct {
             if (!self.has_last_trap) {
                 self.recordTrapInfo(code, 0, 0, 0, self.active_fn_buf[0..self.active_fn_len]);
             }
+            if (comptime platform.IS_WASM) {
+                const msg = std.mem.sliceTo(&self.last_trap_msg_buf, 0);
+                web_host.onTrap(code, msg);
+            }
         }
     }
 
@@ -229,6 +235,7 @@ pub const TsfgEngine = struct {
     gpu_device: ?gpu.VulkanGpuDevice = null,
     vm_modules: std.ArrayListUnmanaged(*bytecode.VerifiedModule) = .empty,
     vm_instances: std.ArrayListUnmanaged(*vm.VmInstance) = .empty,
+    loaded_modules: std.ArrayListUnmanaged(*TsfgModule) = .empty,
     host_native_fns: std.StringHashMapUnmanaged(TsfgHotNativeFn) = .empty,
     owned_c_buffers: std.AutoHashMapUnmanaged(usize, usize) = .empty,
 
@@ -340,6 +347,8 @@ pub const TsfgEngine = struct {
         }
         self.vm_modules.deinit(alloc);
         self.vm_modules = .empty;
+        self.loaded_modules.deinit(alloc);
+        self.loaded_modules = .empty;
         if (self.gpu_device) |*dev| {
             dev.deinit();
             self.gpu_device = null;
@@ -437,7 +446,7 @@ pub const TsfgEngine = struct {
 // ============================================================================
 // C-ABI Host & AOT Runtime Exports (`include/tsfg_runtime.h`)
 // ============================================================================
-pub var c_gpa = std.heap.DebugAllocator(.{}){};
+pub var c_gpa = if (platform.IS_WASM) web_host.WasmCAllocator{} else std.heap.DebugAllocator(.{}){};
 
 pub inline fn unwrapEngine(handle: ?*anyopaque) ?*TsfgEngine {
     const raw = handle orelse return null;

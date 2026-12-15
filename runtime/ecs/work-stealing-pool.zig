@@ -2,17 +2,65 @@
 //! Persistent Work-Stealing CPU Thread Pool (`PersistentThreadPool`, `WorkStealingJobSystem`, `CancelToken`).
 const std = @import("std");
 const platform = @import("../tsfg-platform.zig");
+const web_host = @import("../web-host.zig");
 const values = @import("../core/values.zig");
 
 pub const ValueArena = values.ValueArena;
 pub const DEFAULT_WORKER_SCRATCH_BYTES: usize = 64 * 1024;
 
-threadlocal var tls_current_worker_id: usize = 0;
+const WorkerIdSlot = if (platform.IS_WASM) struct {
+    var current: usize = 0;
+} else struct {
+    threadlocal var current: usize = 0;
+};
 
 pub fn setCurrentWorkerId(worker_id: usize) usize {
-    const prev = tls_current_worker_id;
-    tls_current_worker_id = worker_id;
+    const prev = WorkerIdSlot.current;
+    WorkerIdSlot.current = worker_id;
     return prev;
+}
+
+/// Deterministic fixed pairwise binary reduction tree (`docs/tsfg-web-platform.md` §6.2).
+/// Guarantees bit-identical floating-point reduction across 1-thread `single` and N-worker `shared` runs
+/// regardless of task completion order. Strict IEEE-754 with canonical NaN normalization.
+pub fn reduceBinaryTreeF32(scratch: []f32) f32 {
+    @setFloatMode(.strict);
+    if (scratch.len == 0) return 0.0;
+    var stride: usize = 1;
+    while (stride < scratch.len) : (stride *= 2) {
+        var i: usize = 0;
+        while (i + stride < scratch.len) : (i += stride * 2) {
+            const sum = scratch[i] + scratch[i + stride];
+            scratch[i] = if (std.math.isNan(sum)) @bitCast(values.CANON_NAN_F32_BITS) else sum;
+        }
+    }
+    return scratch[0];
+}
+
+pub fn reduceBinaryTreeF64(scratch: []f64) f64 {
+    @setFloatMode(.strict);
+    if (scratch.len == 0) return 0.0;
+    var stride: usize = 1;
+    while (stride < scratch.len) : (stride *= 2) {
+        var i: usize = 0;
+        while (i + stride < scratch.len) : (i += stride * 2) {
+            const sum = scratch[i] + scratch[i + stride];
+            scratch[i] = if (std.math.isNan(sum)) @bitCast(values.CANON_NAN_F64_BITS) else sum;
+        }
+    }
+    return scratch[0];
+}
+
+pub fn reduceBinaryTreeU64(scratch: []u64) u64 {
+    if (scratch.len == 0) return 0;
+    var stride: usize = 1;
+    while (stride < scratch.len) : (stride *= 2) {
+        var i: usize = 0;
+        while (i + stride < scratch.len) : (i += stride * 2) {
+            scratch[i] = scratch[i] +% scratch[i + stride];
+        }
+    }
+    return scratch[0];
 }
 
 /// Unconditional TLS bind/restore guard shared across internal worker slices,
@@ -136,24 +184,28 @@ const WorkDeque = struct {
     }
 };
 
+const PoolThreadSlice = if (platform.IS_WASM) []void else []std.Thread;
+
 /// Long-lived reusable worker thread pool with work-stealing deques, barrier completion,
 /// cooperative `CancelToken`, deterministic single-thread fallback mode, and clean `deinit()`
 /// joining every OS worker thread with zero thread leaks.
+/// On `wasm32-web`: `single` runs deterministically in ascending order; `shared` delegates
+/// parallel waves through `tsfg_host.worker_dispatch_and_wait` without spawning OS threads.
 pub const PersistentThreadPool = struct {
     allocator: std.mem.Allocator,
     worker_count: usize,
     worker_scratch_bytes: usize = DEFAULT_WORKER_SCRATCH_BYTES,
     deterministic: bool = false,
     threads_spawned: usize = 0,
-    threads: []std.Thread,
+    threads: PoolThreadSlice,
     deques: []WorkDeque,
     worker_arenas: []ValueArena,
     // Job dispatch coordination
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    epoch: platform.AtomicU64 = platform.AtomicU64.init(0),
     active_workers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-    total_dispatches: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    total_dispatches: platform.AtomicU64 = platform.AtomicU64.init(0),
     current_n_workers: usize = 0,
     current_cancel: ?*CancelToken = null,
     current_ctx: ?*anyopaque = null,
@@ -180,7 +232,8 @@ pub const PersistentThreadPool = struct {
         deterministic: bool,
         worker_scratch_bytes: usize,
     ) !*PersistentThreadPool {
-        const wc = if (deterministic) 1 else @min(@max(worker_count, 1), MAX_INTERNAL_POOL_WORKERS);
+        const eff_det = if (comptime platform.IS_WASM and !web_host.IS_SHARED_WASM) true else deterministic;
+        const wc = if (eff_det) 1 else @min(@max(worker_count, 1), MAX_INTERNAL_POOL_WORKERS);
         const scratch_bytes = if (worker_scratch_bytes == 0) DEFAULT_WORKER_SCRATCH_BYTES else worker_scratch_bytes;
         const self = try allocator.create(PersistentThreadPool);
         errdefer allocator.destroy(self);
@@ -197,6 +250,22 @@ pub const PersistentThreadPool = struct {
             worker_arenas[w] = try ValueArena.init(allocator, scratch_bytes);
             arenas_initialized += 1;
         }
+
+        if (comptime platform.IS_WASM) {
+            self.* = .{
+                .allocator = allocator,
+                .worker_count = wc,
+                .worker_scratch_bytes = scratch_bytes,
+                .deterministic = eff_det,
+                .threads_spawned = 0,
+                .threads = &.{},
+                .deques = deques,
+                .worker_arenas = worker_arenas,
+            };
+            self.worker_thread_ids[0].store(platform.currentThreadId(), .release);
+            return self;
+        }
+
         const bg_threads = if (wc > 1) wc - 1 else 0;
         const threads = try allocator.alloc(std.Thread, bg_threads);
         errdefer allocator.free(threads);
@@ -205,7 +274,7 @@ pub const PersistentThreadPool = struct {
             .allocator = allocator,
             .worker_count = wc,
             .worker_scratch_bytes = scratch_bytes,
-            .deterministic = deterministic,
+            .deterministic = eff_det,
             .threads_spawned = 0,
             .threads = threads,
             .deques = deques,
@@ -232,12 +301,14 @@ pub const PersistentThreadPool = struct {
     pub fn deinit(self: *PersistentThreadPool) void {
         self.shutdown.store(true, .release);
         _ = self.epoch.fetchAdd(1, .acq_rel);
-        for (self.threads) |th| th.join();
+        if (comptime !platform.IS_WASM) {
+            for (self.threads) |th| th.join();
+            self.allocator.free(self.threads);
+        }
         for (self.worker_arenas) |*a| a.deinit();
         self.allocator.free(self.worker_arenas);
         for (self.deques) |*d| d.deinit(self.allocator);
         self.allocator.free(self.deques);
-        self.allocator.free(self.threads);
         self.allocator.destroy(self);
     }
 
@@ -275,7 +346,7 @@ pub const PersistentThreadPool = struct {
     }
 
     pub fn currentWorkerId() usize {
-        return tls_current_worker_id;
+        return WorkerIdSlot.current;
     }
 
     pub fn getWorkerThreadId(self: *const PersistentThreadPool, worker_idx: usize) u32 {
@@ -328,6 +399,7 @@ pub const PersistentThreadPool = struct {
     }
 
     fn workerLoop(self: *PersistentThreadPool, id: usize) void {
+        if (comptime platform.IS_WASM) return;
         if (id < 32) self.worker_thread_ids[id].store(platform.currentThreadId(), .release);
         var seen_epoch: u64 = 0;
         while (true) {
@@ -368,6 +440,29 @@ pub const PersistentThreadPool = struct {
         return self.parallelForWithScratch(task_count, cancel_token, ctx, Adapter.run);
     }
 
+    fn wasmSharedTaskTrampoline(task_idx: u32, ctx_ptr: u32, worker_slot: u32) callconv(.c) i32 {
+        const self: *PersistentThreadPool = @ptrFromInt(@as(usize, ctx_ptr));
+        const func = self.current_fn orelse return -1;
+        if (self.failed.load(.acquire)) return -1;
+        if (self.current_cancel) |ct| {
+            if (ct.isCancelled()) {
+                self.cancelled.store(true, .release);
+                return 0;
+            }
+        }
+        const slot: usize = @as(usize, worker_slot) % self.worker_arenas.len;
+        if (slot < MAX_INTERNAL_POOL_WORKERS) _ = self.worker_active[slot].fetchAdd(1, .monotonic);
+        const arena = &self.worker_arenas[slot];
+        arena.reset();
+        func(self.current_ctx, @intCast(task_idx), arena) catch |err| {
+            if (err == error.BorrowConflict) self.borrow_conflict.store(true, .release);
+            self.failed.store(true, .release);
+            return -1;
+        };
+        _ = self.completed.fetchAdd(1, .acq_rel);
+        return 0;
+    }
+
     pub fn parallelForWithScratch(
         self: *PersistentThreadPool,
         task_count: usize,
@@ -382,8 +477,8 @@ pub const PersistentThreadPool = struct {
         defer self.in_flight.store(0, .release);
         _ = self.total_dispatches.fetchAdd(1, .acq_rel);
 
-        // Deterministic single-thread fallback mode (exact 0..task_count sequential execution)
-        if (self.deterministic or self.worker_count == 1) {
+        // Deterministic single-thread fallback mode (exact 0..task_count ascending execution)
+        if (self.deterministic or self.worker_count == 1 or (comptime platform.IS_WASM and !web_host.IS_SHARED_WASM)) {
             var stats = JobStats{ .distinct_workers = 1, .deterministic = true };
             const arena = &self.worker_arenas[0];
             const tls_guard = WorkerTlsGuard.enter(0, arena);
@@ -412,14 +507,7 @@ pub const PersistentThreadPool = struct {
         const CtxT = @TypeOf(ctx);
         var local_ctx = ctx;
         const n_workers = @min(self.worker_count, task_count);
-        for (0..n_workers) |w| {
-            try self.deques[w].ensureCapacity(self.allocator, task_count);
-        }
-        // Skew distribution onto worker 0 so work-stealing balances load across persistent workers
-        for (0..task_count) |t| {
-            const owner: usize = if (t < (task_count * 2) / 3) 0 else (t % n_workers);
-            try self.deques[owner].push(self.allocator, t);
-        }
+
         self.completed.store(0, .release);
         self.stolen.store(0, .release);
         self.failed.store(false, .release);
@@ -435,6 +523,36 @@ pub const PersistentThreadPool = struct {
                 return worker_fn(typed.*, idx, arena);
             }
         }.thunk;
+
+        // Shared Wasm mode: delegate wave execution to JS Job Workers via `tsfg_host.worker_dispatch_and_wait`
+        if (comptime platform.IS_WASM and web_host.IS_SHARED_WASM) {
+            if (task_count > std.math.maxInt(u32)) return error.JobFailed;
+            const cb_idx: u32 = @intCast(@intFromPtr(&wasmSharedTaskTrampoline));
+            const ctx_addr: u32 = @intCast(@intFromPtr(self));
+            const rc = web_host.workerDispatchAndWait(@intCast(task_count), cb_idx, ctx_addr);
+            var distinct: usize = 0;
+            for (0..@min(self.worker_count, 32)) |w| {
+                if (self.worker_active[w].load(.acquire) > 0) distinct += 1;
+            }
+            if (self.borrow_conflict.load(.acquire)) return error.BorrowConflict;
+            if (rc != 0 or self.failed.load(.acquire)) return error.JobFailed;
+            return .{
+                .tasks_completed = self.completed.load(.acquire),
+                .tasks_stolen = 0,
+                .distinct_workers = distinct,
+                .cancelled = self.cancelled.load(.acquire),
+                .deterministic = false,
+            };
+        }
+
+        for (0..n_workers) |w| {
+            try self.deques[w].ensureCapacity(self.allocator, task_count);
+        }
+        // Skew distribution onto worker 0 so work-stealing balances load across persistent workers
+        for (0..task_count) |t| {
+            const owner: usize = if (t < (task_count * 2) / 3) 0 else (t % n_workers);
+            try self.deques[owner].push(self.allocator, t);
+        }
 
         // Wake all persistent worker threads (ZERO OS thread spawns!)
         const bg_count = self.threads.len;

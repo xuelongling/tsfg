@@ -280,6 +280,7 @@ pub fn loadTmetaFileIntoWorld(
     eng: *engine.TsfgEngine,
     tmeta_path: []const u8,
 ) !LoadTmetaResult {
+    if (comptime @import("../tsfg-platform.zig").IS_WASM) return error.FileNotFound;
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, tmeta_path, allocator, .limited(8 * 1024 * 1024));
     defer allocator.free(bytes);
     return loadTmetaBytesIntoWorld(allocator, eng, bytes);

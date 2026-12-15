@@ -22,11 +22,14 @@ namespace tsfg::unified::aot {
 
 namespace {
 
-llvm::Type *scalarLlvmType(llvm::LLVMContext &ctx, llvm::StringRef ty) {
+llvm::Type *scalarLlvmType(llvm::LLVMContext &ctx, llvm::StringRef ty, bool isWasm32) {
   if (ty == "f32") return llvm::Type::getFloatTy(ctx);
   if (ty == "f64" || ty == "number") return llvm::Type::getDoubleTy(ctx);
   if (ty == "i32" || ty == "u32") return llvm::Type::getInt32Ty(ctx);
-  if (ty == "i64" || ty == "u64" || ty == "isize" || ty == "usize") {
+  if (ty == "isize" || ty == "usize") {
+    return isWasm32 ? llvm::Type::getInt32Ty(ctx) : llvm::Type::getInt64Ty(ctx);
+  }
+  if (ty == "i64" || ty == "u64") {
     return llvm::Type::getInt64Ty(ctx);
   }
   if (ty == "i16" || ty == "u16") return llvm::Type::getInt16Ty(ctx);
@@ -36,10 +39,12 @@ llvm::Type *scalarLlvmType(llvm::LLVMContext &ctx, llvm::StringRef ty) {
   return nullptr;
 }
 
-unsigned scalarAlignBytes(llvm::StringRef ty) {
-  if (ty == "f64" || ty == "number" || ty == "i64" || ty == "u64" ||
-      ty == "isize" || ty == "usize") {
+unsigned scalarAlignBytes(llvm::StringRef ty, bool isWasm32) {
+  if (ty == "f64" || ty == "number" || ty == "i64" || ty == "u64") {
     return 8;
+  }
+  if (ty == "isize" || ty == "usize") {
+    return isWasm32 ? 4 : 8;
   }
   if (ty == "f32" || ty == "i32" || ty == "u32") return 4;
   if (ty == "i16" || ty == "u16") return 2;
@@ -55,8 +60,8 @@ bool isFloatTypeName(llvm::StringRef ty) {
   return ty == "f32" || ty == "f64" || ty == "number";
 }
 
-void stampStrictIsaAttrs(llvm::Function &f, const char *features, bool optNone) {
-  f.addFnAttr("target-cpu", kIsaCpuBaseline);
+void stampStrictIsaAttrs(llvm::Function &f, const char *cpu, const char *features, bool optNone) {
+  f.addFnAttr("target-cpu", cpu);
   f.addFnAttr("target-features", features);
   f.addFnAttr("no-trapping-math", "true");
   f.addFnAttr("fp-contract", "off");
@@ -82,6 +87,7 @@ struct EcsSoaLowerCtx {
   llvm::Function *fn = nullptr;
   llvm::BasicBlock *trapExit = nullptr;
   llvm::Value *curRowIdx = nullptr;
+  bool isWasm32 = false;
   bool canTrap = false;
 
   std::map<std::string, size_t> iterVarToAccessIdx;
@@ -96,10 +102,26 @@ struct EcsSoaLowerCtx {
     if (col.noAliasList) memInst->setMetadata(llvm::LLVMContext::MD_noalias, col.noAliasList);
   }
 
+  llvm::Value *canonicalizeNanIfWasm(llvm::Value *v) {
+    if (!isWasm32 || !v || !v->getType()->isFloatingPointTy()) return v;
+    llvm::Value *isNan = ir.CreateFCmpUNO(v, v);
+    if (v->getType()->isFloatTy()) {
+      llvm::Value *bits = ir.CreateBitCast(v, ir.getInt32Ty());
+      llvm::Value *clean = ir.CreateSelect(isNan, ir.getInt32(0x7fc00000U), bits);
+      return ir.CreateBitCast(clean, ir.getFloatTy());
+    }
+    if (v->getType()->isDoubleTy()) {
+      llvm::Value *bits = ir.CreateBitCast(v, ir.getInt64Ty());
+      llvm::Value *clean = ir.CreateSelect(isNan, ir.getInt64(0x7ff8000000000000ULL), bits);
+      return ir.CreateBitCast(clean, ir.getDoubleTy());
+    }
+    return v;
+  }
+
   llvm::Value *convertValue(llvm::Value *v, llvm::StringRef fromTy, llvm::StringRef toTy,
                             llvm::StringRef convKind = "") {
     if (!v || toTy.empty()) return v;
-    llvm::Type *dstTy = scalarLlvmType(ctx, toTy);
+    llvm::Type *dstTy = scalarLlvmType(ctx, toTy, isWasm32);
     if (!dstTy) return nullptr;
     if (convKind == "reinterpret") {
       if (fromTy == "bool" || fromTy == "boolean" || toTy == "bool" || toTy == "boolean") {
@@ -174,10 +196,13 @@ struct EcsSoaLowerCtx {
     return false;
   }
 
+  llvm::Value *rowGepIndex() {
+    return isWasm32 ? curRowIdx : ir.CreateSExt(curRowIdx, ir.getInt64Ty());
+  }
+
   llvm::Value *loadColumnAtRow(size_t colIdx) {
     const auto &col = cols[colIdx];
-    llvm::Value *idx64 = ir.CreateSExt(curRowIdx, ir.getInt64Ty());
-    llvm::Value *gep = ir.CreateInBoundsGEP(col.elemTy, col.arg, idx64);
+    llvm::Value *gep = ir.CreateInBoundsGEP(col.elemTy, col.arg, rowGepIndex());
     auto *ld = ir.CreateAlignedLoad(col.elemTy, gep, llvm::Align(col.align));
     attachAliasMd(ld, col);
     return ld;
@@ -188,8 +213,7 @@ struct EcsSoaLowerCtx {
     if (!col.isWrite) return false;
     llvm::Value *casted = convertValue(val, valTy, col.scalarType);
     if (!casted || casted->getType() != col.elemTy) return false;
-    llvm::Value *idx64 = ir.CreateSExt(curRowIdx, ir.getInt64Ty());
-    llvm::Value *gep = ir.CreateInBoundsGEP(col.elemTy, col.arg, idx64);
+    llvm::Value *gep = ir.CreateInBoundsGEP(col.elemTy, col.arg, rowGepIndex());
     auto *st = ir.CreateAlignedStore(casted, gep, llvm::Align(col.align));
     attachAliasMd(st, col);
     return true;
@@ -216,7 +240,7 @@ struct EcsSoaLowerCtx {
     }
     if (e->kind == "int_lit") {
       std::string t = e->type.empty() ? "i32" : e->type;
-      llvm::Type *lt = scalarLlvmType(ctx, t);
+      llvm::Type *lt = scalarLlvmType(ctx, t, isWasm32);
       if (!lt) return false;
       if (lt->isFloatingPointTy()) {
         double dv = static_cast<double>(parseInt64Val(e->intVal));
@@ -385,10 +409,10 @@ struct EcsSoaLowerCtx {
     llvm::Value *r = convertValue(rv, rTy, opTy);
     if (!l || !r || l->getType() != r->getType()) return false;
     if (l->getType()->isFloatingPointTy()) {
-      if (op == "+") { out = ir.CreateFAdd(l, r); return true; }
-      if (op == "-") { out = ir.CreateFSub(l, r); return true; }
-      if (op == "*") { out = ir.CreateFMul(l, r); return true; }
-      if (op == "/") { out = ir.CreateFDiv(l, r); return true; }
+      if (op == "+") { out = canonicalizeNanIfWasm(ir.CreateFAdd(l, r)); return true; }
+      if (op == "-") { out = canonicalizeNanIfWasm(ir.CreateFSub(l, r)); return true; }
+      if (op == "*") { out = canonicalizeNanIfWasm(ir.CreateFMul(l, r)); return true; }
+      if (op == "/") { out = canonicalizeNanIfWasm(ir.CreateFDiv(l, r)); return true; }
       if (op == "<") { out = ir.CreateZExt(ir.CreateFCmpOLT(l, r), ir.getInt8Ty()); return true; }
       if (op == "<=") { out = ir.CreateZExt(ir.CreateFCmpOLE(l, r), ir.getInt8Ty()); return true; }
       if (op == ">") { out = ir.CreateZExt(ir.CreateFCmpOGT(l, r), ir.getInt8Ty()); return true; }
@@ -460,7 +484,7 @@ struct EcsSoaLowerCtx {
         std::string t;
         if (!lowerExpr(s.expr.get(), v, t)) return false;
       } else if (s.kind == "var") {
-        llvm::Type *lt = scalarLlvmType(ctx, s.type);
+        llvm::Type *lt = scalarLlvmType(ctx, s.type, isWasm32);
         if (!lt) return false;
         llvm::IRBuilder<> entryB(&fn->getEntryBlock(), fn->getEntryBlock().begin());
         auto *slot = entryB.CreateAlloca(lt, nullptr, s.name);
@@ -490,6 +514,7 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
   (void)errorOut;
   llvm::LLVMContext &ctx = llvmMod.getContext();
   llvm::MDBuilder mdb(ctx);
+  const bool isWasm32 = isWasm32Triple(opts.targetTriple);
 
   for (const auto &fn : prog.functions) {
     if (fn.kind != "ecs_system" || !fn.ecsSystem.has_value() || fn.isInterpreted()) continue;
@@ -516,7 +541,7 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
         break;
       }
       for (const auto &f : td->fields) {
-        if (!scalarLlvmType(ctx, f.type)) {
+        if (!scalarLlvmType(ctx, f.type, isWasm32)) {
           allValid = false;
           break;
         }
@@ -533,7 +558,7 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     paramTys.push_back(llvm::Type::getInt32Ty(ctx));
     std::vector<std::string> scalarParamTypes;
     for (const auto &sp : es.scalarParams) {
-      llvm::Type *st = scalarLlvmType(ctx, sp.type);
+      llvm::Type *st = scalarLlvmType(ctx, sp.type, isWasm32);
       if (!st) {
         allValid = false;
         break;
@@ -544,38 +569,43 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     if (!allValid) continue;
 
     std::string baseSym = "tsfg_sys_" + sanitizeSym(fn.name);
-    std::string symV2 = baseSym + "_v2";
-    std::string symAvx2 = baseSym + "_avx2";
-    if (llvmMod.getFunction(symV2) || llvmMod.getFunction(symAvx2)) continue;
+    std::string primarySym = isWasm32 ? baseSym : (baseSym + "_v2");
+    std::string symAvx2 = isWasm32 ? "" : (baseSym + "_avx2");
+    if (llvmMod.getFunction(primarySym) || (!symAvx2.empty() && llvmMod.getFunction(symAvx2))) continue;
 
     auto *fnTy = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), paramTys, false);
-    auto *v2Fn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage, symV2, llvmMod);
+    auto *primaryFn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage, primarySym, llvmMod);
 
     llvm::MDNode *domain = mdb.createAnonymousAliasScopeDomain(baseSym + ".soa");
     std::vector<llvm::Metadata *> allScopes;
     allScopes.reserve(colSpecs.size());
     for (size_t ci = 0; ci < colSpecs.size(); ++ci) {
       std::string colName = colSpecs[ci].componentName + "." + colSpecs[ci].fieldName;
-      v2Fn->getArg(static_cast<unsigned>(ci))->setName("col_" + sanitizeSym(colName));
-      v2Fn->addParamAttr(static_cast<unsigned>(ci), llvm::Attribute::NoAlias);
+      primaryFn->getArg(static_cast<unsigned>(ci))->setName("col_" + sanitizeSym(colName));
+      primaryFn->addParamAttr(static_cast<unsigned>(ci), llvm::Attribute::NoAlias);
+      if (isWasm32) {
+        // Wasm32 ECS SoA columns are strictly 16-byte aligned for simd128 v128.load/v128.store.
+        primaryFn->addParamAttr(static_cast<unsigned>(ci),
+                                llvm::Attribute::getWithAlignment(ctx, llvm::Align(16)));
+      }
       if (!colSpecs[ci].isWrite) {
-        v2Fn->addParamAttr(static_cast<unsigned>(ci), llvm::Attribute::ReadOnly);
+        primaryFn->addParamAttr(static_cast<unsigned>(ci), llvm::Attribute::ReadOnly);
       }
       allScopes.push_back(mdb.createAnonymousAliasScope(domain, colName));
     }
-    v2Fn->getArg(static_cast<unsigned>(countParamIdx))->setName("count");
+    primaryFn->getArg(static_cast<unsigned>(countParamIdx))->setName("count");
     for (size_t si = 0; si < es.scalarParams.size(); ++si) {
-      v2Fn->getArg(static_cast<unsigned>(countParamIdx + 1 + si))->setName(es.scalarParams[si].name);
+      primaryFn->getArg(static_cast<unsigned>(countParamIdx + 1 + si))->setName(es.scalarParams[si].name);
     }
 
-    auto *entryBB = llvm::BasicBlock::Create(ctx, "entry", v2Fn);
-    auto *prehdrBB = llvm::BasicBlock::Create(ctx, "loop.ph", v2Fn);
-    auto *bodyBB = llvm::BasicBlock::Create(ctx, "loop.body", v2Fn);
-    auto *exitBB = llvm::BasicBlock::Create(ctx, "exit", v2Fn);
-    auto *trapBB = llvm::BasicBlock::Create(ctx, "trap.exit", v2Fn);
+    auto *entryBB = llvm::BasicBlock::Create(ctx, "entry", primaryFn);
+    auto *prehdrBB = llvm::BasicBlock::Create(ctx, "loop.ph", primaryFn);
+    auto *bodyBB = llvm::BasicBlock::Create(ctx, "loop.body", primaryFn);
+    auto *exitBB = llvm::BasicBlock::Create(ctx, "exit", primaryFn);
+    auto *trapBB = llvm::BasicBlock::Create(ctx, "trap.exit", primaryFn);
 
     llvm::IRBuilder<> ir(entryBB);
-    llvm::Value *countArg = v2Fn->getArg(static_cast<unsigned>(countParamIdx));
+    llvm::Value *countArg = primaryFn->getArg(static_cast<unsigned>(countParamIdx));
     ir.CreateCondBr(ir.CreateICmpSGT(countArg, ir.getInt32(0)), prehdrBB, exitBB);
 
     ir.SetInsertPoint(prehdrBB);
@@ -585,16 +615,16 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     auto *rowPhi = ir.CreatePHI(ir.getInt32Ty(), 2, "row");
     rowPhi->addIncoming(ir.getInt32(0), prehdrBB);
 
-    EcsSoaLowerCtx lctx{ctx, ir, v2Fn, trapBB, rowPhi, false, {}, {}, {}, {}, {}, {}};
+    EcsSoaLowerCtx lctx{ctx, ir, primaryFn, trapBB, rowPhi, isWasm32, false, {}, {}, {}, {}, {}, {}};
     for (size_t ai = 0; ai < queryLoop->iterVars.size(); ++ai) {
       lctx.iterVarToAccessIdx[queryLoop->iterVars[ai]] = ai;
     }
     lctx.cols.resize(colSpecs.size());
     for (size_t ci = 0; ci < colSpecs.size(); ++ci) {
       auto &cb = lctx.cols[ci];
-      cb.arg = v2Fn->getArg(static_cast<unsigned>(ci));
-      cb.elemTy = scalarLlvmType(ctx, colSpecs[ci].scalarType);
-      cb.align = scalarAlignBytes(colSpecs[ci].scalarType);
+      cb.arg = primaryFn->getArg(static_cast<unsigned>(ci));
+      cb.elemTy = scalarLlvmType(ctx, colSpecs[ci].scalarType, isWasm32);
+      cb.align = scalarAlignBytes(colSpecs[ci].scalarType, isWasm32);
       cb.scalarType = colSpecs[ci].scalarType;
       cb.isWrite = colSpecs[ci].isWrite;
       cb.scopeList = llvm::MDNode::get(ctx, {allScopes[ci]});
@@ -608,13 +638,13 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     }
     for (size_t si = 0; si < es.scalarParams.size(); ++si) {
       lctx.scalarEnv[es.scalarParams[si].name] = {
-          v2Fn->getArg(static_cast<unsigned>(countParamIdx + 1 + si)),
+          primaryFn->getArg(static_cast<unsigned>(countParamIdx + 1 + si)),
           es.scalarParams[si].type,
       };
     }
 
     if (!lctx.lowerStmts(queryLoop->body)) {
-      v2Fn->eraseFromParent();
+      primaryFn->eraseFromParent();
       continue;
     }
 
@@ -634,31 +664,53 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       ir.CreateRet(ir.CreateSub(ir.getInt32(-1), rowPhi));
     }
 
-    llvm::ValueToValueMapTy vmap;
-    auto *avx2Fn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage, symAvx2, llvmMod);
-    for (auto argIt = v2Fn->arg_begin(), dstIt = avx2Fn->arg_begin(); argIt != v2Fn->arg_end(); ++argIt, ++dstIt) {
-      dstIt->setName(argIt->getName());
-      vmap[&*argIt] = &*dstIt;
-    }
-    llvm::SmallVector<llvm::ReturnInst *, 4> clonedRets;
-    llvm::CloneFunctionInto(avx2Fn, v2Fn, vmap, llvm::CloneFunctionChangeType::LocalChangesOnly, clonedRets);
-
     const bool isO0 = (opts.optLevel == 0);
-    stampStrictIsaAttrs(*v2Fn, kIsaFeaturesV2, isO0);
-    stampStrictIsaAttrs(*avx2Fn, kIsaFeaturesAvx2, isO0);
+    if (isWasm32) {
+      // Single-ISA +simd128,-relaxed-simd kernel on wasm32 — no x86 _v2/_avx2 CPUID dispatch!
+      stampStrictIsaAttrs(*primaryFn, kIsaCpuWasm32, kIsaFeaturesWasm32, isO0);
+      outKernels.push_back({
+          fn.name,
+          fn.id,
+          baseSym,
+          "",
+          "",
+          primarySym,
+          std::move(colSpecs),
+          std::move(scalarParamTypes),
+          lctx.canTrap,
+          false,
+          false,
+          false,
+      });
+    } else {
+      llvm::ValueToValueMapTy vmap;
+      auto *avx2Fn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage, symAvx2, llvmMod);
+      for (auto argIt = primaryFn->arg_begin(), dstIt = avx2Fn->arg_begin();
+           argIt != primaryFn->arg_end(); ++argIt, ++dstIt) {
+        dstIt->setName(argIt->getName());
+        vmap[&*argIt] = &*dstIt;
+      }
+      llvm::SmallVector<llvm::ReturnInst *, 4> clonedRets;
+      llvm::CloneFunctionInto(avx2Fn, primaryFn, vmap, llvm::CloneFunctionChangeType::LocalChangesOnly, clonedRets);
 
-    outKernels.push_back({
-        fn.name,
-        fn.id,
-        baseSym,
-        symV2,
-        symAvx2,
-        std::move(colSpecs),
-        std::move(scalarParamTypes),
-        lctx.canTrap,
-        false,
-        false,
-    });
+      stampStrictIsaAttrs(*primaryFn, kIsaCpuBaseline, kIsaFeaturesV2, isO0);
+      stampStrictIsaAttrs(*avx2Fn, kIsaCpuBaseline, kIsaFeaturesAvx2, isO0);
+
+      outKernels.push_back({
+          fn.name,
+          fn.id,
+          baseSym,
+          primarySym,
+          symAvx2,
+          "",
+          std::move(colSpecs),
+          std::move(scalarParamTypes),
+          lctx.canTrap,
+          false,
+          false,
+          false,
+      });
+    }
   }
   return true;
 }

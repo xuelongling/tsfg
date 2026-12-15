@@ -284,20 +284,26 @@ pub fn sameValueZero(a: TsfgVal, b: TsfgVal) bool {
 // ============================================================================
 // 1. Value Plane: Epoch-Guarded Scratch Arena, Typed ScratchSpan, Strict UTF-8 StringView
 // ============================================================================
-threadlocal var tls_current_worker_arena: ?*ValueArena = null;
+const platform = @import("../tsfg-platform.zig");
+
+const WorkerArenaSlot = if (platform.IS_WASM) struct {
+    var current: ?*ValueArena = null;
+} else struct {
+    threadlocal var current: ?*ValueArena = null;
+};
 
 pub fn currentWorkerArena() ?*ValueArena {
-    return tls_current_worker_arena;
+    return WorkerArenaSlot.current;
 }
 
 pub fn setCurrentWorkerArena(arena: ?*ValueArena) ?*ValueArena {
-    const prev = tls_current_worker_arena;
-    tls_current_worker_arena = arena;
+    const prev = WorkerArenaSlot.current;
+    WorkerArenaSlot.current = arena;
     return prev;
 }
 
 pub fn activeArena(fallback: *ValueArena) *ValueArena {
-    return tls_current_worker_arena orelse fallback;
+    return WorkerArenaSlot.current orelse fallback;
 }
 
 pub const ScratchSlotMeta = struct {

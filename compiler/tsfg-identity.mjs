@@ -25,6 +25,58 @@ export const LINUX_X64_TARGET = Object.freeze({
   triple: 'x86_64-unknown-linux-gnu',
 });
 
+export const WASM32_WEB_DATA_LAYOUT =
+  'e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20';
+
+export const WASM32_WEB_TARGET = Object.freeze({
+  callingConvention: 'wasm32_c',
+  dataLayout: WASM32_WEB_DATA_LAYOUT,
+  llvmDataLayout: WASM32_WEB_DATA_LAYOUT,
+  pointerBits: 32,
+  target: 'wasm32-web',
+  triple: 'wasm32-unknown-unknown',
+});
+
+export const TARGET_DESCRIPTORS = Object.freeze({
+  'linux-x86_64-gnu': LINUX_X64_TARGET,
+  'wasm32-web': WASM32_WEB_TARGET,
+  'windows-x86_64-msvc': WINDOWS_X64_TARGET,
+});
+
+export function resolveTargetDescriptor(targetOrName = WINDOWS_X64_TARGET) {
+  if (typeof targetOrName === 'string') {
+    const key = targetOrName.trim();
+    if (key === 'wasm32-web' || key === 'wasm32-unknown-unknown' || key.startsWith('wasm32')) {
+      return WASM32_WEB_TARGET;
+    }
+    if (key === 'linux-x86_64-gnu' || key === 'x86_64-unknown-linux-gnu') {
+      return LINUX_X64_TARGET;
+    }
+    if (key === 'windows-x86_64-msvc' || key === 'x86_64-pc-windows-msvc') {
+      return WINDOWS_X64_TARGET;
+    }
+    throw new TypeError(`r04-unknown-target: unsupported target '${targetOrName}'`);
+  }
+  if (targetOrName && typeof targetOrName === 'object') {
+    const llvmDataLayout = targetOrName.llvmDataLayout ?? targetOrName.dataLayout;
+    return {
+      ...targetOrName,
+      llvmDataLayout,
+    };
+  }
+  return WINDOWS_X64_TARGET;
+}
+
+export function canonicalTargetInfo(targetOrName = WINDOWS_X64_TARGET) {
+  const desc = resolveTargetDescriptor(targetOrName);
+  return {
+    llvmDataLayout: desc.llvmDataLayout,
+    pointerBits: desc.pointerBits,
+    target: desc.target,
+    triple: desc.triple,
+  };
+}
+
 export const HANDLE_LAYOUT = Object.freeze({
   align: 4,
   fields: [

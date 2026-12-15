@@ -141,16 +141,19 @@ Manifest linkfile 必须把：
 
 R00 在当前 Windows 宿主直接运行，记录真实 OS/build、CPU 和 SDK。宿主不是最低 Windows 11 时仍可通过 Development Ready，但不产生最低 OS 认证。下面是 R13 待验证的发布基线，不是 R00 的执行环境要求；不能仅凭表格宣称已经支持。
 
-| Target ID | 最低运行基线 | CPU | Profiles |
+| Target ID | 最低运行基线 | CPU / ISA | Profiles |
 |---|---|---|---|
 | `windows-x86_64-msvc` | Windows 11 24H2；Windows SDK 26100 ABI | `x86-64-v2` | `debug`, `release` |
 | `linux-x86_64-gnu` | Debian 12/glibc 2.36；Linux kernel 6.1 ABI | `x86-64-v2` | `debug`, `release` |
+| `wasm32-web` | Chromium >= 113；Firefox >= 115 ESR；Safari 与 iOS/iPadOS >= 16.4；支持 `simd128` 与 `.wasm.br` 的微信/抖音小游戏基础库 | `wasm32` + `simd128`（严格模式禁用 `relaxed-simd`） | `debug`, `release`（`--web-threading auto\|single\|shared`） |
 
 Windows 10、macOS ARM64、其他 CPU 与控制台不属当前完成承诺。Windows 的一个实际 GPU 后端在 R11 选择并于 W5 完成；多设备支持另作 R13 认证。Linux/WSL 结果只证明实际测到的环境，WSL1 不替代独立 Linux kernel/netns 认证。
 
+依据 [ECP 2026-0015](proposals/2026-0015-wasm32-web-tier1.md) 与 [ADR-0026](adr/0026-wasm32-web-platform.md)，`wasm32-web` 仅交付运行期与编译产物（编译器保持运行于桌面/CI 构建宿主），直接复用已锁定的 Zig `0.16.0`（`wasm32-freestanding`）、LLVM `22.1.6`（`clang`/`wasm-ld`/`llvm-objcopy`）与 Node.js `24.20.0` 跨宿主构建，禁止引入 Emscripten、WasmGC 托管引用平面或 JS 业务转译。`--web-threading`（默认 `auto`，可选 `single` / `shared`）进入 `wasm32-web` 的 `Build Identity`；外置 `.wasm.debug` 与按固定 RFC 7932 参数（`MODE_GENERIC`、`LGWIN=22`、`LGBLOCK=0`、`QUALITY=11/4`、`SIZE_HINT` 精确等于净载荷字节长）经锁定 Node 24 生成的 `.wasm.br` 一并纳入 `Reproducibility Set`。
+
 AVX、AVX2、AVX-512 等必须使用运行时检测和多版本分派；禁止 `-march=native`。
 
-`debug` 映射为 Zig Debug 与 C/C++ `-O0`，保留完整断言、安全检查和调试信息且不启用 LTO。`release` 映射为 Zig ReleaseSafe 与 C/C++ `-O2`，保留边界/安全检查并生成 detached symbols。两者都禁止 LTO、PGO、fast-math 和本机 CPU 调优。
+`debug` 映射为 Zig Debug 与 C/C++ `-O0`，保留完整断言、安全检查和调试信息且不启用 LTO。`release` 映射为 Zig ReleaseSafe 与 C/C++ `-O2`，保留边界/安全检查并生成 detached symbols（`wasm32-web` 同步剥离 `.wasm.debug` 并生成 `.wasm.br`）。两者都禁止 LTO、PGO、fast-math、`relaxed-simd` 和本机 CPU 调优。
 
 ## 7. 产品与契约版本
 
@@ -315,16 +318,17 @@ GitHub Actions 固定 `windows-2025` 与 `ubuntu-24.04` runner label，禁止 `*
 
 - format/policy/license/lock 检查；
 - Workspace Verification；
-- Windows/Linux × debug/release；
+- Windows/Linux/`wasm32-web` × debug/release（`wasm32-web` 包含 `--web-threading auto|single|shared` 与 `.wasm`/`.wasm.br`/`.wasm.debug` 产物）；
 - Contract Set/schema hash；
 - baseline/baseline、candidate producer/baseline consumer、baseline producer/candidate consumer、candidate/candidate 四种 artifact 组合；组合发生在兼容测试输入层，禁止拼接不同 `tsfg` OID 的源码树。首个 Stable 前以 R00 专用 fixture 的 baseline/candidate artifacts 代替尚不存在的正式 contract family；
-- 每个 target/profile 的双 job repro-check。
+- `wasm32-web` 离线三态容器仿真测试（`tsfg-build test --target wasm32-web --web-fixture browser-isolated|browser-unisolated|minigame`），在锁定 Node.js `24.20.0` V8 离线沙箱中验证共享内存多线程、非隔离自动回退与小游戏静态路径 `.wasm.br` 禁动态编译约束；
+- 每个 target/profile 的双 job repro-check（含 `wasm32-web` 的 `.wasm`、`.wasm.br` 与 `.wasm.debug`）。
 
 发布 Manifest PR 对解析后的完整 snapshot 重跑同一矩阵，并与 main 历史比较：任何已合入 `snapshots/**` 文件的修改、删除、重命名或版本名复用都必须失败。产品与 manifests 的 ruleset 还必须拒绝 release tag 的删除或移动。`.agents` PR 运行格式、测试、secret scan 和装配验证；只有显式改变 Build Input Set 时才触发产品矩阵。
 
 Actions cache 永远视为不可信：key 包含平台和完整 lock digest，不使用宽泛 restore key；恢复后逐对象复验 SHA-256/tree hash。PR workflow 默认 `permissions: contents: read`，不读取 secret，不使用 `pull_request_target` 执行候选代码。第三方 action 固定完整 commit SHA。
 
-Linux hosted job 在仅保留 loopback 的 network namespace 中执行 offline 阶段。Windows PR job 对全部锁定构建/测试程序实施进程级出口阻断，并先运行必须失败的 network canary。hosted runner 只负责编排与构建，不证明最低运行平台：R13 平台认证与相应 Stable 晋升必须另在 Debian 12.15、glibc 2.36、6.1 系列 kernel 的 VM 对 Linux package 执行 runtime smoke，并在 cache 注入后由两个 Windows 11 24H2 短生命周期 VM 于虚拟网络层完全断网重演 Windows build/test/package/runtime smoke。无法证明 OS 基线、隔离或 canary 联网即失败。
+Linux hosted job 在仅保留 loopback 的 network namespace 中执行 offline 阶段。Windows PR job 对全部锁定构建/测试程序实施进程级出口阻断，并先运行必须失败的 network canary。hosted runner 只负责编排与构建，不证明最低运行平台：R13 平台认证与相应 Stable 晋升必须另在 Debian 12.15、glibc 2.36、6.1 系列 kernel 的 VM 对 Linux package 执行 runtime smoke，在 cache 注入后由两个 Windows 11 24H2 短生命周期 VM 于虚拟网络层完全断网重演 Windows build/test/package/runtime smoke，并对同一 `wasm32-web` 交付包在外部隔离验证环境执行锁定版本的无头浏览器引擎矩阵（Chromium / WebKit >= 16.4 / Gecko）测试与微信/抖音小游戏基础库运行时 smoke 测试，将容器版本、OS/设备信息与通过摘要归档至 Release Evidence。无法证明 OS/容器基线、隔离或 canary 联网即失败。
 
 目标 CI 分层是：普通开发运行 Windows 相关 format/policy/license/lock、workspace、单元和能力测试；Windows 集成点运行 debug/release clean build 与对应集成测试；实际 producer/consumer 的兼容与安全负例随功能持续执行；多平台独立复现和 VM 归发布认证。已有 workflow 和远端 required checks 必须经专门实施票同步迁移，未迁移时继续遵守，不假装已取消。不得因缩小平台范围降低 PR 无 secret、固定 action、缓存复验或历史不可变规则。
 

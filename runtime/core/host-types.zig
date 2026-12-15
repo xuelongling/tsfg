@@ -36,6 +36,21 @@ comptime {
         if (@offsetOf(ArenaMark, "slot_count") != 8) @compileError("ArenaMark.slot_count offset must be 8");
         if (@offsetOf(ArenaMark, "reserved") != 12) @compileError("ArenaMark.reserved offset must be 12");
         if (@offsetOf(ArenaMark, "mark_gen") != 16) @compileError("ArenaMark.mark_gen offset must be 16");
+        if (@sizeOf(StringView) != 16) @compileError("StringView size must be 16 bytes on 64-bit");
+        if (@alignOf(StringView) != 8) @compileError("StringView align must be 8 bytes on 64-bit");
+        if (@offsetOf(StringView, "ptr") != 0) @compileError("StringView.ptr offset must be 0");
+        if (@offsetOf(StringView, "len") != 8) @compileError("StringView.len offset must be 8 on 64-bit");
+    } else if (@sizeOf(usize) == 4) {
+        if (@sizeOf(ArenaMark) != 24) @compileError("ArenaMark size must be 24 bytes on wasm32");
+        if (@alignOf(ArenaMark) != 8) @compileError("ArenaMark align must be 8 bytes on wasm32");
+        if (@offsetOf(ArenaMark, "offset") != 0) @compileError("ArenaMark.offset offset must be 0 on wasm32");
+        if (@offsetOf(ArenaMark, "slot_count") != 4) @compileError("ArenaMark.slot_count offset must be 4 on wasm32");
+        if (@offsetOf(ArenaMark, "reserved") != 8) @compileError("ArenaMark.reserved offset must be 8 on wasm32");
+        if (@offsetOf(ArenaMark, "mark_gen") != 16) @compileError("ArenaMark.mark_gen offset must be 16 on wasm32");
+        if (@sizeOf(StringView) != 8) @compileError("StringView size must be 8 bytes on wasm32");
+        if (@alignOf(StringView) != 4) @compileError("StringView align must be 4 bytes on wasm32");
+        if (@offsetOf(StringView, "ptr") != 0) @compileError("StringView.ptr offset must be 0 on wasm32");
+        if (@offsetOf(StringView, "len") != 4) @compileError("StringView.len offset must be 4 on wasm32");
     }
     if (@sizeOf(ScratchSpan) != 24) @compileError("ScratchSpan size must be 24 bytes");
     if (@alignOf(ScratchSpan) != 8) @compileError("ScratchSpan align must be 8 bytes");
@@ -646,6 +661,60 @@ comptime {
         if (@offsetOf(TsfgTpakStatus, "crash_sentinel_traps") != 52) @compileError("TsfgTpakStatus.crash_sentinel_traps offset must be 52");
         if (@offsetOf(TsfgTpakStatus, "active_content_sha256") != 56) @compileError("TsfgTpakStatus.active_content_sha256 offset must be 56");
         if (@offsetOf(TsfgTpakStatus, "pinned_base_build_hash") != 88) @compileError("TsfgTpakStatus.pinned_base_build_hash offset must be 88");
+    } else if (@sizeOf(usize) == 4) {
+        if (@sizeOf(TsfgHotExportEntry) != 8) @compileError("TsfgHotExportEntry size must be 8 bytes on wasm32");
+        if (@alignOf(TsfgHotExportEntry) != 4) @compileError("TsfgHotExportEntry align must be 4 bytes on wasm32");
+        if (@offsetOf(TsfgHotExportEntry, "name") != 0) @compileError("TsfgHotExportEntry.name offset must be 0 on wasm32");
+        if (@offsetOf(TsfgHotExportEntry, "fn_ptr") != 4) @compileError("TsfgHotExportEntry.fn_ptr offset must be 4 on wasm32");
+        if (@sizeOf(TsfgHotModuleDesc) != 24) @compileError("TsfgHotModuleDesc size must be 24 bytes on wasm32");
+        if (@alignOf(TsfgHotModuleDesc) != 4) @compileError("TsfgHotModuleDesc align must be 4 bytes on wasm32");
+        if (@offsetOf(TsfgHotModuleDesc, "exports") != 16) @compileError("TsfgHotModuleDesc.exports offset must be 16 on wasm32");
+        if (@offsetOf(TsfgHotModuleDesc, "init_fns") != 20) @compileError("TsfgHotModuleDesc.init_fns offset must be 20 on wasm32");
+        if (@sizeOf(TsfgStackFrame) != 24) @compileError("TsfgStackFrame size must be 24 bytes on wasm32");
+        if (@alignOf(TsfgStackFrame) != 4) @compileError("TsfgStackFrame align must be 4 bytes on wasm32");
+        if (@offsetOf(TsfgStackFrame, "function_name") != 0) @compileError("TsfgStackFrame.function_name offset must be 0 on wasm32");
+        if (@offsetOf(TsfgStackFrame, "file") != 4) @compileError("TsfgStackFrame.file offset must be 4 on wasm32");
+        if (@offsetOf(TsfgStackFrame, "line") != 8) @compileError("TsfgStackFrame.line offset must be 8 on wasm32");
+        if (@offsetOf(TsfgStackFrame, "column") != 12) @compileError("TsfgStackFrame.column offset must be 12 on wasm32");
+        if (@offsetOf(TsfgStackFrame, "pc") != 16) @compileError("TsfgStackFrame.pc offset must be 16 on wasm32");
+        if (@sizeOf(TsfgTrapInfo) != 484) @compileError("TsfgTrapInfo size must be 484 bytes on wasm32");
+        if (@alignOf(TsfgTrapInfo) != 4) @compileError("TsfgTrapInfo align must be 4 bytes on wasm32");
+        if (@offsetOf(TsfgTrapInfo, "trap_name") != 16) @compileError("TsfgTrapInfo.trap_name offset must be 16 on wasm32");
+        if (@offsetOf(TsfgTrapInfo, "function_name") != 20) @compileError("TsfgTrapInfo.function_name offset must be 20 on wasm32");
+        if (@offsetOf(TsfgTrapInfo, "message") != 24) @compileError("TsfgTrapInfo.message offset must be 24 on wasm32");
+        if (@offsetOf(TsfgTrapInfo, "file") != 280) @compileError("TsfgTrapInfo.file offset must be 280 on wasm32");
+        if (@offsetOf(TsfgTrapInfo, "frame_count") != 284) @compileError("TsfgTrapInfo.frame_count offset must be 284 on wasm32");
+        if (@offsetOf(TsfgTrapInfo, "frames") != 292) @compileError("TsfgTrapInfo.frames offset must be 292 on wasm32");
+        if (@sizeOf(TsfgEngineStats) != 48) @compileError("TsfgEngineStats size must be 48 bytes on wasm32");
+        if (@alignOf(TsfgEngineStats) != 8) @compileError("TsfgEngineStats align must be 8 bytes on wasm32");
+        if (@offsetOf(TsfgEngineStats, "gc_alloc_count") != 0) @compileError("TsfgEngineStats.gc_alloc_count offset must be 0 on wasm32");
+        if (@offsetOf(TsfgEngineStats, "total_fuel_consumed") != 40) @compileError("TsfgEngineStats.total_fuel_consumed offset must be 40 on wasm32");
+        if (@sizeOf(TsfgAllocatorDesc) != 24) @compileError("TsfgAllocatorDesc size must be 24 bytes on wasm32");
+        if (@alignOf(TsfgAllocatorDesc) != 4) @compileError("TsfgAllocatorDesc align must be 4 bytes on wasm32");
+        if (@sizeOf(TsfgJobDispatcherDesc) != 16) @compileError("TsfgJobDispatcherDesc size must be 16 bytes on wasm32");
+        if (@alignOf(TsfgJobDispatcherDesc) != 4) @compileError("TsfgJobDispatcherDesc align must be 4 bytes on wasm32");
+        if (@sizeOf(TsfgEcsChunkView) != 40) @compileError("TsfgEcsChunkView size must be 40 bytes on wasm32");
+        if (@alignOf(TsfgEcsChunkView) != 8) @compileError("TsfgEcsChunkView align must be 8 bytes on wasm32");
+        if (@offsetOf(TsfgEcsChunkView, "entities") != 24) @compileError("TsfgEcsChunkView.entities offset must be 24 on wasm32");
+        if (@offsetOf(TsfgEcsChunkView, "comp_data") != 28) @compileError("TsfgEcsChunkView.comp_data offset must be 28 on wasm32");
+        if (@offsetOf(TsfgEcsChunkView, "comp_strides") != 32) @compileError("TsfgEcsChunkView.comp_strides offset must be 32 on wasm32");
+        if (@offsetOf(TsfgEcsChunkView, "cmd_queue") != 36) @compileError("TsfgEcsChunkView.cmd_queue offset must be 36 on wasm32");
+        if (@sizeOf(TsfgExternalVulkanDesc) != 40) @compileError("TsfgExternalVulkanDesc size must be 40 bytes on wasm32");
+        if (@alignOf(TsfgExternalVulkanDesc) != 4) @compileError("TsfgExternalVulkanDesc align must be 4 bytes on wasm32");
+        if (@sizeOf(TsfgGpuExternalBufferBinding) != 24) @compileError("TsfgGpuExternalBufferBinding size must be 24 bytes on wasm32");
+        if (@alignOf(TsfgGpuExternalBufferBinding) != 8) @compileError("TsfgGpuExternalBufferBinding align must be 8 bytes on wasm32");
+        if (@sizeOf(TsfgGpuComputeDispatchDesc) != 48) @compileError("TsfgGpuComputeDispatchDesc size must be 48 bytes on wasm32");
+        if (@alignOf(TsfgGpuComputeDispatchDesc) != 4) @compileError("TsfgGpuComputeDispatchDesc align must be 4 bytes on wasm32");
+        if (@sizeOf(TsfgHotReloadFnEntry) != 40) @compileError("TsfgHotReloadFnEntry size must be 40 bytes on wasm32");
+        if (@alignOf(TsfgHotReloadFnEntry) != 8) @compileError("TsfgHotReloadFnEntry align must be 8 bytes on wasm32");
+        if (@sizeOf(TsfgHotReloadBatchDesc) != 64) @compileError("TsfgHotReloadBatchDesc size must be 64 bytes on wasm32");
+        if (@alignOf(TsfgHotReloadBatchDesc) != 4) @compileError("TsfgHotReloadBatchDesc align must be 4 bytes on wasm32");
+        if (@sizeOf(TsfgHotReloadCommitStats) != 72) @compileError("TsfgHotReloadCommitStats size must be 72 bytes on wasm32");
+        if (@alignOf(TsfgHotReloadCommitStats) != 8) @compileError("TsfgHotReloadCommitStats align must be 8 bytes on wasm32");
+        if (@sizeOf(TsfgPatchRedirectEntry) != 24) @compileError("TsfgPatchRedirectEntry size must be 24 bytes on wasm32");
+        if (@alignOf(TsfgPatchRedirectEntry) != 8) @compileError("TsfgPatchRedirectEntry align must be 8 bytes on wasm32");
+        if (@sizeOf(TsfgTpakStatus) != 120) @compileError("TsfgTpakStatus size must be 120 bytes on wasm32");
+        if (@alignOf(TsfgTpakStatus) != 8) @compileError("TsfgTpakStatus align must be 8 bytes on wasm32");
     }
 }
 

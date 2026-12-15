@@ -180,11 +180,14 @@ valid_smoke_arguments() {
   seen_workspace=false
   seen_dev=false
   seen_simd_dispatch=false
+  seen_web_threading=false
   seen_cpu_fixture=false
+  seen_web_fixture=false
   seen_compatibility_baseline=false
   seen_compatibility_candidate=false
   target=
   profile=
+  simd_dispatch=
   while [ "$#" -gt 0 ]; do
     option=$1
     shift
@@ -210,13 +213,25 @@ valid_smoke_arguments() {
       --simd-dispatch)
         [ "$seen_simd_dispatch" = false ] || return 1
         seen_simd_dispatch=true
+        simd_dispatch=$1
         [ "$1" = runtime-detected ] || [ "$1" = baseline-only ] || return 1
+        ;;
+      --web-threading)
+        [ "$seen_web_threading" = false ] || return 1
+        seen_web_threading=true
+        [ "$1" = auto ] || [ "$1" = single ] || [ "$1" = shared ] || return 1
         ;;
       --cpu-fixture)
         [ "$expected_command" = test ] || return 1
         [ "$seen_cpu_fixture" = false ] || return 1
         seen_cpu_fixture=true
         [ "$1" = x86-64-v2 ] || return 1
+        ;;
+      --web-fixture)
+        [ "$expected_command" = test ] || return 1
+        [ "$seen_web_fixture" = false ] || return 1
+        seen_web_fixture=true
+        [ "$1" = browser-isolated ] || [ "$1" = browser-unisolated ] || [ "$1" = minigame ] || return 1
         ;;
       --compatibility-baseline)
         [ "$expected_command" = test ] || return 1
@@ -264,8 +279,10 @@ valid_smoke_arguments() {
       [ "$seen_input" = false ] &&
       [ "$seen_package" = false ] &&
       [ "$seen_simd_dispatch" = false ] &&
+      [ "$seen_web_threading" = false ] &&
       [ "$seen_cpu_fixture" = false ] &&
-      [ "$target" = linux-x86_64-gnu ]
+      [ "$seen_web_fixture" = false ] &&
+      { [ "$target" = linux-x86_64-gnu ] || [ "$target" = wasm32-web ]; }
     return
   fi
   if [ "$seen_package" = true ]; then
@@ -277,19 +294,34 @@ valid_smoke_arguments() {
       [ "$seen_input" = false ] &&
       [ "$seen_dev" = false ] &&
       [ "$seen_simd_dispatch" = false ] &&
+      [ "$seen_web_threading" = false ] &&
       [ "$seen_cpu_fixture" = false ] &&
       [ "$seen_compatibility_baseline" = false ] &&
       [ "$seen_compatibility_candidate" = false ] &&
       { [ "$profile" = debug ] || [ "$profile" = release ]; } &&
-      [ "$target" = linux-x86_64-gnu ]
+      {
+        { [ "$target" = linux-x86_64-gnu ] && [ "$seen_web_fixture" = false ]; } ||
+        [ "$target" = wasm32-web ]
+      }
     return
   fi
   [ "$seen_target" = true ] &&
     [ "$seen_profile" = true ] &&
     [ "$seen_out" = true ] &&
     { [ "$expected_command" != package ] || [ "$seen_input" = true ]; } &&
-    [ "$target" = linux-x86_64-gnu ] &&
-    { [ "$profile" = debug ] || [ "$profile" = release ]; }
+    { [ "$profile" = debug ] || [ "$profile" = release ]; } &&
+    {
+      {
+        [ "$target" = linux-x86_64-gnu ] &&
+        [ "$seen_web_threading" = false ] &&
+        [ "$seen_web_fixture" = false ]
+      } ||
+      {
+        [ "$target" = wasm32-web ] &&
+        [ "$seen_cpu_fixture" = false ] &&
+        { [ "$seen_simd_dispatch" = false ] || [ "$simd_dispatch" = baseline-only ]; }
+      }
+    }
 }
 
 valid_repro_arguments() {
@@ -343,7 +375,7 @@ valid_repro_arguments() {
     [ "$seen_profile" = true ] &&
     [ "$seen_producer_a" = true ] &&
     [ "$seen_producer_b" = true ] &&
-    [ "$target" = linux-x86_64-gnu ] &&
+    { [ "$target" = linux-x86_64-gnu ] || [ "$target" = wasm32-web ]; } &&
     { [ "$profile" = debug ] || [ "$profile" = release ]; }
 }
 

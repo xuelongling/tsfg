@@ -42,6 +42,10 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     "linux-x86_64-gnu": {
       tools: ["archive-extractor", "cmake", "debian-sysroot", "llvm", "ninja", "node", "pnpm", "zig"],
     },
+    "wasm32-web": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
+    },
     "windows-x86_64-msvc": {
       tools: ["archive-extractor-windows", "cmake", "llvm", "msvc-tools", "ninja", "node", "pnpm", "windows-sdk", "zig"],
     },
@@ -113,6 +117,7 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     lld: "bin/ld.lld",
     objcopy: "bin/llvm-objcopy",
     ranlib: "bin/llvm-ranlib",
+    wasmld: "bin/wasm-ld",
   });
   const windowsLlvm = lock.tools.llvm.artifacts.find(
     ({ platform }) => platform === "windows-x86_64-msvc",
@@ -125,6 +130,7 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     objcopy: "bin/llvm-objcopy.exe",
     pdbutil: "bin/llvm-pdbutil.exe",
     ranlib: "bin/llvm-ranlib.exe",
+    wasmld: "bin/wasm-ld.exe",
   });
   assert.deepEqual(lock.tools["msvc-tools"].artifacts[0].executables, {
     cl: "VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe",
@@ -229,9 +235,32 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
 
   const closureIdentities = {};
   for (const target of Object.keys(lock.targets).sort()) {
+    const targetConfig = lock.targets[target];
     const dependencyLocks = [...lock.dependencyLocks].sort((left, right) =>
       left.projectId.localeCompare(right.projectId) || left.path.localeCompare(right.path));
-    const tools = lock.targets[target].tools.map((id) => {
+    if (Array.isArray(targetConfig.crossHostPlatforms)) {
+      assert.ok(targetConfig.crossHostPlatforms.length > 0, `${target} must declare host platforms`);
+      for (const hostPlatform of targetConfig.crossHostPlatforms) {
+        assert.ok(lock.targets[hostPlatform], `${target} references unknown host platform ${hostPlatform}`);
+        const tools = targetConfig.tools.map((id) => {
+          const tool = lock.tools[id];
+          const artifact = tool.artifacts.find(({ platform }) => platform === hostPlatform);
+          assert.ok(artifact, `${target} tool ${id} missing locked artifact for ${hostPlatform}`);
+          return {
+            id,
+            version: tool.version,
+            platform: artifact.platform,
+            archiveSha256: artifact.archiveSha256,
+            unpackedTreeSha256: artifact.unpackedTreeSha256,
+          };
+        });
+        closureIdentities[`${target}@${hostPlatform}`] = createHash("sha256")
+          .update(canonicalize({ dependencyLocks, schemaVersion: lock.schemaVersion, target: hostPlatform, tools }))
+          .digest("hex");
+      }
+      continue;
+    }
+    const tools = targetConfig.tools.map((id) => {
       const tool = lock.tools[id];
       const artifact = tool.artifacts.find(({ platform }) => platform === target);
       return {

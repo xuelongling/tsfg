@@ -4,20 +4,25 @@
 //! process/thread identity, and target ABI constants without external dependencies.
 const std = @import("std");
 const builtin = @import("builtin");
+const web_host = @import("web-host.zig");
 
 pub const DynLibHandle = *anyopaque;
 pub const SymbolPtr = *const anyopaque;
 
-pub const IS_WINDOWS = builtin.os.tag == .windows;
-pub const IS_LINUX = builtin.os.tag == .linux;
-pub const IS_MACOS = builtin.os.tag == .macos;
-pub const IS_IOS = builtin.os.tag == .ios;
+pub const IS_WASM = (builtin.cpu.arch == .wasm32);
+pub const IS_SHARED_WASM = web_host.IS_SHARED_WASM;
+pub const IS_WINDOWS = !IS_WASM and builtin.os.tag == .windows;
+pub const IS_LINUX = !IS_WASM and builtin.os.tag == .linux;
+pub const IS_MACOS = !IS_WASM and builtin.os.tag == .macos;
+pub const IS_IOS = !IS_WASM and builtin.os.tag == .ios;
 pub const IS_DARWIN = IS_MACOS or IS_IOS;
 pub const IS_ANDROID = IS_LINUX and builtin.abi.isAndroid();
 pub const IS_OHOS = IS_LINUX and builtin.abi.isOpenHarmony();
-pub const IS_POSIX = !IS_WINDOWS;
+pub const IS_POSIX = !IS_WINDOWS and !IS_WASM;
 
-pub const TARGET_NAME: []const u8 = if (IS_WINDOWS)
+pub const TARGET_NAME: []const u8 = if (IS_WASM)
+    "wasm32-web"
+else if (IS_WINDOWS)
     (if (builtin.cpu.arch == .aarch64) "windows-aarch64-msvc" else "windows-x86_64-msvc")
 else if (IS_MACOS)
     (if (builtin.cpu.arch == .aarch64) "macos-arm64" else "macos-x86_64")
@@ -37,7 +42,9 @@ else if (IS_LINUX)
 else
     "unknown-posix";
 
-pub const TARGET_TRIPLE: []const u8 = if (IS_WINDOWS)
+pub const TARGET_TRIPLE: []const u8 = if (IS_WASM)
+    "wasm32-unknown-unknown"
+else if (IS_WINDOWS)
     (if (builtin.cpu.arch == .aarch64) "aarch64-pc-windows-msvc" else "x86_64-pc-windows-msvc")
 else if (IS_MACOS)
     (if (builtin.cpu.arch == .aarch64) "aarch64-apple-darwin" else "x86_64-apple-darwin")
@@ -55,7 +62,9 @@ else if (IS_LINUX)
 else
     "unknown-unknown-unknown";
 
-pub const LLVM_DATALAYOUT: []const u8 = if (builtin.cpu.arch == .aarch64)
+pub const LLVM_DATALAYOUT: []const u8 = if (IS_WASM)
+    "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+else if (builtin.cpu.arch == .aarch64)
     (if (IS_DARWIN)
         "e-m:o-i64:64-i128:128-n32:64-S128"
     else
@@ -67,7 +76,7 @@ else
 
 pub const VK_CALLCONV: std.builtin.CallingConvention = if (IS_WINDOWS) .winapi else .c;
 
-const Win32 = struct {
+const Win32 = if (!IS_WASM and IS_WINDOWS) struct {
     extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?DynLibHandle;
     extern "kernel32" fn GetProcAddress(hModule: DynLibHandle, lpProcName: [*:0]const u8) callconv(.winapi) ?SymbolPtr;
     extern "kernel32" fn FreeLibrary(hLibModule: DynLibHandle) callconv(.winapi) c_int;
@@ -85,9 +94,9 @@ const Win32 = struct {
         lpNumberOfBytesWritten: ?*u32,
         lpOverlapped: ?*anyopaque,
     ) callconv(.winapi) c_int;
-};
+} else struct {};
 
-const Posix = struct {
+const Posix = if (!IS_WASM and !IS_WINDOWS) struct {
     const RTLD_NOW: c_int = 2;
     const RTLD_LOCAL: c_int = 0;
     const CLOCK_MONOTONIC: c_int = if (IS_DARWIN) 6 else 1;
@@ -104,10 +113,67 @@ const Posix = struct {
     extern "c" fn getpid() callconv(.c) c_int;
     extern "c" fn clock_gettime(clk_id: c_int, tp: *Timespec) callconv(.c) c_int;
     extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) callconv(.c) isize;
-};
+} else struct {};
+
+/// Portable 64-bit atomic counter:
+/// - On 64-bit targets: zero-overhead direct `std.atomic.Value(u64)`.
+/// - On 32-bit targets (wasm32): 32-bit atomic spinlock-guarded `u64` avoiding Zig's `<= @bitSizeOf(usize)` `@atomicLoad` cap.
+pub const AtomicU64 = if (@sizeOf(usize) >= 8)
+    std.atomic.Value(u64)
+else
+    struct {
+        lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        val: u64 = 0,
+
+        pub fn init(v: u64) @This() {
+            return .{ .val = v };
+        }
+
+        inline fn acquireLock(self: *const @This()) void {
+            const mu: *std.atomic.Value(u32) = @constCast(&self.lock);
+            while (mu.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) {
+                std.atomic.spinLoopHint();
+            }
+        }
+
+        inline fn releaseLock(self: *const @This()) void {
+            const mu: *std.atomic.Value(u32) = @constCast(&self.lock);
+            mu.store(0, .release);
+        }
+
+        pub fn load(self: *const @This(), _: std.builtin.AtomicOrder) u64 {
+            self.acquireLock();
+            defer self.releaseLock();
+            return self.val;
+        }
+
+        pub fn store(self: *@This(), v: u64, _: std.builtin.AtomicOrder) void {
+            self.acquireLock();
+            defer self.releaseLock();
+            self.val = v;
+        }
+
+        pub fn fetchAdd(self: *@This(), delta: u64, _: std.builtin.AtomicOrder) u64 {
+            self.acquireLock();
+            defer self.releaseLock();
+            const prev = self.val;
+            self.val +%= delta;
+            return prev;
+        }
+
+        pub fn fetchSub(self: *@This(), delta: u64, _: std.builtin.AtomicOrder) u64 {
+            self.acquireLock();
+            defer self.releaseLock();
+            const prev = self.val;
+            self.val -%= delta;
+            return prev;
+        }
+    };
 
 pub fn openLibrary(allocator: std.mem.Allocator, path: []const u8) ?DynLibHandle {
-    if (comptime IS_WINDOWS) {
+    if (comptime IS_WASM) {
+        return null;
+    } else if (comptime IS_WINDOWS) {
         const wpath = std.unicode.utf8ToUtf16LeAllocZ(allocator, path) catch return null;
         defer allocator.free(wpath);
         return Win32.LoadLibraryW(wpath);
@@ -119,7 +185,9 @@ pub fn openLibrary(allocator: std.mem.Allocator, path: []const u8) ?DynLibHandle
 }
 
 pub fn lookupSymbol(handle: DynLibHandle, symbol: [*:0]const u8) ?SymbolPtr {
-    if (comptime IS_WINDOWS) {
+    if (comptime IS_WASM) {
+        return null;
+    } else if (comptime IS_WINDOWS) {
         return Win32.GetProcAddress(handle, symbol);
     } else {
         return Posix.dlsym(handle, symbol);
@@ -127,7 +195,9 @@ pub fn lookupSymbol(handle: DynLibHandle, symbol: [*:0]const u8) ?SymbolPtr {
 }
 
 pub fn closeLibrary(handle: DynLibHandle) void {
-    if (comptime IS_WINDOWS) {
+    if (comptime IS_WASM) {
+        return;
+    } else if (comptime IS_WINDOWS) {
         _ = Win32.FreeLibrary(handle);
     } else {
         _ = Posix.dlclose(handle);
@@ -135,7 +205,9 @@ pub fn closeLibrary(handle: DynLibHandle) void {
 }
 
 pub fn setEnv(allocator: std.mem.Allocator, name: []const u8, value: []const u8) void {
-    if (comptime IS_WINDOWS) {
+    if (comptime IS_WASM) {
+        return;
+    } else if (comptime IS_WINDOWS) {
         const wname = std.unicode.utf8ToUtf16LeAllocZ(allocator, name) catch return;
         defer allocator.free(wname);
         const wval = std.unicode.utf8ToUtf16LeAllocZ(allocator, value) catch return;
@@ -151,7 +223,9 @@ pub fn setEnv(allocator: std.mem.Allocator, name: []const u8, value: []const u8)
 }
 
 pub fn unsetEnv(allocator: std.mem.Allocator, name: []const u8) void {
-    if (comptime IS_WINDOWS) {
+    if (comptime IS_WASM) {
+        return;
+    } else if (comptime IS_WINDOWS) {
         const wname = std.unicode.utf8ToUtf16LeAllocZ(allocator, name) catch return;
         defer allocator.free(wname);
         _ = Win32.SetEnvironmentVariableW(wname, null);
@@ -166,7 +240,9 @@ pub fn unsetEnv(allocator: std.mem.Allocator, name: []const u8) void {
 /// Returns `null` if unset, empty, or if `name` / value exceeds buffer capacity.
 pub fn getEnvBuf(name: []const u8, out_buf: []u8) ?[]const u8 {
     if (name.len == 0 or out_buf.len == 0) return null;
-    if (comptime IS_WINDOWS) {
+    if (comptime IS_WASM) {
+        return null;
+    } else if (comptime IS_WINDOWS) {
         if (name.len >= 128) return null;
         var wname: [128:0]u16 = undefined;
         const wn_len = std.unicode.utf8ToUtf16Le(&wname, name) catch return null;
@@ -202,62 +278,66 @@ pub const X86Features = struct {
     }
 };
 
-fn x86Cpuid(leaf: u32, subleaf: u32) struct { eax: u32, ebx: u32, ecx: u32, edx: u32 } {
-    var eax: u32 = undefined;
-    var ebx: u32 = undefined;
-    var ecx: u32 = undefined;
-    var edx: u32 = undefined;
-    asm volatile ("cpuid"
-        : [eax] "={eax}" (eax),
-          [ebx] "={ebx}" (ebx),
-          [ecx] "={ecx}" (ecx),
-          [edx] "={edx}" (edx),
-        : [leaf] "{eax}" (leaf),
-          [subleaf] "{ecx}" (subleaf),
-    );
-    return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
-}
+const X86Probe = if (!IS_WASM and builtin.cpu.arch == .x86_64) struct {
+    fn x86Cpuid(leaf: u32, subleaf: u32) struct { eax: u32, ebx: u32, ecx: u32, edx: u32 } {
+        var eax: u32 = undefined;
+        var ebx: u32 = undefined;
+        var ecx: u32 = undefined;
+        var edx: u32 = undefined;
+        asm volatile ("cpuid"
+            : [eax] "={eax}" (eax),
+              [ebx] "={ebx}" (ebx),
+              [ecx] "={ecx}" (ecx),
+              [edx] "={edx}" (edx),
+            : [leaf] "{eax}" (leaf),
+              [subleaf] "{ecx}" (subleaf),
+        );
+        return .{ .eax = eax, .ebx = ebx, .ecx = ecx, .edx = edx };
+    }
 
-fn x86Xgetbv(xcr: u32) u64 {
-    var eax: u32 = undefined;
-    var edx: u32 = undefined;
-    // Raw encoding of `xgetbv` (`0F 01 D0`) so `-mcpu=x86_64_v2` builds cleanly without `+xsave`;
-    // callers strictly guard invocation with `CPUID.1:ECX.OSXSAVE[bit 27] == 1`.
-    asm volatile (".byte 0x0f, 0x01, 0xd0"
-        : [eax] "={eax}" (eax),
-          [edx] "={edx}" (edx),
-        : [ecx] "{ecx}" (xcr),
-    );
-    return (@as(u64, edx) << 32) | @as(u64, eax);
-}
+    fn x86Xgetbv(xcr: u32) u64 {
+        var eax: u32 = undefined;
+        var edx: u32 = undefined;
+        // Raw encoding of `xgetbv` (`0F 01 D0`) so `-mcpu=x86_64_v2` builds cleanly without `+xsave`;
+        // callers strictly guard invocation with `CPUID.1:ECX.OSXSAVE[bit 27] == 1`.
+        asm volatile (".byte 0x0f, 0x01, 0xd0"
+            : [eax] "={eax}" (eax),
+              [edx] "={edx}" (edx),
+            : [ecx] "{ecx}" (xcr),
+        );
+        return (@as(u64, edx) << 32) | @as(u64, eax);
+    }
+} else struct {};
 
 pub fn probeX86Features() X86Features {
-    if (comptime builtin.cpu.arch != .x86_64) {
+    if (comptime IS_WASM or builtin.cpu.arch != .x86_64) {
         return .{};
     }
-    const leaf0 = x86Cpuid(0, 0);
+    const leaf0 = X86Probe.x86Cpuid(0, 0);
     var feats = X86Features{ .max_cpuid_leaf = leaf0.eax };
     if (leaf0.eax < 1) return feats;
 
-    const leaf1 = x86Cpuid(1, 0);
+    const leaf1 = X86Probe.x86Cpuid(1, 0);
     feats.osxsave = (leaf1.ecx & (@as(u32, 1) << 27)) != 0;
     feats.avx = (leaf1.ecx & (@as(u32, 1) << 28)) != 0;
 
     if (feats.osxsave) {
-        const xcr0 = x86Xgetbv(0);
+        const xcr0 = X86Probe.x86Xgetbv(0);
         // XCR0 bits 1 (XMM/SSE) and 2 (YMM/AVX) MUST both be enabled by the OS kernel.
         feats.os_ymm_state = (xcr0 & 0x06) == 0x06;
     }
 
     if (leaf0.eax >= 7) {
-        const leaf7 = x86Cpuid(7, 0);
+        const leaf7 = X86Probe.x86Cpuid(7, 0);
         feats.avx2 = (leaf7.ebx & (@as(u32, 1) << 5)) != 0;
     }
     return feats;
 }
 
 pub fn monotonicTicks() i64 {
-    if (comptime IS_WINDOWS) {
+    if (comptime IS_WASM) {
+        return web_host.monotonicNowNs();
+    } else if (comptime IS_WINDOWS) {
         var v: i64 = 0;
         _ = Win32.QueryPerformanceCounter(&v);
         return v;
@@ -273,7 +353,9 @@ pub fn monotonicTicks() i64 {
 }
 
 pub fn ticksPerSecond() i64 {
-    if (comptime IS_WINDOWS) {
+    if (comptime IS_WASM) {
+        return 1_000_000_000;
+    } else if (comptime IS_WINDOWS) {
         var f: i64 = 1;
         _ = Win32.QueryPerformanceFrequency(&f);
         return if (f > 0) f else 1;
@@ -283,7 +365,9 @@ pub fn ticksPerSecond() i64 {
 }
 
 pub fn currentProcessId() u32 {
-    if (comptime IS_WINDOWS) {
+    if (comptime IS_WASM) {
+        return 1;
+    } else if (comptime IS_WINDOWS) {
         return Win32.GetCurrentProcessId();
     } else if (comptime IS_LINUX) {
         return @intCast(@max(0, std.os.linux.getpid()));
@@ -293,7 +377,9 @@ pub fn currentProcessId() u32 {
 }
 
 pub fn currentThreadId() u32 {
-    if (comptime IS_WINDOWS) {
+    if (comptime IS_WASM) {
+        return 1;
+    } else if (comptime IS_WINDOWS) {
         return Win32.GetCurrentThreadId();
     } else if (comptime IS_LINUX) {
         return @intCast(@max(0, std.os.linux.gettid()));
@@ -302,11 +388,28 @@ pub fn currentThreadId() u32 {
     }
 }
 
+pub fn fillEntropy(buf: []u8) bool {
+    if (comptime IS_WASM) {
+        return web_host.fillEntropy(buf);
+    }
+    if (buf.len == 0) return true;
+    @memset(buf, 0);
+    return false;
+}
+
+pub fn notifyTrap(trap_code: i32, msg: []const u8) void {
+    if (comptime IS_WASM) {
+        web_host.onTrap(trap_code, msg);
+    }
+}
+
 /// Write UTF-8 console output bytes directly to OS stdout (level==0) or stderr (level!=0)
-/// using only kernel32.dll / Linux syscall / POSIX write (zero extra runtime DLL dependencies).
+/// using only kernel32.dll / Linux syscall / POSIX write / `tsfg_host.log_write`.
 pub fn writeConsole(level: i32, bytes: []const u8) void {
     if (bytes.len == 0) return;
-    if (comptime IS_WINDOWS) {
+    if (comptime IS_WASM) {
+        web_host.logWrite(level, bytes);
+    } else if (comptime IS_WINDOWS) {
         const STD_OUTPUT_HANDLE: u32 = @bitCast(@as(i32, -11));
         const STD_ERROR_HANDLE: u32 = @bitCast(@as(i32, -12));
         const h = Win32.GetStdHandle(if (level == 0) STD_OUTPUT_HANDLE else STD_ERROR_HANDLE) orelse return;

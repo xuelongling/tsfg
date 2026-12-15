@@ -38,16 +38,18 @@ void markExportedGv(llvm::GlobalValue *gv, bool isWin64) {
   }
 }
 
-void stampStrictFnAttrs(llvm::Function &f, const char *features) {
-  f.addFnAttr("target-cpu", kIsaCpuBaseline);
+void stampStrictFnAttrs(llvm::Function &f, const char *features, bool isWasm32) {
+  f.addFnAttr("target-cpu", isWasm32 ? kIsaCpuWasm32 : kIsaCpuBaseline);
   f.addFnAttr("target-features", features);
   f.addFnAttr("no-trapping-math", "true");
   f.addFnAttr("fp-contract", "off");
 }
 
-void markColdAdminSection(llvm::Function *fn, bool isWin64) {
+void markColdAdminSection(llvm::Function *fn, bool isWin64, bool isWasm32) {
   fn->addFnAttr(llvm::Attribute::Cold);
-  fn->setSection(isWin64 ? ".text$cold" : ".text.unlikely");
+  if (!isWasm32) {
+    fn->setSection(isWin64 ? ".text$cold" : ".text.unlikely");
+  }
 }
 
 void clearFastMathFlagsInFn(llvm::Function &f) {
@@ -104,7 +106,8 @@ void scanEscapedStmt(const HirStmt &s, const HirProgram &prog, std::set<uint32_t
 bool checkPureScalarExpr(const HirExpr *e, const HirProgram &prog, uint32_t selfIdx,
                          const std::vector<bool> &emitFnMask,
                          const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
-                         const std::vector<bool> &pureMask) {
+                         const std::vector<bool> &pureMask,
+                         bool allowDirectCalls) {
   if (!e) return true;
   if (!isPureScalarNoGcType(e->type)) return false;
   const llvm::StringRef k = e->kind;
@@ -113,36 +116,37 @@ bool checkPureScalarExpr(const HirExpr *e, const HirProgram &prog, uint32_t self
   }
   if (k == "unary") {
     if (e->op == "typeof") return false;
-    return checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask);
+    return checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "binary") {
     if (!e->left || !e->right) return false;
     if (!isPureScalarNoGcType(e->left->type) || !isPureScalarNoGcType(e->right->type)) return false;
-    return checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask) &&
-           checkPureScalarExpr(e->right.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask);
+    return checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarExpr(e->right.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "ternary") {
-    return checkPureScalarExpr(e->cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask) &&
-           checkPureScalarExpr(e->thenExpr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask) &&
-           checkPureScalarExpr(e->elseExpr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask);
+    return checkPureScalarExpr(e->cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarExpr(e->thenExpr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarExpr(e->elseExpr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "assign") {
     if (!e->left || e->left->kind != "local" || !isPureScalarNoGcType(e->left->type)) return false;
-    return checkPureScalarExpr(e->right.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask);
+    return checkPureScalarExpr(e->right.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "update") {
     return e->left && e->left->kind == "local" && isPureScalarNoGcType(e->left->type);
   }
   if (k == "cast" || k == "convert") {
-    return checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask);
+    return checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "math_op") {
     for (const auto &a : e->args) {
-      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask)) return false;
+      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
     }
     return true;
   }
   if (k == "call" && !e->target.empty()) {
+    if (!allowDirectCalls) return false;
     auto it = prog.fnIndexById.find(e->target);
     if (it == prog.fnIndexById.end()) return false;
     uint32_t calleeIdx = static_cast<uint32_t>(it->second);
@@ -150,7 +154,7 @@ bool checkPureScalarExpr(const HirExpr *e, const HirProgram &prog, uint32_t self
     if (patchSlotByFnIdx.count(calleeIdx)) return false;
     if (!pureMask[calleeIdx]) return false;
     for (const auto &a : e->args) {
-      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask)) return false;
+      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
     }
     return true;
   }
@@ -160,47 +164,49 @@ bool checkPureScalarExpr(const HirExpr *e, const HirProgram &prog, uint32_t self
 bool checkPureScalarStmts(const std::vector<HirStmt> &stmts, const HirProgram &prog, uint32_t selfIdx,
                           const std::vector<bool> &emitFnMask,
                           const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
-                          const std::vector<bool> &pureMask);
+                          const std::vector<bool> &pureMask,
+                          bool allowDirectCalls);
 
 bool checkPureScalarStmt(const HirStmt &s, const HirProgram &prog, uint32_t selfIdx,
                          const std::vector<bool> &emitFnMask,
                          const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
-                         const std::vector<bool> &pureMask) {
+                         const std::vector<bool> &pureMask,
+                         bool allowDirectCalls) {
   if (s.freshEnv) return false;
   const llvm::StringRef k = s.kind;
   if (k == "empty" || k == "break" || k == "continue") return true;
   if (k == "var") {
     if (s.captured || s.envSlot >= 0 || !isPureScalarNoGcType(s.type)) return false;
-    return checkPureScalarExpr(s.expr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask);
+    return checkPureScalarExpr(s.expr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "expr" || k == "return") {
-    return checkPureScalarExpr(s.expr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask);
+    return checkPureScalarExpr(s.expr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "block") {
-    return checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask);
+    return checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "if") {
-    return checkPureScalarExpr(s.cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask) &&
-           checkPureScalarStmts(s.thenStmts, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask) &&
-           checkPureScalarStmts(s.elseStmts, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask);
+    return checkPureScalarExpr(s.cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarStmts(s.thenStmts, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarStmts(s.elseStmts, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "while" || k == "do_while") {
-    return checkPureScalarExpr(s.cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask) &&
-           checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask);
+    return checkPureScalarExpr(s.cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "for") {
-    if (s.init && !checkPureScalarStmt(*s.init, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask)) {
+    if (s.init && !checkPureScalarStmt(*s.init, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) {
       return false;
     }
-    return checkPureScalarExpr(s.cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask) &&
-           checkPureScalarExpr(s.update.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask) &&
-           checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask);
+    return checkPureScalarExpr(s.cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarExpr(s.update.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "switch") {
-    if (!checkPureScalarExpr(s.expr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask)) return false;
+    if (!checkPureScalarExpr(s.expr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
     for (const auto &cs : s.cases) {
-      if (!checkPureScalarExpr(cs.test.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask)) return false;
-      if (!checkPureScalarStmts(cs.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask)) return false;
+      if (!checkPureScalarExpr(cs.test.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+      if (!checkPureScalarStmts(cs.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
     }
     return true;
   }
@@ -210,9 +216,10 @@ bool checkPureScalarStmt(const HirStmt &s, const HirProgram &prog, uint32_t self
 bool checkPureScalarStmts(const std::vector<HirStmt> &stmts, const HirProgram &prog, uint32_t selfIdx,
                           const std::vector<bool> &emitFnMask,
                           const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
-                          const std::vector<bool> &pureMask) {
+                          const std::vector<bool> &pureMask,
+                          bool allowDirectCalls) {
   for (const auto &s : stmts) {
-    if (!checkPureScalarStmt(s, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask)) return false;
+    if (!checkPureScalarStmt(s, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
   }
   return true;
 }
@@ -356,9 +363,11 @@ std::vector<bool> computePureScalarNoGcMask(const HirProgram &prog,
                                             const std::map<uint32_t, uint32_t> &patchSlotByFnIdx) {
   const size_t n = prog.functions.size();
   std::vector<bool> mask(n, false);
-  if (opts.aotProfile == AotProfile::DevHotreload || opts.optLevel < 2 || opts.useHotCalls) {
+  const bool isWasm32 = isWasm32Triple(opts.targetTriple);
+  if (!isWasm32 && (opts.aotProfile == AotProfile::DevHotreload || opts.optLevel < 2 || opts.useHotCalls)) {
     return mask;
   }
+  const bool allowDirectCalls = !opts.useHotCalls;
 
   // Seed candidate eligibility (function-level structural preconditions).
   std::vector<bool> candidate(n, false);
@@ -387,7 +396,7 @@ std::vector<bool> computePureScalarNoGcMask(const HirProgram &prog,
       if (!candidate[i] || mask[i]) continue;
       const auto &hf = prog.functions[i];
       if (checkPureScalarStmts(hf.body, prog, static_cast<uint32_t>(i),
-                               emitFnMask, patchSlotByFnIdx, mask)) {
+                               emitFnMask, patchSlotByFnIdx, mask, allowDirectCalls)) {
         mask[i] = true;
         changed = true;
       }
@@ -397,7 +406,7 @@ std::vector<bool> computePureScalarNoGcMask(const HirProgram &prog,
 }
 
 void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
-                        const char *targetFeatures) {
+                        const char *targetFeatures, bool isWasm32) {
   if (profile != AotProfile::DevHotreload) {
     // `tsfg_rt_get_trap` and `tsfg_rt_has_exc` strictly read `eng.aot.trap_code`/`has_exc`
     // with zero side effects and always return without unwinding; marking them read-only lets
@@ -410,12 +419,14 @@ void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
         decl->addFnAttr(llvm::Attribute::WillReturn);
       }
     }
-    // Align hot functions to 32B uop-cache boundaries so linked `.text` layout stays
+    // Align hot functions to 32B uop-cache boundaries on x86_64 so linked `.text` layout stays
     // invariant across `release-patchable` and `release-lto`.
-    for (auto &f : llvmMod) {
-      if (f.isDeclaration()) continue;
-      if (f.getName().starts_with("tsfg_hot_")) {
-        f.setAlignment(llvm::Align(32));
+    if (!isWasm32) {
+      for (auto &f : llvmMod) {
+        if (f.isDeclaration()) continue;
+        if (f.getName().starts_with("tsfg_hot_")) {
+          f.setAlignment(llvm::Align(32));
+        }
       }
     }
   }
@@ -426,21 +437,23 @@ void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
   auto *fn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage,
                                     "tsfg_aot_profile_id", &llvmMod);
   markExportedGv(fn, isWin64);
-  stampStrictFnAttrs(*fn, targetFeatures);
-  markColdAdminSection(fn, isWin64);
+  stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
+  markColdAdminSection(fn, isWin64, isWasm32);
   llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
   b.CreateRet(llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(profile)));
 }
 
 bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPlan &plan,
                                     bool isWin64, const char *targetFeatures,
-                                    std::string &errorOut) {
+                                    std::string &errorOut, bool isWasm32) {
   if (!plan.enabled) return true;
 
   llvm::LLVMContext &ctx = llvmMod.getContext();
   auto *voidTy = llvm::Type::getVoidTy(ctx);
   auto *i32Ty = llvm::Type::getInt32Ty(ctx);
   auto *i64Ty = llvm::Type::getInt64Ty(ctx);
+  auto *idxTy = isWasm32 ? i32Ty : i64Ty;
+  const llvm::Align ptrAlign(isWasm32 ? 4u : 8u);
   auto *ptrTy = llvm::PointerType::getUnqual(ctx);
   auto *hotFnTy = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, false);
   auto *entryTy = llvm::StructType::create(ctx, {i32Ty, i32Ty, i64Ty, ptrTy, ptrTy},
@@ -502,8 +515,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                                       llvm::GlobalValue::ExternalLinkage,
                                       "tsfg_patch_redirect_table_ptr", &llvmMod);
     markExportedGv(fn, isWin64);
-    stampStrictFnAttrs(*fn, targetFeatures);
-    markColdAdminSection(fn, isWin64);
+    stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
+    markColdAdminSection(fn, isWin64, isWasm32);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
     b.CreateRet(tableGv ? static_cast<llvm::Value *>(tableGv)
                         : static_cast<llvm::Value *>(llvm::ConstantPointerNull::get(ptrTy)));
@@ -515,8 +528,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                                       llvm::GlobalValue::ExternalLinkage,
                                       "tsfg_patch_redirect_table_len", &llvmMod);
     markExportedGv(fn, isWin64);
-    stampStrictFnAttrs(*fn, targetFeatures);
-    markColdAdminSection(fn, isWin64);
+    stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
+    markColdAdminSection(fn, isWin64, isWasm32);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
     b.CreateRet(llvm::ConstantInt::get(i32Ty, count));
   }
@@ -527,8 +540,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                                       llvm::GlobalValue::ExternalLinkage,
                                       "tsfg_patch_redirect_descriptors_ptr", &llvmMod);
     markExportedGv(fn, isWin64);
-    stampStrictFnAttrs(*fn, targetFeatures);
-    markColdAdminSection(fn, isWin64);
+    stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
+    markColdAdminSection(fn, isWin64, isWasm32);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
     b.CreateRet(descGv ? static_cast<llvm::Value *>(descGv)
                        : static_cast<llvm::Value *>(llvm::ConstantPointerNull::get(ptrTy)));
@@ -540,8 +553,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                                       llvm::GlobalValue::ExternalLinkage,
                                       "tsfg_patch_redirect_set", &llvmMod);
     markExportedGv(fn, isWin64);
-    stampStrictFnAttrs(*fn, targetFeatures);
-    markColdAdminSection(fn, isWin64);
+    stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
+    markColdAdminSection(fn, isWin64, isWasm32);
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
     llvm::IRBuilder<> b(entry);
     if (count == 0 || !tableGv || !descGv) {
@@ -559,25 +572,25 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
       b.CreateRet(llvm::ConstantInt::get(i32Ty, static_cast<uint64_t>(-1)));
 
       b.SetInsertPoint(okB);
-      llvm::Value *idx64 = b.CreateZExt(slotArg, i64Ty);
+      llvm::Value *idxVal = isWasm32 ? static_cast<llvm::Value *>(slotArg) : b.CreateZExt(slotArg, i64Ty);
       llvm::Value *isNull = b.CreateICmpEQ(targetArg, llvm::ConstantPointerNull::get(ptrTy));
       b.CreateCondBr(isNull, useOrigB, storeB);
 
       b.SetInsertPoint(useOrigB);
       llvm::Value *origPtrAddr = b.CreateInBoundsGEP(
           descArrTy, descGv,
-          {llvm::ConstantInt::get(i64Ty, 0), idx64, llvm::ConstantInt::get(i32Ty, 4)});
-      llvm::Value *origFnPtr = b.CreateAlignedLoad(ptrTy, origPtrAddr, llvm::Align(8));
+          {llvm::ConstantInt::get(idxTy, 0), idxVal, llvm::ConstantInt::get(i32Ty, 4)});
+      llvm::Value *origFnPtr = b.CreateAlignedLoad(ptrTy, origPtrAddr, ptrAlign);
       b.CreateBr(storeB);
 
       b.SetInsertPoint(storeB);
       auto *finalPtr = b.CreatePHI(ptrTy, 2, "final_ptr");
       finalPtr->addIncoming(targetArg, okB);
       finalPtr->addIncoming(origFnPtr, useOrigB);
-      llvm::Value *slotPtr = b.CreateInBoundsGEP(tableArrTy, tableGv, {llvm::ConstantInt::get(i64Ty, 0), idx64});
+      llvm::Value *slotPtr = b.CreateInBoundsGEP(tableArrTy, tableGv, {llvm::ConstantInt::get(idxTy, 0), idxVal});
       auto *st = b.CreateStore(finalPtr, slotPtr);
-      st->setAlignment(llvm::Align(8));
-      st->setAtomic(llvm::AtomicOrdering::Release);
+      st->setAlignment(ptrAlign);
+      if (!isWasm32) st->setAtomic(llvm::AtomicOrdering::Release);
       b.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
     }
   }
@@ -588,8 +601,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                                       llvm::GlobalValue::ExternalLinkage,
                                       "tsfg_patch_redirect_reset_all", &llvmMod);
     markExportedGv(fn, isWin64);
-    stampStrictFnAttrs(*fn, targetFeatures);
-    markColdAdminSection(fn, isWin64);
+    stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
+    markColdAdminSection(fn, isWin64, isWasm32);
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
     llvm::IRBuilder<> b(entry);
     if (count == 0 || !tableGv || !descGv) {
@@ -600,19 +613,19 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
       b.CreateBr(loopB);
 
       b.SetInsertPoint(loopB);
-      auto *iv = b.CreatePHI(i64Ty, 2, "i");
-      iv->addIncoming(llvm::ConstantInt::get(i64Ty, 0), entry);
+      auto *iv = b.CreatePHI(idxTy, 2, "i");
+      iv->addIncoming(llvm::ConstantInt::get(idxTy, 0), entry);
       llvm::Value *origPtrAddr = b.CreateInBoundsGEP(
           descArrTy, descGv,
-          {llvm::ConstantInt::get(i64Ty, 0), iv, llvm::ConstantInt::get(i32Ty, 4)});
-      llvm::Value *origFnPtr = b.CreateAlignedLoad(ptrTy, origPtrAddr, llvm::Align(8));
-      llvm::Value *slotPtr = b.CreateInBoundsGEP(tableArrTy, tableGv, {llvm::ConstantInt::get(i64Ty, 0), iv});
+          {llvm::ConstantInt::get(idxTy, 0), iv, llvm::ConstantInt::get(i32Ty, 4)});
+      llvm::Value *origFnPtr = b.CreateAlignedLoad(ptrTy, origPtrAddr, ptrAlign);
+      llvm::Value *slotPtr = b.CreateInBoundsGEP(tableArrTy, tableGv, {llvm::ConstantInt::get(idxTy, 0), iv});
       auto *st = b.CreateStore(origFnPtr, slotPtr);
-      st->setAlignment(llvm::Align(8));
-      st->setAtomic(llvm::AtomicOrdering::Release);
-      llvm::Value *nextI = b.CreateAdd(iv, llvm::ConstantInt::get(i64Ty, 1));
+      st->setAlignment(ptrAlign);
+      if (!isWasm32) st->setAtomic(llvm::AtomicOrdering::Release);
+      llvm::Value *nextI = b.CreateAdd(iv, llvm::ConstantInt::get(idxTy, 1));
       iv->addIncoming(nextI, loopB);
-      b.CreateCondBr(b.CreateICmpULT(nextI, llvm::ConstantInt::get(i64Ty, count)), loopB, doneB);
+      b.CreateCondBr(b.CreateICmpULT(nextI, llvm::ConstantInt::get(idxTy, count)), loopB, doneB);
 
       b.SetInsertPoint(doneB);
       b.CreateRetVoid();
@@ -631,17 +644,17 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
     }
     stubFn->setLinkage(llvm::GlobalValue::ExternalLinkage);
     markExportedGv(stubFn, isWin64);
-    stampStrictFnAttrs(*stubFn, targetFeatures);
+    stampStrictFnAttrs(*stubFn, targetFeatures, isWasm32);
     stubFn->addFnAttr(llvm::Attribute::NoInline);
-    stubFn->setAlignment(llvm::Align(32));
+    if (!isWasm32) stubFn->setAlignment(llvm::Align(32));
 
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", stubFn);
     llvm::IRBuilder<> b(entry);
     llvm::Value *slotPtr = b.CreateInBoundsGEP(
         tableArrTy, tableGv,
-        {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, slotIdx)});
-    llvm::LoadInst *fnPtr = b.CreateAlignedLoad(ptrTy, slotPtr, llvm::Align(8));
-    fnPtr->setAtomic(llvm::AtomicOrdering::Acquire);
+        {llvm::ConstantInt::get(idxTy, 0), llvm::ConstantInt::get(idxTy, slotIdx)});
+    llvm::LoadInst *fnPtr = b.CreateAlignedLoad(ptrTy, slotPtr, ptrAlign);
+    if (!isWasm32) fnPtr->setAtomic(llvm::AtomicOrdering::Acquire);
     auto *call = b.CreateCall(hotFnTy, fnPtr,
                               {stubFn->getArg(0), stubFn->getArg(1), stubFn->getArg(2),
                                stubFn->getArg(3), stubFn->getArg(4)});

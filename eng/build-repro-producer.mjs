@@ -2,11 +2,43 @@
 import path from "node:path";
 import { readdir } from "node:fs/promises";
 import { TextDecoder } from "node:util";
-import { zstdDecompressSync } from "node:zlib";
+import { brotliDecompressSync, zstdDecompressSync } from "node:zlib";
 import { parseTar, parseZip } from "./build-archive-readers.mjs";
 import { canonicalize, digest, hasLoneSurrogate, readRegularFile } from "./build-data.mjs";
 import { ReproducibilityMismatchError } from "./build-errors.mjs";
 import { producerEvidenceIssue } from "./build-identity.mjs";
+
+const WEB_EXPECTED_LOADERS = [
+  "loaders/browser-loader.mjs",
+  "loaders/engine-worker.mjs",
+  "loaders/host-imports.mjs",
+  "loaders/job-worker.mjs",
+  "loaders/minigame-loader.mjs",
+];
+
+function expectedWebMembers(webThreading) {
+  const variants = webThreading === "auto"
+    ? ["shared", "single"]
+    : webThreading === "single"
+      ? ["single"]
+      : webThreading === "shared"
+        ? ["shared"]
+        : null;
+  if (!variants) return null;
+  const members = [
+    "artifact-manifest.json",
+    "contract-set.json",
+    ...WEB_EXPECTED_LOADERS,
+  ];
+  for (const variant of variants) {
+    members.push(
+      `bin/tsfg-runtime.${variant}.wasm`,
+      `bin/tsfg-runtime.${variant}.wasm.br`,
+      `symbols/tsfg-runtime.${variant}.wasm.debug`,
+    );
+  }
+  return members.sort((left, right) => Buffer.from(left).compare(Buffer.from(right)));
+}
 
 function hasLoneSurrogateInJson(value) {
   if (typeof value === "string") return hasLoneSurrogate(value);
@@ -158,6 +190,22 @@ export async function loadReproProducer(rootOption, target, profile, label) {
   if (canonicalize(entryNames) !== canonicalize(sortedNames) || new Set(entryNames).size !== entryNames.length) {
     throw new ReproducibilityMismatchError(attestation.archive, `${label} archive member order is not canonical`);
   }
+  const entries = new Map(archiveEntries.map(
+    (entry) => /** @type {[string, any]} */ ([entry.name, entry]),
+  ));
+  const manifestEntry = entries.get("artifact-manifest.json");
+  if (!manifestEntry) {
+    throw new ReproducibilityMismatchError(
+      "artifact-manifest.json",
+      `${label} artifact manifest is missing`,
+      "member-mismatch",
+    );
+  }
+  const manifest = parseReproJson(
+    manifestEntry.bytes,
+    "artifact-manifest.json",
+    false,
+  );
   const expectedArchiveMembers = target === "windows-x86_64-msvc"
     ? [
         "artifact-manifest.json",
@@ -167,36 +215,33 @@ export async function loadReproProducer(rootOption, target, profile, label) {
         "symbols/tsfg-r00-cpp-smoke.pdb",
         "symbols/tsfg-r00-zig-smoke.pdb",
       ]
-    : [
-        "artifact-manifest.json",
-        "bin/tsfg-r00-cpp-smoke",
-        "bin/tsfg-r00-zig-smoke",
-        "contract-set.json",
-        "symbols/tsfg-r00-cpp-smoke.debug",
-        "symbols/tsfg-r00-zig-smoke.debug",
-      ];
+    : target === "wasm32-web"
+      ? expectedWebMembers(manifest.buildIdentity?.options?.webThreading)
+      : [
+          "artifact-manifest.json",
+          "bin/tsfg-r00-cpp-smoke",
+          "bin/tsfg-r00-zig-smoke",
+          "contract-set.json",
+          "symbols/tsfg-r00-cpp-smoke.debug",
+          "symbols/tsfg-r00-zig-smoke.debug",
+        ];
+  if (!expectedArchiveMembers) {
+    throw new ReproducibilityMismatchError(
+      "artifact-manifest.json#buildIdentity",
+      `${label} wasm32-web archive has invalid webThreading option`,
+      "build-identity-mismatch",
+    );
+  }
   if (canonicalize(entryNames) !== canonicalize(expectedArchiveMembers)) {
     const member = expectedArchiveMembers.find((name) => !entryNames.includes(name))
       ?? entryNames.find((name) => !expectedArchiveMembers.includes(name))
       ?? attestation.archive;
     throw new ReproducibilityMismatchError(
       member,
-      `${label} archive does not contain the complete R00 Reproducibility Set`,
+      `${label} archive does not contain the complete Reproducibility Set`,
       "member-mismatch",
     );
   }
-  const entries = new Map(archiveEntries.map(
-    (entry) => /** @type {[string, any]} */ ([entry.name, entry]),
-  ));
-  const manifestEntry = entries.get("artifact-manifest.json");
-  if (!manifestEntry) {
-    throw new ReproducibilityMismatchError("artifact-manifest.json", `${label} artifact manifest is missing`);
-  }
-  const manifest = parseReproJson(
-    manifestEntry.bytes,
-    "artifact-manifest.json",
-    false,
-  );
   if (
     manifest.schemaVersion !== "1" ||
     manifest.buildIdentity?.digest !== attestation.buildIdentityDigest ||
@@ -284,7 +329,9 @@ export async function loadReproProducer(rootOption, target, profile, label) {
   const expectedDosDate = ((zipDate.getUTCFullYear() - 1980) << 9)
     | ((zipDate.getUTCMonth() + 1) << 5) | zipDate.getUTCDate();
   for (const entry of archiveEntries) {
-    const expectedMode = entry.name.startsWith("bin/") ? 0o755 : 0o644;
+    const expectedMode = target === "wasm32-web"
+      ? 0o644
+      : (entry.name.startsWith("bin/") ? 0o755 : 0o644);
     const normalizedPath = path.posix.normalize(entry.name);
     const unsafePath = (
       !entry.name ||
@@ -293,9 +340,9 @@ export async function loadReproProducer(rootOption, target, profile, label) {
       normalizedPath.startsWith("/") ||
       entry.name.includes("\\")
     );
-    const nonCanonicalMetadata = target === "linux-x86_64-gnu"
-      ? entry.uid !== 0 || entry.gid !== 0 || entry.mtime !== sourceDateEpoch
-      : entry.dosTime !== expectedDosTime || entry.dosDate !== expectedDosDate;
+    const nonCanonicalMetadata = target === "windows-x86_64-msvc"
+      ? entry.dosTime !== expectedDosTime || entry.dosDate !== expectedDosDate
+      : entry.uid !== 0 || entry.gid !== 0 || entry.mtime !== sourceDateEpoch;
     if (
       unsafePath ||
       entry.type !== "0" ||
@@ -329,6 +376,23 @@ export async function loadReproProducer(rootOption, target, profile, label) {
         member.path,
         `${label} archive member does not match Artifact Manifest: ${member.path}`,
       );
+    }
+    if (target === "wasm32-web" && member.path.endsWith(".wasm.br")) {
+      const wasmPath = member.path.slice(0, -3);
+      const wasmEntry = entries.get(wasmPath);
+      let roundtripOk = false;
+      try {
+        roundtripOk = Boolean(wasmEntry) && brotliDecompressSync(entry.bytes).equals(wasmEntry.bytes);
+      } catch {
+        roundtripOk = false;
+      }
+      if (!roundtripOk) {
+        throw new ReproducibilityMismatchError(
+          member.path,
+          `${label} compressed member does not match ${wasmPath} byte-for-byte`,
+          "member-mismatch",
+        );
+      }
     }
   }
   const contractSetEntry = entries.get("contract-set.json");

@@ -34,10 +34,26 @@ void ensureLlvmX86TargetsInitialized() {
   });
 }
 
+void ensureLlvmWebAssemblyTargetsInitialized() {
+#ifdef TSFG_HAS_LLVM_WASM_TARGET
+  static std::once_flag once;
+  std::call_once(once, []() {
+    LLVMInitializeWebAssemblyTargetInfo();
+    LLVMInitializeWebAssemblyTarget();
+    LLVMInitializeWebAssemblyTargetMC();
+    LLVMInitializeWebAssemblyAsmPrinter();
+    LLVMInitializeWebAssemblyAsmParser();
+  });
+#endif
+}
+
 namespace {
 
 constexpr const char *kEntryCpuBaseline = "x86-64-v2";
 constexpr const char *kEntryFeaturesV2 = "-avx,-avx2,-avx512f,-fma,-fma4";
+constexpr const char *kEntryCpuWasm32 = "mvp";
+constexpr const char *kEntryFeaturesWasm32 =
+    "+simd128,+bulk-memory,+sign-ext,+nontrapping-fptoint,+mutable-globals,-relaxed-simd,-reference-types,-multivalue";
 
 struct ExportedHotEntry {
   std::string exportName;
@@ -988,10 +1004,17 @@ bool emitNativeAotEntryObj(const HirProgram &prog, const AotEntryEmitOptions &op
   }
 
   ensureLlvmX86TargetsInitialized();
+  const bool isWasm32 = (opts.targetTriple == "wasm32-web" || opts.targetTriple.rfind("wasm32", 0) == 0);
+  if (isWasm32) {
+    ensureLlvmWebAssemblyTargetsInitialized();
+  }
 
   llvm::LLVMContext llvmCtx;
   llvm::Module mod("tsfg-aot-entry", llvmCtx);
-  llvm::Triple triple(opts.targetTriple.empty() ? "x86_64-pc-windows-msvc" : opts.targetTriple);
+  const std::string normTriple =
+      isWasm32 ? "wasm32-unknown-unknown"
+               : (opts.targetTriple.empty() ? "x86_64-pc-windows-msvc" : opts.targetTriple);
+  llvm::Triple triple(normTriple);
   mod.setTargetTriple(triple);
 
   std::string targetErr;
@@ -1007,29 +1030,69 @@ bool emitNativeAotEntryObj(const HirProgram &prog, const AotEntryEmitOptions &op
   tOpts.NoNaNsFPMath = false;
   tOpts.NoSignedZerosFPMath = false;
 
+  const char *cpu = isWasm32 ? kEntryCpuWasm32 : kEntryCpuBaseline;
+  const char *features = isWasm32 ? kEntryFeaturesWasm32 : kEntryFeaturesV2;
   auto cgOpt = (opts.optLevel >= 2) ? llvm::CodeGenOptLevel::Default : llvm::CodeGenOptLevel::None;
-  std::unique_ptr<llvm::TargetMachine> tm(targetInfo->createTargetMachine(
-      triple, kEntryCpuBaseline, kEntryFeaturesV2, tOpts, llvm::Reloc::PIC_,
-      llvm::CodeModel::Small, cgOpt));
+  std::unique_ptr<llvm::TargetMachine> tm(
+      isWasm32
+          ? targetInfo->createTargetMachine(triple, cpu, features, tOpts, llvm::Reloc::Static, std::nullopt, cgOpt)
+          : targetInfo->createTargetMachine(triple, cpu, features, tOpts, llvm::Reloc::PIC_, llvm::CodeModel::Small, cgOpt));
   if (!tm) {
-    errorOut = "[aot-entry-tm] failed to create x86-64 TargetMachine";
+    errorOut = "[aot-entry-tm] failed to create TargetMachine for " + normTriple;
     return false;
   }
   mod.setDataLayout(tm->createDataLayout());
 
   auto exports = collectEmittedExports(prog, opts.emitOnlyFnIds);
-  ExeEntryBuilder builder(llvmCtx, mod, triple.isOSWindows());
-  builder.declareExterns();
-  builder.emitTrapCodeNameFn();
-  builder.emitBenchNowNsFn();
-  builder.emitParseArgTokenFn();
-  builder.emitPrintJsonStringFn();
-  builder.emitMainFn(opts.defaultEntry, exports, opts.companionBytecode);
+  if (isWasm32) {
+    // Freestanding WebAssembly entry object: zero libc/WASI imports.
+    auto *i32Ty = llvm::Type::getInt32Ty(llvmCtx);
+    auto *ptrTy = llvm::PointerType::getUnqual(llvmCtx);
+    auto *fnBootstrap = llvm::Function::Create(
+        llvm::FunctionType::get(i32Ty, {ptrTy}, false), llvm::Function::ExternalLinkage, "tsfg_aot_bootstrap", &mod);
+    auto *fnLoadModuleEx = llvm::Function::Create(
+        llvm::FunctionType::get(ptrTy, {ptrTy, ptrTy, i32Ty, i32Ty}, false),
+        llvm::Function::ExternalLinkage, "tsfg_engine_load_module_ex", &mod);
+
+    auto *bootFn = llvm::Function::Create(
+        llvm::FunctionType::get(i32Ty, {ptrTy}, false), llvm::Function::ExternalLinkage,
+        "tsfg_wasm_entry_bootstrap", &mod);
+    bootFn->setVisibility(llvm::GlobalValue::DefaultVisibility);
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(llvmCtx, "entry", bootFn));
+    llvm::Value *eng = bootFn->getArg(0);
+    if (!opts.companionBytecode.empty()) {
+      auto *bcData = llvm::ConstantDataArray::get(
+          llvmCtx, llvm::ArrayRef<uint8_t>(opts.companionBytecode.data(), opts.companionBytecode.size()));
+      auto *bcGv = new llvm::GlobalVariable(
+          mod, bcData->getType(), /*isConstant=*/true, llvm::GlobalValue::InternalLinkage,
+          bcData, "g_tsfg_companion_tbc");
+      bcGv->setAlignment(llvm::Align(8));
+      b.CreateCall(fnLoadModuleEx, {eng, bcGv,
+                                    llvm::ConstantInt::get(i32Ty, opts.companionBytecode.size()),
+                                    llvm::ConstantInt::get(i32Ty, static_cast<uint64_t>(1u << 30))});
+    }
+    b.CreateRet(b.CreateCall(fnBootstrap, {eng}));
+
+    auto *cntFn = llvm::Function::Create(
+        llvm::FunctionType::get(i32Ty, {}, false), llvm::Function::ExternalLinkage,
+        "tsfg_wasm_export_count", &mod);
+    cntFn->setVisibility(llvm::GlobalValue::DefaultVisibility);
+    llvm::IRBuilder<> cb(llvm::BasicBlock::Create(llvmCtx, "entry", cntFn));
+    cb.CreateRet(llvm::ConstantInt::get(i32Ty, exports.size()));
+  } else {
+    ExeEntryBuilder builder(llvmCtx, mod, triple.isOSWindows());
+    builder.declareExterns();
+    builder.emitTrapCodeNameFn();
+    builder.emitBenchNowNsFn();
+    builder.emitParseArgTokenFn();
+    builder.emitPrintJsonStringFn();
+    builder.emitMainFn(opts.defaultEntry, exports, opts.companionBytecode);
+  }
 
   for (auto &f : mod) {
     if (f.isDeclaration()) continue;
-    f.addFnAttr("target-cpu", kEntryCpuBaseline);
-    f.addFnAttr("target-features", kEntryFeaturesV2);
+    f.addFnAttr("target-cpu", cpu);
+    f.addFnAttr("target-features", features);
     f.addFnAttr("no-trapping-math", "true");
     f.addFnAttr("fp-contract", "off");
   }
@@ -1046,7 +1109,7 @@ bool emitNativeAotEntryObj(const HirProgram &prog, const AotEntryEmitOptions &op
   llvm::raw_svector_ostream objStream(objBuf);
   llvm::legacy::PassManager codegenPasses;
   if (tm->addPassesToEmitFile(codegenPasses, objStream, nullptr, llvm::CodeGenFileType::ObjectFile)) {
-    errorOut = "[aot-entry-obj] TargetMachine cannot emit ObjectFile for " + opts.targetTriple;
+    errorOut = "[aot-entry-obj] TargetMachine cannot emit ObjectFile for " + normTriple;
     return false;
   }
   codegenPasses.run(mod);

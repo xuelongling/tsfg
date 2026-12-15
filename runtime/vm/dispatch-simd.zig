@@ -18,6 +18,7 @@
 //!   - `!col.writable` triggers `r01-t-borrow-conflict` before mutating any column data.
 
 const std = @import("std");
+const platform = @import("../tsfg-platform.zig");
 const bc = @import("../tsfg-bytecode.zig");
 const numeric_ops = @import("../core/numeric-ops.zig");
 const isa_dispatch = @import("../ecs/isa-dispatch.zig");
@@ -42,9 +43,11 @@ pub const SimdExecTier = enum(u8) {
     scalar = 0,
     sse2_v4 = 1,
     avx2_v8 = 2,
+    wasm_simd128_v4 = 3,
 };
 
 pub inline fn activeSimdTier() SimdExecTier {
+    if (comptime platform.IS_WASM) return .wasm_simd128_v4;
     return if (isa_dispatch.activeIsa() == .avx2) .avx2_v8 else .sse2_v4;
 }
 
@@ -567,7 +570,7 @@ fn SimdKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
 }
 
 const V2Kernels = SimdKernels(4, 2);
-const Avx2Kernels = SimdKernels(8, 4);
+const Avx2Kernels = if (platform.IS_WASM) V2Kernels else SimdKernels(8, 4);
 
 const F32BinFn = *const fn ([*]u8, [*]const u8, [*]const u8, usize, VcolBinOp, bool, f32) void;
 const F32MulAddFn = *const fn ([*]u8, [*]const u8, [*]const u8, usize) void;
@@ -576,12 +579,12 @@ const I32BinFn = *const fn ([*]u8, [*]const u8, [*]const u8, usize, VcolBinOp, b
 const I32DivFn = *const fn ([*]u8, [*]const u8, [*]const u8, usize, bool, i32) DivResult;
 const F64AddFn = *const fn ([*]u8, [*]const u8, [*]const u8, usize, bool, f64) void;
 
-const PAIR_F32_BIN = isa_dispatch.DualIsaKernelPair(F32BinFn){ .v2 = &V2Kernels.runF32Bin, .avx2 = &Avx2Kernels.runF32Bin };
-const PAIR_F32_MUL_ADD = isa_dispatch.DualIsaKernelPair(F32MulAddFn){ .v2 = &V2Kernels.runF32MulAdd, .avx2 = &Avx2Kernels.runF32MulAdd };
-const PAIR_F32_SCALE_ADD = isa_dispatch.DualIsaKernelPair(F32ScaleAddFn){ .v2 = &V2Kernels.runF32ScaleAdd, .avx2 = &Avx2Kernels.runF32ScaleAdd };
-const PAIR_I32_BIN = isa_dispatch.DualIsaKernelPair(I32BinFn){ .v2 = &V2Kernels.runI32Bin, .avx2 = &Avx2Kernels.runI32Bin };
-const PAIR_I32_DIV = isa_dispatch.DualIsaKernelPair(I32DivFn){ .v2 = &V2Kernels.runI32Div, .avx2 = &Avx2Kernels.runI32Div };
-const PAIR_F64_ADD = isa_dispatch.DualIsaKernelPair(F64AddFn){ .v2 = &V2Kernels.runF64Add, .avx2 = &Avx2Kernels.runF64Add };
+const PAIR_F32_BIN = isa_dispatch.DualIsaKernelPair(F32BinFn){ .v2 = &V2Kernels.runF32Bin, .avx2 = if (platform.IS_WASM) null else &Avx2Kernels.runF32Bin };
+const PAIR_F32_MUL_ADD = isa_dispatch.DualIsaKernelPair(F32MulAddFn){ .v2 = &V2Kernels.runF32MulAdd, .avx2 = if (platform.IS_WASM) null else &Avx2Kernels.runF32MulAdd };
+const PAIR_F32_SCALE_ADD = isa_dispatch.DualIsaKernelPair(F32ScaleAddFn){ .v2 = &V2Kernels.runF32ScaleAdd, .avx2 = if (platform.IS_WASM) null else &Avx2Kernels.runF32ScaleAdd };
+const PAIR_I32_BIN = isa_dispatch.DualIsaKernelPair(I32BinFn){ .v2 = &V2Kernels.runI32Bin, .avx2 = if (platform.IS_WASM) null else &Avx2Kernels.runI32Bin };
+const PAIR_I32_DIV = isa_dispatch.DualIsaKernelPair(I32DivFn){ .v2 = &V2Kernels.runI32Div, .avx2 = if (platform.IS_WASM) null else &Avx2Kernels.runI32Div };
+const PAIR_F64_ADD = isa_dispatch.DualIsaKernelPair(F64AddFn){ .v2 = &V2Kernels.runF64Add, .avx2 = if (platform.IS_WASM) null else &Avx2Kernels.runF64Add };
 
 // ============================================================================
 // Column Resolution, Aliasing Check, and AoS Synchronization
@@ -656,7 +659,7 @@ fn syncSoaFieldToAos(dst_f: ResolvedField, rows: usize, elem_size: usize) void {
 }
 
 /// Direct tier-selectable kernel execution (used by `execSimdOp` with `activeSimdTier()` AND
-/// by `tests-simd.zig` to verify bit-exact 3-way parity across Scalar, SSE2 4-wide, and AVX2 8-wide).
+/// by `tests-simd.zig` to verify bit-exact parity across Scalar, SSE2/Wasm SIMD128 4-wide, and AVX2 8-wide).
 pub fn dispatchVcolKernel(
     op_e: Op,
     tier: SimdExecTier,
@@ -691,6 +694,24 @@ pub fn dispatchVcolKernel(
             .vcol_mul_i32 => runI32BinScalar(dst_f.ptr, dst_f.stride, a_f.ptr, a_f.stride, b_f.ptr, b_f.stride, exec_rows, .mul, has_scalar, scalar_i32),
             .vcol_div_i32 => return runI32DivScalar(dst_f.ptr, dst_f.stride, a_f.ptr, a_f.stride, b_f.ptr, b_f.stride, exec_rows, has_scalar, scalar_i32),
             .vcol_add_f64 => runF64AddScalar(dst_f.ptr, dst_f.stride, a_f.ptr, a_f.stride, b_f.ptr, b_f.stride, exec_rows, has_scalar, scalar_f64),
+            else => unreachable,
+        }
+        return .{};
+    }
+
+    if (comptime platform.IS_WASM) {
+        switch (op_e) {
+            .vcol_add_f32 => V2Kernels.runF32Bin(dst_f.ptr, a_f.ptr, b_f.ptr, exec_rows, .add, has_scalar, scalar_f32),
+            .vcol_sub_f32 => V2Kernels.runF32Bin(dst_f.ptr, a_f.ptr, b_f.ptr, exec_rows, .sub, has_scalar, scalar_f32),
+            .vcol_mul_f32 => V2Kernels.runF32Bin(dst_f.ptr, a_f.ptr, b_f.ptr, exec_rows, .mul, has_scalar, scalar_f32),
+            .vcol_div_f32 => V2Kernels.runF32Bin(dst_f.ptr, a_f.ptr, b_f.ptr, exec_rows, .div, has_scalar, scalar_f32),
+            .vcol_mul_add_f32 => V2Kernels.runF32MulAdd(dst_f.ptr, a_f.ptr, b_f.ptr, exec_rows),
+            .vcol_scale_add_f32 => V2Kernels.runF32ScaleAdd(dst_f.ptr, a_f.ptr, b_f.ptr, exec_rows, scalar_f32),
+            .vcol_add_i32 => V2Kernels.runI32Bin(dst_f.ptr, a_f.ptr, b_f.ptr, exec_rows, .add, has_scalar, scalar_i32),
+            .vcol_sub_i32 => V2Kernels.runI32Bin(dst_f.ptr, a_f.ptr, b_f.ptr, exec_rows, .sub, has_scalar, scalar_i32),
+            .vcol_mul_i32 => V2Kernels.runI32Bin(dst_f.ptr, a_f.ptr, b_f.ptr, exec_rows, .mul, has_scalar, scalar_i32),
+            .vcol_div_i32 => return V2Kernels.runI32Div(dst_f.ptr, a_f.ptr, b_f.ptr, exec_rows, has_scalar, scalar_i32),
+            .vcol_add_f64 => V2Kernels.runF64Add(dst_f.ptr, a_f.ptr, b_f.ptr, exec_rows, has_scalar, scalar_f64),
             else => unreachable,
         }
         return .{};

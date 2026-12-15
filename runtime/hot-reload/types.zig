@@ -352,6 +352,8 @@ pub const SlotDescriptor = struct {
     bc_module_owned: ?*OwnedBcModule = null,
     bc_fn_id: [32]u8 = [_]u8{0} ** 32,
     bc_fn_idx: u32 = 0,
+    /// Active `__indirect_function_table` slot index (`0` = none) on `wasm32-web`.
+    web_table_slot: u32 = 0,
     active_frames: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     retired_epoch: u64 = 0,
     retired: bool = false,
@@ -376,6 +378,73 @@ pub const SlotDescriptor = struct {
         }
         allocator.destroy(self);
         return unloaded_dll;
+    }
+};
+
+/// Free-list allocator managing retired `u32` `__indirect_function_table` slots on `wasm32-web`.
+/// Returns `INVALID_SLOT` (`0xFFFF_FFFF`) when empty so JS `WebTableSlotManager` executes `table.grow(1)`
+/// without overlapping static compiled function table indices.
+pub const WebTableSlotAllocator = struct {
+    pub const INVALID_SLOT: u32 = 0xFFFF_FFFF;
+
+    lock: SpinLock = .{},
+    free_list: std.ArrayListUnmanaged(u32) = .empty,
+    retired_list: std.ArrayListUnmanaged(u32) = .empty,
+
+    pub fn deinit(self: *WebTableSlotAllocator, allocator: std.mem.Allocator) void {
+        self.lock.lock();
+        defer self.lock.unlock();
+        self.free_list.deinit(allocator);
+        self.retired_list.deinit(allocator);
+    }
+
+    pub fn allocSlot(self: *WebTableSlotAllocator) u32 {
+        self.lock.lock();
+        defer self.lock.unlock();
+        return self.free_list.pop() orelse INVALID_SLOT;
+    }
+
+    pub fn freeSlot(self: *WebTableSlotAllocator, allocator: std.mem.Allocator, slot: u32) bool {
+        if (slot == 0 or slot == INVALID_SLOT) return false;
+        self.lock.lock();
+        defer self.lock.unlock();
+        for (self.free_list.items) |existing| {
+            if (existing == slot) return true;
+        }
+        self.free_list.append(allocator, slot) catch return false;
+        return true;
+    }
+
+    pub fn retireSlot(self: *WebTableSlotAllocator, allocator: std.mem.Allocator, slot: u32) bool {
+        if (slot == 0 or slot == INVALID_SLOT) return false;
+        self.lock.lock();
+        defer self.lock.unlock();
+        for (self.retired_list.items) |existing| {
+            if (existing == slot) return true;
+        }
+        self.retired_list.append(allocator, slot) catch return false;
+        return true;
+    }
+
+    /// Moves all retired slots into the free-list for reuse and returns the count reclaimed.
+    pub fn reclaimRetiredSlots(self: *WebTableSlotAllocator, allocator: std.mem.Allocator) u32 {
+        self.lock.lock();
+        defer self.lock.unlock();
+        var reclaimed: u32 = 0;
+        while (self.retired_list.pop()) |slot| {
+            var dup = false;
+            for (self.free_list.items) |existing| {
+                if (existing == slot) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                self.free_list.append(allocator, slot) catch continue;
+            }
+            reclaimed += 1;
+        }
+        return reclaimed;
     }
 };
 

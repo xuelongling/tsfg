@@ -247,6 +247,9 @@ pub export fn tsfg_engine_stage_batch_reload(
         },
         TSFG_HOT_RELOAD_TIER_NATIVE => blk: {
             if (desc.dll_path) |dp| {
+                if (comptime platform.IS_WASM) {
+                    return TSFG_HOT_RELOAD_ERR_VERIFY;
+                }
                 const dll_path = std.mem.span(dp);
                 if (dll_path.len == 0) return TSFG_HOT_RELOAD_ERR_INVALID_ARG;
                 const dll_sha = optCStrSlice(desc.dll_sha256);

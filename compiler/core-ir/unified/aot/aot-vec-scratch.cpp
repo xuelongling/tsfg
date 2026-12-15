@@ -11,7 +11,7 @@ namespace {
 
 BoxedVal emitTakeExcVal(FnLowerer &fl) {
   auto &mb = fl.mb;
-  if (mb.isWin64) {
+  if (mb.useSret) {
     mb.callVoid("tsfg_rt_take_exc", {fl.tmpValBuf, fl.engArg});
     return mb.loadTsfgVal(fl.tmpValBuf);
   }
@@ -20,7 +20,7 @@ BoxedVal emitTakeExcVal(FnLowerer &fl) {
 
 void emitRestoreExcVal(FnLowerer &fl, BoxedVal v) {
   auto &mb = fl.mb;
-  if (mb.isWin64) {
+  if (mb.useSret) {
     mb.storeTsfgVal(fl.tmpValBuf, v);
     mb.callVoid("tsfg_rt_throw", {fl.engArg, fl.tmpValBuf});
   } else {

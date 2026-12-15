@@ -549,7 +549,7 @@ BoxedVal FnLowerer::lowerMapOpExpr(const HirExpr *e) {
     BoxedVal k = lowerExpr(e->args[0].get());
     if (e->op == "get") {
       auto mPtr = mb.payToPtr(loadSlot(mSlot).pay);
-      if (mb.isWin64) {
+      if (mb.useSret) {
         mb.storeTsfgVal(tmpValBuf2, k);
         mb.callVoid("tsfg_rt_map_get", {tmpValBuf, engArg, mPtr, tmpValBuf2});
         emitCheckTrapOrExc();
@@ -564,7 +564,7 @@ BoxedVal FnLowerer::lowerMapOpExpr(const HirExpr *e) {
       const char *sym = (e->op == "has") ? "tsfg_rt_map_has" : "tsfg_rt_map_delete";
       auto mPtr = mb.payToPtr(loadSlot(mSlot).pay);
       mlir::Value r32;
-      if (mb.isWin64) {
+      if (mb.useSret) {
         mb.storeTsfgVal(tmpValBuf2, k);
         r32 = mb.callRet(sym, mb.i32Ty, {engArg, mPtr, tmpValBuf2});
       } else {
@@ -579,7 +579,7 @@ BoxedVal FnLowerer::lowerMapOpExpr(const HirExpr *e) {
     BoxedVal v = lowerExpr(e->args[1].get());
     auto mPtr = mb.payToPtr(loadSlot(mSlot).pay);
     k = loadSlot(kSlot);
-    if (mb.isWin64) {
+    if (mb.useSret) {
       mb.storeTsfgVal(tmpValBuf, k);
       mb.storeTsfgVal(tmpValBuf2, v);
       mb.callVoid("tsfg_rt_map_set", {engArg, mPtr, tmpValBuf, tmpValBuf2});
@@ -656,7 +656,7 @@ BoxedVal FnLowerer::lowerSetOpExpr(const HirExpr *e) {
     BoxedVal v = lowerExpr(e->args[0].get());
     auto sPtr = mb.payToPtr(loadSlot(sSlot).pay);
     if (e->op == "add") {
-      if (mb.isWin64) {
+      if (mb.useSret) {
         mb.storeTsfgVal(tmpValBuf, v);
         mb.callVoid("tsfg_rt_set_add", {engArg, sPtr, tmpValBuf});
       } else {
@@ -668,7 +668,7 @@ BoxedVal FnLowerer::lowerSetOpExpr(const HirExpr *e) {
     }
     const char *sym = (e->op == "has") ? "tsfg_rt_set_has" : "tsfg_rt_set_delete";
     mlir::Value r32;
-    if (mb.isWin64) {
+    if (mb.useSret) {
       mb.storeTsfgVal(tmpValBuf, v);
       r32 = mb.callRet(sym, mb.i32Ty, {engArg, sPtr, tmpValBuf});
     } else {

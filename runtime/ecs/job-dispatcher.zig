@@ -49,9 +49,9 @@ pub const HostJobDispatcher = struct {
     max_worker_slots: usize,
     worker_scratch_bytes: usize,
     worker_arenas: []ValueArena,
-    total_dispatches: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    total_dispatches: @import("../tsfg-platform.zig").AtomicU64 = @import("../tsfg-platform.zig").AtomicU64.init(0),
     in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    invalid_slot_rejections: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    invalid_slot_rejections: @import("../tsfg-platform.zig").AtomicU64 = @import("../tsfg-platform.zig").AtomicU64.init(0),
     worker_active: [MAX_WORKER_SLOTS]std.atomic.Value(u32) =
         [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** MAX_WORKER_SLOTS,
 

@@ -22,6 +22,7 @@ import { fail, succeed } from "./build-report.mjs";
 import { executeIntakeLedgerTarget, executeUpgradeReviewTarget, runFrontendTarget, validateGoSourceOptions } from "./build-source-control.mjs";
 import { verifyRuntimeClosure } from "./build-tool-closure.mjs";
 import { toolchainClosureDigest, windowsToolchain } from "./build-toolchain.mjs";
+import { buildWeb } from "./build-web.mjs";
 import { buildWindows } from "./build-windows.mjs";
 
 export async function runBuildCommand(arguments_, command, sourceTarget, runtimeClosure, reportPath) {
@@ -95,14 +96,17 @@ export async function runBuildCommand(arguments_, command, sourceTarget, runtime
       const workspaceState = inspectProductWorkspace(options, true, command);
       if (!runtimeClosure) throw new Error("locked runtime closure is unavailable");
       const networkCanary = await verifyOfflineBoundary();
-      const result = options.get("--target") === "windows-x86_64-msvc"
+      const target = options.get("--target");
+      const result = target === "windows-x86_64-msvc"
         ? await buildWindows(options, runtimeClosure, workspaceState, networkCanary)
-        : await buildLinux(
-        options,
-        runtimeClosure,
-        workspaceState,
-        networkCanary,
-        );
+        : target === "wasm32-web"
+          ? await buildWeb(options, runtimeClosure, workspaceState, networkCanary)
+          : await buildLinux(
+            options,
+            runtimeClosure,
+            workspaceState,
+            networkCanary,
+          );
       publication = result.publication;
       result.networkCanaries = {
         before: networkCanary,

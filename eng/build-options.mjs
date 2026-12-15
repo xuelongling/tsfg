@@ -46,9 +46,13 @@ export function parseOptions(arguments_, allowed, flags = new Set()) {
   return options;
 }
 
+export const TIER1_TARGETS = ["linux-x86_64-gnu", "windows-x86_64-msvc", "wasm32-web"];
+export const WEB_THREADING_MODES = ["auto", "single", "shared"];
+export const WEB_FIXTURES = ["browser-isolated", "browser-unisolated", "minigame"];
+
 export function parseBuildOptions(arguments_) {
   return parseOptions(arguments_, new Set([
-    "--dev", "--target", "--profile", "--simd-dispatch", "--workspace", "--out", "--report", "--source-target", "--intake-plan", "--intake-consumption", "--upgrade-plan", "--generation", "--program-core", "--core", "--core-command-role", "--mlir-build-phase",
+    "--dev", "--target", "--profile", "--simd-dispatch", "--web-threading", "--workspace", "--out", "--report", "--source-target", "--intake-plan", "--intake-consumption", "--upgrade-plan", "--generation", "--program-core", "--core", "--core-command-role", "--mlir-build-phase",
   ]), new Set(["--dev"]));
 }
 
@@ -86,11 +90,11 @@ export function validateSmokeOptions(options, command, requireInput = false) {
     );
   }
   if (
-    !["linux-x86_64-gnu", "windows-x86_64-msvc"].includes(target) ||
+    !TIER1_TARGETS.includes(target) ||
     !["debug", "release"].includes(profile)
   ) {
     throw new ConfigurationError(
-      `R00 ${command} supports only declared Linux and Windows debug/release targets`,
+      `${command} supports only declared Tier 1 Linux, Windows, and wasm32-web debug/release targets`,
     );
   }
   if (command === "build" && options.get("--source-target") === "mlir-core") validateMlirConfiguration(options);
@@ -106,8 +110,16 @@ export function validateSmokeOptions(options, command, requireInput = false) {
     throw new ConfigurationError("Core build phase requires build --source-target mlir-core", "mlir-configuration");
   payloadOptions(options);
   const cpuFixture = options.get("--cpu-fixture");
-  if (cpuFixture && (command !== "test" || cpuFixture !== "x86-64-v2")) {
-    throw new ConfigurationError("--cpu-fixture supports only x86-64-v2 on test");
+  if (cpuFixture && (command !== "test" || target === "wasm32-web" || cpuFixture !== "x86-64-v2")) {
+    throw new ConfigurationError("--cpu-fixture supports only x86-64-v2 on native x86_64 test");
+  }
+  const webFixture = options.get("--web-fixture");
+  if (webFixture !== undefined) {
+    if (command !== "test" || target !== "wasm32-web" || !WEB_FIXTURES.includes(webFixture)) {
+      throw new ConfigurationError(
+        "--web-fixture supports only browser-isolated, browser-unisolated, or minigame on test --target wasm32-web",
+      );
+    }
   }
   validateAmbientBuildPolicy();
 }
@@ -119,10 +131,10 @@ export function validateCompatibilityOptions(options) {
       "compatibility test requires --target, --compatibility-baseline, and --compatibility-candidate",
     );
   }
-  if (!["linux-x86_64-gnu", "windows-x86_64-msvc"].includes(target)) {
-    throw new ConfigurationError("R00 compatibility test supports only declared Linux and Windows targets");
+  if (!TIER1_TARGETS.includes(target)) {
+    throw new ConfigurationError("compatibility test supports only declared Tier 1 targets");
   }
-  for (const incompatible of ["--profile", "--simd-dispatch", "--cpu-fixture", "--out"]) {
+  for (const incompatible of ["--profile", "--simd-dispatch", "--cpu-fixture", "--web-threading", "--web-fixture", "--out"]) {
     if (options.has(incompatible)) {
       throw new ConfigurationError(`${incompatible} is not valid for a compatibility artifact test`);
     }
@@ -138,21 +150,49 @@ export function validatePackageRuntimeOptions(options) {
     );
   }
   if (
-    !["linux-x86_64-gnu", "windows-x86_64-msvc"].includes(target) ||
+    !TIER1_TARGETS.includes(target) ||
     !["debug", "release"].includes(profile)
   ) {
     throw new ConfigurationError(
-      "R00 package runtime test supports only declared Linux and Windows debug/release targets",
+      "package runtime test supports only declared Tier 1 debug/release targets",
     );
   }
-  const incompatible = ["--dev", "--out", "--simd-dispatch", "--cpu-fixture"]
-    .find((option) => options.has(option));
+  const incompatibleList = ["--dev", "--out", "--simd-dispatch", "--cpu-fixture", "--web-threading"];
+  if (target !== "wasm32-web") incompatibleList.push("--web-fixture");
+  const incompatible = incompatibleList.find((option) => options.has(option));
   if (incompatible) {
     throw new ConfigurationError(`${incompatible} is not valid for package runtime test`);
+  }
+  const webFixture = options.get("--web-fixture");
+  if (webFixture !== undefined && !WEB_FIXTURES.includes(webFixture)) {
+    throw new ConfigurationError(
+      "--web-fixture supports only browser-isolated, browser-unisolated, or minigame",
+    );
   }
 }
 
 export function payloadOptions(options) {
+  const target = options.get("--target");
+  if (target === "wasm32-web") {
+    const simdDispatch = options.get("--simd-dispatch");
+    if (simdDispatch !== undefined && simdDispatch !== "baseline-only") {
+      throw new ConfigurationError(
+        "--simd-dispatch for wasm32-web must be baseline-only",
+      );
+    }
+    const webThreading = options.get("--web-threading") ?? "auto";
+    if (!WEB_THREADING_MODES.includes(webThreading)) {
+      throw new ConfigurationError(
+        "--web-threading must be auto, single, or shared",
+      );
+    }
+    return { simdDispatch: "baseline-only", webThreading };
+  }
+  if (options.has("--web-threading")) {
+    throw new ConfigurationError(
+      "--web-threading is only valid for --target wasm32-web",
+    );
+  }
   const simdDispatch = options.get("--simd-dispatch") ?? "runtime-detected";
   if (!["runtime-detected", "baseline-only"].includes(simdDispatch)) {
     throw new ConfigurationError(

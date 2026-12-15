@@ -13,6 +13,9 @@ const compile_run = @import("cmd-compile-run.zig");
 const pkg_mod = @import("pkg-manager.zig");
 const aot_profile = @import("aot-profile.zig");
 
+pub const WASM32_WEB_TARGET = "wasm32-web";
+pub const WASM32_WEB_TRIPLE = "wasm32-unknown-unknown";
+
 pub const AotArtifact = struct {
     allocator: std.mem.Allocator,
     target: []u8,
@@ -24,6 +27,7 @@ pub const AotArtifact = struct {
     out_path: []u8,
     obj_path: []u8,
     pdb_path: ?[]u8 = null,
+    debug_symbols_path: ?[]u8 = null,
     bytecode: []u8 = &.{},
     tmeta: []u8 = &.{},
     aot_meta: []u8 = &.{},
@@ -38,6 +42,7 @@ pub const AotArtifact = struct {
         self.allocator.free(self.out_path);
         self.allocator.free(self.obj_path);
         if (self.pdb_path) |p| self.allocator.free(p);
+        if (self.debug_symbols_path) |p| self.allocator.free(p);
         if (self.bytecode.len > 0) self.allocator.free(self.bytecode);
         if (self.tmeta.len > 0) self.allocator.free(self.tmeta);
         if (self.aot_meta.len > 0) self.allocator.free(self.aot_meta);
@@ -52,8 +57,9 @@ pub const AotCompileParams = struct {
     virtual_source: ?[]const u8 = null,
     virtual_path: []const u8 = "/src/main.ts",
     target: []const u8 = rt.platform.TARGET_NAME,
+    web_threading: []const u8 = "auto",
     entry: []const u8 = "main",
-    mode: []const u8 = "exe", // exe | dll | so | obj | hot-dll | hot-so
+    mode: []const u8 = "exe", // exe | dll | so | obj | hot-dll | hot-so | wasm | hot-wasm
     profile: []const u8 = "release",
     fast_dev: bool = false,
     emit_pdb: bool = true,
@@ -67,11 +73,19 @@ pub const AotCompileParams = struct {
 };
 
 pub fn targetToTriple(target: []const u8) []const u8 {
+    if (std.mem.eql(u8, target, WASM32_WEB_TARGET)) return WASM32_WEB_TRIPLE;
     if (std.mem.eql(u8, target, "linux-x86_64-gnu")) return "x86_64-unknown-linux-gnu";
     return "x86_64-pc-windows-msvc";
 }
 
 pub fn effectiveAotMode(target: []const u8, mode: []const u8) []const u8 {
+    if (std.mem.eql(u8, target, WASM32_WEB_TARGET)) {
+        if (std.mem.eql(u8, mode, "obj")) return "obj";
+        if (std.mem.eql(u8, mode, "hot-dll") or std.mem.eql(u8, mode, "hot-so") or std.mem.eql(u8, mode, "hot-wasm")) {
+            return "hot-wasm";
+        }
+        return "wasm";
+    }
     const is_linux_target = std.mem.eql(u8, target, "linux-x86_64-gnu");
     if (is_linux_target and std.mem.eql(u8, mode, "dll")) return "so";
     if (is_linux_target and std.mem.eql(u8, mode, "hot-dll")) return "hot-so";
@@ -81,8 +95,12 @@ pub fn effectiveAotMode(target: []const u8, mode: []const u8) []const u8 {
 }
 
 pub fn aotOutputExt(target: []const u8, mode: []const u8) []const u8 {
-    const is_linux_target = std.mem.eql(u8, target, "linux-x86_64-gnu");
     const eff = effectiveAotMode(target, mode);
+    if (std.mem.eql(u8, target, WASM32_WEB_TARGET)) {
+        if (std.mem.eql(u8, eff, "obj")) return "o";
+        return "wasm";
+    }
+    const is_linux_target = std.mem.eql(u8, target, "linux-x86_64-gnu");
     if (std.mem.eql(u8, eff, "obj")) return if (is_linux_target) "o" else "obj";
     if (std.mem.eql(u8, eff, "hot-dll") or std.mem.eql(u8, eff, "dll")) return "dll";
     if (std.mem.eql(u8, eff, "hot-so") or std.mem.eql(u8, eff, "so")) return "so";
@@ -97,9 +115,10 @@ pub fn buildCoreIrEmitFlags(
     isa: ?[]const u8,
     emit_also_bytecode: bool,
 ) u32 {
+    const is_wasm_target = std.mem.eql(u8, target, WASM32_WEB_TARGET);
     const eff_mode = effectiveAotMode(target, mode);
     const is_obj_only = std.mem.eql(u8, eff_mode, "obj");
-    const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so");
+    const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so") or std.mem.eql(u8, eff_mode, "hot-wasm");
     const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
     const resolved_profile = aot_profile.resolveProfileString(profile, fast_dev);
 
@@ -113,14 +132,17 @@ pub fn buildCoreIrEmitFlags(
             emit_flags |= core_mod.EmitFlags.AOT_ENTRY_DLL;
         }
     }
-    if (isa) |isa_s| {
-        if (std.mem.eql(u8, isa_s, "avx2")) emit_flags |= core_mod.EmitFlags.ISA_AVX2;
+    if (!is_wasm_target) {
+        if (isa) |isa_s| {
+            if (std.mem.eql(u8, isa_s, "avx2")) emit_flags |= core_mod.EmitFlags.ISA_AVX2;
+        }
     }
     return emit_flags;
 }
 
 pub const LinkCoreOutputParams = struct {
     target: []const u8 = rt.platform.TARGET_NAME,
+    web_threading: []const u8 = "auto",
     mode: []const u8 = "exe",
     profile: []const u8 = "release",
     fast_dev: bool = false,
@@ -135,7 +157,7 @@ pub const LinkCoreOutputParams = struct {
     mlir_llvm_codegen_ns: u64 = 0,
 };
 
-/// Link an already-emitted `core_mod.CompileOutput` into its native target artifact without
+/// Link an already-emitted `core_mod.CompileOutput` into its target artifact without
 /// re-running the TypeScript frontend or Core IR verification.
 pub fn linkAotFromCoreOutput(
     allocator: std.mem.Allocator,
@@ -145,11 +167,12 @@ pub fn linkAotFromCoreOutput(
     params: LinkCoreOutputParams,
 ) !AotArtifact {
     const t_link_total = std.Io.Timestamp.now(io, .awake);
+    const is_wasm_target = std.mem.eql(u8, params.target, WASM32_WEB_TARGET);
     const is_linux_target = std.mem.eql(u8, params.target, "linux-x86_64-gnu");
     const triple = targetToTriple(params.target);
     const eff_mode = effectiveAotMode(params.target, params.mode);
     const is_obj_only = std.mem.eql(u8, eff_mode, "obj");
-    const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so");
+    const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so") or std.mem.eql(u8, eff_mode, "hot-wasm");
     const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
 
     if (core_out.status != 0 or core_out.aot_obj.len == 0) {
@@ -176,7 +199,7 @@ pub fn linkAotFromCoreOutput(
         break :blk if (std.mem.endsWith(u8, base, ".ts")) base[0 .. base.len - 3] else base;
     };
 
-    const obj_ext = if (is_linux_target) "o" else "obj";
+    const obj_ext = if (is_linux_target or is_wasm_target) "o" else "obj";
     const ir_obj_path = if (is_obj_only and params.out_path != null)
         try ju.resolvePathAlloc(allocator, io, params.out_path.?)
     else
@@ -198,6 +221,7 @@ pub fn linkAotFromCoreOutput(
             .out_path = try allocator.dupe(u8, ir_obj_path),
             .obj_path = ir_obj_path,
             .pdb_path = null,
+            .debug_symbols_path = null,
             .bytecode = if (core_out.bytecode.len > 0) try allocator.dupe(u8, core_out.bytecode) else &.{},
             .tmeta = if (core_out.tmeta.len > 0) try allocator.dupe(u8, core_out.tmeta) else &.{},
             .aot_meta = if (core_out.aot_meta.len > 0) try allocator.dupe(u8, core_out.aot_meta) else &.{},
@@ -211,17 +235,28 @@ pub fn linkAotFromCoreOutput(
         };
     }
 
-    const entry_obj_path = try std.fmt.allocPrint(allocator, "{s}/{s}_entry.{s}", .{ work_dir, stem, obj_ext });
-    defer allocator.free(entry_obj_path);
-    if (core_out.aot_entry_obj.len == 0) {
+    var entry_obj_path: ?[]u8 = null;
+    defer if (entry_obj_path) |ep| {
+        std.Io.Dir.cwd().deleteFile(io, ep) catch {};
+        allocator.free(ep);
+    };
+    if (core_out.aot_entry_obj.len > 0) {
+        const ep = try std.fmt.allocPrint(allocator, "{s}/{s}_entry.{s}", .{ work_dir, stem, obj_ext });
+        errdefer allocator.free(ep);
+        try ju.writeFileBytes(io, ep, core_out.aot_entry_obj);
+        entry_obj_path = ep;
+    } else if (!is_wasm_target) {
         try ju.writeStderr(io, "tsfgc aot: libtsfg_core_ir did not emit native AOT entry object (ensure N5 tsfg_core_ir library is loaded)\n");
         return error.MissingAotEntryObject;
     }
-    try ju.writeFileBytes(io, entry_obj_path, core_out.aot_entry_obj);
-    defer std.Io.Dir.cwd().deleteFile(io, entry_obj_path) catch {};
 
     const out_path = if (params.out_path) |op|
         try ju.resolvePathAlloc(allocator, io, op)
+    else if (is_wasm_target)
+        if (is_hot)
+            try std.fmt.allocPrint(allocator, "{s}/{s}.patch.wasm", .{ work_dir, stem })
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}.wasm", .{ work_dir, stem })
     else if (is_linux_target)
         if (is_shared)
             try std.fmt.allocPrint(allocator, "{s}/lib{s}.so", .{ work_dir, stem })
@@ -237,9 +272,33 @@ pub fn linkAotFromCoreOutput(
     const t_link = std.Io.Timestamp.now(io, .awake);
     var pdb_path: ?[]u8 = null;
     errdefer if (pdb_path) |p| allocator.free(p);
+    var debug_symbols_path: ?[]u8 = null;
+    errdefer if (debug_symbols_path) |p| allocator.free(p);
 
-    if (is_linux_target) {
-        try linkLinuxElf(allocator, io, sdk, ir_obj_path, entry_obj_path, out_path, is_shared, is_hot, params.fast_dev, params.profile);
+    if (is_wasm_target) {
+        const want_debug_split = params.emit_pdb and !params.fast_dev;
+        if (want_debug_split) {
+            debug_symbols_path = try std.fmt.allocPrint(allocator, "{s}.debug", .{out_path});
+        }
+        try linkWasm32(
+            allocator,
+            io,
+            sdk,
+            ir_obj_path,
+            entry_obj_path,
+            out_path,
+            debug_symbols_path,
+            is_hot,
+            params.web_threading,
+        );
+        if (debug_symbols_path) |dp| {
+            if (!ju.fileExists(io, dp)) {
+                allocator.free(dp);
+                debug_symbols_path = null;
+            }
+        }
+    } else if (is_linux_target) {
+        try linkLinuxElf(allocator, io, sdk, ir_obj_path, entry_obj_path.?, out_path, is_shared, is_hot, params.fast_dev, params.profile);
     } else {
         const want_pdb = params.emit_pdb and !params.fast_dev;
         if (want_pdb) {
@@ -250,7 +309,7 @@ pub fn linkAotFromCoreOutput(
             io,
             sdk,
             ir_obj_path,
-            entry_obj_path,
+            entry_obj_path.?,
             out_path,
             pdb_path,
             core_out.aot_meta,
@@ -279,6 +338,7 @@ pub fn linkAotFromCoreOutput(
         .out_path = out_path,
         .obj_path = ir_obj_path,
         .pdb_path = pdb_path,
+        .debug_symbols_path = debug_symbols_path,
         .bytecode = if (core_out.bytecode.len > 0) try allocator.dupe(u8, core_out.bytecode) else &.{},
         .tmeta = if (core_out.tmeta.len > 0) try allocator.dupe(u8, core_out.tmeta) else &.{},
         .aot_meta = if (core_out.aot_meta.len > 0) try allocator.dupe(u8, core_out.aot_meta) else &.{},
@@ -394,6 +454,7 @@ pub fn compileAotArtifact(
 
     var art = try linkAotFromCoreOutput(allocator, io, sdk, &core_out, .{
         .target = params.target,
+        .web_threading = params.web_threading,
         .mode = params.mode,
         .profile = params.profile,
         .fast_dev = params.fast_dev,
@@ -408,6 +469,109 @@ pub fn compileAotArtifact(
     });
     art.timings.total_ns = ju.elapsedNs(t_total, io);
     return art;
+}
+
+fn linkWasm32(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    ir_obj_path: []const u8,
+    entry_obj_path: ?[]const u8,
+    out_path: []const u8,
+    debug_symbols_path: ?[]const u8,
+    is_hot: bool,
+    web_threading: []const u8,
+) !void {
+    const wasm_ld = try sdk.resolveWasmLdExeAlloc();
+    defer allocator.free(wasm_ld);
+
+    const is_shared_mem = std.mem.eql(u8, web_threading, "shared");
+    const rt_lib = if (is_hot) null else try sdk.resolveRuntimeStaticLibAlloc(WASM32_WEB_TARGET);
+    defer if (rt_lib) |p| allocator.free(p);
+
+    const raw_wasm_path = if (debug_symbols_path != null)
+        try std.fmt.allocPrint(allocator, "{s}.raw.tmp", .{out_path})
+    else
+        try allocator.dupe(u8, out_path);
+    defer {
+        if (debug_symbols_path != null) {
+            std.Io.Dir.cwd().deleteFile(io, raw_wasm_path) catch {};
+        }
+        allocator.free(raw_wasm_path);
+    }
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.append(allocator, wasm_ld);
+    try argv.append(allocator, "--threads=1");
+    if (is_hot) {
+        try argv.appendSlice(allocator, &.{
+            "--experimental-pic",
+            "-shared",
+            "--export-dynamic",
+        });
+        if (is_shared_mem) {
+            try argv.appendSlice(allocator, &.{
+                "--shared-memory",
+                "--max-memory=67108864",
+            });
+        }
+    } else {
+        try argv.appendSlice(allocator, &.{
+            "--no-entry",
+            "--export-dynamic",
+            "--export-table",
+            "--growable-table",
+            "--gc-sections",
+            "--initial-memory=2097152",
+        });
+        if (is_shared_mem) {
+            try argv.appendSlice(allocator, &.{
+                "--import-memory",
+                "--export-memory",
+                "--shared-memory",
+                "--max-memory=67108864",
+            });
+        }
+    }
+    if (entry_obj_path) |ep| try argv.append(allocator, ep);
+    try argv.append(allocator, ir_obj_path);
+    if (rt_lib) |rl| try argv.append(allocator, rl);
+    try argv.appendSlice(allocator, &.{ "-o", raw_wasm_path });
+
+    var cap = try ju.runProcessCapture(allocator, io, argv.items, null, null);
+    defer cap.deinit(allocator);
+    if (cap.exit_code != 0) {
+        try ju.writeStderr(io, "tsfgc aot wasm-ld failed:\n");
+        try ju.writeStderr(io, if (cap.stderr.len > 0) cap.stderr else cap.stdout);
+        try ju.writeStderr(io, "\n");
+        return error.LinkerFailed;
+    }
+
+    if (debug_symbols_path) |dbg_path| {
+        const objcopy = try sdk.resolveLlvmObjcopyExeAlloc();
+        defer allocator.free(objcopy);
+
+        const keep_argv = [_][]const u8{ objcopy, "--only-keep-debug", raw_wasm_path, dbg_path };
+        var keep_cap = try ju.runProcessCapture(allocator, io, &keep_argv, null, null);
+        defer keep_cap.deinit(allocator);
+        if (keep_cap.exit_code != 0) {
+            try ju.writeStderr(io, "tsfgc aot llvm-objcopy --only-keep-debug failed:\n");
+            try ju.writeStderr(io, if (keep_cap.stderr.len > 0) keep_cap.stderr else keep_cap.stdout);
+            try ju.writeStderr(io, "\n");
+            return error.LinkerFailed;
+        }
+
+        const strip_argv = [_][]const u8{ objcopy, "--strip-debug", raw_wasm_path, out_path };
+        var strip_cap = try ju.runProcessCapture(allocator, io, &strip_argv, null, null);
+        defer strip_cap.deinit(allocator);
+        if (strip_cap.exit_code != 0) {
+            try ju.writeStderr(io, "tsfgc aot llvm-objcopy --strip-debug failed:\n");
+            try ju.writeStderr(io, if (strip_cap.stderr.len > 0) strip_cap.stderr else strip_cap.stdout);
+            try ju.writeStderr(io, "\n");
+            return error.LinkerFailed;
+        }
+    }
 }
 
 fn linkWindowsPe(
@@ -753,6 +917,7 @@ pub fn runAotCommand(
     var art = compileAotArtifact(allocator, io, sdk, &fe, &bridge, .{
         .ts_file = abs_input,
         .target = opts.target,
+        .web_threading = opts.web_threading,
         .entry = opts.entry,
         .mode = if (opts.run) "exe" else opts.mode,
         .profile = opts.profile,
@@ -771,8 +936,9 @@ pub fn runAotCommand(
         try ju.writeFileBytes(io, bc_path.?, art.bytecode);
     }
 
-    const can_run_native = (rt.platform.IS_LINUX and std.mem.eql(u8, art.target, "linux-x86_64-gnu")) or
-        (!rt.platform.IS_LINUX and !std.mem.eql(u8, art.target, "linux-x86_64-gnu"));
+    const is_wasm_target = std.mem.eql(u8, art.target, WASM32_WEB_TARGET);
+    const can_run_native = !is_wasm_target and ((rt.platform.IS_LINUX and std.mem.eql(u8, art.target, "linux-x86_64-gnu")) or
+        (!rt.platform.IS_LINUX and !std.mem.eql(u8, art.target, "linux-x86_64-gnu")));
     if (opts.run and can_run_native) {
         var meta = try compile_run.parseTmetaExports(allocator, if (art.aot_meta.len > 0) art.aot_meta else art.tmeta, opts.entry);
         defer meta.deinit();
@@ -868,6 +1034,10 @@ pub fn runAotCommand(
     try ju.appendJsonString(&out, allocator, art.profile);
     try out.appendSlice(allocator, ",\"aotProfile\":");
     try ju.appendJsonString(&out, allocator, art.aot_profile);
+    if (is_wasm_target) {
+        try out.appendSlice(allocator, ",\"webThreading\":");
+        try ju.appendJsonString(&out, allocator, opts.web_threading);
+    }
     if (art.fast_dev) try out.appendSlice(allocator, ",\"fastDevLink\":true");
     try out.appendSlice(allocator, ",\"outPath\":");
     try ju.appendJsonString(&out, allocator, art.out_path);
@@ -875,6 +1045,10 @@ pub fn runAotCommand(
     try ju.appendJsonString(&out, allocator, art.obj_path);
     try out.appendSlice(allocator, ",\"pdbPath\":");
     if (art.pdb_path) |pp| try ju.appendJsonString(&out, allocator, pp) else try out.appendSlice(allocator, "null");
+    if (art.debug_symbols_path) |dp| {
+        try out.appendSlice(allocator, ",\"debugSymbolsPath\":");
+        try ju.appendJsonString(&out, allocator, dp);
+    }
     if (bc_path) |bp| {
         try out.appendSlice(allocator, ",\"bytecodePath\":");
         try ju.appendJsonString(&out, allocator, bp);

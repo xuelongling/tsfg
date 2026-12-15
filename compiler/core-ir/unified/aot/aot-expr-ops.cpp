@@ -453,7 +453,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       }
                   mlir::Value targetPtr = mb.payToPtr(recv.pay);
         const char *getSym = isSpanType(recvBaseTy) ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
-        if (mb.isWin64) {
+        if (mb.useSret) {
           mb.callVoid(getSym, {tmpValBuf, engArg, targetPtr, idx32});
           emitCheckTrapOrExc();
           return mb.loadTsfgVal(tmpValBuf);
@@ -524,7 +524,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       BoxedVal oldV;
       {
         const char *getSym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
-        if (mb.isWin64) {
+        if (mb.useSret) {
           mb.callVoid(getSym, {tmpValBuf, engArg, mb.payToPtr(recv.pay), idx32Read});
           emitCheckTrapOrExc();
           oldV = mb.loadTsfgVal(tmpValBuf);
@@ -551,7 +551,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
         auto idx32W = mb.payToI32(idx.pay);
         {
           const char *setSym = isSp ? "tsfg_rt_span_set" : "tsfg_rt_array_set";
-          if (mb.isWin64) {
+          if (mb.useSret) {
             mb.storeTsfgVal(tmpValBuf, rhs);
             mb.callVoid(setSym, {engArg, mb.payToPtr(recv.pay), idx32W, tmpValBuf});
           } else {
@@ -575,7 +575,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       BoxedVal oldV;
       {
         const char *getSym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
-        if (mb.isWin64) {
+        if (mb.useSret) {
           mb.callVoid(getSym, {tmpValBuf, engArg, mb.payToPtr(recv.pay), idx32Read});
           emitCheckTrapOrExc();
           oldV = mb.loadTsfgVal(tmpValBuf);
@@ -600,7 +600,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     auto idx32 = mb.payToI32(idx.pay);
               mlir::Value targetPtr = mb.payToPtr(recv.pay);
       const char *setSym = isSp ? "tsfg_rt_span_set" : "tsfg_rt_array_set";
-      if (mb.isWin64) {
+      if (mb.useSret) {
         mb.storeTsfgVal(tmpValBuf, rv);
         mb.callVoid(setSym, {engArg, targetPtr, idx32, tmpValBuf});
       } else {
@@ -678,7 +678,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
                                   : mb.cNullPtr();
         mb.storeTsfgVal(tmpValBuf, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
         mb.callRet("tsfg_rt_call_host_fn", mb.i32Ty,
-                   {engArg, namePtr, mb.cI64(nameLen), argsPtr, mb.cI32(argc), tmpValBuf});
+                   {engArg, namePtr, mb.cUsize(nameLen), argsPtr, mb.cI32(argc), tmpValBuf});
         emitCheckTrapOrExc();
         return mb.loadTsfgVal(tmpValBuf);
       }

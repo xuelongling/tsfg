@@ -90,6 +90,9 @@ bool writeSidecarJson(llvm::StringRef metaPath, const llvm::json::Value &val, st
 }
 
 std::string normalizeTargetTripleArg(llvm::StringRef arg) {
+  if (arg == "wasm32-web" || arg == "wasm32-unknown-unknown" || arg.starts_with("wasm32")) {
+    return "wasm32-unknown-unknown";
+  }
   if (arg == "linux-x86_64-gnu" || arg == "x86_64-unknown-linux-gnu") {
     return "x86_64-unknown-linux-gnu";
   }
@@ -136,6 +139,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   std::string entryKind = "exe";
   std::string targetTriple = "x86_64-pc-windows-msvc";
   std::string targetIsa = "x86-64-v2";
+  bool isaExplicit = false;
   std::string runtimeAbiStr = "tsfg_rt";
   std::string outPath;
   std::string outMetaPath;
@@ -231,18 +235,20 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       targetTriple = normalizeTargetTripleArg(argv[++i]);
     } else if (arg.starts_with("--isa=")) {
       llvm::StringRef v = arg.drop_front(6);
-      if (v == "x86-64-v2" || v == "v2" || v == "baseline") targetIsa = "x86-64-v2";
-      else if (v == "avx2") targetIsa = "avx2";
+      if (v == "x86-64-v2" || v == "v2" || v == "baseline") { targetIsa = "x86-64-v2"; isaExplicit = true; }
+      else if (v == "avx2") { targetIsa = "avx2"; isaExplicit = true; }
+      else if (v == "simd128" || v == "wasm-simd128" || v == "baseline-only") { targetIsa = "simd128"; isaExplicit = true; }
       else {
-        llvm::errs() << "[tsfg-unified-cli] unsupported --isa value: " << v << " (expected x86-64-v2|avx2)\n";
+        llvm::errs() << "[tsfg-unified-cli] unsupported --isa value: " << v << " (expected x86-64-v2|avx2|simd128|baseline-only)\n";
         return 2;
       }
     } else if (arg == "--isa" && i + 1 < argc) {
       llvm::StringRef v(argv[++i]);
-      if (v == "x86-64-v2" || v == "v2" || v == "baseline") targetIsa = "x86-64-v2";
-      else if (v == "avx2") targetIsa = "avx2";
+      if (v == "x86-64-v2" || v == "v2" || v == "baseline") { targetIsa = "x86-64-v2"; isaExplicit = true; }
+      else if (v == "avx2") { targetIsa = "avx2"; isaExplicit = true; }
+      else if (v == "simd128" || v == "wasm-simd128" || v == "baseline-only") { targetIsa = "simd128"; isaExplicit = true; }
       else {
-        llvm::errs() << "[tsfg-unified-cli] unsupported --isa value: " << v << " (expected x86-64-v2|avx2)\n";
+        llvm::errs() << "[tsfg-unified-cli] unsupported --isa value: " << v << " (expected x86-64-v2|avx2|simd128|baseline-only)\n";
         return 2;
       }
     } else if (arg.starts_with("--runtime-abi=")) {
@@ -336,6 +342,10 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       llvm::errs() << "[tsfg-unified-cli] unknown option: " << arg << '\n';
       return 2;
     }
+  }
+
+  if (targetTriple.rfind("wasm32", 0) == 0 && !isaExplicit) {
+    targetIsa = "simd128";
   }
 
   if (emitMode == "aot-obj") emitMode = "obj";

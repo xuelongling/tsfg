@@ -3,17 +3,26 @@
 //! Bit-for-bit identical to `compiler/tsfg-identity.mjs`.
 const std = @import("std");
 
-pub const SCHEMA_ABI = "sha256:c76b7024c285e6482ca0f994b35a6eaf6349642117380bfbd6f010788109ad0d";
-pub const SCHEMA_TMETA = "sha256:bb6e538c55fb7662299b30bacf88d5a54d397cc2365c65fbed0028dd85819116";
+pub const SCHEMA_ABI = "sha256:088d91144553f5020f5f4bd9c403d93032e0a06f9575a9506f9414442c368cb6";
+pub const SCHEMA_TMETA = "sha256:1817464a51afeb5e31c3797aa173ab8522df1cd3d8f1ad2154e4a977f304dc43";
 pub const SCHEMA_CORE_IR_EXCHANGE = "sha256:f62ad55e4b8879de91097bb1a4824f076e165d1278c9a0cf1f1cf0e668c19f5c";
-pub const SCHEMA_NATIVE_PATCH = "sha256:4e8c2022da5ecd5e8f32eaa59b0fe4169395d85c7580cd540d9618e0dcdfd5e5";
+pub const SCHEMA_NATIVE_PATCH = "sha256:c0acbe3725f4bb6642e9766e877e25b8427fe8122d6372c437229306326ff02c";
+pub const SCHEMA_PACKAGE = "sha256:db4e173973710c978d1039f0f65f82fa2a1f2bf0c6beca56975f57b4847a30e7";
 pub const SCHEMA_MODULE_RELOAD = "sha256:21005e9dabd89e08a350f18c820f4991bc3d768a6d8cf6b4f5e8b71551883eed";
 pub const SCHEMA_COMPILER_SERVICE = "sha256:5bae069488b608e440de05c6b1f67590f38c13e3d66a8b355eaa7cc5377c3f0f";
-pub const CURRENT_CONTRACT_SET_ID = "sha256:ed9504c175588ef95b3fa8748fc698528ea12174739217d64bc9842d2aff4a49";
+pub const CURRENT_CONTRACT_SET_ID = "sha256:33367c52e571bc2b8c78fbaf917a6c6e93addb1e51f546cecb83fa65b0b45426";
 
 pub const TARGET_NAME = "windows-x86_64-msvc";
 pub const TARGET_TRIPLE = "x86_64-pc-windows-msvc";
+pub const WINDOWS_X64_TARGET = "windows-x86_64-msvc";
+pub const WINDOWS_X64_TRIPLE = "x86_64-pc-windows-msvc";
 pub const WINDOWS_X64_DATALAYOUT = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+pub const LINUX_X64_TARGET = "linux-x86_64-gnu";
+pub const LINUX_X64_TRIPLE = "x86_64-unknown-linux-gnu";
+pub const LINUX_X64_DATALAYOUT = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
+pub const WASM32_WEB_TARGET = "wasm32-web";
+pub const WASM32_WEB_TRIPLE = "wasm32-unknown-unknown";
+pub const WASM32_WEB_DATALAYOUT = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
 
 pub const DigestText = [71]u8;
 

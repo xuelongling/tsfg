@@ -209,6 +209,7 @@ pub fn tryHandleLine(
     line: []const u8,
     out: *std.ArrayListUnmanaged(u8),
 ) !bool {
+    if (comptime @import("../tsfg-platform.zig").IS_WASM) return false;
     const parsed = std.json.parseFromSlice(BatchServeReq, allocator, line, .{ .ignore_unknown_fields = true }) catch return false;
     defer parsed.deinit();
     const req = parsed.value;

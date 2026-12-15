@@ -55,7 +55,7 @@ void FnLowerer::emitStoreToLValue(const HirExpr *lhs, BoxedVal v) {
       const char *setSym = (lhs->receiver && isSpanType(stripNullish(lhs->receiver->type)))
                                ? "tsfg_rt_span_set"
                                : "tsfg_rt_array_set";
-      if (mb.isWin64) {
+      if (mb.useSret) {
         mb.storeTsfgVal(tmpValBuf, v);
         mb.callVoid(setSym, {engArg, mb.payToPtr(recv.pay), idx32, tmpValBuf});
       } else {
@@ -163,7 +163,7 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     BoxedVal v = lowerExpr(s.expr.get());
     if (isTerminated()) return;
     {
-      if (mb.isWin64) {
+      if (mb.useSret) {
         mb.storeTsfgVal(tmpValBuf, v);
         mb.callVoid("tsfg_rt_throw", {engArg, tmpValBuf});
       } else {
@@ -328,7 +328,7 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     } else {
       mlir::Value targetPtr = mb.payToPtr(curIt.pay);
       const char *getSym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
-      if (mb.isWin64) {
+      if (mb.useSret) {
         mb.callVoid(getSym, {tmpValBuf, engArg, targetPtr, ci});
         emitCheckTrapOrExc();
         elemV = mb.loadTsfgVal(tmpValBuf);
@@ -450,7 +450,7 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     }
 
     auto emitTakeExc = [&]() -> BoxedVal {
-      if (mb.isWin64) {
+      if (mb.useSret) {
         mb.callVoid("tsfg_rt_take_exc", {tmpValBuf, engArg});
         return mb.loadTsfgVal(tmpValBuf);
       }
@@ -458,7 +458,7 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     };
     auto emitRestoreExc = [&](BoxedVal v) {
       {
-        if (mb.isWin64) {
+        if (mb.useSret) {
           mb.storeTsfgVal(tmpValBuf, v);
           mb.callVoid("tsfg_rt_throw", {engArg, tmpValBuf});
         } else {
@@ -668,7 +668,7 @@ bool FnLowerer::build() {
     mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(0), pPc);
     mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(0), pRes);
     mlir::LLVM::StoreOp::create(mb.b, loc(), frameMemPtr, pMem);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI64(static_cast<int64_t>(frameSlotCount) * 16), pLen);
+    mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cUsize(static_cast<int64_t>(frameSlotCount) * 16), pLen);
     mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cNullPtr(), pPrev);
     mb.callVoid("tsfg_rt_push_shadow_frame", {engArg, shadowFramePtr});
     mb.storeTsfgVal(outValPtr, {mb.cI16(TAG_UNDEF), mb.cI64(0)});

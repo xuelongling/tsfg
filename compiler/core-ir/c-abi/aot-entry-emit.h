@@ -27,7 +27,11 @@ struct AotEntryEmitOptions {
 // Ensure LLVM X86 TargetInfo/Target/TargetMC/AsmPrinter/AsmParser are initialized once safely.
 void ensureLlvmX86TargetsInitialized();
 
-// Emit native COFF `.obj` (Windows x64) or ELF64 `.o` (Linux x86_64) entry/shim object bytes
+// Ensure LLVM WebAssembly TargetInfo/Target/TargetMC/AsmPrinter/AsmParser are initialized once safely
+// when built with `TSFG_HAS_LLVM_WASM_TARGET` (no-op on x86-only SDK builds).
+void ensureLlvmWebAssemblyTargetsInitialized();
+
+// Emit native COFF `.obj` (Windows x64), ELF64 `.o` (Linux x86_64), or Wasm32 `.o` entry/shim object bytes
 // directly through LLVM IRBuilder + TargetMachine (zero C compiler subprocess or headers).
 bool emitNativeAotEntryObj(const HirProgram &prog, const AotEntryEmitOptions &opts,
                            std::vector<uint8_t> &outObjBytes, std::string &errorOut);

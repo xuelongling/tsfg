@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
-// Unified Windows x64 & Linux x86_64 AOT Driver Entry Module.
+// Unified Windows x64, Linux x86_64, & Wasm32-Web AOT Driver Entry Module.
 import { buildTimingsMs, compileTsFilesToHir, runCoreIrUnified } from '../ts-driver.mjs';
+import { WASM32_WEB_TARGET } from '../tsfg-identity.mjs';
 
 export {
   compileHirJsonToWindowsAotExe,
@@ -13,10 +14,24 @@ export {
   compileTsToLinuxAot,
   ensureLinuxTsfgRuntimeLib,
 } from './link-linux.mjs';
+export {
+  WASM32_COMMON_ISA_FLAGS,
+  WASM32_DEFAULT_MAX_MEMORY_BYTES,
+  WASM32_SHARED_ISA_FLAGS,
+  buildWasmAotFromLlvmIr,
+  buildWasmDylinkPatchFromLlvmIr,
+  compileIrOrCToWasmObj,
+  compileTsToWasmAot,
+  compressWasmBrotli,
+  getWasmBrotliParams,
+  linkWasmModule,
+  splitWasmDebugInfo,
+  writeWasmBrotliFile,
+} from './link-wasm.mjs';
 
 /**
- * Compile TypeScript directly to unified MLIR/LLVM/COFF-obj/Bytecode-v3/ABI/SPIR-V artifacts
- * via `tsfg-frontend.exe --tsfg-hir-v1` -> `tsfg-core-ir.exe --tsfg-unified-v1`.
+ * Compile TypeScript directly to unified MLIR/LLVM/COFF-obj/ELF-obj/Wasm32/Bytecode-v3/ABI/SPIR-V artifacts
+ * via `tsfg-frontend --tsfg-hir-v1` -> `tsfg-core-ir --tsfg-unified-v1`.
  */
 export function compileTsToUnifiedArtifacts(sourceText, opts = {}) {
   const totalStartNs = process.hrtime.bigint();
@@ -26,7 +41,9 @@ export function compileTsToUnifiedArtifacts(sourceText, opts = {}) {
   }
   const files = opts.files ?? [{ path: opts.filePath ?? '/src/main.ts', content: sourceText }];
   const { hir, hirJson, stageTimingsNs: hirStageNs } = compileTsFilesToHir(files, opts);
-  const target = opts.target ?? 'x86_64-pc-windows-msvc';
+  const rawTarget = opts.target ?? 'x86_64-pc-windows-msvc';
+  const isWasm32 = rawTarget === WASM32_WEB_TARGET.target || rawTarget.startsWith('wasm32');
+  const target = isWasm32 ? WASM32_WEB_TARGET.triple : rawTarget;
   const optFlag = (fastDevLink || opts.optLevel === 'O0' || opts.profile === 'debug') ? '--opt=O0' : '--opt=O2';
   const runtimeAbi = opts.runtimeAbi ?? 'tsfg_rt';
   const emitOnlyFnIds = Array.isArray(opts.emitOnlyFnIds)
@@ -35,7 +52,9 @@ export function compileTsToUnifiedArtifacts(sourceText, opts = {}) {
         ? opts.emitOnlyFnIds.split(',').map((s) => s.trim()).filter(Boolean)
         : []);
   const emitOnlyArgs = emitOnlyFnIds.length > 0 ? [`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`] : [];
-  const isaArgs = opts.isa ? [`--isa=${opts.isa}`] : [];
+  const isaArgs = isWasm32
+    ? ['--isa=simd128']
+    : (opts.isa ? [`--isa=${opts.isa}`] : []);
 
   const emit = (mode, extra = []) => runCoreIrUnified(
     hirJson,

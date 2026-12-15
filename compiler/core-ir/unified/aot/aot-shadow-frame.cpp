@@ -343,7 +343,7 @@ BoxedVal FnLowerer::emitStringIndexBoundsChecked(BoxedVal s, mlir::Value idx32) 
 }
 
 BoxedVal FnLowerer::emitGlobalGet(uint32_t slot) {
-          if (mb.isWin64) {
+          if (mb.useSret) {
       mb.callVoid("tsfg_rt_global_get", {tmpValBuf, engArg, mb.cI32(slot)});
       FnLowerer::emitCheckTrapOrExc();
       return mb.loadTsfgVal(tmpValBuf);
@@ -354,7 +354,7 @@ BoxedVal FnLowerer::emitGlobalGet(uint32_t slot) {
 }
 
 void FnLowerer::emitGlobalSet(uint32_t slot, BoxedVal v) {
-          if (mb.isWin64) {
+          if (mb.useSret) {
       mb.storeTsfgVal(tmpValBuf, v);
       mb.callVoid("tsfg_rt_global_set", {engArg, mb.cI32(slot), tmpValBuf});
     } else {
@@ -581,7 +581,7 @@ BoxedVal FnLowerer::emitContainerGetVal(BoxedVal c, mlir::Value idx32, llvm::Str
   if (isScratchSpanType(baseTy)) return lowerScratchSpanGet(*this, c, {mb.cI16(TAG_I32), mb.i32ToPay(idx32)});
   bool isSp = isSpanType(baseTy);
           const char *sym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
-    if (mb.isWin64) {
+    if (mb.useSret) {
       mb.callVoid(sym, {tmpValBuf, engArg, mb.payToPtr(c.pay), idx32});
       FnLowerer::emitCheckTrapOrExc();
       return mb.loadTsfgVal(tmpValBuf);
@@ -592,7 +592,7 @@ BoxedVal FnLowerer::emitContainerGetVal(BoxedVal c, mlir::Value idx32, llvm::Str
 }
 
 void FnLowerer::emitArraySetSlot(const LocalSlot &arrSlot, mlir::Value idx32, BoxedVal v) {
-          if (mb.isWin64) {
+          if (mb.useSret) {
       mb.storeTsfgVal(tmpValBuf, v);
       auto arrPtr = mb.payToPtr(loadSlot(arrSlot).pay);
       mb.callVoid("tsfg_rt_array_set", {engArg, arrPtr, idx32, tmpValBuf});
@@ -607,7 +607,7 @@ void FnLowerer::emitArraySetSlot(const LocalSlot &arrSlot, mlir::Value idx32, Bo
 
 mlir::Value FnLowerer::emitArrayPushSlot(const LocalSlot &arrSlot, BoxedVal v) {
   mlir::Value newLen;
-          if (mb.isWin64) {
+          if (mb.useSret) {
       mb.storeTsfgVal(tmpValBuf, v);
       auto arrPtr = mb.payToPtr(loadSlot(arrSlot).pay);
       newLen = mb.callRet("tsfg_rt_array_push", mb.i32Ty, {engArg, arrPtr, tmpValBuf});

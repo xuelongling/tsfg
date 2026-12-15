@@ -12,11 +12,13 @@ pub const FORCE_ISA_ENV = "TSFG_FORCE_ISA";
 pub const IsaTier = enum(u8) {
     x86_64_v2 = 0,
     avx2 = 1,
+    wasm_simd128 = 2,
 
     pub fn name(self: IsaTier) []const u8 {
         return switch (self) {
             .x86_64_v2 => "x86-64-v2",
             .avx2 => "avx2",
+            .wasm_simd128 => "wasm-simd128",
         };
     }
 
@@ -24,6 +26,7 @@ pub const IsaTier = enum(u8) {
         return switch (self) {
             .x86_64_v2 => "_v2",
             .avx2 => "_avx2",
+            .wasm_simd128 => "_simd128",
         };
     }
 };
@@ -36,7 +39,7 @@ pub const IsaProbeResult = struct {
     hw_avx2: bool = false,
     hw_avx2_usable: bool = false,
     forced_baseline: bool = false,
-    selected: IsaTier = .x86_64_v2,
+    selected: IsaTier = if (platform.IS_WASM) .wasm_simd128 else .x86_64_v2,
 };
 
 pub const ResolvedKernelSymbol = struct {
@@ -55,6 +58,7 @@ fn isForceBaselineValue(raw: []const u8) bool {
 
 /// Pure deterministic ISA selection policy (fail-closed: never selects AVX2 without hardware+OS support).
 pub fn selectIsaForEnv(hw_avx2_usable: bool, force_isa_env: ?[]const u8) IsaTier {
+    if (comptime platform.IS_WASM) return .wasm_simd128;
     if (force_isa_env) |env_val| {
         if (isForceBaselineValue(env_val)) return .x86_64_v2;
     }
@@ -62,7 +66,11 @@ pub fn selectIsaForEnv(hw_avx2_usable: bool, force_isa_env: ?[]const u8) IsaTier
 }
 
 /// Probe host CPUID + OS XGETBV YMM state and apply `TSFG_FORCE_ISA` policy.
+/// On `wasm32-web`, returns fixed-width `.wasm_simd128` at comptime with zero CPUID calls.
 pub fn probeHostIsa() IsaProbeResult {
+    if (comptime platform.IS_WASM) {
+        return .{ .selected = .wasm_simd128 };
+    }
     const hw = platform.probeX86Features();
     const usable = hw.supportsAvx2();
     var env_buf: [64]u8 = undefined;
@@ -86,14 +94,16 @@ var cached_isa_state = std.atomic.Value(u8).init(0);
 
 /// Refresh the cached process-wide active ISA tier (probes CPUID + XGETBV + `TSFG_FORCE_ISA`).
 pub fn refreshActiveIsa() IsaTier {
+    if (comptime platform.IS_WASM) return .wasm_simd128;
     const tier = probeHostIsa().selected;
     const enc: u8 = if (tier == .avx2) 2 else 1;
     cached_isa_state.store(enc, .release);
     return tier;
 }
 
-/// Return the startup-detected active ISA tier (`x86-64-v2` or `avx2`), cached atomically.
+/// Return the startup-detected active ISA tier (`x86-64-v2`, `avx2`, or comptime `wasm_simd128`).
 pub fn activeIsa() IsaTier {
+    if (comptime platform.IS_WASM) return .wasm_simd128;
     const cur = cached_isa_state.load(.acquire);
     if (cur == 1) return .x86_64_v2;
     if (cur == 2) return .avx2;

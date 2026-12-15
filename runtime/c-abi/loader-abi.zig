@@ -446,6 +446,7 @@ fn loadModuleExImpl(
     errdefer eng.cross_tier.unregisterModule(reg.module_id);
 
     const mh = try eng.allocator.create(TsfgModule);
+    errdefer eng.allocator.destroy(mh);
     mh.* = .{
         .kind = .vm_bytecode,
         .engine = eng,
@@ -455,6 +456,7 @@ fn loadModuleExImpl(
         .mod = mod_ptr,
         .inst = inst,
     };
+    try eng.loaded_modules.append(eng.allocator, mh);
     eng.loaded_module_count +|= 1;
     if ((flags & TSFG_LOAD_AUTO_INIT) != 0) {
         if (moduleRunInit(handle, mh) != 0) {
@@ -719,6 +721,12 @@ pub fn unloadModule(handle: ?*anyopaque, mod_handle: ?*anyopaque) void {
     const raw_m = mod_handle orelse return;
     const mh: *TsfgModule = @ptrCast(@alignCast(raw_m));
     eng.loaded_module_count -|= 1;
+    for (eng.loaded_modules.items, 0..) |item, idx| {
+        if (item == mh) {
+            _ = eng.loaded_modules.swapRemove(idx);
+            break;
+        }
+    }
 
     switch (mh.kind) {
         .vm_bytecode => {

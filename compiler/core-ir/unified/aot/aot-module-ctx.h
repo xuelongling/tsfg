@@ -53,13 +53,19 @@ struct MlirModuleBuilder {
 
   mlir::Type i1Ty, i8Ty, i16Ty, i32Ty, i64Ty, f32Ty, f64Ty, voidTy;
   mlir::LLVM::LLVMPointerType ptrTy;
-  mlir::LLVM::LLVMStructType tsfgValTy;     // { i16, i16, i32, i64 } = 16B
-  mlir::LLVM::LLVMStructType shadowFrameTy; // { i64, i32, i32, ptr, i64, ptr } = 40B
-  mlir::LLVM::LLVMStructType sysvPairTy;    // { i64, i64 } for Linux SysV 16B struct return
+  bool isWasm32;
   bool isWin64;
+  bool useSret;
+  uint32_t ptrBits;
+  mlir::Type usizeTy; // i32 on wasm32, i64 on x86_64
+  mlir::LLVM::LLVMStructType tsfgValTy;        // { i16, i16, i32, i64 } = 16B
+  mlir::LLVM::LLVMStructType shadowFrameTy;    // { i64, i32, i32, ptr, usizeTy, ptr } = 40B (x64) / 32B (wasm32)
+  mlir::LLVM::LLVMStructType rootFrameHeaderTy; // { i32, i32 } = 8B (wasm32 LinearShadowStack header)
+  mlir::LLVM::LLVMStructType sysvPairTy;       // { i64, i64 } for Linux SysV 16B struct return
 
   std::map<std::string, mlir::LLVM::LLVMFuncOp> externDecls;
   std::set<std::string> win64SretFns;
+  std::map<std::string, std::vector<unsigned>> wasmByvalParams;
   std::map<std::vector<uint16_t>, std::pair<std::string, uint32_t>> strGlobals;
   std::map<std::string, std::pair<std::string, uint32_t>> utf8Globals;
   std::map<std::string, std::string> fnSymById;
@@ -99,7 +105,8 @@ struct MlirModuleBuilder {
 
   mlir::LLVM::LLVMFuncOp declareExtern(llvm::StringRef name, mlir::Type retTy,
                                        llvm::ArrayRef<mlir::Type> paramTys,
-                                       bool markWin64Sret = false);
+                                       bool markSret = false,
+                                       llvm::ArrayRef<unsigned> wasmByvalArgIndices = {});
   void declareRuntimeSymbols();
   std::pair<std::string, uint32_t> internUtf16Global(const std::vector<uint16_t> &units);
   std::pair<std::string, uint32_t> internUtf8Global(llvm::StringRef text);
@@ -108,6 +115,7 @@ struct MlirModuleBuilder {
   mlir::Value cI16(int64_t v) { return mlir::arith::ConstantIntOp::create(b, loc, v, 16); }
   mlir::Value cI32(int64_t v) { return mlir::arith::ConstantIntOp::create(b, loc, v, 32); }
   mlir::Value cI64(int64_t v) { return mlir::arith::ConstantIntOp::create(b, loc, v, 64); }
+  mlir::Value cUsize(int64_t v) { return isWasm32 ? cI32(v) : cI64(v); }
   mlir::Value cNullPtr() { return mlir::LLVM::ZeroOp::create(b, loc, ptrTy); }
 
   mlir::Value callVoid(llvm::StringRef sym, mlir::ValueRange args);
@@ -123,8 +131,20 @@ struct MlirModuleBuilder {
   mlir::Value payToI32(mlir::Value pay) { return mlir::arith::TruncIOp::create(b, loc, i32Ty, pay); }
   mlir::Value i32ToPay(mlir::Value v) { return mlir::arith::ExtUIOp::create(b, loc, i64Ty, v); }
   mlir::Value boolToPay(mlir::Value v) { return mlir::arith::ExtUIOp::create(b, loc, i64Ty, v); }
-  mlir::Value ptrToPay(mlir::Value p) { return mlir::LLVM::PtrToIntOp::create(b, loc, i64Ty, p); }
-  mlir::Value payToPtr(mlir::Value v) { return mlir::LLVM::IntToPtrOp::create(b, loc, ptrTy, v); }
+  mlir::Value ptrToPay(mlir::Value p) {
+    if (isWasm32) {
+      auto p32 = mlir::LLVM::PtrToIntOp::create(b, loc, i32Ty, p);
+      return mlir::arith::ExtUIOp::create(b, loc, i64Ty, p32.getResult());
+    }
+    return mlir::LLVM::PtrToIntOp::create(b, loc, i64Ty, p);
+  }
+  mlir::Value payToPtr(mlir::Value v) {
+    if (isWasm32) {
+      auto v32 = mlir::arith::TruncIOp::create(b, loc, i32Ty, v);
+      return mlir::LLVM::IntToPtrOp::create(b, loc, ptrTy, v32.getResult());
+    }
+    return mlir::LLVM::IntToPtrOp::create(b, loc, ptrTy, v);
+  }
 
   mlir::Value isGcPtrTag(mlir::Value tag);
   void emitTsfgRtStrEqHelper();

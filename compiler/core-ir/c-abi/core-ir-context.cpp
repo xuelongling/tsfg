@@ -14,6 +14,9 @@ namespace {
 std::string normalizeTriple(const char *raw) {
   if (!raw || raw[0] == '\0') return "x86_64-pc-windows-msvc";
   llvm::StringRef s(raw);
+  if (s == "wasm32-web" || s == "wasm32-unknown-unknown" || s.starts_with("wasm32")) {
+    return "wasm32-unknown-unknown";
+  }
   if (s == "linux-x86_64-gnu" || s == "x86_64-unknown-linux-gnu") {
     return "x86_64-unknown-linux-gnu";
   }
@@ -51,6 +54,7 @@ void parseEmitFilterDirectives(const char *raw,
 
 TsfgCoreIrContext::TsfgCoreIrContext() {
   tsfg::unified::cabi::ensureLlvmX86TargetsInitialized();
+  tsfg::unified::cabi::ensureLlvmWebAssemblyTargetsInitialized();
   tsfg::unified::registerUnifiedMlirDialects(dialectRegistry);
   tsfg::unified::registerUnifiedSpirvDialects(dialectRegistry);
 }
@@ -129,7 +133,8 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     }
   }
   const std::string targetTriple = normalizeTriple(opts.target_triple);
-  const std::string targetIsa = (flags & TSFG_EMIT_ISA_AVX2) ? "avx2" : "x86-64-v2";
+  const bool isWasm32 = (targetTriple.rfind("wasm32", 0) == 0);
+  const std::string targetIsa = isWasm32 ? "simd128" : ((flags & TSFG_EMIT_ISA_AVX2) ? "avx2" : "x86-64-v2");
 
   std::vector<std::string> emitOnly;
   std::vector<std::string> vmTierPrefixes;

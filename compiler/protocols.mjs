@@ -19,8 +19,8 @@ import {
 } from './tsfg-identity.mjs';
 
 const VALID_ROOT_KINDS = new Set(['derived_span', 'live_ref', 'nullable_ref', 'union_active_ref']);
-const VALID_TIER_ADAPTERS = new Set(['aot_to_vm_thunk', 'direct_c_abi', 'vm_trampoline']);
-const VALID_ARTIFACT_FORMATS = new Set(['coff-dll', 'coff-obj', 'elf-so', 'macho-dylib']);
+const VALID_TIER_ADAPTERS = new Set(['aot_to_vm_thunk', 'direct_c_abi', 'vm_trampoline', 'wasm_table_slot']);
+const VALID_ARTIFACT_FORMATS = new Set(['coff-dll', 'coff-obj', 'elf-so', 'macho-dylib', 'wasm-dylink', 'wasm-module']);
 const VALID_DIALECTS = new Set(['tsfg_core', 'tsfg_program', 'tsfg_query']);
 const VALID_RELOAD_PHASES = new Set(['begin', 'commit', 'rollback', 'stage', 'validate']);
 const VALID_MIGRATION_MODES = new Set(['explicit_transform', 'none', 'reset_state']);
@@ -276,8 +276,11 @@ export function emitNativePatch(spec) {
         roots,
       };
     }).sort((a, b) => a.pcOffset - b.pcOffset);
+    const defaultCc = (spec.target?.target === 'wasm32-web' || spec.target?.pointerBits === 32)
+      ? 'wasm32_c'
+      : 'win64_c';
     return {
-      abiCallConv: f.abiCallConv ?? 'win64_c',
+      abiCallConv: f.abiCallConv ?? defaultCc,
       captureLayoutHash: f.captureLayoutHash,
       effectHash: f.effectHash,
       entrySymbol: f.entrySymbol,
@@ -287,6 +290,14 @@ export function emitNativePatch(spec) {
       tierAdapter: f.tierAdapter,
     };
   }).sort((a, b) => a.functionId.localeCompare(b.functionId));
+
+  const rawTarget = spec.target ?? WINDOWS_X64_TARGET;
+  const target = {
+    llvmDataLayout: rawTarget.llvmDataLayout ?? rawTarget.dataLayout,
+    pointerBits: rawTarget.pointerBits,
+    target: rawTarget.target,
+    triple: rawTarget.triple,
+  };
 
   const payload = {
     abiHash: spec.abiHash,
@@ -302,7 +313,7 @@ export function emitNativePatch(spec) {
     moduleId: spec.moduleId,
     patchId: spec.patchId,
     staticSchemaHash: spec.staticSchemaHash,
-    target: spec.target ?? WINDOWS_X64_TARGET,
+    target,
   };
   return sealEnvelope('tsfg.native-patch', 1, payload);
 }

@@ -41,10 +41,10 @@ export function validateReproOptions(options) {
     );
   }
   if (
-    !["linux-x86_64-gnu", "windows-x86_64-msvc"].includes(target) ||
+    !["linux-x86_64-gnu", "windows-x86_64-msvc", "wasm32-web"].includes(target) ||
     !["debug", "release"].includes(profile)
   ) {
-    throw new ConfigurationError("R00 repro-check supports only declared Tier 1 targets and profiles");
+    throw new ConfigurationError("repro-check supports only declared Tier 1 targets and profiles");
   }
   return { producerA, producerB, profile, target };
 }
@@ -200,6 +200,7 @@ export async function reproCheck(options, runtime, workspaceState, networkCanary
     ],
     profile,
     productVersion: comparatorIdentity.productVersion,
+    ...(target === "wasm32-web" ? { reproducible: true } : {}),
     reproducibilitySetDigest: digest(canonicalize({ entries: first.compared, schemaVersion: "1" })),
     target,
   };

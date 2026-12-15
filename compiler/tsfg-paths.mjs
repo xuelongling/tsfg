@@ -163,12 +163,27 @@ export function resolveFrontendExe(overridePath) {
   ]);
 }
 
+function cachedTsfgToolsPath(...segments) {
+  const roots = [
+    process.env.TSFG_TOOLS_CACHE,
+    path.join(os.homedir(), '.cache', 'tsfg-tools'),
+  ].filter(Boolean);
+  for (const r of roots) {
+    const p = path.join(r, ...segments);
+    if (existsSync(p)) return p;
+  }
+  return null;
+}
+
 export function resolveCoreIrExe(overridePath) {
   const sdk = resolveSdkRoot();
   const buildRoot = process.env.TSFG_BUILD_ROOT ?? 'E:\\tsfg-build';
+  const exeName = process.platform === 'win32' ? 'tsfg-core-ir.exe' : 'tsfg-core-ir';
   return firstExisting([
     overridePath,
     process.env.TSFG_CORE_IR_EXE,
+    path.join(sdk, 'bin', exeName),
+    path.join(buildRoot, 'mlir-sdk', 'bin', exeName),
     path.join(sdk, 'bin', 'tsfg-core-ir.exe'),
     path.join(buildRoot, 'mlir-sdk', 'bin', 'tsfg-core-ir.exe'),
   ]);
@@ -176,13 +191,15 @@ export function resolveCoreIrExe(overridePath) {
 
 export function resolveZigExe(overridePath) {
   const sdk = resolveSdkRoot();
+  const exeName = process.platform === 'win32' ? 'zig.exe' : 'zig';
   return firstExisting([
     overridePath,
     process.env.TSFG_LOCKED_ZIG,
-    path.join(sdk, 'toolchain', 'zig', 'zig.exe'),
-    path.join(sdk, 'bin', 'zig.exe'),
-    findClosureSubpath(path.join('zig', 'zig.exe')),
-    'zig.exe',
+    cachedTsfgToolsPath('zig', exeName),
+    path.join(sdk, 'toolchain', 'zig', exeName),
+    path.join(sdk, 'bin', exeName),
+    findClosureSubpath(path.join('zig', exeName)),
+    exeName,
   ]);
 }
 
@@ -196,6 +213,54 @@ export function resolveClangClExe(overridePath) {
     path.join(sdk, 'bin', 'clang-cl.exe'),
     findClosureSubpath(path.join('llvm', 'bin', 'clang-cl.exe')),
     'clang-cl.exe',
+  ]);
+}
+
+export function resolveClangExe(overridePath) {
+  const sdk = resolveSdkRoot();
+  const exeName = process.platform === 'win32' ? 'clang.exe' : 'clang';
+  return firstExisting([
+    overridePath,
+    process.env.TSFG_CLANG,
+    process.env.TSFG_LOCKED_LLVM ? path.join(process.env.TSFG_LOCKED_LLVM, exeName) : null,
+    process.env.TSFG_LOCKED_LLVM ? path.join(process.env.TSFG_LOCKED_LLVM, 'bin', exeName) : null,
+    cachedTsfgToolsPath('llvm', 'bin', exeName),
+    path.join(sdk, 'toolchain', 'llvm', 'bin', exeName),
+    path.join(sdk, 'bin', exeName),
+    findClosureSubpath(path.join('llvm', 'bin', exeName)),
+    exeName,
+  ]);
+}
+
+export function resolveWasmLdExe(overridePath) {
+  const sdk = resolveSdkRoot();
+  const exeName = process.platform === 'win32' ? 'wasm-ld.exe' : 'wasm-ld';
+  return firstExisting([
+    overridePath,
+    process.env.TSFG_WASM_LD,
+    process.env.TSFG_LOCKED_LLVM ? path.join(process.env.TSFG_LOCKED_LLVM, exeName) : null,
+    process.env.TSFG_LOCKED_LLVM ? path.join(process.env.TSFG_LOCKED_LLVM, 'bin', exeName) : null,
+    cachedTsfgToolsPath('llvm', 'bin', exeName),
+    path.join(sdk, 'toolchain', 'llvm', 'bin', exeName),
+    path.join(sdk, 'bin', exeName),
+    findClosureSubpath(path.join('llvm', 'bin', exeName)),
+    exeName,
+  ]);
+}
+
+export function resolveLlvmObjcopyExe(overridePath) {
+  const sdk = resolveSdkRoot();
+  const exeName = process.platform === 'win32' ? 'llvm-objcopy.exe' : 'llvm-objcopy';
+  return firstExisting([
+    overridePath,
+    process.env.TSFG_LLVM_OBJCOPY,
+    process.env.TSFG_LOCKED_LLVM ? path.join(process.env.TSFG_LOCKED_LLVM, exeName) : null,
+    process.env.TSFG_LOCKED_LLVM ? path.join(process.env.TSFG_LOCKED_LLVM, 'bin', exeName) : null,
+    cachedTsfgToolsPath('llvm', 'bin', exeName),
+    path.join(sdk, 'toolchain', 'llvm', 'bin', exeName),
+    path.join(sdk, 'bin', exeName),
+    findClosureSubpath(path.join('llvm', 'bin', exeName)),
+    exeName,
   ]);
 }
 
@@ -223,6 +288,7 @@ export function resolveLlvmObjdumpExe(overridePath) {
     overridePath,
     process.env.TSFG_LLVM_OBJDUMP,
     process.env.TSFG_LOCKED_LLVM ? path.join(process.env.TSFG_LOCKED_LLVM, exeName) : null,
+    cachedTsfgToolsPath('llvm', 'bin', exeName),
     path.join(sdk, 'toolchain', 'llvm', 'bin', exeName),
     path.join(sdk, 'bin', exeName),
     findClosureSubpath(path.join('llvm', 'bin', exeName)),
@@ -275,12 +341,16 @@ export function resolveRuntimeLib(overridePath) {
 
 export function resolveNodeExe(overridePath) {
   const sdk = resolveSdkRoot();
+  const exeName = process.platform === 'win32' ? 'node.exe' : 'node';
   return firstExisting([
     overridePath,
     process.env.TSFG_LOCKED_NODE,
-    path.join(sdk, 'toolchain', 'node', 'node.exe'),
-    path.join(sdk, 'bin', 'node.exe'),
-    findClosureSubpath(path.join('node', 'node.exe')),
+    cachedTsfgToolsPath('node', 'bin', exeName),
+    cachedTsfgToolsPath('node', exeName),
+    path.join(sdk, 'toolchain', 'node', exeName),
+    path.join(sdk, 'toolchain', 'node', 'bin', exeName),
+    path.join(sdk, 'bin', exeName),
+    findClosureSubpath(path.join('node', exeName)),
     process.execPath,
   ]);
 }

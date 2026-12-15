@@ -214,7 +214,11 @@ pub fn reclaimRetired(self: *HotReloadRuntime) ReclaimStats {
                 false;
 
             if (!pinned_by_frame and !pinned_by_closure) {
+                const retired_web_slot = desc.web_table_slot;
                 const unloaded_dll = desc.destroyOwned(self.allocator, &self.rt.gc);
+                if (retired_web_slot != 0) {
+                    _ = self.web_table_slots.freeSlot(self.allocator, retired_web_slot);
+                }
                 _ = self.retired.swapRemove(i);
                 stats.reclaimed_descriptors += 1;
                 self.total_reclaimed += 1;

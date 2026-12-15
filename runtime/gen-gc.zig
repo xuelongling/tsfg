@@ -158,13 +158,66 @@ pub const CAotShadowFrame = extern struct {
 };
 
 comptime {
-    if (@sizeOf(CAotShadowFrame) != 40) @compileError("CAotShadowFrame must be 40 bytes on x86_64");
-    if (@offsetOf(CAotShadowFrame, "code_id") != 0) @compileError("CAotShadowFrame.code_id offset mismatch");
-    if (@offsetOf(CAotShadowFrame, "pc_offset") != 8) @compileError("CAotShadowFrame.pc_offset offset mismatch");
-    if (@offsetOf(CAotShadowFrame, "reserved") != 12) @compileError("CAotShadowFrame.reserved offset mismatch");
-    if (@offsetOf(CAotShadowFrame, "frame_mem") != 16) @compileError("CAotShadowFrame.frame_mem offset mismatch");
-    if (@offsetOf(CAotShadowFrame, "frame_len") != 24) @compileError("CAotShadowFrame.frame_len offset mismatch");
-    if (@offsetOf(CAotShadowFrame, "prev") != 32) @compileError("CAotShadowFrame.prev offset mismatch");
+    if (@sizeOf(usize) == 8) {
+        if (@sizeOf(CAotShadowFrame) != 40) @compileError("CAotShadowFrame must be 40 bytes on 64-bit");
+        if (@alignOf(CAotShadowFrame) != 8) @compileError("CAotShadowFrame align must be 8 bytes");
+        if (@offsetOf(CAotShadowFrame, "code_id") != 0) @compileError("CAotShadowFrame.code_id offset mismatch");
+        if (@offsetOf(CAotShadowFrame, "pc_offset") != 8) @compileError("CAotShadowFrame.pc_offset offset mismatch");
+        if (@offsetOf(CAotShadowFrame, "reserved") != 12) @compileError("CAotShadowFrame.reserved offset mismatch");
+        if (@offsetOf(CAotShadowFrame, "frame_mem") != 16) @compileError("CAotShadowFrame.frame_mem offset mismatch");
+        if (@offsetOf(CAotShadowFrame, "frame_len") != 24) @compileError("CAotShadowFrame.frame_len offset mismatch");
+        if (@offsetOf(CAotShadowFrame, "prev") != 32) @compileError("CAotShadowFrame.prev offset mismatch");
+    } else if (@sizeOf(usize) == 4) {
+        if (@sizeOf(CAotShadowFrame) != 32) @compileError("CAotShadowFrame must be 32 bytes on wasm32");
+        if (@alignOf(CAotShadowFrame) != 8) @compileError("CAotShadowFrame align must be 8 bytes on wasm32");
+        if (@offsetOf(CAotShadowFrame, "code_id") != 0) @compileError("CAotShadowFrame.code_id offset mismatch on wasm32");
+        if (@offsetOf(CAotShadowFrame, "pc_offset") != 8) @compileError("CAotShadowFrame.pc_offset offset mismatch on wasm32");
+        if (@offsetOf(CAotShadowFrame, "reserved") != 12) @compileError("CAotShadowFrame.reserved offset mismatch on wasm32");
+        if (@offsetOf(CAotShadowFrame, "frame_mem") != 16) @compileError("CAotShadowFrame.frame_mem offset mismatch on wasm32");
+        if (@offsetOf(CAotShadowFrame, "frame_len") != 20) @compileError("CAotShadowFrame.frame_len offset mismatch on wasm32");
+        if (@offsetOf(CAotShadowFrame, "prev") != 24) @compileError("CAotShadowFrame.prev offset mismatch on wasm32");
+    }
+}
+
+/// Compact wasm32 linear-memory explicit `LinearShadowStack` frame header (`docs/tsfg-web-platform.md` §4.1).
+/// Immediately followed in linear memory by `N` 32-bit managed object reference slots (`slots: [N]u32`).
+pub const RootFrameHeader = extern struct {
+    prev: u32 = 0,
+    descriptor_id: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(RootFrameHeader) != 8) @compileError("RootFrameHeader must be 8 bytes");
+    if (@alignOf(RootFrameHeader) != 4) @compileError("RootFrameHeader align must be 4 bytes");
+    if (@offsetOf(RootFrameHeader, "prev") != 0) @compileError("RootFrameHeader.prev offset must be 0");
+    if (@offsetOf(RootFrameHeader, "descriptor_id") != 4) @compileError("RootFrameHeader.descriptor_id offset must be 4");
+}
+
+pub const LinearShadowDescriptor = struct {
+    slot_count: u32 = 0,
+};
+
+/// Active global `LinearShadowStack` head (`u32` linear-memory pointer to `RootFrameHeader`)
+/// used by `tsfg_web_gc_shadow_push` / `tsfg_web_gc_shadow_pop` on `wasm32-web`.
+pub var global_gc_shadow_top: u32 = 0;
+
+pub fn pushGlobalLinearShadowFrame(frame_ptr: u32) void {
+    if (frame_ptr == 0) return;
+    const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, frame_ptr));
+    hdr.prev = global_gc_shadow_top;
+    global_gc_shadow_top = frame_ptr;
+}
+
+pub fn popGlobalLinearShadowFrame() void {
+    const top = global_gc_shadow_top;
+    if (top == 0) return;
+    const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, top));
+    global_gc_shadow_top = hdr.prev;
+    hdr.prev = 0;
+}
+
+pub fn getGlobalLinearShadowTop() u32 {
+    return global_gc_shadow_top;
 }
 
 /// External handle entry updated by GC whenever a young object relocates or an object is swept.
@@ -207,6 +260,10 @@ pub const GenGc = struct {
     root_frame_top: ?*RootFrame = null,
     aot_shadow_top: ?*AotShadowFrame = null,
     c_aot_shadow_top: ?*CAotShadowFrame = null,
+    /// Per-GC `LinearShadowStack` head (`u32` linear-memory pointer to `RootFrameHeader`).
+    gc_shadow_top: u32 = 0,
+    /// Optional static descriptor table mapping `RootFrameHeader.descriptor_id` -> slot count.
+    linear_shadow_descriptors: std.AutoHashMapUnmanaged(u32, LinearShadowDescriptor) = .empty,
     /// Temporary evacuation map during minor GC: old_ptr -> new_ptr
     forwarding: std.AutoHashMapUnmanaged(usize, *GcObject) = .empty,
     /// Registered handle tables / VM root providers
@@ -230,6 +287,7 @@ pub const GenGc = struct {
         self.old.deinit(self.allocator);
         self.remembered.deinit(self.allocator);
         self.gray_stack.deinit(self.allocator);
+        self.linear_shadow_descriptors.deinit(self.allocator);
         self.forwarding.deinit(self.allocator);
         self.handle_hooks.deinit(self.allocator);
         var sm_it = self.aot_stackmaps.valueIterator();
@@ -238,6 +296,26 @@ pub const GenGc = struct {
             list.deinit(self.allocator);
         }
         self.aot_stackmaps.deinit(self.allocator);
+    }
+
+    pub fn registerLinearShadowDescriptor(self: *GenGc, descriptor_id: u32, slot_count: u32) GcError!void {
+        self.linear_shadow_descriptors.put(self.allocator, descriptor_id, .{ .slot_count = slot_count }) catch
+            return error.OutOfMemory;
+    }
+
+    pub fn pushLinearShadowFrame(self: *GenGc, frame_ptr: u32) void {
+        if (frame_ptr == 0) return;
+        const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, frame_ptr));
+        hdr.prev = self.gc_shadow_top;
+        self.gc_shadow_top = frame_ptr;
+    }
+
+    pub fn popLinearShadowFrame(self: *GenGc) void {
+        const top = self.gc_shadow_top;
+        if (top == 0) return;
+        const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, top));
+        self.gc_shadow_top = hdr.prev;
+        hdr.prev = 0;
     }
 
     pub fn objectBytesFull(scalar_count: usize, edge_count: usize, byte_len: usize) usize {
@@ -388,6 +466,40 @@ pub const GenGc = struct {
         }
     }
 
+    fn visitLinearShadowChain(
+        self: *GenGc,
+        head_ptr: u32,
+        comptime updater: fn (*GenGc, *?*GcObject) GcError!void,
+        write_back: bool,
+    ) GcError!void {
+        if (head_ptr == 0) return;
+        // On 32-bit targets (wasm32), `RootFrameHeader` slots hold exact 32-bit linear-memory `*GcObject` pointers.
+        if (comptime @sizeOf(usize) != 4) return;
+        var cur_ptr = head_ptr;
+        var depth_guard: u32 = 0;
+        while (cur_ptr != 0 and depth_guard < 65536) : (depth_guard += 1) {
+            const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, cur_ptr));
+            const slot_count: u32 = if (self.linear_shadow_descriptors.get(hdr.descriptor_id)) |desc|
+                desc.slot_count
+            else if (hdr.descriptor_id <= 1024)
+                hdr.descriptor_id
+            else
+                return error.InvalidStackMap;
+
+            const slots_base: [*]u32 = @ptrFromInt(@as(usize, cur_ptr) + @sizeOf(RootFrameHeader));
+            for (0..slot_count) |si| {
+                const raw_slot = slots_base[si];
+                if (raw_slot == 0) continue;
+                var obj_ptr: ?*GcObject = @ptrFromInt(@as(usize, raw_slot));
+                try updater(self, &obj_ptr);
+                if (write_back) {
+                    slots_base[si] = if (obj_ptr) |p| @intCast(@intFromPtr(p)) else 0;
+                }
+            }
+            cur_ptr = hdr.prev;
+        }
+    }
+
     fn visitAotShadowFrames(
         self: *GenGc,
         comptime updater: fn (*GenGc, *?*GcObject) GcError!void,
@@ -427,6 +539,12 @@ pub const GenGc = struct {
             } else {
                 return error.InvalidStackMap;
             }
+        }
+
+        // 3. Wasm32 LinearShadowStack chains (instance-local & global `tsfg_web_gc_shadow_push` top)
+        try self.visitLinearShadowChain(self.gc_shadow_top, updater, write_back);
+        if (global_gc_shadow_top != 0 and global_gc_shadow_top != self.gc_shadow_top) {
+            try self.visitLinearShadowChain(global_gc_shadow_top, updater, write_back);
         }
     }
 
@@ -937,8 +1055,8 @@ pub const SafepointCoordinator = struct {
     stop_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     parked_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     in_barrier: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
-    safepoints_hit: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    epoch: @import("tsfg-platform.zig").AtomicU64 = @import("tsfg-platform.zig").AtomicU64.init(0),
+    safepoints_hit: @import("tsfg-platform.zig").AtomicU64 = @import("tsfg-platform.zig").AtomicU64.init(0),
 
     pub fn init(mutator_count: u32) SafepointCoordinator {
         return .{ .mutator_count = mutator_count };
