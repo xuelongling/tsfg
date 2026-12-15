@@ -43,9 +43,135 @@ pub fn strictDivF64(a: f64, b: f64) u64 {
     return canonF64(a / b);
 }
 
+/// Pure-software bit-exact IEEE-754 `fmod(a, b)` for `f64` with canonical quiet NaN
+/// (`0x7ff8000000000000`) and zero `libm` (`fmod`) dependency.
+pub fn detFmodF64(a: f64, b: f64) f64 {
+    @setFloatMode(.strict);
+    const raw_x: u64 = @bitCast(a);
+    const raw_y: u64 = @bitCast(b);
+    const sx: u64 = raw_x & 0x8000_0000_0000_0000;
+    var ux: u64 = raw_x & 0x7fff_ffff_ffff_ffff;
+    var uy: u64 = raw_y & 0x7fff_ffff_ffff_ffff;
+    var ex: i32 = @intCast(ux >> 52);
+    var ey: i32 = @intCast(uy >> 52);
+
+    // NaN / Inf dividend, zero divisor, or NaN divisor -> canonical quiet NaN
+    if (uy == 0 or ex == 0x7ff or (ey == 0x7ff and (uy & 0x000f_ffff_ffff_ffff) != 0)) {
+        return @bitCast(@as(u64, CANON_NAN_F64_BITS));
+    }
+    if (ux <= uy) {
+        if (ux == uy) return @bitCast(sx);
+        return a;
+    }
+
+    // Normalize significands to 53-bit integers with bit 52 set
+    if (ex == 0) {
+        const shift: u6 = @intCast(@clz(ux) - 11);
+        ux <<= shift;
+        ex = 1 - @as(i32, shift);
+    } else {
+        ux = (ux & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000;
+    }
+    if (ey == 0) {
+        const shift: u6 = @intCast(@clz(uy) - 11);
+        uy <<= shift;
+        ey = 1 - @as(i32, shift);
+    } else {
+        uy = (uy & 0x000f_ffff_ffff_ffff) | 0x0010_0000_0000_0000;
+    }
+
+    // Exact binary long division in integer arithmetic
+    while (ex > ey) : (ex -= 1) {
+        if (ux >= uy) {
+            ux -= uy;
+            if (ux == 0) return @bitCast(sx);
+        }
+        ux <<= 1;
+    }
+    if (ux >= uy) {
+        ux -= uy;
+        if (ux == 0) return @bitCast(sx);
+    }
+
+    // Re-normalize remainder
+    const lz: i32 = @intCast(@clz(ux));
+    const lshift: i32 = lz - 11;
+    if (lshift > 0) {
+        ux <<= @intCast(lshift);
+        ex -= lshift;
+    }
+    if (ex > 0) {
+        return @bitCast(sx | (@as(u64, @intCast(ex)) << 52) | (ux & 0x000f_ffff_ffff_ffff));
+    }
+    const rshift: i32 = 1 - ex;
+    if (rshift >= 53) return @bitCast(sx);
+    return @bitCast(sx | (ux >> @intCast(rshift)));
+}
+
+/// Pure-software bit-exact IEEE-754 `fmodf(a, b)` for `f32` with canonical quiet NaN
+/// (`0x7fc00000`) and zero `libm` (`fmodf`) dependency.
+pub fn detFmodF32(a: f32, b: f32) f32 {
+    @setFloatMode(.strict);
+    const raw_x: u32 = @bitCast(a);
+    const raw_y: u32 = @bitCast(b);
+    const sx: u32 = raw_x & 0x8000_0000;
+    var ux: u32 = raw_x & 0x7fff_ffff;
+    var uy: u32 = raw_y & 0x7fff_ffff;
+    var ex: i32 = @intCast(ux >> 23);
+    var ey: i32 = @intCast(uy >> 23);
+
+    if (uy == 0 or ex == 0xff or (ey == 0xff and (uy & 0x007f_ffff) != 0)) {
+        return @bitCast(@as(u32, CANON_NAN_F32_BITS));
+    }
+    if (ux <= uy) {
+        if (ux == uy) return @bitCast(sx);
+        return a;
+    }
+
+    if (ex == 0) {
+        const shift: u5 = @intCast(@clz(ux) - 8);
+        ux <<= shift;
+        ex = 1 - @as(i32, shift);
+    } else {
+        ux = (ux & 0x007f_ffff) | 0x0080_0000;
+    }
+    if (ey == 0) {
+        const shift: u5 = @intCast(@clz(uy) - 8);
+        uy <<= shift;
+        ey = 1 - @as(i32, shift);
+    } else {
+        uy = (uy & 0x007f_ffff) | 0x0080_0000;
+    }
+
+    while (ex > ey) : (ex -= 1) {
+        if (ux >= uy) {
+            ux -= uy;
+            if (ux == 0) return @bitCast(sx);
+        }
+        ux <<= 1;
+    }
+    if (ux >= uy) {
+        ux -= uy;
+        if (ux == 0) return @bitCast(sx);
+    }
+
+    const lz: i32 = @intCast(@clz(ux));
+    const lshift: i32 = lz - 8;
+    if (lshift > 0) {
+        ux <<= @intCast(lshift);
+        ex -= lshift;
+    }
+    if (ex > 0) {
+        return @bitCast(sx | (@as(u32, @intCast(ex)) << 23) | (ux & 0x007f_ffff));
+    }
+    const rshift: i32 = 1 - ex;
+    if (rshift >= 24) return @bitCast(sx);
+    return @bitCast(sx | (ux >> @intCast(rshift)));
+}
+
 pub fn strictRemF64(a: f64, b: f64) u64 {
     @setFloatMode(.strict);
-    return canonF64(@rem(a, b));
+    return canonF64(detFmodF64(a, b));
 }
 
 pub fn strictNegF64(a: f64) u64 {
@@ -75,7 +201,7 @@ pub fn strictDivF32(a: f32, b: f32) u32 {
 
 pub fn strictRemF32(a: f32, b: f32) u32 {
     @setFloatMode(.strict);
-    return canonF32(@rem(a, b));
+    return canonF32(detFmodF32(a, b));
 }
 
 pub fn strictNegF32(a: f32) u32 {
@@ -1108,4 +1234,65 @@ pub export fn tsfg_rt_det_log_f64(x: f64) callconv(.c) f64 { return detLogF64(x)
 pub export fn tsfg_rt_det_pow_f64(x: f64, y: f64) callconv(.c) f64 { return detPowF64(x, y); }
 pub export fn tsfg_rt_det_cbrt_f64(x: f64) callconv(.c) f64 { return detCbrtF64(x); }
 pub export fn tsfg_rt_det_hypot_f64(x: f64, y: f64) callconv(.c) f64 { return detHypotF64(x, y); }
+pub export fn tsfg_rt_det_fmod_f64(a: f64, b: f64) callconv(.c) f64 { return detFmodF64(a, b); }
+pub export fn tsfg_rt_det_fmod_f32(a: f32, b: f32) callconv(.c) f32 { return detFmodF32(a, b); }
+
+test "tsfg_rt_det_fmod_f64 and tsfg_rt_det_fmod_f32 match IEEE-754 bit-for-bit with canonical NaN" {
+    const f64_cases = [_][2]f64{
+        .{ 5.5, 2.0 },
+        .{ -5.5, 2.0 },
+        .{ 5.5, -2.0 },
+        .{ -5.5, -2.0 },
+        .{ 4.0, 2.0 },
+        .{ -4.0, 2.0 },
+        .{ 0.0, 2.0 },
+        .{ -0.0, 2.0 },
+        .{ 1.25, 10.0 },
+        .{ -1.25, 10.0 },
+        .{ 1e300, 3.0 },
+        .{ -1e300, 7.25 },
+        .{ 1.0, std.math.inf(f64) },
+        .{ -1.0, -std.math.inf(f64) },
+        .{ @bitCast(@as(u64, 5)), @bitCast(@as(u64, 2)) }, // subnormal % subnormal
+        .{ @bitCast(@as(u64, 0x0010_0000_0000_0001)), @bitCast(@as(u64, 3)) }, // normal % subnormal
+        .{ @bitCast(@as(u64, 0x7fef_ffff_ffff_ffff)), @bitCast(@as(u64, 1)) }, // max_f64 % min_subnormal
+    };
+    for (f64_cases) |tc| {
+        const got = tsfg_rt_det_fmod_f64(tc[0], tc[1]);
+        const ref = @rem(tc[0], tc[1]);
+        try std.testing.expectEqual(@as(u64, @bitCast(ref)), @as(u64, @bitCast(got)));
+    }
+    // Canonical NaN on invalid operands (div by +/-0, +/-Inf dividend, payload NaN)
+    const bad_nan64: f64 = @bitCast(@as(u64, 0xfff8_1234_5678_9abc));
+    try std.testing.expectEqual(CANON_NAN_F64_BITS, @as(u64, @bitCast(tsfg_rt_det_fmod_f64(1.0, 0.0))));
+    try std.testing.expectEqual(CANON_NAN_F64_BITS, @as(u64, @bitCast(tsfg_rt_det_fmod_f64(1.0, -0.0))));
+    try std.testing.expectEqual(CANON_NAN_F64_BITS, @as(u64, @bitCast(tsfg_rt_det_fmod_f64(std.math.inf(f64), 2.0))));
+    try std.testing.expectEqual(CANON_NAN_F64_BITS, @as(u64, @bitCast(tsfg_rt_det_fmod_f64(-std.math.inf(f64), 2.0))));
+    try std.testing.expectEqual(CANON_NAN_F64_BITS, @as(u64, @bitCast(tsfg_rt_det_fmod_f64(bad_nan64, 2.0))));
+    try std.testing.expectEqual(CANON_NAN_F64_BITS, @as(u64, @bitCast(tsfg_rt_det_fmod_f64(2.0, bad_nan64))));
+
+    const f32_cases = [_][2]f32{
+        .{ 5.5, 2.0 },
+        .{ -5.5, 2.0 },
+        .{ 5.5, -2.0 },
+        .{ -4.0, 2.0 },
+        .{ -0.0, 1.5 },
+        .{ 1e35, 3.0 },
+        .{ -1e35, 7.25 },
+        .{ 1.0, std.math.inf(f32) },
+        .{ @bitCast(@as(u32, 7)), @bitCast(@as(u32, 3)) }, // subnormal % subnormal
+        .{ @bitCast(@as(u32, 0x0080_0001)), @bitCast(@as(u32, 5)) }, // normal % subnormal
+        .{ @bitCast(@as(u32, 0x7f7f_ffff)), @bitCast(@as(u32, 1)) }, // max_f32 % min_subnormal
+    };
+    for (f32_cases) |tc| {
+        const got = tsfg_rt_det_fmod_f32(tc[0], tc[1]);
+        const ref = @rem(tc[0], tc[1]);
+        try std.testing.expectEqual(@as(u32, @bitCast(ref)), @as(u32, @bitCast(got)));
+    }
+    const bad_nan32: f32 = @bitCast(@as(u32, 0xffc0_1234));
+    try std.testing.expectEqual(CANON_NAN_F32_BITS, @as(u32, @bitCast(tsfg_rt_det_fmod_f32(1.0, 0.0))));
+    try std.testing.expectEqual(CANON_NAN_F32_BITS, @as(u32, @bitCast(tsfg_rt_det_fmod_f32(std.math.inf(f32), 2.0))));
+    try std.testing.expectEqual(CANON_NAN_F32_BITS, @as(u32, @bitCast(tsfg_rt_det_fmod_f32(bad_nan32, 2.0))));
+    try std.testing.expectEqual(CANON_NAN_F32_BITS, @as(u32, @bitCast(tsfg_rt_det_fmod_f32(2.0, bad_nan32))));
+}
 

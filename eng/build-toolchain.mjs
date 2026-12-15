@@ -198,6 +198,17 @@ export function toolchainClosureDigest(lock, selections, platform) {
   }));
 }
 
+export function targetToolchainClosureDigest(runtime, target) {
+  if (target === "wasm32-web" && runtime?.lock?.targets?.["wasm32-web"]) {
+    const hostPlatform = runtime.platform === "wasm32-web"
+      ? resolveHostPlatform()
+      : (runtime.platform ?? resolveHostPlatform());
+    const selections = selectToolchain(runtime.lock, "wasm32-web", hostPlatform);
+    return toolchainClosureDigest(runtime.lock, selections, "wasm32-web");
+  }
+  return runtime.lockDigest;
+}
+
 export function checkedInstallPath(toolRoot, installPath) {
   if (typeof installPath !== "string" || installPath.length === 0) {
     throw new Error("artifact installPath must be a non-empty string");

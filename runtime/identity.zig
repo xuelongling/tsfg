@@ -3,14 +3,14 @@
 //! Bit-for-bit identical to `compiler/tsfg-identity.mjs`.
 const std = @import("std");
 
-pub const SCHEMA_ABI = "sha256:088d91144553f5020f5f4bd9c403d93032e0a06f9575a9506f9414442c368cb6";
+pub const SCHEMA_ABI = "sha256:4a12c1fcd4e2a00f95c89c69087daef65125369f8bdc9ad7a1af3cdb0b678e00";
 pub const SCHEMA_TMETA = "sha256:1817464a51afeb5e31c3797aa173ab8522df1cd3d8f1ad2154e4a977f304dc43";
 pub const SCHEMA_CORE_IR_EXCHANGE = "sha256:f62ad55e4b8879de91097bb1a4824f076e165d1278c9a0cf1f1cf0e668c19f5c";
 pub const SCHEMA_NATIVE_PATCH = "sha256:c0acbe3725f4bb6642e9766e877e25b8427fe8122d6372c437229306326ff02c";
 pub const SCHEMA_PACKAGE = "sha256:db4e173973710c978d1039f0f65f82fa2a1f2bf0c6beca56975f57b4847a30e7";
 pub const SCHEMA_MODULE_RELOAD = "sha256:21005e9dabd89e08a350f18c820f4991bc3d768a6d8cf6b4f5e8b71551883eed";
 pub const SCHEMA_COMPILER_SERVICE = "sha256:5bae069488b608e440de05c6b1f67590f38c13e3d66a8b355eaa7cc5377c3f0f";
-pub const CURRENT_CONTRACT_SET_ID = "sha256:33367c52e571bc2b8c78fbaf917a6c6e93addb1e51f546cecb83fa65b0b45426";
+pub const CURRENT_CONTRACT_SET_ID = "sha256:3db276e3e0c1b9c09e0468c3e14bd24ef8d299d1594e27fdfe13b66d740844be";
 
 pub const TARGET_NAME = "windows-x86_64-msvc";
 pub const TARGET_TRIPLE = "x86_64-pc-windows-msvc";

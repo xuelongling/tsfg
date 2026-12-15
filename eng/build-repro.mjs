@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 import path from "node:path";
+import process from "node:process";
 import { canonicalize, digest } from "./build-data.mjs";
 import { ConfigurationError, ReproducibilityMismatchError } from "./build-errors.mjs";
 import { createBuildIdentity } from "./build-identity.mjs";
@@ -51,7 +52,9 @@ export function validateReproOptions(options) {
 
 function producerPathIdentity(target, value) {
   const normalized = path.normalize(value).replaceAll("\\", "/");
-  return target === "windows-x86_64-msvc" ? normalized.toLowerCase() : normalized;
+  return target === "windows-x86_64-msvc" || process.platform === "win32"
+    ? normalized.toLowerCase()
+    : normalized;
 }
 
 export async function reproCheck(options, runtime, workspaceState, networkCanary) {

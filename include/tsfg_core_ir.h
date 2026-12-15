@@ -58,7 +58,9 @@ typedef enum TsfgCoreIrEmitFlags {
     TSFG_EMIT_PROFILE_MASK              = 3u << 11,
     TSFG_EMIT_PROFILE_DEV_HOTRELOAD     = (1u << 10) | (0u << 11),
     TSFG_EMIT_PROFILE_RELEASE_PATCHABLE = (1u << 10) | (1u << 11),
-    TSFG_EMIT_PROFILE_RELEASE_LTO       = (1u << 10) | (2u << 11)
+    TSFG_EMIT_PROFILE_RELEASE_LTO       = (1u << 10) | (2u << 11),
+    TSFG_EMIT_WASM_PIC                  = 1u << 13,
+    TSFG_EMIT_WASM_ATOMICS              = 1u << 14
 } TsfgCoreIrEmitFlags;
 
 /* Cache-aligned flat PatchRedirectTable descriptor exported by `release-patchable` AOT modules.

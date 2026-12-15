@@ -64,6 +64,9 @@ pub const TargetBuildOutcome = struct {
     dts_path: ?[]u8 = null,
     aot_path: ?[]u8 = null,
     pdb_path: ?[]u8 = null,
+    debug_symbols_path: ?[]u8 = null,
+    shared_aot_path: ?[]u8 = null,
+    shared_debug_symbols_path: ?[]u8 = null,
     watched_files: [][]u8 = &.{},
     timings: ju.StageTimingsNs = .{},
 
@@ -83,6 +86,9 @@ pub const TargetBuildOutcome = struct {
         if (self.dts_path) |p| self.allocator.free(p);
         if (self.aot_path) |p| self.allocator.free(p);
         if (self.pdb_path) |p| self.allocator.free(p);
+        if (self.debug_symbols_path) |p| self.allocator.free(p);
+        if (self.shared_aot_path) |p| self.allocator.free(p);
+        if (self.shared_debug_symbols_path) |p| self.allocator.free(p);
         for (self.watched_files) |f| self.allocator.free(f);
         if (self.watched_files.len > 0) self.allocator.free(self.watched_files);
         self.* = undefined;
@@ -343,6 +349,16 @@ pub fn appendSingleProjectSummaryJson(
     try appendNullableJsonStr(out, allocator, res.aot_path);
     try out.appendSlice(allocator, ",\"pdbPath\":");
     try appendNullableJsonStr(out, allocator, res.pdb_path);
+    try out.appendSlice(allocator, ",\"debugSymbolsPath\":");
+    try appendNullableJsonStr(out, allocator, res.debug_symbols_path);
+    if (res.shared_aot_path) |sp| {
+        try out.appendSlice(allocator, ",\"sharedAotPath\":");
+        try ju.appendJsonString(out, allocator, sp);
+    }
+    if (res.shared_debug_symbols_path) |sdp| {
+        try out.appendSlice(allocator, ",\"sharedDebugSymbolsPath\":");
+        try ju.appendJsonString(out, allocator, sdp);
+    }
     try out.append(allocator, '}');
     if (include_timings) {
         try out.appendSlice(allocator, ",\"timingsMs\":");

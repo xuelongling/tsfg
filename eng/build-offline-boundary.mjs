@@ -91,7 +91,7 @@ export function shouldEnterWindowsOfflineBoundary(arguments_, runtime) {
         arguments_,
         new Set(["--target", "--profile", "--producer-a", "--producer-b", "--workspace", "--report"]),
       );
-      return options.get("--target") === "windows-x86_64-msvc";
+      return ["windows-x86_64-msvc", "wasm32-web"].includes(options.get("--target"));
     }
     const requireInput = command === "package";
     const options = parseOptions(
@@ -101,7 +101,8 @@ export function shouldEnterWindowsOfflineBoundary(arguments_, runtime) {
         "--target",
         "--profile",
         "--simd-dispatch",
-        ...(command === "test" ? ["--cpu-fixture"] : []),
+        "--web-threading",
+        ...(command === "test" ? ["--cpu-fixture", "--web-fixture"] : []),
         "--workspace",
         ...(command === "test" ? ["--package"] : []),
         ...(requireInput ? ["--input"] : []),
@@ -112,7 +113,7 @@ export function shouldEnterWindowsOfflineBoundary(arguments_, runtime) {
     );
     if (command === "test" && options.has("--package")) validatePackageRuntimeOptions(options);
     else validateSmokeOptions(options, command, requireInput);
-    if (options.get("--target") !== "windows-x86_64-msvc") return false;
+    if (!["windows-x86_64-msvc", "wasm32-web"].includes(options.get("--target"))) return false;
     return true;
   } catch {
     return false;

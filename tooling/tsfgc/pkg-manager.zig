@@ -345,7 +345,7 @@ pub fn resolveTargetAbiSpec(target: []const u8) TargetAbiSpec {
         return .{
             .target = "linux-x86_64-gnu",
             .triple = "x86_64-unknown-linux-gnu",
-            .calling_convention = "sysv64_c",
+            .calling_convention = "sysv_c",
             .pointer_bits = 64,
             .llvm_data_layout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
         };
@@ -654,13 +654,14 @@ fn appendUniqueVmFnDirective(
     else
         try std.fmt.allocPrint(allocator, "@vm-fn:/node_modules/{s}/:{s}", .{ dep_name, fn_name });
     errdefer allocator.free(token);
-    const gop = try seen.getOrPut(allocator, token);
-    if (gop.found_existing) {
+    if (seen.contains(token)) {
         allocator.free(token);
         return;
     }
-    try out.append(allocator, ',');
-    try out.appendSlice(allocator, token);
+    try out.ensureUnusedCapacity(allocator, 1 + token.len);
+    try seen.put(allocator, token, {});
+    out.appendAssumeCapacity(',');
+    out.appendSliceAssumeCapacity(token);
 }
 
 pub fn appendVmTierDirectivesForDep(

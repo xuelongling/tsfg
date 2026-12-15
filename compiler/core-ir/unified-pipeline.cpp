@@ -158,6 +158,8 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   bool callModeExplicit = false;
   AotProfile aotProfile = AotProfile::DevHotreload;
   bool spirvJson = false;
+  bool wasmPic = false;
+  bool wasmAtomics = false;
 
   auto applyProfileArg = [&](llvm::StringRef v) -> bool {
     if (v == "dev-hotreload" || v == "debug" || v == "dev") {
@@ -338,6 +340,10 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
                      << " (expected exe|hot|dll)\n";
         return 2;
       }
+    } else if (arg == "--pic") {
+      wasmPic = true;
+    } else if (arg == "--wasm-atomics") {
+      wasmAtomics = true;
     } else {
       llvm::errs() << "[tsfg-unified-cli] unknown option: " << arg << '\n';
       return 2;
@@ -521,6 +527,8 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     entryOpts.targetTriple = targetTriple;
     entryOpts.optLevel = optLevel;
     entryOpts.defaultEntry = entryName;
+    entryOpts.wasmPic = wasmPic || (targetTriple.rfind("wasm32", 0) == 0 && entryKind == "hot");
+    entryOpts.wasmAtomics = wasmAtomics;
     entryOpts.emitOnlyFnIds = emitOnlyFnIds;
 
     if (emitOnlyFnIds.empty() &&
@@ -570,6 +578,8 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   aotOpts.targetIsa = targetIsa;
   aotOpts.optLevel = optLevel;
   aotOpts.useHotCalls = useHotCalls;
+  aotOpts.wasmPic = wasmPic;
+  aotOpts.wasmAtomics = wasmAtomics;
   aotOpts.emitOnlyFnIds = emitOnlyFnIds;
   aotOpts.vmTierPackagePrefixes = vmTierPackagePrefixes;
   aotOpts.vmTierConcreteFns = vmTierConcreteFns;

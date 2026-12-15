@@ -8,11 +8,15 @@ const values = @import("../core/values.zig");
 pub const ValueArena = values.ValueArena;
 pub const DEFAULT_WORKER_SCRATCH_BYTES: usize = 64 * 1024;
 
-const WorkerIdSlot = if (platform.IS_WASM) struct {
+const WorkerIdSlot = if (platform.IS_WASM and !platform.IS_SHARED_WASM) struct {
     var current: usize = 0;
 } else struct {
     threadlocal var current: usize = 0;
 };
+
+pub fn currentWorkerId() usize {
+    return WorkerIdSlot.current;
+}
 
 pub fn setCurrentWorkerId(worker_id: usize) usize {
     const prev = WorkerIdSlot.current;
@@ -26,6 +30,11 @@ pub fn setCurrentWorkerId(worker_id: usize) usize {
 pub fn reduceBinaryTreeF32(scratch: []f32) f32 {
     @setFloatMode(.strict);
     if (scratch.len == 0) return 0.0;
+    if (scratch.len == 1) {
+        const c: f32 = if (std.math.isNan(scratch[0])) @bitCast(values.CANON_NAN_F32_BITS) else scratch[0];
+        scratch[0] = c;
+        return c;
+    }
     var stride: usize = 1;
     while (stride < scratch.len) : (stride *= 2) {
         var i: usize = 0;
@@ -34,12 +43,17 @@ pub fn reduceBinaryTreeF32(scratch: []f32) f32 {
             scratch[i] = if (std.math.isNan(sum)) @bitCast(values.CANON_NAN_F32_BITS) else sum;
         }
     }
-    return scratch[0];
+    return if (std.math.isNan(scratch[0])) @bitCast(values.CANON_NAN_F32_BITS) else scratch[0];
 }
 
 pub fn reduceBinaryTreeF64(scratch: []f64) f64 {
     @setFloatMode(.strict);
     if (scratch.len == 0) return 0.0;
+    if (scratch.len == 1) {
+        const c: f64 = if (std.math.isNan(scratch[0])) @bitCast(values.CANON_NAN_F64_BITS) else scratch[0];
+        scratch[0] = c;
+        return c;
+    }
     var stride: usize = 1;
     while (stride < scratch.len) : (stride *= 2) {
         var i: usize = 0;
@@ -48,7 +62,7 @@ pub fn reduceBinaryTreeF64(scratch: []f64) f64 {
             scratch[i] = if (std.math.isNan(sum)) @bitCast(values.CANON_NAN_F64_BITS) else sum;
         }
     }
-    return scratch[0];
+    return if (std.math.isNan(scratch[0])) @bitCast(values.CANON_NAN_F64_BITS) else scratch[0];
 }
 
 pub fn reduceBinaryTreeU64(scratch: []u64) u64 {
@@ -217,6 +231,7 @@ pub const PersistentThreadPool = struct {
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     worker_active: [MAX_INTERNAL_POOL_WORKERS]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** MAX_INTERNAL_POOL_WORKERS,
     worker_thread_ids: [MAX_INTERNAL_POOL_WORKERS]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** MAX_INTERNAL_POOL_WORKERS,
+    slot_in_use: [MAX_INTERNAL_POOL_WORKERS]std.atomic.Value(u8) = [_]std.atomic.Value(u8){std.atomic.Value(u8).init(0)} ** MAX_INTERNAL_POOL_WORKERS,
 
     pub fn create(allocator: std.mem.Allocator, worker_count: usize) !*PersistentThreadPool {
         return createWithConfig(allocator, worker_count, false, DEFAULT_WORKER_SCRATCH_BYTES);
@@ -441,6 +456,7 @@ pub const PersistentThreadPool = struct {
     }
 
     fn wasmSharedTaskTrampoline(task_idx: u32, ctx_ptr: u32, worker_slot: u32) callconv(.c) i32 {
+        if (ctx_ptr == 0) return -1;
         const self: *PersistentThreadPool = @ptrFromInt(@as(usize, ctx_ptr));
         const func = self.current_fn orelse return -1;
         if (self.failed.load(.acquire)) return -1;
@@ -450,10 +466,25 @@ pub const PersistentThreadPool = struct {
                 return 0;
             }
         }
-        const slot: usize = @as(usize, worker_slot) % self.worker_arenas.len;
-        if (slot < MAX_INTERNAL_POOL_WORKERS) _ = self.worker_active[slot].fetchAdd(1, .monotonic);
+        const slot: usize = @intCast(worker_slot);
+        if (slot >= self.worker_arenas.len or slot >= MAX_INTERNAL_POOL_WORKERS) {
+            self.failed.store(true, .release);
+            return -1;
+        }
+        if (self.slot_in_use[slot].cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) {
+            self.failed.store(true, .release);
+            return -1;
+        }
+        defer self.slot_in_use[slot].store(0, .release);
+
         const arena = &self.worker_arenas[slot];
+        const tls_guard = WorkerTlsGuard.enter(slot, arena);
+        defer {
+            arena.reset();
+            tls_guard.exit();
+        }
         arena.reset();
+        _ = self.worker_active[slot].fetchAdd(1, .monotonic);
         func(self.current_ctx, @intCast(task_idx), arena) catch |err| {
             if (err == error.BorrowConflict) self.borrow_conflict.store(true, .release);
             self.failed.store(true, .release);
@@ -513,7 +544,10 @@ pub const PersistentThreadPool = struct {
         self.failed.store(false, .release);
         self.borrow_conflict.store(false, .release);
         self.cancelled.store(false, .release);
-        for (0..@min(self.worker_count, 32)) |w| self.worker_active[w].store(0, .release);
+        for (0..@min(self.worker_count, MAX_INTERNAL_POOL_WORKERS)) |w| {
+            self.worker_active[w].store(0, .release);
+            self.slot_in_use[w].store(0, .release);
+        }
         self.current_n_workers = n_workers;
         self.current_cancel = cancel_token;
         self.current_ctx = @ptrCast(&local_ctx);

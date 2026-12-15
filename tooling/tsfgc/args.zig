@@ -367,13 +367,19 @@ fn parseCheck(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
     return .{ .check = opts };
 }
 
+pub fn isValidTarget(tok: []const u8) bool {
+    return std.mem.eql(u8, tok, "windows-x86_64-msvc") or
+        std.mem.eql(u8, tok, "linux-x86_64-gnu") or
+        std.mem.eql(u8, tok, "wasm32-web");
+}
+
 pub fn isValidWebThreading(tok: []const u8) bool {
     return std.mem.eql(u8, tok, "auto") or
         std.mem.eql(u8, tok, "single") or
         std.mem.eql(u8, tok, "shared");
 }
 
-fn isValidAotModeToken(tok: []const u8) bool {
+pub fn isValidAotModeToken(tok: []const u8) bool {
     return std.mem.eql(u8, tok, "exe") or
         std.mem.eql(u8, tok, "dll") or
         std.mem.eql(u8, tok, "so") or
@@ -478,14 +484,20 @@ fn parseBuild(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
                 },
                 .err => |e| return .{ .usage_error = e },
             }
-        } else if (std.mem.eql(u8, a, "--target")) {
-            switch (try requireVal(arena, "build", raw_args, i)) {
-                .val => |v| {
-                    opts.target = v;
+        } else if (std.mem.eql(u8, a, "--target") or std.mem.startsWith(u8, a, "--target=")) {
+            const raw_target: []const u8 = if (std.mem.startsWith(u8, a, "--target="))
+                a[9..]
+            else switch (try requireVal(arena, "build", raw_args, i)) {
+                .val => |v| blk: {
                     i += 1;
+                    break :blk v;
                 },
                 .err => |e| return .{ .usage_error = e },
+            };
+            if (!isValidTarget(raw_target)) {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, or wasm32-web)", .{raw_target}) };
             }
+            opts.target = raw_target;
         } else if (std.mem.eql(u8, a, "--web-threading") or std.mem.startsWith(u8, a, "--web-threading=")) {
             const raw_wt: []const u8 = if (std.mem.startsWith(u8, a, "--web-threading="))
                 a[16..]
@@ -576,14 +588,20 @@ fn parseBuild(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
                 },
                 .err => |e| return .{ .usage_error = e },
             }
-        } else if (std.mem.eql(u8, a, "--mode")) {
-            switch (try requireVal(arena, "build", raw_args, i)) {
-                .val => |v| {
-                    opts.aot_mode = v;
+        } else if (std.mem.eql(u8, a, "--mode") or std.mem.startsWith(u8, a, "--mode=")) {
+            const raw_mode: []const u8 = if (std.mem.startsWith(u8, a, "--mode="))
+                a[7..]
+            else switch (try requireVal(arena, "build", raw_args, i)) {
+                .val => |v| blk: {
                     i += 1;
+                    break :blk v;
                 },
                 .err => |e| return .{ .usage_error = e },
+            };
+            if (!isValidAotModeToken(raw_mode)) {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --mode '{s}' (expected exe, dll, so, hot-dll, hot-so, wasm, hot-wasm, or obj)", .{raw_mode}) };
             }
+            opts.aot_mode = raw_mode;
         } else if (std.mem.eql(u8, a, "--timings")) {
             opts.timings = true;
         } else if (std.mem.eql(u8, a, "--report")) {

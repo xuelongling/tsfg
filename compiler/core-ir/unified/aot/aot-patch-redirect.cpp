@@ -445,8 +445,10 @@ void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
 
 bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPlan &plan,
                                     bool isWin64, const char *targetFeatures,
-                                    std::string &errorOut, bool isWasm32) {
+                                    std::string &errorOut, bool isWasm32,
+                                    bool wasmAtomics) {
   if (!plan.enabled) return true;
+  const bool useAtomicOrdering = !isWasm32 || wasmAtomics;
 
   llvm::LLVMContext &ctx = llvmMod.getContext();
   auto *voidTy = llvm::Type::getVoidTy(ctx);
@@ -590,7 +592,7 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
       llvm::Value *slotPtr = b.CreateInBoundsGEP(tableArrTy, tableGv, {llvm::ConstantInt::get(idxTy, 0), idxVal});
       auto *st = b.CreateStore(finalPtr, slotPtr);
       st->setAlignment(ptrAlign);
-      if (!isWasm32) st->setAtomic(llvm::AtomicOrdering::Release);
+      if (useAtomicOrdering) st->setAtomic(llvm::AtomicOrdering::Release);
       b.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
     }
   }
@@ -622,7 +624,7 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
       llvm::Value *slotPtr = b.CreateInBoundsGEP(tableArrTy, tableGv, {llvm::ConstantInt::get(idxTy, 0), iv});
       auto *st = b.CreateStore(origFnPtr, slotPtr);
       st->setAlignment(ptrAlign);
-      if (!isWasm32) st->setAtomic(llvm::AtomicOrdering::Release);
+      if (useAtomicOrdering) st->setAtomic(llvm::AtomicOrdering::Release);
       llvm::Value *nextI = b.CreateAdd(iv, llvm::ConstantInt::get(idxTy, 1));
       iv->addIncoming(nextI, loopB);
       b.CreateCondBr(b.CreateICmpULT(nextI, llvm::ConstantInt::get(idxTy, count)), loopB, doneB);
@@ -654,7 +656,7 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
         tableArrTy, tableGv,
         {llvm::ConstantInt::get(idxTy, 0), llvm::ConstantInt::get(idxTy, slotIdx)});
     llvm::LoadInst *fnPtr = b.CreateAlignedLoad(ptrTy, slotPtr, ptrAlign);
-    if (!isWasm32) fnPtr->setAtomic(llvm::AtomicOrdering::Acquire);
+    if (useAtomicOrdering) fnPtr->setAtomic(llvm::AtomicOrdering::Acquire);
     auto *call = b.CreateCall(hotFnTy, fnPtr,
                               {stubFn->getArg(0), stubFn->getArg(1), stubFn->getArg(2),
                                stubFn->getArg(3), stubFn->getArg(4)});

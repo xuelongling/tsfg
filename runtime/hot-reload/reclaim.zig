@@ -4,6 +4,7 @@
 const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
 const gc_mod = @import("../gen-gc.zig");
+const web_host = @import("../web-host.zig");
 const types = @import("types.zig");
 const cross_tier = @import("cross-tier.zig");
 const manager = @import("manager.zig");
@@ -32,11 +33,15 @@ pub fn rollbackFunction(self: *HotReloadRuntime, function_id: u32) HotReloadErro
         const cell = self.cells.get(function_id) orelse return error.FunctionNotFound;
         if (cell.history.items.len == 0) return error.NoRollbackHistory;
 
+        // Reserve retired list capacity BEFORE mutating history, epoch, or descriptors.
+        self.retired.ensureUnusedCapacity(self.allocator, 2) catch return error.OutOfMemory;
+        const restored = self.allocator.create(SlotDescriptor) catch return error.OutOfMemory;
+
         const discarded = cell.current.load(.acquire);
         const prev_desc = cell.history.pop().?;
 
         // Create a fresh IMMUTABLE SlotDescriptor cloning prev_desc's target with strictly monotonic code_version!
-        const restored = self.allocator.create(SlotDescriptor) catch return error.OutOfMemory;
+        const restored_web_slot = prev_desc.web_table_slot;
         restored.* = .{
             .function_id = prev_desc.function_id,
             .code_version = discarded.code_version + 1,
@@ -57,9 +62,18 @@ pub fn rollbackFunction(self: *HotReloadRuntime, function_id: u32) HotReloadErro
             .bc_module_owned = prev_desc.bc_module_owned,
             .bc_fn_id = prev_desc.bc_fn_id,
             .bc_fn_idx = prev_desc.bc_fn_idx,
+            .web_table_slot = restored_web_slot,
         };
         if (restored.native_patch) |np| np.retain();
         if (restored.bc_module_owned) |bm| bm.retain();
+
+        // Transfer web_table_slot ownership cleanly so reclaiming prev_desc/discarded never frees a live slot.
+        if (restored_web_slot != 0) {
+            prev_desc.web_table_slot = 0;
+            if (discarded.web_table_slot == restored_web_slot) {
+                discarded.web_table_slot = 0;
+            }
+        }
 
         const ep = self.global_epoch.fetchAdd(1, .acq_rel) + 1;
         discarded.retired_epoch = ep;
@@ -67,15 +81,8 @@ pub fn rollbackFunction(self: *HotReloadRuntime, function_id: u32) HotReloadErro
         prev_desc.retired_epoch = ep;
         prev_desc.retired = true;
 
-        self.retired.append(self.allocator, discarded) catch {
-            _ = restored.destroyOwned(self.allocator, &self.rt.gc);
-            return error.OutOfMemory;
-        };
-        self.retired.append(self.allocator, prev_desc) catch {
-            _ = self.retired.pop();
-            _ = restored.destroyOwned(self.allocator, &self.rt.gc);
-            return error.OutOfMemory;
-        };
+        self.retired.appendAssumeCapacity(discarded);
+        self.retired.appendAssumeCapacity(prev_desc);
 
         cell.current.store(restored, .release);
         cross_tier.mirrorToAttachedVmLocked(self, function_id, restored);
@@ -163,7 +170,14 @@ fn isBcModHeldByRegularOrRetiredLocked(self: *const HotReloadRuntime, target_bm:
 
 fn hasQuiescentOldClosureCandidateLocked(self: *const HotReloadRuntime) bool {
     if (self.rt.gc.old.items.len == 0 and self.rt.gc.young.items.len == 0) return false;
-    if (self.rt.gc.root_frame_top != null or self.rt.gc.aot_shadow_top != null or self.rt.gc.c_aot_shadow_top != null) return false;
+    if (self.rt.gc.root_frame_top != null or
+        self.rt.gc.aot_shadow_top != null or
+        self.rt.gc.c_aot_shadow_top != null or
+        self.rt.gc.gc_shadow_top != 0 or
+        gc_mod.getGlobalLinearShadowTop() != 0)
+    {
+        return false;
+    }
     if (self.attached_vm) |vm_inst| {
         if (vm_inst.depth > 0) return false;
     }
@@ -215,10 +229,17 @@ pub fn reclaimRetired(self: *HotReloadRuntime) ReclaimStats {
 
             if (!pinned_by_frame and !pinned_by_closure) {
                 const retired_web_slot = desc.web_table_slot;
-                const unloaded_dll = desc.destroyOwned(self.allocator, &self.rt.gc);
                 if (retired_web_slot != 0) {
-                    _ = self.web_table_slots.freeSlot(self.allocator, retired_web_slot);
+                    // Release slot into the SINGLE unified slot pool ONLY once unpinned.
+                    // If free-list expansion hits OOM, defer reclamation instead of dropping the slot.
+                    if (!types.globalWebTableSlots().freeSlot(web_host.wasmHostAllocator(), retired_web_slot)) {
+                        stats.deferred_active += 1;
+                        i += 1;
+                        continue;
+                    }
+                    desc.web_table_slot = 0;
                 }
+                const unloaded_dll = desc.destroyOwned(self.allocator, &self.rt.gc);
                 _ = self.retired.swapRemove(i);
                 stats.reclaimed_descriptors += 1;
                 self.total_reclaimed += 1;
@@ -266,6 +287,9 @@ pub fn reclaimRetired(self: *HotReloadRuntime) ReclaimStats {
         if (self.cells.fetchRemove(fid)) |kv| {
             const cell = kv.value;
             for (cell.history.items) |hd| {
+                if (hd.web_table_slot != 0) {
+                    _ = types.globalWebTableSlots().freeSlot(web_host.wasmHostAllocator(), hd.web_table_slot);
+                }
                 if (hd.destroyOwned(self.allocator, &self.rt.gc)) {
                     stats.unloaded_dlls += 1;
                     self.total_dlls_unloaded += 1;
@@ -275,6 +299,9 @@ pub fn reclaimRetired(self: *HotReloadRuntime) ReclaimStats {
             }
             cell.history.deinit(self.allocator);
             const cur = cell.current.load(.acquire);
+            if (cur.web_table_slot != 0) {
+                _ = types.globalWebTableSlots().freeSlot(web_host.wasmHostAllocator(), cur.web_table_slot);
+            }
             if (cur.destroyOwned(self.allocator, &self.rt.gc)) {
                 stats.unloaded_dlls += 1;
                 self.total_dlls_unloaded += 1;

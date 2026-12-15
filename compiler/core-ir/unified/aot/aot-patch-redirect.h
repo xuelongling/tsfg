@@ -70,7 +70,8 @@ void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
 // C-ABI accessor/mutator exports, and rewrite boundary stubs (`tsfg_hot_<name>`) to 1-load tail calls.
 bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPlan &plan,
                                     bool isWin64, const char *targetFeatures,
-                                    std::string &errorOut, bool isWasm32 = false);
+                                    std::string &errorOut, bool isWasm32 = false,
+                                    bool wasmAtomics = false);
 
 // Mark non-exported, non-escaped internal helpers `InternalLinkage` under `release-lto`.
 void internalizeForReleaseLto(const HirProgram &prog, const AotEmitOptions &opts,

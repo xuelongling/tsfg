@@ -9,6 +9,7 @@ import { canonicalize, digest, digestFile, readCanonicalJson, readRegularFile } 
 import { BuildFailureError, PackageFailureError } from "./build-errors.mjs";
 import { gitOutputAsync, regularTrackedModes } from "./build-git.mjs";
 import { repositoryRoot } from "./build-product.mjs";
+import { targetToolchainClosureDigest } from "./build-toolchain.mjs";
 
 export async function createProducerEvidence(identity, target, profile, workspacePath, compilationRoot) {
   return {
@@ -213,7 +214,7 @@ export async function createBuildIdentity(
     profile,
     source_date_epoch: sourceDateEpoch,
     target,
-    toolchainClosureDigest: runtime.lockDigest,
+    toolchainClosureDigest: targetToolchainClosureDigest(runtime, target),
   };
   return {
     buildIdentity: {

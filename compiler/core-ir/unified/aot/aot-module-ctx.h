@@ -58,10 +58,9 @@ struct MlirModuleBuilder {
   bool useSret;
   uint32_t ptrBits;
   mlir::Type usizeTy; // i32 on wasm32, i64 on x86_64
-  mlir::LLVM::LLVMStructType tsfgValTy;        // { i16, i16, i32, i64 } = 16B
-  mlir::LLVM::LLVMStructType shadowFrameTy;    // { i64, i32, i32, ptr, usizeTy, ptr } = 40B (x64) / 32B (wasm32)
-  mlir::LLVM::LLVMStructType rootFrameHeaderTy; // { i32, i32 } = 8B (wasm32 LinearShadowStack header)
-  mlir::LLVM::LLVMStructType sysvPairTy;       // { i64, i64 } for Linux SysV 16B struct return
+  mlir::LLVM::LLVMStructType tsfgValTy;     // { i16, i16, i32, i64 } = 16B
+  mlir::LLVM::LLVMStructType shadowFrameTy; // { i64, i32, i32, ptr, usizeTy, ptr } = 40B (x64) / 32B (wasm32)
+  mlir::LLVM::LLVMStructType sysvPairTy;    // { i64, i64 } for Linux SysV 16B struct return
 
   std::map<std::string, mlir::LLVM::LLVMFuncOp> externDecls;
   std::set<std::string> win64SretFns;

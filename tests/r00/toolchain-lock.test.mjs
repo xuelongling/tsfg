@@ -233,6 +233,8 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     ],
   );
 
+  const { selectToolchain, targetToolchainClosureDigest, toolchainClosureDigest } =
+    await import("../../eng/build-toolchain.mjs");
   const closureIdentities = {};
   for (const target of Object.keys(lock.targets).sort()) {
     const targetConfig = lock.targets[target];
@@ -254,9 +256,19 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
             unpackedTreeSha256: artifact.unpackedTreeSha256,
           };
         });
-        closureIdentities[`${target}@${hostPlatform}`] = createHash("sha256")
-          .update(canonicalize({ dependencyLocks, schemaVersion: lock.schemaVersion, target: hostPlatform, tools }))
+        const expectedHex = createHash("sha256")
+          .update(canonicalize({ dependencyLocks, schemaVersion: lock.schemaVersion, target, tools }))
           .digest("hex");
+        closureIdentities[`${target}@${hostPlatform}`] = expectedHex;
+        const selected = selectToolchain(lock, target, hostPlatform);
+        assert.equal(toolchainClosureDigest(lock, selected, target), `sha256:${expectedHex}`);
+        assert.equal(
+          targetToolchainClosureDigest(
+            { lock, lockDigest: "sha256:" + "0".repeat(64), platform: hostPlatform },
+            target,
+          ),
+          `sha256:${expectedHex}`,
+        );
       }
       continue;
     }

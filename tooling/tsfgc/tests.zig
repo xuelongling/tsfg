@@ -1205,6 +1205,128 @@ test "S9 CLI args: optimize-tbc subcommand and run --collect-profile / --emit-pr
     }
 }
 
+test "wasm32-web CLI args: --target=/--mode= validation and --run rejection" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Valid = forms in aot and build
+    const aot_ok = try args_mod.parseArgs(a, &.{
+        "aot", "app.ts", "--target=wasm32-web", "--mode=hot-wasm", "--web-threading=shared",
+    });
+    try std.testing.expect(aot_ok == .aot);
+    try std.testing.expectEqualStrings("wasm32-web", aot_ok.aot.target);
+    try std.testing.expectEqualStrings("hot-wasm", aot_ok.aot.mode);
+    try std.testing.expectEqualStrings("shared", aot_ok.aot.web_threading);
+
+    const build_ok = try args_mod.parseArgs(a, &.{
+        "build", ".", "--target=wasm32-web", "--mode=wasm", "--web-threading=single",
+    });
+    try std.testing.expect(build_ok == .build);
+    try std.testing.expectEqualStrings("wasm32-web", build_ok.build.target);
+    try std.testing.expectEqualStrings("wasm", build_ok.build.aot_mode);
+    try std.testing.expectEqualStrings("single", build_ok.build.web_threading);
+
+    // Reject --run with --target wasm32-web
+    const aot_run_wasm = try args_mod.parseArgs(a, &.{
+        "aot", "app.ts", "--target", "wasm32-web", "--run",
+    });
+    try std.testing.expect(aot_run_wasm == .usage_error);
+
+    // Reject invalid --target and --mode at parse time
+    const bad_aot_target = try args_mod.parseArgs(a, &.{ "aot", "app.ts", "--target=bogus" });
+    try std.testing.expect(bad_aot_target == .usage_error);
+    const bad_aot_mode = try args_mod.parseArgs(a, &.{ "aot", "app.ts", "--mode=bogus" });
+    try std.testing.expect(bad_aot_mode == .usage_error);
+    const bad_build_target = try args_mod.parseArgs(a, &.{ "build", ".", "--target=bogus" });
+    try std.testing.expect(bad_build_target == .usage_error);
+    const bad_build_mode = try args_mod.parseArgs(a, &.{ "build", ".", "--mode=bogus" });
+    try std.testing.expect(bad_build_mode == .usage_error);
+}
+
+test "wasm32-web emit flags, variant paths, ABI spec, cache keys, and static runtime resolution" {
+    const alloc = std.testing.allocator;
+    const ws_cache = @import("workspace-cache.zig");
+
+    // Emit flags: WASM_PIC (1<<13) for hot-wasm and WASM_ATOMICS (1<<14) for shared
+    const hot_shared = aot_mod.buildCoreIrEmitFlagsWithThreading("wasm32-web", "hot-wasm", "release", false, null, false, "shared");
+    try std.testing.expect((hot_shared & core_mod.EmitFlags.WASM_PIC) != 0);
+    try std.testing.expect((hot_shared & core_mod.EmitFlags.WASM_ATOMICS) != 0);
+
+    const main_single = aot_mod.buildCoreIrEmitFlagsWithThreading("wasm32-web", "wasm", "release", false, null, false, "single");
+    try std.testing.expect((main_single & core_mod.EmitFlags.WASM_PIC) == 0);
+    try std.testing.expect((main_single & core_mod.EmitFlags.WASM_ATOMICS) == 0);
+
+    const main_shared = aot_mod.buildCoreIrEmitFlagsWithThreading("wasm32-web", "wasm", "release", false, null, false, "shared");
+    try std.testing.expect((main_shared & core_mod.EmitFlags.WASM_PIC) == 0);
+    try std.testing.expect((main_shared & core_mod.EmitFlags.WASM_ATOMICS) != 0);
+
+    // Variant path derivation without doubling
+    const p1 = try aot_mod.deriveWebVariantPathAlloc(alloc, "dist/app.wasm", "single");
+    defer alloc.free(p1);
+    try std.testing.expectEqualStrings("dist/app.single.wasm", p1);
+    const p2 = try aot_mod.deriveWebVariantPathAlloc(alloc, "dist/app.patch.wasm", "shared");
+    defer alloc.free(p2);
+    try std.testing.expectEqualStrings("dist/app.shared.patch.wasm", p2);
+    const p3 = try aot_mod.deriveWebVariantPathAlloc(alloc, "dist/app.single.wasm", "single");
+    defer alloc.free(p3);
+    try std.testing.expectEqualStrings("dist/app.single.wasm", p3);
+
+    // Linux ABI calling convention matches contracts/abi.schema.json (`sysv_c`)
+    try std.testing.expectEqualStrings("sysv_c", pkg_mod.resolveTargetAbiSpec("linux-x86_64-gnu").calling_convention);
+    try std.testing.expectEqualStrings("wasm32_c", pkg_mod.resolveTargetAbiSpec("wasm32-web").calling_convention);
+
+    // Workspace cache key distinguishes wasm32-web threading modes and targets
+    const k_single = try ws_cache.computeBuildKeyWithThreadingAlloc(alloc, "{}", "full", "aot", "", true, true, "wasm32-web", "wasm", "release", "single", &.{}, &.{});
+    defer alloc.free(k_single.prefixed);
+    const k_shared = try ws_cache.computeBuildKeyWithThreadingAlloc(alloc, "{}", "full", "aot", "", true, true, "wasm32-web", "wasm", "release", "shared", &.{}, &.{});
+    defer alloc.free(k_shared.prefixed);
+    const k_auto = try ws_cache.computeBuildKeyWithThreadingAlloc(alloc, "{}", "full", "aot", "", true, true, "wasm32-web", "wasm", "release", "auto", &.{}, &.{});
+    defer alloc.free(k_auto.prefixed);
+    try std.testing.expect(!std.mem.eql(u8, k_single.prefixed, k_shared.prefixed));
+    try std.testing.expect(!std.mem.eql(u8, k_single.prefixed, k_auto.prefixed));
+    try std.testing.expect(!std.mem.eql(u8, k_shared.prefixed, k_auto.prefixed));
+
+    // resolveRuntimeStaticLibAlloc distinguishes single vs shared archives
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const io = std.testing.io;
+    const tmp_abs = try std.fs.path.join(alloc, &.{ ".zig-cache", "tmp", &tmp_dir.sub_path });
+    defer alloc.free(tmp_abs);
+    const single_dir = try std.fs.path.join(alloc, &.{ tmp_abs, "lib", "wasm32-web-single" });
+    defer alloc.free(single_dir);
+    const shared_dir = try std.fs.path.join(alloc, &.{ tmp_abs, "lib", "wasm32-web-shared" });
+    defer alloc.free(shared_dir);
+    try std.Io.Dir.cwd().createDirPath(io, single_dir);
+    try std.Io.Dir.cwd().createDirPath(io, shared_dir);
+    const single_lib = try std.fs.path.join(alloc, &.{ single_dir, "libtsfg_runtime.a" });
+    defer alloc.free(single_lib);
+    const shared_lib = try std.fs.path.join(alloc, &.{ shared_dir, "libtsfg_runtime.a" });
+    defer alloc.free(shared_lib);
+    try ju.writeFileBytes(io, single_lib, "!<arch>\n");
+    try ju.writeFileBytes(io, shared_lib, "!<arch>\n");
+
+    const sdk = paths.SdkPaths{
+        .allocator = alloc,
+        .io = io,
+        .exe_dir = try alloc.dupe(u8, tmp_abs),
+        .sdk_root = try alloc.dupe(u8, tmp_abs),
+        .aot_toolchain_dir = null,
+        .repo_root = null,
+        .closure_dir = null,
+    };
+    defer {
+        alloc.free(sdk.exe_dir);
+        alloc.free(sdk.sdk_root);
+    }
+    const got_single = (try sdk.resolveRuntimeStaticLibAlloc("wasm32-web", "single")).?;
+    defer alloc.free(got_single);
+    const got_shared = (try sdk.resolveRuntimeStaticLibAlloc("wasm32-web", "shared")).?;
+    defer alloc.free(got_shared);
+    try std.testing.expect(std.mem.indexOf(u8, got_single, "wasm32-web-single") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got_shared, "wasm32-web-shared") != null);
+}
+
 test {
     _ = @import("tests-mixed-tier.zig");
     _ = @import("cmd-optimize-tbc.zig");
@@ -1215,5 +1337,3 @@ test {
     _ = @import("watch/module-tx.zig");
     _ = @import("watch/workspace-watcher.zig");
 }
-
-

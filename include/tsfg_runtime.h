@@ -613,6 +613,8 @@ double tsfg_rt_det_log_f64(double x);
 double tsfg_rt_det_pow_f64(double x, double y);
 double tsfg_rt_det_cbrt_f64(double x);
 double tsfg_rt_det_hypot_f64(double x, double y);
+double tsfg_rt_det_fmod_f64(double a, double b);
+float  tsfg_rt_det_fmod_f32(float a, float b);
 
 /* ========================================================================= */
 /* Unified FunctionCell Hot-Reload Dispatch & Shared-Host Patch DLL API      */
@@ -925,6 +927,7 @@ int32_t  tsfg_web_patch_bytecode(TsfgEngineHandle eng, uint32_t mod_id, const ui
 int32_t  tsfg_web_prepare_native_patch(TsfgEngineHandle eng, const uint8_t* patch_ptr, uint32_t patch_len);
 int32_t  tsfg_web_commit_native_patch(TsfgEngineHandle eng, uint32_t fn_id, uint32_t table_slot);
 uint32_t tsfg_web_reclaim_epoch(TsfgEngineHandle eng);
+void     tsfg_web_worker_init(uint32_t tls_base);
 int32_t  tsfg_web_worker_invoke(uint32_t cb_table_idx, uint32_t task_idx, uint32_t ctx_ptr, uint32_t worker_slot);
 int32_t  tsfg_web_ecs_run_wave(TsfgEngineHandle eng, uint32_t entity_count, uint32_t iterations, uint8_t* out_hash_32);
 void     tsfg_web_gc_shadow_push(uint32_t frame_ptr);

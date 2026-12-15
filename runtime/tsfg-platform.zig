@@ -377,7 +377,10 @@ pub fn currentProcessId() u32 {
 }
 
 pub fn currentThreadId() u32 {
-    if (comptime IS_WASM) {
+    if (comptime IS_SHARED_WASM) {
+        const pool = @import("ecs/work-stealing-pool.zig");
+        return @as(u32, @truncate(pool.currentWorkerId() +% 1));
+    } else if (comptime IS_WASM) {
         return 1;
     } else if (comptime IS_WINDOWS) {
         return Win32.GetCurrentThreadId();

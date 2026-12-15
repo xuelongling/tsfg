@@ -43,6 +43,22 @@ export const TARGET_DESCRIPTORS = Object.freeze({
   'windows-x86_64-msvc': WINDOWS_X64_TARGET,
 });
 
+/**
+ * @typedef {{
+ *   callingConvention?: string,
+ *   dataLayout?: string,
+ *   llvmDataLayout: string,
+ *   pointerBits: number,
+ *   target: string,
+ *   triple: string,
+ * }} TargetDescriptor
+ * @typedef {string | (Partial<TargetDescriptor> & Record<string, any>)} TargetDescriptorInput
+ */
+
+/**
+ * @param {TargetDescriptorInput} [targetOrName]
+ * @returns {TargetDescriptor}
+ */
 export function resolveTargetDescriptor(targetOrName = WINDOWS_X64_TARGET) {
   if (typeof targetOrName === 'string') {
     const key = targetOrName.trim();
@@ -58,15 +74,19 @@ export function resolveTargetDescriptor(targetOrName = WINDOWS_X64_TARGET) {
     throw new TypeError(`r04-unknown-target: unsupported target '${targetOrName}'`);
   }
   if (targetOrName && typeof targetOrName === 'object') {
-    const llvmDataLayout = targetOrName.llvmDataLayout ?? targetOrName.dataLayout;
-    return {
+    const llvmDataLayout = targetOrName.llvmDataLayout ?? targetOrName.dataLayout ?? '';
+    return /** @type {TargetDescriptor} */ ({
       ...targetOrName,
       llvmDataLayout,
-    };
+    });
   }
   return WINDOWS_X64_TARGET;
 }
 
+/**
+ * @param {TargetDescriptorInput} [targetOrName]
+ * @returns {{ llvmDataLayout: string, pointerBits: number, target: string, triple: string }}
+ */
 export function canonicalTargetInfo(targetOrName = WINDOWS_X64_TARGET) {
   const desc = resolveTargetDescriptor(targetOrName);
   return {

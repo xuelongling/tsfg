@@ -135,6 +135,9 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
   const std::string targetTriple = normalizeTriple(opts.target_triple);
   const bool isWasm32 = (targetTriple.rfind("wasm32", 0) == 0);
   const std::string targetIsa = isWasm32 ? "simd128" : ((flags & TSFG_EMIT_ISA_AVX2) ? "avx2" : "x86-64-v2");
+  const bool wasmPic =
+      ((flags & TSFG_EMIT_WASM_PIC) != 0) || (isWasm32 && ((flags & TSFG_EMIT_AOT_ENTRY_HOT) != 0));
+  const bool wasmAtomics = (flags & TSFG_EMIT_WASM_ATOMICS) != 0;
 
   std::vector<std::string> emitOnly;
   std::vector<std::string> vmTierPrefixes;
@@ -185,6 +188,8 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
       aotOpts.targetIsa = targetIsa;
       aotOpts.optLevel = optLevel;
       aotOpts.useHotCalls = useHotCalls;
+      aotOpts.wasmPic = wasmPic;
+      aotOpts.wasmAtomics = wasmAtomics;
       aotOpts.emitOnlyFnIds = emitOnly;
       aotOpts.vmTierPackagePrefixes = vmTierPrefixes;
       aotOpts.vmTierConcreteFns = vmTierConcreteFns;
@@ -236,6 +241,8 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     entryOpts.optLevel = optLevel;
     entryOpts.defaultEntry =
         (opts.entry_export_name && opts.entry_export_name[0] != '\0') ? opts.entry_export_name : "main";
+    entryOpts.wasmPic = wasmPic;
+    entryOpts.wasmAtomics = wasmAtomics;
     entryOpts.emitOnlyFnIds = emitOnly;
     entryOpts.companionBytecode = std::move(companionBc);
 

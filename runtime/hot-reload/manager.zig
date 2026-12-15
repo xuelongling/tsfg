@@ -74,8 +74,6 @@ pub const HotReloadRuntime = struct {
     ecs_migration_hook: ?EcsMigrationHook = null,
     /// Signed production `.tpak` cold-mount & dual-slot rollback state (Phase 6 S12).
     tpak: tpak_loader.TpakManager = .{},
-    /// Wasm32 `__indirect_function_table` retired/free slot allocator for Web Tier-2 hot-reload.
-    web_table_slots: types.WebTableSlotAllocator = .{},
     publish_lock: SpinLock = .{},
     global_epoch: @import("../tsfg-platform.zig").AtomicU64 = @import("../tsfg-platform.zig").AtomicU64.init(1),
     next_code_id: u64 = 5000,
@@ -168,7 +166,6 @@ pub const HotReloadRuntime = struct {
         }
         self.has_pending_batch.store(false, .release);
         self.tpak.deinit(self);
-        self.web_table_slots.deinit(self.allocator);
         // Reclaim all retired descriptors & unload their DLLs
         for (self.retired.items) |desc| {
             if (desc.destroyOwned(self.allocator, &self.rt.gc)) {

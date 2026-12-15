@@ -23,8 +23,10 @@ import { readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import {
+  classifyWasm32Function,
   emitAbiArtifact,
   parseLlvmDataLayout,
+  resolveAbiTypes,
   validateAbiArtifact,
 } from "../../compiler/abi.mjs";
 import { WASM32_WEB_TARGET } from "../../compiler/tsfg-identity.mjs";
@@ -242,12 +244,23 @@ test("wasm32-web ABI probe: Clang 22.1.6 === Zig 0.16.0 === compiler/abi.mjs ===
 
   // 1. Verify contracts/abi.schema.json and compiler/tsfg-identity.mjs match exact LLVM 22.1.6 DataLayout.
   const abiSchema = JSON.parse(await readFile(path.join(REPO_ROOT, "contracts", "abi.schema.json"), "utf8"));
+  assert.ok(abiSchema.abiSafeKinds.includes("function_entry"), "abiSafeKinds must include function_entry");
   assert.equal(abiSchema.targets["wasm32-web"].triple, EXPECTED_WASM32_TRIPLE);
   assert.equal(abiSchema.targets["wasm32-web"].pointerBits, 32);
   assert.equal(abiSchema.targets["wasm32-web"].llvmDataLayout, EXPECTED_WASM32_DATALAYOUT);
   assert.equal(abiSchema.callingConventions.wasm32_c.pointerBits, 32);
+  assert.equal(abiSchema.callingConventions.wasm32_c.singleElementAggregateByValue, true);
+  assert.equal("aggregateByValueSizes" in abiSchema.callingConventions.wasm32_c, false);
   assert.equal(abiSchema.callingConventions.wasm32_c.stackAlignmentBytes, 16);
   assert.equal(abiSchema.callingConventions.wasm32_c.v128AlignmentBytes, 16);
+  assert.equal(abiSchema.callingConventions.sysv_c.pointerBits, 64);
+  assert.equal(abiSchema.callingConventions.sysv_c.indirectAggregateReturn, "sret_rdi");
+  for (const ep of ["tsfg_web_trap_stub", "tsfg_web_worker_init", "tsfg_web_worker_invoke"]) {
+    assert.ok(
+      abiSchema.hostRuntimeAbi.webRuntimeEntrypoints.includes(ep),
+      `webRuntimeEntrypoints must include ${ep}`,
+    );
+  }
   assert.equal(WASM32_WEB_TARGET.target, "wasm32-web");
   assert.equal(WASM32_WEB_TARGET.triple, EXPECTED_WASM32_TRIPLE);
   assert.equal(WASM32_WEB_TARGET.pointerBits, 32);
@@ -487,10 +500,209 @@ test("wasm32-web binary hygiene: imports, target_features, detached DWARF, and g
       assert.ok(!usedFeatures.has(bad), `${variant} .wasm must not require forbidden feature +${bad}`);
     }
 
-    // 4. Growable __indirect_function_table exported.
+    // 4. Growable __indirect_function_table, __stack_pointer, and required runtime entrypoints exported.
     assert.ok(
       info.exports.some((e) => e.name === "__indirect_function_table" && e.kind === "table"),
       `${variant} .wasm must export __indirect_function_table`,
     );
+    assert.ok(
+      info.exports.some((e) => e.name === "__stack_pointer" && e.kind === "global"),
+      `${variant} .wasm must export __stack_pointer global`,
+    );
+    for (const fnName of [
+      "tsfg_web_trap_stub",
+      "tsfg_web_worker_init",
+      "tsfg_web_worker_invoke",
+      "tsfg_rt_det_fmod_f32",
+      "tsfg_rt_det_fmod_f64",
+    ]) {
+      assert.ok(
+        info.exports.some((e) => e.name === fnName && e.kind === "function"),
+        `${variant} .wasm must export function ${fnName}`,
+      );
+    }
+    if (variant === "shared") {
+      assert.ok(
+        info.exports.some((e) => e.name === "__tls_size" && e.kind === "global"),
+        "shared .wasm must export __tls_size global",
+      );
+      assert.ok(
+        info.exports.some((e) => e.name === "__tls_align" && e.kind === "global"),
+        "shared .wasm must export __tls_align global",
+      );
+      assert.ok(
+        info.exports.some((e) => e.name === "__wasm_init_tls" && e.kind === "function"),
+        "shared .wasm must export __wasm_init_tls function",
+      );
+    }
   }
+});
+
+test("wasm32-web ABI classification: classifyWasm32Function matches Clang 22.1.6 WebAssemblyABIInfo single-element aggregate rule", async () => {
+  const tools = resolveLockedTools();
+
+  // Resolve multi-field 2B/4B structs, single-field 8B/16B structs, nested single-element struct, and nominal types.
+  const types = resolveAbiTypes(
+    [
+      {
+        kind: "struct",
+        name: "PairU8",
+        sourcePath: "/src/abi_rule.ts",
+        fields: [
+          { name: "a", type: "u8", readonly: false },
+          { name: "b", type: "u8", readonly: false },
+        ],
+      },
+      {
+        kind: "struct",
+        name: "PairU16",
+        sourcePath: "/src/abi_rule.ts",
+        fields: [
+          { name: "a", type: "u16", readonly: false },
+          { name: "b", type: "u16", readonly: false },
+        ],
+      },
+      {
+        kind: "struct",
+        name: "WrapU64",
+        sourcePath: "/src/abi_rule.ts",
+        fields: [{ name: "a", type: "u64", readonly: false }],
+      },
+      {
+        kind: "struct",
+        name: "WrapF64",
+        sourcePath: "/src/abi_rule.ts",
+        fields: [{ name: "a", type: "f64", readonly: false }],
+      },
+      {
+        kind: "struct",
+        name: "WrapV128",
+        sourcePath: "/src/abi_rule.ts",
+        fields: [{ name: "a", type: "v128", readonly: false }],
+      },
+      {
+        kind: "struct",
+        name: "WrapNestedU64",
+        sourcePath: "/src/abi_rule.ts",
+        fields: [{ name: "inner", type: "WrapU64", readonly: false }],
+      },
+      { kind: "handle", name: "EntityHandle", targetType: "Entity" },
+      { kind: "string_view", name: "StringView" },
+    ],
+    WASM32_WEB_TARGET,
+    { pureDataLayout: true },
+  );
+  const typeMap = new Map(types.map((t) => [t.name, t]));
+
+  assert.equal(typeMap.get("PairU8").byteSize, 2);
+  assert.equal(typeMap.get("PairU16").byteSize, 4);
+  assert.equal(typeMap.get("WrapU64").byteSize, 8);
+  assert.equal(typeMap.get("WrapF64").byteSize, 8);
+  assert.equal(typeMap.get("WrapV128").byteSize, 16);
+  assert.equal(typeMap.get("WrapNestedU64").byteSize, 8);
+
+  // 1. Multi-field 2B/4B structs MUST pass/return indirectly via sret/linear_stack_ptr (NOT by value!).
+  const fnPairU8 = classifyWasm32Function(
+    { name: "fn_pair_u8", returnType: "PairU8", params: [{ name: "x", type: "PairU8" }] },
+    typeMap,
+  );
+  assert.equal(fnPairU8.returnClass.mode, "sret_indirect");
+  assert.equal(fnPairU8.returnClass.register, "PARAM_0");
+  assert.equal(fnPairU8.params[0].mode, "linear_stack_ptr");
+  assert.equal(fnPairU8.params[0].slot, 1);
+  assert.equal(fnPairU8.params[0].location, "PARAM_1");
+
+  const fnPairU16 = classifyWasm32Function(
+    { name: "fn_pair_u16", returnType: "PairU16", params: [{ name: "x", type: "PairU16" }] },
+    typeMap,
+  );
+  assert.equal(fnPairU16.returnClass.mode, "sret_indirect");
+  assert.equal(fnPairU16.returnClass.register, "PARAM_0");
+  assert.equal(fnPairU16.params[0].mode, "linear_stack_ptr");
+  assert.equal(fnPairU16.params[0].slot, 1);
+  assert.equal(fnPairU16.params[0].location, "PARAM_1");
+
+  // 2. Single-field 8B/16B structs (`u64`, `f64`, `v128`, nested) unwrap to direct scalar/vector registers!
+  const fnWrapU64 = classifyWasm32Function(
+    { name: "fn_wrap_u64", returnType: "WrapU64", params: [{ name: "x", type: "WrapU64" }] },
+    typeMap,
+  );
+  assert.equal(fnWrapU64.returnClass.mode, "wasm_i64");
+  assert.equal(fnWrapU64.returnClass.register, "WASM_I64");
+  assert.equal(fnWrapU64.params[0].mode, "direct");
+  assert.equal(fnWrapU64.params[0].slot, 0);
+  assert.equal(fnWrapU64.params[0].location, "PARAM_0");
+
+  const fnWrapF64 = classifyWasm32Function(
+    { name: "fn_wrap_f64", returnType: "WrapF64", params: [{ name: "x", type: "WrapF64" }] },
+    typeMap,
+  );
+  assert.equal(fnWrapF64.returnClass.mode, "wasm_f64");
+  assert.equal(fnWrapF64.returnClass.register, "WASM_F64");
+  assert.equal(fnWrapF64.params[0].mode, "direct");
+  assert.equal(fnWrapF64.params[0].slot, 0);
+
+  const fnWrapV128 = classifyWasm32Function(
+    { name: "fn_wrap_v128", returnType: "WrapV128", params: [{ name: "x", type: "WrapV128" }] },
+    typeMap,
+  );
+  assert.equal(fnWrapV128.returnClass.mode, "wasm_v128");
+  assert.equal(fnWrapV128.returnClass.register, "WASM_V128");
+  assert.equal(fnWrapV128.params[0].mode, "wasm_v128");
+  assert.equal(fnWrapV128.params[0].slot, 0);
+
+  const fnWrapNested = classifyWasm32Function(
+    { name: "fn_wrap_nested", returnType: "WrapNestedU64", params: [{ name: "x", type: "WrapNestedU64" }] },
+    typeMap,
+  );
+  assert.equal(fnWrapNested.returnClass.mode, "wasm_i64");
+  assert.equal(fnWrapNested.returnClass.register, "WASM_I64");
+  assert.equal(fnWrapNested.params[0].mode, "direct");
+  assert.equal(fnWrapNested.params[0].slot, 0);
+
+  // 3. Nominal multi-field handle & string_view are NEVER unwrapped.
+  const fnHandle = classifyWasm32Function(
+    { name: "fn_handle", returnType: "EntityHandle", params: [{ name: "h", type: "EntityHandle" }, { name: "sv", type: "StringView" }] },
+    typeMap,
+  );
+  assert.equal(fnHandle.returnClass.mode, "sret_indirect");
+  assert.equal(fnHandle.params[0].mode, "linear_stack_ptr");
+  assert.equal(fnHandle.params[1].mode, "linear_stack_ptr");
+
+  // 4. Cross-check directly against locked Clang 22.1.6 emitted LLVM IR (`WebAssemblyABIInfo`).
+  await withTempWorkDir("tsfg-wasm-cc-probe-", async (workDir) => {
+    const cPath = path.join(workDir, "cc_probe.c");
+    const llPath = path.join(workDir, "cc_probe.ll");
+    await writeFile(
+      cPath,
+      [
+        "#include <stdint.h>",
+        "#include <wasm_simd128.h>",
+        "typedef struct { uint8_t a, b; } PairU8;",
+        "typedef struct { uint16_t a, b; } PairU16;",
+        "typedef struct { uint64_t a; } WrapU64;",
+        "typedef struct { double a; } WrapF64;",
+        "typedef struct { v128_t a; } WrapV128;",
+        "typedef struct { WrapU64 inner; } WrapNestedU64;",
+        "PairU8 fn_pair_u8(PairU8 x) { return x; }",
+        "PairU16 fn_pair_u16(PairU16 x) { return x; }",
+        "WrapU64 fn_wrap_u64(WrapU64 x) { return x; }",
+        "WrapF64 fn_wrap_f64(WrapF64 x) { return x; }",
+        "WrapV128 fn_wrap_v128(WrapV128 x) { return x; }",
+        "WrapNestedU64 fn_wrap_nested(WrapNestedU64 x) { return x; }",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    runToolChecked(tools.clang, [...CLANG_COMMON_FLAGS, "-O0", "-S", "-emit-llvm", cPath, "-o", llPath], {
+      cwd: workDir,
+    });
+    const ir = await readFile(llPath, "utf8");
+    assert.match(ir, /define\s+hidden\s+void\s+@fn_pair_u8\([^)]*sret\(%struct\.PairU8\)[^)]*byval\(%struct\.PairU8\)/);
+    assert.match(ir, /define\s+hidden\s+void\s+@fn_pair_u16\([^)]*sret\(%struct\.PairU16\)[^)]*byval\(%struct\.PairU16\)/);
+    assert.match(ir, /define\s+hidden\s+i64\s+@fn_wrap_u64\(i64\s+/);
+    assert.match(ir, /define\s+hidden\s+double\s+@fn_wrap_f64\(double\s+/);
+    assert.match(ir, /define\s+hidden\s+<4 x i32>\s+@fn_wrap_v128\(<4 x i32>\s+/);
+    assert.match(ir, /define\s+hidden\s+i64\s+@fn_wrap_nested\(i64\s+/);
+  });
 });

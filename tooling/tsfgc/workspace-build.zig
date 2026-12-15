@@ -141,8 +141,11 @@ pub fn buildSingleTargetWithClients(
     }
 
     const eff_aot_mode = aot_mod.effectiveAotMode(opts.target, aot_mode);
+    const is_wasm_target = std.mem.eql(u8, opts.target, aot_mod.WASM32_WEB_TARGET);
+    const is_wasm_auto = eff_emit_aot and is_wasm_target and std.mem.eql(u8, opts.web_threading, "auto");
+    const primary_web_threading: []const u8 = if (is_wasm_auto) "single" else opts.web_threading;
 
-    const key = try ws_cache.computeBuildKeyAlloc(
+    const key = try ws_cache.computeBuildKeyWithThreadingAlloc(
         allocator,
         manifest_raw,
         refl_mode,
@@ -153,6 +156,7 @@ pub fn buildSingleTargetWithClients(
         opts.target,
         eff_aot_mode,
         eff_profile_str,
+        opts.web_threading,
         deps_ctx.dep_digests,
         pkg_source_modules,
     );
@@ -186,6 +190,21 @@ pub fn buildSingleTargetWithClients(
     defer allocator.free(cache_aot_file);
     const cache_pdb_file = try std.fmt.allocPrint(allocator, "{s}/{s}.pdb", .{ cache_dir, key.hex[0..16] });
     defer allocator.free(cache_pdb_file);
+    const cache_debug_file: ?[]u8 = if (is_wasm_target)
+        try std.fmt.allocPrint(allocator, "{s}/{s}.wasm.debug", .{ cache_dir, key.hex[0..16] })
+    else
+        null;
+    defer if (cache_debug_file) |p| allocator.free(p);
+    const cache_shared_aot_file: ?[]u8 = if (is_wasm_auto)
+        try std.fmt.allocPrint(allocator, "{s}/{s}.shared.{s}", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(opts.target, eff_aot_mode) })
+    else
+        null;
+    defer if (cache_shared_aot_file) |p| allocator.free(p);
+    const cache_shared_debug_file: ?[]u8 = if (is_wasm_auto)
+        try std.fmt.allocPrint(allocator, "{s}/{s}.shared.wasm.debug", .{ cache_dir, key.hex[0..16] })
+    else
+        null;
+    defer if (cache_shared_debug_file) |p| allocator.free(p);
 
     var artifacts = ws_cache.CachedBuildArtifacts{};
     defer artifacts.deinit(allocator);
@@ -201,6 +220,9 @@ pub fn buildSingleTargetWithClients(
             cache_file,
             cache_aot_file,
             cache_pdb_file,
+            cache_debug_file,
+            cache_shared_aot_file,
+            cache_shared_debug_file,
             build_key,
             eff_emit_tbc,
             eff_emit_aot,
@@ -218,6 +240,12 @@ pub fn buildSingleTargetWithClients(
     errdefer if (aot_path) |p| allocator.free(p);
     var pdb_path: ?[]u8 = null;
     errdefer if (pdb_path) |p| allocator.free(p);
+    var debug_symbols_path: ?[]u8 = null;
+    errdefer if (debug_symbols_path) |p| allocator.free(p);
+    var shared_aot_path: ?[]u8 = null;
+    errdefer if (shared_aot_path) |p| allocator.free(p);
+    var shared_debug_symbols_path: ?[]u8 = null;
+    errdefer if (shared_debug_symbols_path) |p| allocator.free(p);
 
     if (!cache_hit) {
         if (!ju.fileExists(io, primary_abs)) {
@@ -256,13 +284,14 @@ pub fn buildSingleTargetWithClients(
         if (eff_emit_tbc) emit_flags |= core_mod.EmitFlags.BYTECODE;
         if (need_tmeta) emit_flags |= core_mod.EmitFlags.TMETA;
         if (eff_emit_aot) {
-            emit_flags |= aot_mod.buildCoreIrEmitFlags(
+            emit_flags |= aot_mod.buildCoreIrEmitFlagsWithThreading(
                 opts.target,
                 eff_aot_mode,
                 eff_profile_str,
                 false,
                 null,
                 false,
+                primary_web_threading,
             );
         }
         single_pass_dual = eff_emit_tbc and eff_emit_aot;
@@ -300,7 +329,7 @@ pub fn buildSingleTargetWithClients(
         }
 
         if (eff_emit_tbc) {
-            const abi_env = try pkg_mod.buildCanonicalAbiEnvelopeAlloc(allocator, proj_name);
+            const abi_env = try pkg_mod.buildCanonicalAbiEnvelopeForTargetAlloc(allocator, proj_name, opts.target);
             artifacts.abi_bytes = abi_env.bytes;
             defer allocator.free(abi_env.abi_hash);
             artifacts.tmeta_bytes = try pkg_tmeta.buildCanonicalTmetaEnvelopeFromCoreAlloc(allocator, proj_name, abi_env.abi_hash, core_out.tmeta);
@@ -375,7 +404,7 @@ pub fn buildSingleTargetWithClients(
                 source_refs[si] = .{ .path = m.path, .content = m.content };
             }
 
-            const sealed = try pkg_mod.sealTpkgFullAlloc(
+            const sealed = try pkg_mod.sealTpkgForTargetAlloc(
                 allocator,
                 proj_name,
                 proj_ver,
@@ -389,6 +418,7 @@ pub fn buildSingleTargetWithClients(
                 primary_norm,
                 source_refs,
                 execution_tier,
+                opts.target,
             );
             defer allocator.free(sealed.digest);
             artifacts.tpkg_bytes = sealed.bytes;
@@ -396,11 +426,19 @@ pub fn buildSingleTargetWithClients(
 
         var aot_sha: ?[]u8 = null;
         defer if (aot_sha) |s| allocator.free(s);
+        var shared_aot_sha: ?[]u8 = null;
+        defer if (shared_aot_sha) |s| allocator.free(s);
         if (eff_emit_aot) {
-            const aot_out = try ws_manifest.buildAotOutputPathAlloc(allocator, out_dir, proj_name, opts.target, eff_aot_mode);
+            const base_aot_out = try ws_manifest.buildAotOutputPathAlloc(allocator, out_dir, proj_name, opts.target, eff_aot_mode);
+            defer allocator.free(base_aot_out);
+            const aot_out = if (is_wasm_auto)
+                try aot_mod.deriveWebVariantPathAlloc(allocator, base_aot_out, "single")
+            else
+                try allocator.dupe(u8, base_aot_out);
             defer allocator.free(aot_out);
             var art = try aot_mod.linkAotFromCoreOutput(allocator, io, sdk, &core_out, .{
                 .target = opts.target,
+                .web_threading = primary_web_threading,
                 .mode = eff_aot_mode,
                 .profile = eff_profile_str,
                 .fast_dev = false,
@@ -416,9 +454,10 @@ pub fn buildSingleTargetWithClients(
             defer art.deinit();
             aot_path = try allocator.dupe(u8, art.out_path);
             if (art.pdb_path) |pp| pdb_path = try allocator.dupe(u8, pp);
+            if (art.debug_symbols_path) |dp| debug_symbols_path = try allocator.dupe(u8, dp);
             timings.lld_link_ns = art.timings.lld_link_ns;
 
-            // Cache the linked AOT binary & optional PDB inside `.tsfg-cache/`
+            // Cache the linked AOT binary & optional PDB / detached Wasm debug symbols inside `.tsfg-cache/`
             if (ju.readFileAlloc(allocator, io, art.out_path, 128 * 1024 * 1024)) |ab| {
                 defer allocator.free(ab);
                 aot_sha = try ju.sha256PrefixedAlloc(allocator, ab);
@@ -430,9 +469,82 @@ pub fn buildSingleTargetWithClients(
                     try ju.writeFileBytes(io, cache_pdb_file, pb);
                 } else |_| {}
             }
+            if (art.debug_symbols_path) |dp| {
+                if (cache_debug_file) |cdf| {
+                    if (ju.readFileAlloc(allocator, io, dp, 128 * 1024 * 1024)) |db| {
+                        defer allocator.free(db);
+                        try ju.writeFileBytes(io, cdf, db);
+                    } else |_| {}
+                }
+            }
+
+            if (is_wasm_auto) {
+                const shared_emit_flags = aot_mod.buildCoreIrEmitFlagsWithThreading(
+                    opts.target,
+                    eff_aot_mode,
+                    eff_profile_str,
+                    false,
+                    null,
+                    false,
+                    "shared",
+                );
+                const t_shared_core = std.Io.Timestamp.now(io, .awake);
+                var shared_core = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
+                    .emit_flags = shared_emit_flags,
+                    .bytecode_version = 3,
+                    .target_triple = triple,
+                    .entry_export_name = entry_fn,
+                    .emit_only_fn_ids = if (deps_ctx.vm_tier_directives.len > 0) deps_ctx.vm_tier_directives else null,
+                });
+                defer shared_core.deinit();
+                const shared_core_ns = ju.elapsedNs(t_shared_core, io);
+                timings.mlir_llvm_codegen_ns +|= shared_core_ns;
+                if (shared_core.status != 0 or shared_core.aot_obj.len == 0) {
+                    try ju.writeStderr(io, if (shared_core.error_utf8.len > 0) shared_core.error_utf8 else "tsfgc build: shared wasm core-ir emit failed");
+                    try ju.writeStderr(io, "\n");
+                    return error.CoreIrEmitFailed;
+                }
+                const shared_aot_out = try aot_mod.deriveWebVariantPathAlloc(allocator, base_aot_out, "shared");
+                defer allocator.free(shared_aot_out);
+                var shared_art = try aot_mod.linkAotFromCoreOutput(allocator, io, sdk, &shared_core, .{
+                    .target = opts.target,
+                    .web_threading = "shared",
+                    .mode = eff_aot_mode,
+                    .profile = eff_profile_str,
+                    .fast_dev = false,
+                    .emit_pdb = true,
+                    .out_dir = out_dir,
+                    .out_path = shared_aot_out,
+                    .tag = proj_name,
+                    .source_hint = primary_abs,
+                    .mlir_llvm_codegen_ns = shared_core_ns,
+                });
+                defer shared_art.deinit();
+                shared_aot_path = try allocator.dupe(u8, shared_art.out_path);
+                if (shared_art.debug_symbols_path) |sdp| {
+                    shared_debug_symbols_path = try allocator.dupe(u8, sdp);
+                }
+                timings.lld_link_ns +|= shared_art.timings.lld_link_ns;
+
+                if (cache_shared_aot_file) |csaf| {
+                    if (ju.readFileAlloc(allocator, io, shared_art.out_path, 128 * 1024 * 1024)) |sab| {
+                        defer allocator.free(sab);
+                        shared_aot_sha = try ju.sha256PrefixedAlloc(allocator, sab);
+                        try ju.writeFileBytes(io, csaf, sab);
+                    } else |_| {}
+                }
+                if (shared_art.debug_symbols_path) |sdp| {
+                    if (cache_shared_debug_file) |csdf| {
+                        if (ju.readFileAlloc(allocator, io, sdp, 128 * 1024 * 1024)) |sdb| {
+                            defer allocator.free(sdb);
+                            try ju.writeFileBytes(io, csdf, sdb);
+                        } else |_| {}
+                    }
+                }
+            }
         }
 
-        try ws_cache.writeCacheManifest(allocator, io, cache_file, build_key, &artifacts, aot_sha);
+        try ws_cache.writeCacheManifest(allocator, io, cache_file, build_key, &artifacts, aot_sha, shared_aot_sha);
     }
 
     var abi_path: ?[]u8 = null;
@@ -469,7 +581,12 @@ pub fn buildSingleTargetWithClients(
     }
 
     if (cache_hit and eff_emit_aot) {
-        aot_path = try ws_manifest.buildAotOutputPathAlloc(allocator, out_dir, proj_name, opts.target, eff_aot_mode);
+        const base_aot_out = try ws_manifest.buildAotOutputPathAlloc(allocator, out_dir, proj_name, opts.target, eff_aot_mode);
+        defer allocator.free(base_aot_out);
+        aot_path = if (is_wasm_auto)
+            try aot_mod.deriveWebVariantPathAlloc(allocator, base_aot_out, "single")
+        else
+            try allocator.dupe(u8, base_aot_out);
         var need_write_aot = true;
         if (ju.readFileAlloc(allocator, io, aot_path.?, 128 * 1024 * 1024)) |existing| {
             defer allocator.free(existing);
@@ -483,6 +600,18 @@ pub fn buildSingleTargetWithClients(
             const stem = if (ext.len > 0) aot_path.?[0 .. aot_path.?.len - ext.len] else aot_path.?;
             pdb_path = try std.fmt.allocPrint(allocator, "{s}.pdb", .{stem});
             try ju.writeFileBytes(io, pdb_path.?, artifacts.cached_pdb_bytes);
+        }
+        if (artifacts.cached_debug_symbols_bytes.len > 0) {
+            debug_symbols_path = try std.fmt.allocPrint(allocator, "{s}.debug", .{aot_path.?});
+            try ju.writeFileBytes(io, debug_symbols_path.?, artifacts.cached_debug_symbols_bytes);
+        }
+        if (is_wasm_auto and artifacts.cached_shared_aot_bytes.len > 0) {
+            shared_aot_path = try aot_mod.deriveWebVariantPathAlloc(allocator, base_aot_out, "shared");
+            try ju.writeFileBytes(io, shared_aot_path.?, artifacts.cached_shared_aot_bytes);
+            if (artifacts.cached_shared_debug_symbols_bytes.len > 0) {
+                shared_debug_symbols_path = try std.fmt.allocPrint(allocator, "{s}.debug", .{shared_aot_path.?});
+                try ju.writeFileBytes(io, shared_debug_symbols_path.?, artifacts.cached_shared_debug_symbols_bytes);
+            }
         }
     }
 
@@ -510,6 +639,9 @@ pub fn buildSingleTargetWithClients(
         .dts_path = dts_path,
         .aot_path = aot_path,
         .pdb_path = pdb_path,
+        .debug_symbols_path = debug_symbols_path,
+        .shared_aot_path = shared_aot_path,
+        .shared_debug_symbols_path = shared_debug_symbols_path,
         .watched_files = try watched_list.toOwnedSlice(allocator),
         .timings = timings,
     };
@@ -712,6 +844,16 @@ pub fn runBuildOrWorkspaceCommand(
             try ws_manifest.appendNullableJsonStr(&summary, allocator, o.aot_path);
             try summary.appendSlice(allocator, ",\"pdbPath\":");
             try ws_manifest.appendNullableJsonStr(&summary, allocator, o.pdb_path);
+            try summary.appendSlice(allocator, ",\"debugSymbolsPath\":");
+            try ws_manifest.appendNullableJsonStr(&summary, allocator, o.debug_symbols_path);
+            if (o.shared_aot_path) |sp| {
+                try summary.appendSlice(allocator, ",\"sharedAotPath\":");
+                try ju.appendJsonString(&summary, allocator, sp);
+            }
+            if (o.shared_debug_symbols_path) |sdp| {
+                try summary.appendSlice(allocator, ",\"sharedDebugSymbolsPath\":");
+                try ju.appendJsonString(&summary, allocator, sdp);
+            }
             try summary.appendSlice(allocator, "}}");
         }
         try summary.append(allocator, ']');

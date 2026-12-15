@@ -28,6 +28,8 @@ const c_vb = @import("c-abi/vec-binary-abi.zig");
 comptime {
     _ = c_ecs;
     _ = web_exports;
+    _ = core_rt.numeric_ops.tsfg_rt_det_fmod_f64;
+    _ = core_rt.numeric_ops.tsfg_rt_det_fmod_f32;
 }
 
 pub const ABI_VERSION = c_eng.ABI_VERSION;
@@ -592,4 +594,8 @@ test {
     _ = @import("c-abi/tests.zig");
     _ = @import("web-host.zig");
     _ = @import("web-exports.zig");
+    _ = @import("gen-gc.zig");
+    _ = @import("core/numeric-ops.zig");
+    _ = @import("abi.zig");
+    _ = @import("protocols.zig");
 }

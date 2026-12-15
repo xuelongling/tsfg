@@ -61,7 +61,13 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
     if (op == "-") return roundF16(mlir::arith::SubFOp::create(mb.b, loc(), lf, rf));
     if (op == "*") return roundF16(mlir::arith::MulFOp::create(mb.b, loc(), lf, rf));
     if (op == "/") return roundF16(mlir::arith::DivFOp::create(mb.b, loc(), lf, rf));
-    if (op == "%") return roundF16(mlir::arith::RemFOp::create(mb.b, loc(), lf, rf));
+    if (op == "%") {
+      if (mb.isWasm32) {
+        mb.declareExtern("tsfg_rt_det_fmod_f32", mb.f32Ty, {mb.f32Ty, mb.f32Ty});
+        return roundF16(mb.callRet("tsfg_rt_det_fmod_f32", mb.f32Ty, {lf, rf}));
+      }
+      return roundF16(mlir::arith::RemFOp::create(mb.b, loc(), lf, rf));
+    }
     if (op == "<") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLT, lf, rf))};
     if (op == "<=") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLE, lf, rf))};
     if (op == ">") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OGT, lf, rf))};
@@ -76,7 +82,13 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
     if (op == "-") return {mb.cI16(TAG_F32), mb.canonF32(mlir::arith::SubFOp::create(mb.b, loc(), lf, rf))};
     if (op == "*") return {mb.cI16(TAG_F32), mb.canonF32(mlir::arith::MulFOp::create(mb.b, loc(), lf, rf))};
     if (op == "/") return {mb.cI16(TAG_F32), mb.canonF32(mlir::arith::DivFOp::create(mb.b, loc(), lf, rf))};
-    if (op == "%") return {mb.cI16(TAG_F32), mb.canonF32(mlir::arith::RemFOp::create(mb.b, loc(), lf, rf))};
+    if (op == "%") {
+      if (mb.isWasm32) {
+        mb.declareExtern("tsfg_rt_det_fmod_f32", mb.f32Ty, {mb.f32Ty, mb.f32Ty});
+        return {mb.cI16(TAG_F32), mb.canonF32(mb.callRet("tsfg_rt_det_fmod_f32", mb.f32Ty, {lf, rf}))};
+      }
+      return {mb.cI16(TAG_F32), mb.canonF32(mlir::arith::RemFOp::create(mb.b, loc(), lf, rf))};
+    }
     if (op == "<") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLT, lf, rf))};
     if (op == "<=") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLE, lf, rf))};
     if (op == ">") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OGT, lf, rf))};
@@ -91,7 +103,13 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
     if (op == "-") return {mb.cI16(TAG_F64), mb.canonF64(mlir::arith::SubFOp::create(mb.b, loc(), lf, rf))};
     if (op == "*") return {mb.cI16(TAG_F64), mb.canonF64(mlir::arith::MulFOp::create(mb.b, loc(), lf, rf))};
     if (op == "/") return {mb.cI16(TAG_F64), mb.canonF64(mlir::arith::DivFOp::create(mb.b, loc(), lf, rf))};
-    if (op == "%") return {mb.cI16(TAG_F64), mb.canonF64(mlir::arith::RemFOp::create(mb.b, loc(), lf, rf))};
+    if (op == "%") {
+      if (mb.isWasm32) {
+        mb.declareExtern("tsfg_rt_det_fmod_f64", mb.f64Ty, {mb.f64Ty, mb.f64Ty});
+        return {mb.cI16(TAG_F64), mb.canonF64(mb.callRet("tsfg_rt_det_fmod_f64", mb.f64Ty, {lf, rf}))};
+      }
+      return {mb.cI16(TAG_F64), mb.canonF64(mlir::arith::RemFOp::create(mb.b, loc(), lf, rf))};
+    }
     if (op == "<") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLT, lf, rf))};
     if (op == "<=") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLE, lf, rf))};
     if (op == ">") return {mb.cI16(TAG_BOOL), mb.boolToPay(mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OGT, lf, rf))};

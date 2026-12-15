@@ -57,6 +57,7 @@ export const WEB_LOADER_FILES = Object.freeze([
   "host-imports.mjs",
   "job-worker.mjs",
   "minigame-loader.mjs",
+  "worker-pool.mjs",
 ]);
 
 const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
@@ -164,11 +165,19 @@ export function compressWasmBrotli(wasmBytes, profile) {
   return brotliCompressSync(input, { params: webBrotliParams(profile, input.length) });
 }
 
-export function verifyWasmBrotliEquivalence(wasmBytes, brBytes) {
-  const raw = Buffer.isBuffer(wasmBytes) ? wasmBytes : Buffer.from(wasmBytes);
-  const compressed = Buffer.isBuffer(brBytes) ? brBytes : Buffer.from(brBytes);
-  const decompressed = brotliDecompressSync(compressed);
-  return decompressed.equals(raw);
+export function verifyWasmBrotliEquivalence(wasmBytes, brBytes, profile = null) {
+  try {
+    const raw = Buffer.isBuffer(wasmBytes) ? wasmBytes : Buffer.from(wasmBytes);
+    const compressed = Buffer.isBuffer(brBytes) ? brBytes : Buffer.from(brBytes);
+    const decompressed = brotliDecompressSync(compressed);
+    if (!decompressed.equals(raw)) return false;
+    if (profile !== null && profile !== undefined) {
+      return compressed.equals(compressWasmBrotli(raw, profile));
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function readUnsignedLeb128(buffer, startOffset) {
@@ -218,10 +227,11 @@ export function inspectWasmBinary(wasmBytes, { expectShared = false, expectStrip
   if (buffer.length < 8 || !buffer.subarray(0, 8).equals(WASM_MAGIC)) {
     throw new Error("Wasm binary lacks valid \\0asm header");
   }
-  if (!WebAssembly.validate(buffer)) {
+  const wasmView = new Uint8Array(buffer);
+  if (!WebAssembly.validate(wasmView)) {
     throw new Error("Wasm binary failed WebAssembly.validate()");
   }
-  const mod = new WebAssembly.Module(buffer);
+  const mod = new WebAssembly.Module(wasmView);
   const imports = WebAssembly.Module.imports(mod);
   const exportsList = WebAssembly.Module.exports(mod);
   const customSections = parseWasmCustomSections(buffer);
@@ -284,18 +294,29 @@ function canonicalizeLlvmIrDebugPaths(irText, replacements) {
   const pairs = [];
   for (const [source, label] of replacements) {
     if (!source || source.length <= 1) continue;
-    pairs.push([source, label]);
-    const slashForm = source.replaceAll("\\", "/");
-    if (slashForm !== source) pairs.push([slashForm, label]);
-    const backForm = source.replaceAll("/", "\\");
-    if (backForm !== source) pairs.push([backForm, label]);
+    const forms = new Set([
+      source,
+      source.replaceAll("\\", "/"),
+      source.replaceAll("/", "\\"),
+      source.replaceAll("\\", "/").replaceAll("/", "\\5C"),
+      source.replaceAll("\\", "/").replaceAll("/", "\\5c"),
+    ]);
+    for (const form of forms) {
+      if (form.length > 1) pairs.push([form, label]);
+    }
   }
   pairs.sort((left, right) => right[0].length - left[0].length);
   for (const [from, to] of pairs) {
     normalized = normalized.replaceAll(from, to);
   }
-  normalized = normalized.replace(/\.build\/zig-global-cache\/b\/[0-9a-f]{32}/g, ".build/zig-builtin");
-  normalized = normalized.replace(/\.build\/zig-cache\/b\/[0-9a-f]{32}/g, ".build/zig-builtin");
+  normalized = normalized.replace(
+    /\.build(?:\/|\\|\\5[Cc])zig-global-cache(?:\/|\\|\\5[Cc])b(?:\/|\\|\\5[Cc])[0-9a-f]{32}/g,
+    ".build/zig-builtin",
+  );
+  normalized = normalized.replace(
+    /\.build(?:\/|\\|\\5[Cc])zig-cache(?:\/|\\|\\5[Cc])b(?:\/|\\|\\5[Cc])[0-9a-f]{32}/g,
+    ".build/zig-builtin",
+  );
   return normalized;
 }
 
@@ -332,6 +353,7 @@ function wasmLdFlagsForVariant(variant) {
     "--export-dynamic",
     "--export-table",
     "--growable-table",
+    "--export=__stack_pointer",
     "--gc-sections",
     `--initial-memory=${WEB_INITIAL_MEMORY}`,
   ];
@@ -341,6 +363,9 @@ function wasmLdFlagsForVariant(variant) {
       "--export-memory",
       "--shared-memory",
       `--max-memory=${WEB_SHARED_MAX_MEMORY}`,
+      "--export-if-defined=__tls_size",
+      "--export-if-defined=__tls_align",
+      "--export-if-defined=__wasm_init_tls",
     );
   }
   return flags;
@@ -421,12 +446,12 @@ async function compileWasmVariant({
     runBuildTool(toolName, executable, toolArgs, cwd, environment, false);
   };
 
-  const linkInputs = [objPath];
+  const sandboxObj = `/build/wasm-${variant}/tsfg-runtime.${variant}.o`;
+  const linkInputs = [sandboxContext ? sandboxObj : objPath];
   const zigDir = path.dirname(tools.zig);
 
   if (sandboxContext) {
     // Full Linux sandbox mounts sourceRoot -> /workspace, closure -> /toolchain, workRoot -> /build.
-    const sandboxObj = `/build/wasm-${variant}/tsfg-runtime.${variant}.o`;
     const sandboxZigArgs = [
       "build-obj",
       useRuntimeEntry ? "runtime/web-exports.zig" : `/build/wasm-${variant}/smoke-src/web-smoke.zig`,
@@ -443,7 +468,7 @@ async function compileWasmVariant({
       "--cache-dir", `/build/wasm-${variant}/zig-cache`,
       "--global-cache-dir", `/build/wasm-${variant}/zig-global-cache`,
     ];
-    runTool("zig", tools.zig, sandboxZigArgs, sourceRoot, false);
+    runTool("zig", "/toolchain/zig/zig", sandboxZigArgs, sourceRoot, false);
   } else if (supportsLinuxMountNamespace()) {
     // Private Linux mount namespace canonicalizes workspace/build/toolchain paths to fixed
     // /mnt/{workspace,build,toolchain} mounts so both `.wasm` and detached `.wasm.debug` are
@@ -481,7 +506,13 @@ async function compileWasmVariant({
       "/usr/bin/unshare",
       ["-U", "-r", "-m", "/bin/sh", "-c", nsScript, "--", zigCwd, variantWork, zigDir, ...nsZigArgs],
       variantWork,
-      { ...environment, PATH: `/usr/bin:/bin:${environment.PATH ?? ""}` },
+      {
+        ...environment,
+        HOME: "/mnt/build",
+        PATH: `/usr/bin:/bin:${environment.PATH ?? ""}`,
+        PWD: "/mnt/workspace",
+        TMPDIR: "/mnt/build",
+      },
       false,
     );
   } else {
@@ -534,7 +565,7 @@ async function compileWasmVariant({
           "--zig-lib-dir", tools.zigLibDir,
           "-target", "wasm32-freestanding",
           "-mcpu", mcpu,
-          `-O${zigOptimize}`,
+          "-OReleaseSafe",
           "-j1",
           singleThreadedFlag,
           "-fno-lto",
@@ -554,9 +585,12 @@ async function compileWasmVariant({
     }
   }
 
+  const ldOutput = sandboxContext
+    ? `/build/${path.basename(rawWasmOutput)}`
+    : rawWasmOutput;
   const ldArgs = [
     ...wasmLdFlagsForVariant(variant),
-    "-o", rawWasmOutput,
+    "-o", ldOutput,
     ...linkInputs,
   ];
   runTool("wasm-ld", tools.wasmLd, ldArgs, variantWork, true);
@@ -665,6 +699,13 @@ export async function buildWeb(options, runtime, workspaceState, networkCanary) 
     if (hasFullLinuxSandbox(runtime)) {
       const compiled = await compileSandbox(runtime, sourceRoot, controlRoot);
       const sysroot = path.join(runtime.closurePath, "debian-sysroot");
+      environment.TSFG_CANONICAL_SOURCE = sourceRoot;
+      environment.TSFG_CANONICAL_WORK = workRoot;
+      environment.TSFG_CANONICAL_TOOLCHAIN = runtime.closurePath;
+      environment.TSFG_SANDBOX_WORKING_DIRECTORY = "/workspace";
+      environment.HOME = "/build";
+      environment.PWD = "/workspace";
+      environment.TMPDIR = "/build";
       sandboxContext = {
         executable: compiled.executable,
         loader: path.join(sysroot, "lib", "x86_64-linux-gnu", "ld-linux-x86-64.so.2"),
@@ -729,7 +770,7 @@ export async function buildWeb(options, runtime, workspaceState, networkCanary) 
       productVersion: identity.productVersion,
       publishable: workspaceState.publishable,
       schemaVersion: "1",
-      toolchainClosureDigest: runtime.lockDigest,
+      toolchainClosureDigest: identity.buildIdentity.toolchainClosureDigest,
       webThreading,
     };
     await writeFile(
@@ -825,7 +866,7 @@ export async function packageWeb(options, runtime, workspaceState, networkCanary
       metadata.productVersion !== identity.productVersion ||
       !(await validProducerEvidence(metadata.producer, identity, target, profile, workspaceState.root)) ||
       metadata.publishable !== true ||
-      metadata.toolchainClosureDigest !== runtime.lockDigest
+      metadata.toolchainClosureDigest !== identity.buildIdentity.toolchainClosureDigest
     ) {
       throw new PackageFailureError("build metadata does not match the current Build Identity");
     }
@@ -898,7 +939,7 @@ export async function packageWeb(options, runtime, workspaceState, networkCanary
       }
 
       const brBytes = compressWasmBrotli(strippedBytes, profile);
-      if (!verifyWasmBrotliEquivalence(strippedBytes, brBytes)) {
+      if (!verifyWasmBrotliEquivalence(strippedBytes, brBytes, profile)) {
         throw new PackageFailureError(`brotli roundtrip verification failed for ${payload.path}`);
       }
       const brPath = `${payload.path}.br`;
@@ -924,11 +965,22 @@ export async function packageWeb(options, runtime, workspaceState, networkCanary
       { kind: "package-staging", value: stagingRoot },
       { kind: "build-input", value: input },
       { kind: "package-output", value: output },
+      { kind: "compilation-cache", value: metadata.producer?.compilationCache?.root },
       { kind: "ci-run-id", value: process.env.CI_RUN_ID },
       { kind: "github-run-id", value: process.env.GITHUB_RUN_ID },
       { kind: "hostname", value: process.env.HOSTNAME },
       { kind: "computer-name", value: process.env.COMPUTERNAME },
     ].filter(({ value }) => typeof value === "string" && value.length > 0);
+    for (const [kind, value] of [
+      ["home", process.env.HOME],
+      ["user-profile", process.env.USERPROFILE],
+      ["user", process.env.USER],
+      ["username", process.env.USERNAME],
+    ]) {
+      if (typeof value === "string" && value.length >= 4) {
+        forbiddenValues.push({ kind, value });
+      }
+    }
     for (const { kind, value } of [...forbiddenValues]) {
       forbiddenValues.push(
         { kind, value: value.replaceAll("\\", "/") },
@@ -956,7 +1008,7 @@ export async function packageWeb(options, runtime, workspaceState, networkCanary
       })),
       productVersion: identity.productVersion,
       schemaVersion: "1",
-      toolchainClosureDigest: runtime.lockDigest,
+      toolchainClosureDigest: identity.buildIdentity.toolchainClosureDigest,
     };
     const artifactManifestBytes = Buffer.from(canonicalize(artifactManifest));
     const archiveMembers = [
@@ -1064,6 +1116,7 @@ function selectWebFixtures(requestedFixture, webThreading) {
 
 function createDirectHostImports(memoryRef, shared) {
   let seed = 0x12345678;
+  /** @type {Record<string, any>} */
   const host = {
     fill_entropy(ptr, len) {
       const p = ptr >>> 0;
@@ -1134,7 +1187,7 @@ async function loadMinigameInScrubbedVm(loaderPath, frozenPkgPath, singleBytes, 
       }
       staticPathObserved = pkgPath;
       const bytesToLoad = singleBrBytes ? brotliDecompressSync(singleBrBytes) : singleBytes;
-      const mod = new WebAssembly.Module(bytesToLoad);
+      const mod = new WebAssembly.Module(new Uint8Array(bytesToLoad));
       const instance = new WebAssembly.Instance(mod, imports);
       return { instance, module: mod };
     },
@@ -1175,7 +1228,7 @@ async function loadMinigameInScrubbedVm(loaderPath, frozenPkgPath, singleBytes, 
   return { handle, staticPathObserved };
 }
 
-async function runSingleWebFixture(fixture, { singleBytes, sharedBytes, singleBrBytes, loaderDir }) {
+async function runSingleWebFixture(fixture, { singleBytes, sharedBytes, singleBrBytes, loaderDir, profile = null }) {
   const normalizeHash = (res) => {
     if (res === null || res === undefined) return null;
     if (typeof res === "object") {
@@ -1188,8 +1241,8 @@ async function runSingleWebFixture(fixture, { singleBytes, sharedBytes, singleBr
     if (!singleBytes) {
       throw new TestFailureError("minigame fixture requires single Wasm payload", "web-fixture-minigame");
     }
-    if (singleBrBytes && !verifyWasmBrotliEquivalence(singleBytes, singleBrBytes)) {
-      throw new TestFailureError("minigame .wasm.br does not match .wasm byte-for-byte", "web-fixture-minigame");
+    if (singleBrBytes && !verifyWasmBrotliEquivalence(singleBytes, singleBrBytes, profile)) {
+      throw new TestFailureError("minigame .wasm.br does not match canonical Brotli encoding of .wasm", "web-fixture-minigame");
     }
     const audit = inspectWasmBinary(singleBytes, { expectShared: false, expectStripped: false });
     const hasFullRuntimeExports = audit.exports.some((e) => e.startsWith("tsfg_web_ecs_run_wave:")) &&
@@ -1239,7 +1292,7 @@ async function runSingleWebFixture(fixture, { singleBytes, sharedBytes, singleBr
     }
     // Direct smoke fallback when full runtime loader exports are absent
     const memRef = { memory: null };
-    const mod = new WebAssembly.Module(singleBytes);
+    const mod = new WebAssembly.Module(new Uint8Array(singleBytes));
     const inst = new WebAssembly.Instance(mod, { tsfg_host: createDirectHostImports(memRef, false) });
     memRef.memory = inst.exports.memory;
     if (typeof inst.exports.tsfg_web_abi_version === "function" && inst.exports.tsfg_web_abi_version() !== 1) {
@@ -1319,7 +1372,8 @@ async function runSingleWebFixture(fixture, { singleBytes, sharedBytes, singleBr
     }
   }
   const memRef = { memory: null };
-  const mod = new WebAssembly.Module(targetBytes);
+  const mod = new WebAssembly.Module(new Uint8Array(targetBytes));
+  /** @type {Record<string, any>} */
   const imports = { tsfg_host: createDirectHostImports(memRef, isIsolated) };
   if (isIsolated) {
     const sharedMem = new WebAssembly.Memory({
@@ -1421,6 +1475,7 @@ export async function testWeb(options, runtime, workspaceState, networkCanary) {
   for (const fixture of fixturesToRun) {
     const outcome = await runSingleWebFixture(fixture, {
       loaderDir: await pathExists(loaderDir) ? loaderDir : null,
+      profile,
       sharedBytes: payloadBytes.get("bin/tsfg-runtime.shared.wasm") ?? null,
       singleBrBytes: null,
       singleBytes: payloadBytes.get("bin/tsfg-runtime.single.wasm") ?? null,
@@ -1495,7 +1550,9 @@ export async function testWebPackage(options, runtime, workspaceState, networkCa
     );
   }
   const webThreading = bundle.manifest.buildIdentity.options?.webThreading ?? "auto";
-  const entries = new Map(bundle.archiveEntries.map((entry) => [entry.name, entry]));
+  const entries = new Map(bundle.archiveEntries.map(
+    (entry) => /** @type {[string, any]} */ ([entry.name, entry]),
+  ));
   const runtimeRoot = await mkdtemp(path.join(tmpdir(), "tsfg-web-package-runtime-"));
   try {
     const loadersDir = path.join(runtimeRoot, "loaders");
@@ -1515,8 +1572,8 @@ export async function testWebPackage(options, runtime, workspaceState, networkCa
         throw new TestFailureError(`package is missing ${variant} web artifact set`, "package-integrity");
       }
       inspectWasmBinary(wasmEntry.bytes, { expectShared: variant === "shared", expectStripped: true });
-      if (!verifyWasmBrotliEquivalence(wasmEntry.bytes, brEntry.bytes)) {
-        throw new TestFailureError(`brotli mismatch for bin/tsfg-runtime.${variant}.wasm.br`, "package-integrity");
+      if (!verifyWasmBrotliEquivalence(wasmEntry.bytes, brEntry.bytes, profile)) {
+        throw new TestFailureError(`brotli canonical mismatch for bin/tsfg-runtime.${variant}.wasm.br`, "package-integrity");
       }
     }
     const webFixture = options.get("--web-fixture");
@@ -1527,6 +1584,7 @@ export async function testWebPackage(options, runtime, workspaceState, networkCa
     for (const fixture of fixturesToRun) {
       const outcome = await runSingleWebFixture(fixture, {
         loaderDir: loadersDir,
+        profile,
         sharedBytes: entries.get("bin/tsfg-runtime.shared.wasm")?.bytes ?? null,
         singleBrBytes: entries.get("bin/tsfg-runtime.single.wasm.br")?.bytes ?? null,
         singleBytes: entries.get("bin/tsfg-runtime.single.wasm")?.bytes ?? null,

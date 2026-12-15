@@ -208,20 +208,32 @@ pub const SdkPaths = struct {
         return self.allocator.dupe(u8, name);
     }
 
-    pub fn resolveRuntimeStaticLibAlloc(self: *const SdkPaths, target_name: []const u8) !?[]u8 {
+    pub fn resolveRuntimeStaticLibAlloc(self: *const SdkPaths, target_name: []const u8, web_threading: ?[]const u8) !?[]u8 {
         var env_buf: [1024]u8 = undefined;
         if (std.mem.eql(u8, target_name, "wasm32-web")) {
+            const is_shared_web = if (web_threading) |wt| std.mem.eql(u8, wt, "shared") else false;
+            const variant_env = if (is_shared_web) "TSFG_WASM_SHARED_RUNTIME_LIB" else "TSFG_WASM_SINGLE_RUNTIME_LIB";
+            if (rt.platform.getEnvBuf(variant_env, &env_buf)) |v| {
+                if (ju.fileExists(self.io, v)) return try self.allocator.dupe(u8, v);
+            }
             if (rt.platform.getEnvBuf("TSFG_WASM_RUNTIME_LIB", &env_buf)) |v| {
                 if (ju.fileExists(self.io, v)) return try self.allocator.dupe(u8, v);
             }
+            const variant_dir = if (is_shared_web) "wasm32-web-shared" else "wasm32-web-single";
+            const flat_variant = if (is_shared_web) "libtsfg_runtime_wasm32_shared.a" else "libtsfg_runtime_wasm32_single.a";
             const wasm_candidates = [_][]const []const u8{
-                &.{ self.sdk_root, "lib", "wasm32-web-single", "libtsfg_runtime.a" },
+                &.{ self.sdk_root, "lib", variant_dir, "libtsfg_runtime.a" },
+                &.{ self.sdk_root, "lib", flat_variant },
+                &.{ self.exe_dir, flat_variant },
                 &.{ self.sdk_root, "lib", "wasm32-web", "libtsfg_runtime.a" },
                 &.{ self.sdk_root, "lib", "libtsfg_runtime_wasm32.a" },
                 &.{ self.exe_dir, "libtsfg_runtime_wasm32.a" },
             };
             if (try self.firstExistingJoin(&wasm_candidates)) |p| return p;
             if (rt.platform.getEnvBuf("TSFG_BUILD_ROOT", &env_buf)) |br| {
+                const p_var = try std.fs.path.join(self.allocator, &.{ br, variant_dir, "libtsfg_runtime.a" });
+                if (ju.fileExists(self.io, p_var)) return p_var;
+                self.allocator.free(p_var);
                 const p = try std.fs.path.join(self.allocator, &.{ br, "wasm32-web", "libtsfg_runtime.a" });
                 if (ju.fileExists(self.io, p)) return p;
                 self.allocator.free(p);
@@ -439,15 +451,18 @@ fn firstSubdirAlloc(allocator: std.mem.Allocator, io: std.Io, dir_path: []const 
     var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return null;
     defer dir.close(io);
     var best: ?[]u8 = null;
+    errdefer if (best) |b| allocator.free(b);
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .directory) continue;
         if (best == null or std.mem.order(u8, entry.name, best.?) == .gt) {
+            const dup = try allocator.dupe(u8, entry.name);
             if (best) |b| allocator.free(b);
-            best = try allocator.dupe(u8, entry.name);
+            best = dup;
         }
     }
     const chosen = best orelse return null;
+    best = null;
     defer allocator.free(chosen);
     return try std.fs.path.join(allocator, &.{ dir_path, chosen });
 }
@@ -474,10 +489,13 @@ fn probeWinSdkRoot(allocator: std.mem.Allocator, io: std.Io, root: []const u8) !
         defer allocator.free(flat_base);
         if (try firstSubdirAlloc(allocator, io, flat_base)) |flat_ver| {
             defer allocator.free(flat_ver);
+            const new_ucrt = try std.fs.path.join(allocator, &.{ flat_ver, "ucrt", "x64" });
+            errdefer allocator.free(new_ucrt);
+            const new_um = try std.fs.path.join(allocator, &.{ flat_ver, "um", "x64" });
             allocator.free(ucrt_lib);
             allocator.free(um_lib);
-            ucrt_lib = try std.fs.path.join(allocator, &.{ flat_ver, "ucrt", "x64" });
-            um_lib = try std.fs.path.join(allocator, &.{ flat_ver, "um", "x64" });
+            ucrt_lib = new_ucrt;
+            um_lib = new_um;
         }
     }
 
@@ -509,8 +527,9 @@ fn probeWinSdkRoot(allocator: std.mem.Allocator, io: std.Io, root: []const u8) !
     };
 }
 
-fn findRepoRoot(allocator: std.mem.Allocator, io: std.Io, start_dir: []const u8) !?[]u8 {
+fn walkUpForRepoRoot(allocator: std.mem.Allocator, io: std.Io, start_dir: []const u8) !?[]u8 {
     var cur = try allocator.dupe(u8, start_dir);
+    errdefer allocator.free(cur);
     for (0..8) |_| {
         const reg = try std.fs.path.join(allocator, &.{ cur, "contracts", "registry.json" });
         defer allocator.free(reg);
@@ -526,30 +545,19 @@ fn findRepoRoot(allocator: std.mem.Allocator, io: std.Io, start_dir: []const u8)
         cur = next;
     }
     allocator.free(cur);
-
-    // Also try walking up from current working directory
-    const cwd_z = std.process.currentPathAlloc(io, allocator) catch return null;
-    defer allocator.free(cwd_z);
-    var cur2 = try allocator.dupe(u8, cwd_z);
-    for (0..8) |_| {
-        const reg = try std.fs.path.join(allocator, &.{ cur2, "contracts", "registry.json" });
-        defer allocator.free(reg);
-        const rt_build = try std.fs.path.join(allocator, &.{ cur2, "runtime", "build.zig" });
-        defer allocator.free(rt_build);
-        if (ju.fileExists(io, reg) and ju.fileExists(io, rt_build)) {
-            return cur2;
-        }
-        const parent = std.fs.path.dirname(cur2) orelse break;
-        if (std.mem.eql(u8, parent, cur2)) break;
-        const next = try allocator.dupe(u8, parent);
-        allocator.free(cur2);
-        cur2 = next;
-    }
-    allocator.free(cur2);
     return null;
 }
 
-fn findLockedClosureDir(allocator: std.mem.Allocator, io: std.Io, repo_root: ?[]const u8) !?[]u8 {
+fn findRepoRoot(allocator: std.mem.Allocator, io: std.Io, start_dir: []const u8) !?[]u8 {
+    if (try walkUpForRepoRoot(allocator, io, start_dir)) |found| return found;
+    // Also try walking up from current working directory
+    const cwd_z = std.process.currentPathAlloc(io, allocator) catch return null;
+    defer allocator.free(cwd_z);
+    return walkUpForRepoRoot(allocator, io, cwd_z);
+}
+
+pub fn findLockedClosureDir(allocator: std.mem.Allocator, io: std.Io, repo_root: ?[]const u8) !?[]u8 {
+    const host_platform = rt.platform.TARGET_NAME;
     var env_buf: [1024]u8 = undefined;
     if (rt.platform.getEnvBuf("TSFG_LOCKED_ZIG", &env_buf)) |z| {
         if (std.fs.path.dirname(z)) |d1| {
@@ -568,7 +576,28 @@ fn findLockedClosureDir(allocator: std.mem.Allocator, io: std.Io, repo_root: ?[]
     const cache_dir: []const u8 = rt.platform.getEnvBuf("TSFG_CACHE_DIR", &env_buf) orelse
         rt.platform.getEnvBuf("TSFG_RUNTIME_CACHE", &env_buf) orelse return null;
 
-    const active_ptr = try std.fs.path.join(allocator, &.{ cache_dir, "active", "windows-x86_64-msvc.json" });
+    // 1. Canonical plain-text active pointer written by `eng/build-tool-closure.mjs`:
+    //    `$TSFG_CACHE_DIR/active/<host-platform>` -> `closures/sha256/<hex>/<host-platform>\n`
+    const active_txt = try std.fs.path.join(allocator, &.{ cache_dir, "active", host_platform });
+    defer allocator.free(active_txt);
+    if (ju.readFileAlloc(allocator, io, active_txt, 64 * 1024)) |raw| {
+        defer allocator.free(raw);
+        var line_it = std.mem.splitScalar(u8, raw, '\n');
+        const first_line = std.mem.trim(u8, line_it.first(), " \t\r");
+        if (first_line.len > 0) {
+            const cand = if (std.fs.path.isAbsolute(first_line))
+                try allocator.dupe(u8, first_line)
+            else
+                try std.fs.path.join(allocator, &.{ cache_dir, first_line });
+            if (ju.dirExists(io, cand)) return cand;
+            allocator.free(cand);
+        }
+    } else |_| {}
+
+    // 2. Legacy JSON pointer `$TSFG_CACHE_DIR/active/<host-platform>.json`
+    const active_json_name = try std.fmt.allocPrint(allocator, "{s}.json", .{host_platform});
+    defer allocator.free(active_json_name);
+    const active_ptr = try std.fs.path.join(allocator, &.{ cache_dir, "active", active_json_name });
     defer allocator.free(active_ptr);
     if (ju.readFileAlloc(allocator, io, active_ptr, 256 * 1024)) |raw| {
         defer allocator.free(raw);
@@ -583,7 +612,7 @@ fn findLockedClosureDir(allocator: std.mem.Allocator, io: std.Io, repo_root: ?[]
                 if (parsed.value.object.get("digest")) |dv| {
                     if (dv == .string) {
                         const hex = if (std.mem.startsWith(u8, dv.string, "sha256:")) dv.string[7..] else dv.string;
-                        const p = try std.fs.path.join(allocator, &.{ cache_dir, "closures", "sha256", hex, "windows-x86_64-msvc" });
+                        const p = try std.fs.path.join(allocator, &.{ cache_dir, "closures", "sha256", hex, host_platform });
                         if (ju.dirExists(io, p)) return p;
                         allocator.free(p);
                     }
@@ -592,6 +621,7 @@ fn findLockedClosureDir(allocator: std.mem.Allocator, io: std.Io, repo_root: ?[]
         } else |_| {}
     } else |_| {}
 
+    // 3. Optional `closureDigest` field in `eng/toolchains.lock.json`
     if (repo_root) |rr| {
         const lock_path = try std.fs.path.join(allocator, &.{ rr, "eng", "toolchains.lock.json" });
         defer allocator.free(lock_path);
@@ -602,12 +632,12 @@ fn findLockedClosureDir(allocator: std.mem.Allocator, io: std.Io, repo_root: ?[]
                 if (parsed.value == .object) {
                     if (parsed.value.object.get("targets")) |tv| {
                         if (tv == .object) {
-                            if (tv.object.get("windows-x86_64-msvc")) |wv| {
-                                if (wv == .object) {
-                                    if (wv.object.get("closureDigest")) |cd| {
+                            if (tv.object.get(host_platform)) |hv| {
+                                if (hv == .object) {
+                                    if (hv.object.get("closureDigest")) |cd| {
                                         if (cd == .string) {
                                             const hex = if (std.mem.startsWith(u8, cd.string, "sha256:")) cd.string[7..] else cd.string;
-                                            const p = try std.fs.path.join(allocator, &.{ cache_dir, "closures", "sha256", hex, "windows-x86_64-msvc" });
+                                            const p = try std.fs.path.join(allocator, &.{ cache_dir, "closures", "sha256", hex, host_platform });
                                             if (ju.dirExists(io, p)) return p;
                                             allocator.free(p);
                                         }
@@ -621,20 +651,27 @@ fn findLockedClosureDir(allocator: std.mem.Allocator, io: std.Io, repo_root: ?[]
         } else |_| {}
     }
 
-    // Scan installed closures for a complete windows-x86_64-msvc closure (matches tsfg-paths.mjs)
+    // 4. Scan installed closures for a complete host closure (Linux: llvm/bin/wasm-ld; Windows: MSVC or wasm-ld.exe)
     const closures_root = try std.fs.path.join(allocator, &.{ cache_dir, "closures", "sha256" });
     defer allocator.free(closures_root);
     var root_dir = std.Io.Dir.cwd().openDir(io, closures_root, .{ .iterate = true }) catch return null;
     defer root_dir.close(io);
+    const wasm_ld_name = "wasm-ld" ++ EXE_EXT;
     var it = root_dir.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .directory) continue;
-        const cand = try std.fs.path.join(allocator, &.{ closures_root, entry.name, "windows-x86_64-msvc" });
-        const flat_a = try std.fs.path.join(allocator, &.{ cand, "msvc", "lib", "x64" });
-        defer allocator.free(flat_a);
-        const locked_a = try std.fs.path.join(allocator, &.{ cand, "msvc-tools", "VC", "Tools", "MSVC" });
-        defer allocator.free(locked_a);
-        if (ju.dirExists(io, flat_a) or ju.dirExists(io, locked_a)) return cand;
+        const cand = try std.fs.path.join(allocator, &.{ closures_root, entry.name, host_platform });
+        errdefer allocator.free(cand);
+        const wasm_ld_probe = try std.fs.path.join(allocator, &.{ cand, "llvm", "bin", wasm_ld_name });
+        defer allocator.free(wasm_ld_probe);
+        if (ju.fileExists(io, wasm_ld_probe)) return cand;
+        if (comptime IS_WINDOWS) {
+            const flat_a = try std.fs.path.join(allocator, &.{ cand, "msvc", "lib", "x64" });
+            defer allocator.free(flat_a);
+            const locked_a = try std.fs.path.join(allocator, &.{ cand, "msvc-tools", "VC", "Tools", "MSVC" });
+            defer allocator.free(locked_a);
+            if (ju.dirExists(io, flat_a) or ju.dirExists(io, locked_a)) return cand;
+        }
         allocator.free(cand);
     }
     return null;

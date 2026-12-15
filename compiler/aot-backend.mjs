@@ -336,8 +336,9 @@ export async function compileTsfgWasmPatch(dialectMod, outDir, opts = {}) {
  *   (Or dispatches to `compileTsfgWasmPatch` when `opts.target` is `wasm32-web`.)
  */
 export async function compileTsfgPatchDll(dialectMod, outDir, opts = {}) {
-  if (opts.target === WASM32_WEB_TARGET.target || opts.target === WASM32_WEB_TARGET || opts.target?.target === WASM32_WEB_TARGET.target) {
-    return compileTsfgWasmPatch(dialectMod, outDir, opts);
+  const resolvedTarget = opts.target !== undefined ? resolveTargetDescriptor(opts.target) : WINDOWS_X64_TARGET;
+  if (resolvedTarget.target === WASM32_WEB_TARGET.target || resolvedTarget.triple?.startsWith('wasm32')) {
+    return compileTsfgWasmPatch(dialectMod, outDir, { ...opts, target: resolvedTarget });
   }
   const totalStartNs = process.hrtime.bigint();
   const fastDevLink = Boolean(opts.fastDevLink || opts.fastDev || opts.fastLink);

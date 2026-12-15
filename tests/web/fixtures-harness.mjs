@@ -129,6 +129,17 @@ export function compressDeterministicBrotli(wasmBytes, profile = "release") {
   });
 }
 
+export const WEB_LOADER_NAMES = Object.freeze([
+  "browser-loader.mjs",
+  "engine-worker.mjs",
+  "host-imports.mjs",
+  "job-worker.mjs",
+  "minigame-loader.mjs",
+  "worker-pool.mjs",
+]);
+
+const WEB_ARTIFACT_BUILD_FLAGS_VERSION = "v2:j1:threads1:gc-sections:sp:tls";
+
 /**
  * Builds a synthetic locked runtime descriptor pointing `eng/build-web.mjs` at the verified
  * local toolchain cache (`TSFG_TOOLS_DIR` or `~/.cache/tsfg-tools`, no Debian sysroot / busybox needed).
@@ -136,19 +147,11 @@ export function compressDeterministicBrotli(wasmBytes, profile = "release") {
 export async function createLocalWebRuntimeDescriptor(tools = resolveLockedTools()) {
   const lock = JSON.parse(await readFile(path.join(REPO_ROOT, "eng", "toolchains.lock.json"), "utf8"));
   const hostPlatform = process.platform === "win32" ? "windows-x86_64-msvc" : "linux-x86_64-gnu";
-  const selectedIds = ["llvm", "node", "zig"];
-  const selections = selectedIds.map((id) => {
-    const tool = lock.tools[id];
-    const artifact = tool.artifacts.find((a) => a.platform === hostPlatform);
-    if (!artifact) {
-      throw new Error(`Missing ${id} artifact for ${hostPlatform} in eng/toolchains.lock.json`);
-    }
-    return { id, tool, artifact };
-  });
 
-  // Compute deterministic closure digest using eng/build-toolchain.mjs semantics.
-  const { toolchainClosureDigest } = await import("../../eng/build-toolchain.mjs");
-  const lockDigest = toolchainClosureDigest(lock, selections, hostPlatform);
+  // Compute canonical `wasm32-web` closure digest aligned with `eng/build-toolchain.mjs`.
+  const { selectToolchain, toolchainClosureDigest } = await import("../../eng/build-toolchain.mjs");
+  const selections = selectToolchain(lock, "wasm32-web", hostPlatform);
+  const lockDigest = toolchainClosureDigest(lock, selections, "wasm32-web");
 
   return {
     closurePath: tools.root,
@@ -257,12 +260,14 @@ const runtimeBuildCache = new Map();
 
 async function computeRuntimeSourceDigest(profile, toolsRoot) {
   const hash = createHash("sha256");
-  hash.update(`v1:${profile}:${toolsRoot}\0`);
+  hash.update(`${WEB_ARTIFACT_BUILD_FLAGS_VERSION}:${profile}:${toolsRoot}\0`);
   const dirs = [
     path.join(REPO_ROOT, "runtime"),
   ];
   /** @type {string[]} */
-  const files = [];
+  const files = [
+    path.join(REPO_ROOT, "tests", "web", "fixtures-harness.mjs"),
+  ];
   while (dirs.length > 0) {
     const dir = dirs.pop();
     const entries = await readdir(dir, { withFileTypes: true });
@@ -270,7 +275,7 @@ async function computeRuntimeSourceDigest(profile, toolsRoot) {
       if (ent.name === ".zig-cache" || ent.name === "zig-out") continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) dirs.push(full);
-      else if (ent.isFile() && ent.name.endsWith(".zig")) {
+      else if (ent.isFile() && (ent.name.endsWith(".zig") || ent.name.endsWith(".mjs"))) {
         files.push(full);
       }
     }
@@ -288,7 +293,7 @@ async function computeRuntimeSourceDigest(profile, toolsRoot) {
 /**
  * Compiles `runtime/web-exports.zig` into verified stripped `single` and `shared` `.wasm`,
  * `.wasm.debug`, and deterministic `.wasm.br` artifacts (content-addressed disk cache shared
- * across `node --test` subprocesses so Zig compiles once per `.zig` source revision).
+ * across `node --test` subprocesses so Zig compiles once per source + build-flag revision).
  *
  * @param {{ profile?: "debug" | "release", tools?: ReturnType<typeof resolveLockedTools> }} [opts]
  */
@@ -311,13 +316,7 @@ export function ensureWebRuntimeArtifacts(opts = {}) {
       for (const pkgKind of /** @type {const} */ (["auto", "single"])) {
         const loadersDir = path.join(workDir, `pkg-${pkgKind}`, "loaders");
         await mkdir(loadersDir, { recursive: true });
-        for (const loaderName of [
-          "browser-loader.mjs",
-          "engine-worker.mjs",
-          "host-imports.mjs",
-          "job-worker.mjs",
-          "minigame-loader.mjs",
-        ]) {
+        for (const loaderName of WEB_LOADER_NAMES) {
           const src = path.join(REPO_ROOT, "runtime", "web", loaderName);
           if (existsSync(src)) {
             await cp(src, path.join(loadersDir, loaderName));
@@ -379,6 +378,7 @@ export function ensureWebRuntimeArtifacts(opts = {}) {
 
       const zigArgs = [
         "build-obj",
+        "-j1",
         zigEntry,
         "--zig-lib-dir", tools.zigLibDir,
         "-target", "wasm32-freestanding",
@@ -395,16 +395,22 @@ export function ensureWebRuntimeArtifacts(opts = {}) {
       runToolChecked(tools.zig, zigArgs, { cwd: REPO_ROOT });
 
       const ldArgs = [
+        "--threads=1",
         "--no-entry",
         "--export-dynamic",
         "--export-table",
         "--growable-table",
+        "--gc-sections",
+        "--export=__stack_pointer",
         `--initial-memory=${WASM_INITIAL_MEMORY_BYTES}`,
         ...(variant === "shared"
           ? [
               "--import-memory",
               "--export-memory",
               "--shared-memory",
+              "--export-if-defined=__tls_size",
+              "--export-if-defined=__tls_align",
+              "--export-if-defined=__wasm_init_tls",
               `--max-memory=${WASM_SHARED_MAX_MEMORY_BYTES}`,
             ]
           : []),
@@ -444,13 +450,7 @@ export function ensureWebRuntimeArtifacts(opts = {}) {
         await writeFile(path.join(pkgDir, "bin", `tsfg-runtime.${v}.wasm.br`), out.variants[v].brBytes);
         await writeFile(path.join(pkgDir, "symbols", `tsfg-runtime.${v}.wasm.debug`), out.variants[v].debugBytes);
       }
-      for (const loaderName of [
-        "browser-loader.mjs",
-        "engine-worker.mjs",
-        "host-imports.mjs",
-        "job-worker.mjs",
-        "minigame-loader.mjs",
-      ]) {
+      for (const loaderName of WEB_LOADER_NAMES) {
         const src = path.join(REPO_ROOT, "runtime", "web", loaderName);
         if (existsSync(src)) {
           await cp(src, path.join(pkgDir, "loaders", loaderName));
@@ -459,7 +459,11 @@ export function ensureWebRuntimeArtifacts(opts = {}) {
       out[`${pkgKind}PackageDir`] = pkgDir;
     }
 
-    await writeFile(readyMarker, `${JSON.stringify({ profile, sourceTag })}\n`, "utf8");
+    await writeFile(
+      readyMarker,
+      `${JSON.stringify({ buildFlagsVersion: WEB_ARTIFACT_BUILD_FLAGS_VERSION, profile, sourceTag })}\n`,
+      "utf8",
+    );
     return out;
   })();
 
@@ -468,24 +472,24 @@ export function ensureWebRuntimeArtifacts(opts = {}) {
 }
 
 /**
- * Encodes a genuine, SHA-256-sealed `TSFGR05B` v3 binary bytecode module with a single exported
- * function `fn(a0: i32, a1: i32) -> i32` computing `(a0 * mulImm) + a1 + addImm`.
- * Matches `runtime/bytecode/encoder.zig` & `runtime/tsfg-bytecode.zig` wire format bit-for-bit.
+ * Internal helper that seals a single-function `TSFGR05B` v3 binary bytecode module.
  *
- * @param {object} [spec]
- * @param {string} [spec.fnName]
- * @param {number} [spec.mulImm]
- * @param {number} [spec.addImm]
- * @param {number} [spec.codeVersion]
- * @param {string} [spec.moduleLabel]
+ * @param {object} spec
+ * @param {string} spec.moduleLabel
+ * @param {number | bigint} spec.codeVersion
+ * @param {string} spec.fnName
+ * @param {number} spec.paramCount
+ * @param {number} spec.regCount
+ * @param {Array<{ op: number, dst: number, a: number, b: number, imm32: number }>} spec.ops
  */
-export function encodeMinimalTbcV3Module(spec = {}) {
-  const fnName = spec.fnName ?? "compute";
-  const mulImm = (spec.mulImm ?? 1) | 0;
-  const addImm = (spec.addImm ?? 0) | 0;
-  const codeVersion = BigInt(spec.codeVersion ?? 1);
-  const moduleLabel = spec.moduleLabel ?? "web-fixture-mod";
-
+function sealTbcV3SingleFnModule({
+  moduleLabel,
+  codeVersion,
+  fnName,
+  paramCount,
+  regCount,
+  ops,
+}) {
   /** @type {Buffer[]} */
   const chunks = [];
   const pushU8 = (v) => { const b = Buffer.alloc(1); b.writeUInt8(v & 0xff, 0); chunks.push(b); };
@@ -499,7 +503,7 @@ export function encodeMinimalTbcV3Module(spec = {}) {
   chunks.push(hash32(`tsfg.module:${moduleLabel}`)); // module_id (32)
   chunks.push(Buffer.alloc(32)); // abi_hash (32, zero = default)
   chunks.push(Buffer.alloc(32)); // static_schema_hash (32)
-  pushU64(codeVersion); // code_version (8)
+  pushU64(BigInt(codeVersion)); // code_version (8)
   pushU16(0); // global_count
   pushU16(0); // required_capabilities.len
   pushU16(0); // const_pool_f64.len
@@ -507,11 +511,10 @@ export function encodeMinimalTbcV3Module(spec = {}) {
   pushU16(0); // type_table.len (v3+)
   pushU16(1); // functions.len = 1
 
-  // Function 0: (r0 = a0, r1 = a1, r2 = mulImm, r3 = prod, r4 = sum, r5 = addImm, r6 = out)
   const nameBytes = Buffer.from(fnName, "utf8");
   chunks.push(hash32(`tsfg.fn:${moduleLabel}:${fnName}`)); // function_id (32)
-  pushU16(2); // param_count
-  pushU16(7); // reg_count
+  pushU16(paramCount); // param_count
+  pushU16(regCount); // reg_count
   pushU64(0n); // ref_reg_mask (pure scalar)
   pushU8(1); // is_exported = true (v3+)
   pushU16(nameBytes.length); // name.len
@@ -521,23 +524,6 @@ export function encodeMinimalTbcV3Module(spec = {}) {
   chunks.push(Buffer.alloc(32)); // capture_layout_hash (32)
   pushU16(0); // handlers.len
 
-  // 7 instructions (20 bytes each):
-  //   0: fuel (op=1, a=1 entry)
-  //   1: const_i32 r2, mulImm
-  //   2: mul_i32 r3, r0, r2
-  //   3: add_i32 r4, r3, r1
-  //   4: const_i32 r5, addImm
-  //   5: add_i32 r6, r4, r5
-  //   6: ret r6
-  const ops = [
-    { op: 1, dst: 0, a: 1, b: 0, imm32: 0 },
-    { op: 2, dst: 2, a: 0, b: 0, imm32: mulImm },
-    { op: 12, dst: 3, a: 0, b: 2, imm32: 0 },
-    { op: 10, dst: 4, a: 3, b: 1, imm32: 0 },
-    { op: 2, dst: 5, a: 0, b: 0, imm32: addImm },
-    { op: 10, dst: 6, a: 4, b: 5, imm32: 0 },
-    { op: 36, dst: 0, a: 6, b: 0, imm32: 0 },
-  ];
   pushU32(ops.length);
   for (const ins of ops) {
     pushU8(ins.op);
@@ -559,6 +545,105 @@ export function encodeMinimalTbcV3Module(spec = {}) {
   digest.copy(header, 16);
 
   return new Uint8Array(Buffer.concat([header, payload]));
+}
+
+/**
+ * Encodes a genuine, SHA-256-sealed `TSFGR05B` v3 binary bytecode module with a single exported
+ * function `fn(a0: i32, a1: i32) -> i32` computing `(a0 * mulImm) + a1 + addImm`.
+ * Matches `runtime/bytecode/encoder.zig` & `runtime/tsfg-bytecode.zig` wire format bit-for-bit.
+ *
+ * @param {object} [spec]
+ * @param {string} [spec.fnName]
+ * @param {number} [spec.mulImm]
+ * @param {number} [spec.addImm]
+ * @param {number} [spec.codeVersion]
+ * @param {string} [spec.moduleLabel]
+ */
+export function encodeMinimalTbcV3Module(spec = {}) {
+  const fnName = spec.fnName ?? "compute";
+  const mulImm = (spec.mulImm ?? 1) | 0;
+  const addImm = (spec.addImm ?? 0) | 0;
+  const codeVersion = spec.codeVersion ?? 1;
+  const moduleLabel = spec.moduleLabel ?? "web-fixture-mod";
+
+  // 7 instructions:
+  //   0: fuel (op=1, a=1 entry)
+  //   1: const_i32 r2, mulImm
+  //   2: mul_i32 r3, r0, r2
+  //   3: add_i32 r4, r3, r1
+  //   4: const_i32 r5, addImm
+  //   5: add_i32 r6, r4, r5
+  //   6: ret r6
+  return sealTbcV3SingleFnModule({
+    moduleLabel,
+    codeVersion,
+    fnName,
+    paramCount: 2,
+    regCount: 7,
+    ops: [
+      { op: 1, dst: 0, a: 1, b: 0, imm32: 0 },
+      { op: 2, dst: 2, a: 0, b: 0, imm32: mulImm },
+      { op: 12, dst: 3, a: 0, b: 2, imm32: 0 },
+      { op: 10, dst: 4, a: 3, b: 1, imm32: 0 },
+      { op: 2, dst: 5, a: 0, b: 0, imm32: addImm },
+      { op: 10, dst: 6, a: 4, b: 5, imm32: 0 },
+      { op: 36, dst: 0, a: 6, b: 0, imm32: 0 },
+    ],
+  });
+}
+
+/**
+ * Encodes a verified `TSFGR05B` v3 module computing `a0 / a1` (`div_i32`).
+ * Passing `a1 === 0` deterministically traps with `r01-t-divide-zero` (trapCode = 3).
+ *
+ * @param {object} [spec]
+ * @param {string} [spec.fnName]
+ * @param {number} [spec.codeVersion]
+ * @param {string} [spec.moduleLabel]
+ */
+export function encodeDivTbcV3Module(spec = {}) {
+  return sealTbcV3SingleFnModule({
+    moduleLabel: spec.moduleLabel ?? "web-div-trap-mod",
+    codeVersion: spec.codeVersion ?? 1,
+    fnName: spec.fnName ?? "div_i32_fn",
+    paramCount: 2,
+    regCount: 3,
+    ops: [
+      { op: 1, dst: 0, a: 1, b: 0, imm32: 0 }, // fuel entry
+      { op: 13, dst: 2, a: 0, b: 1, imm32: 0 }, // div_i32 r2, r0, r1
+      { op: 36, dst: 0, a: 2, b: 0, imm32: 0 }, // ret r2
+    ],
+  });
+}
+
+/**
+ * Encodes a verified `TSFGR05B` v3 module with a fuel-metered loop running `a0` iterations.
+ * Calling with `a0` exceeding the configured call fuel budget traps with `r01-t-fuel` (trapCode = 1).
+ *
+ * @param {object} [spec]
+ * @param {string} [spec.fnName]
+ * @param {number} [spec.codeVersion]
+ * @param {string} [spec.moduleLabel]
+ */
+export function encodeLoopTbcV3Module(spec = {}) {
+  return sealTbcV3SingleFnModule({
+    moduleLabel: spec.moduleLabel ?? "web-fuel-loop-mod",
+    codeVersion: spec.codeVersion ?? 1,
+    fnName: spec.fnName ?? "loop_count_fn",
+    paramCount: 2,
+    regCount: 5,
+    ops: [
+      { op: 1, dst: 0, a: 1, b: 0, imm32: 0 }, // 0: fuel entry
+      { op: 2, dst: 2, a: 0, b: 0, imm32: 0 }, // 1: r2 = 0 (counter)
+      { op: 2, dst: 3, a: 0, b: 0, imm32: 1 }, // 2: r3 = 1 (step)
+      { op: 1, dst: 0, a: 2, b: 0, imm32: 0 }, // 3: fuel loop header
+      { op: 22, dst: 4, a: 2, b: 0, imm32: 0 }, // 4: r4 = (r2 < r0)
+      { op: 35, dst: 0, a: 4, b: 0, imm32: 7 }, // 5: cond_br r4 -> 7
+      { op: 36, dst: 0, a: 2, b: 0, imm32: 0 }, // 6: ret r2
+      { op: 10, dst: 2, a: 2, b: 3, imm32: 0 }, // 7: r2 = r2 + 1
+      { op: 34, dst: 0, a: 0, b: 0, imm32: 3 }, // 8: br -> 3
+    ],
+  });
 }
 
 /**
@@ -591,6 +676,84 @@ export async function buildDylinkSidePatchWasm({
     "#include <stdint.h>",
     `__attribute__((visibility("default"))) int32_t ${exportName}(int32_t x) {`,
     `  return (int32_t)((uint32_t)x * (uint32_t)(${multiplier | 0}) + (uint32_t)(${offset | 0}));`,
+    "}",
+    "",
+  ].join("\n");
+  await writeFile(cPath, cSource, "utf8");
+
+  const { compileIrOrCToWasmObj, linkWasmModule } = await import("../../compiler/aot/link-wasm.mjs");
+  const threading = shared ? "shared" : "single";
+  compileIrOrCToWasmObj(cPath, objPath, {
+    clang: tools.clang,
+    mode: "dylink",
+    pic: true,
+    profile: "release",
+    threading,
+  });
+  linkWasmModule([objPath], wasmPath, {
+    maxMemoryBytes: WASM_SHARED_MAX_MEMORY_BYTES,
+    mode: "dylink",
+    threading,
+    wasmLd: tools.wasmLd,
+  });
+
+  const wasmBytes = new Uint8Array(await readFile(wasmPath));
+  const inspected = inspectWasmBinaryStructure(wasmBytes);
+  assert.equal(inspected.hasDylink0, true, `${exportName}.wasm must contain a dylink.0 custom section`);
+  return { wasmPath, wasmBytes, inspected };
+}
+
+/**
+ * Compiles a stateful `dylink.0` side module with initialized `.data`, large zero-initialized
+ * `.bss`, and a self-referential function pointer relocated through `GOT.func` / `__wasm_apply_data_relocs`.
+ *
+ * On first call, the exported function verifies every word in `.bss` is 0 (returning `-999999`
+ * if `.bss` was NOT zero-filled), dirties `.bss` with non-zero values so stale reused slabs
+ * are detected on subsequent reloads, and returns `initDataVal + (x * 3 + 1)` while incrementing
+ * `.data` state.
+ *
+ * @param {object} opts
+ * @param {string} opts.workDir
+ * @param {string} opts.exportName
+ * @param {number} [opts.initDataVal]
+ * @param {number} [opts.bssWords]
+ * @param {boolean} [opts.shared]
+ * @param {ReturnType<typeof resolveLockedTools>} [opts.tools]
+ */
+export async function buildDylinkStatefulSidePatchWasm({
+  workDir,
+  exportName,
+  initDataVal = 100,
+  bssWords = 16384,
+  shared = true,
+  tools = resolveLockedTools(),
+}) {
+  await mkdir(workDir, { recursive: true });
+  const cPath = path.join(workDir, `${exportName}.c`);
+  const objPath = path.join(workDir, `${exportName}.o`);
+  const wasmPath = path.join(workDir, `${exportName}.wasm`);
+
+  const cSource = [
+    "#include <stdint.h>",
+    `static int32_t g_data_val = ${initDataVal | 0};`,
+    `static uint32_t g_bss_buf[${bssWords >>> 0}];`,
+    "static uint32_t g_initialized = 0;",
+    "static int32_t helper_scale(int32_t v) { return (int32_t)((uint32_t)v * 3u + 1u); }",
+    "typedef int32_t (*helper_fn_t)(int32_t);",
+    "static helper_fn_t g_fn_ptr = helper_scale;",
+    `__attribute__((visibility("default"))) int32_t ${exportName}(int32_t x) {`,
+    "  if (g_initialized == 0u) {",
+    "    uint32_t bss_sum = 0u;",
+    `    for (uint32_t i = 0u; i < ${bssWords >>> 0}u; i++) {`,
+    "      bss_sum |= g_bss_buf[i];",
+    "      g_bss_buf[i] = 0xa5a50000u ^ (i + 1u);",
+    "    }",
+    "    if (bss_sum != 0u) return -999999;",
+    "    g_initialized = 1u;",
+    "  }",
+    "  int32_t out = g_data_val + g_fn_ptr(x);",
+    "  g_data_val += 1;",
+    "  return out;",
     "}",
     "",
   ].join("\n");
@@ -654,6 +817,8 @@ export function createBrowserUnisolatedEnv(extra = {}) {
  * Constructs a strict minigame container environment simulating WeChat (`WXWebAssembly`)
  * or Douyin (`TTWebAssembly`):
  * - Removes `SharedArrayBuffer`, `Atomics`, `Worker`, `window`, `document`, `process`, `Buffer`, `fetch`.
+ * - Disables dynamic string/Wasm code generation (`eval`, `new Function`, `WebAssembly.Module`)
+ *   at the V8 `vm.Context` level via `{ codeGeneration: { strings: false, wasm: false } }`.
  * - Poisons dynamic `WebAssembly.Module`, `WebAssembly.compile`, `WebAssembly.instantiate`,
  *   `WebAssembly.instantiateStreaming`, and `WebAssembly.compileStreaming` so ANY dynamic
  *   Wasm compilation attempt fails immediately.
@@ -664,11 +829,13 @@ export function createBrowserUnisolatedEnv(extra = {}) {
  * @param {string} opts.packageDir
  * @param {"WXWebAssembly" | "TTWebAssembly"} [opts.apiName]
  * @param {string} [opts.mountPrefix]
+ * @param {boolean} [opts.stripTextCoders]
  */
 export function createMinigameSandbox({
   packageDir,
   apiName = "WXWebAssembly",
   mountPrefix = "/subpkg/",
+  stripTextCoders = false,
 }) {
   const frozenRoot = path.resolve(packageDir);
   /** @type {Array<{ staticPath: string, resolvedPath: string, decompressedFromBr: boolean, wasmBytesLen: number, brBytesLen: number }>} */
@@ -774,33 +941,37 @@ export function createMinigameSandbox({
   env.Buffer = undefined;
   env.fetch = undefined;
   env.crossOriginIsolated = false;
+  if (stripTextCoders) {
+    env.TextEncoder = undefined;
+    env.TextDecoder = undefined;
+  }
 
-  // Real V8 `vm.Context` proving guest code inside the minigame sandbox cannot touch forbidden globals
-  // or V8's built-in SharedArrayBuffer / Atomics / dynamic WebAssembly intrinsics.
-  const vmContext = vm.createContext({
-    [apiName]: env[apiName],
-    [apiName === "WXWebAssembly" ? "wx" : "tt"]: runtimeApi,
-    WebAssembly: forbiddenWebAssembly,
-    SharedArrayBuffer: undefined,
-    Atomics: undefined,
-    Worker: undefined,
-    window: undefined,
-    document: undefined,
-    process: undefined,
-    Buffer: undefined,
-    console,
-    TextDecoder,
-    TextEncoder,
-    Uint8Array,
-    Int32Array,
-    DataView,
-    ArrayBuffer,
-    BigInt,
-    Error,
-    TypeError,
-    Object,
-    Promise,
-  });
+  // Real V8 `vm.Context` proving guest code inside the minigame sandbox cannot touch forbidden globals,
+  // `eval`/`new Function`, or V8's built-in SharedArrayBuffer / Atomics / dynamic WebAssembly intrinsics.
+  const vmContext = vm.createContext(
+    {
+      [apiName]: env[apiName],
+      [apiName === "WXWebAssembly" ? "wx" : "tt"]: runtimeApi,
+      WebAssembly: forbiddenWebAssembly,
+      SharedArrayBuffer: undefined,
+      Atomics: undefined,
+      Worker: undefined,
+      window: undefined,
+      document: undefined,
+      process: undefined,
+      Buffer: undefined,
+      fetch: undefined,
+      console,
+      TextDecoder: stripTextCoders ? undefined : TextDecoder,
+      TextEncoder: stripTextCoders ? undefined : TextEncoder,
+    },
+    {
+      codeGeneration: {
+        strings: false,
+        wasm: false,
+      },
+    },
+  );
 
   return {
     apiName,
@@ -814,8 +985,168 @@ export function createMinigameSandbox({
 }
 
 /**
+ * Transforms a standalone zero-import ES module (such as `runtime/web/minigame-loader.mjs`)
+ * into a strict-mode IIFE returning its named exports so it can be executed directly inside
+ * a scrubbed `vm.Context` via `vm.Script` without leaking outer Node globals.
+ *
+ * @param {string} sourceText
+ */
+function wrapStandaloneEsmForVmScript(sourceText) {
+  const strippedComments = sourceText
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "");
+  assert.doesNotMatch(
+    strippedComments,
+    /(?:^|\n)\s*import\s+(?:[\w*{]|["'])/,
+    "minigame-loader.mjs must be standalone with zero ES imports",
+  );
+
+  /** @type {Array<[string, string]>} */
+  const exportsList = [];
+  let out = "";
+  let i = 0;
+  const n = sourceText.length;
+
+  const skipWs = () => {
+    while (i < n && /\s/.test(sourceText[i])) i += 1;
+  };
+  const readIdent = () => {
+    const m = /^[A-Za-z_$][\w$]*/.exec(sourceText.slice(i));
+    if (!m) return null;
+    i += m[0].length;
+    return m[0];
+  };
+
+  while (i < n) {
+    const atLineStart = i === 0 || sourceText[i - 1] === "\n";
+    if (atLineStart && sourceText.startsWith("export", i) && /[\s{]/.test(sourceText[i + 6] ?? "")) {
+      const startPos = i;
+      i += 6;
+      skipWs();
+
+      if (sourceText[i] === "{") {
+        const close = sourceText.indexOf("}", i);
+        assert.notEqual(close, -1, "Unterminated export { ... } clause");
+        const body = sourceText.slice(i + 1, close);
+        for (const part of body.split(",")) {
+          const trimmed = part.trim();
+          if (!trimmed) continue;
+          const m = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(trimmed);
+          assert.ok(m, `Unsupported export specifier: ${trimmed}`);
+          exportsList.push([m[2] ?? m[1], m[1]]);
+        }
+        i = close + 1;
+        skipWs();
+        if (sourceText[i] === ";") i += 1;
+        continue;
+      }
+
+      const declMatch = /^(async\s+function|function|class)\s+([A-Za-z_$][\w$]*)/.exec(sourceText.slice(i));
+      if (declMatch) {
+        exportsList.push([declMatch[2], declMatch[2]]);
+        out += sourceText.slice(i, i + declMatch[0].length);
+        i += declMatch[0].length;
+        continue;
+      }
+
+      const varMatch = /^(const|let|var)\s+/.exec(sourceText.slice(i));
+      if (varMatch) {
+        out += varMatch[0];
+        i += varMatch[0].length;
+        // Scan declarator list up to top-level `;` collecting all bound identifiers.
+        let depth = 0;
+        let expectBinding = true;
+        const stmtStart = i;
+        while (i < n) {
+          const ch = sourceText[i];
+          const next = sourceText[i + 1];
+          if (ch === "/" && next === "/") {
+            while (i < n && sourceText[i] !== "\n") i += 1;
+            continue;
+          }
+          if (ch === "/" && next === "*") {
+            i += 2;
+            while (i < n && !(sourceText[i] === "*" && sourceText[i + 1] === "/")) i += 1;
+            i += 2;
+            continue;
+          }
+          if (ch === "'" || ch === '"' || ch === "`") {
+            const quote = ch;
+            i += 1;
+            while (i < n && sourceText[i] !== quote) {
+              if (sourceText[i] === "\\") i += 2;
+              else i += 1;
+            }
+            i += 1;
+            continue;
+          }
+          if (ch === "(" || ch === "[" || ch === "{") {
+            depth += 1;
+            i += 1;
+            continue;
+          }
+          if (ch === ")" || ch === "]" || ch === "}") {
+            depth -= 1;
+            i += 1;
+            continue;
+          }
+          if (depth === 0) {
+            if (expectBinding) {
+              skipWs();
+              const ident = readIdent();
+              if (ident) {
+                exportsList.push([ident, ident]);
+                expectBinding = false;
+                continue;
+              }
+            }
+            if (ch === ",") {
+              expectBinding = true;
+              i += 1;
+              continue;
+            }
+            if (ch === ";") {
+              i += 1;
+              break;
+            }
+          }
+          i += 1;
+        }
+        out += sourceText.slice(stmtStart, i);
+        continue;
+      }
+
+      // Fallback if not a recognized top-level export line.
+      out += sourceText.slice(startPos, i);
+      continue;
+    }
+
+    out += sourceText[i];
+    i += 1;
+  }
+
+  const returnObj = exportsList.map(([expName, localName]) => `${expName}: ${localName}`).join(", ");
+  return `"use strict";\n(function() {\n${out}\nreturn { ${returnObj} };\n})();\n`;
+}
+
+/**
+ * Loads and executes `runtime/web/minigame-loader.mjs` ACTUALLY INSIDE `sandbox.vmContext`
+ * via `vm.Script`, ensuring any accidental access to ambient Node/browser globals fails immediately.
+ *
+ * @param {ReturnType<typeof createMinigameSandbox>} sandbox
+ * @param {{ loaderPath?: string }} [opts]
+ */
+export async function loadMinigameLoaderInSandbox(sandbox, opts = {}) {
+  const loaderPath = opts.loaderPath ?? path.join(REPO_ROOT, "runtime", "web", "minigame-loader.mjs");
+  const sourceText = await readFile(loaderPath, "utf8");
+  const wrapped = wrapStandaloneEsmForVmScript(sourceText);
+  const script = new vm.Script(wrapped, { filename: path.basename(loaderPath) });
+  return script.runInContext(sandbox.vmContext);
+}
+
+/**
  * Static audit enforcing that `runtime/web/minigame-loader.mjs` remains small and contains
- * zero references to forbidden browser/Node/SAB/dynamic-Wasm APIs.
+ * zero references to forbidden browser/Node/SAB/dynamic-Wasm/dynamic-code APIs.
  * @param {string} sourceText
  */
 export function assertMinigameLoaderSourceClean(sourceText) {
@@ -828,6 +1159,11 @@ export function assertMinigameLoaderSourceClean(sourceText) {
     [/\bWorker\b/, "Worker"],
     [/\bwindow\b/, "window"],
     [/\bdocument\b/, "document"],
+    [/\bprocess\b/, "process"],
+    [/\bBuffer\b/, "Buffer"],
+    [/\bfetch\b/, "fetch"],
+    [/\beval\b/, "eval"],
+    [/\bFunction\b/, "Function"],
     [/\bnode:/, "node:* built-in import"],
     [/\bWebAssembly\s*\.\s*(?:Module|instantiate|compile|instantiateStreaming|compileStreaming)\b/, "dynamic WebAssembly compile/instantiate"],
   ];

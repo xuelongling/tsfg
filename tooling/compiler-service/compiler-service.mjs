@@ -572,10 +572,10 @@ process.stdout.write(JSON.stringify({
           fastDevLink,
           codeVersion,
         });
-        dllPath = compiled.dllPath;
+        dllPath = 'dllPath' in compiled ? compiled.dllPath : compiled.wasmPath;
         tpatchPath = compiled.tpatchPath;
-        artifactDigest = compiled.dllSha;
-        linkModeFlags = compiled.linkModeFlags ?? [];
+        artifactDigest = 'dllSha' in compiled ? compiled.dllSha : compiled.wasmSha256;
+        linkModeFlags = 'linkModeFlags' in compiled ? (compiled.linkModeFlags ?? []) : [];
         mlirLlvmCodegenNs = compiled.stageTimingsNs?.mlirLlvmCodegenNs ?? 0n;
         lldLinkNs = compiled.stageTimingsNs?.lldLinkNs ?? 0n;
       }

@@ -7,6 +7,8 @@
  * - Fails closed with `WebCapabilityError("SharedMemoryUnavailable")` in explicit `shared` mode.
  * - Supports Dedicated Engine Main Worker execution (isolating `Atomics.wait` off UI main thread)
  *   as well as direct in-thread / Worker / custom `instantiateWasm` execution.
+ * - Never imports `engine-worker.mjs`, so importing `browser-loader.mjs` inside a user Worker or
+ *   Node `worker_threads.Worker` has zero side effects.
  * - Latches `tsfg_web_init_host_capabilities(dynamicNativeCode ? 1 : 0)` exactly once at startup.
  *
  * Zero external dependencies. Standard ES Module (Browser + Node 24).
@@ -27,8 +29,10 @@ import {
 } from "./host-imports.mjs";
 import {
   createJobWorkerPool,
+  freeMainThreadTls,
+  initMainThreadTls,
   spawnIsomorphicWorker,
-} from "./engine-worker.mjs";
+} from "./worker-pool.mjs";
 
 export {
   TSFG_CAPABILITY_DENIED,
@@ -39,6 +43,42 @@ export {
   WebRuntimeTrapError,
   WebTableSlotManager,
 };
+
+const DEFAULT_SHARED_MIN_PAGES = 32;
+const DEFAULT_SHARED_MAX_PAGES = 1024;
+const DEFAULT_DESTROY_TIMEOUT_MS = 1500;
+
+/**
+ * Resolves the `WebAssembly` namespace from `env`, respecting explicit scrubbing
+ * (`"WebAssembly" in env` with `undefined`) instead of escaping to `globalThis`.
+ * @param {Record<string, any>} env
+ */
+function resolveWasmApi(env) {
+  if (!env || typeof env !== "object") return null;
+  if ("WebAssembly" in env) return env.WebAssembly || null;
+  return typeof WebAssembly !== "undefined" ? WebAssembly : null;
+}
+
+/**
+ * Resolves a string or URL Wasm source against `env.location?.href` when relative.
+ * @param {string | URL} source
+ * @param {Record<string, any>} env
+ * @returns {string}
+ */
+function resolveUrlAgainstEnv(source, env) {
+  if (source instanceof URL) return source.href;
+  const baseHref = typeof env?.location?.href === "string" && env.location.href
+    ? env.location.href
+    : null;
+  if (baseHref) {
+    try {
+      return new URL(source, baseHref).href;
+    } catch {
+      return source;
+    }
+  }
+  return source;
+}
 
 /**
  * Checks whether the host environment supports `SharedArrayBuffer` + `Atomics` under
@@ -57,8 +97,8 @@ export function canUseSharedMemory(env = globalThis) {
 }
 
 /**
- * Probes whether dynamic Wasm module compilation is permitted (respects CSP `wasm-unsafe-eval`
- * and test fixture overrides).
+ * Probes whether dynamic Wasm module compilation is permitted (respects CSP `wasm-unsafe-eval`,
+ * scrubbed `env.WebAssembly`, and test fixture overrides).
  *
  * @param {Record<string, any>} [env]
  * @returns {boolean}
@@ -66,7 +106,7 @@ export function canUseSharedMemory(env = globalThis) {
 export function canCompileDynamicWasm(env = globalThis) {
   if (!env || typeof env !== "object") return false;
   if (env.cspBlocksDynamicWasm === true) return false;
-  const wasmApi = env.WebAssembly || (typeof WebAssembly !== "undefined" ? WebAssembly : null);
+  const wasmApi = resolveWasmApi(env);
   if (!wasmApi || typeof wasmApi.Module !== "function") return false;
   try {
     // eslint-disable-next-line no-new
@@ -157,7 +197,79 @@ function isResponseLike(value) {
 }
 
 /**
- * Instantiates a Wasm source using custom hook, streaming, bytes, or precompiled Module.
+ * Resolves a fetchable URL or `Response` / `Promise<Response>` into raw Wasm bytes,
+ * checking `resp.ok === false` before reading the body.
+ * @param {any} source
+ * @param {Record<string, any>} env
+ * @returns {Promise<Uint8Array>}
+ */
+async function resolveResponseOrUrlToBytes(source, env) {
+  const fetchFn = typeof env.fetch === "function"
+    ? env.fetch.bind(env)
+    : (typeof fetch === "function" ? fetch : null);
+
+  let resp;
+  let label = "";
+  if (typeof source === "string" || source instanceof URL) {
+    if (!fetchFn) {
+      throw new Error(`Cannot fetch Wasm URL "${String(source)}" because fetch() is unavailable`);
+    }
+    const resolvedUrl = resolveUrlAgainstEnv(source, env);
+    label = resolvedUrl;
+    resp = await fetchFn(resolvedUrl);
+  } else {
+    resp = await source;
+    label = resp?.url || "<Response>";
+  }
+  if (resp && resp.ok === false) {
+    throw new Error(`Failed to fetch Wasm module (HTTP ${resp.status ?? "error"}): ${label}`);
+  }
+  return new Uint8Array(await resp.arrayBuffer());
+}
+
+/**
+ * Constructs a shared `WebAssembly.Memory` matching either inspected binary import limits
+ * or the normative default `--initial-memory=2097152 --max-memory=67108864` (32..1024 pages).
+ * Clamps caller `memoryMaximumPages` via `Math.min(inspected.maximum, options.memoryMaximumPages)`.
+ *
+ * @param {Uint8Array | null} rawBytes
+ * @param {Record<string, any>} options
+ * @param {any} wasmApi
+ * @returns {WebAssembly.Memory}
+ */
+function createSharedMemory(rawBytes, options, wasmApi) {
+  if (options.memory instanceof wasmApi.Memory) {
+    return options.memory;
+  }
+  const inspected = rawBytes ? inspectWasmMemoryImport(rawBytes) : null;
+  const minPages = inspected ? inspected.initial : DEFAULT_SHARED_MIN_PAGES;
+  let maxPages;
+  if (inspected?.maximum !== undefined) {
+    maxPages = options.memoryMaximumPages !== undefined
+      ? Math.min(inspected.maximum, options.memoryMaximumPages >>> 0)
+      : inspected.maximum;
+  } else if (options.memoryMaximumPages !== undefined) {
+    maxPages = Math.max(minPages, options.memoryMaximumPages >>> 0);
+  } else {
+    maxPages = Math.max(minPages, DEFAULT_SHARED_MAX_PAGES);
+  }
+  if (maxPages < minPages) {
+    maxPages = minPages;
+  }
+  const initialPages = Math.max(
+    minPages,
+    Math.min(options.memoryInitialPages ?? minPages, maxPages),
+  );
+  return new wasmApi.Memory({
+    initial: initialPages,
+    maximum: maxPages,
+    shared: true,
+  });
+}
+
+/**
+ * Instantiates a Wasm source using custom hook, streaming (`Content-Type: application/wasm` only),
+ * raw bytes, or precompiled Module. Uses `wasmApi` consistently and never re-consumes a Response.
  *
  * @param {any} source
  * @param {Record<string, any>} imports
@@ -179,79 +291,91 @@ async function instantiateBrowserSource(source, imports, options) {
     return { instance: res, module: null };
   }
 
-  if (source instanceof WebAssembly.Module) {
-    const instance = await WebAssembly.instantiate(source, imports);
+  const wasmApi = resolveWasmApi(env);
+  if (!wasmApi || typeof wasmApi.instantiate !== "function") {
+    throw new Error("WebAssembly API is unavailable in host environment");
+  }
+
+  if (typeof wasmApi.Module === "function" && source instanceof wasmApi.Module) {
+    const instance = await wasmApi.instantiate(source, imports);
     return { instance, module: source };
   }
 
   const rawBytes = toBytesSync(source);
   if (rawBytes) {
-    const res = await WebAssembly.instantiate(rawBytes, imports);
+    const res = await wasmApi.instantiate(rawBytes, imports);
     return { instance: res.instance, module: res.module };
   }
 
-  const fetchFn = typeof env.fetch === "function" ? env.fetch.bind(env) : (typeof fetch === "function" ? fetch : null);
-  const wasmApi = env.WebAssembly || WebAssembly;
+  const fetchFn = typeof env.fetch === "function"
+    ? env.fetch.bind(env)
+    : (typeof fetch === "function" ? fetch : null);
 
   /** @type {Promise<Response> | Response} */
   let responseOrPromise;
+  let sourceLabel = "";
   if (typeof source === "string" || source instanceof URL) {
     if (!fetchFn) {
       throw new Error(`Cannot fetch Wasm URL "${String(source)}" because fetch() is unavailable`);
     }
-    responseOrPromise = fetchFn(source);
+    const resolvedUrl = resolveUrlAgainstEnv(source, env);
+    sourceLabel = resolvedUrl;
+    responseOrPromise = fetchFn(resolvedUrl);
   } else if (isResponseLike(source) || typeof source?.then === "function") {
     responseOrPromise = source;
+    sourceLabel = "<Response>";
   } else {
     throw new TypeError("Unsupported Wasm source: expected URL, string, Response, Uint8Array, ArrayBuffer, or WebAssembly.Module");
   }
 
-  if (typeof wasmApi.instantiateStreaming === "function") {
-    try {
-      const resp = await responseOrPromise;
-      if (resp && typeof resp.clone === "function") {
-        const clone = resp.clone();
-        try {
-          const streamed = await wasmApi.instantiateStreaming(Promise.resolve(resp), imports);
-          return { instance: streamed.instance, module: streamed.module };
-        } catch {
-          const bytes = new Uint8Array(await clone.arrayBuffer());
-          const fallback = await wasmApi.instantiate(bytes, imports);
-          return { instance: fallback.instance, module: fallback.module };
-        }
-      }
-      const streamed = await wasmApi.instantiateStreaming(Promise.resolve(resp), imports);
-      return { instance: streamed.instance, module: streamed.module };
-    } catch {
-      const resp = await responseOrPromise;
-      const bytes = new Uint8Array(await resp.arrayBuffer());
-      const fallback = await wasmApi.instantiate(bytes, imports);
-      return { instance: fallback.instance, module: fallback.module };
-    }
+  const resp = await responseOrPromise;
+  if (resp && resp.ok === false) {
+    throw new Error(`Failed to fetch Wasm module (HTTP ${resp.status ?? "error"}): ${resp.url || sourceLabel}`);
   }
 
-  const resp = await responseOrPromise;
+  const contentType = typeof resp?.headers?.get === "function"
+    ? String(resp.headers.get("content-type") || "").trim().toLowerCase()
+    : "";
+
+  if (
+    typeof wasmApi.instantiateStreaming === "function" &&
+    contentType.startsWith("application/wasm")
+  ) {
+    const streamed = await wasmApi.instantiateStreaming(Promise.resolve(resp), imports);
+    return { instance: streamed.instance, module: streamed.module };
+  }
+
   const bytes = new Uint8Array(await resp.arrayBuffer());
   const instantiated = await wasmApi.instantiate(bytes, imports);
   return { instance: instantiated.instance, module: instantiated.module };
 }
 
 /**
- * Rehydrates an RPC error payload into a typed `WebCapabilityError` or standard `Error`.
+ * Rehydrates an RPC error payload into `WebCapabilityError`, `WebRuntimeTrapError`, or `Error`,
+ * preserving `trap`, `code`, and `stack`.
  * @param {any} errObj
  * @returns {Error}
  */
 function deserializeRpcError(errObj) {
   if (errObj && errObj.name === "WebCapabilityError") {
-    return new WebCapabilityError(
+    const err = new WebCapabilityError(
       errObj.reason || "CapabilityDenied",
       errObj.message || errObj.reason || "CapabilityDenied",
       errObj.code ?? TSFG_CAPABILITY_DENIED,
     );
+    if (errObj.stack) err.stack = errObj.stack;
+    return err;
+  }
+  if (errObj && errObj.name === "WebRuntimeTrapError" && errObj.trap) {
+    const err = new WebRuntimeTrapError(errObj.trap);
+    if (errObj.stack) err.stack = errObj.stack;
+    return err;
   }
   const err = new Error(errObj?.message || "engine-worker RPC failed");
   if (errObj?.name) err.name = errObj.name;
   if (errObj?.code !== undefined) /** @type {any} */ (err).code = errObj.code;
+  if (errObj?.trap !== undefined) /** @type {any} */ (err).trap = errObj.trap;
+  if (errObj?.stack) err.stack = errObj.stack;
   return err;
 }
 
@@ -259,11 +383,16 @@ function deserializeRpcError(errObj) {
  * Spawns `engine-worker.mjs` and exposes the identical high-level async runtime handle
  * over structured-clone RPC so browser UI main threads never call `Atomics.wait`.
  *
+ * Resolves `Response`/Promise sources and relative URLs against `env.location?.href`
+ * BEFORE spawning the worker, tracks worker crash/exit state to reject pending & future RPCs,
+ * forwards `onMemoryGrow`, and bounds `destroy()` shutdown with a timeout before `terminate()`.
+ *
  * @param {object} config
  */
 async function createDedicatedEngineWorkerHandle(config) {
   const {
     source,
+    env = globalThis,
     requestedMode,
     dynamicNativeCode,
     memory,
@@ -271,15 +400,61 @@ async function createDedicatedEngineWorkerHandle(config) {
     memoryMaximumPages,
     workerCount,
     workerStackBytes,
+    dispatchTimeoutMs,
+    destroyTimeoutMs = DEFAULT_DESTROY_TIMEOUT_MS,
     maxHeapBytes,
     arenaBytes,
     entropySeed,
     deterministicClock,
     onLog,
     onTrap,
+    onMemoryGrow,
     engineWorkerUrl = new URL("./engine-worker.mjs", import.meta.url),
     jobWorkerUrl = new URL("./job-worker.mjs", import.meta.url),
   } = config;
+
+  const wasmApi = resolveWasmApi(env);
+
+  // Prepare and validate transferable/cloneable Wasm payload BEFORE spawning engine-worker.
+  /** @type {Record<string, any>} */
+  const initPayload = {
+    requestedMode,
+    dynamicNativeCode,
+    memory,
+    memoryInitialPages,
+    memoryMaximumPages,
+    workerCount,
+    workerStackBytes,
+    dispatchTimeoutMs,
+    maxHeapBytes,
+    arenaBytes,
+    entropySeed,
+    deterministicClock,
+    jobWorkerUrl: jobWorkerUrl instanceof URL ? jobWorkerUrl.href : String(jobWorkerUrl),
+  };
+
+  if (wasmApi && typeof wasmApi.Module === "function" && source instanceof wasmApi.Module) {
+    initPayload.wasmModule = source;
+  } else {
+    const raw = toBytesSync(source);
+    if (raw) {
+      initPayload.wasmBytes = raw;
+    } else if (isResponseLike(source) || typeof source?.then === "function") {
+      initPayload.wasmBytes = await resolveResponseOrUrlToBytes(source, env);
+    } else if (typeof source === "string" || source instanceof URL) {
+      const resolvedUrl = resolveUrlAgainstEnv(source, env);
+      const hasCustomEnvFetch =
+        typeof env.fetch === "function" &&
+        (typeof fetch === "undefined" || env.fetch !== fetch);
+      if (hasCustomEnvFetch) {
+        initPayload.wasmBytes = await resolveResponseOrUrlToBytes(resolvedUrl, env);
+      } else {
+        initPayload.wasmUrl = resolvedUrl;
+      }
+    } else {
+      throw new TypeError("Unsupported shared Wasm source for Dedicated Engine Main Worker");
+    }
+  }
 
   const worker = await spawnIsomorphicWorker(engineWorkerUrl, {
     tsfgWorkerRole: "engine",
@@ -289,6 +464,21 @@ async function createDedicatedEngineWorkerHandle(config) {
   /** @type {Map<number, { resolve: (v: any) => void, reject: (e: any) => void }>} */
   const pending = new Map();
   let destroyed = false;
+  /** @type {Error | null} */
+  let workerError = null;
+
+  /**
+   * @param {Error} err
+   */
+  function failAllPending(err) {
+    if (!workerError) {
+      workerError = err;
+    }
+    for (const waiter of pending.values()) {
+      waiter.reject(err);
+    }
+    pending.clear();
+  }
 
   worker.onMessage((msg) => {
     if (!msg || typeof msg !== "object") return;
@@ -297,6 +487,8 @@ async function createDedicatedEngineWorkerHandle(config) {
         onLog(msg.data.level, msg.data.message, msg.data.timestampNs);
       } else if (msg.event === "trap" && typeof onTrap === "function") {
         onTrap(msg.data);
+      } else if (msg.event === "memoryGrow" && typeof onMemoryGrow === "function") {
+        onMemoryGrow(msg.data.oldPages, msg.data.newPages);
       }
       return;
     }
@@ -313,10 +505,15 @@ async function createDedicatedEngineWorkerHandle(config) {
   });
 
   worker.onError((err) => {
-    for (const waiter of pending.values()) {
-      waiter.reject(err);
+    failAllPending(err);
+  });
+
+  worker.onExit((code) => {
+    if (!destroyed) {
+      failAllPending(new Error(`engine-worker exited unexpectedly with code ${code}`));
+    } else if (pending.size > 0) {
+      failAllPending(new Error(`engine-worker exited during shutdown with code ${code}`));
     }
-    pending.clear();
   });
 
   /**
@@ -324,48 +521,22 @@ async function createDedicatedEngineWorkerHandle(config) {
    * @param {Record<string, any>} [payload]
    */
   function callRpc(cmd, payload = {}) {
+    if (workerError) {
+      return Promise.reject(workerError);
+    }
     if (destroyed && cmd !== "destroy") {
       return Promise.reject(new Error("tsfg browser worker runtime handle has already been destroyed"));
     }
     const id = nextRpcId++;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
-      worker.postMessage({ id, cmd, payload });
+      try {
+        worker.postMessage({ id, cmd, payload });
+      } catch (err) {
+        pending.delete(id);
+        reject(err);
+      }
     });
-  }
-
-  // Prepare transferable/cloneable Wasm payload for engine-worker init.
-  /** @type {Record<string, any>} */
-  const initPayload = {
-    requestedMode,
-    dynamicNativeCode,
-    memory,
-    memoryInitialPages,
-    memoryMaximumPages,
-    workerCount,
-    workerStackBytes,
-    maxHeapBytes,
-    arenaBytes,
-    entropySeed,
-    deterministicClock,
-    jobWorkerUrl: jobWorkerUrl instanceof URL ? jobWorkerUrl.href : String(jobWorkerUrl),
-  };
-
-  if (source instanceof WebAssembly.Module) {
-    initPayload.wasmModule = source;
-  } else {
-    const raw = toBytesSync(source);
-    if (raw) {
-      initPayload.wasmBytes = raw;
-    } else if (isResponseLike(source) || typeof source?.then === "function") {
-      const resp = await source;
-      initPayload.wasmBytes = new Uint8Array(await resp.arrayBuffer());
-    } else if (typeof source === "string" || source instanceof URL) {
-      initPayload.wasmUrl = source instanceof URL ? source.href : source;
-    } else {
-      await worker.terminate();
-      throw new TypeError("Unsupported shared Wasm source for Dedicated Engine Main Worker");
-    }
   }
 
   let initInfo;
@@ -376,6 +547,11 @@ async function createDedicatedEngineWorkerHandle(config) {
     await worker.terminate();
     throw err;
   }
+
+  const shutdownTimeoutMs =
+    typeof destroyTimeoutMs === "number" && Number.isFinite(destroyTimeoutMs) && destroyTimeoutMs > 0
+      ? destroyTimeoutMs
+      : DEFAULT_DESTROY_TIMEOUT_MS;
 
   return {
     mode: /** @type {"shared"} */ ("shared"),
@@ -438,8 +614,34 @@ async function createDedicatedEngineWorkerHandle(config) {
       if (destroyed) return;
       destroyed = true;
       try {
-        await callRpc("destroy", {});
+        if (!workerError) {
+          let timer = null;
+          try {
+            await Promise.race([
+              callRpc("destroy", {}),
+              new Promise((_, reject) => {
+                timer = setTimeout(
+                  () => reject(new Error(`engine-worker destroy timed out after ${shutdownTimeoutMs}ms`)),
+                  shutdownTimeoutMs,
+                );
+                if (timer && typeof timer.unref === "function") {
+                  timer.unref();
+                }
+              }),
+            ]);
+          } catch {
+            // Worker crashed, exited, or hung during graceful shutdown; fall through to terminate().
+          } finally {
+            if (timer !== null) {
+              clearTimeout(timer);
+            }
+          }
+        }
       } finally {
+        for (const waiter of pending.values()) {
+          waiter.reject(new Error("tsfg browser worker runtime handle has been destroyed"));
+        }
+        pending.clear();
         await worker.terminate();
       }
     },
@@ -460,6 +662,8 @@ async function createDedicatedEngineWorkerHandle(config) {
  * @param {boolean} [options.useDedicatedEngineWorker]
  * @param {number} [options.workerCount]
  * @param {number} [options.workerStackBytes]
+ * @param {number} [options.dispatchTimeoutMs]
+ * @param {number} [options.destroyTimeoutMs]
  * @param {WebAssembly.Memory} [options.memory]
  * @param {number} [options.memoryInitialPages]
  * @param {number} [options.memoryMaximumPages]
@@ -508,6 +712,7 @@ export async function loadTsfgBrowser(options = {}) {
   if (useDedicatedWorker) {
     return createDedicatedEngineWorkerHandle({
       source,
+      env,
       requestedMode,
       dynamicNativeCode,
       memory: options.memory,
@@ -515,36 +720,50 @@ export async function loadTsfgBrowser(options = {}) {
       memoryMaximumPages: options.memoryMaximumPages,
       workerCount: options.workerCount ?? 2,
       workerStackBytes: options.workerStackBytes ?? 65536,
+      dispatchTimeoutMs: options.dispatchTimeoutMs,
+      destroyTimeoutMs: options.destroyTimeoutMs,
       maxHeapBytes: options.maxHeapBytes,
       arenaBytes: options.arenaBytes,
       entropySeed: options.entropySeed,
       deterministicClock: options.deterministicClock,
       onLog: options.onLog,
       onTrap: options.onTrap,
+      onMemoryGrow: options.onMemoryGrow,
       engineWorkerUrl: options.engineWorkerUrl,
       jobWorkerUrl: options.jobWorkerUrl,
     });
   }
 
+  const wasmApi = resolveWasmApi(env);
+  if (!options.instantiateWasm && (!wasmApi || typeof wasmApi.instantiate !== "function")) {
+    throw new Error("WebAssembly API is unavailable in host environment");
+  }
+
+  let effectiveSource = source;
   /** @type {WebAssembly.Memory | null} */
   let sharedMemory = null;
   if (activeMode === "shared") {
-    if (options.memory instanceof WebAssembly.Memory) {
+    if (wasmApi && typeof wasmApi.Memory === "function" && options.memory instanceof wasmApi.Memory) {
+      sharedMemory = options.memory;
+    } else if (options.instantiateWasm && options.memory) {
       sharedMemory = options.memory;
     } else {
-      const rawBytes = toBytesSync(source);
-      const inspected = rawBytes ? inspectWasmMemoryImport(rawBytes) : null;
-      const minPages = inspected ? inspected.initial : 256;
-      const maxPages = inspected?.maximum ?? options.memoryMaximumPages ?? Math.max(minPages, 4096);
-      const initialPages = Math.max(
-        minPages,
-        Math.min(options.memoryInitialPages ?? minPages, maxPages),
+      let rawBytes = toBytesSync(source);
+      const isPrecompiledModule = Boolean(
+        wasmApi && typeof wasmApi.Module === "function" && source instanceof wasmApi.Module,
       );
-      sharedMemory = new WebAssembly.Memory({
-        initial: initialPages,
-        maximum: maxPages,
-        shared: true,
-      });
+      if (
+        !rawBytes &&
+        !isPrecompiledModule &&
+        !options.instantiateWasm &&
+        (typeof source === "string" || source instanceof URL || isResponseLike(source) || typeof source?.then === "function")
+      ) {
+        // Resolve URL / Response to bytes BEFORE constructing sharedMemory so inspectWasmMemoryImport
+        // sees the exact declared initial/maximum pages and avoids LinkError.
+        rawBytes = await resolveResponseOrUrlToBytes(source, env);
+        effectiveSource = rawBytes;
+      }
+      sharedMemory = createSharedMemory(rawBytes, options, wasmApi || WebAssembly);
     }
   }
 
@@ -561,58 +780,87 @@ export async function loadTsfgBrowser(options = {}) {
     onMemoryGrow: options.onMemoryGrow,
   });
 
-  const { instance, module } = await instantiateBrowserSource(source, imports, {
+  const { instance, module } = await instantiateBrowserSource(effectiveSource, imports, {
     activeMode,
     memory: sharedMemory,
     instantiateWasm: options.instantiateWasm,
     env,
   });
 
+  /** @type {ReturnType<typeof initMainThreadTls>} */
+  let mainTls = null;
+  if (activeMode === "shared") {
+    mainTls = initMainThreadTls(instance.exports, sharedMemory || instance.exports.memory || null);
+  }
+
   /** @type {Awaited<ReturnType<typeof createJobWorkerPool>> | null} */
   let jobPool = null;
+  /** @type {ReturnType<typeof createDirectRuntimeHandle> | null} */
+  let handle = null;
 
-  const handle = createDirectRuntimeHandle({
-    instance,
-    module,
-    hostState,
-    imports,
-    activeMode,
-    requestedMode,
-    fallbackUsed,
-    dynamicNativeCode,
-    maxHeapBytes: options.maxHeapBytes,
-    arenaBytes: options.arenaBytes,
-    workerThreads: activeMode === "shared" ? Math.max(1, options.workerCount ?? 2) : 1,
-    async onDestroy() {
-      if (jobPool) {
-        await jobPool.shutdown();
-        jobPool = null;
-      }
-    },
-  });
-
-  // If running `shared` directly inside a Worker/Node context (not browser UI main thread),
-  // optionally spin up Job Workers when a compiled module and shared memory are available.
-  const requestedWorkers = options.workerCount ?? 0;
-  if (
-    activeMode === "shared" &&
-    !isBrowserUiMainThread &&
-    !options.instantiateWasm &&
-    requestedWorkers > 0 &&
-    module instanceof WebAssembly.Module &&
-    sharedMemory instanceof WebAssembly.Memory
-  ) {
-    jobPool = await createJobWorkerPool({
-      wasmModule: module,
-      memory: sharedMemory,
-      exports: handle.exports,
-      workerCount: requestedWorkers,
-      jobWorkerUrl: options.jobWorkerUrl,
-      workerStackBytes: options.workerStackBytes ?? 65536,
-      entropySeed: options.entropySeed,
-      deterministicClock: options.deterministicClock,
+  try {
+    handle = createDirectRuntimeHandle({
+      instance,
+      module,
+      hostState,
+      imports,
+      activeMode,
+      requestedMode,
+      fallbackUsed,
+      dynamicNativeCode,
+      maxHeapBytes: options.maxHeapBytes,
+      arenaBytes: options.arenaBytes,
+      workerThreads: activeMode === "shared" ? Math.max(1, options.workerCount ?? 2) : 1,
+      async onDestroy() {
+        if (jobPool) {
+          await jobPool.shutdown();
+          jobPool = null;
+        }
+      },
+      onAfterDestroy() {
+        freeMainThreadTls(instance.exports, mainTls);
+        mainTls = null;
+      },
     });
-    hostState.setDispatchHandler(jobPool.dispatchAndWait);
+
+    // If running `shared` directly inside a Worker/Node context (not browser UI main thread),
+    // optionally spin up Job Workers when a compiled module and shared memory are available.
+    const requestedWorkers = options.workerCount ?? 0;
+    if (
+      activeMode === "shared" &&
+      !isBrowserUiMainThread &&
+      !options.instantiateWasm &&
+      requestedWorkers > 0 &&
+      wasmApi &&
+      typeof wasmApi.Module === "function" &&
+      module instanceof wasmApi.Module &&
+      sharedMemory instanceof wasmApi.Memory
+    ) {
+      jobPool = await createJobWorkerPool({
+        wasmModule: module,
+        memory: sharedMemory,
+        exports: handle.exports,
+        workerCount: requestedWorkers,
+        jobWorkerUrl: options.jobWorkerUrl,
+        workerStackBytes: options.workerStackBytes ?? 65536,
+        dispatchTimeoutMs: options.dispatchTimeoutMs,
+        entropySeed: options.entropySeed,
+        deterministicClock: options.deterministicClock,
+      });
+      hostState.setDispatchHandler(jobPool.dispatchAndWait);
+    }
+  } catch (err) {
+    if (handle) {
+      try {
+        await handle.destroy();
+      } catch {
+        // Preserve original startup error after cleanup.
+      }
+    } else {
+      freeMainThreadTls(instance.exports, mainTls);
+      mainTls = null;
+    }
+    throw err;
   }
 
   return Object.assign(handle, {

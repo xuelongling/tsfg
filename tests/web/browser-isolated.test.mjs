@@ -5,16 +5,22 @@
  * Verifies the default `auto` package under Cross-Origin Isolation (`COOP`/`COEP`):
  *  - Auto-selects `shared` payload (`tsfg_web_threading_mode() === 2`)
  *  - Spawns Dedicated Engine Main Worker + SAB Job Workers (zero UI-thread `Atomics.wait`)
- *  - Executes deterministic 16B-aligned SIMD128 ECS waves across Job Workers
+ *  - Supports `shared` loading via `Response` and precompiled `WebAssembly.Module` without explicit `options.memory`
+ *  - Executes deterministic 16B-aligned SIMD128 ECS waves across Job Workers with 3-container bit-exact parity
+ *    across edge entity counts `[0, 1, 3, 17, 65, 256]`
  *  - Executes verified `TSFGR05B` v3 bytecode, `LinearShadowStack` + `GenGc` collection, and Tier-1 `.tbc` hot-reload
  *  - Executes Tier-2 `dylink.0` side-wasm native hot-reload (`wasm-ld --experimental-pic -shared`),
- *    `WebAssembly.Table` slot allocation, epoch reclamation (trap-stub overwrite), and Slot Free-List reuse
+ *    `.data`/`.bss` zero-init + self-ref GOT + zero linear-memory leak across repeated reclaim cycles,
+ *    and native -> bytecode (`patchBytecode`) -> `reclaimEpoch` -> native slot reuse
+ *  - Importing `browser-loader.mjs` inside a user `node:worker_threads` Worker does not hijack `parentPort`
  *  - Fails closed with `WebCapabilityError("SharedMemoryUnavailable")` when `mode: "shared"` lacks SAB
  */
 
 import assert from "node:assert/strict";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { Worker } from "node:worker_threads";
 import {
   TSFG_WEB_ABI_VERSION,
   TSFG_WEB_THREADING_SHARED,
@@ -22,11 +28,15 @@ import {
   loadTsfgBrowser,
 } from "../../runtime/web/browser-loader.mjs";
 import {
+  REPO_ROOT,
   buildDylinkSidePatchWasm,
+  buildDylinkStatefulSidePatchWasm,
   createBrowserIsolatedEnv,
   createBrowserUnisolatedEnv,
+  createMinigameSandbox,
   encodeMinimalTbcV3Module,
   ensureWebRuntimeArtifacts,
+  loadMinigameLoaderInSandbox,
   resolveLockedTools,
   withTempWorkDir,
 } from "./fixtures-harness.mjs";
@@ -94,6 +104,88 @@ test("browser-isolated: auto package selects shared mode on Dedicated Engine Mai
   } finally {
     await rt.destroy();
   }
+});
+
+test("browser-isolated: shared loading via Response and precompiled WebAssembly.Module without explicit options.memory", async () => {
+  const artifacts = await ensureWebRuntimeArtifacts({ profile: "release" });
+  const env = createBrowserIsolatedEnv();
+
+  // 1. Response source (direct mode, no options.memory -> maxPages must match 1024, zero LinkError).
+  const respDirect = new Response(artifacts.variants.shared.wasmBytes, {
+    status: 200,
+    headers: { "content-type": "application/wasm" },
+  });
+  const rtRespDirect = await loadTsfgBrowser({
+    mode: "shared",
+    sharedWasm: respDirect,
+    env,
+    useDedicatedEngineWorker: false,
+    workerCount: 2,
+    deterministicClock: true,
+    entropySeed: 0x1111n,
+  });
+  try {
+    assert.equal(rtRespDirect.activeMode, "shared");
+    assert.equal(rtRespDirect.threadingMode, TSFG_WEB_THREADING_SHARED);
+    const wave = await rtRespDirect.runEcsWave(64, 2);
+    assert.equal(wave.status, 0);
+  } finally {
+    await rtRespDirect.destroy();
+  }
+
+  // 2. Response source with Dedicated Engine Worker (resolved before spawning worker).
+  const respWorker = new Response(artifacts.variants.shared.wasmBytes, {
+    status: 200,
+    headers: { "content-type": "application/wasm" },
+  });
+  const rtRespWorker = await loadTsfgBrowser({
+    mode: "shared",
+    sharedWasm: respWorker,
+    env,
+    useDedicatedEngineWorker: true,
+    workerCount: 2,
+    deterministicClock: true,
+    entropySeed: 0x1111n,
+  });
+  try {
+    assert.equal(rtRespWorker.activeMode, "shared");
+    assert.equal(rtRespWorker.dedicatedEngineWorker, true);
+    const wave = await rtRespWorker.runEcsWave(64, 2);
+    assert.equal(wave.status, 0);
+  } finally {
+    await rtRespWorker.destroy();
+  }
+
+  // 3. Precompiled WebAssembly.Module without explicit options.memory (defaults minPages=32, maxPages=1024).
+  const precompiledMod = new WebAssembly.Module(artifacts.variants.shared.wasmBytes);
+  const rtMod = await loadTsfgBrowser({
+    mode: "shared",
+    sharedWasm: precompiledMod,
+    env,
+    useDedicatedEngineWorker: false,
+    workerCount: 2,
+    deterministicClock: true,
+    entropySeed: 0x2222n,
+  });
+  try {
+    assert.equal(rtMod.activeMode, "shared");
+    assert.equal(rtMod.threadingMode, TSFG_WEB_THREADING_SHARED);
+    const wave = await rtMod.runEcsWave(64, 2);
+    assert.equal(wave.status, 0);
+  } finally {
+    await rtMod.destroy();
+  }
+
+  // 4. Non-ok HTTP Response fails cleanly.
+  const badResp = new Response("not found", { status: 404, statusText: "Not Found" });
+  await assert.rejects(() =>
+    loadTsfgBrowser({
+      mode: "shared",
+      sharedWasm: badResp,
+      env,
+      useDedicatedEngineWorker: false,
+    }),
+  );
 });
 
 test("browser-isolated: direct shared execution verifies LinearShadowStack GC and dylink.0 Tier-2 native hot-reload + slot reuse", async () => {
@@ -218,6 +310,270 @@ test("browser-isolated: direct shared execution verifies LinearShadowStack GC an
       await rt.destroy();
     }
   });
+});
+
+test("browser-isolated: applyNativePatch(1, v1) -> patchBytecode(1, tbc) -> reclaimEpoch -> applyNativePatch(2, v2) reclaims & reuses slot cleanly", async () => {
+  const tools = resolveLockedTools();
+  const artifacts = await ensureWebRuntimeArtifacts({ profile: "release", tools });
+  const env = createBrowserIsolatedEnv();
+
+  await withTempWorkDir("tsfg-downgrade-reclaim-", async (workDir) => {
+    const patchV1 = await buildDylinkSidePatchWasm({
+      workDir: path.join(workDir, "v1"),
+      exportName: "tsfg_patch_v1",
+      multiplier: 7,
+      offset: 5,
+      shared: true,
+      tools,
+    });
+    const patchV2 = await buildDylinkSidePatchWasm({
+      workDir: path.join(workDir, "v2"),
+      exportName: "tsfg_patch_v2",
+      multiplier: 11,
+      offset: 3,
+      shared: true,
+      tools,
+    });
+    const tbcDowngrade = encodeMinimalTbcV3Module({
+      fnName: "compute",
+      mulImm: 9,
+      addImm: 1,
+      codeVersion: 2,
+      moduleLabel: "downgrade-bc",
+    });
+
+    const rt = await loadTsfgBrowser({
+      mode: "shared",
+      sharedWasm: artifacts.variants.shared.wasmBytes,
+      env,
+      useDedicatedEngineWorker: false,
+      workerCount: 2,
+      deterministicClock: true,
+      entropySeed: 0x3333n,
+    });
+
+    try {
+      // 1. Install native patch v1 on fnId=1.
+      const res1 = await rt.applyNativePatch(1, patchV1.wasmBytes, "tsfg_patch_v1");
+      assert.equal(res1.status, 0);
+      assert.ok(res1.tableSlot > 0);
+      assert.equal(rt.exports.__indirect_function_table.get(res1.tableSlot)(4), 4 * 7 + 5);
+
+      // 2. Downgrade fnId=1 from native -> bytecode via patchBytecode.
+      const bcRes = await rt.patchBytecode(1, tbcDowngrade);
+      assert.equal(bcRes.status, 0, "patchBytecode downgrade from native -> bytecode must succeed");
+      assert.equal(bcRes.tier, "bytecode");
+
+      // 3. Reclaim epoch: v1's table slot MUST be reclaimed & overwritten with trap stub!
+      const reclaim = await rt.reclaimEpoch();
+      assert.ok(
+        reclaim.reclaimedSlots.includes(res1.tableSlot),
+        `patchBytecode downgrade must retire v1 slot (${res1.tableSlot}) for reclaimEpoch; got ${JSON.stringify(reclaim.reclaimedSlots)}`,
+      );
+      const deadFn = rt.exports.__indirect_function_table.get(res1.tableSlot);
+      assert.throws(() => deadFn(), /unreachable|trap/i, "Reclaimed downgraded slot must trap");
+
+      // 4. Apply native patch v2 on fnId=2: MUST NOT crash with 'slot already active', and MUST reuse v1's slot!
+      const res2 = await rt.applyNativePatch(2, patchV2.wasmBytes, "tsfg_patch_v2");
+      assert.equal(res2.status, 0);
+      assert.equal(res2.tableSlot, res1.tableSlot, "Reclaimed slot from native->bytecode downgrade must be reused cleanly");
+      assert.equal(rt.exports.__indirect_function_table.get(res2.tableSlot)(4), 4 * 11 + 3);
+    } finally {
+      await rt.destroy();
+    }
+  });
+});
+
+test("browser-isolated: dylink.0 side module with .data/.bss zero-initializes .bss and frees linear memory across repeated reclaim cycles", async () => {
+  const tools = resolveLockedTools();
+  const artifacts = await ensureWebRuntimeArtifacts({ profile: "release", tools });
+  const env = createBrowserIsolatedEnv();
+
+  await withTempWorkDir("tsfg-dylink-bss-leak-", async (workDir) => {
+    // 16384 x u32 = 64 KiB .bss per side-module instance!
+    // Across 45 patch+reclaim cycles, leaking linear memory would consume >2.8 MiB (> initial 2 MiB!).
+    const statefulV1 = await buildDylinkStatefulSidePatchWasm({
+      workDir: path.join(workDir, "stateful_a"),
+      exportName: "tsfg_stateful_patch",
+      initDataVal: 100,
+      bssWords: 16384,
+      shared: true,
+      tools,
+    });
+    const statefulV2 = await buildDylinkStatefulSidePatchWasm({
+      workDir: path.join(workDir, "stateful_b"),
+      exportName: "tsfg_stateful_patch",
+      initDataVal: 200,
+      bssWords: 16384,
+      shared: true,
+      tools,
+    });
+
+    const rt = await loadTsfgBrowser({
+      mode: "shared",
+      sharedWasm: artifacts.variants.shared.wasmBytes,
+      env,
+      useDedicatedEngineWorker: false,
+      workerCount: 2,
+      deterministicClock: true,
+      entropySeed: 0x4444n,
+    });
+
+    try {
+      let bytesAfterWarmup = 0;
+      const totalCycles = 45;
+      for (let cycle = 0; cycle < totalCycles; cycle += 1) {
+        const useA = (cycle % 2) === 0;
+        const patch = useA ? statefulV1 : statefulV2;
+        const baseVal = useA ? 100 : 200;
+
+        const res = await rt.applyNativePatch(1, patch.wasmBytes, "tsfg_stateful_patch");
+        assert.equal(res.status, 0);
+        const fn = rt.exports.__indirect_function_table.get(res.tableSlot);
+
+        // First call verifies ALL 64 KiB of .bss is zero-initialized (returns -999999 on dirty slab!),
+        // dirties .bss, runs self-ref GOT helper_scale(5) = 16, and increments .data g_data_val.
+        const out1 = fn(5);
+        assert.equal(
+          out1,
+          baseVal + (5 * 3 + 1),
+          `cycle ${cycle}: .bss must be zero-initialized and .data/GOT.func relocated (got ${out1})`,
+        );
+        const out2 = fn(5);
+        assert.equal(out2, (baseVal + 1) + (5 * 3 + 1), `cycle ${cycle}: .data state must persist across calls`);
+
+        // Reclaim previous cycle's retired side module (freeing its 64 KiB memoryBase + table slot).
+        await rt.reclaimEpoch();
+
+        if (cycle === 5) {
+          bytesAfterWarmup = rt.exports.memory.buffer.byteLength;
+        }
+      }
+
+      const bytesAfterAll = rt.exports.memory.buffer.byteLength;
+      assert.equal(
+        bytesAfterAll,
+        bytesAfterWarmup,
+        `Linear memory leaked across ${totalCycles} dylink.0 .bss patch/reclaim cycles: warmup=${bytesAfterWarmup}, end=${bytesAfterAll}`,
+      );
+    } finally {
+      await rt.destroy();
+    }
+  });
+});
+
+test("browser-isolated: importing browser-loader.mjs inside a user node:worker_threads Worker does NOT hijack parentPort", async () => {
+  const loaderUrl = pathToFileURL(path.join(REPO_ROOT, "runtime", "web", "browser-loader.mjs")).href;
+
+  const workerCode = `
+    import { parentPort } from "node:worker_threads";
+    import * as loader from ${JSON.stringify(loaderUrl)};
+
+    parentPort.on("message", (msg) => {
+      if (msg && msg.kind === "user-ping") {
+        parentPort.postMessage({
+          kind: "user-pong",
+          seq: msg.seq,
+          hasLoadTsfgBrowser: typeof loader.loadTsfgBrowser === "function",
+        });
+      }
+    });
+    parentPort.postMessage({ kind: "user-ready" });
+  `;
+
+  const worker = new Worker(workerCode, { eval: true });
+  try {
+    /** @type {any[]} */
+    const received = [];
+    const result = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for user Worker parentPort messages")), 10_000);
+      worker.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      worker.on("message", (msg) => {
+        received.push(msg);
+        if (msg?.kind === "user-ready") {
+          worker.postMessage({ kind: "user-ping", seq: 1 });
+        } else if (msg?.kind === "user-pong" && msg.seq === 1) {
+          worker.postMessage({ kind: "user-ping", seq: 2 });
+        } else if (msg?.kind === "user-pong" && msg.seq === 2) {
+          clearTimeout(timer);
+          resolve(received);
+        }
+      });
+    });
+
+    assert.equal(result.length, 3, `Expected exactly 3 user messages on parentPort, got ${JSON.stringify(result)}`);
+    assert.deepEqual(result[0], { kind: "user-ready" });
+    assert.deepEqual(result[1], { kind: "user-pong", seq: 1, hasLoadTsfgBrowser: true });
+    assert.deepEqual(result[2], { kind: "user-pong", seq: 2, hasLoadTsfgBrowser: true });
+  } finally {
+    await worker.terminate();
+  }
+});
+
+test("browser-isolated vs browser-unisolated vs minigame: bit-exact ECS parity across edge entity counts [0, 1, 3, 17, 65, 256]", async () => {
+  const artifacts = await ensureWebRuntimeArtifacts({ profile: "release" });
+  const clockOpts = { startNs: 1000n, stepNs: 500n };
+  const seed = 0xabcdef0123456789n;
+
+  const isoRt = await loadTsfgBrowser({
+    mode: "auto",
+    sharedWasm: artifacts.variants.shared.wasmBytes,
+    singleWasm: artifacts.variants.single.wasmBytes,
+    env: createBrowserIsolatedEnv(),
+    useDedicatedEngineWorker: true,
+    workerCount: 2,
+    deterministicClock: clockOpts,
+    entropySeed: seed,
+  });
+
+  const uniRt = await loadTsfgBrowser({
+    mode: "auto",
+    sharedWasm: artifacts.variants.shared.wasmBytes,
+    singleWasm: artifacts.variants.single.wasmBytes,
+    env: createBrowserUnisolatedEnv(),
+    deterministicClock: clockOpts,
+    entropySeed: seed,
+  });
+
+  const mgSandbox = createMinigameSandbox({
+    packageDir: artifacts.singlePackageDir,
+    apiName: "WXWebAssembly",
+  });
+  const mgLoader = await loadMinigameLoaderInSandbox(mgSandbox);
+  const mgRt = await mgLoader.loadTsfgMinigame({
+    wasmPath: "/subpkg/bin/tsfg-runtime.single.wasm.br",
+    env: mgSandbox.env,
+    deterministicClock: clockOpts,
+    entropySeed: seed,
+  });
+
+  try {
+    for (const entityCount of [0, 1, 3, 17, 65, 256]) {
+      const isoWave = await isoRt.runEcsWave(entityCount, 3);
+      const uniWave = await uniRt.runEcsWave(entityCount, 3);
+      const mgWave = await mgRt.runEcsWave(entityCount, 3);
+      assert.equal(isoWave.status, 0, `browser-isolated ECS wave failed for count=${entityCount}`);
+      assert.equal(uniWave.status, 0, `browser-unisolated ECS wave failed for count=${entityCount}`);
+      assert.equal(mgWave.status, 0, `minigame ECS wave failed for count=${entityCount}`);
+      assert.equal(
+        uniWave.hashHex,
+        isoWave.hashHex,
+        `ECS parity mismatch (isolated vs unisolated) for count=${entityCount}: iso=${isoWave.hashHex} uni=${uniWave.hashHex}`,
+      );
+      assert.equal(
+        mgWave.hashHex,
+        isoWave.hashHex,
+        `ECS parity mismatch (isolated vs minigame) for count=${entityCount}: iso=${isoWave.hashHex} mg=${mgWave.hashHex}`,
+      );
+    }
+  } finally {
+    await isoRt.destroy();
+    await uniRt.destroy();
+    await mgRt.destroy();
+  }
 });
 
 test("browser-isolated: explicit mode='shared' fails closed when SharedArrayBuffer is unavailable", async () => {

@@ -54,6 +54,7 @@ export const JOB_CONTROL_SLOTS = Object.freeze({
   ACTIVE_WORKER_MASK: 9,
   SHUTDOWN: 10,
   WORKERS_LEFT: 11,
+  ABORTED: 12,
 });
 
 export const JOB_CONTROL_BYTE_LENGTH = 64;
@@ -365,18 +366,30 @@ export function readCString(memoryOrView, ptr, maxBytes = 4096) {
 }
 
 /**
+ * Normalizes a string, ArrayBuffer, ArrayBufferView (DataView, Int32Array, Uint8Array, etc.),
+ * or array-like byte sequence into a `Uint8Array` view.
+ * @param {Uint8Array | ArrayBuffer | ArrayBufferView | ArrayLike<number> | string} data
+ * @returns {Uint8Array}
+ */
+export function toUint8Array(data) {
+  if (typeof data === "string") return encodeUtf8(data);
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  return new Uint8Array(data);
+}
+
+/**
  * Copies bytes into Wasm linear memory at `ptr`.
  * @param {LinearMemoryView | WebAssembly.Memory} memoryOrView
  * @param {number} ptr
- * @param {Uint8Array | ArrayBuffer | ArrayLike<number>} bytes
+ * @param {Uint8Array | ArrayBuffer | ArrayBufferView | ArrayLike<number>} bytes
  * @returns {number}
  */
 export function writeBytes(memoryOrView, ptr, bytes) {
-  const src = bytes instanceof Uint8Array
-    ? bytes
-    : bytes instanceof ArrayBuffer
-      ? new Uint8Array(bytes)
-      : new Uint8Array(bytes);
+  const src = toUint8Array(bytes);
   const p = ptr >>> 0;
   const u8 = resolveU8(memoryOrView);
   if (p + src.byteLength > u8.byteLength) {
@@ -390,16 +403,12 @@ export function writeBytes(memoryOrView, ptr, bytes) {
  * Allocates linear memory via `tsfg_web_alloc` and copies `bytes` into it.
  * @param {Record<string, any>} exports
  * @param {LinearMemoryView | WebAssembly.Memory} memoryOrView
- * @param {Uint8Array | ArrayBuffer | string} data
+ * @param {Uint8Array | ArrayBuffer | ArrayBufferView | string} data
  * @param {number} [align]
  * @returns {{ ptr: number, len: number, align: number, free: () => void }}
  */
 export function allocAndWriteBytes(exports, memoryOrView, data, align = 8) {
-  const bytes = typeof data === "string"
-    ? encodeUtf8(data)
-    : data instanceof Uint8Array
-      ? data
-      : new Uint8Array(data);
+  const bytes = toUint8Array(data);
   const len = bytes.byteLength;
   const allocSize = len > 0 ? len : 1;
   const ptr = exports.tsfg_web_alloc(allocSize >>> 0, align >>> 0) >>> 0;
@@ -407,7 +416,12 @@ export function allocAndWriteBytes(exports, memoryOrView, data, align = 8) {
     throw new Error(`tsfg_web_alloc(${allocSize}, ${align}) returned null`);
   }
   if (len > 0) {
-    writeBytes(memoryOrView, ptr, bytes);
+    try {
+      writeBytes(memoryOrView, ptr, bytes);
+    } catch (err) {
+      exports.tsfg_web_free(ptr >>> 0, allocSize >>> 0, align >>> 0);
+      throw err;
+    }
   }
   let freed = false;
   return {
@@ -440,8 +454,8 @@ export function allocAndWriteCString(exports, memoryOrView, str) {
 
 /**
  * Allocates a temporary linear-memory buffer (either zero-initialized of `size` bytes
- * or populated from `Uint8Array`/`ArrayBuffer`), runs `fn(ptr, len)`, and guarantees
- * `tsfg_web_free` in `finally`.
+ * or populated from `Uint8Array`/`ArrayBuffer`/`ArrayBufferView`), runs `fn(ptr, len)`,
+ * and guarantees `tsfg_web_free` in `finally`.
  *
  * Overloads:
  * - `withTempBuffer(exports, mem, bytes, fn)`
@@ -450,7 +464,7 @@ export function allocAndWriteCString(exports, memoryOrView, str) {
  * @template T
  * @param {Record<string, any>} exports
  * @param {LinearMemoryView | WebAssembly.Memory} memoryOrView
- * @param {number | Uint8Array | ArrayBuffer} sizeOrBytes
+ * @param {number | Uint8Array | ArrayBuffer | ArrayBufferView} sizeOrBytes
  * @param {number | ((ptr: number, len: number) => T)} alignOrFn
  * @param {((ptr: number, len: number) => T)} [maybeFn]
  * @returns {T}
@@ -468,10 +482,14 @@ export function withTempBuffer(exports, memoryOrView, sizeOrBytes, alignOrFn, ma
     if (ptr === 0) {
       throw new Error(`tsfg_web_alloc(${allocSize}, ${align}) returned null`);
     }
-    if (size > 0) {
-      resolveU8(memoryOrView).fill(0, ptr, ptr + size);
-    }
     try {
+      if (size > 0) {
+        const u8 = resolveU8(memoryOrView);
+        if (ptr + size > u8.byteLength) {
+          throw new RangeError(`withTempBuffer out of bounds: [${ptr}, ${ptr + size}) > ${u8.byteLength}`);
+        }
+        u8.fill(0, ptr, ptr + size);
+      }
       return fn(ptr, size);
     } finally {
       exports.tsfg_web_free(ptr >>> 0, allocSize >>> 0, align >>> 0);
@@ -577,7 +595,24 @@ function createDeterministicPrng(seed) {
 }
 
 /**
- * Default monotonic nanosecond clock adapter (Node -> WeChat -> Browser -> Date fallback).
+ * Converts a non-negative floating-point duration scaled by `scaleNum` (e.g. `1_000` or `1_000_000`)
+ * to nanoseconds (`bigint`) without `Number.MAX_SAFE_INTEGER` precision loss.
+ * @param {number} delta
+ * @param {number} scaleNum
+ * @param {bigint} scaleBig
+ * @returns {bigint}
+ */
+function scaledDeltaToNs(delta, scaleNum, scaleBig) {
+  const clamped = delta > 0 ? delta : 0;
+  const whole = Math.trunc(clamped);
+  const frac = clamped - whole;
+  return BigInt(whole) * scaleBig + BigInt(Math.trunc(frac * scaleNum));
+}
+
+/**
+ * Default monotonic nanosecond clock adapter (Node -> WeChat -> Douyin -> Browser -> Date fallback).
+ * Subtracts initial `t0` for WeChat/Douyin `getPerformance()` to avoid iOS epoch-microsecond
+ * `Number.MAX_SAFE_INTEGER` precision loss, and handles WeChat platform units vs Douyin ms.
  * @param {Record<string, any>} [env]
  * @returns {() => bigint}
  */
@@ -589,15 +624,39 @@ export function createMonotonicClock(env = globalThis) {
   if (env.wx && typeof env.wx.getPerformance === "function") {
     const perf = env.wx.getPerformance();
     if (perf && typeof perf.now === "function") {
-      return () => BigInt(Math.trunc(perf.now() * 1000));
+      let wxPlatform = "";
+      try {
+        wxPlatform = String(
+          env.wx.getDeviceInfo?.()?.platform ||
+          env.wx.getSystemInfoSync?.()?.platform ||
+          "",
+        ).toLowerCase();
+      } catch {
+        wxPlatform = "";
+      }
+      const isMs = wxPlatform === "devtools";
+      const scaleNum = isMs ? 1_000_000 : 1_000;
+      const scaleBig = isMs ? 1_000_000n : 1_000n;
+      const t0 = perf.now();
+      return () => scaledDeltaToNs(perf.now() - t0, scaleNum, scaleBig);
+    }
+  }
+  if (env.tt && typeof env.tt.getPerformance === "function") {
+    const perf = env.tt.getPerformance();
+    if (perf && typeof perf.now === "function") {
+      const t0 = perf.now();
+      return () => scaledDeltaToNs(perf.now() - t0, 1_000_000, 1_000_000n);
     }
   }
   if (env.performance && typeof env.performance.now === "function") {
     const perf = env.performance;
-    return () => BigInt(Math.trunc(perf.now() * 1e6));
+    return () => scaledDeltaToNs(perf.now(), 1_000_000, 1_000_000n);
   }
-  return () => BigInt(Date.now()) * 1000000n;
+  return () => BigInt(Date.now()) * 1_000_000n;
 }
+
+const DEFAULT_MAX_LOG_ENTRIES = 1024;
+const DEFAULT_MAX_TRAP_ENTRIES = 1024;
 
 /**
  * Creates the `tsfg_web_host_v1` (`"tsfg_host"`) Wasm import object and mutable host state.
@@ -615,11 +674,19 @@ export function createMonotonicClock(env = globalThis) {
  * @param {(trap: { trapCode: number, trapName: string, message: string, timestampNs: bigint }) => void} [options.onTrap]
  * @param {(oldPages: number, newPages: number) => void} [options.onMemoryGrow]
  * @param {(taskCount: number, cbTableIdx: number, ctxPtr: number) => number} [options.dispatchAndWait]
+ * @param {number} [options.maxLogEntries]
+ * @param {number} [options.maxTrapEntries]
  */
 export function createHostImports(options = {}) {
   const threading = options.threading === "shared" ? "shared" : "single";
   const env = options.env || globalThis;
   const memoryView = new LinearMemoryView(options.memory || null, options.onMemoryGrow || null);
+  const maxLogEntries = options.maxLogEntries !== undefined
+    ? Math.max(1, options.maxLogEntries | 0)
+    : DEFAULT_MAX_LOG_ENTRIES;
+  const maxTrapEntries = options.maxTrapEntries !== undefined
+    ? Math.max(1, options.maxTrapEntries | 0)
+    : DEFAULT_MAX_TRAP_ENTRIES;
 
   /** @type {() => bigint} */
   let clockFn;
@@ -642,6 +709,8 @@ export function createHostImports(options = {}) {
   const prngNextByte = options.entropySeed !== undefined
     ? createDeterministicPrng(options.entropySeed)
     : null;
+  /** @type {bigint | null} */
+  let fallbackEntropyState = null;
 
   /** @type {Array<{ level: number, message: string, timestampNs: bigint }>} */
   const logs = [];
@@ -649,6 +718,7 @@ export function createHostImports(options = {}) {
   const traps = [];
   /** @type {{ trapCode: number, trapName: string, message: string, timestampNs: bigint } | null} */
   let lastTrap = null;
+  let trapSeq = 0;
   /** @type {WebAssembly.Instance | null} */
   let boundInstance = null;
   /** @type {((taskCount: number, cbTableIdx: number, ctxPtr: number) => number) | null} */
@@ -699,13 +769,16 @@ export function createHostImports(options = {}) {
       const p = ptr >>> 0;
       const n = len >>> 0;
       if (n === 0) return 0;
-      const u8 = memoryView.u8();
+      let u8 = memoryView.u8();
       if (p + n > u8.byteLength) return -1;
 
       if (typeof options.fillEntropy === "function") {
         const tmp = new Uint8Array(n);
         const rc = options.fillEntropy(tmp) | 0;
         if (rc !== 0) return rc;
+        // Re-read view after user callback in case linear memory grew/detached.
+        u8 = memoryView.u8();
+        if (p + n > u8.byteLength) return -1;
         u8.set(tmp, p);
         return 0;
       }
@@ -732,10 +805,20 @@ export function createHostImports(options = {}) {
         return 0;
       }
 
-      // Deterministic fallback when crypto API is absent in a stripped sandbox.
-      const fallbackPrng = createDeterministicPrng(clockFn());
+      // Lazily-initialized stateful PRNG advancing across calls + mixing clock when crypto is absent.
+      const tick = clockFn();
+      if (fallbackEntropyState === null) {
+        fallbackEntropyState = BigInt.asUintN(64, tick ^ 0x243f6a8885a308d3n);
+      } else {
+        fallbackEntropyState = BigInt.asUintN(64, fallbackEntropyState ^ (tick * 0x9e3779b97f4a7c15n));
+      }
       for (let i = 0; i < n; i += 1) {
-        u8[p + i] = fallbackPrng();
+        fallbackEntropyState = BigInt.asUintN(64, fallbackEntropyState + 0x9e3779b97f4a7c15n);
+        let z = fallbackEntropyState;
+        z = BigInt.asUintN(64, (z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n);
+        z = BigInt.asUintN(64, (z ^ (z >> 27n)) * 0x94d049bb133111ebn);
+        z = z ^ (z >> 31n);
+        u8[p + i] = Number(z & 0xffn);
       }
       return 0;
     },
@@ -757,6 +840,9 @@ export function createHostImports(options = {}) {
       const msg = len > 0 ? readUtf8(memoryView, ptr >>> 0, len >>> 0) : "";
       const timestampNs = clockFn();
       const entry = { level: level | 0, message: msg, timestampNs };
+      if (logs.length >= maxLogEntries) {
+        logs.splice(0, logs.length - maxLogEntries + 1);
+      }
       logs.push(entry);
       if (typeof options.onLog === "function") {
         options.onLog(entry.level, entry.message, entry.timestampNs);
@@ -778,7 +864,11 @@ export function createHostImports(options = {}) {
         message: msg,
         timestampNs,
       };
+      trapSeq += 1;
       lastTrap = record;
+      if (traps.length >= maxTrapEntries) {
+        traps.splice(0, traps.length - maxTrapEntries + 1);
+      }
       traps.push(record);
       if (typeof options.onTrap === "function") {
         options.onTrap(record);
@@ -819,11 +909,15 @@ export function createHostImports(options = {}) {
       if (idx >= i32.length) return -1;
       const tNs = typeof timeoutNs === "bigint" ? timeoutNs : BigInt(timeoutNs);
       const timeoutMs = tNs < 0n ? undefined : Number(tNs) / 1e6;
-      const res = Atomics.wait(i32, idx, expected | 0, timeoutMs);
-      if (res === "ok") return 0;
-      if (res === "not-equal") return 1;
-      if (res === "timed-out") return 2;
-      return -1;
+      try {
+        const res = Atomics.wait(i32, idx, expected | 0, timeoutMs);
+        if (res === "ok") return 0;
+        if (res === "not-equal") return 1;
+        if (res === "timed-out") return 2;
+        return -1;
+      } catch {
+        return -1;
+      }
     };
   }
 
@@ -846,6 +940,12 @@ export function createHostImports(options = {}) {
     traps,
     get lastTrap() {
       return lastTrap;
+    },
+    get trapSeq() {
+      return trapSeq;
+    },
+    clearLastTrap() {
+      lastTrap = null;
     },
     clearTraps() {
       lastTrap = null;
@@ -873,7 +973,8 @@ export function createHostImports(options = {}) {
 }
 
 /**
- * Reads an unsigned LEB128 integer from `bytes` starting at `cursor.pos`.
+ * Reads an unsigned 32-bit LEB128 integer from `bytes` starting at `cursor.pos`.
+ * Enforces `shift < 35` so malformed overlong encodings fail loudly instead of wrapping.
  * @param {Uint8Array} bytes
  * @param {{ pos: number }} cursor
  * @returns {number}
@@ -881,13 +982,13 @@ export function createHostImports(options = {}) {
 function readUleb128(bytes, cursor) {
   let result = 0;
   let shift = 0;
-  while (cursor.pos < bytes.length) {
+  while (cursor.pos < bytes.length && shift < 35) {
     const byte = bytes[cursor.pos++];
     result |= (byte & 0x7f) << shift;
-    if ((byte & 0x80) === 0) break;
+    if ((byte & 0x80) === 0) return result >>> 0;
     shift += 7;
   }
-  return result >>> 0;
+  throw new RangeError("Malformed or overlong ULEB128 in Wasm binary");
 }
 
 /**
@@ -898,6 +999,9 @@ function readUleb128(bytes, cursor) {
  */
 function readWasmName(bytes, cursor) {
   const len = readUleb128(bytes, cursor);
+  if (cursor.pos + len > bytes.length) {
+    throw new RangeError("Truncated Wasm name string");
+  }
   const slice = bytes.subarray(cursor.pos, cursor.pos + len);
   cursor.pos += len;
   return decodeUtf8Bytes(slice);
@@ -906,63 +1010,68 @@ function readWasmName(bytes, cursor) {
 /**
  * Inspects a Wasm binary's Import section for an imported memory (e.g. `env.memory`)
  * to determine exact `{ initial, maximum, shared }` limits before instantiation.
- * @param {Uint8Array | ArrayBuffer} wasmBytes
+ * @param {Uint8Array | ArrayBuffer | ArrayBufferView} wasmBytes
  * @returns {{ module: string, name: string, initial: number, maximum: number | undefined, shared: boolean } | null}
  */
 export function inspectWasmMemoryImport(wasmBytes) {
-  const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
+  const bytes = toUint8Array(wasmBytes);
   if (bytes.byteLength < 8) return null;
   if (bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
     return null;
   }
-  const cursor = { pos: 8 };
-  while (cursor.pos < bytes.byteLength) {
-    const sectionId = bytes[cursor.pos++];
-    const sectionLen = readUleb128(bytes, cursor);
-    const sectionEnd = cursor.pos + sectionLen;
-    if (sectionId === 2) {
-      const count = readUleb128(bytes, cursor);
-      for (let i = 0; i < count && cursor.pos < sectionEnd; i += 1) {
-        const modName = readWasmName(bytes, cursor);
-        const fieldName = readWasmName(bytes, cursor);
-        const kind = bytes[cursor.pos++];
-        if (kind === 0) {
-          readUleb128(bytes, cursor);
-        } else if (kind === 1) {
-          cursor.pos += 1; // elemtype
-          const flags = bytes[cursor.pos++];
-          readUleb128(bytes, cursor);
-          if ((flags & 0x01) !== 0) readUleb128(bytes, cursor);
-        } else if (kind === 2) {
-          const flags = bytes[cursor.pos++];
-          const hasMax = (flags & 0x01) !== 0;
-          const shared = (flags & 0x02) !== 0;
-          const initial = readUleb128(bytes, cursor);
-          const maximum = hasMax ? readUleb128(bytes, cursor) : undefined;
-          return { module: modName, name: fieldName, initial, maximum, shared };
-        } else if (kind === 3) {
-          cursor.pos += 2; // valtype + mutability
-        } else if (kind === 4) {
-          cursor.pos += 1; // attribute
-          readUleb128(bytes, cursor);
-        } else {
-          break;
+  try {
+    const cursor = { pos: 8 };
+    while (cursor.pos < bytes.byteLength) {
+      const sectionId = bytes[cursor.pos++];
+      const sectionLen = readUleb128(bytes, cursor);
+      const sectionEnd = cursor.pos + sectionLen;
+      if (sectionEnd > bytes.byteLength) return null;
+      if (sectionId === 2) {
+        const count = readUleb128(bytes, cursor);
+        for (let i = 0; i < count && cursor.pos < sectionEnd; i += 1) {
+          const modName = readWasmName(bytes, cursor);
+          const fieldName = readWasmName(bytes, cursor);
+          const kind = bytes[cursor.pos++];
+          if (kind === 0) {
+            readUleb128(bytes, cursor);
+          } else if (kind === 1) {
+            cursor.pos += 1; // elemtype
+            const flags = bytes[cursor.pos++];
+            readUleb128(bytes, cursor);
+            if ((flags & 0x01) !== 0) readUleb128(bytes, cursor);
+          } else if (kind === 2) {
+            const flags = bytes[cursor.pos++];
+            const hasMax = (flags & 0x01) !== 0;
+            const shared = (flags & 0x02) !== 0;
+            const initial = readUleb128(bytes, cursor);
+            const maximum = hasMax ? readUleb128(bytes, cursor) : undefined;
+            return { module: modName, name: fieldName, initial, maximum, shared };
+          } else if (kind === 3) {
+            cursor.pos += 2; // valtype + mutability
+          } else if (kind === 4) {
+            cursor.pos += 1; // attribute
+            readUleb128(bytes, cursor);
+          } else {
+            break;
+          }
         }
+        return null;
       }
-      return null;
+      cursor.pos = sectionEnd;
     }
-    cursor.pos = sectionEnd;
+  } catch {
+    return null;
   }
   return null;
 }
 
 /**
  * Parses the standard WebAssembly `dylink.0` custom section (if present).
- * @param {Uint8Array | ArrayBuffer} wasmBytes
+ * @param {Uint8Array | ArrayBuffer | ArrayBufferView} wasmBytes
  * @returns {{ present: boolean, memorySize: number, memoryAlign: number, tableSize: number, tableAlign: number, needed: string[] }}
  */
 export function parseDylink0Section(wasmBytes) {
-  const bytes = wasmBytes instanceof Uint8Array ? wasmBytes : new Uint8Array(wasmBytes);
+  const bytes = toUint8Array(wasmBytes);
   const result = {
     present: false,
     memorySize: 0,
@@ -1010,8 +1119,22 @@ export function parseDylink0Section(wasmBytes) {
 }
 
 /**
+ * @typedef {{
+ *   memoryBase: number,
+ *   memorySize: number,
+ *   memoryAlign: number,
+ *   tableBase: number,
+ *   tableSize: number,
+ *   ownedSlots: number[],
+ *   freeMemory?: ((ptr: number, size: number, align: number) => void) | null,
+ *   released?: boolean,
+ * }} SideModuleResources
+ */
+
+/**
  * Manages `__indirect_function_table` (`WebAssembly.Table`) slot allocation,
- * `table.grow`, trap-stub overwrite on epoch reclaim, and Slot Free-List reuse.
+ * `table.grow`, trap-stub overwrite on epoch reclaim, side-module resource cleanup,
+ * and Slot Free-List reuse.
  * Strictly gated by an unforgeable `dynamicNativeCode` capability latched at construction.
  */
 export class WebTableSlotManager {
@@ -1024,12 +1147,14 @@ export class WebTableSlotManager {
   #runtimeAllocSlot;
   /** @type {((slot: number) => number) | null} */
   #runtimeFreeSlot;
+  /** @type {((ptr: number, size: number, align: number) => void) | null} */
+  #runtimeFreeMemory;
   /** @type {number[]} */
   #freeList = [];
   #runtimeFreeCount = 0;
-  /** @type {Map<number, { epoch: number, instance: WebAssembly.Instance | null, exportName: string | null }>} */
+  /** @type {Map<number, { epoch: number, instance: WebAssembly.Instance | null, exportName: string | null, sideResources: SideModuleResources | null }>} */
   #activeSlots = new Map();
-  /** @type {Array<{ slot: number, retiredEpoch: number, instance: WebAssembly.Instance | null }>} */
+  /** @type {Array<{ slot: number, retiredEpoch: number, instance: WebAssembly.Instance | null, sideResources: SideModuleResources | null }>} */
   #retired = [];
   #currentEpoch = 1;
   #maxSlots;
@@ -1041,6 +1166,7 @@ export class WebTableSlotManager {
    * @param {Function | null} [options.trapStub]
    * @param {(() => number) | null} [options.runtimeAllocSlot]
    * @param {((slot: number) => number) | null} [options.runtimeFreeSlot]
+   * @param {((ptr: number, size: number, align: number) => void) | null} [options.runtimeFreeMemory]
    * @param {number} [options.maxSlots]
    */
   constructor(options) {
@@ -1049,6 +1175,7 @@ export class WebTableSlotManager {
     this.#trapStub = typeof options.trapStub === "function" ? options.trapStub : null;
     this.#runtimeAllocSlot = typeof options.runtimeAllocSlot === "function" ? options.runtimeAllocSlot : null;
     this.#runtimeFreeSlot = typeof options.runtimeFreeSlot === "function" ? options.runtimeFreeSlot : null;
+    this.#runtimeFreeMemory = typeof options.runtimeFreeMemory === "function" ? options.runtimeFreeMemory : null;
     this.#maxSlots = options.maxSlots ?? 65536;
   }
 
@@ -1117,14 +1244,94 @@ export class WebTableSlotManager {
   }
 
   /**
+   * Returns a single non-zero slot to the single active Slot Free-List.
+   * @param {number} slot
+   */
+  #returnSlotToFreeList(slot) {
+    const idx = slot >>> 0;
+    if (idx === 0) return;
+    if (this.#runtimeAllocSlot) {
+      if (this.#runtimeFreeSlot) {
+        const rc = this.#runtimeFreeSlot(idx) | 0;
+        if (rc === 0) {
+          this.#runtimeFreeCount += 1;
+        }
+      } else {
+        this.#runtimeFreeCount += 1;
+      }
+    } else if (!this.#freeList.includes(idx)) {
+      this.#freeList.push(idx);
+    }
+  }
+
+  /**
+   * Releases linear memory, `__table_base` slots, and owned `GOT.func` slots belonging to a
+   * `dylink.0` side module. Idempotent.
+   * @param {SideModuleResources | null | undefined} res
+   */
+  releaseSideResources(res) {
+    if (!res || res.released) return;
+    res.released = true;
+
+    if (res.memoryBase > 0 && res.memorySize > 0) {
+      const freeMem = typeof res.freeMemory === "function" ? res.freeMemory : this.#runtimeFreeMemory;
+      if (freeMem) {
+        freeMem(res.memoryBase >>> 0, res.memorySize >>> 0, (res.memoryAlign || 16) >>> 0);
+      }
+    }
+
+    const tblBase = res.tableBase >>> 0;
+    const tblSize = res.tableSize >>> 0;
+    if (tblSize > 0) {
+      for (let i = 0; i < tblSize; i += 1) {
+        const s = (tblBase + i) >>> 0;
+        if (this.#table && s < this.#table.length) {
+          this.#table.set(s, this.#trapStub);
+        }
+        if (s > 0) {
+          this.#activeSlots.delete(s);
+          this.#returnSlotToFreeList(s);
+        }
+      }
+    }
+
+    if (Array.isArray(res.ownedSlots)) {
+      for (const rawSlot of res.ownedSlots) {
+        const s = rawSlot >>> 0;
+        if (s === 0) continue;
+        this.#activeSlots.delete(s);
+        if (this.#table && s < this.#table.length) {
+          this.#table.set(s, this.#trapStub);
+        }
+        this.#returnSlotToFreeList(s);
+      }
+    }
+  }
+
+  /**
+   * Immediately overwrites and returns an active slot (used during instantiation rollback
+   * before the slot was ever published to runtime callers).
+   * @param {number} slot
+   */
+  releaseSlotImmediate(slot) {
+    const idx = slot >>> 0;
+    if (idx === 0) return;
+    this.#activeSlots.delete(idx);
+    if (this.#table && idx < this.#table.length) {
+      this.#table.set(idx, this.#trapStub);
+    }
+    this.#returnSlotToFreeList(idx);
+  }
+
+  /**
    * Allocates a table slot (reusing from Slot Free-List first, otherwise growing the table)
    * and optionally binds a Wasm function into it.
    *
-   * When `#runtimeAllocSlot` is wired, Zig's `g_table_slot_alloc` is the single source of truth
+   * When `#runtimeAllocSlot` is wired, Zig's unified slot pool is the single source of truth
    * (no parallel JS `#freeList` duplication); standalone mode uses `#freeList`.
    *
    * @param {Function | null} [wasmFn]
-   * @param {{ instance?: WebAssembly.Instance | null, exportName?: string | null }} [meta]
+   * @param {{ instance?: WebAssembly.Instance | null, exportName?: string | null, sideResources?: SideModuleResources | null }} [meta]
    * @returns {number}
    */
   allocateSlot(wasmFn = null, meta = {}) {
@@ -1135,11 +1342,14 @@ export class WebTableSlotManager {
 
     /** @type {number} */
     let slot;
+    let poppedFromRuntime = false;
+    let poppedFromFreeList = false;
+
     if (this.#runtimeAllocSlot) {
       const rtSlot = this.#runtimeAllocSlot() >>> 0;
       if (rtSlot !== 0xffffffff) {
         slot = rtSlot;
-        this.#ensureTableCapacity(slot + 1);
+        poppedFromRuntime = true;
         if (this.#runtimeFreeCount > 0) {
           this.#runtimeFreeCount -= 1;
         }
@@ -1151,7 +1361,7 @@ export class WebTableSlotManager {
       }
     } else if (this.#freeList.length > 0) {
       slot = /** @type {number} */ (this.#freeList.pop());
-      this.#ensureTableCapacity(slot + 1);
+      poppedFromFreeList = true;
     } else {
       if (this.#table.length + 1 > this.#maxSlots) {
         throw new RangeError(`WebAssembly.Table reached maxSlots ${this.#maxSlots}`);
@@ -1163,56 +1373,105 @@ export class WebTableSlotManager {
       throw new Error(`WebTableSlotManager invariant violation: slot ${slot} is already active`);
     }
 
-    if (wasmFn !== null) {
-      this.#table.set(slot, wasmFn);
+    try {
+      this.#ensureTableCapacity(slot + 1);
+      if (wasmFn !== null) {
+        this.#table.set(slot, wasmFn);
+      }
+    } catch (err) {
+      // Return popped or newly grown slot cleanly so failed grow/set never leaks a slot.
+      if (poppedFromFreeList) {
+        if (!this.#freeList.includes(slot)) {
+          this.#freeList.push(slot);
+        }
+      } else if (poppedFromRuntime || slot > 0) {
+        this.#returnSlotToFreeList(slot);
+      }
+      throw err;
     }
+
     this.#activeSlots.set(slot, {
       epoch: this.#currentEpoch,
       instance: meta.instance || null,
       exportName: meta.exportName || null,
+      sideResources: meta.sideResources || null,
     });
     return slot;
   }
 
   /**
-   * Reserves `count` contiguous table slots for a `dylink.0` side module's `__table_base`.
+   * Reserves `count` contiguous table slots for a `dylink.0` side module's `__table_base`,
+   * honoring `alignPow2` (`1 << alignPow2`) table alignment.
    * @param {number} count
+   * @param {number} [alignPow2]
    * @returns {number}
    */
-  allocateRange(count) {
+  allocateRange(count, alignPow2 = 0) {
     this.assertDynamicNativeCode();
     if (!this.#table) {
       throw new Error("WebAssembly.Table (__indirect_function_table) is not available");
     }
     const n = count >>> 0;
     if (n === 0) return this.#table.length;
-    if (this.#table.length + n > this.#maxSlots) {
-      throw new RangeError(`WebAssembly.Table range growth (${n}) exceeds maxSlots ${this.#maxSlots}`);
+    const alignShift = Math.min(alignPow2 >>> 0, 16);
+    const alignment = alignShift > 0 ? (1 << alignShift) : 1;
+    const curLen = this.#table.length;
+    const rem = curLen % alignment;
+    const pad = rem === 0 ? 0 : (alignment - rem);
+    const totalGrow = pad + n;
+    if (curLen + totalGrow > this.#maxSlots) {
+      throw new RangeError(
+        `WebAssembly.Table range growth (${totalGrow} = pad ${pad} + ${n}) exceeds maxSlots ${this.#maxSlots}`,
+      );
     }
-    return this.#table.grow(n);
+    const rawBase = this.#table.grow(totalGrow);
+    for (let i = 0; i < pad; i += 1) {
+      this.#table.set(rawBase + i, this.#trapStub);
+    }
+    return rawBase + pad;
   }
 
   /**
-   * Marks an allocated slot as retired at the current epoch (to be overwritten with trap stub
-   * and returned to Slot Free-List once `reclaimEpoch` runs).
+   * Marks an allocated slot as retired at the current epoch (to be overwritten with trap stub,
+   * have side-module resources freed, and be returned to Slot Free-List once `reclaimEpoch` runs).
+   * Rejects reserved slot `0` and deduplicates repeated retire calls for the same slot.
+   *
    * @param {number} slot
    * @param {WebAssembly.Instance | null} [instance]
+   * @param {SideModuleResources | null} [sideResources]
    */
-  retireSlot(slot, instance = null) {
+  retireSlot(slot, instance = null, sideResources = null) {
     const idx = slot >>> 0;
+    if (idx === 0) {
+      throw new RangeError("WebTableSlotManager cannot retire reserved table slot 0");
+    }
     const prev = this.#activeSlots.get(idx);
     this.#activeSlots.delete(idx);
+
+    const existing = this.#retired.find((entry) => entry.slot === idx);
+    if (existing) {
+      if (!existing.instance && (instance || prev?.instance)) {
+        existing.instance = instance || prev?.instance || null;
+      }
+      if (!existing.sideResources && (sideResources || prev?.sideResources)) {
+        existing.sideResources = sideResources || prev?.sideResources || null;
+      }
+      return;
+    }
+
     this.#retired.push({
       slot: idx,
       retiredEpoch: this.#currentEpoch,
       instance: instance || prev?.instance || null,
+      sideResources: sideResources || prev?.sideResources || null,
     });
   }
 
   /**
    * Advances epoch, overwrites every retired slot (`retiredEpoch <= safeEpoch`) with
-   * the trap stub (or `null` funcref), releases old JS `WebAssembly.Instance` references,
-   * and returns the reclaimed slots to the single active Slot Free-List for reuse.
+   * the trap stub (or `null` funcref), frees associated `dylink.0` linear memory & side
+   * table slots, releases old JS `WebAssembly.Instance` references, and returns the
+   * reclaimed slots to the single active Slot Free-List for reuse.
    *
    * @param {number} [safeEpoch]
    * @returns {{ reclaimedCount: number, reclaimedSlots: number[], freeListSize: number, currentEpoch: number }}
@@ -1228,17 +1487,10 @@ export class WebTableSlotManager {
         if (this.#table && entry.slot < this.#table.length) {
           this.#table.set(entry.slot, this.#trapStub);
         }
+        this.releaseSideResources(entry.sideResources);
+        entry.sideResources = null;
         entry.instance = null;
-        if (this.#runtimeAllocSlot) {
-          if (this.#runtimeFreeSlot) {
-            this.#runtimeFreeSlot(entry.slot >>> 0);
-          }
-          this.#runtimeFreeCount += 1;
-        } else {
-          if (!this.#freeList.includes(entry.slot)) {
-            this.#freeList.push(entry.slot);
-          }
-        }
+        this.#returnSlotToFreeList(entry.slot);
         reclaimedSlots.push(entry.slot);
       } else {
         remaining.push(entry);
@@ -1254,117 +1506,291 @@ export class WebTableSlotManager {
       currentEpoch: this.#currentEpoch,
     };
   }
+
+  /**
+   * Releases all retired and active slots and their side-module resources on engine teardown.
+   */
+  releaseAll() {
+    for (const entry of this.#retired) {
+      if (this.#table && entry.slot < this.#table.length) {
+        this.#table.set(entry.slot, this.#trapStub);
+      }
+      this.releaseSideResources(entry.sideResources);
+      entry.sideResources = null;
+      entry.instance = null;
+      this.#returnSlotToFreeList(entry.slot);
+    }
+    this.#retired = [];
+
+    for (const [slot, meta] of this.#activeSlots.entries()) {
+      if (this.#table && slot < this.#table.length) {
+        this.#table.set(slot, this.#trapStub);
+      }
+      this.releaseSideResources(meta.sideResources);
+      meta.sideResources = null;
+      meta.instance = null;
+      this.#returnSlotToFreeList(slot);
+    }
+    this.#activeSlots.clear();
+  }
 }
 
 /**
  * Instantiates a Wasm `dylink.0` PIC side module sharing the main module's linear memory
  * and `__indirect_function_table`. Strictly gated by `slotManager.dynamicNativeCode === true`.
  *
- * @param {Uint8Array | ArrayBuffer} patchBytes
+ * Guarantees:
+ * - Fail-closed when `dylink.memorySize > 0` without `tsfg_web_alloc`, when `dylink.tableSize > 0`
+ *   without `__indirect_function_table`, or when `env.__stack_pointer` is imported without a valid global.
+ * - Zero-fills `[memoryBase, memoryBase + allocatedMemSize)` immediately after allocation for `.bss`.
+ * - Respects `dylink.tableAlign` (`1 << dylink.tableAlign`).
+ * - Resolves self-referential `GOT.mem.<sym>` and `GOT.func.<sym>` placeholders from `sideExports`
+ *   BEFORE calling `__wasm_apply_data_relocs` / `__wasm_call_ctors`, and caches `mainExports` `GOT.func` slots.
+ * - Rolls back all allocated linear memory, table ranges, and GOT slots on any instantiation/relocation error.
+ *
+ * @param {Uint8Array | ArrayBuffer | ArrayBufferView} patchBytes
  * @param {object} options
  * @param {WebTableSlotManager} options.slotManager
  * @param {WebAssembly.Memory} options.memory
  * @param {Record<string, any>} [options.mainExports]
  * @param {Record<string, any>} [options.hostImports]
+ * @param {Map<string, number>} [options.gotFuncCache]
  * @param {number} [options.stackPointer]
  */
 export async function instantiateDylinkSideModule(patchBytes, options) {
-  const { slotManager, memory, mainExports = {}, hostImports = {} } = options;
+  const { slotManager, memory, mainExports = {}, hostImports = {}, gotFuncCache = null } = options;
   if (!slotManager || !(slotManager instanceof WebTableSlotManager)) {
     throw new TypeError("instantiateDylinkSideModule requires a WebTableSlotManager instance");
   }
   // Fail closed BEFORE touching WebAssembly.compile / WebAssembly.instantiate!
   slotManager.assertDynamicNativeCode();
 
-  const bytes = patchBytes instanceof Uint8Array ? patchBytes : new Uint8Array(patchBytes);
+  const bytes = toUint8Array(patchBytes);
   const dylink = parseDylink0Section(bytes);
 
-  let memoryBase = 0;
-  let allocatedMemSize = 0;
-  let allocatedMemAlign = 16;
-  if (dylink.memorySize > 0 && typeof mainExports.tsfg_web_alloc === "function") {
-    allocatedMemAlign = Math.max(1, 1 << dylink.memoryAlign);
-    allocatedMemSize = dylink.memorySize;
-    memoryBase = mainExports.tsfg_web_alloc(allocatedMemSize >>> 0, allocatedMemAlign >>> 0) >>> 0;
-    if (memoryBase === 0) {
-      throw new Error(`tsfg_web_alloc failed for dylink.0 memorySize=${allocatedMemSize}`);
-    }
+  if (dylink.memorySize > 0 && typeof mainExports.tsfg_web_alloc !== "function") {
+    throw new Error(
+      `dylink.0 side module requires memorySize=${dylink.memorySize} but mainExports.tsfg_web_alloc is missing`,
+    );
   }
-
-  let tableBase = 0;
-  if (dylink.tableSize > 0 && slotManager.table) {
-    tableBase = slotManager.allocateRange(dylink.tableSize);
+  if (dylink.tableSize > 0 && !slotManager.table) {
+    throw new Error(
+      `dylink.0 side module requires tableSize=${dylink.tableSize} but __indirect_function_table is missing`,
+    );
   }
 
   const sideModule = await WebAssembly.compile(bytes);
   const requiredImports = WebAssembly.Module.imports(sideModule);
 
-  const stackGlobal = mainExports.__stack_pointer instanceof WebAssembly.Global
-    ? mainExports.__stack_pointer
-    : new WebAssembly.Global({ value: "i32", mutable: true }, (options.stackPointer ?? 0) | 0);
+  const needsStackPointer = requiredImports.some(
+    (imp) => imp.module === "env" && imp.name === "__stack_pointer",
+  );
+  /** @type {WebAssembly.Global | null} */
+  let stackGlobal = null;
+  if (mainExports.__stack_pointer instanceof WebAssembly.Global) {
+    stackGlobal = mainExports.__stack_pointer;
+  } else if (typeof options.stackPointer === "number" && (options.stackPointer >>> 0) > 0) {
+    stackGlobal = new WebAssembly.Global({ value: "i32", mutable: true }, options.stackPointer | 0);
+  } else if (needsStackPointer) {
+    throw new Error(
+      "dylink.0 side module imports env.__stack_pointer but neither mainExports.__stack_pointer nor a non-zero options.stackPointer is available",
+    );
+  }
 
-  /** @type {Record<string, Record<string, any>>} */
-  const sideImports = {};
+  const freeMemoryFn = typeof mainExports.tsfg_web_free === "function"
+    ? (ptr, size, align) => mainExports.tsfg_web_free(ptr >>> 0, size >>> 0, align >>> 0)
+    : null;
 
-  for (const imp of requiredImports) {
-    if (!sideImports[imp.module]) {
-      sideImports[imp.module] = {};
-    }
-    if (imp.module === "env") {
-      if (imp.name === "memory") {
-        sideImports.env.memory = memory;
-      } else if (imp.name === "__indirect_function_table") {
-        sideImports.env.__indirect_function_table = slotManager.table;
-      } else if (imp.name === "__memory_base") {
-        sideImports.env.__memory_base = imp.kind === "global"
-          ? new WebAssembly.Global({ value: "i32", mutable: false }, memoryBase | 0)
-          : memoryBase;
-      } else if (imp.name === "__table_base") {
-        sideImports.env.__table_base = imp.kind === "global"
-          ? new WebAssembly.Global({ value: "i32", mutable: false }, tableBase | 0)
-          : tableBase;
-      } else if (imp.name === "__stack_pointer") {
-        sideImports.env.__stack_pointer = stackGlobal;
-      } else if (imp.name in mainExports) {
-        sideImports.env[imp.name] = mainExports[imp.name];
+  let memoryBase = 0;
+  let allocatedMemSize = 0;
+  let allocatedMemAlign = 16;
+  let tableBase = 0;
+  let allocatedTableSize = 0;
+  /** @type {number[]} */
+  const ownedSlots = [];
+  /** @type {Array<{ name: string, slot: number }>} */
+  const newlyCachedGotFuncSlots = [];
+
+  try {
+    if (dylink.memorySize > 0) {
+      allocatedMemAlign = Math.max(1, 1 << Math.min(dylink.memoryAlign >>> 0, 16));
+      allocatedMemSize = dylink.memorySize >>> 0;
+      memoryBase = mainExports.tsfg_web_alloc(allocatedMemSize, allocatedMemAlign >>> 0) >>> 0;
+      if (memoryBase === 0) {
+        throw new Error(`tsfg_web_alloc failed for dylink.0 memorySize=${allocatedMemSize}`);
       }
-    } else if (imp.module === "tsfg_host" && hostImports.tsfg_host) {
-      sideImports.tsfg_host[imp.name] = hostImports.tsfg_host[imp.name];
-    } else if (imp.module === "GOT.mem") {
-      const addr = typeof mainExports[imp.name]?.value === "number"
-        ? mainExports[imp.name].value
-        : memoryBase;
-      sideImports["GOT.mem"][imp.name] = new WebAssembly.Global({ value: "i32", mutable: true }, addr | 0);
-    } else if (imp.module === "GOT.func") {
-      const fn = mainExports[imp.name];
-      const slot = typeof fn === "function" ? slotManager.allocateSlot(fn) : 0;
-      sideImports["GOT.func"][imp.name] = new WebAssembly.Global({ value: "i32", mutable: true }, slot | 0);
-    } else if (hostImports[imp.module] && imp.name in hostImports[imp.module]) {
-      sideImports[imp.module][imp.name] = hostImports[imp.module][imp.name];
+      // Guarantee clean zero-filled .bss before data segments are initialized by instantiation.
+      const memU8 = new Uint8Array(memory.buffer);
+      if (memoryBase + allocatedMemSize > memU8.byteLength) {
+        throw new RangeError(
+          `dylink.0 linear memory allocation [${memoryBase}, ${memoryBase + allocatedMemSize}) exceeds memory size ${memU8.byteLength}`,
+        );
+      }
+      memU8.fill(0, memoryBase, memoryBase + allocatedMemSize);
     }
-  }
 
-  const instance = await WebAssembly.instantiate(sideModule, sideImports);
-  const sideExports = /** @type {Record<string, any>} */ (instance.exports);
+    if (dylink.tableSize > 0) {
+      tableBase = slotManager.allocateRange(dylink.tableSize, dylink.tableAlign);
+      allocatedTableSize = dylink.tableSize >>> 0;
+    }
 
-  if (typeof sideExports.__wasm_apply_data_relocs === "function") {
-    sideExports.__wasm_apply_data_relocs();
-  }
-  if (typeof sideExports.__wasm_call_ctors === "function") {
-    sideExports.__wasm_call_ctors();
-  }
+    /** @type {Record<string, Record<string, any>>} */
+    const sideImports = {};
+    /** @type {Array<{ name: string, global: WebAssembly.Global }>} */
+    const pendingGotMem = [];
+    /** @type {Array<{ name: string, global: WebAssembly.Global }>} */
+    const pendingGotFunc = [];
 
-  return {
-    instance,
-    module: sideModule,
-    exports: sideExports,
-    dylink,
-    memoryBase,
-    memorySize: allocatedMemSize,
-    memoryAlign: allocatedMemAlign,
-    tableBase,
-    tableSize: dylink.tableSize,
-  };
+    for (const imp of requiredImports) {
+      if (!sideImports[imp.module]) {
+        sideImports[imp.module] = {};
+      }
+      if (imp.module === "env") {
+        if (imp.name === "memory") {
+          sideImports.env.memory = memory;
+        } else if (imp.name === "__indirect_function_table") {
+          sideImports.env.__indirect_function_table = slotManager.table;
+        } else if (imp.name === "__memory_base") {
+          sideImports.env.__memory_base = imp.kind === "global"
+            ? new WebAssembly.Global({ value: "i32", mutable: false }, memoryBase | 0)
+            : memoryBase;
+        } else if (imp.name === "__table_base") {
+          sideImports.env.__table_base = imp.kind === "global"
+            ? new WebAssembly.Global({ value: "i32", mutable: false }, tableBase | 0)
+            : tableBase;
+        } else if (imp.name === "__stack_pointer") {
+          sideImports.env.__stack_pointer = stackGlobal;
+        } else if (imp.name in mainExports) {
+          sideImports.env[imp.name] = mainExports[imp.name];
+        } else if (hostImports.env && imp.name in hostImports.env) {
+          sideImports.env[imp.name] = hostImports.env[imp.name];
+        }
+      } else if (imp.module === "tsfg_host" && hostImports.tsfg_host) {
+        sideImports.tsfg_host[imp.name] = hostImports.tsfg_host[imp.name];
+      } else if (imp.module === "GOT.mem") {
+        if (imp.name in mainExports) {
+          const exp = mainExports[imp.name];
+          const addr = typeof exp?.value === "number"
+            ? exp.value
+            : typeof exp === "number"
+              ? exp
+              : null;
+          if (addr === null) {
+            throw new Error(`dylink.0 GOT.mem.${imp.name} export on main module is not numeric`);
+          }
+          sideImports["GOT.mem"][imp.name] = new WebAssembly.Global({ value: "i32", mutable: true }, addr | 0);
+        } else {
+          // Placeholder for self-referential data symbol resolved from `sideExports` after instantiation.
+          const g = new WebAssembly.Global({ value: "i32", mutable: true }, 0);
+          sideImports["GOT.mem"][imp.name] = g;
+          pendingGotMem.push({ name: imp.name, global: g });
+        }
+      } else if (imp.module === "GOT.func") {
+        if (typeof mainExports[imp.name] === "function") {
+          let slot = gotFuncCache ? gotFuncCache.get(imp.name) : undefined;
+          if (slot === undefined) {
+            slot = slotManager.allocateSlot(mainExports[imp.name], { exportName: imp.name });
+            if (gotFuncCache) {
+              gotFuncCache.set(imp.name, slot);
+              newlyCachedGotFuncSlots.push({ name: imp.name, slot });
+            } else {
+              ownedSlots.push(slot);
+            }
+          }
+          sideImports["GOT.func"][imp.name] = new WebAssembly.Global({ value: "i32", mutable: true }, slot | 0);
+        } else {
+          // Placeholder for self-referential function symbol resolved from `sideExports` after instantiation.
+          const g = new WebAssembly.Global({ value: "i32", mutable: true }, 0);
+          sideImports["GOT.func"][imp.name] = g;
+          pendingGotFunc.push({ name: imp.name, global: g });
+        }
+      } else if (hostImports[imp.module] && imp.name in hostImports[imp.module]) {
+        sideImports[imp.module][imp.name] = hostImports[imp.module][imp.name];
+      }
+    }
+
+    const instance = await WebAssembly.instantiate(sideModule, sideImports);
+    const sideExports = /** @type {Record<string, any>} */ (instance.exports);
+
+    // Resolve self-referential GOT.mem and GOT.func BEFORE running relocs/ctors.
+    for (const { name, global } of pendingGotMem) {
+      if (!(name in sideExports)) {
+        throw new Error(`Unresolved dylink.0 GOT.mem symbol "${name}"`);
+      }
+      const exp = sideExports[name];
+      const relOffset = typeof exp?.value === "number"
+        ? (exp.value >>> 0)
+        : typeof exp === "number"
+          ? (exp >>> 0)
+          : null;
+      if (relOffset === null) {
+        throw new Error(`dylink.0 self-referential GOT.mem.${name} is not a numeric offset`);
+      }
+      global.value = ((memoryBase + relOffset) >>> 0) | 0;
+    }
+
+    for (const { name, global } of pendingGotFunc) {
+      const fn = sideExports[name];
+      if (typeof fn !== "function") {
+        throw new Error(`Unresolved dylink.0 GOT.func symbol "${name}"`);
+      }
+      const slot = slotManager.allocateSlot(fn, { instance, exportName: name });
+      ownedSlots.push(slot);
+      global.value = slot | 0;
+    }
+
+    if (typeof sideExports.__wasm_apply_data_relocs === "function") {
+      sideExports.__wasm_apply_data_relocs();
+    }
+    if (typeof sideExports.__wasm_call_ctors === "function") {
+      sideExports.__wasm_call_ctors();
+    }
+
+    /** @type {SideModuleResources} */
+    const sideResources = {
+      memoryBase,
+      memorySize: allocatedMemSize,
+      memoryAlign: allocatedMemAlign,
+      tableBase,
+      tableSize: allocatedTableSize,
+      ownedSlots: ownedSlots.slice(),
+      freeMemory: freeMemoryFn,
+      released: false,
+    };
+
+    return {
+      instance,
+      module: sideModule,
+      exports: sideExports,
+      dylink,
+      memoryBase,
+      memorySize: allocatedMemSize,
+      memoryAlign: allocatedMemAlign,
+      tableBase,
+      tableSize: allocatedTableSize,
+      ownedSlots: sideResources.ownedSlots,
+      sideResources,
+    };
+  } catch (err) {
+    // Roll back every resource allocated during this failed side-module instantiation.
+    slotManager.releaseSideResources({
+      memoryBase,
+      memorySize: allocatedMemSize,
+      memoryAlign: allocatedMemAlign,
+      tableBase,
+      tableSize: allocatedTableSize,
+      ownedSlots,
+      freeMemory: freeMemoryFn,
+      released: false,
+    });
+    for (const { name, slot } of newlyCachedGotFuncSlots) {
+      if (gotFuncCache && gotFuncCache.get(name) === slot) {
+        gotFuncCache.delete(name);
+      }
+      slotManager.releaseSlotImmediate(slot);
+    }
+    throw err;
+  }
 }
 
 /**
@@ -1398,6 +1824,7 @@ function bytesToHex(bytes) {
  * @param {number} [params.arenaBytes]
  * @param {number} [params.workerThreads]
  * @param {(() => Promise<void> | void) | null} [params.onDestroy]
+ * @param {(() => Promise<void> | void) | null} [params.onAfterDestroy]
  */
 export function createDirectRuntimeHandle(params) {
   const {
@@ -1413,6 +1840,7 @@ export function createDirectRuntimeHandle(params) {
     arenaBytes = 65536,
     workerThreads = activeMode === "shared" ? 2 : 1,
     onDestroy = null,
+    onAfterDestroy = null,
   } = params;
 
   hostState.attachInstance(instance);
@@ -1430,9 +1858,19 @@ export function createDirectRuntimeHandle(params) {
     );
   }
 
+  // Verify Wasm threading mode matches host activeMode.
+  const expectedThreadingMode = activeMode === "shared"
+    ? TSFG_WEB_THREADING_SHARED
+    : TSFG_WEB_THREADING_SINGLE;
   const threadingMode = typeof exports.tsfg_web_threading_mode === "function"
     ? (exports.tsfg_web_threading_mode() >>> 0)
-    : (activeMode === "shared" ? TSFG_WEB_THREADING_SHARED : TSFG_WEB_THREADING_SINGLE);
+    : expectedThreadingMode;
+  if (threadingMode !== expectedThreadingMode) {
+    throw new WebCapabilityError(
+      "ThreadingModeMismatch",
+      `Wasm module tsfg_web_threading_mode()=${threadingMode} does not match activeMode="${activeMode}" (expected ${expectedThreadingMode})`,
+    );
+  }
 
   // Latch host capabilities exactly once at startup.
   if (typeof exports.tsfg_web_init_host_capabilities === "function") {
@@ -1463,14 +1901,29 @@ export function createDirectRuntimeHandle(params) {
     runtimeFreeSlot: typeof exports.tsfg_web_table_free_slot === "function"
       ? (slot) => exports.tsfg_web_table_free_slot(slot >>> 0) | 0
       : null,
+    runtimeFreeMemory: typeof exports.tsfg_web_free === "function"
+      ? (ptr, size, align) => exports.tsfg_web_free(ptr >>> 0, size >>> 0, align >>> 0)
+      : null,
   });
 
-  const engineHandle = typeof exports.tsfg_engine_create === "function"
-    ? (exports.tsfg_engine_create(maxHeapBytes >>> 0, arenaBytes >>> 0, workerThreads >>> 0) >>> 0)
-    : 0;
+  let engineHandle = 0;
+  if (typeof exports.tsfg_engine_create === "function") {
+    engineHandle = exports.tsfg_engine_create(
+      maxHeapBytes >>> 0,
+      arenaBytes >>> 0,
+      workerThreads >>> 0,
+    ) >>> 0;
+    if (engineHandle === 0) {
+      throw new Error(
+        `tsfg_engine_create(${maxHeapBytes >>> 0}, ${arenaBytes >>> 0}, ${workerThreads >>> 0}) returned null (out of memory)`,
+      );
+    }
+  }
 
-  /** @type {Map<number, { slot: number, instance: WebAssembly.Instance, exportName: string }>} */
+  /** @type {Map<number, { slot: number, instance: WebAssembly.Instance, exportName: string, sideResources: SideModuleResources | null }>} */
   const activeNativePatches = new Map();
+  /** @type {Map<string, number>} */
+  const gotFuncCache = new Map();
   let destroyed = false;
 
   function ensureAlive() {
@@ -1513,7 +1966,7 @@ export function createDirectRuntimeHandle(params) {
 
     /**
      * Evaluates a one-shot `.tbc` bytecode function returning `i32`.
-     * @param {Uint8Array | ArrayBuffer} bytecode
+     * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytecode
      * @param {number} [fnIdx]
      * @param {number} [arg0]
      * @param {number} [arg1]
@@ -1523,6 +1976,8 @@ export function createDirectRuntimeHandle(params) {
       const bc = allocAndWriteBytes(exports, memoryView, bytecode, 8);
       try {
         return withTempBuffer(exports, memoryView, 4, 4, (outPtr) => {
+          hostState.clearLastTrap();
+          const beforeTrapSeq = hostState.trapSeq;
           const status = exports.tsfg_engine_eval_i32(
             engineHandle,
             bc.ptr,
@@ -1536,7 +1991,7 @@ export function createDirectRuntimeHandle(params) {
           return {
             status,
             value,
-            trap: status === 0 ? null : hostState.lastTrap,
+            trap: status !== 0 && hostState.trapSeq !== beforeTrapSeq ? hostState.lastTrap : null,
           };
         });
       } finally {
@@ -1546,7 +2001,7 @@ export function createDirectRuntimeHandle(params) {
 
     /**
      * Loads a persistent `.tbc` module into the engine.
-     * @param {Uint8Array | ArrayBuffer} bytecode
+     * @param {Uint8Array | ArrayBuffer | ArrayBufferView} bytecode
      * @param {number} [flags]
      */
     async loadModule(bytecode, flags = 0) {
@@ -1586,6 +2041,8 @@ export function createDirectRuntimeHandle(params) {
     async moduleEvalI32(modHandle, fnIdx = 0, arg0 = 0, arg1 = 0) {
       ensureAlive();
       return withTempBuffer(exports, memoryView, 4, 4, (outPtr) => {
+        hostState.clearLastTrap();
+        const beforeTrapSeq = hostState.trapSeq;
         const status = exports.tsfg_module_eval_i32(
           modHandle >>> 0,
           fnIdx >>> 0,
@@ -1597,7 +2054,7 @@ export function createDirectRuntimeHandle(params) {
         return {
           status,
           value,
-          trap: status === 0 ? null : hostState.lastTrap,
+          trap: status !== 0 && hostState.trapSeq !== beforeTrapSeq ? hostState.lastTrap : null,
         };
       });
     },
@@ -1639,20 +2096,29 @@ export function createDirectRuntimeHandle(params) {
 
     /**
      * Tier-1 `native -> bytecode` hot-reload (pure data bytes, zero dynamic Wasm compile).
+     * Retires any active native table slot & side-module resources for `modId` in lockstep with Zig.
      * @param {number} modId
-     * @param {Uint8Array | ArrayBuffer} tbcBytes
+     * @param {Uint8Array | ArrayBuffer | ArrayBufferView} tbcBytes
      */
     async patchBytecode(modId, tbcBytes) {
       ensureAlive();
+      const id = modId >>> 0;
       const bc = allocAndWriteBytes(exports, memoryView, tbcBytes, 8);
       try {
         const status = exports.tsfg_web_patch_bytecode(
           engineHandle,
-          modId >>> 0,
+          id,
           bc.ptr,
           bc.len,
         ) | 0;
-        return { status, modId: modId >>> 0, tier: "bytecode" };
+        if (status === 0) {
+          const prev = activeNativePatches.get(id);
+          if (prev) {
+            activeNativePatches.delete(id);
+            slotManager.retireSlot(prev.slot, prev.instance, prev.sideResources);
+          }
+        }
+        return { status, modId: id, tier: "bytecode" };
       } finally {
         bc.free();
       }
@@ -1660,7 +2126,7 @@ export function createDirectRuntimeHandle(params) {
 
     /**
      * Non-throwing probe matching `preparePatch` capability check.
-     * @param {Uint8Array | ArrayBuffer} patchBytes
+     * @param {Uint8Array | ArrayBuffer | ArrayBufferView} patchBytes
      */
     async prepareNativePatch(patchBytes) {
       ensureAlive();
@@ -1705,8 +2171,12 @@ export function createDirectRuntimeHandle(params) {
      * and `__indirect_function_table` slot allocation. Fails closed with `WebCapabilityError`
      * (`code: -100`, `reason: "CapabilityDenied"`) when `dynamicNativeCode` is false.
      *
+     * Note on `shared` multi-worker tables: dynamic side-module slots exist in the Engine Main
+     * Worker's `__indirect_function_table` and are NOT propagated to Job Workers (WebAssembly
+     * tables are per-instance); parallel waves must only dispatch static runtime callbacks.
+     *
      * @param {number} fnId
-     * @param {Uint8Array | ArrayBuffer} patchBytes
+     * @param {Uint8Array | ArrayBuffer | ArrayBufferView} patchBytes
      * @param {string} [exportName]
      */
     async applyNativePatch(fnId, patchBytes, exportName) {
@@ -1732,20 +2202,30 @@ export function createDirectRuntimeHandle(params) {
         memory: mem,
         mainExports: exports,
         hostImports: imports,
+        gotFuncCache,
       });
 
       const resolvedName = exportName || Object.keys(side.exports).find(
         (k) => typeof side.exports[k] === "function" && !k.startsWith("__wasm_"),
       );
       if (!resolvedName || typeof side.exports[resolvedName] !== "function") {
+        slotManager.releaseSideResources(side.sideResources);
         throw new Error(`dylink.0 side module does not export function "${exportName || "<any>"}"`);
       }
 
       const patchFn = side.exports[resolvedName];
-      const slot = slotManager.allocateSlot(patchFn, {
-        instance: side.instance,
-        exportName: resolvedName,
-      });
+      /** @type {number} */
+      let slot;
+      try {
+        slot = slotManager.allocateSlot(patchFn, {
+          instance: side.instance,
+          exportName: resolvedName,
+          sideResources: side.sideResources,
+        });
+      } catch (err) {
+        slotManager.releaseSideResources(side.sideResources);
+        throw err;
+      }
 
       if (typeof exports.tsfg_web_commit_native_patch === "function") {
         const commitRc = exports.tsfg_web_commit_native_patch(
@@ -1754,7 +2234,8 @@ export function createDirectRuntimeHandle(params) {
           slot >>> 0,
         ) | 0;
         if (commitRc !== 0) {
-          slotManager.retireSlot(slot, side.instance);
+          slotManager.releaseSideResources(side.sideResources);
+          slotManager.releaseSlotImmediate(slot);
           throw new WebCapabilityError(
             commitRc === TSFG_CAPABILITY_DENIED ? "CapabilityDenied" : "CommitNativePatchFailed",
             `tsfg_web_commit_native_patch failed with code ${commitRc}`,
@@ -1763,19 +2244,21 @@ export function createDirectRuntimeHandle(params) {
         }
       }
 
-      const previous = activeNativePatches.get(fnId >>> 0);
+      const id = fnId >>> 0;
+      const previous = activeNativePatches.get(id);
       if (previous) {
-        slotManager.retireSlot(previous.slot, previous.instance);
+        slotManager.retireSlot(previous.slot, previous.instance, previous.sideResources);
       }
-      activeNativePatches.set(fnId >>> 0, {
+      activeNativePatches.set(id, {
         slot,
         instance: side.instance,
         exportName: resolvedName,
+        sideResources: side.sideResources,
       });
 
       return {
         status: 0,
-        fnId: fnId >>> 0,
+        fnId: id,
         tableSlot: slot,
         exportName: resolvedName,
         epoch: slotManager.currentEpoch,
@@ -1785,7 +2268,8 @@ export function createDirectRuntimeHandle(params) {
 
     /**
      * Reclaims quiescent hot-reload epochs: overwrites retired table slots with trap stub,
-     * drops old side-module references, and returns slots to Slot Free-List.
+     * frees retired side-module linear memory & side slots, drops old side-module references,
+     * and returns slots to Slot Free-List.
      */
     async reclaimEpoch() {
       ensureAlive();
@@ -1890,17 +2374,33 @@ export function createDirectRuntimeHandle(params) {
     },
 
     /**
-     * Destroys the engine and releases worker/host resources.
+     * Destroys the engine and releases worker, side-module, table, and TLS resources.
      */
     async destroy() {
       if (destroyed) return;
       destroyed = true;
-      activeNativePatches.clear();
-      if (onDestroy) {
-        await onDestroy();
-      }
-      if (engineHandle && typeof exports.tsfg_engine_destroy === "function") {
-        exports.tsfg_engine_destroy(engineHandle);
+      try {
+        if (onDestroy) {
+          await onDestroy();
+        }
+      } finally {
+        for (const entry of activeNativePatches.values()) {
+          slotManager.retireSlot(entry.slot, entry.instance, entry.sideResources);
+        }
+        activeNativePatches.clear();
+        for (const slot of gotFuncCache.values()) {
+          if (slot > 0) {
+            slotManager.releaseSlotImmediate(slot);
+          }
+        }
+        gotFuncCache.clear();
+        slotManager.releaseAll();
+        if (engineHandle && typeof exports.tsfg_engine_destroy === "function") {
+          exports.tsfg_engine_destroy(engineHandle);
+        }
+        if (onAfterDestroy) {
+          await onAfterDestroy();
+        }
       }
     },
   };

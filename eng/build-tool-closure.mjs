@@ -9,7 +9,7 @@ import { extractArchive, extractTar, normalizeSysrootLinks, runArchiveExtractor 
 import { debianDataArchive, parseTar, parseZip } from "./build-archive-readers.mjs";
 import { canonicalize, digestFile, pathExists, renameWithRetry, writeAtomicText } from "./build-data.mjs";
 import { ConfigurationError } from "./build-errors.mjs";
-import { checkedInstallPath, selectToolchain, toolchainClosureDigest, verifyInstalledTool } from "./build-toolchain.mjs";
+import { checkedInstallPath, resolveHostPlatform, selectToolchain, toolchainClosureDigest, verifyInstalledTool } from "./build-toolchain.mjs";
 import { provisionWindowsPublicationControl, provisionWindowsSandboxControl, verifyWindowsPublicationControl, verifyWindowsSandboxControl } from "./build-windows-sandbox.mjs";
 
 async function downloadToFile(toolId, source, destination) {
@@ -326,6 +326,50 @@ export async function prefetch(options) {
       await mkdir(stagingPath, { recursive: true });
       const downloadsRoot = path.join(stagingPath, ".downloads");
       let extractor;
+      const needsExtractor = selections.some(({ artifact }) =>
+        artifact.archiveFormat === "tar.xz" || artifact.archiveFormat === "deb-xz-set",
+      );
+      if (needsExtractor && !selections.some(({ id }) => id.includes("archive-extractor"))) {
+        const hostPlatform = resolveHostPlatform();
+        const extractorId = hostPlatform === "windows-x86_64-msvc"
+          ? "archive-extractor-windows"
+          : "archive-extractor";
+        const extractorArtifact = lock.tools?.[extractorId]?.artifacts?.find(
+          (artifact) => artifact.platform === hostPlatform,
+        );
+        if (extractorArtifact) {
+          const hostActivePath = path.join(absoluteCache, "active", hostPlatform);
+          if (await pathExists(hostActivePath)) {
+            try {
+              const hostRelative = (await readFile(hostActivePath, "utf8")).trim();
+              const hostClosurePath = path.resolve(absoluteCache, ...hostRelative.split("/"));
+              const hostExtractorRoot = path.join(hostClosurePath, extractorId);
+              await verifyInstalledTool(hostExtractorRoot, extractorArtifact);
+              extractor = {
+                executable: checkedInstallPath(hostExtractorRoot, extractorArtifact.installPath),
+                kind: extractorArtifact.extractorKind ?? "busybox",
+              };
+            } catch {
+              extractor = undefined;
+            }
+          }
+          if (!extractor) {
+            const extractorRoot = path.join(downloadsRoot, ".extractor", extractorId);
+            await downloadArtifact(
+              extractorId,
+              extractorArtifact,
+              extractorRoot,
+              path.join(downloadsRoot, ".extractor-downloads"),
+              undefined,
+              path.join(downloadsRoot, ".extractor-archives"),
+            );
+            extractor = {
+              executable: checkedInstallPath(extractorRoot, extractorArtifact.installPath),
+              kind: extractorArtifact.extractorKind ?? "busybox",
+            };
+          }
+        }
+      }
       for (const selection of selections) {
         await downloadArtifact(
           selection.id,

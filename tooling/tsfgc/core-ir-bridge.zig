@@ -28,6 +28,8 @@ pub const EmitFlags = struct {
     pub const ISA_AVX2: u32 = 1 << 7;
     pub const AOT_ENTRY_HOT: u32 = 1 << 8;
     pub const AOT_ENTRY_DLL: u32 = 1 << 9;
+    pub const WASM_PIC: u32 = 1 << 13;
+    pub const WASM_ATOMICS: u32 = 1 << 14;
 };
 
 pub const TsfgCoreIrContext = opaque {};
@@ -406,6 +408,8 @@ pub const CoreIrBridge = struct {
             if (is_bin) try argv.append(self.allocator, "--hir-format=bin");
             try argv.append(self.allocator, if ((req.emit_flags & EmitFlags.RELEASE_O2) != 0) "--opt=O2" else "--opt=O0");
             if ((req.emit_flags & EmitFlags.ISA_AVX2) != 0) try argv.append(self.allocator, "--isa=avx2");
+            if ((req.emit_flags & EmitFlags.WASM_PIC) != 0) try argv.append(self.allocator, "--pic");
+            if ((req.emit_flags & EmitFlags.WASM_ATOMICS) != 0) try argv.append(self.allocator, "--wasm-atomics");
             const t_arg = try std.fmt.allocPrint(self.allocator, "--target={s}", .{req.target_triple});
             try owned_args.append(self.allocator, t_arg);
             try argv.append(self.allocator, t_arg);

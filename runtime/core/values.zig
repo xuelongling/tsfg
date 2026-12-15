@@ -286,7 +286,7 @@ pub fn sameValueZero(a: TsfgVal, b: TsfgVal) bool {
 // ============================================================================
 const platform = @import("../tsfg-platform.zig");
 
-const WorkerArenaSlot = if (platform.IS_WASM) struct {
+const WorkerArenaSlot = if (platform.IS_WASM and !platform.IS_SHARED_WASM) struct {
     var current: ?*ValueArena = null;
 } else struct {
     threadlocal var current: ?*ValueArena = null;

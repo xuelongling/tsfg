@@ -495,9 +495,13 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
 
   const bool useAvx2Default = (!isWasm32 && opts.targetIsa == "avx2");
   const char *targetCpu = isWasm32 ? kIsaCpuWasm32 : kIsaCpuBaseline;
-  const char *defaultFeatures = isWasm32
-                                    ? kIsaFeaturesWasm32
-                                    : (useAvx2Default ? kIsaFeaturesAvx2 : kIsaFeaturesV2);
+  std::string defaultFeaturesStr =
+      isWasm32 ? std::string(kIsaFeaturesWasm32)
+               : std::string(useAvx2Default ? kIsaFeaturesAvx2 : kIsaFeaturesV2);
+  if (isWasm32 && opts.wasmAtomics) {
+    defaultFeaturesStr += ",+atomics";
+  }
+  const char *defaultFeatures = defaultFeaturesStr.c_str();
   auto cgOpt = (opts.optLevel >= 2) ? llvm::CodeGenOptLevel::Default : llvm::CodeGenOptLevel::None;
 
   std::unique_ptr<llvm::TargetMachine> tm;
@@ -507,7 +511,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     if (isWasm32) {
       tm.reset(targetInfo->createTargetMachine(
           triple, targetCpu, defaultFeatures, tOpts,
-          llvm::Reloc::Static, std::nullopt, cgOpt));
+          opts.wasmPic ? llvm::Reloc::PIC_ : llvm::Reloc::Static, std::nullopt, cgOpt));
     } else {
       tm.reset(targetInfo->createTargetMachine(
           triple, targetCpu, defaultFeatures, tOpts,
@@ -547,7 +551,8 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   LoopSimdPipelineReport loopReport;
   emitAotProfileIdFn(*llvmMod, opts.aotProfile, isWin64, defaultFeatures, isWasm32);
   if (patchRedirectPlan.enabled) {
-    if (!emitPatchRedirectTableAndStubs(*llvmMod, patchRedirectPlan, isWin64, defaultFeatures, error, isWasm32)) {
+    if (!emitPatchRedirectTableAndStubs(*llvmMod, patchRedirectPlan, isWin64, defaultFeatures, error,
+                                        isWasm32, opts.wasmAtomics)) {
       return false;
     }
   }

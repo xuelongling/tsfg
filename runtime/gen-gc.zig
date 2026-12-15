@@ -15,6 +15,7 @@
 const std = @import("std");
 const proto = @import("protocols.zig");
 const profiler = @import("tsfg-profiler.zig");
+const platform = @import("tsfg-platform.zig");
 
 pub const Generation = enum(u8) {
     young = 0,
@@ -199,25 +200,54 @@ pub const LinearShadowDescriptor = struct {
 
 /// Active global `LinearShadowStack` head (`u32` linear-memory pointer to `RootFrameHeader`)
 /// used by `tsfg_web_gc_shadow_push` / `tsfg_web_gc_shadow_pop` on `wasm32-web`.
-pub var global_gc_shadow_top: u32 = 0;
+/// Uses genuine `threadlocal` storage on `+atomics` (`IS_SHARED_WASM`) and native builds.
+const GlobalShadowSlot = if (platform.IS_WASM and !platform.IS_SHARED_WASM) struct {
+    var top: u32 = 0;
+} else struct {
+    threadlocal var top: u32 = 0;
+};
+
+fn pushLinearShadowHead(top_slot: *u32, frame_ptr: u32) void {
+    // Reject null or misaligned pointers cleanly instead of trapping in ReleaseSafe.
+    if (frame_ptr == 0 or (frame_ptr & 3) != 0) return;
+    const top = top_slot.*;
+    if (frame_ptr == top) return;
+    // Detect cycles across existing chain before mutating hdr.prev.
+    var cur = top;
+    var guard: u32 = 0;
+    while (cur != 0 and guard < 65536) : (guard += 1) {
+        if (cur == frame_ptr) return;
+        if ((cur & 3) != 0) break;
+        const chdr: *const RootFrameHeader = @ptrFromInt(@as(usize, cur));
+        cur = chdr.prev;
+    }
+    const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, frame_ptr));
+    hdr.prev = top;
+    top_slot.* = frame_ptr;
+}
+
+fn popLinearShadowHead(top_slot: *u32) void {
+    const top = top_slot.*;
+    if (top == 0 or (top & 3) != 0) {
+        top_slot.* = 0;
+        return;
+    }
+    const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, top));
+    const prev = hdr.prev;
+    hdr.prev = 0;
+    top_slot.* = if ((prev & 3) == 0 and prev != top) prev else 0;
+}
 
 pub fn pushGlobalLinearShadowFrame(frame_ptr: u32) void {
-    if (frame_ptr == 0) return;
-    const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, frame_ptr));
-    hdr.prev = global_gc_shadow_top;
-    global_gc_shadow_top = frame_ptr;
+    pushLinearShadowHead(&GlobalShadowSlot.top, frame_ptr);
 }
 
 pub fn popGlobalLinearShadowFrame() void {
-    const top = global_gc_shadow_top;
-    if (top == 0) return;
-    const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, top));
-    global_gc_shadow_top = hdr.prev;
-    hdr.prev = 0;
+    popLinearShadowHead(&GlobalShadowSlot.top);
 }
 
 pub fn getGlobalLinearShadowTop() u32 {
-    return global_gc_shadow_top;
+    return GlobalShadowSlot.top;
 }
 
 /// External handle entry updated by GC whenever a young object relocates or an object is swept.
@@ -304,18 +334,11 @@ pub const GenGc = struct {
     }
 
     pub fn pushLinearShadowFrame(self: *GenGc, frame_ptr: u32) void {
-        if (frame_ptr == 0) return;
-        const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, frame_ptr));
-        hdr.prev = self.gc_shadow_top;
-        self.gc_shadow_top = frame_ptr;
+        pushLinearShadowHead(&self.gc_shadow_top, frame_ptr);
     }
 
     pub fn popLinearShadowFrame(self: *GenGc) void {
-        const top = self.gc_shadow_top;
-        if (top == 0) return;
-        const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, top));
-        self.gc_shadow_top = hdr.prev;
-        hdr.prev = 0;
+        popLinearShadowHead(&self.gc_shadow_top);
     }
 
     pub fn objectBytesFull(scalar_count: usize, edge_count: usize, byte_len: usize) usize {
@@ -466,18 +489,107 @@ pub const GenGc = struct {
         }
     }
 
+    fn ownsHeapPtr(self: *const GenGc, ptr: *const GcObject) bool {
+        for (self.young.items) |y| {
+            if (y == ptr) return true;
+        }
+        for (self.old.items) |o| {
+            if (o == ptr) return true;
+        }
+        return false;
+    }
+
+    fn validateRawFrameWithSafepoint(sp: OwnedSafepointEntry, frame_len: usize) GcError!void {
+        if (sp.frame_size < 0 or @as(usize, @intCast(sp.frame_size)) > frame_len) return error.InvalidStackMap;
+        for (sp.roots) |r| {
+            if (r.slot_offset < 0) return error.InvalidStackMap;
+            const off: usize = @intCast(r.slot_offset);
+            if (off + @sizeOf(usize) > frame_len) return error.InvalidStackMap;
+            if (r.kind == .union_active_ref and r.tag_offset >= 0) {
+                const toff: usize = @intCast(r.tag_offset);
+                if (toff + 2 > frame_len) return error.InvalidStackMap;
+            }
+        }
+    }
+
+    fn validateLinearShadowChain(self: *const GenGc, head_ptr: u32, stop_at: u32) GcError!void {
+        if (head_ptr == 0 or head_ptr == stop_at) return;
+        var slow = head_ptr;
+        var fast = head_ptr;
+        var depth_guard: u32 = 0;
+        while (slow != 0 and slow != stop_at) : (depth_guard += 1) {
+            if (depth_guard >= 65536) return error.InvalidStackMap;
+            if ((slow & 3) != 0) return error.InvalidStackMap;
+            const hdr: *const RootFrameHeader = @ptrFromInt(@as(usize, slow));
+            if (!self.linear_shadow_descriptors.contains(hdr.descriptor_id) and hdr.descriptor_id > 1024) {
+                return error.InvalidStackMap;
+            }
+            slow = hdr.prev;
+            if (fast != 0 and fast != stop_at) {
+                if ((fast & 3) != 0) return error.InvalidStackMap;
+                const f1: *const RootFrameHeader = @ptrFromInt(@as(usize, fast));
+                fast = f1.prev;
+                if (fast != 0 and fast != stop_at) {
+                    if ((fast & 3) != 0) return error.InvalidStackMap;
+                    const f2: *const RootFrameHeader = @ptrFromInt(@as(usize, fast));
+                    fast = f2.prev;
+                }
+                if (fast != 0 and fast != stop_at and fast == slow) {
+                    return error.InvalidStackMap;
+                }
+            }
+        }
+    }
+
+    /// Read-only pre-pass validating EVERY chained AOT shadow frame and `LinearShadowStack`
+    /// descriptor/alignment/acyclicity BEFORE mutating any heap or evacuating any young object.
+    fn validateAotShadowFrames(self: *const GenGc) GcError!void {
+        var cur = self.aot_shadow_top;
+        var aot_depth: u32 = 0;
+        while (cur) |sf| : (cur = sf.prev) {
+            if (aot_depth >= 65536) return error.InvalidStackMap;
+            aot_depth += 1;
+            const sp = try self.lookupSafepoint(sf.code_id, sf.pc_offset);
+            try validateRawFrameWithSafepoint(sp, sf.frame_mem.len);
+        }
+
+        var c_cur = self.c_aot_shadow_top;
+        var c_depth: u32 = 0;
+        while (c_cur) |sf| : (c_cur = sf.prev) {
+            if (c_depth >= 65536) return error.InvalidStackMap;
+            c_depth += 1;
+            if (sf.frame_mem == null or sf.frame_len == 0) continue;
+            if (self.aot_stackmaps.contains(sf.code_id)) {
+                const sp = try self.lookupSafepoint(sf.code_id, sf.pc_offset);
+                try validateRawFrameWithSafepoint(sp, sf.frame_len);
+            } else if (sf.code_id == 0 and (sf.frame_len % 16) == 0) {
+                // Valid packed TsfgVal shadow frame mode.
+            } else {
+                return error.InvalidStackMap;
+            }
+        }
+
+        try self.validateLinearShadowChain(self.gc_shadow_top, 0);
+        const global_top = getGlobalLinearShadowTop();
+        if (global_top != 0 and global_top != self.gc_shadow_top) {
+            try self.validateLinearShadowChain(global_top, self.gc_shadow_top);
+        }
+    }
+
     fn visitLinearShadowChain(
         self: *GenGc,
         head_ptr: u32,
+        stop_at: u32,
         comptime updater: fn (*GenGc, *?*GcObject) GcError!void,
         write_back: bool,
     ) GcError!void {
-        if (head_ptr == 0) return;
+        if (head_ptr == 0 or head_ptr == stop_at) return;
         // On 32-bit targets (wasm32), `RootFrameHeader` slots hold exact 32-bit linear-memory `*GcObject` pointers.
         if (comptime @sizeOf(usize) != 4) return;
         var cur_ptr = head_ptr;
         var depth_guard: u32 = 0;
-        while (cur_ptr != 0 and depth_guard < 65536) : (depth_guard += 1) {
+        while (cur_ptr != 0 and cur_ptr != stop_at and depth_guard < 65536) : (depth_guard += 1) {
+            if ((cur_ptr & 3) != 0) return error.InvalidStackMap;
             const hdr: *RootFrameHeader = @ptrFromInt(@as(usize, cur_ptr));
             const slot_count: u32 = if (self.linear_shadow_descriptors.get(hdr.descriptor_id)) |desc|
                 desc.slot_count
@@ -489,8 +601,12 @@ pub const GenGc = struct {
             const slots_base: [*]u32 = @ptrFromInt(@as(usize, cur_ptr) + @sizeOf(RootFrameHeader));
             for (0..slot_count) |si| {
                 const raw_slot = slots_base[si];
-                if (raw_slot == 0) continue;
-                var obj_ptr: ?*GcObject = @ptrFromInt(@as(usize, raw_slot));
+                if (raw_slot == 0 or (raw_slot % @alignOf(GcObject)) != 0) continue;
+                const cand: *GcObject = @ptrFromInt(@as(usize, raw_slot));
+                // Strictly scope to objects belonging to THIS GenGc heap so engB never
+                // evacuates or marks engA's objects on a shared LinearShadowStack.
+                if (!self.ownsHeapPtr(cand)) continue;
+                var obj_ptr: ?*GcObject = cand;
                 try updater(self, &obj_ptr);
                 if (write_back) {
                     slots_base[si] = if (obj_ptr) |p| @intCast(@intFromPtr(p)) else 0;
@@ -527,13 +643,15 @@ pub const GenGc = struct {
                 while (off + 16 <= frame_bytes.len) : (off += 16) {
                     const tag_val = std.mem.readInt(u16, frame_bytes[off..][0..2], .little);
                     if (!isManagedValTag(tag_val)) continue;
-                    const raw_ptr = std.mem.readInt(usize, frame_bytes[off + 8 ..][0..@sizeOf(usize)], .little);
-                    if (raw_ptr == 0) continue;
+                    const raw_u64 = std.mem.readInt(u64, frame_bytes[off + 8 ..][0..8], .little);
+                    if (raw_u64 == 0 or raw_u64 > std.math.maxInt(usize)) continue;
+                    const raw_ptr: usize = @intCast(raw_u64);
+                    if ((raw_ptr % @alignOf(GcObject)) != 0) continue;
                     var obj_ptr: ?*GcObject = @ptrFromInt(raw_ptr);
                     try updater(self, &obj_ptr);
                     if (write_back) {
                         const new_raw: usize = if (obj_ptr) |p| @intFromPtr(p) else 0;
-                        std.mem.writeInt(usize, frame_bytes[off + 8 ..][0..@sizeOf(usize)], new_raw, .little);
+                        std.mem.writeInt(u64, frame_bytes[off + 8 ..][0..8], @as(u64, new_raw), .little);
                     }
                 }
             } else {
@@ -541,10 +659,11 @@ pub const GenGc = struct {
             }
         }
 
-        // 3. Wasm32 LinearShadowStack chains (instance-local & global `tsfg_web_gc_shadow_push` top)
-        try self.visitLinearShadowChain(self.gc_shadow_top, updater, write_back);
-        if (global_gc_shadow_top != 0 and global_gc_shadow_top != self.gc_shadow_top) {
-            try self.visitLinearShadowChain(global_gc_shadow_top, updater, write_back);
+        // 3. Wasm32 LinearShadowStack chains (instance-local & thread-local `tsfg_web_gc_shadow_push` top)
+        try self.visitLinearShadowChain(self.gc_shadow_top, 0, updater, write_back);
+        const global_top = getGlobalLinearShadowTop();
+        if (global_top != 0 and global_top != self.gc_shadow_top) {
+            try self.visitLinearShadowChain(global_top, self.gc_shadow_top, updater, write_back);
         }
     }
 
@@ -804,6 +923,10 @@ pub const GenGc = struct {
         const reloc_before = self.stats.objects_relocated;
         defer if (self.trace_recorder) |tr| tr.endScope(t0, "gc", "gc_minor", @intCast(self.stats.objects_relocated - reloc_before));
 
+        // Read-only pre-pass: validate ALL shadow frames & LinearShadowStack descriptors/alignment/cycles
+        // BEFORE evacuating any young object so `error.InvalidStackMap` NEVER corrupts the heap!
+        try self.validateAotShadowFrames();
+
         if (self.young.items.len == 0) {
             self.stats.minor_collections += 1;
             return;
@@ -922,6 +1045,7 @@ pub const GenGc = struct {
 
     pub fn beginMajorMark(self: *GenGc) GcError!void {
         if (self.major_marking_active) return;
+        try self.validateAotShadowFrames();
         for (self.old.items) |o| o.color = .white;
         self.gray_stack.clearRetainingCapacity();
         self.major_marking_active = true;
@@ -961,6 +1085,7 @@ pub const GenGc = struct {
     }
 
     fn finishMajorSweep(self: *GenGc) GcError!void {
+        try self.validateAotShadowFrames();
         const t0 = if (self.trace_recorder) |tr| tr.beginScope() else 0;
         var f = self.root_frame_top;
         while (f) |frame| {
@@ -1094,3 +1219,98 @@ pub const SafepointCoordinator = struct {
         try callback(ctx);
     }
 };
+
+test "LinearShadowStack alignment rejection, cycle detection, and read-only pre-pass prevent heap corruption" {
+    var gc = GenGc.init(std.testing.allocator, 1024 * 1024);
+    defer gc.deinit();
+
+    // 1. Misaligned frame pointers MUST be rejected cleanly without alignment traps
+    GlobalShadowSlot.top = 0;
+    defer GlobalShadowSlot.top = 0;
+    pushGlobalLinearShadowFrame(0);
+    pushGlobalLinearShadowFrame(1);
+    pushGlobalLinearShadowFrame(2);
+    pushGlobalLinearShadowFrame(3);
+    try std.testing.expectEqual(@as(u32, 0), getGlobalLinearShadowTop());
+
+    gc.pushLinearShadowFrame(1);
+    gc.pushLinearShadowFrame(2);
+    gc.pushLinearShadowFrame(3);
+    try std.testing.expectEqual(@as(u32, 0), gc.gc_shadow_top);
+
+    // 2. Read-only pre-pass on invalid CAotShadowFrame rejects BEFORE evacuating any young object
+    const live_obj = try gc.alloc(1, .class_instance, 1, 0);
+    var root_slots = [_]RootSlot{.{ .kind = .live_ref, .ptr = live_obj }};
+    var rf = RootFrame{ .slots = &root_slots };
+    gc.pushRootFrame(&rf);
+    defer gc.popRootFrame(&rf);
+
+    var dummy_mem: [16]u8 = [_]u8{0} ** 16;
+    var bad_c_frame = CAotShadowFrame{
+        .code_id = 0xDEAD_BEEF, // unregistered stackmap!
+        .pc_offset = 0,
+        .frame_mem = &dummy_mem,
+        .frame_len = dummy_mem.len,
+    };
+    gc.pushCAotShadowFrame(&bad_c_frame);
+    const orig_ptr = root_slots[0].ptr;
+    const reloc_before = gc.stats.objects_relocated;
+    try std.testing.expectError(error.InvalidStackMap, gc.collectMinor());
+    // Heap and root slot MUST remain completely untouched (zero partial evacuation!)
+    try std.testing.expectEqual(orig_ptr, root_slots[0].ptr);
+    try std.testing.expectEqual(reloc_before, gc.stats.objects_relocated);
+    gc.popCAotShadowFrame(&bad_c_frame);
+
+    // 3. On Linux x86_64, test real 32-bit LinearShadowStack frames (cycle + invalid descriptor pre-pass)
+    if (comptime platform.IS_LINUX and @import("builtin").cpu.arch == .x86_64) {
+        const raw = std.os.linux.mmap(
+            null,
+            4096,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true, .@"32BIT" = true },
+            -1,
+            0,
+        );
+        if (@as(isize, @bitCast(raw)) > 0 and raw <= std.math.maxInt(u32)) {
+            defer _ = std.os.linux.munmap(@ptrFromInt(raw), 4096);
+            const addr_a: u32 = @intCast(raw);
+            const addr_b: u32 = @intCast(raw + 64);
+            const hdr_a: *RootFrameHeader = @ptrFromInt(raw);
+            const hdr_b: *RootFrameHeader = @ptrFromInt(raw + 64);
+            hdr_a.* = .{ .prev = 0, .descriptor_id = 0 };
+            hdr_b.* = .{ .prev = 0, .descriptor_id = 0 };
+
+            // Push A, attempt self-cycle push A -> ignored; push B, attempt cycle push A -> ignored!
+            pushGlobalLinearShadowFrame(addr_a);
+            try std.testing.expectEqual(addr_a, getGlobalLinearShadowTop());
+            pushGlobalLinearShadowFrame(addr_a);
+            try std.testing.expectEqual(@as(u32, 0), hdr_a.prev);
+            pushGlobalLinearShadowFrame(addr_b);
+            try std.testing.expectEqual(addr_b, getGlobalLinearShadowTop());
+            pushGlobalLinearShadowFrame(addr_a);
+            try std.testing.expectEqual(addr_b, getGlobalLinearShadowTop());
+
+            // Corrupt external 2-node cycle A <-> B -> detected in read-only pre-pass BEFORE evacuation!
+            hdr_a.prev = addr_b;
+            const before_cycle_ptr = root_slots[0].ptr;
+            const before_cycle_reloc = gc.stats.objects_relocated;
+            try std.testing.expectError(error.InvalidStackMap, gc.collectMinor());
+            try std.testing.expectEqual(before_cycle_ptr, root_slots[0].ptr);
+            try std.testing.expectEqual(before_cycle_reloc, gc.stats.objects_relocated);
+
+            // Break cycle, test unregistered descriptor_id > 1024 -> rejected cleanly before evacuation
+            hdr_a.prev = 0;
+            hdr_b.descriptor_id = 99999;
+            try std.testing.expectError(error.InvalidStackMap, gc.collectMinor());
+            try std.testing.expectEqual(before_cycle_ptr, root_slots[0].ptr);
+            try std.testing.expectEqual(before_cycle_reloc, gc.stats.objects_relocated);
+
+            // Pop both frames cleanly
+            hdr_b.descriptor_id = 0;
+            popGlobalLinearShadowFrame();
+            try std.testing.expectEqual(addr_a, getGlobalLinearShadowTop());
+            popGlobalLinearShadowFrame();
+            try std.testing.expectEqual(@as(u32, 0), getGlobalLinearShadowTop());
+        }
+    }
+}

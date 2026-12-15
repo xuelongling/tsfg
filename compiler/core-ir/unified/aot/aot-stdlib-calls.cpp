@@ -771,8 +771,11 @@ BoxedVal FnLowerer::lowerMathOpExpr(const HirExpr *e) {
   if ((e->op == "floor" || e->op == "ceil" || e->op == "trunc") && !e->args.empty()) {
     BoxedVal a = lowerExpr(e->args[0].get());
     auto d = extractMathF64(a, e->args[0] ? llvm::StringRef(e->args[0]->type) : llvm::StringRef("f64"));
-    mb.declareExtern(e->op, mb.f64Ty, {mb.f64Ty});
-    auto res = mb.callRet(e->op, mb.f64Ty, {d});
+    mlir::Value res = (e->op == "floor")
+                          ? mlir::LLVM::FFloorOp::create(mb.b, loc(), mb.f64Ty, d).getResult()
+                          : ((e->op == "ceil")
+                                 ? mlir::LLVM::FCeilOp::create(mb.b, loc(), mb.f64Ty, d).getResult()
+                                 : mlir::LLVM::FTruncOp::create(mb.b, loc(), mb.f64Ty, d).getResult());
     return {mb.cI16(TAG_F64), mb.canonF64(res)};
   }
   if ((e->op == "sqrt" || e->op == "sin" || e->op == "cos" || e->op == "tan" ||
@@ -811,8 +814,7 @@ BoxedVal FnLowerer::lowerMathOpExpr(const HirExpr *e) {
     auto inPosHalf = mlir::arith::AndIOp::create(
         mb.b, loc(), mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OGE, x, zero),
         mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLT, x, half));
-    mb.declareExtern("floor", mb.f64Ty, {mb.f64Ty});
-    auto fl = mb.callRet("floor", mb.f64Ty, {x});
+    auto fl = mlir::LLVM::FFloorOp::create(mb.b, loc(), mb.f64Ty, x).getResult();
     auto diff = mlir::arith::SubFOp::create(mb.b, loc(), x, fl);
     auto roundUp = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OGE, diff, half);
     auto flPlus1 = mlir::arith::AddFOp::create(mb.b, loc(), fl, one);
@@ -924,8 +926,7 @@ BoxedVal FnLowerer::lowerMathOpExpr(const HirExpr *e) {
       auto fin = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, expBits, expMask).getResult();
       if (e->op == "Number.isInteger") {
         auto d = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f64Ty, a.pay).getResult();
-        mb.declareExtern("trunc", mb.f64Ty, {mb.f64Ty});
-        auto tr = mb.callRet("trunc", mb.f64Ty, {d});
+        auto tr = mlir::LLVM::FTruncOp::create(mb.b, loc(), mb.f64Ty, d).getResult();
         auto eqTr = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OEQ, tr, d).getResult();
         r64 = mlir::arith::AndIOp::create(mb.b, loc(), fin, eqTr).getResult();
       } else {
@@ -951,8 +952,7 @@ BoxedVal FnLowerer::lowerMathOpExpr(const HirExpr *e) {
       if (e->op == "Number.isInteger") {
         auto f = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f32Ty, bits32).getResult();
         auto d = mlir::arith::ExtFOp::create(mb.b, loc(), mb.f64Ty, f).getResult();
-        mb.declareExtern("trunc", mb.f64Ty, {mb.f64Ty});
-        auto tr = mb.callRet("trunc", mb.f64Ty, {d});
+        auto tr = mlir::LLVM::FTruncOp::create(mb.b, loc(), mb.f64Ty, d).getResult();
         auto eqTr = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OEQ, tr, d).getResult();
         r32 = mlir::arith::AndIOp::create(mb.b, loc(), fin, eqTr).getResult();
       } else {

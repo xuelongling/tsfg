@@ -189,6 +189,13 @@ pub fn resolveTargetAbiProfile(target_name: []const u8) ?TargetAbiProfile {
     return null;
 }
 
+fn alignForwardCheckedU32(val: u32, alignment: u32) ?u32 {
+    if (alignment == 0 or !std.math.isPowerOfTwo(alignment)) return null;
+    const mask = alignment - 1;
+    const bumped = std.math.add(u32, val, mask) catch return null;
+    return bumped & ~mask;
+}
+
 pub fn validateAbiEnvelope(allocator: std.mem.Allocator, bytes: []const u8) AbiError!VerifiedAbi {
     var arena = std.heap.ArenaAllocator.init(allocator);
     errdefer arena.deinit();
@@ -203,6 +210,11 @@ pub fn validateAbiEnvelope(allocator: std.mem.Allocator, bytes: []const u8) AbiE
     const p = parsed.value;
     const profile = resolveTargetAbiProfile(p.target.target) orelse return error.WrongTarget;
     if (!std.mem.eql(u8, p.callingConvention, profile.calling_convention)) return error.UnsupportedCallingConvention;
+    for (p.functions) |f| {
+        if (!std.mem.eql(u8, f.callingConvention, profile.calling_convention)) {
+            return error.UnsupportedCallingConvention;
+        }
+    }
     if (!std.mem.eql(u8, p.target.triple, profile.triple)) return error.WrongTriple;
     if (!std.mem.eql(u8, p.target.llvmDataLayout, profile.datalayout) or p.target.pointerBits != profile.pointer_bits) {
         return error.WrongDataLayout;
@@ -233,12 +245,12 @@ pub fn validateAbiEnvelope(allocator: std.mem.Allocator, bytes: []const u8) AbiE
             var max_a: u32 = 1;
             for (t.fields) |f| {
                 const ft = verified.findType(f.type) orelse return error.InvalidLayout;
-                const aligned = std.mem.alignForward(u32, off, ft.@"align");
+                const aligned = alignForwardCheckedU32(off, ft.@"align") orelse return error.InvalidLayout;
                 if (f.offset != aligned) return error.InvalidLayout;
-                off = aligned + ft.byteSize;
+                off = std.math.add(u32, aligned, ft.byteSize) catch return error.InvalidLayout;
                 max_a = @max(max_a, ft.@"align");
             }
-            const total = std.mem.alignForward(u32, off, max_a);
+            const total = alignForwardCheckedU32(off, max_a) orelse return error.InvalidLayout;
             if (t.@"align" != max_a or t.byteSize != total) return error.InvalidLayout;
         } else if (std.mem.eql(u8, t.kind, "handle")) {
             if (t.byteSize != 8 or t.@"align" != 4) return error.InvalidHandleLayout;
@@ -322,4 +334,37 @@ test "wasm32-web 32-bit ABI target profile and layout validation" {
     try std.testing.expectEqual(@as(u32, 8), verified.findType("StringView").?.byteSize);
     try std.testing.expectEqual(@as(u32, 4), verified.findType("StringView").?.@"align");
     try std.testing.expectEqual(@as(u32, 4), verified.findType("FunctionEntry").?.byteSize);
+}
+
+test "abi validator rejects per-function callingConvention mismatch and struct u32 layout overflow" {
+    const alloc = std.testing.allocator;
+    const abi_hash = id.abiHashFromCanonical("abi-hardening-test");
+    const fn_id = id.functionId("m.ts", "f", "i32", &.{"i32"});
+    const sig_hash = id.signatureHash("i32", &.{"i32"});
+
+    // 1. Function with mismatched callingConvention (`win64_c` inside `wasm32-web` payload) MUST fail
+    const bad_cc_payload = try std.fmt.allocPrint(
+        alloc,
+        "{{\"abiHash\":\"{s}\",\"callingConvention\":\"wasm32_c\",\"functions\":[{{\"callingConvention\":\"win64_c\",\"functionId\":\"{s}\",\"name\":\"f\",\"params\":[],\"returnClass\":{{\"extension\":\"none\",\"mode\":\"direct\",\"register\":\"r0\",\"type\":\"i32\"}},\"signatureHash\":\"{s}\",\"sourcePath\":\"m.ts\",\"symbol\":\"f\"}}],\"handleLayout\":{{\"align\":4,\"fields\":[],\"size\":8,\"stride\":8}},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":32,\"target\":\"wasm32-web\",\"triple\":\"wasm32-unknown-unknown\"}},\"types\":[]}}",
+        .{ abi_hash, fn_id, sig_hash, id.WASM32_WEB_DATALAYOUT },
+    );
+    defer alloc.free(bad_cc_payload);
+    const bad_cc_hash = id.payloadHash("tsfg.abi", "1", bad_cc_payload);
+    const bad_cc_env = try std.json.Stringify.valueAlloc(alloc, id.RawEnvelope{
+        .family = "tsfg.abi",
+        .payload = bad_cc_payload,
+        .payloadHash = &bad_cc_hash,
+        .schemaHash = id.SCHEMA_ABI,
+        .version = 1,
+    }, .{});
+    defer alloc.free(bad_cc_env);
+    const bad_cc_lf = try std.fmt.allocPrint(alloc, "{s}\n", .{bad_cc_env});
+    defer alloc.free(bad_cc_lf);
+    try std.testing.expectError(error.UnsupportedCallingConvention, validateAbiEnvelope(alloc, bad_cc_lf));
+
+    // 2. Checked u32 alignment overflow returns null cleanly (no panic)
+    try std.testing.expectEqual(@as(?u32, null), alignForwardCheckedU32(std.math.maxInt(u32) - 2, 8));
+    try std.testing.expectEqual(@as(?u32, null), alignForwardCheckedU32(16, 0));
+    try std.testing.expectEqual(@as(?u32, null), alignForwardCheckedU32(16, 3));
+    try std.testing.expectEqual(@as(?u32, 16), alignForwardCheckedU32(9, 8));
 }

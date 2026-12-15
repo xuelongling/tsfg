@@ -210,6 +210,11 @@ pub const TsfgModuleKind = loader_abi.TsfgModuleKind;
 pub const AotExportCacheEntry = loader_abi.AotExportCacheEntry;
 pub const TsfgModule = loader_abi.TsfgModule;
 
+pub const RetiredBytecodePair = struct {
+    inst: *vm.VmInstance,
+    mod: *bytecode.VerifiedModule,
+};
+
 /// Unified in-process tsfg Engine owning GC/Runtime, Hot-Reload FunctionCells,
 /// AOT Execution Context, Dynamic ECS World, Work-Stealing JobSystem, optional Vulkan GPU Device,
 /// and QPC Profiler.
@@ -236,6 +241,7 @@ pub const TsfgEngine = struct {
     vm_modules: std.ArrayListUnmanaged(*bytecode.VerifiedModule) = .empty,
     vm_instances: std.ArrayListUnmanaged(*vm.VmInstance) = .empty,
     loaded_modules: std.ArrayListUnmanaged(*TsfgModule) = .empty,
+    retired_bc_modules: std.ArrayListUnmanaged(RetiredBytecodePair) = .empty,
     host_native_fns: std.StringHashMapUnmanaged(TsfgHotNativeFn) = .empty,
     owned_c_buffers: std.AutoHashMapUnmanaged(usize, usize) = .empty,
 
@@ -337,6 +343,19 @@ pub const TsfgEngine = struct {
         self.aot.deinit(alloc);
         self.aot = .{};
         self.hot.detachVmInstance();
+        while (self.loaded_modules.items.len > 0) {
+            const mh = self.loaded_modules.items[self.loaded_modules.items.len - 1];
+            loader_abi.unloadModule(self, mh);
+        }
+        self.loaded_modules.deinit(alloc);
+        self.loaded_modules = .empty;
+        for (self.retired_bc_modules.items) |pair| {
+            pair.inst.destroy();
+            pair.mod.deinit();
+            alloc.destroy(pair.mod);
+        }
+        self.retired_bc_modules.deinit(alloc);
+        self.retired_bc_modules = .empty;
         self.cross_tier.deinit(&self.rt.gc);
         for (self.vm_instances.items) |inst| inst.destroy();
         self.vm_instances.deinit(alloc);
@@ -347,8 +366,6 @@ pub const TsfgEngine = struct {
         }
         self.vm_modules.deinit(alloc);
         self.vm_modules = .empty;
-        self.loaded_modules.deinit(alloc);
-        self.loaded_modules = .empty;
         if (self.gpu_device) |*dev| {
             dev.deinit();
             self.gpu_device = null;

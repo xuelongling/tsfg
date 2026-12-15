@@ -138,7 +138,7 @@ pub fn isEngineQuiescent(eng: *const TsfgEngine) bool {
     if (eng.hot.tpak.activeVmDepth() != 0) return false;
     if (c_eng.activeVmDepth(@constCast(eng), null) != 0) return false;
     if (eng.pool) |p| {
-        if (p.active_workers.load(.acquire) != 0) return false;
+        if (p.isBusy()) return false;
     }
     if (eng.host_job_dispatcher) |d| {
         if (d.isBusy()) return false;

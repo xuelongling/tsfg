@@ -16,6 +16,7 @@ export {
 } from './link-linux.mjs';
 export {
   WASM32_COMMON_ISA_FLAGS,
+  WASM32_DEFAULT_INITIAL_MEMORY_BYTES,
   WASM32_DEFAULT_MAX_MEMORY_BYTES,
   WASM32_SHARED_ISA_FLAGS,
   buildWasmAotFromLlvmIr,
@@ -44,7 +45,13 @@ export function compileTsToUnifiedArtifacts(sourceText, opts = {}) {
   const rawTarget = opts.target ?? 'x86_64-pc-windows-msvc';
   const isWasm32 = rawTarget === WASM32_WEB_TARGET.target || rawTarget.startsWith('wasm32');
   const target = isWasm32 ? WASM32_WEB_TARGET.triple : rawTarget;
-  const optFlag = (fastDevLink || opts.optLevel === 'O0' || opts.profile === 'debug') ? '--opt=O0' : '--opt=O2';
+  const isDebug = Boolean(fastDevLink || opts.optLevel === 'O0' || opts.profile === 'debug');
+  const optFlag = isDebug ? '--opt=O0' : '--opt=O2';
+  const aotProfile = opts.aotProfile ?? (isDebug ? 'dev-hotreload' : 'release-patchable');
+  const profileArgs = [`--profile=${aotProfile}`];
+  if (!isDebug && opts.mode !== 'dylink' && opts.useHotCalls !== true) {
+    profileArgs.push('--direct-calls');
+  }
   const runtimeAbi = opts.runtimeAbi ?? 'tsfg_rt';
   const emitOnlyFnIds = Array.isArray(opts.emitOnlyFnIds)
     ? opts.emitOnlyFnIds.map((s) => String(s).trim()).filter(Boolean)
@@ -58,7 +65,7 @@ export function compileTsToUnifiedArtifacts(sourceText, opts = {}) {
 
   const emit = (mode, extra = []) => runCoreIrUnified(
     hirJson,
-    [`--emit=${mode}`, `--target=${target}`, optFlag, `--runtime-abi=${runtimeAbi}`, ...isaArgs, ...extra],
+    [`--emit=${mode}`, `--target=${target}`, ...profileArgs, optFlag, `--runtime-abi=${runtimeAbi}`, ...isaArgs, ...extra],
     opts,
   );
 

@@ -55,6 +55,8 @@ struct AotEmitOptions {
   std::string targetIsa = "x86-64-v2"; // x86-64-v2 | avx2 (strict IEEE-754, zero FMA)
   int optLevel = 2; // 0 = -O0 debug, 2 = -O2 release
   bool useHotCalls = true;
+  bool wasmPic = false;     // Emit wasm32 PIC relocatable object (`llvm::Reloc::PIC_`) for dylink.0 side modules
+  bool wasmAtomics = false; // Enable wasm32 `+atomics` feature & atomic ordering on PatchRedirectTable
   uint64_t codeIdBase = 1000;
   std::vector<std::string> emitOnlyFnIds; // Empty = emit full module; non-empty = pinned fn_id partial emit
   std::vector<std::string> vmTierPackagePrefixes; // Module-path prefixes for `"vm"` `.tpkg` dependencies

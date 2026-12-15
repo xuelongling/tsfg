@@ -47,7 +47,6 @@ const ENUM_UNDERLYING_TYPES = new Set(['i8', 'u8', 'i16', 'u16', 'i32', 'u32', '
 const GP_REGS = ['RCX', 'RDX', 'R8', 'R9'];
 const XMM_REGS = ['XMM0', 'XMM1', 'XMM2', 'XMM3'];
 const WIN64_BYVAL_SIZES = new Set([1, 2, 4, 8]);
-const WASM32_BYVAL_SIZES = new Set([1, 2, 4]);
 const SUPPORTED_CALLING_CONVENTIONS = new Set(['win64_c', 'wasm32_c']);
 const BASE_SCALAR_NAMES = [
   'void', 'bool', 'i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'isize', 'usize', 'f32', 'f64',
@@ -189,6 +188,8 @@ function alignUp(offset, align) {
 /**
  * Pure DataLayout layout calculator mirroring LLVM `DataLayout`/`StructLayout` rules
  * field-for-field across 64-bit (`x86_64`) and 32-bit (`wasm32-unknown-unknown`) targets.
+ * @param {any[]} typeSpecs
+ * @param {import('./tsfg-identity.mjs').TargetDescriptorInput} [targetInput]
  */
 export function computeAbiLayoutFromDataLayout(typeSpecs, targetInput = WINDOWS_X64_TARGET) {
   const target = resolveTargetDescriptor(targetInput);
@@ -414,6 +415,9 @@ export function computeAbiLayoutFromDataLayout(typeSpecs, targetInput = WINDOWS_
 /**
  * Compute DataLayout-driven type records for all ABI declarations via real LLVM `DataLayout`
  * (`tsfg-core-ir --tsfg-unified-v1 --emit=abi`) or deterministic DataLayout fallback.
+ * @param {any[]} typeSpecs
+ * @param {import('./tsfg-identity.mjs').TargetDescriptorInput} [targetInput]
+ * @param {any} [opts]
  */
 export function resolveAbiTypes(typeSpecs, targetInput = WINDOWS_X64_TARGET, opts = {}) {
   const target = resolveTargetDescriptor(targetInput);
@@ -732,9 +736,56 @@ export function classifyWin64Function(fnSpec, typeMap) {
   };
 }
 
+function isWasm32ScalarLike(t) {
+  return Boolean(
+    t &&
+      t.name !== 'void' &&
+      (t.kind === 'scalar' || t.kind === 'enum' || t.kind === 'fn_ptr' || t.kind === 'function_entry'),
+  );
+}
+
+/**
+ * Unwrap a C single-element aggregate recursively to its underlying scalar-like leaf type,
+ * matching Clang's `WebAssemblyABIInfo::isSingleElementStruct`.
+ * Never unwraps `handle`, `span`, `read_span`, `string_view`, or `tagged_union`.
+ */
+function unwrapSingleScalarAggregate(type, typeMap, visited = new Set()) {
+  if (!type || type.kind !== 'struct') return null;
+  if (visited.has(type.name)) return null;
+  const fields = type.fields ?? [];
+  if (fields.length !== 1) return null;
+  visited.add(type.name);
+  const fieldType = typeMap.get(fields[0].type);
+  if (!fieldType) return null;
+  if (isWasm32ScalarLike(fieldType)) return fieldType;
+  if (fieldType.kind === 'struct') {
+    return unwrapSingleScalarAggregate(fieldType, typeMap, visited);
+  }
+  return null;
+}
+
+function classifyWasm32ScalarRegister(scalarType) {
+  if (scalarType.kind === 'scalar' && scalarType.name === 'f32') {
+    return { mode: 'wasm_f32', register: 'WASM_F32' };
+  }
+  if (scalarType.kind === 'scalar' && scalarType.name === 'f64') {
+    return { mode: 'wasm_f64', register: 'WASM_F64' };
+  }
+  if (scalarType.kind === 'scalar' && scalarType.name === 'v128') {
+    return { mode: 'wasm_v128', register: 'WASM_V128' };
+  }
+  const extKey = scalarType.kind === 'enum' ? scalarType.underlyingType : scalarType.name;
+  const isI64 = extKey === 'i64' || extKey === 'u64';
+  return {
+    mode: isI64 ? 'wasm_i64' : 'wasm_i32',
+    register: isI64 ? 'WASM_I64' : 'WASM_I32',
+  };
+}
+
 /**
  * Classify a single function signature under the WebAssembly 32-bit C ABI (`wasm32_c`).
- * Matches `contracts/abi.schema.json#callingConventions.wasm32_c` and Clang `--target=wasm32-unknown-unknown`.
+ * Matches `contracts/abi.schema.json#callingConventions.wasm32_c` and Clang `--target=wasm32-unknown-unknown`
+ * (`WebAssemblyABIInfo::isSingleElementStruct`).
  */
 export function classifyWasm32Function(fnSpec, typeMap) {
   const retType = typeMap.get(fnSpec.returnType);
@@ -744,26 +795,20 @@ export function classifyWasm32Function(fnSpec, typeMap) {
   let usesSret = false;
   if (retType.name === 'void') {
     retClass = { extension: 'none', mode: 'void', register: '', type: 'void' };
-  } else if (retType.kind === 'scalar' && retType.name === 'f32') {
-    retClass = { extension: 'none', mode: 'wasm_f32', register: 'WASM_F32', type: 'f32' };
-  } else if (retType.kind === 'scalar' && retType.name === 'f64') {
-    retClass = { extension: 'none', mode: 'wasm_f64', register: 'WASM_F64', type: 'f64' };
-  } else if (retType.kind === 'scalar' && retType.name === 'v128') {
-    retClass = { extension: 'none', mode: 'wasm_v128', register: 'WASM_V128', type: 'v128' };
-  } else if (retType.kind === 'scalar' || retType.kind === 'enum' || retType.kind === 'fn_ptr' || retType.kind === 'function_entry') {
+  } else if (isWasm32ScalarLike(retType)) {
+    const { mode, register } = classifyWasm32ScalarRegister(retType);
     const extKey = retType.kind === 'enum' ? retType.underlyingType : retType.name;
-    const isI64 = extKey === 'i64' || extKey === 'u64';
-    retClass = {
-      extension: INT_EXTENSIONS[extKey] ?? 'none',
-      mode: isI64 ? 'wasm_i64' : 'wasm_i32',
-      register: isI64 ? 'WASM_I64' : 'WASM_I32',
-      type: retType.name,
-    };
-  } else if (WASM32_BYVAL_SIZES.has(retType.byteSize)) {
-    retClass = { extension: 'none', mode: 'by_val_reg', register: 'WASM_I32', type: retType.name };
+    const extension = (mode === 'wasm_i32' || mode === 'wasm_i64') ? (INT_EXTENSIONS[extKey] ?? 'none') : 'none';
+    retClass = { extension, mode, register, type: retType.name };
   } else {
-    usesSret = true;
-    retClass = { extension: 'none', mode: 'sret_indirect', register: 'PARAM_0', type: retType.name };
+    const unwrappedRet = unwrapSingleScalarAggregate(retType, typeMap);
+    if (unwrappedRet) {
+      const { mode, register } = classifyWasm32ScalarRegister(unwrappedRet);
+      retClass = { extension: 'none', mode, register, type: retType.name };
+    } else {
+      usesSret = true;
+      retClass = { extension: 'none', mode: 'sret_indirect', register: 'PARAM_0', type: retType.name };
+    }
   }
 
   const params = [];
@@ -773,13 +818,14 @@ export function classifyWasm32Function(fnSpec, typeMap) {
     if (!pt || pt.name === 'void') {
       throw new TypeError(`r04-abi-invalid-param: ${fnSpec.name}(${p.name}: ${p.type})`);
     }
-    const isScalarLike = pt.kind === 'scalar' || pt.kind === 'enum' || pt.kind === 'fn_ptr' || pt.kind === 'function_entry';
-    const isSmallAgg = !isScalarLike && WASM32_BYVAL_SIZES.has(pt.byteSize);
-    const mode = pt.kind === 'scalar' && pt.name === 'v128'
-      ? 'wasm_v128'
-      : isScalarLike || isSmallAgg
-        ? 'direct'
-        : 'linear_stack_ptr';
+    const isScalarLike = isWasm32ScalarLike(pt);
+    const unwrappedParam = isScalarLike ? null : unwrapSingleScalarAggregate(pt, typeMap);
+    const effectiveScalar = isScalarLike ? pt : unwrappedParam;
+    const mode = !effectiveScalar
+      ? 'linear_stack_ptr'
+      : effectiveScalar.kind === 'scalar' && effectiveScalar.name === 'v128'
+        ? 'wasm_v128'
+        : 'direct';
     const semanticKind = p.semanticKind ?? (pt.kind === 'span' || pt.kind === 'read_span' || pt.kind === 'string_view' ? 'borrow' : 'value');
     const extKey = pt.kind === 'enum' ? pt.underlyingType : pt.name;
     const extension = isScalarLike ? (INT_EXTENSIONS[extKey] ?? 'none') : 'none';

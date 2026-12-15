@@ -113,34 +113,37 @@ pub fn workerWait(addr: u32, expected: i32, timeout_ns: i64) i32 {
 // ============================================================================
 // 2. Unforgeable Write-Once Host Capability Latch (`dynamic_native_code`)
 // ============================================================================
-var g_caps_initialized = std.atomic.Value(u8).init(0);
-var g_dynamic_native_code = std.atomic.Value(u8).init(0);
+const CAPS_UNINIT: u32 = 0;
+const CAPS_DENIED: u32 = 1;
+const CAPS_ALLOWED: u32 = 2;
 
-/// Latches `host_capabilities.dynamic_native_code` exactly once at startup.
+var g_host_caps_state = std.atomic.Value(u32).init(CAPS_UNINIT);
+
+/// Latches `host_capabilities.dynamic_native_code` exactly once at startup via a single
+/// atomic tri-state (`0 = uninit`, `1 = denied`, `2 = allowed`).
 /// Any subsequent invocation fails closed (`CAPABILITY_ALREADY_LOCKED = -101`) without mutating state.
 pub fn initHostCapabilities(dynamic_native_code: u32) i32 {
-    if (g_caps_initialized.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) {
+    const desired: u32 = if (dynamic_native_code != 0) CAPS_ALLOWED else CAPS_DENIED;
+    if (g_host_caps_state.cmpxchgStrong(CAPS_UNINIT, desired, .acq_rel, .acquire) != null) {
         return CAPABILITY_ALREADY_LOCKED;
     }
-    g_dynamic_native_code.store(if (dynamic_native_code != 0) 1 else 0, .release);
     return 0;
 }
 
 pub fn isHostCapabilitiesInitialized() bool {
-    return g_caps_initialized.load(.acquire) != 0;
+    return g_host_caps_state.load(.acquire) != CAPS_UNINIT;
 }
 
 /// Fail-closed capability query: returns `true` ONLY if initialized once with `dynamic_native_code != 0`.
 pub fn canUseDynamicNativeCode() bool {
-    return g_caps_initialized.load(.acquire) != 0 and g_dynamic_native_code.load(.acquire) != 0;
+    return g_host_caps_state.load(.acquire) == CAPS_ALLOWED;
 }
 
 pub fn resetHostCapabilitiesForTest() void {
     if (comptime !builtin.is_test) {
         @compileError("resetHostCapabilitiesForTest is strictly forbidden outside Zig unit tests");
     }
-    g_dynamic_native_code.store(0, .release);
-    g_caps_initialized.store(0, .release);
+    g_host_caps_state.store(CAPS_UNINIT, .release);
 }
 
 // ============================================================================
@@ -208,11 +211,12 @@ const SingleWasmGrowAllocator = struct {
 /// Thread-safe power-of-two slab allocator for `wasm32` `+atomics` (`shared`) builds
 /// (Zig 0.16's `std.heap.WasmAllocator` is single-threaded only).
 /// Protected by an atomic spinlock and emits `tsfg_host.on_memory_grow` after unlocking.
-const SharedWasmSlabAllocator = struct {
-    const page_size: comptime_int = 65536;
+pub const SharedWasmSlabAllocator = struct {
+    pub const page_size: comptime_int = 65536;
     const max_usize = std.math.maxInt(usize);
     const bigpage_count = max_usize / page_size;
     const min_class = std.math.log2(std.math.ceilPowerOfTwoAssert(usize, 1 + @sizeOf(usize)));
+    const min_slot_size: usize = @as(usize, 1) << min_class;
     const size_class_count = std.math.log2(page_size) - min_class;
     const big_size_class_count = std.math.log2(bigpage_count);
 
@@ -235,65 +239,105 @@ const SharedWasmSlabAllocator = struct {
         new_pages: u32 = 0,
     };
 
-    inline fn bigPagesNeeded(byte_count: usize) usize {
-        return (byte_count + (page_size + (@sizeOf(usize) - 1))) / page_size;
+    const BigPageInfo = struct {
+        pow2_pages: usize,
+        class: usize,
+        slot_size_bytes: usize,
+    };
+
+    const SlotLayout = struct {
+        actual_len: usize,
+        slot_size: usize,
+        class: usize,
+    };
+
+    fn computeSlotLayout(len: usize, buf_align: usize) ?SlotLayout {
+        if (buf_align > page_size) return null;
+        const len_plus_hdr = std.math.add(usize, len, @sizeOf(usize)) catch return null;
+        const actual_len = @max(@max(len_plus_hdr, buf_align), min_slot_size);
+        const slot_size = std.math.ceilPowerOfTwo(usize, actual_len) catch return null;
+        const log2_slot = std.math.log2(slot_size);
+        if (log2_slot < min_class) return null;
+        return .{
+            .actual_len = actual_len,
+            .slot_size = slot_size,
+            .class = log2_slot - min_class,
+        };
     }
 
-    fn allocBigPagesLocked(n: usize, grow: *GrowNotice) usize {
-        const pow2_pages = std.math.ceilPowerOfTwoAssert(usize, n);
-        const slot_size_bytes = pow2_pages * page_size;
-        const class = std.math.log2(pow2_pages);
-        if (class >= big_size_class_count) return 0;
+    inline fn bigPagesNeeded(byte_count: usize) ?usize {
+        const padded = std.math.add(usize, byte_count, page_size + (@sizeOf(usize) - 1)) catch return null;
+        return padded / page_size;
+    }
 
-        const top_free_ptr = global.big_frees[class];
+    fn computeBigPageInfo(n: usize) ?BigPageInfo {
+        if (n == 0 or n > bigpage_count / 2) return null;
+        const pow2_pages = std.math.ceilPowerOfTwo(usize, n) catch return null;
+        const class = std.math.log2(pow2_pages);
+        if (class >= big_size_class_count) return null;
+        const slot_size_bytes = std.math.mul(usize, pow2_pages, page_size) catch return null;
+        return .{
+            .pow2_pages = pow2_pages,
+            .class = class,
+            .slot_size_bytes = slot_size_bytes,
+        };
+    }
+
+    fn allocBigPagesLocked(info: BigPageInfo, grow: *GrowNotice) usize {
+        const top_free_ptr = global.big_frees[info.class];
         if (top_free_ptr != 0) {
-            const node: *usize = @ptrFromInt(top_free_ptr + (slot_size_bytes - @sizeOf(usize)));
-            global.big_frees[class] = node.*;
+            const node: *usize = @ptrFromInt(top_free_ptr + (info.slot_size_bytes - @sizeOf(usize)));
+            global.big_frees[info.class] = node.*;
             return top_free_ptr;
         }
 
-        const old_pages: u32 = @intCast(@wasmMemorySize(0));
-        const prev_page = @wasmMemoryGrow(0, pow2_pages);
+        if (comptime !IS_WASM) return 0;
+        const prev_page = @wasmMemoryGrow(0, info.pow2_pages);
         if (prev_page == -1) return 0;
-        const new_pages: u32 = @intCast(@wasmMemorySize(0));
-        if (new_pages > old_pages) {
-            grow.old_pages = old_pages;
-            grow.new_pages = new_pages;
-        }
-        return @as(usize, @intCast(prev_page)) * page_size;
+        const old_pages: u32 = @intCast(prev_page);
+        const added_pages: u32 = @intCast(info.pow2_pages);
+        grow.old_pages = old_pages;
+        grow.new_pages = old_pages +| added_pages;
+        return @as(usize, old_pages) * page_size;
     }
 
-    fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
-        const actual_len = @max(len +| @sizeOf(usize), alignment.toByteUnits());
-        const slot_size = std.math.ceilPowerOfTwo(usize, actual_len) catch return null;
-        const class = std.math.log2(slot_size) - min_class;
+    pub fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, _: usize) ?[*]u8 {
+        const buf_align = alignment.toByteUnits();
+        if (buf_align > page_size) return null;
+        if (len == 0) return @ptrFromInt(buf_align);
+
+        const layout = computeSlotLayout(len, buf_align) orelse return null;
+        const big_info: ?BigPageInfo = if (layout.class >= size_class_count) blk: {
+            const bp = bigPagesNeeded(layout.actual_len) orelse return null;
+            break :blk computeBigPageInfo(bp) orelse return null;
+        } else null;
+        const one_page_info = computeBigPageInfo(1) orelse return null;
 
         var grow = GrowNotice{};
         var addr: usize = 0;
 
         global.mu.lock();
-        if (class < size_class_count) {
-            const top_free_ptr = global.frees[class];
+        if (layout.class < size_class_count) {
+            const top_free_ptr = global.frees[layout.class];
             if (top_free_ptr != 0) {
-                const node: *usize = @ptrFromInt(top_free_ptr + (slot_size - @sizeOf(usize)));
-                global.frees[class] = node.*;
+                const node: *usize = @ptrFromInt(top_free_ptr + (layout.slot_size - @sizeOf(usize)));
+                global.frees[layout.class] = node.*;
                 addr = top_free_ptr;
             } else {
-                const next_addr = global.next_addrs[class];
+                const next_addr = global.next_addrs[layout.class];
                 if (next_addr % page_size == 0) {
-                    const fresh = allocBigPagesLocked(1, &grow);
+                    const fresh = allocBigPagesLocked(one_page_info, &grow);
                     if (fresh != 0) {
-                        global.next_addrs[class] = fresh + slot_size;
+                        global.next_addrs[layout.class] = fresh + layout.slot_size;
                         addr = fresh;
                     }
                 } else {
-                    global.next_addrs[class] = next_addr + slot_size;
+                    global.next_addrs[layout.class] = next_addr + layout.slot_size;
                     addr = next_addr;
                 }
             }
         } else {
-            const bigpages_needed = bigPagesNeeded(actual_len);
-            addr = allocBigPagesLocked(bigpages_needed, &grow);
+            addr = allocBigPagesLocked(big_info.?, &grow);
         }
         global.mu.unlock();
 
@@ -303,21 +347,26 @@ const SharedWasmSlabAllocator = struct {
         return if (addr == 0) null else @ptrFromInt(addr);
     }
 
-    fn resize(_: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, _: usize) bool {
+    pub fn resize(_: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, _: usize) bool {
         const buf_align = alignment.toByteUnits();
-        const old_actual_len = @max(buf.len + @sizeOf(usize), buf_align);
-        const new_actual_len = @max(new_len +| @sizeOf(usize), buf_align);
-        const old_small_slot = std.math.ceilPowerOfTwoAssert(usize, old_actual_len);
-        const old_class = std.math.log2(old_small_slot) - min_class;
-        if (old_class < size_class_count) {
-            const new_small_slot = std.math.ceilPowerOfTwo(usize, new_actual_len) catch return false;
-            return old_small_slot == new_small_slot;
+        if (buf_align > page_size) return false;
+        if (buf.len == 0) return new_len == 0;
+        if (new_len == 0) return false;
+
+        const old_layout = computeSlotLayout(buf.len, buf_align) orelse return false;
+        const new_layout = computeSlotLayout(new_len, buf_align) orelse return false;
+
+        if (old_layout.class < size_class_count) {
+            if (new_layout.class >= size_class_count) return false;
+            return old_layout.slot_size == new_layout.slot_size;
         } else {
-            const old_bp = bigPagesNeeded(old_actual_len);
-            const old_pow2 = std.math.ceilPowerOfTwoAssert(usize, old_bp);
-            const new_bp = bigPagesNeeded(new_actual_len);
-            const new_pow2 = std.math.ceilPowerOfTwo(usize, new_bp) catch return false;
-            return old_pow2 == new_pow2;
+            // Prevent big-to-small regime transition that would later free a 64KiB+ page into a small slab.
+            if (new_layout.class < size_class_count) return false;
+            const old_bp = bigPagesNeeded(old_layout.actual_len) orelse return false;
+            const old_info = computeBigPageInfo(old_bp) orelse return false;
+            const new_bp = bigPagesNeeded(new_layout.actual_len) orelse return false;
+            const new_info = computeBigPageInfo(new_bp) orelse return false;
+            return old_info.pow2_pages == new_info.pow2_pages;
         }
     }
 
@@ -325,30 +374,27 @@ const SharedWasmSlabAllocator = struct {
         return if (resize(ctx, memory, alignment, new_len, ret_addr)) memory.ptr else null;
     }
 
-    fn free(_: *anyopaque, buf: []u8, alignment: std.mem.Alignment, _: usize) void {
+    pub fn free(_: *anyopaque, buf: []u8, alignment: std.mem.Alignment, _: usize) void {
+        if (buf.len == 0) return;
         const buf_align = alignment.toByteUnits();
-        const actual_len = @max(buf.len + @sizeOf(usize), buf_align);
-        const slot_size = std.math.ceilPowerOfTwoAssert(usize, actual_len);
-        const class = std.math.log2(slot_size) - min_class;
+        const layout = computeSlotLayout(buf.len, buf_align) orelse return;
         const addr = @intFromPtr(buf.ptr);
 
-        global.mu.lock();
-        if (class < size_class_count) {
-            const node: *usize = @ptrFromInt(addr + (slot_size - @sizeOf(usize)));
-            node.* = global.frees[class];
-            global.frees[class] = addr;
+        if (layout.class < size_class_count) {
+            global.mu.lock();
+            const node: *usize = @ptrFromInt(addr + (layout.slot_size - @sizeOf(usize)));
+            node.* = global.frees[layout.class];
+            global.frees[layout.class] = addr;
+            global.mu.unlock();
         } else {
-            const bigpages_needed = bigPagesNeeded(actual_len);
-            const pow2_pages = std.math.ceilPowerOfTwoAssert(usize, bigpages_needed);
-            const big_slot_bytes = pow2_pages * page_size;
-            const node: *usize = @ptrFromInt(addr + (big_slot_bytes - @sizeOf(usize)));
-            const big_class = std.math.log2(pow2_pages);
-            if (big_class < big_size_class_count) {
-                node.* = global.big_frees[big_class];
-                global.big_frees[big_class] = addr;
-            }
+            const bp = bigPagesNeeded(layout.actual_len) orelse return;
+            const info = computeBigPageInfo(bp) orelse return;
+            global.mu.lock();
+            const node: *usize = @ptrFromInt(addr + (info.slot_size_bytes - @sizeOf(usize)));
+            node.* = global.big_frees[info.class];
+            global.big_frees[info.class] = addr;
+            global.mu.unlock();
         }
-        global.mu.unlock();
     }
 };
 
@@ -379,27 +425,79 @@ pub const WasmCAllocator = struct {
     }
 };
 
-test "web-host capability latch is write-once and fails closed" {
+test "web-host capability latch uses single atomic tri-state and fails closed" {
     resetHostCapabilitiesForTest();
     defer resetHostCapabilitiesForTest();
 
-    // Uninitialized -> fail closed
+    // Uninitialized (0) -> fail closed
+    try std.testing.expectEqual(CAPS_UNINIT, g_host_caps_state.load(.acquire));
     try std.testing.expect(!isHostCapabilitiesInitialized());
     try std.testing.expect(!canUseDynamicNativeCode());
 
-    // Latch to false (minigame container)
+    // Latch to denied (1) (minigame container)
     try std.testing.expectEqual(@as(i32, 0), initHostCapabilities(0));
+    try std.testing.expectEqual(CAPS_DENIED, g_host_caps_state.load(.acquire));
     try std.testing.expect(isHostCapabilitiesInitialized());
     try std.testing.expect(!canUseDynamicNativeCode());
 
     // Forged second call attempting to escalate to dynamic_native_code=1 MUST fail closed
     try std.testing.expectEqual(CAPABILITY_ALREADY_LOCKED, initHostCapabilities(1));
+    try std.testing.expectEqual(CAPS_DENIED, g_host_caps_state.load(.acquire));
     try std.testing.expect(!canUseDynamicNativeCode());
 
-    // Reset in test, latch to true (browser container), confirm immutable
+    // Reset in test, latch to allowed (2) (browser container), confirm immutable
     resetHostCapabilitiesForTest();
     try std.testing.expectEqual(@as(i32, 0), initHostCapabilities(1));
+    try std.testing.expectEqual(CAPS_ALLOWED, g_host_caps_state.load(.acquire));
+    try std.testing.expect(isHostCapabilitiesInitialized());
     try std.testing.expect(canUseDynamicNativeCode());
     try std.testing.expectEqual(CAPABILITY_ALREADY_LOCKED, initHostCapabilities(0));
+    try std.testing.expectEqual(CAPS_ALLOWED, g_host_caps_state.load(.acquire));
     try std.testing.expect(canUseDynamicNativeCode());
+}
+
+test "SharedWasmSlabAllocator rejects overflow, excessive alignment, zero-len underflow, and big-to-small resize" {
+    var dummy_ctx: u8 = 0;
+    const align8 = std.mem.Alignment.fromByteUnits(8);
+    const align1 = std.mem.Alignment.fromByteUnits(1);
+    const align64k = std.mem.Alignment.fromByteUnits(65536);
+    const align128k = std.mem.Alignment.fromByteUnits(131072);
+
+    // 1. Excessive alignment (> page_size = 65536) rejected cleanly
+    try std.testing.expectEqual(@as(?[*]u8, null), SharedWasmSlabAllocator.alloc(&dummy_ctx, 64, align128k, 0));
+
+    // 2. Huge / overflowing lengths rejected BEFORE locking or multiplying (no panic / spinlock deadlock)
+    try std.testing.expectEqual(@as(?[*]u8, null), SharedWasmSlabAllocator.alloc(&dummy_ctx, std.math.maxInt(usize), align8, 0));
+    try std.testing.expectEqual(@as(?[*]u8, null), SharedWasmSlabAllocator.alloc(&dummy_ctx, std.math.maxInt(usize) - 16, align8, 0));
+    try std.testing.expectEqual(@as(?SharedWasmSlabAllocator.BigPageInfo, null), SharedWasmSlabAllocator.computeBigPageInfo(0));
+    try std.testing.expectEqual(@as(?SharedWasmSlabAllocator.BigPageInfo, null), SharedWasmSlabAllocator.computeBigPageInfo(SharedWasmSlabAllocator.bigpage_count / 2 + 1));
+    try std.testing.expectEqual(@as(?usize, null), SharedWasmSlabAllocator.bigPagesNeeded(std.math.maxInt(usize) - 4));
+
+    // 3. Zero-length alloc/resize/free guarded against log2 underflow
+    const zero_ptr = SharedWasmSlabAllocator.alloc(&dummy_ctx, 0, align1, 0);
+    try std.testing.expect(zero_ptr != null);
+    const zero_slice: []u8 = zero_ptr.?[0..0];
+    try std.testing.expect(SharedWasmSlabAllocator.resize(&dummy_ctx, zero_slice, align1, 0, 0));
+    try std.testing.expect(!SharedWasmSlabAllocator.resize(&dummy_ctx, zero_slice, align1, 16, 0));
+    SharedWasmSlabAllocator.free(&dummy_ctx, zero_slice, align1, 0);
+
+    // 4. Big-to-small resize MUST return false so 64KiB+ pages are never freed into small slabs
+    var backing: [128]u8 align(16) = undefined;
+    const fake_big_1p: []u8 = backing[0..1].ptr[0..50000];
+    try std.testing.expect(!SharedWasmSlabAllocator.resize(&dummy_ctx, fake_big_1p, align8, 16, 0));
+    try std.testing.expect(!SharedWasmSlabAllocator.resize(&dummy_ctx, fake_big_1p, align8, 0, 0));
+    // Staying within the exact same big-page power-of-two class succeeds
+    try std.testing.expect(SharedWasmSlabAllocator.resize(&dummy_ctx, fake_big_1p, align8, 60000, 0));
+    // Growing into a larger big-page class returns false
+    try std.testing.expect(!SharedWasmSlabAllocator.resize(&dummy_ctx, fake_big_1p, align8, 131072, 0));
+    // Valid 64KiB alignment stays in big-page regime
+    const fake_aligned_big: []u8 = backing[0..1].ptr[0..65536];
+    try std.testing.expect(SharedWasmSlabAllocator.resize(&dummy_ctx, fake_aligned_big, align64k, 65536, 0));
+    try std.testing.expect(!SharedWasmSlabAllocator.resize(&dummy_ctx, fake_aligned_big, align128k, 65536, 0));
+    // Small-to-small same class succeeds; small-to-big returns false
+    const fake_small: []u8 = backing[0..20];
+    try std.testing.expect(SharedWasmSlabAllocator.resize(&dummy_ctx, fake_small, align8, 24, 0));
+    try std.testing.expect(!SharedWasmSlabAllocator.resize(&dummy_ctx, fake_small, align8, 65536, 0));
+    // Spinlock must remain unlocked after all error paths
+    try std.testing.expectEqual(@as(u32, 0), SharedWasmSlabAllocator.global.mu.state.load(.acquire));
 }

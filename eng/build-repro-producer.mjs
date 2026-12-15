@@ -2,7 +2,12 @@
 import path from "node:path";
 import { readdir } from "node:fs/promises";
 import { TextDecoder } from "node:util";
-import { brotliDecompressSync, zstdDecompressSync } from "node:zlib";
+import {
+  brotliCompressSync,
+  brotliDecompressSync,
+  constants as zlibConstants,
+  zstdDecompressSync,
+} from "node:zlib";
 import { parseTar, parseZip } from "./build-archive-readers.mjs";
 import { canonicalize, digest, hasLoneSurrogate, readRegularFile } from "./build-data.mjs";
 import { ReproducibilityMismatchError } from "./build-errors.mjs";
@@ -14,7 +19,20 @@ const WEB_EXPECTED_LOADERS = [
   "loaders/host-imports.mjs",
   "loaders/job-worker.mjs",
   "loaders/minigame-loader.mjs",
+  "loaders/worker-pool.mjs",
 ];
+
+function canonicalWebBrotliBytes(wasmBytes, profile) {
+  return brotliCompressSync(wasmBytes, {
+    params: {
+      [zlibConstants.BROTLI_PARAM_MODE]: zlibConstants.BROTLI_MODE_GENERIC,
+      [zlibConstants.BROTLI_PARAM_LGWIN]: 22,
+      [zlibConstants.BROTLI_PARAM_LGBLOCK]: 0,
+      [zlibConstants.BROTLI_PARAM_QUALITY]: profile === "release" ? 11 : 4,
+      [zlibConstants.BROTLI_PARAM_SIZE_HINT]: wasmBytes.length,
+    },
+  });
+}
 
 function expectedWebMembers(webThreading) {
   const variants = webThreading === "auto"
@@ -382,14 +400,16 @@ export async function loadReproProducer(rootOption, target, profile, label) {
       const wasmEntry = entries.get(wasmPath);
       let roundtripOk = false;
       try {
-        roundtripOk = Boolean(wasmEntry) && brotliDecompressSync(entry.bytes).equals(wasmEntry.bytes);
+        roundtripOk = Boolean(wasmEntry) &&
+          brotliDecompressSync(entry.bytes).equals(wasmEntry.bytes) &&
+          entry.bytes.equals(canonicalWebBrotliBytes(wasmEntry.bytes, profile));
       } catch {
         roundtripOk = false;
       }
       if (!roundtripOk) {
         throw new ReproducibilityMismatchError(
           member.path,
-          `${label} compressed member does not match ${wasmPath} byte-for-byte`,
+          `${label} compressed member does not match canonical Brotli encoding of ${wasmPath}`,
           "member-mismatch",
         );
       }

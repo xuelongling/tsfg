@@ -427,9 +427,12 @@ pub const WebTableSlotAllocator = struct {
     }
 
     /// Moves all retired slots into the free-list for reuse and returns the count reclaimed.
+    /// Reserves capacity upfront so slots are NEVER silently dropped on OOM.
     pub fn reclaimRetiredSlots(self: *WebTableSlotAllocator, allocator: std.mem.Allocator) u32 {
         self.lock.lock();
         defer self.lock.unlock();
+        if (self.retired_list.items.len == 0) return 0;
+        self.free_list.ensureUnusedCapacity(allocator, self.retired_list.items.len) catch return 0;
         var reclaimed: u32 = 0;
         while (self.retired_list.pop()) |slot| {
             var dup = false;
@@ -440,13 +443,21 @@ pub const WebTableSlotAllocator = struct {
                 }
             }
             if (!dup) {
-                self.free_list.append(allocator, slot) catch continue;
+                self.free_list.appendAssumeCapacity(slot);
             }
             reclaimed += 1;
         }
         return reclaimed;
     }
 };
+
+var g_unified_web_table_slots: WebTableSlotAllocator = .{};
+
+/// Single unified process/instance-wide `__indirect_function_table` slot pool shared by
+/// `reclaim.zig` (epoch-quiescent release) and `web-exports.zig` (`tsfg_web_table_*`).
+pub fn globalWebTableSlots() *WebTableSlotAllocator {
+    return &g_unified_web_table_slots;
+}
 
 /// Active execution lease pinning a `SlotDescriptor` across the entire call (or delayed call).
 /// While ANY `SlotLease` is alive, `desc.active_frames > 0` and epoch reclamation WILL NOT

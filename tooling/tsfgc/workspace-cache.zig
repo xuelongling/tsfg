@@ -20,6 +20,9 @@ pub const CachedBuildArtifacts = struct {
     dts_text: []u8 = &.{},
     cached_aot_bytes: []u8 = &.{},
     cached_pdb_bytes: []u8 = &.{},
+    cached_debug_symbols_bytes: []u8 = &.{},
+    cached_shared_aot_bytes: []u8 = &.{},
+    cached_shared_debug_symbols_bytes: []u8 = &.{},
 
     pub fn deinit(self: *CachedBuildArtifacts, allocator: std.mem.Allocator) void {
         if (self.abi_bytes.len > 0) allocator.free(self.abi_bytes);
@@ -30,11 +33,14 @@ pub const CachedBuildArtifacts = struct {
         if (self.dts_text.len > 0) allocator.free(self.dts_text);
         if (self.cached_aot_bytes.len > 0) allocator.free(self.cached_aot_bytes);
         if (self.cached_pdb_bytes.len > 0) allocator.free(self.cached_pdb_bytes);
+        if (self.cached_debug_symbols_bytes.len > 0) allocator.free(self.cached_debug_symbols_bytes);
+        if (self.cached_shared_aot_bytes.len > 0) allocator.free(self.cached_shared_aot_bytes);
+        if (self.cached_shared_debug_symbols_bytes.len > 0) allocator.free(self.cached_shared_debug_symbols_bytes);
         self.* = .{};
     }
 };
 
-pub fn computeBuildKeyAlloc(
+pub fn computeBuildKeyWithThreadingAlloc(
     allocator: std.mem.Allocator,
     manifest_raw: []const u8,
     refl_mode: []const u8,
@@ -45,12 +51,13 @@ pub fn computeBuildKeyAlloc(
     target: []const u8,
     eff_aot_mode: []const u8,
     profile: []const u8,
+    web_threading: []const u8,
     dep_digests: []const []const u8,
     pkg_source_modules: []const pkg_deps.SourceModule,
 ) !BuildKey {
     const resolved_prof = aot_profile.resolveProfileString(profile, false);
     var key_hasher = std.crypto.hash.sha2.Sha256.init(.{});
-    key_hasher.update("tsfg-pkg-build-v5\x00");
+    key_hasher.update("tsfg-pkg-build-v6\x00");
     key_hasher.update(manifest_raw);
     key_hasher.update("\x00");
     key_hasher.update(refl_mode);
@@ -61,6 +68,13 @@ pub fn computeBuildKeyAlloc(
     key_hasher.update("\x00");
     key_hasher.update(resolved_prof.cacheKeySalt());
     key_hasher.update("\x00");
+    key_hasher.update(target);
+    key_hasher.update("\x00");
+    if (std.mem.eql(u8, target, "wasm32-web")) {
+        key_hasher.update("web_threading=");
+        key_hasher.update(web_threading);
+        key_hasher.update("\x00");
+    }
     key_hasher.update(if (emit_tbc) "tbc=1\x00" else "tbc=0\x00");
     if (emit_aot) {
         key_hasher.update("aot=1\x00");
@@ -90,12 +104,46 @@ pub fn computeBuildKeyAlloc(
     return .{ .hex = key_hex, .prefixed = prefixed };
 }
 
+pub fn computeBuildKeyAlloc(
+    allocator: std.mem.Allocator,
+    manifest_raw: []const u8,
+    refl_mode: []const u8,
+    execution_tier: []const u8,
+    vm_tier_directives: []const u8,
+    emit_tbc: bool,
+    emit_aot: bool,
+    target: []const u8,
+    eff_aot_mode: []const u8,
+    profile: []const u8,
+    dep_digests: []const []const u8,
+    pkg_source_modules: []const pkg_deps.SourceModule,
+) !BuildKey {
+    return computeBuildKeyWithThreadingAlloc(
+        allocator,
+        manifest_raw,
+        refl_mode,
+        execution_tier,
+        vm_tier_directives,
+        emit_tbc,
+        emit_aot,
+        target,
+        eff_aot_mode,
+        profile,
+        "auto",
+        dep_digests,
+        pkg_source_modules,
+    );
+}
+
 pub fn tryLoadCachedArtifacts(
     allocator: std.mem.Allocator,
     io: std.Io,
     cache_file: []const u8,
     cache_aot_file: []const u8,
     cache_pdb_file: []const u8,
+    cache_debug_file: ?[]const u8,
+    cache_shared_aot_file: ?[]const u8,
+    cache_shared_debug_file: ?[]const u8,
     build_key: []const u8,
     emit_tbc: bool,
     emit_aot: bool,
@@ -148,6 +196,33 @@ pub fn tryLoadCachedArtifacts(
                 if (ju.fileExists(io, cache_pdb_file)) {
                     tmp.cached_pdb_bytes = ju.readFileAlloc(allocator, io, cache_pdb_file, 128 * 1024 * 1024) catch &.{};
                 }
+                if (cache_debug_file) |cdf| {
+                    if (ju.fileExists(io, cdf)) {
+                        tmp.cached_debug_symbols_bytes = ju.readFileAlloc(allocator, io, cdf, 128 * 1024 * 1024) catch &.{};
+                    }
+                }
+                if (cache_shared_aot_file) |csaf| {
+                    const expected_shared_sha = if (co.get("sharedAotSha256")) |sv| (if (sv == .string) sv.string else "") else "";
+                    if (expected_shared_sha.len == 0 or !ju.fileExists(io, csaf)) {
+                        aot_ok = false;
+                    } else if (ju.readFileAlloc(allocator, io, csaf, 128 * 1024 * 1024)) |sab| {
+                        const actual_shared_sha = ju.sha256PrefixedAlloc(allocator, sab) catch null;
+                        defer if (actual_shared_sha) |s| allocator.free(s);
+                        if (actual_shared_sha != null and std.mem.eql(u8, expected_shared_sha, actual_shared_sha.?)) {
+                            tmp.cached_shared_aot_bytes = sab;
+                            if (cache_shared_debug_file) |csdf| {
+                                if (ju.fileExists(io, csdf)) {
+                                    tmp.cached_shared_debug_symbols_bytes = ju.readFileAlloc(allocator, io, csdf, 128 * 1024 * 1024) catch &.{};
+                                }
+                            }
+                        } else {
+                            allocator.free(sab);
+                            aot_ok = false;
+                        }
+                    } else |_| {
+                        aot_ok = false;
+                    }
+                }
             } else {
                 allocator.free(ab);
             }
@@ -169,6 +244,7 @@ pub fn writeCacheManifest(
     build_key: []const u8,
     artifacts: *const CachedBuildArtifacts,
     aot_sha: ?[]const u8,
+    shared_aot_sha: ?[]const u8,
 ) !void {
     const abi_b64 = try ju.base64EncodeAlloc(allocator, artifacts.abi_bytes);
     defer allocator.free(abi_b64);
@@ -198,6 +274,10 @@ pub fn writeCacheManifest(
     if (aot_sha) |as| {
         try cache_json.appendSlice(allocator, ",\"aotSha256\":");
         try ju.appendJsonString(&cache_json, allocator, as);
+    }
+    if (shared_aot_sha) |sas| {
+        try cache_json.appendSlice(allocator, ",\"sharedAotSha256\":");
+        try ju.appendJsonString(&cache_json, allocator, sas);
     }
     try cache_json.append(allocator, '}');
     try ju.writeFileBytes(io, cache_file, cache_json.items);

@@ -251,9 +251,12 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       return false;
     }
     bool isSignedCmp = false;
+    bool isNeCmp = false;
     if (pred == llvm::ICmpInst::ICMP_SLT) {
       isSignedCmp = true;
-    } else if (pred != llvm::ICmpInst::ICMP_ULT && pred != llvm::ICmpInst::ICMP_NE) {
+    } else if (pred == llvm::ICmpInst::ICMP_NE) {
+      isNeCmp = true;
+    } else if (pred != llvm::ICmpInst::ICMP_ULT) {
       return false;
     }
 
@@ -533,8 +536,10 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
     llvm::Value *tripCount = phB.CreateSub(boundVal, initVal, "trip.cnt");
     llvm::Value *vecTrips = phB.CreateAnd(tripCount, llvm::ConstantInt::get(ivTy, ~static_cast<uint64_t>(vf - 1)), "vec.trips");
     llvm::Value *vecEnd = phB.CreateAdd(initVal, vecTrips, "vec.end");
-    llvm::Value *hasVec = isSignedCmp ? phB.CreateICmpSLT(initVal, vecEnd, "has.vec")
-                                      : phB.CreateICmpULT(initVal, vecEnd, "has.vec");
+    llvm::Value *hasVec =
+        isNeCmp ? phB.CreateICmpNE(vecTrips, llvm::ConstantInt::get(ivTy, 0), "has.vec")
+                : (isSignedCmp ? phB.CreateICmpSLT(initVal, vecEnd, "has.vec")
+                               : phB.CreateICmpULT(initVal, vecEnd, "has.vec"));
     phB.CreateCondBr(hasVec, vecBody, scalarPh);
 
     llvm::IRBuilder<> vb(vecBody);
@@ -616,15 +621,19 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
     }
 
     llvm::Value *vecIvNext = vb.CreateAdd(vecIv, llvm::ConstantInt::get(ivTy, vf), "vec.iv.next",
-                                          !isSignedCmp, isSignedCmp);
+                                          !isSignedCmp && !isNeCmp, isSignedCmp);
     vecIv->addIncoming(vecIvNext, vecBody);
-    llvm::Value *vecCont = isSignedCmp ? vb.CreateICmpSLT(vecIvNext, vecEnd, "vec.cont")
-                                       : vb.CreateICmpULT(vecIvNext, vecEnd, "vec.cont");
+    llvm::Value *vecCont =
+        isNeCmp ? vb.CreateICmpNE(vecIvNext, vecEnd, "vec.cont")
+                : (isSignedCmp ? vb.CreateICmpSLT(vecIvNext, vecEnd, "vec.cont")
+                               : vb.CreateICmpULT(vecIvNext, vecEnd, "vec.cont"));
     vb.CreateCondBr(vecCont, vecBody, vecExit);
 
     llvm::IRBuilder<> veB(vecExit);
-    llvm::Value *hasTail = isSignedCmp ? veB.CreateICmpSLT(vecEnd, boundVal, "has.tail")
-                                       : veB.CreateICmpULT(vecEnd, boundVal, "has.tail");
+    llvm::Value *hasTail =
+        isNeCmp ? veB.CreateICmpNE(vecEnd, boundVal, "has.tail")
+                : (isSignedCmp ? veB.CreateICmpSLT(vecEnd, boundVal, "has.tail")
+                               : veB.CreateICmpULT(vecEnd, boundVal, "has.tail"));
     veB.CreateCondBr(hasTail, scalarPh, exitBB);
 
     llvm::IRBuilder<> spB(scalarPh);
@@ -656,6 +665,27 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
   uint32_t *slpCount = nullptr;
 
   explicit TsfgStrictSlpVectorizePass(uint32_t *counter) : slpCount(counter) {}
+
+  static bool isSafeSlpBinOp(unsigned opcode) {
+    switch (opcode) {
+    case llvm::Instruction::FAdd:
+    case llvm::Instruction::FSub:
+    case llvm::Instruction::FMul:
+    case llvm::Instruction::FDiv:
+    case llvm::Instruction::Add:
+    case llvm::Instruction::Sub:
+    case llvm::Instruction::Mul:
+    case llvm::Instruction::And:
+    case llvm::Instruction::Or:
+    case llvm::Instruction::Xor:
+    case llvm::Instruction::Shl:
+    case llvm::Instruction::LShr:
+    case llvm::Instruction::AShr:
+      return true;
+    default:
+      return false;
+    }
+  }
 
   static bool extractConstOffsetGep(llvm::Value *ptr, llvm::Value *&baseOut,
                                     llvm::Type *&elemTyOut, int64_t &idxOut) {
@@ -701,7 +731,7 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
         if (elemTy != s0->getValueOperand()->getType()) continue;
         if (!elemTy->isFloatTy() && !elemTy->isDoubleTy() && !elemTy->isIntegerTy(32)) continue;
         auto *bo0 = llvm::dyn_cast<llvm::BinaryOperator>(s0->getValueOperand());
-        if (!bo0) continue;
+        if (!bo0 || !isSafeSlpBinOp(bo0->getOpcode())) continue;
 
         llvm::SmallVector<llvm::StoreInst *, 4> group;
         group.push_back(s0);

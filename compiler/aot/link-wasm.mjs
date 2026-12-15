@@ -2,8 +2,8 @@
 // Wasm32-Web AOT Compiler, Linker (`clang` + `wasm-ld`), Detached DWARF Splitter (`llvm-objcopy`),
 // and Deterministic Brotli (`.wasm.br`) Driver for `wasm32-unknown-unknown` (single, shared, dylink.0).
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { existsSync, mkdirSync } from 'node:fs';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { brotliCompressSync, constants as zlibConstants } from 'node:zlib';
 import path from 'node:path';
@@ -30,12 +30,14 @@ export const WASM32_COMMON_ISA_FLAGS = Object.freeze([
   '-mmutable-globals',
   '-mno-relaxed-simd',
   '-mno-reference-types',
+  '-mno-multivalue',
 ]);
 
 export const WASM32_SHARED_ISA_FLAGS = Object.freeze([
   '-matomics',
 ]);
 
+export const WASM32_DEFAULT_INITIAL_MEMORY_BYTES = 2 * 1024 * 1024; // 2 MiB (32 pages)
 export const WASM32_DEFAULT_MAX_MEMORY_BYTES = 64 * 1024 * 1024; // 64 MiB (1024 pages)
 
 function sha256Prefixed(bytes) {
@@ -50,6 +52,20 @@ function normalizeThreadingMode(threading = 'single') {
 function normalizeProfile(profile = 'release') {
   if (profile === 'debug' || profile === 'release') return profile;
   throw new TypeError(`tsfg-aot-wasm: unsupported profile '${profile}' (expected 'debug' or 'release')`);
+}
+
+function deriveVariantOutputPath(basePath, variant) {
+  if (!basePath) return undefined;
+  for (const suffix of ['.wasm.debug', '.wasm.br', '.wasm']) {
+    if (basePath.endsWith(suffix)) {
+      return `${basePath.slice(0, -suffix.length)}.${variant}${suffix}`;
+    }
+  }
+  const ext = path.extname(basePath);
+  if (ext) {
+    return `${basePath.slice(0, -ext.length)}.${variant}${ext}`;
+  }
+  return `${basePath}.${variant}`;
 }
 
 /**
@@ -118,19 +134,25 @@ export function compileIrOrCToWasmObj(inputPath, outputObjPath, opts = {}) {
   const ext = path.extname(inputPath).toLowerCase();
   const isLlvmIr = opts.inputKind === 'ir' || ext === '.ll' || ext === '.bc';
 
+  mkdirSync(path.dirname(outputObjPath), { recursive: true });
+
   const args = [
     `--target=${WASM32_WEB_TARGET.triple}`,
     profile === 'debug' ? '-O0' : '-O2',
     '-g',
     '-fdebug-compilation-dir=.',
+    '-ffp-contract=off',
     ...WASM32_COMMON_ISA_FLAGS,
     ...(threading === 'shared' ? WASM32_SHARED_ISA_FLAGS : []),
     ...(pic ? ['-fPIC'] : []),
   ];
   if (!isLlvmIr) {
-    args.push('-fno-fast-math', '-ffp-contract=off', '-fno-exceptions', '-fno-builtin');
+    args.push('-fno-fast-math', '-fno-exceptions', '-fno-builtin');
   } else {
     args.push('-Wno-override-module');
+    if (opts.enableClangOptzns !== true) {
+      args.push('-Xclang', '-disable-llvm-optzns');
+    }
   }
   if (Array.isArray(opts.extraClangFlags)) {
     args.push(...opts.extraClangFlags);
@@ -159,7 +181,7 @@ export function compileIrOrCToWasmObj(inputPath, outputObjPath, opts = {}) {
 
 /**
  * Link one or more wasm32 `.o` object files into either a main `.wasm` module
- * (`--no-entry --export-dynamic --export-table --growable-table`) or a `dylink.0`
+ * (`--no-entry --gc-sections --export-dynamic --export-table --growable-table`) or a `dylink.0`
  * side patch module (`--experimental-pic -shared --export-dynamic`) via `wasm-ld`.
  */
 export function linkWasmModule(objectPaths, outputWasmPath, opts = {}) {
@@ -174,6 +196,8 @@ export function linkWasmModule(objectPaths, outputWasmPath, opts = {}) {
   const threading = normalizeThreadingMode(opts.threading ?? 'single');
   const maxMemoryBytes = opts.maxMemoryBytes ?? WASM32_DEFAULT_MAX_MEMORY_BYTES;
 
+  mkdirSync(path.dirname(outputWasmPath), { recursive: true });
+
   const args = ['--threads=1'];
   if (mode === 'dylink') {
     args.push('--experimental-pic', '-shared', '--export-dynamic');
@@ -181,12 +205,26 @@ export function linkWasmModule(objectPaths, outputWasmPath, opts = {}) {
       args.push('--shared-memory', `--max-memory=${maxMemoryBytes}`);
     }
   } else {
-    args.push('--no-entry', '--export-dynamic', '--export-table', '--growable-table');
+    const initialMemoryBytes = opts.initialMemoryBytes ?? WASM32_DEFAULT_INITIAL_MEMORY_BYTES;
+    args.push(
+      '--no-entry',
+      '--gc-sections',
+      '--export-dynamic',
+      '--export-table',
+      '--growable-table',
+      `--initial-memory=${initialMemoryBytes}`,
+      '--export=__stack_pointer',
+    );
     if (threading === 'shared') {
-      args.push('--import-memory', '--export-memory', '--shared-memory', `--max-memory=${maxMemoryBytes}`);
-    }
-    if (opts.initialMemoryBytes) {
-      args.push(`--initial-memory=${opts.initialMemoryBytes}`);
+      args.push(
+        '--import-memory',
+        '--export-memory',
+        '--shared-memory',
+        `--max-memory=${maxMemoryBytes}`,
+        '--export-if-defined=__tls_size',
+        '--export-if-defined=__tls_align',
+        '--export-if-defined=__wasm_init_tls',
+      );
     }
   }
   if (opts.allowUndefined) {
@@ -283,6 +321,7 @@ export async function buildWasmAotFromLlvmIr(llvmIrOrPath, outDir, opts = {}) {
   const threading = normalizeThreadingMode(opts.threading ?? 'single');
   const profile = normalizeProfile(opts.profile ?? 'release');
   const tag = opts.tag ?? (mode === 'dylink' ? 'patch' : `app.${threading}`);
+  const keepIntermediates = opts.keepIntermediates === true;
 
   await mkdir(outDir, { recursive: true });
   const isPath = Boolean(opts.isFile) || (
@@ -291,8 +330,10 @@ export async function buildWasmAotFromLlvmIr(llvmIrOrPath, outDir, opts = {}) {
     existsSync(llvmIrOrPath)
   );
   const inputPath = isPath ? path.resolve(llvmIrOrPath) : path.join(outDir, `${tag}.ll`);
+  const createdIntermediates = [];
   if (!isPath) {
     await writeFile(inputPath, llvmIrOrPath, 'utf8');
+    createdIntermediates.push(inputPath);
   }
 
   const objPath = path.join(outDir, `${tag}.o`);
@@ -300,27 +341,48 @@ export async function buildWasmAotFromLlvmIr(llvmIrOrPath, outDir, opts = {}) {
   const wasmPath = opts.outWasmPath ?? path.join(outDir, `${tag}.wasm`);
   const debugPath = opts.outDebugPath ?? `${wasmPath}.debug`;
   const brPath = opts.outBrPath ?? `${wasmPath}.br`;
+  createdIntermediates.push(objPath, unstrippedWasmPath);
 
-  const codegenStartNs = process.hrtime.bigint();
-  const compileRes = compileIrOrCToWasmObj(inputPath, objPath, {
-    ...opts,
-    mode,
-    pic: opts.pic ?? (mode === 'dylink'),
-    profile,
-    threading,
-  });
-  const codegenEndNs = process.hrtime.bigint();
+  let compileRes;
+  let linkRes;
+  let splitRes;
+  let brotliRes;
+  let codegenStartNs;
+  let codegenEndNs;
+  let linkStartNs;
+  let linkEndNs;
 
-  const linkStartNs = process.hrtime.bigint();
-  const linkInputs = [objPath, ...(opts.extraObjects ?? [])];
-  const linkRes = linkWasmModule(linkInputs, unstrippedWasmPath, {
-    ...opts,
-    mode,
-    threading,
-  });
-  const splitRes = await splitWasmDebugInfo(unstrippedWasmPath, wasmPath, debugPath, opts);
-  const brotliRes = await writeWasmBrotliFile(wasmPath, brPath, { profile });
-  const linkEndNs = process.hrtime.bigint();
+  try {
+    codegenStartNs = process.hrtime.bigint();
+    compileRes = compileIrOrCToWasmObj(inputPath, objPath, {
+      ...opts,
+      mode,
+      pic: opts.pic ?? (mode === 'dylink'),
+      profile,
+      threading,
+    });
+    codegenEndNs = process.hrtime.bigint();
+
+    linkStartNs = process.hrtime.bigint();
+    const linkInputs = [objPath, ...(opts.extraObjects ?? [])];
+    linkRes = linkWasmModule(linkInputs, unstrippedWasmPath, {
+      ...opts,
+      mode,
+      threading,
+    });
+    splitRes = await splitWasmDebugInfo(unstrippedWasmPath, wasmPath, debugPath, opts);
+    brotliRes = await writeWasmBrotliFile(wasmPath, brPath, { profile });
+    linkEndNs = process.hrtime.bigint();
+  } catch (err) {
+    if (!keepIntermediates) {
+      await Promise.allSettled(createdIntermediates.map((p) => rm(p, { force: true })));
+    }
+    throw err;
+  }
+
+  if (!keepIntermediates) {
+    await rm(unstrippedWasmPath, { force: true }).catch(() => {});
+  }
 
   const stageTimingsNs = {
     mlirLlvmCodegenNs: codegenEndNs - codegenStartNs,
@@ -347,7 +409,7 @@ export async function buildWasmAotFromLlvmIr(llvmIrOrPath, outDir, opts = {}) {
     threading,
     timingsMs: buildTimingsMs(stageTimingsNs),
     triple: WASM32_WEB_TARGET.triple,
-    unstrippedWasmPath,
+    unstrippedWasmPath: keepIntermediates ? unstrippedWasmPath : null,
     wasmBytes: splitRes.strippedBytes,
     wasmPath: splitRes.strippedWasmPath,
     wasmSha256: splitRes.strippedSha256,
@@ -412,6 +474,7 @@ export async function compileTsToWasmAot(input, opts = {}) {
   const mode = opts.mode ?? 'main'; // 'main' | 'dylink'
   const threadingOpt = opts.webThreading ?? opts.threading ?? 'single'; // 'single' | 'shared' | 'auto'
   const profile = normalizeProfile(opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release'));
+  const aotProfile = opts.aotProfile ?? (profile === 'debug' ? 'dev-hotreload' : 'release-patchable');
   const emitOnlyFnIds = Array.isArray(opts.emitOnlyFnIds)
     ? opts.emitOnlyFnIds.map((s) => String(s).trim()).filter(Boolean)
     : (typeof opts.emitOnlyFnIds === 'string'
@@ -436,7 +499,7 @@ export async function compileTsToWasmAot(input, opts = {}) {
   });
 
   const hashTag = createHash('sha256')
-    .update(`wasm32:${mode}:${threadingOpt}:${profile}:${emitOnlyFnIds.join(',')}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
+    .update(`wasm32:${mode}:${threadingOpt}:${profile}:${aotProfile}:${emitOnlyFnIds.join(',')}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
     .slice(0, 12);
   const workDir = opts.outDir ?? path.join(resolveTempDir('tsfg-aot-wasm'), `${opts.tag ?? 'app'}_${hashTag}`);
@@ -452,17 +515,22 @@ export async function compileTsToWasmAot(input, opts = {}) {
     '--emit=llvm-ir',
     `--target=${WASM32_WEB_TARGET.triple}`,
     '--isa=simd128',
+    `--profile=${aotProfile}`,
     optArg,
     '--runtime-abi=tsfg_rt',
     `--out=${llPath}`,
     `--out-meta=${aotMetaPath}`,
   ];
+  if (profile === 'release' && mode === 'main' && opts.useHotCalls !== true) {
+    coreArgs.push('--direct-calls');
+  }
   if (emitOnlyFnIds.length > 0) coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
   runCoreIrUnified(compiled.hirJson, coreArgs, opts);
   const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));
   const codegenEndNs = process.hrtime.bigint();
 
   const variantsToBuild = threadingOpt === 'auto' ? ['single', 'shared'] : [normalizeThreadingMode(threadingOpt)];
+  const multiVariant = variantsToBuild.length > 1;
   const variants = {};
   let linkNs = 0n;
   for (const variant of variantsToBuild) {
@@ -470,12 +538,18 @@ export async function compileTsToWasmAot(input, opts = {}) {
     const extraObjs = variant === 'shared'
       ? (opts.sharedRuntimeObjects ?? opts.extraObjects ?? [])
       : (opts.singleRuntimeObjects ?? opts.extraObjects ?? []);
+    const outWasmPath = multiVariant ? deriveVariantOutputPath(opts.outWasmPath, variant) : opts.outWasmPath;
+    const outDebugPath = multiVariant ? deriveVariantOutputPath(opts.outDebugPath, variant) : opts.outDebugPath;
+    const outBrPath = multiVariant ? deriveVariantOutputPath(opts.outBrPath, variant) : opts.outBrPath;
     variants[variant] = await buildWasmAotFromLlvmIr(llPath, workDir, {
       ...opts,
       allowUndefined: opts.allowUndefined ?? (extraObjs.length === 0),
       extraObjects: extraObjs,
       isFile: true,
       mode,
+      outBrPath,
+      outDebugPath,
+      outWasmPath,
       profile,
       tag: `${baseName}.${variant}`,
       threading: variant,

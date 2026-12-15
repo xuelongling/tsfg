@@ -20,6 +20,8 @@ struct AotEntryEmitOptions {
   std::string targetTriple = "x86_64-pc-windows-msvc";
   int optLevel = 2;
   std::string defaultEntry = "main";
+  bool wasmPic = false;
+  bool wasmAtomics = false;
   std::vector<std::string> emitOnlyFnIds;
   std::vector<uint8_t> companionBytecode;
 };

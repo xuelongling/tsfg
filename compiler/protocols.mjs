@@ -20,7 +20,10 @@ import {
 
 const VALID_ROOT_KINDS = new Set(['derived_span', 'live_ref', 'nullable_ref', 'union_active_ref']);
 const VALID_TIER_ADAPTERS = new Set(['aot_to_vm_thunk', 'direct_c_abi', 'vm_trampoline', 'wasm_table_slot']);
+const VALID_CALLING_CONVENTIONS = new Set(['win64_c', 'sysv_c', 'wasm32_c']);
 const VALID_ARTIFACT_FORMATS = new Set(['coff-dll', 'coff-obj', 'elf-so', 'macho-dylib', 'wasm-dylink', 'wasm-module']);
+const WASM_ARTIFACT_FORMATS = new Set(['wasm-dylink', 'wasm-module']);
+const WASM_TIER_ADAPTERS = new Set(['aot_to_vm_thunk', 'vm_trampoline', 'wasm_table_slot']);
 const VALID_DIALECTS = new Set(['tsfg_core', 'tsfg_program', 'tsfg_query']);
 const VALID_RELOAD_PHASES = new Set(['begin', 'commit', 'rollback', 'stage', 'validate']);
 const VALID_MIGRATION_MODES = new Set(['explicit_transform', 'none', 'reset_state']);
@@ -279,8 +282,12 @@ export function emitNativePatch(spec) {
     const defaultCc = (spec.target?.target === 'wasm32-web' || spec.target?.pointerBits === 32)
       ? 'wasm32_c'
       : 'win64_c';
+    const abiCallConv = f.abiCallConv ?? defaultCc;
+    if (!VALID_CALLING_CONVENTIONS.has(abiCallConv)) {
+      throw new TypeError(`r04-patch-call-conv: invalid abiCallConv ${abiCallConv}`);
+    }
     return {
-      abiCallConv: f.abiCallConv ?? defaultCc,
+      abiCallConv,
       captureLayoutHash: f.captureLayoutHash,
       effectHash: f.effectHash,
       entrySymbol: f.entrySymbol,
@@ -329,15 +336,54 @@ export function validateNativePatch(bytes, liveState = null) {
   if (!VALID_ARTIFACT_FORMATS.has(payload.artifact?.format) || !DIGEST_RE.test(payload.artifact?.sha256)) {
     throw new TypeError('r04-patch-artifact: invalid artifact metadata');
   }
+  const targetObj = payload.target;
+  if (!targetObj || typeof targetObj.target !== 'string' || typeof targetObj.triple !== 'string') {
+    throw new TypeError('r04-patch-target: missing target descriptor');
+  }
+  const isWasmTarget = targetObj.target === 'wasm32-web';
+  if (isWasmTarget) {
+    if (targetObj.pointerBits !== 32 || !targetObj.triple.startsWith('wasm32')) {
+      throw new TypeError(`r04-patch-target: invalid wasm32-web target descriptor (${targetObj.triple}, ${targetObj.pointerBits})`);
+    }
+    if (!WASM_ARTIFACT_FORMATS.has(payload.artifact.format)) {
+      throw new TypeError(`r04-patch-target-format-mismatch: wasm32-web requires wasm-module or wasm-dylink, got ${payload.artifact.format}`);
+    }
+  } else {
+    if (targetObj.triple.startsWith('wasm32') || targetObj.pointerBits === 32) {
+      throw new TypeError(`r04-patch-target: non-wasm target ${targetObj.target} has 32-bit/wasm32 metadata`);
+    }
+    if (WASM_ARTIFACT_FORMATS.has(payload.artifact.format)) {
+      throw new TypeError(`r04-patch-target-format-mismatch: ${payload.artifact.format} requires target wasm32-web, got ${targetObj.target}`);
+    }
+  }
+  const ptrBytes = targetObj.pointerBits === 32 ? 4 : 8;
   for (const fn of payload.functions) {
+    if (!VALID_CALLING_CONVENTIONS.has(fn.abiCallConv)) {
+      throw new TypeError(`r04-patch-call-conv: invalid abiCallConv ${fn.abiCallConv}`);
+    }
     if (!VALID_TIER_ADAPTERS.has(fn.tierAdapter)) {
       throw new TypeError(`r04-patch-tier-adapter: ${fn.tierAdapter}`);
+    }
+    if (isWasmTarget) {
+      if (fn.abiCallConv !== 'wasm32_c') {
+        throw new TypeError(`r04-patch-target-call-conv-mismatch: wasm32-web requires wasm32_c, got ${fn.abiCallConv}`);
+      }
+      if (!WASM_TIER_ADAPTERS.has(fn.tierAdapter)) {
+        throw new TypeError(`r04-patch-target-tier-adapter-mismatch: ${fn.tierAdapter} is not valid for wasm32-web`);
+      }
+    } else {
+      if (fn.abiCallConv === 'wasm32_c') {
+        throw new TypeError(`r04-patch-target-call-conv-mismatch: wasm32_c requires target wasm32-web, got ${targetObj.target}`);
+      }
+      if (fn.tierAdapter === 'wasm_table_slot') {
+        throw new TypeError(`r04-patch-target-tier-adapter-mismatch: wasm_table_slot requires target wasm32-web, got ${targetObj.target}`);
+      }
     }
     for (const sp of fn.stackMap) {
       const seen = new Set();
       for (const r of sp.roots) {
         if (!VALID_ROOT_KINDS.has(r.kind)) throw new TypeError(`r04-patch-root-kind: ${r.kind}`);
-        if (r.slotOffset < 0 || r.slotOffset >= sp.frameSize || seen.has(r.slotOffset)) {
+        if (r.slotOffset < 0 || r.slotOffset + ptrBytes > sp.frameSize || seen.has(r.slotOffset)) {
           throw new TypeError(`r04-patch-root-slot: invalid or duplicate root slot ${r.slotOffset}`);
         }
         seen.add(r.slotOffset);
@@ -353,6 +399,19 @@ export function validateNativePatch(bytes, liveState = null) {
     }
     if (payload.staticSchemaHash !== liveState.staticSchemaHash) {
       throw new TypeError('r04-patch-static-schema-mismatch: use tsfg.module-reload for schema migration');
+    }
+    if (liveState.target !== undefined) {
+      const expectedTarget = typeof liveState.target === 'string' ? liveState.target : liveState.target?.target;
+      if (expectedTarget && payload.target.target !== expectedTarget) {
+        throw new TypeError(`r04-patch-target-mismatch: expected ${expectedTarget}, got ${payload.target.target}`);
+      }
+      const expectedTripleFromObj = typeof liveState.target === 'object' ? liveState.target?.triple : undefined;
+      if (expectedTripleFromObj && payload.target.triple !== expectedTripleFromObj) {
+        throw new TypeError(`r04-patch-triple-mismatch: expected ${expectedTripleFromObj}, got ${payload.target.triple}`);
+      }
+    }
+    if (liveState.triple && payload.target.triple !== liveState.triple) {
+      throw new TypeError(`r04-patch-triple-mismatch: expected ${liveState.triple}, got ${payload.target.triple}`);
     }
     for (const fn of payload.functions) {
       const cell = liveState.cells?.get?.(fn.functionId);

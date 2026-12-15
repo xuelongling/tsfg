@@ -1031,12 +1031,19 @@ bool emitNativeAotEntryObj(const HirProgram &prog, const AotEntryEmitOptions &op
   tOpts.NoSignedZerosFPMath = false;
 
   const char *cpu = isWasm32 ? kEntryCpuWasm32 : kEntryCpuBaseline;
-  const char *features = isWasm32 ? kEntryFeaturesWasm32 : kEntryFeaturesV2;
+  std::string featuresStr = isWasm32 ? std::string(kEntryFeaturesWasm32) : std::string(kEntryFeaturesV2);
+  if (isWasm32 && opts.wasmAtomics) {
+    featuresStr += ",+atomics";
+  }
+  const char *features = featuresStr.c_str();
   auto cgOpt = (opts.optLevel >= 2) ? llvm::CodeGenOptLevel::Default : llvm::CodeGenOptLevel::None;
   std::unique_ptr<llvm::TargetMachine> tm(
       isWasm32
-          ? targetInfo->createTargetMachine(triple, cpu, features, tOpts, llvm::Reloc::Static, std::nullopt, cgOpt)
-          : targetInfo->createTargetMachine(triple, cpu, features, tOpts, llvm::Reloc::PIC_, llvm::CodeModel::Small, cgOpt));
+          ? targetInfo->createTargetMachine(triple, cpu, features, tOpts,
+                                            opts.wasmPic ? llvm::Reloc::PIC_ : llvm::Reloc::Static,
+                                            std::nullopt, cgOpt)
+          : targetInfo->createTargetMachine(triple, cpu, features, tOpts,
+                                            llvm::Reloc::PIC_, llvm::CodeModel::Small, cgOpt));
   if (!tm) {
     errorOut = "[aot-entry-tm] failed to create TargetMachine for " + normTriple;
     return false;

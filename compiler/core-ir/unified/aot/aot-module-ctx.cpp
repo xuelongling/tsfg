@@ -433,7 +433,6 @@ MlirModuleBuilder::MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &
       usizeTy(isWasm32 ? i32Ty : i64Ty),
       tsfgValTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i16Ty, i16Ty, i32Ty, i64Ty})),
       shadowFrameTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i64Ty, i32Ty, i32Ty, ptrTy, usizeTy, ptrTy})),
-      rootFrameHeaderTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i32Ty, i32Ty})),
       sysvPairTy(mlir::LLVM::LLVMStructType::getLiteral(&c, {i64Ty, i64Ty})) {
   totalGlobals = static_cast<uint32_t>(prog.globals.size());
   for (const auto &g : prog.globals) {

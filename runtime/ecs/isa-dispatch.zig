@@ -162,6 +162,14 @@ pub fn resolveKernelSymbolForIsa(
         const ptr = lookupExact(allocator, lib, requested_sym) orelse return null;
         return .{ .ptr = ptr, .isa = .x86_64_v2, .used_fallback = false };
     }
+    if (std.mem.endsWith(u8, requested_sym, "_simd128")) {
+        if (tier == .wasm_simd128) {
+            if (lookupExact(allocator, lib, requested_sym)) |ptr| {
+                return .{ .ptr = ptr, .isa = .wasm_simd128, .used_fallback = false };
+            }
+        }
+        return null;
+    }
     if (std.mem.endsWith(u8, requested_sym, "_avx2")) {
         if (tier == .avx2) {
             if (lookupExact(allocator, lib, requested_sym)) |ptr| {
@@ -169,8 +177,9 @@ pub fn resolveKernelSymbolForIsa(
             }
         }
         const stem = requested_sym[0 .. requested_sym.len - 5];
-        if (lookupSuffixed(allocator, lib, stem, "_v2")) |ptr| {
-            return .{ .ptr = ptr, .isa = .x86_64_v2, .used_fallback = true };
+        const fallback_tier: IsaTier = if (tier == .wasm_simd128) .wasm_simd128 else .x86_64_v2;
+        if (lookupSuffixed(allocator, lib, stem, fallback_tier.symbolSuffix())) |ptr| {
+            return .{ .ptr = ptr, .isa = fallback_tier, .used_fallback = true };
         }
         return null;
     }
@@ -183,14 +192,14 @@ pub fn resolveKernelSymbolForIsa(
             return .{ .ptr = ptr, .isa = .x86_64_v2, .used_fallback = true };
         }
     } else {
-        if (lookupSuffixed(allocator, lib, requested_sym, "_v2")) |ptr| {
-            return .{ .ptr = ptr, .isa = .x86_64_v2, .used_fallback = false };
+        if (lookupSuffixed(allocator, lib, requested_sym, tier.symbolSuffix())) |ptr| {
+            return .{ .ptr = ptr, .isa = tier, .used_fallback = false };
         }
     }
 
     // Legacy single-ISA symbol fallback (e.g. `tsfg_chunk_integrate_f32_vec4`).
     const exact = lookupExact(allocator, lib, requested_sym) orelse return null;
-    return .{ .ptr = exact, .isa = .x86_64_v2, .used_fallback = false };
+    return .{ .ptr = exact, .isa = if (tier == .wasm_simd128) .wasm_simd128 else .x86_64_v2, .used_fallback = false };
 }
 
 /// Resolve a dual-ISA or legacy kernel symbol using the runtime active ISA (`activeIsa()`).

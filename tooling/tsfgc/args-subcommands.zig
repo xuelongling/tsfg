@@ -17,14 +17,20 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
     var i: usize = 2;
     while (i < raw_args.len) : (i += 1) {
         const a = raw_args[i];
-        if (std.mem.eql(u8, a, "--target")) {
-            switch (try args.requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.target = v;
+        if (std.mem.eql(u8, a, "--target") or std.mem.startsWith(u8, a, "--target=")) {
+            const raw_target: []const u8 = if (std.mem.startsWith(u8, a, "--target="))
+                a[9..]
+            else switch (try args.requireVal(arena, "aot", raw_args, i)) {
+                .val => |v| blk: {
                     i += 1;
+                    break :blk v;
                 },
                 .err => |e| return .{ .usage_error = e },
+            };
+            if (!args.isValidTarget(raw_target)) {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, or wasm32-web)", .{raw_target}) };
             }
+            opts.target = raw_target;
         } else if (std.mem.eql(u8, a, "--web-threading") or std.mem.startsWith(u8, a, "--web-threading=")) {
             const raw_wt: []const u8 = if (std.mem.startsWith(u8, a, "--web-threading="))
                 a[16..]
@@ -56,14 +62,20 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 },
                 .err => |e| return .{ .usage_error = e },
             }
-        } else if (std.mem.eql(u8, a, "--mode")) {
-            switch (try args.requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.mode = v;
+        } else if (std.mem.eql(u8, a, "--mode") or std.mem.startsWith(u8, a, "--mode=")) {
+            const raw_mode: []const u8 = if (std.mem.startsWith(u8, a, "--mode="))
+                a[7..]
+            else switch (try args.requireVal(arena, "aot", raw_args, i)) {
+                .val => |v| blk: {
                     i += 1;
+                    break :blk v;
                 },
                 .err => |e| return .{ .usage_error = e },
+            };
+            if (!args.isValidAotModeToken(raw_mode)) {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --mode '{s}' (expected exe, dll, so, hot-dll, hot-so, wasm, hot-wasm, or obj)", .{raw_mode}) };
             }
+            opts.mode = raw_mode;
         } else if (std.mem.eql(u8, a, "--emit") or std.mem.startsWith(u8, a, "--emit=")) {
             const raw_emit: []const u8 = if (std.mem.startsWith(u8, a, "--emit="))
                 a[7..]
@@ -158,6 +170,9 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
     }
     if (explicit_web_threading and !std.mem.eql(u8, opts.target, "wasm32-web")) {
         return .{ .usage_error = "tsfgc aot usage: --web-threading is only valid for --target wasm32-web" };
+    }
+    if (opts.run and std.mem.eql(u8, opts.target, "wasm32-web")) {
+        return .{ .usage_error = "tsfgc aot usage: --run is not supported for --target wasm32-web" };
     }
     if (opts.fast_dev) {
         if (explicit_profile and (std.mem.eql(u8, opts.profile, "release") or

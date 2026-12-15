@@ -616,8 +616,9 @@ bool FnLowerer::build() {
     nextFrameSlot = fixedSlots;
 
     // Compact zero-init loop over all `frameSlotCount` packed TsfgVal slots.
-    auto initIdxPtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i64Ty, mb.cI32(1), 8);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI64(0), initIdxPtr);
+    const unsigned usizeAlign = mb.isWasm32 ? 4u : 8u;
+    auto initIdxPtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.usizeTy, mb.cI32(1), usizeAlign);
+    mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cUsize(0), initIdxPtr);
     shadowFramePtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, mb.cI32(1), 8);
     curLineAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
     curColAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
@@ -634,15 +635,15 @@ bool FnLowerer::build() {
     mlir::cf::BranchOp::create(mb.b, loc(), zeroHdr);
 
     mb.b.setInsertionPointToStart(zeroHdr);
-    auto zi = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, initIdxPtr);
-    auto zCont = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, zi, mb.cI64(frameSlotCount));
+    auto zi = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.usizeTy, initIdxPtr);
+    auto zCont = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, zi, mb.cUsize(frameSlotCount));
     mlir::cf::CondBranchOp::create(mb.b, loc(), zCont, zeroBody, zeroDone);
 
     mb.b.setInsertionPointToStart(zeroBody);
     auto zSlotPtr = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, frameMemPtr,
                                               llvm::ArrayRef<mlir::LLVM::GEPArg>{zi.getResult()});
     mb.storeTsfgVal(zSlotPtr, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
-    auto zNext = mlir::arith::AddIOp::create(mb.b, loc(), zi, mb.cI64(1));
+    auto zNext = mlir::arith::AddIOp::create(mb.b, loc(), zi, mb.cUsize(1));
     mlir::LLVM::StoreOp::create(mb.b, loc(), zNext, initIdxPtr);
     mlir::cf::BranchOp::create(mb.b, loc(), zeroHdr);
 

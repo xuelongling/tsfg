@@ -28,6 +28,8 @@ pub const AotArtifact = struct {
     obj_path: []u8,
     pdb_path: ?[]u8 = null,
     debug_symbols_path: ?[]u8 = null,
+    shared_out_path: ?[]u8 = null,
+    shared_debug_symbols_path: ?[]u8 = null,
     bytecode: []u8 = &.{},
     tmeta: []u8 = &.{},
     aot_meta: []u8 = &.{},
@@ -43,6 +45,8 @@ pub const AotArtifact = struct {
         self.allocator.free(self.obj_path);
         if (self.pdb_path) |p| self.allocator.free(p);
         if (self.debug_symbols_path) |p| self.allocator.free(p);
+        if (self.shared_out_path) |p| self.allocator.free(p);
+        if (self.shared_debug_symbols_path) |p| self.allocator.free(p);
         if (self.bytecode.len > 0) self.allocator.free(self.bytecode);
         if (self.tmeta.len > 0) self.allocator.free(self.tmeta);
         if (self.aot_meta.len > 0) self.allocator.free(self.aot_meta);
@@ -107,13 +111,40 @@ pub fn aotOutputExt(target: []const u8, mode: []const u8) []const u8 {
     return if (is_linux_target) "" else "exe";
 }
 
-pub fn buildCoreIrEmitFlags(
+pub fn deriveWebVariantPathAlloc(
+    allocator: std.mem.Allocator,
+    base_path: []const u8,
+    variant: []const u8,
+) ![]u8 {
+    const suffix_dot = try std.fmt.allocPrint(allocator, ".{s}", .{variant});
+    defer allocator.free(suffix_dot);
+    if (std.mem.endsWith(u8, base_path, ".patch.wasm")) {
+        const stem = base_path[0 .. base_path.len - ".patch.wasm".len];
+        if (std.mem.endsWith(u8, stem, suffix_dot)) return allocator.dupe(u8, base_path);
+        return std.fmt.allocPrint(allocator, "{s}.{s}.patch.wasm", .{ stem, variant });
+    }
+    if (std.mem.endsWith(u8, base_path, ".wasm")) {
+        const stem = base_path[0 .. base_path.len - ".wasm".len];
+        if (std.mem.endsWith(u8, stem, suffix_dot)) return allocator.dupe(u8, base_path);
+        return std.fmt.allocPrint(allocator, "{s}.{s}.wasm", .{ stem, variant });
+    }
+    if (std.mem.endsWith(u8, base_path, ".o")) {
+        const stem = base_path[0 .. base_path.len - ".o".len];
+        if (std.mem.endsWith(u8, stem, suffix_dot)) return allocator.dupe(u8, base_path);
+        return std.fmt.allocPrint(allocator, "{s}.{s}.o", .{ stem, variant });
+    }
+    if (std.mem.endsWith(u8, base_path, suffix_dot)) return allocator.dupe(u8, base_path);
+    return std.fmt.allocPrint(allocator, "{s}.{s}", .{ base_path, variant });
+}
+
+pub fn buildCoreIrEmitFlagsWithThreading(
     target: []const u8,
     mode: []const u8,
     profile: []const u8,
     fast_dev: bool,
     isa: ?[]const u8,
     emit_also_bytecode: bool,
+    web_threading: []const u8,
 ) u32 {
     const is_wasm_target = std.mem.eql(u8, target, WASM32_WEB_TARGET);
     const eff_mode = effectiveAotMode(target, mode);
@@ -132,12 +163,26 @@ pub fn buildCoreIrEmitFlags(
             emit_flags |= core_mod.EmitFlags.AOT_ENTRY_DLL;
         }
     }
-    if (!is_wasm_target) {
+    if (is_wasm_target) {
+        if (is_hot) emit_flags |= core_mod.EmitFlags.WASM_PIC;
+        if (std.mem.eql(u8, web_threading, "shared")) emit_flags |= core_mod.EmitFlags.WASM_ATOMICS;
+    } else {
         if (isa) |isa_s| {
             if (std.mem.eql(u8, isa_s, "avx2")) emit_flags |= core_mod.EmitFlags.ISA_AVX2;
         }
     }
     return emit_flags;
+}
+
+pub fn buildCoreIrEmitFlags(
+    target: []const u8,
+    mode: []const u8,
+    profile: []const u8,
+    fast_dev: bool,
+    isa: ?[]const u8,
+    emit_also_bytecode: bool,
+) u32 {
+    return buildCoreIrEmitFlagsWithThreading(target, mode, profile, fast_dev, isa, emit_also_bytecode, "single");
 }
 
 pub const LinkCoreOutputParams = struct {
@@ -174,6 +219,7 @@ pub fn linkAotFromCoreOutput(
     const is_obj_only = std.mem.eql(u8, eff_mode, "obj");
     const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so") or std.mem.eql(u8, eff_mode, "hot-wasm");
     const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
+    const eff_web_variant: []const u8 = if (std.mem.eql(u8, params.web_threading, "shared")) "shared" else "single";
 
     if (core_out.status != 0 or core_out.aot_obj.len == 0) {
         try ju.writeStderr(io, if (core_out.error_utf8.len > 0) core_out.error_utf8 else "tsfgc aot: core-ir object emission failed");
@@ -202,6 +248,8 @@ pub fn linkAotFromCoreOutput(
     const obj_ext = if (is_linux_target or is_wasm_target) "o" else "obj";
     const ir_obj_path = if (is_obj_only and params.out_path != null)
         try ju.resolvePathAlloc(allocator, io, params.out_path.?)
+    else if (is_wasm_target)
+        try std.fmt.allocPrint(allocator, "{s}/{s}_{s}_ir.{s}", .{ work_dir, stem, eff_web_variant, obj_ext })
     else
         try std.fmt.allocPrint(allocator, "{s}/{s}_ir.{s}", .{ work_dir, stem, obj_ext });
     errdefer allocator.free(ir_obj_path);
@@ -241,7 +289,10 @@ pub fn linkAotFromCoreOutput(
         allocator.free(ep);
     };
     if (core_out.aot_entry_obj.len > 0) {
-        const ep = try std.fmt.allocPrint(allocator, "{s}/{s}_entry.{s}", .{ work_dir, stem, obj_ext });
+        const ep = if (is_wasm_target)
+            try std.fmt.allocPrint(allocator, "{s}/{s}_{s}_entry.{s}", .{ work_dir, stem, eff_web_variant, obj_ext })
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}_entry.{s}", .{ work_dir, stem, obj_ext });
         errdefer allocator.free(ep);
         try ju.writeFileBytes(io, ep, core_out.aot_entry_obj);
         entry_obj_path = ep;
@@ -254,9 +305,9 @@ pub fn linkAotFromCoreOutput(
         try ju.resolvePathAlloc(allocator, io, op)
     else if (is_wasm_target)
         if (is_hot)
-            try std.fmt.allocPrint(allocator, "{s}/{s}.patch.wasm", .{ work_dir, stem })
+            try std.fmt.allocPrint(allocator, "{s}/{s}.{s}.patch.wasm", .{ work_dir, stem, eff_web_variant })
         else
-            try std.fmt.allocPrint(allocator, "{s}/{s}.wasm", .{ work_dir, stem })
+            try std.fmt.allocPrint(allocator, "{s}/{s}.{s}.wasm", .{ work_dir, stem, eff_web_variant })
     else if (is_linux_target)
         if (is_shared)
             try std.fmt.allocPrint(allocator, "{s}/lib{s}.so", .{ work_dir, stem })
@@ -289,7 +340,7 @@ pub fn linkAotFromCoreOutput(
             out_path,
             debug_symbols_path,
             is_hot,
-            params.web_threading,
+            eff_web_variant,
         );
         if (debug_symbols_path) |dp| {
             if (!ju.fileExists(io, dp)) {
@@ -363,6 +414,8 @@ pub fn compileAotArtifact(
 ) !AotArtifact {
     const t_total = std.Io.Timestamp.now(io, .awake);
     const triple = targetToTriple(params.target);
+    const is_wasm_target = std.mem.eql(u8, params.target, WASM32_WEB_TARGET);
+    const is_wasm_auto = is_wasm_target and std.mem.eql(u8, params.web_threading, "auto");
 
     // 1. Frontend -> HIR (TSFGHIR2 or JSON), pipelining Core IR library load behind frontend boot
     var abs_ts: ?[]u8 = null;
@@ -413,13 +466,15 @@ pub fn compileAotArtifact(
     }
 
     // 2. Core IR -> memory .obj (+ native entry .obj + optional .tbc/.tmeta in ONE single pass)
-    const emit_flags = buildCoreIrEmitFlags(
+    const primary_threading = if (is_wasm_auto) "single" else params.web_threading;
+    const emit_flags = buildCoreIrEmitFlagsWithThreading(
         params.target,
         params.mode,
         params.profile,
         params.fast_dev,
         params.isa,
         params.emit_also_bytecode,
+        primary_threading,
     );
 
     var only_buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -441,6 +496,14 @@ pub fn compileAotArtifact(
     }
     const only_joined: ?[]const u8 = if (only_buf.items.len > 0) only_buf.items else null;
 
+    var primary_out_opt: ?[]u8 = null;
+    defer if (primary_out_opt) |p| allocator.free(p);
+    if (is_wasm_auto) {
+        if (params.out_path) |op| {
+            primary_out_opt = try deriveWebVariantPathAlloc(allocator, op, "single");
+        }
+    }
+
     const t_cg = std.Io.Timestamp.now(io, .awake);
     var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
         .emit_flags = emit_flags,
@@ -454,12 +517,12 @@ pub fn compileAotArtifact(
 
     var art = try linkAotFromCoreOutput(allocator, io, sdk, &core_out, .{
         .target = params.target,
-        .web_threading = params.web_threading,
+        .web_threading = primary_threading,
         .mode = params.mode,
         .profile = params.profile,
         .fast_dev = params.fast_dev,
         .emit_pdb = params.emit_pdb,
-        .out_path = params.out_path,
+        .out_path = if (is_wasm_auto) primary_out_opt else params.out_path,
         .out_dir = params.out_dir,
         .tag = params.tag,
         .source_hint = abs_ts orelse params.virtual_path,
@@ -467,6 +530,59 @@ pub fn compileAotArtifact(
         .hir_core_ir_ns = fe_res.hir_compile_ns,
         .mlir_llvm_codegen_ns = codegen_ns,
     });
+    errdefer art.deinit();
+
+    if (is_wasm_auto) {
+        const shared_emit_flags = buildCoreIrEmitFlagsWithThreading(
+            params.target,
+            params.mode,
+            params.profile,
+            params.fast_dev,
+            params.isa,
+            false,
+            "shared",
+        );
+        const t_cg_shared = std.Io.Timestamp.now(io, .awake);
+        var shared_core = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
+            .emit_flags = shared_emit_flags,
+            .bytecode_version = 3,
+            .target_triple = triple,
+            .entry_export_name = params.entry,
+            .emit_only_fn_ids = only_joined,
+        });
+        defer shared_core.deinit();
+        const shared_cg_ns = ju.elapsedNs(t_cg_shared, io);
+
+        const shared_out_opt: ?[]u8 = if (params.out_path) |op|
+            try deriveWebVariantPathAlloc(allocator, op, "shared")
+        else
+            null;
+        defer if (shared_out_opt) |p| allocator.free(p);
+
+        const shared_out_dir = params.out_dir orelse std.fs.path.dirname(art.out_path);
+        var shared_art = try linkAotFromCoreOutput(allocator, io, sdk, &shared_core, .{
+            .target = params.target,
+            .web_threading = "shared",
+            .mode = params.mode,
+            .profile = params.profile,
+            .fast_dev = params.fast_dev,
+            .emit_pdb = params.emit_pdb,
+            .out_path = shared_out_opt,
+            .out_dir = shared_out_dir,
+            .tag = params.tag,
+            .source_hint = abs_ts orelse params.virtual_path,
+            .mlir_llvm_codegen_ns = shared_cg_ns,
+        });
+        defer shared_art.deinit();
+
+        art.shared_out_path = try allocator.dupe(u8, shared_art.out_path);
+        if (shared_art.debug_symbols_path) |sdp| {
+            art.shared_debug_symbols_path = try allocator.dupe(u8, sdp);
+        }
+        art.timings.mlir_llvm_codegen_ns +|= shared_cg_ns;
+        art.timings.lld_link_ns +|= shared_art.timings.lld_link_ns;
+    }
+
     art.timings.total_ns = ju.elapsedNs(t_total, io);
     return art;
 }
@@ -486,8 +602,12 @@ fn linkWasm32(
     defer allocator.free(wasm_ld);
 
     const is_shared_mem = std.mem.eql(u8, web_threading, "shared");
-    const rt_lib = if (is_hot) null else try sdk.resolveRuntimeStaticLibAlloc(WASM32_WEB_TARGET);
+    const rt_lib = if (is_hot) null else try sdk.resolveRuntimeStaticLibAlloc(WASM32_WEB_TARGET, web_threading);
     defer if (rt_lib) |p| allocator.free(p);
+    if (!is_hot and rt_lib == null) {
+        try ju.writeStderr(io, "tsfgc aot: libtsfg_runtime.a for wasm32-web not found in SDK lib/ or TSFG_BUILD_ROOT\n");
+        return error.RuntimeLibNotFound;
+    }
 
     const raw_wasm_path = if (debug_symbols_path != null)
         try std.fmt.allocPrint(allocator, "{s}.raw.tmp", .{out_path})
@@ -522,6 +642,7 @@ fn linkWasm32(
             "--export-dynamic",
             "--export-table",
             "--growable-table",
+            "--export=__stack_pointer",
             "--gc-sections",
             "--initial-memory=2097152",
         });
@@ -531,6 +652,9 @@ fn linkWasm32(
                 "--export-memory",
                 "--shared-memory",
                 "--max-memory=67108864",
+                "--export-if-defined=__tls_size",
+                "--export-if-defined=__tls_align",
+                "--export-if-defined=__wasm_init_tls",
             });
         }
     }
@@ -596,7 +720,7 @@ fn linkWindowsPe(
     };
     defer win_sdk.deinit(allocator);
 
-    const rt_lib = if (is_hot) null else try sdk.resolveRuntimeStaticLibAlloc("windows-x86_64-msvc");
+    const rt_lib = if (is_hot) null else try sdk.resolveRuntimeStaticLibAlloc("windows-x86_64-msvc", null);
     defer if (rt_lib) |p| allocator.free(p);
     if (!is_hot and rt_lib == null) {
         try ju.writeStderr(io, "tsfgc aot: tsfg_runtime.lib not found in SDK lib/ or TSFG_BUILD_ROOT\n");
@@ -669,7 +793,7 @@ fn linkLinuxElf(
     fast_dev: bool,
     profile: []const u8,
 ) !void {
-    const rt_lib = if (is_hot) null else try sdk.resolveRuntimeStaticLibAlloc("linux-x86_64-gnu");
+    const rt_lib = if (is_hot) null else try sdk.resolveRuntimeStaticLibAlloc("linux-x86_64-gnu", null);
     defer if (rt_lib) |p| allocator.free(p);
 
     // For `hot-so` (calls host via TsfgHostApi table; libc/libm resolved dynamically by host),
@@ -900,6 +1024,11 @@ pub fn runAotCommand(
         return 2;
     };
 
+    if (opts.run and std.mem.eql(u8, opts.target, WASM32_WEB_TARGET)) {
+        try ju.writeStderr(io, "tsfgc aot usage: --run is not supported for --target wasm32-web\n");
+        return 2;
+    }
+
     const abs_input = try ju.resolvePathAlloc(allocator, io, opts.ts_file);
     defer allocator.free(abs_input);
     if (!ju.fileExists(io, abs_input)) {
@@ -1048,6 +1177,14 @@ pub fn runAotCommand(
     if (art.debug_symbols_path) |dp| {
         try out.appendSlice(allocator, ",\"debugSymbolsPath\":");
         try ju.appendJsonString(&out, allocator, dp);
+    }
+    if (art.shared_out_path) |sp| {
+        try out.appendSlice(allocator, ",\"sharedOutPath\":");
+        try ju.appendJsonString(&out, allocator, sp);
+    }
+    if (art.shared_debug_symbols_path) |sdp| {
+        try out.appendSlice(allocator, ",\"sharedDebugSymbolsPath\":");
+        try ju.appendJsonString(&out, allocator, sdp);
     }
     if (bc_path) |bp| {
         try out.appendSlice(allocator, ",\"bytecodePath\":");

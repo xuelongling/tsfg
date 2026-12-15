@@ -23,6 +23,7 @@ pub const ProtocolError = id.EnvelopeError || error{
     CaptureLayoutMismatch,
     InvalidTierAdapter,
     InvalidArtifactFormat,
+    UnsupportedCallingConvention,
     InvalidRootKind,
     InvalidRootSlot,
     DuplicateRootSlot,
@@ -292,13 +293,28 @@ pub fn validateNativePatch(allocator: std.mem.Allocator, bytes: []const u8, live
     if (!inAllowList(&VALID_ARTIFACT_FORMATS, p.artifact.format)) {
         return error.InvalidArtifactFormat;
     }
+    const is_wasm_target = std.mem.eql(u8, p.target.target, id.WASM32_WEB_TARGET);
+    const is_wasm_format = std.mem.eql(u8, p.artifact.format, "wasm-dylink") or
+        std.mem.eql(u8, p.artifact.format, "wasm-module");
+    if (is_wasm_target != is_wasm_format) {
+        return error.InvalidArtifactFormat;
+    }
     if (!id.isValidDigest(p.abiHash) or !id.isValidDigest(p.staticSchemaHash) or !id.isValidDigest(p.artifact.sha256)) {
         return error.InvalidDigest;
     }
 
+    const ptr_bytes: i64 = @intCast(p.target.pointerBits / 8);
     for (p.functions) |f| {
         if (!inAllowList(&VALID_TIER_ADAPTERS, f.tierAdapter)) {
             return error.InvalidTierAdapter;
+        }
+        const is_wasm_cc = std.mem.eql(u8, f.abiCallConv, "wasm32_c");
+        if (is_wasm_target) {
+            if (!is_wasm_cc) return error.UnsupportedCallingConvention;
+        } else {
+            if (!std.mem.eql(u8, f.abiCallConv, "win64_c") and !std.mem.eql(u8, f.abiCallConv, "sysv_c")) {
+                return error.UnsupportedCallingConvention;
+            }
         }
         if (!id.isValidDigest(f.functionId) or !id.isValidDigest(f.signatureHash) or
             !id.isValidDigest(f.effectHash) or !id.isValidDigest(f.captureLayoutHash))
@@ -309,7 +325,9 @@ pub fn validateNativePatch(allocator: std.mem.Allocator, bytes: []const u8, live
             if (sp.frameSize < 0) return error.InvalidRootSlot;
             for (sp.roots, 0..) |r, ri| {
                 if (!isValidRootKind(r.kind)) return error.InvalidRootKind;
-                if (r.slotOffset < 0 or r.slotOffset >= sp.frameSize) return error.InvalidRootSlot;
+                if (r.slotOffset < 0 or (@as(i64, r.slotOffset) + ptr_bytes) > @as(i64, sp.frameSize)) {
+                    return error.InvalidRootSlot;
+                }
                 for (sp.roots[0..ri]) |prev| {
                     if (prev.slotOffset == r.slotOffset) return error.DuplicateRootSlot;
                 }
@@ -472,4 +490,55 @@ test "protocols v1.2.0 allow-lists accept elf-so, macho-dylib, wasm-module, wasm
         try std.testing.expect(inAllowList(&VALID_SERVICE_OPERATIONS, op));
     }
     try std.testing.expect(!inAllowList(&VALID_SERVICE_OPERATIONS, "drop_database"));
+}
+
+test "validateNativePatch enforces wasm32-web format/callconv cross-checks and full pointer-width slot bounds" {
+    const alloc = std.testing.allocator;
+    const d = id.sha256Parts(&.{"native-patch-test"});
+    const buildEnvelope = struct {
+        fn make(a: std.mem.Allocator, payload: []const u8) ![]u8 {
+            const ph = id.payloadHash("tsfg.native-patch", "1", payload);
+            const env_json = try std.json.Stringify.valueAlloc(a, id.RawEnvelope{
+                .family = "tsfg.native-patch",
+                .payload = payload,
+                .payloadHash = &ph,
+                .schemaHash = id.SCHEMA_NATIVE_PATCH,
+                .version = 1,
+            }, .{});
+            defer a.free(env_json);
+            return std.fmt.allocPrint(a, "{s}\n", .{env_json});
+        }
+    }.make;
+
+    // 1. Valid wasm32-web patch (`wasm-dylink` + `wasm32_c` + slotOffset=12 + 4 <= frameSize=16)
+    const ok_p = try std.fmt.allocPrint(
+        alloc,
+        "{{\"abiHash\":\"{s}\",\"artifact\":{{\"byteSize\":64,\"format\":\"wasm-dylink\",\"sha256\":\"{s}\"}},\"codeVersion\":1,\"epoch\":1,\"forbidDataMigration\":true,\"functions\":[{{\"abiCallConv\":\"wasm32_c\",\"captureLayoutHash\":\"{s}\",\"effectHash\":\"{s}\",\"entrySymbol\":\"f\",\"functionId\":\"{s}\",\"signatureHash\":\"{s}\",\"stackMap\":[{{\"frameSize\":16,\"pcOffset\":0,\"roots\":[{{\"kind\":\"live_ref\",\"slotOffset\":12,\"tagOffset\":-1}}]}}],\"tierAdapter\":\"direct_c_abi\"}}],\"moduleId\":\"{s}\",\"patchId\":\"{s}\",\"staticSchemaHash\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":32,\"target\":\"wasm32-web\",\"triple\":\"wasm32-unknown-unknown\"}}}}",
+        .{ d, d, d, d, d, d, d, d, d, id.WASM32_WEB_DATALAYOUT },
+    );
+    defer alloc.free(ok_p);
+    const ok_env = try buildEnvelope(alloc, ok_p);
+    defer alloc.free(ok_env);
+    try validateNativePatch(alloc, ok_env, null);
+
+    // 2. wasm32-web with coff-dll MUST fail InvalidArtifactFormat
+    const bad_fmt_p = try std.mem.replaceOwned(u8, alloc, ok_p, "\"wasm-dylink\"", "\"coff-dll\"");
+    defer alloc.free(bad_fmt_p);
+    const bad_fmt_env = try buildEnvelope(alloc, bad_fmt_p);
+    defer alloc.free(bad_fmt_env);
+    try std.testing.expectError(error.InvalidArtifactFormat, validateNativePatch(alloc, bad_fmt_env, null));
+
+    // 3. wasm32-web with win64_c MUST fail UnsupportedCallingConvention
+    const bad_cc_p = try std.mem.replaceOwned(u8, alloc, ok_p, "\"wasm32_c\"", "\"win64_c\"");
+    defer alloc.free(bad_cc_p);
+    const bad_cc_env = try buildEnvelope(alloc, bad_cc_p);
+    defer alloc.free(bad_cc_env);
+    try std.testing.expectError(error.UnsupportedCallingConvention, validateNativePatch(alloc, bad_cc_env, null));
+
+    // 4. Root slot overflowing frameSize (`slotOffset=14 + 4 = 18 > 16`) MUST fail InvalidRootSlot
+    const bad_slot_p = try std.mem.replaceOwned(u8, alloc, ok_p, "\"slotOffset\":12", "\"slotOffset\":14");
+    defer alloc.free(bad_slot_p);
+    const bad_slot_env = try buildEnvelope(alloc, bad_slot_p);
+    defer alloc.free(bad_slot_env);
+    try std.testing.expectError(error.InvalidRootSlot, validateNativePatch(alloc, bad_slot_env, null));
 }

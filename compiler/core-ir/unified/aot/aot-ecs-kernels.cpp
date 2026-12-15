@@ -143,11 +143,11 @@ struct EcsSoaLowerCtx {
     if (srcF && dstF) {
       if (v->getType()->getPrimitiveSizeInBits() == dstTy->getPrimitiveSizeInBits()) return v;
       if (v->getType()->getPrimitiveSizeInBits() < dstTy->getPrimitiveSizeInBits()) {
-        return ir.CreateFPExt(v, dstTy);
+        return canonicalizeNanIfWasm(ir.CreateFPExt(v, dstTy));
       }
       // Checked f64->f32 must trap on finite overflow to +/-Inf; bail out to standard lowering.
       if (isChecked) return nullptr;
-      return ir.CreateFPTrunc(v, dstTy);
+      return canonicalizeNanIfWasm(ir.CreateFPTrunc(v, dstTy));
     }
     if (!srcF && dstF) {
       return isUnsignedScalarType(fromTy) ? ir.CreateUIToFP(v, dstTy) : ir.CreateSIToFP(v, dstTy);
@@ -326,7 +326,8 @@ struct EcsSoaLowerCtx {
       if (!lowerExpr(e->left.get(), lv, lTy)) return false;
       if (e->op == "+") { valOut = lv; tyOut = lTy; return true; }
       if (e->op == "-") {
-        valOut = lv->getType()->isFloatingPointTy() ? ir.CreateFNeg(lv) : ir.CreateNeg(lv);
+        valOut = lv->getType()->isFloatingPointTy() ? canonicalizeNanIfWasm(ir.CreateFNeg(lv))
+                                                    : ir.CreateNeg(lv);
         tyOut = lTy;
         return true;
       }
@@ -667,7 +668,9 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     const bool isO0 = (opts.optLevel == 0);
     if (isWasm32) {
       // Single-ISA +simd128,-relaxed-simd kernel on wasm32 — no x86 _v2/_avx2 CPUID dispatch!
-      stampStrictIsaAttrs(*primaryFn, kIsaCpuWasm32, kIsaFeaturesWasm32, isO0);
+      std::string wasmFeatures(kIsaFeaturesWasm32);
+      if (opts.wasmAtomics) wasmFeatures += ",+atomics";
+      stampStrictIsaAttrs(*primaryFn, kIsaCpuWasm32, wasmFeatures.c_str(), isO0);
       outKernels.push_back({
           fn.name,
           fn.id,

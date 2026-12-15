@@ -91,6 +91,7 @@ pub const TsfgModule = struct {
     kind: TsfgModuleKind = .vm_bytecode,
     engine: *TsfgEngine,
     init_done: bool = false,
+    stable_mod_id: u32 = 0,
     cross_tier_mod_id: u32 = 0,
     companion_cross_tier_mod_id: u32 = 0,
     global_block_idx: u32 = 0,
@@ -451,6 +452,7 @@ fn loadModuleExImpl(
         .kind = .vm_bytecode,
         .engine = eng,
         .init_done = false,
+        .stable_mod_id = reg.module_id,
         .cross_tier_mod_id = reg.module_id,
         .global_block_idx = reg.global_block.block_idx,
         .mod = mod_ptr,
@@ -612,6 +614,10 @@ pub fn loadHotLibraryEx(
     }
 
     eng.loaded_module_count +|= 1;
+    eng.loaded_modules.append(eng.allocator, mh) catch {
+        unloadModule(handle, mh);
+        return null;
+    };
 
     const mod_gcnt: usize = if (get_gcnt_opt) |gf| blk: {
         const c = gf();
@@ -633,6 +639,7 @@ pub fn loadHotLibraryEx(
         unloadModule(handle, mh);
         return null;
     };
+    mh.stable_mod_id = aot_reg.module_id;
     mh.cross_tier_mod_id = aot_reg.module_id;
     mh.global_block_idx = aot_reg.global_block.block_idx;
 
