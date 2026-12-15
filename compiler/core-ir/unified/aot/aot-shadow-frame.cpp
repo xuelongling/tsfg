@@ -433,14 +433,21 @@ BoxedVal FnLowerer::emitObjCloneIfValue(BoxedVal v, llvm::StringRef type, const 
   if (!isValueType(type, mb.prog) || (srcExpr && srcExpr->kind == "new")) return v;
   {
     const auto *td = mb.prog.findType(type);
+    const bool isValueBox =
+        td && (td->kind == "value" || td->kind == "struct_lit" || td->kind == "tuple");
     uint32_t nFields = td ? static_cast<uint32_t>(std::max<size_t>(td->fields.size(), 1)) : 1;
     // Root source object before alloc in case minor GC relocates it!
     auto srcSlot = rootVal(v, type.str());
     mlir::Value srcTid = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(loadSlot(srcSlot).pay)});
-    mlir::Value taggedTid = mlir::arith::OrIOp::create(
-        mb.b, loc(), srcTid, mb.cI64(static_cast<int64_t>(1ULL << 63)));
+    mlir::Value allocTid =
+        isValueBox
+            ? mlir::arith::OrIOp::create(mb.b, loc(), srcTid,
+                                         mb.cI64(static_cast<int64_t>(1ULL << 63)))
+                  .getResult()
+            : srcTid;
     mlir::Value dstPtr = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
-                                    {engArg, taggedTid, mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
+                                    {engArg, allocTid, mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
+    FnLowerer::emitCheckTrapOrExc();
     mlir::Value srcPtr = mb.payToPtr(loadSlot(srcSlot).pay);
     for (uint32_t i = 0; i < nFields; ++i) {
       auto sTag = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {srcPtr, mb.cI32(1 + 2 * i)});

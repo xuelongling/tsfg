@@ -768,13 +768,22 @@ BoxedVal FnLowerer::lowerMathOpExpr(const HirExpr *e) {
     auto absD = mlir::arith::BitcastOp::create(mb.b, loc(), mb.f64Ty, cleared);
     return {mb.cI16(TAG_F64), mb.canonF64(absD)};
   }
-  if ((e->op == "floor" || e->op == "ceil" || e->op == "trunc" || e->op == "sqrt" ||
-       e->op == "sin" || e->op == "cos" || e->op == "tan" || e->op == "exp" || e->op == "log") &&
-      !e->args.empty()) {
+  if ((e->op == "floor" || e->op == "ceil" || e->op == "trunc") && !e->args.empty()) {
     BoxedVal a = lowerExpr(e->args[0].get());
     auto d = extractMathF64(a, e->args[0] ? llvm::StringRef(e->args[0]->type) : llvm::StringRef("f64"));
     mb.declareExtern(e->op, mb.f64Ty, {mb.f64Ty});
     auto res = mb.callRet(e->op, mb.f64Ty, {d});
+    return {mb.cI16(TAG_F64), mb.canonF64(res)};
+  }
+  if ((e->op == "sqrt" || e->op == "sin" || e->op == "cos" || e->op == "tan" ||
+       e->op == "asin" || e->op == "acos" || e->op == "atan" ||
+       e->op == "exp" || e->op == "log" || e->op == "cbrt") &&
+      !e->args.empty()) {
+    BoxedVal a = lowerExpr(e->args[0].get());
+    auto d = extractMathF64(a, e->args[0] ? llvm::StringRef(e->args[0]->type) : llvm::StringRef("f64"));
+    const std::string detSym = "tsfg_rt_det_" + e->op + "_f64";
+    mb.declareExtern(detSym, mb.f64Ty, {mb.f64Ty});
+    auto res = mb.callRet(detSym, mb.f64Ty, {d});
     return {mb.cI16(TAG_F64), mb.canonF64(res)};
   }
   if (e->op == "round" && !e->args.empty()) {
@@ -862,20 +871,21 @@ BoxedVal FnLowerer::lowerMathOpExpr(const HirExpr *e) {
     auto absXIsOne = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OEQ, absX, one);
     auto yIsInf = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OEQ, absY, posInf);
     auto onePowInf = mlir::arith::AndIOp::create(mb.b, loc(), absXIsOne, yIsInf);
-    mb.declareExtern("pow", mb.f64Ty, {mb.f64Ty, mb.f64Ty});
-    mlir::Value res = mb.callRet("pow", mb.f64Ty, {dx, dy});
+    mb.declareExtern("tsfg_rt_det_pow_f64", mb.f64Ty, {mb.f64Ty, mb.f64Ty});
+    mlir::Value res = mb.callRet("tsfg_rt_det_pow_f64", mb.f64Ty, {dx, dy});
     res = mlir::arith::SelectOp::create(mb.b, loc(), onePowInf, qnanF, res).getResult();
     res = mlir::arith::SelectOp::create(mb.b, loc(), yIsZero, one, res).getResult();
     res = mlir::arith::SelectOp::create(mb.b, loc(), yIsNan, qnanF, res).getResult();
     return {mb.cI16(TAG_F64), mb.canonF64(res)};
   }
-  if (e->op == "atan2" && e->args.size() >= 2) {
+  if ((e->op == "atan2" || e->op == "hypot") && e->args.size() >= 2) {
     BoxedVal a = lowerExpr(e->args[0].get());
     BoxedVal b = lowerExpr(e->args[1].get());
     auto da = extractMathF64(a, e->args[0] ? llvm::StringRef(e->args[0]->type) : llvm::StringRef("f64"));
     auto db = extractMathF64(b, e->args[1] ? llvm::StringRef(e->args[1]->type) : llvm::StringRef("f64"));
-    mb.declareExtern("atan2", mb.f64Ty, {mb.f64Ty, mb.f64Ty});
-    auto res = mb.callRet("atan2", mb.f64Ty, {da, db});
+    const std::string detSym = "tsfg_rt_det_" + e->op + "_f64";
+    mb.declareExtern(detSym, mb.f64Ty, {mb.f64Ty, mb.f64Ty});
+    auto res = mb.callRet(detSym, mb.f64Ty, {da, db});
     return {mb.cI16(TAG_F64), mb.canonF64(res)};
   }
   if ((e->op == "isNaN" || e->op == "Number.isNaN" ||

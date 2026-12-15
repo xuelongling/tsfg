@@ -216,6 +216,41 @@ fn isValidRootKind(k: []const u8) bool {
         std.mem.eql(u8, k, "derived_span");
 }
 
+pub const VALID_ARTIFACT_FORMATS = [_][]const u8{
+    "coff-dll",
+    "coff-obj",
+    "elf-so",
+    "macho-dylib",
+};
+
+pub const VALID_TIER_ADAPTERS = [_][]const u8{
+    "aot_to_vm_thunk",
+    "direct_c_abi",
+    "vm_trampoline",
+};
+
+pub const VALID_SERVICE_OPERATIONS = [_][]const u8{
+    "commit_pending_hot_reload",
+    "compile_module_reload",
+    "compile_patch",
+    "discard_pending_hot_reload",
+    "health",
+    "inspect_abi",
+    "migrate_begin",
+    "migrate_commit",
+    "migrate_rollback",
+    "migrate_stage",
+    "patch_batch_native",
+    "patch_batch_stage",
+};
+
+fn inAllowList(list: []const []const u8, val: []const u8) bool {
+    for (list) |item| {
+        if (std.mem.eql(u8, item, val)) return true;
+    }
+    return false;
+}
+
 pub fn validateNativePatch(allocator: std.mem.Allocator, bytes: []const u8, live: ?LiveModuleState) ProtocolError!void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -231,7 +266,7 @@ pub fn validateNativePatch(allocator: std.mem.Allocator, bytes: []const u8, live
     try validateTarget(p.target);
     if (!p.forbidDataMigration) return error.DataMigrationForbidden;
     if (p.codeVersion == 0) return error.StaleCodeVersion;
-    if (!std.mem.eql(u8, p.artifact.format, "coff-dll") and !std.mem.eql(u8, p.artifact.format, "coff-obj")) {
+    if (!inAllowList(&VALID_ARTIFACT_FORMATS, p.artifact.format)) {
         return error.InvalidArtifactFormat;
     }
     if (!id.isValidDigest(p.abiHash) or !id.isValidDigest(p.staticSchemaHash) or !id.isValidDigest(p.artifact.sha256)) {
@@ -239,7 +274,7 @@ pub fn validateNativePatch(allocator: std.mem.Allocator, bytes: []const u8, live
     }
 
     for (p.functions) |f| {
-        if (!std.mem.eql(u8, f.tierAdapter, "direct_c_abi") and !std.mem.eql(u8, f.tierAdapter, "vm_trampoline")) {
+        if (!inAllowList(&VALID_TIER_ADAPTERS, f.tierAdapter)) {
             return error.InvalidTierAdapter;
         }
         if (!id.isValidDigest(f.functionId) or !id.isValidDigest(f.signatureHash) or
@@ -360,11 +395,7 @@ pub fn validateCompilerServiceMessage(
     }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.MalformedJson;
 
     const p = parsed.value;
-    const valid_op = std.mem.eql(u8, p.operation, "compile_patch") or
-        std.mem.eql(u8, p.operation, "compile_module_reload") or
-        std.mem.eql(u8, p.operation, "inspect_abi") or
-        std.mem.eql(u8, p.operation, "health");
-    if (!valid_op) return error.InvalidServiceOperation;
+    if (!inAllowList(&VALID_SERVICE_OPERATIONS, p.operation)) return error.InvalidServiceOperation;
     if (p.epoch < min_epoch) return error.StaleEpoch;
 
     if (std.mem.eql(u8, p.direction, "request")) {
@@ -384,4 +415,23 @@ pub fn validateCompilerServiceMessage(
     } else {
         return error.InvalidServiceDirection;
     }
+}
+
+test "protocols v1.1.0 allow-lists accept elf-so, macho-dylib, aot_to_vm_thunk, and all 12 compiler-service ops" {
+    try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "coff-dll"));
+    try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "coff-obj"));
+    try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "elf-so"));
+    try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "macho-dylib"));
+    try std.testing.expect(!inAllowList(&VALID_ARTIFACT_FORMATS, "wasm-mod"));
+
+    try std.testing.expect(inAllowList(&VALID_TIER_ADAPTERS, "direct_c_abi"));
+    try std.testing.expect(inAllowList(&VALID_TIER_ADAPTERS, "vm_trampoline"));
+    try std.testing.expect(inAllowList(&VALID_TIER_ADAPTERS, "aot_to_vm_thunk"));
+    try std.testing.expect(!inAllowList(&VALID_TIER_ADAPTERS, "unknown_adapter"));
+
+    try std.testing.expectEqual(@as(usize, 12), VALID_SERVICE_OPERATIONS.len);
+    for (VALID_SERVICE_OPERATIONS) |op| {
+        try std.testing.expect(inAllowList(&VALID_SERVICE_OPERATIONS, op));
+    }
+    try std.testing.expect(!inAllowList(&VALID_SERVICE_OPERATIONS, "drop_database"));
 }

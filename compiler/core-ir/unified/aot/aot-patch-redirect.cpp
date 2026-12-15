@@ -61,7 +61,8 @@ void clearFastMathFlagsInFn(llvm::Function &f) {
 }
 
 bool isPureScalarNoGcType(llvm::StringRef t) {
-  if (t.empty() || t == "void" || t == "undefined") return true;
+  if (t.empty()) return false;
+  if (t == "void" || t == "undefined") return true;
   return t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize" ||
          t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" ||
          t == "f16" || t == "f32" || t == "f64" || t == "number" ||
@@ -260,6 +261,24 @@ PatchRedirectPlan buildPatchRedirectPlan(const HirProgram &prog,
   }
   plan.enabled = true;
 
+  std::set<std::string> allOrigFnSyms;
+  for (const auto &kv : fnSymById) {
+    allOrigFnSyms.insert(kv.second);
+  }
+
+  auto isSymTaken = [&](const std::string &sym) -> bool {
+    return sym.empty() || allOrigFnSyms.count(sym) != 0 || plan.exportSymToSlot.count(sym) != 0;
+  };
+
+  auto allocUniqueStubSym = [&](uint32_t slot) -> std::string {
+    std::string base = "tsfg_patch_stub_" + std::to_string(slot);
+    if (!isSymTaken(base)) return base;
+    for (uint32_t k = 1;; ++k) {
+      std::string cand = base + "_" + std::to_string(k);
+      if (!isSymTaken(cand)) return cand;
+    }
+  };
+
   auto addBoundary = [&](uint32_t fidx, const std::string &boundaryName, const std::string &exportSym,
                          bool isSys) {
     if (fidx >= prog.functions.size()) return;
@@ -271,16 +290,17 @@ PatchRedirectPlan buildPatchRedirectPlan(const HirProgram &prog,
 
     auto existing = plan.slotByFnIdx.find(fidx);
     if (existing != plan.slotByFnIdx.end()) {
-      if (!exportSym.empty()) plan.exportSymToSlot[exportSym] = existing->second;
+      if (!exportSym.empty() && exportSym != sit->second && !isSymTaken(exportSym)) {
+        plan.exportSymToSlot[exportSym] = existing->second;
+      }
       if (isSys) plan.slots[existing->second].isSystem = true;
       return;
     }
 
     uint32_t slot = static_cast<uint32_t>(plan.slots.size());
-    std::string stubSym = exportSym;
-    if (stubSym.empty() || stubSym == sit->second) {
-      stubSym = "tsfg_patch_stub_" + std::to_string(slot);
-    }
+    const bool exportSymUsable =
+        !exportSym.empty() && exportSym != sit->second && !isSymTaken(exportSym);
+    std::string stubSym = exportSymUsable ? exportSym : allocUniqueStubSym(slot);
     PatchRedirectSlotInfo info;
     info.slot = slot;
     info.fnIdx = fidx;
@@ -294,7 +314,7 @@ PatchRedirectPlan buildPatchRedirectPlan(const HirProgram &prog,
     plan.slotByFnIdx[fidx] = slot;
     plan.stubSymByFnIdx[fidx] = stubSym;
     plan.exportSymToSlot[stubSym] = slot;
-    if (!exportSym.empty()) plan.exportSymToSlot[exportSym] = slot;
+    if (exportSymUsable && exportSym != stubSym) plan.exportSymToSlot[exportSym] = slot;
     plan.slots.push_back(std::move(info));
   };
 
@@ -620,7 +640,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
     llvm::Value *slotPtr = b.CreateInBoundsGEP(
         tableArrTy, tableGv,
         {llvm::ConstantInt::get(i64Ty, 0), llvm::ConstantInt::get(i64Ty, slotIdx)});
-    llvm::Value *fnPtr = b.CreateAlignedLoad(ptrTy, slotPtr, llvm::Align(8));
+    llvm::LoadInst *fnPtr = b.CreateAlignedLoad(ptrTy, slotPtr, llvm::Align(8));
+    fnPtr->setAtomic(llvm::AtomicOrdering::Acquire);
     auto *call = b.CreateCall(hotFnTy, fnPtr,
                               {stubFn->getArg(0), stubFn->getArg(1), stubFn->getArg(2),
                                stubFn->getArg(3), stubFn->getArg(4)});

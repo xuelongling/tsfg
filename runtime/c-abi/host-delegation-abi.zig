@@ -40,10 +40,17 @@ comptime {
 
 fn canSwitchAllocator(eng: *const TsfgEngine) bool {
     if (eng.aot.cur_depth != 0 or eng.aot.call_depth != 0) return false;
+    if (eng.hot.unified_call_depth != 0 or eng.hot.attached_vm != null) return false;
     if (eng.loaded_module_count != 0 or eng.vm_modules.items.len != 0 or eng.vm_instances.items.len != 0) return false;
+    if (eng.cross_tier.activeCellCount() != 0 or eng.cross_tier.modules.count() != 0) return false;
+    if (eng.hot.cells.count() != 0 or eng.hot.hasPendingBatch()) return false;
+    if (eng.hot.tpak.hasActiveState()) return false;
     if (eng.dynamic_world.live_count != 0 or eng.dynamic_world.schemas.items.len != 0 or eng.world.live_count != 0) return false;
     if (eng.owned_c_buffers.count() != 0 or eng.host_native_fns.count() != 0) return false;
     if (eng.gpu_device != null) return false;
+    if (eng.pool) |p| {
+        if (p.isBusy()) return false;
+    }
     if (eng.host_job_dispatcher) |d| {
         if (d.isBusy()) return false;
     }
@@ -66,7 +73,11 @@ pub fn setAllocatorImpl(eng: *TsfgEngine, desc_opt: ?*const TsfgAllocatorDesc) !
     errdefer new_rt.destroy();
     var new_hot = try hot_reload.HotReloadRuntime.init(new_alloc, new_rt, c_eng.DEFAULT_INITIAL_SCHEMA, &.{});
     errdefer new_hot.deinit();
+    var new_ct = try c_eng.CrossTierRegistry.init(new_alloc);
+    errdefer new_ct.deinit(null);
     try new_rt.gc.registerHandleHook(.{ .ctx = &eng.aot, .visit_fn = &AotExecState.visitRoots });
+    // Pre-reserve 1 handle_hook slot so `eng.cross_tier.attachGcHooks(&eng.rt.gc)` is infallible after swap.
+    try new_rt.gc.handle_hooks.ensureUnusedCapacity(new_alloc, 1);
 
     var new_disp: ?*HostJobDispatcher = null;
     errdefer if (new_disp) |d| d.destroy();
@@ -89,6 +100,8 @@ pub fn setAllocatorImpl(eng: *TsfgEngine, desc_opt: ?*const TsfgAllocatorDesc) !
     eng.sub_host_allocator = new_sub_ha;
     eng.rt = new_rt;
     eng.hot = new_hot;
+    eng.cross_tier = new_ct;
+    eng.cross_tier.attachGcHooks(&eng.rt.gc) catch unreachable;
     eng.world = ecs.EcsWorld.init(new_alloc);
     eng.dynamic_world = ecs.DynamicEcsWorld.init(new_alloc);
     eng.jobs = ecs.WorkStealingJobSystem.init(new_alloc, eng.worker_threads, false);
@@ -132,7 +145,8 @@ pub export fn tsfg_engine_create_with_allocator(
 ) callconv(.c) ?*anyopaque {
     const eff_heap = if (max_heap_bytes == 0) 16 * 1024 * 1024 else max_heap_bytes;
     const eff_arena = if (arena_bytes == 0) 65536 else arena_bytes;
-    const eff_workers: usize = if (worker_threads == 0) 4 else @intCast(worker_threads);
+    const raw_workers: usize = if (worker_threads == 0) 4 else @intCast(worker_threads);
+    const eff_workers: usize = @min(raw_workers, pool_mod.MAX_INTERNAL_POOL_WORKERS);
 
     const desc = allocator_desc orelse {
         const eng = TsfgEngine.create(
@@ -270,7 +284,6 @@ pub export fn tsfg_ecs_dispatch_chunk_wave(
     user_ctx: ?*anyopaque,
     out_replay_stats: ?*ecs_abi.TsfgEcsCmdReplayStats,
 ) callconv(.c) i32 {
-    _ = sys_idx;
     const eng = unwrapEngine(handle) orelse return -1;
     const cids = comp_ids orelse return -2;
     const kfn = kernel_fn orelse return -2;
@@ -299,6 +312,7 @@ pub export fn tsfg_ecs_dispatch_chunk_wave(
             .name = "c_abi_chunk_wave",
             .accesses = accesses[0..comp_count],
             .uses_command_buffer = true,
+            .explicit_system_idx = sys_idx,
             .kernel = .{ .callback = .{ .func = &ecsWaveChunkAdapter, .user_data = @ptrCast(&bridge) } },
         },
     };

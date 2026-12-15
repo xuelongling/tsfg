@@ -252,22 +252,55 @@ pub const DirectoryTreeWatcher = struct {
         while (fit.next()) |fp| fp.seen_in_scan = false;
 
         const now_real_ns: i96 = std.Io.Timestamp.now(io, .real).toNanoseconds();
+        var scan_incomplete = false;
 
+        var dir_stack: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (dir_stack.items) |dp| self.allocator.free(dp);
+            dir_stack.deinit(self.allocator);
+        }
         for (self.roots.items) |root| {
-            var dir = std.Io.Dir.cwd().openDir(io, root, .{ .iterate = true }) catch continue;
+            try dir_stack.append(self.allocator, try self.allocator.dupe(u8, root));
+        }
+
+        while (dir_stack.items.len > 0) {
+            const cur_dir_path = dir_stack.pop().?;
+            defer self.allocator.free(cur_dir_path);
+
+            var dir = std.Io.Dir.cwd().openDir(io, cur_dir_path, .{ .iterate = true }) catch {
+                scan_incomplete = true;
+                continue;
+            };
             defer dir.close(io);
-            var walker = dir.walk(self.allocator) catch continue;
-            defer walker.deinit();
+            var iter = dir.iterate();
 
-            while (walker.next(io) catch null) |entry| {
+            while (true) {
+                const entry_opt = iter.next(io) catch {
+                    scan_incomplete = true;
+                    break;
+                };
+                const entry = entry_opt orelse break;
+
+                if (entry.kind == .directory) {
+                    // Prune ignored directories BEFORE descending into them!
+                    if (isIgnoredDirSegment(entry.name)) continue;
+                    const sub_path = try std.fs.path.join(self.allocator, &.{ cur_dir_path, entry.name });
+                    dir_stack.append(self.allocator, sub_path) catch |err| {
+                        self.allocator.free(sub_path);
+                        return err;
+                    };
+                    continue;
+                }
                 if (entry.kind != .file) continue;
-                if (pathContainsIgnoredDir(entry.path)) continue;
-                if (!isWatchedProjectFile(entry.basename)) continue;
+                if (!isWatchedProjectFile(entry.name)) continue;
 
-                const full = try std.fs.path.join(self.allocator, &.{ root, entry.path });
+                const full = try std.fs.path.join(self.allocator, &.{ cur_dir_path, entry.name });
                 defer self.allocator.free(full);
 
-                const st = std.Io.Dir.cwd().statFile(io, full, .{}) catch continue;
+                const st = std.Io.Dir.cwd().statFile(io, full, .{}) catch {
+                    scan_incomplete = true;
+                    continue;
+                };
                 const mtime_ns = st.mtime.toNanoseconds();
                 const sz = st.size;
 
@@ -277,7 +310,10 @@ pub const DirectoryTreeWatcher = struct {
                     // Racily-clean check: re-hash files modified within the last 2s to defeat coarse mtime ticks.
                     const racily_recent = (now_real_ns >= mtime_ns) and ((now_real_ns - mtime_ns) < RACILY_CLEAN_WINDOW_NS);
                     if (stat_changed or racily_recent) {
-                        const cur_sha = sha256FileBytes(io, self.allocator, full) catch continue;
+                        const cur_sha = sha256FileBytes(io, self.allocator, full) catch {
+                            scan_incomplete = true;
+                            continue;
+                        };
                         existing.mtime_ns = mtime_ns;
                         existing.size = sz;
                         if (!std.mem.eql(u8, &cur_sha, &existing.sha256)) {
@@ -286,7 +322,10 @@ pub const DirectoryTreeWatcher = struct {
                         }
                     }
                 } else {
-                    const cur_sha = sha256FileBytes(io, self.allocator, full) catch continue;
+                    const cur_sha = sha256FileBytes(io, self.allocator, full) catch {
+                        scan_incomplete = true;
+                        continue;
+                    };
                     const key = try self.allocator.dupe(u8, full);
                     errdefer self.allocator.free(key);
                     try self.files.put(self.allocator, key, .{
@@ -301,20 +340,22 @@ pub const DirectoryTreeWatcher = struct {
             }
         }
 
-        // Detect deleted files
-        var to_remove: std.ArrayListUnmanaged([]const u8) = .empty;
-        defer to_remove.deinit(self.allocator);
-        var it = self.files.iterator();
-        while (it.next()) |kv| {
-            if (!kv.value_ptr.seen_in_scan) {
-                try to_remove.append(self.allocator, kv.key_ptr.*);
+        // Only sweep deleted files when the directory scan completed without transient I/O errors!
+        if (!scan_incomplete) {
+            var to_remove: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer to_remove.deinit(self.allocator);
+            var it = self.files.iterator();
+            while (it.next()) |kv| {
+                if (!kv.value_ptr.seen_in_scan) {
+                    try to_remove.append(self.allocator, kv.key_ptr.*);
+                }
             }
-        }
-        for (to_remove.items) |rm_key| {
-            if (self.files.fetchRemove(rm_key)) |kv| {
-                try removed.append(out_alloc, try out_alloc.dupe(u8, kv.key));
-                try changed.append(out_alloc, try out_alloc.dupe(u8, kv.key));
-                self.allocator.free(kv.key);
+            for (to_remove.items) |rm_key| {
+                if (self.files.fetchRemove(rm_key)) |kv| {
+                    try removed.append(out_alloc, try out_alloc.dupe(u8, kv.key));
+                    try changed.append(out_alloc, try out_alloc.dupe(u8, kv.key));
+                    self.allocator.free(kv.key);
+                }
             }
         }
 
@@ -425,12 +466,20 @@ pub const WatchedFileState = struct {
     path: []u8,
     sha256: []u8,
     target_idx: usize,
+    mtime_ns: i96 = 0,
+    size: u64 = 0,
+    has_stat: bool = false,
 
     pub fn deinit(self: *WatchedFileState, allocator: std.mem.Allocator) void {
         allocator.free(self.path);
         allocator.free(self.sha256);
     }
 };
+
+fn statWatchedFile(io: std.Io, file_path: []const u8) ?struct { mtime_ns: i96, size: u64 } {
+    const st = std.Io.Dir.cwd().statFile(io, file_path, .{}) catch return null;
+    return .{ .mtime_ns = st.mtime.toNanoseconds(), .size = st.size };
+}
 
 pub fn hashFileOrEmptyAlloc(allocator: std.mem.Allocator, io: std.Io, file_path: []const u8) ![]u8 {
     if (ju.readFileAlloc(allocator, io, file_path, 32 * 1024 * 1024)) |bytes| {
@@ -451,6 +500,7 @@ pub fn refreshWatchedHashForPath(
     defer allocator.free(norm_target);
     var fresh_hash: ?[]u8 = null;
     defer if (fresh_hash) |fh| allocator.free(fh);
+    const fresh_st = statWatchedFile(io, file_path);
 
     for (watched) |*wf| {
         const norm_wf = try ws_graph.normalizeComparablePathAlloc(allocator, wf.path);
@@ -462,8 +512,23 @@ pub fn refreshWatchedHashForPath(
             const dup = try allocator.dupe(u8, fresh_hash.?);
             allocator.free(wf.sha256);
             wf.sha256 = dup;
+            if (fresh_st) |fs| {
+                wf.mtime_ns = fs.mtime_ns;
+                wf.size = fs.size;
+                wf.has_stat = true;
+            } else {
+                wf.has_stat = false;
+            }
         }
     }
+}
+
+pub fn pathIsWithinDir(norm_file: []const u8, norm_dir: []const u8) bool {
+    if (!std.mem.startsWith(u8, norm_file, norm_dir)) return false;
+    if (norm_file.len == norm_dir.len) return true;
+    if (norm_dir.len > 0 and (norm_dir[norm_dir.len - 1] == '/' or norm_dir[norm_dir.len - 1] == '\\')) return true;
+    const sep = norm_file[norm_dir.len];
+    return sep == '/' or sep == '\\';
 }
 
 fn matchPathToTargetIdx(
@@ -478,7 +543,7 @@ fn matchPathToTargetIdx(
     for (targets, 0..) |t, idx| {
         const norm_dir = try ws_graph.normalizeComparablePathAlloc(allocator, t.project_dir);
         defer allocator.free(norm_dir);
-        if (std.mem.startsWith(u8, norm_f, norm_dir) and norm_dir.len >= best_len) {
+        if (pathIsWithinDir(norm_f, norm_dir) and norm_dir.len >= best_len) {
             best_len = norm_dir.len;
             best_idx = idx;
         }
@@ -565,10 +630,14 @@ pub fn runBuildWatchLoop(
         }
         for (res.watched_files) |wf| {
             const h = try hashFileOrEmptyAlloc(allocator, io, wf);
+            const wst = statWatchedFile(io, wf);
             try watched.append(allocator, .{
                 .path = try allocator.dupe(u8, wf),
                 .sha256 = h,
                 .target_idx = idx,
+                .mtime_ns = if (wst) |s| s.mtime_ns else 0,
+                .size = if (wst) |s| s.size else 0,
+                .has_stat = wst != null,
             });
         }
         try emitWatchRebuiltEvent(allocator, io, &res, true, &.{});
@@ -605,10 +674,27 @@ pub fn runBuildWatchLoop(
         }
         io.sleep(.fromMilliseconds(@intCast(scan_tick_ms)), .awake) catch break;
         const now_ns = ju.elapsedNs(t_origin, io);
+        const now_real_ns: i96 = std.Io.Timestamp.now(io, .real).toNanoseconds();
 
-        // Scan both explicit watched files (e.g. external .tpkg deps) and recursive directory tree
+        // Stat-gated scan of explicit watched files (e.g. external .tpkg deps) + pruned recursive dir tree
         for (watched.items) |*wf| {
+            const wst = statWatchedFile(io, wf.path);
+            const need_hash = if (wst) |s| blk: {
+                const stat_changed = (!wf.has_stat) or (wf.mtime_ns != s.mtime_ns) or (wf.size != s.size);
+                const racily_recent = (now_real_ns >= s.mtime_ns) and ((now_real_ns - s.mtime_ns) < RACILY_CLEAN_WINDOW_NS);
+                break :blk stat_changed or racily_recent;
+            } else (wf.has_stat or !std.mem.eql(u8, wf.sha256, "missing"));
+
+            if (!need_hash) continue;
+
             const cur_h = try hashFileOrEmptyAlloc(allocator, io, wf.path);
+            if (wst) |s| {
+                wf.mtime_ns = s.mtime_ns;
+                wf.size = s.size;
+                wf.has_stat = true;
+            } else {
+                wf.has_stat = false;
+            }
             if (!std.mem.eql(u8, cur_h, wf.sha256)) {
                 allocator.free(wf.sha256);
                 wf.sha256 = cur_h;
@@ -720,11 +806,19 @@ pub fn runBuildWatchLoop(
 
             for (res.watched_files) |new_wf| {
                 var exists_w = false;
+                const wst = statWatchedFile(io, new_wf);
                 for (watched.items) |*existing| {
                     if (existing.target_idx == idx and std.mem.eql(u8, existing.path, new_wf)) {
                         const fresh_h = try hashFileOrEmptyAlloc(allocator, io, new_wf);
                         allocator.free(existing.sha256);
                         existing.sha256 = fresh_h;
+                        if (wst) |s| {
+                            existing.mtime_ns = s.mtime_ns;
+                            existing.size = s.size;
+                            existing.has_stat = true;
+                        } else {
+                            existing.has_stat = false;
+                        }
                         exists_w = true;
                         break;
                     }
@@ -735,6 +829,9 @@ pub fn runBuildWatchLoop(
                         .path = try allocator.dupe(u8, new_wf),
                         .sha256 = h,
                         .target_idx = idx,
+                        .mtime_ns = if (wst) |s| s.mtime_ns else 0,
+                        .size = if (wst) |s| s.size else 0,
+                        .has_stat = wst != null,
                     });
                 }
             }
@@ -777,6 +874,34 @@ test "DebounceWindow coalesces multi-file burst across sliding 80ms quiet window
     try std.testing.expectEqualStrings("/proj/src/b.ts", batch.paths[1]);
     try std.testing.expectEqualStrings("/proj/src/c.ts", batch.paths[2]);
     try std.testing.expect(!db.hasPending());
+}
+
+test "workspace-watcher regressions: path boundary check and ignored directory pruning" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    // 1. Path boundary check: `/ws/pkg-extra/a.ts` MUST NOT match `/ws/pkg`!
+    try std.testing.expect(pathIsWithinDir("/ws/pkg/src/a.ts", "/ws/pkg"));
+    try std.testing.expect(pathIsWithinDir("/ws/pkg/a.ts", "/ws/pkg/"));
+    try std.testing.expect(!pathIsWithinDir("/ws/pkg-extra/a.ts", "/ws/pkg"));
+
+    // 2. DirectoryTreeWatcher prunes `.git` and `node_modules` BEFORE descent
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_abs);
+
+    const good_ts = try std.fs.path.join(alloc, &.{ tmp_abs, "src", "main.ts" });
+    defer alloc.free(good_ts);
+    const ignored_ts = try std.fs.path.join(alloc, &.{ tmp_abs, "node_modules", "dep", "index.ts" });
+    defer alloc.free(ignored_ts);
+    try ju.writeFileBytes(io, good_ts, "export const x = 1;\n");
+    try ju.writeFileBytes(io, ignored_ts, "export const y = 2;\n");
+
+    var watcher = try DirectoryTreeWatcher.init(alloc, &.{tmp_abs});
+    defer watcher.deinit();
+    try watcher.seedInitial(io);
+    try std.testing.expectEqual(@as(usize, 1), watcher.fileCount());
 }
 
 test {

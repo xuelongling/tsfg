@@ -94,15 +94,23 @@ pub fn parseManifestAotProfile(mf: std.json.ObjectMap) ParseProfileError!?AotPro
     return null;
 }
 
-/// Resolve effective `AotProfile` from CLI `profile_arg` and manifest JSON object:
-/// - If CLI explicitly selected a non-default profile (anything other than default `"release"`),
-///   CLI wins; otherwise manifest `"aotProfile"`/`"profile"` overrides default `"release"`.
-pub fn resolveProfileFromManifest(mf: std.json.ObjectMap, cli_profile: []const u8) ParseProfileError!AotProfile {
+/// Resolve effective `AotProfile` from CLI `cli_profile`, explicit CLI flag, and manifest JSON:
+/// - When `cli_explicit == true`, CLI always wins (including explicit `--profile release`).
+/// - Otherwise manifest `"aotProfile"`/`"profile"` overrides the implicit default.
+pub fn resolveProfileFromManifestWithExplicit(
+    mf: std.json.ObjectMap,
+    cli_profile: []const u8,
+    cli_explicit: bool,
+) ParseProfileError!AotProfile {
     const cli_parsed = try parseProfile(cli_profile);
-    const cli_is_default = std.mem.eql(u8, cli_profile, "release");
-    if (!cli_is_default) return cli_parsed;
+    if (cli_explicit) return cli_parsed;
     if (try parseManifestAotProfile(mf)) |mf_prof| return mf_prof;
     return cli_parsed;
+}
+
+/// Backward-compatible wrapper inferring CLI explicitness from `cli_profile != "release"`.
+pub fn resolveProfileFromManifest(mf: std.json.ObjectMap, cli_profile: []const u8) ParseProfileError!AotProfile {
+    return resolveProfileFromManifestWithExplicit(mf, cli_profile, !std.mem.eql(u8, cli_profile, "release"));
 }
 
 /// Exported `PatchRedirectTable` symbol list required on Windows PE32+ `/EXPORT:` flags.
@@ -159,6 +167,8 @@ test "S11 aot-profile manifest parsing and CLI precedence" {
     defer p1.deinit();
     try std.testing.expectEqual(AotProfile.release_lto, (try parseManifestAotProfile(p1.value.object)).?);
     try std.testing.expectEqual(AotProfile.release_lto, try resolveProfileFromManifest(p1.value.object, "release"));
+    try std.testing.expectEqual(AotProfile.release_lto, try resolveProfileFromManifestWithExplicit(p1.value.object, "release", false));
+    try std.testing.expectEqual(AotProfile.release_patchable, try resolveProfileFromManifestWithExplicit(p1.value.object, "release", true));
     try std.testing.expectEqual(AotProfile.dev_hotreload, try resolveProfileFromManifest(p1.value.object, "dev-hotreload"));
     try std.testing.expectEqual(AotProfile.release_patchable, try resolveProfileFromManifest(p1.value.object, "release-patchable"));
 

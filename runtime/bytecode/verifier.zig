@@ -183,6 +183,91 @@ fn verifyFuelStrippedCfgAcyclic(
     }
 }
 
+fn isVcolOp(op_e: Op) bool {
+    return switch (op_e) {
+        .vcol_add_f32,
+        .vcol_sub_f32,
+        .vcol_mul_f32,
+        .vcol_div_f32,
+        .vcol_mul_add_f32,
+        .vcol_scale_add_f32,
+        .vcol_add_i32,
+        .vcol_sub_i32,
+        .vcol_mul_i32,
+        .vcol_div_i32,
+        .vcol_add_f64,
+        => true,
+        else => false,
+    };
+}
+
+/// Verify that every `vcol_*` instruction with `defer_fuel == true` chains straight-line within the
+/// same basic block (no intervening jump/handler targets, control-flow, calls, or chunk-reg clobbers)
+/// to a non-deferred `vcol_*` (`defer_fuel == false`) operating on the exact same chunk handle reg.
+fn verifyVcolDeferFuelChains(unfused: []const DecodedOp, is_target: []const bool) VerifyError!void {
+    for (unfused, 0..) |ins, pc| {
+        const op_e: Op = @enumFromInt(ins.op);
+        if (!isVcolOp(op_e) or !bc.unpackVcolDeferFuel(ins.dst)) continue;
+        const chunk_reg = ins.a;
+        var scan: usize = pc + 1;
+        var found_terminator = false;
+        while (scan < unfused.len) : (scan += 1) {
+            if (is_target[scan]) return error.InvalidOpcode;
+            const next_ins = unfused[scan];
+            const next_op: Op = @enumFromInt(next_ins.op);
+            if (isVcolOp(next_op)) {
+                if (next_ins.a != chunk_reg) return error.InvalidOpcode;
+                if (!bc.unpackVcolDeferFuel(next_ins.dst)) {
+                    found_terminator = true;
+                    break;
+                }
+                continue;
+            }
+            switch (next_op) {
+                .br,
+                .cond_br,
+                .ret,
+                .throw_exc,
+                .unreachable_trap,
+                .guard_fn_id,
+                .guard_shape,
+                .macro_branch_loop,
+                .call_direct,
+                .call_method,
+                .call_indirect,
+                .call_vtable,
+                .call_hot,
+                .call_host,
+                .host_call,
+                => return error.InvalidOpcode,
+                .nop,
+                .fuel,
+                .gc_safepoint,
+                .ecs_col_set,
+                .field_set,
+                .env_set,
+                .global_set,
+                .array_set,
+                .span_set,
+                .map_set,
+                .set_add,
+                .span_release,
+                .byte_view_release,
+                .mark_uninit,
+                .mark_init,
+                .check_init,
+                .console_log,
+                .scratch_rewind,
+                => {},
+                else => {
+                    if (next_ins.dst == chunk_reg) return error.InvalidOpcode;
+                },
+            }
+        }
+        if (!found_terminator) return error.InvalidOpcode;
+    }
+}
+
 /// Strictly verify `bytes`, reject ANY malformed/unverified module, then predecode
 /// into 16-byte aligned compact hot `PredecodedInst` streams + cold diagnostic side tables
 /// + branch-target-aware, liveness-proved fused superinstructions.
@@ -566,12 +651,18 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                 },
                 .guard_fn_id => {
                     if (ins.dst >= op_count) return error.InvalidJumpTarget;
-                    if (ins.a >= reg_count) return error.InvalidRegister;
-                    if (ins.b > 2) return error.InvalidOpcode;
+                    if (ins.b > 3) return error.InvalidOpcode;
                     if (ins.b == 0) {
+                        if (ins.a >= reg_count) return error.InvalidRegister;
                         if (ins.imm32 < 0 or @as(u32, @intCast(ins.imm32)) >= fn_count) return error.InvalidCallTarget;
                     } else if (ins.b == 1) {
+                        if (ins.a >= reg_count) return error.InvalidRegister;
                         if (ins.imm32 < 0 or ins.imm32 > 23) return error.InvalidOpcode;
+                    } else if (ins.b == 2) {
+                        if (ins.a >= reg_count) return error.InvalidRegister;
+                    } else {
+                        if (ins.a != 0xFFFF and ins.a >= reg_count) return error.InvalidRegister;
+                        if (ins.imm32 < 0 or @as(u32, @intCast(ins.imm32)) >= fn_count) return error.InvalidCallTarget;
                     }
                     is_target[ins.dst] = true;
                 },
@@ -795,12 +886,15 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
             }
         }
 
+        // Verify straight-line basic-block chaining for deferred-fuel vcol_* ops
+        try verifyVcolDeferFuelChains(unfused, is_target);
+
         // Sound fuel-stripped CFG cycle check (rejects ANY cycle without loop fuel!)
         try verifyFuelStrippedCfgAcyclic(allocator, unfused, handlers);
 
         // Build post-verification immutable 16-byte aligned predecoded hot streams,
         // cold diagnostic side table, and branch-target/liveness-safe superinstructions.
-        var predecoded_fn = try predecode.buildPredecodedFunction(allocator, unfused, spans, handlers, is_target);
+        var predecoded_fn = try predecode.buildPredecodedFunctionWithMask(allocator, unfused, spans, handlers, is_target, ref_reg_mask);
         errdefer predecoded_fn.deinit(allocator);
         mod_predecode_stats.addFunctionStats(predecoded_fn.stats);
 

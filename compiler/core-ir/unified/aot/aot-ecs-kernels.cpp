@@ -416,20 +416,24 @@ struct EcsSoaLowerCtx {
       canTrap = true;
       llvm::Value *zero = llvm::ConstantInt::get(l->getType(), 0);
       llvm::Value *isZero = ir.CreateICmpEQ(r, zero);
-      llvm::Value *bad = isZero;
+      llvm::Value *minVal = nullptr;
       llvm::Value *isOv = nullptr;
       if (!isU) {
-        llvm::Value *minVal = llvm::ConstantInt::get(
+        minVal = llvm::ConstantInt::get(
             l->getType(), llvm::APInt::getSignedMinValue(l->getType()->getIntegerBitWidth()));
         llvm::Value *neg1 = llvm::ConstantInt::getSigned(l->getType(), -1);
         isOv = ir.CreateAnd(ir.CreateICmpEQ(l, minVal), ir.CreateICmpEQ(r, neg1));
-        if (op == "/") bad = ir.CreateOr(isZero, isOv);
       }
       auto *okB = llvm::BasicBlock::Create(ctx, "div.ok", fn);
-      ir.CreateCondBr(bad, trapExit, okB);
+      ir.CreateCondBr(isZero, trapExit, okB);
       ir.SetInsertPoint(okB);
       if (op == "/") {
-        out = isU ? ir.CreateUDiv(l, r) : ir.CreateSDiv(l, r);
+        if (!isU && isOv) {
+          llvm::Value *safeR = ir.CreateSelect(isOv, llvm::ConstantInt::get(l->getType(), 1), r);
+          out = ir.CreateSelect(isOv, minVal, ir.CreateSDiv(l, safeR));
+        } else {
+          out = isU ? ir.CreateUDiv(l, r) : ir.CreateSDiv(l, r);
+        }
       } else if (!isU && isOv) {
         llvm::Value *safeR = ir.CreateSelect(isOv, llvm::ConstantInt::get(l->getType(), 1), r);
         out = ir.CreateSelect(isOv, zero, ir.CreateSRem(l, safeR));

@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const values = @import("values.zig");
+const numeric_ops = @import("numeric-ops.zig");
 
 pub const TsfgVal = values.TsfgVal;
 pub const RuntimeError = values.RuntimeError;
@@ -123,31 +124,27 @@ inline fn f32Neg(a: f32) f32 {
 
 inline fn f32Sqrt(a: f32) f32 {
     @setFloatMode(.strict);
-    return canonF32(@sqrt(a));
+    return numeric_ops.detSqrtF32(a);
 }
 
 inline fn f32Sin(a: f32) f32 {
     @setFloatMode(.strict);
-    if (std.math.isNan(a)) return @bitCast(values.CANON_NAN_F32_BITS);
-    return canonF32(@floatCast(@sin(@as(f64, a))));
+    return numeric_ops.detSinF32(a);
 }
 
 inline fn f32Cos(a: f32) f32 {
     @setFloatMode(.strict);
-    if (std.math.isNan(a)) return @bitCast(values.CANON_NAN_F32_BITS);
-    return canonF32(@floatCast(@cos(@as(f64, a))));
+    return numeric_ops.detCosF32(a);
 }
 
 inline fn f32Tan(a: f32) f32 {
     @setFloatMode(.strict);
-    if (std.math.isNan(a)) return @bitCast(values.CANON_NAN_F32_BITS);
-    return canonF32(@floatCast(@tan(@as(f64, a))));
+    return numeric_ops.detTanF32(a);
 }
 
 inline fn f32Acos(a: f32) f32 {
     @setFloatMode(.strict);
-    if (std.math.isNan(a)) return @bitCast(values.CANON_NAN_F32_BITS);
-    return canonF32(@floatCast(std.math.acos(@as(f64, a))));
+    return numeric_ops.detAcosF32(a);
 }
 
 inline fn f32Clamp(x: f32, lo: f32, hi: f32) f32 {

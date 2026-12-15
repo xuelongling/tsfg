@@ -19,12 +19,25 @@ import {
 } from './tsfg-identity.mjs';
 
 const VALID_ROOT_KINDS = new Set(['derived_span', 'live_ref', 'nullable_ref', 'union_active_ref']);
-const VALID_TIER_ADAPTERS = new Set(['direct_c_abi', 'vm_trampoline']);
-const VALID_ARTIFACT_FORMATS = new Set(['coff-dll', 'coff-obj']);
+const VALID_TIER_ADAPTERS = new Set(['aot_to_vm_thunk', 'direct_c_abi', 'vm_trampoline']);
+const VALID_ARTIFACT_FORMATS = new Set(['coff-dll', 'coff-obj', 'elf-so', 'macho-dylib']);
 const VALID_DIALECTS = new Set(['tsfg_core', 'tsfg_program', 'tsfg_query']);
 const VALID_RELOAD_PHASES = new Set(['begin', 'commit', 'rollback', 'stage', 'validate']);
 const VALID_MIGRATION_MODES = new Set(['explicit_transform', 'none', 'reset_state']);
-const VALID_SERVICE_OPS = new Set(['compile_module_reload', 'compile_patch', 'health', 'inspect_abi']);
+const VALID_SERVICE_OPS = new Set([
+  'commit_pending_hot_reload',
+  'compile_module_reload',
+  'compile_patch',
+  'discard_pending_hot_reload',
+  'health',
+  'inspect_abi',
+  'migrate_begin',
+  'migrate_commit',
+  'migrate_rollback',
+  'migrate_stage',
+  'patch_batch_native',
+  'patch_batch_stage',
+]);
 const VALID_SERVICE_STATUSES = new Set(['error', 'ok', 'rejected']);
 const VALID_REFLECTION_MODES = new Set(['full', 'stripped']);
 const DIGEST_RE = /^sha256:[0-9a-f]{64}$/;

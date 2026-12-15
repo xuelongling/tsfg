@@ -75,11 +75,12 @@ pub export fn tsfg_runtime_get_host_api() callconv(.c) *const TsfgHostApi {
 
 pub export fn tsfg_engine_create(max_heap_bytes: usize, arena_bytes: usize, worker_threads: u32) callconv(.c) ?*anyopaque {
     const default_schema = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    const eff_workers: usize = @min(if (worker_threads == 0) @as(usize, 4) else @as(usize, @intCast(worker_threads)), 32);
     const eng = TsfgEngine.create(
         c_eng.c_gpa.allocator(),
         if (max_heap_bytes == 0) 16 * 1024 * 1024 else max_heap_bytes,
         if (arena_bytes == 0) 65536 else arena_bytes,
-        if (worker_threads == 0) 4 else worker_threads,
+        eff_workers,
         default_schema,
     ) catch return null;
     return eng;
@@ -142,20 +143,23 @@ pub export fn tsfg_engine_free_buffer(handle: ?*anyopaque, ptr: ?*anyopaque, len
 /// Leak-free one-shot bytecode evaluation (destroys temporary VerifiedModule & VmInstance cleanly!).
 pub export fn tsfg_engine_eval_i32(
     handle: ?*anyopaque,
-    bc_ptr: [*]const u8,
+    bc_ptr: ?[*]const u8,
     bc_len: usize,
     fn_idx: u32,
     arg0: i32,
     arg1: i32,
-    out_val: *i32,
+    out_val: ?*i32,
 ) callconv(.c) i32 {
     const eng = unwrapEngine(handle) orelse return -1;
-    const res = eng.evalOneShotI32(bc_ptr[0..bc_len], fn_idx, arg0, arg1) catch return -4;
-    if (res.status == 0) out_val.* = res.value;
+    const ptr = bc_ptr orelse return -1;
+    const dst = out_val orelse return -1;
+    if (bc_len == 0) return -1;
+    const res = eng.evalOneShotI32(ptr[0..bc_len], fn_idx, arg0, arg1) catch return -4;
+    if (res.status == 0) dst.* = res.value;
     return res.status;
 }
 
-pub export fn tsfg_engine_load_module(handle: ?*anyopaque, bc_ptr: [*]const u8, bc_len: usize) callconv(.c) ?*anyopaque {
+pub export fn tsfg_engine_load_module(handle: ?*anyopaque, bc_ptr: ?[*]const u8, bc_len: usize) callconv(.c) ?*anyopaque {
     return c_eng.loadModuleEx(handle, bc_ptr, bc_len, 0);
 }
 

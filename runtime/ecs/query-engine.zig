@@ -222,6 +222,7 @@ pub const SystemDesc = struct {
     changed_components: []const u32 = &.{},
     uses_command_buffer: bool = false,
     initial_last_seen_tick: u64 = 0,
+    explicit_system_idx: ?u32 = null,
 };
 
 pub const SystemConflictEdge = struct {
@@ -800,10 +801,11 @@ fn executeSystemOnChunk(
         locked_count += 1;
     }
 
+    const effective_sys_idx: u32 = sys.explicit_system_idx orelse @intCast(sys_idx);
     var recorder: ChunkCommandRecorder = undefined;
     const cmds_ptr: ?*ChunkCommandRecorder = if (cmd_queue) |cq| blk: {
         if (sys.uses_command_buffer) {
-            recorder = cq.recorderForCurrentWorker(@intCast(sys_idx), chunk.chunk_id);
+            recorder = cq.recorderForCurrentWorker(effective_sys_idx, chunk.chunk_id);
             break :blk &recorder;
         }
         break :blk null;
@@ -815,7 +817,7 @@ fn executeSystemOnChunk(
         .params_f32 = sys.params_f32,
         .params_i32 = sys.params_i32,
         .row_count = chunk.len,
-        .system_idx = @intCast(sys_idx),
+        .system_idx = effective_sys_idx,
         .chunk_id = chunk.chunk_id,
         .cmds = cmds_ptr,
         .wave_cmd_queue = if (sys.uses_command_buffer) cmd_queue else null,

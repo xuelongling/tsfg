@@ -100,15 +100,6 @@ bool functionHasVectorInstructions(const llvm::Function &f) {
   return false;
 }
 
-bool isBorrowedViewParamType(llvm::StringRef ty) {
-  std::string base = stripNullish(ty);
-  if (isUnionType(base)) return false;
-  llvm::StringRef ref(base);
-  return isReadSpanType(ref) || isMutSpanType(ref) ||
-         (ref.starts_with("ReadScratchSpan<") && ref.ends_with(">")) ||
-         (ref.starts_with("ScratchSpan<") && ref.ends_with(">"));
-}
-
 // ============================================================================
 // Strict IEEE-754 LLVM IR Loop Vectorizer (`TsfgStrictLoopVectorizePass`)
 // ============================================================================
@@ -872,9 +863,46 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
   }
 };
 
+bool isPureNoGcExternSym(llvm::StringRef name) {
+  if (name.starts_with("tsfg_rt_det_")) return true;
+  return name == "tsfg_rt_fuel_step" || name == "tsfg_rt_get_trap" ||
+         name == "tsfg_rt_has_exc" || name == "tsfg_rt_set_trap" ||
+         name == "tsfg_rt_record_aot_frame" || name == "tsfg_rt_div_i32" ||
+         name == "tsfg_rt_rem_i32" || name == "tsfg_rt_div_i64" ||
+         name == "tsfg_rt_rem_i64" || name == "tsfg_rt_shift_check" ||
+         name == "tsfg_rt_round_f16" || name == "tsfg_rt_f16_to_u16_bits" ||
+         name == "tsfg_rt_u16_bits_to_f16" || name == "floor" ||
+         name == "ceil" || name == "trunc";
+}
+
+bool llvmFnNeverTouchesGcOrShadowFrame(const llvm::Function &f,
+                                       const std::vector<bool> &pureScalarNoGcMask) {
+  for (const auto &bb : f) {
+    for (const auto &inst : bb) {
+      const auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (!cb) continue;
+      const llvm::Function *callee = cb->getCalledFunction();
+      if (!callee) return false;
+      if (callee->isIntrinsic()) continue;
+      llvm::StringRef cname = callee->getName();
+      if (isPureNoGcExternSym(cname)) continue;
+      if (!callee->isDeclaration() && cname.starts_with("tsfg_hot_fn_")) {
+        uint64_t idx = 0;
+        if (!cname.drop_front(12).getAsInteger(10, idx) &&
+            idx < pureScalarNoGcMask.size() && pureScalarNoGcMask[static_cast<size_t>(idx)]) {
+          continue;
+        }
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 } // namespace
 
 void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod,
+                                   const std::vector<bool> &pureScalarNoGcMask,
                                    LoopSimdPipelineReport &report) {
   llvm::LLVMContext &ctx = llvmMod.getContext();
   llvm::MDBuilder mdb(ctx);
@@ -885,41 +913,38 @@ void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod
   }
 
   for (size_t i = 0; i < prog.functions.size(); ++i) {
-    const auto &hf = prog.functions[i];
+    if (i >= pureScalarNoGcMask.size() || !pureScalarNoGcMask[i]) continue;
     std::string sym = "tsfg_hot_fn_" + std::to_string(i);
     llvm::Function *f = llvmMod.getFunction(sym);
     if (!f || f->isDeclaration() || f->arg_size() != 5) continue;
+    if (!llvmFnNeverTouchesGcOrShadowFrame(*f, pureScalarNoGcMask)) continue;
 
+    // Proven pure-scalar no-GC function: never pushes a shadow frame and never invokes GC,
+    // so `eng` (arg 0) and `out_val` (arg 4) are strictly disjoint for the function's duration.
     f->addParamAttr(0, llvm::Attribute::NoAlias);
     f->addParamAttr(4, llvm::Attribute::NoAlias);
 
-    uint32_t viewParamCount = 0;
-    for (const auto &p : hf.params) {
-      if (isBorrowedViewParamType(p.type)) viewParamCount++;
-    }
-    if (viewParamCount > 0) {
-      llvm::MDNode *dom = mdb.createAnonymousAliasScopeDomain(sym + ".views");
-      llvm::MDNode *outScope = mdb.createAnonymousAliasScope(dom, "out_val");
-      llvm::MDNode *engScope = mdb.createAnonymousAliasScope(dom, "eng");
-      llvm::MDNode *outScopeList = llvm::MDNode::get(ctx, {outScope});
-      llvm::MDNode *engScopeList = llvm::MDNode::get(ctx, {engScope});
-      llvm::Value *outArg = f->getArg(4);
-      for (auto &bb : *f) {
-        for (auto &inst : bb) {
-          if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
-            llvm::Value *ptr = st->getPointerOperand()->stripPointerCasts();
-            if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr)) {
-              ptr = gep->getPointerOperand()->stripPointerCasts();
-            }
-            if (ptr == outArg) {
-              st->setMetadata(llvm::LLVMContext::MD_alias_scope, outScopeList);
-              st->setMetadata(llvm::LLVMContext::MD_noalias, engScopeList);
-            }
+    llvm::MDNode *dom = mdb.createAnonymousAliasScopeDomain(sym + ".pure");
+    llvm::MDNode *outScope = mdb.createAnonymousAliasScope(dom, "out_val");
+    llvm::MDNode *engScope = mdb.createAnonymousAliasScope(dom, "eng");
+    llvm::MDNode *outScopeList = llvm::MDNode::get(ctx, {outScope});
+    llvm::MDNode *engScopeList = llvm::MDNode::get(ctx, {engScope});
+    llvm::Value *outArg = f->getArg(4);
+    for (auto &bb : *f) {
+      for (auto &inst : bb) {
+        if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+          llvm::Value *ptr = st->getPointerOperand()->stripPointerCasts();
+          if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(ptr)) {
+            ptr = gep->getPointerOperand()->stripPointerCasts();
+          }
+          if (ptr == outArg) {
+            st->setMetadata(llvm::LLVMContext::MD_alias_scope, outScopeList);
+            st->setMetadata(llvm::LLVMContext::MD_noalias, engScopeList);
           }
         }
       }
-      report.noaliasAnnotatedFns++;
     }
+    report.noaliasAnnotatedFns++;
   }
 }
 

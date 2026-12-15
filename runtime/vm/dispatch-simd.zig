@@ -10,8 +10,9 @@
 //!     and `vcol_scale_add_f32` strictly perform IEEE-754 multiply rounding THEN add rounding).
 //!   - Cold-branch Canonical Quiet NaN normalization (`@reduce(.Or, res != res)`) to exact
 //!     `0x7fc00000` (`f32`) / `0x7ff8000000000000` (`f64`).
-//!   - `vcol_div_i32` pre-checks `b == 0` and `(INT32_MIN / -1)` vector-wide and steps lane-by-lane
-//!     up to the exact first trapping row `k` (preserving rows `0..k-1`, leaving `k..len-1` untouched).
+//!   - `vcol_div_i32` pre-checks `b == 0` and `(INT32_MIN / -1)` vector-wide and steps lane-by-lane:
+//!     trapping ONLY on `b == 0` at the exact first trapping row `k` (preserving `0..k-1`, leaving `k..len-1`
+//!     untouched) while producing `INT32_MIN` for `INT32_MIN / -1` matching scalar R01 `div_i32`.
 //!   - Exact `N + 1` Semantic Fuel debiting (and `defer_fuel` support for multi-op chunk loops) matching
 //!     scalar `ecs_for_query` `r01-t-fuel` row-for-row.
 //!   - `!col.writable` triggers `r01-t-borrow-conflict` before mutating any column data.
@@ -86,7 +87,11 @@ pub const DynamicChunkBinding = struct {
             .u32 => .u32,
             .i64 => .i64,
             .u64 => .u64,
-            else => .i32,
+            .bool => .bool,
+            .i8 => .i8,
+            .u8 => .u8,
+            .i16 => .i16,
+            .u16 => .u16,
         };
     }
 
@@ -103,6 +108,7 @@ pub const DynamicChunkBinding = struct {
             const dcol = chunk.findColumn(sp.comp_id) orelse return error.ComponentMissing;
             self.dyn_cols[ci] = dcol;
             const nf = @min(dcol.field_specs.len, MAX_FIELDS);
+            const nsoa = @min(dcol.field_buffers.len, nf);
             for (0..nf) |fi| {
                 self.offsets[ci][fi] = @intCast(dcol.field_specs[fi].offset);
                 self.kinds[ci][fi] = mapFieldKind(dcol.field_specs[fi].kind);
@@ -114,7 +120,7 @@ pub const DynamicChunkBinding = struct {
                 .writable = sp.writable,
                 .field_offsets = self.offsets[ci][0..nf],
                 .field_kinds = self.kinds[ci][0..nf],
-                .soa_field_buffers = dcol.field_buffers,
+                .soa_field_buffers = dcol.field_buffers[0..nsoa],
                 .sync_aos_on_write = sync_aos_on_write,
             };
         }
@@ -306,10 +312,11 @@ pub fn runI32DivScalar(
     while (i < n) : (i += 1) {
         const av = readI32At(a_ptr, i * a_stride);
         const bv = if (has_scalar) scalar_b else readI32At(b_ptr, i * b_stride);
-        if (bv == 0 or (av == std.math.minInt(i32) and bv == -1)) {
+        if (bv == 0) {
             return .{ .trapped = true, .first_trap_row = i };
         }
-        writeI32At(dst_ptr, i * dst_stride, @divTrunc(av, bv));
+        const q: i32 = if (av == std.math.minInt(i32) and bv == -1) std.math.minInt(i32) else @divTrunc(av, bv);
+        writeI32At(dst_ptr, i * dst_stride, q);
     }
     return .{};
 }
@@ -512,11 +519,13 @@ fn SimdKernels(comptime W32: comptime_int, comptime W64: comptime_int) type {
                         const row = i + lane;
                         const a_s = readI32At(a_ptr, row * 4);
                         const b_s = if (has_scalar) scalar_b else readI32At(b_ptr, row * 4);
-                        if (b_s == 0 or (a_s == std.math.minInt(i32) and b_s == -1)) {
+                        if (b_s == 0) {
                             return .{ .trapped = true, .first_trap_row = row };
                         }
-                        writeI32At(dst_ptr, row * 4, @divTrunc(a_s, b_s));
+                        const q: i32 = if (a_s == std.math.minInt(i32) and b_s == -1) std.math.minInt(i32) else @divTrunc(a_s, b_s);
+                        writeI32At(dst_ptr, row * 4, q);
                     }
+                    continue;
                 }
                 storeVec(i32, W32, dst_ptr, i, @divTrunc(av, bv));
             }
@@ -603,7 +612,9 @@ inline fn resolveColField(
 ) ?ResolvedField {
     const elem_size: usize = if (expected_kind == .f64) 8 else 4;
     if (count > col.row_count) return null;
-    if (field_idx < col.field_kinds.len and col.field_kinds[field_idx] != expected_kind) return null;
+    if (col.field_kinds.len > 0) {
+        if (field_idx >= col.field_kinds.len or col.field_kinds[field_idx] != expected_kind) return null;
+    }
     const field_off: usize = if (field_idx < col.field_offsets.len) col.field_offsets[field_idx] else field_idx * elem_size;
     if (field_idx < col.soa_field_buffers.len) {
         const fb = col.soa_field_buffers[field_idx];
@@ -818,7 +829,7 @@ pub fn execSimdOp(
 
     if (exec_rows > 0) {
         if (!dst_col.writable) {
-            if (!defer_fuel and self.fuel > 0) {
+            if (self.fuel > 0) {
                 self.fuel -= 1;
                 self.fuel_consumed += 1;
                 self.rt.total_fuel_consumed +|= 1;

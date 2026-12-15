@@ -235,7 +235,7 @@ pub fn opMayWriteManagedRefStatic(op_e: bc.Op) bool {
     };
 }
 
-fn markOpManagedRefReads(ins: bc.DecodedOp, mask: *RefBitSet) void {
+pub fn markOpManagedRefReads(ins: bc.DecodedOp, mask: *RefBitSet) void {
     const op_e: bc.Op = @enumFromInt(ins.op);
     switch (op_e) {
         .clone_obj,
@@ -283,9 +283,11 @@ fn markOpManagedRefReads(ins: bc.DecodedOp, mask: *RefBitSet) void {
         => if (ins.a < bc.MAX_REGS) mask.set(ins.a),
         .guard_fn_id => {
             if (ins.a < bc.MAX_REGS) {
-                if (ins.b != @intFromEnum(bc.GuardFnMode.val_tag)) {
+                if (ins.b == @intFromEnum(bc.GuardFnMode.closure_fn_id) or
+                    ins.b == @intFromEnum(bc.GuardFnMode.vtable_type_id))
+                {
                     mask.set(ins.a);
-                } else if (ins.imm32 >= 0 and ins.imm32 <= 23) {
+                } else if (ins.b == @intFromEnum(bc.GuardFnMode.val_tag) and ins.imm32 >= 0 and ins.imm32 <= 23) {
                     const vt: bc.ValTag = @enumFromInt(@as(u8, @intCast(ins.imm32)));
                     if (vt.isManagedRef()) mask.set(ins.a);
                 }

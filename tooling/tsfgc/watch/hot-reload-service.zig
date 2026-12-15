@@ -79,19 +79,37 @@ pub const RuntimeServeConn = struct {
         return .{ .conn = conn, .ready_line = ready };
     }
 
+    pub fn nextRpcSeq(self: *RuntimeServeConn) !u64 {
+        try self.mutex.lock(self.io);
+        defer self.mutex.unlock(self.io);
+        const seq = self.rpc_seq;
+        self.rpc_seq += 1;
+        return seq;
+    }
+
     pub fn sendLineAlloc(self: *RuntimeServeConn, json_line: []const u8) ![]u8 {
+        return self.sendLineWithAllocator(self.allocator, json_line);
+    }
+
+    pub fn sendLineWithAllocator(self: *RuntimeServeConn, out_alloc: std.mem.Allocator, json_line: []const u8) ![]u8 {
         try self.mutex.lock(self.io);
         defer self.mutex.unlock(self.io);
         const sin = self.child.stdin orelse return error.RuntimeClosed;
         try sin.writeStreamingAll(self.io, json_line);
         try sin.writeStreamingAll(self.io, "\n");
-        return self.readLineAlloc();
+        return self.readLineWithAllocator(out_alloc);
     }
 
     fn readLineAlloc(self: *RuntimeServeConn) ![]u8 {
+        return self.readLineWithAllocator(self.allocator);
+    }
+
+    const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+    fn readLineWithAllocator(self: *RuntimeServeConn, out_alloc: std.mem.Allocator) ![]u8 {
         const sout = self.child.stdout orelse return error.RuntimeClosed;
         var buf: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer buf.deinit(self.allocator);
+        errdefer buf.deinit(out_alloc);
         var one: [1]u8 = undefined;
         while (true) {
             const n = try sout.readStreaming(self.io, &.{&one});
@@ -100,9 +118,12 @@ pub const RuntimeServeConn = struct {
                 return error.RuntimeExited;
             }
             if (one[0] == '\n') break;
-            if (one[0] != '\r') try buf.append(self.allocator, one[0]);
+            if (one[0] != '\r') {
+                if (buf.items.len >= MAX_RPC_LINE_BYTES) return error.LineTooLong;
+                try buf.append(out_alloc, one[0]);
+            }
         }
-        return buf.toOwnedSlice(self.allocator);
+        return buf.toOwnedSlice(out_alloc);
     }
 
     pub fn stop(self: *RuntimeServeConn) void {
@@ -160,14 +181,19 @@ fn emitTweakFileUpdate(
     conn: *RuntimeServeConn,
     tw_raw: []const u8,
 ) void {
-    const rpc_line = tweak_mod.buildTweakRpcLineAlloc(allocator, conn.rpc_seq, tw_raw) catch |err| {
+    const seq = conn.nextRpcSeq() catch |err| {
+        const eev = std.fmt.allocPrint(allocator, "{{\"event\":\"tmeta-tweak-error\",\"message\":\"{s}\"}}\n", .{@errorName(err)}) catch return;
+        defer allocator.free(eev);
+        writeStderrLocked(stdout_mu, io, eev);
+        return;
+    };
+    const rpc_line = tweak_mod.buildTweakRpcLineAlloc(allocator, seq, tw_raw) catch |err| {
         const eev = std.fmt.allocPrint(allocator, "{{\"event\":\"tmeta-tweak-error\",\"message\":\"{s}\"}}\n", .{@errorName(err)}) catch return;
         defer allocator.free(eev);
         writeStderrLocked(stdout_mu, io, eev);
         return;
     };
     defer allocator.free(rpc_line);
-    conn.rpc_seq += 1;
 
     const resp = conn.sendLineAlloc(rpc_line) catch |err| {
         const eev = std.fmt.allocPrint(allocator, "{{\"event\":\"tmeta-tweak-error\",\"message\":\"{s}\"}}\n", .{@errorName(err)}) catch return;
@@ -442,9 +468,10 @@ pub fn runWatchServiceCommand(
     var patch_seq: u64 = 0;
     var edit_gen = std.atomic.Value(u64).init(0);
     var bg_thread: ?std.Thread = null;
+    var bg_job: ?*BgNativeJob = null;
     defer {
         _ = edit_gen.fetchAdd(1, .acq_rel);
-        if (bg_thread) |th| th.join();
+        joinAndFreeBgJob(allocator, &bg_thread, &bg_job);
     }
 
     const scan_tick_ms: u64 = @max(@min(if (opts.debounce_ms > 0) opts.debounce_ms / 4 else 15, 20), 5);
@@ -459,9 +486,7 @@ pub fn runWatchServiceCommand(
         var delta = tree_watcher.scanDeltaAlloc(io, allocator) catch null;
         if (delta) |*d| {
             defer d.deinit(allocator);
-            for (d.changed_paths) |cp| {
-                debouncer.recordChange(cp, now_ns) catch {};
-            }
+            for (d.changed_paths) |cp| debouncer.recordChange(cp, now_ns) catch {};
         }
 
         // 2. Check if sliding debounce quiet window has expired -> process ONE coalesced batch
@@ -485,19 +510,10 @@ pub fn runWatchServiceCommand(
             try fe.invalidatePaths(changed_views);
 
             const t_upd = std.Io.Timestamp.now(io, .awake);
-            var upd_fe = try fe.compile(.{
-                .project_root = watch_root,
-                .root_file = abs_watch,
-                .prefer_binary_hir = true,
-            });
+            var upd_fe = try fe.compile(.{ .project_root = watch_root, .root_file = abs_watch, .prefer_binary_hir = true });
             defer upd_fe.deinit();
             if (!upd_fe.ok) {
-                var err_ev: std.ArrayListUnmanaged(u8) = .empty;
-                defer err_ev.deinit(allocator);
-                try err_ev.appendSlice(allocator, "{\"event\":\"hot-reload-error\",\"phase\":\"frontend\",\"message\":");
-                try ju.appendJsonString(&err_ev, allocator, upd_fe.error_message);
-                try err_ev.appendSlice(allocator, "}\n");
-                writeStderrLocked(&stdout_mu, io, err_ev.items);
+                logPhaseError(allocator, io, &stdout_mu, "frontend", upd_fe.error_message);
                 continue;
             }
 
@@ -522,33 +538,19 @@ pub fn runWatchServiceCommand(
                     try rej.appendSlice(allocator, "}]}\n");
                     writeStdoutLocked(&stdout_mu, io, rej.items);
                 } else {
-                    var err_ev: std.ArrayListUnmanaged(u8) = .empty;
-                    defer err_ev.deinit(allocator);
-                    try err_ev.appendSlice(allocator, "{\"event\":\"hot-reload-error\",\"phase\":\"core-ir\",\"message\":");
-                    try ju.appendJsonString(&err_ev, allocator, err_txt);
-                    try err_ev.appendSlice(allocator, "}\n");
-                    writeStderrLocked(&stdout_mu, io, err_ev.items);
+                    logPhaseError(allocator, io, &stdout_mu, "core-ir", err_txt);
                 }
                 continue;
             }
 
             var new_snap = diff_mod.parseModuleSnapshotFromTmeta(allocator, upd_core.tmeta) catch |err| {
-                const eev = try std.fmt.allocPrint(allocator, "{{\"event\":\"hot-reload-error\",\"phase\":\"tmeta\",\"message\":\"{s}\"}}\n", .{@errorName(err)});
-                defer allocator.free(eev);
-                writeStderrLocked(&stdout_mu, io, eev);
+                logPhaseError(allocator, io, &stdout_mu, "tmeta", @errorName(err));
                 continue;
             };
             var keep_new_snap = false;
             defer if (!keep_new_snap) new_snap.deinit();
 
-            var diff = try diff_mod.diffModuleContractsWithBytecode(
-                allocator,
-                &base_snap,
-                &prev_snap,
-                prev_bc,
-                &new_snap,
-                upd_core.bytecode,
-            );
+            var diff = try diff_mod.diffModuleContractsWithBytecode(allocator, &base_snap, &prev_snap, prev_bc, &new_snap, upd_core.bytecode);
             defer diff.deinit();
 
             var ecs_diff = try ecs_diff_mod.diffTmetaComponents(allocator, prev_tmeta, upd_core.tmeta);
@@ -562,11 +564,7 @@ pub fn runWatchServiceCommand(
                     continue;
                 },
                 .unchanged => {
-                    const unch = try std.fmt.allocPrint(
-                        allocator,
-                        "{{\"event\":\"hot-reload\",\"status\":\"unchanged\",\"appliedCount\":0,\"codeVersion\":{d},\"batchGeneration\":{d}}}\n",
-                        .{ code_version, batch.generation },
-                    );
+                    const unch = try std.fmt.allocPrint(allocator, "{{\"event\":\"hot-reload\",\"status\":\"unchanged\",\"appliedCount\":0,\"codeVersion\":{d},\"batchGeneration\":{d}}}\n", .{ code_version, batch.generation });
                     defer allocator.free(unch);
                     writeStdoutLocked(&stdout_mu, io, unch);
                     continue;
@@ -574,23 +572,17 @@ pub fn runWatchServiceCommand(
                 .multi_module_reload_plan => {
                     // Cancel any in-flight background native patch before schema migration
                     _ = edit_gen.fetchAdd(1, .acq_rel);
-                    if (bg_thread) |prev| {
-                        prev.join();
-                        bg_thread = null;
-                    }
+                    joinAndFreeBgJob(allocator, &bg_thread, &bg_job);
                     patch_seq += 1;
                     const mig_bc = try std.fmt.allocPrint(allocator, "{s}/migrate_v{d}.tbc", .{ sess_dir, patch_seq });
                     defer allocator.free(mig_bc);
                     try ju.writeFileBytes(io, mig_bc, upd_core.bytecode);
 
-                    var tx_res = try tx_mod.executeModuleReloadTx(
-                        allocator,
-                        &spawned.conn,
-                        mig_bc,
-                        &new_snap,
-                        diff.preserve_slots,
-                        static_epoch + 1,
-                    );
+                    const mig_tmeta = try std.fmt.allocPrint(allocator, "{s}/migrate_v{d}.tmeta", .{ sess_dir, patch_seq });
+                    defer allocator.free(mig_tmeta);
+                    try ju.writeFileBytes(io, mig_tmeta, upd_core.tmeta);
+
+                    var tx_res = try tx_mod.executeModuleReloadTx(allocator, &spawned.conn, mig_bc, &new_snap, diff.preserve_slots, static_epoch + 1, mig_tmeta);
                     defer tx_res.deinit(allocator);
 
                     if (!tx_res.committed) {
@@ -617,11 +609,7 @@ pub fn runWatchServiceCommand(
                     allocator.free(prev_tmeta);
                     prev_tmeta = try allocator.dupe(u8, upd_core.tmeta);
 
-                    const mev = try std.fmt.allocPrint(
-                        allocator,
-                        "{{\"event\":\"hot-reload\",\"status\":\"migrated\",\"staticEpoch\":{d},\"batchGeneration\":{d},\"affectedModules\":{d}}}\n",
-                        .{ static_epoch, batch.generation, @max(affected.len, 1) },
-                    );
+                    const mev = try std.fmt.allocPrint(allocator, "{{\"event\":\"hot-reload\",\"status\":\"migrated\",\"staticEpoch\":{d},\"batchGeneration\":{d},\"affectedModules\":{d}}}\n", .{ static_epoch, batch.generation, @max(affected.len, 1) });
                     defer allocator.free(mev);
                     writeStdoutLocked(&stdout_mu, io, mev);
                     continue;
@@ -631,16 +619,17 @@ pub fn runWatchServiceCommand(
 
             // Cancel any prior in-flight background native patch before starting a new edit generation
             const gen = edit_gen.fetchAdd(1, .acq_rel) + 1;
-            if (bg_thread) |prev| {
-                prev.join();
-                bg_thread = null;
-            }
+            joinAndFreeBgJob(allocator, &bg_thread, &bg_job);
 
             patch_seq += 1;
             const mod_count: u32 = @intCast(@max(affected.len, 1));
             const cell_map = try diff_mod.buildCellMapAlloc(allocator, &base_snap, &new_snap);
             var transfer_cell_map = false;
             defer if (!transfer_cell_map) allocator.free(cell_map);
+
+            const patch_tmeta = try std.fmt.allocPrint(allocator, "{s}/patch_v{d}.tmeta", .{ sess_dir, patch_seq });
+            defer allocator.free(patch_tmeta);
+            try ju.writeFileBytes(io, patch_tmeta, upd_core.tmeta);
 
             if (std.mem.eql(u8, opts.tier, "native")) {
                 code_version += 1;
@@ -657,10 +646,12 @@ pub fn runWatchServiceCommand(
                     .stdout_mu = &stdout_mu, .edit_gen = &edit_gen, .my_gen = gen,
                     .watch_path = abs_watch, .sess_dir = sess_dir, .tag = job_tag,
                     .static_schema_hash = new_snap.static_schema_hash, .abi_hash = base_snap.abi_hash,
+                    .tmeta_path = patch_tmeta,
+                    .hir_payload = upd_fe.hir_payload, .is_binary_hir = upd_fe.is_binary_hir,
                     .code_version = native_ver, .tx_id = batch.generation, .module_count = mod_count,
                     .fast_link = opts.fast_link, .emit_timings = opts.timings,
                     .targets = targets_copy, .cell_map = cell_map,
-                }, &fe, &bridge);
+                }, &bridge);
                 if (applied_native > 0) {
                     prev_snap.deinit();
                     prev_snap = new_snap;
@@ -703,7 +694,7 @@ pub fn runWatchServiceCommand(
                 base_snap.abi_hash,
                 bc_ver,
                 mod_count,
-                null,
+                patch_tmeta,
                 false,
             );
             defer allocator.free(stage_rpc);
@@ -784,6 +775,7 @@ pub fn runWatchServiceCommand(
             }
 
             // Phase 3 non-blocking background atomic native batch link (`three_phase`)
+            // Snapshots immutable `upd_fe.hir_payload` + `patch_tmeta` so bg thread never re-reads live disk!
             if (std.mem.eql(u8, opts.tier, "three_phase")) {
                 const job = allocator.create(BgNativeJob) catch null;
                 if (job) |j| {
@@ -792,35 +784,48 @@ pub fn runWatchServiceCommand(
                         break :blk_fail null;
                     };
                     if (targets_copy) |tc| {
-                        code_version += 1;
-                        const native_ver = code_version;
-                        transfer_cell_map = true;
-                        j.* = .{
-                            .allocator = allocator,
-                            .io = io,
-                            .sdk = sdk,
-                            .conn = &spawned.conn,
-                            .stdout_mu = &stdout_mu,
-                            .edit_gen = &edit_gen,
-                            .my_gen = gen,
-                            .watch_path = allocator.dupe(u8, abs_watch) catch "",
-                            .sess_dir = allocator.dupe(u8, sess_dir) catch "",
-                            .tag = std.fmt.allocPrint(allocator, "hot_v{d}", .{patch_seq}) catch "",
-                            .static_schema_hash = allocator.dupe(u8, prev_snap.static_schema_hash) catch "",
-                            .abi_hash = allocator.dupe(u8, base_snap.abi_hash) catch "",
-                            .code_version = native_ver,
-                            .tx_id = batch.generation,
-                            .module_count = mod_count,
-                            .fast_link = opts.fast_link,
-                            .timings = opts.timings,
-                            .targets = tc,
-                            .cell_map = cell_map,
-                        };
-                        bg_thread = std.Thread.spawn(.{}, runBgNativePatch, .{j}) catch blk_sp: {
-                            j.deinit();
+                        const hir_copy = allocator.dupe(u8, upd_fe.hir_payload) catch blk_hf: {
+                            for (tc) |*t| t.deinit(allocator);
+                            allocator.free(tc);
                             allocator.destroy(j);
-                            break :blk_sp null;
+                            break :blk_hf null;
                         };
+                        if (hir_copy) |hc| {
+                            code_version += 1;
+                            const native_ver = code_version;
+                            transfer_cell_map = true;
+                            j.* = .{
+                                .owner_allocator = allocator,
+                                .io = io,
+                                .sdk = sdk,
+                                .conn = &spawned.conn,
+                                .stdout_mu = &stdout_mu,
+                                .edit_gen = &edit_gen,
+                                .my_gen = gen,
+                                .watch_path = allocator.dupe(u8, abs_watch) catch "",
+                                .sess_dir = allocator.dupe(u8, sess_dir) catch "",
+                                .tag = std.fmt.allocPrint(allocator, "hot_v{d}", .{patch_seq}) catch "",
+                                .static_schema_hash = allocator.dupe(u8, prev_snap.static_schema_hash) catch "",
+                                .abi_hash = allocator.dupe(u8, base_snap.abi_hash) catch "",
+                                .tmeta_path = allocator.dupe(u8, patch_tmeta) catch "",
+                                .hir_payload = hc,
+                                .is_binary_hir = upd_fe.is_binary_hir,
+                                .code_version = native_ver,
+                                .tx_id = batch.generation,
+                                .module_count = mod_count,
+                                .fast_link = opts.fast_link,
+                                .timings = opts.timings,
+                                .targets = tc,
+                                .cell_map = cell_map,
+                            };
+                            if (std.Thread.spawn(.{}, runBgNativePatch, .{j})) |th| {
+                                bg_thread = th;
+                                bg_job = j;
+                            } else |_| {
+                                j.deinit();
+                                allocator.destroy(j);
+                            }
+                        }
                     }
                 }
             }
@@ -884,7 +889,7 @@ fn copyBgTargets(allocator: std.mem.Allocator, list: []const diff_mod.ChangedTar
 }
 
 const BgNativeJob = struct {
-    allocator: std.mem.Allocator,
+    owner_allocator: std.mem.Allocator,
     io: std.Io,
     sdk: *const paths.SdkPaths,
     conn: *RuntimeServeConn,
@@ -896,6 +901,9 @@ const BgNativeJob = struct {
     tag: []u8,
     static_schema_hash: []u8,
     abi_hash: []u8,
+    tmeta_path: []u8,
+    hir_payload: []u8,
+    is_binary_hir: bool,
     code_version: u64,
     tx_id: u64,
     module_count: u32,
@@ -905,16 +913,31 @@ const BgNativeJob = struct {
     cell_map: []u32,
 
     fn deinit(self: *BgNativeJob) void {
-        if (self.watch_path.len > 0) self.allocator.free(self.watch_path);
-        if (self.sess_dir.len > 0) self.allocator.free(self.sess_dir);
-        if (self.tag.len > 0) self.allocator.free(self.tag);
-        if (self.static_schema_hash.len > 0) self.allocator.free(self.static_schema_hash);
-        if (self.abi_hash.len > 0) self.allocator.free(self.abi_hash);
-        for (self.targets) |*t| t.deinit(self.allocator);
-        if (self.targets.len > 0) self.allocator.free(self.targets);
-        if (self.cell_map.len > 0) self.allocator.free(self.cell_map);
+        const a = self.owner_allocator;
+        if (self.watch_path.len > 0) a.free(self.watch_path);
+        if (self.sess_dir.len > 0) a.free(self.sess_dir);
+        if (self.tag.len > 0) a.free(self.tag);
+        if (self.static_schema_hash.len > 0) a.free(self.static_schema_hash);
+        if (self.abi_hash.len > 0) a.free(self.abi_hash);
+        if (self.tmeta_path.len > 0) a.free(self.tmeta_path);
+        if (self.hir_payload.len > 0) a.free(self.hir_payload);
+        for (self.targets) |*t| t.deinit(a);
+        if (self.targets.len > 0) a.free(self.targets);
+        if (self.cell_map.len > 0) a.free(self.cell_map);
     }
 };
+
+fn joinAndFreeBgJob(allocator: std.mem.Allocator, bg_thread: *?std.Thread, bg_job: *?*BgNativeJob) void {
+    if (bg_thread.*) |th| {
+        th.join();
+        bg_thread.* = null;
+    }
+    if (bg_job.*) |old_j| {
+        old_j.deinit();
+        allocator.destroy(old_j);
+        bg_job.* = null;
+    }
+}
 
 fn logPhaseError(allocator: std.mem.Allocator, io: std.Io, stdout_mu: *std.Io.Mutex, phase: []const u8, msg: []const u8) void {
     var ev: std.ArrayListUnmanaged(u8) = .empty;
@@ -938,6 +961,9 @@ const NativeBatchParams = struct {
     tag: []const u8,
     static_schema_hash: []const u8,
     abi_hash: []const u8,
+    tmeta_path: ?[]const u8,
+    hir_payload: []const u8,
+    is_binary_hir: bool,
     code_version: u64,
     tx_id: u64,
     module_count: u32,
@@ -947,28 +973,53 @@ const NativeBatchParams = struct {
     cell_map: []const u32,
 };
 
-/// Compile ONE incremental `hot-so`/`hot-dll` for all dirty functions and commit them
-/// in ONE atomic `patch_batch_native` RPC (`openLibrary` ONCE, shared refcounted handle).
-fn executeNativeBatchPatch(p: NativeBatchParams, fe: *fe_mod.FrontendClient, bridge: *core_mod.CoreIrBridge) usize {
+/// Compile ONE incremental `hot-so`/`hot-dll` directly from snapshotted HIR bytes (ZERO disk re-read / TOCTOU)
+/// and commit them in ONE atomic `patch_batch_native` RPC (`openLibrary` ONCE, shared refcounted handle).
+fn executeNativeBatchPatch(p: NativeBatchParams, bridge: *core_mod.CoreIrBridge) usize {
     const allocator = p.allocator;
     if (p.edit_gen.load(.acquire) != p.my_gen) return 0;
-    if (p.targets.len == 0 or p.watch_path.len == 0) return 0;
+    if (p.targets.len == 0 or p.watch_path.len == 0 or p.hir_payload.len == 0) return 0;
 
     var dirty_ids: std.ArrayListUnmanaged([]const u8) = .empty;
     defer dirty_ids.deinit(allocator);
     for (p.targets) |t| dirty_ids.append(allocator, t.hir_id) catch return 0;
 
-    var art = aot_mod.compileAotArtifact(allocator, p.io, p.sdk, fe, bridge, .{
-        .ts_file = p.watch_path,
-        .mode = if (rt.platform.IS_LINUX) "hot-so" else "hot-dll",
-        .profile = if (p.fast_link) "debug" else "release",
+    const only_joined = std.mem.join(allocator, ",", dirty_ids.items) catch return 0;
+    defer allocator.free(only_joined);
+
+    const mode = if (rt.platform.IS_LINUX) "hot-so" else "hot-dll";
+    const profile = if (p.fast_link) "debug" else "release";
+    const emit_flags = aot_mod.buildCoreIrEmitFlags(rt.platform.TARGET_NAME, mode, profile, p.fast_link, null, false);
+    const triple = aot_mod.targetToTriple(rt.platform.TARGET_NAME);
+
+    const t_cg = std.Io.Timestamp.now(p.io, .awake);
+    var core_out = bridge.compileHir(p.hir_payload, p.is_binary_hir, .{
+        .emit_flags = emit_flags,
+        .bytecode_version = 3,
+        .target_triple = triple,
+        .emit_only_fn_ids = only_joined,
+    }) catch |err| {
+        const msg = std.fmt.allocPrint(allocator, "native patch compile failed: {s}", .{@errorName(err)}) catch return 0;
+        defer allocator.free(msg);
+        logPhaseError(allocator, p.io, p.stdout_mu, "native", msg);
+        return 0;
+    };
+    defer core_out.deinit();
+    const codegen_ns = ju.elapsedNs(t_cg, p.io);
+
+    if (p.edit_gen.load(.acquire) != p.my_gen) return 0;
+    var art = aot_mod.linkAotFromCoreOutput(allocator, p.io, p.sdk, &core_out, .{
+        .target = rt.platform.TARGET_NAME,
+        .mode = mode,
+        .profile = profile,
         .fast_dev = p.fast_link,
         .emit_pdb = false,
-        .emit_only_fn_ids = dirty_ids.items,
         .out_dir = p.sess_dir,
         .tag = p.tag,
+        .source_hint = p.watch_path,
+        .mlir_llvm_codegen_ns = codegen_ns,
     }) catch |err| {
-        const msg = std.fmt.allocPrint(allocator, "native patch compile/link failed: {s}", .{@errorName(err)}) catch return 0;
+        const msg = std.fmt.allocPrint(allocator, "native patch link failed: {s}", .{@errorName(err)}) catch return 0;
         defer allocator.free(msg);
         logPhaseError(allocator, p.io, p.stdout_mu, "native", msg);
         return 0;
@@ -1000,7 +1051,7 @@ fn executeNativeBatchPatch(p: NativeBatchParams, fe: *fe_mod.FrontendClient, bri
 
     const nrpc = tx_mod.buildPatchBatchNativeJsonAlloc(
         allocator, p.tx_id, art.out_path, dll_sha, p.cell_map, refs,
-        p.static_schema_hash, p.abi_hash, p.code_version, p.module_count, null, false,
+        p.static_schema_hash, p.abi_hash, p.code_version, p.module_count, p.tmeta_path, false,
     ) catch return 0;
     defer allocator.free(nrpc);
 
@@ -1008,7 +1059,7 @@ fn executeNativeBatchPatch(p: NativeBatchParams, fe: *fe_mod.FrontendClient, bri
 
     var upgraded: usize = 0;
     var batch_id: u64 = p.tx_id;
-    if (p.conn.sendLineAlloc(nrpc)) |resp| {
+    if (p.conn.sendLineWithAllocator(allocator, nrpc)) |resp| {
         defer allocator.free(resp);
         if (tx_mod.isRpcOk(allocator, resp)) {
             upgraded = @intCast(tx_mod.extractRpcU64Field(allocator, resp, "appliedCount") orelse p.targets.len);
@@ -1042,22 +1093,24 @@ fn executeNativeBatchPatch(p: NativeBatchParams, fe: *fe_mod.FrontendClient, bri
     return upgraded;
 }
 
-fn runBgNativePatch(job: *BgNativeJob) void {
-    defer {
-        job.deinit();
-        job.allocator.destroy(job);
-    }
+fn runBgNativePatch(job: *const BgNativeJob) void {
     if (job.edit_gen.load(.acquire) != job.my_gen) return;
-    var fe = fe_mod.FrontendClient.init(job.allocator, job.io, job.sdk);
-    defer fe.deinit();
-    var bridge = core_mod.CoreIrBridge.init(job.allocator, job.io, job.sdk);
+    // Thread-owned allocator: background thread NEVER mutates main thread's allocator!
+    var bg_gpa: std.heap.DebugAllocator(.{}) = .init;
+    defer _ = bg_gpa.deinit();
+    const bg_alloc = bg_gpa.allocator();
+
+    var bridge = core_mod.CoreIrBridge.init(bg_alloc, job.io, job.sdk);
     defer bridge.deinit();
+    const tmeta_opt: ?[]const u8 = if (job.tmeta_path.len > 0) job.tmeta_path else null;
     _ = executeNativeBatchPatch(.{
-        .allocator = job.allocator, .io = job.io, .sdk = job.sdk, .conn = job.conn,
+        .allocator = bg_alloc, .io = job.io, .sdk = job.sdk, .conn = job.conn,
         .stdout_mu = job.stdout_mu, .edit_gen = job.edit_gen, .my_gen = job.my_gen,
         .watch_path = job.watch_path, .sess_dir = job.sess_dir, .tag = job.tag,
         .static_schema_hash = job.static_schema_hash, .abi_hash = job.abi_hash,
+        .tmeta_path = tmeta_opt,
+        .hir_payload = job.hir_payload, .is_binary_hir = job.is_binary_hir,
         .code_version = job.code_version, .tx_id = job.tx_id, .module_count = job.module_count,
         .fast_link = job.fast_link, .emit_timings = job.timings, .targets = job.targets, .cell_map = job.cell_map,
-    }, &fe, &bridge);
+    }, &bridge);
 }

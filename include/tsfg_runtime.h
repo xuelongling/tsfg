@@ -599,6 +599,21 @@ int64_t tsfg_rt_div_i64(TsfgEngineHandle eng, int64_t a, int64_t b);
 int64_t tsfg_rt_rem_i64(TsfgEngineHandle eng, int64_t a, int64_t b);
 int32_t tsfg_rt_shift_check(TsfgEngineHandle eng, int64_t count, uint32_t bit_width);
 
+/* Pure-Software Deterministic IEEE-754 Math (Bit-Identical Across Hosts, Zero libm/FMA) */
+double tsfg_rt_det_sqrt_f64(double x);
+double tsfg_rt_det_sin_f64(double x);
+double tsfg_rt_det_cos_f64(double x);
+double tsfg_rt_det_tan_f64(double x);
+double tsfg_rt_det_asin_f64(double x);
+double tsfg_rt_det_acos_f64(double x);
+double tsfg_rt_det_atan_f64(double x);
+double tsfg_rt_det_atan2_f64(double y, double x);
+double tsfg_rt_det_exp_f64(double x);
+double tsfg_rt_det_log_f64(double x);
+double tsfg_rt_det_pow_f64(double x, double y);
+double tsfg_rt_det_cbrt_f64(double x);
+double tsfg_rt_det_hypot_f64(double x, double y);
+
 /* ========================================================================= */
 /* Unified FunctionCell Hot-Reload Dispatch & Shared-Host Patch DLL API      */
 /* ========================================================================= */

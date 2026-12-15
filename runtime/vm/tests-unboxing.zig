@@ -13,6 +13,7 @@ const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
 const gc_mod = @import("../gen-gc.zig");
 const rt_mod = @import("../tsfg-core-runtime.zig");
+const numeric_ops = @import("../core/numeric-ops.zig");
 const platform = @import("../tsfg-platform.zig");
 const predecode = @import("predecode.zig");
 const reg_file_mod = @import("reg-file.zig");
@@ -548,4 +549,245 @@ test "S2 Numeric Microbenchmark: 3-plane SoA pure-scalar hot loop parity and spe
     const fast_ticks = @max(@as(i64, 1), t2 - t1);
     const speedup = @as(f64, @floatFromInt(unfused_ticks)) / @as(f64, @floatFromInt(fast_ticks));
     try std.testing.expect(speedup > 1.0);
+}
+
+test "S2 Regression: mixed-tag f64 ops & super_local_arith_mov preserve exact fused === unfused parity" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const pool_f64 = [_]u64{@bitCast(@as(f64, 2.5))};
+    // Mix i32/u32/f32/i64/u64 operands into add_f64, sub_f64, mul_f64, div_f64, lt_f64, and mov-fused add_f64
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_f64, .dst = 1, .imm32 = 0 }, // 2.5
+        .{ .op = .const_i32, .dst = 2, .imm32 = 5 }, // i32(5)
+        .{ .op = .add_f64, .dst = 3, .a = 0, .b = 2 }, // arg0 (i32/u32/f32) + i32(5)
+        .{ .op = .mov, .dst = 4, .a = 3 }, // fuses with add_f64 into super_local_arith_mov (.add_f64)
+        .{ .op = .mul_f64, .dst = 5, .a = 4, .b = 1 }, // * 2.5
+        .{ .op = .sub_f64, .dst = 6, .a = 5, .b = 2 }, // - i32(5)
+        .{ .op = .div_f64, .dst = 7, .a = 6, .b = 1 }, // / 2.5
+        .{ .op = .ret, .a = 7 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xA1} ** 32,
+        .abi_hash = [_]u8{0xA2} ** 32,
+        .static_schema_hash = [_]u8{0xA3} ** 32,
+        .const_pool_f64 = &pool_f64,
+        .functions = &.{.{ .function_id = makeFnId(41), .param_count = 1, .reg_count = 8, .ops = &ops }},
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xA2} ** 32);
+    defer mod.deinit();
+    try std.testing.expect(mod.functions[0].predecoded.is_pure_scalar_frame);
+
+    const inputs = [_]TypedVal{
+        TypedVal.fromI32(5),
+        TypedVal.fromU32(7),
+        TypedVal.fromF32Bits(@bitCast(@as(f32, 3.5))),
+        TypedVal.fromI64(-3),
+        TypedVal.fromU64(9),
+        TypedVal.fromF64Bits(@bitCast(@as(f64, 4.25))),
+    };
+    for (inputs) |inp| {
+        const res_u = vm_eval.eval_bytecode(rt, &mod, makeFnId(41), &.{inp}, &rt.capabilities, .{ .use_superinstructions = false });
+        const res_f = vm_eval.eval_bytecode(rt, &mod, makeFnId(41), &.{inp}, &rt.capabilities, .{ .use_superinstructions = true });
+        try std.testing.expectEqual(OutcomeStatus.ok, res_u.status);
+        try std.testing.expectEqual(OutcomeStatus.ok, res_f.status);
+        try std.testing.expectEqual(res_u.value.payload, res_f.value.payload);
+        try std.testing.expectEqual(res_u.instructions_executed, res_f.instructions_executed);
+    }
+}
+
+test "S2 Regression: verifier propagates validated .tbc ref_reg_mask into PredecodedFunction" {
+    const alloc = std.testing.allocator;
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .mov, .dst = 1, .a = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xA4} ** 32,
+        .abi_hash = [_]u8{0xA5} ** 32,
+        .static_schema_hash = [_]u8{0xA6} ** 32,
+        .functions = &.{.{
+            .function_id = makeFnId(42),
+            .param_count = 1,
+            .reg_count = 4,
+            .ref_reg_mask = 0b0001, // param r0 is a managed ref
+            .ops = &ops,
+        }},
+    });
+    defer alloc.free(bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+    try std.testing.expect(!mod.functions[0].predecoded.is_pure_scalar_frame);
+    try std.testing.expect(mod.functions[0].predecoded.may_hold_ref.isSet(0));
+    try std.testing.expect(mod.functions[0].predecoded.may_hold_ref.isSet(1));
+}
+
+test "S3 Regression: VM call_indirect on cross-module closure after source module unload traps safely without UAF" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const m1_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = 42 },
+        .{ .op = .ret, .a = 0 },
+    };
+    const m1_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xB1} ** 32,
+        .abi_hash = [_]u8{0xB2} ** 32,
+        .static_schema_hash = [_]u8{0xB3} ** 32,
+        .functions = &.{.{ .function_id = makeFnId(43), .param_count = 0, .reg_count = 2, .ops = &m1_ops }},
+    });
+    defer alloc.free(m1_bytes);
+
+    const m2_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .call_indirect, .dst = 1, .a = 0, .b = 0 },
+        .{ .op = .ret, .a = 1 },
+    };
+    const m2_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xB4} ** 32,
+        .abi_hash = [_]u8{0xB2} ** 32,
+        .static_schema_hash = [_]u8{0xB3} ** 32,
+        .functions = &.{.{ .function_id = makeFnId(44), .param_count = 1, .reg_count = 3, .ref_reg_mask = 1, .ops = &m2_ops }},
+    });
+    defer alloc.free(m2_bytes);
+
+    var mod1_ptr = try alloc.create(bc.VerifiedModule);
+    mod1_ptr.* = try bc.verifyAndPredecode(alloc, m1_bytes, null);
+    const dead_mod1_addr = @intFromPtr(mod1_ptr);
+
+    var env_slot: ?*gc_mod.GcObject = null;
+    const cl_obj = try rt.allocClosure(0, dead_mod1_addr, &env_slot);
+    cl_obj.scalars[0] = @as(u64, 777) | 0x8000_0000;
+
+    // Immediately destroy & free mod1 so any dereference of dead_mod1_addr would be a heap UAF!
+    mod1_ptr.deinit();
+    alloc.destroy(mod1_ptr);
+
+    var mod2 = try bc.verifyAndPredecode(alloc, m2_bytes, null);
+    defer mod2.deinit();
+    const inst2 = try VmInstance.create(rt, &mod2, &rt.capabilities, .{});
+    defer inst2.destroy();
+
+    const HookCtx = struct {
+        handle_hit: bool = false,
+        last_cid: u32 = 0,
+        fn dispatch(
+            ctx: *anyopaque,
+            _: *VmInstance,
+            cell_id: u32,
+            _: ?*gc_mod.GcObject,
+            _: []const TypedVal,
+            _: bool,
+        ) types.HotDispatchResult {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.last_cid = cell_id;
+            if (self.handle_hit) return .{ .handled = true, .value = TypedVal.fromI32(99) };
+            return .{ .handled = false };
+        }
+    };
+    var hctx = HookCtx{};
+    inst2.hot_dispatch_hook = .{ .ctx = &hctx, .dispatch_fn = &HookCtx.dispatch };
+
+    // 1. Unhandled (unloaded cell) MUST trap r01-t-invalid-handle without touching freed mod1
+    const res_miss = inst2.callFunction(makeFnId(44), &.{TypedVal.fromManaged(.closure, cl_obj)}, .{}, null);
+    try std.testing.expectEqual(OutcomeStatus.trap, res_miss.status);
+    try std.testing.expectEqualStrings("r01-t-invalid-handle", res_miss.code);
+    try std.testing.expectEqual(@as(u32, 777), hctx.last_cid);
+
+    // 2. Handled cross-module cell dispatches cleanly via cl_global_cid without dereferencing mod1
+    hctx.handle_hit = true;
+    const res_hit = inst2.callFunction(makeFnId(44), &.{TypedVal.fromManaged(.closure, cl_obj)}, .{}, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, res_hit.status);
+    try std.testing.expectEqual(@as(i32, 99), res_hit.value.asI32());
+}
+
+test "S12 Regression: VM math_unary and math_binary transcendentals match numeric_ops.det*F64 bit-for-bit" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const unary_ops = [_]bc.MathUnaryOp{ .sqrt, .sin, .cos, .tan, .exp, .log };
+    const test_xs = [_]f64{ 0.25, 1.23456789, 3.141592653589793, 1e-12, 10.5 };
+    for (unary_ops) |mop| {
+        const ops = [_]bc.RawOpSpec{
+            .{ .op = .fuel, .a = 1 },
+            .{ .op = .math_unary, .dst = 1, .a = 0, .imm32 = @intCast(@intFromEnum(mop)) },
+            .{ .op = .ret, .a = 1 },
+        };
+        const bytes = try bc.encodeModule(alloc, .{
+            .force_v3 = true,
+            .module_id = [_]u8{0xC1} ** 32,
+            .abi_hash = [_]u8{0xC2} ** 32,
+            .static_schema_hash = [_]u8{0xC3} ** 32,
+            .functions = &.{.{ .function_id = makeFnId(45), .param_count = 1, .reg_count = 2, .ops = &ops }},
+        });
+        defer alloc.free(bytes);
+        var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+        defer mod.deinit();
+
+        for (test_xs) |x| {
+            const out = vm_eval.eval_bytecode(rt, &mod, makeFnId(45), &.{TypedVal.fromF64Bits(@bitCast(x))}, &rt.capabilities, .{});
+            try std.testing.expectEqual(OutcomeStatus.ok, out.status);
+            const expected: f64 = switch (mop) {
+                .sqrt => numeric_ops.detSqrtF64(x),
+                .sin => numeric_ops.detSinF64(x),
+                .cos => numeric_ops.detCosF64(x),
+                .tan => numeric_ops.detTanF64(x),
+                .exp => numeric_ops.detExpF64(x),
+                .log => numeric_ops.detLogF64(x),
+                else => unreachable,
+            };
+            try std.testing.expectEqual(numeric_ops.canonF64(expected), out.value.payload);
+        }
+    }
+
+    const bin_ops = [_]bc.MathBinaryOp{ .pow, .atan2 };
+    for (bin_ops) |mop| {
+        const ops = [_]bc.RawOpSpec{
+            .{ .op = .fuel, .a = 1 },
+            .{ .op = .math_binary, .dst = 2, .a = 0, .b = 1, .imm32 = @intCast(@intFromEnum(mop)) },
+            .{ .op = .ret, .a = 2 },
+        };
+        const bytes = try bc.encodeModule(alloc, .{
+            .force_v3 = true,
+            .module_id = [_]u8{0xC4} ** 32,
+            .abi_hash = [_]u8{0xC5} ** 32,
+            .static_schema_hash = [_]u8{0xC6} ** 32,
+            .functions = &.{.{ .function_id = makeFnId(46), .param_count = 2, .reg_count = 3, .ops = &ops }},
+        });
+        defer alloc.free(bytes);
+        var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+        defer mod.deinit();
+
+        const pairs = [_][2]f64{ .{ 2.5, 3.25 }, .{ -1.5, 2.0 }, .{ 0.75, -0.5 } };
+        for (pairs) |pair| {
+            const out = vm_eval.eval_bytecode(
+                rt,
+                &mod,
+                makeFnId(46),
+                &.{ TypedVal.fromF64Bits(@bitCast(pair[0])), TypedVal.fromF64Bits(@bitCast(pair[1])) },
+                &rt.capabilities,
+                .{},
+            );
+            try std.testing.expectEqual(OutcomeStatus.ok, out.status);
+            const expected: f64 = switch (mop) {
+                .pow => numeric_ops.detPowF64(pair[0], pair[1]),
+                .atan2 => numeric_ops.detAtan2F64(pair[0], pair[1]),
+                else => unreachable,
+            };
+            try std.testing.expectEqual(numeric_ops.canonF64(expected), out.value.payload);
+        }
+    }
 }

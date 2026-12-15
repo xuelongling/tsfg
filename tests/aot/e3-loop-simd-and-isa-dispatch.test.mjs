@@ -16,15 +16,19 @@ import {
 } from '../../compiler/ts-driver.mjs';
 import { compileTsToWindowsAot } from '../../compiler/tsfg-aot-driver.mjs';
 import {
+  resolveLlvmObjdumpExe,
   resolveLockedClosureDir,
   resolveRuntimeExe,
   resolveTempDir,
 } from '../../compiler/tsfg-paths.mjs';
 
 function findLlvmObjdump() {
+  const resolved = resolveLlvmObjdumpExe();
+  if (resolved && existsSync(resolved)) return resolved;
   const closure = resolveLockedClosureDir();
   if (!closure) return null;
-  const direct = path.join(closure, 'llvm', 'bin', 'llvm-objdump.exe');
+  const exeName = process.platform === 'win32' ? 'llvm-objdump.exe' : 'llvm-objdump';
+  const direct = path.join(closure, 'llvm', 'bin', exeName);
   if (existsSync(direct)) return direct;
   const stack = [closure];
   while (stack.length > 0) {
@@ -32,7 +36,7 @@ function findLlvmObjdump() {
     for (const ent of readdirSync(dir, { withFileTypes: true })) {
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) stack.push(full);
-      else if (ent.name.toLowerCase() === 'llvm-objdump.exe') return full;
+      else if (ent.name.toLowerCase() === exeName) return full;
     }
   }
   return null;
@@ -146,6 +150,10 @@ export function checkedDiv(q: Query<[Write<OutI32>, Read<InI32>]>): void {
   }
 }
 
+export function pureScalarAdd(a: f32, b: f32): f32 {
+  return a + b * 2.0;
+}
+
 export function scaleSpan(dst: Span<f32>, src: ReadSpan<f32>, k: f32): f32 {
   let acc: f32 = 0.0;
   for (let i: u32 = 0; i < dst.length; i++) {
@@ -161,6 +169,7 @@ export function scaleSpan(dst: Span<f32>, src: ReadSpan<f32>, k: f32): f32 {
     const llBuf = runCoreIrUnified(hirJson, [
       '--emit=llvm-ir',
       '--opt=O2',
+      '--profile=release-lto',
       '--target=x86_64-pc-windows-msvc',
       '--runtime-abi=tsfg_rt',
       `--out-meta=${metaPath}`,
@@ -208,11 +217,17 @@ export function scaleSpan(dst: Span<f32>, src: ReadSpan<f32>, k: f32): f32 {
     assert.doesNotMatch(irDivV2, /<\d+ x i32>/);
     assert.match(irDivV2, /sdiv i32/);
 
-    // Borrowed-view function receives proven `noalias` on (eng, out) + scoped metadata.
+    // Pure-scalar no-GC function receives sound proven `noalias` on (eng, out_val) + scoped metadata.
+    const irPureScalar = extractLlvmFunctionBody(llText, meta.exports.pureScalarAdd.sym);
+    assert.match(irPureScalar, /define i32 @tsfg_hot_fn_\d+\(ptr noalias %\w+, ptr %\w+, ptr %\w+, i32 %\w+, ptr noalias %\w+\)/);
+    assert.match(irPureScalar, /!alias\.scope !/);
+    assert.match(irPureScalar, /!noalias !/);
+
+    // Shadow-frame / runtime-calling function MUST NOT receive unsound `noalias` on (eng, out_val).
     const irScaleSpan = extractLlvmFunctionBody(llText, meta.exports.scaleSpan.sym);
-    assert.match(irScaleSpan, /define i32 @tsfg_hot_fn_\d+\(ptr noalias %\w+, ptr %\w+, ptr %\w+, i32 %\w+, ptr noalias %\w+\)/);
-    assert.match(irScaleSpan, /!alias\.scope !/);
-    assert.match(irScaleSpan, /!noalias !/);
+    const scaleSpanHeader = irScaleSpan.split('\n')[0];
+    assert.match(scaleSpanHeader, /^define i32 @tsfg_hot_fn_\d+\(ptr %\w+, ptr %\w+, ptr %\w+, i32 %\w+, ptr %\w+\)/);
+    assert.doesNotMatch(scaleSpanHeader, /\bnoalias\b/);
 
     // Strict IEEE-754 module invariants: ZERO FMA intrinsics, ZERO fast-math flags, fp-contract=off, target-features exact.
     assert.doesNotMatch(llText, /llvm\.fmuladd|llvm\.fma\./);

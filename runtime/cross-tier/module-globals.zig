@@ -19,6 +19,15 @@ pub const TsfgVal = core_rt.TsfgVal;
 pub const GLOBAL_BLOCK_SHIFT: u5 = 16;
 pub const GLOBAL_BLOCK_STRIDE: u32 = @as(u32, 1) << GLOBAL_BLOCK_SHIFT;
 pub const GLOBAL_LOCAL_MASK: u32 = GLOBAL_BLOCK_STRIDE - 1;
+/// Strict 16-bit block index partition preventing VM vs process-global AOT global aliasing:
+///   - `0`: engine default static/legacy block (`$default`)
+///   - `1..32767`: per-engine VM `.tbc` modules (`allocBlock`)
+///   - `32768..65534`: process-global AOT `hot-dll`/`hot-so` modules (`ensureBlockAtIndex`)
+pub const VM_BLOCK_IDX_MIN: u32 = 1;
+pub const VM_BLOCK_IDX_MAX: u32 = 32767;
+pub const AOT_BLOCK_IDX_MIN: u32 = 32768;
+pub const AOT_BLOCK_IDX_MAX: u32 = 65534;
+pub const MAX_GLOBAL_SLOTS_PER_BLOCK: usize = 65535;
 
 /// Single GC-rooted global storage block shared by VM and AOT code of one logical module.
 pub const ModuleGlobalBlock = struct {
@@ -41,6 +50,7 @@ pub const ModuleGlobalBlock = struct {
     }
 
     pub fn ensureCapacitySlots(self: *ModuleGlobalBlock, allocator: std.mem.Allocator, min_slots: usize) !void {
+        if (min_slots > MAX_GLOBAL_SLOTS_PER_BLOCK) return error.GlobalSlotLimitExceeded;
         if (min_slots <= self.slots.items.len and min_slots <= self.init_flags.items.len) return;
         if (min_slots > self.slots.items.len) {
             const old_len = self.slots.items.len;
@@ -84,7 +94,7 @@ pub const ModuleGlobalBlock = struct {
 pub const ModuleGlobalTable = struct {
     allocator: std.mem.Allocator,
     blocks: std.AutoHashMapUnmanaged(u32, *ModuleGlobalBlock) = .empty,
-    next_block_idx: u32 = 1,
+    next_block_idx: u32 = VM_BLOCK_IDX_MIN,
     gc_hook_attached: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) !ModuleGlobalTable {
@@ -146,24 +156,29 @@ pub const ModuleGlobalTable = struct {
         return (block_idx << GLOBAL_BLOCK_SHIFT) | (local_slot & GLOBAL_LOCAL_MASK);
     }
 
-    /// Find an existing active block by non-zero 32-byte `module_key` or non-empty logical `name`.
+    /// Find an existing active block by `module_key`, falling back to logical `name` ONLY when `module_key == null`.
     pub fn findBlock(self: *const ModuleGlobalTable, module_key: ?[32]u8, name: []const u8) ?*ModuleGlobalBlock {
         var it = self.blocks.valueIterator();
+        if (module_key) |k| {
+            while (it.next()) |bp| {
+                const blk = bp.*;
+                if (!blk.active) continue;
+                if (blk.has_key and std.mem.eql(u8, &blk.module_key, &k)) return blk;
+            }
+            return null;
+        }
+        if (name.len == 0) return null;
         while (it.next()) |bp| {
             const blk = bp.*;
             if (!blk.active) continue;
-            if (module_key) |k| {
-                if (blk.has_key and std.mem.eql(u8, &blk.module_key, &k)) return blk;
-            }
-            if (name.len > 0 and blk.name.len > 0 and std.mem.eql(u8, blk.name, name)) {
-                return blk;
-            }
+            if (blk.name.len > 0 and std.mem.eql(u8, blk.name, name)) return blk;
         }
         return null;
     }
 
     /// Ensure a `ModuleGlobalBlock` exists at explicit `block_idx` (used for Block 0 and
     /// cross-engine shared dynamic libraries whose DLL shim holds a fixed `base_offset`).
+    /// Rejects explicit collisions against live unrelated blocks and `min_slots > 65535`.
     pub fn ensureBlockAtIndex(
         self: *ModuleGlobalTable,
         block_idx: u32,
@@ -171,21 +186,33 @@ pub const ModuleGlobalTable = struct {
         module_key: ?[32]u8,
         name: []const u8,
     ) !*ModuleGlobalBlock {
+        if (block_idx > AOT_BLOCK_IDX_MAX) return error.InvalidGlobalBlockIndex;
+        if (min_slots > MAX_GLOBAL_SLOTS_PER_BLOCK) return error.GlobalSlotLimitExceeded;
+
         if (self.blocks.get(block_idx)) |existing| {
-            existing.active = true;
-            if (block_idx != 0) existing.refcount +|= 1;
+            if (block_idx != 0 and existing.active) {
+                const same_module = if (module_key) |k|
+                    (existing.has_key and std.mem.eql(u8, &existing.module_key, &k))
+                else if (existing.has_key)
+                    false
+                else
+                    (name.len > 0 and existing.name.len > 0 and std.mem.eql(u8, existing.name, name));
+                if (!same_module) return error.GlobalBlockCollision;
+            }
             if (min_slots > 0) try existing.ensureCapacitySlots(self.allocator, min_slots);
+            if (existing.name.len == 0 and name.len > 0) {
+                existing.name = try self.allocator.dupe(u8, name);
+            }
             if (!existing.has_key) {
                 if (module_key) |k| {
                     existing.module_key = k;
                     existing.has_key = true;
                 }
             }
-            if (existing.name.len == 0 and name.len > 0) {
-                existing.name = try self.allocator.dupe(u8, name);
-            }
-            if (block_idx >= self.next_block_idx) {
-                self.next_block_idx = block_idx +| 1;
+            existing.active = true;
+            if (block_idx != 0) existing.refcount +|= 1;
+            if (block_idx >= VM_BLOCK_IDX_MIN and block_idx <= VM_BLOCK_IDX_MAX and block_idx >= self.next_block_idx) {
+                self.next_block_idx = if (block_idx == VM_BLOCK_IDX_MAX) VM_BLOCK_IDX_MIN else block_idx + 1;
             }
             return existing;
         }
@@ -208,40 +235,48 @@ pub const ModuleGlobalTable = struct {
         if (min_slots > 0) try blk.ensureCapacitySlots(self.allocator, min_slots);
 
         try self.blocks.put(self.allocator, block_idx, blk);
-        if (block_idx >= self.next_block_idx) {
-            self.next_block_idx = block_idx +| 1;
+        if (block_idx >= VM_BLOCK_IDX_MIN and block_idx <= VM_BLOCK_IDX_MAX and block_idx >= self.next_block_idx) {
+            self.next_block_idx = if (block_idx == VM_BLOCK_IDX_MAX) VM_BLOCK_IDX_MIN else block_idx + 1;
         }
         return blk;
     }
 
-    /// Allocate a brand-new isolated `ModuleGlobalBlock` (never colliding with Block 0 or other modules).
+    /// Allocate a brand-new isolated VM `ModuleGlobalBlock` strictly within `[1..32767]`.
     pub fn allocBlock(
         self: *ModuleGlobalTable,
         min_slots: usize,
         module_key: ?[32]u8,
         name: []const u8,
     ) !*ModuleGlobalBlock {
-        while (self.next_block_idx == 0 or self.blocks.contains(self.next_block_idx)) {
-            self.next_block_idx +%= 1;
-            if (self.next_block_idx == 0) self.next_block_idx = 1;
+        if (min_slots > MAX_GLOBAL_SLOTS_PER_BLOCK) return error.GlobalSlotLimitExceeded;
+        const vm_span: u32 = VM_BLOCK_IDX_MAX - VM_BLOCK_IDX_MIN + 1;
+        var candidate = self.next_block_idx;
+        if (candidate < VM_BLOCK_IDX_MIN or candidate > VM_BLOCK_IDX_MAX) {
+            candidate = VM_BLOCK_IDX_MIN;
         }
-        const idx = self.next_block_idx;
-        self.next_block_idx +%= 1;
-        if (self.next_block_idx == 0) self.next_block_idx = 1;
-        return self.ensureBlockAtIndex(idx, min_slots, module_key, name);
+        var probes: u32 = 0;
+        while (probes < vm_span) : (probes += 1) {
+            if (!self.blocks.contains(candidate)) {
+                self.next_block_idx = if (candidate == VM_BLOCK_IDX_MAX) VM_BLOCK_IDX_MIN else candidate + 1;
+                return self.ensureBlockAtIndex(candidate, min_slots, module_key, name);
+            }
+            candidate = if (candidate == VM_BLOCK_IDX_MAX) VM_BLOCK_IDX_MIN else candidate + 1;
+        }
+        return error.GlobalBlockExhausted;
     }
 
     /// Look up an existing active block by `module_key`/`name` (incrementing `refcount` for shared
-    /// VM + AOT logical module ownership), or allocate a fresh isolated block.
+    /// VM + AOT logical module ownership), or allocate a fresh isolated VM block.
     pub fn acquireOrCreateSharedBlock(
         self: *ModuleGlobalTable,
         min_slots: usize,
         module_key: ?[32]u8,
         name: []const u8,
     ) !*ModuleGlobalBlock {
+        if (min_slots > MAX_GLOBAL_SLOTS_PER_BLOCK) return error.GlobalSlotLimitExceeded;
         if (self.findBlock(module_key, name)) |existing| {
-            existing.refcount +|= 1;
             if (min_slots > 0) try existing.ensureCapacitySlots(self.allocator, min_slots);
+            if (existing.block_idx != 0) existing.refcount +|= 1;
             return existing;
         }
         return self.allocBlock(min_slots, module_key, name);

@@ -78,6 +78,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
             switch (try args.requireVal(arena, "aot", raw_args, i)) {
                 .val => |v| {
                     opts.profile = v;
+                    opts.profile_explicit = true;
                     explicit_profile = true;
                     i += 1;
                 },
@@ -140,7 +141,10 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
         }
     }
     if (opts.fast_dev) {
-        if (explicit_profile and std.mem.eql(u8, opts.profile, "release")) {
+        if (explicit_profile and (std.mem.eql(u8, opts.profile, "release") or
+            std.mem.eql(u8, opts.profile, "release-patchable") or
+            std.mem.eql(u8, opts.profile, "release-lto")))
+        {
             return .{ .usage_error = "tsfgc aot: --fast-dev cannot be combined with --profile release" };
         }
         if (!explicit_profile) opts.profile = "debug";

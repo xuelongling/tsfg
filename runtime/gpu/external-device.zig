@@ -339,11 +339,12 @@ pub fn makeBoundExternalBuffer(
 fn computeKernelCacheKey(spv_bytes: []const u8, spec: KernelLayoutSpec) [32]u8 {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(spv_bytes);
-    var hdr_buf: [16]u8 = undefined;
+    var hdr_buf: [20]u8 = undefined;
     std.mem.writeInt(u32, hdr_buf[0..4], @intCast(spec.bindings.len), .little);
     std.mem.writeInt(u32, hdr_buf[4..8], spec.push_constant_bytes, .little);
     std.mem.writeInt(u32, hdr_buf[8..12], spec.workgroup_size[0], .little);
     std.mem.writeInt(u32, hdr_buf[12..16], spec.workgroup_size[1], .little);
+    std.mem.writeInt(u32, hdr_buf[16..20], spec.workgroup_size[2], .little);
     hasher.update(&hdr_buf);
     for (spec.bindings) |b| {
         var bbuf: [5]u8 = undefined;
@@ -376,15 +377,39 @@ pub fn getOrCompileExternalKernel(
     return kv;
 }
 
-/// Inspect SPIR-V `OpDecorate` metadata to reject binding a readonly external buffer to a
-/// writable StorageBuffer shader variable.
-fn validateSpirvBindingAccess(spv_bytes: []const u8, bound_buffers: []const BoundBuffer) GpuError!void {
+/// Inspect SPIR-V `OpDecorate` + `OpMemberDecorate` + `OpTypePointer` + `OpTypeStruct` metadata
+/// (with dynamic table growth, zero 64-variable truncation) to reject binding a readonly external
+/// buffer to any writable StorageBuffer shader variable.
+fn validateSpirvBindingAccess(
+    allocator: std.mem.Allocator,
+    spv_bytes: []const u8,
+    bound_buffers: []const BoundBuffer,
+) GpuError!void {
     const total_words = spv_bytes.len / 4;
     if (total_words < 5) return error.InvalidSpirv;
 
-    const VarInfo = struct { id: u32, binding: ?u32 = null, non_writable: bool = false, is_storage: bool = false };
-    var vars: [64]VarInfo = undefined;
-    var var_count: usize = 0;
+    const VarInfo = struct {
+        ptr_type_id: u32 = 0,
+        binding: ?u32 = null,
+        non_writable: bool = false,
+        is_storage: bool = false,
+    };
+    const StructInfo = struct {
+        member_count: u32 = 0,
+        struct_non_writable: bool = false,
+        non_writable_members: std.AutoHashMapUnmanaged(u32, void) = .empty,
+    };
+
+    var vars: std.AutoHashMapUnmanaged(u32, VarInfo) = .empty;
+    defer vars.deinit(allocator);
+    var ptr_pointee: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+    defer ptr_pointee.deinit(allocator);
+    var structs: std.AutoHashMapUnmanaged(u32, StructInfo) = .empty;
+    defer {
+        var sit = structs.valueIterator();
+        while (sit.next()) |si| si.non_writable_members.deinit(allocator);
+        structs.deinit(allocator);
+    }
 
     var pos: usize = 5;
     while (pos < total_words) {
@@ -393,60 +418,83 @@ fn validateSpirvBindingAccess(spv_bytes: []const u8, bound_buffers: []const Boun
         const op: u16 = @truncate(first & 0xffff);
         if (wc == 0 or pos + wc > total_words) return error.InvalidSpirv;
 
-        if (op == 59 and wc >= 4) {
+        if (op == 30 and wc >= 2) {
+            // OpTypeStruct %struct_id %member0 ...
+            const struct_id = std.mem.readInt(u32, spv_bytes[(pos + 1) * 4 ..][0..4], .little);
+            const gop = structs.getOrPut(allocator, struct_id) catch return error.OutOfMemory;
+            if (!gop.found_existing) gop.value_ptr.* = .{};
+            gop.value_ptr.member_count = @intCast(wc - 2);
+        } else if (op == 32 and wc >= 4) {
+            // OpTypePointer %ptr_ty StorageClass %pointee_ty
+            const ptr_id = std.mem.readInt(u32, spv_bytes[(pos + 1) * 4 ..][0..4], .little);
+            const pointee_id = std.mem.readInt(u32, spv_bytes[(pos + 3) * 4 ..][0..4], .little);
+            ptr_pointee.put(allocator, ptr_id, pointee_id) catch return error.OutOfMemory;
+        } else if (op == 59 and wc >= 4) {
+            // OpVariable %ptr_ty %var_id StorageClass
+            const res_ty = std.mem.readInt(u32, spv_bytes[(pos + 1) * 4 ..][0..4], .little);
             const var_id = std.mem.readInt(u32, spv_bytes[(pos + 2) * 4 ..][0..4], .little);
             const sc = std.mem.readInt(u32, spv_bytes[(pos + 3) * 4 ..][0..4], .little);
             if (sc == 12) { // StorageClass::StorageBuffer
-                var found = false;
-                for (vars[0..var_count]) |*v| {
-                    if (v.id == var_id) {
-                        v.is_storage = true;
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found and var_count < vars.len) {
-                    vars[var_count] = .{ .id = var_id, .is_storage = true };
-                    var_count += 1;
-                }
+                const gop = vars.getOrPut(allocator, var_id) catch return error.OutOfMemory;
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                gop.value_ptr.is_storage = true;
+                gop.value_ptr.ptr_type_id = res_ty;
             }
         } else if (op == 71 and wc >= 3) {
+            // OpDecorate %target Decoration [literal...]
             const target = std.mem.readInt(u32, spv_bytes[(pos + 1) * 4 ..][0..4], .little);
             const deco = std.mem.readInt(u32, spv_bytes[(pos + 2) * 4 ..][0..4], .little);
             if (deco == 33 and wc >= 4) { // Binding
                 const b_idx = std.mem.readInt(u32, spv_bytes[(pos + 3) * 4 ..][0..4], .little);
-                var found = false;
-                for (vars[0..var_count]) |*v| {
-                    if (v.id == target) {
-                        v.binding = b_idx;
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found and var_count < vars.len) {
-                    vars[var_count] = .{ .id = target, .binding = b_idx };
-                    var_count += 1;
-                }
+                const gop = vars.getOrPut(allocator, target) catch return error.OutOfMemory;
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                gop.value_ptr.binding = b_idx;
             } else if (deco == 24) { // NonWritable
-                var found = false;
-                for (vars[0..var_count]) |*v| {
-                    if (v.id == target) {
-                        v.non_writable = true;
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found and var_count < vars.len) {
-                    vars[var_count] = .{ .id = target, .non_writable = true };
-                    var_count += 1;
-                }
+                const gop = vars.getOrPut(allocator, target) catch return error.OutOfMemory;
+                if (!gop.found_existing) gop.value_ptr.* = .{};
+                gop.value_ptr.non_writable = true;
+                const sgop = structs.getOrPut(allocator, target) catch return error.OutOfMemory;
+                if (!sgop.found_existing) sgop.value_ptr.* = .{};
+                sgop.value_ptr.struct_non_writable = true;
+            }
+        } else if (op == 72 and wc >= 4) {
+            // OpMemberDecorate %struct_id member_idx Decoration
+            const struct_id = std.mem.readInt(u32, spv_bytes[(pos + 1) * 4 ..][0..4], .little);
+            const member_idx = std.mem.readInt(u32, spv_bytes[(pos + 2) * 4 ..][0..4], .little);
+            const deco = std.mem.readInt(u32, spv_bytes[(pos + 3) * 4 ..][0..4], .little);
+            if (deco == 24) { // NonWritable
+                const sgop = structs.getOrPut(allocator, struct_id) catch return error.OutOfMemory;
+                if (!sgop.found_existing) sgop.value_ptr.* = .{};
+                sgop.value_ptr.non_writable_members.put(allocator, member_idx, {}) catch return error.OutOfMemory;
             }
         }
         pos += wc;
     }
 
-    for (vars[0..var_count]) |v| {
-        if (!v.is_storage or v.non_writable) continue;
+    var vit = vars.valueIterator();
+    while (vit.next()) |v| {
+        if (!v.is_storage) continue;
+        var is_non_writable = v.non_writable;
+        if (!is_non_writable and v.ptr_type_id != 0) {
+            if (ptr_pointee.get(v.ptr_type_id)) |pointee_id| {
+                if (structs.get(pointee_id)) |st| {
+                    if (st.struct_non_writable) {
+                        is_non_writable = true;
+                    } else if (st.member_count > 0) {
+                        var all_ro = true;
+                        var m: u32 = 0;
+                        while (m < st.member_count) : (m += 1) {
+                            if (!st.non_writable_members.contains(m)) {
+                                all_ro = false;
+                                break;
+                            }
+                        }
+                        if (all_ro) is_non_writable = true;
+                    }
+                }
+            }
+        }
+        if (is_non_writable) continue;
         const b_idx = v.binding orelse continue;
         for (bound_buffers) |bb| {
             if (bb.binding == b_idx and bb.buffer.is_readonly) {
@@ -481,7 +529,8 @@ pub fn recordComputeIntoCommandBuffer(
     for (bound_buffers, 0..) |bb, i| {
         if (bb.buffer.buffer == 0 or bb.offset >= bb.buffer.byte_size) return error.InvalidBufferRange;
         const effective_range = if (bb.range == 0) @as(u64, bb.buffer.byte_size) - bb.offset else bb.range;
-        if (effective_range == 0 or bb.offset + effective_range > bb.buffer.byte_size) return error.InvalidBufferRange;
+        const end_off = std.math.add(u64, bb.offset, effective_range) catch return error.InvalidBufferRange;
+        if (effective_range == 0 or end_off > bb.buffer.byte_size) return error.InvalidBufferRange;
 
         var desc_type: u32 = if (bb.buffer.is_uniform) vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER else vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         if (kv.bindings.len > 0) {
@@ -590,7 +639,7 @@ pub fn dispatchExternalCompute(
     }
 
     const spv_info = try types.validateAndInspectSpirv(spv_bytes);
-    try validateSpirvBindingAccess(spv_bytes, bound_bufs[0..desc.binding_count]);
+    try validateSpirvBindingAccess(dev.allocator, spv_bytes, bound_bufs[0..desc.binding_count]);
 
     const entry_slice: ?[]const u8 = if (desc.entry_point) |ep_z| std.mem.span(ep_z) else null;
     const layout = KernelLayoutSpec{
@@ -614,7 +663,7 @@ pub fn dispatchExternalCompute(
 /// Reclaim descriptor sets previously allocated for host-command-buffer recordings after the host
 /// has waited on its own GPU fences. Keeps compiled pipelines warm in `dev.recorded_kernels`.
 pub fn reclaimRecordedResources(dev: *VulkanGpuDevice) void {
-    if (dev.device != null and dev.desc_pool != 0) {
+    if (dev.device != null and dev.desc_pool != 0 and !(dev.device_lost and dev.in_flight_internal_submits > 0)) {
         for (dev.recorded_dsets.items) |*dset| {
             if (dset.* != 0) {
                 _ = dev.vk.FreeDescriptorSets(dev.device, dev.desc_pool, 1, dset);

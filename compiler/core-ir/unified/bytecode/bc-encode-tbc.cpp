@@ -488,19 +488,25 @@ std::optional<llvm::json::Value> extractConstDefaultJson(const HirExpr *expr, ll
     return llvm::json::Value(expr->boolVal);
   }
   if (expr->kind == "int_lit") {
-    if (fieldType == "u64" && !negate) {
-      const uint64_t uv = parseUint64Val(expr->intVal);
-      if (uv <= static_cast<uint64_t>(INT64_MAX)) {
-        return llvm::json::Value(static_cast<int64_t>(uv));
-      }
-      return llvm::json::Value(static_cast<double>(uv));
+    llvm::StringRef raw = llvm::StringRef(expr->intVal).trim();
+    bool litNeg = false;
+    if (raw.consume_front("-")) litNeg = true;
+    else raw.consume_front("+");
+    const bool effNeg = (litNeg != negate);
+    uint64_t mag = 0;
+    if (raw.empty() || raw.getAsInteger(0, mag)) {
+      mag = parseUint64Val(raw);
     }
-    int64_t iv = parseInt64Val(expr->intVal);
-    if (negate) {
-      if (iv == INT64_MIN) return std::nullopt;
-      iv = -iv;
+    if (effNeg) {
+      if (mag > (1ULL << 63)) return std::nullopt;
+      if (mag == (1ULL << 63)) return llvm::json::Value(static_cast<int64_t>(INT64_MIN));
+      return llvm::json::Value(-static_cast<int64_t>(mag));
     }
-    return llvm::json::Value(iv);
+    if (mag <= static_cast<uint64_t>(INT64_MAX)) {
+      return llvm::json::Value(static_cast<int64_t>(mag));
+    }
+    // Emit canonical lossless decimal string for u64 defaults > INT64_MAX (avoids IEEE-754 double rounding).
+    return llvm::json::Value(std::to_string(mag));
   }
   if (expr->kind == "float_lit") {
     double d = 0.0;
@@ -552,6 +558,7 @@ llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgra
         {"fieldIndex", fieldIdx},
         {"name", f.name},
         {"offset", static_cast<int64_t>(off)},
+        {"optional", f.optional},
         {"readonly", f.readonly},
         {"size", static_cast<int64_t>(fm.size)},
         {"type", f.type},
@@ -560,6 +567,7 @@ llvm::json::Object buildTypeDescriptorObj(const HirTypeDecl &td, const HirProgra
         {"align", static_cast<int64_t>(fm.align)},
         {"name", f.name},
         {"offset", static_cast<int64_t>(off)},
+        {"optional", f.optional},
         {"size", static_cast<int64_t>(fm.size)},
         {"type", f.type},
     };
@@ -615,6 +623,11 @@ bool emitUnifiedBytecodeImpl(const HirProgram &prog, const VerifiedEffects &effe
                          std::string &errorOut) {
   (void)effects;
   ModuleCompiler mc(prog, opts);
+  if (mc.totalGlobals > 65535u) {
+    errorOut = "[unified-bc-globals] module global slot count " + std::to_string(mc.totalGlobals) +
+               " exceeds 16-bit limit (65535)";
+    return false;
+  }
   const uint32_t wireVer = (opts.wireVersion == 2) ? 2u : 3u;
 
   std::vector<RawFn> compiledFns;

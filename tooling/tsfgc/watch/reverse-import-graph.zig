@@ -11,7 +11,98 @@ fn lessThanString(_: void, a: []u8, b: []u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
-/// Extracts relative TypeScript `import ... from "..."` and `export ... from "..."` specifiers.
+const LexTokKind = enum { ident, str, punct };
+const LexTok = struct { kind: LexTokKind, text: []const u8 };
+
+const MiniTsLexer = struct {
+    src: []const u8,
+    pos: usize = 0,
+
+    fn skipTrivia(self: *MiniTsLexer) void {
+        while (self.pos < self.src.len) {
+            const c = self.src[self.pos];
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                self.pos += 1;
+                continue;
+            }
+            if (c == '/' and self.pos + 1 < self.src.len) {
+                const nxt = self.src[self.pos + 1];
+                if (nxt == '/') {
+                    self.pos += 2;
+                    while (self.pos < self.src.len and self.src[self.pos] != '\n') : (self.pos += 1) {}
+                    continue;
+                }
+                if (nxt == '*') {
+                    self.pos += 2;
+                    while (self.pos + 1 < self.src.len and !(self.src[self.pos] == '*' and self.src[self.pos + 1] == '/')) : (self.pos += 1) {}
+                    self.pos = @min(self.pos + 2, self.src.len);
+                    continue;
+                }
+            }
+            break;
+        }
+    }
+
+    fn isIdentStart(c: u8) bool {
+        return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_' or c == '$';
+    }
+
+    fn isIdentCont(c: u8) bool {
+        return isIdentStart(c) or (c >= '0' and c <= '9');
+    }
+
+    fn next(self: *MiniTsLexer) ?LexTok {
+        self.skipTrivia();
+        if (self.pos >= self.src.len) return null;
+        const c = self.src[self.pos];
+        if (c == '\'' or c == '"') {
+            const quote = c;
+            self.pos += 1;
+            const start = self.pos;
+            while (self.pos < self.src.len and self.src[self.pos] != quote) {
+                if (self.src[self.pos] == '\\' and self.pos + 1 < self.src.len) {
+                    self.pos += 2;
+                } else {
+                    self.pos += 1;
+                }
+            }
+            const inner = self.src[start..self.pos];
+            if (self.pos < self.src.len) self.pos += 1;
+            return .{ .kind = .str, .text = inner };
+        }
+        if (c == '`') {
+            // Skip template literal bodies so embedded strings/keywords cannot spoof imports
+            self.pos += 1;
+            while (self.pos < self.src.len and self.src[self.pos] != '`') {
+                if (self.src[self.pos] == '\\' and self.pos + 1 < self.src.len) {
+                    self.pos += 2;
+                } else {
+                    self.pos += 1;
+                }
+            }
+            if (self.pos < self.src.len) self.pos += 1;
+            return .{ .kind = .punct, .text = "`" };
+        }
+        if (isIdentStart(c)) {
+            const start = self.pos;
+            self.pos += 1;
+            while (self.pos < self.src.len and isIdentCont(self.src[self.pos])) : (self.pos += 1) {}
+            return .{ .kind = .ident, .text = self.src[start..self.pos] };
+        }
+        const start = self.pos;
+        self.pos += 1;
+        return .{ .kind = .punct, .text = self.src[start..self.pos] };
+    }
+};
+
+fn appendUniqueSpec(allocator: std.mem.Allocator, specs: *std.ArrayListUnmanaged([]u8), spec: []const u8) !void {
+    if (!std.mem.startsWith(u8, spec, ".")) return;
+    for (specs.items) |ex| if (std.mem.eql(u8, ex, spec)) return;
+    try specs.append(allocator, try allocator.dupe(u8, spec));
+}
+
+/// Extracts relative TypeScript `import ... from "..."`, `import "..."`, and `export ... from "..."`
+/// specifiers across single- and multi-line statements while skipping `//` & `/* */` comments and strings.
 pub fn extractRelativeImportSpecifiersAlloc(
     allocator: std.mem.Allocator,
     source: []const u8,
@@ -22,34 +113,56 @@ pub fn extractRelativeImportSpecifiersAlloc(
         specs.deinit(allocator);
     }
 
-    var lines = std.mem.splitScalar(u8, source, '\n');
-    while (lines.next()) |raw_line| {
-        const line = std.mem.trim(u8, raw_line, " \t\r");
-        if (line.len == 0 or std.mem.startsWith(u8, line, "//")) continue;
-        if (!std.mem.startsWith(u8, line, "import") and !std.mem.startsWith(u8, line, "export")) continue;
+    var lex = MiniTsLexer{ .src = source };
+    var prev_was_dot = false;
+    while (lex.next()) |tok| {
+        const was_dot = prev_was_dot;
+        prev_was_dot = (tok.kind == .punct and std.mem.eql(u8, tok.text, "."));
+        if (was_dot or tok.kind != .ident) continue;
 
-        const search_from: []const u8 = if (std.mem.indexOf(u8, line, "from")) |fi|
-            line[fi + 4 ..]
-        else if (std.mem.startsWith(u8, line, "import "))
-            line[7..]
-        else
+        const is_import = std.mem.eql(u8, tok.text, "import");
+        const is_export = std.mem.eql(u8, tok.text, "export");
+        if (!is_import and !is_export) continue;
+
+        var first = lex.next() orelse break;
+        if (is_import and first.kind == .str) {
+            try appendUniqueSpec(allocator, &specs, first.text);
             continue;
+        }
+        if (is_import and first.kind == .punct and std.mem.eql(u8, first.text, "(")) {
+            continue; // dynamic import(...)
+        }
+        if (is_export) {
+            if (first.kind == .ident and std.mem.eql(u8, first.text, "type")) {
+                first = lex.next() orelse break;
+            }
+            const ok_reexport = first.kind == .punct and (std.mem.eql(u8, first.text, "*") or std.mem.eql(u8, first.text, "{"));
+            if (!ok_reexport) {
+                prev_was_dot = (first.kind == .punct and std.mem.eql(u8, first.text, "."));
+                continue;
+            }
+        }
 
-        const q_pos = std.mem.indexOfAny(u8, search_from, "'\"") orelse continue;
-        const quote = search_from[q_pos];
-        const rest = search_from[q_pos + 1 ..];
-        const end_pos = std.mem.indexOfScalar(u8, rest, quote) orelse continue;
-        const spec = rest[0..end_pos];
-        if (!std.mem.startsWith(u8, spec, ".")) continue;
-
-        var dup = false;
-        for (specs.items) |ex| {
-            if (std.mem.eql(u8, ex, spec)) {
-                dup = true;
+        // Scan clause tokens tracking `{ ... }` depth until `from "<spec>"` at depth 0 or `;`.
+        var brace_depth: usize = if (first.kind == .punct and std.mem.eql(u8, first.text, "{")) 1 else 0;
+        while (lex.next()) |ct| {
+            if (ct.kind == .punct) {
+                if (std.mem.eql(u8, ct.text, "{")) {
+                    brace_depth += 1;
+                } else if (std.mem.eql(u8, ct.text, "}")) {
+                    if (brace_depth > 0) brace_depth -= 1;
+                } else if (std.mem.eql(u8, ct.text, ";") and brace_depth == 0) {
+                    break;
+                }
+            } else if (brace_depth == 0 and ct.kind == .ident and std.mem.eql(u8, ct.text, "from")) {
+                if (lex.next()) |spec_tok| {
+                    if (spec_tok.kind == .str) {
+                        try appendUniqueSpec(allocator, &specs, spec_tok.text);
+                    }
+                }
                 break;
             }
         }
-        if (!dup) try specs.append(allocator, try allocator.dupe(u8, spec));
     }
     return specs.toOwnedSlice(allocator);
 }
@@ -334,16 +447,29 @@ test "ReverseImportGraph expands callee edits transitively in topological callee
 
     const src =
         \\// import { ignored } from "./nope";
-        \\import { vec } from "./math";
+        \\/*
+        \\import { blocked } from "./in-block-comment";
+        \\*/
+        \\const str = "import { fake } from './in-string'";
+        \\import {
+        \\  vec,
+        \\  mat,
+        \\} from "./math";
         \\import { ui } from "@dong/ui";
-        \\export { step } from "./sub/physics.ts";
+        \\export {
+        \\  step,
+        \\} from "./sub/physics.ts";
+        \\import "./side-effect";
+        \\export * as helpers from "./helpers";
     ;
     const specs = try extractRelativeImportSpecifiersAlloc(alloc, src);
     defer {
         for (specs) |s| alloc.free(s);
         alloc.free(specs);
     }
-    try std.testing.expectEqual(@as(usize, 2), specs.len);
+    try std.testing.expectEqual(@as(usize, 4), specs.len);
     try std.testing.expectEqualStrings("./math", specs[0]);
     try std.testing.expectEqualStrings("./sub/physics.ts", specs[1]);
+    try std.testing.expectEqualStrings("./side-effect", specs[2]);
+    try std.testing.expectEqualStrings("./helpers", specs[3]);
 }

@@ -762,9 +762,14 @@ pub fn applyBatchSchemaMigrations(
     if (targets.len == 0) return .{};
     if (targets.len > 64) return error.UnsupportedLayout;
 
-    // Phase 0 (Pre-validation & Borrow Guard — ZERO allocations, ZERO mutations)
+    // Heap-allocate `validated` so stack frame stays tiny even on 512 KB worker threads.
+    const alloc = world.allocator;
+    const validated = alloc.alloc(ValidatedTarget, targets.len) catch return error.OutOfMemory;
+    defer alloc.free(validated);
+
+    // Phase 0 (Pre-validation & Borrow Guard — ZERO mutations)
     var seen_mask: u64 = 0;
-    var validated: [64]ValidatedTarget = undefined;
+    var changed_mask: u64 = 0;
     var any_changed = false;
 
     for (targets, 0..) |t, i| {
@@ -773,7 +778,10 @@ pub fn applyBatchSchemaMigrations(
         if ((seen_mask & bit) != 0) return error.DuplicateComponentInBatch;
         seen_mask |= bit;
         validated[i] = vt;
-        if (vt.changed) any_changed = true;
+        if (vt.changed) {
+            any_changed = true;
+            changed_mask |= bit;
+        }
     }
 
     if (!any_changed) {
@@ -786,8 +794,34 @@ pub fn applyBatchSchemaMigrations(
         };
     }
 
+    // Acquire write borrows in deterministic canonical order across ALL affected columns
+    // BEFORE reading/staging buffers and release via `defer` AFTER Phase 2 commits!
+    var locked_cols: std.ArrayListUnmanaged(*DynamicColumn) = .empty;
+    defer {
+        var li = locked_cols.items.len;
+        while (li > 0) {
+            li -= 1;
+            locked_cols.items[li].releaseWrite();
+        }
+        locked_cols.deinit(alloc);
+    }
+    for (world.archetypes.items) |*arch| {
+        if ((arch.mask & changed_mask) == 0) continue;
+        for (arch.chunks.items) |chunk| {
+            for (0..world.schemas.items.len) |ci| {
+                const cid: u32 = @intCast(ci);
+                if ((changed_mask & DynamicEcsWorld.maskFor(cid)) == 0) continue;
+                const col = chunk.findColumn(cid) orelse continue;
+                col.acquireWrite() catch return error.ActiveChunkBorrow;
+                locked_cols.append(alloc, col) catch {
+                    col.releaseWrite();
+                    return error.OutOfMemory;
+                };
+            }
+        }
+    }
+
     // Phase 1 (Prepare / Stage — ALL allocations occur here; 100% OOM rollback via `errdefer`)
-    const alloc = world.allocator;
     const staged = alloc.alloc(StagedComponent, targets.len) catch return error.OutOfMemory;
     var staged_built: usize = 0;
     var committed = false;
@@ -880,11 +914,13 @@ pub fn migrateComponentByNameInPlace(
     return applyBatchSchemaMigrations(world, &single);
 }
 
-fn jsonOptUsize(obj: std.json.ObjectMap, key: []const u8) ?usize {
+fn jsonOptUsizeStrict(obj: std.json.ObjectMap, key: []const u8) MigrationError!?usize {
     const v = obj.get(key) orelse return null;
     return switch (v) {
-        .integer => |iv| if (iv >= 0) @intCast(iv) else null,
-        else => null,
+        .null => null,
+        .integer => |iv| if (iv >= 0) std.math.cast(usize, iv) orelse return error.MalformedMetadata else return error.MalformedMetadata,
+        .number_string => |ns| std.fmt.parseInt(usize, ns, 10) catch return error.MalformedMetadata,
+        else => return error.MalformedMetadata,
     };
 }
 
@@ -894,8 +930,17 @@ fn jsonDefaultToFieldValue(kind: ComponentFieldKind, v: std.json.Value) Migratio
         .bool => |b| .{ .boolean = b },
         .integer => |iv| .{ .int = iv },
         .float => |fv| .{ .float = fv },
+        .string => |s| blk: {
+            if (kind == .u64 or kind == .u32 or kind == .u16 or kind == .u8) {
+                if (std.fmt.parseInt(u64, s, 10)) |uv| break :blk .{ .uint = uv } else |_| {}
+            }
+            if (std.fmt.parseInt(i64, s, 10)) |iv| break :blk .{ .int = iv } else |_| {}
+            if (std.fmt.parseInt(u64, s, 10)) |uv| break :blk .{ .uint = uv } else |_| {}
+            return error.InvalidDefaultValue;
+        },
         .number_string => |ns| blk: {
             if (std.fmt.parseInt(i64, ns, 10)) |iv| break :blk .{ .int = iv } else |_| {}
+            if (std.fmt.parseInt(u64, ns, 10)) |uv| break :blk .{ .uint = uv } else |_| {}
             if (std.fmt.parseFloat(f64, ns)) |fv| break :blk .{ .float = fv } else |_| {}
             return error.InvalidDefaultValue;
         },
@@ -904,8 +949,73 @@ fn jsonDefaultToFieldValue(kind: ComponentFieldKind, v: std.json.Value) Migratio
     return tweak_tx.coerceTweakValue(kind, raw) catch return error.InvalidDefaultValue;
 }
 
+fn appendTmetaTargetsFromArray(
+    world: *const DynamicEcsWorld,
+    a: std.mem.Allocator,
+    items: []const std.json.Value,
+    from_types: bool,
+    seen_comp_mask: *u64,
+    targets: *std.ArrayListUnmanaged(TargetComponentSchema),
+) MigrationError!void {
+    for (items) |item| {
+        if (item != .object) continue;
+        const obj = item.object;
+        const name_v = obj.get("name") orelse continue;
+        if (name_v != .string or name_v.string.len == 0) continue;
+
+        const is_comp = (!from_types) or
+            (if (obj.get("isComponent")) |v| (v == .bool and v.bool) else false) or
+            (if (obj.get("kind")) |v| (v == .string and std.mem.eql(u8, v.string, "component")) else false) or
+            (obj.get("componentId") != null);
+        if (!is_comp) continue;
+
+        const comp_id = world.findComponentByName(name_v.string) orelse continue;
+        const comp_bit = DynamicEcsWorld.maskFor(comp_id);
+        const fields_v = obj.get("fields") orelse {
+            if (from_types or (seen_comp_mask.* & comp_bit) != 0) continue;
+            return error.InvalidSchema;
+        };
+        if (fields_v != .array or fields_v.array.items.len == 0) {
+            if ((seen_comp_mask.* & comp_bit) != 0) continue;
+            return error.InvalidSchema;
+        }
+        if ((seen_comp_mask.* & comp_bit) != 0) continue;
+
+        const tfields = a.alloc(TargetFieldSpec, fields_v.array.items.len) catch return error.OutOfMemory;
+        for (fields_v.array.items, 0..) |fval, fi| {
+            if (fval != .object) return error.MalformedMetadata;
+            const fo = fval.object;
+            const fname_v = fo.get("name") orelse return error.InvalidSchema;
+            const ftype_v = fo.get("type") orelse fo.get("kind") orelse return error.InvalidSchema;
+            if (fname_v != .string or ftype_v != .string) return error.InvalidSchema;
+            const fkind = ComponentFieldKind.fromName(ftype_v.string) orelse return error.IncompatibleFieldType;
+            const foff = try jsonOptUsizeStrict(fo, "offset");
+            const fdef: ?FieldValue = if (fo.get("defaultVal")) |dv| try jsonDefaultToFieldValue(fkind, dv) else null;
+            tfields[fi] = .{
+                .name = fname_v.string,
+                .kind = fkind,
+                .offset = foff,
+                .default_value = fdef,
+            };
+        }
+
+        const exp_stride = try jsonOptUsizeStrict(obj, "stride");
+        const exp_align = (try jsonOptUsizeStrict(obj, "align")) orelse (try jsonOptUsizeStrict(obj, "alignment"));
+        seen_comp_mask.* |= comp_bit;
+        targets.append(a, .{
+            .comp_id = comp_id,
+            .component_name = name_v.string,
+            .fields = tfields,
+            .expected_stride = exp_stride,
+            .expected_alignment = exp_align,
+        }) catch return error.OutOfMemory;
+    }
+}
+
 /// Parse a canonical `tsfg.tmeta` envelope (or `tsfg.unified-tmeta` JSON) and atomically migrate
 /// every matching registered component in `world` using its reflected field layouts and defaults.
+/// Merges BOTH `"types"` (`isComponent`) and `"components"` and fails closed if any registered
+/// live component disappears from `.tmeta`.
 pub fn applyTmetaSchemaMigrations(
     world: *DynamicEcsWorld,
     scratch_allocator: std.mem.Allocator,
@@ -933,60 +1043,30 @@ pub fn applyTmetaSchemaMigrations(
         }
     }
 
-    const from_types = blk: {
-        if (root.get("types")) |tv| {
-            if (tv == .array and tv.array.items.len > 0) break :blk true;
-        }
-        break :blk false;
-    };
-    const type_arr_val = if (from_types)
-        root.get("types").?
-    else
-        root.get("components") orelse root.get("types") orelse return .{};
-    if (type_arr_val != .array) return error.MalformedMetadata;
-
     var targets: std.ArrayListUnmanaged(TargetComponentSchema) = .empty;
-    for (type_arr_val.array.items) |item| {
-        if (item != .object) continue;
-        const obj = item.object;
-        const name_v = obj.get("name") orelse continue;
-        if (name_v != .string or name_v.string.len == 0) continue;
+    var seen_comp_mask: u64 = 0;
+    var saw_section = false;
 
-        const is_comp = (!from_types) or
-            (if (obj.get("isComponent")) |v| (v == .bool and v.bool) else false) or
-            (if (obj.get("kind")) |v| (v == .string and std.mem.eql(u8, v.string, "component")) else false) or
-            (obj.get("componentId") != null);
-        const comp_id = world.findComponentByName(name_v.string) orelse continue;
-        if (!is_comp and obj.get("kind") != null) continue;
+    if (root.get("types")) |tv| {
+        if (tv != .array) return error.MalformedMetadata;
+        saw_section = true;
+        try appendTmetaTargetsFromArray(world, a, tv.array.items, true, &seen_comp_mask, &targets);
+    }
+    if (root.get("components")) |cv| {
+        if (cv != .array) return error.MalformedMetadata;
+        saw_section = true;
+        try appendTmetaTargetsFromArray(world, a, cv.array.items, false, &seen_comp_mask, &targets);
+    }
+    if (!saw_section) return .{};
 
-        const fields_v = obj.get("fields") orelse return error.InvalidSchema;
-        if (fields_v != .array or fields_v.array.items.len == 0) return error.InvalidSchema;
-
-        const tfields = a.alloc(TargetFieldSpec, fields_v.array.items.len) catch return error.OutOfMemory;
-        for (fields_v.array.items, 0..) |fval, fi| {
-            if (fval != .object) return error.MalformedMetadata;
-            const fo = fval.object;
-            const fname_v = fo.get("name") orelse return error.InvalidSchema;
-            const ftype_v = fo.get("type") orelse fo.get("kind") orelse return error.InvalidSchema;
-            if (fname_v != .string or ftype_v != .string) return error.InvalidSchema;
-            const fkind = ComponentFieldKind.fromName(ftype_v.string) orelse return error.IncompatibleFieldType;
-            const foff = jsonOptUsize(fo, "offset");
-            const fdef: ?FieldValue = if (fo.get("defaultVal")) |dv| try jsonDefaultToFieldValue(fkind, dv) else null;
-            tfields[fi] = .{
-                .name = fname_v.string,
-                .kind = fkind,
-                .offset = foff,
-                .default_value = fdef,
-            };
+    // Fail closed if any live registered structured component disappeared from `.tmeta`!
+    for (world.schemas.items, 0..) |sch, ci| {
+        const cid: u32 = @intCast(ci);
+        if (sch.fields.len == 0 or sch.metadata_stripped) continue;
+        const bit = DynamicEcsWorld.maskFor(cid);
+        if ((seen_comp_mask & bit) == 0) {
+            return error.UnknownComponent;
         }
-
-        targets.append(a, .{
-            .comp_id = comp_id,
-            .component_name = name_v.string,
-            .fields = tfields,
-            .expected_stride = jsonOptUsize(obj, "stride"),
-            .expected_alignment = jsonOptUsize(obj, "align") orelse jsonOptUsize(obj, "alignment"),
-        }) catch return error.OutOfMemory;
     }
 
     return applyBatchSchemaMigrations(world, targets.items);

@@ -71,6 +71,8 @@ const SpinMutex = struct {
     }
 };
 
+pub const MAX_INTERNAL_POOL_WORKERS: usize = 32;
+
 const WorkDeque = struct {
     mu: SpinMutex = .{},
     buf: []usize = &.{},
@@ -83,8 +85,9 @@ const WorkDeque = struct {
             self.tail = 0;
             return;
         }
+        const new_buf = try allocator.alloc(usize, cap);
         if (self.buf.len > 0) allocator.free(self.buf);
-        self.buf = try allocator.alloc(usize, cap);
+        self.buf = new_buf;
         self.head = 0;
         self.tail = 0;
     }
@@ -147,6 +150,7 @@ pub const PersistentThreadPool = struct {
     worker_arenas: []ValueArena,
     // Job dispatch coordination
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    in_flight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     epoch: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     active_workers: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     total_dispatches: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -159,8 +163,8 @@ pub const PersistentThreadPool = struct {
     failed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     borrow_conflict: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    worker_active: [32]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** 32,
-    worker_thread_ids: [32]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** 32,
+    worker_active: [MAX_INTERNAL_POOL_WORKERS]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** MAX_INTERNAL_POOL_WORKERS,
+    worker_thread_ids: [MAX_INTERNAL_POOL_WORKERS]std.atomic.Value(u32) = [_]std.atomic.Value(u32){std.atomic.Value(u32).init(0)} ** MAX_INTERNAL_POOL_WORKERS,
 
     pub fn create(allocator: std.mem.Allocator, worker_count: usize) !*PersistentThreadPool {
         return createWithConfig(allocator, worker_count, false, DEFAULT_WORKER_SCRATCH_BYTES);
@@ -176,7 +180,7 @@ pub const PersistentThreadPool = struct {
         deterministic: bool,
         worker_scratch_bytes: usize,
     ) !*PersistentThreadPool {
-        const wc = if (deterministic) 1 else @max(worker_count, 1);
+        const wc = if (deterministic) 1 else @min(@max(worker_count, 1), MAX_INTERNAL_POOL_WORKERS);
         const scratch_bytes = if (worker_scratch_bytes == 0) DEFAULT_WORKER_SCRATCH_BYTES else worker_scratch_bytes;
         const self = try allocator.create(PersistentThreadPool);
         errdefer allocator.destroy(self);
@@ -239,6 +243,10 @@ pub const PersistentThreadPool = struct {
 
     pub fn destroy(self: *PersistentThreadPool) void {
         self.deinit();
+    }
+
+    pub fn isBusy(self: *const PersistentThreadPool) bool {
+        return self.in_flight.load(.acquire) != 0 or self.active_workers.load(.acquire) != 0;
     }
 
     pub fn getTotalDispatches(self: *const PersistentThreadPool) u64 {
@@ -368,6 +376,10 @@ pub const PersistentThreadPool = struct {
         comptime worker_fn: fn (@TypeOf(ctx), usize, *ValueArena) anyerror!void,
     ) !JobStats {
         if (task_count == 0) return .{ .deterministic = self.deterministic };
+        if (self.in_flight.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) {
+            return error.JobFailed;
+        }
+        defer self.in_flight.store(0, .release);
         _ = self.total_dispatches.fetchAdd(1, .acq_rel);
 
         // Deterministic single-thread fallback mode (exact 0..task_count sequential execution)

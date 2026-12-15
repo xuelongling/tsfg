@@ -217,6 +217,12 @@ pub const VulkanGpuDevice = struct {
         if (create_dev(physical, &dci, null, &device) != vk.VK_SUCCESS or device == null) {
             return error.VulkanCallFailed;
         }
+        errdefer {
+            if (gdpa(device, "vkDestroyDevice")) |raw_destroy| {
+                const destroy_dev: vk.DestroyDeviceFn = @ptrCast(@alignCast(raw_destroy));
+                destroy_dev(device, null);
+            }
+        }
 
         const vk_fns = try vk.loadDeviceFns(
             gipa,
@@ -259,7 +265,6 @@ pub const VulkanGpuDevice = struct {
             if (self.pipe_layout != 0) vk_fns.DestroyPipelineLayout(device, self.pipe_layout, null);
             if (self.desc_pool != 0) vk_fns.DestroyDescriptorPool(device, self.desc_pool, null);
             if (self.desc_layout != 0) vk_fns.DestroyDescriptorSetLayout(device, self.desc_layout, null);
-            if (vk_fns.DestroyDevice) |destroy_dev| destroy_dev(device, null);
         }
         vk_fns.GetDeviceQueue.?(device, compute_qf, 0, &self.queue);
 
@@ -318,6 +323,7 @@ pub const VulkanGpuDevice = struct {
                 _ = self.vk.DeviceWaitIdle(self.device);
             }
         }
+        const pending_timeout = self.device_lost and self.in_flight_internal_submits > 0;
         ext_dev.releaseAllExternalResources(self);
 
         if (self.current_kernel) |k| {
@@ -327,11 +333,13 @@ pub const VulkanGpuDevice = struct {
         for (self.retired_kernels.items) |k| pipeline_mod.destroyKernelVersion(self, k);
         self.retired_kernels.deinit(self.allocator);
 
-        if (self.owns_command_pool and self.cmd_pool != 0) self.vk.DestroyCommandPool(self.device, self.cmd_pool, null);
-        if (self.pipe_cache != 0) self.vk.DestroyPipelineCache(self.device, self.pipe_cache, null);
-        if (self.pipe_layout != 0) self.vk.DestroyPipelineLayout(self.device, self.pipe_layout, null);
-        if (self.desc_pool != 0) self.vk.DestroyDescriptorPool(self.device, self.desc_pool, null);
-        if (self.desc_layout != 0) self.vk.DestroyDescriptorSetLayout(self.device, self.desc_layout, null);
+        if (!pending_timeout) {
+            if (self.owns_command_pool and self.cmd_pool != 0) self.vk.DestroyCommandPool(self.device, self.cmd_pool, null);
+            if (self.pipe_cache != 0) self.vk.DestroyPipelineCache(self.device, self.pipe_cache, null);
+            if (self.pipe_layout != 0) self.vk.DestroyPipelineLayout(self.device, self.pipe_layout, null);
+            if (self.desc_pool != 0) self.vk.DestroyDescriptorPool(self.device, self.desc_pool, null);
+            if (self.desc_layout != 0) self.vk.DestroyDescriptorSetLayout(self.device, self.desc_layout, null);
+        }
         if (self.owns_device and self.device != null) {
             if (self.vk.DestroyDevice) |destroy_dev| destroy_dev(self.device, null);
         }
@@ -411,7 +419,8 @@ pub const VulkanGpuDevice = struct {
     fn createHostVisibleBufferWithUsage(self: *VulkanGpuDevice, byte_size: usize, usage: u32, is_uniform: bool) GpuError!GpuBuffer {
         if (self.device_lost) return error.DeviceLost;
         if (byte_size == 0) return error.InvalidBufferRange;
-        if (self.memory_used_bytes + byte_size > self.memory_budget_bytes) {
+        const est_used = std.math.add(usize, self.memory_used_bytes, byte_size) catch return error.GpuOutOfMemory;
+        if (est_used > self.memory_budget_bytes) {
             return error.GpuOutOfMemory;
         }
         const bci = vk.VkBufferCreateInfo{
@@ -424,7 +433,9 @@ pub const VulkanGpuDevice = struct {
 
         var req: vk.VkMemoryRequirements = undefined;
         self.vk.GetBufferMemoryRequirements(self.device, buf, &req);
-        if (self.memory_used_bytes + req.size > self.memory_budget_bytes) {
+        const alloc_sz: usize = std.math.cast(usize, req.size) orelse return error.GpuOutOfMemory;
+        const next_used = std.math.add(usize, self.memory_used_bytes, alloc_sz) catch return error.GpuOutOfMemory;
+        if (next_used > self.memory_budget_bytes) {
             return error.GpuOutOfMemory;
         }
         const mtype = try self.findHostVisibleMemType(req.memoryTypeBits);
@@ -434,8 +445,7 @@ pub const VulkanGpuDevice = struct {
         errdefer self.vk.FreeMemory(self.device, mem, null);
 
         if (self.vk.BindBufferMemory(self.device, buf, mem, 0) != vk.VK_SUCCESS) return error.VulkanCallFailed;
-        const alloc_sz: usize = @intCast(req.size);
-        self.memory_used_bytes += alloc_sz;
+        self.memory_used_bytes = next_used;
         return .{
             .buffer = buf,
             .memory = mem,
@@ -468,7 +478,8 @@ pub const VulkanGpuDevice = struct {
     pub fn createDeviceLocalBuffer(self: *VulkanGpuDevice, byte_size: usize) GpuError!GpuBuffer {
         if (self.device_lost) return error.DeviceLost;
         if (byte_size == 0) return error.InvalidBufferRange;
-        if (self.memory_used_bytes + byte_size > self.memory_budget_bytes) return error.GpuOutOfMemory;
+        const est_used = std.math.add(usize, self.memory_used_bytes, byte_size) catch return error.GpuOutOfMemory;
+        if (est_used > self.memory_budget_bytes) return error.GpuOutOfMemory;
         const usage = vk.VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | vk.VK_BUFFER_USAGE_TRANSFER_SRC_BIT | vk.VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         const bci = vk.VkBufferCreateInfo{
             .size = byte_size,
@@ -480,7 +491,9 @@ pub const VulkanGpuDevice = struct {
 
         var req: vk.VkMemoryRequirements = undefined;
         self.vk.GetBufferMemoryRequirements(self.device, buf, &req);
-        if (self.memory_used_bytes + req.size > self.memory_budget_bytes) return error.GpuOutOfMemory;
+        const alloc_sz: usize = std.math.cast(usize, req.size) orelse return error.GpuOutOfMemory;
+        const next_used = std.math.add(usize, self.memory_used_bytes, alloc_sz) catch return error.GpuOutOfMemory;
+        if (next_used > self.memory_budget_bytes) return error.GpuOutOfMemory;
 
         const chosen = self.findDeviceLocalMemType(req.memoryTypeBits) orelse .{
             .idx = try self.findHostVisibleMemType(req.memoryTypeBits),
@@ -492,8 +505,7 @@ pub const VulkanGpuDevice = struct {
         errdefer self.vk.FreeMemory(self.device, mem, null);
 
         if (self.vk.BindBufferMemory(self.device, buf, mem, 0) != vk.VK_SUCCESS) return error.VulkanCallFailed;
-        const alloc_sz: usize = @intCast(req.size);
-        self.memory_used_bytes += alloc_sz;
+        self.memory_used_bytes = next_used;
         return .{
             .buffer = buf,
             .memory = mem,
@@ -512,10 +524,11 @@ pub const VulkanGpuDevice = struct {
         byte_len: usize,
         upload: bool,
     ) GpuError!void {
+        var keep_in_flight = false;
         var cmd: vk.VkCommandBuffer = null;
         const cb_ai = vk.VkCommandBufferAllocateInfo{ .commandPool = self.cmd_pool };
         if (self.vk.AllocateCommandBuffers(self.device, &cb_ai, &cmd) != vk.VK_SUCCESS or cmd == null) return error.VulkanCallFailed;
-        defer self.vk.FreeCommandBuffers(self.device, self.cmd_pool, 1, &cmd);
+        defer if (!keep_in_flight) self.vk.FreeCommandBuffers(self.device, self.cmd_pool, 1, &cmd);
 
         const begin_info = vk.VkCommandBufferBeginInfo{};
         if (self.vk.BeginCommandBuffer(cmd, &begin_info) != vk.VK_SUCCESS) return error.VulkanCallFailed;
@@ -544,7 +557,7 @@ pub const VulkanGpuDevice = struct {
         const fci = vk.VkFenceCreateInfo{};
         var fence: vk.VkFence = 0;
         if (self.vk.CreateFence(self.device, &fci, null, &fence) != vk.VK_SUCCESS) return error.VulkanCallFailed;
-        defer self.vk.DestroyFence(self.device, fence, null);
+        defer if (!keep_in_flight) self.vk.DestroyFence(self.device, fence, null);
 
         const sub = vk.VkSubmitInfo{ .pCommandBuffers = &cmd };
         const qres = self.submitToQueue(&sub, fence);
@@ -553,7 +566,20 @@ pub const VulkanGpuDevice = struct {
             return error.DeviceLost;
         }
         if (qres != vk.VK_SUCCESS) return error.VulkanCallFailed;
-        if (self.vk.WaitForFences(self.device, 1, &fence, 1, 10_000_000_000) != vk.VK_SUCCESS) return error.FenceTimeout;
+        self.in_flight_internal_submits += 1;
+        defer if (!keep_in_flight) {
+            if (self.in_flight_internal_submits > 0) self.in_flight_internal_submits -= 1;
+        };
+        const wres = self.vk.WaitForFences(self.device, 1, &fence, 1, 10_000_000_000);
+        if (wres == vk.VK_ERROR_DEVICE_LOST) {
+            self.device_lost = true;
+            return error.DeviceLost;
+        }
+        if (wres != vk.VK_SUCCESS) {
+            keep_in_flight = true;
+            self.device_lost = true;
+            return error.FenceTimeout;
+        }
     }
 
     pub fn destroyBuffer(self: *VulkanGpuDevice, b: *GpuBuffer) void {
@@ -665,7 +691,8 @@ pub const VulkanGpuDevice = struct {
         for (bound_buffers, 0..) |bb, i| {
             if (bb.buffer.buffer == 0 or bb.offset >= bb.buffer.byte_size) return error.InvalidBufferRange;
             const effective_range = if (bb.range == 0) bb.buffer.byte_size - bb.offset else bb.range;
-            if (effective_range == 0 or bb.offset + effective_range > bb.buffer.byte_size) return error.InvalidBufferRange;
+            const end_off = std.math.add(u64, bb.offset, effective_range) catch return error.InvalidBufferRange;
+            if (effective_range == 0 or end_off > bb.buffer.byte_size) return error.InvalidBufferRange;
 
             var desc_type: u32 = if (bb.buffer.is_uniform) vk.VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER else vk.VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             if (kv.bindings.len > 0) {
@@ -761,6 +788,11 @@ pub const VulkanGpuDevice = struct {
     pub fn waitAndComplete(self: *VulkanGpuDevice, disp: *InFlightDispatch) GpuError!void {
         if (disp.completed) return;
         const wr = if (self.device_lost) vk.VK_ERROR_DEVICE_LOST else self.vk.WaitForFences(self.device, 1, &disp.fence, 1, 10_000_000_000);
+        if (wr != vk.VK_SUCCESS and wr != vk.VK_ERROR_DEVICE_LOST) {
+            // Submission is still pending on VkQueue: retain fence/cmdbuf/dset and mark device_lost!
+            self.device_lost = true;
+            return error.FenceTimeout;
+        }
         self.vk.DestroyFence(self.device, disp.fence, null);
         self.vk.FreeCommandBuffers(self.device, self.cmd_pool, 1, &disp.cmd);
         _ = self.vk.FreeDescriptorSets(self.device, self.desc_pool, 1, &disp.dset);
@@ -771,7 +803,6 @@ pub const VulkanGpuDevice = struct {
             self.device_lost = true;
             return error.DeviceLost;
         }
-        if (wr != vk.VK_SUCCESS) return error.FenceTimeout;
     }
 
     pub fn reclaimRetiredKernels(self: *VulkanGpuDevice) void {

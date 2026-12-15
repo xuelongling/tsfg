@@ -9,7 +9,9 @@ const platform = @import("../tsfg-platform.zig");
 const hot_reload = @import("../hot-reload.zig");
 const rt_facade = @import("../tsfg-runtime.zig");
 const c_eng = @import("engine.zig");
+const numeric_ops = @import("../core/numeric-ops.zig");
 const cross_tier_globals = @import("../cross-tier/module-globals.zig");
+const cross_tier_reg = @import("../cross-tier/registry.zig");
 const cross_tier_thunks = @import("../cross-tier/thunks.zig");
 
 const TsfgEngine = c_eng.TsfgEngine;
@@ -29,6 +31,24 @@ const TRAP_OOM = c_eng.TRAP_OOM;
 const TRAP_INVALID_HANDLE = c_eng.TRAP_INVALID_HANDLE;
 const unwrapEngine = c_eng.unwrapEngine;
 const unwrapObj = c_eng.unwrapObj;
+
+/// 13-entry pure-software deterministic transcendental math table bound into `hot-dll`/`hot-so`
+/// via optional `tsfg_hot_bind_det_math` (exact index order 0..12).
+pub const DET_MATH_FN_TABLE = [13]*const anyopaque{
+    @ptrCast(&numeric_ops.tsfg_rt_det_sqrt_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_sin_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_cos_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_tan_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_asin_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_acos_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_atan_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_atan2_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_exp_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_log_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_pow_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_cbrt_f64),
+    @ptrCast(&numeric_ops.tsfg_rt_det_hypot_f64),
+};
 
 const NativeLibSpinLock = struct {
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
@@ -54,7 +74,7 @@ const NativeLibRefEntry = struct {
 var g_native_lib_lock: NativeLibSpinLock = .{};
 var g_native_lib_refs: std.AutoHashMapUnmanaged(usize, NativeLibRefEntry) = .empty;
 var g_next_aot_cell_base: std.atomic.Value(u32) = std.atomic.Value(u32).init(0x2000_0000);
-var g_next_aot_global_block: std.atomic.Value(u32) = std.atomic.Value(u32).init(1);
+var g_next_aot_global_block: std.atomic.Value(u32) = std.atomic.Value(u32).init(cross_tier_globals.AOT_BLOCK_IDX_MIN);
 
 pub const TsfgModuleKind = enum(u8) {
     vm_bytecode = 0,
@@ -397,40 +417,35 @@ fn lookupAotExportFn(mh: *TsfgModule, name: []const u8, out_idx: ?*u32) ?TsfgHot
     return null;
 }
 
-pub fn loadModuleEx(
+fn loadModuleExImpl(
+    eng: *TsfgEngine,
     handle: ?*anyopaque,
-    bc_ptr: ?[*]const u8,
-    bc_len: usize,
+    bc_slice: []const u8,
     flags: u32,
-) ?*anyopaque {
-    const eng = unwrapEngine(handle) orelse return null;
-    const ptr = bc_ptr orelse return null;
-    if (bc_len == 0) return null;
-
-    const mod_ptr = eng.allocator.create(bytecode.VerifiedModule) catch return null;
+) !?*anyopaque {
+    const mod_ptr = try eng.allocator.create(bytecode.VerifiedModule);
     errdefer eng.allocator.destroy(mod_ptr);
-    mod_ptr.* = bytecode.verifyAndPredecode(eng.allocator, ptr[0..bc_len], null) catch return null;
+    mod_ptr.* = try bytecode.verifyAndPredecode(eng.allocator, bc_slice, null);
     errdefer mod_ptr.deinit();
-    const inst = vm.VmInstance.create(eng.rt, mod_ptr, &eng.rt.capabilities, .{}) catch return null;
+    const inst = try vm.VmInstance.create(eng.rt, mod_ptr, &eng.rt.capabilities, .{});
     errdefer inst.destroy();
     eng.attachVmHooks(inst);
 
     // Embedded companion VM bytecode for a static AOT executable / shared library:
     // shares Block 0 and `cell_base = 0` with static AOT and transfers ownership to `eng`.
     if ((flags & TSFG_LOAD_BIND_STATIC_COMPANION) != 0) {
-        _ = eng.cross_tier.bindCompanionVmModule(0, eng.cross_tier.globals.defaultBlock(), mod_ptr, inst) catch return null;
-        eng.vm_modules.append(eng.allocator, mod_ptr) catch return null;
-        eng.vm_instances.append(eng.allocator, inst) catch {
-            _ = eng.vm_modules.pop();
-            return null;
-        };
+        const comp_reg = try eng.cross_tier.bindCompanionVmModule(0, eng.cross_tier.globals.defaultBlock(), mod_ptr, inst);
+        errdefer eng.cross_tier.unregisterModule(comp_reg.module_id);
+        try eng.vm_modules.append(eng.allocator, mod_ptr);
+        errdefer _ = eng.vm_modules.pop();
+        try eng.vm_instances.append(eng.allocator, inst);
         return inst;
     }
 
-    const reg = eng.cross_tier.registerVmModule(mod_ptr, inst, null, "") catch return null;
+    const reg = try eng.cross_tier.registerVmModule(mod_ptr, inst, null, "");
     errdefer eng.cross_tier.unregisterModule(reg.module_id);
 
-    const mh = eng.allocator.create(TsfgModule) catch return null;
+    const mh = try eng.allocator.create(TsfgModule);
     mh.* = .{
         .kind = .vm_bytecode,
         .engine = eng,
@@ -448,6 +463,18 @@ pub fn loadModuleEx(
         }
     }
     return mh;
+}
+
+pub fn loadModuleEx(
+    handle: ?*anyopaque,
+    bc_ptr: ?[*]const u8,
+    bc_len: usize,
+    flags: u32,
+) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    const ptr = bc_ptr orelse return null;
+    if (bc_len == 0) return null;
+    return loadModuleExImpl(eng, handle, ptr[0..bc_len], flags) catch null;
 }
 
 pub fn loadHotLibraryEx(
@@ -469,6 +496,12 @@ pub fn loadHotLibraryEx(
         platform.lookupSymbol(hmod, "tsfg_module_register_host_api") orelse return null;
     const bind_fn: BindHostApiFn = @ptrCast(@alignCast(bind_raw));
     if (bind_fn(&rt_facade.HOST_API_TABLE) != 0) return null;
+
+    const BindDetMathFn = *const fn ([*]const *const anyopaque) callconv(.c) void;
+    if (platform.lookupSymbol(hmod, "tsfg_hot_bind_det_math")) |dm_raw| {
+        const bind_det_math: BindDetMathFn = @ptrCast(@alignCast(dm_raw));
+        bind_det_math(&DET_MATH_FN_TABLE);
+    }
 
     const mh = eng.allocator.create(TsfgModule) catch return null;
     mh.* = .{
@@ -509,12 +542,36 @@ pub fn loadHotLibraryEx(
         if (!gop.found_existing) {
             var gblk_idx: u32 = 0;
             if (bind_gbase_opt) |bind_gbase| {
-                var next_gb = g_next_aot_global_block.fetchAdd(1, .monotonic);
-                if (next_gb == 0 or next_gb >= 65535) {
-                    next_gb = 1;
-                    g_next_aot_global_block.store(2, .monotonic);
+                const aot_min = cross_tier_globals.AOT_BLOCK_IDX_MIN;
+                const aot_max = cross_tier_globals.AOT_BLOCK_IDX_MAX;
+                const aot_span = aot_max - aot_min + 1;
+                var candidate = g_next_aot_global_block.load(.monotonic);
+                if (candidate < aot_min or candidate > aot_max) candidate = aot_min;
+                var found_free = false;
+                var probe: u32 = 0;
+                while (probe < aot_span) : (probe += 1) {
+                    var in_use = false;
+                    var ref_it = g_native_lib_refs.iterator();
+                    while (ref_it.next()) |kv| {
+                        if (kv.key_ptr.* == lib_key) continue;
+                        if (kv.value_ptr.global_block_idx == candidate) {
+                            in_use = true;
+                            break;
+                        }
+                    }
+                    if (!in_use) {
+                        found_free = true;
+                        break;
+                    }
+                    candidate = if (candidate == aot_max) aot_min else candidate + 1;
                 }
-                gblk_idx = next_gb;
+                if (!found_free) {
+                    _ = g_native_lib_refs.remove(lib_key);
+                    eng.allocator.destroy(mh);
+                    return null;
+                }
+                g_next_aot_global_block.store(if (candidate == aot_max) aot_min else candidate + 1, .monotonic);
+                gblk_idx = candidate;
                 bind_gbase(gblk_idx << cross_tier_globals.GLOBAL_BLOCK_SHIFT);
             }
             gop.value_ptr.* = .{ .refcount = 1, .cell_base = 0, .cell_ids = &.{}, .global_block_idx = gblk_idx };
@@ -556,7 +613,11 @@ pub fn loadHotLibraryEx(
 
     const mod_gcnt: usize = if (get_gcnt_opt) |gf| blk: {
         const c = gf();
-        break :blk if (c > 0) @intCast(c) else 0;
+        if (c < 0 or c > cross_tier_globals.MAX_GLOBAL_SLOTS_PER_BLOCK) {
+            unloadModule(handle, mh);
+            return null;
+        }
+        break :blk @intCast(c);
     } else 0;
 
     const aot_reg = eng.cross_tier.registerAotModule(
@@ -688,9 +749,6 @@ pub fn unloadModule(handle: ?*anyopaque, mod_handle: ?*anyopaque) void {
             if (mh.cross_tier_mod_id != 0) {
                 eng.cross_tier.unregisterModule(mh.cross_tier_mod_id);
                 mh.cross_tier_mod_id = 0;
-            }
-            for (mh.aot_cell_ids.items) |cid| {
-                _ = registerHotNative(handle, cid, null);
             }
             mh.aot_cell_ids.deinit(eng.allocator);
             for (mh.aot_fallback_exports.items) |entry| {
@@ -1001,44 +1059,20 @@ pub fn callHot(
     if (eng.vm_instances.items.len > 0) {
         const inst = eng.vm_instances.items[eng.vm_instances.items.len - 1];
         if (actual_fn_id < inst.mod.functions.len) {
-            const env_gc = unwrapObj(env_obj);
-            const has_env = env_gc != null and inst.mod.functions[actual_fn_id].param_count == argc + 1;
-            const total_n: usize = @as(usize, argc) + (if (has_env) @as(usize, 1) else 0);
-            var stack_args: [32]vm.TypedVal = undefined;
-            if (total_n > stack_args.len) {
-                eng.aot.setTrap(TRAP_INVALID_HANDLE);
-                return TRAP_INVALID_HANDLE;
-            }
-            var idx: usize = 0;
-            if (has_env) {
-                stack_args[idx] = vm.TypedVal.fromObj(env_gc.?);
-                idx += 1;
-            }
-            if (args_ptr) |ap| {
-                for (0..argc) |k| {
-                    stack_args[idx] = vm.TypedVal.fromTsfgVal(ap[k]);
-                    idx += 1;
-                }
-            }
-            const res = inst.callFunctionReentrant(inst.mod.functions[actual_fn_id].function_id, stack_args[0..idx], .{
-                .semantic_fuel = eng.aot.fuel,
-                .physical_instructions = @max(@as(u64, 10_000_000), eng.aot.fuel *| 64),
-                .call_depth = eng.aot.max_depth -| eng.aot.cur_depth,
-            }, null);
-            eng.aot.fuel = res.fuel_remaining;
-            if (res.status == .ok) {
-                if (out_val) |dst| dst.* = res.value.toTsfgVal();
-                return 0;
-            }
-            if (res.status == .managed_exception) {
-                eng.aot.has_exc = true;
-                eng.aot.exc_val = res.value.toTsfgVal();
-                return 1;
-            }
-            const tc = c_eng.mapTrapNameToCode(res.code, TRAP_INVALID_HANDLE);
-            c_eng.recordVmTrapOutcome(&eng.aot, inst.mod, actual_fn_id, &res, tc);
-            eng.aot.setTrap(tc);
-            return tc;
+            const func = &inst.mod.functions[actual_fn_id];
+            const fallback_cell = cross_tier_reg.CrossTierFnCell{
+                .fn_id = actual_fn_id,
+                .tier = .vm,
+                .local_fn_idx = actual_fn_id,
+                .vm_mod = inst.mod,
+                .vm_inst = inst,
+                .global_block_idx = if (inst.shared_globals) |sg| sg.block_idx else 0,
+                .env_param_shift = cross_tier_reg.CrossTierRegistry.fnExpectsEnvParam(func),
+                .param_count = func.param_count,
+                .sig_hash = func.sig_hash,
+                .active = true,
+            };
+            return cross_tier_thunks.aotToVmThunk(eng, fallback_cell, env_obj, args_ptr, argc, out_val);
         }
     }
 

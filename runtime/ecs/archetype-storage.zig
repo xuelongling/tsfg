@@ -153,32 +153,32 @@ pub const DynamicColumn = struct {
     }
 
     pub fn acquireRead(self: *DynamicColumn) EcsError!void {
-        if (self.writer.load(.acquire)) return error.BorrowConflict;
-        _ = self.readers.fetchAdd(1, .acq_rel);
-        if (self.writer.load(.acquire)) {
-            _ = self.readers.fetchSub(1, .acq_rel);
+        if (self.writer.load(.seq_cst)) return error.BorrowConflict;
+        _ = self.readers.fetchAdd(1, .seq_cst);
+        if (self.writer.load(.seq_cst)) {
+            _ = self.readers.fetchSub(1, .seq_cst);
             return error.BorrowConflict;
         }
     }
 
     pub fn releaseRead(self: *DynamicColumn) void {
-        _ = self.readers.fetchSub(1, .acq_rel);
+        _ = self.readers.fetchSub(1, .seq_cst);
     }
 
     pub fn acquireWrite(self: *DynamicColumn) EcsError!void {
-        if (self.writer.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return error.BorrowConflict;
-        if (self.readers.load(.acquire) > 0) {
-            self.writer.store(false, .release);
+        if (self.writer.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) return error.BorrowConflict;
+        if (self.readers.load(.seq_cst) > 0) {
+            self.writer.store(false, .seq_cst);
             return error.BorrowConflict;
         }
     }
 
     pub fn releaseWrite(self: *DynamicColumn) void {
-        self.writer.store(false, .release);
+        self.writer.store(false, .seq_cst);
     }
 
     pub fn isBorrowed(self: *const DynamicColumn) bool {
-        return self.writer.load(.acquire) or self.readers.load(.acquire) > 0;
+        return self.writer.load(.seq_cst) or self.readers.load(.seq_cst) > 0;
     }
 
     pub fn fieldSliceF32(self: *DynamicColumn, field_idx: usize, len: usize) EcsError![]f32 {
@@ -1024,6 +1024,7 @@ pub const DynamicEcsWorld = struct {
             const stride = try cur.readInt(u32);
             const alignment = try cur.readInt(u32);
             const fcount = try cur.readInt(u32);
+            if (stride == 0 or stride > 65536) return error.CorruptSnapshot;
             if (fcount > 128) return error.CorruptSnapshot;
             if (fcount == 0) {
                 _ = world.registerComponent(sname, stride, alignment) catch return error.CorruptSnapshot;

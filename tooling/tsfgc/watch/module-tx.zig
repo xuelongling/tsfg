@@ -195,10 +195,24 @@ pub fn buildMigrateStageJsonAlloc(
     preserve_slots: []const diff_mod.PreserveSlot,
     init_fn_indices: []const u32,
 ) ![]u8 {
+    return buildMigrateStageWithTmetaJsonAlloc(allocator, bc_path, preserve_slots, init_fn_indices, null);
+}
+
+pub fn buildMigrateStageWithTmetaJsonAlloc(
+    allocator: std.mem.Allocator,
+    bc_path: []const u8,
+    preserve_slots: []const diff_mod.PreserveSlot,
+    init_fn_indices: []const u32,
+    tmeta_path_opt: ?[]const u8,
+) ![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(allocator);
     try out.appendSlice(allocator, "{\"op\":\"migrate_stage\",\"bcPath\":");
     try ju.appendJsonString(&out, allocator, bc_path);
+    if (tmeta_path_opt) |tp| {
+        try out.appendSlice(allocator, ",\"tmetaPath\":");
+        try ju.appendJsonString(&out, allocator, tp);
+    }
     try out.appendSlice(allocator, ",\"preserveSlots\":[");
     for (preserve_slots, 0..) |ps, i| {
         if (i > 0) try out.append(allocator, ',');
@@ -213,10 +227,30 @@ pub fn buildMigrateStageJsonAlloc(
     return out.toOwnedSlice(allocator);
 }
 
-pub fn buildMigrateCommitJsonAlloc(allocator: std.mem.Allocator, new_snap: *const diff_mod.ModuleSnapshot) ![]u8 {
+pub fn buildMigrateCommitJsonAlloc(
+    allocator: std.mem.Allocator,
+    new_snap: *const diff_mod.ModuleSnapshot,
+) ![]u8 {
+    return buildMigrateCommitWithTmetaJsonAlloc(allocator, new_snap, null);
+}
+
+pub fn buildMigrateCommitWithTmetaJsonAlloc(
+    allocator: std.mem.Allocator,
+    new_snap: *const diff_mod.ModuleSnapshot,
+    tmeta_path_opt: ?[]const u8,
+) ![]u8 {
     const manifest = try diff_mod.buildRuntimeManifestJsonAlloc(allocator, new_snap);
     defer allocator.free(manifest);
-    return std.fmt.allocPrint(allocator, "{{\"op\":\"migrate_commit\",\"functions\":{s}}}", .{manifest});
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "{\"op\":\"migrate_commit\",\"functions\":");
+    try out.appendSlice(allocator, manifest);
+    if (tmeta_path_opt) |tp| {
+        try out.appendSlice(allocator, ",\"tmetaPath\":");
+        try ju.appendJsonString(&out, allocator, tp);
+    }
+    try out.append(allocator, '}');
+    return out.toOwnedSlice(allocator);
 }
 
 pub fn buildMigrateRollbackJsonAlloc(allocator: std.mem.Allocator) ![]u8 {
@@ -270,6 +304,7 @@ pub fn executeModuleReloadTx(
     new_snap: *const diff_mod.ModuleSnapshot,
     preserve_slots: []const diff_mod.PreserveSlot,
     to_epoch: u64,
+    tmeta_path_opt: ?[]const u8,
 ) !TxOutcome {
     const begin_rpc = try buildMigrateBeginJsonAlloc(allocator, new_snap.static_schema_hash, to_epoch);
     defer allocator.free(begin_rpc);
@@ -284,7 +319,7 @@ pub fn executeModuleReloadTx(
     }
     allocator.free(begin_resp);
 
-    const stage_rpc = try buildMigrateStageJsonAlloc(allocator, bc_path, preserve_slots, new_snap.init_fn_indices);
+    const stage_rpc = try buildMigrateStageWithTmetaJsonAlloc(allocator, bc_path, preserve_slots, new_snap.init_fn_indices, tmeta_path_opt);
     defer allocator.free(stage_rpc);
     const stage_resp = try conn.sendLineAlloc(stage_rpc);
     if (!isRpcOk(allocator, stage_resp)) {
@@ -300,7 +335,7 @@ pub fn executeModuleReloadTx(
     }
     allocator.free(stage_resp);
 
-    const commit_rpc = try buildMigrateCommitJsonAlloc(allocator, new_snap);
+    const commit_rpc = try buildMigrateCommitWithTmetaJsonAlloc(allocator, new_snap, tmeta_path_opt);
     defer allocator.free(commit_rpc);
     const commit_resp = try conn.sendLineAlloc(commit_rpc);
     const ok = isRpcOk(allocator, commit_resp);

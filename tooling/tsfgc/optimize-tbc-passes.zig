@@ -164,7 +164,13 @@ pub fn runPass2MacroCollapse(
                 const f0 = p0 & 0xFFFF;
                 const c1 = (p1 >> 16) & 0xFFFF;
                 const f1 = p1 & 0xFFFF;
-                if (dt_reg != null and add_ok and c0 < 64 and f0 < 64 and c1 < 64 and f1 < 64) {
+                const alias_ok = dt_reg != null and add_ok and
+                    o0.dst != o1.dst and o0.dst != dt_reg.? and o2.dst != o0.dst and
+                    o0.dst != o0.a and o0.dst != o0.b and
+                    o1.dst != o0.a and o1.dst != o0.b and
+                    o2.dst != o0.a and o2.dst != o0.b and
+                    o3.dst != o0.a and o3.dst != o0.b;
+                if (alias_ok and c0 < 64 and f0 < 64 and c1 < 64 and f1 < 64) {
                     if (try isDead(allocator, dec, handlers, pc + 5, o0.dst) and
                         try isDead(allocator, dec, handlers, pc + 5, o1.dst) and
                         try isDead(allocator, dec, handlers, pc + 5, o2.dst) and
@@ -228,7 +234,7 @@ pub fn runPass2MacroCollapse(
         if (o0.op == .field_get and pc + 3 <= n and !is_target[pc + 1] and !is_target[pc + 2]) {
             const o1 = old_ops[pc + 1];
             const o2 = old_ops[pc + 2];
-            if (o1.op == .field_get and o2.op == .add_i32 and o1.a == o0.a and o0.dst != o0.a and o1.b < 1024 and
+            if (o1.op == .field_get and o2.op == .add_i32 and o1.a == o0.a and o0.dst != o0.a and o1.dst != o0.dst and o1.b < 1024 and
                 ((o2.a == o0.dst and o2.b == o1.dst) or (o2.b == o0.dst and o2.a == o1.dst)))
             {
                 const mov_dst = try maybeCoalesceMov(allocator, old_ops, dec, handlers, is_target, pc + 3, o2.dst);
@@ -386,7 +392,7 @@ pub fn runPass2MacroCollapse(
         }
 
         // Pattern G: `shl_i32 + add_i32` [+ mov] -> `macro_arith_i32.shl_add_i32`
-        if (o0.op == .shl_i32 and pc + 2 <= n and !is_target[pc + 1]) {
+        if (o0.op == .shl_i32 and (o0.imm32 == 0 or o0.imm32 == 32) and pc + 2 <= n and !is_target[pc + 1]) {
             const o1 = old_ops[pc + 1];
             if (o1.op == .add_i32) {
                 const c_reg: ?u16 = if (o1.a == o0.dst and o1.b != o0.dst) o1.b else if (o1.b == o0.dst and o1.a != o0.dst) o1.a else null;
@@ -667,6 +673,26 @@ pub fn rewriteOpRegsWith(ins: *OptOp, mapper: RegMapper) void {
                 .arr_get_const_add_i32, .arr_get_const_add_f32 => {},
             }
         },
+        .ecs_chunk_len => {
+            ins.dst = mapper.map(ins.dst);
+            ins.a = mapper.map(ins.a);
+        },
+        .vcol_add_f32,
+        .vcol_sub_f32,
+        .vcol_mul_f32,
+        .vcol_div_f32,
+        .vcol_mul_add_f32,
+        .vcol_scale_add_f32,
+        .vcol_add_i32,
+        .vcol_sub_i32,
+        .vcol_mul_i32,
+        .vcol_div_i32,
+        .vcol_add_f64,
+        => {
+            // `ins.dst` is packed `(dst_col | dst_field<<6 | defer_fuel<<12)`, never a register index.
+            ins.a = mapper.map(ins.a);
+            if (ins.b != 0xFFFF) ins.b = mapper.map(ins.b);
+        },
         else => {
             ins.dst = mapper.map(ins.dst);
             ins.a = mapper.map(ins.a);
@@ -831,6 +857,26 @@ fn collectRegUsageAndPins(
                     .arr_get_const_add_i32, .arr_get_const_add_f32 => {},
                 }
             },
+            .ecs_chunk_len => {
+                noteReg(weights, used, ins.dst, w);
+                noteReg(weights, used, ins.a, w);
+            },
+            .vcol_add_f32,
+            .vcol_sub_f32,
+            .vcol_mul_f32,
+            .vcol_div_f32,
+            .vcol_mul_add_f32,
+            .vcol_scale_add_f32,
+            .vcol_add_i32,
+            .vcol_sub_i32,
+            .vcol_mul_i32,
+            .vcol_div_i32,
+            .vcol_add_f64,
+            => {
+                // `ins.dst` is packed ECS column/field/defer_fuel metadata, never a register index.
+                noteReg(weights, used, ins.a, w);
+                if (ins.b != 0xFFFF) noteReg(weights, used, ins.b, w);
+            },
             else => {
                 noteReg(weights, used, ins.dst, w);
                 noteReg(weights, used, ins.a, w);
@@ -901,13 +947,46 @@ pub fn runPass4LocalRegCompaction(
         }
     }
     const new_rc: u16 = @intCast(@max(@as(usize, param_count), max_reg + 1));
-    var new_mask: u64 = 0;
+
+    // Recompute `ref_reg_mask` across all compacted ops (seeded with remapped incoming bits)
+    // so registers compacted from `>= 64` down into `< 64` retain accurate GC ref metadata.
+    var mask_bits = predecode.RefBitSet.empty;
     for (0..@min(old_rc, 64)) |r| {
         if (((ref_reg_mask.* >> @intCast(r)) & 1) != 0) {
             const nr = reg_map[r];
-            if (nr < 64 and nr < new_rc) {
-                new_mask |= (@as(u64, 1) << @intCast(nr));
+            if (nr < new_rc and nr < bc.MAX_REGS) mask_bits.set(nr);
+        }
+    }
+    for (ops) |ins| {
+        const dec_ins = bc.DecodedOp{
+            .op = @intFromEnum(ins.op),
+            .dst = ins.dst,
+            .a = ins.a,
+            .b = ins.b,
+            .imm32 = ins.imm32,
+            .aux = 0,
+        };
+        if (predecode.opMayWriteManagedRefStatic(ins.op) and ins.dst < bc.MAX_REGS) {
+            mask_bits.set(ins.dst);
+        }
+        predecode.markOpManagedRefReads(dec_ins, &mask_bits);
+    }
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (ops) |ins| {
+            if (ins.op == .mov or ins.op == .assert_non_null) {
+                if (ins.a < bc.MAX_REGS and ins.dst < bc.MAX_REGS and mask_bits.isSet(ins.a) and !mask_bits.isSet(ins.dst)) {
+                    mask_bits.set(ins.dst);
+                    changed = true;
+                }
             }
+        }
+    }
+    var new_mask: u64 = 0;
+    for (0..@min(@as(usize, new_rc), 64)) |r| {
+        if (mask_bits.isSet(r)) {
+            new_mask |= (@as(u64, 1) << @intCast(r));
         }
     }
     if (new_rc < reg_count.*) counters.regs_compacted += reg_count.* - new_rc;

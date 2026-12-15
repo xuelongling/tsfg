@@ -370,11 +370,11 @@ pub fn loadWorkspaceTargetsAlloc(
 
     const cli_force_emit = opts.emit_targets.len > 0 or opts.emit_aot;
     const root_emit = parseManifestEmitOverride(root_mf, cli_force_emit, opts.emit_tbc, opts.emit_aot, opts.aot_mode);
-    const root_prof_resolved = aot_profile.resolveProfileFromManifest(root_mf, opts.profile) catch {
+    const root_prof_cli_override = opts.profile_explicit or !std.mem.eql(u8, opts.profile, "release");
+    const root_prof_resolved = aot_profile.resolveProfileFromManifestWithExplicit(root_mf, opts.profile, root_prof_cli_override) catch {
         try ju.writeStderr(io, "r12-aot-profile-invalid: aotProfile in tsfg.project.json must be \"dev-hotreload\", \"release-patchable\", or \"release-lto\"\n");
         return error.InvalidManifest;
     };
-    const root_prof_cli_override = !std.mem.eql(u8, opts.profile, "release");
 
     for (arr_val.array.items) |entry| {
         if (entry == .string) {

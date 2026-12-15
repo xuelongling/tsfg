@@ -62,8 +62,9 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
                               std::string &errorOut);
 
 // Inject LLVM `noalias` parameter attributes and `!alias.scope` / `!noalias` metadata on
-// proven non-overlapping `@system` SoA column pointers, borrowed views, and disjoint ABI slots.
+// proven non-overlapping `@system` SoA column pointers and proven pure-scalar no-GC functions.
 void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod,
+                                   const std::vector<bool> &pureScalarNoGcMask,
                                    LoopSimdPipelineReport &report);
 
 // Run the strict-IEEE-754 `-O2` scalar, loop, and vectorization optimization pipeline

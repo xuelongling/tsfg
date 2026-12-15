@@ -204,10 +204,38 @@ pub fn commitVmModuleMigration(self: *HotReloadRuntime) HotReloadError!ReclaimSt
     if (self.stopped) return error.RuntimeStopped;
     const vm_inst = self.attached_vm orelse return error.NoActiveReloadTx;
 
+    var ecs_migrated: u32 = 0;
+    {
+        var tmeta_copy: ?[]u8 = null;
+        var hook_opt: ?types.EcsMigrationHook = null;
+        {
+            self.publish_lock.lock();
+            defer self.publish_lock.unlock();
+            if (self.stopped) return error.RuntimeStopped;
+            const tx = self.active_tx orelse return error.NoActiveReloadTx;
+            if (!tx.validated or tx.staged_vm_mod == null or tx.staged_values == null) {
+                return error.ReloadTxNotStaged;
+            }
+            if (tx.staged_tmeta_json) |tm| {
+                if (self.ecs_migration_hook) |h| {
+                    tmeta_copy = self.allocator.dupe(u8, tm) catch return error.OutOfMemory;
+                    hook_opt = h;
+                }
+            }
+        }
+        defer if (tmeta_copy) |tc| self.allocator.free(tc);
+        if (tmeta_copy) |tc| {
+            if (hook_opt) |h| {
+                ecs_migrated = try h.migrate_fn(h.ctx, 0, tc);
+            }
+        }
+    }
+
     var new_mod_owned: *OwnedBcModule = undefined;
     var preserve_slice: []SlotCopyMapping = &.{};
     var defaults_slice: []SlotDefaultTyped = &.{};
     var init_fns_slice: []u32 = &.{};
+    var staged_tmeta: ?[]u8 = null;
     var new_schema: [71]u8 = undefined;
     var to_epoch: u64 = 0;
     var staged_i64: []i64 = &.{};
@@ -230,6 +258,8 @@ pub fn commitVmModuleMigration(self: *HotReloadRuntime) HotReloadError!ReclaimSt
         tx.staged_defaults = null;
         init_fns_slice = tx.staged_init_fns orelse &.{};
         tx.staged_init_fns = null;
+        staged_tmeta = tx.staged_tmeta_json;
+        tx.staged_tmeta_json = null;
         new_schema = tx.new_schema_hash;
         to_epoch = tx.to_epoch;
         self.active_tx = null;
@@ -237,6 +267,7 @@ pub fn commitVmModuleMigration(self: *HotReloadRuntime) HotReloadError!ReclaimSt
     defer if (preserve_slice.len > 0) self.allocator.free(preserve_slice);
     defer if (defaults_slice.len > 0) self.allocator.free(defaults_slice);
     defer if (init_fns_slice.len > 0) self.allocator.free(init_fns_slice);
+    defer if (staged_tmeta) |tm| self.allocator.free(tm);
 
     // Snapshot preserved live global values & root any `.ref` pointers across `$moduleInit` GC!
     const new_gcount: usize = new_mod_owned.mod.global_count;
@@ -411,7 +442,9 @@ pub fn commitVmModuleMigration(self: *HotReloadRuntime) HotReloadError!ReclaimSt
         vm_inst.global_init[d.slot] = true;
     }
 
-    return reclaim.reclaimRetired(self);
+    var rec = reclaim.reclaimRetired(self);
+    rec.ecs_components_migrated = ecs_migrated;
+    return rec;
 }
 
 pub fn rollbackModuleReload(self: *HotReloadRuntime) HotReloadError!void {

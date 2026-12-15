@@ -759,6 +759,9 @@ test "S12: 10,000-frame deterministic math & simulation bit-exact .tpak vs basel
     h_sw1.final(&d_sw1);
     h_sw2.final(&d_sw2);
     try std.testing.expectEqualSlices(u8, &d_sw1, &d_sw2);
+    // Path A (VM) == Path B (.tpak VM) == Path C (pure-software numeric_ops.det*) bit-for-bit!
+    try std.testing.expectEqualSlices(u8, &digest_base, &d_sw1);
+    try std.testing.expectEqualSlices(u8, &digest_tpak, &d_sw1);
 }
 
 test "S12: HotReloadRuntime FunctionCell dual-slot .tpak mount -> v2 -> rollback v1 -> rollback base zero-leak" {
@@ -822,23 +825,292 @@ test "S12: HotReloadRuntime FunctionCell dual-slot .tpak mount -> v2 -> rollback
     try hr.tpak.setPublicKey(&hr, pk_bytes);
     hr.tpak.setBaseBuildHash(&hr, BASE_HASH);
 
-    // Base cell -> 5 + 10 = 15
+    // Base cell -> 5 + 10 = 15 (code_version == 1)
     try std.testing.expectEqual(@as(i32, 15), (try hr.invokeVal(0, null, &.{types.TsfgVal.fromI32(5)})).value.asI32());
+    const v0 = hr.cells.get(0).?.current.load(.acquire).code_version;
 
     // Mount v1 -> 5 + 110 = 115
     try hr.tpak.mountTpak(&hr, tpak_v1, null, true);
+    const v1 = hr.cells.get(0).?.current.load(.acquire).code_version;
+    try std.testing.expect(v1 > v0);
     try std.testing.expectEqual(@as(i32, 115), (try hr.invokeVal(0, null, &.{types.TsfgVal.fromI32(5)})).value.asI32());
 
     // Mount v2 -> 5 + 210 = 215
     try hr.tpak.mountTpak(&hr, tpak_v2, null, true);
+    const v2 = hr.cells.get(0).?.current.load(.acquire).code_version;
+    try std.testing.expect(v2 > v1);
     try std.testing.expectEqual(@as(i32, 215), (try hr.invokeVal(0, null, &.{types.TsfgVal.fromI32(5)})).value.asI32());
 
-    // Rollback to v1 -> 115
+    // Rollback to v1 -> 115 (strictly monotonic code_version!)
     try hr.tpak.rollbackTpak(&hr, true);
+    const v3 = hr.cells.get(0).?.current.load(.acquire).code_version;
+    try std.testing.expect(v3 > v2);
     try std.testing.expectEqual(@as(i32, 115), (try hr.invokeVal(0, null, &.{types.TsfgVal.fromI32(5)})).value.asI32());
 
-    // Rollback to base -> 15
+    // Rollback to base -> 15 (strictly monotonic code_version, never regresses to 1!)
     try hr.tpak.rollbackTpak(&hr, true);
+    const v4 = hr.cells.get(0).?.current.load(.acquire).code_version;
+    try std.testing.expect(v4 > v3);
     try std.testing.expectEqual(@as(i32, 15), (try hr.invokeVal(0, null, &.{types.TsfgVal.fromI32(5)})).value.asI32());
 }
+
+test "S12 regressions: detAcosF64 small-x, detPowF64 subnormals & pow(1.1,63), ldexpF64 single-rounding, C-ABI det exports, vec-math" {
+    // 1. detAcosF64(7.45e-9): must include -x term (within <= 1 ULP of pi/2 - 7.45e-9)
+    const acos_pos = num_ops.detAcosF64(7.45e-9);
+    const acos_ref_pos: f64 = 1.5707963193448966; // exact rounded pi/2 - 7.45e-9
+    const pos_diff: u64 = if (@as(u64, @bitCast(acos_pos)) >= @as(u64, @bitCast(acos_ref_pos)))
+        @as(u64, @bitCast(acos_pos)) - @as(u64, @bitCast(acos_ref_pos))
+    else
+        @as(u64, @bitCast(acos_ref_pos)) - @as(u64, @bitCast(acos_pos));
+    try std.testing.expect(pos_diff <= 1);
+    const acos_neg = num_ops.detAcosF64(-7.45e-9);
+    try std.testing.expectApproxEqAbs(std.math.pi * 0.5 + 7.45e-9, acos_neg, 1e-15);
+
+    // 2. detPowF64 subnormal negative powers (must NOT zero out!) and pow(1.1, 63.0) (<= 1 ULP)
+    const p1 = num_ops.detPowF64(1e155, -2.0);
+    try std.testing.expect(p1 > 0.0 and std.math.isFinite(p1));
+    try std.testing.expectApproxEqRel(@as(f64, 1e-310), p1, 1e-12);
+    const p2 = num_ops.detPowF64(1e10, -32.0);
+    try std.testing.expect(p2 > 0.0 and std.math.isFinite(p2));
+    try std.testing.expectApproxEqRel(@as(f64, 1e-320), p2, 1e-3);
+    const p3 = num_ops.detPowF64(1.1, 63.0);
+    const p3_ref: f64 = @bitCast(@as(u64, 0x4079543db1e47a9f)); // exact IEEE-754 binary64 (1.1)^63
+    const p3_ulp: u64 = if (@as(u64, @bitCast(p3)) >= @as(u64, @bitCast(p3_ref)))
+        @as(u64, @bitCast(p3)) - @as(u64, @bitCast(p3_ref))
+    else
+        @as(u64, @bitCast(p3_ref)) - @as(u64, @bitCast(p3));
+    try std.testing.expect(p3_ulp <= 1);
+
+    // 3. ldexpF64 exact single-rounding in subnormals when n < -1024
+    const x_sub_test: f64 = @bitCast(@as(u64, 0x3ff0_0000_0000_0005));
+    try std.testing.expectEqual(@as(u64, 0x0002_0000_0000_0001), @as(u64, @bitCast(num_ops.ldexpF64(x_sub_test, -1025))));
+    try std.testing.expectEqual(@as(u64, 0x8000_0000_0000_0001), @as(u64, @bitCast(num_ops.ldexpF64(-1.5, -1075))));
+    try std.testing.expectEqual(@as(u64, 0x8000_0000_0000_0000), @as(u64, @bitCast(num_ops.ldexpF64(-1.0, -1075))));
+
+    // 4. All 13 C-ABI `tsfg_rt_det_*_f64` exports match `det*F64` bit-for-bit
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detSqrtF64(2.0))), @as(u64, @bitCast(num_ops.tsfg_rt_det_sqrt_f64(2.0))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detSinF64(1.25))), @as(u64, @bitCast(num_ops.tsfg_rt_det_sin_f64(1.25))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detCosF64(1.25))), @as(u64, @bitCast(num_ops.tsfg_rt_det_cos_f64(1.25))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detTanF64(0.5))), @as(u64, @bitCast(num_ops.tsfg_rt_det_tan_f64(0.5))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detAsinF64(0.5))), @as(u64, @bitCast(num_ops.tsfg_rt_det_asin_f64(0.5))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detAcosF64(7.45e-9))), @as(u64, @bitCast(num_ops.tsfg_rt_det_acos_f64(7.45e-9))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detAtanF64(0.75))), @as(u64, @bitCast(num_ops.tsfg_rt_det_atan_f64(0.75))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detAtan2F64(1.0, -2.0))), @as(u64, @bitCast(num_ops.tsfg_rt_det_atan2_f64(1.0, -2.0))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detExpF64(-0.5))), @as(u64, @bitCast(num_ops.tsfg_rt_det_exp_f64(-0.5))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detLogF64(2.5))), @as(u64, @bitCast(num_ops.tsfg_rt_det_log_f64(2.5))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detPowF64(1.1, 63.0))), @as(u64, @bitCast(num_ops.tsfg_rt_det_pow_f64(1.1, 63.0))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detCbrtF64(-27.0))), @as(u64, @bitCast(num_ops.tsfg_rt_det_cbrt_f64(-27.0))));
+    try std.testing.expectEqual(@as(u64, @bitCast(num_ops.detHypotF64(3.0, 4.0))), @as(u64, @bitCast(num_ops.tsfg_rt_det_hypot_f64(3.0, 4.0))));
+
+    // 5. `vec-math` routes through pure-software `detSqrtF32`/`detSinF32`/`detCosF32`
+    const v2 = rt_mod.vec_math.makeVec2f(3.0, 4.0);
+    try std.testing.expectEqual(@as(u32, @bitCast(num_ops.detSqrtF32(25.0))), @as(u32, @bitCast(rt_mod.vec_math.vec2Length(v2))));
+}
+
+fn hostAddOffset(_: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out_val: ?*TsfgVal) callconv(.c) i32 {
+    const a: i32 = if (argc > 0 and args != null) args.?[0].asI32() else 0;
+    if (out_val) |ov| ov.* = TsfgVal.fromI32(a + 700);
+    return 0;
+}
+
+test "S12 regressions: weak-key pin reject, multi-engine PatchRedirectTable isolation, VM hooks/globals, multi-cell & v1->v2->v3 restore" {
+    const alloc = std.testing.allocator;
+    const kp = try Ed25519.KeyPair.generateDeterministic(TEST_SEED);
+    const pk_bytes = kp.public_key.toBytes();
+
+    const eng1 = try c_eng.TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, c_eng.DEFAULT_INITIAL_SCHEMA);
+    defer eng1.destroy();
+    const eng2 = try c_eng.TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, c_eng.DEFAULT_INITIAL_SCHEMA);
+    defer eng2.destroy();
+
+    // 1. Weak/identity/all-zero/small-order keys rejected at pin time (`setPublicKey`)
+    const zero_pk: [32]u8 = [_]u8{0} ** 32;
+    var identity_pk: [32]u8 = [_]u8{0} ** 32;
+    identity_pk[0] = 1;
+    var order2_pk: [32]u8 = [_]u8{0xff} ** 32;
+    order2_pk[0] = 0xec;
+    order2_pk[31] = 0x7f;
+    try std.testing.expectEqual(host_types.TSFG_TPAK_ERR_INVALID_ARG, hot_abi.tsfg_engine_set_tpak_public_key(eng1, &zero_pk));
+    try std.testing.expectEqual(host_types.TSFG_TPAK_ERR_INVALID_ARG, hot_abi.tsfg_engine_set_tpak_public_key(eng1, &identity_pk));
+    try std.testing.expectEqual(host_types.TSFG_TPAK_ERR_INVALID_ARG, hot_abi.tsfg_engine_set_tpak_public_key(eng1, &order2_pk));
+    try std.testing.expect(!eng1.hot.tpak.hasActiveState());
+
+    // 2. Multi-engine isolation on shared process-global PatchRedirectTable
+    const tbc_100 = try makeAddConstTbc(alloc, "calc", 100, 0x51);
+    defer alloc.free(tbc_100);
+    const tbc_300 = try makeAddConstTbc(alloc, "calc", 300, 0x51);
+    defer alloc.free(tbc_300);
+    const sig51 = tpak.sigHash64FromDigest([_]u8{0x51} ** 32);
+    const e_e1 = [_]tpak.TpakBuildEntry{.{
+        .slot_id = 0, .function_id = 0, .patch_fn_idx = 0, .param_count = 1,
+        .sig_hash = sig51, .sig_sha256 = [_]u8{0x51} ** 32,
+        .module_name = "m/iso", .fn_name = "calc", .bytecode_bytes = tbc_100,
+    }};
+    const e_e2 = [_]tpak.TpakBuildEntry{.{
+        .slot_id = 0, .function_id = 0, .patch_fn_idx = 0, .param_count = 1,
+        .sig_hash = sig51, .sig_sha256 = [_]u8{0x51} ** 32,
+        .module_name = "m/iso", .fn_name = "calc", .bytecode_bytes = tbc_300,
+    }};
+    const pak1 = try tpak.encodeTpakAlloc(alloc, .{ .patch_epoch = 1, .base_build_hash = BASE_HASH, .entries = &e_e1 }, kp);
+    defer alloc.free(pak1);
+    const pak2 = try tpak.encodeTpakAlloc(alloc, .{ .patch_epoch = 1, .base_build_hash = BASE_HASH, .entries = &e_e2 }, kp);
+    defer alloc.free(pak2);
+
+    const base_ptr: ?*anyopaque = @ptrFromInt(@intFromPtr(&baseNativeAdd10));
+    var shared_table = [1]?*anyopaque{base_ptr};
+    const shared_descs = [1]host_types.TsfgPatchRedirectEntry{.{
+        .fn_id = 0, .param_count = 1, .sig_hash = sig51, .fn_name = "calc", .original_fn_ptr = base_ptr,
+    }};
+
+    try std.testing.expectEqual(host_types.TSFG_TPAK_OK, hot_abi.tsfg_engine_set_tpak_public_key(eng1, &pk_bytes));
+    try std.testing.expectEqual(host_types.TSFG_TPAK_OK, hot_abi.tsfg_engine_set_tpak_base_hash(eng1, &BASE_HASH));
+    try std.testing.expectEqual(host_types.TSFG_TPAK_OK, hot_abi.tsfg_engine_bind_patch_redirect_table(eng1, &shared_table, &shared_descs, 1));
+    try std.testing.expectEqual(host_types.TSFG_TPAK_OK, hot_abi.tsfg_engine_set_tpak_public_key(eng2, &pk_bytes));
+    try std.testing.expectEqual(host_types.TSFG_TPAK_OK, hot_abi.tsfg_engine_set_tpak_base_hash(eng2, &BASE_HASH));
+    try std.testing.expectEqual(host_types.TSFG_TPAK_OK, hot_abi.tsfg_engine_bind_patch_redirect_table(eng2, &shared_table, &shared_descs, 1));
+
+    // Only eng1 mounts pak1 -> eng1 gets +100, unpatched eng2 falls back to baseNativeAdd10 (+10) cleanly!
+    try std.testing.expectEqual(host_types.TSFG_TPAK_OK, hot_abi.tsfg_engine_mount_tpak(eng1, pak1.ptr, pak1.len, null));
+    try std.testing.expect(eng1.hot.tpak.hasActiveState());
+    var out = TsfgVal.undef();
+    try std.testing.expectEqual(@as(i32, 0), callRedirectTableSlot(shared_table[0], eng1, &.{TsfgVal.fromI32(5)}, &out));
+    try std.testing.expectEqual(@as(i32, 105), out.asI32());
+    try std.testing.expectEqual(@as(i32, 0), callRedirectTableSlot(shared_table[0], eng2, &.{TsfgVal.fromI32(5)}, &out));
+    try std.testing.expectEqual(@as(i32, 15), out.asI32());
+
+    // Now eng2 also mounts pak2 (+300); eng1 rolls back to base -> shared_table[0] stays patched for eng2!
+    try std.testing.expectEqual(host_types.TSFG_TPAK_OK, hot_abi.tsfg_engine_mount_tpak(eng2, pak2.ptr, pak2.len, null));
+    try std.testing.expectEqual(host_types.TSFG_TPAK_OK, hot_abi.tsfg_engine_rollback_tpak(eng1, null));
+    try std.testing.expect(shared_table[0] != base_ptr);
+    try std.testing.expectEqual(@as(i32, 0), callRedirectTableSlot(shared_table[0], eng1, &.{TsfgVal.fromI32(5)}, &out));
+    try std.testing.expectEqual(@as(i32, 15), out.asI32());
+    try std.testing.expectEqual(@as(i32, 0), callRedirectTableSlot(shared_table[0], eng2, &.{TsfgVal.fromI32(5)}, &out));
+    try std.testing.expectEqual(@as(i32, 305), out.asI32());
+    try std.testing.expectEqual(host_types.TSFG_TPAK_OK, hot_abi.tsfg_engine_rollback_tpak(eng2, null));
+    try std.testing.expectEqual(base_ptr, shared_table[0]);
+
+    // 3. `.tpak` mounted VmInstance invokes registered host_fn_hook and shares engine ModuleGlobalBlock!
+    try std.testing.expectEqual(@as(i32, 0), c_eng.registerHostFn(eng1, "add700", &hostAddOffset));
+    try eng1.cross_tier.globals.defaultBlock().set(alloc, 0, TsfgVal.fromI32(9));
+    const host_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .global_get, .dst = 1, .imm32 = 0 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .call_host, .dst = 3, .a = 2, .b = 1, .imm32 = 0 },
+        .{ .op = .global_set, .a = 3, .imm32 = 1 },
+        .{ .op = .ret, .a = 3 },
+    };
+    const host_fns = [_]bc.RawFnSpec{.{
+        .function_id = [_]u8{0x61} ** 32, .param_count = 1, .reg_count = 4,
+        .is_exported = true, .name = "calc", .sig_hash = [_]u8{0x51} ** 32, .ops = &host_ops,
+    }};
+    const host_name_u16 = [_]u16{ 'a', 'd', 'd', '7', '0', '0' };
+    const host_tbc = try bc.encodeModule(alloc, .{
+        .module_id = [_]u8{0x62} ** 32, .abi_hash = [_]u8{0x33} ** 32, .static_schema_hash = [_]u8{0} ** 32,
+        .global_count = 2, .const_pool_str = &.{&host_name_u16}, .functions = &host_fns, .force_v3 = true,
+    });
+    defer alloc.free(host_tbc);
+    const e_host = [_]tpak.TpakBuildEntry{.{
+        .slot_id = 0, .function_id = 0, .patch_fn_idx = 0, .param_count = 1,
+        .sig_hash = sig51, .sig_sha256 = [_]u8{0x51} ** 32,
+        .module_name = "m/host", .fn_name = "calc", .bytecode_bytes = host_tbc,
+    }};
+    const pak_host = try tpak.encodeTpakAlloc(alloc, .{ .patch_epoch = 2, .base_build_hash = BASE_HASH, .entries = &e_host }, kp);
+    defer alloc.free(pak_host);
+    try std.testing.expectEqual(host_types.TSFG_TPAK_OK, hot_abi.tsfg_engine_mount_tpak(eng1, pak_host.ptr, pak_host.len, null));
+    try std.testing.expectEqual(@as(i32, 0), callRedirectTableSlot(shared_table[0], eng1, &.{TsfgVal.fromI32(5)}, &out));
+    try std.testing.expectEqual(@as(i32, 714), out.asI32()); // 5 + global[0](9) + 700
+    try std.testing.expectEqual(@as(i32, 714), eng1.cross_tier.globals.defaultBlock().get(1).?.asI32());
+    try std.testing.expectEqual(@as(u32, 0), eng1.hot.tpak.activeVmDepth());
+
+    // 4. Fail-closed zero sig_hash against non-zero descriptor sig_hash + non-empty native_section reject on mount
+    const zero_sig_tbc = try makeAddConstTbc(alloc, "calc", 1, 0x00);
+    defer alloc.free(zero_sig_tbc);
+    const e_zsig = [_]tpak.TpakBuildEntry{.{
+        .slot_id = 0, .function_id = 0, .patch_fn_idx = 0, .param_count = 1,
+        .sig_hash = 0, .sig_sha256 = [_]u8{0} ** 32,
+        .module_name = "m/z", .fn_name = "calc", .bytecode_bytes = zero_sig_tbc,
+    }};
+    const pak_zsig = try tpak.encodeTpakAlloc(alloc, .{ .patch_epoch = 3, .base_build_hash = BASE_HASH, .entries = &e_zsig }, kp);
+    defer alloc.free(pak_zsig);
+    try std.testing.expectEqual(host_types.TSFG_TPAK_ERR_SLOT_MISMATCH, hot_abi.tsfg_engine_mount_tpak(eng1, pak_zsig.ptr, pak_zsig.len, null));
+    const pak_nat = try tpak.encodeTpakAlloc(alloc, .{
+        .patch_epoch = 4, .flags = host_types.TSFG_TPAK_PLATFORM_PC, .base_build_hash = BASE_HASH,
+        .entries = &e_e1, .native_payload = "UNSUPPORTED_NATIVE",
+    }, kp);
+    defer alloc.free(pak_nat);
+    try std.testing.expectEqual(host_types.TSFG_TPAK_ERR_WX_FORBIDDEN, hot_abi.tsfg_engine_mount_tpak(eng1, pak_nat.ptr, pak_nat.len, null));
+
+    // 5. Multi-cell (>8 uncached cells) + v1({0..9}) -> v2({0}) stale cell restoration
+    const rt = try rt_mod.R06Runtime.create(alloc, 4 * 1024 * 1024, 65536);
+    defer rt.destroy();
+    var hr = try HotReloadRuntime.init(alloc, rt, c_eng.DEFAULT_INITIAL_SCHEMA, &.{});
+    defer hr.deinit();
+    try hr.tpak.setPublicKey(&hr, pk_bytes);
+    hr.tpak.setBaseBuildHash(&hr, BASE_HASH);
+    const base_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 1 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    var base_fn_specs: [10]bc.RawFnSpec = undefined;
+    for (0..10) |i| {
+        var bfid = [_]u8{0x71} ** 32;
+        bfid[0] = @intCast(i + 1);
+        base_fn_specs[i] = .{
+            .function_id = bfid, .param_count = 1, .reg_count = 3,
+            .is_exported = true, .name = "f", .sig_hash = [_]u8{0x71} ** 32, .ops = &base_ops,
+        };
+    }
+    const base_c = try bc.encodeModule(alloc, .{
+        .module_id = [_]u8{0x72} ** 32, .abi_hash = [_]u8{0x33} ** 32, .static_schema_hash = [_]u8{0} ** 32,
+        .functions = &base_fn_specs, .force_v3 = true,
+    });
+    defer alloc.free(base_c);
+    var base_m = try bc.verifyAndPredecode(alloc, base_c, null);
+    defer base_m.deinit();
+    const vi = try vm.VmInstance.create(rt, &base_m, &rt.capabilities, .{});
+    defer vi.destroy();
+    try hr.attachVmInstance(vi, null);
+    const p1_c = try makeAddConstTbc(alloc, "f", 10, 0x71);
+    defer alloc.free(p1_c);
+    const p2_c = try makeAddConstTbc(alloc, "f", 20, 0x71);
+    defer alloc.free(p2_c);
+    const sig71 = tpak.sigHash64FromDigest([_]u8{0x71} ** 32);
+    var mc_entries: [10]tpak.TpakBuildEntry = undefined;
+    for (0..10) |i| {
+        const fid: u32 = @intCast(i);
+        try hr.registerVmBaseFunction(fid, .function, true, "f", .{
+            .signature_hash = &types.ZERO_DIGEST, .effect_hash = &types.ZERO_DIGEST,
+            .capture_layout_hash = &types.ZERO_DIGEST, .static_schema_hash = c_eng.DEFAULT_INITIAL_SCHEMA,
+        });
+        mc_entries[i] = .{
+            .slot_id = tpak.TPAK_NO_SLOT, .function_id = fid, .patch_fn_idx = 0, .param_count = 1,
+            .sig_hash = sig71, .sig_sha256 = [_]u8{0x71} ** 32,
+            .module_name = "m/mc", .fn_name = "f", .bytecode_bytes = p1_c,
+        };
+    }
+    const pak_mc1 = try tpak.encodeTpakAlloc(alloc, .{ .patch_epoch = 1, .base_build_hash = BASE_HASH, .entries = &mc_entries }, kp);
+    defer alloc.free(pak_mc1);
+    const mc2_entries = [_]tpak.TpakBuildEntry{.{
+        .slot_id = tpak.TPAK_NO_SLOT, .function_id = 0, .patch_fn_idx = 0, .param_count = 1,
+        .sig_hash = sig71, .sig_sha256 = [_]u8{0x71} ** 32,
+        .module_name = "m/mc", .fn_name = "f", .bytecode_bytes = p2_c,
+    }};
+    const pak_mc2 = try tpak.encodeTpakAlloc(alloc, .{ .patch_epoch = 2, .base_build_hash = BASE_HASH, .entries = &mc2_entries }, kp);
+    defer alloc.free(pak_mc2);
+
+    // Mount 10 uncached cells at once (must NOT OOB panic!)
+    try hr.tpak.mountTpak(&hr, pak_mc1, null, true);
+    try std.testing.expectEqual(@as(i32, 15), (try hr.invokeVal(0, null, &.{types.TsfgVal.fromI32(5)})).value.asI32());
+    try std.testing.expectEqual(@as(i32, 15), (try hr.invokeVal(9, null, &.{types.TsfgVal.fromI32(5)})).value.asI32());
+    // Mount v2 patching only fid=0 -> fid=9 MUST restore to base (+1 == 6) with monotonic code_version!
+    const v9_before = hr.cells.get(9).?.current.load(.acquire).code_version;
+    try hr.tpak.mountTpak(&hr, pak_mc2, null, true);
+    try std.testing.expectEqual(@as(i32, 25), (try hr.invokeVal(0, null, &.{types.TsfgVal.fromI32(5)})).value.asI32());
+    try std.testing.expectEqual(@as(i32, 6), (try hr.invokeVal(9, null, &.{types.TsfgVal.fromI32(5)})).value.asI32());
+    try std.testing.expect(hr.cells.get(9).?.current.load(.acquire).code_version > v9_before);
+}
+
 

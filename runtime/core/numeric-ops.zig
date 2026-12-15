@@ -282,8 +282,6 @@ const LN2_HI: f64 = @bitCast(@as(u64, 0x3fe62e42fee00000));
 const LN2_LO: f64 = @bitCast(@as(u64, 0x3dea39ef35793c76));
 const INV_LN2: f64 = @bitCast(@as(u64, 0x3ff71547652b82fe));
 const TWO_54: f64 = @bitCast(@as(u64, 0x4350000000000000)); // 2^54
-const TWO_512: f64 = @bitCast(@as(u64, 0x5ff0000000000000)); // 2^512
-const TWO_M512: f64 = @bitCast(@as(u64, 0x1ff0000000000000)); // 2^-512
 
 /// Exact 1280-bit binary expansion of `2 / pi` for Payne-Hanek reduction across full `f64` range.
 const TWO_OVER_PI_U32 = [40]u32{
@@ -315,26 +313,31 @@ inline fn isNegSignF64(x: f64) bool {
     return (bits & F64_SIGN_MASK) != 0;
 }
 
-/// Pure-software IEEE-754 `x * 2^n` scaling with exact subnormal, overflow, and underflow handling.
-fn ldexpF64(x_in: f64, n_in: i32) f64 {
+/// Pure-software IEEE-754 `x * 2^n` scaling with exact single-rounded subnormals, overflow, and underflow.
+pub fn ldexpF64(x_in: f64, n_in: i32) f64 {
     @setFloatMode(.strict);
     if (std.math.isNan(x_in)) return F64_CANON_NAN;
     if (x_in == 0.0 or std.math.isInf(x_in) or n_in == 0) return x_in;
     var x = x_in;
     var n: i64 = n_in;
-    if (n > 2099) return copySignF64(F64_POS_INF, x);
-    if (n < -2099) return copySignF64(0.0, x);
-    while (n > 512) {
-        x = x * TWO_512;
-        n -= 512;
+    var bits: u64 = @bitCast(x);
+    if (((bits >> 52) & 0x7FF) == 0) {
+        x = x * TWO_54;
+        n -= 54;
+        bits = @bitCast(x);
     }
-    while (n < -512) {
-        x = x * TWO_M512;
-        n += 512;
+    const raw_exp: i64 = @intCast((bits >> 52) & 0x7FF);
+    const e_new: i64 = (raw_exp - 1023) + n;
+    if (e_new > 1023) return copySignF64(F64_POS_INF, x);
+    if (e_new < -1075) return copySignF64(0.0, x);
+    if (e_new >= -1022) {
+        const biased: u64 = @intCast(e_new + 1023);
+        return @bitCast((bits & (F64_SIGN_MASK | F64_MANT_MASK)) | (biased << 52));
     }
-    const scale_bits: u64 = @as(u64, @intCast(n + 1023)) << 52;
-    const scale: f64 = @bitCast(scale_bits);
-    return x * scale;
+    const x_min_norm: f64 = @bitCast((bits & (F64_SIGN_MASK | F64_MANT_MASK)) | (@as(u64, 1) << 52));
+    const scale_biased: u64 = @intCast((e_new + 1022) + 1023);
+    const scale: f64 = @bitCast(scale_biased << 52);
+    return x_min_norm * scale;
 }
 
 /// Exact 0-ULP IEEE-754 binary64 `sqrt` via pure integer restoring `u128` square root.
@@ -768,7 +771,7 @@ pub fn detAcosF64(x: f64) f64 {
     if (x == 1.0) return 0.0;
     if (x == -1.0) return PI_HI + PI_LO;
     if (ax < 0.5) {
-        if (ax < 7.450580596923828e-9) return PIO2_HI + PIO2_LO;
+        if (ax < 7.450580596923828e-9) return PIO2_HI - (x - PIO2_LO);
         const z = x * x;
         const r = asinRational(z);
         return PIO2_HI - (x - (PIO2_LO - x * r));
@@ -921,16 +924,36 @@ pub fn detPowF64(x: f64, y: f64) f64 {
     }
     if (x < 0.0 and !y_int) return F64_CANON_NAN;
 
-    if (y_int and @abs(y) <= 64.0) {
+    if (y_int and @abs(y) <= 16.0) {
+        if (y == -1.0) return canonF64Val(1.0 / x);
         const neg_exp = y < 0.0;
         var n: u32 = @intFromFloat(@abs(y));
         var base = x;
         var acc: f64 = 1.0;
+        var normal_ok = true;
         while (n > 0) : (n >>= 1) {
-            if ((n & 1) != 0) acc = acc * base;
-            if (n > 1) base = base * base;
+            if ((n & 1) != 0) {
+                acc = acc * base;
+                const ae: u32 = @intCast((@as(u64, @bitCast(acc)) >> 52) & 0x7FF);
+                if (ae == 0 or ae == 0x7FF) {
+                    normal_ok = false;
+                    break;
+                }
+            }
+            if (n > 1) {
+                base = base * base;
+                const be: u32 = @intCast((@as(u64, @bitCast(base)) >> 52) & 0x7FF);
+                if (be == 0 or be == 0x7FF) {
+                    normal_ok = false;
+                    break;
+                }
+            }
         }
-        return canonF64Val(if (neg_exp) 1.0 / acc else acc);
+        if (normal_ok) {
+            if (!neg_exp) return canonF64Val(acc);
+            const ae: u32 = @intCast((@as(u64, @bitCast(acc)) >> 52) & 0x7FF);
+            if (ae <= 2044) return canonF64Val(1.0 / acc);
+        }
     }
 
     const sign_neg = (x < 0.0) and y_odd;
@@ -1068,3 +1091,21 @@ pub fn detHypotF32(x: f32, y: f32) f32 {
     @setFloatMode(.strict);
     return canonF32Val(@floatCast(detHypotF64(@as(f64, x), @as(f64, y))));
 }
+
+// ============================================================================
+// Pure-Software Deterministic C-ABI Transcendental Exports (AOT & Host ABI)
+// ============================================================================
+pub export fn tsfg_rt_det_sqrt_f64(x: f64) callconv(.c) f64 { return detSqrtF64(x); }
+pub export fn tsfg_rt_det_sin_f64(x: f64) callconv(.c) f64 { return detSinF64(x); }
+pub export fn tsfg_rt_det_cos_f64(x: f64) callconv(.c) f64 { return detCosF64(x); }
+pub export fn tsfg_rt_det_tan_f64(x: f64) callconv(.c) f64 { return detTanF64(x); }
+pub export fn tsfg_rt_det_asin_f64(x: f64) callconv(.c) f64 { return detAsinF64(x); }
+pub export fn tsfg_rt_det_acos_f64(x: f64) callconv(.c) f64 { return detAcosF64(x); }
+pub export fn tsfg_rt_det_atan_f64(x: f64) callconv(.c) f64 { return detAtanF64(x); }
+pub export fn tsfg_rt_det_atan2_f64(y: f64, x: f64) callconv(.c) f64 { return detAtan2F64(y, x); }
+pub export fn tsfg_rt_det_exp_f64(x: f64) callconv(.c) f64 { return detExpF64(x); }
+pub export fn tsfg_rt_det_log_f64(x: f64) callconv(.c) f64 { return detLogF64(x); }
+pub export fn tsfg_rt_det_pow_f64(x: f64, y: f64) callconv(.c) f64 { return detPowF64(x, y); }
+pub export fn tsfg_rt_det_cbrt_f64(x: f64) callconv(.c) f64 { return detCbrtF64(x); }
+pub export fn tsfg_rt_det_hypot_f64(x: f64, y: f64) callconv(.c) f64 { return detHypotF64(x, y); }
+

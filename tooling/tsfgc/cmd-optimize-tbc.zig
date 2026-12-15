@@ -170,6 +170,15 @@ fn mergeCalleeRefMask(caller_mask: *u64, callee_mask: u64, reg_base: u16) void {
     caller_mask.* |= (callee_mask << @intCast(reg_base));
 }
 
+fn projectedInlineOps(callee: *const bc.VerifiedFunction) usize {
+    var ret_count: usize = 0;
+    for (callee.unfused_ops) |d| {
+        if (d.op == @intFromEnum(bc.Op.ret)) ret_count += 1;
+    }
+    // guard (1) + params/locals init (callee.reg_count) + body (ops + 1 extra br per ret) + fallback call (1)
+    return 1 + @as(usize, callee.reg_count) + callee.unfused_ops.len + ret_count + 1;
+}
+
 fn emitInlinedCallee(
     allocator: std.mem.Allocator,
     out_ops: *std.ArrayListUnmanaged(OptOp),
@@ -190,6 +199,15 @@ fn emitInlinedCallee(
             .op = .mov,
             .dst = reg_base + @as(u16, @intCast(k)),
             .a = arg_start + @as(u16, @intCast(k)),
+            .span = call_ins.span,
+            .loc = call_ins.loc,
+            .weight = call_ins.weight,
+        });
+    }
+    for (arg_count..callee.reg_count) |k| {
+        try out_ops.append(allocator, .{
+            .op = .const_undef,
+            .dst = reg_base + @as(u16, @intCast(k)),
             .span = call_ins.span,
             .loc = call_ins.loc,
             .weight = call_ins.weight,
@@ -295,6 +313,7 @@ fn runPass1GuardsAndInline(
 
     for (old_ops, 0..) |ins, pc| {
         old_to_new[pc] = @intCast(out.items.len);
+        const remaining_ops = old_ops.len - (pc + 1);
         const sample_opt = fn_prof.findPc(@intCast(pc));
 
         // 1A. Guarded monomorphic dynamic arithmetic/comparison specialization
@@ -302,25 +321,13 @@ fn runPass1GuardsAndInline(
             if (sample_opt) |sp| {
                 if (sp.kind == .operand_tag and sp.isMonomorphic(cfg.min_hot_count, 95)) {
                     if (specializeDynOp(ins.op, sp.dominant_id)) |spec| {
-                        const g0_idx = out.items.len;
-                        try out.append(allocator, .{
-                            .op = .guard_fn_id,
-                            .dst = 0,
-                            .a = ins.a,
-                            .b = @intFromEnum(bc.GuardFnMode.val_tag),
-                            .imm32 = @intFromEnum(spec.tag),
-                            .span = ins.span,
-                            .loc = ins.loc,
-                            .weight = ins.weight,
-                            .target_resolved = true,
-                        });
-                        var g1_idx_opt: ?usize = null;
-                        if (ins.b != ins.a) {
-                            g1_idx_opt = out.items.len;
+                        const add_ops: usize = if (ins.b != ins.a) 5 else 4;
+                        if (out.items.len + add_ops + remaining_ops <= bc.MAX_OPS_PER_FN) {
+                            const g0_idx = out.items.len;
                             try out.append(allocator, .{
                                 .op = .guard_fn_id,
                                 .dst = 0,
-                                .a = ins.b,
+                                .a = ins.a,
                                 .b = @intFromEnum(bc.GuardFnMode.val_tag),
                                 .imm32 = @intFromEnum(spec.tag),
                                 .span = ins.span,
@@ -328,47 +335,63 @@ fn runPass1GuardsAndInline(
                                 .weight = ins.weight,
                                 .target_resolved = true,
                             });
+                            var g1_idx_opt: ?usize = null;
+                            if (ins.b != ins.a) {
+                                g1_idx_opt = out.items.len;
+                                try out.append(allocator, .{
+                                    .op = .guard_fn_id,
+                                    .dst = 0,
+                                    .a = ins.b,
+                                    .b = @intFromEnum(bc.GuardFnMode.val_tag),
+                                    .imm32 = @intFromEnum(spec.tag),
+                                    .span = ins.span,
+                                    .loc = ins.loc,
+                                    .weight = ins.weight,
+                                    .target_resolved = true,
+                                });
+                            }
+                            try out.append(allocator, .{
+                                .op = spec.typed_op,
+                                .dst = ins.dst,
+                                .a = ins.a,
+                                .b = ins.b,
+                                .imm32 = ins.imm32,
+                                .span = ins.span,
+                                .loc = ins.loc,
+                                .weight = ins.weight,
+                            });
+                            const br_idx = out.items.len;
+                            try out.append(allocator, .{
+                                .op = .br,
+                                .imm32 = 0,
+                                .span = ins.span,
+                                .loc = ins.loc,
+                                .weight = ins.weight,
+                                .target_resolved = true,
+                            });
+                            const fb_pc: u16 = @intCast(out.items.len);
+                            try out.append(allocator, ins);
+                            const join_pc: i32 = @intCast(out.items.len);
+                            out.items[g0_idx].dst = fb_pc;
+                            if (g1_idx_opt) |g1i| out.items[g1i].dst = fb_pc;
+                            out.items[br_idx].imm32 = join_pc;
+                            stats.guards_inserted += if (g1_idx_opt != null) 2 else 1;
+                            continue;
                         }
-                        try out.append(allocator, .{
-                            .op = spec.typed_op,
-                            .dst = ins.dst,
-                            .a = ins.a,
-                            .b = ins.b,
-                            .imm32 = ins.imm32,
-                            .span = ins.span,
-                            .loc = ins.loc,
-                            .weight = ins.weight,
-                        });
-                        const br_idx = out.items.len;
-                        try out.append(allocator, .{
-                            .op = .br,
-                            .imm32 = 0,
-                            .span = ins.span,
-                            .loc = ins.loc,
-                            .weight = ins.weight,
-                            .target_resolved = true,
-                        });
-                        const fb_pc: u16 = @intCast(out.items.len);
-                        try out.append(allocator, ins);
-                        const join_pc: i32 = @intCast(out.items.len);
-                        out.items[g0_idx].dst = fb_pc;
-                        if (g1_idx_opt) |g1i| out.items[g1i].dst = fb_pc;
-                        out.items[br_idx].imm32 = join_pc;
-                        stats.guards_inserted += if (g1_idx_opt != null) 2 else 1;
-                        continue;
                     }
                 }
             }
         }
 
         // 1B. Guarded monomorphic `call_indirect` / `call_vtable` & hot `call_direct` leaf inlining
-        if (cfg.enable_inline) {
-            if (ins.op == .call_indirect and cfg.enable_guards) {
+        if (cfg.enable_inline and cfg.enable_guards) {
+            if (ins.op == .call_indirect) {
                 if (sample_opt) |sp| {
                     const callee_idx = sp.dominant_id;
                     if (sp.isMonomorphic(cfg.min_hot_count, 95) and
                         isInlineableLeafCallee(mod, callee_idx, fn_idx, reg_count.*) and
-                        mod.functions[callee_idx].param_count == ins.b)
+                        mod.functions[callee_idx].param_count == ins.b and
+                        out.items.len + projectedInlineOps(&mod.functions[callee_idx]) + remaining_ops <= bc.MAX_OPS_PER_FN)
                     {
                         const guard_idx = out.items.len;
                         try out.append(allocator, .{
@@ -397,7 +420,7 @@ fn runPass1GuardsAndInline(
                         continue;
                     }
                 }
-            } else if (ins.op == .call_vtable and cfg.enable_guards) {
+            } else if (ins.op == .call_vtable) {
                 if (sample_opt) |sp| {
                     if (sp.isMonomorphic(cfg.min_hot_count, 95)) {
                         const tid = sp.dominant_id;
@@ -407,14 +430,15 @@ fn runPass1GuardsAndInline(
                                 const callee_idx = te.vtable_fn_indices[vslot];
                                 if (callee_idx != 0xFFFFFFFF and
                                     isInlineableLeafCallee(mod, callee_idx, fn_idx, reg_count.*) and
-                                    mod.functions[callee_idx].param_count == ins.b)
+                                    mod.functions[callee_idx].param_count == ins.b and
+                                    out.items.len + projectedInlineOps(&mod.functions[callee_idx]) + remaining_ops <= bc.MAX_OPS_PER_FN)
                                 {
                                     const guard_idx = out.items.len;
                                     try out.append(allocator, .{
-                                        .op = .guard_shape,
+                                        .op = .guard_fn_id,
                                         .dst = 0,
                                         .a = ins.a,
-                                        .b = 0,
+                                        .b = @intFromEnum(bc.GuardFnMode.vtable_type_id),
                                         .imm32 = @bitCast(tid),
                                         .span = ins.span,
                                         .loc = ins.loc,
@@ -444,15 +468,32 @@ fn runPass1GuardsAndInline(
                 const hot_site = if (sample_opt) |sp| sp.exec_count >= cfg.min_hot_count else false;
                 if (hot_site and
                     isInlineableLeafCallee(mod, callee_idx, fn_idx, reg_count.*) and
-                    mod.functions[callee_idx].param_count == ins.b)
+                    mod.functions[callee_idx].param_count == ins.b and
+                    out.items.len + projectedInlineOps(&mod.functions[callee_idx]) + remaining_ops <= bc.MAX_OPS_PER_FN)
                 {
+                    const guard_idx = out.items.len;
+                    try out.append(allocator, .{
+                        .op = .guard_fn_id,
+                        .dst = 0,
+                        .a = 0xFFFF,
+                        .b = @intFromEnum(bc.GuardFnMode.direct_fn_unpatched),
+                        .imm32 = @intCast(callee_idx),
+                        .span = ins.span,
+                        .loc = ins.loc,
+                        .weight = ins.weight,
+                        .target_resolved = true,
+                    });
                     const reg_base = reg_count.*;
                     reg_count.* += mod.functions[callee_idx].reg_count;
                     mergeCalleeRefMask(ref_reg_mask, mod.functions[callee_idx].ref_reg_mask, reg_base);
                     join_patches.clearRetainingCapacity();
                     try emitInlinedCallee(allocator, &out, mod, callee_idx, ins, ins.a, ins.b, reg_base, &join_patches);
+                    const fb_pc: u16 = @intCast(out.items.len);
+                    try out.append(allocator, ins);
                     const join_pc: i32 = @intCast(out.items.len);
+                    out.items[guard_idx].dst = fb_pc;
                     for (join_patches.items) |ji| out.items[ji].imm32 = join_pc;
+                    stats.guards_inserted += 1;
                     stats.calls_inlined += 1;
                     continue;
                 }

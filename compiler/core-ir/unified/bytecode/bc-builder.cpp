@@ -105,8 +105,8 @@ ModuleCompiler::ModuleCompiler(const HirProgram &p, const BytecodeEmitOptions &o
     : prog(p), opts(o), isV3(o.wireVersion >= 3) {
   totalGlobals = static_cast<uint32_t>(prog.globals.size());
   for (const auto &g : prog.globals) {
-    if (static_cast<uint32_t>(g.slotIndex + 1) > totalGlobals) {
-      totalGlobals = static_cast<uint32_t>(g.slotIndex + 1);
+    if (g.slotIndex >= 0 && static_cast<uint32_t>(g.slotIndex) + 1u > totalGlobals) {
+      totalGlobals = static_cast<uint32_t>(g.slotIndex) + 1u;
     }
   }
   for (const auto &td : prog.types) {

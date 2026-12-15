@@ -122,7 +122,7 @@ fn checkNoDuplicateSpecs(
     }
 }
 
-fn verifyEnvelopePreconditions(
+fn verifyEnvelopePreconditionsLocked(
     self: *const HotReloadRuntime,
     abi_hash: []const u8,
     target_triple: []const u8,
@@ -130,10 +130,12 @@ fn verifyEnvelopePreconditions(
     if (target_triple.len > 0 and !std.mem.eql(u8, target_triple, platform.TARGET_NAME)) {
         return error.TargetTripleMismatch;
     }
-    if (self.has_attached_abi and abi_hash.len > 0) {
-        if (!r04_id.isValidDigest(abi_hash) or !std.mem.eql(u8, &self.attached_abi_hash, abi_hash)) {
+    if (self.has_attached_abi) {
+        if (abi_hash.len == 0 or !r04_id.isValidDigest(abi_hash) or !std.mem.eql(u8, &self.attached_abi_hash, abi_hash)) {
             return error.AbiHandshakeMismatch;
         }
+    } else if (abi_hash.len > 0 and !r04_id.isValidDigest(abi_hash)) {
+        return error.AbiHandshakeMismatch;
     }
 }
 
@@ -194,12 +196,8 @@ pub fn stageMultiModuleBytecodeBatch(
         recordBatchReject(self);
         return err;
     };
-    verifyEnvelopePreconditions(self, abi_hash, target_triple) catch |err| {
-        recordBatchReject(self);
-        return err;
-    };
 
-    // Phase 1: Contract pre-validation under lock BEFORE spending CPU on bytecode verification
+    // Phase 1: Contract & envelope pre-validation under lock BEFORE spending CPU on bytecode verification
     // so contract mismatches surface immediately and fail closed cleanly.
     const expected_old_versions = self.allocator.alloc(u64, total_swaps) catch return error.OutOfMemory;
     defer self.allocator.free(expected_old_versions);
@@ -210,10 +208,21 @@ pub fn stageMultiModuleBytecodeBatch(
     const cell_exported = self.allocator.alloc(bool, total_swaps) catch return error.OutOfMemory;
     defer self.allocator.free(cell_exported);
 
+    var attached_vm_snap: ?*vm.VmInstance = null;
+    var expected_abi_opt: ?[32]u8 = null;
+    var static_schema_snap: [71]u8 = ZERO_DIGEST;
     {
         self.publish_lock.lock();
         defer self.publish_lock.unlock();
         if (self.stopped) return error.RuntimeStopped;
+        verifyEnvelopePreconditionsLocked(self, abi_hash, target_triple) catch |err| {
+            self.total_rejections += 1;
+            self.total_batches_rejected += 1;
+            return err;
+        };
+        attached_vm_snap = self.attached_vm;
+        if (attached_vm_snap) |vi| expected_abi_opt = vi.mod.abi_hash;
+        static_schema_snap = self.static_state.schema_hash;
         var flat_i: usize = 0;
         for (modules) |m| {
             for (m.specs) |sp| {
@@ -239,7 +248,6 @@ pub fn stageMultiModuleBytecodeBatch(
     }
 
     // Phase 2: Verify EACH module `.tbc` ONCE outside publish_lock into ONE refcounted `OwnedBcModule`.
-    const expected_abi_opt: ?[32]u8 = if (self.attached_vm) |vi| vi.mod.abi_hash else null;
     var shared_mods: std.ArrayListUnmanaged(*OwnedBcModule) = .empty;
     errdefer {
         for (shared_mods.items) |bm| bm.release(self.allocator);
@@ -266,14 +274,18 @@ pub fn stageMultiModuleBytecodeBatch(
         };
         errdefer if (!mod_appended) owned_mod.mod.deinit();
 
-        self.total_bc_verifies += 1;
+        {
+            self.publish_lock.lock();
+            self.total_bc_verifies += 1;
+            self.publish_lock.unlock();
+        }
         shared_mods.append(self.allocator, owned_mod) catch return error.OutOfMemory;
         mod_appended = true;
 
-        if (self.attached_vm) |vm_inst| {
+        if (attached_vm_snap) |vm_inst| {
             const mod_schema = r04_id.formatDigest(owned_mod.mod.static_schema_hash);
             if (owned_mod.mod.global_count != vm_inst.mod.global_count or
-                !std.mem.eql(u8, &mod_schema, &self.static_state.schema_hash))
+                !std.mem.eql(u8, &mod_schema, &static_schema_snap))
             {
                 recordBatchReject(self);
                 return error.DataMigrationForbidden;
@@ -293,7 +305,7 @@ pub fn stageMultiModuleBytecodeBatch(
                 recordBatchReject(self);
                 return error.ArityMismatch;
             }
-            if (self.attached_vm) |vm_inst| {
+            if (attached_vm_snap) |vm_inst| {
                 if (sp.function_id >= vm_inst.mod.functions.len or
                     owned_mod.mod.functions[p_idx].param_count != vm_inst.mod.functions[sp.function_id].param_count)
                 {
@@ -328,7 +340,7 @@ pub fn stageMultiModuleBytecodeBatch(
                     recordBatchReject(self);
                     return err;
                 },
-                .static_schema_hash = self.static_state.schema_hash,
+                .static_schema_hash = static_schema_snap,
                 .bc_module = &owned_mod.mod,
                 .bc_module_owned = owned_mod,
                 .bc_fn_id = owned_mod.mod.functions[p_idx].function_id,
@@ -429,10 +441,6 @@ pub fn stageNativeDllBatch(
         recordBatchReject(self);
         return err;
     };
-    verifyEnvelopePreconditions(self, abi_hash, target_triple) catch |err| {
-        recordBatchReject(self);
-        return err;
-    };
 
     const expected_old_versions = self.allocator.alloc(u64, specs.len) catch return error.OutOfMemory;
     defer self.allocator.free(expected_old_versions);
@@ -443,11 +451,24 @@ pub fn stageNativeDllBatch(
     const cell_exported = self.allocator.alloc(bool, specs.len) catch return error.OutOfMemory;
     defer self.allocator.free(cell_exported);
 
-    // Phase 1: Pre-validate every function contract before touching the filesystem / loader.
+    var attached_vm_snap: ?*vm.VmInstance = null;
+    var has_attached_abi_snap: bool = false;
+    var attached_abi_snap: [71]u8 = ZERO_DIGEST;
+    var static_schema_snap: [71]u8 = ZERO_DIGEST;
+    // Phase 1: Pre-validate every function contract & envelope before touching the filesystem / loader.
     {
         self.publish_lock.lock();
         defer self.publish_lock.unlock();
         if (self.stopped) return error.RuntimeStopped;
+        verifyEnvelopePreconditionsLocked(self, abi_hash, target_triple) catch |err| {
+            self.total_rejections += 1;
+            self.total_batches_rejected += 1;
+            return err;
+        };
+        attached_vm_snap = self.attached_vm;
+        has_attached_abi_snap = self.has_attached_abi;
+        attached_abi_snap = self.attached_abi_hash;
+        static_schema_snap = self.static_state.schema_hash;
         for (specs, 0..) |sp, i| {
             if (sp.symbol_name == null or sp.symbol_name.?.len == 0) {
                 self.total_rejections += 1;
@@ -473,11 +494,20 @@ pub fn stageNativeDllBatch(
         }
     }
 
-    // Phase 2: Read DLL & verify SHA-256 ONCE.
+    // Phase 2: Open, stat, read, and verify DLL SHA-256 ONCE while pinning file handle across openLibrary.
     if (!r04_id.isValidDigest(expected_sha256)) {
         recordBatchReject(self);
         return error.DllDigestMismatch;
     }
+    var dll_file = std.Io.Dir.cwd().openFile(io, dll_path, .{}) catch {
+        recordBatchReject(self);
+        return error.LibraryLoadFailed;
+    };
+    defer dll_file.close(io);
+    const st_before = dll_file.stat(io) catch {
+        recordBatchReject(self);
+        return error.LibraryLoadFailed;
+    };
     const dll_bytes = std.Io.Dir.cwd().readFileAlloc(io, dll_path, self.allocator, .limited(64 * 1024 * 1024)) catch {
         recordBatchReject(self);
         return error.LibraryLoadFailed;
@@ -489,14 +519,29 @@ pub fn stageNativeDllBatch(
         return error.DllDigestMismatch;
     }
 
-    // Phase 3: openLibrary ONCE and verify ABI / schema / host API bindings ONCE.
+    // Phase 3: openLibrary ONCE and verify file identity stayed unchanged across dlopen/LoadLibrary (TOCTOU guard).
     const handle = platform.openLibrary(self.allocator, dll_path) orelse {
         recordBatchReject(self);
         return error.LibraryLoadFailed;
     };
-    self.total_native_opens += 1;
+    {
+        self.publish_lock.lock();
+        self.total_native_opens += 1;
+        self.publish_lock.unlock();
+    }
     var owned_by_np = false;
     defer if (!owned_by_np) platform.closeLibrary(handle);
+
+    const st_after = std.Io.Dir.cwd().statFile(io, dll_path, .{}) catch {
+        recordBatchReject(self);
+        return error.DllDigestMismatch;
+    };
+    if (st_after.inode != st_before.inode or st_after.size != st_before.size or
+        st_after.mtime.toNanoseconds() != st_before.mtime.toNanoseconds())
+    {
+        recordBatchReject(self);
+        return error.DllDigestMismatch;
+    }
 
     const dll_abi_raw = platform.lookupSymbol(handle, "tsfg_aot_abi_hash") orelse {
         recordBatchReject(self);
@@ -514,21 +559,34 @@ pub fn stageNativeDllBatch(
     const dll_schema_fn: vm.NativeAotStrMetaFn = @ptrCast(@alignCast(dll_schema_raw));
     const dll_gcnt_fn: vm.NativeAotModGlobalCountFn = @ptrCast(@alignCast(dll_gcnt_raw));
 
-    if (self.attached_vm) |vm_inst| {
+    const dll_abi_str = std.mem.span(dll_abi_fn());
+    const dll_schema_str = std.mem.span(dll_schema_fn());
+    if (attached_vm_snap) |vm_inst| {
         const expected_abi = r04_id.formatDigest(vm_inst.mod.abi_hash);
-        if (!std.mem.eql(u8, std.mem.span(dll_abi_fn()), &expected_abi)) {
+        if (!std.mem.eql(u8, dll_abi_str, &expected_abi)) {
             recordBatchReject(self);
             return error.AbiHandshakeMismatch;
         }
-        if (dll_gcnt_fn() != vm_inst.mod.global_count or
-            !std.mem.eql(u8, std.mem.span(dll_schema_fn()), &self.static_state.schema_hash))
-        {
+        if (dll_gcnt_fn() != vm_inst.mod.global_count or !std.mem.eql(u8, dll_schema_str, &static_schema_snap)) {
             recordBatchReject(self);
             return error.DataMigrationForbidden;
         }
-    } else if (!std.mem.eql(u8, std.mem.span(dll_schema_fn()), &self.static_state.schema_hash)) {
-        recordBatchReject(self);
-        return error.DataMigrationForbidden;
+    } else {
+        if (has_attached_abi_snap) {
+            if (!std.mem.eql(u8, dll_abi_str, &attached_abi_snap)) {
+                recordBatchReject(self);
+                return error.AbiHandshakeMismatch;
+            }
+        } else if (abi_hash.len > 0) {
+            if (!std.mem.eql(u8, dll_abi_str, abi_hash)) {
+                recordBatchReject(self);
+                return error.AbiHandshakeMismatch;
+            }
+        }
+        if (!std.mem.eql(u8, dll_schema_str, &static_schema_snap)) {
+            recordBatchReject(self);
+            return error.DataMigrationForbidden;
+        }
     }
 
     const bind_host_raw = platform.lookupSymbol(handle, "tsfg_hot_bind_host_api") orelse {
@@ -596,6 +654,7 @@ pub fn stageNativeDllBatch(
         cell_exported,
         module_count,
         tmeta_json_opt,
+        static_schema_snap,
     );
 }
 
@@ -610,6 +669,7 @@ fn buildAndStageNativeBatch(
     cell_exported: []const bool,
     module_count: u32,
     tmeta_json_opt: ?[]const u8,
+    static_schema_snap: [71]u8,
 ) HotReloadError!u64 {
     var np_in_slice = false;
     errdefer if (!np_in_slice) {
@@ -657,7 +717,7 @@ fn buildAndStageNativeBatch(
                 recordBatchReject(self);
                 return err;
             },
-            .static_schema_hash = self.static_state.schema_hash,
+            .static_schema_hash = static_schema_snap,
             .hot_native_entry = fn_ptrs[i],
             .native_patch = np,
         };
@@ -744,10 +804,12 @@ pub fn stageInProcessNativeBatch(
     const fn_ptrs = self.allocator.alloc(types.TsfgHotNativeFn, specs.len) catch return error.OutOfMemory;
     defer self.allocator.free(fn_ptrs);
 
+    var static_schema_snap: [71]u8 = ZERO_DIGEST;
     {
         self.publish_lock.lock();
         defer self.publish_lock.unlock();
         if (self.stopped) return error.RuntimeStopped;
+        static_schema_snap = self.static_state.schema_hash;
         for (specs, 0..) |sp, i| {
             const entry = sp.native_entry orelse {
                 self.total_rejections += 1;
@@ -799,6 +861,7 @@ pub fn stageInProcessNativeBatch(
         cell_exported,
         module_count,
         tmeta_json_opt,
+        static_schema_snap,
     );
 }
 
@@ -817,14 +880,30 @@ pub fn discardPendingBatch(self: *HotReloadRuntime) bool {
     return true;
 }
 
+fn calcRequiredRetireCapacityLocked(self: *const HotReloadRuntime, batch: *const StagedBatch) usize {
+    var need: usize = 0;
+    for (batch.swaps) |sw| {
+        const cell = self.cells.get(sw.function_id) orelse continue;
+        if (self.max_rollback_depth > 0) {
+            const projected = cell.history.items.len + 1;
+            if (projected > self.max_rollback_depth) {
+                need += projected - self.max_rollback_depth;
+            }
+        } else {
+            need += 1;
+        }
+    }
+    return need;
+}
+
 /// Frame-End Quiescent Commit:
 ///   - Steady-state (`has_pending_batch == false`): 1 relaxed/monotonic load, 0 mutexes, 0 allocs.
 ///   - Non-quiescent (active execution or active cell leases): returns `error.ExecutionBusy`
 ///     while keeping `pending_batch` intact for the next quiescent frame-end commit!
-///   - Quiescent: runs optional ECS schema migration hook, pre-reserves all history/retired slots
-///     for infallible commit, advances `global_epoch` ONCE, flips all staged `FunctionCell.current`
-///     pointers atomically under ONE `publish_lock`, invokes optional topological migration hooks,
-///     releases batch refcounts, and reclaims retired descriptors/DLLs!
+///   - Quiescent: pre-validates and pre-reserves exact eviction capacity, executes optional ECS
+///     schema migration hook OUTSIDE `publish_lock`, re-verifies invariants under ONE `publish_lock`,
+///     advances `global_epoch` ONCE, flips all staged `FunctionCell.current` pointers atomically,
+///     invokes optional topological migration hooks, and reclaims retired descriptors/DLLs!
 pub fn commitPendingBatch(self: *HotReloadRuntime, caller_quiescent: bool) HotReloadError!BatchCommitStats {
     if (!self.has_pending_batch.load(.monotonic)) {
         const ep = self.global_epoch.load(.monotonic);
@@ -839,14 +918,14 @@ pub fn commitPendingBatch(self: *HotReloadRuntime, caller_quiescent: bool) HotRe
         if (vi.depth > 0) return error.ExecutionBusy;
     }
 
-    var committed_batch: ?*StagedBatch = null;
-    var epoch_before: u64 = 0;
-    var epoch_after: u64 = 0;
-    var ecs_migrated: u32 = 0;
-    var fn_count: u32 = 0;
-    var mod_count: u32 = 0;
-    var batch_id: u64 = 0;
-
+    // Phase 1: Validate cells, reserve capacities, and snapshot optional ECS migration payload under lock.
+    var expected_batch: ?*StagedBatch = null;
+    var ecs_tmeta_copy: ?[]u8 = null;
+    var ecs_hook_snap: ?types.EcsMigrationHook = null;
+    var ecs_batch_id: u64 = 0;
+    var stale_evicted: ?*StagedBatch = null;
+    defer if (stale_evicted) |sb| sb.deinit(self.allocator, &self.rt.gc);
+    defer if (ecs_tmeta_copy) |tm| self.allocator.free(tm);
     {
         self.publish_lock.lock();
         defer self.publish_lock.unlock();
@@ -858,16 +937,26 @@ pub fn commitPendingBatch(self: *HotReloadRuntime, caller_quiescent: bool) HotRe
             return .{ .epoch_before = ep, .epoch_after = ep };
         };
 
-        // Re-check all target cells: active leases must be 0, cells must exist and match expected versions.
         for (batch.swaps) |sw| {
-            const cell = self.cells.get(sw.function_id) orelse return error.FunctionNotFound;
+            const cell = self.cells.get(sw.function_id) orelse {
+                stale_evicted = batch;
+                self.pending_batch = null;
+                self.has_pending_batch.store(false, .release);
+                return error.FunctionNotFound;
+            };
             const cur = cell.current.load(.acquire);
             if (cur.active_frames.load(.acquire) > 0) return error.ExecutionBusy;
-            if (cur.code_version != sw.expected_old_version) return error.StaleCodeVersion;
+            if (cur.code_version != sw.expected_old_version) {
+                // Auto-clear stale pending batch so caller is never wedged in a permanent StaleCodeVersion loop!
+                stale_evicted = batch;
+                self.pending_batch = null;
+                self.has_pending_batch.store(false, .release);
+                return error.StaleCodeVersion;
+            }
         }
 
-        // Pre-reserve ALL capacity before running migration or flipping any pointer so commit is 100% infallible!
-        self.retired.ensureUnusedCapacity(self.allocator, batch.swaps.len) catch return error.OutOfMemory;
+        const retire_need = calcRequiredRetireCapacityLocked(self, batch);
+        self.retired.ensureUnusedCapacity(self.allocator, retire_need) catch return error.OutOfMemory;
         if (self.max_rollback_depth > 0) {
             for (batch.swaps) |sw| {
                 const cell = self.cells.get(sw.function_id).?;
@@ -875,10 +964,66 @@ pub fn commitPendingBatch(self: *HotReloadRuntime, caller_quiescent: bool) HotRe
             }
         }
 
-        // Run optional ECS schema migration hook BEFORE flipping function pointers (fail-closed!).
+        expected_batch = batch;
         if (batch.tmeta_json) |tmeta| {
             if (self.ecs_migration_hook) |hook| {
-                ecs_migrated = try hook.migrate_fn(hook.ctx, batch.batch_id, tmeta);
+                ecs_tmeta_copy = self.allocator.dupe(u8, tmeta) catch return error.OutOfMemory;
+                ecs_hook_snap = hook;
+                ecs_batch_id = batch.batch_id;
+            }
+        }
+    }
+
+    // Phase 2: Run optional ECS schema migration hook OUTSIDE `publish_lock` (prevents SpinLock deadlock!).
+    var ecs_migrated: u32 = 0;
+    if (ecs_tmeta_copy) |tmeta| {
+        if (ecs_hook_snap) |hook| {
+            ecs_migrated = try hook.migrate_fn(hook.ctx, ecs_batch_id, tmeta);
+        }
+    }
+
+    // Phase 3: Re-acquire `publish_lock`, verify batch identity & capacities, and flip all pointers atomically!
+    var committed_batch: ?*StagedBatch = null;
+    var epoch_before: u64 = 0;
+    var epoch_after: u64 = 0;
+    var fn_count: u32 = 0;
+    var mod_count: u32 = 0;
+    var batch_id: u64 = 0;
+    {
+        self.publish_lock.lock();
+        defer self.publish_lock.unlock();
+        if (self.stopped) return error.RuntimeStopped;
+
+        const batch = self.pending_batch orelse {
+            self.has_pending_batch.store(false, .release);
+            const ep = self.global_epoch.load(.acquire);
+            return .{ .epoch_before = ep, .epoch_after = ep };
+        };
+        if (batch != expected_batch.?) return error.ExecutionBusy;
+
+        for (batch.swaps) |sw| {
+            const cell = self.cells.get(sw.function_id) orelse {
+                stale_evicted = batch;
+                self.pending_batch = null;
+                self.has_pending_batch.store(false, .release);
+                return error.FunctionNotFound;
+            };
+            const cur = cell.current.load(.acquire);
+            if (cur.active_frames.load(.acquire) > 0) return error.ExecutionBusy;
+            if (cur.code_version != sw.expected_old_version) {
+                stale_evicted = batch;
+                self.pending_batch = null;
+                self.has_pending_batch.store(false, .release);
+                return error.StaleCodeVersion;
+            }
+        }
+
+        const retire_need = calcRequiredRetireCapacityLocked(self, batch);
+        self.retired.ensureUnusedCapacity(self.allocator, retire_need) catch return error.OutOfMemory;
+        if (self.max_rollback_depth > 0) {
+            for (batch.swaps) |sw| {
+                const cell = self.cells.get(sw.function_id).?;
+                cell.history.ensureUnusedCapacity(self.allocator, 1) catch return error.OutOfMemory;
             }
         }
 

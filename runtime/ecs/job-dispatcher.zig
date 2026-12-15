@@ -34,7 +34,7 @@ pub const DispatcherError = error{
 };
 
 pub fn validateDesc(desc: *const TsfgJobDispatcherDesc) DispatcherError!void {
-    if (desc.struct_size < @sizeOf(TsfgJobDispatcherDesc)) return error.InvalidDispatcherDesc;
+    if (desc.struct_size != @sizeOf(TsfgJobDispatcherDesc)) return error.InvalidDispatcherDesc;
     if (desc.dispatch_and_wait == null) return error.InvalidDispatcherDesc;
     if (desc.max_worker_slots == 0 or desc.max_worker_slots > MAX_WORKER_SLOTS) {
         return error.InvalidWorkerSlots;
@@ -130,6 +130,8 @@ pub const HostJobDispatcher = struct {
         cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         invalid_slot: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         invalid_batch: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        slot_in_use: [MAX_WORKER_SLOTS]std.atomic.Value(u8) =
+            [_]std.atomic.Value(u8){std.atomic.Value(u8).init(0)} ** MAX_WORKER_SLOTS,
     };
 
     fn rangeTrampoline(raw_ctx: ?*anyopaque, batch_index: u32, worker_slot: u32) callconv(.c) void {
@@ -154,6 +156,14 @@ pub const HostJobDispatcher = struct {
         }
 
         const slot: usize = @intCast(worker_slot);
+        if (state.slot_in_use[slot].cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) {
+            _ = state.dispatcher.invalid_slot_rejections.fetchAdd(1, .acq_rel);
+            state.invalid_slot.store(true, .release);
+            state.failed.store(true, .release);
+            return;
+        }
+        defer state.slot_in_use[slot].store(0, .release);
+
         const arena = &state.dispatcher.worker_arenas[slot];
         const tls_guard = WorkerTlsGuard.enter(slot, arena);
         defer {

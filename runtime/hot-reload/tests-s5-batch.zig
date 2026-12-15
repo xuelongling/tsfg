@@ -578,3 +578,77 @@ test "S5 + S6 Joint C-ABI: frame-end commit executes real DynamicEcsWorld SoA+Ao
     try std.testing.expectEqual(@as(i32, 105), (try eng.hot.invokeVal(0, null, &.{TsfgVal.fromI32(5)})).value.asI32());
     try std.testing.expectEqual(@as(i32, 205), (try eng.hot.invokeVal(1, null, &.{TsfgVal.fromI32(5)})).value.asI32());
 }
+
+fn lockProbingEcsHook(ctx: ?*anyopaque, _: u64, _: []const u8) types.HotReloadError!u32 {
+    const hr: *HotReloadRuntime = @ptrCast(@alignCast(ctx orelse return 0));
+    // Must NOT deadlock: `commitPendingBatch` MUST call `ecs_migration_hook` outside `publish_lock`!
+    hr.publish_lock.lock();
+    hr.publish_lock.unlock();
+    return 3;
+}
+
+test "S5 regressions: rollback depth shrinkage eviction, ecs_migration_hook outside publish_lock, empty abi_hash fail-closed, and stale batch auto-clear" {
+    const allocator = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(allocator, 4 * 1024 * 1024, 65536);
+    defer rt.destroy();
+
+    var hr = try HotReloadRuntime.init(allocator, rt, SCHEMA_A, &.{});
+    defer hr.deinit();
+
+    const contract = FunctionContract{
+        .signature_hash = SIG_1,
+        .effect_hash = EFF_1,
+        .capture_layout_hash = CAP_1,
+        .static_schema_hash = SCHEMA_A,
+    };
+    try hr.registerHotNative(0, 1, .function, true, "f0", contract, &hotNativeAdd10);
+
+    // 1. Shrink `max_rollback_depth` from 5 -> 1 after filling history to 5, then commit -> exact eviction capacity (0 OOB!)
+    hr.setRollbackHistoryDepth(5);
+    var v: u64 = 2;
+    while (v <= 6) : (v += 1) {
+        const specs = [_]BatchFnSpec{.{ .function_id = 0, .native_entry = &hotNativeAdd100, .code_version = v, .contract = contract }};
+        _ = try hr.stageInProcessNativeBatch(&specs, v, 1, null);
+        _ = try hr.commitPendingBatch(true);
+    }
+    try std.testing.expectEqual(@as(usize, 5), hr.cells.get(0).?.history.items.len);
+    hr.setRollbackHistoryDepth(1);
+    hr.setEcsMigrationHook(.{ .ctx = &hr, .migrate_fn = &lockProbingEcsHook });
+    {
+        const specs = [_]BatchFnSpec{.{ .function_id = 0, .native_entry = &hotNativeAdd200, .code_version = 7, .contract = contract }};
+        _ = try hr.stageInProcessNativeBatch(&specs, 7, 1, "{\"components\":[]}");
+        const cstats = try hr.commitPendingBatch(true);
+        try std.testing.expectEqual(@as(u32, 3), cstats.ecs_components_migrated);
+        try std.testing.expectEqual(@as(usize, 1), hr.cells.get(0).?.history.items.len);
+        try std.testing.expect(cstats.reclaimed_descriptors >= 5);
+    }
+
+    // 2. Stale pending_batch auto-clears on `StaleCodeVersion` instead of wedging permanently!
+    {
+        const specs_stale = [_]BatchFnSpec{.{ .function_id = 0, .native_entry = &hotNativeAdd100, .code_version = 8, .contract = contract }};
+        _ = try hr.stageInProcessNativeBatch(&specs_stale, 8, 1, null);
+        // Advance cell 0 directly to v9 so pending batch (expecting v7) becomes stale
+        try hr.publishHotNative(0, 9, contract, &hotNativeAdd10);
+        try std.testing.expectError(error.StaleCodeVersion, hr.commitPendingBatch(true));
+        try std.testing.expect(!hr.hasPendingBatch());
+        // Next idle commit succeeds cleanly with 0 functions committed
+        const idle = try hr.commitPendingBatch(true);
+        try std.testing.expectEqual(@as(u32, 0), idle.functions_committed);
+    }
+
+    // 3. Empty `abi_hash` rejected fail-closed when `has_attached_abi == true`!
+    const base_bc = try makeBatchTbcAlloc(allocator, 1, 10, 0x22, [_]u8{0xaa} ** 32, null);
+    defer allocator.free(base_bc);
+    var vmod = try bc.verifyAndPredecode(allocator, base_bc, null);
+    defer vmod.deinit();
+    const vm_inst = try vm.VmInstance.create(rt, &vmod, &rt.capabilities, .{});
+    defer vm_inst.destroy();
+    const abi_str = r04_id.formatDigest(vmod.abi_hash);
+    try hr.attachVmInstance(vm_inst, &abi_str);
+    const empty_abi_specs = [_]BatchFnSpec{.{ .function_id = 0, .patch_fn_idx = 0, .code_version = 10, .contract = contract }};
+    try std.testing.expectError(
+        error.AbiHandshakeMismatch,
+        hr.stageBytecodeBatch(base_bc, &empty_abi_specs, "", platform.TARGET_NAME, 10, null),
+    );
+}
+

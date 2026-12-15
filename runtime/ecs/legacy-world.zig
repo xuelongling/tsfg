@@ -63,64 +63,64 @@ pub const Chunk = struct {
     vel_writer: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     pub fn acquireReadPos(self: *Chunk) EcsError!void {
-        if (self.pos_writer.load(.acquire)) return error.BorrowConflict;
-        _ = self.pos_readers.fetchAdd(1, .acq_rel);
-        if (self.pos_writer.load(.acquire)) {
-            _ = self.pos_readers.fetchSub(1, .acq_rel);
+        if (self.pos_writer.load(.seq_cst)) return error.BorrowConflict;
+        _ = self.pos_readers.fetchAdd(1, .seq_cst);
+        if (self.pos_writer.load(.seq_cst)) {
+            _ = self.pos_readers.fetchSub(1, .seq_cst);
             return error.BorrowConflict;
         }
     }
 
     pub fn releaseReadPos(self: *Chunk) void {
-        _ = self.pos_readers.fetchSub(1, .acq_rel);
+        _ = self.pos_readers.fetchSub(1, .seq_cst);
     }
 
     pub fn acquireWritePos(self: *Chunk) EcsError!void {
-        if (self.pos_writer.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
+        if (self.pos_writer.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) {
             return error.BorrowConflict;
         }
-        if (self.pos_readers.load(.acquire) > 0) {
-            self.pos_writer.store(false, .release);
+        if (self.pos_readers.load(.seq_cst) > 0) {
+            self.pos_writer.store(false, .seq_cst);
             return error.BorrowConflict;
         }
     }
 
     pub fn releaseWritePos(self: *Chunk) void {
-        self.pos_writer.store(false, .release);
+        self.pos_writer.store(false, .seq_cst);
     }
 
     pub fn acquireReadVel(self: *Chunk) EcsError!void {
-        if (self.vel_writer.load(.acquire)) return error.BorrowConflict;
-        _ = self.vel_readers.fetchAdd(1, .acq_rel);
-        if (self.vel_writer.load(.acquire)) {
-            _ = self.vel_readers.fetchSub(1, .acq_rel);
+        if (self.vel_writer.load(.seq_cst)) return error.BorrowConflict;
+        _ = self.vel_readers.fetchAdd(1, .seq_cst);
+        if (self.vel_writer.load(.seq_cst)) {
+            _ = self.vel_readers.fetchSub(1, .seq_cst);
             return error.BorrowConflict;
         }
     }
 
     pub fn releaseReadVel(self: *Chunk) void {
-        _ = self.vel_readers.fetchSub(1, .acq_rel);
+        _ = self.vel_readers.fetchSub(1, .seq_cst);
     }
 
     pub fn acquireWriteVel(self: *Chunk) EcsError!void {
-        if (self.vel_writer.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) {
+        if (self.vel_writer.cmpxchgStrong(false, true, .seq_cst, .seq_cst) != null) {
             return error.BorrowConflict;
         }
-        if (self.vel_readers.load(.acquire) > 0) {
-            self.vel_writer.store(false, .release);
+        if (self.vel_readers.load(.seq_cst) > 0) {
+            self.vel_writer.store(false, .seq_cst);
             return error.BorrowConflict;
         }
     }
 
     pub fn releaseWriteVel(self: *Chunk) void {
-        self.vel_writer.store(false, .release);
+        self.vel_writer.store(false, .seq_cst);
     }
 
     pub fn hasActiveBorrows(self: *const Chunk) bool {
-        return self.pos_writer.load(.acquire) or
-            self.vel_writer.load(.acquire) or
-            self.pos_readers.load(.acquire) > 0 or
-            self.vel_readers.load(.acquire) > 0;
+        return self.pos_writer.load(.seq_cst) or
+            self.vel_writer.load(.seq_cst) or
+            self.pos_readers.load(.seq_cst) > 0 or
+            self.vel_readers.load(.seq_cst) > 0;
     }
 };
 
@@ -150,6 +150,15 @@ pub const EcsWorld = struct {
         self.archetypes.deinit(self.allocator);
         self.records.deinit(self.allocator);
         self.free_indices.deinit(self.allocator);
+    }
+
+    pub fn hasAnyActiveBorrows(self: *const EcsWorld) bool {
+        for (self.archetypes.items) |*a| {
+            for (a.chunks.items) |c| {
+                if (c.hasActiveBorrows()) return true;
+            }
+        }
+        return false;
     }
 
     fn getOrCreateArchetype(self: *EcsWorld, mask: CompMask) EcsError!usize {

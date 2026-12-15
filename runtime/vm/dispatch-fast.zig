@@ -421,6 +421,23 @@ pub fn execFusedPureScalar(
                             pc += 1;
                             continue;
                         }
+                    } else if (ins.b == @intFromEnum(bc.GuardFnMode.direct_fn_unpatched)) {
+                        const expected_fn: u32 = @bitCast(ins.imm32);
+                        if (self.hot_dispatch_hook == null) {
+                            if (self.code_version_epoch == 1) {
+                                pc += 1;
+                                continue;
+                            }
+                            if (self.resolveLiveCellId(active_mod, expected_fn)) |base_idx| {
+                                if (base_idx >= self.hot_slots.len or self.hot_slots[base_idx].current.code_version <= 1) {
+                                    pc += 1;
+                                    continue;
+                                }
+                            } else {
+                                pc += 1;
+                                continue;
+                            }
+                        }
                     }
                     self.phys_ops = phys_ops + predecode.prefixPhysCost(ops, blk_start, pc, ins.phys_cost);
                     _ = self.pgo_deopt.recordDeopt(active_mod, self.mod, self.cur_fn_idx, self.limits.pgo_deopt_threshold);
@@ -437,7 +454,14 @@ pub fn execFusedPureScalar(
                         .mul_add_imm_i32 => (av *% bv) +% bc.unpackMacroImm29(ins.imm32),
                         .scale_add_i32 => (av *% bc.unpackMacroImm29(ins.imm32)) +% bv,
                         .scale_sub_i32 => (av *% bc.unpackMacroImm29(ins.imm32)) -% bv,
-                        .shl_add_i32 => (av << @as(u5, @truncate(@as(u32, @bitCast(bv))))) +% readI32Scalar(scalars, bc.unpackMacroRegC(ins.imm32)),
+                        .shl_add_i32 => blk: {
+                            if (bv < 0 or bv >= 32) {
+                                const tctx = TrapCtx{ .func = func, .use_fused = true, .blk_start = blk_start, .blk_base_phys = phys_ops, .cur_pc = pc };
+                                self.trapAt(tctx, 0, 1, "r01-t-shift-count", "r01-shifts");
+                                return TypedVal.undef();
+                            }
+                            break :blk (av << @as(u5, @intCast(bv))) +% readI32Scalar(scalars, bc.unpackMacroRegC(ins.imm32));
+                        },
                         .clamp_i32 => blk: {
                             const hi = readI32Scalar(scalars, bc.unpackMacroRegC(ins.imm32));
                             const lo_c = if (av < bv) bv else av;

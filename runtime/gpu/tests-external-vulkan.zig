@@ -475,6 +475,9 @@ const MockVkState = struct {
     last_push_bytes: u32 = 0,
     last_writes_count: u32 = 0,
     last_written_bufs: [8]vk.VkDescriptorBufferInfo = [_]vk.VkDescriptorBufferInfo{.{ .buffer = 0, .offset = 0, .range = 0 }} ** 8,
+    last_barrier_count: u32 = 0,
+    last_barriers: [8]vk.VkBufferMemoryBarrier = std.mem.zeroes([8]vk.VkBufferMemoryBarrier),
+    wait_fences_result: vk.VkResult = vk.VK_SUCCESS,
 
     // Queue lock tracking
     lock_depth: i32 = 0,
@@ -702,7 +705,13 @@ fn mockCmdPushConst(_: vk.VkCommandBuffer, _: vk.VkPipelineLayout, _: vk.VkFlags
     g_mock.last_push_bytes = size;
 }
 fn mockCmdCopyBuf(_: vk.VkCommandBuffer, _: vk.VkBuffer, _: vk.VkBuffer, _: u32, _: *const vk.VkBufferCopy) callconv(vk.VK_CC) void {}
-fn mockCmdBarrier(_: vk.VkCommandBuffer, _: vk.VkFlags, _: vk.VkFlags, _: vk.VkFlags, _: u32, _: ?*const anyopaque, _: u32, _: ?[*]const vk.VkBufferMemoryBarrier, _: u32, _: ?*const anyopaque) callconv(vk.VK_CC) void {}
+fn mockCmdBarrier(_: vk.VkCommandBuffer, _: vk.VkFlags, _: vk.VkFlags, _: vk.VkFlags, _: u32, _: ?*const anyopaque, bcount: u32, barriers: ?[*]const vk.VkBufferMemoryBarrier, _: u32, _: ?*const anyopaque) callconv(vk.VK_CC) void {
+    g_mock.last_barrier_count = bcount;
+    if (barriers) |bs| {
+        const n = @min(bcount, g_mock.last_barriers.len);
+        for (0..n) |i| g_mock.last_barriers[i] = bs[i];
+    }
+}
 fn mockCmdDispatch(cmd: vk.VkCommandBuffer, gx: u32, gy: u32, gz: u32) callconv(vk.VK_CC) void {
     g_mock.cmd_dispatch_calls += 1;
     g_mock.last_cmd_buf = cmd;
@@ -724,7 +733,7 @@ fn mockQueueSubmit(_: vk.VkQueue, _: u32, _: *const vk.VkSubmitInfo, _: vk.VkFen
 fn mockWaitFences(_: vk.VkDevice, _: u32, _: *const vk.VkFence, _: vk.VkBool32, _: u64) callconv(vk.VK_CC) vk.VkResult {
     g_mock.wait_fences_calls += 1;
     g_mock.wait_held_lock = (g_mock.lock_depth != 0);
-    return vk.VK_SUCCESS;
+    return g_mock.wait_fences_result;
 }
 fn mockDeviceWaitIdle(_: vk.VkDevice) callconv(vk.VK_CC) vk.VkResult {
     g_mock.device_wait_idle_calls += 1;
@@ -1088,4 +1097,201 @@ test "S8 Mock Borrowed Vulkan: host-hygiene, ownership flags, host VkCommandBuff
     try std.testing.expectEqual(g_mock.alloc_dset_calls, g_mock.free_dset_calls);
     try std.testing.expectEqual(g_mock.alloc_cmd_calls, g_mock.free_cmd_calls);
     try std.testing.expectEqual(g_mock.create_fence_calls, g_mock.destroy_fence_calls);
+}
+
+/// Emit minimal valid SPIR-V 1.3 compute shader with configurable LocalSize.z, glslang-style
+/// `OpMemberDecorate NonWritable` (partial or full), and optional >64 StorageBuffer variables.
+fn emitMemberDecoTestSpirv(
+    alloc: std.mem.Allocator,
+    wg_z: u32,
+    in_member_count: u32,
+    in_readonly_members: u32,
+    extra_dummy_vars: u32,
+) ![]u8 {
+    var words: std.ArrayListUnmanaged(u32) = .empty;
+    errdefer words.deinit(alloc);
+
+    const ID_FN: u32 = 1;
+    const ID_VOID: u32 = 2;
+    const ID_FN_TY: u32 = 3;
+    const ID_F32: u32 = 4;
+    const ID_ARR_F32: u32 = 5;
+    const ID_SB_IN: u32 = 6;
+    const ID_SB_OUT: u32 = 7;
+    const ID_PTR_IN: u32 = 8;
+    const ID_PTR_OUT: u32 = 9;
+    const ID_VAR_IN: u32 = 10;
+    const ID_VAR_OUT: u32 = 11;
+    const ID_ENTRY: u32 = 12;
+    const FIRST_EXTRA_VAR: u32 = 13;
+    const BOUND: u32 = FIRST_EXTRA_VAR + extra_dummy_vars + 1;
+
+    try words.appendSlice(alloc, &.{ 0x07230203, 0x00010300, 0, BOUND, 0 });
+    try pushSpv(alloc, &words, 17, &.{1}); // OpCapability Shader
+    try pushSpv(alloc, &words, 14, &.{ 0, 1 }); // OpMemoryModel Logical GLSL450
+    try pushSpv(alloc, &words, 15, &.{ 5, ID_FN, 0x6e69616d, 0 }); // EntryPoint "main"
+    try pushSpv(alloc, &words, 16, &.{ ID_FN, 17, 64, 1, wg_z }); // LocalSize
+
+    try pushSpv(alloc, &words, 71, &.{ ID_ARR_F32, 6, 4 }); // ArrayStride 4
+    try pushSpv(alloc, &words, 71, &.{ ID_SB_IN, 2 }); // Block
+    try pushSpv(alloc, &words, 71, &.{ ID_SB_OUT, 2 }); // Block
+    for (0..in_member_count) |m| {
+        try pushSpv(alloc, &words, 72, &.{ ID_SB_IN, @intCast(m), 35, @intCast(m * 4) }); // Offset
+        if (m < in_readonly_members) {
+            // glslangValidator style: OpMemberDecorate NonWritable (24) on struct members (NO var-level NonWritable!)
+            try pushSpv(alloc, &words, 72, &.{ ID_SB_IN, @intCast(m), 24 });
+        }
+    }
+    try pushSpv(alloc, &words, 72, &.{ ID_SB_OUT, 0, 35, 0 });
+
+    // Emit extra dummy StorageBuffer vars BEFORE the target binding vars to test >64 var handling!
+    for (0..extra_dummy_vars) |k| {
+        const vid: u32 = FIRST_EXTRA_VAR + @as(u32, @intCast(k));
+        try pushSpv(alloc, &words, 71, &.{ vid, 34, 0 }); // DescriptorSet 0
+        try pushSpv(alloc, &words, 71, &.{ vid, 33, @intCast(10 + k) }); // Binding 10+k
+    }
+    try pushSpv(alloc, &words, 71, &.{ ID_VAR_IN, 34, 0 });
+    try pushSpv(alloc, &words, 71, &.{ ID_VAR_IN, 33, 0 });
+    try pushSpv(alloc, &words, 71, &.{ ID_VAR_OUT, 34, 0 });
+    try pushSpv(alloc, &words, 71, &.{ ID_VAR_OUT, 33, 1 });
+
+    try pushSpv(alloc, &words, 19, &.{ID_VOID});
+    try pushSpv(alloc, &words, 33, &.{ ID_FN_TY, ID_VOID });
+    try pushSpv(alloc, &words, 22, &.{ ID_F32, 32 });
+    try pushSpv(alloc, &words, 29, &.{ ID_ARR_F32, ID_F32 });
+    if (in_member_count == 2) {
+        try pushSpv(alloc, &words, 30, &.{ ID_SB_IN, ID_F32, ID_ARR_F32 });
+    } else {
+        try pushSpv(alloc, &words, 30, &.{ ID_SB_IN, ID_ARR_F32 });
+    }
+    try pushSpv(alloc, &words, 30, &.{ ID_SB_OUT, ID_ARR_F32 });
+    try pushSpv(alloc, &words, 32, &.{ ID_PTR_IN, 12, ID_SB_IN });
+    try pushSpv(alloc, &words, 32, &.{ ID_PTR_OUT, 12, ID_SB_OUT });
+
+    for (0..extra_dummy_vars) |k| {
+        const vid: u32 = FIRST_EXTRA_VAR + @as(u32, @intCast(k));
+        try pushSpv(alloc, &words, 59, &.{ ID_PTR_OUT, vid, 12 });
+    }
+    try pushSpv(alloc, &words, 59, &.{ ID_PTR_IN, ID_VAR_IN, 12 });
+    try pushSpv(alloc, &words, 59, &.{ ID_PTR_OUT, ID_VAR_OUT, 12 });
+
+    try pushSpv(alloc, &words, 54, &.{ ID_VOID, ID_FN, 0, ID_FN_TY });
+    try pushSpv(alloc, &words, 248, &.{ID_ENTRY});
+    try pushSpv(alloc, &words, 253, &.{});
+    try pushSpv(alloc, &words, 56, &.{});
+    return finalizeSpv(alloc, &words);
+}
+
+test "S8 Hardening: OpMemberDecorate NonWritable, >64 StorageBuffer vars, workgroup_size[2] cache key, FenceTimeout retention, and barrier range merge" {
+    const alloc = std.testing.allocator;
+    const shared_atomics = @import("shared-atomics.zig");
+    const gpu_types = @import("types.zig");
+
+    g_mock.reset();
+    g_mock.hide_lifecycle_procs = true;
+
+    const eng = try c_eng.TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 2, c_eng.DEFAULT_INITIAL_SCHEMA);
+    defer eng.destroy();
+
+    const desc = makeValidMockDesc();
+    try std.testing.expectEqual(@as(i32, 0), c_host.tsfg_engine_bind_external_vulkan(eng, &desc));
+
+    var h_ro: u32 = 0;
+    var h_rw: u32 = 0;
+    try std.testing.expectEqual(@as(i32, 0), c_host.tsfg_gpu_import_external_buffer(eng, @ptrFromInt(0xC001), 0, 1024, host_types.TSFG_GPU_BUFFER_READ, &h_ro));
+    try std.testing.expectEqual(@as(i32, 0), c_host.tsfg_gpu_import_external_buffer(eng, @ptrFromInt(0xC002), 0, 1024, host_types.TSFG_GPU_BUFFER_READ | host_types.TSFG_GPU_BUFFER_WRITE, &h_rw));
+
+    const host_cmd: *anyopaque = @ptrFromInt(0xF00D_9999);
+    const binds_ok = [_]host_types.TsfgGpuExternalBufferBinding{
+        .{ .binding = 0, .buffer_handle = h_ro, .offset_bytes = 0, .range_bytes = 256 },
+        .{ .binding = 1, .buffer_handle = h_rw, .offset_bytes = 0, .range_bytes = 256 },
+    };
+
+    // 1. glslang-style OpMemberDecorate NonWritable on ALL members (with 70 extra StorageBuffer vars!) -> ACCEPTED!
+    const spv_all_ro_70 = try emitMemberDecoTestSpirv(alloc, 1, 2, 2, 70);
+    defer alloc.free(spv_all_ro_70);
+    var disp = host_types.TsfgGpuComputeDispatchDesc{
+        .struct_size = @sizeOf(host_types.TsfgGpuComputeDispatchDesc),
+        .binding_count = 2,
+        .spirv_bytes = spv_all_ro_70.ptr,
+        .spirv_len = spv_all_ro_70.len,
+        .bindings = &binds_ok,
+        .group_count_x = 1,
+        .group_count_y = 1,
+        .group_count_z = 1,
+        .host_command_buffer = host_cmd,
+    };
+    try std.testing.expectEqual(@as(i32, 0), c_host.tsfg_gpu_dispatch_external_compute(eng, &disp));
+    try std.testing.expectEqual(@as(u32, 1), g_mock.create_pipe_calls);
+
+    // 2. Binding readonly h_ro to writable binding 1 AFTER 70 extra vars MUST still be rejected (-2) (no 64-var truncation!)
+    const binds_bad = [_]host_types.TsfgGpuExternalBufferBinding{
+        .{ .binding = 0, .buffer_handle = h_ro, .offset_bytes = 0, .range_bytes = 256 },
+        .{ .binding = 1, .buffer_handle = h_ro, .offset_bytes = 0, .range_bytes = 256 },
+    };
+    disp.bindings = &binds_bad;
+    try std.testing.expectEqual(@as(i32, -2), c_host.tsfg_gpu_dispatch_external_compute(eng, &disp));
+
+    // 3. Partial-readonly struct (only 1 of 2 members NonWritable) MUST reject readonly h_ro on binding 0 (-2)!
+    const spv_partial_ro = try emitMemberDecoTestSpirv(alloc, 1, 2, 1, 0);
+    defer alloc.free(spv_partial_ro);
+    disp.spirv_bytes = spv_partial_ro.ptr;
+    disp.spirv_len = spv_partial_ro.len;
+    disp.bindings = &binds_ok;
+    try std.testing.expectEqual(@as(i32, -2), c_host.tsfg_gpu_dispatch_external_compute(eng, &disp));
+
+    // 4. workgroup_size[2] change MUST miss cache even for identical spv_bytes!
+    const ext_dev = @import("external-device.zig");
+    const dev = &eng.gpu_device.?;
+    const spec_z1 = gpu_types.KernelLayoutSpec{
+        .bindings = &.{
+            .{ .binding = 0, .kind = .storage_readonly },
+            .{ .binding = 1, .kind = .storage_readwrite },
+        },
+        .push_constant_bytes = 0,
+        .workgroup_size = .{ 64, 1, 1 },
+    };
+    const spec_z2 = gpu_types.KernelLayoutSpec{
+        .bindings = spec_z1.bindings,
+        .push_constant_bytes = 0,
+        .workgroup_size = .{ 64, 1, 2 },
+    };
+    const kv_z1 = try ext_dev.getOrCompileExternalKernel(dev, spv_all_ro_70, spec_z1);
+    const kv_z2 = try ext_dev.getOrCompileExternalKernel(dev, spv_all_ro_70, spec_z2);
+    try std.testing.expect(kv_z1 != kv_z2);
+    try std.testing.expectEqual(@as(u32, 2), g_mock.create_pipe_calls);
+
+    // 5. Multi-pass barrier dedup MUST merge max effective_range (128 then 512 at offset 0 -> barrier.size == 512)!
+    const kv = dev.recorded_kernels.items[0].kv;
+    const rw_buf = try dev.getExternalBuffer(h_rw);
+    const overlap_binds = [_]gpu_types.BoundBuffer{
+        .{ .binding = 0, .buffer = rw_buf, .offset = 0, .range = 128 },
+        .{ .binding = 1, .buffer = rw_buf, .offset = 0, .range = 512 },
+    };
+    const passes = [_]shared_atomics.ComputePassDesc{
+        .{ .kernel = kv, .bound_buffers = &overlap_binds, .groups = .{ 1, 1, 1 } },
+        .{ .kernel = kv, .bound_buffers = &overlap_binds, .groups = .{ 1, 1, 1 } },
+    };
+    const mp_stats = try dev.dispatchMultiPass(&passes);
+    try std.testing.expectEqual(@as(u32, 1), mp_stats.barriers_emitted);
+    try std.testing.expectEqual(@as(u32, 1), g_mock.last_barrier_count);
+    try std.testing.expectEqual(@as(u64, 512), g_mock.last_barriers[0].size);
+
+    // 6. FenceTimeout MUST mark device_lost = true and retain in-flight fence/cmdbuf/dset (ZERO Vulkan destroys!)
+    const pre_destroy_fence = g_mock.destroy_fence_calls;
+    const pre_free_cmd = g_mock.free_cmd_calls;
+    const pre_free_dset = g_mock.free_dset_calls;
+    g_mock.wait_fences_result = 1; // VK_TIMEOUT
+    disp.spirv_bytes = spv_all_ro_70.ptr;
+    disp.spirv_len = spv_all_ro_70.len;
+    disp.bindings = &binds_ok;
+    disp.host_command_buffer = null;
+    try std.testing.expectEqual(@as(i32, -6), c_host.tsfg_gpu_dispatch_external_compute(eng, &disp));
+    try std.testing.expect(dev.device_lost);
+    try std.testing.expectEqual(pre_destroy_fence, g_mock.destroy_fence_calls);
+    try std.testing.expectEqual(pre_free_cmd, g_mock.free_cmd_calls);
+    try std.testing.expectEqual(pre_free_dset, g_mock.free_dset_calls);
+    try std.testing.expect(dev.in_flight_internal_submits > 0);
+    // Subsequent dispatch fails closed with -6 (DeviceLost)
+    try std.testing.expectEqual(@as(i32, -6), c_host.tsfg_gpu_dispatch_external_compute(eng, &disp));
 }

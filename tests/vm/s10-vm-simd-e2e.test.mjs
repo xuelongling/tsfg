@@ -388,7 +388,7 @@ pub fn main(init: std.process.Init) !void {
     const sha_v2 = hashPosColumns(&s_v2.world, s_v2.pos_id);
     const sha_av = if (host_has_avx2) hashPosColumns(&s_av.world, s_av.pos_id) else sha_v2;
 
-    // 3. Verify checkedDiv exact first-trap lane parity (VM vcol_div_i32 === AOT tsfg_sys_checkedDiv_v2)
+    // 3. Verify checkedDiv exact first-trap lane parity (div-by-0 traps at lane 5) and R01 INT32_MIN/-1 wrap parity (lane 7 == INT32_MIN, no trap)
     var checked_div_ok = true;
     const SENTINEL: i32 = 0x5A5A5A5A;
     for ([_]struct { lane: usize, min_ov: bool }{ .{ .lane = 5, .min_ov = false }, .{ .lane = 7, .min_ov = true } }) |tc| {
@@ -419,8 +419,14 @@ pub fn main(init: std.process.Init) !void {
         inst.clearEcsChunks();
         const dcid = try inst.registerEcsChunk(&div_ctx);
         const dres = inst.callFunction(div_fid, &.{vm.TypedVal.fromI32(@intCast(dcid))}, lim, null);
-        if (dres.status != .trap or !std.mem.eql(u8, dres.code, "r01-t-divide-zero") or aot_trap_row != tc.lane) {
-            checked_div_ok = false;
+        if (tc.min_ov) {
+            if (dres.status != .ok or rc != 19 or out_vm[tc.lane] != std.math.minInt(i32) or out_aot[tc.lane] != std.math.minInt(i32)) {
+                checked_div_ok = false;
+            }
+        } else {
+            if (dres.status != .trap or !std.mem.eql(u8, dres.code, "r01-t-divide-zero") or aot_trap_row != tc.lane) {
+                checked_div_ok = false;
+            }
         }
         if (!std.mem.eql(i32, &out_vm, &out_aot)) checked_div_ok = false;
     }

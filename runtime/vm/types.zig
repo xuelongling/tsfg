@@ -286,6 +286,11 @@ pub const EcsColKind = enum(u8) {
     i64 = 3,
     u32 = 4,
     u64 = 5,
+    bool = 6,
+    i8 = 7,
+    u8 = 8,
+    i16 = 9,
+    u16 = 10,
 };
 
 pub const EcsColSlice = struct {

@@ -753,3 +753,265 @@ test "S3 CrossTierRegistry: clean unload removes all module cells and releases n
     try std.testing.expectEqual(@as(usize, 0), eng.cross_tier.activeCellCount());
     try std.testing.expectEqual(@as(usize, 1), eng.cross_tier.globals.activeBlockCount());
 }
+
+// ============================================================================
+// Test 6: VM/AOT ModuleGlobalBlock Partition, Collision Guards, Slot Limit, & findBlock
+// ============================================================================
+test "S3 ModuleGlobalTable: VM [1..32767] vs AOT [32768..65534] partition, collision rejection, slot>65535, and findBlock" {
+    const alloc = std.testing.allocator;
+    var tbl = try ModuleGlobalTable.init(alloc);
+    defer tbl.deinit(null);
+
+    // Explicitly create an AOT block at AOT_BLOCK_IDX_MIN (32768)
+    const aot_blk = try tbl.ensureBlockAtIndex(rt.module_globals.AOT_BLOCK_IDX_MIN, 4, null, "libmod_a.so");
+    try std.testing.expectEqual(rt.module_globals.AOT_BLOCK_IDX_MIN, aot_blk.block_idx);
+
+    // VM allocBlock MUST stay strictly within [1..32767] even after AOT block 32768 exists!
+    const vm_blk = try tbl.allocBlock(4, makeId(0x41), "shared_name");
+    try std.testing.expect(vm_blk.block_idx >= rt.module_globals.VM_BLOCK_IDX_MIN);
+    try std.testing.expect(vm_blk.block_idx <= rt.module_globals.VM_BLOCK_IDX_MAX);
+
+    // Collision guard: unrelated AOT or VM module requesting an occupied block_idx fails closed
+    try std.testing.expectError(
+        error.GlobalBlockCollision,
+        tbl.ensureBlockAtIndex(vm_blk.block_idx, 2, null, "other_aot.so"),
+    );
+    try std.testing.expectError(
+        error.GlobalBlockCollision,
+        tbl.ensureBlockAtIndex(aot_blk.block_idx, 2, null, "other_aot.so"),
+    );
+    // Same module identity may safely acquire an extra reference on its own AOT block
+    const aot_same = try tbl.ensureBlockAtIndex(aot_blk.block_idx, 8, null, "libmod_a.so");
+    try std.testing.expectEqual(aot_blk, aot_same);
+    tbl.releaseBlock(aot_blk.block_idx);
+
+    // Invalid block_idx > 65534 and slot_count > 65535 are rejected
+    try std.testing.expectError(
+        error.InvalidGlobalBlockIndex,
+        tbl.ensureBlockAtIndex(65535, 1, null, "bad_idx"),
+    );
+    try std.testing.expectError(
+        error.GlobalSlotLimitExceeded,
+        tbl.allocBlock(65536, makeId(0x42), "too_many_globals"),
+    );
+    try std.testing.expectError(
+        error.GlobalSlotLimitExceeded,
+        vm_blk.ensureCapacitySlots(alloc, 65536),
+    );
+
+    // findBlock: non-null module_key NEVER falls back to name when key differs!
+    try std.testing.expectEqual(@as(?*rt.module_globals.ModuleGlobalBlock, null), tbl.findBlock(makeId(0x99), "shared_name"));
+    try std.testing.expectEqual(vm_blk, tbl.findBlock(makeId(0x41), "different_name").?);
+    try std.testing.expectEqual(vm_blk, tbl.findBlock(null, "shared_name").?);
+
+    tbl.releaseBlock(vm_blk.block_idx);
+    tbl.releaseBlock(aot_blk.block_idx);
+}
+
+// ============================================================================
+// Test 7: Dynamic VM Closure Unload Purge & reserveRange Wrap/Exhaustion Guard
+// ============================================================================
+test "S3 CrossTierRegistry: dynamic VM closures purged on unregisterModule and reserveRange avoids wrap collisions" {
+    const alloc = std.testing.allocator;
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, TEST_SCHEMA);
+    defer eng.destroy();
+
+    const bc_bytes = try bc.encodeModule(alloc, .{
+        .module_id = makeId(0xF1),
+        .abi_hash = makeId(0x01),
+        .static_schema_hash = makeId(0x02),
+        .global_count = 1,
+        .force_v3 = true,
+        .functions = &.{
+            .{
+                .function_id = makeId(0xF2),
+                .param_count = 1,
+                .reg_count = 2,
+                .is_exported = true,
+                .name = "f0",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .ret, .a = 0 },
+                },
+            },
+            .{
+                .function_id = makeId(0xF3),
+                .param_count = 2,
+                .reg_count = 3,
+                .is_exported = false,
+                .name = "inner_env",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .env_get, .dst = 2, .a = 0, .b = 0, .imm32 = 0 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+        },
+    });
+    defer alloc.free(bc_bytes);
+
+    const mh = rt.tsfg_engine_load_module(eng, bc_bytes.ptr, bc_bytes.len).?;
+    const mod_h: *const @import("../c-abi/loader-abi.zig").TsfgModule = @ptrCast(@alignCast(mh));
+    // Register a dynamic VM closure cell referencing this module; verify env_param_shift & owning module_id!
+    const dyn_cid = try eng.cross_tier.registerOrReuseVmClosure(mod_h.mod.?, mod_h.inst.?, 1, mod_h.global_block_idx);
+    const dyn_cell = eng.cross_tier.lookup(dyn_cid).?;
+    try std.testing.expectEqual(mod_h.cross_tier_mod_id, dyn_cell.module_id);
+    try std.testing.expect(dyn_cell.env_param_shift);
+
+    // Unloading the module MUST purge both its module-range cells AND the dynamic closure cell!
+    rt.tsfg_engine_unload_module(eng, mh);
+    try std.testing.expectEqual(@as(?rt.cross_tier.CrossTierFnCell, null), eng.cross_tier.lookup(dyn_cid));
+    try std.testing.expectEqual(@as(usize, 0), eng.cross_tier.activeCellCount());
+
+    // reserveRange wrap-around collision & exhaustion test
+    var reg = try CrossTierRegistry.init(alloc);
+    defer reg.deinit(null);
+    // Occupy [100..104) with a live AOT module
+    _ = try reg.registerAotModule(100, 4, null, 0, null, "pinned");
+    var cursor: u32 = 104;
+    // Narrow [100..110) window: cursor=104 has 6 slots [104..110), request 4 -> returns 104
+    const r1 = try reg.reserveRange(&cursor, 100, 110, 4);
+    try std.testing.expectEqual(@as(u32, 104), r1);
+    _ = try reg.registerAotModule(r1, 4, null, 0, null, "second");
+    // Now [100..108) are live, only 2 slots [108..110) left -> requesting 4 MUST fail with CellRangeExhausted
+    try std.testing.expectError(error.CellRangeExhausted, reg.reserveRange(&cursor, 100, 110, 4));
+    // Requesting 2 succeeds at 108 without colliding with [100..108)
+    const r2 = try reg.reserveRange(&cursor, 100, 110, 2);
+    try std.testing.expectEqual(@as(u32, 108), r2);
+}
+
+// ============================================================================
+// Test 8: Closure env_gc Prepending with Optional Omitted & Excess Args + Nullable C-ABI
+// ============================================================================
+test "S3 Cross-Tier Thunks: env_gc preserved with omitted optional args and excess args (AOT->VM & VM->VM) + nullable C-ABI" {
+    const alloc = std.testing.allocator;
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 65536, 1, TEST_SCHEMA);
+    defer eng.destroy();
+
+    // Nullable C-ABI pointer guards on tsfg_engine_eval_i32 and tsfg_engine_load_module
+    var dummy_out: i32 = 0;
+    try std.testing.expectEqual(@as(i32, -1), rt.tsfg_engine_eval_i32(eng, null, 16, 0, 1, 2, &dummy_out));
+    try std.testing.expectEqual(@as(i32, -1), rt.tsfg_engine_eval_i32(eng, "abcd", 4, 0, 1, 2, null));
+    try std.testing.expectEqual(@as(i32, -1), rt.tsfg_engine_eval_i32(eng, "abcd", 0, 0, 1, 2, &dummy_out));
+    try std.testing.expectEqual(@as(?*anyopaque, null), rt.tsfg_engine_load_module(eng, null, 16));
+
+    // Module A:
+    //   fn 0 ("makeOptAdder"): captures base in env[0], returns closure(fn 1, env)
+    //   fn 1 ("optAdderBody"): params (r0=env, r1=x, r2=y_opt) ->
+    //       if (typeof r2 == "undefined") r2 = 10; return env[0] + r1 + r2
+    //       (encoded with eq_strict r2, undef -> br_if -> fallback 10)
+    const mod_a_bytes = try bc.encodeModule(alloc, .{
+        .module_id = makeId(0xA8),
+        .abi_hash = makeId(0x01),
+        .static_schema_hash = makeId(0x02),
+        .global_count = 0,
+        .force_v3 = true,
+        .functions = &.{
+            .{
+                .function_id = makeId(0xA9),
+                .param_count = 1,
+                .reg_count = 4,
+                .is_exported = true,
+                .name = "makeOptAdder",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .env_new, .dst = 1, .a = 1, .b = 0xFFFF },
+                    .{ .op = .env_set, .a = 1, .b = 0, .dst = 0, .imm32 = 0 },
+                    .{ .op = .make_closure, .dst = 2, .a = 1, .imm32 = 1 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+            .{
+                .function_id = makeId(0xAA),
+                .param_count = 3, // (r0=env, r1=x, r2=y_opt)
+                .reg_count = 8,
+                .is_exported = false,
+                .name = "optAdderBody",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 }, // pc 0
+                    .{ .op = .const_undef, .dst = 3 }, // pc 1
+                    .{ .op = .strict_eq, .dst = 4, .a = 2, .b = 3, .imm32 = 0 }, // pc 2
+                    .{ .op = .cond_br, .a = 4, .imm32 = 5 }, // pc 3: if y===undefined jump to pc 5
+                    .{ .op = .br, .imm32 = 6 }, // pc 4
+                    .{ .op = .const_i32, .dst = 2, .imm32 = 10 }, // pc 5: default y = 10
+                    .{ .op = .env_get, .dst = 5, .a = 0, .b = 0, .imm32 = 0 }, // pc 6
+                    .{ .op = .add_i32, .dst = 6, .a = 5, .b = 1 }, // pc 7
+                    .{ .op = .add_i32, .dst = 7, .a = 6, .b = 2 }, // pc 8
+                    .{ .op = .ret, .a = 7 }, // pc 9
+                },
+            },
+        },
+    });
+    defer alloc.free(mod_a_bytes);
+
+    // Module B: invokes arbitrary closure r0 with 1 arg (r1) OR 3 args (r1, r2, r3) via OP_CALL_INDIRECT
+    const mod_b_bytes = try bc.encodeModule(alloc, .{
+        .module_id = makeId(0xB8),
+        .abi_hash = makeId(0x01),
+        .static_schema_hash = makeId(0x02),
+        .global_count = 0,
+        .force_v3 = true,
+        .functions = &.{
+            .{
+                .function_id = makeId(0xB9),
+                .param_count = 2,
+                .reg_count = 4,
+                .is_exported = true,
+                .name = "callOneArg",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .call_indirect, .dst = 2, .a = 0, .b = 1 },
+                    .{ .op = .ret, .a = 2 },
+                },
+            },
+            .{
+                .function_id = makeId(0xBA),
+                .param_count = 4,
+                .reg_count = 6,
+                .is_exported = true,
+                .name = "callThreeArgs",
+                .ops = &.{
+                    .{ .op = .fuel, .a = 1 },
+                    .{ .op = .call_indirect, .dst = 4, .a = 0, .b = 3 },
+                    .{ .op = .ret, .a = 4 },
+                },
+            },
+        },
+    });
+    defer alloc.free(mod_b_bytes);
+
+    const mh_a = rt.tsfg_engine_load_module(eng, mod_a_bytes.ptr, mod_a_bytes.len).?;
+    defer rt.tsfg_engine_unload_module(eng, mh_a);
+    const mh_b = rt.tsfg_engine_load_module(eng, mod_b_bytes.ptr, mod_b_bytes.len).?;
+    defer rt.tsfg_engine_unload_module(eng, mh_b);
+
+    var base_arg = [_]TsfgVal{TsfgVal.fromI32(100)};
+    var cl_val = TsfgVal.undef();
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mh_a, "makeOptAdder", &base_arg, 1, &cl_val));
+    const cl_obj = cl_val.asGcPtr().?;
+    const raw_cid: u32 = @truncate(cl_obj.scalars[0]);
+    const cl_env: ?*anyopaque = cl_obj.edges[0];
+
+    // 1) AOT -> VM with 1 arg (omits optional y -> defaults to 10): 100 + 5 + 10 == 115!
+    rt.tsfg_rt_reset_call(eng, 100_000, 64);
+    var one_arg = [_]TsfgVal{TsfgVal.fromI32(5)};
+    var out_v = TsfgVal.undef();
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_call_hot(eng, raw_cid, cl_env, &one_arg, 1, &out_v));
+    try std.testing.expectEqual(@as(i32, 115), out_v.asI32());
+
+    // 2) AOT -> VM with 3 args (excess arg 999 clamped): 100 + 5 + 20 == 125!
+    rt.tsfg_rt_reset_call(eng, 100_000, 64);
+    var three_args = [_]TsfgVal{ TsfgVal.fromI32(5), TsfgVal.fromI32(20), TsfgVal.fromI32(999) };
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_call_hot(eng, raw_cid, cl_env, &three_args, 3, &out_v));
+    try std.testing.expectEqual(@as(i32, 125), out_v.asI32());
+
+    // 3) VM Mod B -> VM Mod A (vmToVmThunk) with 1 arg (omits y): 100 + 7 + 10 == 117!
+    var vm_one = [_]TsfgVal{ cl_val, TsfgVal.fromI32(7) };
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mh_b, "callOneArg", &vm_one, 2, &out_v));
+    try std.testing.expectEqual(@as(i32, 117), out_v.asI32());
+
+    // 4) VM Mod B -> VM Mod A (vmToVmThunk) with 3 args (excess clamped): 100 + 7 + 30 == 137!
+    var vm_three = [_]TsfgVal{ cl_val, TsfgVal.fromI32(7), TsfgVal.fromI32(30), TsfgVal.fromI32(888) };
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mh_b, "callThreeArgs", &vm_three, 4, &out_v));
+    try std.testing.expectEqual(@as(i32, 137), out_v.asI32());
+}

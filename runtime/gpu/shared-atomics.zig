@@ -125,7 +125,8 @@ fn validatePassDesc(dev: *const VulkanGpuDevice, pass: ComputePassDesc) GpuError
     for (pass.bound_buffers) |bb| {
         if (bb.buffer.buffer == 0 or bb.offset >= bb.buffer.byte_size) return error.InvalidBufferRange;
         const effective_range = if (bb.range == 0) bb.buffer.byte_size - bb.offset else bb.range;
-        if (effective_range == 0 or bb.offset + effective_range > bb.buffer.byte_size) {
+        const end_off = std.math.add(u64, bb.offset, effective_range) catch return error.InvalidBufferRange;
+        if (effective_range == 0 or end_off > bb.buffer.byte_size) {
             return error.InvalidBufferRange;
         }
         if (pass.kernel.bindings.len > 0) {
@@ -162,14 +163,16 @@ pub fn dispatchMultiPass(
         try validatePassDesc(dev, pass);
     }
 
-    // Phase 2: Allocate and populate per-pass descriptor sets (released unconditionally via defer).
+    var keep_in_flight = false;
+
+    // Phase 2: Allocate and populate per-pass descriptor sets (released via defer unless FenceTimeout).
     var dsets: [MAX_MULTI_PASS_COUNT]vk.VkDescriptorSet = [_]vk.VkDescriptorSet{0} ** MAX_MULTI_PASS_COUNT;
     var alloc_dsets: usize = 0;
-    defer {
+    defer if (!keep_in_flight) {
         for (0..alloc_dsets) |di| {
             _ = dev.vk.FreeDescriptorSets(dev.device, dev.desc_pool, 1, &dsets[di]);
         }
-    }
+    };
 
     for (passes, 0..) |pass, pi| {
         const target_dsl = if (pass.kernel.owned_desc_layout != 0) pass.kernel.owned_desc_layout else dev.desc_layout;
@@ -216,7 +219,7 @@ pub fn dispatchMultiPass(
     if (dev.vk.AllocateCommandBuffers(dev.device, &cb_ai, &cmd) != vk.VK_SUCCESS or cmd == null) {
         return error.VulkanCallFailed;
     }
-    defer dev.vk.FreeCommandBuffers(dev.device, dev.cmd_pool, 1, &cmd);
+    defer if (!keep_in_flight) dev.vk.FreeCommandBuffers(dev.device, dev.cmd_pool, 1, &cmd);
 
     const begin_info = vk.VkCommandBufferBeginInfo{};
     if (dev.vk.BeginCommandBuffer(cmd, &begin_info) != vk.VK_SUCCESS) {
@@ -258,22 +261,27 @@ pub fn dispatchMultiPass(
                 }
             } else {
                 for (pass.bound_buffers) |bb| {
-                    if (bb.buffer.is_uniform or bb.buffer.buffer == 0 or bcount >= MAX_KERNEL_BINDINGS) continue;
-                    // Deduplicate VkBuffer handles within the barrier list
+                    if (bb.buffer.is_uniform or bb.buffer.buffer == 0) continue;
+                    const effective_range = if (bb.range == 0) bb.buffer.byte_size - bb.offset else bb.range;
+                    const eff_off = bb.effectiveVkOffset();
+                    // Deduplicate VkBuffer handles at the same offset while merging the max effective range.
                     var dup = false;
                     for (0..bcount) |bi| {
-                        if (barriers[bi].buffer == bb.buffer.buffer and barriers[bi].offset == bb.effectiveVkOffset()) {
+                        if (barriers[bi].buffer == bb.buffer.buffer and barriers[bi].offset == eff_off) {
+                            if (effective_range > barriers[bi].size) {
+                                barriers[bi].size = effective_range;
+                            }
                             dup = true;
                             break;
                         }
                     }
                     if (dup) continue;
-                    const effective_range = if (bb.range == 0) bb.buffer.byte_size - bb.offset else bb.range;
+                    if (bcount >= MAX_KERNEL_BINDINGS) continue;
                     barriers[bcount] = .{
                         .srcAccessMask = vk.VK_ACCESS_SHADER_WRITE_BIT,
                         .dstAccessMask = vk.VK_ACCESS_SHADER_READ_BIT | vk.VK_ACCESS_SHADER_WRITE_BIT,
                         .buffer = bb.buffer.buffer,
-                        .offset = bb.effectiveVkOffset(),
+                        .offset = eff_off,
                         .size = effective_range,
                     };
                     bcount += 1;
@@ -307,14 +315,14 @@ pub fn dispatchMultiPass(
     if (dev.vk.CreateFence(dev.device, &fci, null, &fence) != vk.VK_SUCCESS) {
         return error.VulkanCallFailed;
     }
-    defer dev.vk.DestroyFence(dev.device, fence, null);
+    defer if (!keep_in_flight) dev.vk.DestroyFence(dev.device, fence, null);
 
     for (passes) |pass| pass.kernel.in_flight_fences += 1;
-    defer {
+    defer if (!keep_in_flight) {
         for (passes) |pass| {
             if (pass.kernel.in_flight_fences > 0) pass.kernel.in_flight_fences -= 1;
         }
-    }
+    };
 
     const sub = vk.VkSubmitInfo{ .pCommandBuffers = &cmd };
     const qres = dev.submitToQueue(&sub, fence);
@@ -323,13 +331,21 @@ pub fn dispatchMultiPass(
         return error.DeviceLost;
     }
     if (qres != vk.VK_SUCCESS) return error.VulkanCallFailed;
+    dev.in_flight_internal_submits += 1;
+    defer if (!keep_in_flight) {
+        if (dev.in_flight_internal_submits > 0) dev.in_flight_internal_submits -= 1;
+    };
 
     const wres = dev.vk.WaitForFences(dev.device, 1, &fence, 1, 10_000_000_000);
     if (wres == vk.VK_ERROR_DEVICE_LOST) {
         dev.device_lost = true;
         return error.DeviceLost;
     }
-    if (wres != vk.VK_SUCCESS) return error.FenceTimeout;
+    if (wres != vk.VK_SUCCESS) {
+        keep_in_flight = true;
+        dev.device_lost = true;
+        return error.FenceTimeout;
+    }
 
     return .{
         .passes_executed = @intCast(passes.len),

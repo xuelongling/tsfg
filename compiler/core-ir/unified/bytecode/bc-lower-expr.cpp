@@ -180,6 +180,7 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
   if (e->kind == "binary") {
     uint16_t exprMark = nextReg;
     size_t spanCnt = spanScopes.back().size();
+    size_t bvCnt = byteViewScopes.back().size();
     if (e->op == "&&" || e->op == "||") {
       uint16_t l = compileExpr(e->left.get(), dst);
       if (l != dst) emit(OP_MOV, dst, l, 0, 0, sp);
@@ -192,13 +193,17 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
       uint16_t r = compileExpr(e->right.get(), dst);
       if (r != dst) emit(OP_MOV, dst, r, 0, 0, sp);
       patchJump(brDone, curPc());
-      if (spanScopes.back().size() == spanCnt) nextReg = exprMark;
+      if (spanScopes.back().size() == spanCnt && byteViewScopes.back().size() == bvCnt) {
+        rewindTempRegs(exprMark);
+      }
       return dst;
     }
     uint16_t l = compileExpr(e->left.get());
     uint16_t r = compileExpr(e->right.get());
     emitBinaryOp(dst, e->op, e->type, e->left ? e->left->type : "", e->right ? e->right->type : "", l, r, sp);
-    if (spanScopes.back().size() == spanCnt) nextReg = exprMark;
+    if (spanScopes.back().size() == spanCnt && byteViewScopes.back().size() == bvCnt) {
+      rewindTempRegs(exprMark);
+    }
     return dst;
   }
   if (e->kind == "nullish") {

@@ -55,6 +55,7 @@ pub const BuildOpts = struct {
     aot_mode: []const u8 = "exe",
     target: []const u8 = rt.platform.TARGET_NAME,
     profile: []const u8 = "release",
+    profile_explicit: bool = false,
     strip_reflection: bool = false,
     reflection_mode: ?[]const u8 = null,
     timings: bool = false,
@@ -102,6 +103,7 @@ pub const AotOpts = struct {
     emit_targets: []const []const u8 = &.{},
     out_path: ?[]const u8 = null,
     profile: []const u8 = "release",
+    profile_explicit: bool = false,
     fast_dev: bool = false,
     emit_only_fn_ids: []const []const u8 = &.{},
     isa: ?[]const u8 = null,
@@ -541,7 +543,9 @@ fn parseBuild(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
         } else if (std.mem.eql(u8, a, "--profile") or std.mem.eql(u8, a, "--aot-profile")) {
             switch (try requireVal(arena, "build", raw_args, i)) {
                 .val => |v| {
-                    opts.profile = v;
+                    const trimmed = std.mem.trim(u8, v, " \t\r\n");
+                    opts.profile = if (std.mem.eql(u8, trimmed, "release")) "release-patchable" else v;
+                    opts.profile_explicit = true;
                     i += 1;
                 },
                 .err => |e| return .{ .usage_error = e },

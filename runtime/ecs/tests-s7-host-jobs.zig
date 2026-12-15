@@ -806,6 +806,170 @@ test "S7 C-ABI tsfg_ecs_dispatch_chunk_wave matches internal pool bit-for-bit wi
     try std.testing.expectEqual(@as(i64, 0), tracker.live_bytes);
 }
 
+// ============================================================================
+// Test 5: set_allocator Cross-Tier Rebuild & GC Root Survival + Busy Rejection
+// ============================================================================
+test "S7 set_allocator rebuilds CrossTierRegistry with live GC root hook and rejects busy cross_tier cells" {
+    const eng_raw = c_host.tsfg_engine_create_with_allocator(2 * 1024 * 1024, 16 * 1024, 512, null);
+    try std.testing.expect(eng_raw != null);
+    defer rt_facade.tsfg_engine_destroy(eng_raw);
+
+    // Oversized worker_threads (512) MUST be clamped to MAX_INTERNAL_POOL_WORKERS (32)
+    const eng = c_eng.unwrapEngine(eng_raw).?;
+    try std.testing.expect(eng.worker_threads <= pool_mod.MAX_INTERNAL_POOL_WORKERS);
+
+    // Switch idle engine onto custom TrackingAlloc
+    var tracker = TrackingAlloc{ .backing = std.testing.allocator };
+    const adesc = tracker.desc();
+    try std.testing.expectEqual(@as(i32, 0), c_host.tsfg_engine_set_allocator(eng_raw, &adesc));
+    try std.testing.expect(eng.cross_tier.globals.gc_hook_attached);
+
+    // Allocate a young-gen string into Block 0 via ModuleGlobalTable, run moving minor GC,
+    // and verify CrossTierRegistry's re-attached GC root hook relocates it without UAF!
+    const s_u16 = [_]u16{ 'a', 'l', 'l', 'o', 'c' };
+    const str_raw = rt_facade.tsfg_rt_alloc_string_u16(eng_raw, &s_u16, s_u16.len).?;
+    const orig_id = @as(*@import("../gen-gc.zig").GcObject, @ptrCast(@alignCast(str_raw))).id;
+    rt_facade.tsfg_rt_global_set(eng_raw, 0, values.TsfgVal.fromManaged(values.TAG_STRING, @ptrCast(@alignCast(str_raw))));
+    try eng.rt.gc.collectMinor();
+    const after_v = rt_facade.tsfg_rt_global_get(eng_raw, 0);
+    try std.testing.expectEqual(values.TAG_STRING, after_v.tag);
+    try std.testing.expectEqual(orig_id, after_v.asGcPtr().?.id);
+
+    // Registering a cross-tier native cell MUST block set_allocator with -3 (EngineBusy)!
+    const dummyFn = struct {
+        fn run(_: ?*anyopaque, _: ?*anyopaque, _: ?[*]const values.TsfgVal, _: u32, _: ?*values.TsfgVal) callconv(.c) i32 {
+            return 0;
+        }
+    }.run;
+    try std.testing.expectEqual(@as(i32, 0), rt_facade.tsfg_rt_register_hot_native(eng_raw, 9, dummyFn));
+    try std.testing.expectEqual(@as(i32, -3), c_host.tsfg_engine_set_allocator(eng_raw, null));
+    try std.testing.expectEqual(@as(i32, 0), rt_facade.tsfg_rt_register_hot_native(eng_raw, 9, null));
+
+    // Revert back to base allocator -> zero live bytes and balanced alloc/free in tracker!
+    try std.testing.expectEqual(@as(i32, 0), c_host.tsfg_engine_set_allocator(eng_raw, null));
+    try std.testing.expectEqual(@as(i64, 0), tracker.live_bytes);
+    try std.testing.expectEqual(tracker.alloc_calls, tracker.free_calls);
+}
+
+// ============================================================================
+// Test 6: Concurrent Duplicate worker_slot Rejection, Pool Re-entrancy, & sys_idx
+// ============================================================================
+test "S7 HostJobDispatcher rejects concurrent duplicate worker_slot, oversized struct_size, and pool re-entrancy" {
+    const allocator = std.testing.allocator;
+
+    // 1. Oversized TsfgJobDispatcherDesc.struct_size MUST be rejected
+    const oversized_desc = TsfgJobDispatcherDesc{
+        .struct_size = @sizeOf(TsfgJobDispatcherDesc) + 8,
+        .max_worker_slots = 4,
+        .dispatch_and_wait = syncDispatchCb,
+    };
+    try std.testing.expectError(error.InvalidDispatcherDesc, HostJobDispatcher.create(allocator, &oversized_desc, 4096));
+
+    // 2. Concurrent duplicate worker_slot = 0 from 2 threads MUST be rejected safely
+    const DupSlotHost = struct {
+        entered: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn dispatchDup(ud: ?*anyopaque, batch_count: u32, range_fn: TsfgParallelRangeFn, task_ctx: ?*anyopaque) callconv(.c) void {
+            _ = ud;
+            if (batch_count < 2) return;
+            const Arg = struct {
+                range_fn: TsfgParallelRangeFn,
+                task_ctx: ?*anyopaque,
+                batch: u32,
+                fn run(a: @This()) void {
+                    a.range_fn(a.task_ctx, a.batch, 0);
+                }
+            };
+            const t1 = std.Thread.spawn(.{}, Arg.run, .{Arg{ .range_fn = range_fn, .task_ctx = task_ctx, .batch = 0 }}) catch return;
+            const t2 = std.Thread.spawn(.{}, Arg.run, .{Arg{ .range_fn = range_fn, .task_ctx = task_ctx, .batch = 1 }}) catch {
+                t1.join();
+                return;
+            };
+            t1.join();
+            t2.join();
+        }
+    };
+    var dup_host = DupSlotHost{};
+    const dup_desc = TsfgJobDispatcherDesc{
+        .struct_size = @sizeOf(TsfgJobDispatcherDesc),
+        .max_worker_slots = 4,
+        .host_user_data = &dup_host,
+        .dispatch_and_wait = DupSlotHost.dispatchDup,
+    };
+    const disp = try HostJobDispatcher.create(allocator, &dup_desc, 4096);
+    defer disp.destroy();
+
+    const HoldCtx = struct {
+        host: *DupSlotHost,
+        fn run(c: @This(), _: usize, arena: *values.ValueArena) !void {
+            _ = try arena.allocScratchSpan(values.TAG_I32, 4, true);
+            _ = c.host.entered.fetchAdd(1, .acq_rel);
+            // Hold worker_slot 0 briefly so the colliding second thread overlaps inside rangeTrampoline!
+            var spins: usize = 0;
+            while (spins < 200_000 and c.host.entered.load(.acquire) < 2) : (spins += 1) {
+                std.atomic.spinLoopHint();
+            }
+            std.Thread.yield() catch {};
+        }
+    };
+    // Retry up to 4 times in case OS scheduling serialized the two threads on the first try
+    var saw_reject = false;
+    for (0..4) |_| {
+        dup_host.entered.store(0, .release);
+        const res = disp.parallelForWithScratch(2, null, HoldCtx{ .host = &dup_host }, HoldCtx.run);
+        if (res) |_| {} else |_| {
+            saw_reject = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_reject);
+    try std.testing.expect(disp.invalid_slot_rejections.load(.acquire) >= 1);
+
+    // 3. Re-entrant PersistentThreadPool.parallelFor MUST return error.JobFailed cleanly
+    const pool = try PersistentThreadPool.create(allocator, 2);
+    defer pool.deinit();
+    const ReenterCtx = struct {
+        pool: *PersistentThreadPool,
+        reenter_failed: *std.atomic.Value(bool),
+        fn inner(_: u32, _: usize) !void {}
+        fn outer(c: @This(), idx: usize) !void {
+            if (idx == 0) {
+                if (c.pool.parallelFor(2, null, @as(u32, 0), inner)) |_| {} else |err| {
+                    if (err == error.JobFailed) c.reenter_failed.store(true, .release);
+                }
+            }
+        }
+    };
+    var reenter_failed = std.atomic.Value(bool).init(false);
+    _ = try pool.parallelFor(2, null, ReenterCtx{ .pool = pool, .reenter_failed = &reenter_failed }, ReenterCtx.outer);
+    try std.testing.expect(reenter_failed.load(.acquire));
+
+    // 4. explicit_system_idx propagates caller sys_idx into ChunkKernelCtx
+    var world = DynamicEcsWorld.init(allocator);
+    defer world.deinit();
+    const cid = try world.registerComponentSchema("Tag", &.{.{ .name = "v", .kind = .i32 }});
+    _ = try world.spawn(DynamicEcsWorld.maskFor(cid));
+    var seen_sys_idx: u32 = 0;
+    const sys_cb = struct {
+        fn run(ctx: *const ChunkKernelCtx, raw: ?*anyopaque) EcsError!BatchExecOutcome {
+            const dst: *u32 = @ptrCast(@alignCast(raw.?));
+            dst.* = ctx.system_idx;
+            return .{ .processed = ctx.row_count, .used_simd = false };
+        }
+    }.run;
+    const systems = [_]SystemDesc{.{
+        .name = "explicit_sys",
+        .accesses = &.{.{ .comp_id = cid, .access = .read }},
+        .explicit_system_idx = 42,
+        .kernel = .{ .callback = .{ .func = sys_cb, .user_data = &seen_sys_idx } },
+    }};
+    var sched = try ecs.buildConflictGraphSchedule(allocator, &systems);
+    defer sched.deinit();
+    _ = try ecs.executeSchedule(&world, pool, &sched, null);
+    try std.testing.expectEqual(@as(u32, 42), seen_sys_idx);
+}
+
 test {
     _ = host_alloc;
     _ = job_disp;

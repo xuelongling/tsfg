@@ -135,11 +135,16 @@ pub fn commitEnginePendingHotReload(eng: *TsfgEngine) hot_reload.HotReloadError!
 pub fn isEngineQuiescent(eng: *const TsfgEngine) bool {
     if (eng.aot.cur_depth != 0 or eng.aot.call_depth != 0) return false;
     if (eng.hot.unified_call_depth != 0) return false;
+    if (eng.hot.tpak.activeVmDepth() != 0) return false;
     if (c_eng.activeVmDepth(@constCast(eng), null) != 0) return false;
+    if (eng.pool) |p| {
+        if (p.active_workers.load(.acquire) != 0) return false;
+    }
     if (eng.host_job_dispatcher) |d| {
         if (d.isBusy()) return false;
     }
     if (hasAnyActiveEcsBorrows(&eng.dynamic_world)) return false;
+    if (eng.world.hasAnyActiveBorrows()) return false;
     return true;
 }
 
@@ -390,6 +395,39 @@ pub const ENGINE_SLOT_TRAMPOLINES: [tpak_loader.MAX_PATCH_REDIRECT_SLOTS]host_ty
     break :blk arr;
 };
 
+fn attachEngineTpakVmHooks(ctx: ?*anyopaque, vm_inst: *@import("../tsfg-vm.zig").VmInstance) void {
+    const eng: *TsfgEngine = @ptrCast(@alignCast(ctx orelse return));
+    eng.attachVmHooks(vm_inst);
+    if (eng.hot.attached_vm) |att| {
+        if (att.shared_globals) |sg| {
+            vm_inst.shared_globals = sg;
+            return;
+        }
+    }
+    vm_inst.shared_globals = eng.cross_tier.globals.defaultBlock();
+}
+
+fn engineQuiescentHook(ctx: ?*anyopaque) bool {
+    const eng: *const TsfgEngine = @ptrCast(@alignCast(ctx orelse return false));
+    return isEngineQuiescent(eng);
+}
+
+fn engineColdMountHook(ctx: ?*anyopaque) bool {
+    const eng: *const TsfgEngine = @ptrCast(@alignCast(ctx orelse return false));
+    return isEngineColdMount(eng);
+}
+
+fn ensureEngineTpakHooks(eng: *TsfgEngine) void {
+    if (eng.hot.tpak.engine_hooks == null) {
+        eng.hot.tpak.setEngineHooks(.{
+            .ctx = eng,
+            .init_vm_fn = &attachEngineTpakVmHooks,
+            .is_quiescent_fn = &engineQuiescentHook,
+            .is_cold_mount_fn = &engineColdMountHook,
+        });
+    }
+}
+
 fn dispatchEngineRedirectSlot(
     eng_raw: ?*anyopaque,
     slot_idx: u32,
@@ -400,14 +438,42 @@ fn dispatchEngineRedirectSlot(
 ) i32 {
     if (out_val) |ov| ov.* = core_rt.TsfgVal.undef();
     const eng = unwrapEngine(eng_raw) orelse return c_eng.TRAP_INVALID_HANDLE;
-    const slot = eng.hot.tpak.active_tpak orelse {
+
+    eng.hot.publish_lock.lock();
+    const slot_opt = eng.hot.tpak.active_tpak.load(.acquire);
+    const rb_opt = eng.hot.tpak.redirect_binding;
+    var pinned_slot: ?*tpak_loader.TpakSlot = null;
+    var matched_binding: ?tpak_loader.TpakSlotBinding = null;
+    if (slot_opt) |s| {
+        if (s.findRedirectSlot(slot_idx)) |b| {
+            s.retain();
+            s.enterCall();
+            pinned_slot = s;
+            matched_binding = b;
+        }
+    }
+    eng.hot.publish_lock.unlock();
+
+    if (pinned_slot == null) {
+        const orig_ptr: ?*anyopaque = if (rb_opt) |rb|
+            (if (slot_idx < rb.slot_count) rb.descriptors[slot_idx].original_fn_ptr else null)
+        else
+            tpak_loader.lookupGlobalOriginalFn(slot_idx);
+        if (orig_ptr) |op| {
+            const orig_fn: host_types.TsfgHotNativeFn = @ptrFromInt(@intFromPtr(op));
+            return orig_fn(eng_raw, env_obj, args_ptr, argc, out_val);
+        }
         eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
         return c_eng.TRAP_INVALID_HANDLE;
-    };
-    const binding = slot.findRedirectSlot(slot_idx) orelse {
-        eng.aot.setTrap(c_eng.TRAP_INVALID_HANDLE);
-        return c_eng.TRAP_INVALID_HANDLE;
-    };
+    }
+
+    const slot = pinned_slot.?;
+    const binding = matched_binding.?;
+    defer {
+        slot.leaveCall();
+        slot.release(eng.allocator);
+    }
+
     const m = slot.modules[binding.module_idx];
     const cell = c_eng.CrossTierFnCell{
         .fn_id = binding.function_id,
@@ -486,6 +552,7 @@ pub export fn tsfg_engine_mount_tpak(
     const ptr = tpak_bytes orelse return TSFG_TPAK_ERR_INVALID_ARG;
     if (tpak_len == 0) return TSFG_TPAK_ERR_FORMAT;
 
+    ensureEngineTpakHooks(eng);
     const cold = isEngineColdMount(eng);
     eng.hot.tpak.mountTpak(&eng.hot, ptr[0..tpak_len], null, cold) catch |err| {
         if (out_status) |st| st.* = eng.hot.tpak.getStatus(&eng.hot);
@@ -506,6 +573,7 @@ pub export fn tsfg_engine_rollback_tpak(
             return TSFG_TPAK_ERR_INVALID_ARG;
         }
     }
+    ensureEngineTpakHooks(eng);
     eng.hot.tpak.rollbackTpak(&eng.hot, isEngineQuiescent(eng)) catch |err| {
         if (out_status) |st| st.* = eng.hot.tpak.getStatus(&eng.hot);
         return mapTpakErrorToC(err);
@@ -539,6 +607,7 @@ pub export fn tsfg_engine_mount_patch_package(
     const ptr = tpak_bytes orelse return TSFG_TPAK_ERR_INVALID_ARG;
     const pk = ed25519_pubkey orelse return TSFG_TPAK_ERR_NO_PUBLIC_KEY;
     if (tpak_len == 0) return TSFG_TPAK_ERR_FORMAT;
+    ensureEngineTpakHooks(eng);
     const cold = isEngineColdMount(eng);
     eng.hot.tpak.mountTpak(&eng.hot, ptr[0..tpak_len], pk.*, cold) catch |err| {
         return mapTpakErrorToC(err);

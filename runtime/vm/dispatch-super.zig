@@ -308,8 +308,14 @@ pub fn execSuperOp(
                 return .{ .ret = TypedVal.undef() };
             }
             const field_off: usize = if (field_idx < col.field_offsets.len) col.field_offsets[field_idx] else field_idx * 4;
+            if (col.field_kinds.len > 0 and field_idx >= col.field_kinds.len) {
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                return .{ .ret = TypedVal.undef() };
+            }
             const kind: EcsColKind = if (field_idx < col.field_kinds.len) col.field_kinds[field_idx] else .f32;
             const elem_size: usize = switch (kind) {
+                .bool, .i8, .u8 => 1,
+                .i16, .u16 => 2,
                 .f32, .i32, .u32 => 4,
                 .f64, .i64, .u64 => 8,
             };
@@ -330,6 +336,11 @@ pub fn execSuperOp(
                 break :blk col.ptr + row_u * col.stride + field_off;
             };
             const col_val: TypedVal = switch (kind) {
+                .bool => TypedVal.fromBool(src_ptr[0] != 0),
+                .i8 => TypedVal.fromI32(@as(i32, @as(i8, @bitCast(src_ptr[0])))),
+                .u8 => TypedVal.fromU32(src_ptr[0]),
+                .i16 => TypedVal.fromI32(@as(i32, std.mem.readInt(i16, src_ptr[0..2], .little))),
+                .u16 => TypedVal.fromU32(std.mem.readInt(u16, src_ptr[0..2], .little)),
                 .f32 => TypedVal.fromF32Bits(std.mem.readInt(u32, src_ptr[0..4], .little)),
                 .i32 => TypedVal.fromI32(std.mem.readInt(i32, src_ptr[0..4], .little)),
                 .u32 => TypedVal.fromU32(std.mem.readInt(u32, src_ptr[0..4], .little)),

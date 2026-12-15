@@ -251,6 +251,7 @@ pub const TsfgEngine = struct {
         var ct = try CrossTierRegistry.init(allocator);
         errdefer ct.deinit(null);
 
+        const eff_workers = @min(if (worker_threads == 0) @as(usize, 1) else worker_threads, 32);
         eng.* = .{
             .allocator = allocator,
             .base_allocator = allocator,
@@ -262,10 +263,10 @@ pub const TsfgEngine = struct {
             .aot = .{},
             .world = ecs.EcsWorld.init(allocator),
             .dynamic_world = ecs.DynamicEcsWorld.init(allocator),
-            .jobs = ecs.WorkStealingJobSystem.init(allocator, worker_threads, false),
+            .jobs = ecs.WorkStealingJobSystem.init(allocator, eff_workers, false),
             .pool = null,
             .host_job_dispatcher = null,
-            .worker_threads = if (worker_threads == 0) 1 else worker_threads,
+            .worker_threads = eff_workers,
             .gpu_device = null,
         };
         eng.rt.log_engine_handle = eng;
@@ -610,6 +611,7 @@ pub fn clearTrapIfIdle(handle: ?*anyopaque) void {
     if (eng.hot.attached_vm) |vm_inst| {
         if (vm_inst.depth != 0) return;
     }
+    if (eng.hot.tpak.activeVmDepth() != 0) return;
     eng.aot.trap_code = TRAP_NONE;
     eng.aot.has_exc = false;
     eng.aot.exc_val = TsfgVal.undef();
@@ -765,6 +767,7 @@ pub fn activeVmDepth(eng: *TsfgEngine, current_vm: ?*vm.VmInstance) u32 {
         }
         total +|= inst.depth;
     }
+    total +|= eng.hot.tpak.activeVmDepth();
     return total;
 }
 

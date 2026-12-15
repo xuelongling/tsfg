@@ -317,6 +317,7 @@ pub const TmetaFieldDesc = struct {
     size: u64,
     alignment: u64,
     field_index: u32,
+    optional: bool = false,
     readonly: bool = false,
     default_val: TmetaDefaultValue = .none,
 };
@@ -390,7 +391,7 @@ pub const TmetaSchemaDiffReport = struct {
     }
 };
 
-fn normalizeScalarTypeName(raw: []const u8) []const u8 {
+pub fn normalizeScalarTypeName(raw: []const u8) []const u8 {
     if (std.mem.eql(u8, raw, "number")) return "f64";
     if (std.mem.eql(u8, raw, "boolean")) return "bool";
     return raw;
@@ -437,7 +438,8 @@ fn alignUpU64(val: u64, align_v: u64) u64 {
 fn jsonOptU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
     return switch (obj.get(key) orelse return null) {
         .integer => |iv| if (iv >= 0) @intCast(iv) else null,
-        .float => |fv| if (std.math.isFinite(fv) and fv >= 0 and @trunc(fv) == fv) @intFromFloat(fv) else null,
+        .float => |fv| if (std.math.isFinite(fv) and fv >= 0.0 and fv < 18446744073709551616.0 and @trunc(fv) == fv) @intFromFloat(fv) else null,
+        .number_string => |ns| std.fmt.parseInt(u64, ns, 10) catch null,
         else => null,
     };
 }
@@ -465,6 +467,7 @@ fn parseDefaultValue(v: std.json.Value) TmetaDefaultValue {
         .string => |s| .{ .string = s },
         .number_string => |ns| blk: {
             if (std.fmt.parseInt(i64, ns, 10)) |iv| break :blk .{ .int = iv } else |_| {}
+            if (std.fmt.parseInt(u64, ns, 10)) |_| break :blk .{ .string = ns } else |_| {}
             if (std.fmt.parseFloat(f64, ns)) |fv| {
                 if (std.math.isFinite(fv)) break :blk .{ .float = if (fv == 0.0) 0.0 else fv };
             } else |_| {}
@@ -494,7 +497,7 @@ fn appendJsonDefaultValue(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator
 
 fn appendCanonicalFieldJson(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, f: TmetaFieldDesc, full: bool) !void {
     // Strict RFC 8785 JCS alphabetical key order:
-    // align, [defaultVal], [fieldIndex], name, offset, [readonly], size, type
+    // align, [defaultVal], [fieldIndex], name, offset, [optional], [readonly], size, type
     try out.print(a, "{{\"align\":{d}", .{f.alignment});
     if (f.default_val != .none) {
         try out.appendSlice(a, ",\"defaultVal\":");
@@ -504,6 +507,7 @@ fn appendCanonicalFieldJson(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocat
     try out.appendSlice(a, ",\"name\":");
     try ju.appendJsonString(out, a, f.name);
     try out.print(a, ",\"offset\":{d}", .{f.offset});
+    if (f.optional) try out.appendSlice(a, ",\"optional\":true");
     if (full) try out.print(a, ",\"readonly\":{s}", .{if (f.readonly) "true" else "false"});
     try out.print(a, ",\"size\":{d},\"type\":", .{f.size});
     try ju.appendJsonString(out, a, f.type_name);
@@ -585,6 +589,10 @@ fn parseTypeObjectAlloc(a: std.mem.Allocator, obj: std.json.ObjectMap, force_com
             const fsize = jsonOptU64(fo, "size") orelse jsonOptU64(fo, "byteSize") orelse def_m.size;
             const foff = jsonOptU64(fo, "offset") orelse alignUpU64(cursor, falign);
             const fdef = if (fo.get("defaultVal")) |dv| parseDefaultValue(dv) else .none;
+            const fidx_u32: u32 = if (jsonOptU64(fo, "fieldIndex")) |fi|
+                (if (fi <= std.math.maxInt(u32)) @intCast(fi) else return error.InvalidTmetaJson)
+            else
+                std.math.cast(u32, idx) orelse return error.InvalidTmetaJson;
             if (falign > max_align) max_align = falign;
             cursor = @max(cursor, foff +| fsize);
             try fields_list.append(a, .{
@@ -593,7 +601,8 @@ fn parseTypeObjectAlloc(a: std.mem.Allocator, obj: std.json.ObjectMap, force_com
                 .offset = foff,
                 .size = fsize,
                 .alignment = falign,
-                .field_index = if (jsonOptU64(fo, "fieldIndex")) |fi| @intCast(fi) else @intCast(idx),
+                .field_index = fidx_u32,
+                .optional = jsonOptBool(fo, "optional") orelse false,
                 .readonly = jsonOptBool(fo, "readonly") orelse false,
                 .default_val = switch (fdef) {
                     .string => |s| .{ .string = try a.dupe(u8, s) },

@@ -722,12 +722,12 @@ pub fn execNumericOp(
                     .ceil => @ceil(x),
                     .round => strictJsRoundF64(x),
                     .trunc => @trunc(x),
-                    .sqrt => @sqrt(x),
-                    .sin => @sin(x),
-                    .cos => @cos(x),
-                    .tan => @tan(x),
-                    .exp => @exp(x),
-                    .log => @log(x),
+                    .sqrt => numeric_ops.detSqrtF64(x),
+                    .sin => numeric_ops.detSinF64(x),
+                    .cos => numeric_ops.detCosF64(x),
+                    .tan => numeric_ops.detTanF64(x),
+                    .exp => numeric_ops.detExpF64(x),
+                    .log => numeric_ops.detLogF64(x),
                     .clz32, .is_nan, .is_finite, .is_integer => unreachable,
                 };
                 frame.writeF64Bits(ins.dst, canonF64(res));
@@ -760,13 +760,8 @@ pub fn execNumericOp(
                         }
                         break :blk @max(x, y);
                     },
-                    .pow => blk: {
-                        if (std.math.isNan(y)) break :blk std.math.nan(f64);
-                        if (y == 0.0) break :blk 1.0;
-                        if (@abs(x) == 1.0 and std.math.isInf(y)) break :blk std.math.nan(f64);
-                        break :blk std.math.pow(f64, x, y);
-                    },
-                    .atan2 => std.math.atan2(x, y),
+                    .pow => numeric_ops.detPowF64(x, y),
+                    .atan2 => numeric_ops.detAtan2F64(x, y),
                     .imul => unreachable,
                 };
                 frame.writeF64Bits(ins.dst, canonF64(res));

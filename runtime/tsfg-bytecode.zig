@@ -356,7 +356,7 @@ pub const Op = enum(u8) {
     scratch_write = 173, // dst=ret_u32_reg, a=arg_base([span, offset, val]), b=3, imm32=scratch_write_op(0..6)
 
     // --- Phase 5 S9: Bytecode PGO Guards & Pre-Baked W^X Macro Bank (174..183) ---
-    guard_fn_id = 174, // dst=deopt_pc, a=reg, b=GuardFnMode(0=closure_fn_id,1=val_tag,2=vtable_type_id), imm32=expected
+    guard_fn_id = 174, // dst=deopt_pc, a=reg|0xFFFF, b=GuardFnMode(0=closure_fn_id,1=val_tag,2=vtable_type_id,3=direct_fn_unpatched), imm32=expected
     guard_shape = 175, // dst=deopt_pc, a=obj_reg, b=min_fields(0=any), imm32=expected_type_id
     macro_arith_i32 = 176, // 8 pre-baked i32 compound arith/bit ops (sub = imm32 & 7)
     macro_arith_f32 = 177, // 8 pre-baked strict non-FMA f32 game-math ops (sub = imm32 & 7)
@@ -378,7 +378,7 @@ pub const Op = enum(u8) {
     vcol_add_i32 = 191,
     vcol_sub_i32 = 192,
     vcol_mul_i32 = 193,
-    vcol_div_i32 = 194, // checked i32 div with exact first-trap lane stepping (0 or INT32_MIN / -1)
+    vcol_div_i32 = 194, // checked i32 div with exact first-trap lane stepping (b == 0 traps; INT32_MIN / -1 == INT32_MIN)
     vcol_add_f64 = 195, // strictAddF64 with canonical quiet NaN 0x7ff8000000000000
 
     // --- Internal-only predecoded superinstructions (NEVER serialized on disk!) ---
@@ -401,6 +401,7 @@ pub const GuardFnMode = enum(u16) {
     closure_fn_id = 0, // guard closure object target fn_idx == imm32
     val_tag = 1, // guard register ValTag == imm32 (monomorphic type-tag guard)
     vtable_type_id = 2, // guard receiver GcObject.type_id == imm32 (with no active hot override)
+    direct_fn_unpatched = 3, // guard direct callee fn_idx == imm32 has no hot-patch / cross-tier override
 };
 
 pub const MacroArithI32 = enum(u3) {

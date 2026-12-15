@@ -2,13 +2,11 @@
 //! Static `.tmeta` `@component` Schema Diff & Hot-Migration Compatibility Pre-Check
 //! (`tooling/tsfgc/watch/ecs-schema-diff.zig`).
 //!
-//! Classifies ECS component layout changes between two `.tmeta` snapshots:
-//!   - `.unchanged`: identical component fields, types, and offsets
-//!   - `.migratable`: safe in-place dual-layer SoA+AoS migration (add field with default/zero,
-//!     remove field, reorder fields, safe numeric widening `i32->i64`, `u32->u64`, `f32->f64`)
-//!   - `.breaking`: incompatible field type mutation, narrowing (`f64->f32`, `i64->i32`), or
-//!     removed component with live references — rejected fail-closed before staging!
+//! Consolidated onto `pkg-tmeta-policy.zig`'s canonical `tsfg.tmeta` envelope unwrapper,
+//! `"size"`/`"align"` layout extraction, and full scalar widening table so CLI watch,
+//! packager policy, and runtime `schema-migrate.zig` share one unified ruleset.
 const std = @import("std");
+const tmeta_policy = @import("../pkg-tmeta-policy.zig");
 
 pub const MigrationClass = enum(u8) {
     unchanged = 0,
@@ -119,94 +117,19 @@ pub const EcsSchemaDiffResult = struct {
     }
 };
 
-fn strField(obj: std.json.ObjectMap, key: []const u8, fallback: []const u8) []const u8 {
-    if (obj.get(key)) |v| {
-        if (v == .string) return v.string;
-    }
-    return fallback;
+fn clampU64ToU32(v: u64) u32 {
+    return if (v <= std.math.maxInt(u32)) @intCast(v) else std.math.maxInt(u32);
 }
 
-fn u32Field(obj: std.json.ObjectMap, key: []const u8) u32 {
-    if (obj.get(key)) |v| {
-        if (v == .integer and v.integer >= 0) return @intCast(v.integer);
-    }
-    return 0;
-}
-
-fn appendComponentsFromArray(
-    allocator: std.mem.Allocator,
-    arr: []const std.json.Value,
-    require_component_flag: bool,
-    out: *std.ArrayListUnmanaged(ComponentSchemaDesc),
-) !void {
-    for (arr) |item| {
-        if (item != .object) continue;
-        const co = item.object;
-        if (require_component_flag) {
-            const is_comp = if (co.get("isComponent")) |v| (v == .bool and v.bool) else false;
-            if (!is_comp) continue;
-        }
-        const cname = strField(co, "name", "");
-        if (cname.len == 0) continue;
-
-        // Avoid duplicating components that appear in both `components` and `types`.
-        var dup = false;
-        for (out.items) |existing| {
-            if (std.mem.eql(u8, existing.name, cname)) {
-                dup = true;
-                break;
-            }
-        }
-        if (dup) continue;
-
-        const fields_val = co.get("fields") orelse continue;
-        if (fields_val != .array) continue;
-
-        var fields: std.ArrayListUnmanaged(ComponentFieldDesc) = .empty;
-        errdefer {
-            for (fields.items) |*f| f.deinit(allocator);
-            fields.deinit(allocator);
-        }
-        for (fields_val.array.items) |fv| {
-            if (fv != .object) continue;
-            const fo = fv.object;
-            const fname = strField(fo, "name", "");
-            const ftype = blk: {
-                const t = strField(fo, "type", "");
-                if (t.len > 0) break :blk t;
-                break :blk strField(fo, "kind", "");
-            };
-            if (fname.len == 0 or ftype.len == 0) continue;
-            try fields.append(allocator, .{
-                .name = try allocator.dupe(u8, fname),
-                .type_name = try allocator.dupe(u8, ftype),
-                .offset = u32Field(fo, "offset"),
-                .byte_size = u32Field(fo, "byteSize"),
-                .alignment = u32Field(fo, "alignment"),
-            });
-        }
-        const owned_name = try allocator.dupe(u8, cname);
-        errdefer allocator.free(owned_name);
-        const owned_hash = try allocator.dupe(u8, strField(co, "layoutHash", ""));
-        errdefer allocator.free(owned_hash);
-
-        try out.append(allocator, .{
-            .name = owned_name,
-            .layout_hash = owned_hash,
-            .fields = try fields.toOwnedSlice(allocator),
-        });
-    }
-}
-
-/// Extract component schemas from `.tmeta` JSON (supports both top-level `components` and `types` with `isComponent: true`).
+/// Extract component schemas from `.tmeta` JSON (unwraps `tsfg.tmeta` v1 envelopes and merges
+/// both `types` (`isComponent: true`) and `components`, reading `"size"`/`"align"` canonically).
 pub fn parseComponentSchemasFromTmeta(
     allocator: std.mem.Allocator,
     tmeta_json: []const u8,
 ) ![]ComponentSchemaDesc {
     if (tmeta_json.len == 0) return allocator.alloc(ComponentSchemaDesc, 0);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, tmeta_json, .{}) catch return allocator.alloc(ComponentSchemaDesc, 0);
+    var parsed = tmeta_policy.parseTmetaTypesAlloc(allocator, tmeta_json) catch return allocator.alloc(ComponentSchemaDesc, 0);
     defer parsed.deinit();
-    if (parsed.value != .object) return allocator.alloc(ComponentSchemaDesc, 0);
 
     var out: std.ArrayListUnmanaged(ComponentSchemaDesc) = .empty;
     errdefer {
@@ -214,11 +137,35 @@ pub fn parseComponentSchemasFromTmeta(
         out.deinit(allocator);
     }
 
-    if (parsed.value.object.get("components")) |cv| {
-        if (cv == .array) try appendComponentsFromArray(allocator, cv.array.items, false, &out);
-    }
-    if (parsed.value.object.get("types")) |tv| {
-        if (tv == .array) try appendComponentsFromArray(allocator, tv.array.items, true, &out);
+    for (parsed.types) |td| {
+        if (!td.is_component) continue;
+        if (td.name.len == 0) continue;
+
+        var fields: std.ArrayListUnmanaged(ComponentFieldDesc) = .empty;
+        errdefer {
+            for (fields.items) |*f| f.deinit(allocator);
+            fields.deinit(allocator);
+        }
+        for (td.fields) |tf| {
+            try fields.append(allocator, .{
+                .name = try allocator.dupe(u8, tf.name),
+                .type_name = try allocator.dupe(u8, tf.type_name),
+                .offset = clampU64ToU32(tf.offset),
+                .byte_size = clampU64ToU32(tf.size),
+                .alignment = clampU64ToU32(tf.alignment),
+            });
+        }
+        const owned_name = try allocator.dupe(u8, td.name);
+        errdefer allocator.free(owned_name);
+        const hash_src = td.layout_hash orelse td.schema_hash orelse "";
+        const owned_hash = try allocator.dupe(u8, hash_src);
+        errdefer allocator.free(owned_hash);
+
+        try out.append(allocator, .{
+            .name = owned_name,
+            .layout_hash = owned_hash,
+            .fields = try fields.toOwnedSlice(allocator),
+        });
     }
     return out.toOwnedSlice(allocator);
 }
@@ -229,13 +176,14 @@ pub fn freeComponentSchemas(allocator: std.mem.Allocator, schemas: []ComponentSc
 }
 
 pub fn isSafeNumericWidening(old_type: []const u8, new_type: []const u8) bool {
-    if (std.mem.eql(u8, old_type, "i32") and std.mem.eql(u8, new_type, "i64")) return true;
-    if (std.mem.eql(u8, old_type, "u32") and std.mem.eql(u8, new_type, "u64")) return true;
-    if (std.mem.eql(u8, old_type, "f32") and std.mem.eql(u8, new_type, "f64")) return true;
-    return false;
+    return tmeta_policy.isSafeNumericWidening(old_type, new_type);
 }
 
-/// Compare two `.tmeta` JSON payloads and classify `@component` schema evolution.
+fn isSameCanonicalType(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, tmeta_policy.normalizeScalarTypeName(a), tmeta_policy.normalizeScalarTypeName(b));
+}
+
+/// Compare two `.tmeta` JSON payloads (raw or `tsfg.tmeta` envelopes) and classify `@component` evolution.
 pub fn diffTmetaComponents(
     allocator: std.mem.Allocator,
     old_tmeta_json: []const u8,
@@ -291,7 +239,7 @@ pub fn diffTmetaComponents(
                 if (!reordered and ni < oc.fields.len and !std.mem.eql(u8, oc.fields[ni].name, nf.name)) {
                     reordered = true;
                 }
-                if (std.mem.eql(u8, of.type_name, nf.type_name)) {
+                if (isSameCanonicalType(of.type_name, nf.type_name)) {
                     try fdiffs.append(allocator, .{
                         .field_name = try allocator.dupe(u8, nf.name),
                         .old_type = try allocator.dupe(u8, of.type_name),
@@ -366,16 +314,16 @@ pub fn diffTmetaComponents(
     };
 }
 
-test "ecs-schema-diff classifies unchanged, migratable add/remove/reorder/widen, and breaking mutations" {
+test "ecs-schema-diff classifies unchanged, migratable add/remove/reorder/widen, envelopes, and breaking mutations" {
     const alloc = std.testing.allocator;
     const v1 =
-        \\{"components":[{"name":"Velocity","layoutHash":"sha256:v1","fields":[{"name":"vx","type":"f32","offset":0},{"name":"vy","type":"f32","offset":4},{"name":"flags","type":"i32","offset":8}]}]}
+        \\{"components":[{"name":"Velocity","layoutHash":"sha256:v1","fields":[{"name":"vx","type":"f32","offset":0,"size":4,"align":4},{"name":"vy","type":"f32","offset":4,"size":4,"align":4},{"name":"flags","type":"i32","offset":8,"size":4,"align":4},{"name":"tag","type":"u8","offset":12,"size":1,"align":1}]}]}
     ;
     const v2_mig =
-        \\{"components":[{"name":"Velocity","layoutHash":"sha256:v2","fields":[{"name":"vy","type":"f64","offset":0},{"name":"vx","type":"f32","offset":8},{"name":"vz","type":"f32","offset":12}]}]}
+        \\{"components":[{"name":"Velocity","layoutHash":"sha256:v2","fields":[{"name":"vy","type":"f64","offset":0,"size":8,"align":8},{"name":"vx","type":"f32","offset":8,"size":4,"align":4},{"name":"tag","type":"i32","offset":12,"size":4,"align":4},{"name":"vz","type":"f32","offset":16,"size":4,"align":4}]}]}
     ;
     const v3_break =
-        \\{"components":[{"name":"Velocity","layoutHash":"sha256:v3","fields":[{"name":"vx","type":"Handle","offset":0},{"name":"vy","type":"f32","offset":8}]}]}
+        \\{"components":[{"name":"Velocity","layoutHash":"sha256:v3","fields":[{"name":"vx","type":"Handle","offset":0,"size":8,"align":4},{"name":"vy","type":"f32","offset":8,"size":4,"align":4}]}]}
     ;
 
     var same = try diffTmetaComponents(alloc, v1, v1);
@@ -395,4 +343,30 @@ test "ecs-schema-diff classifies unchanged, migratable add/remove/reorder/widen,
     try std.testing.expect(brk.hasBreakingChanges());
     try std.testing.expectEqual(@as(usize, 1), brk.rejections.len);
     try std.testing.expectEqualStrings("r10-ecs-schema-incompatible", brk.rejections[0].code);
+
+    // Envelope unwrapping + `number`<->`f64` + `u8`->`i32` widening + adversarial huge float/offset bounds safety
+    const env_old =
+        \\{"family":"tsfg.tmeta","version":1,"payload":"{\"types\":[{\"name\":\"Pos\",\"isComponent\":true,\"kind\":\"component\",\"fields\":[{\"name\":\"x\",\"type\":\"number\",\"offset\":0,\"size\":8,\"align\":8},{\"name\":\"b\",\"type\":\"boolean\",\"offset\":8,\"size\":1,\"align\":1}]}]}"}
+    ;
+    const env_new_ok =
+        \\{"family":"tsfg.tmeta","version":1,"payload":"{\"types\":[{\"name\":\"Pos\",\"isComponent\":true,\"kind\":\"component\",\"fields\":[{\"name\":\"x\",\"type\":\"f64\",\"offset\":0,\"size\":8,\"align\":8},{\"name\":\"b\",\"type\":\"bool\",\"offset\":8,\"size\":1,\"align\":1}]}]}"}
+    ;
+    const env_new_brk =
+        \\{"family":"tsfg.tmeta","version":1,"payload":"{\"types\":[{\"name\":\"Pos\",\"isComponent\":true,\"kind\":\"component\",\"fields\":[{\"name\":\"x\",\"type\":\"f32\",\"offset\":0,\"size\":4,\"align\":4}]}]}"}
+    ;
+    var env_same = try diffTmetaComponents(alloc, env_old, env_new_ok);
+    defer env_same.deinit();
+    try std.testing.expectEqual(MigrationClass.unchanged, env_same.classification);
+
+    var env_brk = try diffTmetaComponents(alloc, env_old, env_new_brk);
+    defer env_brk.deinit();
+    try std.testing.expectEqual(MigrationClass.breaking, env_brk.classification);
+    try std.testing.expect(env_brk.hasBreakingChanges());
+
+    // Adversarial oversized float/integer must NOT panic in `@intFromFloat`/`@intCast`
+    const adv_json =
+        \\{"components":[{"name":"Adv","fields":[{"name":"x","type":"f32","offset":1e30,"fieldIndex":999999999999}]}]}
+    ;
+    const adv_comps = try parseComponentSchemasFromTmeta(alloc, adv_json);
+    defer freeComponentSchemas(alloc, adv_comps);
 }

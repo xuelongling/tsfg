@@ -12,8 +12,11 @@
 const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
 const rt_mod = @import("../tsfg-core-runtime.zig");
+const r04_id = @import("../identity.zig");
+const storage = @import("../ecs/archetype-storage.zig");
 const platform = @import("../tsfg-platform.zig");
 const types = @import("types.zig");
+const dispatch_simd = @import("dispatch-simd.zig");
 const profiler_pgo = @import("profiler-pgo.zig");
 const vm_eval = @import("eval-bridge.zig");
 const VmInstance = @import("interpreter.zig").VmInstance;
@@ -586,4 +589,291 @@ test "S9 Benchmark: PGO macro-collapsed hot loop vs unfused baseline parity and 
     const base_ticks = @max(@as(i64, 1), t1 - t0);
     const pgo_ticks = @max(@as(i64, 1), t2 - t1);
     try std.testing.expect(base_ticks > pgo_ticks);
+}
+
+test "S9 Regression: shl_add_i32 enforces R01 r01-t-shift-count trap in fused and unfused modes" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .macro_arith_i32, .dst = 3, .a = 0, .b = 1, .imm32 = bc.packMacroRegs(@intFromEnum(bc.MacroArithI32.shl_add_i32), 2, 0, 0) },
+        .{ .op = .ret, .a = 3 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x71} ** 32,
+        .abi_hash = [_]u8{0x72} ** 32,
+        .static_schema_hash = [_]u8{0x73} ** 32,
+        .functions = &.{.{ .function_id = fnId(50), .param_count = 3, .reg_count = 4, .ops = &ops }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    for ([_]bool{ false, true }) |fused| {
+        const ok_r = vm_eval.eval_bytecode(rt, &mod, fnId(50), &.{ TypedVal.fromI32(3), TypedVal.fromI32(2), TypedVal.fromI32(5) }, &rt.capabilities, .{ .use_superinstructions = fused });
+        try std.testing.expectEqual(OutcomeStatus.ok, ok_r.status);
+        try std.testing.expectEqual(@as(i32, 17), ok_r.value.asI32());
+
+        for ([_]i32{ -1, 32, 33, -100 }) |bad_sh| {
+            const tr = vm_eval.eval_bytecode(rt, &mod, fnId(50), &.{ TypedVal.fromI32(3), TypedVal.fromI32(bad_sh), TypedVal.fromI32(5) }, &rt.capabilities, .{ .use_superinstructions = fused });
+            try std.testing.expectEqual(OutcomeStatus.trap, tr.status);
+            try std.testing.expectEqualStrings("r01-t-shift-count", tr.code);
+        }
+    }
+}
+
+test "S9 Regression: macro_soa_ecs reads/writes DynamicChunk SoA buffers, mirrors AoS, and validates field_kinds" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    var world = storage.DynamicEcsWorld.init(alloc);
+    defer world.deinit();
+    const pos_c = try world.registerComponentSchema("Pos", &.{ .{ .name = "x", .kind = .f32 }, .{ .name = "y", .kind = .f64 } });
+    const vel_c = try world.registerComponentSchema("Vel", &.{.{ .name = "vx", .kind = .f32 }});
+    const e0 = try world.spawn(storage.DynamicEcsWorld.maskFor(pos_c) | storage.DynamicEcsWorld.maskFor(vel_c));
+    try world.setFieldF32(e0, pos_c, 0, 10.0);
+    try world.setFieldF32(e0, vel_c, 0, 4.0);
+    const ch = world.archetypes.items[0].chunks.items[0];
+    // Poison AoS bytes to prove macro_soa_ecs reads from SoA field_buffers (NOT stale AoS!)
+    const pos_col = ch.findColumn(pos_c).?;
+    std.mem.writeInt(u32, pos_col.data[0..4], @bitCast(@as(f32, -999.0)), .little);
+
+    var binding = dispatch_simd.DynamicChunkBinding{};
+    const ctx = try binding.bind(ch, &.{ .{ .comp_id = pos_c, .writable = true }, .{ .comp_id = vel_c, .writable = false } }, true);
+
+    const ops_ok = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, // row 0
+        .{ .op = .macro_soa_ecs, .dst = 1, .a = 0, .b = 2, .imm32 = bc.packSoaMacro(@intFromEnum(bc.MacroSoaEcs.soa_load2_madd_store_f32), 0, 0, 1, 0) },
+        .{ .op = .ret, .a = 0xFFFF },
+    };
+    const ops_bad_kind = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 2, .imm32 = 0 },
+        // field 1 of Pos is .f64 (not .f32!) -> MUST trap r01-t-bounds
+        .{ .op = .macro_soa_ecs, .dst = 1, .a = 0, .b = 2, .imm32 = bc.packSoaMacro(@intFromEnum(bc.MacroSoaEcs.soa_load2_madd_store_f32), 0, 1, 1, 0) },
+        .{ .op = .ret, .a = 0xFFFF },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x74} ** 32,
+        .abi_hash = [_]u8{0x75} ** 32,
+        .static_schema_hash = [_]u8{0x76} ** 32,
+        .functions = &.{
+            .{ .function_id = fnId(51), .param_count = 2, .reg_count = 3, .ops = &ops_ok },
+            .{ .function_id = fnId(52), .param_count = 2, .reg_count = 3, .ops = &ops_bad_kind },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    const inst = try VmInstance.create(rt, &mod, &rt.capabilities, .{});
+    defer inst.destroy();
+    const cid = try inst.registerEcsChunk(ctx);
+    const dt = TypedVal.fromF32Bits(@bitCast(@as(f32, 0.5)));
+
+    const r_ok = inst.callFunction(fnId(51), &.{ TypedVal.fromI32(@intCast(cid)), dt }, .{}, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r_ok.status);
+    // SoA updated to 10.0 + 4.0 * 0.5 = 12.0 AND mirrored back to AoS (`sync_aos_on_write == true`)
+    try std.testing.expectEqual(@as(f32, 12.0), @as(f32, @bitCast(std.mem.readInt(u32, pos_col.field_buffers[0][0..4], .little))));
+    try std.testing.expectEqual(@as(f32, 12.0), @as(f32, @bitCast(std.mem.readInt(u32, pos_col.data[0..4], .little))));
+
+    const r_bad = inst.callFunction(fnId(52), &.{ TypedVal.fromI32(@intCast(cid)), dt }, .{}, null);
+    try std.testing.expectEqual(OutcomeStatus.trap, r_bad.status);
+    try std.testing.expectEqualStrings("r01-t-bounds", r_bad.code);
+}
+
+test "S9 Regression: arr_add_store_i32 supports mutable .span and maps readonly/BorrowConflict distinctly" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .macro_array_span, .dst = 3, .a = 0, .b = 1, .imm32 = bc.packMacroRegs(@intFromEnum(bc.MacroArraySpan.arr_add_store_i32), 2, 0, 0) },
+        .{ .op = .ret, .a = 3 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x77} ** 32,
+        .abi_hash = [_]u8{0x78} ** 32,
+        .static_schema_hash = [_]u8{0x79} ** 32,
+        .functions = &.{.{ .function_id = fnId(53), .param_count = 3, .reg_count = 4, .ref_reg_mask = 1, .ops = &ops }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    var arr_slot: ?*rt_mod.GcObject = try rt.allocArray(2, 2);
+    try rt.arraySet(&arr_slot, 0, TypedVal.fromI32(10).toTsfgVal());
+    try rt.arraySet(&arr_slot, 1, TypedVal.fromI32(20).toTsfgVal());
+
+    // 1. Mutable .span succeeds and updates backing array
+    const mut_sp = try rt.allocSpan(&arr_slot, 0, 2, true);
+    const r_mut = vm_eval.eval_bytecode(rt, &mod, fnId(53), &.{ TypedVal.fromManaged(.span, mut_sp), TypedVal.fromI32(1), TypedVal.fromI32(5) }, &rt.capabilities, .{});
+    try std.testing.expectEqual(OutcomeStatus.ok, r_mut.status);
+    try std.testing.expectEqual(@as(i32, 25), r_mut.value.asI32());
+    try std.testing.expectEqual(@as(i32, 25), TypedVal.fromTsfgVal(try rt_mod.R06Runtime.arrayGet(arr_slot.?, 1)).asI32());
+
+    // 2. Released (expired) mutable .span traps r01-t-span-expired
+    rt_mod.R06Runtime.spanRelease(mut_sp);
+    const r_exp = vm_eval.eval_bytecode(rt, &mod, fnId(53), &.{ TypedVal.fromManaged(.span, mut_sp), TypedVal.fromI32(0), TypedVal.fromI32(1) }, &rt.capabilities, .{});
+    try std.testing.expectEqual(OutcomeStatus.trap, r_exp.status);
+    try std.testing.expectEqualStrings("r01-t-span-expired", r_exp.code);
+
+    // 3. Backing .array in-place succeeds and OOB traps r01-t-bounds
+    const r_arr = vm_eval.eval_bytecode(rt, &mod, fnId(53), &.{ TypedVal.fromManaged(.array, arr_slot.?), TypedVal.fromI32(0), TypedVal.fromI32(3) }, &rt.capabilities, .{});
+    try std.testing.expectEqual(OutcomeStatus.ok, r_arr.status);
+    try std.testing.expectEqual(@as(i32, 13), r_arr.value.asI32());
+    const r_oob = vm_eval.eval_bytecode(rt, &mod, fnId(53), &.{ TypedVal.fromManaged(.array, arr_slot.?), TypedVal.fromI32(5), TypedVal.fromI32(1) }, &rt.capabilities, .{});
+    try std.testing.expectEqual(OutcomeStatus.trap, r_oob.status);
+    try std.testing.expectEqualStrings("r01-t-bounds", r_oob.code);
+
+    // 4. Readonly .span traps r01-t-span-readonly
+    const ro_sp = try rt.allocSpan(&arr_slot, 0, 2, false);
+    defer rt_mod.R06Runtime.spanRelease(ro_sp);
+    const r_ro = vm_eval.eval_bytecode(rt, &mod, fnId(53), &.{ TypedVal.fromManaged(.span, ro_sp), TypedVal.fromI32(0), TypedVal.fromI32(1) }, &rt.capabilities, .{});
+    try std.testing.expectEqual(OutcomeStatus.trap, r_ro.status);
+    try std.testing.expectEqualStrings("r01-t-span-readonly", r_ro.code);
+}
+
+test "S9 Regression: execUnfusedProfiled profiles macro_branch_loop and call_hot accurately" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const callee_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 1 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 0 }, // i = 0
+        .{ .op = .const_i32, .dst = 2, .imm32 = 0 }, // acc = 0
+        .{ .op = .call_hot, .dst = 2, .a = 2, .b = 1, .imm32 = 1 }, // pc 3: call fn 1 (acc + 1)
+        .{ .op = .macro_branch_loop, .dst = 3, .a = 1, .b = 0, .imm32 = bc.packMacroImm29(@intFromEnum(bc.MacroBranchLoop.fuel_inc_lt_br_i32), 1) }, // pc 4: backedge to pc 3
+        .{ .op = .ret, .a = 2 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x7A} ** 32,
+        .abi_hash = [_]u8{0x7B} ** 32,
+        .static_schema_hash = [_]u8{0x7C} ** 32,
+        .functions = &.{
+            .{ .function_id = fnId(54), .param_count = 1, .reg_count = 4, .ops = &caller_ops },
+            .{ .function_id = fnId(55), .param_count = 1, .reg_count = 4, .ops = &callee_ops },
+        },
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, null);
+    defer mod.deinit();
+
+    var prof = try profiler_pgo.PgoProfiler.init(alloc, &mod);
+    defer prof.deinit();
+    const res = vm_eval.eval_bytecode(rt, &mod, fnId(54), &.{TypedVal.fromI32(5)}, &rt.capabilities, .{ .pgo_profiler = &prof });
+    try std.testing.expectEqual(OutcomeStatus.ok, res.status);
+    try std.testing.expectEqual(@as(i32, 5), res.value.asI32());
+
+    const encoded = try prof.encodeAlloc(alloc);
+    defer alloc.free(encoded);
+    var decoded = try profiler_pgo.decodeProfile(alloc, encoded, profiler_pgo.computeModuleSha256(bytes));
+    defer decoded.deinit();
+    const fp = decoded.findFn(0).?;
+    try std.testing.expectEqual(@as(u64, 4), fp.loop_backedge_count);
+    const ch_pc = fp.findPc(3).?;
+    try std.testing.expectEqual(@as(u32, 1), ch_pc.dominant_id);
+    try std.testing.expectEqual(@as(u64, 5), ch_pc.dominant_count);
+    const br_pc = fp.findPc(4).?;
+    try std.testing.expectEqual(@as(u64, 5), br_pc.exec_count);
+    try std.testing.expectEqual(@as(u64, 4), br_pc.taken_count);
+}
+
+test "S9 Regression: guard_fn_id(.direct_fn_unpatched and .vtable_type_id) deopt when callee is hot-patched" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // fn 1: callee returning x + 10
+    const callee_v1 = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 10 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    // fn 0: caller with guard_fn_id(.direct_fn_unpatched, fn 1) -> inlined +10, fallback call_direct fn 1
+    const caller_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .guard_fn_id, .dst = 5, .a = 0xFFFF, .b = @intFromEnum(bc.GuardFnMode.direct_fn_unpatched), .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 10 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .br, .imm32 = 6 },
+        .{ .op = .call_direct, .dst = 2, .a = 0, .b = 1, .imm32 = 1 }, // pc 5 fallback
+        .{ .op = .ret, .a = 2 },
+    };
+    const base_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x7D} ** 32,
+        .abi_hash = [_]u8{0x7E} ** 32,
+        .static_schema_hash = [_]u8{0x7F} ** 32,
+        .functions = &.{
+            .{ .function_id = fnId(56), .param_count = 1, .reg_count = 4, .ops = &caller_ops },
+            .{ .function_id = fnId(57), .param_count = 1, .reg_count = 4, .ops = &callee_v1 },
+        },
+    });
+    defer alloc.free(base_bytes);
+    var base_mod = try bc.verifyAndPredecode(alloc, base_bytes, null);
+    defer base_mod.deinit();
+
+    const inst = try VmInstance.create(rt, &base_mod, &rt.capabilities, .{});
+    defer inst.destroy();
+
+    // Before patch: executes inlined fast path in pure-scalar fused mode (5 + 10 = 15)
+    const r1 = inst.callFunction(fnId(56), &.{TypedVal.fromI32(5)}, .{ .use_superinstructions = true }, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r1.status);
+    try std.testing.expectEqual(@as(i32, 15), r1.value.asI32());
+    try std.testing.expectEqual(@as(u64, 0), inst.pgo_deopt.total_deopts);
+
+    // Hot-patch fn 1 to return x + 100
+    const callee_v2 = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 100 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const patch_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x7D} ** 32,
+        .abi_hash = [_]u8{0x7E} ** 32,
+        .static_schema_hash = [_]u8{0x7F} ** 32,
+        .functions = &.{.{ .function_id = fnId(57), .param_count = 1, .reg_count = 4, .ops = &callee_v2 }},
+    });
+    defer alloc.free(patch_bytes);
+    const p_abi = r04_id.formatDigest(base_mod.abi_hash);
+    const p_schema = r04_id.formatDigest(base_mod.static_schema_hash);
+    const p_sig = r04_id.formatDigest(base_mod.functions[1].sig_hash);
+    const p_eff = r04_id.formatDigest(base_mod.functions[1].effect_hash);
+    const p_cap = r04_id.formatDigest(base_mod.functions[1].capture_layout_hash);
+    try inst.patchFunctionBytecode(1, patch_bytes, 0, .{
+        .target_triple = platform.TARGET_NAME,
+        .abi_hash = &p_abi,
+        .static_schema_hash = &p_schema,
+        .sig_hash = &p_sig,
+        .effect_hash = &p_eff,
+        .capture_layout_hash = &p_cap,
+    }, 2);
+
+    // After patch: guard_fn_id(.direct_fn_unpatched) MUST miss and invoke patched fn 1 (5 + 100 = 105)!
+    const r2_fused = inst.callFunction(fnId(56), &.{TypedVal.fromI32(5)}, .{ .use_superinstructions = true }, null);
+    const r2_unfused = inst.callFunction(fnId(56), &.{TypedVal.fromI32(5)}, .{ .use_superinstructions = false }, null);
+    try std.testing.expectEqual(OutcomeStatus.ok, r2_fused.status);
+    try std.testing.expectEqual(@as(i32, 105), r2_fused.value.asI32());
+    try std.testing.expectEqual(@as(i32, 105), r2_unfused.value.asI32());
+    try std.testing.expect(inst.pgo_deopt.total_deopts >= 1);
 }

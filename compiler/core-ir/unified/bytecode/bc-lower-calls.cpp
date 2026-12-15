@@ -441,6 +441,8 @@ uint16_t compileSeqExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, const Hi
     int32_t level = (e->op == "console.warn") ? 1
                     : (e->op == "console.error" || e->op == "console.assert") ? 2 : 0;
     uint16_t mark = fc.nextReg;
+    size_t spanCnt = fc.spanScopes.back().size();
+    size_t bvCnt = fc.byteViewScopes.back().size();
     if (e->op == "console.assert") {
       size_t argStart = 0;
       size_t brPass = SIZE_MAX;
@@ -491,7 +493,9 @@ uint16_t compileSeqExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, const Hi
       }
       fc.emit(OP_CONSOLE_LOG, 0, msg, 0, level, sp);
     }
-    fc.nextReg = mark;
+    if (fc.spanScopes.back().size() == spanCnt && fc.byteViewScopes.back().size() == bvCnt) {
+      fc.rewindTempRegs(mark);
+    }
     fc.emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
     return dst;
   }
@@ -507,10 +511,14 @@ uint16_t compileSeqExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, const Hi
 
 uint16_t compileEcsCmdExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, const HirSpan &sp) {
   uint16_t mark = fc.nextReg;
+  size_t spanCnt = fc.spanScopes.back().size();
+  size_t bvCnt = fc.byteViewScopes.back().size();
   for (const auto &a : e->args) {
     fc.compileExpr(a.get(), 0xFFFF);
   }
-  fc.nextReg = mark;
+  if (fc.spanScopes.back().size() == spanCnt && fc.byteViewScopes.back().size() == bvCnt) {
+    fc.rewindTempRegs(mark);
+  }
   if (e->op == "spawn") {
     fc.emit(OP_CONST_U64, dst, 0, 0, static_cast<int32_t>(fc.mc.internF64(0ULL)), sp);
   } else {

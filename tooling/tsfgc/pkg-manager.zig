@@ -493,22 +493,212 @@ pub fn findExportedFnHeaderInSource(src: []const u8, fn_name: []const u8) ?[]con
     return null;
 }
 
-fn appendVmTierDirectivesForDep(
+fn isMonoGenericFnName(name: []const u8) bool {
+    return std.mem.indexOf(u8, name, "__") != null;
+}
+
+fn hasInterpretedFnMarker(fn_obj: std.json.ObjectMap) bool {
+    if (fn_obj.get("executionTier")) |tv| {
+        if (tv == .string and std.mem.eql(u8, tv.string, "vm")) return true;
+    }
+    if (fn_obj.get("markers")) |mv| {
+        if (mv == .array) {
+            for (mv.array.items) |it| {
+                if (it == .string and std.mem.eql(u8, it.string, "interpreted")) return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn resolveDepRelPathAlloc(
     allocator: std.mem.Allocator,
     dep_name: []const u8,
+    raw_path: []const u8,
+    source_modules: []const pkg_deps.SourceModule,
+) !?[]u8 {
+    if (raw_path.len == 0) return null;
+    const norm = try allocator.alloc(u8, raw_path.len);
+    defer allocator.free(norm);
+    for (raw_path, 0..) |c, i| norm[i] = if (c == '\\') '/' else c;
+
+    var s: []const u8 = norm;
+    while (std.mem.startsWith(u8, s, "./")) s = s[2..];
+    const nm_pfx = try std.fmt.allocPrint(allocator, "/node_modules/{s}/", .{dep_name});
+    defer allocator.free(nm_pfx);
+    if (std.mem.startsWith(u8, s, nm_pfx)) {
+        s = s[nm_pfx.len..];
+    } else if (std.mem.startsWith(u8, s, nm_pfx[1..])) {
+        s = s[nm_pfx.len - 1 ..];
+    }
+
+    for (source_modules) |m| {
+        if (std.mem.eql(u8, s, m.path)) return try allocator.dupe(u8, m.path);
+        if (s.len > m.path.len and std.mem.endsWith(u8, s, m.path) and s[s.len - m.path.len - 1] == '/') {
+            return try allocator.dupe(u8, m.path);
+        }
+    }
+    if (s.len > 0 and s[0] != '/' and
+        std.mem.indexOfScalar(u8, s, ',') == null and
+        std.mem.indexOfScalar(u8, s, ':') == null and
+        std.mem.indexOf(u8, s, "..") == null)
+    {
+        return try allocator.dupe(u8, s);
+    }
+    return null;
+}
+
+fn appendUniqueVmFnDirective(
+    allocator: std.mem.Allocator,
+    dep_name: []const u8,
+    rel_path: ?[]const u8,
+    fn_name: []const u8,
+    seen: *std.StringHashMapUnmanaged(void),
+    out: *std.ArrayListUnmanaged(u8),
+) !void {
+    if (fn_name.len == 0 or std.mem.indexOfScalar(u8, fn_name, ',') != null) return;
+    const token = if (rel_path) |rp|
+        if (rp.len > 0 and std.mem.indexOfScalar(u8, rp, ',') == null and std.mem.indexOfScalar(u8, rp, ':') == null)
+            try std.fmt.allocPrint(allocator, "@vm-fn:/node_modules/{s}/:{s}:{s}", .{ dep_name, rp, fn_name })
+        else
+            try std.fmt.allocPrint(allocator, "@vm-fn:/node_modules/{s}/:{s}", .{ dep_name, fn_name })
+    else
+        try std.fmt.allocPrint(allocator, "@vm-fn:/node_modules/{s}/:{s}", .{ dep_name, fn_name });
+    errdefer allocator.free(token);
+    const gop = try seen.getOrPut(allocator, token);
+    if (gop.found_existing) {
+        allocator.free(token);
+        return;
+    }
+    try out.append(allocator, ',');
+    try out.appendSlice(allocator, token);
+}
+
+pub fn appendVmTierDirectivesForDep(
+    allocator: std.mem.Allocator,
+    dep_name: []const u8,
+    tmeta_bytes: []const u8,
     bc_bytes: []const u8,
+    source_modules: []const pkg_deps.SourceModule,
     out: *std.ArrayListUnmanaged(u8),
 ) !void {
     if (out.items.len > 0) try out.append(allocator, ',');
     try out.print(allocator, "@vm-pkg:/node_modules/{s}/", .{dep_name});
 
-    var mod = rt.bytecode.verifyAndPredecode(allocator, bc_bytes, null) catch return;
-    defer mod.deinit();
-    for (mod.functions) |f| {
-        if (f.name.len == 0) continue;
-        // Skip commas in synthetic names to keep CSV directive framing unambiguous.
-        if (std.mem.indexOfScalar(u8, f.name, ',') != null) continue;
-        try out.print(allocator, ",@vm-fn:/node_modules/{s}/:{s}", .{ dep_name, f.name });
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    defer {
+        var it = seen.keyIterator();
+        while (it.next()) |k| allocator.free(k.*);
+        seen.deinit(allocator);
+    }
+
+    var mod_opt: ?rt.bytecode.VerifiedModule = if (bc_bytes.len > 0)
+        (rt.bytecode.verifyAndPredecode(allocator, bc_bytes, null) catch null)
+    else
+        null;
+    defer if (mod_opt) |*m| m.deinit();
+
+    // 1. Prefer concrete non-generic `(relPath, fnName)` descriptors from `.tmeta`,
+    //    filtering out non-`@interpreted` `__` generic monomorphizations so AOT callers
+    //    follow Caller-Tier Monomorphization.
+    var emitted_from_tmeta = false;
+    if (tmeta_bytes.len > 0) {
+        if (std.json.parseFromSlice(std.json.Value, allocator, tmeta_bytes, .{})) |top_parsed| {
+            defer top_parsed.deinit();
+            var pay_parsed_opt: ?std.json.Parsed(std.json.Value) = null;
+            defer if (pay_parsed_opt) |*pp| pp.deinit();
+
+            const root_opt: ?std.json.ObjectMap = blk: {
+                if (top_parsed.value != .object) break :blk null;
+                const top = top_parsed.value.object;
+                if (top.get("family")) |fv| {
+                    if (fv == .string and std.mem.eql(u8, fv.string, "tsfg.tmeta")) {
+                        if (top.get("payload")) |pv| {
+                            if (pv == .string) {
+                                pay_parsed_opt = std.json.parseFromSlice(std.json.Value, allocator, pv.string, .{}) catch null;
+                                if (pay_parsed_opt) |pp| {
+                                    if (pp.value == .object) break :blk pp.value.object;
+                                }
+                            }
+                        }
+                        break :blk null;
+                    }
+                }
+                break :blk top;
+            };
+
+            if (root_opt) |root| {
+                if (root.get("functions")) |fv| {
+                    if (fv == .array and fv.array.items.len > 0) {
+                        for (fv.array.items) |item| {
+                            if (item != .object) continue;
+                            const fn_obj = item.object;
+                            const name_v = fn_obj.get("name") orelse continue;
+                            if (name_v != .string or name_v.string.len == 0) continue;
+                            if (fn_obj.get("kind")) |kv| {
+                                if (kv == .string and std.mem.eql(u8, kv.string, "closure")) continue;
+                            }
+                            const is_interp = hasInterpretedFnMarker(fn_obj);
+                            const owner_mono = if (fn_obj.get("ownerClass")) |ov|
+                                (ov == .string and isMonoGenericFnName(ov.string))
+                            else
+                                false;
+                            if ((isMonoGenericFnName(name_v.string) or owner_mono) and !is_interp) continue;
+
+                            var raw_path: ?[]const u8 = null;
+                            if (fn_obj.get("modulePath")) |mpv| {
+                                if (mpv == .string and mpv.string.len > 0) raw_path = mpv.string;
+                            }
+                            if (raw_path == null) {
+                                if (fn_obj.get("file")) |fpv| {
+                                    if (fpv == .string and fpv.string.len > 0) raw_path = fpv.string;
+                                }
+                            }
+                            if (raw_path == null) {
+                                if (mod_opt) |*m| {
+                                    if (fn_obj.get("index")) |iv| {
+                                        if (iv == .integer and iv.integer >= 0 and @as(usize, @intCast(iv.integer)) < m.functions.len) {
+                                            const bf = m.functions[@intCast(iv.integer)];
+                                            if (bf.debug_lines.len > 0 and bf.debug_lines[0].file_id < m.debug_files.len) {
+                                                raw_path = m.debug_files[bf.debug_lines[0].file_id];
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            const rel_opt = if (raw_path) |rp|
+                                try resolveDepRelPathAlloc(allocator, dep_name, rp, source_modules)
+                            else
+                                null;
+                            defer if (rel_opt) |rp| allocator.free(rp);
+                            try appendUniqueVmFnDirective(allocator, dep_name, rel_opt, name_v.string, &seen, out);
+                            emitted_from_tmeta = true;
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+    }
+    if (emitted_from_tmeta) return;
+
+    // 2. Fallback to `.tbc` function table + `TSFGDBG1` debug files when `.tmeta` omits `functions`.
+    //    Skip `__` generic specializations (non-`@interpreted` follow Caller-Tier Monomorphization;
+    //    `@interpreted` generics are unconditionally classified VM-tier by `aot-object-alloc.cpp`).
+    if (mod_opt) |*mod| {
+        for (mod.functions) |f| {
+            if (f.name.len == 0 or isMonoGenericFnName(f.name)) continue;
+            const raw_path: ?[]const u8 = if (f.debug_lines.len > 0 and f.debug_lines[0].file_id < mod.debug_files.len)
+                mod.debug_files[f.debug_lines[0].file_id]
+            else
+                null;
+            const rel_opt = if (raw_path) |rp|
+                try resolveDepRelPathAlloc(allocator, dep_name, rp, source_modules)
+            else
+                null;
+            defer if (rel_opt) |rp| allocator.free(rp);
+            try appendUniqueVmFnDirective(allocator, dep_name, rel_opt, f.name, &seen, out);
+        }
     }
 }
 
@@ -570,7 +760,7 @@ fn loadSingleProjectDep(
     try dep_digests.append(allocator, try allocator.dupe(u8, loaded.digest));
     try dep_paths.append(allocator, try allocator.dupe(u8, dep_path));
     if (loaded.execution_tier == .vm) {
-        try appendVmTierDirectivesForDep(allocator, dep_name, loaded.bytecode, vm_directives);
+        try appendVmTierDirectivesForDep(allocator, dep_name, loaded.tmeta_bytes, loaded.bytecode, loaded.source_modules, vm_directives);
     }
     try pkg_deps.mountTpkgVirtualFiles(
         allocator,

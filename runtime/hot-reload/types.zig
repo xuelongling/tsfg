@@ -503,6 +503,7 @@ pub const ModuleReloadTx = struct {
     staged_preserve: ?[]SlotCopyMapping = null,
     staged_defaults: ?[]SlotDefaultTyped = null,
     staged_init_fns: ?[]u32 = null,
+    staged_tmeta_json: ?[]u8 = null,
     validated: bool = false,
 
     pub fn freeStaged(self: *ModuleReloadTx, allocator: std.mem.Allocator) void {
@@ -525,6 +526,10 @@ pub const ModuleReloadTx = struct {
         if (self.staged_init_fns) |si| {
             allocator.free(si);
             self.staged_init_fns = null;
+        }
+        if (self.staged_tmeta_json) |tm| {
+            allocator.free(tm);
+            self.staged_tmeta_json = null;
         }
         self.validated = false;
     }
@@ -561,6 +566,7 @@ pub const ReclaimStats = struct {
     reclaimed_descriptors: u64 = 0,
     unloaded_dlls: u64 = 0,
     deferred_active: u64 = 0,
+    ecs_components_migrated: u32 = 0,
 };
 
 pub const FunctionCell = struct {

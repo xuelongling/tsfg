@@ -18,10 +18,13 @@ const validateAndInspectSpirv = types.validateAndInspectSpirv;
 const VulkanGpuDevice = dispatch.VulkanGpuDevice;
 
 pub fn destroyKernelVersion(dev: *VulkanGpuDevice, k: *KernelVersion) void {
-    if (k.pipeline != 0) dev.vk.DestroyPipeline(dev.device, k.pipeline, null);
-    if (k.shader != 0) dev.vk.DestroyShaderModule(dev.device, k.shader, null);
-    if (k.owned_pipe_layout != 0) dev.vk.DestroyPipelineLayout(dev.device, k.owned_pipe_layout, null);
-    if (k.owned_desc_layout != 0) dev.vk.DestroyDescriptorSetLayout(dev.device, k.owned_desc_layout, null);
+    const keep_vk_handles = dev.device_lost and k.in_flight_fences > 0;
+    if (!keep_vk_handles) {
+        if (k.pipeline != 0) dev.vk.DestroyPipeline(dev.device, k.pipeline, null);
+        if (k.shader != 0) dev.vk.DestroyShaderModule(dev.device, k.shader, null);
+        if (k.owned_pipe_layout != 0) dev.vk.DestroyPipelineLayout(dev.device, k.owned_pipe_layout, null);
+        if (k.owned_desc_layout != 0) dev.vk.DestroyDescriptorSetLayout(dev.device, k.owned_desc_layout, null);
+    }
     if (k.bindings.len > 0) dev.allocator.free(k.bindings);
     dev.allocator.destroy(k);
 }

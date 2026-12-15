@@ -14,6 +14,26 @@ std::string normalizeModulePathSlashes(llvm::StringRef p) {
   return out;
 }
 
+std::string normalizeRelPkgPath(llvm::StringRef p) {
+  std::string out = normalizeModulePathSlashes(p);
+  llvm::StringRef ref(out);
+  while (ref.consume_front("./") || ref.consume_front("/")) {}
+  return ref.str();
+}
+
+bool matchesConcreteVmFnEntry(llvm::StringRef entry, llvm::StringRef pkgTag,
+                              llvm::StringRef normRelPath, llvm::StringRef fnName) {
+  if (!entry.starts_with(pkgTag)) return false;
+  llvm::StringRef rest = entry.drop_front(pkgTag.size());
+  size_t lastColon = rest.rfind(':');
+  if (lastColon != llvm::StringRef::npos) {
+    llvm::StringRef entryRel = rest.slice(0, lastColon);
+    llvm::StringRef entryFn = rest.drop_front(lastColon + 1);
+    return entryFn == fnName && normalizeRelPkgPath(entryRel) == normRelPath;
+  }
+  return rest == fnName;
+}
+
 bool isFunctionVmTierDepth(const HirProgram &prog, uint32_t idx,
                            const std::vector<std::string> &vmTierPackagePrefixes,
                            const std::set<std::string> &vmTierConcreteFns,
@@ -46,18 +66,34 @@ bool isFunctionVmTierDepth(const HirProgram &prog, uint32_t idx,
       if (rawPfx.empty()) continue;
       const std::string pfx = normalizeModulePathSlashes(rawPfx);
       if (normPath.rfind(pfx, 0) != 0) continue;
+      if (pfx.back() != '/' && normPath.size() > pfx.size() && normPath[pfx.size()] != '/') {
+        continue;
+      }
+
+      // Skip non-`@interpreted` monomorphized generic specializations (`__` suffix from
+      // `monomorphize.go`) regardless of whether a concrete list is present!
+      // (`@interpreted` generics and their closures already returned `true` in steps 1-2.)
+      if (hf.kind != "module_init" && hf.kind != "closure") {
+        const bool isMonoGeneric = (hf.name.find("__") != std::string::npos) ||
+                                   (hf.ownerClass.find("__") != std::string::npos);
+        if (isMonoGeneric) return false;
+      }
 
       const std::string pkgTag = pfx + ":";
+      const std::string normRelPath = normalizeRelPkgPath(llvm::StringRef(normPath).drop_front(pfx.size()));
       bool hasConcreteListForPkg = false;
+      bool matchedConcrete = false;
       for (const auto &entry : vmTierConcreteFns) {
         if (entry.rfind(pkgTag, 0) == 0) {
           hasConcreteListForPkg = true;
-          break;
+          if (matchesConcreteVmFnEntry(entry, pkgTag, normRelPath, hf.name)) {
+            matchedConcrete = true;
+            break;
+          }
         }
       }
       if (hasConcreteListForPkg) {
-        if (hf.kind == "module_init") return true;
-        if (vmTierConcreteFns.count(pkgTag + hf.name) != 0) return true;
+        if (hf.kind == "module_init" || matchedConcrete) return true;
         if (!hf.parentFnId.empty()) {
           auto pit = prog.fnIndexById.find(hf.parentFnId);
           if (pit != prog.fnIndexById.end() &&
@@ -69,12 +105,12 @@ bool isFunctionVmTierDepth(const HirProgram &prog, uint32_t idx,
         return false;
       }
 
-      // Fallback when only package prefixes are provided without `.tmeta` concrete list:
-      // monomorphized generic specializations carry the `__` suffix from `monomorphize.go`.
-      if (hf.kind != "module_init" && hf.kind != "closure") {
-        const bool isMonoGeneric = (hf.name.find("__") != std::string::npos) ||
-                                   (hf.ownerClass.find("__") != std::string::npos);
-        if (isMonoGeneric) return false;
+      if (hf.kind == "closure" && !hf.parentFnId.empty()) {
+        auto pit = prog.fnIndexById.find(hf.parentFnId);
+        if (pit != prog.fnIndexById.end()) {
+          return isFunctionVmTierDepth(prog, static_cast<uint32_t>(pit->second),
+                                       vmTierPackagePrefixes, vmTierConcreteFns, recursionDepth + 1);
+        }
       }
       return true;
     }

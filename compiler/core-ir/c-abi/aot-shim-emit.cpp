@@ -64,15 +64,15 @@ std::vector<ShimExport> collectShimExports(const HirProgram &prog,
   return out;
 }
 
-uint32_t computeTotalGlobals(const HirProgram &prog) {
-  uint32_t count = static_cast<uint32_t>(prog.globals.size());
+uint64_t computeTotalGlobals(const HirProgram &prog) {
+  uint64_t count = static_cast<uint64_t>(prog.globals.size());
   for (const auto &g : prog.globals) {
-    if (g.slotIndex >= 0 && static_cast<uint32_t>(g.slotIndex) + 1u > count) {
-      count = static_cast<uint32_t>(g.slotIndex) + 1u;
+    if (g.slotIndex >= 0 && static_cast<uint64_t>(g.slotIndex) + 1ULL > count) {
+      count = static_cast<uint64_t>(g.slotIndex) + 1ULL;
     }
   }
   for (const auto &td : prog.types) {
-    count += static_cast<uint32_t>(td.staticFields.size());
+    count += static_cast<uint64_t>(td.staticFields.size());
   }
   return count;
 }
@@ -157,13 +157,19 @@ void emitMetadataExports(llvm::LLVMContext &ctx, llvm::Module &mod, bool isWin64
                                        llvm::Function::ExternalLinkage, "tsfg_aot_module_global_count", &mod);
   markExported(cntFn, isWin64);
   llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", cntFn));
-  b.CreateRet(llvm::ConstantInt::get(i32Ty, computeTotalGlobals(prog)));
+  b.CreateRet(llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(computeTotalGlobals(prog))));
 }
 
 } // namespace
 
 bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions &opts,
                               std::vector<uint8_t> &outObjBytes, std::string &errorOut) {
+  const uint64_t totalGlobals = computeTotalGlobals(prog);
+  if (totalGlobals > 65535ULL) {
+    errorOut = "[aot-shim-globals] module global slot count " + std::to_string(totalGlobals) +
+               " exceeds 16-bit limit (65535)";
+    return false;
+  }
   llvm::LLVMContext ctx;
   llvm::Module mod("tsfg-hot-host-shim", ctx);
   llvm::Triple triple(opts.targetTriple.empty() ? "x86_64-pc-windows-msvc" : opts.targetTriple);
@@ -197,6 +203,9 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
                                            gMapStatic, "g_cell_map_ptr");
   auto *gMapLen = new llvm::GlobalVariable(mod, i32Ty, false, llvm::GlobalValue::InternalLinkage,
                                            cI32(0), "g_cell_map_len");
+  auto *detMathArrTy = llvm::ArrayType::get(ptrTy, 13);
+  auto *gDetMathFns = new llvm::GlobalVariable(mod, detMathArrTy, false, llvm::GlobalValue::InternalLinkage,
+                                               llvm::ConstantAggregateZero::get(detMathArrTy), "g_det_math_fns");
 
   auto *fnMalloc = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {i64Ty}, false),
                                           llvm::Function::ExternalLinkage, "malloc", &mod);
@@ -218,6 +227,27 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
     markExported(fn, isWin64);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
     b.CreateStore(fn->getArg(0), gGlobalBaseOffset);
+    b.CreateRetVoid();
+  }
+
+  // tsfg_hot_bind_det_math(const void *const *fns) -> void
+  // Binds the 13 pure-software deterministic math C-ABI pointers in canonical index order:
+  // 0:sqrt, 1:sin, 2:cos, 3:tan, 4:asin, 5:acos, 6:atan, 7:atan2, 8:exp, 9:log, 10:pow, 11:cbrt, 12:hypot.
+  {
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(voidTy, {ptrTy}, false),
+                                      llvm::Function::ExternalLinkage, "tsfg_hot_bind_det_math", &mod);
+    markExported(fn, isWin64);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    auto *copyB = llvm::BasicBlock::Create(ctx, "copy", fn);
+    auto *zeroB = llvm::BasicBlock::Create(ctx, "zero", fn);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *fnsArg = fn->getArg(0);
+    b.CreateCondBr(b.CreateICmpNE(fnsArg, cNull()), copyB, zeroB);
+    b.SetInsertPoint(copyB);
+    b.CreateCall(fnMemcpy, {gDetMathFns, fnsArg, cI64(13ULL * 8ULL)});
+    b.CreateRetVoid();
+    b.SetInsertPoint(zeroB);
+    b.CreateMemSet(gDetMathFns, llvm::ConstantInt::get(i8Ty, 0), 13ULL * 8ULL, llvm::MaybeAlign(8));
     b.CreateRetVoid();
   }
 
@@ -514,6 +544,43 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
   emitForward("tsfg_rt_record_aot_frame", 99, voidTy, {ptrTy, ptrTy, i32Ty, i32Ty, ptrTy});
   emitForward("tsfg_rt_alloc_byte_array", 100, ptrTy, {ptrTy, i32Ty});
 
+  // Pure-software deterministic math forwarding thunks (bound via `tsfg_hot_bind_det_math`).
+  auto emitDetMathForward = [&](llvm::StringRef symName, uint32_t idx, bool binary) {
+    llvm::SmallVector<llvm::Type *, 2> ps;
+    ps.push_back(f64Ty);
+    if (binary) ps.push_back(f64Ty);
+    auto *ft = llvm::FunctionType::get(f64Ty, ps, false);
+    auto *fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, symName, &mod);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    auto *okB = llvm::BasicBlock::Create(ctx, "ok", fn);
+    auto *nullB = llvm::BasicBlock::Create(ctx, "null", fn);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *slotPtr = b.CreateInBoundsGEP(detMathArrTy, gDetMathFns, {cI64(0), cI64(idx)});
+    llvm::Value *fp = b.CreateLoad(ptrTy, slotPtr);
+    b.CreateCondBr(b.CreateICmpNE(fp, cNull()), okB, nullB);
+    b.SetInsertPoint(okB);
+    llvm::SmallVector<llvm::Value *, 2> args;
+    for (auto &a : fn->args()) args.push_back(&a);
+    auto *call = b.CreateCall(ft, fp, args);
+    call->setTailCall(true);
+    b.CreateRet(call);
+    b.SetInsertPoint(nullB);
+    b.CreateRet(b.CreateBitCast(cI64(0x7ff8000000000000ULL), f64Ty));
+  };
+  emitDetMathForward("tsfg_rt_det_sqrt_f64", 0, false);
+  emitDetMathForward("tsfg_rt_det_sin_f64", 1, false);
+  emitDetMathForward("tsfg_rt_det_cos_f64", 2, false);
+  emitDetMathForward("tsfg_rt_det_tan_f64", 3, false);
+  emitDetMathForward("tsfg_rt_det_asin_f64", 4, false);
+  emitDetMathForward("tsfg_rt_det_acos_f64", 5, false);
+  emitDetMathForward("tsfg_rt_det_atan_f64", 6, false);
+  emitDetMathForward("tsfg_rt_det_atan2_f64", 7, true);
+  emitDetMathForward("tsfg_rt_det_exp_f64", 8, false);
+  emitDetMathForward("tsfg_rt_det_log_f64", 9, false);
+  emitDetMathForward("tsfg_rt_det_pow_f64", 10, true);
+  emitDetMathForward("tsfg_rt_det_cbrt_f64", 11, false);
+  emitDetMathForward("tsfg_rt_det_hypot_f64", 12, true);
+
   // ABI-sensitive TsfgVal by-value / sret forwarding thunks:
   auto emitGlobalOffsetForward = [&](llvm::StringRef symName, uint32_t slotIdx, llvm::Type *retTy,
                                      llvm::ArrayRef<llvm::Type *> paramTys, unsigned slotArgIdx,
@@ -526,7 +593,9 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
     auto *nullB = llvm::BasicBlock::Create(ctx, "null", fn);
     llvm::IRBuilder<> b(entry);
     llvm::Value *api = b.CreateLoad(ptrTy, gHostApi);
-    b.CreateCondBr(b.CreateICmpNE(api, cNull()), okB, nullB);
+    llvm::Value *slotOk = b.CreateICmpULT(fn->getArg(slotArgIdx), cI32(65536));
+    llvm::Value *canRun = b.CreateAnd(b.CreateICmpNE(api, cNull()), slotOk);
+    b.CreateCondBr(canRun, okB, nullB);
     b.SetInsertPoint(okB);
     llvm::Value *fp = loadHostFn(b, api, slotIdx);
     llvm::Value *baseOff = b.CreateLoad(i32Ty, gGlobalBaseOffset);
@@ -687,6 +756,12 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
 
 bool emitNativeSharedLibShimObj(const HirProgram &prog, const AotEntryEmitOptions &opts,
                                 std::vector<uint8_t> &outObjBytes, std::string &errorOut) {
+  const uint64_t totalGlobals = computeTotalGlobals(prog);
+  if (totalGlobals > 65535ULL) {
+    errorOut = "[aot-shim-globals] module global slot count " + std::to_string(totalGlobals) +
+               " exceeds 16-bit limit (65535)";
+    return false;
+  }
   llvm::LLVMContext ctx;
   llvm::Module mod("tsfg-shared-lib-shim", ctx);
   llvm::Triple triple(opts.targetTriple.empty() ? "x86_64-pc-windows-msvc" : opts.targetTriple);

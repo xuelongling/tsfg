@@ -244,7 +244,7 @@ pub fn tryHandleLine(
         return true;
     }
     if (std.mem.eql(u8, req.op, "migrate_commit")) {
-        try handleMigrateCommit(allocator, eng, inst, bindings, req, out);
+        try handleMigrateCommit(allocator, io, eng, inst, bindings, req, out);
         return true;
     }
     if (std.mem.eql(u8, req.op, "migrate_rollback")) {
@@ -361,6 +361,18 @@ fn handlePatchBatchStage(
         return;
     };
 
+    if (req.modules == null) {
+        if (req.moduleCount) |mc| {
+            if (mc > 1) {
+                eng.hot.publish_lock.lock();
+                if (eng.hot.pending_batch) |pb| {
+                    if (pb.batch_id == batch_id) pb.module_count = mc;
+                }
+                eng.hot.publish_lock.unlock();
+            }
+        }
+    }
+
     if (req.autoCommit orelse false) {
         const cstats = hot_abi.commitEnginePendingHotReload(eng) catch |err| {
             try out.print(
@@ -372,7 +384,7 @@ fn handlePatchBatchStage(
         };
         try out.print(
             allocator,
-            "{{\"ok\":true,\"op\":\"patch_batch_stage\",\"txId\":{d},\"batchId\":{d},\"staged\":true,\"committed\":true,\"appliedCount\":{d},\"verifiedModules\":{d},\"totalBcVerifies\":{d},\"epochBefore\":{d},\"epochAfter\":{d},\"reclaimedDescriptors\":{d},\"unloadedDlls\":{d},\"staticEpoch\":{d}}}\n",
+            "{{\"ok\":true,\"op\":\"patch_batch_stage\",\"txId\":{d},\"batchId\":{d},\"staged\":true,\"committed\":true,\"appliedCount\":{d},\"verifiedModules\":{d},\"totalBcVerifies\":{d},\"epochBefore\":{d},\"epochAfter\":{d},\"ecsComponentsMigrated\":{d},\"reclaimedDescriptors\":{d},\"unloadedDlls\":{d},\"staticEpoch\":{d}}}\n",
             .{
                 tx_id,
                 batch_id,
@@ -381,6 +393,7 @@ fn handlePatchBatchStage(
                 eng.hot.total_bc_verifies,
                 cstats.epoch_before,
                 cstats.epoch_after,
+                cstats.ecs_components_migrated,
                 cstats.reclaimed_descriptors,
                 cstats.unloaded_dlls,
                 eng.hot.static_state.epoch,
@@ -481,7 +494,10 @@ fn handlePatchBatchNative(
     var tmeta_bytes: ?[]u8 = null;
     defer if (tmeta_bytes) |tb| allocator.free(tb);
     if (req.tmetaPath) |tp| {
-        tmeta_bytes = std.Io.Dir.cwd().readFileAlloc(io, tp, allocator, .limited(8 * 1024 * 1024)) catch null;
+        tmeta_bytes = std.Io.Dir.cwd().readFileAlloc(io, tp, allocator, .limited(8 * 1024 * 1024)) catch {
+            try out.print(allocator, "{{\"ok\":false,\"op\":\"patch_batch_native\",\"txId\":{d},\"error\":\"tmeta-read-failed\",\"appliedCount\":0,\"staticEpoch\":{d}}}\n", .{ tx_id, eng.hot.static_state.epoch });
+            return;
+        };
     }
 
     const batch_id = eng.hot.stageNativeDllBatch(
@@ -524,7 +540,7 @@ fn handlePatchBatchNative(
 
     try out.print(
         allocator,
-        "{{\"ok\":true,\"op\":\"patch_batch_native\",\"txId\":{d},\"batchId\":{d},\"staged\":true,\"committed\":true,\"appliedCount\":{d},\"tier\":\"patch_native\",\"totalNativeOpens\":{d},\"epochBefore\":{d},\"epochAfter\":{d},\"reclaimedDescriptors\":{d},\"unloadedDlls\":{d},\"staticEpoch\":{d}}}\n",
+        "{{\"ok\":true,\"op\":\"patch_batch_native\",\"txId\":{d},\"batchId\":{d},\"staged\":true,\"committed\":true,\"appliedCount\":{d},\"tier\":\"patch_native\",\"totalNativeOpens\":{d},\"epochBefore\":{d},\"epochAfter\":{d},\"ecsComponentsMigrated\":{d},\"reclaimedDescriptors\":{d},\"unloadedDlls\":{d},\"staticEpoch\":{d}}}\n",
         .{
             tx_id,
             batch_id,
@@ -532,6 +548,7 @@ fn handlePatchBatchNative(
             eng.hot.total_native_opens,
             cstats.epoch_before,
             cstats.epoch_after,
+            cstats.ecs_components_migrated,
             cstats.reclaimed_descriptors,
             cstats.unloaded_dlls,
             eng.hot.static_state.epoch,
@@ -613,6 +630,16 @@ fn handleMigrateStage(
     };
     defer allocator.free(p_bytes);
 
+    var tmeta_bytes: ?[]u8 = null;
+    defer if (tmeta_bytes) |tb| allocator.free(tb);
+    if (req.tmetaPath) |tp| {
+        tmeta_bytes = std.Io.Dir.cwd().readFileAlloc(io, tp, allocator, .limited(8 * 1024 * 1024)) catch {
+            _ = eng.hot.rollbackModuleReload() catch {};
+            try out.print(allocator, "{{\"ok\":false,\"error\":\"tmeta-read-failed\",\"staticEpoch\":{d}}}\n", .{eng.hot.static_state.epoch});
+            return;
+        };
+    }
+
     var preserve_list: std.ArrayListUnmanaged(hr.SlotCopyMapping) = .empty;
     defer preserve_list.deinit(allocator);
     if (req.preserveSlots) |ps| {
@@ -643,6 +670,23 @@ fn handleMigrateStage(
         try out.print(allocator, "{{\"ok\":false,\"error\":\"{s}\",\"staticEpoch\":{d}}}\n", .{ @errorName(err), eng.hot.static_state.epoch });
         return;
     };
+
+    if (tmeta_bytes) |tb| {
+        const owned_tm = eng.hot.allocator.dupe(u8, tb) catch {
+            _ = eng.hot.rollbackModuleReload() catch {};
+            try out.print(allocator, "{{\"ok\":false,\"error\":\"OutOfMemory\",\"staticEpoch\":{d}}}\n", .{eng.hot.static_state.epoch});
+            return;
+        };
+        eng.hot.publish_lock.lock();
+        if (eng.hot.active_tx) |*tx| {
+            if (tx.staged_tmeta_json) |old_tm| eng.hot.allocator.free(old_tm);
+            tx.staged_tmeta_json = owned_tm;
+        } else {
+            eng.hot.allocator.free(owned_tm);
+        }
+        eng.hot.publish_lock.unlock();
+    }
+
     const next_ep = if (eng.hot.active_tx) |tx| tx.to_epoch else eng.hot.static_state.epoch;
     try out.print(
         allocator,
@@ -653,12 +697,38 @@ fn handleMigrateStage(
 
 fn handleMigrateCommit(
     allocator: std.mem.Allocator,
+    io: std.Io,
     eng: *engine.TsfgEngine,
     inst: *engine.vm.VmInstance,
     bindings: *std.ArrayListUnmanaged(FunctionBinding),
     req: BatchServeReq,
     out: *std.ArrayListUnmanaged(u8),
 ) !void {
+    if (!hot_abi.isEngineQuiescent(eng)) {
+        try out.print(allocator, "{{\"ok\":false,\"error\":\"ExecutionBusy\",\"staticEpoch\":{d}}}\n", .{eng.hot.static_state.epoch});
+        return;
+    }
+    if (req.tmetaPath) |tp| {
+        const tm = std.Io.Dir.cwd().readFileAlloc(io, tp, eng.hot.allocator, .limited(8 * 1024 * 1024)) catch {
+            try out.print(allocator, "{{\"ok\":false,\"error\":\"tmeta-read-failed\",\"staticEpoch\":{d}}}\n", .{eng.hot.static_state.epoch});
+            return;
+        };
+        eng.hot.publish_lock.lock();
+        if (eng.hot.active_tx) |*tx| {
+            if (tx.staged_tmeta_json) |old_tm| eng.hot.allocator.free(old_tm);
+            tx.staged_tmeta_json = tm;
+        } else {
+            eng.hot.allocator.free(tm);
+        }
+        eng.hot.publish_lock.unlock();
+    }
+    if (eng.hot.ecs_migration_hook == null) {
+        eng.hot.setEcsMigrationHook(.{
+            .ctx = eng,
+            .migrate_fn = &hot_abi.defaultEngineEcsMigrateHook,
+        });
+    }
+
     const rec = eng.hot.commitVmModuleMigration() catch |err| {
         try out.print(allocator, "{{\"ok\":false,\"error\":\"{s}\",\"staticEpoch\":{d}}}\n", .{ @errorName(err), eng.hot.static_state.epoch });
         return;
@@ -683,12 +753,13 @@ fn handleMigrateCommit(
 
     try out.print(
         allocator,
-        "{{\"ok\":true,\"staticEpoch\":{d},\"staticSchemaHash\":\"{s}\",\"globalCount\":{d},\"functions\":{d},\"reclaimedDescriptors\":{d},\"unloadedDlls\":{d}}}\n",
+        "{{\"ok\":true,\"staticEpoch\":{d},\"staticSchemaHash\":\"{s}\",\"globalCount\":{d},\"functions\":{d},\"ecsComponentsMigrated\":{d},\"reclaimedDescriptors\":{d},\"unloadedDlls\":{d}}}\n",
         .{
             eng.hot.static_state.epoch,
             eng.hot.static_state.schema_hash,
             inst.globals.len,
             inst.mod.functions.len,
+            rec.ecs_components_migrated,
             rec.reclaimed_descriptors,
             rec.unloaded_dlls,
         },

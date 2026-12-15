@@ -477,21 +477,21 @@ test "S10 vcol_div_i32 (194): exact first-trap lane stepping at lanes 0, 3, 5, 7
     const SENTINEL: i32 = 0x5A5A5A5A;
     const trap_lanes = [_]usize{ 0, 3, 5, 7, 63 };
     for (trap_lanes) |k| {
-        for ([_]bool{ false, true }) |is_min_ov| {
+        // Case A: divide-by-zero traps at exact lane k (preserving 0..k-1, leaving k..63 untouched)
+        {
             var num: [64]i32 align(16) = undefined;
             var den: [64]i32 align(16) = undefined;
             for (0..64) |i| {
                 num[i] = @intCast((i + 1) * 100);
                 den[i] = 5;
             }
-            if (is_min_ov) {
-                num[k] = std.math.minInt(i32);
-                den[k] = -1;
-            } else {
-                den[k] = 0;
+            // Place a non-trapping INT32_MIN / -1 before the div-by-0 lane when possible
+            if (k >= 2) {
+                num[k - 2] = std.math.minInt(i32);
+                den[k - 2] = -1;
             }
+            den[k] = 0;
 
-            // 1. Direct 3-tier parity: Scalar vs SSE2-v4 vs AVX2-v8
             for ([_]SimdExecTier{ .scalar, .sse2_v4, .avx2_v8 }) |tier| {
                 var out: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
                 const cols = [_]types.EcsColSlice{
@@ -503,11 +503,13 @@ test "S10 vcol_div_i32 (194): exact first-trap lane stepping at lanes 0, 3, 5, 7
                 const dr = try dispatch_simd.execVcolDirectForTest(.vcol_div_i32, tier, &cctx, 0, 0, 1, 0, 2, 0, false, 0.0, 0, 0.0);
                 try std.testing.expect(dr.trapped);
                 try std.testing.expectEqual(k, dr.first_trap_row);
-                for (0..k) |r| try std.testing.expectEqual(@divTrunc(num[r], den[r]), out[r]);
+                for (0..k) |r| {
+                    const exp: i32 = if (num[r] == std.math.minInt(i32) and den[r] == -1) std.math.minInt(i32) else @divTrunc(num[r], den[r]);
+                    try std.testing.expectEqual(exp, out[r]);
+                }
                 for (k..64) |r| try std.testing.expectEqual(SENTINEL, out[r]);
             }
 
-            // 2. Full VM fused vs unfused parity (exact trap code, fuel_consumed == 1 + k + 1, instructions_executed)
             var out_f: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
             var out_u: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
             const cols_f = [_]types.EcsColSlice{
@@ -536,8 +538,67 @@ test "S10 vcol_div_i32 (194): exact first-trap lane stepping at lanes 0, 3, 5, 7
             try std.testing.expectEqual(@as(u32, 10), rf.source_start);
             try std.testing.expectEqual(@as(u32, 24), rf.source_end);
             try std.testing.expectEqualSlices(i32, &out_u, &out_f);
-            for (0..k) |r| try std.testing.expectEqual(@divTrunc(num[r], den[r]), out_f[r]);
+            for (0..k) |r| {
+                const exp: i32 = if (num[r] == std.math.minInt(i32) and den[r] == -1) std.math.minInt(i32) else @divTrunc(num[r], den[r]);
+                try std.testing.expectEqual(exp, out_f[r]);
+            }
             for (k..64) |r| try std.testing.expectEqual(SENTINEL, out_f[r]);
+        }
+
+        // Case B: INT32_MIN / -1 MUST NOT trap and MUST yield INT32_MIN (R01 parity with scalar div_i32)
+        {
+            var num: [64]i32 align(16) = undefined;
+            var den: [64]i32 align(16) = undefined;
+            for (0..64) |i| {
+                num[i] = @intCast((i + 1) * 100);
+                den[i] = 5;
+            }
+            num[k] = std.math.minInt(i32);
+            den[k] = -1;
+
+            for ([_]SimdExecTier{ .scalar, .sse2_v4, .avx2_v8 }) |tier| {
+                var out: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
+                const cols = [_]types.EcsColSlice{
+                    .{ .ptr = std.mem.sliceAsBytes(&out).ptr, .stride = 4, .row_count = 64, .writable = true, .field_kinds = &.{.i32} },
+                    .{ .ptr = std.mem.sliceAsBytes(&num).ptr, .stride = 4, .row_count = 64, .writable = false, .field_kinds = &.{.i32} },
+                    .{ .ptr = std.mem.sliceAsBytes(&den).ptr, .stride = 4, .row_count = 64, .writable = false, .field_kinds = &.{.i32} },
+                };
+                const cctx = types.EcsChunkContext{ .cols = &cols, .row_count = 64 };
+                const dr = try dispatch_simd.execVcolDirectForTest(.vcol_div_i32, tier, &cctx, 0, 0, 1, 0, 2, 0, false, 0.0, 0, 0.0);
+                try std.testing.expect(!dr.trapped);
+                for (0..64) |r| {
+                    const exp: i32 = if (r == k) std.math.minInt(i32) else @divTrunc(num[r], den[r]);
+                    try std.testing.expectEqual(exp, out[r]);
+                }
+            }
+
+            var out_f: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
+            var out_u: [64]i32 align(16) = [_]i32{SENTINEL} ** 64;
+            const cols_f = [_]types.EcsColSlice{
+                .{ .ptr = std.mem.sliceAsBytes(&out_f).ptr, .stride = 4, .row_count = 64, .writable = true, .field_kinds = &.{.i32} },
+                .{ .ptr = std.mem.sliceAsBytes(&num).ptr, .stride = 4, .row_count = 64, .writable = false, .field_kinds = &.{.i32} },
+                .{ .ptr = std.mem.sliceAsBytes(&den).ptr, .stride = 4, .row_count = 64, .writable = false, .field_kinds = &.{.i32} },
+            };
+            const cols_u = [_]types.EcsColSlice{
+                .{ .ptr = std.mem.sliceAsBytes(&out_u).ptr, .stride = 4, .row_count = 64, .writable = true, .field_kinds = &.{.i32} },
+                .{ .ptr = std.mem.sliceAsBytes(&num).ptr, .stride = 4, .row_count = 64, .writable = false, .field_kinds = &.{.i32} },
+                .{ .ptr = std.mem.sliceAsBytes(&den).ptr, .stride = 4, .row_count = 64, .writable = false, .field_kinds = &.{.i32} },
+            };
+            const ctx_f = types.EcsChunkContext{ .cols = &cols_f, .row_count = 64 };
+            const ctx_u = types.EcsChunkContext{ .cols = &cols_u, .row_count = 64 };
+            inst.clearEcsChunks();
+            const cf = try inst.registerEcsChunk(&ctx_f);
+            const cu = try inst.registerEcsChunk(&ctx_u);
+
+            const rf = inst.callFunction(fnId(2), &.{TypedVal.fromI32(@intCast(cf))}, .{ .use_superinstructions = true }, null);
+            const ru = inst.callFunction(fnId(2), &.{TypedVal.fromI32(@intCast(cu))}, .{ .use_superinstructions = false }, null);
+            try std.testing.expectEqual(OutcomeStatus.ok, rf.status);
+            try std.testing.expectEqual(OutcomeStatus.ok, ru.status);
+            try std.testing.expectEqual(@as(u64, 1 + 64 + 1), rf.fuel_consumed);
+            try std.testing.expectEqual(ru.fuel_consumed, rf.fuel_consumed);
+            try std.testing.expectEqual(ru.instructions_executed, rf.instructions_executed);
+            try std.testing.expectEqualSlices(i32, &out_u, &out_f);
+            try std.testing.expectEqual(std.math.minInt(i32), out_f[k]);
         }
     }
 }
@@ -891,4 +952,141 @@ test "S10 Benchmark: 100,000-entity DynamicChunk vcol_scale_add_f32 vs scalar ec
     const sca_ticks = @max(@as(i64, 1), t2 - t1);
     try std.testing.expect(sca_ticks > vec_ticks * 3);
     _ = isa_dispatch.activeIsa();
+}
+
+test "S10 Regression: sub-32-bit EcsColKind never aliases .i32 and field_idx >= 16 fails closed" {
+    const alloc = std.testing.allocator;
+
+    // 1. Sub-32-bit component (.bool, .i8, .u8, .i16, .u16) MUST trap r01-t-bounds on vcol_add_i32 without corrupting SoA/AoS
+    var w_sub = storage.DynamicEcsWorld.init(alloc);
+    defer w_sub.deinit();
+    const sub_c = try w_sub.registerComponentSchema("SmallFlags", &.{
+        .{ .name = "flag", .kind = .bool },
+        .{ .name = "s8", .kind = .i8 },
+        .{ .name = "u8v", .kind = .u8 },
+        .{ .name = "s16", .kind = .i16 },
+        .{ .name = "u16v", .kind = .u16 },
+    });
+    for (0..8) |_| _ = try w_sub.spawn(storage.DynamicEcsWorld.maskFor(sub_c));
+    const sub_ch = w_sub.archetypes.items[0].chunks.items[0];
+    var sub_bind = dispatch_simd.DynamicChunkBinding{};
+    const sub_ctx = try sub_bind.bind(sub_ch, &.{.{ .comp_id = sub_c, .writable = true }}, true);
+    for (0..5) |fi| {
+        try std.testing.expectError(
+            error.Bounds,
+            dispatch_simd.execVcolDirectForTest(.vcol_add_i32, .sse2_v4, sub_ctx, 0, fi, 0, fi, 0, fi, true, 0.0, 1, 0.0),
+        );
+    }
+
+    // 2. Component with 17 fields (> MAX_FIELDS = 16): field_idx == 16 MUST fail closed instead of bypassing field_kinds!
+    var w_wide = storage.DynamicEcsWorld.init(alloc);
+    defer w_wide.deinit();
+    const wide_specs = [_]storage.ComponentFieldInit{
+        .{ .name = "f0", .kind = .f32 },  .{ .name = "f1", .kind = .f32 },  .{ .name = "f2", .kind = .f32 },  .{ .name = "f3", .kind = .f32 },
+        .{ .name = "f4", .kind = .f32 },  .{ .name = "f5", .kind = .f32 },  .{ .name = "f6", .kind = .f32 },  .{ .name = "f7", .kind = .f32 },
+        .{ .name = "f8", .kind = .f32 },  .{ .name = "f9", .kind = .f32 },  .{ .name = "f10", .kind = .f32 }, .{ .name = "f11", .kind = .f32 },
+        .{ .name = "f12", .kind = .f32 }, .{ .name = "f13", .kind = .f32 }, .{ .name = "f14", .kind = .f32 }, .{ .name = "f15", .kind = .f32 },
+        .{ .name = "f16", .kind = .f32 },
+    };
+    const wide_c = try w_wide.registerComponentSchema("Wide17", &wide_specs);
+    for (0..8) |_| _ = try w_wide.spawn(storage.DynamicEcsWorld.maskFor(wide_c));
+    const wide_ch = w_wide.archetypes.items[0].chunks.items[0];
+    var wide_bind = dispatch_simd.DynamicChunkBinding{};
+    const wide_ctx = try wide_bind.bind(wide_ch, &.{.{ .comp_id = wide_c, .writable = true }}, false);
+    try std.testing.expectEqual(@as(usize, dispatch_simd.DynamicChunkBinding.MAX_FIELDS), wide_ctx.cols[0].soa_field_buffers.len);
+    try std.testing.expectError(
+        error.Bounds,
+        dispatch_simd.execVcolDirectForTest(.vcol_add_f64, .sse2_v4, wide_ctx, 0, 16, 0, 16, 0, 16, true, 0.0, 0, 1.0),
+    );
+}
+
+test "S10 Regression: defer_fuel verifier rejects dangling/cross-block chains and borrow-conflict debits exact header fuel" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    // 1. Verifier MUST reject dangling defer_fuel == true before ret
+    const dangling_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .vcol_add_f32, .dst = bc.packVcolDst(0, 0, true), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 0, 1, 0) },
+        .{ .op = .ret, .a = 0xFFFF },
+    };
+    const bad1 = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xE1} ** 32,
+        .abi_hash = [_]u8{0xE2} ** 32,
+        .static_schema_hash = [_]u8{0xE3} ** 32,
+        .functions = &.{.{ .function_id = fnId(60), .param_count = 1, .reg_count = 2, .ops = &dangling_ops }},
+    });
+    defer alloc.free(bad1);
+    try std.testing.expectError(error.InvalidOpcode, bc.verifyAndPredecode(alloc, bad1, null));
+
+    // 2. Verifier MUST reject defer_fuel == true followed by different chunk reg
+    const mismatch_chunk_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .vcol_add_f32, .dst = bc.packVcolDst(0, 0, true), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 0, 1, 0) },
+        .{ .op = .vcol_add_f32, .dst = bc.packVcolDst(0, 1, false), .a = 1, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 1, 1, 1) },
+        .{ .op = .ret, .a = 0xFFFF },
+    };
+    const bad2 = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xE1} ** 32,
+        .abi_hash = [_]u8{0xE2} ** 32,
+        .static_schema_hash = [_]u8{0xE3} ** 32,
+        .functions = &.{.{ .function_id = fnId(61), .param_count = 2, .reg_count = 3, .ops = &mismatch_chunk_ops }},
+    });
+    defer alloc.free(bad2);
+    try std.testing.expectError(error.InvalidOpcode, bc.verifyAndPredecode(alloc, bad2, null));
+
+    // 3. Verifier MUST reject defer_fuel == true separated from terminator by a branch target
+    const split_bb_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .cond_br, .a = 1, .imm32 = 3 }, // makes pc 3 a branch target!
+        .{ .op = .vcol_add_f32, .dst = bc.packVcolDst(0, 0, true), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 0, 1, 0) },
+        .{ .op = .vcol_add_f32, .dst = bc.packVcolDst(0, 1, false), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 1, 1, 1) },
+        .{ .op = .ret, .a = 0xFFFF },
+    };
+    const bad3 = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xE1} ** 32,
+        .abi_hash = [_]u8{0xE2} ** 32,
+        .static_schema_hash = [_]u8{0xE3} ** 32,
+        .functions = &.{.{ .function_id = fnId(62), .param_count = 2, .reg_count = 3, .ops = &split_bb_ops }},
+    });
+    defer alloc.free(bad3);
+    try std.testing.expectError(error.InvalidOpcode, bc.verifyAndPredecode(alloc, bad3, null));
+
+    // 4. Read-only column write on defer_fuel == true debits exact 1 loop-header fuel (total fuel_consumed == 2)
+    const valid_ro_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .vcol_add_f32, .dst = bc.packVcolDst(0, 0, true), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 0, 1, 0) },
+        .{ .op = .vcol_add_f32, .dst = bc.packVcolDst(0, 1, false), .a = 0, .b = 0xFFFF, .imm32 = bc.packVcolSrc(0, 1, 1, 1) },
+        .{ .op = .ret, .a = 0xFFFF },
+    };
+    const ok_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xE4} ** 32,
+        .abi_hash = [_]u8{0xE5} ** 32,
+        .static_schema_hash = [_]u8{0xE6} ** 32,
+        .functions = &.{.{ .function_id = fnId(63), .param_count = 1, .reg_count = 2, .ops = &valid_ro_ops }},
+    });
+    defer alloc.free(ok_bytes);
+    var ok_mod = try bc.verifyAndPredecode(alloc, ok_bytes, null);
+    defer ok_mod.deinit();
+
+    var f0: [8]f32 align(16) = .{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var f1: [8]f32 align(16) = .{ 1, 1, 1, 1, 1, 1, 1, 1 };
+    const fbs = [_][]align(16) u8{ std.mem.sliceAsBytes(&f0), std.mem.sliceAsBytes(&f1) };
+    const cols = [_]types.EcsColSlice{
+        .{ .ptr = fbs[0].ptr, .stride = 8, .row_count = 8, .writable = false, .field_kinds = &.{ .f32, .f32 }, .soa_field_buffers = &fbs },
+        .{ .ptr = fbs[0].ptr, .stride = 8, .row_count = 8, .writable = false, .field_kinds = &.{ .f32, .f32 }, .soa_field_buffers = &fbs },
+    };
+    const cctx = types.EcsChunkContext{ .cols = &cols, .row_count = 8 };
+    const inst = try VmInstance.create(rt, &ok_mod, &rt.capabilities, .{});
+    defer inst.destroy();
+    const cid = try inst.registerEcsChunk(&cctx);
+    const res = inst.callFunction(fnId(63), &.{TypedVal.fromI32(@intCast(cid))}, .{}, null);
+    try std.testing.expectEqual(OutcomeStatus.trap, res.status);
+    try std.testing.expectEqualStrings("r01-t-borrow-conflict", res.code);
+    try std.testing.expectEqual(@as(u64, 2), res.fuel_consumed);
 }

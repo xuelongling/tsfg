@@ -432,8 +432,8 @@ MlirModuleBuilder::MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &
       isWin64(o.targetTriple.find("linux") == std::string::npos) {
   totalGlobals = static_cast<uint32_t>(prog.globals.size());
   for (const auto &g : prog.globals) {
-    if (static_cast<uint32_t>(g.slotIndex + 1) > totalGlobals) {
-      totalGlobals = static_cast<uint32_t>(g.slotIndex + 1);
+    if (g.slotIndex >= 0 && static_cast<uint32_t>(g.slotIndex) + 1u > totalGlobals) {
+      totalGlobals = static_cast<uint32_t>(g.slotIndex) + 1u;
     }
   }
   for (const auto &td : prog.types) {

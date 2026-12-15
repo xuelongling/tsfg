@@ -578,3 +578,74 @@ test "S6 applyTmetaSchemaMigrations drives live dual-layer SoA+AoS migration dir
     try std.testing.expectError(error.IncompatibleFieldType, schema_mig.applyTmetaSchemaMigrations(&world, allocator, tmeta_bad));
     try std.testing.expectEqualSlices(u8, &digest_v2, &ecs.computeWorldStateDigest(&world));
 }
+
+test "S6 regressions: merge types+components, removed live component, strict layout ints, lossless u64/i64 defaults, col write lock & deserialize stride cap" {
+    const allocator = std.testing.allocator;
+    var world = DynamicEcsWorld.init(allocator);
+    defer world.deinit();
+
+    const stats_id = try world.registerComponentSchema("Stats", &.{
+        .{ .name = "hp", .kind = .i32 },
+    });
+    const extra_id = try world.registerComponentSchema("Extra", &.{
+        .{ .name = "flag", .kind = .bool },
+    });
+    const h = try world.spawn(DynamicEcsWorld.maskFor(stats_id) | DynamicEcsWorld.maskFor(extra_id));
+    try world.setFieldI32(h, stats_id, 0, 77);
+    try world.setFieldBool(h, extra_id, 0, true);
+
+    // 1. Non-empty `types` containing a non-component `value` struct MUST NOT hide `components`!
+    // Also exercises lossless `u64::MAX` decimal string default and `INT64_MIN` default!
+    const tmeta_merged =
+        \\{"types":[{"name":"Vec2Val","kind":"value","isComponent":false,"fields":[{"name":"x","type":"f32"}]},{"name":"Extra","kind":"component","isComponent":true,"fields":[{"name":"flag","type":"bool"}]}],"components":[{"name":"Stats","fields":[{"name":"hp","type":"i32"},{"name":"bigU64","type":"u64","defaultVal":"18446744073709551615"},{"name":"minI64","type":"i64","defaultVal":-9223372036854775808}]}]}
+    ;
+    const st = try schema_mig.applyTmetaSchemaMigrations(&world, allocator, tmeta_merged);
+    try std.testing.expectEqual(@as(usize, 1), st.components_migrated);
+    try std.testing.expectEqual(@as(i32, 77), try world.getFieldI32(h, stats_id, 0));
+    try std.testing.expectEqual(std.math.maxInt(u64), try world.getFieldU64(h, stats_id, 1));
+    try std.testing.expectEqual(std.math.minInt(i64), try world.getFieldI64(h, stats_id, 2));
+    // Verify write locks were cleanly released after commit
+    const col = world.archetypes.items[0].chunks.items[0].findColumn(stats_id).?;
+    try std.testing.expect(!col.isBorrowed());
+
+    // 2. Active reader borrow blocks migration fail-closed (via canonical `col.acquireWrite()`)
+    try col.acquireRead();
+    defer col.releaseRead();
+    try std.testing.expectError(error.ActiveChunkBorrow, schema_mig.migrateComponentInPlace(&world, stats_id, &.{
+        .{ .name = "hp", .kind = .i64 },
+        .{ .name = "bigU64", .kind = .u64 },
+        .{ .name = "minI64", .kind = .i64 },
+    }));
+
+    // 3. Disappearing live registered component (`Extra` omitted) MUST fail closed!
+    const tmeta_missing =
+        \\{"components":[{"name":"Stats","fields":[{"name":"hp","type":"i32"}]}]}
+    ;
+    try std.testing.expectError(error.UnknownComponent, schema_mig.applyTmetaSchemaMigrations(&world, allocator, tmeta_missing));
+
+    // 4. Negative / float layout values in `.tmeta` MUST fail closed (`error.MalformedMetadata`)!
+    const tmeta_neg_off =
+        \\{"components":[{"name":"Stats","fields":[{"name":"hp","type":"i32","offset":-4}]},{"name":"Extra","fields":[{"name":"flag","type":"bool"}]}]}
+    ;
+    const tmeta_float_stride =
+        \\{"components":[{"name":"Stats","stride":12.5,"fields":[{"name":"hp","type":"i32"}]},{"name":"Extra","fields":[{"name":"flag","type":"bool"}]}]}
+    ;
+    try std.testing.expectError(error.MalformedMetadata, schema_mig.applyTmetaSchemaMigrations(&world, allocator, tmeta_neg_off));
+    try std.testing.expectError(error.MalformedMetadata, schema_mig.applyTmetaSchemaMigrations(&world, allocator, tmeta_float_stride));
+
+    // 5. `DynamicEcsWorld.deserialize` rejects raw component with `stride > 65536`!
+    var raw_world = DynamicEcsWorld.init(allocator);
+    defer raw_world.deinit();
+    _ = try raw_world.registerComponent("Blob", 16, 4);
+    const snap = try raw_world.serialize(allocator);
+    defer allocator.free(snap);
+    // Patch stride (right after header(48) + schema_count(4) + id(4) + nlen(4) + "Blob"(4) = offset 64)
+    const bad_snap = try allocator.dupe(u8, snap);
+    defer allocator.free(bad_snap);
+    std.mem.writeInt(u32, bad_snap[64..68], 65537, .little);
+    var bad_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bad_snap[48..], &bad_digest, .{});
+    @memcpy(bad_snap[16..48], &bad_digest);
+    try std.testing.expectError(error.CorruptSnapshot, DynamicEcsWorld.deserialize(allocator, bad_snap));
+}
+

@@ -175,6 +175,7 @@ pub fn build(b: *std.Build) void {
         "hot-reload/batch-publish.zig",
         "hot-reload/serve-rpc.zig",
         "hot-reload/tpak-loader.zig",
+        "hot-reload/tpak-wire.zig",
     };
     for (registered_runtime_sources) |rel| {
         _ = b.path(rel);

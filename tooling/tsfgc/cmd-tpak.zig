@@ -73,18 +73,18 @@ pub fn loadKeyPairFromBytes(raw: []const u8) !Ed25519.KeyPair {
 pub fn loadPublicKeyFromSpec(allocator: std.mem.Allocator, io: std.Io, spec: []const u8) ![32]u8 {
     // Allow inline 64-char hex public key directly on CLI or file path containing raw 32B / 64-hex text
     if (parseHex32(spec)) |pk| {
-        _ = try Ed25519.PublicKey.fromBytes(pk);
+        _ = try tpak.validatePublicKeyBytes(pk);
         return pk;
     } else |_| {}
     const bytes = try ju.readFileAlloc(allocator, io, spec, 4096);
     defer allocator.free(bytes);
     if (bytes.len == 32) {
         const pk: [32]u8 = bytes[0..32].*;
-        _ = try Ed25519.PublicKey.fromBytes(pk);
+        _ = try tpak.validatePublicKeyBytes(pk);
         return pk;
     }
     const pk = try parseHex32(bytes);
-    _ = try Ed25519.PublicKey.fromBytes(pk);
+    _ = try tpak.validatePublicKeyBytes(pk);
     return pk;
 }
 
@@ -115,6 +115,28 @@ fn parseSlotMapEntries(allocator: std.mem.Allocator, raw: []const u8, out: *std.
         const fid = if (fid_s) |fs| try std.fmt.parseInt(u32, fs, 10) else slot_id;
         try out.append(allocator, .{ .fn_name = fname, .slot_id = slot_id, .function_id = fid });
     }
+}
+
+fn writePrivateKeyFile(io: std.Io, path: []const u8, data: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        if (parent.len > 0) std.Io.Dir.cwd().createDirPath(io, parent) catch {};
+    }
+    const perm: std.Io.File.Permissions = if (@hasDecl(std.Io.File.Permissions, "fromMode"))
+        std.Io.File.Permissions.fromMode(0o600)
+    else
+        .default_file;
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .permissions = perm });
+    defer file.close(io);
+    try file.writeStreamingAll(io, data);
+    if (@hasDecl(std.Io.File.Permissions, "fromMode")) {
+        file.setPermissions(io, perm) catch {};
+    }
+}
+
+fn isSlotIdReserved(entries_slice: []const tpak.TpakBuildEntry, slot_maps_slice: []const SlotMapSpec, id: u32) bool {
+    for (slot_maps_slice) |sm| if (sm.slot_id == id or sm.function_id == id) return true;
+    for (entries_slice) |e| if (e.slot_id == id or e.function_id == id) return true;
+    return false;
 }
 
 fn isHelp(a: []const u8) bool {
@@ -238,7 +260,7 @@ pub fn runKeygenArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv: [
     if (out_priv) |pp| {
         const line = try std.fmt.allocPrint(allocator, "{s}\n", .{priv_hex});
         defer allocator.free(line);
-        try ju.writeFileBytes(io, pp, line);
+        try writePrivateKeyFile(io, pp, line);
     }
     if (out_pub) |pubp| {
         const line = try std.fmt.allocPrint(allocator, "{s}\n", .{pub_hex});
@@ -406,8 +428,8 @@ pub fn runPackPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv
         for (mod_ptr.functions, 0..) |f, fi| {
             if (!f.is_exported) continue;
             const fname = if (f.name.len > 0) f.name else "entry";
-            var slot_id: u32 = next_auto_slot;
-            var fid: u32 = next_auto_slot;
+            var slot_id: u32 = 0;
+            var fid: u32 = 0;
             var matched_explicit = false;
             for (slot_maps.items) |sm| {
                 if (std.mem.eql(u8, sm.fn_name, fname)) {
@@ -417,7 +439,12 @@ pub fn runPackPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv
                     break;
                 }
             }
-            if (!matched_explicit) next_auto_slot += 1;
+            if (!matched_explicit) {
+                while (isSlotIdReserved(entries.items, slot_maps.items, next_auto_slot)) : (next_auto_slot += 1) {}
+                slot_id = next_auto_slot;
+                fid = next_auto_slot;
+                next_auto_slot += 1;
+            }
             try entries.append(allocator, .{
                 .slot_id = slot_id,
                 .function_id = fid,
@@ -449,13 +476,13 @@ pub fn runPackPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv
     };
     defer allocator.free(tpak_bytes);
 
-    try ju.writeFileBytes(io, dst_path, tpak_bytes);
-
-    // Re-parse with `verifyStrict` to emit canonical manifest digest summary
+    // Self-verify with `verifyStrict` BEFORE writing `dst_path` so failed builds never leave corrupt artifacts on disk.
     var check = tpak.verifyAndParseTpak(allocator, tpak_bytes, kp.public_key.toBytes(), base_hash, 0) catch |err| {
         return writeJsonErr(allocator, sink, "pack-patch", @errorName(err), dst_path);
     };
     defer check.deinit(allocator);
+
+    try ju.writeFileBytes(io, dst_path, tpak_bytes);
 
     const content_hex = std.fmt.bytesToHex(check.content_sha256, .lower);
     const base_hex = std.fmt.bytesToHex(check.base_build_hash, .lower);
@@ -562,7 +589,14 @@ pub fn runVerifyPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, ar
                 return writeJsonErr(allocator, sink, "verify-patch", "BytecodeVerifyFailed", ent.fn_name);
             };
             defer vmod.deinit();
-            if (ent.patch_fn_idx >= vmod.functions.len or vmod.functions[ent.patch_fn_idx].param_count != ent.param_count) {
+            if (ent.patch_fn_idx >= vmod.functions.len) {
+                return writeJsonErr(allocator, sink, "verify-patch", "SlotBindingMismatch", ent.fn_name);
+            }
+            const vfn = &vmod.functions[ent.patch_fn_idx];
+            if (vfn.param_count != ent.param_count or
+                !std.mem.eql(u8, &vfn.sig_hash, &ent.sig_sha256) or
+                ent.sig_hash != tpak.sigHash64FromDigest(ent.sig_sha256))
+            {
                 return writeJsonErr(allocator, sink, "verify-patch", "SlotBindingMismatch", ent.fn_name);
             }
         }
@@ -716,3 +750,115 @@ test "S12 CLI cmd-tpak: keygen -> pack-patch -> verify-patch -> tamper / downgra
     }));
     try std.testing.expect(std.mem.indexOf(u8, cap_err.items, "InvalidSignature") != null);
 }
+
+test "S12 CLI cmd-tpak regressions: --slot-map auto-slot skip, verify-patch sig_hash check, and 0600 key mode" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+
+    var cap_out: std.ArrayListUnmanaged(u8) = .empty;
+    defer cap_out.deinit(alloc);
+    var cap_err: std.ArrayListUnmanaged(u8) = .empty;
+    defer cap_err.deinit(alloc);
+    const sink = OutputSink{ .io = io, .stdout_capture = &cap_out, .stderr_capture = &cap_err };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_abs = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(tmp_abs);
+
+    const priv_path = try std.fs.path.join(alloc, &.{ tmp_abs, "priv.key" });
+    defer alloc.free(priv_path);
+    const pub_path = try std.fs.path.join(alloc, &.{ tmp_abs, "pub.key" });
+    defer alloc.free(pub_path);
+    const tbc_path = try std.fs.path.join(alloc, &.{ tmp_abs, "multi.tbc" });
+    defer alloc.free(tbc_path);
+    const tpak_path = try std.fs.path.join(alloc, &.{ tmp_abs, "multi.tpak" });
+    defer alloc.free(tpak_path);
+    const bad_sig_path = try std.fs.path.join(alloc, &.{ tmp_abs, "bad_sig.tpak" });
+    defer alloc.free(bad_sig_path);
+
+    const seed_hex = "1112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f30";
+    try std.testing.expectEqual(@as(u8, 0), try runKeygenArgsSink(alloc, sink, &.{
+        "--seed", seed_hex, "--out-priv", priv_path, "--out-pub", pub_path, "--json",
+    }));
+    if (@hasDecl(std.Io.File.Permissions, "toMode")) {
+        const st = try std.Io.Dir.cwd().statFile(io, priv_path, .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+    }
+
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .ret, .a = 0 },
+    };
+    // Unmapped export `alpha` precedes explicitly mapped `beta:0:0`: `alpha` must skip slot 0 -> slot 1!
+    const fns = [_]bc.RawFnSpec{
+        .{
+            .function_id = [_]u8{0x01} ** 32,
+            .param_count = 1,
+            .reg_count = 2,
+            .is_exported = true,
+            .name = "alpha",
+            .sig_hash = [_]u8{0xa1} ** 32,
+            .ops = &ops,
+        },
+        .{
+            .function_id = [_]u8{0x02} ** 32,
+            .param_count = 1,
+            .reg_count = 2,
+            .is_exported = true,
+            .name = "beta",
+            .sig_hash = [_]u8{0xb2} ** 32,
+            .ops = &ops,
+        },
+    };
+    const raw_tbc = try bc.encodeModule(alloc, .{
+        .module_id = [_]u8{0x33} ** 32,
+        .abi_hash = [_]u8{0x44} ** 32,
+        .static_schema_hash = [_]u8{0} ** 32,
+        .functions = &fns,
+        .force_v3 = true,
+    });
+    defer alloc.free(raw_tbc);
+    try ju.writeFileBytes(io, tbc_path, raw_tbc);
+
+    cap_out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try runPackPatchArgsSink(alloc, sink, &.{
+        tbc_path, "--signing-key", priv_path, "--epoch", "1", "--slot-map", "beta:0:0", "-o", tpak_path, "--json",
+    }));
+    cap_out.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 0), try runVerifyPatchArgsSink(alloc, sink, &.{
+        tpak_path, "--public-key", pub_path, "--json",
+    }));
+    try std.testing.expect(std.mem.indexOf(u8, cap_out.items, "\"fn\":\"alpha\",\"slotId\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cap_out.items, "\"fn\":\"beta\",\"slotId\":0") != null);
+
+    // Craft a validly signed `.tpak` whose manifest sig_sha256 disagrees with vfn.sig_hash -> verify-patch rejects!
+    const key_raw = try ju.readFileAlloc(alloc, io, priv_path, 4096);
+    defer alloc.free(key_raw);
+    const kp = try loadKeyPairFromBytes(key_raw);
+    const wrong_sig = [_]u8{0xff} ** 32;
+    const bad_entries = [_]tpak.TpakBuildEntry{.{
+        .slot_id = 0,
+        .function_id = 0,
+        .patch_fn_idx = 0,
+        .param_count = 1,
+        .sig_hash = tpak.sigHash64FromDigest(wrong_sig),
+        .sig_sha256 = wrong_sig,
+        .module_name = "multi.tbc",
+        .fn_name = "alpha",
+        .bytecode_bytes = raw_tbc,
+    }};
+    const bad_tpak = try tpak.encodeTpakAlloc(alloc, .{
+        .patch_epoch = 2,
+        .entries = &bad_entries,
+    }, kp);
+    defer alloc.free(bad_tpak);
+    try ju.writeFileBytes(io, bad_sig_path, bad_tpak);
+
+    cap_err.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(u8, 2), try runVerifyPatchArgsSink(alloc, sink, &.{
+        bad_sig_path, "--public-key", pub_path, "--json",
+    }));
+    try std.testing.expect(std.mem.indexOf(u8, cap_err.items, "SlotBindingMismatch") != null);
+}
+

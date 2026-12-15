@@ -552,8 +552,14 @@ pub fn execObjectOp(
                 return .{ .ret = TypedVal.undef() };
             }
             const field_off: usize = if (field_idx < col.field_offsets.len) col.field_offsets[field_idx] else field_idx * 4;
+            if (col.field_kinds.len > 0 and field_idx >= col.field_kinds.len) {
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                return .{ .ret = TypedVal.undef() };
+            }
             const kind: EcsColKind = if (field_idx < col.field_kinds.len) col.field_kinds[field_idx] else .f32;
             const elem_size: usize = switch (kind) {
+                .bool, .i8, .u8 => 1,
+                .i16, .u16 => 2,
                 .f32, .i32, .u32 => 4,
                 .f64, .i64, .u64 => 8,
             };
@@ -574,6 +580,11 @@ pub fn execObjectOp(
                 break :blk col.ptr + row_u * col.stride + field_off;
             };
             switch (kind) {
+                .bool => frame.writeBool(ins.dst, src_ptr[0] != 0),
+                .i8 => frame.writeI32(ins.dst, @as(i32, @as(i8, @bitCast(src_ptr[0])))),
+                .u8 => frame.writeU32(ins.dst, src_ptr[0]),
+                .i16 => frame.writeI32(ins.dst, @as(i32, std.mem.readInt(i16, src_ptr[0..2], .little))),
+                .u16 => frame.writeU32(ins.dst, std.mem.readInt(u16, src_ptr[0..2], .little)),
                 .f32 => frame.writeF32Bits(ins.dst, std.mem.readInt(u32, src_ptr[0..4], .little)),
                 .i32 => frame.writeI32(ins.dst, std.mem.readInt(i32, src_ptr[0..4], .little)),
                 .u32 => frame.writeU32(ins.dst, std.mem.readInt(u32, src_ptr[0..4], .little)),
@@ -607,8 +618,14 @@ pub fn execObjectOp(
                 return .{ .ret = TypedVal.undef() };
             }
             const field_off: usize = if (field_idx < col.field_offsets.len) col.field_offsets[field_idx] else field_idx * 4;
+            if (col.field_kinds.len > 0 and field_idx >= col.field_kinds.len) {
+                self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+                return .{ .ret = TypedVal.undef() };
+            }
             const kind: EcsColKind = if (field_idx < col.field_kinds.len) col.field_kinds[field_idx] else .f32;
             const elem_size: usize = switch (kind) {
+                .bool, .i8, .u8 => 1,
+                .i16, .u16 => 2,
                 .f32, .i32, .u32 => 4,
                 .f64, .i64, .u64 => 8,
             };
@@ -630,6 +647,11 @@ pub fn execObjectOp(
                 break :blk col.ptr + row_u * col.stride + field_off;
             };
             switch (kind) {
+                .bool => dst_ptr[0] = if (frame.readRaw(ins.dst) != 0) 1 else 0,
+                .i8 => dst_ptr[0] = @truncate(frame.readRaw(ins.dst)),
+                .u8 => dst_ptr[0] = @truncate(frame.readRaw(ins.dst)),
+                .i16 => std.mem.writeInt(i16, dst_ptr[0..2], @truncate(frame.readI32(ins.dst)), .little),
+                .u16 => std.mem.writeInt(u16, dst_ptr[0..2], @truncate(frame.readU32(ins.dst)), .little),
                 .f32 => std.mem.writeInt(u32, dst_ptr[0..4], @truncate(frame.readRaw(ins.dst)), .little),
                 .i32 => std.mem.writeInt(i32, dst_ptr[0..4], frame.readI32(ins.dst), .little),
                 .u32 => std.mem.writeInt(u32, dst_ptr[0..4], frame.readU32(ins.dst), .little),

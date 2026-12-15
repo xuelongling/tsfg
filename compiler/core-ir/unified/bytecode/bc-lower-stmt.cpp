@@ -481,11 +481,14 @@ void FnCompiler::compileStmt(const HirStmt &s) {
   if (s.kind == "if") {
     uint16_t condMark = nextReg;
     size_t spanCnt = spanScopes.back().size();
+    size_t bvCnt = byteViewScopes.back().size();
     uint16_t c = compileExpr(s.cond.get());
     uint16_t notC = allocScalarReg();
     emit(OP_BOOL_NOT, notC, c, 0, 0, sp);
     size_t brElse = emit(OP_COND_BR, 0, notC, 0, 0, sp);
-    if (spanScopes.back().size() == spanCnt) rewindTempRegs(condMark);
+    if (spanScopes.back().size() == spanCnt && byteViewScopes.back().size() == bvCnt) {
+      rewindTempRegs(condMark);
+    }
     uint16_t thenMark = nextReg;
     pushScope();
     FnCompiler::compileStmts(s.thenStmts);

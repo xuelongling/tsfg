@@ -4,7 +4,7 @@
 
 本目录是 tsfg 多仓工作区（`tcfg`、`typescript`、`.agents`）所有工程专项方案、分阶段执行单与实时进度的唯一 Git 版本化真源。
 
-依据 [ADR-0001](../adr/0001-single-first-party-repository.md)，`tcfg` 是唯一自研主产品仓，且 `docs/**` 已被 `eng/build-entry-native-identity.mjs` 排除出 `Build Input Set`，同时 `eng/build-windows-sdk.mjs` 仅打包 `docs/sdk/*`。因此在本目录维护方案与进度具有零重编开销、零 SDK 发版泄漏，并享有完整 Git 历史与远端备份。
+依据 [ADR-0001](../adr/0001-single-first-party-repository.md)，`tcfg` 是唯一自研主产品仓，且 `docs/**` 已被 `tests/r00/build-entry-native-identity.mjs` 排除出 `Build Input Set`，同时 `eng/build-windows-sdk.mjs` 仅打包 `docs/sdk/*`。因此在本目录维护方案与进度具有零重编开销、零 SDK 发版泄漏，并享有完整 Git 历史与远端备份。
 
 ## 目录结构
 

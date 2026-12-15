@@ -195,11 +195,15 @@ void MlirModuleBuilder::emitBootstrapAndExportWrappers() {
         const auto &hf = prog.functions[i];
         auto it = fnSymById.find(hf.id);
         if (it == fnSymById.end()) continue;
+        const std::string &regSym =
+            (patchRedirectPlan.enabled && patchRedirectPlan.stubSymByFnIdx.count(fidx))
+                ? patchRedirectPlan.stubSymByFnIdx.at(fidx)
+                : it->second;
         auto *caseBlk = new mlir::Block();
         getFn.getBody().push_back(caseBlk);
         b.setInsertionPointToStart(caseBlk);
         auto fnAddrOp = TsfgFnAddrOp::create(b, loc, mlir::TypeRange{ptrTy}, mlir::ValueRange{});
-        fnAddrOp->setAttr("target_sym", b.getStringAttr(it->second));
+        fnAddrOp->setAttr("target_sym", b.getStringAttr(regSym));
         mlir::func::ReturnOp::create(b, loc, mlir::ValueRange{fnAddrOp->getResult(0)});
         caseVals.push_back(static_cast<int32_t>(i));
         caseBlks.push_back(caseBlk);
@@ -250,6 +254,11 @@ void MlirModuleBuilder::lowerTsfgDomainOps() {
 }
 
 bool MlirModuleBuilder::run(AotEmitResult &out) {
+  if (totalGlobals > 65535u) {
+    error = "[unified-aot-globals] module global slot count " + std::to_string(totalGlobals) +
+            " exceeds 16-bit limit (65535)";
+    return false;
+  }
   if (!computeEmitFnMask()) return false;
   escapedFnIndices = computeEscapedFnIndices(prog);
   patchRedirectPlan = buildPatchRedirectPlan(prog, opts, emitFnMask, vmTierFnMask, isPartialEmit, fnSymById);
@@ -508,7 +517,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   if (!emitDualIsaEcsSoaKernels(prog, opts, *llvmMod, loopReport.ecsKernels, error)) {
     return false;
   }
-  annotateProvenNoAliasMetadata(prog, *llvmMod, loopReport);
+  annotateProvenNoAliasMetadata(prog, *llvmMod, pureScalarNoGcMask, loopReport);
   if (!runStrictLoopSimdOptPipeline(*llvmMod, *tm, opts, loopReport, error)) {
     return false;
   }

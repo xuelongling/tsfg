@@ -154,6 +154,8 @@ const ServeReq = struct {
     debugStep: ?bool = null,
 };
 
+const MAX_SERVE_LINE_BYTES: usize = 16 * 1024 * 1024;
+
 fn readNextLine(reader: anytype, allocator: std.mem.Allocator, line_buf: *std.ArrayListUnmanaged(u8)) !bool {
     while (true) {
         line_buf.clearRetainingCapacity();
@@ -165,6 +167,7 @@ fn readNextLine(reader: anytype, allocator: std.mem.Allocator, line_buf: *std.Ar
             saw_any = true;
             if (byte_slice[0] == '\n') break;
             if (byte_slice[0] != '\r') {
+                if (line_buf.items.len >= MAX_SERVE_LINE_BYTES) return error.LineTooLong;
                 try line_buf.append(allocator, byte_slice[0]);
             }
         }

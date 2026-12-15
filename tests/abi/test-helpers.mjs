@@ -155,17 +155,27 @@ let validatorBuilt = null;
 export async function ensureR04ValidatorExe() {
   if (validatorBuilt && existsSync(validatorBuilt)) return validatorBuilt;
   await mkdir(BUILD_DIR, { recursive: true });
-  const exe = path.join(BUILD_DIR, 'tsfg-r04-validator.exe');
+  const isWin = process.platform === 'win32';
+  const ext = isWin ? '.exe' : '';
+  const target = isWin ? 'x86_64-windows-msvc' : 'x86_64-linux-gnu';
+  const exe = path.join(BUILD_DIR, `tsfg-r04-validator${ext}`);
   if (existsSync(exe) && !isRuntimeArtifactStale(exe)) {
     validatorBuilt = exe;
     return exe;
   }
-  const tmpExe = path.join(BUILD_DIR, `tsfg-r04-validator.${process.pid}.${Date.now()}.exe`);
-  const res = spawnSync(ZIG_EXE, [
+  const tmpExe = path.join(BUILD_DIR, `tsfg-r04-validator.${process.pid}.${Date.now()}${ext}`);
+  const zigArgs = [
     'build-exe', 'validator-cli.zig',
-    '-target', 'x86_64-windows-msvc', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto',
+    '-target', target, '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto',
+    ...(isWin ? [] : ['-lc']),
     `-femit-bin=${tmpExe}`,
-  ], { cwd: path.resolve('runtime'), windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: resolveZigCacheEnv() });
+  ];
+  const res = spawnSync(ZIG_EXE, zigArgs, {
+    cwd: path.resolve('runtime'),
+    windowsHide: true,
+    maxBuffer: 16 * 1024 * 1024,
+    env: resolveZigCacheEnv(),
+  });
   assert.equal(res.status, 0, `zig build-exe r04-validator-cli failed:\n${res.stderr.toString('utf8')}`);
   try {
     renameSync(tmpExe, exe);

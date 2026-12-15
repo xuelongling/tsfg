@@ -14,7 +14,7 @@ pub const HostAllocatorError = error{
 };
 
 pub fn validateDesc(desc: *const TsfgAllocatorDesc) HostAllocatorError!void {
-    if (desc.struct_size < @sizeOf(TsfgAllocatorDesc)) return error.InvalidAllocatorDesc;
+    if (desc.struct_size != @sizeOf(TsfgAllocatorDesc)) return error.InvalidAllocatorDesc;
     if (desc.alloc == null or desc.free == null) return error.InvalidAllocatorDesc;
 }
 
@@ -93,25 +93,24 @@ pub const HostAllocator = struct {
 
     fn vtableRemap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         _ = ret_addr;
+        if (new_len == 0) return null;
         const self: *HostAllocator = @ptrCast(@alignCast(ctx));
         const realloc_fn = self.desc.realloc orelse return null;
         const align_bytes = alignment.toByteUnits();
+        // Over-aligned allocations (> max_align_t) return null BEFORE calling host realloc so
+        // `std.mem.Allocator` falls back safely to alloc+memcpy+free (preventing UAF/double-free).
+        if (align_bytes > @alignOf(std.c.max_align_t)) return null;
         const raw = realloc_fn(self.desc.user_data, memory.ptr, memory.len, new_len, align_bytes) orelse return null;
         if ((@intFromPtr(raw) & (align_bytes - 1)) == 0) {
             return @ptrCast(raw);
         }
-        // Defensive realignment if a host realloc callback relaxed alignment.
-        const alloc_fn = self.desc.alloc orelse return null;
-        const aligned_raw = alloc_fn(self.desc.user_data, new_len, align_bytes) orelse {
-            if (self.desc.free) |free_fn| free_fn(self.desc.user_data, raw, new_len, align_bytes);
-            return null;
-        };
+        // Host realloc consumed `memory.ptr` and returned a misaligned pointer: never return null
+        // (which would tell std.mem.Allocator that `memory.ptr` is still live -> UAF/double-free).
+        const alloc_fn = self.desc.alloc orelse @panic("HostAllocator: host realloc broke alignment with null alloc");
+        const aligned_raw = alloc_fn(self.desc.user_data, new_len, align_bytes) orelse
+            @panic("HostAllocator: OOM realigning buffer after host realloc consumed original pointer");
         if ((@intFromPtr(aligned_raw) & (align_bytes - 1)) != 0) {
-            if (self.desc.free) |free_fn| {
-                free_fn(self.desc.user_data, aligned_raw, new_len, align_bytes);
-                free_fn(self.desc.user_data, raw, new_len, align_bytes);
-            }
-            return null;
+            @panic("HostAllocator: host alloc returned misaligned pointer during realignment");
         }
         const dst: [*]u8 = @ptrCast(aligned_raw);
         const src: [*]const u8 = @ptrCast(raw);
@@ -183,13 +182,20 @@ const TestTracker = struct {
     }
 };
 
-test "HostAllocator rejects invalid struct_size and null callbacks" {
-    var bad_size = TsfgAllocatorDesc{
+test "HostAllocator rejects invalid struct_size (smaller or larger) and null callbacks" {
+    var bad_small = TsfgAllocatorDesc{
         .struct_size = 4,
         .alloc = TestTracker.allocCb,
         .free = TestTracker.freeCb,
     };
-    try std.testing.expectError(error.InvalidAllocatorDesc, HostAllocator.createSelf(&bad_size));
+    try std.testing.expectError(error.InvalidAllocatorDesc, HostAllocator.createSelf(&bad_small));
+
+    var bad_large = TsfgAllocatorDesc{
+        .struct_size = @sizeOf(TsfgAllocatorDesc) + 8,
+        .alloc = TestTracker.allocCb,
+        .free = TestTracker.freeCb,
+    };
+    try std.testing.expectError(error.InvalidAllocatorDesc, HostAllocator.createSelf(&bad_large));
 
     var no_alloc = TsfgAllocatorDesc{
         .struct_size = @sizeOf(TsfgAllocatorDesc),
@@ -206,7 +212,7 @@ test "HostAllocator rejects invalid struct_size and null callbacks" {
     try std.testing.expectError(error.InvalidAllocatorDesc, HostAllocator.createSelf(&no_free));
 }
 
-test "HostAllocator tracks aligned alloc/realloc/free with zero leaks and optional realloc fallback" {
+test "HostAllocator tracks aligned alloc/realloc/free, over-aligned remap fallback, new_len==0 guard, and zero leaks" {
     var tracker = TestTracker{ .backing = std.testing.allocator };
     const desc = TsfgAllocatorDesc{
         .struct_size = @sizeOf(TsfgAllocatorDesc),
@@ -219,21 +225,32 @@ test "HostAllocator tracks aligned alloc/realloc/free with zero leaks and option
     const ha = try HostAllocator.createSelf(&desc);
     const alloc = ha.allocator();
 
-    // 64-byte aligned buffer (matching PaddedWorkerBuffer cache-line alignment)
+    // 64-byte over-aligned buffer (> max_align_t): remap safely returns null BEFORE calling realloc_fn
     const buf64 = try alloc.alignedAlloc(u8, .@"64", 256);
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(buf64.ptr) & 63);
     @memset(buf64, 0xAB);
 
-    // Trigger remap/realloc growth and preserve bytes
-    const grown = try alloc.realloc(buf64, 512);
-    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(grown.ptr) & 63);
-    for (grown[0..256]) |b| try std.testing.expectEqual(@as(u8, 0xAB), b);
-    alloc.free(grown);
+    const grown64 = try alloc.realloc(buf64, 512);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(grown64.ptr) & 63);
+    for (grown64[0..256]) |b| try std.testing.expectEqual(@as(u8, 0xAB), b);
+    try std.testing.expectEqual(@as(u64, 0), tracker.realloc_calls.load(.acquire));
+    alloc.free(grown64);
 
+    // Normal-aligned buffer (<= max_align_t): remap routes through host realloc_fn
+    const buf8 = try alloc.alloc(u64, 16);
+    for (buf8, 0..) |*slot, i| slot.* = @as(u64, i) * 7;
+    // Direct remap with new_len == 0 MUST return null without invoking host realloc_fn
+    try std.testing.expectEqual(@as(?[*]u8, null), alloc.rawRemap(std.mem.sliceAsBytes(buf8), .@"8", 0, 0));
+    try std.testing.expectEqual(@as(u64, 0), tracker.realloc_calls.load(.acquire));
+
+    const grown8 = try alloc.realloc(buf8, 64);
+    for (grown8[0..16], 0..) |v, i| try std.testing.expectEqual(@as(u64, i) * 7, v);
     try std.testing.expect(tracker.realloc_calls.load(.acquire) >= 1);
+    alloc.free(grown8);
+
     ha.destroySelf();
     try std.testing.expectEqual(@as(i64, 0), tracker.live_bytes.load(.acquire));
-    try std.testing.expect(tracker.alloc_calls.load(.acquire) >= 2);
+    try std.testing.expect(tracker.alloc_calls.load(.acquire) >= 3);
     try std.testing.expectEqual(tracker.alloc_calls.load(.acquire), tracker.free_calls.load(.acquire));
 
     // Also test realloc == null fallback path

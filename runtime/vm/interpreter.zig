@@ -258,6 +258,14 @@ pub const VmInstance = struct {
         for (&self.method_caches) |*mc| mc.invalidate();
     }
 
+    pub fn isKnownLiveLocalMod(self: *const VmInstance, active_mod: *const bc.VerifiedModule, addr: usize) bool {
+        if (addr == @intFromPtr(self.mod) or addr == @intFromPtr(active_mod)) return true;
+        for (self.owned_patch_mods.items) |opm| {
+            if (@intFromPtr(opm.mod_ptr) == addr) return true;
+        }
+        return false;
+    }
+
     pub fn resolveLiveCellId(self: *const VmInstance, active_mod: *const bc.VerifiedModule, local_idx: u32) ?u32 {
         if (active_mod == self.mod) {
             return local_idx;
@@ -912,50 +920,57 @@ pub const VmInstance = struct {
                 }
                 const cl_fn_idx: u32 = cl_obj.aux_u32;
                 const has_owner_mod = cl_obj.scalars.len >= 2 and cl_obj.scalars[1] != 0;
-                const cl_owner_mod: *const bc.VerifiedModule = if (has_owner_mod)
-                    @ptrFromInt(@as(usize, @intCast(cl_obj.scalars[1])))
-                else
-                    self.mod;
+                const cl_owner_addr: usize = if (has_owner_mod) @intCast(cl_obj.scalars[1]) else 0;
                 const cl_env_obj: ?*gc_mod.GcObject = if (cl_obj.edges.len > 0) cl_obj.edges[0] else null;
-                const cl_global_cid: ?u32 = if (cl_obj.scalars.len > 0 and (cl_obj.scalars[0] & 0x8000_0000) != 0)
-                    (@as(u32, @truncate(cl_obj.scalars[0])) & 0x7FFF_FFFF)
+                const cl_global_cid: ?u32 = if (cl_obj.scalars.len > 0 and (cl_obj.scalars[0] & 0x8000_0000) != 0) blk: {
+                    const cid = @as(u32, @truncate(cl_obj.scalars[0])) & 0x7FFF_FFFF;
+                    break :blk if (cid != 0x7FFF_FFFF) cid else null;
+                } else null;
+                const owner_is_local = has_owner_mod and self.isKnownLiveLocalMod(active_mod, cl_owner_addr);
+                const local_owner_mod: ?*const bc.VerifiedModule = if (owner_is_local)
+                    @ptrFromInt(cl_owner_addr)
                 else
                     null;
 
-                // Foreign / AOT closures (`scalars[1] == 0`) or out-of-range cell IDs route via CrossTierRegistry hook.
-                if (!has_owner_mod or cl_fn_idx >= cl_owner_mod.functions.len) {
-                    const dispatch_cid = cl_global_cid orelse cl_fn_idx;
-                    if (self.hot_dispatch_hook) |hook| {
-                        self.phys_ops = tctx.blk_base_phys + blk_cost;
-                        self.cur_pc = func.predecoded.origPcAt(use_fused, cur_pc, 0);
-                        var stack_buf: [16]TypedVal = undefined;
-                        var mat = frame.materializeTypedArgs(ins.a + 1, ins.b, &stack_buf, self.rt.allocator) catch {
-                            self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
-                            return .{ .ret = TypedVal.undef() };
-                        };
-                        defer mat.deinit(self.rt.allocator);
-                        const hr = hook.dispatch_fn(hook.ctx, self, dispatch_cid, cl_env_obj, mat.slice, false);
-                        if (hr.handled) {
-                            const rv = self.applyHotDispatchResult(hr, tctx.span(0));
-                            if (self.failed) return .{ .ret = TypedVal.undef() };
-                            if (self.exc_active) {
-                                if (findHandlerInSlice(active_handlers, cur_pc)) |hpc| return .{ .call_continue = hpc };
+                // Foreign / AOT closures (`scalars[1] == 0`), cross-module closures whose owner
+                // module is not owned by this VmInstance (may already be unloaded!), or out-of-range
+                // local indices MUST dispatch solely via CrossTierRegistry without dereferencing `cl_owner_addr`.
+                if (local_owner_mod == null or cl_fn_idx >= local_owner_mod.?.functions.len) {
+                    const dispatch_cid_opt: ?u32 = if (!has_owner_mod) (cl_global_cid orelse cl_fn_idx) else cl_global_cid;
+                    if (dispatch_cid_opt) |dispatch_cid| {
+                        if (self.hot_dispatch_hook) |hook| {
+                            self.phys_ops = tctx.blk_base_phys + blk_cost;
+                            self.cur_pc = func.predecoded.origPcAt(use_fused, cur_pc, 0);
+                            var stack_buf: [16]TypedVal = undefined;
+                            var mat = frame.materializeTypedArgs(ins.a + 1, ins.b, &stack_buf, self.rt.allocator) catch {
+                                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                                 return .{ .ret = TypedVal.undef() };
+                            };
+                            defer mat.deinit(self.rt.allocator);
+                            const hr = hook.dispatch_fn(hook.ctx, self, dispatch_cid, cl_env_obj, mat.slice, false);
+                            if (hr.handled) {
+                                const rv = self.applyHotDispatchResult(hr, tctx.span(0));
+                                if (self.failed) return .{ .ret = TypedVal.undef() };
+                                if (self.exc_active) {
+                                    if (findHandlerInSlice(active_handlers, cur_pc)) |hpc| return .{ .call_continue = hpc };
+                                    return .{ .ret = TypedVal.undef() };
+                                }
+                                self.storeCallResult(func, fctx, ins.dst, rv);
+                                return .{ .call_continue = cur_pc + 1 };
                             }
-                            self.storeCallResult(func, fctx, ins.dst, rv);
-                            return .{ .call_continue = cur_pc + 1 };
                         }
                     }
                     self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-closures");
                     return .{ .ret = TypedVal.undef() };
                 }
+                const cl_owner_mod = local_owner_mod.?;
                 self.phys_ops = tctx.blk_base_phys + blk_cost;
                 self.cur_pc = func.predecoded.origPcAt(use_fused, cur_pc, 0);
                 const expects_env = cl_owner_mod.functions[cl_fn_idx].param_count == ins.b + 1;
                 var rv: TypedVal = TypedVal.undef();
                 var hook_handled = false;
                 const live_cl_cell = self.resolveLiveCellId(cl_owner_mod, cl_fn_idx);
-                const dispatch_cl_cid: ?u32 = if (cl_owner_mod != self.mod and cl_global_cid != null and cl_global_cid.? != 0x7FFF_FFFF)
+                const dispatch_cl_cid: ?u32 = if (cl_owner_mod != self.mod and cl_global_cid != null)
                     cl_global_cid
                 else
                     self.resolveEngineCellId(cl_owner_mod, cl_fn_idx);

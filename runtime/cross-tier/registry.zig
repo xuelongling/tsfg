@@ -116,14 +116,83 @@ pub const CrossTierRegistry = struct {
         return id;
     }
 
-    fn reserveRange(cursor: *u32, floor: u32, ceiling: u32, fn_count: u32) u32 {
-        const span = @max(fn_count, 1) + 16;
-        var base = cursor.*;
-        if (base < floor or base +| span >= ceiling) {
-            base = floor;
+    /// Inspect a verified bytecode function to determine whether register `r0` carries a
+    /// compiler-synthesized lexical environment pointer (`parentEnvReg == 0`).
+    pub fn fnExpectsEnvParam(f: *const bc.VerifiedFunction) bool {
+        if (f.param_count == 0) return false;
+        const op_env_get = @intFromEnum(bc.Op.env_get);
+        const op_env_set = @intFromEnum(bc.Op.env_set);
+        const op_env_new = @intFromEnum(bc.Op.env_new);
+        const op_make_closure = @intFromEnum(bc.Op.make_closure);
+        for (f.unfused_ops, 0..) |ins, pc| {
+            if (ins.op == op_env_get and ins.a == 0) return true;
+            if (ins.op == op_env_set and ins.a == 0) return true;
+            if (ins.op == op_make_closure and ins.a == 0) return true;
+            if (ins.op == op_env_new and ins.b == 0 and (pc == 1 or ins.imm32 != 0)) return true;
         }
-        cursor.* = base + span;
-        return base;
+        return false;
+    }
+
+    fn findCollisionEnd(self: *const CrossTierRegistry, base: u32, count: u32) ?u32 {
+        const end = base +| count;
+        var max_end: u32 = 0;
+        var mod_it = self.modules.valueIterator();
+        while (mod_it.next()) |m| {
+            const m_span = @max(m.fn_count, 1);
+            const m_end = m.cell_base +| m_span;
+            if (base < m_end and m.cell_base < end) {
+                if (m_end > max_end) max_end = m_end;
+            }
+        }
+        if (max_end > base) return max_end;
+        var i: u32 = 0;
+        while (i < count) : (i += 1) {
+            if (self.cells.contains(base + i)) {
+                max_end = base + i + 1;
+            }
+        }
+        return if (max_end > base) max_end else null;
+    }
+
+    /// Reserve a collision-free `[base, base + max(fn_count, 1))` cell range inside `[floor, ceiling)`.
+    /// Never overwrites live module ranges or cells on wrap-around and returns `error.CellRangeExhausted`
+    /// if the partition cannot satisfy `fn_count`.
+    pub fn reserveRange(self: *const CrossTierRegistry, cursor: *u32, floor: u32, ceiling: u32, fn_count: u32) !u32 {
+        if (ceiling <= floor) return error.CellRangeExhausted;
+        const capacity = ceiling - floor;
+        const effective_count = @max(fn_count, 1);
+        if (effective_count > capacity) return error.CellRangeExhausted;
+        const pad_span = std.math.add(u32, effective_count, 16) catch effective_count;
+        const step_span = @min(pad_span, capacity);
+
+        var start = cursor.*;
+        if (start < floor or start >= ceiling or ceiling - start < effective_count) {
+            start = floor;
+        }
+        var candidate = start;
+        var wrapped = false;
+        while (true) {
+            if (ceiling - candidate >= effective_count) {
+                if (self.findCollisionEnd(candidate, effective_count)) |coll_end| {
+                    if (coll_end >= ceiling or ceiling - coll_end < effective_count) {
+                        if (wrapped) return error.CellRangeExhausted;
+                        wrapped = true;
+                        candidate = floor;
+                    } else {
+                        candidate = coll_end;
+                    }
+                    if (wrapped and candidate >= start) return error.CellRangeExhausted;
+                    continue;
+                }
+                const next = candidate +| step_span;
+                cursor.* = if (next >= ceiling) floor else next;
+                return candidate;
+            }
+            if (wrapped) return error.CellRangeExhausted;
+            wrapped = true;
+            candidate = floor;
+            if (candidate >= start) return error.CellRangeExhausted;
+        }
     }
 
     pub fn bumpGeneration(self: *CrossTierRegistry) void {
@@ -221,16 +290,17 @@ pub const CrossTierRegistry = struct {
         shared_block_opt: ?*ModuleGlobalBlock,
         module_name: []const u8,
     ) !ModuleRegistration {
-        const mod_id = self.allocModuleId();
         const fn_count: u32 = @intCast(vm_mod.functions.len);
-        const cell_base = reserveRange(&self.next_vm_cell_base, VM_MODULE_CELL_BASE, CELL_ID_LIMIT, fn_count);
+        const cell_base = try self.reserveRange(&self.next_vm_cell_base, VM_MODULE_CELL_BASE, CELL_ID_LIMIT, fn_count);
+        const mod_id = self.allocModuleId();
 
         const gblock = if (shared_block_opt) |sb| blk: {
-            if (sb.block_idx != 0) sb.refcount +|= 1;
             try sb.ensureCapacitySlots(self.allocator, vm_mod.global_count);
+            if (sb.block_idx != 0) sb.refcount +|= 1;
             break :blk sb;
         } else try self.globals.allocBlock(vm_mod.global_count, vm_mod.module_id, module_name);
-        errdefer if (shared_block_opt == null) self.globals.releaseBlock(gblock.block_idx);
+        var module_registered = false;
+        errdefer if (!module_registered) self.globals.releaseBlock(gblock.block_idx);
 
         // Bind VM instance to engine-wide cell base & shared ModuleGlobalBlock!
         vm_inst.cell_base = cell_base;
@@ -246,11 +316,14 @@ pub const CrossTierRegistry = struct {
             .vm_mod = vm_mod,
             .vm_inst = vm_inst,
         });
+        module_registered = true;
+        errdefer self.unregisterModule(mod_id);
 
         for (0..vm_mod.functions.len) |i| {
             const local_idx: u32 = @intCast(i);
             const cid = cell_base + local_idx;
-            try self.registerVmCell(cid, mod_id, vm_mod, vm_inst, local_idx, gblock.block_idx, false);
+            const expects_env = fnExpectsEnvParam(&vm_mod.functions[local_idx]);
+            try self.registerVmCell(cid, mod_id, vm_mod, vm_inst, local_idx, gblock.block_idx, expects_env);
         }
 
         return .{
@@ -264,7 +337,8 @@ pub const CrossTierRegistry = struct {
     /// Bind a companion VM `.tbc` module onto an EXISTING AOT module's `cell_base` and
     /// `ModuleGlobalBlock` (used for `@interpreted` functions and `"vm"` `.tpkg` companion bytecode).
     /// Any slot `cell_base + i` NOT already occupied by an `.aot` function is registered as `.vm`!
-    /// Existing `.aot` slots remain `.aot` so VM -> AOT calls route natively through `vmToAotThunk`!
+    /// Existing `.aot` slots remain `.aot` (with `env_param_shift`/`param_count`/`sig_hash` populated
+    /// from companion metadata) so VM -> AOT calls route natively through `vmToAotThunk`!
     pub fn bindCompanionVmModule(
         self: *CrossTierRegistry,
         aot_cell_base: u32,
@@ -274,8 +348,10 @@ pub const CrossTierRegistry = struct {
     ) !ModuleRegistration {
         const mod_id = self.allocModuleId();
         const fn_count: u32 = @intCast(vm_mod.functions.len);
-        if (global_block.block_idx != 0) global_block.refcount +|= 1;
         try global_block.ensureCapacitySlots(self.allocator, vm_mod.global_count);
+        if (global_block.block_idx != 0) global_block.refcount +|= 1;
+        var module_registered = false;
+        errdefer if (!module_registered) self.globals.releaseBlock(global_block.block_idx);
 
         vm_inst.cell_base = aot_cell_base;
         vm_inst.has_engine_cell_base = true;
@@ -290,16 +366,23 @@ pub const CrossTierRegistry = struct {
             .vm_mod = vm_mod,
             .vm_inst = vm_inst,
         });
+        module_registered = true;
+        errdefer self.unregisterModule(mod_id);
 
         for (0..vm_mod.functions.len) |i| {
             const local_idx: u32 = @intCast(i);
             const cid = aot_cell_base + local_idx;
-            if (self.cells.get(cid)) |existing| {
+            const f = &vm_mod.functions[local_idx];
+            const expects_env = fnExpectsEnvParam(f);
+            if (self.cells.getPtr(cid)) |existing| {
                 if (existing.active and existing.tier == .aot) {
+                    existing.env_param_shift = expects_env;
+                    existing.param_count = f.param_count;
+                    existing.sig_hash = f.sig_hash;
                     continue;
                 }
             }
-            try self.registerVmCell(cid, mod_id, vm_mod, vm_inst, local_idx, global_block.block_idx, false);
+            try self.registerVmCell(cid, mod_id, vm_mod, vm_inst, local_idx, global_block.block_idx, expects_env);
         }
 
         return .{
@@ -320,13 +403,16 @@ pub const CrossTierRegistry = struct {
         module_key: ?[32]u8,
         module_name: []const u8,
     ) !ModuleRegistration {
+        const cell_base = if (explicit_cell_base) |ecb|
+            ecb
+        else
+            try self.reserveRange(&self.next_aot_cell_base, AOT_MODULE_CELL_BASE, VM_MODULE_CELL_BASE, fn_count);
         const mod_id = self.allocModuleId();
-        const cell_base = explicit_cell_base orelse
-            reserveRange(&self.next_aot_cell_base, AOT_MODULE_CELL_BASE, VM_MODULE_CELL_BASE, fn_count);
         const gblock = if (explicit_block_idx) |bidx|
             try self.globals.ensureBlockAtIndex(bidx, global_count, module_key, module_name)
         else
             try self.globals.allocBlock(global_count, module_key, module_name);
+        errdefer self.globals.releaseBlock(gblock.block_idx);
 
         try self.modules.put(self.allocator, mod_id, .{
             .module_id = mod_id,
@@ -345,6 +431,7 @@ pub const CrossTierRegistry = struct {
     }
 
     /// Register or reuse a dynamic VM bytecode closure cell (e.g. from a patched module without a `cell_base`).
+    /// Associates the cell with its owning registered `module_id` so `unregisterModule` purges it cleanly.
     pub fn registerOrReuseVmClosure(
         self: *CrossTierRegistry,
         vm_mod: *const bc.VerifiedModule,
@@ -361,22 +448,35 @@ pub const CrossTierRegistry = struct {
                 }
             }
         }
-        const cid = self.allocDynamicCellId();
+        var owner_mod_id: u32 = 0;
+        var eff_inst = vm_inst;
+        var eff_gblock = global_block_idx;
+        var mod_it = self.modules.valueIterator();
+        while (mod_it.next()) |m| {
+            if (m.vm_mod == vm_mod or (vm_inst != null and m.vm_inst == vm_inst)) {
+                owner_mod_id = m.module_id;
+                if (eff_inst == null) eff_inst = m.vm_inst;
+                if (eff_gblock == 0) eff_gblock = m.global_block_idx;
+                break;
+            }
+        }
+        const cid = try self.allocDynamicCellId();
         const f = &vm_mod.functions[local_fn_idx];
         try self.cells.put(self.allocator, cid, .{
             .fn_id = cid,
             .tier = .vm,
-            .module_id = 0,
+            .module_id = owner_mod_id,
             .local_fn_idx = local_fn_idx,
             .vm_mod = vm_mod,
-            .vm_inst = vm_inst,
+            .vm_inst = eff_inst,
             .aot_fn_ptr = null,
-            .global_block_idx = global_block_idx,
-            .env_param_shift = false,
+            .global_block_idx = eff_gblock,
+            .env_param_shift = fnExpectsEnvParam(f),
             .param_count = f.param_count,
             .sig_hash = f.sig_hash,
             .active = true,
         });
+        errdefer _ = self.cells.remove(cid);
         try self.vm_fn_lookup.put(self.allocator, key, cid);
         self.bumpGeneration();
         return cid;
@@ -390,39 +490,59 @@ pub const CrossTierRegistry = struct {
         env_param_shift: bool,
         param_count: u16,
     ) !u32 {
-        const cid = self.allocDynamicCellId();
+        const cid = try self.allocDynamicCellId();
         try self.registerAotCell(cid, fn_ptr, 0, 0, global_block_idx, env_param_shift, param_count);
         return cid;
     }
 
-    fn allocDynamicCellId(self: *CrossTierRegistry) u32 {
-        while (self.cells.contains(self.next_dynamic_cell_id)) {
-            self.next_dynamic_cell_id += 1;
-            if (self.next_dynamic_cell_id >= AOT_MODULE_CELL_BASE) {
-                self.next_dynamic_cell_id = DYNAMIC_CELL_BASE;
+    fn allocDynamicCellId(self: *CrossTierRegistry) !u32 {
+        const span = AOT_MODULE_CELL_BASE - DYNAMIC_CELL_BASE;
+        var candidate = self.next_dynamic_cell_id;
+        if (candidate < DYNAMIC_CELL_BASE or candidate >= AOT_MODULE_CELL_BASE) {
+            candidate = DYNAMIC_CELL_BASE;
+        }
+        var probes: u32 = 0;
+        while (probes < span) : (probes += 1) {
+            if (!self.cells.contains(candidate)) {
+                const next = candidate + 1;
+                self.next_dynamic_cell_id = if (next >= AOT_MODULE_CELL_BASE) DYNAMIC_CELL_BASE else next;
+                return candidate;
             }
+            candidate += 1;
+            if (candidate >= AOT_MODULE_CELL_BASE) candidate = DYNAMIC_CELL_BASE;
         }
-        const cid = self.next_dynamic_cell_id;
-        self.next_dynamic_cell_id += 1;
-        if (self.next_dynamic_cell_id >= AOT_MODULE_CELL_BASE) {
-            self.next_dynamic_cell_id = DYNAMIC_CELL_BASE;
-        }
-        return cid;
+        return error.CellIdExhausted;
     }
 
-    /// Unregister all cells owned by `module_id` and release its `ModuleGlobalBlock` reference.
+    /// Unregister all cells owned by `module_id` (including dynamic VM closure cells referencing
+    /// its `VerifiedModule`/`VmInstance`) and release its `ModuleGlobalBlock` reference.
     pub fn unregisterModule(self: *CrossTierRegistry, module_id: u32) void {
         if (module_id == 0) return;
         const range = self.modules.fetchRemove(module_id) orelse return;
         const info = range.value;
-        for (0..info.fn_count) |i| {
-            const cid = info.cell_base + @as(u32, @intCast(i));
-            if (self.cells.get(cid)) |c| {
-                if (c.module_id == module_id) {
-                    if (c.vm_mod) |vm_m| {
-                        _ = self.vm_fn_lookup.remove(vmFnKey(vm_m, c.local_fn_idx));
+        while (true) {
+            var batch: [64]u32 = undefined;
+            var n: usize = 0;
+            var it = self.cells.valueIterator();
+            while (it.next()) |c| {
+                const owned = (c.module_id == module_id) or
+                    (info.vm_mod != null and c.vm_mod == info.vm_mod) or
+                    (info.vm_inst != null and c.vm_inst == info.vm_inst);
+                if (owned) {
+                    batch[n] = c.fn_id;
+                    n += 1;
+                    if (n == batch.len) break;
+                }
+            }
+            if (n == 0) break;
+            for (batch[0..n]) |cid| {
+                if (self.cells.fetchRemove(cid)) |kv| {
+                    if (kv.value.vm_mod) |vm_m| {
+                        const k = vmFnKey(vm_m, kv.value.local_fn_idx);
+                        if (self.vm_fn_lookup.get(k)) |mapped_id| {
+                            if (mapped_id == cid) _ = self.vm_fn_lookup.remove(k);
+                        }
                     }
-                    _ = self.cells.remove(cid);
                 }
             }
         }

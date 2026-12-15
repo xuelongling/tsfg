@@ -581,6 +581,25 @@ pub fn execUnfusedProfiled(
                     .cond_br => {
                         if (frame.readRaw(ins.a) != 0) entry.taken_count +|= 1;
                     },
+                    .macro_branch_loop => {
+                        const sub: bc.MacroBranchLoop = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                        const taken = switch (sub) {
+                            .br_if_lt_i32 => frame.readI32(ins.a) < frame.readI32(ins.b),
+                            .br_if_le_i32 => frame.readI32(ins.a) <= frame.readI32(ins.b),
+                            .br_if_ge_i32 => frame.readI32(ins.a) >= frame.readI32(ins.b),
+                            .br_if_gt_i32 => frame.readI32(ins.a) > frame.readI32(ins.b),
+                            .br_if_eq_i32 => frame.readI32(ins.a) == frame.readI32(ins.b),
+                            .br_if_ne_i32 => frame.readI32(ins.a) != frame.readI32(ins.b),
+                            .br_if_lt_imm_i32 => frame.readI32(ins.a) < bc.unpackMacroImm29(ins.imm32),
+                            .fuel_inc_lt_br_i32 => (self.fuel > 0) and ((frame.readI32(ins.a) +% bc.unpackMacroImm29(ins.imm32)) < frame.readI32(ins.b)),
+                        };
+                        if (taken) {
+                            entry.taken_count +|= 1;
+                            if (ins.dst <= pc) {
+                                fs.loop_backedge_count +|= 1;
+                            }
+                        }
+                    },
                     .br => {
                         if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) <= pc) {
                             fs.loop_backedge_count +|= 1;
@@ -598,7 +617,7 @@ pub fn execUnfusedProfiled(
                             entry.recordObservedId(@truncate(recv.type_id));
                         }
                     },
-                    .call_direct, .call_method => {
+                    .call_direct, .call_method, .call_hot => {
                         if (ins.imm32 >= 0) {
                             entry.recordObservedId(@intCast(ins.imm32));
                         }

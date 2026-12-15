@@ -84,19 +84,21 @@ pub const RootedArgs = struct {
         return ha;
     }
 
-    fn attach(self: *RootedArgs, eng: *TsfgEngine, slice: []TsfgVal, out_slot: ?*TsfgVal) void {
+    fn attach(self: *RootedArgs, eng: *TsfgEngine, slice: []TsfgVal, out_slot: ?*TsfgVal) bool {
         self.hook = .{
             .env_ptr = if (self.env_slot != null) &self.env_slot else null,
             .slice = slice,
             .out_slot = out_slot,
         };
-        self.hooked = blk: {
-            eng.rt.gc.registerHandleHook(.{
-                .ctx = &self.hook,
-                .visit_fn = &LocalRootSliceHook.visit,
-            }) catch break :blk false;
-            break :blk true;
+        eng.rt.gc.registerHandleHook(.{
+            .ctx = &self.hook,
+            .visit_fn = &LocalRootSliceHook.visit,
+        }) catch {
+            self.hooked = false;
+            return false;
         };
+        self.hooked = true;
+        return true;
     }
 
     pub fn prepareRaw(self: *RootedArgs, eng: *TsfgEngine, args_ptr: ?[*]const TsfgVal, argc: u32) bool {
@@ -130,8 +132,7 @@ pub const RootedArgs = struct {
             for (0..n) |i| slice[i] = args_ptr.?[i];
             self.ptr = slice.ptr;
         }
-        self.attach(eng, slice, out_slot);
-        return true;
+        return self.attach(eng, slice, out_slot);
     }
 
     pub fn prepareTyped(
@@ -159,7 +160,7 @@ pub const RootedArgs = struct {
         self.len = slice.len;
         self.env_slot = env_obj;
         if (has_managed or out_slot != null) {
-            self.attach(eng, slice, out_slot);
+            if (!self.attach(eng, slice, out_slot)) return false;
         }
         self.ptr = if (slice.len > 0) slice.ptr else null;
         return true;
@@ -178,9 +179,9 @@ pub const RootedArgs = struct {
 };
 
 /// Zero-copy `AOT -> VM` cross-tier thunk:
-///   - Places `env_obj` into VM register `r0` when the target `VerifiedFunction` expects a lexical
-///     environment parameter (`env_param_shift` or `param_count == argc + 1`), placing user args
-///     at `r1..r(argc)`; otherwise writes user args directly into `r0..r(argc-1)`.
+///   - Places `env_obj` into VM register `r0` whenever `env_obj != null` or `cell.env_param_shift`
+///     (and `param_count >= 1`), placing user args at `r1..`, padding omitted optional params with
+///     `TypedVal.undef()`, and clamping excess args to `func.param_count`.
 ///   - Passes all `*GcObject` pointers and value-plane handles verbatim (zero copy).
 ///   - Synchronizes `eng.aot.fuel <-> vm_inst.fuel`, enforces combined depth limits, bridges
 ///     managed exceptions, and merges VM `TSFGDBG1` frames into `eng.aot.last_trap_frames`.
@@ -225,7 +226,7 @@ pub fn aotToVmThunk(
     const func = &vm_mod.functions[cell.local_fn_idx];
     const env_gc = c_eng.unwrapObj(env_obj);
     const argc_usize: usize = @intCast(argc);
-    const prepend_env = (func.param_count == argc_usize + 1) and (env_gc != null or cell.env_param_shift);
+    const prepend_env = (func.param_count >= 1) and (env_gc != null or cell.env_param_shift);
     const target_n: usize = func.param_count;
 
     var stack_typed: [65]vm.TypedVal = undefined;
@@ -429,7 +430,7 @@ pub fn vmToVmThunk(
 
     const func = &target_mod.functions[cell.local_fn_idx];
     const target_n: usize = func.param_count;
-    const prepend_env = (target_n == args.len + 1) and (env_obj != null or cell.env_param_shift);
+    const prepend_env = (target_n >= 1) and (env_obj != null or cell.env_param_shift);
 
     var stack_typed: [65]vm.TypedVal = undefined;
     var heap_typed: ?[]vm.TypedVal = null;

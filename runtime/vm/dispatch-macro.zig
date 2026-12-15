@@ -169,12 +169,28 @@ inline fn readEcsColRawF32(
         self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
         return null;
     }
+    if (col.field_kinds.len > 0) {
+        if (field_idx >= col.field_kinds.len or col.field_kinds[field_idx] != .f32) {
+            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+            return null;
+        }
+    }
+    const row_u: usize = @intCast(row_i);
+    if (field_idx < col.soa_field_buffers.len) {
+        const fb = col.soa_field_buffers[field_idx];
+        const off = row_u * 4;
+        if (off + 4 > fb.len) {
+            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+            return null;
+        }
+        return @bitCast(std.mem.readInt(u32, fb[off..][0..4], .little));
+    }
     const field_off: usize = if (field_idx < col.field_offsets.len) col.field_offsets[field_idx] else field_idx * 4;
     if (field_off + 4 > col.stride) {
         self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
         return null;
     }
-    const byte_pos = @as(usize, @intCast(row_i)) * col.stride + field_off;
+    const byte_pos = row_u * col.stride + field_off;
     return @bitCast(std.mem.readInt(u32, col.ptr[byte_pos..][0..4], .little));
 }
 
@@ -200,12 +216,33 @@ inline fn writeEcsColRawF32(
         self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
         return false;
     }
+    if (col.field_kinds.len > 0) {
+        if (field_idx >= col.field_kinds.len or col.field_kinds[field_idx] != .f32) {
+            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+            return false;
+        }
+    }
+    const row_u: usize = @intCast(row_i);
     const field_off: usize = if (field_idx < col.field_offsets.len) col.field_offsets[field_idx] else field_idx * 4;
+    if (field_idx < col.soa_field_buffers.len) {
+        const fb = col.soa_field_buffers[field_idx];
+        const off = row_u * 4;
+        if (off + 4 > fb.len) {
+            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+            return false;
+        }
+        std.mem.writeInt(u32, fb[off..][0..4], bits, .little);
+        if (col.sync_aos_on_write and field_off + 4 <= col.stride) {
+            const aos_pos = row_u * col.stride + field_off;
+            @memcpy(col.ptr[aos_pos..][0..4], fb[off..][0..4]);
+        }
+        return true;
+    }
     if (field_off + 4 > col.stride) {
         self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
         return false;
     }
-    const byte_pos = @as(usize, @intCast(row_i)) * col.stride + field_off;
+    const byte_pos = row_u * col.stride + field_off;
     std.mem.writeInt(u32, col.ptr[byte_pos..][0..4], bits, .little);
     return true;
 }
@@ -227,12 +264,28 @@ inline fn readEcsColRawI32(
         self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
         return null;
     }
+    if (col.field_kinds.len > 0) {
+        if (field_idx >= col.field_kinds.len or col.field_kinds[field_idx] != .i32) {
+            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+            return null;
+        }
+    }
+    const row_u: usize = @intCast(row_i);
+    if (field_idx < col.soa_field_buffers.len) {
+        const fb = col.soa_field_buffers[field_idx];
+        const off = row_u * 4;
+        if (off + 4 > fb.len) {
+            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+            return null;
+        }
+        return std.mem.readInt(i32, fb[off..][0..4], .little);
+    }
     const field_off: usize = if (field_idx < col.field_offsets.len) col.field_offsets[field_idx] else field_idx * 4;
     if (field_off + 4 > col.stride) {
         self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
         return null;
     }
-    const byte_pos = @as(usize, @intCast(row_i)) * col.stride + field_off;
+    const byte_pos = row_u * col.stride + field_off;
     return std.mem.readInt(i32, col.ptr[byte_pos..][0..4], .little);
 }
 
@@ -258,12 +311,33 @@ inline fn writeEcsColRawI32(
         self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
         return false;
     }
+    if (col.field_kinds.len > 0) {
+        if (field_idx >= col.field_kinds.len or col.field_kinds[field_idx] != .i32) {
+            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+            return false;
+        }
+    }
+    const row_u: usize = @intCast(row_i);
     const field_off: usize = if (field_idx < col.field_offsets.len) col.field_offsets[field_idx] else field_idx * 4;
+    if (field_idx < col.soa_field_buffers.len) {
+        const fb = col.soa_field_buffers[field_idx];
+        const off = row_u * 4;
+        if (off + 4 > fb.len) {
+            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
+            return false;
+        }
+        std.mem.writeInt(i32, fb[off..][0..4], val, .little);
+        if (col.sync_aos_on_write and field_off + 4 <= col.stride) {
+            const aos_pos = row_u * col.stride + field_off;
+            @memcpy(col.ptr[aos_pos..][0..4], fb[off..][0..4]);
+        }
+        return true;
+    }
     if (field_off + 4 > col.stride) {
         self.trapAt(tctx, 0, 1, "r01-t-bounds", "r10-ecs");
         return false;
     }
-    const byte_pos = @as(usize, @intCast(row_i)) * col.stride + field_off;
+    const byte_pos = row_u * col.stride + field_off;
     std.mem.writeInt(i32, col.ptr[byte_pos..][0..4], val, .little);
     return true;
 }
@@ -287,8 +361,10 @@ pub fn execGuardOrMacroOp(
                     const cl = frame.getManagedObjWithTag(ins.a, .closure) orelse return guardMissOutcome(ins, tctx);
                     if (cl.kind != .closure_obj or cl.aux_u32 != expected_fn) return guardMissOutcome(ins, tctx);
                     if (cl.scalars.len < 2 or cl.scalars[1] != @intFromPtr(active_mod)) return guardMissOutcome(ins, tctx);
-                    if (active_mod == self.mod and expected_fn < self.hot_slots.len and self.hot_slots[expected_fn].current.code_version > 1) {
-                        return guardMissOutcome(ins, tctx);
+                    if (self.resolveLiveCellId(active_mod, expected_fn)) |base_idx| {
+                        if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
+                            return guardMissOutcome(ins, tctx);
+                        }
                     }
                     return .next;
                 },
@@ -298,10 +374,34 @@ pub fn execGuardOrMacroOp(
                     return .next;
                 },
                 .vtable_type_id => {
-                    const expected_tid: u64 = @as(u32, @bitCast(ins.imm32));
+                    const expected_tid: u32 = @bitCast(ins.imm32);
                     if (self.hot_dispatch_hook != null) return guardMissOutcome(ins, tctx);
                     const obj = frame.getManagedObj(ins.a) orelse return guardMissOutcome(ins, tctx);
-                    if (obj.type_id != expected_tid) return guardMissOutcome(ins, tctx);
+                    if (obj.type_id != @as(u64, expected_tid)) return guardMissOutcome(ins, tctx);
+                    if (self.code_version_epoch > 1) {
+                        if (active_mod.findTypeEntry(expected_tid)) |te| {
+                            for (te.vtable_fn_indices) |vfn_idx| {
+                                if (vfn_idx == 0xFFFFFFFF) continue;
+                                if (self.resolveLiveCellId(active_mod, vfn_idx)) |base_idx| {
+                                    if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
+                                        return guardMissOutcome(ins, tctx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return .next;
+                },
+                .direct_fn_unpatched => {
+                    const expected_fn: u32 = @bitCast(ins.imm32);
+                    if (self.hot_dispatch_hook != null) return guardMissOutcome(ins, tctx);
+                    if (self.code_version_epoch > 1) {
+                        if (self.resolveLiveCellId(active_mod, expected_fn)) |base_idx| {
+                            if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
+                                return guardMissOutcome(ins, tctx);
+                            }
+                        }
+                    }
                     return .next;
                 },
             }
@@ -328,7 +428,11 @@ pub fn execGuardOrMacroOp(
                 .scale_add_i32 => (av *% bc.unpackMacroImm29(ins.imm32)) +% bv,
                 .scale_sub_i32 => (av *% bc.unpackMacroImm29(ins.imm32)) -% bv,
                 .shl_add_i32 => blk: {
-                    const sh: u5 = @truncate(@as(u32, @bitCast(bv)));
+                    if (bv < 0 or bv >= 32) {
+                        self.trapAt(tctx, 0, 1, "r01-t-shift-count", "r01-shifts");
+                        return .{ .ret = TypedVal.undef() };
+                    }
+                    const sh: u5 = @intCast(bv);
                     break :blk (av << sh) +% frame.readI32(bc.unpackMacroRegC(ins.imm32));
                 },
                 .clamp_i32 => blk: {
@@ -611,13 +715,43 @@ pub fn execGuardOrMacroOp(
                         };
                     } else if (rtag == .array) {
                         var arr_slot = frame.getManagedObj(ins.a);
-                        self.rt.arraySet(&arr_slot, @intCast(idx_i), tv) catch {
-                            self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-vector");
+                        self.rt.arraySet(&arr_slot, @intCast(idx_i), tv) catch |err| {
+                            switch (err) {
+                                error.BorrowConflict => self.trapAt(tctx, 0, 1, "r01-t-borrow-conflict", "r01-span"),
+                                error.IndexOutOfBounds => self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-vector"),
+                                error.OutOfMemory => self.abortAt(tctx, 0, 1, "r05-execution-abort-oom"),
+                                else => self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-vector"),
+                            }
                             return .{ .ret = TypedVal.undef() };
                         };
                         frame.updateRefPtr(ins.a, arr_slot);
+                    } else if (rtag == .span) {
+                        const sp_obj = frame.getManagedObjWithTag(ins.a, .span) orelse {
+                            self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-span");
+                            return .{ .ret = TypedVal.undef() };
+                        };
+                        if (sp_obj.kind != .span_obj) {
+                            self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-span");
+                            return .{ .ret = TypedVal.undef() };
+                        }
+                        if (!rt_mod.R06Runtime.spanIsLive(sp_obj)) {
+                            self.trapAt(tctx, 0, 1, "r01-t-span-expired", "r01-span");
+                            return .{ .ret = TypedVal.undef() };
+                        }
+                        if (!rt_mod.R06Runtime.spanIsMutable(sp_obj)) {
+                            self.trapAt(tctx, 0, 1, "r01-t-span-readonly", "r01-span");
+                            return .{ .ret = TypedVal.undef() };
+                        }
+                        self.rt.spanSet(sp_obj, @intCast(idx_i), tv) catch |err| {
+                            switch (err) {
+                                error.IndexOutOfBounds => self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-span"),
+                                error.OutOfMemory => self.abortAt(tctx, 0, 1, "r05-execution-abort-oom"),
+                                else => self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-span"),
+                            }
+                            return .{ .ret = TypedVal.undef() };
+                        };
                     } else {
-                        self.trapAt(tctx, 0, 1, "r01-t-span-readonly", "r01-span");
+                        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-vector");
                         return .{ .ret = TypedVal.undef() };
                     }
                     if (ins.dst != 0xFFFF) frame.writeI32(ins.dst, next_v);
