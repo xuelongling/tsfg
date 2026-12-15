@@ -616,6 +616,7 @@ pub fn runBuildWatchLoop(
             t.emit_aot,
             t.aot_mode,
             t.profile,
+            t.static_module,
             &ancestor_tpkgs,
         ) catch |err| {
             try emitWatchErrorEvent(allocator, io, t.name, t.project_dir, @errorName(err), ju.elapsedNs(t_step, io));
@@ -785,6 +786,7 @@ pub fn runBuildWatchLoop(
                 t.emit_aot,
                 t.aot_mode,
                 t.profile,
+                t.static_module,
                 &ancestor_tpkgs,
             ) catch |err| {
                 ws_graph.markTransitiveDirty(adj, failed_upstream, idx);

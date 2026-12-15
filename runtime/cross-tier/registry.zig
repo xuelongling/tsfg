@@ -145,10 +145,23 @@ pub const CrossTierRegistry = struct {
             }
         }
         if (max_end > base) return max_end;
-        var i: u32 = 0;
-        while (i < count) : (i += 1) {
-            if (self.cells.contains(base + i)) {
-                max_end = base + i + 1;
+        const cell_count = self.cells.count();
+        if (cell_count == 0) return null;
+        if (cell_count < count) {
+            var cell_it = self.cells.keyIterator();
+            while (cell_it.next()) |k| {
+                const cid = k.*;
+                if (cid >= base and cid < end) {
+                    const next_end = cid +| 1;
+                    if (next_end > max_end) max_end = next_end;
+                }
+            }
+        } else {
+            var i: u32 = 0;
+            while (i < count) : (i += 1) {
+                if (self.cells.contains(base + i)) {
+                    max_end = base + i + 1;
+                }
             }
         }
         return if (max_end > base) max_end else null;
@@ -228,10 +241,24 @@ pub const CrossTierRegistry = struct {
     ) !void {
         const clean_id = raw_fn_id & GLOBAL_CELL_ID_MASK;
         const fp = fn_ptr orelse {
-            _ = self.cells.remove(clean_id);
-            self.bumpGeneration();
+            if (self.cells.remove(clean_id)) {
+                self.bumpGeneration();
+            }
             return;
         };
+        if (self.cells.getPtr(clean_id)) |existing| {
+            if (existing.active and
+                existing.tier == .aot and
+                existing.aot_fn_ptr == fp and
+                existing.module_id == module_id and
+                existing.local_fn_idx == local_fn_idx and
+                existing.global_block_idx == global_block_idx and
+                existing.env_param_shift == env_param_shift and
+                existing.param_count == param_count)
+            {
+                return;
+            }
+        }
         try self.cells.put(self.allocator, clean_id, .{
             .fn_id = clean_id,
             .tier = .aot,
@@ -512,6 +539,35 @@ pub const CrossTierRegistry = struct {
             if (candidate >= AOT_MODULE_CELL_BASE) candidate = DYNAMIC_CELL_BASE;
         }
         return error.CellIdExhausted;
+    }
+
+    /// Rebind an already-registered module's `ModuleGlobalBlock` at resolution time (e.g. when a
+    /// static module loads after a `.tpak` archive was mounted), atomically updating `vm_inst.shared_globals`,
+    /// cell `global_block_idx`, and block refcounts without mutating globals during execution.
+    pub fn rebindModuleGlobals(self: *CrossTierRegistry, module_id: u32, new_block_idx: u32) !void {
+        if (module_id == 0) return;
+        const range_ptr = self.modules.getPtr(module_id) orelse return;
+        if (range_ptr.global_block_idx == new_block_idx) return;
+        const new_block = self.globals.blockByIndex(new_block_idx) orelse return error.InvalidGlobalBlock;
+        if (range_ptr.vm_mod) |vm_mod| {
+            try new_block.ensureCapacitySlots(self.allocator, vm_mod.global_count);
+        }
+        const old_block_idx = range_ptr.global_block_idx;
+        if (new_block_idx != 0) new_block.refcount +|= 1;
+        range_ptr.global_block_idx = new_block_idx;
+        if (range_ptr.vm_inst) |inst| {
+            inst.shared_globals = new_block;
+        }
+        var it = self.cells.valueIterator();
+        while (it.next()) |c| {
+            if (c.module_id == module_id) {
+                c.global_block_idx = new_block_idx;
+            }
+        }
+        if (old_block_idx != 0) {
+            self.globals.releaseBlock(old_block_idx);
+        }
+        self.bumpGeneration();
     }
 
     /// Unregister all cells owned by `module_id` (including dynamic VM closure cells referencing

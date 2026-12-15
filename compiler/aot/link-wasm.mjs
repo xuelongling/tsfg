@@ -473,6 +473,7 @@ function sanitizeStaticModuleSlug(raw) {
   let out = '';
   let hasAlnum = false;
   for (const ch of String(raw ?? '')) {
+    if (ch === '@') continue;
     const code = ch.charCodeAt(0);
     const isAlnum =
       (code >= 48 && code <= 57) ||
@@ -496,8 +497,12 @@ export async function compileTsToWasmAot(input, opts = {}) {
   const mode = opts.mode ?? 'main'; // 'main' | 'dylink' | 'static-obj'
   const isStaticObj = mode === 'static-obj';
   const threadingOpt = opts.webThreading ?? opts.threading ?? 'single'; // 'single' | 'shared' | 'auto'
-  const profile = normalizeProfile(opts.profile ?? (opts.optLevel === 'O0' ? 'debug' : 'release'));
+  const profile = normalizeProfile(
+    opts.profile ?? (opts.optLevel === 'O0' || opts.aotProfile === 'dev-hotreload' ? 'debug' : 'release'),
+  );
   const aotProfile = opts.aotProfile ?? (profile === 'debug' ? 'dev-hotreload' : 'release-patchable');
+  const isDevHotreload = aotProfile === 'dev-hotreload';
+  const clangProfile = isDevHotreload ? 'debug' : profile;
   const emitOnlyFnIds = Array.isArray(opts.emitOnlyFnIds)
     ? opts.emitOnlyFnIds.map((s) => String(s).trim()).filter(Boolean)
     : (typeof opts.emitOnlyFnIds === 'string'
@@ -544,7 +549,7 @@ export async function compileTsToWasmAot(input, opts = {}) {
     const cgStart = process.hrtime.bigint();
     const llPath = path.join(workDir, `${baseName}.${variant}.ll`);
     const aotMetaPath = path.join(workDir, `${baseName}.${variant}_aot_meta.json`);
-    const optArg = profile === 'debug' ? '--opt=O0' : '--opt=O2';
+    const optArg = isDevHotreload ? '--opt=O0' : '--opt=O2';
     const coreArgs = [
       '--emit=llvm-ir',
       `--target=${WASM32_WEB_TARGET.triple}`,
@@ -558,7 +563,7 @@ export async function compileTsToWasmAot(input, opts = {}) {
     if (variant === 'shared') coreArgs.push('--wasm-atomics');
     if (mode === 'dylink') coreArgs.push('--pic');
     if (isStaticObj) coreArgs.push(`--static-module=${staticModuleSlug}`);
-    if (profile === 'release' && (mode === 'main' || isStaticObj) && opts.useHotCalls !== true) {
+    if (!isDevHotreload && (mode === 'main' || isStaticObj) && opts.useHotCalls !== true) {
       coreArgs.push('--direct-calls');
     }
     if (emitOnlyFnIds.length > 0) coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
@@ -577,7 +582,7 @@ export async function compileTsToWasmAot(input, opts = {}) {
         clang: opts.clang,
         debug: opts.debug ?? true,
         pic: false,
-        profile,
+        profile: clangProfile,
         threading: variant,
       });
       variants[variant] = {
@@ -607,7 +612,7 @@ export async function compileTsToWasmAot(input, opts = {}) {
       outBrPath,
       outDebugPath,
       outWasmPath,
-      profile,
+      profile: clangProfile,
       tag: `${baseName}.${variant}`,
       threading: variant,
     });

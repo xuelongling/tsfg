@@ -8,7 +8,7 @@
 //   and emits a self-contained Linux x64 SDK layout (zero Node.js runtime, zero product `.mjs`) with docs,
 //   examples, SPDX 2.3 SBOM, SHA-256 manifest, and Ed25519 provenance.
 import { createHash } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
@@ -181,7 +181,7 @@ int main(int argc, char **argv) {
   }
   char self[PATH_MAX];
   ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
-  if (n <= 0 || (size_t)n >= sizeof(self)) {
+  if (n <= 0 || (size_t)n >= sizeof(self) - 1) {
     fprintf(stderr, "wasm-ld: failed to resolve /proc/self/exe\\n");
     return 127;
   }
@@ -559,6 +559,53 @@ async function buildLinuxCoreIrSharedLib(outRoot, opts = {}) {
   return outSo;
 }
 
+function isCoreIrArtifactStale(soPath) {
+  if (!soPath || !existsSync(soPath)) return true;
+  let artifactMtimeMs = 0;
+  try {
+    artifactMtimeMs = statSync(soPath).mtimeMs;
+  } catch {
+    return true;
+  }
+  const coreIrHeader = path.join(REPO_ROOT, 'include', 'tsfg_core_ir.h');
+  try {
+    if (existsSync(coreIrHeader) && statSync(coreIrHeader).mtimeMs > artifactMtimeMs) return true;
+  } catch {
+    return true;
+  }
+  const rootDir = path.join(REPO_ROOT, 'compiler', 'core-ir');
+  if (!existsSync(rootDir)) return false;
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (ent.name === 'build' || ent.name.startsWith('.')) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        stack.push(full);
+      } else if (
+        ent.name.endsWith('.cpp') ||
+        ent.name.endsWith('.h') ||
+        ent.name === 'CMakeLists.txt' ||
+        ent.name === 'sources.json'
+      ) {
+        try {
+          if (statSync(full).mtimeMs > artifactMtimeMs) return true;
+        } catch {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 /**
  * Cross-compile the native Zig master CLI (`tsfgc`) for Linux x86_64 GNU and resolve (or build)
  * the `libtsfg_core_ir.so` C-ABI compiler backend plus its `include/tsfg_core_ir.h` header.
@@ -593,12 +640,25 @@ export async function ensureLinuxCompilerArtifacts(opts = {}) {
     throw new Error('linux-sdk: native tsfgc Linux binary not found and tooling/tsfgc/build.zig absent');
   }
 
-  const shouldRebuildCoreIr = Boolean((opts.buildCoreIr || opts.forceRebuild) && opts.buildCoreIr !== false && !opts.coreIrSo);
+  const defaultCoreIrSo = path.join(outRoot, 'libtsfg_core_ir.so');
+  const explicitCoreIrSo = opts.coreIrSo || process.env.TSFG_LINUX_CORE_IR_SO || null;
+  const localCoreIrStale = !explicitCoreIrSo && existsSync(defaultCoreIrSo) && isCoreIrArtifactStale(defaultCoreIrSo);
+  const canBuildCoreIr = opts.buildCoreIr !== false && process.platform === 'linux' && Boolean(resolveMlirSdkDir(opts.mlirSdkDir, opts.llvmBinDir));
+  const shouldRebuildCoreIr = Boolean(
+    !opts.coreIrSo &&
+      opts.buildCoreIr !== false &&
+      (opts.buildCoreIr || opts.forceRebuild || (localCoreIrStale && canBuildCoreIr)),
+  );
+  if (localCoreIrStale && !shouldRebuildCoreIr) {
+    process.stderr.write(
+      `linux-sdk: warning: ${defaultCoreIrSo} is older than compiler/core-ir sources (re-run with --build-core-ir / --force-rebuild or pass TSFG_LINUX_CORE_IR_SO)\n`,
+    );
+  }
   let coreIrSo = shouldRebuildCoreIr
     ? null
-    : ([opts.coreIrSo, process.env.TSFG_LINUX_CORE_IR_SO, path.join(outRoot, 'libtsfg_core_ir.so')]
+    : ([opts.coreIrSo, process.env.TSFG_LINUX_CORE_IR_SO, defaultCoreIrSo]
       .find((candidate) => candidate && existsSync(candidate)) ?? null);
-  if ((!coreIrSo || shouldRebuildCoreIr) && !opts.coreIrSo && opts.buildCoreIr !== false && process.platform === 'linux' && resolveMlirSdkDir(opts.mlirSdkDir, opts.llvmBinDir)) {
+  if ((!coreIrSo || shouldRebuildCoreIr) && !opts.coreIrSo && canBuildCoreIr) {
     coreIrSo = await buildLinuxCoreIrSharedLib(outRoot, opts);
   }
   if (!coreIrSo && opts.requireCoreIrSo) {

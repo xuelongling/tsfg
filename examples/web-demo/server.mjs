@@ -11,7 +11,7 @@
 
 import http from "node:http";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureDemoAssets } from "./build-assets.mjs";
@@ -64,7 +64,17 @@ function createDemoServer({ isolated, manifest, peerUrls }) {
   return http.createServer(async (req, res) => {
     try {
       const reqUrl = new URL(req.url || "/", "http://localhost");
-      const pathname = decodeURIComponent(reqUrl.pathname);
+      let pathname;
+      try {
+        pathname = decodeURIComponent(reqUrl.pathname);
+      } catch (decodeErr) {
+        if (decodeErr instanceof URIError) {
+          res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Bad Request: malformed URI encoding");
+          return;
+        }
+        throw decodeErr;
+      }
 
       const baseHeaders = {
         "Cache-Control": "no-store",
@@ -138,7 +148,19 @@ function createDemoServer({ isolated, manifest, peerUrls }) {
         filePath = safeResolve(PUBLIC_DIR, pathname);
       }
 
-      if (!filePath || !existsSync(filePath)) {
+      if (!filePath) {
+        res.writeHead(404, { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" });
+        res.end(`Not Found: ${pathname}`);
+        return;
+      }
+
+      let st = null;
+      try {
+        st = await stat(filePath);
+      } catch {
+        st = null;
+      }
+      if (!st || !st.isFile()) {
         res.writeHead(404, { ...baseHeaders, "Content-Type": "text/plain; charset=utf-8" });
         res.end(`Not Found: ${pathname}`);
         return;

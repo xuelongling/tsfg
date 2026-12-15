@@ -80,13 +80,29 @@ pub const BoundRedirectTable = struct {
     binding: PatchRedirectBinding,
     vbase: u32 = 0,
     patched_slots_mask: u256 = 0,
-    ref_count: u32 = 1,
+    static_ref_count: u32 = 0,
     is_primary: bool = false,
+    module_name_buf: [TPAK_MAX_NAME_LEN]u8 = [_]u8{0} ** TPAK_MAX_NAME_LEN,
+    module_name_len: u16 = 0,
+    global_block_idx: u32 = 0,
+
+    pub fn moduleName(self: *const BoundRedirectTable) []const u8 {
+        return self.module_name_buf[0..self.module_name_len];
+    }
+
+    pub fn setModuleName(self: *BoundRedirectTable, name: []const u8) void {
+        const n: usize = @min(name.len, self.module_name_buf.len);
+        if (n > 0) @memcpy(self.module_name_buf[0..n], name[0..n]);
+        self.module_name_len = @intCast(n);
+    }
 };
 
 pub const TpakEngineHooks = struct {
     ctx: ?*anyopaque = null,
     init_vm_fn: *const fn (ctx: ?*anyopaque, vm_inst: *vm.VmInstance) void,
+    register_vm_fn: ?*const fn (ctx: ?*anyopaque, vm_mod: *const bc.VerifiedModule, vm_inst: *vm.VmInstance, target_gblk_idx: u32, mod_name: []const u8) TpakError!u32 = null,
+    rebind_vm_globals_fn: ?*const fn (ctx: ?*anyopaque, cross_tier_mod_id: u32, new_gblk_idx: u32) void = null,
+    unregister_vm_fn: ?*const fn (ctx: ?*anyopaque, cross_tier_mod_id: u32) void = null,
     is_quiescent_fn: *const fn (ctx: ?*anyopaque) bool,
     is_cold_mount_fn: *const fn (ctx: ?*anyopaque) bool,
 };
@@ -272,6 +288,9 @@ pub const TpakMountedModule = struct {
     bc_len: u32,
     owned_mod: *OwnedBcModule,
     vm_inst: *vm.VmInstance,
+    cross_tier_mod_id: u32 = 0,
+    bound_global_block_idx: u32 = 0,
+    target_module_name: []u8 = &.{},
 };
 
 pub const TpakSlotBinding = struct {
@@ -284,6 +303,7 @@ pub const TpakSlotBinding = struct {
     param_count: u16,
     sig_hash: u64,
     bc_fn_id: [32]u8,
+    module_name: []u8 = &.{},
     fn_name: []u8 = &.{},
 };
 
@@ -294,6 +314,8 @@ pub const TpakSlot = struct {
     modules: []TpakMountedModule,
     bindings: []TpakSlotBinding,
     tmeta_json: ?[]u8 = null,
+    hook_ctx: ?*anyopaque = null,
+    unregister_vm_fn: ?*const fn (ctx: ?*anyopaque, cross_tier_mod_id: u32) void = null,
     ref_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
     active_calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
@@ -347,10 +369,15 @@ pub const TpakSlot = struct {
 
     pub fn deinit(self: *TpakSlot, allocator: std.mem.Allocator) void {
         for (self.modules) |m| {
+            if (self.unregister_vm_fn) |unreg| {
+                if (m.cross_tier_mod_id != 0) unreg(self.hook_ctx, m.cross_tier_mod_id);
+            }
             m.vm_inst.destroy();
             m.owned_mod.release(allocator);
+            if (m.target_module_name.len > 0) allocator.free(m.target_module_name);
         }
         for (self.bindings) |b| {
+            if (b.module_name.len > 0) allocator.free(b.module_name);
             if (b.fn_name.len > 0) allocator.free(b.fn_name);
         }
         if (self.modules.len > 0) allocator.free(self.modules);
@@ -488,10 +515,10 @@ pub const TpakManager = struct {
 
     fn syncAllBoundTablesLocked(self: *TpakManager, active_slot: ?*TpakSlot) void {
         if (active_slot) |s| {
-            resolveSlotBindingsForTables(&self.bound_tables, s);
+            resolveSlotBindingsForTables(&self.bound_tables, s, self.engine_hooks);
         }
         if (self.last_known_good_tpak.load(.acquire)) |lkg| {
-            resolveSlotBindingsForTables(&self.bound_tables, lkg);
+            resolveSlotBindingsForTables(&self.bound_tables, lkg, self.engine_hooks);
         }
         for (&self.bound_tables) |*slot| {
             if (slot.*) |*bt| {
@@ -548,22 +575,22 @@ pub const TpakManager = struct {
         defer hr.publish_lock.unlock();
 
         var primary_idx: ?usize = null;
-        var free_idx: ?usize = null;
         for (&self.bound_tables, 0..) |*slot, i| {
             if (slot.*) |bt| {
                 if (bt.is_primary) primary_idx = i;
-            } else if (free_idx == null) {
-                free_idx = i;
             }
         }
 
         if (table_ptr == null or descriptors == null or slot_count == 0) {
             if (primary_idx) |pi| {
                 var prev = &self.bound_tables[pi].?;
-                syncGlobalRedirectSlots(prev.binding, prev.vbase, &prev.patched_slots_mask, 0);
-                unregisterGlobalRedirectTable(prev.binding);
-                self.bound_tables[pi] = null;
-                self.bound_table_count -|= 1;
+                prev.is_primary = false;
+                if (prev.static_ref_count == 0) {
+                    syncGlobalRedirectSlots(prev.binding, prev.vbase, &prev.patched_slots_mask, 0);
+                    unregisterGlobalRedirectTable(prev.binding);
+                    self.bound_tables[pi] = null;
+                    self.bound_table_count -|= 1;
+                }
                 self.bound_tables_gen +%= 1;
                 self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
             }
@@ -578,9 +605,68 @@ pub const TpakManager = struct {
             .trampolines = trampolines_opt orelse &HR_SLOT_TRAMPOLINES,
         };
 
+        var existing_idx: ?usize = null;
+        for (&self.bound_tables, 0..) |*slot, i| {
+            if (slot.*) |bt| {
+                if (bt.binding.table_ptr == binding.table_ptr) {
+                    existing_idx = i;
+                    break;
+                }
+            }
+        }
+
+        if (existing_idx) |ei| {
+            const existing = &self.bound_tables[ei].?;
+            if (existing.static_ref_count > 0) {
+                if (existing.binding.descriptors != binding.descriptors or existing.binding.slot_count != binding.slot_count) {
+                    return error.SlotBindingMismatch;
+                }
+                if (primary_idx) |pi| {
+                    if (pi != ei) {
+                        var prev = &self.bound_tables[pi].?;
+                        prev.is_primary = false;
+                        if (prev.static_ref_count == 0) {
+                            syncGlobalRedirectSlots(prev.binding, prev.vbase, &prev.patched_slots_mask, 0);
+                            unregisterGlobalRedirectTable(prev.binding);
+                            self.bound_tables[pi] = null;
+                            self.bound_table_count -|= 1;
+                        }
+                    }
+                }
+                existing.is_primary = true;
+                self.bound_tables_gen +%= 1;
+                self.redirect_binding = binding;
+                self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
+                return;
+            }
+            if (!existing.binding.eql(binding)) {
+                syncGlobalRedirectSlots(existing.binding, existing.vbase, &existing.patched_slots_mask, 0);
+                unregisterGlobalRedirectTable(existing.binding);
+                const vbase = registerGlobalRedirectTable(binding) catch |err| {
+                    self.bound_tables[ei] = null;
+                    self.bound_table_count -|= 1;
+                    self.redirect_binding = null;
+                    self.bound_tables_gen +%= 1;
+                    self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
+                    return err;
+                };
+                existing.* = .{
+                    .binding = binding,
+                    .vbase = vbase,
+                    .patched_slots_mask = 0,
+                    .static_ref_count = 0,
+                    .is_primary = true,
+                };
+                self.bound_tables_gen +%= 1;
+            }
+            self.redirect_binding = binding;
+            self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
+            return;
+        }
+
         if (primary_idx) |pi| {
             var prev = &self.bound_tables[pi].?;
-            if (!prev.binding.eql(binding)) {
+            if (prev.static_ref_count == 0) {
                 syncGlobalRedirectSlots(prev.binding, prev.vbase, &prev.patched_slots_mask, 0);
                 unregisterGlobalRedirectTable(prev.binding);
                 const vbase = registerGlobalRedirectTable(binding) catch |err| {
@@ -595,29 +681,43 @@ pub const TpakManager = struct {
                     .binding = binding,
                     .vbase = vbase,
                     .patched_slots_mask = 0,
-                    .ref_count = 1,
+                    .static_ref_count = 0,
                     .is_primary = true,
                 };
                 self.bound_tables_gen +%= 1;
+                self.redirect_binding = binding;
+                self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
+                return;
             }
-        } else {
-            const fi = free_idx orelse return error.SlotBindingMismatch;
-            const vbase = try registerGlobalRedirectTable(binding);
-            self.bound_tables[fi] = .{
-                .binding = binding,
-                .vbase = vbase,
-                .patched_slots_mask = 0,
-                .ref_count = 1,
-                .is_primary = true,
-            };
-            self.bound_table_count += 1;
-            self.bound_tables_gen +%= 1;
         }
+
+        var free_idx: ?usize = null;
+        for (&self.bound_tables, 0..) |*slot, i| {
+            if (slot.* == null) {
+                free_idx = i;
+                break;
+            }
+        }
+        const fi = free_idx orelse return error.SlotBindingMismatch;
+        const vbase = try registerGlobalRedirectTable(binding);
+        if (primary_idx) |pi| {
+            self.bound_tables[pi].?.is_primary = false;
+        }
+        self.bound_tables[fi] = .{
+            .binding = binding,
+            .vbase = vbase,
+            .patched_slots_mask = 0,
+            .static_ref_count = 0,
+            .is_primary = true,
+        };
+        self.bound_table_count += 1;
+        self.bound_tables_gen +%= 1;
         self.redirect_binding = binding;
         self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
     }
 
-    /// Bind an additional per-module static AOT `PatchRedirectTable` (refcounted by `table_ptr`).
+    /// Bind an additional per-module static AOT `PatchRedirectTable` (deduplicated & refcounted by `table_ptr`
+    /// across ALL bound tables including `is_primary`).
     pub fn bindStaticRedirectTable(
         self: *TpakManager,
         hr: *HotReloadRuntime,
@@ -625,8 +725,11 @@ pub const TpakManager = struct {
         descriptors: [*]const host_types.TsfgPatchRedirectEntry,
         slot_count: u32,
         trampolines_opt: ?TrampolineTable,
+        module_name: []const u8,
+        global_block_idx: u32,
     ) TpakError!void {
         if (slot_count == 0 or slot_count > MAX_PATCH_REDIRECT_SLOTS) return error.SlotBindingMismatch;
+        if (module_name.len > TPAK_MAX_NAME_LEN) return error.SlotBindingMismatch;
         hr.publish_lock.lock();
         defer hr.publish_lock.unlock();
 
@@ -640,11 +743,28 @@ pub const TpakManager = struct {
         var free_idx: ?usize = null;
         for (&self.bound_tables, 0..) |*slot, i| {
             if (slot.*) |*bt| {
-                if (!bt.is_primary and bt.binding.table_ptr == table_ptr) {
+                if (bt.binding.table_ptr == table_ptr) {
                     if (bt.binding.descriptors != descriptors or bt.binding.slot_count != slot_count) {
                         return error.SlotBindingMismatch;
                     }
-                    bt.ref_count += 1;
+                    const cur_name = bt.moduleName();
+                    if (cur_name.len > 0 and module_name.len > 0 and !std.mem.eql(u8, cur_name, module_name)) {
+                        return error.SlotBindingMismatch;
+                    }
+                    var metadata_updated = false;
+                    if (cur_name.len == 0 and module_name.len > 0) {
+                        bt.setModuleName(module_name);
+                        metadata_updated = true;
+                    }
+                    if (bt.global_block_idx == 0 and global_block_idx != 0) {
+                        bt.global_block_idx = global_block_idx;
+                        metadata_updated = true;
+                    }
+                    bt.static_ref_count += 1;
+                    if (metadata_updated) {
+                        self.bound_tables_gen +%= 1;
+                        self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
+                    }
                     return;
                 }
             } else if (free_idx == null) {
@@ -653,13 +773,16 @@ pub const TpakManager = struct {
         }
         const fi = free_idx orelse return error.SlotBindingMismatch;
         const vbase = try registerGlobalRedirectTable(binding);
-        self.bound_tables[fi] = .{
+        var entry = BoundRedirectTable{
             .binding = binding,
             .vbase = vbase,
             .patched_slots_mask = 0,
-            .ref_count = 1,
+            .static_ref_count = 1,
             .is_primary = false,
+            .global_block_idx = global_block_idx,
         };
+        entry.setModuleName(module_name);
+        self.bound_tables[fi] = entry;
         self.bound_table_count += 1;
         self.bound_tables_gen +%= 1;
         self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
@@ -675,17 +798,21 @@ pub const TpakManager = struct {
         defer hr.publish_lock.unlock();
         for (&self.bound_tables) |*slot| {
             if (slot.*) |*bt| {
-                if (!bt.is_primary and bt.binding.table_ptr == table_ptr) {
-                    if (bt.ref_count > 1) {
-                        bt.ref_count -= 1;
-                        return;
+                if (bt.binding.table_ptr == table_ptr and bt.static_ref_count > 0) {
+                    bt.static_ref_count -= 1;
+                    if (bt.static_ref_count == 0) {
+                        if (!bt.is_primary) {
+                            syncGlobalRedirectSlots(bt.binding, bt.vbase, &bt.patched_slots_mask, 0);
+                            unregisterGlobalRedirectTable(bt.binding);
+                            slot.* = null;
+                            self.bound_table_count -|= 1;
+                        } else {
+                            bt.global_block_idx = 0;
+                            bt.module_name_len = 0;
+                        }
+                        self.bound_tables_gen +%= 1;
+                        self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
                     }
-                    syncGlobalRedirectSlots(bt.binding, bt.vbase, &bt.patched_slots_mask, 0);
-                    unregisterGlobalRedirectTable(bt.binding);
-                    slot.* = null;
-                    self.bound_table_count -|= 1;
-                    self.bound_tables_gen +%= 1;
-                    self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
                     return;
                 }
             }
@@ -786,7 +913,7 @@ pub const TpakManager = struct {
             return err;
         };
 
-        const new_slot = buildMountedSlot(hr, &parsed, hooks_snapshot) catch |err| {
+        const new_slot = buildMountedSlot(hr, &parsed, &tables_snapshot, hooks_snapshot) catch |err| {
             self.recordReject(hr);
             return err;
         };
@@ -936,7 +1063,7 @@ pub const TpakManager = struct {
             }
             if (hr.attached_vm) |vi| vi.invalidateInlineCaches();
 
-            resolveSlotBindingsForTables(&self.bound_tables, new_slot);
+            resolveSlotBindingsForTables(&self.bound_tables, new_slot, self.engine_hooks);
             evicted_lkg = self.last_known_good_tpak.load(.acquire);
             self.last_known_good_tpak.store(self.active_tpak.load(.acquire), .release);
             self.active_tpak.store(new_slot, .release);
@@ -1069,13 +1196,19 @@ pub const TpakManager = struct {
 };
 
 fn entryMatchesTable(
-    rb: PatchRedirectBinding,
+    bt: *const BoundRedirectTable,
+    module_name: []const u8,
     slot_id: u32,
     param_count: u16,
     sig_hash: u64,
     fn_name: []const u8,
 ) bool {
+    const rb = bt.binding;
     if (slot_id >= rb.slot_count or slot_id >= MAX_PATCH_REDIRECT_SLOTS) return false;
+    const tbl_mod = bt.moduleName();
+    if (tbl_mod.len > 0 and module_name.len > 0 and !std.mem.eql(u8, tbl_mod, module_name)) {
+        return false;
+    }
     const desc = rb.descriptors[slot_id];
     if (desc.param_count != param_count) return false;
     // Fail closed when host descriptor requires a non-zero signature hash (even if sig_hash == 0)
@@ -1089,30 +1222,51 @@ fn entryMatchesTable(
 
 fn findUniqueMatchingTable(
     tables: *const [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable,
+    module_name: []const u8,
     slot_id: u32,
     param_count: u16,
     sig_hash: u64,
     fn_name: []const u8,
 ) ?BoundRedirectTable {
+    var named_matched: ?BoundRedirectTable = null;
+    var named_count: u32 = 0;
+    var named_exact_matched: ?BoundRedirectTable = null;
+    var named_exact_count: u32 = 0;
+
     var matched: ?BoundRedirectTable = null;
     var match_count: u32 = 0;
     var exact_matched: ?BoundRedirectTable = null;
     var exact_count: u32 = 0;
+
     for (tables) |*slot| {
         const bt = if (slot.*) |*b| b else continue;
-        if (!entryMatchesTable(bt.binding, slot_id, param_count, sig_hash, fn_name)) continue;
-        matched = bt.*;
-        match_count += 1;
+        if (!entryMatchesTable(bt, module_name, slot_id, param_count, sig_hash, fn_name)) continue;
         const desc = bt.binding.descriptors[slot_id];
         const has_exact_name = if (desc.fn_name) |dn|
             (std.mem.span(dn).len > 0 and std.mem.eql(u8, std.mem.span(dn), fn_name))
         else
             false;
-        if (has_exact_name and desc.sig_hash != 0 and desc.sig_hash == sig_hash) {
-            exact_matched = bt.*;
-            exact_count += 1;
+        const is_exact_sig = has_exact_name and desc.sig_hash != 0 and desc.sig_hash == sig_hash;
+
+        const tbl_mod = bt.moduleName();
+        if (tbl_mod.len > 0 and module_name.len > 0 and std.mem.eql(u8, tbl_mod, module_name)) {
+            named_matched = bt.*;
+            named_count += 1;
+            if (is_exact_sig) {
+                named_exact_matched = bt.*;
+                named_exact_count += 1;
+            }
+        } else {
+            matched = bt.*;
+            match_count += 1;
+            if (is_exact_sig) {
+                exact_matched = bt.*;
+                exact_count += 1;
+            }
         }
     }
+    if (named_count == 1) return named_matched;
+    if (named_count > 1) return if (named_exact_count == 1) named_exact_matched else null;
     if (match_count == 1) return matched;
     if (exact_count == 1) return exact_matched;
     return null;
@@ -1133,7 +1287,7 @@ fn validateRedirectContractsMulti(
     for (entries) |ent| {
         if (ent.slot_id == TPAK_NO_SLOT) continue;
         if (ent.sig_hash != sigHash64FromDigest(ent.sig_sha256)) return error.SlotBindingMismatch;
-        if (findUniqueMatchingTable(tables, ent.slot_id, ent.param_count, ent.sig_hash, ent.fn_name) == null) {
+        if (findUniqueMatchingTable(tables, ent.module_name, ent.slot_id, ent.param_count, ent.sig_hash, ent.fn_name) == null) {
             return error.SlotBindingMismatch;
         }
     }
@@ -1142,19 +1296,34 @@ fn validateRedirectContractsMulti(
 fn resolveSlotBindingsForTables(
     tables: *const [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable,
     slot: *TpakSlot,
+    hooks: ?TpakEngineHooks,
 ) void {
     for (slot.bindings) |*b| {
         b.resolved_table_ptr = null;
         b.resolved_vslot = TPAK_NO_SLOT;
         if (b.slot_id == TPAK_NO_SLOT) continue;
-        if (findUniqueMatchingTable(tables, b.slot_id, b.param_count, b.sig_hash, b.fn_name)) |bt| {
+        if (findUniqueMatchingTable(tables, b.module_name, b.slot_id, b.param_count, b.sig_hash, b.fn_name)) |bt| {
             b.resolved_table_ptr = bt.binding.table_ptr;
             b.resolved_vslot = bt.vbase + b.slot_id;
+            const mod_ptr = &slot.modules[b.module_idx];
+            if (bt.global_block_idx != 0 and mod_ptr.bound_global_block_idx != bt.global_block_idx) {
+                if (hooks) |eh| {
+                    if (eh.rebind_vm_globals_fn) |rebind_fn| {
+                        rebind_fn(eh.ctx, mod_ptr.cross_tier_mod_id, bt.global_block_idx);
+                        mod_ptr.bound_global_block_idx = bt.global_block_idx;
+                    }
+                }
+            }
         }
     }
 }
 
-fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks: ?TpakEngineHooks) TpakError!*TpakSlot {
+fn buildMountedSlot(
+    hr: *HotReloadRuntime,
+    parsed: *const TpakParsedView,
+    tables: *const [MAX_BOUND_REDIRECT_TABLES]?BoundRedirectTable,
+    hooks: ?TpakEngineHooks,
+) TpakError!*TpakSlot {
     if (parsed.native_section.len > 0 or (parsed.header.flags & host_types.TSFG_TPAK_FLAG_HAS_NATIVE) != 0) {
         return error.NativeSectionForbidden;
     }
@@ -1162,8 +1331,14 @@ fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks:
     var mounted_mods: std.ArrayListUnmanaged(TpakMountedModule) = .empty;
     errdefer {
         for (mounted_mods.items) |m| {
+            if (hooks) |eh| {
+                if (eh.unregister_vm_fn) |unreg| {
+                    if (m.cross_tier_mod_id != 0) unreg(eh.ctx, m.cross_tier_mod_id);
+                }
+            }
             m.vm_inst.destroy();
             m.owned_mod.release(hr.allocator);
+            if (m.target_module_name.len > 0) hr.allocator.free(m.target_module_name);
         }
         mounted_mods.deinit(hr.allocator);
     }
@@ -1172,6 +1347,7 @@ fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks:
     var initialized_bindings: usize = 0;
     errdefer {
         for (bindings[0..initialized_bindings]) |b| {
+            if (b.module_name.len > 0) hr.allocator.free(b.module_name);
             if (b.fn_name.len > 0) hr.allocator.free(b.fn_name);
         }
         hr.allocator.free(bindings);
@@ -1180,7 +1356,10 @@ fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks:
     for (parsed.entries, 0..) |ent, idx| {
         var mod_idx: ?u32 = null;
         for (mounted_mods.items, 0..) |m, mi| {
-            if (m.bc_offset == ent.bytecode_offset and m.bc_len == ent.bytecode_len) {
+            if (m.bc_offset == ent.bytecode_offset and
+                m.bc_len == ent.bytecode_len and
+                std.mem.eql(u8, m.target_module_name, ent.module_name))
+            {
                 mod_idx = @intCast(mi);
                 break;
             }
@@ -1198,8 +1377,35 @@ fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks:
                 owned_mod.release(hr.allocator);
                 return error.OutOfMemory;
             };
+            const owned_target_mod: []u8 = if (ent.module_name.len > 0)
+                (hr.allocator.dupe(u8, ent.module_name) catch {
+                    vm_inst.destroy();
+                    owned_mod.release(hr.allocator);
+                    return error.OutOfMemory;
+                })
+            else
+                &.{};
+
+            const target_gblk_idx: u32 = if (ent.slot_id != TPAK_NO_SLOT)
+                (if (findUniqueMatchingTable(tables, ent.module_name, ent.slot_id, ent.param_count, ent.sig_hash, ent.fn_name)) |bt|
+                    bt.global_block_idx
+                else
+                    0)
+            else
+                0;
+
+            var ct_mod_id: u32 = 0;
             if (hooks) |eh| {
-                eh.init_vm_fn(eh.ctx, vm_inst);
+                if (eh.register_vm_fn) |reg_fn| {
+                    ct_mod_id = reg_fn(eh.ctx, &owned_mod.mod, vm_inst, target_gblk_idx, ent.module_name) catch |err| {
+                        if (owned_target_mod.len > 0) hr.allocator.free(owned_target_mod);
+                        vm_inst.destroy();
+                        owned_mod.release(hr.allocator);
+                        return err;
+                    };
+                } else {
+                    eh.init_vm_fn(eh.ctx, vm_inst);
+                }
             } else if (hr.attached_vm) |att| {
                 vm_inst.hot_dispatch_hook = att.hot_dispatch_hook;
                 vm_inst.host_fn_hook = att.host_fn_hook;
@@ -1211,7 +1417,16 @@ fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks:
                 .bc_len = ent.bytecode_len,
                 .owned_mod = owned_mod,
                 .vm_inst = vm_inst,
+                .cross_tier_mod_id = ct_mod_id,
+                .bound_global_block_idx = if (vm_inst.shared_globals) |sg| sg.block_idx else 0,
+                .target_module_name = owned_target_mod,
             }) catch {
+                if (hooks) |eh| {
+                    if (eh.unregister_vm_fn) |unreg| {
+                        if (ct_mod_id != 0) unreg(eh.ctx, ct_mod_id);
+                    }
+                }
+                if (owned_target_mod.len > 0) hr.allocator.free(owned_target_mod);
                 vm_inst.destroy();
                 owned_mod.release(hr.allocator);
                 return error.OutOfMemory;
@@ -1228,6 +1443,11 @@ fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks:
         }
         if (ent.sig_hash != sigHash64FromDigest(ent.sig_sha256)) return error.SlotBindingMismatch;
 
+        const owned_mod_name: []u8 = if (ent.module_name.len > 0)
+            (hr.allocator.dupe(u8, ent.module_name) catch return error.OutOfMemory)
+        else
+            &.{};
+        errdefer if (owned_mod_name.len > 0) hr.allocator.free(owned_mod_name);
         const owned_fn_name: []u8 = if (ent.fn_name.len > 0)
             (hr.allocator.dupe(u8, ent.fn_name) catch return error.OutOfMemory)
         else
@@ -1240,6 +1460,7 @@ fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks:
             .param_count = ent.param_count,
             .sig_hash = ent.sig_hash,
             .bc_fn_id = vfn.function_id,
+            .module_name = owned_mod_name,
             .fn_name = owned_fn_name,
         };
         initialized_bindings = idx + 1;
@@ -1262,6 +1483,8 @@ fn buildMountedSlot(hr: *HotReloadRuntime, parsed: *const TpakParsedView, hooks:
         .modules = mods_owned,
         .bindings = bindings,
         .tmeta_json = tmeta_copy,
+        .hook_ctx = if (hooks) |eh| eh.ctx else null,
+        .unregister_vm_fn = if (hooks) |eh| eh.unregister_vm_fn else null,
     };
     return new_slot;
 }

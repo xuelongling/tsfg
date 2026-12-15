@@ -361,6 +361,7 @@ pub const TsfgEngine = struct {
         }
         self.retired_bc_modules.deinit(alloc);
         self.retired_bc_modules = .empty;
+        self.hot.tpak.deinit(&self.hot);
         self.cross_tier.deinit(&self.rt.gc);
         for (self.vm_instances.items) |inst| inst.destroy();
         self.vm_instances.deinit(alloc);
@@ -718,6 +719,20 @@ fn vmEngineHostFnHook(ctx: *anyopaque, vm_inst: *vm.VmInstance, name_u16: []cons
     const fn_ptr = eng.host_native_fns.get(name_utf8) orelse {
         return .{ .handled = true, .trapped = true, .trap_code = "r01-t-invalid-handle" };
     };
+    const prev_static_gblk = eng.aot.active_static_global_block_idx;
+    const prev_static_cbase = eng.aot.active_static_cell_base;
+    const prev_static_fcount = eng.aot.active_static_fn_count;
+    const prev_static_mid = eng.aot.active_static_mod_id;
+    eng.aot.active_static_global_block_idx = 0;
+    eng.aot.active_static_cell_base = 0;
+    eng.aot.active_static_fn_count = 0;
+    eng.aot.active_static_mod_id = 0;
+    defer {
+        eng.aot.active_static_global_block_idx = prev_static_gblk;
+        eng.aot.active_static_cell_base = prev_static_cbase;
+        eng.aot.active_static_fn_count = prev_static_fcount;
+        eng.aot.active_static_mod_id = prev_static_mid;
+    }
     return invokeEngineNativeFn(eng, vm_inst, fn_ptr, null, args);
 }
 
@@ -772,6 +787,21 @@ pub fn callHostFn(handle: ?*anyopaque, name_ptr: ?[*]const u8, name_len: usize, 
     if (!rooted.prepareRaw(eng, args_ptr, argc)) {
         eng.aot.setTrap(TRAP_OOM);
         return TRAP_OOM;
+    }
+
+    const prev_static_gblk = eng.aot.active_static_global_block_idx;
+    const prev_static_cbase = eng.aot.active_static_cell_base;
+    const prev_static_fcount = eng.aot.active_static_fn_count;
+    const prev_static_mid = eng.aot.active_static_mod_id;
+    eng.aot.active_static_global_block_idx = 0;
+    eng.aot.active_static_cell_base = 0;
+    eng.aot.active_static_fn_count = 0;
+    eng.aot.active_static_mod_id = 0;
+    defer {
+        eng.aot.active_static_global_block_idx = prev_static_gblk;
+        eng.aot.active_static_cell_base = prev_static_cbase;
+        eng.aot.active_static_fn_count = prev_static_fcount;
+        eng.aot.active_static_mod_id = prev_static_mid;
     }
 
     const status = fn_ptr(handle, null, rooted.ptr, argc, out_val);

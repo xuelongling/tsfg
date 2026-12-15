@@ -1389,6 +1389,98 @@ test "static-obj CLI args, validation, and STATIC_MODULE emit flags for native a
     const flags_wasm_shared = aot_mod.buildCoreIrEmitFlagsWithThreading("wasm32-web", "static-obj", "release-patchable", false, null, false, "shared");
     try std.testing.expect((flags_wasm_shared & core_mod.EmitFlags.STATIC_MODULE) != 0);
     try std.testing.expect((flags_wasm_shared & core_mod.EmitFlags.WASM_ATOMICS) != 0);
+
+    // P1 #8: @scope/pkg normalizes consistently between sanitizeStaticSlugAlloc and sanitizeArtifactStemAlloc
+    const ws_manifest = @import("workspace-manifest.zig");
+    const s_scope = try aot_mod.sanitizeStaticSlugAlloc(std.testing.allocator, "@dong/counter");
+    defer std.testing.allocator.free(s_scope);
+    const stem_scope = try ws_manifest.sanitizeArtifactStemAlloc(std.testing.allocator, "@dong/counter");
+    defer std.testing.allocator.free(stem_scope);
+    try std.testing.expectEqualStrings("dong_counter", s_scope);
+    try std.testing.expectEqualStrings(stem_scope, s_scope);
+
+    // P2 #12: HELP_TEXT and usage errors document static-obj and --static-module
+    try std.testing.expect(std.mem.indexOf(u8, args_mod.HELP_TEXT, "static-obj") != null);
+    try std.testing.expect(std.mem.indexOf(u8, args_mod.HELP_TEXT, "--static-module") != null);
+    const bad_emit = try args_mod.parseArgs(a, &.{ "build", "--emit", "bogus" });
+    try std.testing.expect(bad_emit == .usage_error);
+    try std.testing.expect(std.mem.indexOf(u8, bad_emit.usage_error, "static-obj") != null);
+    const bad_mode = try args_mod.parseArgs(a, &.{ "build", "--mode", "bogus" });
+    try std.testing.expect(bad_mode == .usage_error);
+    try std.testing.expect(std.mem.indexOf(u8, bad_mode.usage_error, "static-obj") != null);
+}
+
+test "workspace static-obj staticModule override, collision rejection, JSON output, and cache key salt" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const ws_manifest = @import("workspace-manifest.zig");
+    const ws_cache = @import("workspace-cache.zig");
+
+    // 1. parseManifestStaticModule validation
+    const ok_p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"staticModule\":\"ui_hud_alt\"}", .{});
+    defer ok_p.deinit();
+    try std.testing.expectEqualStrings("ui_hud_alt", (try ws_manifest.parseManifestStaticModule(ok_p.value.object)).?);
+
+    const bad_p = try std.json.parseFromSlice(std.json.Value, alloc, "{\"staticModule\":\"ui-hud\"}", .{});
+    defer bad_p.deinit();
+    try std.testing.expectError(error.InvalidStaticModule, ws_manifest.parseManifestStaticModule(bad_p.value.object));
+
+    // 2. Build key includes staticModule slug
+    const k1 = try ws_cache.computeBuildKeyWithStaticSlugAlloc(alloc, "{}", "full", "aot", "", false, true, "linux-x86_64-gnu", "static-obj", "release-patchable", "single", "slug_a", &.{}, &.{});
+    defer alloc.free(k1.prefixed);
+    const k2 = try ws_cache.computeBuildKeyWithStaticSlugAlloc(alloc, "{}", "full", "aot", "", false, true, "linux-x86_64-gnu", "static-obj", "release-patchable", "single", "slug_b", &.{}, &.{});
+    defer alloc.free(k2.prefixed);
+    try std.testing.expect(!std.mem.eql(u8, k1.prefixed, k2.prefixed));
+
+    // 3. TargetBuildOutcome JSON emits "staticModule"
+    var outcome = ws_manifest.TargetBuildOutcome{
+        .allocator = alloc,
+        .name = try alloc.dupe(u8, "@dong/counter"),
+        .project_dir = try alloc.dupe(u8, "/tmp/counter"),
+        .build_key = try alloc.dupe(u8, "sha256:abc"),
+        .output_digest = try alloc.dupe(u8, "sha256:def"),
+        .reflection_mode = try alloc.dupe(u8, "full"),
+        .execution_tier = try alloc.dupe(u8, "aot"),
+        .aot_profile = try alloc.dupe(u8, "release-patchable"),
+        .static_module = try alloc.dupe(u8, "dong_counter"),
+    };
+    defer outcome.deinit();
+    var json_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_buf.deinit(alloc);
+    try ws_manifest.appendSingleProjectSummaryJson(&json_buf, alloc, &outcome, false);
+    try std.testing.expect(std.mem.indexOf(u8, json_buf.items, "\"staticModule\":\"dong_counter\"") != null);
+
+    // 4. Workspace collision detection: inline targets `ui-hud` + `ui_hud` collide unless disambiguated via staticModule
+    const dup_ws_json =
+        \\{"targets":[
+        \\  {"name":"ui-hud","entryFile":"a.ts","aotMode":"static-obj"},
+        \\  {"name":"ui_hud","entryFile":"b.ts","aotMode":"static-obj"}
+        \\]}
+    ;
+    const dup_parsed = try std.json.parseFromSlice(std.json.Value, alloc, dup_ws_json, .{});
+    defer dup_parsed.deinit();
+    const b_opts = args_mod.BuildOpts{ .emit_aot = true, .aot_mode = "static-obj", .target = "linux-x86_64-gnu" };
+    try std.testing.expectError(
+        error.DuplicateStaticModuleSlug,
+        ws_manifest.loadWorkspaceTargetsAlloc(alloc, io, "/tmp/ws", "/tmp/ws/tsfg.project.json", dup_parsed.value.object, b_opts),
+    );
+
+    const ok_ws_json =
+        \\{"targets":[
+        \\  {"name":"ui-hud","entryFile":"a.ts","aotMode":"static-obj","staticModule":"ui_hud_primary"},
+        \\  {"name":"ui_hud","entryFile":"b.ts","aotMode":"static-obj"}
+        \\]}
+    ;
+    const ok_parsed = try std.json.parseFromSlice(std.json.Value, alloc, ok_ws_json, .{});
+    defer ok_parsed.deinit();
+    const ws_targets = (try ws_manifest.loadWorkspaceTargetsAlloc(alloc, io, "/tmp/ws", "/tmp/ws/tsfg.project.json", ok_parsed.value.object, b_opts)).?;
+    defer {
+        for (ws_targets) |*t| t.deinit(alloc);
+        alloc.free(ws_targets);
+    }
+    try std.testing.expectEqual(@as(usize, 2), ws_targets.len);
+    try std.testing.expectEqualStrings("ui_hud_primary", ws_targets[0].static_module.?);
+    try std.testing.expect(ws_targets[1].static_module == null);
 }
 
 test {

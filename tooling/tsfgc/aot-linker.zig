@@ -109,6 +109,7 @@ pub fn sanitizeStaticSlugAlloc(allocator: std.mem.Allocator, raw: []const u8) ![
     errdefer buf.deinit(allocator);
     var has_alnum = false;
     for (raw) |c| {
+        if (c == '@') continue;
         if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')) {
             try buf.append(allocator, c);
             has_alnum = true;

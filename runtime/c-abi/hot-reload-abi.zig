@@ -411,6 +411,43 @@ fn attachEngineTpakVmHooks(ctx: ?*anyopaque, vm_inst: *@import("../tsfg-vm.zig")
     vm_inst.shared_globals = eng.cross_tier.globals.defaultBlock();
 }
 
+fn registerEngineTpakVm(
+    ctx: ?*anyopaque,
+    vm_mod: *const @import("../tsfg-bytecode.zig").VerifiedModule,
+    vm_inst: *@import("../tsfg-vm.zig").VmInstance,
+    target_gblk_idx: u32,
+    mod_name: []const u8,
+) tpak_loader.TpakError!u32 {
+    const eng: *TsfgEngine = @ptrCast(@alignCast(ctx orelse return error.InvalidFormat));
+    eng.attachVmHooks(vm_inst);
+    eng.hot.publish_lock.lock();
+    defer eng.hot.publish_lock.unlock();
+    const shared_block = if (target_gblk_idx != 0)
+        (eng.cross_tier.globals.blockByIndex(target_gblk_idx) orelse eng.cross_tier.globals.defaultBlock())
+    else if (eng.hot.attached_vm) |att|
+        (att.shared_globals orelse eng.cross_tier.globals.defaultBlock())
+    else
+        eng.cross_tier.globals.defaultBlock();
+    const reg = eng.cross_tier.registerVmModule(vm_mod, vm_inst, shared_block, mod_name) catch {
+        return error.OutOfMemory;
+    };
+    return reg.module_id;
+}
+
+fn rebindEngineTpakVmGlobalsLocked(ctx: ?*anyopaque, cross_tier_mod_id: u32, new_gblk_idx: u32) void {
+    if (cross_tier_mod_id == 0) return;
+    const eng: *TsfgEngine = @ptrCast(@alignCast(ctx orelse return));
+    eng.cross_tier.rebindModuleGlobals(cross_tier_mod_id, new_gblk_idx) catch {};
+}
+
+fn unregisterEngineTpakVm(ctx: ?*anyopaque, cross_tier_mod_id: u32) void {
+    if (cross_tier_mod_id == 0) return;
+    const eng: *TsfgEngine = @ptrCast(@alignCast(ctx orelse return));
+    eng.hot.publish_lock.lock();
+    defer eng.hot.publish_lock.unlock();
+    eng.cross_tier.unregisterModule(cross_tier_mod_id);
+}
+
 fn engineQuiescentHook(ctx: ?*anyopaque) bool {
     const eng: *const TsfgEngine = @ptrCast(@alignCast(ctx orelse return false));
     return isEngineQuiescent(eng);
@@ -426,6 +463,9 @@ fn ensureEngineTpakHooks(eng: *TsfgEngine) void {
         eng.hot.tpak.setEngineHooks(.{
             .ctx = eng,
             .init_vm_fn = &attachEngineTpakVmHooks,
+            .register_vm_fn = &registerEngineTpakVm,
+            .rebind_vm_globals_fn = &rebindEngineTpakVmGlobalsLocked,
+            .unregister_vm_fn = &unregisterEngineTpakVm,
             .is_quiescent_fn = &engineQuiescentHook,
             .is_cold_mount_fn = &engineColdMountHook,
         });
@@ -479,25 +519,16 @@ fn dispatchEngineRedirectSlot(
     }
 
     const m = slot.modules[binding.module_idx];
-    // Preserve static-module global block isolation if invoked from a static AOT module,
-    // without overriding `m.vm_inst.cell_base` (the `.tpak` patch's local fn indices are
-    // independent of the static AOT module's cell range).
-    const prev_sg = m.vm_inst.shared_globals;
-    var active_gblk: u32 = 0;
-    if (eng.aot.active_static_global_block_idx != 0) {
-        if (eng.cross_tier.globals.blockByIndex(eng.aot.active_static_global_block_idx)) |sg| {
-            m.vm_inst.shared_globals = sg;
-            active_gblk = sg.block_idx;
-        }
-    }
-    defer {
-        m.vm_inst.shared_globals = prev_sg;
-    }
+    const active_gblk: u32 = if (m.vm_inst.shared_globals) |sg| sg.block_idx else 0;
+    const cell_fn_id: u32 = if (m.vm_inst.has_engine_cell_base)
+        m.vm_inst.cell_base + binding.patch_fn_idx
+    else
+        binding.function_id;
 
     const cell = c_eng.CrossTierFnCell{
-        .fn_id = binding.function_id,
+        .fn_id = cell_fn_id,
         .tier = .vm,
-        .module_id = 0,
+        .module_id = m.cross_tier_mod_id,
         .local_fn_idx = binding.patch_fn_idx,
         .vm_mod = &m.owned_mod.mod,
         .vm_inst = m.vm_inst,

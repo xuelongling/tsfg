@@ -105,10 +105,19 @@ function alphaHelper(v: i32): i32 {
   return v + 3;
 }
 
+export function aUpdate(x: i32): i32 {
+  return x + gAlphaBase;
+}
+
 @interpreted
 export function alphaInterp(x: i32): i32 {
   gAlphaBase = gAlphaBase + x;
   return gAlphaBase;
+}
+
+@interpreted
+export function alphaInterpCallsAot(x: i32): i32 {
+  return alphaStep(x) + 1;
 }
 
 export function alphaStep(x: i32): i32 {
@@ -121,13 +130,17 @@ export function alphaClosure(seed: i32): i32 {
 }
 `;
 
-// Patched version of mod_alpha's alphaStep (for signed .tpak live-patch test; keeps global slot 0 `gAlphaBase`,
-// AND exercises a patch-local helper + patch-local closure `call_indirect` to guard against Blocker 1!)
+// Patched version of mod_alpha's aUpdate + alphaStep (for signed .tpak live-patch test; keeps global slot 0 `gAlphaBase`,
+// AND exercises a patch-local helper + patch-local closure `call_indirect` even with a Block 0 decoy registered at cell 1!)
 const MOD_ALPHA_PATCH_SRC = `// SPDX-License-Identifier: MIT
 let gAlphaBase: i32 = 10;
 
 function patchScaleHelper(v: i32): i32 {
   return v * 100;
+}
+
+export function aUpdate(x: i32): i32 {
+  return x * 10 + gAlphaBase + 1000;
 }
 
 export function alphaStep(x: i32): i32 {
@@ -144,6 +157,10 @@ function betaHelper(v: i32): i32 {
   return v * 2;
 }
 
+export function aUpdate(x: i32): i32 {
+  return x * 3 + gBetaBase;
+}
+
 export function betaStep(x: i32): i32 {
   return betaHelper(x) + gBetaBase;
 }
@@ -156,6 +173,15 @@ export function betaBump(delta: i32): i32 {
 export function betaClosure(seed: i32): i32 {
   const mul = (n: i32): i32 => n * seed + gBetaBase;
   return mul(4);
+}
+`;
+
+// Patched version of mod_beta's aUpdate (shares EXACT same export name `aUpdate`, slot_id=0, and signature as mod_alpha!)
+const MOD_BETA_PATCH_SRC = `// SPDX-License-Identifier: MIT
+let gBetaBase: i32 = 100;
+
+export function aUpdate(x: i32): i32 {
+  return x * 20 + gBetaBase + 2000;
 }
 `;
 
@@ -190,9 +216,15 @@ function renderSharedHarnessBody() {
 #include <stdint.h>
 #include "tsfg_runtime.h"
 
+#if !defined(TSFG_HAS_STATIC_HOT_MODULE_EX) || !defined(TSFG_STATIC_HOT_MODULE_BIND_V2)
+#error "Expected TSFG_HAS_STATIC_HOT_MODULE_EX and TSFG_STATIC_HOT_MODULE_BIND_V2 macros"
+#endif
+
 #define DECLARE_STATIC_MODULE(slug)                                                          \\
   extern const TsfgHotModuleDesc tsfg_static_module_##slug##_desc;                           \\
   extern const TsfgHotModuleDesc* tsfg_static_module_##slug##_desc_ptr(void);                \\
+  extern int32_t tsfg_static_module_##slug##_fn_count(void);                                 \\
+  extern void* tsfg_static_module_##slug##_get_fn(uint32_t fn_idx);                          \\
   extern void** tsfg_static_module_##slug##_redirect_table_ptr(void);                        \\
   extern uint32_t tsfg_static_module_##slug##_redirect_table_len(void);                      \\
   extern const TsfgPatchRedirectEntry* tsfg_static_module_##slug##_redirect_descriptors_ptr(void); \\
@@ -213,6 +245,18 @@ static TsfgVal mk_i32(int32_t v) {
 
 static int32_t as_i32(TsfgVal v) {
   return (int32_t)(uint32_t)v.payload;
+}
+
+static int32_t block0_decoy_fn(
+    TsfgEngineHandle eng,
+    void* env_obj,
+    const TsfgVal* args,
+    uint32_t argc,
+    TsfgVal* out_val
+) {
+  (void)eng; (void)env_obj; (void)args; (void)argc;
+  if (out_val) *out_val = mk_i32(777777);
+  return 0;
 }
 
 static int32_t call_i32_1(TsfgModuleHandle mod, const char* name, int32_t arg0, int32_t* out_res) {
@@ -243,6 +287,11 @@ static int32_t run_all_checks(
   TsfgEngineHandle eng = tsfg_engine_create(4u * 1024u * 1024u, 256u * 1024u, 1u);
   if (!eng) return 110;
 
+  // Register a Block 0 decoy at cell IDs 0..3 so any patch VM cell_base collision (P0 #3) would trigger 777777!
+  if (tsfg_rt_register_hot_native(eng, 0, block0_decoy_fn) != 0) { tsfg_engine_destroy(eng); return 109; }
+  if (tsfg_rt_register_hot_native(eng, 1, block0_decoy_fn) != 0) { tsfg_engine_destroy(eng); return 109; }
+  if (tsfg_rt_register_hot_native(eng, 2, block0_decoy_fn) != 0) { tsfg_engine_destroy(eng); return 109; }
+
   TsfgStaticHotModuleBind ba = {0};
   ba.struct_size = (uint32_t)sizeof(ba);
   ba.desc = &tsfg_static_module_mod_alpha_desc;
@@ -251,6 +300,9 @@ static int32_t run_all_checks(
   ba.patch_redirect_count = tsfg_static_module_mod_alpha_redirect_table_len();
   ba.companion_tbc_ptr = tsfg_static_module_mod_alpha_companion_tbc_ptr();
   ba.companion_tbc_len = tsfg_static_module_mod_alpha_companion_tbc_len();
+  ba.module_name = "mod_alpha";
+  ba.aot_fn_count = (uint32_t)tsfg_static_module_mod_alpha_fn_count();
+  ba.aot_get_fn = tsfg_static_module_mod_alpha_get_fn;
 
   TsfgStaticHotModuleBind bb = {0};
   bb.struct_size = (uint32_t)sizeof(bb);
@@ -260,6 +312,9 @@ static int32_t run_all_checks(
   bb.patch_redirect_count = tsfg_static_module_mod_beta_redirect_table_len();
   bb.companion_tbc_ptr = tsfg_static_module_mod_beta_companion_tbc_ptr();
   bb.companion_tbc_len = tsfg_static_module_mod_beta_companion_tbc_len();
+  bb.module_name = "mod_beta";
+  bb.aot_fn_count = (uint32_t)tsfg_static_module_mod_beta_fn_count();
+  bb.aot_get_fn = tsfg_static_module_mod_beta_get_fn;
 
   TsfgStaticHotModuleBind bg = {0};
   bg.struct_size = (uint32_t)sizeof(bg);
@@ -267,6 +322,9 @@ static int32_t run_all_checks(
   bg.patch_redirect_table = tsfg_static_module_mod_gamma_dev_redirect_table_ptr();
   bg.patch_redirect_descs = tsfg_static_module_mod_gamma_dev_redirect_descriptors_ptr();
   bg.patch_redirect_count = tsfg_static_module_mod_gamma_dev_redirect_table_len();
+  bg.module_name = "mod_gamma_dev";
+  bg.aot_fn_count = (uint32_t)tsfg_static_module_mod_gamma_dev_fn_count();
+  bg.aot_get_fn = tsfg_static_module_mod_gamma_dev_get_fn;
 
   TsfgStaticHotModuleBind bd = {0};
   bd.struct_size = (uint32_t)sizeof(bd);
@@ -274,6 +332,9 @@ static int32_t run_all_checks(
   bd.patch_redirect_table = tsfg_static_module_mod_delta_lto_redirect_table_ptr();
   bd.patch_redirect_descs = tsfg_static_module_mod_delta_lto_redirect_descriptors_ptr();
   bd.patch_redirect_count = tsfg_static_module_mod_delta_lto_redirect_table_len();
+  bd.module_name = "mod_delta_lto";
+  bd.aot_fn_count = (uint32_t)tsfg_static_module_mod_delta_lto_fn_count();
+  bd.aot_get_fn = tsfg_static_module_mod_delta_lto_get_fn;
 
   TsfgModuleHandle ma = tsfg_engine_load_static_hot_module_ex(eng, &ba, TSFG_LOAD_AUTO_INIT);
   TsfgModuleHandle mb = tsfg_engine_load_static_hot_module_ex(eng, &bb, TSFG_LOAD_AUTO_INIT);
@@ -296,15 +357,20 @@ static int32_t run_all_checks(
   if (call_i32_1(ma, "alphaInterp", 5, &r) != 0 || r != 15) { tsfg_engine_destroy(eng); return 205; }
   if (call_i32_1(ma, "alphaStep", 5, &r) != 0 || r != 23) { tsfg_engine_destroy(eng); return 206; }
   if (call_i32_1(mb, "betaStep", 5, &r) != 0 || r != 110) { tsfg_engine_destroy(eng); return 207; }
+  // @interpreted -> AOT native path before .tpak: alphaInterpCallsAot(5) = alphaStep(5) + 1 = 23 + 1 = 24
+  if (call_i32_1(ma, "alphaInterpCallsAot", 5, &r) != 0 || r != 24) { tsfg_engine_destroy(eng); return 211; }
 
-  // 3. Closures in both mod_alpha & mod_beta (isolated cell_base + isolated globals!)
+  // 3. Closures & same-name aUpdate in both mod_alpha & mod_beta (isolated cell_base + isolated globals!)
   // alphaClosure(2) = 7 + 2 + 15 = 24
   if (call_i32_1(ma, "alphaClosure", 2, &r) != 0 || r != 24) { tsfg_engine_destroy(eng); return 208; }
   // betaBump(5) = 105; betaClosure(3) = 4 * 3 + 105 = 117
   if (call_i32_1(mb, "betaBump", 5, &r) != 0 || r != 105) { tsfg_engine_destroy(eng); return 209; }
   if (call_i32_1(mb, "betaClosure", 3, &r) != 0 || r != 117) { tsfg_engine_destroy(eng); return 210; }
+  // Pre-patch aUpdate: mod_alpha.aUpdate(5) = 5 + 15 = 20; mod_beta.aUpdate(5) = 15 + 105 = 120
+  if (call_i32_1(ma, "aUpdate", 5, &r) != 0 || r != 20) { tsfg_engine_destroy(eng); return 212; }
+  if (call_i32_1(mb, "aUpdate", 5, &r) != 0 || r != 120) { tsfg_engine_destroy(eng); return 213; }
 
-  // 4. Signed .tpak live-patch overriding ONLY mod_alpha.alphaStep -> x * 100 + gAlphaBase (15) = 515!
+  // 4. Signed multi-module .tpak overriding mod_alpha.alphaStep, mod_alpha.aUpdate (slot 0), AND mod_beta.aUpdate (slot 0)!
   if (pubkey32 && tpak_ptr && tpak_len > 0) {
     if (tsfg_engine_set_tpak_public_key(eng, pubkey32) != 0) { tsfg_engine_destroy(eng); return 301; }
     if (base_hash32) {
@@ -315,14 +381,24 @@ static int32_t run_all_checks(
     int32_t mrc = tsfg_engine_mount_tpak(eng, tpak_ptr, tpak_len, &st);
     if (mrc != 0 || st.has_active_tpak != 1) { tsfg_engine_destroy(eng); return 303; }
 
-    // Patched alphaStep(5) = patchScaleHelper(5) + gAlphaBase (15) + combine(2) = 517
+    // Patched alphaStep(5) = patchScaleHelper(5) + gAlphaBase (15) + combine(2) = 517 (NOT Block 0 decoy 777777!)
     if (call_i32_1(ma, "alphaStep", 5, &r) != 0 || r != 517) { tsfg_engine_destroy(eng); return 304; }
+    // P0 #1: @interpreted alphaInterpCallsAot(5) MUST invoke .tpak-patched alphaStep(5) + 1 = 518!
+    if (call_i32_1(ma, "alphaInterpCallsAot", 5, &r) != 0 || r != 518) { tsfg_engine_destroy(eng); return 309; }
+    // P0 #2: BOTH mod_alpha.aUpdate (slot 0) AND mod_beta.aUpdate (slot 0) disambiguated by module_name!
+    // mod_alpha.aUpdate(5) = 5 * 10 + 15 + 1000 = 1065
+    if (call_i32_1(ma, "aUpdate", 5, &r) != 0 || r != 1065) { tsfg_engine_destroy(eng); return 310; }
+    // mod_beta.aUpdate(5) = 5 * 20 + 105 + 2000 = 2205
+    if (call_i32_1(mb, "aUpdate", 5, &r) != 0 || r != 2205) { tsfg_engine_destroy(eng); return 311; }
     // Unpatched betaStep(5) stays native: (5 * 2) + 105 = 115!
     if (call_i32_1(mb, "betaStep", 5, &r) != 0 || r != 115) { tsfg_engine_destroy(eng); return 305; }
 
-    // 5. Rollback .tpak -> alphaStep(5) returns to native 23!
+    // 5. Rollback .tpak -> everything returns to native!
     if (tsfg_engine_rollback_tpak(eng, &st) != 0 || st.has_active_tpak != 0) { tsfg_engine_destroy(eng); return 306; }
     if (call_i32_1(ma, "alphaStep", 5, &r) != 0 || r != 23) { tsfg_engine_destroy(eng); return 307; }
+    if (call_i32_1(ma, "alphaInterpCallsAot", 5, &r) != 0 || r != 24) { tsfg_engine_destroy(eng); return 312; }
+    if (call_i32_1(ma, "aUpdate", 5, &r) != 0 || r != 20) { tsfg_engine_destroy(eng); return 313; }
+    if (call_i32_1(mb, "aUpdate", 5, &r) != 0 || r != 120) { tsfg_engine_destroy(eng); return 314; }
     if (call_i32_1(mb, "betaStep", 5, &r) != 0 || r != 115) { tsfg_engine_destroy(eng); return 308; }
   }
 
@@ -353,7 +429,7 @@ test('zig/tsfg_sdk.zig helper supports wasm32-web-single and wasm32-web-shared w
   assert.match(zigHelper, /if \(opts\.link_system_libs and target\.cpu\.arch != \.wasm32\)/);
 });
 
-test('static-obj multi-module AOT: 4 modules link cleanly into ONE native ELF and ONE wasm32 binary with isolated globals, closures, @interpreted, and .tpak patch+rollback', async (t) => {
+test('static-obj multi-module AOT: 4 modules link cleanly into ONE native ELF and ONE wasm32 binary with isolated globals, closures, @interpreted->AOT, and multi-module .tpak patch+rollback', async (t) => {
   if (IS_WIN) {
     t.skip('Linux ELF + wasm32-web multi-module link test runs on Linux host');
     return;
@@ -377,17 +453,19 @@ test('static-obj multi-module AOT: 4 modules link cleanly into ONE native ELF an
     const alphaTs = path.join(workDir, 'mod_alpha.ts');
     const alphaPatchTs = path.join(workDir, 'mod_alpha_patch.ts');
     const betaTs = path.join(workDir, 'mod_beta.ts');
+    const betaPatchTs = path.join(workDir, 'mod_beta_patch.ts');
     const gammaTs = path.join(workDir, 'mod_gamma_dev.ts');
     const deltaTs = path.join(workDir, 'mod_delta_lto.ts');
     await Promise.all([
       writeFile(alphaTs, MOD_ALPHA_SRC, 'utf8'),
       writeFile(alphaPatchTs, MOD_ALPHA_PATCH_SRC, 'utf8'),
       writeFile(betaTs, MOD_BETA_SRC, 'utf8'),
+      writeFile(betaPatchTs, MOD_BETA_PATCH_SRC, 'utf8'),
       writeFile(gammaTs, MOD_GAMMA_DEV_SRC, 'utf8'),
       writeFile(deltaTs, MOD_DELTA_LTO_SRC, 'utf8'),
     ]);
 
-    // --- Build a signed .tpak overriding mod_alpha.alphaStep ---
+    // --- Build ONE signed multi-module .tpak overriding mod_alpha.{aUpdate,alphaStep} AND mod_beta.aUpdate ---
     const keyDir = path.join(workDir, 'keys');
     await mkdir(keyDir, { recursive: true });
     const privKeyPath = path.join(keyDir, 'ed25519.key');
@@ -399,25 +477,38 @@ test('static-obj multi-module AOT: 4 modules link cleanly into ONE native ELF an
       : Buffer.from(pubKeyRaw.toString('utf8').trim(), 'hex');
     assert.equal(pubKeyBytes.length, 32, 'Ed25519 public key must be 32 bytes');
 
-    // Emit patched mod_alpha_patch.tbc via `tsfgc aot --emit tbc,static-obj`
-    const patchObjPath = path.join(workDir, 'mod_alpha_patch.o');
-    const patchRes = runChecked(tc.tsfgc, [
+    // Emit patched mod_alpha_patch.tbc and mod_beta_patch.tbc via `tsfgc aot --emit tbc,static-obj`
+    const alphaPatchObjPath = path.join(workDir, 'mod_alpha_patch.o');
+    const alphaPatchRes = runChecked(tc.tsfgc, [
       'aot', alphaPatchTs,
       '--target', 'linux-x86_64-gnu',
       '--mode', 'static-obj',
       '--static-module', 'mod_alpha_patch',
       '--emit', 'tbc,static-obj',
       '--profile', 'release-patchable',
-      '--out', patchObjPath,
+      '--out', alphaPatchObjPath,
     ], { env });
-    const patchJson = JSON.parse(patchRes.stdout.trim());
-    assert.equal(patchJson.status, 'ok');
-    assert.ok(patchJson.bytecodePath && existsSync(patchJson.bytecodePath), 'Expected .tbc from --emit tbc,static-obj');
+    const alphaPatchJson = JSON.parse(alphaPatchRes.stdout.trim());
+    assert.equal(alphaPatchJson.status, 'ok');
+    assert.ok(alphaPatchJson.bytecodePath && existsSync(alphaPatchJson.bytecodePath), 'Expected .tbc from --emit tbc,static-obj');
 
-    // Inspect mod_alpha_patch.tbc via `tsfgc pack-patch` to produce a signed .tpak targeting slot 2 (`alphaStep`)
+    const betaPatchObjPath = path.join(workDir, 'mod_beta_patch.o');
+    const betaPatchRes = runChecked(tc.tsfgc, [
+      'aot', betaPatchTs,
+      '--target', 'linux-x86_64-gnu',
+      '--mode', 'static-obj',
+      '--static-module', 'mod_beta_patch',
+      '--emit', 'tbc,static-obj',
+      '--profile', 'release-patchable',
+      '--out', betaPatchObjPath,
+    ], { env });
+    const betaPatchJson = JSON.parse(betaPatchRes.stdout.trim());
+    assert.equal(betaPatchJson.status, 'ok');
+    assert.ok(betaPatchJson.bytecodePath && existsSync(betaPatchJson.bytecodePath), 'Expected beta .tbc from --emit tbc,static-obj');
+
     const baseHashHex = '11'.repeat(32);
     const baseHashBytes = Buffer.from(baseHashHex, 'hex');
-    const tpakPath = path.join(workDir, 'alpha_step.tpak');
+    const tpakPath = path.join(workDir, 'multi_mod_patch.tpak');
 
     // Compile all 4 static AOT modules for Linux ELF x64
     const linuxObjs = {
@@ -461,20 +552,20 @@ test('static-obj multi-module AOT: 4 modules link cleanly into ONE native ELF an
       '--out', linuxObjs.delta,
     ], { env });
 
-    // Exports in mod_alpha are sorted lexicographically in PatchRedirectTable:
-    // alphaClosure=0, alphaInterp=1, alphaStep=2
+    // Exports in mod_alpha (sorted in PatchRedirectTable): aUpdate=0, alphaClosure=1, alphaInterp=2, alphaInterpCallsAot=3, alphaStep=4
+    // Exports in mod_beta  (sorted in PatchRedirectTable): aUpdate=0, betaBump=1, betaClosure=2, betaStep=3
     runChecked(tc.tsfgc, [
       'pack-patch',
-      patchJson.bytecodePath,
+      '--tbc', `mod_alpha=${alphaPatchJson.bytecodePath}`,
+      '--tbc', `mod_beta=${betaPatchJson.bytecodePath}`,
       '--signing-key', privKeyPath,
       '--epoch', '1',
       '--base-hash', baseHashHex,
-      '--module-name', 'mod_alpha',
-      '--slot-map', 'alphaStep:2',
+      '--slot-map', 'mod_alpha::aUpdate:0,mod_alpha::alphaStep:4,mod_beta::aUpdate:0',
       '-o', tpakPath,
     ], { env });
     const tpakBytes = await readFile(tpakPath);
-    assert.ok(tpakBytes.length > 64, 'Signed .tpak must be non-empty');
+    assert.ok(tpakBytes.length > 64, 'Signed multi-module .tpak must be non-empty');
 
     // === 1. Native Linux ELF x64 4-module link & execution ===
     const nativeHarnessC = path.join(workDir, 'native_harness.c');

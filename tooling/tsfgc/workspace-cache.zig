@@ -40,7 +40,7 @@ pub const CachedBuildArtifacts = struct {
     }
 };
 
-pub fn computeBuildKeyWithThreadingAlloc(
+pub fn computeBuildKeyWithStaticSlugAlloc(
     allocator: std.mem.Allocator,
     manifest_raw: []const u8,
     refl_mode: []const u8,
@@ -52,6 +52,7 @@ pub fn computeBuildKeyWithThreadingAlloc(
     eff_aot_mode: []const u8,
     profile: []const u8,
     web_threading: []const u8,
+    static_module_slug: ?[]const u8,
     dep_digests: []const []const u8,
     pkg_source_modules: []const pkg_deps.SourceModule,
 ) !BuildKey {
@@ -84,6 +85,11 @@ pub fn computeBuildKeyWithThreadingAlloc(
         key_hasher.update("\x00");
         key_hasher.update(resolved_prof.asStr());
         key_hasher.update("\x00");
+        if (static_module_slug) |slug| {
+            key_hasher.update("static_module=");
+            key_hasher.update(slug);
+            key_hasher.update("\x00");
+        }
     } else {
         key_hasher.update("aot=0\x00");
     }
@@ -102,6 +108,39 @@ pub fn computeBuildKeyWithThreadingAlloc(
     const key_hex = std.fmt.bytesToHex(raw_key, .lower);
     const prefixed = try std.fmt.allocPrint(allocator, "sha256:{s}", .{key_hex});
     return .{ .hex = key_hex, .prefixed = prefixed };
+}
+
+pub fn computeBuildKeyWithThreadingAlloc(
+    allocator: std.mem.Allocator,
+    manifest_raw: []const u8,
+    refl_mode: []const u8,
+    execution_tier: []const u8,
+    vm_tier_directives: []const u8,
+    emit_tbc: bool,
+    emit_aot: bool,
+    target: []const u8,
+    eff_aot_mode: []const u8,
+    profile: []const u8,
+    web_threading: []const u8,
+    dep_digests: []const []const u8,
+    pkg_source_modules: []const pkg_deps.SourceModule,
+) !BuildKey {
+    return computeBuildKeyWithStaticSlugAlloc(
+        allocator,
+        manifest_raw,
+        refl_mode,
+        execution_tier,
+        vm_tier_directives,
+        emit_tbc,
+        emit_aot,
+        target,
+        eff_aot_mode,
+        profile,
+        web_threading,
+        null,
+        dep_digests,
+        pkg_source_modules,
+    );
 }
 
 pub fn computeBuildKeyAlloc(

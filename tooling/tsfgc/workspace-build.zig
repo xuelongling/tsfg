@@ -44,6 +44,7 @@ pub fn buildSingleTargetWithClients(
     emit_aot: bool,
     aot_mode: []const u8,
     profile: []const u8,
+    static_module_override: ?[]const u8,
     workspace_tpkg_overrides: ?*const std.StringHashMapUnmanaged([]const u8),
 ) !TargetBuildOutcome {
     const t_total = std.Io.Timestamp.now(io, .awake);
@@ -69,6 +70,10 @@ pub fn buildSingleTargetWithClients(
     };
     const eff_aot_profile = aot_profile.resolveProfileFromManifest(mf, profile) catch {
         try ju.writeStderr(io, "r12-aot-profile-invalid: aotProfile in tsfg.project.json must be \"dev-hotreload\", \"release-patchable\", or \"release-lto\"\n");
+        return error.InvalidManifest;
+    };
+    const manifest_static_mod = ws_manifest.parseManifestStaticModule(mf) catch {
+        try ju.writeStderr(io, "r12-static-module-invalid: staticModule in tsfg.project.json must be a valid C identifier [A-Za-z_][A-Za-z0-9_]*\n");
         return error.InvalidManifest;
     };
     const eff_profile_str = eff_aot_profile.asStr();
@@ -144,8 +149,15 @@ pub fn buildSingleTargetWithClients(
     const is_wasm_target = std.mem.eql(u8, opts.target, aot_mod.WASM32_WEB_TARGET);
     const is_wasm_auto = eff_emit_aot and is_wasm_target and std.mem.eql(u8, opts.web_threading, "auto");
     const primary_web_threading: []const u8 = if (is_wasm_auto) "single" else opts.web_threading;
+    const is_static_obj = eff_emit_aot and std.mem.eql(u8, eff_aot_mode, "static-obj");
+    const resolved_static_slug: ?[]u8 = if (is_static_obj) blk: {
+        if (static_module_override) |sm| break :blk try allocator.dupe(u8, sm);
+        if (manifest_static_mod) |sm| break :blk try allocator.dupe(u8, sm);
+        break :blk try aot_mod.sanitizeStaticSlugAlloc(allocator, proj_name);
+    } else null;
+    defer if (resolved_static_slug) |s| allocator.free(s);
 
-    const key = try ws_cache.computeBuildKeyWithThreadingAlloc(
+    const key = try ws_cache.computeBuildKeyWithStaticSlugAlloc(
         allocator,
         manifest_raw,
         refl_mode,
@@ -157,6 +169,7 @@ pub fn buildSingleTargetWithClients(
         eff_aot_mode,
         eff_profile_str,
         opts.web_threading,
+        resolved_static_slug,
         deps_ctx.dep_digests,
         pkg_source_modules,
     );
@@ -296,13 +309,7 @@ pub fn buildSingleTargetWithClients(
         }
         single_pass_dual = eff_emit_tbc and eff_emit_aot;
 
-        const is_static_obj = eff_emit_aot and std.mem.eql(u8, aot_mod.effectiveAotMode(opts.target, eff_aot_mode), "static-obj");
-        const static_slug_opt: ?[]u8 = if (is_static_obj)
-            try aot_mod.sanitizeStaticSlugAlloc(allocator, proj_name)
-        else
-            null;
-        defer if (static_slug_opt) |s| allocator.free(s);
-        const core_entry_or_slug: []const u8 = static_slug_opt orelse entry_fn;
+        const core_entry_or_slug: []const u8 = resolved_static_slug orelse entry_fn;
 
         const triple = aot_mod.targetToTriple(opts.target);
         const t_core = std.Io.Timestamp.now(io, .awake);
@@ -601,7 +608,15 @@ pub fn buildSingleTargetWithClients(
             if (std.mem.eql(u8, existing, artifacts.cached_aot_bytes)) need_write_aot = false;
         } else |_| {}
         if (need_write_aot) {
-            try ju.writeFileBytesExecutable(io, aot_path.?, artifacts.cached_aot_bytes);
+            const is_obj_artifact = std.mem.eql(u8, eff_aot_mode, "obj") or
+                std.mem.eql(u8, eff_aot_mode, "static-obj") or
+                std.mem.endsWith(u8, aot_path.?, ".o") or
+                std.mem.endsWith(u8, aot_path.?, ".obj");
+            if (is_obj_artifact) {
+                try ju.writeFileBytes(io, aot_path.?, artifacts.cached_aot_bytes);
+            } else {
+                try ju.writeFileBytesExecutable(io, aot_path.?, artifacts.cached_aot_bytes);
+            }
         }
         if (artifacts.cached_pdb_bytes.len > 0) {
             const ext = std.fs.path.extension(aot_path.?);
@@ -637,6 +652,7 @@ pub fn buildSingleTargetWithClients(
         .reflection_mode = try allocator.dupe(u8, refl_mode),
         .execution_tier = try allocator.dupe(u8, execution_tier.asStr()),
         .aot_profile = try allocator.dupe(u8, eff_profile_str),
+        .static_module = if (resolved_static_slug) |s| try allocator.dupe(u8, s) else null,
         .cache_hit = cache_hit,
         .single_pass_dual_emit = single_pass_dual,
         .abi_path = abi_path,
@@ -780,6 +796,7 @@ pub fn runBuildOrWorkspaceCommand(
                 t.emit_aot,
                 t.aot_mode,
                 t.profile,
+                t.static_module,
                 &ancestor_tpkgs,
             ) catch return 2;
 
@@ -830,6 +847,10 @@ pub fn runBuildOrWorkspaceCommand(
             try ju.appendJsonString(&summary, allocator, o.execution_tier);
             try summary.appendSlice(allocator, ",\"aotProfile\":");
             try ju.appendJsonString(&summary, allocator, o.aot_profile);
+            if (o.static_module) |sm| {
+                try summary.appendSlice(allocator, ",\"staticModule\":");
+                try ju.appendJsonString(&summary, allocator, sm);
+            }
             try summary.print(allocator, ",\"cacheHit\":{s},\"skipped\":{s},\"singlePassDualEmit\":{s},\"outputDigest\":", .{
                 if (o.cache_hit) "true" else "false",
                 if (o.cache_hit) "true" else "false",
@@ -889,6 +910,10 @@ pub fn runBuildOrWorkspaceCommand(
         try ju.writeStderr(io, "r12-aot-profile-invalid: aotProfile in tsfg.project.json must be \"dev-hotreload\", \"release-patchable\", or \"release-lto\"\n");
         return 2;
     };
+    const single_static_mod = ws_manifest.parseManifestStaticModule(root_mf) catch {
+        try ju.writeStderr(io, "r12-static-module-invalid: staticModule in tsfg.project.json must be a valid C identifier [A-Za-z_][A-Za-z0-9_]*\n");
+        return 2;
+    };
 
     if (opts.watch) {
         const mf_out_rel: ?[]const u8 = if (root_mf.get("outDir")) |ov| (if (ov == .string and ov.string.len > 0) ov.string else null) else null;
@@ -921,6 +946,7 @@ pub fn runBuildOrWorkspaceCommand(
             .emit_aot = emit_ov.emit_aot,
             .aot_mode = try allocator.dupe(u8, emit_ov.aot_mode),
             .profile = try allocator.dupe(u8, single_prof.asStr()),
+            .static_module = if (single_static_mod) |sm| try allocator.dupe(u8, sm) else null,
         }};
         defer single[0].deinit(allocator);
         const ord = [_]usize{0};
@@ -948,6 +974,7 @@ pub fn runBuildOrWorkspaceCommand(
         emit_ov.emit_aot,
         emit_ov.aot_mode,
         opts.profile,
+        null,
         null,
     ) catch return 2;
     defer outcome.deinit();

@@ -30,6 +30,7 @@ pub const TpakCliOpts = struct {
 };
 
 pub const SlotMapSpec = struct {
+    module_name: ?[]const u8 = null,
     fn_name: []const u8,
     slot_id: u32,
     function_id: u32,
@@ -106,14 +107,22 @@ fn parseSlotMapEntries(allocator: std.mem.Allocator, raw: []const u8, out: *std.
     while (it.next()) |tok_raw| {
         const tok = std.mem.trim(u8, tok_raw, " \t");
         if (tok.len == 0) continue;
-        var parts = std.mem.splitScalar(u8, tok, ':');
+        var mod_opt: ?[]const u8 = null;
+        var rest = tok;
+        if (std.mem.indexOf(u8, tok, "::")) |sep| {
+            const m = tok[0..sep];
+            if (m.len == 0) return error.InvalidSlotMap;
+            mod_opt = m;
+            rest = tok[sep + 2 ..];
+        }
+        var parts = std.mem.splitScalar(u8, rest, ':');
         const fname = parts.next() orelse return error.InvalidSlotMap;
         const slot_s = parts.next() orelse return error.InvalidSlotMap;
         const fid_s = parts.next();
         if (fname.len == 0) return error.InvalidSlotMap;
         const slot_id = try std.fmt.parseInt(u32, slot_s, 10);
         const fid = if (fid_s) |fs| try std.fmt.parseInt(u32, fs, 10) else slot_id;
-        try out.append(allocator, .{ .fn_name = fname, .slot_id = slot_id, .function_id = fid });
+        try out.append(allocator, .{ .module_name = mod_opt, .fn_name = fname, .slot_id = slot_id, .function_id = fid });
     }
 }
 
@@ -133,9 +142,15 @@ fn writePrivateKeyFile(io: std.Io, path: []const u8, data: []const u8) !void {
     }
 }
 
-fn isSlotIdReserved(entries_slice: []const tpak.TpakBuildEntry, slot_maps_slice: []const SlotMapSpec, id: u32) bool {
-    for (slot_maps_slice) |sm| if (sm.slot_id == id or sm.function_id == id) return true;
-    for (entries_slice) |e| if (e.slot_id == id or e.function_id == id) return true;
+fn isSlotIdReserved(entries_slice: []const tpak.TpakBuildEntry, slot_maps_slice: []const SlotMapSpec, mod_name: []const u8, id: u32) bool {
+    for (slot_maps_slice) |sm| {
+        if (sm.module_name != null and !std.mem.eql(u8, sm.module_name.?, mod_name)) continue;
+        if (sm.slot_id == id or sm.function_id == id) return true;
+    }
+    for (entries_slice) |e| {
+        if (!std.mem.eql(u8, e.module_name, mod_name)) continue;
+        if (e.slot_id == id or e.function_id == id) return true;
+    }
     return false;
 }
 
@@ -409,8 +424,17 @@ pub fn runPackPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv
     var entries: std.ArrayListUnmanaged(tpak.TpakBuildEntry) = .empty;
     defer entries.deinit(allocator);
 
-    var next_auto_slot: u32 = 0;
-    for (input_files.items) |in_path| {
+    for (input_files.items) |raw_in_spec| {
+        var explicit_mod_name: ?[]const u8 = null;
+        var in_path: []const u8 = raw_in_spec;
+        if (!ju.fileExists(io, raw_in_spec)) {
+            if (std.mem.indexOfScalar(u8, raw_in_spec, '=')) |eq_idx| {
+                if (eq_idx > 0 and eq_idx + 1 < raw_in_spec.len) {
+                    explicit_mod_name = raw_in_spec[0..eq_idx];
+                    in_path = raw_in_spec[eq_idx + 1 ..];
+                }
+            }
+        }
         const raw_bc = ju.readFileAlloc(allocator, io, in_path, bc.MAX_BYTES) catch return writeJsonErr(allocator, sink, "pack-patch", "tbc-read-failed", in_path);
         loaded_tbc.append(allocator, raw_bc) catch |err| {
             allocator.free(raw_bc);
@@ -423,8 +447,9 @@ pub fn runPackPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv
             return err;
         };
         const mod_ptr = &verified_mods.items[verified_mods.items.len - 1];
-        const mod_name = module_name_override orelse std.fs.path.basename(in_path);
+        const mod_name = explicit_mod_name orelse module_name_override orelse std.fs.path.basename(in_path);
 
+        var next_auto_slot: u32 = 0;
         for (mod_ptr.functions, 0..) |f, fi| {
             if (!f.is_exported) continue;
             const fname = if (f.name.len > 0) f.name else "entry";
@@ -432,7 +457,7 @@ pub fn runPackPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv
             var fid: u32 = 0;
             var matched_explicit = false;
             for (slot_maps.items) |sm| {
-                if (std.mem.eql(u8, sm.fn_name, fname)) {
+                if (sm.module_name != null and std.mem.eql(u8, sm.module_name.?, mod_name) and std.mem.eql(u8, sm.fn_name, fname)) {
                     slot_id = sm.slot_id;
                     fid = sm.function_id;
                     matched_explicit = true;
@@ -440,7 +465,17 @@ pub fn runPackPatchArgsSink(allocator: std.mem.Allocator, sink: OutputSink, argv
                 }
             }
             if (!matched_explicit) {
-                while (isSlotIdReserved(entries.items, slot_maps.items, next_auto_slot)) : (next_auto_slot += 1) {}
+                for (slot_maps.items) |sm| {
+                    if (sm.module_name == null and std.mem.eql(u8, sm.fn_name, fname)) {
+                        slot_id = sm.slot_id;
+                        fid = sm.function_id;
+                        matched_explicit = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched_explicit) {
+                while (isSlotIdReserved(entries.items, slot_maps.items, mod_name, next_auto_slot)) : (next_auto_slot += 1) {}
                 slot_id = next_auto_slot;
                 fid = next_auto_slot;
                 next_auto_slot += 1;

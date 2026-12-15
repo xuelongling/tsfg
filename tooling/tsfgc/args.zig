@@ -9,11 +9,11 @@ pub const HELP_TEXT =
     "Usage: tsfgc <command> [options]\n" ++
     "  init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n" ++
     "  check <file.ts> [--entry <fn>] [--json] [--timings]\n" ++
-    "  build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|tbc,wasm|...] [--mode exe|dll|so|hot-dll|hot-so|wasm|hot-wasm|obj] [--target windows-x86_64-msvc|linux-x86_64-gnu|wasm32-web] [--web-threading auto|single|shared] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n" ++
+    "  build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|tbc,wasm|tbc,static-obj|...] [--mode exe|dll|so|hot-dll|hot-so|wasm|hot-wasm|obj|static-obj] [--target windows-x86_64-msvc|linux-x86_64-gnu|wasm32-web] [--web-threading auto|single|shared] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n" ++
     "  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--collect-profile <path.tprof>] [--emit-profile <path.tprof>] [--pgo-profile <path.tprof>] [--breakpoint-pc N] [--json]\n" ++
     "  optimize-tbc <in.tbc> --profile <in.tprof> -o <out.tbc> [--allow-stale-profile] [--min-hot-count N] [--no-inline] [--no-macros] [--no-reg-compact] [--json]\n" ++
-    "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu|wasm32-web] [--web-threading auto|single|shared] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|wasm|hot-wasm|obj] [--emit tbc,hot-dll|tbc,hot-so|tbc,wasm|...] [--out <path>] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2|simd128] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n" ++
-    "    AOT modes: exe (standalone binary), dll/so (standalone private runtime), hot-dll/hot-so (shared host TsfgEngineHandle via tsfg_hot_bind_host_api), wasm (wasm32-web main module), hot-wasm (wasm32-web dylink.0 side module), obj (unlinked object)\n" ++
+    "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu|wasm32-web] [--web-threading auto|single|shared] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|wasm|hot-wasm|obj|static-obj] [--static-module <slug>] [--emit tbc,hot-dll|tbc,hot-so|tbc,wasm|tbc,static-obj|...] [--out <path>] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2|simd128] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n" ++
+    "    AOT modes: exe (standalone binary), dll/so (standalone private runtime), hot-dll/hot-so (shared host TsfgEngineHandle via tsfg_hot_bind_host_api), wasm (wasm32-web main module), hot-wasm (wasm32-web dylink.0 side module), obj (unlinked object), static-obj (symbol-isolated static AOT object)\n" ++
     "  pkg <build|pack|verify|info> [target] [--out <path>] [--abi-hash <hash>] [--contract-set-id <id>]\n" ++
     "  keygen --out-priv <priv.key> --out-pub <pub.key> [--seed <hex64>] [--json]\n" ++
     "  pack-patch --tbc <patch.tbc> --signing-key <priv.key> [--base-tmeta <shipped.tmeta>] [--base-hash <hex64>] [--epoch N] [--slot-map <map>] [--platform pc|android|ios|console] -o <patch.tpak> [--json]\n" ++
@@ -438,7 +438,7 @@ pub fn parseEmitSpec(
             emit_aot = true;
             aot_mode = tok;
         } else {
-            return .{ .err = try std.fmt.allocPrint(arena, "tsfgc {s} usage: unknown --emit target '{s}' (expected tbc, tpkg, hot-dll, hot-so, dll, so, exe, wasm, hot-wasm, obj)", .{ cmd, tok }) };
+            return .{ .err = try std.fmt.allocPrint(arena, "tsfgc {s} usage: unknown --emit target '{s}' (expected tbc, tpkg, hot-dll, hot-so, dll, so, exe, wasm, hot-wasm, obj, static-obj)", .{ cmd, tok }) };
         }
     }
     return .{ .ok = .{
@@ -618,7 +618,7 @@ fn parseBuild(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
                 .err => |e| return .{ .usage_error = e },
             };
             if (!isValidAotModeToken(raw_mode)) {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --mode '{s}' (expected exe, dll, so, hot-dll, hot-so, wasm, hot-wasm, or obj)", .{raw_mode}) };
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --mode '{s}' (expected exe, dll, so, hot-dll, hot-so, wasm, hot-wasm, obj, or static-obj)", .{raw_mode}) };
             }
             opts.aot_mode = raw_mode;
         } else if (std.mem.eql(u8, a, "--timings")) {

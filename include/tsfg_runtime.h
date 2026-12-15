@@ -469,6 +469,9 @@ TsfgModuleHandle tsfg_engine_load_module_ex(
     size_t bytecode_len,
     uint32_t flags
 );
+#define TSFG_HAS_STATIC_HOT_MODULE_EX 1
+#define TSFG_STATIC_HOT_MODULE_BIND_V2 1
+
 typedef struct TsfgStaticHotModuleBind {
     uint32_t                      struct_size;
     uint32_t                      reserved;
@@ -478,6 +481,10 @@ typedef struct TsfgStaticHotModuleBind {
     uint32_t                      patch_redirect_count;
     const uint8_t*                companion_tbc_ptr;
     size_t                        companion_tbc_len;
+    const char*                   module_name;                  /* optional logical module name for multi-module .tpak matching */
+    uint32_t                      aot_fn_count;                 /* optional: tsfg_static_module_<slug>_fn_count() */
+    uint32_t                      aot_fn_reserved;              /* must be 0 */
+    void*                       (*aot_get_fn)(uint32_t fn_idx); /* optional: tsfg_static_module_<slug>_get_fn */
 } TsfgStaticHotModuleBind;
 
 TsfgModuleHandle tsfg_engine_load_hot_library(

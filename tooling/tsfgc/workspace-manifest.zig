@@ -23,6 +23,7 @@ pub const WorkspaceTarget = struct {
     emit_aot: bool = false,
     aot_mode: []u8,
     profile: []u8,
+    static_module: ?[]u8 = null,
 
     pub fn deinit(self: *WorkspaceTarget, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -41,6 +42,7 @@ pub const WorkspaceTarget = struct {
         allocator.free(self.dep_pkg_paths);
         allocator.free(self.aot_mode);
         allocator.free(self.profile);
+        if (self.static_module) |sm| allocator.free(sm);
         self.* = undefined;
     }
 };
@@ -54,6 +56,7 @@ pub const TargetBuildOutcome = struct {
     reflection_mode: []u8,
     execution_tier: []u8,
     aot_profile: []u8,
+    static_module: ?[]u8 = null,
     cache_hit: bool = false,
     single_pass_dual_emit: bool = false,
     abi_path: ?[]u8 = null,
@@ -78,6 +81,7 @@ pub const TargetBuildOutcome = struct {
         self.allocator.free(self.reflection_mode);
         self.allocator.free(self.execution_tier);
         self.allocator.free(self.aot_profile);
+        if (self.static_module) |sm| self.allocator.free(sm);
         if (self.abi_path) |p| self.allocator.free(p);
         if (self.tmeta_path) |p| self.allocator.free(p);
         if (self.bc_path) |p| self.allocator.free(p);
@@ -94,6 +98,14 @@ pub const TargetBuildOutcome = struct {
         self.* = undefined;
     }
 };
+
+pub fn parseManifestStaticModule(mf: std.json.ObjectMap) error{InvalidStaticModule}!?[]const u8 {
+    const v = mf.get("staticModule") orelse return null;
+    if (v != .string or !args_mod.isValidExplicitStaticSlug(v.string)) {
+        return error.InvalidStaticModule;
+    }
+    return v.string;
+}
 
 pub fn resolveManifestAndRootAlloc(
     allocator: std.mem.Allocator,
@@ -331,6 +343,10 @@ pub fn appendSingleProjectSummaryJson(
     try ju.appendJsonString(out, allocator, res.execution_tier);
     try out.appendSlice(allocator, ",\"aotProfile\":");
     try ju.appendJsonString(out, allocator, res.aot_profile);
+    if (res.static_module) |sm| {
+        try out.appendSlice(allocator, ",\"staticModule\":");
+        try ju.appendJsonString(out, allocator, sm);
+    }
     try out.appendSlice(allocator, ",\"reflectionMode\":");
     try ju.appendJsonString(out, allocator, res.reflection_mode);
     try out.appendSlice(allocator, ",\"usedRealTsPipeline\":true,\"paths\":{\"abiPath\":");
@@ -436,6 +452,13 @@ pub fn loadWorkspaceTargetsAlloc(
             defer allocator.free(stem_s);
             const emit_ov = parseManifestEmitOverride(smf, cli_force_emit, root_emit.emit_tbc, root_emit.emit_aot, root_emit.aot_mode);
 
+            const sub_static_mod = parseManifestStaticModule(smf) catch {
+                try ju.writeStderr(io, "r12-static-module-invalid: staticModule in member tsfg.project.json must be a valid C identifier [A-Za-z_][A-Za-z0-9_]*\n");
+                return error.InvalidManifest;
+            };
+            const owned_static_mod: ?[]u8 = if (sub_static_mod) |sm| try allocator.dupe(u8, sm) else null;
+            errdefer if (owned_static_mod) |sm| allocator.free(sm);
+
             const sub_out_rel: ?[]const u8 = if (smf.get("outDir")) |ov| (if (ov == .string and ov.string.len > 0) ov.string else null) else null;
             const out_dir = if (opts.out_dir) |cli_out| blk: {
                 const abs_cli = try ju.resolvePathAlloc(allocator, io, cli_out);
@@ -490,6 +513,7 @@ pub fn loadWorkspaceTargetsAlloc(
                 .emit_aot = emit_ov.emit_aot,
                 .aot_mode = try allocator.dupe(u8, emit_ov.aot_mode),
                 .profile = try allocator.dupe(u8, sub_prof.asStr()),
+                .static_module = owned_static_mod,
             });
         } else if (entry == .object) {
             const obj = entry.object;
@@ -539,6 +563,16 @@ pub fn loadWorkspaceTargetsAlloc(
 
                 const emit_from_sub = parseManifestEmitOverride(smf, cli_force_emit, root_emit.emit_tbc, root_emit.emit_aot, root_emit.aot_mode);
                 const emit_ov = parseManifestEmitOverride(obj, cli_force_emit, emit_from_sub.emit_tbc, emit_from_sub.emit_aot, emit_from_sub.aot_mode);
+
+                const obj_static_mod = (parseManifestStaticModule(obj) catch {
+                    try ju.writeStderr(io, "r12-static-module-invalid: staticModule in target entry must be a valid C identifier [A-Za-z_][A-Za-z0-9_]*\n");
+                    return error.InvalidManifest;
+                }) orelse (parseManifestStaticModule(smf) catch {
+                    try ju.writeStderr(io, "r12-static-module-invalid: staticModule in member tsfg.project.json must be a valid C identifier [A-Za-z_][A-Za-z0-9_]*\n");
+                    return error.InvalidManifest;
+                });
+                const owned_static_mod: ?[]u8 = if (obj_static_mod) |sm| try allocator.dupe(u8, sm) else null;
+                errdefer if (owned_static_mod) |sm| allocator.free(sm);
 
                 const obj_out: ?[]const u8 = if (obj.get("outDir")) |ov| (if (ov == .string and ov.string.len > 0) ov.string else null) else null;
                 const sub_out: ?[]const u8 = if (smf.get("outDir")) |ov| (if (ov == .string and ov.string.len > 0) ov.string else null) else null;
@@ -601,6 +635,7 @@ pub fn loadWorkspaceTargetsAlloc(
                     .emit_aot = emit_ov.emit_aot,
                     .aot_mode = try allocator.dupe(u8, emit_ov.aot_mode),
                     .profile = try allocator.dupe(u8, obj_prof.asStr()),
+                    .static_module = owned_static_mod,
                 });
             } else {
                 // Inline target inside root tsfg.project.json `"targets"` array
@@ -608,6 +643,13 @@ pub fn loadWorkspaceTargetsAlloc(
                 const stem_s = try sanitizeArtifactStemAlloc(allocator, name_s);
                 defer allocator.free(stem_s);
                 const emit_ov = parseManifestEmitOverride(obj, cli_force_emit, root_emit.emit_tbc, root_emit.emit_aot, root_emit.aot_mode);
+                const inline_static_mod = parseManifestStaticModule(obj) catch {
+                    try ju.writeStderr(io, "r12-static-module-invalid: staticModule in inline target must be a valid C identifier [A-Za-z_][A-Za-z0-9_]*\n");
+                    return error.InvalidManifest;
+                };
+                const owned_static_mod: ?[]u8 = if (inline_static_mod) |sm| try allocator.dupe(u8, sm) else null;
+                errdefer if (owned_static_mod) |sm| allocator.free(sm);
+
                 const obj_out: ?[]const u8 = if (obj.get("outDir")) |ov| (if (ov == .string and ov.string.len > 0) ov.string else null) else null;
                 const out_dir = if (opts.out_dir) |cli_out| blk: {
                     const abs_cli = try ju.resolvePathAlloc(allocator, io, cli_out);
@@ -668,9 +710,38 @@ pub fn loadWorkspaceTargetsAlloc(
                     .emit_aot = emit_ov.emit_aot,
                     .aot_mode = try allocator.dupe(u8, emit_ov.aot_mode),
                     .profile = try allocator.dupe(u8, inline_prof.asStr()),
+                    .static_module = owned_static_mod,
                 });
             }
         }
+    }
+
+    // Reject duplicate resolved static-obj slugs across targets within a workspace build.
+    var seen_slugs = std.StringHashMapUnmanaged([]const u8).empty;
+    defer {
+        var sit = seen_slugs.keyIterator();
+        while (sit.next()) |kp| allocator.free(kp.*);
+        seen_slugs.deinit(allocator);
+    }
+    for (targets.items) |*t| {
+        const is_static_obj = t.emit_aot and std.mem.eql(u8, aot_mod.effectiveAotMode(opts.target, t.aot_mode), "static-obj");
+        if (!is_static_obj) continue;
+        const resolved_slug = if (t.static_module) |sm|
+            try allocator.dupe(u8, sm)
+        else
+            try aot_mod.sanitizeStaticSlugAlloc(allocator, t.name);
+        errdefer allocator.free(resolved_slug);
+        if (seen_slugs.get(resolved_slug)) |prev_name| {
+            const em = try std.fmt.allocPrint(
+                allocator,
+                "r12-static-module-collision: workspace targets '{s}' and '{s}' both resolve to static-obj slug '{s}' (set distinct \"staticModule\" in tsfg.project.json)\n",
+                .{ prev_name, t.name, resolved_slug },
+            );
+            defer allocator.free(em);
+            try ju.writeStderr(io, em);
+            return error.DuplicateStaticModuleSlug;
+        }
+        try seen_slugs.put(allocator, resolved_slug, t.name);
     }
 
     return try targets.toOwnedSlice(allocator);

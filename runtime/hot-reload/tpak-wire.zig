@@ -194,6 +194,29 @@ fn readIntLe(comptime T: type, bytes: []const u8, off: usize) T {
     return std.mem.readInt(T, bytes[off .. off + @sizeOf(T)][0..@sizeOf(T)], .little);
 }
 
+const ModIdKey = struct {
+    module_name: []const u8,
+    id: u32,
+};
+
+const ModIdKeyContext = struct {
+    pub fn hash(_: @This(), k: ModIdKey) u64 {
+        var h = std.hash.Wyhash.init(0);
+        h.update(k.module_name);
+        h.update(&[_]u8{0});
+        var id_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &id_buf, k.id, .little);
+        h.update(&id_buf);
+        return h.final();
+    }
+
+    pub fn eql(_: @This(), a: ModIdKey, b: ModIdKey) bool {
+        return a.id == b.id and std.mem.eql(u8, a.module_name, b.module_name);
+    }
+};
+
+const ModIdSet = std.HashMapUnmanaged(ModIdKey, void, ModIdKeyContext, std.hash_map.default_max_load_percentage);
+
 /// Encode and deterministically Ed25519-sign a canonical `.tpak` archive.
 pub fn encodeTpakAlloc(
     allocator: std.mem.Allocator,
@@ -219,9 +242,9 @@ pub fn encodeTpakAlloc(
     var bc_section: std.ArrayListUnmanaged(u8) = .empty;
     defer bc_section.deinit(allocator);
 
-    var seen_slots = std.AutoHashMapUnmanaged(u32, void).empty;
+    var seen_slots: ModIdSet = .empty;
     defer seen_slots.deinit(allocator);
-    var seen_fids = std.AutoHashMapUnmanaged(u32, void).empty;
+    var seen_fids: ModIdSet = .empty;
     defer seen_fids.deinit(allocator);
 
     const e_offs = allocator.alloc(u32, input.entries.len) catch return error.OutOfMemory;
@@ -235,11 +258,11 @@ pub fn encodeTpakAlloc(
         if (!validateUtf8Name(ent.module_name) or !validateUtf8Name(ent.fn_name)) return error.InvalidFormat;
         if (ent.bytecode_bytes.len == 0 or ent.bytecode_bytes.len > TPAK_MAX_SIZE) return error.InvalidFormat;
         if (ent.slot_id != TPAK_NO_SLOT) {
-            const gop = seen_slots.getOrPut(allocator, ent.slot_id) catch return error.OutOfMemory;
+            const gop = seen_slots.getOrPut(allocator, .{ .module_name = ent.module_name, .id = ent.slot_id }) catch return error.OutOfMemory;
             if (gop.found_existing) return error.InvalidFormat;
         }
         {
-            const fgop = seen_fids.getOrPut(allocator, ent.function_id) catch return error.OutOfMemory;
+            const fgop = seen_fids.getOrPut(allocator, .{ .module_name = ent.module_name, .id = ent.function_id }) catch return error.OutOfMemory;
             if (fgop.found_existing) return error.InvalidFormat;
         }
         var found: ?usize = null;
@@ -468,9 +491,9 @@ pub fn verifyAndParseTpak(
     const entries = allocator.alloc(TpakManifestEntry, m_entry_count) catch return error.OutOfMemory;
     errdefer allocator.free(entries);
 
-    var seen_slots = std.AutoHashMapUnmanaged(u32, void).empty;
+    var seen_slots: ModIdSet = .empty;
     defer seen_slots.deinit(allocator);
-    var seen_fids = std.AutoHashMapUnmanaged(u32, void).empty;
+    var seen_fids: ModIdSet = .empty;
     defer seen_fids.deinit(allocator);
     var seen_mods = std.AutoHashMapUnmanaged(u64, void).empty;
     defer seen_mods.deinit(allocator);
@@ -508,11 +531,11 @@ pub fn verifyAndParseTpak(
         if (e_bc_end > bc_slice.len) return error.InvalidFormat;
         if (!std.mem.eql(u8, &computeSha256(bc_slice[e_bc_off..e_bc_end]), &e_sha256)) return error.DigestMismatch;
         if (slot_id != TPAK_NO_SLOT) {
-            const gop = seen_slots.getOrPut(allocator, slot_id) catch return error.OutOfMemory;
+            const gop = seen_slots.getOrPut(allocator, .{ .module_name = mod_name, .id = slot_id }) catch return error.OutOfMemory;
             if (gop.found_existing) return error.InvalidFormat;
         }
         {
-            const fgop = seen_fids.getOrPut(allocator, function_id) catch return error.OutOfMemory;
+            const fgop = seen_fids.getOrPut(allocator, .{ .module_name = mod_name, .id = function_id }) catch return error.OutOfMemory;
             if (fgop.found_existing) return error.InvalidFormat;
         }
         const mod_key: u64 = (@as(u64, e_bc_off) << 32) | @as(u64, e_bc_len);

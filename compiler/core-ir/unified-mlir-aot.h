@@ -52,6 +52,7 @@ inline std::string sanitizeStaticModuleSlug(const std::string &raw) {
   out.reserve(raw.size() + 2);
   bool hasAlnum = false;
   for (char c : raw) {
+    if (c == '@') continue;
     if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
       out.push_back(c);
       hasAlnum = true;
