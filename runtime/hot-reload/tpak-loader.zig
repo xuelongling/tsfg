@@ -490,6 +490,9 @@ pub const TpakManager = struct {
         if (active_slot) |s| {
             resolveSlotBindingsForTables(&self.bound_tables, s);
         }
+        if (self.last_known_good_tpak.load(.acquire)) |lkg| {
+            resolveSlotBindingsForTables(&self.bound_tables, lkg);
+        }
         for (&self.bound_tables) |*slot| {
             if (slot.*) |*bt| {
                 const new_mask: u256 = if (active_slot) |s| slotMaskForTable(bt, s) else 0;
@@ -562,6 +565,7 @@ pub const TpakManager = struct {
                 self.bound_tables[pi] = null;
                 self.bound_table_count -|= 1;
                 self.bound_tables_gen +%= 1;
+                self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
             }
             self.redirect_binding = null;
             return;
@@ -584,6 +588,7 @@ pub const TpakManager = struct {
                     self.bound_table_count -|= 1;
                     self.redirect_binding = null;
                     self.bound_tables_gen +%= 1;
+                    self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
                     return err;
                 };
                 prev.* = .{
@@ -680,6 +685,7 @@ pub const TpakManager = struct {
                     slot.* = null;
                     self.bound_table_count -|= 1;
                     self.bound_tables_gen +%= 1;
+                    self.syncAllBoundTablesLocked(self.active_tpak.load(.acquire));
                     return;
                 }
             }

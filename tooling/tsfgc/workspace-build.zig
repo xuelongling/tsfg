@@ -296,13 +296,21 @@ pub fn buildSingleTargetWithClients(
         }
         single_pass_dual = eff_emit_tbc and eff_emit_aot;
 
+        const is_static_obj = eff_emit_aot and std.mem.eql(u8, aot_mod.effectiveAotMode(opts.target, eff_aot_mode), "static-obj");
+        const static_slug_opt: ?[]u8 = if (is_static_obj)
+            try aot_mod.sanitizeStaticSlugAlloc(allocator, proj_name)
+        else
+            null;
+        defer if (static_slug_opt) |s| allocator.free(s);
+        const core_entry_or_slug: []const u8 = static_slug_opt orelse entry_fn;
+
         const triple = aot_mod.targetToTriple(opts.target);
         const t_core = std.Io.Timestamp.now(io, .awake);
         var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
             .emit_flags = emit_flags,
             .bytecode_version = 3,
             .target_triple = triple,
-            .entry_export_name = entry_fn,
+            .entry_export_name = core_entry_or_slug,
             .emit_only_fn_ids = if (eff_emit_aot and deps_ctx.vm_tier_directives.len > 0) deps_ctx.vm_tier_directives else null,
         });
         defer core_out.deinit();
@@ -493,7 +501,7 @@ pub fn buildSingleTargetWithClients(
                     .emit_flags = shared_emit_flags,
                     .bytecode_version = 3,
                     .target_triple = triple,
-                    .entry_export_name = entry_fn,
+                    .entry_export_name = core_entry_or_slug,
                     .emit_only_fn_ids = if (deps_ctx.vm_tier_directives.len > 0) deps_ctx.vm_tier_directives else null,
                 });
                 defer shared_core.deinit();

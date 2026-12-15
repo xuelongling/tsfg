@@ -769,7 +769,7 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   if (!emitDualIsaEcsSoaKernels(prog, opts, *llvmMod, loopReport.ecsKernels, error)) {
     return false;
   }
-  annotateProvenNoAliasMetadata(prog, *llvmMod, pureScalarNoGcMask, loopReport);
+  annotateProvenNoAliasMetadata(prog, *llvmMod, pureScalarNoGcMask, loopReport, P);
   if (!runStrictLoopSimdOptPipeline(*llvmMod, tm.get(), opts, loopReport, error)) {
     return false;
   }

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Cross-Platform Runtime Static Library Matrix Builder (P2 1.2):
 //   Cross-compiles self-contained `libtsfg_runtime.a` via Zig 0.16 (`runtime/build.zig -Dlib-only=true`)
-//   for `linux-x64`, `linux-arm64`, `macos-arm64`, `android-arm64`, `ios-arm64`, and `ohos-arm64`,
-//   verifies every archive header (`!<arch>\n`), writes `matrix-manifest.json` + `SHA256SUMS.txt`,
-//   and optionally packs `tsfg-runtime-targets-1.0.0.tar.gz`.
+//   for `linux-x64`, `linux-arm64`, `macos-arm64`, `android-arm64`, `ios-arm64`, `ohos-arm64`,
+//   `wasm32-web-single`, and `wasm32-web-shared`,
+//   verifies every archive header (`!<arch>\n` with ELF64 / Mach-O / Wasm32 object members),
+//   writes `matrix-manifest.json` + `SHA256SUMS.txt`, and optionally packs `tsfg-runtime-targets-<version>.tar.gz`.
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -110,7 +111,7 @@ export function inspectArchiveHeader(buf) {
 /**
  * Cross-build the static `libtsfg_runtime.a` / `wasm32-web` matrix into `outDir`.
  * @param {string} [outDir]
- * @param {{ zig?: string, targets?: string[], archivePath?: string, version?: string }} [opts]
+ * @param {{ zig?: string, targets?: string[], archivePath?: string, version?: string, sha256SumsOut?: string | false }} [opts]
  */
 export async function buildRuntimeStaticMatrix(outDir, opts = {}) {
   const version = opts.version ?? '1.0.0';
@@ -211,8 +212,13 @@ export async function buildRuntimeStaticMatrix(outDir, opts = {}) {
       throw new Error(`runtime-matrix: tar archive failed:\n${tr.stderr.toString('utf8')}`);
     }
     archiveBytes = (await readFile(archivePath)).length;
-    const archSums = await writeSha256Sums(path.join(path.dirname(archivePath), 'SHA256SUMS.txt'), [archivePath]);
-    archiveSumsPath = archSums.outFile;
+    if (opts.sha256SumsOut !== false) {
+      const sumsTarget = typeof opts.sha256SumsOut === 'string'
+        ? path.resolve(opts.sha256SumsOut)
+        : path.join(path.dirname(archivePath), 'SHA256SUMS.txt');
+      const archSums = await writeSha256Sums(sumsTarget, [archivePath]);
+      archiveSumsPath = archSums.outFile;
+    }
   }
 
   return {
@@ -231,13 +237,22 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const outDir = outIdx >= 0 ? process.argv[outIdx + 1] : undefined;
   const archIdx = process.argv.indexOf('--archive');
   const archivePath = archIdx >= 0 ? process.argv[archIdx + 1] : undefined;
+  const verIdx = process.argv.indexOf('--version');
+  const version = verIdx >= 0 ? process.argv[verIdx + 1] : undefined;
+  const zigIdx = process.argv.indexOf('--zig');
+  const zig = zigIdx >= 0 ? process.argv[zigIdx + 1] : undefined;
+  const sumsIdx = process.argv.indexOf('--sha256sums');
+  const sha256SumsOut = process.argv.includes('--no-sha256sums')
+    ? false
+    : (sumsIdx >= 0 ? process.argv[sumsIdx + 1] : undefined);
   const tgtIdx = process.argv.indexOf('--targets');
   const targets = tgtIdx >= 0 && process.argv[tgtIdx + 1]
     ? process.argv[tgtIdx + 1].split(',').map((s) => s.trim()).filter(Boolean)
     : undefined;
-  const res = await buildRuntimeStaticMatrix(outDir, { archivePath, targets });
+  const res = await buildRuntimeStaticMatrix(outDir, { archivePath, targets, version, zig, sha256SumsOut });
   process.stdout.write(JSON.stringify({
     status: 'ok',
+    version: res.manifest.version,
     stageDir: res.stageDir,
     targetCount: res.manifest.targetCount,
     archivePath: res.archivePath,

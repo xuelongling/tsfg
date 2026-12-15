@@ -1348,11 +1348,26 @@ test "static-obj CLI args, validation, and STATIC_MODULE emit flags for native a
     try std.testing.expectEqualStrings("static-obj", ok_wasm.aot.mode);
     try std.testing.expectEqualStrings("mod_beta", ok_wasm.aot.static_module.?);
 
-    // Reject --static-module without --mode static-obj, and reject --run with --mode static-obj
+    // Reject --static-module without --mode static-obj, invalid C-identifier slugs, and --run with --mode static-obj
     const bad_combo = try args_mod.parseArgs(a, &.{ "aot", "a.ts", "--mode", "exe", "--static-module", "foo" });
     try std.testing.expect(bad_combo == .usage_error);
     const bad_run = try args_mod.parseArgs(a, &.{ "aot", "a.ts", "--mode", "static-obj", "--static-module", "foo", "--run" });
     try std.testing.expect(bad_run == .usage_error);
+    for ([_][]const u8{ "", "tsfg-counter", "---", "123", "___", "a.b" }) |bad_slug| {
+        const bad_res = try args_mod.parseArgs(a, &.{ "aot", "a.ts", "--mode", "static-obj", "--static-module", bad_slug });
+        try std.testing.expect(bad_res == .usage_error);
+    }
+
+    // sanitizeStaticSlugAlloc matches C++ sanitizeStaticModuleSlug identically
+    const s1 = try aot_mod.sanitizeStaticSlugAlloc(std.testing.allocator, "tsfg-counter");
+    defer std.testing.allocator.free(s1);
+    try std.testing.expectEqualStrings("tsfg_counter", s1);
+    const s2 = try aot_mod.sanitizeStaticSlugAlloc(std.testing.allocator, "123app");
+    defer std.testing.allocator.free(s2);
+    try std.testing.expectEqualStrings("m123app", s2);
+    const s3 = try aot_mod.sanitizeStaticSlugAlloc(std.testing.allocator, "---");
+    defer std.testing.allocator.free(s3);
+    try std.testing.expectEqualStrings("module", s3);
 
     // Emit flags: STATIC_MODULE set, AOT_ENTRY_OBJ unset, WASM_PIC unset
     const flags_linux = aot_mod.buildCoreIrEmitFlagsWithThreading("linux-x86_64-gnu", "static-obj", "release-patchable", false, null, false, "single");

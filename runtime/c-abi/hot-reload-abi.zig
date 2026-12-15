@@ -479,10 +479,10 @@ fn dispatchEngineRedirectSlot(
     }
 
     const m = slot.modules[binding.module_idx];
-    // Preserve static-module global block isolation if invoked from a static AOT module!
+    // Preserve static-module global block isolation if invoked from a static AOT module,
+    // without overriding `m.vm_inst.cell_base` (the `.tpak` patch's local fn indices are
+    // independent of the static AOT module's cell range).
     const prev_sg = m.vm_inst.shared_globals;
-    const prev_cb = m.vm_inst.cell_base;
-    const prev_has_cb = m.vm_inst.has_engine_cell_base;
     var active_gblk: u32 = 0;
     if (eng.aot.active_static_global_block_idx != 0) {
         if (eng.cross_tier.globals.blockByIndex(eng.aot.active_static_global_block_idx)) |sg| {
@@ -490,14 +490,8 @@ fn dispatchEngineRedirectSlot(
             active_gblk = sg.block_idx;
         }
     }
-    if (eng.aot.active_static_cell_base != 0) {
-        m.vm_inst.cell_base = eng.aot.active_static_cell_base;
-        m.vm_inst.has_engine_cell_base = true;
-    }
     defer {
         m.vm_inst.shared_globals = prev_sg;
-        m.vm_inst.cell_base = prev_cb;
-        m.vm_inst.has_engine_cell_base = prev_has_cb;
     }
 
     const cell = c_eng.CrossTierFnCell{

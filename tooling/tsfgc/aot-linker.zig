@@ -102,6 +102,30 @@ pub fn effectiveAotMode(target: []const u8, mode: []const u8) []const u8 {
     return mode;
 }
 
+/// Sanitize a raw module name/stem into the exact C-identifier slug emitted by Core IR
+/// (`compiler/core-ir/unified-mlir-aot.h:sanitizeStaticModuleSlug`).
+pub fn sanitizeStaticSlugAlloc(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var has_alnum = false;
+    for (raw) |c| {
+        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')) {
+            try buf.append(allocator, c);
+            has_alnum = true;
+        } else {
+            try buf.append(allocator, '_');
+        }
+    }
+    if (buf.items.len == 0 or !has_alnum) {
+        buf.deinit(allocator);
+        return allocator.dupe(u8, "module");
+    }
+    if (buf.items[0] >= '0' and buf.items[0] <= '9') {
+        try buf.insert(allocator, 0, 'm');
+    }
+    return buf.toOwnedSlice(allocator);
+}
+
 pub fn aotOutputExt(target: []const u8, mode: []const u8) []const u8 {
     const eff = effectiveAotMode(target, mode);
     if (std.mem.eql(u8, target, WASM32_WEB_TARGET)) {
@@ -514,14 +538,16 @@ pub fn compileAotArtifact(
     var derived_slug_buf: ?[]u8 = null;
     defer if (derived_slug_buf) |s| allocator.free(s);
     const effective_entry_or_slug: []const u8 = if (is_static_obj) blk: {
-        if (params.static_module) |sm| {
-            if (sm.len > 0) break :blk sm;
-        }
-        const hint = abs_ts orelse params.virtual_path;
-        const base = std.fs.path.basename(hint);
-        const ext = std.fs.path.extension(base);
-        const stem = if (ext.len > 0 and ext.len < base.len) base[0 .. base.len - ext.len] else base;
-        derived_slug_buf = try allocator.dupe(u8, if (stem.len > 0) stem else "module");
+        const raw_slug: []const u8 = if (params.static_module) |sm|
+            (if (sm.len > 0) sm else "module")
+        else stem_blk: {
+            const hint = abs_ts orelse params.virtual_path;
+            const base = std.fs.path.basename(hint);
+            const ext = std.fs.path.extension(base);
+            const stem = if (ext.len > 0 and ext.len < base.len) base[0 .. base.len - ext.len] else base;
+            break :stem_blk if (stem.len > 0) stem else "module";
+        };
+        derived_slug_buf = try sanitizeStaticSlugAlloc(allocator, raw_slug);
         break :blk derived_slug_buf.?;
     } else params.entry;
 

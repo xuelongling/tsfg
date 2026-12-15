@@ -1872,3 +1872,288 @@ test "tsfg_engine_load_static_hot_module_ex: fail-closed validation, multi-modul
     try std.testing.expectEqual(@as(i32, 110), out_b.asI32());
     rt.tsfg_engine_unload_module(eng, mod_b);
 }
+
+test "tsfg_engine_load_static_hot_module_ex regressions: 64K cell stride (>272 & fail-closed OOB) and unbind vbase-reuse zero stale vslot" {
+    const alloc = std.testing.allocator;
+    const tpak_wire = @import("../hot-reload/tpak-wire.zig");
+    const host_types = @import("../core/host-types.zig");
+    const hr_abi = @import("hot-reload-abi.zig");
+
+    const RegFns = struct {
+        var tbl_a: [1]?*anyopaque = .{null};
+        var tbl_b: [1]?*anyopaque = .{null};
+        var tbl_c: [1]?*anyopaque = .{null};
+
+        fn highIdxFn(_: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const x = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+            if (out) |ov| ov.* = TsfgVal.fromI32(x + 500);
+            return 0;
+        }
+        fn modAEntry(eng: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            // Register and call local fn_id = 500 (> 272 old stride!) without colliding with mod B
+            if (rt.tsfg_rt_register_hot_native(eng, 500, &highIdxFn) != 0) return -11;
+            // Out-of-bounds local fn_id = 65536 MUST fail closed!
+            if (rt.tsfg_rt_register_hot_native(eng, 65536, &highIdxFn) == 0) return -12;
+            if (rt.tsfg_rt_alloc_closure(eng, 65536, null) != null) return -13;
+            rt.tsfg_rt_clear_trap_if_idle(eng);
+            // Reset trap set by OOB alloc_closure before invoking valid fn_id = 500
+            const eng_mod = @import("engine.zig");
+            const eng_ptr: *eng_mod.TsfgEngine = @ptrCast(@alignCast(eng.?));
+            eng_ptr.aot.trap_code = eng_mod.TRAP_NONE;
+            var res = TsfgVal.undef();
+            const rc = rt.tsfg_rt_call_hot(eng, 500, null, args, argc, &res);
+            if (rc != 0) return rc;
+            if (out) |ov| ov.* = res;
+            return 0;
+        }
+        fn modBEntry(eng: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            // modB local fn_id = 0 must NEVER be overwritten by modA's fn_id = 500
+            if (rt.tsfg_rt_register_hot_native(eng, 0, &modBLocal0) != 0) return -21;
+            var res = TsfgVal.undef();
+            const rc = rt.tsfg_rt_call_hot(eng, 0, null, args, argc, &res);
+            if (rc != 0) return rc;
+            if (out) |ov| ov.* = res;
+            return 0;
+        }
+        fn modBLocal0(_: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const x = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+            if (out) |ov| ov.* = TsfgVal.fromI32(x + 77);
+            return 0;
+        }
+        fn modCEntry(_: ?*anyopaque, _: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const x = if (argc >= 1 and args != null) args.?[0].asI32() else 0;
+            if (out) |ov| ov.* = TsfgVal.fromI32(x + 333);
+            return 0;
+        }
+        fn stubA(eng: ?*anyopaque, env: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const fp: core_rt.TsfgHotNativeFn = @ptrFromInt(@intFromPtr(@atomicLoad(?*anyopaque, &tbl_a[0], .acquire).?));
+            return fp(eng, env, args, argc, out);
+        }
+        fn stubB(eng: ?*anyopaque, env: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const fp: core_rt.TsfgHotNativeFn = @ptrFromInt(@intFromPtr(@atomicLoad(?*anyopaque, &tbl_b[0], .acquire).?));
+            return fp(eng, env, args, argc, out);
+        }
+        fn stubC(eng: ?*anyopaque, env: ?*anyopaque, args: ?[*]const TsfgVal, argc: u32, out: ?*TsfgVal) callconv(.c) i32 {
+            const fp: core_rt.TsfgHotNativeFn = @ptrFromInt(@intFromPtr(@atomicLoad(?*anyopaque, &tbl_c[0], .acquire).?));
+            return fp(eng, env, args, argc, out);
+        }
+    };
+
+    RegFns.tbl_a[0] = @ptrFromInt(@intFromPtr(&RegFns.modAEntry));
+    RegFns.tbl_b[0] = @ptrFromInt(@intFromPtr(&RegFns.modBEntry));
+    RegFns.tbl_c[0] = @ptrFromInt(@intFromPtr(&RegFns.modCEntry));
+
+    const sig_sha = [_]u8{0xCD} ** 32;
+    const sig_hash64 = tpak_wire.sigHash64FromDigest(sig_sha);
+
+    const descs_a = [_]host_types.TsfgPatchRedirectEntry{.{
+        .fn_id = 0,
+        .param_count = 1,
+        .sig_hash = sig_hash64,
+        .fn_name = "fnA",
+        .original_fn_ptr = @ptrFromInt(@intFromPtr(&RegFns.modAEntry)),
+    }};
+    const descs_b = [_]host_types.TsfgPatchRedirectEntry{.{
+        .fn_id = 0,
+        .param_count = 1,
+        .sig_hash = sig_hash64,
+        .fn_name = "fnB",
+        .original_fn_ptr = @ptrFromInt(@intFromPtr(&RegFns.modBEntry)),
+    }};
+    const descs_c = [_]host_types.TsfgPatchRedirectEntry{.{
+        .fn_id = 0,
+        .param_count = 1,
+        .sig_hash = sig_hash64,
+        .fn_name = "fnC",
+        .original_fn_ptr = @ptrFromInt(@intFromPtr(&RegFns.modCEntry)),
+    }};
+
+    const exp_a = [_]core_rt.TsfgHotExportEntry{.{ .name = "fnA", .fn_ptr = &RegFns.stubA }};
+    const exp_b = [_]core_rt.TsfgHotExportEntry{.{ .name = "fnB", .fn_ptr = &RegFns.stubB }};
+    const exp_c = [_]core_rt.TsfgHotExportEntry{.{ .name = "fnC", .fn_ptr = &RegFns.stubC }};
+    const desc_a = core_rt.TsfgHotModuleDesc{
+        .magic = core_rt.TSFG_HOT_MODULE_DESC_MAGIC,
+        .version = core_rt.TSFG_HOT_MODULE_DESC_VERSION,
+        .export_count = 1,
+        .init_count = 0,
+        .exports = &exp_a,
+        .init_fns = null,
+    };
+    const desc_b = core_rt.TsfgHotModuleDesc{
+        .magic = core_rt.TSFG_HOT_MODULE_DESC_MAGIC,
+        .version = core_rt.TSFG_HOT_MODULE_DESC_VERSION,
+        .export_count = 1,
+        .init_count = 0,
+        .exports = &exp_b,
+        .init_fns = null,
+    };
+    const desc_c = core_rt.TsfgHotModuleDesc{
+        .magic = core_rt.TSFG_HOT_MODULE_DESC_MAGIC,
+        .version = core_rt.TSFG_HOT_MODULE_DESC_VERSION,
+        .export_count = 1,
+        .init_count = 0,
+        .exports = &exp_c,
+        .init_fns = null,
+    };
+
+    const eng = rt.tsfg_engine_create(4 * 1024 * 1024, 256 * 1024, 1).?;
+    defer rt.tsfg_engine_destroy(eng);
+
+    const bind_a = core_rt.TsfgStaticHotModuleBind{
+        .struct_size = @sizeOf(core_rt.TsfgStaticHotModuleBind),
+        .desc = &desc_a,
+        .patch_redirect_table = &RegFns.tbl_a,
+        .patch_redirect_descs = &descs_a,
+        .patch_redirect_count = 1,
+    };
+    const bind_b = core_rt.TsfgStaticHotModuleBind{
+        .struct_size = @sizeOf(core_rt.TsfgStaticHotModuleBind),
+        .desc = &desc_b,
+        .patch_redirect_table = &RegFns.tbl_b,
+        .patch_redirect_descs = &descs_b,
+        .patch_redirect_count = 1,
+    };
+    const bind_c = core_rt.TsfgStaticHotModuleBind{
+        .struct_size = @sizeOf(core_rt.TsfgStaticHotModuleBind),
+        .desc = &desc_c,
+        .patch_redirect_table = &RegFns.tbl_c,
+        .patch_redirect_descs = &descs_c,
+        .patch_redirect_count = 1,
+    };
+
+    const ma = rt.tsfg_engine_load_static_hot_module_ex(eng, &bind_a, 0).?;
+    const mb = rt.tsfg_engine_load_static_hot_module_ex(eng, &bind_b, 0).?;
+
+    // Blocker 2 check: fn_id = 500 in modA works cleanly AND does NOT overwrite modB's local cell 0;
+    // fn_id = 65536 fails closed.
+    const arg3 = [_]TsfgVal{TsfgVal.fromI32(3)};
+    var ov = TsfgVal.undef();
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mb, "fnB", &arg3, 1, &ov));
+    try std.testing.expectEqual(@as(i32, 80), ov.asI32());
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(ma, "fnA", &arg3, 1, &ov));
+    try std.testing.expectEqual(@as(i32, 503), ov.asI32());
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mb, "fnB", &arg3, 1, &ov));
+    try std.testing.expectEqual(@as(i32, 80), ov.asI32());
+
+    // Blocker 3 check: mount .tpak patching fnA (vbase 0), unload modA (must clear stale resolved_vslot!),
+    // then load modC (reusing vbase 0) and confirm eng2 patching modC does NOT trigger modA's stale patch in eng1!
+    const bc = @import("../tsfg-bytecode.zig");
+    const kp = std.crypto.sign.Ed25519.KeyPair.generateDeterministic([_]u8{0x66} ** 32) catch unreachable;
+    const base_hash = [_]u8{0x22} ** 32;
+    try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_public_key(eng, &kp.public_key.bytes));
+    try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_base_hash(eng, &base_hash));
+
+    const patch_ops_a = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 9000 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const patch_fns_a = [_]bc.RawFnSpec{.{
+        .function_id = [_]u8{0x88} ** 32,
+        .name = "fnA",
+        .param_count = 1,
+        .reg_count = 3,
+        .is_exported = true,
+        .sig_hash = sig_sha,
+        .ops = &patch_ops_a,
+    }};
+    const patch_tbc_a = try bc.encodeModule(alloc, .{
+        .module_id = [_]u8{0x31} ** 32,
+        .abi_hash = [_]u8{0x33} ** 32,
+        .static_schema_hash = [_]u8{0} ** 32,
+        .functions = &patch_fns_a,
+        .force_v3 = true,
+    });
+    defer alloc.free(patch_tbc_a);
+
+    const tpak_a_entries = [_]tpak_wire.TpakBuildEntry{.{
+        .module_name = "modA",
+        .fn_name = "fnA",
+        .slot_id = 0,
+        .function_id = 0,
+        .patch_fn_idx = 0,
+        .param_count = 1,
+        .sig_hash = sig_hash64,
+        .sig_sha256 = sig_sha,
+        .bytecode_bytes = patch_tbc_a,
+    }};
+    const tpak_a_bytes = try tpak_wire.encodeTpakAlloc(alloc, .{
+        .patch_epoch = 1,
+        .base_build_hash = base_hash,
+        .entries = &tpak_a_entries,
+    }, kp);
+    defer alloc.free(tpak_a_bytes);
+
+    var st = host_types.TsfgTpakStatus{};
+    try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_mount_tpak(eng, tpak_a_bytes.ptr, tpak_a_bytes.len, &st));
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(ma, "fnA", &arg3, 1, &ov));
+    try std.testing.expectEqual(@as(i32, 9003), ov.asI32());
+
+    // Unload modA -> frees vbase=0 and MUST clear stale resolved_vslot on eng's active_tpak!
+    rt.tsfg_engine_unload_module(eng, ma);
+
+    // Load modC in eng (reuses global vbase=0!) AND also load + patch modC in eng2
+    const mc1 = rt.tsfg_engine_load_static_hot_module_ex(eng, &bind_c, 0).?;
+    const eng2 = rt.tsfg_engine_create(4 * 1024 * 1024, 256 * 1024, 1).?;
+    defer rt.tsfg_engine_destroy(eng2);
+    const mc2 = rt.tsfg_engine_load_static_hot_module_ex(eng2, &bind_c, 0).?;
+    try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_public_key(eng2, &kp.public_key.bytes));
+    try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_set_tpak_base_hash(eng2, &base_hash));
+
+    const patch_ops_c = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 4000 },
+        .{ .op = .add_i32, .dst = 2, .a = 0, .b = 1 },
+        .{ .op = .ret, .a = 2 },
+    };
+    const patch_fns_c = [_]bc.RawFnSpec{.{
+        .function_id = [_]u8{0x89} ** 32,
+        .name = "fnC",
+        .param_count = 1,
+        .reg_count = 3,
+        .is_exported = true,
+        .sig_hash = sig_sha,
+        .ops = &patch_ops_c,
+    }};
+    const patch_tbc_c = try bc.encodeModule(alloc, .{
+        .module_id = [_]u8{0x32} ** 32,
+        .abi_hash = [_]u8{0x33} ** 32,
+        .static_schema_hash = [_]u8{0} ** 32,
+        .functions = &patch_fns_c,
+        .force_v3 = true,
+    });
+    defer alloc.free(patch_tbc_c);
+
+    const tpak_c_entries = [_]tpak_wire.TpakBuildEntry{.{
+        .module_name = "modC",
+        .fn_name = "fnC",
+        .slot_id = 0,
+        .function_id = 0,
+        .patch_fn_idx = 0,
+        .param_count = 1,
+        .sig_hash = sig_hash64,
+        .sig_sha256 = sig_sha,
+        .bytecode_bytes = patch_tbc_c,
+    }};
+    const tpak_c_bytes = try tpak_wire.encodeTpakAlloc(alloc, .{
+        .patch_epoch = 1,
+        .base_build_hash = base_hash,
+        .entries = &tpak_c_entries,
+    }, kp);
+    defer alloc.free(tpak_c_bytes);
+
+    var st2 = host_types.TsfgTpakStatus{};
+    try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_mount_tpak(eng2, tpak_c_bytes.ptr, tpak_c_bytes.len, &st2));
+
+    // eng2 sees modC's patch (4003), while eng1 (which enters the shared trampoline on vbase=0!)
+    // MUST NOT match stale fnA's 9003 — it MUST fall back cleanly to modC's native 336!
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mc2, "fnC", &arg3, 1, &ov));
+    try std.testing.expectEqual(@as(i32, 4003), ov.asI32());
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_module_call(mc1, "fnC", &arg3, 1, &ov));
+    try std.testing.expectEqual(@as(i32, 336), ov.asI32());
+
+    rt.tsfg_engine_unload_module(eng2, mc2);
+    rt.tsfg_engine_unload_module(eng, mc1);
+    rt.tsfg_engine_unload_module(eng, mb);
+}

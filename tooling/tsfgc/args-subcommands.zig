@@ -86,8 +86,8 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 },
                 .err => |e| return .{ .usage_error = e },
             };
-            if (raw_slug.len == 0) {
-                return .{ .usage_error = "tsfgc aot usage: --static-module requires a non-empty module slug" };
+            if (!args.isValidExplicitStaticSlug(raw_slug)) {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --static-module '{s}' (expected C identifier [A-Za-z_][A-Za-z0-9_]*, not all underscores)", .{raw_slug}) };
             }
             opts.static_module = raw_slug;
         } else if (std.mem.eql(u8, a, "--emit") or std.mem.startsWith(u8, a, "--emit=")) {

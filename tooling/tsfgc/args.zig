@@ -392,6 +392,23 @@ pub fn isValidAotModeToken(tok: []const u8) bool {
         std.mem.eql(u8, tok, "static-obj");
 }
 
+/// Validates explicit `--static-module <slug>`: must be a valid C identifier `[A-Za-z_][A-Za-z0-9_]*`
+/// containing at least one alphanumeric character (rejects empty, hyphens, leading digits, all-underscore).
+pub fn isValidExplicitStaticSlug(slug: []const u8) bool {
+    if (slug.len == 0) return false;
+    const c0 = slug[0];
+    if (!((c0 >= 'a' and c0 <= 'z') or (c0 >= 'A' and c0 <= 'Z') or c0 == '_')) return false;
+    var has_alnum = false;
+    for (slug) |c| {
+        if ((c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9')) {
+            has_alnum = true;
+        } else if (c != '_') {
+            return false;
+        }
+    }
+    return has_alnum;
+}
+
 pub const ParsedEmitSpec = struct {
     targets: []const []const u8,
     emit_tbc: bool,

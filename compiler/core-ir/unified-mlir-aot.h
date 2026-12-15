@@ -50,15 +50,16 @@ inline const char *aotProfileName(AotProfile profile) {
 inline std::string sanitizeStaticModuleSlug(const std::string &raw) {
   std::string out;
   out.reserve(raw.size() + 2);
+  bool hasAlnum = false;
   for (char c : raw) {
-    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-        (c >= '0' && c <= '9') || c == '_') {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
       out.push_back(c);
+      hasAlnum = true;
     } else {
       out.push_back('_');
     }
   }
-  if (out.empty()) return "module";
+  if (out.empty() || !hasAlnum) return "module";
   if (out[0] >= '0' && out[0] <= '9') out.insert(out.begin(), 'm');
   return out;
 }

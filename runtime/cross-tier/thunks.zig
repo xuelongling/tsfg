@@ -396,6 +396,7 @@ const StaticAotScopeGuard = struct {
     eng: *TsfgEngine,
     prev_gblk: u32,
     prev_cbase: u32,
+    prev_fcount: u32,
     prev_mid: u32,
 
     fn enter(eng: *TsfgEngine, cell: CrossTierFnCell) StaticAotScopeGuard {
@@ -403,6 +404,7 @@ const StaticAotScopeGuard = struct {
             .eng = eng,
             .prev_gblk = eng.aot.active_static_global_block_idx,
             .prev_cbase = eng.aot.active_static_cell_base,
+            .prev_fcount = eng.aot.active_static_fn_count,
             .prev_mid = eng.aot.active_static_mod_id,
         };
         const globals_mod = @import("module-globals.zig");
@@ -411,13 +413,22 @@ const StaticAotScopeGuard = struct {
         {
             eng.aot.active_static_global_block_idx = cell.global_block_idx;
             eng.aot.active_static_mod_id = cell.module_id;
-            eng.aot.active_static_cell_base = if (cell.module_id != 0)
-                (if (eng.cross_tier.modules.get(cell.module_id)) |mr| mr.cell_base else 0)
-            else
-                0;
-        } else if (cell.global_block_idx >= globals_mod.AOT_BLOCK_IDX_MIN) {
+            if (cell.module_id != 0) {
+                if (eng.cross_tier.modules.get(cell.module_id)) |mr| {
+                    eng.aot.active_static_cell_base = mr.cell_base;
+                    eng.aot.active_static_fn_count = mr.fn_count;
+                } else {
+                    eng.aot.active_static_cell_base = 0;
+                    eng.aot.active_static_fn_count = 0;
+                }
+            } else {
+                eng.aot.active_static_cell_base = 0;
+                eng.aot.active_static_fn_count = 0;
+            }
+        } else {
             eng.aot.active_static_global_block_idx = 0;
             eng.aot.active_static_cell_base = 0;
+            eng.aot.active_static_fn_count = 0;
             eng.aot.active_static_mod_id = 0;
         }
         return g;
@@ -426,6 +437,7 @@ const StaticAotScopeGuard = struct {
     fn leave(self: StaticAotScopeGuard) void {
         self.eng.aot.active_static_global_block_idx = self.prev_gblk;
         self.eng.aot.active_static_cell_base = self.prev_cbase;
+        self.eng.aot.active_static_fn_count = self.prev_fcount;
         self.eng.aot.active_static_mod_id = self.prev_mid;
     }
 };

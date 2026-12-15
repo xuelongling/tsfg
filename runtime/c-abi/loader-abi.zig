@@ -100,6 +100,7 @@ pub const TsfgModule = struct {
     companion_cross_tier_mod_id: u32 = 0,
     global_block_idx: u32 = 0,
     aot_cell_base: u32 = 0,
+    aot_fn_count: u32 = 0,
     mod: ?*bytecode.VerifiedModule = null,
     inst: ?*vm.VmInstance = null,
     native_lib: ?platform.DynLibHandle = null,
@@ -265,19 +266,23 @@ fn invokeAotNativeFn(
 
     const prev_static_gblk = eng.aot.active_static_global_block_idx;
     const prev_static_cbase = eng.aot.active_static_cell_base;
+    const prev_static_fcount = eng.aot.active_static_fn_count;
     const prev_static_mid = eng.aot.active_static_mod_id;
     if (mh.is_static_module) {
         eng.aot.active_static_global_block_idx = mh.global_block_idx;
         eng.aot.active_static_cell_base = mh.aot_cell_base;
+        eng.aot.active_static_fn_count = mh.aot_fn_count;
         eng.aot.active_static_mod_id = mh.cross_tier_mod_id;
     } else {
         eng.aot.active_static_global_block_idx = 0;
         eng.aot.active_static_cell_base = 0;
+        eng.aot.active_static_fn_count = 0;
         eng.aot.active_static_mod_id = 0;
     }
     defer {
         eng.aot.active_static_global_block_idx = prev_static_gblk;
         eng.aot.active_static_cell_base = prev_static_cbase;
+        eng.aot.active_static_fn_count = prev_static_fcount;
         eng.aot.active_static_mod_id = prev_static_mid;
     }
 
@@ -836,7 +841,7 @@ pub fn loadStaticHotModuleEx(
     };
 
     const fn_span: u32 = @max(
-        @as(u32, 256),
+        @as(u32, 65536),
         @max(comp_fn_count, @max(desc.export_count +| desc.init_count, b.patch_redirect_count)),
     );
     const aot_reg = eng.cross_tier.registerAotModule(
@@ -854,6 +859,7 @@ pub fn loadStaticHotModuleEx(
     mh.cross_tier_mod_id = aot_reg.module_id;
     mh.global_block_idx = aot_reg.global_block.block_idx;
     mh.aot_cell_base = aot_reg.cell_base;
+    mh.aot_fn_count = fn_span;
 
     if (mh.mod != null and mh.inst != null) {
         const comp_reg = eng.cross_tier.bindCompanionVmModule(
@@ -1119,6 +1125,7 @@ pub fn registerHotNative(handle: ?*anyopaque, fn_id: u32, fn_ptr: ?TsfgHotNative
     const is_global_tagged = (fn_id & 0x8000_0000) != 0;
     const clean_id = fn_id & 0x7FFF_FFFF;
     if (!is_global_tagged and eng.aot.active_static_cell_base != 0) {
+        if (clean_id >= eng.aot.active_static_fn_count) return -3;
         const eff_id = eng.aot.active_static_cell_base + clean_id;
         eng.cross_tier.registerAotCell(
             eff_id,
@@ -1193,6 +1200,10 @@ pub fn callHot(
 
     // 0. Module-local fn_id inside a statically linked AOT module -> resolve against its isolated cell_base.
     if (!is_global_tagged and eng.aot.active_static_cell_base != 0) {
+        if (actual_fn_id >= eng.aot.active_static_fn_count) {
+            eng.aot.setTrap(TRAP_INVALID_HANDLE);
+            return TRAP_INVALID_HANDLE;
+        }
         if (eng.cross_tier.lookup(eng.aot.active_static_cell_base + actual_fn_id)) |cell| {
             return cross_tier_thunks.invokeCrossTierCellFromAot(eng, cell, env_obj, args_ptr, argc, out_val);
         }

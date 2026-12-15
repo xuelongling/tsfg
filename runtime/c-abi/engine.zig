@@ -103,6 +103,7 @@ pub const AotExecState = struct {
     explicit_call_budget_armed: bool = false,
     active_static_global_block_idx: u32 = 0,
     active_static_cell_base: u32 = 0,
+    active_static_fn_count: u32 = 0,
     active_static_mod_id: u32 = 0,
     trap_code: i32 = TRAP_NONE,
     has_exc: bool = false,

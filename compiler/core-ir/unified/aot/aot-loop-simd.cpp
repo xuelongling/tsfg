@@ -915,7 +915,8 @@ bool isPureNoGcExternSym(llvm::StringRef name) {
 }
 
 bool llvmFnNeverTouchesGcOrShadowFrame(const llvm::Function &f,
-                                       const std::vector<bool> &pureScalarNoGcMask) {
+                                       const std::vector<bool> &pureScalarNoGcMask,
+                                       llvm::StringRef fnSymPrefix) {
   for (const auto &bb : f) {
     for (const auto &inst : bb) {
       const auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst);
@@ -925,18 +926,10 @@ bool llvmFnNeverTouchesGcOrShadowFrame(const llvm::Function &f,
       if (callee->isIntrinsic()) continue;
       llvm::StringRef cname = callee->getName();
       if (isPureNoGcExternSym(cname)) continue;
-      if (!callee->isDeclaration()) {
+      if (!callee->isDeclaration() && cname.starts_with(fnSymPrefix)) {
         uint64_t idx = 0;
-        bool parsedIdx = false;
-        if (cname.starts_with("tsfg_hot_fn_")) {
-          parsedIdx = !cname.drop_front(12).getAsInteger(10, idx);
-        } else if (cname.starts_with("tsfg_static_module_")) {
-          size_t fnPos = cname.rfind("_fn_");
-          if (fnPos != llvm::StringRef::npos) {
-            parsedIdx = !cname.drop_front(fnPos + 4).getAsInteger(10, idx);
-          }
-        }
-        if (parsedIdx && idx < pureScalarNoGcMask.size() && pureScalarNoGcMask[static_cast<size_t>(idx)]) {
+        if (!cname.drop_front(fnSymPrefix.size()).getAsInteger(10, idx) &&
+            idx < pureScalarNoGcMask.size() && pureScalarNoGcMask[static_cast<size_t>(idx)]) {
           continue;
         }
       }
@@ -950,7 +943,8 @@ bool llvmFnNeverTouchesGcOrShadowFrame(const llvm::Function &f,
 
 void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod,
                                    const std::vector<bool> &pureScalarNoGcMask,
-                                   LoopSimdPipelineReport &report) {
+                                   LoopSimdPipelineReport &report,
+                                   const std::string &staticPrefix) {
   llvm::LLVMContext &ctx = llvmMod.getContext();
   llvm::MDBuilder mdb(ctx);
 
@@ -966,23 +960,15 @@ void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod
     }
   }
 
-  std::string detectedPrefix = "tsfg_hot_fn_";
-  for (const auto &fn : llvmMod) {
-    if (!fn.isDeclaration() && fn.getName().starts_with("tsfg_static_module_")) {
-      size_t fnPos = fn.getName().rfind("_fn_");
-      if (fnPos != llvm::StringRef::npos) {
-        detectedPrefix = fn.getName().slice(0, fnPos + 4).str();
-        break;
-      }
-    }
-  }
+  const std::string fnSymPrefix =
+      staticPrefix.empty() ? std::string("tsfg_hot_fn_") : (staticPrefix + "fn_");
 
   for (size_t i = 0; i < prog.functions.size(); ++i) {
     if (i >= pureScalarNoGcMask.size() || !pureScalarNoGcMask[i]) continue;
-    std::string sym = detectedPrefix + std::to_string(i);
+    std::string sym = fnSymPrefix + std::to_string(i);
     llvm::Function *f = llvmMod.getFunction(sym);
     if (!f || f->isDeclaration() || f->arg_size() != 5) continue;
-    if (!llvmFnNeverTouchesGcOrShadowFrame(*f, pureScalarNoGcMask)) continue;
+    if (!llvmFnNeverTouchesGcOrShadowFrame(*f, pureScalarNoGcMask, fnSymPrefix)) continue;
 
     // Proven pure-scalar no-GC function: never pushes a shadow frame and never invokes GC,
     // so `eng` (arg 0) and `out_val` (arg 4) are strictly disjoint for the function's duration.

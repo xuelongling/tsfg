@@ -76,7 +76,8 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
 // proven non-overlapping `@system` SoA column pointers and proven pure-scalar no-GC functions.
 void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod,
                                    const std::vector<bool> &pureScalarNoGcMask,
-                                   LoopSimdPipelineReport &report);
+                                   LoopSimdPipelineReport &report,
+                                   const std::string &staticPrefix = "");
 
 // Run the strict-IEEE-754 `-O2` scalar, loop, and vectorization optimization pipeline
 // (`Promote`/`SROA`, `EarlyCSE`, `InstCombine`, `SimplifyCFG`, `LoopRotate`, `LICM`,

@@ -121,12 +121,19 @@ export function alphaClosure(seed: i32): i32 {
 }
 `;
 
-// Patched version of mod_alpha's alphaStep (for signed .tpak live-patch test; keeps global slot 0 `gAlphaBase`)
+// Patched version of mod_alpha's alphaStep (for signed .tpak live-patch test; keeps global slot 0 `gAlphaBase`,
+// AND exercises a patch-local helper + patch-local closure `call_indirect` to guard against Blocker 1!)
 const MOD_ALPHA_PATCH_SRC = `// SPDX-License-Identifier: MIT
 let gAlphaBase: i32 = 10;
 
+function patchScaleHelper(v: i32): i32 {
+  return v * 100;
+}
+
 export function alphaStep(x: i32): i32 {
-  return x * 100 + gAlphaBase;
+  const scaled = patchScaleHelper(x);
+  const combine = (bias: i32): i32 => scaled + gAlphaBase + bias;
+  return combine(2);
 }
 `;
 
@@ -308,8 +315,8 @@ static int32_t run_all_checks(
     int32_t mrc = tsfg_engine_mount_tpak(eng, tpak_ptr, tpak_len, &st);
     if (mrc != 0 || st.has_active_tpak != 1) { tsfg_engine_destroy(eng); return 303; }
 
-    // Patched alphaStep(5) = 5 * 100 + 15 = 515
-    if (call_i32_1(ma, "alphaStep", 5, &r) != 0 || r != 515) { tsfg_engine_destroy(eng); return 304; }
+    // Patched alphaStep(5) = patchScaleHelper(5) + gAlphaBase (15) + combine(2) = 517
+    if (call_i32_1(ma, "alphaStep", 5, &r) != 0 || r != 517) { tsfg_engine_destroy(eng); return 304; }
     // Unpatched betaStep(5) stays native: (5 * 2) + 105 = 115!
     if (call_i32_1(mb, "betaStep", 5, &r) != 0 || r != 115) { tsfg_engine_destroy(eng); return 305; }
 

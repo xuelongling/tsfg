@@ -469,6 +469,28 @@ export async function buildWasmDylinkPatchFromLlvmIr(llvmIrOrPath, outDir, opts 
  * Compile TypeScript source through the unified HIR -> Core IR (`--target=wasm32-web --emit=llvm-ir`)
  * -> Clang (`wasm32-unknown-unknown`) -> `wasm-ld` -> `llvm-objcopy` -> deterministic `.wasm.br`.
  */
+function sanitizeStaticModuleSlug(raw) {
+  let out = '';
+  let hasAlnum = false;
+  for (const ch of String(raw ?? '')) {
+    const code = ch.charCodeAt(0);
+    const isAlnum =
+      (code >= 48 && code <= 57) ||
+      (code >= 65 && code <= 90) ||
+      (code >= 97 && code <= 122);
+    if (isAlnum) {
+      out += ch;
+      hasAlnum = true;
+    } else {
+      out += '_';
+    }
+  }
+  if (!out || !hasAlnum) return 'module';
+  const c0 = out.charCodeAt(0);
+  if (c0 >= 48 && c0 <= 57) out = `m${out}`;
+  return out;
+}
+
 export async function compileTsToWasmAot(input, opts = {}) {
   const totalStartNs = process.hrtime.bigint();
   const mode = opts.mode ?? 'main'; // 'main' | 'dylink' | 'static-obj'
@@ -500,7 +522,9 @@ export async function compileTsToWasmAot(input, opts = {}) {
   });
 
   const baseName = opts.tag ?? path.basename(filePath, path.extname(filePath)).replace(/[^a-zA-Z0-9_-]/g, '_');
-  const staticModuleSlug = isStaticObj ? (opts.staticModule ?? opts.staticModuleSlug ?? baseName) : null;
+  const staticModuleSlug = isStaticObj
+    ? sanitizeStaticModuleSlug(opts.staticModule ?? opts.staticModuleSlug ?? baseName)
+    : null;
   const hashTag = createHash('sha256')
     .update(`wasm32:${mode}:${staticModuleSlug ?? ''}:${threadingOpt}:${profile}:${aotProfile}:${emitOnlyFnIds.join(',')}:${entries.join(',')}:${compiled.hirJson.toString('utf8')}`)
     .digest('hex')
