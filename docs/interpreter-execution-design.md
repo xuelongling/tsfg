@@ -86,3 +86,15 @@ VM 与 AOT 可以各自采用同语义的预编译多版本内核。批量 VM �
 CPython 的尾调用解释器数据是相对其原解释器的特定配置结果，且官方说明验证配置使用 PGO，不能移作 tsfg 的收益保证。[CPython 3.14 说明](https://docs.python.org/3.14/whatsnew/3.14.html#a-new-type-of-interpreter)
 
 不预设相对 AOT 的百分比，也不把代码对齐/小体积解释成锁定 L1i 或零 cache miss。正确性、收益与代价分别记录；没有收益的条件性实验可据结果结束，不升级成必做架构。每票沿用一份摘要，记录实际改动、适用检查/评审、测量结论和仍未验证部分；既有执行限制不随本文解除。
+
+---
+
+## 7. 已落地实现状态附录（2026-12-16 性能专项收口）
+
+在保持无运行时机器码生成（`W^X` 100% 合规）与 `VM === AOT` 逐位语义等价的前提下，上述设计已完成全量落地并通过 22 项跨语言双基线基准验证（完整实测数据与归因见 [`plans/archive/2026-12-vm-perf-and-cross-bench/phases/phase-4-regression-gates-and-whitepaper.md`](plans/archive/2026-12-vm-perf-and-cross-bench/phases/phase-4-regression-gates-and-whitepaper.md)）：
+
+- **直接线程化分发与 `ReleaseSafe` 免越界步进**：`runtime/vm/dispatch-fast.zig` 采用 Zig 0.16 Labeled-`switch` 直接线程化分发 + 预解码流尾哨兵，消除内层 `pc < blk_end` 检查与每指令切片边界断言，使 `ReleaseSafe -> ReleaseFast` 安全检查净开销降至 **`10.5%`**。
+- **静态寄存器类型表与混合帧标量快路径**：`runtime/vm/predecode-regtypes.zig` 在加载期推导纯标量寄存器静态类型，热路径零 `tags[]` 写；`runtime/vm/dispatch-fast-helpers.zig` 打通混合帧标量/位运算/`Span` 与 `PackedArrayKind 1..11` 无装箱直访快路径。
+- **寄存器驻留 `Fuel` 与显式非递归调用栈 + 调用点 IC**：热循环局部 `fuel_rem` 仅在跨调用/safepoint/退栈时单次差值同步（`Fuel` 净开销降至 **`1.0%`**，同时提供 `tsfg-vm --no-fuel` 受控归因开关）；`runtime/vm/call-frames.zig` 实现显式非递归 `VmCallFrame` 栈、重叠寄存器窗口与真实生效的单点调用 vtable 内联缓存。
+- **全标量紧凑数组、Core IR 字节码窥孔/微内联与 Bump-Pointer Nursery**：`runtime/core/array-ops.zig` 实现 `ARRAY_PACKED_SCALAR`（`PackedArrayKind 1..11`，零 GC `edges`）；`compiler/core-ir/unified/bytecode/bc-peephole-inline.{h,cpp}` 落地微叶函数卫生内联、比较跳转窥孔折叠与确定性 v3 宏指令默认下沉；`runtime/gc/{nursery,major-mark,stackmap-roots}.zig` 完成 `GenGc` 模块拆解、单块变长对象与 2 MiB 年轻代 Bump-Pointer Nursery。
+- **实测总收益（22 负载 GeoMean）**：规范安全档 `tsfg-vm-norm`（`ReleaseSafe` + `Fuel`）由 `206.0 ms` 提速至 **`84.40 ms`（`2.44x`）**，其中 Game 套件 **`4.09x`**（快于 QuickJS `1.89x`、V8 `--jitless` `1.67x`）、CLBG 套件 **`3.27x`**（快于 QuickJS `1.05x`），**10/22** 单项超越 QuickJS、**9/22** 超越 V8 Ignition `--jitless`。

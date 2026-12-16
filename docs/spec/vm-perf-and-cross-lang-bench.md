@@ -2,11 +2,15 @@
 
 # `tsfg` 性能深水区优化（聚焦解释执行与 AOT 基线对齐）及跨语言权威 Benchmark 技术规格
 
-状态：**Phase 0 方案锁定（待按阶段推进实施）**
+状态：**已完成并归档（Phase 0–4 全量验收通过，2026-12-16）**
 日期：2026-12-16
-涉及仓库：`tcfg`（自研主产品仓，`dev` 基线 `cc7be2c7`）、`typescript`（官方 Go TypeScript 7.0.2 前端 fork，`dev` 基线 `d1019ecd`）
+涉及仓库：`tcfg`（自研主产品仓，`dev` 基线 `cc7be2c7` $\rightarrow$ `feat/vm-perf-and-cross-bench`）、`typescript`（官方 Go TypeScript 7.0.2 前端 fork，`dev` 基线 `d1019ecd`）
 关联基线：[`docs/tsfg-architecture.md`](../tsfg-architecture.md)、[`docs/r00-engineering-charter.md`](../r00-engineering-charter.md)、[`docs/r01-language-contract.md`](../r01-language-contract.md)、[`docs/interpreter-execution-design.md`](../interpreter-execution-design.md)、[`docs/execution-boundary-acceptance.md`](../execution-boundary-acceptance.md)、[`docs/adr/0007-set-tier-1-os-and-cpu-baselines.md`](../adr/0007-set-tier-1-os-and-cpu-baselines.md)、[`docs/adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md`](../adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md)
-专项台账：[`docs/plans/active/2026-12-vm-perf-and-cross-bench/plan.md`](../plans/active/2026-12-vm-perf-and-cross-bench/plan.md)
+归档台账：[`docs/plans/archive/2026-12-vm-perf-and-cross-bench/plan.md`](../plans/archive/2026-12-vm-perf-and-cross-bench/plan.md) · 终版双基线白皮书：[`phase-4-regression-gates-and-whitepaper.md`](../plans/archive/2026-12-vm-perf-and-cross-bench/phases/phase-4-regression-gates-and-whitepaper.md)
+
+> **终验成果摘要（22 项标准负载 × 16 目标，0 Checksum 偏差，0 退化）**：
+> - **`tsfg-vm-norm`（`ReleaseSafe` + `Fuel`）**：总 GeoMean `206.0 -> 112.7 -> 84.40 ms`（**`2.44x`** vs Phase 1，仅 `1.15x` QuickJS；`tsfg-vm-fast = 75.54 ms` = `1.03x` QuickJS；Fuel 损耗 `1.0%`、`ReleaseSafe` 损耗 `10.5%`）；Game 套件 **`4.09x`**（快于 QuickJS `1.89x`、V8 `--jitless` `1.67x`），CLBG 套件 **`3.27x`**（快于 QuickJS `1.05x`），**10/22 超越 QuickJS、9/22 超越 V8 `--jitless`**。
+> - **`tsfg-aot-v2`**：总 GeoMean **`7.21x`**（21 项完赛 `287.1 -> 39.81 ms`，全 22 项含 `awfy-havlak` 为 `49.04 ms` 且 `0` 超时）；B10 + P8 根治使分配型 AOT 提速 **`199x–1,463x`**；C11 Host-ABI 驱动 `tsfg-aot (.so) = 6.60 ms`（快于 QuickJS C-API `1.57x`）。
 
 ---
 
