@@ -28,6 +28,7 @@ docs/plans/
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
+| tsfg 解释器/运行时性能攻坚与跨语言双基线 Benchmark（`P1`–`P9`） | 2026-12 | Phase 0 规格与四阶段执行单已锁定（待进入 Phase 1 双基线搭建） | [plan.md](active/2026-12-vm-perf-and-cross-bench/plan.md) / [progress.md](active/2026-12-vm-perf-and-cross-bench/progress.md) |
 
 ## 已归档专项（Archive）
 
