@@ -265,6 +265,9 @@ pub const HotDispatchHook = struct {
         mod: *const bc.VerifiedModule,
         local_fn_idx: u32,
     ) ?u32 = null,
+    /// Optional O(1) check returning false when `cell_id` is pure intra-VM bytecode so callers
+    /// skip materializing `[16]TypedVal` arguments on every VM-to-VM call.
+    is_native_cell_fn: ?*const fn (ctx: *anyopaque, cell_id: u32, is_explicit_hot: bool) bool = null,
 };
 
 pub const HostFnHook = struct {
@@ -381,6 +384,7 @@ pub const RequestLimits = struct {
     call_depth: u32 = 64,
     physical_instructions: u64 = 10_000_000,
     use_superinstructions: bool = true,
+    enable_fuel_metering: bool = true,
     gc_stress_interval: u32 = 0,
     debug_hook: ?*DebugHook = null,
     pgo_profiler: ?*@import("profiler-pgo.zig").PgoProfiler = null,

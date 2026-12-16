@@ -863,9 +863,9 @@ test "RC2 #2/#3/#4/#6/#10: Host FFI (VM+AOT), OP_CALL_HOST, module_call/find_exp
     defer eng.destroy();
     const h: ?*anyopaque = eng;
 
-    // 1. TsfgHostApi ABI v1 tail stability check (slot #97 at offset 784, slot #98 at offset 792, struct_size 800)
+    // 1. TsfgHostApi ABI v1 tail stability check (slot #97 at offset 784, slot #98 at offset 792, struct_size 824)
     try std.testing.expectEqual(@as(u32, 1), rt.HOST_API_TABLE.abi_version);
-    try std.testing.expectEqual(@as(u32, 816), rt.HOST_API_TABLE.struct_size);
+    try std.testing.expectEqual(@as(u32, 824), rt.HOST_API_TABLE.struct_size);
     try std.testing.expectEqual(@as(usize, 784), @offsetOf(rt.TsfgHostApi, "call_host_fn"));
     try std.testing.expectEqual(@as(usize, 792), @offsetOf(rt.TsfgHostApi, "scratch_write_op"));
 
@@ -1229,7 +1229,7 @@ test "RC3 P0+P1: get_host_api, user_data, alloc_string_utf8, trap_info, format_e
     // 1. tsfg_runtime_get_host_api
     const api = rt.tsfg_runtime_get_host_api();
     try std.testing.expectEqual(@as(u32, 1), api.abi_version);
-    try std.testing.expectEqual(@as(u32, 816), api.struct_size);
+    try std.testing.expectEqual(@as(u32, 824), api.struct_size);
     try std.testing.expectEqual(&rt.HOST_API_TABLE, api);
 
     // 2. Engine user_data

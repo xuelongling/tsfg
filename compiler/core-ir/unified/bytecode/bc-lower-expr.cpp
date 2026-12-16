@@ -341,7 +341,8 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     return dst;
   }
   if (e->kind == "array_lit" || e->kind == "tuple_lit") {
-    int32_t arrFlag = (e->kind == "array_lit" && unwrapArrayElemType(e->type) == "u8") ? 1 : 0;
+    std::string elemTy = (e->kind == "array_lit") ? unwrapArrayElemType(e->type) : "";
+    int32_t arrFlag = mc.isV3 ? packedArrayKindForElemType(elemTy) : (elemTy == "u8" ? 1 : 0);
     bool hasSpread = false;
     for (const auto &a : e->args) {
       if (a && a->kind == "spread") { hasSpread = true; break; }

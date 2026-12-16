@@ -580,7 +580,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
                 .array_new => {
                     if (ins.dst >= reg_count) return error.InvalidRegister;
                     if (@as(u32, ins.a) + @as(u32, ins.b) > reg_count) return error.InvalidRegister;
-                    if (ins.imm32 != 0 and ins.imm32 != 1) return error.InvalidOpcode;
+                    if (ins.imm32 < 0 or ins.imm32 > 11) return error.InvalidOpcode;
                 },
                 .env_new => {
                     if (ins.dst >= reg_count) return error.InvalidRegister;

@@ -378,7 +378,7 @@ static_assert(TSFG_RUNTIME_ABI_VERSION == 1u, "runtime ABI must be 1");
 static_assert(TSFG_HOST_API_ABI_VERSION == 1u, "host API ABI must be 1");
 static_assert(offsetof(TsfgHostApi, call_host_fn) == 784u, "call_host_fn offset");
 static_assert(offsetof(TsfgHostApi, scratch_write_op) == 792u, "scratch_write_op offset");
-static_assert(sizeof(TsfgHostApi) == 816u, "TsfgHostApi must be 816 bytes (101 slots)");
+static_assert(sizeof(TsfgHostApi) == 824u, "TsfgHostApi must be 824 bytes (102 slots)");
 static_assert(sizeof(TsfgHotExportEntry) == 16u, "TsfgHotExportEntry size");
 static_assert(sizeof(TsfgHotModuleDesc) == 32u, "TsfgHotModuleDesc size");
 static_assert(sizeof(TsfgTrapInfo) == 560u, "TsfgTrapInfo size");

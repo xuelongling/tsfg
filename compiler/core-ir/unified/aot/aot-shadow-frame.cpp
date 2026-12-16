@@ -559,8 +559,16 @@ BoxedVal FnLowerer::emitAllocEmptyArray() {
 }
 
 BoxedVal FnLowerer::emitAllocEmptyArrayForType(llvm::StringRef arrTy) {
-  const char *sym = (unwrapArrayElemTypeAot(arrTy) == "u8") ? "tsfg_rt_alloc_byte_array" : "tsfg_rt_alloc_array";
-  auto p = mb.callRet(sym, mb.ptrTy, {engArg, mb.cI32(0)});
+  uint32_t kind = packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(arrTy));
+  mlir::Value p;
+  if (kind == 1u) {
+    p = mb.callRet("tsfg_rt_alloc_byte_array", mb.ptrTy, {engArg, mb.cI32(0)});
+  } else if (kind >= 2u) {
+    p = mb.callRet("tsfg_rt_alloc_packed_array", mb.ptrTy,
+                   {engArg, mb.cI32(static_cast<int32_t>(kind)), mb.cI32(0)});
+  } else {
+    p = mb.callRet("tsfg_rt_alloc_array", mb.ptrTy, {engArg, mb.cI32(0)});
+  }
   FnLowerer::emitCheckTrapOrExc();
   return {mb.cI16(TAG_ARRAY), mb.ptrToPay(p)};
 }

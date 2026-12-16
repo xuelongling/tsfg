@@ -342,6 +342,11 @@ pub export fn tsfg_rt_pop_shadow_frame(handle: ?*anyopaque, frame: ?*TsfgAotShad
 
 pub export fn tsfg_rt_gc_safepoint(handle: ?*anyopaque) callconv(.c) void {
     const eng = unwrapEngine(handle) orelse return;
+    // Compiler-emitted AOT safepoints tag the active C shadow frame with `pc_offset >= 1`.
+    // Gate those high-frequency polls on young-generation pressure (bytes / object count / stress mode),
+    // while explicit host C-ABI calls (no shadow frame or `pc_offset == 0`) collect unconditionally.
+    const is_aot_poll = if (eng.rt.gc.c_aot_shadow_top) |sf| sf.pc_offset != 0 else false;
+    if (is_aot_poll and !eng.rt.gc.shouldCollectMinor()) return;
     eng.rt.gc.collectMinor() catch {
         eng.aot.setTrap(TRAP_OOM);
     };
@@ -408,6 +413,7 @@ pub export fn tsfg_rt_obj_set_ref(handle: ?*anyopaque, obj_raw: ?*anyopaque, idx
 
 pub export fn tsfg_rt_alloc_array(handle: ?*anyopaque, initial_len: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_array(handle, initial_len); }
 pub export fn tsfg_rt_alloc_byte_array(handle: ?*anyopaque, initial_len: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_byte_array(handle, initial_len); }
+pub export fn tsfg_rt_alloc_packed_array(handle: ?*anyopaque, elem_kind: u32, initial_len: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_packed_array(handle, elem_kind, initial_len); }
 pub export fn tsfg_rt_array_len(arr_raw: ?*anyopaque) callconv(.c) u32 { return c_coll.array_len(arr_raw); }
 pub export fn tsfg_rt_array_get(handle: ?*anyopaque, arr_raw: ?*anyopaque, idx: u32) callconv(.c) TsfgVal { return c_coll.array_get(handle, arr_raw, idx); }
 pub export fn tsfg_rt_array_set(handle: ?*anyopaque, arr_raw: ?*anyopaque, idx: u32, val: TsfgVal) callconv(.c) void { c_coll.array_set(handle, arr_raw, idx, val); }
@@ -600,9 +606,54 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .scratch_write_op = &tsfg_rt_scratch_write_op,
     .record_aot_frame = &tsfg_rt_record_aot_frame,
     .alloc_byte_array = &tsfg_rt_alloc_byte_array,
+    .alloc_packed_array = &tsfg_rt_alloc_packed_array,
 };
 
 // ============================================================================
+
+test "tsfg_rt_gc_safepoint gates AOT polls on young pressure while preserving explicit host triggers" {
+    const h = tsfg_engine_create(4 * 1024 * 1024, 65536, 1) orelse return error.OutOfMemory;
+    defer tsfg_engine_destroy(h);
+    const eng = unwrapEngine(h).?;
+    eng.rt.gc.young_gc_threshold = 4096;
+    eng.rt.gc.young_gc_object_threshold = 32;
+
+    var shadow_slots: [2]TsfgVal align(8) = [_]TsfgVal{TsfgVal.undef()} ** 2;
+    var sf = TsfgAotShadowFrame{
+        .code_id = 0,
+        .pc_offset = 1, // compiler-emitted AOT safepoint poll
+        .reserved = 0,
+        .frame_mem = std.mem.sliceAsBytes(&shadow_slots).ptr,
+        .frame_len = @sizeOf(@TypeOf(shadow_slots)),
+        .prev = null,
+    };
+    tsfg_rt_push_shadow_frame(h, &sf);
+    defer tsfg_rt_pop_shadow_frame(h, &sf);
+
+    const obj0 = tsfg_rt_alloc_obj(h, 7, 2, 0).?;
+    shadow_slots[0] = TsfgVal.fromManaged(core_rt.TAG_REF, @ptrCast(@alignCast(obj0)));
+    const before0 = shadow_slots[0].payload;
+
+    // 1. Below threshold: AOT poll MUST NOT trigger minor GC!
+    tsfg_rt_gc_safepoint(h);
+    try std.testing.expectEqual(@as(u64, 0), eng.rt.gc.stats.minor_collections);
+    try std.testing.expectEqual(before0, shadow_slots[0].payload);
+
+    // 2. Exceed young threshold: AOT poll triggers minor GC and relocates rooted object!
+    for (0..40) |_| {
+        _ = tsfg_rt_alloc_obj(h, 8, 2, 0).?;
+    }
+    tsfg_rt_gc_safepoint(h);
+    try std.testing.expectEqual(@as(u64, 1), eng.rt.gc.stats.minor_collections);
+    try std.testing.expect(shadow_slots[0].payload != before0);
+
+    // 3. Explicit host safepoint (`pc_offset == 0`) ALWAYS collects even below threshold!
+    sf.pc_offset = 0;
+    const before1 = shadow_slots[0].payload;
+    tsfg_rt_gc_safepoint(h);
+    try std.testing.expectEqual(@as(u64, 2), eng.rt.gc.stats.minor_collections);
+    try std.testing.expect(shadow_slots[0].payload != before1);
+}
 
 test {
     _ = @import("c-abi/tests.zig");

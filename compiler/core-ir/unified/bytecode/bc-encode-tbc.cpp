@@ -341,6 +341,50 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint
         return false;
       }
     }
+    if (ins.op == OP_GUARD_FN_ID) {
+      if (ins.dst >= n || ins.b > 3) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid guard_fn_id at pc=" + std::to_string(pc);
+        return false;
+      }
+      if ((ins.b == GUARD_CLOSURE_FN_ID || ins.b == GUARD_DIRECT_FN_UNPATCHED) &&
+          (ins.imm32 < 0 || static_cast<uint32_t>(ins.imm32) >= totalFns)) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid guard_fn_id target fn at pc=" + std::to_string(pc);
+        return false;
+      }
+      if (ins.a != 0xFFFF && ins.a >= fn.regCount) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid guard_fn_id reg at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+    if (ins.op == OP_GUARD_SHAPE) {
+      if (ins.dst >= n || ins.a >= fn.regCount) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid guard_shape at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+    if (ins.op == OP_MACRO_ARITH_I32) {
+      if (ins.dst >= fn.regCount || ins.a >= fn.regCount || ins.b >= fn.regCount) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid macro_arith_i32 reg at pc=" + std::to_string(pc);
+        return false;
+      }
+      uint8_t sub = unpackMacroSub(ins.imm32);
+      if ((sub == MACRO_MADD_I32 || sub == MACRO_MSUB_I32 ||
+           sub == MACRO_SHL_ADD_I32 || sub == MACRO_CLAMP_I32) &&
+          unpackMacroRegC(ins.imm32) >= fn.regCount) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid macro_arith_i32 regC at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
+    if (ins.op == OP_MACRO_BRANCH_LOOP) {
+      if (ins.dst >= n || ins.a >= fn.regCount) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid macro_branch_loop at pc=" + std::to_string(pc);
+        return false;
+      }
+      if (unpackMacroSub(ins.imm32) != MACRO_BR_IF_LT_IMM_I32 && ins.b >= fn.regCount) {
+        errOut = "[unified-bc-verify] function '" + fn.name + "' invalid macro_branch_loop regB at pc=" + std::to_string(pc);
+        return false;
+      }
+    }
     if (ins.op == OP_CALL_DIRECT || ins.op == OP_CALL_METHOD || ins.op == OP_CALL_HOT) {
       if (ins.imm32 < 0 || static_cast<uint32_t>(ins.imm32) >= totalFns) {
         errOut = "[unified-bc-verify] function '" + fn.name + "' invalid call target at pc=" + std::to_string(pc);
@@ -377,11 +421,15 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint
     }
   }
 
-  // Fuel-stripped 3-color DFS cycle check (rejects ANY cycle lacking an OP_FUEL instruction!).
+  // Fuel-stripped 3-color DFS cycle check (rejects ANY cycle lacking a loop OP_FUEL instruction!).
+  auto isLoopFuelCut = [](const RawOp &op) {
+    return (op.op == OP_FUEL && op.a == 2) ||
+           (op.op == OP_MACRO_BRANCH_LOOP && unpackMacroSub(op.imm32) == MACRO_FUEL_INC_LT_BR_I32);
+  };
   std::vector<uint8_t> color(n, 0); // 0=unvisited, 1=visiting, 2=done
   std::vector<std::pair<uint32_t, uint32_t>> stack;
   for (uint32_t start = 0; start < n; ++start) {
-    if (color[start] != 0 || fn.ops[start].op == OP_FUEL) continue;
+    if (color[start] != 0 || isLoopFuelCut(fn.ops[start])) continue;
     stack.push_back({start, 0});
     color[start] = 1;
     while (!stack.empty()) {
@@ -396,12 +444,15 @@ bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint
       } else if (ins.op == OP_COND_BR) {
         succs[sc++] = static_cast<uint32_t>(ins.imm32);
         if (u + 1 < n) succs[sc++] = u + 1;
+      } else if (ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE || ins.op == OP_MACRO_BRANCH_LOOP) {
+        succs[sc++] = static_cast<uint32_t>(ins.dst);
+        if (u + 1 < n) succs[sc++] = u + 1;
       } else {
         if (u + 1 < n) succs[sc++] = u + 1;
       }
       if (step < sc) {
         uint32_t v = succs[step++];
-        if (fn.ops[v].op == OP_FUEL) continue; // fuel edge cuts cycles!
+        if (isLoopFuelCut(fn.ops[v])) continue; // loop fuel edge cuts cycles!
         if (color[v] == 1) {
           errOut = "[unified-bc-verify] function '" + fn.name + "' contains unmetered CFG cycle at pc=" + std::to_string(v);
           return false;

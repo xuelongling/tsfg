@@ -41,6 +41,7 @@ docs/plans/
 | tsfg 宿主嵌入 P0 + P1 能力内化（`v1.0.0-rc.3`） | 2026-12-10 | 统一加载/自动初始化/`user_data`/`ScratchByteWriter`/`tsfgc bindgen` 全量验收通过并打标 `v1.0.0-rc.3` | [plan.md](archive/2026-12-host-embedding-rc3/plan.md) / [progress.md](archive/2026-12-host-embedding-rc3/progress.md) |
 | 宿主解耦、批次热重载、`.tpak` 线上热更与解释器 PGO / 混合执行（`ECP 2026-0013` + `ECP 2026-0014`） | 2026-12-14 | Phase 0–6 / `S1`–`S12` + 12 契约族 + `ADR-0024`/`ADR-0025` + Linux x64 拆分 SDK 审计全量验收通过 | [plan.md](archive/2026-12-live-patching-and-mixed-tier-vm/plan.md) / [progress.md](archive/2026-12-live-patching-and-mixed-tier-vm/progress.md) |
 | tsfg ARM64 多平台扩展（Tier 1 `linux-aarch64-gnu` + Tier 2 `macos-arm64` / `android-arm64` / `ios-arm64` + `ios-arm64-sim`，`ECP 2026-0016` / `ADR-0027`） | 2026-12-16 | Phase 1 契约 `1.3.0` + 9 目标运行时矩阵 + `v1.0.0-rc.7` 预发布（11/11 资产）+ `in-dreaming/dong` 全量与 `qemu-aarch64` 实机仿真验收通过 | [plan.md](archive/2026-12-arm64-linux-macos-mobile/plan.md) / [progress.md](archive/2026-12-arm64-linux-macos-mobile/progress.md) |
+| tsfg 解释器/运行时性能攻坚与跨语言双基线 Benchmark（`P1`–`P9` + `B10`） | 2026-12-16 | Phase 0–4 全量验收通过：22 负载 × 16 目标 0 Checksum 偏差；VM 总 GeoMean `2.44x`（Game `4.09x`，10/22 超越 QuickJS），AOT 总 GeoMean `7.21x`（分配型 `199x–1,463x`） | [plan.md](archive/2026-12-vm-perf-and-cross-bench/plan.md) / [progress.md](archive/2026-12-vm-perf-and-cross-bench/progress.md) |
 
 完整归档索引见 [archive/README.md](archive/README.md)。
 

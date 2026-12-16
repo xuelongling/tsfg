@@ -587,13 +587,15 @@ pub fn execGuardOrMacroOp(
                 .br_if_ne_i32 => return if (frame.readI32(ins.a) != frame.readI32(ins.b)) .{ .jump = ins.dst } else .next,
                 .br_if_lt_imm_i32 => return if (frame.readI32(ins.a) < bc.unpackMacroImm29(ins.imm32)) .{ .jump = ins.dst } else .next,
                 .fuel_inc_lt_br_i32 => {
-                    if (self.fuel == 0) {
-                        self.trapAt(tctx, 0, 1, "r01-t-fuel", "r01-fuel");
-                        return .{ .ret = TypedVal.undef() };
+                    if (self.limits.enable_fuel_metering) {
+                        if (self.fuel == 0) {
+                            self.trapAt(tctx, 0, 1, "r01-t-fuel", "r01-fuel");
+                            return .{ .ret = TypedVal.undef() };
+                        }
+                        self.fuel -= 1;
+                        self.fuel_consumed += 1;
+                        self.rt.total_fuel_consumed +|= 1;
                     }
-                    self.fuel -= 1;
-                    self.fuel_consumed += 1;
-                    self.rt.total_fuel_consumed +|= 1;
                     const next_v = frame.readI32(ins.a) +% bc.unpackMacroImm29(ins.imm32);
                     frame.writeI32(ins.a, next_v);
                     return if (next_v < frame.readI32(ins.b)) .{ .jump = ins.dst } else .next;

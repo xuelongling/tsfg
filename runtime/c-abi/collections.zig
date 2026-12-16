@@ -45,6 +45,16 @@ pub fn alloc_byte_array(handle: ?*anyopaque, initial_len: u32) ?*anyopaque {
     return arr;
 }
 
+pub fn alloc_packed_array(handle: ?*anyopaque, elem_kind: u32, initial_len: u32) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    const arr = eng.rt.allocPackedArray(elem_kind, initial_len, initial_len) catch {
+        eng.aot.setTrap(TRAP_OOM);
+        return null;
+    };
+    return arr;
+}
+
 pub fn array_len(arr_raw: ?*anyopaque) u32 {
     const arr = unwrapObj(arr_raw) orelse return 0;
     if (arr.kind == .array_backing) return core_rt.R06Runtime.arrayLen(arr);

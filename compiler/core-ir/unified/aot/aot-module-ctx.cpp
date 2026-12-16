@@ -495,6 +495,7 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
     MlirModuleBuilder::declareExtern("tsfg_rt_obj_set_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_alloc_array", ptrTy, {ptrTy, i32Ty});
     MlirModuleBuilder::declareExtern("tsfg_rt_alloc_byte_array", ptrTy, {ptrTy, i32Ty});
+    MlirModuleBuilder::declareExtern("tsfg_rt_alloc_packed_array", ptrTy, {ptrTy, i32Ty, i32Ty});
     MlirModuleBuilder::declareExtern("tsfg_rt_array_len", i32Ty, {ptrTy});
     MlirModuleBuilder::declareExtern("tsfg_rt_array_resize", voidTy, {ptrTy, ptrTy, i32Ty});
     MlirModuleBuilder::declareExtern("tsfg_rt_alloc_span", ptrTy, {ptrTy, ptrTy, i32Ty, i32Ty, i32Ty});

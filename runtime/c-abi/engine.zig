@@ -488,7 +488,24 @@ pub const TsfgEngine = struct {
 // ============================================================================
 // C-ABI Host & AOT Runtime Exports (`include/tsfg_runtime.h`)
 // ============================================================================
-pub var c_gpa = if (platform.IS_WASM) web_host.WasmCAllocator{} else std.heap.DebugAllocator(.{}){};
+const builtin = @import("builtin");
+
+const NativeReleaseAllocator = struct {
+    pub fn allocator(self: *NativeReleaseAllocator) std.mem.Allocator {
+        _ = self;
+        return if (comptime builtin.link_libc)
+            std.heap.c_allocator
+        else
+            std.heap.smp_allocator;
+    }
+};
+
+pub var c_gpa = if (platform.IS_WASM)
+    web_host.WasmCAllocator{}
+else if (builtin.mode != .Debug)
+    NativeReleaseAllocator{}
+else
+    std.heap.DebugAllocator(.{}){};
 
 pub inline fn unwrapEngine(handle: ?*anyopaque) ?*TsfgEngine {
     const raw = handle orelse return null;

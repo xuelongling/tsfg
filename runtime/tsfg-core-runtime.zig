@@ -201,8 +201,11 @@ pub const R06Runtime = struct {
 
     // Shared array / span / env / closure primitives
     pub fn allocArray(self: *R06Runtime, initial_len: u32, initial_cap: u32) RuntimeError!*GcObject { return array_ops.allocArray(self, initial_len, initial_cap); }
+    pub fn allocPackedArray(self: *R06Runtime, elem_kind: u32, initial_len: u32, initial_cap: u32) RuntimeError!*GcObject { return array_ops.allocPackedArray(self, elem_kind, initial_len, initial_cap); }
     pub fn allocByteArray(self: *R06Runtime, initial_len: u32, initial_cap: u32) RuntimeError!*GcObject { return array_ops.allocByteArray(self, initial_len, initial_cap); }
+    pub const PackedArrayKind = array_ops.PackedArrayKind;
     pub const isPackedByteArray = array_ops.isPackedByteArray;
+    pub const isPackedScalarArray = array_ops.isPackedScalarArray;
     pub const arrayLen = array_ops.arrayLen;
     pub const arrayHasBorrows = array_ops.arrayHasBorrows;
     pub const arrayGet = array_ops.arrayGet;

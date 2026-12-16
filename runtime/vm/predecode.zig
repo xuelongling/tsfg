@@ -5,6 +5,7 @@
 const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
 const super_mod = @import("superinstructions.zig");
+pub const regtypes = @import("predecode-regtypes.zig");
 
 /// Compact 16-byte hot predecoded instruction (4 instructions per 64-byte cache line).
 /// Never carries source-map offsets; all diagnostic/debug anchors live in `ColdSideTable`.
@@ -163,6 +164,16 @@ pub const PredecodedFunction = struct {
     max_ref_reg: u16 = 0,
     /// True iff `may_hold_ref.count() == 0` (enables O(1) GC frame skip & zero ref-plane writes).
     is_pure_scalar_frame: bool = true,
+    /// Entry-time tag template: static-scalar slots hold their deterministic `ValTag`, dynamic slots hold `.@"undefined"`.
+    entry_tags: []const bc.ValTag = &.{},
+    /// Bitset of registers statically proven single-tag scalar and never read before write.
+    is_static_scalar: RefBitSet = RefBitSet.empty,
+    /// Number of bits set in `is_static_scalar`.
+    static_scalar_count: u16 = 0,
+    /// Number of `call_vtable` call sites in `fused_stream` (dense per-site IC table length).
+    vtable_ic_count: u32 = 0,
+    /// True iff `fused_stream` and `fused_blocks` carry +1 trailing sentinel element.
+    has_sentinel: bool = false,
     /// Exact memory & fusion counters for this function.
     stats: PredecodeMemoryStats = .{},
 
@@ -178,10 +189,23 @@ pub const PredecodedFunction = struct {
 
     pub fn deinit(self: *PredecodedFunction, allocator: std.mem.Allocator) void {
         if (self.unfused_stream.len > 0) allocator.free(self.unfused_stream);
-        if (self.fused_stream.len > 0) allocator.free(self.fused_stream);
-        if (self.fused_blocks.len > 0) allocator.free(self.fused_blocks);
+        if (self.fused_stream.len > 0) {
+            if (self.has_sentinel) {
+                allocator.free(self.fused_stream.ptr[0 .. self.fused_stream.len + 1]);
+            } else {
+                allocator.free(self.fused_stream);
+            }
+        }
+        if (self.fused_blocks.len > 0) {
+            if (self.has_sentinel) {
+                allocator.free(self.fused_blocks.ptr[0 .. self.fused_blocks.len + 1]);
+            } else {
+                allocator.free(self.fused_blocks);
+            }
+        }
         if (self.fused_handlers.len > 0) allocator.free(self.fused_handlers);
         if (self.cold.fused_meta.len > 0) allocator.free(self.cold.fused_meta);
+        if (self.entry_tags.len > 0) allocator.free(self.entry_tags);
         self.* = .{};
     }
 };
@@ -365,102 +389,53 @@ pub fn analyzeMayHoldRef(unfused: []const bc.DecodedOp, ref_reg_mask: u64) MayHo
     };
 }
 
-/// Partition `fused_stream` into straight-line basic blocks terminated by branches, calls, returns,
-/// throws, or incoming jump/handler labels, summing `phys_cost` per block for header hoisting.
+inline fn isTraceTerminator(op_e: bc.Op) bool {
+    return switch (op_e) {
+        .br, .cond_br, .ret, .throw_exc, .unreachable_trap, .call_direct, .call_method, .call_hot, .call_vtable, .call_indirect, .call_host, .host_call, .macro_branch_loop, .super_br_if_lt_i32, .super_br_if_cmp_i32, .super_fuel_br_if_cmp, .super_for_inc_lt_backedge => true,
+        else => false,
+    };
+}
+
+/// Compute extended-trace `BlockMeta` (exact `phys_cost` and `end_pc` up to the next
+/// branch/call/return/throw terminator) for EVERY PC in `fused_stream` in O(N) backward time.
+/// Allocates `n + 1` elements (with sentinel `blocks[n]`) and returns `blocks[0..n]`.
 pub fn buildFusedBlocks(
     allocator: std.mem.Allocator,
     fused_stream: []const PredecodedInst,
     fused_handlers: []const bc.ExceptionHandler,
 ) bc.VerifyError![]const BlockMeta {
+    _ = fused_handlers;
     const n = fused_stream.len;
     if (n == 0) return &.{};
 
-    const is_leader = allocator.alloc(bool, n) catch return error.OutOfMemory;
-    defer allocator.free(is_leader);
-    @memset(is_leader, false);
-    is_leader[0] = true;
+    const blocks = allocator.alloc(BlockMeta, n + 1) catch return error.OutOfMemory;
+    blocks[n] = .{ .phys_cost = 0, .end_pc = @intCast(n) };
 
-    for (fused_handlers) |h| {
-        if (h.try_start < n) is_leader[h.try_start] = true;
-        if (h.try_end < n) is_leader[h.try_end] = true;
-        if (h.handler_pc < n) is_leader[h.handler_pc] = true;
-    }
-
-    for (fused_stream, 0..) |ins, i| {
+    var cur_cost: u32 = 0;
+    var cur_end: u16 = @intCast(n);
+    var i: usize = n;
+    while (i > 0) {
+        i -= 1;
+        const ins = fused_stream[i];
         const op_e: bc.Op = @enumFromInt(ins.op);
-        switch (op_e) {
-            .br, .cond_br, .super_br_if_lt_i32, .super_br_if_cmp_i32, .super_fuel_br_if_cmp => {
-                const tgt: usize = @intCast(ins.imm32);
-                if (tgt < n) is_leader[tgt] = true;
-                if (i + 1 < n) is_leader[i + 1] = true;
-            },
-            .super_for_inc_lt_backedge => {
-                const body_tgt: usize = @intCast(ins.imm32);
-                const exit_tgt: usize = (ins.extra >> 16) & 0x3FFF;
-                if (body_tgt < n) is_leader[body_tgt] = true;
-                if (exit_tgt < n) is_leader[exit_tgt] = true;
-                if (i + 1 < n) is_leader[i + 1] = true;
-            },
-            .guard_fn_id, .guard_shape => {
-                const tgt: usize = ins.dst;
-                if (tgt < n) is_leader[tgt] = true;
-            },
-            .macro_branch_loop => {
-                const tgt: usize = ins.dst;
-                if (tgt < n) is_leader[tgt] = true;
-                if (i + 1 < n) is_leader[i + 1] = true;
-            },
-            .ret,
-            .throw_exc,
-            .unreachable_trap,
-            .call_direct,
-            .call_method,
-            .call_hot,
-            .call_vtable,
-            .call_indirect,
-            .call_host,
-            .host_call,
-            => {
-                if (i + 1 < n) is_leader[i + 1] = true;
-            },
-            else => {},
-        }
-    }
-
-    const blocks = allocator.alloc(BlockMeta, n) catch return error.OutOfMemory;
-    @memset(blocks, .{ .phys_cost = 0, .end_pc = 0 });
-
-    var i: usize = 0;
-    while (i < n) {
-        if (!is_leader[i]) {
-            i += 1;
-            continue;
-        }
-        var sum: u32 = 0;
-        var j = i;
-        while (j < n) {
-            if (j > i and is_leader[j]) break;
-            const c: u32 = fused_stream[j].phys_cost;
-            if (j > i and sum + c > 60000) {
-                is_leader[j] = true;
-                break;
-            }
-            sum += c;
-            j += 1;
+        if (isTraceTerminator(op_e)) {
+            cur_cost = ins.phys_cost;
+            cur_end = @intCast(i + 1);
+        } else {
+            cur_cost += ins.phys_cost;
         }
         blocks[i] = .{
-            .phys_cost = @intCast(sum),
-            .end_pc = @intCast(j),
+            .phys_cost = @intCast(cur_cost),
+            .end_pc = cur_end,
         };
-        i = j;
     }
 
-    return blocks;
+    return blocks[0..n];
 }
 
 /// Build immutable 16-byte aligned predecoded hot streams, compacted fused superinstructions,
-/// basic-block hoisted budget table, `may_hold_ref` bitset, remapped exception handlers,
-/// cold side table, and memory accounting for a verified function.
+/// basic-block hoisted budget table, `may_hold_ref` bitset, static register type table,
+/// remapped exception handlers, cold side table, and memory accounting for a verified function.
 pub fn buildPredecodedFunction(
     allocator: std.mem.Allocator,
     unfused_decoded: []const bc.DecodedOp,
@@ -502,15 +477,39 @@ pub fn buildPredecodedFunctionWithMask(
         is_target,
     );
     errdefer {
-        if (fused_res.fused_stream.len > 0) allocator.free(fused_res.fused_stream);
+        if (fused_res.fused_stream.len > 0) {
+            if (fused_res.has_sentinel) {
+                allocator.free(fused_res.fused_stream.ptr[0 .. fused_res.fused_stream.len + 1]);
+            } else {
+                allocator.free(fused_res.fused_stream);
+            }
+        }
         if (fused_res.fused_handlers.len > 0) allocator.free(fused_res.fused_handlers);
         if (fused_res.fused_meta.len > 0) allocator.free(fused_res.fused_meta);
     }
 
     const fused_blocks = try buildFusedBlocks(allocator, fused_res.fused_stream, fused_res.fused_handlers);
-    errdefer if (fused_blocks.len > 0) allocator.free(fused_blocks);
+    errdefer if (fused_blocks.len > 0) {
+        if (fused_res.has_sentinel) {
+            allocator.free(fused_blocks.ptr[0 .. fused_blocks.len + 1]);
+        } else {
+            allocator.free(fused_blocks);
+        }
+    };
 
     const ref_info = analyzeMayHoldRef(unfused_decoded, ref_reg_mask);
+    var reg_types = try regtypes.analyzeStaticRegTypes(allocator, unfused_decoded, handlers, &ref_info.mask);
+    errdefer if (reg_types.entry_tags.len > 0) allocator.free(reg_types.entry_tags);
+
+    try regtypes.specializeFusedStream(
+        allocator,
+        fused_res.fused_stream,
+        fused_res.fused_meta,
+        unfused_decoded,
+        handlers,
+        &ref_info.mask,
+        &reg_types,
+    );
 
     const hot_unfused_bytes = unfused_buf.len * @sizeOf(PredecodedInst);
     const hot_fused_bytes = fused_res.fused_stream.len * @sizeOf(PredecodedInst);
@@ -544,6 +543,11 @@ pub fn buildPredecodedFunctionWithMask(
         .may_hold_ref = ref_info.mask,
         .max_ref_reg = ref_info.max_ref_reg,
         .is_pure_scalar_frame = ref_info.is_pure_scalar_frame,
+        .entry_tags = reg_types.entry_tags,
+        .is_static_scalar = reg_types.is_static_scalar,
+        .static_scalar_count = reg_types.static_scalar_count,
+        .vtable_ic_count = reg_types.vtable_ic_count,
+        .has_sentinel = fused_res.has_sentinel,
         .stats = stats,
     };
 }
