@@ -39,6 +39,21 @@ bool isStaticPureArrayAot(llvm::StringRef t);
 bool mayContainArrayAot(llvm::StringRef t);
 bool mayBeNullishAot(llvm::StringRef t);
 std::string unwrapArrayElemTypeAot(llvm::StringRef rawType);
+inline uint32_t packedArrayKindForElemTypeAot(llvm::StringRef elemTy) {
+  auto t = elemTy.trim();
+  if (t == "u8") return 1u;
+  if (t == "i8") return 2u;
+  if (t == "bool" || t == "boolean") return 3u;
+  if (t == "i16") return 4u;
+  if (t == "u16") return 5u;
+  if (t == "i32") return 6u;
+  if (t == "u32") return 7u;
+  if (t == "f32") return 8u;
+  if (t == "i64") return 9u;
+  if (t == "u64") return 10u;
+  if (t == "f64" || t == "number") return 11u;
+  return 0u;
+}
 uint16_t parseFnSigParamCountAot(llvm::StringRef sig, uint16_t fallback);
 uint16_t resolveCallbackArityAot(const HirExpr *cbExpr, const HirProgram &prog,
                                  uint16_t defaultArity, uint16_t maxArity);

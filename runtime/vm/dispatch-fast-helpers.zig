@@ -133,7 +133,8 @@ pub inline fn execFieldSetFast(self: *VmInstance, scalars: [*]align(16) u64, ref
     return true;
 }
 
-/// Inline fast path for `array_get` covering BOTH `.array` and `.span` (`Span<T>` / `ReadSpan<T>`).
+/// Inline fast path for `array_get` covering BOTH `.array` and `.span` (`Span<T>` / `ReadSpan<T>`)
+/// across generic boxed (`kind == 0`) AND all 11 packed scalar array kinds (`kind == 1..11`).
 pub inline fn execArrayGetFast(scalars: [*]align(16) u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, recv_reg: u16, idx_i: i32, dst: u16) bool {
     const rtag = tags[recv_reg];
     const obj = refs[recv_reg] orelse return false;
@@ -153,8 +154,22 @@ pub inline fn execArrayGetFast(scalars: [*]align(16) u64, refs: [*]?*gc_mod.GcOb
         idx = abs_idx;
     } else return false;
 
-    if ((arr.aux_u64 & 1) != 0) {
-        writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .u32, arr.bytes[idx]);
+    const kind = arr.aux_u64;
+    if (kind != 0) {
+        switch (kind) {
+            1 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .u32, arr.bytes[idx]),
+            2 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .i32, @as(u32, @bitCast(@as(i32, @as(i8, @bitCast(arr.bytes[idx])))))),
+            3 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .bool, if (arr.bytes[idx] != 0) 1 else 0),
+            4 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .i32, @as(u32, @bitCast(@as(i32, std.mem.readInt(i16, arr.bytes[idx * 2 ..][0..2], .little))))),
+            5 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .u32, std.mem.readInt(u16, arr.bytes[idx * 2 ..][0..2], .little)),
+            6 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .i32, std.mem.readInt(u32, arr.bytes[idx * 4 ..][0..4], .little)),
+            7 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .u32, std.mem.readInt(u32, arr.bytes[idx * 4 ..][0..4], .little)),
+            8 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .f32, std.mem.readInt(u32, arr.bytes[idx * 4 ..][0..4], .little)),
+            9 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .i64, std.mem.readInt(u64, arr.bytes[idx * 8 ..][0..8], .little)),
+            10 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .u64, std.mem.readInt(u64, arr.bytes[idx * 8 ..][0..8], .little)),
+            11 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .f64, std.mem.readInt(u64, arr.bytes[idx * 8 ..][0..8], .little)),
+            else => return false,
+        }
         return true;
     }
     const raw_tag: u16 = @truncate(arr.scalars[2 * idx]);
@@ -170,9 +185,40 @@ pub inline fn execArrayGetFast(scalars: [*]align(16) u64, refs: [*]?*gc_mod.GcOb
 }
 
 inline fn writeArrayBackingElem(self: *VmInstance, arr: *gc_mod.GcObject, idx: usize, val_tag: ValTag, val_raw: u64, val_ref: ?*gc_mod.GcObject) bool {
-    if ((arr.aux_u64 & 1) != 0) {
-        if (val_tag == .f32 or val_tag == .f64) return false;
-        arr.bytes[idx] = @truncate(val_raw);
+    const kind = arr.aux_u64;
+    if (kind != 0) {
+        switch (kind) {
+            1, 2 => {
+                if (val_tag == .f32 or val_tag == .f64) return false;
+                arr.bytes[idx] = @truncate(val_raw);
+            },
+            3 => arr.bytes[idx] = if (val_raw != 0) 1 else 0,
+            4, 5 => {
+                if (val_tag == .f32 or val_tag == .f64) return false;
+                std.mem.writeInt(u16, arr.bytes[idx * 2 ..][0..2], @truncate(val_raw), .little);
+            },
+            6, 7 => {
+                if (val_tag == .f32 or val_tag == .f64) return false;
+                std.mem.writeInt(u32, arr.bytes[idx * 4 ..][0..4], @truncate(val_raw), .little);
+            },
+            8 => {
+                if (val_tag != .f32) return false;
+                const f: f32 = @bitCast(@as(u32, @truncate(val_raw)));
+                const bits: u32 = if (std.math.isNan(f)) types.CANON_NAN_F32 else @truncate(val_raw);
+                std.mem.writeInt(u32, arr.bytes[idx * 4 ..][0..4], bits, .little);
+            },
+            9, 10 => {
+                if (val_tag != .i64 and val_tag != .u64) return false;
+                std.mem.writeInt(u64, arr.bytes[idx * 8 ..][0..8], val_raw, .little);
+            },
+            11 => {
+                if (val_tag != .f64) return false;
+                const d: f64 = @bitCast(val_raw);
+                const bits: u64 = if (std.math.isNan(d)) types.CANON_NAN_F64 else val_raw;
+                std.mem.writeInt(u64, arr.bytes[idx * 8 ..][0..8], bits, .little);
+            },
+            else => return false,
+        }
         return true;
     }
     if (val_tag.isManagedRef()) {

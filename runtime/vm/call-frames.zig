@@ -855,3 +855,111 @@ test "P4 Static Reg Tags under 70 rounds of moving GC in mixed scalar/ref frames
     // sum(0..69) = 2415
     try std.testing.expectEqual(@as(i32, 2415), r.value.asI32());
 }
+
+test "P6 PackedArrayKind (1..11): all scalar widths, canonical NaN, resizePayload + moving GC, Span BorrowConflict, strict isPackedByteArray == 1, and VM fused/unfused parity" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 4 * 1024 * 1024, 16384);
+    defer rt.destroy();
+
+    // 1. Verify ALL 11 kinds allocate zero GC edges/scalars, strict isPackedByteArray == 1,
+    //    signed/unsigned/bool/f32/f64 round-trip, canonical NaN, resizePayload growth + moving GC, and Span BorrowConflict.
+    for (1..12) |k_usize| {
+        const k: u32 = @intCast(k_usize);
+        const arr_slot: ?*gc_mod.GcObject = try rt.allocPackedArray(k, 0, 2);
+        try std.testing.expectEqual(@as(usize, 0), arr_slot.?.edges.len);
+        try std.testing.expectEqual(@as(usize, 0), arr_slot.?.scalars.len);
+        try std.testing.expectEqual(k == 1, rt_mod.R06Runtime.isPackedByteArray(arr_slot.?));
+        try std.testing.expect(rt_mod.R06Runtime.isPackedScalarArray(arr_slot.?));
+
+        var pin = [_]gc_mod.RootSlot{.{ .kind = .live_ref, .ptr = arr_slot }};
+        var rf = gc_mod.RootFrame{ .slots = &pin };
+        rt.gc.pushRootFrame(&rf);
+        defer rt.gc.popRootFrame(&rf);
+
+        // Push 40 elements (triggers multiple resizePayload doublings + detached_bytes)
+        for (0..40) |idx| {
+            const v: rt_mod.TsfgVal = switch (k) {
+                1 => rt_mod.TsfgVal.fromU32(@intCast(idx * 5)),
+                2 => rt_mod.TsfgVal.fromI32(@as(i32, @intCast(idx)) - 20),
+                3 => rt_mod.TsfgVal.fromBool((idx & 1) != 0),
+                4 => rt_mod.TsfgVal.fromI32(@as(i32, @intCast(idx)) * -300),
+                5 => rt_mod.TsfgVal.fromU32(@as(u32, @intCast(idx)) * 1000),
+                6 => rt_mod.TsfgVal.fromI32(@as(i32, @intCast(idx)) * -100_000),
+                7 => rt_mod.TsfgVal.fromU32(0x8000_0000 +% @as(u32, @intCast(idx))),
+                8 => if (idx == 1) rt_mod.TsfgVal.fromF32Bits(0x7FC0_1234) else rt_mod.TsfgVal.fromF32Bits(@bitCast(@as(f32, @floatFromInt(idx)) * 0.25)),
+                9 => rt_mod.TsfgVal.fromI64(@as(i64, @intCast(idx)) * -1_000_000_000_000),
+                10 => rt_mod.TsfgVal.fromU64(0xFFFF_0000_0000_0000 +% @as(u64, idx)),
+                11 => if (idx == 1) rt_mod.TsfgVal.fromF64Bits(0x7FF8_0000_0000_1234) else rt_mod.TsfgVal.fromF64Bits(@bitCast(@as(f64, @floatFromInt(idx)) * 0.125)),
+                else => unreachable,
+            };
+            _ = try rt.arrayPush(&pin[0].ptr, v);
+        }
+        try rt.gc.collectMinor();
+        const arr = pin[0].ptr.?;
+        try std.testing.expectEqual(@as(u32, 40), rt_mod.R06Runtime.arrayLen(arr));
+
+        // Verify values & canonical NaN after resizePayload + moving GC
+        const g1 = try rt_mod.R06Runtime.arrayGet(arr, 1);
+        const g39 = try rt_mod.R06Runtime.arrayGet(arr, 39);
+        switch (k) {
+            1 => { try std.testing.expectEqual(@as(u32, 5), g1.asU32()); try std.testing.expectEqual(@as(u32, 195), g39.asU32()); },
+            2 => { try std.testing.expectEqual(@as(i32, -19), g1.asI32()); try std.testing.expectEqual(@as(i32, 19), g39.asI32()); },
+            3 => { try std.testing.expectEqual(@as(u64, 1), g1.payload); try std.testing.expectEqual(@as(u64, 1), g39.payload); },
+            4 => { try std.testing.expectEqual(@as(i32, -300), g1.asI32()); try std.testing.expectEqual(@as(i32, -11700), g39.asI32()); },
+            5 => { try std.testing.expectEqual(@as(u32, 1000), g1.asU32()); try std.testing.expectEqual(@as(u32, 39000), g39.asU32()); },
+            6 => { try std.testing.expectEqual(@as(i32, -100_000), g1.asI32()); try std.testing.expectEqual(@as(i32, -3_900_000), g39.asI32()); },
+            7 => { try std.testing.expectEqual(@as(u32, 0x8000_0001), g1.asU32()); try std.testing.expectEqual(@as(u32, 0x8000_0027), g39.asU32()); },
+            8 => { try std.testing.expectEqual(@as(u64, types.CANON_NAN_F32), g1.payload); try std.testing.expectEqual(@as(f32, 9.75), g39.asF32()); },
+            9 => { try std.testing.expectEqual(@as(i64, -1_000_000_000_000), g1.asI64()); try std.testing.expectEqual(@as(i64, -39_000_000_000_000), g39.asI64()); },
+            10 => { try std.testing.expectEqual(@as(u64, 0xFFFF_0000_0000_0001), g1.payload); try std.testing.expectEqual(@as(u64, 0xFFFF_0000_0000_0027), g39.payload); },
+            11 => { try std.testing.expectEqual(@as(u64, types.CANON_NAN_F64), g1.payload); try std.testing.expectEqual(@as(f64, 4.875), g39.asF64()); },
+            else => unreachable,
+        }
+
+        // Verify Span<T> read/write & BorrowConflict on push while borrowed
+        const sp = try rt.allocSpan(&pin[0].ptr, 2, 10, true);
+        try std.testing.expectError(error.BorrowConflict, rt.arrayPush(&pin[0].ptr, rt_mod.TsfgVal.fromI32(0)));
+        const sp_v0 = try rt_mod.R06Runtime.spanGet(sp, 0);
+        const arr_v2 = try rt_mod.R06Runtime.arrayGet(pin[0].ptr.?, 2);
+        try std.testing.expectEqual(arr_v2.payload, sp_v0.payload);
+        rt_mod.R06Runtime.spanRelease(sp);
+        _ = try rt.arrayPop(pin[0].ptr.?);
+        try std.testing.expectEqual(@as(u32, 39), rt_mod.R06Runtime.arrayLen(pin[0].ptr.?));
+    }
+
+    // 2. VM bytecode OP_ARRAY_NEW imm32 = 6 (i32) & imm32 = 3 (bool) + Span<i32> fused === unfused
+    const vm_ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .const_i32, .dst = 0, .imm32 = -42 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 100 },
+        .{ .op = .array_new, .dst = 2, .a = 0, .b = 2, .imm32 = 6 }, // packed i32[2]
+        .{ .op = .const_i32, .dst = 3, .imm32 = 0 },
+        .{ .op = .const_i32, .dst = 4, .imm32 = 2 },
+        .{ .op = .span_mut_new, .dst = 5, .a = 2, .b = 3, .imm32 = 4 },
+        .{ .op = .const_i32, .dst = 6, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 7, .imm32 = 999 },
+        .{ .op = .span_set, .dst = 7, .a = 5, .b = 6 },
+        .{ .op = .array_get, .dst = 8, .a = 5, .b = 3 }, // -42
+        .{ .op = .array_get, .dst = 9, .a = 2, .b = 6 }, // 999
+        .{ .op = .add_i32, .dst = 10, .a = 8, .b = 9 }, // 957
+        .{ .op = .ret, .a = 10 },
+    };
+    const bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0xF1} ** 32,
+        .abi_hash = [_]u8{0xF2} ** 32,
+        .static_schema_hash = [_]u8{0xF3} ** 32,
+        .functions = &.{.{ .function_id = makeTestFnId(80), .param_count = 0, .reg_count = 12, .ops = &vm_ops }},
+    });
+    defer alloc.free(bytes);
+    var mod = try bc.verifyAndPredecode(alloc, bytes, [_]u8{0xF2} ** 32);
+    defer mod.deinit();
+
+    const rf_res = vm_eval.eval_bytecode(rt, &mod, makeTestFnId(80), &.{}, &rt.capabilities, .{ .use_superinstructions = true });
+    const ru_res = vm_eval.eval_bytecode(rt, &mod, makeTestFnId(80), &.{}, &rt.capabilities, .{ .use_superinstructions = false });
+    try std.testing.expectEqual(types.OutcomeStatus.ok, rf_res.status);
+    try std.testing.expectEqual(@as(i32, 957), rf_res.value.asI32());
+    try std.testing.expectEqual(ru_res.value.asI32(), rf_res.value.asI32());
+    try std.testing.expectEqual(ru_res.fuel_consumed, rf_res.fuel_consumed);
+}
+

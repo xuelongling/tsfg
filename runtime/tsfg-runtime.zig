@@ -413,6 +413,7 @@ pub export fn tsfg_rt_obj_set_ref(handle: ?*anyopaque, obj_raw: ?*anyopaque, idx
 
 pub export fn tsfg_rt_alloc_array(handle: ?*anyopaque, initial_len: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_array(handle, initial_len); }
 pub export fn tsfg_rt_alloc_byte_array(handle: ?*anyopaque, initial_len: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_byte_array(handle, initial_len); }
+pub export fn tsfg_rt_alloc_packed_array(handle: ?*anyopaque, elem_kind: u32, initial_len: u32) callconv(.c) ?*anyopaque { return c_coll.alloc_packed_array(handle, elem_kind, initial_len); }
 pub export fn tsfg_rt_array_len(arr_raw: ?*anyopaque) callconv(.c) u32 { return c_coll.array_len(arr_raw); }
 pub export fn tsfg_rt_array_get(handle: ?*anyopaque, arr_raw: ?*anyopaque, idx: u32) callconv(.c) TsfgVal { return c_coll.array_get(handle, arr_raw, idx); }
 pub export fn tsfg_rt_array_set(handle: ?*anyopaque, arr_raw: ?*anyopaque, idx: u32, val: TsfgVal) callconv(.c) void { c_coll.array_set(handle, arr_raw, idx, val); }
@@ -605,6 +606,7 @@ pub const HOST_API_TABLE = TsfgHostApi{
     .scratch_write_op = &tsfg_rt_scratch_write_op,
     .record_aot_frame = &tsfg_rt_record_aot_frame,
     .alloc_byte_array = &tsfg_rt_alloc_byte_array,
+    .alloc_packed_array = &tsfg_rt_alloc_packed_array,
 };
 
 // ============================================================================

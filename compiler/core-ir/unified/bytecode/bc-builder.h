@@ -311,6 +311,22 @@ inline bool isVcolOpcode(uint8_t op) {
   return op >= OP_VCOL_ADD_F32 && op <= OP_VCOL_ADD_F64;
 }
 
+inline int32_t packedArrayKindForElemType(llvm::StringRef elemTy) {
+  auto t = elemTy.trim();
+  if (t == "u8") return 1;
+  if (t == "i8") return 2;
+  if (t == "bool" || t == "boolean") return 3;
+  if (t == "i16") return 4;
+  if (t == "u16") return 5;
+  if (t == "i32") return 6;
+  if (t == "u32") return 7;
+  if (t == "f32") return 8;
+  if (t == "i64") return 9;
+  if (t == "u64") return 10;
+  if (t == "f64" || t == "number") return 11;
+  return 0;
+}
+
 struct RawOp {
   uint8_t op = 0;
   uint16_t dst = 0;

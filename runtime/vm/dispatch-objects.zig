@@ -179,8 +179,8 @@ pub fn execObjectOp(
         },
         .array_new => {
             const elem_count: u32 = ins.b;
-            const arr_obj = (if (ins.imm32 == 1)
-                self.rt.allocByteArray(elem_count, elem_count)
+            const arr_obj = (if (ins.imm32 > 0)
+                self.rt.allocPackedArray(@intCast(ins.imm32), elem_count, elem_count)
             else
                 self.rt.allocArray(elem_count, elem_count)) catch {
                 self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
