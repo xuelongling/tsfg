@@ -166,13 +166,15 @@ pub fn execSuperOp(
             return .{ .jump = if (take) @intCast(ins.imm32) else cur_pc + 1 };
         },
         .super_fuel_br_if_cmp => {
-            if (self.fuel == 0) {
-                self.trapAt(tctx, 0, 1, "r01-t-fuel", "r01-fuel");
-                return .{ .ret = TypedVal.undef() };
+            if (self.limits.enable_fuel_metering) {
+                if (self.fuel == 0) {
+                    self.trapAt(tctx, 0, 1, "r01-t-fuel", "r01-fuel");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                self.fuel -= 1;
+                self.fuel_consumed += 1;
+                self.rt.total_fuel_consumed +|= 1;
             }
-            self.fuel -= 1;
-            self.fuel_consumed += 1;
-            self.rt.total_fuel_consumed +|= 1;
             const ck: CmpKind = @enumFromInt(@as(u8, @truncate(ins.extra & 0xFF)));
             const cond = evalCmpRegs(ck, frame, ins.a, ins.b);
             if (ins.dst != 0xFFFF) frame.writeBool(ins.dst, cond);
@@ -207,7 +209,7 @@ pub fn execSuperOp(
                 frame.writeI32(ins.dst, frame.readI32(ins.dst) +% step_i32);
             }
 
-            if (has_fuel) {
+            if (has_fuel and self.limits.enable_fuel_metering) {
                 if (self.fuel == 0) {
                     const hdr_orig_pc: usize = ins.extra & 0x3FFF;
                     const trap_cost = func.predecoded.cold.trapPhysCostAt(cur_pc, ins.phys_cost);
@@ -244,13 +246,12 @@ pub fn execSuperOp(
             return .next;
         },
         .super_field_get_ic_arith => {
+            _ = active_mod;
             const obj = frame.getManagedObj(ins.a) orelse {
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             };
-            const cslot: usize = ins.extra & 0x3F;
             const fidx_u16: u16 = @intCast(ins.imm32);
-            _ = self.field_caches[cslot].lookup(self.effectiveCodeVersion(active_mod), obj.type_id, fidx_u16);
             const fval = loadFieldVal(obj, fidx_u16);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 8) & 0xFF)));
             const lhs_is_field = ((ins.extra >> 16) & 1) != 0;
@@ -264,27 +265,24 @@ pub fn execSuperOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             };
-            const eff_ver = self.effectiveCodeVersion(active_mod);
-            const cslot1: usize = ins.extra & 0x3F;
-            const cslot2: usize = (ins.extra >> 8) & 0x3F;
             const fidx_u16: u16 = @intCast(ins.imm32);
             const fidx: usize = fidx_u16;
-            _ = self.field_caches[cslot1].lookup(eff_ver, obj.type_id, fidx_u16);
             const old_val = loadFieldVal(obj, fidx);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 16) & 0xFF)));
             const new_val = evalArithVal(ak, old_val, frame.toTypedVal(ins.b));
             if (ins.dst != 0xFFFF) frame.fromTypedVal(ins.dst, new_val);
-            _ = self.field_caches[cslot2].lookup(eff_ver, obj.type_id, fidx_u16);
             if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
                 self.trapAt(tctx, 2, 3, "r01-t-bounds", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             }
             obj.scalars[1 + 2 * fidx] = @intFromEnum(new_val.tag);
             obj.scalars[1 + 2 * fidx + 1] = new_val.payload;
-            self.rt.gc.writeEdge(obj, fidx, null) catch {
-                self.abortAt(tctx, 2, 3, "r05-execution-abort-oom");
-                return .{ .ret = TypedVal.undef() };
-            };
+            if (obj.edges[fidx] != null) {
+                self.rt.gc.writeEdge(obj, fidx, null) catch {
+                    self.abortAt(tctx, 2, 3, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
+                };
+            }
             return .next;
         },
         .super_ecs_col_get_arith => {
@@ -557,6 +555,8 @@ test "E4 Superinstructions: >=6 families fused, mid-sequence traps, fuel boundar
 
 test {
     std.testing.refAllDecls(@import("reg-file.zig"));
+    std.testing.refAllDecls(@import("predecode-regtypes.zig"));
+    std.testing.refAllDecls(@import("call-frames.zig"));
     std.testing.refAllDecls(@import("tests-unboxing.zig"));
     std.testing.refAllDecls(@import("profiler-pgo.zig"));
     std.testing.refAllDecls(@import("dispatch-macro.zig"));

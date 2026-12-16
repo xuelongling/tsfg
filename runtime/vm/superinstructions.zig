@@ -53,11 +53,12 @@ pub const CmpKind = enum(u8) {
 };
 
 pub const FusionOutput = struct {
-    fused_stream: []align(16) const PredecodedInst,
+    fused_stream: []align(16) PredecodedInst,
     fused_handlers: []const ExceptionHandler,
     fused_meta: []const ColdInstMeta,
     histogram: FusionHistogram,
     skipped_by_target: u32,
+    has_sentinel: bool = false,
 };
 
 fn decodeArithKind(raw_op: u8) ?ArithKind {
@@ -845,10 +846,25 @@ pub fn fuseFunctionStream(
         }
     }
 
-    // Allocate 16-byte aligned immutable fused stream, cold meta, and remapped handlers
-    const aligned_fused = allocator.alignedAlloc(PredecodedInst, .@"16", fused_list.items.len) catch return error.OutOfMemory;
-    errdefer allocator.free(aligned_fused);
-    @memcpy(aligned_fused, fused_list.items);
+    // Allocate 16-byte aligned immutable fused stream (+1 safe sentinel `.ret` for pointer-stepping)
+    const f_len = fused_list.items.len;
+    const aligned_buf: []align(16) PredecodedInst = if (f_len > 0)
+        (allocator.alignedAlloc(PredecodedInst, .@"16", f_len + 1) catch return error.OutOfMemory)
+    else
+        &.{};
+    errdefer if (f_len > 0) allocator.free(aligned_buf);
+    if (f_len > 0) {
+        @memcpy(aligned_buf[0..f_len], fused_list.items);
+        aligned_buf[f_len] = .{
+            .op = @intFromEnum(Op.ret),
+            .phys_cost = 0,
+            .dst = 0,
+            .a = 0xFFFF,
+            .b = 0,
+            .imm32 = 0,
+            .extra = 0,
+        };
+    }
 
     const owned_meta = allocator.dupe(ColdInstMeta, meta_list.items) catch return error.OutOfMemory;
     errdefer allocator.free(owned_meta);
@@ -865,10 +881,11 @@ pub fn fuseFunctionStream(
     }
 
     return .{
-        .fused_stream = aligned_fused,
+        .fused_stream = if (f_len > 0) aligned_buf[0..f_len] else &.{},
         .fused_handlers = fused_handlers,
         .fused_meta = owned_meta,
         .histogram = hist,
         .skipped_by_target = skipped_by_target,
+        .has_sentinel = f_len > 0,
     };
 }

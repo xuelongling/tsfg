@@ -57,6 +57,7 @@ pub const ActiveRegFrame = struct {
     may_hold_ref: *const RefBitSet,
     overflow: ?*OverflowRegFrame = null,
     reg_count: u16,
+    inline_mask_idx: u16 = 0xFFFF,
     is_pure_scalar_frame: bool,
     is_overflow: bool = false,
 };
@@ -399,6 +400,7 @@ pub const VmRegFile = struct {
     tags: []ValTag,
     sp: usize = 0,
     frames: std.ArrayListUnmanaged(ActiveRegFrame) = .empty,
+    inline_masks: std.ArrayListUnmanaged(RefBitSet) = .empty,
     gc_stats: GcScanStats = .{},
 
     pub fn init(allocator: std.mem.Allocator, capacity: usize) !VmRegFile {
@@ -424,12 +426,14 @@ pub const VmRegFile = struct {
             .tags = tg,
             .sp = 0,
             .frames = frames,
+            .inline_masks = .empty,
             .gc_stats = .{},
         };
     }
 
     pub fn deinit(self: *VmRegFile, allocator: std.mem.Allocator) void {
         self.frames.deinit(allocator);
+        self.inline_masks.deinit(allocator);
         allocator.free(self.scalars);
         allocator.free(self.refs);
         allocator.free(self.tags);
@@ -437,6 +441,26 @@ pub const VmRegFile = struct {
 
     pub inline fn resetGcStats(self: *VmRegFile) void {
         self.gc_stats = .{};
+    }
+
+    pub inline fn maskPtrFor(self: *const VmRegFile, af: *const ActiveRegFrame) *const RefBitSet {
+        return if (af.inline_mask_idx != 0xFFFF) &self.inline_masks.items[af.inline_mask_idx] else af.may_hold_ref;
+    }
+
+    pub inline fn maskPtrAt(self: *const VmRegFile, frame_idx: usize) *const RefBitSet {
+        return self.maskPtrFor(&self.frames.items[frame_idx]);
+    }
+
+    pub noinline fn pushInlineMask(self: *VmRegFile, allocator: std.mem.Allocator, mask: RefBitSet) !u16 {
+        const idx: u16 = @intCast(self.inline_masks.items.len);
+        try self.inline_masks.append(allocator, mask);
+        return idx;
+    }
+
+    pub inline fn popInlineMask(self: *VmRegFile, idx: u16) void {
+        if (idx != 0xFFFF and idx < self.inline_masks.items.len) {
+            self.inline_masks.shrinkRetainingCapacity(idx);
+        }
     }
 
     /// Clear ONLY `may_hold_ref` slots in `refs` on frame exit so `refs[i] == null` holds for all `i >= sp`.
@@ -529,28 +553,76 @@ pub const VmRegFile = struct {
         return res;
     }
 
-    /// Dynamically promote `slot` (and its `.mov`/`.assert_non_null` closure) into `eff_mask` when
-    /// a call returns a managed ref into a frame that started pure-scalar or lacked static bit `slot`.
+    /// Initialize non-param register tags on fused frame entry using predecoded `entry_tags`,
+    /// and clean any dead-on-entry static-scalar param slots (`i < copied` with `is_static_scalar`).
+    pub inline fn initFusedEntryTags(
+        dst_scalars: [*]align(16) u64,
+        dst_refs: [*]?*gc_mod.GcObject,
+        dst_tags: [*]ValTag,
+        copied: usize,
+        reg_count: usize,
+        pre: *const predecode.PredecodedFunction,
+        entry_ref_mask: *u64,
+    ) void {
+        if (copied < reg_count) {
+            @memset(dst_scalars[copied..reg_count], 0);
+            const et = pre.entry_tags;
+            const copy_end = @min(reg_count, et.len);
+            if (copied < copy_end) {
+                @memcpy(dst_tags[copied..copy_end], et[copied..copy_end]);
+            }
+            if (copy_end < reg_count) {
+                @memset(dst_tags[copy_end..reg_count], .@"undefined");
+            }
+        }
+        if (copied > 0 and pre.static_scalar_count > 0) {
+            const limit = @min(copied, pre.entry_tags.len);
+            for (0..limit) |i| {
+                if (pre.is_static_scalar.isSet(i)) {
+                    dst_tags[i] = pre.entry_tags[i];
+                    dst_refs[i] = null;
+                    if (i < 64) entry_ref_mask.* &= ~(@as(u64, 1) << @intCast(i));
+                }
+            }
+        }
+    }
+
+    /// Dynamically promote `slot` (and its `.mov`/`.assert_non_null` closure) into `self.inline_masks`.
+    pub noinline fn promoteSlotToRefInline(
+        self: *VmRegFile,
+        allocator: std.mem.Allocator,
+        frame_idx: usize,
+        func: *const bc.VerifiedFunction,
+        slot: u16,
+    ) *const RefBitSet {
+        const active = &self.frames.items[frame_idx];
+        if (active.inline_mask_idx == 0xFFFF) {
+            const idx = self.pushInlineMask(allocator, active.may_hold_ref.*) catch return active.may_hold_ref;
+            active.inline_mask_idx = idx;
+        }
+        const m = &self.inline_masks.items[active.inline_mask_idx];
+        if (slot < bc.MAX_REGS) {
+            m.set(slot);
+            predecode.propagateRefClosure(func.unfused_ops, m);
+        }
+        active.is_pure_scalar_frame = false;
+        return m;
+    }
+
+    /// Dynamically promote `slot` (and its `.mov`/`.assert_non_null` closure) when a call returns a managed ref.
     pub noinline fn promoteSlotToRef(
         self: *VmRegFile,
+        allocator: std.mem.Allocator,
         frame_idx: usize,
         frame: *RegFrame,
         eff_mask: *RefBitSet,
         func: *const bc.VerifiedFunction,
         slot: u16,
     ) void {
-        if (frame.may_hold_ref != eff_mask) {
-            eff_mask.* = frame.may_hold_ref.*;
-        }
-        if (slot < bc.MAX_REGS) {
-            eff_mask.set(slot);
-            predecode.propagateRefClosure(func.unfused_ops, eff_mask);
-        }
-        frame.may_hold_ref = eff_mask;
+        _ = eff_mask;
+        const mptr = self.promoteSlotToRefInline(allocator, frame_idx, func, slot);
+        frame.may_hold_ref = mptr;
         frame.is_pure_scalar = false;
-        const active = &self.frames.items[frame_idx];
-        active.may_hold_ref = eff_mask;
-        active.is_pure_scalar_frame = false;
     }
 
     /// Visit ONLY live managed-ref slots across active frames:
@@ -563,7 +635,7 @@ pub const VmRegFile = struct {
         updater: *const fn (*gc_mod.GenGc, *?*gc_mod.GcObject) gc_mod.GcError!void,
     ) gc_mod.GcError!void {
         const word_bits: usize = @bitSizeOf(RefBitSet.MaskInt);
-        for (self.frames.items) |frame_meta| {
+        for (self.frames.items) |*frame_meta| {
             self.gc_stats.frames_visited += 1;
             self.gc_stats.total_live_slots += frame_meta.reg_count;
             if (frame_meta.is_pure_scalar_frame) {
@@ -579,8 +651,9 @@ pub const VmRegFile = struct {
             else
                 self.tags.ptr + frame_meta.base;
             const reg_count: usize = frame_meta.reg_count;
+            const mask = self.maskPtrFor(frame_meta);
 
-            for (frame_meta.may_hold_ref.masks, 0..) |word_init, wi| {
+            for (mask.masks, 0..) |word_init, wi| {
                 var w = word_init;
                 while (w != 0) {
                     const bit: usize = @ctz(w);

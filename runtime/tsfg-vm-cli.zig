@@ -123,7 +123,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
-        const usage = "tsfg-vm usage (reads .tbc bytecode module from stdin):\n  --verify-only\n  --run <fn_idx> [--unfused] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace]\n  --bench <fn_idx> <iters> [--unfused] [--fuel N] [--warmup W] [--init-fn i | --init-fns i0,i1] [--args a,b]\n";
+        const usage = "tsfg-vm usage (reads .tbc bytecode module from stdin):\n  --verify-only\n  --run <fn_idx> [--unfused] [--no-fuel] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace]\n  --bench <fn_idx> <iters> [--unfused] [--no-fuel] [--fuel N] [--warmup W] [--init-fn i | --init-fns i0,i1] [--args a,b]\n";
         if (args.len >= 2) {
             try writeStdout(io, usage);
             return;
@@ -173,6 +173,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     var unfused = false;
+    var no_fuel = false;
     var fuel: u64 = 100_000;
     var warmup_iters: usize = 0;
     var profile_trace = false;
@@ -194,6 +195,8 @@ pub fn main(init: std.process.Init) !void {
     while (ai < args.len) : (ai += 1) {
         if (std.mem.eql(u8, args[ai], "--unfused")) {
             unfused = true;
+        } else if (std.mem.eql(u8, args[ai], "--no-fuel")) {
+            no_fuel = true;
         } else if (std.mem.eql(u8, args[ai], "--profile-trace")) {
             profile_trace = true;
         } else if (std.mem.eql(u8, args[ai], "--debug-step")) {
@@ -259,8 +262,9 @@ pub fn main(init: std.process.Init) !void {
     if (is_bench) {
         const bench_limits = vm.RequestLimits{
             .semantic_fuel = fuel,
-            .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
+            .physical_instructions = if (no_fuel) std.math.maxInt(u64) else @max(@as(u64, 10_000_000), fuel *| 64),
             .use_superinstructions = !unfused,
+            .enable_fuel_metering = !no_fuel,
         };
         const inst = try vm.VmInstance.create(rt, &mod, &rt.capabilities, bench_limits);
         defer inst.destroy();
@@ -345,8 +349,9 @@ pub fn main(init: std.process.Init) !void {
     const gc_allocs_run_before = rt.gc.next_id;
     const res = vm.eval_bytecode_with_inits(rt, &mod, init_fids.items, mod.functions[fn_idx].function_id, call_args.items, &rt.capabilities, .{
         .semantic_fuel = fuel,
-        .physical_instructions = @max(@as(u64, 10_000_000), fuel *| 64),
+        .physical_instructions = if (no_fuel) std.math.maxInt(u64) else @max(@as(u64, 10_000_000), fuel *| 64),
         .use_superinstructions = !unfused,
+        .enable_fuel_metering = !no_fuel,
         .debug_hook = if (use_debug) &debug_hook else null,
     }, &str_buf);
     const gc_allocs_run = rt.gc.next_id - gc_allocs_run_before;

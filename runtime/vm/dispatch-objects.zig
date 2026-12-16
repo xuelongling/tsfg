@@ -111,8 +111,6 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             };
-            const cslot: usize = @intCast(@as(u32, @bitCast(ins.imm32)) % 64);
-            _ = self.field_caches[cslot].lookup(self.effectiveCodeVersion(active_mod), obj.type_id, ins.b);
             const fidx: usize = ins.b;
             if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
                 frame.writeUndef(ins.dst);
@@ -136,8 +134,6 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             };
-            const cslot: usize = @intCast(@as(u32, @bitCast(ins.imm32)) % 64);
-            _ = self.field_caches[cslot].lookup(self.effectiveCodeVersion(active_mod), obj.type_id, ins.b);
             const fidx: usize = ins.b;
             if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
                 self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
@@ -146,10 +142,17 @@ pub fn execObjectOp(
             const val_tag = frame.readTag(ins.dst);
             obj.scalars[1 + 2 * fidx] = @intFromEnum(val_tag);
             obj.scalars[1 + 2 * fidx + 1] = frame.readRaw(ins.dst);
-            self.rt.gc.writeEdge(obj, fidx, frame.getManagedObj(ins.dst)) catch {
-                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
-                return .{ .ret = TypedVal.undef() };
-            };
+            if (val_tag.isManagedRef()) {
+                self.rt.gc.writeEdge(obj, fidx, frame.getManagedObj(ins.dst)) catch {
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
+                };
+            } else if (obj.edges[fidx] != null) {
+                self.rt.gc.writeEdge(obj, fidx, null) catch {
+                    self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                    return .{ .ret = TypedVal.undef() };
+                };
+            }
         },
         .make_closure => {
             const local_fn_idx: u32 = @intCast(ins.imm32);

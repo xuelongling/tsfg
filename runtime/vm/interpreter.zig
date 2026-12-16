@@ -9,6 +9,7 @@ const types = @import("types.zig");
 const predecode = @import("predecode.zig");
 const reg_file_mod = @import("reg-file.zig");
 const dispatch_fast = @import("dispatch-fast.zig");
+const call_frames_mod = @import("call-frames.zig");
 const debug_exec = @import("debug-exec.zig");
 const patch_mgr = @import("patch-manager.zig");
 const super_mod = @import("superinstructions.zig");
@@ -73,6 +74,9 @@ pub const VmInstance = struct {
 
     // 3-plane SoA contiguous register file (scalars / refs / tags) + active frame GC metadata
     reg_file: VmRegFile,
+
+    // Pre-allocated explicit non-recursive VM call frame stack & per-call-site vtable ICs
+    call_frames: call_frames_mod.CallFrameStack = .{},
 
     // Frame-scoped active Span/ReadSpan borrow stack (auto-released on return, throw, and trap!)
     active_borrows: std.ArrayListUnmanaged(?*gc_mod.GcObject) = .empty,
@@ -145,6 +149,9 @@ pub const VmInstance = struct {
         var rfile = try VmRegFile.init(rt.allocator, DEFAULT_REG_STACK_SLOTS);
         errdefer rfile.deinit(rt.allocator);
 
+        var cframes = try call_frames_mod.CallFrameStack.init(rt.allocator, mod);
+        errdefer cframes.deinit(rt.allocator);
+
         const g = try rt.allocator.alloc(TypedVal, mod.global_count);
         errdefer rt.allocator.free(g);
         @memset(g, TypedVal.undef());
@@ -172,6 +179,7 @@ pub const VmInstance = struct {
             .limits = limits,
             .fuel = limits.semantic_fuel,
             .reg_file = rfile,
+            .call_frames = cframes,
             .globals = g,
             .global_init = gi,
             .hot_slots = slots,
@@ -246,6 +254,7 @@ pub const VmInstance = struct {
         self.active_borrows.deinit(self.rt.allocator);
         self.active_byte_views.deinit(self.rt.allocator);
         self.ecs_chunks.deinit(self.rt.allocator);
+        self.call_frames.deinit(self.rt.allocator);
         self.reg_file.deinit(self.rt.allocator);
         self.rt.allocator.free(self.globals);
         self.rt.allocator.free(self.global_init);
@@ -256,6 +265,7 @@ pub const VmInstance = struct {
         if (self.code_version_epoch == 0) self.code_version_epoch = 1;
         for (&self.field_caches) |*fc| fc.invalidate();
         for (&self.method_caches) |*mc| mc.invalidate();
+        self.call_frames.invalidateVtableIcs();
     }
 
     pub fn isKnownLiveLocalMod(self: *const VmInstance, active_mod: *const bc.VerifiedModule, addr: usize) bool {
@@ -298,7 +308,7 @@ pub const VmInstance = struct {
         self.ecs_chunks.clearRetainingCapacity();
     }
 
-    fn releaseFrameBorrows(self: *VmInstance, mark: usize) void {
+    pub fn releaseFrameBorrows(self: *VmInstance, mark: usize) void {
         while (self.active_borrows.items.len > mark) {
             if (self.active_borrows.pop().?) |sp| {
                 rt_mod.R06Runtime.spanRelease(sp);
@@ -306,7 +316,7 @@ pub const VmInstance = struct {
         }
     }
 
-    fn releaseFrameByteViews(self: *VmInstance, mark: usize) void {
+    pub fn releaseFrameByteViews(self: *VmInstance, mark: usize) void {
         while (self.active_byte_views.items.len > mark) {
             const cv = self.active_byte_views.pop().?;
             rt_mod.binary_codec.byteViewRelease(self.rt, cv);
@@ -562,15 +572,22 @@ pub const VmInstance = struct {
             frame_tags = overflow_node.tags.ptr;
         }
 
-        // Zero-copy 3-plane argument transfer; only initialize non-param slots (zero exit memset!).
-        const copy_res = VmRegFile.copyCallArgsIntoFrame(frame_scalars, frame_refs, frame_tags, func.param_count, call_args);
-        if (copy_res.copied < reg_count) {
+        // Zero-copy 3-plane argument transfer; pre-seed static-scalar entry tags on fused path.
+        const use_fused_path = self.limits.debug_hook == null and
+            self.pgo_profiler == null and
+            self.limits.use_superinstructions and
+            !self.pgo_deopt.isPinnedUnfused(active_mod, self.mod, fn_idx);
+
+        var copy_res = VmRegFile.copyCallArgsIntoFrame(frame_scalars, frame_refs, frame_tags, func.param_count, call_args);
+        if (use_fused_path) {
+            VmRegFile.initFusedEntryTags(frame_scalars, frame_refs, frame_tags, copy_res.copied, reg_count, &func.predecoded, &copy_res.entry_ref_mask);
+        } else if (copy_res.copied < reg_count) {
             @memset(frame_scalars[copy_res.copied..reg_count], 0);
             @memset(frame_tags[copy_res.copied..reg_count], .@"undefined");
         }
 
-        var eff_mask: RefBitSet = undefined;
-        var mask_ptr: *const RefBitSet = &func.predecoded.may_hold_ref;
+        var eff_mask: RefBitSet = RefBitSet.empty;
+        var inline_mask_idx: u16 = 0xFFFF;
         var is_pure_scalar: bool = func.predecoded.is_pure_scalar_frame;
 
         if (copy_res.entry_ref_mask != 0 or copy_res.has_high_ref) {
@@ -603,23 +620,33 @@ pub const VmInstance = struct {
                     }
                 }
                 predecode.propagateRefClosure(func.unfused_ops, &eff_mask);
-                mask_ptr = &eff_mask;
+                inline_mask_idx = self.reg_file.pushInlineMask(self.rt.allocator, eff_mask) catch {
+                    if (using_overflow) {
+                        overflow_node.free(self.rt.allocator);
+                    } else {
+                        for (0..copy_res.copied) |k| frame_refs[k] = null;
+                        self.reg_file.sp = base_sp;
+                    }
+                    self.setAbort("r05-execution-abort-oom", entry_span);
+                    return TypedVal.undef();
+                };
             }
         }
 
         const frame_idx = self.reg_file.frames.items.len;
         self.reg_file.frames.append(self.rt.allocator, .{
             .base = if (using_overflow) 0 else base_sp,
-            .may_hold_ref = mask_ptr,
+            .may_hold_ref = &func.predecoded.may_hold_ref,
             .overflow = if (using_overflow) &overflow_node else null,
             .reg_count = func.reg_count,
+            .inline_mask_idx = inline_mask_idx,
             .is_pure_scalar_frame = is_pure_scalar,
             .is_overflow = using_overflow,
         }) catch {
+            self.reg_file.popInlineMask(inline_mask_idx);
             if (using_overflow) {
                 overflow_node.free(self.rt.allocator);
             } else {
-                // Clean any copied ref slots before releasing stack region
                 for (0..copy_res.copied) |k| frame_refs[k] = null;
                 self.reg_file.sp = base_sp;
             }
@@ -627,6 +654,7 @@ pub const VmInstance = struct {
             return TypedVal.undef();
         };
 
+        const mask_ptr = self.reg_file.maskPtrAt(frame_idx);
         var fctx = FrameExecCtx{
             .frame = .{
                 .scalars = frame_scalars,
@@ -638,10 +666,19 @@ pub const VmInstance = struct {
             },
             .frame_idx = frame_idx,
             .eff_mask = &eff_mask,
+            .base_sp = if (using_overflow) call_frames_mod.OVERFLOW_SP else base_sp,
         };
         defer {
-            _ = self.reg_file.frames.pop();
-            VmRegFile.clearFrameRefsOnExit(fctx.frame);
+            const top_af = self.reg_file.frames.pop().?;
+            VmRegFile.clearFrameRefsOnExit(.{
+                .scalars = frame_scalars,
+                .refs = frame_refs,
+                .tags = frame_tags,
+                .len = reg_count,
+                .may_hold_ref = self.reg_file.maskPtrFor(&top_af),
+                .is_pure_scalar = top_af.is_pure_scalar_frame,
+            });
+            self.reg_file.popInlineMask(top_af.inline_mask_idx);
             if (using_overflow) {
                 overflow_node.free(self.rt.allocator);
             } else {
@@ -655,24 +692,22 @@ pub const VmInstance = struct {
         defer self.releaseFrameBorrows(borrow_mark);
         defer self.releaseFrameByteViews(byte_view_mark);
 
-        // Seamless DebugHook unfused fallback: attaching DebugHook ALWAYS runs the unfused 1:1 stream!
         if (self.limits.debug_hook) |dbg| {
             return debug_exec.execUnfusedDebug(self, active_mod, func, fn_idx, &fctx, dbg);
         }
-        // Zero-default-overhead PGO sampler: active ONLY when explicitly attached!
         if (self.pgo_profiler) |prof| {
             return profiler_pgo.execUnfusedProfiled(self, active_mod, func, fn_idx, &fctx, prof);
         }
-        if (!self.limits.use_superinstructions or self.pgo_deopt.isPinnedUnfused(active_mod, self.mod, fn_idx)) {
+        if (!use_fused_path) {
             return dispatch_fast.execUnfusedFrom(self, active_mod, func, &fctx, 0);
         }
-        if (fctx.frame.is_pure_scalar) {
-            return dispatch_fast.execFusedPureScalar(self, active_mod, func, &fctx);
+        if (self.call_frames.sp == 0) {
+            self.call_frames.ensureDepth(self.rt.allocator, self.limits.call_depth) catch {};
         }
-        return dispatch_fast.execFusedGeneralFrom(self, active_mod, func, &fctx, 0);
+        return dispatch_fast.execFusedThreaded(self, active_mod, func, fn_idx, &fctx, 0);
     }
 
-    inline fn storeCallResult(
+    pub inline fn storeCallResult(
         self: *VmInstance,
         func: *const bc.VerifiedFunction,
         fctx: *FrameExecCtx,
@@ -681,7 +716,7 @@ pub const VmInstance = struct {
     ) void {
         if (rv.tag.isManagedRef() and rv.obj_ptr != null) {
             if (fctx.frame.is_pure_scalar or !fctx.frame.may_hold_ref.isSet(dst)) {
-                self.reg_file.promoteSlotToRef(fctx.frame_idx, &fctx.frame, fctx.eff_mask, func, dst);
+                self.reg_file.promoteSlotToRef(self.rt.allocator, fctx.frame_idx, &fctx.frame, fctx.eff_mask, func, dst);
             }
         }
         fctx.frame.fromTypedVal(dst, rv);
@@ -704,13 +739,15 @@ pub const VmInstance = struct {
         switch (op_e) {
             .nop => return .next,
             .fuel => {
-                if (self.fuel == 0) {
-                    self.trapAt(tctx, 0, 1, "r01-t-fuel", "r01-fuel");
-                    return .{ .ret = TypedVal.undef() };
+                if (self.limits.enable_fuel_metering) {
+                    if (self.fuel == 0) {
+                        self.trapAt(tctx, 0, 1, "r01-t-fuel", "r01-fuel");
+                        return .{ .ret = TypedVal.undef() };
+                    }
+                    self.fuel -= 1;
+                    self.fuel_consumed += 1;
+                    self.rt.total_fuel_consumed +|= 1;
                 }
-                self.fuel -= 1;
-                self.fuel_consumed += 1;
-                self.rt.total_fuel_consumed +|= 1;
                 return .next;
             },
             .br => return .{ .jump = @intCast(ins.imm32) },
@@ -720,295 +757,19 @@ pub const VmInstance = struct {
                 return .{ .ret = if (ins.a == 0xFFFF) TypedVal.undef() else frame.toTypedVal(ins.a) };
             },
             .call_direct, .call_method => {
-                const callee_idx: u32 = @intCast(ins.imm32);
-                if (op_e == .call_method and ins.b > 0) {
-                    if (frame.getManagedObj(ins.a)) |recv| {
-                        const mslot: usize = (cur_pc *% 31 +% callee_idx) % self.method_caches.len;
-                        const eff_ver = self.effectiveCodeVersion(active_mod);
-                        if (self.method_caches[mslot].lookup(eff_ver, recv.type_id, callee_idx) == null) {
-                            self.method_caches[mslot].update(eff_ver, recv.type_id, callee_idx, callee_idx);
-                        }
-                    }
-                }
-                self.phys_ops = tctx.blk_base_phys + blk_cost;
-                self.cur_pc = func.predecoded.origPcAt(use_fused, cur_pc, 0);
-                var rv: TypedVal = TypedVal.undef();
-                var hook_handled = false;
-                const live_cell_opt = self.resolveLiveCellId(active_mod, callee_idx);
-                const engine_cell_opt = self.resolveEngineCellId(active_mod, callee_idx);
-                if (engine_cell_opt) |live_cell| {
-                    if (self.hot_dispatch_hook) |hook| {
-                        var stack_buf: [16]TypedVal = undefined;
-                        var mat = frame.materializeTypedArgs(ins.a, ins.b, &stack_buf, self.rt.allocator) catch {
-                            self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
-                            return .{ .ret = TypedVal.undef() };
-                        };
-                        defer mat.deinit(self.rt.allocator);
-                        const hr = hook.dispatch_fn(hook.ctx, self, live_cell, null, mat.slice, false);
-                        if (hr.handled) {
-                            rv = self.applyHotDispatchResult(hr, tctx.span(0));
-                            hook_handled = true;
-                        }
-                    }
-                }
-                if (!hook_handled) {
-                    const cargs = frame.asCallArgs(ins.a, ins.b);
-                    rv = if (active_mod == self.mod)
-                        self.execFunctionArgs(callee_idx, cargs)
-                    else if (live_cell_opt) |base_idx| blk: {
-                        if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
-                            break :blk self.execFunctionArgs(base_idx, cargs);
-                        }
-                        break :blk self.execFunctionInModuleArgs(active_mod, callee_idx, cargs);
-                    } else self.execFunctionInModuleArgs(active_mod, callee_idx, cargs);
-                }
-                if (self.failed) return .{ .ret = TypedVal.undef() };
-                if (self.exc_active) {
-                    if (findHandlerInSlice(active_handlers, cur_pc)) |hpc| return .{ .call_continue = hpc };
-                    return .{ .ret = TypedVal.undef() };
-                }
-                self.storeCallResult(func, fctx, ins.dst, rv);
-                return .{ .call_continue = cur_pc + 1 };
+                return call_frames_mod.execCallDirectOrMethodSlow(self, active_mod, func, use_fused, active_handlers, fctx, ins, tctx, blk_cost);
             },
             .call_hot => {
-                const cell_id: u32 = @intCast(ins.imm32);
-                self.phys_ops = tctx.blk_base_phys + blk_cost;
-                self.cur_pc = func.predecoded.origPcAt(use_fused, cur_pc, 0);
-                var rv: TypedVal = TypedVal.undef();
-                var hook_handled = false;
-                const live_cell_opt = self.resolveLiveCellId(active_mod, cell_id);
-                const engine_cell_opt = self.resolveEngineCellId(active_mod, cell_id);
-                if (engine_cell_opt) |live_cell| {
-                    if (self.hot_dispatch_hook) |hook| {
-                        var stack_buf: [16]TypedVal = undefined;
-                        var mat = frame.materializeTypedArgs(ins.a, ins.b, &stack_buf, self.rt.allocator) catch {
-                            self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
-                            return .{ .ret = TypedVal.undef() };
-                        };
-                        defer mat.deinit(self.rt.allocator);
-                        const hr = hook.dispatch_fn(hook.ctx, self, live_cell, null, mat.slice, true);
-                        if (hr.handled) {
-                            rv = self.applyHotDispatchResult(hr, tctx.span(0));
-                            hook_handled = true;
-                        }
-                    }
-                    if (!hook_handled) {
-                        const base_idx = live_cell_opt.?;
-                        if (base_idx >= self.mod.functions.len) {
-                            self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r09-hot-dispatch");
-                            return .{ .ret = TypedVal.undef() };
-                        }
-                        rv = self.execFunctionArgs(base_idx, frame.asCallArgs(ins.a, ins.b));
-                    }
-                } else if (active_mod != self.mod and cell_id < active_mod.functions.len) {
-                    rv = self.execFunctionInModuleArgs(active_mod, cell_id, frame.asCallArgs(ins.a, ins.b));
-                } else {
-                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r09-hot-dispatch");
-                    return .{ .ret = TypedVal.undef() };
-                }
-                if (self.failed) return .{ .ret = TypedVal.undef() };
-                if (self.exc_active) {
-                    if (findHandlerInSlice(active_handlers, cur_pc)) |hpc| return .{ .call_continue = hpc };
-                    return .{ .ret = TypedVal.undef() };
-                }
-                self.storeCallResult(func, fctx, ins.dst, rv);
-                return .{ .call_continue = cur_pc + 1 };
+                return call_frames_mod.execCallHotSlow(self, active_mod, func, use_fused, active_handlers, fctx, ins, tctx, blk_cost);
             },
             .call_host => {
-                const str_idx: usize = @intCast(ins.imm32);
-                const name_u16 = active_mod.const_pool_str[str_idx];
-                self.phys_ops = tctx.blk_base_phys + blk_cost;
-                self.cur_pc = func.predecoded.origPcAt(use_fused, cur_pc, 0);
-                if (self.host_fn_hook) |hook| {
-                    var stack_buf: [16]TypedVal = undefined;
-                    var mat = frame.materializeTypedArgs(ins.a, ins.b, &stack_buf, self.rt.allocator) catch {
-                        self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
-                        return .{ .ret = TypedVal.undef() };
-                    };
-                    defer mat.deinit(self.rt.allocator);
-                    const hr = hook.call_fn(hook.ctx, self, name_u16, mat.slice);
-                    if (hr.handled) {
-                        const rv = self.applyHotDispatchResult(hr, tctx.span(0));
-                        if (self.failed) return .{ .ret = TypedVal.undef() };
-                        if (self.exc_active) {
-                            if (findHandlerInSlice(active_handlers, cur_pc)) |hpc| return .{ .call_continue = hpc };
-                            return .{ .ret = TypedVal.undef() };
-                        }
-                        self.storeCallResult(func, fctx, ins.dst, rv);
-                        return .{ .call_continue = cur_pc + 1 };
-                    }
-                }
-                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r05-host-call");
-                return .{ .ret = TypedVal.undef() };
+                return call_frames_mod.execCallHostSlow(self, active_mod, func, use_fused, active_handlers, fctx, ins, tctx, blk_cost);
             },
             .call_vtable => {
-                const vslot: u32 = @intCast(ins.imm32);
-                const recv = frame.getManagedObj(ins.a) orelse {
-                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
-                    return .{ .ret = TypedVal.undef() };
-                };
-                const eff_ver = self.effectiveCodeVersion(active_mod);
-                const cache_idx: usize = (cur_pc *% 31 +% vslot) % self.method_caches.len;
-                const target_fn_idx: u32 = if (self.method_caches[cache_idx].lookup(eff_ver, recv.type_id, vslot)) |cached|
-                    cached
-                else blk: {
-                    const te = active_mod.findTypeEntry(@intCast(recv.type_id)) orelse
-                        self.mod.findTypeEntry(@intCast(recv.type_id)) orelse {
-                        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
-                        return .{ .ret = TypedVal.undef() };
-                    };
-                    if (vslot >= te.vtable_fn_indices.len) {
-                        self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
-                        return .{ .ret = TypedVal.undef() };
-                    }
-                    const resolved = te.vtable_fn_indices[vslot];
-                    if (resolved == 0xFFFFFFFF or resolved >= active_mod.functions.len) {
-                        self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-references");
-                        return .{ .ret = TypedVal.undef() };
-                    }
-                    self.method_caches[cache_idx].update(eff_ver, recv.type_id, vslot, resolved);
-                    break :blk resolved;
-                };
-                self.phys_ops = tctx.blk_base_phys + blk_cost;
-                self.cur_pc = func.predecoded.origPcAt(use_fused, cur_pc, 0);
-                var rv: TypedVal = TypedVal.undef();
-                var hook_handled = false;
-                const live_vtable_cell = self.resolveLiveCellId(active_mod, target_fn_idx);
-                const engine_vtable_cell = self.resolveEngineCellId(active_mod, target_fn_idx);
-                if (engine_vtable_cell) |live_cell| {
-                    if (self.hot_dispatch_hook) |hook| {
-                        var stack_buf: [16]TypedVal = undefined;
-                        var mat = frame.materializeTypedArgs(ins.a, ins.b, &stack_buf, self.rt.allocator) catch {
-                            self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
-                            return .{ .ret = TypedVal.undef() };
-                        };
-                        defer mat.deinit(self.rt.allocator);
-                        const hr = hook.dispatch_fn(hook.ctx, self, live_cell, null, mat.slice, false);
-                        if (hr.handled) {
-                            rv = self.applyHotDispatchResult(hr, tctx.span(0));
-                            hook_handled = true;
-                        }
-                    }
-                }
-                if (!hook_handled) {
-                    const cargs = frame.asCallArgs(ins.a, ins.b);
-                    rv = if (active_mod == self.mod)
-                        self.execFunctionArgs(target_fn_idx, cargs)
-                    else if (live_vtable_cell) |base_idx| blk: {
-                        if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1) {
-                            break :blk self.execFunctionArgs(base_idx, cargs);
-                        }
-                        break :blk self.execFunctionInModuleArgs(active_mod, target_fn_idx, cargs);
-                    } else self.execFunctionInModuleArgs(active_mod, target_fn_idx, cargs);
-                }
-                if (self.failed) return .{ .ret = TypedVal.undef() };
-                if (self.exc_active) {
-                    if (findHandlerInSlice(active_handlers, cur_pc)) |hpc| return .{ .call_continue = hpc };
-                    return .{ .ret = TypedVal.undef() };
-                }
-                self.storeCallResult(func, fctx, ins.dst, rv);
-                return .{ .call_continue = cur_pc + 1 };
+                return call_frames_mod.execCallVtableSlow(self, active_mod, func, use_fused, active_handlers, fctx, ins, tctx, blk_cost);
             },
             .call_indirect => {
-                const cl_obj = frame.getManagedObjWithTag(ins.a, .closure) orelse {
-                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-closures");
-                    return .{ .ret = TypedVal.undef() };
-                };
-                if (cl_obj.kind != .closure_obj) {
-                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-closures");
-                    return .{ .ret = TypedVal.undef() };
-                }
-                const cl_fn_idx: u32 = cl_obj.aux_u32;
-                const has_owner_mod = cl_obj.scalars.len >= 2 and cl_obj.scalars[1] != 0;
-                const cl_owner_addr: usize = if (has_owner_mod) @intCast(cl_obj.scalars[1]) else 0;
-                const cl_env_obj: ?*gc_mod.GcObject = if (cl_obj.edges.len > 0) cl_obj.edges[0] else null;
-                const cl_global_cid: ?u32 = if (cl_obj.scalars.len > 0 and (cl_obj.scalars[0] & 0x8000_0000) != 0) blk: {
-                    const cid = @as(u32, @truncate(cl_obj.scalars[0])) & 0x7FFF_FFFF;
-                    break :blk if (cid != 0x7FFF_FFFF) cid else null;
-                } else null;
-                const owner_is_local = has_owner_mod and self.isKnownLiveLocalMod(active_mod, cl_owner_addr);
-                const local_owner_mod: ?*const bc.VerifiedModule = if (owner_is_local)
-                    @ptrFromInt(cl_owner_addr)
-                else
-                    null;
-
-                // Foreign / AOT closures (`scalars[1] == 0`), cross-module closures whose owner
-                // module is not owned by this VmInstance (may already be unloaded!), or out-of-range
-                // local indices MUST dispatch solely via CrossTierRegistry without dereferencing `cl_owner_addr`.
-                if (local_owner_mod == null or cl_fn_idx >= local_owner_mod.?.functions.len) {
-                    const dispatch_cid_opt: ?u32 = if (!has_owner_mod) (cl_global_cid orelse cl_fn_idx) else cl_global_cid;
-                    if (dispatch_cid_opt) |dispatch_cid| {
-                        if (self.hot_dispatch_hook) |hook| {
-                            self.phys_ops = tctx.blk_base_phys + blk_cost;
-                            self.cur_pc = func.predecoded.origPcAt(use_fused, cur_pc, 0);
-                            var stack_buf: [16]TypedVal = undefined;
-                            var mat = frame.materializeTypedArgs(ins.a + 1, ins.b, &stack_buf, self.rt.allocator) catch {
-                                self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
-                                return .{ .ret = TypedVal.undef() };
-                            };
-                            defer mat.deinit(self.rt.allocator);
-                            const hr = hook.dispatch_fn(hook.ctx, self, dispatch_cid, cl_env_obj, mat.slice, false);
-                            if (hr.handled) {
-                                const rv = self.applyHotDispatchResult(hr, tctx.span(0));
-                                if (self.failed) return .{ .ret = TypedVal.undef() };
-                                if (self.exc_active) {
-                                    if (findHandlerInSlice(active_handlers, cur_pc)) |hpc| return .{ .call_continue = hpc };
-                                    return .{ .ret = TypedVal.undef() };
-                                }
-                                self.storeCallResult(func, fctx, ins.dst, rv);
-                                return .{ .call_continue = cur_pc + 1 };
-                            }
-                        }
-                    }
-                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-closures");
-                    return .{ .ret = TypedVal.undef() };
-                }
-                const cl_owner_mod = local_owner_mod.?;
-                self.phys_ops = tctx.blk_base_phys + blk_cost;
-                self.cur_pc = func.predecoded.origPcAt(use_fused, cur_pc, 0);
-                const expects_env = cl_owner_mod.functions[cl_fn_idx].param_count == ins.b + 1;
-                var rv: TypedVal = TypedVal.undef();
-                var hook_handled = false;
-                const live_cl_cell = self.resolveLiveCellId(cl_owner_mod, cl_fn_idx);
-                const dispatch_cl_cid: ?u32 = if (cl_owner_mod != self.mod and cl_global_cid != null)
-                    cl_global_cid
-                else
-                    self.resolveEngineCellId(cl_owner_mod, cl_fn_idx);
-                if (dispatch_cl_cid) |live_cell| {
-                    if (self.hot_dispatch_hook) |hook| {
-                        var stack_buf: [16]TypedVal = undefined;
-                        var mat = frame.materializeTypedArgs(ins.a + 1, ins.b, &stack_buf, self.rt.allocator) catch {
-                            self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
-                            return .{ .ret = TypedVal.undef() };
-                        };
-                        defer mat.deinit(self.rt.allocator);
-                        const hr = hook.dispatch_fn(hook.ctx, self, live_cell, cl_env_obj, mat.slice, false);
-                        if (hr.handled) {
-                            rv = self.applyHotDispatchResult(hr, tctx.span(0));
-                            hook_handled = true;
-                        }
-                    }
-                }
-                if (!hook_handled) {
-                    const cargs = frame.asClosureCallArgs(ins.a + 1, ins.b, expects_env, cl_env_obj);
-                    rv = if (cl_owner_mod == self.mod)
-                        self.execFunctionArgs(cl_fn_idx, cargs)
-                    else if (live_cl_cell) |base_idx| blk: {
-                        if (base_idx < self.hot_slots.len and self.hot_slots[base_idx].current.code_version > 1 and
-                            self.hot_slots[base_idx].current.patch_mod != cl_owner_mod)
-                        {
-                            break :blk self.execFunctionArgs(base_idx, cargs);
-                        }
-                        break :blk self.execFunctionInModuleArgs(cl_owner_mod, cl_fn_idx, cargs);
-                    } else self.execFunctionInModuleArgs(cl_owner_mod, cl_fn_idx, cargs);
-                }
-                if (self.failed) return .{ .ret = TypedVal.undef() };
-                if (self.exc_active) {
-                    if (findHandlerInSlice(active_handlers, cur_pc)) |hpc| return .{ .call_continue = hpc };
-                    return .{ .ret = TypedVal.undef() };
-                }
-                self.storeCallResult(func, fctx, ins.dst, rv);
-                return .{ .call_continue = cur_pc + 1 };
+                return call_frames_mod.execCallIndirectSlow(self, active_mod, func, use_fused, active_handlers, fctx, ins, tctx, blk_cost);
             },
             .throw_exc => {
                 self.phys_ops = tctx.blk_base_phys + blk_cost;
@@ -1027,13 +788,15 @@ pub const VmInstance = struct {
             },
             .host_call => {
                 const cap_id: u32 = @bitCast(ins.imm32);
-                if (self.fuel == 0) {
-                    self.trapAt(tctx, 0, 1, "r01-t-fuel", "r01-fuel");
-                    return .{ .ret = TypedVal.undef() };
+                if (self.limits.enable_fuel_metering) {
+                    if (self.fuel == 0) {
+                        self.trapAt(tctx, 0, 1, "r01-t-fuel", "r01-fuel");
+                        return .{ .ret = TypedVal.undef() };
+                    }
+                    self.fuel -= 1;
+                    self.fuel_consumed += 1;
+                    self.rt.total_fuel_consumed +|= 1;
                 }
-                self.fuel -= 1;
-                self.fuel_consumed += 1;
-                self.rt.total_fuel_consumed +|= 1;
                 const res = self.caps.invoke(cap_id, frame.readI32(ins.a), frame.readI32(ins.b)) catch {
                     self.trapAt(tctx, 0, 1, "r05-capability-denied", "r05-capabilities");
                     return .{ .ret = TypedVal.undef() };
@@ -1072,7 +835,7 @@ pub const VmInstance = struct {
         }
     }
 
-    fn findHandlerInSlice(handlers: []const bc.ExceptionHandler, pc: usize) ?usize {
+    pub fn findHandlerInSlice(handlers: []const bc.ExceptionHandler, pc: usize) ?usize {
         const pc32: u32 = @intCast(pc);
         for (handlers) |h| {
             if (pc32 >= h.try_start and pc32 < h.try_end) return h.handler_pc;
@@ -1089,6 +852,7 @@ pub const VmInstance = struct {
 comptime {
     _ = debug_exec;
     _ = dispatch_fast;
+    _ = call_frames_mod;
     _ = reg_file_mod;
     _ = profiler_pgo;
     _ = dispatch_macro;
