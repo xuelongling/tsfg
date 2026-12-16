@@ -36,7 +36,7 @@ pub fn publishVmAotNativePatchWithMap(
     target_triple: []const u8,
     code_version: u64,
 ) HotReloadError!void {
-    if (comptime platform.IS_WASM) return error.LibraryLoadFailed;
+    if (comptime !platform.DYNAMIC_NATIVE_CODE_ALLOWED) return error.CapabilityDenied;
     if (self.stopped) return error.RuntimeStopped;
     const vm_inst = self.attached_vm orelse return error.FunctionNotFound;
 
@@ -321,7 +321,7 @@ pub fn publishNativeDllInternal(
     contract: FunctionContract,
     native_abi: NativeAbiKind,
 ) HotReloadError!u64 {
-    if (comptime platform.IS_WASM) return error.LibraryLoadFailed;
+    if (comptime !platform.DYNAMIC_NATIVE_CODE_ALLOWED) return error.CapabilityDenied;
     if (self.stopped) return error.RuntimeStopped;
     // 1. Read & verify R04 `.tpatch` envelope strictly BEFORE touching LoadLibraryW
     const tpatch_bytes = std.Io.Dir.cwd().readFileAlloc(io, tpatch_path, self.allocator, .limited(8 * 1024 * 1024)) catch {

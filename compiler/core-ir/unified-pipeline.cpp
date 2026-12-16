@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "unified-pipeline.h"
 #include "c-abi/aot-entry-emit.h"
+#include "unified/aot/aot-loop-simd.h"
 #include "unified-bytecode.h"
 #include "unified-hir.h"
 #include "unified-mlir-aot.h"
@@ -90,13 +91,7 @@ bool writeSidecarJson(llvm::StringRef metaPath, const llvm::json::Value &val, st
 }
 
 std::string normalizeTargetTripleArg(llvm::StringRef arg) {
-  if (arg == "wasm32-web" || arg == "wasm32-unknown-unknown" || arg.starts_with("wasm32")) {
-    return "wasm32-unknown-unknown";
-  }
-  if (arg == "linux-x86_64-gnu" || arg == "x86_64-unknown-linux-gnu") {
-    return "x86_64-unknown-linux-gnu";
-  }
-  return "x86_64-pc-windows-msvc";
+  return cabi::normalizeAotTargetTriple(arg);
 }
 
 bool appendEmitOnlyTokens(llvm::StringRef raw,
@@ -241,8 +236,10 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       if (v == "x86-64-v2" || v == "v2" || v == "baseline") { targetIsa = "x86-64-v2"; isaExplicit = true; }
       else if (v == "avx2") { targetIsa = "avx2"; isaExplicit = true; }
       else if (v == "simd128" || v == "wasm-simd128" || v == "baseline-only") { targetIsa = "simd128"; isaExplicit = true; }
+      else if (v == "neon" || v == "arm64-neon") { targetIsa = "arm64-neon"; isaExplicit = true; }
       else {
-        llvm::errs() << "[tsfg-unified-cli] unsupported --isa value: " << v << " (expected x86-64-v2|avx2|simd128|baseline-only)\n";
+        llvm::errs() << "[tsfg-unified-cli] unsupported --isa value: " << v
+                     << " (expected x86-64-v2|avx2|simd128|neon|arm64-neon|baseline-only)\n";
         return 2;
       }
     } else if (arg == "--isa" && i + 1 < argc) {
@@ -250,8 +247,10 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       if (v == "x86-64-v2" || v == "v2" || v == "baseline") { targetIsa = "x86-64-v2"; isaExplicit = true; }
       else if (v == "avx2") { targetIsa = "avx2"; isaExplicit = true; }
       else if (v == "simd128" || v == "wasm-simd128" || v == "baseline-only") { targetIsa = "simd128"; isaExplicit = true; }
+      else if (v == "neon" || v == "arm64-neon") { targetIsa = "arm64-neon"; isaExplicit = true; }
       else {
-        llvm::errs() << "[tsfg-unified-cli] unsupported --isa value: " << v << " (expected x86-64-v2|avx2|simd128|baseline-only)\n";
+        llvm::errs() << "[tsfg-unified-cli] unsupported --isa value: " << v
+                     << " (expected x86-64-v2|avx2|simd128|neon|arm64-neon|baseline-only)\n";
         return 2;
       }
     } else if (arg.starts_with("--runtime-abi=")) {
@@ -355,8 +354,12 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     }
   }
 
-  if (targetTriple.rfind("wasm32", 0) == 0 && !isaExplicit) {
-    targetIsa = "simd128";
+  if (!isaExplicit) {
+    if (aot::isWasm32Triple(targetTriple)) {
+      targetIsa = "simd128";
+    } else if (aot::isAArch64Triple(targetTriple)) {
+      targetIsa = "arm64-neon";
+    }
   }
 
   if (emitMode == "aot-obj") emitMode = "obj";

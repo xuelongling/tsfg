@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# tsfg.abi 1.1.0 (`.tsfgabi`)
+# tsfg.abi 1.3.0 (`.tsfgabi`)
 
 `tsfg.abi` is the canonical single source of truth for DataLayout-driven native
 layouts, target C ABI parameter/return classification, calling conventions,
@@ -94,3 +94,27 @@ zero static Vulkan loader or compiler dependencies):
   `detExp`, `detLog`, `detPow`, `detCbrt`, `detHypot` in `f64` and `f32`,
   zero `libm`/FMA, Canonical Quiet NaN) provide cross-architecture lockstep
   determinism between native AOT and `.tpak` bytecode execution.
+
+## Multi-Target Extensions: `wasm32-web` (1.2.0) & ARM64 Platforms (1.3.0, ECP 2026-0016)
+
+- **`wasm32-web` (`1.2.0`, ECP 2026-0015)**: Adds `wasm32_c` (`pointerBits: 32`,
+  `wasm32-unknown-unknown`, DataLayout
+  `e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20`),
+  `tsfg_web_host_v1`, `LinearShadowStack`, and `webRuntimeEntrypoints`.
+- **ARM64 Calling Conventions & Verified LLVM 22.1.6 DataLayouts (`1.3.0`)**:
+  - `aapcs64_c` (`linux-aarch64-gnu` / `aarch64-unknown-linux-gnu`,
+    `android-arm64` / `aarch64-linux-android24`): `X0`–`X7`, `V0`–`V7`,
+    `sret_x8`, 8-byte stack slots, 16-byte stack alignment, 0-byte red zone,
+    unprefixed ELF64 symbols, DataLayout
+    `e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32`.
+  - `darwin_arm64_c` (`macos-arm64` / `aarch64-apple-macosx13.0.0`,
+    `ios-arm64` / `aarch64-apple-ios16.0`, `ios-arm64-sim` /
+    `aarch64-apple-ios16.0-simulator`): `X0`–`X7`, `V0`–`V7`, `sret_x8`,
+    compact `<8B` stack parameter packing, caller-enforced narrow integer
+    `signext`/`zeroext`, 128-byte red zone, Mach-O leading `_` symbol prefix,
+    DataLayout
+    `e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32`.
+- **Static Multi-Module AOT Host ABI (`1.3.0`)**: Registers
+  `TsfgStaticHotModuleBind` (`struct_size`-versioned 80B/align 8 descriptor)
+  and `tsfg_engine_load_static_hot_module_ex` for symbol-isolated static AOT
+  modules across all desktop, Web, and mobile targets.

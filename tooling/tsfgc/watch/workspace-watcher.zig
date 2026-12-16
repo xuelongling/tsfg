@@ -599,6 +599,8 @@ pub fn runBuildWatchLoop(
         var ancestor_tpkgs = try ws_graph.buildTargetAncestorTpkgMapAlloc(allocator, targets, adj, idx, &tpkg_map);
         defer ancestor_tpkgs.deinit(allocator);
 
+        var init_opts = opts;
+        init_opts.watch_epoch = 1;
         const t_step = std.Io.Timestamp.now(io, .awake);
         var res = ws_build.buildSingleTargetWithClients(
             allocator,
@@ -611,7 +613,7 @@ pub fn runBuildWatchLoop(
             mf_raw,
             t.out_dir,
             t.cache_dir,
-            opts,
+            init_opts,
             t.emit_tbc,
             t.emit_aot,
             t.aot_mode,
@@ -665,6 +667,7 @@ pub fn runBuildWatchLoop(
     }
 
     var rebuilt_events: usize = 0;
+    var watch_epoch: u64 = 1;
     const scan_tick_ms: u64 = @max(@min(opts.poll_ms, 20), 5);
     const t_origin = std.Io.Timestamp.now(io, .awake);
 
@@ -748,8 +751,10 @@ pub fn runBuildWatchLoop(
 
         fe.invalidatePaths(changed_slices.items) catch {};
 
+        watch_epoch += 1;
         var rebuild_opts = opts;
         rebuild_opts.clean = false;
+        rebuild_opts.watch_epoch = watch_epoch;
 
         for (order) |idx| {
             if (!dirty[idx]) continue;

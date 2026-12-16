@@ -24,9 +24,35 @@ inline constexpr const char *kIsaFeaturesWasm32 =
     "+simd128,+bulk-memory,+sign-ext,+nontrapping-fptoint,+mutable-globals,-relaxed-simd,-reference-types,-multivalue";
 inline constexpr const char *kWasm32DataLayout =
     "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
+inline constexpr const char *kIsaCpuAArch64 = "generic";
+inline constexpr const char *kIsaFeaturesAArch64 = "+neon";
+inline constexpr const char *kAArch64ElfDataLayout =
+    "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32";
+inline constexpr const char *kAArch64MachODataLayout =
+    "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32";
 
 inline bool isWasm32Triple(llvm::StringRef triple) {
   return triple == "wasm32-web" || triple.starts_with("wasm32");
+}
+
+inline bool isAArch64Triple(llvm::StringRef triple) {
+  return triple.starts_with("aarch64") || triple.starts_with("arm64") ||
+         triple == "linux-arm64" || triple == "linux-aarch64-gnu" ||
+         triple == "linux-aarch64-musl" || triple == "macos-arm64" ||
+         triple == "android-arm64" || triple == "ios-arm64" ||
+         triple == "ios-arm64-sim";
+}
+
+inline bool isMachOTriple(llvm::StringRef triple) {
+  return triple.contains("-apple-") || triple.starts_with("macos-") ||
+         triple.starts_with("ios-") || triple.contains("darwin") ||
+         triple.contains("macosx") || triple.contains("-ios");
+}
+
+inline bool isWindowsTriple(llvm::StringRef triple) {
+  if (triple.empty()) return true;
+  return triple.contains("windows") || triple.contains("msvc") ||
+         triple.contains("mingw") || triple.contains("win32");
 }
 
 struct EcsSoaColumnSpec {
@@ -45,12 +71,14 @@ struct EcsSoaKernelMeta {
   std::string symV2;
   std::string symAvx2;
   std::string symWasmSimd128;
+  std::string symNeon;
   std::vector<EcsSoaColumnSpec> columns;
   std::vector<std::string> scalarParamTypes;
   bool canTrap = false;
   bool vectorizedV2 = false;
   bool vectorizedAvx2 = false;
   bool vectorizedWasmSimd128 = false;
+  bool vectorizedNeon = false;
 };
 
 struct LoopSimdPipelineReport {
@@ -64,8 +92,9 @@ struct LoopSimdPipelineReport {
   bool strictFpClean = true;
 };
 
-// Emit dual-ISA `<sym>_v2` + `<sym>_avx2` SoA column kernels on x86_64, OR single-ISA
-// `+simd128,-relaxed-simd` strict-FP (no FMA, canonical NaN) vectorized SoA kernels on wasm32
+// Emit dual-ISA `<sym>_v2` + `<sym>_avx2` SoA column kernels on x86_64, single-ISA
+// `+simd128,-relaxed-simd` strict-FP vectorized SoA kernels on wasm32, OR single-ISA
+// 128-bit `+neon` strict-FP (no FMA) vectorized SoA kernels on aarch64
 // (with zero x86 `_v2`/`_avx2` CPUID dispatch and zero GC shadow frame overhead).
 bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts,
                               llvm::Module &llvmMod,

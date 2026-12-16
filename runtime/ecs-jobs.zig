@@ -94,10 +94,12 @@ pub const formatDigestHex = command_buffer.formatDigestHex;
 pub const countSoaPackedMismatches = command_buffer.countSoaPackedMismatches;
 
 pub const IsaTier = isa_dispatch.IsaTier;
+pub const DEFAULT_ISA_TIER = isa_dispatch.DEFAULT_ISA_TIER;
 pub const IsaProbeResult = isa_dispatch.IsaProbeResult;
 pub const ResolvedKernelSymbol = isa_dispatch.ResolvedKernelSymbol;
 pub const DualIsaKernelPair = isa_dispatch.DualIsaKernelPair;
 pub const probeHostIsa = isa_dispatch.probeHostIsa;
+pub const detectHostIsa = isa_dispatch.detectHostIsa;
 pub const activeIsa = isa_dispatch.activeIsa;
 pub const refreshActiveIsa = isa_dispatch.refreshActiveIsa;
 pub const selectIsaForEnv = isa_dispatch.selectIsaForEnv;

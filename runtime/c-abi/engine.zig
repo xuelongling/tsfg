@@ -75,6 +75,7 @@ pub const TRAP_INVALID_HANDLE: i32 = 13;
 pub const TRAP_REMAINDER_ZERO: i32 = 14;
 pub const TRAP_SHIFT_COUNT: i32 = 15;
 pub const TRAP_INVALID_UTF8: i32 = 16;
+pub const TRAP_CAPABILITY_DENIED: i32 = 17;
 
 pub const StoredTrapFrame = struct {
     fn_buf: [128]u8 = [_]u8{0} ** 128,
@@ -188,6 +189,19 @@ pub const AotExecState = struct {
 
     pub fn recordTrapInfo(self: *AotExecState, code: i32, pc: u32, line: u32, column: u32, fn_name: []const u8) void {
         self.recordTrapInfoWithFile(code, pc, line, column, "", fn_name);
+    }
+
+    pub fn recordDiagnosticTrap(self: *AotExecState, code: i32, fn_name: []const u8, message: []const u8) void {
+        if (code == TRAP_NONE) return;
+        self.has_last_trap = true;
+        self.last_trap_code = code;
+        self.last_trap_pc = 0;
+        self.last_trap_line = 0;
+        self.last_trap_column = 0;
+        self.last_trap_frame_count = 0;
+        _ = copyCStrBuf(&self.last_trap_fn_buf, fn_name);
+        self.last_trap_file_buf[0] = 0;
+        _ = copyCStrBuf(&self.last_trap_msg_buf, message);
     }
 
     pub fn setTrap(self: *AotExecState, code: i32) void {
@@ -498,11 +512,12 @@ pub fn mapTrapNameToCode(code: []const u8, fallback: i32) i32 {
     if (std.mem.eql(u8, code, "r01-t-remainder-zero")) return TRAP_REMAINDER_ZERO;
     if (std.mem.eql(u8, code, "r01-t-shift-count")) return TRAP_SHIFT_COUNT;
     if (std.mem.eql(u8, code, "r01-t-invalid-utf8")) return TRAP_INVALID_UTF8;
+    if (std.mem.eql(u8, code, "r01-t-capability-denied")) return TRAP_CAPABILITY_DENIED;
     return if (fallback != 0) fallback else TRAP_INVALID_HANDLE;
 }
 
 pub fn trapCodeToName(code: i32) []const u8 {
-    if (code < TRAP_FUEL or code > TRAP_INVALID_UTF8) return "r01-t-invalid-handle";
+    if (code < TRAP_FUEL or code > TRAP_CAPABILITY_DENIED) return "r01-t-invalid-handle";
     return std.mem.span(trapCodeNameC(code));
 }
 
@@ -525,6 +540,7 @@ pub fn trapCodeNameC(code: i32) [*:0]const u8 {
         TRAP_REMAINDER_ZERO => "r01-t-remainder-zero",
         TRAP_SHIFT_COUNT => "r01-t-shift-count",
         TRAP_INVALID_UTF8 => "r01-t-invalid-utf8",
+        TRAP_CAPABILITY_DENIED => "r01-t-capability-denied",
         else => "unknown-trap",
     };
 }

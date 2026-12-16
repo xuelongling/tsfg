@@ -511,12 +511,33 @@ pub fn loadModuleEx(
     return loadModuleExImpl(eng, handle, ptr[0..bc_len], flags) catch null;
 }
 
+pub const DYNAMIC_NATIVE_LOAD_DENIED_MESSAGE: []const u8 = platform.DYNAMIC_NATIVE_CODE_DENIED_MSG;
+
+/// Policy gate for dynamic native library loading (`tsfg_engine_load_hot_library` / `_ex`).
+/// Parameterized on `allowed` so host unit tests can verify iOS/Wasm fail-closed behavior directly.
+pub fn enforceDynamicNativeLoadAllowed(eng: *TsfgEngine, allowed: bool) error{CapabilityDenied}!void {
+    if (!allowed) {
+        eng.aot.recordDiagnosticTrap(
+            c_eng.TRAP_CAPABILITY_DENIED,
+            "tsfg_engine_load_hot_library",
+            DYNAMIC_NATIVE_LOAD_DENIED_MESSAGE,
+        );
+        eng.aot.setTrap(c_eng.TRAP_CAPABILITY_DENIED);
+        return error.CapabilityDenied;
+    }
+}
+
 pub fn loadHotLibraryEx(
     handle: ?*anyopaque,
     path_raw: ?[*:0]const u8,
     flags: u32,
 ) ?*anyopaque {
     const eng = unwrapEngine(handle) orelse return null;
+    if (comptime !platform.DYNAMIC_NATIVE_CODE_ALLOWED) {
+        enforceDynamicNativeLoadAllowed(eng, false) catch {};
+        return null;
+    }
+    enforceDynamicNativeLoadAllowed(eng, platform.isDynamicNativeCodeAllowed()) catch return null;
     const raw_p = path_raw orelse return null;
     const path = std.mem.span(raw_p);
     if (path.len == 0) return null;

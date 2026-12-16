@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# tsfg.native-patch 1.1.0 (`.tpatch`)
+# tsfg.native-patch 1.3.0 (`.tpatch`)
 
 `tsfg.native-patch` defines the versioned native hot-reload patch package
 exchanged between the hot-reload service and the Zig Runtime loader. It binds
@@ -18,12 +18,14 @@ metadata, and `FunctionCell` / `PatchRedirectTable` publication rules per
   - `patchId`, `moduleId`, `codeVersion` (strictly monotonic u64 > 0),
     `epoch` (u64), `target`, `triple`, `abiHash`, `staticSchemaHash`.
   - `artifact`: `format` (`"coff-dll"` | `"coff-obj"` | `"elf-so"` |
-    `"macho-dylib"`), `byteSize`, `sha256` digest of native binary bytes.
+    `"elf-static-obj"` | `"macho-dylib"` | `"macho-static-obj"` |
+    `"wasm-dylink"` | `"wasm-module"`), `byteSize`, `sha256` digest of native
+    binary bytes.
   - `functions[]`: each entry binds `functionId`, `entrySymbol`,
-    `tierAdapter` (`"direct_c_abi"` | `"vm_trampoline"` | `"aot_to_vm_thunk"`),
-    `signatureHash`, `effectHash`, `captureLayoutHash`, `abiCallConv`, and
-    `stackMap` (explicit safepoint table with `pcOffset`, `frameSize`, and
-    typed `roots[]` distinguishing `live_ref`, `nullable_ref`,
+    `tierAdapter` (`"direct_c_abi"` | `"vm_trampoline"` | `"aot_to_vm_thunk"` |
+    `"wasm_table_slot"`), `signatureHash`, `effectHash`, `captureLayoutHash`,
+    `abiCallConv`, and `stackMap` (explicit safepoint table with `pcOffset`,
+    `frameSize`, and typed `roots[]` distinguishing `live_ref`, `nullable_ref`,
     `union_active_ref`, `derived_span`, and never marking pure scalar or
     uninitialized slots).
   - `forbidDataMigration`: `true` (function-level patches MUST reject any
@@ -49,3 +51,18 @@ metadata, and `FunctionCell` / `PatchRedirectTable` publication rules per
    merged patch library once per batch behind a reference-counted
    `NativePatchHandle`, pre-resolves every symbol, and atomically swaps all
    target cells at the host frame-end quiescent barrier.
+
+## Platform Security Enforcement (`1.2.0` / `1.3.0`, ECP 2026-0015 & ECP 2026-0016)
+
+1. **Web Hot-Reload (`webHotReload`)**: Two-tier `WebAssembly.Table` slot
+   free-list reclamation gated by write-once `dynamic_native_code` (`false` in
+   minigames, returning `CapabilityDenied`).
+2. **macOS ARM64 Mandatory Ad-Hoc Codesign (`macosAdhocCodesign`)**: All
+   `macho-dylib` payloads linked via `ld64.lld` carry `LC_CODE_SIGNATURE`;
+   hot-reloads MUST write epoch-unique filenames or atomically replace fresh
+   inodes and never overwrite `mmap`-mapped `.dylib` files in place.
+3. **iOS Dynamic Native Code Denial (`iosDynamicNativeCodeDenied`)**: On
+   `ios-arm64` and `ios-arm64-sim`, `dynamic_native_code` is compile-time
+   `false`; CLI rejects dynamic library modes, runtime `dlopen` is forbidden
+   and returns `CapabilityDenied`, and production + live updates use
+   `macho-static-obj` + Ed25519-signed `.tpak` packages exclusively.

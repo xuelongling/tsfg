@@ -275,6 +275,36 @@ pub fn sanitizeArtifactStemAlloc(allocator: std.mem.Allocator, proj_name: []cons
     return buf.toOwnedSlice(allocator);
 }
 
+pub fn buildAotOutputPathWithEpochAlloc(
+    allocator: std.mem.Allocator,
+    out_dir: []const u8,
+    proj_name: []const u8,
+    target: []const u8,
+    aot_mode: []const u8,
+    watch_epoch: u64,
+) ![]u8 {
+    const stem = try sanitizeArtifactStemAlloc(allocator, proj_name);
+    defer allocator.free(stem);
+    const norm = aot_mod.normalizeTarget(target);
+    const ext = aot_mod.aotOutputExt(norm, aot_mode);
+    const eff_mode = aot_mod.effectiveAotMode(norm, aot_mode);
+    const is_so = std.mem.eql(u8, eff_mode, "so") or std.mem.eql(u8, eff_mode, "hot-so");
+    if (aot_mod.isElfTarget(norm) and is_so) {
+        return std.fmt.allocPrint(allocator, "{s}/lib{s}.so", .{ out_dir, stem });
+    }
+    const is_dylib = std.mem.eql(u8, eff_mode, "dylib") or std.mem.eql(u8, eff_mode, "hot-dylib");
+    if (aot_mod.isMacosArm64Target(norm) and is_dylib) {
+        if (watch_epoch > 0) {
+            return std.fmt.allocPrint(allocator, "{s}/lib{s}.{d}.dylib", .{ out_dir, stem, watch_epoch });
+        }
+        return std.fmt.allocPrint(allocator, "{s}/lib{s}.dylib", .{ out_dir, stem });
+    }
+    if (ext.len == 0) {
+        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ out_dir, stem });
+    }
+    return std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ out_dir, stem, ext });
+}
+
 pub fn buildAotOutputPathAlloc(
     allocator: std.mem.Allocator,
     out_dir: []const u8,
@@ -282,19 +312,7 @@ pub fn buildAotOutputPathAlloc(
     target: []const u8,
     aot_mode: []const u8,
 ) ![]u8 {
-    const stem = try sanitizeArtifactStemAlloc(allocator, proj_name);
-    defer allocator.free(stem);
-    const ext = aot_mod.aotOutputExt(target, aot_mode);
-    const eff_mode = aot_mod.effectiveAotMode(target, aot_mode);
-    const is_linux = std.mem.eql(u8, target, "linux-x86_64-gnu");
-    const is_so = std.mem.eql(u8, eff_mode, "so") or std.mem.eql(u8, eff_mode, "hot-so");
-    if (is_linux and is_so) {
-        return std.fmt.allocPrint(allocator, "{s}/lib{s}.so", .{ out_dir, stem });
-    }
-    if (ext.len == 0) {
-        return std.fmt.allocPrint(allocator, "{s}/{s}", .{ out_dir, stem });
-    }
-    return std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ out_dir, stem, ext });
+    return buildAotOutputPathWithEpochAlloc(allocator, out_dir, proj_name, target, aot_mode, 0);
 }
 
 pub fn cacheArtifactExt(target: []const u8, aot_mode: []const u8) []const u8 {

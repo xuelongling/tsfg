@@ -39,8 +39,28 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     lock.dependencyLocks[0].sha256.slice("sha256:".length),
   );
   assert.deepEqual(lock.targets, {
+    "android-arm64": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
+    },
+    "ios-arm64": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
+    },
+    "ios-arm64-sim": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
+    },
+    "linux-aarch64-gnu": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
+    },
     "linux-x86_64-gnu": {
       tools: ["archive-extractor", "cmake", "debian-sysroot", "llvm", "ninja", "node", "pnpm", "zig"],
+    },
+    "macos-arm64": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
     },
     "wasm32-web": {
       crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
@@ -114,6 +134,7 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     ar: "bin/llvm-ar",
     clang: "bin/clang",
     clangxx: "bin/clang++",
+    ld64lld: "bin/ld64.lld",
     lld: "bin/ld.lld",
     objcopy: "bin/llvm-objcopy",
     ranlib: "bin/llvm-ranlib",
@@ -126,6 +147,7 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     ar: "bin/llvm-ar.exe",
     clang: "bin/clang.exe",
     clangcl: "bin/clang-cl.exe",
+    ld64lld: "bin/ld64.lld.exe",
     lld: "bin/lld-link.exe",
     objcopy: "bin/llvm-objcopy.exe",
     pdbutil: "bin/llvm-pdbutil.exe",
@@ -286,6 +308,22 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     closureIdentities[target] = createHash("sha256")
       .update(canonicalize({ dependencyLocks, schemaVersion: lock.schemaVersion, target, tools }))
       .digest("hex");
+  }
+  for (const crossTarget of [
+    "android-arm64",
+    "ios-arm64",
+    "ios-arm64-sim",
+    "linux-aarch64-gnu",
+    "macos-arm64",
+    "wasm32-web",
+  ]) {
+    for (const hostPlatform of ["linux-x86_64-gnu", "windows-x86_64-msvc"]) {
+      assert.match(
+        closureIdentities[`${crossTarget}@${hostPlatform}`] ?? "",
+        /^[0-9a-f]{64}$/,
+        `missing cross-host closure digest for ${crossTarget}@${hostPlatform}`,
+      );
+    }
   }
   for (const [launcher, target] of [["tsfg-build", "linux-x86_64-gnu"], ["tsfg-build.cmd", "windows-x86_64-msvc"]]) {
     const nodeArtifact = lock.tools.node.artifacts.find(({ platform }) => platform === target);

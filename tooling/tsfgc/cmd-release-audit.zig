@@ -169,6 +169,15 @@ pub const Elf64AuditInfo = struct {
     is_elf64: bool = false,
     is_x86_64: bool = false,
     is_aarch64: bool = false,
+    is_android: bool = false,
+    phdr_table_truncated: bool = false,
+    pt_load_count: usize = 0,
+    min_pt_load_align: u64 = 0,
+    max_pt_load_align: u64 = 0,
+    pt_load_power_of_two_ok: bool = true,
+    pt_load_congruence_ok: bool = true,
+    pt_load_bounds_ok: bool = true,
+    all_pt_load_16kb_aligned: bool = false,
     needed: [][]u8 = &.{},
     forbidden: [][]u8 = &.{},
     glibc_violations: [][]u8 = &.{},
@@ -184,9 +193,178 @@ pub const Elf64AuditInfo = struct {
     }
 
     pub fn isOk(self: *const Elf64AuditInfo) bool {
-        return self.is_elf64 and (self.is_x86_64 or self.is_aarch64) and self.forbidden.len == 0 and self.glibc_violations.len == 0;
+        return self.is_elf64 and (self.is_x86_64 or self.is_aarch64) and !self.phdr_table_truncated and self.forbidden.len == 0 and self.glibc_violations.len == 0;
     }
 };
+
+pub const MH_MAGIC_64: u32 = 0xfeedfacf;
+pub const CPU_TYPE_X86_64: u32 = 0x01000007;
+pub const CPU_TYPE_ARM64: u32 = 0x0100000c;
+pub const MH_OBJECT: u32 = 1;
+pub const MH_EXECUTE: u32 = 2;
+pub const MH_DYLIB: u32 = 6;
+pub const LC_LOAD_DYLIB: u32 = 0x0c;
+pub const LC_CODE_SIGNATURE: u32 = 0x1d;
+pub const LC_BUILD_VERSION: u32 = 0x32;
+pub const LC_LOAD_WEAK_DYLIB: u32 = 0x80000018;
+pub const LC_REEXPORT_DYLIB: u32 = 0x8000001f;
+pub const PLATFORM_MACOS: u32 = 1;
+pub const PLATFORM_IOS: u32 = 2;
+pub const PLATFORM_IOSSIMULATOR: u32 = 7;
+pub const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade0cc0;
+
+pub const MachO64AuditInfo = struct {
+    allocator: std.mem.Allocator,
+    is_macho64: bool = false,
+    cputype: u32 = 0,
+    is_arm64: bool = false,
+    is_x86_64: bool = false,
+    filetype: u32 = 0,
+    load_commands_truncated: bool = false,
+    has_code_signature: bool = false,
+    code_signature_count: u32 = 0,
+    code_signature_offset: u32 = 0,
+    code_signature_size: u32 = 0,
+    code_signature_valid_superblob: bool = false,
+    has_build_version: bool = false,
+    platform: u32 = 0,
+    minos_major: u16 = 0,
+    minos_minor: u8 = 0,
+    sdk_major: u16 = 0,
+    sdk_minor: u8 = 0,
+    dylibs: [][]u8 = &.{},
+    forbidden: [][]u8 = &.{},
+
+    pub fn deinit(self: *MachO64AuditInfo) void {
+        for (self.dylibs) |s| self.allocator.free(s);
+        if (self.dylibs.len > 0) self.allocator.free(self.dylibs);
+        for (self.forbidden) |s| self.allocator.free(s);
+        if (self.forbidden.len > 0) self.allocator.free(self.forbidden);
+        self.* = undefined;
+    }
+
+    pub fn platformName(self: *const MachO64AuditInfo) []const u8 {
+        return switch (self.platform) {
+            PLATFORM_MACOS => "macos",
+            PLATFORM_IOS => "ios",
+            PLATFORM_IOSSIMULATOR => "iossimulator",
+            else => "unknown",
+        };
+    }
+
+    pub fn requiresCodeSignature(self: *const MachO64AuditInfo) bool {
+        return self.is_arm64 and (self.filetype == MH_EXECUTE or self.filetype == MH_DYLIB);
+    }
+
+    pub fn isOk(self: *const MachO64AuditInfo) bool {
+        if (!self.is_macho64 or (!self.is_arm64 and !self.is_x86_64)) return false;
+        if (self.load_commands_truncated) return false;
+        if (self.code_signature_count > 1) return false;
+        if (self.forbidden.len != 0) return false;
+        if (self.requiresCodeSignature()) {
+            if (!self.has_code_signature or self.code_signature_count != 1 or self.code_signature_size == 0 or !self.code_signature_valid_superblob) return false;
+        }
+        return true;
+    }
+};
+
+pub fn inspectMachO64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8) !MachO64AuditInfo {
+    var info = MachO64AuditInfo{ .allocator = allocator };
+    if (buf.len < 32) return error.TruncatedMachO;
+    const magic = std.mem.readInt(u32, buf[0..4], .little);
+    if (magic != MH_MAGIC_64) return info;
+
+    info.is_macho64 = true;
+    info.cputype = std.mem.readInt(u32, buf[4..8], .little);
+    info.is_arm64 = info.cputype == CPU_TYPE_ARM64;
+    info.is_x86_64 = info.cputype == CPU_TYPE_X86_64;
+    info.filetype = std.mem.readInt(u32, buf[12..16], .little);
+    const ncmds = std.mem.readInt(u32, buf[16..20], .little);
+    const sizeofcmds = std.mem.readInt(u32, buf[20..24], .little);
+
+    var dylibs: std.ArrayListUnmanaged([]u8) = .empty;
+    var forbidden: std.ArrayListUnmanaged([]u8) = .empty;
+    errdefer {
+        for (dylibs.items) |s| allocator.free(s);
+        dylibs.deinit(allocator);
+        for (forbidden.items) |s| allocator.free(s);
+        forbidden.deinit(allocator);
+    }
+
+    const declared_cmds_end = @as(u64, 32) + @as(u64, sizeofcmds);
+    if (declared_cmds_end > buf.len or ncmds > 4096) {
+        info.load_commands_truncated = true;
+    }
+    const cmds_end: usize = @intCast(@min(@as(u64, buf.len), declared_cmds_end));
+    var off: usize = 32;
+    const cap_cmds: usize = @min(@as(usize, ncmds), 4096);
+    for (0..cap_cmds) |_| {
+        if (off +| 8 > cmds_end) {
+            info.load_commands_truncated = true;
+            break;
+        }
+        const cmd = std.mem.readInt(u32, buf[off..][0..4], .little);
+        const cmdsize = std.mem.readInt(u32, buf[off + 4 ..][0..4], .little);
+        if (cmdsize < 8 or (@as(u64, off) + @as(u64, cmdsize)) > cmds_end) {
+            info.load_commands_truncated = true;
+            break;
+        }
+
+        if (cmd == LC_CODE_SIGNATURE) {
+            info.has_code_signature = true;
+            info.code_signature_count +|= 1;
+            info.code_signature_valid_superblob = false;
+            if (cmdsize < 16) {
+                info.load_commands_truncated = true;
+            } else {
+                const dataoff = std.mem.readInt(u32, buf[off + 8 ..][0..4], .little);
+                const datasize = std.mem.readInt(u32, buf[off + 12 ..][0..4], .little);
+                info.code_signature_offset = dataoff;
+                info.code_signature_size = datasize;
+                const sig_end = @as(u64, dataoff) + @as(u64, datasize);
+                if (datasize >= 4 and sig_end <= buf.len) {
+                    const blob_magic = std.mem.readInt(u32, buf[dataoff..][0..4], .big);
+                    info.code_signature_valid_superblob = (blob_magic == CSMAGIC_EMBEDDED_SIGNATURE);
+                }
+            }
+        } else if (cmd == LC_BUILD_VERSION) {
+            if (cmdsize < 24) {
+                info.load_commands_truncated = true;
+            } else {
+                info.has_build_version = true;
+                info.platform = std.mem.readInt(u32, buf[off + 8 ..][0..4], .little);
+                const minos = std.mem.readInt(u32, buf[off + 12 ..][0..4], .little);
+                const sdk_v = std.mem.readInt(u32, buf[off + 16 ..][0..4], .little);
+                info.minos_major = @intCast((minos >> 16) & 0xffff);
+                info.minos_minor = @intCast((minos >> 8) & 0xff);
+                info.sdk_major = @intCast((sdk_v >> 16) & 0xffff);
+                info.sdk_minor = @intCast((sdk_v >> 8) & 0xff);
+            }
+        } else if (cmd == LC_LOAD_DYLIB or cmd == LC_LOAD_WEAK_DYLIB or cmd == LC_REEXPORT_DYLIB) {
+            if (cmdsize < 24) {
+                info.load_commands_truncated = true;
+            } else {
+                const name_off = std.mem.readInt(u32, buf[off + 8 ..][0..4], .little);
+                if (name_off < cmdsize) {
+                    const lib = readCString(buf, off +| name_off, off +| cmdsize);
+                    if (lib.len > 0) {
+                        try appendUniqueStr(allocator, &dylibs, lib);
+                        if (isForbiddenRuntimeDep(lib)) {
+                            try appendUniqueStr(allocator, &forbidden, lib);
+                        }
+                    }
+                } else {
+                    info.load_commands_truncated = true;
+                }
+            }
+        }
+        off += cmdsize;
+    }
+
+    info.dylibs = try dylibs.toOwnedSlice(allocator);
+    info.forbidden = try forbidden.toOwnedSlice(allocator);
+    return info;
+}
 
 pub fn compareGlibcVersions(a: []const u8, b: []const u8) i32 {
     const sa = if (std.mem.startsWith(u8, a, "GLIBC_")) a[6..] else a;
@@ -210,8 +388,10 @@ fn appendUniqueStr(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([
     try list.append(allocator, try allocator.dupe(u8, val));
 }
 
-/// Pure Zig ELF64 binary parser inspecting `DT_NEEDED` and `.gnu.version_r` (`SHT_GNU_verneed`)
-/// for forbidden dependencies and GLIBC version ceiling compliance.
+/// Pure Zig ELF64 binary parser inspecting program headers (`PT_LOAD` 16 KB alignment,
+/// power-of-2, Android 15 `p_offset % 16KB == p_vaddr % 16KB` congruence, and segment bounds),
+/// `DT_NEEDED`, and `.gnu.version_r` (`SHT_GNU_verneed`) for forbidden dependencies
+/// and GLIBC version ceiling compliance.
 pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max_glibc: []const u8) !Elf64AuditInfo {
     var info = Elf64AuditInfo{ .allocator = allocator };
     if (buf.len < 64) return error.TruncatedElf;
@@ -222,9 +402,61 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
     const e_machine = std.mem.readInt(u16, buf[18..20], .little);
     info.is_x86_64 = e_machine == 62;
     info.is_aarch64 = e_machine == 183;
+    const e_phoff = std.mem.readInt(u64, buf[32..40], .little);
     const e_shoff = std.mem.readInt(u64, buf[40..48], .little);
+    const e_phentsize = std.mem.readInt(u16, buf[54..56], .little);
+    const e_phnum = std.mem.readInt(u16, buf[56..58], .little);
     const e_shentsize = std.mem.readInt(u16, buf[58..60], .little);
     const e_shnum = std.mem.readInt(u16, buf[60..62], .little);
+
+    // Inspect ELF64 program headers for PT_LOAD 16 KB (0x4000) page alignment (Android 15+ requirement).
+    if (e_phnum > 0) {
+        if (e_phoff == 0 or e_phentsize < 56 or e_phnum > 4096) {
+            info.phdr_table_truncated = true;
+        } else {
+            const table_bytes = std.math.mul(u64, @as(u64, e_phnum), @as(u64, e_phentsize)) catch std.math.maxInt(u64);
+            const table_end = std.math.add(u64, e_phoff, table_bytes) catch std.math.maxInt(u64);
+            if (table_end > buf.len) {
+                info.phdr_table_truncated = true;
+            } else {
+                var all_16kb = true;
+                for (0..@as(usize, e_phnum)) |i| {
+                    const off: usize = @intCast(e_phoff + (@as(u64, i) * @as(u64, e_phentsize)));
+                    const p_type = std.mem.readInt(u32, buf[off..][0..4], .little);
+                    if (p_type == 1) { // PT_LOAD
+                        const p_offset = std.mem.readInt(u64, buf[off + 8 ..][0..8], .little);
+                        const p_vaddr = std.mem.readInt(u64, buf[off + 16 ..][0..8], .little);
+                        const p_filesz = std.mem.readInt(u64, buf[off + 32 ..][0..8], .little);
+                        const p_align = std.mem.readInt(u64, buf[off + 48 ..][0..8], .little);
+                        if (info.pt_load_count == 0 or p_align < info.min_pt_load_align) {
+                            info.min_pt_load_align = p_align;
+                        }
+                        if (p_align > info.max_pt_load_align) {
+                            info.max_pt_load_align = p_align;
+                        }
+                        const is_pow2_16kb = p_align >= 0x4000 and (p_align & (p_align - 1)) == 0;
+                        const congruent_16kb = (p_offset % 0x4000) == (p_vaddr % 0x4000);
+                        const seg_end = std.math.add(u64, p_offset, p_filesz) catch std.math.maxInt(u64);
+                        const bounds_ok = seg_end <= buf.len;
+                        if (!is_pow2_16kb) {
+                            info.pt_load_power_of_two_ok = false;
+                            all_16kb = false;
+                        }
+                        if (!congruent_16kb) {
+                            info.pt_load_congruence_ok = false;
+                            all_16kb = false;
+                        }
+                        if (!bounds_ok) {
+                            info.pt_load_bounds_ok = false;
+                            all_16kb = false;
+                        }
+                        info.pt_load_count += 1;
+                    }
+                }
+                info.all_pt_load_16kb_aligned = (info.pt_load_count > 0 and all_16kb);
+            }
+        }
+    }
 
     const Sec = struct { sh_type: u32, off: usize, size: usize, link: u32, sh_info: u32 };
     var secs: std.ArrayListUnmanaged(Sec) = .empty;
@@ -273,6 +505,9 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
                     const lib = readCString(buf, str.off +| @as(usize, @intCast(d_val)), str_end);
                     if (lib.len > 0) {
                         try appendUniqueStr(allocator, &needed, lib);
+                        if (std.mem.eql(u8, lib, "liblog.so") or std.mem.eql(u8, lib, "libandroid.so") or std.mem.eql(u8, lib, "libc.so")) {
+                            info.is_android = true;
+                        }
                         if (isForbiddenElfDep(lib)) {
                             try appendUniqueStr(allocator, &forbidden, lib);
                         }
@@ -608,7 +843,8 @@ fn isProductRuntimeBinaryName(name: []const u8) bool {
         std.mem.eql(u8, name, "tsfg-vm.exe") or
         std.mem.eql(u8, name, "tsfg-vm") or
         std.mem.eql(u8, name, "tsfg_runtime.dll") or
-        std.mem.eql(u8, name, "libtsfg_runtime.so");
+        std.mem.eql(u8, name, "libtsfg_runtime.so") or
+        std.mem.eql(u8, name, "libtsfg_runtime.dylib");
 }
 
 fn isForbiddenNodeArtifact(base: []const u8, rel_path: []const u8) bool {
@@ -640,20 +876,38 @@ fn endsWithAsciiIgnoreCase(hay: []const u8, suffix: []const u8) bool {
     return std.ascii.eqlIgnoreCase(hay[hay.len - suffix.len ..], suffix);
 }
 
+fn expectedMachOPlatformTag(raw: []const u8) ?u32 {
+    if (std.mem.eql(u8, raw, "macos")) return PLATFORM_MACOS;
+    if (std.mem.eql(u8, raw, "ios")) return PLATFORM_IOS;
+    if (std.mem.eql(u8, raw, "ios-sim") or std.mem.eql(u8, raw, "iossimulator")) return PLATFORM_IOSSIMULATOR;
+    return null;
+}
+
 fn auditBinaryIsolation(
     allocator: std.mem.Allocator,
     io: std.Io,
     bin_path: []const u8,
     max_glibc: []const u8,
+    require_16kb_align: bool,
+    expect_macho_platform: ?[]const u8,
     violations: *std.ArrayListUnmanaged([]u8),
 ) !bool {
     const raw = try ju.readFileAlloc(allocator, io, bin_path, 128 * 1024 * 1024);
     defer allocator.free(raw);
     if (raw.len >= 4 and raw[0] == 0x7f and raw[1] == 'E' and raw[2] == 'L' and raw[3] == 'F') {
-        var elf = try inspectElf64BytesAlloc(allocator, raw, max_glibc);
+        var elf = inspectElf64BytesAlloc(allocator, raw, max_glibc) catch |err| {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: malformed/truncated ELF64 ({s})", .{ bin_path, @errorName(err) }));
+            return false;
+        };
         defer elf.deinit();
         if (!elf.is_elf64 or (!elf.is_x86_64 and !elf.is_aarch64)) {
             try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: invalid ELF64 (expected x86-64 or aarch64)", .{bin_path}));
+        }
+        if (elf.phdr_table_truncated) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: truncated/malformed ELF64 program header table", .{bin_path}));
+        }
+        if (expect_macho_platform) |exp_str| {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: --expect-macho-platform '{s}' requires Mach-O 64 binary but got ELF64", .{ bin_path, exp_str }));
         }
         for (elf.forbidden) |f| {
             try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: forbidden ELF dependency '{s}'", .{ bin_path, f }));
@@ -661,12 +915,96 @@ fn auditBinaryIsolation(
         for (elf.glibc_violations) |g| {
             try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: GLIBC baseline violation '{s}'", .{ bin_path, g }));
         }
+        if (require_16kb_align) {
+            if (elf.pt_load_count == 0) {
+                try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: Android 16 KB PT_LOAD alignment violation (no PT_LOAD segments present)", .{bin_path}));
+            } else if (!elf.all_pt_load_16kb_aligned) {
+                try violations.append(allocator, try std.fmt.allocPrint(
+                    allocator,
+                    "{s}: Android 16 KB PT_LOAD alignment violation (min p_align=0x{x}, pow2={s}, congruence={s}, bounds={s})",
+                    .{
+                        bin_path,
+                        elf.min_pt_load_align,
+                        if (elf.pt_load_power_of_two_ok) "ok" else "fail",
+                        if (elf.pt_load_congruence_ok) "ok" else "fail",
+                        if (elf.pt_load_bounds_ok) "ok" else "fail",
+                    },
+                ));
+            }
+        } else if (elf.is_android and elf.pt_load_count > 0 and !elf.all_pt_load_16kb_aligned) {
+            try violations.append(allocator, try std.fmt.allocPrint(
+                allocator,
+                "{s}: Android 16 KB PT_LOAD alignment violation (min p_align=0x{x}, pow2={s}, congruence={s}, bounds={s})",
+                .{
+                    bin_path,
+                    elf.min_pt_load_align,
+                    if (elf.pt_load_power_of_two_ok) "ok" else "fail",
+                    if (elf.pt_load_congruence_ok) "ok" else "fail",
+                    if (elf.pt_load_bounds_ok) "ok" else "fail",
+                },
+            ));
+        }
         return elf.is_x86_64;
-    } else if (raw.len >= 0x40 and raw[0] == 'M' and raw[1] == 'Z') {
-        const dlls = try inspectPeImportedDllsAlloc(allocator, raw);
+    } else if (raw.len >= 4 and std.mem.readInt(u32, raw[0..4], .little) == MH_MAGIC_64) {
+        var macho = inspectMachO64BytesAlloc(allocator, raw) catch |err| {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: malformed/truncated Mach-O 64 ({s})", .{ bin_path, @errorName(err) }));
+            return false;
+        };
+        defer macho.deinit();
+        if (require_16kb_align) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: --require-16kb-align requires ELF64 binary but got Mach-O 64", .{bin_path}));
+        }
+        if (!macho.is_macho64 or (!macho.is_arm64 and !macho.is_x86_64)) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: invalid Mach-O 64 (expected arm64 or x86_64)", .{bin_path}));
+        }
+        if (macho.load_commands_truncated) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: truncated/malformed Mach-O 64 load commands", .{bin_path}));
+        }
+        if (macho.code_signature_count > 1) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: duplicate Mach-O LC_CODE_SIGNATURE commands ({d})", .{ bin_path, macho.code_signature_count }));
+        }
+        for (macho.forbidden) |f| {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: forbidden Mach-O dylib dependency '{s}'", .{ bin_path, f }));
+        }
+        if (macho.requiresCodeSignature() and (!macho.has_code_signature or macho.code_signature_count != 1 or macho.code_signature_size == 0 or !macho.code_signature_valid_superblob)) {
+            try violations.append(allocator, try std.fmt.allocPrint(
+                allocator,
+                "{s}: Mach-O ARM64 binary missing valid LC_CODE_SIGNATURE (has={s}, count={d}, size={d}, superblob={s})",
+                .{
+                    bin_path,
+                    if (macho.has_code_signature) "true" else "false",
+                    macho.code_signature_count,
+                    macho.code_signature_size,
+                    if (macho.code_signature_valid_superblob) "true" else "false",
+                },
+            ));
+        }
+        if (expect_macho_platform) |exp_str| {
+            if (expectedMachOPlatformTag(exp_str)) |exp_tag| {
+                if (!macho.has_build_version or macho.platform != exp_tag) {
+                    try violations.append(allocator, try std.fmt.allocPrint(
+                        allocator,
+                        "{s}: Mach-O LC_BUILD_VERSION platform mismatch (got '{s}'/{d}, expected '{s}'/{d})",
+                        .{ bin_path, macho.platformName(), macho.platform, exp_str, exp_tag },
+                    ));
+                }
+            }
+        }
+        return false;
+    } else if (raw.len >= 2 and raw[0] == 'M' and raw[1] == 'Z') {
+        const dlls = inspectPeImportedDllsAlloc(allocator, raw) catch |err| {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: malformed/truncated PE binary ({s})", .{ bin_path, @errorName(err) }));
+            return false;
+        };
         defer {
             for (dlls) |d| allocator.free(d);
             allocator.free(dlls);
+        }
+        if (expect_macho_platform) |exp_str| {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: --expect-macho-platform '{s}' requires Mach-O 64 binary but got PE32+", .{ bin_path, exp_str }));
+        }
+        if (require_16kb_align) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: --require-16kb-align requires ELF64 binary but got PE32+", .{bin_path}));
         }
         for (dlls) |d| {
             if (isForbiddenRuntimeDep(d)) {
@@ -675,6 +1013,11 @@ fn auditBinaryIsolation(
         }
         return true;
     }
+    try violations.append(allocator, try std.fmt.allocPrint(
+        allocator,
+        "{s}: unrecognized or truncated binary format (size={d}; expected ELF64, Mach-O 64, or PE32+)",
+        .{ bin_path, raw.len },
+    ));
     return false;
 }
 
@@ -853,7 +1196,15 @@ pub fn runAuditCommand(
                     }
                     if (isProductRuntimeBinaryName(base)) {
                         const before = violations.items.len;
-                        const is_x86_64_bin = try auditBinaryIsolation(allocator, io, full, opts.max_glibc, &violations);
+                        const is_x86_64_bin = try auditBinaryIsolation(
+                            allocator,
+                            io,
+                            full,
+                            opts.max_glibc,
+                            opts.require_16kb_align,
+                            opts.expect_macho_platform,
+                            &violations,
+                        );
                         audited_bins += 1;
                         if (!opts.skip_isa and is_x86_64_bin) {
                             if (objdump_cached == null) objdump_cached = try sdk.resolveLlvmObjdumpExeAlloc();
@@ -867,10 +1218,10 @@ pub fn runAuditCommand(
                 const required_checks = [_]struct { ok: bool, label: []const u8 }{
                     .{ .ok = has_tsfgc, .label = "tsfgc(.exe)" },
                     .{ .ok = has_frontend, .label = "tsfg-frontend(.exe)" },
-                    .{ .ok = has_core_ir or is_lightweight, .label = "tsfg_core_ir(.dll/.so)" },
+                    .{ .ok = has_core_ir or is_lightweight, .label = "tsfg_core_ir(.dll/.so/.dylib)" },
                     .{ .ok = has_runtime_exe or is_lightweight, .label = "tsfg-runtime(.exe)" },
                     .{ .ok = has_vm_exe or is_lightweight, .label = "tsfg-vm(.exe)" },
-                    .{ .ok = has_runtime_shared or (is_lightweight and has_runtime_static), .label = "tsfg_runtime(.dll/.so/.a/.lib)" },
+                    .{ .ok = has_runtime_shared or (is_lightweight and has_runtime_static), .label = "tsfg_runtime(.dll/.so/.dylib/.a/.lib)" },
                 };
                 for (required_checks) |req| {
                     if (!req.ok) {
@@ -908,7 +1259,7 @@ pub fn runAuditCommand(
         try auditAotToolchainDir(allocator, io, abs_atd, &sdk_res, &violations);
     }
 
-    // 2. Explicit binary PE32+/ELF64 + streaming ISA audit (`--binaries a,b`)
+    // 2. Explicit binary PE32+/ELF64/Mach-O 64 + streaming ISA audit (`--binaries a,b`)
     for (opts.binaries) |bp| {
         const abs_bp = try ju.resolvePathAlloc(allocator, io, bp);
         defer allocator.free(abs_bp);
@@ -916,7 +1267,15 @@ pub fn runAuditCommand(
             try violations.append(allocator, try std.fmt.allocPrint(allocator, "binary not found: {s}", .{abs_bp}));
             continue;
         }
-        const is_x86_64_bin = try auditBinaryIsolation(allocator, io, abs_bp, opts.max_glibc, &violations);
+        const is_x86_64_bin = try auditBinaryIsolation(
+            allocator,
+            io,
+            abs_bp,
+            opts.max_glibc,
+            opts.require_16kb_align,
+            opts.expect_macho_platform,
+            &violations,
+        );
         audited_bins += 1;
 
         if (!opts.skip_isa and is_x86_64_bin) {

@@ -9,7 +9,7 @@
 所有跨仓专项方案、阶段执行单、commit OID 映射与会话接力看板统一维护在 [`plans/`](plans/README.md)：
 
 - **专项总台账与协作规约**：[`plans/README.md`](plans/README.md)
-- **当前活跃专项**：[`2026-12-v1-p2-p3-roadmap`](plans/active/2026-12-v1-p2-p3-roadmap/progress.md)（Linux x64 已全量验收推送，待异构环境补验归档）
+- **当前活跃专项**：[`2026-12-v1-p2-p3-roadmap`](plans/active/2026-12-v1-p2-p3-roadmap/progress.md)（Linux x64 已全量验收推送，待异构环境补验归档）、[`2026-12-arm64-linux-macos-mobile`](plans/active/2026-12-arm64-linux-macos-mobile/progress.md)（Tier 1 `linux-aarch64-gnu` + Tier 2 `macos-arm64` / `android-arm64` / `ios-arm64`，`ECP 2026-0016` / `ADR-0027`）
 - **已归档专项**：[`plans/archive/README.md`](plans/archive/README.md)（含已收口的 [2026-12 代码质量与 Vibecoding 文档治理专项](plans/archive/2026-12-codebase-governance/progress.md)、[2026-12 Jai 工程特性吸收与安全增强专项（S1–S5）](plans/archive/2026-12-jai-enhancements/progress.md)、[2026-12 tsfg 全栈产品演进与认证收口专项（E1–E10）](plans/archive/2026-12-full-product-evolution/progress.md)、[2026-12 原生增量前端、C-ABI 合流与 Zig 主控 CLI 专项（N1–N8，阶段 A+B）](plans/archive/2026-12-zig-cli-frontend-convergence/progress.md) 与 [2026-12 宿主解耦、批次热重载、`.tpak` 线上热更与解释器 PGO / 混合执行专项（`ECP 2026-0013` + `ECP 2026-0014`）](plans/archive/2026-12-live-patching-and-mixed-tier-vm/progress.md)，规格见 [`spec/full-product-evolution.md`](spec/full-product-evolution.md)、[`spec/zig-cli-and-native-frontend-convergence.md`](spec/zig-cli-and-native-frontend-convergence.md) 与 [`spec/live-patching-vm-pgo-and-mixed-tier-execution.md`](spec/live-patching-vm-pgo-and-mixed-tier-execution.md)）
 
 ## 2. 长效架构与工程规范
@@ -17,6 +17,8 @@
 | 文档 | 职责 |
 | :--- | :--- |
 | [`tsfg-architecture.md`](tsfg-architecture.md) | 整体架构方案：语言模型、双内存平面、统一 IR、VM/AOT、热更新与 ECS/GPU 计算模型 |
+| [`tsfg-web-platform.md`](tsfg-web-platform.md) | Web 平台（`wasm32-web`，浏览器与小游戏）Tier 1 架构与三态线程/确定性 `.wasm.br` 实施方案 |
+| [`tsfg-arm64-platforms.md`](tsfg-arm64-platforms.md) | ARM64 多平台架构与实施方案（Tier 1 `linux-aarch64-gnu` + Tier 2 `macos-arm64` / `android-arm64` / `ios-arm64` + `ios-arm64-sim`） |
 | [`r01-language-contract.md`](r01-language-contract.md) | 语言契约与可执行语义规范（Rule ID、Semantic Oracle、Diagnostic/Trap Code） |
 | [`r00-engineering-charter.md`](r00-engineering-charter.md) | 工程章程、仓库拓扑、构建身份、工具链闭包与发布门禁（`eng/ecp-gate.mjs` 校验路径） |
 | [`tsfg-roadmap.md`](tsfg-roadmap.md) | 产品宏观里程碑（W0–W7）与领域责任（R00–R13） |
@@ -26,8 +28,8 @@
 
 ## 3. 架构决策（ADR）与工程变更提案（ECP）
 
-- **ADR（`adr/0001..0025`）**：长期不可逆架构决策，见 [`adr/`](adr/0001-single-first-party-repository.md)，含原生主控 CLI 合流 [`adr/0023-zig-master-cli-and-native-compiler-convergence.md`](adr/0023-zig-master-cli-and-native-compiler-convergence.md)、宿主委托/批次热重载与签名 `.tpak` 线上热更 [`adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md`](adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md)，以及三平面分栈 VM / 字节码 PGO / `vcol_*` 列向量与首版混合执行 [`adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md`](adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md)。纯 Agent 运行基础设施 ADR 归属 `.agents/docs/adr/`。
-- **ECP（`proposals/`）**：工程边界变更提案与审批流程，见 [`proposals/README.md`](proposals/README.md)、[`proposals/template.md`](proposals/template.md)、[`proposals/2026-0011-codebase-governance-and-contract-consolidation.md`](proposals/2026-0011-codebase-governance-and-contract-consolidation.md)、[`proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md`](proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)、宿主委托与 `.tpak` 线上热更提案 [`proposals/2026-0013-host-delegation-batch-hot-reload-and-live-patching.md`](proposals/2026-0013-host-delegation-batch-hot-reload-and-live-patching.md) 及解释器去胖化、字节码 PGO 与首版混合执行提案 [`proposals/2026-0014-vm-unboxing-bytecode-pgo-and-mixed-tier-execution.md`](proposals/2026-0014-vm-unboxing-bytecode-pgo-and-mixed-tier-execution.md)。
+- **ADR（`adr/0001..0027`）**：长期不可逆架构决策，见 [`adr/`](adr/0001-single-first-party-repository.md)，含原生主控 CLI 合流 [`adr/0023-zig-master-cli-and-native-compiler-convergence.md`](adr/0023-zig-master-cli-and-native-compiler-convergence.md)、宿主委托/批次热重载与签名 `.tpak` 线上热更 [`adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md`](adr/0024-host-delegation-batch-reload-and-tpak-live-patching.md)、三平面分栈 VM / 字节码 PGO / `vcol_*` 列向量与首版混合执行 [`adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md`](adr/0025-split-plane-vm-bytecode-pgo-and-mixed-tier-execution.md)、Web 平台（`wasm32-web`）Tier 1 决策 [`adr/0026-wasm32-web-platform.md`](adr/0026-wasm32-web-platform.md) 与 ARM64 多平台决策 [`adr/0027-arm64-linux-macos-mobile-platforms.md`](adr/0027-arm64-linux-macos-mobile-platforms.md)。纯 Agent 运行基础设施 ADR 归属 `.agents/docs/adr/`。
+- **ECP（`proposals/`）**：工程边界变更提案与审批流程，见 [`proposals/README.md`](proposals/README.md)、[`proposals/template.md`](proposals/template.md)、[`proposals/2026-0011-codebase-governance-and-contract-consolidation.md`](proposals/2026-0011-codebase-governance-and-contract-consolidation.md)、[`proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md`](proposals/2026-0012-zig-master-cli-and-native-frontend-convergence.md)、宿主委托与 `.tpak` 线上热更提案 [`proposals/2026-0013-host-delegation-batch-hot-reload-and-live-patching.md`](proposals/2026-0013-host-delegation-batch-hot-reload-and-live-patching.md)、解释器去胖化、字节码 PGO 与首版混合执行提案 [`proposals/2026-0014-vm-unboxing-bytecode-pgo-and-mixed-tier-execution.md`](proposals/2026-0014-vm-unboxing-bytecode-pgo-and-mixed-tier-execution.md)、`wasm32-web` Tier 1 提案 [`proposals/2026-0015-wasm32-web-tier1.md`](proposals/2026-0015-wasm32-web-tier1.md) 及 ARM64 多平台提案 [`proposals/2026-0016-arm64-linux-macos-mobile.md`](proposals/2026-0016-arm64-linux-macos-mobile.md)。
 
 ## 4. 源码准入与开发基线手册
 

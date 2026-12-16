@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: MIT -->
 
-# tsfg.tmeta 1.1.0 (`.tmeta`)
+# tsfg.tmeta 1.3.0 (`.tmeta`)
 
 `tsfg.tmeta` is the unified canonical metadata envelope consumed by the Zig
 Runtime, ECS/Query scheduler, hot-reload controller, ECS schema migrator, and
@@ -39,3 +39,11 @@ developer tooling.
 4. **Hot-Reload Published Call Contracts (`functions`)**: Stable `FunctionId`,
    `signatureHash`, `effectHash` (fixed published upper bound per ADR-0018),
    `captureLayoutHash`, and `staticSchemaHash`. Contains no raw code addresses.
+5. **Multi-Target Function Entry & ISA Kernel Models (`1.2.0` / `1.3.0`)**:
+   - Supports `windows-x86_64-msvc`, `linux-x86_64-gnu`, `wasm32-web`,
+     `linux-aarch64-gnu`, `macos-arm64`, `android-arm64`, `ios-arm64`, and
+     `ios-arm64-sim`.
+   - `aarch64` uses 64-bit `code_pointer` function entries and the single-ISA
+     `arm64_neon` 128-bit NEON kernel model (`_neon` suffix, `cpuidDispatch:
+     false`, `fmaAllowed: false`), mirroring `wasm_simd128` rather than x86-64
+     `_v2`/`_avx2` runtime multi-versioning.

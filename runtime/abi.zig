@@ -186,6 +186,51 @@ pub fn resolveTargetAbiProfile(target_name: []const u8) ?TargetAbiProfile {
             .pointer_bits = 32,
         };
     }
+    if (std.mem.eql(u8, target_name, id.LINUX_ARM64_TARGET)) {
+        return .{
+            .target = id.LINUX_ARM64_TARGET,
+            .triple = id.LINUX_ARM64_TRIPLE,
+            .datalayout = id.ARM64_ELF_DATALAYOUT,
+            .calling_convention = "aapcs64_c",
+            .pointer_bits = 64,
+        };
+    }
+    if (std.mem.eql(u8, target_name, id.ANDROID_ARM64_TARGET)) {
+        return .{
+            .target = id.ANDROID_ARM64_TARGET,
+            .triple = id.ANDROID_ARM64_TRIPLE,
+            .datalayout = id.ARM64_ELF_DATALAYOUT,
+            .calling_convention = "aapcs64_c",
+            .pointer_bits = 64,
+        };
+    }
+    if (std.mem.eql(u8, target_name, id.MACOS_ARM64_TARGET)) {
+        return .{
+            .target = id.MACOS_ARM64_TARGET,
+            .triple = id.MACOS_ARM64_TRIPLE,
+            .datalayout = id.ARM64_MACHO_DATALAYOUT,
+            .calling_convention = "darwin_arm64_c",
+            .pointer_bits = 64,
+        };
+    }
+    if (std.mem.eql(u8, target_name, id.IOS_ARM64_TARGET)) {
+        return .{
+            .target = id.IOS_ARM64_TARGET,
+            .triple = id.IOS_ARM64_TRIPLE,
+            .datalayout = id.ARM64_MACHO_DATALAYOUT,
+            .calling_convention = "darwin_arm64_c",
+            .pointer_bits = 64,
+        };
+    }
+    if (std.mem.eql(u8, target_name, id.IOS_ARM64_SIM_TARGET)) {
+        return .{
+            .target = id.IOS_ARM64_SIM_TARGET,
+            .triple = id.IOS_ARM64_SIM_TRIPLE,
+            .datalayout = id.ARM64_MACHO_DATALAYOUT,
+            .calling_convention = "darwin_arm64_c",
+            .pointer_bits = 64,
+        };
+    }
     return null;
 }
 
@@ -367,4 +412,32 @@ test "abi validator rejects per-function callingConvention mismatch and struct u
     try std.testing.expectEqual(@as(?u32, null), alignForwardCheckedU32(16, 0));
     try std.testing.expectEqual(@as(?u32, null), alignForwardCheckedU32(16, 3));
     try std.testing.expectEqual(@as(?u32, 16), alignForwardCheckedU32(9, 8));
+}
+
+test "abi v1.3.0 target profiles cover linux-aarch64-gnu, android-arm64, macos-arm64, ios-arm64, and ios-arm64-sim" {
+    const linux_arm64 = resolveTargetAbiProfile("linux-aarch64-gnu").?;
+    try std.testing.expectEqualStrings("aapcs64_c", linux_arm64.calling_convention);
+    try std.testing.expectEqualStrings(id.LINUX_ARM64_TRIPLE, linux_arm64.triple);
+    try std.testing.expectEqualStrings(id.ARM64_ELF_DATALAYOUT, linux_arm64.datalayout);
+    try std.testing.expectEqual(@as(u32, 64), linux_arm64.pointer_bits);
+
+    const android_arm64 = resolveTargetAbiProfile("android-arm64").?;
+    try std.testing.expectEqualStrings("aapcs64_c", android_arm64.calling_convention);
+    try std.testing.expectEqualStrings(id.ANDROID_ARM64_TRIPLE, android_arm64.triple);
+    try std.testing.expectEqualStrings(id.ARM64_ELF_DATALAYOUT, android_arm64.datalayout);
+
+    const macos_arm64 = resolveTargetAbiProfile("macos-arm64").?;
+    try std.testing.expectEqualStrings("darwin_arm64_c", macos_arm64.calling_convention);
+    try std.testing.expectEqualStrings(id.MACOS_ARM64_TRIPLE, macos_arm64.triple);
+    try std.testing.expectEqualStrings(id.ARM64_MACHO_DATALAYOUT, macos_arm64.datalayout);
+
+    const ios_arm64 = resolveTargetAbiProfile("ios-arm64").?;
+    try std.testing.expectEqualStrings("darwin_arm64_c", ios_arm64.calling_convention);
+    try std.testing.expectEqualStrings(id.IOS_ARM64_TRIPLE, ios_arm64.triple);
+    try std.testing.expectEqualStrings(id.ARM64_MACHO_DATALAYOUT, ios_arm64.datalayout);
+
+    const ios_sim = resolveTargetAbiProfile("ios-arm64-sim").?;
+    try std.testing.expectEqualStrings("darwin_arm64_c", ios_sim.calling_convention);
+    try std.testing.expectEqualStrings(id.IOS_ARM64_SIM_TRIPLE, ios_sim.triple);
+    try std.testing.expectEqualStrings(id.ARM64_MACHO_DATALAYOUT, ios_sim.datalayout);
 }

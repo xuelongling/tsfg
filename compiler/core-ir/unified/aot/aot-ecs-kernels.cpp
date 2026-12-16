@@ -516,6 +516,8 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
   llvm::LLVMContext &ctx = llvmMod.getContext();
   llvm::MDBuilder mdb(ctx);
   const bool isWasm32 = isWasm32Triple(opts.targetTriple);
+  const bool isAArch64 = isAArch64Triple(opts.targetTriple);
+  const bool singleIsa = isWasm32 || isAArch64;
 
   for (const auto &fn : prog.functions) {
     if (fn.kind != "ecs_system" || !fn.ecsSystem.has_value() || fn.isInterpreted()) continue;
@@ -572,8 +574,9 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     std::string baseSym = opts.staticModulePrefix.empty()
                               ? ("tsfg_sys_" + sanitizeSym(fn.name))
                               : (opts.staticModulePrefix + "sys_" + sanitizeSym(fn.name));
-    std::string primarySym = isWasm32 ? baseSym : (baseSym + "_v2");
-    std::string symAvx2 = isWasm32 ? "" : (baseSym + "_avx2");
+    std::string primarySym =
+        isWasm32 ? baseSym : (isAArch64 ? (baseSym + "_neon") : (baseSym + "_v2"));
+    std::string symAvx2 = singleIsa ? "" : (baseSym + "_avx2");
     if (llvmMod.getFunction(primarySym) || (!symAvx2.empty() && llvmMod.getFunction(symAvx2))) continue;
 
     auto *fnTy = llvm::FunctionType::get(llvm::Type::getInt32Ty(ctx), paramTys, false);
@@ -673,20 +676,27 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       std::string wasmFeatures(kIsaFeaturesWasm32);
       if (opts.wasmAtomics) wasmFeatures += ",+atomics";
       stampStrictIsaAttrs(*primaryFn, kIsaCpuWasm32, wasmFeatures.c_str(), isO0);
-      outKernels.push_back({
-          fn.name,
-          fn.id,
-          baseSym,
-          "",
-          "",
-          primarySym,
-          std::move(colSpecs),
-          std::move(scalarParamTypes),
-          lctx.canTrap,
-          false,
-          false,
-          false,
-      });
+      EcsSoaKernelMeta meta;
+      meta.systemName = fn.name;
+      meta.functionId = fn.id;
+      meta.baseSym = baseSym;
+      meta.symWasmSimd128 = primarySym;
+      meta.columns = std::move(colSpecs);
+      meta.scalarParamTypes = std::move(scalarParamTypes);
+      meta.canTrap = lctx.canTrap;
+      outKernels.push_back(std::move(meta));
+    } else if (isAArch64) {
+      // Single-ISA 128-bit NEON (+neon, strict no-FMA) kernel on aarch64 — zero x86 CPUID dispatch!
+      stampStrictIsaAttrs(*primaryFn, kIsaCpuAArch64, kIsaFeaturesAArch64, isO0);
+      EcsSoaKernelMeta meta;
+      meta.systemName = fn.name;
+      meta.functionId = fn.id;
+      meta.baseSym = baseSym;
+      meta.symNeon = primarySym;
+      meta.columns = std::move(colSpecs);
+      meta.scalarParamTypes = std::move(scalarParamTypes);
+      meta.canTrap = lctx.canTrap;
+      outKernels.push_back(std::move(meta));
     } else {
       llvm::ValueToValueMapTy vmap;
       auto *avx2Fn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage, symAvx2, llvmMod);
@@ -701,20 +711,16 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       stampStrictIsaAttrs(*primaryFn, kIsaCpuBaseline, kIsaFeaturesV2, isO0);
       stampStrictIsaAttrs(*avx2Fn, kIsaCpuBaseline, kIsaFeaturesAvx2, isO0);
 
-      outKernels.push_back({
-          fn.name,
-          fn.id,
-          baseSym,
-          primarySym,
-          symAvx2,
-          "",
-          std::move(colSpecs),
-          std::move(scalarParamTypes),
-          lctx.canTrap,
-          false,
-          false,
-          false,
-      });
+      EcsSoaKernelMeta meta;
+      meta.systemName = fn.name;
+      meta.functionId = fn.id;
+      meta.baseSym = baseSym;
+      meta.symV2 = primarySym;
+      meta.symAvx2 = symAvx2;
+      meta.columns = std::move(colSpecs);
+      meta.scalarParamTypes = std::move(scalarParamTypes);
+      meta.canTrap = lctx.canTrap;
+      outKernels.push_back(std::move(meta));
     }
   }
   return true;

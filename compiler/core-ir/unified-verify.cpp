@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "unified-verify.h"
+#include "c-abi/aot-entry-emit.h"
+#include "unified/aot/aot-loop-simd.h"
 #include "unified/ecs-v2-verify.h"
 #include "unified/spirv/spirv-shared-atomics.h"
 #include "unified/verify-scratch-vec.h"
@@ -459,37 +461,25 @@ constexpr const char *kWasm32VerifyDataLayout =
     "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
 
 void initX86TargetsOnce() {
-  static bool initialized = false;
-  if (!initialized) {
-    LLVMInitializeX86TargetInfo();
-    LLVMInitializeX86Target();
-    LLVMInitializeX86TargetMC();
-    LLVMInitializeX86AsmPrinter();
-    LLVMInitializeX86AsmParser();
-#ifdef TSFG_HAS_LLVM_WASM_TARGET
-    LLVMInitializeWebAssemblyTargetInfo();
-    LLVMInitializeWebAssemblyTarget();
-    LLVMInitializeWebAssemblyTargetMC();
-    LLVMInitializeWebAssemblyAsmPrinter();
-    LLVMInitializeWebAssemblyAsmParser();
-#endif
-    initialized = true;
-  }
+  cabi::ensureLlvmX86TargetsInitialized();
+  cabi::ensureLlvmWebAssemblyTargetsInitialized();
+  cabi::ensureLlvmAArch64TargetsInitialized();
 }
 
 std::string normalizeTriple(llvm::StringRef tripleOrTarget) {
-  if (tripleOrTarget == "wasm32-web" || tripleOrTarget == "wasm32-unknown-unknown" ||
-      tripleOrTarget.starts_with("wasm32")) {
-    return "wasm32-unknown-unknown";
-  }
-  if (tripleOrTarget == "linux-x86_64-gnu" || tripleOrTarget == "x86_64-unknown-linux-gnu") {
-    return "x86_64-unknown-linux-gnu";
-  }
-  return "x86_64-pc-windows-msvc";
+  return cabi::normalizeAotTargetTriple(tripleOrTarget);
 }
 
 std::string targetDisplayName(llvm::StringRef triple) {
   if (triple.starts_with("wasm32")) return "wasm32-web";
+  if (aot::isAArch64Triple(triple)) {
+    if (triple.contains("android")) return "android-arm64";
+    if (triple.contains("ios") && triple.contains("simulator")) return "ios-arm64-sim";
+    if (triple.contains("ios")) return "ios-arm64";
+    if (triple.contains("macosx") || triple.contains("darwin")) return "macos-arm64";
+    if (triple.contains("musl")) return "linux-aarch64-musl";
+    return "linux-aarch64-gnu";
+  }
   if (triple.contains("linux")) return "linux-x86_64-gnu";
   return "windows-x86_64-msvc";
 }
@@ -723,7 +713,7 @@ std::string getTargetDataLayoutString(llvm::StringRef tripleStr) {
   llvm::Triple triple(norm);
   std::string err;
   const auto *target = llvm::TargetRegistry::lookupTarget(triple, err);
-  if (norm.rfind("wasm32", 0) == 0) {
+  if (aot::isWasm32Triple(norm)) {
     if (target) {
       llvm::TargetOptions opts;
       std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
@@ -733,6 +723,17 @@ std::string getTargetDataLayoutString(llvm::StringRef tripleStr) {
       if (tm) return tm->createDataLayout().getStringRepresentation();
     }
     return kWasm32VerifyDataLayout;
+  }
+  if (aot::isAArch64Triple(norm)) {
+    if (target) {
+      llvm::TargetOptions opts;
+      opts.AllowFPOpFusion = llvm::FPOpFusion::Strict;
+      std::unique_ptr<llvm::TargetMachine> tm(target->createTargetMachine(
+          triple, aot::kIsaCpuAArch64, aot::kIsaFeaturesAArch64, opts,
+          llvm::Reloc::PIC_, llvm::CodeModel::Small, llvm::CodeGenOptLevel::None));
+      if (tm) return tm->createDataLayout().getStringRepresentation();
+    }
+    return aot::isMachOTriple(norm) ? aot::kAArch64MachODataLayout : aot::kAArch64ElfDataLayout;
   }
   if (target) {
     llvm::TargetOptions opts;
@@ -901,18 +902,50 @@ bool computeHirAbiReport(const HirProgram &prog, llvm::StringRef tripleIn,
 bool emitHirAbiJson(const HirProgram &prog, llvm::StringRef primaryTriple,
                     llvm::json::Value &outJson, std::string &errorOut) {
   AbiTargetReport winReport, linuxReport, wasmReport;
+  AbiTargetReport linuxArm64Report, macosArm64Report, androidArm64Report;
+  AbiTargetReport iosArm64Report, iosArm64SimReport;
   if (!computeHirAbiReport(prog, "x86_64-pc-windows-msvc", winReport, errorOut)) return false;
   if (!computeHirAbiReport(prog, "x86_64-unknown-linux-gnu", linuxReport, errorOut)) return false;
   if (!computeHirAbiReport(prog, "wasm32-unknown-unknown", wasmReport, errorOut)) return false;
+  if (!computeHirAbiReport(prog, "aarch64-unknown-linux-gnu", linuxArm64Report, errorOut)) return false;
+  if (!computeHirAbiReport(prog, "aarch64-apple-macosx13.0.0", macosArm64Report, errorOut)) return false;
+  if (!computeHirAbiReport(prog, "aarch64-linux-android24", androidArm64Report, errorOut)) return false;
+  if (!computeHirAbiReport(prog, "aarch64-apple-ios16.0", iosArm64Report, errorOut)) return false;
+  if (!computeHirAbiReport(prog, "aarch64-apple-ios16.0-simulator", iosArm64SimReport, errorOut)) return false;
 
   std::string normPrimary = normalizeTriple(primaryTriple);
-  const AbiTargetReport &primary =
-      (normPrimary.rfind("wasm32", 0) == 0)
-          ? wasmReport
-          : ((normPrimary.find("linux") != std::string::npos) ? linuxReport : winReport);
+  AbiTargetReport customPrimary;
+  const AbiTargetReport *primaryPtr = nullptr;
+  if (normPrimary == "x86_64-pc-windows-msvc") primaryPtr = &winReport;
+  else if (normPrimary == "x86_64-unknown-linux-gnu") primaryPtr = &linuxReport;
+  else if (normPrimary == "wasm32-unknown-unknown") primaryPtr = &wasmReport;
+  else if (normPrimary == "aarch64-unknown-linux-gnu") primaryPtr = &linuxArm64Report;
+  else if (normPrimary == "aarch64-apple-macosx13.0.0") primaryPtr = &macosArm64Report;
+  else if (normPrimary == "aarch64-linux-android24") primaryPtr = &androidArm64Report;
+  else if (normPrimary == "aarch64-apple-ios16.0") primaryPtr = &iosArm64Report;
+  else if (normPrimary == "aarch64-apple-ios16.0-simulator") primaryPtr = &iosArm64SimReport;
+  else {
+    if (!computeHirAbiReport(prog, normPrimary, customPrimary, errorOut)) return false;
+    primaryPtr = &customPrimary;
+  }
+  const AbiTargetReport &primary = *primaryPtr;
 
   llvm::json::Array primaryTypes;
   for (const auto &t : primary.types) primaryTypes.push_back(abiLayoutToJson(t));
+
+  llvm::json::Object targetsObj{
+      {"x86_64-pc-windows-msvc", targetReportToJson(winReport)},
+      {"x86_64-unknown-linux-gnu", targetReportToJson(linuxReport)},
+      {"wasm32-unknown-unknown", targetReportToJson(wasmReport)},
+      {"aarch64-unknown-linux-gnu", targetReportToJson(linuxArm64Report)},
+      {"aarch64-apple-macosx13.0.0", targetReportToJson(macosArm64Report)},
+      {"aarch64-linux-android24", targetReportToJson(androidArm64Report)},
+      {"aarch64-apple-ios16.0", targetReportToJson(iosArm64Report)},
+      {"aarch64-apple-ios16.0-simulator", targetReportToJson(iosArm64SimReport)},
+  };
+  if (primaryPtr == &customPrimary) {
+    targetsObj[normPrimary] = targetReportToJson(customPrimary);
+  }
 
   outJson = llvm::json::Object{
       {"family", "tsfg.unified-abi-layout"},
@@ -924,11 +957,7 @@ bool emitHirAbiJson(const HirProgram &prog, llvm::StringRef primaryTriple,
       {"pointerBits", static_cast<int64_t>(primary.pointerBits)},
       {"abiHash", primary.abiHash},
       {"types", std::move(primaryTypes)},
-      {"targets", llvm::json::Object{
-                      {"x86_64-pc-windows-msvc", targetReportToJson(winReport)},
-                      {"x86_64-unknown-linux-gnu", targetReportToJson(linuxReport)},
-                      {"wasm32-unknown-unknown", targetReportToJson(wasmReport)},
-                  }},
+      {"targets", std::move(targetsObj)},
   };
   return true;
 }

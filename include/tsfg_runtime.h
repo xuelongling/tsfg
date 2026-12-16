@@ -61,9 +61,10 @@ enum TsfgTrapCode {
     TSFG_TRAP_NARROW          = 11,
     TSFG_TRAP_OOM             = 12,
     TSFG_TRAP_INVALID_HANDLE  = 13,
-    TSFG_TRAP_REMAINDER_ZERO  = 14,
-    TSFG_TRAP_SHIFT_COUNT     = 15,
-    TSFG_TRAP_INVALID_UTF8    = 16
+    TSFG_TRAP_REMAINDER_ZERO    = 14,
+    TSFG_TRAP_SHIFT_COUNT       = 15,
+    TSFG_TRAP_INVALID_UTF8      = 16,
+    TSFG_TRAP_CAPABILITY_DENIED = 17
 };
 
 typedef struct TsfgEngineOpaque* TsfgEngineHandle;
@@ -361,6 +362,10 @@ struct TsfgHostApi;
 /* Engine Lifecycle & Module Evaluation                                      */
 /* ========================================================================= */
 uint32_t tsfg_runtime_abi_version(void);
+/* Returns 1 if dynamic native library loading (dlopen/LoadLibrary) is permitted on this target,
+ * or 0 on zero-JIT / sandboxed platforms (iOS, iOS Simulator, WebAssembly) where hosts MUST use
+ * tsfg_engine_load_static_hot_module_ex + .tbc / signed .tpak live patching. */
+uint32_t tsfg_runtime_dynamic_native_code_allowed(void);
 const struct TsfgHostApi* tsfg_runtime_get_host_api(void);
 TsfgEngineHandle tsfg_engine_create(size_t max_heap_bytes, size_t arena_bytes, uint32_t worker_threads);
 TsfgEngineHandle tsfg_engine_create_with_allocator(
@@ -487,6 +492,8 @@ typedef struct TsfgStaticHotModuleBind {
     void*                       (*aot_get_fn)(uint32_t fn_idx); /* optional: tsfg_static_module_<slug>_get_fn */
 } TsfgStaticHotModuleBind;
 
+/* Dynamic hot-library loading (fails closed returning NULL + TSFG_TRAP_CAPABILITY_DENIED on iOS/Wasm;
+ * use tsfg_engine_load_static_hot_module_ex + .tbc / signed .tpak on restricted platforms). */
 TsfgModuleHandle tsfg_engine_load_hot_library(
     TsfgEngineHandle engine,
     const char* path

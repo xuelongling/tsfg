@@ -145,11 +145,22 @@ R00 在当前 Windows 宿主直接运行，记录真实 OS/build、CPU 和 SDK�
 |---|---|---|---|
 | `windows-x86_64-msvc` | Windows 11 24H2；Windows SDK 26100 ABI | `x86-64-v2` | `debug`, `release` |
 | `linux-x86_64-gnu` | Debian 12/glibc 2.36；Linux kernel 6.1 ABI | `x86-64-v2` | `debug`, `release` |
+| `linux-aarch64-gnu` | Debian 12 `arm64`/glibc 2.36；Linux kernel 6.1 ABI | `ARMv8.0-A + NEON`（`generic`, `+neon`, 无 FMA） | `debug`, `release` |
 | `wasm32-web` | Chromium >= 113；Firefox >= 115 ESR；Safari 与 iOS/iPadOS >= 16.4；支持 `simd128` 与 `.wasm.br` 的微信/抖音小游戏基础库 | `wasm32` + `simd128`（严格模式禁用 `relaxed-simd`） | `debug`, `release`（`--web-threading auto\|single\|shared`） |
 
-Windows 10、macOS ARM64、其他 CPU 与控制台不属当前完成承诺。Windows 的一个实际 GPU 后端在 R11 选择并于 W5 完成；多设备支持另作 R13 认证。Linux/WSL 结果只证明实际测到的环境，WSL1 不替代独立 Linux kernel/netns 认证。
+依据 [ECP 2026-0016](proposals/2026-0016-arm64-linux-macos-mobile.md) 与 [ADR-0027](adr/0027-arm64-linux-macos-mobile-platforms.md)，以下 64 位 ARM 平台登记为 **Tier 2 目标认证（Target-Certified）基线**（PR 执行跨宿主交叉构建与二进制/ABI 静态审计，发版前完成实机/macOS smoke 认证）：
+
+| Target ID | 最低运行基线 | CPU / ISA & ABI | 形态与合规约束 |
+|---|---|---|---|
+| `macos-arm64` | macOS 13.0 (Ventura)+；Apple Silicon (M1–M4) | `ARMv8.0-A + NEON`（无 FMA）；`darwin_arm64_c` | `static-obj`, `hot-dylib`（`ld64.lld` 强制 `LC_CODE_SIGNATURE` ad-hoc 签名与递增纪元热重载）；提供原生 `macos-arm64` 宿主 SDK |
+| `android-arm64` | Android API 24+（Android 7.0 `arm64-v8a`）；兼容 Android 15+ 16 KB 页大小 | `ARMv8.0-A + NEON`（无 FMA）；`aapcs64_c` | `static-obj`, `hot-so`（强制 `-z max-page-size=16384 -z common-page-size=16384`，`PT_LOAD` `0x4000`）；不托管移动端编译器 |
+| `ios-arm64` / `ios-arm64-sim` | iOS / iPadOS 16.0+ 真机（`IOS=2`）与 Apple Silicon 模拟器（`IOSSIMULATOR=7`） | `ARMv8.0-A + NEON`（无 FMA）；`darwin_arm64_c` | 仅 `static-obj` + Ed25519 签名 `.tpak`（零 JIT / 零 `dlopen`，运行期返回 `CapabilityDenied`）；交付零符号链接 `TsfgRuntime.xcframework` |
+
+Windows 10、32 位 ARM（`armeabi-v7a` / 32 位 iOS）、其他 CPU 与控制台不属当前完成承诺。Windows 的一个实际 GPU 后端在 R11 选择并于 W5 完成；多设备支持另作 R13 认证。Linux/WSL 结果只证明实际测到的环境，WSL1 不替代独立 Linux kernel/netns 认证。
 
 依据 [ECP 2026-0015](proposals/2026-0015-wasm32-web-tier1.md) 与 [ADR-0026](adr/0026-wasm32-web-platform.md)，`wasm32-web` 仅交付运行期与编译产物（编译器保持运行于桌面/CI 构建宿主），直接复用已锁定的 Zig `0.16.0`（`wasm32-freestanding`）、LLVM `22.1.6`（`clang`/`wasm-ld`/`llvm-objcopy`）与 Node.js `24.20.0` 跨宿主构建，禁止引入 Emscripten、WasmGC 托管引用平面或 JS 业务转译。`--web-threading`（默认 `auto`，可选 `single` / `shared`）进入 `wasm32-web` 的 `Build Identity`；外置 `.wasm.debug` 与按固定 RFC 7932 参数（`MODE_GENERIC`、`LGWIN=22`、`LGBLOCK=0`、`QUALITY=11/4`、`SIZE_HINT` 精确等于净载荷字节长）经锁定 Node 24 生成的 `.wasm.br` 一并纳入 `Reproducibility Set`。
+
+依据 [ECP 2026-0016](proposals/2026-0016-arm64-linux-macos-mobile.md) 与 [ADR-0027](adr/0027-arm64-linux-macos-mobile-platforms.md)，全部五个 ARM64 目标复用已锁定的 Zig `0.16.0` 与 LLVM `22.1.6`（`libLLVMAArch64*`、`ld.lld`、`ld64.lld`、`llvm-objcopy`），采用单层 128-bit NEON（`IsaTier.arm64_neon`、严禁 FMA、零 SVE/LSE 硬门槛）并区分 `aapcs64_c`（ELF64）与 `darwin_arm64_c`（Mach-O 64）调用约定，在不引入外部交叉 GCC 且保持既有 `linux-x86_64-gnu`/`windows-x86_64-msvc` 工具链闭包摘要不变的前提下完成跨宿主构建与原生 `linux-arm64`/`macos-arm64` 宿主 SDK 打包。
 
 AVX、AVX2、AVX-512 等必须使用运行时检测和多版本分派；禁止 `-march=native`。
 

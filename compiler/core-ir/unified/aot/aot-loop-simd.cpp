@@ -958,6 +958,9 @@ void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod
     if (!k.symWasmSimd128.empty()) {
       if (auto *f = llvmMod.getFunction(k.symWasmSimd128); f && !f->isDeclaration()) report.noaliasAnnotatedFns++;
     }
+    if (!k.symNeon.empty()) {
+      if (auto *f = llvmMod.getFunction(k.symNeon); f && !f->isDeclaration()) report.noaliasAnnotatedFns++;
+    }
   }
 
   const std::string fnSymPrefix =
@@ -1008,6 +1011,12 @@ bool auditStrictIeee754Module(const llvm::Module &llvmMod, std::string &errorOut
                  f.getName().str() + "'";
       return false;
     }
+    if (f.hasFnAttribute("fp-contract") &&
+        f.getFnAttribute("fp-contract").getValueAsString() != "off") {
+      errorOut = "[e3-strict-fp-violation] forbidden fp-contract mode emitted in function '" +
+                 f.getName().str() + "'";
+      return false;
+    }
     for (const auto &bb : f) {
       for (const auto &inst : bb) {
         if (const auto *ci = llvm::dyn_cast<llvm::CallBase>(&inst)) {
@@ -1018,8 +1027,15 @@ bool auditStrictIeee754Module(const llvm::Module &llvmMod, std::string &errorOut
                          f.getName().str() + "'";
               return false;
             }
-            if (callee->getName().starts_with("llvm.wasm.") &&
-                callee->getName().contains("relaxed")) {
+            llvm::StringRef cname = callee->getName();
+            if (cname.starts_with("llvm.aarch64.") &&
+                (cname.contains("fma") || cname.contains("fms") ||
+                 cname.contains("fmla") || cname.contains("fmls"))) {
+              errorOut = "[e3-strict-fp-violation] forbidden AArch64 FMA/FMS intrinsic '" +
+                         cname.str() + "' emitted in function '" + f.getName().str() + "'";
+              return false;
+            }
+            if (cname.starts_with("llvm.wasm.") && cname.contains("relaxed")) {
               errorOut = "[e3-strict-fp-violation] forbidden wasm relaxed-simd intrinsic emitted in function '" +
                          f.getName().str() + "'";
               return false;
@@ -1165,6 +1181,11 @@ bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm
     if (!k.symWasmSimd128.empty()) {
       if (auto *fw = llvmMod.getFunction(k.symWasmSimd128)) {
         k.vectorizedWasmSimd128 = functionHasVectorInstructions(*fw);
+      }
+    }
+    if (!k.symNeon.empty()) {
+      if (auto *fn = llvmMod.getFunction(k.symNeon)) {
+        k.vectorizedNeon = functionHasVectorInstructions(*fn);
       }
     }
   }

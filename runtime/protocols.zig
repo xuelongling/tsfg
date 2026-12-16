@@ -7,6 +7,7 @@
 //!   - tsfg.compiler-service (v1 — versioned RPC request/response)
 const std = @import("std");
 const id = @import("identity.zig");
+const abi = @import("abi.zig");
 
 pub const ProtocolError = id.EnvelopeError || error{
     InvalidDigest,
@@ -49,34 +50,13 @@ pub const TargetInfo = struct {
 };
 
 fn validateTarget(t: TargetInfo) ProtocolError!void {
-    if (std.mem.eql(u8, t.target, id.WINDOWS_X64_TARGET)) {
-        if (!std.mem.eql(u8, t.triple, id.WINDOWS_X64_TRIPLE) or
-            !std.mem.eql(u8, t.llvmDataLayout, id.WINDOWS_X64_DATALAYOUT) or
-            t.pointerBits != 64)
-        {
-            return error.WrongTarget;
-        }
-        return;
+    const prof = abi.resolveTargetAbiProfile(t.target) orelse return error.WrongTarget;
+    if (!std.mem.eql(u8, t.triple, prof.triple) or
+        !std.mem.eql(u8, t.llvmDataLayout, prof.datalayout) or
+        t.pointerBits != prof.pointer_bits)
+    {
+        return error.WrongTarget;
     }
-    if (std.mem.eql(u8, t.target, id.LINUX_X64_TARGET)) {
-        if (!std.mem.eql(u8, t.triple, id.LINUX_X64_TRIPLE) or
-            !std.mem.eql(u8, t.llvmDataLayout, id.LINUX_X64_DATALAYOUT) or
-            t.pointerBits != 64)
-        {
-            return error.WrongTarget;
-        }
-        return;
-    }
-    if (std.mem.eql(u8, t.target, id.WASM32_WEB_TARGET)) {
-        if (!std.mem.eql(u8, t.triple, id.WASM32_WEB_TRIPLE) or
-            !std.mem.eql(u8, t.llvmDataLayout, id.WASM32_WEB_DATALAYOUT) or
-            t.pointerBits != 32)
-        {
-            return error.WrongTarget;
-        }
-        return;
-    }
-    return error.WrongTarget;
 }
 
 // ============================================================================
@@ -242,7 +222,9 @@ pub const VALID_ARTIFACT_FORMATS = [_][]const u8{
     "coff-dll",
     "coff-obj",
     "elf-so",
+    "elf-static-obj",
     "macho-dylib",
+    "macho-static-obj",
     "wasm-dylink",
     "wasm-module",
 };
@@ -251,6 +233,7 @@ pub const VALID_TIER_ADAPTERS = [_][]const u8{
     "aot_to_vm_thunk",
     "direct_c_abi",
     "vm_trampoline",
+    "wasm_table_slot",
 };
 
 pub const VALID_SERVICE_OPERATIONS = [_][]const u8{
@@ -275,6 +258,44 @@ fn inAllowList(list: []const []const u8, val: []const u8) bool {
     return false;
 }
 
+fn isValidFormatForTarget(target_name: []const u8, fmt: []const u8) bool {
+    if (std.mem.eql(u8, target_name, id.WASM32_WEB_TARGET)) {
+        return std.mem.eql(u8, fmt, "wasm-dylink") or std.mem.eql(u8, fmt, "wasm-module");
+    }
+    if (std.mem.eql(u8, target_name, id.IOS_ARM64_TARGET) or
+        std.mem.eql(u8, target_name, id.IOS_ARM64_SIM_TARGET))
+    {
+        return std.mem.eql(u8, fmt, "macho-static-obj");
+    }
+    if (std.mem.eql(u8, target_name, id.MACOS_ARM64_TARGET)) {
+        return std.mem.eql(u8, fmt, "macho-dylib") or std.mem.eql(u8, fmt, "macho-static-obj");
+    }
+    if (std.mem.eql(u8, target_name, id.LINUX_ARM64_TARGET) or
+        std.mem.eql(u8, target_name, id.ANDROID_ARM64_TARGET))
+    {
+        return std.mem.eql(u8, fmt, "elf-so") or std.mem.eql(u8, fmt, "elf-static-obj");
+    }
+    return !std.mem.eql(u8, fmt, "wasm-dylink") and !std.mem.eql(u8, fmt, "wasm-module");
+}
+
+fn isValidCallConvForTarget(target_name: []const u8, cc: []const u8) bool {
+    if (std.mem.eql(u8, target_name, id.WASM32_WEB_TARGET)) {
+        return std.mem.eql(u8, cc, "wasm32_c");
+    }
+    if (std.mem.eql(u8, target_name, id.LINUX_ARM64_TARGET) or
+        std.mem.eql(u8, target_name, id.ANDROID_ARM64_TARGET))
+    {
+        return std.mem.eql(u8, cc, "aapcs64_c");
+    }
+    if (std.mem.eql(u8, target_name, id.MACOS_ARM64_TARGET) or
+        std.mem.eql(u8, target_name, id.IOS_ARM64_TARGET) or
+        std.mem.eql(u8, target_name, id.IOS_ARM64_SIM_TARGET))
+    {
+        return std.mem.eql(u8, cc, "darwin_arm64_c");
+    }
+    return std.mem.eql(u8, cc, "win64_c") or std.mem.eql(u8, cc, "sysv_c");
+}
+
 pub fn validateNativePatch(allocator: std.mem.Allocator, bytes: []const u8, live: ?LiveModuleState) ProtocolError!void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
@@ -293,10 +314,7 @@ pub fn validateNativePatch(allocator: std.mem.Allocator, bytes: []const u8, live
     if (!inAllowList(&VALID_ARTIFACT_FORMATS, p.artifact.format)) {
         return error.InvalidArtifactFormat;
     }
-    const is_wasm_target = std.mem.eql(u8, p.target.target, id.WASM32_WEB_TARGET);
-    const is_wasm_format = std.mem.eql(u8, p.artifact.format, "wasm-dylink") or
-        std.mem.eql(u8, p.artifact.format, "wasm-module");
-    if (is_wasm_target != is_wasm_format) {
+    if (!isValidFormatForTarget(p.target.target, p.artifact.format)) {
         return error.InvalidArtifactFormat;
     }
     if (!id.isValidDigest(p.abiHash) or !id.isValidDigest(p.staticSchemaHash) or !id.isValidDigest(p.artifact.sha256)) {
@@ -308,13 +326,8 @@ pub fn validateNativePatch(allocator: std.mem.Allocator, bytes: []const u8, live
         if (!inAllowList(&VALID_TIER_ADAPTERS, f.tierAdapter)) {
             return error.InvalidTierAdapter;
         }
-        const is_wasm_cc = std.mem.eql(u8, f.abiCallConv, "wasm32_c");
-        if (is_wasm_target) {
-            if (!is_wasm_cc) return error.UnsupportedCallingConvention;
-        } else {
-            if (!std.mem.eql(u8, f.abiCallConv, "win64_c") and !std.mem.eql(u8, f.abiCallConv, "sysv_c")) {
-                return error.UnsupportedCallingConvention;
-            }
+        if (!isValidCallConvForTarget(p.target.target, f.abiCallConv)) {
+            return error.UnsupportedCallingConvention;
         }
         if (!id.isValidDigest(f.functionId) or !id.isValidDigest(f.signatureHash) or
             !id.isValidDigest(f.effectHash) or !id.isValidDigest(f.captureLayoutHash))
@@ -458,11 +471,13 @@ pub fn validateCompilerServiceMessage(
     }
 }
 
-test "protocols v1.2.0 allow-lists accept elf-so, macho-dylib, wasm-module, wasm-dylink, aot_to_vm_thunk, and all 12 compiler-service ops" {
+test "protocols v1.3.0 allow-lists accept ARM64 targets, static-obj formats, wasm_table_slot, and all 12 compiler-service ops" {
     try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "coff-dll"));
     try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "coff-obj"));
     try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "elf-so"));
+    try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "elf-static-obj"));
     try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "macho-dylib"));
+    try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "macho-static-obj"));
     try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "wasm-module"));
     try std.testing.expect(inAllowList(&VALID_ARTIFACT_FORMATS, "wasm-dylink"));
     try std.testing.expect(!inAllowList(&VALID_ARTIFACT_FORMATS, "wasm-mod"));
@@ -472,6 +487,36 @@ test "protocols v1.2.0 allow-lists accept elf-so, macho-dylib, wasm-module, wasm
         .triple = id.WASM32_WEB_TRIPLE,
         .llvmDataLayout = id.WASM32_WEB_DATALAYOUT,
         .pointerBits = 32,
+    });
+    try validateTarget(.{
+        .target = id.LINUX_ARM64_TARGET,
+        .triple = id.LINUX_ARM64_TRIPLE,
+        .llvmDataLayout = id.ARM64_ELF_DATALAYOUT,
+        .pointerBits = 64,
+    });
+    try validateTarget(.{
+        .target = id.ANDROID_ARM64_TARGET,
+        .triple = id.ANDROID_ARM64_TRIPLE,
+        .llvmDataLayout = id.ARM64_ELF_DATALAYOUT,
+        .pointerBits = 64,
+    });
+    try validateTarget(.{
+        .target = id.MACOS_ARM64_TARGET,
+        .triple = id.MACOS_ARM64_TRIPLE,
+        .llvmDataLayout = id.ARM64_MACHO_DATALAYOUT,
+        .pointerBits = 64,
+    });
+    try validateTarget(.{
+        .target = id.IOS_ARM64_TARGET,
+        .triple = id.IOS_ARM64_TRIPLE,
+        .llvmDataLayout = id.ARM64_MACHO_DATALAYOUT,
+        .pointerBits = 64,
+    });
+    try validateTarget(.{
+        .target = id.IOS_ARM64_SIM_TARGET,
+        .triple = id.IOS_ARM64_SIM_TRIPLE,
+        .llvmDataLayout = id.ARM64_MACHO_DATALAYOUT,
+        .pointerBits = 64,
     });
     try std.testing.expectError(error.WrongTarget, validateTarget(.{
         .target = id.WASM32_WEB_TARGET,
@@ -483,6 +528,7 @@ test "protocols v1.2.0 allow-lists accept elf-so, macho-dylib, wasm-module, wasm
     try std.testing.expect(inAllowList(&VALID_TIER_ADAPTERS, "direct_c_abi"));
     try std.testing.expect(inAllowList(&VALID_TIER_ADAPTERS, "vm_trampoline"));
     try std.testing.expect(inAllowList(&VALID_TIER_ADAPTERS, "aot_to_vm_thunk"));
+    try std.testing.expect(inAllowList(&VALID_TIER_ADAPTERS, "wasm_table_slot"));
     try std.testing.expect(!inAllowList(&VALID_TIER_ADAPTERS, "unknown_adapter"));
 
     try std.testing.expectEqual(@as(usize, 12), VALID_SERVICE_OPERATIONS.len);
@@ -490,6 +536,17 @@ test "protocols v1.2.0 allow-lists accept elf-so, macho-dylib, wasm-module, wasm
         try std.testing.expect(inAllowList(&VALID_SERVICE_OPERATIONS, op));
     }
     try std.testing.expect(!inAllowList(&VALID_SERVICE_OPERATIONS, "drop_database"));
+
+    // iOS strictly permits macho-static-obj only (never macho-dylib)
+    try std.testing.expect(isValidFormatForTarget(id.IOS_ARM64_TARGET, "macho-static-obj"));
+    try std.testing.expect(!isValidFormatForTarget(id.IOS_ARM64_TARGET, "macho-dylib"));
+    try std.testing.expect(isValidFormatForTarget(id.IOS_ARM64_SIM_TARGET, "macho-static-obj"));
+    try std.testing.expect(!isValidFormatForTarget(id.IOS_ARM64_SIM_TARGET, "macho-dylib"));
+    try std.testing.expect(isValidFormatForTarget(id.MACOS_ARM64_TARGET, "macho-dylib"));
+    try std.testing.expect(isValidCallConvForTarget(id.LINUX_ARM64_TARGET, "aapcs64_c"));
+    try std.testing.expect(!isValidCallConvForTarget(id.LINUX_ARM64_TARGET, "darwin_arm64_c"));
+    try std.testing.expect(isValidCallConvForTarget(id.IOS_ARM64_TARGET, "darwin_arm64_c"));
+    try std.testing.expect(!isValidCallConvForTarget(id.IOS_ARM64_TARGET, "aapcs64_c"));
 }
 
 test "validateNativePatch enforces wasm32-web format/callconv cross-checks and full pointer-width slot bounds" {
@@ -541,4 +598,21 @@ test "validateNativePatch enforces wasm32-web format/callconv cross-checks and f
     const bad_slot_env = try buildEnvelope(alloc, bad_slot_p);
     defer alloc.free(bad_slot_env);
     try std.testing.expectError(error.InvalidRootSlot, validateNativePatch(alloc, bad_slot_env, null));
+
+    // 5. ios-arm64 with macho-static-obj + darwin_arm64_c passes, while macho-dylib fails closed
+    const ios_ok_p = try std.fmt.allocPrint(
+        alloc,
+        "{{\"abiHash\":\"{s}\",\"artifact\":{{\"byteSize\":64,\"format\":\"macho-static-obj\",\"sha256\":\"{s}\"}},\"codeVersion\":1,\"epoch\":1,\"forbidDataMigration\":true,\"functions\":[{{\"abiCallConv\":\"darwin_arm64_c\",\"captureLayoutHash\":\"{s}\",\"effectHash\":\"{s}\",\"entrySymbol\":\"f\",\"functionId\":\"{s}\",\"signatureHash\":\"{s}\",\"stackMap\":[{{\"frameSize\":16,\"pcOffset\":0,\"roots\":[{{\"kind\":\"live_ref\",\"slotOffset\":8,\"tagOffset\":-1}}]}}],\"tierAdapter\":\"direct_c_abi\"}}],\"moduleId\":\"{s}\",\"patchId\":\"{s}\",\"staticSchemaHash\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"ios-arm64\",\"triple\":\"aarch64-apple-ios16.0\"}}}}",
+        .{ d, d, d, d, d, d, d, d, d, id.ARM64_MACHO_DATALAYOUT },
+    );
+    defer alloc.free(ios_ok_p);
+    const ios_ok_env = try buildEnvelope(alloc, ios_ok_p);
+    defer alloc.free(ios_ok_env);
+    try validateNativePatch(alloc, ios_ok_env, null);
+
+    const ios_bad_p = try std.mem.replaceOwned(u8, alloc, ios_ok_p, "\"macho-static-obj\"", "\"macho-dylib\"");
+    defer alloc.free(ios_bad_p);
+    const ios_bad_env = try buildEnvelope(alloc, ios_bad_p);
+    defer alloc.free(ios_bad_env);
+    try std.testing.expectError(error.InvalidArtifactFormat, validateNativePatch(alloc, ios_bad_env, null));
 }

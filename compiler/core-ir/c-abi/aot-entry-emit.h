@@ -33,8 +33,17 @@ void ensureLlvmX86TargetsInitialized();
 // when built with `TSFG_HAS_LLVM_WASM_TARGET` (no-op on x86-only SDK builds).
 void ensureLlvmWebAssemblyTargetsInitialized();
 
-// Emit native COFF `.obj` (Windows x64), ELF64 `.o` (Linux x86_64), or Wasm32 `.o` entry/shim object bytes
-// directly through LLVM IRBuilder + TargetMachine (zero C compiler subprocess or headers).
+// Ensure LLVM AArch64 TargetInfo/Target/TargetMC/AsmPrinter/AsmParser are initialized once safely
+// when built with `TSFG_HAS_LLVM_AARCH64_TARGET` (no-op on builds without AArch64 backend).
+void ensureLlvmAArch64TargetsInitialized();
+
+// Normalize CLI/C-ABI target names and triples (x86_64, wasm32, and all AArch64 Linux/macOS/Android/iOS
+// targets) to canonical LLVM target triples while preserving explicit OS/API version suffixes.
+std::string normalizeAotTargetTriple(llvm::StringRef raw);
+
+// Emit native COFF `.obj` (Windows x64), ELF64 `.o` (Linux x86_64/AArch64, Android ARM64),
+// Mach-O 64 `.o` (macOS/iOS ARM64), or Wasm32 `.o` entry/shim object bytes directly through
+// LLVM IRBuilder + TargetMachine (zero C compiler subprocess or headers).
 bool emitNativeAotEntryObj(const HirProgram &prog, const AotEntryEmitOptions &opts,
                            std::vector<uint8_t> &outObjBytes, std::string &errorOut);
 

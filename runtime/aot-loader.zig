@@ -1,39 +1,39 @@
 // SPDX-License-Identifier: MIT
-//! R07 Zero-Compiler-Dependency Zig Native Patch Loader & Execution Runner (`tsfg-r07-loader.exe`).
-//! Loads a real LLD-linked Windows x64 `.dll` + verifies its R04 `.tpatch` envelope & SHA-256,
-//! checks the exported `tsfg_patch_abi_hash` handshake, registers AOT GC StackMaps with `R06Runtime.gc`,
-//! executes native AOT functions (triggering REAL young-gen moving GC at AOT safepoints,
-//! calling through a live `FunctionCell` hot slot, and running `tsfg.parallel_for` kernels),
-//! then cleanly unregisters stackmaps and unloads the DLL.
+//! R07 Zero-Compiler-Dependency Zig Native Patch Loader & Execution Runner (`tsfg-r07-loader`).
+//! Loads a verified dynamic patch library (`.dll` / `.so` / `.dylib`) + verifies its R04 `.tpatch`
+//! envelope & SHA-256, checks the exported `tsfg_patch_abi_hash` handshake, registers AOT GC
+//! StackMaps with `R06Runtime.gc`, executes native AOT functions, then cleanly unloads.
+//! On platforms where dynamic native code is disabled (`IS_IOS` / `IS_WASM`), fails closed with
+//! `error.CapabilityDenied` without referencing `dlopen`.
 const std = @import("std");
 const r04_id = @import("identity.zig");
 const proto = @import("protocols.zig");
 const gc_mod = @import("gen-gc.zig");
 const rt_mod = @import("tsfg-core-runtime.zig");
+const platform = @import("tsfg-platform.zig");
 
-const HMODULE = *anyopaque;
-const FARPROC = *const anyopaque;
+pub const NativeLib = struct {
+    handle: platform.DynLibHandle,
 
-extern "kernel32" fn LoadLibraryW(lpLibFileName: [*:0]const u16) callconv(.winapi) ?HMODULE;
-extern "kernel32" fn GetProcAddress(hModule: HMODULE, lpProcName: [*:0]const u8) callconv(.winapi) ?FARPROC;
-extern "kernel32" fn FreeLibrary(hLibModule: HMODULE) callconv(.winapi) c_int;
-
-const WinDll = struct {
-    handle: HMODULE,
-
-    fn open(allocator: std.mem.Allocator, path: []const u8) !WinDll {
-        const wpath = try std.unicode.utf8ToUtf16LeAllocZ(allocator, path);
-        defer allocator.free(wpath);
-        const h = LoadLibraryW(wpath) orelse return error.LibraryLoadFailed;
+    pub fn openWithPolicy(allocator: std.mem.Allocator, path: []const u8, dynamic_allowed: bool) !NativeLib {
+        if (!dynamic_allowed) return error.CapabilityDenied;
+        if (comptime !platform.DYNAMIC_NATIVE_CODE_ALLOWED) {
+            return error.CapabilityDenied;
+        }
+        const h = platform.openLibrary(allocator, path) orelse return error.LibraryLoadFailed;
         return .{ .handle = h };
     }
 
-    fn close(self: *WinDll) void {
-        _ = FreeLibrary(self.handle);
+    pub fn open(allocator: std.mem.Allocator, path: []const u8) !NativeLib {
+        return openWithPolicy(allocator, path, platform.isDynamicNativeCodeAllowed());
     }
 
-    fn lookup(self: WinDll, comptime T: type, symbol: [:0]const u8) ?T {
-        const raw = GetProcAddress(self.handle, symbol.ptr) orelse return null;
+    pub fn close(self: *NativeLib) void {
+        platform.closeLibrary(self.handle);
+    }
+
+    pub fn lookup(self: NativeLib, comptime T: type, symbol: [:0]const u8) ?T {
+        const raw = platform.lookupSymbol(self.handle, symbol.ptr) orelse return null;
         return @ptrCast(@alignCast(raw));
     }
 };
@@ -111,6 +111,11 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
+    if (comptime !platform.DYNAMIC_NATIVE_CODE_ALLOWED) {
+        std.debug.print("r07-capability-denied: {s}\n", .{platform.DYNAMIC_NATIVE_CODE_DENIED_MSG});
+        return error.CapabilityDenied;
+    }
+
     if (args.len < 4) {
         std.debug.print("r07-loader-usage: <mode:patch-test|diff-i32|diff-f64> <dll-path> <tpatch-path> [fn-name] [arg0] [arg1]\n", .{});
         std.process.exit(2);
@@ -120,7 +125,7 @@ pub fn main(init: std.process.Init) !void {
     const dll_path = args[2];
     const tpatch_path = args[3];
 
-    // 1. Read and strictly verify R04 `.tpatch` envelope BEFORE loading DLL!
+    // 1. Read and strictly verify R04 `.tpatch` envelope BEFORE loading dynamic library!
     const tpatch_bytes = try std.Io.Dir.cwd().readFileAlloc(io, tpatch_path, allocator, .limited(8 * 1024 * 1024));
     defer allocator.free(tpatch_bytes);
     proto.validateNativePatch(allocator, tpatch_bytes, null) catch |err| {
@@ -139,7 +144,7 @@ pub fn main(init: std.process.Init) !void {
     });
     const patch = parsed.value;
 
-    // Verify DLL file bytes on disk match `.tpatch` artifact SHA-256!
+    // Verify dynamic library bytes on disk match `.tpatch` artifact SHA-256!
     const dll_bytes = try std.Io.Dir.cwd().readFileAlloc(io, dll_path, allocator, .limited(16 * 1024 * 1024));
     defer allocator.free(dll_bytes);
     const actual_dll_sha = r04_id.sha256Parts(&.{dll_bytes});
@@ -148,8 +153,13 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(4);
     }
 
-    // 2. Dynamically load the verified Windows x64 Patch DLL via Win32 LoadLibraryW
-    var lib = try WinDll.open(allocator, dll_path);
+    // 2. Dynamically load the verified native patch library (fails closed with CapabilityDenied on iOS/Wasm)
+    var lib = NativeLib.open(allocator, dll_path) catch |err| {
+        if (err == error.CapabilityDenied) {
+            std.debug.print("r07-capability-denied: {s}\n", .{platform.DYNAMIC_NATIVE_CODE_DENIED_MSG});
+        }
+        return err;
+    };
     defer lib.close();
 
     // Verify exported ABI hash symbol matches `.tpatch` abiHash!
@@ -241,4 +251,11 @@ pub fn main(init: std.process.Init) !void {
     }
 
     try writeStdout(io, out.items);
+}
+
+test "aot-loader NativeLib.openWithPolicy fails closed with CapabilityDenied when dynamic loading is disabled" {
+    try std.testing.expectError(
+        error.CapabilityDenied,
+        NativeLib.openWithPolicy(std.testing.allocator, "libdemo.dylib", false),
+    );
 }

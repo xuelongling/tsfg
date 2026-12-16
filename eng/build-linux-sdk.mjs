@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: MIT
-// Cross-Platform Linux x86_64 GNU (`linux-x86_64-gnu`) Product SDK Packager (zero-Node layout, ECP 2026-0012 / ADR-0023):
-//   Cross-compiles native ELF64 x86-64 binaries (`tsfgc`, `tsfg-runtime`, `tsfg-vm`, `tsfg-frontend`),
+// Cross-Platform Linux (`linux-x86_64-gnu` & `linux-aarch64-gnu`) Product SDK Packager (zero-Node layout, ECP 2026-0012 / 2026-0016):
+//   Cross-compiles native ELF64 x86-64 / AArch64 binaries (`tsfgc`, `tsfg-runtime`, `tsfg-vm`, `tsfg-frontend`),
 //   shared runtime (`libtsfg_runtime.so`), and static archive (`libtsfg_runtime.a`) directly from Windows or Linux,
-//   stages the `libtsfg_core_ir.so` C-ABI compiler backend,
+//   stages the `libtsfg_core_ir.so` C-ABI compiler backend (verifying Wasm32 + AArch64 LLVM targets),
+//   stages the companion `tsfg-aot-toolchain-linux-{x64,arm64}` (`ld.lld`, 4 KB `wasm-ld` & `ld64.lld` trampolines,
+//   `llvm-objcopy`, `llvm-objdump`, zero symlinks/hardlinks),
 //   audits ELF64 headers, `DT_NEEDED` dynamic closure, R13 Debian 12 GLIBC baseline (`<= GLIBC_2.36`),
-//   and strict `x86-64-v2` baseline ISA disassembly (zero VEX/EVEX/AVX/FMA leakage),
-//   and emits a self-contained Linux x64 SDK layout (zero Node.js runtime, zero product `.mjs`) with docs,
+//   and x86-64-v2 baseline ISA disassembly (on x64),
+//   and emits a self-contained Linux SDK layout (zero Node.js runtime, zero product `.mjs`) with docs,
 //   examples, SPDX 2.3 SBOM, SHA-256 manifest, and Ed25519 provenance.
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,6 +41,66 @@ import {
 import { stageNativeBuildDescriptors, writeSha256Sums } from './sdk-descriptors.mjs';
 
 export { inspectElf64Binary, inspectUnixStaticArchive };
+
+export const LINUX_ARM64_TARGET = Object.freeze({
+  llvmDataLayout: 'e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32',
+  pointerBits: 64,
+  target: 'linux-aarch64-gnu',
+  triple: 'aarch64-unknown-linux-gnu',
+});
+
+export function resolveLinuxArchProfile(rawArch = 'x64') {
+  const norm = String(rawArch ?? 'x64').trim().toLowerCase();
+  if (norm === 'arm64' || norm === 'aarch64' || norm === 'linux-arm64' || norm === 'linux-aarch64-gnu') {
+    return {
+      arch: 'arm64',
+      label: 'Linux ARM64',
+      isaBaselineLabel: 'ARMv8.0-A + NEON (no-FMA)',
+      targetName: 'linux-aarch64-gnu',
+      triple: 'aarch64-unknown-linux-gnu',
+      targetObj: LINUX_ARM64_TARGET,
+      zigTarget: 'aarch64-linux-gnu.2.36',
+      zigCpu: null,
+      goArch: 'arm64',
+      goEnvExtra: {},
+      clangTarget: 'aarch64-linux-gnu',
+      clangExtraFlags: ['-mcpu=generic'],
+      multiarchDir: 'aarch64-linux-gnu',
+      elfMachine: 183,
+      cmakeProcessor: 'aarch64',
+      llvmCacheName: 'llvm-arm64',
+      sysrootCacheName: 'debian-sysroot-arm64',
+      sdkName: 'tsfg-sdk-linux-arm64',
+      aotToolchainName: 'tsfg-aot-toolchain-linux-arm64',
+      buildSubdir: 'linux-arm64',
+    };
+  }
+  if (norm === 'x64' || norm === 'x86_64' || norm === 'amd64' || norm === 'linux-x64' || norm === 'linux-x86_64-gnu') {
+    return {
+      arch: 'x64',
+      label: 'Linux x64',
+      isaBaselineLabel: 'x86-64-v2',
+      targetName: 'linux-x86_64-gnu',
+      triple: 'x86_64-unknown-linux-gnu',
+      targetObj: LINUX_X64_TARGET,
+      zigTarget: 'x86_64-linux-gnu.2.36',
+      zigCpu: 'x86_64_v2',
+      goArch: 'amd64',
+      goEnvExtra: { GOAMD64: 'v2' },
+      clangTarget: 'x86_64-linux-gnu',
+      clangExtraFlags: ['-march=x86-64-v2', '-mno-avx'],
+      multiarchDir: 'x86_64-linux-gnu',
+      elfMachine: 62,
+      cmakeProcessor: 'x86_64',
+      llvmCacheName: 'llvm',
+      sysrootCacheName: 'debian-sysroot',
+      sdkName: 'tsfg-sdk-linux-x64',
+      aotToolchainName: 'tsfg-aot-toolchain-linux-x64',
+      buildSubdir: 'linux-x64',
+    };
+  }
+  throw new Error(`linux-sdk: unsupported --arch '${rawArch}' (expected x64 or arm64)`);
+}
 
 const SDK_USER_DOC_FILES = [
   'README.md',
@@ -118,11 +180,12 @@ const REQUIRED_PRELUDE_SYMBOLS = [
   'gpuAtomicAdd',
 ];
 
-const LINUX_SDK_README_MD = `<!-- SPDX-License-Identifier: MIT -->
+function renderLinuxSdkReadmeMd(profile) {
+  return `<!-- SPDX-License-Identifier: MIT -->
 
-# tsfg Linux x64 Binary SDK
+# tsfg ${profile.label} Binary SDK
 
-Self-contained lightweight Linux x64 (\`linux-x86_64-gnu\`, baseline \`x86-64-v2\`, Debian 12 \`<= GLIBC_${R13_LINUX_GLIBC_BASELINE}\`) binary distribution for **tsfg (TypeScript for Games)**.
+Self-contained lightweight ${profile.label} (\`${profile.targetName}\`, baseline \`${profile.isaBaselineLabel}\`, Debian 12 \`<= GLIBC_${R13_LINUX_GLIBC_BASELINE}\`) binary distribution for **tsfg (TypeScript for Games)**.
 
 ## Contents
 
@@ -138,8 +201,9 @@ Self-contained lightweight Linux x64 (\`linux-x86_64-gnu\`, baseline \`x86-64-v2
 - \`examples/\` — runnable TypeScript (\`examples/hello/hello.ts\`), C host (\`examples/c-host/main.c\`), and 100k-entity swarm showcase (\`examples/flagship-swarm-sim/\`)
 - \`sdk-manifest.json\`, \`sdk-provenance.sig.json\`, \`spdx-sbom.json\`, \`LICENSE\`, \`NOTICE\`
 
-For AOT native and WebAssembly linking (\`--emit tbc,hot-so\` / \`tsfgc aot\` / \`--target wasm32-web\`), extract the companion \`tsfg-aot-toolchain-linux-x64\` archive (providing \`ld.lld\`, \`wasm-ld\`, \`llvm-objcopy\`, and \`llvm-objdump\`) next to this directory or set \`TSFG_AOT_TOOLCHAIN_DIR\`.
+For AOT native, macOS Mach-O cross-linking, Android 16 KB ELF linking, and WebAssembly linking (\`--emit tbc,hot-so\` / \`--target macos-arm64\` / \`--target android-arm64\` / \`--target wasm32-web\`), extract the companion \`${profile.aotToolchainName}\` archive (providing \`ld.lld\`, \`wasm-ld\`, \`ld64.lld\`, \`llvm-objcopy\`, and \`llvm-objdump\`) next to this directory or set \`TSFG_AOT_TOOLCHAIN_DIR\`.
 `;
+}
 
 const EXAMPLE_HELLO_TS = `// SPDX-License-Identifier: MIT
 export function main(a: i32, b: i32): i32 {
@@ -166,7 +230,13 @@ int main(void) {
 }
 `;
 
-const WASM_LD_TRAMPOLINE_C = `/* SPDX-License-Identifier: MIT */
+/**
+ * Render a 4 KB ELF64 execv trampoline invoking sibling `ld.lld` with `argv[0] = argv0Name`
+ * (e.g. `"wasm-ld"` or `"ld64.lld"`), avoiding symlinks/hardlinks and avoiding duplicating
+ * the multi-call `lld` binary.
+ */
+function renderLldTrampolineC(argv0Name) {
+  return `/* SPDX-License-Identifier: MIT */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <limits.h>
@@ -176,35 +246,36 @@ const WASM_LD_TRAMPOLINE_C = `/* SPDX-License-Identifier: MIT */
 
 int main(int argc, char **argv) {
   if (argc <= 0 || !argv || !argv[0]) {
-    fprintf(stderr, "wasm-ld: missing argv[0]\\n");
+    fprintf(stderr, "${argv0Name}: missing argv[0]\\n");
     return 127;
   }
   char self[PATH_MAX];
   ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
   if (n <= 0 || (size_t)n >= sizeof(self) - 1) {
-    fprintf(stderr, "wasm-ld: failed to resolve /proc/self/exe\\n");
+    fprintf(stderr, "${argv0Name}: failed to resolve /proc/self/exe\\n");
     return 127;
   }
   self[n] = '\\0';
   char *slash = strrchr(self, '/');
   if (!slash) {
-    fprintf(stderr, "wasm-ld: invalid executable path\\n");
+    fprintf(stderr, "${argv0Name}: invalid executable path\\n");
     return 127;
   }
   size_t dir_len = (size_t)(slash - self + 1);
   const char *target = "ld.lld";
   size_t target_len = strlen(target);
   if (dir_len + target_len + 1 > sizeof(self)) {
-    fprintf(stderr, "wasm-ld: path too long\\n");
+    fprintf(stderr, "${argv0Name}: path too long\\n");
     return 127;
   }
   memcpy(self + dir_len, target, target_len + 1);
-  argv[0] = (char *)"wasm-ld";
+  argv[0] = (char *)"${argv0Name}";
   execv(self, argv);
-  fprintf(stderr, "wasm-ld: failed to exec %s: %s\\n", self, strerror(errno));
+  fprintf(stderr, "${argv0Name}: failed to exec %s: %s\\n", self, strerror(errno));
   return 127;
 }
 `;
+}
 
 function cachedTsfgToolsPath(...segments) {
   const roots = [
@@ -233,11 +304,13 @@ function resolveGoExe(overridePath = undefined) {
   return 'go';
 }
 
-function resolveLlvmBinDir(overrideDir = undefined) {
+function resolveHostLlvmBinDir(overrideDir = undefined) {
+  const hostCacheName = process.arch === 'arm64' ? 'llvm-arm64' : 'llvm';
   const candidates = [
     overrideDir,
+    process.env.TSFG_HOST_LLVM_BIN,
     process.env.TSFG_LOCKED_LLVM,
-    process.env.TSFG_MLIR_SDK_DIR ? path.join(process.env.TSFG_MLIR_SDK_DIR, 'bin') : null,
+    cachedTsfgToolsPath(hostCacheName, 'bin'),
     cachedTsfgToolsPath('llvm', 'bin'),
   ].filter(Boolean);
   for (const c of candidates) {
@@ -246,16 +319,48 @@ function resolveLlvmBinDir(overrideDir = undefined) {
   return null;
 }
 
-function resolveMlirSdkDir(overrideDir = undefined, llvmBinOverride = undefined) {
-  const llvmBin = resolveLlvmBinDir(llvmBinOverride);
-  const candidates = [
-    overrideDir,
-    llvmBinOverride ? path.resolve(llvmBinOverride, '..') : null,
-    process.env.TSFG_MLIR_SDK_DIR,
-    llvmBin ? path.resolve(llvmBin, '..') : null,
-    cachedTsfgToolsPath('llvm'),
-  ].filter(Boolean);
-  for (const c of candidates) {
+function resolveLlvmBinDir(overrideDir = undefined, arch = 'x64') {
+  const profile = resolveLinuxArchProfile(arch);
+  const candidates = profile.arch === 'arm64'
+    ? [
+        overrideDir,
+        process.env.TSFG_LOCKED_LLVM_ARM64,
+        process.env.TSFG_MLIR_SDK_DIR_ARM64 ? path.join(process.env.TSFG_MLIR_SDK_DIR_ARM64, 'bin') : null,
+        cachedTsfgToolsPath(profile.llvmCacheName, 'bin'),
+        ...(process.arch === 'arm64' ? [process.env.TSFG_LOCKED_LLVM, cachedTsfgToolsPath('llvm', 'bin')] : []),
+      ]
+    : [
+        overrideDir,
+        process.env.TSFG_LOCKED_LLVM,
+        process.env.TSFG_MLIR_SDK_DIR ? path.join(process.env.TSFG_MLIR_SDK_DIR, 'bin') : null,
+        cachedTsfgToolsPath('llvm', 'bin'),
+      ];
+  for (const c of candidates.filter(Boolean)) {
+    if (existsSync(c)) return path.resolve(c);
+  }
+  return null;
+}
+
+function resolveMlirSdkDir(overrideDir = undefined, llvmBinOverride = undefined, arch = 'x64') {
+  const profile = resolveLinuxArchProfile(arch);
+  const llvmBin = resolveLlvmBinDir(llvmBinOverride, profile.arch);
+  const candidates = profile.arch === 'arm64'
+    ? [
+        overrideDir,
+        llvmBinOverride ? path.resolve(llvmBinOverride, '..') : null,
+        process.env.TSFG_MLIR_SDK_DIR_ARM64,
+        llvmBin ? path.resolve(llvmBin, '..') : null,
+        cachedTsfgToolsPath(profile.llvmCacheName),
+        ...(process.arch === 'arm64' ? [process.env.TSFG_MLIR_SDK_DIR, cachedTsfgToolsPath('llvm')] : []),
+      ]
+    : [
+        overrideDir,
+        llvmBinOverride ? path.resolve(llvmBinOverride, '..') : null,
+        process.env.TSFG_MLIR_SDK_DIR,
+        llvmBin ? path.resolve(llvmBin, '..') : null,
+        cachedTsfgToolsPath('llvm'),
+      ];
+  for (const c of candidates.filter(Boolean)) {
     const abs = path.resolve(c);
     if (
       existsSync(path.join(abs, 'lib', 'cmake', 'llvm', 'LLVMConfig.cmake')) &&
@@ -267,14 +372,23 @@ function resolveMlirSdkDir(overrideDir = undefined, llvmBinOverride = undefined)
   return null;
 }
 
-function resolveDebianSysroot(overrideDir = undefined) {
-  const candidates = [
-    overrideDir,
-    process.env.TSFG_DEBIAN_SYSROOT,
-    process.env.TSFG_SYSROOT_DIR,
-    cachedTsfgToolsPath('debian-sysroot'),
-  ].filter(Boolean);
-  for (const c of candidates) {
+function resolveDebianSysroot(overrideDir = undefined, arch = 'x64') {
+  const profile = resolveLinuxArchProfile(arch);
+  const candidates = profile.arch === 'arm64'
+    ? [
+        overrideDir,
+        process.env.TSFG_DEBIAN_SYSROOT_ARM64,
+        process.env.TSFG_SYSROOT_DIR_ARM64,
+        cachedTsfgToolsPath(profile.sysrootCacheName),
+        ...(process.arch === 'arm64' ? [process.env.TSFG_DEBIAN_SYSROOT, process.env.TSFG_SYSROOT_DIR] : []),
+      ]
+    : [
+        overrideDir,
+        process.env.TSFG_DEBIAN_SYSROOT,
+        process.env.TSFG_SYSROOT_DIR,
+        cachedTsfgToolsPath('debian-sysroot'),
+      ];
+  for (const c of candidates.filter(Boolean)) {
     const abs = path.resolve(c);
     if (existsSync(path.join(abs, 'usr', 'include', 'assert.h'))) return abs;
   }
@@ -300,18 +414,87 @@ function resolveTsFrontendGoRoot(overrideRoot = undefined) {
 }
 
 /**
+ * Inspect a compiled `libtsfg_core_ir.{so,dylib}` binary to confirm which LLVM cross-targets
+ * (`WebAssembly` and `AArch64`) are linked into the backend.
+ * @param {string} coreIrPath
+ */
+export async function inspectCoreIrTargets(coreIrPath) {
+  const raw = await readFile(coreIrPath);
+  const wasmTargetInfo = raw.indexOf(Buffer.from('WebAssembly 32-bit', 'ascii')) !== -1;
+  const wasmCodeGenPass = raw.indexOf(Buffer.from('WebAssembly Argument Move', 'ascii')) !== -1;
+  const aarch64TargetInfo = raw.indexOf(Buffer.from('AArch64 (little endian)', 'ascii')) !== -1;
+  const aarch64CodeGenPass =
+    raw.indexOf(Buffer.from('AArch64 Instruction Selection', 'ascii')) !== -1 ||
+    raw.indexOf(Buffer.from('AArch64 Assembly Printer', 'ascii')) !== -1;
+  const coreIrWasm32Target = wasmTargetInfo && wasmCodeGenPass;
+  const coreIrAArch64Target = aarch64TargetInfo && aarch64CodeGenPass;
+  return {
+    wasm32: { hasTargetInfo: wasmTargetInfo, hasCodeGenPass: wasmCodeGenPass, supported: coreIrWasm32Target },
+    aarch64: { hasTargetInfo: aarch64TargetInfo, hasCodeGenPass: aarch64CodeGenPass, supported: coreIrAArch64Target },
+    coreIrWasm32Target,
+    coreIrAArch64Target,
+  };
+}
+
+/**
  * Inspect a compiled `libtsfg_core_ir.so` binary to confirm `LLVMWebAssemblyCodeGen`
  * (`TSFG_HAS_LLVM_WASM_TARGET=1`) is linked in for out-of-the-box `wasm32-web` AOT.
  * @param {string} coreIrSoPath
  */
 export async function inspectCoreIrWasm32Support(coreIrSoPath) {
-  const raw = await readFile(coreIrSoPath);
-  const hasTargetInfo = raw.indexOf(Buffer.from('WebAssembly 32-bit', 'ascii')) !== -1;
-  const hasCodeGenPass = raw.indexOf(Buffer.from('WebAssembly Argument Move', 'ascii')) !== -1;
+  const targets = await inspectCoreIrTargets(coreIrSoPath);
+  return targets.wasm32;
+}
+
+/**
+ * Audit a batch of Linux ELF64 binaries for architecture (`EM_X86_64` or `EM_AARCH64`),
+ * zero forbidden `DT_NEEDED` libraries, and Debian 12 GLIBC ceiling (`<= GLIBC_2.36`).
+ */
+export async function auditLinuxElf64Binaries(binaryPaths, opts = {}) {
+  const profile = resolveLinuxArchProfile(opts.arch ?? 'x64');
+  const maxGlibc = opts.maxGlibc ?? R13_LINUX_GLIBC_BASELINE;
+  if (profile.arch === 'x64') {
+    return auditElf64DependencyAndGlibcBaseline(binaryPaths, { maxGlibc });
+  }
+  const binaries = [];
+  const violations = [];
+  for (const binPath of binaryPaths) {
+    const info = await inspectElf64Binary(binPath, { maxGlibc });
+    const isExpectedMachine = info.eMachine === profile.elfMachine;
+    const adjusted = {
+      ...info,
+      isAArch64: info.eMachine === 183,
+      ok: info.isElf64 && isExpectedMachine && info.forbidden.length === 0 && info.glibcViolations.length === 0,
+      fullPath: binPath,
+    };
+    binaries.push(adjusted);
+    if (!info.isElf64 || !isExpectedMachine) {
+      violations.push({
+        file: binPath,
+        kind: 'invalid_elf64_arch',
+        detail: `isElf64=${info.isElf64} eMachine=${info.eMachine} (expected ${profile.elfMachine})`,
+      });
+    }
+    for (const lib of info.forbidden) {
+      violations.push({
+        file: binPath,
+        kind: 'forbidden_dt_needed',
+        detail: lib,
+      });
+    }
+    for (const gv of info.glibcViolations) {
+      violations.push({
+        file: binPath,
+        kind: 'glibc_baseline_exceeded',
+        detail: `${gv.file}: ${gv.version} (${gv.reason})`,
+      });
+    }
+  }
   return {
-    hasTargetInfo,
-    hasCodeGenPass,
-    supported: hasTargetInfo && hasCodeGenPass,
+    ok: violations.length === 0 && binaries.length > 0,
+    maxGlibcBaseline: `GLIBC_${maxGlibc}`,
+    binaries,
+    violations,
   };
 }
 
@@ -338,16 +521,21 @@ function createTarGzArchive(stageDir, archivePath, label) {
   }
 }
 
+function resolveDefaultBuildRoot() {
+  return process.env.TSFG_BUILD_ROOT ?? resolveTempDir('tsfg-build');
+}
+
 /**
- * Cross-compile all Linux x86_64 GNU native artifacts (`tsfg-runtime`, `tsfg-vm`,
+ * Cross-compile all Linux (`x64` or `arm64`) GNU native artifacts (`tsfg-runtime`, `tsfg-vm`,
  * `libtsfg_runtime.a`, `libtsfg_runtime.so`, and Go `tsfg-frontend`).
  */
 export async function ensureLinuxRuntimeArtifacts(opts = {}) {
+  const profile = resolveLinuxArchProfile(opts.arch ?? 'x64');
   const zigExe = resolveZigExe(opts.zig);
   const outRoot = path.resolve(
     opts.artifactDir ??
-      process.env.TSFG_LINUX_BUILD_DIR ??
-      path.join(process.env.TSFG_BUILD_ROOT ?? path.resolve(REPO_ROOT, '..', '..', '..', 'tsfg-build'), 'linux-x64'),
+      (profile.arch === 'arm64' ? process.env.TSFG_LINUX_ARM64_BUILD_DIR : process.env.TSFG_LINUX_BUILD_DIR) ??
+      path.join(resolveDefaultBuildRoot(), profile.buildSubdir),
   );
   await mkdir(outRoot, { recursive: true });
 
@@ -369,8 +557,8 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
   if (needsZigBuild && existsSync(path.join(runtimeDir, 'build.zig'))) {
     const zigArgs = [
       'build',
-      '-Dtarget=x86_64-linux-gnu.2.36',
-      '-Dcpu=x86_64_v2',
+      `-Dtarget=${profile.zigTarget}`,
+      ...(profile.zigCpu ? [`-Dcpu=${profile.zigCpu}`] : []),
       '-Dflat=true',
       '--release=safe',
       '--prefix', outRoot,
@@ -382,39 +570,40 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
       maxBuffer: 16 * 1024 * 1024,
       env: zigEnv,
     });
-    if (r.status !== 0) throw new Error(`linux-sdk: zig build runtime artifacts failed:\n${r.stderr.toString('utf8')}`);
+    if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): zig build runtime artifacts failed:\n${r.stderr.toString('utf8')}`);
   } else if (needsZigBuild) {
+    const cpuArgs = profile.zigCpu ? ['-mcpu', profile.zigCpu] : [];
     if (opts.forceRebuild || isRuntimeArtifactStale(runtimeLib)) {
       const r = spawnSync(
         zigExe,
-        ['build-lib', 'tsfg-runtime.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeLib}`],
+        ['build-lib', 'tsfg-runtime.zig', '-target', profile.zigTarget, ...cpuArgs, '-O', 'ReleaseSafe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeLib}`],
         { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
       );
-      if (r.status !== 0) throw new Error(`linux-sdk: build libtsfg_runtime.a failed:\n${r.stderr.toString('utf8')}`);
+      if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): build libtsfg_runtime.a failed:\n${r.stderr.toString('utf8')}`);
     }
     if (opts.forceRebuild || isRuntimeArtifactStale(runtimeSo)) {
       const r = spawnSync(
         zigExe,
-        ['build-lib', 'tsfg-runtime.zig', '-dynamic', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeSo}`],
+        ['build-lib', 'tsfg-runtime.zig', '-dynamic', '-target', profile.zigTarget, ...cpuArgs, '-O', 'ReleaseSafe', '-fPIC', '-fno-lto', '-lc', `-femit-bin=${runtimeSo}`],
         { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
       );
-      if (r.status !== 0) throw new Error(`linux-sdk: build libtsfg_runtime.so failed:\n${r.stderr.toString('utf8')}`);
+      if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): build libtsfg_runtime.so failed:\n${r.stderr.toString('utf8')}`);
     }
     if (opts.forceRebuild || isRuntimeArtifactStale(vmExe)) {
       const r = spawnSync(
         zigExe,
-        ['build-exe', 'tsfg-vm-cli.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${vmExe}`],
+        ['build-exe', 'tsfg-vm-cli.zig', '-target', profile.zigTarget, ...cpuArgs, '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${vmExe}`],
         { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
       );
-      if (r.status !== 0) throw new Error(`linux-sdk: build tsfg-vm failed:\n${r.stderr.toString('utf8')}`);
+      if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): build tsfg-vm failed:\n${r.stderr.toString('utf8')}`);
     }
     if (opts.forceRebuild || isRuntimeArtifactStale(runtimeExe)) {
       const r = spawnSync(
         zigExe,
-        ['build-exe', 'tsfg-runtime-cli.zig', '-target', 'x86_64-linux-gnu', '-mcpu', 'x86_64_v2', '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${runtimeExe}`],
+        ['build-exe', 'tsfg-runtime-cli.zig', '-target', profile.zigTarget, ...cpuArgs, '-O', 'ReleaseSafe', '-fno-lto', '-lc', `-femit-bin=${runtimeExe}`],
         { cwd: runtimeDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
       );
-      if (r.status !== 0) throw new Error(`linux-sdk: build tsfg-runtime failed:\n${r.stderr.toString('utf8')}`);
+      if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): build tsfg-runtime failed:\n${r.stderr.toString('utf8')}`);
     }
   }
 
@@ -422,7 +611,7 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
     const goRoot = resolveTsFrontendGoRoot(opts.tsGoRoot);
     if (goRoot) {
       const goExe = resolveGoExe(opts.go);
-      const buildRoot = process.env.TSFG_BUILD_ROOT ?? path.resolve(REPO_ROOT, '..', '..', '..', 'tsfg-build');
+      const buildRoot = resolveDefaultBuildRoot();
       const goBuildCache = process.env.GOCACHE ?? cachedTsfgToolsPath('go-build-cache') ?? path.join(buildRoot, 'go-build-cache');
       const goModCache = process.env.GOMODCACHE ?? cachedTsfgToolsPath('go-mod-cache') ?? path.join(buildRoot, 'go-mod-cache');
       const r = spawnSync(
@@ -435,8 +624,8 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
           env: {
             ...process.env,
             GOOS: 'linux',
-            GOARCH: 'amd64',
-            GOAMD64: 'v2',
+            GOARCH: profile.goArch,
+            ...profile.goEnvExtra,
             CGO_ENABLED: '0',
             GOTOOLCHAIN: process.env.GOTOOLCHAIN ?? 'local',
             GOCACHE: goBuildCache,
@@ -444,9 +633,9 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
           },
         },
       );
-      if (r.status !== 0) throw new Error(`linux-sdk: Go tsfg-frontend cross-build failed:\n${r.stderr.toString('utf8')}`);
+      if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): Go tsfg-frontend cross-build failed:\n${r.stderr.toString('utf8')}`);
     } else if (!existsSync(frontendExe)) {
-      throw new Error('linux-sdk: tsfg-frontend Linux binary not found and sibling typescript/tsc source absent');
+      throw new Error(`linux-sdk (${profile.arch}): tsfg-frontend Linux binary not found and sibling typescript/tsc source absent`);
     }
   }
 
@@ -454,21 +643,25 @@ export async function ensureLinuxRuntimeArtifacts(opts = {}) {
 }
 
 /**
- * Configure and build `compiler/core-ir` (`tsfg_core_ir` -> `libtsfg_core_ir.so`) on Linux hosts
- * using the locked LLVM/MLIR SDK (with `LLVMWebAssemblyCodeGen` -> `TSFG_HAS_LLVM_WASM_TARGET=1`)
- * and Debian 12 Bookworm sysroot (`<= GLIBC_2.36`, `<= GLIBCXX_3.4.30`, `x86-64-v2`).
+ * Configure and build `compiler/core-ir` (`tsfg_core_ir` -> `libtsfg_core_ir.so`) for `x64` or `arm64`
+ * using the locked target LLVM/MLIR SDK (`llvm` or `llvm-arm64`) and Debian 12 Bookworm sysroot
+ * (`<= GLIBC_2.36`, `<= GLIBCXX_3.4.30`). Supports both native builds and x64->arm64 cross-builds!
  */
 async function buildLinuxCoreIrSharedLib(outRoot, opts = {}) {
-  const mlirSdkDir = resolveMlirSdkDir(opts.mlirSdkDir, opts.llvmBinDir);
+  const profile = resolveLinuxArchProfile(opts.arch ?? 'x64');
+  const mlirSdkDir = resolveMlirSdkDir(opts.mlirSdkDir, opts.llvmBinDir, profile.arch);
   if (!mlirSdkDir) {
-    throw new Error('linux-sdk: cannot build libtsfg_core_ir.so without an LLVM/MLIR SDK (set TSFG_MLIR_SDK_DIR)');
+    throw new Error(`linux-sdk (${profile.arch}): cannot build libtsfg_core_ir.so without an LLVM/MLIR SDK (set TSFG_MLIR_SDK_DIR${profile.arch === 'arm64' ? '_ARM64' : ''} or pass --mlir-sdk)`);
   }
-  const llvmBin = path.join(mlirSdkDir, 'bin');
-  const clang = path.join(llvmBin, 'clang');
-  const clangxx = path.join(llvmBin, 'clang++');
-  const llvmAr = path.join(llvmBin, 'llvm-ar');
-  const llvmRanlib = path.join(llvmBin, 'llvm-ranlib');
-  const sysroot = resolveDebianSysroot(opts.sysroot);
+  const hostMatchesTarget = (process.arch === 'arm64' && profile.arch === 'arm64') || (process.arch === 'x64' && profile.arch === 'x64');
+  const compilerBinDir = hostMatchesTarget
+    ? path.join(mlirSdkDir, 'bin')
+    : (resolveHostLlvmBinDir(opts.hostLlvmBinDir) ?? path.join(mlirSdkDir, 'bin'));
+  const clang = path.join(compilerBinDir, 'clang');
+  const clangxx = path.join(compilerBinDir, 'clang++');
+  const llvmAr = path.join(compilerBinDir, 'llvm-ar');
+  const llvmRanlib = path.join(compilerBinDir, 'llvm-ranlib');
+  const sysroot = resolveDebianSysroot(opts.sysroot, profile.arch);
   const coreIrSrc = path.join(REPO_ROOT, 'compiler', 'core-ir');
   const buildDir = path.join(outRoot, 'core-ir-build');
   if (opts.forceRebuild || opts.buildCoreIr) {
@@ -479,18 +672,22 @@ async function buildLinuxCoreIrSharedLib(outRoot, opts = {}) {
   }
   await mkdir(buildDir, { recursive: true });
 
-  const gccInstallDir = sysroot && existsSync(path.join(sysroot, 'usr', 'lib', 'gcc', 'x86_64-linux-gnu', '12'))
-    ? path.join(sysroot, 'usr', 'lib', 'gcc', 'x86_64-linux-gnu', '12')
+  const gccInstallDir = sysroot && existsSync(path.join(sysroot, 'usr', 'lib', 'gcc', profile.multiarchDir, '12'))
+    ? path.join(sysroot, 'usr', 'lib', 'gcc', profile.multiarchDir, '12')
+    : null;
+  const gccToolchainFlag = sysroot && !gccInstallDir && existsSync(path.join(sysroot, 'usr'))
+    ? `--gcc-toolchain=${path.join(sysroot, 'usr')}`
     : null;
   const targetFlags = [
-    '--target=x86_64-linux-gnu',
-    '-march=x86-64-v2',
-    '-mno-avx',
+    `--target=${profile.clangTarget}`,
+    ...profile.clangExtraFlags,
     ...(gccInstallDir ? [`--gcc-install-dir=${gccInstallDir}`] : []),
+    ...(gccToolchainFlag ? [gccToolchainFlag] : []),
   ].join(' ');
   const linkerFlags = [
     '-fuse-ld=lld',
     ...(gccInstallDir ? [`--gcc-install-dir=${gccInstallDir}`] : []),
+    ...(gccToolchainFlag ? [gccToolchainFlag] : []),
   ].join(' ');
 
   const cmakeArgs = [
@@ -508,22 +705,31 @@ async function buildLinuxCoreIrSharedLib(outRoot, opts = {}) {
     `-DCMAKE_SHARED_LINKER_FLAGS=${linkerFlags}`,
     `-DCMAKE_EXE_LINKER_FLAGS=${linkerFlags}`,
   ];
+  if (!hostMatchesTarget) {
+    cmakeArgs.push(
+      '-DCMAKE_SYSTEM_NAME=Linux',
+      `-DCMAKE_SYSTEM_PROCESSOR=${profile.cmakeProcessor}`,
+      `-DCMAKE_C_COMPILER_TARGET=${profile.clangTarget}`,
+      `-DCMAKE_CXX_COMPILER_TARGET=${profile.clangTarget}`,
+    );
+  }
   if (sysroot) {
+    const findRootPaths = hostMatchesTarget ? sysroot : `${sysroot};${mlirSdkDir}`;
     cmakeArgs.push(
       `-DCMAKE_SYSROOT=${sysroot}`,
-      `-DCMAKE_FIND_ROOT_PATH=${sysroot}`,
+      `-DCMAKE_FIND_ROOT_PATH=${findRootPaths}`,
       '-DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY',
       '-DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY',
-      '-DCMAKE_IGNORE_PATH=/usr/lib/x86_64-linux-gnu/cmake;/usr/local/lib/cmake',
+      `-DCMAKE_IGNORE_PATH=/usr/lib/x86_64-linux-gnu/cmake;/usr/lib/aarch64-linux-gnu/cmake;/usr/local/lib/cmake`,
     );
-    const libzStatic = path.join(sysroot, 'usr', 'lib', 'x86_64-linux-gnu', 'libz.a');
+    const libzStatic = path.join(sysroot, 'usr', 'lib', profile.multiarchDir, 'libz.a');
     if (existsSync(libzStatic)) {
       cmakeArgs.push(
         `-DZLIB_LIBRARY=${libzStatic}`,
         `-DZLIB_INCLUDE_DIR=${path.join(sysroot, 'usr', 'include')}`,
       );
     }
-    const libzstdStatic = path.join(sysroot, 'usr', 'lib', 'x86_64-linux-gnu', 'libzstd.a');
+    const libzstdStatic = path.join(sysroot, 'usr', 'lib', profile.multiarchDir, 'libzstd.a');
     if (existsSync(libzstdStatic)) {
       cmakeArgs.push(
         `-Dzstd_LIBRARY=${libzstdStatic}`,
@@ -539,7 +745,7 @@ async function buildLinuxCoreIrSharedLib(outRoot, opts = {}) {
     maxBuffer: 32 * 1024 * 1024,
   });
   if (cfg.status !== 0) {
-    throw new Error(`linux-sdk: cmake configure compiler/core-ir failed:\n${cfg.stderr.toString('utf8')}`);
+    throw new Error(`linux-sdk (${profile.arch}): cmake configure compiler/core-ir failed:\n${cfg.stderr.toString('utf8')}`);
   }
   const jobs = String(Math.max(1, os.cpus().length));
   const bld = spawnSync('cmake', ['--build', buildDir, '--target', 'tsfg_core_ir', '-j', jobs], {
@@ -548,11 +754,11 @@ async function buildLinuxCoreIrSharedLib(outRoot, opts = {}) {
     maxBuffer: 32 * 1024 * 1024,
   });
   if (bld.status !== 0) {
-    throw new Error(`linux-sdk: cmake build tsfg_core_ir failed:\n${bld.stderr.toString('utf8')}`);
+    throw new Error(`linux-sdk (${profile.arch}): cmake build tsfg_core_ir failed:\n${bld.stderr.toString('utf8')}`);
   }
   const builtSo = path.join(buildDir, 'lib', 'libtsfg_core_ir.so');
   if (!existsSync(builtSo)) {
-    throw new Error(`linux-sdk: built libtsfg_core_ir.so missing at ${builtSo}`);
+    throw new Error(`linux-sdk (${profile.arch}): built libtsfg_core_ir.so missing at ${builtSo}`);
   }
   const outSo = path.join(outRoot, 'libtsfg_core_ir.so');
   await cp(builtSo, outSo);
@@ -607,14 +813,15 @@ function isCoreIrArtifactStale(soPath) {
 }
 
 /**
- * Cross-compile the native Zig master CLI (`tsfgc`) for Linux x86_64 GNU and resolve (or build)
+ * Cross-compile the native Zig master CLI (`tsfgc`) for Linux (`x64` or `arm64`) GNU and resolve (or build)
  * the `libtsfg_core_ir.so` C-ABI compiler backend plus its `include/tsfg_core_ir.h` header.
  */
 export async function ensureLinuxCompilerArtifacts(opts = {}) {
+  const profile = resolveLinuxArchProfile(opts.arch ?? 'x64');
   const outRoot = path.resolve(
     opts.artifactDir ??
-      process.env.TSFG_LINUX_BUILD_DIR ??
-      path.join(process.env.TSFG_BUILD_ROOT ?? path.resolve(REPO_ROOT, '..', '..', '..', 'tsfg-build'), 'linux-x64'),
+      (profile.arch === 'arm64' ? process.env.TSFG_LINUX_ARM64_BUILD_DIR : process.env.TSFG_LINUX_BUILD_DIR) ??
+      path.join(resolveDefaultBuildRoot(), profile.buildSubdir),
   );
   await mkdir(outRoot, { recursive: true });
   const tsfgcExe = path.join(outRoot, 'tsfgc');
@@ -625,8 +832,8 @@ export async function ensureLinuxCompilerArtifacts(opts = {}) {
       resolveZigExe(opts.zig),
       [
         'build',
-        '-Dtarget=x86_64-linux-gnu.2.36',
-        '-Dcpu=x86_64_v2',
+        `-Dtarget=${profile.zigTarget}`,
+        ...(profile.zigCpu ? [`-Dcpu=${profile.zigCpu}`] : []),
         '-Dflat=true',
         '--release=safe',
         '--prefix', outRoot,
@@ -634,16 +841,20 @@ export async function ensureLinuxCompilerArtifacts(opts = {}) {
       ],
       { cwd: tsfgcSrcDir, windowsHide: true, maxBuffer: 16 * 1024 * 1024, env: zigEnv },
     );
-    if (r.status !== 0) throw new Error(`linux-sdk: zig build tooling/tsfgc failed:\n${r.stderr.toString('utf8')}`);
+    if (r.status !== 0) throw new Error(`linux-sdk (${profile.arch}): zig build tooling/tsfgc failed:\n${r.stderr.toString('utf8')}`);
   }
   if (!existsSync(tsfgcExe)) {
-    throw new Error('linux-sdk: native tsfgc Linux binary not found and tooling/tsfgc/build.zig absent');
+    throw new Error(`linux-sdk (${profile.arch}): native tsfgc Linux binary not found and tooling/tsfgc/build.zig absent`);
   }
 
   const defaultCoreIrSo = path.join(outRoot, 'libtsfg_core_ir.so');
-  const explicitCoreIrSo = opts.coreIrSo || process.env.TSFG_LINUX_CORE_IR_SO || null;
+  const envCoreIrSo = profile.arch === 'arm64' ? process.env.TSFG_LINUX_ARM64_CORE_IR_SO : process.env.TSFG_LINUX_CORE_IR_SO;
+  const explicitCoreIrSo = opts.coreIrSo || envCoreIrSo || null;
   const localCoreIrStale = !explicitCoreIrSo && existsSync(defaultCoreIrSo) && isCoreIrArtifactStale(defaultCoreIrSo);
-  const canBuildCoreIr = opts.buildCoreIr !== false && process.platform === 'linux' && Boolean(resolveMlirSdkDir(opts.mlirSdkDir, opts.llvmBinDir));
+  const canBuildCoreIr =
+    opts.buildCoreIr !== false &&
+    process.platform === 'linux' &&
+    Boolean(resolveMlirSdkDir(opts.mlirSdkDir, opts.llvmBinDir, profile.arch));
   const shouldRebuildCoreIr = Boolean(
     !opts.coreIrSo &&
       opts.buildCoreIr !== false &&
@@ -651,36 +862,42 @@ export async function ensureLinuxCompilerArtifacts(opts = {}) {
   );
   if (localCoreIrStale && !shouldRebuildCoreIr) {
     process.stderr.write(
-      `linux-sdk: warning: ${defaultCoreIrSo} is older than compiler/core-ir sources (re-run with --build-core-ir / --force-rebuild or pass TSFG_LINUX_CORE_IR_SO)\n`,
+      `linux-sdk (${profile.arch}): warning: ${defaultCoreIrSo} is older than compiler/core-ir sources (re-run with --build-core-ir / --force-rebuild)\n`,
     );
   }
   let coreIrSo = shouldRebuildCoreIr
     ? null
-    : ([opts.coreIrSo, process.env.TSFG_LINUX_CORE_IR_SO, defaultCoreIrSo]
-      .find((candidate) => candidate && existsSync(candidate)) ?? null);
+    : ([opts.coreIrSo, envCoreIrSo, defaultCoreIrSo].find((candidate) => candidate && existsSync(candidate)) ?? null);
   if ((!coreIrSo || shouldRebuildCoreIr) && !opts.coreIrSo && canBuildCoreIr) {
     coreIrSo = await buildLinuxCoreIrSharedLib(outRoot, opts);
   }
   if (!coreIrSo && opts.requireCoreIrSo) {
-    throw new Error('linux-sdk: libtsfg_core_ir.so not found (set TSFG_LINUX_CORE_IR_SO or cross-build compiler/core-ir)');
+    throw new Error(`linux-sdk (${profile.arch}): libtsfg_core_ir.so not found (pass --core-ir-so or --build-core-ir)`);
   }
   let coreIrWasm32Target = false;
+  let coreIrAArch64Target = false;
   if (coreIrSo) {
-    const wasmInfo = await inspectCoreIrWasm32Support(coreIrSo);
-    coreIrWasm32Target = wasmInfo.supported;
+    const targetInfo = await inspectCoreIrTargets(coreIrSo);
+    coreIrWasm32Target = targetInfo.coreIrWasm32Target;
+    coreIrAArch64Target = targetInfo.coreIrAArch64Target;
     if (!coreIrWasm32Target && opts.requireWasmCoreIr) {
       throw new Error(
-        `linux-sdk: ${coreIrSo} lacks LLVMWebAssemblyCodeGen (TSFG_HAS_LLVM_WASM_TARGET=1 required for wasm32-web AOT)`,
+        `linux-sdk (${profile.arch}): ${coreIrSo} lacks LLVMWebAssemblyCodeGen (TSFG_HAS_LLVM_WASM_TARGET=1 required for wasm32-web AOT)`,
+      );
+    }
+    if (!coreIrAArch64Target && opts.requireAArch64CoreIr) {
+      throw new Error(
+        `linux-sdk (${profile.arch}): ${coreIrSo} lacks LLVMAArch64CodeGen (TSFG_HAS_LLVM_AARCH64_TARGET=1 required for ARM64 AOT)`,
       );
     }
   }
   const coreIrHeader = path.join(REPO_ROOT, 'include', 'tsfg_core_ir.h');
-  if (!existsSync(coreIrHeader)) throw new Error(`linux-sdk: required header missing: ${coreIrHeader}`);
-  return { tsfgcExe, coreIrSo, coreIrHeader, coreIrWasm32Target };
+  if (!existsSync(coreIrHeader)) throw new Error(`linux-sdk (${profile.arch}): required header missing: ${coreIrHeader}`);
+  return { tsfgcExe, coreIrSo, coreIrHeader, coreIrWasm32Target, coreIrAArch64Target };
 }
 
-function resolveStripExe(overrideExe = undefined, llvmBinOverride = undefined) {
-  const llvmDir = resolveLlvmBinDir(llvmBinOverride);
+function resolveStripExe(overrideExe = undefined, hostLlvmBinOverride = undefined) {
+  const llvmDir = resolveHostLlvmBinDir(hostLlvmBinOverride);
   const candidates = [
     overrideExe,
     process.env.TSFG_LLVM_STRIP,
@@ -701,7 +918,7 @@ function resolveStripExe(overrideExe = undefined, llvmBinOverride = undefined) {
 
 function stripElfFilesBestEffort(filePaths, opts = {}) {
   if (opts.stripBinaries === false) return { stripped: 0, tool: null };
-  const stripExe = resolveStripExe(opts.stripExe, opts.llvmBinDir);
+  const stripExe = resolveStripExe(opts.stripExe, opts.hostLlvmBinDir);
   if (!stripExe) return { stripped: 0, tool: null };
   let stripped = 0;
   for (const fp of filePaths) {
@@ -730,7 +947,7 @@ function auditZeroNodeSdkFiles(sdkFiles) {
   };
 }
 
-async function stageLinuxDocsAndExamples(sdkDir) {
+async function stageLinuxDocsAndExamples(sdkDir, profile) {
   const docsDst = path.join(sdkDir, 'docs');
   const examplesHelloDst = path.join(sdkDir, 'examples', 'hello');
   const examplesCHostDst = path.join(sdkDir, 'examples', 'c-host');
@@ -744,7 +961,7 @@ async function stageLinuxDocsAndExamples(sdkDir) {
   ]);
 
   const ops = [
-    writeFile(path.join(sdkDir, 'README.md'), LINUX_SDK_README_MD, 'utf8'),
+    writeFile(path.join(sdkDir, 'README.md'), renderLinuxSdkReadmeMd(profile), 'utf8'),
     writeFile(path.join(examplesHelloDst, 'hello.ts'), EXAMPLE_HELLO_TS, 'utf8'),
     writeFile(path.join(examplesCHostDst, 'main.c'), EXAMPLE_C_HOST_C, 'utf8'),
   ];
@@ -755,7 +972,7 @@ async function stageLinuxDocsAndExamples(sdkDir) {
     if (!existsSync(src)) {
       throw new Error(`linux-sdk: required user doc missing: ${src}`);
     }
-    ops.push(cp(src, path.join(docsDst, docFile)));
+    ops.push(cp(src, path.join(docsDst, docFile), { dereference: true }));
     copiedDocs.push(docFile);
   }
 
@@ -765,6 +982,7 @@ async function stageLinuxDocsAndExamples(sdkDir) {
   ops.push(
     cp(flagshipSrc, flagshipDst, {
       recursive: true,
+      dereference: true,
       filter: (src) => {
         const base = path.basename(src);
         return base !== 'dist' && base !== '.tsfg-cache' && base !== '.tmp';
@@ -797,9 +1015,17 @@ async function listFilesRecursive(dir, relBase = '') {
   const out = [];
   for (const e of entries) {
     const rel = relBase ? `${relBase}/${e.name}` : e.name;
-    if (e.isDirectory()) {
-      out.push(...(await listFilesRecursive(path.join(dir, e.name), rel)));
-    } else if (e.isFile()) {
+    const full = path.join(dir, e.name);
+    const st = await lstat(full);
+    if (st.isSymbolicLink()) {
+      throw new Error(`linux-sdk: symlink forbidden in staged release bundle: ${rel}`);
+    }
+    if (st.isDirectory()) {
+      out.push(...(await listFilesRecursive(full, rel)));
+    } else if (st.isFile()) {
+      if (st.nlink > 1) {
+        throw new Error(`linux-sdk: hardlink forbidden in staged release bundle (nlink=${st.nlink}): ${rel}`);
+      }
       out.push(rel);
     }
   }
@@ -807,24 +1033,35 @@ async function listFilesRecursive(dir, relBase = '') {
 }
 
 /**
- * Emit a self-contained ELF64 x86-64-v2 (`<= GLIBC_2.36`) `wasm-ld` trampoline executable
- * that invokes sibling `ld.lld` with `argv[0] = "wasm-ld"`. Avoids tar symlinks/hardlinks
- * (rejected by strict unpackers) while avoiding duplicating the ~190 MB multi-call `lld` binary.
+ * Emit a self-contained ~4 KB ELF64 (`<= GLIBC_2.36`) trampoline executable for `x64` or `arm64`
+ * that invokes sibling `ld.lld` with `argv[0] = argv0Name` (`"wasm-ld"` or `"ld64.lld"`).
+ * Avoids tar symlinks/hardlinks while avoiding duplicating the ~190 MB multi-call `lld` binary.
  */
-async function buildWasmLdTrampoline(outPath, opts = {}) {
+async function buildLldTrampoline(outPath, argv0Name, profile, opts = {}) {
   const zigExe = resolveZigExe(opts.zig);
   const zigEnv = resolveZigCacheEnv();
-  const tmpDir = await mkdtemp(path.join(resolveTempDir(), 'tsfg-wasm-ld-trampoline-'));
+  const safeName = argv0Name.replace(/[^a-z0-9]/gi, '_');
+  const tmpDir = await mkdtemp(path.join(resolveTempDir(), `tsfg-${safeName}-trampoline-`));
   try {
-    const srcPath = path.join(tmpDir, 'wasm_ld_trampoline.c');
-    await writeFile(srcPath, WASM_LD_TRAMPOLINE_C, 'utf8');
+    const srcPath = path.join(tmpDir, `${safeName}_trampoline.c`);
+    await writeFile(srcPath, renderLldTrampolineC(argv0Name), 'utf8');
     const r = spawnSync(
       zigExe,
-      ['cc', '-target', 'x86_64-linux-gnu.2.36', '-mcpu=x86_64_v2', '-Os', '-s', srcPath, '-o', outPath],
+      [
+        'cc',
+        '-target',
+        profile.zigTarget,
+        ...(profile.zigCpu ? [`-mcpu=${profile.zigCpu}`] : []),
+        '-Os',
+        '-s',
+        srcPath,
+        '-o',
+        outPath,
+      ],
       { windowsHide: true, maxBuffer: 8 * 1024 * 1024, env: zigEnv },
     );
     if (r.status !== 0) {
-      throw new Error(`zig cc wasm-ld trampoline failed:\n${r.stderr.toString('utf8')}`);
+      throw new Error(`zig cc ${argv0Name} (${profile.arch}) trampoline failed:\n${r.stderr.toString('utf8')}`);
     }
     await chmod(outPath, 0o755);
   } finally {
@@ -841,47 +1078,55 @@ function sameRealFile(a, b) {
 }
 
 /**
- * Assemble the optional companion Linux x64 AOT toolchain package (`tsfg-aot-toolchain-linux-x64`)
- * containing LLD (`ld.lld`, `wasm-ld`, `llvm-objcopy`, `llvm-objdump`) so `tsfgc` discovers it
- * via sibling directory or `TSFG_AOT_TOOLCHAIN_DIR` for both Linux ELF64 and `wasm32-web` AOT linking.
+ * Assemble the optional companion Linux (`x64` or `arm64`) AOT toolchain package
+ * (`tsfg-aot-toolchain-linux-{x64,arm64}`) containing LLD (`ld.lld`, 4 KB `wasm-ld` & `ld64.lld`
+ * ELF64 trampolines, `llvm-objcopy`, `llvm-objdump`) with zero symlinks/hardlinks so both Linux x64
+ * and Linux ARM64 hosts can link Linux ELF64, Android 16 KB ELF64, ad-hoc signed macOS `hot-dylib`,
+ * and `wasm32-web` out of the box.
  */
-export async function buildLinuxX64AotToolchain(outDir, opts = {}) {
+export async function buildLinuxAotToolchain(outDir, opts = {}) {
+  const profile = resolveLinuxArchProfile(opts.arch ?? 'x64');
   const version = opts.version ?? '1.0.0';
-  const tcDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-aot-toolchain-linux-x64'));
+  const tcDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), profile.aotToolchainName));
   await rm(tcDir, { recursive: true, force: true });
   const llvmBinDst = path.join(tcDir, 'toolchain', 'llvm', 'bin');
   await mkdir(llvmBinDst, { recursive: true });
 
-  const llvmBinSrc = resolveLlvmBinDir(opts.llvmBinDir);
+  const llvmBinSrc = resolveLlvmBinDir(opts.llvmBinDir, profile.arch);
+  const hostMatchesTarget = (process.arch === 'arm64' && profile.arch === 'arm64') || (process.arch === 'x64' && profile.arch === 'x64');
   const resolveTool = (name, fallbackPath = null) => {
     if (llvmBinSrc && existsSync(path.join(llvmBinSrc, name))) return path.join(llvmBinSrc, name);
-    if (fallbackPath && path.isAbsolute(fallbackPath) && existsSync(fallbackPath)) return fallbackPath;
-    const w = spawnSync('which', [name], { windowsHide: true });
-    if (w.status === 0) {
-      const p = w.stdout.toString('utf8').trim();
-      if (p && existsSync(p)) return p;
+    if (hostMatchesTarget && fallbackPath && path.isAbsolute(fallbackPath) && existsSync(fallbackPath)) return fallbackPath;
+    if (hostMatchesTarget) {
+      const w = spawnSync('which', [name], { windowsHide: true });
+      if (w.status === 0) {
+        const p = w.stdout.toString('utf8').trim();
+        if (p && existsSync(p)) return p;
+      }
     }
     return null;
   };
 
   const ldLld = resolveTool('ld.lld');
   if (!ldLld) {
-    throw new Error('linux-aot-toolchain: ld.lld not found (set TSFG_LOCKED_LLVM or install lld)');
+    throw new Error(`linux-aot-toolchain (${profile.arch}): ld.lld not found (pass --llvm-bin or stage ${profile.llvmCacheName})`);
   }
-  const wasmLd = resolveTool('wasm-ld', resolveWasmLdExe());
-  const objcopy = resolveTool('llvm-objcopy', resolveLlvmObjcopyExe());
-  const objdump = resolveTool('llvm-objdump', resolveLlvmObjdumpExe());
+  const wasmLd = resolveTool('wasm-ld', hostMatchesTarget ? resolveWasmLdExe() : null);
+  const ld64Lld = resolveTool('ld64.lld');
+  const objcopy = resolveTool('llvm-objcopy', hostMatchesTarget ? resolveLlvmObjcopyExe() : null);
+  const objdump = resolveTool('llvm-objdump', hostMatchesTarget ? resolveLlvmObjdumpExe() : null);
 
   const requireWasmTools = opts.requireWasmTools !== false;
   if (requireWasmTools && !wasmLd) {
-    throw new Error('linux-aot-toolchain: wasm-ld not found (set TSFG_LOCKED_LLVM or install lld)');
+    throw new Error(`linux-aot-toolchain (${profile.arch}): wasm-ld not found (pass --llvm-bin or stage ${profile.llvmCacheName})`);
   }
   if (requireWasmTools && !objcopy) {
-    throw new Error('linux-aot-toolchain: llvm-objcopy not found (set TSFG_LOCKED_LLVM or install llvm)');
+    throw new Error(`linux-aot-toolchain (${profile.arch}): llvm-objcopy not found (pass --llvm-bin or stage ${profile.llvmCacheName})`);
   }
 
   const ldLldDst = path.join(llvmBinDst, 'ld.lld');
   const wasmLdDst = path.join(llvmBinDst, 'wasm-ld');
+  const ld64LldDst = path.join(llvmBinDst, 'ld64.lld');
   const objcopyDst = path.join(llvmBinDst, 'llvm-objcopy');
   const objdumpDst = path.join(llvmBinDst, 'llvm-objdump');
 
@@ -901,27 +1146,51 @@ export async function buildLinuxX64AotToolchain(outDir, opts = {}) {
 
   let wasmLdStaged = false;
   let wasmLdMode = null;
-  if (wasmLd) {
-    if (sameRealFile(wasmLd, ldLld)) {
-      await Promise.all(copies);
-      await buildWasmLdTrampoline(wasmLdDst, opts);
-      wasmLdStaged = true;
-      wasmLdMode = 'elf64-trampoline';
-    } else {
-      copies.push(cp(wasmLd, wasmLdDst, { dereference: true }));
-      stripTargets.push(wasmLdDst);
-      await Promise.all(copies);
-      wasmLdStaged = true;
-      wasmLdMode = 'standalone';
+  let ld64LldStaged = false;
+  let ld64LldMode = null;
+
+  const isMultiCallLld = (() => {
+    try {
+      return path.basename(realpathSync(ldLld)) === 'lld';
+    } catch {
+      return false;
     }
-  } else {
-    await Promise.all(copies);
+  })();
+
+  const needWasmTrampoline = Boolean(wasmLd && sameRealFile(wasmLd, ldLld));
+  const needLd64Trampoline = Boolean((ld64Lld && sameRealFile(ld64Lld, ldLld)) || (!ld64Lld && isMultiCallLld));
+
+  if (wasmLd && !needWasmTrampoline) {
+    copies.push(cp(wasmLd, wasmLdDst, { dereference: true }));
+    stripTargets.push(wasmLdDst);
+    wasmLdStaged = true;
+    wasmLdMode = 'standalone';
+  }
+  if (ld64Lld && !needLd64Trampoline) {
+    copies.push(cp(ld64Lld, ld64LldDst, { dereference: true }));
+    stripTargets.push(ld64LldDst);
+    ld64LldStaged = true;
+    ld64LldMode = 'standalone';
+  }
+
+  await Promise.all(copies);
+
+  if (needWasmTrampoline) {
+    await buildLldTrampoline(wasmLdDst, 'wasm-ld', profile, opts);
+    wasmLdStaged = true;
+    wasmLdMode = 'elf64-trampoline';
+  }
+  if (needLd64Trampoline) {
+    await buildLldTrampoline(ld64LldDst, 'ld64.lld', profile, opts);
+    ld64LldStaged = true;
+    ld64LldMode = 'elf64-trampoline';
   }
 
   stripElfFilesBestEffort(stripTargets, { ...opts, stripUnneeded: true });
   const stagedElfBinaries = [
     ldLldDst,
     ...(wasmLdStaged ? [wasmLdDst] : []),
+    ...(ld64LldStaged ? [ld64LldDst] : []),
     ...(objcopy ? [objcopyDst] : []),
     ...(objdump ? [objdumpDst] : []),
   ];
@@ -929,18 +1198,19 @@ export async function buildLinuxX64AotToolchain(outDir, opts = {}) {
     if (existsSync(binPath)) await chmod(binPath, 0o755);
   }
 
-  const elfDepAudit = await auditElf64DependencyAndGlibcBaseline(stagedElfBinaries, {
+  const elfDepAudit = await auditLinuxElf64Binaries(stagedElfBinaries, {
+    arch: profile.arch,
     maxGlibc: opts.maxGlibc ?? R13_LINUX_GLIBC_BASELINE,
   });
   if (!elfDepAudit.ok) {
-    throw new Error(`linux-aot-toolchain: ELF64/GLIBC audit failed: ${JSON.stringify(elfDepAudit.violations)}`);
+    throw new Error(`linux-aot-toolchain (${profile.arch}): ELF64/GLIBC audit failed: ${JSON.stringify(elfDepAudit.violations)}`);
   }
   const elfAudits = elfDepAudit.binaries.map(({ fullPath: _fp, ...rest }) => rest);
 
   const files = await listFilesRecursive(tcDir);
   const zeroNodeAudit = auditZeroNodeSdkFiles(files);
   if (!zeroNodeAudit.ok) {
-    throw new Error(`linux-aot-toolchain: zero-Node violation: ${JSON.stringify(zeroNodeAudit.violations)}`);
+    throw new Error(`linux-aot-toolchain (${profile.arch}): zero-Node violation: ${JSON.stringify(zeroNodeAudit.violations)}`);
   }
   const entries = [];
   let totalBytes = 0;
@@ -956,6 +1226,8 @@ export async function buildLinuxX64AotToolchain(outDir, opts = {}) {
 
   const manifest = {
     components: {
+      ld64Lld: ld64LldStaged,
+      ...(ld64LldMode ? { ld64LldMode } : {}),
       ldLld: true,
       llvmObjcopy: Boolean(objcopy),
       llvmObjdump: Boolean(objdump),
@@ -968,8 +1240,8 @@ export async function buildLinuxX64AotToolchain(outDir, opts = {}) {
     files: entries,
     glibcBaseline: elfDepAudit.maxGlibcBaseline,
     packageKind: 'aot-toolchain',
-    sdkName: 'tsfg-aot-toolchain-linux-x64',
-    target: LINUX_X64_TARGET,
+    sdkName: profile.aotToolchainName,
+    target: profile.targetObj,
     totalBytes,
     version,
     zeroNodeAudit: { nodeBinaries: zeroNodeAudit.nodeBinaries, productScripts: zeroNodeAudit.productScripts },
@@ -981,7 +1253,7 @@ export async function buildLinuxX64AotToolchain(outDir, opts = {}) {
   if (opts.archivePath) {
     archivePath = path.resolve(opts.archivePath);
     await mkdir(path.dirname(archivePath), { recursive: true });
-    createTarGzArchive(tcDir, archivePath, 'linux-aot-toolchain');
+    createTarGzArchive(tcDir, archivePath, `linux-aot-toolchain-${profile.arch}`);
     archiveBytes = (await readFile(archivePath)).length;
   }
 
@@ -996,15 +1268,24 @@ export async function buildLinuxX64AotToolchain(outDir, opts = {}) {
   };
 }
 
+export async function buildLinuxX64AotToolchain(outDir, opts = {}) {
+  return buildLinuxAotToolchain(outDir, { ...opts, arch: 'x64' });
+}
+
+export async function buildLinuxArm64AotToolchain(outDir, opts = {}) {
+  return buildLinuxAotToolchain(outDir, { ...opts, arch: 'arm64' });
+}
+
 /**
- * Assemble a complete standalone lightweight Linux x86_64 GNU Product SDK in `outDir`.
+ * Assemble a complete standalone lightweight Linux (`x64` or `arm64`) GNU Product SDK in `outDir`.
  */
-export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
+export async function buildLinuxProductSdk(outDir, opts = {}) {
   if (opts.fastDev || opts.fastDevLink || opts.fastLink) {
     throw new Error('linux-sdk: --fast-dev is forbidden in release Linux SDK packaging');
   }
+  const profile = resolveLinuxArchProfile(opts.arch ?? 'x64');
   const version = opts.version ?? '1.0.0';
-  const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-sdk-linux-x64'));
+  const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), profile.sdkName));
   await rm(sdkDir, { recursive: true, force: true });
   for (const sub of ['bin', 'lib', 'include', 'stdlib', 'tooling', 'contracts']) {
     await mkdir(path.join(sdkDir, sub), { recursive: true });
@@ -1015,25 +1296,26 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
       throw new Error(`linux-sdk: required VM runtime source missing: ${rel}`);
     }
   }
-  const bins = await ensureLinuxRuntimeArtifacts(opts);
-  const compiler = await ensureLinuxCompilerArtifacts(opts);
+  const archOpts = { ...opts, arch: profile.arch };
+  const bins = await ensureLinuxRuntimeArtifacts(archOpts);
+  const compiler = await ensureLinuxCompilerArtifacts(archOpts);
 
   const binaryCopies = [
-    cp(compiler.tsfgcExe, path.join(sdkDir, 'bin', 'tsfgc')),
-    cp(bins.runtimeExe, path.join(sdkDir, 'bin', 'tsfg-runtime')),
-    cp(bins.vmExe, path.join(sdkDir, 'bin', 'tsfg-vm')),
-    cp(bins.frontendExe, path.join(sdkDir, 'bin', 'tsfg-frontend')),
-    cp(bins.runtimeLib, path.join(sdkDir, 'lib', 'libtsfg_runtime.a')),
-    cp(bins.runtimeSo, path.join(sdkDir, 'lib', 'libtsfg_runtime.so')),
-    cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(sdkDir, 'include', 'tsfg_runtime.h')),
-    cp(path.join(REPO_ROOT, 'include', 'tsfg_val_helpers.h'), path.join(sdkDir, 'include', 'tsfg_val_helpers.h')),
-    cp(compiler.coreIrHeader, path.join(sdkDir, 'include', 'tsfg_core_ir.h')),
-    cp(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts')),
-    cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE')),
-    cp(path.join(REPO_ROOT, 'NOTICE'), path.join(sdkDir, 'NOTICE')),
+    cp(compiler.tsfgcExe, path.join(sdkDir, 'bin', 'tsfgc'), { dereference: true }),
+    cp(bins.runtimeExe, path.join(sdkDir, 'bin', 'tsfg-runtime'), { dereference: true }),
+    cp(bins.vmExe, path.join(sdkDir, 'bin', 'tsfg-vm'), { dereference: true }),
+    cp(bins.frontendExe, path.join(sdkDir, 'bin', 'tsfg-frontend'), { dereference: true }),
+    cp(bins.runtimeLib, path.join(sdkDir, 'lib', 'libtsfg_runtime.a'), { dereference: true }),
+    cp(bins.runtimeSo, path.join(sdkDir, 'lib', 'libtsfg_runtime.so'), { dereference: true }),
+    cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(sdkDir, 'include', 'tsfg_runtime.h'), { dereference: true }),
+    cp(path.join(REPO_ROOT, 'include', 'tsfg_val_helpers.h'), path.join(sdkDir, 'include', 'tsfg_val_helpers.h'), { dereference: true }),
+    cp(compiler.coreIrHeader, path.join(sdkDir, 'include', 'tsfg_core_ir.h'), { dereference: true }),
+    cp(path.join(REPO_ROOT, 'compiler', 'stdlib', 'tsfg-prelude.d.ts'), path.join(sdkDir, 'stdlib', 'tsfg-prelude.d.ts'), { dereference: true }),
+    cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE'), { dereference: true }),
+    cp(path.join(REPO_ROOT, 'NOTICE'), path.join(sdkDir, 'NOTICE'), { dereference: true }),
   ];
   if (compiler.coreIrSo) {
-    binaryCopies.push(cp(compiler.coreIrSo, path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')));
+    binaryCopies.push(cp(compiler.coreIrSo, path.join(sdkDir, 'bin', 'libtsfg_core_ir.so'), { dereference: true }));
   }
   await Promise.all(binaryCopies);
 
@@ -1046,18 +1328,18 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
       path.join(sdkDir, 'lib', 'libtsfg_runtime.so'),
       ...(compiler.coreIrSo ? [path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')] : []),
     ],
-    opts,
+    archOpts,
   );
 
   const descriptors = await stageNativeBuildDescriptors(sdkDir, {
     platform: 'linux',
-    arch: 'x64',
+    arch: profile.arch,
     version,
   });
 
   await Promise.all([
-    cp(path.join(REPO_ROOT, 'tooling', 'vscode-tsfg'), path.join(sdkDir, 'tooling', 'vscode-tsfg'), { recursive: true }),
-    cp(path.join(REPO_ROOT, 'contracts'), path.join(sdkDir, 'contracts'), { recursive: true }),
+    cp(path.join(REPO_ROOT, 'tooling', 'vscode-tsfg'), path.join(sdkDir, 'tooling', 'vscode-tsfg'), { recursive: true, dereference: true }),
+    cp(path.join(REPO_ROOT, 'contracts'), path.join(sdkDir, 'contracts'), { recursive: true, dereference: true }),
   ]);
   for (const rel of REQUIRED_SDK_TOOLING_FILES) {
     if (!existsSync(path.join(sdkDir, ...rel.split('/')))) {
@@ -1089,40 +1371,40 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     }
   }
 
-  const docsInfo = await stageLinuxDocsAndExamples(sdkDir);
+  const docsInfo = await stageLinuxDocsAndExamples(sdkDir, profile);
 
-  // ELF64 binary dependency closure + R13 Debian 12 GLIBC baseline (`<= GLIBC_2.36`) + x86-64-v2 ISA audit
+  // ELF64 binary dependency closure + R13 Debian 12 GLIBC baseline (`<= GLIBC_2.36`) + x86-64-v2 ISA audit (x64)
   const shippingElfRuntimeBinaries = [
     path.join(sdkDir, 'bin', 'tsfg-runtime'),
     path.join(sdkDir, 'bin', 'tsfg-vm'),
     path.join(sdkDir, 'lib', 'libtsfg_runtime.so'),
   ];
-  const elfDepAudit = await auditElf64DependencyAndGlibcBaseline(
+  const elfDepAudit = await auditLinuxElf64Binaries(
     [
       ...shippingElfRuntimeBinaries,
       path.join(sdkDir, 'bin', 'tsfg-frontend'),
       path.join(sdkDir, 'bin', 'tsfgc'),
       ...(compiler.coreIrSo ? [path.join(sdkDir, 'bin', 'libtsfg_core_ir.so')] : []),
     ],
-    { maxGlibc: opts.maxGlibc ?? R13_LINUX_GLIBC_BASELINE },
+    { arch: profile.arch, maxGlibc: opts.maxGlibc ?? R13_LINUX_GLIBC_BASELINE },
   );
   if (!elfDepAudit.ok) {
-    throw new Error(`linux-sdk: ELF64/GLIBC audit failed: ${JSON.stringify(elfDepAudit.violations)}`);
+    throw new Error(`linux-sdk (${profile.arch}): ELF64/GLIBC audit failed: ${JSON.stringify(elfDepAudit.violations)}`);
   }
   const elfAudits = elfDepAudit.binaries.map(({ fullPath: _fp, ...rest }) => rest);
 
-  const isaAudit = opts.auditIsa === false
+  const isaAudit = profile.arch !== 'x64' || opts.auditIsa === false
     ? null
     : auditShippingRuntimeIsaBaseline(shippingElfRuntimeBinaries, { objdumpExe: opts.objdumpExe });
   if (isaAudit && !isaAudit.ok) {
-    throw new Error(`linux-sdk: x86-64-v2 ISA baseline violation: ${JSON.stringify(isaAudit.violations)}`);
+    throw new Error(`linux-sdk (${profile.arch}): x86-64-v2 ISA baseline violation: ${JSON.stringify(isaAudit.violations)}`);
   }
 
   const archiveAudits = await Promise.all([
     inspectUnixStaticArchive(path.join(sdkDir, 'lib', 'libtsfg_runtime.a')),
   ]);
   for (const a of archiveAudits) {
-    if (!a.ok) throw new Error(`linux-sdk: archive audit failed for ${a.path}: ${JSON.stringify(a)}`);
+    if (!a.ok) throw new Error(`linux-sdk (${profile.arch}): archive audit failed for ${a.path}: ${JSON.stringify(a)}`);
   }
 
   const spdxAudit = await auditSpdxAndGenerateSbom(REPO_ROOT);
@@ -1131,7 +1413,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   const sdkFiles = await listFilesRecursive(sdkDir);
   const zeroNodeAudit = auditZeroNodeSdkFiles(sdkFiles);
   if (!zeroNodeAudit.ok) {
-    throw new Error(`linux-sdk: zero-Node SDK violation: ${JSON.stringify(zeroNodeAudit.violations)}`);
+    throw new Error(`linux-sdk (${profile.arch}): zero-Node SDK violation: ${JSON.stringify(zeroNodeAudit.violations)}`);
   }
   const entries = [];
   let totalBytes = 0;
@@ -1151,6 +1433,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
       path: path.isAbsolute(archPath) ? path.relative(sdkDir, archPath).replace(/\\/g, '/') : archPath,
     })),
     components: {
+      coreIrAArch64Target: Boolean(compiler.coreIrAArch64Target),
       coreIrSharedLib: Boolean(compiler.coreIrSo),
       coreIrWasm32Target: Boolean(compiler.coreIrWasm32Target),
       descriptors,
@@ -1165,8 +1448,8 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
     ...(isaAudit ? { isaBaselineAudits: isaAudit.binaries } : {}),
     packageKind: 'sdk-lightweight',
     sbomDigest: spdxAudit.sbomDigest,
-    sdkName: 'tsfg-sdk-linux-x64',
-    target: LINUX_X64_TARGET,
+    sdkName: profile.sdkName,
+    target: profile.targetObj,
     totalBytes,
     version,
     zeroNodeAudit: { nodeBinaries: zeroNodeAudit.nodeBinaries, productScripts: zeroNodeAudit.productScripts },
@@ -1195,7 +1478,7 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   if (opts.archivePath) {
     archivePath = path.resolve(opts.archivePath);
     await mkdir(path.dirname(archivePath), { recursive: true });
-    createTarGzArchive(sdkDir, archivePath, 'linux-sdk');
+    createTarGzArchive(sdkDir, archivePath, `linux-sdk-${profile.arch}`);
     archiveBytes = (await readFile(archivePath)).length;
   }
 
@@ -1214,6 +1497,14 @@ export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
   };
 }
 
+export async function buildLinuxX64ProductSdk(outDir, opts = {}) {
+  return buildLinuxProductSdk(outDir, { ...opts, arch: 'x64' });
+}
+
+export async function buildLinuxArm64ProductSdk(outDir, opts = {}) {
+  return buildLinuxProductSdk(outDir, { ...opts, arch: 'arm64' });
+}
+
 function cliFlagValue(flag) {
   const idx = process.argv.indexOf(flag);
   return idx >= 0 ? process.argv[idx + 1] : undefined;
@@ -1223,6 +1514,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (process.argv.includes('--fast-dev') || process.argv.includes('--fast-link')) {
     throw new Error('linux-sdk: --fast-dev is forbidden in release Linux SDK packaging');
   }
+  const arch = cliFlagValue('--arch') ?? 'x64';
+  const profile = resolveLinuxArchProfile(arch);
   const outDir = cliFlagValue('--out');
   const archivePath = cliFlagValue('--archive');
   const tcOutDir = cliFlagValue('--aot-toolchain-out');
@@ -1235,6 +1528,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const go = cliFlagValue('--go');
   const zig = cliFlagValue('--zig');
   const llvmBinDir = cliFlagValue('--llvm-bin');
+  const mlirSdkDir = cliFlagValue('--mlir-sdk');
   const sysroot = cliFlagValue('--sysroot');
   const forceRebuild = process.argv.includes('--force-rebuild');
   const requireCoreIrSo = process.argv.includes('--require-core-ir');
@@ -1242,7 +1536,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     ? false
     : (process.argv.includes('--build-core-ir') ? true : undefined);
 
-  const res = await buildLinuxX64ProductSdk(outDir, {
+  const res = await buildLinuxProductSdk(outDir, {
+    arch: profile.arch,
     archivePath,
     version,
     coreIrSo,
@@ -1251,15 +1546,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     go,
     zig,
     llvmBinDir,
+    mlirSdkDir,
     sysroot,
     forceRebuild,
     buildCoreIr,
     requireCoreIrSo,
     requireWasmCoreIr: requireCoreIrSo,
+    requireAArch64CoreIr: requireCoreIrSo,
   });
   let tcRes = null;
   if (tcOutDir || tcArchivePath) {
-    tcRes = await buildLinuxX64AotToolchain(tcOutDir, {
+    tcRes = await buildLinuxAotToolchain(tcOutDir, {
+      arch: profile.arch,
       archivePath: tcArchivePath,
       version,
       llvmBinDir,
@@ -1276,8 +1574,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
 
   process.stdout.write(JSON.stringify({
     status: 'ok',
+    arch: profile.arch,
     version: res.manifest.version,
-    target: LINUX_X64_TARGET.target,
+    target: profile.targetName,
     sdkDir: res.sdkDir,
     archivePath: res.archivePath,
     archiveBytes: res.archiveBytes,
@@ -1285,6 +1584,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     totalBytes: res.manifest.totalBytes,
     glibcBaseline: res.manifest.glibcBaseline,
     coreIrWasm32Target: res.manifest.components.coreIrWasm32Target,
+    coreIrAArch64Target: res.manifest.components.coreIrAArch64Target,
     sdkDigest: res.sdkDigest,
     aotToolchain: tcRes ? {
       toolchainDir: tcRes.toolchainDir,
@@ -1297,6 +1597,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     elfBinaries: res.elfAudits.map((a) => ({
       path: a.path,
       bytes: a.bytes,
+      eMachine: a.eMachine,
       needed: a.needed,
       maxGlibcVersion: a.maxGlibcVersion,
     })),

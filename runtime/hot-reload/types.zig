@@ -41,6 +41,7 @@ pub const HotReloadError = error{
     SchemaMigrationFailed,
     InvalidBatchDescriptor,
     RuntimeStopped,
+    CapabilityDenied,
     OutOfMemory,
 };
 

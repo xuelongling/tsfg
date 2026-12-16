@@ -191,6 +191,7 @@ pub const SystemKernel = union(enum) {
     native_aot_scale_add_1d: struct {
         func: NativeScaleAdd1DFn,
         func_avx2: ?NativeScaleAdd1DFn = null,
+        func_neon: ?NativeScaleAdd1DFn = null,
         dst: FieldRef,
         src: FieldRef,
         param_idx: u16 = 0,
@@ -198,6 +199,7 @@ pub const SystemKernel = union(enum) {
     native_aot_integrate_2d: struct {
         func: NativeIntegrate2DFn,
         func_avx2: ?NativeIntegrate2DFn = null,
+        func_neon: ?NativeIntegrate2DFn = null,
         pos_x: FieldRef,
         pos_y: FieldRef,
         vel_x: FieldRef,
@@ -207,6 +209,7 @@ pub const SystemKernel = union(enum) {
     native_aot_generic: struct {
         func: NativeGenericSoaFn,
         func_avx2: ?NativeGenericSoaFn = null,
+        func_neon: ?NativeGenericSoaFn = null,
         fields: []const FieldRef,
     },
 };
@@ -272,7 +275,7 @@ pub const ScheduleStats = struct {
     tasks_stolen: usize = 0,
     distinct_workers: usize = 0,
     used_simd: bool = false,
-    active_isa: isa_dispatch.IsaTier = .x86_64_v2,
+    active_isa: isa_dispatch.IsaTier = isa_dispatch.DEFAULT_ISA_TIER,
     trapped: bool = false,
     first_trap_system: usize = 0,
     first_trap_row: usize = 0,
@@ -832,7 +835,7 @@ fn executeSystemOnChunk(
             const dst = try bound_cols[nat.dst.access_idx].fieldSliceF32(nat.dst.field_idx, chunk.len);
             const src = try bound_cols[nat.src.access_idx].fieldSliceF32(nat.src.field_idx, chunk.len);
             const scale = if (nat.param_idx < sys.params_f32.len) sys.params_f32[nat.param_idx] else 1.0;
-            const pair = isa_dispatch.DualIsaKernelPair(NativeScaleAdd1DFn){ .v2 = nat.func, .avx2 = nat.func_avx2 };
+            const pair = isa_dispatch.DualIsaKernelPair(NativeScaleAdd1DFn){ .v2 = nat.func, .avx2 = nat.func_avx2, .neon = nat.func_neon };
             const rc = pair.select()(dst.ptr, src.ptr, @intCast(chunk.len), scale);
             if (rc < 0) {
                 const trap_idx: usize = @intCast(-rc - 1);
@@ -850,7 +853,7 @@ fn executeSystemOnChunk(
             const vx = try bound_cols[nat.vel_x.access_idx].fieldSliceF32(nat.vel_x.field_idx, chunk.len);
             const vy = try bound_cols[nat.vel_y.access_idx].fieldSliceF32(nat.vel_y.field_idx, chunk.len);
             const dt = if (nat.param_idx < sys.params_f32.len) sys.params_f32[nat.param_idx] else 1.0;
-            const pair = isa_dispatch.DualIsaKernelPair(NativeIntegrate2DFn){ .v2 = nat.func, .avx2 = nat.func_avx2 };
+            const pair = isa_dispatch.DualIsaKernelPair(NativeIntegrate2DFn){ .v2 = nat.func, .avx2 = nat.func_avx2, .neon = nat.func_neon };
             const rc = pair.select()(px.ptr, py.ptr, vx.ptr, vy.ptr, @intCast(chunk.len), dt);
             if (rc < 0) {
                 const trap_idx: usize = @intCast(-rc - 1);
@@ -867,7 +870,7 @@ fn executeSystemOnChunk(
                 ptrs[fi] = raw.ptr;
             }
             const fptr: [*]const f32 = if (sys.params_f32.len > 0) sys.params_f32.ptr else @as([*]const f32, @ptrCast(&[_]f32{0}));
-            const pair = isa_dispatch.DualIsaKernelPair(NativeGenericSoaFn){ .v2 = nat.func, .avx2 = nat.func_avx2 };
+            const pair = isa_dispatch.DualIsaKernelPair(NativeGenericSoaFn){ .v2 = nat.func, .avx2 = nat.func_avx2, .neon = nat.func_neon };
             const rc = pair.select()(&ptrs, @intCast(nat.fields.len), @intCast(chunk.len), fptr, @intCast(sys.params_f32.len));
             if (rc < 0) {
                 const trap_idx: usize = @intCast(-rc - 1);

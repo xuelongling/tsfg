@@ -987,7 +987,7 @@ fn executeNativeBatchPatch(p: NativeBatchParams, bridge: *core_mod.CoreIrBridge)
     const only_joined = std.mem.join(allocator, ",", dirty_ids.items) catch return 0;
     defer allocator.free(only_joined);
 
-    const mode = if (rt.platform.IS_LINUX) "hot-so" else "hot-dll";
+    const mode = if (rt.platform.IS_DARWIN) "hot-dylib" else if (rt.platform.IS_LINUX) "hot-so" else "hot-dll";
     const profile = if (p.fast_link) "debug" else "release";
     const emit_flags = aot_mod.buildCoreIrEmitFlags(rt.platform.TARGET_NAME, mode, profile, p.fast_link, null, false);
     const triple = aot_mod.targetToTriple(rt.platform.TARGET_NAME);

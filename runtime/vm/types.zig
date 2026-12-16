@@ -51,6 +51,7 @@ pub const HotPatchError = error{
     SymbolNotFound,
     NoRollbackHistory,
     StaleCodeVersion,
+    CapabilityDenied,
     OutOfMemory,
 };
 

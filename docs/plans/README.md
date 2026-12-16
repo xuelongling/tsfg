@@ -28,6 +28,7 @@ docs/plans/
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
+| tsfg ARM64 多平台扩展（Tier 1 `linux-aarch64-gnu` + Tier 2 `macos-arm64` / `android-arm64` / `ios-arm64`，`ECP 2026-0016`） | 2026-12 | Phase 1 治理与契约 `1.3.0` 已落地，全链路并行实施中 | [plan.md](active/2026-12-arm64-linux-macos-mobile/plan.md) / [progress.md](active/2026-12-arm64-linux-macos-mobile/progress.md) |
 
 ## 已归档专项（Archive）
 

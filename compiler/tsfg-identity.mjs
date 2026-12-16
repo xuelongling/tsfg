@@ -37,8 +37,64 @@ export const WASM32_WEB_TARGET = Object.freeze({
   triple: 'wasm32-unknown-unknown',
 });
 
+export const AARCH64_ELF_DATA_LAYOUT =
+  'e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32';
+
+export const AARCH64_MACHO_DATA_LAYOUT =
+  'e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32';
+
+export const LINUX_ARM64_TARGET = Object.freeze({
+  callingConvention: 'aapcs64_c',
+  dataLayout: AARCH64_ELF_DATA_LAYOUT,
+  llvmDataLayout: AARCH64_ELF_DATA_LAYOUT,
+  pointerBits: 64,
+  target: 'linux-aarch64-gnu',
+  triple: 'aarch64-unknown-linux-gnu',
+});
+
+export const ANDROID_ARM64_TARGET = Object.freeze({
+  callingConvention: 'aapcs64_c',
+  dataLayout: AARCH64_ELF_DATA_LAYOUT,
+  llvmDataLayout: AARCH64_ELF_DATA_LAYOUT,
+  pointerBits: 64,
+  target: 'android-arm64',
+  triple: 'aarch64-linux-android24',
+});
+
+export const MACOS_ARM64_TARGET = Object.freeze({
+  callingConvention: 'darwin_arm64_c',
+  dataLayout: AARCH64_MACHO_DATA_LAYOUT,
+  llvmDataLayout: AARCH64_MACHO_DATA_LAYOUT,
+  pointerBits: 64,
+  target: 'macos-arm64',
+  triple: 'aarch64-apple-macosx13.0.0',
+});
+
+export const IOS_ARM64_TARGET = Object.freeze({
+  callingConvention: 'darwin_arm64_c',
+  dataLayout: AARCH64_MACHO_DATA_LAYOUT,
+  llvmDataLayout: AARCH64_MACHO_DATA_LAYOUT,
+  pointerBits: 64,
+  target: 'ios-arm64',
+  triple: 'aarch64-apple-ios16.0',
+});
+
+export const IOS_ARM64_SIM_TARGET = Object.freeze({
+  callingConvention: 'darwin_arm64_c',
+  dataLayout: AARCH64_MACHO_DATA_LAYOUT,
+  llvmDataLayout: AARCH64_MACHO_DATA_LAYOUT,
+  pointerBits: 64,
+  target: 'ios-arm64-sim',
+  triple: 'aarch64-apple-ios16.0-simulator',
+});
+
 export const TARGET_DESCRIPTORS = Object.freeze({
+  'android-arm64': ANDROID_ARM64_TARGET,
+  'ios-arm64': IOS_ARM64_TARGET,
+  'ios-arm64-sim': IOS_ARM64_SIM_TARGET,
+  'linux-aarch64-gnu': LINUX_ARM64_TARGET,
   'linux-x86_64-gnu': LINUX_X64_TARGET,
+  'macos-arm64': MACOS_ARM64_TARGET,
   'wasm32-web': WASM32_WEB_TARGET,
   'windows-x86_64-msvc': WINDOWS_X64_TARGET,
 });
@@ -70,6 +126,36 @@ export function resolveTargetDescriptor(targetOrName = WINDOWS_X64_TARGET) {
     }
     if (key === 'windows-x86_64-msvc' || key === 'x86_64-pc-windows-msvc') {
       return WINDOWS_X64_TARGET;
+    }
+    if (key === 'linux-arm64' || key === 'linux-aarch64-gnu' || key === 'aarch64-unknown-linux-gnu') {
+      return LINUX_ARM64_TARGET;
+    }
+    if (key === 'android-arm64' || key === 'aarch64-linux-android' || key.startsWith('aarch64-linux-android')) {
+      return ANDROID_ARM64_TARGET;
+    }
+    if (
+      key === 'macos-arm64' ||
+      key === 'aarch64-apple-darwin' ||
+      key === 'arm64-apple-darwin' ||
+      key.startsWith('aarch64-apple-macosx') ||
+      key.startsWith('arm64-apple-macosx')
+    ) {
+      return MACOS_ARM64_TARGET;
+    }
+    if (
+      key === 'ios-arm64-sim' ||
+      key === 'aarch64-apple-ios-simulator' ||
+      ((key.startsWith('aarch64-apple-ios') || key.startsWith('arm64-apple-ios')) && key.endsWith('-simulator'))
+    ) {
+      return IOS_ARM64_SIM_TARGET;
+    }
+    if (
+      key === 'ios-arm64' ||
+      key === 'aarch64-apple-ios' ||
+      key.startsWith('aarch64-apple-ios') ||
+      key.startsWith('arm64-apple-ios')
+    ) {
+      return IOS_ARM64_TARGET;
     }
     throw new TypeError(`r04-unknown-target: unsupported target '${targetOrName}'`);
   }

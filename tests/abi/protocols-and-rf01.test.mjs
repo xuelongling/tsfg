@@ -8,10 +8,15 @@ import { rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import {
+  ANDROID_ARM64_TARGET,
   contractSetId,
   effectHash,
   functionId,
   HANDLE_LAYOUT,
+  IOS_ARM64_SIM_TARGET,
+  IOS_ARM64_TARGET,
+  LINUX_ARM64_TARGET,
+  MACOS_ARM64_TARGET,
   sha256,
   signatureHash,
   typeIdFnPtr,
@@ -22,7 +27,7 @@ import {
   typeIdStringView,
   WINDOWS_X64_TARGET,
 } from '../../compiler/tsfg-identity.mjs';
-import { emitAbiArtifact } from '../../compiler/abi.mjs';
+import { emitAbiArtifact, validateAbiArtifact } from '../../compiler/abi.mjs';
 import {
   emitCompilerServiceMessage,
   emitCoreIrExchange,
@@ -305,4 +310,152 @@ test('R04 Core IR Exchange, Native Patch (.tpatch + GC stackmap), Module Reload,
     () => emitCompilerServiceMessage({ direction: 'response', epoch: 11, operation: 'compile_patch', requestId: 'x', status: 'rejected' }),
     /r04-service-diag/,
   );
+});
+
+test('R04 ARM64 ABI (darwin_arm64_c vs aapcs64_c): DarwinPCS packs scalars & HFAs sub-8B while non-HFA composites occupy 8B-aligned slots', () => {
+  const types = [
+    { kind: 'struct', name: 'S1', fields: [{ name: 'a', type: 'u8' }] },
+    { kind: 'struct', name: 'S4', fields: [{ name: 'a', type: 'i32' }] },
+    { kind: 'struct', name: 'S12', fields: [{ name: 'a', type: 'i32' }, { name: 'b', type: 'i32' }, { name: 'c', type: 'i32' }] },
+    { kind: 'struct', name: 'Hfa1', fields: [{ name: 'x', type: 'f32' }] },
+    { kind: 'struct', name: 'Hfa3', fields: [{ name: 'x', type: 'f32' }, { name: 'y', type: 'f32' }, { name: 'z', type: 'f32' }] },
+  ];
+  const functions = [
+    {
+      name: 'spillNonHfa',
+      returnType: 'i32',
+      params: [
+        { name: 'r0', type: 'i64' }, { name: 'r1', type: 'i64' }, { name: 'r2', type: 'i64' }, { name: 'r3', type: 'i64' },
+        { name: 'r4', type: 'i64' }, { name: 'r5', type: 'i64' }, { name: 'r6', type: 'i64' }, { name: 'r7', type: 'i64' },
+        { name: 's0', type: 'u8' },
+        { name: 's1', type: 'S1' },
+        { name: 's2', type: 'u8' },
+        { name: 's3', type: 'S4' },
+        { name: 's4', type: 'u8' },
+        { name: 's5', type: 'S12' },
+        { name: 's6', type: 'u8' },
+      ],
+    },
+    {
+      name: 'spillHfa',
+      returnType: 'f32',
+      params: [
+        { name: 'd0', type: 'f64' }, { name: 'd1', type: 'f64' }, { name: 'd2', type: 'f64' }, { name: 'd3', type: 'f64' },
+        { name: 'd4', type: 'f64' }, { name: 'd5', type: 'f64' }, { name: 'd6', type: 'f64' }, { name: 'd7', type: 'f64' },
+        { name: 'f0', type: 'f32' },
+        { name: 'h1', type: 'Hfa1' },
+        { name: 'f2', type: 'f32' },
+        { name: 'h3', type: 'Hfa3' },
+        { name: 'f4', type: 'f32' },
+      ],
+    },
+  ];
+
+  // DarwinPCS (macos-arm64): exact match to Clang 22.1.6 `--target=aarch64-apple-macosx13.0.0`
+  const macAbi = emitAbiArtifact({ target: MACOS_ARM64_TARGET, types, functions });
+  const macVer = validateAbiArtifact(macAbi.bytes, { target: 'macos-arm64' });
+  assert.equal(macVer.payload.callingConvention, 'darwin_arm64_c');
+  const macNonHfa = macVer.payload.functions.find((f) => f.name === 'spillNonHfa');
+  assert.deepEqual(
+    macNonHfa.params.slice(8).map((p) => p.location),
+    ['STACK_0', 'STACK_8', 'STACK_16', 'STACK_24', 'STACK_32', 'STACK_40', 'STACK_56'],
+  );
+  const macHfa = macVer.payload.functions.find((f) => f.name === 'spillHfa');
+  assert.deepEqual(
+    macHfa.params.slice(8).map((p) => p.location),
+    ['STACK_0', 'STACK_4', 'STACK_8', 'STACK_12', 'STACK_24'],
+  );
+
+  // AAPCS64 (linux-aarch64-gnu): every spilled parameter occupies 8-byte-aligned multiples of 8B
+  const linAbi = emitAbiArtifact({ target: LINUX_ARM64_TARGET, types, functions });
+  const linVer = validateAbiArtifact(linAbi.bytes, { target: 'linux-aarch64-gnu' });
+  assert.equal(linVer.payload.callingConvention, 'aapcs64_c');
+  const linNonHfa = linVer.payload.functions.find((f) => f.name === 'spillNonHfa');
+  assert.deepEqual(
+    linNonHfa.params.slice(8).map((p) => p.location),
+    ['STACK_0', 'STACK_8', 'STACK_16', 'STACK_24', 'STACK_32', 'STACK_40', 'STACK_56'],
+  );
+  const linHfa = linVer.payload.functions.find((f) => f.name === 'spillHfa');
+  assert.deepEqual(
+    linHfa.params.slice(8).map((p) => p.location),
+    ['STACK_0', 'STACK_8', 'STACK_16', 'STACK_24', 'STACK_40'],
+  );
+});
+
+test('R04 Native Patch (.tpatch) ARM64 & iOS compliance validation (JS === Zig parity)', async () => {
+  const validatorExe = await ensureR04ValidatorExe();
+  const fnId = functionId('/src/hot.ts', 'tick', 'i32', ['i32']);
+  const sigHash = signatureHash('i32', ['i32']);
+  const effHash = effectHash({ reads: ['Position'], writes: ['Position'] });
+  const captureHash = sha256('capture-env-v1');
+  const schemaV1 = sha256('module-static-schema-v1');
+
+  const makePatch = (target, format, abiCallConv) =>
+    emitNativePatch({
+      abiHash: sha256(`abi-${target.target}`),
+      artifact: { byteSize: 4096, format, sha256: sha256(`artifact-${target.target}-${format}`) },
+      codeVersion: 2,
+      epoch: 10,
+      functions: [
+        {
+          ...(abiCallConv !== undefined ? { abiCallConv } : {}),
+          captureLayoutHash: captureHash,
+          effectHash: effHash,
+          entrySymbol: 'tsfg_hot_tick_v2',
+          functionId: fnId,
+          signatureHash: sigHash,
+          stackMap: [],
+          tierAdapter: 'direct_c_abi',
+        },
+      ],
+      moduleId: sha256('/src/hot.ts'),
+      patchId: sha256(`patch-${target.target}-${format}`),
+      staticSchemaHash: schemaV1,
+      target,
+    });
+
+  // Valid ARM64 patches accepted by BOTH JS and Zig
+  const validCases = [
+    [IOS_ARM64_TARGET, 'macho-static-obj', 'darwin_arm64_c'],
+    [IOS_ARM64_SIM_TARGET, 'macho-static-obj', 'darwin_arm64_c'],
+    [MACOS_ARM64_TARGET, 'macho-dylib', 'darwin_arm64_c'],
+    [MACOS_ARM64_TARGET, 'macho-static-obj', 'darwin_arm64_c'],
+    [LINUX_ARM64_TARGET, 'elf-so', 'aapcs64_c'],
+    [LINUX_ARM64_TARGET, 'elf-static-obj', 'aapcs64_c'],
+    [ANDROID_ARM64_TARGET, 'elf-so', 'aapcs64_c'],
+    [ANDROID_ARM64_TARGET, 'elf-static-obj', 'aapcs64_c'],
+  ];
+  for (const [target, fmt, cc] of validCases) {
+    const p = makePatch(target, fmt, cc);
+    validateNativePatch(p.bytes);
+    assert.equal(zigValidate(validatorExe, 'native-patch', p.bytes).status, 0, `${target.target}/${fmt}/${cc}`);
+  }
+
+  // Default callingConvention resolves `arm64-apple-*` triples to `darwin_arm64_c`
+  const arm64AliasPatch = makePatch(
+    { ...MACOS_ARM64_TARGET, triple: 'arm64-apple-macosx13.0.0' },
+    'macho-dylib',
+    undefined,
+  );
+  assert.equal(arm64AliasPatch.payload.functions[0].abiCallConv, 'darwin_arm64_c');
+
+  // Invalid format or callingConvention MUST be rejected by BOTH JS and Zig
+  const invalidCases = [
+    [IOS_ARM64_TARGET, 'macho-dylib', 'darwin_arm64_c', /r04-patch-target-format-mismatch/],
+    [IOS_ARM64_SIM_TARGET, 'macho-dylib', 'darwin_arm64_c', /r04-patch-target-format-mismatch/],
+    [IOS_ARM64_TARGET, 'elf-so', 'darwin_arm64_c', /r04-patch-target-format-mismatch/],
+    [IOS_ARM64_TARGET, 'coff-dll', 'darwin_arm64_c', /r04-patch-target-format-mismatch/],
+    [IOS_ARM64_TARGET, 'macho-static-obj', 'aapcs64_c', /r04-patch-target-call-conv-mismatch/],
+    [IOS_ARM64_TARGET, 'macho-static-obj', 'win64_c', /r04-patch-target-call-conv-mismatch/],
+    [MACOS_ARM64_TARGET, 'elf-so', 'darwin_arm64_c', /r04-patch-target-format-mismatch/],
+    [MACOS_ARM64_TARGET, 'macho-dylib', 'aapcs64_c', /r04-patch-target-call-conv-mismatch/],
+    [LINUX_ARM64_TARGET, 'macho-dylib', 'aapcs64_c', /r04-patch-target-format-mismatch/],
+    [LINUX_ARM64_TARGET, 'elf-so', 'darwin_arm64_c', /r04-patch-target-call-conv-mismatch/],
+    [ANDROID_ARM64_TARGET, 'elf-so', 'win64_c', /r04-patch-target-call-conv-mismatch/],
+  ];
+  for (const [target, fmt, cc, errRe] of invalidCases) {
+    const p = makePatch(target, fmt, cc);
+    assert.throws(() => validateNativePatch(p.bytes), errRe, `${target.target}/${fmt}/${cc} JS`);
+    assert.notEqual(zigValidate(validatorExe, 'native-patch', p.bytes).status, 0, `${target.target}/${fmt}/${cc} Zig`);
+  }
 });

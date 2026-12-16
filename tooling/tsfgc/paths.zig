@@ -208,8 +208,24 @@ pub const SdkPaths = struct {
         return self.allocator.dupe(u8, name);
     }
 
+    fn targetRuntimeMatrixSlug(target_name: []const u8, web_threading: ?[]const u8) []const u8 {
+        if (std.mem.eql(u8, target_name, "wasm32-web")) {
+            const is_shared_web = if (web_threading) |wt| std.mem.eql(u8, wt, "shared") else false;
+            return if (is_shared_web) "wasm32-web-shared" else "wasm32-web-single";
+        }
+        if (std.mem.eql(u8, target_name, "linux-x86_64-gnu") or std.mem.eql(u8, target_name, "linux-x64")) return "linux-x64";
+        if (std.mem.eql(u8, target_name, "linux-aarch64-gnu") or std.mem.eql(u8, target_name, "linux-arm64")) return "linux-arm64";
+        if (std.mem.eql(u8, target_name, "macos-arm64") or std.mem.eql(u8, target_name, "aarch64-apple-darwin")) return "macos-arm64";
+        if (std.mem.eql(u8, target_name, "android-arm64") or std.mem.eql(u8, target_name, "aarch64-linux-android")) return "android-arm64";
+        if (std.mem.eql(u8, target_name, "ios-arm64") or std.mem.eql(u8, target_name, "aarch64-apple-ios")) return "ios-arm64";
+        if (std.mem.eql(u8, target_name, "ios-arm64-sim") or std.mem.eql(u8, target_name, "aarch64-apple-ios-simulator")) return "ios-arm64-sim";
+        if (std.mem.eql(u8, target_name, "windows-x86_64-msvc")) return "windows-x64";
+        return target_name;
+    }
+
     pub fn resolveRuntimeStaticLibAlloc(self: *const SdkPaths, target_name: []const u8, web_threading: ?[]const u8) !?[]u8 {
         var env_buf: [1024]u8 = undefined;
+        const slug = targetRuntimeMatrixSlug(target_name, web_threading);
         if (std.mem.eql(u8, target_name, "wasm32-web")) {
             const is_shared_web = if (web_threading) |wt| std.mem.eql(u8, wt, "shared") else false;
             const variant_env = if (is_shared_web) "TSFG_WASM_SHARED_RUNTIME_LIB" else "TSFG_WASM_SINGLE_RUNTIME_LIB";
@@ -219,10 +235,15 @@ pub const SdkPaths = struct {
             if (rt.platform.getEnvBuf("TSFG_WASM_RUNTIME_LIB", &env_buf)) |v| {
                 if (ju.fileExists(self.io, v)) return try self.allocator.dupe(u8, v);
             }
-            const variant_dir = if (is_shared_web) "wasm32-web-shared" else "wasm32-web-single";
+            if (rt.platform.getEnvBuf("TSFG_RUNTIME_TARGETS_DIR", &env_buf)) |rtd| {
+                const p_rt = try std.fs.path.join(self.allocator, &.{ rtd, "lib", slug, "libtsfg_runtime.a" });
+                if (ju.fileExists(self.io, p_rt)) return p_rt;
+                self.allocator.free(p_rt);
+            }
             const flat_variant = if (is_shared_web) "libtsfg_runtime_wasm32_shared.a" else "libtsfg_runtime_wasm32_single.a";
             const wasm_candidates = [_][]const []const u8{
-                &.{ self.sdk_root, "lib", variant_dir, "libtsfg_runtime.a" },
+                &.{ self.sdk_root, "runtime-targets", "lib", slug, "libtsfg_runtime.a" },
+                &.{ self.sdk_root, "lib", slug, "libtsfg_runtime.a" },
                 &.{ self.sdk_root, "lib", flat_variant },
                 &.{ self.exe_dir, flat_variant },
                 &.{ self.sdk_root, "lib", "wasm32-web", "libtsfg_runtime.a" },
@@ -231,7 +252,7 @@ pub const SdkPaths = struct {
             };
             if (try self.firstExistingJoin(&wasm_candidates)) |p| return p;
             if (rt.platform.getEnvBuf("TSFG_BUILD_ROOT", &env_buf)) |br| {
-                const p_var = try std.fs.path.join(self.allocator, &.{ br, variant_dir, "libtsfg_runtime.a" });
+                const p_var = try std.fs.path.join(self.allocator, &.{ br, slug, "libtsfg_runtime.a" });
                 if (ju.fileExists(self.io, p_var)) return p_var;
                 self.allocator.free(p_var);
                 const p = try std.fs.path.join(self.allocator, &.{ br, "wasm32-web", "libtsfg_runtime.a" });
@@ -240,20 +261,68 @@ pub const SdkPaths = struct {
             }
             return null;
         }
-        const is_linux_target = std.mem.eql(u8, target_name, "linux-x86_64-gnu");
-        const lib_name = if (is_linux_target) "libtsfg_runtime.a" else "tsfg_runtime.lib";
-        if (!is_linux_target) {
+
+        const is_windows_target = std.mem.eql(u8, target_name, "windows-x86_64-msvc");
+        const lib_name = if (is_windows_target) "tsfg_runtime.lib" else "libtsfg_runtime.a";
+
+        // Target-specific environment overrides
+        const target_env_var: ?[]const u8 = if (std.mem.eql(u8, slug, "linux-arm64"))
+            "TSFG_LINUX_ARM64_RUNTIME_LIB"
+        else if (std.mem.eql(u8, slug, "macos-arm64"))
+            "TSFG_MACOS_ARM64_RUNTIME_LIB"
+        else if (std.mem.eql(u8, slug, "android-arm64"))
+            "TSFG_ANDROID_ARM64_RUNTIME_LIB"
+        else if (std.mem.eql(u8, slug, "ios-arm64"))
+            "TSFG_IOS_ARM64_RUNTIME_LIB"
+        else if (std.mem.eql(u8, slug, "ios-arm64-sim"))
+            "TSFG_IOS_ARM64_SIM_RUNTIME_LIB"
+        else
+            null;
+        if (target_env_var) |ev| {
+            if (rt.platform.getEnvBuf(ev, &env_buf)) |v| {
+                if (ju.fileExists(self.io, v)) return try self.allocator.dupe(u8, v);
+            }
+        }
+
+        const is_host_target = std.mem.eql(u8, target_name, rt.platform.TARGET_NAME);
+        if (is_windows_target or is_host_target) {
             if (rt.platform.getEnvBuf("TSFG_RUNTIME_LIB", &env_buf)) |v| {
                 if (ju.fileExists(self.io, v)) return try self.allocator.dupe(u8, v);
             }
         }
-        const candidates = [_][]const []const u8{
-            &.{ self.sdk_root, "lib", lib_name },
-            &.{ self.exe_dir, lib_name },
+
+        if (rt.platform.getEnvBuf("TSFG_RUNTIME_TARGETS_DIR", &env_buf)) |rtd| {
+            const p_rt = try std.fs.path.join(self.allocator, &.{ rtd, "lib", slug, lib_name });
+            if (ju.fileExists(self.io, p_rt)) return p_rt;
+            self.allocator.free(p_rt);
+        }
+
+        // Target-specific runtime-targets/lib/<slug>/<lib_name> and lib/<slug>/<lib_name>
+        const target_specific_candidates = [_][]const []const u8{
+            &.{ self.sdk_root, "runtime-targets", "lib", slug, lib_name },
+            &.{ self.sdk_root, "lib", slug, lib_name },
         };
-        if (try self.firstExistingJoin(&candidates)) |p| return p;
+        if (try self.firstExistingJoin(&target_specific_candidates)) |p| return p;
+
+        if (std.fs.path.dirname(self.sdk_root)) |parent| {
+            const sibling_rt = try std.fs.path.join(self.allocator, &.{ parent, "tsfg-runtime-targets", "lib", slug, lib_name });
+            if (ju.fileExists(self.io, sibling_rt)) return sibling_rt;
+            self.allocator.free(sibling_rt);
+        }
+
+        // Host SDK lib/ fallback (never return an x86_64 host archive for an ARM64 cross-target!)
+        const allow_host_lib_fallback = is_host_target or is_windows_target or
+            (std.mem.eql(u8, target_name, "linux-x86_64-gnu") and rt.platform.IS_WINDOWS);
+        if (allow_host_lib_fallback) {
+            const host_candidates = [_][]const []const u8{
+                &.{ self.sdk_root, "lib", lib_name },
+                &.{ self.exe_dir, lib_name },
+            };
+            if (try self.firstExistingJoin(&host_candidates)) |p| return p;
+        }
+
         if (rt.platform.getEnvBuf("TSFG_BUILD_ROOT", &env_buf)) |br| {
-            const sub = if (is_linux_target) "linux-x64" else "runtime";
+            const sub = if (is_windows_target) "runtime" else slug;
             const p = try std.fs.path.join(self.allocator, &.{ br, sub, lib_name });
             if (ju.fileExists(self.io, p)) return p;
             self.allocator.free(p);
@@ -309,6 +378,10 @@ pub const SdkPaths = struct {
 
     pub fn resolveLdLldExeAlloc(self: *const SdkPaths) ![]u8 {
         return self.resolveLlvmToolExeAlloc("TSFG_LD_LLD", "ld.lld");
+    }
+
+    pub fn resolveLd64LldExeAlloc(self: *const SdkPaths) ![]u8 {
+        return self.resolveLlvmToolExeAlloc("TSFG_LD64_LLD", "ld64.lld");
     }
 
     pub fn resolveWasmLdExeAlloc(self: *const SdkPaths) ![]u8 {

@@ -1090,3 +1090,57 @@ test "S10 Regression: defer_fuel verifier rejects dangling/cross-block chains an
     try std.testing.expectEqualStrings("r01-t-borrow-conflict", res.code);
     try std.testing.expectEqual(@as(u64, 2), res.fuel_consumed);
 }
+
+test "S10 ARM64 NEON 128-bit SIMD tier matches scalar bit-for-bit across f32/i32/f64" {
+    if (comptime platform.IS_AARCH64) {
+        try std.testing.expectEqual(SimdExecTier.arm64_neon_v4, dispatch_simd.activeSimdTier());
+    }
+
+    const n: usize = 19;
+    var a_f32: [n]f32 align(16) = undefined;
+    var b_f32: [n]f32 align(16) = undefined;
+    var dst_sc: [n]f32 align(16) = undefined;
+    var dst_neon: [n]f32 align(16) = undefined;
+    fillEdgeF32Pattern(&a_f32, 1);
+    fillEdgeF32Pattern(&b_f32, 4);
+    fillEdgeF32Pattern(&dst_sc, 7);
+    dst_neon = dst_sc;
+
+    const c_sc = [_]types.EcsColSlice{
+        .{ .ptr = std.mem.sliceAsBytes(&dst_sc).ptr, .stride = 4, .row_count = n, .writable = true, .field_kinds = &.{.f32} },
+        .{ .ptr = std.mem.sliceAsBytes(&a_f32).ptr, .stride = 4, .row_count = n, .writable = false, .field_kinds = &.{.f32} },
+        .{ .ptr = std.mem.sliceAsBytes(&b_f32).ptr, .stride = 4, .row_count = n, .writable = false, .field_kinds = &.{.f32} },
+    };
+    const c_neon = [_]types.EcsColSlice{
+        .{ .ptr = std.mem.sliceAsBytes(&dst_neon).ptr, .stride = 4, .row_count = n, .writable = true, .field_kinds = &.{.f32} },
+        .{ .ptr = std.mem.sliceAsBytes(&a_f32).ptr, .stride = 4, .row_count = n, .writable = false, .field_kinds = &.{.f32} },
+        .{ .ptr = std.mem.sliceAsBytes(&b_f32).ptr, .stride = 4, .row_count = n, .writable = false, .field_kinds = &.{.f32} },
+    };
+    _ = try dispatch_simd.execVcolDirectForTest(.vcol_mul_add_f32, .scalar, &.{ .cols = &c_sc, .row_count = n }, 0, 0, 1, 0, 2, 0, false, 0.0, 0, 0.0);
+    _ = try dispatch_simd.execVcolDirectForTest(.vcol_mul_add_f32, .arm64_neon_v4, &.{ .cols = &c_neon, .row_count = n }, 0, 0, 1, 0, 2, 0, false, 0.0, 0, 0.0);
+    for (0..n) |i| {
+        try std.testing.expectEqual(@as(u32, @bitCast(dst_sc[i])), @as(u32, @bitCast(dst_neon[i])));
+    }
+
+    var a_f64: [n]f64 align(16) = undefined;
+    var b_f64: [n]f64 align(16) = undefined;
+    var d64_sc: [n]f64 align(16) = [_]f64{0.0} ** n;
+    var d64_neon: [n]f64 align(16) = [_]f64{0.0} ** n;
+    fillEdgeF64Pattern(&a_f64, 2);
+    fillEdgeF64Pattern(&b_f64, 5);
+    const c64_sc = [_]types.EcsColSlice{
+        .{ .ptr = std.mem.sliceAsBytes(&d64_sc).ptr, .stride = 8, .row_count = n, .writable = true, .field_kinds = &.{.f64} },
+        .{ .ptr = std.mem.sliceAsBytes(&a_f64).ptr, .stride = 8, .row_count = n, .writable = false, .field_kinds = &.{.f64} },
+        .{ .ptr = std.mem.sliceAsBytes(&b_f64).ptr, .stride = 8, .row_count = n, .writable = false, .field_kinds = &.{.f64} },
+    };
+    const c64_neon = [_]types.EcsColSlice{
+        .{ .ptr = std.mem.sliceAsBytes(&d64_neon).ptr, .stride = 8, .row_count = n, .writable = true, .field_kinds = &.{.f64} },
+        .{ .ptr = std.mem.sliceAsBytes(&a_f64).ptr, .stride = 8, .row_count = n, .writable = false, .field_kinds = &.{.f64} },
+        .{ .ptr = std.mem.sliceAsBytes(&b_f64).ptr, .stride = 8, .row_count = n, .writable = false, .field_kinds = &.{.f64} },
+    };
+    _ = try dispatch_simd.execVcolDirectForTest(.vcol_add_f64, .scalar, &.{ .cols = &c64_sc, .row_count = n }, 0, 0, 1, 0, 2, 0, false, 0.0, 0, 0.0);
+    _ = try dispatch_simd.execVcolDirectForTest(.vcol_add_f64, .arm64_neon_v4, &.{ .cols = &c64_neon, .row_count = n }, 0, 0, 1, 0, 2, 0, false, 0.0, 0, 0.0);
+    for (0..n) |i| {
+        try std.testing.expectEqual(@as(u64, @bitCast(d64_sc[i])), @as(u64, @bitCast(d64_neon[i])));
+    }
+}

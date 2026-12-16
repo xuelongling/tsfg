@@ -436,7 +436,7 @@ pub fn stageNativeDllBatch(
     module_count: u32,
     tmeta_json_opt: ?[]const u8,
 ) HotReloadError!u64 {
-    if (comptime platform.IS_WASM) return error.LibraryLoadFailed;
+    if (comptime !platform.DYNAMIC_NATIVE_CODE_ALLOWED) return error.CapabilityDenied;
     if (self.stopped) return error.RuntimeStopped;
     checkNoDuplicateSpecs(self.allocator, specs) catch |err| {
         recordBatchReject(self);

@@ -2,6 +2,7 @@
 // Native LLVM IR -> MC ObjectFile Hot-Patch Host Shim (`TSFG_EMIT_AOT_ENTRY_HOT`)
 // and Shared-Library Harness (`TSFG_EMIT_AOT_ENTRY_DLL`) Emitter.
 #include "c-abi/aot-entry-emit.h"
+#include "unified/aot/aot-loop-simd.h"
 #include "unified/aot/aot-module-ctx.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
@@ -89,12 +90,16 @@ void markExported(llvm::GlobalValue *gv, bool isWin64) {
 bool emitModuleToObjectBytes(llvm::Module &mod, const AotEntryEmitOptions &opts,
                              std::vector<uint8_t> &outObjBytes, std::string &errorOut) {
   ensureLlvmX86TargetsInitialized();
-  const bool isWasm = (opts.targetTriple == "wasm32-web" || opts.targetTriple.rfind("wasm32", 0) == 0);
+  const std::string normTriple = normalizeAotTargetTriple(opts.targetTriple);
+  const bool isWasm = aot::isWasm32Triple(normTriple);
+  const bool isAArch64 = aot::isAArch64Triple(normTriple);
   if (isWasm) {
     ensureLlvmWebAssemblyTargetsInitialized();
   }
-  llvm::Triple triple(isWasm ? "wasm32-unknown-unknown"
-                             : (opts.targetTriple.empty() ? "x86_64-pc-windows-msvc" : opts.targetTriple));
+  if (isAArch64) {
+    ensureLlvmAArch64TargetsInitialized();
+  }
+  llvm::Triple triple(normTriple);
   mod.setTargetTriple(triple);
 
   std::string targetErr;
@@ -104,8 +109,10 @@ bool emitModuleToObjectBytes(llvm::Module &mod, const AotEntryEmitOptions &opts,
     return false;
   }
 
-  const char *cpu = isWasm ? "mvp" : kShimCpuBaseline;
-  std::string featuresStr = isWasm ? std::string(kShimFeaturesWasm32) : std::string(kShimFeaturesV2);
+  const char *cpu = isWasm ? "mvp" : (isAArch64 ? aot::kIsaCpuAArch64 : kShimCpuBaseline);
+  std::string featuresStr =
+      isWasm ? std::string(kShimFeaturesWasm32)
+             : (isAArch64 ? std::string(aot::kIsaFeaturesAArch64) : std::string(kShimFeaturesV2));
   if (isWasm && opts.wasmAtomics) {
     featuresStr += ",+atomics";
   }
@@ -113,6 +120,9 @@ bool emitModuleToObjectBytes(llvm::Module &mod, const AotEntryEmitOptions &opts,
 
   llvm::TargetOptions tOpts;
   tOpts.AllowFPOpFusion = llvm::FPOpFusion::Strict;
+  tOpts.NoInfsFPMath = false;
+  tOpts.NoNaNsFPMath = false;
+  tOpts.NoSignedZerosFPMath = false;
   auto cgOpt = (opts.optLevel >= 2) ? llvm::CodeGenOptLevel::Default : llvm::CodeGenOptLevel::None;
   std::unique_ptr<llvm::TargetMachine> tm(
       isWasm
@@ -122,7 +132,7 @@ bool emitModuleToObjectBytes(llvm::Module &mod, const AotEntryEmitOptions &opts,
           : targetInfo->createTargetMachine(triple, cpu, features, tOpts,
                                             llvm::Reloc::PIC_, llvm::CodeModel::Small, cgOpt));
   if (!tm) {
-    errorOut = "[aot-shim-tm] failed to create TargetMachine";
+    errorOut = "[aot-shim-tm] failed to create TargetMachine for " + normTriple;
     return false;
   }
   mod.setDataLayout(tm->createDataLayout());
@@ -147,7 +157,7 @@ bool emitModuleToObjectBytes(llvm::Module &mod, const AotEntryEmitOptions &opts,
   llvm::raw_svector_ostream objStream(objBuf);
   llvm::legacy::PassManager pm;
   if (tm->addPassesToEmitFile(pm, objStream, nullptr, llvm::CodeGenFileType::ObjectFile)) {
-    errorOut = "[aot-shim-obj] TargetMachine cannot emit ObjectFile for " + opts.targetTriple;
+    errorOut = "[aot-shim-obj] TargetMachine cannot emit ObjectFile for " + normTriple;
     return false;
   }
   pm.run(mod);
@@ -189,9 +199,10 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
   }
   llvm::LLVMContext ctx;
   llvm::Module mod("tsfg-hot-host-shim", ctx);
-  const bool isWasm32 = (opts.targetTriple == "wasm32-web" || opts.targetTriple.rfind("wasm32", 0) == 0);
-  llvm::Triple triple(isWasm32 ? "wasm32-unknown-unknown"
-                               : (opts.targetTriple.empty() ? "x86_64-pc-windows-msvc" : opts.targetTriple));
+  const std::string normTriple = normalizeAotTargetTriple(opts.targetTriple);
+  const bool isWasm32 = aot::isWasm32Triple(normTriple);
+  const bool isMachO = aot::isMachOTriple(normTriple);
+  llvm::Triple triple(normTriple);
   const bool isWin64 = !isWasm32 && triple.isOSWindows();
   const bool useSret = isWin64 || isWasm32;
   const uint32_t ptrBytes = isWasm32 ? 4u : 8u;
@@ -501,7 +512,8 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
   auto emitForward = [&](llvm::StringRef symName, uint32_t slotIdx, llvm::Type *retTy,
                          llvm::ArrayRef<llvm::Type *> paramTys, bool sret0 = false,
                          int64_t nullRetInt = 0,
-                         llvm::ArrayRef<unsigned> wasmByvalIndices = {}) {
+                         llvm::ArrayRef<unsigned> wasmByvalIndices = {},
+                         llvm::ArrayRef<unsigned> darwinZextIndices = {}) {
     auto *ft = llvm::FunctionType::get(retTy, paramTys, false);
     auto *fn = llvm::Function::Create(ft, llvm::Function::ExternalLinkage, symName, &mod);
     if (sret0 && useSret) {
@@ -512,6 +524,11 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
       for (unsigned idx : wasmByvalIndices) {
         fn->addParamAttr(idx, byvalAttr);
         fn->addParamAttr(idx, align8Attr);
+      }
+    }
+    if (isMachO) {
+      for (unsigned idx : darwinZextIndices) {
+        fn->addParamAttr(idx, llvm::Attribute::ZExt);
       }
     }
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
@@ -533,6 +550,11 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
       for (unsigned idx : wasmByvalIndices) {
         call->addParamAttr(idx, byvalAttr);
         call->addParamAttr(idx, align8Attr);
+      }
+    }
+    if (isMachO) {
+      for (unsigned idx : darwinZextIndices) {
+        call->addParamAttr(idx, llvm::Attribute::ZExt);
       }
     }
     if (retTy->isVoidTy()) b.CreateRetVoid();
@@ -578,7 +600,7 @@ bool emitNativeHotHostShimObj(const HirProgram &prog, const AotEntryEmitOptions 
   emitForward("tsfg_rt_string_concat", 32, ptrTy, {ptrTy, ptrTy, ptrTy});
   emitForward("tsfg_rt_string_slice", 33, ptrTy, {ptrTy, ptrTy, i32Ty, i32Ty});
   emitForward("tsfg_rt_string_to_strict_view", 34, i32Ty, {ptrTy, ptrTy, ptrTy});
-  emitForward("tsfg_rt_val_to_string_parts", 35, ptrTy, {ptrTy, i16Ty, i64Ty});
+  emitForward("tsfg_rt_val_to_string_parts", 35, ptrTy, {ptrTy, i16Ty, i64Ty}, false, 0, {}, {1u});
   emitForward("tsfg_rt_alloc_env", 36, ptrTy, {ptrTy, i32Ty, ptrTy});
   emitForward("tsfg_rt_alloc_map", 38, ptrTy, {ptrTy});
   emitForward("tsfg_rt_map_size", 43, i32Ty, {ptrTy});
@@ -939,9 +961,9 @@ bool emitNativeSharedLibShimObj(const HirProgram &prog, const AotEntryEmitOption
   }
   llvm::LLVMContext ctx;
   llvm::Module mod("tsfg-shared-lib-shim", ctx);
-  const bool isWasm32 = (opts.targetTriple == "wasm32-web" || opts.targetTriple.rfind("wasm32", 0) == 0);
-  llvm::Triple triple(isWasm32 ? "wasm32-unknown-unknown"
-                               : (opts.targetTriple.empty() ? "x86_64-pc-windows-msvc" : opts.targetTriple));
+  const std::string normTriple = normalizeAotTargetTriple(opts.targetTriple);
+  const bool isWasm32 = aot::isWasm32Triple(normTriple);
+  llvm::Triple triple(normTriple);
   const bool isWin64 = !isWasm32 && triple.isOSWindows();
 
   auto *voidTy = llvm::Type::getVoidTy(ctx);

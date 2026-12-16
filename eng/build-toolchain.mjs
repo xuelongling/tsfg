@@ -118,6 +118,13 @@ export function resolveHostPlatform() {
   return process.platform === "win32" ? "windows-x86_64-msvc" : "linux-x86_64-gnu";
 }
 
+function isCrossHostTarget(target, targetConfig) {
+  return target === "wasm32-web" ||
+    Array.isArray(targetConfig?.crossHostPlatforms) ||
+    targetConfig?.crossHost === true ||
+    targetConfig?.artifactPlatform === "host";
+}
+
 export function selectToolchain(lock, platform, hostPlatform) {
   const targetConfig = lock.targets?.[platform];
   const configured = targetConfig?.tools;
@@ -136,10 +143,7 @@ export function selectToolchain(lock, platform, hostPlatform) {
   if (canonicalize(toolIds) !== canonicalize(sortedToolIds)) {
     throw new Error(`tool selection for ${platform} must be sorted`);
   }
-  const isCrossHost = platform === "wasm32-web" ||
-    Array.isArray(targetConfig?.crossHostPlatforms) ||
-    targetConfig?.crossHost === true ||
-    targetConfig?.artifactPlatform === "host";
+  const isCrossHost = isCrossHostTarget(platform, targetConfig);
   const artifactPlatform = isCrossHost
     ? (hostPlatform ?? resolveHostPlatform())
     : platform;
@@ -199,12 +203,13 @@ export function toolchainClosureDigest(lock, selections, platform) {
 }
 
 export function targetToolchainClosureDigest(runtime, target) {
-  if (target === "wasm32-web" && runtime?.lock?.targets?.["wasm32-web"]) {
-    const hostPlatform = runtime.platform === "wasm32-web"
+  const targetConfig = runtime?.lock?.targets?.[target];
+  if (targetConfig && isCrossHostTarget(target, targetConfig)) {
+    const hostPlatform = runtime.platform === target
       ? resolveHostPlatform()
       : (runtime.platform ?? resolveHostPlatform());
-    const selections = selectToolchain(runtime.lock, "wasm32-web", hostPlatform);
-    return toolchainClosureDigest(runtime.lock, selections, "wasm32-web");
+    const selections = selectToolchain(runtime.lock, target, hostPlatform);
+    return toolchainClosureDigest(runtime.lock, selections, target);
   }
   return runtime.lockDigest;
 }

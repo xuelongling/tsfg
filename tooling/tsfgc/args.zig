@@ -9,11 +9,11 @@ pub const HELP_TEXT =
     "Usage: tsfgc <command> [options]\n" ++
     "  init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n" ++
     "  check <file.ts> [--entry <fn>] [--json] [--timings]\n" ++
-    "  build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|tbc,wasm|tbc,static-obj|...] [--mode exe|dll|so|hot-dll|hot-so|wasm|hot-wasm|obj|static-obj] [--target windows-x86_64-msvc|linux-x86_64-gnu|wasm32-web] [--web-threading auto|single|shared] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n" ++
+    "  build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|tbc,hot-dylib|tbc,wasm|tbc,static-obj|...] [--mode exe|dll|so|dylib|hot-dll|hot-so|hot-dylib|wasm|hot-wasm|obj|static-obj] [--target windows-x86_64-msvc|linux-x86_64-gnu|linux-aarch64-gnu|macos-arm64|android-arm64|ios-arm64|ios-arm64-sim|wasm32-web] [--web-threading auto|single|shared] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n" ++
     "  run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--collect-profile <path.tprof>] [--emit-profile <path.tprof>] [--pgo-profile <path.tprof>] [--breakpoint-pc N] [--json]\n" ++
     "  optimize-tbc <in.tbc> --profile <in.tprof> -o <out.tbc> [--allow-stale-profile] [--min-hot-count N] [--no-inline] [--no-macros] [--no-reg-compact] [--json]\n" ++
-    "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu|wasm32-web] [--web-threading auto|single|shared] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|wasm|hot-wasm|obj|static-obj] [--static-module <slug>] [--emit tbc,hot-dll|tbc,hot-so|tbc,wasm|tbc,static-obj|...] [--out <path>] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2|simd128] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n" ++
-    "    AOT modes: exe (standalone binary), dll/so (standalone private runtime), hot-dll/hot-so (shared host TsfgEngineHandle via tsfg_hot_bind_host_api), wasm (wasm32-web main module), hot-wasm (wasm32-web dylink.0 side module), obj (unlinked object), static-obj (symbol-isolated static AOT object)\n" ++
+    "  aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu|linux-aarch64-gnu|macos-arm64|android-arm64|ios-arm64|ios-arm64-sim|wasm32-web] [--web-threading auto|single|shared] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|dylib|hot-dll|hot-so|hot-dylib|wasm|hot-wasm|obj|static-obj] [--static-module <slug>] [--emit tbc,hot-dll|tbc,hot-so|tbc,hot-dylib|tbc,wasm|tbc,static-obj|...] [--out <path>] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2|simd128|neon|arm64-neon] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n" ++
+    "    AOT modes: exe (standalone binary), dll/so/dylib (standalone private runtime), hot-dll/hot-so/hot-dylib (shared host TsfgEngineHandle via tsfg_hot_bind_host_api), wasm (wasm32-web main module), hot-wasm (wasm32-web dylink.0 side module), obj (unlinked object), static-obj (symbol-isolated static AOT object; required on ios-arm64/ios-arm64-sim)\n" ++
     "  pkg <build|pack|verify|info> [target] [--out <path>] [--abi-hash <hash>] [--contract-set-id <id>]\n" ++
     "  keygen --out-priv <priv.key> --out-pub <pub.key> [--seed <hex64>] [--json]\n" ++
     "  pack-patch --tbc <patch.tbc> --signing-key <priv.key> [--base-tmeta <shipped.tmeta>] [--base-hash <hex64>] [--epoch N] [--slot-map <map>] [--platform pc|android|ios|console] -o <patch.tpak> [--json]\n" ++
@@ -26,7 +26,7 @@ pub const HELP_TEXT =
     "  watch <file.ts> [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n" ++
     "  service [--watch <file.ts>] [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n" ++
     "  bindgen --lang <c|cpp> --input <host.d.ts|host.ts> [--input <more.ts> ...] --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>] [--exports] [--exports-class <ExportsClass>] [--exports-prefix <pfx>]\n" ++
-    "  audit [--sdk <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--skip-isa]\n" ++
+    "  audit [--sdk <dir>] [--aot-toolchain <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--require-16kb-align] [--expect-macho-platform macos|ios|ios-sim] [--skip-isa]\n" ++
     "  version          Print toolchain version and contractSetId\n" ++
     "\nExit codes: 0 = ok, 2 = usage / compile / argument / runtime trap or exception failure.\n";
 
@@ -62,6 +62,7 @@ pub const BuildOpts = struct {
     timings: bool = false,
     report_path: ?[]const u8 = null,
     watch: bool = false,
+    watch_epoch: u64 = 0,
     json_events: bool = false,
     poll_ms: u64 = 75,
     debounce_ms: u64 = 80,
@@ -165,6 +166,8 @@ pub const AuditOpts = struct {
     binaries: []const []const u8 = &.{},
     out_sbom: ?[]const u8 = null,
     max_glibc: []const u8 = "2.36",
+    require_16kb_align: bool = false,
+    expect_macho_platform: ?[]const u8 = null,
     skip_isa: bool = false,
 };
 
@@ -249,10 +252,10 @@ pub fn isHelpFlag(s: []const u8) bool {
 pub fn subcommandHelp(cmd: []const u8) []const u8 {
     if (std.mem.eql(u8, cmd, "init")) return "Usage: tsfgc init <target-dir> [--template minimal|ecs-game|c-host] [--force]\n";
     if (std.mem.eql(u8, cmd, "check")) return "Usage: tsfgc check <file.ts> [--entry <fn>] [--json] [--timings]\n";
-    if (std.mem.eql(u8, cmd, "build")) return "Usage: tsfgc build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|tbc,wasm|...] [--mode exe|dll|so|hot-dll|hot-so|wasm|hot-wasm|obj|static-obj] [--target windows-x86_64-msvc|linux-x86_64-gnu|wasm32-web] [--web-threading auto|single|shared] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n";
+    if (std.mem.eql(u8, cmd, "build")) return "Usage: tsfgc build [project-dir|tsfg.project.json] [--project <path>] [--out <dir>] [--cache <dir>] [--clean] [--aot] [--emit tbc,hot-dll|tbc,hot-so|tbc,hot-dylib|tbc,wasm|tbc,static-obj|...] [--mode exe|dll|so|dylib|hot-dll|hot-so|hot-dylib|wasm|hot-wasm|obj|static-obj] [--target windows-x86_64-msvc|linux-x86_64-gnu|linux-aarch64-gnu|macos-arm64|android-arm64|ios-arm64|ios-arm64-sim|wasm32-web] [--web-threading auto|single|shared] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--strip-reflection] [--reflection full|stripped] [--watch] [--json-events] [--poll-ms N] [--max-events N] [--timings] [--report <path>]\n";
     if (std.mem.eql(u8, cmd, "run")) return "Usage: tsfgc run <file.ts|file.tbc> [--entry <fn>] [--args a,b] [--fuel N] [--unfused] [--profile-trace <path>] [--collect-profile <path.tprof>] [--emit-profile <path.tprof>] [--pgo-profile <path.tprof>] [--breakpoint-pc N] [--json]\n";
     if (std.mem.eql(u8, cmd, "optimize-tbc") or std.mem.eql(u8, cmd, "optimize-bytecode")) return "Usage: tsfgc optimize-tbc <in.tbc> --profile <in.tprof> -o <out.tbc> [--allow-stale-profile] [--min-hot-count N] [--no-inline] [--no-macros] [--no-reg-compact] [--json]\n";
-    if (std.mem.eql(u8, cmd, "aot")) return "Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu|wasm32-web] [--web-threading auto|single|shared] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|hot-dll|hot-so|wasm|hot-wasm|obj|static-obj] [--static-module <slug>] [--emit tbc,hot-dll|tbc,hot-so|tbc,wasm|tbc,static-obj|...] [--out <path>] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2|simd128] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n  Modes: exe = standalone executable, dll/so = standalone private runtime library, hot-dll/hot-so = host-shared runtime module (exports tsfg_hot_bind_host_api), wasm = wasm32-web main module, hot-wasm = wasm32-web dylink.0 side module, obj = unlinked object file, static-obj = symbol-isolated static AOT object (exports tsfg_static_module_<slug>_desc for tsfg_engine_load_static_hot_module_ex)\n";
+    if (std.mem.eql(u8, cmd, "aot")) return "Usage: tsfgc aot <file.ts> [--target windows-x86_64-msvc|linux-x86_64-gnu|linux-aarch64-gnu|macos-arm64|android-arm64|ios-arm64|ios-arm64-sim|wasm32-web] [--web-threading auto|single|shared] [--entry <fn>] [--entries a,b] [--mode exe|dll|so|dylib|hot-dll|hot-so|hot-dylib|wasm|hot-wasm|obj|static-obj] [--static-module <slug>] [--emit tbc,hot-dll|tbc,hot-so|tbc,hot-dylib|tbc,wasm|tbc,static-obj|...] [--out <path>] [--profile dev-hotreload|release-patchable|release-lto|debug|release] [--fast-dev] [--emit-only-fn-ids a,b] [--isa x86-64-v2|avx2|simd128|neon|arm64-neon] [--timings] [--report <path>] [--run] [--args a,b] [--fuel N]\n  Modes: exe = standalone executable, dll/so/dylib = standalone private runtime library, hot-dll/hot-so/hot-dylib = host-shared runtime module (exports tsfg_hot_bind_host_api), wasm = wasm32-web main module, hot-wasm = wasm32-web dylink.0 side module, obj = unlinked object file, static-obj = symbol-isolated static AOT object (exports tsfg_static_module_<slug>_desc; required on ios-arm64/ios-arm64-sim)\n";
     if (std.mem.eql(u8, cmd, "pkg")) return "Usage: tsfgc pkg <build|pack|verify|info> [target] [--out <path>] [--abi-hash <hash>] [--contract-set-id <id>]\n";
     if (std.mem.eql(u8, cmd, "bench")) return "Usage: tsfgc bench [filter|file.ts|dir] [--compiler-incremental] [--json] [--report <path>] [--iters N] [--warmup W]\n";
     if (std.mem.eql(u8, cmd, "trace")) return "Usage: tsfgc trace <entry.ts> [--tier vm|aot] [--entry <fn>] [--args a,b] [--fuel N] [--gpu] --out <trace.json>\n";
@@ -261,7 +264,7 @@ pub fn subcommandHelp(cmd: []const u8) []const u8 {
     if (std.mem.eql(u8, cmd, "dap")) return "Usage: tsfgc dap  (Debug Adapter Protocol server over stdio)\n";
     if (std.mem.eql(u8, cmd, "watch") or std.mem.eql(u8, cmd, "service")) return "Usage: tsfgc watch <file.ts> [--tier bytecode|native|three_phase] [--fast-link] [--timings] [--tweak-file <params.json>] [--tmeta <file.tmeta>]\n";
     if (std.mem.eql(u8, cmd, "bindgen")) return "Usage: tsfgc bindgen --lang <c|cpp> --input <host.d.ts|host.ts> [--input <more.ts> ...] --output <out.h|out.hpp> [--namespace <ns>] [--prefix <pfx>] [--class <HostClass>] [--exports] [--exports-class <ExportsClass>] [--exports-prefix <pfx>]\n";
-    if (std.mem.eql(u8, cmd, "audit")) return "Usage: tsfgc audit [--sdk <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--skip-isa]\n";
+    if (std.mem.eql(u8, cmd, "audit")) return "Usage: tsfgc audit [--sdk <dir>] [--aot-toolchain <dir>] [--repo <dir>] [--binaries a,b] [--out-sbom <path>] [--max-glibc 2.36] [--require-16kb-align] [--expect-macho-platform macos|ios|ios-sim] [--skip-isa]\n";
     return HELP_TEXT;
 }
 
@@ -368,10 +371,32 @@ fn parseCheck(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
     return .{ .check = opts };
 }
 
+pub fn normalizeTargetName(tok: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, tok, "windows-x86_64-msvc") or std.mem.eql(u8, tok, "x86_64-pc-windows-msvc")) return "windows-x86_64-msvc";
+    if (std.mem.eql(u8, tok, "linux-x86_64-gnu") or std.mem.eql(u8, tok, "linux-x64") or std.mem.eql(u8, tok, "x86_64-unknown-linux-gnu")) return "linux-x86_64-gnu";
+    if (std.mem.eql(u8, tok, "linux-aarch64-gnu") or std.mem.eql(u8, tok, "linux-arm64") or std.mem.eql(u8, tok, "aarch64-unknown-linux-gnu")) return "linux-aarch64-gnu";
+    if (std.mem.eql(u8, tok, "macos-arm64") or std.mem.eql(u8, tok, "aarch64-apple-darwin") or std.mem.eql(u8, tok, "aarch64-apple-macosx13.0.0")) return "macos-arm64";
+    if (std.mem.eql(u8, tok, "android-arm64") or std.mem.eql(u8, tok, "aarch64-linux-android") or std.mem.eql(u8, tok, "aarch64-linux-android24")) return "android-arm64";
+    if (std.mem.eql(u8, tok, "ios-arm64") or std.mem.eql(u8, tok, "aarch64-apple-ios") or std.mem.eql(u8, tok, "aarch64-apple-ios16.0")) return "ios-arm64";
+    if (std.mem.eql(u8, tok, "ios-arm64-sim") or std.mem.eql(u8, tok, "aarch64-apple-ios-simulator") or std.mem.eql(u8, tok, "aarch64-apple-ios16.0-simulator")) return "ios-arm64-sim";
+    if (std.mem.eql(u8, tok, "wasm32-web") or std.mem.eql(u8, tok, "wasm32-unknown-unknown")) return "wasm32-web";
+    return null;
+}
+
 pub fn isValidTarget(tok: []const u8) bool {
-    return std.mem.eql(u8, tok, "windows-x86_64-msvc") or
-        std.mem.eql(u8, tok, "linux-x86_64-gnu") or
-        std.mem.eql(u8, tok, "wasm32-web");
+    return normalizeTargetName(tok) != null;
+}
+
+pub fn isIosTarget(tok: []const u8) bool {
+    const norm = normalizeTargetName(tok) orelse return false;
+    return std.mem.eql(u8, norm, "ios-arm64") or std.mem.eql(u8, norm, "ios-arm64-sim");
+}
+
+pub fn isModeAllowedForTarget(target: []const u8, mode: []const u8) bool {
+    if (isIosTarget(target)) {
+        return std.mem.eql(u8, mode, "static-obj") or std.mem.eql(u8, mode, "obj");
+    }
+    return true;
 }
 
 pub fn isValidWebThreading(tok: []const u8) bool {
@@ -384,8 +409,10 @@ pub fn isValidAotModeToken(tok: []const u8) bool {
     return std.mem.eql(u8, tok, "exe") or
         std.mem.eql(u8, tok, "dll") or
         std.mem.eql(u8, tok, "so") or
+        std.mem.eql(u8, tok, "dylib") or
         std.mem.eql(u8, tok, "hot-dll") or
         std.mem.eql(u8, tok, "hot-so") or
+        std.mem.eql(u8, tok, "hot-dylib") or
         std.mem.eql(u8, tok, "wasm") or
         std.mem.eql(u8, tok, "hot-wasm") or
         std.mem.eql(u8, tok, "obj") or
@@ -423,7 +450,7 @@ pub fn parseEmitSpec(
 ) !union(enum) { ok: ParsedEmitSpec, err: []const u8 } {
     const toks = try splitCommaAlloc(arena, raw);
     if (toks.len == 0) {
-        return .{ .err = try std.fmt.allocPrint(arena, "tsfgc {s} usage: --emit requires at least one target (tbc, tpkg, hot-dll, hot-so, dll, so, exe, wasm, hot-wasm, obj, static-obj)", .{cmd}) };
+        return .{ .err = try std.fmt.allocPrint(arena, "tsfgc {s} usage: --emit requires at least one target (tbc, tpkg, hot-dll, hot-so, hot-dylib, dll, so, dylib, exe, wasm, hot-wasm, obj, static-obj)", .{cmd}) };
     }
     var emit_tbc = false;
     var emit_aot = false;
@@ -438,7 +465,7 @@ pub fn parseEmitSpec(
             emit_aot = true;
             aot_mode = tok;
         } else {
-            return .{ .err = try std.fmt.allocPrint(arena, "tsfgc {s} usage: unknown --emit target '{s}' (expected tbc, tpkg, hot-dll, hot-so, dll, so, exe, wasm, hot-wasm, obj, static-obj)", .{ cmd, tok }) };
+            return .{ .err = try std.fmt.allocPrint(arena, "tsfgc {s} usage: unknown --emit target '{s}' (expected tbc, tpkg, hot-dll, hot-so, hot-dylib, dll, so, dylib, exe, wasm, hot-wasm, obj, static-obj)", .{ cmd, tok }) };
         }
     }
     return .{ .ok = .{
@@ -513,10 +540,10 @@ fn parseBuild(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
                 },
                 .err => |e| return .{ .usage_error = e },
             };
-            if (!isValidTarget(raw_target)) {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, or wasm32-web)", .{raw_target}) };
-            }
-            opts.target = raw_target;
+            const norm_target = normalizeTargetName(raw_target) orelse {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, linux-aarch64-gnu, macos-arm64, android-arm64, ios-arm64, ios-arm64-sim, or wasm32-web)", .{raw_target}) };
+            };
+            opts.target = norm_target;
         } else if (std.mem.eql(u8, a, "--web-threading") or std.mem.startsWith(u8, a, "--web-threading=")) {
             const raw_wt: []const u8 = if (std.mem.startsWith(u8, a, "--web-threading="))
                 a[16..]
@@ -618,7 +645,7 @@ fn parseBuild(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
                 .err => |e| return .{ .usage_error = e },
             };
             if (!isValidAotModeToken(raw_mode)) {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --mode '{s}' (expected exe, dll, so, hot-dll, hot-so, wasm, hot-wasm, obj, or static-obj)", .{raw_mode}) };
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc build usage: invalid --mode '{s}' (expected exe, dll, so, dylib, hot-dll, hot-so, hot-dylib, wasm, hot-wasm, obj, or static-obj)", .{raw_mode}) };
             }
             opts.aot_mode = raw_mode;
         } else if (std.mem.eql(u8, a, "--timings")) {
@@ -641,6 +668,13 @@ fn parseBuild(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
     }
     if (explicit_web_threading and !std.mem.eql(u8, opts.target, "wasm32-web")) {
         return .{ .usage_error = "tsfgc build usage: --web-threading is only valid for --target wasm32-web" };
+    }
+    if (opts.emit_aot and isIosTarget(opts.target) and !isModeAllowedForTarget(opts.target, opts.aot_mode)) {
+        return .{ .usage_error = try std.fmt.allocPrint(
+            arena,
+            "tsfgc build: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)",
+            .{ opts.target, opts.aot_mode },
+        ) };
     }
     return .{ .build = opts };
 }

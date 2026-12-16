@@ -20,8 +20,17 @@ import {
 
 const VALID_ROOT_KINDS = new Set(['derived_span', 'live_ref', 'nullable_ref', 'union_active_ref']);
 const VALID_TIER_ADAPTERS = new Set(['aot_to_vm_thunk', 'direct_c_abi', 'vm_trampoline', 'wasm_table_slot']);
-const VALID_CALLING_CONVENTIONS = new Set(['win64_c', 'sysv_c', 'wasm32_c']);
-const VALID_ARTIFACT_FORMATS = new Set(['coff-dll', 'coff-obj', 'elf-so', 'macho-dylib', 'wasm-dylink', 'wasm-module']);
+const VALID_CALLING_CONVENTIONS = new Set(['win64_c', 'sysv_c', 'wasm32_c', 'aapcs64_c', 'darwin_arm64_c']);
+const VALID_ARTIFACT_FORMATS = new Set([
+  'coff-dll',
+  'coff-obj',
+  'elf-so',
+  'elf-static-obj',
+  'macho-dylib',
+  'macho-static-obj',
+  'wasm-dylink',
+  'wasm-module',
+]);
 const WASM_ARTIFACT_FORMATS = new Set(['wasm-dylink', 'wasm-module']);
 const WASM_TIER_ADAPTERS = new Set(['aot_to_vm_thunk', 'vm_trampoline', 'wasm_table_slot']);
 const VALID_DIALECTS = new Set(['tsfg_core', 'tsfg_program', 'tsfg_query']);
@@ -279,9 +288,21 @@ export function emitNativePatch(spec) {
         roots,
       };
     }).sort((a, b) => a.pcOffset - b.pcOffset);
-    const defaultCc = (spec.target?.target === 'wasm32-web' || spec.target?.pointerBits === 32)
-      ? 'wasm32_c'
-      : 'win64_c';
+    const tgtName = spec.target?.target ?? '';
+    const tgtTriple = spec.target?.triple ?? '';
+    const isDarwinArm64Triple =
+      (tgtTriple.startsWith('aarch64') || tgtTriple.startsWith('arm64')) &&
+      (tgtTriple.includes('-apple-') || tgtTriple.includes('darwin') || tgtTriple.includes('macosx') || tgtTriple.includes('-ios'));
+    const isElfArm64Triple =
+      (tgtTriple.startsWith('aarch64') || tgtTriple.startsWith('arm64')) && !isDarwinArm64Triple;
+    const defaultCc =
+      tgtName === 'wasm32-web' || spec.target?.pointerBits === 32
+        ? 'wasm32_c'
+        : tgtName === 'macos-arm64' || tgtName === 'ios-arm64' || tgtName === 'ios-arm64-sim' || isDarwinArm64Triple
+          ? 'darwin_arm64_c'
+          : tgtName === 'linux-aarch64-gnu' || tgtName === 'linux-aarch64-musl' || tgtName === 'android-arm64' || isElfArm64Triple
+            ? 'aapcs64_c'
+            : 'win64_c';
     const abiCallConv = f.abiCallConv ?? defaultCc;
     if (!VALID_CALLING_CONVENTIONS.has(abiCallConv)) {
       throw new TypeError(`r04-patch-call-conv: invalid abiCallConv ${abiCallConv}`);
@@ -325,6 +346,35 @@ export function emitNativePatch(spec) {
   return sealEnvelope('tsfg.native-patch', 1, payload);
 }
 
+function isValidNativePatchFormatForTarget(targetName, fmt) {
+  if (targetName === 'wasm32-web') {
+    return fmt === 'wasm-dylink' || fmt === 'wasm-module';
+  }
+  if (targetName === 'ios-arm64' || targetName === 'ios-arm64-sim') {
+    return fmt === 'macho-static-obj';
+  }
+  if (targetName === 'macos-arm64') {
+    return fmt === 'macho-dylib' || fmt === 'macho-static-obj';
+  }
+  if (targetName === 'linux-aarch64-gnu' || targetName === 'linux-aarch64-musl' || targetName === 'android-arm64') {
+    return fmt === 'elf-so' || fmt === 'elf-static-obj';
+  }
+  return !WASM_ARTIFACT_FORMATS.has(fmt);
+}
+
+function isValidNativePatchCallConvForTarget(targetName, cc) {
+  if (targetName === 'wasm32-web') {
+    return cc === 'wasm32_c';
+  }
+  if (targetName === 'linux-aarch64-gnu' || targetName === 'linux-aarch64-musl' || targetName === 'android-arm64') {
+    return cc === 'aapcs64_c';
+  }
+  if (targetName === 'macos-arm64' || targetName === 'ios-arm64' || targetName === 'ios-arm64-sim') {
+    return cc === 'darwin_arm64_c';
+  }
+  return cc === 'win64_c' || cc === 'sysv_c';
+}
+
 export function validateNativePatch(bytes, liveState = null) {
   const { envelope, payload } = verifyEnvelope(bytes, 'tsfg.native-patch', 1, { maxBytes: 8388608, maxDepth: 32 });
   if (payload.forbidDataMigration !== true) {
@@ -345,16 +395,13 @@ export function validateNativePatch(bytes, liveState = null) {
     if (targetObj.pointerBits !== 32 || !targetObj.triple.startsWith('wasm32')) {
       throw new TypeError(`r04-patch-target: invalid wasm32-web target descriptor (${targetObj.triple}, ${targetObj.pointerBits})`);
     }
-    if (!WASM_ARTIFACT_FORMATS.has(payload.artifact.format)) {
-      throw new TypeError(`r04-patch-target-format-mismatch: wasm32-web requires wasm-module or wasm-dylink, got ${payload.artifact.format}`);
-    }
-  } else {
-    if (targetObj.triple.startsWith('wasm32') || targetObj.pointerBits === 32) {
-      throw new TypeError(`r04-patch-target: non-wasm target ${targetObj.target} has 32-bit/wasm32 metadata`);
-    }
-    if (WASM_ARTIFACT_FORMATS.has(payload.artifact.format)) {
-      throw new TypeError(`r04-patch-target-format-mismatch: ${payload.artifact.format} requires target wasm32-web, got ${targetObj.target}`);
-    }
+  } else if (targetObj.triple.startsWith('wasm32') || targetObj.pointerBits === 32) {
+    throw new TypeError(`r04-patch-target: non-wasm target ${targetObj.target} has 32-bit/wasm32 metadata`);
+  }
+  if (!isValidNativePatchFormatForTarget(targetObj.target, payload.artifact.format)) {
+    throw new TypeError(
+      `r04-patch-target-format-mismatch: artifact format ${payload.artifact.format} is not valid for target ${targetObj.target}`,
+    );
   }
   const ptrBytes = targetObj.pointerBits === 32 ? 4 : 8;
   for (const fn of payload.functions) {
@@ -364,20 +411,17 @@ export function validateNativePatch(bytes, liveState = null) {
     if (!VALID_TIER_ADAPTERS.has(fn.tierAdapter)) {
       throw new TypeError(`r04-patch-tier-adapter: ${fn.tierAdapter}`);
     }
+    if (!isValidNativePatchCallConvForTarget(targetObj.target, fn.abiCallConv)) {
+      throw new TypeError(
+        `r04-patch-target-call-conv-mismatch: callingConvention ${fn.abiCallConv} is not valid for target ${targetObj.target}`,
+      );
+    }
     if (isWasmTarget) {
-      if (fn.abiCallConv !== 'wasm32_c') {
-        throw new TypeError(`r04-patch-target-call-conv-mismatch: wasm32-web requires wasm32_c, got ${fn.abiCallConv}`);
-      }
       if (!WASM_TIER_ADAPTERS.has(fn.tierAdapter)) {
         throw new TypeError(`r04-patch-target-tier-adapter-mismatch: ${fn.tierAdapter} is not valid for wasm32-web`);
       }
-    } else {
-      if (fn.abiCallConv === 'wasm32_c') {
-        throw new TypeError(`r04-patch-target-call-conv-mismatch: wasm32_c requires target wasm32-web, got ${targetObj.target}`);
-      }
-      if (fn.tierAdapter === 'wasm_table_slot') {
-        throw new TypeError(`r04-patch-target-tier-adapter-mismatch: wasm_table_slot requires target wasm32-web, got ${targetObj.target}`);
-      }
+    } else if (fn.tierAdapter === 'wasm_table_slot') {
+      throw new TypeError(`r04-patch-target-tier-adapter-mismatch: wasm_table_slot requires target wasm32-web, got ${targetObj.target}`);
     }
     for (const sp of fn.stackMap) {
       const seen = new Set();

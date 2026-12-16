@@ -15,6 +15,15 @@ import { canonical, contractSetId, sha256 } from '../compiler/tsfg-identity.mjs'
 import { REPO_ROOT, resolveTempDir, resolveZigCacheEnv, resolveZigExe } from '../compiler/tsfg-paths.mjs';
 import { writeSha256Sums } from './sdk-descriptors.mjs';
 
+export const MACHO_PLATFORM_MACOS = 1;
+export const MACHO_PLATFORM_IOS = 2;
+export const MACHO_PLATFORM_IOSSIMULATOR = 7;
+const MACHO_PLATFORM_NAMES = Object.freeze({
+  [MACHO_PLATFORM_MACOS]: 'macos',
+  [MACHO_PLATFORM_IOS]: 'ios',
+  [MACHO_PLATFORM_IOSSIMULATOR]: 'iossimulator',
+});
+
 export const RUNTIME_MATRIX_TARGETS = Object.freeze([
   {
     id: 'linux-x64',
@@ -36,15 +45,16 @@ export const RUNTIME_MATRIX_TARGETS = Object.freeze([
     id: 'macos-arm64',
     zigTarget: 'aarch64-macos',
     zigCpu: null,
-    triple: 'aarch64-apple-darwin',
+    triple: 'aarch64-apple-macosx13.0.0',
     libName: 'libtsfg_runtime.a',
     category: 'desktop',
+    expectedMachOPlatform: MACHO_PLATFORM_MACOS,
   },
   {
     id: 'android-arm64',
     zigTarget: 'aarch64-linux-android',
     zigCpu: null,
-    triple: 'aarch64-linux-android',
+    triple: 'aarch64-linux-android24',
     libName: 'libtsfg_runtime.a',
     category: 'mobile',
   },
@@ -52,9 +62,19 @@ export const RUNTIME_MATRIX_TARGETS = Object.freeze([
     id: 'ios-arm64',
     zigTarget: 'aarch64-ios',
     zigCpu: null,
-    triple: 'aarch64-apple-ios',
+    triple: 'aarch64-apple-ios16.0',
     libName: 'libtsfg_runtime.a',
     category: 'mobile',
+    expectedMachOPlatform: MACHO_PLATFORM_IOS,
+  },
+  {
+    id: 'ios-arm64-sim',
+    zigTarget: 'aarch64-ios-simulator',
+    zigCpu: null,
+    triple: 'aarch64-apple-ios16.0-simulator',
+    libName: 'libtsfg_runtime.a',
+    category: 'mobile',
+    expectedMachOPlatform: MACHO_PLATFORM_IOSSIMULATOR,
   },
   {
     id: 'ohos-arm64',
@@ -84,6 +104,66 @@ export const RUNTIME_MATRIX_TARGETS = Object.freeze([
   },
 ]);
 
+/**
+ * Inspect Mach-O 64 object members inside a Unix `.a` static archive, extracting
+ * `CPU_TYPE_ARM64` (`0x0100000c`) and `LC_BUILD_VERSION` (`0x32`) platform tags
+ * (`MACOS=1`, `IOS=2`, `IOSSIMULATOR=7`).
+ * @param {Buffer} buf
+ */
+export function inspectMachOArchivePlatforms(buf) {
+  const isArchive = buf.length >= 8 && buf.subarray(0, 8).toString('ascii') === '!<arch>\n';
+  if (!isArchive) {
+    return { isArchive: false, machoMemberCount: 0, arm64MemberCount: 0, platforms: [], platformNames: [] };
+  }
+  const platforms = new Set();
+  let machoMemberCount = 0;
+  let arm64MemberCount = 0;
+  let off = 8;
+  while (off + 60 <= buf.length) {
+    const hdr = buf.subarray(off, off + 60);
+    if (hdr[58] !== 0x60 || hdr[59] !== 0x0a) break;
+    const rawName = hdr.subarray(0, 16).toString('ascii').trim();
+    const size = Number.parseInt(hdr.subarray(48, 58).toString('ascii').trim(), 10);
+    if (!Number.isFinite(size) || size < 0) break;
+    const payloadStart = off + 60;
+    const payloadEnd = Math.min(buf.length, payloadStart + size);
+    let objStart = payloadStart;
+    if (rawName.startsWith('#1/')) {
+      const extLen = Number.parseInt(rawName.slice(3), 10);
+      if (Number.isFinite(extLen) && extLen > 0) {
+        objStart = Math.min(payloadEnd, payloadStart + extLen);
+      }
+    }
+    if (objStart + 32 <= payloadEnd && buf.readUInt32LE(objStart) === 0xfeedfacf) {
+      machoMemberCount++;
+      const cputype = buf.readUInt32LE(objStart + 4);
+      if (cputype === 0x0100000c) arm64MemberCount++;
+      const ncmds = buf.readUInt32LE(objStart + 16);
+      const sizeofcmds = buf.readUInt32LE(objStart + 20);
+      const cmdsEnd = Math.min(payloadEnd, objStart + 32 + sizeofcmds);
+      let cmdOff = objStart + 32;
+      for (let i = 0; i < ncmds && cmdOff + 8 <= cmdsEnd; i++) {
+        const cmd = buf.readUInt32LE(cmdOff);
+        const cmdsize = buf.readUInt32LE(cmdOff + 4);
+        if (cmdsize < 8 || cmdOff + cmdsize > cmdsEnd) break;
+        if (cmd === 0x32 && cmdsize >= 24) {
+          platforms.add(buf.readUInt32LE(cmdOff + 8));
+        }
+        cmdOff += cmdsize;
+      }
+    }
+    off = payloadStart + size + (size % 2);
+  }
+  const platformList = [...platforms].sort((a, b) => a - b);
+  return {
+    isArchive: true,
+    machoMemberCount,
+    arm64MemberCount,
+    platforms: platformList,
+    platformNames: platformList.map((p) => MACHO_PLATFORM_NAMES[p] ?? `unknown(${p})`),
+  };
+}
+
 export function inspectArchiveHeader(buf) {
   const isWasm = buf.length >= 8 &&
     buf[0] === 0x00 && buf[1] === 0x61 && buf[2] === 0x73 && buf[3] === 0x6d &&
@@ -97,14 +177,50 @@ export function inspectArchiveHeader(buf) {
     };
   }
   const isArchive = buf.length >= 8 && buf.subarray(0, 8).toString('ascii') === '!<arch>\n';
-  const hasElf = buf.indexOf(Buffer.from([0x7f, 0x45, 0x4c, 0x46])) !== -1;
-  const hasMachO = buf.indexOf(Buffer.from([0xcf, 0xfa, 0xed, 0xfe])) !== -1;
-  const hasWasmObj = buf.indexOf(Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])) !== -1;
+  if (!isArchive) {
+    return { isArchive: false, isWasm: false, format: 'unknown', ok: false };
+  }
+  let elfMembers = 0;
+  let machoMembers = 0;
+  let wasmMembers = 0;
+  let off = 8;
+  while (off + 60 <= buf.length) {
+    const hdr = buf.subarray(off, off + 60);
+    if (hdr[58] !== 0x60 || hdr[59] !== 0x0a) break;
+    const rawName = hdr.subarray(0, 16).toString('ascii').trim();
+    const size = Number.parseInt(hdr.subarray(48, 58).toString('ascii').trim(), 10);
+    if (!Number.isFinite(size) || size < 0) break;
+    const payloadStart = off + 60;
+    const payloadEnd = Math.min(buf.length, payloadStart + size);
+    let objStart = payloadStart;
+    if (rawName.startsWith('#1/')) {
+      const extLen = Number.parseInt(rawName.slice(3), 10);
+      if (Number.isFinite(extLen) && extLen > 0) {
+        objStart = Math.min(payloadEnd, payloadStart + extLen);
+      }
+    }
+    if (objStart + 8 <= payloadEnd) {
+      if (buf[objStart] === 0x7f && buf[objStart + 1] === 0x45 && buf[objStart + 2] === 0x4c && buf[objStart + 3] === 0x46) {
+        elfMembers++;
+      } else if (buf.readUInt32LE(objStart) === 0xfeedfacf) {
+        machoMembers++;
+      } else if (
+        buf[objStart] === 0x00 && buf[objStart + 1] === 0x61 && buf[objStart + 2] === 0x73 && buf[objStart + 3] === 0x6d &&
+        buf[objStart + 4] === 0x01 && buf[objStart + 5] === 0x00 && buf[objStart + 6] === 0x00 && buf[objStart + 7] === 0x00
+      ) {
+        wasmMembers++;
+      }
+    }
+    off = payloadStart + size + (size % 2);
+  }
+  const macho = machoMembers > 0 ? inspectMachOArchivePlatforms(buf) : null;
+  const format = machoMembers > 0 ? 'macho64' : elfMembers > 0 ? 'elf64' : wasmMembers > 0 ? 'wasm32-ar' : 'unknown';
   return {
-    isArchive,
+    isArchive: true,
     isWasm: false,
-    format: hasElf ? 'elf64' : hasMachO ? 'macho64' : hasWasmObj ? 'wasm32-ar' : 'unknown',
-    ok: isArchive && (hasElf || hasMachO || hasWasmObj),
+    format,
+    ...(macho ? { machoPlatforms: macho.platforms, machoPlatformNames: macho.platformNames, arm64MemberCount: macho.arm64MemberCount, machoMemberCount: macho.machoMemberCount } : {}),
+    ok: format !== 'unknown',
   };
 }
 
@@ -124,10 +240,10 @@ export async function buildRuntimeStaticMatrix(outDir, opts = {}) {
   await mkdir(path.join(stageDir, 'lib'), { recursive: true });
 
   await Promise.all([
-    cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(stageDir, 'include', 'tsfg_runtime.h')),
-    cp(path.join(REPO_ROOT, 'include', 'tsfg_val_helpers.h'), path.join(stageDir, 'include', 'tsfg_val_helpers.h')),
-    cp(path.join(REPO_ROOT, 'LICENSE'), path.join(stageDir, 'LICENSE')),
-    cp(path.join(REPO_ROOT, 'NOTICE'), path.join(stageDir, 'NOTICE')),
+    cp(path.join(REPO_ROOT, 'include', 'tsfg_runtime.h'), path.join(stageDir, 'include', 'tsfg_runtime.h'), { dereference: true }),
+    cp(path.join(REPO_ROOT, 'include', 'tsfg_val_helpers.h'), path.join(stageDir, 'include', 'tsfg_val_helpers.h'), { dereference: true }),
+    cp(path.join(REPO_ROOT, 'LICENSE'), path.join(stageDir, 'LICENSE'), { dereference: true }),
+    cp(path.join(REPO_ROOT, 'NOTICE'), path.join(stageDir, 'NOTICE'), { dereference: true }),
   ]);
 
   const filterSet = opts.targets && opts.targets.length > 0 ? new Set(opts.targets) : null;
@@ -172,6 +288,18 @@ export async function buildRuntimeStaticMatrix(outDir, opts = {}) {
     if (!audit.ok) {
       throw new Error(`runtime-matrix: archive header audit failed for ${spec.id}: ${JSON.stringify(audit)}`);
     }
+    if ('expectedMachOPlatform' in spec && spec.expectedMachOPlatform !== undefined) {
+      const macho = inspectMachOArchivePlatforms(raw);
+      if (macho.machoMemberCount === 0 || macho.arm64MemberCount !== macho.machoMemberCount || macho.platforms.length === 0) {
+        throw new Error(`runtime-matrix: ${spec.id} missing or non-ARM64 Mach-O LC_BUILD_VERSION metadata: ${JSON.stringify(macho)}`);
+      }
+      const mismatch = macho.platforms.filter((p) => p !== spec.expectedMachOPlatform);
+      if (mismatch.length > 0 || !macho.platforms.includes(spec.expectedMachOPlatform)) {
+        throw new Error(
+          `runtime-matrix: ${spec.id} Mach-O LC_BUILD_VERSION platform mismatch (got ${JSON.stringify(macho.platformNames)}, expected ${MACHO_PLATFORM_NAMES[spec.expectedMachOPlatform]})`,
+        );
+      }
+    }
     sumFiles.push(libPath);
     const relativeArtifact = path.relative(stageDir, libPath).replaceAll('\\', '/');
     results.push({
@@ -180,6 +308,7 @@ export async function buildRuntimeStaticMatrix(outDir, opts = {}) {
       triple: spec.triple,
       zigTarget: spec.zigTarget,
       ...('webThreading' in spec && spec.webThreading ? { webThreading: spec.webThreading } : {}),
+      ...(audit.machoPlatformNames && audit.machoPlatformNames.length > 0 ? { machoPlatform: audit.machoPlatformNames[0] } : {}),
       path: relativeArtifact,
       bytes: raw.length,
       format: audit.format,

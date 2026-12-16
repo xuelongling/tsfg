@@ -145,8 +145,19 @@ pub fn buildSingleTargetWithClients(
         try ws_manifest.appendUniquePath(allocator, &watched_list, &watched_seen, dp);
     }
 
-    const eff_aot_mode = aot_mod.effectiveAotMode(opts.target, aot_mode);
-    const is_wasm_target = std.mem.eql(u8, opts.target, aot_mod.WASM32_WEB_TARGET);
+    const norm_target = aot_mod.normalizeTarget(opts.target);
+    const eff_aot_mode = aot_mod.effectiveAotMode(norm_target, aot_mode);
+    if (eff_emit_aot and args_mod.isIosTarget(norm_target) and !args_mod.isModeAllowedForTarget(norm_target, eff_aot_mode)) {
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "tsfgc build: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
+            .{ norm_target, eff_aot_mode },
+        );
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return error.IosDynamicCodeForbidden;
+    }
+    const is_wasm_target = std.mem.eql(u8, norm_target, aot_mod.WASM32_WEB_TARGET);
     const is_wasm_auto = eff_emit_aot and is_wasm_target and std.mem.eql(u8, opts.web_threading, "auto");
     const primary_web_threading: []const u8 = if (is_wasm_auto) "single" else opts.web_threading;
     const is_static_obj = eff_emit_aot and std.mem.eql(u8, eff_aot_mode, "static-obj");
@@ -165,7 +176,7 @@ pub fn buildSingleTargetWithClients(
         deps_ctx.vm_tier_directives,
         eff_emit_tbc,
         eff_emit_aot,
-        opts.target,
+        norm_target,
         eff_aot_mode,
         eff_profile_str,
         opts.web_threading,
@@ -199,17 +210,19 @@ pub fn buildSingleTargetWithClients(
 
     const cache_file = try std.fmt.allocPrint(allocator, "{s}/{s}.json", .{ cache_dir, key.hex[0..16] });
     defer allocator.free(cache_file);
-    const cache_aot_file = try std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(opts.target, eff_aot_mode) });
+    const cache_aot_file = try std.fmt.allocPrint(allocator, "{s}/{s}.{s}", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(norm_target, eff_aot_mode) });
     defer allocator.free(cache_aot_file);
     const cache_pdb_file = try std.fmt.allocPrint(allocator, "{s}/{s}.pdb", .{ cache_dir, key.hex[0..16] });
     defer allocator.free(cache_pdb_file);
-    const cache_debug_file: ?[]u8 = if (is_wasm_target)
-        try std.fmt.allocPrint(allocator, "{s}/{s}.wasm.debug", .{ cache_dir, key.hex[0..16] })
+    const has_detached_debug = is_wasm_target or
+        ((aot_mod.isLinuxArm64Target(norm_target) or aot_mod.isAndroidArm64Target(norm_target)) and std.mem.eql(u8, eff_aot_mode, "hot-so"));
+    const cache_debug_file: ?[]u8 = if (has_detached_debug)
+        try std.fmt.allocPrint(allocator, "{s}/{s}.{s}.debug", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(norm_target, eff_aot_mode) })
     else
         null;
     defer if (cache_debug_file) |p| allocator.free(p);
     const cache_shared_aot_file: ?[]u8 = if (is_wasm_auto)
-        try std.fmt.allocPrint(allocator, "{s}/{s}.shared.{s}", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(opts.target, eff_aot_mode) })
+        try std.fmt.allocPrint(allocator, "{s}/{s}.shared.{s}", .{ cache_dir, key.hex[0..16], ws_manifest.cacheArtifactExt(norm_target, eff_aot_mode) })
     else
         null;
     defer if (cache_shared_aot_file) |p| allocator.free(p);
@@ -273,7 +286,7 @@ pub fn buildSingleTargetWithClients(
             .project_root = abs_proj,
             .root_file = primary_abs,
             .package_dts = deps_ctx.virtual_files,
-            .target = opts.target,
+            .target = norm_target,
             .prefer_binary_hir = true,
             .emit_timings = opts.timings,
         });
@@ -298,7 +311,7 @@ pub fn buildSingleTargetWithClients(
         if (need_tmeta) emit_flags |= core_mod.EmitFlags.TMETA;
         if (eff_emit_aot) {
             emit_flags |= aot_mod.buildCoreIrEmitFlagsWithThreading(
-                opts.target,
+                norm_target,
                 eff_aot_mode,
                 eff_profile_str,
                 false,
@@ -311,7 +324,7 @@ pub fn buildSingleTargetWithClients(
 
         const core_entry_or_slug: []const u8 = resolved_static_slug orelse entry_fn;
 
-        const triple = aot_mod.targetToTriple(opts.target);
+        const triple = aot_mod.targetToTriple(norm_target);
         const t_core = std.Io.Timestamp.now(io, .awake);
         var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
             .emit_flags = emit_flags,
@@ -344,7 +357,7 @@ pub fn buildSingleTargetWithClients(
         }
 
         if (eff_emit_tbc) {
-            const abi_env = try pkg_mod.buildCanonicalAbiEnvelopeForTargetAlloc(allocator, proj_name, opts.target);
+            const abi_env = try pkg_mod.buildCanonicalAbiEnvelopeForTargetAlloc(allocator, proj_name, norm_target);
             artifacts.abi_bytes = abi_env.bytes;
             defer allocator.free(abi_env.abi_hash);
             artifacts.tmeta_bytes = try pkg_tmeta.buildCanonicalTmetaEnvelopeFromCoreAlloc(allocator, proj_name, abi_env.abi_hash, core_out.tmeta);
@@ -433,7 +446,7 @@ pub fn buildSingleTargetWithClients(
                 primary_norm,
                 source_refs,
                 execution_tier,
-                opts.target,
+                norm_target,
             );
             defer allocator.free(sealed.digest);
             artifacts.tpkg_bytes = sealed.bytes;
@@ -444,7 +457,8 @@ pub fn buildSingleTargetWithClients(
         var shared_aot_sha: ?[]u8 = null;
         defer if (shared_aot_sha) |s| allocator.free(s);
         if (eff_emit_aot) {
-            const base_aot_out = try ws_manifest.buildAotOutputPathAlloc(allocator, out_dir, proj_name, opts.target, eff_aot_mode);
+            const watch_epoch: u64 = if (opts.watch) opts.watch_epoch else 0;
+            const base_aot_out = try ws_manifest.buildAotOutputPathWithEpochAlloc(allocator, out_dir, proj_name, norm_target, eff_aot_mode, watch_epoch);
             defer allocator.free(base_aot_out);
             const aot_out = if (is_wasm_auto)
                 try aot_mod.deriveWebVariantPathAlloc(allocator, base_aot_out, "single")
@@ -452,7 +466,7 @@ pub fn buildSingleTargetWithClients(
                 try allocator.dupe(u8, base_aot_out);
             defer allocator.free(aot_out);
             var art = try aot_mod.linkAotFromCoreOutput(allocator, io, sdk, &core_out, .{
-                .target = opts.target,
+                .target = norm_target,
                 .web_threading = primary_web_threading,
                 .mode = eff_aot_mode,
                 .profile = eff_profile_str,
@@ -472,7 +486,7 @@ pub fn buildSingleTargetWithClients(
             if (art.debug_symbols_path) |dp| debug_symbols_path = try allocator.dupe(u8, dp);
             timings.lld_link_ns = art.timings.lld_link_ns;
 
-            // Cache the linked AOT binary & optional PDB / detached Wasm debug symbols inside `.tsfg-cache/`
+            // Cache the linked AOT binary & optional PDB / detached debug symbols inside `.tsfg-cache/`
             if (ju.readFileAlloc(allocator, io, art.out_path, 128 * 1024 * 1024)) |ab| {
                 defer allocator.free(ab);
                 aot_sha = try ju.sha256PrefixedAlloc(allocator, ab);
@@ -495,7 +509,7 @@ pub fn buildSingleTargetWithClients(
 
             if (is_wasm_auto) {
                 const shared_emit_flags = aot_mod.buildCoreIrEmitFlagsWithThreading(
-                    opts.target,
+                    norm_target,
                     eff_aot_mode,
                     eff_profile_str,
                     false,
@@ -522,7 +536,7 @@ pub fn buildSingleTargetWithClients(
                 const shared_aot_out = try aot_mod.deriveWebVariantPathAlloc(allocator, base_aot_out, "shared");
                 defer allocator.free(shared_aot_out);
                 var shared_art = try aot_mod.linkAotFromCoreOutput(allocator, io, sdk, &shared_core, .{
-                    .target = opts.target,
+                    .target = norm_target,
                     .web_threading = "shared",
                     .mode = eff_aot_mode,
                     .profile = eff_profile_str,
@@ -596,7 +610,8 @@ pub fn buildSingleTargetWithClients(
     }
 
     if (cache_hit and eff_emit_aot) {
-        const base_aot_out = try ws_manifest.buildAotOutputPathAlloc(allocator, out_dir, proj_name, opts.target, eff_aot_mode);
+        const watch_epoch: u64 = if (opts.watch) opts.watch_epoch else 0;
+        const base_aot_out = try ws_manifest.buildAotOutputPathWithEpochAlloc(allocator, out_dir, proj_name, norm_target, eff_aot_mode, watch_epoch);
         defer allocator.free(base_aot_out);
         aot_path = if (is_wasm_auto)
             try aot_mod.deriveWebVariantPathAlloc(allocator, base_aot_out, "single")
@@ -614,6 +629,9 @@ pub fn buildSingleTargetWithClients(
                 std.mem.endsWith(u8, aot_path.?, ".obj");
             if (is_obj_artifact) {
                 try ju.writeFileBytes(io, aot_path.?, artifacts.cached_aot_bytes);
+            } else if (aot_mod.isMacosArm64Target(norm_target)) {
+                // Fresh-inode rename prevents corrupting live mmap'd Mach-O code signature pages on macOS.
+                try aot_mod.writeFileBytesFreshInode(allocator, io, aot_path.?, artifacts.cached_aot_bytes, true);
             } else {
                 try ju.writeFileBytesExecutable(io, aot_path.?, artifacts.cached_aot_bytes);
             }

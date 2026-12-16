@@ -79,26 +79,80 @@ pub const AotCompileParams = struct {
     tag: ?[]const u8 = null,
 };
 
+pub fn normalizeTarget(target: []const u8) []const u8 {
+    return args_mod.normalizeTargetName(target) orelse target;
+}
+
+pub fn isLinuxX64Target(target: []const u8) bool {
+    return std.mem.eql(u8, normalizeTarget(target), "linux-x86_64-gnu");
+}
+
+pub fn isLinuxArm64Target(target: []const u8) bool {
+    return std.mem.eql(u8, normalizeTarget(target), "linux-aarch64-gnu");
+}
+
+pub fn isAndroidArm64Target(target: []const u8) bool {
+    return std.mem.eql(u8, normalizeTarget(target), "android-arm64");
+}
+
+pub fn isMacosArm64Target(target: []const u8) bool {
+    return std.mem.eql(u8, normalizeTarget(target), "macos-arm64");
+}
+
+pub fn isIosTarget(target: []const u8) bool {
+    return args_mod.isIosTarget(target);
+}
+
+pub fn isElfTarget(target: []const u8) bool {
+    return isLinuxX64Target(target) or isLinuxArm64Target(target) or isAndroidArm64Target(target);
+}
+
+pub fn isMachOTarget(target: []const u8) bool {
+    return isMacosArm64Target(target) or isIosTarget(target);
+}
+
+pub fn isAArch64Target(target: []const u8) bool {
+    return isLinuxArm64Target(target) or isAndroidArm64Target(target) or isMacosArm64Target(target) or isIosTarget(target);
+}
+
 pub fn targetToTriple(target: []const u8) []const u8 {
-    if (std.mem.eql(u8, target, WASM32_WEB_TARGET)) return WASM32_WEB_TRIPLE;
-    if (std.mem.eql(u8, target, "linux-x86_64-gnu")) return "x86_64-unknown-linux-gnu";
+    const norm = normalizeTarget(target);
+    if (std.mem.eql(u8, norm, WASM32_WEB_TARGET)) return WASM32_WEB_TRIPLE;
+    if (std.mem.eql(u8, norm, "linux-x86_64-gnu")) return "x86_64-unknown-linux-gnu";
+    if (std.mem.eql(u8, norm, "linux-aarch64-gnu")) return "aarch64-unknown-linux-gnu";
+    if (std.mem.eql(u8, norm, "macos-arm64")) return "aarch64-apple-macosx13.0.0";
+    if (std.mem.eql(u8, norm, "android-arm64")) return "aarch64-linux-android24";
+    if (std.mem.eql(u8, norm, "ios-arm64")) return "aarch64-apple-ios16.0";
+    if (std.mem.eql(u8, norm, "ios-arm64-sim")) return "aarch64-apple-ios16.0-simulator";
     return "x86_64-pc-windows-msvc";
 }
 
 pub fn effectiveAotMode(target: []const u8, mode: []const u8) []const u8 {
     if (std.mem.eql(u8, mode, "static-obj")) return "static-obj";
-    if (std.mem.eql(u8, target, WASM32_WEB_TARGET)) {
-        if (std.mem.eql(u8, mode, "obj")) return "obj";
-        if (std.mem.eql(u8, mode, "hot-dll") or std.mem.eql(u8, mode, "hot-so") or std.mem.eql(u8, mode, "hot-wasm")) {
+    if (std.mem.eql(u8, mode, "obj")) return "obj";
+    const norm = normalizeTarget(target);
+    if (std.mem.eql(u8, norm, WASM32_WEB_TARGET)) {
+        if (std.mem.eql(u8, mode, "hot-dll") or std.mem.eql(u8, mode, "hot-so") or std.mem.eql(u8, mode, "hot-dylib") or std.mem.eql(u8, mode, "hot-wasm")) {
             return "hot-wasm";
         }
         return "wasm";
     }
-    const is_linux_target = std.mem.eql(u8, target, "linux-x86_64-gnu");
-    if (is_linux_target and std.mem.eql(u8, mode, "dll")) return "so";
-    if (is_linux_target and std.mem.eql(u8, mode, "hot-dll")) return "hot-so";
-    if (!is_linux_target and std.mem.eql(u8, mode, "so")) return "dll";
-    if (!is_linux_target and std.mem.eql(u8, mode, "hot-so")) return "hot-dll";
+    if (isIosTarget(norm)) {
+        // Keep disallowed modes verbatim so fail-closed iOS compliance rejects them clearly.
+        return mode;
+    }
+    if (isMacosArm64Target(norm)) {
+        if (std.mem.eql(u8, mode, "dll") or std.mem.eql(u8, mode, "so") or std.mem.eql(u8, mode, "dylib")) return "dylib";
+        if (std.mem.eql(u8, mode, "hot-dll") or std.mem.eql(u8, mode, "hot-so") or std.mem.eql(u8, mode, "hot-dylib")) return "hot-dylib";
+        return mode;
+    }
+    if (isElfTarget(norm)) {
+        if (std.mem.eql(u8, mode, "dll") or std.mem.eql(u8, mode, "dylib")) return "so";
+        if (std.mem.eql(u8, mode, "hot-dll") or std.mem.eql(u8, mode, "hot-dylib")) return "hot-so";
+        return mode;
+    }
+    if (std.mem.eql(u8, mode, "so") or std.mem.eql(u8, mode, "dylib")) return "dll";
+    if (std.mem.eql(u8, mode, "hot-so") or std.mem.eql(u8, mode, "hot-dylib")) return "hot-dll";
     return mode;
 }
 
@@ -128,16 +182,25 @@ pub fn sanitizeStaticSlugAlloc(allocator: std.mem.Allocator, raw: []const u8) ![
 }
 
 pub fn aotOutputExt(target: []const u8, mode: []const u8) []const u8 {
-    const eff = effectiveAotMode(target, mode);
-    if (std.mem.eql(u8, target, WASM32_WEB_TARGET)) {
+    const norm = normalizeTarget(target);
+    const eff = effectiveAotMode(norm, mode);
+    if (std.mem.eql(u8, norm, WASM32_WEB_TARGET)) {
         if (std.mem.eql(u8, eff, "obj") or std.mem.eql(u8, eff, "static-obj")) return "o";
         return "wasm";
     }
-    const is_linux_target = std.mem.eql(u8, target, "linux-x86_64-gnu");
-    if (std.mem.eql(u8, eff, "obj") or std.mem.eql(u8, eff, "static-obj")) return if (is_linux_target) "o" else "obj";
+    if (isMachOTarget(norm)) {
+        if (std.mem.eql(u8, eff, "obj") or std.mem.eql(u8, eff, "static-obj")) return "o";
+        if (std.mem.eql(u8, eff, "hot-dylib") or std.mem.eql(u8, eff, "dylib")) return "dylib";
+        return "";
+    }
+    if (isElfTarget(norm)) {
+        if (std.mem.eql(u8, eff, "obj") or std.mem.eql(u8, eff, "static-obj")) return "o";
+        if (std.mem.eql(u8, eff, "hot-so") or std.mem.eql(u8, eff, "so")) return "so";
+        return "";
+    }
+    if (std.mem.eql(u8, eff, "obj") or std.mem.eql(u8, eff, "static-obj")) return "obj";
     if (std.mem.eql(u8, eff, "hot-dll") or std.mem.eql(u8, eff, "dll")) return "dll";
-    if (std.mem.eql(u8, eff, "hot-so") or std.mem.eql(u8, eff, "so")) return "so";
-    return if (is_linux_target) "" else "exe";
+    return "exe";
 }
 
 pub fn deriveWebVariantPathAlloc(
@@ -175,12 +238,13 @@ pub fn buildCoreIrEmitFlagsWithThreading(
     emit_also_bytecode: bool,
     web_threading: []const u8,
 ) u32 {
-    const is_wasm_target = std.mem.eql(u8, target, WASM32_WEB_TARGET);
-    const eff_mode = effectiveAotMode(target, mode);
+    const norm = normalizeTarget(target);
+    const is_wasm_target = std.mem.eql(u8, norm, WASM32_WEB_TARGET);
+    const eff_mode = effectiveAotMode(norm, mode);
     const is_static_obj = std.mem.eql(u8, eff_mode, "static-obj");
     const is_obj_only = std.mem.eql(u8, eff_mode, "obj") or is_static_obj;
-    const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so") or std.mem.eql(u8, eff_mode, "hot-wasm");
-    const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
+    const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so") or std.mem.eql(u8, eff_mode, "hot-dylib") or std.mem.eql(u8, eff_mode, "hot-wasm");
+    const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or std.mem.eql(u8, eff_mode, "dylib") or is_hot;
     const resolved_profile = aot_profile.resolveProfileString(profile, fast_dev);
 
     var emit_flags: u32 = core_mod.EmitFlags.AOT_OBJ | resolved_profile.emitFlags();
@@ -197,7 +261,7 @@ pub fn buildCoreIrEmitFlagsWithThreading(
     if (is_wasm_target) {
         if (is_hot) emit_flags |= core_mod.EmitFlags.WASM_PIC;
         if (std.mem.eql(u8, web_threading, "shared")) emit_flags |= core_mod.EmitFlags.WASM_ATOMICS;
-    } else {
+    } else if (!isAArch64Target(norm)) {
         if (isa) |isa_s| {
             if (std.mem.eql(u8, isa_s, "avx2")) emit_flags |= core_mod.EmitFlags.ISA_AVX2;
         }
@@ -233,6 +297,31 @@ pub const LinkCoreOutputParams = struct {
     mlir_llvm_codegen_ns: u64 = 0,
 };
 
+/// Atomically replace `final_path` with a newly linked/written `tmp_path` so existing mmap'd
+/// Mach-O code-signature pages on macOS (`dyld`) are never overwritten in place.
+pub fn renameFreshInode(io: std.Io, tmp_path: []const u8, final_path: []const u8) !void {
+    try std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), final_path, io);
+}
+
+pub fn writeFileBytesFreshInode(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    final_path: []const u8,
+    data: []const u8,
+    executable: bool,
+) !void {
+    const ts: u64 = @intCast(@max(@as(i96, 0), std.Io.Timestamp.now(io, .real).toNanoseconds()));
+    const tmp_path = try std.fmt.allocPrint(allocator, "{s}.tsfg_inode_{d}.tmp", .{ final_path, ts });
+    defer allocator.free(tmp_path);
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_path) catch {};
+    if (executable) {
+        try ju.writeFileBytesExecutable(io, tmp_path, data);
+    } else {
+        try ju.writeFileBytes(io, tmp_path, data);
+    }
+    try renameFreshInode(io, tmp_path, final_path);
+}
+
 /// Link an already-emitted `core_mod.CompileOutput` into its target artifact without
 /// re-running the TypeScript frontend or Core IR verification.
 pub fn linkAotFromCoreOutput(
@@ -243,14 +332,31 @@ pub fn linkAotFromCoreOutput(
     params: LinkCoreOutputParams,
 ) !AotArtifact {
     const t_link_total = std.Io.Timestamp.now(io, .awake);
-    const is_wasm_target = std.mem.eql(u8, params.target, WASM32_WEB_TARGET);
-    const is_linux_target = std.mem.eql(u8, params.target, "linux-x86_64-gnu");
-    const triple = targetToTriple(params.target);
-    const eff_mode = effectiveAotMode(params.target, params.mode);
+    const norm_target = normalizeTarget(params.target);
+    const is_wasm_target = std.mem.eql(u8, norm_target, WASM32_WEB_TARGET);
+    const is_linux_x64 = isLinuxX64Target(norm_target);
+    const is_linux_arm64 = isLinuxArm64Target(norm_target);
+    const is_android_arm64 = isAndroidArm64Target(norm_target);
+    const is_macos_arm64 = isMacosArm64Target(norm_target);
+    const is_elf_target = isElfTarget(norm_target);
+    const is_macho_target = isMachOTarget(norm_target);
+    const triple = targetToTriple(norm_target);
+    const eff_mode = effectiveAotMode(norm_target, params.mode);
     const is_obj_only = std.mem.eql(u8, eff_mode, "obj") or std.mem.eql(u8, eff_mode, "static-obj");
-    const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so") or std.mem.eql(u8, eff_mode, "hot-wasm");
-    const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or is_hot;
+    const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so") or std.mem.eql(u8, eff_mode, "hot-dylib") or std.mem.eql(u8, eff_mode, "hot-wasm");
+    const is_shared = std.mem.eql(u8, eff_mode, "dll") or std.mem.eql(u8, eff_mode, "so") or std.mem.eql(u8, eff_mode, "dylib") or is_hot;
     const eff_web_variant: []const u8 = if (std.mem.eql(u8, params.web_threading, "shared")) "shared" else "single";
+
+    if (isIosTarget(norm_target) and !args_mod.isModeAllowedForTarget(norm_target, eff_mode)) {
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "tsfgc aot: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
+            .{ norm_target, eff_mode },
+        );
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return error.IosDynamicCodeForbidden;
+    }
 
     if (core_out.status != 0 or core_out.aot_obj.len == 0) {
         try ju.writeStderr(io, if (core_out.error_utf8.len > 0) core_out.error_utf8 else "tsfgc aot: core-ir object emission failed");
@@ -276,7 +382,7 @@ pub fn linkAotFromCoreOutput(
         break :blk if (std.mem.endsWith(u8, base, ".ts")) base[0 .. base.len - 3] else base;
     };
 
-    const obj_ext = if (is_linux_target or is_wasm_target) "o" else "obj";
+    const obj_ext = if (is_elf_target or is_macho_target or is_wasm_target) "o" else "obj";
     const ir_obj_path = if (is_obj_only and params.out_path != null)
         try ju.resolvePathAlloc(allocator, io, params.out_path.?)
     else if (is_wasm_target)
@@ -291,7 +397,7 @@ pub fn linkAotFromCoreOutput(
         const resolved_prof = aot_profile.resolveProfileString(params.profile, params.fast_dev);
         return AotArtifact{
             .allocator = allocator,
-            .target = try allocator.dupe(u8, params.target),
+            .target = try allocator.dupe(u8, norm_target),
             .triple = try allocator.dupe(u8, triple),
             .mode = try allocator.dupe(u8, eff_mode),
             .profile = try allocator.dupe(u8, params.profile),
@@ -339,7 +445,12 @@ pub fn linkAotFromCoreOutput(
             try std.fmt.allocPrint(allocator, "{s}/{s}.{s}.patch.wasm", .{ work_dir, stem, eff_web_variant })
         else
             try std.fmt.allocPrint(allocator, "{s}/{s}.{s}.wasm", .{ work_dir, stem, eff_web_variant })
-    else if (is_linux_target)
+    else if (is_macos_arm64)
+        if (is_shared)
+            try std.fmt.allocPrint(allocator, "{s}/lib{s}.dylib", .{ work_dir, stem })
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ work_dir, stem })
+    else if (is_elf_target)
         if (is_shared)
             try std.fmt.allocPrint(allocator, "{s}/lib{s}.so", .{ work_dir, stem })
         else
@@ -379,7 +490,68 @@ pub fn linkAotFromCoreOutput(
                 debug_symbols_path = null;
             }
         }
-    } else if (is_linux_target) {
+    } else if (is_macos_arm64) {
+        try linkMacosArm64MachO(
+            allocator,
+            io,
+            sdk,
+            ir_obj_path,
+            entry_obj_path.?,
+            out_path,
+            is_shared,
+            is_hot,
+            params.fast_dev,
+            params.profile,
+        );
+    } else if (is_android_arm64) {
+        const want_debug_split = is_shared and is_hot and params.emit_pdb and !params.fast_dev;
+        if (want_debug_split) {
+            debug_symbols_path = try std.fmt.allocPrint(allocator, "{s}.debug", .{out_path});
+        }
+        try linkAndroidArm64Elf(
+            allocator,
+            io,
+            sdk,
+            ir_obj_path,
+            entry_obj_path.?,
+            out_path,
+            debug_symbols_path,
+            is_shared,
+            is_hot,
+            params.fast_dev,
+            params.profile,
+        );
+        if (debug_symbols_path) |dp| {
+            if (!ju.fileExists(io, dp)) {
+                allocator.free(dp);
+                debug_symbols_path = null;
+            }
+        }
+    } else if (is_linux_arm64) {
+        const want_debug_split = is_shared and is_hot and params.emit_pdb and !params.fast_dev;
+        if (want_debug_split) {
+            debug_symbols_path = try std.fmt.allocPrint(allocator, "{s}.debug", .{out_path});
+        }
+        try linkLinuxArm64Elf(
+            allocator,
+            io,
+            sdk,
+            ir_obj_path,
+            entry_obj_path.?,
+            out_path,
+            debug_symbols_path,
+            is_shared,
+            is_hot,
+            params.fast_dev,
+            params.profile,
+        );
+        if (debug_symbols_path) |dp| {
+            if (!ju.fileExists(io, dp)) {
+                allocator.free(dp);
+                debug_symbols_path = null;
+            }
+        }
+    } else if (is_linux_x64) {
         try linkLinuxElf(allocator, io, sdk, ir_obj_path, entry_obj_path.?, out_path, is_shared, is_hot, params.fast_dev, params.profile);
     } else {
         const want_pdb = params.emit_pdb and !params.fast_dev;
@@ -411,7 +583,7 @@ pub fn linkAotFromCoreOutput(
 
     return AotArtifact{
         .allocator = allocator,
-        .target = try allocator.dupe(u8, params.target),
+        .target = try allocator.dupe(u8, norm_target),
         .triple = try allocator.dupe(u8, triple),
         .mode = try allocator.dupe(u8, eff_mode),
         .profile = try allocator.dupe(u8, params.profile),
@@ -444,8 +616,20 @@ pub fn compileAotArtifact(
     params: AotCompileParams,
 ) !AotArtifact {
     const t_total = std.Io.Timestamp.now(io, .awake);
-    const triple = targetToTriple(params.target);
-    const is_wasm_target = std.mem.eql(u8, params.target, WASM32_WEB_TARGET);
+    const norm_target = normalizeTarget(params.target);
+    const eff_mode_check = effectiveAotMode(norm_target, params.mode);
+    if (isIosTarget(norm_target) and !args_mod.isModeAllowedForTarget(norm_target, eff_mode_check)) {
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "tsfgc aot: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
+            .{ norm_target, eff_mode_check },
+        );
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return error.IosDynamicCodeForbidden;
+    }
+    const triple = targetToTriple(norm_target);
+    const is_wasm_target = std.mem.eql(u8, norm_target, WASM32_WEB_TARGET);
     const is_wasm_auto = is_wasm_target and std.mem.eql(u8, params.web_threading, "auto");
 
     // 1. Frontend -> HIR (TSFGHIR2 or JSON), pipelining Core IR library load behind frontend boot
@@ -459,7 +643,7 @@ pub fn compileAotArtifact(
             .root_file = params.virtual_path,
             .files = &.{.{ .path = params.virtual_path, .content = src }},
             .package_dts = params.package_dts,
-            .target = params.target,
+            .target = norm_target,
             .prefer_binary_hir = true,
             .resolve_imports_from_disk = false,
         })
@@ -479,7 +663,7 @@ pub fn compileAotArtifact(
             .project_root = eff_root orelse std.fs.path.dirname(abs_ts.?),
             .root_file = abs_ts.?,
             .package_dts = eff_pkg_dts,
-            .target = params.target,
+            .target = norm_target,
             .prefer_binary_hir = true,
             .resolve_imports_from_disk = true,
         });
@@ -499,7 +683,7 @@ pub fn compileAotArtifact(
     // 2. Core IR -> memory .obj (+ native entry .obj + optional .tbc/.tmeta in ONE single pass)
     const primary_threading = if (is_wasm_auto) "single" else params.web_threading;
     const emit_flags = buildCoreIrEmitFlagsWithThreading(
-        params.target,
+        norm_target,
         params.mode,
         params.profile,
         params.fast_dev,
@@ -947,6 +1131,331 @@ fn linkLinuxElf(
     }
 }
 
+fn trySplitElfDebugSymbols(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    raw_path: []const u8,
+    out_path: []const u8,
+    debug_symbols_path: []const u8,
+) !void {
+    const objcopy = sdk.resolveLlvmObjcopyExeAlloc() catch {
+        try renameFreshInode(io, raw_path, out_path);
+        return;
+    };
+    defer allocator.free(objcopy);
+
+    const keep_argv = [_][]const u8{ objcopy, "--only-keep-debug", raw_path, debug_symbols_path };
+    var keep_cap = ju.runProcessCapture(allocator, io, &keep_argv, null, null) catch {
+        try renameFreshInode(io, raw_path, out_path);
+        return;
+    };
+    defer keep_cap.deinit(allocator);
+    if (keep_cap.exit_code != 0) {
+        std.Io.Dir.cwd().deleteFile(io, debug_symbols_path) catch {};
+        try renameFreshInode(io, raw_path, out_path);
+        return;
+    }
+
+    const strip_argv = [_][]const u8{ objcopy, "--strip-debug", raw_path, out_path };
+    var strip_cap = ju.runProcessCapture(allocator, io, &strip_argv, null, null) catch {
+        std.Io.Dir.cwd().deleteFile(io, debug_symbols_path) catch {};
+        try renameFreshInode(io, raw_path, out_path);
+        return;
+    };
+    defer strip_cap.deinit(allocator);
+    if (strip_cap.exit_code != 0) {
+        std.Io.Dir.cwd().deleteFile(io, debug_symbols_path) catch {};
+        try renameFreshInode(io, raw_path, out_path);
+        return;
+    }
+}
+
+fn linkLinuxArm64Elf(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    ir_obj_path: []const u8,
+    entry_obj_path: []const u8,
+    out_path: []const u8,
+    debug_symbols_path: ?[]const u8,
+    is_shared: bool,
+    is_hot: bool,
+    fast_dev: bool,
+    profile: []const u8,
+) !void {
+    if (is_shared and is_hot) {
+        const lld_exe = try sdk.resolveLdLldExeAlloc();
+        defer allocator.free(lld_exe);
+
+        const raw_out = if (debug_symbols_path != null)
+            try std.fmt.allocPrint(allocator, "{s}.raw.tmp", .{out_path})
+        else
+            try allocator.dupe(u8, out_path);
+        defer {
+            if (debug_symbols_path != null) {
+                std.Io.Dir.cwd().deleteFile(io, raw_out) catch {};
+            }
+            allocator.free(raw_out);
+        }
+
+        const lld_argv = [_][]const u8{
+            lld_exe,
+            "-m",
+            "aarch64linux",
+            "-shared",
+            "--eh-frame-hdr",
+            "-z",
+            "noexecstack",
+            "-Bsymbolic-functions",
+            "--gc-sections",
+            entry_obj_path,
+            ir_obj_path,
+            "-o",
+            raw_out,
+        };
+        var cap = try ju.runProcessCapture(allocator, io, &lld_argv, null, null);
+        defer cap.deinit(allocator);
+        if (cap.exit_code != 0) {
+            try ju.writeStderr(io, "tsfgc aot linux-arm64 ld.lld failed:\n");
+            try ju.writeStderr(io, if (cap.stderr.len > 0) cap.stderr else cap.stdout);
+            try ju.writeStderr(io, "\n");
+            return error.LinkerFailed;
+        }
+        if (debug_symbols_path) |dbg_p| {
+            try trySplitElfDebugSymbols(allocator, io, sdk, raw_out, out_path, dbg_p);
+        }
+        return;
+    }
+
+    const rt_lib = (try sdk.resolveRuntimeStaticLibAlloc("linux-aarch64-gnu", null)) orelse {
+        try ju.writeStderr(io, "tsfgc aot: libtsfg_runtime.a for linux-aarch64-gnu not found (checked runtime-targets/lib/linux-arm64/libtsfg_runtime.a and TSFG_LINUX_ARM64_RUNTIME_LIB)\n");
+        return error.RuntimeLibNotFound;
+    };
+    defer allocator.free(rt_lib);
+
+    const zig_exe = try sdk.resolveZigExeAlloc();
+    defer allocator.free(zig_exe);
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{
+        zig_exe,
+        "cc",
+        "-target",
+        "aarch64-linux-gnu.2.36",
+        "-mcpu=baseline",
+        "-fno-lto",
+        "-fno-fast-math",
+        if (aot_profile.resolveProfileString(profile, fast_dev).usesO2()) "-O2" else "-O0",
+    });
+    if (is_shared) try argv.appendSlice(allocator, &.{ "-shared", "-fPIC" });
+    try argv.appendSlice(allocator, &.{ entry_obj_path, ir_obj_path, rt_lib, "-lm", "-lpthread", "-ldl", "-o", out_path });
+
+    var cap = try ju.runProcessCapture(allocator, io, argv.items, null, null);
+    defer cap.deinit(allocator);
+    if (cap.exit_code != 0) {
+        try ju.writeStderr(io, "tsfgc aot linux-arm64 zig cc link failed:\n");
+        try ju.writeStderr(io, if (cap.stderr.len > 0) cap.stderr else cap.stdout);
+        try ju.writeStderr(io, "\n");
+        return error.LinkerFailed;
+    }
+}
+
+fn linkAndroidArm64Elf(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    ir_obj_path: []const u8,
+    entry_obj_path: []const u8,
+    out_path: []const u8,
+    debug_symbols_path: ?[]const u8,
+    is_shared: bool,
+    is_hot: bool,
+    fast_dev: bool,
+    profile: []const u8,
+) !void {
+    if (is_shared and is_hot) {
+        const lld_exe = try sdk.resolveLdLldExeAlloc();
+        defer allocator.free(lld_exe);
+
+        const raw_out = if (debug_symbols_path != null)
+            try std.fmt.allocPrint(allocator, "{s}.raw.tmp", .{out_path})
+        else
+            try allocator.dupe(u8, out_path);
+        defer {
+            if (debug_symbols_path != null) {
+                std.Io.Dir.cwd().deleteFile(io, raw_out) catch {};
+            }
+            allocator.free(raw_out);
+        }
+
+        // Android 15+ requires mandatory 16 KB ELF PT_LOAD alignment (max-page-size=16384).
+        const lld_argv = [_][]const u8{
+            lld_exe,
+            "-m",
+            "aarch64linux",
+            "-shared",
+            "-z",
+            "max-page-size=16384",
+            "-z",
+            "common-page-size=16384",
+            "--eh-frame-hdr",
+            "-z",
+            "noexecstack",
+            "-Bsymbolic-functions",
+            "--gc-sections",
+            entry_obj_path,
+            ir_obj_path,
+            "-o",
+            raw_out,
+        };
+        var cap = try ju.runProcessCapture(allocator, io, &lld_argv, null, null);
+        defer cap.deinit(allocator);
+        if (cap.exit_code != 0) {
+            try ju.writeStderr(io, "tsfgc aot android-arm64 ld.lld failed:\n");
+            try ju.writeStderr(io, if (cap.stderr.len > 0) cap.stderr else cap.stdout);
+            try ju.writeStderr(io, "\n");
+            return error.LinkerFailed;
+        }
+        if (debug_symbols_path) |dbg_p| {
+            try trySplitElfDebugSymbols(allocator, io, sdk, raw_out, out_path, dbg_p);
+        }
+        return;
+    }
+
+    const rt_lib = (try sdk.resolveRuntimeStaticLibAlloc("android-arm64", null)) orelse {
+        try ju.writeStderr(io, "tsfgc aot: libtsfg_runtime.a for android-arm64 not found (checked runtime-targets/lib/android-arm64/libtsfg_runtime.a and TSFG_ANDROID_ARM64_RUNTIME_LIB)\n");
+        return error.RuntimeLibNotFound;
+    };
+    defer allocator.free(rt_lib);
+
+    const zig_exe = try sdk.resolveZigExeAlloc();
+    defer allocator.free(zig_exe);
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{
+        zig_exe,
+        "cc",
+        "-target",
+        "aarch64-linux-android",
+        "-fno-lto",
+        "-fno-fast-math",
+        if (aot_profile.resolveProfileString(profile, fast_dev).usesO2()) "-O2" else "-O0",
+        "-Wl,-z,max-page-size=16384,-z,common-page-size=16384",
+    });
+    if (is_shared) try argv.appendSlice(allocator, &.{ "-shared", "-fPIC" });
+    try argv.appendSlice(allocator, &.{ entry_obj_path, ir_obj_path, rt_lib, "-lm", "-ldl", "-llog", "-o", out_path });
+
+    var cap = try ju.runProcessCapture(allocator, io, argv.items, null, null);
+    defer cap.deinit(allocator);
+    if (cap.exit_code != 0) {
+        try ju.writeStderr(io, "tsfgc aot android-arm64 zig cc link failed:\n");
+        try ju.writeStderr(io, if (cap.stderr.len > 0) cap.stderr else cap.stdout);
+        try ju.writeStderr(io, "\n");
+        return error.LinkerFailed;
+    }
+}
+
+fn linkMacosArm64MachO(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    sdk: *const paths.SdkPaths,
+    ir_obj_path: []const u8,
+    entry_obj_path: []const u8,
+    out_path: []const u8,
+    is_shared: bool,
+    is_hot: bool,
+    fast_dev: bool,
+    profile: []const u8,
+) !void {
+    // Always link into a fresh sibling temp file and atomically rename into `out_path` so
+    // macOS `dyld` code-signature pages on any previously mapped inode are never corrupted.
+    const ts: u64 = @intCast(@max(@as(i96, 0), std.Io.Timestamp.now(io, .real).toNanoseconds()));
+    const tmp_out = try std.fmt.allocPrint(allocator, "{s}.tsfg_inode_{d}.tmp", .{ out_path, ts });
+    defer allocator.free(tmp_out);
+    errdefer std.Io.Dir.cwd().deleteFile(io, tmp_out) catch {};
+
+    if (is_shared and is_hot) {
+        const ld64_exe = try sdk.resolveLd64LldExeAlloc();
+        defer allocator.free(ld64_exe);
+
+        const base_name = std.fs.path.basename(out_path);
+        const install_name = try std.fmt.allocPrint(allocator, "@rpath/{s}", .{base_name});
+        defer allocator.free(install_name);
+
+        const lld_argv = [_][]const u8{
+            ld64_exe,
+            "-arch",
+            "arm64",
+            "-platform_version",
+            "macos",
+            "13.0.0",
+            "14.0",
+            "-dylib",
+            "-undefined",
+            "dynamic_lookup",
+            "-adhoc_codesign",
+            "-install_name",
+            install_name,
+            entry_obj_path,
+            ir_obj_path,
+            "-o",
+            tmp_out,
+        };
+        var cap = try ju.runProcessCapture(allocator, io, &lld_argv, null, null);
+        defer cap.deinit(allocator);
+        if (cap.exit_code != 0) {
+            try ju.writeStderr(io, "tsfgc aot macos-arm64 ld64.lld failed:\n");
+            try ju.writeStderr(io, if (cap.stderr.len > 0) cap.stderr else cap.stdout);
+            try ju.writeStderr(io, "\n");
+            return error.LinkerFailed;
+        }
+        try renameFreshInode(io, tmp_out, out_path);
+        return;
+    }
+
+    const rt_lib = (try sdk.resolveRuntimeStaticLibAlloc("macos-arm64", null)) orelse {
+        try ju.writeStderr(io, "tsfgc aot: libtsfg_runtime.a for macos-arm64 not found (checked runtime-targets/lib/macos-arm64/libtsfg_runtime.a and TSFG_MACOS_ARM64_RUNTIME_LIB)\n");
+        return error.RuntimeLibNotFound;
+    };
+    defer allocator.free(rt_lib);
+
+    const zig_exe = try sdk.resolveZigExeAlloc();
+    defer allocator.free(zig_exe);
+
+    var argv: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer argv.deinit(allocator);
+    try argv.appendSlice(allocator, &.{
+        zig_exe,
+        "cc",
+        "-target",
+        "aarch64-macos",
+        "-fno-lto",
+        "-fno-fast-math",
+        if (aot_profile.resolveProfileString(profile, fast_dev).usesO2()) "-O2" else "-O0",
+    });
+    var install_name_flag: ?[]u8 = null;
+    defer if (install_name_flag) |f| allocator.free(f);
+    if (is_shared) {
+        const base_name = std.fs.path.basename(out_path);
+        install_name_flag = try std.fmt.allocPrint(allocator, "-Wl,-install_name,@rpath/{s}", .{base_name});
+        try argv.appendSlice(allocator, &.{ "-dynamiclib", install_name_flag.? });
+    }
+    try argv.appendSlice(allocator, &.{ entry_obj_path, ir_obj_path, rt_lib, "-o", tmp_out });
+
+    var cap = try ju.runProcessCapture(allocator, io, argv.items, null, null);
+    defer cap.deinit(allocator);
+    if (cap.exit_code != 0) {
+        try ju.writeStderr(io, "tsfgc aot macos-arm64 zig cc link failed:\n");
+        try ju.writeStderr(io, if (cap.stderr.len > 0) cap.stderr else cap.stdout);
+        try ju.writeStderr(io, "\n");
+        return error.LinkerFailed;
+    }
+    try renameFreshInode(io, tmp_out, out_path);
+}
+
 fn collectWindowsExportFlags(
     allocator: std.mem.Allocator,
     aot_meta: []const u8,
@@ -1075,8 +1584,22 @@ pub fn runAotCommand(
         return 2;
     };
 
-    if (opts.run and std.mem.eql(u8, opts.target, WASM32_WEB_TARGET)) {
-        try ju.writeStderr(io, "tsfgc aot usage: --run is not supported for --target wasm32-web\n");
+    const norm_target = normalizeTarget(opts.target);
+    const req_mode = if (opts.run) "exe" else opts.mode;
+    if (isIosTarget(norm_target) and !args_mod.isModeAllowedForTarget(norm_target, req_mode)) {
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "tsfgc aot: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
+            .{ norm_target, req_mode },
+        );
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return 2;
+    }
+    if (opts.run and (std.mem.eql(u8, norm_target, WASM32_WEB_TARGET) or isIosTarget(norm_target) or isAndroidArm64Target(norm_target))) {
+        const msg = try std.fmt.allocPrint(allocator, "tsfgc aot usage: --run is not supported for --target {s}\n", .{norm_target});
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
         return 2;
     }
     if (opts.run and std.mem.eql(u8, opts.mode, "static-obj")) {
@@ -1100,10 +1623,10 @@ pub fn runAotCommand(
 
     var art = compileAotArtifact(allocator, io, sdk, &fe, &bridge, .{
         .ts_file = abs_input,
-        .target = opts.target,
+        .target = norm_target,
         .web_threading = opts.web_threading,
         .entry = opts.entry,
-        .mode = if (opts.run) "exe" else opts.mode,
+        .mode = req_mode,
         .static_module = opts.static_module,
         .profile = opts.profile,
         .fast_dev = opts.fast_dev,
@@ -1122,8 +1645,7 @@ pub fn runAotCommand(
     }
 
     const is_wasm_target = std.mem.eql(u8, art.target, WASM32_WEB_TARGET);
-    const can_run_native = !is_wasm_target and ((rt.platform.IS_LINUX and std.mem.eql(u8, art.target, "linux-x86_64-gnu")) or
-        (!rt.platform.IS_LINUX and !std.mem.eql(u8, art.target, "linux-x86_64-gnu")));
+    const can_run_native = !is_wasm_target and std.mem.eql(u8, art.target, rt.platform.TARGET_NAME);
     if (opts.run and can_run_native) {
         var meta = try compile_run.parseTmetaExports(allocator, if (art.aot_meta.len > 0) art.aot_meta else art.tmeta, opts.entry);
         defer meta.deinit();

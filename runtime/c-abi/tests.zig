@@ -2878,3 +2878,38 @@ test "tsfg_engine_load_static_hot_module_ex RC6 blocker regression: primary+stat
     rt.tsfg_engine_unload_module(eng, m3);
     try std.testing.expectEqual(@as(i32, 0), hr_abi.tsfg_engine_bind_patch_redirect_table(eng, null, null, 0));
 }
+
+test "iOS/restricted dynamic native library capability gate fails closed with diagnostic trap" {
+    const alloc = std.testing.allocator;
+    const loader_abi = @import("loader-abi.zig");
+    const platform = @import("../tsfg-platform.zig");
+    const schema = "sha256:9999999999999999999999999999999999999999999999999999999999999999";
+
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 32 * 1024, 1, schema);
+    defer eng.destroy();
+
+    // Host query export matches compile-time platform capability policy
+    const expected_u32: u32 = if (platform.isDynamicNativeCodeAllowed()) 1 else 0;
+    try std.testing.expectEqual(expected_u32, rt.tsfg_runtime_dynamic_native_code_allowed());
+
+    // Allowed platform passes policy gate with zero traps
+    try loader_abi.enforceDynamicNativeLoadAllowed(eng, true);
+    try std.testing.expectEqual(rt.TRAP_NONE, rt.tsfg_rt_get_trap(eng));
+
+    // Restricted platform (iOS / Wasm) MUST fail closed with CapabilityDenied + exact diagnostic message
+    try std.testing.expectError(
+        error.CapabilityDenied,
+        loader_abi.enforceDynamicNativeLoadAllowed(eng, false),
+    );
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, rt.tsfg_rt_get_trap(eng));
+
+    var info = core_rt.TsfgTrapInfo{};
+    try std.testing.expect(rt.tsfg_engine_get_last_trap_info(eng, &info));
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, info.trap_code);
+    try std.testing.expectEqualStrings("r01-t-capability-denied", std.mem.span(info.trap_name.?));
+    try std.testing.expectEqualStrings("tsfg_engine_load_hot_library", std.mem.span(info.function_name.?));
+    try std.testing.expectEqualStrings(
+        "dynamic native library loading is disabled on this platform (use static AOT + .tpak)",
+        std.mem.sliceTo(&info.message, 0),
+    );
+}

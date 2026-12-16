@@ -46,12 +46,38 @@ const INT_EXTENSIONS = Object.freeze({
 const ENUM_UNDERLYING_TYPES = new Set(['i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64']);
 const GP_REGS = ['RCX', 'RDX', 'R8', 'R9'];
 const XMM_REGS = ['XMM0', 'XMM1', 'XMM2', 'XMM3'];
+const ARM64_GP_REGS = ['X0', 'X1', 'X2', 'X3', 'X4', 'X5', 'X6', 'X7'];
+const ARM64_FP_REGS = ['V0', 'V1', 'V2', 'V3', 'V4', 'V5', 'V6', 'V7'];
 const WIN64_BYVAL_SIZES = new Set([1, 2, 4, 8]);
-const SUPPORTED_CALLING_CONVENTIONS = new Set(['win64_c', 'wasm32_c']);
+const SUPPORTED_CALLING_CONVENTIONS = new Set(['win64_c', 'wasm32_c', 'aapcs64_c', 'darwin_arm64_c']);
 const BASE_SCALAR_NAMES = [
   'void', 'bool', 'i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'isize', 'usize', 'f32', 'f64',
 ];
 const ALL_SCALAR_NAMES = [...BASE_SCALAR_NAMES, 'f16', 'v128'];
+
+function isArm64DarwinTarget(target) {
+  const t = target?.target ?? '';
+  const tr = target?.triple ?? '';
+  return (
+    t === 'macos-arm64' ||
+    t === 'ios-arm64' ||
+    t === 'ios-arm64-sim' ||
+    ((tr.startsWith('aarch64') || tr.startsWith('arm64')) &&
+      (tr.includes('-apple-') || tr.includes('darwin') || tr.includes('macosx') || tr.includes('-ios')))
+  );
+}
+
+function isArm64ElfTarget(target) {
+  const t = target?.target ?? '';
+  const tr = target?.triple ?? '';
+  return (
+    t === 'linux-aarch64-gnu' ||
+    t === 'linux-aarch64-musl' ||
+    t === 'linux-arm64' ||
+    t === 'android-arm64' ||
+    ((tr.startsWith('aarch64') || tr.startsWith('arm64')) && !isArm64DarwinTarget(target))
+  );
+}
 
 function defaultCallingConventionForTarget(target) {
   if (target?.callingConvention && SUPPORTED_CALLING_CONVENTIONS.has(target.callingConvention)) {
@@ -60,6 +86,8 @@ function defaultCallingConventionForTarget(target) {
   if (target?.target === 'wasm32-web' || target?.triple?.startsWith('wasm32') || target?.pointerBits === 32) {
     return 'wasm32_c';
   }
+  if (isArm64DarwinTarget(target)) return 'darwin_arm64_c';
+  if (isArm64ElfTarget(target)) return 'aapcs64_c';
   return 'win64_c';
 }
 
@@ -856,9 +884,175 @@ export function classifyWasm32Function(fnSpec, typeMap) {
   };
 }
 
+function detectArm64Hfa(type, typeMap, visited = new Set()) {
+  if (!type || type.kind !== 'struct') return null;
+  if (visited.has(type.name)) return null;
+  const fields = type.fields ?? [];
+  if (fields.length === 0) return null;
+  visited.add(type.name);
+  let baseFloat = null;
+  let count = 0;
+  for (const f of fields) {
+    const ft = typeMap.get(f.type);
+    if (!ft) return null;
+    if (ft.kind === 'scalar' && (ft.name === 'f16' || ft.name === 'f32' || ft.name === 'f64' || ft.name === 'v128')) {
+      if (baseFloat && baseFloat !== ft.name) return null;
+      baseFloat = ft.name;
+      count += 1;
+    } else if (ft.kind === 'struct') {
+      const sub = detectArm64Hfa(ft, typeMap, new Set(visited));
+      if (!sub) return null;
+      if (baseFloat && baseFloat !== sub.elemType) return null;
+      baseFloat = sub.elemType;
+      count += sub.count;
+    } else {
+      return null;
+    }
+    if (count > 4) return null;
+  }
+  return baseFloat && count >= 1 && count <= 4 ? { count, elemType: baseFloat } : null;
+}
+
+function classifyArm64Function(fnSpec, typeMap, callingConvention) {
+  const isDarwin = callingConvention === 'darwin_arm64_c';
+  const retType = typeMap.get(fnSpec.returnType);
+  if (!retType) throw new TypeError(`r04-abi-unknown-return: ${fnSpec.name} -> ${fnSpec.returnType}`);
+
+  const isArm64FloatScalar = (t) =>
+    t.kind === 'scalar' && (t.name === 'f16' || t.name === 'f32' || t.name === 'f64' || t.name === 'v128');
+  const isArm64ScalarLike = (t) =>
+    t.kind === 'scalar' || t.kind === 'enum' || t.kind === 'fn_ptr' || t.kind === 'function_entry';
+
+  let retClass;
+  if (retType.name === 'void') {
+    retClass = { extension: 'none', mode: 'void', register: '', type: 'void' };
+  } else if (isArm64FloatScalar(retType)) {
+    retClass = { extension: 'none', mode: 'v_reg', register: 'V0', type: retType.name };
+  } else if (isArm64ScalarLike(retType)) {
+    const extKey = retType.kind === 'enum' ? retType.underlyingType : retType.name;
+    retClass = { extension: INT_EXTENSIONS[extKey] ?? 'none', mode: 'gp_reg', register: 'X0', type: retType.name };
+  } else {
+    const hfa = detectArm64Hfa(retType, typeMap);
+    if (hfa) {
+      const reg = hfa.count === 1 ? 'V0' : `V0..V${hfa.count - 1}`;
+      retClass = { extension: 'none', mode: 'hfa_reg', register: reg, type: retType.name };
+    } else if (retType.byteSize <= 16) {
+      retClass = {
+        extension: 'none',
+        mode: 'by_val_reg',
+        register: retType.byteSize <= 8 ? 'X0' : 'X0_X1',
+        type: retType.name,
+      };
+    } else {
+      retClass = { extension: 'none', mode: 'sret_indirect', register: 'X8', type: retType.name };
+    }
+  }
+
+  const params = [];
+  let nextGp = 0;
+  let nextFp = 0;
+  let stackOffset = 0;
+  let slot = 0;
+  const allocStack = (size, align, packSub8 = isDarwin) => {
+    const effAlign = packSub8 ? Math.max(1, align) : Math.max(8, align);
+    const effSize = packSub8 ? size : alignUp(size, 8);
+    stackOffset = alignUp(stackOffset, effAlign);
+    const off = stackOffset;
+    stackOffset += effSize;
+    return `STACK_${off}`;
+  };
+
+  for (const p of fnSpec.params ?? []) {
+    const pt = typeMap.get(p.type);
+    if (!pt || pt.name === 'void') {
+      throw new TypeError(`r04-abi-invalid-param: ${fnSpec.name}(${p.name}: ${p.type})`);
+    }
+    const semanticKind =
+      p.semanticKind ?? (pt.kind === 'span' || pt.kind === 'read_span' || pt.kind === 'string_view' ? 'borrow' : 'value');
+    let mode;
+    let location;
+    let extension = 'none';
+
+    if (isArm64FloatScalar(pt)) {
+      mode = 'v_reg';
+      location = nextFp < 8 ? ARM64_FP_REGS[nextFp++] : allocStack(pt.byteSize, pt.align);
+    } else if (isArm64ScalarLike(pt)) {
+      const extKey = pt.kind === 'enum' ? pt.underlyingType : pt.name;
+      extension = INT_EXTENSIONS[extKey] ?? 'none';
+      mode = 'direct';
+      location = nextGp < 8 ? ARM64_GP_REGS[nextGp++] : allocStack(pt.byteSize, pt.align);
+    } else {
+      const hfa = detectArm64Hfa(pt, typeMap);
+      if (hfa) {
+        mode = 'hfa_reg';
+        if (nextFp + hfa.count <= 8) {
+          location = hfa.count === 1 ? ARM64_FP_REGS[nextFp] : `${ARM64_FP_REGS[nextFp]}..${ARM64_FP_REGS[nextFp + hfa.count - 1]}`;
+          nextFp += hfa.count;
+        } else {
+          nextFp = 8;
+          location = allocStack(pt.byteSize, pt.align);
+        }
+      } else if (pt.byteSize <= 16) {
+        const regCount = pt.byteSize <= 8 ? 1 : 2;
+        if (!isDarwin && pt.align >= 16 && (nextGp & 1) === 1) {
+          nextGp += 1;
+        }
+        mode = 'direct';
+        if (nextGp + regCount <= 8) {
+          location = regCount === 1 ? ARM64_GP_REGS[nextGp] : `${ARM64_GP_REGS[nextGp]}_${ARM64_GP_REGS[nextGp + 1]}`;
+          nextGp += regCount;
+        } else {
+          nextGp = 8;
+          // DarwinPCS only packs fundamental scalars and HFAs/HVAs below 8 bytes;
+          // non-HFA composite structs still occupy 8-byte-aligned multiples of 8 bytes.
+          location = allocStack(pt.byteSize, pt.align, false);
+        }
+      } else {
+        mode = 'by_ref_pointer';
+        location = nextGp < 8 ? ARM64_GP_REGS[nextGp++] : allocStack(8, 8, false);
+      }
+    }
+
+    params.push({
+      extension,
+      location,
+      mode,
+      name: p.name,
+      semanticKind,
+      slot,
+      type: pt.name,
+    });
+    slot++;
+  }
+
+  const paramTypeNames = params.map((p) => p.type);
+  const sigHash = signatureHash(retType.name, paramTypeNames);
+  const sourcePath = fnSpec.sourcePath ?? '/src/abi.ts';
+  return {
+    callingConvention,
+    functionId: functionId(sourcePath, fnSpec.name, retType.name, paramTypeNames),
+    name: fnSpec.name,
+    params,
+    returnClass: retClass,
+    signatureHash: sigHash,
+    sourcePath,
+    symbol: fnSpec.symbol ?? fnSpec.name,
+  };
+}
+
+export function classifyAapcs64Function(fnSpec, typeMap) {
+  return classifyArm64Function(fnSpec, typeMap, 'aapcs64_c');
+}
+
+export function classifyDarwinArm64Function(fnSpec, typeMap) {
+  return classifyArm64Function(fnSpec, typeMap, 'darwin_arm64_c');
+}
+
 export function classifyAbiFunction(fnSpec, typeMap, callingConvention = 'win64_c') {
   if (callingConvention === 'wasm32_c') return classifyWasm32Function(fnSpec, typeMap);
   if (callingConvention === 'win64_c') return classifyWin64Function(fnSpec, typeMap);
+  if (callingConvention === 'aapcs64_c') return classifyAapcs64Function(fnSpec, typeMap);
+  if (callingConvention === 'darwin_arm64_c') return classifyDarwinArm64Function(fnSpec, typeMap);
   throw new TypeError(`r04-abi-cc: unsupported callingConvention ${callingConvention}`);
 }
 
@@ -902,6 +1096,12 @@ export function validateAbiArtifact(bytes, expected = {}) {
   }
   if (payload.target?.target === WASM32_WEB_TARGET.target && payload.callingConvention !== 'wasm32_c') {
     throw new TypeError(`r04-abi-cc: wasm32-web requires wasm32_c, got ${payload.callingConvention}`);
+  }
+  if (isArm64DarwinTarget(payload.target) && payload.callingConvention !== 'darwin_arm64_c') {
+    throw new TypeError(`r04-abi-cc: ${payload.target.target} requires darwin_arm64_c, got ${payload.callingConvention}`);
+  }
+  if (isArm64ElfTarget(payload.target) && payload.callingConvention !== 'aapcs64_c') {
+    throw new TypeError(`r04-abi-cc: ${payload.target.target} requires aapcs64_c, got ${payload.callingConvention}`);
   }
   if (expected.target && payload.target.target !== expected.target) {
     throw new TypeError(`r04-abi-target-mismatch: expected ${expected.target}, got ${payload.target.target}`);

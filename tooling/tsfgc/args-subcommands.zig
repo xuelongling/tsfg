@@ -27,10 +27,10 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 },
                 .err => |e| return .{ .usage_error = e },
             };
-            if (!args.isValidTarget(raw_target)) {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, or wasm32-web)", .{raw_target}) };
-            }
-            opts.target = raw_target;
+            const norm_target = args.normalizeTargetName(raw_target) orelse {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, linux-aarch64-gnu, macos-arm64, android-arm64, ios-arm64, ios-arm64-sim, or wasm32-web)", .{raw_target}) };
+            };
+            opts.target = norm_target;
         } else if (std.mem.eql(u8, a, "--web-threading") or std.mem.startsWith(u8, a, "--web-threading=")) {
             const raw_wt: []const u8 = if (std.mem.startsWith(u8, a, "--web-threading="))
                 a[16..]
@@ -73,7 +73,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 .err => |e| return .{ .usage_error = e },
             };
             if (!args.isValidAotModeToken(raw_mode)) {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --mode '{s}' (expected exe, dll, so, hot-dll, hot-so, wasm, hot-wasm, obj, or static-obj)", .{raw_mode}) };
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --mode '{s}' (expected exe, dll, so, dylib, hot-dll, hot-so, hot-dylib, wasm, hot-wasm, obj, or static-obj)", .{raw_mode}) };
             }
             opts.mode = raw_mode;
         } else if (std.mem.eql(u8, a, "--static-module") or std.mem.startsWith(u8, a, "--static-module=")) {
@@ -191,8 +191,15 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
     if (opts.run and std.mem.eql(u8, opts.mode, "static-obj")) {
         return .{ .usage_error = "tsfgc aot usage: --run is not supported for --mode static-obj" };
     }
-    if (opts.run and std.mem.eql(u8, opts.target, "wasm32-web")) {
-        return .{ .usage_error = "tsfgc aot usage: --run is not supported for --target wasm32-web" };
+    if (opts.run and (std.mem.eql(u8, opts.target, "wasm32-web") or args.isIosTarget(opts.target) or std.mem.eql(u8, opts.target, "android-arm64"))) {
+        return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: --run is not supported for --target {s}", .{opts.target}) };
+    }
+    if (args.isIosTarget(opts.target) and !args.isModeAllowedForTarget(opts.target, opts.mode)) {
+        return .{ .usage_error = try std.fmt.allocPrint(
+            arena,
+            "tsfgc aot: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)",
+            .{ opts.target, opts.mode },
+        ) };
     }
     if (opts.fast_dev) {
         if (explicit_profile and (std.mem.eql(u8, opts.profile, "release") or
@@ -655,6 +662,26 @@ pub fn parseAudit(arena: std.mem.Allocator, raw_args: []const []const u8) !Comma
                 },
                 .err => |e| return .{ .usage_error = e },
             }
+        } else if (std.mem.eql(u8, a, "--require-16kb-align")) {
+            opts.require_16kb_align = true;
+        } else if (std.mem.eql(u8, a, "--expect-macho-platform") or std.mem.startsWith(u8, a, "--expect-macho-platform=")) {
+            const raw_plat: []const u8 = if (std.mem.startsWith(u8, a, "--expect-macho-platform="))
+                a[24..]
+            else switch (try args.requireVal(arena, "audit", raw_args, i)) {
+                .val => |v| blk: {
+                    i += 1;
+                    break :blk v;
+                },
+                .err => |e| return .{ .usage_error = e },
+            };
+            if (!std.mem.eql(u8, raw_plat, "macos") and
+                !std.mem.eql(u8, raw_plat, "ios") and
+                !std.mem.eql(u8, raw_plat, "ios-sim") and
+                !std.mem.eql(u8, raw_plat, "iossimulator"))
+            {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc audit usage: invalid --expect-macho-platform '{s}' (expected macos, ios, or ios-sim)", .{raw_plat}) };
+            }
+            opts.expect_macho_platform = raw_plat;
         } else if (std.mem.eql(u8, a, "--skip-isa")) {
             opts.skip_isa = true;
         } else if (args.isHelpFlag(a)) {

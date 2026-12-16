@@ -64,6 +64,7 @@ pub const TRAP_INVALID_HANDLE = c_eng.TRAP_INVALID_HANDLE;
 pub const TRAP_REMAINDER_ZERO = c_eng.TRAP_REMAINDER_ZERO;
 pub const TRAP_SHIFT_COUNT = c_eng.TRAP_SHIFT_COUNT;
 pub const TRAP_INVALID_UTF8 = c_eng.TRAP_INVALID_UTF8;
+pub const TRAP_CAPABILITY_DENIED = c_eng.TRAP_CAPABILITY_DENIED;
 pub const AotExecState = c_eng.AotExecState;
 pub const TsfgModule = c_eng.TsfgModule;
 pub const TsfgEngine = c_eng.TsfgEngine;
@@ -73,6 +74,10 @@ const unwrapObj = c_eng.unwrapObj;
 
 pub export fn tsfg_runtime_abi_version() callconv(.c) u32 {
     return ABI_VERSION;
+}
+
+pub export fn tsfg_runtime_dynamic_native_code_allowed() callconv(.c) u32 {
+    return if (platform.isDynamicNativeCodeAllowed()) 1 else 0;
 }
 
 pub export fn tsfg_runtime_get_host_api() callconv(.c) *const TsfgHostApi {
@@ -601,6 +606,8 @@ pub const HOST_API_TABLE = TsfgHostApi{
 
 test {
     _ = @import("c-abi/tests.zig");
+    _ = @import("tsfg-platform.zig");
+    _ = @import("aot-loader.zig");
     _ = @import("web-host.zig");
     _ = @import("web-exports.zig");
     _ = @import("gen-gc.zig");

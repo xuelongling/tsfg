@@ -15,6 +15,7 @@ const ecs_migrate = @import("../ecs/schema-migrate.zig");
 const platform = @import("../tsfg-platform.zig");
 const cross_tier_thunks = @import("../cross-tier/thunks.zig");
 const c_eng = @import("engine.zig");
+const loader_abi = @import("loader-abi.zig");
 
 const TsfgEngine = c_eng.TsfgEngine;
 const unwrapEngine = c_eng.unwrapEngine;
@@ -76,6 +77,7 @@ fn mapHotReloadErrorToC(err: hot_reload.HotReloadError) i32 {
         error.LibraryLoadFailed,
         error.SymbolNotFound,
         error.BytecodeVerificationFailed,
+        error.CapabilityDenied,
         => TSFG_HOT_RELOAD_ERR_VERIFY,
         error.RuntimeStopped => TSFG_HOT_RELOAD_ERR_STOPPED,
         error.ExecutionBusy => TSFG_HOT_RELOAD_ERR_BUSY,
@@ -247,7 +249,8 @@ pub export fn tsfg_engine_stage_batch_reload(
         },
         TSFG_HOT_RELOAD_TIER_NATIVE => blk: {
             if (desc.dll_path) |dp| {
-                if (comptime platform.IS_WASM) {
+                if (comptime !platform.DYNAMIC_NATIVE_CODE_ALLOWED) {
+                    loader_abi.enforceDynamicNativeLoadAllowed(eng, false) catch {};
                     return TSFG_HOT_RELOAD_ERR_VERIFY;
                 }
                 const dll_path = std.mem.span(dp);

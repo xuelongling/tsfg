@@ -472,7 +472,7 @@ pub fn patchFunctionNative(
     code_version: u64,
     io: std.Io,
 ) HotPatchError!void {
-    if (comptime platform.IS_WASM) return error.LibraryLoadFailed;
+    if (comptime !platform.DYNAMIC_NATIVE_CODE_ALLOWED) return error.CapabilityDenied;
     const slot = try validatePatchContract(self, fn_idx, contract, code_version);
     if (expected_sha256.len != DIGEST_LEN) {
         self.total_hot_rejections += 1;

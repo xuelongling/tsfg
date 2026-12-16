@@ -3,14 +3,14 @@
 //! Bit-for-bit identical to `compiler/tsfg-identity.mjs`.
 const std = @import("std");
 
-pub const SCHEMA_ABI = "sha256:4a12c1fcd4e2a00f95c89c69087daef65125369f8bdc9ad7a1af3cdb0b678e00";
-pub const SCHEMA_TMETA = "sha256:1817464a51afeb5e31c3797aa173ab8522df1cd3d8f1ad2154e4a977f304dc43";
+pub const SCHEMA_ABI = "sha256:fcf26862da4603751f05ca65555298b31c300ba0c845d4bb8c8a57d9f6217c2d";
+pub const SCHEMA_TMETA = "sha256:4ae958d93b8fcac8b5301777af95d6af8c5e201deb008db1282e4b45739f5dcd";
 pub const SCHEMA_CORE_IR_EXCHANGE = "sha256:f62ad55e4b8879de91097bb1a4824f076e165d1278c9a0cf1f1cf0e668c19f5c";
-pub const SCHEMA_NATIVE_PATCH = "sha256:c0acbe3725f4bb6642e9766e877e25b8427fe8122d6372c437229306326ff02c";
-pub const SCHEMA_PACKAGE = "sha256:db4e173973710c978d1039f0f65f82fa2a1f2bf0c6beca56975f57b4847a30e7";
+pub const SCHEMA_NATIVE_PATCH = "sha256:46cd1fcad1780111f77c6fa15e50283ccc837fb9d89fbcf0e1a571735faa0bcd";
+pub const SCHEMA_PACKAGE = "sha256:eb9850249c63dfde5d148beb4b7846cbfead998c427ef4ce5455fd46693c824e";
 pub const SCHEMA_MODULE_RELOAD = "sha256:21005e9dabd89e08a350f18c820f4991bc3d768a6d8cf6b4f5e8b71551883eed";
 pub const SCHEMA_COMPILER_SERVICE = "sha256:5bae069488b608e440de05c6b1f67590f38c13e3d66a8b355eaa7cc5377c3f0f";
-pub const CURRENT_CONTRACT_SET_ID = "sha256:3db276e3e0c1b9c09e0468c3e14bd24ef8d299d1594e27fdfe13b66d740844be";
+pub const CURRENT_CONTRACT_SET_ID = "sha256:62e85264d8b328ff47080bc3f261d4f0126398e69771d0b18b37132b7452a858";
 
 pub const TARGET_NAME = "windows-x86_64-msvc";
 pub const TARGET_TRIPLE = "x86_64-pc-windows-msvc";
@@ -23,6 +23,18 @@ pub const LINUX_X64_DATALAYOUT = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-
 pub const WASM32_WEB_TARGET = "wasm32-web";
 pub const WASM32_WEB_TRIPLE = "wasm32-unknown-unknown";
 pub const WASM32_WEB_DATALAYOUT = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
+pub const ARM64_ELF_DATALAYOUT = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32";
+pub const ARM64_MACHO_DATALAYOUT = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32";
+pub const LINUX_ARM64_TARGET = "linux-aarch64-gnu";
+pub const LINUX_ARM64_TRIPLE = "aarch64-unknown-linux-gnu";
+pub const ANDROID_ARM64_TARGET = "android-arm64";
+pub const ANDROID_ARM64_TRIPLE = "aarch64-linux-android24";
+pub const MACOS_ARM64_TARGET = "macos-arm64";
+pub const MACOS_ARM64_TRIPLE = "aarch64-apple-macosx13.0.0";
+pub const IOS_ARM64_TARGET = "ios-arm64";
+pub const IOS_ARM64_TRIPLE = "aarch64-apple-ios16.0";
+pub const IOS_ARM64_SIM_TARGET = "ios-arm64-sim";
+pub const IOS_ARM64_SIM_TRIPLE = "aarch64-apple-ios16.0-simulator";
 
 pub const DigestText = [71]u8;
 

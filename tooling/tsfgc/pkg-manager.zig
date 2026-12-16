@@ -322,6 +322,8 @@ pub fn sealTpkgWithSourcesAlloc(
 }
 
 pub const WASM32_WEB_DATALAYOUT = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20";
+pub const AARCH64_ELF_DATALAYOUT = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32";
+pub const AARCH64_DARWIN_DATALAYOUT = "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-n32:64-S128-Fn32";
 
 pub const TargetAbiSpec = struct {
     target: []const u8,
@@ -332,7 +334,8 @@ pub const TargetAbiSpec = struct {
 };
 
 pub fn resolveTargetAbiSpec(target: []const u8) TargetAbiSpec {
-    if (std.mem.eql(u8, target, "wasm32-web")) {
+    const norm = args_mod.normalizeTargetName(target) orelse target;
+    if (std.mem.eql(u8, norm, "wasm32-web")) {
         return .{
             .target = "wasm32-web",
             .triple = "wasm32-unknown-unknown",
@@ -341,13 +344,58 @@ pub fn resolveTargetAbiSpec(target: []const u8) TargetAbiSpec {
             .llvm_data_layout = WASM32_WEB_DATALAYOUT,
         };
     }
-    if (std.mem.eql(u8, target, "linux-x86_64-gnu")) {
+    if (std.mem.eql(u8, norm, "linux-x86_64-gnu")) {
         return .{
             .target = "linux-x86_64-gnu",
             .triple = "x86_64-unknown-linux-gnu",
             .calling_convention = "sysv_c",
             .pointer_bits = 64,
             .llvm_data_layout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+        };
+    }
+    if (std.mem.eql(u8, norm, "linux-aarch64-gnu")) {
+        return .{
+            .target = "linux-aarch64-gnu",
+            .triple = "aarch64-unknown-linux-gnu",
+            .calling_convention = "aapcs64_c",
+            .pointer_bits = 64,
+            .llvm_data_layout = AARCH64_ELF_DATALAYOUT,
+        };
+    }
+    if (std.mem.eql(u8, norm, "android-arm64")) {
+        return .{
+            .target = "android-arm64",
+            .triple = "aarch64-linux-android24",
+            .calling_convention = "aapcs64_c",
+            .pointer_bits = 64,
+            .llvm_data_layout = AARCH64_ELF_DATALAYOUT,
+        };
+    }
+    if (std.mem.eql(u8, norm, "macos-arm64")) {
+        return .{
+            .target = "macos-arm64",
+            .triple = "aarch64-apple-macosx13.0.0",
+            .calling_convention = "darwin_arm64_c",
+            .pointer_bits = 64,
+            .llvm_data_layout = AARCH64_DARWIN_DATALAYOUT,
+        };
+    }
+    if (std.mem.eql(u8, norm, "ios-arm64")) {
+        return .{
+            .target = "ios-arm64",
+            .triple = "aarch64-apple-ios16.0",
+            .calling_convention = "darwin_arm64_c",
+            .pointer_bits = 64,
+            .llvm_data_layout = AARCH64_DARWIN_DATALAYOUT,
+        };
+    }
+    if (std.mem.eql(u8, norm, "ios-arm64-sim")) {
+        return .{
+            .target = "ios-arm64-sim",
+            .triple = "aarch64-apple-ios16.0-simulator",
+            .calling_convention = "darwin_arm64_c",
+            .pointer_bits = 64,
+            .llvm_data_layout = AARCH64_DARWIN_DATALAYOUT,
         };
     }
     return .{

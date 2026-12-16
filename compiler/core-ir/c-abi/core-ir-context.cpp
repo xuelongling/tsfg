@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "c-abi/core-ir-context.h"
 #include "c-abi/aot-entry-emit.h"
+#include "unified/aot/aot-loop-simd.h"
 #include "unified-bytecode.h"
 #include "unified-mlir-aot.h"
 #include "unified-spirv.h"
@@ -12,18 +13,7 @@
 namespace {
 
 std::string normalizeTriple(const char *raw) {
-  if (!raw || raw[0] == '\0') return "x86_64-pc-windows-msvc";
-  llvm::StringRef s(raw);
-  if (s == "wasm32-web" || s == "wasm32-unknown-unknown" || s.starts_with("wasm32")) {
-    return "wasm32-unknown-unknown";
-  }
-  if (s == "linux-x86_64-gnu" || s == "x86_64-unknown-linux-gnu") {
-    return "x86_64-unknown-linux-gnu";
-  }
-  if (s == "windows-x86_64-msvc" || s == "x86_64-pc-windows-msvc") {
-    return "x86_64-pc-windows-msvc";
-  }
-  return s.str();
+  return tsfg::unified::cabi::normalizeAotTargetTriple(raw ? llvm::StringRef(raw) : llvm::StringRef());
 }
 
 void parseEmitFilterDirectives(const char *raw,
@@ -55,6 +45,7 @@ void parseEmitFilterDirectives(const char *raw,
 TsfgCoreIrContext::TsfgCoreIrContext() {
   tsfg::unified::cabi::ensureLlvmX86TargetsInitialized();
   tsfg::unified::cabi::ensureLlvmWebAssemblyTargetsInitialized();
+  tsfg::unified::cabi::ensureLlvmAArch64TargetsInitialized();
   tsfg::unified::registerUnifiedMlirDialects(dialectRegistry);
   tsfg::unified::registerUnifiedSpirvDialects(dialectRegistry);
 }
@@ -133,8 +124,12 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     }
   }
   const std::string targetTriple = normalizeTriple(opts.target_triple);
-  const bool isWasm32 = (targetTriple.rfind("wasm32", 0) == 0);
-  const std::string targetIsa = isWasm32 ? "simd128" : ((flags & TSFG_EMIT_ISA_AVX2) ? "avx2" : "x86-64-v2");
+  const bool isWasm32 = aot::isWasm32Triple(targetTriple);
+  const bool isAArch64 = aot::isAArch64Triple(targetTriple);
+  const std::string targetIsa =
+      isWasm32 ? "simd128"
+               : (isAArch64 ? "arm64-neon"
+                            : ((flags & TSFG_EMIT_ISA_AVX2) ? "avx2" : "x86-64-v2"));
   const bool wasmPic =
       ((flags & TSFG_EMIT_WASM_PIC) != 0) || (isWasm32 && ((flags & TSFG_EMIT_AOT_ENTRY_HOT) != 0));
   const bool wasmAtomics = (flags & TSFG_EMIT_WASM_ATOMICS) != 0;

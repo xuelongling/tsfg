@@ -21,10 +21,10 @@ export function renderCmakeConfig(opts) {
   const sharedName = isWin ? 'tsfg_runtime.dll' : isMac ? 'libtsfg_runtime.dylib' : 'libtsfg_runtime.so';
   const sharedDir = isWin ? 'bin' : 'lib';
   const exeExt = isWin ? '.exe' : '';
-  const extraStaticLibs = isWin
+  const defaultStaticLibs = isWin
     ? 'kernel32;advapi32;bcrypt;ntdll;ws2_32'
     : isMac
-      ? 'm;dl;pthread'
+      ? ''
       : 'm;dl;pthread';
 
   return `# SPDX-License-Identifier: MIT
@@ -45,8 +45,23 @@ if(NOT TARGET tsfg::runtime_static)
   set_target_properties(tsfg::runtime_static PROPERTIES
     IMPORTED_LOCATION "\${TSFG_LIB_DIR}/${staticName}"
     INTERFACE_INCLUDE_DIRECTORIES "\${TSFG_INCLUDE_DIR}"
-    INTERFACE_LINK_LIBRARIES "${extraStaticLibs}"
   )
+  if(ANDROID)
+    # Android 15+ requires 16 KB ELF PT_LOAD alignment; Bionic libc includes pthread.
+    set_target_properties(tsfg::runtime_static PROPERTIES
+      INTERFACE_LINK_LIBRARIES "m;dl;log"
+      INTERFACE_LINK_OPTIONS "-Wl,-z,max-page-size=16384,-z,common-page-size=16384"
+    )
+  elseif(APPLE)
+    # Darwin libSystem provides libc, libm, libdl, and pthreads automatically.
+    set_target_properties(tsfg::runtime_static PROPERTIES
+      INTERFACE_LINK_LIBRARIES ""
+    )
+  else()
+    set_target_properties(tsfg::runtime_static PROPERTIES
+      INTERFACE_LINK_LIBRARIES "${defaultStaticLibs}"
+    )
+  endif()
 endif()
 
 if(NOT TARGET tsfg::runtime_shared AND EXISTS "\${_tsfg_sdk_root}/${sharedDir}/${sharedName}")
@@ -97,7 +112,9 @@ export function renderPkgConfig(opts) {
   const version = opts.version ?? '1.0.0';
   const libsPrivate = opts.platform === 'windows'
     ? '-lkernel32 -ladvapi32 -lbcrypt -lntdll -lws2_32'
-    : '-lm -ldl -lpthread';
+    : opts.platform === 'macos'
+      ? ''
+      : '-lm -ldl -lpthread';
   return `# SPDX-License-Identifier: MIT
 prefix=\${pcfiledir}/../..
 exec_prefix=\${prefix}
@@ -109,8 +126,7 @@ Name: tsfg
 Description: TypeScript for Games static runtime and bytecode/AOT SDK
 Version: ${version}
 Libs: -L\${libdir} -ltsfg_runtime
-Libs.private: ${libsPrivate}
-Cflags: -I\${includedir}
+${libsPrivate ? `Libs.private: ${libsPrivate}\n` : ''}Cflags: -I\${includedir}
 `;
 }
 
@@ -133,7 +149,7 @@ pub const LinkOptions = struct {
     sdk_root: []const u8,
     /// Optional path to an extracted \`tsfg-runtime-targets-*\` matrix directory for cross targets.
     runtime_matrix_root: ?[]const u8 = null,
-    /// When true, links system libraries needed by the static runtime (\`m\`, \`dl\`, \`pthread\` / Win32).
+    /// When true, links system libraries needed by the static runtime (\`m\`, \`dl\`, \`pthread\`/\`log\` / Win32).
     link_system_libs: bool = true,
 };
 
@@ -147,7 +163,7 @@ pub fn targetSlug(target: std.Target) []const u8 {
     return switch (target.os.tag) {
         .windows => if (target.cpu.arch == .aarch64) "windows-arm64" else "windows-x64",
         .macos => if (target.cpu.arch == .aarch64) "macos-arm64" else "macos-x64",
-        .ios => "ios-arm64",
+        .ios => if (target.abi == .simulator) "ios-arm64-sim" else "ios-arm64",
         .linux => blk: {
             if (target.abi.isAndroid()) break :blk "android-arm64";
             if (target.abi.isOpenHarmony()) break :blk "ohos-arm64";
@@ -160,6 +176,15 @@ pub fn targetSlug(target: std.Target) []const u8 {
 
 pub fn staticLibFilename(target: std.Target) []const u8 {
     return if (target.os.tag == .windows) "tsfg_runtime.lib" else "libtsfg_runtime.a";
+}
+
+/// Apply mandatory Android 15+ 16 KB ELF \`PT_LOAD\` page alignment to a Zig compile step.
+pub fn configureAndroid16KbPageAlignment(compile: *std.Build.Step.Compile) void {
+    const target = compile.root_module.resolved_target orelse return;
+    if (target.result.os.tag == .linux and target.result.abi.isAndroid()) {
+        compile.link_z_max_page_size = 16384;
+        compile.link_z_common_page_size = 16384;
+    }
 }
 
 /// Attach \`include/\` and the matching static \`tsfg_runtime\` library to a Zig \`std.Build.Module\`.
@@ -187,10 +212,13 @@ pub fn addTsfgRuntime(b: *std.Build, module: *std.Build.Module, opts: LinkOption
             if (target.os.tag == .linux) {
                 module.linkSystemLibrary("m", .{});
                 module.linkSystemLibrary("dl", .{});
-                if (!target.abi.isAndroid()) {
+                if (target.abi.isAndroid()) {
+                    module.linkSystemLibrary("log", .{});
+                } else {
                     module.linkSystemLibrary("pthread", .{});
                 }
             }
+            // macOS & iOS link libSystem via link_libc (no separate -lm/-ldl/-lpthread needed).
         }
     }
 }

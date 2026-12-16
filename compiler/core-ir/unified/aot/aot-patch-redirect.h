@@ -64,16 +64,18 @@ std::vector<bool> computePureScalarNoGcMask(const HirProgram &prog,
 
 // Emit `int32_t tsfg_aot_profile_id(void)` (or `<staticPrefix>profile_id`) returning `0|1|2`.
 void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
-                        const char *targetFeatures, bool isWasm32 = false,
+                        const char *targetCpu, const char *targetFeatures,
+                        bool isWasm32 = false, bool isMachO = false,
                         const std::string &staticPrefix = "");
 
 // Emit 64B cache-aligned `tsfg_patch_redirect_table` (or `<staticPrefix>patch_table`),
 // `tsfg_patch_redirect_descriptors` (or `<staticPrefix>redirect_descriptors`),
 // C-ABI accessor/mutator exports, and rewrite boundary stubs to 1-load tail calls.
 bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPlan &plan,
-                                    bool isWin64, const char *targetFeatures,
+                                    bool isWin64, const char *targetCpu,
+                                    const char *targetFeatures,
                                     std::string &errorOut, bool isWasm32 = false,
-                                    bool wasmAtomics = false,
+                                    bool wasmAtomics = false, bool isMachO = false,
                                     const std::string &staticPrefix = "");
 
 // Mark non-exported, non-escaped internal helpers `InternalLinkage` under `release-lto`.

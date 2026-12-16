@@ -38,16 +38,16 @@ void markExportedGv(llvm::GlobalValue *gv, bool isWin64) {
   }
 }
 
-void stampStrictFnAttrs(llvm::Function &f, const char *features, bool isWasm32) {
-  f.addFnAttr("target-cpu", isWasm32 ? kIsaCpuWasm32 : kIsaCpuBaseline);
+void stampStrictFnAttrs(llvm::Function &f, const char *cpu, const char *features) {
+  f.addFnAttr("target-cpu", cpu);
   f.addFnAttr("target-features", features);
   f.addFnAttr("no-trapping-math", "true");
   f.addFnAttr("fp-contract", "off");
 }
 
-void markColdAdminSection(llvm::Function *fn, bool isWin64, bool isWasm32) {
+void markColdAdminSection(llvm::Function *fn, bool isWin64, bool isWasm32, bool isMachO) {
   fn->addFnAttr(llvm::Attribute::Cold);
-  if (!isWasm32) {
+  if (!isWasm32 && !isMachO) {
     fn->setSection(isWin64 ? ".text$cold" : ".text.unlikely");
   }
 }
@@ -412,7 +412,8 @@ std::vector<bool> computePureScalarNoGcMask(const HirProgram &prog,
 }
 
 void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
-                        const char *targetFeatures, bool isWasm32,
+                        const char *targetCpu, const char *targetFeatures,
+                        bool isWasm32, bool isMachO,
                         const std::string &staticPrefix) {
   const bool isStaticMod = !staticPrefix.empty();
   const bool dllExportWin = isWin64 && !isStaticMod;
@@ -428,7 +429,7 @@ void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
         decl->addFnAttr(llvm::Attribute::WillReturn);
       }
     }
-    // Align hot functions to 32B uop-cache boundaries on x86_64 so linked `.text` layout stays
+    // Align hot functions to 32B boundaries so linked `.text` layout stays
     // invariant across `release-patchable` and `release-lto`.
     if (!isWasm32) {
       for (auto &f : llvmMod) {
@@ -448,16 +449,17 @@ void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
   auto *fn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage,
                                     profSym, &llvmMod);
   markExportedGv(fn, dllExportWin);
-  stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
-  markColdAdminSection(fn, isWin64, isWasm32);
+  stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+  markColdAdminSection(fn, isWin64, isWasm32, isMachO);
   llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
   b.CreateRet(llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(profile)));
 }
 
 bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPlan &plan,
-                                    bool isWin64, const char *targetFeatures,
+                                    bool isWin64, const char *targetCpu,
+                                    const char *targetFeatures,
                                     std::string &errorOut, bool isWasm32,
-                                    bool wasmAtomics,
+                                    bool wasmAtomics, bool isMachO,
                                     const std::string &staticPrefix) {
   const bool isStaticMod = !staticPrefix.empty();
   const bool dllExportWin = isWin64 && !isStaticMod;
@@ -480,8 +482,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
         auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
                                           llvm::GlobalValue::ExternalLinkage, tablePtrSym, &llvmMod);
         markExportedGv(fn, dllExportWin);
-        stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
-        markColdAdminSection(fn, isWin64, isWasm32);
+        stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+        markColdAdminSection(fn, isWin64, isWasm32, isMachO);
         llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
         b.CreateRet(llvm::ConstantPointerNull::get(ptrTy));
       }
@@ -489,8 +491,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
         auto *fn = llvm::Function::Create(llvm::FunctionType::get(i32Ty, {}, false),
                                           llvm::GlobalValue::ExternalLinkage, tableLenSym, &llvmMod);
         markExportedGv(fn, dllExportWin);
-        stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
-        markColdAdminSection(fn, isWin64, isWasm32);
+        stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+        markColdAdminSection(fn, isWin64, isWasm32, isMachO);
         llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
         b.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
       }
@@ -498,8 +500,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
         auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
                                           llvm::GlobalValue::ExternalLinkage, descPtrSym, &llvmMod);
         markExportedGv(fn, dllExportWin);
-        stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
-        markColdAdminSection(fn, isWin64, isWasm32);
+        stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+        markColdAdminSection(fn, isWin64, isWasm32, isMachO);
         llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
         b.CreateRet(llvm::ConstantPointerNull::get(ptrTy));
       }
@@ -575,8 +577,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                                       llvm::GlobalValue::ExternalLinkage,
                                       tablePtrSym, &llvmMod);
     markExportedGv(fn, dllExportWin);
-    stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
-    markColdAdminSection(fn, isWin64, isWasm32);
+    stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+    markColdAdminSection(fn, isWin64, isWasm32, isMachO);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
     b.CreateRet(tableGv ? static_cast<llvm::Value *>(tableGv)
                         : static_cast<llvm::Value *>(llvm::ConstantPointerNull::get(ptrTy)));
@@ -588,8 +590,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                                       llvm::GlobalValue::ExternalLinkage,
                                       tableLenSym, &llvmMod);
     markExportedGv(fn, dllExportWin);
-    stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
-    markColdAdminSection(fn, isWin64, isWasm32);
+    stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+    markColdAdminSection(fn, isWin64, isWasm32, isMachO);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
     b.CreateRet(llvm::ConstantInt::get(i32Ty, count));
   }
@@ -600,8 +602,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                                       llvm::GlobalValue::ExternalLinkage,
                                       descPtrSym, &llvmMod);
     markExportedGv(fn, dllExportWin);
-    stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
-    markColdAdminSection(fn, isWin64, isWasm32);
+    stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+    markColdAdminSection(fn, isWin64, isWasm32, isMachO);
     llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
     b.CreateRet(descGv ? static_cast<llvm::Value *>(descGv)
                        : static_cast<llvm::Value *>(llvm::ConstantPointerNull::get(ptrTy)));
@@ -613,8 +615,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                                       llvm::GlobalValue::ExternalLinkage,
                                       setSym, &llvmMod);
     markExportedGv(fn, dllExportWin);
-    stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
-    markColdAdminSection(fn, isWin64, isWasm32);
+    stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+    markColdAdminSection(fn, isWin64, isWasm32, isMachO);
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
     llvm::IRBuilder<> b(entry);
     if (count == 0 || !tableGv || !descGv) {
@@ -661,8 +663,8 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                                       llvm::GlobalValue::ExternalLinkage,
                                       resetSym, &llvmMod);
     markExportedGv(fn, dllExportWin);
-    stampStrictFnAttrs(*fn, targetFeatures, isWasm32);
-    markColdAdminSection(fn, isWin64, isWasm32);
+    stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+    markColdAdminSection(fn, isWin64, isWasm32, isMachO);
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
     llvm::IRBuilder<> b(entry);
     if (count == 0 || !tableGv || !descGv) {
@@ -704,7 +706,7 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
     }
     stubFn->setLinkage(llvm::GlobalValue::ExternalLinkage);
     markExportedGv(stubFn, dllExportWin);
-    stampStrictFnAttrs(*stubFn, targetFeatures, isWasm32);
+    stampStrictFnAttrs(*stubFn, targetCpu, targetFeatures);
     stubFn->addFnAttr(llvm::Attribute::NoInline);
     if (!isWasm32) stubFn->setAlignment(llvm::Align(32));
 

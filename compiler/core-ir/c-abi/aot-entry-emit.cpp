@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "c-abi/aot-entry-emit.h"
+#include "unified/aot/aot-loop-simd.h"
 #include "unified/aot/aot-module-ctx.h"
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/Constants.h"
@@ -47,6 +48,95 @@ void ensureLlvmWebAssemblyTargetsInitialized() {
 #endif
 }
 
+void ensureLlvmAArch64TargetsInitialized() {
+#ifdef TSFG_HAS_LLVM_AARCH64_TARGET
+  static std::once_flag once;
+  std::call_once(once, []() {
+    LLVMInitializeAArch64TargetInfo();
+    LLVMInitializeAArch64Target();
+    LLVMInitializeAArch64TargetMC();
+    LLVMInitializeAArch64AsmPrinter();
+    LLVMInitializeAArch64AsmParser();
+  });
+#endif
+}
+
+std::string normalizeAotTargetTriple(llvm::StringRef raw) {
+  llvm::StringRef s = raw.trim();
+  if (s.empty()) return "x86_64-pc-windows-msvc";
+  if (s == "wasm32-web" || s == "wasm32-unknown-unknown" || s.starts_with("wasm32")) {
+    return "wasm32-unknown-unknown";
+  }
+  if (s == "linux-x86_64-gnu" || s == "x86_64-unknown-linux-gnu") {
+    return "x86_64-unknown-linux-gnu";
+  }
+  if (s == "windows-x86_64-msvc" || s == "x86_64-pc-windows-msvc") {
+    return "x86_64-pc-windows-msvc";
+  }
+  if (s == "linux-arm64" || s == "linux-aarch64-gnu" ||
+      s == "aarch64-unknown-linux-gnu" || s == "aarch64-linux-gnu") {
+    return "aarch64-unknown-linux-gnu";
+  }
+  if (s == "linux-aarch64-musl" || s == "aarch64-unknown-linux-musl" ||
+      s == "aarch64-linux-musl") {
+    return "aarch64-unknown-linux-musl";
+  }
+  if (s == "macos-arm64" || s == "aarch64-apple-darwin" || s == "arm64-apple-darwin" ||
+      s == "aarch64-apple-macosx" || s == "arm64-apple-macosx") {
+    return "aarch64-apple-macosx13.0.0";
+  }
+  if (s.starts_with("aarch64-apple-macosx")) {
+    return s.str();
+  }
+  {
+    llvm::StringRef tail = s;
+    if (tail.consume_front("arm64-apple-macosx")) {
+      return tail.empty() ? "aarch64-apple-macosx13.0.0" : ("aarch64-apple-macosx" + tail.str());
+    }
+  }
+  if (s == "android-arm64" || s == "aarch64-linux-android" ||
+      s == "aarch64-unknown-linux-android") {
+    return "aarch64-linux-android24";
+  }
+  if (s.starts_with("aarch64-linux-android")) {
+    return s.str();
+  }
+  {
+    llvm::StringRef tail = s;
+    if (tail.consume_front("aarch64-unknown-linux-android")) {
+      return tail.empty() ? "aarch64-linux-android24" : ("aarch64-linux-android" + tail.str());
+    }
+  }
+  if (s == "ios-arm64-sim" || s == "aarch64-apple-ios-simulator" ||
+      s == "arm64-apple-ios-simulator" || s == "aarch64-ios-simulator") {
+    return "aarch64-apple-ios16.0-simulator";
+  }
+  if (s.starts_with("aarch64-apple-ios") && s.ends_with("-simulator")) {
+    return s.str();
+  }
+  {
+    llvm::StringRef tail = s;
+    if (tail.consume_front("arm64-apple-ios") && tail.ends_with("-simulator")) {
+      return tail == "-simulator" ? "aarch64-apple-ios16.0-simulator"
+                                  : ("aarch64-apple-ios" + tail.str());
+    }
+  }
+  if (s == "ios-arm64" || s == "aarch64-apple-ios" || s == "arm64-apple-ios" ||
+      s == "aarch64-ios") {
+    return "aarch64-apple-ios16.0";
+  }
+  if (s.starts_with("aarch64-apple-ios")) {
+    return s.str();
+  }
+  {
+    llvm::StringRef tail = s;
+    if (tail.consume_front("arm64-apple-ios")) {
+      return tail.empty() ? "aarch64-apple-ios16.0" : ("aarch64-apple-ios" + tail.str());
+    }
+  }
+  return s.str();
+}
+
 namespace {
 
 constexpr const char *kEntryCpuBaseline = "x86-64-v2";
@@ -88,6 +178,7 @@ struct ExeEntryBuilder {
   llvm::LLVMContext &ctx;
   llvm::Module &mod;
   bool isWin64 = true;
+  bool isDarwin = false;
 
   llvm::Type *voidTy = nullptr;
   llvm::IntegerType *i1Ty = nullptr;
@@ -143,8 +234,8 @@ struct ExeEntryBuilder {
   llvm::Function *fnParseArgToken = nullptr;
   llvm::Function *fnPrintJsonString = nullptr;
 
-  ExeEntryBuilder(llvm::LLVMContext &c, llvm::Module &m, bool win64)
-      : ctx(c), mod(m), isWin64(win64) {
+  ExeEntryBuilder(llvm::LLVMContext &c, llvm::Module &m, bool win64, bool darwin)
+      : ctx(c), mod(m), isWin64(win64), isDarwin(darwin) {
     voidTy = llvm::Type::getVoidTy(ctx);
     i1Ty = llvm::Type::getInt1Ty(ctx);
     i8Ty = llvm::Type::getInt8Ty(ctx);
@@ -238,7 +329,8 @@ struct ExeEntryBuilder {
       fnQpf = declFn("QueryPerformanceFrequency", i32Ty, {ptrTy});
     } else {
       gvStderr = new llvm::GlobalVariable(mod, ptrTy, /*isConstant=*/false,
-                                          llvm::GlobalValue::ExternalLinkage, nullptr, "stderr");
+                                          llvm::GlobalValue::ExternalLinkage, nullptr,
+                                          isDarwin ? "__stderrp" : "stderr");
       fnClockGettime = declFn("clock_gettime", i32Ty, {i32Ty, ptrTy});
     }
   }
@@ -249,7 +341,7 @@ struct ExeEntryBuilder {
     auto *entry = llvm::BasicBlock::Create(ctx, "entry", fnTrapCodeName);
     auto *defB = llvm::BasicBlock::Create(ctx, "def", fnTrapCodeName);
     llvm::IRBuilder<> b(entry);
-    static const char *kNames[17] = {
+    static const char *kNames[18] = {
         "",
         "r01-t-fuel",
         "r01-t-depth",
@@ -267,9 +359,10 @@ struct ExeEntryBuilder {
         "r01-t-remainder-zero",
         "r01-t-shift-count",
         "r01-t-invalid-utf8",
+        "r01-t-capability-denied",
     };
-    auto *sw = b.CreateSwitch(fnTrapCodeName->getArg(0), defB, 17);
-    for (int i = 0; i < 17; ++i) {
+    auto *sw = b.CreateSwitch(fnTrapCodeName->getArg(0), defB, 18);
+    for (int i = 0; i < 18; ++i) {
       auto *cb = llvm::BasicBlock::Create(ctx, "c" + std::to_string(i), fnTrapCodeName);
       sw->addCase(llvm::ConstantInt::get(i32Ty, i), cb);
       b.SetInsertPoint(cb);
@@ -305,7 +398,8 @@ struct ExeEntryBuilder {
       b.CreateRet(b.CreateAdd(secPart, remPart));
     } else {
       llvm::Value *tsPtr = b.CreateAlloca(timespecTy, nullptr, "ts");
-      b.CreateCall(fnClockGettime, {cI32(1), tsPtr});
+      // CLOCK_MONOTONIC is 6 on Darwin (macOS/iOS) and 1 on Linux/Android.
+      b.CreateCall(fnClockGettime, {cI32(isDarwin ? 6 : 1), tsPtr});
       llvm::Value *sec = b.CreateLoad(i64Ty, b.CreateStructGEP(timespecTy, tsPtr, 0));
       llvm::Value *nsec = b.CreateLoad(i64Ty, b.CreateStructGEP(timespecTy, tsPtr, 1));
       b.CreateRet(b.CreateAdd(b.CreateMul(sec, cI64(1000000000ULL)), nsec));
@@ -1004,16 +1098,19 @@ bool emitNativeAotEntryObj(const HirProgram &prog, const AotEntryEmitOptions &op
   }
 
   ensureLlvmX86TargetsInitialized();
-  const bool isWasm32 = (opts.targetTriple == "wasm32-web" || opts.targetTriple.rfind("wasm32", 0) == 0);
+  const std::string normTriple = normalizeAotTargetTriple(opts.targetTriple);
+  const bool isWasm32 = aot::isWasm32Triple(normTriple);
+  const bool isAArch64 = aot::isAArch64Triple(normTriple);
+  const bool isMachO = aot::isMachOTriple(normTriple);
   if (isWasm32) {
     ensureLlvmWebAssemblyTargetsInitialized();
+  }
+  if (isAArch64) {
+    ensureLlvmAArch64TargetsInitialized();
   }
 
   llvm::LLVMContext llvmCtx;
   llvm::Module mod("tsfg-aot-entry", llvmCtx);
-  const std::string normTriple =
-      isWasm32 ? "wasm32-unknown-unknown"
-               : (opts.targetTriple.empty() ? "x86_64-pc-windows-msvc" : opts.targetTriple);
   llvm::Triple triple(normTriple);
   mod.setTargetTriple(triple);
 
@@ -1030,8 +1127,11 @@ bool emitNativeAotEntryObj(const HirProgram &prog, const AotEntryEmitOptions &op
   tOpts.NoNaNsFPMath = false;
   tOpts.NoSignedZerosFPMath = false;
 
-  const char *cpu = isWasm32 ? kEntryCpuWasm32 : kEntryCpuBaseline;
-  std::string featuresStr = isWasm32 ? std::string(kEntryFeaturesWasm32) : std::string(kEntryFeaturesV2);
+  const char *cpu =
+      isWasm32 ? kEntryCpuWasm32 : (isAArch64 ? aot::kIsaCpuAArch64 : kEntryCpuBaseline);
+  std::string featuresStr =
+      isWasm32 ? std::string(kEntryFeaturesWasm32)
+               : (isAArch64 ? std::string(aot::kIsaFeaturesAArch64) : std::string(kEntryFeaturesV2));
   if (isWasm32 && opts.wasmAtomics) {
     featuresStr += ",+atomics";
   }
@@ -1087,7 +1187,7 @@ bool emitNativeAotEntryObj(const HirProgram &prog, const AotEntryEmitOptions &op
     llvm::IRBuilder<> cb(llvm::BasicBlock::Create(llvmCtx, "entry", cntFn));
     cb.CreateRet(llvm::ConstantInt::get(i32Ty, exports.size()));
   } else {
-    ExeEntryBuilder builder(llvmCtx, mod, triple.isOSWindows());
+    ExeEntryBuilder builder(llvmCtx, mod, triple.isOSWindows(), isMachO || triple.isOSDarwin());
     builder.declareExterns();
     builder.emitTrapCodeNameFn();
     builder.emitBenchNowNsFn();
