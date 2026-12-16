@@ -2,6 +2,7 @@
 // Bytecode lowering for calls, closures, constructors, property/ECS accessors, console seq, and ECS commands.
 #include "bc-lower-calls.h"
 #include "bc-lower-vec-scratch.h"
+#include "bc-peephole-inline.h"
 
 namespace tsfg::unified::bc {
 
@@ -342,6 +343,10 @@ uint16_t compileCallExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, const H
     uint16_t envReg = fc.resolveEnvRegForCallee(calleeFn, sp);
     fc.emit(OP_MAKE_CLOSURE, argBase, envReg, 0, static_cast<int32_t>(fit->second), sp);
     fc.emit(OP_CALL_INDIRECT, dst, argBase, callUserArgc, 0, sp);
+    return dst;
+  }
+  if (e->kind == "call" &&
+      tryInlineMicroLeafCall(fc, e, calleeFn, static_cast<uint32_t>(fit->second), dst, sp)) {
     return dst;
   }
   bool hasRecv = (e->kind == "super_method" && e->receiver != nullptr);

@@ -208,6 +208,18 @@ enum Op : uint8_t {
   OP_CALL_HOST = 172,
   OP_SCRATCH_WRITE = 173,
 
+  // --- Phase 5 S9: Guards & Pre-Baked W^X Macro Bank (174..183) ---
+  OP_GUARD_FN_ID = 174,
+  OP_GUARD_SHAPE = 175,
+  OP_MACRO_ARITH_I32 = 176,
+  OP_MACRO_ARITH_F32 = 177,
+  OP_MACRO_ARITH_F64 = 178,
+  OP_MACRO_VEC_MATH = 179,
+  OP_MACRO_BRANCH_LOOP = 180,
+  OP_MACRO_FIELD_IC = 181,
+  OP_MACRO_ARRAY_SPAN = 182,
+  OP_MACRO_SOA_ECS = 183,
+
   // --- Phase 5 S10: DynamicChunk `ecs_chunk_len` & Dual-ISA Zero-FMA `vcol_*` SIMD Opcodes (184..195) ---
   OP_ECS_CHUNK_LEN = 184,
   OP_VCOL_ADD_F32 = 185,
@@ -222,6 +234,63 @@ enum Op : uint8_t {
   OP_VCOL_DIV_I32 = 194,
   OP_VCOL_ADD_F64 = 195,
 };
+
+enum GuardFnMode : uint16_t {
+  GUARD_CLOSURE_FN_ID = 0,
+  GUARD_VAL_TAG = 1,
+  GUARD_VTABLE_TYPE_ID = 2,
+  GUARD_DIRECT_FN_UNPATCHED = 3,
+};
+
+enum MacroArithI32 : uint8_t {
+  MACRO_MADD_I32 = 0,
+  MACRO_MSUB_I32 = 1,
+  MACRO_ADD_MUL_IMM_I32 = 2,
+  MACRO_MUL_ADD_IMM_I32 = 3,
+  MACRO_SCALE_ADD_I32 = 4,
+  MACRO_SCALE_SUB_I32 = 5,
+  MACRO_SHL_ADD_I32 = 6,
+  MACRO_CLAMP_I32 = 7,
+};
+
+enum MacroBranchLoop : uint8_t {
+  MACRO_BR_IF_LT_I32 = 0,
+  MACRO_BR_IF_LE_I32 = 1,
+  MACRO_BR_IF_GE_I32 = 2,
+  MACRO_BR_IF_GT_I32 = 3,
+  MACRO_BR_IF_EQ_I32 = 4,
+  MACRO_BR_IF_NE_I32 = 5,
+  MACRO_BR_IF_LT_IMM_I32 = 6,
+  MACRO_FUEL_INC_LT_BR_I32 = 7,
+};
+
+inline constexpr int32_t kMacroImm29Min = -(1 << 28);
+inline constexpr int32_t kMacroImm29Max = (1 << 28) - 1;
+
+inline uint8_t unpackMacroSub(int32_t imm32) {
+  return static_cast<uint8_t>(static_cast<uint32_t>(imm32) & 0x7u);
+}
+
+inline int32_t packMacroImm29(uint8_t sub, int32_t imm29) {
+  uint32_t bits = (static_cast<uint32_t>(imm29) << 3) | static_cast<uint32_t>(sub & 0x7u);
+  return static_cast<int32_t>(bits);
+}
+
+inline int32_t packMacroRegs(uint8_t sub, uint16_t c, uint16_t d = 0, uint16_t aux9 = 0) {
+  uint32_t bits = static_cast<uint32_t>(sub & 0x7u) |
+                  ((static_cast<uint32_t>(c) & 0x3FFu) << 3) |
+                  ((static_cast<uint32_t>(d) & 0x3FFu) << 13) |
+                  ((static_cast<uint32_t>(aux9) & 0x1FFu) << 23);
+  return static_cast<int32_t>(bits);
+}
+
+inline uint16_t unpackMacroRegC(int32_t imm32) {
+  return static_cast<uint16_t>((static_cast<uint32_t>(imm32) >> 3) & 0x3FFu);
+}
+
+inline uint16_t unpackMacroRegD(int32_t imm32) {
+  return static_cast<uint16_t>((static_cast<uint32_t>(imm32) >> 13) & 0x3FFu);
+}
 
 inline constexpr uint16_t kVcolDstReservedMask = 0xE000u;
 inline constexpr uint32_t kVcolImmReservedMask = 0xF000F000u;
@@ -413,6 +482,14 @@ struct FnCompiler {
     uint16_t rowReg = 0;
   };
   std::map<std::string, EcsVarBinding> ecsBindings;
+
+  struct InlineFrame {
+    std::string calleeId;
+    std::string returnType;
+    uint16_t dstReg = 0;
+    std::vector<size_t> returnPatches;
+  };
+  std::vector<InlineFrame> inlineFrames;
 
   FnCompiler(ModuleCompiler &m, const HirFunction &f);
 

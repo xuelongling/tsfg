@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "bc-builder.h"
 #include "bc-lower-vec-scratch.h"
+#include "bc-peephole-inline.h"
 
 namespace tsfg::unified::bc {
 
@@ -115,6 +116,10 @@ static bool opWritesDstReg(uint8_t op) {
     case OP_SCRATCH_REWIND:
     case OP_SCRATCH_SPAN_SET:
     case OP_BYTE_VIEW_RELEASE:
+    case OP_GUARD_FN_ID:
+    case OP_GUARD_SHAPE:
+    case OP_MACRO_BRANCH_LOOP:
+    case OP_MACRO_SOA_ECS:
       return false;
     default:
       return true;
@@ -165,6 +170,9 @@ static void markOpManagedRefReads(const RawOp &ins, std::array<bool, 512> &mayRe
     case OP_SET_SIZE:
     case OP_COLLECTION_ENTRIES:
     case OP_INSTANCEOF_OP:
+    case OP_GUARD_SHAPE:
+    case OP_MACRO_FIELD_IC:
+    case OP_MACRO_ARRAY_SPAN:
       mark(ins.a);
       break;
     case OP_STR_CONCAT:
@@ -433,6 +441,17 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     return;
   }
   if (s.kind == "return") {
+    if (!inlineFrames.empty()) {
+      auto &frame = inlineFrames.back();
+      if (s.expr) {
+        uint16_t raw = compileExpr(s.expr.get(), frame.dstReg);
+        emitValueCloneIfNeeded(frame.dstReg, raw, frame.returnType, s.expr.get(), sp);
+      } else {
+        emit(OP_CONST_UNDEF, frame.dstReg, 0, 0, 0, sp);
+      }
+      frame.returnPatches.push_back(emit(OP_BR, 0, 0, 0, 0, sp));
+      return;
+    }
     uint16_t retReg = 0xFFFF;
     if (s.expr) {
       retReg = allocTypedReg(fn.returnType);
@@ -872,7 +891,9 @@ bool FnCompiler::compile() {
   bool hasBranchToEnd = false;
   const int32_t endTarget = static_cast<int32_t>(out.ops.size());
   for (const auto &ins : out.ops) {
-    if ((ins.op == OP_BR || ins.op == OP_COND_BR) && ins.imm32 == endTarget) {
+    if (((ins.op == OP_BR || ins.op == OP_COND_BR) && ins.imm32 == endTarget) ||
+        ((ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE || ins.op == OP_MACRO_BRANCH_LOOP) &&
+         static_cast<int32_t>(ins.dst) == endTarget)) {
       hasBranchToEnd = true;
       break;
     }
@@ -886,6 +907,9 @@ bool FnCompiler::compile() {
   }
 
   out.regCount = std::max<uint16_t>(maxReg, 1);
+  if (error.empty()) {
+    optimizeBytecodeFn(out, fn, mc.prog, mc.isV3);
+  }
   // Emit accurate per-register managed-ref mask (pure-scalar functions get `0`!).
   out.refRegMask = computeAccurateRefRegMask();
   return error.empty();
