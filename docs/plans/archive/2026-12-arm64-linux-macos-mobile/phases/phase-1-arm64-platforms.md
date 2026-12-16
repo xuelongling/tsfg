@@ -4,6 +4,7 @@
 
 - **所属专项**：[`2026-12-arm64-linux-macos-mobile`](../plan.md)
 - **治理依据**：[ECP 2026-0016](../../../../proposals/2026-0016-arm64-linux-macos-mobile.md) / [ADR-0027](../../../../adr/0027-arm64-linux-macos-mobile-platforms.md)
+- **状态**：已完成归档（2026-12-16，`xuelongling/tsfg` 提案 `6c00e8cd`、实现 `e7ff69db`、`v1.0.0-rc.7` `a0f82d8c`、`in-dreaming/dong` `a432528e`）
 
 ## 1. 交付范围清单
 
@@ -24,15 +25,15 @@
 
 ## 2. 验证命令与门禁
 
-- 契约与治理门禁：
+- 契约与治理门禁（PASS）：
   ```bash
   node --test tests/r00/workspace-policy-cli.test.mjs tests/r00/toolchain-lock.test.mjs tests/r00/ecp-gate.test.mjs tests/r00/product-topology.test.mjs
   ```
-- 契约兼容性套件（待 `runtime/` `1.3.0` 同步后全绿）：
+- 契约兼容性套件（14/14 PASS）：
   ```bash
   node --test tests/r00/contract-compatibility-cli.test.mjs
   ```
-- 端到端 ARM64 实机仿真（`qemu-aarch64`）与多目标二进制审计：
+- 端到端 ARM64 实机仿真（`qemu-aarch64`）与多目标二进制审计（6/6 PASS）：
   ```bash
   node --test tests/aot/arm64-platforms.test.mjs
   ```

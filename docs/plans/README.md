@@ -28,7 +28,6 @@ docs/plans/
 | 专项 | 周期 | 当前阶段 | 入口 |
 | :--- | :--- | :--- | :--- |
 | tsfg `v1.0.0` 生产化收口与零拷贝 FFI（P2 + P3） | 2026-12 | Linux x64 全量验收与 Review & Fix 已同步 `origin/dev`（待异构补验归档） | [plan.md](active/2026-12-v1-p2-p3-roadmap/plan.md) / [progress.md](active/2026-12-v1-p2-p3-roadmap/progress.md) |
-| tsfg ARM64 多平台扩展（Tier 1 `linux-aarch64-gnu` + Tier 2 `macos-arm64` / `android-arm64` / `ios-arm64`，`ECP 2026-0016`） | 2026-12 | Phase 1 治理与契约 `1.3.0` 已落地，全链路并行实施中 | [plan.md](active/2026-12-arm64-linux-macos-mobile/plan.md) / [progress.md](active/2026-12-arm64-linux-macos-mobile/progress.md) |
 
 ## 已归档专项（Archive）
 
@@ -41,6 +40,7 @@ docs/plans/
 | tsfg 宿主嵌入、FFI 与打包工程收口（`v1.0.0-rc.2` / `#1`–`#10`） | 2026-12-10 | Phase 1 `#1`–`#10` + 零 Node Windows x64 SDK 全量 4/4 解包验收通过并打标 `v1.0.0-rc.2` | [plan.md](archive/2026-12-host-embedding-rc2/plan.md) / [progress.md](archive/2026-12-host-embedding-rc2/progress.md) |
 | tsfg 宿主嵌入 P0 + P1 能力内化（`v1.0.0-rc.3`） | 2026-12-10 | 统一加载/自动初始化/`user_data`/`ScratchByteWriter`/`tsfgc bindgen` 全量验收通过并打标 `v1.0.0-rc.3` | [plan.md](archive/2026-12-host-embedding-rc3/plan.md) / [progress.md](archive/2026-12-host-embedding-rc3/progress.md) |
 | 宿主解耦、批次热重载、`.tpak` 线上热更与解释器 PGO / 混合执行（`ECP 2026-0013` + `ECP 2026-0014`） | 2026-12-14 | Phase 0–6 / `S1`–`S12` + 12 契约族 + `ADR-0024`/`ADR-0025` + Linux x64 拆分 SDK 审计全量验收通过 | [plan.md](archive/2026-12-live-patching-and-mixed-tier-vm/plan.md) / [progress.md](archive/2026-12-live-patching-and-mixed-tier-vm/progress.md) |
+| tsfg ARM64 多平台扩展（Tier 1 `linux-aarch64-gnu` + Tier 2 `macos-arm64` / `android-arm64` / `ios-arm64` + `ios-arm64-sim`，`ECP 2026-0016` / `ADR-0027`） | 2026-12-16 | Phase 1 契约 `1.3.0` + 9 目标运行时矩阵 + `v1.0.0-rc.7` 预发布（11/11 资产）+ `in-dreaming/dong` 全量与 `qemu-aarch64` 实机仿真验收通过 | [plan.md](archive/2026-12-arm64-linux-macos-mobile/plan.md) / [progress.md](archive/2026-12-arm64-linux-macos-mobile/progress.md) |
 
 完整归档索引见 [archive/README.md](archive/README.md)。
 
