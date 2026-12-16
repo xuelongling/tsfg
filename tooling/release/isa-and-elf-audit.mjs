@@ -31,10 +31,16 @@ export const FORBIDDEN_ELF_DEPENDENCY_TOKENS = Object.freeze([
   { name: 'windows_crt', re: /kernel32|msvcrt|ucrtbase|ntdll/i },
 ]);
 
+const PT_LOAD = 1;
+const PT_DYNAMIC = 2;
 const SHT_DYNAMIC = 6;
 const SHT_GNU_VERNEED = 0x6ffffffe;
 const DT_NULL = 0n;
 const DT_NEEDED = 1n;
+const DT_STRTAB = 5n;
+const DT_STRSZ = 10n;
+const DT_VERNEED = 0x6ffffffen;
+const DT_VERNEEDNUM = 0x6fffffffn;
 
 const SEGMENT_PREFIX_BYTES = new Set(['26', '2e', '36', '3e', '64', '65']);
 const NON_AVX_V_MNEMONICS = new Set([
@@ -42,6 +48,9 @@ const NON_AVX_V_MNEMONICS = new Set([
   'vmptrld', 'vmptrst', 'vmread', 'vmresume', 'vmwrite', 'vmxoff', 'vmxon',
 ]);
 const FMA_MNEMONIC_RE = /^(?:v?fmadd|v?fmsub|v?fnmadd|v?fnmsub)/i;
+const AARCH64_FMA_MNEMONIC_RE = /^(?:fmadd|fmsub|fnmadd|fnmsub|fmla|fmls|fmlal|fmlsl|fmlal2|fmlsl2|fmlalb|fmlalt|fmlslb|fmlslt|fcmla|bfmla|bfmls)$/i;
+const AARCH64_SVE_MNEMONIC_RE = /^(?:whilel[teso]|whileg[te]|whileh[is]|whilewr|whilerw|ptrue|pfalse|punpklo|punpkhi|rdvl|addvl|addpl|cnt[bhwd]|inc[bhwd]|dec[bhwd]|sqinc[bhwd]|uqinc[bhwd]|sqdec[bhwd]|uqdec[bhwd]|compact|lasta|lastb|clasta|clastb|faddv|saddv|uaddv|andv|eorv|orv|ptest|pfirst|pnext|setffr|rdffr|wrffr)$/i;
+const AARCH64_SVE_REG_RE = /\bz(?:[0-9]|[12][0-9]|3[01])(?:\.[bhsdq])?\b|\bp(?:[0-9]|1[0-5])(?:\.[bhsdq]|\/[mz])\b/i;
 const GLIBC_VERSION_RE = /^GLIBC_(\d+(?:\.\d+)*)$/;
 
 function readCString(buf, start, limit) {
@@ -78,10 +87,77 @@ function findForbiddenTokens(depName) {
   return hits;
 }
 
+function mapElfVaddrToFile(ptLoads, vaddr, bufLen) {
+  for (const seg of ptLoads) {
+    if (vaddr >= seg.vaddr && vaddr < seg.vaddr + seg.filesz) {
+      const off = seg.offset + (vaddr - seg.vaddr);
+      if (off >= bufLen) return null;
+      return { off, segEnd: Math.min(bufLen, seg.offset + seg.filesz) };
+    }
+  }
+  return null;
+}
+
+function parseVerneedBuffer(buf, vnStart, vnEnd, maxEntries, strOff, strEnd, label, maxGlibc, verneed, glibcVersionSet, glibcViolations) {
+  const strSize = Math.max(0, strEnd - strOff);
+  let cursor = vnStart;
+  for (let idx = 0; idx < maxEntries && cursor + 16 <= vnEnd; idx++) {
+    const vnCnt = Math.min(buf.readUInt16LE(cursor + 2), 4096);
+    const vnFileOff = buf.readUInt32LE(cursor + 4);
+    const vnAux = buf.readUInt32LE(cursor + 8);
+    const vnNext = buf.readUInt32LE(cursor + 12);
+    const fileName = vnFileOff < strSize
+      ? readCString(buf, strOff + vnFileOff, strEnd)
+      : '';
+    /** @type {string[]} */
+    const versions = [];
+    let auxCursor = cursor + vnAux;
+    for (let a = 0; a < vnCnt && auxCursor + 16 <= vnEnd; a++) {
+      const vnaNameOff = buf.readUInt32LE(auxCursor + 8);
+      const vnaNext = buf.readUInt32LE(auxCursor + 12);
+      const verName = vnaNameOff < strSize
+        ? readCString(buf, strOff + vnaNameOff, strEnd)
+        : '';
+      if (verName) {
+        versions.push(verName);
+        if (verName === 'GLIBC_PRIVATE') {
+          glibcViolations.push({
+            file: fileName || label,
+            version: verName,
+            reason: 'forbidden private GLIBC symbol dependency',
+          });
+        } else {
+          const gm = GLIBC_VERSION_RE.exec(verName);
+          if (gm) {
+            glibcVersionSet.add(verName);
+            if (compareGlibcVersions(gm[1], maxGlibc) > 0) {
+              glibcViolations.push({
+                file: fileName || label,
+                version: verName,
+                reason: `exceeds R13 Debian 12 GLIBC baseline (<= GLIBC_${maxGlibc})`,
+              });
+            }
+          }
+        }
+      }
+      if (vnaNext === 0) break;
+      const nextAux = auxCursor + vnaNext;
+      if (nextAux <= auxCursor) break;
+      auxCursor = nextAux;
+    }
+    verneed.push({ file: fileName, versions });
+    if (vnNext === 0) break;
+    const nextCursor = cursor + vnNext;
+    if (nextCursor <= cursor) break;
+    cursor = nextCursor;
+  }
+}
+
 /**
  * Parse raw ELF64 bytes directly in Node.js (zero external tool dependencies) and validate
- * x86-64 ELF64 structure, `DT_NEEDED` dependency closure, and `.gnu.version_r` (`VERNEED`)
- * GLIBC version bounds (`<= maxGlibc`, default `'2.36'` Debian 12 baseline).
+ * ELF64 structure, `PT_LOAD` bounds, `PT_DYNAMIC` (works even when section headers are stripped),
+ * `DT_NEEDED` dependency closure, and `.gnu.version_r` (`VERNEED`) GLIBC version bounds
+ * (`<= maxGlibc`, default `'2.36'` Debian 12 baseline).
  * @param {Buffer | Uint8Array} rawBytes
  * @param {string} label
  * @param {{ maxGlibc?: string }} [opts]
@@ -97,24 +173,64 @@ export function inspectElf64Bytes(rawBytes, label = '<memory>', opts = {}) {
   const eiData = buf[5]; // 1 = ELFDATA2LSB
   const isElf64 = isElf && eiClass === 2 && eiData === 1;
   const eType = isElf64 ? buf.readUInt16LE(16) : 0; // 1=ET_REL, 2=ET_EXEC, 3=ET_DYN
-  const eMachine = isElf64 ? buf.readUInt16LE(18) : 0; // 62=EM_X86_64
+  const eMachine = isElf64 ? buf.readUInt16LE(18) : 0; // 62=EM_X86_64, 183=EM_AARCH64
+  const ePhoff = isElf64 ? Number(buf.readBigUInt64LE(32)) : 0;
   const eShoff = isElf64 ? Number(buf.readBigUInt64LE(40)) : 0;
+  const ePhentsize = isElf64 ? buf.readUInt16LE(54) : 0;
+  const ePhnum = isElf64 ? buf.readUInt16LE(56) : 0;
   const eShentsize = isElf64 ? buf.readUInt16LE(58) : 0;
   const eShnum = isElf64 ? buf.readUInt16LE(60) : 0;
 
+  let phdrTableTruncated = false;
+  let shdrTableTruncated = false;
+  let hasPtDynamic = false;
+  let dynamicTableMalformed = false;
+  let ptLoadBoundsOk = true;
+  /** @type {Array<{ offset: number, vaddr: number, filesz: number, align: number }>} */
+  const ptLoads = [];
+  let ptDynOff = 0;
+  let ptDynFilesz = 0;
+
+  if (isElf64 && ePhnum > 0) {
+    if (ePhoff === 0 || ePhentsize < 56 || ePhnum > 4096 || ePhoff + ePhnum * ePhentsize > buf.length) {
+      phdrTableTruncated = true;
+    } else {
+      for (let i = 0; i < ePhnum; i++) {
+        const off = ePhoff + i * ePhentsize;
+        const pType = buf.readUInt32LE(off);
+        if (pType === PT_LOAD) {
+          const pOffset = Number(buf.readBigUInt64LE(off + 8));
+          const pVaddr = Number(buf.readBigUInt64LE(off + 16));
+          const pFilesz = Number(buf.readBigUInt64LE(off + 32));
+          const pAlign = Number(buf.readBigUInt64LE(off + 48));
+          if (pOffset + pFilesz > buf.length) ptLoadBoundsOk = false;
+          ptLoads.push({ offset: pOffset, vaddr: pVaddr, filesz: pFilesz, align: pAlign });
+        } else if (pType === PT_DYNAMIC) {
+          hasPtDynamic = true;
+          ptDynOff = Number(buf.readBigUInt64LE(off + 8));
+          ptDynFilesz = Number(buf.readBigUInt64LE(off + 32));
+          if (ptDynOff + ptDynFilesz > buf.length) dynamicTableMalformed = true;
+        }
+      }
+    }
+  }
+
   /** @type {Array<{ type: number, offset: number, size: number, link: number, info: number }>} */
   const sections = [];
-  if (isElf64 && eShoff > 0 && eShentsize >= 64 && eShnum > 0) {
-    for (let i = 0; i < eShnum; i++) {
-      const off = eShoff + i * eShentsize;
-      if (off + 64 > buf.length) break;
-      sections.push({
-        type: buf.readUInt32LE(off + 4),
-        offset: Number(buf.readBigUInt64LE(off + 24)),
-        size: Number(buf.readBigUInt64LE(off + 32)),
-        link: buf.readUInt32LE(off + 40),
-        info: buf.readUInt32LE(off + 44),
-      });
+  if (isElf64 && eShnum > 0) {
+    if (eShoff === 0 || eShentsize < 64 || eShnum > 4096 || eShoff + eShnum * eShentsize > buf.length) {
+      shdrTableTruncated = true;
+    } else {
+      for (let i = 0; i < eShnum; i++) {
+        const off = eShoff + i * eShentsize;
+        sections.push({
+          type: buf.readUInt32LE(off + 4),
+          offset: Number(buf.readBigUInt64LE(off + 24)),
+          size: Number(buf.readBigUInt64LE(off + 32)),
+          link: buf.readUInt32LE(off + 40),
+          info: buf.readUInt32LE(off + 44),
+        });
+      }
     }
   }
 
@@ -127,6 +243,71 @@ export function inspectElf64Bytes(rawBytes, label = '<memory>', opts = {}) {
   /** @type {Array<{ file: string, version: string, reason: string }>} */
   const glibcViolations = [];
 
+  // 1. Parse PT_DYNAMIC directly (handles section-header-stripped ELF64 binaries!)
+  if (isElf64 && hasPtDynamic && !dynamicTableMalformed) {
+    /** @type {number[]} */
+    const dynNeededOffs = [];
+    /** @type {number | null} */
+    let strtabVaddr = null;
+    /** @type {number | null} */
+    let strsz = null;
+    /** @type {number | null} */
+    let verneedVaddr = null;
+    let verneedNum = 0;
+
+    const dynEnd = Math.min(buf.length, ptDynOff + ptDynFilesz);
+    for (let p = ptDynOff; p + 16 <= dynEnd; p += 16) {
+      const dTag = buf.readBigInt64LE(p);
+      const dVal = Number(buf.readBigUInt64LE(p + 8));
+      if (dTag === DT_NULL) break;
+      if (dTag === DT_NEEDED) dynNeededOffs.push(dVal);
+      else if (dTag === DT_STRTAB) strtabVaddr = dVal;
+      else if (dTag === DT_STRSZ) strsz = dVal;
+      else if (dTag === DT_VERNEED) verneedVaddr = dVal;
+      else if (dTag === DT_VERNEEDNUM) verneedNum = dVal;
+    }
+
+    if (dynNeededOffs.length > 0 || verneedVaddr !== null) {
+      const strMap = strtabVaddr !== null ? mapElfVaddrToFile(ptLoads, strtabVaddr, buf.length) : null;
+      if (!strMap) {
+        dynamicTableMalformed = true;
+      } else {
+        const strEnd = strsz !== null ? Math.min(buf.length, strMap.off + strsz) : strMap.segEnd;
+        const strSize = Math.max(0, strEnd - strMap.off);
+        for (const noff of dynNeededOffs) {
+          if (noff < 0 || noff >= strSize) {
+            dynamicTableMalformed = true;
+            continue;
+          }
+          const libName = readCString(buf, strMap.off + noff, strEnd);
+          if (libName) needed.push(libName);
+        }
+        if (verneedVaddr !== null) {
+          const vnMap = mapElfVaddrToFile(ptLoads, verneedVaddr, buf.length);
+          if (!vnMap) {
+            dynamicTableMalformed = true;
+          } else {
+            const maxEntries = verneedNum > 0 ? Math.min(verneedNum, 4096) : 4096;
+            parseVerneedBuffer(
+              buf,
+              vnMap.off,
+              vnMap.segEnd,
+              maxEntries,
+              strMap.off,
+              strEnd,
+              label,
+              maxGlibc,
+              verneed,
+              glibcVersionSet,
+              glibcViolations,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  // 2. Also inspect section headers (SHT_DYNAMIC / SHT_GNU_VERNEED) when present
   for (const sec of sections) {
     if (sec.type === SHT_DYNAMIC && sec.link < sections.length) {
       const strSec = sections[sec.link];
@@ -145,58 +326,33 @@ export function inspectElf64Bytes(rawBytes, label = '<memory>', opts = {}) {
       const strSec = sections[sec.link];
       const strEnd = Math.min(buf.length, strSec.offset + strSec.size);
       const vnEnd = Math.min(buf.length, sec.offset + sec.size);
-      let cursor = sec.offset;
-      const maxEntries = sec.info > 0 ? sec.info : 4096;
-      for (let idx = 0; idx < maxEntries && cursor + 16 <= vnEnd; idx++) {
-        const vnCnt = buf.readUInt16LE(cursor + 2);
-        const vnFileOff = buf.readUInt32LE(cursor + 4);
-        const vnAux = buf.readUInt32LE(cursor + 8);
-        const vnNext = buf.readUInt32LE(cursor + 12);
-        const fileName = vnFileOff < strSec.size
-          ? readCString(buf, strSec.offset + vnFileOff, strEnd)
-          : '';
-        /** @type {string[]} */
-        const versions = [];
-        let auxCursor = cursor + vnAux;
-        for (let a = 0; a < vnCnt && auxCursor + 16 <= vnEnd; a++) {
-          const vnaNameOff = buf.readUInt32LE(auxCursor + 8);
-          const vnaNext = buf.readUInt32LE(auxCursor + 12);
-          const verName = vnaNameOff < strSec.size
-            ? readCString(buf, strSec.offset + vnaNameOff, strEnd)
-            : '';
-          if (verName) {
-            versions.push(verName);
-            if (verName === 'GLIBC_PRIVATE') {
-              glibcViolations.push({
-                file: fileName || label,
-                version: verName,
-                reason: 'forbidden private GLIBC symbol dependency',
-              });
-            } else {
-              const gm = GLIBC_VERSION_RE.exec(verName);
-              if (gm) {
-                glibcVersionSet.add(verName);
-                if (compareGlibcVersions(gm[1], maxGlibc) > 0) {
-                  glibcViolations.push({
-                    file: fileName || label,
-                    version: verName,
-                    reason: `exceeds R13 Debian 12 GLIBC baseline (<= GLIBC_${maxGlibc})`,
-                  });
-                }
-              }
-            }
-          }
-          if (vnaNext === 0) break;
-          auxCursor += vnaNext;
-        }
-        verneed.push({ file: fileName, versions });
-        if (vnNext === 0) break;
-        cursor += vnNext;
-      }
+      const maxEntries = sec.info > 0 ? Math.min(sec.info, 4096) : 4096;
+      parseVerneedBuffer(
+        buf,
+        sec.offset,
+        vnEnd,
+        maxEntries,
+        strSec.offset,
+        strEnd,
+        label,
+        maxGlibc,
+        verneed,
+        glibcVersionSet,
+        glibcViolations,
+      );
     }
   }
 
   const uniqueNeeded = [...new Set(needed)];
+  const dedupedGlibcViolations = [];
+  const seenGv = new Set();
+  for (const gv of glibcViolations) {
+    const k = `${gv.file}\0${gv.version}`;
+    if (!seenGv.has(k)) {
+      seenGv.add(k);
+      dedupedGlibcViolations.push(gv);
+    }
+  }
   const allReferencedLibs = [...new Set([...uniqueNeeded, ...verneed.map((v) => v.file).filter(Boolean)])];
   const forbidden = allReferencedLibs.filter((lib) => findForbiddenTokens(lib).length > 0);
   const glibcVersions = [...glibcVersionSet].sort(compareGlibcVersions);
@@ -211,14 +367,27 @@ export function inspectElf64Bytes(rawBytes, label = '<memory>', opts = {}) {
     eType,
     eMachine,
     isX86_64,
+    phdrTableTruncated,
+    shdrTableTruncated,
+    hasPtDynamic,
+    dynamicTableMalformed,
+    ptLoadBoundsOk,
     needed: uniqueNeeded,
     forbidden,
     verneed,
     glibcVersions,
     maxGlibcVersion,
     maxGlibcBaseline: `GLIBC_${maxGlibc}`,
-    glibcViolations,
-    ok: isElf64 && isX86_64 && forbidden.length === 0 && glibcViolations.length === 0,
+    glibcViolations: dedupedGlibcViolations,
+    ok:
+      isElf64 &&
+      isX86_64 &&
+      !phdrTableTruncated &&
+      !shdrTableTruncated &&
+      !dynamicTableMalformed &&
+      ptLoadBoundsOk &&
+      forbidden.length === 0 &&
+      dedupedGlibcViolations.length === 0,
   };
 }
 
@@ -271,6 +440,34 @@ export async function auditElf64DependencyAndGlibcBaseline(binaryPaths, opts = {
         file: binPath,
         kind: 'invalid_elf64_arch',
         detail: `isElf64=${info.isElf64} eMachine=${info.eMachine}`,
+      });
+    }
+    if (info.phdrTableTruncated) {
+      violations.push({
+        file: binPath,
+        kind: 'truncated_phdr_table',
+        detail: 'ELF64 program header table truncated or malformed',
+      });
+    }
+    if (info.shdrTableTruncated) {
+      violations.push({
+        file: binPath,
+        kind: 'truncated_shdr_table',
+        detail: 'ELF64 section header table truncated or malformed',
+      });
+    }
+    if (info.dynamicTableMalformed) {
+      violations.push({
+        file: binPath,
+        kind: 'malformed_pt_dynamic',
+        detail: 'ELF64 PT_DYNAMIC metadata malformed or unmappable',
+      });
+    }
+    if (!info.ptLoadBoundsOk) {
+      violations.push({
+        file: binPath,
+        kind: 'pt_load_out_of_bounds',
+        detail: 'ELF64 PT_LOAD segment extends beyond file bounds',
       });
     }
     for (const lib of info.forbidden) {
@@ -678,6 +875,118 @@ export function auditShippingRuntimeIsaBaseline(binaryPaths, opts = {}) {
   return {
     ok: results.length > 0 && violations.length === 0,
     isaBaseline: 'x86-64-v2',
+    binaries: results,
+    violations,
+  };
+}
+
+/**
+ * Audit AArch64 `llvm-objdump -d` disassembly for strict ARMv8.0-A + NEON determinism:
+ * ZERO AArch64 FMA (`fmadd`/`fmsub`/`fnmadd`/`fnmsub`/`fmla`/`fmls`/`fmlal`/`fmlsl`/`fcmla`)
+ * and ZERO SVE/SVE2 instructions (`z0..z31.<lane>`, `p0..p15`, `whilel*`, `ptrue`, etc.).
+ * @param {string} disasmText
+ * @param {{ label?: string, maxViolations?: number }} [opts]
+ */
+export function auditDisassemblyForAArch64NoFmaNoSve(disasmText, opts = {}) {
+  const lines = disasmText.split(/\r?\n/);
+  const maxViolations = opts.maxViolations ?? 25;
+  let currentSymbol = '<unknown>';
+  let instructionCount = 0;
+  let fmaCount = 0;
+  let sveCount = 0;
+  /** @type {Array<{ symbol: string, address: string, asm: string, reasons: string[] }>} */
+  const violations = [];
+
+  for (const line of lines) {
+    const symMatch = /^[0-9a-fA-F]+\s+<([^>]+)>:\s*$/.exec(line);
+    if (symMatch) {
+      currentSymbol = symMatch[1];
+      continue;
+    }
+    const insnMatch = /^\s*([0-9a-fA-F]+):\s+(?:[0-9a-fA-F]{8}|(?:[0-9a-fA-F]{2}\s+){4})\s+(.+)$/.exec(line);
+    if (!insnMatch) continue;
+    const address = insnMatch[1];
+    const asmText = insnMatch[2].replace(/\s*(?:\/\/|#).*$/, '').trim();
+    if (!asmText) continue;
+    const tokens = asmText.split(/\s+/);
+    const mnemonic = (tokens[0] ?? '').toLowerCase();
+    const operands = tokens.slice(1).join(' ').replace(/<[^>]*>/g, '');
+    if (!mnemonic || mnemonic.startsWith('.')) continue;
+
+    instructionCount++;
+    const reasons = [];
+    if (AARCH64_FMA_MNEMONIC_RE.test(mnemonic)) {
+      fmaCount++;
+      reasons.push('aarch64_fma');
+    }
+    if (AARCH64_SVE_MNEMONIC_RE.test(mnemonic) || AARCH64_SVE_REG_RE.test(operands)) {
+      sveCount++;
+      reasons.push('aarch64_sve');
+    }
+    if (reasons.length > 0 && violations.length < maxViolations) {
+      violations.push({ symbol: currentSymbol, address, asm: asmText, reasons });
+    }
+  }
+
+  return {
+    ok: instructionCount > 0 && fmaCount === 0 && sveCount === 0,
+    label: opts.label ?? '<disasm>',
+    isa: 'armv8.0-a-neon-no-fma-no-sve',
+    instructionCount,
+    fmaCount,
+    sveCount,
+    violations,
+  };
+}
+
+/**
+ * Disassemble a native AArch64 binary/object with locked `llvm-objdump` and assert
+ * zero FMA and zero SVE/SVE2 instructions.
+ * @param {string} binaryPath
+ * @param {{ objdumpExe?: string }} [opts]
+ */
+export function auditAArch64NoFmaNoSveBinary(binaryPath, opts = {}) {
+  const { stdout } = runLlvmObjdumpDisasm(binaryPath, opts);
+  const report = auditDisassemblyForAArch64NoFmaNoSve(stdout, { label: path.basename(binaryPath) });
+  return {
+    ...report,
+    binary: path.basename(binaryPath),
+    path: binaryPath,
+  };
+}
+
+/**
+ * Audit a batch of shipping Linux ARM64 runtime binaries (`tsfg-runtime`, `tsfg-vm`, `libtsfg_runtime.so`)
+ * for strict ARMv8.0-A + NEON compliance (zero AArch64 FMA and zero SVE/SVE2 instructions).
+ * @param {string[]} binaryPaths
+ * @param {{ objdumpExe?: string }} [opts]
+ */
+export function auditShippingRuntimeAArch64IsaBaseline(binaryPaths, opts = {}) {
+  const results = [];
+  const violations = [];
+  for (const binPath of binaryPaths) {
+    const res = auditAArch64NoFmaNoSveBinary(binPath, opts);
+    results.push({
+      binary: res.binary,
+      isa: res.isa,
+      instructionCount: res.instructionCount,
+      fmaCount: res.fmaCount,
+      sveCount: res.sveCount,
+      ok: res.ok,
+    });
+    if (!res.ok) {
+      violations.push({
+        binary: res.binary,
+        path: binPath,
+        fmaCount: res.fmaCount,
+        sveCount: res.sveCount,
+        sample: res.violations.slice(0, 5),
+      });
+    }
+  }
+  return {
+    ok: results.length > 0 && violations.length === 0,
+    isaBaseline: 'armv8.0-a-neon-no-fma-no-sve',
     binaries: results,
     violations,
   };

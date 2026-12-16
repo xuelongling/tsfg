@@ -119,7 +119,7 @@ flowchart LR
   - 生产逻辑经 `static-obj` 静态链入 Xcode 主程序并随 IPA 整体签名；开发期与线上热修通过 `release-patchable` `PatchRedirectTable` + Ed25519 签名 `.tpak` 数据包实现毫秒级热替换。
 - **自包含 `TsfgRuntime.xcframework`（`eng/build-apple-xcframework.mjs`）**：
   - `eng/build-runtime-matrix.mjs` 扩展至 9 目标，区分 `ios-arm64`（`aarch64-ios`，`LC_BUILD_VERSION` `IOS=2`）与 `ios-arm64-sim`（`aarch64-ios-simulator`，`IOSSIMULATOR=7`）。
-  - 打包脚本组装包含 `ios-arm64`、`ios-arm64-simulator`、`macos-arm64` 三切片静态库、`Headers/{tsfg_runtime.h,tsfg_val_helpers.h}`、`Modules/module.modulemap` 与 `Info.plist` 的零符号链接 `TsfgRuntime.xcframework` 并自动校验 Mach-O 平台标签。
+  - 打包脚本组装包含 `ios-arm64`、`ios-arm64-simulator`、`macos-arm64` 三切片静态库、`Headers/{tsfg_runtime.h,tsfg_val_helpers.h}`、`Headers/module.modulemap` 与 `Info.plist` 的零符号链接 `TsfgRuntime.xcframework` 并自动校验 Mach-O 平台标签。
 
 ---
 

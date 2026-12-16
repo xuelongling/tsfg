@@ -102,8 +102,8 @@ struct EcsSoaLowerCtx {
     if (col.noAliasList) memInst->setMetadata(llvm::LLVMContext::MD_noalias, col.noAliasList);
   }
 
-  llvm::Value *canonicalizeNanIfWasm(llvm::Value *v) {
-    if (!isWasm32 || !v || !v->getType()->isFloatingPointTy()) return v;
+  llvm::Value *canonicalizeNan(llvm::Value *v) {
+    if (!v || !v->getType()->isFloatingPointTy()) return v;
     llvm::Value *isNan = ir.CreateFCmpUNO(v, v);
     if (v->getType()->isFloatTy()) {
       llvm::Value *bits = ir.CreateBitCast(v, ir.getInt32Ty());
@@ -143,11 +143,11 @@ struct EcsSoaLowerCtx {
     if (srcF && dstF) {
       if (v->getType()->getPrimitiveSizeInBits() == dstTy->getPrimitiveSizeInBits()) return v;
       if (v->getType()->getPrimitiveSizeInBits() < dstTy->getPrimitiveSizeInBits()) {
-        return canonicalizeNanIfWasm(ir.CreateFPExt(v, dstTy));
+        return canonicalizeNan(ir.CreateFPExt(v, dstTy));
       }
       // Checked f64->f32 must trap on finite overflow to +/-Inf; bail out to standard lowering.
       if (isChecked) return nullptr;
-      return canonicalizeNanIfWasm(ir.CreateFPTrunc(v, dstTy));
+      return canonicalizeNan(ir.CreateFPTrunc(v, dstTy));
     }
     if (!srcF && dstF) {
       return isUnsignedScalarType(fromTy) ? ir.CreateUIToFP(v, dstTy) : ir.CreateSIToFP(v, dstTy);
@@ -326,7 +326,7 @@ struct EcsSoaLowerCtx {
       if (!lowerExpr(e->left.get(), lv, lTy)) return false;
       if (e->op == "+") { valOut = lv; tyOut = lTy; return true; }
       if (e->op == "-") {
-        valOut = lv->getType()->isFloatingPointTy() ? canonicalizeNanIfWasm(ir.CreateFNeg(lv))
+        valOut = lv->getType()->isFloatingPointTy() ? canonicalizeNan(ir.CreateFNeg(lv))
                                                     : ir.CreateNeg(lv);
         tyOut = lTy;
         return true;
@@ -410,10 +410,10 @@ struct EcsSoaLowerCtx {
     llvm::Value *r = convertValue(rv, rTy, opTy);
     if (!l || !r || l->getType() != r->getType()) return false;
     if (l->getType()->isFloatingPointTy()) {
-      if (op == "+") { out = canonicalizeNanIfWasm(ir.CreateFAdd(l, r)); return true; }
-      if (op == "-") { out = canonicalizeNanIfWasm(ir.CreateFSub(l, r)); return true; }
-      if (op == "*") { out = canonicalizeNanIfWasm(ir.CreateFMul(l, r)); return true; }
-      if (op == "/") { out = canonicalizeNanIfWasm(ir.CreateFDiv(l, r)); return true; }
+      if (op == "+") { out = canonicalizeNan(ir.CreateFAdd(l, r)); return true; }
+      if (op == "-") { out = canonicalizeNan(ir.CreateFSub(l, r)); return true; }
+      if (op == "*") { out = canonicalizeNan(ir.CreateFMul(l, r)); return true; }
+      if (op == "/") { out = canonicalizeNan(ir.CreateFDiv(l, r)); return true; }
       if (op == "<") { out = ir.CreateZExt(ir.CreateFCmpOLT(l, r), ir.getInt8Ty()); return true; }
       if (op == "<=") { out = ir.CreateZExt(ir.CreateFCmpOLE(l, r), ir.getInt8Ty()); return true; }
       if (op == ">") { out = ir.CreateZExt(ir.CreateFCmpOGT(l, r), ir.getInt8Ty()); return true; }

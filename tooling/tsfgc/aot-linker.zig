@@ -91,6 +91,14 @@ pub fn isLinuxArm64Target(target: []const u8) bool {
     return std.mem.eql(u8, normalizeTarget(target), "linux-aarch64-gnu");
 }
 
+pub fn isLinuxArm64MuslTarget(target: []const u8) bool {
+    return std.mem.eql(u8, normalizeTarget(target), "linux-aarch64-musl");
+}
+
+pub fn isOhosArm64Target(target: []const u8) bool {
+    return std.mem.eql(u8, normalizeTarget(target), "ohos-arm64");
+}
+
 pub fn isAndroidArm64Target(target: []const u8) bool {
     return std.mem.eql(u8, normalizeTarget(target), "android-arm64");
 }
@@ -104,7 +112,7 @@ pub fn isIosTarget(target: []const u8) bool {
 }
 
 pub fn isElfTarget(target: []const u8) bool {
-    return isLinuxX64Target(target) or isLinuxArm64Target(target) or isAndroidArm64Target(target);
+    return isLinuxX64Target(target) or isLinuxArm64Target(target) or isLinuxArm64MuslTarget(target) or isOhosArm64Target(target) or isAndroidArm64Target(target);
 }
 
 pub fn isMachOTarget(target: []const u8) bool {
@@ -112,19 +120,22 @@ pub fn isMachOTarget(target: []const u8) bool {
 }
 
 pub fn isAArch64Target(target: []const u8) bool {
-    return isLinuxArm64Target(target) or isAndroidArm64Target(target) or isMacosArm64Target(target) or isIosTarget(target);
+    return isLinuxArm64Target(target) or isLinuxArm64MuslTarget(target) or isOhosArm64Target(target) or isAndroidArm64Target(target) or isMacosArm64Target(target) or isIosTarget(target);
 }
 
-pub fn targetToTriple(target: []const u8) []const u8 {
-    const norm = normalizeTarget(target);
+pub fn targetToTriple(target: []const u8) error{UnsupportedTarget}![]const u8 {
+    const norm = args_mod.normalizeTargetName(target) orelse return error.UnsupportedTarget;
+    if (std.mem.eql(u8, norm, "windows-x86_64-msvc")) return "x86_64-pc-windows-msvc";
     if (std.mem.eql(u8, norm, WASM32_WEB_TARGET)) return WASM32_WEB_TRIPLE;
     if (std.mem.eql(u8, norm, "linux-x86_64-gnu")) return "x86_64-unknown-linux-gnu";
     if (std.mem.eql(u8, norm, "linux-aarch64-gnu")) return "aarch64-unknown-linux-gnu";
+    if (std.mem.eql(u8, norm, "linux-aarch64-musl")) return "aarch64-unknown-linux-musl";
+    if (std.mem.eql(u8, norm, "ohos-arm64")) return "aarch64-linux-ohos";
     if (std.mem.eql(u8, norm, "macos-arm64")) return "aarch64-apple-macosx13.0.0";
     if (std.mem.eql(u8, norm, "android-arm64")) return "aarch64-linux-android24";
     if (std.mem.eql(u8, norm, "ios-arm64")) return "aarch64-apple-ios16.0";
     if (std.mem.eql(u8, norm, "ios-arm64-sim")) return "aarch64-apple-ios16.0-simulator";
-    return "x86_64-pc-windows-msvc";
+    return error.UnsupportedTarget;
 }
 
 pub fn effectiveAotMode(target: []const u8, mode: []const u8) []const u8 {
@@ -340,7 +351,7 @@ pub fn linkAotFromCoreOutput(
     const is_macos_arm64 = isMacosArm64Target(norm_target);
     const is_elf_target = isElfTarget(norm_target);
     const is_macho_target = isMachOTarget(norm_target);
-    const triple = targetToTriple(norm_target);
+    const triple = try targetToTriple(norm_target);
     const eff_mode = effectiveAotMode(norm_target, params.mode);
     const is_obj_only = std.mem.eql(u8, eff_mode, "obj") or std.mem.eql(u8, eff_mode, "static-obj");
     const is_hot = std.mem.eql(u8, eff_mode, "hot-dll") or std.mem.eql(u8, eff_mode, "hot-so") or std.mem.eql(u8, eff_mode, "hot-dylib") or std.mem.eql(u8, eff_mode, "hot-wasm");
@@ -527,7 +538,7 @@ pub fn linkAotFromCoreOutput(
                 debug_symbols_path = null;
             }
         }
-    } else if (is_linux_arm64) {
+    } else if (is_linux_arm64 or isLinuxArm64MuslTarget(norm_target) or isOhosArm64Target(norm_target)) {
         const want_debug_split = is_shared and is_hot and params.emit_pdb and !params.fast_dev;
         if (want_debug_split) {
             debug_symbols_path = try std.fmt.allocPrint(allocator, "{s}.debug", .{out_path});
@@ -536,6 +547,7 @@ pub fn linkAotFromCoreOutput(
             allocator,
             io,
             sdk,
+            norm_target,
             ir_obj_path,
             entry_obj_path.?,
             out_path,
@@ -553,7 +565,7 @@ pub fn linkAotFromCoreOutput(
         }
     } else if (is_linux_x64) {
         try linkLinuxElf(allocator, io, sdk, ir_obj_path, entry_obj_path.?, out_path, is_shared, is_hot, params.fast_dev, params.profile);
-    } else {
+    } else if (std.mem.eql(u8, norm_target, "windows-x86_64-msvc")) {
         const want_pdb = params.emit_pdb and !params.fast_dev;
         if (want_pdb) {
             pdb_path = try replaceExtAlloc(allocator, out_path, ".pdb");
@@ -577,6 +589,11 @@ pub fn linkAotFromCoreOutput(
                 pdb_path = null;
             }
         }
+    } else {
+        const msg = try std.fmt.allocPrint(allocator, "tsfgc aot: unsupported link target '{s}'\n", .{norm_target});
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return error.UnsupportedTarget;
     }
     const link_ns = ju.elapsedNs(t_link, io);
     const resolved_prof = aot_profile.resolveProfileString(params.profile, params.fast_dev);
@@ -628,7 +645,7 @@ pub fn compileAotArtifact(
         try ju.writeStderr(io, msg);
         return error.IosDynamicCodeForbidden;
     }
-    const triple = targetToTriple(norm_target);
+    const triple = try targetToTriple(norm_target);
     const is_wasm_target = std.mem.eql(u8, norm_target, WASM32_WEB_TARGET);
     const is_wasm_auto = is_wasm_target and std.mem.eql(u8, params.web_threading, "auto");
 
@@ -1175,6 +1192,7 @@ fn linkLinuxArm64Elf(
     allocator: std.mem.Allocator,
     io: std.Io,
     sdk: *const paths.SdkPaths,
+    norm_target: []const u8,
     ir_obj_path: []const u8,
     entry_obj_path: []const u8,
     out_path: []const u8,
@@ -1228,8 +1246,25 @@ fn linkLinuxArm64Elf(
         return;
     }
 
-    const rt_lib = (try sdk.resolveRuntimeStaticLibAlloc("linux-aarch64-gnu", null)) orelse {
-        try ju.writeStderr(io, "tsfgc aot: libtsfg_runtime.a for linux-aarch64-gnu not found (checked runtime-targets/lib/linux-arm64/libtsfg_runtime.a and TSFG_LINUX_ARM64_RUNTIME_LIB)\n");
+    if (std.mem.eql(u8, norm_target, "ohos-arm64")) {
+        const mode_lbl: []const u8 = if (is_shared) "so" else "exe";
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "tsfgc aot: standalone OpenHarmony ARM64 linking (--mode {s}) requires an OpenHarmony NDK/SDK sysroot; use --mode static-obj (link inside your OHOS CMake/DevEco build) or --mode hot-so (CRT-less host-shared plugin)\n",
+            .{mode_lbl},
+        );
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return error.LinkerFailed;
+    }
+
+    const is_musl = std.mem.eql(u8, norm_target, "linux-aarch64-musl");
+    const rt_lib = (try sdk.resolveRuntimeStaticLibAlloc(norm_target, null)) orelse {
+        const msg = if (is_musl)
+            "tsfgc aot: libtsfg_runtime.a for linux-aarch64-musl not found (checked runtime-targets/lib/linux-arm64-musl/libtsfg_runtime.a and TSFG_LINUX_ARM64_MUSL_RUNTIME_LIB)\n"
+        else
+            "tsfgc aot: libtsfg_runtime.a for linux-aarch64-gnu not found (checked runtime-targets/lib/linux-arm64/libtsfg_runtime.a and TSFG_LINUX_ARM64_RUNTIME_LIB)\n";
+        try ju.writeStderr(io, msg);
         return error.RuntimeLibNotFound;
     };
     defer allocator.free(rt_lib);
@@ -1237,13 +1272,15 @@ fn linkLinuxArm64Elf(
     const zig_exe = try sdk.resolveZigExeAlloc();
     defer allocator.free(zig_exe);
 
+    const zig_target: []const u8 = if (is_musl) "aarch64-linux-musl" else "aarch64-linux-gnu.2.36";
+
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
         zig_exe,
         "cc",
         "-target",
-        "aarch64-linux-gnu.2.36",
+        zig_target,
         "-mcpu=baseline",
         "-fno-lto",
         "-fno-fast-math",
@@ -1324,6 +1361,21 @@ fn linkAndroidArm64Elf(
         return;
     }
 
+    const ndk_sysroot = (try discoverAndroidNdkSysrootAlloc(allocator, io)) orelse {
+        const mode_lbl: []const u8 = if (is_shared) "so" else "exe";
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "tsfgc aot: standalone Android ARM64 linking (--mode {s}) requires an Android NDK Bionic sysroot (Zig 0.16 does not bundle Android libc/libm/liblog).\n" ++
+                "Set ANDROID_NDK_HOME / ANDROID_NDK_ROOT or TSFG_ANDROID_NDK_SYSROOT=<ndk>/toolchains/llvm/prebuilt/<host>/sysroot (optionally TSFG_ANDROID_API_LEVEL=24),\n" ++
+                "or use --mode static-obj (link inside your Android NDK/CMake/Gradle build) or --mode hot-so (CRT-less host-shared plugin, zero NDK required).\n",
+            .{mode_lbl},
+        );
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return error.LinkerFailed;
+    };
+    defer ndk_sysroot.deinit(allocator);
+
     const rt_lib = (try sdk.resolveRuntimeStaticLibAlloc("android-arm64", null)) orelse {
         try ju.writeStderr(io, "tsfgc aot: libtsfg_runtime.a for android-arm64 not found (checked runtime-targets/lib/android-arm64/libtsfg_runtime.a and TSFG_ANDROID_ARM64_RUNTIME_LIB)\n");
         return error.RuntimeLibNotFound;
@@ -1333,6 +1385,21 @@ fn linkAndroidArm64Elf(
     const zig_exe = try sdk.resolveZigExeAlloc();
     defer allocator.free(zig_exe);
 
+    const sysroot_flag = try std.fmt.allocPrint(allocator, "--sysroot={s}", .{ndk_sysroot.sysroot});
+    defer allocator.free(sysroot_flag);
+    const arch_lib_flag = try std.fmt.allocPrint(allocator, "-L{s}", .{ndk_sysroot.arch_libdir});
+    defer allocator.free(arch_lib_flag);
+    const api_lib_flag: ?[]u8 = if (ndk_sysroot.api_libdir) |al|
+        try std.fmt.allocPrint(allocator, "-L{s}", .{al})
+    else
+        null;
+    defer if (api_lib_flag) |f| allocator.free(f);
+    const api_b_flag: ?[]u8 = if (ndk_sysroot.api_libdir) |al|
+        try std.fmt.allocPrint(allocator, "-B{s}", .{al})
+    else
+        null;
+    defer if (api_b_flag) |f| allocator.free(f);
+
     var argv: std.ArrayListUnmanaged([]const u8) = .empty;
     defer argv.deinit(allocator);
     try argv.appendSlice(allocator, &.{
@@ -1340,11 +1407,15 @@ fn linkAndroidArm64Elf(
         "cc",
         "-target",
         "aarch64-linux-android",
+        sysroot_flag,
         "-fno-lto",
         "-fno-fast-math",
         if (aot_profile.resolveProfileString(profile, fast_dev).usesO2()) "-O2" else "-O0",
         "-Wl,-z,max-page-size=16384,-z,common-page-size=16384",
     });
+    if (api_b_flag) |f| try argv.append(allocator, f);
+    if (api_lib_flag) |f| try argv.append(allocator, f);
+    try argv.append(allocator, arch_lib_flag);
     if (is_shared) try argv.appendSlice(allocator, &.{ "-shared", "-fPIC" });
     try argv.appendSlice(allocator, &.{ entry_obj_path, ir_obj_path, rt_lib, "-lm", "-ldl", "-llog", "-o", out_path });
 
@@ -1356,6 +1427,99 @@ fn linkAndroidArm64Elf(
         try ju.writeStderr(io, "\n");
         return error.LinkerFailed;
     }
+}
+
+pub const AndroidNdkSysroot = struct {
+    sysroot: []u8,
+    arch_libdir: []u8,
+    api_libdir: ?[]u8,
+
+    pub fn deinit(self: AndroidNdkSysroot, allocator: std.mem.Allocator) void {
+        allocator.free(self.sysroot);
+        allocator.free(self.arch_libdir);
+        if (self.api_libdir) |p| allocator.free(p);
+    }
+};
+
+fn resolveAndroidApiLibdirAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    arch_libdir: []const u8,
+) !?[]u8 {
+    var env_buf: [64]u8 = undefined;
+    if (rt.platform.getEnvBuf("TSFG_ANDROID_API_LEVEL", &env_buf)) |api_env| {
+        const trimmed = std.mem.trim(u8, api_env, " \t\r\n");
+        if (trimmed.len > 0) {
+            const p = try std.fs.path.join(allocator, &.{ arch_libdir, trimmed });
+            if (ju.dirExists(io, p)) return p;
+            allocator.free(p);
+        }
+    }
+    var api: u32 = 24;
+    while (api <= 36) : (api += 1) {
+        var num_buf: [16]u8 = undefined;
+        const api_str = std.fmt.bufPrint(&num_buf, "{d}", .{api}) catch continue;
+        const p = try std.fs.path.join(allocator, &.{ arch_libdir, api_str });
+        if (ju.dirExists(io, p)) return p;
+        allocator.free(p);
+    }
+    return null;
+}
+
+pub fn discoverAndroidNdkSysrootAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+) !?AndroidNdkSysroot {
+    var env_buf: [1024]u8 = undefined;
+    var candidate_sysroot: ?[]u8 = null;
+    errdefer if (candidate_sysroot) |s| allocator.free(s);
+
+    if (rt.platform.getEnvBuf("TSFG_ANDROID_NDK_SYSROOT", &env_buf)) |sr| {
+        const trimmed = std.mem.trim(u8, sr, " \t\r\n");
+        if (trimmed.len > 0 and ju.dirExists(io, trimmed)) {
+            candidate_sysroot = try allocator.dupe(u8, trimmed);
+        }
+    }
+
+    if (candidate_sysroot == null) {
+        const ndk_envs = [_][]const u8{ "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT" };
+        const host_tags = [_][]const u8{
+            "linux-x86_64",
+            "linux-aarch64",
+            "darwin-arm64",
+            "darwin-x86_64",
+            "windows-x86_64",
+        };
+        outer: for (ndk_envs) |ev| {
+            if (rt.platform.getEnvBuf(ev, &env_buf)) |ndk_root_raw| {
+                const ndk_root = std.mem.trim(u8, ndk_root_raw, " \t\r\n");
+                if (ndk_root.len == 0) continue;
+                for (host_tags) |tag| {
+                    const sr = try std.fs.path.join(allocator, &.{ ndk_root, "toolchains", "llvm", "prebuilt", tag, "sysroot" });
+                    if (ju.dirExists(io, sr)) {
+                        candidate_sysroot = sr;
+                        break :outer;
+                    }
+                    allocator.free(sr);
+                }
+            }
+        }
+    }
+
+    const sysroot = candidate_sysroot orelse return null;
+    const arch_libdir = try std.fs.path.join(allocator, &.{ sysroot, "usr", "lib", "aarch64-linux-android" });
+    if (!ju.dirExists(io, arch_libdir)) {
+        allocator.free(arch_libdir);
+        allocator.free(sysroot);
+        return null;
+    }
+    errdefer allocator.free(arch_libdir);
+    const api_libdir = try resolveAndroidApiLibdirAlloc(allocator, io, arch_libdir);
+    return .{
+        .sysroot = sysroot,
+        .arch_libdir = arch_libdir,
+        .api_libdir = api_libdir,
+    };
 }
 
 fn linkMacosArm64MachO(

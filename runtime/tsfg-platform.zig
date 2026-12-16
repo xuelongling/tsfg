@@ -143,6 +143,10 @@ const Posix = if (!IS_WASM and !IS_WINDOWS) struct {
     extern "c" fn write(fd: c_int, buf: [*]const u8, count: usize) callconv(.c) isize;
 } else struct {};
 
+const Darwin = if (IS_DARWIN) struct {
+    extern "c" fn pthread_threadid_np(thread: ?*anyopaque, thread_id: *u64) callconv(.c) c_int;
+} else struct {};
+
 /// Portable 64-bit atomic counter:
 /// - On 64-bit targets: zero-overhead direct `std.atomic.Value(u64)`.
 /// - On 32-bit targets (wasm32): 32-bit atomic spinlock-guarded `u64` avoiding Zig's `<= @bitSizeOf(usize)` `@atomicLoad` cap.
@@ -414,6 +418,12 @@ pub fn currentThreadId() u32 {
         return Win32.GetCurrentThreadId();
     } else if (comptime IS_LINUX) {
         return @intCast(@max(0, std.os.linux.gettid()));
+    } else if (comptime IS_DARWIN) {
+        var tid: u64 = 0;
+        if (Darwin.pthread_threadid_np(null, &tid) == 0) {
+            return @truncate(tid);
+        }
+        return @intCast(@max(0, Posix.getpid()));
     } else {
         return @intCast(@max(0, Posix.getpid()));
     }
@@ -481,8 +491,12 @@ test "platform dynamic native code policy and target metadata" {
     try std.testing.expect(TARGET_NAME.len > 0);
     try std.testing.expect(TARGET_TRIPLE.len > 0);
     try std.testing.expect(LLVM_DATALAYOUT.len > 0);
-    if (comptime IS_AARCH64 and IS_LINUX and !IS_ANDROID) {
+    if (comptime IS_AARCH64 and IS_LINUX and !IS_ANDROID and !IS_OHOS and !builtin.abi.isMusl()) {
         try std.testing.expectEqualStrings("aarch64-unknown-linux-gnu", TARGET_TRIPLE);
+        try std.testing.expectEqualStrings("e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32", LLVM_DATALAYOUT);
+    } else if (comptime IS_AARCH64 and IS_LINUX and builtin.abi.isMusl()) {
+        try std.testing.expectEqualStrings("linux-aarch64-musl", TARGET_NAME);
+        try std.testing.expectEqualStrings("aarch64-unknown-linux-musl", TARGET_TRIPLE);
         try std.testing.expectEqualStrings("e-m:e-p270:32:32-p271:32:32-p272:64:64-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32", LLVM_DATALAYOUT);
     }
 }

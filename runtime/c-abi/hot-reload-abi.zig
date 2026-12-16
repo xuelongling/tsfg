@@ -250,7 +250,7 @@ pub export fn tsfg_engine_stage_batch_reload(
         TSFG_HOT_RELOAD_TIER_NATIVE => blk: {
             if (desc.dll_path) |dp| {
                 if (comptime !platform.DYNAMIC_NATIVE_CODE_ALLOWED) {
-                    loader_abi.enforceDynamicNativeLoadAllowed(eng, false) catch {};
+                    loader_abi.enforceDynamicNativeLoadAllowedFor(eng, false, "tsfg_engine_stage_batch_reload") catch {};
                     return TSFG_HOT_RELOAD_ERR_VERIFY;
                 }
                 const dll_path = std.mem.span(dp);

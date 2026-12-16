@@ -771,6 +771,37 @@ pub fn runBuildWatchLoop(
             };
             defer allocator.free(mf_raw);
 
+            var mf_parsed_opt: ?std.json.Parsed(std.json.Value) = std.json.parseFromSlice(std.json.Value, allocator, mf_raw, .{}) catch null;
+            defer if (mf_parsed_opt) |*p| p.deinit();
+
+            var eff_emit_tbc = t.emit_tbc;
+            var eff_emit_aot = t.emit_aot;
+            var eff_aot_mode: []const u8 = t.aot_mode;
+            var eff_profile: []const u8 = t.profile;
+            var eff_static_mod: ?[]const u8 = t.static_module;
+
+            if (mf_parsed_opt) |mp| {
+                if (mp.value == .object) {
+                    const mf_obj = mp.value.object;
+                    const cli_force_emit = opts.emit_targets.len > 0 or opts.emit_aot;
+                    const base_emit_tbc = if (is_workspace) t.emit_tbc else opts.emit_tbc;
+                    const base_emit_aot = if (is_workspace) t.emit_aot else opts.emit_aot;
+                    const base_aot_mode = if (is_workspace) t.aot_mode else opts.aot_mode;
+                    const emit_ov = ws_manifest.parseManifestEmitOverride(mf_obj, cli_force_emit, base_emit_tbc, base_emit_aot, base_aot_mode);
+                    eff_emit_tbc = emit_ov.emit_tbc;
+                    eff_emit_aot = emit_ov.emit_aot;
+                    eff_aot_mode = emit_ov.aot_mode;
+                    if (!opts.profile_explicit and std.mem.eql(u8, opts.profile, "release")) {
+                        if (mf_obj.get("aotProfile") orelse mf_obj.get("profile")) |pv| {
+                            if (pv == .string and pv.string.len > 0) eff_profile = pv.string;
+                        }
+                    }
+                    if (ws_manifest.parseManifestStaticModule(mf_obj) catch null) |sm| {
+                        eff_static_mod = sm;
+                    }
+                }
+            }
+
             var ancestor_tpkgs = try ws_graph.buildTargetAncestorTpkgMapAlloc(allocator, targets, adj, idx, &tpkg_map);
             defer ancestor_tpkgs.deinit(allocator);
 
@@ -787,11 +818,11 @@ pub fn runBuildWatchLoop(
                 t.out_dir,
                 t.cache_dir,
                 rebuild_opts,
-                t.emit_tbc,
-                t.emit_aot,
-                t.aot_mode,
-                t.profile,
-                t.static_module,
+                eff_emit_tbc,
+                eff_emit_aot,
+                eff_aot_mode,
+                eff_profile,
+                eff_static_mod,
                 &ancestor_tpkgs,
             ) catch |err| {
                 ws_graph.markTransitiveDirty(adj, failed_upstream, idx);

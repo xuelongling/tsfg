@@ -171,6 +171,9 @@ pub const Elf64AuditInfo = struct {
     is_aarch64: bool = false,
     is_android: bool = false,
     phdr_table_truncated: bool = false,
+    shdr_table_truncated: bool = false,
+    has_pt_dynamic: bool = false,
+    dynamic_table_malformed: bool = false,
     pt_load_count: usize = 0,
     min_pt_load_align: u64 = 0,
     max_pt_load_align: u64 = 0,
@@ -193,7 +196,14 @@ pub const Elf64AuditInfo = struct {
     }
 
     pub fn isOk(self: *const Elf64AuditInfo) bool {
-        return self.is_elf64 and (self.is_x86_64 or self.is_aarch64) and !self.phdr_table_truncated and self.forbidden.len == 0 and self.glibc_violations.len == 0;
+        return self.is_elf64 and
+            (self.is_x86_64 or self.is_aarch64) and
+            !self.phdr_table_truncated and
+            !self.shdr_table_truncated and
+            !self.dynamic_table_malformed and
+            self.pt_load_bounds_ok and
+            self.forbidden.len == 0 and
+            self.glibc_violations.len == 0;
     }
 };
 
@@ -205,13 +215,16 @@ pub const MH_EXECUTE: u32 = 2;
 pub const MH_DYLIB: u32 = 6;
 pub const LC_LOAD_DYLIB: u32 = 0x0c;
 pub const LC_CODE_SIGNATURE: u32 = 0x1d;
+pub const LC_LAZY_LOAD_DYLIB: u32 = 0x20;
 pub const LC_BUILD_VERSION: u32 = 0x32;
 pub const LC_LOAD_WEAK_DYLIB: u32 = 0x80000018;
 pub const LC_REEXPORT_DYLIB: u32 = 0x8000001f;
+pub const LC_LOAD_UPWARD_DYLIB: u32 = 0x80000023;
 pub const PLATFORM_MACOS: u32 = 1;
 pub const PLATFORM_IOS: u32 = 2;
 pub const PLATFORM_IOSSIMULATOR: u32 = 7;
 pub const CSMAGIC_EMBEDDED_SIGNATURE: u32 = 0xfade0cc0;
+pub const CSMAGIC_CODEDIRECTORY: u32 = 0xfade0c02;
 
 pub const MachO64AuditInfo = struct {
     allocator: std.mem.Allocator,
@@ -268,6 +281,41 @@ pub const MachO64AuditInfo = struct {
     }
 };
 
+fn isValidCodeSignatureSuperBlob(buf: []const u8, dataoff: u32, datasize: u32) bool {
+    if (datasize < 12) return false;
+    const sig_start: u64 = dataoff;
+    const sig_end: u64 = sig_start + @as(u64, datasize);
+    if (sig_end > buf.len) return false;
+    const base: usize = @intCast(sig_start);
+    const sb_magic = std.mem.readInt(u32, buf[base..][0..4], .big);
+    if (sb_magic != CSMAGIC_EMBEDDED_SIGNATURE) return false;
+    const sb_len = std.mem.readInt(u32, buf[base + 4 ..][0..4], .big);
+    const sb_count = std.mem.readInt(u32, buf[base + 8 ..][0..4], .big);
+    if (sb_len < 12 or sb_len > datasize) return false;
+    if (sb_count == 0 or sb_count > 1024) return false;
+    const index_table_end = @as(u64, 12) + (@as(u64, sb_count) * 8);
+    if (index_table_end > sb_len) return false;
+    var has_code_directory = false;
+    for (0..@as(usize, sb_count)) |bi| {
+        const idx_off = base + 12 + bi * 8;
+        const blob_rel_off = std.mem.readInt(u32, buf[idx_off + 4 ..][0..4], .big);
+        if (@as(u64, blob_rel_off) < index_table_end or (@as(u64, blob_rel_off) + 8) > sb_len) {
+            return false;
+        }
+        const blob_abs = base + @as(usize, blob_rel_off);
+        const sub_magic = std.mem.readInt(u32, buf[blob_abs..][0..4], .big);
+        const sub_len = std.mem.readInt(u32, buf[blob_abs + 4 ..][0..4], .big);
+        if (sub_len < 8 or (@as(u64, blob_rel_off) + @as(u64, sub_len)) > sb_len) {
+            return false;
+        }
+        if (sub_magic == CSMAGIC_CODEDIRECTORY) {
+            if (sub_len < 44) return false;
+            has_code_directory = true;
+        }
+    }
+    return has_code_directory;
+}
+
 pub fn inspectMachO64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8) !MachO64AuditInfo {
     var info = MachO64AuditInfo{ .allocator = allocator };
     if (buf.len < 32) return error.TruncatedMachO;
@@ -321,11 +369,7 @@ pub fn inspectMachO64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8) !
                 const datasize = std.mem.readInt(u32, buf[off + 12 ..][0..4], .little);
                 info.code_signature_offset = dataoff;
                 info.code_signature_size = datasize;
-                const sig_end = @as(u64, dataoff) + @as(u64, datasize);
-                if (datasize >= 4 and sig_end <= buf.len) {
-                    const blob_magic = std.mem.readInt(u32, buf[dataoff..][0..4], .big);
-                    info.code_signature_valid_superblob = (blob_magic == CSMAGIC_EMBEDDED_SIGNATURE);
-                }
+                info.code_signature_valid_superblob = isValidCodeSignatureSuperBlob(buf, dataoff, datasize);
             }
         } else if (cmd == LC_BUILD_VERSION) {
             if (cmdsize < 24) {
@@ -340,12 +384,14 @@ pub fn inspectMachO64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8) !
                 info.sdk_major = @intCast((sdk_v >> 16) & 0xffff);
                 info.sdk_minor = @intCast((sdk_v >> 8) & 0xff);
             }
-        } else if (cmd == LC_LOAD_DYLIB or cmd == LC_LOAD_WEAK_DYLIB or cmd == LC_REEXPORT_DYLIB) {
+        } else if (cmd == LC_LOAD_DYLIB or cmd == LC_LOAD_WEAK_DYLIB or cmd == LC_REEXPORT_DYLIB or
+            cmd == LC_LOAD_UPWARD_DYLIB or cmd == LC_LAZY_LOAD_DYLIB)
+        {
             if (cmdsize < 24) {
                 info.load_commands_truncated = true;
             } else {
                 const name_off = std.mem.readInt(u32, buf[off + 8 ..][0..4], .little);
-                if (name_off < cmdsize) {
+                if (name_off >= 24 and name_off < cmdsize) {
                     const lib = readCString(buf, off +| name_off, off +| cmdsize);
                     if (lib.len > 0) {
                         try appendUniqueStr(allocator, &dylibs, lib);
@@ -388,10 +434,91 @@ fn appendUniqueStr(allocator: std.mem.Allocator, list: *std.ArrayListUnmanaged([
     try list.append(allocator, try allocator.dupe(u8, val));
 }
 
+const ElfPtLoad = struct {
+    offset: u64,
+    vaddr: u64,
+    filesz: u64,
+};
+
+const MappedVaddr = struct {
+    off: usize,
+    seg_end: usize,
+};
+
+fn mapElfVaddrToFile(loads: []const ElfPtLoad, vaddr: u64, buf_len: usize) ?MappedVaddr {
+    for (loads) |seg| {
+        const seg_vend = std.math.add(u64, seg.vaddr, seg.filesz) catch std.math.maxInt(u64);
+        if (vaddr >= seg.vaddr and vaddr < seg_vend) {
+            const delta = vaddr - seg.vaddr;
+            const file_off = std.math.add(u64, seg.offset, delta) catch return null;
+            const seg_fend = std.math.add(u64, seg.offset, seg.filesz) catch return null;
+            if (file_off >= buf_len) return null;
+            return .{
+                .off = @intCast(file_off),
+                .seg_end = @intCast(@min(seg_fend, @as(u64, buf_len))),
+            };
+        }
+    }
+    return null;
+}
+
+fn parseVerneedTable(
+    allocator: std.mem.Allocator,
+    buf: []const u8,
+    vn_start: usize,
+    vn_end: usize,
+    max_entries: usize,
+    str_off: usize,
+    str_end: usize,
+    max_glibc: []const u8,
+    forbidden: *std.ArrayListUnmanaged([]u8),
+    gv_list: *std.ArrayListUnmanaged([]u8),
+) !void {
+    const str_size = if (str_end > str_off) str_end - str_off else 0;
+    var cur = vn_start;
+    for (0..max_entries) |_| {
+        if (cur +| 16 > vn_end) break;
+        const vn_cnt = @min(@as(usize, std.mem.readInt(u16, buf[cur + 2 ..][0..2], .little)), 4096);
+        const vn_file = std.mem.readInt(u32, buf[cur + 4 ..][0..4], .little);
+        const vn_aux = std.mem.readInt(u32, buf[cur + 8 ..][0..4], .little);
+        const vn_next = std.mem.readInt(u32, buf[cur + 12 ..][0..4], .little);
+        if (vn_file < str_size) {
+            const file_name = readCString(buf, str_off +| vn_file, str_end);
+            if (file_name.len > 0 and isForbiddenElfDep(file_name)) {
+                try appendUniqueStr(allocator, forbidden, file_name);
+            }
+        }
+        var ac = cur +| vn_aux;
+        for (0..vn_cnt) |_| {
+            if (ac +| 16 > vn_end) break;
+            const vna_name = std.mem.readInt(u32, buf[ac + 8 ..][0..4], .little);
+            const vna_next = std.mem.readInt(u32, buf[ac + 12 ..][0..4], .little);
+            if (vna_name < str_size) {
+                const ver = readCString(buf, str_off +| vna_name, str_end);
+                if (std.mem.eql(u8, ver, "GLIBC_PRIVATE")) {
+                    try appendUniqueStr(allocator, gv_list, ver);
+                } else if (std.mem.startsWith(u8, ver, "GLIBC_")) {
+                    if (compareGlibcVersions(ver, max_glibc) > 0) {
+                        try appendUniqueStr(allocator, gv_list, ver);
+                    }
+                }
+            }
+            if (vna_next == 0) break;
+            const next_ac = std.math.add(usize, ac, vna_next) catch break;
+            if (next_ac <= ac) break;
+            ac = next_ac;
+        }
+        if (vn_next == 0) break;
+        const next_cur = std.math.add(usize, cur, vn_next) catch break;
+        if (next_cur <= cur) break;
+        cur = next_cur;
+    }
+}
+
 /// Pure Zig ELF64 binary parser inspecting program headers (`PT_LOAD` 16 KB alignment,
-/// power-of-2, Android 15 `p_offset % 16KB == p_vaddr % 16KB` congruence, and segment bounds),
-/// `DT_NEEDED`, and `.gnu.version_r` (`SHT_GNU_verneed`) for forbidden dependencies
-/// and GLIBC version ceiling compliance.
+/// power-of-2, `p_offset % p_align == p_vaddr % p_align` congruence, and segment bounds),
+/// `PT_DYNAMIC` (works even when section headers are stripped), `SHT_DYNAMIC`, and
+/// `DT_VERNEED` / `SHT_GNU_VERNEED` for forbidden dependencies and GLIBC ceiling compliance.
 pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max_glibc: []const u8) !Elf64AuditInfo {
     var info = Elf64AuditInfo{ .allocator = allocator };
     if (buf.len < 64) return error.TruncatedElf;
@@ -409,7 +536,12 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
     const e_shentsize = std.mem.readInt(u16, buf[58..60], .little);
     const e_shnum = std.mem.readInt(u16, buf[60..62], .little);
 
-    // Inspect ELF64 program headers for PT_LOAD 16 KB (0x4000) page alignment (Android 15+ requirement).
+    var pt_loads: std.ArrayListUnmanaged(ElfPtLoad) = .empty;
+    defer pt_loads.deinit(allocator);
+    var pt_dyn_off: u64 = 0;
+    var pt_dyn_filesz: u64 = 0;
+
+    // Inspect ELF64 program headers for PT_LOAD 16 KB (0x4000) page alignment & PT_DYNAMIC.
     if (e_phnum > 0) {
         if (e_phoff == 0 or e_phentsize < 56 or e_phnum > 4096) {
             info.phdr_table_truncated = true;
@@ -435,7 +567,8 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
                             info.max_pt_load_align = p_align;
                         }
                         const is_pow2_16kb = p_align >= 0x4000 and (p_align & (p_align - 1)) == 0;
-                        const congruent_16kb = (p_offset % 0x4000) == (p_vaddr % 0x4000);
+                        const mod_align: u64 = if (p_align >= 0x4000) p_align else 0x4000;
+                        const congruent_16kb = (p_offset % mod_align) == (p_vaddr % mod_align);
                         const seg_end = std.math.add(u64, p_offset, p_filesz) catch std.math.maxInt(u64);
                         const bounds_ok = seg_end <= buf.len;
                         if (!is_pow2_16kb) {
@@ -450,7 +583,18 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
                             info.pt_load_bounds_ok = false;
                             all_16kb = false;
                         }
+                        try pt_loads.append(allocator, .{ .offset = p_offset, .vaddr = p_vaddr, .filesz = p_filesz });
                         info.pt_load_count += 1;
+                    } else if (p_type == 2) { // PT_DYNAMIC
+                        const p_offset = std.mem.readInt(u64, buf[off + 8 ..][0..8], .little);
+                        const p_filesz = std.mem.readInt(u64, buf[off + 32 ..][0..8], .little);
+                        info.has_pt_dynamic = true;
+                        pt_dyn_off = p_offset;
+                        pt_dyn_filesz = p_filesz;
+                        const dyn_seg_end = std.math.add(u64, p_offset, p_filesz) catch std.math.maxInt(u64);
+                        if (dyn_seg_end > buf.len) {
+                            info.dynamic_table_malformed = true;
+                        }
                     }
                 }
                 info.all_pt_load_16kb_aligned = (info.pt_load_count > 0 and all_16kb);
@@ -461,21 +605,29 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
     const Sec = struct { sh_type: u32, off: usize, size: usize, link: u32, sh_info: u32 };
     var secs: std.ArrayListUnmanaged(Sec) = .empty;
     defer secs.deinit(allocator);
-    if (e_shoff > 0 and e_shentsize >= 64 and e_shnum > 0) {
-        const cap_shnum = @min(@as(usize, e_shnum), 4096);
-        for (0..cap_shnum) |i| {
-            const off_u64 = e_shoff +| (@as(u64, i) *| @as(u64, e_shentsize));
-            if (off_u64 > buf.len or off_u64 +| 64 > buf.len) break;
-            const off: usize = @intCast(off_u64);
-            const raw_off = std.mem.readInt(u64, buf[off + 24 ..][0..8], .little);
-            const raw_size = std.mem.readInt(u64, buf[off + 32 ..][0..8], .little);
-            try secs.append(allocator, .{
-                .sh_type = std.mem.readInt(u32, buf[off + 4 ..][0..4], .little),
-                .off = @intCast(@min(raw_off, @as(u64, buf.len))),
-                .size = @intCast(@min(raw_size, @as(u64, buf.len))),
-                .link = std.mem.readInt(u32, buf[off + 40 ..][0..4], .little),
-                .sh_info = std.mem.readInt(u32, buf[off + 44 ..][0..4], .little),
-            });
+    if (e_shnum > 0) {
+        if (e_shoff == 0 or e_shentsize < 64 or e_shnum > 4096) {
+            info.shdr_table_truncated = true;
+        } else {
+            const sh_bytes = std.math.mul(u64, @as(u64, e_shnum), @as(u64, e_shentsize)) catch std.math.maxInt(u64);
+            const sh_end = std.math.add(u64, e_shoff, sh_bytes) catch std.math.maxInt(u64);
+            if (sh_end > buf.len) {
+                info.shdr_table_truncated = true;
+            } else {
+                const cap_shnum = @min(@as(usize, e_shnum), 4096);
+                for (0..cap_shnum) |i| {
+                    const off: usize = @intCast(e_shoff + (@as(u64, i) * @as(u64, e_shentsize)));
+                    const raw_off = std.mem.readInt(u64, buf[off + 24 ..][0..8], .little);
+                    const raw_size = std.mem.readInt(u64, buf[off + 32 ..][0..8], .little);
+                    try secs.append(allocator, .{
+                        .sh_type = std.mem.readInt(u32, buf[off + 4 ..][0..4], .little),
+                        .off = @intCast(@min(raw_off, @as(u64, buf.len))),
+                        .size = @intCast(@min(raw_size, @as(u64, buf.len))),
+                        .link = std.mem.readInt(u32, buf[off + 40 ..][0..4], .little),
+                        .sh_info = std.mem.readInt(u32, buf[off + 44 ..][0..4], .little),
+                    });
+                }
+            }
         }
     }
 
@@ -491,6 +643,85 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
         gv_list.deinit(allocator);
     }
 
+    // 1. Parse PT_DYNAMIC directly (immune to stripped section headers where e_shoff=0, e_shnum=0).
+    if (info.has_pt_dynamic and !info.dynamic_table_malformed) {
+        var dyn_needed_offs: std.ArrayListUnmanaged(u64) = .empty;
+        defer dyn_needed_offs.deinit(allocator);
+        var strtab_vaddr: ?u64 = null;
+        var strsz: ?u64 = null;
+        var verneed_vaddr: ?u64 = null;
+        var verneed_num: u64 = 0;
+
+        const dyn_start: usize = @intCast(pt_dyn_off);
+        const dyn_end: usize = @intCast(pt_dyn_off + pt_dyn_filesz);
+        var p = dyn_start;
+        while (p +| 16 <= dyn_end) : (p += 16) {
+            const d_tag = std.mem.readInt(i64, buf[p..][0..8], .little);
+            const d_val = std.mem.readInt(u64, buf[p + 8 ..][0..8], .little);
+            if (d_tag == 0) break; // DT_NULL
+            switch (d_tag) {
+                1 => try dyn_needed_offs.append(allocator, d_val), // DT_NEEDED
+                5 => strtab_vaddr = d_val, // DT_STRTAB
+                10 => strsz = d_val, // DT_STRSZ
+                0x6ffffffe => verneed_vaddr = d_val, // DT_VERNEED
+                0x6fffffff => verneed_num = d_val, // DT_VERNEEDNUM
+                else => {},
+            }
+        }
+
+        if (dyn_needed_offs.items.len > 0 or verneed_vaddr != null) {
+            if (strtab_vaddr) |sva| {
+                if (mapElfVaddrToFile(pt_loads.items, sva, buf.len)) |str_map| {
+                    const str_end: usize = if (strsz) |ssz|
+                        @min(buf.len, str_map.off +| @as(usize, @intCast(@min(ssz, @as(u64, buf.len)))))
+                    else
+                        str_map.seg_end;
+                    const str_size: u64 = if (str_end > str_map.off) @as(u64, str_end - str_map.off) else 0;
+                    for (dyn_needed_offs.items) |noff| {
+                        if (noff >= str_size) {
+                            info.dynamic_table_malformed = true;
+                            continue;
+                        }
+                        const lib = readCString(buf, str_map.off +| @as(usize, @intCast(noff)), str_end);
+                        if (lib.len > 0) {
+                            try appendUniqueStr(allocator, &needed, lib);
+                            if (std.mem.eql(u8, lib, "liblog.so") or std.mem.eql(u8, lib, "libandroid.so") or std.mem.eql(u8, lib, "libc.so")) {
+                                info.is_android = true;
+                            }
+                            if (isForbiddenElfDep(lib)) {
+                                try appendUniqueStr(allocator, &forbidden, lib);
+                            }
+                        }
+                    }
+                    if (verneed_vaddr) |vva| {
+                        if (mapElfVaddrToFile(pt_loads.items, vva, buf.len)) |vn_map| {
+                            const max_entries: usize = if (verneed_num > 0) @intCast(@min(verneed_num, 4096)) else 4096;
+                            try parseVerneedTable(
+                                allocator,
+                                buf,
+                                vn_map.off,
+                                vn_map.seg_end,
+                                max_entries,
+                                str_map.off,
+                                str_end,
+                                max_glibc,
+                                &forbidden,
+                                &gv_list,
+                            );
+                        } else {
+                            info.dynamic_table_malformed = true;
+                        }
+                    }
+                } else {
+                    info.dynamic_table_malformed = true;
+                }
+            } else {
+                info.dynamic_table_malformed = true;
+            }
+        }
+    }
+
+    // 2. Also inspect section headers (SHT_DYNAMIC / SHT_GNU_VERNEED) when present.
     for (secs.items) |sec| {
         if (sec.sh_type == 6 and sec.link < secs.items.len) { // SHT_DYNAMIC
             const str = secs.items[sec.link];
@@ -518,45 +749,19 @@ pub fn inspectElf64BytesAlloc(allocator: std.mem.Allocator, buf: []const u8, max
             const str = secs.items[sec.link];
             const str_end = @min(buf.len, str.off +| str.size);
             const vn_end = @min(buf.len, sec.off +| sec.size);
-            var cur = sec.off;
             const max_entries: usize = if (sec.sh_info > 0) @min(@as(usize, sec.sh_info), 4096) else 4096;
-            for (0..max_entries) |_| {
-                if (cur +| 16 > vn_end) break;
-                const vn_cnt = @min(@as(usize, std.mem.readInt(u16, buf[cur + 2 ..][0..2], .little)), 4096);
-                const vn_file = std.mem.readInt(u32, buf[cur + 4 ..][0..4], .little);
-                const vn_aux = std.mem.readInt(u32, buf[cur + 8 ..][0..4], .little);
-                const vn_next = std.mem.readInt(u32, buf[cur + 12 ..][0..4], .little);
-                if (vn_file < str.size) {
-                    const file_name = readCString(buf, str.off +| vn_file, str_end);
-                    if (file_name.len > 0 and isForbiddenElfDep(file_name)) {
-                        try appendUniqueStr(allocator, &forbidden, file_name);
-                    }
-                }
-                var ac = cur +| vn_aux;
-                for (0..vn_cnt) |_| {
-                    if (ac +| 16 > vn_end) break;
-                    const vna_name = std.mem.readInt(u32, buf[ac + 8 ..][0..4], .little);
-                    const vna_next = std.mem.readInt(u32, buf[ac + 12 ..][0..4], .little);
-                    if (vna_name < str.size) {
-                        const ver = readCString(buf, str.off +| vna_name, str_end);
-                        if (std.mem.eql(u8, ver, "GLIBC_PRIVATE")) {
-                            try appendUniqueStr(allocator, &gv_list, ver);
-                        } else if (std.mem.startsWith(u8, ver, "GLIBC_")) {
-                            if (compareGlibcVersions(ver, max_glibc) > 0) {
-                                try appendUniqueStr(allocator, &gv_list, ver);
-                            }
-                        }
-                    }
-                    if (vna_next == 0) break;
-                    const next_ac = std.math.add(usize, ac, vna_next) catch break;
-                    if (next_ac <= ac) break;
-                    ac = next_ac;
-                }
-                if (vn_next == 0) break;
-                const next_cur = std.math.add(usize, cur, vn_next) catch break;
-                if (next_cur <= cur) break;
-                cur = next_cur;
-            }
+            try parseVerneedTable(
+                allocator,
+                buf,
+                sec.off,
+                vn_end,
+                max_entries,
+                str.off,
+                str_end,
+                max_glibc,
+                &forbidden,
+                &gv_list,
+            );
         }
     }
 
@@ -906,6 +1111,15 @@ fn auditBinaryIsolation(
         if (elf.phdr_table_truncated) {
             try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: truncated/malformed ELF64 program header table", .{bin_path}));
         }
+        if (elf.shdr_table_truncated) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: truncated/malformed ELF64 section header table", .{bin_path}));
+        }
+        if (elf.dynamic_table_malformed) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: malformed/unmappable ELF64 PT_DYNAMIC metadata", .{bin_path}));
+        }
+        if (!elf.pt_load_bounds_ok) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: ELF64 PT_LOAD segment extends beyond file bounds", .{bin_path}));
+        }
         if (expect_macho_platform) |exp_str| {
             try violations.append(allocator, try std.fmt.allocPrint(allocator, "{s}: --expect-macho-platform '{s}' requires Mach-O 64 binary but got ELF64", .{ bin_path, exp_str }));
         }
@@ -1074,15 +1288,34 @@ fn auditAotToolchainDir(
     var walker = try dir.walk(allocator);
     defer walker.deinit();
     while (try walker.next(io)) |entry| {
-        if (entry.kind != .file) continue;
+        if (entry.kind == .directory) continue;
+        const base = entry.basename;
+        if (entry.kind == .sym_link) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "aot-toolchain symlink violation: forbidden symlink '{s}'", .{entry.path}));
+            if (isForbiddenNodeArtifact(base, entry.path)) {
+                sdk_res.node_binaries += 1;
+            }
+            if (endsWithAsciiIgnoreCase(base, ".mjs") or endsWithAsciiIgnoreCase(base, ".cjs")) {
+                sdk_res.mjs_scripts += 1;
+            }
+            continue;
+        }
+        if (entry.kind != .file) {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "aot-toolchain layout violation: forbidden non-regular entry '{s}' ({s})", .{ entry.path, @tagName(entry.kind) }));
+            continue;
+        }
         sdk_res.aot_toolchain_files += 1;
         const full = try std.fs.path.join(allocator, &.{ abs_tc, entry.path });
         defer allocator.free(full);
         if (std.Io.Dir.cwd().statFile(io, full, .{})) |st| {
             sdk_res.aot_toolchain_bytes += st.size;
-        } else |_| {}
+            if (st.nlink > 1) {
+                try violations.append(allocator, try std.fmt.allocPrint(allocator, "aot-toolchain hardlink violation: forbidden hardlink '{s}' (nlink={d})", .{ entry.path, st.nlink }));
+            }
+        } else |err| {
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "aot-toolchain layout violation: failed to stat '{s}' ({s})", .{ entry.path, @errorName(err) }));
+        }
 
-        const base = entry.basename;
         if (std.mem.eql(u8, base, "lld-link.exe") or std.mem.eql(u8, base, "lld-link") or
             std.mem.eql(u8, base, "ld.lld") or std.mem.eql(u8, base, "ld.lld.exe") or
             std.mem.eql(u8, base, "ld64.lld"))
@@ -1094,9 +1327,9 @@ fn auditAotToolchainDir(
             sdk_res.node_binaries += 1;
             try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation (aot-toolchain): forbidden Node artifact '{s}'", .{entry.path}));
         }
-        if (std.mem.endsWith(u8, base, ".mjs")) {
+        if (endsWithAsciiIgnoreCase(base, ".mjs") or endsWithAsciiIgnoreCase(base, ".cjs")) {
             sdk_res.mjs_scripts += 1;
-            try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation (aot-toolchain): forbidden product .mjs script '{s}'", .{entry.path}));
+            try violations.append(allocator, try std.fmt.allocPrint(allocator, "zero-node violation (aot-toolchain): forbidden product JS module '{s}'", .{entry.path}));
         }
     }
     if (!has_linker) {
@@ -1164,15 +1397,34 @@ pub fn runAuditCommand(
                 var walker = try dir.walk(allocator);
                 defer walker.deinit();
                 while (try walker.next(io)) |entry| {
-                    if (entry.kind != .file) continue;
+                    if (entry.kind == .directory) continue;
+                    const base = entry.basename;
+                    if (entry.kind == .sym_link) {
+                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk symlink violation: forbidden symlink '{s}'", .{entry.path}));
+                        if (isForbiddenNodeArtifact(base, entry.path)) {
+                            sdk_res.node_binaries += 1;
+                        }
+                        if (endsWithAsciiIgnoreCase(base, ".mjs") or endsWithAsciiIgnoreCase(base, ".cjs")) {
+                            sdk_res.mjs_scripts += 1;
+                        }
+                        continue;
+                    }
+                    if (entry.kind != .file) {
+                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk layout violation: forbidden non-regular entry '{s}' ({s})", .{ entry.path, @tagName(entry.kind) }));
+                        continue;
+                    }
                     sdk_res.total_files += 1;
                     const full = try std.fs.path.join(allocator, &.{ abs_sd, entry.path });
                     defer allocator.free(full);
                     if (std.Io.Dir.cwd().statFile(io, full, .{})) |st| {
                         sdk_res.total_bytes += st.size;
-                    } else |_| {}
+                        if (st.nlink > 1) {
+                            try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk hardlink violation: forbidden hardlink '{s}' (nlink={d})", .{ entry.path, st.nlink }));
+                        }
+                    } else |err| {
+                        try violations.append(allocator, try std.fmt.allocPrint(allocator, "sdk layout violation: failed to stat '{s}' ({s})", .{ entry.path, @errorName(err) }));
+                    }
 
-                    const base = entry.basename;
                     if (std.mem.eql(u8, base, "tsfgc.exe") or std.mem.eql(u8, base, "tsfgc")) has_tsfgc = true;
                     if (std.mem.eql(u8, base, "tsfg-frontend.exe") or std.mem.eql(u8, base, "tsfg-frontend")) has_frontend = true;
                     if (std.mem.eql(u8, base, "tsfg_core_ir.dll") or std.mem.eql(u8, base, "libtsfg_core_ir.so") or std.mem.eql(u8, base, "libtsfg_core_ir.dylib")) has_core_ir = true;

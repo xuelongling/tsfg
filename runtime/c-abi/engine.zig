@@ -193,6 +193,7 @@ pub const AotExecState = struct {
 
     pub fn recordDiagnosticTrap(self: *AotExecState, code: i32, fn_name: []const u8, message: []const u8) void {
         if (code == TRAP_NONE) return;
+        self.trap_code = code;
         self.has_last_trap = true;
         self.last_trap_code = code;
         self.last_trap_pc = 0;
@@ -202,6 +203,10 @@ pub const AotExecState = struct {
         _ = copyCStrBuf(&self.last_trap_fn_buf, fn_name);
         self.last_trap_file_buf[0] = 0;
         _ = copyCStrBuf(&self.last_trap_msg_buf, message);
+        if (comptime platform.IS_WASM) {
+            const msg = std.mem.sliceTo(&self.last_trap_msg_buf, 0);
+            web_host.onTrap(code, msg);
+        }
     }
 
     pub fn setTrap(self: *AotExecState, code: i32) void {

@@ -12,6 +12,7 @@ import {
   contractSetId,
   effectHash,
   reflectionDigest,
+  resolveTargetDescriptor,
   sealEnvelope,
   sha256,
   verifyEnvelope,
@@ -302,7 +303,9 @@ export function emitNativePatch(spec) {
           ? 'darwin_arm64_c'
           : tgtName === 'linux-aarch64-gnu' || tgtName === 'linux-aarch64-musl' || tgtName === 'android-arm64' || isElfArm64Triple
             ? 'aapcs64_c'
-            : 'win64_c';
+            : tgtName === 'linux-x86_64-gnu' || tgtTriple === 'x86_64-unknown-linux-gnu'
+              ? 'sysv_c'
+              : 'win64_c';
     const abiCallConv = f.abiCallConv ?? defaultCc;
     if (!VALID_CALLING_CONVENTIONS.has(abiCallConv)) {
       throw new TypeError(`r04-patch-call-conv: invalid abiCallConv ${abiCallConv}`);
@@ -350,6 +353,12 @@ function isValidNativePatchFormatForTarget(targetName, fmt) {
   if (targetName === 'wasm32-web') {
     return fmt === 'wasm-dylink' || fmt === 'wasm-module';
   }
+  if (targetName === 'windows-x86_64-msvc') {
+    return fmt === 'coff-dll' || fmt === 'coff-obj';
+  }
+  if (targetName === 'linux-x86_64-gnu') {
+    return fmt === 'elf-so' || fmt === 'elf-static-obj';
+  }
   if (targetName === 'ios-arm64' || targetName === 'ios-arm64-sim') {
     return fmt === 'macho-static-obj';
   }
@@ -359,12 +368,18 @@ function isValidNativePatchFormatForTarget(targetName, fmt) {
   if (targetName === 'linux-aarch64-gnu' || targetName === 'linux-aarch64-musl' || targetName === 'android-arm64') {
     return fmt === 'elf-so' || fmt === 'elf-static-obj';
   }
-  return !WASM_ARTIFACT_FORMATS.has(fmt);
+  return false;
 }
 
 function isValidNativePatchCallConvForTarget(targetName, cc) {
   if (targetName === 'wasm32-web') {
     return cc === 'wasm32_c';
+  }
+  if (targetName === 'windows-x86_64-msvc') {
+    return cc === 'win64_c';
+  }
+  if (targetName === 'linux-x86_64-gnu') {
+    return cc === 'sysv_c';
   }
   if (targetName === 'linux-aarch64-gnu' || targetName === 'linux-aarch64-musl' || targetName === 'android-arm64') {
     return cc === 'aapcs64_c';
@@ -372,7 +387,30 @@ function isValidNativePatchCallConvForTarget(targetName, cc) {
   if (targetName === 'macos-arm64' || targetName === 'ios-arm64' || targetName === 'ios-arm64-sim') {
     return cc === 'darwin_arm64_c';
   }
-  return cc === 'win64_c' || cc === 'sysv_c';
+  return false;
+}
+
+function validateNativePatchTarget(targetObj) {
+  if (!targetObj || typeof targetObj.target !== 'string' || typeof targetObj.triple !== 'string') {
+    throw new TypeError('r04-patch-target: missing target descriptor');
+  }
+  let expected;
+  try {
+    expected = resolveTargetDescriptor(targetObj.target);
+  } catch {
+    throw new TypeError(`r04-patch-target: unsupported target '${targetObj.target}'`);
+  }
+  if (
+    targetObj.target !== expected.target ||
+    targetObj.triple !== expected.triple ||
+    targetObj.llvmDataLayout !== expected.llvmDataLayout ||
+    targetObj.pointerBits !== expected.pointerBits
+  ) {
+    throw new TypeError(
+      `r04-patch-target: target descriptor mismatch for ${targetObj.target} (triple=${targetObj.triple}, pointerBits=${targetObj.pointerBits})`,
+    );
+  }
+  return expected;
 }
 
 export function validateNativePatch(bytes, liveState = null) {
@@ -387,17 +425,8 @@ export function validateNativePatch(bytes, liveState = null) {
     throw new TypeError('r04-patch-artifact: invalid artifact metadata');
   }
   const targetObj = payload.target;
-  if (!targetObj || typeof targetObj.target !== 'string' || typeof targetObj.triple !== 'string') {
-    throw new TypeError('r04-patch-target: missing target descriptor');
-  }
+  validateNativePatchTarget(targetObj);
   const isWasmTarget = targetObj.target === 'wasm32-web';
-  if (isWasmTarget) {
-    if (targetObj.pointerBits !== 32 || !targetObj.triple.startsWith('wasm32')) {
-      throw new TypeError(`r04-patch-target: invalid wasm32-web target descriptor (${targetObj.triple}, ${targetObj.pointerBits})`);
-    }
-  } else if (targetObj.triple.startsWith('wasm32') || targetObj.pointerBits === 32) {
-    throw new TypeError(`r04-patch-target: non-wasm target ${targetObj.target} has 32-bit/wasm32 metadata`);
-  }
   if (!isValidNativePatchFormatForTarget(targetObj.target, payload.artifact.format)) {
     throw new TypeError(
       `r04-patch-target-format-mismatch: artifact format ${payload.artifact.format} is not valid for target ${targetObj.target}`,

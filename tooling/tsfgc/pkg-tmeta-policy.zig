@@ -4,6 +4,7 @@
 const std = @import("std");
 const rt = @import("tsfg_runtime");
 const ju = @import("json-util.zig");
+const pkg_mod = @import("pkg-manager.zig");
 
 pub const EffectPolicy = struct {
     entry: []u8,
@@ -860,7 +861,9 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreAlloc(
     project_name: []const u8,
     abi_hash: []const u8,
     core_tmeta_bytes: []const u8,
+    target: []const u8,
 ) ![]u8 {
+    const abi_spec = try pkg_mod.resolveTargetAbiSpec(target);
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -969,8 +972,8 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreAlloc(
 
     const core_json = try std.fmt.allocPrint(
         a,
-        "{{\"abiHash\":\"{s}\",\"components\":{s},\"functions\":[],\"queries\":{s},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
-        .{ abi_hash, comp_json.items, queries_json.items, rt.r04_identity.WINDOWS_X64_DATALAYOUT, rt.r04_identity.TARGET_NAME, rt.r04_identity.TARGET_TRIPLE, types_json.items },
+        "{{\"abiHash\":\"{s}\",\"components\":{s},\"functions\":[],\"queries\":{s},\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
+        .{ abi_hash, comp_json.items, queries_json.items, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
     );
     const refl = rt.r04_identity.reflectionDigestFromCanonical(core_json);
     const input_id = rt.r04_identity.sha256Parts(&.{ "input:", project_name });
@@ -978,8 +981,8 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreAlloc(
     var pay: std.ArrayListUnmanaged(u8) = .empty;
     try pay.print(
         a,
-        "{{\"abiHash\":\"{s}\",\"components\":{s},\"contractSetId\":\"{s}\",\"functions\":[],\"inputIdentity\":\"{s}\",\"queries\":{s},\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
-        .{ abi_hash, comp_json.items, rt.r04_identity.CURRENT_CONTRACT_SET_ID, input_id, queries_json.items, refl, rt.r04_identity.WINDOWS_X64_DATALAYOUT, rt.r04_identity.TARGET_NAME, rt.r04_identity.TARGET_TRIPLE, types_json.items },
+        "{{\"abiHash\":\"{s}\",\"components\":{s},\"contractSetId\":\"{s}\",\"functions\":[],\"inputIdentity\":\"{s}\",\"queries\":{s},\"reflectionDigest\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":{s}}}",
+        .{ abi_hash, comp_json.items, rt.r04_identity.CURRENT_CONTRACT_SET_ID, input_id, queries_json.items, refl, abi_spec.llvm_data_layout, abi_spec.pointer_bits, abi_spec.target, abi_spec.triple, types_json.items },
     );
 
     const p_hash = rt.r04_identity.payloadHash("tsfg.tmeta", "1", pay.items);
@@ -1004,12 +1007,25 @@ test "S6 pkg-tmeta-policy preserves complete component/struct types, validates l
         \\{"components":[{"id":"type:/src/a.ts:Transform","componentId":"type:/src/a.ts:Transform","name":"Transform","kind":"component","isComponent":true,"align":4,"size":8,"stride":8,"fields":[{"name":"x","type":"i32","offset":0,"size":4,"align":4,"fieldIndex":0},{"name":"y","type":"f32","offset":4,"size":4,"align":4,"fieldIndex":1}]}],"ecsSystems":[]}
     ;
 
-    const env_v1 = try buildCanonicalTmetaEnvelopeFromCoreAlloc(alloc, "s6_demo", abi_hash, core_v1);
+    const env_v1 = try buildCanonicalTmetaEnvelopeFromCoreAlloc(alloc, "s6_demo", abi_hash, core_v1, rt.r04_identity.TARGET_NAME);
     defer alloc.free(env_v1);
-    const env_v2 = try buildCanonicalTmetaEnvelopeFromCoreAlloc(alloc, "s6_demo", abi_hash, core_v2);
+    const env_v2 = try buildCanonicalTmetaEnvelopeFromCoreAlloc(alloc, "s6_demo", abi_hash, core_v2, rt.r04_identity.TARGET_NAME);
     defer alloc.free(env_v2);
-    const env_bad = try buildCanonicalTmetaEnvelopeFromCoreAlloc(alloc, "s6_demo", abi_hash, core_bad);
+    const env_bad = try buildCanonicalTmetaEnvelopeFromCoreAlloc(alloc, "s6_demo", abi_hash, core_bad, rt.r04_identity.TARGET_NAME);
     defer alloc.free(env_bad);
+
+    // Non-Windows targets emit their actual target descriptor (including 32-bit pointerBits for wasm32-web)
+    const env_mac = try buildCanonicalTmetaEnvelopeFromCoreAlloc(alloc, "s6_demo", abi_hash, core_v1, "macos-arm64");
+    defer alloc.free(env_mac);
+    try rt.r04_protocols.validateTmetaEnvelope(alloc, env_mac, abi_hash);
+    try std.testing.expect(std.mem.indexOf(u8, env_mac, "aarch64-apple-macosx13.0.0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_mac, "windows-x86_64-msvc") == null);
+
+    const env_wasm = try buildCanonicalTmetaEnvelopeFromCoreAlloc(alloc, "s6_demo", abi_hash, core_v1, "wasm32-web");
+    defer alloc.free(env_wasm);
+    try rt.r04_protocols.validateTmetaEnvelope(alloc, env_wasm, abi_hash);
+    try std.testing.expect(std.mem.indexOf(u8, env_wasm, "wasm32-unknown-unknown") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_wasm, "\\\"pointerBits\\\":32") != null);
 
     try rt.r04_protocols.validateTmetaEnvelope(alloc, env_v1, abi_hash);
     try rt.r04_protocols.validateTmetaEnvelope(alloc, env_v2, abi_hash);

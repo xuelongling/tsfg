@@ -734,6 +734,21 @@ pub fn loadWorkspaceTargetsAlloc(
         }
     }
 
+    const norm_target = aot_mod.normalizeTarget(opts.target);
+    for (targets.items) |*t| {
+        const eff_mode = aot_mod.effectiveAotMode(norm_target, t.aot_mode);
+        if (t.emit_aot and args_mod.isIosTarget(norm_target) and !args_mod.isModeAllowedForTarget(norm_target, eff_mode)) {
+            const em = try std.fmt.allocPrint(
+                allocator,
+                "tsfgc build: App Store compliance violation: workspace target '{s}' forbids --mode '{s}' for --target '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
+                .{ t.name, eff_mode, norm_target },
+            );
+            defer allocator.free(em);
+            try ju.writeStderr(io, em);
+            return error.IosDynamicCodeForbidden;
+        }
+    }
+
     // Reject duplicate resolved static-obj slugs across targets within a workspace build.
     var seen_slugs = std.StringHashMapUnmanaged([]const u8).empty;
     defer {
@@ -742,7 +757,7 @@ pub fn loadWorkspaceTargetsAlloc(
         seen_slugs.deinit(allocator);
     }
     for (targets.items) |*t| {
-        const is_static_obj = t.emit_aot and std.mem.eql(u8, aot_mod.effectiveAotMode(opts.target, t.aot_mode), "static-obj");
+        const is_static_obj = t.emit_aot and std.mem.eql(u8, aot_mod.effectiveAotMode(norm_target, t.aot_mode), "static-obj");
         if (!is_static_obj) continue;
         const resolved_slug = if (t.static_module) |sm|
             try allocator.dupe(u8, sm)

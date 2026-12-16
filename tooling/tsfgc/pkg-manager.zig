@@ -333,8 +333,17 @@ pub const TargetAbiSpec = struct {
     llvm_data_layout: []const u8,
 };
 
-pub fn resolveTargetAbiSpec(target: []const u8) TargetAbiSpec {
-    const norm = args_mod.normalizeTargetName(target) orelse target;
+pub fn resolveTargetAbiSpec(target: []const u8) error{UnsupportedTarget}!TargetAbiSpec {
+    const norm = args_mod.normalizeTargetName(target) orelse return error.UnsupportedTarget;
+    if (std.mem.eql(u8, norm, "windows-x86_64-msvc")) {
+        return .{
+            .target = rt.r04_identity.TARGET_NAME,
+            .triple = rt.r04_identity.TARGET_TRIPLE,
+            .calling_convention = "win64_c",
+            .pointer_bits = 64,
+            .llvm_data_layout = rt.r04_identity.WINDOWS_X64_DATALAYOUT,
+        };
+    }
     if (std.mem.eql(u8, norm, "wasm32-web")) {
         return .{
             .target = "wasm32-web",
@@ -357,6 +366,24 @@ pub fn resolveTargetAbiSpec(target: []const u8) TargetAbiSpec {
         return .{
             .target = "linux-aarch64-gnu",
             .triple = "aarch64-unknown-linux-gnu",
+            .calling_convention = "aapcs64_c",
+            .pointer_bits = 64,
+            .llvm_data_layout = AARCH64_ELF_DATALAYOUT,
+        };
+    }
+    if (std.mem.eql(u8, norm, "linux-aarch64-musl")) {
+        return .{
+            .target = "linux-aarch64-musl",
+            .triple = "aarch64-unknown-linux-musl",
+            .calling_convention = "aapcs64_c",
+            .pointer_bits = 64,
+            .llvm_data_layout = AARCH64_ELF_DATALAYOUT,
+        };
+    }
+    if (std.mem.eql(u8, norm, "ohos-arm64")) {
+        return .{
+            .target = "ohos-arm64",
+            .triple = "aarch64-linux-ohos",
             .calling_convention = "aapcs64_c",
             .pointer_bits = 64,
             .llvm_data_layout = AARCH64_ELF_DATALAYOUT,
@@ -398,13 +425,7 @@ pub fn resolveTargetAbiSpec(target: []const u8) TargetAbiSpec {
             .llvm_data_layout = AARCH64_DARWIN_DATALAYOUT,
         };
     }
-    return .{
-        .target = rt.r04_identity.TARGET_NAME,
-        .triple = rt.r04_identity.TARGET_TRIPLE,
-        .calling_convention = "win64_c",
-        .pointer_bits = 64,
-        .llvm_data_layout = rt.r04_identity.WINDOWS_X64_DATALAYOUT,
-    };
+    return error.UnsupportedTarget;
 }
 
 pub fn sealTpkgFullAlloc(
@@ -456,7 +477,7 @@ pub fn sealTpkgForTargetAlloc(
     execution_tier: ExecutionTier,
     target: []const u8,
 ) !SealedTpkg {
-    const abi_spec = resolveTargetAbiSpec(target);
+    const abi_spec = try resolveTargetAbiSpec(target);
     const abi_b64 = try ju.base64EncodeAlloc(allocator, abi_bytes);
     defer allocator.free(abi_b64);
     const tmeta_b64 = try ju.base64EncodeAlloc(allocator, tmeta_bytes);
@@ -568,7 +589,7 @@ pub fn buildCanonicalAbiEnvelopeForTargetAlloc(
     project_name: []const u8,
     target: []const u8,
 ) !CanonicalAbiEnvelope {
-    const abi_spec = resolveTargetAbiSpec(target);
+    const abi_spec = try resolveTargetAbiSpec(target);
     const core_json = try std.fmt.allocPrint(
         allocator,
         "{{\"callingConvention\":\"{s}\",\"functions\":[],\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":{d},\"target\":\"{s}\",\"triple\":\"{s}\"}},\"types\":[]}}",
@@ -1153,6 +1174,7 @@ pub fn runPkgCommand(
         .build, .pack => {
             return runBuildCommand(allocator, io, sdk, .{
                 .project_dir = opts.target,
+                .target = opts.build_target,
                 .out_dir = opts.out_path,
                 .clean = opts.clean,
             });

@@ -3,6 +3,7 @@
 //! Strictly zero hardcoded drive letters or machine-specific paths in production code.
 const std = @import("std");
 const rt = @import("tsfg_runtime");
+const args_mod = @import("args.zig");
 const ju = @import("json-util.zig");
 
 pub const IS_WINDOWS = rt.platform.IS_WINDOWS;
@@ -208,25 +209,29 @@ pub const SdkPaths = struct {
         return self.allocator.dupe(u8, name);
     }
 
-    fn targetRuntimeMatrixSlug(target_name: []const u8, web_threading: ?[]const u8) []const u8 {
-        if (std.mem.eql(u8, target_name, "wasm32-web")) {
+    pub fn targetRuntimeMatrixSlug(target_name: []const u8, web_threading: ?[]const u8) []const u8 {
+        const norm = args_mod.normalizeTargetName(target_name) orelse target_name;
+        if (std.mem.eql(u8, norm, "wasm32-web")) {
             const is_shared_web = if (web_threading) |wt| std.mem.eql(u8, wt, "shared") else false;
             return if (is_shared_web) "wasm32-web-shared" else "wasm32-web-single";
         }
-        if (std.mem.eql(u8, target_name, "linux-x86_64-gnu") or std.mem.eql(u8, target_name, "linux-x64")) return "linux-x64";
-        if (std.mem.eql(u8, target_name, "linux-aarch64-gnu") or std.mem.eql(u8, target_name, "linux-arm64")) return "linux-arm64";
-        if (std.mem.eql(u8, target_name, "macos-arm64") or std.mem.eql(u8, target_name, "aarch64-apple-darwin")) return "macos-arm64";
-        if (std.mem.eql(u8, target_name, "android-arm64") or std.mem.eql(u8, target_name, "aarch64-linux-android")) return "android-arm64";
-        if (std.mem.eql(u8, target_name, "ios-arm64") or std.mem.eql(u8, target_name, "aarch64-apple-ios")) return "ios-arm64";
-        if (std.mem.eql(u8, target_name, "ios-arm64-sim") or std.mem.eql(u8, target_name, "aarch64-apple-ios-simulator")) return "ios-arm64-sim";
-        if (std.mem.eql(u8, target_name, "windows-x86_64-msvc")) return "windows-x64";
-        return target_name;
+        if (std.mem.eql(u8, norm, "linux-x86_64-gnu")) return "linux-x64";
+        if (std.mem.eql(u8, norm, "linux-aarch64-gnu")) return "linux-arm64";
+        if (std.mem.eql(u8, norm, "linux-aarch64-musl")) return "linux-arm64-musl";
+        if (std.mem.eql(u8, norm, "ohos-arm64")) return "ohos-arm64";
+        if (std.mem.eql(u8, norm, "macos-arm64")) return "macos-arm64";
+        if (std.mem.eql(u8, norm, "android-arm64")) return "android-arm64";
+        if (std.mem.eql(u8, norm, "ios-arm64")) return "ios-arm64";
+        if (std.mem.eql(u8, norm, "ios-arm64-sim")) return "ios-arm64-sim";
+        if (std.mem.eql(u8, norm, "windows-x86_64-msvc")) return "windows-x64";
+        return norm;
     }
 
     pub fn resolveRuntimeStaticLibAlloc(self: *const SdkPaths, target_name: []const u8, web_threading: ?[]const u8) !?[]u8 {
         var env_buf: [1024]u8 = undefined;
-        const slug = targetRuntimeMatrixSlug(target_name, web_threading);
-        if (std.mem.eql(u8, target_name, "wasm32-web")) {
+        const norm_target = args_mod.normalizeTargetName(target_name) orelse target_name;
+        const slug = targetRuntimeMatrixSlug(norm_target, web_threading);
+        if (std.mem.eql(u8, norm_target, "wasm32-web")) {
             const is_shared_web = if (web_threading) |wt| std.mem.eql(u8, wt, "shared") else false;
             const variant_env = if (is_shared_web) "TSFG_WASM_SHARED_RUNTIME_LIB" else "TSFG_WASM_SINGLE_RUNTIME_LIB";
             if (rt.platform.getEnvBuf(variant_env, &env_buf)) |v| {
@@ -262,12 +267,16 @@ pub const SdkPaths = struct {
             return null;
         }
 
-        const is_windows_target = std.mem.eql(u8, target_name, "windows-x86_64-msvc");
+        const is_windows_target = std.mem.eql(u8, norm_target, "windows-x86_64-msvc");
         const lib_name = if (is_windows_target) "tsfg_runtime.lib" else "libtsfg_runtime.a";
 
         // Target-specific environment overrides
         const target_env_var: ?[]const u8 = if (std.mem.eql(u8, slug, "linux-arm64"))
             "TSFG_LINUX_ARM64_RUNTIME_LIB"
+        else if (std.mem.eql(u8, slug, "linux-arm64-musl"))
+            "TSFG_LINUX_ARM64_MUSL_RUNTIME_LIB"
+        else if (std.mem.eql(u8, slug, "ohos-arm64"))
+            "TSFG_OHOS_ARM64_RUNTIME_LIB"
         else if (std.mem.eql(u8, slug, "macos-arm64"))
             "TSFG_MACOS_ARM64_RUNTIME_LIB"
         else if (std.mem.eql(u8, slug, "android-arm64"))
@@ -284,7 +293,7 @@ pub const SdkPaths = struct {
             }
         }
 
-        const is_host_target = std.mem.eql(u8, target_name, rt.platform.TARGET_NAME);
+        const is_host_target = std.mem.eql(u8, norm_target, rt.platform.TARGET_NAME);
         if (is_windows_target or is_host_target) {
             if (rt.platform.getEnvBuf("TSFG_RUNTIME_LIB", &env_buf)) |v| {
                 if (ju.fileExists(self.io, v)) return try self.allocator.dupe(u8, v);
@@ -312,7 +321,7 @@ pub const SdkPaths = struct {
 
         // Host SDK lib/ fallback (never return an x86_64 host archive for an ARM64 cross-target!)
         const allow_host_lib_fallback = is_host_target or is_windows_target or
-            (std.mem.eql(u8, target_name, "linux-x86_64-gnu") and rt.platform.IS_WINDOWS);
+            (std.mem.eql(u8, norm_target, "linux-x86_64-gnu") and rt.platform.IS_WINDOWS);
         if (allow_host_lib_fallback) {
             const host_candidates = [_][]const []const u8{
                 &.{ self.sdk_root, "lib", lib_name },

@@ -51,7 +51,8 @@ pub const TargetInfo = struct {
 
 fn validateTarget(t: TargetInfo) ProtocolError!void {
     const prof = abi.resolveTargetAbiProfile(t.target) orelse return error.WrongTarget;
-    if (!std.mem.eql(u8, t.triple, prof.triple) or
+    if (!std.mem.eql(u8, t.target, prof.target) or
+        !std.mem.eql(u8, t.triple, prof.triple) or
         !std.mem.eql(u8, t.llvmDataLayout, prof.datalayout) or
         t.pointerBits != prof.pointer_bits)
     {
@@ -262,6 +263,12 @@ fn isValidFormatForTarget(target_name: []const u8, fmt: []const u8) bool {
     if (std.mem.eql(u8, target_name, id.WASM32_WEB_TARGET)) {
         return std.mem.eql(u8, fmt, "wasm-dylink") or std.mem.eql(u8, fmt, "wasm-module");
     }
+    if (std.mem.eql(u8, target_name, id.WINDOWS_X64_TARGET)) {
+        return std.mem.eql(u8, fmt, "coff-dll") or std.mem.eql(u8, fmt, "coff-obj");
+    }
+    if (std.mem.eql(u8, target_name, id.LINUX_X64_TARGET)) {
+        return std.mem.eql(u8, fmt, "elf-so") or std.mem.eql(u8, fmt, "elf-static-obj");
+    }
     if (std.mem.eql(u8, target_name, id.IOS_ARM64_TARGET) or
         std.mem.eql(u8, target_name, id.IOS_ARM64_SIM_TARGET))
     {
@@ -271,18 +278,26 @@ fn isValidFormatForTarget(target_name: []const u8, fmt: []const u8) bool {
         return std.mem.eql(u8, fmt, "macho-dylib") or std.mem.eql(u8, fmt, "macho-static-obj");
     }
     if (std.mem.eql(u8, target_name, id.LINUX_ARM64_TARGET) or
+        std.mem.eql(u8, target_name, id.LINUX_ARM64_MUSL_TARGET) or
         std.mem.eql(u8, target_name, id.ANDROID_ARM64_TARGET))
     {
         return std.mem.eql(u8, fmt, "elf-so") or std.mem.eql(u8, fmt, "elf-static-obj");
     }
-    return !std.mem.eql(u8, fmt, "wasm-dylink") and !std.mem.eql(u8, fmt, "wasm-module");
+    return false;
 }
 
 fn isValidCallConvForTarget(target_name: []const u8, cc: []const u8) bool {
     if (std.mem.eql(u8, target_name, id.WASM32_WEB_TARGET)) {
         return std.mem.eql(u8, cc, "wasm32_c");
     }
+    if (std.mem.eql(u8, target_name, id.WINDOWS_X64_TARGET)) {
+        return std.mem.eql(u8, cc, "win64_c");
+    }
+    if (std.mem.eql(u8, target_name, id.LINUX_X64_TARGET)) {
+        return std.mem.eql(u8, cc, "sysv_c");
+    }
     if (std.mem.eql(u8, target_name, id.LINUX_ARM64_TARGET) or
+        std.mem.eql(u8, target_name, id.LINUX_ARM64_MUSL_TARGET) or
         std.mem.eql(u8, target_name, id.ANDROID_ARM64_TARGET))
     {
         return std.mem.eql(u8, cc, "aapcs64_c");
@@ -293,7 +308,16 @@ fn isValidCallConvForTarget(target_name: []const u8, cc: []const u8) bool {
     {
         return std.mem.eql(u8, cc, "darwin_arm64_c");
     }
-    return std.mem.eql(u8, cc, "win64_c") or std.mem.eql(u8, cc, "sysv_c");
+    return false;
+}
+
+fn isValidTierAdapterForTarget(target_name: []const u8, adapter: []const u8) bool {
+    if (std.mem.eql(u8, target_name, id.WASM32_WEB_TARGET)) {
+        return std.mem.eql(u8, adapter, "wasm_table_slot") or
+            std.mem.eql(u8, adapter, "vm_trampoline") or
+            std.mem.eql(u8, adapter, "aot_to_vm_thunk");
+    }
+    return !std.mem.eql(u8, adapter, "wasm_table_slot");
 }
 
 pub fn validateNativePatch(allocator: std.mem.Allocator, bytes: []const u8, live: ?LiveModuleState) ProtocolError!void {
@@ -323,7 +347,9 @@ pub fn validateNativePatch(allocator: std.mem.Allocator, bytes: []const u8, live
 
     const ptr_bytes: i64 = @intCast(p.target.pointerBits / 8);
     for (p.functions) |f| {
-        if (!inAllowList(&VALID_TIER_ADAPTERS, f.tierAdapter)) {
+        if (!inAllowList(&VALID_TIER_ADAPTERS, f.tierAdapter) or
+            !isValidTierAdapterForTarget(p.target.target, f.tierAdapter))
+        {
             return error.InvalidTierAdapter;
         }
         if (!isValidCallConvForTarget(p.target.target, f.abiCallConv)) {
@@ -495,6 +521,12 @@ test "protocols v1.3.0 allow-lists accept ARM64 targets, static-obj formats, was
         .pointerBits = 64,
     });
     try validateTarget(.{
+        .target = id.LINUX_ARM64_MUSL_TARGET,
+        .triple = id.LINUX_ARM64_MUSL_TRIPLE,
+        .llvmDataLayout = id.ARM64_ELF_DATALAYOUT,
+        .pointerBits = 64,
+    });
+    try validateTarget(.{
         .target = id.ANDROID_ARM64_TARGET,
         .triple = id.ANDROID_ARM64_TRIPLE,
         .llvmDataLayout = id.ARM64_ELF_DATALAYOUT,
@@ -537,6 +569,21 @@ test "protocols v1.3.0 allow-lists accept ARM64 targets, static-obj formats, was
     }
     try std.testing.expect(!inAllowList(&VALID_SERVICE_OPERATIONS, "drop_database"));
 
+    // Explicit x86_64 allowlists (no cross-OS format or callingConvention leakage)
+    try std.testing.expect(isValidFormatForTarget(id.WINDOWS_X64_TARGET, "coff-dll"));
+    try std.testing.expect(isValidFormatForTarget(id.WINDOWS_X64_TARGET, "coff-obj"));
+    try std.testing.expect(!isValidFormatForTarget(id.WINDOWS_X64_TARGET, "elf-so"));
+    try std.testing.expect(!isValidFormatForTarget(id.WINDOWS_X64_TARGET, "macho-dylib"));
+    try std.testing.expect(isValidCallConvForTarget(id.WINDOWS_X64_TARGET, "win64_c"));
+    try std.testing.expect(!isValidCallConvForTarget(id.WINDOWS_X64_TARGET, "sysv_c"));
+
+    try std.testing.expect(isValidFormatForTarget(id.LINUX_X64_TARGET, "elf-so"));
+    try std.testing.expect(isValidFormatForTarget(id.LINUX_X64_TARGET, "elf-static-obj"));
+    try std.testing.expect(!isValidFormatForTarget(id.LINUX_X64_TARGET, "coff-dll"));
+    try std.testing.expect(!isValidFormatForTarget(id.LINUX_X64_TARGET, "macho-dylib"));
+    try std.testing.expect(isValidCallConvForTarget(id.LINUX_X64_TARGET, "sysv_c"));
+    try std.testing.expect(!isValidCallConvForTarget(id.LINUX_X64_TARGET, "win64_c"));
+
     // iOS strictly permits macho-static-obj only (never macho-dylib)
     try std.testing.expect(isValidFormatForTarget(id.IOS_ARM64_TARGET, "macho-static-obj"));
     try std.testing.expect(!isValidFormatForTarget(id.IOS_ARM64_TARGET, "macho-dylib"));
@@ -544,12 +591,21 @@ test "protocols v1.3.0 allow-lists accept ARM64 targets, static-obj formats, was
     try std.testing.expect(!isValidFormatForTarget(id.IOS_ARM64_SIM_TARGET, "macho-dylib"));
     try std.testing.expect(isValidFormatForTarget(id.MACOS_ARM64_TARGET, "macho-dylib"));
     try std.testing.expect(isValidCallConvForTarget(id.LINUX_ARM64_TARGET, "aapcs64_c"));
+    try std.testing.expect(isValidCallConvForTarget(id.LINUX_ARM64_MUSL_TARGET, "aapcs64_c"));
     try std.testing.expect(!isValidCallConvForTarget(id.LINUX_ARM64_TARGET, "darwin_arm64_c"));
     try std.testing.expect(isValidCallConvForTarget(id.IOS_ARM64_TARGET, "darwin_arm64_c"));
     try std.testing.expect(!isValidCallConvForTarget(id.IOS_ARM64_TARGET, "aapcs64_c"));
+
+    // Tier adapter parity with JS validator
+    try std.testing.expect(isValidTierAdapterForTarget(id.WASM32_WEB_TARGET, "wasm_table_slot"));
+    try std.testing.expect(isValidTierAdapterForTarget(id.WASM32_WEB_TARGET, "vm_trampoline"));
+    try std.testing.expect(!isValidTierAdapterForTarget(id.WASM32_WEB_TARGET, "direct_c_abi"));
+    try std.testing.expect(isValidTierAdapterForTarget(id.WINDOWS_X64_TARGET, "direct_c_abi"));
+    try std.testing.expect(!isValidTierAdapterForTarget(id.WINDOWS_X64_TARGET, "wasm_table_slot"));
+    try std.testing.expect(!isValidTierAdapterForTarget(id.IOS_ARM64_TARGET, "wasm_table_slot"));
 }
 
-test "validateNativePatch enforces wasm32-web format/callconv cross-checks and full pointer-width slot bounds" {
+test "validateNativePatch enforces wasm32-web format/callconv/tierAdapter cross-checks, x86_64 locks, and full pointer-width slot bounds" {
     const alloc = std.testing.allocator;
     const d = id.sha256Parts(&.{"native-patch-test"});
     const buildEnvelope = struct {
@@ -567,16 +623,23 @@ test "validateNativePatch enforces wasm32-web format/callconv cross-checks and f
         }
     }.make;
 
-    // 1. Valid wasm32-web patch (`wasm-dylink` + `wasm32_c` + slotOffset=12 + 4 <= frameSize=16)
+    // 1. Valid wasm32-web patch (`wasm-dylink` + `wasm32_c` + `wasm_table_slot` + slotOffset=12 + 4 <= frameSize=16)
     const ok_p = try std.fmt.allocPrint(
         alloc,
-        "{{\"abiHash\":\"{s}\",\"artifact\":{{\"byteSize\":64,\"format\":\"wasm-dylink\",\"sha256\":\"{s}\"}},\"codeVersion\":1,\"epoch\":1,\"forbidDataMigration\":true,\"functions\":[{{\"abiCallConv\":\"wasm32_c\",\"captureLayoutHash\":\"{s}\",\"effectHash\":\"{s}\",\"entrySymbol\":\"f\",\"functionId\":\"{s}\",\"signatureHash\":\"{s}\",\"stackMap\":[{{\"frameSize\":16,\"pcOffset\":0,\"roots\":[{{\"kind\":\"live_ref\",\"slotOffset\":12,\"tagOffset\":-1}}]}}],\"tierAdapter\":\"direct_c_abi\"}}],\"moduleId\":\"{s}\",\"patchId\":\"{s}\",\"staticSchemaHash\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":32,\"target\":\"wasm32-web\",\"triple\":\"wasm32-unknown-unknown\"}}}}",
+        "{{\"abiHash\":\"{s}\",\"artifact\":{{\"byteSize\":64,\"format\":\"wasm-dylink\",\"sha256\":\"{s}\"}},\"codeVersion\":1,\"epoch\":1,\"forbidDataMigration\":true,\"functions\":[{{\"abiCallConv\":\"wasm32_c\",\"captureLayoutHash\":\"{s}\",\"effectHash\":\"{s}\",\"entrySymbol\":\"f\",\"functionId\":\"{s}\",\"signatureHash\":\"{s}\",\"stackMap\":[{{\"frameSize\":16,\"pcOffset\":0,\"roots\":[{{\"kind\":\"live_ref\",\"slotOffset\":12,\"tagOffset\":-1}}]}}],\"tierAdapter\":\"wasm_table_slot\"}}],\"moduleId\":\"{s}\",\"patchId\":\"{s}\",\"staticSchemaHash\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":32,\"target\":\"wasm32-web\",\"triple\":\"wasm32-unknown-unknown\"}}}}",
         .{ d, d, d, d, d, d, d, d, d, id.WASM32_WEB_DATALAYOUT },
     );
     defer alloc.free(ok_p);
     const ok_env = try buildEnvelope(alloc, ok_p);
     defer alloc.free(ok_env);
     try validateNativePatch(alloc, ok_env, null);
+
+    // 1b. wasm32-web with direct_c_abi MUST fail InvalidTierAdapter
+    const bad_wasm_adapter_p = try std.mem.replaceOwned(u8, alloc, ok_p, "\"wasm_table_slot\"", "\"direct_c_abi\"");
+    defer alloc.free(bad_wasm_adapter_p);
+    const bad_wasm_adapter_env = try buildEnvelope(alloc, bad_wasm_adapter_p);
+    defer alloc.free(bad_wasm_adapter_env);
+    try std.testing.expectError(error.InvalidTierAdapter, validateNativePatch(alloc, bad_wasm_adapter_env, null));
 
     // 2. wasm32-web with coff-dll MUST fail InvalidArtifactFormat
     const bad_fmt_p = try std.mem.replaceOwned(u8, alloc, ok_p, "\"wasm-dylink\"", "\"coff-dll\"");
@@ -599,7 +662,7 @@ test "validateNativePatch enforces wasm32-web format/callconv cross-checks and f
     defer alloc.free(bad_slot_env);
     try std.testing.expectError(error.InvalidRootSlot, validateNativePatch(alloc, bad_slot_env, null));
 
-    // 5. ios-arm64 with macho-static-obj + darwin_arm64_c passes, while macho-dylib fails closed
+    // 5. ios-arm64 with macho-static-obj + darwin_arm64_c passes, while macho-dylib and wasm_table_slot fail closed
     const ios_ok_p = try std.fmt.allocPrint(
         alloc,
         "{{\"abiHash\":\"{s}\",\"artifact\":{{\"byteSize\":64,\"format\":\"macho-static-obj\",\"sha256\":\"{s}\"}},\"codeVersion\":1,\"epoch\":1,\"forbidDataMigration\":true,\"functions\":[{{\"abiCallConv\":\"darwin_arm64_c\",\"captureLayoutHash\":\"{s}\",\"effectHash\":\"{s}\",\"entrySymbol\":\"f\",\"functionId\":\"{s}\",\"signatureHash\":\"{s}\",\"stackMap\":[{{\"frameSize\":16,\"pcOffset\":0,\"roots\":[{{\"kind\":\"live_ref\",\"slotOffset\":8,\"tagOffset\":-1}}]}}],\"tierAdapter\":\"direct_c_abi\"}}],\"moduleId\":\"{s}\",\"patchId\":\"{s}\",\"staticSchemaHash\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"ios-arm64\",\"triple\":\"aarch64-apple-ios16.0\"}}}}",
@@ -615,4 +678,55 @@ test "validateNativePatch enforces wasm32-web format/callconv cross-checks and f
     const ios_bad_env = try buildEnvelope(alloc, ios_bad_p);
     defer alloc.free(ios_bad_env);
     try std.testing.expectError(error.InvalidArtifactFormat, validateNativePatch(alloc, ios_bad_env, null));
+
+    const ios_bad_adapter_p = try std.mem.replaceOwned(u8, alloc, ios_ok_p, "\"direct_c_abi\"", "\"wasm_table_slot\"");
+    defer alloc.free(ios_bad_adapter_p);
+    const ios_bad_adapter_env = try buildEnvelope(alloc, ios_bad_adapter_p);
+    defer alloc.free(ios_bad_adapter_env);
+    try std.testing.expectError(error.InvalidTierAdapter, validateNativePatch(alloc, ios_bad_adapter_env, null));
+
+    // 6. Explicit x86_64 format & callingConvention locks
+    const win_ok_p = try std.fmt.allocPrint(
+        alloc,
+        "{{\"abiHash\":\"{s}\",\"artifact\":{{\"byteSize\":64,\"format\":\"coff-dll\",\"sha256\":\"{s}\"}},\"codeVersion\":1,\"epoch\":1,\"forbidDataMigration\":true,\"functions\":[{{\"abiCallConv\":\"win64_c\",\"captureLayoutHash\":\"{s}\",\"effectHash\":\"{s}\",\"entrySymbol\":\"f\",\"functionId\":\"{s}\",\"signatureHash\":\"{s}\",\"stackMap\":[],\"tierAdapter\":\"direct_c_abi\"}}],\"moduleId\":\"{s}\",\"patchId\":\"{s}\",\"staticSchemaHash\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"windows-x86_64-msvc\",\"triple\":\"x86_64-pc-windows-msvc\"}}}}",
+        .{ d, d, d, d, d, d, d, d, d, id.WINDOWS_X64_DATALAYOUT },
+    );
+    defer alloc.free(win_ok_p);
+    const win_ok_env = try buildEnvelope(alloc, win_ok_p);
+    defer alloc.free(win_ok_env);
+    try validateNativePatch(alloc, win_ok_env, null);
+
+    const win_bad_fmt_p = try std.mem.replaceOwned(u8, alloc, win_ok_p, "\"coff-dll\"", "\"elf-so\"");
+    defer alloc.free(win_bad_fmt_p);
+    const win_bad_fmt_env = try buildEnvelope(alloc, win_bad_fmt_p);
+    defer alloc.free(win_bad_fmt_env);
+    try std.testing.expectError(error.InvalidArtifactFormat, validateNativePatch(alloc, win_bad_fmt_env, null));
+
+    const win_bad_cc_p = try std.mem.replaceOwned(u8, alloc, win_ok_p, "\"win64_c\"", "\"sysv_c\"");
+    defer alloc.free(win_bad_cc_p);
+    const win_bad_cc_env = try buildEnvelope(alloc, win_bad_cc_p);
+    defer alloc.free(win_bad_cc_env);
+    try std.testing.expectError(error.UnsupportedCallingConvention, validateNativePatch(alloc, win_bad_cc_env, null));
+
+    const lin_ok_p = try std.fmt.allocPrint(
+        alloc,
+        "{{\"abiHash\":\"{s}\",\"artifact\":{{\"byteSize\":64,\"format\":\"elf-so\",\"sha256\":\"{s}\"}},\"codeVersion\":1,\"epoch\":1,\"forbidDataMigration\":true,\"functions\":[{{\"abiCallConv\":\"sysv_c\",\"captureLayoutHash\":\"{s}\",\"effectHash\":\"{s}\",\"entrySymbol\":\"f\",\"functionId\":\"{s}\",\"signatureHash\":\"{s}\",\"stackMap\":[],\"tierAdapter\":\"direct_c_abi\"}}],\"moduleId\":\"{s}\",\"patchId\":\"{s}\",\"staticSchemaHash\":\"{s}\",\"target\":{{\"llvmDataLayout\":\"{s}\",\"pointerBits\":64,\"target\":\"linux-x86_64-gnu\",\"triple\":\"x86_64-unknown-linux-gnu\"}}}}",
+        .{ d, d, d, d, d, d, d, d, d, id.LINUX_X64_DATALAYOUT },
+    );
+    defer alloc.free(lin_ok_p);
+    const lin_ok_env = try buildEnvelope(alloc, lin_ok_p);
+    defer alloc.free(lin_ok_env);
+    try validateNativePatch(alloc, lin_ok_env, null);
+
+    const lin_bad_fmt_p = try std.mem.replaceOwned(u8, alloc, lin_ok_p, "\"elf-so\"", "\"coff-dll\"");
+    defer alloc.free(lin_bad_fmt_p);
+    const lin_bad_fmt_env = try buildEnvelope(alloc, lin_bad_fmt_p);
+    defer alloc.free(lin_bad_fmt_env);
+    try std.testing.expectError(error.InvalidArtifactFormat, validateNativePatch(alloc, lin_bad_fmt_env, null));
+
+    const lin_bad_cc_p = try std.mem.replaceOwned(u8, alloc, lin_ok_p, "\"sysv_c\"", "\"win64_c\"");
+    defer alloc.free(lin_bad_cc_p);
+    const lin_bad_cc_env = try buildEnvelope(alloc, lin_bad_cc_p);
+    defer alloc.free(lin_bad_cc_env);
+    try std.testing.expectError(error.UnsupportedCallingConvention, validateNativePatch(alloc, lin_bad_cc_env, null));
 }

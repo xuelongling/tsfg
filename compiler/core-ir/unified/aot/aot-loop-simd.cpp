@@ -1011,9 +1011,9 @@ bool auditStrictIeee754Module(const llvm::Module &llvmMod, std::string &errorOut
                  f.getName().str() + "'";
       return false;
     }
-    if (f.hasFnAttribute("fp-contract") &&
+    if (!f.hasFnAttribute("fp-contract") ||
         f.getFnAttribute("fp-contract").getValueAsString() != "off") {
-      errorOut = "[e3-strict-fp-violation] forbidden fp-contract mode emitted in function '" +
+      errorOut = "[e3-strict-fp-violation] missing or forbidden fp-contract mode emitted in function '" +
                  f.getName().str() + "'";
       return false;
     }

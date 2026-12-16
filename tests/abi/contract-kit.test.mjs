@@ -11,6 +11,7 @@ import {
   validateCompilerServiceMessage,
   validateNativePatch,
 } from '../../compiler/protocols.mjs';
+import { LINUX_X64_TARGET, MACOS_ARM64_TARGET } from '../../compiler/tsfg-identity.mjs';
 import { resolveRuntimeExe } from '../../compiler/tsfg-paths.mjs';
 import { runContractKit, runZigValidator } from '../../tooling/contract-kit/contract-kit.mjs';
 import { ensureR04ValidatorExe } from './test-helpers.mjs';
@@ -63,14 +64,15 @@ test('R04 v1.1.0 protocol allowlists: compiler-service ops & native-patch format
     await readFile(path.resolve('tests/fixtures/r04/valid.tpatch')),
   ).payload;
   const npCombos = [
-    { format: 'elf-so', tierAdapter: 'aot_to_vm_thunk' },
-    { format: 'macho-dylib', tierAdapter: 'direct_c_abi' },
+    { target: LINUX_X64_TARGET, format: 'elf-so', abiCallConv: 'sysv_c', tierAdapter: 'aot_to_vm_thunk' },
+    { target: MACOS_ARM64_TARGET, format: 'macho-dylib', abiCallConv: 'darwin_arm64_c', tierAdapter: 'direct_c_abi' },
   ];
-  for (const { format, tierAdapter } of npCombos) {
+  for (const { target, format, abiCallConv, tierAdapter } of npCombos) {
     const { bytes } = emitNativePatch({
       ...npSeed,
+      target,
       artifact: { ...npSeed.artifact, format },
-      functions: npSeed.functions.map((f) => ({ ...f, tierAdapter })),
+      functions: npSeed.functions.map((f) => ({ ...f, abiCallConv, tierAdapter })),
     });
     const jsParsed = validateNativePatch(bytes);
     assert.equal(jsParsed.payload.artifact.format, format);

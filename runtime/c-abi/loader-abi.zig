@@ -513,18 +513,21 @@ pub fn loadModuleEx(
 
 pub const DYNAMIC_NATIVE_LOAD_DENIED_MESSAGE: []const u8 = platform.DYNAMIC_NATIVE_CODE_DENIED_MSG;
 
-/// Policy gate for dynamic native library loading (`tsfg_engine_load_hot_library` / `_ex`).
-/// Parameterized on `allowed` so host unit tests can verify iOS/Wasm fail-closed behavior directly.
-pub fn enforceDynamicNativeLoadAllowed(eng: *TsfgEngine, allowed: bool) error{CapabilityDenied}!void {
+/// Policy gate for dynamic native library loading (`tsfg_engine_load_hot_library` / `_ex` / `tsfg_engine_stage_batch_reload`).
+/// Parameterized on `allowed` and `fn_name` so host unit tests and batch reload can verify fail-closed behavior directly.
+pub fn enforceDynamicNativeLoadAllowedFor(eng: *TsfgEngine, allowed: bool, fn_name: []const u8) error{CapabilityDenied}!void {
     if (!allowed) {
         eng.aot.recordDiagnosticTrap(
             c_eng.TRAP_CAPABILITY_DENIED,
-            "tsfg_engine_load_hot_library",
+            fn_name,
             DYNAMIC_NATIVE_LOAD_DENIED_MESSAGE,
         );
-        eng.aot.setTrap(c_eng.TRAP_CAPABILITY_DENIED);
         return error.CapabilityDenied;
     }
+}
+
+pub fn enforceDynamicNativeLoadAllowed(eng: *TsfgEngine, allowed: bool) error{CapabilityDenied}!void {
+    return enforceDynamicNativeLoadAllowedFor(eng, allowed, "tsfg_engine_load_hot_library");
 }
 
 pub fn loadHotLibraryEx(

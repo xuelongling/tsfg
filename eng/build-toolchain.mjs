@@ -114,8 +114,14 @@ function selectArtifact(toolId, tool, platform) {
   return artifact;
 }
 
-export function resolveHostPlatform() {
-  return process.platform === "win32" ? "windows-x86_64-msvc" : "linux-x86_64-gnu";
+export function resolveHostPlatform(platform = process.platform, arch = process.arch) {
+  if (platform === "win32" && arch === "x64") return "windows-x86_64-msvc";
+  if (platform === "linux" && arch === "x64") return "linux-x86_64-gnu";
+  if (platform === "linux" && arch === "arm64") return "linux-aarch64-gnu";
+  if (platform === "darwin" && arch === "arm64") return "macos-arm64";
+  throw new Error(
+    `unsupported host platform ${platform}/${arch}; supported host platforms: linux-x86_64-gnu, linux-aarch64-gnu, macos-arm64, windows-x86_64-msvc`,
+  );
 }
 
 function isCrossHostTarget(target, targetConfig) {

@@ -990,7 +990,12 @@ fn executeNativeBatchPatch(p: NativeBatchParams, bridge: *core_mod.CoreIrBridge)
     const mode = if (rt.platform.IS_DARWIN) "hot-dylib" else if (rt.platform.IS_LINUX) "hot-so" else "hot-dll";
     const profile = if (p.fast_link) "debug" else "release";
     const emit_flags = aot_mod.buildCoreIrEmitFlags(rt.platform.TARGET_NAME, mode, profile, p.fast_link, null, false);
-    const triple = aot_mod.targetToTriple(rt.platform.TARGET_NAME);
+    const triple = aot_mod.targetToTriple(rt.platform.TARGET_NAME) catch |err| {
+        const msg = std.fmt.allocPrint(allocator, "native patch unsupported host target '{s}': {s}", .{ rt.platform.TARGET_NAME, @errorName(err) }) catch return 0;
+        defer allocator.free(msg);
+        logPhaseError(allocator, p.io, p.stdout_mu, "native", msg);
+        return 0;
+    };
 
     const t_cg = std.Io.Timestamp.now(p.io, .awake);
     var core_out = bridge.compileHir(p.hir_payload, p.is_binary_hir, .{

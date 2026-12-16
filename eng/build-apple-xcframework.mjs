@@ -63,6 +63,8 @@ export function renderXcframeworkInfoPlist() {
       ? `\n\t\t\t<key>SupportedPlatformVariant</key>\n\t\t\t<string>${slice.supportedPlatformVariant}</string>`
       : '';
     return `\t\t<dict>
+\t\t\t<key>BinaryPath</key>
+\t\t\t<string>libtsfg_runtime.a</string>
 \t\t\t<key>HeadersPath</key>
 \t\t\t<string>Headers</string>
 \t\t\t<key>LibraryIdentifier</key>
@@ -143,6 +145,10 @@ export async function verifyAppleXcframework(xcframeworkDir) {
     const plistText = await readFile(plistPath, 'utf8');
     if (!plistText.includes('<string>XFWK</string>')) violations.push('Info.plist missing CFBundlePackageType XFWK');
     if (!plistText.includes('<key>XCFrameworkFormatVersion</key>')) violations.push('Info.plist missing XCFrameworkFormatVersion');
+    const binaryPathMatches = plistText.match(/<key>BinaryPath<\/key>\s*<string>libtsfg_runtime\.a<\/string>/g) ?? [];
+    if (binaryPathMatches.length < APPLE_XCFRAMEWORK_SLICES.length) {
+      violations.push(`Info.plist missing BinaryPath entries for slices (found ${binaryPathMatches.length}, expected ${APPLE_XCFRAMEWORK_SLICES.length})`);
+    }
     for (const slice of APPLE_XCFRAMEWORK_SLICES) {
       if (!plistText.includes(`<string>${slice.libraryIdentifier}</string>`)) {
         violations.push(`Info.plist missing slice LibraryIdentifier '${slice.libraryIdentifier}'`);

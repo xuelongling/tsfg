@@ -2912,4 +2912,19 @@ test "iOS/restricted dynamic native library capability gate fails closed with di
         "dynamic native library loading is disabled on this platform (use static AOT + .tpak)",
         std.mem.sliceTo(&info.message, 0),
     );
+
+    // Even when a prior trap is active, diagnostic trap keeps trap_code and last_trap_info synchronized
+    rt.tsfg_rt_clear_trap_if_idle(eng);
+    eng.aot.clearLastTrapInfo();
+    eng.aot.setTrap(rt.TRAP_DIVIDE_ZERO);
+    try std.testing.expectEqual(rt.TRAP_DIVIDE_ZERO, rt.tsfg_rt_get_trap(eng));
+    try std.testing.expectError(
+        error.CapabilityDenied,
+        loader_abi.enforceDynamicNativeLoadAllowedFor(eng, false, "tsfg_engine_stage_batch_reload"),
+    );
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, rt.tsfg_rt_get_trap(eng));
+    var batch_info = core_rt.TsfgTrapInfo{};
+    try std.testing.expect(rt.tsfg_engine_get_last_trap_info(eng, &batch_info));
+    try std.testing.expectEqual(rt.TRAP_CAPABILITY_DENIED, batch_info.trap_code);
+    try std.testing.expectEqualStrings("tsfg_engine_stage_batch_reload", std.mem.span(batch_info.function_name.?));
 }

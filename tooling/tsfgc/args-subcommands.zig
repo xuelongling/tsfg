@@ -3,6 +3,7 @@
 //! `trace`, `inspect`, `watch`/`service`, `bindgen`, and `audit`.
 const std = @import("std");
 const args = @import("args.zig");
+const aot_profile = @import("aot-profile.zig");
 
 const Command = args.Command;
 
@@ -28,7 +29,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 .err => |e| return .{ .usage_error = e },
             };
             const norm_target = args.normalizeTargetName(raw_target) orelse {
-                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, linux-aarch64-gnu, macos-arm64, android-arm64, ios-arm64, ios-arm64-sim, or wasm32-web)", .{raw_target}) };
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, linux-aarch64-gnu, linux-aarch64-musl, ohos-arm64, macos-arm64, android-arm64, ios-arm64, ios-arm64-sim, or wasm32-web)", .{raw_target}) };
             };
             opts.target = norm_target;
         } else if (std.mem.eql(u8, a, "--web-threading") or std.mem.startsWith(u8, a, "--web-threading=")) {
@@ -116,16 +117,26 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 },
                 .err => |e| return .{ .usage_error = e },
             }
-        } else if (std.mem.eql(u8, a, "--profile") or std.mem.eql(u8, a, "--aot-profile")) {
-            switch (try args.requireVal(arena, "aot", raw_args, i)) {
-                .val => |v| {
-                    opts.profile = v;
-                    opts.profile_explicit = true;
-                    explicit_profile = true;
+        } else if (std.mem.eql(u8, a, "--profile") or std.mem.eql(u8, a, "--aot-profile") or
+            std.mem.startsWith(u8, a, "--profile=") or std.mem.startsWith(u8, a, "--aot-profile="))
+        {
+            const raw_prof: []const u8 = if (std.mem.startsWith(u8, a, "--profile="))
+                a["--profile=".len..]
+            else if (std.mem.startsWith(u8, a, "--aot-profile="))
+                a["--aot-profile=".len..]
+            else switch (try args.requireVal(arena, "aot", raw_args, i)) {
+                .val => |v| blk: {
                     i += 1;
+                    break :blk v;
                 },
                 .err => |e| return .{ .usage_error = e },
-            }
+            };
+            _ = aot_profile.parseProfile(raw_prof) catch {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --profile '{s}' (expected dev-hotreload, release-patchable, release-lto, debug, release, or lto)", .{raw_prof}) };
+            };
+            opts.profile = raw_prof;
+            opts.profile_explicit = true;
+            explicit_profile = true;
         } else if (std.mem.eql(u8, a, "--isa")) {
             switch (try args.requireVal(arena, "aot", raw_args, i)) {
                 .val => |v| {
@@ -191,7 +202,7 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
     if (opts.run and std.mem.eql(u8, opts.mode, "static-obj")) {
         return .{ .usage_error = "tsfgc aot usage: --run is not supported for --mode static-obj" };
     }
-    if (opts.run and (std.mem.eql(u8, opts.target, "wasm32-web") or args.isIosTarget(opts.target) or std.mem.eql(u8, opts.target, "android-arm64"))) {
+    if (opts.run and (std.mem.eql(u8, opts.target, "wasm32-web") or args.isIosTarget(opts.target) or std.mem.eql(u8, opts.target, "android-arm64") or std.mem.eql(u8, opts.target, "ohos-arm64"))) {
         return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: --run is not supported for --target {s}", .{opts.target}) };
     }
     if (args.isIosTarget(opts.target) and !args.isModeAllowedForTarget(opts.target, opts.mode)) {
@@ -202,13 +213,16 @@ pub fn parseAot(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
         ) };
     }
     if (opts.fast_dev) {
-        if (explicit_profile and (std.mem.eql(u8, opts.profile, "release") or
-            std.mem.eql(u8, opts.profile, "release-patchable") or
-            std.mem.eql(u8, opts.profile, "release-lto")))
-        {
-            return .{ .usage_error = "tsfgc aot: --fast-dev cannot be combined with --profile release" };
+        if (explicit_profile) {
+            const parsed_prof = aot_profile.parseProfile(opts.profile) catch {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot usage: invalid --profile '{s}'", .{opts.profile}) };
+            };
+            if (parsed_prof != .dev_hotreload) {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc aot: --fast-dev cannot be combined with --profile {s}", .{opts.profile}) };
+            }
+        } else {
+            opts.profile = "debug";
         }
-        if (!explicit_profile) opts.profile = "debug";
     }
     return .{ .aot = opts };
 }
@@ -251,6 +265,20 @@ pub fn parsePkg(arena: std.mem.Allocator, raw_args: []const []const u8) !Command
                 },
                 .err => |e| return .{ .usage_error = e },
             }
+        } else if (std.mem.eql(u8, a, "--target") or std.mem.startsWith(u8, a, "--target=")) {
+            const raw_target: []const u8 = if (std.mem.startsWith(u8, a, "--target="))
+                a[9..]
+            else switch (try args.requireVal(arena, "pkg", raw_args, i)) {
+                .val => |v| blk: {
+                    i += 1;
+                    break :blk v;
+                },
+                .err => |e| return .{ .usage_error = e },
+            };
+            const norm_target = args.normalizeTargetName(raw_target) orelse {
+                return .{ .usage_error = try std.fmt.allocPrint(arena, "tsfgc pkg usage: invalid --target '{s}' (expected windows-x86_64-msvc, linux-x86_64-gnu, linux-aarch64-gnu, linux-aarch64-musl, ohos-arm64, macos-arm64, android-arm64, ios-arm64, ios-arm64-sim, or wasm32-web)", .{raw_target}) };
+            };
+            opts.build_target = norm_target;
         } else if (std.mem.eql(u8, a, "--abi-hash")) {
             switch (try args.requireVal(arena, "pkg", raw_args, i)) {
                 .val => |v| {

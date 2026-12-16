@@ -40,10 +40,61 @@ set(TSFG_STDLIB_DIR "\${_tsfg_sdk_root}/stdlib")
 set(TSFG_TSFGC_EXECUTABLE "\${_tsfg_sdk_root}/bin/tsfgc${exeExt}")
 set(TSFG_FRONTEND_EXECUTABLE "\${_tsfg_sdk_root}/bin/tsfg-frontend${exeExt}")
 
+# Optional cross-target static runtime matrix lookup (set TSFG_RUNTIME_TARGETS_DIR or extract under <sdk>/runtime-targets)
+set(_tsfg_matrix_root "")
+if(DEFINED TSFG_RUNTIME_TARGETS_DIR AND EXISTS "\${TSFG_RUNTIME_TARGETS_DIR}")
+  set(_tsfg_matrix_root "\${TSFG_RUNTIME_TARGETS_DIR}")
+elseif(DEFINED ENV{TSFG_RUNTIME_TARGETS_DIR} AND EXISTS "\$ENV{TSFG_RUNTIME_TARGETS_DIR}")
+  set(_tsfg_matrix_root "\$ENV{TSFG_RUNTIME_TARGETS_DIR}")
+elseif(EXISTS "\${_tsfg_sdk_root}/runtime-targets")
+  set(_tsfg_matrix_root "\${_tsfg_sdk_root}/runtime-targets")
+endif()
+
+set(_tsfg_is_wasm FALSE)
+if(EMSCRIPTEN OR CMAKE_SYSTEM_NAME STREQUAL "Emscripten" OR CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm32")
+  set(_tsfg_is_wasm TRUE)
+endif()
+
+set(_tsfg_target_slug "")
+set(_tsfg_target_lib_name "libtsfg_runtime.a")
+if(_tsfg_is_wasm)
+  if(TSFG_WASM_SHARED)
+    set(_tsfg_target_slug "wasm32-web-shared")
+  else()
+    set(_tsfg_target_slug "wasm32-web-single")
+  endif()
+elseif(ANDROID)
+  set(_tsfg_target_slug "android-arm64")
+elseif(APPLE)
+  if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
+    if(CMAKE_OSX_SYSROOT MATCHES "Simulator|iphonesimulator" OR CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64")
+      set(_tsfg_target_slug "ios-arm64-sim")
+    else()
+      set(_tsfg_target_slug "ios-arm64")
+    endif()
+  else()
+    set(_tsfg_target_slug "macos-arm64")
+  endif()
+elseif(WIN32)
+  set(_tsfg_target_slug "windows-x64")
+  set(_tsfg_target_lib_name "tsfg_runtime.lib")
+elseif(CMAKE_SYSTEM_NAME STREQUAL "OHOS")
+  set(_tsfg_target_slug "ohos-arm64")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)")
+  set(_tsfg_target_slug "linux-arm64")
+else()
+  set(_tsfg_target_slug "linux-x64")
+endif()
+
+set(_tsfg_static_lib "\${TSFG_LIB_DIR}/${staticName}")
+if(_tsfg_matrix_root AND _tsfg_target_slug AND EXISTS "\${_tsfg_matrix_root}/lib/\${_tsfg_target_slug}/\${_tsfg_target_lib_name}")
+  set(_tsfg_static_lib "\${_tsfg_matrix_root}/lib/\${_tsfg_target_slug}/\${_tsfg_target_lib_name}")
+endif()
+
 if(NOT TARGET tsfg::runtime_static)
   add_library(tsfg::runtime_static STATIC IMPORTED)
   set_target_properties(tsfg::runtime_static PROPERTIES
-    IMPORTED_LOCATION "\${TSFG_LIB_DIR}/${staticName}"
+    IMPORTED_LOCATION "\${_tsfg_static_lib}"
     INTERFACE_INCLUDE_DIRECTORIES "\${TSFG_INCLUDE_DIR}"
   )
   if(ANDROID)
@@ -56,6 +107,15 @@ if(NOT TARGET tsfg::runtime_static)
     # Darwin libSystem provides libc, libm, libdl, and pthreads automatically.
     set_target_properties(tsfg::runtime_static PROPERTIES
       INTERFACE_LINK_LIBRARIES ""
+    )
+  elseif(_tsfg_is_wasm)
+    # Wasm32 freestanding runtime requires no POSIX host libraries (skip m;dl;pthread).
+    set_target_properties(tsfg::runtime_static PROPERTIES
+      INTERFACE_LINK_LIBRARIES ""
+    )
+  elseif(WIN32)
+    set_target_properties(tsfg::runtime_static PROPERTIES
+      INTERFACE_LINK_LIBRARIES "kernel32;advapi32;bcrypt;ntdll;ws2_32"
     )
   else()
     set_target_properties(tsfg::runtime_static PROPERTIES
@@ -110,6 +170,9 @@ endif()
  */
 export function renderPkgConfig(opts) {
   const version = opts.version ?? '1.0.0';
+  const libsLine = opts.platform === 'windows'
+    ? '-L${libdir} -ltsfg_runtime'
+    : '-L${libdir} -Wl,-rpath,${libdir} -ltsfg_runtime';
   const libsPrivate = opts.platform === 'windows'
     ? '-lkernel32 -ladvapi32 -lbcrypt -lntdll -lws2_32'
     : opts.platform === 'macos'
@@ -125,7 +188,7 @@ bindir=\${prefix}/bin
 Name: tsfg
 Description: TypeScript for Games static runtime and bytecode/AOT SDK
 Version: ${version}
-Libs: -L\${libdir} -ltsfg_runtime
+Libs: ${libsLine}
 ${libsPrivate ? `Libs.private: ${libsPrivate}\n` : ''}Cflags: -I\${includedir}
 `;
 }
@@ -140,9 +203,18 @@ export function renderZigSdkHelper(opts) {
 //! Zig 0.16 integration helper for the tsfg Binary SDK (${version}).
 //! Import via \`@import("tsfg_sdk.zig")\` from your \`build.zig\` to wire headers and
 //! self-contained \`tsfg_runtime\` static archives for host and cross-compilation targets.
+//!
+//! Linux GLIBC Baseline Note:
+//! Prebuilt Linux archives (\`linux-x64\`, \`linux-arm64\`) target Debian 12 GLIBC 2.36.
+//! When cross-compiling with Zig 0.16, pin \`-Dtarget=x86_64-linux-gnu.2.36\` or
+//! \`-Dtarget=aarch64-linux-gnu.2.36\` (omitting \`.2.36\` defaults to Zig's newer GLIBC
+//! baseline and can trigger undefined-symbol mismatches such as \`arc4random_buf\`).
+//! Standard Linux \`musl\` targets (\`*-linux-musl\`) are rejected explicitly here because
+//! GLIBC 2.36 archives are ABI-incompatible with musl libc.
 const std = @import("std");
 
 pub const version = "${version}";
+pub const linux_glibc_baseline = "2.36";
 
 pub const LinkOptions = struct {
     /// Optional path to the extracted \`tsfg-sdk-*\` root directory.
@@ -167,6 +239,10 @@ pub fn targetSlug(target: std.Target) []const u8 {
         .linux => blk: {
             if (target.abi.isAndroid()) break :blk "android-arm64";
             if (target.abi.isOpenHarmony()) break :blk "ohos-arm64";
+            if (target.abi.isMusl()) {
+                if (target.cpu.arch == .aarch64) break :blk "linux-arm64-musl";
+                break :blk "linux-x64-musl";
+            }
             if (target.cpu.arch == .aarch64) break :blk "linux-arm64";
             break :blk "linux-x64";
         },
@@ -188,11 +264,17 @@ pub fn configureAndroid16KbPageAlignment(compile: *std.Build.Step.Compile) void 
 }
 
 /// Attach \`include/\` and the matching static \`tsfg_runtime\` library to a Zig \`std.Build.Module\`.
+/// On Linux targets, pass \`-Dtarget=x86_64-linux-gnu.2.36\` or \`-Dtarget=aarch64-linux-gnu.2.36\`
+/// to match the prebuilt Debian 12 GLIBC 2.36 static runtime archive.
 pub fn addTsfgRuntime(b: *std.Build, module: *std.Build.Module, opts: LinkOptions) void {
+    const target = (module.resolved_target orelse b.graph.host).result;
+    if (target.os.tag == .linux and target.abi.isMusl() and !target.abi.isOpenHarmony()) {
+        @panic("tsfg_sdk.zig: linux-musl targets (e.g. aarch64-linux-musl) are incompatible with prebuilt GLIBC 2.36 libtsfg_runtime.a; use -Dtarget=aarch64-linux-gnu.2.36 (or x86_64-linux-gnu.2.36) or compile runtime/ from source for musl");
+    }
+
     const inc = b.pathJoin(&.{ opts.sdk_root, "include" });
     module.addIncludePath(.{ .cwd_relative = inc });
 
-    const target = (module.resolved_target orelse b.graph.host).result;
     const lib_name = staticLibFilename(target);
     const lib_path = if (opts.runtime_matrix_root) |mroot|
         b.pathJoin(&.{ mroot, "lib", targetSlug(target), lib_name })

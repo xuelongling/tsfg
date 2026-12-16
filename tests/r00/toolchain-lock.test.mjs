@@ -370,3 +370,14 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     "Linux prefetch must not select its bootstrap Node from PATH",
   );
 });
+
+test("resolveHostPlatform identifies host platform+arch accurately and fails closed on unsupported hosts", async () => {
+  const { resolveHostPlatform } = await import("../../eng/build-toolchain.mjs");
+  assert.equal(resolveHostPlatform("linux", "x64"), "linux-x86_64-gnu");
+  assert.equal(resolveHostPlatform("linux", "arm64"), "linux-aarch64-gnu");
+  assert.equal(resolveHostPlatform("darwin", "arm64"), "macos-arm64");
+  assert.equal(resolveHostPlatform("win32", "x64"), "windows-x86_64-msvc");
+  assert.throws(() => resolveHostPlatform("darwin", "x64"), /unsupported host platform darwin\/x64/);
+  assert.throws(() => resolveHostPlatform("win32", "arm64"), /unsupported host platform win32\/arm64/);
+  assert.throws(() => resolveHostPlatform("freebsd", "x64"), /unsupported host platform freebsd\/x64/);
+});

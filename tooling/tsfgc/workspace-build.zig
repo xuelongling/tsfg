@@ -145,7 +145,12 @@ pub fn buildSingleTargetWithClients(
         try ws_manifest.appendUniquePath(allocator, &watched_list, &watched_seen, dp);
     }
 
-    const norm_target = aot_mod.normalizeTarget(opts.target);
+    const norm_target = args_mod.normalizeTargetName(opts.target) orelse {
+        const msg = try std.fmt.allocPrint(allocator, "tsfgc build: unsupported target '{s}'\n", .{opts.target});
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return error.UnsupportedTarget;
+    };
     const eff_aot_mode = aot_mod.effectiveAotMode(norm_target, aot_mode);
     if (eff_emit_aot and args_mod.isIosTarget(norm_target) and !args_mod.isModeAllowedForTarget(norm_target, eff_aot_mode)) {
         const msg = try std.fmt.allocPrint(
@@ -168,7 +173,17 @@ pub fn buildSingleTargetWithClients(
     } else null;
     defer if (resolved_static_slug) |s| allocator.free(s);
 
-    const key = try ws_cache.computeBuildKeyWithStaticSlugAlloc(
+    const watch_epoch: u64 = if (opts.watch) opts.watch_epoch else 0;
+    const is_macos_dylib = eff_emit_aot and aot_mod.isMacosArm64Target(norm_target) and
+        (std.mem.eql(u8, eff_aot_mode, "dylib") or std.mem.eql(u8, eff_aot_mode, "hot-dylib"));
+    const macho_aot_probe_path: ?[]u8 = if (is_macos_dylib)
+        try ws_manifest.buildAotOutputPathWithEpochAlloc(allocator, ".", proj_name, norm_target, eff_aot_mode, watch_epoch)
+    else
+        null;
+    defer if (macho_aot_probe_path) |p| allocator.free(p);
+    const macho_aot_basename: ?[]const u8 = if (macho_aot_probe_path) |p| std.fs.path.basename(p) else null;
+
+    const key = try ws_cache.computeBuildKeyFullAlloc(
         allocator,
         manifest_raw,
         refl_mode,
@@ -181,6 +196,7 @@ pub fn buildSingleTargetWithClients(
         eff_profile_str,
         opts.web_threading,
         resolved_static_slug,
+        macho_aot_basename,
         deps_ctx.dep_digests,
         pkg_source_modules,
     );
@@ -324,7 +340,7 @@ pub fn buildSingleTargetWithClients(
 
         const core_entry_or_slug: []const u8 = resolved_static_slug orelse entry_fn;
 
-        const triple = aot_mod.targetToTriple(norm_target);
+        const triple = try aot_mod.targetToTriple(norm_target);
         const t_core = std.Io.Timestamp.now(io, .awake);
         var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
             .emit_flags = emit_flags,
@@ -360,7 +376,7 @@ pub fn buildSingleTargetWithClients(
             const abi_env = try pkg_mod.buildCanonicalAbiEnvelopeForTargetAlloc(allocator, proj_name, norm_target);
             artifacts.abi_bytes = abi_env.bytes;
             defer allocator.free(abi_env.abi_hash);
-            artifacts.tmeta_bytes = try pkg_tmeta.buildCanonicalTmetaEnvelopeFromCoreAlloc(allocator, proj_name, abi_env.abi_hash, core_out.tmeta);
+            artifacts.tmeta_bytes = try pkg_tmeta.buildCanonicalTmetaEnvelopeFromCoreAlloc(allocator, proj_name, abi_env.abi_hash, core_out.tmeta, norm_target);
             artifacts.bc_bytes = try allocator.dupe(u8, core_out.bytecode);
             artifacts.zig_bindings = try std.fmt.allocPrint(
                 allocator,
@@ -457,7 +473,6 @@ pub fn buildSingleTargetWithClients(
         var shared_aot_sha: ?[]u8 = null;
         defer if (shared_aot_sha) |s| allocator.free(s);
         if (eff_emit_aot) {
-            const watch_epoch: u64 = if (opts.watch) opts.watch_epoch else 0;
             const base_aot_out = try ws_manifest.buildAotOutputPathWithEpochAlloc(allocator, out_dir, proj_name, norm_target, eff_aot_mode, watch_epoch);
             defer allocator.free(base_aot_out);
             const aot_out = if (is_wasm_auto)
@@ -610,7 +625,6 @@ pub fn buildSingleTargetWithClients(
     }
 
     if (cache_hit and eff_emit_aot) {
-        const watch_epoch: u64 = if (opts.watch) opts.watch_epoch else 0;
         const base_aot_out = try ws_manifest.buildAotOutputPathWithEpochAlloc(allocator, out_dir, proj_name, norm_target, eff_aot_mode, watch_epoch);
         defer allocator.free(base_aot_out);
         aot_path = if (is_wasm_auto)
@@ -924,6 +938,23 @@ pub fn runBuildOrWorkspaceCommand(
     // Single-project build (or single-project watch mode)
     const proj_name = if (root_mf.get("name")) |v| (if (v == .string and v.string.len > 0) v.string else "tsfg_app") else "tsfg_app";
     const emit_ov = ws_manifest.parseManifestEmitOverride(root_mf, opts.emit_targets.len > 0 or opts.emit_aot, opts.emit_tbc, opts.emit_aot, opts.aot_mode);
+    const single_norm_target = args_mod.normalizeTargetName(opts.target) orelse {
+        const msg = try std.fmt.allocPrint(allocator, "tsfgc build: unsupported target '{s}'\n", .{opts.target});
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return 2;
+    };
+    const single_eff_mode = aot_mod.effectiveAotMode(single_norm_target, emit_ov.aot_mode);
+    if (emit_ov.emit_aot and args_mod.isIosTarget(single_norm_target) and !args_mod.isModeAllowedForTarget(single_norm_target, single_eff_mode)) {
+        const msg = try std.fmt.allocPrint(
+            allocator,
+            "tsfgc build: App Store compliance violation: --target '{s}' forbids --mode '{s}' (only --mode static-obj or obj is permitted on iOS; use static AOT + .tbc/.tpak)\n",
+            .{ single_norm_target, single_eff_mode },
+        );
+        defer allocator.free(msg);
+        try ju.writeStderr(io, msg);
+        return 2;
+    }
     const single_prof = aot_profile.resolveProfileFromManifest(root_mf, opts.profile) catch {
         try ju.writeStderr(io, "r12-aot-profile-invalid: aotProfile in tsfg.project.json must be \"dev-hotreload\", \"release-patchable\", or \"release-lto\"\n");
         return 2;

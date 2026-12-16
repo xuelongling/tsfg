@@ -37,10 +37,13 @@ const MH_DYLIB = 6;
 const LC_LOAD_DYLIB = 0x0c;
 const LC_ID_DYLIB = 0x0d;
 const LC_CODE_SIGNATURE = 0x1d;
+const LC_LAZY_LOAD_DYLIB = 0x20;
 const LC_BUILD_VERSION = 0x32;
 const LC_LOAD_WEAK_DYLIB = 0x80000018;
 const LC_REEXPORT_DYLIB = 0x8000001f;
+const LC_LOAD_UPWARD_DYLIB = 0x80000023;
 const CSMAGIC_EMBEDDED_SIGNATURE = 0xfade0cc0;
+const CSMAGIC_CODEDIRECTORY = 0xfade0c02;
 
 const FORBIDDEN_DYLIB_PATTERNS = [
   /tsfg[_-]core[_-]ir/i,
@@ -82,13 +85,14 @@ Self-contained lightweight macOS ARM64 (\`macos-arm64\`, \`aarch64-apple-macosx1
 For AOT \`hot-dylib\`, \`wasm32-web\`, Linux ARM64, and Android 16 KB ELF cross-linking, extract the companion \`tsfg-aot-toolchain-macos-arm64\` archive (providing \`ld64.lld\`, \`wasm-ld\`, \`ld.lld\`, \`dsymutil\`, \`llvm-objcopy\`, and \`llvm-objdump\`) next to this directory or set \`TSFG_AOT_TOOLCHAIN_DIR\`.
 `;
 
-function renderMacosLldTrampolineC(argv0Name, siblingTarget = 'ld64.lld') {
+export function renderMacosLldTrampolineC(argv0Name, siblingTarget = 'ld64.lld') {
   return `/* SPDX-License-Identifier: MIT */
 #include <errno.h>
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -97,28 +101,42 @@ int main(int argc, char **argv) {
     fprintf(stderr, "${argv0Name}: missing argv[0]\\n");
     return 127;
   }
-  char self[PATH_MAX];
-  uint32_t sz = (uint32_t)sizeof(self);
-  if (_NSGetExecutablePath(self, &sz) != 0) {
-    fprintf(stderr, "${argv0Name}: _NSGetExecutablePath failed\\n");
+  char raw_self[PATH_MAX];
+  uint32_t sz = (uint32_t)sizeof(raw_self);
+  char *self_buf = raw_self;
+  char *heap_buf = NULL;
+  if (_NSGetExecutablePath(raw_self, &sz) != 0) {
+    heap_buf = (char *)malloc(sz);
+    if (!heap_buf || _NSGetExecutablePath(heap_buf, &sz) != 0) {
+      free(heap_buf);
+      fprintf(stderr, "${argv0Name}: _NSGetExecutablePath failed\\n");
+      return 127;
+    }
+    self_buf = heap_buf;
+  }
+  char resolved[PATH_MAX];
+  if (!realpath(self_buf, resolved)) {
+    fprintf(stderr, "${argv0Name}: realpath(%s) failed: %s\\n", self_buf, strerror(errno));
+    free(heap_buf);
     return 127;
   }
-  char *slash = strrchr(self, '/');
+  free(heap_buf);
+  char *slash = strrchr(resolved, '/');
   if (!slash) {
     fprintf(stderr, "${argv0Name}: invalid executable path\\n");
     return 127;
   }
-  size_t dir_len = (size_t)(slash - self + 1);
+  size_t dir_len = (size_t)(slash - resolved + 1);
   const char *target = "${siblingTarget}";
   size_t target_len = strlen(target);
-  if (dir_len + target_len + 1 > sizeof(self)) {
+  if (dir_len + target_len + 1 > sizeof(resolved)) {
     fprintf(stderr, "${argv0Name}: path too long\\n");
     return 127;
   }
-  memcpy(self + dir_len, target, target_len + 1);
+  memcpy(resolved + dir_len, target, target_len + 1);
   argv[0] = (char *)"${argv0Name}";
-  execv(self, argv);
-  fprintf(stderr, "${argv0Name}: failed to exec %s: %s\\n", self, strerror(errno));
+  execv(resolved, argv);
+  fprintf(stderr, "${argv0Name}: failed to exec %s: %s\\n", resolved, strerror(errno));
   return 127;
 }
 `;
@@ -132,10 +150,38 @@ function readCString(buf, start, limit) {
   return buf.subarray(start, end).toString('utf8');
 }
 
+function isValidCodeSignatureSuperBlob(buf, dataoff, datasize) {
+  if (datasize < 12 || dataoff + datasize > buf.length) return false;
+  const sbMagic = buf.readUInt32BE(dataoff);
+  if (sbMagic !== CSMAGIC_EMBEDDED_SIGNATURE) return false;
+  const sbLen = buf.readUInt32BE(dataoff + 4);
+  const sbCount = buf.readUInt32BE(dataoff + 8);
+  if (sbLen < 12 || sbLen > datasize) return false;
+  if (sbCount === 0 || sbCount > 1024) return false;
+  const indexTableEnd = 12 + sbCount * 8;
+  if (indexTableEnd > sbLen) return false;
+  let hasCodeDirectory = false;
+  for (let i = 0; i < sbCount; i++) {
+    const idxOff = dataoff + 12 + i * 8;
+    const blobRelOff = buf.readUInt32BE(idxOff + 4);
+    if (blobRelOff < indexTableEnd || blobRelOff + 8 > sbLen) return false;
+    const blobAbs = dataoff + blobRelOff;
+    const subMagic = buf.readUInt32BE(blobAbs);
+    const subLen = buf.readUInt32BE(blobAbs + 4);
+    if (subLen < 8 || blobRelOff + subLen > sbLen) return false;
+    if (subMagic === CSMAGIC_CODEDIRECTORY) {
+      if (subLen < 44) return false;
+      hasCodeDirectory = true;
+    }
+  }
+  return hasCodeDirectory;
+}
+
 /**
  * Pure Node.js Mach-O 64 binary inspector checking `CPU_TYPE_ARM64`, `LC_BUILD_VERSION`,
- * `LC_CODE_SIGNATURE` (`CSMAGIC_EMBEDDED_SIGNATURE`), `LC_ID_DYLIB`, `LC_LOAD_DYLIB`,
- * and fail-closed load-command truncation / duplicate signature detection.
+ * `LC_CODE_SIGNATURE` (`CS_SuperBlob` + `CS_CodeDirectory`), `LC_ID_DYLIB`, and all load-dylib
+ * commands (`LC_LOAD_DYLIB`, `LC_LOAD_WEAK_DYLIB`, `LC_REEXPORT_DYLIB`, `LC_LOAD_UPWARD_DYLIB`,
+ * `LC_LAZY_LOAD_DYLIB`), with fail-closed load-command truncation / duplicate signature detection.
  * @param {Buffer | Uint8Array} rawBytes
  * @param {string} [label]
  */
@@ -190,9 +236,7 @@ export function inspectMachO64Bytes(rawBytes, label = '<memory>') {
       } else {
         const dataoff = buf.readUInt32LE(off + 8);
         codeSignatureSize = buf.readUInt32LE(off + 12);
-        if (codeSignatureSize >= 4 && dataoff + codeSignatureSize <= buf.length) {
-          codeSignatureValidSuperBlob = buf.readUInt32BE(dataoff) === CSMAGIC_EMBEDDED_SIGNATURE;
-        }
+        codeSignatureValidSuperBlob = isValidCodeSignatureSuperBlob(buf, dataoff, codeSignatureSize);
       }
     } else if (cmd === LC_BUILD_VERSION) {
       if (cmdsize < 24) {
@@ -210,15 +254,21 @@ export function inspectMachO64Bytes(rawBytes, label = '<memory>') {
         loadCommandsTruncated = true;
       } else {
         const nameOff = buf.readUInt32LE(off + 8);
-        if (nameOff < cmdsize) installName = readCString(buf, off + nameOff, off + cmdsize);
+        if (nameOff >= 24 && nameOff < cmdsize) installName = readCString(buf, off + nameOff, off + cmdsize);
         else loadCommandsTruncated = true;
       }
-    } else if (cmd === LC_LOAD_DYLIB || cmd === LC_LOAD_WEAK_DYLIB || cmd === LC_REEXPORT_DYLIB) {
+    } else if (
+      cmd === LC_LOAD_DYLIB ||
+      cmd === LC_LOAD_WEAK_DYLIB ||
+      cmd === LC_REEXPORT_DYLIB ||
+      cmd === LC_LOAD_UPWARD_DYLIB ||
+      cmd === LC_LAZY_LOAD_DYLIB
+    ) {
       if (cmdsize < 24) {
         loadCommandsTruncated = true;
       } else {
         const nameOff = buf.readUInt32LE(off + 8);
-        if (nameOff < cmdsize) {
+        if (nameOff >= 24 && nameOff < cmdsize) {
           const lib = readCString(buf, off + nameOff, off + cmdsize);
           if (lib) dylibs.push(lib);
         } else {
@@ -375,12 +425,15 @@ function auditZeroNodeSdkFiles(sdkFiles) {
 }
 
 /**
- * Enforce ad-hoc code signing on Apple Silicon Mach-O binaries: on `darwin` hosts, automatically
- * sets `@rpath/<basename>` install_name (when required) and invokes `codesign --force --sign -`
- * if a binary lacks `LC_CODE_SIGNATURE`, then audits via pure Node.js Mach-O 64 parser.
+ * Enforce ad-hoc code signing on Apple Silicon Mach-O binaries: on `darwin` hosts, sets
+ * `@rpath/<basename>` install_name (when required), unconditionally re-signs via
+ * `codesign --force --sign -` whenever the binary was mutated by `install_name_tool` or lacks a
+ * valid `CS_SuperBlob`+`CS_CodeDirectory`, verifies via `codesign --verify --strict`, and audits
+ * via the pure Node.js Mach-O 64 parser.
  */
 async function enforceAdhocCodesignAndAudit(filePath, { requireRpathInstallName = false, allowCoreIrDeps = false } = {}) {
   let info = await inspectMachO64Binary(filePath);
+  let mutated = false;
   if (process.platform === 'darwin' && info.isMachO64 && info.isArm64 && requireRpathInstallName && info.filetype === MH_DYLIB) {
     const expectedId = `@rpath/${path.basename(filePath)}`;
     if (info.installName !== expectedId) {
@@ -388,10 +441,16 @@ async function enforceAdhocCodesignAndAudit(filePath, { requireRpathInstallName 
       if (intRes.status !== 0) {
         throw new Error(`macos-sdk: install_name_tool -id failed for ${filePath}:\n${intRes.stderr.toString('utf8')}`);
       }
+      mutated = true;
       info = await inspectMachO64Binary(filePath);
     }
   }
-  if (process.platform === 'darwin' && info.isMachO64 && info.isArm64 && (!info.hasCodeSignature || !info.codeSignatureValidSuperBlob)) {
+  if (
+    process.platform === 'darwin' &&
+    info.isMachO64 &&
+    info.isArm64 &&
+    (mutated || !info.hasCodeSignature || !info.codeSignatureValidSuperBlob)
+  ) {
     const cs = spawnSync('codesign', ['--force', '--sign', '-', filePath], {
       windowsHide: true,
       maxBuffer: 8 * 1024 * 1024,
@@ -400,6 +459,20 @@ async function enforceAdhocCodesignAndAudit(filePath, { requireRpathInstallName 
       throw new Error(`macos-sdk: codesign --force --sign - failed for ${filePath}:\n${cs.stderr.toString('utf8')}`);
     }
     info = await inspectMachO64Binary(filePath);
+  }
+  if (
+    process.platform === 'darwin' &&
+    info.isMachO64 &&
+    info.isArm64 &&
+    (info.filetype === MH_EXECUTE || info.filetype === MH_DYLIB)
+  ) {
+    const verify = spawnSync('codesign', ['--verify', '--strict', filePath], {
+      windowsHide: true,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    if (verify.status !== 0) {
+      throw new Error(`macos-sdk: codesign --verify --strict failed for ${filePath}:\n${verify.stderr.toString('utf8')}`);
+    }
   }
   if (!info.isMachO64 || !info.isArm64) {
     throw new Error(`macos-sdk: ${filePath} is not a valid Mach-O 64 ARM64 binary`);
@@ -818,6 +891,14 @@ export async function buildMacosArm64AotToolchain(outDir, opts = {}) {
  * `@rpath/libtsfg_core_ir.dylib`, Mach-O 64 `CPU_TYPE_ARM64` + ad-hoc `LC_CODE_SIGNATURE` audit.
  */
 export async function buildMacosArm64ProductSdk(outDir, opts = {}) {
+  if (opts.fastDev || opts.fastDevLink || opts.fastLink) {
+    throw new Error('macos-sdk: --fast-dev is forbidden in release macOS SDK packaging');
+  }
+  if (process.platform !== 'darwin' && !opts.allowPartialCrossStage) {
+    throw new Error(
+      'macos-sdk: full macOS ARM64 SDK packaging (libtsfg_runtime.dylib, tsfg-runtime, tsfg-vm, libtsfg_core_ir.dylib, codesign --verify) requires a darwin host; pass --allow-partial-cross-stage (allowPartialCrossStage: true) to stage partial cross-compiled artifacts only',
+    );
+  }
   const version = opts.version ?? '1.0.0';
   const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), 'tsfg-sdk-macos-arm64'));
   await rm(sdkDir, { recursive: true, force: true });
@@ -867,8 +948,8 @@ export async function buildMacosArm64ProductSdk(outDir, opts = {}) {
     { p: path.join(sdkDir, 'bin', 'tsfg-runtime'), opts: {} },
     { p: path.join(sdkDir, 'bin', 'tsfg-vm'), opts: {} },
     { p: path.join(sdkDir, 'lib', 'libtsfg_runtime.dylib'), opts: { requireRpathInstallName: true } },
-    { p: path.join(sdkDir, 'bin', 'tsfg-frontend'), opts: { allowCoreIrDeps: true } },
-    { p: path.join(sdkDir, 'bin', 'tsfgc'), opts: { allowCoreIrDeps: true } },
+    { p: path.join(sdkDir, 'bin', 'tsfg-frontend'), opts: {} },
+    { p: path.join(sdkDir, 'bin', 'tsfgc'), opts: {} },
     { p: path.join(sdkDir, 'bin', 'libtsfg_core_ir.dylib'), opts: { requireRpathInstallName: true, allowCoreIrDeps: true } },
   ];
   for (const item of runtimeBinsToAudit) {
@@ -967,6 +1048,9 @@ function cliFlagValue(flag) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  if (process.argv.includes('--fast-dev') || process.argv.includes('--fast-link')) {
+    throw new Error('macos-sdk: --fast-dev is forbidden in release macOS SDK packaging');
+  }
   const outDir = cliFlagValue('--out');
   const archivePath = cliFlagValue('--archive');
   const tcOutDir = cliFlagValue('--aot-toolchain-out');
@@ -980,6 +1064,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const go = cliFlagValue('--go');
   const forceRebuild = process.argv.includes('--force-rebuild');
   const requireCoreIrDylib = process.argv.includes('--require-core-ir');
+  const allowPartialCrossStage = process.argv.includes('--allow-partial-cross-stage');
   const buildCoreIr = process.argv.includes('--no-build-core-ir')
     ? false
     : (process.argv.includes('--build-core-ir') ? true : undefined);
@@ -995,6 +1080,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     forceRebuild,
     buildCoreIr,
     requireCoreIrDylib,
+    allowPartialCrossStage,
   });
   let tcRes = null;
   if (tcOutDir || tcArchivePath) {

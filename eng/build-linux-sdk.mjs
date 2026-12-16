@@ -29,6 +29,7 @@ import {
 } from '../compiler/tsfg-paths.mjs';
 import {
   auditElf64DependencyAndGlibcBaseline,
+  auditShippingRuntimeAArch64IsaBaseline,
   auditShippingRuntimeIsaBaseline,
   inspectElf64Binary,
   inspectUnixStaticArchive,
@@ -201,7 +202,7 @@ Self-contained lightweight ${profile.label} (\`${profile.targetName}\`, baseline
 - \`examples/\` — runnable TypeScript (\`examples/hello/hello.ts\`), C host (\`examples/c-host/main.c\`), and 100k-entity swarm showcase (\`examples/flagship-swarm-sim/\`)
 - \`sdk-manifest.json\`, \`sdk-provenance.sig.json\`, \`spdx-sbom.json\`, \`LICENSE\`, \`NOTICE\`
 
-For AOT native, macOS Mach-O cross-linking, Android 16 KB ELF linking, and WebAssembly linking (\`--emit tbc,hot-so\` / \`--target macos-arm64\` / \`--target android-arm64\` / \`--target wasm32-web\`), extract the companion \`${profile.aotToolchainName}\` archive (providing \`ld.lld\`, \`wasm-ld\`, \`ld64.lld\`, \`llvm-objcopy\`, and \`llvm-objdump\`) next to this directory or set \`TSFG_AOT_TOOLCHAIN_DIR\`.
+For AOT native, macOS Mach-O cross-linking, Android 16 KB ELF linking, and WebAssembly linking (\`--emit tbc,hot-so\` / \`--target macos-arm64\` / \`--target android-arm64\` / \`--target wasm32-web\`), extract the companion \`${profile.aotToolchainName}\` archive (providing \`ld.lld\`, \`wasm-ld\`, \`ld64.lld\`, \`llvm-objcopy\`, and \`llvm-objdump\`) next to this directory or set \`TSFG_AOT_TOOLCHAIN_DIR\`. Note: companion LLVM tools dynamically link system \`libxml2.so.2\` (not bundled to avoid pulling in ~30 MB of \`libicudata\`; install \`libxml2\` via your distribution package manager if not already present).
 `;
 }
 
@@ -464,7 +465,15 @@ export async function auditLinuxElf64Binaries(binaryPaths, opts = {}) {
     const adjusted = {
       ...info,
       isAArch64: info.eMachine === 183,
-      ok: info.isElf64 && isExpectedMachine && info.forbidden.length === 0 && info.glibcViolations.length === 0,
+      ok:
+        info.isElf64 &&
+        isExpectedMachine &&
+        !info.phdrTableTruncated &&
+        !info.shdrTableTruncated &&
+        !info.dynamicTableMalformed &&
+        info.ptLoadBoundsOk &&
+        info.forbidden.length === 0 &&
+        info.glibcViolations.length === 0,
       fullPath: binPath,
     };
     binaries.push(adjusted);
@@ -474,6 +483,18 @@ export async function auditLinuxElf64Binaries(binaryPaths, opts = {}) {
         kind: 'invalid_elf64_arch',
         detail: `isElf64=${info.isElf64} eMachine=${info.eMachine} (expected ${profile.elfMachine})`,
       });
+    }
+    if (info.phdrTableTruncated) {
+      violations.push({ file: binPath, kind: 'truncated_phdr_table', detail: 'ELF64 program header table truncated or malformed' });
+    }
+    if (info.shdrTableTruncated) {
+      violations.push({ file: binPath, kind: 'truncated_shdr_table', detail: 'ELF64 section header table truncated or malformed' });
+    }
+    if (info.dynamicTableMalformed) {
+      violations.push({ file: binPath, kind: 'malformed_pt_dynamic', detail: 'ELF64 PT_DYNAMIC metadata malformed or unmappable' });
+    }
+    if (!info.ptLoadBoundsOk) {
+      violations.push({ file: binPath, kind: 'pt_load_out_of_bounds', detail: 'ELF64 PT_LOAD segment extends beyond file bounds' });
     }
     for (const lib of info.forbidden) {
       violations.push({
@@ -1224,6 +1245,23 @@ export async function buildLinuxAotToolchain(outDir, opts = {}) {
     });
   }
 
+  const hostDepMap = new Map();
+  for (const audit of elfAudits) {
+    for (const dep of audit.needed ?? []) {
+      if (dep === 'libxml2.so.2' || dep.startsWith('libxml2.so')) {
+        if (!hostDepMap.has(dep)) hostDepMap.set(dep, new Set());
+        hostDepMap.get(dep).add(audit.path);
+      }
+    }
+  }
+  const hostRuntimeDependencies = [...hostDepMap.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([soname, reqSet]) => ({
+      notes: 'System package dependency of prebuilt LLVM tools (not bundled because Debian libxml2 links ~30 MB libicudata; install libxml2 on host)',
+      requiredBy: [...reqSet].sort(),
+      soname,
+    }));
+
   const manifest = {
     components: {
       ld64Lld: ld64LldStaged,
@@ -1239,6 +1277,7 @@ export async function buildLinuxAotToolchain(outDir, opts = {}) {
     fileCount: entries.length,
     files: entries,
     glibcBaseline: elfDepAudit.maxGlibcBaseline,
+    hostRuntimeDependencies,
     packageKind: 'aot-toolchain',
     sdkName: profile.aotToolchainName,
     target: profile.targetObj,
@@ -1393,11 +1432,15 @@ export async function buildLinuxProductSdk(outDir, opts = {}) {
   }
   const elfAudits = elfDepAudit.binaries.map(({ fullPath: _fp, ...rest }) => rest);
 
-  const isaAudit = profile.arch !== 'x64' || opts.auditIsa === false
+  const isaAudit = opts.auditIsa === false
     ? null
-    : auditShippingRuntimeIsaBaseline(shippingElfRuntimeBinaries, { objdumpExe: opts.objdumpExe });
+    : profile.arch === 'x64'
+      ? auditShippingRuntimeIsaBaseline(shippingElfRuntimeBinaries, { objdumpExe: opts.objdumpExe })
+      : profile.arch === 'arm64'
+        ? auditShippingRuntimeAArch64IsaBaseline(shippingElfRuntimeBinaries, { objdumpExe: opts.objdumpExe })
+        : null;
   if (isaAudit && !isaAudit.ok) {
-    throw new Error(`linux-sdk (${profile.arch}): x86-64-v2 ISA baseline violation: ${JSON.stringify(isaAudit.violations)}`);
+    throw new Error(`linux-sdk (${profile.arch}): ${isaAudit.isaBaseline} ISA baseline violation: ${JSON.stringify(isaAudit.violations)}`);
   }
 
   const archiveAudits = await Promise.all([

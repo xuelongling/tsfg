@@ -28,7 +28,7 @@ pub const IsaTier = enum(u8) {
         return switch (self) {
             .x86_64_v2 => "_v2",
             .avx2 => "_avx2",
-            .wasm_simd128 => "_simd128",
+            .wasm_simd128 => "",
             .arm64_neon => "_neon",
         };
     }
@@ -187,7 +187,7 @@ fn lookupExactWith(
 
 /// Generic testable multi-ISA kernel symbol resolver:
 ///   - `arm64_neon`: resolves `<sym>_neon` (or explicit `_neon` / legacy unsuffixed); NEVER falls back to `_v2`.
-///   - `wasm_simd128`: resolves `<sym>_simd128` (or explicit `_simd128` / legacy unsuffixed); NEVER falls back to `_v2`.
+///   - `wasm_simd128`: resolves unsuffixed `<sym>` per `contracts/tmeta.schema.json` 1.3.0 (and strips `_avx2` to `<sym>`); NEVER falls back to `_v2`.
 ///   - `avx2`: prefers `<sym>_avx2`, falling back to `<sym>_v2` on x86_64 only.
 ///   - `x86_64_v2`: resolves `<sym>_v2` (strictly refusing `_avx2`, `_neon`, `_simd128`).
 pub fn resolveKernelSymbolWithLookup(
@@ -233,7 +233,12 @@ pub fn resolveKernelSymbolWithLookup(
             .arm64_neon => .arm64_neon,
             .x86_64_v2, .avx2 => .x86_64_v2,
         };
-        if (lookupSuffixedWith(allocator, ctx, lookup_fn, stem, fallback_tier.symbolSuffix())) |ptr| {
+        const fallback_sfx = fallback_tier.symbolSuffix();
+        const found = if (fallback_sfx.len == 0)
+            lookupExactWith(allocator, ctx, lookup_fn, stem)
+        else
+            lookupSuffixedWith(allocator, ctx, lookup_fn, stem, fallback_sfx);
+        if (found) |ptr| {
             return .{ .ptr = ptr, .isa = fallback_tier, .used_fallback = true };
         }
         return null;
@@ -249,7 +254,12 @@ pub fn resolveKernelSymbolWithLookup(
             }
         },
         .x86_64_v2, .arm64_neon, .wasm_simd128 => {
-            if (lookupSuffixedWith(allocator, ctx, lookup_fn, requested_sym, tier.symbolSuffix())) |ptr| {
+            const sfx = tier.symbolSuffix();
+            const found = if (sfx.len == 0)
+                lookupExactWith(allocator, ctx, lookup_fn, requested_sym)
+            else
+                lookupSuffixedWith(allocator, ctx, lookup_fn, requested_sym, sfx);
+            if (found) |ptr| {
                 return .{ .ptr = ptr, .isa = tier, .used_fallback = false };
             }
         },
@@ -444,4 +454,28 @@ test "E3 DualIsaKernelPair and multi-ISA symbol resolution (x86_64 v2/avx2 vs ar
     const r_leg = resolveKernelSymbolWithLookup(alloc, mixed_lib, FakeLib.lookup, "sys_legacy", .arm64_neon).?;
     try std.testing.expectEqual(IsaTier.arm64_neon, r_leg.isa);
     try std.testing.expectEqual(p_neon, r_leg.ptr);
+
+    // wasm_simd128 uses empty suffix per contracts/tmeta.schema.json 1.3.0
+    try std.testing.expectEqualStrings("", IsaTier.wasm_simd128.symbolSuffix());
+    try std.testing.expectEqualStrings("", IsaTier.wasm_simd128.suffix());
+
+    const wasm_lib = FakeLib{ .entries = &.{
+        .{ .name = "sys_move", .ptr = p_v2 },
+    } };
+    const r_wasm_direct = resolveKernelSymbolWithLookup(alloc, wasm_lib, FakeLib.lookup, "sys_move", .wasm_simd128).?;
+    try std.testing.expectEqual(IsaTier.wasm_simd128, r_wasm_direct.isa);
+    try std.testing.expectEqual(p_v2, r_wasm_direct.ptr);
+    try std.testing.expect(!r_wasm_direct.used_fallback);
+
+    // wasm_simd128 strips _avx2 and falls back to unsuffixed "<sym>" cleanly
+    const r_wasm_avx2_fb = resolveKernelSymbolWithLookup(alloc, wasm_lib, FakeLib.lookup, "sys_move_avx2", .wasm_simd128).?;
+    try std.testing.expectEqual(IsaTier.wasm_simd128, r_wasm_avx2_fb.isa);
+    try std.testing.expectEqual(p_v2, r_wasm_avx2_fb.ptr);
+    try std.testing.expect(r_wasm_avx2_fb.used_fallback);
+
+    // wasm_simd128 MUST NOT fall back to x86 _v2 or arm64 _neon
+    try std.testing.expectEqual(@as(?ResolvedKernelSymbol, null), resolveKernelSymbolWithLookup(alloc, v2_only_lib, FakeLib.lookup, "sys_move", .wasm_simd128));
+    try std.testing.expectEqual(@as(?ResolvedKernelSymbol, null), resolveKernelSymbolWithLookup(alloc, v2_only_lib, FakeLib.lookup, "sys_move_avx2", .wasm_simd128));
+    try std.testing.expectEqual(@as(?ResolvedKernelSymbol, null), resolveKernelSymbolWithLookup(alloc, v2_only_lib, FakeLib.lookup, "sys_move_v2", .wasm_simd128));
+    try std.testing.expectEqual(@as(?ResolvedKernelSymbol, null), resolveKernelSymbolWithLookup(alloc, mixed_lib, FakeLib.lookup, "sys_move_neon", .wasm_simd128));
 }

@@ -52,6 +52,15 @@ export const LINUX_ARM64_TARGET = Object.freeze({
   triple: 'aarch64-unknown-linux-gnu',
 });
 
+export const LINUX_ARM64_MUSL_TARGET = Object.freeze({
+  callingConvention: 'aapcs64_c',
+  dataLayout: AARCH64_ELF_DATA_LAYOUT,
+  llvmDataLayout: AARCH64_ELF_DATA_LAYOUT,
+  pointerBits: 64,
+  target: 'linux-aarch64-musl',
+  triple: 'aarch64-unknown-linux-musl',
+});
+
 export const ANDROID_ARM64_TARGET = Object.freeze({
   callingConvention: 'aapcs64_c',
   dataLayout: AARCH64_ELF_DATA_LAYOUT,
@@ -93,11 +102,23 @@ export const TARGET_DESCRIPTORS = Object.freeze({
   'ios-arm64': IOS_ARM64_TARGET,
   'ios-arm64-sim': IOS_ARM64_SIM_TARGET,
   'linux-aarch64-gnu': LINUX_ARM64_TARGET,
+  'linux-aarch64-musl': LINUX_ARM64_MUSL_TARGET,
   'linux-x86_64-gnu': LINUX_X64_TARGET,
   'macos-arm64': MACOS_ARM64_TARGET,
   'wasm32-web': WASM32_WEB_TARGET,
   'windows-x86_64-msvc': WINDOWS_X64_TARGET,
 });
+
+function isAndroidArm64Triple(key) {
+  for (const prefix of ['aarch64-linux-android', 'aarch64-unknown-linux-android']) {
+    if (key.startsWith(prefix)) {
+      const rest = key.slice(prefix.length);
+      if (rest === '') return true;
+      if (/^[0-9]+$/.test(rest) && Number(rest) >= 24) return true;
+    }
+  }
+  return false;
+}
 
 /**
  * @typedef {{
@@ -127,16 +148,28 @@ export function resolveTargetDescriptor(targetOrName = WINDOWS_X64_TARGET) {
     if (key === 'windows-x86_64-msvc' || key === 'x86_64-pc-windows-msvc') {
       return WINDOWS_X64_TARGET;
     }
-    if (key === 'linux-arm64' || key === 'linux-aarch64-gnu' || key === 'aarch64-unknown-linux-gnu') {
+    if (
+      key === 'linux-arm64' ||
+      key === 'linux-aarch64-gnu' ||
+      key === 'aarch64-unknown-linux-gnu' ||
+      key === 'aarch64-linux-gnu'
+    ) {
       return LINUX_ARM64_TARGET;
     }
-    if (key === 'android-arm64' || key === 'aarch64-linux-android' || key.startsWith('aarch64-linux-android')) {
+    if (
+      key === 'linux-aarch64-musl' ||
+      key === 'aarch64-unknown-linux-musl' ||
+      key === 'aarch64-linux-musl'
+    ) {
+      return LINUX_ARM64_MUSL_TARGET;
+    }
+    if (key === 'android-arm64' || isAndroidArm64Triple(key)) {
       return ANDROID_ARM64_TARGET;
     }
     if (
       key === 'macos-arm64' ||
-      key === 'aarch64-apple-darwin' ||
-      key === 'arm64-apple-darwin' ||
+      key.startsWith('aarch64-apple-darwin') ||
+      key.startsWith('arm64-apple-darwin') ||
       key.startsWith('aarch64-apple-macosx') ||
       key.startsWith('arm64-apple-macosx')
     ) {
@@ -144,14 +177,18 @@ export function resolveTargetDescriptor(targetOrName = WINDOWS_X64_TARGET) {
     }
     if (
       key === 'ios-arm64-sim' ||
+      key === 'aarch64-ios-simulator' ||
       key === 'aarch64-apple-ios-simulator' ||
+      key === 'arm64-apple-ios-simulator' ||
       ((key.startsWith('aarch64-apple-ios') || key.startsWith('arm64-apple-ios')) && key.endsWith('-simulator'))
     ) {
       return IOS_ARM64_SIM_TARGET;
     }
     if (
       key === 'ios-arm64' ||
+      key === 'aarch64-ios' ||
       key === 'aarch64-apple-ios' ||
+      key === 'arm64-apple-ios' ||
       key.startsWith('aarch64-apple-ios') ||
       key.startsWith('arm64-apple-ios')
     ) {

@@ -158,8 +158,31 @@ pub const TargetAbiProfile = struct {
     pointer_bits: u32,
 };
 
+fn hasAndroidApi24PlusSuffix(rest: []const u8) bool {
+    if (rest.len == 0) return true;
+    var api: u32 = 0;
+    for (rest) |c| {
+        if (c < '0' or c > '9') return false;
+        api = std.math.mul(u32, api, 10) catch return false;
+        api = std.math.add(u32, api, c - '0') catch return false;
+    }
+    return api >= 24;
+}
+
+fn isAndroidArm64Alias(name: []const u8) bool {
+    if (std.mem.eql(u8, name, id.ANDROID_ARM64_TARGET)) return true;
+    inline for (.{ "aarch64-linux-android", "aarch64-unknown-linux-android" }) |prefix| {
+        if (std.mem.startsWith(u8, name, prefix)) {
+            if (hasAndroidApi24PlusSuffix(name[prefix.len..])) return true;
+        }
+    }
+    return false;
+}
+
 pub fn resolveTargetAbiProfile(target_name: []const u8) ?TargetAbiProfile {
-    if (std.mem.eql(u8, target_name, id.WINDOWS_X64_TARGET)) {
+    if (std.mem.eql(u8, target_name, id.WINDOWS_X64_TARGET) or
+        std.mem.eql(u8, target_name, id.WINDOWS_X64_TRIPLE))
+    {
         return .{
             .target = id.WINDOWS_X64_TARGET,
             .triple = id.WINDOWS_X64_TRIPLE,
@@ -168,7 +191,9 @@ pub fn resolveTargetAbiProfile(target_name: []const u8) ?TargetAbiProfile {
             .pointer_bits = 64,
         };
     }
-    if (std.mem.eql(u8, target_name, id.LINUX_X64_TARGET)) {
+    if (std.mem.eql(u8, target_name, id.LINUX_X64_TARGET) or
+        std.mem.eql(u8, target_name, id.LINUX_X64_TRIPLE))
+    {
         return .{
             .target = id.LINUX_X64_TARGET,
             .triple = id.LINUX_X64_TRIPLE,
@@ -177,7 +202,9 @@ pub fn resolveTargetAbiProfile(target_name: []const u8) ?TargetAbiProfile {
             .pointer_bits = 64,
         };
     }
-    if (std.mem.eql(u8, target_name, id.WASM32_WEB_TARGET)) {
+    if (std.mem.eql(u8, target_name, id.WASM32_WEB_TARGET) or
+        std.mem.eql(u8, target_name, id.WASM32_WEB_TRIPLE))
+    {
         return .{
             .target = id.WASM32_WEB_TARGET,
             .triple = id.WASM32_WEB_TRIPLE,
@@ -186,7 +213,11 @@ pub fn resolveTargetAbiProfile(target_name: []const u8) ?TargetAbiProfile {
             .pointer_bits = 32,
         };
     }
-    if (std.mem.eql(u8, target_name, id.LINUX_ARM64_TARGET)) {
+    if (std.mem.eql(u8, target_name, id.LINUX_ARM64_TARGET) or
+        std.mem.eql(u8, target_name, "linux-arm64") or
+        std.mem.eql(u8, target_name, id.LINUX_ARM64_TRIPLE) or
+        std.mem.eql(u8, target_name, "aarch64-linux-gnu"))
+    {
         return .{
             .target = id.LINUX_ARM64_TARGET,
             .triple = id.LINUX_ARM64_TRIPLE,
@@ -195,7 +226,19 @@ pub fn resolveTargetAbiProfile(target_name: []const u8) ?TargetAbiProfile {
             .pointer_bits = 64,
         };
     }
-    if (std.mem.eql(u8, target_name, id.ANDROID_ARM64_TARGET)) {
+    if (std.mem.eql(u8, target_name, id.LINUX_ARM64_MUSL_TARGET) or
+        std.mem.eql(u8, target_name, id.LINUX_ARM64_MUSL_TRIPLE) or
+        std.mem.eql(u8, target_name, "aarch64-linux-musl"))
+    {
+        return .{
+            .target = id.LINUX_ARM64_MUSL_TARGET,
+            .triple = id.LINUX_ARM64_MUSL_TRIPLE,
+            .datalayout = id.ARM64_ELF_DATALAYOUT,
+            .calling_convention = "aapcs64_c",
+            .pointer_bits = 64,
+        };
+    }
+    if (isAndroidArm64Alias(target_name)) {
         return .{
             .target = id.ANDROID_ARM64_TARGET,
             .triple = id.ANDROID_ARM64_TRIPLE,
@@ -204,7 +247,12 @@ pub fn resolveTargetAbiProfile(target_name: []const u8) ?TargetAbiProfile {
             .pointer_bits = 64,
         };
     }
-    if (std.mem.eql(u8, target_name, id.MACOS_ARM64_TARGET)) {
+    if (std.mem.eql(u8, target_name, id.MACOS_ARM64_TARGET) or
+        std.mem.startsWith(u8, target_name, "aarch64-apple-darwin") or
+        std.mem.startsWith(u8, target_name, "arm64-apple-darwin") or
+        std.mem.startsWith(u8, target_name, "aarch64-apple-macosx") or
+        std.mem.startsWith(u8, target_name, "arm64-apple-macosx"))
+    {
         return .{
             .target = id.MACOS_ARM64_TARGET,
             .triple = id.MACOS_ARM64_TRIPLE,
@@ -213,19 +261,30 @@ pub fn resolveTargetAbiProfile(target_name: []const u8) ?TargetAbiProfile {
             .pointer_bits = 64,
         };
     }
-    if (std.mem.eql(u8, target_name, id.IOS_ARM64_TARGET)) {
+    if (std.mem.eql(u8, target_name, id.IOS_ARM64_SIM_TARGET) or
+        std.mem.eql(u8, target_name, "aarch64-ios-simulator") or
+        std.mem.eql(u8, target_name, "aarch64-apple-ios-simulator") or
+        std.mem.eql(u8, target_name, "arm64-apple-ios-simulator") or
+        ((std.mem.startsWith(u8, target_name, "aarch64-apple-ios") or
+            std.mem.startsWith(u8, target_name, "arm64-apple-ios")) and
+            std.mem.endsWith(u8, target_name, "-simulator")))
+    {
         return .{
-            .target = id.IOS_ARM64_TARGET,
-            .triple = id.IOS_ARM64_TRIPLE,
+            .target = id.IOS_ARM64_SIM_TARGET,
+            .triple = id.IOS_ARM64_SIM_TRIPLE,
             .datalayout = id.ARM64_MACHO_DATALAYOUT,
             .calling_convention = "darwin_arm64_c",
             .pointer_bits = 64,
         };
     }
-    if (std.mem.eql(u8, target_name, id.IOS_ARM64_SIM_TARGET)) {
+    if (std.mem.eql(u8, target_name, id.IOS_ARM64_TARGET) or
+        std.mem.eql(u8, target_name, "aarch64-ios") or
+        std.mem.startsWith(u8, target_name, "aarch64-apple-ios") or
+        std.mem.startsWith(u8, target_name, "arm64-apple-ios"))
+    {
         return .{
-            .target = id.IOS_ARM64_SIM_TARGET,
-            .triple = id.IOS_ARM64_SIM_TRIPLE,
+            .target = id.IOS_ARM64_TARGET,
+            .triple = id.IOS_ARM64_TRIPLE,
             .datalayout = id.ARM64_MACHO_DATALAYOUT,
             .calling_convention = "darwin_arm64_c",
             .pointer_bits = 64,
@@ -254,6 +313,7 @@ pub fn validateAbiEnvelope(allocator: std.mem.Allocator, bytes: []const u8) AbiE
 
     const p = parsed.value;
     const profile = resolveTargetAbiProfile(p.target.target) orelse return error.WrongTarget;
+    if (!std.mem.eql(u8, p.target.target, profile.target)) return error.WrongTarget;
     if (!std.mem.eql(u8, p.callingConvention, profile.calling_convention)) return error.UnsupportedCallingConvention;
     for (p.functions) |f| {
         if (!std.mem.eql(u8, f.callingConvention, profile.calling_convention)) {
@@ -440,4 +500,22 @@ test "abi v1.3.0 target profiles cover linux-aarch64-gnu, android-arm64, macos-a
     try std.testing.expectEqualStrings("darwin_arm64_c", ios_sim.calling_convention);
     try std.testing.expectEqualStrings(id.IOS_ARM64_SIM_TRIPLE, ios_sim.triple);
     try std.testing.expectEqualStrings(id.ARM64_MACHO_DATALAYOUT, ios_sim.datalayout);
+
+    // linux-aarch64-musl + canonical triple aliases
+    const linux_musl = resolveTargetAbiProfile("linux-aarch64-musl").?;
+    try std.testing.expectEqualStrings("aapcs64_c", linux_musl.calling_convention);
+    try std.testing.expectEqualStrings(id.LINUX_ARM64_MUSL_TRIPLE, linux_musl.triple);
+    try std.testing.expectEqualStrings(id.ARM64_ELF_DATALAYOUT, linux_musl.datalayout);
+    try std.testing.expectEqualStrings(id.LINUX_ARM64_MUSL_TARGET, resolveTargetAbiProfile("aarch64-unknown-linux-musl").?.target);
+
+    // Android API 24+ and arm64-apple-* triple aliases
+    try std.testing.expectEqualStrings(id.ANDROID_ARM64_TARGET, resolveTargetAbiProfile("aarch64-unknown-linux-android24").?.target);
+    try std.testing.expectEqualStrings(id.ANDROID_ARM64_TARGET, resolveTargetAbiProfile("aarch64-unknown-linux-android34").?.target);
+    try std.testing.expectEqualStrings(id.ANDROID_ARM64_TARGET, resolveTargetAbiProfile("aarch64-unknown-linux-android").?.target);
+    try std.testing.expectEqual(@as(?TargetAbiProfile, null), resolveTargetAbiProfile("aarch64-unknown-linux-android21"));
+    try std.testing.expectEqual(@as(?TargetAbiProfile, null), resolveTargetAbiProfile("aarch64-linux-android23"));
+    try std.testing.expectEqualStrings(id.MACOS_ARM64_TARGET, resolveTargetAbiProfile("arm64-apple-macosx13.0.0").?.target);
+    try std.testing.expectEqualStrings(id.MACOS_ARM64_TARGET, resolveTargetAbiProfile("arm64-apple-darwin").?.target);
+    try std.testing.expectEqualStrings(id.IOS_ARM64_TARGET, resolveTargetAbiProfile("arm64-apple-ios16.0").?.target);
+    try std.testing.expectEqualStrings(id.IOS_ARM64_SIM_TARGET, resolveTargetAbiProfile("arm64-apple-ios16.0-simulator").?.target);
 }

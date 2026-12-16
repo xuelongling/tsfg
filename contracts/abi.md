@@ -59,7 +59,7 @@ tsfg ↔ Zig ↔ C binding generation.
 `include/tsfg_runtime.h` keeps `TSFG_RUNTIME_ABI_VERSION == 1` and
 `TSFG_HOST_API_ABI_VERSION == 1` backward-compatible by guarding every new
 descriptor struct with a leading `uint32_t struct_size` field and exporting
-additive entrypoints (`libtsfg_runtime.a` exports 174 `tsfg_*` symbols with
+additive entrypoints (`libtsfg_runtime.a` exports 209 `tsfg_*` symbols with
 zero static Vulkan loader or compiler dependencies):
 
 - **Host Allocator & Job-System Delegation**: `TsfgAllocatorDesc`,

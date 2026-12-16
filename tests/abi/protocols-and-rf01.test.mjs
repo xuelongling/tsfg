@@ -8,6 +8,7 @@ import { rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import {
+  AARCH64_ELF_DATA_LAYOUT,
   ANDROID_ARM64_TARGET,
   contractSetId,
   effectHash,
@@ -15,8 +16,11 @@ import {
   HANDLE_LAYOUT,
   IOS_ARM64_SIM_TARGET,
   IOS_ARM64_TARGET,
+  LINUX_ARM64_MUSL_TARGET,
   LINUX_ARM64_TARGET,
+  LINUX_X64_TARGET,
   MACOS_ARM64_TARGET,
+  resolveTargetDescriptor,
   sha256,
   signatureHash,
   typeIdFnPtr,
@@ -25,6 +29,7 @@ import {
   typeIdScalar,
   typeIdSpan,
   typeIdStringView,
+  WASM32_WEB_TARGET,
   WINDOWS_X64_TARGET,
 } from '../../compiler/tsfg-identity.mjs';
 import { emitAbiArtifact, validateAbiArtifact } from '../../compiler/abi.mjs';
@@ -390,7 +395,7 @@ test('R04 Native Patch (.tpatch) ARM64 & iOS compliance validation (JS === Zig p
   const captureHash = sha256('capture-env-v1');
   const schemaV1 = sha256('module-static-schema-v1');
 
-  const makePatch = (target, format, abiCallConv) =>
+  const makePatch = (target, format, abiCallConv, tierAdapter = 'direct_c_abi') =>
     emitNativePatch({
       abiHash: sha256(`abi-${target.target}`),
       artifact: { byteSize: 4096, format, sha256: sha256(`artifact-${target.target}-${format}`) },
@@ -405,7 +410,7 @@ test('R04 Native Patch (.tpatch) ARM64 & iOS compliance validation (JS === Zig p
           functionId: fnId,
           signatureHash: sigHash,
           stackMap: [],
-          tierAdapter: 'direct_c_abi',
+          tierAdapter,
         },
       ],
       moduleId: sha256('/src/hot.ts'),
@@ -414,21 +419,28 @@ test('R04 Native Patch (.tpatch) ARM64 & iOS compliance validation (JS === Zig p
       target,
     });
 
-  // Valid ARM64 patches accepted by BOTH JS and Zig
+  // Valid ARM64, x86_64, and wasm32-web patches accepted by BOTH JS and Zig
   const validCases = [
-    [IOS_ARM64_TARGET, 'macho-static-obj', 'darwin_arm64_c'],
-    [IOS_ARM64_SIM_TARGET, 'macho-static-obj', 'darwin_arm64_c'],
-    [MACOS_ARM64_TARGET, 'macho-dylib', 'darwin_arm64_c'],
-    [MACOS_ARM64_TARGET, 'macho-static-obj', 'darwin_arm64_c'],
-    [LINUX_ARM64_TARGET, 'elf-so', 'aapcs64_c'],
-    [LINUX_ARM64_TARGET, 'elf-static-obj', 'aapcs64_c'],
-    [ANDROID_ARM64_TARGET, 'elf-so', 'aapcs64_c'],
-    [ANDROID_ARM64_TARGET, 'elf-static-obj', 'aapcs64_c'],
+    [IOS_ARM64_TARGET, 'macho-static-obj', 'darwin_arm64_c', 'direct_c_abi'],
+    [IOS_ARM64_SIM_TARGET, 'macho-static-obj', 'darwin_arm64_c', 'direct_c_abi'],
+    [MACOS_ARM64_TARGET, 'macho-dylib', 'darwin_arm64_c', 'direct_c_abi'],
+    [MACOS_ARM64_TARGET, 'macho-static-obj', 'darwin_arm64_c', 'direct_c_abi'],
+    [LINUX_ARM64_TARGET, 'elf-so', 'aapcs64_c', 'direct_c_abi'],
+    [LINUX_ARM64_TARGET, 'elf-static-obj', 'aapcs64_c', 'direct_c_abi'],
+    [LINUX_ARM64_MUSL_TARGET, 'elf-so', 'aapcs64_c', 'direct_c_abi'],
+    [LINUX_ARM64_MUSL_TARGET, 'elf-static-obj', 'aapcs64_c', 'direct_c_abi'],
+    [ANDROID_ARM64_TARGET, 'elf-so', 'aapcs64_c', 'direct_c_abi'],
+    [ANDROID_ARM64_TARGET, 'elf-static-obj', 'aapcs64_c', 'direct_c_abi'],
+    [WINDOWS_X64_TARGET, 'coff-dll', 'win64_c', 'direct_c_abi'],
+    [WINDOWS_X64_TARGET, 'coff-obj', 'win64_c', 'direct_c_abi'],
+    [LINUX_X64_TARGET, 'elf-so', 'sysv_c', 'direct_c_abi'],
+    [LINUX_X64_TARGET, 'elf-static-obj', 'sysv_c', 'direct_c_abi'],
+    [WASM32_WEB_TARGET, 'wasm-dylink', 'wasm32_c', 'wasm_table_slot'],
   ];
-  for (const [target, fmt, cc] of validCases) {
-    const p = makePatch(target, fmt, cc);
+  for (const [target, fmt, cc, adapter] of validCases) {
+    const p = makePatch(target, fmt, cc, adapter);
     validateNativePatch(p.bytes);
-    assert.equal(zigValidate(validatorExe, 'native-patch', p.bytes).status, 0, `${target.target}/${fmt}/${cc}`);
+    assert.equal(zigValidate(validatorExe, 'native-patch', p.bytes).status, 0, `${target.target}/${fmt}/${cc}/${adapter}`);
   }
 
   // Default callingConvention resolves `arm64-apple-*` triples to `darwin_arm64_c`
@@ -439,23 +451,53 @@ test('R04 Native Patch (.tpatch) ARM64 & iOS compliance validation (JS === Zig p
   );
   assert.equal(arm64AliasPatch.payload.functions[0].abiCallConv, 'darwin_arm64_c');
 
-  // Invalid format or callingConvention MUST be rejected by BOTH JS and Zig
+  // Invalid format, callingConvention, tierAdapter, or target metadata MUST be rejected by BOTH JS and Zig
   const invalidCases = [
-    [IOS_ARM64_TARGET, 'macho-dylib', 'darwin_arm64_c', /r04-patch-target-format-mismatch/],
-    [IOS_ARM64_SIM_TARGET, 'macho-dylib', 'darwin_arm64_c', /r04-patch-target-format-mismatch/],
-    [IOS_ARM64_TARGET, 'elf-so', 'darwin_arm64_c', /r04-patch-target-format-mismatch/],
-    [IOS_ARM64_TARGET, 'coff-dll', 'darwin_arm64_c', /r04-patch-target-format-mismatch/],
-    [IOS_ARM64_TARGET, 'macho-static-obj', 'aapcs64_c', /r04-patch-target-call-conv-mismatch/],
-    [IOS_ARM64_TARGET, 'macho-static-obj', 'win64_c', /r04-patch-target-call-conv-mismatch/],
-    [MACOS_ARM64_TARGET, 'elf-so', 'darwin_arm64_c', /r04-patch-target-format-mismatch/],
-    [MACOS_ARM64_TARGET, 'macho-dylib', 'aapcs64_c', /r04-patch-target-call-conv-mismatch/],
-    [LINUX_ARM64_TARGET, 'macho-dylib', 'aapcs64_c', /r04-patch-target-format-mismatch/],
-    [LINUX_ARM64_TARGET, 'elf-so', 'darwin_arm64_c', /r04-patch-target-call-conv-mismatch/],
-    [ANDROID_ARM64_TARGET, 'elf-so', 'win64_c', /r04-patch-target-call-conv-mismatch/],
+    [IOS_ARM64_TARGET, 'macho-dylib', 'darwin_arm64_c', 'direct_c_abi', /r04-patch-target-format-mismatch/],
+    [IOS_ARM64_SIM_TARGET, 'macho-dylib', 'darwin_arm64_c', 'direct_c_abi', /r04-patch-target-format-mismatch/],
+    [IOS_ARM64_TARGET, 'elf-so', 'darwin_arm64_c', 'direct_c_abi', /r04-patch-target-format-mismatch/],
+    [IOS_ARM64_TARGET, 'coff-dll', 'darwin_arm64_c', 'direct_c_abi', /r04-patch-target-format-mismatch/],
+    [IOS_ARM64_TARGET, 'macho-static-obj', 'aapcs64_c', 'direct_c_abi', /r04-patch-target-call-conv-mismatch/],
+    [IOS_ARM64_TARGET, 'macho-static-obj', 'win64_c', 'direct_c_abi', /r04-patch-target-call-conv-mismatch/],
+    [MACOS_ARM64_TARGET, 'elf-so', 'darwin_arm64_c', 'direct_c_abi', /r04-patch-target-format-mismatch/],
+    [MACOS_ARM64_TARGET, 'macho-dylib', 'aapcs64_c', 'direct_c_abi', /r04-patch-target-call-conv-mismatch/],
+    [LINUX_ARM64_TARGET, 'macho-dylib', 'aapcs64_c', 'direct_c_abi', /r04-patch-target-format-mismatch/],
+    [LINUX_ARM64_TARGET, 'elf-so', 'darwin_arm64_c', 'direct_c_abi', /r04-patch-target-call-conv-mismatch/],
+    [ANDROID_ARM64_TARGET, 'elf-so', 'win64_c', 'direct_c_abi', /r04-patch-target-call-conv-mismatch/],
+    // Explicit x86_64 format & callingConvention locks
+    [WINDOWS_X64_TARGET, 'elf-so', 'win64_c', 'direct_c_abi', /r04-patch-target-format-mismatch/],
+    [WINDOWS_X64_TARGET, 'macho-dylib', 'win64_c', 'direct_c_abi', /r04-patch-target-format-mismatch/],
+    [WINDOWS_X64_TARGET, 'coff-dll', 'sysv_c', 'direct_c_abi', /r04-patch-target-call-conv-mismatch/],
+    [LINUX_X64_TARGET, 'coff-dll', 'sysv_c', 'direct_c_abi', /r04-patch-target-format-mismatch/],
+    [LINUX_X64_TARGET, 'macho-dylib', 'sysv_c', 'direct_c_abi', /r04-patch-target-format-mismatch/],
+    [LINUX_X64_TARGET, 'elf-so', 'win64_c', 'direct_c_abi', /r04-patch-target-call-conv-mismatch/],
+    // Target <-> tierAdapter parity across JS and Zig
+    [WASM32_WEB_TARGET, 'wasm-dylink', 'wasm32_c', 'direct_c_abi', /r04-patch-target-tier-adapter-mismatch/],
+    [WINDOWS_X64_TARGET, 'coff-dll', 'win64_c', 'wasm_table_slot', /r04-patch-target-tier-adapter-mismatch/],
+    [MACOS_ARM64_TARGET, 'macho-dylib', 'darwin_arm64_c', 'wasm_table_slot', /r04-patch-target-tier-adapter-mismatch/],
+    // Target descriptor triple & llvmDataLayout validation parity across JS and Zig
+    [{ ...MACOS_ARM64_TARGET, llvmDataLayout: AARCH64_ELF_DATA_LAYOUT }, 'macho-dylib', 'darwin_arm64_c', 'direct_c_abi', /r04-patch-target/],
+    [{ ...MACOS_ARM64_TARGET, triple: 'x86_64-unknown-linux-gnu' }, 'macho-dylib', 'darwin_arm64_c', 'direct_c_abi', /r04-patch-target/],
+    [{ ...LINUX_ARM64_TARGET, pointerBits: 32 }, 'elf-so', 'aapcs64_c', 'direct_c_abi', /r04-patch-target/],
   ];
-  for (const [target, fmt, cc, errRe] of invalidCases) {
-    const p = makePatch(target, fmt, cc);
-    assert.throws(() => validateNativePatch(p.bytes), errRe, `${target.target}/${fmt}/${cc} JS`);
-    assert.notEqual(zigValidate(validatorExe, 'native-patch', p.bytes).status, 0, `${target.target}/${fmt}/${cc} Zig`);
+  for (const [target, fmt, cc, adapter, errRe] of invalidCases) {
+    const p = makePatch(target, fmt, cc, adapter);
+    assert.throws(() => validateNativePatch(p.bytes), errRe, `${target.target}/${fmt}/${cc}/${adapter} JS`);
+    assert.notEqual(zigValidate(validatorExe, 'native-patch', p.bytes).status, 0, `${target.target}/${fmt}/${cc}/${adapter} Zig`);
   }
+});
+
+test('R04 Target Descriptor resolution covers linux-aarch64-musl, Android API 24+, and arm64-apple-* aliases', () => {
+  assert.equal(resolveTargetDescriptor('linux-aarch64-musl').triple, 'aarch64-unknown-linux-musl');
+  assert.equal(resolveTargetDescriptor('aarch64-unknown-linux-musl').target, 'linux-aarch64-musl');
+  assert.equal(resolveTargetDescriptor('aarch64-linux-musl').target, 'linux-aarch64-musl');
+  assert.equal(resolveTargetDescriptor('aarch64-unknown-linux-android').target, 'android-arm64');
+  assert.equal(resolveTargetDescriptor('aarch64-unknown-linux-android24').target, 'android-arm64');
+  assert.equal(resolveTargetDescriptor('aarch64-unknown-linux-android34').target, 'android-arm64');
+  assert.throws(() => resolveTargetDescriptor('aarch64-unknown-linux-android21'), /r04-unknown-target/);
+  assert.throws(() => resolveTargetDescriptor('aarch64-linux-android23'), /r04-unknown-target/);
+  assert.equal(resolveTargetDescriptor('arm64-apple-darwin').target, 'macos-arm64');
+  assert.equal(resolveTargetDescriptor('arm64-apple-macosx13.0.0').target, 'macos-arm64');
+  assert.equal(resolveTargetDescriptor('arm64-apple-ios16.0').target, 'ios-arm64');
+  assert.equal(resolveTargetDescriptor('arm64-apple-ios16.0-simulator').target, 'ios-arm64-sim');
 });

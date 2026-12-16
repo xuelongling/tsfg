@@ -512,8 +512,9 @@ test "Release audit: PE/ELF forbidden deps, GLIBC ceiling, and x86-64-v2 disasse
 test "CompileOptionsC & AOT target triple helpers match C-ABI header" {
     const opts = core_mod.CompileOptionsC{};
     try std.testing.expectEqual(@as(u32, 1), opts.abi_version);
-    try std.testing.expectEqualStrings("x86_64-pc-windows-msvc", aot_mod.targetToTriple("windows-x86_64-msvc"));
-    try std.testing.expectEqualStrings("x86_64-unknown-linux-gnu", aot_mod.targetToTriple("linux-x86_64-gnu"));
+    try std.testing.expectEqualStrings("x86_64-pc-windows-msvc", try aot_mod.targetToTriple("windows-x86_64-msvc"));
+    try std.testing.expectEqualStrings("x86_64-unknown-linux-gnu", try aot_mod.targetToTriple("linux-x86_64-gnu"));
+    try std.testing.expectError(error.UnsupportedTarget, aot_mod.targetToTriple("bogus-arch-os"));
 
     var sdk = try paths.SdkPaths.discover(std.testing.allocator, std.testing.io);
     defer sdk.deinit();
@@ -714,7 +715,7 @@ test "pkg-tmeta-policy projects ECS components/queries and enforces effectPolici
         \\{"components":[{"name":"Velocity"},{"name":"Position"}],"ecsSystems":[{"name":"move","accesses":[{"component":"Velocity","access":"read"},{"component":"Position","access":"write"}]}],"functions":[{"id":"fn:/src/main.ts:tickFrame","name":"tickFrame","effects":["alloc","gc_touch","heap_alloc"]}]}
     ;
     const abi_hash = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
-    const env_bytes = try pkg_tmeta.buildCanonicalTmetaEnvelopeFromCoreAlloc(alloc, "ecs_demo", abi_hash, core_tmeta);
+    const env_bytes = try pkg_tmeta.buildCanonicalTmetaEnvelopeFromCoreAlloc(alloc, "ecs_demo", abi_hash, core_tmeta, rt.r04_identity.TARGET_NAME);
     defer alloc.free(env_bytes);
 
     try rt.r04_protocols.validateTmetaEnvelope(alloc, env_bytes, abi_hash);
@@ -1273,8 +1274,9 @@ test "wasm32-web emit flags, variant paths, ABI spec, cache keys, and static run
     try std.testing.expectEqualStrings("dist/app.single.wasm", p3);
 
     // Linux ABI calling convention matches contracts/abi.schema.json (`sysv_c`)
-    try std.testing.expectEqualStrings("sysv_c", pkg_mod.resolveTargetAbiSpec("linux-x86_64-gnu").calling_convention);
-    try std.testing.expectEqualStrings("wasm32_c", pkg_mod.resolveTargetAbiSpec("wasm32-web").calling_convention);
+    try std.testing.expectEqualStrings("sysv_c", (try pkg_mod.resolveTargetAbiSpec("linux-x86_64-gnu")).calling_convention);
+    try std.testing.expectEqualStrings("wasm32_c", (try pkg_mod.resolveTargetAbiSpec("wasm32-web")).calling_convention);
+    try std.testing.expectError(error.UnsupportedTarget, pkg_mod.resolveTargetAbiSpec("unknown-triple-xyz"));
 
     // Workspace cache key distinguishes wasm32-web threading modes and targets
     const k_single = try ws_cache.computeBuildKeyWithThreadingAlloc(alloc, "{}", "full", "aot", "", true, true, "wasm32-web", "wasm", "release", "single", &.{}, &.{});
@@ -1491,21 +1493,33 @@ test "ARM64/macOS/Android/iOS target aliases, triples, modes, iOS fail-closed co
     defer arena.deinit();
     const a = arena.allocator();
 
-    // 1. Canonical target normalization & triples
+    // 1. Canonical target normalization & triples (including all unified aliases)
     try std.testing.expectEqualStrings("linux-aarch64-gnu", args_mod.normalizeTargetName("linux-arm64").?);
     try std.testing.expectEqualStrings("linux-aarch64-gnu", args_mod.normalizeTargetName("linux-aarch64-gnu").?);
+    try std.testing.expectEqualStrings("linux-aarch64-musl", args_mod.normalizeTargetName("linux-aarch64-musl").?);
+    try std.testing.expectEqualStrings("ohos-arm64", args_mod.normalizeTargetName("ohos-arm64").?);
+    try std.testing.expectEqualStrings("windows-x86_64-msvc", args_mod.normalizeTargetName("windows-x64").?);
     try std.testing.expectEqualStrings("macos-arm64", args_mod.normalizeTargetName("aarch64-apple-darwin").?);
+    try std.testing.expectEqualStrings("macos-arm64", args_mod.normalizeTargetName("arm64-apple-darwin").?);
     try std.testing.expectEqualStrings("android-arm64", args_mod.normalizeTargetName("aarch64-linux-android").?);
+    try std.testing.expectEqualStrings("android-arm64", args_mod.normalizeTargetName("aarch64-linux-android28").?);
+    try std.testing.expectEqualStrings("android-arm64", args_mod.normalizeTargetName("aarch64-linux-android35").?);
     try std.testing.expectEqualStrings("ios-arm64", args_mod.normalizeTargetName("aarch64-apple-ios").?);
+    try std.testing.expectEqualStrings("ios-arm64", args_mod.normalizeTargetName("arm64-apple-ios16.0").?);
     try std.testing.expectEqualStrings("ios-arm64-sim", args_mod.normalizeTargetName("aarch64-apple-ios-simulator").?);
+    try std.testing.expectEqualStrings("ios-arm64-sim", args_mod.normalizeTargetName("arm64-apple-ios16.0-simulator").?);
+    try std.testing.expectEqualStrings("ios-arm64-sim", args_mod.normalizeTargetName("ios-arm64-simulator").?);
+    try std.testing.expect(args_mod.normalizeTargetName("totally-unknown-target") == null);
 
-    try std.testing.expectEqualStrings("aarch64-unknown-linux-gnu", aot_mod.targetToTriple("linux-arm64"));
-    try std.testing.expectEqualStrings("aarch64-apple-macosx13.0.0", aot_mod.targetToTriple("macos-arm64"));
-    try std.testing.expectEqualStrings("aarch64-linux-android24", aot_mod.targetToTriple("android-arm64"));
-    try std.testing.expectEqualStrings("aarch64-apple-ios16.0", aot_mod.targetToTriple("ios-arm64"));
-    try std.testing.expectEqualStrings("aarch64-apple-ios16.0-simulator", aot_mod.targetToTriple("ios-arm64-sim"));
+    try std.testing.expectEqualStrings("aarch64-unknown-linux-gnu", try aot_mod.targetToTriple("linux-arm64"));
+    try std.testing.expectEqualStrings("aarch64-unknown-linux-musl", try aot_mod.targetToTriple("linux-aarch64-musl"));
+    try std.testing.expectEqualStrings("aarch64-linux-ohos", try aot_mod.targetToTriple("ohos-arm64"));
+    try std.testing.expectEqualStrings("aarch64-apple-macosx13.0.0", try aot_mod.targetToTriple("macos-arm64"));
+    try std.testing.expectEqualStrings("aarch64-linux-android24", try aot_mod.targetToTriple("android-arm64"));
+    try std.testing.expectEqualStrings("aarch64-apple-ios16.0", try aot_mod.targetToTriple("ios-arm64"));
+    try std.testing.expectEqualStrings("aarch64-apple-ios16.0-simulator", try aot_mod.targetToTriple("ios-arm64-sim"));
 
-    // 2. Mode normalization and output paths (including macOS watch epoch paths)
+    // 2. Mode normalization and output paths (including macOS watch epoch paths & cache key isolation)
     try std.testing.expectEqualStrings("hot-so", aot_mod.effectiveAotMode("linux-aarch64-gnu", "hot-dll"));
     try std.testing.expectEqualStrings("hot-so", aot_mod.effectiveAotMode("android-arm64", "hot-so"));
     try std.testing.expectEqualStrings("hot-dylib", aot_mod.effectiveAotMode("macos-arm64", "hot-so"));
@@ -1523,15 +1537,36 @@ test "ARM64/macOS/Android/iOS target aliases, triples, modes, iOS fail-closed co
     defer alloc.free(mac_watch_out);
     try std.testing.expectEqualStrings("/out/libgame_hud.3.dylib", mac_watch_out);
 
-    // 3. CLI parsing accepts ARM64 aliases and fails closed for disallowed iOS modes
+    const ws_cache = @import("workspace-cache.zig");
+    const k_mac_rel = try ws_cache.computeBuildKeyFullAlloc(alloc, "{}", "full", "aot", "", true, true, "macos-arm64", "hot-dylib", "release-patchable", "auto", null, "libgame_hud.dylib", &.{}, &.{});
+    defer alloc.free(k_mac_rel.prefixed);
+    const k_mac_w2 = try ws_cache.computeBuildKeyFullAlloc(alloc, "{}", "full", "aot", "", true, true, "macos-arm64", "hot-dylib", "release-patchable", "auto", null, "libgame_hud.2.dylib", &.{}, &.{});
+    defer alloc.free(k_mac_w2.prefixed);
+    try std.testing.expect(!std.mem.eql(u8, k_mac_rel.prefixed, k_mac_w2.prefixed));
+
+    // 3. CLI parsing accepts ARM64 aliases, pkg --target, --profile=<val>, and fails closed for disallowed iOS modes & --fast-dev --profile lto
     const aot_arm64 = try args_mod.parseArgs(a, &.{ "aot", "app.ts", "--target", "linux-arm64", "--mode", "hot-so" });
     try std.testing.expect(aot_arm64 == .aot);
     try std.testing.expectEqualStrings("linux-aarch64-gnu", aot_arm64.aot.target);
 
-    const aot_mac = try args_mod.parseArgs(a, &.{ "aot", "app.ts", "--target", "aarch64-apple-darwin", "--mode", "hot-dylib" });
+    const aot_mac = try args_mod.parseArgs(a, &.{ "aot", "app.ts", "--target", "arm64-apple-darwin", "--mode", "hot-dylib", "--profile=release-lto" });
     try std.testing.expect(aot_mac == .aot);
     try std.testing.expectEqualStrings("macos-arm64", aot_mac.aot.target);
     try std.testing.expectEqualStrings("hot-dylib", aot_mac.aot.mode);
+    try std.testing.expectEqualStrings("release-lto", aot_mac.aot.profile);
+
+    const bld_prof_eq = try args_mod.parseArgs(a, &.{ "build", "proj", "--profile=release-lto" });
+    try std.testing.expect(bld_prof_eq == .build);
+    try std.testing.expectEqualStrings("release-lto", bld_prof_eq.build.profile);
+
+    const pkg_arm64 = try args_mod.parseArgs(a, &.{ "pkg", "pack", "proj", "--target", "linux-arm64" });
+    try std.testing.expect(pkg_arm64 == .pkg);
+    try std.testing.expectEqualStrings("linux-aarch64-gnu", pkg_arm64.pkg.build_target);
+
+    const fast_lto = try args_mod.parseArgs(a, &.{ "aot", "app.ts", "--fast-dev", "--profile", "lto", "--mode", "obj" });
+    try std.testing.expect(fast_lto == .usage_error);
+    const fast_lto_eq = try args_mod.parseArgs(a, &.{ "aot", "app.ts", "--fast-dev", "--profile=lto", "--mode", "obj" });
+    try std.testing.expect(fast_lto_eq == .usage_error);
 
     const aot_ios_ok = try args_mod.parseArgs(a, &.{ "aot", "app.ts", "--target", "ios-arm64", "--mode", "static-obj", "--static-module", "hud_mod" });
     try std.testing.expect(aot_ios_ok == .aot);
@@ -1540,27 +1575,50 @@ test "ARM64/macOS/Android/iOS target aliases, triples, modes, iOS fail-closed co
     const aot_iossim_ok = try args_mod.parseArgs(a, &.{ "aot", "app.ts", "--target", "ios-arm64-sim", "--mode", "static-obj" });
     try std.testing.expect(aot_iossim_ok == .aot);
 
-    for ([_][]const u8{ "ios-arm64", "ios-arm64-sim" }) |ios_t| {
+    for ([_][]const u8{ "ios-arm64", "ios-arm64-sim", "arm64-apple-ios16.0", "arm64-apple-ios16.0-simulator" }) |ios_t| {
         for ([_][]const u8{ "hot-dylib", "hot-so", "hot-dll", "dylib", "so", "dll", "exe" }) |bad_m| {
             const rej = try args_mod.parseArgs(a, &.{ "aot", "app.ts", "--target", ios_t, "--mode", bad_m });
             try std.testing.expect(rej == .usage_error);
             try std.testing.expect(std.mem.indexOf(u8, rej.usage_error, "App Store compliance") != null);
+
+            // Even without --emit / --aot, explicit --mode on iOS build must fail closed!
+            const bld_rej = try args_mod.parseArgs(a, &.{ "build", "proj", "--target", ios_t, "--mode", bad_m });
+            try std.testing.expect(bld_rej == .usage_error);
+            try std.testing.expect(std.mem.indexOf(u8, bld_rej.usage_error, "App Store compliance") != null);
         }
     }
 
+    // Upfront workspace validation rejects iOS violation before building any earlier target
+    const ios_ws_json =
+        \\{"targets":[
+        \\  {"name":"ok_mod","entryFile":"a.ts","emit":["tbc","static-obj"]},
+        \\  {"name":"bad_mod","entryFile":"b.ts","emit":["tbc","hot-dylib"]}
+        \\]}
+    ;
+    const ios_ws_parsed = try std.json.parseFromSlice(std.json.Value, alloc, ios_ws_json, .{});
+    defer ios_ws_parsed.deinit();
+    try std.testing.expectError(
+        error.IosDynamicCodeForbidden,
+        ws_manifest.loadWorkspaceTargetsAlloc(alloc, io, "/tmp/ws", "/tmp/ws/tsfg.project.json", ios_ws_parsed.value.object, .{ .target = "ios-arm64" }),
+    );
+
     // 4. ABI specs match LLVM 22.1.6 DataLayouts & calling conventions (including full-triple aliases)
-    const linux_arm_abi = pkg_mod.resolveTargetAbiSpec("linux-aarch64-gnu");
+    const linux_arm_abi = try pkg_mod.resolveTargetAbiSpec("linux-aarch64-gnu");
     try std.testing.expectEqualStrings("aapcs64_c", linux_arm_abi.calling_convention);
     try std.testing.expect(std.mem.startsWith(u8, linux_arm_abi.llvm_data_layout, "e-m:e-"));
-    const linux_arm_triple_abi = pkg_mod.resolveTargetAbiSpec("aarch64-unknown-linux-gnu");
+    const linux_arm_triple_abi = try pkg_mod.resolveTargetAbiSpec("aarch64-unknown-linux-gnu");
     try std.testing.expectEqualStrings("linux-aarch64-gnu", linux_arm_triple_abi.target);
     try std.testing.expectEqualStrings("aapcs64_c", linux_arm_triple_abi.calling_convention);
-    const mac_arm_abi = pkg_mod.resolveTargetAbiSpec("aarch64-apple-macosx13.0.0");
+    const mac_arm_abi = try pkg_mod.resolveTargetAbiSpec("aarch64-apple-macosx13.0.0");
     try std.testing.expectEqualStrings("macos-arm64", mac_arm_abi.target);
     try std.testing.expectEqualStrings("darwin_arm64_c", mac_arm_abi.calling_convention);
     try std.testing.expect(std.mem.startsWith(u8, mac_arm_abi.llvm_data_layout, "e-m:o-"));
 
-    // 5. paths.zig resolves ld64.lld from companion toolchain and runtime-targets/lib/<slug>/libtsfg_runtime.a
+    // 5. paths.zig normalizes raw triples in targetRuntimeMatrixSlug & resolves ld64.lld + runtime-targets
+    try std.testing.expectEqualStrings("macos-arm64", paths.SdkPaths.targetRuntimeMatrixSlug("aarch64-apple-macosx13.0.0", null));
+    try std.testing.expectEqualStrings("ios-arm64-sim", paths.SdkPaths.targetRuntimeMatrixSlug("arm64-apple-ios16.0-simulator", null));
+    try std.testing.expectEqualStrings("android-arm64", paths.SdkPaths.targetRuntimeMatrixSlug("aarch64-linux-android35", null));
+
     var tmp_dir = std.testing.tmpDir(.{});
     defer tmp_dir.cleanup();
     const tmp_abs = try std.fs.path.join(alloc, &.{ ".zig-cache", "tmp", &tmp_dir.sub_path });
@@ -1594,11 +1652,12 @@ test "ARM64/macOS/Android/iOS target aliases, triples, modes, iOS fail-closed co
     try std.testing.expect(std.mem.indexOf(u8, got_arm_rt, "linux-arm64") != null);
 }
 
-test "cmd-release-audit: Mach-O 64 (CPU_TYPE_ARM64, LC_CODE_SIGNATURE, LC_BUILD_VERSION, truncation) and Android 16KB PT_LOAD" {
+test "cmd-release-audit: Mach-O 64 (CS_SuperBlob + CS_CodeDirectory, upward/lazy dylib, name_off>=24) and ELF64 (PT_DYNAMIC stripped, unconditional bounds, % p_align)" {
     const alloc = std.testing.allocator;
 
-    // Build synthetic Mach-O 64 arm64 dylib with LC_BUILD_VERSION (MACOS=1, 13.0 / 14.0) + LC_CODE_SIGNATURE
-    var macho_buf = [_]u8{0} ** 128;
+    // Build synthetic Mach-O 64 arm64 dylib with LC_BUILD_VERSION (MACOS=1, 13.0 / 14.0) + valid CS_SuperBlob + CS_CodeDirectory
+    // SuperBlob at offset 96: 12-byte header + 8-byte BlobIndex + 44-byte CodeDirectory = 64 bytes (96..160)
+    var macho_buf = [_]u8{0} ** 256;
     std.mem.writeInt(u32, macho_buf[0..4], audit_mod.MH_MAGIC_64, .little);
     std.mem.writeInt(u32, macho_buf[4..8], audit_mod.CPU_TYPE_ARM64, .little);
     std.mem.writeInt(u32, macho_buf[12..16], audit_mod.MH_DYLIB, .little);
@@ -1610,13 +1669,21 @@ test "cmd-release-audit: Mach-O 64 (CPU_TYPE_ARM64, LC_CODE_SIGNATURE, LC_BUILD_
     std.mem.writeInt(u32, macho_buf[40..44], audit_mod.PLATFORM_MACOS, .little);
     std.mem.writeInt(u32, macho_buf[44..48], (13 << 16), .little);
     std.mem.writeInt(u32, macho_buf[48..52], (14 << 16), .little);
-    // Cmd 1 @ 56: LC_CODE_SIGNATURE (size 16) pointing to offset 96, size 16
+    // Cmd 1 @ 56: LC_CODE_SIGNATURE (size 16) pointing to offset 96, size 64
     std.mem.writeInt(u32, macho_buf[56..60], audit_mod.LC_CODE_SIGNATURE, .little);
     std.mem.writeInt(u32, macho_buf[60..64], 16, .little);
     std.mem.writeInt(u32, macho_buf[64..68], 96, .little);
-    std.mem.writeInt(u32, macho_buf[68..72], 16, .little);
-    // SuperBlob magic at offset 96 (big-endian 0xfade0cc0)
+    std.mem.writeInt(u32, macho_buf[68..72], 64, .little);
+    // CS_SuperBlob @ 96: magic=0xfade0cc0, length=64, count=1
     std.mem.writeInt(u32, macho_buf[96..100], audit_mod.CSMAGIC_EMBEDDED_SIGNATURE, .big);
+    std.mem.writeInt(u32, macho_buf[100..104], 64, .big);
+    std.mem.writeInt(u32, macho_buf[104..108], 1, .big);
+    // CS_BlobIndex[0] @ 108: type=0 (CSSLOT_CODEDIRECTORY), offset=20
+    std.mem.writeInt(u32, macho_buf[108..112], 0, .big);
+    std.mem.writeInt(u32, macho_buf[112..116], 20, .big);
+    // CS_CodeDirectory @ 116: magic=0xfade0c02, length=44
+    std.mem.writeInt(u32, macho_buf[116..120], audit_mod.CSMAGIC_CODEDIRECTORY, .big);
+    std.mem.writeInt(u32, macho_buf[120..124], 44, .big);
 
     var m_info = try audit_mod.inspectMachO64BytesAlloc(alloc, &macho_buf);
     defer m_info.deinit();
@@ -1630,6 +1697,39 @@ test "cmd-release-audit: Mach-O 64 (CPU_TYPE_ARM64, LC_CODE_SIGNATURE, LC_BUILD_
     try std.testing.expectEqual(@as(u32, 1), m_info.code_signature_count);
     try std.testing.expect(m_info.code_signature_valid_superblob);
     try std.testing.expect(m_info.isOk());
+
+    // Fake 4-byte 0xfade0cc0 LC_CODE_SIGNATURE (missing CS_SuperBlob length/count & CS_CodeDirectory) MUST fail closed!
+    var macho_fake_sig = macho_buf;
+    std.mem.writeInt(u32, macho_fake_sig[68..72], 4, .little);
+    var m_fake = try audit_mod.inspectMachO64BytesAlloc(alloc, &macho_fake_sig);
+    defer m_fake.deinit();
+    try std.testing.expect(!m_fake.code_signature_valid_superblob);
+    try std.testing.expect(!m_fake.isOk());
+
+    // LC_LOAD_UPWARD_DYLIB loading forbidden libnode.dylib MUST fail closed!
+    var macho_upward = macho_buf;
+    std.mem.writeInt(u32, macho_upward[16..20], 3, .little);
+    std.mem.writeInt(u32, macho_upward[20..24], 40 + 40, .little);
+    // Move SuperBlob to offset 160
+    std.mem.writeInt(u32, macho_upward[64..68], 160, .little);
+    @memcpy(macho_upward[160..224], macho_buf[96..160]);
+    // Cmd 2 @ 72: LC_LOAD_UPWARD_DYLIB (size 40, name_off=24, "libnode.dylib\0")
+    std.mem.writeInt(u32, macho_upward[72..76], audit_mod.LC_LOAD_UPWARD_DYLIB, .little);
+    std.mem.writeInt(u32, macho_upward[76..80], 40, .little);
+    std.mem.writeInt(u32, macho_upward[80..84], 24, .little);
+    @memcpy(macho_upward[96 .. 96 + 14], "libnode.dylib\x00");
+    var m_upw = try audit_mod.inspectMachO64BytesAlloc(alloc, &macho_upward);
+    defer m_upw.deinit();
+    try std.testing.expectEqual(@as(usize, 1), m_upw.forbidden.len);
+    try std.testing.expect(!m_upw.isOk());
+
+    // name_off < 24 in dylib command MUST fail closed as truncated/malformed!
+    var macho_bad_nameoff = macho_upward;
+    std.mem.writeInt(u32, macho_bad_nameoff[80..84], 8, .little);
+    var m_bno = try audit_mod.inspectMachO64BytesAlloc(alloc, &macho_bad_nameoff);
+    defer m_bno.deinit();
+    try std.testing.expect(m_bno.load_commands_truncated);
+    try std.testing.expect(!m_bno.isOk());
 
     // Truncated Mach-O load commands (cmdsize=0 or sizeofcmds > buf.len) must fail closed
     var macho_trunc = macho_buf;
@@ -1645,7 +1745,7 @@ test "cmd-release-audit: Mach-O 64 (CPU_TYPE_ARM64, LC_CODE_SIGNATURE, LC_BUILD_
     std.mem.writeInt(u32, macho_dup[20..24], 56, .little);
     std.mem.writeInt(u32, macho_dup[72..76], audit_mod.LC_CODE_SIGNATURE, .little);
     std.mem.writeInt(u32, macho_dup[76..80], 16, .little);
-    std.mem.writeInt(u32, macho_dup[80..84], 112, .little); // points to zeros (invalid magic)
+    std.mem.writeInt(u32, macho_dup[80..84], 176, .little); // points to zeros (invalid magic)
     std.mem.writeInt(u32, macho_dup[84..88], 16, .little);
     var m_dup = try audit_mod.inspectMachO64BytesAlloc(alloc, &macho_dup);
     defer m_dup.deinit();
@@ -1684,6 +1784,7 @@ test "cmd-release-audit: Mach-O 64 (CPU_TYPE_ARM64, LC_CODE_SIGNATURE, LC_BUILD_
     try std.testing.expectEqual(@as(usize, 2), e_ok.pt_load_count);
     try std.testing.expectEqual(@as(u64, 0x4000), e_ok.min_pt_load_align);
     try std.testing.expect(e_ok.all_pt_load_16kb_aligned);
+    try std.testing.expect(e_ok.isOk());
 
     // Non-power-of-two 0xc000 (48 KB) must fail power-of-two check
     var elf_nonpow2 = elf_buf;
@@ -1693,6 +1794,15 @@ test "cmd-release-audit: Mach-O 64 (CPU_TYPE_ARM64, LC_CODE_SIGNATURE, LC_BUILD_
     try std.testing.expect(!e_np2.pt_load_power_of_two_ok);
     try std.testing.expect(!e_np2.all_pt_load_16kb_aligned);
 
+    // 64 KB p_align (0x10000) must enforce (p_offset % p_align) == (p_vaddr % p_align), NOT only % 0x4000!
+    var elf_64k_bad = elf_buf;
+    std.mem.writeInt(u64, elf_64k_bad[120 + 48 ..][0..8], 0x10000, .little);
+    // p_offset=128, p_vaddr=0x4080 -> congruent mod 0x4000, INCONGRUENT mod 0x10000!
+    var e_64k = try audit_mod.inspectElf64BytesAlloc(alloc, &elf_64k_bad, "2.36");
+    defer e_64k.deinit();
+    try std.testing.expect(!e_64k.pt_load_congruence_ok);
+    try std.testing.expect(!e_64k.all_pt_load_16kb_aligned);
+
     // Broken Android 15 congruence (p_offset % 0x4000 != p_vaddr % 0x4000) must fail
     var elf_incongruent = elf_buf;
     std.mem.writeInt(u64, elf_incongruent[120 + 16 ..][0..8], 0x4100, .little);
@@ -1701,13 +1811,67 @@ test "cmd-release-audit: Mach-O 64 (CPU_TYPE_ARM64, LC_CODE_SIGNATURE, LC_BUILD_
     try std.testing.expect(!e_inc.pt_load_congruence_ok);
     try std.testing.expect(!e_inc.all_pt_load_16kb_aligned);
 
-    // Out-of-bounds segment (p_offset + p_filesz > buf.len) must fail
+    // Out-of-bounds segment (p_offset + p_filesz > buf.len) must fail UNCONDITIONALLY in isOk()!
     var elf_oob = elf_buf;
     std.mem.writeInt(u64, elf_oob[120 + 32 ..][0..8], 9999, .little);
     var e_oob = try audit_mod.inspectElf64BytesAlloc(alloc, &elf_oob, "2.36");
     defer e_oob.deinit();
     try std.testing.expect(!e_oob.pt_load_bounds_ok);
     try std.testing.expect(!e_oob.all_pt_load_16kb_aligned);
+    try std.testing.expect(!e_oob.isOk());
+
+    // Section-header-stripped ELF64 (e_shoff=0, e_shnum=0) MUST still inspect PT_DYNAMIC DT_NEEDED & DT_VERNEED!
+    var elf_stripped = [_]u8{0} ** 512;
+    elf_stripped[0] = 0x7f;
+    elf_stripped[1] = 'E';
+    elf_stripped[2] = 'L';
+    elf_stripped[3] = 'F';
+    elf_stripped[4] = 2;
+    elf_stripped[5] = 1;
+    std.mem.writeInt(u16, elf_stripped[18..20], 62, .little); // EM_X86_64
+    std.mem.writeInt(u64, elf_stripped[32..40], 64, .little); // e_phoff = 64
+    std.mem.writeInt(u16, elf_stripped[54..56], 56, .little); // e_phentsize = 56
+    std.mem.writeInt(u16, elf_stripped[56..58], 2, .little); // e_phnum = 2 (PT_LOAD + PT_DYNAMIC)
+    // Phdr 0 @ 64: PT_LOAD covering [0..512] at vaddr 0
+    std.mem.writeInt(u32, elf_stripped[64..68], 1, .little);
+    std.mem.writeInt(u64, elf_stripped[64 + 32 ..][0..8], 512, .little);
+    std.mem.writeInt(u64, elf_stripped[64 + 48 ..][0..8], 0x1000, .little);
+    // Phdr 1 @ 120: PT_DYNAMIC at offset 192, size 96
+    std.mem.writeInt(u32, elf_stripped[120..124], 2, .little);
+    std.mem.writeInt(u64, elf_stripped[120 + 8 ..][0..8], 192, .little);
+    std.mem.writeInt(u64, elf_stripped[120 + 16 ..][0..8], 192, .little);
+    std.mem.writeInt(u64, elf_stripped[120 + 32 ..][0..8], 96, .little);
+    // Dynamic entries @ 192: DT_STRTAB=320, DT_STRSZ=64, DT_NEEDED=1("libnode.so"), DT_VERNEED=400, DT_VERNEEDNUM=1, DT_NULL
+    std.mem.writeInt(i64, elf_stripped[192..200], 5, .little);
+    std.mem.writeInt(u64, elf_stripped[200..208], 320, .little);
+    std.mem.writeInt(i64, elf_stripped[208..216], 10, .little);
+    std.mem.writeInt(u64, elf_stripped[216..224], 64, .little);
+    std.mem.writeInt(i64, elf_stripped[224..232], 1, .little);
+    std.mem.writeInt(u64, elf_stripped[232..240], 1, .little);
+    std.mem.writeInt(i64, elf_stripped[240..248], 0x6ffffffe, .little);
+    std.mem.writeInt(u64, elf_stripped[248..256], 400, .little);
+    std.mem.writeInt(i64, elf_stripped[256..264], 0x6fffffff, .little);
+    std.mem.writeInt(u64, elf_stripped[264..272], 1, .little);
+    std.mem.writeInt(i64, elf_stripped[272..280], 0, .little);
+    // .dynstr @ 320: "\0libnode.so\0libc.so.6\0GLIBC_2.38\0"
+    @memcpy(elf_stripped[320 .. 320 + 33], "\x00libnode.so\x00libc.so.6\x00GLIBC_2.38\x00");
+    // .gnu.version_r @ 400: Elf64_Verneed (16 bytes) + Elf64_Vernaux (16 bytes)
+    std.mem.writeInt(u16, elf_stripped[400..402], 1, .little); // vn_version
+    std.mem.writeInt(u16, elf_stripped[402..404], 1, .little); // vn_cnt
+    std.mem.writeInt(u32, elf_stripped[404..408], 12, .little); // vn_file -> "libc.so.6"
+    std.mem.writeInt(u32, elf_stripped[408..412], 16, .little); // vn_aux -> +16
+    std.mem.writeInt(u32, elf_stripped[412..416], 0, .little); // vn_next
+    std.mem.writeInt(u32, elf_stripped[416 + 8 ..][0..4], 22, .little); // vna_name -> "GLIBC_2.38"
+    std.mem.writeInt(u32, elf_stripped[416 + 12 ..][0..4], 0, .little); // vna_next
+
+    var e_strp = try audit_mod.inspectElf64BytesAlloc(alloc, &elf_stripped, "2.36");
+    defer e_strp.deinit();
+    try std.testing.expect(e_strp.has_pt_dynamic);
+    try std.testing.expectEqual(@as(usize, 1), e_strp.forbidden.len);
+    try std.testing.expectEqualStrings("libnode.so", e_strp.forbidden[0]);
+    try std.testing.expectEqual(@as(usize, 1), e_strp.glibc_violations.len);
+    try std.testing.expectEqualStrings("GLIBC_2.38", e_strp.glibc_violations[0]);
+    try std.testing.expect(!e_strp.isOk());
 
     // Truncated program header table (e_phnum=10 > buffer) must fail closed
     var elf_phdr_trunc = elf_buf;
@@ -1716,6 +1880,7 @@ test "cmd-release-audit: Mach-O 64 (CPU_TYPE_ARM64, LC_CODE_SIGNATURE, LC_BUILD_
     defer e_trunc.deinit();
     try std.testing.expect(e_trunc.phdr_table_truncated);
     try std.testing.expect(!e_trunc.all_pt_load_16kb_aligned);
+    try std.testing.expect(!e_trunc.isOk());
 
     // Lowering second PT_LOAD to 4 KB (0x1000) fails 16 KB check
     std.mem.writeInt(u64, elf_buf[120 + 48 ..][0..8], 0x1000, .little);

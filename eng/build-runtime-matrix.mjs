@@ -9,6 +9,7 @@ import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { canonical, contractSetId, sha256 } from '../compiler/tsfg-identity.mjs';
@@ -43,7 +44,7 @@ export const RUNTIME_MATRIX_TARGETS = Object.freeze([
   },
   {
     id: 'macos-arm64',
-    zigTarget: 'aarch64-macos',
+    zigTarget: 'aarch64-macos.13.0',
     zigCpu: null,
     triple: 'aarch64-apple-macosx13.0.0',
     libName: 'libtsfg_runtime.a',
@@ -60,7 +61,7 @@ export const RUNTIME_MATRIX_TARGETS = Object.freeze([
   },
   {
     id: 'ios-arm64',
-    zigTarget: 'aarch64-ios',
+    zigTarget: 'aarch64-ios.16.0',
     zigCpu: null,
     triple: 'aarch64-apple-ios16.0',
     libName: 'libtsfg_runtime.a',
@@ -69,7 +70,7 @@ export const RUNTIME_MATRIX_TARGETS = Object.freeze([
   },
   {
     id: 'ios-arm64-sim',
-    zigTarget: 'aarch64-ios-simulator',
+    zigTarget: 'aarch64-ios.16.0-simulator',
     zigCpu: null,
     triple: 'aarch64-apple-ios16.0-simulator',
     libName: 'libtsfg_runtime.a',
@@ -224,14 +225,41 @@ export function inspectArchiveHeader(buf) {
   };
 }
 
+function resolveStripExe(overrideExe = undefined) {
+  const hostCacheName = process.arch === 'arm64' ? 'llvm-arm64' : 'llvm';
+  const cacheRoots = [
+    process.env.TSFG_TOOLS_CACHE,
+    path.join(os.homedir(), '.cache', 'tsfg-tools'),
+  ].filter(Boolean);
+  const candidates = [
+    overrideExe,
+    process.env.TSFG_LLVM_STRIP,
+    process.env.TSFG_HOST_LLVM_BIN ? path.join(process.env.TSFG_HOST_LLVM_BIN, 'llvm-strip') : null,
+    process.env.TSFG_LOCKED_LLVM ? path.join(process.env.TSFG_LOCKED_LLVM, 'llvm-strip') : null,
+    ...cacheRoots.map((r) => path.join(r, hostCacheName, 'bin', 'llvm-strip')),
+    ...cacheRoots.map((r) => path.join(r, 'llvm', 'bin', 'llvm-strip')),
+    'llvm-strip',
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (c === 'llvm-strip') {
+      const probe = spawnSync(c, ['--version'], { windowsHide: true });
+      if (probe.status === 0) return c;
+    } else if (existsSync(c)) {
+      return c;
+    }
+  }
+  return null;
+}
+
 /**
  * Cross-build the static `libtsfg_runtime.a` / `wasm32-web` matrix into `outDir`.
  * @param {string} [outDir]
- * @param {{ zig?: string, targets?: string[], archivePath?: string, version?: string, sha256SumsOut?: string | false }} [opts]
+ * @param {{ zig?: string, stripExe?: string, stripBinaries?: boolean, targets?: string[], archivePath?: string, version?: string, sha256SumsOut?: string | false }} [opts]
  */
 export async function buildRuntimeStaticMatrix(outDir, opts = {}) {
   const version = opts.version ?? '1.0.0';
   const zigExe = resolveZigExe(opts.zig);
+  const stripExe = opts.stripBinaries === false ? null : resolveStripExe(opts.stripExe);
   const zigEnv = resolveZigCacheEnv();
   const runtimeDir = path.join(REPO_ROOT, 'runtime');
   const stageDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-matrix'), `tsfg-runtime-targets-${version}`));
@@ -282,6 +310,15 @@ export async function buildRuntimeStaticMatrix(outDir, opts = {}) {
     const libPath = path.join(targetDir, spec.libName);
     if (!existsSync(libPath)) {
       throw new Error(`runtime-matrix: expected output missing: ${libPath}`);
+    }
+    if (stripExe) {
+      const sr = spawnSync(stripExe, ['--strip-debug', libPath], {
+        windowsHide: true,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      if (sr.status !== 0) {
+        throw new Error(`runtime-matrix: llvm-strip --strip-debug failed for ${spec.id}:\n${sr.stderr.toString('utf8')}`);
+      }
     }
     const raw = await readFile(libPath);
     const audit = inspectArchiveHeader(raw);
