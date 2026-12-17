@@ -6,7 +6,7 @@
 
 `tsfg` compiles a strict, deterministic TypeScript 7.0.2 subset into **verified register bytecode (`.tbc`)**, **native AOT machine code** (`x86-64` & `ARM64`), **WebAssembly (`wasm32-web`)**, and **Vulkan 1.3 SPIR-V compute shaders** — all sharing a single pure-Zig embeddable runtime with bit-exact `VM === AOT` semantics and zero Node.js, Go, or LLVM runtime dependencies.
 
-[Why tsfg](#why-tsfg) · [Platform Matrix](#platform-support) · [Quick Start](#quick-start) · [Architecture](#architecture) · [CLI](#cli-reference) · [Documentation](#documentation)
+[Why tsfg](#why-tsfg) · [Platform Matrix](#platform-support) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Architecture](#architecture) · [CLI](#cli-reference) · [Documentation](#documentation)
 
 ---
 
@@ -36,6 +36,22 @@
 | **OpenHarmony ARM64** | `ohos-arm64` | Tier 2 | `aarch64-linux-ohos`, `ARMv8.0-A` + `NEON` | `.tbc`, `static-obj`, `.tpak` | `tsfg-runtime-targets-1.0.0.tar.gz` |
 
 See [Web Platform Guide](docs/tsfg-web-platform.md) and [ARM64, macOS & Mobile Platforms](docs/tsfg-arm64-platforms.md) for ABI, signing, and packaging specifications.
+
+---
+
+## Benchmarks
+
+Cross-language dual-baseline suite (**22 deterministic workloads**: full 14-benchmark **AreWeFastYet** + 3 **CLBG** + 5 **Game Compute / Host-ABI**, 100% bit-exact checksum parity across 16 runtime targets on Linux x64):
+
+| Suite / Metric | `tsfg-vm` (`ReleaseSafe` + `Fuel`) | `tsfg-vm-fast` (`ReleaseFast`) | `QuickJS` (`-O2`) | `V8 --jitless` | `tsfg-aot` (`x86-64-v2`) | `clang++ -O2` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Game Suite (5, GeoMean)** | **76.56 ms** (`1.89x` faster than QJS) | **71.31 ms** | 148.5 ms | 130.0 ms | **41.29 ms** | 0.959 ms |
+| **CLBG Suite (3, GeoMean)** | **74.27 ms** (`1.05x` faster than QJS) | **66.89 ms** | 78.11 ms | 53.27 ms | **42.53 ms** | 1.84 ms |
+| **Overall 22-Bench GeoMean** | **84.40 ms** (`1.15x` QJS) | **75.54 ms** (`1.03x` QJS) | 73.24 ms | 47.84 ms | **49.04 ms** | 1.01 ms |
+| **C11 Host-ABI (50k calls + 8 KiB)** | 36.68 ms | — | 10.33 ms (C-API) | — | **6.60 ms** (`1.57x` faster than QJS) | 0.126 ms (`cpp-virt`) |
+
+- Full 22-workload tables (Interpreter vs QuickJS/V8/Bun/LuaJIT/C++20, AOT steady-state & cold-start latency, internal `Fuel` `1.0%` & `ReleaseSafe` `10.5%` breakdown): **[`docs/benchmarks.md`](docs/benchmarks.md)**
+- Harness, workload sources & local reproduction: **[`tests/bench/README.md`](tests/bench/README.md)**
 
 ---
 
@@ -182,7 +198,7 @@ Hermetic CI builds run through `eng/tsfg-build` (`prefetch` -> `verify-workspace
 
 - **SDK Guides** ([`docs/sdk/README.md`](docs/sdk/README.md)): [Getting Started](docs/sdk/getting-started.md) · [Language & Types](docs/sdk/language-guide.md) · [CLI & Projects](docs/sdk/cli-and-project.md) · [C/C++ Embedding & ABI](docs/sdk/embedding-c-abi.md) · [GPU & Deployment](docs/sdk/gpu-and-deployment.md)
 - **Platform Specs**: [Web & Minigames (`wasm32-web`)](docs/tsfg-web-platform.md) · [ARM64 Linux, macOS, Android & iOS](docs/tsfg-arm64-platforms.md)
-- **Architecture & Contracts** ([`docs/README.md`](docs/README.md)): [System Architecture](docs/tsfg-architecture.md) · [Language Contract (R01)](docs/r01-language-contract.md) · [Interpreter Design](docs/interpreter-execution-design.md) · [Engineering Charter (R00)](docs/r00-engineering-charter.md) · [Roadmap](docs/tsfg-roadmap.md)
+- **Architecture & Contracts** ([`docs/README.md`](docs/README.md)): [System Architecture](docs/tsfg-architecture.md) · [Language Contract (R01)](docs/r01-language-contract.md) · [Interpreter Design](docs/interpreter-execution-design.md) · [Benchmarks](docs/benchmarks.md) · [Engineering Charter (R00)](docs/r00-engineering-charter.md) · [Roadmap](docs/tsfg-roadmap.md)
 
 ---
 

@@ -4,6 +4,8 @@
 
 Authoritative, reproducible dual-baseline benchmark infrastructure comparing **`tsfg-vm`** (pure interpreter baseline) and **`tsfg-aot`** (native AOT baseline) against QuickJS, Node.js V8 (`--jitless` and JIT), TypeScript (`tsc` -> V8), Bun JSC, LuaJIT (`-joff` and Trace-JIT), and C++20 (`clang++ -O2 -march=x86-64-v2` and `-O3 -march=native`).
 
+> Latest verified dual-baseline results across all 22 workloads: [`docs/benchmarks.md`](../../docs/benchmarks.md).
+>
 > All benchmark sources and scripts live strictly under `tests/bench/` and are excluded from `eng/build-inputs.json`. Build artifacts and reports are written to untracked `out/bench/`.
 
 ## Directory Layout

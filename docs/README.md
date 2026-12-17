@@ -24,6 +24,7 @@
 | [`tsfg-roadmap.md`](tsfg-roadmap.md) | 产品宏观里程碑（W0–W7）与领域责任（R00–R13） |
 | [`execution-boundary-acceptance.md`](execution-boundary-acceptance.md) | GC 根生命周期、目标 ABI 与跨 Tier 调用联合验收边界 |
 | [`interpreter-execution-design.md`](interpreter-execution-design.md) | Zig 解释器执行布局、预解码、缓存与批处理优化设计 |
+| [`benchmarks.md`](benchmarks.md) | 跨语言权威双基线评测结果（`tsfg-vm` & `tsfg-aot` 对标 QuickJS / V8 / Bun JSC / LuaJIT / C++20，AWFY 14 + CLBG 3 + Game 5） |
 | [`r13-release-and-rollback-runbook.md`](r13-release-and-rollback-runbook.md) | 发布、升级、漏洞响应与回滚运行手册 |
 
 ## 3. 架构决策（ADR）与工程变更提案（ECP）
