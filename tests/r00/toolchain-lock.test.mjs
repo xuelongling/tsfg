@@ -39,8 +39,32 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     lock.dependencyLocks[0].sha256.slice("sha256:".length),
   );
   assert.deepEqual(lock.targets, {
+    "android-arm64": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
+    },
+    "ios-arm64": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
+    },
+    "ios-arm64-sim": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
+    },
+    "linux-aarch64-gnu": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
+    },
     "linux-x86_64-gnu": {
       tools: ["archive-extractor", "cmake", "debian-sysroot", "llvm", "ninja", "node", "pnpm", "zig"],
+    },
+    "macos-arm64": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
+    },
+    "wasm32-web": {
+      crossHostPlatforms: ["linux-x86_64-gnu", "windows-x86_64-msvc"],
+      tools: ["llvm", "node", "zig"],
     },
     "windows-x86_64-msvc": {
       tools: ["archive-extractor-windows", "cmake", "llvm", "msvc-tools", "ninja", "node", "pnpm", "windows-sdk", "zig"],
@@ -110,9 +134,11 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     ar: "bin/llvm-ar",
     clang: "bin/clang",
     clangxx: "bin/clang++",
+    ld64lld: "bin/ld64.lld",
     lld: "bin/ld.lld",
     objcopy: "bin/llvm-objcopy",
     ranlib: "bin/llvm-ranlib",
+    wasmld: "bin/wasm-ld",
   });
   const windowsLlvm = lock.tools.llvm.artifacts.find(
     ({ platform }) => platform === "windows-x86_64-msvc",
@@ -121,10 +147,12 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     ar: "bin/llvm-ar.exe",
     clang: "bin/clang.exe",
     clangcl: "bin/clang-cl.exe",
+    ld64lld: "bin/ld64.lld.exe",
     lld: "bin/lld-link.exe",
     objcopy: "bin/llvm-objcopy.exe",
     pdbutil: "bin/llvm-pdbutil.exe",
     ranlib: "bin/llvm-ranlib.exe",
+    wasmld: "bin/wasm-ld.exe",
   });
   assert.deepEqual(lock.tools["msvc-tools"].artifacts[0].executables, {
     cl: "VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe",
@@ -227,11 +255,46 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     ],
   );
 
+  const { selectToolchain, targetToolchainClosureDigest, toolchainClosureDigest } =
+    await import("../../eng/build-toolchain.mjs");
   const closureIdentities = {};
   for (const target of Object.keys(lock.targets).sort()) {
+    const targetConfig = lock.targets[target];
     const dependencyLocks = [...lock.dependencyLocks].sort((left, right) =>
       left.projectId.localeCompare(right.projectId) || left.path.localeCompare(right.path));
-    const tools = lock.targets[target].tools.map((id) => {
+    if (Array.isArray(targetConfig.crossHostPlatforms)) {
+      assert.ok(targetConfig.crossHostPlatforms.length > 0, `${target} must declare host platforms`);
+      for (const hostPlatform of targetConfig.crossHostPlatforms) {
+        assert.ok(lock.targets[hostPlatform], `${target} references unknown host platform ${hostPlatform}`);
+        const tools = targetConfig.tools.map((id) => {
+          const tool = lock.tools[id];
+          const artifact = tool.artifacts.find(({ platform }) => platform === hostPlatform);
+          assert.ok(artifact, `${target} tool ${id} missing locked artifact for ${hostPlatform}`);
+          return {
+            id,
+            version: tool.version,
+            platform: artifact.platform,
+            archiveSha256: artifact.archiveSha256,
+            unpackedTreeSha256: artifact.unpackedTreeSha256,
+          };
+        });
+        const expectedHex = createHash("sha256")
+          .update(canonicalize({ dependencyLocks, schemaVersion: lock.schemaVersion, target, tools }))
+          .digest("hex");
+        closureIdentities[`${target}@${hostPlatform}`] = expectedHex;
+        const selected = selectToolchain(lock, target, hostPlatform);
+        assert.equal(toolchainClosureDigest(lock, selected, target), `sha256:${expectedHex}`);
+        assert.equal(
+          targetToolchainClosureDigest(
+            { lock, lockDigest: "sha256:" + "0".repeat(64), platform: hostPlatform },
+            target,
+          ),
+          `sha256:${expectedHex}`,
+        );
+      }
+      continue;
+    }
+    const tools = targetConfig.tools.map((id) => {
       const tool = lock.tools[id];
       const artifact = tool.artifacts.find(({ platform }) => platform === target);
       return {
@@ -246,6 +309,22 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
       .update(canonicalize({ dependencyLocks, schemaVersion: lock.schemaVersion, target, tools }))
       .digest("hex");
   }
+  for (const crossTarget of [
+    "android-arm64",
+    "ios-arm64",
+    "ios-arm64-sim",
+    "linux-aarch64-gnu",
+    "macos-arm64",
+    "wasm32-web",
+  ]) {
+    for (const hostPlatform of ["linux-x86_64-gnu", "windows-x86_64-msvc"]) {
+      assert.match(
+        closureIdentities[`${crossTarget}@${hostPlatform}`] ?? "",
+        /^[0-9a-f]{64}$/,
+        `missing cross-host closure digest for ${crossTarget}@${hostPlatform}`,
+      );
+    }
+  }
   for (const [launcher, target] of [["tsfg-build", "linux-x86_64-gnu"], ["tsfg-build.cmd", "windows-x86_64-msvc"]]) {
     const nodeArtifact = lock.tools.node.artifacts.find(({ platform }) => platform === target);
     const launcherBytes = await readFile(path.join(repositoryRoot, "eng", launcher), "utf8");
@@ -258,11 +337,18 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
       new RegExp(nodeArtifact.executableSha256.slice("sha256:".length)),
     );
   }
-  assert.doesNotMatch(
-    await readFile(path.join(repositoryRoot, "eng", "tsfg-build.mjs"), "utf8"),
-    /execFileSync\(["']tar["']/,
-    "prefetch must not fall back to a system tar executable",
-  );
+  for (const module of ["build-tool-closure.mjs", "build-archive-extract.mjs"]) {
+    const implementation = await readFile(path.join(repositoryRoot, "eng", module), "utf8");
+    const acquisitionOrExtraction = module === "build-tool-closure.mjs"
+      ? /async function acquireArchive\(/
+      : /async function extractArchive\(/;
+    assert.match(implementation, acquisitionOrExtraction, `${module} must contain its actual implementation`);
+    assert.doesNotMatch(
+      implementation,
+      /execFileSync\(["']tar["']/,
+      `${module} must not fall back to a system tar executable`,
+    );
+  }
   const linuxLauncher = await readFile(
     path.join(repositoryRoot, "eng", "tsfg-build"),
     "utf8",
@@ -283,4 +369,15 @@ test("toolchain lock content-locks both debug closures and bootstrap tools", asy
     /exec node /,
     "Linux prefetch must not select its bootstrap Node from PATH",
   );
+});
+
+test("resolveHostPlatform identifies host platform+arch accurately and fails closed on unsupported hosts", async () => {
+  const { resolveHostPlatform } = await import("../../eng/build-toolchain.mjs");
+  assert.equal(resolveHostPlatform("linux", "x64"), "linux-x86_64-gnu");
+  assert.equal(resolveHostPlatform("linux", "arm64"), "linux-aarch64-gnu");
+  assert.equal(resolveHostPlatform("darwin", "arm64"), "macos-arm64");
+  assert.equal(resolveHostPlatform("win32", "x64"), "windows-x86_64-msvc");
+  assert.throws(() => resolveHostPlatform("darwin", "x64"), /unsupported host platform darwin\/x64/);
+  assert.throws(() => resolveHostPlatform("win32", "arm64"), /unsupported host platform win32\/arm64/);
+  assert.throws(() => resolveHostPlatform("freebsd", "x64"), /unsupported host platform freebsd\/x64/);
 });

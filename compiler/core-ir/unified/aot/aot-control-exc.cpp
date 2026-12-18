@@ -1,0 +1,996 @@
+// SPDX-License-Identifier: MIT
+#include "aot-module-ctx.h"
+#include "aot-vec-scratch.h"
+
+namespace tsfg::unified::aot {
+
+void FnLowerer::emitStoreToLValue(const HirExpr *lhs, BoxedVal v) {
+  if (!lhs) return;
+  if (lhs->kind == "local") {
+    if (const auto *s = lookupLocal(lhs->name)) storeSlot(*s, v);
+  } else if (lhs->kind == "env_var") {
+    emitEnvStore(lhs->envDepth, lhs->envSlot, v);
+  } else if (lhs->kind == "global") {
+    uint32_t slot = 0;
+    if (const auto *g = mb.prog.findGlobal(lhs->target)) slot = static_cast<uint32_t>(g->slotIndex);
+    else if (auto it = mb.staticFieldGlobalSlot.find(lhs->target); it != mb.staticFieldGlobalSlot.end()) slot = it->second;
+    emitGlobalSet(slot, v);
+  } else if (lhs->kind == "prop_get") {
+    const bool recvNoGc = exprCannotTriggerGc(lhs->receiver.get());
+    LocalSlot vSlot;
+    if (!recvNoGc && mayHoldGcPtrTypeAot(lhs->type)) vSlot = rootVal(v, lhs->type);
+    BoxedVal recv = lowerExpr(lhs->receiver.get());
+    {
+      if (vSlot.payPtr) v = loadSlot(vSlot);
+      mlir::Value objPtr = mb.payToPtr(recv.pay);
+      std::string recvBaseTy = lhs->receiver ? stripNullish(lhs->receiver->type) : "";
+      std::string ownerTy = !lhs->ownerType.empty() ? lhs->ownerType : recvBaseTy;
+      emitOptimizedObjFieldSet(objPtr, lhs->fieldIndex, ownerTy, lhs->name, lhs->type, v);
+    }
+  } else if (lhs->kind == "elem_get") {
+    const HirExpr *idxExpr = !lhs->args.empty() ? lhs->args[0].get() : lhs->right.get();
+    int64_t elidedOff = 0;
+    if (const auto *elided = findElidedViewAccess(lhs->receiver.get(), idxExpr, elidedOff)) {
+      mlir::Value idx32 = (elidedOff < 0) ? mb.payToI32(lowerExpr(idxExpr).pay)
+                                          : emitElidedIndexI32(*elided, elidedOff);
+      if (!isTerminated()) emitElidedSpanSet(*elided, idx32, v, lhs->type);
+      return;
+    }
+    LocalSlot vSlot, recvSlot;
+    vSlot = rootVal(v);
+    BoxedVal recv = lowerExpr(lhs->receiver.get());
+    if (isTerminated()) return;
+    recvSlot = rootVal(recv);
+    BoxedVal idx = lowerExpr(idxExpr);
+    if (isTerminated()) return;
+    {
+      v = loadSlot(vSlot);
+      recv = loadSlot(recvSlot);
+      std::string recvBaseTy = lhs->receiver ? stripNullish(lhs->receiver->type) : "";
+      std::string idxTy = idxExpr ? idxExpr->type : "";
+      if (isScratchSpanType(recvBaseTy)) {
+        lowerScratchSpanSet(*this, recv, idx, v, recvBaseTy, idxTy);
+        return;
+      }
+      auto idx32 = mb.payToI32(idx.pay);
+      bool isSp = isSpanType(recvBaseTy);
+      uint32_t pk = (!isSp && !isUnionType(recvBaseTy) && isArrayType(recvBaseTy))
+                        ? packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(recvBaseTy))
+                        : 0u;
+      if (mb.useLinuxX64FastIntrinsics() && pk >= 1u) {
+        auto [lo, hi] = mb.packSysvTsfgVal(v);
+        mb.callVoid("__tsfg_rt_packed_arr_set",
+                    {engArg, mb.payToPtr(recv.pay), idx32, mb.cI32(static_cast<int32_t>(pk)), lo, hi});
+        emitCheckTrapOrExc();
+        return;
+      }
+      const char *setSym = isSp ? "tsfg_rt_span_set" : "tsfg_rt_array_set";
+      if (mb.useSret) {
+        mb.storeTsfgVal(tmpValBuf, v);
+        mb.callVoid(setSym, {engArg, mb.payToPtr(recv.pay), idx32, tmpValBuf});
+      } else {
+        auto [lo, hi] = mb.packSysvTsfgVal(v);
+        mb.callVoid(setSym, {engArg, mb.payToPtr(recv.pay), idx32, lo, hi});
+      }
+      emitCheckTrapOrExc();
+    }
+  }
+}
+
+void FnLowerer::runFinallyDownTo(size_t targetDepth) {
+  size_t releasedDownTo = spanScopes.size();
+  for (size_t i = tryStack.size(); i-- > targetDepth;) {
+    const auto &tc = tryStack[i];
+    if (tc.scopeDepth < releasedDownTo && !isTerminated()) {
+      for (size_t d = releasedDownTo; d-- > tc.scopeDepth;) {
+        if (d < byteViewScopes.size() && !byteViewScopes[d].empty()) {
+          emitReleaseByteViewsList(*this, byteViewScopes[d], false);
+        }
+        if (!spanScopes[d].empty()) emitReleaseSpansList(spanScopes[d], false);
+      }
+      releasedDownTo = tc.scopeDepth;
+    }
+    if (tc.hasScratchMark && !isTerminated()) {
+      emitScratchRewindMarkSlot(*this, tc.scratchMarkSlot);
+    }
+    const auto *fin = tc.finallyStmts;
+    if (fin && !fin->empty() && !isTerminated()) {
+      auto saved = tryStack;
+      tryStack.resize(i);
+      pushScope();
+      FnLowerer::lowerStmts(*fin);
+      popScope();
+      tryStack = std::move(saved);
+    }
+  }
+}
+
+bool FnLowerer::isLoopStmtKind(llvm::StringRef k) {
+  return k == "while" || k == "do_while" || k == "for" || k == "for_of" || k == "ecs_for_query";
+}
+
+bool FnLowerer::wrapsLoopChain(const HirStmt &s) {
+  const HirStmt *cur = &s;
+  while (cur->kind == "labeled" && cur->body.size() == 1) {
+    cur = &cur->body[0];
+    if (isLoopStmtKind(cur->kind)) return true;
+  }
+  return false;
+}
+
+std::vector<std::string> FnLowerer::takeLoopLabels(const std::string &ownLabel) {
+  std::vector<std::string> outLabels = std::move(pendingContinueLabels);
+  pendingContinueLabels.clear();
+  if (!ownLabel.empty()) {
+    if (std::find(outLabels.begin(), outLabels.end(), ownLabel) == outLabels.end()) {
+      outLabels.push_back(ownLabel);
+    }
+  }
+  return outLabels;
+}
+
+void FnLowerer::lowerStmt(const HirStmt &s) {
+  if (isTerminated()) return;
+  setCurrentDebugLoc(s.span);
+  if (s.kind != "labeled" && !isLoopStmtKind(s.kind)) {
+    pendingContinueLabels.clear();
+  }
+
+  if (s.kind == "var") {
+    BoxedVal initV = s.expr ? emitObjCloneIfValue(lowerExpr(s.expr.get()), s.type, s.expr.get())
+                            : BoxedVal{mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    if (isTerminated()) return;
+    if (s.captured && s.envSlot >= 0) {
+      emitEnvStore(0, s.envSlot, initV, true);
+    } else {
+      auto slot = allocLocalSlot(s.type);
+      storeSlot(slot, initV);
+      scopes.back()[s.name] = slot;
+    }
+    recordLocalBinding(s.name, s.type, !s.mutableVar, s.captured || s.envSlot >= 0, s.expr.get());
+    return;
+  }
+  if (s.kind == "expr") {
+    lowerExpr(s.expr.get());
+    return;
+  }
+  if (s.kind == "return") {
+    BoxedVal rv = s.expr ? emitObjCloneIfValue(lowerExpr(s.expr.get()), fn.returnType, s.expr.get())
+                         : BoxedVal{mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    if (isTerminated()) return;
+    if (!tryStack.empty() || hasSpansAbove(0)) {
+      LocalSlot rvSlot = rootVal(rv, fn.returnType);
+      FnLowerer::runFinallyDownTo(0);
+      if (isTerminated()) return;
+      emitSpanReleases();
+      mb.storeTsfgVal(outValPtr, loadSlot(rvSlot));
+    } else {
+      mb.storeTsfgVal(outValPtr, rv);
+    }
+    mlir::cf::BranchOp::create(mb.b, loc(), normalExitBlk ? normalExitBlk : exitBlk);
+    return;
+  }
+  if (s.kind == "throw") {
+    BoxedVal v = lowerExpr(s.expr.get());
+    if (isTerminated()) return;
+    {
+      if (mb.useSret) {
+        mb.storeTsfgVal(tmpValBuf, v);
+        mb.callVoid("tsfg_rt_throw", {engArg, tmpValBuf});
+      } else {
+        auto [lo, hi] = mb.packSysvTsfgVal(v);
+        mb.callVoid("tsfg_rt_throw", {engArg, lo, hi});
+      }
+    }
+    mlir::Block *dest = exitBlk;
+    size_t targetDepth = 0;
+    for (auto it = tryStack.rbegin(); it != tryStack.rend(); ++it) {
+      if (it->catchBlk) { dest = it->catchBlk; targetDepth = it->scopeDepth; break; }
+    }
+    emitReleaseSpansDownTo(targetDepth);
+    mlir::cf::BranchOp::create(mb.b, loc(), dest);
+    return;
+  }
+  if (s.kind == "labeled" && wrapsLoopChain(s)) {
+    if (!s.label.empty()) pendingContinueLabels.push_back(s.label);
+    FnLowerer::lowerStmt(s.body[0]);
+    pendingContinueLabels.clear();
+    return;
+  }
+  if (s.kind == "block" || s.kind == "labeled") {
+    pendingContinueLabels.clear();
+    bool isBreakable = (s.kind == "labeled" || !s.label.empty());
+    mlir::Block *endB = isBreakable ? createBlock() : nullptr;
+    if (endB) {
+      std::vector<std::string> lbls;
+      if (!s.label.empty()) lbls.push_back(s.label);
+      loopStack.push_back({std::move(lbls), nullptr, endB, tryStack.size(), spanScopes.size()});
+    }
+    pushScope();
+    FnLowerer::lowerStmts(s.body);
+    popScope();
+    if (endB) {
+      loopStack.pop_back();
+      if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), endB);
+      mb.b.setInsertionPointToStart(endB);
+    }
+    return;
+  }
+  if (s.kind == "if") {
+    mlir::Value cond = toCondI1(lowerExpr(s.cond.get()));
+    if (isTerminated()) return;
+    auto *thenB = createBlock();
+    auto *elseB = s.elseStmts.empty() ? nullptr : createBlock();
+    auto *mergeB = createBlock();
+    mlir::cf::CondBranchOp::create(mb.b, loc(), cond, thenB, elseB ? elseB : mergeB);
+    mb.b.setInsertionPointToStart(thenB);
+    pushScope();
+    FnLowerer::lowerStmts(s.thenStmts);
+    popScope();
+    if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+    if (elseB) {
+      mb.b.setInsertionPointToStart(elseB);
+      pushScope();
+      FnLowerer::lowerStmts(s.elseStmts);
+      popScope();
+      if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+    }
+    mb.b.setInsertionPointToStart(mergeB);
+    return;
+  }
+  if (s.kind == "while" || s.kind == "for" || s.kind == "do_while") {
+    auto loopLabels = takeLoopLabels(s.label);
+    if (s.kind == "for" && tryLowerUnitStrideForLoop(s, loopLabels)) {
+      return;
+    }
+    pushScope();
+    if (s.kind == "for" && s.freshEnv) emitCloneOwnEnv();
+    if (s.kind == "for" && s.init) lowerStmt(*s.init);
+    auto *hdrB = createBlock();
+    auto *bodyB = createBlock();
+    auto *stepB = createBlock();
+    auto *exitLoopB = createBlock();
+    if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), s.kind == "do_while" ? bodyB : hdrB);
+
+    mb.b.setInsertionPointToStart(hdrB);
+    if (s.kind != "do_while") emitFuelCheck(2);
+    if (s.cond) {
+      mlir::Value c = toCondI1(lowerExpr(s.cond.get()));
+      if (!isTerminated()) mlir::cf::CondBranchOp::create(mb.b, loc(), c, bodyB, exitLoopB);
+    } else {
+      mlir::cf::BranchOp::create(mb.b, loc(), bodyB);
+    }
+
+    loopStack.push_back({std::move(loopLabels), stepB, exitLoopB, tryStack.size(), spanScopes.size()});
+    mb.b.setInsertionPointToStart(bodyB);
+    if (s.kind == "do_while") emitFuelCheck(2);
+    if ((s.kind == "while" || s.kind == "do_while") && s.freshEnv) emitCloneOwnEnv();
+    pushScope();
+    FnLowerer::lowerStmts(s.body);
+    popScope();
+    if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), stepB);
+    loopStack.pop_back();
+
+    mb.b.setInsertionPointToStart(stepB);
+    if (s.kind == "for" && s.freshEnv) emitCloneOwnEnv();
+    if (s.update) lowerExpr(s.update.get());
+    if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+
+    mb.b.setInsertionPointToStart(exitLoopB);
+    popScope();
+    return;
+  }
+  if (s.kind == "for_of") {
+    auto loopLabels = takeLoopLabels(s.label);
+    pushScope();
+    BoxedVal iterable = lowerExpr(s.expr.get());
+    if (isTerminated()) { popScope(); return; }
+    std::string iterTy = s.expr ? stripNullish(s.expr->type) : "";
+    const bool directInPlaceSet = isSetType(iterTy) && !isUnionType(iterTy) &&
+                                  !mb.progHasSetDeleteOrClear &&
+                                  !(s.expr && mayBeNullishAot(s.expr->type));
+    if (directInPlaceSet) {
+      std::string setElemTy = unwrapGenericArg(iterTy, "Set<");
+      const bool isI32Set = (setElemTy == "i32" || setElemTy == "i16" || setElemTy == "i8");
+      auto setSlot = allocLocalSlot(iterTy);
+      storeSlot(setSlot, iterable);
+      auto idxSlot = allocLocalSlot("i32");
+      storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
+      auto len32 = mb.callRet("tsfg_rt_set_size", mb.i32Ty, {mb.payToPtr(iterable.pay)});
+      auto lenSlot = allocLocalSlot("i32");
+      storeSlot(lenSlot, {mb.cI16(TAG_I32), mb.i32ToPay(len32)});
+
+      auto *hdrB = createBlock();
+      auto *bodyB = createBlock();
+      auto *stepB = createBlock();
+      auto *exitLoopB = createBlock();
+      mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+
+      mb.b.setInsertionPointToStart(hdrB);
+      emitFuelCheck(2);
+      auto curIdx = mb.payToI32(loadSlot(idxSlot).pay);
+      auto curLen = mb.payToI32(loadSlot(lenSlot).pay);
+      auto hasMore = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, curIdx, curLen);
+      mlir::cf::CondBranchOp::create(mb.b, loc(), hasMore, bodyB, exitLoopB);
+
+      loopStack.push_back({std::move(loopLabels), stepB, exitLoopB, tryStack.size(), spanScopes.size()});
+      mb.b.setInsertionPointToStart(bodyB);
+      if (s.freshEnv) emitCloneOwnEnv();
+      pushScope();
+      auto curSetPtr = mb.payToPtr(loadSlot(setSlot).pay);
+      auto ci = mb.payToI32(loadSlot(idxSlot).pay);
+      auto ci2 = mlir::arith::ShLIOp::create(mb.b, loc(), ci, mb.cI32(1));
+      auto ci2p1 = mlir::arith::OrIOp::create(mb.b, loc(), ci2, mb.cI32(1));
+      BoxedVal elemV;
+      if (isI32Set) {
+        auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curSetPtr, ci2p1});
+        elemV = {mb.cI16(TAG_I32), pay};
+      } else {
+        auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curSetPtr, ci2});
+        auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curSetPtr, ci2p1});
+        auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
+        auto isRef = mb.isGcPtrTag(tag);
+        auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curSetPtr, ci});
+        auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
+        elemV = {tag, finalPay};
+      }
+      if (s.captured && s.envSlot >= 0) {
+        emitEnvStore(0, s.envSlot, elemV, true);
+      } else if (!s.name.empty()) {
+        auto vSlot = allocLocalSlot(s.type);
+        storeSlot(vSlot, elemV);
+        scopes.back()[s.name] = vSlot;
+      }
+      if (!s.name.empty()) {
+        recordLocalBinding(s.name, s.type, false, s.captured || s.envSlot >= 0, nullptr);
+      }
+      FnLowerer::lowerStmts(s.body);
+      popScope();
+      if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), stepB);
+      loopStack.pop_back();
+
+      mb.b.setInsertionPointToStart(stepB);
+      auto nextI = mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(idxSlot).pay), mb.cI32(1));
+      storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(nextI)});
+      mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+
+      mb.b.setInsertionPointToStart(exitLoopB);
+      popScope();
+      return;
+    }
+    bool isColl = isMapType(iterTy) || isSetType(iterTy);
+    if (isColl) {
+      auto arrPtr = mb.callRet(isMapType(iterTy) ? "tsfg_rt_map_entries" : "tsfg_rt_set_values",
+                               mb.ptrTy, {engArg, mb.payToPtr(iterable.pay)});
+      emitCheckTrapOrExc();
+      iterable = {mb.cI16(TAG_ARRAY), mb.ptrToPay(arrPtr)};
+    }
+    auto iterSlot = allocLocalSlot(isColl ? "Array<unknown>" : (s.expr ? s.expr->type : ""));
+    storeSlot(iterSlot, iterable);
+    auto idxSlot = allocLocalSlot("i32");
+    storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
+    auto lenSlot = allocLocalSlot("i32");
+    bool isScSp = s.expr && isScratchSpanType(iterTy);
+    bool isSp = s.expr && isSpanType(iterTy);
+    uint32_t pk = (!isColl && !isScSp && !isSp && !isUnionType(iterTy) && isArrayType(iterTy))
+                      ? packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(iterTy))
+                      : 0u;
+    mlir::Value len32;
+    {
+      if (isScSp) {
+        len32 = lowerScratchSpanLen(*this, iterable);
+      } else if (isSp) {
+        len32 = mb.callRet("tsfg_rt_span_len", mb.i32Ty, {engArg, mb.payToPtr(iterable.pay)});
+        emitCheckTrapOrExc();
+      } else {
+        len32 = mb.callRet("tsfg_rt_array_len", mb.i32Ty, {mb.payToPtr(iterable.pay)});
+      }
+    }
+    storeSlot(lenSlot, {mb.cI16(TAG_I32), mb.i32ToPay(len32)});
+
+    auto *hdrB = createBlock();
+    auto *bodyB = createBlock();
+    auto *stepB = createBlock();
+    auto *exitLoopB = createBlock();
+    mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+
+    mb.b.setInsertionPointToStart(hdrB);
+    emitFuelCheck(2);
+    auto curIdx = mb.payToI32(loadSlot(idxSlot).pay);
+    auto curLen = mb.payToI32(loadSlot(lenSlot).pay);
+    auto hasMore = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, curIdx, curLen);
+    mlir::cf::CondBranchOp::create(mb.b, loc(), hasMore, bodyB, exitLoopB);
+
+    loopStack.push_back({std::move(loopLabels), stepB, exitLoopB, tryStack.size(), spanScopes.size()});
+    mb.b.setInsertionPointToStart(bodyB);
+    if (s.freshEnv) emitCloneOwnEnv();
+    pushScope();
+    BoxedVal curIt = loadSlot(iterSlot);
+    auto ci = mb.payToI32(loadSlot(idxSlot).pay);
+    BoxedVal elemV;
+    if (isScSp) {
+      elemV = lowerScratchSpanGet(*this, curIt, {mb.cI16(TAG_U32), mb.i32ToPay(ci)}, iterTy, "u32");
+    } else if (mb.useLinuxX64FastIntrinsics() && pk >= 1u) {
+      auto pair = mb.callRet("__tsfg_rt_packed_arr_get", mb.sysvPairTy,
+                             {engArg, mb.payToPtr(curIt.pay), ci, mb.cI32(static_cast<int32_t>(pk))});
+      emitCheckTrapOrExc();
+      elemV = mb.unpackSysvTsfgVal(pair);
+    } else {
+      mlir::Value targetPtr = mb.payToPtr(curIt.pay);
+      const char *getSym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
+      if (mb.useSret) {
+        mb.callVoid(getSym, {tmpValBuf, engArg, targetPtr, ci});
+        emitCheckTrapOrExc();
+        elemV = mb.loadTsfgVal(tmpValBuf);
+      } else {
+        auto pair = mb.callRet(getSym, mb.sysvPairTy, {engArg, targetPtr, ci});
+        emitCheckTrapOrExc();
+        elemV = mb.unpackSysvTsfgVal(pair);
+      }
+    }
+    if (s.captured && s.envSlot >= 0) {
+      emitEnvStore(0, s.envSlot, elemV, true);
+    } else if (!s.name.empty()) {
+      auto vSlot = allocLocalSlot(s.type);
+      storeSlot(vSlot, elemV);
+      scopes.back()[s.name] = vSlot;
+    }
+    if (!s.name.empty()) {
+      recordLocalBinding(s.name, s.type, false, s.captured || s.envSlot >= 0, nullptr);
+    }
+    for (size_t k = 0; k < s.iterVars.size(); ++k) {
+      if (s.iterVars[k].empty() || s.iterVars[k] == s.name) continue;
+      std::string itTy = (k < s.iterTypes.size()) ? s.iterTypes[k] : "";
+      recordLocalBinding(s.iterVars[k], itTy, false, s.captured || s.envSlot >= 0, nullptr);
+    }
+    FnLowerer::lowerStmts(s.body);
+    popScope();
+    if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), stepB);
+    loopStack.pop_back();
+
+    mb.b.setInsertionPointToStart(stepB);
+    auto nextI = mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(idxSlot).pay), mb.cI32(1));
+    storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(nextI)});
+    mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+
+    mb.b.setInsertionPointToStart(exitLoopB);
+    popScope();
+    return;
+  }
+  if (s.kind == "ecs_for_query") {
+    pendingContinueLabels.clear();
+    auto pfOp = TsfgParallelForOp::create(mb.b, loc(), mlir::TypeRange{}, mlir::ValueRange{engArg});
+    pfOp->setAttr("system_name", mb.b.getStringAttr(fn.name));
+    return;
+  }
+  if (s.kind == "break" || s.kind == "continue") {
+    const bool isCont = (s.kind == "continue");
+    size_t idx = SIZE_MAX;
+    for (size_t i = loopStack.size(); i-- > 0;) {
+      if (isCont && !loopStack[i].continueBlk) continue;
+      if (!s.label.empty()) {
+        if (loopStack[i].hasLabel(s.label)) { idx = i; break; }
+      } else {
+        idx = i;
+        break;
+      }
+    }
+    if (idx != SIZE_MAX) {
+      FnLowerer::runFinallyDownTo(loopStack[idx].finallyDepth);
+      emitReleaseSpansDownTo(loopStack[idx].scopeDepth);
+      if (!isTerminated()) {
+        mlir::Block *dest = isCont ? loopStack[idx].continueBlk : loopStack[idx].breakBlk;
+        if (dest) mlir::cf::BranchOp::create(mb.b, loc(), dest);
+      }
+    } else {
+      mb.error = "[unified-aot-cf] unresolved " + s.kind +
+                 (s.label.empty() ? " target" : (" label '" + s.label + "'"));
+    }
+    return;
+  }
+  if (s.kind == "switch") {
+    LocalSlot discSlot = rootVal(lowerExpr(s.expr.get()), s.expr ? s.expr->type : "");
+    auto *endB = createBlock();
+    std::vector<std::string> swLabels;
+    if (!s.label.empty()) swLabels.push_back(s.label);
+    loopStack.push_back({std::move(swLabels), nullptr, endB, tryStack.size(), spanScopes.size()});
+    std::vector<mlir::Block *> caseBlks(s.cases.size());
+    for (size_t i = 0; i < s.cases.size(); ++i) caseBlks[i] = createBlock();
+    mlir::Block *defBlk = endB;
+    for (size_t i = 0; i < s.cases.size(); ++i) {
+      if (!s.cases[i].test) { defBlk = caseBlks[i]; continue; }
+      BoxedVal tv = lowerExpr(s.cases[i].test.get());
+      auto eq = toCondI1(emitBinary("===", "bool", s.expr ? s.expr->type : "", s.cases[i].test->type, loadSlot(discSlot), tv));
+      auto *nextCmp = createBlock();
+      mlir::cf::CondBranchOp::create(mb.b, loc(), eq, caseBlks[i], nextCmp);
+      mb.b.setInsertionPointToStart(nextCmp);
+    }
+    mlir::cf::BranchOp::create(mb.b, loc(), defBlk);
+    for (size_t i = 0; i < s.cases.size(); ++i) {
+      mb.b.setInsertionPointToStart(caseBlks[i]);
+      pushScope();
+      FnLowerer::lowerStmts(s.cases[i].body);
+      popScope();
+      if (!isTerminated()) {
+        mlir::cf::BranchOp::create(mb.b, loc(), (i + 1 < s.cases.size()) ? caseBlks[i + 1] : endB);
+      }
+    }
+    loopStack.pop_back();
+    mb.b.setInsertionPointToStart(endB);
+    return;
+  }
+  if (s.kind == "scratch_scope") {
+    lowerScratchScopeStmt(*this, s);
+    return;
+  }
+  if (s.kind == "try") {
+    bool hasFin = !s.finallyBody.empty();
+    auto *catchBlk = s.hasCatch ? createBlock() : (hasFin ? createBlock() : nullptr);
+    auto *afterBlk = createBlock();
+
+    tryStack.push_back({catchBlk, hasFin ? &s.finallyBody : nullptr, spanScopes.size()});
+    pushScope();
+    FnLowerer::lowerStmts(s.body);
+    popScope();
+    tryStack.pop_back();
+
+    if (!isTerminated()) {
+      if (hasFin) { pushScope(); lowerStmts(s.finallyBody); popScope(); }
+      if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), afterBlk);
+    }
+
+    auto emitTakeExc = [&]() -> BoxedVal {
+      if (mb.useSret) {
+        mb.callVoid("tsfg_rt_take_exc", {tmpValBuf, engArg});
+        return mb.loadTsfgVal(tmpValBuf);
+      }
+      return mb.unpackSysvTsfgVal(mb.callRet("tsfg_rt_take_exc", mb.sysvPairTy, {engArg}));
+    };
+    auto emitRestoreExc = [&](BoxedVal v) {
+      {
+        if (mb.useSret) {
+          mb.storeTsfgVal(tmpValBuf, v);
+          mb.callVoid("tsfg_rt_throw", {engArg, tmpValBuf});
+        } else {
+          auto [lo, hi] = mb.packSysvTsfgVal(v);
+          mb.callVoid("tsfg_rt_throw", {engArg, lo, hi});
+        }
+      }
+    };
+
+    if (s.hasCatch && catchBlk) {
+      mb.b.setInsertionPointToStart(catchBlk);
+      BoxedVal excVal = emitTakeExc();
+      auto *rethrowFinBlk = hasFin ? createBlock() : nullptr;
+      if (hasFin) tryStack.push_back({rethrowFinBlk, &s.finallyBody, spanScopes.size()});
+      pushScope();
+      if (s.captured && s.envSlot >= 0) {
+        emitEnvStore(0, s.envSlot, excVal, true);
+      } else if (!s.catchVar.empty()) {
+        auto cSlot = allocLocalSlot(s.catchType);
+        storeSlot(cSlot, excVal);
+        scopes.back()[s.catchVar] = cSlot;
+      }
+      if (!s.catchVar.empty()) {
+        recordLocalBinding(s.catchVar, s.catchType, false, s.captured || s.envSlot >= 0, nullptr);
+      }
+      FnLowerer::lowerStmts(s.catchBody);
+      popScope();
+      if (hasFin) tryStack.pop_back();
+      if (!isTerminated()) {
+        if (hasFin) { pushScope(); lowerStmts(s.finallyBody); popScope(); }
+        if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), afterBlk);
+      }
+      if (rethrowFinBlk) {
+        mb.b.setInsertionPointToStart(rethrowFinBlk);
+        BoxedVal pendingExc = emitTakeExc();
+        auto savedExcSlot = allocLocalSlot("unknown");
+        storeSlot(savedExcSlot, pendingExc);
+        pushScope();
+        FnLowerer::lowerStmts(s.finallyBody);
+        popScope();
+        if (!isTerminated()) {
+          emitRestoreExc(loadSlot(savedExcSlot));
+          mlir::Block *outerDest = exitBlk;
+          size_t outerDepth = 0;
+          for (auto it = tryStack.rbegin(); it != tryStack.rend(); ++it) {
+            if (it->catchBlk) { outerDest = it->catchBlk; outerDepth = it->scopeDepth; break; }
+          }
+          emitReleaseSpansDownTo(outerDepth);
+          mlir::cf::BranchOp::create(mb.b, loc(), outerDest);
+        }
+      }
+    } else if (hasFin && catchBlk) {
+      mb.b.setInsertionPointToStart(catchBlk);
+      BoxedVal pendingExc = emitTakeExc();
+      auto savedExcSlot = allocLocalSlot("unknown");
+      storeSlot(savedExcSlot, pendingExc);
+      pushScope();
+      FnLowerer::lowerStmts(s.finallyBody);
+      popScope();
+      if (!isTerminated()) {
+        emitRestoreExc(loadSlot(savedExcSlot));
+        mlir::Block *outerDest = exitBlk;
+        size_t outerDepth = 0;
+        for (auto it = tryStack.rbegin(); it != tryStack.rend(); ++it) {
+          if (it->catchBlk) { outerDest = it->catchBlk; outerDepth = it->scopeDepth; break; }
+        }
+        emitReleaseSpansDownTo(outerDepth);
+        mlir::cf::BranchOp::create(mb.b, loc(), outerDest);
+      }
+    }
+
+    mb.b.setInsertionPointToStart(afterBlk);
+    return;
+  }
+  mb.error = "[unified-mlir-unsupported-stmt] unknown HIR stmt kind '" + s.kind + "'";
+}
+
+void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
+  for (const auto &s : stmts) {
+    FnLowerer::lowerStmt(s);
+    if (isTerminated()) break;
+  }
+}
+
+bool FnLowerer::build() {
+  std::string sym = mb.fnSymById[fn.id];
+  const bool emitUnboxed = mb.canUseUnboxedAbi(fnIdx);
+  const bool expectsEnv = mb.fnExpectsEnvParam(fnIdx);
+  const size_t nParams = fn.params.size();
+  const size_t nTagWords = (nParams + 3) / 4;
+  buildingUnboxedBody = emitUnboxed;
+
+  mlir::OpBuilder::InsertionGuard g(mb.b);
+  mb.b.setInsertionPointToEnd(mb.module->getBody());
+
+  if (emitUnboxed) {
+    llvm::SmallVector<mlir::Type, 24> ubParamTys;
+    ubParamTys.push_back(mb.ptrTy); // eng
+    if (expectsEnv) ubParamTys.push_back(mb.ptrTy); // env
+    for (size_t w = 0; w < nTagWords; ++w) ubParamTys.push_back(mb.i64Ty); // packedTags[w]
+    for (size_t i = 0; i < nParams; ++i) ubParamTys.push_back(mb.i64Ty);   // pay_i
+    auto ubFnTy = mb.b.getFunctionType(ubParamTys, {mb.sysvPairTy});
+    funcOp = mlir::func::FuncOp::create(mb.b, loc(), mb.getUnboxedSym(fnIdx), ubFnTy);
+    funcOp.setPrivate();
+  } else {
+    auto fnTy = mb.b.getFunctionType({mb.ptrTy, mb.ptrTy, mb.ptrTy, mb.i32Ty, mb.ptrTy}, {mb.i32Ty});
+    funcOp = mlir::func::FuncOp::create(mb.b, loc(), sym, fnTy);
+    if (mb.opts.aotProfile == AotProfile::DevHotreload) {
+      funcOp.setNoInline(true);
+    }
+  }
+
+  entryBlk = funcOp.addEntryBlock();
+  normalExitBlk = createBlock();
+  exitBlk = createBlock();
+  trapExitBlk = createBlock();
+  mb.b.setInsertionPointToStart(entryBlk);
+
+  mlir::Value argsPtr;
+  mlir::Value argcVal;
+  llvm::SmallVector<mlir::Value, 4> ubTagWords;
+  llvm::SmallVector<mlir::Value, 16> ubPays;
+
+  if (emitUnboxed) {
+    unsigned ai = 0;
+    engArg = entryBlk->getArgument(ai++);
+    envArg = expectsEnv ? entryBlk->getArgument(ai++) : mb.cNullPtr();
+    for (size_t w = 0; w < nTagWords; ++w) ubTagWords.push_back(entryBlk->getArgument(ai++));
+    for (size_t i = 0; i < nParams; ++i) ubPays.push_back(entryBlk->getArgument(ai++));
+    outValPtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+  } else {
+    engArg = entryBlk->getArgument(0);
+    envArg = entryBlk->getArgument(1);
+    argsPtr = entryBlk->getArgument(2);
+    argcVal = entryBlk->getArgument(3);
+    outValPtr = entryBlk->getArgument(4);
+  }
+
+  mb.currentFnFastMath = fn.isFastMath();
+  struct FastMathResetGuard {
+    bool &flag;
+    ~FastMathResetGuard() { flag = false; }
+  } fmGuard{mb.currentFnFastMath};
+
+  const bool noGcFastFrame = mb.isNoGcTriggerFn(fnIdx);
+  noGcFastFrameActive = noGcFastFrame;
+  mlir::LLVM::AllocaOp frameAllocaOp;
+  mlir::LLVM::AllocaOp shadowFrameAllocaOp;
+  mlir::LLVM::MemsetOp frameZeroMemsetOp;
+  mlir::LLVM::StoreOp shadowLenStoreOp;
+  llvm::SmallVector<mlir::Operation *, 16> shadowSetupOps;
+
+  if (noGcFastFrame) {
+    const uint32_t maxCallArgs = maxCallArgCountStmts(fn.body);
+    argBufCapacity = maxCallArgs;
+    frameSlotCount = 0;
+    nextFrameSlot = 0;
+    tmpValBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+    tmpValBuf2 = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+    curLineAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
+    curColAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
+    {
+      bool hasSpan = !fn.span.file.empty() || fn.span.end > fn.span.start || fn.span.startLine > 0 || fn.span.startCol > 0;
+      int32_t initLine = (hasSpan && fn.span.startLine >= 0) ? (fn.span.startLine + 1) : 0;
+      int32_t initCol = (hasSpan && fn.span.startCol >= 0) ? (fn.span.startCol + 1) : 0;
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(initLine), curLineAlloca);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(initCol), curColAlloca);
+    }
+    mb.storeTsfgVal(outValPtr, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
+  } else {
+    const uint32_t maxCallArgs = maxCallArgCountStmts(fn.body);
+    argBufCapacity = maxCallArgs;
+    const bool needEnvArgSlot = (expectsEnv || fn.needsEnv);
+    const bool needOwnEnvSlot = fn.needsEnv;
+    const bool needCallEnvSlot = (maxCallArgs > 0);
+    const uint32_t fixedSlots =
+        (needEnvArgSlot ? 1u : 0u) + (needOwnEnvSlot ? 1u : 0u) +
+        argBufCapacity + (needCallEnvSlot ? 1u : 0u) + 2u;
+    uint32_t gcParams = 0;
+    for (const auto &pm : fn.params) if (mayHoldGcPtrTypeAot(pm.type)) gcParams++;
+    frameSlotCount = fixedSlots + gcParams + countVarsInStmts(fn.body) +
+                     countExprsInStmts(fn.body) * 2u + 24u;
+    frameAllocaOp = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(frameSlotCount), 16);
+    frameMemPtr = frameAllocaOp.getResult();
+    frameMemAnchor = frameMemPtr.getDefiningOp();
+
+    uint32_t curFixed = 0;
+    if (needEnvArgSlot) envArgLocal = makeFrameSlotAt(curFixed++, "");
+    if (needOwnEnvSlot) ownEnvLocal = makeFrameSlotAt(curFixed++, "");
+    nextFrameSlot = curFixed;
+
+    tmpValBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+    tmpValBuf2 = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+    shadowFrameAllocaOp = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, mb.cI32(1), 8);
+    shadowFramePtr = shadowFrameAllocaOp.getResult();
+    curLineAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
+    curColAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
+    {
+      bool hasSpan = !fn.span.file.empty() || fn.span.end > fn.span.start || fn.span.startLine > 0 || fn.span.startCol > 0;
+      int32_t initLine = (hasSpan && fn.span.startLine >= 0) ? (fn.span.startLine + 1) : 0;
+      int32_t initCol = (hasSpan && fn.span.startCol >= 0) ? (fn.span.startCol + 1) : 0;
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(initLine), curLineAlloca);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(initCol), curColAlloca);
+    }
+
+    // Single-block SIMD-expanded `llvm.memset` zeroing (TAG_UNDEF == 0, pay == 0):
+    // LLVM lowers small fixed-byte memsets into inline `movaps %xmm0` stores with zero branches!
+    mlir::Value initBytes = mb.cUsize(static_cast<int64_t>(frameSlotCount) * 16);
+    frameZeroMemsetOp = mlir::LLVM::MemsetOp::create(mb.b, loc(), frameMemPtr, mb.cI8(0), initBytes, /*isVolatile=*/false);
+
+    if (needEnvArgSlot) {
+      auto envPay0 = mb.ptrToPay(envArg);
+      auto envNN0 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, envPay0, mb.cI64(0));
+      auto envTag0 = mlir::arith::SelectOp::create(mb.b, loc(), envNN0, mb.cI16(TAG_REF), mb.cI16(TAG_UNDEF));
+      storeSlot(envArgLocal, {envTag0, envPay0});
+    }
+
+    auto pCode = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 0});
+    auto pPc = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 1});
+    auto pRes = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 2});
+    auto pMem = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 3});
+    auto pLen = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 4});
+    auto pPrev = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 5});
+    auto stCode = mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI64(0), pCode);
+    auto stPc = mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(0), pPc);
+    auto stRes = mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(0), pRes);
+    auto stMem = mlir::LLVM::StoreOp::create(mb.b, loc(), frameMemPtr, pMem);
+    shadowLenStoreOp = mlir::LLVM::StoreOp::create(mb.b, loc(), initBytes, pLen);
+    auto stPrev = mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cNullPtr(), pPrev);
+    auto pushCall = mlir::LLVM::CallOp::create(mb.b, loc(), mlir::TypeRange{},
+                                               mlir::SymbolRefAttr::get(&mb.ctx, "tsfg_rt_push_shadow_frame"),
+                                               mlir::ValueRange{engArg, shadowFramePtr});
+    shadowSetupOps = {pushCall.getOperation(), stPrev.getOperation(), shadowLenStoreOp.getOperation(),
+                      stMem.getOperation(), stRes.getOperation(), stPc.getOperation(), stCode.getOperation(),
+                      pPrev.getOperation(), pLen.getOperation(), pMem.getOperation(), pRes.getOperation(),
+                      pPc.getOperation(), pCode.getOperation(), frameZeroMemsetOp.getOperation(),
+                      shadowFrameAllocaOp.getOperation(), frameAllocaOp.getOperation()};
+    mb.storeTsfgVal(outValPtr, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
+  }
+
+  // Bind parameters into local slots!
+  for (size_t i = 0; i < nParams; ++i) {
+    auto slot = allocLocalSlot(fn.params[i].type);
+    if (emitUnboxed) {
+      const size_t w = i / 4;
+      const size_t sub = i % 4;
+      mlir::Value word = ubTagWords[w];
+      mlir::Value shifted = (sub == 0)
+                                ? word
+                                : mlir::arith::ShRUIOp::create(mb.b, loc(), word,
+                                                               mb.cI64(static_cast<int64_t>(16 * sub)))
+                                      .getResult();
+      mlir::Value tag16 = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, shifted);
+      storeSlot(slot, {tag16, ubPays[i]});
+    } else {
+      auto inBounds = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, mb.cI32(static_cast<int32_t>(i)), argcVal);
+      auto *loadB = createBlock();
+      auto *afterB = createBlock();
+      mlir::cf::CondBranchOp::create(mb.b, loc(), inBounds, loadB, afterB);
+      mb.b.setInsertionPointToStart(loadB);
+      auto aPtr = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, argsPtr,
+                                            llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(i)});
+      storeSlot(slot, mb.loadTsfgVal(aPtr));
+      mlir::cf::BranchOp::create(mb.b, loc(), afterB);
+      mb.b.setInsertionPointToStart(afterB);
+    }
+    scopes.back()[fn.params[i].name] = slot;
+    bool paramImm = !fn.params[i].captured && fn.params[i].envSlot < 0 &&
+                    !isVarAssignedOrCapturedInStmts(fn.params[i].name, fn.body);
+    recordLocalBinding(fn.params[i].name, fn.params[i].type, paramImm,
+                       fn.params[i].captured || fn.params[i].envSlot >= 0, nullptr);
+  }
+
+  emitFuelCheck(1);
+
+  if (fn.needsEnv) {
+    uint32_t nSlots = static_cast<uint32_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
+    auto parentEnv = loadEnvArgPtr();
+    auto envObj = mb.callRet("tsfg_rt_alloc_env", mb.ptrTy,
+                             {engArg, mb.cI32(nSlots), parentEnv});
+    emitCheckTrapOrExc();
+    storeSlot(ownEnvLocal, {mb.cI16(TAG_REF), mb.ptrToPay(envObj)});
+    for (const auto &p : fn.params) {
+      if (p.captured && p.envSlot >= 0) {
+        if (const auto *s = lookupLocal(p.name)) emitEnvStore(0, p.envSlot, loadSlot(*s), true);
+      }
+    }
+  }
+
+  FnLowerer::lowerStmts(fn.body);
+  if (!isTerminated()) {
+    emitSpanReleases();
+    if (fn.kind == "constructor") {
+      if (const auto *ts = lookupLocal("this")) mb.storeTsfgVal(outValPtr, loadSlot(*ts));
+    }
+    mlir::cf::BranchOp::create(mb.b, loc(), normalExitBlk);
+  }
+
+  // Eliminate ShadowFrame completely when `nextFrameSlot == 0` and no safepoint used `shadowFramePtr`,
+  // or shrink `frame_mem` allocation, `llvm.memset` length, and `frame_len` to EXACT `nextFrameSlot`!
+  if (!noGcFastFrame && nextFrameSlot == 0 && !emittedAnySafepoint) {
+    shadowFramePtr = nullptr;
+    frameMemPtr = nullptr;
+    for (mlir::Operation *op : shadowSetupOps) {
+      if (op && op->use_empty()) op->erase();
+    }
+  } else if (!noGcFastFrame && nextFrameSlot < frameSlotCount) {
+    const uint32_t exactSlots = std::max<uint32_t>(1u, nextFrameSlot);
+    mlir::OpBuilder::InsertionGuard sg(mb.b);
+    mb.b.setInsertionPointToStart(entryBlk);
+    mlir::Value exactI32 = mb.cI32(exactSlots);
+    mlir::Value exactBytes = mb.cUsize(static_cast<int64_t>(exactSlots) * 16);
+    frameAllocaOp.getArraySizeMutable().assign(exactI32);
+    frameZeroMemsetOp.getLenMutable().assign(exactBytes);
+    shadowLenStoreOp.getValueMutable().assign(exactBytes);
+  }
+
+  // Cold trap unwind block
+  mb.b.setInsertionPointToStart(trapExitBlk);
+  {
+    auto dbgLine = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, curLineAlloca);
+    auto dbgCol = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, curColAlloca);
+    std::string dbgFileStr = !fn.span.file.empty() ? fn.span.file : mb.prog.rootFile;
+    auto [dbgFileSym, dbgFileLen] = mb.internUtf8Global(dbgFileStr);
+    mlir::Value dbgFilePtr = (dbgFileLen > 0)
+                                 ? mlir::LLVM::AddressOfOp::create(mb.b, loc(), mb.ptrTy, dbgFileSym).getResult()
+                                 : mb.cNullPtr();
+    auto [dbgFnSym, dbgFnLen] = mb.internUtf8Global(fn.name);
+    mlir::Value dbgFnPtr = (dbgFnLen > 0)
+                               ? mlir::LLVM::AddressOfOp::create(mb.b, loc(), mb.ptrTy, dbgFnSym).getResult()
+                               : mb.cNullPtr();
+    mb.callVoid("tsfg_rt_record_aot_frame", {engArg, dbgFilePtr, dbgLine, dbgCol, dbgFnPtr});
+    mlir::cf::BranchOp::create(mb.b, loc(), exitBlk);
+  }
+
+  // Fast normal exit block (`status == 0`: zero `get_trap` / `has_exc` loads!)
+  mb.b.setInsertionPointToStart(normalExitBlk);
+  {
+    if (shadowFramePtr) {
+      mb.callVoid("tsfg_rt_pop_shadow_frame", {engArg, shadowFramePtr});
+    }
+    if (emitUnboxed) {
+      BoxedVal rv = mb.loadTsfgVal(outValPtr);
+      mlir::Value lo = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, rv.tag);
+      mlir::Value agg = mlir::LLVM::UndefOp::create(mb.b, loc(), mb.sysvPairTy);
+      agg = mlir::LLVM::InsertValueOp::create(mb.b, loc(), agg, lo, llvm::ArrayRef<int64_t>{0});
+      agg = mlir::LLVM::InsertValueOp::create(mb.b, loc(), agg, rv.pay, llvm::ArrayRef<int64_t>{1});
+      mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{agg});
+    } else {
+      mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{mb.cI32(0)});
+    }
+  }
+
+  // Abnormal exit block (trap or uncaught exception)
+  mb.b.setInsertionPointToStart(exitBlk);
+  {
+    if (shadowFramePtr) {
+      mb.callVoid("tsfg_rt_pop_shadow_frame", {engArg, shadowFramePtr});
+    }
+    auto tr = mb.callRet("tsfg_rt_get_trap", mb.i32Ty, {engArg});
+    auto ex = mb.callRet("tsfg_rt_has_exc", mb.i32Ty, {engArg});
+    auto status = mlir::arith::OrIOp::create(mb.b, loc(), tr, ex);
+    if (emitUnboxed) {
+      BoxedVal rv = mb.loadTsfgVal(outValPtr);
+      mlir::Value tag64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, rv.tag);
+      mlir::Value st64 = mlir::arith::ShLIOp::create(mb.b, loc(),
+                                                     mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, status),
+                                                     mb.cI64(32));
+      mlir::Value lo = mlir::arith::OrIOp::create(mb.b, loc(), tag64, st64);
+      mlir::Value agg = mlir::LLVM::UndefOp::create(mb.b, loc(), mb.sysvPairTy);
+      agg = mlir::LLVM::InsertValueOp::create(mb.b, loc(), agg, lo, llvm::ArrayRef<int64_t>{0});
+      agg = mlir::LLVM::InsertValueOp::create(mb.b, loc(), agg, rv.pay, llvm::ArrayRef<int64_t>{1});
+      mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{agg});
+    } else {
+      mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{status});
+    }
+  }
+
+  // Emit thin `TsfgHotNativeFn` public adapter `sym` forwarding to `__tsfg_ub_<sym>`!
+  if (emitUnboxed) {
+    mb.b.setInsertionPointToEnd(mb.module->getBody());
+    auto pubFnTy = mb.b.getFunctionType({mb.ptrTy, mb.ptrTy, mb.ptrTy, mb.i32Ty, mb.ptrTy}, {mb.i32Ty});
+    auto pubFn = mlir::func::FuncOp::create(mb.b, loc(), sym, pubFnTy);
+    auto *wEntry = pubFn.addEntryBlock();
+    mb.b.setInsertionPointToStart(wEntry);
+    mlir::Value wEng = wEntry->getArgument(0);
+    mlir::Value wEnv = wEntry->getArgument(1);
+    mlir::Value wArgs = wEntry->getArgument(2);
+    mlir::Value wArgc = wEntry->getArgument(3);
+    mlir::Value wOut = wEntry->getArgument(4);
+
+    llvm::SmallVector<mlir::Value, 4> packedTagWords(nTagWords, mb.cI64(0));
+    llvm::SmallVector<mlir::Value, 16> wPays;
+    for (size_t i = 0; i < nParams; ++i) {
+      auto tAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i16Ty, mb.cI32(1), 2);
+      auto pAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i64Ty, mb.cI32(1), 8);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI16(TAG_UNDEF), tAlloca);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI64(0), pAlloca);
+
+      auto inB = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult,
+                                             mb.cI32(static_cast<int32_t>(i)), wArgc);
+      auto *ldB = new mlir::Block();
+      pubFn.getBody().push_back(ldB);
+      auto *nxB = new mlir::Block();
+      pubFn.getBody().push_back(nxB);
+      mlir::cf::CondBranchOp::create(mb.b, loc(), inB, ldB, nxB);
+
+      mb.b.setInsertionPointToStart(ldB);
+      auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, wArgs,
+                                          llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(i)});
+      BoxedVal av = mb.loadTsfgVal(ep);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), av.tag, tAlloca);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), av.pay, pAlloca);
+      mlir::cf::BranchOp::create(mb.b, loc(), nxB);
+
+      mb.b.setInsertionPointToStart(nxB);
+      mlir::Value tg = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i16Ty, tAlloca);
+      mlir::Value py = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, pAlloca);
+      mlir::Value t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, tg);
+      const size_t w = i / 4;
+      const size_t sub = i % 4;
+      if (sub > 0) t64 = mlir::arith::ShLIOp::create(mb.b, loc(), t64, mb.cI64(static_cast<int64_t>(16 * sub)));
+      packedTagWords[w] = (sub == 0) ? t64 : mlir::arith::OrIOp::create(mb.b, loc(), packedTagWords[w], t64).getResult();
+      wPays.push_back(py);
+    }
+
+    llvm::SmallVector<mlir::Value, 24> callUbArgs;
+    callUbArgs.push_back(wEng);
+    if (expectsEnv) callUbArgs.push_back(wEnv);
+    for (size_t w = 0; w < nTagWords; ++w) callUbArgs.push_back(packedTagWords[w]);
+    for (size_t i = 0; i < nParams; ++i) callUbArgs.push_back(wPays[i]);
+    mlir::Value pairRes = mb.callFuncRet(mb.getUnboxedSym(fnIdx), mb.sysvPairTy, callUbArgs);
+    mlir::Value lo = mlir::LLVM::ExtractValueOp::create(mb.b, loc(), pairRes, llvm::ArrayRef<int64_t>{0});
+    mlir::Value hi = mlir::LLVM::ExtractValueOp::create(mb.b, loc(), pairRes, llvm::ArrayRef<int64_t>{1});
+    mlir::Value rTag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, lo);
+    mb.storeTsfgVal(wOut, {rTag, hi});
+    mlir::Value st64 = mlir::arith::ShRUIOp::create(mb.b, loc(), lo, mb.cI64(32));
+    mlir::Value st32 = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i32Ty, st64);
+    mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{st32});
+  }
+
+  return true;
+}
+
+} // namespace tsfg::unified::aot

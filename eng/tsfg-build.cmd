@@ -6,7 +6,7 @@ set "TSFG_COMMAND=%~1"
 set "TSFG_REPOSITORY=%~dp0.."
 set "TSFG_LOCK_ID=a39365994497d56ea791866f5d30580f4793a15f4ba2eb2c7fd861aa3fc1dc85"
 set "TSFG_NODE_ID=5c976096e04e5c2c1f091938926234cc9fbebfe9787ddd149351b3b0ecc707b5"
-set "TSFG_CONTROL_ID=f54d779b8c5cb46063911ca7409e16588532374f4bbdaf65a95b665c204df7df"
+set "TSFG_CONTROL_ID=e521f581c28c7ce45e85d7d3d2525286009685a79c1957f1b9313e5ce3a2c0df"
 if defined TSFG_CACHE_DIR (
   set "TSFG_CACHE=%TSFG_CACHE_DIR%"
 ) else (
@@ -165,17 +165,17 @@ set "TSFG_FLAGS="
 set "TSFG_REQUIRED=workspace manifest_url manifest_revision manifest"
 goto validate_arguments_ready
 :validate_arguments_build
-set "TSFG_ALLOWED=--dev --target --profile --simd-dispatch --workspace --out --report"
+set "TSFG_ALLOWED=--dev --target --profile --simd-dispatch --web-threading --workspace --out --report"
 set "TSFG_FLAGS=--dev"
 set "TSFG_REQUIRED=target profile out"
 goto validate_arguments_ready
 :validate_arguments_test
-set "TSFG_ALLOWED=--dev --target --profile --simd-dispatch --cpu-fixture --workspace --out --package --report --compatibility-baseline --compatibility-candidate"
+set "TSFG_ALLOWED=--dev --target --profile --simd-dispatch --web-threading --cpu-fixture --web-fixture --workspace --out --package --report --compatibility-baseline --compatibility-candidate"
 set "TSFG_FLAGS=--dev"
 set "TSFG_REQUIRED="
 goto validate_arguments_ready
 :validate_arguments_package
-set "TSFG_ALLOWED=--dev --target --profile --simd-dispatch --workspace --input --out --report"
+set "TSFG_ALLOWED=--dev --target --profile --simd-dispatch --web-threading --workspace --input --out --report"
 set "TSFG_FLAGS=--dev"
 set "TSFG_REQUIRED=target profile input out"
 goto validate_arguments_ready
@@ -206,7 +206,9 @@ if "%~2"=="" goto validate_arguments_fail
 if "%~1"=="--target" set "TSFG_TARGET=%~2"
 if "%~1"=="--profile" set "TSFG_PROFILE=%~2"
 if "%~1"=="--simd-dispatch" set "TSFG_SIMD_DISPATCH=%~2"
+if "%~1"=="--web-threading" set "TSFG_WEB_THREADING=%~2"
 if "%~1"=="--cpu-fixture" set "TSFG_CPU_FIXTURE=%~2"
+if "%~1"=="--web-fixture" set "TSFG_WEB_FIXTURE=%~2"
 if "%~1"=="--manifest-revision" set "TSFG_MANIFEST_REVISION=%~2"
 if "%~1"=="--manifest" set "TSFG_MANIFEST=%~2"
 shift
@@ -215,10 +217,16 @@ goto validate_arguments_loop
 :validate_arguments_done
 call :require_options %TSFG_REQUIRED%
 if errorlevel 1 goto validate_arguments_fail
-if defined TSFG_SEEN_target if not "%TSFG_TARGET%"=="windows-x86_64-msvc" goto validate_arguments_fail
+if defined TSFG_SEEN_target if not "%TSFG_TARGET%"=="windows-x86_64-msvc" if not "%TSFG_TARGET%"=="wasm32-web" goto validate_arguments_fail
 if defined TSFG_SEEN_profile if not "%TSFG_PROFILE%"=="debug" if not "%TSFG_PROFILE%"=="release" goto validate_arguments_fail
 if defined TSFG_SEEN_simd_dispatch if not "%TSFG_SIMD_DISPATCH%"=="runtime-detected" if not "%TSFG_SIMD_DISPATCH%"=="baseline-only" goto validate_arguments_fail
+if defined TSFG_SEEN_web_threading if not "%TSFG_WEB_THREADING%"=="auto" if not "%TSFG_WEB_THREADING%"=="single" if not "%TSFG_WEB_THREADING%"=="shared" goto validate_arguments_fail
 if defined TSFG_SEEN_cpu_fixture if not "%TSFG_CPU_FIXTURE%"=="x86-64-v2" goto validate_arguments_fail
+if defined TSFG_SEEN_web_fixture if not "%TSFG_WEB_FIXTURE%"=="browser-isolated" if not "%TSFG_WEB_FIXTURE%"=="browser-unisolated" if not "%TSFG_WEB_FIXTURE%"=="minigame" goto validate_arguments_fail
+if defined TSFG_SEEN_web_threading if not "%TSFG_TARGET%"=="wasm32-web" goto validate_arguments_fail
+if defined TSFG_SEEN_web_fixture if not "%TSFG_TARGET%"=="wasm32-web" goto validate_arguments_fail
+if "%TSFG_TARGET%"=="wasm32-web" if defined TSFG_SEEN_cpu_fixture goto validate_arguments_fail
+if "%TSFG_TARGET%"=="wasm32-web" if defined TSFG_SEEN_simd_dispatch if not "%TSFG_SIMD_DISPATCH%"=="baseline-only" goto validate_arguments_fail
 if "%TSFG_ARGUMENT_COMMAND%"=="verify-workspace" (
   call :validate_oid "%TSFG_MANIFEST_REVISION%"
   if errorlevel 1 goto validate_arguments_fail
@@ -237,13 +245,13 @@ endlocal & exit /b 0
 :validate_compatibility_arguments
 call :require_options target compatibility_baseline compatibility_candidate
 if errorlevel 1 goto validate_arguments_fail
-call :forbid_options profile simd_dispatch cpu_fixture out package
+call :forbid_options profile simd_dispatch web_threading cpu_fixture web_fixture out package
 if errorlevel 1 goto validate_arguments_fail
 endlocal & exit /b 0
 :validate_package_runtime_arguments
 call :require_options target profile workspace package
 if errorlevel 1 goto validate_arguments_fail
-call :forbid_options dev out simd_dispatch cpu_fixture compatibility_baseline compatibility_candidate
+call :forbid_options dev out simd_dispatch web_threading cpu_fixture compatibility_baseline compatibility_candidate
 if errorlevel 1 goto validate_arguments_fail
 endlocal & exit /b 0
 :validate_arguments_fail

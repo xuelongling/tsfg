@@ -1,0 +1,1069 @@
+// SPDX-License-Identifier: MIT
+//! Post-Verification Immutable Predecoded Instruction Stream & Cold Diagnostic Side Table.
+//! Separates compact 16-byte aligned hot `PredecodedInst` dispatch data from cold
+//! source-map spans and trap-budget metadata, with exact load-time memory accounting.
+const std = @import("std");
+const bc = @import("../tsfg-bytecode.zig");
+const super_mod = @import("superinstructions.zig");
+pub const regtypes = @import("predecode-regtypes.zig");
+
+/// Compact 16-byte hot predecoded instruction (4 instructions per 64-byte cache line).
+/// Never carries source-map offsets; all diagnostic/debug anchors live in `ColdSideTable`.
+pub const PredecodedInst = extern struct {
+    op: u8,
+    phys_cost: u8 = 1,
+    dst: u16 = 0,
+    a: u16 = 0,
+    b: u16 = 0,
+    imm32: i32 = 0,
+    extra: u32 = 0,
+};
+
+comptime {
+    if (@sizeOf(PredecodedInst) != 16) @compileError("PredecodedInst must be 16 bytes");
+    if (@alignOf(PredecodedInst) > 16) @compileError("PredecodedInst alignment must not exceed 16");
+}
+
+/// Cold per-instruction diagnostic metadata for fused streams (never touched on non-trapping fast paths).
+pub const ColdInstMeta = struct {
+    orig_pc: u32 = 0,
+    /// Original instruction count executed up to and including a mid-sequence trap (0 = use sub_offset + 1).
+    trap_phys_cost: u8 = 0,
+    sub_op_count: u8 = 1,
+    reserved: u16 = 0,
+};
+
+/// Cold diagnostic & source-map side table separated from the hot instruction streams.
+pub const ColdSideTable = struct {
+    /// Non-owning view into `VerifiedFunction.cold_spans` (1:1 indexed by original disk PC).
+    spans: []const bc.SourceSpan = &.{},
+    /// Per-fused-PC mapping back to original disk PC and exact mid-sequence trap budget cost.
+    fused_meta: []const ColdInstMeta = &.{},
+
+    pub inline fn origPcAt(self: *const ColdSideTable, fused_pc: usize) u32 {
+        if (fused_pc < self.fused_meta.len) return self.fused_meta[fused_pc].orig_pc;
+        return @intCast(fused_pc);
+    }
+
+    pub inline fn trapPhysCostAt(self: *const ColdSideTable, fused_pc: usize, default_cost: u64) u64 {
+        if (fused_pc < self.fused_meta.len and self.fused_meta[fused_pc].trap_phys_cost > 0) {
+            return self.fused_meta[fused_pc].trap_phys_cost;
+        }
+        return default_cost;
+    }
+
+    pub inline fn spanAtOrig(self: *const ColdSideTable, orig_pc: usize) bc.SourceSpan {
+        if (orig_pc < self.spans.len) return self.spans[orig_pc];
+        if (self.spans.len > 0) return self.spans[0];
+        return .{ .start = 0, .end = 0 };
+    }
+
+    pub inline fn spanAtFused(self: *const ColdSideTable, fused_pc: usize, sub_offset: usize) bc.SourceSpan {
+        const base = @as(usize, self.origPcAt(fused_pc));
+        return self.spanAtOrig(base + sub_offset);
+    }
+};
+
+/// Per-pattern superinstruction fusion counters for telemetry and regression assertions.
+pub const FusionHistogram = struct {
+    add_i32_imm: u32 = 0,
+    sub_mul_i32_imm: u32 = 0,
+    local_arith_mov: u32 = 0,
+    br_if_cmp: u32 = 0,
+    fuel_br_if_cmp: u32 = 0,
+    for_inc_lt_backedge: u32 = 0,
+    span_get_const: u32 = 0,
+    span_get_add: u32 = 0,
+    field_get_ic_arith: u32 = 0,
+    field_inc_ic: u32 = 0,
+    ecs_col_get_arith: u32 = 0,
+    arith2: u32 = 0,
+
+    pub fn addAssign(self: *FusionHistogram, other: FusionHistogram) void {
+        self.add_i32_imm += other.add_i32_imm;
+        self.sub_mul_i32_imm += other.sub_mul_i32_imm;
+        self.local_arith_mov += other.local_arith_mov;
+        self.br_if_cmp += other.br_if_cmp;
+        self.fuel_br_if_cmp += other.fuel_br_if_cmp;
+        self.for_inc_lt_backedge += other.for_inc_lt_backedge;
+        self.span_get_const += other.span_get_const;
+        self.span_get_add += other.span_get_add;
+        self.field_get_ic_arith += other.field_get_ic_arith;
+        self.field_inc_ic += other.field_inc_ic;
+        self.ecs_col_get_arith += other.ecs_col_get_arith;
+        self.arith2 += other.arith2;
+    }
+
+    pub fn total(self: FusionHistogram) u32 {
+        return self.add_i32_imm +
+            self.sub_mul_i32_imm +
+            self.local_arith_mov +
+            self.br_if_cmp +
+            self.fuel_br_if_cmp +
+            self.for_inc_lt_backedge +
+            self.span_get_const +
+            self.span_get_add +
+            self.field_get_ic_arith +
+            self.field_inc_ic +
+            self.ecs_col_get_arith +
+            self.arith2;
+    }
+};
+
+/// Exact load-time predecode memory and fusion accounting.
+pub const PredecodeMemoryStats = struct {
+    raw_tbc_bytes: usize = 0,
+    hot_unfused_bytes: usize = 0,
+    hot_fused_bytes: usize = 0,
+    cold_side_table_bytes: usize = 0,
+    total_predecode_bytes: usize = 0,
+    unfused_inst_count: usize = 0,
+    fused_inst_count: usize = 0,
+    superinstructions_fused: u32 = 0,
+    fusion_skipped_by_target: u32 = 0,
+    fusion_counts: FusionHistogram = .{},
+
+    pub fn addFunctionStats(self: *PredecodeMemoryStats, fn_stats: PredecodeMemoryStats) void {
+        self.hot_unfused_bytes += fn_stats.hot_unfused_bytes;
+        self.hot_fused_bytes += fn_stats.hot_fused_bytes;
+        self.cold_side_table_bytes += fn_stats.cold_side_table_bytes;
+        self.total_predecode_bytes += fn_stats.total_predecode_bytes;
+        self.unfused_inst_count += fn_stats.unfused_inst_count;
+        self.fused_inst_count += fn_stats.fused_inst_count;
+        self.superinstructions_fused += fn_stats.superinstructions_fused;
+        self.fusion_skipped_by_target += fn_stats.fusion_skipped_by_target;
+        self.fusion_counts.addAssign(fn_stats.fusion_counts);
+    }
+};
+
+/// Static 512-bit register mask tracking which slots in a frame may ever hold a managed `GcObject*`.
+pub const RefBitSet = std.bit_set.StaticBitSet(bc.MAX_REGS);
+
+/// Compact 4-byte precomputed basic-block metadata indexed by block-leader PC in `fused_stream`.
+pub const BlockMeta = extern struct {
+    phys_cost: u16 = 1,
+    end_pc: u16 = 0,
+};
+
+comptime {
+    if (@sizeOf(BlockMeta) != 4) @compileError("BlockMeta must be 4 bytes");
+}
+
+/// Immutable post-verification predecoded function state owned by `VerifiedFunction`.
+pub const PredecodedFunction = struct {
+    /// 16-byte aligned unfused hot instruction stream (1:1 with disk PCs; used under DebugHook & --unfused).
+    unfused_stream: []align(16) const PredecodedInst = &.{},
+    /// 16-byte aligned compacted superinstruction-fused hot instruction stream.
+    fused_stream: []align(16) const PredecodedInst = &.{},
+    /// Basic-block physical budget & end-PC table indexed by fused block leader PC.
+    fused_blocks: []const BlockMeta = &.{},
+    /// Exception handler table remapped into compacted `fused_stream` PC space.
+    fused_handlers: []const bc.ExceptionHandler = &.{},
+    /// Cold source-map and fused->original PC diagnostic side table.
+    cold: ColdSideTable = .{},
+    /// Static bitset of registers that may hold a managed GC reference (computed at predecode time).
+    may_hold_ref: RefBitSet = RefBitSet.empty,
+    /// Highest register index set in `may_hold_ref` (0 when pure scalar).
+    max_ref_reg: u16 = 0,
+    /// True iff `may_hold_ref.count() == 0` (enables O(1) GC frame skip & zero ref-plane writes).
+    is_pure_scalar_frame: bool = true,
+    /// Entry-time tag template: static-scalar slots hold their deterministic `ValTag`, dynamic slots hold `.@"undefined"`.
+    entry_tags: []const bc.ValTag = &.{},
+    /// Bitset of registers statically proven single-tag scalar and never read before write.
+    is_static_scalar: RefBitSet = RefBitSet.empty,
+    /// Bitset of registers that may be read before being written along any reachable path from PC 0.
+    uninit_scalar_mask: RefBitSet = RefBitSet.empty,
+    /// True iff `uninit_scalar_mask` has at least one bit set.
+    has_uninit_scalars: bool = false,
+    /// True iff `uninit_scalar_mask` has at least one bit set at `r >= param_count`.
+    has_uninit_nonparam_scalars: bool = false,
+    /// Declared parameter count for O(1) non-param uninit entry check.
+    param_count: u16 = 0,
+    /// Number of bits set in `is_static_scalar`.
+    static_scalar_count: u16 = 0,
+    /// Number of `call_vtable` call sites in `fused_stream` (dense per-site IC table length).
+    vtable_ic_count: u32 = 0,
+    /// True iff `fused_stream` and `fused_blocks` carry +1 trailing sentinel element.
+    has_sentinel: bool = false,
+    /// Exact memory & fusion counters for this function.
+    stats: PredecodeMemoryStats = .{},
+
+    pub inline fn origPcAt(self: *const PredecodedFunction, use_fused: bool, pc: usize, sub_offset: usize) u32 {
+        const base: u32 = if (use_fused) self.cold.origPcAt(pc) else @intCast(pc);
+        return base + @as(u32, @intCast(sub_offset));
+    }
+
+    pub inline fn spanAt(self: *const PredecodedFunction, use_fused: bool, pc: usize, sub_offset: usize) bc.SourceSpan {
+        if (use_fused) return self.cold.spanAtFused(pc, sub_offset);
+        return self.cold.spanAtOrig(pc + sub_offset);
+    }
+
+    pub fn deinit(self: *PredecodedFunction, allocator: std.mem.Allocator) void {
+        if (self.unfused_stream.len > 0) allocator.free(self.unfused_stream);
+        if (self.fused_stream.len > 0) {
+            if (self.has_sentinel) {
+                allocator.free(self.fused_stream.ptr[0 .. self.fused_stream.len + 1]);
+            } else {
+                allocator.free(self.fused_stream);
+            }
+        }
+        if (self.fused_blocks.len > 0) {
+            if (self.has_sentinel) {
+                allocator.free(self.fused_blocks.ptr[0 .. self.fused_blocks.len + 1]);
+            } else {
+                allocator.free(self.fused_blocks);
+            }
+        }
+        if (self.fused_handlers.len > 0) allocator.free(self.fused_handlers);
+        if (self.cold.fused_meta.len > 0) allocator.free(self.cold.fused_meta);
+        if (self.entry_tags.len > 0) allocator.free(self.entry_tags);
+        self.* = .{};
+    }
+};
+
+/// Compute exact physical instruction count executed within `[blk_start .. cur_pc)` plus `trap_cost`.
+/// Called ONLY on cold trap/abort paths so the hot loop performs zero per-op `phys_ops` accounting.
+pub fn prefixPhysCost(ops: []const PredecodedInst, blk_start: usize, cur_pc: usize, trap_cost: u64) u64 {
+    var total: u64 = 0;
+    var k = blk_start;
+    while (k < cur_pc) : (k += 1) {
+        total += ops[k].phys_cost;
+    }
+    return total + trap_cost;
+}
+
+/// True iff `op_e` can write a managed `GcObject*` into `ins.dst` (excluding `call_direct`/`call_hot`/
+/// `call_host`, which stay pure-scalar for scalar callees and dynamically promote if a ref is returned).
+pub fn opMayWriteManagedRefStatic(op_e: bc.Op) bool {
+    return switch (op_e) {
+        .make_closure,
+        .global_get,
+        .new_obj,
+        .new_obj_dyn,
+        .clone_obj,
+        .field_get,
+        .array_new,
+        .array_get,
+        .array_pop,
+        .span_new,
+        .span_mut_new,
+        .catch_take,
+        .const_str,
+        .str_concat,
+        .str_slice,
+        .str_view,
+        .str_to_string,
+        .str_to_case,
+        .typeof_op,
+        .add_dyn,
+        .env_new,
+        .env_get,
+        .map_new,
+        .map_get,
+        .set_new,
+        .collection_entries,
+        .call_vtable,
+        .call_indirect,
+        .call_method,
+        => true,
+        else => false,
+    };
+}
+
+pub fn markOpManagedRefReads(ins: bc.DecodedOp, mask: *RefBitSet) void {
+    const op_e: bc.Op = @enumFromInt(ins.op);
+    switch (op_e) {
+        .clone_obj,
+        .field_get,
+        .field_set,
+        .call_vtable,
+        .call_indirect,
+        .array_len,
+        .array_get,
+        .array_set,
+        .array_push,
+        .array_pop,
+        .array_resize,
+        .span_new,
+        .span_mut_new,
+        .span_set,
+        .span_release,
+        .get_type_id,
+        .mark_uninit,
+        .mark_init,
+        .check_init,
+        .str_len,
+        .str_slice,
+        .str_char_code_at,
+        .str_view,
+        .str_view_len,
+        .str_view_byte_at,
+        .str_to_case,
+        .env_get,
+        .env_set,
+        .map_get,
+        .map_set,
+        .map_has,
+        .map_delete,
+        .map_size,
+        .set_add,
+        .set_has,
+        .set_delete,
+        .set_size,
+        .collection_entries,
+        .instanceof_op,
+        .guard_shape,
+        .macro_field_ic,
+        .macro_array_span,
+        => if (ins.a < bc.MAX_REGS) mask.set(ins.a),
+        .guard_fn_id => {
+            if (ins.a < bc.MAX_REGS) {
+                if (ins.b == @intFromEnum(bc.GuardFnMode.closure_fn_id) or
+                    ins.b == @intFromEnum(bc.GuardFnMode.vtable_type_id))
+                {
+                    mask.set(ins.a);
+                } else if (ins.b == @intFromEnum(bc.GuardFnMode.val_tag) and ins.imm32 >= 0 and ins.imm32 <= 23) {
+                    const vt: bc.ValTag = @enumFromInt(@as(u8, @intCast(ins.imm32)));
+                    if (vt.isManagedRef()) mask.set(ins.a);
+                }
+            }
+        },
+        .str_concat => {
+            if (ins.a < bc.MAX_REGS) mask.set(ins.a);
+            if (ins.b < bc.MAX_REGS) mask.set(ins.b);
+        },
+        .make_closure => if (ins.a != 0xFFFF and ins.a < bc.MAX_REGS) mask.set(ins.a),
+        .env_new => if (ins.b != 0xFFFF and ins.b < bc.MAX_REGS) mask.set(ins.b),
+        else => {},
+    }
+}
+
+/// Propagate `mask` forward across `.mov` and `.assert_non_null` instructions until fixed point.
+pub fn propagateRefClosure(unfused: []const bc.DecodedOp, mask: *RefBitSet) void {
+    var changed = true;
+    while (changed) {
+        changed = false;
+        for (unfused) |ins| {
+            if (ins.op == @intFromEnum(bc.Op.mov) or ins.op == @intFromEnum(bc.Op.assert_non_null)) {
+                if (ins.a < bc.MAX_REGS and ins.dst < bc.MAX_REGS and mask.isSet(ins.a) and !mask.isSet(ins.dst)) {
+                    mask.set(ins.dst);
+                    changed = true;
+                }
+            }
+        }
+    }
+}
+
+pub const MayHoldRefAnalysis = struct {
+    mask: RefBitSet,
+    max_ref_reg: u16,
+    is_pure_scalar_frame: bool,
+};
+
+/// Compute `may_hold_ref` bitset combining bytecode `ref_reg_mask` metadata and static opcode analysis.
+pub fn analyzeMayHoldRef(unfused: []const bc.DecodedOp, ref_reg_mask: u64) MayHoldRefAnalysis {
+    var mask = RefBitSet.empty;
+    var m = ref_reg_mask;
+    while (m != 0) {
+        const bit: usize = @ctz(m);
+        m &= m - 1;
+        if (bit < bc.MAX_REGS) mask.set(bit);
+    }
+    for (unfused) |ins| {
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        if (opMayWriteManagedRefStatic(op_e) and ins.dst < bc.MAX_REGS) {
+            mask.set(ins.dst);
+        }
+        markOpManagedRefReads(ins, &mask);
+    }
+    propagateRefClosure(unfused, &mask);
+
+    var max_r: u16 = 0;
+    const count = mask.count();
+    if (count > 0) {
+        const word_bits: usize = @bitSizeOf(RefBitSet.MaskInt);
+        var wi: usize = mask.masks.len;
+        while (wi > 0) {
+            wi -= 1;
+            const w = mask.masks[wi];
+            if (w != 0) {
+                const top_bit: usize = (word_bits - 1) - @clz(w);
+                max_r = @intCast(wi * word_bits + top_bit);
+                break;
+            }
+        }
+    }
+    return .{
+        .mask = mask,
+        .max_ref_reg = max_r,
+        .is_pure_scalar_frame = (count == 0),
+    };
+}
+
+inline fn isTraceTerminator(op_e: bc.Op) bool {
+    return switch (op_e) {
+        .br, .cond_br, .ret, .throw_exc, .unreachable_trap, .call_direct, .call_method, .call_hot, .call_vtable, .call_indirect, .call_host, .host_call, .macro_branch_loop, .super_br_if_eq_imm, .super_br_if_lt_i32, .super_br_if_cmp_i32, .super_fuel_br_if_cmp, .super_for_inc_lt_backedge, .super_for_inc_imm_backedge => true,
+        else => false,
+    };
+}
+
+/// Compute extended-trace `BlockMeta` (exact `phys_cost` and `end_pc` up to the next
+/// branch/call/return/throw terminator) for EVERY PC in `fused_stream` in O(N) backward time.
+/// Allocates `n + 1` elements (with sentinel `blocks[n]`) and returns `blocks[0..n]`.
+pub fn buildFusedBlocks(
+    allocator: std.mem.Allocator,
+    fused_stream: []const PredecodedInst,
+    fused_handlers: []const bc.ExceptionHandler,
+) bc.VerifyError![]const BlockMeta {
+    _ = fused_handlers;
+    const n = fused_stream.len;
+    if (n == 0) return &.{};
+
+    const blocks = allocator.alloc(BlockMeta, n + 1) catch return error.OutOfMemory;
+    blocks[n] = .{ .phys_cost = 0, .end_pc = @intCast(n) };
+
+    var cur_cost: u32 = 0;
+    var cur_end: u16 = @intCast(n);
+    var i: usize = n;
+    while (i > 0) {
+        i -= 1;
+        const ins = fused_stream[i];
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        if (isTraceTerminator(op_e)) {
+            cur_cost = ins.phys_cost;
+            cur_end = @intCast(i + 1);
+        } else {
+            cur_cost += ins.phys_cost;
+        }
+        blocks[i] = .{
+            .phys_cost = @intCast(cur_cost),
+            .end_pc = cur_end,
+        };
+    }
+
+    return blocks[0..n];
+}
+
+/// Build immutable 16-byte aligned predecoded hot streams, compacted fused superinstructions,
+/// basic-block hoisted budget table, `may_hold_ref` bitset, static register type table,
+/// remapped exception handlers, cold side table, and memory accounting for a verified function.
+pub fn buildPredecodedFunction(
+    allocator: std.mem.Allocator,
+    unfused_decoded: []const bc.DecodedOp,
+    cold_spans: []const bc.SourceSpan,
+    handlers: []const bc.ExceptionHandler,
+    is_target: []const bool,
+) bc.VerifyError!PredecodedFunction {
+    return buildPredecodedFunctionWithMask(allocator, unfused_decoded, cold_spans, handlers, is_target, 0);
+}
+
+pub fn buildPredecodedFunctionWithMask(
+    allocator: std.mem.Allocator,
+    unfused_decoded: []const bc.DecodedOp,
+    cold_spans: []const bc.SourceSpan,
+    handlers: []const bc.ExceptionHandler,
+    is_target: []const bool,
+    ref_reg_mask: u64,
+) bc.VerifyError!PredecodedFunction {
+    return buildPredecodedFunctionFull(allocator, unfused_decoded, cold_spans, handlers, is_target, ref_reg_mask, 0, &.{});
+}
+
+pub fn buildPredecodedFunctionFull(
+    allocator: std.mem.Allocator,
+    unfused_decoded: []const bc.DecodedOp,
+    cold_spans: []const bc.SourceSpan,
+    handlers: []const bc.ExceptionHandler,
+    is_target: []const bool,
+    ref_reg_mask: u64,
+    param_count: u16,
+    type_table: []const bc.TypeEntry,
+) bc.VerifyError!PredecodedFunction {
+    const n = unfused_decoded.len;
+    const unfused_buf = allocator.alignedAlloc(PredecodedInst, .@"16", n) catch return error.OutOfMemory;
+    errdefer allocator.free(unfused_buf);
+
+    for (unfused_decoded, 0..) |d, i| {
+        unfused_buf[i] = .{
+            .op = d.op,
+            .phys_cost = 1,
+            .dst = d.dst,
+            .a = d.a,
+            .b = d.b,
+            .imm32 = d.imm32,
+            .extra = 0,
+        };
+    }
+
+    const fused_res = try super_mod.fuseFunctionStream(
+        allocator,
+        unfused_decoded,
+        handlers,
+        is_target,
+    );
+    errdefer {
+        if (fused_res.fused_stream.len > 0) {
+            if (fused_res.has_sentinel) {
+                allocator.free(fused_res.fused_stream.ptr[0 .. fused_res.fused_stream.len + 1]);
+            } else {
+                allocator.free(fused_res.fused_stream);
+            }
+        }
+        if (fused_res.fused_handlers.len > 0) allocator.free(fused_res.fused_handlers);
+        if (fused_res.fused_meta.len > 0) allocator.free(fused_res.fused_meta);
+    }
+
+    const fused_blocks = try buildFusedBlocks(allocator, fused_res.fused_stream, fused_res.fused_handlers);
+    errdefer if (fused_blocks.len > 0) {
+        if (fused_res.has_sentinel) {
+            allocator.free(fused_blocks.ptr[0 .. fused_blocks.len + 1]);
+        } else {
+            allocator.free(fused_blocks);
+        }
+    };
+
+    const ref_info = analyzeMayHoldRef(unfused_decoded, ref_reg_mask);
+    var reg_types = try regtypes.analyzeStaticRegTypesWithParams(allocator, unfused_decoded, handlers, &ref_info.mask, param_count);
+    errdefer if (reg_types.entry_tags.len > 0) allocator.free(reg_types.entry_tags);
+
+    try regtypes.specializeFusedStream(
+        allocator,
+        fused_res.fused_stream,
+        fused_res.fused_meta,
+        unfused_decoded,
+        handlers,
+        &ref_info.mask,
+        type_table,
+        &reg_types,
+    );
+
+    const hot_unfused_bytes = unfused_buf.len * @sizeOf(PredecodedInst);
+    const hot_fused_bytes = fused_res.fused_stream.len * @sizeOf(PredecodedInst);
+    const cold_side_table_bytes =
+        cold_spans.len * @sizeOf(bc.SourceSpan) +
+        fused_res.fused_meta.len * @sizeOf(ColdInstMeta) +
+        fused_res.fused_handlers.len * @sizeOf(bc.ExceptionHandler) +
+        fused_blocks.len * @sizeOf(BlockMeta);
+
+    const stats = PredecodeMemoryStats{
+        .hot_unfused_bytes = hot_unfused_bytes,
+        .hot_fused_bytes = hot_fused_bytes,
+        .cold_side_table_bytes = cold_side_table_bytes,
+        .total_predecode_bytes = hot_unfused_bytes + hot_fused_bytes + cold_side_table_bytes,
+        .unfused_inst_count = unfused_buf.len,
+        .fused_inst_count = fused_res.fused_stream.len,
+        .superinstructions_fused = fused_res.histogram.total(),
+        .fusion_skipped_by_target = fused_res.skipped_by_target,
+        .fusion_counts = fused_res.histogram,
+    };
+
+    return .{
+        .unfused_stream = unfused_buf,
+        .fused_stream = fused_res.fused_stream,
+        .fused_blocks = fused_blocks,
+        .fused_handlers = fused_res.fused_handlers,
+        .cold = .{
+            .spans = cold_spans,
+            .fused_meta = fused_res.fused_meta,
+        },
+        .may_hold_ref = ref_info.mask,
+        .max_ref_reg = ref_info.max_ref_reg,
+        .is_pure_scalar_frame = ref_info.is_pure_scalar_frame,
+        .entry_tags = reg_types.entry_tags,
+        .is_static_scalar = reg_types.is_static_scalar,
+        .uninit_scalar_mask = reg_types.uninit_scalar_mask,
+        .has_uninit_scalars = reg_types.has_uninit_scalars,
+        .has_uninit_nonparam_scalars = reg_types.has_uninit_nonparam_scalars,
+        .param_count = param_count,
+        .static_scalar_count = reg_types.static_scalar_count,
+        .vtable_ic_count = reg_types.vtable_ic_count,
+        .has_sentinel = fused_res.has_sentinel,
+        .stats = stats,
+    };
+}
+
+/// Find the innermost exception handler covering `pc`, if any.
+pub fn findHandlerForPc(handlers: []const bc.ExceptionHandler, pc: usize) ?usize {
+    const pc32: u32 = @intCast(pc);
+    for (handlers) |h| {
+        if (pc32 >= h.try_start and pc32 < h.try_end) return @intCast(h.handler_pc);
+    }
+    return null;
+}
+
+/// True iff executing `op_e` may transfer control to a managed exception handler.
+pub fn opCanThrow(op_e: bc.Op) bool {
+    return switch (op_e) {
+        .throw_exc, .call_direct, .call_indirect, .call_method, .call_hot, .call_vtable, .call_host => true,
+        else => false,
+    };
+}
+
+/// Exact exhaustive register-read predicate over every `Op` for sound CFG liveness analysis.
+pub fn opReadsReg(ins: bc.DecodedOp, reg: u16) bool {
+    const op_e: bc.Op = @enumFromInt(ins.op);
+    return switch (op_e) {
+        .nop,
+        .fuel,
+        .br,
+        .gc_safepoint,
+        .unreachable_trap,
+        .const_i32,
+        .const_bool,
+        .const_undef,
+        .const_null,
+        .const_f64,
+        .const_str,
+        .const_i64,
+        .const_u32,
+        .const_u64,
+        .const_f32,
+        .global_get,
+        .new_obj,
+        .catch_take,
+        .map_new,
+        .set_new,
+        .scratch_mark,
+        => false,
+
+        .ret => ins.a != 0xFFFF and ins.a == reg,
+        .make_closure => ins.a != 0xFFFF and ins.a == reg,
+        .env_new => ins.b != 0xFFFF and ins.b == reg,
+        .new_obj_dyn => ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) == reg,
+
+        .mov,
+        .neg_i32,
+        .bit_not,
+        .neg_f64,
+        .neg_f32,
+        .neg_dyn,
+        .bool_not,
+        .narrow_i32,
+        .assert_non_null,
+        .clone_obj,
+        .field_get,
+        .array_len,
+        .get_type_id,
+        .str_len,
+        .f32_round,
+        .int_wrap,
+        .env_get,
+        .map_size,
+        .set_size,
+        .array_pop,
+        .math_unary,
+        .conv_scalar,
+        .str_view,
+        .str_to_string,
+        .str_to_case,
+        .str_view_len,
+        .collection_entries,
+        .f16_round,
+        .typeof_op,
+        .instanceof_op,
+        .cond_br,
+        .global_set,
+        .span_release,
+        .throw_exc,
+        .mark_uninit,
+        .mark_init,
+        .check_init,
+        .console_log,
+        .scratch_rewind,
+        .scratch_alloc_span,
+        .scratch_alloc_read_span,
+        .scratch_span_len,
+        .vec_field_get,
+        .byte_view_new,
+        .byte_view_release,
+        => ins.a == reg,
+
+        .byte_op => ins.a == reg or (ins.b != 0xFFFF and ins.b == reg),
+
+        .field_set, .env_set => ins.a == reg or ins.dst == reg,
+
+        .array_set,
+        .span_set,
+        .map_set,
+        .ecs_col_set,
+        .scratch_span_set,
+        => ins.a == reg or ins.b == reg or ins.dst == reg,
+
+        .array_resize => ins.a == reg or ins.b == reg or (ins.dst != 0xFFFF and ins.dst == reg),
+
+        .span_new, .span_mut_new, .str_slice => ins.a == reg or ins.b == reg or (ins.imm32 >= 0 and @as(u32, @intCast(ins.imm32)) == reg),
+
+        .array_new, .call_direct, .call_method, .call_hot, .call_vtable, .call_host, .vec_op, .scratch_write => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + @as(u32, ins.b),
+
+        .call_indirect => reg >= ins.a and @as(u32, reg) < @as(u32, ins.a) + 1 + @as(u32, ins.b),
+
+        .add_i32,
+        .sub_i32,
+        .mul_i32,
+        .div_i32,
+        .rem_i32,
+        .bit_and,
+        .bit_or,
+        .bit_xor,
+        .shl_i32,
+        .shr_i32,
+        .ushr_i32,
+        .lt_i32,
+        .le_i32,
+        .gt_i32,
+        .ge_i32,
+        .add_f64,
+        .sub_f64,
+        .mul_f64,
+        .div_f64,
+        .lt_f64,
+        .le_f64,
+        .gt_f64,
+        .ge_f64,
+        .strict_eq,
+        .array_get,
+        .host_call,
+        .str_concat,
+        .str_char_code_at,
+        .str_view_byte_at,
+        .add_dyn,
+        .sub_dyn,
+        .mul_dyn,
+        .div_dyn,
+        .rem_dyn,
+        .lt_dyn,
+        .le_dyn,
+        .gt_dyn,
+        .ge_dyn,
+        .add_i64,
+        .sub_i64,
+        .mul_i64,
+        .div_i64,
+        .rem_i64,
+        .lt_i64,
+        .le_i64,
+        .gt_i64,
+        .ge_i64,
+        .div_u32,
+        .rem_u32,
+        .lt_u32,
+        .le_u32,
+        .gt_u32,
+        .ge_u32,
+        .map_get,
+        .map_has,
+        .map_delete,
+        .set_add,
+        .set_has,
+        .set_delete,
+        .array_push,
+        .shl_i64,
+        .shr_i64,
+        .ushr_i64,
+        .div_u64,
+        .rem_u64,
+        .lt_u64,
+        .le_u64,
+        .gt_u64,
+        .ge_u64,
+        .add_f32,
+        .sub_f32,
+        .mul_f32,
+        .div_f32,
+        .rem_f32,
+        .lt_f32,
+        .le_f32,
+        .gt_f32,
+        .ge_f32,
+        .math_binary,
+        .ecs_col_get,
+        .scratch_span_get,
+        => ins.a == reg or ins.b == reg,
+
+        .guard_fn_id, .guard_shape => ins.a == reg,
+        .macro_arith_i32 => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroArithI32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .madd_i32, .msub_i32, .shl_add_i32, .clamp_i32 => bc.unpackMacroRegC(ins.imm32) == reg,
+                else => false,
+            };
+        },
+        .macro_arith_f32 => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroArithF32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .madd_f32, .msub_f32, .nmadd_f32, .lerp_f32, .clamp_f32, .clamp_lerp_f32 => bc.unpackMacroRegC(ins.imm32) == reg,
+                .step_damp_f32 => bc.unpackMacroRegC(ins.imm32) == reg or bc.unpackMacroRegD(ins.imm32) == reg,
+                .square_add_f32 => false,
+            };
+        },
+        .macro_arith_f64 => blk: {
+            const sub: bc.MacroArithF64 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            if (sub == .add_imm_i64) break :blk ins.a == reg;
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            break :blk switch (sub) {
+                .madd_f64, .msub_f64, .nmadd_f64, .lerp_f64, .clamp_f64, .madd_i64 => bc.unpackMacroRegC(ins.imm32) == reg,
+                else => false,
+            };
+        },
+        .macro_vec_math => blk: {
+            const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .vec2_dot_regs, .vec2_dist_sq_regs => (reg >= ins.a and reg < ins.a + 2) or (reg >= ins.b and reg < ins.b + 2),
+                .vec3_dot_regs, .vec3_dist_sq_regs => (reg >= ins.a and reg < ins.a + 3) or (reg >= ins.b and reg < ins.b + 3),
+                .vec2_madd_regs => (reg >= ins.a and reg < ins.a + 2) or (reg >= ins.b and reg < ins.b + 2) or bc.unpackMacroRegC(ins.imm32) == reg,
+                .vec3_madd_regs => (reg >= ins.a and reg < ins.a + 3) or (reg >= ins.b and reg < ins.b + 3) or bc.unpackMacroRegC(ins.imm32) == reg,
+                .vec2_val_dot => ins.a == reg or ins.b == reg,
+                .vec2_val_madd => ins.a == reg or ins.b == reg or bc.unpackMacroRegC(ins.imm32) == reg,
+            };
+        },
+        .macro_branch_loop => blk: {
+            const sub: bc.MacroBranchLoop = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk if (sub == .br_if_lt_imm_i32) ins.a == reg else (ins.a == reg or ins.b == reg);
+        },
+        .macro_field_ic => blk: {
+            if (ins.a == reg) break :blk true;
+            const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .field_get_i32_add, .field_get_f32_add, .field_get_f64_add, .field_add_i32_store, .field_add_f32_store, .field_get_mul_add_i32 => ins.b == reg,
+                .field_get2_add_i32 => false,
+                .field_get2_madd_f32 => bc.unpackMacroRegD(ins.imm32) == reg,
+            };
+        },
+        .macro_array_span => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroArraySpan = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .arr_get_add_i32, .arr_get_add_f32, .arr_get_add_f64, .arr_add_store_i32 => bc.unpackMacroRegC(ins.imm32) == reg,
+                .arr_get_madd_f32, .arr_get_madd_i32 => bc.unpackMacroRegC(ins.imm32) == reg or bc.unpackMacroRegD(ins.imm32) == reg,
+                .arr_get_const_add_i32, .arr_get_const_add_f32 => false,
+            };
+        },
+        .macro_soa_ecs => blk: {
+            if (ins.a == reg or ins.b == reg) break :blk true;
+            const sub: bc.MacroSoaEcs = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .soa_load_add_store_f32, .soa_load2_madd_store_f32, .soa_load_mul_store_f32, .soa_load_add_store_i32, .soa_load2_madd_f32 => ins.dst == reg,
+                else => false,
+            };
+        },
+        .ecs_chunk_len => ins.a == reg,
+        .vcol_add_f32,
+        .vcol_sub_f32,
+        .vcol_mul_f32,
+        .vcol_div_f32,
+        .vcol_mul_add_f32,
+        .vcol_scale_add_f32,
+        .vcol_add_i32,
+        .vcol_sub_i32,
+        .vcol_mul_i32,
+        .vcol_div_i32,
+        .vcol_add_f64,
+        => ins.a == reg or (ins.b != 0xFFFF and ins.b == reg),
+
+        else => true,
+    };
+}
+
+/// True iff `ins` unconditionally overwrites `reg` on normal flow without branching/failing before write.
+pub fn opKillsRegOnNormalFlow(ins: bc.DecodedOp, reg: u16) bool {
+    const op_e: bc.Op = @enumFromInt(ins.op);
+    return switch (op_e) {
+        .nop,
+        .fuel,
+        .br,
+        .cond_br,
+        .ret,
+        .global_set,
+        .field_set,
+        .array_set,
+        .span_release,
+        .throw_exc,
+        .gc_safepoint,
+        .array_resize,
+        .mark_uninit,
+        .mark_init,
+        .check_init,
+        .unreachable_trap,
+        .env_set,
+        .map_set,
+        .set_add,
+        .span_set,
+        .ecs_col_set,
+        .console_log,
+        .scratch_rewind,
+        .scratch_span_set,
+        .byte_view_release,
+        .guard_fn_id,
+        .guard_shape,
+        .macro_branch_loop,
+        .vcol_add_f32,
+        .vcol_sub_f32,
+        .vcol_mul_f32,
+        .vcol_div_f32,
+        .vcol_mul_add_f32,
+        .vcol_scale_add_f32,
+        .vcol_add_i32,
+        .vcol_sub_i32,
+        .vcol_mul_i32,
+        .vcol_div_i32,
+        .vcol_add_f64,
+        => false,
+        .byte_op => ins.dst != 0xFFFF and ins.dst == reg,
+        .macro_vec_math => blk: {
+            const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .vec2_madd_regs => reg >= ins.dst and reg < ins.dst + 2,
+                .vec3_madd_regs => reg >= ins.dst and reg < ins.dst + 3,
+                else => ins.dst == reg,
+            };
+        },
+        .macro_field_ic => blk: {
+            const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk switch (sub) {
+                .field_add_i32_store, .field_add_f32_store => ins.dst != 0xFFFF and ins.dst == reg,
+                else => ins.dst == reg,
+            };
+        },
+        .macro_array_span => blk: {
+            const sub: bc.MacroArraySpan = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk if (sub == .arr_add_store_i32) (ins.dst != 0xFFFF and ins.dst == reg) else (ins.dst == reg);
+        },
+        .macro_soa_ecs => blk: {
+            const sub: bc.MacroSoaEcs = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+            break :blk sub == .soa_load2_add_i32 and ins.dst == reg;
+        },
+        else => ins.dst == reg,
+    };
+}
+
+/// Sound CFG forward-reachability proof that `reg` is NEVER read along ANY reachable path
+/// (including exception handler edges) starting at `start_pc` before being redefined.
+pub fn isRegDeadAfter(
+    allocator: std.mem.Allocator,
+    ops: []const bc.DecodedOp,
+    handlers: []const bc.ExceptionHandler,
+    start_pc: usize,
+    reg: u16,
+) bc.VerifyError!bool {
+    if (start_pc >= ops.len) return true;
+    const visited = allocator.alloc(bool, ops.len) catch return error.OutOfMemory;
+    defer allocator.free(visited);
+    @memset(visited, false);
+
+    var work: std.ArrayListUnmanaged(usize) = .empty;
+    defer work.deinit(allocator);
+    visited[start_pc] = true;
+    work.append(allocator, start_pc) catch return error.OutOfMemory;
+
+    while (work.pop()) |u| {
+        const ins = ops[u];
+        const op_e: bc.Op = @enumFromInt(ins.op);
+        if (opReadsReg(ins, reg)) return false;
+
+        if (opCanThrow(op_e)) {
+            if (findHandlerForPc(handlers, u)) |hpc| {
+                if (!visited[hpc]) {
+                    visited[hpc] = true;
+                    work.append(allocator, hpc) catch return error.OutOfMemory;
+                }
+            }
+        }
+        if (opKillsRegOnNormalFlow(ins, reg)) continue;
+
+        switch (op_e) {
+            .br => {
+                const tgt: usize = @intCast(ins.imm32);
+                if (!visited[tgt]) {
+                    visited[tgt] = true;
+                    work.append(allocator, tgt) catch return error.OutOfMemory;
+                }
+            },
+            .cond_br => {
+                const tgt: usize = @intCast(ins.imm32);
+                if (!visited[tgt]) {
+                    visited[tgt] = true;
+                    work.append(allocator, tgt) catch return error.OutOfMemory;
+                }
+                if (u + 1 < ops.len and !visited[u + 1]) {
+                    visited[u + 1] = true;
+                    work.append(allocator, u + 1) catch return error.OutOfMemory;
+                }
+            },
+            .guard_fn_id, .guard_shape, .macro_branch_loop => {
+                const tgt: usize = ins.dst;
+                if (!visited[tgt]) {
+                    visited[tgt] = true;
+                    work.append(allocator, tgt) catch return error.OutOfMemory;
+                }
+                if (u + 1 < ops.len and !visited[u + 1]) {
+                    visited[u + 1] = true;
+                    work.append(allocator, u + 1) catch return error.OutOfMemory;
+                }
+            },
+            .ret, .throw_exc, .unreachable_trap => {},
+            else => {
+                if (u + 1 < ops.len and !visited[u + 1]) {
+                    visited[u + 1] = true;
+                    work.append(allocator, u + 1) catch return error.OutOfMemory;
+                }
+            },
+        }
+    }
+    return true;
+}
+
+/// Sound proof that `reg` is dead along all reachable paths from BOTH `pc_a` and `pc_b`.
+pub fn isRegDeadAtBoth(
+    allocator: std.mem.Allocator,
+    ops: []const bc.DecodedOp,
+    handlers: []const bc.ExceptionHandler,
+    pc_a: usize,
+    pc_b: usize,
+    reg: u16,
+) bc.VerifyError!bool {
+    if (!try isRegDeadAfter(allocator, ops, handlers, pc_a, reg)) return false;
+    return isRegDeadAfter(allocator, ops, handlers, pc_b, reg);
+}
+
+test "PredecodedInst layout is compact 16 bytes and cold side table resolves exact spans" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(PredecodedInst));
+
+    const alloc = std.testing.allocator;
+    const ops = [_]bc.DecodedOp{
+        .{ .op = @intFromEnum(bc.Op.fuel), .a = 1, .aux = 0 },
+        .{ .op = @intFromEnum(bc.Op.const_i32), .dst = 1, .imm32 = 7, .aux = 1 },
+        .{ .op = @intFromEnum(bc.Op.add_i32), .dst = 0, .a = 0, .b = 1, .aux = 2 },
+        .{ .op = @intFromEnum(bc.Op.ret), .a = 0, .aux = 3 },
+    };
+    const spans = [_]bc.SourceSpan{
+        .{ .start = 0, .end = 5 },
+        .{ .start = 10, .end = 15 },
+        .{ .start = 16, .end = 24 },
+        .{ .start = 25, .end = 30 },
+    };
+    const targets = [_]bool{ true, false, false, false };
+
+    var pf = try buildPredecodedFunction(alloc, &ops, &spans, &.{}, &targets);
+    defer pf.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(pf.unfused_stream.ptr) % 16);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(pf.fused_stream.ptr) % 16);
+    try std.testing.expectEqual(@as(usize, 4), pf.stats.unfused_inst_count);
+    try std.testing.expectEqual(@as(usize, 3), pf.stats.fused_inst_count);
+    try std.testing.expectEqual(@as(u32, 1), pf.stats.superinstructions_fused);
+    try std.testing.expectEqual(@as(usize, 64), pf.stats.hot_unfused_bytes);
+    try std.testing.expectEqual(@as(usize, 48), pf.stats.hot_fused_bytes);
+    try std.testing.expect(pf.stats.cold_side_table_bytes > 0);
+    try std.testing.expectEqual(
+        pf.stats.hot_unfused_bytes + pf.stats.hot_fused_bytes + pf.stats.cold_side_table_bytes,
+        pf.stats.total_predecode_bytes,
+    );
+
+    // Fused pc 1 covers orig_pc 1 (const_i32) and orig_pc 2 (add_i32)
+    const s0 = pf.spanAt(true, 1, 0);
+    const s1 = pf.spanAt(true, 1, 1);
+    try std.testing.expectEqual(@as(u32, 10), s0.start);
+    try std.testing.expectEqual(@as(u32, 16), s1.start);
+    try std.testing.expectEqual(@as(u32, 24), s1.end);
+}

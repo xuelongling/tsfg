@@ -1,0 +1,905 @@
+// SPDX-License-Identifier: MIT
+// Core IR Bytecode Micro-Leaf Function Inlining, Post-Emit Peephole Optimization,
+// and Default Deterministic Macro-Op Lowering (`TSFGR05B` v3 compatible).
+#include "bc-peephole-inline.h"
+
+namespace tsfg::unified::bc {
+
+namespace {
+
+// ============================================================================
+// Part 1: Safe Private Micro-Leaf Function Inlining (HIR -> Bytecode)
+// ============================================================================
+
+struct InlineBodyMetrics {
+  uint32_t stmts = 0, nonLeafExprs = 0, totalNodes = 0;
+  bool eligible = true;
+};
+
+static bool isTrivialLeafExprKind(llvm::StringRef k) {
+  return k == "local" || k == "this" || k == "int_lit" || k == "float_lit" ||
+         k == "bool_lit" || k == "str_lit" || k == "undef" || k == "null";
+}
+
+static void scanInlineExpr(const HirExpr *e, InlineBodyMetrics &m) {
+  if (!e || !m.eligible) return;
+  if (++m.totalNodes > 64 || (!isTrivialLeafExprKind(e->kind) && ++m.nonLeafExprs > 28) ||
+      e->kind == "call" || e->kind == "method_call" || e->kind == "call_indirect" ||
+      e->kind == "opt_call" || e->kind == "super_ctor" || e->kind == "super_method" ||
+      e->kind == "new" || e->kind == "closure" || e->kind == "fn_ref" ||
+      e->kind == "env_var" || e->kind == "read_span" || e->kind == "mut_span" ||
+      e->kind == "ecs_cmd" || e->kind == "byte_op" || e->kind == "non_null" ||
+      e->kind == "scratch_op" || (e->kind == "seq" && e->op.rfind("console.", 0) == 0) ||
+      (e->kind == "binary" && (e->op == "/" || e->op == "%") &&
+       e->type != "f64" && e->type != "number" && e->type != "f32" && e->type != "f16")) {
+    m.eligible = false;
+    return;
+  }
+  scanInlineExpr(e->left.get(), m); scanInlineExpr(e->right.get(), m);
+  scanInlineExpr(e->cond.get(), m); scanInlineExpr(e->thenExpr.get(), m);
+  scanInlineExpr(e->elseExpr.get(), m); scanInlineExpr(e->receiver.get(), m);
+  for (const auto &a : e->args) scanInlineExpr(a.get(), m);
+  for (const auto &p : e->props) scanInlineExpr(p.value.get(), m);
+}
+
+static void scanInlineStmt(const HirStmt &s, InlineBodyMetrics &m) {
+  if (!m.eligible) return;
+  if (++m.stmts > 8 || ++m.totalNodes > 64 || s.captured ||
+      s.kind == "try" || s.kind == "throw" || s.kind == "while" || s.kind == "do_while" ||
+      s.kind == "for" || s.kind == "for_of" || s.kind == "ecs_for_query" ||
+      s.kind == "labeled" || s.kind == "scratch_scope" || s.kind == "break" || s.kind == "continue") {
+    m.eligible = false;
+    return;
+  }
+  scanInlineExpr(s.expr.get(), m); if (s.init) scanInlineStmt(*s.init, m);
+  scanInlineExpr(s.cond.get(), m); scanInlineExpr(s.update.get(), m);
+  for (const auto &st : s.thenStmts) scanInlineStmt(st, m);
+  for (const auto &st : s.elseStmts) scanInlineStmt(st, m);
+  for (const auto &st : s.body) scanInlineStmt(st, m);
+  for (const auto &cs : s.cases) {
+    scanInlineExpr(cs.test.get(), m);
+    for (const auto &st : cs.body) scanInlineStmt(st, m);
+  }
+}
+
+static bool isMicroLeafInlineCandidate(const FnCompiler &fc, const HirFunction &callee, const HirExpr *e) {
+  if (!fc.mc.isV3 || e->kind != "call" || callee.exported || callee.isAbi || callee.kind != "function" ||
+      callee.modulePath != fc.fn.modulePath || callee.id == fc.fn.id ||
+      fc.fn.isInterpreted() != callee.isInterpreted() ||
+      callee.needsEnv || !callee.captures.empty() || fc.mc.fnExpectsEnvParam(callee) ||
+      fc.inlineFrames.size() >= 2 || fc.out.ops.size() >= 12000 || fc.nextReg >= 380 ||
+      e->args.size() != callee.params.size()) return false;
+  for (const auto &mk : callee.markers) {
+    if (mk == "hot" || mk == "interpreted" || mk == "interpreted:allow_hot_loop" ||
+        mk == "gpu_kernel" || mk == "ecs_system" || mk == "no_inline") return false;
+  }
+  for (const auto &frame : fc.inlineFrames) { if (frame.calleeId == callee.id) return false; }
+  for (const auto &p : callee.params) { if (p.captured || p.defaultVal != nullptr) return false; }
+  InlineBodyMetrics m;
+  for (const auto &st : callee.body) { scanInlineStmt(st, m); if (!m.eligible) return false; }
+  return !fc.loopStack.empty() ? (m.stmts <= 8 && m.nonLeafExprs <= 24 && m.totalNodes <= 56)
+                               : (m.stmts <= 3 && m.nonLeafExprs <= 10 && m.totalNodes <= 24);
+}
+
+// ============================================================================
+// Part 2: Unified Register Read/Write Classifier, CFG & Liveness Engine
+// ============================================================================
+
+enum RegReadKind : uint8_t {
+  RR_NONE, RR_A, RR_A_OPT, RR_B_OPT, RR_AB, RR_A_BOPT, RR_A_DST, RR_AB_DST,
+  RR_AB_DSTOPT, RR_AB_IMM, RR_IMM, RR_RANGE_AB, RR_RANGE_AB1, RR_MACRO_I32,
+  RR_MACRO_BR, RR_CONSERVATIVE,
+};
+
+static RegReadKind classifyOpRegReads(uint8_t op) {
+  if (isVcolOpcode(op)) return RR_A_BOPT;
+  if (op >= OP_ADD_I32 && op <= OP_LT_F64) return (op == OP_NEG_I32) ? RR_A : RR_AB;
+  if (op >= OP_ADD_DYN && op <= OP_GE_DYN) return RR_AB;
+  if (op >= OP_ADD_I64 && op <= OP_GE_U32) return RR_AB;
+  if (op >= OP_SHL_I64 && op <= OP_GE_F32) return (op == OP_NEG_F32) ? RR_A : RR_AB;
+  switch (op) {
+    case OP_NOP: case OP_FUEL: case OP_BR: case OP_GC_SAFEPOINT: case OP_UNREACHABLE_TRAP:
+    case OP_CONST_I32: case OP_CONST_BOOL: case OP_CONST_UNDEF: case OP_CONST_NULL:
+    case OP_CONST_F64: case OP_CONST_STR: case OP_CONST_I64: case OP_CONST_U32:
+    case OP_CONST_U64: case OP_CONST_F32: case OP_GLOBAL_GET: case OP_NEW_OBJ:
+    case OP_CATCH_TAKE: case OP_MAP_NEW: case OP_SET_NEW: case OP_SCRATCH_MARK:
+      return RR_NONE;
+    case OP_RET: case OP_MAKE_CLOSURE: case OP_GUARD_FN_ID: return RR_A_OPT;
+    case OP_ENV_NEW: return RR_B_OPT;
+    case OP_NEW_OBJ_DYN: return RR_IMM;
+    case OP_MOV: case OP_BOOL_NOT: case OP_NARROW_I32: case OP_COND_BR: case OP_GLOBAL_SET:
+    case OP_CLONE_OBJ: case OP_FIELD_GET: case OP_ARRAY_LEN: case OP_SPAN_RELEASE:
+    case OP_THROW_EXC: case OP_BIT_NOT: case OP_NEG_F64: case OP_ASSERT_NON_NULL:
+    case OP_GET_TYPE_ID: case OP_MARK_UNINIT: case OP_MARK_INIT: case OP_CHECK_INIT:
+    case OP_STR_LEN: case OP_NEG_DYN: case OP_F32_ROUND: case OP_INT_WRAP:
+    case OP_ENV_GET: case OP_MAP_SIZE: case OP_SET_SIZE: case OP_ARRAY_POP:
+    case OP_MATH_UNARY: case OP_CONV_SCALAR: case OP_STR_VIEW: case OP_STR_TO_STRING:
+    case OP_TYPEOF_OP: case OP_INSTANCEOF_OP: case OP_STR_TO_CASE: case OP_CONSOLE_LOG:
+    case OP_STR_VIEW_LEN: case OP_COLLECTION_ENTRIES: case OP_F16_ROUND:
+    case OP_SCRATCH_REWIND: case OP_SCRATCH_ALLOC_SPAN: case OP_SCRATCH_ALLOC_READ_SPAN:
+    case OP_SCRATCH_SPAN_LEN: case OP_VEC_FIELD_GET: case OP_BYTE_VIEW_NEW:
+    case OP_BYTE_VIEW_RELEASE: case OP_ECS_CHUNK_LEN: case OP_GUARD_SHAPE:
+      return RR_A;
+    case OP_BYTE_OP: return RR_A_BOPT;
+    case OP_FIELD_SET: case OP_ENV_SET: return RR_A_DST;
+    case OP_ARRAY_SET: case OP_SPAN_SET: case OP_MAP_SET: case OP_ECS_COL_SET: case OP_SCRATCH_SPAN_SET:
+      return RR_AB_DST;
+    case OP_ARRAY_RESIZE: return RR_AB_DSTOPT;
+    case OP_SPAN_NEW: case OP_SPAN_MUT_NEW: case OP_STR_SLICE: return RR_AB_IMM;
+    case OP_ARRAY_NEW: case OP_CALL_DIRECT: case OP_CALL_METHOD: case OP_CALL_HOT:
+    case OP_CALL_VTABLE: case OP_CALL_HOST: case OP_VEC_OP: case OP_SCRATCH_WRITE:
+      return RR_RANGE_AB;
+    case OP_CALL_INDIRECT: return RR_RANGE_AB1;
+    case OP_STRICT_EQ: case OP_ARRAY_GET: case OP_HOST_CALL: case OP_LE_F64: case OP_GT_F64:
+    case OP_GE_F64: case OP_STR_CONCAT: case OP_STR_CHAR_CODE_AT: case OP_REM_DYN:
+    case OP_MAP_GET: case OP_MAP_HAS: case OP_MAP_DELETE: case OP_SET_ADD: case OP_SET_HAS:
+    case OP_SET_DELETE: case OP_ARRAY_PUSH: case OP_MATH_BINARY: case OP_ECS_COL_GET:
+    case OP_STR_VIEW_BYTE_AT: case OP_SCRATCH_SPAN_GET:
+      return RR_AB;
+    case OP_MACRO_ARITH_I32: return RR_MACRO_I32;
+    case OP_MACRO_BRANCH_LOOP: return RR_MACRO_BR;
+    default: return RR_CONSERVATIVE;
+  }
+}
+
+static bool opReadsReg(const RawOp &ins, uint16_t reg) {
+  switch (classifyOpRegReads(ins.op)) {
+    case RR_NONE: return false;
+    case RR_A: return ins.a == reg;
+    case RR_A_OPT: return ins.a != 0xFFFF && ins.a == reg;
+    case RR_B_OPT: return ins.b != 0xFFFF && ins.b == reg;
+    case RR_AB: return ins.a == reg || ins.b == reg;
+    case RR_A_BOPT: return ins.a == reg || (ins.b != 0xFFFF && ins.b == reg);
+    case RR_A_DST: return ins.a == reg || ins.dst == reg;
+    case RR_AB_DST: return ins.a == reg || ins.b == reg || ins.dst == reg;
+    case RR_AB_DSTOPT: return ins.a == reg || ins.b == reg || (ins.dst != 0xFFFF && ins.dst == reg);
+    case RR_AB_IMM: return ins.a == reg || ins.b == reg || (ins.imm32 >= 0 && static_cast<uint32_t>(ins.imm32) == reg);
+    case RR_IMM: return ins.imm32 >= 0 && static_cast<uint32_t>(ins.imm32) == reg;
+    case RR_RANGE_AB: return reg >= ins.a && static_cast<uint32_t>(reg) < static_cast<uint32_t>(ins.a) + ins.b;
+    case RR_RANGE_AB1: return reg >= ins.a && static_cast<uint32_t>(reg) < static_cast<uint32_t>(ins.a) + 1u + ins.b;
+    case RR_MACRO_I32: {
+      if (ins.a == reg || ins.b == reg) return true;
+      uint8_t sub = unpackMacroSub(ins.imm32);
+      return (sub == MACRO_MADD_I32 || sub == MACRO_MSUB_I32 ||
+              sub == MACRO_SHL_ADD_I32 || sub == MACRO_CLAMP_I32) &&
+             unpackMacroRegC(ins.imm32) == reg;
+    }
+    case RR_MACRO_BR:
+      return unpackMacroSub(ins.imm32) == MACRO_BR_IF_LT_IMM_I32 ? (ins.a == reg) : (ins.a == reg || ins.b == reg);
+    case RR_CONSERVATIVE: return true;
+  }
+  return true;
+}
+
+static bool canRewriteSingleRegReads(const RawOp &ins, uint16_t fromReg) {
+  if (!opReadsReg(ins, fromReg)) return true;
+  if (isVcolOpcode(ins.op) || ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE ||
+      ins.op == OP_MAKE_CLOSURE || ins.op == OP_ENV_NEW) return false;
+  RegReadKind k = classifyOpRegReads(ins.op);
+  return k != RR_RANGE_AB && k != RR_RANGE_AB1 && k != RR_CONSERVATIVE && k != RR_B_OPT;
+}
+
+static void rewriteSingleRegReads(RawOp &ins, uint16_t fromReg, uint16_t toReg) {
+  auto rep = [&](uint16_t &r) { if (r == fromReg) r = toReg; };
+  switch (classifyOpRegReads(ins.op)) {
+    case RR_A: rep(ins.a); break;
+    case RR_A_OPT: if (ins.a != 0xFFFF) rep(ins.a); break;
+    case RR_AB: rep(ins.a); rep(ins.b); break;
+    case RR_A_BOPT: rep(ins.a); if (ins.b != 0xFFFF) rep(ins.b); break;
+    case RR_A_DST: rep(ins.a); rep(ins.dst); break;
+    case RR_AB_DST: rep(ins.a); rep(ins.b); rep(ins.dst); break;
+    case RR_AB_DSTOPT: rep(ins.a); rep(ins.b); if (ins.dst != 0xFFFF) rep(ins.dst); break;
+    case RR_AB_IMM:
+      rep(ins.a); rep(ins.b);
+      if (ins.imm32 == static_cast<int32_t>(fromReg)) ins.imm32 = static_cast<int32_t>(toReg);
+      break;
+    case RR_IMM: if (ins.imm32 == static_cast<int32_t>(fromReg)) ins.imm32 = static_cast<int32_t>(toReg); break;
+    case RR_MACRO_I32: {
+      rep(ins.a); rep(ins.b);
+      uint8_t sub = unpackMacroSub(ins.imm32);
+      if ((sub == MACRO_MADD_I32 || sub == MACRO_MSUB_I32 || sub == MACRO_SHL_ADD_I32 || sub == MACRO_CLAMP_I32) &&
+          unpackMacroRegC(ins.imm32) == fromReg) ins.imm32 = packMacroRegs(sub, toReg);
+      break;
+    }
+    case RR_MACRO_BR: rep(ins.a); if (unpackMacroSub(ins.imm32) != MACRO_BR_IF_LT_IMM_I32) rep(ins.b); break;
+    default: break;
+  }
+}
+
+static bool opCanThrow(uint8_t op) {
+  return op == OP_THROW_EXC || op == OP_CALL_DIRECT || op == OP_CALL_INDIRECT ||
+         op == OP_CALL_METHOD || op == OP_CALL_HOT || op == OP_CALL_VTABLE || op == OP_CALL_HOST;
+}
+static int32_t findHandlerForPc(const std::vector<RawHandler> &handlers, uint32_t pc) {
+  for (const auto &h : handlers) { if (pc >= h.tryStart && pc < h.tryEnd) return static_cast<int32_t>(h.handlerPc); }
+  return -1;
+}
+static bool wouldEmptyAnyHandler(const std::vector<RawHandler> &handlers, size_t pc) {
+  const uint32_t p = static_cast<uint32_t>(pc);
+  for (const auto &h : handlers) { if (h.tryStart == p && h.tryEnd == p + 1) return true; }
+  return false;
+}
+static std::vector<uint8_t> buildTargetFlags(const std::vector<RawOp> &ops, const std::vector<RawHandler> &handlers) {
+  const size_t n = ops.size();
+  std::vector<uint8_t> isTarget(n, 0);
+  if (n == 0) return isTarget;
+  isTarget[0] = 1;
+  for (const auto &h : handlers) {
+    if (h.tryStart < n) isTarget[h.tryStart] = 1;
+    if (h.tryEnd < n) isTarget[h.tryEnd] = 1;
+    if (h.handlerPc < n) isTarget[h.handlerPc] = 1;
+  }
+  for (const auto &ins : ops) {
+    if ((ins.op == OP_BR || ins.op == OP_COND_BR) && ins.imm32 >= 0 && static_cast<size_t>(ins.imm32) < n)
+      isTarget[static_cast<size_t>(ins.imm32)] = 1;
+    else if ((ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE || ins.op == OP_MACRO_BRANCH_LOOP) && ins.dst < n)
+      isTarget[ins.dst] = 1;
+  }
+  return isTarget;
+}
+static void remapTargetsAndHandlers(std::vector<RawOp> &ops, std::vector<RawHandler> &handlers,
+                                    const std::vector<uint32_t> &oldToNew) {
+  for (auto &ins : ops) {
+    if (ins.op == OP_BR || ins.op == OP_COND_BR) ins.imm32 = static_cast<int32_t>(oldToNew[static_cast<size_t>(ins.imm32)]);
+    else if (ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE || ins.op == OP_MACRO_BRANCH_LOOP) ins.dst = static_cast<uint16_t>(oldToNew[ins.dst]);
+  }
+  for (auto &h : handlers) { h.tryStart = oldToNew[h.tryStart]; h.tryEnd = oldToNew[h.tryEnd]; h.handlerPc = oldToNew[h.handlerPc]; }
+}
+
+static bool opKillsRegOnNormalFlow(const RawOp &ins, uint16_t reg) {
+  if (isVcolOpcode(ins.op)) return false;
+  switch (ins.op) {
+    case OP_NOP: case OP_FUEL: case OP_BR: case OP_COND_BR: case OP_RET:
+    case OP_GLOBAL_SET: case OP_FIELD_SET: case OP_ARRAY_SET: case OP_SPAN_RELEASE:
+    case OP_THROW_EXC: case OP_GC_SAFEPOINT: case OP_ARRAY_RESIZE: case OP_MARK_UNINIT:
+    case OP_MARK_INIT: case OP_CHECK_INIT: case OP_UNREACHABLE_TRAP: case OP_ENV_SET:
+    case OP_MAP_SET: case OP_SET_ADD: case OP_SPAN_SET: case OP_ECS_COL_SET:
+    case OP_CONSOLE_LOG: case OP_SCRATCH_REWIND: case OP_SCRATCH_SPAN_SET:
+    case OP_BYTE_VIEW_RELEASE: case OP_GUARD_FN_ID: case OP_GUARD_SHAPE:
+    case OP_MACRO_BRANCH_LOOP: case OP_MACRO_VEC_MATH: case OP_MACRO_FIELD_IC:
+    case OP_MACRO_ARRAY_SPAN: case OP_MACRO_SOA_ECS:
+      return false;
+    case OP_BYTE_OP: return ins.dst != 0xFFFF && ins.dst == reg;
+    default: return ins.dst == reg;
+  }
+}
+
+static bool isRegDeadAfter(const std::vector<RawOp> &ops, const std::vector<RawHandler> &handlers,
+                           size_t startPc, uint16_t reg) {
+  const size_t n = ops.size();
+  if (startPc >= n) return true;
+  std::vector<uint8_t> visited(n, 0);
+  std::vector<size_t> work;
+  work.reserve(32);
+  auto push = [&](size_t tgt) {
+    if (tgt < n && !visited[tgt]) { visited[tgt] = 1; work.push_back(tgt); }
+  };
+  push(startPc);
+  while (!work.empty()) {
+    size_t u = work.back();
+    work.pop_back();
+    const RawOp &ins = ops[u];
+    if (opReadsReg(ins, reg)) return false;
+    if (opCanThrow(ins.op)) {
+      int32_t hpc = findHandlerForPc(handlers, static_cast<uint32_t>(u));
+      if (hpc >= 0) push(static_cast<size_t>(hpc));
+    }
+    if (opKillsRegOnNormalFlow(ins, reg)) continue;
+    if (ins.op == OP_BR) push(static_cast<size_t>(ins.imm32));
+    else if (ins.op == OP_COND_BR) { push(static_cast<size_t>(ins.imm32)); push(u + 1); }
+    else if (ins.op == OP_GUARD_FN_ID || ins.op == OP_GUARD_SHAPE || ins.op == OP_MACRO_BRANCH_LOOP) {
+      push(ins.dst); push(u + 1);
+    } else if (ins.op != OP_RET && ins.op != OP_THROW_EXC && ins.op != OP_UNREACHABLE_TRAP) {
+      push(u + 1);
+    }
+  }
+  return true;
+}
+
+static bool isRegDeadAtBoth(const std::vector<RawOp> &ops, const std::vector<RawHandler> &handlers,
+                            size_t pcA, size_t pcB, uint16_t reg) {
+  return isRegDeadAfter(ops, handlers, pcA, reg) && isRegDeadAfter(ops, handlers, pcB, reg);
+}
+
+static bool isCoalesceableSingleDstProducer(const RawOp &ins) {
+  return opKillsRegOnNormalFlow(ins, ins.dst) && ins.op != OP_SPAN_NEW &&
+         ins.op != OP_SPAN_MUT_NEW && ins.op != OP_BYTE_VIEW_NEW && ins.op != OP_SCRATCH_MARK;
+}
+
+static bool isReusableScalarConstOp(uint8_t op) {
+  return op == OP_CONST_I32 || op == OP_CONST_U32 || op == OP_CONST_F32 || op == OP_CONST_F64 ||
+         op == OP_CONST_I64 || op == OP_CONST_U64 || op == OP_CONST_BOOL ||
+         op == OP_CONST_UNDEF || op == OP_CONST_NULL;
+}
+
+static std::array<bool, 512> computeProvenI32Regs(const RawFn &fn, const HirFunction &hirFn) {
+  std::array<bool, 512> isI32{}, tainted{};
+  uint16_t envOff = (fn.paramCount > hirFn.params.size())
+                        ? static_cast<uint16_t>(fn.paramCount - hirFn.params.size()) : 0;
+  for (uint16_t r = 0; r < envOff && r < 512; ++r) tainted[r] = true;
+  for (size_t i = 0; i < hirFn.params.size() && envOff + i < 512; ++i) {
+    llvm::StringRef ty = hirFn.params[i].type;
+    if (ty == "i32" || ty == "i16" || ty == "i8") isI32[envOff + i] = true;
+    else tainted[envOff + i] = true;
+  }
+  auto opAlwaysI32 = [](const RawOp &ins) -> bool {
+    switch (ins.op) {
+      case OP_CONST_I32: case OP_ADD_I32: case OP_SUB_I32: case OP_MUL_I32:
+      case OP_DIV_I32: case OP_REM_I32: case OP_NEG_I32: case OP_SHL_I32:
+      case OP_SHR_I32: case OP_USHR_I32: case OP_BIT_NOT: case OP_NARROW_I32:
+      case OP_GET_TYPE_ID: case OP_ECS_CHUNK_LEN: case OP_MACRO_ARITH_I32: return true;
+      case OP_INT_WRAP: return ins.imm32 == 8 || ins.imm32 == 16 || ins.imm32 == 32;
+      case OP_CONV_SCALAR:
+        return ins.imm32 == 0 || ins.imm32 == 1 || ins.imm32 == 2 ||
+               ins.imm32 == 10 || ins.imm32 == 11 || ins.imm32 == 12 || ins.imm32 == 22;
+      default: return false;
+    }
+  };
+  for (const auto &ins : fn.ops) {
+    if (!opKillsRegOnNormalFlow(ins, ins.dst) || ins.dst >= 512) continue;
+    if (opAlwaysI32(ins)) isI32[ins.dst] = true;
+    else if (ins.op != OP_MOV && ins.op != OP_BIT_AND && ins.op != OP_BIT_OR && ins.op != OP_BIT_XOR) {
+      tainted[ins.dst] = true;
+    }
+  }
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (const auto &ins : fn.ops) {
+      if (ins.dst >= 512) continue;
+      bool isBit = (ins.op == OP_BIT_AND || ins.op == OP_BIT_OR || ins.op == OP_BIT_XOR);
+      if (ins.op != OP_MOV && !isBit) continue;
+      bool badSrc = (ins.a >= 512 || tainted[ins.a]) || (isBit && (ins.b >= 512 || tainted[ins.b]));
+      bool okSrc = !badSrc && isI32[ins.a] && (!isBit || isI32[ins.b]);
+      if (badSrc && !tainted[ins.dst]) { tainted[ins.dst] = true; changed = true; }
+      else if (okSrc && !isI32[ins.dst]) { isI32[ins.dst] = true; changed = true; }
+    }
+  }
+  for (const auto &ins : fn.ops) {
+    if (ins.dst >= 512) continue;
+    bool isBit = (ins.op == OP_BIT_AND || ins.op == OP_BIT_OR || ins.op == OP_BIT_XOR);
+    if ((ins.op == OP_MOV && (ins.a >= 512 || !isI32[ins.a] || tainted[ins.a])) ||
+        (isBit && (ins.a >= 512 || ins.b >= 512 || !isI32[ins.a] || !isI32[ins.b] || tainted[ins.a] || tainted[ins.b]))) {
+      tainted[ins.dst] = true;
+    }
+  }
+  for (size_t r = 0; r < 512; ++r) {
+    if (tainted[r]) isI32[r] = false;
+  }
+  return isI32;
+}
+
+// ============================================================================
+// Part 3: Post-Emit Peephole & Deterministic Macro-Op Passes
+// ============================================================================
+
+static void emitFusedOp(std::vector<RawOp> &out, std::vector<uint32_t> &oldToNew,
+                        size_t pc, size_t consumed, const RawOp &ins) {
+  uint32_t newPc = static_cast<uint32_t>(out.size());
+  out.push_back(ins);
+  for (size_t k = 0; k < consumed; ++k) oldToNew[pc + k] = newPc;
+}
+
+static bool runPassDeadMovAndCleanup(RawFn &fn) {
+  const size_t n = fn.ops.size();
+  if (n <= 2) return false;
+  auto isTarget = buildTargetFlags(fn.ops, fn.handlers);
+  std::vector<RawOp> out;
+  out.reserve(n);
+  std::vector<uint32_t> oldToNew(n + 1, 0);
+  bool changed = false;
+
+  for (size_t pc = 0; pc < n;) {
+    const uint32_t newPc = static_cast<uint32_t>(out.size());
+    const RawOp &o0 = fn.ops[pc];
+
+    // 1. Delete fallthrough `OP_BR(pc + 1)`, self-`OP_MOV`, or dead-store `OP_MOV`/`OP_CONST_*`.
+    if (pc + 1 < n && !wouldEmptyAnyHandler(fn.handlers, pc) &&
+        ((o0.op == OP_BR && o0.imm32 == static_cast<int32_t>(pc + 1)) ||
+         (o0.op == OP_MOV && o0.dst == o0.a) ||
+         ((o0.op == OP_MOV || isReusableScalarConstOp(o0.op)) &&
+          isRegDeadAfter(fn.ops, fn.handlers, pc + 1, o0.dst)))) {
+      oldToNew[pc++] = newPc;
+      changed = true;
+      continue;
+    }
+
+    // 2. Fold `OP_MOV + OP_RET`, `OP_MOV + OP_COND_BR`, or `OP_MOV + (OP_FIELD_SET | OP_ARRAY_SET)` (dead temp).
+    if (o0.op == OP_MOV && pc + 2 <= n && !isTarget[pc + 1]) {
+      const RawOp &o1 = fn.ops[pc + 1];
+      if ((o1.op == OP_RET && o1.a == o0.dst) ||
+          (o1.op == OP_COND_BR && o1.a == o0.dst &&
+           isRegDeadAtBoth(fn.ops, fn.handlers, pc + 2, static_cast<size_t>(o1.imm32), o0.dst))) {
+        RawOp merged = o1;
+        merged.a = o0.a;
+        emitFusedOp(out, oldToNew, pc, 2, merged);
+        changed = true;
+        pc += 2;
+        continue;
+      }
+      if ((o1.op == OP_FIELD_SET && o1.dst == o0.dst && o1.a != o0.dst &&
+           fn.handlers.empty() && isRegDeadAfter(fn.ops, fn.handlers, pc + 2, o0.dst)) ||
+          (o1.op == OP_ARRAY_SET && o1.dst == o0.dst && o1.a != o0.dst && o1.b != o0.dst &&
+           fn.handlers.empty() && isRegDeadAfter(fn.ops, fn.handlers, pc + 2, o0.dst))) {
+        RawOp merged = o1;
+        merged.dst = o0.a;
+        emitFusedOp(out, oldToNew, pc, 2, merged);
+        changed = true;
+        pc += 2;
+        continue;
+      }
+    }
+
+    // 3. Fold `OP_BOOL_NOT + OP_BOOL_NOT + OP_COND_BR` -> `OP_COND_BR`.
+    if (o0.op == OP_BOOL_NOT && pc + 3 <= n && !isTarget[pc + 1] && !isTarget[pc + 2] &&
+        fn.ops[pc + 1].op == OP_BOOL_NOT && fn.ops[pc + 1].a == o0.dst &&
+        fn.ops[pc + 2].op == OP_COND_BR && fn.ops[pc + 2].a == fn.ops[pc + 1].dst) {
+      size_t tgt = static_cast<size_t>(fn.ops[pc + 2].imm32);
+      if (isRegDeadAtBoth(fn.ops, fn.handlers, pc + 3, tgt, o0.dst) &&
+          isRegDeadAtBoth(fn.ops, fn.handlers, pc + 3, tgt, fn.ops[pc + 1].dst)) {
+        RawOp merged = fn.ops[pc + 2];
+        merged.a = o0.a;
+        emitFusedOp(out, oldToNew, pc, 3, merged);
+        changed = true;
+        pc += 3;
+        continue;
+      }
+    }
+
+    // 4. Eliminate redundant 32-bit `OP_INT_WRAP` before wrapping `OP_CONV_SCALAR` or `OP_INT_WRAP`.
+    if (o0.op == OP_INT_WRAP && (o0.imm32 == 32 || o0.imm32 == -32) && pc + 2 <= n && !isTarget[pc + 1]) {
+      const RawOp &o1 = fn.ops[pc + 1];
+      bool isWrapConv = (o1.op == OP_CONV_SCALAR && o1.a == o0.dst &&
+                         (o1.imm32 == 10 || o1.imm32 == 11 || o1.imm32 == 12 ||
+                          o1.imm32 == 14 || o1.imm32 == 15 || o1.imm32 == 16));
+      bool isWrapInt = (o1.op == OP_INT_WRAP && o1.a == o0.dst &&
+                        (o1.imm32 == 8 || o1.imm32 == -8 || o1.imm32 == 16 || o1.imm32 == -16 ||
+                         o1.imm32 == 32 || o1.imm32 == -32));
+      if ((isWrapConv || isWrapInt) &&
+          (o1.dst == o0.dst || isRegDeadAfter(fn.ops, fn.handlers, pc + 2, o0.dst))) {
+        RawOp merged = o1;
+        merged.a = o0.a;
+        emitFusedOp(out, oldToNew, pc, 2, merged);
+        changed = true;
+        pc += 2;
+        continue;
+      }
+    }
+
+    // 5. Coalesce `producer(dst=tmp); OP_MOV(dst=real, a=tmp)` -> `producer(dst=real)`.
+    if (isCoalesceableSingleDstProducer(o0) && pc + 2 <= n && !isTarget[pc + 1]) {
+      const RawOp &o1 = fn.ops[pc + 1];
+      if (o1.op == OP_MOV && o1.a == o0.dst &&
+          (o1.dst == o0.dst || isRegDeadAfter(fn.ops, fn.handlers, pc + 2, o0.dst))) {
+        RawOp merged = o0;
+        merged.dst = o1.dst;
+        emitFusedOp(out, oldToNew, pc, 2, merged);
+        changed = true;
+        pc += 2;
+        continue;
+      }
+    }
+
+    emitFusedOp(out, oldToNew, pc, 1, o0);
+    pc += 1;
+  }
+  oldToNew[n] = static_cast<uint32_t>(out.size());
+  if (changed) { remapTargetsAndHandlers(out, fn.handlers, oldToNew); fn.ops = std::move(out); }
+  return changed;
+}
+
+static void coalesceOptTrailingMov(const RawFn &fn, const std::vector<uint8_t> &isTarget,
+                                   size_t movPc, uint16_t resReg, size_t &consumed, uint16_t &finalDst) {
+  finalDst = resReg;
+  if (movPc < fn.ops.size() && !isTarget[movPc]) {
+    const RawOp &m = fn.ops[movPc];
+    if (m.op == OP_MOV && m.a == resReg &&
+        (m.dst == resReg || isRegDeadAfter(fn.ops, fn.handlers, movPc + 1, resReg))) {
+      consumed += 1;
+      finalDst = m.dst;
+    }
+  }
+}
+
+static bool matchCmpBranchSeq(const RawFn &fn, const std::vector<uint8_t> &isTarget, size_t pc,
+                              bool &invOut, size_t &consumedOut, size_t &tgtOut) {
+  const size_t n = fn.ops.size();
+  const RawOp &o0 = fn.ops[pc];
+  if (pc + 3 <= n && !isTarget[pc + 1] && !isTarget[pc + 2] &&
+      fn.ops[pc + 1].op == OP_BOOL_NOT && fn.ops[pc + 1].a == o0.dst &&
+      fn.ops[pc + 2].op == OP_COND_BR && fn.ops[pc + 2].a == fn.ops[pc + 1].dst) {
+    invOut = true; consumedOut = 3; tgtOut = static_cast<size_t>(fn.ops[pc + 2].imm32);
+    return isRegDeadAtBoth(fn.ops, fn.handlers, pc + 3, tgtOut, o0.dst) &&
+           isRegDeadAtBoth(fn.ops, fn.handlers, pc + 3, tgtOut, fn.ops[pc + 1].dst);
+  }
+  if (pc + 2 <= n && !isTarget[pc + 1] &&
+      fn.ops[pc + 1].op == OP_COND_BR && fn.ops[pc + 1].a == o0.dst) {
+    invOut = false; consumedOut = 2; tgtOut = static_cast<size_t>(fn.ops[pc + 1].imm32);
+    return isRegDeadAtBoth(fn.ops, fn.handlers, pc + 2, tgtOut, o0.dst);
+  }
+  return false;
+}
+
+static uint8_t invertIntCmpOp(uint8_t op) {
+  switch (op) {
+    case OP_LT_U32: return OP_GE_U32; case OP_LE_U32: return OP_GT_U32;
+    case OP_GT_U32: return OP_LE_U32; case OP_GE_U32: return OP_LT_U32;
+    case OP_LT_I64: return OP_GE_I64; case OP_LE_I64: return OP_GT_I64;
+    case OP_GT_I64: return OP_LE_I64; case OP_GE_I64: return OP_LT_I64;
+    case OP_LT_U64: return OP_GE_U64; case OP_LE_U64: return OP_GT_U64;
+    case OP_GT_U64: return OP_LE_U64; case OP_GE_U64: return OP_LT_U64;
+    default: return 0;
+  }
+}
+
+static bool runPassDeterministicMacrosAndBranches(RawFn &fn, const HirFunction &hirFn, bool isV3) {
+  const size_t n = fn.ops.size();
+  if (n <= 2) return false;
+  auto isTarget = buildTargetFlags(fn.ops, fn.handlers);
+  auto provenI32 = computeProvenI32Regs(fn, hirFn);
+  std::vector<RawOp> out;
+  out.reserve(n);
+  std::vector<uint32_t> oldToNew(n + 1, 0);
+  bool changed = false;
+
+  auto emitMacro = [&](size_t &curPc, size_t consumed, RawOp ins, uint8_t newOp,
+                       uint16_t dst, uint16_t a, uint16_t b, int32_t imm32) {
+    ins.op = newOp; ins.dst = dst; ins.a = a; ins.b = b; ins.imm32 = imm32;
+    emitFusedOp(out, oldToNew, curPc, consumed, ins);
+    changed = true;
+    curPc += consumed;
+  };
+  auto emitInvCmpBr = [&](size_t &curPc, RawOp cmpIns, uint8_t newOp, int32_t newImm) {
+    uint32_t newPc = static_cast<uint32_t>(out.size());
+    cmpIns.op = newOp; cmpIns.imm32 = newImm;
+    RawOp condIns = fn.ops[curPc + 2]; condIns.a = cmpIns.dst;
+    out.push_back(cmpIns); out.push_back(condIns);
+    oldToNew[curPc] = oldToNew[curPc + 1] = newPc; oldToNew[curPc + 2] = newPc + 1;
+    changed = true; curPc += 3;
+  };
+  auto pickOther = [](const RawOp &op, uint16_t reg) -> uint16_t {
+    return (op.a == reg && op.b != reg) ? op.b : (op.b == reg && op.a != reg) ? op.a : 0xFFFF;
+  };
+
+  for (size_t pc = 0; pc < n;) {
+    const RawOp &o0 = fn.ops[pc];
+    const bool afterLoopFuel = (pc > 0 && fn.ops[pc - 1].op == OP_FUEL && fn.ops[pc - 1].a == 2);
+
+    if (isV3) {
+      // M1: `const_i32(imm29) + mul_i32 + (add_i32 | sub_i32)` [+ mov] -> `scale_add/sub_i32`
+      if (o0.op == OP_CONST_I32 && o0.imm32 >= kMacroImm29Min && o0.imm32 <= kMacroImm29Max &&
+          pc + 3 <= n && !isTarget[pc + 1] && !isTarget[pc + 2]) {
+        const RawOp &o1 = fn.ops[pc + 1], &o2 = fn.ops[pc + 2];
+        if (o1.op == OP_MUL_I32 && (o2.op == OP_ADD_I32 || o2.op == OP_SUB_I32)) {
+          uint16_t aReg = pickOther(o1, o0.dst);
+          uint16_t bReg = (o2.op == OP_ADD_I32) ? pickOther(o2, o1.dst)
+                                                : ((o2.a == o1.dst && o2.b != o1.dst) ? o2.b : 0xFFFF);
+          if (aReg != 0xFFFF && bReg != 0xFFFF && bReg != o0.dst) {
+            size_t consumed = 3; uint16_t finalDst = 0;
+            coalesceOptTrailingMov(fn, isTarget, pc + 3, o2.dst, consumed, finalDst);
+            if ((finalDst == o0.dst || isRegDeadAfter(fn.ops, fn.handlers, pc + consumed, o0.dst)) &&
+                (finalDst == o1.dst || isRegDeadAfter(fn.ops, fn.handlers, pc + consumed, o1.dst))) {
+              uint8_t sub = (o2.op == OP_ADD_I32) ? MACRO_SCALE_ADD_I32 : MACRO_SCALE_SUB_I32;
+              emitMacro(pc, consumed, o0, OP_MACRO_ARITH_I32, finalDst, aReg, bReg, packMacroImm29(sub, o0.imm32));
+              continue;
+            }
+          }
+        }
+      }
+
+      // M2/M3: `(add|mul)_i32 + const_i32(imm29) + (mul|add)_i32` [+ mov] -> `add_mul_imm` / `mul_add_imm`
+      if ((o0.op == OP_ADD_I32 || o0.op == OP_MUL_I32) &&
+          pc + 3 <= n && !isTarget[pc + 1] && !isTarget[pc + 2]) {
+        const RawOp &o1 = fn.ops[pc + 1], &o2 = fn.ops[pc + 2];
+        bool isAddMul = (o0.op == OP_ADD_I32 && o2.op == OP_MUL_I32);
+        bool isMulAdd = (o0.op == OP_MUL_I32 && o2.op == OP_ADD_I32);
+        if ((isAddMul || isMulAdd) && o1.op == OP_CONST_I32 && o1.dst != o0.dst &&
+            o1.imm32 >= kMacroImm29Min && o1.imm32 <= kMacroImm29Max &&
+            ((o2.a == o0.dst && o2.b == o1.dst) || (o2.b == o0.dst && o2.a == o1.dst))) {
+          size_t consumed = 3; uint16_t finalDst = 0;
+          coalesceOptTrailingMov(fn, isTarget, pc + 3, o2.dst, consumed, finalDst);
+          if ((finalDst == o0.dst || isRegDeadAfter(fn.ops, fn.handlers, pc + consumed, o0.dst)) &&
+              (finalDst == o1.dst || isRegDeadAfter(fn.ops, fn.handlers, pc + consumed, o1.dst))) {
+            uint8_t sub = isAddMul ? MACRO_ADD_MUL_IMM_I32 : MACRO_MUL_ADD_IMM_I32;
+            emitMacro(pc, consumed, o0, OP_MACRO_ARITH_I32, finalDst, o0.a, o0.b, packMacroImm29(sub, o1.imm32));
+            continue;
+          }
+        }
+      }
+
+      // M4/M5: `mul_i32 + (add|sub)_i32` -> `madd/msub_i32`; `shl_i32 + add_i32` -> `shl_add_i32`
+      if ((o0.op == OP_MUL_I32 || (o0.op == OP_SHL_I32 && (o0.imm32 == 0 || o0.imm32 == 32))) &&
+          pc + 2 <= n && !isTarget[pc + 1]) {
+        const RawOp &o1 = fn.ops[pc + 1];
+        uint16_t cReg = 0xFFFF; uint8_t sub = 0;
+        if (o1.op == OP_ADD_I32) {
+          sub = (o0.op == OP_MUL_I32) ? MACRO_MADD_I32 : MACRO_SHL_ADD_I32;
+          cReg = pickOther(o1, o0.dst);
+        } else if (o0.op == OP_MUL_I32 && o1.op == OP_SUB_I32 && o1.a == o0.dst && o1.b != o0.dst) {
+          sub = MACRO_MSUB_I32; cReg = o1.b;
+        }
+        if (cReg != 0xFFFF) {
+          size_t consumed = 2; uint16_t finalDst = 0;
+          coalesceOptTrailingMov(fn, isTarget, pc + 2, o1.dst, consumed, finalDst);
+          if (finalDst == o0.dst || isRegDeadAfter(fn.ops, fn.handlers, pc + consumed, o0.dst)) {
+            emitMacro(pc, consumed, o0, OP_MACRO_ARITH_I32, finalDst, o0.a, o0.b, packMacroRegs(sub, cReg));
+            continue;
+          }
+        }
+      }
+
+      // M6: Non-header `const_i32(imm29) + (lt_i32 + cond_br | ge_i32 + bool_not + cond_br)` -> `br_if_lt_imm_i32`
+      if (o0.op == OP_CONST_I32 && !afterLoopFuel &&
+          o0.imm32 >= kMacroImm29Min && o0.imm32 <= kMacroImm29Max && pc + 3 <= n && !isTarget[pc + 1]) {
+        const RawOp &o1 = fn.ops[pc + 1];
+        bool inv = false; size_t cmpConsumed = 0, tgt = 0;
+        if ((o1.op == OP_LT_I32 || o1.op == OP_GE_I32) && o1.b == o0.dst && o1.a != o0.dst &&
+            matchCmpBranchSeq(fn, isTarget, pc + 1, inv, cmpConsumed, tgt) &&
+            ((o1.op == OP_LT_I32 && !inv) || (o1.op == OP_GE_I32 && inv)) && tgt <= 0xFFFF &&
+            isRegDeadAtBoth(fn.ops, fn.handlers, pc + 1 + cmpConsumed, tgt, o0.dst)) {
+          emitMacro(pc, 1 + cmpConsumed, o1, OP_MACRO_BRANCH_LOOP, static_cast<uint16_t>(tgt), o1.a, 0,
+                    packMacroImm29(MACRO_BR_IF_LT_IMM_I32, o0.imm32));
+          continue;
+        }
+      }
+
+      // M7: Non-header `(lt|le|gt|ge)_i32 + [bool_not +] cond_br` -> `OP_MACRO_BRANCH_LOOP`
+      if ((o0.op >= OP_LT_I32 && o0.op <= OP_GE_I32) && !afterLoopFuel) {
+        bool inv = false; size_t consumed = 0, tgt = 0;
+        if (matchCmpBranchSeq(fn, isTarget, pc, inv, consumed, tgt) && tgt <= 0xFFFF) {
+          static constexpr uint8_t kDir[4] = {MACRO_BR_IF_LT_I32, MACRO_BR_IF_LE_I32, MACRO_BR_IF_GT_I32, MACRO_BR_IF_GE_I32};
+          static constexpr uint8_t kInv[4] = {MACRO_BR_IF_GE_I32, MACRO_BR_IF_GT_I32, MACRO_BR_IF_LE_I32, MACRO_BR_IF_LT_I32};
+          uint8_t idx = static_cast<uint8_t>(o0.op - OP_LT_I32);
+          emitMacro(pc, consumed, o0, OP_MACRO_BRANCH_LOOP, static_cast<uint16_t>(tgt), o0.a, o0.b,
+                    static_cast<int32_t>(inv ? kInv[idx] : kDir[idx]));
+          continue;
+        }
+      }
+    }
+
+    // M8: `OP_STRICT_EQ + [OP_BOOL_NOT +] OP_COND_BR`
+    if (o0.op == OP_STRICT_EQ && (o0.imm32 == 0 || o0.imm32 == 1)) {
+      bool inv = false; size_t consumed = 0, tgt = 0;
+      if (matchCmpBranchSeq(fn, isTarget, pc, inv, consumed, tgt)) {
+        bool isNe = ((o0.imm32 != 0) != inv);
+        if (isV3 && tgt <= 0xFFFF && o0.a < 512 && o0.b < 512 && provenI32[o0.a] && provenI32[o0.b]) {
+          emitMacro(pc, consumed, o0, OP_MACRO_BRANCH_LOOP, static_cast<uint16_t>(tgt), o0.a, o0.b,
+                    static_cast<int32_t>(isNe ? MACRO_BR_IF_NE_I32 : MACRO_BR_IF_EQ_I32));
+          continue;
+        }
+        if (inv) { emitInvCmpBr(pc, o0, OP_STRICT_EQ, isNe ? 1 : 0); continue; }
+      }
+    }
+
+    // M9: Non-header integer `(lt|le|gt|ge)_{u32|i64|u64} + bool_not + cond_br` -> inverted `cmp + cond_br`
+    if (uint8_t invOp = invertIntCmpOp(o0.op)) {
+      bool inv = false; size_t consumed = 0, tgt = 0;
+      if (!((o0.op >= OP_LT_U32 && o0.op <= OP_GE_U32) && afterLoopFuel) &&
+          matchCmpBranchSeq(fn, isTarget, pc, inv, consumed, tgt) && inv) {
+        emitInvCmpBr(pc, o0, invOp, o0.imm32);
+        continue;
+      }
+    }
+
+    emitFusedOp(out, oldToNew, pc, 1, o0);
+    pc += 1;
+  }
+  oldToNew[n] = static_cast<uint32_t>(out.size());
+  if (changed) { remapTargetsAndHandlers(out, fn.handlers, oldToNew); fn.ops = std::move(out); }
+  return changed;
+}
+
+static bool isLoopBackedgeIncConst(const std::vector<RawOp> &ops, const std::vector<uint8_t> &isTarget, size_t pc) {
+  const size_t n = ops.size();
+  if (pc + 3 > n || isTarget[pc + 1]) return false;
+  const RawOp &c0 = ops[pc], &c1 = ops[pc + 1];
+  bool isInc = (c0.op == OP_CONST_I32 && c1.op == OP_ADD_I32) || (c0.op == OP_CONST_U32 && c1.op == OP_ADD_DYN);
+  if (!isInc || (c1.a != c0.dst && c1.b != c0.dst)) return false;
+  if (!isTarget[pc + 2] && ops[pc + 2].op == OP_BR) return true;
+  return pc + 4 <= n && !isTarget[pc + 2] && !isTarget[pc + 3] && ops[pc + 2].op == OP_MOV && ops[pc + 3].op == OP_BR;
+}
+
+static bool isBlockTerminator(uint8_t op) {
+  return op == OP_BR || op == OP_COND_BR || op == OP_RET || op == OP_THROW_EXC ||
+         op == OP_UNREACHABLE_TRAP || op == OP_MACRO_BRANCH_LOOP ||
+         op == OP_GUARD_FN_ID || op == OP_GUARD_SHAPE;
+}
+
+static bool runPassBasicBlockConstReuse(RawFn &fn) {
+  const size_t n = fn.ops.size();
+  if (n <= 3) return false;
+  auto isTarget = buildTargetFlags(fn.ops, fn.handlers);
+  std::vector<uint8_t> deleted(n, 0);
+  bool anyDeleted = false;
+  struct ConstEntry { uint8_t op; int32_t imm32; uint16_t reg; };
+  std::vector<ConstEntry> liveConsts;
+  auto invalidateReg = [&](uint16_t r) {
+    liveConsts.erase(std::remove_if(liveConsts.begin(), liveConsts.end(),
+                                    [r](const ConstEntry &e) { return e.reg == r; }),
+                     liveConsts.end());
+  };
+
+  for (size_t pc = 0; pc < n; ++pc) {
+    if (isTarget[pc]) liveConsts.clear();
+    const RawOp &ins = fn.ops[pc];
+    if (isReusableScalarConstOp(ins.op) && pc + 1 < n &&
+        !wouldEmptyAnyHandler(fn.handlers, pc) && !isLoopBackedgeIncConst(fn.ops, isTarget, pc)) {
+      uint16_t cachedReg = 0xFFFF;
+      for (const auto &ce : liveConsts) {
+        if (ce.op == ins.op && ce.imm32 == ins.imm32 && ce.reg != ins.dst) { cachedReg = ce.reg; break; }
+      }
+      if (cachedReg != 0xFFFF) {
+        uint16_t tmp = ins.dst;
+        size_t j = pc + 1, endJ = pc + 1;
+        bool canReplace = false;
+        while (j < n && !isTarget[j]) {
+          const RawOp &u = fn.ops[j];
+          bool readsTmp = opReadsReg(u, tmp);
+          if (readsTmp && !canRewriteSingleRegReads(u, tmp)) break;
+          bool killsTmp = opKillsRegOnNormalFlow(u, tmp);
+          bool killsCached = opKillsRegOnNormalFlow(u, cachedReg) ||
+                             (u.op == OP_MACRO_VEC_MATH && cachedReg >= u.dst && cachedReg < u.dst + 3);
+          if (killsTmp && !readsTmp) { endJ = j; canReplace = true; break; }
+          if (isBlockTerminator(u.op)) {
+            endJ = j + 1;
+            if (u.op == OP_COND_BR) canReplace = isRegDeadAtBoth(fn.ops, fn.handlers, j + 1, static_cast<size_t>(u.imm32), tmp);
+            else if (u.op == OP_MACRO_BRANCH_LOOP || u.op == OP_GUARD_FN_ID || u.op == OP_GUARD_SHAPE)
+              canReplace = isRegDeadAtBoth(fn.ops, fn.handlers, j + 1, u.dst, tmp);
+            else if (u.op == OP_BR) canReplace = isRegDeadAfter(fn.ops, fn.handlers, static_cast<size_t>(u.imm32), tmp);
+            else canReplace = true;
+            break;
+          }
+          if (killsTmp || (readsTmp && isRegDeadAfter(fn.ops, fn.handlers, j + 1, tmp))) { endJ = j + 1; canReplace = true; break; }
+          if (killsCached) { endJ = j + 1; canReplace = isRegDeadAfter(fn.ops, fn.handlers, j + 1, tmp); break; }
+          ++j;
+        }
+        if (canReplace) {
+          for (size_t k = pc + 1; k < endJ; ++k) {
+            if (opReadsReg(fn.ops[k], tmp)) rewriteSingleRegReads(fn.ops[k], tmp, cachedReg);
+          }
+          deleted[pc] = 1; anyDeleted = true; continue;
+        }
+      }
+      invalidateReg(ins.dst);
+      liveConsts.push_back({ins.op, ins.imm32, ins.dst});
+      continue;
+    }
+    if (ins.op == OP_MACRO_VEC_MATH) { for (uint16_t k = 0; k < 3; ++k) invalidateReg(static_cast<uint16_t>(ins.dst + k)); }
+    else if (ins.op == OP_MACRO_BRANCH_LOOP && unpackMacroSub(ins.imm32) == MACRO_FUEL_INC_LT_BR_I32) invalidateReg(ins.a);
+    else if (opKillsRegOnNormalFlow(ins, ins.dst)) invalidateReg(ins.dst);
+    if (isBlockTerminator(ins.op)) liveConsts.clear();
+  }
+
+  if (!anyDeleted) return false;
+  std::vector<RawOp> out; out.reserve(n);
+  std::vector<uint32_t> oldToNew(n + 1, 0);
+  for (size_t pc = 0; pc < n; ++pc) {
+    oldToNew[pc] = static_cast<uint32_t>(out.size());
+    if (!deleted[pc]) out.push_back(fn.ops[pc]);
+  }
+  oldToNew[n] = static_cast<uint32_t>(out.size());
+  remapTargetsAndHandlers(out, fn.handlers, oldToNew);
+  fn.ops = std::move(out);
+  return true;
+}
+
+} // namespace
+
+// ============================================================================
+// Public Entry Points
+// ============================================================================
+
+bool tryInlineMicroLeafCall(FnCompiler &fc, const HirExpr *e, const HirFunction &calleeFn,
+                            uint32_t calleeFnIdx, uint16_t dst, const HirSpan &callSpan) {
+  if (!isMicroLeafInlineCandidate(fc, calleeFn, e)) return false;
+
+  const uint16_t argc = static_cast<uint16_t>(e->args.size());
+  const bool needGuard = fc.mc.opts.useHotCalls;
+  const uint16_t inlineMark = fc.nextReg;
+  const size_t spanCnt = fc.spanScopes.back().size();
+  const size_t bvCnt = fc.byteViewScopes.back().size();
+
+  uint16_t argBase = needGuard && argc > 0 ? fc.allocContig(argc) : 0;
+  std::vector<uint16_t> evalArgRegs;
+  evalArgRegs.reserve(argc);
+  for (uint16_t i = 0; i < argc; ++i) {
+    uint16_t target = needGuard ? static_cast<uint16_t>(argBase + i)
+                                : fc.allocTypedReg(calleeFn.params[i].type);
+    uint16_t v = fc.compileExpr(e->args[i].get());
+    fc.emitValueCloneIfNeeded(target, v, e->args[i] ? e->args[i]->type : "", e->args[i].get(), callSpan);
+    evalArgRegs.push_back(target);
+  }
+
+  size_t guardIdx = SIZE_MAX;
+  if (needGuard) {
+    guardIdx = fc.emit(OP_GUARD_FN_ID, 0, 0xFFFF, GUARD_DIRECT_FN_UNPATCHED,
+                       static_cast<int32_t>(calleeFnIdx), callSpan);
+  }
+  fc.emit(OP_FUEL, 0, 1, 0, 0, calleeFn.span);
+
+  auto savedScopes = std::move(fc.scopes);
+  auto savedLocalTypes = std::move(fc.localTypes);
+  auto savedEcs = std::move(fc.ecsBindings);
+  uint16_t savedThis = fc.thisReg, savedDbgFile = fc.lastDebugFileId;
+  uint32_t savedDbgLine = fc.lastDebugLine, savedDbgCol = fc.lastDebugCol;
+  fc.scopes.clear(); fc.scopes.emplace_back();
+  fc.localTypes.clear(); fc.ecsBindings.clear(); fc.thisReg = 0xFFFF;
+  for (uint16_t i = 0; i < argc; ++i) {
+    uint16_t paramReg = evalArgRegs[i];
+    if (needGuard) {
+      paramReg = fc.allocTypedReg(calleeFn.params[i].type);
+      fc.emit(OP_MOV, paramReg, evalArgRegs[i], 0, 0, calleeFn.params[i].span);
+    }
+    fc.defineLocal(calleeFn.params[i].name, paramReg, calleeFn.params[i].type);
+  }
+  fc.inlineFrames.push_back({calleeFn.id, calleeFn.returnType, dst, {}});
+  fc.compileStmts(calleeFn.body);
+  auto retPatches = std::move(fc.inlineFrames.back().returnPatches);
+  fc.inlineFrames.pop_back();
+  const bool endedWithRetBr = !retPatches.empty() && retPatches.back() + 1 == fc.out.ops.size();
+  if (!endedWithRetBr) fc.emit(OP_CONST_UNDEF, dst, 0, 0, 0, callSpan);
+
+  fc.scopes = std::move(savedScopes); fc.localTypes = std::move(savedLocalTypes);
+  fc.ecsBindings = std::move(savedEcs); fc.thisReg = savedThis;
+  fc.lastDebugFileId = savedDbgFile; fc.lastDebugLine = savedDbgLine; fc.lastDebugCol = savedDbgCol;
+  if (needGuard) {
+    size_t brAfterInline = endedWithRetBr ? SIZE_MAX : fc.emit(OP_BR, 0, 0, 0, 0, callSpan);
+    fc.out.ops[guardIdx].dst = static_cast<uint16_t>(fc.curPc());
+    fc.emit(OP_CALL_HOT, dst, argBase, argc, static_cast<int32_t>(calleeFnIdx), callSpan);
+    uint32_t joinPc = fc.curPc();
+    if (brAfterInline != SIZE_MAX) fc.patchJump(brAfterInline, joinPc);
+    for (size_t rp : retPatches) fc.patchJump(rp, joinPc);
+  } else {
+    uint32_t joinPc = fc.curPc();
+    for (size_t rp : retPatches) fc.patchJump(rp, joinPc);
+  }
+  if (fc.spanScopes.back().size() == spanCnt && fc.byteViewScopes.back().size() == bvCnt) fc.rewindTempRegs(inlineMark);
+  return true;
+}
+
+static void shrinkRegCount(RawFn &fn) {
+  uint16_t maxReg = std::max<uint16_t>(fn.paramCount, 1);
+  auto note = [&](uint16_t r) {
+    if (r != 0xFFFF && r < 512 && static_cast<uint16_t>(r + 1) > maxReg) maxReg = static_cast<uint16_t>(r + 1);
+  };
+  for (auto &ins : fn.ops) {
+    if (opKillsRegOnNormalFlow(ins, ins.dst)) note(ins.dst);
+    switch (classifyOpRegReads(ins.op)) {
+      case RR_NONE: break;
+      case RR_A: case RR_A_OPT: note(ins.a); break;
+      case RR_B_OPT: note(ins.b); break;
+      case RR_AB: case RR_A_BOPT: note(ins.a); note(ins.b); break;
+      case RR_A_DST: note(ins.a); note(ins.dst); break;
+      case RR_AB_DST: case RR_AB_DSTOPT: note(ins.a); note(ins.b); note(ins.dst); break;
+      case RR_AB_IMM: note(ins.a); note(ins.b); if (ins.imm32 >= 0) note(static_cast<uint16_t>(ins.imm32)); break;
+      case RR_IMM: if (ins.imm32 >= 0) note(static_cast<uint16_t>(ins.imm32)); break;
+      case RR_RANGE_AB:
+        if (ins.b == 0) ins.a = 0;
+        else note(static_cast<uint16_t>(ins.a + ins.b - 1));
+        break;
+      case RR_RANGE_AB1: note(static_cast<uint16_t>(ins.a + ins.b)); break;
+      case RR_MACRO_I32: {
+        note(ins.a); note(ins.b);
+        uint8_t sub = unpackMacroSub(ins.imm32);
+        if (sub == MACRO_MADD_I32 || sub == MACRO_MSUB_I32 || sub == MACRO_SHL_ADD_I32 || sub == MACRO_CLAMP_I32)
+          note(unpackMacroRegC(ins.imm32));
+        break;
+      }
+      case RR_MACRO_BR: note(ins.a); if (unpackMacroSub(ins.imm32) != MACRO_BR_IF_LT_IMM_I32) note(ins.b); break;
+      case RR_CONSERVATIVE: return;
+    }
+  }
+  fn.regCount = std::min(fn.regCount, maxReg);
+}
+
+void optimizeBytecodeFn(RawFn &fn, const HirFunction &hirFn, const HirProgram &prog, bool isV3) {
+  (void)prog;
+  if (fn.ops.size() > 2) {
+    for (int iter = 0; iter < 3; ++iter) { if (!runPassDeadMovAndCleanup(fn)) break; }
+    if (runPassDeterministicMacrosAndBranches(fn, hirFn, isV3)) runPassDeadMovAndCleanup(fn);
+    if (runPassBasicBlockConstReuse(fn)) runPassDeadMovAndCleanup(fn);
+  }
+  shrinkRegCount(fn);
+}
+
+} // namespace tsfg::unified::bc

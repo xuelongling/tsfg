@@ -1,0 +1,1469 @@
+// SPDX-License-Identifier: MIT
+// Phase 6 S11: Three-Tier AOT Compilation Profiles (`dev-hotreload`, `release-patchable`,
+// `release-lto`), 64-Byte Cache-Aligned Flat `PatchRedirectTable`, Pure-Scalar No-GC Frame
+// Analysis, and Post-`SROA`/`Mem2Reg` LLVM Module Inliner + `release-lto` Internalization/DCE.
+#include "aot-patch-redirect.h"
+#include "aot-module-ctx.h"
+
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/AssumptionCache.h"
+#include "llvm/Analysis/InlineCost.h"
+#include "llvm/Analysis/TargetLibraryInfo.h"
+#include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/IR/Attributes.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/DerivedTypes.h"
+#include "llvm/IR/Function.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
+#include "llvm/IR/ValueHandle.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+
+#include <algorithm>
+#include <cstdio>
+
+namespace tsfg::unified::aot {
+
+namespace {
+
+void markExportedGv(llvm::GlobalValue *gv, bool isWin64) {
+  if (isWin64) {
+    gv->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+  } else {
+    gv->setVisibility(llvm::GlobalValue::DefaultVisibility);
+  }
+}
+
+void stampStrictFnAttrs(llvm::Function &f, const char *cpu, const char *features) {
+  f.addFnAttr("target-cpu", cpu);
+  f.addFnAttr("target-features", features);
+  f.addFnAttr("no-trapping-math", "true");
+  f.addFnAttr("fp-contract", "off");
+}
+
+void markColdAdminSection(llvm::Function *fn, bool isWin64, bool isWasm32, bool isMachO) {
+  fn->addFnAttr(llvm::Attribute::Cold);
+  if (!isWasm32 && !isMachO) {
+    fn->setSection(isWin64 ? ".text$cold" : ".text.unlikely");
+  }
+}
+
+void clearFastMathFlagsInFn(llvm::Function &f) {
+  if (f.hasFnAttribute("tsfg-fast-math")) return;
+  for (auto &bb : f) {
+    for (auto &inst : bb) {
+      if (llvm::isa<llvm::FPMathOperator>(&inst)) {
+        inst.setFastMathFlags(llvm::FastMathFlags{});
+      }
+    }
+  }
+}
+
+bool isPureScalarNoGcType(llvm::StringRef t) {
+  t = t.trim();
+  if (t.empty()) return false;
+  if (t == "void" || t == "undefined" || t == "Vec2f" || t == "ScratchArena" || isScratchSpanType(t)) return true;
+  return t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize" ||
+         t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" ||
+         t == "f16" || t == "f32" || t == "f64" || t == "number" ||
+         t == "bool" || t == "boolean";
+}
+
+void scanEscapedExpr(const HirExpr *e, const HirProgram &prog, std::set<uint32_t> &out) {
+  if (!e) return;
+  if ((e->kind == "closure" || e->kind == "fn_ref") && !e->target.empty()) {
+    auto it = prog.fnIndexById.find(e->target);
+    if (it != prog.fnIndexById.end()) out.insert(static_cast<uint32_t>(it->second));
+  }
+  scanEscapedExpr(e->left.get(), prog, out);
+  scanEscapedExpr(e->right.get(), prog, out);
+  scanEscapedExpr(e->cond.get(), prog, out);
+  scanEscapedExpr(e->thenExpr.get(), prog, out);
+  scanEscapedExpr(e->elseExpr.get(), prog, out);
+  scanEscapedExpr(e->receiver.get(), prog, out);
+  for (const auto &a : e->args) scanEscapedExpr(a.get(), prog, out);
+  for (const auto &p : e->props) scanEscapedExpr(p.value.get(), prog, out);
+}
+
+void scanEscapedStmt(const HirStmt &s, const HirProgram &prog, std::set<uint32_t> &out) {
+  scanEscapedExpr(s.expr.get(), prog, out);
+  if (s.init) scanEscapedStmt(*s.init, prog, out);
+  scanEscapedExpr(s.cond.get(), prog, out);
+  scanEscapedExpr(s.update.get(), prog, out);
+  for (const auto &st : s.thenStmts) scanEscapedStmt(st, prog, out);
+  for (const auto &st : s.elseStmts) scanEscapedStmt(st, prog, out);
+  for (const auto &st : s.body) scanEscapedStmt(st, prog, out);
+  for (const auto &cs : s.cases) {
+    scanEscapedExpr(cs.test.get(), prog, out);
+    for (const auto &st : cs.body) scanEscapedStmt(st, prog, out);
+  }
+  for (const auto &st : s.catchBody) scanEscapedStmt(st, prog, out);
+  for (const auto &st : s.finallyBody) scanEscapedStmt(st, prog, out);
+}
+
+bool checkPureScalarExpr(const HirExpr *e, const HirProgram &prog, uint32_t selfIdx,
+                         const std::vector<bool> &emitFnMask,
+                         const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                         const std::vector<bool> &pureMask,
+                         bool allowDirectCalls) {
+  if (!e) return true;
+  if (!isPureScalarNoGcType(e->type)) return false;
+  const llvm::StringRef k = e->kind;
+  if (k == "int_lit" || k == "float_lit" || k == "bool_lit" || k == "undef" || k == "undef_lit" || k == "local") {
+    return true;
+  }
+  if (k == "unary") {
+    if (e->op == "typeof") return false;
+    return checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "binary") {
+    if (!e->left || !e->right) return false;
+    if (!isPureScalarNoGcType(e->left->type) || !isPureScalarNoGcType(e->right->type)) return false;
+    return checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarExpr(e->right.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "ternary") {
+    return checkPureScalarExpr(e->cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarExpr(e->thenExpr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarExpr(e->elseExpr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "assign") {
+    if (!e->left || e->left->kind != "local" || !isPureScalarNoGcType(e->left->type)) return false;
+    return checkPureScalarExpr(e->right.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "update") {
+    return e->left && e->left->kind == "local" && isPureScalarNoGcType(e->left->type);
+  }
+  if (k == "cast" || k == "convert") {
+    return checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "math_op") {
+    for (const auto &a : e->args) {
+      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    }
+    return true;
+  }
+  if (k == "call" && !e->target.empty()) {
+    if (!allowDirectCalls) return false;
+    auto it = prog.fnIndexById.find(e->target);
+    if (it == prog.fnIndexById.end()) return false;
+    uint32_t calleeIdx = static_cast<uint32_t>(it->second);
+    (void)selfIdx;
+    if (calleeIdx >= emitFnMask.size() || !emitFnMask[calleeIdx]) return false;
+    if (patchSlotByFnIdx.count(calleeIdx)) return false;
+    if (!pureMask[calleeIdx]) return false;
+    for (const auto &a : e->args) {
+      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    }
+    return true;
+  }
+  if (k == "vec_op" && e->ownerType == "Vec2f") {
+    for (const auto &a : e->args) {
+      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    }
+    return true;
+  }
+  if (k == "prop_get" && e->receiver && (e->receiver->type == "Vec2f" || isScratchSpanType(e->receiver->type))) {
+    return checkPureScalarExpr(e->receiver.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if ((k == "elem_get" || k == "elem_set") && e->receiver && isScratchSpanType(e->receiver->type)) {
+    if (!checkPureScalarExpr(e->receiver.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    if (e->left && !checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    if (e->right && !checkPureScalarExpr(e->right.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    for (const auto &a : e->args) {
+      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    }
+    return true;
+  }
+  if (k == "scratch_op" && (e->op == "alloc_span" || e->op == "with_scratch_expr")) {
+    if (e->left && !checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    for (const auto &a : e->args) {
+      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool checkPureScalarStmts(const std::vector<HirStmt> &stmts, const HirProgram &prog, uint32_t selfIdx,
+                          const std::vector<bool> &emitFnMask,
+                          const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                          const std::vector<bool> &pureMask,
+                          bool allowDirectCalls);
+
+bool checkPureScalarStmt(const HirStmt &s, const HirProgram &prog, uint32_t selfIdx,
+                         const std::vector<bool> &emitFnMask,
+                         const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                         const std::vector<bool> &pureMask,
+                         bool allowDirectCalls) {
+  if (s.freshEnv) return false;
+  const llvm::StringRef k = s.kind;
+  if (k == "empty" || k == "break" || k == "continue") return true;
+  if (k == "var") {
+    if (s.captured || s.envSlot >= 0 || !isPureScalarNoGcType(s.type)) return false;
+    return checkPureScalarExpr(s.expr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "expr" || k == "return") {
+    return checkPureScalarExpr(s.expr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "scratch_scope" || k == "labeled") {
+    return checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "block") {
+    return checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "if") {
+    return checkPureScalarExpr(s.cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarStmts(s.thenStmts, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarStmts(s.elseStmts, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "while" || k == "do_while") {
+    return checkPureScalarExpr(s.cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "for") {
+    if (s.init && !checkPureScalarStmt(*s.init, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) {
+      return false;
+    }
+    return checkPureScalarExpr(s.cond.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarExpr(s.update.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls) &&
+           checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "switch") {
+    if (!checkPureScalarExpr(s.expr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    for (const auto &cs : s.cases) {
+      if (!checkPureScalarExpr(cs.test.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+      if (!checkPureScalarStmts(cs.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+bool checkPureScalarStmts(const std::vector<HirStmt> &stmts, const HirProgram &prog, uint32_t selfIdx,
+                          const std::vector<bool> &emitFnMask,
+                          const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                          const std::vector<bool> &pureMask,
+                          bool allowDirectCalls) {
+  for (const auto &s : stmts) {
+    if (!checkPureScalarStmt(s, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+  }
+  return true;
+}
+
+bool targetFeaturesCompatible(const llvm::Function &caller, const llvm::Function &callee) {
+  auto getAttr = [](const llvm::Function &f, llvm::StringRef k) -> llvm::StringRef {
+    return f.hasFnAttribute(k) ? f.getFnAttribute(k).getValueAsString() : llvm::StringRef();
+  };
+  if (callee.hasFnAttribute("tsfg-fast-math") && !caller.hasFnAttribute("tsfg-fast-math")) {
+    return false;
+  }
+  return getAttr(caller, "target-features") == getAttr(callee, "target-features") &&
+         getAttr(caller, "target-cpu") == getAttr(callee, "target-cpu") &&
+         getAttr(caller, "fp-contract") == getAttr(callee, "fp-contract");
+}
+
+size_t countFnInstructions(const llvm::Function &f) {
+  size_t n = 0;
+  for (const auto &bb : f) n += bb.size();
+  return n;
+}
+
+} // namespace
+
+uint64_t computeSignatureHashU64(const HirFunction &hf, std::string &hexOut) {
+  llvm::StringRef raw = !hf.signatureHash.empty()
+                            ? llvm::StringRef(hf.signatureHash)
+                            : (!hf.signatureKey.empty() ? llvm::StringRef(hf.signatureKey)
+                                                        : llvm::StringRef(hf.id));
+  std::array<uint8_t, 32> digest = digestOrHash32(raw);
+  uint64_t val = 0;
+  for (int i = 0; i < 8; ++i) {
+    val |= (static_cast<uint64_t>(digest[static_cast<size_t>(i)]) << (8 * i));
+  }
+  char buf[17];
+  std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(val));
+  hexOut.assign(buf, 16);
+  return val;
+}
+
+PatchRedirectPlan buildPatchRedirectPlan(const HirProgram &prog,
+                                         const AotEmitOptions &opts,
+                                         const std::vector<bool> &emitFnMask,
+                                         const std::vector<bool> &vmTierFnMask,
+                                         bool isPartialEmit,
+                                         const std::map<std::string, std::string> &fnSymById) {
+  PatchRedirectPlan plan;
+  if (opts.aotProfile != AotProfile::ReleasePatchable || isPartialEmit) {
+    return plan;
+  }
+  plan.enabled = true;
+
+  const bool isStaticMod = !opts.staticModulePrefix.empty();
+  const std::string &P = opts.staticModulePrefix;
+
+  std::set<std::string> allOrigFnSyms;
+  for (const auto &kv : fnSymById) {
+    allOrigFnSyms.insert(kv.second);
+  }
+
+  auto isSymTaken = [&](const std::string &sym) -> bool {
+    return sym.empty() || allOrigFnSyms.count(sym) != 0 || plan.exportSymToSlot.count(sym) != 0;
+  };
+
+  auto allocUniqueStubSym = [&](uint32_t slot) -> std::string {
+    std::string base = isStaticMod ? (P + "patch_stub_" + std::to_string(slot))
+                                   : ("tsfg_patch_stub_" + std::to_string(slot));
+    if (!isSymTaken(base)) return base;
+    for (uint32_t k = 1;; ++k) {
+      std::string cand = base + "_" + std::to_string(k);
+      if (!isSymTaken(cand)) return cand;
+    }
+  };
+
+  auto addBoundary = [&](uint32_t fidx, const std::string &boundaryName, const std::string &exportSym,
+                         bool isSys) {
+    if (fidx >= prog.functions.size()) return;
+    if (!emitFnMask[fidx] && !vmTierFnMask[fidx]) return;
+    const auto &hf = prog.functions[fidx];
+    if (hf.kind == "gpu_kernel") return;
+    auto sit = fnSymById.find(hf.id);
+    if (sit == fnSymById.end()) return;
+
+    auto existing = plan.slotByFnIdx.find(fidx);
+    if (existing != plan.slotByFnIdx.end()) {
+      if (!exportSym.empty() && exportSym != sit->second && !isSymTaken(exportSym)) {
+        plan.exportSymToSlot[exportSym] = existing->second;
+      }
+      if (isSys) plan.slots[existing->second].isSystem = true;
+      return;
+    }
+
+    uint32_t slot = static_cast<uint32_t>(plan.slots.size());
+    const bool exportSymUsable =
+        !exportSym.empty() && exportSym != sit->second && !isSymTaken(exportSym);
+    std::string stubSym = exportSymUsable ? exportSym : allocUniqueStubSym(slot);
+    PatchRedirectSlotInfo info;
+    info.slot = slot;
+    info.fnIdx = fidx;
+    info.paramCount = static_cast<uint32_t>(hf.params.size());
+    info.sigHash = computeSignatureHashU64(hf, info.sigHashHex);
+    info.fnName = boundaryName;
+    info.origFnSym = sit->second;
+    info.stubSym = stubSym;
+    info.isSystem = isSys || hf.kind == "ecs_system" || hf.ecsSystem.has_value();
+
+    plan.slotByFnIdx[fidx] = slot;
+    plan.stubSymByFnIdx[fidx] = stubSym;
+    plan.exportSymToSlot[stubSym] = slot;
+    if (exportSymUsable && exportSym != stubSym) plan.exportSymToSlot[exportSym] = slot;
+    plan.slots.push_back(std::move(info));
+  };
+
+  for (const auto &[expName, targetId] : prog.exports) {
+    auto fit = prog.fnIndexById.find(targetId);
+    if (fit == prog.fnIndexById.end()) continue;
+    uint32_t fidx = static_cast<uint32_t>(fit->second);
+    const auto &hf = prog.functions[fidx];
+    if (hf.kind == "gpu_kernel") continue;
+    std::string aliasSym = isStaticMod ? (P + "export_" + sanitizeSym(expName))
+                                       : ("tsfg_hot_" + sanitizeSym(expName));
+    addBoundary(fidx, expName, aliasSym, hf.kind == "ecs_system" || hf.ecsSystem.has_value());
+  }
+
+  for (size_t i = 0; i < prog.functions.size(); ++i) {
+    const auto &hf = prog.functions[i];
+    if (hf.kind == "ecs_system" || hf.ecsSystem.has_value()) {
+      uint32_t fidx = static_cast<uint32_t>(i);
+      std::string sysStub = isStaticMod ? (P + "export_" + sanitizeSym(hf.name))
+                                        : ("tsfg_hot_" + sanitizeSym(hf.name));
+      addBoundary(fidx, hf.name, sysStub, true);
+    }
+  }
+
+  return plan;
+}
+
+std::set<uint32_t> computeEscapedFnIndices(const HirProgram &prog) {
+  std::set<uint32_t> out;
+  for (size_t i = 0; i < prog.functions.size(); ++i) {
+    const auto &hf = prog.functions[i];
+    if (hf.kind == "closure") out.insert(static_cast<uint32_t>(i));
+    for (const auto &st : hf.body) scanEscapedStmt(st, prog, out);
+  }
+  return out;
+}
+
+std::vector<bool> computePureScalarNoGcMask(const HirProgram &prog,
+                                            const AotEmitOptions &opts,
+                                            const std::vector<bool> &emitFnMask,
+                                            const std::map<uint32_t, uint32_t> &patchSlotByFnIdx) {
+  const size_t n = prog.functions.size();
+  std::vector<bool> mask(n, false);
+  const bool isWasm32 = isWasm32Triple(opts.targetTriple);
+  if (!isWasm32 && (opts.aotProfile == AotProfile::DevHotreload || opts.optLevel < 2 || opts.useHotCalls)) {
+    return mask;
+  }
+  const bool allowDirectCalls = !opts.useHotCalls;
+
+  std::vector<bool> candidate(n, false);
+  for (size_t i = 0; i < n; ++i) {
+    if (!emitFnMask[i]) continue;
+    const auto &hf = prog.functions[i];
+    if (hf.kind != "function") continue;
+    if (hf.needsEnv || !hf.captures.empty() || !hf.ownEnvSlots.empty()) continue;
+    if (hf.ecsSystem.has_value() || hf.gpuKernel.has_value()) continue;
+    if (!isPureScalarNoGcType(hf.returnType)) continue;
+    bool paramsOk = true;
+    for (const auto &p : hf.params) {
+      if (p.captured || p.envSlot >= 0 || !isPureScalarNoGcType(p.type)) {
+        paramsOk = false;
+        break;
+      }
+    }
+    if (paramsOk) candidate[i] = true;
+  }
+
+  mask = candidate;
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (!mask[i]) continue;
+      const auto &hf = prog.functions[i];
+      if (!checkPureScalarStmts(hf.body, prog, static_cast<uint32_t>(i),
+                                emitFnMask, patchSlotByFnIdx, mask, allowDirectCalls)) {
+        mask[i] = false;
+        changed = true;
+      }
+    }
+  }
+  return mask;
+}
+
+namespace {
+
+using ProvenInBoundsSet = std::set<std::pair<std::string, std::string>>;
+
+bool isStaticPackedScalarArrayType(llvm::StringRef rawTy) {
+  llvm::StringRef t = rawTy.trim();
+  if (t.empty() || isUnionType(t) || !isArrayType(t)) return false;
+  return packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(t)) >= 1u;
+}
+
+std::string extractProvenArrKey(const HirExpr *e) {
+  if (!e) return "";
+  if (e->kind == "local" && !e->name.empty()) return "L:" + e->name;
+  if (e->kind == "prop_get" && !e->optional && e->target.empty() && !e->name.empty() &&
+      e->receiver && e->receiver->kind == "this") {
+    return "TF:" + e->name;
+  }
+  return "";
+}
+
+std::string extractProvenIdxKey(const HirExpr *e) {
+  if (!e) return "";
+  if (e->kind == "local" && !e->name.empty()) return "L:" + e->name;
+  if (e->kind == "int_lit" && !e->intVal.empty()) return "C:" + e->intVal;
+  if ((e->kind == "convert" || e->kind == "cast") && e->left &&
+      (e->type == "u32" || e->type == "i32" || e->type == "usize")) {
+    return extractProvenIdxKey(e->left.get());
+  }
+  return "";
+}
+
+void invalidateProvenForVar(ProvenInBoundsSet &proven, llvm::StringRef varName) {
+  if (varName.empty()) return;
+  std::string key = "L:" + varName.str();
+  for (auto it = proven.begin(); it != proven.end();) {
+    if (it->first == key || it->second == key) {
+      it = proven.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void invalidateProvenThisFields(ProvenInBoundsSet &proven) {
+  for (auto it = proven.begin(); it != proven.end();) {
+    if (llvm::StringRef(it->first).starts_with("TF:")) {
+      it = proven.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void collectAllDescendantsLocal(const HirProgram &prog, const std::string &typeId,
+                                std::vector<const HirTypeDecl *> &out) {
+  if (const auto *td = prog.findType(typeId)) out.push_back(td);
+  for (const auto &cand : prog.types) {
+    if (cand.baseClass == typeId) {
+      collectAllDescendantsLocal(prog, cand.id, out);
+    }
+  }
+}
+
+bool mayNeedValueCloneLocal(llvm::StringRef rawTy, const HirProgram &prog) {
+  llvm::StringRef t = rawTy.trim();
+  if (t.empty()) return false;
+  for (auto arm : splitUnionArmsAot(t)) {
+    arm = arm.trim();
+    if (arm.empty() || arm == "null" || arm == "undefined") continue;
+    if (isTupleTypeAot(arm)) return true;
+    if (const auto *td = prog.findType(arm)) {
+      if (td->kind == "value" || td->kind == "struct_lit" || td->kind == "tuple") return true;
+    }
+  }
+  return false;
+}
+
+bool isDefinitelyNonStringAdd(llvm::StringRef resTy, llvm::StringRef lhsTy, llvm::StringRef rhsTy) {
+  auto isNum = [](llvm::StringRef t) {
+    t = t.trim();
+    return t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize" ||
+           t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" ||
+           t == "f16" || t == "f32" || t == "f64" || t == "number";
+  };
+  return isNum(resTy) && isNum(lhsTy) && isNum(rhsTy);
+}
+
+bool checkNoGcExpr(const HirExpr *e, const HirProgram &prog,
+                   const std::vector<bool> &emitFnMask,
+                   const std::vector<bool> &fnNeedsEnvParam,
+                   const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                   const std::vector<bool> &noGcMask,
+                   ProvenInBoundsSet &proven) {
+  if (!e) return true;
+  if (mayNeedValueCloneLocal(e->type, prog)) return false;
+  const llvm::StringRef k = e->kind;
+  if (k == "int_lit" || k == "float_lit" || k == "bool_lit" ||
+      k == "undef" || k == "undef_lit" || k == "null" || k == "null_lit" ||
+      k == "local" || k == "this" || k == "global") {
+    return true;
+  }
+  if (k == "unary") {
+    if (e->op == "typeof") return false;
+    if ((e->op == "++" || e->op == "--") && e->left) {
+      if (e->left->kind == "elem_get") {
+        std::string rb = e->left->receiver ? e->left->receiver->type : "";
+        // `++`/`--` on `elem_get` evaluates `array_get` BEFORE `array_set`, so if `idx >= len`
+        // `array_get` already traps with `TRAP_BOUNDS` before `array_set` can ever grow!
+        if (!isScratchSpanType(rb) && !(rb.rfind("Span<", 0) == 0) &&
+            !isStaticPackedScalarArrayType(rb)) {
+          return false;
+        }
+      }
+      if (e->left->kind == "env_var") return false;
+      if (e->left->kind == "local") {
+        bool ok = checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+        invalidateProvenForVar(proven, e->left->name);
+        return ok;
+      }
+    }
+    return checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+  }
+  if (k == "binary") {
+    if (!e->left || !e->right) return false;
+    if (e->op == "+" && !isDefinitelyNonStringAdd(e->type, e->left->type, e->right->type)) {
+      return false;
+    }
+    if (e->op == "&&" || e->op == "||") {
+      if (!checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+      ProvenInBoundsSet rhsProven = proven;
+      return checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, rhsProven);
+    }
+    return checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) &&
+           checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+  }
+  if (k == "nullish") {
+    if (!checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    ProvenInBoundsSet rhsProven = proven;
+    return checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, rhsProven);
+  }
+  if (k == "ternary") {
+    if (!checkNoGcExpr(e->cond.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    ProvenInBoundsSet pThen = proven;
+    ProvenInBoundsSet pElse = proven;
+    return checkNoGcExpr(e->thenExpr.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, pThen) &&
+           checkNoGcExpr(e->elseExpr.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, pElse);
+  }
+  if (k == "cast" || k == "convert" || k == "non_null" || k == "instanceof") {
+    return checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) &&
+           checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+  }
+  if (k == "math_op" || (k == "vec_op" && e->ownerType == "Vec2f")) {
+    for (const auto &a : e->args) {
+      if (!checkNoGcExpr(a.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    }
+    return true;
+  }
+  if (k == "arr_op" && e->op == "length") {
+    return checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+  }
+  if (k == "byte_op") {
+    if (!checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    for (const auto &a : e->args) {
+      if (!checkNoGcExpr(a.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    }
+    return true;
+  }
+  if (k == "prop_get" || k == "opt_prop") {
+    if (!checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    if (!e->target.empty()) {
+      auto it = prog.fnIndexById.find(e->target);
+      if (it == prog.fnIndexById.end()) return false;
+      uint32_t cidx = static_cast<uint32_t>(it->second);
+      if (cidx >= emitFnMask.size() || !emitFnMask[cidx] || patchSlotByFnIdx.count(cidx) || !noGcMask[cidx]) return false;
+      invalidateProvenThisFields(proven);
+    }
+    return true;
+  }
+  if (k == "prop_set") {
+    if (!e->receiver || !e->right) return false;
+    if (mayNeedValueCloneLocal(e->type, prog) || mayNeedValueCloneLocal(e->right->type, prog)) return false;
+    if (e->name == "length") return false;
+    if (!e->op.empty() && e->op != "=" && e->op != "||=" && e->op != "&&=" && e->op != ("??" "=")) {
+      std::string binOp = e->op.substr(0, e->op.size() - 1);
+      if (binOp == "+" && !isDefinitelyNonStringAdd(e->type, e->type, e->right->type)) return false;
+    }
+    if (!e->target.empty()) {
+      auto it = prog.fnIndexById.find(e->target);
+      if (it == prog.fnIndexById.end()) return false;
+      uint32_t cidx = static_cast<uint32_t>(it->second);
+      if (cidx >= emitFnMask.size() || !emitFnMask[cidx] || patchSlotByFnIdx.count(cidx) || !noGcMask[cidx]) return false;
+      if (!e->op.empty() && e->op != "=") return false;
+    }
+    bool ok = checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) &&
+              checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+    invalidateProvenThisFields(proven);
+    return ok;
+  }
+  if (k == "assign") {
+    if (!e->left || !e->right) return false;
+    if (mayNeedValueCloneLocal(e->type, prog) || mayNeedValueCloneLocal(e->left->type, prog) ||
+        mayNeedValueCloneLocal(e->right->type, prog)) return false;
+    if (!e->op.empty() && e->op != "=" && e->op != "||=" && e->op != "&&=" && e->op != ("??" "=")) {
+      std::string binOp = e->op.substr(0, e->op.size() - 1);
+      if (binOp == "+" && !isDefinitelyNonStringAdd(e->type, e->left->type, e->right->type)) return false;
+    }
+    if (e->left->kind == "local" || e->left->kind == "global") {
+      bool ok = checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+      if (e->left->kind == "local") invalidateProvenForVar(proven, e->left->name);
+      return ok;
+    }
+    if (e->left->kind == "prop_get") {
+      if (!e->left->target.empty() || e->left->name == "length") return false;
+      bool ok = checkNoGcExpr(e->left->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) &&
+                checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+      invalidateProvenThisFields(proven);
+      return ok;
+    }
+    if (e->left->kind == "elem_get") {
+      llvm::StringRef rt = e->left->receiver ? llvm::StringRef(e->left->receiver->type).trim() : llvm::StringRef();
+      const HirExpr *idxExpr = !e->left->args.empty() ? e->left->args[0].get() : e->left->right.get();
+      if (!checkNoGcExpr(e->left->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) ||
+          !checkNoGcExpr(idxExpr, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) ||
+          !checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) {
+        return false;
+      }
+      if (isScratchSpanType(rt) || rt.starts_with("Span<")) return true;
+      if (isStaticPackedScalarArrayType(rt)) {
+        if (!e->op.empty() && e->op != "=") return true; // compound assign reads first -> traps on >= len
+        std::string ak = extractProvenArrKey(e->left->receiver.get());
+        std::string ik = extractProvenIdxKey(idxExpr);
+        return !ak.empty() && !ik.empty() && proven.count({ak, ik}) != 0;
+      }
+      return false;
+    }
+    return false;
+  }
+  if (k == "update") {
+    if (!e->left) return false;
+    if (e->left->kind == "local") {
+      invalidateProvenForVar(proven, e->left->name);
+      return true;
+    }
+    if (e->left->kind == "global") return true;
+    if (e->left->kind == "prop_get" && e->left->target.empty() && e->left->name != "length") {
+      bool ok = checkNoGcExpr(e->left->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+      invalidateProvenThisFields(proven);
+      return ok;
+    }
+    return false;
+  }
+  if (k == "elem_get" || k == "opt_elem") {
+    if (!e->receiver) return false;
+    llvm::StringRef rt = llvm::StringRef(e->receiver->type).trim();
+    for (auto arm : splitUnionArmsAot(rt)) {
+      arm = arm.trim();
+      if (arm == "string") return false; // 1-char string slice allocates!
+    }
+    const HirExpr *idxExpr = !e->args.empty() ? e->args[0].get() : e->right.get();
+    if (!checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) ||
+        !checkNoGcExpr(idxExpr, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) {
+      return false;
+    }
+    if (k == "elem_get" && !e->optional && isStaticPackedScalarArrayType(rt)) {
+      std::string ak = extractProvenArrKey(e->receiver.get());
+      std::string ik = extractProvenIdxKey(idxExpr);
+      if (!ak.empty() && !ik.empty()) proven.insert({ak, ik});
+    }
+    return true;
+  }
+  if (k == "elem_set") {
+    if (!e->receiver) return false;
+    llvm::StringRef rt = llvm::StringRef(e->receiver->type).trim();
+    const HirExpr *idxExpr = !e->args.empty() ? e->args[0].get() : e->left.get();
+    const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
+    if (!checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) ||
+        !checkNoGcExpr(idxExpr, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) ||
+        !checkNoGcExpr(rhsNode, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) {
+      return false;
+    }
+    if (isScratchSpanType(rt) || rt.starts_with("Span<")) return true;
+    if (isStaticPackedScalarArrayType(rt)) {
+      if (!e->op.empty() && e->op != "=") return true;
+      std::string ak = extractProvenArrKey(e->receiver.get());
+      std::string ik = extractProvenIdxKey(idxExpr);
+      return !ak.empty() && !ik.empty() && proven.count({ak, ik}) != 0;
+    }
+    return false;
+  }
+  if (k == "scratch_op" &&
+      (e->op == "alloc_span" || e->op == "alloc_read_span" || e->op == "with_scratch_expr")) {
+    if (e->left && !checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    for (const auto &a : e->args) {
+      if (!checkNoGcExpr(a.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    }
+    return true;
+  }
+  if ((k == "call" || k == "super_ctor" || k == "super_method") && !e->target.empty()) {
+    if (e->target == "builtin:assertNever") return true;
+    auto it = prog.fnIndexById.find(e->target);
+    if (it == prog.fnIndexById.end()) return false;
+    uint32_t cidx = static_cast<uint32_t>(it->second);
+    if (cidx >= emitFnMask.size() || !emitFnMask[cidx] || patchSlotByFnIdx.count(cidx) || !noGcMask[cidx]) return false;
+    if (cidx < fnNeedsEnvParam.size() && fnNeedsEnvParam[cidx]) return false;
+    if (e->receiver && !checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    for (const auto &a : e->args) {
+      if (!a || mayNeedValueCloneLocal(a->type, prog)) return false;
+      if (!checkNoGcExpr(a.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    }
+    invalidateProvenThisFields(proven);
+    return true;
+  }
+  if (k == "method_call") {
+    if (!checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    for (const auto &a : e->args) {
+      if (!a || mayNeedValueCloneLocal(a->type, prog)) return false;
+      if (!checkNoGcExpr(a.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    }
+    bool checkedAny = false;
+    if (!e->ownerType.empty() && e->vtableSlot >= 0) {
+      std::vector<const HirTypeDecl *> desc;
+      collectAllDescendantsLocal(prog, e->ownerType, desc);
+      for (const auto *d : desc) {
+        for (const auto &m : d->methods) {
+          if (m.vtableSlot == e->vtableSlot && m.kind == "method") {
+            auto fit = prog.fnIndexById.find(m.functionId);
+            if (fit == prog.fnIndexById.end()) return false;
+            uint32_t cidx = static_cast<uint32_t>(fit->second);
+            if (cidx >= emitFnMask.size() || !emitFnMask[cidx] || patchSlotByFnIdx.count(cidx) || !noGcMask[cidx]) return false;
+            checkedAny = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!e->target.empty()) {
+      auto fit = prog.fnIndexById.find(e->target);
+      if (fit == prog.fnIndexById.end()) return false;
+      uint32_t cidx = static_cast<uint32_t>(fit->second);
+      if (cidx >= emitFnMask.size() || !emitFnMask[cidx] || patchSlotByFnIdx.count(cidx) || !noGcMask[cidx]) return false;
+      checkedAny = true;
+    }
+    invalidateProvenThisFields(proven);
+    return checkedAny;
+  }
+  return false;
+}
+
+bool checkNoGcStmts(const std::vector<HirStmt> &stmts, const HirProgram &prog,
+                    const std::vector<bool> &emitFnMask,
+                    const std::vector<bool> &fnNeedsEnvParam,
+                    const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                    const std::vector<bool> &noGcMask,
+                    ProvenInBoundsSet &proven);
+
+bool checkNoGcStmt(const HirStmt &s, const HirProgram &prog,
+                   const std::vector<bool> &emitFnMask,
+                   const std::vector<bool> &fnNeedsEnvParam,
+                   const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                   const std::vector<bool> &noGcMask,
+                   ProvenInBoundsSet &proven) {
+  if (s.freshEnv) return false;
+  const llvm::StringRef k = s.kind;
+  if (k == "empty" || k == "break" || k == "continue") return true;
+  if (k == "var") {
+    if (s.captured || s.envSlot >= 0 || mayNeedValueCloneLocal(s.type, prog)) return false;
+    bool ok = checkNoGcExpr(s.expr.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+    invalidateProvenForVar(proven, s.name);
+    return ok;
+  }
+  if (k == "expr" || k == "return") {
+    return checkNoGcExpr(s.expr.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+  }
+  if (k == "scratch_scope" || k == "labeled" || k == "block") {
+    ProvenInBoundsSet inner = proven;
+    bool ok = checkNoGcStmts(s.body, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, inner);
+    proven.clear();
+    return ok;
+  }
+  if (k == "if") {
+    if (!checkNoGcExpr(s.cond.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    ProvenInBoundsSet pThen = proven;
+    ProvenInBoundsSet pElse = proven;
+    bool ok = checkNoGcStmts(s.thenStmts, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, pThen) &&
+              checkNoGcStmts(s.elseStmts, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, pElse);
+    proven.clear();
+    return ok;
+  }
+  if (k == "while" || k == "do_while") {
+    ProvenInBoundsSet loopProven;
+    bool ok = checkNoGcExpr(s.cond.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, loopProven) &&
+              checkNoGcStmts(s.body, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, loopProven);
+    proven.clear();
+    return ok;
+  }
+  if (k == "for") {
+    ProvenInBoundsSet initProven = proven;
+    if (s.init && !checkNoGcStmt(*s.init, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, initProven)) return false;
+    ProvenInBoundsSet condProven;
+    if (!checkNoGcExpr(s.cond.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, condProven)) return false;
+
+    // Recognize `for (let i: u32|usize|i32 = 0..; i < arr.length; i++)` so `arr[i] = ...` is proven `< arr.length`!
+    ProvenInBoundsSet bodyProven;
+    if (s.init && s.init->kind == "var" && !s.init->captured && s.init->envSlot < 0 &&
+        !isVarAssignedOrCapturedInStmts(s.init->name, s.body) &&
+        !isVarShadowedInStmts(s.init->name, s.body) &&
+        s.cond && s.cond->kind == "binary" && s.cond->op == "<" &&
+        s.cond->left && s.cond->left->kind == "local" && s.cond->left->name == s.init->name &&
+        s.cond->right) {
+      bool nonNegInit = (s.init->type == "u32" || s.init->type == "usize");
+      if (!nonNegInit && s.init->expr && s.init->expr->kind == "int_lit" &&
+          parseInt64Val(s.init->expr->intVal) >= 0) {
+        nonNegInit = true;
+      }
+      if (nonNegInit) {
+        const HirExpr *r = s.cond->right.get();
+        if (r->kind == "convert" && r->left && (r->type == "u32" || r->type == "i32" || r->type == "usize")) {
+          r = r->left.get();
+        }
+        const HirExpr *arrRecv = nullptr;
+        if (r && r->kind == "arr_op" && r->op == "length") arrRecv = r->receiver.get();
+        else if (r && r->kind == "prop_get" && r->name == "length" && !r->optional) arrRecv = r->receiver.get();
+        if (arrRecv && arrRecv->kind == "local" && isStaticPackedScalarArrayType(arrRecv->type) &&
+            !isVarAssignedOrCapturedInStmts(arrRecv->name, s.body) &&
+            !isVarShadowedInStmts(arrRecv->name, s.body)) {
+          bodyProven.insert({"L:" + arrRecv->name, "L:" + s.init->name});
+        }
+      }
+    }
+
+    ProvenInBoundsSet updProven;
+    bool ok = checkNoGcStmts(s.body, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, bodyProven) &&
+              checkNoGcExpr(s.update.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, updProven);
+    proven.clear();
+    return ok;
+  }
+  if (k == "switch") {
+    if (!checkNoGcExpr(s.expr.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    for (const auto &cs : s.cases) {
+      ProvenInBoundsSet csProven;
+      if (!checkNoGcExpr(cs.test.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, csProven)) return false;
+      if (!checkNoGcStmts(cs.body, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, csProven)) return false;
+    }
+    proven.clear();
+    return true;
+  }
+  return false;
+}
+
+bool checkNoGcStmts(const std::vector<HirStmt> &stmts, const HirProgram &prog,
+                    const std::vector<bool> &emitFnMask,
+                    const std::vector<bool> &fnNeedsEnvParam,
+                    const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                    const std::vector<bool> &noGcMask,
+                    ProvenInBoundsSet &proven) {
+  for (const auto &s : stmts) {
+    if (!checkNoGcStmt(s, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+  }
+  return true;
+}
+
+} // namespace
+
+std::vector<bool> computeNoGcTriggerMask(const HirProgram &prog,
+                                         const AotEmitOptions &opts,
+                                         const std::vector<bool> &emitFnMask,
+                                         const std::vector<bool> &fnNeedsEnvParam,
+                                         const std::map<uint32_t, uint32_t> &patchSlotByFnIdx) {
+  const size_t n = prog.functions.size();
+  std::vector<bool> mask(n, false);
+  const bool isWasm32 = isWasm32Triple(opts.targetTriple);
+  if (!isWasm32 && (opts.aotProfile == AotProfile::DevHotreload || opts.optLevel < 2 || opts.useHotCalls)) {
+    return mask;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    if (!emitFnMask[i]) continue;
+    const auto &hf = prog.functions[i];
+    if (hf.kind != "function" && hf.kind != "method" && hf.kind != "getter" && hf.kind != "setter") continue;
+    if (hf.needsEnv || !hf.captures.empty() || !hf.ownEnvSlots.empty()) continue;
+    if (i < fnNeedsEnvParam.size() && fnNeedsEnvParam[i]) continue;
+    if (hf.ecsSystem.has_value() || hf.gpuKernel.has_value()) continue;
+    if (mayNeedValueCloneLocal(hf.returnType, prog)) continue;
+    bool paramsOk = true;
+    for (const auto &p : hf.params) {
+      if (p.captured || p.envSlot >= 0) {
+        paramsOk = false;
+        break;
+      }
+    }
+    if (paramsOk) mask[i] = true;
+  }
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (!mask[i]) continue;
+      const auto &hf = prog.functions[i];
+      ProvenInBoundsSet proven;
+      if (!checkNoGcStmts(hf.body, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, mask, proven)) {
+        mask[i] = false;
+        changed = true;
+      }
+    }
+  }
+  return mask;
+}
+
+void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
+                        const char *targetCpu, const char *targetFeatures,
+                        bool isWasm32, bool isMachO,
+                        const std::string &staticPrefix) {
+  const bool isStaticMod = !staticPrefix.empty();
+  const bool dllExportWin = isWin64 && !isStaticMod;
+  if (profile != AotProfile::DevHotreload) {
+    for (const char *readOnlyRt : {"tsfg_rt_get_trap", "tsfg_rt_has_exc"}) {
+      if (auto *decl = llvmMod.getFunction(readOnlyRt)) {
+        decl->setOnlyReadsMemory();
+        decl->addFnAttr(llvm::Attribute::NoUnwind);
+        decl->addFnAttr(llvm::Attribute::WillReturn);
+      }
+    }
+    if (!isWasm32) {
+      for (auto &f : llvmMod) {
+        if (f.isDeclaration()) continue;
+        if (f.getName().starts_with("tsfg_hot_") ||
+            (isStaticMod && f.getName().starts_with(staticPrefix))) {
+          f.setAlignment(llvm::Align(32));
+        }
+      }
+    }
+  }
+  const std::string profSym = isStaticMod ? (staticPrefix + "profile_id") : std::string("tsfg_aot_profile_id");
+  if (llvmMod.getFunction(profSym)) return;
+  llvm::LLVMContext &ctx = llvmMod.getContext();
+  auto *i32Ty = llvm::Type::getInt32Ty(ctx);
+  auto *fnTy = llvm::FunctionType::get(i32Ty, {}, false);
+  auto *fn = llvm::Function::Create(fnTy, llvm::GlobalValue::ExternalLinkage,
+                                    profSym, &llvmMod);
+  markExportedGv(fn, dllExportWin);
+  stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+  markColdAdminSection(fn, isWin64, isWasm32, isMachO);
+  llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+  b.CreateRet(llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(profile)));
+}
+
+bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPlan &plan,
+                                    bool isWin64, const char *targetCpu,
+                                    const char *targetFeatures,
+                                    std::string &errorOut, bool isWasm32,
+                                    bool wasmAtomics, bool isMachO,
+                                    const std::string &staticPrefix) {
+  const bool isStaticMod = !staticPrefix.empty();
+  const bool dllExportWin = isWin64 && !isStaticMod;
+  const std::string tableSym = isStaticMod ? (staticPrefix + "patch_table") : std::string("tsfg_patch_redirect_table");
+  const std::string descSym = isStaticMod ? (staticPrefix + "redirect_descriptors") : std::string("tsfg_patch_redirect_descriptors");
+  const std::string tablePtrSym = isStaticMod ? (staticPrefix + "redirect_table_ptr") : std::string("tsfg_patch_redirect_table_ptr");
+  const std::string tableLenSym = isStaticMod ? (staticPrefix + "redirect_table_len") : std::string("tsfg_patch_redirect_table_len");
+  const std::string descPtrSym = isStaticMod ? (staticPrefix + "redirect_descriptors_ptr") : std::string("tsfg_patch_redirect_descriptors_ptr");
+  const std::string setSym = isStaticMod ? (staticPrefix + "redirect_set") : std::string("tsfg_patch_redirect_set");
+  const std::string resetSym = isStaticMod ? (staticPrefix + "redirect_reset_all") : std::string("tsfg_patch_redirect_reset_all");
+
+  if (!plan.enabled) {
+    if (isStaticMod) {
+      llvm::LLVMContext &ctx = llvmMod.getContext();
+      auto *i32Ty = llvm::Type::getInt32Ty(ctx);
+      auto *ptrTy = llvm::PointerType::getUnqual(ctx);
+      {
+        auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
+                                          llvm::GlobalValue::ExternalLinkage, tablePtrSym, &llvmMod);
+        markExportedGv(fn, dllExportWin);
+        stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+        markColdAdminSection(fn, isWin64, isWasm32, isMachO);
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+        b.CreateRet(llvm::ConstantPointerNull::get(ptrTy));
+      }
+      {
+        auto *fn = llvm::Function::Create(llvm::FunctionType::get(i32Ty, {}, false),
+                                          llvm::GlobalValue::ExternalLinkage, tableLenSym, &llvmMod);
+        markExportedGv(fn, dllExportWin);
+        stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+        markColdAdminSection(fn, isWin64, isWasm32, isMachO);
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+        b.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
+      }
+      {
+        auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
+                                          llvm::GlobalValue::ExternalLinkage, descPtrSym, &llvmMod);
+        markExportedGv(fn, dllExportWin);
+        stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+        markColdAdminSection(fn, isWin64, isWasm32, isMachO);
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+        b.CreateRet(llvm::ConstantPointerNull::get(ptrTy));
+      }
+    }
+    return true;
+  }
+  const bool useAtomicOrdering = !isWasm32 || wasmAtomics;
+
+  llvm::LLVMContext &ctx = llvmMod.getContext();
+  auto *voidTy = llvm::Type::getVoidTy(ctx);
+  auto *i32Ty = llvm::Type::getInt32Ty(ctx);
+  auto *i64Ty = llvm::Type::getInt64Ty(ctx);
+  auto *idxTy = isWasm32 ? i32Ty : i64Ty;
+  const llvm::Align ptrAlign(isWasm32 ? 4u : 8u);
+  auto *ptrTy = llvm::PointerType::getUnqual(ctx);
+  auto *hotFnTy = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, false);
+  auto *entryTy = llvm::StructType::create(ctx, {i32Ty, i32Ty, i64Ty, ptrTy, ptrTy},
+                                           "TsfgPatchRedirectEntry");
+
+  const uint32_t count = static_cast<uint32_t>(plan.slots.size());
+  llvm::GlobalVariable *tableGv = nullptr;
+  llvm::GlobalVariable *descGv = nullptr;
+  llvm::ArrayType *tableArrTy = nullptr;
+  llvm::ArrayType *descArrTy = nullptr;
+
+  if (count > 0) {
+    std::vector<llvm::Constant *> tableInits;
+    std::vector<llvm::Constant *> descInits;
+    tableInits.reserve(count);
+    descInits.reserve(count);
+
+    for (const auto &slot : plan.slots) {
+      llvm::Function *origFn = llvmMod.getFunction(slot.origFnSym);
+      if (!origFn) {
+        errorOut = "[s11-patch-redirect] missing original function symbol '" + slot.origFnSym + "'";
+        return false;
+      }
+      tableInits.push_back(origFn);
+
+      auto *nameArr = llvm::ConstantDataArray::getString(ctx, slot.fnName, /*AddNull=*/true);
+      auto *nameGv = new llvm::GlobalVariable(
+          llvmMod, nameArr->getType(), /*isConstant=*/true, llvm::GlobalValue::PrivateLinkage,
+          nameArr, ".tsfg_patch_name_" + std::to_string(slot.slot));
+      nameGv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+
+      descInits.push_back(llvm::ConstantStruct::get(
+          entryTy,
+          {llvm::ConstantInt::get(i32Ty, slot.fnIdx),
+           llvm::ConstantInt::get(i32Ty, slot.paramCount),
+           llvm::ConstantInt::get(i64Ty, slot.sigHash),
+           nameGv,
+           origFn}));
+    }
+
+    tableArrTy = llvm::ArrayType::get(ptrTy, count);
+    tableGv = new llvm::GlobalVariable(
+        llvmMod, tableArrTy, /*isConstant=*/false, llvm::GlobalValue::ExternalLinkage,
+        llvm::ConstantArray::get(tableArrTy, tableInits), tableSym);
+    tableGv->setAlignment(llvm::Align(64));
+    markExportedGv(tableGv, dllExportWin);
+
+    descArrTy = llvm::ArrayType::get(entryTy, count);
+    descGv = new llvm::GlobalVariable(
+        llvmMod, descArrTy, /*isConstant=*/true, llvm::GlobalValue::ExternalLinkage,
+        llvm::ConstantArray::get(descArrTy, descInits), descSym);
+    descGv->setAlignment(llvm::Align(64));
+    markExportedGv(descGv, dllExportWin);
+  }
+
+  {
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
+                                      llvm::GlobalValue::ExternalLinkage,
+                                      tablePtrSym, &llvmMod);
+    markExportedGv(fn, dllExportWin);
+    stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+    markColdAdminSection(fn, isWin64, isWasm32, isMachO);
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+    b.CreateRet(tableGv ? static_cast<llvm::Value *>(tableGv)
+                        : static_cast<llvm::Value *>(llvm::ConstantPointerNull::get(ptrTy)));
+  }
+
+  {
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(i32Ty, {}, false),
+                                      llvm::GlobalValue::ExternalLinkage,
+                                      tableLenSym, &llvmMod);
+    markExportedGv(fn, dllExportWin);
+    stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+    markColdAdminSection(fn, isWin64, isWasm32, isMachO);
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+    b.CreateRet(llvm::ConstantInt::get(i32Ty, count));
+  }
+
+  {
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
+                                      llvm::GlobalValue::ExternalLinkage,
+                                      descPtrSym, &llvmMod);
+    markExportedGv(fn, dllExportWin);
+    stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+    markColdAdminSection(fn, isWin64, isWasm32, isMachO);
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", fn));
+    b.CreateRet(descGv ? static_cast<llvm::Value *>(descGv)
+                       : static_cast<llvm::Value *>(llvm::ConstantPointerNull::get(ptrTy)));
+  }
+
+  {
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(i32Ty, {i32Ty, ptrTy}, false),
+                                      llvm::GlobalValue::ExternalLinkage,
+                                      setSym, &llvmMod);
+    markExportedGv(fn, dllExportWin);
+    stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+    markColdAdminSection(fn, isWin64, isWasm32, isMachO);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    llvm::IRBuilder<> b(entry);
+    if (count == 0 || !tableGv || !descGv) {
+      b.CreateRet(llvm::ConstantInt::get(i32Ty, static_cast<uint64_t>(-1)));
+    } else {
+      auto *okB = llvm::BasicBlock::Create(ctx, "ok", fn);
+      auto *oobB = llvm::BasicBlock::Create(ctx, "oob", fn);
+      auto *useOrigB = llvm::BasicBlock::Create(ctx, "use_orig", fn);
+      auto *storeB = llvm::BasicBlock::Create(ctx, "store", fn);
+      llvm::Value *slotArg = fn->getArg(0);
+      llvm::Value *targetArg = fn->getArg(1);
+      b.CreateCondBr(b.CreateICmpULT(slotArg, llvm::ConstantInt::get(i32Ty, count)), okB, oobB);
+
+      b.SetInsertPoint(oobB);
+      b.CreateRet(llvm::ConstantInt::get(i32Ty, static_cast<uint64_t>(-1)));
+
+      b.SetInsertPoint(okB);
+      llvm::Value *idxVal = isWasm32 ? static_cast<llvm::Value *>(slotArg) : b.CreateZExt(slotArg, i64Ty);
+      llvm::Value *isNull = b.CreateICmpEQ(targetArg, llvm::ConstantPointerNull::get(ptrTy));
+      b.CreateCondBr(isNull, useOrigB, storeB);
+
+      b.SetInsertPoint(useOrigB);
+      llvm::Value *origPtrAddr = b.CreateInBoundsGEP(
+          descArrTy, descGv,
+          {llvm::ConstantInt::get(idxTy, 0), idxVal, llvm::ConstantInt::get(i32Ty, 4)});
+      llvm::Value *origFnPtr = b.CreateAlignedLoad(ptrTy, origPtrAddr, ptrAlign);
+      b.CreateBr(storeB);
+
+      b.SetInsertPoint(storeB);
+      auto *finalPtr = b.CreatePHI(ptrTy, 2, "final_ptr");
+      finalPtr->addIncoming(targetArg, okB);
+      finalPtr->addIncoming(origFnPtr, useOrigB);
+      llvm::Value *slotPtr = b.CreateInBoundsGEP(tableArrTy, tableGv, {llvm::ConstantInt::get(idxTy, 0), idxVal});
+      auto *st = b.CreateStore(finalPtr, slotPtr);
+      st->setAlignment(ptrAlign);
+      if (useAtomicOrdering) st->setAtomic(llvm::AtomicOrdering::Release);
+      b.CreateRet(llvm::ConstantInt::get(i32Ty, 0));
+    }
+  }
+
+  {
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(voidTy, {}, false),
+                                      llvm::GlobalValue::ExternalLinkage,
+                                      resetSym, &llvmMod);
+    markExportedGv(fn, dllExportWin);
+    stampStrictFnAttrs(*fn, targetCpu, targetFeatures);
+    markColdAdminSection(fn, isWin64, isWasm32, isMachO);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", fn);
+    llvm::IRBuilder<> b(entry);
+    if (count == 0 || !tableGv || !descGv) {
+      b.CreateRetVoid();
+    } else {
+      auto *loopB = llvm::BasicBlock::Create(ctx, "loop", fn);
+      auto *doneB = llvm::BasicBlock::Create(ctx, "done", fn);
+      b.CreateBr(loopB);
+
+      b.SetInsertPoint(loopB);
+      auto *iv = b.CreatePHI(idxTy, 2, "i");
+      iv->addIncoming(llvm::ConstantInt::get(idxTy, 0), entry);
+      llvm::Value *origPtrAddr = b.CreateInBoundsGEP(
+          descArrTy, descGv,
+          {llvm::ConstantInt::get(idxTy, 0), iv, llvm::ConstantInt::get(i32Ty, 4)});
+      llvm::Value *origFnPtr = b.CreateAlignedLoad(ptrTy, origPtrAddr, ptrAlign);
+      llvm::Value *slotPtr = b.CreateInBoundsGEP(tableArrTy, tableGv, {llvm::ConstantInt::get(idxTy, 0), iv});
+      auto *st = b.CreateStore(origFnPtr, slotPtr);
+      st->setAlignment(ptrAlign);
+      if (useAtomicOrdering) st->setAtomic(llvm::AtomicOrdering::Release);
+      llvm::Value *nextI = b.CreateAdd(iv, llvm::ConstantInt::get(idxTy, 1));
+      iv->addIncoming(nextI, loopB);
+      b.CreateCondBr(b.CreateICmpULT(nextI, llvm::ConstantInt::get(idxTy, count)), loopB, doneB);
+
+      b.SetInsertPoint(doneB);
+      b.CreateRetVoid();
+    }
+  }
+
+  for (const auto &[stubSym, slotIdx] : plan.exportSymToSlot) {
+    if (!tableGv || !tableArrTy || slotIdx >= count) continue;
+    llvm::Function *stubFn = llvmMod.getFunction(stubSym);
+    if (!stubFn) {
+      stubFn = llvm::Function::Create(hotFnTy, llvm::GlobalValue::ExternalLinkage, stubSym, &llvmMod);
+    } else {
+      stubFn->deleteBody();
+    }
+    stubFn->setLinkage(llvm::GlobalValue::ExternalLinkage);
+    markExportedGv(stubFn, dllExportWin);
+    stampStrictFnAttrs(*stubFn, targetCpu, targetFeatures);
+    stubFn->addFnAttr(llvm::Attribute::NoInline);
+    if (!isWasm32) stubFn->setAlignment(llvm::Align(32));
+
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", stubFn);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *slotPtr = b.CreateInBoundsGEP(
+        tableArrTy, tableGv,
+        {llvm::ConstantInt::get(idxTy, 0), llvm::ConstantInt::get(idxTy, slotIdx)});
+    llvm::LoadInst *fnPtr = b.CreateAlignedLoad(ptrTy, slotPtr, ptrAlign);
+    if (useAtomicOrdering) fnPtr->setAtomic(llvm::AtomicOrdering::Acquire);
+    auto *call = b.CreateCall(hotFnTy, fnPtr,
+                              {stubFn->getArg(0), stubFn->getArg(1), stubFn->getArg(2),
+                               stubFn->getArg(3), stubFn->getArg(4)});
+    call->setTailCall(true);
+    b.CreateRet(call);
+  }
+
+  return true;
+}
+
+void internalizeForReleaseLto(const HirProgram &prog, const AotEmitOptions &opts,
+                              bool hasMixedTier, bool isPartialEmit,
+                              const std::set<uint32_t> &escapedFnIndices,
+                              llvm::Module &llvmMod, LoopSimdPipelineReport &report) {
+  if (opts.aotProfile != AotProfile::ReleaseLto || isPartialEmit) return;
+
+  std::set<uint32_t> keepExternalIdx;
+  for (const auto &[expName, targetId] : prog.exports) {
+    (void)expName;
+    auto fit = prog.fnIndexById.find(targetId);
+    if (fit != prog.fnIndexById.end()) keepExternalIdx.insert(static_cast<uint32_t>(fit->second));
+  }
+  for (const auto &initId : prog.initOrder) {
+    auto fit = prog.fnIndexById.find(initId);
+    if (fit != prog.fnIndexById.end() && !prog.functions[fit->second].body.empty()) {
+      keepExternalIdx.insert(static_cast<uint32_t>(fit->second));
+    }
+  }
+  for (uint32_t esc : escapedFnIndices) keepExternalIdx.insert(esc);
+  for (size_t i = 0; i < prog.functions.size(); ++i) {
+    const auto &hf = prog.functions[i];
+    if (hf.kind == "ecs_system" || hf.ecsSystem.has_value() || hasMixedTier) {
+      keepExternalIdx.insert(static_cast<uint32_t>(i));
+    }
+  }
+
+  const std::string fnSymPrefix =
+      opts.staticModulePrefix.empty() ? std::string("tsfg_hot_fn_") : (opts.staticModulePrefix + "fn_");
+  for (size_t i = 0; i < prog.functions.size(); ++i) {
+    uint32_t fidx = static_cast<uint32_t>(i);
+    if (keepExternalIdx.count(fidx)) continue;
+    std::string sym = fnSymPrefix + std::to_string(i);
+    if (auto *f = llvmMod.getFunction(sym); f && !f->isDeclaration()) {
+      f->setLinkage(llvm::GlobalValue::InternalLinkage);
+      f->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
+      report.internalizedFns++;
+    }
+    std::string ubSym = "__tsfg_ub_" + sym;
+    if (auto *uf = llvmMod.getFunction(ubSym); uf && !uf->isDeclaration() && !uf->hasLocalLinkage()) {
+      uf->setLinkage(llvm::GlobalValue::InternalLinkage);
+      uf->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
+      report.internalizedFns++;
+    }
+  }
+}
+
+void runPostSroaModuleInliner(llvm::Module &llvmMod,
+                              llvm::FunctionAnalysisManager &fam,
+                              llvm::FunctionPassManager &preInlineFpm,
+                              const AotEmitOptions &opts,
+                              LoopSimdPipelineReport &report) {
+  if (opts.aotProfile == AotProfile::DevHotreload || opts.optLevel < 2) return;
+
+  llvm::InlineParams params = llvm::getInlineParams(/*OptLevel=*/3, /*SizeOptLevel=*/0);
+  params.DefaultThreshold = 3500;
+  params.HintThreshold = 4500;
+  constexpr unsigned maxRounds = 6u;
+  constexpr size_t kMaxCallerInsts = 4096u;
+  constexpr unsigned kMaxInlinesPerCallerRound = 32u;
+
+  auto getAC = [&](llvm::Function &f) -> llvm::AssumptionCache & {
+    return fam.getResult<llvm::AssumptionAnalysis>(f);
+  };
+  auto getTLI = [&](llvm::Function &f) -> const llvm::TargetLibraryInfo & {
+    return fam.getResult<llvm::TargetLibraryAnalysis>(f);
+  };
+
+  const std::string staticBootSym = opts.staticModulePrefix.empty() ? "" : (opts.staticModulePrefix + "bootstrap");
+  const std::string staticGetFnSym = opts.staticModulePrefix.empty() ? "" : (opts.staticModulePrefix + "get_fn");
+
+  for (unsigned round = 0; round < maxRounds; ++round) {
+    bool roundChanged = false;
+
+    llvm::SmallVector<std::pair<unsigned, llvm::Function *>, 32> order;
+    for (auto &f : llvmMod) {
+      if (f.isDeclaration() || f.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+      if (f.getName() == "tsfg_aot_bootstrap" || f.getName() == "tsfg_hot_module_get_fn" ||
+          (!staticBootSym.empty() && (f.getName() == staticBootSym || f.getName() == staticGetFnSym))) {
+        continue;
+      }
+      unsigned outDirectCalls = 0;
+      for (auto &bb : f) {
+        for (auto &inst : bb) {
+          if (auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+            if (auto *callee = cb->getCalledFunction(); callee && !callee->isDeclaration()) {
+              outDirectCalls++;
+            }
+          }
+        }
+      }
+      order.push_back({outDirectCalls, &f});
+    }
+    std::stable_sort(order.begin(), order.end(),
+                     [](const auto &a, const auto &b) { return a.first < b.first; });
+
+    for (auto &[_, callerPtr] : order) {
+      llvm::Function &caller = *callerPtr;
+      if (countFnInstructions(caller) > kMaxCallerInsts) continue;
+
+      llvm::SmallVector<llvm::WeakTrackingVH, 16> candidateSites;
+      for (auto &bb : caller) {
+        for (auto &inst : bb) {
+          auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst);
+          if (!cb || cb->isNoInline()) continue;
+          llvm::Function *callee = cb->getCalledFunction();
+          if (!callee || callee->isDeclaration() || callee == &caller) continue;
+          if (callee->hasFnAttribute(llvm::Attribute::NoInline) ||
+              callee->hasFnAttribute(llvm::Attribute::OptimizeNone)) {
+            continue;
+          }
+          if (!targetFeaturesCompatible(caller, *callee)) continue;
+          candidateSites.push_back(llvm::WeakTrackingVH(cb));
+        }
+      }
+
+      bool callerChanged = false;
+      unsigned inlinedInCaller = 0;
+      for (auto &vh : candidateSites) {
+        if (inlinedInCaller >= kMaxInlinesPerCallerRound) break;
+        if (countFnInstructions(caller) > kMaxCallerInsts) break;
+        auto *cb = llvm::dyn_cast_or_null<llvm::CallBase>(static_cast<llvm::Value *>(vh));
+        if (!cb || cb->getFunction() != &caller) continue;
+        llvm::Function *callee = cb->getCalledFunction();
+        if (!callee || callee->isDeclaration() || callee == &caller) continue;
+        if (callee->hasFnAttribute(llvm::Attribute::NoInline) ||
+            callee->hasFnAttribute(llvm::Attribute::OptimizeNone)) {
+          continue;
+        }
+        if (!llvm::isInlineViable(*callee).isSuccess()) continue;
+
+        auto &calleeTTI = fam.getResult<llvm::TargetIRAnalysis>(*callee);
+        llvm::InlineCost ic = llvm::getInlineCost(*cb, callee, params, calleeTTI, getAC, getTLI);
+        if (ic.isNever() || (!ic.isAlways() && !static_cast<bool>(ic))) continue;
+
+        llvm::InlineFunctionInfo ifi(getAC);
+        llvm::InlineResult ir = llvm::InlineFunction(
+            *cb, ifi, /*MergeAttributes=*/false, /*CalleeAAR=*/nullptr, /*InsertLifetime=*/false);
+        if (ir.isSuccess()) {
+          report.postSroaInlinedCalls++;
+          inlinedInCaller++;
+          callerChanged = true;
+          roundChanged = true;
+        }
+      }
+
+      if (callerChanged) {
+        clearFastMathFlagsInFn(caller);
+        fam.invalidate(caller, llvm::PreservedAnalyses::none());
+        preInlineFpm.run(caller, fam);
+        clearFastMathFlagsInFn(caller);
+      }
+    }
+
+    if (!roundChanged) break;
+  }
+}
+
+void eliminateDeadInternalFns(llvm::Module &llvmMod, LoopSimdPipelineReport &report) {
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    llvm::SmallVector<llvm::Function *, 16> deadFns;
+    for (auto &f : llvmMod) {
+      if (f.isDeclaration()) continue;
+      if (!f.hasInternalLinkage() && !f.hasPrivateLinkage()) continue;
+      f.removeDeadConstantUsers();
+      if (f.use_empty()) deadFns.push_back(&f);
+    }
+    for (llvm::Function *f : deadFns) {
+      f->eraseFromParent();
+      report.eliminatedDeadFns++;
+      changed = true;
+    }
+  }
+}
+
+llvm::json::Object buildPatchRedirectMetaJson(const PatchRedirectPlan &plan,
+                                              const std::string &staticPrefix) {
+  const bool isStaticMod = !staticPrefix.empty();
+  llvm::json::Array entries;
+  entries.reserve(plan.slots.size());
+  for (const auto &s : plan.slots) {
+    entries.push_back(llvm::json::Object{
+        {"slot", static_cast<int64_t>(s.slot)},
+        {"fnId", static_cast<int64_t>(s.fnIdx)},
+        {"paramCount", static_cast<int64_t>(s.paramCount)},
+        {"sigHashHex", s.sigHashHex},
+        {"fnName", s.fnName},
+        {"origSym", s.origFnSym},
+        {"stubSym", s.stubSym},
+        {"isSystem", s.isSystem},
+    });
+  }
+  const std::string tableSym =
+      plan.enabled ? (isStaticMod ? (staticPrefix + "patch_table") : std::string("tsfg_patch_redirect_table")) : std::string("");
+  const std::string descriptorsSym =
+      plan.enabled ? (isStaticMod ? (staticPrefix + "redirect_descriptors") : std::string("tsfg_patch_redirect_descriptors")) : std::string("");
+  llvm::json::Object obj{
+      {"enabled", plan.enabled},
+      {"alignment", 64},
+      {"tableSym", tableSym},
+      {"descriptorsSym", descriptorsSym},
+      {"len", static_cast<int64_t>(plan.slots.size())},
+      {"entries", std::move(entries)},
+  };
+  if (isStaticMod) {
+    obj["tablePtrSym"] = staticPrefix + "redirect_table_ptr";
+    obj["tableLenSym"] = staticPrefix + "redirect_table_len";
+    obj["descriptorsPtrSym"] = staticPrefix + "redirect_descriptors_ptr";
+  }
+  return obj;
+}
+
+} // namespace tsfg::unified::aot
