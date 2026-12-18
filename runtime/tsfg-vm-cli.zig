@@ -100,7 +100,7 @@ fn parseVmArgToken(rt: *rt_mod.R06Runtime, tok: []const u8) !vm.TypedVal {
 fn appendFusionBreakdownJson(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, h: bc.predecode.FusionHistogram) !void {
     try out.print(
         allocator,
-        "{{\"addI32Imm\":{d},\"subMulI32Imm\":{d},\"localArithMov\":{d},\"brIfCmp\":{d},\"fuelBrIfCmp\":{d},\"forIncLtBackedge\":{d},\"spanGetConst\":{d},\"spanGetAdd\":{d},\"fieldGetIcArith\":{d},\"fieldIncIc\":{d},\"ecsColGetArith\":{d}}}",
+        "{{\"addI32Imm\":{d},\"subMulI32Imm\":{d},\"localArithMov\":{d},\"brIfCmp\":{d},\"fuelBrIfCmp\":{d},\"forIncLtBackedge\":{d},\"spanGetConst\":{d},\"spanGetAdd\":{d},\"fieldGetIcArith\":{d},\"fieldIncIc\":{d},\"ecsColGetArith\":{d},\"arith2\":{d}}}",
         .{
             h.add_i32_imm,
             h.sub_mul_i32_imm,
@@ -113,6 +113,7 @@ fn appendFusionBreakdownJson(out: *std.ArrayListUnmanaged(u8), allocator: std.me
             h.field_get_ic_arith,
             h.field_inc_ic,
             h.ecs_col_get_arith,
+            h.arith2,
         },
     );
 }

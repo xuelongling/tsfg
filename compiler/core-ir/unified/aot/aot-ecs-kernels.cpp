@@ -60,11 +60,31 @@ bool isFloatTypeName(llvm::StringRef ty) {
   return ty == "f32" || ty == "f64" || ty == "number";
 }
 
-void stampStrictIsaAttrs(llvm::Function &f, const char *cpu, const char *features, bool optNone) {
+void stampStrictIsaAttrs(llvm::Function &f, const char *cpu, const char *features, bool optNone,
+                         bool isFastMath = false, bool enableFmaFeature = false) {
   f.addFnAttr("target-cpu", cpu);
-  f.addFnAttr("target-features", features);
+  std::string featStr(features ? features : "");
+  if (isFastMath && enableFmaFeature) {
+    std::string cleaned;
+    llvm::SmallVector<llvm::StringRef, 16> parts;
+    llvm::StringRef(featStr).split(parts, ',', -1, false);
+    for (auto p : parts) {
+      if (p == "-fma") continue;
+      if (!cleaned.empty()) cleaned += ",";
+      cleaned += p.str();
+    }
+    if (!cleaned.empty()) cleaned += ",";
+    cleaned += "+fma";
+    featStr = std::move(cleaned);
+  }
+  f.addFnAttr("target-features", featStr);
   f.addFnAttr("no-trapping-math", "true");
-  f.addFnAttr("fp-contract", "off");
+  if (isFastMath) {
+    f.addFnAttr("fp-contract", "fast");
+    f.addFnAttr("tsfg-fast-math", "true");
+  } else {
+    f.addFnAttr("fp-contract", "off");
+  }
   if (optNone) {
     f.addFnAttr(llvm::Attribute::OptimizeNone);
     f.addFnAttr(llvm::Attribute::NoInline);
@@ -89,6 +109,7 @@ struct EcsSoaLowerCtx {
   llvm::Value *curRowIdx = nullptr;
   bool isWasm32 = false;
   bool canTrap = false;
+  bool isFastMath = false;
 
   std::map<std::string, size_t> iterVarToAccessIdx;
   std::map<std::pair<size_t, std::string>, size_t> fieldToColIdx;
@@ -103,7 +124,7 @@ struct EcsSoaLowerCtx {
   }
 
   llvm::Value *canonicalizeNan(llvm::Value *v) {
-    if (!v || !v->getType()->isFloatingPointTy()) return v;
+    if (isFastMath || !v || !v->getType()->isFloatingPointTy()) return v;
     llvm::Value *isNan = ir.CreateFCmpUNO(v, v);
     if (v->getType()->isFloatTy()) {
       llvm::Value *bits = ir.CreateBitCast(v, ir.getInt32Ty());
@@ -130,6 +151,7 @@ struct EcsSoaLowerCtx {
       if (v->getType()->getPrimitiveSizeInBits() != dstTy->getPrimitiveSizeInBits()) {
         return nullptr;
       }
+      if (v->getType()->isFloatingPointTy()) v = canonicalizeNan(v);
       if (v->getType() == dstTy) return v;
       return ir.CreateBitCast(v, dstTy);
     }
@@ -213,6 +235,7 @@ struct EcsSoaLowerCtx {
     if (!col.isWrite) return false;
     llvm::Value *casted = convertValue(val, valTy, col.scalarType);
     if (!casted || casted->getType() != col.elemTy) return false;
+    if (casted->getType()->isFloatingPointTy()) casted = canonicalizeNan(casted);
     llvm::Value *gep = ir.CreateInBoundsGEP(col.elemTy, col.arg, rowGepIndex());
     auto *st = ir.CreateAlignedStore(casted, gep, llvm::Align(col.align));
     attachAliasMd(st, col);
@@ -326,7 +349,7 @@ struct EcsSoaLowerCtx {
       if (!lowerExpr(e->left.get(), lv, lTy)) return false;
       if (e->op == "+") { valOut = lv; tyOut = lTy; return true; }
       if (e->op == "-") {
-        valOut = lv->getType()->isFloatingPointTy() ? canonicalizeNan(ir.CreateFNeg(lv))
+        valOut = lv->getType()->isFloatingPointTy() ? ir.CreateFNeg(lv)
                                                     : ir.CreateNeg(lv);
         tyOut = lTy;
         return true;
@@ -410,10 +433,10 @@ struct EcsSoaLowerCtx {
     llvm::Value *r = convertValue(rv, rTy, opTy);
     if (!l || !r || l->getType() != r->getType()) return false;
     if (l->getType()->isFloatingPointTy()) {
-      if (op == "+") { out = canonicalizeNan(ir.CreateFAdd(l, r)); return true; }
-      if (op == "-") { out = canonicalizeNan(ir.CreateFSub(l, r)); return true; }
-      if (op == "*") { out = canonicalizeNan(ir.CreateFMul(l, r)); return true; }
-      if (op == "/") { out = canonicalizeNan(ir.CreateFDiv(l, r)); return true; }
+      if (op == "+") { out = ir.CreateFAdd(l, r); return true; }
+      if (op == "-") { out = ir.CreateFSub(l, r); return true; }
+      if (op == "*") { out = ir.CreateFMul(l, r); return true; }
+      if (op == "/") { out = ir.CreateFDiv(l, r); return true; }
       if (op == "<") { out = ir.CreateZExt(ir.CreateFCmpOLT(l, r), ir.getInt8Ty()); return true; }
       if (op == "<=") { out = ir.CreateZExt(ir.CreateFCmpOLE(l, r), ir.getInt8Ty()); return true; }
       if (op == ">") { out = ir.CreateZExt(ir.CreateFCmpOGT(l, r), ir.getInt8Ty()); return true; }
@@ -621,7 +644,16 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     auto *rowPhi = ir.CreatePHI(ir.getInt32Ty(), 2, "row");
     rowPhi->addIncoming(ir.getInt32(0), prehdrBB);
 
-    EcsSoaLowerCtx lctx{ctx, ir, primaryFn, trapBB, rowPhi, isWasm32, false, {}, {}, {}, {}, {}, {}};
+    const bool fnFastMath = fn.isFastMath();
+    llvm::FastMathFlags ecsFmf;
+    if (fnFastMath) {
+      ecsFmf.setAllowContract(true);
+      ecsFmf.setAllowReassoc(true);
+      ecsFmf.setNoNaNs(true);
+      ecsFmf.setNoSignedZeros(true);
+      ir.setFastMathFlags(ecsFmf);
+    }
+    EcsSoaLowerCtx lctx{ctx, ir, primaryFn, trapBB, rowPhi, isWasm32, false, fnFastMath, {}, {}, {}, {}, {}, {}};
     for (size_t ai = 0; ai < queryLoop->iterVars.size(); ++ai) {
       lctx.iterVarToAccessIdx[queryLoop->iterVars[ai]] = ai;
     }
@@ -675,7 +707,7 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       // Single-ISA +simd128,-relaxed-simd kernel on wasm32 — no x86 _v2/_avx2 CPUID dispatch!
       std::string wasmFeatures(kIsaFeaturesWasm32);
       if (opts.wasmAtomics) wasmFeatures += ",+atomics";
-      stampStrictIsaAttrs(*primaryFn, kIsaCpuWasm32, wasmFeatures.c_str(), isO0);
+      stampStrictIsaAttrs(*primaryFn, kIsaCpuWasm32, wasmFeatures.c_str(), isO0, fnFastMath, false);
       EcsSoaKernelMeta meta;
       meta.systemName = fn.name;
       meta.functionId = fn.id;
@@ -686,8 +718,8 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       meta.canTrap = lctx.canTrap;
       outKernels.push_back(std::move(meta));
     } else if (isAArch64) {
-      // Single-ISA 128-bit NEON (+neon, strict no-FMA) kernel on aarch64 — zero x86 CPUID dispatch!
-      stampStrictIsaAttrs(*primaryFn, kIsaCpuAArch64, kIsaFeaturesAArch64, isO0);
+      // Single-ISA 128-bit NEON (+neon, strict no-FMA unless @fast_math) kernel on aarch64!
+      stampStrictIsaAttrs(*primaryFn, kIsaCpuAArch64, kIsaFeaturesAArch64, isO0, fnFastMath, false);
       EcsSoaKernelMeta meta;
       meta.systemName = fn.name;
       meta.functionId = fn.id;
@@ -708,8 +740,8 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       llvm::SmallVector<llvm::ReturnInst *, 4> clonedRets;
       llvm::CloneFunctionInto(avx2Fn, primaryFn, vmap, llvm::CloneFunctionChangeType::LocalChangesOnly, clonedRets);
 
-      stampStrictIsaAttrs(*primaryFn, kIsaCpuBaseline, kIsaFeaturesV2, isO0);
-      stampStrictIsaAttrs(*avx2Fn, kIsaCpuBaseline, kIsaFeaturesAvx2, isO0);
+      stampStrictIsaAttrs(*primaryFn, kIsaCpuBaseline, kIsaFeaturesV2, isO0, fnFastMath, false);
+      stampStrictIsaAttrs(*avx2Fn, kIsaCpuAvx2, kIsaFeaturesAvx2, isO0, fnFastMath, true);
 
       EcsSoaKernelMeta meta;
       meta.systemName = fn.name;

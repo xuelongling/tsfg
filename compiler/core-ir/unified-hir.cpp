@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+#include <set>
 #include "unified-hir.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/SmallString.h"
@@ -545,6 +546,7 @@ bool parseHirProgramJson(llvm::StringRef jsonText, HirProgram &out, std::string 
           hf.gpuKernel = std::move(gk);
         }
         hf.body = parseStmtList(fo->getArray("body"));
+        promoteLeadingFastMathSentinel(hf);
         hf.span = parseSpan(fo->getObject("span"));
         out.functions.push_back(std::move(hf));
       }
@@ -778,6 +780,170 @@ std::string stripNullish(llvm::StringRef t) {
 bool isValueType(llvm::StringRef t, const HirProgram &prog) {
   if (const auto *td = prog.findType(t)) {
     return td->kind == "value" || td->kind == "component";
+  }
+  return false;
+}
+
+namespace {
+bool constructorAliasesThisExpr(const HirExpr *e, bool allowDirectPropRecv) {
+  if (!e) return false;
+  if (e->kind == "this") return !allowDirectPropRecv;
+  if (e->kind == "prop_get") return constructorAliasesThisExpr(e->receiver.get(), true);
+  if (e->kind == "prop_set") {
+    if (constructorAliasesThisExpr(e->receiver.get(), true)) return true;
+    return constructorAliasesThisExpr(e->right.get(), false);
+  }
+  if (e->kind == "assign" && e->left && e->left->kind == "prop_get") {
+    if (constructorAliasesThisExpr(e->left->receiver.get(), true)) return true;
+    return constructorAliasesThisExpr(e->right.get(), false);
+  }
+  if (constructorAliasesThisExpr(e->left.get(), false)) return true;
+  if (constructorAliasesThisExpr(e->right.get(), false)) return true;
+  if (constructorAliasesThisExpr(e->cond.get(), false)) return true;
+  if (constructorAliasesThisExpr(e->thenExpr.get(), false)) return true;
+  if (constructorAliasesThisExpr(e->elseExpr.get(), false)) return true;
+  if (constructorAliasesThisExpr(e->receiver.get(), false)) return true;
+  for (const auto &a : e->args) if (constructorAliasesThisExpr(a.get(), false)) return true;
+  for (const auto &p : e->props) if (constructorAliasesThisExpr(p.value.get(), false)) return true;
+  return false;
+}
+
+bool constructorAliasesThisStmts(const std::vector<HirStmt> &stmts);
+bool constructorAliasesThisStmt(const HirStmt &s) {
+  if (constructorAliasesThisExpr(s.expr.get(), false)) return true;
+  if (constructorAliasesThisExpr(s.cond.get(), false)) return true;
+  if (constructorAliasesThisExpr(s.update.get(), false)) return true;
+  if (s.init && constructorAliasesThisStmt(*s.init)) return true;
+  if (constructorAliasesThisStmts(s.thenStmts)) return true;
+  if (constructorAliasesThisStmts(s.elseStmts)) return true;
+  if (constructorAliasesThisStmts(s.body)) return true;
+  for (const auto &c : s.cases) {
+    if (constructorAliasesThisExpr(c.test.get(), false)) return true;
+    if (constructorAliasesThisStmts(c.body)) return true;
+  }
+  if (constructorAliasesThisStmts(s.catchBody)) return true;
+  if (constructorAliasesThisStmts(s.finallyBody)) return true;
+  return false;
+}
+bool constructorAliasesThisStmts(const std::vector<HirStmt> &stmts) {
+  for (const auto &s : stmts) if (constructorAliasesThisStmt(s)) return true;
+  return false;
+}
+
+bool typeMatchesWatchedValueSet(llvm::StringRef rawTy, const std::set<std::string> &watched, const HirProgram &prog) {
+  std::string s = stripNullish(rawTy);
+  llvm::StringRef t = llvm::StringRef(s).trim();
+  if (t.empty() || t == "any" || t == "unknown") return true;
+  int depth = 0;
+  size_t start = 0;
+  for (size_t i = 0; i <= t.size(); ++i) {
+    if (i < t.size()) {
+      char c = t[i];
+      if (c == '<' || c == '(' || c == '[') depth++;
+      else if (c == '>' || c == ')' || c == ']') depth--;
+      else if (c == '|' && depth == 0) {
+        auto arm = t.slice(start, i).trim();
+        if (arm == "any" || arm == "unknown") return true;
+        if (const auto *td = prog.findType(arm)) {
+          if (watched.count(td->id)) return true;
+        }
+        start = i + 1;
+      }
+    } else {
+      auto arm = t.slice(start, i).trim();
+      if (arm == "any" || arm == "unknown") return true;
+      if (const auto *td = prog.findType(arm)) {
+        if (watched.count(td->id)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool exprMutatesWatchedValue(const HirExpr *e, const std::set<std::string> &watched,
+                             const HirProgram &prog, bool allowCtorThisInit) {
+  if (!e) return false;
+  const HirExpr *mutProp = nullptr;
+  if (e->kind == "prop_set") {
+    mutProp = e;
+  } else if ((e->kind == "assign" || e->kind == "update" ||
+              (e->kind == "unary" && (e->op == "++" || e->op == "--"))) &&
+             e->left && (e->left->kind == "prop_get" || e->left->kind == "opt_prop")) {
+    mutProp = e->left.get();
+  }
+  if (mutProp) {
+    bool isSafeCtorInit = allowCtorThisInit && mutProp->receiver && mutProp->receiver->kind == "this";
+    if (!isSafeCtorInit) {
+      if (!mutProp->ownerType.empty() && typeMatchesWatchedValueSet(mutProp->ownerType, watched, prog)) return true;
+      if (mutProp->receiver && typeMatchesWatchedValueSet(mutProp->receiver->type, watched, prog)) return true;
+      if (mutProp->ownerType.empty() && (!mutProp->receiver || mutProp->receiver->type.empty())) return true;
+    }
+  }
+  if (exprMutatesWatchedValue(e->left.get(), watched, prog, allowCtorThisInit)) return true;
+  if (exprMutatesWatchedValue(e->right.get(), watched, prog, allowCtorThisInit)) return true;
+  if (exprMutatesWatchedValue(e->cond.get(), watched, prog, allowCtorThisInit)) return true;
+  if (exprMutatesWatchedValue(e->thenExpr.get(), watched, prog, allowCtorThisInit)) return true;
+  if (exprMutatesWatchedValue(e->elseExpr.get(), watched, prog, allowCtorThisInit)) return true;
+  if (exprMutatesWatchedValue(e->receiver.get(), watched, prog, allowCtorThisInit)) return true;
+  for (const auto &a : e->args) if (exprMutatesWatchedValue(a.get(), watched, prog, allowCtorThisInit)) return true;
+  for (const auto &p : e->props) if (exprMutatesWatchedValue(p.value.get(), watched, prog, allowCtorThisInit)) return true;
+  return false;
+}
+
+bool stmtsMutateWatchedValue(const std::vector<HirStmt> &stmts, const std::set<std::string> &watched,
+                             const HirProgram &prog, bool allowCtorThisInit);
+bool stmtMutatesWatchedValue(const HirStmt &s, const std::set<std::string> &watched,
+                             const HirProgram &prog, bool allowCtorThisInit) {
+  if (exprMutatesWatchedValue(s.expr.get(), watched, prog, allowCtorThisInit)) return true;
+  if (exprMutatesWatchedValue(s.cond.get(), watched, prog, allowCtorThisInit)) return true;
+  if (exprMutatesWatchedValue(s.update.get(), watched, prog, allowCtorThisInit)) return true;
+  if (s.init && stmtMutatesWatchedValue(*s.init, watched, prog, allowCtorThisInit)) return true;
+  if (stmtsMutateWatchedValue(s.thenStmts, watched, prog, allowCtorThisInit)) return true;
+  if (stmtsMutateWatchedValue(s.elseStmts, watched, prog, allowCtorThisInit)) return true;
+  if (stmtsMutateWatchedValue(s.body, watched, prog, allowCtorThisInit)) return true;
+  for (const auto &c : s.cases) {
+    if (exprMutatesWatchedValue(c.test.get(), watched, prog, allowCtorThisInit)) return true;
+    if (stmtsMutateWatchedValue(c.body, watched, prog, allowCtorThisInit)) return true;
+  }
+  if (stmtsMutateWatchedValue(s.catchBody, watched, prog, allowCtorThisInit)) return true;
+  if (stmtsMutateWatchedValue(s.finallyBody, watched, prog, allowCtorThisInit)) return true;
+  return false;
+}
+bool stmtsMutateWatchedValue(const std::vector<HirStmt> &stmts, const std::set<std::string> &watched,
+                             const HirProgram &prog, bool allowCtorThisInit) {
+  for (const auto &s : stmts) if (stmtMutatesWatchedValue(s, watched, prog, allowCtorThisInit)) return true;
+  return false;
+}
+
+void collectNestedValueTypes(const HirTypeDecl *td, const HirProgram &prog, std::set<std::string> &out) {
+  if (!td || !out.insert(td->id).second) return;
+  for (const auto &f : td->fields) {
+    std::string ft = stripNullish(f.type);
+    if (const auto *ftd = prog.findType(ft)) {
+      if (ftd->kind == "value" || ftd->kind == "component") {
+        collectNestedValueTypes(ftd, prog, out);
+      }
+    }
+  }
+}
+} // namespace
+
+bool valueTypeNeedsDefensiveClone(llvm::StringRef t, const HirExpr *srcExpr, const HirProgram &prog) {
+  if (!isValueType(t, prog)) return false;
+  if (srcExpr) {
+    if (srcExpr->kind == "new" || srcExpr->kind == "object_lit" || srcExpr->kind == "obj_lit") return false;
+    if ((srcExpr->kind == "call" || srcExpr->kind == "method_call" || srcExpr->kind == "super_method") &&
+        !llvm::StringRef(srcExpr->target).starts_with("extern:")) {
+      return false;
+    }
+  }
+  const auto *td = prog.findType(t);
+  if (!td) return false;
+  std::set<std::string> watched;
+  collectNestedValueTypes(td, prog, watched);
+  for (const auto &fn : prog.functions) {
+    bool allowCtorThis = (fn.kind == "constructor") && !constructorAliasesThisStmts(fn.body);
+    if (stmtsMutateWatchedValue(fn.body, watched, prog, allowCtorThis)) return true;
   }
   return false;
 }

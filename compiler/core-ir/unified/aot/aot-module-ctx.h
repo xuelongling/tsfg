@@ -21,6 +21,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -38,6 +39,7 @@ bool isArrayLikeTypeAot(llvm::StringRef t);
 bool isStaticPureArrayAot(llvm::StringRef t);
 bool mayContainArrayAot(llvm::StringRef t);
 bool mayBeNullishAot(llvm::StringRef t);
+bool mayHoldGcPtrTypeAot(llvm::StringRef t);
 std::string unwrapArrayElemTypeAot(llvm::StringRef rawType);
 inline uint32_t packedArrayKindForElemTypeAot(llvm::StringRef elemTy) {
   auto t = elemTy.trim();
@@ -57,6 +59,15 @@ inline uint32_t packedArrayKindForElemTypeAot(llvm::StringRef elemTy) {
 uint16_t parseFnSigParamCountAot(llvm::StringRef sig, uint16_t fallback);
 uint16_t resolveCallbackArityAot(const HirExpr *cbExpr, const HirProgram &prog,
                                  uint16_t defaultArity, uint16_t maxArity);
+
+struct CompactClassLayout {
+  uint32_t numScalars = 0;
+  uint32_t numEdges = 0;
+  std::vector<int32_t> fieldToScalarSlot;
+  std::vector<int32_t> fieldToEdgeSlot;
+  std::vector<uint16_t> fieldFixedTag;
+  std::vector<uint16_t> fieldNullishTag;
+};
 
 struct MlirModuleBuilder {
   const HirProgram &prog;
@@ -90,13 +101,21 @@ struct MlirModuleBuilder {
   std::map<std::string, uint32_t> staticFieldGlobalSlot;
   uint32_t totalGlobals = 0;
   uint32_t safepointCounter = 1;
+  uint32_t nextNoAliasLoopDomId = 1;
   std::vector<bool> fnNeedsEnvParam;
   bool isPartialEmit = false;
   std::vector<bool> emitFnMask;
   std::vector<bool> vmTierFnMask;
   PatchRedirectPlan patchRedirectPlan;
   std::vector<bool> pureScalarNoGcMask;
+  std::vector<bool> noGcTriggerMask;
+  std::map<uint32_t, std::string> ubFnSymByIdx;
   std::set<uint32_t> escapedFnIndices;
+  std::map<std::string, CompactClassLayout> compactClassLayouts;
+  std::map<std::string, std::map<int32_t, std::pair<uint16_t, uint16_t>>> confirmedFieldTags;
+  bool progHasSetDeleteOrClear = false;
+  bool progHasDynamicPropSet = false;
+  bool currentFnFastMath = false;
   std::string error;
 
   MlirModuleBuilder(const HirProgram &p, const AotEmitOptions &o, mlir::MLIRContext &c);
@@ -117,6 +136,25 @@ struct MlirModuleBuilder {
   bool isPureScalarNoGcFn(uint32_t idx) const {
     return idx < pureScalarNoGcMask.size() && pureScalarNoGcMask[idx];
   }
+  bool isNoGcTriggerFn(uint32_t idx) const {
+    return (idx < noGcTriggerMask.size() && noGcTriggerMask[idx]) || isPureScalarNoGcFn(idx);
+  }
+  bool useLinuxX64FastIntrinsics() const {
+    return !isWasm32 && !isAArch64 && !isWin64 && !isMachO && !useSret &&
+           opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload;
+  }
+  bool canUseUnboxedAbi(uint32_t idx) const;
+  std::string getUnboxedSym(uint32_t idx) const;
+  bool isConfirmedNonGcField(llvm::StringRef ownerType, int32_t fieldIndex, llvm::StringRef fieldName) const;
+  bool isConfirmedManagedRefField(llvm::StringRef ownerType, int32_t fieldIndex, llvm::StringRef fieldName) const;
+  bool isConfirmedValidFieldSlot(llvm::StringRef ownerType, int32_t fieldIndex,
+                                 llvm::StringRef fieldName, int32_t &exactTotalFieldsOut) const;
+  void computeWholeProgramTier5Facts(bool hasMixedTier);
+  const CompactClassLayout *findCompactClassLayout(llvm::StringRef ownerType) const;
+  bool isPureScalarZeroEdgesType(const HirTypeDecl *td) const;
+  bool resolveConfirmedFieldStaticTags(llvm::StringRef ownerType, int32_t fieldIndex,
+                                       llvm::StringRef fieldName, uint16_t &fixedTagOut,
+                                       uint16_t &nullishTagOut) const;
   void emitVmTierCrossStub(uint32_t fnIdx);
 
   mlir::LLVM::LLVMFuncOp declareExtern(llvm::StringRef name, mlir::Type retTy,
@@ -128,6 +166,7 @@ struct MlirModuleBuilder {
   std::pair<std::string, uint32_t> internUtf8Global(llvm::StringRef text);
 
   mlir::Value cI1(bool v) { return mlir::arith::ConstantIntOp::create(b, loc, v ? 1 : 0, 1); }
+  mlir::Value cI8(int64_t v) { return mlir::arith::ConstantIntOp::create(b, loc, v, 8); }
   mlir::Value cI16(int64_t v) { return mlir::arith::ConstantIntOp::create(b, loc, v, 16); }
   mlir::Value cI32(int64_t v) { return mlir::arith::ConstantIntOp::create(b, loc, v, 32); }
   mlir::Value cI64(int64_t v) { return mlir::arith::ConstantIntOp::create(b, loc, v, 64); }
@@ -184,23 +223,28 @@ struct FnLowerer {
   uint32_t fnIdx = 0;
   mlir::func::FuncOp funcOp;
   mlir::Block *entryBlk = nullptr;
+  mlir::Block *normalExitBlk = nullptr;
   mlir::Block *exitBlk = nullptr;
   mlir::Block *trapExitBlk = nullptr;
+  bool buildingUnboxedBody = false;
+  bool suppressDebugLocStores = false;
+  bool emittedAnySafepoint = false;
+  bool noGcFastFrameActive = false;
 
   mlir::Value engArg;
   mlir::Value envArg;        // ptr (TsfgRt)
   mlir::Value outValPtr;     // ptr to TsfgVal (TsfgRt)
   mlir::Value curLineAlloca; // ptr to i32 (1-based source line for trap diagnostics)
   mlir::Value curColAlloca;  // ptr to i32 (1-based source column for trap diagnostics)
-  LocalSlot envArgLocal;     // GC-rooted frame_mem slot 0 (TsfgRt)
-  LocalSlot ownEnvLocal;     // GC-rooted frame_mem slot 1 (TsfgRt)
+  LocalSlot envArgLocal;     // GC-rooted frame_mem slot (when expectsEnv || fn.needsEnv)
+  LocalSlot ownEnvLocal;     // GC-rooted frame_mem slot (when fn.needsEnv)
   mlir::Value shadowFramePtr;
   mlir::Value frameMemPtr;
   mlir::Operation *frameMemAnchor = nullptr;
-  mlir::Value argArrayBuf;    // GC-rooted frame_mem slots 2..(2+argBufCapacity-1)
-  mlir::Value callEnvScratch; // GC-rooted frame_mem slot (2+argBufCapacity)
-  mlir::Value tmpValBuf;      // GC-rooted frame_mem slot (2+argBufCapacity+1)
-  mlir::Value tmpValBuf2;     // GC-rooted frame_mem slot (2+argBufCapacity+2)
+  mlir::Value argArrayBuf;    // GC-rooted frame_mem slots for call args
+  mlir::Value callEnvScratch; // GC-rooted frame_mem slot for call env
+  mlir::Value tmpValBuf;      // GC-rooted frame_mem slot
+  mlir::Value tmpValBuf2;     // GC-rooted frame_mem slot
 
   uint32_t argBufCapacity = 16;
   uint32_t frameSlotCount = 0;
@@ -251,6 +295,9 @@ struct FnLowerer {
   uint32_t countExprsInExpr(const HirExpr *e) const;
   uint32_t countExprsInStmt(const HirStmt &s) const;
   uint32_t countExprsInStmts(const std::vector<HirStmt> &stmts) const;
+  mlir::Value getOrAllocArgArrayBuf();
+  mlir::Value getOrAllocCallEnvScratch();
+  bool exprCannotTriggerGc(const HirExpr *e) const;
 
   mlir::Block *createBlock();
   bool isTerminated() const;
@@ -270,7 +317,12 @@ struct FnLowerer {
   void setCurrentDebugLoc(const HirSpan &sp);
   void emitSafepoint();
   void emitFuelCheck(int32_t eventKind);
+  void emitCheckTrapOnly();
   void emitCheckTrapOrExc();
+  void emitCheckCallStatus(mlir::Value status32);
+  void emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
+                                llvm::StringRef ownerType, llvm::StringRef fieldName,
+                                llvm::StringRef valType, BoxedVal v);
   void emitSetTrap(int32_t code);
   void emitSpanReleases();
 
@@ -363,7 +415,13 @@ struct FnLowerer {
   void recordLocalBinding(const std::string &name, const std::string &type,
                           bool isConst, bool isCaptured, const HirExpr *initExpr);
   const LocalBindingInfo *lookupBinding(const std::string &name) const;
-  const ElidedViewCtx *findElidedViewAccess(const HirExpr *recvExpr, const HirExpr *idxExpr) const;
+  const ElidedViewCtx *findElidedViewAccess(const HirExpr *recvExpr, const HirExpr *idxExpr,
+                                            int64_t &constOffsetOut) const;
+  const ElidedViewCtx *findElidedViewAccess(const HirExpr *recvExpr, const HirExpr *idxExpr) const {
+    int64_t dummyOff = 0;
+    return findElidedViewAccess(recvExpr, idxExpr, dummyOff);
+  }
+  mlir::Value emitElidedIndexI32(const ElidedViewCtx &ctx, int64_t constOff);
   BoxedVal emitElidedSpanGet(const ElidedViewCtx &ctx, mlir::Value idx32, llvm::StringRef elemTy);
   void emitElidedSpanSet(const ElidedViewCtx &ctx, mlir::Value idx32, BoxedVal v, llvm::StringRef elemTy);
   bool tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::string> loopLabels);

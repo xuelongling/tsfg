@@ -2,6 +2,7 @@
 #include "c-abi/core-ir-context.h"
 #include "c-abi/aot-entry-emit.h"
 #include "unified/aot/aot-loop-simd.h"
+#include "unified/hir-opt-sroa.h"
 #include "unified-bytecode.h"
 #include "unified-mlir-aot.h"
 #include "unified-spirv.h"
@@ -140,7 +141,18 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
   std::set<std::string> vmTierConcreteFns;
   parseEmitFilterDirectives(opts.emit_only_fn_ids, emitOnly, vmTierPrefixes, vmTierConcreteFns);
 
-  const bool hasVmTier = programHasVmTierFunctions(prog, vmTierPrefixes, vmTierConcreteFns);
+  // Run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` on a mutable copy of `prog`
+  // (keeping `prog` intact for `SPIR-V` and respecting hot-reload call boundaries).
+  const bool allowClsInline = !useHotCalls && (optLevel >= 2 || !wantAotObj);
+  HirProgram optProg = cloneHirProgram(prog);
+  {
+    HirSroaOptOptions sroaOpts;
+    sroaOpts.allowClassMethodInlining = allowClsInline;
+    sroaOpts.allowGlobalLoopHoisting = true;
+    (void)runHirValueSroaAndFlatArrayPass(optProg, sroaOpts);
+  }
+
+  const bool hasVmTier = programHasVmTierFunctions(optProg, vmTierPrefixes, vmTierConcreteFns);
   const bool needCompanionBytecode = (wantAotEntry || isStaticModule) && emitOnly.empty() && hasVmTier;
   std::vector<uint8_t> companionBc;
 
@@ -154,7 +166,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     }
     BytecodeEmitResult bcRes;
     std::string bcErr;
-    if (!emitUnifiedBytecode(prog, effects, bcOpts, bcRes, bcErr)) {
+    if (!emitUnifiedBytecode(optProg, effects, bcOpts, bcRes, bcErr)) {
       outRes.errorUtf8 = std::move(bcErr);
       return TSFG_CORE_IR_ERR_EMIT;
     }
@@ -207,7 +219,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
 
       AotEmitResult aotRes;
       std::string aotErr;
-      if (!emitUnifiedMlirOrAotWithContext(prog, effects, aotOpts, mctx, aotRes, aotErr)) {
+      if (!emitUnifiedMlirOrAotWithContext(optProg, effects, aotOpts, mctx, aotRes, aotErr)) {
         outRes.errorUtf8 = std::move(aotErr);
         return TSFG_CORE_IR_ERR_EMIT;
       }
@@ -258,7 +270,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     entryOpts.companionBytecode = std::move(companionBc);
 
     std::string entryErr;
-    if (!cabi::emitNativeAotEntryObj(prog, entryOpts, outRes.aotEntryObj, entryErr)) {
+    if (!cabi::emitNativeAotEntryObj(optProg, entryOpts, outRes.aotEntryObj, entryErr)) {
       outRes.errorUtf8 = std::move(entryErr);
       return TSFG_CORE_IR_ERR_EMIT;
     }

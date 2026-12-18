@@ -32,6 +32,53 @@ comptime {
     _ = core_rt.numeric_ops.tsfg_rt_det_fmod_f32;
 }
 
+comptime {
+    const builtin = @import("builtin");
+    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+        if (@offsetOf(TsfgEngine, "fast_hdr") != 0) @compileError("TsfgEngine.fast_hdr must be at offset 0");
+        if (@sizeOf(c_eng.FastAotHeader) != 256) @compileError("FastAotHeader size must be 256");
+        if (@offsetOf(c_eng.FastAotHeader, "nursery_base_ptr") != 128) @compileError("FastAotHeader.nursery_base_ptr offset drift");
+        if (@offsetOf(c_eng.FastAotHeader, "byte_cursors_ptr_ptr") != 200) @compileError("FastAotHeader.byte_cursors_ptr_ptr offset drift");
+        if (@offsetOf(c_eng.FastAotHeader, "byte_cursors_len_ptr") != 208) @compileError("FastAotHeader.byte_cursors_len_ptr offset drift");
+        if (@sizeOf(gc.GcObject) != 112) @compileError("GcObject size must be 112");
+        if (@offsetOf(gc.GcObject, "approx_bytes") != 72) @compileError("GcObject.approx_bytes offset drift");
+        if (@offsetOf(gc.GcObject, "block_bytes") != 80) @compileError("GcObject.block_bytes offset drift");
+        if (@offsetOf(gc.GcObject, "forward_ptr") != 88) @compileError("GcObject.forward_ptr offset drift");
+        if (@offsetOf(gc.GcObject, "age") != 106) @compileError("GcObject.age offset drift");
+        if (@offsetOf(gc.GcObject, "color") != 107) @compileError("GcObject.color offset drift");
+        if (@offsetOf(gc.GcObject, "alloc_mode") != 109) @compileError("GcObject.alloc_mode offset drift");
+        if (@offsetOf(gc.GcObject, "detached_mask") != 110) @compileError("GcObject.detached_mask offset drift");
+        if (@offsetOf(gc.GcObject, "in_heap_backed_list") != 111) @compileError("GcObject.in_heap_backed_list offset drift");
+        if (@sizeOf(core_rt.binary_codec.ByteCursorSlot) != 32) @compileError("ByteCursorSlot size must be 32");
+        if (@offsetOf(core_rt.binary_codec.ByteCursorSlot, "generation") != 0) @compileError("ByteCursorSlot.generation offset drift");
+        if (@offsetOf(core_rt.binary_codec.ByteCursorSlot, "backing") != 4) @compileError("ByteCursorSlot.backing offset drift");
+        if (@offsetOf(core_rt.binary_codec.ByteCursorSlot, "is_writer") != 5) @compileError("ByteCursorSlot.is_writer offset drift");
+        if (@offsetOf(core_rt.binary_codec.ByteCursorSlot, "offset") != 8) @compileError("ByteCursorSlot.offset offset drift");
+        if (@offsetOf(core_rt.binary_codec.ByteCursorSlot, "scratch_handle") != 16) @compileError("ByteCursorSlot.scratch_handle offset drift");
+        if (@offsetOf(core_rt.binary_codec.ByteCursorSlot, "gc_span") != 24) @compileError("ByteCursorSlot.gc_span offset drift");
+        if (@offsetOf(gc.CAotShadowFrame, "pc_offset") != 8) @compileError("CAotShadowFrame.pc_offset offset drift");
+        if (@offsetOf(gc.CAotShadowFrame, "prev") != 32) @compileError("CAotShadowFrame.prev offset drift");
+        if (@offsetOf(gc.GcObject, "in_remembered_set") != 108) @compileError("GcObject.in_remembered_set offset drift");
+        if (@sizeOf(core_rt.values.ScratchSlotMeta) != 24) @compileError("ScratchSlotMeta size drift");
+        if (@offsetOf(core_rt.values.ScratchSlotMeta, "generation") != 0) @compileError("ScratchSlotMeta.generation offset drift");
+        if (@offsetOf(core_rt.values.ScratchSlotMeta, "byte_offset") != 8) @compileError("ScratchSlotMeta.byte_offset offset drift");
+        if (@offsetOf(core_rt.values.ScratchSlotMeta, "byte_len") != 12) @compileError("ScratchSlotMeta.byte_len offset drift");
+        if (@offsetOf(core_rt.values.ScratchSlotMeta, "len") != 16) @compileError("ScratchSlotMeta.len offset drift");
+        if (@offsetOf(core_rt.values.ScratchSlotMeta, "elem_kind") != 20) @compileError("ScratchSlotMeta.elem_kind offset drift");
+        if (@offsetOf(core_rt.values.ScratchSlotMeta, "is_mut") != 21) @compileError("ScratchSlotMeta.is_mut offset drift");
+        if (@offsetOf(gc.GcObject, "id") != 0) @compileError("GcObject.id offset drift");
+        if (@offsetOf(gc.GcObject, "type_id") != 8) @compileError("GcObject.type_id offset drift");
+        if (@offsetOf(gc.GcObject, "scalars") != 16) @compileError("GcObject.scalars offset drift");
+        if (@offsetOf(gc.GcObject, "edges") != 32) @compileError("GcObject.edges offset drift");
+        if (@offsetOf(gc.GcObject, "bytes") != 48) @compileError("GcObject.bytes offset drift");
+        if (@offsetOf(gc.GcObject, "aux_u64") != 64) @compileError("GcObject.aux_u64 offset drift");
+        if (@offsetOf(gc.GcObject, "aux_u32") != 96) @compileError("GcObject.aux_u32 offset drift");
+        if (@offsetOf(gc.GcObject, "aux_u32_2") != 100) @compileError("GcObject.aux_u32_2 offset drift");
+        if (@offsetOf(gc.GcObject, "kind") != 104) @compileError("GcObject.kind offset drift");
+        if (@offsetOf(gc.GcObject, "generation") != 105) @compileError("GcObject.generation offset drift");
+    }
+}
+
 pub const ABI_VERSION = c_eng.ABI_VERSION;
 pub const TsfgVal = c_eng.TsfgVal;
 pub const TsfgAotShadowFrame = c_eng.TsfgAotShadowFrame;
@@ -230,6 +277,16 @@ pub export fn tsfg_module_call(
     return c_eng.moduleCall(mod_handle, export_name, args_ptr, argc, out_val);
 }
 
+pub export fn tsfg_module_call_idx(
+    mod_handle: ?*anyopaque,
+    fn_idx: u32,
+    args_ptr: ?[*]const TsfgVal,
+    argc: u32,
+    out_val: ?*TsfgVal,
+) callconv(.c) i32 {
+    return c_eng.moduleCallIdx(mod_handle, fn_idx, args_ptr, argc, out_val);
+}
+
 // ----------------------------------------------------------------------------
 // AOT Execution Context & Trap/Exception State
 // ----------------------------------------------------------------------------
@@ -402,6 +459,7 @@ pub export fn tsfg_rt_obj_set_ref(handle: ?*anyopaque, obj_raw: ?*anyopaque, idx
         return;
     };
     const child = unwrapObj(child_raw);
+    if (child == null and idx >= obj.edges.len) return;
     eng.rt.gc.writeEdge(obj, idx, child) catch |err| {
         eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_BOUNDS);
     };
@@ -454,14 +512,19 @@ pub export fn tsfg_rt_alloc_env(handle: ?*anyopaque, slot_count: u32, parent_raw
 pub export fn tsfg_rt_alloc_closure(handle: ?*anyopaque, fn_id: u32, env_raw: ?*anyopaque) callconv(.c) ?*anyopaque { return c_coll.alloc_closure(handle, fn_id, env_raw); }
 pub export fn tsfg_rt_alloc_map(handle: ?*anyopaque) callconv(.c) ?*anyopaque { return c_coll.alloc_map(handle); }
 pub export fn tsfg_rt_map_get(handle: ?*anyopaque, map_raw: ?*anyopaque, key: TsfgVal) callconv(.c) TsfgVal { return c_coll.map_get(handle, map_raw, key); }
+pub export fn tsfg_rt_map_get_i32(handle: ?*anyopaque, map_raw: ?*anyopaque, key_i32: i32) callconv(.c) TsfgVal { return c_coll.map_get_i32(handle, map_raw, key_i32); }
 pub export fn tsfg_rt_map_set(handle: ?*anyopaque, map_raw: ?*anyopaque, key: TsfgVal, val: TsfgVal) callconv(.c) void { c_coll.map_set(handle, map_raw, key, val); }
+pub export fn tsfg_rt_map_set_i32(handle: ?*anyopaque, map_raw: ?*anyopaque, key_i32: i32, val: TsfgVal) callconv(.c) void { c_coll.map_set_i32(handle, map_raw, key_i32, val); }
 pub export fn tsfg_rt_map_has(handle: ?*anyopaque, map_raw: ?*anyopaque, key: TsfgVal) callconv(.c) i32 { return c_coll.map_has(handle, map_raw, key); }
+pub export fn tsfg_rt_map_has_i32(handle: ?*anyopaque, map_raw: ?*anyopaque, key_i32: i32) callconv(.c) i32 { return c_coll.map_has_i32(handle, map_raw, key_i32); }
 pub export fn tsfg_rt_map_delete(handle: ?*anyopaque, map_raw: ?*anyopaque, key: TsfgVal) callconv(.c) i32 { return c_coll.map_delete(handle, map_raw, key); }
 pub export fn tsfg_rt_map_size(map_raw: ?*anyopaque) callconv(.c) u32 { return c_coll.map_size(map_raw); }
 pub export fn tsfg_rt_map_clear(handle: ?*anyopaque, map_raw: ?*anyopaque) callconv(.c) void { c_coll.map_clear(handle, map_raw); }
 pub export fn tsfg_rt_alloc_set(handle: ?*anyopaque) callconv(.c) ?*anyopaque { return c_coll.alloc_set(handle); }
 pub export fn tsfg_rt_set_add(handle: ?*anyopaque, set_raw: ?*anyopaque, val: TsfgVal) callconv(.c) void { c_coll.set_add(handle, set_raw, val); }
+pub export fn tsfg_rt_set_add_i32(handle: ?*anyopaque, set_raw: ?*anyopaque, val_i32: i32) callconv(.c) void { c_coll.set_add_i32(handle, set_raw, val_i32); }
 pub export fn tsfg_rt_set_has(handle: ?*anyopaque, set_raw: ?*anyopaque, val: TsfgVal) callconv(.c) i32 { return c_coll.set_has(handle, set_raw, val); }
+pub export fn tsfg_rt_set_has_i32(handle: ?*anyopaque, set_raw: ?*anyopaque, val_i32: i32) callconv(.c) i32 { return c_coll.set_has_i32(handle, set_raw, val_i32); }
 pub export fn tsfg_rt_set_delete(handle: ?*anyopaque, set_raw: ?*anyopaque, val: TsfgVal) callconv(.c) i32 { return c_coll.set_delete(handle, set_raw, val); }
 pub export fn tsfg_rt_set_size(set_raw: ?*anyopaque) callconv(.c) u32 { return c_coll.set_size(set_raw); }
 pub export fn tsfg_rt_set_clear(handle: ?*anyopaque, set_raw: ?*anyopaque) callconv(.c) void { c_coll.set_clear(handle, set_raw); }

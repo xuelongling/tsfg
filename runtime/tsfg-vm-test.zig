@@ -599,8 +599,9 @@ test "R05 Superinstruction Liveness Safety: super_add_i32_imm NEVER fuses when c
     var mod = try bc.verifyAndPredecode(alloc, bytes, ABI_HASH);
     defer mod.deinit();
 
-    // Neither function may fuse `const_i32 + add_i32` because r1 is live!
-    try std.testing.expectEqual(@as(u32, 0), mod.functions[0].fused_count);
+    // Neither function may fuse `const_i32 + add_i32` because r1 is live (fn 0 only fuses pc 2+3 via super_arith2)!
+    try std.testing.expectEqual(@as(u32, 0), mod.functions[0].predecoded.stats.fusion_counts.add_i32_imm);
+    try std.testing.expectEqual(@as(u32, 1), mod.functions[0].predecoded.stats.fusion_counts.arith2);
     try std.testing.expectEqual(@as(u32, 0), mod.functions[1].fused_count);
 
     // Fused === Unfused exact parity

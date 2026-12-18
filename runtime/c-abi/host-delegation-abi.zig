@@ -113,6 +113,7 @@ pub fn setAllocatorImpl(eng: *TsfgEngine, desc_opt: ?*const TsfgAllocatorDesc) !
     eng.rt.trace.setEnabled(trace_enabled);
     eng.hot.setEngineHandle(eng);
     eng.hot.setHostApi(&rt_facade.HOST_API_TABLE);
+    eng.refreshFastHeader();
     eng.hot.setAotCurDepthPtr(&eng.aot.cur_depth);
     eng.aot.default_fuel = def_fuel;
     eng.aot.default_max_depth = def_depth;

@@ -111,7 +111,7 @@ pub const MaterializedArgs = struct {
 
 /// Lightweight 3-plane register view bound to the active VM frame.
 pub const RegFrame = struct {
-    scalars: [*]align(16) u64,
+    scalars: [*]u64,
     refs: [*]?*gc_mod.GcObject,
     tags: [*]ValTag,
     len: usize,
@@ -468,7 +468,18 @@ pub const VmRegFile = struct {
     pub inline fn clearFrameRefsOnExit(frame: RegFrame) void {
         if (frame.is_pure_scalar) return;
         const word_bits: usize = @bitSizeOf(RefBitSet.MaskInt);
+        if (frame.len <= word_bits) {
+            var w = frame.may_hold_ref.masks[0];
+            while (w != 0) {
+                const bit: usize = @ctz(w);
+                w &= w - 1;
+                if (bit >= frame.len) return;
+                frame.refs[bit] = null;
+            }
+            return;
+        }
         for (frame.may_hold_ref.masks, 0..) |word_init, wi| {
+            if (wi * word_bits >= frame.len) return;
             var w = word_init;
             while (w != 0) {
                 const bit: usize = @ctz(w);
@@ -483,7 +494,7 @@ pub const VmRegFile = struct {
     /// Copy `call_args` into callee frame planes (`scalars`, `refs`, `tags`) with zero-copy `@memcpy`
     /// for VM-to-VM calls, recording which parameter slots received non-null managed references.
     pub fn copyCallArgsIntoFrame(
-        dst_scalars: [*]align(16) u64,
+        dst_scalars: [*]u64,
         dst_refs: [*]?*gc_mod.GcObject,
         dst_tags: [*]ValTag,
         param_count: u16,
@@ -556,7 +567,7 @@ pub const VmRegFile = struct {
     /// Initialize non-param register tags on fused frame entry using predecoded `entry_tags`,
     /// and clean any dead-on-entry static-scalar param slots (`i < copied` with `is_static_scalar`).
     pub inline fn initFusedEntryTags(
-        dst_scalars: [*]align(16) u64,
+        dst_scalars: [*]u64,
         dst_refs: [*]?*gc_mod.GcObject,
         dst_tags: [*]ValTag,
         copied: usize,
@@ -565,23 +576,78 @@ pub const VmRegFile = struct {
         entry_ref_mask: *u64,
     ) void {
         if (copied < reg_count) {
-            @memset(dst_scalars[copied..reg_count], 0);
+            if (pre.has_uninit_scalars and (copied < pre.param_count or pre.has_uninit_nonparam_scalars)) {
+                const word_bits: usize = @bitSizeOf(RefBitSet.MaskInt);
+                const start_wi = copied / word_bits;
+                const start_bit = copied % word_bits;
+                var wi = start_wi;
+                while (wi < pre.uninit_scalar_mask.masks.len) : (wi += 1) {
+                    const base_r = wi * word_bits;
+                    if (base_r >= reg_count) break;
+                    var w = pre.uninit_scalar_mask.masks[wi];
+                    if (wi == start_wi and start_bit > 0) {
+                        w &= (~@as(RefBitSet.MaskInt, 0)) << @intCast(start_bit);
+                    }
+                    while (w != 0) {
+                        const bit: usize = @ctz(w);
+                        w &= w - 1;
+                        const r = base_r + bit;
+                        if (r >= reg_count) break;
+                        dst_scalars[r] = 0;
+                    }
+                }
+            }
             const et = pre.entry_tags;
             const copy_end = @min(reg_count, et.len);
+            const dst_u8: [*]u8 = @ptrCast(dst_tags);
             if (copied < copy_end) {
-                @memcpy(dst_tags[copied..copy_end], et[copied..copy_end]);
+                const src_u8: [*]const u8 = @ptrCast(et.ptr);
+                var ti: usize = copied;
+                while (ti + 8 <= copy_end) : (ti += 8) {
+                    const w64 = std.mem.readInt(u64, @as(*const [8]u8, @ptrCast(src_u8 + ti)), .little);
+                    std.mem.writeInt(u64, @as(*[8]u8, @ptrCast(dst_u8 + ti)), w64, .little);
+                    asm volatile ("" ::: .{});
+                }
+                if (ti + 4 <= copy_end) {
+                    const w32 = std.mem.readInt(u32, @as(*const [4]u8, @ptrCast(src_u8 + ti)), .little);
+                    std.mem.writeInt(u32, @as(*[4]u8, @ptrCast(dst_u8 + ti)), w32, .little);
+                    ti += 4;
+                }
+                while (ti < copy_end) : (ti += 1) {
+                    dst_u8[ti] = src_u8[ti];
+                }
             }
             if (copy_end < reg_count) {
-                @memset(dst_tags[copy_end..reg_count], .@"undefined");
+                var zi: usize = copy_end;
+                while (zi + 8 <= reg_count) : (zi += 8) {
+                    std.mem.writeInt(u64, @as(*[8]u8, @ptrCast(dst_u8 + zi)), 0, .little);
+                    asm volatile ("" ::: .{});
+                }
+                while (zi < reg_count) : (zi += 1) {
+                    dst_u8[zi] = 0;
+                }
             }
         }
-        if (copied > 0 and pre.static_scalar_count > 0) {
+        if (copied > pre.param_count and pre.static_scalar_count > 0) {
             const limit = @min(copied, pre.entry_tags.len);
-            for (0..limit) |i| {
-                if (pre.is_static_scalar.isSet(i)) {
+            const low_lim = @min(limit, 64);
+            if (low_lim > 0) {
+                const mask_cap: u64 = if (low_lim == 64) ~@as(u64, 0) else (@as(u64, 1) << @intCast(low_lim)) - 1;
+                var m: u64 = pre.is_static_scalar.masks[0] & mask_cap;
+                entry_ref_mask.* &= ~m;
+                while (m != 0) {
+                    const i: usize = @ctz(m);
+                    m &= m - 1;
                     dst_tags[i] = pre.entry_tags[i];
                     dst_refs[i] = null;
-                    if (i < 64) entry_ref_mask.* &= ~(@as(u64, 1) << @intCast(i));
+                }
+            }
+            if (limit > 64) {
+                for (64..limit) |i| {
+                    if (pre.is_static_scalar.isSet(i)) {
+                        dst_tags[i] = pre.entry_tags[i];
+                        dst_refs[i] = null;
+                    }
                 }
             }
         }
@@ -635,7 +701,7 @@ pub const VmRegFile = struct {
         updater: *const fn (*gc_mod.GenGc, *?*gc_mod.GcObject) gc_mod.GcError!void,
     ) gc_mod.GcError!void {
         const word_bits: usize = @bitSizeOf(RefBitSet.MaskInt);
-        for (self.frames.items) |*frame_meta| {
+        for (self.frames.items, 0..) |*frame_meta, fi| {
             self.gc_stats.frames_visited += 1;
             self.gc_stats.total_live_slots += frame_meta.reg_count;
             if (frame_meta.is_pure_scalar_frame) {
@@ -650,10 +716,17 @@ pub const VmRegFile = struct {
                 frame_meta.overflow.?.tags.ptr
             else
                 self.tags.ptr + frame_meta.base;
-            const reg_count: usize = frame_meta.reg_count;
+            var reg_count: usize = frame_meta.reg_count;
+            if (!frame_meta.is_overflow and fi + 1 < self.frames.items.len) {
+                const next_f = &self.frames.items[fi + 1];
+                if (!next_f.is_overflow and next_f.base >= frame_meta.base and next_f.base < frame_meta.base + reg_count) {
+                    reg_count = next_f.base - frame_meta.base;
+                }
+            }
             const mask = self.maskPtrFor(frame_meta);
 
             for (mask.masks, 0..) |word_init, wi| {
+                if (wi * word_bits >= reg_count) break;
                 var w = word_init;
                 while (w != 0) {
                     const bit: usize = @ctz(w);

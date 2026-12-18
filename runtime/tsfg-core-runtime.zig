@@ -231,17 +231,22 @@ pub const R06Runtime = struct {
     pub fn allocMap(self: *R06Runtime) RuntimeError!*GcObject { return collection_ops.allocMap(self); }
     pub const mapSize = collection_ops.mapSize;
     pub const mapGet = collection_ops.mapGet;
+    pub const mapGetI32 = collection_ops.mapGetI32;
     pub const mapHas = collection_ops.mapHas;
+    pub const mapHasI32 = collection_ops.mapHasI32;
     pub fn mapDelete(self: *R06Runtime, map_obj: *GcObject, key: TsfgVal) RuntimeError!bool { return collection_ops.mapDelete(self, map_obj, key); }
     pub fn mapClear(self: *R06Runtime, map_obj: *GcObject) RuntimeError!void { return collection_ops.mapClear(self, map_obj); }
     pub fn mapSet(self: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: TsfgVal) RuntimeError!void { return collection_ops.mapSet(self, map_slot, key_in, val_in); }
+    pub fn mapSetI32(self: *R06Runtime, map_slot: *?*GcObject, key_i32: i32, val_in: TsfgVal) RuntimeError!void { return collection_ops.mapSetI32(self, map_slot, key_i32, val_in); }
     pub fn mapEntriesArray(self: *R06Runtime, map_slot: *?*GcObject) RuntimeError!*GcObject { return collection_ops.mapEntriesArray(self, map_slot); }
     pub fn allocSet(self: *R06Runtime) RuntimeError!*GcObject { return collection_ops.allocSet(self); }
     pub const setSize = collection_ops.setSize;
     pub const setHas = collection_ops.setHas;
+    pub const setHasI32 = collection_ops.setHasI32;
     pub fn setDelete(self: *R06Runtime, set_obj: *GcObject, val: TsfgVal) RuntimeError!bool { return collection_ops.setDelete(self, set_obj, val); }
     pub fn setClear(self: *R06Runtime, set_obj: *GcObject) RuntimeError!void { return collection_ops.setClear(self, set_obj); }
     pub fn setAdd(self: *R06Runtime, set_slot: *?*GcObject, val_in: TsfgVal) RuntimeError!void { return collection_ops.setAdd(self, set_slot, val_in); }
+    pub fn setAddI32(self: *R06Runtime, set_slot: *?*GcObject, val_i32: i32) RuntimeError!void { return collection_ops.setAddI32(self, set_slot, val_i32); }
     pub fn setValuesArray(self: *R06Runtime, set_slot: *?*GcObject) RuntimeError!*GcObject { return collection_ops.setValuesArray(self, set_slot); }
 
     pub fn allocValueBox(self: *R06Runtime, type_id: u64, scalar_fields: usize, ref_fields: usize) RuntimeError!*GcObject {

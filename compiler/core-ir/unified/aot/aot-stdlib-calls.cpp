@@ -547,8 +547,21 @@ BoxedVal FnLowerer::lowerMapOpExpr(const HirExpr *e) {
     }
     auto mSlot = rootVal(m);
     BoxedVal k = lowerExpr(e->args[0].get());
+    const std::string keyTy = (!e->args.empty() && e->args[0]) ? e->args[0]->type : "";
+    const bool isI32Key = (keyTy == "i32" || keyTy == "i16" || keyTy == "i8");
     if (e->op == "get") {
       auto mPtr = mb.payToPtr(loadSlot(mSlot).pay);
+      if (isI32Key) {
+        auto k32 = mb.payToI32(k.pay);
+        if (mb.useSret) {
+          mb.callVoid("tsfg_rt_map_get_i32", {tmpValBuf, engArg, mPtr, k32});
+          emitCheckTrapOrExc();
+          return mb.loadTsfgVal(tmpValBuf);
+        }
+        auto pair = mb.callRet("tsfg_rt_map_get_i32", mb.sysvPairTy, {engArg, mPtr, k32});
+        emitCheckTrapOrExc();
+        return mb.unpackSysvTsfgVal(pair);
+      }
       if (mb.useSret) {
         mb.storeTsfgVal(tmpValBuf2, k);
         mb.callVoid("tsfg_rt_map_get", {tmpValBuf, engArg, mPtr, tmpValBuf2});
@@ -561,32 +574,48 @@ BoxedVal FnLowerer::lowerMapOpExpr(const HirExpr *e) {
       return mb.unpackSysvTsfgVal(pair);
     }
     if (e->op == "has" || e->op == "delete") {
-      const char *sym = (e->op == "has") ? "tsfg_rt_map_has" : "tsfg_rt_map_delete";
       auto mPtr = mb.payToPtr(loadSlot(mSlot).pay);
       mlir::Value r32;
-      if (mb.useSret) {
-        mb.storeTsfgVal(tmpValBuf2, k);
-        r32 = mb.callRet(sym, mb.i32Ty, {engArg, mPtr, tmpValBuf2});
+      if (isI32Key && e->op == "has") {
+        r32 = mb.callRet("tsfg_rt_map_has_i32", mb.i32Ty, {engArg, mPtr, mb.payToI32(k.pay)});
       } else {
-        auto [klo, khi] = mb.packSysvTsfgVal(k);
-        r32 = mb.callRet(sym, mb.i32Ty, {engArg, mPtr, klo, khi});
+        const char *sym = (e->op == "has") ? "tsfg_rt_map_has" : "tsfg_rt_map_delete";
+        if (mb.useSret) {
+          mb.storeTsfgVal(tmpValBuf2, k);
+          r32 = mb.callRet(sym, mb.i32Ty, {engArg, mPtr, tmpValBuf2});
+        } else {
+          auto [klo, khi] = mb.packSysvTsfgVal(k);
+          r32 = mb.callRet(sym, mb.i32Ty, {engArg, mPtr, klo, khi});
+        }
       }
       emitCheckTrapOrExc();
       auto b1 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, r32, mb.cI32(0));
       return {mb.cI16(TAG_BOOL), mb.boolToPay(b1)};
     }
-    auto kSlot = rootVal(k);
+    LocalSlot kSlot;
+    if (!isI32Key) kSlot = rootVal(k, keyTy);
     BoxedVal v = lowerExpr(e->args[1].get());
     auto mPtr = mb.payToPtr(loadSlot(mSlot).pay);
-    k = loadSlot(kSlot);
-    if (mb.useSret) {
-      mb.storeTsfgVal(tmpValBuf, k);
-      mb.storeTsfgVal(tmpValBuf2, v);
-      mb.callVoid("tsfg_rt_map_set", {engArg, mPtr, tmpValBuf, tmpValBuf2});
+    if (isI32Key) {
+      auto k32 = mb.payToI32(k.pay);
+      if (mb.useSret) {
+        mb.storeTsfgVal(tmpValBuf2, v);
+        mb.callVoid("tsfg_rt_map_set_i32", {engArg, mPtr, k32, tmpValBuf2});
+      } else {
+        auto [vlo, vhi] = mb.packSysvTsfgVal(v);
+        mb.callVoid("tsfg_rt_map_set_i32", {engArg, mPtr, k32, vlo, vhi});
+      }
     } else {
-      auto [klo, khi] = mb.packSysvTsfgVal(k);
-      auto [vlo, vhi] = mb.packSysvTsfgVal(v);
-      mb.callVoid("tsfg_rt_map_set", {engArg, mPtr, klo, khi, vlo, vhi});
+      k = loadSlot(kSlot);
+      if (mb.useSret) {
+        mb.storeTsfgVal(tmpValBuf, k);
+        mb.storeTsfgVal(tmpValBuf2, v);
+        mb.callVoid("tsfg_rt_map_set", {engArg, mPtr, tmpValBuf, tmpValBuf2});
+      } else {
+        auto [klo, khi] = mb.packSysvTsfgVal(k);
+        auto [vlo, vhi] = mb.packSysvTsfgVal(v);
+        mb.callVoid("tsfg_rt_map_set", {engArg, mPtr, klo, khi, vlo, vhi});
+      }
     }
     emitCheckTrapOrExc();
     return loadSlot(mSlot);
@@ -652,11 +681,17 @@ BoxedVal FnLowerer::lowerSetOpExpr(const HirExpr *e) {
       mb.b.setInsertionPointToStart(doneB);
       return loadSlot(outSlot);
     }
-    auto sSlot = rootVal(s);
+    const std::string valTy = (!e->args.empty() && e->args[0]) ? e->args[0]->type : "";
+    const bool isI32Val = (valTy == "i32" || valTy == "i16" || valTy == "i8");
+    const bool argNoGc = exprCannotTriggerGc(e->args[0].get());
+    LocalSlot sSlot;
+    if (!argNoGc || e->op == "add") sSlot = rootVal(s);
     BoxedVal v = lowerExpr(e->args[0].get());
-    auto sPtr = mb.payToPtr(loadSlot(sSlot).pay);
+    auto sPtr = mb.payToPtr((!argNoGc || e->op == "add") ? loadSlot(sSlot).pay : s.pay);
     if (e->op == "add") {
-      if (mb.useSret) {
+      if (isI32Val) {
+        mb.callVoid("tsfg_rt_set_add_i32", {engArg, sPtr, mb.payToI32(v.pay)});
+      } else if (mb.useSret) {
         mb.storeTsfgVal(tmpValBuf, v);
         mb.callVoid("tsfg_rt_set_add", {engArg, sPtr, tmpValBuf});
       } else {
@@ -666,14 +701,18 @@ BoxedVal FnLowerer::lowerSetOpExpr(const HirExpr *e) {
       emitCheckTrapOrExc();
       return loadSlot(sSlot);
     }
-    const char *sym = (e->op == "has") ? "tsfg_rt_set_has" : "tsfg_rt_set_delete";
     mlir::Value r32;
-    if (mb.useSret) {
-      mb.storeTsfgVal(tmpValBuf, v);
-      r32 = mb.callRet(sym, mb.i32Ty, {engArg, sPtr, tmpValBuf});
+    if (isI32Val && e->op == "has") {
+      r32 = mb.callRet("tsfg_rt_set_has_i32", mb.i32Ty, {engArg, sPtr, mb.payToI32(v.pay)});
     } else {
-      auto [lo, hi] = mb.packSysvTsfgVal(v);
-      r32 = mb.callRet(sym, mb.i32Ty, {engArg, sPtr, lo, hi});
+      const char *sym = (e->op == "has") ? "tsfg_rt_set_has" : "tsfg_rt_set_delete";
+      if (mb.useSret) {
+        mb.storeTsfgVal(tmpValBuf, v);
+        r32 = mb.callRet(sym, mb.i32Ty, {engArg, sPtr, tmpValBuf});
+      } else {
+        auto [lo, hi] = mb.packSysvTsfgVal(v);
+        r32 = mb.callRet(sym, mb.i32Ty, {engArg, sPtr, lo, hi});
+      }
     }
     emitCheckTrapOrExc();
     auto b1 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, r32, mb.cI32(0));

@@ -65,7 +65,11 @@
 #include "llvm/Transforms/Scalar/SROA.h"
 #include "llvm/Transforms/Scalar/SimpleLoopUnswitch.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Mem2Reg.h"
+#include "llvm/Transforms/Utils/ValueMapper.h" 
 
 #include <algorithm>
 
@@ -73,11 +77,22 @@ namespace tsfg::unified::aot {
 
 namespace {
 
+llvm::FastMathFlags makeOptInFastMathFlags() {
+  llvm::FastMathFlags fmf;
+  fmf.setAllowContract(true);
+  fmf.setAllowReassoc(true);
+  fmf.setNoNaNs(true);
+  fmf.setNoSignedZeros(true);
+  return fmf;
+}
+
 void clearAllFastMathFlags(llvm::Function &f) {
+  const bool isFast = f.hasFnAttribute("tsfg-fast-math");
+  llvm::FastMathFlags fmf = isFast ? makeOptInFastMathFlags() : llvm::FastMathFlags{};
   for (auto &bb : f) {
     for (auto &inst : bb) {
       if (llvm::isa<llvm::FPMathOperator>(&inst)) {
-        inst.setFastMathFlags(llvm::FastMathFlags{});
+        inst.setFastMathFlags(fmf);
       }
     }
   }
@@ -464,8 +479,6 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       if (!isOnlyIndexingUser(u)) return false;
     }
 
-    // Verify every non-pointer operand of every vectorized body instruction is either
-    // loop-invariant or produced earlier in `bodyInsts` (prevents any non-dominating splat).
     llvm::SmallPtrSet<llvm::Value *, 32> definedBefore;
     for (llvm::Instruction *inst : bodyInsts) {
       if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(inst)) {
@@ -502,7 +515,6 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
           return false;
         }
       }
-      // Hoisted loop-invariant loads MUST be proven disjoint from every store in the loop!
       auto stripBasePtr = [](llvm::Value *p) -> llvm::Value * {
         p = p->stripPointerCasts();
         while (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(p)) {
@@ -591,13 +603,13 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
         llvm::Value *vres = vb.CreateBinOp(bo->getOpcode(), getVecOperand(bo->getOperand(0)),
                                            getVecOperand(bo->getOperand(1)));
         if (auto *vi = llvm::dyn_cast<llvm::Instruction>(vres); vi && llvm::isa<llvm::FPMathOperator>(vi)) {
-          vi->setFastMathFlags(llvm::FastMathFlags{});
+          vi->setFastMathFlags(F.hasFnAttribute("tsfg-fast-math") ? makeOptInFastMathFlags() : llvm::FastMathFlags{});
         }
         vmap[bo] = vres;
       } else if (auto *uo = llvm::dyn_cast<llvm::UnaryOperator>(inst)) {
         llvm::Value *vres = vb.CreateUnOp(uo->getOpcode(), getVecOperand(uo->getOperand(0)));
         if (auto *vi = llvm::dyn_cast<llvm::Instruction>(vres); vi && llvm::isa<llvm::FPMathOperator>(vi)) {
-          vi->setFastMathFlags(llvm::FastMathFlags{});
+          vi->setFastMathFlags(F.hasFnAttribute("tsfg-fast-math") ? makeOptInFastMathFlags() : llvm::FastMathFlags{});
         }
         vmap[uo] = vres;
       } else if (auto *ci = llvm::dyn_cast<llvm::CastInst>(inst)) {
@@ -610,7 +622,7 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
         llvm::Value *vres = vb.CreateFCmp(fc->getPredicate(), getVecOperand(fc->getOperand(0)),
                                           getVecOperand(fc->getOperand(1)));
         if (auto *vi = llvm::dyn_cast<llvm::Instruction>(vres); vi && llvm::isa<llvm::FPMathOperator>(vi)) {
-          vi->setFastMathFlags(llvm::FastMathFlags{});
+          vi->setFastMathFlags(F.hasFnAttribute("tsfg-fast-math") ? makeOptInFastMathFlags() : llvm::FastMathFlags{});
         }
         vmap[fc] = vres;
       } else if (auto *si = llvm::dyn_cast<llvm::SelectInst>(inst)) {
@@ -840,7 +852,6 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
                 hasHazard = true;
                 break;
               }
-              // Store between earliestSrcLoad and group.front(): reject if it may alias any source load.
               for (llvm::LoadInst *ld : srcLoads) {
                 if (curPos > instPos[ld] &&
                     !AA.isNoAlias(llvm::MemoryLocation::get(midSt), llvm::MemoryLocation::get(ld))) {
@@ -853,7 +864,6 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
           } else if (auto *midLd = llvm::dyn_cast<llvm::LoadInst>(cur)) {
             if (curPos > firstStorePos &&
                 std::find(srcLoads.begin(), srcLoads.end(), midLd) == srcLoads.end()) {
-              // Sinking group[0..w-2] stores past midLd: reject if midLd may alias dstBase.
               for (llvm::StoreInst *gst : group) {
                 if (!AA.isNoAlias(llvm::MemoryLocation::get(gst), llvm::MemoryLocation::get(midLd))) {
                   hasHazard = true;
@@ -884,7 +894,7 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
                                           makeOpVec(lhsBase, lhsIdx0, lhsSplat, lhsLd0),
                                           makeOpVec(rhsBase, rhsIdx0, rhsSplat, rhsLd0));
         if (auto *vi = llvm::dyn_cast<llvm::Instruction>(vres); vi && llvm::isa<llvm::FPMathOperator>(vi)) {
-          vi->setFastMathFlags(llvm::FastMathFlags{});
+          vi->setFastMathFlags(F.hasFnAttribute("tsfg-fast-math") ? makeOptInFastMathFlags() : llvm::FastMathFlags{});
         }
         llvm::Value *dstGep = b.CreateInBoundsGEP(elemTy, dstBase, makeConstIdx(idx0));
         auto *vst = b.CreateAlignedStore(vres, dstGep, group.front()->getAlign());
@@ -904,11 +914,17 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
 
 bool isPureNoGcExternSym(llvm::StringRef name) {
   if (name.starts_with("tsfg_rt_det_")) return true;
+  if (name.starts_with("__tsfg_rt_")) return true;
+  if (name == "__tsfg_noalias_view_ptr") return true;
   return name == "tsfg_rt_fuel_step" || name == "tsfg_rt_get_trap" ||
          name == "tsfg_rt_has_exc" || name == "tsfg_rt_set_trap" ||
          name == "tsfg_rt_record_aot_frame" || name == "tsfg_rt_div_i32" ||
          name == "tsfg_rt_rem_i32" || name == "tsfg_rt_div_i64" ||
          name == "tsfg_rt_rem_i64" || name == "tsfg_rt_shift_check" ||
+         name == "tsfg_rt_scratch_span_len_h" || name == "tsfg_rt_scratch_span_get_h" ||
+         name == "tsfg_rt_scratch_span_set_h" || name == "tsfg_rt_byte_op" ||
+         name == "tsfg_rt_span_len" || name == "tsfg_rt_span_is_mutable" ||
+         name == "tsfg_rt_array_len" ||
          name == "tsfg_rt_round_f16" || name == "tsfg_rt_f16_to_u16_bits" ||
          name == "tsfg_rt_u16_bits_to_f16" || name == "floor" ||
          name == "ceil" || name == "trunc";
@@ -973,8 +989,6 @@ void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod
     if (!f || f->isDeclaration() || f->arg_size() != 5) continue;
     if (!llvmFnNeverTouchesGcOrShadowFrame(*f, pureScalarNoGcMask, fnSymPrefix)) continue;
 
-    // Proven pure-scalar no-GC function: never pushes a shadow frame and never invokes GC,
-    // so `eng` (arg 0) and `out_val` (arg 4) are strictly disjoint for the function's duration.
     f->addParamAttr(0, llvm::Attribute::NoAlias);
     f->addParamAttr(4, llvm::Attribute::NoAlias);
 
@@ -1002,6 +1016,369 @@ void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod
   }
 }
 
+namespace {
+
+void sinkShadowFramePastZeroRootLeafExitInFn(llvm::Function &F) {
+  if (F.isDeclaration() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return;
+  llvm::BasicBlock &entry = F.getEntryBlock();
+
+  llvm::CallInst *pushCall = nullptr;
+  for (auto &I : entry) {
+    if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
+      if (auto *callee = ci->getCalledFunction();
+          callee && callee->getName() == "tsfg_rt_push_shadow_frame" && ci->arg_size() == 2) {
+        pushCall = ci;
+        break;
+      }
+    }
+  }
+  if (!pushCall) return;
+
+  auto *sfAlloca = llvm::dyn_cast<llvm::AllocaInst>(pushCall->getArgOperand(1)->stripPointerCasts());
+  if (!sfAlloca) return;
+
+  llvm::AllocaInst *frameMemAlloca = nullptr;
+  llvm::MemSetInst *frameMemset = nullptr;
+  llvm::SmallPtrSet<llvm::Instruction *, 16> sfSetupSet;
+
+  for (auto &I : entry) {
+    if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+      if (gep->getPointerOperand()->stripPointerCasts() == sfAlloca) {
+        bool onlyEntryStores = !gep->use_empty();
+        for (llvm::User *u : gep->users()) {
+          auto *st = llvm::dyn_cast<llvm::StoreInst>(u);
+          if (!st || st->getParent() != &entry || st->getPointerOperand() != gep) {
+            onlyEntryStores = false;
+            break;
+          }
+          if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(st->getValueOperand()->stripPointerCasts())) {
+            frameMemAlloca = ai;
+          }
+        }
+        if (!onlyEntryStores) return;
+        sfSetupSet.insert(gep);
+        for (llvm::User *u : gep->users()) sfSetupSet.insert(llvm::cast<llvm::Instruction>(u));
+      }
+    }
+  }
+  if (!frameMemAlloca) return;
+
+  for (auto &I : entry) {
+    if (auto *msi = llvm::dyn_cast<llvm::MemSetInst>(&I)) {
+      if (msi->getDest()->stripPointerCasts() == frameMemAlloca) {
+        frameMemset = msi;
+        break;
+      }
+    }
+  }
+  if (!frameMemset) return;
+
+  sfSetupSet.insert(frameMemset);
+  sfSetupSet.insert(pushCall);
+  llvm::SmallVector<llvm::Instruction *, 16> sfSetupInsts;
+  for (auto &I : entry) {
+    if (sfSetupSet.count(&I)) sfSetupInsts.push_back(&I);
+  }
+
+  llvm::SmallPtrSet<llvm::Instruction *, 32> frameAddrGeps;
+  bool addedGep = true;
+  while (addedGep) {
+    addedGep = false;
+    for (auto &I : entry) {
+      auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(&I);
+      if (!gep || frameAddrGeps.count(gep)) continue;
+      llvm::Value *base = gep->getPointerOperand()->stripPointerCasts();
+      if (base == frameMemAlloca ||
+          (llvm::isa<llvm::Instruction>(base) && frameAddrGeps.count(llvm::cast<llvm::Instruction>(base)))) {
+        frameAddrGeps.insert(gep);
+        addedGep = true;
+      }
+    }
+  }
+
+  llvm::BasicBlock *normalExitBlk = nullptr;
+  llvm::BasicBlock *abnormalExitBlk = nullptr;
+  llvm::BasicBlock *trapExitBlk = nullptr;
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
+      if (!ci || !ci->getCalledFunction()) continue;
+      llvm::StringRef cn = ci->getCalledFunction()->getName();
+      if (cn == "tsfg_rt_pop_shadow_frame") {
+        bool hasTrapQuery = false;
+        for (auto &J : BB) {
+          if (auto *cj = llvm::dyn_cast<llvm::CallInst>(&J);
+              cj && cj->getCalledFunction() && cj->getCalledFunction()->getName() == "tsfg_rt_get_trap") {
+            hasTrapQuery = true;
+            break;
+          }
+        }
+        if (hasTrapQuery) {
+          if (abnormalExitBlk) return;
+          abnormalExitBlk = &BB;
+        } else {
+          if (normalExitBlk) return;
+          normalExitBlk = &BB;
+        }
+      } else if (cn == "tsfg_rt_record_aot_frame") {
+        if (trapExitBlk) return;
+        trapExitBlk = &BB;
+      }
+    }
+  }
+  if (!normalExitBlk || !abnormalExitBlk || !trapExitBlk) return;
+  if (!normalExitBlk->phis().empty() || !abnormalExitBlk->phis().empty() || !trapExitBlk->phis().empty()) {
+    return;
+  }
+  auto *trapTerm = llvm::dyn_cast<llvm::BranchInst>(trapExitBlk->getTerminator());
+  if (!trapTerm || !trapTerm->isUnconditional() || trapTerm->getSuccessor(0) != abnormalExitBlk) {
+    return;
+  }
+
+  llvm::BasicBlock *splitBlk = nullptr;
+  auto *entryBr = llvm::dyn_cast<llvm::BranchInst>(entry.getTerminator());
+  if (!entryBr || !entryBr->isConditional()) return;
+  if (entryBr->getSuccessor(0) == trapExitBlk) {
+    splitBlk = entryBr->getSuccessor(1);
+  } else if (entryBr->getSuccessor(1) == trapExitBlk) {
+    splitBlk = entryBr->getSuccessor(0);
+  } else {
+    splitBlk = &entry;
+  }
+  if (splitBlk != &entry && splitBlk->getSinglePredecessor() != &entry) return;
+
+  auto *splitBr = llvm::dyn_cast<llvm::BranchInst>(splitBlk->getTerminator());
+  if (!splitBr || !splitBr->isConditional()) return;
+
+  auto isFrameOrSfValue = [&](const llvm::Value *v) -> bool {
+    if (!v) return false;
+    const llvm::Value *s = v->stripPointerCasts();
+    if (s == sfAlloca || s == frameMemAlloca) return true;
+    if (const auto *inst = llvm::dyn_cast<llvm::Instruction>(s)) {
+      if (frameAddrGeps.count(inst)) return true;
+    }
+    return false;
+  };
+
+  auto blockIsZeroRootSafe = [&](llvm::BasicBlock *BB, bool isEntryBlk) -> bool {
+    for (auto &I : *BB) {
+      if (isEntryBlk && (sfSetupSet.count(&I) || frameAddrGeps.count(&I) || &I == sfAlloca || &I == frameMemAlloca)) {
+        continue;
+      }
+      for (const auto &op : I.operands()) {
+        if (isFrameOrSfValue(op.get())) return false;
+      }
+      if (auto *cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        auto *callee = cb->getCalledFunction();
+        if (!callee) return false;
+        if (callee->isIntrinsic()) continue;
+        llvm::StringRef cn = callee->getName();
+        if (cn == "tsfg_rt_fuel_step" || cn == "tsfg_rt_get_trap" || cn == "tsfg_rt_has_exc" ||
+            cn == "tsfg_rt_set_trap" || cn == "tsfg_rt_alloc_obj" ||
+            cn.starts_with("__tsfg_rt_obj_") || cn.starts_with("tsfg_rt_obj_") ||
+            cn.starts_with("__tsfg_ub_")) {
+          continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (!blockIsZeroRootSafe(&entry, true)) return;
+  if (splitBlk != &entry && !blockIsZeroRootSafe(splitBlk, false)) return;
+
+  auto collectReachableNonExit = [&](llvm::BasicBlock *start,
+                                     llvm::SmallPtrSetImpl<llvm::BasicBlock *> &visited) {
+    llvm::SmallVector<llvm::BasicBlock *, 16> wl;
+    if (start != normalExitBlk && start != trapExitBlk && start != abnormalExitBlk) {
+      visited.insert(start);
+      wl.push_back(start);
+    }
+    while (!wl.empty()) {
+      llvm::BasicBlock *cur = wl.pop_back_val();
+      for (llvm::BasicBlock *succ : llvm::successors(cur)) {
+        if (succ == normalExitBlk || succ == trapExitBlk || succ == abnormalExitBlk) continue;
+        if (visited.insert(succ).second) wl.push_back(succ);
+      }
+    }
+  };
+
+  auto tryArm = [&](unsigned leafIdx) -> bool {
+    llvm::BasicBlock *leafEntry = splitBr->getSuccessor(leafIdx);
+    llvm::BasicBlock *hotEntry = splitBr->getSuccessor(1u - leafIdx);
+    if (leafEntry == hotEntry) return false;
+    if (hotEntry == normalExitBlk || hotEntry == trapExitBlk || hotEntry == abnormalExitBlk) return false;
+    if (hotEntry->getSinglePredecessor() != splitBlk) return false;
+
+    llvm::SmallPtrSet<llvm::BasicBlock *, 16> leafBlocks;
+    llvm::SmallPtrSet<llvm::BasicBlock *, 32> hotBlocks;
+    collectReachableNonExit(leafEntry, leafBlocks);
+    collectReachableNonExit(hotEntry, hotBlocks);
+    if (leafBlocks.count(&entry) || leafBlocks.count(splitBlk)) return false;
+    if (hotBlocks.count(&entry) || hotBlocks.count(splitBlk)) return false;
+    for (llvm::BasicBlock *lb : leafBlocks) {
+      if (hotBlocks.count(lb)) return false;
+      if (!blockIsZeroRootSafe(lb, false)) return false;
+    }
+
+    llvm::Instruction *insertBefore = &*hotEntry->getFirstInsertionPt();
+    for (llvm::Instruction *inst : sfSetupInsts) {
+      inst->moveBefore(insertBefore);
+    }
+
+    auto stripPopSf = [](llvm::BasicBlock *BB) {
+      llvm::SmallVector<llvm::CallInst *, 2> pops;
+      for (auto &I : *BB) {
+        if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
+            ci && ci->getCalledFunction() && ci->getCalledFunction()->getName() == "tsfg_rt_pop_shadow_frame") {
+          pops.push_back(ci);
+        }
+      }
+      for (auto *ci : pops) ci->eraseFromParent();
+    };
+    auto remapClonedOps = [](llvm::BasicBlock *BB, llvm::ValueToValueMapTy &vm) {
+      for (auto &I : *BB) {
+        llvm::RemapInstruction(&I, vm, llvm::RF_NoModuleLevelChanges | llvm::RF_IgnoreMissingLocals);
+      }
+    };
+
+    llvm::ValueToValueMapTy vmNorm, vmTrap, vmAbn;
+    llvm::BasicBlock *noSfNorm = llvm::CloneBasicBlock(normalExitBlk, vmNorm, ".nosf", &F);
+    remapClonedOps(noSfNorm, vmNorm);
+    stripPopSf(noSfNorm);
+
+    llvm::BasicBlock *noSfAbn = llvm::CloneBasicBlock(abnormalExitBlk, vmAbn, ".nosf", &F);
+    remapClonedOps(noSfAbn, vmAbn);
+    stripPopSf(noSfAbn);
+
+    llvm::BasicBlock *noSfTrap = llvm::CloneBasicBlock(trapExitBlk, vmTrap, ".nosf", &F);
+    remapClonedOps(noSfTrap, vmTrap);
+    noSfTrap->getTerminator()->replaceSuccessorWith(abnormalExitBlk, noSfAbn);
+
+    auto redirectExits = [&](llvm::BasicBlock *BB) {
+      llvm::Instruction *term = BB->getTerminator();
+      term->replaceSuccessorWith(normalExitBlk, noSfNorm);
+      term->replaceSuccessorWith(trapExitBlk, noSfTrap);
+      term->replaceSuccessorWith(abnormalExitBlk, noSfAbn);
+    };
+    redirectExits(&entry);
+    if (splitBlk != &entry) redirectExits(splitBlk);
+    for (llvm::BasicBlock *lb : leafBlocks) redirectExits(lb);
+    return true;
+  };
+
+  if (!tryArm(0)) {
+    (void)tryArm(1);
+  }
+}
+
+void coalesceDominatedFuelStepsInFn(llvm::Function &F) {
+  if (F.isDeclaration() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return;
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (auto &B1 : F) {
+      auto *br1 = llvm::dyn_cast<llvm::BranchInst>(B1.getTerminator());
+      if (!br1 || !br1->isConditional()) continue;
+      auto *cmp1 = llvm::dyn_cast<llvm::ICmpInst>(br1->getCondition());
+      if (!cmp1) continue;
+      auto *call1 = llvm::dyn_cast<llvm::CallInst>(cmp1->getOperand(0));
+      auto *zero1 = llvm::dyn_cast<llvm::ConstantInt>(cmp1->getOperand(1));
+      if (!call1 || !zero1 || !zero1->isZero() || !call1->hasOneUse()) continue;
+      if (!call1->getCalledFunction() || call1->getCalledFunction()->getName() != "tsfg_rt_fuel_step") continue;
+      auto *c1 = llvm::dyn_cast<llvm::ConstantInt>(call1->getArgOperand(1));
+      if (!c1) continue;
+
+      llvm::BasicBlock *trapB = nullptr;
+      llvm::BasicBlock *B2 = nullptr;
+      if (cmp1->getPredicate() == llvm::ICmpInst::ICMP_NE) {
+        trapB = br1->getSuccessor(0);
+        B2 = br1->getSuccessor(1);
+      } else if (cmp1->getPredicate() == llvm::ICmpInst::ICMP_EQ) {
+        B2 = br1->getSuccessor(0);
+        trapB = br1->getSuccessor(1);
+      } else {
+        continue;
+      }
+      if (!B2 || B2 == &B1 || B2->getSinglePredecessor() != &B1) continue;
+
+      bool cleanTail1 = true;
+      for (auto it = std::next(call1->getIterator()); it != B1.end(); ++it) {
+        if (&*it != cmp1 && &*it != br1) { cleanTail1 = false; break; }
+      }
+      if (!cleanTail1) continue;
+
+      llvm::CallInst *call2 = nullptr;
+      bool safePrefix = true;
+      for (auto &I : *B2) {
+        if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&I)) {
+          if (ci->getCalledFunction() && ci->getCalledFunction()->getName() == "tsfg_rt_fuel_step") {
+            call2 = ci;
+            break;
+          }
+          safePrefix = false;
+          break;
+        }
+        if (I.mayWriteToMemory() || I.mayThrow()) {
+          safePrefix = false;
+          break;
+        }
+      }
+      if (!safePrefix || !call2 || !call2->hasOneUse()) continue;
+      if (call2->getArgOperand(0) != call1->getArgOperand(0)) continue;
+      auto *c2 = llvm::dyn_cast<llvm::ConstantInt>(call2->getArgOperand(1));
+      if (!c2) continue;
+      uint64_t sum = c1->getZExtValue() + c2->getZExtValue();
+      if (sum > 0x7FFFFFFFULL) continue;
+
+      auto *br2 = llvm::dyn_cast<llvm::BranchInst>(B2->getTerminator());
+      if (!br2 || !br2->isConditional()) continue;
+      auto *cmp2 = llvm::dyn_cast<llvm::ICmpInst>(br2->getCondition());
+      if (!cmp2 || cmp2->getOperand(0) != call2 || !cmp2->hasOneUse()) continue;
+      auto *zero2 = llvm::dyn_cast<llvm::ConstantInt>(cmp2->getOperand(1));
+      if (!zero2 || !zero2->isZero()) continue;
+
+      llvm::BasicBlock *trapB2 = nullptr;
+      llvm::BasicBlock *B3 = nullptr;
+      if (cmp2->getPredicate() == llvm::ICmpInst::ICMP_NE) {
+        trapB2 = br2->getSuccessor(0);
+        B3 = br2->getSuccessor(1);
+      } else if (cmp2->getPredicate() == llvm::ICmpInst::ICMP_EQ) {
+        B3 = br2->getSuccessor(0);
+        trapB2 = br2->getSuccessor(1);
+      } else {
+        continue;
+      }
+      if (trapB2 != trapB || !B3) continue;
+
+      bool cleanTail2 = true;
+      for (auto it = std::next(call2->getIterator()); it != B2->end(); ++it) {
+        if (&*it != cmp2 && &*it != br2) { cleanTail2 = false; break; }
+      }
+      if (!cleanTail2) continue;
+
+      call1->setArgOperand(1, llvm::ConstantInt::get(c1->getType(), sum));
+      llvm::BranchInst::Create(B3, br2);
+      br2->eraseFromParent();
+      cmp2->eraseFromParent();
+      call2->eraseFromParent();
+      changed = true;
+      break;
+    }
+  }
+}
+
+} // namespace
+
+void optimizePreInlineRuntimeCalls(llvm::Module &llvmMod, bool coalesceFuel) {
+  for (auto &f : llvmMod) {
+    if (f.isDeclaration()) continue;
+    if (coalesceFuel) coalesceDominatedFuelStepsInFn(f);
+    sinkShadowFramePastZeroRootLeafExitInFn(f);
+  }
+}
+
 bool auditStrictIeee754Module(const llvm::Module &llvmMod, std::string &errorOut) {
   for (const auto &f : llvmMod) {
     if (f.isDeclaration()) continue;
@@ -1010,6 +1387,9 @@ bool auditStrictIeee754Module(const llvm::Module &llvmMod, std::string &errorOut
       errorOut = "[e3-strict-fp-violation] forbidden +relaxed-simd feature emitted in function '" +
                  f.getName().str() + "'";
       return false;
+    }
+    if (f.hasFnAttribute("tsfg-fast-math")) {
+      continue;
     }
     if (!f.hasFnAttribute("fp-contract") ||
         f.getFnAttribute("fp-contract").getValueAsString() != "off") {

@@ -189,6 +189,30 @@ pub fn freeObjectRaw(allocator: std.mem.Allocator, obj: *GcObject) void {
     }
 }
 
+
+/// Fast 8-byte-aligned memory zeroing using 16-byte SIMD vector stores + 64-bit tail,
+/// preventing LLVM LoopIdiomRecognize from lowering to Zig's 1-byte-at-a-time `compiler_rt.memset`.
+pub inline fn zeroAlignedBytes8(base: [*]align(8) u8, byte_len: usize) void {
+    @setRuntimeSafety(false);
+    const words = byte_len >> 3;
+    const p64: [*]u64 = @ptrCast(base);
+    const Vec2 = @Vector(2, u64);
+    const z2: Vec2 = .{ 0, 0 };
+    var w: usize = 0;
+    while (w + 4 <= words) : (w += 4) {
+        @as(*align(8) Vec2, @ptrCast(p64 + w)).* = z2;
+        @as(*align(8) Vec2, @ptrCast(p64 + w + 2)).* = z2;
+        asm volatile ("" ::: .{});
+    }
+    if (w + 2 <= words) {
+        @as(*align(8) Vec2, @ptrCast(p64 + w)).* = z2;
+        w += 2;
+    }
+    if (w < words) {
+        p64[w] = 0;
+    }
+}
+
 inline fn slicePayloadZeroed(
     base: [*]align(8) u8,
     layout: BlockLayout,
@@ -197,7 +221,7 @@ inline fn slicePayloadZeroed(
     byte_len: usize,
 ) struct { scalars: []u64, edges: []?*GcObject, bytes: []u8 } {
     if (layout.total_bytes > layout.scalars_off) {
-        @memset(base[layout.scalars_off..layout.total_bytes], 0);
+        zeroAlignedBytes8(@alignCast(base + layout.scalars_off), layout.total_bytes - layout.scalars_off);
     }
     const scalars: []u64 = if (scalar_count > 0)
         @as([*]u64, @ptrCast(@alignCast(base + layout.scalars_off)))[0..scalar_count]
@@ -256,6 +280,86 @@ pub fn ensureBudget(self: *GenGc, additional_bytes: usize) GcError!void {
     }
 }
 
+/// Ultra-fast inline bump-pointer nursery allocation when the active `NurseryChunk`, `self.young`,
+/// and `max_heap_bytes` have immediate headroom (zero calls, zero checked-math branches, zero GC relocation!).
+pub inline fn allocNurseryFullFast(
+    self: *GenGc,
+    type_id: u64,
+    kind: ObjectKind,
+    scalar_count: usize,
+    edge_count: usize,
+    byte_len: usize,
+) ?*GcObject {
+    @setRuntimeSafety(false);
+    if (self.gc_stress_mode or self.young.items.len >= self.young.capacity) return null;
+    if (scalar_count > 2048 or edge_count > 2048 or byte_len > NURSERY_MAX_OBJ_BYTES) return null;
+    const hdr_size = comptime std.mem.alignForward(usize, @sizeOf(GcObject), 8);
+    const scalars_bytes = scalar_count * @sizeOf(u64);
+    const edges_off = hdr_size + scalars_bytes;
+    const edges_bytes = edge_count * @sizeOf(?*GcObject);
+    const bytes_off = edges_off + edges_bytes;
+    const end_raw = bytes_off + byte_len;
+    const layout_total = (end_raw + 7) & ~@as(usize, 7);
+    if (layout_total > NURSERY_MAX_OBJ_BYTES or self.nursery.cursor + layout_total > self.nursery.cap) return null;
+    const approx_bytes = @sizeOf(GcObject) + scalars_bytes + edges_bytes + byte_len;
+    if (self.stats.live_bytes + approx_bytes > self.max_heap_bytes or layout_total > self.nursery.maxObjBytes(self.max_heap_bytes)) return null;
+
+    const base: [*]align(8) u8 = @alignCast(self.nursery.cur_base.? + self.nursery.cursor);
+    self.nursery.cursor += layout_total;
+    if (layout_total > hdr_size) {
+        zeroAlignedBytes8(@alignCast(base + hdr_size), layout_total - hdr_size);
+    }
+
+    const scalars: []u64 = if (scalar_count > 0)
+        @as([*]u64, @ptrCast(@alignCast(base + hdr_size)))[0..scalar_count]
+    else
+        &.{};
+    const edges: []?*GcObject = if (edge_count > 0)
+        @as([*]?*GcObject, @ptrCast(@alignCast(base + edges_off)))[0..edge_count]
+    else
+        &.{};
+    const bytes: []u8 = if (byte_len > 0)
+        (base + bytes_off)[0..byte_len]
+    else
+        &.{};
+
+    const obj: *GcObject = @ptrCast(base);
+    obj.* = .{
+        .id = self.next_id,
+        .type_id = type_id,
+        .kind = kind,
+        .generation = .young,
+        .age = 0,
+        .color = if (self.major_marking_active) .black else .white,
+        .in_remembered_set = false,
+        .alloc_mode = .nursery,
+        .detached_mask = 0,
+        .in_heap_backed_list = false,
+        .scalars = scalars,
+        .edges = edges,
+        .bytes = bytes,
+        .approx_bytes = approx_bytes,
+        .block_bytes = 0,
+        .forward_ptr = null,
+    };
+    self.young.appendAssumeCapacity(obj);
+    self.next_id += 1;
+    self.young_bytes += approx_bytes;
+    self.stats.live_bytes += approx_bytes;
+    self.stats.young_count = self.young.items.len;
+    return obj;
+}
+
+pub inline fn allocNurseryObjectFast(
+    self: *GenGc,
+    type_id: u64,
+    kind: ObjectKind,
+    scalar_count: usize,
+    edge_count: usize,
+) ?*GcObject {
+    return allocNurseryFullFast(self, type_id, kind, scalar_count, edge_count, 0);
+}
+
 /// Allocate a new object in the moving young generation using bump-pointer nursery (small/medium)
 /// or single-block contiguous allocation (large), strictly enforcing `max_heap_bytes`.
 pub fn allocFull(
@@ -266,6 +370,7 @@ pub fn allocFull(
     edge_count: usize,
     byte_len: usize,
 ) GcError!*GcObject {
+    if (allocNurseryFullFast(self, type_id, kind, scalar_count, edge_count, byte_len)) |fast_obj| return fast_obj;
     const layout = try computeBlockLayout(scalar_count, edge_count, byte_len);
     const total_bytes = GenGc.objectBytesFull(scalar_count, edge_count, byte_len);
     try ensureBudget(self, total_bytes);
@@ -372,7 +477,7 @@ pub fn resizePayload(
         } else self.allocator.alloc(u64, new_scalar_count) catch return error.OutOfMemory;
         const copy_n = @min(obj.scalars.len, new_scalar_count);
         if (copy_n > 0) @memcpy(s[0..copy_n], obj.scalars[0..copy_n]);
-        if (new_scalar_count > copy_n) @memset(s[copy_n..], 0);
+        if (new_scalar_count > copy_n) zeroAlignedBytes8(@ptrCast(@alignCast(s.ptr + copy_n)), (new_scalar_count - copy_n) * @sizeOf(u64));
         break :blk s;
     } else &.{};
     errdefer if (scalars_changed and !scalars_in_nursery and new_scalars.len > 0) self.allocator.free(new_scalars);
@@ -387,7 +492,7 @@ pub fn resizePayload(
         } else self.allocator.alloc(?*GcObject, new_edge_count) catch return error.OutOfMemory;
         const copy_n = @min(obj.edges.len, new_edge_count);
         if (copy_n > 0) @memcpy(e[0..copy_n], obj.edges[0..copy_n]);
-        if (new_edge_count > copy_n) @memset(e[copy_n..], null);
+        if (new_edge_count > copy_n) zeroAlignedBytes8(@ptrCast(@alignCast(e.ptr + copy_n)), (new_edge_count - copy_n) * @sizeOf(?*GcObject));
         break :blk e;
     } else &.{};
     errdefer if (edges_changed and !edges_in_nursery and new_edges.len > 0) self.allocator.free(new_edges);
@@ -649,6 +754,11 @@ pub fn collectMinor(self: *GenGc) GcError!void {
     self.scan_queue.clearRetainingCapacity();
 
     self.young_bytes = next_young_bytes;
+    if (!self.gc_stress_mode) {
+        const half_max = @max(gc_mod.DEFAULT_YOUNG_GC_THRESHOLD_BYTES, self.max_heap_bytes / 2);
+        self.young_gc_threshold = @min(half_max, @max(gc_mod.DEFAULT_YOUNG_GC_THRESHOLD_BYTES, next_young_bytes *| 2 + (next_young_bytes >> 1)));
+        self.young_gc_object_threshold = @max(gc_mod.DEFAULT_YOUNG_GC_OBJECT_THRESHOLD, self.young.items.len *| 2 + (self.young.items.len >> 1));
+    }
     self.stats.live_bytes -|= swept_bytes;
     self.stats.objects_swept += swept_count;
     self.stats.young_count = self.young.items.len;

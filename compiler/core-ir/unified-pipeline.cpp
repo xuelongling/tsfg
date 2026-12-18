@@ -2,6 +2,7 @@
 #include "unified-pipeline.h"
 #include "c-abi/aot-entry-emit.h"
 #include "unified/aot/aot-loop-simd.h"
+#include "unified/hir-opt-sroa.h"
 #include "unified-bytecode.h"
 #include "unified-hir.h"
 #include "unified-mlir-aot.h"
@@ -440,6 +441,14 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       llvm::errs() << '\n';
     }
     return 3;
+  }
+
+  // 2b. Run Tier-4 Core-IR Mid-End `HirValueSroaAndFlatArrayPass` on non-SPIRV/ABI modes.
+  if (emitMode != "abi" && emitMode != "spirv") {
+    HirSroaOptOptions sroaOpts;
+    sroaOpts.allowClassMethodInlining = (!useHotCalls && optLevel >= 2);
+    sroaOpts.allowGlobalLoopHoisting = true;
+    (void)runHirValueSroaAndFlatArrayPass(prog, sroaOpts);
   }
 
   // 3. Dispatch emission mode.

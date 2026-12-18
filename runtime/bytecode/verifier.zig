@@ -395,7 +395,7 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
             if (std.mem.eql(u8, &prev.function_id, &fid)) return error.DuplicateFunctionId;
         }
         const param_count = try cur.readInt(u16);
-        const reg_count = try cur.readInt(u16);
+        var reg_count = try cur.readInt(u16);
         if (reg_count == 0 or reg_count > MAX_REGS or param_count > reg_count) return error.InvalidRegisterCount;
         const ref_reg_mask = try cur.readInt(u64);
         if (reg_count < 64) {
@@ -894,7 +894,8 @@ pub fn verifyAndPredecode(allocator: std.mem.Allocator, bytes: []const u8, expec
 
         // Build post-verification immutable 16-byte aligned predecoded hot streams,
         // cold diagnostic side table, and branch-target/liveness-safe superinstructions.
-        var predecoded_fn = try predecode.buildPredecodedFunctionWithMask(allocator, unfused, spans, handlers, is_target, ref_reg_mask);
+        try predecode.regtypes.splitPolymorphicScalarWebs(allocator, unfused, handlers, param_count, &reg_count, ref_reg_mask);
+        var predecoded_fn = try predecode.buildPredecodedFunctionFull(allocator, unfused, spans, handlers, is_target, ref_reg_mask, param_count, type_table);
         errdefer predecoded_fn.deinit(allocator);
         mod_predecode_stats.addFunctionStats(predecoded_fn.stats);
 

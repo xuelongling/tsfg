@@ -62,6 +62,12 @@ std::vector<bool> computePureScalarNoGcMask(const HirProgram &prog,
                                             const std::vector<bool> &emitFnMask,
                                             const std::map<uint32_t, uint32_t> &patchSlotByFnIdx);
 
+std::vector<bool> computeNoGcTriggerMask(const HirProgram &prog,
+                                         const AotEmitOptions &opts,
+                                         const std::vector<bool> &emitFnMask,
+                                         const std::vector<bool> &fnNeedsEnvParam,
+                                         const std::map<uint32_t, uint32_t> &patchSlotByFnIdx);
+
 // Emit `int32_t tsfg_aot_profile_id(void)` (or `<staticPrefix>profile_id`) returning `0|1|2`.
 void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
                         const char *targetCpu, const char *targetFeatures,

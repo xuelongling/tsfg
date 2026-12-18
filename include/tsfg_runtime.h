@@ -532,6 +532,13 @@ int32_t tsfg_module_call(
     uint32_t argc,
     TsfgVal* out_val
 );
+int32_t tsfg_module_call_idx(
+    TsfgModuleHandle mod,
+    uint32_t fn_idx,
+    const TsfgVal* args,
+    uint32_t argc,
+    TsfgVal* out_val
+);
 
 /* ========================================================================= */
 /* AOT Execution Context, Semantic Fuel, Traps & Managed Exceptions          */
@@ -969,6 +976,13 @@ int32_t  tsfg_web_ecs_run_wave(TsfgEngineHandle eng, uint32_t entity_count, uint
 void     tsfg_web_gc_shadow_push(uint32_t frame_ptr);
 void     tsfg_web_gc_shadow_pop(void);
 uint32_t tsfg_web_gc_collect(TsfgEngineHandle eng);
+
+/* Monomorphic i32-keyed Map / Set C-ABI Fast Paths */
+TSFG_RT_API TsfgVal tsfg_rt_map_get_i32(TsfgEngineHandle eng, void* map_raw, int32_t key_i32);
+TSFG_RT_API void    tsfg_rt_map_set_i32(TsfgEngineHandle eng, void* map_raw, int32_t key_i32, TsfgVal val);
+TSFG_RT_API int32_t tsfg_rt_map_has_i32(TsfgEngineHandle eng, void* map_raw, int32_t key_i32);
+TSFG_RT_API int32_t tsfg_rt_set_has_i32(TsfgEngineHandle eng, void* set_raw, int32_t val_i32);
+TSFG_RT_API void    tsfg_rt_set_add_i32(TsfgEngineHandle eng, void* set_raw, int32_t val_i32);
 
 #ifdef __cplusplus
 }

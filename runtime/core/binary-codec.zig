@@ -72,11 +72,13 @@ pub const BackingKind = enum(u8) {
     gc_span = 2,
 };
 
-pub const ByteCursorSlot = struct {
+pub const ByteCursorSlot = extern struct {
     generation: u32 = 1,
     backing: BackingKind = .empty,
     is_writer: bool = false,
+    pad0: u16 = 0,
     offset: u32 = 0,
+    pad1: u32 = 0,
     scratch_handle: u64 = 0,
     gc_span: ?*GcObject = null,
 };
@@ -284,6 +286,20 @@ fn viewLen(rt: *R06Runtime, slot: *const ByteCursorSlot) RuntimeError!u32 {
 }
 
 fn readBytesChecked(rt: *R06Runtime, slot: *ByteCursorSlot, comptime width: u32) RuntimeError![width]u8 {
+    if (slot.backing == .scratch_span) {
+        if (rt.activeArena().resolveScratchFast(slot.scratch_handle)) |view| {
+            if (view.elem_kind == values.SCRATCH_ELEM_U8) {
+                const off64: u64 = slot.offset;
+                const end64: u64 = off64 + width;
+                if (end64 <= view.len) {
+                    var out_fast: [width]u8 = undefined;
+                    @memcpy(&out_fast, (view.ptr + slot.offset)[0..width]);
+                    slot.offset = @intCast(end64);
+                    return out_fast;
+                }
+            }
+        }
+    }
     const total_len = try viewLen(rt, slot);
     const end = std.math.add(u32, slot.offset, width) catch return error.IndexOutOfBounds;
     if (end > total_len) return error.IndexOutOfBounds;
@@ -317,6 +333,19 @@ fn readBytesChecked(rt: *R06Runtime, slot: *ByteCursorSlot, comptime width: u32)
 
 fn writeBytesChecked(rt: *R06Runtime, slot: *ByteCursorSlot, comptime width: u32, bytes: [width]u8) RuntimeError!void {
     if (!slot.is_writer) return error.SpanReadOnly;
+    if (slot.backing == .scratch_span) {
+        if (rt.activeArena().resolveScratchFast(slot.scratch_handle)) |view| {
+            if (view.elem_kind == values.SCRATCH_ELEM_U8 and view.is_mut != 0) {
+                const off64: u64 = slot.offset;
+                const end64: u64 = off64 + width;
+                if (end64 <= view.len) {
+                    @memcpy((view.ptr + slot.offset)[0..width], &bytes);
+                    slot.offset = @intCast(end64);
+                    return;
+                }
+            }
+        }
+    }
     const total_len = try viewLen(rt, slot);
     const end = std.math.add(u32, slot.offset, width) catch return error.IndexOutOfBounds;
     if (end > total_len) return error.IndexOutOfBounds;

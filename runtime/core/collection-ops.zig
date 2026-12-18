@@ -28,6 +28,13 @@ inline fn readBucket(bytes: []const u8, idx: usize) u32 {
 inline fn writeBucket(bytes: []u8, idx: usize, val: u32) void {
     std.mem.writeInt(u32, bytes[idx * 4 ..][0..4], val, .little);
 }
+inline fn zeroBytesFast(bytes: []u8) void {
+    if (bytes.len >= 8 and (@intFromPtr(bytes.ptr) & 7) == 0 and (bytes.len & 7) == 0) {
+        gc_mod.nursery_mod.zeroAlignedBytes8(@alignCast(bytes.ptr), bytes.len);
+    } else {
+        @memset(bytes, 0);
+    }
+}
 
 pub fn allocMap(rt: *R06Runtime) RuntimeError!*GcObject {
     const init_cap: usize = 4;
@@ -43,7 +50,40 @@ pub fn mapSize(map_obj: *const GcObject) u32 {
     return map_obj.aux_u32;
 }
 
+pub inline fn hashI32Key(key_i32: i32) u64 {
+    const f: f64 = @floatFromInt(key_i32);
+    const norm_bits: u64 = if (key_i32 == 0) 0 else @bitCast(f);
+    return values.hashU64(norm_bits ^ 0x1111_2222_3333_4444);
+}
+
+pub inline fn mapFindSlotI32(map_obj: *const GcObject, key_i32: i32) ?usize {
+    const bcount = map_obj.bytes.len / 4;
+    if (bcount == 0 or map_obj.aux_u32 == 0) return null;
+    const mask = bcount - 1;
+    var h: usize = @intCast(hashI32Key(key_i32) & mask);
+    var probes: usize = 0;
+    const sc = map_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(map_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return null;
+        if (b != BUCKET_TOMB) {
+            const slot: usize = b - 1;
+            const meta = sc[4 * slot];
+            const ktag: u16 = @truncate(meta);
+            if (ktag == values.TAG_I32) {
+                if (@as(i32, @bitCast(@as(u32, @truncate(sc[4 * slot + 1])))) == key_i32) return slot;
+            } else if (ktag != TAG_DELETED_SLOT) {
+                const k = unpackVal(meta, sc[4 * slot + 1], map_obj.edges[2 * slot]);
+                if (sameValueZero(k, TsfgVal.fromI32(key_i32))) return slot;
+            }
+        }
+        h = (h + 1) & mask;
+    }
+    return null;
+}
+
 fn mapFindSlot(map_obj: *const GcObject, key: TsfgVal) ?usize {
+    if (key.tag == values.TAG_I32) return mapFindSlotI32(map_obj, key.asI32());
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return null;
     const mask = bcount - 1;
@@ -60,6 +100,69 @@ fn mapFindSlot(map_obj: *const GcObject, key: TsfgVal) ?usize {
         h = (h + 1) & mask;
     }
     return null;
+}
+
+pub fn mapGetI32(map_obj: *const GcObject, key_i32: i32) RuntimeError!TsfgVal {
+    if (map_obj.kind != .map_obj) return error.InvalidObject;
+    const slot = mapFindSlotI32(map_obj, key_i32) orelse return TsfgVal.undef();
+    return unpackVal(map_obj.scalars[4 * slot + 2], map_obj.scalars[4 * slot + 3], map_obj.edges[2 * slot + 1]);
+}
+
+pub fn mapHasI32(map_obj: *const GcObject, key_i32: i32) RuntimeError!bool {
+    if (map_obj.kind != .map_obj) return error.InvalidObject;
+    return mapFindSlotI32(map_obj, key_i32) != null;
+}
+
+pub fn mapSetI32(rt: *R06Runtime, map_slot: *?*GcObject, key_i32: i32, val_in: TsfgVal) RuntimeError!void {
+    var m = map_slot.* orelse return error.InvalidObject;
+    if (m.kind != .map_obj) return error.InvalidObject;
+    if (mapFindSlotI32(m, key_i32)) |slot| {
+        m.scalars[4 * slot + 2] = packMeta(val_in.tag, val_in.flags, val_in.aux);
+        if (val_in.isManaged()) {
+            const vc = val_in.asGcPtr();
+            m.scalars[4 * slot + 3] = if (vc) |c| c.id else 0;
+            try rt.gc.writeEdge(m, 2 * slot + 1, vc);
+        } else {
+            m.scalars[4 * slot + 3] = val_in.payload;
+            if (m.edges[2 * slot + 1] != null) try rt.gc.writeEdge(m, 2 * slot + 1, null);
+        }
+        return;
+    }
+    const cap = m.edges.len / 2;
+    const bcount = m.bytes.len / 4;
+    var k_gc: ?*GcObject = null;
+    var v_gc = val_in.asGcPtr();
+    if (m.aux_u32_2 >= cap or (@as(u64, m.aux_u32) + m.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
+        m = try mapRehashAndGrow(rt, map_slot, &k_gc, &v_gc);
+    }
+    const val = if (val_in.isManaged()) val_in.withGcPtr(v_gc) else val_in;
+    const slot: usize = m.aux_u32_2;
+    m.scalars[4 * slot + 0] = values.TAG_I32;
+    m.scalars[4 * slot + 1] = @as(u32, @bitCast(key_i32));
+    if (m.edges[2 * slot] != null) try rt.gc.writeEdge(m, 2 * slot, null);
+    m.scalars[4 * slot + 2] = packMeta(val.tag, val.flags, val.aux);
+    if (val.isManaged()) {
+        const vc = val.asGcPtr();
+        m.scalars[4 * slot + 3] = if (vc) |c| c.id else 0;
+        try rt.gc.writeEdge(m, 2 * slot + 1, vc);
+    } else {
+        m.scalars[4 * slot + 3] = val.payload;
+        if (m.edges[2 * slot + 1] != null) try rt.gc.writeEdge(m, 2 * slot + 1, null);
+    }
+    const cur_bcount = m.bytes.len / 4;
+    const mask = cur_bcount - 1;
+    var h: usize = @intCast(hashI32Key(key_i32) & mask);
+    while (true) {
+        const b = readBucket(m.bytes, h);
+        if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
+            if (b == BUCKET_TOMB and m.aux_u64 > 0) m.aux_u64 -= 1;
+            writeBucket(m.bytes, h, @intCast(slot + 1));
+            break;
+        }
+        h = (h + 1) & mask;
+    }
+    m.aux_u32 += 1;
+    m.aux_u32_2 += 1;
 }
 
 pub fn mapGet(map_obj: *const GcObject, key: TsfgVal) RuntimeError!TsfgVal {
@@ -106,7 +209,7 @@ pub fn mapDelete(rt: *R06Runtime, map_obj: *GcObject, key: TsfgVal) RuntimeError
 
 pub fn mapClear(rt: *R06Runtime, map_obj: *GcObject) RuntimeError!void {
     if (map_obj.kind != .map_obj) return error.InvalidObject;
-    @memset(map_obj.bytes, 0);
+    zeroBytesFast(map_obj.bytes);
     @memset(map_obj.scalars, 0);
     for (0..map_obj.edges.len) |i| {
         try rt.gc.writeEdge(map_obj, i, null);
@@ -141,7 +244,7 @@ fn mapRehashAndGrow(rt: *R06Runtime, map_slot: *?*GcObject, k_pin: *?*GcObject, 
     v_pin.* = pin[2].ptr;
 
     // Compact live entries in-place & rebuild open-addressing hash buckets
-    @memset(m.bytes, 0);
+    zeroBytesFast(m.bytes);
     const mask = new_buckets - 1;
     var write_slot: usize = 0;
     const old_used: usize = m.aux_u32_2;
@@ -301,7 +404,34 @@ pub fn setSize(set_obj: *const GcObject) u32 {
     return set_obj.aux_u32;
 }
 
+pub inline fn setFindSlotI32(set_obj: *const GcObject, val_i32: i32) ?usize {
+    const bcount = set_obj.bytes.len / 4;
+    if (bcount == 0 or set_obj.aux_u32 == 0) return null;
+    const mask = bcount - 1;
+    var h: usize = @intCast(hashI32Key(val_i32) & mask);
+    var probes: usize = 0;
+    const sc = set_obj.scalars;
+    while (probes < bcount) : (probes += 1) {
+        const b = readBucket(set_obj.bytes, h);
+        if (b == BUCKET_EMPTY) return null;
+        if (b != BUCKET_TOMB) {
+            const slot: usize = b - 1;
+            const meta = sc[2 * slot];
+            const etag: u16 = @truncate(meta);
+            if (etag == values.TAG_I32) {
+                if (@as(i32, @bitCast(@as(u32, @truncate(sc[2 * slot + 1])))) == val_i32) return slot;
+            } else if (etag != TAG_DELETED_SLOT) {
+                const elem = unpackVal(meta, sc[2 * slot + 1], set_obj.edges[slot]);
+                if (sameValueZero(elem, TsfgVal.fromI32(val_i32))) return slot;
+            }
+        }
+        h = (h + 1) & mask;
+    }
+    return null;
+}
+
 fn setFindSlot(set_obj: *const GcObject, val: TsfgVal) ?usize {
+    if (val.tag == values.TAG_I32) return setFindSlotI32(set_obj, val.asI32());
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return null;
     const mask = bcount - 1;
@@ -318,6 +448,41 @@ fn setFindSlot(set_obj: *const GcObject, val: TsfgVal) ?usize {
         h = (h + 1) & mask;
     }
     return null;
+}
+
+pub fn setHasI32(set_obj: *const GcObject, val_i32: i32) RuntimeError!bool {
+    if (set_obj.kind != .set_obj) return error.InvalidObject;
+    return setFindSlotI32(set_obj, val_i32) != null;
+}
+
+pub fn setAddI32(rt: *R06Runtime, set_slot: *?*GcObject, val_i32: i32) RuntimeError!void {
+    var s = set_slot.* orelse return error.InvalidObject;
+    if (s.kind != .set_obj) return error.InvalidObject;
+    if (setFindSlotI32(s, val_i32) != null) return;
+    const cap = s.edges.len;
+    const bcount = s.bytes.len / 4;
+    var v_gc: ?*GcObject = null;
+    if (s.aux_u32_2 >= cap or (@as(u64, s.aux_u32) + s.aux_u64 + 1) * 10 >= @as(u64, bcount) * 7) {
+        s = try setRehashAndGrow(rt, set_slot, &v_gc);
+    }
+    const slot: usize = s.aux_u32_2;
+    s.scalars[2 * slot + 0] = values.TAG_I32;
+    s.scalars[2 * slot + 1] = @as(u32, @bitCast(val_i32));
+    if (s.edges[slot] != null) try rt.gc.writeEdge(s, slot, null);
+    const cur_bcount = s.bytes.len / 4;
+    const mask = cur_bcount - 1;
+    var h: usize = @intCast(hashI32Key(val_i32) & mask);
+    while (true) {
+        const b = readBucket(s.bytes, h);
+        if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
+            if (b == BUCKET_TOMB and s.aux_u64 > 0) s.aux_u64 -= 1;
+            writeBucket(s.bytes, h, @intCast(slot + 1));
+            break;
+        }
+        h = (h + 1) & mask;
+    }
+    s.aux_u32 += 1;
+    s.aux_u32_2 += 1;
 }
 
 pub fn setHas(set_obj: *const GcObject, val: TsfgVal) RuntimeError!bool {
@@ -355,7 +520,7 @@ pub fn setDelete(rt: *R06Runtime, set_obj: *GcObject, val: TsfgVal) RuntimeError
 
 pub fn setClear(rt: *R06Runtime, set_obj: *GcObject) RuntimeError!void {
     if (set_obj.kind != .set_obj) return error.InvalidObject;
-    @memset(set_obj.bytes, 0);
+    zeroBytesFast(set_obj.bytes);
     @memset(set_obj.scalars, 0);
     for (0..set_obj.edges.len) |i| {
         try rt.gc.writeEdge(set_obj, i, null);
@@ -387,7 +552,7 @@ fn setRehashAndGrow(rt: *R06Runtime, set_slot: *?*GcObject, v_pin: *?*GcObject) 
     set_slot.* = s;
     v_pin.* = pin[1].ptr;
 
-    @memset(s.bytes, 0);
+    zeroBytesFast(s.bytes);
     const mask = new_buckets - 1;
     var write_slot: usize = 0;
     const old_used: usize = s.aux_u32_2;
@@ -459,6 +624,17 @@ pub fn setValuesArray(rt: *R06Runtime, set_slot: *?*GcObject) RuntimeError!*GcOb
     const s0 = set_slot.* orelse return error.InvalidObject;
     if (s0.kind != .set_obj) return error.InvalidObject;
 
+    var all_i32 = true;
+    const init_used: usize = s0.aux_u32_2;
+    for (0..init_used) |r| {
+        const etag: u16 = @truncate(s0.scalars[2 * r]);
+        if (etag == TAG_DELETED_SLOT) continue;
+        if (etag != values.TAG_I32) {
+            all_i32 = false;
+            break;
+        }
+    }
+
     var pin = [_]RootSlot{
         .{ .kind = .live_ref, .ptr = s0 },
         .{ .kind = .nullable_ref, .ptr = null }, // out_arr
@@ -466,6 +642,23 @@ pub fn setValuesArray(rt: *R06Runtime, set_slot: *?*GcObject) RuntimeError!*GcOb
     var frame = RootFrame{ .slots = &pin };
     rt.gc.pushRootFrame(&frame);
     defer rt.gc.popRootFrame(&frame);
+
+    if (all_i32) {
+        const live_cnt = s0.aux_u32;
+        const out_pk = try array_ops.allocPackedArray(rt, 6, live_cnt, live_cnt);
+        const s_fresh = pin[0].ptr.?;
+        var widx: usize = 0;
+        const used_fresh: usize = s_fresh.aux_u32_2;
+        for (0..used_fresh) |r| {
+            const etag: u16 = @truncate(s_fresh.scalars[2 * r]);
+            if (etag == TAG_DELETED_SLOT) continue;
+            const iv: i32 = @bitCast(@as(u32, @truncate(s_fresh.scalars[2 * r + 1])));
+            std.mem.writeInt(i32, out_pk.bytes[widx * 4 ..][0..4], iv, .little);
+            widx += 1;
+        }
+        set_slot.* = s_fresh;
+        return out_pk;
+    }
 
     const out0 = try array_ops.allocArray(rt, 0, s0.aux_u32);
     pin[1].ptr = out0;

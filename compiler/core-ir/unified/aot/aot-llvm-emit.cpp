@@ -32,7 +32,12 @@
 #include "llvm/Target/TargetMachine.h"
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Triple.h"
+#include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/MDBuilder.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include <map>
 #include <mutex>
+#include <set>
 
 namespace tsfg::unified::aot {
 
@@ -40,6 +45,2638 @@ namespace {
 
 void ensureAotX86TargetInitialized() {
   tsfg::unified::cabi::ensureLlvmX86TargetsInitialized();
+}
+
+void stampFastInlineHelperAttrs(llvm::Function *fn, const char *targetCpu, const char *defaultFeatures) {
+  fn->addFnAttr("target-cpu", targetCpu);
+  fn->addFnAttr("target-features", defaultFeatures);
+  fn->addFnAttr("no-trapping-math", "true");
+  fn->addFnAttr("fp-contract", "off");
+  fn->addFnAttr(llvm::Attribute::NoUnwind);
+  fn->addFnAttr(llvm::Attribute::AlwaysInline);
+}
+
+llvm::Value *gepByteOffset(llvm::IRBuilder<> &b, llvm::Type *i8Ty, llvm::Value *base, uint64_t off) {
+  if (off == 0) return base;
+  return b.CreateInBoundsGEP(i8Ty, base, b.getInt64(off));
+}
+
+llvm::Value *emitIsManagedTag16(llvm::IRBuilder<> &b, llvm::Value *tag16) {
+  // Managed tags: 5..9 (REF..STRING) or 14..15 (MAP..SET)
+  auto *sub5 = b.CreateSub(tag16, b.getInt16(5));
+  auto *in5_9 = b.CreateICmpULT(sub5, b.getInt16(5));
+  auto *sub14 = b.CreateSub(tag16, b.getInt16(14));
+  auto *in14_15 = b.CreateICmpULT(sub14, b.getInt16(2));
+  return b.CreateOr(in5_9, in14_15);
+}
+
+void inlineAllCallsToWrapper(llvm::Function *origDecl, llvm::Function *wrapper) {
+  if (!origDecl || !wrapper) return;
+  if (llvm::verifyFunction(*wrapper, &llvm::errs())) {
+    llvm::report_fatal_error("Invalid inline runtime fast-path wrapper IR");
+  }
+  llvm::SmallVector<llvm::CallBase *, 32> sites;
+  for (llvm::User *u : origDecl->users()) {
+    if (auto *cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+      if (cb->getCalledFunction() == origDecl && cb->getFunction() != wrapper) {
+        sites.push_back(cb);
+      }
+    }
+  }
+  for (llvm::CallBase *cb : sites) {
+    cb->setCalledFunction(wrapper);
+    llvm::InlineFunctionInfo ifi;
+    llvm::InlineFunction(*cb, ifi);
+  }
+  if (wrapper->use_empty()) {
+    wrapper->eraseFromParent();
+  }
+}
+
+void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
+                                          const char *targetCpu,
+                                          const char *defaultFeatures) {
+  llvm::LLVMContext &ctx = llvmMod.getContext();
+  llvm::MDBuilder mdb(ctx);
+  llvm::MDNode *hotWeights = mdb.createBranchWeights(2000, 1);
+  llvm::MDNode *invLoadMD = llvm::MDNode::get(ctx, {});
+
+  // 5 pairwise-disjoint memory alias scopes enabling LLVM LICM/GVN/EarlyCSE across inline fast paths
+  // (external C calls carry no !noalias metadata, so external calls conservatively clobber all scopes).
+  llvm::MDNode *rtDom = mdb.createAnonymousAliasScopeDomain("__tsfg_rt_mem_dom");
+  llvm::MDNode *scFuel = mdb.createAnonymousAliasScope(rtDom, "fuel");
+  llvm::MDNode *scTrap = mdb.createAnonymousAliasScope(rtDom, "trap_exc");
+  llvm::MDNode *scGcCtrl = mdb.createAnonymousAliasScope(rtDom, "gc_ctrl");
+  llvm::MDNode *scGcHdr = mdb.createAnonymousAliasScope(rtDom, "gc_hdr");
+  llvm::MDNode *scPay = mdb.createAnonymousAliasScope(rtDom, "payload");
+  llvm::MDNode *scCurOff = mdb.createAnonymousAliasScope(rtDom, "byte_cur_off");
+
+  auto mkList = [&](std::initializer_list<llvm::Metadata *> mds) {
+    return llvm::MDNode::get(ctx, llvm::SmallVector<llvm::Metadata *, 6>(mds.begin(), mds.end()));
+  };
+  llvm::MDNode *asFuel = mkList({scFuel});
+  llvm::MDNode *naFuel = mkList({scTrap, scGcCtrl, scGcHdr, scPay, scCurOff});
+  llvm::MDNode *asTrap = mkList({scTrap});
+  llvm::MDNode *naTrap = mkList({scFuel, scGcCtrl, scGcHdr, scPay, scCurOff});
+  llvm::MDNode *asGcCtrl = mkList({scGcCtrl});
+  llvm::MDNode *naGcCtrl = mkList({scFuel, scTrap, scGcHdr, scPay, scCurOff});
+  llvm::MDNode *asGcHdr = mkList({scGcHdr});
+  llvm::MDNode *naGcHdr = mkList({scFuel, scTrap, scGcCtrl, scPay, scCurOff});
+  llvm::MDNode *asPay = mkList({scPay});
+  llvm::MDNode *naPay = mkList({scFuel, scTrap, scGcCtrl, scGcHdr, scCurOff});
+  llvm::MDNode *asCurOff = mkList({scCurOff});
+  llvm::MDNode *naCurOff = mkList({scFuel, scTrap, scGcCtrl, scGcHdr, scPay});
+
+  auto tagScope = [](llvm::Instruction *inst, llvm::MDNode *as, llvm::MDNode *na) -> llvm::Instruction * {
+    inst->setMetadata(llvm::LLVMContext::MD_alias_scope, as);
+    inst->setMetadata(llvm::LLVMContext::MD_noalias, na);
+    return inst;
+  };
+  auto ldScoped = [&](llvm::IRBuilder<> &b, llvm::Type *ty, llvm::Value *ptr, llvm::MDNode *as, llvm::MDNode *na) {
+    auto *li = b.CreateLoad(ty, ptr);
+    tagScope(li, as, na);
+    return li;
+  };
+  auto stScoped = [&](llvm::IRBuilder<> &b, llvm::Value *val, llvm::Value *ptr, llvm::MDNode *as, llvm::MDNode *na) {
+    auto *si = b.CreateStore(val, ptr);
+    tagScope(si, as, na);
+    return si;
+  };
+
+  auto *i8Ty = llvm::Type::getInt8Ty(ctx);
+  auto *i16Ty = llvm::Type::getInt16Ty(ctx);
+  auto *i32Ty = llvm::Type::getInt32Ty(ctx);
+  auto *i64Ty = llvm::Type::getInt64Ty(ctx);
+  auto *f32Ty = llvm::Type::getFloatTy(ctx);
+  auto *f64Ty = llvm::Type::getDoubleTy(ctx);
+  auto *ptrTy = llvm::PointerType::getUnqual(ctx);
+  auto *pairTy = llvm::StructType::get(ctx, {i64Ty, i64Ty}, false);
+  auto *tsfgValTy = llvm::StructType::get(ctx, {i16Ty, i16Ty, i32Ty, i64Ty}, false);
+
+  auto loadFastHdrPtr = [&](llvm::IRBuilder<> &b, llvm::Value *eng, int64_t off) -> llvm::LoadInst * {
+    llvm::Value *addr = (off == 0) ? eng : gepByteOffset(b, i8Ty, eng, off);
+    auto *li = b.CreateLoad(ptrTy, addr);
+    li->setMetadata(llvm::LLVMContext::MD_invariant_load, invLoadMD);
+    return li;
+  };
+
+  auto makePair = [](llvm::IRBuilder<> &b, llvm::StructType *pTy, llvm::Value *lo, llvm::Value *hi) {
+    llvm::Value *agg = llvm::PoisonValue::get(pTy);
+    agg = b.CreateInsertValue(agg, lo, {0});
+    agg = b.CreateInsertValue(agg, hi, {1});
+    return agg;
+  };
+
+  // 0a. tsfg_rt_push_shadow_frame(ptr eng, ptr sf) -> void
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_push_shadow_frame");
+      orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_push_sf", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *okB = llvm::BasicBlock::Create(ctx, "ok", w);
+    auto *doneB = llvm::BasicBlock::Create(ctx, "done", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *sf = w->getArg(1);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    auto *ok = b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpNE(sf, nullPtr));
+    b.CreateCondBr(ok, okB, doneB, hotWeights);
+    b.SetInsertPoint(okB);
+    auto *topPtr = loadFastHdrPtr(b, eng, 64);
+    auto *oldTop = ldScoped(b, ptrTy, topPtr, asGcCtrl, naGcCtrl);
+    stScoped(b, oldTop, gepByteOffset(b, i8Ty, sf, 32), asGcCtrl, naGcCtrl);
+    stScoped(b, sf, topPtr, asGcCtrl, naGcCtrl);
+    b.CreateBr(doneB);
+    b.SetInsertPoint(doneB);
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 0b. tsfg_rt_pop_shadow_frame(ptr eng, ptr sf) -> void
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_pop_shadow_frame");
+      orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_pop_sf", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *fastB = llvm::BasicBlock::Create(ctx, "fast", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *sf = w->getArg(1);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    auto *ok = b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpNE(sf, nullPtr));
+    b.CreateCondBr(ok, chkB, slowB, hotWeights);
+    b.SetInsertPoint(chkB);
+    auto *topPtr = loadFastHdrPtr(b, eng, 64);
+    auto *curTop = ldScoped(b, ptrTy, topPtr, asGcCtrl, naGcCtrl);
+    b.CreateCondBr(b.CreateICmpEQ(curTop, sf), fastB, slowB, hotWeights);
+    b.SetInsertPoint(fastB);
+    auto *prevPtr = gepByteOffset(b, i8Ty, sf, 32);
+    auto *prev = ldScoped(b, ptrTy, prevPtr, asGcCtrl, naGcCtrl);
+    stScoped(b, prev, topPtr, asGcCtrl, naGcCtrl);
+    stScoped(b, nullPtr, prevPtr, asGcCtrl, naGcCtrl);
+    b.CreateRetVoid();
+    b.SetInsertPoint(slowB);
+    b.CreateCall(orig, {eng, sf});
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 0c. tsfg_rt_gc_safepoint(ptr eng) -> void
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_gc_safepoint");
+      orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_gc_safepoint", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *sfB = llvm::BasicBlock::Create(ctx, "sf", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *skipB = llvm::BasicBlock::Create(ctx, "skip", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    b.CreateCondBr(b.CreateICmpNE(eng, nullPtr), sfB, skipB, hotWeights);
+    b.SetInsertPoint(sfB);
+    auto *top = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 64), asGcCtrl, naGcCtrl);
+    b.CreateCondBr(b.CreateICmpNE(top, nullPtr), chkB, slowB, hotWeights);
+    b.SetInsertPoint(chkB);
+    auto *pcOff = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, top, 8), asGcCtrl, naGcCtrl);
+    auto *stress = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 80), asGcCtrl, naGcCtrl);
+    auto *yBytes = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 88), asGcCtrl, naGcCtrl);
+    auto *yThr = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 96), asGcCtrl, naGcCtrl);
+    auto *yLen = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 104), asGcCtrl, naGcCtrl);
+    auto *yObjThr = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 112), asGcCtrl, naGcCtrl);
+    auto *noCollect = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpNE(pcOff, b.getInt32(0)), b.CreateICmpEQ(stress, b.getInt8(0))),
+        b.CreateAnd(b.CreateICmpULT(yBytes, yThr), b.CreateICmpULT(yLen, yObjThr)));
+    b.CreateCondBr(noCollect, skipB, slowB, hotWeights);
+    b.SetInsertPoint(skipB);
+    b.CreateRetVoid();
+    b.SetInsertPoint(slowB);
+    b.CreateCall(orig, {eng});
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 1. tsfg_rt_get_trap(ptr eng) -> i32
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_get_trap"); orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_get_trap", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", w));
+    auto *tcPtr = loadFastHdrPtr(b, w->getArg(0), 16);
+    auto *tc = ldScoped(b, i32Ty, tcPtr, asTrap, naTrap);
+    b.CreateRet(tc);
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 2. tsfg_rt_has_exc(ptr eng) -> i32
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_has_exc"); orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_has_exc", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", w));
+    auto *excPtr = loadFastHdrPtr(b, w->getArg(0), 24);
+    auto *exc8 = ldScoped(b, i8Ty, excPtr, asTrap, naTrap);
+    auto *nz = b.CreateICmpNE(exc8, b.getInt8(0));
+    b.CreateRet(b.CreateZExt(nz, i32Ty));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 3. tsfg_rt_fuel_step(ptr eng, i32 cost) -> i32
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_fuel_step"); orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_fuel_step", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *fastB = llvm::BasicBlock::Create(ctx, "fast", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *cost32 = w->getArg(1);
+    llvm::Value *cost64 = b.CreateZExt(cost32, i64Ty);
+    auto *tcPtr = loadFastHdrPtr(b, eng, 16);
+    auto *tc = ldScoped(b, i32Ty, tcPtr, asTrap, naTrap);
+    auto *fuelPtr = loadFastHdrPtr(b, eng, 0);
+    auto *fuel = ldScoped(b, i64Ty, fuelPtr, asFuel, naFuel);
+    auto *ok = b.CreateAnd(b.CreateICmpEQ(tc, b.getInt32(0)), b.CreateICmpUGE(fuel, cost64));
+    b.CreateCondBr(ok, fastB, slowB, hotWeights);
+
+    b.SetInsertPoint(fastB);
+    stScoped(b, b.CreateSub(fuel, cost64), fuelPtr, asFuel, naFuel);
+    auto *totPtr = loadFastHdrPtr(b, eng, 8);
+    auto *tot = ldScoped(b, i64Ty, totPtr, asFuel, naFuel);
+    auto *uaddSat = llvm::Intrinsic::getOrInsertDeclaration(&llvmMod, llvm::Intrinsic::uadd_sat, {i64Ty});
+    stScoped(b, b.CreateCall(uaddSat, {tot, cost64}), totPtr, asFuel, naFuel);
+    b.CreateRet(b.getInt32(0));
+
+    b.SetInsertPoint(slowB);
+    b.CreateRet(b.CreateCall(orig, {eng, cost32}));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 4. tsfg_rt_obj_type_id(ptr obj) -> i64
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_obj_type_id"); orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_obj_type_id", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *okB = llvm::BasicBlock::Create(ctx, "ok", w);
+    auto *nullB = llvm::BasicBlock::Create(ctx, "null", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *obj = w->getArg(0);
+    b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, nullB, hotWeights);
+    b.SetInsertPoint(okB);
+    b.CreateRet(ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, obj, 8), asGcHdr, naGcHdr));
+    b.SetInsertPoint(nullB);
+    b.CreateRet(b.getInt64(0));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 5. tsfg_rt_obj_get_scalar(ptr obj, i32 idx) -> i64
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_obj_get_scalar"); orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_obj_get_scalar", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *okB = llvm::BasicBlock::Create(ctx, "ok", w);
+    auto *zeroB = llvm::BasicBlock::Create(ctx, "zero", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *obj = w->getArg(0);
+    llvm::Value *idx64 = b.CreateZExt(w->getArg(1), i64Ty);
+    b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), chkB, zeroB, hotWeights);
+    b.SetInsertPoint(chkB);
+    auto *slen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, obj, 24), asGcHdr, naGcHdr);
+    b.CreateCondBr(b.CreateICmpULT(idx64, slen), okB, zeroB, hotWeights);
+    b.SetInsertPoint(okB);
+    auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, obj, 16), asGcHdr, naGcHdr);
+    b.CreateRet(ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, idx64), asPay, naPay));
+    b.SetInsertPoint(zeroB);
+    b.CreateRet(b.getInt64(0));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 6. tsfg_rt_obj_set_scalar(ptr obj, i32 idx, i64 val) -> void
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_obj_set_scalar"); orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_obj_set_scalar", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *okB = llvm::BasicBlock::Create(ctx, "ok", w);
+    auto *doneB = llvm::BasicBlock::Create(ctx, "done", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *obj = w->getArg(0);
+    llvm::Value *idx64 = b.CreateZExt(w->getArg(1), i64Ty);
+    b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), chkB, doneB, hotWeights);
+    b.SetInsertPoint(chkB);
+    auto *slen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, obj, 24), asGcHdr, naGcHdr);
+    b.CreateCondBr(b.CreateICmpULT(idx64, slen), okB, doneB, hotWeights);
+    b.SetInsertPoint(okB);
+    auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, obj, 16), asGcHdr, naGcHdr);
+    stScoped(b, w->getArg(2), b.CreateInBoundsGEP(i64Ty, sptr, idx64), asPay, naPay);
+    b.CreateBr(doneB);
+    b.SetInsertPoint(doneB);
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 7. tsfg_rt_obj_get_ref(ptr obj, i32 idx) -> ptr
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_obj_get_ref"); orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_obj_get_ref", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *okB = llvm::BasicBlock::Create(ctx, "ok", w);
+    auto *nullB = llvm::BasicBlock::Create(ctx, "null", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *obj = w->getArg(0);
+    llvm::Value *idx64 = b.CreateZExt(w->getArg(1), i64Ty);
+    b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), chkB, nullB, hotWeights);
+    b.SetInsertPoint(chkB);
+    auto *elen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, obj, 40), asGcHdr, naGcHdr);
+    b.CreateCondBr(b.CreateICmpULT(idx64, elen), okB, nullB, hotWeights);
+    b.SetInsertPoint(okB);
+    auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, obj, 32), asGcHdr, naGcHdr);
+    b.CreateRet(ldScoped(b, ptrTy, b.CreateInBoundsGEP(ptrTy, eptr, idx64), asPay, naPay));
+    b.SetInsertPoint(nullB);
+    b.CreateRet(llvm::ConstantPointerNull::get(ptrTy));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 7b. tsfg_rt_obj_set_ref(ptr eng, ptr obj, i32 idx, ptr child) -> void
+  // Inline generational write barrier matching GenGc.writeEdgeFast!
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_obj_set_ref"); orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_obj_set_ref", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *wbB = llvm::BasicBlock::Create(ctx, "wb", w);
+    auto *stB = llvm::BasicBlock::Create(ctx, "st", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *obj = w->getArg(1);
+    llvm::Value *idx32 = w->getArg(2);
+    llvm::Value *child = w->getArg(3);
+    llvm::Value *idx64 = b.CreateZExt(idx32, i64Ty);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    auto *okPtrs = b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpNE(obj, nullPtr));
+    b.CreateCondBr(okPtrs, chkB, slowB, hotWeights);
+    auto *noopDoneB = llvm::BasicBlock::Create(ctx, "noop.done", w);
+    auto *oobChkB = llvm::BasicBlock::Create(ctx, "oob.chk", w);
+    b.SetInsertPoint(chkB);
+    auto *elen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, obj, 40), asGcHdr, naGcHdr);
+    b.CreateCondBr(b.CreateICmpULT(idx64, elen), wbB, oobChkB, hotWeights);
+    b.SetInsertPoint(oobChkB);
+    b.CreateCondBr(b.CreateICmpEQ(child, nullPtr), noopDoneB, slowB, hotWeights);
+    b.SetInsertPoint(noopDoneB);
+    b.CreateRetVoid();
+    b.SetInsertPoint(wbB);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 105), asGcHdr, naGcHdr);
+    auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 108), asGcHdr, naGcHdr);
+    auto *noOldBarrier = b.CreateOr(
+        b.CreateICmpEQ(gen, b.getInt8(0)),
+        b.CreateOr(b.CreateICmpEQ(child, nullPtr), b.CreateICmpNE(inRem, b.getInt8(0))));
+    auto *fastOk = b.CreateAnd(b.CreateICmpEQ(marking, b.getInt8(0)), noOldBarrier);
+    b.CreateCondBr(fastOk, stB, slowB, hotWeights);
+    b.SetInsertPoint(stB);
+    auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, obj, 32), asGcHdr, naGcHdr);
+    stScoped(b, child, b.CreateInBoundsGEP(ptrTy, eptr, idx64), asPay, naPay);
+    b.CreateRetVoid();
+    b.SetInsertPoint(slowB);
+    b.CreateCall(orig, {eng, obj, idx32, child});
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 8. tsfg_rt_array_len(ptr arr) -> i32
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_array_len"); orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_array_len", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *fastB = llvm::BasicBlock::Create(ctx, "fast", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *arr = w->getArg(0);
+    b.CreateCondBr(b.CreateICmpNE(arr, llvm::ConstantPointerNull::get(ptrTy)), chkB, slowB, hotWeights);
+    b.SetInsertPoint(chkB);
+    auto *kind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 104), asGcHdr, naGcHdr);
+    b.CreateCondBr(b.CreateICmpEQ(kind, b.getInt8(2)), fastB, slowB, hotWeights);
+    b.SetInsertPoint(fastB);
+    b.CreateRet(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr));
+    b.SetInsertPoint(slowB);
+    b.CreateRet(b.CreateCall(orig, {arr}));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // Helper builder to emit packed/boxed array element read from verified (arr, idx64)
+  auto emitArrayReadFromVerified = [&](llvm::Function *w, llvm::BasicBlock *startB,
+                                       llvm::Value *arr, llvm::Value *idx64,
+                                       llvm::BasicBlock *slowB) {
+    llvm::IRBuilder<> b(startB);
+    auto *aux64 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 64), asGcHdr, naGcHdr);
+    auto *boxB = llvm::BasicBlock::Create(ctx, "arr.box", w);
+    auto *u8B = llvm::BasicBlock::Create(ctx, "arr.u8", w);
+    auto *i8B = llvm::BasicBlock::Create(ctx, "arr.i8", w);
+    auto *boolB = llvm::BasicBlock::Create(ctx, "arr.bool", w);
+    auto *i32B = llvm::BasicBlock::Create(ctx, "arr.i32", w);
+    auto *u32B = llvm::BasicBlock::Create(ctx, "arr.u32", w);
+    auto *f32B = llvm::BasicBlock::Create(ctx, "arr.f32", w);
+    auto *i64B = llvm::BasicBlock::Create(ctx, "arr.i64", w);
+    auto *u64B = llvm::BasicBlock::Create(ctx, "arr.u64", w);
+    auto *f64B = llvm::BasicBlock::Create(ctx, "arr.f64", w);
+    auto *sw = b.CreateSwitch(aux64, slowB, 10);
+    sw->addCase(b.getInt64(0), boxB);
+    sw->addCase(b.getInt64(1), u8B);
+    sw->addCase(b.getInt64(2), i8B);
+    sw->addCase(b.getInt64(3), boolB);
+    sw->addCase(b.getInt64(6), i32B);
+    sw->addCase(b.getInt64(7), u32B);
+    sw->addCase(b.getInt64(8), f32B);
+    sw->addCase(b.getInt64(9), i64B);
+    sw->addCase(b.getInt64(10), u64B);
+    sw->addCase(b.getInt64(11), f64B);
+
+    {
+      b.SetInsertPoint(boxB);
+      auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 16), asGcHdr, naGcHdr);
+      auto *i2 = b.CreateShl(idx64, b.getInt64(1));
+      auto *meta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, i2), asPay, naPay);
+      auto *tag16 = b.CreateTrunc(meta, i16Ty);
+      auto *isMng = emitIsManagedTag16(b, tag16);
+      auto *mngB = llvm::BasicBlock::Create(ctx, "arr.box.mng", w);
+      auto *sclB = llvm::BasicBlock::Create(ctx, "arr.box.scl", w);
+      b.CreateCondBr(isMng, mngB, sclB);
+
+      b.SetInsertPoint(mngB);
+      auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 32), asGcHdr, naGcHdr);
+      auto *ep = ldScoped(b, ptrTy, b.CreateInBoundsGEP(ptrTy, eptr, idx64), asPay, naPay);
+      b.CreateRet(makePair(b, pairTy, meta, b.CreatePtrToInt(ep, i64Ty)));
+
+      b.SetInsertPoint(sclB);
+      auto *pay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(i2, b.getInt64(1))), asPay, naPay);
+      b.CreateRet(makePair(b, pairTy, meta, pay));
+    }
+    auto emitPackedRead = [&](llvm::BasicBlock *bb, llvm::Type *ldTy, uint16_t tag, bool isSigned8, bool isBool) {
+      b.SetInsertPoint(bb);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      llvm::Value *raw = ldScoped(b, ldTy, b.CreateInBoundsGEP(ldTy, bptr, idx64), asPay, naPay);
+      llvm::Value *hi = nullptr;
+      if (isBool) {
+        hi = b.CreateZExt(b.CreateICmpNE(raw, b.getInt8(0)), i64Ty);
+      } else if (isSigned8) {
+        hi = b.CreateZExt(b.CreateSExt(raw, i32Ty), i64Ty);
+      } else if (ldTy == i64Ty) {
+        hi = raw;
+      } else {
+        hi = b.CreateZExt(raw, i64Ty);
+      }
+      b.CreateRet(makePair(b, pairTy, b.getInt64(tag), hi));
+    };
+    emitPackedRead(u8B, i8Ty, 11, false, false);
+    emitPackedRead(i8B, i8Ty, 3, true, false);
+    emitPackedRead(boolB, i8Ty, 2, false, true);
+    emitPackedRead(i32B, i32Ty, 3, false, false);
+    emitPackedRead(u32B, i32Ty, 11, false, false);
+    emitPackedRead(f32B, i32Ty, 13, false, false);
+    emitPackedRead(i64B, i64Ty, 10, false, false);
+    emitPackedRead(u64B, i64Ty, 12, false, false);
+    emitPackedRead(f64B, i64Ty, 4, false, false);
+  };
+
+  // 9. tsfg_rt_array_get(ptr eng, ptr arr, i32 idx) -> {i64, i64}
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_array_get");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->getReturnType() == pairTy) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_array_get", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *fastB = llvm::BasicBlock::Create(ctx, "fast", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *arr = w->getArg(1);
+    llvm::Value *idx32 = w->getArg(2);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *ok0 = b.CreateAnd(b.CreateICmpEQ(tc, b.getInt32(0)),
+                            b.CreateICmpNE(arr, llvm::ConstantPointerNull::get(ptrTy)));
+    b.CreateCondBr(ok0, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *kind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 104), asGcHdr, naGcHdr);
+    auto *alen = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+    auto *ok1 = b.CreateAnd(b.CreateICmpEQ(kind, b.getInt8(2)), b.CreateICmpULT(idx32, alen));
+    auto *idx64 = b.CreateZExt(idx32, i64Ty);
+    b.CreateCondBr(ok1, fastB, slowB, hotWeights);
+
+    emitArrayReadFromVerified(w, fastB, arr, idx64, slowB);
+
+    b.SetInsertPoint(slowB);
+    b.CreateRet(b.CreateCall(orig, {eng, arr, idx32}));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 9b. tsfg_rt_span_get_unchecked(ptr eng, ptr sp, i32 idx) -> {i64, i64}
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_span_get_unchecked");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->getReturnType() == pairTy) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_span_get_unchk", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *fastB = llvm::BasicBlock::Create(ctx, "fast", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *sp = w->getArg(1);
+    llvm::Value *idx32 = w->getArg(2);
+    b.CreateCondBr(b.CreateICmpNE(sp, llvm::ConstantPointerNull::get(ptrTy)), chkB, slowB, hotWeights);
+    b.SetInsertPoint(chkB);
+    auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, sp, 16), asGcHdr, naGcHdr);
+    auto *start32 = b.CreateTrunc(ldScoped(b, i64Ty, sptr, asPay, naPay), i32Ty);
+    auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, sp, 32), asGcHdr, naGcHdr);
+    auto *arr = ldScoped(b, ptrTy, eptr, asPay, naPay);
+    auto *effIdx64 = b.CreateAdd(b.CreateZExt(start32, i64Ty), b.CreateZExt(idx32, i64Ty));
+    b.CreateCondBr(b.CreateICmpNE(arr, llvm::ConstantPointerNull::get(ptrTy)), fastB, slowB, hotWeights);
+    emitArrayReadFromVerified(w, fastB, arr, effIdx64, slowB);
+    b.SetInsertPoint(slowB);
+    b.CreateRet(b.CreateCall(orig, {eng, sp, idx32}));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // Helper builder to emit packed/boxed scalar AND managed-ref array element write into verified (eng, arr, idx64)
+  auto emitArrayWriteFromVerified = [&](llvm::Function *w, llvm::BasicBlock *startB,
+                                        llvm::Value *eng, llvm::Value *arr, llvm::Value *idx64,
+                                        llvm::Value *lo, llvm::Value *hi,
+                                        llvm::BasicBlock *slowB) {
+    llvm::IRBuilder<> b(startB);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    auto *vtag = b.CreateTrunc(lo, i16Ty);
+    auto *isMng = emitIsManagedTag16(b, vtag);
+    auto *aux64 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 64), asGcHdr, naGcHdr);
+    auto *mngChkB = llvm::BasicBlock::Create(ctx, "aw.mng.chk", w);
+    auto *dispB = llvm::BasicBlock::Create(ctx, "aw.disp", w);
+    b.CreateCondBr(isMng, mngChkB, dispB);
+
+    {
+      b.SetInsertPoint(mngChkB);
+      auto *isBoxed = b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpEQ(aux64, b.getInt64(0)));
+      auto *mngWbB = llvm::BasicBlock::Create(ctx, "aw.mng.wb", w);
+      b.CreateCondBr(isBoxed, mngWbB, slowB, hotWeights);
+
+      b.SetInsertPoint(mngWbB);
+      auto *elen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 40), asGcHdr, naGcHdr);
+      auto *child = b.CreateIntToPtr(hi, ptrTy);
+      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+      auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 105), asGcHdr, naGcHdr);
+      auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 108), asGcHdr, naGcHdr);
+      auto *wbOk = b.CreateAnd(
+          b.CreateICmpULT(idx64, elen),
+          b.CreateAnd(b.CreateICmpEQ(marking, b.getInt8(0)),
+                      b.CreateOr(b.CreateICmpEQ(gen, b.getInt8(0)),
+                                 b.CreateOr(b.CreateICmpEQ(child, nullPtr),
+                                            b.CreateICmpNE(inRem, b.getInt8(0))))));
+      auto *mngIdB = llvm::BasicBlock::Create(ctx, "aw.mng.id", w);
+      auto *mngStB = llvm::BasicBlock::Create(ctx, "aw.mng.st", w);
+      b.CreateCondBr(wbOk, mngIdB, slowB, hotWeights);
+
+      b.SetInsertPoint(mngIdB);
+      auto *nonNullIdB = llvm::BasicBlock::Create(ctx, "aw.mng.nn", w);
+      b.CreateCondBr(b.CreateICmpNE(child, nullPtr), nonNullIdB, mngStB);
+
+      b.SetInsertPoint(nonNullIdB);
+      auto *cid = ldScoped(b, i64Ty, child, asGcHdr, naGcHdr);
+      b.CreateBr(mngStB);
+
+      b.SetInsertPoint(mngStB);
+      auto *cidPhi = b.CreatePHI(i64Ty, 2);
+      cidPhi->addIncoming(b.getInt64(0), mngIdB);
+      cidPhi->addIncoming(cid, nonNullIdB);
+      auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 16), asGcHdr, naGcHdr);
+      auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 32), asGcHdr, naGcHdr);
+      auto *i2 = b.CreateShl(idx64, b.getInt64(1));
+      stScoped(b, lo, b.CreateInBoundsGEP(i64Ty, sptr, i2), asPay, naPay);
+      stScoped(b, cidPhi, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(i2, b.getInt64(1))), asPay, naPay);
+      stScoped(b, child, b.CreateInBoundsGEP(ptrTy, eptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+
+    b.SetInsertPoint(dispB);
+    auto *boxB = llvm::BasicBlock::Create(ctx, "aw.box", w);
+    auto *u8B = llvm::BasicBlock::Create(ctx, "aw.u8", w);
+    auto *boolB = llvm::BasicBlock::Create(ctx, "aw.bool", w);
+    auto *i32B = llvm::BasicBlock::Create(ctx, "aw.i32", w);
+    auto *f32B = llvm::BasicBlock::Create(ctx, "aw.f32", w);
+    auto *i64B = llvm::BasicBlock::Create(ctx, "aw.i64", w);
+    auto *f64B = llvm::BasicBlock::Create(ctx, "aw.f64", w);
+    auto *sw = b.CreateSwitch(aux64, slowB, 10);
+    sw->addCase(b.getInt64(0), boxB);
+    sw->addCase(b.getInt64(1), u8B);
+    sw->addCase(b.getInt64(2), u8B);
+    sw->addCase(b.getInt64(3), boolB);
+    sw->addCase(b.getInt64(6), i32B);
+    sw->addCase(b.getInt64(7), i32B);
+    sw->addCase(b.getInt64(8), f32B);
+    sw->addCase(b.getInt64(9), i64B);
+    sw->addCase(b.getInt64(10), i64B);
+    sw->addCase(b.getInt64(11), f64B);
+
+    {
+      b.SetInsertPoint(boxB);
+      auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 32), asGcHdr, naGcHdr);
+      auto *edgeSlot = b.CreateInBoundsGEP(ptrTy, eptr, idx64);
+      auto *oldEdge = ldScoped(b, ptrTy, edgeSlot, asPay, naPay);
+      auto *noOldEdge = b.CreateICmpEQ(oldEdge, nullPtr);
+      auto *clrOldB = llvm::BasicBlock::Create(ctx, "aw.box.clr", w);
+      auto *boxWriteB = llvm::BasicBlock::Create(ctx, "aw.box.st", w);
+      b.CreateCondBr(noOldEdge, boxWriteB, clrOldB, hotWeights);
+
+      b.SetInsertPoint(clrOldB);
+      auto *canClr = b.CreateICmpNE(eng, nullPtr);
+      auto *clrChkB = llvm::BasicBlock::Create(ctx, "aw.box.clr.chk", w);
+      b.CreateCondBr(canClr, clrChkB, slowB, hotWeights);
+      b.SetInsertPoint(clrChkB);
+      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+      auto *clrDoB = llvm::BasicBlock::Create(ctx, "aw.box.clr.do", w);
+      b.CreateCondBr(b.CreateICmpEQ(marking, b.getInt8(0)), clrDoB, slowB, hotWeights);
+      b.SetInsertPoint(clrDoB);
+      stScoped(b, nullPtr, edgeSlot, asPay, naPay);
+      b.CreateBr(boxWriteB);
+
+      b.SetInsertPoint(boxWriteB);
+      auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 16), asGcHdr, naGcHdr);
+      auto *i2 = b.CreateShl(idx64, b.getInt64(1));
+      stScoped(b, lo, b.CreateInBoundsGEP(i64Ty, sptr, i2), asPay, naPay);
+      stScoped(b, hi, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(i2, b.getInt64(1))), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    auto isIntTag = [&](llvm::IRBuilder<> &ib, llvm::Value *tg) {
+      auto *is3 = ib.CreateICmpEQ(tg, ib.getInt16(3));
+      auto *is11 = ib.CreateICmpEQ(tg, ib.getInt16(11));
+      return ib.CreateOr(is3, is11);
+    };
+    {
+      b.SetInsertPoint(u8B);
+      auto *stB = llvm::BasicBlock::Create(ctx, "aw.u8.st", w);
+      b.CreateCondBr(isIntTag(b, vtag), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      stScoped(b, b.CreateTrunc(hi, i8Ty), b.CreateInBoundsGEP(i8Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(boolB);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      auto *bval = b.CreateZExt(b.CreateICmpNE(hi, b.getInt64(0)), i8Ty);
+      stScoped(b, bval, b.CreateInBoundsGEP(i8Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(i32B);
+      auto *stB = llvm::BasicBlock::Create(ctx, "aw.i32.st", w);
+      b.CreateCondBr(isIntTag(b, vtag), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      stScoped(b, b.CreateTrunc(hi, i32Ty), b.CreateInBoundsGEP(i32Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(f32B);
+      auto *stB = llvm::BasicBlock::Create(ctx, "aw.f32.st", w);
+      b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(13)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      auto *bits32 = b.CreateTrunc(hi, i32Ty);
+      auto *fv = b.CreateBitCast(bits32, f32Ty);
+      auto *clean = b.CreateSelect(b.CreateFCmpUNO(fv, fv), b.getInt32(0x7fc00000u), bits32);
+      stScoped(b, clean, b.CreateInBoundsGEP(i32Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(i64B);
+      auto *stB = llvm::BasicBlock::Create(ctx, "aw.i64.st", w);
+      auto *ok64 = b.CreateOr(b.CreateICmpEQ(vtag, b.getInt16(10)), b.CreateICmpEQ(vtag, b.getInt16(12)));
+      b.CreateCondBr(ok64, stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      stScoped(b, hi, b.CreateInBoundsGEP(i64Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(f64B);
+      auto *stB = llvm::BasicBlock::Create(ctx, "aw.f64.st", w);
+      b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(4)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      auto *dv = b.CreateBitCast(hi, f64Ty);
+      auto *clean = b.CreateSelect(b.CreateFCmpUNO(dv, dv), b.getInt64(0x7ff8000000000000ULL), hi);
+      stScoped(b, clean, b.CreateInBoundsGEP(i64Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+  };
+
+  // 10. tsfg_rt_array_set(ptr eng, ptr arr, i32 idx, i64 lo, i64 hi) -> void
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_array_set");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 5) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_array_set", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *fastB = llvm::BasicBlock::Create(ctx, "fast", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *arr = w->getArg(1);
+    llvm::Value *idx32 = w->getArg(2);
+    llvm::Value *lo = w->getArg(3);
+    llvm::Value *hi = w->getArg(4);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *ok0 = b.CreateAnd(b.CreateICmpEQ(tc, b.getInt32(0)),
+                            b.CreateICmpNE(arr, llvm::ConstantPointerNull::get(ptrTy)));
+    b.CreateCondBr(ok0, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *kind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 104), asGcHdr, naGcHdr);
+    auto *alen = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+    auto *ok1 = b.CreateAnd(b.CreateICmpEQ(kind, b.getInt8(2)), b.CreateICmpULT(idx32, alen));
+    auto *idx64 = b.CreateZExt(idx32, i64Ty);
+    b.CreateCondBr(ok1, fastB, slowB, hotWeights);
+
+    emitArrayWriteFromVerified(w, fastB, eng, arr, idx64, lo, hi, slowB);
+
+    b.SetInsertPoint(slowB);
+    b.CreateCall(orig, {eng, arr, idx32, lo, hi});
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+
+  // 10a2. tsfg_rt_array_push(ptr eng, ptr arr, i64 lo, i64 hi) -> i32
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_array_push");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 4) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_array_push", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *dispB = llvm::BasicBlock::Create(ctx, "disp", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *arr = w->getArg(1);
+    llvm::Value *lo = w->getArg(2);
+    llvm::Value *hi = w->getArg(3);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *ok0 = b.CreateAnd(b.CreateICmpEQ(tc, b.getInt32(0)), b.CreateICmpNE(arr, nullPtr));
+    b.CreateCondBr(ok0, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *kind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 104), asGcHdr, naGcHdr);
+    auto *borrows = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, arr, 100), asGcHdr, naGcHdr);
+    auto *alen = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+    auto *ok1 = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpEQ(kind, b.getInt8(2)), b.CreateICmpEQ(borrows, b.getInt32(0))),
+        b.CreateICmpULT(alen, b.getInt32(0x7FFFFFFFu)));
+    auto *idx64 = b.CreateZExt(alen, i64Ty);
+    auto *newLen32 = b.CreateAdd(alen, b.getInt32(1));
+    b.CreateCondBr(ok1, dispB, slowB, hotWeights);
+
+    b.SetInsertPoint(dispB);
+    auto *aux64 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 64), asGcHdr, naGcHdr);
+    auto *vtag = b.CreateTrunc(lo, i16Ty);
+    auto *boxB = llvm::BasicBlock::Create(ctx, "ap.box", w);
+    auto *i32B = llvm::BasicBlock::Create(ctx, "ap.i32", w);
+    auto *f32B = llvm::BasicBlock::Create(ctx, "ap.f32", w);
+    auto *f64B = llvm::BasicBlock::Create(ctx, "ap.f64", w);
+    auto *sw = b.CreateSwitch(aux64, slowB, 5);
+    sw->addCase(b.getInt64(0), boxB);
+    sw->addCase(b.getInt64(6), i32B);
+    sw->addCase(b.getInt64(7), i32B);
+    sw->addCase(b.getInt64(8), f32B);
+    sw->addCase(b.getInt64(11), f64B);
+
+    {
+      b.SetInsertPoint(boxB);
+      auto *elen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 40), asGcHdr, naGcHdr);
+      auto *slen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 24), asGcHdr, naGcHdr);
+      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+      auto *i2 = b.CreateShl(idx64, b.getInt64(1));
+      auto *i2p1 = b.CreateOr(i2, b.getInt64(1));
+      auto *capOk = b.CreateAnd(
+          b.CreateICmpEQ(marking, b.getInt8(0)),
+          b.CreateAnd(b.CreateICmpULT(idx64, elen), b.CreateICmpULT(i2p1, slen)));
+      auto *boxTagB = llvm::BasicBlock::Create(ctx, "ap.box.tag", w);
+      b.CreateCondBr(capOk, boxTagB, slowB, hotWeights);
+
+      b.SetInsertPoint(boxTagB);
+      auto *isMng = emitIsManagedTag16(b, vtag);
+      auto *mngB = llvm::BasicBlock::Create(ctx, "ap.box.mng", w);
+      auto *sclB = llvm::BasicBlock::Create(ctx, "ap.box.scl", w);
+      b.CreateCondBr(isMng, mngB, sclB);
+
+      b.SetInsertPoint(mngB);
+      auto *child = b.CreateIntToPtr(hi, ptrTy);
+      auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 105), asGcHdr, naGcHdr);
+      auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 108), asGcHdr, naGcHdr);
+      auto *wbOk = b.CreateOr(b.CreateICmpEQ(gen, b.getInt8(0)),
+                              b.CreateOr(b.CreateICmpEQ(child, nullPtr), b.CreateICmpNE(inRem, b.getInt8(0))));
+      auto *mngIdB = llvm::BasicBlock::Create(ctx, "ap.mng.id", w);
+      b.CreateCondBr(wbOk, mngIdB, slowB, hotWeights);
+
+      b.SetInsertPoint(mngIdB);
+      auto *nnB = llvm::BasicBlock::Create(ctx, "ap.mng.nn", w);
+      auto *stMngB = llvm::BasicBlock::Create(ctx, "ap.mng.st", w);
+      b.CreateCondBr(b.CreateICmpNE(child, nullPtr), nnB, stMngB);
+
+      b.SetInsertPoint(nnB);
+      auto *cid = ldScoped(b, i64Ty, child, asGcHdr, naGcHdr);
+      b.CreateBr(stMngB);
+
+      b.SetInsertPoint(stMngB);
+      auto *cidPhi = b.CreatePHI(i64Ty, 2);
+      cidPhi->addIncoming(b.getInt64(0), mngIdB);
+      cidPhi->addIncoming(cid, nnB);
+      auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 16), asGcHdr, naGcHdr);
+      auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 32), asGcHdr, naGcHdr);
+      stScoped(b, lo, b.CreateInBoundsGEP(i64Ty, sptr, i2), asPay, naPay);
+      stScoped(b, cidPhi, b.CreateInBoundsGEP(i64Ty, sptr, i2p1), asPay, naPay);
+      stScoped(b, child, b.CreateInBoundsGEP(ptrTy, eptr, idx64), asPay, naPay);
+      stScoped(b, newLen32, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+      b.CreateRet(newLen32);
+
+      b.SetInsertPoint(sclB);
+      auto *sptr2 = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 16), asGcHdr, naGcHdr);
+      auto *eptr2 = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 32), asGcHdr, naGcHdr);
+      stScoped(b, nullPtr, b.CreateInBoundsGEP(ptrTy, eptr2, idx64), asPay, naPay);
+      stScoped(b, lo, b.CreateInBoundsGEP(i64Ty, sptr2, i2), asPay, naPay);
+      stScoped(b, hi, b.CreateInBoundsGEP(i64Ty, sptr2, i2p1), asPay, naPay);
+      stScoped(b, newLen32, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+      b.CreateRet(newLen32);
+    }
+    {
+      b.SetInsertPoint(i32B);
+      auto *blen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 56), asGcHdr, naGcHdr);
+      auto *reqB = b.CreateShl(b.CreateZExt(newLen32, i64Ty), b.getInt64(2));
+      auto *isInt = b.CreateOr(b.CreateICmpEQ(vtag, b.getInt16(3)), b.CreateICmpEQ(vtag, b.getInt16(11)));
+      auto *stB = llvm::BasicBlock::Create(ctx, "ap.i32.st", w);
+      b.CreateCondBr(b.CreateAnd(isInt, b.CreateICmpULE(reqB, blen)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      stScoped(b, b.CreateTrunc(hi, i32Ty), b.CreateInBoundsGEP(i32Ty, bptr, idx64), asPay, naPay);
+      stScoped(b, newLen32, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+      b.CreateRet(newLen32);
+    }
+    {
+      b.SetInsertPoint(f32B);
+      auto *blen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 56), asGcHdr, naGcHdr);
+      auto *reqB = b.CreateShl(b.CreateZExt(newLen32, i64Ty), b.getInt64(2));
+      auto *stB = llvm::BasicBlock::Create(ctx, "ap.f32.st", w);
+      b.CreateCondBr(b.CreateAnd(b.CreateICmpEQ(vtag, b.getInt16(13)), b.CreateICmpULE(reqB, blen)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      auto *bits32 = b.CreateTrunc(hi, i32Ty);
+      auto *fv = b.CreateBitCast(bits32, f32Ty);
+      auto *clean = b.CreateSelect(b.CreateFCmpUNO(fv, fv), b.getInt32(0x7fc00000u), bits32);
+      stScoped(b, clean, b.CreateInBoundsGEP(i32Ty, bptr, idx64), asPay, naPay);
+      stScoped(b, newLen32, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+      b.CreateRet(newLen32);
+    }
+    {
+      b.SetInsertPoint(f64B);
+      auto *blen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 56), asGcHdr, naGcHdr);
+      auto *reqB = b.CreateShl(b.CreateZExt(newLen32, i64Ty), b.getInt64(3));
+      auto *stB = llvm::BasicBlock::Create(ctx, "ap.f64.st", w);
+      b.CreateCondBr(b.CreateAnd(b.CreateICmpEQ(vtag, b.getInt16(4)), b.CreateICmpULE(reqB, blen)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      auto *dv = b.CreateBitCast(hi, f64Ty);
+      auto *clean = b.CreateSelect(b.CreateFCmpUNO(dv, dv), b.getInt64(0x7ff8000000000000ULL), hi);
+      stScoped(b, clean, b.CreateInBoundsGEP(i64Ty, bptr, idx64), asPay, naPay);
+      stScoped(b, newLen32, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+      b.CreateRet(newLen32);
+    }
+
+    b.SetInsertPoint(slowB);
+    b.CreateRet(b.CreateCall(orig, {eng, arr, lo, hi}));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 10a3. tsfg_rt_array_pop(ptr eng, ptr arr) -> {i64, i64}
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_array_pop");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->getReturnType() == pairTy) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_array_pop", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *dispB = llvm::BasicBlock::Create(ctx, "disp", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *arr = w->getArg(1);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *ok0 = b.CreateAnd(
+        b.CreateICmpEQ(tc, b.getInt32(0)),
+        b.CreateAnd(b.CreateICmpNE(arr, nullPtr), b.CreateICmpEQ(marking, b.getInt8(0))));
+    b.CreateCondBr(ok0, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *kind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 104), asGcHdr, naGcHdr);
+    auto *borrows = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, arr, 100), asGcHdr, naGcHdr);
+    auto *alen = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+    auto *ok1 = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpEQ(kind, b.getInt8(2)), b.CreateICmpEQ(borrows, b.getInt32(0))),
+        b.CreateICmpUGT(alen, b.getInt32(0)));
+    auto *last32 = b.CreateSub(alen, b.getInt32(1));
+    auto *last64 = b.CreateZExt(last32, i64Ty);
+    b.CreateCondBr(ok1, dispB, slowB, hotWeights);
+
+    b.SetInsertPoint(dispB);
+    auto *aux64 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 64), asGcHdr, naGcHdr);
+    auto *boxB = llvm::BasicBlock::Create(ctx, "pop.box", w);
+    auto *i32B = llvm::BasicBlock::Create(ctx, "pop.i32", w);
+    auto *u32B = llvm::BasicBlock::Create(ctx, "pop.u32", w);
+    auto *f32B = llvm::BasicBlock::Create(ctx, "pop.f32", w);
+    auto *f64B = llvm::BasicBlock::Create(ctx, "pop.f64", w);
+    auto *sw = b.CreateSwitch(aux64, slowB, 5);
+    sw->addCase(b.getInt64(0), boxB);
+    sw->addCase(b.getInt64(6), i32B);
+    sw->addCase(b.getInt64(7), u32B);
+    sw->addCase(b.getInt64(8), f32B);
+    sw->addCase(b.getInt64(11), f64B);
+
+    {
+      b.SetInsertPoint(boxB);
+      auto *elen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 40), asGcHdr, naGcHdr);
+      auto *slen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 24), asGcHdr, naGcHdr);
+      auto *i2 = b.CreateShl(last64, b.getInt64(1));
+      auto *i2p1 = b.CreateOr(i2, b.getInt64(1));
+      auto *doBoxB = llvm::BasicBlock::Create(ctx, "pop.box.do", w);
+      b.CreateCondBr(b.CreateAnd(b.CreateICmpULT(last64, elen), b.CreateICmpULT(i2p1, slen)), doBoxB, slowB, hotWeights);
+      b.SetInsertPoint(doBoxB);
+      auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 16), asGcHdr, naGcHdr);
+      auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 32), asGcHdr, naGcHdr);
+      auto *p0 = b.CreateInBoundsGEP(i64Ty, sptr, i2);
+      auto *p1 = b.CreateInBoundsGEP(i64Ty, sptr, i2p1);
+      auto *pe = b.CreateInBoundsGEP(ptrTy, eptr, last64);
+      auto *meta = ldScoped(b, i64Ty, p0, asPay, naPay);
+      auto *pay = ldScoped(b, i64Ty, p1, asPay, naPay);
+      auto *ep = ldScoped(b, ptrTy, pe, asPay, naPay);
+      stScoped(b, b.getInt64(0), p0, asPay, naPay);
+      stScoped(b, b.getInt64(0), p1, asPay, naPay);
+      stScoped(b, nullPtr, pe, asPay, naPay);
+      stScoped(b, last32, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+      auto *isMng = emitIsManagedTag16(b, b.CreateTrunc(meta, i16Ty));
+      auto *outHi = b.CreateSelect(isMng, b.CreatePtrToInt(ep, i64Ty), pay);
+      b.CreateRet(makePair(b, pairTy, meta, outHi));
+    }
+    auto emitPop32 = [&](llvm::BasicBlock *bb, uint16_t tagVal) {
+      b.SetInsertPoint(bb);
+      auto *blen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 56), asGcHdr, naGcHdr);
+      auto *reqB = b.CreateShl(b.CreateZExt(alen, i64Ty), b.getInt64(2));
+      auto *doB = llvm::BasicBlock::Create(ctx, "pop.p32.do", w);
+      b.CreateCondBr(b.CreateICmpULE(reqB, blen), doB, slowB, hotWeights);
+      b.SetInsertPoint(doB);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      auto *ep = b.CreateInBoundsGEP(i32Ty, bptr, last64);
+      auto *v32 = ldScoped(b, i32Ty, ep, asPay, naPay);
+      stScoped(b, b.getInt32(0), ep, asPay, naPay);
+      stScoped(b, last32, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+      b.CreateRet(makePair(b, pairTy, b.getInt64(tagVal), b.CreateZExt(v32, i64Ty)));
+    };
+    emitPop32(i32B, 3);
+    emitPop32(u32B, 11);
+    emitPop32(f32B, 13);
+    {
+      b.SetInsertPoint(f64B);
+      auto *blen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 56), asGcHdr, naGcHdr);
+      auto *reqB = b.CreateShl(b.CreateZExt(alen, i64Ty), b.getInt64(3));
+      auto *doB = llvm::BasicBlock::Create(ctx, "pop.p64.do", w);
+      b.CreateCondBr(b.CreateICmpULE(reqB, blen), doB, slowB, hotWeights);
+      b.SetInsertPoint(doB);
+      auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+      auto *ep = b.CreateInBoundsGEP(i64Ty, bptr, last64);
+      auto *v64 = ldScoped(b, i64Ty, ep, asPay, naPay);
+      stScoped(b, b.getInt64(0), ep, asPay, naPay);
+      stScoped(b, last32, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+      b.CreateRet(makePair(b, pairTy, b.getInt64(4), v64));
+    }
+
+    b.SetInsertPoint(slowB);
+    b.CreateRet(b.CreateCall(orig, {eng, arr}));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 10b. tsfg_rt_span_set_unchecked(ptr eng, ptr sp, i32 idx, i64 lo, i64 hi) -> void
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_span_set_unchecked");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 5) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_span_set_unchk", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *fastB = llvm::BasicBlock::Create(ctx, "fast", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *sp = w->getArg(1);
+    llvm::Value *idx32 = w->getArg(2);
+    llvm::Value *lo = w->getArg(3);
+    llvm::Value *hi = w->getArg(4);
+    b.CreateCondBr(b.CreateICmpNE(sp, llvm::ConstantPointerNull::get(ptrTy)), chkB, slowB, hotWeights);
+    b.SetInsertPoint(chkB);
+    auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, sp, 16), asGcHdr, naGcHdr);
+    auto *start32 = b.CreateTrunc(ldScoped(b, i64Ty, sptr, asPay, naPay), i32Ty);
+    auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, sp, 32), asGcHdr, naGcHdr);
+    auto *arr = ldScoped(b, ptrTy, eptr, asPay, naPay);
+    auto *effIdx64 = b.CreateAdd(b.CreateZExt(start32, i64Ty), b.CreateZExt(idx32, i64Ty));
+    b.CreateCondBr(b.CreateICmpNE(arr, llvm::ConstantPointerNull::get(ptrTy)), fastB, slowB, hotWeights);
+    emitArrayWriteFromVerified(w, fastB, eng, arr, effIdx64, lo, hi, slowB);
+    b.SetInsertPoint(slowB);
+    b.CreateCall(orig, {eng, sp, idx32, lo, hi});
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 11. tsfg_rt_scratch_span_len_h(ptr eng, i64 span_h) -> i32
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_scratch_span_len_h");
+      orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_scratch_len", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *fastB = llvm::BasicBlock::Create(ctx, "fast", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *spanH = w->getArg(1);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *slotIdx = b.CreateTrunc(spanH, i32Ty);
+    auto *gen32 = b.CreateTrunc(b.CreateLShr(spanH, b.getInt64(32)), i32Ty);
+    auto *slotCnt = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 56), asGcHdr, naGcHdr);
+    auto *ok0 = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpEQ(tc, b.getInt32(0)), b.CreateICmpSGT(gen32, b.getInt32(0))),
+        b.CreateICmpULT(slotIdx, slotCnt));
+    b.CreateCondBr(ok0, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *slotsBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 48), asGcHdr, naGcHdr);
+    auto *metaPtr = b.CreateInBoundsGEP(i8Ty, slotsBase, b.CreateMul(b.CreateZExt(slotIdx, i64Ty), b.getInt64(24)));
+    auto *mGen = ldScoped(b, i64Ty, metaPtr, asGcHdr, naGcHdr);
+    auto *mOff = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 8), asGcHdr, naGcHdr), i64Ty);
+    auto *mBlen = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 12), asGcHdr, naGcHdr), i64Ty);
+    auto *bufLen = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 40), asGcHdr, naGcHdr);
+    auto *ok1 = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpNE(mGen, b.getInt64(0)), b.CreateICmpEQ(b.CreateTrunc(mGen, i32Ty), gen32)),
+        b.CreateICmpULE(b.CreateAdd(mOff, mBlen), bufLen));
+    b.CreateCondBr(ok1, fastB, slowB, hotWeights);
+
+    b.SetInsertPoint(fastB);
+    b.CreateRet(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 16), asGcHdr, naGcHdr));
+
+    b.SetInsertPoint(slowB);
+    b.CreateRet(b.CreateCall(orig, {eng, spanH}));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 12. tsfg_rt_scratch_span_get_h(ptr eng, i64 span_h, i32 idx, ptr out_val) -> void
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_scratch_span_get_h");
+      orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_scratch_get", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *dispB = llvm::BasicBlock::Create(ctx, "disp", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    auto *coldTmp = b.CreateAlloca(tsfgValTy);
+    coldTmp->setAlignment(llvm::Align(8));
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *spanH = w->getArg(1);
+    llvm::Value *idx32 = w->getArg(2);
+    llvm::Value *outPtr = w->getArg(3);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *slotIdx = b.CreateTrunc(spanH, i32Ty);
+    auto *gen32 = b.CreateTrunc(b.CreateLShr(spanH, b.getInt64(32)), i32Ty);
+    auto *slotCnt = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 56), asGcHdr, naGcHdr);
+    auto *ok0 = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpEQ(tc, b.getInt32(0)), b.CreateICmpNE(outPtr, llvm::ConstantPointerNull::get(ptrTy))),
+        b.CreateAnd(b.CreateICmpSGT(gen32, b.getInt32(0)), b.CreateICmpULT(slotIdx, slotCnt)));
+    b.CreateCondBr(ok0, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *slotsBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 48), asGcHdr, naGcHdr);
+    auto *metaPtr = b.CreateInBoundsGEP(i8Ty, slotsBase, b.CreateMul(b.CreateZExt(slotIdx, i64Ty), b.getInt64(24)));
+    auto *mGen = ldScoped(b, i64Ty, metaPtr, asGcHdr, naGcHdr);
+    auto *mOff = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 8), asGcHdr, naGcHdr), i64Ty);
+    auto *mBlen = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 12), asGcHdr, naGcHdr), i64Ty);
+    auto *mLen = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 16), asGcHdr, naGcHdr);
+    auto *mKind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, metaPtr, 20), asGcHdr, naGcHdr);
+    auto *bufLen = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 40), asGcHdr, naGcHdr);
+    auto *ok1 = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpNE(mGen, b.getInt64(0)), b.CreateICmpEQ(b.CreateTrunc(mGen, i32Ty), gen32)),
+        b.CreateAnd(b.CreateICmpULT(idx32, mLen), b.CreateICmpULE(b.CreateAdd(mOff, mBlen), bufLen)));
+    b.CreateCondBr(ok1, dispB, slowB, hotWeights);
+
+    b.SetInsertPoint(dispB);
+    auto *bufBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 32), asGcHdr, naGcHdr);
+    auto *dataPtr = b.CreateInBoundsGEP(i8Ty, bufBase, mOff);
+    auto *idx64 = b.CreateZExt(idx32, i64Ty);
+
+    auto storeOutVal = [&](llvm::IRBuilder<> &ib, uint16_t tag, llvm::Value *pay64) {
+      ib.CreateStore(ib.getInt16(tag), ib.CreateStructGEP(tsfgValTy, outPtr, 0));
+      ib.CreateStore(ib.getInt16(0), ib.CreateStructGEP(tsfgValTy, outPtr, 1));
+      ib.CreateStore(ib.getInt32(0), ib.CreateStructGEP(tsfgValTy, outPtr, 2));
+      ib.CreateStore(pay64, ib.CreateStructGEP(tsfgValTy, outPtr, 3));
+      ib.CreateRetVoid();
+    };
+
+    auto *kBool = llvm::BasicBlock::Create(ctx, "sc.bool", w);
+    auto *kI8 = llvm::BasicBlock::Create(ctx, "sc.i8", w);
+    auto *kU8 = llvm::BasicBlock::Create(ctx, "sc.u8", w);
+    auto *kI32 = llvm::BasicBlock::Create(ctx, "sc.i32", w);
+    auto *kU32 = llvm::BasicBlock::Create(ctx, "sc.u32", w);
+    auto *kF32 = llvm::BasicBlock::Create(ctx, "sc.f32", w);
+    auto *kI64 = llvm::BasicBlock::Create(ctx, "sc.i64", w);
+    auto *kU64 = llvm::BasicBlock::Create(ctx, "sc.u64", w);
+    auto *kF64 = llvm::BasicBlock::Create(ctx, "sc.f64", w);
+    auto *sw = b.CreateSwitch(mKind, slowB, 11);
+    sw->addCase(b.getInt8(0), kBool);
+    sw->addCase(b.getInt8(1), kI8);
+    sw->addCase(b.getInt8(2), kU8);
+    sw->addCase(b.getInt8(6), kI32);
+    sw->addCase(b.getInt8(7), kU32);
+    sw->addCase(b.getInt8(8), kF32);
+    sw->addCase(b.getInt8(9), kI64);
+    sw->addCase(b.getInt8(11), kI64);
+    sw->addCase(b.getInt8(10), kU64);
+    sw->addCase(b.getInt8(12), kU64);
+    sw->addCase(b.getInt8(13), kF64);
+
+    b.SetInsertPoint(kBool);
+    storeOutVal(b, 2, b.CreateZExt(b.CreateICmpNE(ldScoped(b, i8Ty, b.CreateInBoundsGEP(i8Ty, dataPtr, idx64), asPay, naPay), b.getInt8(0)), i64Ty));
+    b.SetInsertPoint(kI8);
+    storeOutVal(b, 3, b.CreateZExt(b.CreateSExt(ldScoped(b, i8Ty, b.CreateInBoundsGEP(i8Ty, dataPtr, idx64), asPay, naPay), i32Ty), i64Ty));
+    b.SetInsertPoint(kU8);
+    storeOutVal(b, 11, b.CreateZExt(ldScoped(b, i8Ty, b.CreateInBoundsGEP(i8Ty, dataPtr, idx64), asPay, naPay), i64Ty));
+    b.SetInsertPoint(kI32);
+    storeOutVal(b, 3, b.CreateZExt(ldScoped(b, i32Ty, b.CreateInBoundsGEP(i32Ty, dataPtr, idx64), asPay, naPay), i64Ty));
+    b.SetInsertPoint(kU32);
+    storeOutVal(b, 11, b.CreateZExt(ldScoped(b, i32Ty, b.CreateInBoundsGEP(i32Ty, dataPtr, idx64), asPay, naPay), i64Ty));
+    b.SetInsertPoint(kF32);
+    storeOutVal(b, 13, b.CreateZExt(ldScoped(b, i32Ty, b.CreateInBoundsGEP(i32Ty, dataPtr, idx64), asPay, naPay), i64Ty));
+    b.SetInsertPoint(kI64);
+    storeOutVal(b, 10, ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, dataPtr, idx64), asPay, naPay));
+    b.SetInsertPoint(kU64);
+    storeOutVal(b, 12, ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, dataPtr, idx64), asPay, naPay));
+    b.SetInsertPoint(kF64);
+    storeOutVal(b, 4, ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, dataPtr, idx64), asPay, naPay));
+
+    b.SetInsertPoint(slowB);
+    b.CreateCall(orig, {eng, spanH, idx32, coldTmp});
+    auto *slowCopyB = llvm::BasicBlock::Create(ctx, "slow.copy", w);
+    auto *slowDoneB = llvm::BasicBlock::Create(ctx, "slow.done", w);
+    b.CreateCondBr(b.CreateICmpNE(outPtr, llvm::ConstantPointerNull::get(ptrTy)), slowCopyB, slowDoneB);
+    b.SetInsertPoint(slowCopyB);
+    b.CreateStore(b.CreateLoad(tsfgValTy, coldTmp), outPtr);
+    b.CreateBr(slowDoneB);
+    b.SetInsertPoint(slowDoneB);
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 13. tsfg_rt_scratch_span_set_h(ptr eng, i64 span_h, i32 idx, ptr val_ptr) -> void
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_scratch_span_set_h");
+      orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_scratch_set", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *dispB = llvm::BasicBlock::Create(ctx, "disp", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    auto *coldTmp = b.CreateAlloca(tsfgValTy);
+    coldTmp->setAlignment(llvm::Align(8));
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *spanH = w->getArg(1);
+    llvm::Value *idx32 = w->getArg(2);
+    llvm::Value *valPtr = w->getArg(3);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *slotIdx = b.CreateTrunc(spanH, i32Ty);
+    auto *gen32 = b.CreateTrunc(b.CreateLShr(spanH, b.getInt64(32)), i32Ty);
+    auto *slotCnt = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 56), asGcHdr, naGcHdr);
+    auto *ok0 = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpEQ(tc, b.getInt32(0)), b.CreateICmpNE(valPtr, llvm::ConstantPointerNull::get(ptrTy))),
+        b.CreateAnd(b.CreateICmpSGT(gen32, b.getInt32(0)), b.CreateICmpULT(slotIdx, slotCnt)));
+    b.CreateCondBr(ok0, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *slotsBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 48), asGcHdr, naGcHdr);
+    auto *metaPtr = b.CreateInBoundsGEP(i8Ty, slotsBase, b.CreateMul(b.CreateZExt(slotIdx, i64Ty), b.getInt64(24)));
+    auto *mGen = ldScoped(b, i64Ty, metaPtr, asGcHdr, naGcHdr);
+    auto *mOff = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 8), asGcHdr, naGcHdr), i64Ty);
+    auto *mBlen = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 12), asGcHdr, naGcHdr), i64Ty);
+    auto *mLen = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 16), asGcHdr, naGcHdr);
+    auto *mKind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, metaPtr, 20), asGcHdr, naGcHdr);
+    auto *mMut = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, metaPtr, 21), asGcHdr, naGcHdr);
+    auto *bufLen = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 40), asGcHdr, naGcHdr);
+    auto *ok1 = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpNE(mGen, b.getInt64(0)), b.CreateICmpEQ(b.CreateTrunc(mGen, i32Ty), gen32)),
+        b.CreateAnd(b.CreateICmpNE(mMut, b.getInt8(0)),
+                    b.CreateAnd(b.CreateICmpULT(idx32, mLen), b.CreateICmpULE(b.CreateAdd(mOff, mBlen), bufLen))));
+    b.CreateCondBr(ok1, dispB, slowB, hotWeights);
+
+    b.SetInsertPoint(dispB);
+    auto *vtag = b.CreateLoad(i16Ty, b.CreateStructGEP(tsfgValTy, valPtr, 0));
+    auto *vpay = b.CreateLoad(i64Ty, b.CreateStructGEP(tsfgValTy, valPtr, 3));
+    auto *bufBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 32), asGcHdr, naGcHdr);
+    auto *dataPtr = b.CreateInBoundsGEP(i8Ty, bufBase, mOff);
+    auto *idx64 = b.CreateZExt(idx32, i64Ty);
+
+    auto isAnyIntTag = [&](llvm::IRBuilder<> &ib, llvm::Value *tg) {
+      auto *i32u32 = ib.CreateOr(ib.CreateICmpEQ(tg, ib.getInt16(3)), ib.CreateICmpEQ(tg, ib.getInt16(11)));
+      auto *i64u64 = ib.CreateOr(ib.CreateICmpEQ(tg, ib.getInt16(10)), ib.CreateICmpEQ(tg, ib.getInt16(12)));
+      return ib.CreateOr(i32u32, i64u64);
+    };
+
+    auto *kBool = llvm::BasicBlock::Create(ctx, "sw.bool", w);
+    auto *kU8 = llvm::BasicBlock::Create(ctx, "sw.u8", w);
+    auto *kI32 = llvm::BasicBlock::Create(ctx, "sw.i32", w);
+    auto *kF32 = llvm::BasicBlock::Create(ctx, "sw.f32", w);
+    auto *kI64 = llvm::BasicBlock::Create(ctx, "sw.i64", w);
+    auto *kF64 = llvm::BasicBlock::Create(ctx, "sw.f64", w);
+    auto *sw = b.CreateSwitch(mKind, slowB, 11);
+    sw->addCase(b.getInt8(0), kBool);
+    sw->addCase(b.getInt8(1), kU8);
+    sw->addCase(b.getInt8(2), kU8);
+    sw->addCase(b.getInt8(6), kI32);
+    sw->addCase(b.getInt8(7), kI32);
+    sw->addCase(b.getInt8(8), kF32);
+    sw->addCase(b.getInt8(9), kI64);
+    sw->addCase(b.getInt8(10), kI64);
+    sw->addCase(b.getInt8(11), kI64);
+    sw->addCase(b.getInt8(12), kI64);
+    sw->addCase(b.getInt8(13), kF64);
+
+    {
+      b.SetInsertPoint(kBool);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sw.bool.st", w);
+      b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(2)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateZExt(b.CreateICmpNE(vpay, b.getInt64(0)), i8Ty), b.CreateInBoundsGEP(i8Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kU8);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sw.u8.st", w);
+      b.CreateCondBr(isAnyIntTag(b, vtag), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateTrunc(vpay, i8Ty), b.CreateInBoundsGEP(i8Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kI32);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sw.i32.st", w);
+      b.CreateCondBr(isAnyIntTag(b, vtag), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateTrunc(vpay, i32Ty), b.CreateInBoundsGEP(i32Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kF32);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sw.f32.st", w);
+      b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(13)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateTrunc(vpay, i32Ty), b.CreateInBoundsGEP(i32Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kI64);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sw.i64.st", w);
+      auto *ok64 = b.CreateOr(b.CreateICmpEQ(vtag, b.getInt16(10)), b.CreateICmpEQ(vtag, b.getInt16(12)));
+      b.CreateCondBr(ok64, stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, vpay, b.CreateInBoundsGEP(i64Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kF64);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sw.f64.st", w);
+      b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(4)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, vpay, b.CreateInBoundsGEP(i64Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+
+    b.SetInsertPoint(slowB);
+    auto *slowCopyB = llvm::BasicBlock::Create(ctx, "slow.copy", w);
+    auto *slowNullB = llvm::BasicBlock::Create(ctx, "slow.null", w);
+    b.CreateCondBr(b.CreateICmpNE(valPtr, llvm::ConstantPointerNull::get(ptrTy)), slowCopyB, slowNullB);
+    b.SetInsertPoint(slowCopyB);
+    b.CreateStore(b.CreateLoad(tsfgValTy, valPtr), coldTmp);
+    b.CreateCall(orig, {eng, spanH, idx32, coldTmp});
+    b.CreateRetVoid();
+    b.SetInsertPoint(slowNullB);
+    b.CreateCall(orig, {eng, spanH, idx32, llvm::ConstantPointerNull::get(ptrTy)});
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  auto *voidTy = llvm::Type::getVoidTy(ctx);
+
+  // 14. tsfg_rt_span_len(ptr eng, ptr sp) -> i32
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_span_len");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 2) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_span_len", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *liveB = llvm::BasicBlock::Create(ctx, "live", w);
+    auto *fastB = llvm::BasicBlock::Create(ctx, "fast", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *sp = w->getArg(1);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    auto *okPtrs = b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpNE(sp, nullPtr));
+    b.CreateCondBr(okPtrs, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *kind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, sp, 104), asGcHdr, naGcHdr);
+    auto *slen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, sp, 24), asGcHdr, naGcHdr);
+    auto *okHdr = b.CreateAnd(
+        b.CreateICmpEQ(tc, b.getInt32(0)),
+        b.CreateAnd(b.CreateICmpEQ(kind, b.getInt8(8)), b.CreateICmpUGE(slen, b.getInt64(2))));
+    b.CreateCondBr(okHdr, liveB, slowB, hotWeights);
+
+    b.SetInsertPoint(liveB);
+    auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, sp, 16), asGcHdr, naGcHdr);
+    auto *sp0 = ldScoped(b, i64Ty, sptr, asPay, naPay);
+    auto *sp1 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, sptr, 8), asPay, naPay);
+    auto *isLive = b.CreateICmpNE(b.CreateAnd(sp1, b.getInt64(1)), b.getInt64(0));
+    b.CreateCondBr(isLive, fastB, slowB, hotWeights);
+
+    b.SetInsertPoint(fastB);
+    b.CreateRet(b.CreateTrunc(b.CreateLShr(sp0, b.getInt64(32)), i32Ty));
+
+    b.SetInsertPoint(slowB);
+    b.CreateRet(b.CreateCall(orig, {eng, sp}));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 15. tsfg_rt_span_is_mutable(ptr eng, ptr sp) -> i32
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_span_is_mutable");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 2) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_span_is_mut", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *liveB = llvm::BasicBlock::Create(ctx, "live", w);
+    auto *fastB = llvm::BasicBlock::Create(ctx, "fast", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *sp = w->getArg(1);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    auto *okPtrs = b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpNE(sp, nullPtr));
+    b.CreateCondBr(okPtrs, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *kind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, sp, 104), asGcHdr, naGcHdr);
+    auto *slen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, sp, 24), asGcHdr, naGcHdr);
+    auto *okHdr = b.CreateAnd(
+        b.CreateICmpEQ(tc, b.getInt32(0)),
+        b.CreateAnd(b.CreateICmpEQ(kind, b.getInt8(8)), b.CreateICmpUGE(slen, b.getInt64(2))));
+    b.CreateCondBr(okHdr, liveB, slowB, hotWeights);
+
+    b.SetInsertPoint(liveB);
+    auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, sp, 16), asGcHdr, naGcHdr);
+    auto *sp1 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, sptr, 8), asPay, naPay);
+    auto *isLive = b.CreateICmpNE(b.CreateAnd(sp1, b.getInt64(1)), b.getInt64(0));
+    b.CreateCondBr(isLive, fastB, slowB, hotWeights);
+
+    b.SetInsertPoint(fastB);
+    auto *isMut = b.CreateICmpNE(b.CreateAnd(sp1, b.getInt64(2)), b.getInt64(0));
+    b.CreateRet(b.CreateZExt(isMut, i32Ty));
+
+    b.SetInsertPoint(slowB);
+    b.CreateRet(b.CreateCall(orig, {eng, sp}));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 16. tsfg_rt_alloc_obj(ptr eng, i64 type_id, i32 scalar_fields, i32 ref_fields) -> ptr
+  // Inline bump-pointer Nursery allocation matching `GenGc.allocNurseryFullFast` bit-for-bit!
+  if (auto *orig = llvmMod.getFunction("tsfg_rt_alloc_obj");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 4) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_alloc_obj", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *nursB = llvm::BasicBlock::Create(ctx, "nurs", w);
+    auto *fastB = llvm::BasicBlock::Create(ctx, "fast", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *typeId = w->getArg(1);
+    llvm::Value *sc32 = w->getArg(2);
+    llvm::Value *ec32 = w->getArg(3);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    auto *okInputs = b.CreateAnd(
+        b.CreateICmpNE(eng, nullPtr),
+        b.CreateAnd(b.CreateICmpULE(sc32, b.getInt32(128)), b.CreateICmpULE(ec32, b.getInt32(128))));
+    b.CreateCondBr(okInputs, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *stress = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 80), asGcCtrl, naGcCtrl);
+    auto *yLenPtr = loadFastHdrPtr(b, eng, 104);
+    auto *yLen = ldScoped(b, i64Ty, yLenPtr, asGcCtrl, naGcCtrl);
+    auto *yCap = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 168), asGcCtrl, naGcCtrl);
+    auto *curBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 128), asGcCtrl, naGcCtrl);
+    auto *okState = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpEQ(tc, b.getInt32(0)), b.CreateICmpEQ(stress, b.getInt8(0))),
+        b.CreateAnd(b.CreateICmpULT(yLen, yCap), b.CreateICmpNE(curBase, nullPtr)));
+    b.CreateCondBr(okState, nursB, slowB, hotWeights);
+
+    b.SetInsertPoint(nursB);
+    auto *sc64 = b.CreateZExt(sc32, i64Ty);
+    auto *ec64 = b.CreateZExt(ec32, i64Ty);
+    auto *scalarsBytes = b.CreateShl(sc64, b.getInt64(3));
+    auto *edgesOff = b.CreateAdd(b.getInt64(112), scalarsBytes);
+    auto *edgesBytes = b.CreateShl(ec64, b.getInt64(3));
+    auto *layoutTotal = b.CreateAdd(edgesOff, edgesBytes);
+    auto *cursorPtr = loadFastHdrPtr(b, eng, 136);
+    auto *cursor = ldScoped(b, i64Ty, cursorPtr, asGcCtrl, naGcCtrl);
+    auto *nCap = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 144), asGcCtrl, naGcCtrl);
+    auto *newCursor = b.CreateAdd(cursor, layoutTotal);
+    auto *livePtr = loadFastHdrPtr(b, eng, 176);
+    auto *liveBytes = ldScoped(b, i64Ty, livePtr, asGcCtrl, naGcCtrl);
+    auto *maxHeap = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 192), asGcCtrl, naGcCtrl);
+    auto *newLive = b.CreateAdd(liveBytes, layoutTotal);
+    auto *fits = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpULE(layoutTotal, b.getInt64(2048)), b.CreateICmpUGE(maxHeap, b.getInt64(4096))),
+        b.CreateAnd(b.CreateICmpULE(newCursor, nCap), b.CreateICmpULE(newLive, maxHeap)));
+    b.CreateCondBr(fits, fastB, slowB, hotWeights);
+
+    b.SetInsertPoint(fastB);
+    auto *obj = b.CreateInBoundsGEP(i8Ty, curBase, cursor);
+    stScoped(b, newCursor, cursorPtr, asGcCtrl, naGcCtrl);
+    auto *payBytes = b.CreateSub(layoutTotal, b.getInt64(112));
+    auto *scalarsPtr = gepByteOffset(b, i8Ty, obj, 112);
+    b.CreateMemSet(scalarsPtr, b.getInt8(0), payBytes, llvm::Align(8));
+
+    auto *nextIdPtr = loadFastHdrPtr(b, eng, 152);
+    auto *nextId = ldScoped(b, i64Ty, nextIdPtr, asGcCtrl, naGcCtrl);
+    stScoped(b, b.CreateAdd(nextId, b.getInt64(1)), nextIdPtr, asGcCtrl, naGcCtrl);
+
+    auto *isValBox = b.CreateICmpSLT(typeId, b.getInt64(0));
+    auto *cleanTid = b.CreateAnd(typeId, b.getInt64(0x7FFFFFFFFFFFFFFFULL));
+    auto *objKind = b.CreateSelect(isValBox, b.getInt8(7), b.getInt8(0));
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *color = b.CreateSelect(b.CreateICmpNE(marking, b.getInt8(0)), b.getInt8(2), b.getInt8(0));
+    auto *edgesPtr = b.CreateInBoundsGEP(i8Ty, obj, edgesOff);
+    auto *bytesPtr = b.CreateInBoundsGEP(i8Ty, obj, layoutTotal);
+
+    stScoped(b, nextId, obj, asGcHdr, naGcHdr);                                      // 0: id
+    stScoped(b, cleanTid, gepByteOffset(b, i8Ty, obj, 8), asGcHdr, naGcHdr);         // 8: type_id
+    stScoped(b, scalarsPtr, gepByteOffset(b, i8Ty, obj, 16), asGcHdr, naGcHdr);      // 16: scalars.ptr
+    stScoped(b, sc64, gepByteOffset(b, i8Ty, obj, 24), asGcHdr, naGcHdr);            // 24: scalars.len
+    stScoped(b, edgesPtr, gepByteOffset(b, i8Ty, obj, 32), asGcHdr, naGcHdr);        // 32: edges.ptr
+    stScoped(b, ec64, gepByteOffset(b, i8Ty, obj, 40), asGcHdr, naGcHdr);            // 40: edges.len
+    stScoped(b, bytesPtr, gepByteOffset(b, i8Ty, obj, 48), asGcHdr, naGcHdr);        // 48: bytes.ptr
+    stScoped(b, b.getInt64(0), gepByteOffset(b, i8Ty, obj, 56), asGcHdr, naGcHdr);   // 56: bytes.len
+    stScoped(b, b.getInt64(0), gepByteOffset(b, i8Ty, obj, 64), asGcHdr, naGcHdr);   // 64: aux_u64
+    stScoped(b, layoutTotal, gepByteOffset(b, i8Ty, obj, 72), asGcHdr, naGcHdr);     // 72: approx_bytes
+    stScoped(b, b.getInt64(0), gepByteOffset(b, i8Ty, obj, 80), asGcHdr, naGcHdr);   // 80: block_bytes
+    stScoped(b, nullPtr, gepByteOffset(b, i8Ty, obj, 88), asGcHdr, naGcHdr);         // 88: forward_ptr
+    stScoped(b, b.getInt64(0), gepByteOffset(b, i8Ty, obj, 96), asGcHdr, naGcHdr);   // 96..103: aux_u32 + aux_u32_2
+    stScoped(b, objKind, gepByteOffset(b, i8Ty, obj, 104), asGcHdr, naGcHdr);        // 104: kind
+    stScoped(b, b.getInt8(0), gepByteOffset(b, i8Ty, obj, 105), asGcHdr, naGcHdr);   // 105: generation (.young)
+    stScoped(b, b.getInt8(0), gepByteOffset(b, i8Ty, obj, 106), asGcHdr, naGcHdr);   // 106: age
+    stScoped(b, color, gepByteOffset(b, i8Ty, obj, 107), asGcHdr, naGcHdr);          // 107: color
+    stScoped(b, b.getInt32(0), gepByteOffset(b, i8Ty, obj, 108), asGcHdr, naGcHdr);  // 108..111: rem=0, mode=.nursery(0), det=0, hb=0
+
+    auto *youngArr = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 160), asGcCtrl, naGcCtrl);
+    stScoped(b, obj, b.CreateInBoundsGEP(ptrTy, youngArr, yLen), asGcCtrl, naGcCtrl);
+    auto *newYLen = b.CreateAdd(yLen, b.getInt64(1));
+    stScoped(b, newYLen, yLenPtr, asGcCtrl, naGcCtrl);
+    stScoped(b, newYLen, loadFastHdrPtr(b, eng, 184), asGcCtrl, naGcCtrl);
+    auto *yBytesPtr = loadFastHdrPtr(b, eng, 88);
+    auto *yBytes = ldScoped(b, i64Ty, yBytesPtr, asGcCtrl, naGcCtrl);
+    stScoped(b, b.CreateAdd(yBytes, layoutTotal), yBytesPtr, asGcCtrl, naGcCtrl);
+    stScoped(b, newLive, livePtr, asGcCtrl, naGcCtrl);
+    b.CreateRet(obj);
+
+    b.SetInsertPoint(slowB);
+    b.CreateRet(b.CreateCall(orig, {eng, typeId, sc32, ec32}));
+    inlineAllCallsToWrapper(orig, w);
+  }
+
+  // 17a. __tsfg_rt_obj_get_scalar_direct(ptr obj, i32 slotIdx) -> i64
+  // Single-block contiguous GcObject: `scalars[slotIdx]` resides directly at `obj + 112 + 8*slotIdx`!
+  if (auto *orig = llvmMod.getFunction("__tsfg_rt_obj_get_scalar_direct");
+      orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_obj_get_scalar_dir", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *okB = llvm::BasicBlock::Create(ctx, "ok", w);
+    auto *zeroB = llvm::BasicBlock::Create(ctx, "zero", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *obj = w->getArg(0);
+    llvm::Value *byteOff = b.CreateAdd(b.getInt64(112), b.CreateShl(b.CreateZExt(w->getArg(1), i64Ty), b.getInt64(3)));
+    b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, zeroB, hotWeights);
+    b.SetInsertPoint(okB);
+    b.CreateRet(ldScoped(b, i64Ty, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay));
+    b.SetInsertPoint(zeroB);
+    b.CreateRet(b.getInt64(0));
+    inlineAllCallsToWrapper(orig, w);
+    if (orig->use_empty()) orig->eraseFromParent();
+  }
+
+  // 17b. __tsfg_rt_obj_set_scalar_direct(ptr obj, i32 slotIdx, i64 val) -> void
+  if (auto *orig = llvmMod.getFunction("__tsfg_rt_obj_set_scalar_direct");
+      orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_obj_set_scalar_dir", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *okB = llvm::BasicBlock::Create(ctx, "ok", w);
+    auto *doneB = llvm::BasicBlock::Create(ctx, "done", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *obj = w->getArg(0);
+    llvm::Value *byteOff = b.CreateAdd(b.getInt64(112), b.CreateShl(b.CreateZExt(w->getArg(1), i64Ty), b.getInt64(3)));
+    b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, doneB, hotWeights);
+    b.SetInsertPoint(okB);
+    stScoped(b, w->getArg(2), b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    b.CreateBr(doneB);
+    b.SetInsertPoint(doneB);
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+    if (orig->use_empty()) orig->eraseFromParent();
+  }
+
+  // 17c. __tsfg_rt_obj_get_ref_direct(ptr obj, i32 edgeByteOff) -> ptr
+  if (auto *orig = llvmMod.getFunction("__tsfg_rt_obj_get_ref_direct");
+      orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_obj_get_ref_dir", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *okB = llvm::BasicBlock::Create(ctx, "ok", w);
+    auto *nullB = llvm::BasicBlock::Create(ctx, "null", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *obj = w->getArg(0);
+    llvm::Value *byteOff = b.CreateZExt(w->getArg(1), i64Ty);
+    b.CreateCondBr(b.CreateICmpNE(obj, llvm::ConstantPointerNull::get(ptrTy)), okB, nullB, hotWeights);
+    b.SetInsertPoint(okB);
+    b.CreateRet(ldScoped(b, ptrTy, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay));
+    b.SetInsertPoint(nullB);
+    b.CreateRet(llvm::ConstantPointerNull::get(ptrTy));
+    inlineAllCallsToWrapper(orig, w);
+    if (orig->use_empty()) orig->eraseFromParent();
+  }
+
+  // 17d. __tsfg_rt_obj_set_ref_direct(ptr eng, ptr obj, i32 fieldIdx, i32 edgeByteOff, ptr child) -> void
+  if (auto *orig = llvmMod.getFunction("__tsfg_rt_obj_set_ref_direct");
+      orig && orig->isDeclaration() && !orig->use_empty()) {
+    auto setRefSlow = llvmMod.getOrInsertFunction(
+        "tsfg_rt_obj_set_ref", llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i32Ty, ptrTy}, false));
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_obj_set_ref_dir", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *wbB = llvm::BasicBlock::Create(ctx, "wb", w);
+    auto *stB = llvm::BasicBlock::Create(ctx, "st", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *obj = w->getArg(1);
+    llvm::Value *fieldIdx = w->getArg(2);
+    llvm::Value *byteOff = b.CreateZExt(w->getArg(3), i64Ty);
+    llvm::Value *child = w->getArg(4);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    b.CreateCondBr(b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpNE(obj, nullPtr)),
+                   wbB, slowB, hotWeights);
+    b.SetInsertPoint(wbB);
+    auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+    auto *gen = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 105), asGcHdr, naGcHdr);
+    auto *inRem = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, obj, 108), asGcHdr, naGcHdr);
+    auto *noOldBarrier = b.CreateOr(
+        b.CreateICmpEQ(gen, b.getInt8(0)),
+        b.CreateOr(b.CreateICmpEQ(child, nullPtr), b.CreateICmpNE(inRem, b.getInt8(0))));
+    b.CreateCondBr(b.CreateAnd(b.CreateICmpEQ(marking, b.getInt8(0)), noOldBarrier),
+                   stB, slowB, hotWeights);
+    b.SetInsertPoint(stB);
+    stScoped(b, child, b.CreateInBoundsGEP(i8Ty, obj, byteOff), asPay, naPay);
+    b.CreateRetVoid();
+    b.SetInsertPoint(slowB);
+    b.CreateCall(setRefSlow, {eng, obj, fieldIdx, child});
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+    if (orig->use_empty()) orig->eraseFromParent();
+  }
+
+  // 18a. __tsfg_rt_packed_arr_get(ptr eng, ptr arr, i32 idx32, i32 expectedKind) -> {i64, i64}
+  if (auto *orig = llvmMod.getFunction("__tsfg_rt_packed_arr_get");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->getReturnType() == pairTy) {
+    auto arrGetSlow = llvmMod.getOrInsertFunction(
+        "tsfg_rt_array_get", llvm::FunctionType::get(pairTy, {ptrTy, ptrTy, i32Ty}, false));
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_packed_arr_get", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *dispB = llvm::BasicBlock::Create(ctx, "disp", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *arr = w->getArg(1);
+    llvm::Value *idx32 = w->getArg(2);
+    llvm::Value *expKind = w->getArg(3);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *ok0 = b.CreateAnd(b.CreateICmpEQ(tc, b.getInt32(0)),
+                            b.CreateICmpNE(arr, llvm::ConstantPointerNull::get(ptrTy)));
+    b.CreateCondBr(ok0, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *kind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 104), asGcHdr, naGcHdr);
+    auto *alen = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+    auto *aux64 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 64), asGcHdr, naGcHdr);
+    auto *ok1 = b.CreateAnd(
+        b.CreateICmpEQ(kind, b.getInt8(2)),
+        b.CreateAnd(b.CreateICmpULT(idx32, alen), b.CreateICmpEQ(aux64, b.CreateZExt(expKind, i64Ty))));
+    b.CreateCondBr(ok1, dispB, slowB, hotWeights);
+
+    b.SetInsertPoint(dispB);
+    auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+    auto *idx64 = b.CreateZExt(idx32, i64Ty);
+    auto *sw = b.CreateSwitch(expKind, slowB, 11);
+    auto addCaseRead = [&](int32_t k, llvm::Type *ldTy, uint16_t tag, bool isSigned, bool isBool) {
+      auto *bb = llvm::BasicBlock::Create(ctx, "pk.r." + std::to_string(k), w);
+      sw->addCase(b.getInt32(k), bb);
+      llvm::IRBuilder<> ib(bb);
+      llvm::Value *raw = ldScoped(ib, ldTy, ib.CreateInBoundsGEP(ldTy, bptr, idx64), asPay, naPay);
+      llvm::Value *hi = nullptr;
+      if (isBool) {
+        hi = ib.CreateZExt(ib.CreateICmpNE(raw, ib.getInt8(0)), i64Ty);
+      } else if (isSigned) {
+        hi = ib.CreateZExt(ib.CreateSExt(raw, i32Ty), i64Ty);
+      } else if (ldTy == i64Ty) {
+        hi = raw;
+      } else {
+        hi = ib.CreateZExt(raw, i64Ty);
+      }
+      ib.CreateRet(makePair(ib, pairTy, ib.getInt64(tag), hi));
+    };
+    addCaseRead(1, i8Ty, 11, false, false);
+    addCaseRead(2, i8Ty, 3, true, false);
+    addCaseRead(3, i8Ty, 2, false, true);
+    addCaseRead(4, i16Ty, 3, true, false);
+    addCaseRead(5, i16Ty, 11, false, false);
+    addCaseRead(6, i32Ty, 3, false, false);
+    addCaseRead(7, i32Ty, 11, false, false);
+    addCaseRead(8, i32Ty, 13, false, false);
+    addCaseRead(9, i64Ty, 10, false, false);
+    addCaseRead(10, i64Ty, 12, false, false);
+    addCaseRead(11, i64Ty, 4, false, false);
+
+    b.SetInsertPoint(slowB);
+    b.CreateRet(b.CreateCall(arrGetSlow, {eng, arr, idx32}));
+    inlineAllCallsToWrapper(orig, w);
+    if (orig->use_empty()) orig->eraseFromParent();
+  }
+
+  // 18b. __tsfg_rt_packed_arr_set(ptr eng, ptr arr, i32 idx32, i32 expectedKind, i64 lo, i64 hi) -> void
+  if (auto *orig = llvmMod.getFunction("__tsfg_rt_packed_arr_set");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 6) {
+    auto arrSetSlow = llvmMod.getOrInsertFunction(
+        "tsfg_rt_array_set", llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty}, false));
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_packed_arr_set", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *dispB = llvm::BasicBlock::Create(ctx, "disp", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *arr = w->getArg(1);
+    llvm::Value *idx32 = w->getArg(2);
+    llvm::Value *expKind = w->getArg(3);
+    llvm::Value *lo = w->getArg(4);
+    llvm::Value *hi = w->getArg(5);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *ok0 = b.CreateAnd(b.CreateICmpEQ(tc, b.getInt32(0)),
+                            b.CreateICmpNE(arr, llvm::ConstantPointerNull::get(ptrTy)));
+    b.CreateCondBr(ok0, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *kind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, arr, 104), asGcHdr, naGcHdr);
+    auto *alen = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, arr, 96), asGcHdr, naGcHdr);
+    auto *aux64 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 64), asGcHdr, naGcHdr);
+    auto *ok1 = b.CreateAnd(
+        b.CreateICmpEQ(kind, b.getInt8(2)),
+        b.CreateAnd(b.CreateICmpULT(idx32, alen), b.CreateICmpEQ(aux64, b.CreateZExt(expKind, i64Ty))));
+    b.CreateCondBr(ok1, dispB, slowB, hotWeights);
+
+    b.SetInsertPoint(dispB);
+    auto *vtag = b.CreateTrunc(lo, i16Ty);
+    auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
+    auto *idx64 = b.CreateZExt(idx32, i64Ty);
+    auto *kU8 = llvm::BasicBlock::Create(ctx, "pk.w.u8", w);
+    auto *kBool = llvm::BasicBlock::Create(ctx, "pk.w.bool", w);
+    auto *kI16 = llvm::BasicBlock::Create(ctx, "pk.w.i16", w);
+    auto *kI32 = llvm::BasicBlock::Create(ctx, "pk.w.i32", w);
+    auto *kF32 = llvm::BasicBlock::Create(ctx, "pk.w.f32", w);
+    auto *kI64 = llvm::BasicBlock::Create(ctx, "pk.w.i64", w);
+    auto *kF64 = llvm::BasicBlock::Create(ctx, "pk.w.f64", w);
+    auto *sw = b.CreateSwitch(expKind, slowB, 11);
+    sw->addCase(b.getInt32(1), kU8);
+    sw->addCase(b.getInt32(2), kU8);
+    sw->addCase(b.getInt32(3), kBool);
+    sw->addCase(b.getInt32(4), kI16);
+    sw->addCase(b.getInt32(5), kI16);
+    sw->addCase(b.getInt32(6), kI32);
+    sw->addCase(b.getInt32(7), kI32);
+    sw->addCase(b.getInt32(8), kF32);
+    sw->addCase(b.getInt32(9), kI64);
+    sw->addCase(b.getInt32(10), kI64);
+    sw->addCase(b.getInt32(11), kF64);
+
+    auto isInt32Tag = [&](llvm::IRBuilder<> &ib, llvm::Value *tg) {
+      return ib.CreateOr(ib.CreateICmpEQ(tg, ib.getInt16(3)), ib.CreateICmpEQ(tg, ib.getInt16(11)));
+    };
+    {
+      b.SetInsertPoint(kU8);
+      auto *stB = llvm::BasicBlock::Create(ctx, "pk.w.u8.st", w);
+      b.CreateCondBr(isInt32Tag(b, vtag), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateTrunc(hi, i8Ty), b.CreateInBoundsGEP(i8Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kBool);
+      auto *stB = llvm::BasicBlock::Create(ctx, "pk.w.bool.st", w);
+      b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(2)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateZExt(b.CreateICmpNE(hi, b.getInt64(0)), i8Ty),
+               b.CreateInBoundsGEP(i8Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kI16);
+      auto *stB = llvm::BasicBlock::Create(ctx, "pk.w.i16.st", w);
+      b.CreateCondBr(isInt32Tag(b, vtag), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateTrunc(hi, i16Ty), b.CreateInBoundsGEP(i16Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kI32);
+      auto *stB = llvm::BasicBlock::Create(ctx, "pk.w.i32.st", w);
+      b.CreateCondBr(isInt32Tag(b, vtag), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateTrunc(hi, i32Ty), b.CreateInBoundsGEP(i32Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kF32);
+      auto *stB = llvm::BasicBlock::Create(ctx, "pk.w.f32.st", w);
+      b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(13)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *bits32 = b.CreateTrunc(hi, i32Ty);
+      auto *fv = b.CreateBitCast(bits32, f32Ty);
+      auto *clean = b.CreateSelect(b.CreateFCmpUNO(fv, fv), b.getInt32(0x7fc00000u), bits32);
+      stScoped(b, clean, b.CreateInBoundsGEP(i32Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kI64);
+      auto *stB = llvm::BasicBlock::Create(ctx, "pk.w.i64.st", w);
+      auto *ok64 = b.CreateOr(b.CreateICmpEQ(vtag, b.getInt16(10)), b.CreateICmpEQ(vtag, b.getInt16(12)));
+      b.CreateCondBr(ok64, stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, hi, b.CreateInBoundsGEP(i64Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kF64);
+      auto *stB = llvm::BasicBlock::Create(ctx, "pk.w.f64.st", w);
+      b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(4)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *dv = b.CreateBitCast(hi, f64Ty);
+      auto *clean = b.CreateSelect(b.CreateFCmpUNO(dv, dv), b.getInt64(0x7ff8000000000000ULL), hi);
+      stScoped(b, clean, b.CreateInBoundsGEP(i64Ty, bptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+
+    b.SetInsertPoint(slowB);
+    b.CreateCall(arrSetSlow, {eng, arr, idx32, lo, hi});
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+    if (orig->use_empty()) orig->eraseFromParent();
+  }
+
+  // 19a. __tsfg_rt_scratch_get_typed(ptr eng, i64 spanH, i32 idx32, i32 expectedKind) -> i64
+  if (auto *orig = llvmMod.getFunction("__tsfg_rt_scratch_get_typed");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 4) {
+    auto scGetSlow = llvmMod.getOrInsertFunction(
+        "tsfg_rt_scratch_span_get_h", llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i32Ty, ptrTy}, false));
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_scratch_get_typed", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *dispB = llvm::BasicBlock::Create(ctx, "disp", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    auto *coldTmp = b.CreateAlloca(tsfgValTy);
+    coldTmp->setAlignment(llvm::Align(8));
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *spanH = w->getArg(1);
+    llvm::Value *idx32 = w->getArg(2);
+    llvm::Value *expKind = w->getArg(3);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *slotIdx = b.CreateTrunc(spanH, i32Ty);
+    auto *gen32 = b.CreateTrunc(b.CreateLShr(spanH, b.getInt64(32)), i32Ty);
+    auto *slotCnt = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 56), asGcHdr, naGcHdr);
+    auto *ok0 = b.CreateAnd(
+        b.CreateICmpEQ(tc, b.getInt32(0)),
+        b.CreateAnd(b.CreateICmpSGT(gen32, b.getInt32(0)), b.CreateICmpULT(slotIdx, slotCnt)));
+    b.CreateCondBr(ok0, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *slotsBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 48), asGcHdr, naGcHdr);
+    auto *metaPtr = b.CreateInBoundsGEP(i8Ty, slotsBase, b.CreateMul(b.CreateZExt(slotIdx, i64Ty), b.getInt64(24)));
+    auto *mGen = ldScoped(b, i64Ty, metaPtr, asGcHdr, naGcHdr);
+    auto *mOff = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 8), asGcHdr, naGcHdr), i64Ty);
+    auto *mBlen = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 12), asGcHdr, naGcHdr), i64Ty);
+    auto *mLen = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 16), asGcHdr, naGcHdr);
+    auto *mKind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, metaPtr, 20), asGcHdr, naGcHdr);
+    auto *bufLen = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 40), asGcHdr, naGcHdr);
+    auto *ok1 = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpNE(mGen, b.getInt64(0)), b.CreateICmpEQ(b.CreateTrunc(mGen, i32Ty), gen32)),
+        b.CreateAnd(b.CreateICmpEQ(mKind, b.CreateTrunc(expKind, i8Ty)),
+                    b.CreateAnd(b.CreateICmpULT(idx32, mLen), b.CreateICmpULE(b.CreateAdd(mOff, mBlen), bufLen))));
+    b.CreateCondBr(ok1, dispB, slowB, hotWeights);
+
+    b.SetInsertPoint(dispB);
+    auto *bufBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 32), asGcHdr, naGcHdr);
+    auto *dataPtr = b.CreateInBoundsGEP(i8Ty, bufBase, mOff);
+    auto *idx64 = b.CreateZExt(idx32, i64Ty);
+    auto *sw = b.CreateSwitch(expKind, slowB, 13);
+    auto addScRead = [&](std::initializer_list<int32_t> ks, llvm::Type *ldTy, bool isSigned, bool isBool) {
+      auto *bb = llvm::BasicBlock::Create(ctx, "sct.r." + std::to_string(*ks.begin()), w);
+      for (int32_t k : ks) sw->addCase(b.getInt32(k), bb);
+      llvm::IRBuilder<> ib(bb);
+      llvm::Value *raw = ldScoped(ib, ldTy, ib.CreateInBoundsGEP(ldTy, dataPtr, idx64), asPay, naPay);
+      llvm::Value *pay = nullptr;
+      if (isBool) {
+        pay = ib.CreateZExt(ib.CreateICmpNE(raw, ib.getInt8(0)), i64Ty);
+      } else if (isSigned) {
+        pay = ib.CreateZExt(ib.CreateSExt(raw, i32Ty), i64Ty);
+      } else if (ldTy == i64Ty) {
+        pay = raw;
+      } else {
+        pay = ib.CreateZExt(raw, i64Ty);
+      }
+      ib.CreateRet(pay);
+    };
+    addScRead({0}, i8Ty, false, true);
+    addScRead({1}, i8Ty, true, false);
+    addScRead({2}, i8Ty, false, false);
+    addScRead({3}, i16Ty, true, false);
+    addScRead({4}, i16Ty, false, false);
+    addScRead({6, 7, 8}, i32Ty, false, false);
+    addScRead({9, 10, 11, 12, 13}, i64Ty, false, false);
+
+    b.SetInsertPoint(slowB);
+    b.CreateCall(scGetSlow, {eng, spanH, idx32, coldTmp});
+    b.CreateRet(b.CreateLoad(i64Ty, b.CreateStructGEP(tsfgValTy, coldTmp, 3)));
+    inlineAllCallsToWrapper(orig, w);
+    if (orig->use_empty()) orig->eraseFromParent();
+  }
+
+  // 19b. __tsfg_rt_scratch_set_typed(ptr eng, i64 spanH, i32 idx32, i32 expectedKind, i16 vtag, i64 vpay) -> void
+  if (auto *orig = llvmMod.getFunction("__tsfg_rt_scratch_set_typed");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 6) {
+    auto scSetSlow = llvmMod.getOrInsertFunction(
+        "tsfg_rt_scratch_span_set_h", llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i32Ty, ptrTy}, false));
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_scratch_set_typed", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *chkB = llvm::BasicBlock::Create(ctx, "chk", w);
+    auto *dispB = llvm::BasicBlock::Create(ctx, "disp", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+    llvm::IRBuilder<> b(entry);
+    auto *coldTmp = b.CreateAlloca(tsfgValTy);
+    coldTmp->setAlignment(llvm::Align(8));
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *spanH = w->getArg(1);
+    llvm::Value *idx32 = w->getArg(2);
+    llvm::Value *expKind = w->getArg(3);
+    llvm::Value *vtag = w->getArg(4);
+    llvm::Value *vpay = w->getArg(5);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *slotIdx = b.CreateTrunc(spanH, i32Ty);
+    auto *gen32 = b.CreateTrunc(b.CreateLShr(spanH, b.getInt64(32)), i32Ty);
+    auto *slotCnt = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 56), asGcHdr, naGcHdr);
+    auto *ok0 = b.CreateAnd(
+        b.CreateICmpEQ(tc, b.getInt32(0)),
+        b.CreateAnd(b.CreateICmpSGT(gen32, b.getInt32(0)), b.CreateICmpULT(slotIdx, slotCnt)));
+    b.CreateCondBr(ok0, chkB, slowB, hotWeights);
+
+    b.SetInsertPoint(chkB);
+    auto *slotsBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 48), asGcHdr, naGcHdr);
+    auto *metaPtr = b.CreateInBoundsGEP(i8Ty, slotsBase, b.CreateMul(b.CreateZExt(slotIdx, i64Ty), b.getInt64(24)));
+    auto *mGen = ldScoped(b, i64Ty, metaPtr, asGcHdr, naGcHdr);
+    auto *mOff = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 8), asGcHdr, naGcHdr), i64Ty);
+    auto *mBlen = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 12), asGcHdr, naGcHdr), i64Ty);
+    auto *mLen = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 16), asGcHdr, naGcHdr);
+    auto *mKind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, metaPtr, 20), asGcHdr, naGcHdr);
+    auto *mMut = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, metaPtr, 21), asGcHdr, naGcHdr);
+    auto *bufLen = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 40), asGcHdr, naGcHdr);
+    auto *ok1 = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpNE(mGen, b.getInt64(0)), b.CreateICmpEQ(b.CreateTrunc(mGen, i32Ty), gen32)),
+        b.CreateAnd(b.CreateAnd(b.CreateICmpNE(mMut, b.getInt8(0)), b.CreateICmpEQ(mKind, b.CreateTrunc(expKind, i8Ty))),
+                    b.CreateAnd(b.CreateICmpULT(idx32, mLen), b.CreateICmpULE(b.CreateAdd(mOff, mBlen), bufLen))));
+    b.CreateCondBr(ok1, dispB, slowB, hotWeights);
+
+    b.SetInsertPoint(dispB);
+    auto *bufBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 32), asGcHdr, naGcHdr);
+    auto *dataPtr = b.CreateInBoundsGEP(i8Ty, bufBase, mOff);
+    auto *idx64 = b.CreateZExt(idx32, i64Ty);
+    auto isAnyIntTag = [&](llvm::IRBuilder<> &ib, llvm::Value *tg) {
+      auto *i32u32 = ib.CreateOr(ib.CreateICmpEQ(tg, ib.getInt16(3)), ib.CreateICmpEQ(tg, ib.getInt16(11)));
+      auto *i64u64 = ib.CreateOr(ib.CreateICmpEQ(tg, ib.getInt16(10)), ib.CreateICmpEQ(tg, ib.getInt16(12)));
+      return ib.CreateOr(i32u32, i64u64);
+    };
+    auto *kBool = llvm::BasicBlock::Create(ctx, "sct.w.bool", w);
+    auto *kU8 = llvm::BasicBlock::Create(ctx, "sct.w.u8", w);
+    auto *kI16 = llvm::BasicBlock::Create(ctx, "sct.w.i16", w);
+    auto *kI32 = llvm::BasicBlock::Create(ctx, "sct.w.i32", w);
+    auto *kF32 = llvm::BasicBlock::Create(ctx, "sct.w.f32", w);
+    auto *kI64 = llvm::BasicBlock::Create(ctx, "sct.w.i64", w);
+    auto *kF64 = llvm::BasicBlock::Create(ctx, "sct.w.f64", w);
+    auto *sw = b.CreateSwitch(expKind, slowB, 13);
+    sw->addCase(b.getInt32(0), kBool);
+    sw->addCase(b.getInt32(1), kU8);
+    sw->addCase(b.getInt32(2), kU8);
+    sw->addCase(b.getInt32(3), kI16);
+    sw->addCase(b.getInt32(4), kI16);
+    sw->addCase(b.getInt32(6), kI32);
+    sw->addCase(b.getInt32(7), kI32);
+    sw->addCase(b.getInt32(8), kF32);
+    sw->addCase(b.getInt32(9), kI64);
+    sw->addCase(b.getInt32(10), kI64);
+    sw->addCase(b.getInt32(11), kI64);
+    sw->addCase(b.getInt32(12), kI64);
+    sw->addCase(b.getInt32(13), kF64);
+
+    {
+      b.SetInsertPoint(kBool);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sct.w.bool.st", w);
+      b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(2)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateZExt(b.CreateICmpNE(vpay, b.getInt64(0)), i8Ty),
+               b.CreateInBoundsGEP(i8Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kU8);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sct.w.u8.st", w);
+      b.CreateCondBr(isAnyIntTag(b, vtag), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateTrunc(vpay, i8Ty), b.CreateInBoundsGEP(i8Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kI16);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sct.w.i16.st", w);
+      b.CreateCondBr(isAnyIntTag(b, vtag), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateTrunc(vpay, i16Ty), b.CreateInBoundsGEP(i16Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kI32);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sct.w.i32.st", w);
+      b.CreateCondBr(isAnyIntTag(b, vtag), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, b.CreateTrunc(vpay, i32Ty), b.CreateInBoundsGEP(i32Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kF32);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sct.w.f32.st", w);
+      b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(13)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *bits32 = b.CreateTrunc(vpay, i32Ty);
+      auto *fv = b.CreateBitCast(bits32, f32Ty);
+      auto *clean = b.CreateSelect(b.CreateFCmpUNO(fv, fv), b.getInt32(0x7fc00000u), bits32);
+      stScoped(b, clean, b.CreateInBoundsGEP(i32Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kI64);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sct.w.i64.st", w);
+      auto *ok64 = b.CreateOr(b.CreateICmpEQ(vtag, b.getInt16(10)), b.CreateICmpEQ(vtag, b.getInt16(12)));
+      b.CreateCondBr(ok64, stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      stScoped(b, vpay, b.CreateInBoundsGEP(i64Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+    {
+      b.SetInsertPoint(kF64);
+      auto *stB = llvm::BasicBlock::Create(ctx, "sct.w.f64.st", w);
+      b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(4)), stB, slowB, hotWeights);
+      b.SetInsertPoint(stB);
+      auto *dv = b.CreateBitCast(vpay, f64Ty);
+      auto *clean = b.CreateSelect(b.CreateFCmpUNO(dv, dv), b.getInt64(0x7ff8000000000000ULL), vpay);
+      stScoped(b, clean, b.CreateInBoundsGEP(i64Ty, dataPtr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+    }
+
+    b.SetInsertPoint(slowB);
+    b.CreateStore(vtag, b.CreateStructGEP(tsfgValTy, coldTmp, 0));
+    b.CreateStore(b.getInt16(0), b.CreateStructGEP(tsfgValTy, coldTmp, 1));
+    b.CreateStore(b.getInt32(0), b.CreateStructGEP(tsfgValTy, coldTmp, 2));
+    b.CreateStore(vpay, b.CreateStructGEP(tsfgValTy, coldTmp, 3));
+    b.CreateCall(scSetSlow, {eng, spanH, idx32, coldTmp});
+    b.CreateRetVoid();
+    inlineAllCallsToWrapper(orig, w);
+    if (orig->use_empty()) orig->eraseFromParent();
+  }
+
+  // 20. __tsfg_rt_byte_op_fast(ptr eng, i32 code, i16 cTag, i64 cPay, i16 aTag, i64 aPay) -> {i64, i64}
+  if (auto *orig = llvmMod.getFunction("__tsfg_rt_byte_op_fast");
+      orig && orig->isDeclaration() && !orig->use_empty() && orig->getReturnType() == pairTy) {
+    auto byteOpSlow = llvmMod.getOrInsertFunction(
+        "tsfg_rt_byte_op", llvm::FunctionType::get(voidTy, {ptrTy, i32Ty, ptrTy, ptrTy, ptrTy}, false));
+    auto *bswap16 = llvm::Intrinsic::getOrInsertDeclaration(&llvmMod, llvm::Intrinsic::bswap, {i16Ty});
+    auto *bswap32 = llvm::Intrinsic::getOrInsertDeclaration(&llvmMod, llvm::Intrinsic::bswap, {i32Ty});
+    auto *bswap64 = llvm::Intrinsic::getOrInsertDeclaration(&llvmMod, llvm::Intrinsic::bswap, {i64Ty});
+
+    auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                     "__tsfg_inl_byte_op_fast", &llvmMod);
+    stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", w);
+    auto *slotB = llvm::BasicBlock::Create(ctx, "slot", w);
+    auto *backScratchB = llvm::BasicBlock::Create(ctx, "back.sc", w);
+    auto *backScMetaB = llvm::BasicBlock::Create(ctx, "back.sc.meta", w);
+    auto *backScOkB = llvm::BasicBlock::Create(ctx, "back.sc.ok", w);
+    auto *backSpanB = llvm::BasicBlock::Create(ctx, "back.sp", w);
+    auto *backSpHdrB = llvm::BasicBlock::Create(ctx, "back.sp.hdr", w);
+    auto *backSpArrB = llvm::BasicBlock::Create(ctx, "back.sp.arr", w);
+    auto *backSpOkB = llvm::BasicBlock::Create(ctx, "back.sp.ok", w);
+    auto *dispB = llvm::BasicBlock::Create(ctx, "disp", w);
+    auto *slowB = llvm::BasicBlock::Create(ctx, "slow", w);
+
+    llvm::IRBuilder<> b(entry);
+    auto *cTmp = b.CreateAlloca(tsfgValTy);
+    auto *aTmp = b.CreateAlloca(tsfgValTy);
+    auto *oTmp = b.CreateAlloca(tsfgValTy);
+    cTmp->setAlignment(llvm::Align(8));
+    aTmp->setAlignment(llvm::Align(8));
+    oTmp->setAlignment(llvm::Align(8));
+
+    llvm::Value *eng = w->getArg(0);
+    llvm::Value *code32 = w->getArg(1);
+    llvm::Value *cTag = w->getArg(2);
+    llvm::Value *cPay = w->getArg(3);
+    llvm::Value *aTag = w->getArg(4);
+    llvm::Value *aPay = w->getArg(5);
+    auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    auto *isWriteOp = b.CreateAnd(b.CreateICmpUGE(code32, b.getInt32(21)),
+                                  b.CreateICmpULE(code32, b.getInt32(38)));
+    auto *isCursorTag = b.CreateOr(b.CreateICmpEQ(cTag, b.getInt16(22)),
+                                   b.CreateICmpEQ(cTag, b.getInt16(23)));
+    b.CreateCondBr(b.CreateAnd(b.CreateICmpNE(eng, nullPtr), isCursorTag), slotB, slowB, hotWeights);
+
+    b.SetInsertPoint(slotB);
+    auto *tc = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 16), asTrap, naTrap);
+    auto *cIdx64 = b.CreateZExt(b.CreateTrunc(cPay, i32Ty), i64Ty);
+    auto *cGen32 = b.CreateTrunc(b.CreateLShr(cPay, b.getInt64(32)), i32Ty);
+    auto *cLen64 = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 208), asGcHdr, naGcHdr);
+    auto *okSlotIdx = b.CreateAnd(
+        b.CreateICmpEQ(tc, b.getInt32(0)),
+        b.CreateAnd(b.CreateICmpNE(cGen32, b.getInt32(0)), b.CreateICmpULT(cIdx64, cLen64)));
+    auto *slotChkB = llvm::BasicBlock::Create(ctx, "slot.chk", w);
+    b.CreateCondBr(okSlotIdx, slotChkB, slowB, hotWeights);
+
+    b.SetInsertPoint(slotChkB);
+    auto *cBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 200), asGcHdr, naGcHdr);
+    auto *slotPtr = b.CreateInBoundsGEP(i8Ty, cBase, b.CreateShl(cIdx64, b.getInt64(5)));
+    auto *sGen = ldScoped(b, i32Ty, slotPtr, asGcHdr, naGcHdr);
+    auto *sBack = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, slotPtr, 4), asGcHdr, naGcHdr);
+    auto *sIsWr = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, slotPtr, 5), asGcHdr, naGcHdr);
+    auto *wrAllowed = b.CreateOr(b.CreateNot(isWriteOp), b.CreateICmpNE(sIsWr, b.getInt8(0)));
+    auto *okSlot = b.CreateAnd(b.CreateICmpEQ(sGen, cGen32), wrAllowed);
+    auto *backSwB = llvm::BasicBlock::Create(ctx, "back.sw", w);
+    b.CreateCondBr(okSlot, backSwB, slowB, hotWeights);
+
+    b.SetInsertPoint(backSwB);
+    auto *backSw = b.CreateSwitch(sBack, slowB, 2);
+    backSw->addCase(b.getInt8(1), backScratchB);
+    backSw->addCase(b.getInt8(2), backSpanB);
+
+    // Backing 1: ScratchSpan<u8>
+    b.SetInsertPoint(backScratchB);
+    auto *sh = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, slotPtr, 16), asGcHdr, naGcHdr);
+    auto *shIdx32 = b.CreateTrunc(sh, i32Ty);
+    auto *shGen32 = b.CreateTrunc(b.CreateLShr(sh, b.getInt64(32)), i32Ty);
+    auto *aSlotCnt = ldScoped(b, i32Ty, loadFastHdrPtr(b, eng, 56), asGcHdr, naGcHdr);
+    b.CreateCondBr(b.CreateAnd(b.CreateICmpSGT(shGen32, b.getInt32(0)), b.CreateICmpULT(shIdx32, aSlotCnt)),
+                   backScMetaB, slowB, hotWeights);
+
+    b.SetInsertPoint(backScMetaB);
+    auto *aSlotsBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 48), asGcHdr, naGcHdr);
+    auto *metaPtr = b.CreateInBoundsGEP(i8Ty, aSlotsBase, b.CreateMul(b.CreateZExt(shIdx32, i64Ty), b.getInt64(24)));
+    auto *mGen = ldScoped(b, i64Ty, metaPtr, asGcHdr, naGcHdr);
+    auto *mOff = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 8), asGcHdr, naGcHdr), i64Ty);
+    auto *mBlen = b.CreateZExt(ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 12), asGcHdr, naGcHdr), i64Ty);
+    auto *mLen32 = ldScoped(b, i32Ty, gepByteOffset(b, i8Ty, metaPtr, 16), asGcHdr, naGcHdr);
+    auto *mKind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, metaPtr, 20), asGcHdr, naGcHdr);
+    auto *mMut = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, metaPtr, 21), asGcHdr, naGcHdr);
+    auto *aBufLen = ldScoped(b, i64Ty, loadFastHdrPtr(b, eng, 40), asGcHdr, naGcHdr);
+    auto *scMutOk = b.CreateOr(b.CreateNot(isWriteOp), b.CreateICmpNE(mMut, b.getInt8(0)));
+    auto *scOk = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpNE(mGen, b.getInt64(0)), b.CreateICmpEQ(b.CreateTrunc(mGen, i32Ty), shGen32)),
+        b.CreateAnd(b.CreateAnd(b.CreateICmpEQ(mKind, b.getInt8(2)), scMutOk),
+                    b.CreateICmpULE(b.CreateAdd(mOff, mBlen), aBufLen)));
+    b.CreateCondBr(scOk, backScOkB, slowB, hotWeights);
+
+    b.SetInsertPoint(backScOkB);
+    auto *aBufBase = ldScoped(b, ptrTy, loadFastHdrPtr(b, eng, 32), asGcHdr, naGcHdr);
+    auto *scDataPtr = b.CreateInBoundsGEP(i8Ty, aBufBase, mOff);
+    b.CreateBr(dispB);
+
+    // Backing 2: GC Span<u8> / ReadSpan<u8> backed by packed Array<u8>
+    b.SetInsertPoint(backSpanB);
+    auto *sp = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, slotPtr, 24), asGcHdr, naGcHdr);
+    b.CreateCondBr(b.CreateICmpNE(sp, nullPtr), backSpHdrB, slowB, hotWeights);
+
+    b.SetInsertPoint(backSpHdrB);
+    auto *spKind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, sp, 104), asGcHdr, naGcHdr);
+    auto *spSlen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, sp, 24), asGcHdr, naGcHdr);
+    auto *spElen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, sp, 40), asGcHdr, naGcHdr);
+    auto *spHdrOk = b.CreateAnd(
+        b.CreateICmpEQ(spKind, b.getInt8(8)),
+        b.CreateAnd(b.CreateICmpUGE(spSlen, b.getInt64(2)), b.CreateICmpUGE(spElen, b.getInt64(1))));
+    auto *backSpLoadB = llvm::BasicBlock::Create(ctx, "back.sp.ld", w);
+    b.CreateCondBr(spHdrOk, backSpLoadB, slowB, hotWeights);
+
+    b.SetInsertPoint(backSpLoadB);
+    auto *spSptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, sp, 16), asGcHdr, naGcHdr);
+    auto *spEptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, sp, 32), asGcHdr, naGcHdr);
+    auto *sp0 = ldScoped(b, i64Ty, spSptr, asPay, naPay);
+    auto *spFlags = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, spSptr, 8), asPay, naPay);
+    auto *spArr = ldScoped(b, ptrTy, spEptr, asPay, naPay);
+    auto *reqMask = b.CreateSelect(isWriteOp, b.getInt64(3), b.getInt64(1));
+    auto *spLiveOk = b.CreateAnd(b.CreateICmpEQ(b.CreateAnd(spFlags, reqMask), reqMask),
+                                 b.CreateICmpNE(spArr, nullPtr));
+    b.CreateCondBr(spLiveOk, backSpArrB, slowB, hotWeights);
+
+    b.SetInsertPoint(backSpArrB);
+    auto *arrKind = ldScoped(b, i8Ty, gepByteOffset(b, i8Ty, spArr, 104), asGcHdr, naGcHdr);
+    auto *arrAux = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, spArr, 64), asGcHdr, naGcHdr);
+    auto *arrBlen = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, spArr, 56), asGcHdr, naGcHdr);
+    auto *spStart64 = b.CreateZExt(b.CreateTrunc(sp0, i32Ty), i64Ty);
+    auto *spLen32 = b.CreateTrunc(b.CreateLShr(sp0, b.getInt64(32)), i32Ty);
+    auto *spEnd64 = b.CreateAdd(spStart64, b.CreateZExt(spLen32, i64Ty));
+    auto *spArrOk = b.CreateAnd(
+        b.CreateAnd(b.CreateICmpEQ(arrKind, b.getInt8(2)), b.CreateICmpEQ(arrAux, b.getInt64(1))),
+        b.CreateICmpULE(spEnd64, arrBlen));
+    b.CreateCondBr(spArrOk, backSpOkB, slowB, hotWeights);
+
+    b.SetInsertPoint(backSpOkB);
+    auto *arrBytesPtr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, spArr, 48), asGcHdr, naGcHdr);
+    auto *spDataPtr = b.CreateInBoundsGEP(i8Ty, arrBytesPtr, spStart64);
+    b.CreateBr(dispB);
+
+    // Dispatch on `code32` (constant at every call site -> folds entirely!)
+    b.SetInsertPoint(dispB);
+    auto *dataPtr = b.CreatePHI(ptrTy, 2);
+    dataPtr->addIncoming(scDataPtr, backScOkB);
+    dataPtr->addIncoming(spDataPtr, backSpOkB);
+    auto *totalLen32 = b.CreatePHI(i32Ty, 2);
+    totalLen32->addIncoming(mLen32, backScOkB);
+    totalLen32->addIncoming(spLen32, backSpOkB);
+
+    auto *offFieldPtr = gepByteOffset(b, i8Ty, slotPtr, 8);
+    auto *curOff32 = ldScoped(b, i32Ty, offFieldPtr, asCurOff, naCurOff);
+    auto *curOff64 = b.CreateZExt(curOff32, i64Ty);
+    auto *totalLen64 = b.CreateZExt(totalLen32, i64Ty);
+
+    auto isAnyIntTag = [&](llvm::IRBuilder<> &ib, llvm::Value *tg) {
+      auto *i32u32 = ib.CreateOr(ib.CreateICmpEQ(tg, ib.getInt16(3)), ib.CreateICmpEQ(tg, ib.getInt16(11)));
+      auto *i64u64 = ib.CreateOr(ib.CreateICmpEQ(tg, ib.getInt16(10)), ib.CreateICmpEQ(tg, ib.getInt16(12)));
+      return ib.CreateOr(i32u32, i64u64);
+    };
+
+    auto *opSw = b.CreateSwitch(code32, slowB, 40);
+
+    // 0: OFFSET
+    {
+      auto *bb = llvm::BasicBlock::Create(ctx, "bo.offset", w);
+      opSw->addCase(b.getInt32(0), bb);
+      llvm::IRBuilder<> ib(bb);
+      ib.CreateRet(makePair(ib, pairTy, ib.getInt64(11), curOff64));
+    }
+    // 1: REMAINING
+    {
+      auto *bb = llvm::BasicBlock::Create(ctx, "bo.rem", w);
+      opSw->addCase(b.getInt32(1), bb);
+      llvm::IRBuilder<> ib(bb);
+      auto *rem32 = ib.CreateSelect(ib.CreateICmpULE(curOff32, totalLen32),
+                                    ib.CreateSub(totalLen32, curOff32), ib.getInt32(0));
+      ib.CreateRet(makePair(ib, pairTy, ib.getInt64(11), ib.CreateZExt(rem32, i64Ty)));
+    }
+    // 2: SEEK
+    {
+      auto *bb = llvm::BasicBlock::Create(ctx, "bo.seek", w);
+      auto *okB = llvm::BasicBlock::Create(ctx, "bo.seek.ok", w);
+      opSw->addCase(b.getInt32(2), bb);
+      llvm::IRBuilder<> ib(bb);
+      auto *tgt32 = ib.CreateTrunc(aPay, i32Ty);
+      ib.CreateCondBr(ib.CreateAnd(isAnyIntTag(ib, aTag), ib.CreateICmpULE(tgt32, totalLen32)),
+                      okB, slowB, hotWeights);
+      ib.SetInsertPoint(okB);
+      stScoped(ib, tgt32, offFieldPtr, asCurOff, naCurOff);
+      ib.CreateRet(makePair(ib, pairTy, ib.getInt64(0), ib.getInt64(0)));
+    }
+    // 40: RESET
+    {
+      auto *bb = llvm::BasicBlock::Create(ctx, "bo.reset", w);
+      opSw->addCase(b.getInt32(40), bb);
+      llvm::IRBuilder<> ib(bb);
+      stScoped(ib, ib.getInt32(0), offFieldPtr, asCurOff, naCurOff);
+      ib.CreateRet(makePair(ib, pairTy, ib.getInt64(0), ib.getInt64(0)));
+    }
+
+    // 3..20: Fixed-width READ ops
+    auto addReadCase = [&](int32_t opCode, uint32_t width, llvm::Type *memTy, uint16_t retTag,
+                           bool isBigEnd, bool isSignedSub32, bool isFloat32, bool isFloat64) {
+      auto *bb = llvm::BasicBlock::Create(ctx, "bo.r." + std::to_string(opCode), w);
+      auto *okB = llvm::BasicBlock::Create(ctx, "bo.r.ok." + std::to_string(opCode), w);
+      opSw->addCase(b.getInt32(opCode), bb);
+      llvm::IRBuilder<> ib(bb);
+      auto *end64 = ib.CreateAdd(curOff64, ib.getInt64(width));
+      ib.CreateCondBr(ib.CreateICmpULE(end64, totalLen64), okB, slowB, hotWeights);
+
+      ib.SetInsertPoint(okB);
+      auto *li = ib.CreateLoad(memTy, ib.CreateInBoundsGEP(i8Ty, dataPtr, curOff64));
+      li->setAlignment(llvm::Align(1));
+      tagScope(li, asPay, naPay);
+      stScoped(ib, ib.CreateTrunc(end64, i32Ty), offFieldPtr, asCurOff, naCurOff);
+      llvm::Value *val = li;
+      if (isBigEnd) {
+        if (width == 2) val = ib.CreateCall(bswap16, {val});
+        else if (width == 4) val = ib.CreateCall(bswap32, {val});
+        else if (width == 8) val = ib.CreateCall(bswap64, {val});
+      }
+      llvm::Value *hi = nullptr;
+      if (isFloat32) {
+        auto *fv = ib.CreateBitCast(val, f32Ty);
+        auto *clean32 = ib.CreateSelect(ib.CreateFCmpUNO(fv, fv), ib.getInt32(0x7fc00000u), val);
+        hi = ib.CreateZExt(clean32, i64Ty);
+      } else if (isFloat64) {
+        auto *dv = ib.CreateBitCast(val, f64Ty);
+        hi = ib.CreateSelect(ib.CreateFCmpUNO(dv, dv), ib.getInt64(0x7ff8000000000000ULL), val);
+      } else if (isSignedSub32) {
+        hi = ib.CreateZExt(ib.CreateSExt(val, i32Ty), i64Ty);
+      } else if (width == 8) {
+        hi = val;
+      } else {
+        hi = ib.CreateZExt(val, i64Ty);
+      }
+      ib.CreateRet(makePair(ib, pairTy, ib.getInt64(retTag), hi));
+    };
+    addReadCase(3, 1, i8Ty, 11, false, false, false, false);   // READ_U8
+    addReadCase(4, 1, i8Ty, 3, false, true, false, false);     // READ_I8
+    addReadCase(5, 2, i16Ty, 11, false, false, false, false);  // READ_U16_LE
+    addReadCase(6, 2, i16Ty, 11, true, false, false, false);   // READ_U16_BE
+    addReadCase(7, 2, i16Ty, 3, false, true, false, false);    // READ_I16_LE
+    addReadCase(8, 2, i16Ty, 3, true, true, false, false);     // READ_I16_BE
+    addReadCase(9, 4, i32Ty, 3, false, false, false, false);   // READ_I32_LE
+    addReadCase(10, 4, i32Ty, 3, true, false, false, false);   // READ_I32_BE
+    addReadCase(11, 4, i32Ty, 11, false, false, false, false); // READ_U32_LE
+    addReadCase(12, 4, i32Ty, 11, true, false, false, false);  // READ_U32_BE
+    addReadCase(13, 8, i64Ty, 10, false, false, false, false); // READ_I64_LE
+    addReadCase(14, 8, i64Ty, 10, true, false, false, false);  // READ_I64_BE
+    addReadCase(15, 8, i64Ty, 12, false, false, false, false); // READ_U64_LE
+    addReadCase(16, 8, i64Ty, 12, true, false, false, false);  // READ_U64_BE
+    addReadCase(17, 4, i32Ty, 13, false, false, true, false);  // READ_F32_LE
+    addReadCase(18, 4, i32Ty, 13, true, false, true, false);   // READ_F32_BE
+    addReadCase(19, 8, i64Ty, 4, false, false, false, true);   // READ_F64_LE
+    addReadCase(20, 8, i64Ty, 4, true, false, false, true);    // READ_F64_BE
+
+    // 21..38: Fixed-width WRITE ops
+    auto addWriteCase = [&](int32_t opCode, uint32_t width, llvm::Type *memTy,
+                            bool isBigEnd, int mode /*0=int32, 1=int64, 2=f32, 3=f64*/) {
+      auto *bb = llvm::BasicBlock::Create(ctx, "bo.w." + std::to_string(opCode), w);
+      auto *okB = llvm::BasicBlock::Create(ctx, "bo.w.ok." + std::to_string(opCode), w);
+      opSw->addCase(b.getInt32(opCode), bb);
+      llvm::IRBuilder<> ib(bb);
+      auto *end64 = ib.CreateAdd(curOff64, ib.getInt64(width));
+      llvm::Value *tagOk = nullptr;
+      if (mode == 0 || mode == 1) tagOk = isAnyIntTag(ib, aTag);
+      else if (mode == 2) tagOk = ib.CreateICmpEQ(aTag, ib.getInt16(13));
+      else tagOk = ib.CreateICmpEQ(aTag, ib.getInt16(4));
+      ib.CreateCondBr(ib.CreateAnd(tagOk, ib.CreateICmpULE(end64, totalLen64)), okB, slowB, hotWeights);
+
+      ib.SetInsertPoint(okB);
+      llvm::Value *val = nullptr;
+      if (mode == 0) {
+        val = ib.CreateTrunc(aPay, memTy);
+      } else if (mode == 1) {
+        auto *lo32 = ib.CreateTrunc(aPay, i32Ty);
+        auto *sext64 = ib.CreateSExt(lo32, i64Ty);
+        auto *zext64 = ib.CreateZExt(lo32, i64Ty);
+        auto *from32 = ib.CreateSelect(ib.CreateICmpEQ(aTag, ib.getInt16(3)), sext64, zext64);
+        auto *is64 = ib.CreateOr(ib.CreateICmpEQ(aTag, ib.getInt16(10)), ib.CreateICmpEQ(aTag, ib.getInt16(12)));
+        val = ib.CreateSelect(is64, aPay, from32);
+      } else if (mode == 2) {
+        auto *bits32 = ib.CreateTrunc(aPay, i32Ty);
+        auto *fv = ib.CreateBitCast(bits32, f32Ty);
+        val = ib.CreateSelect(ib.CreateFCmpUNO(fv, fv), ib.getInt32(0x7fc00000u), bits32);
+      } else {
+        auto *dv = ib.CreateBitCast(aPay, f64Ty);
+        val = ib.CreateSelect(ib.CreateFCmpUNO(dv, dv), ib.getInt64(0x7ff8000000000000ULL), aPay);
+      }
+      if (isBigEnd) {
+        if (width == 2) val = ib.CreateCall(bswap16, {val});
+        else if (width == 4) val = ib.CreateCall(bswap32, {val});
+        else if (width == 8) val = ib.CreateCall(bswap64, {val});
+      }
+      auto *si = ib.CreateStore(val, ib.CreateInBoundsGEP(i8Ty, dataPtr, curOff64));
+      si->setAlignment(llvm::Align(1));
+      tagScope(si, asPay, naPay);
+      stScoped(ib, ib.CreateTrunc(end64, i32Ty), offFieldPtr, asCurOff, naCurOff);
+      ib.CreateRet(makePair(ib, pairTy, ib.getInt64(0), ib.getInt64(0)));
+    };
+    addWriteCase(21, 1, i8Ty, false, 0);  // WRITE_U8
+    addWriteCase(22, 1, i8Ty, false, 0);  // WRITE_I8
+    addWriteCase(23, 2, i16Ty, false, 0); // WRITE_U16_LE
+    addWriteCase(24, 2, i16Ty, true, 0);  // WRITE_U16_BE
+    addWriteCase(25, 2, i16Ty, false, 0); // WRITE_I16_LE
+    addWriteCase(26, 2, i16Ty, true, 0);  // WRITE_I16_BE
+    addWriteCase(27, 4, i32Ty, false, 0); // WRITE_I32_LE
+    addWriteCase(28, 4, i32Ty, true, 0);  // WRITE_I32_BE
+    addWriteCase(29, 4, i32Ty, false, 0); // WRITE_U32_LE
+    addWriteCase(30, 4, i32Ty, true, 0);  // WRITE_U32_BE
+    addWriteCase(31, 8, i64Ty, false, 1); // WRITE_I64_LE
+    addWriteCase(32, 8, i64Ty, true, 1);  // WRITE_I64_BE
+    addWriteCase(33, 8, i64Ty, false, 1); // WRITE_U64_LE
+    addWriteCase(34, 8, i64Ty, true, 1);  // WRITE_U64_BE
+    addWriteCase(35, 4, i32Ty, false, 2); // WRITE_F32_LE
+    addWriteCase(36, 4, i32Ty, true, 2);  // WRITE_F32_BE
+    addWriteCase(37, 8, i64Ty, false, 3); // WRITE_F64_LE
+    addWriteCase(38, 8, i64Ty, true, 3);  // WRITE_F64_BE
+
+    b.SetInsertPoint(slowB);
+    b.CreateStore(cTag, b.CreateStructGEP(tsfgValTy, cTmp, 0));
+    b.CreateStore(b.getInt16(0), b.CreateStructGEP(tsfgValTy, cTmp, 1));
+    b.CreateStore(b.getInt32(0), b.CreateStructGEP(tsfgValTy, cTmp, 2));
+    b.CreateStore(cPay, b.CreateStructGEP(tsfgValTy, cTmp, 3));
+    b.CreateStore(aTag, b.CreateStructGEP(tsfgValTy, aTmp, 0));
+    b.CreateStore(b.getInt16(0), b.CreateStructGEP(tsfgValTy, aTmp, 1));
+    b.CreateStore(b.getInt32(0), b.CreateStructGEP(tsfgValTy, aTmp, 2));
+    b.CreateStore(aPay, b.CreateStructGEP(tsfgValTy, aTmp, 3));
+    b.CreateCall(byteOpSlow, {eng, code32, cTmp, aTmp, oTmp});
+    auto *sLo = b.CreateLoad(i64Ty, oTmp);
+    auto *sHi = b.CreateLoad(i64Ty, gepByteOffset(b, i8Ty, oTmp, 8));
+    b.CreateRet(makePair(b, pairTy, sLo, sHi));
+    inlineAllCallsToWrapper(orig, w);
+    if (orig->use_empty()) orig->eraseFromParent();
+  }
+
+  // 21. __tsfg_noalias_view_ptr(ptr rawPtr, i32 domId, i32 slotSeq) -> ptr
+  // Attaches pairwise-disjoint `!alias.scope` / `!noalias` metadata to all loads/stores derived
+  // from verified non-overlapping hoisted loop view pointers, then erases the marker calls!
+  if (auto *naFn = llvmMod.getFunction("__tsfg_noalias_view_ptr")) {
+    struct MarkerInfo {
+      llvm::CallBase *cb;
+      int32_t slotSeq;
+    };
+    std::map<std::pair<llvm::Function *, int32_t>, llvm::SmallVector<MarkerInfo, 8>> groups;
+    llvm::SmallVector<llvm::CallBase *, 32> allCalls;
+    for (llvm::User *u : naFn->users()) {
+      if (auto *cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+        if (cb->getCalledFunction() == naFn && cb->arg_size() == 3) {
+          allCalls.push_back(cb);
+          auto *domC = llvm::dyn_cast<llvm::ConstantInt>(cb->getArgOperand(1));
+          auto *seqC = llvm::dyn_cast<llvm::ConstantInt>(cb->getArgOperand(2));
+          if (domC && seqC && cb->getFunction()) {
+            groups[{cb->getFunction(), static_cast<int32_t>(domC->getSExtValue())}].push_back(
+                {cb, static_cast<int32_t>(seqC->getSExtValue())});
+          }
+        }
+      }
+    }
+    for (auto &[key, infos] : groups) {
+      llvm::MDNode *loopDom = mdb.createAnonymousAliasScopeDomain("__tsfg_bce_view_dom");
+      std::map<int32_t, llvm::MDNode *> slotScopes;
+      for (const auto &mi : infos) {
+        if (!slotScopes.count(mi.slotSeq)) {
+          slotScopes[mi.slotSeq] =
+              mdb.createAnonymousAliasScope(loopDom, "view_slot_" + std::to_string(mi.slotSeq));
+        }
+      }
+      for (const auto &mi : infos) {
+        llvm::MDNode *myScope = slotScopes[mi.slotSeq];
+        llvm::MDNode *myAs = llvm::MDNode::get(ctx, {myScope});
+        llvm::SmallVector<llvm::Metadata *, 12> naVec = {scFuel, scTrap, scGcCtrl, scGcHdr, scCurOff};
+        for (const auto &[otherSeq, otherScope] : slotScopes) {
+          if (otherSeq != mi.slotSeq) naVec.push_back(otherScope);
+        }
+        llvm::MDNode *myNa = llvm::MDNode::get(ctx, naVec);
+
+        llvm::SmallVector<llvm::Value *, 16> worklist = {mi.cb};
+        std::set<llvm::Value *> visited = {mi.cb};
+        auto mergeMD = [&](llvm::MDNode *a, llvm::MDNode *bNode) -> llvm::MDNode * {
+          if (!a) return bNode;
+          if (!bNode) return a;
+          llvm::SmallVector<llvm::Metadata *, 16> ops(a->op_begin(), a->op_end());
+          for (const llvm::MDOperand &op : bNode->operands()) ops.push_back(op.get());
+          return llvm::MDNode::get(ctx, ops);
+        };
+        while (!worklist.empty()) {
+          llvm::Value *cur = worklist.pop_back_val();
+          for (llvm::User *usr : cur->users()) {
+            if (auto *li = llvm::dyn_cast<llvm::LoadInst>(usr)) {
+              if (li->getPointerOperand() == cur) {
+                li->setMetadata(llvm::LLVMContext::MD_alias_scope,
+                                mergeMD(li->getMetadata(llvm::LLVMContext::MD_alias_scope), myAs));
+                li->setMetadata(llvm::LLVMContext::MD_noalias,
+                                mergeMD(li->getMetadata(llvm::LLVMContext::MD_noalias), myNa));
+              }
+            } else if (auto *si = llvm::dyn_cast<llvm::StoreInst>(usr)) {
+              if (si->getPointerOperand() == cur) {
+                si->setMetadata(llvm::LLVMContext::MD_alias_scope,
+                                mergeMD(si->getMetadata(llvm::LLVMContext::MD_alias_scope), myAs));
+                si->setMetadata(llvm::LLVMContext::MD_noalias,
+                                mergeMD(si->getMetadata(llvm::LLVMContext::MD_noalias), myNa));
+              }
+            } else if (llvm::isa<llvm::GetElementPtrInst>(usr) ||
+                       llvm::isa<llvm::BitCastInst>(usr) ||
+                       llvm::isa<llvm::AddrSpaceCastInst>(usr) ||
+                       llvm::isa<llvm::PHINode>(usr) ||
+                       llvm::isa<llvm::SelectInst>(usr)) {
+              if (visited.insert(usr).second) worklist.push_back(usr);
+            }
+          }
+        }
+      }
+    }
+    for (llvm::CallBase *cb : allCalls) {
+      cb->replaceAllUsesWith(cb->getArgOperand(0));
+      cb->eraseFromParent();
+    }
+    if (naFn->use_empty()) naFn->eraseFromParent();
+  }
+
+  // Sweep any remaining unused internal `__tsfg_*` pseudo-intrinsic declarations
+  llvm::SmallVector<llvm::Function *, 16> deadDecls;
+  for (llvm::Function &fn : llvmMod) {
+    if (fn.isDeclaration() && fn.use_empty() && fn.getName().starts_with("__tsfg_")) {
+      deadDecls.push_back(&fn);
+    }
+  }
+  for (llvm::Function *fn : deadDecls) {
+    fn->eraseFromParent();
+  }
+}
+
+void emitFastI32ExportTrampolines(const HirProgram &prog,
+                                  const std::map<std::string, std::string> &fnSymById,
+                                  const PatchRedirectPlan &patchRedirectPlan,
+                                  const std::function<bool(uint32_t)> &shouldEmitFn,
+                                  const std::function<bool(uint32_t)> &isVmTierFn,
+                                  llvm::Module &llvmMod,
+                                  const char *targetCpu,
+                                  const char *defaultFeatures) {
+  llvm::LLVMContext &ctx = llvmMod.getContext();
+  llvm::MDBuilder mdb(ctx);
+  llvm::MDNode *hotWeights = mdb.createBranchWeights(2000, 1);
+
+  auto *i16Ty = llvm::Type::getInt16Ty(ctx);
+  auto *i32Ty = llvm::Type::getInt32Ty(ctx);
+  auto *i64Ty = llvm::Type::getInt64Ty(ctx);
+  auto *ptrTy = llvm::PointerType::getUnqual(ctx);
+  auto *tsfgValTy = llvm::StructType::get(ctx, {i16Ty, i16Ty, i32Ty, i64Ty}, false);
+  auto *hotFnTy = llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, false);
+  auto *fastI32FnTy = llvm::FunctionType::get(i32Ty, {ptrTy, i32Ty, i32Ty, ptrTy}, false);
+
+  for (const auto &[expName, targetId] : prog.exports) {
+    auto fit = prog.fnIndexById.find(targetId);
+    if (fit == prog.fnIndexById.end()) continue;
+    const uint32_t fidx = static_cast<uint32_t>(fit->second);
+    if (!shouldEmitFn(fidx) || isVmTierFn(fidx)) continue;
+    const auto &hf = prog.functions[fidx];
+    if (hf.kind == "gpu_kernel" || hf.params.size() > 2) continue;
+
+    auto sit = fnSymById.find(targetId);
+    if (sit == fnSymById.end()) continue;
+    llvm::Function *origFn = llvmMod.getFunction(sit->second);
+    if (!origFn || origFn->isDeclaration()) continue;
+
+    const std::string sanitized = sanitizeSym(expName);
+    const std::string fastSym = "tsfg_hot_fast_i32_" + sanitized;
+    if (llvmMod.getFunction(fastSym)) continue;
+
+    auto *fastFn = llvm::Function::Create(fastI32FnTy, llvm::GlobalValue::ExternalLinkage, fastSym, &llvmMod);
+    fastFn->setVisibility(llvm::GlobalValue::DefaultVisibility);
+    fastFn->setAlignment(llvm::Align(32));
+    fastFn->addFnAttr("target-cpu", targetCpu);
+    fastFn->addFnAttr("target-features", defaultFeatures);
+    fastFn->addFnAttr("no-trapping-math", "true");
+    fastFn->addFnAttr("fp-contract", "off");
+    fastFn->addFnAttr(llvm::Attribute::NoUnwind);
+
+    auto *entry = llvm::BasicBlock::Create(ctx, "entry", fastFn);
+    llvm::IRBuilder<> b(entry);
+    auto *argsArr = b.CreateAlloca(tsfgValTy, b.getInt32(2));
+    argsArr->setAlignment(llvm::Align(16));
+    auto *outVal = b.CreateAlloca(tsfgValTy);
+    outVal->setAlignment(llvm::Align(16));
+
+    auto storeArgI32 = [&](unsigned idx, llvm::Value *v32) {
+      llvm::Value *slot = b.CreateInBoundsGEP(tsfgValTy, argsArr, b.getInt32(idx));
+      b.CreateStore(b.getInt16(TAG_I32), b.CreateStructGEP(tsfgValTy, slot, 0));
+      b.CreateStore(b.getInt16(0), b.CreateStructGEP(tsfgValTy, slot, 1));
+      b.CreateStore(b.getInt32(0), b.CreateStructGEP(tsfgValTy, slot, 2));
+      b.CreateStore(b.CreateZExt(v32, i64Ty), b.CreateStructGEP(tsfgValTy, slot, 3));
+    };
+    storeArgI32(0, fastFn->getArg(1));
+    storeArgI32(1, fastFn->getArg(2));
+
+    llvm::Value *eng = fastFn->getArg(0);
+    llvm::Value *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+    llvm::Value *argc = b.getInt32(2);
+    llvm::Value *rc = nullptr;
+
+    const std::string hotAlias = "tsfg_hot_" + sanitized;
+    auto slotIt = patchRedirectPlan.exportSymToSlot.find(hotAlias);
+    llvm::GlobalVariable *tableGv = llvmMod.getNamedGlobal("tsfg_patch_redirect_table");
+    if (patchRedirectPlan.enabled && tableGv && slotIt != patchRedirectPlan.exportSymToSlot.end()) {
+      auto *slotPtr = b.CreateInBoundsGEP(tableGv->getValueType(), tableGv,
+                                          {b.getInt64(0), b.getInt64(slotIt->second)});
+      auto *curFp = b.CreateLoad(ptrTy, slotPtr);
+      curFp->setAtomic(llvm::AtomicOrdering::Monotonic);
+      curFp->setAlignment(llvm::Align(8));
+      auto *directB = llvm::BasicBlock::Create(ctx, "direct", fastFn);
+      auto *patchedB = llvm::BasicBlock::Create(ctx, "patched", fastFn);
+      auto *mergeB = llvm::BasicBlock::Create(ctx, "merge", fastFn);
+      b.CreateCondBr(b.CreateICmpEQ(curFp, origFn), directB, patchedB, hotWeights);
+
+      b.SetInsertPoint(directB);
+      auto *rcDirect = b.CreateCall(origFn, {eng, nullPtr, argsArr, argc, outVal});
+      b.CreateBr(mergeB);
+
+      b.SetInsertPoint(patchedB);
+      auto *rcPatched = b.CreateCall(hotFnTy, curFp, {eng, nullPtr, argsArr, argc, outVal});
+      b.CreateBr(mergeB);
+
+      b.SetInsertPoint(mergeB);
+      auto *phi = b.CreatePHI(i32Ty, 2);
+      phi->addIncoming(rcDirect, directB);
+      phi->addIncoming(rcPatched, patchedB);
+      rc = phi;
+    } else {
+      rc = b.CreateCall(origFn, {eng, nullPtr, argsArr, argc, outVal});
+    }
+
+    auto *pay64 = b.CreateLoad(i64Ty, b.CreateStructGEP(tsfgValTy, outVal, 3));
+    b.CreateStore(b.CreateTrunc(pay64, i32Ty), fastFn->getArg(3));
+    b.CreateRet(rc);
+  }
 }
 
 } // namespace
@@ -289,6 +2926,14 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   escapedFnIndices = computeEscapedFnIndices(prog);
   patchRedirectPlan = buildPatchRedirectPlan(prog, opts, emitFnMask, vmTierFnMask, isPartialEmit, fnSymById);
   pureScalarNoGcMask = computePureScalarNoGcMask(prog, opts, emitFnMask, patchRedirectPlan.slotByFnIdx);
+  noGcTriggerMask = computeNoGcTriggerMask(prog, opts, emitFnMask, fnNeedsEnvParam, patchRedirectPlan.slotByFnIdx);
+  {
+    bool earlyMixedTier = false;
+    for (size_t i = 0; i < prog.functions.size(); ++i) {
+      if (isVmTierFn(static_cast<uint32_t>(i))) { earlyMixedTier = true; break; }
+    }
+    computeWholeProgramTier5Facts(earlyMixedTier);
+  }
 
   declareRuntimeSymbols();
   emitTsfgRtStrEqHelper();
@@ -592,13 +3237,49 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     return false;
   }
 
-  // Stamp strict FP & target CPU attributes on every defined function (NO FMA / NO fast-math!).
+  std::set<std::string> fastMathFnSyms;
+  for (size_t i = 0; i < prog.functions.size(); ++i) {
+    const auto &hf = prog.functions[i];
+    if (!hf.isFastMath()) continue;
+    if (auto it = fnSymById.find(hf.id); it != fnSymById.end()) fastMathFnSyms.insert(it->second);
+    std::string ubs = getUnboxedSym(static_cast<uint32_t>(i));
+    if (!ubs.empty()) fastMathFnSyms.insert(ubs);
+  }
+  for (const auto &[expName, targetId] : prog.exports) {
+    auto fit = prog.fnIndexById.find(targetId);
+    if (fit != prog.fnIndexById.end() && prog.functions[fit->second].isFastMath()) {
+      fastMathFnSyms.insert(isStaticMod ? (P + "export_" + sanitizeSym(expName))
+                                        : ("tsfg_hot_" + sanitizeSym(expName)));
+    }
+  }
+  std::string fastMathFeaturesStr = defaultFeaturesStr;
+  if (useAvx2Default) {
+    std::string cleaned;
+    llvm::SmallVector<llvm::StringRef, 16> parts;
+    llvm::StringRef(fastMathFeaturesStr).split(parts, ',', -1, false);
+    for (auto p : parts) {
+      if (p == "-fma") continue;
+      if (!cleaned.empty()) cleaned += ",";
+      cleaned += p.str();
+    }
+    if (!cleaned.empty()) cleaned += ",";
+    cleaned += "+fma";
+    fastMathFeaturesStr = std::move(cleaned);
+  }
+
+  // Stamp strict FP on default functions, and opt-in FMA/fast-math ONLY on `@fast_math` functions!
   for (auto &f : *llvmMod) {
     if (f.isDeclaration()) continue;
+    const bool isFm = fastMathFnSyms.count(f.getName().str()) != 0;
     f.addFnAttr("target-cpu", targetCpu);
-    f.addFnAttr("target-features", defaultFeatures);
+    f.addFnAttr("target-features", isFm ? fastMathFeaturesStr : defaultFeaturesStr);
     f.addFnAttr("no-trapping-math", "true");
-    f.addFnAttr("fp-contract", "off");
+    if (isFm) {
+      f.addFnAttr("fp-contract", "fast");
+      f.addFnAttr("tsfg-fast-math", "true");
+    } else {
+      f.addFnAttr("fp-contract", "off");
+    }
     if (opts.optLevel == 0) {
       f.addFnAttr(llvm::Attribute::OptimizeNone);
       f.addFnAttr(llvm::Attribute::NoInline);
@@ -780,6 +3461,15 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     }
   }
 
+  if (!isStaticMod && !isWasm32 && !isWin64 && opts.optLevel >= 2 &&
+      opts.aotProfile != AotProfile::DevHotreload) {
+    emitFastI32ExportTrampolines(
+        prog, fnSymById, patchRedirectPlan,
+        [this](uint32_t idx) { return shouldEmitFn(idx); },
+        [this](uint32_t idx) { return isVmTierFn(idx); },
+        *llvmMod, targetCpu, defaultFeatures);
+  }
+
   if (opts.aotProfile == AotProfile::ReleaseLto) {
     internalizeForReleaseLto(prog, opts, hasMixedTier, isPartialEmit, escapedFnIndices, *llvmMod, loopReport);
   }
@@ -790,6 +3480,13 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     return false;
   }
   annotateProvenNoAliasMetadata(prog, *llvmMod, pureScalarNoGcMask, loopReport, P);
+  if (opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload) {
+    optimizePreInlineRuntimeCalls(*llvmMod, opts.aotProfile == AotProfile::ReleaseLto);
+  }
+  if (!isWasm32 && !isAArch64 && !isWin64 && !isMachO &&
+      opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload) {
+    expandLinuxX64InlineRuntimeFastPaths(*llvmMod, targetCpu, defaultFeatures);
+  }
   if (!runStrictLoopSimdOptPipeline(*llvmMod, tm.get(), opts, loopReport, error)) {
     return false;
   }

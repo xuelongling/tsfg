@@ -736,6 +736,45 @@ pub fn map_set(handle: ?*anyopaque, map_raw: ?*anyopaque, key: TsfgVal, val: Tsf
     };
 }
 
+pub fn map_get_i32(handle: ?*anyopaque, map_raw: ?*anyopaque, key_i32: i32) TsfgVal {
+    const eng = unwrapEngine(handle) orelse return TsfgVal.undef();
+    if (eng.aot.trap_code != TRAP_NONE) return TsfgVal.undef();
+    const m = unwrapObj(map_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return TsfgVal.undef();
+    };
+    return core_rt.R06Runtime.mapGetI32(m, key_i32) catch {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return TsfgVal.undef();
+    };
+}
+
+pub fn map_set_i32(handle: ?*anyopaque, map_raw: ?*anyopaque, key_i32: i32, val: TsfgVal) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code != TRAP_NONE) return;
+    var m_slot: ?*gc.GcObject = unwrapObj(map_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return;
+    };
+    eng.rt.mapSetI32(&m_slot, key_i32, val) catch |err| {
+        eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
+    };
+}
+
+pub fn map_has_i32(handle: ?*anyopaque, map_raw: ?*anyopaque, key_i32: i32) i32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const m = unwrapObj(map_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    const found = core_rt.R06Runtime.mapHasI32(m, key_i32) catch {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    return if (found) 1 else 0;
+}
+
 pub fn map_has(handle: ?*anyopaque, map_raw: ?*anyopaque, key: TsfgVal) i32 {
     const eng = unwrapEngine(handle) orelse return 0;
     if (eng.aot.trap_code != TRAP_NONE) return 0;
@@ -801,6 +840,32 @@ pub fn set_add(handle: ?*anyopaque, set_raw: ?*anyopaque, val: TsfgVal) void {
     eng.rt.setAdd(&s_slot, val) catch |err| {
         eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
     };
+}
+
+pub fn set_add_i32(handle: ?*anyopaque, set_raw: ?*anyopaque, val_i32: i32) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code != TRAP_NONE) return;
+    var s_slot: ?*gc.GcObject = unwrapObj(set_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return;
+    };
+    eng.rt.setAddI32(&s_slot, val_i32) catch |err| {
+        eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
+    };
+}
+
+pub fn set_has_i32(handle: ?*anyopaque, set_raw: ?*anyopaque, val_i32: i32) i32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const s = unwrapObj(set_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    const found = core_rt.R06Runtime.setHasI32(s, val_i32) catch {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    return if (found) 1 else 0;
 }
 
 pub fn set_has(handle: ?*anyopaque, set_raw: ?*anyopaque, val: TsfgVal) i32 {

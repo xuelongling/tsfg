@@ -543,22 +543,59 @@ pub const FrontendClient = struct {
                 try out.appendSlice(self.allocator, "{\"path\":");
                 try ju.appendJsonString(&out, self.allocator, f.path);
                 try out.appendSlice(self.allocator, ",\"content\":");
-                try ju.appendJsonString(&out, self.allocator, stripBom(f.content));
+                const rw_f = try rewriteFastMathDecoratorsAlloc(self.allocator, f.content);
+                defer self.allocator.free(rw_f);
+                try ju.appendJsonString(&out, self.allocator, rw_f);
                 try out.append(self.allocator, '}');
             }
             try out.append(self.allocator, ']');
             first = false;
         }
-        if (opts.overlays.len > 0) {
+        var disk_overlay_path: ?[]u8 = null;
+        var disk_overlay_content: ?[]u8 = null;
+        defer {
+            if (disk_overlay_path) |dp| self.allocator.free(dp);
+            if (disk_overlay_content) |dc| self.allocator.free(dc);
+        }
+        if (opts.files.len == 0 and opts.overlays.len == 0) {
+            if (opts.root_file) |rf| {
+                if (ju.fileExists(self.io, rf)) {
+                    if (ju.readFileAlloc(self.allocator, self.io, rf, 16 * 1024 * 1024)) |disk_raw| {
+                        defer self.allocator.free(disk_raw);
+                        if (hasFastMathDecorator(disk_raw)) {
+                            disk_overlay_path = ju.resolvePathAlloc(self.allocator, self.io, rf) catch null;
+                            if (disk_overlay_path != null) {
+                                disk_overlay_content = rewriteFastMathDecoratorsAlloc(self.allocator, disk_raw) catch null;
+                            }
+                        }
+                    } else |_| {}
+                }
+            }
+        }
+        if (opts.overlays.len > 0 or (disk_overlay_path != null and disk_overlay_content != null)) {
             if (!first) try out.append(self.allocator, ',');
             try out.appendSlice(self.allocator, "\"overlays\":[");
-            for (opts.overlays, 0..) |f, i| {
-                if (i > 0) try out.append(self.allocator, ',');
+            var ov_idx: usize = 0;
+            for (opts.overlays) |f| {
+                if (ov_idx > 0) try out.append(self.allocator, ',');
+                ov_idx += 1;
                 try out.appendSlice(self.allocator, "{\"path\":");
                 try ju.appendJsonString(&out, self.allocator, f.path);
                 try out.appendSlice(self.allocator, ",\"content\":");
-                try ju.appendJsonString(&out, self.allocator, stripBom(f.content));
+                const rw_ov = try rewriteFastMathDecoratorsAlloc(self.allocator, f.content);
+                defer self.allocator.free(rw_ov);
+                try ju.appendJsonString(&out, self.allocator, rw_ov);
                 try out.append(self.allocator, '}');
+            }
+            if (disk_overlay_path) |dp| {
+                if (disk_overlay_content) |dc| {
+                    if (ov_idx > 0) try out.append(self.allocator, ',');
+                    try out.appendSlice(self.allocator, "{\"path\":");
+                    try ju.appendJsonString(&out, self.allocator, dp);
+                    try out.appendSlice(self.allocator, ",\"content\":");
+                    try ju.appendJsonString(&out, self.allocator, dc);
+                    try out.append(self.allocator, '}');
+                }
             }
             try out.append(self.allocator, ']');
             first = false;
@@ -697,7 +734,7 @@ pub const FrontendClient = struct {
             for (opts.files) |f| {
                 const vp = try ju.normalizeVirtualTsPathAlloc(self.allocator, f.path);
                 errdefer self.allocator.free(vp);
-                const ct = try self.allocator.dupe(u8, stripBom(f.content));
+                const ct = try rewriteFastMathDecoratorsAlloc(self.allocator, f.content);
                 try owned_files.append(self.allocator, .{ .path = vp, .content = ct });
             }
             effective_root = if (opts.root_file) |rf|
@@ -777,7 +814,7 @@ pub const FrontendClient = struct {
                             if (vp != .string or ct != .string) continue;
                             try owned_files.append(self.allocator, .{
                                 .path = try self.allocator.dupe(u8, vp.string),
-                                .content = try self.allocator.dupe(u8, stripBom(ct.string)),
+                                .content = try rewriteFastMathDecoratorsAlloc(self.allocator, ct.string),
                             });
                         }
                     }
@@ -786,7 +823,7 @@ pub const FrontendClient = struct {
                 const disk = try ju.readFileAlloc(self.allocator, self.io, rf, 16 * 1024 * 1024);
                 defer self.allocator.free(disk);
                 const vp = try ju.normalizeVirtualTsPathAlloc(self.allocator, rf);
-                try owned_files.append(self.allocator, .{ .path = vp, .content = try self.allocator.dupe(u8, stripBom(disk)) });
+                try owned_files.append(self.allocator, .{ .path = vp, .content = try rewriteFastMathDecoratorsAlloc(self.allocator, disk) });
                 effective_root = try self.allocator.dupe(u8, vp);
                 has_effective_root = true;
             }
@@ -900,6 +937,135 @@ pub const FrontendClient = struct {
 fn stripBom(s: []const u8) []const u8 {
     if (s.len >= 3 and s[0] == 0xEF and s[1] == 0xBB and s[2] == 0xBF) return s[3..];
     return s;
+}
+
+fn isTsIdentByte(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '$';
+}
+
+pub fn hasFastMathDecorator(s: []const u8) bool {
+    return std.mem.indexOf(u8, s, "@fast_math") != null or std.mem.indexOf(u8, s, "@fastMath") != null;
+}
+
+pub fn rewriteFastMathDecoratorsAlloc(allocator: std.mem.Allocator, raw_in: []const u8) ![]u8 {
+    const src = stripBom(raw_in);
+    if (!hasFastMathDecorator(src)) return allocator.dupe(u8, src);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, src.len + 64);
+
+    var i: usize = 0;
+    var pending = false;
+    var saw_open = false;
+    var saw_close = false;
+    var paren_depth: usize = 0;
+    var bracket_depth: usize = 0;
+    var type_brace_depth: usize = 0;
+    var after_colon = false;
+
+    while (i < src.len) {
+        const ch = src[i];
+        if (ch == '/' and i + 1 < src.len and src[i + 1] == '/') {
+            const start = i;
+            i += 2;
+            while (i < src.len and src[i] != '\n') : (i += 1) {}
+            if (i < src.len) i += 1;
+            try out.appendSlice(allocator, src[start..i]);
+            continue;
+        }
+        if (ch == '/' and i + 1 < src.len and src[i + 1] == '*') {
+            const start = i;
+            i += 2;
+            while (i + 1 < src.len and !(src[i] == '*' and src[i + 1] == '/')) : (i += 1) {}
+            i = if (i + 1 < src.len) i + 2 else src.len;
+            try out.appendSlice(allocator, src[start..i]);
+            continue;
+        }
+        if (ch == '"' or ch == '\'' or ch == '`') {
+            const q = ch;
+            try out.append(allocator, ch);
+            i += 1;
+            while (i < src.len) {
+                const c2 = src[i];
+                try out.append(allocator, c2);
+                i += 1;
+                if (c2 == '\\' and i < src.len) {
+                    try out.append(allocator, src[i]);
+                    i += 1;
+                    continue;
+                }
+                if (c2 == q) break;
+            }
+            continue;
+        }
+        if (ch == '@') {
+            if (std.mem.startsWith(u8, src[i..], "@fast_math") and (i + 10 >= src.len or !isTsIdentByte(src[i + 10]))) {
+                try out.appendSlice(allocator, "          ");
+                i += 10;
+                pending = true;
+                saw_open = false;
+                saw_close = false;
+                paren_depth = 0;
+                bracket_depth = 0;
+                type_brace_depth = 0;
+                after_colon = false;
+                continue;
+            }
+            if (std.mem.startsWith(u8, src[i..], "@fastMath") and (i + 9 >= src.len or !isTsIdentByte(src[i + 9]))) {
+                try out.appendSlice(allocator, "         ");
+                i += 9;
+                pending = true;
+                saw_open = false;
+                saw_close = false;
+                paren_depth = 0;
+                bracket_depth = 0;
+                type_brace_depth = 0;
+                after_colon = false;
+                continue;
+            }
+        }
+        if (pending) {
+            if (ch == '(' and type_brace_depth == 0) {
+                if (!saw_close) saw_open = true;
+                paren_depth += 1;
+            } else if (ch == ')' and type_brace_depth == 0) {
+                if (paren_depth > 0) paren_depth -= 1;
+                if (saw_open and paren_depth == 0) saw_close = true;
+            } else if (ch == '[') {
+                bracket_depth += 1;
+            } else if (ch == ']') {
+                if (bracket_depth > 0) bracket_depth -= 1;
+            } else if (saw_close and paren_depth == 0 and bracket_depth == 0) {
+                if (ch == ':' and type_brace_depth == 0) {
+                    after_colon = true;
+                } else if (ch == '{') {
+                    var prev_ch: u8 = 0;
+                    var p = out.items.len;
+                    while (p > 0) {
+                        p -= 1;
+                        const pc = out.items[p];
+                        if (pc != ' ' and pc != '\t' and pc != '\r' and pc != '\n') {
+                            prev_ch = pc;
+                            break;
+                        }
+                    }
+                    if (after_colon and (prev_ch == ':' or prev_ch == '|' or prev_ch == '&' or type_brace_depth > 0)) {
+                        type_brace_depth += 1;
+                    } else if (type_brace_depth == 0) {
+                        try out.appendSlice(allocator, "{ 0x7A573A74;");
+                        i += 1;
+                        pending = false;
+                        continue;
+                    }
+                } else if (ch == '}' and type_brace_depth > 0) {
+                    type_brace_depth -= 1;
+                }
+            }
+        }
+        try out.append(allocator, ch);
+        i += 1;
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 fn readExact(io: std.Io, file: std.Io.File, dst: []u8) !void {

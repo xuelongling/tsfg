@@ -41,18 +41,20 @@ See [Web Platform Guide](docs/tsfg-web-platform.md) and [ARM64, macOS & Mobile P
 
 ## Benchmarks
 
-Cross-language dual-baseline suite (**22 deterministic workloads**: full 14-benchmark **AreWeFastYet** + 3 **CLBG** + 5 **Game Compute / Host-ABI**, 100% bit-exact checksum parity across 16 runtime targets on Linux x64):
+Cross-language dual-baseline suite (**22 deterministic workloads**: full 14-benchmark **AreWeFastYet** + 3 **CLBG** + 5 **Game Compute / Host-ABI**, plus **100k-entity `@component + @system` ECS SoA** and **7-mode C11 Host-ABI**, 100% bit-exact checksum & 0-ULP SHA-256 parity on single-core `Intel Xeon Platinum 8481C`, `taskset -c 0`):
 
-| Suite / Metric | `tsfg-vm` (`ReleaseSafe` + `Fuel`) | `tsfg-vm-fast` (`ReleaseFast`) | `QuickJS` (`-O2`) | `V8 --jitless` | `tsfg-aot` (`x86-64-v2`) | `clang++ -O2` |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Game Suite (5, GeoMean)** | **76.56 ms** (`1.89x` faster than QJS) | **71.31 ms** | 148.5 ms | 130.0 ms | **41.29 ms** | 0.959 ms |
-| **CLBG Suite (3, GeoMean)** | **74.27 ms** (`1.05x` faster than QJS) | **66.89 ms** | 78.11 ms | 53.27 ms | **42.53 ms** | 1.84 ms |
-| **Overall 22-Bench GeoMean** | **84.40 ms** (`1.15x` QJS) | **75.54 ms** (`1.03x` QJS) | 73.24 ms | 47.84 ms | **49.04 ms** | 1.01 ms |
-| **C11 Host-ABI (50k calls + 8 KiB)** | 36.68 ms | — | 10.33 ms (C-API) | — | **6.60 ms** (`1.57x` faster than QJS) | 0.126 ms (`cpp-virt`) |
+| Suite / Metric | `tsfg-vm` (Safe / Fast) | `QuickJS` (`-O2`) | `V8 --jitless` | `LuaJIT -joff` | `tsfg-aot` (Best) | `LuaJIT 2.1 JIT` | `clang++ -O2` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Game Suite (5, GeoMean)** | 15.45 / **13.46–15.34 ms** | 57.16 ms | 60.10 ms | 44.51 ms | **1.907 ms** (`1.91x` faster than LuaJIT JIT) | 3.644 ms | 0.645 ms |
+| **AWFY Micro (9, GeoMean)** | 13.19 / **11.43–12.71 ms** | 20.63 ms | 18.34 ms | 9.60 ms | **1.827 ms** (`1.08x` faster than LuaJIT JIT) | 1.981 ms | 0.461 ms |
+| **AWFY Macro (5, GeoMean)** | 17.21 / **14.53–15.84 ms** | 22.43 ms | 15.93 ms | 11.64 ms | **2.951 ms** (`1.42x` faster than LuaJIT JIT) | 4.202 ms | 0.560 ms |
+| **CLBG Suite (3, GeoMean)** | 19.87 / **16.95–18.94 ms** | 32.49 ms | 27.27 ms | 10.53 ms | **2.967–3.546 ms** | 2.421 ms | 1.244 ms |
+| **Overall 22-Bench GeoMean** | **13.79–15.36** / **13.22–14.73 ms** (`22/22` over QJS) | 28.20 ms | 24.55 ms | 13.64 ms | **2.252 ms** (`1.22x` faster than LuaJIT JIT) | 2.739 ms | 0.595 ms |
+| **100k ECS SoA × 60 Frames** | **28.29–34.55 ms** (`23.7x–29.0x` over QJS) | 820.41 ms | 885.53 ms | 135.97 ms | **7.499 ms** strict (0-ULP) / **6.563 ms** `@fast_math` | 8.530 ms | 1.835 ms |
+| **C11 Host-ABI (50k calls + 8 KiB)** | **6.63 ms** (`bindgen`) | 10.33 ms (C-API) | — | — | **1.066–1.138 ms** (`eval_i32` / `bindgen`, ~21 ns/call) | — | 0.102 ms (`cpp-virt`) |
 
-- Full 22-workload tables (Interpreter vs QuickJS/V8/Bun/LuaJIT/C++20, AOT steady-state & cold-start latency, internal `Fuel` `1.0%` & `ReleaseSafe` `10.5%` breakdown): **[`docs/benchmarks.md`](docs/benchmarks.md)**
-- Harness, workload sources & local reproduction: **[`tests/bench/README.md`](tests/bench/README.md)**
-
+- Full 22-workload matrix, 6-round (`R0` -> `R5`) architectural evolution, 0-ULP vs opt-in `@fast_math` AVX2 FMA breakdown, and C11 Host-ABI 7-mode results: **[`docs/benchmarks.md`](docs/benchmarks.md)**
+- Harness, workload sources (`suites/`, `suites-tsfg/`, `suites-ablation/`, `native-extra/`) & local reproduction: **[`tests/bench/README.md`](tests/bench/README.md)**
 ---
 
 ## Quick Start

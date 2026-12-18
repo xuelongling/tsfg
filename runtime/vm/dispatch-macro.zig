@@ -84,14 +84,17 @@ inline fn guardMissOutcome(ins: predecode.PredecodedInst, tctx: TrapCtx) StepOut
 }
 
 inline fn loadObjFieldScalar(obj: *gc_mod.GcObject, fidx: usize) TypedVal {
-    if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
+    if (1 + 2 * fidx + 1 >= obj.scalars.len) {
         return TypedVal.undef();
     }
     const raw_tag: u8 = @truncate(obj.scalars[1 + 2 * fidx]);
     const tag: ValTag = std.enums.fromInt(ValTag, raw_tag) orelse .@"undefined";
     const payload = obj.scalars[1 + 2 * fidx + 1];
     if (tag.isManagedRef()) {
-        return if (obj.edges[fidx]) |child| TypedVal.fromManaged(tag, child) else TypedVal.nullVal();
+        if (fidx < obj.edges.len) {
+            return if (obj.edges[fidx]) |child| TypedVal.fromManaged(tag, child) else TypedVal.nullVal();
+        }
+        return TypedVal.nullVal();
     }
     return .{ .tag = tag, .payload = payload };
 }
@@ -412,7 +415,7 @@ pub fn execGuardOrMacroOp(
             if (obj.type_id != expected_tid) return guardMissOutcome(ins, tctx);
             if (ins.b > 0) {
                 const need: usize = ins.b;
-                if (need > obj.edges.len or 1 + 2 * need > obj.scalars.len) return guardMissOutcome(ins, tctx);
+                if (1 + 2 * need > obj.scalars.len) return guardMissOutcome(ins, tctx);
             }
             return .next;
         },
@@ -623,7 +626,7 @@ pub fn execGuardOrMacroOp(
                 },
                 .field_add_i32_store => {
                     const fidx: usize = bc.unpackMacroRegC(ins.imm32);
-                    if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
+                    if (1 + 2 * fidx + 1 >= obj.scalars.len) {
                         self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
                         return .{ .ret = TypedVal.undef() };
                     }
@@ -631,15 +634,17 @@ pub fn execGuardOrMacroOp(
                     const next_v = old_v.asI32() +% frame.readI32(ins.b);
                     obj.scalars[1 + 2 * fidx] = @intFromEnum(ValTag.i32);
                     obj.scalars[1 + 2 * fidx + 1] = @as(u32, @bitCast(next_v));
-                    self.rt.gc.writeEdge(obj, fidx, null) catch {
-                        self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
-                        return .{ .ret = TypedVal.undef() };
-                    };
+                    if (fidx < obj.edges.len and obj.edges[fidx] != null) {
+                        self.rt.gc.writeEdge(obj, fidx, null) catch {
+                            self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                            return .{ .ret = TypedVal.undef() };
+                        };
+                    }
                     if (ins.dst != 0xFFFF) frame.writeI32(ins.dst, next_v);
                 },
                 .field_add_f32_store => {
                     const fidx: usize = bc.unpackMacroRegC(ins.imm32);
-                    if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
+                    if (1 + 2 * fidx + 1 >= obj.scalars.len) {
                         self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
                         return .{ .ret = TypedVal.undef() };
                     }
@@ -647,10 +652,12 @@ pub fn execGuardOrMacroOp(
                     const next_bits = numeric_ops.strictAddF32(old_v.asF32(), frame.readF32(ins.b));
                     obj.scalars[1 + 2 * fidx] = @intFromEnum(ValTag.f32);
                     obj.scalars[1 + 2 * fidx + 1] = next_bits;
-                    self.rt.gc.writeEdge(obj, fidx, null) catch {
-                        self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
-                        return .{ .ret = TypedVal.undef() };
-                    };
+                    if (fidx < obj.edges.len and obj.edges[fidx] != null) {
+                        self.rt.gc.writeEdge(obj, fidx, null) catch {
+                            self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
+                            return .{ .ret = TypedVal.undef() };
+                        };
+                    }
                     if (ins.dst != 0xFFFF) frame.writeF32Bits(ins.dst, next_bits);
                 },
                 .field_get2_add_i32 => {

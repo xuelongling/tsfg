@@ -321,6 +321,14 @@ pub const GenGc = struct {
         return nursery_mod.allocFull(self, type_id, kind, scalar_count, edge_count, byte_len);
     }
 
+    pub inline fn allocNurseryFullFast(self: *GenGc, type_id: u64, kind: ObjectKind, scalar_count: usize, edge_count: usize, byte_len: usize) ?*GcObject {
+        return nursery_mod.allocNurseryFullFast(self, type_id, kind, scalar_count, edge_count, byte_len);
+    }
+
+    pub inline fn allocNurseryObjectFast(self: *GenGc, type_id: u64, kind: ObjectKind, scalar_count: usize, edge_count: usize) ?*GcObject {
+        return nursery_mod.allocNurseryObjectFast(self, type_id, kind, scalar_count, edge_count);
+    }
+
     pub fn alloc(self: *GenGc, type_id: u64, kind: ObjectKind, scalar_count: usize, edge_count: usize) GcError!*GcObject {
         return nursery_mod.allocFull(self, type_id, kind, scalar_count, edge_count, 0);
     }
@@ -337,6 +345,20 @@ pub const GenGc = struct {
 
     pub fn writeEdge(self: *GenGc, parent: *GcObject, edge_idx: usize, child: ?*GcObject) GcError!void {
         return major_mark.writeEdge(self, parent, edge_idx, child);
+    }
+
+    pub inline fn writeEdgeFast(self: *GenGc, parent: *GcObject, edge_idx: usize, child: ?*GcObject) bool {
+        @setRuntimeSafety(false);
+        if (edge_idx < parent.edges.len and !self.major_marking_active and (parent.generation == .young or child == null or parent.in_remembered_set)) {
+            parent.edges[edge_idx] = child;
+            return true;
+        }
+        return self.writeEdgeSlow(parent, edge_idx, child);
+    }
+
+    pub noinline fn writeEdgeSlow(self: *GenGc, parent: *GcObject, edge_idx: usize, child: ?*GcObject) bool {
+        major_mark.writeEdge(self, parent, edge_idx, child) catch return false;
+        return true;
     }
 
     pub fn collectMinor(self: *GenGc) GcError!void {

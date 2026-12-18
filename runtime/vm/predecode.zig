@@ -77,6 +77,7 @@ pub const FusionHistogram = struct {
     field_get_ic_arith: u32 = 0,
     field_inc_ic: u32 = 0,
     ecs_col_get_arith: u32 = 0,
+    arith2: u32 = 0,
 
     pub fn addAssign(self: *FusionHistogram, other: FusionHistogram) void {
         self.add_i32_imm += other.add_i32_imm;
@@ -90,6 +91,7 @@ pub const FusionHistogram = struct {
         self.field_get_ic_arith += other.field_get_ic_arith;
         self.field_inc_ic += other.field_inc_ic;
         self.ecs_col_get_arith += other.ecs_col_get_arith;
+        self.arith2 += other.arith2;
     }
 
     pub fn total(self: FusionHistogram) u32 {
@@ -103,7 +105,8 @@ pub const FusionHistogram = struct {
             self.span_get_add +
             self.field_get_ic_arith +
             self.field_inc_ic +
-            self.ecs_col_get_arith;
+            self.ecs_col_get_arith +
+            self.arith2;
     }
 };
 
@@ -168,6 +171,14 @@ pub const PredecodedFunction = struct {
     entry_tags: []const bc.ValTag = &.{},
     /// Bitset of registers statically proven single-tag scalar and never read before write.
     is_static_scalar: RefBitSet = RefBitSet.empty,
+    /// Bitset of registers that may be read before being written along any reachable path from PC 0.
+    uninit_scalar_mask: RefBitSet = RefBitSet.empty,
+    /// True iff `uninit_scalar_mask` has at least one bit set.
+    has_uninit_scalars: bool = false,
+    /// True iff `uninit_scalar_mask` has at least one bit set at `r >= param_count`.
+    has_uninit_nonparam_scalars: bool = false,
+    /// Declared parameter count for O(1) non-param uninit entry check.
+    param_count: u16 = 0,
     /// Number of bits set in `is_static_scalar`.
     static_scalar_count: u16 = 0,
     /// Number of `call_vtable` call sites in `fused_stream` (dense per-site IC table length).
@@ -391,7 +402,7 @@ pub fn analyzeMayHoldRef(unfused: []const bc.DecodedOp, ref_reg_mask: u64) MayHo
 
 inline fn isTraceTerminator(op_e: bc.Op) bool {
     return switch (op_e) {
-        .br, .cond_br, .ret, .throw_exc, .unreachable_trap, .call_direct, .call_method, .call_hot, .call_vtable, .call_indirect, .call_host, .host_call, .macro_branch_loop, .super_br_if_lt_i32, .super_br_if_cmp_i32, .super_fuel_br_if_cmp, .super_for_inc_lt_backedge => true,
+        .br, .cond_br, .ret, .throw_exc, .unreachable_trap, .call_direct, .call_method, .call_hot, .call_vtable, .call_indirect, .call_host, .host_call, .macro_branch_loop, .super_br_if_eq_imm, .super_br_if_lt_i32, .super_br_if_cmp_i32, .super_fuel_br_if_cmp, .super_for_inc_lt_backedge, .super_for_inc_imm_backedge => true,
         else => false,
     };
 }
@@ -454,6 +465,19 @@ pub fn buildPredecodedFunctionWithMask(
     is_target: []const bool,
     ref_reg_mask: u64,
 ) bc.VerifyError!PredecodedFunction {
+    return buildPredecodedFunctionFull(allocator, unfused_decoded, cold_spans, handlers, is_target, ref_reg_mask, 0, &.{});
+}
+
+pub fn buildPredecodedFunctionFull(
+    allocator: std.mem.Allocator,
+    unfused_decoded: []const bc.DecodedOp,
+    cold_spans: []const bc.SourceSpan,
+    handlers: []const bc.ExceptionHandler,
+    is_target: []const bool,
+    ref_reg_mask: u64,
+    param_count: u16,
+    type_table: []const bc.TypeEntry,
+) bc.VerifyError!PredecodedFunction {
     const n = unfused_decoded.len;
     const unfused_buf = allocator.alignedAlloc(PredecodedInst, .@"16", n) catch return error.OutOfMemory;
     errdefer allocator.free(unfused_buf);
@@ -498,7 +522,7 @@ pub fn buildPredecodedFunctionWithMask(
     };
 
     const ref_info = analyzeMayHoldRef(unfused_decoded, ref_reg_mask);
-    var reg_types = try regtypes.analyzeStaticRegTypes(allocator, unfused_decoded, handlers, &ref_info.mask);
+    var reg_types = try regtypes.analyzeStaticRegTypesWithParams(allocator, unfused_decoded, handlers, &ref_info.mask, param_count);
     errdefer if (reg_types.entry_tags.len > 0) allocator.free(reg_types.entry_tags);
 
     try regtypes.specializeFusedStream(
@@ -508,6 +532,7 @@ pub fn buildPredecodedFunctionWithMask(
         unfused_decoded,
         handlers,
         &ref_info.mask,
+        type_table,
         &reg_types,
     );
 
@@ -545,6 +570,10 @@ pub fn buildPredecodedFunctionWithMask(
         .is_pure_scalar_frame = ref_info.is_pure_scalar_frame,
         .entry_tags = reg_types.entry_tags,
         .is_static_scalar = reg_types.is_static_scalar,
+        .uninit_scalar_mask = reg_types.uninit_scalar_mask,
+        .has_uninit_scalars = reg_types.has_uninit_scalars,
+        .has_uninit_nonparam_scalars = reg_types.has_uninit_nonparam_scalars,
+        .param_count = param_count,
         .static_scalar_count = reg_types.static_scalar_count,
         .vtable_ic_count = reg_types.vtable_ic_count,
         .has_sentinel = fused_res.has_sentinel,

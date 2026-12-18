@@ -382,6 +382,9 @@ pub const Op = enum(u8) {
     vcol_add_f64 = 195, // strictAddF64 with canonical quiet NaN 0x7ff8000000000000
 
     // --- Internal-only predecoded superinstructions (NEVER serialized on disk!) ---
+    super_br_if_eq_imm = 9, // fused: (const_null|const_i32) + strict_eq [+ bool_not] + cond_br
+    super_for_inc_imm_backedge = 196, // fused: inc + br/cond_br loop backedge with immediate bound & fuel
+    super_arith2 = 198, // fused: (add|sub|mul)_{i32|f32|f64} + (add|sub|mul)_{i32|f32|f64} [+ mov]
     super_add_i32_imm = 200, // fused: const_i32 + add_i32 [+ mov] (dst = a +% imm32)
     super_br_if_lt_i32 = 201, // fused: lt_i32 + cond_br (if reg[a] < reg[b] jump imm32)
     super_inc_local_i32 = 202, // fused: const_i32 + add_i32 (dst = a +% imm32)
@@ -765,7 +768,20 @@ pub const VerifiedModule = struct {
         return null;
     }
 
-    pub fn findTypeEntry(self: *const VerifiedModule, numeric_type_id: u32) ?*const TypeEntry {
+    pub inline fn findTypeEntry(self: *const VerifiedModule, numeric_type_id: u32) ?*const TypeEntry {
+        const len = self.type_table.len;
+        if (numeric_type_id > 0 and numeric_type_id <= len) {
+            const cand = &self.type_table[numeric_type_id - 1];
+            if (cand.numeric_type_id == numeric_type_id) return cand;
+        }
+        if (numeric_type_id < len) {
+            const cand = &self.type_table[numeric_type_id];
+            if (cand.numeric_type_id == numeric_type_id) return cand;
+        }
+        return self.findTypeEntrySlow(numeric_type_id);
+    }
+
+    fn findTypeEntrySlow(self: *const VerifiedModule, numeric_type_id: u32) ?*const TypeEntry {
         for (self.type_table) |*t| {
             if (t.numeric_type_id == numeric_type_id) return t;
         }

@@ -263,7 +263,34 @@ struct HirFunction {
     }
     return false;
   }
+
+  bool isFastMath() const {
+    for (const auto &m : markers) {
+      if (m == "fast_math" || m == "fastMath") return true;
+    }
+    return false;
+  }
 };
+
+inline void promoteLeadingFastMathSentinel(HirFunction &hf) {
+  auto isSentinelStmt = [](const HirStmt &st) -> bool {
+    if (st.kind != "expr" || !st.expr) return false;
+    if (st.expr->kind == "int_lit" && st.expr->intVal == "2052536948") return true;
+    if (st.expr->kind == "str_lit" &&
+        (st.expr->strVal == "use fast_math" || st.expr->strVal == "use fastMath")) {
+      return true;
+    }
+    return false;
+  };
+  std::vector<HirStmt> *stmts = &hf.body;
+  while (stmts->size() == 1 && (*stmts)[0].kind == "block") {
+    stmts = &(*stmts)[0].body;
+  }
+  if (!stmts->empty() && isSentinelStmt((*stmts)[0])) {
+    if (!hf.isFastMath()) hf.markers.push_back("fast_math");
+    stmts->erase(stmts->begin());
+  }
+}
 
 struct HirModule {
   std::string path;
@@ -347,6 +374,7 @@ bool isUnionType(llvm::StringRef t);
 std::string stripNullish(llvm::StringRef t);
 bool isManagedRefType(llvm::StringRef t, const HirProgram &prog);
 bool isValueType(llvm::StringRef t, const HirProgram &prog);
+bool valueTypeNeedsDefensiveClone(llvm::StringRef t, const HirExpr *srcExpr, const HirProgram &prog);
 
 // Parse float64 / float32 / float16 raw IEEE 754 bit patterns from `floatBits` or `floatVal`.
 uint64_t parseFloat64Bits(const HirExpr &expr);

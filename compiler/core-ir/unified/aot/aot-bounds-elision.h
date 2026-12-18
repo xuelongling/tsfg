@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Unit-stride (+1) static loop bounds-check elision for length-invariant borrow views
-// (`ReadSpan<T>`, `Span<T>`, `StorageReadBuffer<T>`, `StorageBuffer<T>`).
+// (`ReadSpan<T>`, `Span<T>`, `ReadScratchSpan<T>`, `ScratchSpan<T>`, `StorageReadBuffer<T>`,
+// `StorageBuffer<T>`) and non-resizing packed scalar arrays (`T[]`).
 #pragma once
 
 #include "unified-hir.h"
 #include "mlir/IR/Value.h"
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -16,6 +18,12 @@ struct FnLowerer;
 
 using LexicalBindingId = uint64_t;
 static constexpr LexicalBindingId kInvalidBindingId = 0;
+
+enum class ElidedViewKind : uint8_t {
+  Span = 0,
+  ScratchSpan = 1,
+  PackedArray = 2,
+};
 
 struct LocalBindingInfo {
   LexicalBindingId bindingId = kInvalidBindingId;
@@ -38,13 +46,26 @@ struct ElidedViewCtx {
   std::string elemType;
   std::string indexVar;
   LexicalBindingId indexBindingId = kInvalidBindingId;
+  ElidedViewKind kind = ElidedViewKind::Span;
+  int32_t kindCode = 0; // PackedArrayKind (1..11) or ScratchElemKind (0..13)
+  int64_t maxConstOffset = 0;
+  bool hasLinearAccess = true;
+  int64_t staticReqLen = 0;
+  std::set<const HirExpr *> provenIdxExprs;
   bool isWritable = false;
+  bool isWrittenInBody = false;
+  mlir::Value hoistedDataPtr;
 };
 
 struct ConstBoundViewPlan {
   std::string viewVar;
   std::string viewType;
   LexicalBindingId viewBindingId = kInvalidBindingId;
+  ElidedViewKind kind = ElidedViewKind::Span;
+  int64_t maxConstOffset = 0;
+  bool hasLinearAccess = true;
+  int64_t staticReqLen = 0;
+  std::set<const HirExpr *> provenIdxExprs;
 };
 
 struct UnitStrideLoopPlan {
@@ -53,12 +74,18 @@ struct UnitStrideLoopPlan {
   bool hasInitConst = false;
   int64_t initConst = 0;
   bool initNonNegStatic = false; // true for u32/usize or compile-time initConst >= 0
+  bool pureNoCallNoResize = false;
 
   // True when loop bound is `view.length` (directly or via `const n = view.length`).
   bool boundIsViewLength = false;
   std::string boundViewVar;
   std::string boundViewType;
   LexicalBindingId boundViewBindingId = kInvalidBindingId;
+  ElidedViewKind boundViewKind = ElidedViewKind::Span;
+  int64_t primaryMaxConstOffset = 0;
+  bool primaryHasLinearAccess = true;
+  int64_t primaryStaticReqLen = 0;
+  std::set<const HirExpr *> primaryProvenIdxExprs;
 
   // True when loop bound is a compile-time constant `0 <= boundConst`.
   bool boundIsConst = false;

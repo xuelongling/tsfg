@@ -552,13 +552,13 @@ pub const VmInstance = struct {
 
         var overflow_node: OverflowRegFrame = undefined;
         var using_overflow = false;
-        var frame_scalars: [*]align(16) u64 = undefined;
+        var frame_scalars: [*]u64 = undefined;
         var frame_refs: [*]?*gc_mod.GcObject = undefined;
         var frame_tags: [*]ValTag = undefined;
 
         if (base_sp + aligned_count <= self.reg_file.scalars.len) {
             self.reg_file.sp = base_sp + aligned_count;
-            frame_scalars = @alignCast(self.reg_file.scalars.ptr + base_sp);
+            frame_scalars = self.reg_file.scalars.ptr + base_sp;
             frame_refs = self.reg_file.refs.ptr + base_sp;
             frame_tags = self.reg_file.tags.ptr + base_sp;
         } else {

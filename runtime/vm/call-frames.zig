@@ -40,7 +40,7 @@ pub const VmCallFrame = struct {
     call_pc: u32,
     dst_reg: u16,
     caller_base_sp: usize,
-    caller_scalars: [*]align(16) u64,
+    caller_scalars: [*]u64,
     caller_refs: [*]?*gc_mod.GcObject,
     caller_tags: [*]ValTag,
     caller_reg_count: u16,
@@ -52,37 +52,79 @@ pub const VmCallFrame = struct {
     callee_hot_slot: u32,
 };
 
-/// Monomorphic per-call-site vtable dispatch cache (indexed densely by `fn_ic_base[fn_idx] + ins.extra`).
+/// 8-way Polymorphic per-call-site vtable dispatch cache (fast monomorphic slot 0 + 7 polymorphic slots).
 pub const VtableCallSiteIc = struct {
     expected_type_id: u64 = 0,
     epoch: u64 = 0,
     resolved_fn_idx: u32 = 0xFFFF_FFFF,
+    alt_count: u8 = 0,
+    next_alt: u8 = 0,
+    alt_type_ids: [7]u64 = .{0} ** 7,
+    alt_fn_idxs: [7]u32 = .{0xFFFF_FFFF} ** 7,
     hits: u64 = 0,
     misses: u64 = 0,
     invalidations: u64 = 0,
 
     pub inline fn lookupFast(self: *VtableCallSiteIc, epoch: u64, type_id: u64) ?u32 {
-        if (self.epoch == epoch and self.expected_type_id == type_id and self.resolved_fn_idx != 0xFFFF_FFFF) {
-            self.hits += 1;
-            return self.resolved_fn_idx;
+        if (self.epoch == epoch) {
+            if (self.expected_type_id == type_id and self.resolved_fn_idx != 0xFFFF_FFFF) {
+                if (@import("builtin").is_test) self.hits += 1;
+                return self.resolved_fn_idx;
+            }
+            const cnt: usize = self.alt_count;
+            var i: usize = 0;
+            while (i < cnt) : (i += 1) {
+                if (self.alt_type_ids[i] == type_id) {
+                    if (@import("builtin").is_test) self.hits += 1;
+                    return self.alt_fn_idxs[i];
+                }
+            }
         }
         return null;
     }
 
     pub fn update(self: *VtableCallSiteIc, epoch: u64, type_id: u64, fn_idx: u32) void {
-        if (self.epoch != 0 and self.epoch != epoch) {
-            self.invalidations += 1;
+        if (self.epoch != epoch) {
+            if (self.epoch != 0) self.invalidations += 1;
+            self.misses += 1;
+            self.epoch = epoch;
+            self.expected_type_id = type_id;
+            self.resolved_fn_idx = fn_idx;
+            self.alt_count = 0;
+            self.next_alt = 0;
+            return;
         }
         self.misses += 1;
-        self.epoch = epoch;
-        self.expected_type_id = type_id;
-        self.resolved_fn_idx = fn_idx;
+        if (self.resolved_fn_idx == 0xFFFF_FFFF or self.expected_type_id == type_id) {
+            self.expected_type_id = type_id;
+            self.resolved_fn_idx = fn_idx;
+            return;
+        }
+        const cnt: usize = self.alt_count;
+        for (0..cnt) |i| {
+            if (self.alt_type_ids[i] == type_id) {
+                self.alt_fn_idxs[i] = fn_idx;
+                return;
+            }
+        }
+        if (cnt < 7) {
+            self.alt_type_ids[cnt] = type_id;
+            self.alt_fn_idxs[cnt] = fn_idx;
+            self.alt_count = @intCast(cnt + 1);
+        } else {
+            const vic: usize = self.next_alt;
+            self.alt_type_ids[vic] = type_id;
+            self.alt_fn_idxs[vic] = fn_idx;
+            self.next_alt = @intCast((vic + 1) % 7);
+        }
     }
 
     pub fn invalidate(self: *VtableCallSiteIc) void {
         if (self.epoch != 0) self.invalidations += 1;
         self.epoch = 0;
         self.resolved_fn_idx = 0xFFFF_FFFF;
+        self.alt_count = 0;
+        self.next_alt = 0;
     }
 };
 
@@ -143,6 +185,23 @@ pub const CallFrameStack = struct {
         return null;
     }
 };
+
+/// Non-trapping inline/fast vtable resolution on IC miss (skips cold stack sync when valid).
+pub noinline fn tryResolveVtableFast(
+    self: *VmInstance,
+    active_mod: *const bc.VerifiedModule,
+    recv: *const gc_mod.GcObject,
+    vslot: u32,
+    ic: *VtableCallSiteIc,
+) ?u32 {
+    const te = active_mod.findTypeEntry(@intCast(recv.type_id)) orelse
+        self.mod.findTypeEntry(@intCast(recv.type_id)) orelse return null;
+    if (vslot >= te.vtable_fn_indices.len) return null;
+    const resolved = te.vtable_fn_indices[vslot];
+    if (resolved == 0xFFFFFFFF or resolved >= active_mod.functions.len) return null;
+    ic.update(self.code_version_epoch, recv.type_id, resolved);
+    return resolved;
+}
 
 /// Resolve a `call_vtable` miss via `type_table` and update the dense per-call-site IC.
 pub noinline fn resolveVtableMiss(
@@ -227,7 +286,7 @@ pub noinline fn unwindAllInLoopFrames(
     entry_cf_sp: usize,
     entry_call_stack_len: usize,
     cur_frame_idx_in: usize,
-    cur_scalars_in: [*]align(16) u64,
+    cur_scalars_in: [*]u64,
     cur_refs_in: [*]?*gc_mod.GcObject,
     cur_tags_in: [*]ValTag,
     cur_reg_count_in: u16,

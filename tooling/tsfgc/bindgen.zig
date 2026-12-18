@@ -133,6 +133,20 @@ pub const FnDecl = struct {
     params: []ParamDecl,
     ret: HostType,
     ret_struct_name: ?[]const u8 = null,
+
+    pub fn canUseFastEvalI32(self: FnDecl) bool {
+        if (self.params.len > 2) return false;
+        for (self.params) |p| {
+            switch (p.ty) {
+                .i8, .u8, .i16, .u16, .i32 => {},
+                else => return false,
+            }
+        }
+        return switch (self.ret) {
+            .void, .bool, .i8, .u8, .i16, .u16, .i32, .u32 => true,
+            else => false,
+        };
+    }
 };
 
 pub const CppGenOpts = struct {
@@ -2041,6 +2055,35 @@ pub fn generateCppHeaderWithOptionsAlloc(
                 .{default_ret_stmt},
             );
 
+            if (ex.canUseFastEvalI32()) {
+                try out.appendSlice(allocator, "        int32_t tsfg__i32_out = 0;\n");
+                try out.appendSlice(allocator, "        this->last_status = tsfg_module_eval_i32(this->mod, this->fn_");
+                try appendSanitizedIdent(&out, allocator, ex.name);
+                if (ex.params.len >= 1) {
+                    try out.appendSlice(allocator, ", static_cast<int32_t>(");
+                    try appendSanitizedIdent(&out, allocator, ex.params[0].name);
+                    try out.append(allocator, ')');
+                } else {
+                    try out.appendSlice(allocator, ", 0");
+                }
+                if (ex.params.len >= 2) {
+                    try out.appendSlice(allocator, ", static_cast<int32_t>(");
+                    try appendSanitizedIdent(&out, allocator, ex.params[1].name);
+                    try out.append(allocator, ')');
+                } else {
+                    try out.appendSlice(allocator, ", 0");
+                }
+                try out.appendSlice(allocator, ", &tsfg__i32_out);\n");
+                switch (ex.ret) {
+                    .void => {},
+                    .bool => try out.print(allocator, "        if (this->last_status != 0) {s}\n        return tsfg__i32_out != 0;\n", .{default_ret_stmt}),
+                    .u32 => try out.print(allocator, "        if (this->last_status != 0) {s}\n        return static_cast<uint32_t>(tsfg__i32_out);\n", .{default_ret_stmt}),
+                    else => try out.print(allocator, "        if (this->last_status != 0) {s}\n        return static_cast<{s}>(tsfg__i32_out);\n", .{ default_ret_stmt, ex.ret.cTypeName() }),
+                }
+                try out.appendSlice(allocator, "    }\n");
+                continue;
+            }
+
             var has_managed_arg = false;
             for (ex.params) |p| {
                 if (p.ty == .string or p.ty == .value_struct) {
@@ -2147,18 +2190,12 @@ pub fn generateCppHeaderWithOptionsAlloc(
             }
 
             try out.appendSlice(allocator, "        TsfgVal tsfg__ret = tsfg_val_undef();\n");
+            try out.appendSlice(allocator, "        this->last_status = tsfg_module_call_idx(this->mod, this->fn_");
+            try appendSanitizedIdent(&out, allocator, ex.name);
             if (ex.params.len > 0) {
-                try out.print(
-                    allocator,
-                    "        this->last_status = tsfg_module_call(this->mod, \"{s}\", tsfg__args, {d}u, &tsfg__ret);\n",
-                    .{ ex.name, ex.params.len },
-                );
+                try out.print(allocator, ", tsfg__args, {d}u, &tsfg__ret);\n", .{ex.params.len});
             } else {
-                try out.print(
-                    allocator,
-                    "        this->last_status = tsfg_module_call(this->mod, \"{s}\", nullptr, 0u, &tsfg__ret);\n",
-                    .{ex.name},
-                );
+                try out.appendSlice(allocator, ", nullptr, 0u, &tsfg__ret);\n");
             }
 
             switch (ex.ret) {
@@ -2717,6 +2754,32 @@ pub fn generateCHeaderWithOptionsAlloc(
             try out.appendSlice(allocator, ") {\n");
             try out.print(allocator, "    if (!tsfg__exp || !tsfg__exp->eng || !tsfg__exp->mod || tsfg__exp->fn_{s} == {s}_INVALID_FN_IDX) return -1;\n", .{ ex_ident, pfx.upper });
 
+            if (ex.canUseFastEvalI32()) {
+                try out.appendSlice(allocator, "    int32_t tsfg__i32_out = 0;\n");
+                try out.print(allocator, "    int32_t tsfg__rc = tsfg_module_eval_i32(tsfg__exp->mod, tsfg__exp->fn_{s}", .{ex_ident});
+                if (ex.params.len >= 1) {
+                    try out.appendSlice(allocator, ", (int32_t)");
+                    try appendSanitizedIdent(&out, allocator, ex.params[0].name);
+                } else {
+                    try out.appendSlice(allocator, ", 0");
+                }
+                if (ex.params.len >= 2) {
+                    try out.appendSlice(allocator, ", (int32_t)");
+                    try appendSanitizedIdent(&out, allocator, ex.params[1].name);
+                } else {
+                    try out.appendSlice(allocator, ", 0");
+                }
+                try out.appendSlice(allocator, ", &tsfg__i32_out);\n");
+                switch (ex.ret) {
+                    .void => {},
+                    .bool => try out.appendSlice(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL) *tsfg__out_ret = (tsfg__i32_out != 0);\n"),
+                    .u32 => try out.appendSlice(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL) *tsfg__out_ret = (uint32_t)tsfg__i32_out;\n"),
+                    else => try out.print(allocator, "    if (tsfg__rc == 0 && tsfg__out_ret != NULL) *tsfg__out_ret = ({s})tsfg__i32_out;\n", .{ex.ret.cTypeName()}),
+                }
+                try out.appendSlice(allocator, "    return tsfg__rc;\n}\n\n");
+                continue;
+            }
+
             var has_managed_arg = false;
             for (ex.params) |p| {
                 if (p.ty == .string or p.ty == .value_struct) {
@@ -2829,9 +2892,9 @@ pub fn generateCHeaderWithOptionsAlloc(
 
             try out.appendSlice(allocator, "    TsfgVal tsfg__ret = tsfg_val_undef();\n");
             if (ex.params.len > 0) {
-                try out.print(allocator, "    int32_t tsfg__rc = tsfg_module_call(tsfg__exp->mod, \"{s}\", tsfg__args, {d}u, &tsfg__ret);\n", .{ ex.name, ex.params.len });
+                try out.print(allocator, "    int32_t tsfg__rc = tsfg_module_call_idx(tsfg__exp->mod, tsfg__exp->fn_{s}, tsfg__args, {d}u, &tsfg__ret);\n", .{ ex_ident, ex.params.len });
             } else {
-                try out.print(allocator, "    int32_t tsfg__rc = tsfg_module_call(tsfg__exp->mod, \"{s}\", NULL, 0u, &tsfg__ret);\n", .{ex.name});
+                try out.print(allocator, "    int32_t tsfg__rc = tsfg_module_call_idx(tsfg__exp->mod, tsfg__exp->fn_{s}, NULL, 0u, &tsfg__ret);\n", .{ex_ident});
             }
 
             switch (ex.ret) {

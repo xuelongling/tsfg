@@ -201,6 +201,111 @@ export function buildTimingsMs({
  * Lower one or more TypeScript files through the frozen official Go TypeScript 7.0.2 frontend
  * (`tsfg-frontend.exe --tsfg-hir-v1`) into canonical typed HIR JSON (`tsfg.hir.v1`).
  */
+export function rewriteFastMathDecoratorsTs(src) {
+  if (!src.includes('@fast_math') && !src.includes('@fastMath')) return src;
+  let out = '';
+  let i = 0;
+  const n = src.length;
+  let pendingFastMath = false;
+  let sawParamOpen = false;
+  let sawParamClose = false;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let typeBraceDepth = 0;
+  let afterReturnColon = false;
+  const isIdentChar = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c === '_' || c === '$';
+  while (i < n) {
+    const ch = src[i];
+    if (ch === '/' && i + 1 < n && src[i + 1] === '/') {
+      const nl = src.indexOf('\n', i + 2);
+      const end = nl < 0 ? n : nl + 1;
+      out += src.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '/' && i + 1 < n && src[i + 1] === '*') {
+      const cl = src.indexOf('*/', i + 2);
+      const end = cl < 0 ? n : cl + 2;
+      out += src.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const q = ch;
+      out += ch;
+      i++;
+      while (i < n) {
+        const c2 = src[i];
+        out += c2;
+        i++;
+        if (c2 === '\\' && i < n) { out += src[i]; i++; continue; }
+        if (c2 === q) break;
+      }
+      continue;
+    }
+    if (ch === '@') {
+      if (src.startsWith('@fast_math', i) && (i + 10 >= n || !isIdentChar(src[i + 10]))) {
+        out += '          ';
+        i += 10;
+        pendingFastMath = true;
+        sawParamOpen = false;
+        sawParamClose = false;
+        parenDepth = 0;
+        bracketDepth = 0;
+        typeBraceDepth = 0;
+        afterReturnColon = false;
+        continue;
+      }
+      if (src.startsWith('@fastMath', i) && (i + 9 >= n || !isIdentChar(src[i + 9]))) {
+        out += '         ';
+        i += 9;
+        pendingFastMath = true;
+        sawParamOpen = false;
+        sawParamClose = false;
+        parenDepth = 0;
+        bracketDepth = 0;
+        typeBraceDepth = 0;
+        afterReturnColon = false;
+        continue;
+      }
+    }
+    if (pendingFastMath) {
+      if (ch === '(' && typeBraceDepth === 0) {
+        if (!sawParamClose) sawParamOpen = true;
+        parenDepth++;
+      } else if (ch === ')' && typeBraceDepth === 0) {
+        if (parenDepth > 0) parenDepth--;
+        if (sawParamOpen && parenDepth === 0) sawParamClose = true;
+      } else if (ch === '[') {
+        bracketDepth++;
+      } else if (ch === ']') {
+        if (bracketDepth > 0) bracketDepth--;
+      } else if (sawParamClose && parenDepth === 0 && bracketDepth === 0) {
+        if (ch === ':' && typeBraceDepth === 0) {
+          afterReturnColon = true;
+        } else if (ch === '{') {
+          let prevIdx = out.length - 1;
+          while (prevIdx >= 0 && (out[prevIdx] === ' ' || out[prevIdx] === '\t' || out[prevIdx] === '\r' || out[prevIdx] === '\n')) prevIdx--;
+          const prevCh = prevIdx >= 0 ? out[prevIdx] : '';
+          if (afterReturnColon && (prevCh === ':' || prevCh === '|' || prevCh === '&' || typeBraceDepth > 0)) {
+            typeBraceDepth++;
+          } else if (typeBraceDepth === 0) {
+            out += '{ 0x7A573A74;';
+            i++;
+            pendingFastMath = false;
+            continue;
+          }
+        } else if (ch === '}' && typeBraceDepth > 0) {
+          typeBraceDepth--;
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
 export function compileTsFilesToHir(files, opts = {}) {
   const snapStartNs = process.hrtime.bigint();
   if (!Array.isArray(files) || files.length === 0) {
@@ -214,7 +319,8 @@ export function compileTsFilesToHir(files, opts = {}) {
       throw Object.assign(new TypeError(`${first.code}: ${first.message}`), { diagnostics: forbidden });
     }
     const vpath = f.path.startsWith('/src/') ? f.path : `/src/${f.path.replace(/^\/+/, '')}`;
-    const content = f.content.charCodeAt(0) === 0xfeff ? f.content.slice(1) : f.content;
+    const rawContent = f.content.charCodeAt(0) === 0xfeff ? f.content.slice(1) : f.content;
+    const content = rewriteFastMathDecoratorsTs(rawContent);
     normalizedFiles.push({ path: vpath, content });
   }
 

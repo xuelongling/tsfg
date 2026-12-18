@@ -297,6 +297,9 @@ pub fn currentWorkerArena() ?*ValueArena {
 }
 
 pub fn setCurrentWorkerArena(arena: ?*ValueArena) ?*ValueArena {
+    if (arena) |a| {
+        if ((a.next_gen & 0x8000_0000) == 0) a.next_gen |= 0x8000_0000;
+    }
     const prev = WorkerArenaSlot.current;
     WorkerArenaSlot.current = arena;
     return prev;
@@ -403,10 +406,12 @@ pub const ValueArena = struct {
     }
 
     inline fn allocGen(self: *ValueArena) u64 {
+        const is_worker = (self.next_gen & 0x8000_0000) != 0;
         const g = self.next_gen;
-        self.next_gen +%= 1;
-        if (@as(u32, @truncate(self.next_gen)) == 0) self.next_gen +%= 1;
-        if (self.next_gen == 0) self.next_gen = 1;
+        const next_low: u64 = (@as(u32, @truncate(self.next_gen)) +% 1) & 0x7FFF_FFFF;
+        const clean_low: u64 = if (next_low == 0) 1 else next_low;
+        const hi: u64 = (self.next_gen & ~@as(u64, 0xFFFF_FFFF)) + (if (next_low == 0) @as(u64, 1) << 32 else 0);
+        self.next_gen = hi | (if (is_worker) (clean_low | 0x8000_0000) else clean_low);
         return g;
     }
 
@@ -569,17 +574,35 @@ pub const ValueArena = struct {
         return (@as(u64, gen32) << 32) | @as(u64, slot_idx);
     }
 
+    pub const FastScratchView = struct {
+        ptr: [*]u8,
+        len: u32,
+        elem_kind: u8,
+        is_mut: u8,
+    };
+
+    pub inline fn resolveScratchFast(self: *const ValueArena, handle: u64) ?FastScratchView {
+        const slot_idx: u32 = @truncate(handle);
+        const gen32: u32 = @truncate(handle >> 32);
+        if (gen32 == 0 or slot_idx >= self.slot_count) return null;
+        const meta = self.slots[slot_idx];
+        if (meta.generation == 0 or @as(u32, @truncate(meta.generation)) != gen32) return null;
+        if (@as(usize, meta.byte_offset) + @as(usize, meta.byte_len) > self.buf.len) return null;
+        return .{
+            .ptr = self.buf.ptr + @as(usize, meta.byte_offset),
+            .len = meta.len,
+            .elem_kind = meta.elem_kind,
+            .is_mut = meta.is_mut,
+        };
+    }
+
     pub fn validateScratchHandle(self: *const ValueArena, handle: u64) RuntimeError!ScratchSlotMeta {
         const slot_idx: u32 = @truncate(handle);
         const gen32: u32 = @truncate(handle >> 32);
         if (gen32 == 0 or slot_idx >= self.slot_count) return error.SpanExpired;
         const meta = self.slots[slot_idx];
         if (meta.generation == 0 or @as(u32, @truncate(meta.generation)) != gen32) return error.SpanExpired;
-        const layout = try scratchElemKindLayout(meta.elem_kind);
-        const expected_bytes = std.math.mul(usize, meta.len, layout.size) catch return error.SpanExpired;
-        if (expected_bytes != meta.byte_len) return error.SpanExpired;
-        const end = std.math.add(usize, meta.byte_offset, meta.byte_len) catch return error.SpanExpired;
-        if (end > self.buf.len) return error.SpanExpired;
+        if (@as(usize, meta.byte_offset) + @as(usize, meta.byte_len) > self.buf.len) return error.SpanExpired;
         return meta;
     }
 

@@ -20,7 +20,12 @@ Authoritative, reproducible dual-baseline benchmark infrastructure comparing **`
   - `harness-qjs.js` — QuickJS ES-module runner (`qjs --std -m`).
   - `harness-luajit.lua` — LuaJIT FFI `CLOCK_MONOTONIC` runner (`luajit` and `luajit -joff`).
   - `harness-cpp.hpp` — Header-only C++20 `steady_clock` runner (`TSFG_BENCH_MAIN(fn)`).
-- `tests/bench/suites/{awfy,clbg,game}/` — 22 deterministic cross-language workloads (AWFY 14 + CLBG 3 + Game 5, plus comparative `game-ecs-boids-typed.js` and C11 `game-host-c-abi.c`).
+- `tests/bench/suites/{awfy,clbg,game}/` — 22 JS-intersection same-source cross-language workloads (AWFY 14 + CLBG 3 + Game 5, plus comparative `game-ecs-boids-typed.js` and C11 `game-host-c-abi.c`).
+- `tests/bench/suites-tsfg/{awfy,clbg,game}/` — 22 `tsfg`-idiomatic workloads exercising `withScratch` / `ScratchSpan<T>`, `Vec2f` SIMD math, `@value` structs, `ByteWriter`/`ByteReader`, and `StringView` with identical deterministic checksums.
+- `tests/bench/suites-ablation/{awfy,game}/` — Packed scalar array (`f64[]` / `f32[]`) SoA ablation workloads (`awfy-nbody`, `game-aabb-raycast`).
+- `tests/bench/native-extra/` — Native specialty suites and latest verified JSON summaries:
+  - `systems.ts` + `s10_harness.zig` + `ecs_s10_results.json` — 100,000-entity × 60-frame `@component + @system` ECS SoA benchmark (0-ULP strict IEEE-754 SHA-256 verification and opt-in `@fast_math` AVX2 FMA benchmark).
+  - `host_all.c` + `host_bindgen.h` + `host_abi_results.json` — 7-mode C11 Host-ABI interop benchmark (`cpp-virt`, `tsfg_module_call`, `tsfgc bindgen --exports`, and `tsfg_module_eval_i32` across VM `.tbc` and hot-loaded AOT `.so`).
 
 ## Benchmark File Contract
 
@@ -29,7 +34,7 @@ Authoritative, reproducible dual-baseline benchmark infrastructure comparing **`
    - Optional metadata comments: `@bench-id`, `@bench-suite`, `@bench-default-inner`, `@bench-fuel`, `@bench-expected-checksum`.
    - Must NOT import `ts-compat.ts`.
    - Must export `export function main(inner: i32): i32` returning a deterministic signed 32-bit integer checksum.
-   - Standalone `tsfg`-only decorators (`@no_gc`, `@no_alloc`, `@no_host_io`, `@value`, `@component`, `@abi`) must appear on their own line immediately above the target declaration.
+   - Standalone `tsfg`-only decorators (`@no_gc`, `@no_alloc`, `@no_host_io`, `@fast_math`, `@fastMath`, `@value`, `@component`, `@system`, `@abi`) must appear on their own line immediately above the target declaration.
 2. **`.cpp`**:
    - `#include "../../shims/harness-cpp.hpp"`
    - Define `int32_t bench_main(int32_t inner)` and invoke `TSFG_BENCH_MAIN(bench_main)`.

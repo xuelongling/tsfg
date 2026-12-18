@@ -404,7 +404,7 @@ static bool runPassDeadMovAndCleanup(RawFn &fn) {
       continue;
     }
 
-    // 2. Fold `OP_MOV + OP_RET` or `OP_MOV + OP_COND_BR` (dead temp).
+    // 2. Fold `OP_MOV + OP_RET`, `OP_MOV + OP_COND_BR`, or `OP_MOV + (OP_FIELD_SET | OP_ARRAY_SET)` (dead temp).
     if (o0.op == OP_MOV && pc + 2 <= n && !isTarget[pc + 1]) {
       const RawOp &o1 = fn.ops[pc + 1];
       if ((o1.op == OP_RET && o1.a == o0.dst) ||
@@ -412,6 +412,17 @@ static bool runPassDeadMovAndCleanup(RawFn &fn) {
            isRegDeadAtBoth(fn.ops, fn.handlers, pc + 2, static_cast<size_t>(o1.imm32), o0.dst))) {
         RawOp merged = o1;
         merged.a = o0.a;
+        emitFusedOp(out, oldToNew, pc, 2, merged);
+        changed = true;
+        pc += 2;
+        continue;
+      }
+      if ((o1.op == OP_FIELD_SET && o1.dst == o0.dst && o1.a != o0.dst &&
+           fn.handlers.empty() && isRegDeadAfter(fn.ops, fn.handlers, pc + 2, o0.dst)) ||
+          (o1.op == OP_ARRAY_SET && o1.dst == o0.dst && o1.a != o0.dst && o1.b != o0.dst &&
+           fn.handlers.empty() && isRegDeadAfter(fn.ops, fn.handlers, pc + 2, o0.dst))) {
+        RawOp merged = o1;
+        merged.dst = o0.a;
         emitFusedOp(out, oldToNew, pc, 2, merged);
         changed = true;
         pc += 2;

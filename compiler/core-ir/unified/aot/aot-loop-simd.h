@@ -17,6 +17,7 @@ class TargetMachine;
 namespace tsfg::unified::aot {
 
 inline constexpr const char *kIsaCpuBaseline = "x86-64-v2";
+inline constexpr const char *kIsaCpuAvx2 = "x86-64-v3";
 inline constexpr const char *kIsaFeaturesV2 = "-avx,-avx2,-avx512f,-fma,-fma4";
 inline constexpr const char *kIsaFeaturesAvx2 = "+avx2,-fma,-fma4,-avx512f";
 inline constexpr const char *kIsaCpuWasm32 = "mvp";
@@ -113,6 +114,7 @@ void annotateProvenNoAliasMetadata(const HirProgram &prog, llvm::Module &llvmMod
 // `IndVarSimplify`, `LoopVectorize`, `SLPVectorizer`, `InstCombine`, `GVN`, `SimplifyCFG`, `ADCE`)
 // with zero fast-math flags, zero reassociation, and zero FMA contraction.
 // `tm` may be null when emitting wasm32 LLVM IR on an x86-only MLIR SDK build.
+void optimizePreInlineRuntimeCalls(llvm::Module &llvmMod, bool coalesceFuel);
 bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm,
                                   const AotEmitOptions &opts,
                                   LoopSimdPipelineReport &report,

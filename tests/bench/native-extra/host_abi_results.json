@@ -1,0 +1,76 @@
+{
+  "safe": {
+    "cpp-virt": {
+      "median_ms": 0.094,
+      "min_ms": 0.087,
+      "checksum": -357437796
+    },
+    "tsfg-vm": {
+      "median_ms": 13.4007,
+      "min_ms": 12.2967,
+      "checksum": -357437796
+    },
+    "tsfg-vm-bindgen": {
+      "median_ms": 6.6283,
+      "min_ms": 6.0357,
+      "checksum": -357437796
+    },
+    "tsfg-vm-eval-i32": {
+      "median_ms": 6.7013,
+      "min_ms": 5.9148,
+      "checksum": -357437796
+    },
+    "tsfg-aot": {
+      "median_ms": 1.8808,
+      "min_ms": 1.6715,
+      "checksum": -357437796
+    },
+    "tsfg-aot-bindgen": {
+      "median_ms": 1.1681,
+      "min_ms": 1.0174,
+      "checksum": -357437796
+    },
+    "tsfg-aot-eval-i32": {
+      "median_ms": 1.0661,
+      "min_ms": 0.9911,
+      "checksum": -357437796
+    }
+  },
+  "fast": {
+    "cpp-virt": {
+      "median_ms": 0.1022,
+      "min_ms": 0.1007,
+      "checksum": -357437796
+    },
+    "tsfg-vm": {
+      "median_ms": 7.377,
+      "min_ms": 6.884,
+      "checksum": -357437796
+    },
+    "tsfg-vm-bindgen": {
+      "median_ms": 7.2385,
+      "min_ms": 6.9815,
+      "checksum": -357437796
+    },
+    "tsfg-vm-eval-i32": {
+      "median_ms": 7.7031,
+      "min_ms": 7.304,
+      "checksum": -357437796
+    },
+    "tsfg-aot": {
+      "median_ms": 1.9647,
+      "min_ms": 1.8841,
+      "checksum": -357437796
+    },
+    "tsfg-aot-bindgen": {
+      "median_ms": 1.1377,
+      "min_ms": 1.0321,
+      "checksum": -357437796
+    },
+    "tsfg-aot-eval-i32": {
+      "median_ms": 1.156,
+      "min_ms": 1.1073,
+      "checksum": -357437796
+    }
+  }
+}

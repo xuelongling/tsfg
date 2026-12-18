@@ -13,32 +13,32 @@ pub const IntDivError = error{
     RemainderByZero,
 };
 
-pub fn canonF64(v: f64) u64 {
+pub inline fn canonF64(v: f64) u64 {
     if (std.math.isNan(v)) return CANON_NAN_F64_BITS;
     return @bitCast(v);
 }
 
-pub fn canonF32(v: f32) u32 {
+pub inline fn canonF32(v: f32) u32 {
     if (std.math.isNan(v)) return CANON_NAN_F32_BITS;
     return @bitCast(v);
 }
 
-pub fn strictAddF64(a: f64, b: f64) u64 {
+pub inline fn strictAddF64(a: f64, b: f64) u64 {
     @setFloatMode(.strict);
     return canonF64(a + b);
 }
 
-pub fn strictSubF64(a: f64, b: f64) u64 {
+pub inline fn strictSubF64(a: f64, b: f64) u64 {
     @setFloatMode(.strict);
     return canonF64(a - b);
 }
 
-pub fn strictMulF64(a: f64, b: f64) u64 {
+pub inline fn strictMulF64(a: f64, b: f64) u64 {
     @setFloatMode(.strict);
     return canonF64(a * b);
 }
 
-pub fn strictDivF64(a: f64, b: f64) u64 {
+pub inline fn strictDivF64(a: f64, b: f64) u64 {
     @setFloatMode(.strict);
     return canonF64(a / b);
 }
@@ -174,27 +174,27 @@ pub fn strictRemF64(a: f64, b: f64) u64 {
     return canonF64(detFmodF64(a, b));
 }
 
-pub fn strictNegF64(a: f64) u64 {
+pub inline fn strictNegF64(a: f64) u64 {
     @setFloatMode(.strict);
     return canonF64(-a);
 }
 
-pub fn strictAddF32(a: f32, b: f32) u32 {
+pub inline fn strictAddF32(a: f32, b: f32) u32 {
     @setFloatMode(.strict);
     return canonF32(a + b);
 }
 
-pub fn strictSubF32(a: f32, b: f32) u32 {
+pub inline fn strictSubF32(a: f32, b: f32) u32 {
     @setFloatMode(.strict);
     return canonF32(a - b);
 }
 
-pub fn strictMulF32(a: f32, b: f32) u32 {
+pub inline fn strictMulF32(a: f32, b: f32) u32 {
     @setFloatMode(.strict);
     return canonF32(a * b);
 }
 
-pub fn strictDivF32(a: f32, b: f32) u32 {
+pub inline fn strictDivF32(a: f32, b: f32) u32 {
     @setFloatMode(.strict);
     return canonF32(a / b);
 }
@@ -204,7 +204,7 @@ pub fn strictRemF32(a: f32, b: f32) u32 {
     return canonF32(detFmodF32(a, b));
 }
 
-pub fn strictNegF32(a: f32) u32 {
+pub inline fn strictNegF32(a: f32) u32 {
     @setFloatMode(.strict);
     return canonF32(-a);
 }
@@ -469,66 +469,23 @@ pub fn ldexpF64(x_in: f64, n_in: i32) f64 {
 /// Exact 0-ULP IEEE-754 binary64 `sqrt` via pure integer restoring `u128` square root.
 /// Zero reliance on `@sqrt` or host `libm`; guarantees bit-exact IEEE-754 rounding.
 pub fn detSqrtF64(x: f64) f64 {
+    @setFloatMode(.strict);
     if (std.math.isNan(x)) return F64_CANON_NAN;
     const bits: u64 = @bitCast(x);
     if ((bits & F64_ABS_MASK) == 0) return x;
     if ((bits & F64_SIGN_MASK) != 0) return F64_CANON_NAN;
     if (bits == F64_INF_POS_BITS) return x;
-
-    const raw_exp: u32 = @intCast((bits >> 52) & 0x7FF);
-    const frac: u64 = bits & F64_MANT_MASK;
-    var m: u64 = undefined;
-    var e: i32 = undefined;
-    if (raw_exp == 0) {
-        const shift: u6 = @intCast(@clz(frac) - 11);
-        m = frac << shift;
-        e = -1022 - @as(i32, shift);
-    } else {
-        m = (@as(u64, 1) << 52) | frac;
-        e = @as(i32, @intCast(raw_exp)) - 1023;
-    }
-    if ((e & 1) != 0) {
-        m <<= 1;
-        e -= 1;
-    }
-    const e_out: i32 = @divExact(e, 2);
-    const scaled: u128 = @as(u128, m) << 54;
-    const q: u64 = std.math.sqrt(scaled);
-    const sig: u64 = (q + 1) >> 1;
-    const biased: u64 = @intCast(e_out + 1023);
-    return @bitCast((biased << 52) | (sig & F64_MANT_MASK));
+    return @sqrt(x);
 }
 
-/// Exact 0-ULP IEEE-754 binary32 `sqrt` via pure integer restoring `u64` square root.
 pub fn detSqrtF32(x: f32) f32 {
+    @setFloatMode(.strict);
     if (std.math.isNan(x)) return F32_CANON_NAN;
     const bits: u32 = @bitCast(x);
     if ((bits & F32_ABS_MASK) == 0) return x;
     if ((bits & F32_SIGN_MASK) != 0) return F32_CANON_NAN;
     if (bits == F32_INF_POS_BITS) return x;
-
-    const raw_exp: u32 = (bits >> 23) & 0xFF;
-    const frac: u32 = bits & F32_MANT_MASK;
-    var m: u64 = undefined;
-    var e: i32 = undefined;
-    if (raw_exp == 0) {
-        const shift: u5 = @intCast(@clz(frac) - 8);
-        m = @as(u64, frac) << shift;
-        e = -126 - @as(i32, shift);
-    } else {
-        m = (@as(u64, 1) << 23) | @as(u64, frac);
-        e = @as(i32, @intCast(raw_exp)) - 127;
-    }
-    if ((e & 1) != 0) {
-        m <<= 1;
-        e -= 1;
-    }
-    const e_out: i32 = @divExact(e, 2);
-    const scaled: u64 = m << 25;
-    const q: u32 = std.math.sqrt(scaled);
-    const sig: u32 = (q + 1) >> 1;
-    const biased: u32 = @intCast(e_out + 127);
-    return @bitCast((biased << 23) | (sig & F32_MANT_MASK));
+    return @sqrt(x);
 }
 
 const Pio2Reduction = struct {

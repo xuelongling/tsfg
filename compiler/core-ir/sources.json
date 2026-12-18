@@ -35,6 +35,7 @@
       "unified/bytecode/bc-lower-vec-scratch.cpp",
       "unified/bytecode/bc-peephole-inline.cpp",
       "unified/ecs-v2-verify.cpp",
+      "unified/hir-opt-sroa.cpp",
       "unified/spirv/spirv-shared-atomics.cpp",
       "unified/verify-scratch-vec.cpp"
     ],
@@ -60,6 +61,7 @@
       "unified/bytecode/bc-lower-vec-scratch.h",
       "unified/bytecode/bc-peephole-inline.h",
       "unified/ecs-v2-verify.h",
+      "unified/hir-opt-sroa.h",
       "unified/spirv/spirv-shared-atomics.h",
       "unified/verify-scratch-vec.h"
     ],

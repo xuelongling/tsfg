@@ -53,6 +53,7 @@ void markColdAdminSection(llvm::Function *fn, bool isWin64, bool isWasm32, bool 
 }
 
 void clearFastMathFlagsInFn(llvm::Function &f) {
+  if (f.hasFnAttribute("tsfg-fast-math")) return;
   for (auto &bb : f) {
     for (auto &inst : bb) {
       if (llvm::isa<llvm::FPMathOperator>(&inst)) {
@@ -63,8 +64,9 @@ void clearFastMathFlagsInFn(llvm::Function &f) {
 }
 
 bool isPureScalarNoGcType(llvm::StringRef t) {
+  t = t.trim();
   if (t.empty()) return false;
-  if (t == "void" || t == "undefined") return true;
+  if (t == "void" || t == "undefined" || t == "Vec2f" || t == "ScratchArena" || isScratchSpanType(t)) return true;
   return t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize" ||
          t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" ||
          t == "f16" || t == "f32" || t == "f64" || t == "number" ||
@@ -150,9 +152,35 @@ bool checkPureScalarExpr(const HirExpr *e, const HirProgram &prog, uint32_t self
     auto it = prog.fnIndexById.find(e->target);
     if (it == prog.fnIndexById.end()) return false;
     uint32_t calleeIdx = static_cast<uint32_t>(it->second);
-    if (calleeIdx == selfIdx || calleeIdx >= emitFnMask.size() || !emitFnMask[calleeIdx]) return false;
+    (void)selfIdx;
+    if (calleeIdx >= emitFnMask.size() || !emitFnMask[calleeIdx]) return false;
     if (patchSlotByFnIdx.count(calleeIdx)) return false;
     if (!pureMask[calleeIdx]) return false;
+    for (const auto &a : e->args) {
+      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    }
+    return true;
+  }
+  if (k == "vec_op" && e->ownerType == "Vec2f") {
+    for (const auto &a : e->args) {
+      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    }
+    return true;
+  }
+  if (k == "prop_get" && e->receiver && (e->receiver->type == "Vec2f" || isScratchSpanType(e->receiver->type))) {
+    return checkPureScalarExpr(e->receiver.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if ((k == "elem_get" || k == "elem_set") && e->receiver && isScratchSpanType(e->receiver->type)) {
+    if (!checkPureScalarExpr(e->receiver.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    if (e->left && !checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    if (e->right && !checkPureScalarExpr(e->right.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    for (const auto &a : e->args) {
+      if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
+    }
+    return true;
+  }
+  if (k == "scratch_op" && (e->op == "alloc_span" || e->op == "with_scratch_expr")) {
+    if (e->left && !checkPureScalarExpr(e->left.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
     for (const auto &a : e->args) {
       if (!checkPureScalarExpr(a.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls)) return false;
     }
@@ -181,6 +209,9 @@ bool checkPureScalarStmt(const HirStmt &s, const HirProgram &prog, uint32_t self
   }
   if (k == "expr" || k == "return") {
     return checkPureScalarExpr(s.expr.get(), prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
+  }
+  if (k == "scratch_scope" || k == "labeled") {
+    return checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
   }
   if (k == "block") {
     return checkPureScalarStmts(s.body, prog, selfIdx, emitFnMask, patchSlotByFnIdx, pureMask, allowDirectCalls);
@@ -228,8 +259,12 @@ bool targetFeaturesCompatible(const llvm::Function &caller, const llvm::Function
   auto getAttr = [](const llvm::Function &f, llvm::StringRef k) -> llvm::StringRef {
     return f.hasFnAttribute(k) ? f.getFnAttribute(k).getValueAsString() : llvm::StringRef();
   };
+  if (callee.hasFnAttribute("tsfg-fast-math") && !caller.hasFnAttribute("tsfg-fast-math")) {
+    return false;
+  }
   return getAttr(caller, "target-features") == getAttr(callee, "target-features") &&
-         getAttr(caller, "target-cpu") == getAttr(callee, "target-cpu");
+         getAttr(caller, "target-cpu") == getAttr(callee, "target-cpu") &&
+         getAttr(caller, "fp-contract") == getAttr(callee, "fp-contract");
 }
 
 size_t countFnInstructions(const llvm::Function &f) {
@@ -375,7 +410,6 @@ std::vector<bool> computePureScalarNoGcMask(const HirProgram &prog,
   }
   const bool allowDirectCalls = !opts.useHotCalls;
 
-  // Seed candidate eligibility (function-level structural preconditions).
   std::vector<bool> candidate(n, false);
   for (size_t i = 0; i < n; ++i) {
     if (!emitFnMask[i]) continue;
@@ -394,16 +428,523 @@ std::vector<bool> computePureScalarNoGcMask(const HirProgram &prog,
     if (paramsOk) candidate[i] = true;
   }
 
-  // Monotone bottom-up fixed point: leaves first, then callers of pure-scalar leaves.
+  mask = candidate;
   bool changed = true;
   while (changed) {
     changed = false;
     for (size_t i = 0; i < n; ++i) {
-      if (!candidate[i] || mask[i]) continue;
+      if (!mask[i]) continue;
       const auto &hf = prog.functions[i];
-      if (checkPureScalarStmts(hf.body, prog, static_cast<uint32_t>(i),
-                               emitFnMask, patchSlotByFnIdx, mask, allowDirectCalls)) {
-        mask[i] = true;
+      if (!checkPureScalarStmts(hf.body, prog, static_cast<uint32_t>(i),
+                                emitFnMask, patchSlotByFnIdx, mask, allowDirectCalls)) {
+        mask[i] = false;
+        changed = true;
+      }
+    }
+  }
+  return mask;
+}
+
+namespace {
+
+using ProvenInBoundsSet = std::set<std::pair<std::string, std::string>>;
+
+bool isStaticPackedScalarArrayType(llvm::StringRef rawTy) {
+  llvm::StringRef t = rawTy.trim();
+  if (t.empty() || isUnionType(t) || !isArrayType(t)) return false;
+  return packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(t)) >= 1u;
+}
+
+std::string extractProvenArrKey(const HirExpr *e) {
+  if (!e) return "";
+  if (e->kind == "local" && !e->name.empty()) return "L:" + e->name;
+  if (e->kind == "prop_get" && !e->optional && e->target.empty() && !e->name.empty() &&
+      e->receiver && e->receiver->kind == "this") {
+    return "TF:" + e->name;
+  }
+  return "";
+}
+
+std::string extractProvenIdxKey(const HirExpr *e) {
+  if (!e) return "";
+  if (e->kind == "local" && !e->name.empty()) return "L:" + e->name;
+  if (e->kind == "int_lit" && !e->intVal.empty()) return "C:" + e->intVal;
+  if ((e->kind == "convert" || e->kind == "cast") && e->left &&
+      (e->type == "u32" || e->type == "i32" || e->type == "usize")) {
+    return extractProvenIdxKey(e->left.get());
+  }
+  return "";
+}
+
+void invalidateProvenForVar(ProvenInBoundsSet &proven, llvm::StringRef varName) {
+  if (varName.empty()) return;
+  std::string key = "L:" + varName.str();
+  for (auto it = proven.begin(); it != proven.end();) {
+    if (it->first == key || it->second == key) {
+      it = proven.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void invalidateProvenThisFields(ProvenInBoundsSet &proven) {
+  for (auto it = proven.begin(); it != proven.end();) {
+    if (llvm::StringRef(it->first).starts_with("TF:")) {
+      it = proven.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+void collectAllDescendantsLocal(const HirProgram &prog, const std::string &typeId,
+                                std::vector<const HirTypeDecl *> &out) {
+  if (const auto *td = prog.findType(typeId)) out.push_back(td);
+  for (const auto &cand : prog.types) {
+    if (cand.baseClass == typeId) {
+      collectAllDescendantsLocal(prog, cand.id, out);
+    }
+  }
+}
+
+bool mayNeedValueCloneLocal(llvm::StringRef rawTy, const HirProgram &prog) {
+  llvm::StringRef t = rawTy.trim();
+  if (t.empty()) return false;
+  for (auto arm : splitUnionArmsAot(t)) {
+    arm = arm.trim();
+    if (arm.empty() || arm == "null" || arm == "undefined") continue;
+    if (isTupleTypeAot(arm)) return true;
+    if (const auto *td = prog.findType(arm)) {
+      if (td->kind == "value" || td->kind == "struct_lit" || td->kind == "tuple") return true;
+    }
+  }
+  return false;
+}
+
+bool isDefinitelyNonStringAdd(llvm::StringRef resTy, llvm::StringRef lhsTy, llvm::StringRef rhsTy) {
+  auto isNum = [](llvm::StringRef t) {
+    t = t.trim();
+    return t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "isize" ||
+           t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "usize" ||
+           t == "f16" || t == "f32" || t == "f64" || t == "number";
+  };
+  return isNum(resTy) && isNum(lhsTy) && isNum(rhsTy);
+}
+
+bool checkNoGcExpr(const HirExpr *e, const HirProgram &prog,
+                   const std::vector<bool> &emitFnMask,
+                   const std::vector<bool> &fnNeedsEnvParam,
+                   const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                   const std::vector<bool> &noGcMask,
+                   ProvenInBoundsSet &proven) {
+  if (!e) return true;
+  if (mayNeedValueCloneLocal(e->type, prog)) return false;
+  const llvm::StringRef k = e->kind;
+  if (k == "int_lit" || k == "float_lit" || k == "bool_lit" ||
+      k == "undef" || k == "undef_lit" || k == "null" || k == "null_lit" ||
+      k == "local" || k == "this" || k == "global") {
+    return true;
+  }
+  if (k == "unary") {
+    if (e->op == "typeof") return false;
+    if ((e->op == "++" || e->op == "--") && e->left) {
+      if (e->left->kind == "elem_get") {
+        std::string rb = e->left->receiver ? e->left->receiver->type : "";
+        // `++`/`--` on `elem_get` evaluates `array_get` BEFORE `array_set`, so if `idx >= len`
+        // `array_get` already traps with `TRAP_BOUNDS` before `array_set` can ever grow!
+        if (!isScratchSpanType(rb) && !(rb.rfind("Span<", 0) == 0) &&
+            !isStaticPackedScalarArrayType(rb)) {
+          return false;
+        }
+      }
+      if (e->left->kind == "env_var") return false;
+      if (e->left->kind == "local") {
+        bool ok = checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+        invalidateProvenForVar(proven, e->left->name);
+        return ok;
+      }
+    }
+    return checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+  }
+  if (k == "binary") {
+    if (!e->left || !e->right) return false;
+    if (e->op == "+" && !isDefinitelyNonStringAdd(e->type, e->left->type, e->right->type)) {
+      return false;
+    }
+    if (e->op == "&&" || e->op == "||") {
+      if (!checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+      ProvenInBoundsSet rhsProven = proven;
+      return checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, rhsProven);
+    }
+    return checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) &&
+           checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+  }
+  if (k == "nullish") {
+    if (!checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    ProvenInBoundsSet rhsProven = proven;
+    return checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, rhsProven);
+  }
+  if (k == "ternary") {
+    if (!checkNoGcExpr(e->cond.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    ProvenInBoundsSet pThen = proven;
+    ProvenInBoundsSet pElse = proven;
+    return checkNoGcExpr(e->thenExpr.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, pThen) &&
+           checkNoGcExpr(e->elseExpr.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, pElse);
+  }
+  if (k == "cast" || k == "convert" || k == "non_null" || k == "instanceof") {
+    return checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) &&
+           checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+  }
+  if (k == "math_op" || (k == "vec_op" && e->ownerType == "Vec2f")) {
+    for (const auto &a : e->args) {
+      if (!checkNoGcExpr(a.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    }
+    return true;
+  }
+  if (k == "arr_op" && e->op == "length") {
+    return checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+  }
+  if (k == "byte_op") {
+    if (!checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    for (const auto &a : e->args) {
+      if (!checkNoGcExpr(a.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    }
+    return true;
+  }
+  if (k == "prop_get" || k == "opt_prop") {
+    if (!checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    if (!e->target.empty()) {
+      auto it = prog.fnIndexById.find(e->target);
+      if (it == prog.fnIndexById.end()) return false;
+      uint32_t cidx = static_cast<uint32_t>(it->second);
+      if (cidx >= emitFnMask.size() || !emitFnMask[cidx] || patchSlotByFnIdx.count(cidx) || !noGcMask[cidx]) return false;
+      invalidateProvenThisFields(proven);
+    }
+    return true;
+  }
+  if (k == "prop_set") {
+    if (!e->receiver || !e->right) return false;
+    if (mayNeedValueCloneLocal(e->type, prog) || mayNeedValueCloneLocal(e->right->type, prog)) return false;
+    if (e->name == "length") return false;
+    if (!e->op.empty() && e->op != "=" && e->op != "||=" && e->op != "&&=" && e->op != ("??" "=")) {
+      std::string binOp = e->op.substr(0, e->op.size() - 1);
+      if (binOp == "+" && !isDefinitelyNonStringAdd(e->type, e->type, e->right->type)) return false;
+    }
+    if (!e->target.empty()) {
+      auto it = prog.fnIndexById.find(e->target);
+      if (it == prog.fnIndexById.end()) return false;
+      uint32_t cidx = static_cast<uint32_t>(it->second);
+      if (cidx >= emitFnMask.size() || !emitFnMask[cidx] || patchSlotByFnIdx.count(cidx) || !noGcMask[cidx]) return false;
+      if (!e->op.empty() && e->op != "=") return false;
+    }
+    bool ok = checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) &&
+              checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+    invalidateProvenThisFields(proven);
+    return ok;
+  }
+  if (k == "assign") {
+    if (!e->left || !e->right) return false;
+    if (mayNeedValueCloneLocal(e->type, prog) || mayNeedValueCloneLocal(e->left->type, prog) ||
+        mayNeedValueCloneLocal(e->right->type, prog)) return false;
+    if (!e->op.empty() && e->op != "=" && e->op != "||=" && e->op != "&&=" && e->op != ("??" "=")) {
+      std::string binOp = e->op.substr(0, e->op.size() - 1);
+      if (binOp == "+" && !isDefinitelyNonStringAdd(e->type, e->left->type, e->right->type)) return false;
+    }
+    if (e->left->kind == "local" || e->left->kind == "global") {
+      bool ok = checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+      if (e->left->kind == "local") invalidateProvenForVar(proven, e->left->name);
+      return ok;
+    }
+    if (e->left->kind == "prop_get") {
+      if (!e->left->target.empty() || e->left->name == "length") return false;
+      bool ok = checkNoGcExpr(e->left->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) &&
+                checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+      invalidateProvenThisFields(proven);
+      return ok;
+    }
+    if (e->left->kind == "elem_get") {
+      llvm::StringRef rt = e->left->receiver ? llvm::StringRef(e->left->receiver->type).trim() : llvm::StringRef();
+      const HirExpr *idxExpr = !e->left->args.empty() ? e->left->args[0].get() : e->left->right.get();
+      if (!checkNoGcExpr(e->left->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) ||
+          !checkNoGcExpr(idxExpr, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) ||
+          !checkNoGcExpr(e->right.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) {
+        return false;
+      }
+      if (isScratchSpanType(rt) || rt.starts_with("Span<")) return true;
+      if (isStaticPackedScalarArrayType(rt)) {
+        if (!e->op.empty() && e->op != "=") return true; // compound assign reads first -> traps on >= len
+        std::string ak = extractProvenArrKey(e->left->receiver.get());
+        std::string ik = extractProvenIdxKey(idxExpr);
+        return !ak.empty() && !ik.empty() && proven.count({ak, ik}) != 0;
+      }
+      return false;
+    }
+    return false;
+  }
+  if (k == "update") {
+    if (!e->left) return false;
+    if (e->left->kind == "local") {
+      invalidateProvenForVar(proven, e->left->name);
+      return true;
+    }
+    if (e->left->kind == "global") return true;
+    if (e->left->kind == "prop_get" && e->left->target.empty() && e->left->name != "length") {
+      bool ok = checkNoGcExpr(e->left->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+      invalidateProvenThisFields(proven);
+      return ok;
+    }
+    return false;
+  }
+  if (k == "elem_get" || k == "opt_elem") {
+    if (!e->receiver) return false;
+    llvm::StringRef rt = llvm::StringRef(e->receiver->type).trim();
+    for (auto arm : splitUnionArmsAot(rt)) {
+      arm = arm.trim();
+      if (arm == "string") return false; // 1-char string slice allocates!
+    }
+    const HirExpr *idxExpr = !e->args.empty() ? e->args[0].get() : e->right.get();
+    if (!checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) ||
+        !checkNoGcExpr(idxExpr, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) {
+      return false;
+    }
+    if (k == "elem_get" && !e->optional && isStaticPackedScalarArrayType(rt)) {
+      std::string ak = extractProvenArrKey(e->receiver.get());
+      std::string ik = extractProvenIdxKey(idxExpr);
+      if (!ak.empty() && !ik.empty()) proven.insert({ak, ik});
+    }
+    return true;
+  }
+  if (k == "elem_set") {
+    if (!e->receiver) return false;
+    llvm::StringRef rt = llvm::StringRef(e->receiver->type).trim();
+    const HirExpr *idxExpr = !e->args.empty() ? e->args[0].get() : e->left.get();
+    const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
+    if (!checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) ||
+        !checkNoGcExpr(idxExpr, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven) ||
+        !checkNoGcExpr(rhsNode, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) {
+      return false;
+    }
+    if (isScratchSpanType(rt) || rt.starts_with("Span<")) return true;
+    if (isStaticPackedScalarArrayType(rt)) {
+      if (!e->op.empty() && e->op != "=") return true;
+      std::string ak = extractProvenArrKey(e->receiver.get());
+      std::string ik = extractProvenIdxKey(idxExpr);
+      return !ak.empty() && !ik.empty() && proven.count({ak, ik}) != 0;
+    }
+    return false;
+  }
+  if (k == "scratch_op" &&
+      (e->op == "alloc_span" || e->op == "alloc_read_span" || e->op == "with_scratch_expr")) {
+    if (e->left && !checkNoGcExpr(e->left.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    for (const auto &a : e->args) {
+      if (!checkNoGcExpr(a.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    }
+    return true;
+  }
+  if ((k == "call" || k == "super_ctor" || k == "super_method") && !e->target.empty()) {
+    if (e->target == "builtin:assertNever") return true;
+    auto it = prog.fnIndexById.find(e->target);
+    if (it == prog.fnIndexById.end()) return false;
+    uint32_t cidx = static_cast<uint32_t>(it->second);
+    if (cidx >= emitFnMask.size() || !emitFnMask[cidx] || patchSlotByFnIdx.count(cidx) || !noGcMask[cidx]) return false;
+    if (cidx < fnNeedsEnvParam.size() && fnNeedsEnvParam[cidx]) return false;
+    if (e->receiver && !checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    for (const auto &a : e->args) {
+      if (!a || mayNeedValueCloneLocal(a->type, prog)) return false;
+      if (!checkNoGcExpr(a.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    }
+    invalidateProvenThisFields(proven);
+    return true;
+  }
+  if (k == "method_call") {
+    if (!checkNoGcExpr(e->receiver.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    for (const auto &a : e->args) {
+      if (!a || mayNeedValueCloneLocal(a->type, prog)) return false;
+      if (!checkNoGcExpr(a.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    }
+    bool checkedAny = false;
+    if (!e->ownerType.empty() && e->vtableSlot >= 0) {
+      std::vector<const HirTypeDecl *> desc;
+      collectAllDescendantsLocal(prog, e->ownerType, desc);
+      for (const auto *d : desc) {
+        for (const auto &m : d->methods) {
+          if (m.vtableSlot == e->vtableSlot && m.kind == "method") {
+            auto fit = prog.fnIndexById.find(m.functionId);
+            if (fit == prog.fnIndexById.end()) return false;
+            uint32_t cidx = static_cast<uint32_t>(fit->second);
+            if (cidx >= emitFnMask.size() || !emitFnMask[cidx] || patchSlotByFnIdx.count(cidx) || !noGcMask[cidx]) return false;
+            checkedAny = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!e->target.empty()) {
+      auto fit = prog.fnIndexById.find(e->target);
+      if (fit == prog.fnIndexById.end()) return false;
+      uint32_t cidx = static_cast<uint32_t>(fit->second);
+      if (cidx >= emitFnMask.size() || !emitFnMask[cidx] || patchSlotByFnIdx.count(cidx) || !noGcMask[cidx]) return false;
+      checkedAny = true;
+    }
+    invalidateProvenThisFields(proven);
+    return checkedAny;
+  }
+  return false;
+}
+
+bool checkNoGcStmts(const std::vector<HirStmt> &stmts, const HirProgram &prog,
+                    const std::vector<bool> &emitFnMask,
+                    const std::vector<bool> &fnNeedsEnvParam,
+                    const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                    const std::vector<bool> &noGcMask,
+                    ProvenInBoundsSet &proven);
+
+bool checkNoGcStmt(const HirStmt &s, const HirProgram &prog,
+                   const std::vector<bool> &emitFnMask,
+                   const std::vector<bool> &fnNeedsEnvParam,
+                   const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                   const std::vector<bool> &noGcMask,
+                   ProvenInBoundsSet &proven) {
+  if (s.freshEnv) return false;
+  const llvm::StringRef k = s.kind;
+  if (k == "empty" || k == "break" || k == "continue") return true;
+  if (k == "var") {
+    if (s.captured || s.envSlot >= 0 || mayNeedValueCloneLocal(s.type, prog)) return false;
+    bool ok = checkNoGcExpr(s.expr.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+    invalidateProvenForVar(proven, s.name);
+    return ok;
+  }
+  if (k == "expr" || k == "return") {
+    return checkNoGcExpr(s.expr.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven);
+  }
+  if (k == "scratch_scope" || k == "labeled" || k == "block") {
+    ProvenInBoundsSet inner = proven;
+    bool ok = checkNoGcStmts(s.body, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, inner);
+    proven.clear();
+    return ok;
+  }
+  if (k == "if") {
+    if (!checkNoGcExpr(s.cond.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    ProvenInBoundsSet pThen = proven;
+    ProvenInBoundsSet pElse = proven;
+    bool ok = checkNoGcStmts(s.thenStmts, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, pThen) &&
+              checkNoGcStmts(s.elseStmts, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, pElse);
+    proven.clear();
+    return ok;
+  }
+  if (k == "while" || k == "do_while") {
+    ProvenInBoundsSet loopProven;
+    bool ok = checkNoGcExpr(s.cond.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, loopProven) &&
+              checkNoGcStmts(s.body, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, loopProven);
+    proven.clear();
+    return ok;
+  }
+  if (k == "for") {
+    ProvenInBoundsSet initProven = proven;
+    if (s.init && !checkNoGcStmt(*s.init, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, initProven)) return false;
+    ProvenInBoundsSet condProven;
+    if (!checkNoGcExpr(s.cond.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, condProven)) return false;
+
+    // Recognize `for (let i: u32|usize|i32 = 0..; i < arr.length; i++)` so `arr[i] = ...` is proven `< arr.length`!
+    ProvenInBoundsSet bodyProven;
+    if (s.init && s.init->kind == "var" && !s.init->captured && s.init->envSlot < 0 &&
+        !isVarAssignedOrCapturedInStmts(s.init->name, s.body) &&
+        !isVarShadowedInStmts(s.init->name, s.body) &&
+        s.cond && s.cond->kind == "binary" && s.cond->op == "<" &&
+        s.cond->left && s.cond->left->kind == "local" && s.cond->left->name == s.init->name &&
+        s.cond->right) {
+      bool nonNegInit = (s.init->type == "u32" || s.init->type == "usize");
+      if (!nonNegInit && s.init->expr && s.init->expr->kind == "int_lit" &&
+          parseInt64Val(s.init->expr->intVal) >= 0) {
+        nonNegInit = true;
+      }
+      if (nonNegInit) {
+        const HirExpr *r = s.cond->right.get();
+        if (r->kind == "convert" && r->left && (r->type == "u32" || r->type == "i32" || r->type == "usize")) {
+          r = r->left.get();
+        }
+        const HirExpr *arrRecv = nullptr;
+        if (r && r->kind == "arr_op" && r->op == "length") arrRecv = r->receiver.get();
+        else if (r && r->kind == "prop_get" && r->name == "length" && !r->optional) arrRecv = r->receiver.get();
+        if (arrRecv && arrRecv->kind == "local" && isStaticPackedScalarArrayType(arrRecv->type) &&
+            !isVarAssignedOrCapturedInStmts(arrRecv->name, s.body) &&
+            !isVarShadowedInStmts(arrRecv->name, s.body)) {
+          bodyProven.insert({"L:" + arrRecv->name, "L:" + s.init->name});
+        }
+      }
+    }
+
+    ProvenInBoundsSet updProven;
+    bool ok = checkNoGcStmts(s.body, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, bodyProven) &&
+              checkNoGcExpr(s.update.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, updProven);
+    proven.clear();
+    return ok;
+  }
+  if (k == "switch") {
+    if (!checkNoGcExpr(s.expr.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+    for (const auto &cs : s.cases) {
+      ProvenInBoundsSet csProven;
+      if (!checkNoGcExpr(cs.test.get(), prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, csProven)) return false;
+      if (!checkNoGcStmts(cs.body, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, csProven)) return false;
+    }
+    proven.clear();
+    return true;
+  }
+  return false;
+}
+
+bool checkNoGcStmts(const std::vector<HirStmt> &stmts, const HirProgram &prog,
+                    const std::vector<bool> &emitFnMask,
+                    const std::vector<bool> &fnNeedsEnvParam,
+                    const std::map<uint32_t, uint32_t> &patchSlotByFnIdx,
+                    const std::vector<bool> &noGcMask,
+                    ProvenInBoundsSet &proven) {
+  for (const auto &s : stmts) {
+    if (!checkNoGcStmt(s, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, noGcMask, proven)) return false;
+  }
+  return true;
+}
+
+} // namespace
+
+std::vector<bool> computeNoGcTriggerMask(const HirProgram &prog,
+                                         const AotEmitOptions &opts,
+                                         const std::vector<bool> &emitFnMask,
+                                         const std::vector<bool> &fnNeedsEnvParam,
+                                         const std::map<uint32_t, uint32_t> &patchSlotByFnIdx) {
+  const size_t n = prog.functions.size();
+  std::vector<bool> mask(n, false);
+  const bool isWasm32 = isWasm32Triple(opts.targetTriple);
+  if (!isWasm32 && (opts.aotProfile == AotProfile::DevHotreload || opts.optLevel < 2 || opts.useHotCalls)) {
+    return mask;
+  }
+  for (size_t i = 0; i < n; ++i) {
+    if (!emitFnMask[i]) continue;
+    const auto &hf = prog.functions[i];
+    if (hf.kind != "function" && hf.kind != "method" && hf.kind != "getter" && hf.kind != "setter") continue;
+    if (hf.needsEnv || !hf.captures.empty() || !hf.ownEnvSlots.empty()) continue;
+    if (i < fnNeedsEnvParam.size() && fnNeedsEnvParam[i]) continue;
+    if (hf.ecsSystem.has_value() || hf.gpuKernel.has_value()) continue;
+    if (mayNeedValueCloneLocal(hf.returnType, prog)) continue;
+    bool paramsOk = true;
+    for (const auto &p : hf.params) {
+      if (p.captured || p.envSlot >= 0) {
+        paramsOk = false;
+        break;
+      }
+    }
+    if (paramsOk) mask[i] = true;
+  }
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (size_t i = 0; i < n; ++i) {
+      if (!mask[i]) continue;
+      const auto &hf = prog.functions[i];
+      ProvenInBoundsSet proven;
+      if (!checkNoGcStmts(hf.body, prog, emitFnMask, fnNeedsEnvParam, patchSlotByFnIdx, mask, proven)) {
+        mask[i] = false;
         changed = true;
       }
     }
@@ -418,10 +959,6 @@ void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
   const bool isStaticMod = !staticPrefix.empty();
   const bool dllExportWin = isWin64 && !isStaticMod;
   if (profile != AotProfile::DevHotreload) {
-    // `tsfg_rt_get_trap` and `tsfg_rt_has_exc` strictly read `eng.aot.trap_code`/`has_exc`
-    // with zero side effects and always return without unwinding; marking them read-only lets
-    // post-inline DCE/CSE eliminate dead unused helper exit checks without reordering across
-    // any trapping/writing runtime call.
     for (const char *readOnlyRt : {"tsfg_rt_get_trap", "tsfg_rt_has_exc"}) {
       if (auto *decl = llvmMod.getFunction(readOnlyRt)) {
         decl->setOnlyReadsMemory();
@@ -429,8 +966,6 @@ void emitAotProfileIdFn(llvm::Module &llvmMod, AotProfile profile, bool isWin64,
         decl->addFnAttr(llvm::Attribute::WillReturn);
       }
     }
-    // Align hot functions to 32B boundaries so linked `.text` layout stays
-    // invariant across `release-patchable` and `release-lto`.
     if (!isWasm32) {
       for (auto &f : llvmMod) {
         if (f.isDeclaration()) continue;
@@ -472,8 +1007,6 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
   const std::string resetSym = isStaticMod ? (staticPrefix + "redirect_reset_all") : std::string("tsfg_patch_redirect_reset_all");
 
   if (!plan.enabled) {
-    // For static modules compiled without `release-patchable` (e.g. `dev-hotreload` or `release-lto`),
-    // still emit NULL/0 redirect accessors so host binding glue needs zero profile `#ifdef`s.
     if (isStaticMod) {
       llvm::LLVMContext &ctx = llvmMod.getContext();
       auto *i32Ty = llvm::Type::getInt32Ty(ctx);
@@ -571,7 +1104,6 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
     markExportedGv(descGv, dllExportWin);
   }
 
-  // Exported `void** <tablePtrSym>(void)`
   {
     auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
                                       llvm::GlobalValue::ExternalLinkage,
@@ -584,7 +1116,6 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                         : static_cast<llvm::Value *>(llvm::ConstantPointerNull::get(ptrTy)));
   }
 
-  // Exported `uint32_t <tableLenSym>(void)`
   {
     auto *fn = llvm::Function::Create(llvm::FunctionType::get(i32Ty, {}, false),
                                       llvm::GlobalValue::ExternalLinkage,
@@ -596,7 +1127,6 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
     b.CreateRet(llvm::ConstantInt::get(i32Ty, count));
   }
 
-  // Exported `const TsfgPatchRedirectEntry* <descPtrSym>(void)`
   {
     auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {}, false),
                                       llvm::GlobalValue::ExternalLinkage,
@@ -609,7 +1139,6 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
                        : static_cast<llvm::Value *>(llvm::ConstantPointerNull::get(ptrTy)));
   }
 
-  // Exported `int32_t <setSym>(uint32_t slot, void* target_fn)`
   {
     auto *fn = llvm::Function::Create(llvm::FunctionType::get(i32Ty, {i32Ty, ptrTy}, false),
                                       llvm::GlobalValue::ExternalLinkage,
@@ -657,7 +1186,6 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
     }
   }
 
-  // Exported `void <resetSym>(void)`
   {
     auto *fn = llvm::Function::Create(llvm::FunctionType::get(voidTy, {}, false),
                                       llvm::GlobalValue::ExternalLinkage,
@@ -694,8 +1222,6 @@ bool emitPatchRedirectTableAndStubs(llvm::Module &llvmMod, const PatchRedirectPl
     }
   }
 
-  // Rewrite every boundary stub (`tsfg_hot_<exportName>` / `<P>export_<exportName>` / `patch_stub_<slot>`)
-  // into a single cache-aligned table pointer load + tail call (ZERO lock, ZERO hash lookup!).
   for (const auto &[stubSym, slotIdx] : plan.exportSymToSlot) {
     if (!tableGv || !tableArrTy || slotIdx >= count) continue;
     llvm::Function *stubFn = llvmMod.getFunction(stubSym);
@@ -764,6 +1290,12 @@ void internalizeForReleaseLto(const HirProgram &prog, const AotEmitOptions &opts
       f->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
       report.internalizedFns++;
     }
+    std::string ubSym = "__tsfg_ub_" + sym;
+    if (auto *uf = llvmMod.getFunction(ubSym); uf && !uf->isDeclaration() && !uf->hasLocalLinkage()) {
+      uf->setLinkage(llvm::GlobalValue::InternalLinkage);
+      uf->setDLLStorageClass(llvm::GlobalValue::DefaultStorageClass);
+      report.internalizedFns++;
+    }
   }
 }
 
@@ -774,11 +1306,6 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
                               LoopSimdPipelineReport &report) {
   if (opts.aotProfile == AotProfile::DevHotreload || opts.optLevel < 2) return;
 
-  // Use identical post-SROA inline budgets for `release-patchable` and `release-lto`:
-  // exported/`@system` boundaries in `release-patchable` are strictly protected by `NoInline`
-  // on their `PatchRedirectTable` stubs, while internal helpers (which retain `ExternalLinkage`
-  // in `release-patchable` and do not receive LLVM's single-caller internal-linkage bonus)
-  // should inline identically into hot loops across both release profiles.
   llvm::InlineParams params = llvm::getInlineParams(/*OptLevel=*/3, /*SizeOptLevel=*/0);
   params.DefaultThreshold = 3500;
   params.HintThreshold = 4500;
@@ -799,7 +1326,6 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
   for (unsigned round = 0; round < maxRounds; ++round) {
     bool roundChanged = false;
 
-    // Order functions leaf-first (fewest internal direct calls first) for bottom-up inlining.
     llvm::SmallVector<std::pair<unsigned, llvm::Function *>, 32> order;
     for (auto &f : llvmMod) {
       if (f.isDeclaration() || f.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;

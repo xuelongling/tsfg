@@ -95,6 +95,28 @@ bool mayContainArrayAot(llvm::StringRef t) {
   return false;
 }
 
+bool mayHoldGcPtrTypeAot(llvm::StringRef rawTy) {
+  llvm::StringRef t = rawTy.trim();
+  if (t.empty()) return true;
+  auto arms = splitUnionArmsAot(t);
+  if (arms.empty()) return true;
+  for (auto a : arms) {
+    a.consume_front("ro:");
+    a = a.trim();
+    bool nonGc = (a == "void" || a == "undefined" || a == "null" ||
+                  a == "bool" || a == "boolean" ||
+                  a == "i8" || a == "u8" || a == "i16" || a == "u16" ||
+                  a == "i32" || a == "u32" || a == "i64" || a == "u64" ||
+                  a == "isize" || a == "usize" ||
+                  a == "f16" || a == "f32" || a == "f64" || a == "number" ||
+                  a == "Vec2f" || a == "Vec3f" || a == "Vec4f" ||
+                  a == "Quatf" || a == "Mat4f" || a == "ScratchArena" ||
+                  isScratchSpanType(a));
+    if (!nonGc) return true;
+  }
+  return false;
+}
+
 bool mayBeNullishAot(llvm::StringRef t) {
   if (isDynamicTypeAot(t)) return true;
   for (auto a : splitUnionArmsAot(t)) {
@@ -327,14 +349,12 @@ bool MlirModuleBuilder::computeEmitFnMask() {
     llvm::StringRef tok = llvm::StringRef(rawTok).trim();
     if (tok.empty()) continue;
     bool matched = false;
-    // 1. Exact HIR function ID match.
     if (auto it = fnIdxById.find(tok.str()); it != fnIdxById.end()) {
       if (prog.functions[it->second].kind != "gpu_kernel" && !vmTierFnMask[it->second]) {
         emitFnMask[it->second] = true;
         matched = true;
       }
     }
-    // 2. Exact exported function name match.
     if (!matched) {
       if (auto expIt = prog.exports.find(tok.str()); expIt != prog.exports.end()) {
         if (auto fit = fnIdxById.find(expIt->second); fit != fnIdxById.end()) {
@@ -345,7 +365,6 @@ bool MlirModuleBuilder::computeEmitFnMask() {
         }
       }
     }
-    // 3. Function name, friendly key (`get:`/`set:`/`static:`), or `Class.method` match.
     if (!matched) {
       for (size_t i = 0; i < n; ++i) {
         const auto &hf = prog.functions[i];
@@ -361,7 +380,6 @@ bool MlirModuleBuilder::computeEmitFnMask() {
         }
       }
     }
-    // 4. Fallback: numeric pinned fn_id index (`0 .. N-1`).
     if (!matched) {
       uint32_t parsedIdx = 0;
       if (!tok.getAsInteger(10, parsedIdx) && parsedIdx < n &&
@@ -376,7 +394,6 @@ bool MlirModuleBuilder::computeEmitFnMask() {
     }
   }
 
-  // Transitively include nested closures and nested inner functions owned by emitted functions.
   bool changed = true;
   while (changed) {
     changed = false;
@@ -538,9 +555,6 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
     MlirModuleBuilder::declareExtern("tsfg_rt_call_host_fn", i32Ty,
                                      {ptrTy, ptrTy, usizeTy, ptrTy, i32Ty, ptrTy});
 
-    // Functions taking or returning 16-byte TsfgVal by value follow target C ABI!
-    // Both Win64 (`win64_c`) and Wasm32 (`wasm32_c`) return 16B TsfgVal via `sret` in arg 0
-    // and pass 16B TsfgVal arguments via pointer (with `byval(%TsfgVal)` on wasm32).
     if (useSret) {
       MlirModuleBuilder::declareExtern("tsfg_rt_throw", voidTy, {ptrTy, ptrTy}, false, {1u});
       MlirModuleBuilder::declareExtern("tsfg_rt_take_exc", voidTy, {ptrTy, ptrTy}, true);
@@ -561,6 +575,11 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("tsfg_rt_set_add", voidTy, {ptrTy, ptrTy, ptrTy}, false, {2u});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_has", i32Ty, {ptrTy, ptrTy, ptrTy}, false, {2u});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_delete", i32Ty, {ptrTy, ptrTy, ptrTy}, false, {2u});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_get_i32", voidTy, {ptrTy, ptrTy, ptrTy, i32Ty}, true);
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_set_i32", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy}, false, {3u});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_set_add_i32", voidTy, {ptrTy, ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_set_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
     } else {
       MlirModuleBuilder::declareExtern("tsfg_rt_throw", voidTy, {ptrTy, i64Ty, i64Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_take_exc", sysvPairTy, {ptrTy});
@@ -581,7 +600,31 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("tsfg_rt_set_add", voidTy, {ptrTy, ptrTy, i64Ty, i64Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_has", i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_delete", i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_get_i32", sysvPairTy, {ptrTy, ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_set_i32", voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_set_add_i32", voidTy, {ptrTy, ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_set_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
     }
+    if (useLinuxX64FastIntrinsics()) {
+      MlirModuleBuilder::declareExtern("__tsfg_noalias_view_ptr", ptrTy, {ptrTy, i32Ty, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_scalar_direct", i64Ty, {ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_scalar_direct", voidTy, {ptrTy, i32Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_ref_direct", ptrTy, {ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_ref_direct", voidTy,
+                                       {ptrTy, ptrTy, i32Ty, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_packed_arr_get", sysvPairTy,
+                                       {ptrTy, ptrTy, i32Ty, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_packed_arr_set", voidTy,
+                                       {ptrTy, ptrTy, i32Ty, i32Ty, i64Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_scratch_get_typed", i64Ty,
+                                       {ptrTy, i64Ty, i32Ty, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_scratch_set_typed", voidTy,
+                                       {ptrTy, i64Ty, i32Ty, i32Ty, i16Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_byte_op_fast", sysvPairTy,
+                                       {ptrTy, i32Ty, i16Ty, i64Ty, i16Ty, i64Ty});
+    }
+    MlirModuleBuilder::declareExtern("memset", ptrTy, {ptrTy, i32Ty, usizeTy});
     declareScratchVecRuntimeSymbols(*this);
   }
 }
@@ -643,19 +686,27 @@ mlir::Value MlirModuleBuilder::callFuncRet(llvm::StringRef sym, mlir::Type retTy
   return mlir::func::CallOp::create(b, loc, sym, mlir::TypeRange{retTy}, args).getResult(0);
 }
 
-// Canonical quiet NaN guard (strict IEEE 754 — matches R01/R05/R07 exact NaN contract!).
+// Canonical quiet NaN guard in pure XMM float domain before bitcast (strict IEEE 754 — lets LLVM
+// InstCombine cancel bitcast(bitcast(cleanF)) across promoted LocalSlots with zero GPR movq!).
 mlir::Value MlirModuleBuilder::canonF64(mlir::Value f) {
+  if (currentFnFastMath) {
+    return mlir::arith::BitcastOp::create(b, loc, i64Ty, f);
+  }
   auto isNan = mlir::arith::CmpFOp::create(b, loc, mlir::arith::CmpFPredicate::UNO, f, f);
-  auto bits = mlir::arith::BitcastOp::create(b, loc, i64Ty, f);
-  auto qnan = cI64(static_cast<int64_t>(0x7ff8000000000000ULL));
-  return mlir::arith::SelectOp::create(b, loc, isNan, qnan, bits);
+  auto qnanF = mlir::arith::BitcastOp::create(b, loc, f64Ty, cI64(static_cast<int64_t>(0x7ff8000000000000ULL)));
+  auto cleanF = mlir::arith::SelectOp::create(b, loc, isNan, qnanF, f);
+  return mlir::arith::BitcastOp::create(b, loc, i64Ty, cleanF);
 }
 
 mlir::Value MlirModuleBuilder::canonF32(mlir::Value f) {
+  if (currentFnFastMath) {
+    auto clean32 = mlir::arith::BitcastOp::create(b, loc, i32Ty, f);
+    return mlir::arith::ExtUIOp::create(b, loc, i64Ty, clean32);
+  }
   auto isNan = mlir::arith::CmpFOp::create(b, loc, mlir::arith::CmpFPredicate::UNO, f, f);
-  auto bits32 = mlir::arith::BitcastOp::create(b, loc, i32Ty, f);
-  auto qnan32 = cI32(static_cast<int32_t>(0x7fc00000U));
-  auto clean32 = mlir::arith::SelectOp::create(b, loc, isNan, qnan32, bits32);
+  auto qnanF = mlir::arith::BitcastOp::create(b, loc, f32Ty, cI32(static_cast<int32_t>(0x7fc00000U)));
+  auto cleanF = mlir::arith::SelectOp::create(b, loc, isNan, qnanF, f);
+  auto clean32 = mlir::arith::BitcastOp::create(b, loc, i32Ty, cleanF);
   return mlir::arith::ExtUIOp::create(b, loc, i64Ty, clean32);
 }
 
@@ -704,7 +755,7 @@ mlir::Value MlirModuleBuilder::isGcPtrTag(mlir::Value tag) {
 }
 
 void MlirModuleBuilder::emitTsfgRtStrEqHelper() {
-mlir::OpBuilder::InsertionGuard g(b);
+  mlir::OpBuilder::InsertionGuard g(b);
   b.setInsertionPointToEnd(module->getBody());
   auto fnTy = b.getFunctionType({ptrTy, ptrTy, ptrTy}, {i1Ty});
   auto eqFn = mlir::func::FuncOp::create(b, loc, "tsfg_rt_str_eq_helper", fnTy);
@@ -917,7 +968,6 @@ BoxedVal MlirModuleBuilder::loadTsfgVal(mlir::Value valPtr) {
   return {tag, pay};
 }
 
-// Pack BoxedVal into two i64 words for SysV AMD64 ABI (`{ tag: u16, flags: u16, aux: u32, payload: u64 }`)
 std::pair<mlir::Value, mlir::Value> MlirModuleBuilder::packSysvTsfgVal(BoxedVal v) {
   auto lo = mlir::arith::ExtUIOp::create(b, loc, i64Ty, v.tag);
   return {lo, v.pay};
@@ -938,14 +988,659 @@ void MlirModuleBuilder::collectAllDescendants(const std::string &typeId, std::ve
   }
 }
 
+bool MlirModuleBuilder::canUseUnboxedAbi(uint32_t idx) const {
+  if (isWasm32 || isWin64 || useSret) return false;
+  if (opts.aotProfile == AotProfile::DevHotreload || opts.optLevel < 2) return false;
+  if (!shouldEmitFn(idx) || idx >= prog.functions.size()) return false;
+  const auto &hf = prog.functions[idx];
+  if (hf.kind == "ecs_system" || hf.kind == "gpu_kernel" || hf.ecsSystem.has_value() || hf.gpuKernel.has_value()) {
+    return false;
+  }
+  return hf.params.size() <= 16;
+}
+
+std::string MlirModuleBuilder::getUnboxedSym(uint32_t idx) const {
+  const auto &hf = prog.functions[idx];
+  auto it = fnSymById.find(hf.id);
+  if (it == fnSymById.end()) return "";
+  return "__tsfg_ub_" + it->second;
+}
+
+bool MlirModuleBuilder::isConfirmedNonGcField(llvm::StringRef ownerType, int32_t fieldIndex,
+                                              llvm::StringRef fieldName) const {
+  if (fieldIndex < 0) return false;
+  llvm::StringRef cleanOwner = ownerType.trim();
+  if (cleanOwner.empty() || isDynamicTypeAot(cleanOwner)) return false;
+  bool foundAny = false;
+  bool allNonGc = true;
+  auto checkTd = [&](const HirTypeDecl *td) {
+    bool foundInTd = false;
+    for (const auto &f : td->fields) {
+      if ((fieldName.empty() && f.index == fieldIndex) || (!fieldName.empty() && f.name == fieldName)) {
+        foundInTd = true;
+        foundAny = true;
+        if (f.index != fieldIndex || f.type.empty() || mayHoldGcPtrTypeAot(f.type)) {
+          allNonGc = false;
+        }
+        break;
+      }
+    }
+    if (!foundInTd && !fieldName.empty()) {
+      for (const HirTypeDecl *b = td->baseClass.empty() ? nullptr : prog.findType(td->baseClass);
+           b != nullptr; b = b->baseClass.empty() ? nullptr : prog.findType(b->baseClass)) {
+        for (const auto &bf : b->fields) {
+          if (bf.name == fieldName) {
+            foundInTd = true;
+            foundAny = true;
+            if (bf.index != fieldIndex || bf.type.empty() || mayHoldGcPtrTypeAot(bf.type)) {
+              allNonGc = false;
+            }
+            break;
+          }
+        }
+        if (foundInTd) break;
+      }
+    }
+  };
+  for (auto arm : splitUnionArmsAot(cleanOwner)) {
+    arm = arm.trim();
+    if (arm.empty() || arm == "null" || arm == "undefined") continue;
+    const auto *root = prog.findType(arm);
+    if (!root) return false;
+    checkTd(root);
+    for (const auto &implId : root->implementingClasses) {
+      if (const auto *implTd = prog.findType(implId)) checkTd(implTd);
+    }
+    for (const auto &cand : prog.types) {
+      if (cand.id == root->id) continue;
+      for (const HirTypeDecl *p = cand.baseClass.empty() ? nullptr : prog.findType(cand.baseClass);
+           p != nullptr; p = p->baseClass.empty() ? nullptr : prog.findType(p->baseClass)) {
+        if (p->id == root->id) { checkTd(&cand); break; }
+      }
+    }
+  }
+  return foundAny && allNonGc;
+}
+
+bool MlirModuleBuilder::isConfirmedManagedRefField(llvm::StringRef ownerType, int32_t fieldIndex,
+                                                   llvm::StringRef fieldName) const {
+  if (fieldIndex < 0) return false;
+  llvm::StringRef cleanOwner = ownerType.trim();
+  if (cleanOwner.empty() || isDynamicTypeAot(cleanOwner)) return false;
+  auto isRefOrNullOnly = [&](llvm::StringRef rawTy) -> bool {
+    rawTy = rawTy.trim();
+    if (rawTy.empty() || isDynamicTypeAot(rawTy)) return false;
+    bool sawRef = false;
+    for (auto arm : splitUnionArmsAot(rawTy)) {
+      arm = arm.trim();
+      if (arm.empty()) return false;
+      if (arm == "null" || arm == "undefined") continue;
+      uint16_t dt = defaultTagForType(arm);
+      if ((dt >= 5 && dt <= 9) || dt == 14 || dt == 15) {
+        sawRef = true;
+      } else {
+        return false;
+      }
+    }
+    return sawRef;
+  };
+  bool foundAny = false;
+  bool allRef = true;
+  auto checkTd = [&](const HirTypeDecl *td) {
+    for (const auto &f : td->fields) {
+      if ((fieldName.empty() && f.index == fieldIndex) || (!fieldName.empty() && f.name == fieldName)) {
+        foundAny = true;
+        if (f.index != fieldIndex || !isRefOrNullOnly(f.type)) allRef = false;
+        return;
+      }
+    }
+    for (const HirTypeDecl *b = td->baseClass.empty() ? nullptr : prog.findType(td->baseClass);
+         b != nullptr; b = b->baseClass.empty() ? nullptr : prog.findType(b->baseClass)) {
+      for (const auto &bf : b->fields) {
+        if (bf.name == fieldName) {
+          foundAny = true;
+          if (bf.index != fieldIndex || !isRefOrNullOnly(bf.type)) allRef = false;
+          return;
+        }
+      }
+    }
+  };
+  for (auto arm : splitUnionArmsAot(cleanOwner)) {
+    arm = arm.trim();
+    if (arm.empty() || arm == "null" || arm == "undefined") continue;
+    const auto *root = prog.findType(arm);
+    if (!root) return false;
+    checkTd(root);
+    for (const auto &implId : root->implementingClasses) {
+      if (const auto *implTd = prog.findType(implId)) checkTd(implTd);
+    }
+    for (const auto &cand : prog.types) {
+      if (cand.id == root->id) continue;
+      for (const HirTypeDecl *p = cand.baseClass.empty() ? nullptr : prog.findType(cand.baseClass);
+           p != nullptr; p = p->baseClass.empty() ? nullptr : prog.findType(p->baseClass)) {
+        if (p->id == root->id) { checkTd(&cand); break; }
+      }
+    }
+  }
+  return foundAny && allRef;
+}
+
+bool MlirModuleBuilder::isConfirmedValidFieldSlot(llvm::StringRef ownerType, int32_t fieldIndex,
+                                                  llvm::StringRef fieldName,
+                                                  int32_t &exactTotalFieldsOut) const {
+  exactTotalFieldsOut = -1;
+  if (fieldIndex < 0 || fieldIndex > 1024) return false;
+  llvm::StringRef cleanOwner = ownerType.trim();
+  if (cleanOwner.empty() || isDynamicTypeAot(cleanOwner)) return false;
+
+  bool foundConcrete = false;
+  bool allValid = true;
+  bool exactTotalConsistent = true;
+  int32_t commonTotalFields = -1;
+
+  auto inspectConcreteTd = [&](const HirTypeDecl *td) {
+    if (!td) {
+      allValid = false;
+      return;
+    }
+    if (td->kind == "interface") return;
+    if (td->kind != "class" && td->kind != "value" && td->kind != "struct_lit" && td->kind != "tuple") {
+      allValid = false;
+      return;
+    }
+    foundConcrete = true;
+    bool matchedField = false;
+    int32_t totalF = static_cast<int32_t>(std::max<size_t>(td->fields.size(), 1));
+    for (const auto &f : td->fields) {
+      if (f.index + 1 > totalF) totalF = f.index + 1;
+      if ((fieldName.empty() && f.index == fieldIndex) || (!fieldName.empty() && f.name == fieldName)) {
+        if (f.index == fieldIndex) matchedField = true;
+      }
+    }
+    if (!matchedField && !fieldName.empty()) {
+      for (const HirTypeDecl *b = td->baseClass.empty() ? nullptr : prog.findType(td->baseClass);
+           b != nullptr; b = b->baseClass.empty() ? nullptr : prog.findType(b->baseClass)) {
+        for (const auto &bf : b->fields) {
+          if (bf.index + 1 > totalF) totalF = bf.index + 1;
+          if (bf.name == fieldName && bf.index == fieldIndex) {
+            matchedField = true;
+            break;
+          }
+        }
+        if (matchedField) break;
+      }
+    }
+    if (!matchedField || fieldIndex >= totalF) {
+      allValid = false;
+      return;
+    }
+    // `struct_lit` allocated via structural typing may carry extra properties beyond `td->fields`,
+    // whereas `class` (`new`), `value`, and `tuple` have exact fixed `nFields == totalF` at allocation.
+    if (td->kind != "class" && td->kind != "value" && td->kind != "tuple") {
+      exactTotalConsistent = false;
+    } else if (commonTotalFields < 0) {
+      commonTotalFields = totalF;
+    } else if (commonTotalFields != totalF) {
+      exactTotalConsistent = false;
+    }
+  };
+
+  for (auto arm : splitUnionArmsAot(cleanOwner)) {
+    arm = arm.trim();
+    if (arm.empty() || arm == "null" || arm == "undefined") continue;
+    const auto *root = prog.findType(arm);
+    if (!root) return false;
+    if (root->kind == "interface") {
+      // An interface may also be satisfied by anonymous object literals (`struct_lit`), so
+      // fail closed on interface receivers to preserve dynamic bounds safety.
+      return false;
+    }
+    inspectConcreteTd(root);
+    for (const auto &implId : root->implementingClasses) {
+      inspectConcreteTd(prog.findType(implId));
+    }
+    for (const auto &cand : prog.types) {
+      if (cand.id == root->id) continue;
+      for (const HirTypeDecl *p = cand.baseClass.empty() ? nullptr : prog.findType(cand.baseClass);
+           p != nullptr; p = p->baseClass.empty() ? nullptr : prog.findType(p->baseClass)) {
+        if (p->id == root->id) {
+          inspectConcreteTd(&cand);
+          break;
+        }
+      }
+    }
+    if (!allValid) return false;
+  }
+
+  if (!foundConcrete || !allValid) return false;
+  if (exactTotalConsistent && commonTotalFields > 0) {
+    exactTotalFieldsOut = commonTotalFields;
+  }
+  return true;
+}
+
+
+namespace {
+
+bool exprRefsThis(const HirExpr *e) {
+  if (!e) return false;
+  if (e->kind == "this" || (e->kind == "local" && e->name == "this")) return true;
+  if (exprRefsThis(e->left.get()) || exprRefsThis(e->right.get()) || exprRefsThis(e->cond.get()) ||
+      exprRefsThis(e->thenExpr.get()) || exprRefsThis(e->elseExpr.get()) || exprRefsThis(e->receiver.get())) {
+    return true;
+  }
+  for (const auto &a : e->args) if (exprRefsThis(a.get())) return true;
+  for (const auto &p : e->props) if (exprRefsThis(p.value.get())) return true;
+  return false;
+}
+
+bool isThisReceiverExpr(const HirExpr *e) {
+  return e && (e->kind == "this" || (e->kind == "local" && e->name == "this"));
+}
+
+bool classifyStaticFieldTag(llvm::StringRef rawTy, bool &isScalarOut, uint16_t &fixedTagOut,
+                            uint16_t &nullishTagOut) {
+  llvm::StringRef t = rawTy.trim();
+  if (t.empty() || isDynamicTypeAot(t)) return false;
+  if (!mayHoldGcPtrTypeAot(t) && !isUnionType(t) && !mayBeNullishAot(t)) {
+    uint16_t dt = defaultTagForType(t);
+    if (dt == TAG_I32 || dt == TAG_U32 || dt == TAG_I64 || dt == TAG_U64 ||
+        dt == TAG_F32 || dt == TAG_F64 || dt == TAG_BOOL) {
+      isScalarOut = true;
+      fixedTagOut = dt;
+      nullishTagOut = TAG_UNDEF;
+      return true;
+    }
+    return false;
+  }
+  bool sawManaged = false;
+  uint16_t mTag = 0;
+  bool sawNull = false;
+  bool sawUndef = false;
+  for (auto arm : splitUnionArmsAot(t)) {
+    arm = arm.trim();
+    if (arm.empty() || isDynamicTypeAot(arm)) return false;
+    if (arm == "null") { sawNull = true; continue; }
+    if (arm == "undefined" || arm == "void") { sawUndef = true; continue; }
+    uint16_t dt = defaultTagForType(arm);
+    if (!((dt >= 5 && dt <= 9) || dt == 14 || dt == 15)) return false;
+    if (!sawManaged) {
+      sawManaged = true;
+      mTag = dt;
+    } else if (mTag != dt) {
+      return false;
+    }
+  }
+  if (!sawManaged || (sawNull && sawUndef)) return false;
+  isScalarOut = false;
+  fixedTagOut = mTag;
+  nullishTagOut = sawUndef ? TAG_UNDEF : TAG_NULL;
+  return true;
+}
+
+} // namespace
+
+void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
+  compactClassLayouts.clear();
+  confirmedFieldTags.clear();
+  progHasSetDeleteOrClear = false;
+  progHasDynamicPropSet = false;
+
+  std::set<std::string> spreadTypes;
+  std::set<std::string> polymorphicPropNames;
+  std::set<std::string> interfaceImplTypes;
+  std::set<std::string> cAbiTypes;
+
+  for (const auto &td : prog.types) {
+    if (td.kind == "interface") {
+      for (const auto &implId : td.implementingClasses) interfaceImplTypes.insert(implId);
+    }
+  }
+  auto markCAbiType = [&](llvm::StringRef ty) {
+    for (auto arm : splitUnionArmsAot(stripNullish(ty.str()))) {
+      arm = arm.trim();
+      if (!arm.empty()) cAbiTypes.insert(arm.str());
+    }
+  };
+  for (const auto &[_, targetId] : prog.exports) {
+    if (const auto *ef = prog.findFunction(targetId)) {
+      markCAbiType(ef->returnType);
+      for (const auto &pm : ef->params) markCAbiType(pm.type);
+    }
+  }
+
+  std::function<void(const HirExpr *)> scanExpr = [&](const HirExpr *e) {
+    if (!e) return;
+    if (e->kind == "set_op" && (e->op == "delete" || e->op == "clear")) {
+      progHasSetDeleteOrClear = true;
+    }
+    if (e->kind == "call" && llvm::StringRef(e->target).starts_with("extern:")) {
+      markCAbiType(e->type);
+      for (const auto &a : e->args) if (a) markCAbiType(a->type);
+    }
+    if (e->kind == "object_lit") {
+      for (const auto &p : e->props) {
+        if (p.spread && p.value) {
+          for (auto arm : splitUnionArmsAot(stripNullish(p.value->type))) {
+            spreadTypes.insert(arm.trim().str());
+          }
+        }
+      }
+    }
+    auto checkPropRecv = [&](llvm::StringRef propName, llvm::StringRef ownerTy, const HirExpr *recv, bool isWrite) {
+      std::string eff = !ownerTy.empty() ? stripNullish(ownerTy.str())
+                                         : (recv ? stripNullish(recv->type) : "");
+      if (eff.empty() || isDynamicTypeAot(eff) || isUnionType(eff)) {
+        if (!propName.empty()) polymorphicPropNames.insert(propName.str());
+        if (isWrite && (eff.empty() || isDynamicTypeAot(eff))) progHasDynamicPropSet = true;
+        return;
+      }
+      const auto *rtd = prog.findType(eff);
+      if (!rtd || rtd->kind == "interface" || !rtd->baseClass.empty() ||
+          subclassesByBase.count(rtd->id) != 0 || !rtd->implementingClasses.empty()) {
+        if (!propName.empty()) polymorphicPropNames.insert(propName.str());
+      }
+    };
+    if (e->kind == "prop_get" || e->kind == "opt_prop") {
+      checkPropRecv(e->name, e->ownerType, e->receiver.get(), false);
+    } else if (e->kind == "prop_set") {
+      checkPropRecv(e->name, e->ownerType, e->receiver.get(), true);
+    } else if (e->kind == "assign" && e->left && e->left->kind == "prop_get") {
+      checkPropRecv(e->left->name, e->left->ownerType, e->left->receiver.get(), true);
+    }
+    scanExpr(e->left.get());
+    scanExpr(e->right.get());
+    scanExpr(e->cond.get());
+    scanExpr(e->thenExpr.get());
+    scanExpr(e->elseExpr.get());
+    scanExpr(e->receiver.get());
+    for (const auto &a : e->args) scanExpr(a.get());
+    for (const auto &p : e->props) scanExpr(p.value.get());
+  };
+  std::function<void(const HirStmt &)> scanStmt = [&](const HirStmt &s) {
+    scanExpr(s.expr.get());
+    scanExpr(s.cond.get());
+    scanExpr(s.update.get());
+    if (s.init) scanStmt(*s.init);
+    for (const auto &st : s.thenStmts) scanStmt(st);
+    for (const auto &st : s.elseStmts) scanStmt(st);
+    for (const auto &st : s.body) scanStmt(st);
+    for (const auto &cs : s.cases) {
+      scanExpr(cs.test.get());
+      for (const auto &st : cs.body) scanStmt(st);
+    }
+    for (const auto &st : s.catchBody) scanStmt(st);
+    for (const auto &st : s.finallyBody) scanStmt(st);
+  };
+  for (const auto &fn : prog.functions) {
+    for (const auto &st : fn.body) scanStmt(st);
+  }
+
+  if (opts.optLevel < 2 || opts.aotProfile == AotProfile::DevHotreload || progHasDynamicPropSet) {
+    return;
+  }
+
+  const bool allowCompactLayout = (opts.aotProfile == AotProfile::ReleaseLto) &&
+                                  !isPartialEmit && !hasMixedTier && useLinuxX64FastIntrinsics();
+
+  for (const auto &td : prog.types) {
+    if (td.kind != "class" || td.numericTypeId <= 1 || td.fields.empty()) continue;
+    if (!td.baseClass.empty() || subclassesByBase.count(td.id) != 0 ||
+        !td.implementingClasses.empty() || interfaceImplTypes.count(td.id) != 0) {
+      continue;
+    }
+    const HirFunction *ctor = !td.constructorId.empty() ? prog.findFunction(td.constructorId) : nullptr;
+    if (!ctor) continue;
+
+    std::set<std::string> initFields;
+    for (const auto &st : ctor->body) {
+      if (st.kind == "expr" && st.expr) {
+        const HirExpr *ex = st.expr.get();
+        if (ex->kind == "prop_set" && (ex->op.empty() || ex->op == "=") &&
+            isThisReceiverExpr(ex->receiver.get()) && !exprRefsThis(ex->right.get())) {
+          initFields.insert(ex->name);
+          continue;
+        }
+        if (ex->kind == "assign" && (ex->op.empty() || ex->op == "=") &&
+            ex->left && ex->left->kind == "prop_get" &&
+            isThisReceiverExpr(ex->left->receiver.get()) && !exprRefsThis(ex->right.get())) {
+          initFields.insert(ex->left->name);
+          continue;
+        }
+      }
+      break;
+    }
+    bool allInit = true;
+    int32_t maxIdx = -1;
+    for (const auto &f : td.fields) {
+      if (f.index < 0 || !initFields.count(f.name)) {
+        allInit = false;
+        break;
+      }
+      if (f.index > maxIdx) maxIdx = f.index;
+    }
+    if (!allInit || maxIdx < 0 || maxIdx > 128) continue;
+
+    const size_t slotLen = static_cast<size_t>(maxIdx + 1);
+    CompactClassLayout layout;
+    layout.fieldToScalarSlot.assign(slotLen, -1);
+    layout.fieldToEdgeSlot.assign(slotLen, -1);
+    layout.fieldFixedTag.assign(slotLen, 0);
+    layout.fieldNullishTag.assign(slotLen, TAG_UNDEF);
+
+    bool allFieldsClassified = true;
+    bool anyPolyField = false;
+    std::vector<bool> seenIdx(slotLen, false);
+    for (const auto &f : td.fields) {
+      if (polymorphicPropNames.count(f.name)) anyPolyField = true;
+      bool isScalar = false;
+      uint16_t fixedTag = 0;
+      uint16_t nullishTag = TAG_UNDEF;
+      if (!classifyStaticFieldTag(f.type, isScalar, fixedTag, nullishTag)) {
+        allFieldsClassified = false;
+        continue;
+      }
+      seenIdx[static_cast<size_t>(f.index)] = true;
+      confirmedFieldTags[td.id][f.index] = {fixedTag, nullishTag};
+      layout.fieldFixedTag[static_cast<size_t>(f.index)] = fixedTag;
+      layout.fieldNullishTag[static_cast<size_t>(f.index)] = nullishTag;
+      if (isScalar) {
+        layout.fieldToScalarSlot[static_cast<size_t>(f.index)] = static_cast<int32_t>(layout.numScalars++);
+      } else {
+        layout.fieldToEdgeSlot[static_cast<size_t>(f.index)] = static_cast<int32_t>(layout.numEdges++);
+      }
+    }
+    for (size_t k = 0; k < slotLen; ++k) {
+      if (!seenIdx[k]) allFieldsClassified = false;
+    }
+    if (allowCompactLayout && allFieldsClassified && !anyPolyField &&
+        !spreadTypes.count(td.id) && !cAbiTypes.count(td.id)) {
+      compactClassLayouts[td.id] = std::move(layout);
+    }
+  }
+}
+
+const CompactClassLayout *MlirModuleBuilder::findCompactClassLayout(llvm::StringRef ownerType) const {
+  if (compactClassLayouts.empty()) return nullptr;
+  std::string clean = stripNullish(ownerType.trim().str());
+  if (clean.empty() || isUnionType(clean)) return nullptr;
+  auto it = compactClassLayouts.find(clean);
+  return (it != compactClassLayouts.end()) ? &it->second : nullptr;
+}
+
+bool MlirModuleBuilder::isPureScalarZeroEdgesType(const HirTypeDecl *td) const {
+  if (!td || progHasDynamicPropSet || td->numericTypeId <= 1 || td->fields.empty()) return false;
+  if (td->kind != "class" && td->kind != "value" && td->kind != "tuple") return false;
+  if (!td->baseClass.empty() || subclassesByBase.count(td->id) != 0 || !td->implementingClasses.empty()) {
+    return false;
+  }
+  for (const auto &f : td->fields) {
+    if (f.type.empty() || isDynamicTypeAot(f.type) || mayHoldGcPtrTypeAot(f.type)) return false;
+  }
+  return true;
+}
+
+bool MlirModuleBuilder::resolveConfirmedFieldStaticTags(llvm::StringRef ownerType, int32_t fieldIndex,
+                                                        llvm::StringRef fieldName,
+                                                        uint16_t &fixedTagOut,
+                                                        uint16_t &nullishTagOut) const {
+  if (confirmedFieldTags.empty() || fieldIndex < 0) return false;
+  std::string clean = stripNullish(ownerType.trim().str());
+  if (clean.empty() || isUnionType(clean)) return false;
+  const auto *td = prog.findType(clean);
+  if (!td) return false;
+  if (!fieldName.empty()) {
+    bool matchName = false;
+    for (const auto &f : td->fields) {
+      if (f.index == fieldIndex && f.name == fieldName) { matchName = true; break; }
+    }
+    if (!matchName) return false;
+  }
+  auto tit = confirmedFieldTags.find(clean);
+  if (tit == confirmedFieldTags.end()) return false;
+  auto fit = tit->second.find(fieldIndex);
+  if (fit == tit->second.end()) return false;
+  fixedTagOut = fit->second.first;
+  nullishTagOut = fit->second.second;
+  return true;
+}
+
+void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
+                                         llvm::StringRef ownerType, llvm::StringRef fieldName,
+                                         llvm::StringRef valType, BoxedVal v) {
+  if (fieldIndex < 0 && !fieldName.empty()) {
+    if (const auto *td = mb.prog.findType(stripNullish(ownerType.trim().str()))) {
+      for (const auto &f : td->fields) {
+        if (f.name == fieldName && f.index >= 0) { fieldIndex = f.index; break; }
+      }
+    }
+  }
+  if (const auto *cl = mb.findCompactClassLayout(ownerType)) {
+    if (fieldIndex >= 0 && static_cast<size_t>(fieldIndex) < cl->fieldToScalarSlot.size()) {
+      int32_t sSlot = cl->fieldToScalarSlot[static_cast<size_t>(fieldIndex)];
+      if (sSlot >= 0) {
+        mb.callVoid("__tsfg_rt_obj_set_scalar_direct", {objPtr, mb.cI32(sSlot), v.pay});
+        return;
+      }
+      int32_t eSlot = cl->fieldToEdgeSlot[static_cast<size_t>(fieldIndex)];
+      if (eSlot >= 0) {
+        auto isRef = mb.isGcPtrTag(v.tag);
+        auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
+        int32_t edgeByteOff = 112 + 8 * static_cast<int32_t>(cl->numScalars) + 8 * eSlot;
+        mb.callVoid("__tsfg_rt_obj_set_ref_direct",
+                    {engArg, objPtr, mb.cI32(eSlot), mb.cI32(edgeByteOff), child});
+        return;
+      }
+    }
+  }
+  int32_t exactTotalFields = -1;
+  const bool directFast = mb.useLinuxX64FastIntrinsics() &&
+                          mb.isConfirmedValidFieldSlot(ownerType, fieldIndex, fieldName, exactTotalFields);
+  auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, v.tag);
+  if (directFast) {
+    mb.callVoid("__tsfg_rt_obj_set_scalar_direct", {objPtr, mb.cI32(1 + 2 * fieldIndex), t64});
+    mb.callVoid("__tsfg_rt_obj_set_scalar_direct", {objPtr, mb.cI32(1 + 2 * fieldIndex + 1), v.pay});
+  } else {
+    mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * fieldIndex), t64});
+    mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * fieldIndex + 1), v.pay});
+  }
+  if ((valType.empty() || !mayHoldGcPtrTypeAot(valType)) &&
+      mb.isConfirmedNonGcField(ownerType, fieldIndex, fieldName)) {
+    return;
+  }
+  auto isRef = mb.isGcPtrTag(v.tag);
+  auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
+  if (directFast && exactTotalFields > 0) {
+    int32_t edgeByteOff = 120 + 16 * exactTotalFields + 8 * fieldIndex;
+    mb.callVoid("__tsfg_rt_obj_set_ref_direct",
+                {engArg, objPtr, mb.cI32(fieldIndex), mb.cI32(edgeByteOff), child});
+  } else {
+    mb.callVoid("tsfg_rt_obj_set_ref", {engArg, objPtr, mb.cI32(fieldIndex), child});
+  }
+}
+
 BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm::StringRef ownerType,
                                     llvm::StringRef fieldName, llvm::StringRef resType) {
+  if (fieldIndex < 0 && !fieldName.empty()) {
+    std::string cleanOw = stripNullish(ownerType.trim().str());
+    if (!cleanOw.empty() && !isUnionType(cleanOw)) {
+      if (const auto *td = mb.prog.findType(cleanOw)) {
+        if (td->baseClass.empty() && mb.subclassesByBase.count(td->id) == 0 && td->implementingClasses.empty()) {
+          for (const auto &f : td->fields) {
+            if (f.name == fieldName && f.index >= 0) { fieldIndex = f.index; break; }
+          }
+        }
+      }
+    }
+  }
+  if (const auto *cl = mb.findCompactClassLayout(ownerType)) {
+    if (fieldIndex >= 0 && static_cast<size_t>(fieldIndex) < cl->fieldToScalarSlot.size()) {
+      int32_t sSlot = cl->fieldToScalarSlot[static_cast<size_t>(fieldIndex)];
+      if (sSlot >= 0) {
+        auto pay = mb.callRet("__tsfg_rt_obj_get_scalar_direct", mb.i64Ty, {objPtr, mb.cI32(sSlot)});
+        return {mb.cI16(cl->fieldFixedTag[static_cast<size_t>(fieldIndex)]), pay};
+      }
+      int32_t eSlot = cl->fieldToEdgeSlot[static_cast<size_t>(fieldIndex)];
+      if (eSlot >= 0) {
+        int32_t edgeByteOff = 112 + 8 * static_cast<int32_t>(cl->numScalars) + 8 * eSlot;
+        auto refPtr = mb.callRet("__tsfg_rt_obj_get_ref_direct", mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
+        auto pPay = mb.ptrToPay(refPtr);
+        auto nonNull = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, pPay, mb.cI64(0));
+        auto tag = mlir::arith::SelectOp::create(
+            mb.b, loc(), nonNull,
+            mb.cI16(cl->fieldFixedTag[static_cast<size_t>(fieldIndex)]),
+            mb.cI16(cl->fieldNullishTag[static_cast<size_t>(fieldIndex)]));
+        return {tag, pPay};
+      }
+    }
+  }
+  const bool confirmedNonGc = !mayHoldGcPtrTypeAot(resType) &&
+                              mb.isConfirmedNonGcField(ownerType, fieldIndex, fieldName);
+  const bool confirmedRefOnly = !confirmedNonGc &&
+                                mb.isConfirmedManagedRefField(ownerType, fieldIndex, fieldName);
+  int32_t exactTotalFields = -1;
+  const bool directFast = mb.useLinuxX64FastIntrinsics() && fieldIndex >= 0 &&
+                          mb.isConfirmedValidFieldSlot(ownerType, fieldIndex, fieldName, exactTotalFields);
   auto loadAt = [&](int32_t idx) -> BoxedVal {
-    auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx)});
-    auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx + 1)});
+    const bool useDirect = directFast && (idx == fieldIndex);
+    const char *getScalarSym = useDirect ? "__tsfg_rt_obj_get_scalar_direct" : "tsfg_rt_obj_get_scalar";
+    auto loadEdge = [&]() -> mlir::Value {
+      if (useDirect && exactTotalFields > 0) {
+        int32_t edgeByteOff = 120 + 16 * exactTotalFields + 8 * idx;
+        return mb.callRet("__tsfg_rt_obj_get_ref_direct", mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
+      }
+      return mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(idx)});
+    };
+    uint16_t staticFixedTag = 0;
+    uint16_t staticNullishTag = TAG_UNDEF;
+    const bool hasStaticTags = (idx == fieldIndex) &&
+        mb.resolveConfirmedFieldStaticTags(ownerType, idx, fieldName, staticFixedTag, staticNullishTag);
+    if (confirmedNonGc && idx == fieldIndex) {
+      auto pay = mb.callRet(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx + 1)});
+      if (hasStaticTags) {
+        return {mb.cI16(staticFixedTag), pay};
+      }
+      auto t64 = mb.callRet(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx)});
+      auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
+      return {tag, pay};
+    }
+    if (confirmedRefOnly && idx == fieldIndex) {
+      auto refPtr = loadEdge();
+      auto pPay = mb.ptrToPay(refPtr);
+      if (hasStaticTags) {
+        auto nonNull = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, pPay, mb.cI64(0));
+        auto tag = mlir::arith::SelectOp::create(mb.b, loc(), nonNull, mb.cI16(staticFixedTag), mb.cI16(staticNullishTag));
+        return {tag, pPay};
+      }
+      auto t64 = mb.callRet(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx)});
+      auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
+      return {tag, pPay};
+    }
+    auto t64 = mb.callRet(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx)});
+    auto pay = mb.callRet(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx + 1)});
     auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
     auto isRef = mb.isGcPtrTag(tag);
-    auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(idx)});
+    auto refPtr = loadEdge();
     auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
     return {tag, finalPay};
   };

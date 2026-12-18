@@ -96,6 +96,8 @@ pub const ModuleGlobalTable = struct {
     blocks: std.AutoHashMapUnmanaged(u32, *ModuleGlobalBlock) = .empty,
     next_block_idx: u32 = VM_BLOCK_IDX_MIN,
     gc_hook_attached: bool = false,
+    cached_idx: u32 = 0,
+    cached_blk: ?*ModuleGlobalBlock = null,
 
     pub fn init(allocator: std.mem.Allocator) !ModuleGlobalTable {
         var table = ModuleGlobalTable{
@@ -131,15 +133,22 @@ pub const ModuleGlobalTable = struct {
         }
         self.blocks.deinit(self.allocator);
         self.blocks = .empty;
+        self.cached_blk = null;
     }
 
     pub fn defaultBlock(self: *ModuleGlobalTable) *ModuleGlobalBlock {
         return self.blocks.get(0).?;
     }
 
-    pub fn blockByIndex(self: *const ModuleGlobalTable, block_idx: u32) ?*ModuleGlobalBlock {
+    pub inline fn blockByIndex(self: *const ModuleGlobalTable, block_idx: u32) ?*ModuleGlobalBlock {
+        if (self.cached_blk) |cb| {
+            if (self.cached_idx == block_idx and cb.active) return cb;
+        }
         const blk = self.blocks.get(block_idx) orelse return null;
         if (!blk.active) return null;
+        const mut_self: *ModuleGlobalTable = @constCast(self);
+        mut_self.cached_idx = block_idx;
+        mut_self.cached_blk = blk;
         return blk;
     }
 
@@ -289,6 +298,10 @@ pub const ModuleGlobalTable = struct {
         if (blk.refcount > 1) {
             blk.refcount -= 1;
             return;
+        }
+        if (self.cached_blk == blk or self.cached_idx == block_idx) {
+            self.cached_blk = null;
+            self.cached_idx = 0;
         }
         _ = self.blocks.remove(block_idx);
         blk.deinit(self.allocator);

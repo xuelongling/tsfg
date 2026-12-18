@@ -65,6 +65,16 @@ inline fn evalCmpRegs(kind: CmpKind, frame: RegFrame, a: u16, b: u16) bool {
         .le_u32 => frame.readU32(a) <= frame.readU32(b),
         .gt_u32 => frame.readU32(a) > frame.readU32(b),
         .ge_u32 => frame.readU32(a) >= frame.readU32(b),
+        .lt_f64 => frame.readF64(a) < frame.readF64(b),
+        .le_f64 => frame.readF64(a) <= frame.readF64(b),
+        .gt_f64 => frame.readF64(a) > frame.readF64(b),
+        .ge_f64 => frame.readF64(a) >= frame.readF64(b),
+        .lt_f32 => frame.readF32(a) < frame.readF32(b),
+        .le_f32 => frame.readF32(a) <= frame.readF32(b),
+        .gt_f32 => frame.readF32(a) > frame.readF32(b),
+        .ge_f32 => frame.readF32(a) >= frame.readF32(b),
+        .eq_strict => dispatch_fast.helpersForSuper.evalStrictEqRegs(frame.scalars, frame.refs, frame.tags, a, b, false),
+        .ne_strict => dispatch_fast.helpersForSuper.evalStrictEqRegs(frame.scalars, frame.refs, frame.tags, a, b, true),
     };
 }
 
@@ -110,14 +120,17 @@ inline fn loadArrayOrSpanElem(
 }
 
 inline fn loadFieldVal(obj: *gc_mod.GcObject, fidx: usize) TypedVal {
-    if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
+    if (1 + 2 * fidx + 1 >= obj.scalars.len) {
         return TypedVal.undef();
     }
     const raw_tag: u8 = @truncate(obj.scalars[1 + 2 * fidx]);
     const tag: ValTag = std.enums.fromInt(ValTag, raw_tag) orelse .@"undefined";
     const payload = obj.scalars[1 + 2 * fidx + 1];
     if (tag.isManagedRef()) {
-        return if (obj.edges[fidx]) |child| TypedVal.fromManaged(tag, child) else TypedVal.nullVal();
+        if (fidx < obj.edges.len) {
+            return if (obj.edges[fidx]) |child| TypedVal.fromManaged(tag, child) else TypedVal.nullVal();
+        }
+        return TypedVal.nullVal();
     }
     return .{ .tag = tag, .payload = payload };
 }
@@ -147,10 +160,68 @@ pub fn execSuperOp(
             frame.writeI32(ins.dst, res);
             return .next;
         },
+        .super_arith2 => {
+            const ak0: ArithKind = @enumFromInt(@as(u8, @truncate(ins.extra & 0xF)));
+            const ak1: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 4) & 0xF)));
+            const lhs_is_t0 = ((ins.extra >> 8) & 1) != 0;
+            const both_t0 = ((ins.extra >> 9) & 1) != 0;
+            const v0 = evalArithVal(ak0, frame.toTypedVal(ins.a), frame.toTypedVal(ins.b));
+            const res = if (both_t0)
+                evalArithVal(ak1, v0, v0)
+            else blk: {
+                const vz = frame.toTypedVal(@intCast(ins.imm32));
+                break :blk if (lhs_is_t0) evalArithVal(ak1, v0, vz) else evalArithVal(ak1, vz, v0);
+            };
+            frame.fromTypedVal(ins.dst, res);
+            return .next;
+        },
         .super_local_arith_mov => {
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate(ins.extra)));
             writeArithRegs(frame, ak, ins.dst, ins.a, ins.b);
             return .next;
+        },
+        .super_br_if_eq_imm => {
+            const eq = if ((ins.extra & 1) != 0)
+                (frame.readTag(ins.a) == .@"null")
+            else
+                (frame.readTag(ins.a) == .i32 and frame.readI32(ins.a) == @as(i32, @as(i16, @bitCast(ins.b))));
+            const take = if ((ins.extra & 2) != 0) !eq else eq;
+            return .{ .jump = if (take) @intCast(ins.imm32) else cur_pc + 1 };
+        },
+        .super_for_inc_imm_backedge => {
+            const step_i32: i32 = @as(i16, @bitCast(ins.b));
+            const is_u32 = ((ins.extra >> 30) & 1) != 0;
+            const has_fuel = ((ins.extra >> 15) & 1) != 0;
+            const is_le = ((ins.extra >> 14) & 1) != 0;
+            const exit_pc: usize = (ins.extra >> 16) & 0x3FFF;
+            if (is_u32) {
+                const step_u32: u32 = @intCast(step_i32);
+                frame.writeU32(ins.dst, frame.readU32(ins.dst) +% step_u32);
+            } else {
+                frame.writeI32(ins.dst, frame.readI32(ins.dst) +% step_i32);
+            }
+            if (has_fuel and self.limits.enable_fuel_metering) {
+                if (self.fuel == 0) {
+                    const hdr_orig_pc: usize = ins.extra & 0x3FFF;
+                    const trap_cost = func.predecoded.cold.trapPhysCostAt(cur_pc, ins.phys_cost);
+                    self.trapAtOrigPc(tctx, hdr_orig_pc, trap_cost, "r01-t-fuel", "r01-fuel");
+                    return .{ .ret = TypedVal.undef() };
+                }
+                self.fuel -= 1;
+                self.fuel_consumed += 1;
+                self.rt.total_fuel_consumed +|= 1;
+            }
+            const is_gt = ((ins.extra >> 31) & 1) != 0;
+            const cont = if (is_u32) blk: {
+                const cur_u = frame.readU32(ins.dst);
+                const bnd_u: u32 = ins.a;
+                break :blk if (is_gt) (if (is_le) cur_u >= bnd_u else cur_u > bnd_u) else (if (is_le) cur_u <= bnd_u else cur_u < bnd_u);
+            } else blk: {
+                const cur_i = frame.readI32(ins.dst);
+                const bnd_i: i32 = @as(i16, @bitCast(ins.a));
+                break :blk if (is_gt) (if (is_le) cur_i >= bnd_i else cur_i > bnd_i) else (if (is_le) cur_i <= bnd_i else cur_i < bnd_i);
+            };
+            return .{ .jump = if (cont) @intCast(ins.imm32) else exit_pc };
         },
         .super_br_if_lt_i32 => {
             const cond = frame.readI32(ins.a) < frame.readI32(ins.b);
@@ -221,10 +292,17 @@ pub fn execSuperOp(
                 self.rt.total_fuel_consumed +|= 1;
             }
 
+            const is_gt = ((ins.extra >> 31) & 1) != 0;
             const cont = if (is_u32)
-                (if (is_le) frame.readU32(ins.dst) <= frame.readU32(ins.a) else frame.readU32(ins.dst) < frame.readU32(ins.a))
+                (if (is_gt)
+                    (if (is_le) frame.readU32(ins.dst) >= frame.readU32(ins.a) else frame.readU32(ins.dst) > frame.readU32(ins.a))
+                else
+                    (if (is_le) frame.readU32(ins.dst) <= frame.readU32(ins.a) else frame.readU32(ins.dst) < frame.readU32(ins.a)))
             else
-                (if (is_le) frame.readI32(ins.dst) <= frame.readI32(ins.a) else frame.readI32(ins.dst) < frame.readI32(ins.a));
+                (if (is_gt)
+                    (if (is_le) frame.readI32(ins.dst) >= frame.readI32(ins.a) else frame.readI32(ins.dst) > frame.readI32(ins.a))
+                else
+                    (if (is_le) frame.readI32(ins.dst) <= frame.readI32(ins.a) else frame.readI32(ins.dst) < frame.readI32(ins.a)));
             return .{ .jump = if (cont) @intCast(ins.imm32) else exit_pc };
         },
         .super_span_get_const => {
@@ -255,7 +333,8 @@ pub fn execSuperOp(
             const fval = loadFieldVal(obj, fidx_u16);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 8) & 0xFF)));
             const lhs_is_field = ((ins.extra >> 16) & 1) != 0;
-            const other = frame.toTypedVal(ins.b);
+            const has_imm = ((ins.extra >> 24) & 1) != 0;
+            const other = if (has_imm) TypedVal.fromI32(@as(i16, @bitCast(ins.b))) else frame.toTypedVal(ins.b);
             const res = if (lhs_is_field) evalArithVal(ak, fval, other) else evalArithVal(ak, other, fval);
             frame.fromTypedVal(ins.dst, res);
             return .next;
@@ -269,17 +348,21 @@ pub fn execSuperOp(
             const fidx: usize = fidx_u16;
             const old_val = loadFieldVal(obj, fidx);
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate((ins.extra >> 16) & 0xFF)));
-            const new_val = evalArithVal(ak, old_val, frame.toTypedVal(ins.b));
+            const has_imm = ((ins.extra >> 24) & 1) != 0;
+            const rhs_val = if (has_imm) TypedVal.fromI32(@as(i16, @bitCast(ins.b))) else frame.toTypedVal(ins.b);
+            const new_val = evalArithVal(ak, old_val, rhs_val);
             if (ins.dst != 0xFFFF) frame.fromTypedVal(ins.dst, new_val);
-            if (fidx >= obj.edges.len or 1 + 2 * fidx + 1 >= obj.scalars.len) {
-                self.trapAt(tctx, 2, 3, "r01-t-bounds", "r01-references");
+            const fs_sub: usize = if (has_imm) 3 else 2;
+            const fs_cost: u64 = if (has_imm) 4 else 3;
+            if (1 + 2 * fidx + 1 >= obj.scalars.len) {
+                self.trapAt(tctx, fs_sub, fs_cost, "r01-t-bounds", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             }
             obj.scalars[1 + 2 * fidx] = @intFromEnum(new_val.tag);
             obj.scalars[1 + 2 * fidx + 1] = new_val.payload;
-            if (obj.edges[fidx] != null) {
+            if (fidx < obj.edges.len and obj.edges[fidx] != null) {
                 self.rt.gc.writeEdge(obj, fidx, null) catch {
-                    self.abortAt(tctx, 2, 3, "r05-execution-abort-oom");
+                    self.abortAt(tctx, fs_sub, fs_cost, "r05-execution-abort-oom");
                     return .{ .ret = TypedVal.undef() };
                 };
             }

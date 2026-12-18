@@ -187,21 +187,17 @@ BoxedVal FnLowerer::lowerObjectLitExpr(const HirExpr *e) {
       if (static_cast<uint32_t>(f.index + 1) > nFields) nFields = static_cast<uint32_t>(f.index + 1);
     }
   }
+  const uint32_t nEdges = mb.isPureScalarZeroEdgesType(td) ? 0u : nFields;
   LocalSlot objSlot;
   {
     auto p0 = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
                          {engArg, mb.cI64(static_cast<int64_t>(taggedTid)),
-                          mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
+                          mb.cI32(1 + 2 * nFields), mb.cI32(nEdges)});
     objSlot = rootVal({mb.cI16(TAG_REF), mb.ptrToPay(p0)}, e->type);
   }
-  auto storeObjField = [&](int32_t fIdx, BoxedVal fv) {
+  auto storeObjField = [&](int32_t fIdx, llvm::StringRef fName, llvm::StringRef fTy, BoxedVal fv) {
     auto p = mb.payToPtr(loadSlot(objSlot).pay);
-    auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, fv.tag);
-    mb.callVoid("tsfg_rt_obj_set_scalar", {p, mb.cI32(1 + 2 * fIdx), t64});
-    mb.callVoid("tsfg_rt_obj_set_scalar", {p, mb.cI32(1 + 2 * fIdx + 1), fv.pay});
-    auto isRef = mb.isGcPtrTag(fv.tag);
-    auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(fv.pay), mb.cNullPtr());
-    mb.callVoid("tsfg_rt_obj_set_ref", {engArg, p, mb.cI32(fIdx), child});
+    emitOptimizedObjFieldSet(p, fIdx, e->type, fName, fTy, fv);
   };
   auto copyFieldsFromDecl = [&](const LocalSlot &srcSlot, const HirTypeDecl *srcTd) {
     if (!srcTd || !td) return;
@@ -227,7 +223,7 @@ BoxedVal FnLowerer::lowerObjectLitExpr(const HirExpr *e) {
         fv = {tag, finalPay};
       }
       fv = emitObjCloneIfValue(fv, sf.type, nullptr);
-      storeObjField(dstIdx, fv);
+      storeObjField(dstIdx, sf.name, sf.type, fv);
     }
   };
   for (size_t i = 0; i < e->props.size(); ++i) {
@@ -295,40 +291,68 @@ BoxedVal FnLowerer::lowerObjectLitExpr(const HirExpr *e) {
     }
     BoxedVal pv = lowerExpr(e->props[i].value.get());
     if (!fieldTy.empty()) pv = emitObjCloneIfValue(pv, fieldTy, e->props[i].value.get());
-    storeObjField(fIdx, pv);
+    storeObjField(fIdx, e->props[i].key, fieldTy, pv);
   }
   return loadSlot(objSlot);
 }
 
 BoxedVal FnLowerer::lowerNewExpr(const HirExpr *e) {
-  const auto *td = mb.prog.findType(e->ownerType.empty() ? e->type : e->ownerType);
+  const std::string typeName = e->ownerType.empty() ? e->type : e->ownerType;
+  const auto *td = mb.prog.findType(typeName);
   const uint64_t rawTid = static_cast<uint64_t>(td ? td->numericTypeId : 1);
   const uint64_t taggedTid = isValueBoxTypeDecl(td, /*defaultValueBoxWhenMissing=*/false)
                                  ? (rawTid | kValueBoxTypeIdFlag)
                                  : rawTid;
   uint32_t nFields = td ? static_cast<uint32_t>(std::max<size_t>(td->fields.size(), 1)) : 1;
-  std::string ctorId = e->target.empty() && td ? td->constructorId : e->target;
-  BoxedVal obj;
-  LocalSlot objSlot;
-  {
-    auto p = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
-                        {engArg, mb.cI64(static_cast<int64_t>(taggedTid)),
-                         mb.cI32(1 + 2 * nFields), mb.cI32(nFields)});
-    obj = {mb.cI16(TAG_REF), mb.ptrToPay(p)};
-    objSlot = rootVal(obj);
-  }
-  auto fit = mb.fnIdxById.find(ctorId);
-  if (fit != mb.fnIdxById.end()) {
-    std::vector<BoxedVal> cargs;
-    {
-      std::vector<LocalSlot> argSlots;
-      for (const auto &a : e->args) argSlots.push_back(rootVal(lowerExpr(a.get())));
-      cargs.push_back(loadSlot(objSlot));
-      for (const auto &s : argSlots) cargs.push_back(loadSlot(s));
+  if (td) {
+    for (const auto &f : td->fields) {
+      if (static_cast<uint32_t>(f.index + 1) > nFields) nFields = static_cast<uint32_t>(f.index + 1);
     }
-    emitCallToFunction(fit->second, ctorId, nullptr, cargs, true);
   }
-  return loadSlot(objSlot);
+  const auto *cl = mb.findCompactClassLayout(typeName);
+  const uint32_t nScalars = cl ? cl->numScalars : (1u + 2u * nFields);
+  const uint32_t nEdges = cl ? cl->numEdges : (mb.isPureScalarZeroEdgesType(td) ? 0u : nFields);
+  std::string ctorId = e->target.empty() && td ? td->constructorId : e->target;
+  auto fit = mb.fnIdxById.find(ctorId);
+
+  struct EvalArg { bool rooted; LocalSlot slot; BoxedVal val; };
+  std::vector<EvalArg> evals;
+  if (fit != mb.fnIdxById.end()) {
+    evals.reserve(e->args.size());
+    for (const auto &a : e->args) {
+      std::string aTy = a ? a->type : "";
+      BoxedVal av = lowerExpr(a.get());
+      if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+      const bool isNullLit = a && (a->kind == "null" || a->kind == "undef");
+      if (!isNullLit && mayHoldGcPtrTypeAot(aTy)) {
+        evals.push_back({true, rootVal(av, aTy), {}});
+      } else {
+        evals.push_back({false, {}, av});
+      }
+    }
+  }
+
+  auto p = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
+                      {engArg, mb.cI64(static_cast<int64_t>(taggedTid)),
+                       mb.cI32(nScalars), mb.cI32(nEdges)});
+  BoxedVal obj{mb.cI16(TAG_REF), mb.ptrToPay(p)};
+  if (fit == mb.fnIdxById.end()) {
+    return obj;
+  }
+  const bool ctorNoGc = !mb.opts.useHotCalls && mb.shouldEmitFn(fit->second) &&
+                        !mb.hasPatchRedirectSlot(fit->second) && mb.isNoGcTriggerFn(fit->second);
+  LocalSlot objSlot;
+  if (!ctorNoGc) {
+    objSlot = rootVal(obj, typeName);
+  }
+  std::vector<BoxedVal> cargs;
+  cargs.reserve(1 + evals.size());
+  cargs.push_back(ctorNoGc ? obj : loadSlot(objSlot));
+  for (const auto &ea : evals) {
+    cargs.push_back(ea.rooted ? loadSlot(ea.slot) : ea.val);
+  }
+  emitCallToFunction(fit->second, ctorId, nullptr, cargs, true);
+  return ctorNoGc ? obj : loadSlot(objSlot);
 }
 
 } // namespace aot

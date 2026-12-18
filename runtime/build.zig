@@ -18,9 +18,14 @@ pub fn build(b: *std.Build) void {
             .cpu_model = .{ .explicit = &std.Target.x86.cpu.x86_64_v2 },
         },
     });
-    const optimize = b.standardOptimizeOption(.{
-        .preferred_optimize_mode = .ReleaseSafe,
-    });
+    const release_opt = b.option(bool, "release", "optimize for end users");
+    const optimize: std.builtin.OptimizeMode = switch (b.release_mode) {
+        .fast => .ReleaseFast,
+        .safe => .ReleaseSafe,
+        .small => .ReleaseSmall,
+        .any => .ReleaseSafe,
+        .off => if (release_opt orelse false) .ReleaseSafe else .Debug,
+    };
     const flat = b.option(
         bool,
         "flat",

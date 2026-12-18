@@ -825,6 +825,7 @@ struct BinHirDecoder {
             !readSpan(rec.span_id, hf.span)) {
           return false;
         }
+        promoteLeadingFastMathSentinel(hf);
         out.functions.push_back(std::move(hf));
       }
     }

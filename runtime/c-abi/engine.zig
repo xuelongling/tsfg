@@ -121,6 +121,7 @@ pub const AotExecState = struct {
     last_trap_frames: [TSFG_MAX_TRAP_FRAMES]StoredTrapFrame = [_]StoredTrapFrame{.{}} ** TSFG_MAX_TRAP_FRAMES,
     active_fn_buf: [128]u8 = [_]u8{0} ** 128,
     active_fn_len: usize = 0,
+    active_fn_slice: []const u8 = "",
     hook_attached: bool = false,
 
     pub fn deinit(self: *AotExecState, allocator: std.mem.Allocator) void {
@@ -128,7 +129,8 @@ pub const AotExecState = struct {
         _ = allocator;
     }
 
-    pub fn clearLastTrapInfo(self: *AotExecState) void {
+    pub inline fn clearLastTrapInfo(self: *AotExecState) void {
+        if (!self.has_last_trap and self.last_trap_code == TRAP_NONE and self.last_trap_frame_count == 0) return;
         self.has_last_trap = false;
         self.last_trap_code = TRAP_NONE;
         self.last_trap_pc = 0;
@@ -213,7 +215,8 @@ pub const AotExecState = struct {
         if (self.trap_code == TRAP_NONE and code != TRAP_NONE) {
             self.trap_code = code;
             if (!self.has_last_trap) {
-                self.recordTrapInfo(code, 0, 0, 0, self.active_fn_buf[0..self.active_fn_len]);
+                const fn_name = if (self.active_fn_slice.len > 0) self.active_fn_slice else self.active_fn_buf[0..self.active_fn_len];
+                self.recordTrapInfo(code, 0, 0, 0, fn_name);
             }
             if (comptime platform.IS_WASM) {
                 const msg = std.mem.sliceTo(&self.last_trap_msg_buf, 0);
@@ -242,7 +245,44 @@ pub const RetiredBytecodePair = struct {
 /// Unified in-process tsfg Engine owning GC/Runtime, Hot-Reload FunctionCells,
 /// AOT Execution Context, Dynamic ECS World, Work-Stealing JobSystem, optional Vulkan GPU Device,
 /// and QPC Profiler.
+pub const FastAotHeader = extern struct {
+    fuel_ptr: ?*u64 = null,
+    total_fuel_ptr: ?*u64 = null,
+    trap_code_ptr: ?*i32 = null,
+    has_exc_ptr: ?*bool = null,
+    arena_buf_ptr: ?*[*]align(16) u8 = null,
+    arena_buf_len_ptr: ?*usize = null,
+    arena_slots_ptr: ?*[*]core_rt.values.ScratchSlotMeta = null,
+    arena_slot_count_ptr: ?*u32 = null,
+    c_shadow_top_ptr: ?*?*gc.CAotShadowFrame = null,
+    major_marking_ptr: ?*bool = null,
+    gc_stress_ptr: ?*bool = null,
+    young_bytes_ptr: ?*usize = null,
+    young_thr_ptr: ?*usize = null,
+    young_len_ptr: ?*usize = null,
+    young_obj_thr_ptr: ?*usize = null,
+    cur_depth_ptr: ?*u32 = null,
+    // Tier-4 inline Nursery bump-pointer alloc & ByteCursor fast-path pointers (offsets 128..255)
+    nursery_base_ptr: ?*?[*]align(16) u8 = null,
+    nursery_cursor_ptr: ?*usize = null,
+    nursery_cap_ptr: ?*usize = null,
+    gc_next_id_ptr: ?*u64 = null,
+    young_objs_ptr_ptr: ?*[*]*gc.GcObject = null,
+    young_objs_cap_ptr: ?*usize = null,
+    live_bytes_ptr: ?*usize = null,
+    young_count_ptr: ?*usize = null,
+    max_heap_bytes_ptr: ?*usize = null,
+    byte_cursors_ptr_ptr: ?*[*]core_rt.binary_codec.ByteCursorSlot = null,
+    byte_cursors_len_ptr: ?*usize = null,
+    rsv0: ?*anyopaque = null,
+    rsv1: ?*anyopaque = null,
+    rsv2: ?*anyopaque = null,
+    rsv3: ?*anyopaque = null,
+    rsv4: ?*anyopaque = null,
+};
+
 pub const TsfgEngine = struct {
+    fast_hdr: FastAotHeader align(128) = .{},
     allocator: std.mem.Allocator,
     base_allocator: std.mem.Allocator,
     base_host_allocator: ?*HostAllocator = null,
@@ -313,7 +353,40 @@ pub const TsfgEngine = struct {
         try eng.cross_tier.attachGcHooks(&eng.rt.gc);
         try eng.rt.gc.registerHandleHook(.{ .ctx = &eng.aot, .visit_fn = &AotExecState.visitRoots });
         eng.aot.hook_attached = true;
+        eng.refreshFastHeader();
         return eng;
+    }
+
+    pub fn refreshFastHeader(self: *TsfgEngine) void {
+        self.fast_hdr = .{
+            .fuel_ptr = &self.aot.fuel,
+            .total_fuel_ptr = &self.rt.total_fuel_consumed,
+            .trap_code_ptr = &self.aot.trap_code,
+            .has_exc_ptr = &self.aot.has_exc,
+            .arena_buf_ptr = &self.rt.arena.buf.ptr,
+            .arena_buf_len_ptr = &self.rt.arena.buf.len,
+            .arena_slots_ptr = &self.rt.arena.slots.ptr,
+            .arena_slot_count_ptr = &self.rt.arena.slot_count,
+            .c_shadow_top_ptr = &self.rt.gc.c_aot_shadow_top,
+            .major_marking_ptr = &self.rt.gc.major_marking_active,
+            .gc_stress_ptr = &self.rt.gc.gc_stress_mode,
+            .young_bytes_ptr = &self.rt.gc.young_bytes,
+            .young_thr_ptr = &self.rt.gc.young_gc_threshold,
+            .young_len_ptr = &self.rt.gc.young.items.len,
+            .young_obj_thr_ptr = &self.rt.gc.young_gc_object_threshold,
+            .cur_depth_ptr = &self.aot.cur_depth,
+            .nursery_base_ptr = &self.rt.gc.nursery.cur_base,
+            .nursery_cursor_ptr = &self.rt.gc.nursery.cursor,
+            .nursery_cap_ptr = &self.rt.gc.nursery.cap,
+            .gc_next_id_ptr = &self.rt.gc.next_id,
+            .young_objs_ptr_ptr = &self.rt.gc.young.items.ptr,
+            .young_objs_cap_ptr = &self.rt.gc.young.capacity,
+            .live_bytes_ptr = &self.rt.gc.stats.live_bytes,
+            .young_count_ptr = &self.rt.gc.stats.young_count,
+            .max_heap_bytes_ptr = &self.rt.gc.max_heap_bytes,
+            .byte_cursors_ptr_ptr = &self.rt.byte_cursors.slots.items.ptr,
+            .byte_cursors_len_ptr = &self.rt.byte_cursors.slots.items.len,
+        };
     }
 
     pub fn createWithHostAllocator(
@@ -820,13 +893,6 @@ pub fn callHostFn(handle: ?*anyopaque, name_ptr: ?[*]const u8, name_len: usize, 
     eng.aot.cur_depth += 1;
     defer eng.aot.cur_depth -= 1;
 
-    var rooted = RootedArgs{};
-    defer rooted.deinit(eng);
-    if (!rooted.prepareRaw(eng, args_ptr, argc)) {
-        eng.aot.setTrap(TRAP_OOM);
-        return TRAP_OOM;
-    }
-
     const prev_static_gblk = eng.aot.active_static_global_block_idx;
     const prev_static_cbase = eng.aot.active_static_cell_base;
     const prev_static_fcount = eng.aot.active_static_fn_count;
@@ -842,7 +908,21 @@ pub fn callHostFn(handle: ?*anyopaque, name_ptr: ?[*]const u8, name_len: usize, 
         eng.aot.active_static_mod_id = prev_static_mid;
     }
 
-    const status = fn_ptr(handle, null, rooted.ptr, argc, out_val);
+    var any_managed = false;
+    if (argc > 0) {
+        if (args_ptr) |ap| {
+            for (0..argc) |i| {
+                if (ap[i].isManaged()) {
+                    any_managed = true;
+                    break;
+                }
+            }
+        }
+    }
+    const status = if (!any_managed)
+        fn_ptr(handle, null, args_ptr, argc, out_val)
+    else
+        callHostFnManagedSlow(eng, handle, fn_ptr, args_ptr, argc, out_val);
     if (eng.aot.trap_code != TRAP_NONE) return eng.aot.trap_code;
     if (eng.aot.has_exc) return 1;
     if (status != 0) {
@@ -850,6 +930,23 @@ pub fn callHostFn(handle: ?*anyopaque, name_ptr: ?[*]const u8, name_len: usize, 
         return status;
     }
     return 0;
+}
+
+noinline fn callHostFnManagedSlow(
+    eng: *TsfgEngine,
+    handle: ?*anyopaque,
+    fn_ptr: TsfgHotNativeFn,
+    args_ptr: ?[*]const TsfgVal,
+    argc: u32,
+    out_val: ?*TsfgVal,
+) i32 {
+    var rooted = RootedArgs{};
+    defer rooted.deinit(eng);
+    if (!rooted.prepareRaw(eng, args_ptr, argc)) {
+        eng.aot.setTrap(TRAP_OOM);
+        return TRAP_OOM;
+    }
+    return fn_ptr(handle, null, rooted.ptr, argc, out_val);
 }
 
 pub fn activeVmDepth(eng: *TsfgEngine, current_vm: ?*vm.VmInstance) u32 {
@@ -882,6 +979,7 @@ pub const moduleRunInit = loader_abi.moduleRunInit;
 pub const moduleEvalI32 = loader_abi.moduleEvalI32;
 pub const moduleFindExport = loader_abi.moduleFindExport;
 pub const moduleCall = loader_abi.moduleCall;
+pub const moduleCallIdx = loader_abi.moduleCallIdx;
 pub const registerHotNative = loader_abi.registerHotNative;
 pub const registerDynamicHotFn = loader_abi.registerDynamicHotFn;
 pub const callHotLocal = loader_abi.callHotLocal;

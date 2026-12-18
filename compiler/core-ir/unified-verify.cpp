@@ -342,7 +342,7 @@ struct BorrowVerifier {
         std::string rec = unwrapLocalName(e->right->receiver.get());
         spanOwners[lhsName] = rootOwner(rec);
         varAliases.erase(lhsName);
-      } else if (e->right && isNonEscapingViewType(e->right->type)) {
+      } else if (e->right && (isSpanType(stripNullish(e->right->type)) || isByteViewType(stripNullish(e->right->type)))) {
         auto it = spanOwners.find(rhsLocal);
         spanOwners[lhsName] = (it != spanOwners.end()) ? it->second : "";
         varAliases.erase(lhsName);
@@ -381,7 +381,7 @@ struct BorrowVerifier {
           std::string rec = unwrapLocalName(s.expr->receiver.get());
           spanOwners[s.name] = rootOwner(rec);
           varAliases.erase(s.name);
-        } else if (isNonEscapingViewType(s.type)) {
+        } else if (isSpanType(stripNullish(s.type)) || isByteViewType(stripNullish(s.type))) {
           std::string owner;
           std::string rhsLocal = unwrapLocalName(s.expr.get());
           if (!rhsLocal.empty()) {

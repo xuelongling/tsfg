@@ -16,25 +16,24 @@ void FnLowerer::emitStoreToLValue(const HirExpr *lhs, BoxedVal v) {
     else if (auto it = mb.staticFieldGlobalSlot.find(lhs->target); it != mb.staticFieldGlobalSlot.end()) slot = it->second;
     emitGlobalSet(slot, v);
   } else if (lhs->kind == "prop_get") {
+    const bool recvNoGc = exprCannotTriggerGc(lhs->receiver.get());
     LocalSlot vSlot;
-    vSlot = rootVal(v);
+    if (!recvNoGc && mayHoldGcPtrTypeAot(lhs->type)) vSlot = rootVal(v, lhs->type);
     BoxedVal recv = lowerExpr(lhs->receiver.get());
     {
-      v = loadSlot(vSlot);
+      if (vSlot.payPtr) v = loadSlot(vSlot);
       mlir::Value objPtr = mb.payToPtr(recv.pay);
-      auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, v.tag);
-      mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * lhs->fieldIndex), t64});
-      mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * lhs->fieldIndex + 1), v.pay});
-      auto isRef = mb.isGcPtrTag(v.tag);
-      auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
-      mb.callVoid("tsfg_rt_obj_set_ref", {engArg, objPtr, mb.cI32(lhs->fieldIndex), child});
+      std::string recvBaseTy = lhs->receiver ? stripNullish(lhs->receiver->type) : "";
+      std::string ownerTy = !lhs->ownerType.empty() ? lhs->ownerType : recvBaseTy;
+      emitOptimizedObjFieldSet(objPtr, lhs->fieldIndex, ownerTy, lhs->name, lhs->type, v);
     }
   } else if (lhs->kind == "elem_get") {
     const HirExpr *idxExpr = !lhs->args.empty() ? lhs->args[0].get() : lhs->right.get();
-    if (const auto *elided = findElidedViewAccess(lhs->receiver.get(), idxExpr)) {
-      LocalSlot vSlot = rootVal(v);
-      BoxedVal idx = lowerExpr(idxExpr);
-      emitElidedSpanSet(*elided, mb.payToI32(idx.pay), loadSlot(vSlot), lhs->type);
+    int64_t elidedOff = 0;
+    if (const auto *elided = findElidedViewAccess(lhs->receiver.get(), idxExpr, elidedOff)) {
+      mlir::Value idx32 = (elidedOff < 0) ? mb.payToI32(lowerExpr(idxExpr).pay)
+                                          : emitElidedIndexI32(*elided, elidedOff);
+      if (!isTerminated()) emitElidedSpanSet(*elided, idx32, v, lhs->type);
       return;
     }
     LocalSlot vSlot, recvSlot;
@@ -47,14 +46,25 @@ void FnLowerer::emitStoreToLValue(const HirExpr *lhs, BoxedVal v) {
     {
       v = loadSlot(vSlot);
       recv = loadSlot(recvSlot);
-      if (lhs->receiver && isScratchSpanType(stripNullish(lhs->receiver->type))) {
-        lowerScratchSpanSet(*this, recv, idx, v);
+      std::string recvBaseTy = lhs->receiver ? stripNullish(lhs->receiver->type) : "";
+      std::string idxTy = idxExpr ? idxExpr->type : "";
+      if (isScratchSpanType(recvBaseTy)) {
+        lowerScratchSpanSet(*this, recv, idx, v, recvBaseTy, idxTy);
         return;
       }
       auto idx32 = mb.payToI32(idx.pay);
-      const char *setSym = (lhs->receiver && isSpanType(stripNullish(lhs->receiver->type)))
-                               ? "tsfg_rt_span_set"
-                               : "tsfg_rt_array_set";
+      bool isSp = isSpanType(recvBaseTy);
+      uint32_t pk = (!isSp && !isUnionType(recvBaseTy) && isArrayType(recvBaseTy))
+                        ? packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(recvBaseTy))
+                        : 0u;
+      if (mb.useLinuxX64FastIntrinsics() && pk >= 1u) {
+        auto [lo, hi] = mb.packSysvTsfgVal(v);
+        mb.callVoid("__tsfg_rt_packed_arr_set",
+                    {engArg, mb.payToPtr(recv.pay), idx32, mb.cI32(static_cast<int32_t>(pk)), lo, hi});
+        emitCheckTrapOrExc();
+        return;
+      }
+      const char *setSym = isSp ? "tsfg_rt_span_set" : "tsfg_rt_array_set";
       if (mb.useSret) {
         mb.storeTsfgVal(tmpValBuf, v);
         mb.callVoid(setSym, {engArg, mb.payToPtr(recv.pay), idx32, tmpValBuf});
@@ -148,15 +158,16 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     BoxedVal rv = s.expr ? emitObjCloneIfValue(lowerExpr(s.expr.get()), fn.returnType, s.expr.get())
                          : BoxedVal{mb.cI16(TAG_UNDEF), mb.cI64(0)};
     if (isTerminated()) return;
-    LocalSlot rvSlot;
-    rvSlot = rootVal(rv);
-    FnLowerer::runFinallyDownTo(0);
-    if (isTerminated()) return;
-    emitSpanReleases();
-    {
+    if (!tryStack.empty() || hasSpansAbove(0)) {
+      LocalSlot rvSlot = rootVal(rv, fn.returnType);
+      FnLowerer::runFinallyDownTo(0);
+      if (isTerminated()) return;
+      emitSpanReleases();
       mb.storeTsfgVal(outValPtr, loadSlot(rvSlot));
+    } else {
+      mb.storeTsfgVal(outValPtr, rv);
     }
-    mlir::cf::BranchOp::create(mb.b, loc(), exitBlk);
+    mlir::cf::BranchOp::create(mb.b, loc(), normalExitBlk ? normalExitBlk : exitBlk);
     return;
   }
   if (s.kind == "throw") {
@@ -208,7 +219,6 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
   if (s.kind == "if") {
     mlir::Value cond = toCondI1(lowerExpr(s.cond.get()));
     if (isTerminated()) return;
-    // Emit genuine MLIR `scf.if` when body has no breaks/continues/returns/throws!
     auto *thenB = createBlock();
     auto *elseB = s.elseStmts.empty() ? nullptr : createBlock();
     auto *mergeB = createBlock();
@@ -276,6 +286,78 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     BoxedVal iterable = lowerExpr(s.expr.get());
     if (isTerminated()) { popScope(); return; }
     std::string iterTy = s.expr ? stripNullish(s.expr->type) : "";
+    const bool directInPlaceSet = isSetType(iterTy) && !isUnionType(iterTy) &&
+                                  !mb.progHasSetDeleteOrClear &&
+                                  !(s.expr && mayBeNullishAot(s.expr->type));
+    if (directInPlaceSet) {
+      std::string setElemTy = unwrapGenericArg(iterTy, "Set<");
+      const bool isI32Set = (setElemTy == "i32" || setElemTy == "i16" || setElemTy == "i8");
+      auto setSlot = allocLocalSlot(iterTy);
+      storeSlot(setSlot, iterable);
+      auto idxSlot = allocLocalSlot("i32");
+      storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
+      auto len32 = mb.callRet("tsfg_rt_set_size", mb.i32Ty, {mb.payToPtr(iterable.pay)});
+      auto lenSlot = allocLocalSlot("i32");
+      storeSlot(lenSlot, {mb.cI16(TAG_I32), mb.i32ToPay(len32)});
+
+      auto *hdrB = createBlock();
+      auto *bodyB = createBlock();
+      auto *stepB = createBlock();
+      auto *exitLoopB = createBlock();
+      mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+
+      mb.b.setInsertionPointToStart(hdrB);
+      emitFuelCheck(2);
+      auto curIdx = mb.payToI32(loadSlot(idxSlot).pay);
+      auto curLen = mb.payToI32(loadSlot(lenSlot).pay);
+      auto hasMore = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::slt, curIdx, curLen);
+      mlir::cf::CondBranchOp::create(mb.b, loc(), hasMore, bodyB, exitLoopB);
+
+      loopStack.push_back({std::move(loopLabels), stepB, exitLoopB, tryStack.size(), spanScopes.size()});
+      mb.b.setInsertionPointToStart(bodyB);
+      if (s.freshEnv) emitCloneOwnEnv();
+      pushScope();
+      auto curSetPtr = mb.payToPtr(loadSlot(setSlot).pay);
+      auto ci = mb.payToI32(loadSlot(idxSlot).pay);
+      auto ci2 = mlir::arith::ShLIOp::create(mb.b, loc(), ci, mb.cI32(1));
+      auto ci2p1 = mlir::arith::OrIOp::create(mb.b, loc(), ci2, mb.cI32(1));
+      BoxedVal elemV;
+      if (isI32Set) {
+        auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curSetPtr, ci2p1});
+        elemV = {mb.cI16(TAG_I32), pay};
+      } else {
+        auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curSetPtr, ci2});
+        auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curSetPtr, ci2p1});
+        auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
+        auto isRef = mb.isGcPtrTag(tag);
+        auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curSetPtr, ci});
+        auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
+        elemV = {tag, finalPay};
+      }
+      if (s.captured && s.envSlot >= 0) {
+        emitEnvStore(0, s.envSlot, elemV, true);
+      } else if (!s.name.empty()) {
+        auto vSlot = allocLocalSlot(s.type);
+        storeSlot(vSlot, elemV);
+        scopes.back()[s.name] = vSlot;
+      }
+      if (!s.name.empty()) {
+        recordLocalBinding(s.name, s.type, false, s.captured || s.envSlot >= 0, nullptr);
+      }
+      FnLowerer::lowerStmts(s.body);
+      popScope();
+      if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), stepB);
+      loopStack.pop_back();
+
+      mb.b.setInsertionPointToStart(stepB);
+      auto nextI = mlir::arith::AddIOp::create(mb.b, loc(), mb.payToI32(loadSlot(idxSlot).pay), mb.cI32(1));
+      storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.i32ToPay(nextI)});
+      mlir::cf::BranchOp::create(mb.b, loc(), hdrB);
+
+      mb.b.setInsertionPointToStart(exitLoopB);
+      popScope();
+      return;
+    }
     bool isColl = isMapType(iterTy) || isSetType(iterTy);
     if (isColl) {
       auto arrPtr = mb.callRet(isMapType(iterTy) ? "tsfg_rt_map_entries" : "tsfg_rt_set_values",
@@ -288,8 +370,11 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     auto idxSlot = allocLocalSlot("i32");
     storeSlot(idxSlot, {mb.cI16(TAG_I32), mb.cI64(0)});
     auto lenSlot = allocLocalSlot("i32");
-    bool isScSp = s.expr && isScratchSpanType(stripNullish(s.expr->type));
-    bool isSp = s.expr && isSpanType(stripNullish(s.expr->type));
+    bool isScSp = s.expr && isScratchSpanType(iterTy);
+    bool isSp = s.expr && isSpanType(iterTy);
+    uint32_t pk = (!isColl && !isScSp && !isSp && !isUnionType(iterTy) && isArrayType(iterTy))
+                      ? packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(iterTy))
+                      : 0u;
     mlir::Value len32;
     {
       if (isScSp) {
@@ -324,7 +409,12 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     auto ci = mb.payToI32(loadSlot(idxSlot).pay);
     BoxedVal elemV;
     if (isScSp) {
-      elemV = lowerScratchSpanGet(*this, curIt, {mb.cI16(TAG_I32), mb.i32ToPay(ci)});
+      elemV = lowerScratchSpanGet(*this, curIt, {mb.cI16(TAG_U32), mb.i32ToPay(ci)}, iterTy, "u32");
+    } else if (mb.useLinuxX64FastIntrinsics() && pk >= 1u) {
+      auto pair = mb.callRet("__tsfg_rt_packed_arr_get", mb.sysvPairTy,
+                             {engArg, mb.payToPtr(curIt.pay), ci, mb.cI32(static_cast<int32_t>(pk))});
+      emitCheckTrapOrExc();
+      elemV = mb.unpackSysvTsfgVal(pair);
     } else {
       mlir::Value targetPtr = mb.payToPtr(curIt.pay);
       const char *getSym = isSp ? "tsfg_rt_span_get" : "tsfg_rt_array_get";
@@ -545,41 +635,79 @@ void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
 
 bool FnLowerer::build() {
   std::string sym = mb.fnSymById[fn.id];
+  const bool emitUnboxed = mb.canUseUnboxedAbi(fnIdx);
+  const bool expectsEnv = mb.fnExpectsEnvParam(fnIdx);
+  const size_t nParams = fn.params.size();
+  const size_t nTagWords = (nParams + 3) / 4;
+  buildingUnboxedBody = emitUnboxed;
+
   mlir::OpBuilder::InsertionGuard g(mb.b);
   mb.b.setInsertionPointToEnd(mb.module->getBody());
 
-  // Frozen `TsfgHotNativeFn`: int32_t fn(ptr eng, ptr env_obj, ptr args, i32 argc, ptr out_val)
-  auto fnTy = mb.b.getFunctionType({mb.ptrTy, mb.ptrTy, mb.ptrTy, mb.i32Ty, mb.ptrTy}, {mb.i32Ty});
-  funcOp = mlir::func::FuncOp::create(mb.b, loc(), sym, fnTy);
-  if (mb.opts.aotProfile == AotProfile::DevHotreload) {
-    funcOp.setNoInline(true);
+  if (emitUnboxed) {
+    llvm::SmallVector<mlir::Type, 24> ubParamTys;
+    ubParamTys.push_back(mb.ptrTy); // eng
+    if (expectsEnv) ubParamTys.push_back(mb.ptrTy); // env
+    for (size_t w = 0; w < nTagWords; ++w) ubParamTys.push_back(mb.i64Ty); // packedTags[w]
+    for (size_t i = 0; i < nParams; ++i) ubParamTys.push_back(mb.i64Ty);   // pay_i
+    auto ubFnTy = mb.b.getFunctionType(ubParamTys, {mb.sysvPairTy});
+    funcOp = mlir::func::FuncOp::create(mb.b, loc(), mb.getUnboxedSym(fnIdx), ubFnTy);
+    funcOp.setPrivate();
+  } else {
+    auto fnTy = mb.b.getFunctionType({mb.ptrTy, mb.ptrTy, mb.ptrTy, mb.i32Ty, mb.ptrTy}, {mb.i32Ty});
+    funcOp = mlir::func::FuncOp::create(mb.b, loc(), sym, fnTy);
+    if (mb.opts.aotProfile == AotProfile::DevHotreload) {
+      funcOp.setNoInline(true);
+    }
   }
+
   entryBlk = funcOp.addEntryBlock();
+  normalExitBlk = createBlock();
   exitBlk = createBlock();
   trapExitBlk = createBlock();
   mb.b.setInsertionPointToStart(entryBlk);
 
-  engArg = entryBlk->getArgument(0);
-  envArg = entryBlk->getArgument(1);
-  mlir::Value argsPtr = entryBlk->getArgument(2);
-  mlir::Value argcVal = entryBlk->getArgument(3);
-  outValPtr = entryBlk->getArgument(4);
+  mlir::Value argsPtr;
+  mlir::Value argcVal;
+  llvm::SmallVector<mlir::Value, 4> ubTagWords;
+  llvm::SmallVector<mlir::Value, 16> ubPays;
 
-  const bool pureScalarFastFrame = mb.isPureScalarNoGcFn(fnIdx);
-  if (pureScalarFastFrame) {
-    // Pure-scalar no-GC function under `release-patchable`/`release-lto`: omit the 1,600B+
-    // zero-initialized shadow frame so LLVM `Mem2Reg`/`SROA` promotes all locals to SSA registers
-    // before post-`SROA` module inlining.
+  if (emitUnboxed) {
+    unsigned ai = 0;
+    engArg = entryBlk->getArgument(ai++);
+    envArg = expectsEnv ? entryBlk->getArgument(ai++) : mb.cNullPtr();
+    for (size_t w = 0; w < nTagWords; ++w) ubTagWords.push_back(entryBlk->getArgument(ai++));
+    for (size_t i = 0; i < nParams; ++i) ubPays.push_back(entryBlk->getArgument(ai++));
+    outValPtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+  } else {
+    engArg = entryBlk->getArgument(0);
+    envArg = entryBlk->getArgument(1);
+    argsPtr = entryBlk->getArgument(2);
+    argcVal = entryBlk->getArgument(3);
+    outValPtr = entryBlk->getArgument(4);
+  }
+
+  mb.currentFnFastMath = fn.isFastMath();
+  struct FastMathResetGuard {
+    bool &flag;
+    ~FastMathResetGuard() { flag = false; }
+  } fmGuard{mb.currentFnFastMath};
+
+  const bool noGcFastFrame = mb.isNoGcTriggerFn(fnIdx);
+  noGcFastFrameActive = noGcFastFrame;
+  mlir::LLVM::AllocaOp frameAllocaOp;
+  mlir::LLVM::AllocaOp shadowFrameAllocaOp;
+  mlir::LLVM::MemsetOp frameZeroMemsetOp;
+  mlir::LLVM::StoreOp shadowLenStoreOp;
+  llvm::SmallVector<mlir::Operation *, 16> shadowSetupOps;
+
+  if (noGcFastFrame) {
     const uint32_t maxCallArgs = maxCallArgCountStmts(fn.body);
     argBufCapacity = maxCallArgs;
     frameSlotCount = 0;
     nextFrameSlot = 0;
-    if (maxCallArgs > 0) {
-      argArrayBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(maxCallArgs), 16);
-      tmpValBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
-    } else {
-      tmpValBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
-    }
+    tmpValBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+    tmpValBuf2 = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
     curLineAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
     curColAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
     {
@@ -591,35 +719,31 @@ bool FnLowerer::build() {
     }
     mb.storeTsfgVal(outValPtr, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
   } else {
-    // Allocate zero-initialized GC-tracked `frame_mem` + `TsfgAotShadowFrame` (code_id = 0) + push!
-    // Reserved fixed GC-rooted slots in `frame_mem`:
-    //   0                         : envArgLocal
-    //   1                         : ownEnvLocal
-    //   2..(2+argBufCapacity-1)   : argArrayBuf (dynamically sized >= 16 call args)
-    //   2+argBufCapacity          : callEnvScratch
-    //   2+argBufCapacity+1        : tmpValBuf
-    //   2+argBufCapacity+2        : tmpValBuf2
-    //   2+argBufCapacity+3..      : locals & expression roots
-    argBufCapacity = std::max<uint32_t>(16u, maxCallArgCountStmts(fn.body));
-    const uint32_t fixedSlots = 2u + argBufCapacity + 3u;
-    frameSlotCount = fixedSlots + static_cast<uint32_t>(fn.params.size()) + countVarsInStmts(fn.body) +
-                     countExprsInStmts(fn.body) * 4u + 64u;
-    frameMemPtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(frameSlotCount), 16);
+    const uint32_t maxCallArgs = maxCallArgCountStmts(fn.body);
+    argBufCapacity = maxCallArgs;
+    const bool needEnvArgSlot = (expectsEnv || fn.needsEnv);
+    const bool needOwnEnvSlot = fn.needsEnv;
+    const bool needCallEnvSlot = (maxCallArgs > 0);
+    const uint32_t fixedSlots =
+        (needEnvArgSlot ? 1u : 0u) + (needOwnEnvSlot ? 1u : 0u) +
+        argBufCapacity + (needCallEnvSlot ? 1u : 0u) + 2u;
+    uint32_t gcParams = 0;
+    for (const auto &pm : fn.params) if (mayHoldGcPtrTypeAot(pm.type)) gcParams++;
+    frameSlotCount = fixedSlots + gcParams + countVarsInStmts(fn.body) +
+                     countExprsInStmts(fn.body) * 2u + 24u;
+    frameAllocaOp = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(frameSlotCount), 16);
+    frameMemPtr = frameAllocaOp.getResult();
     frameMemAnchor = frameMemPtr.getDefiningOp();
 
-    envArgLocal = makeFrameSlotAt(0, "");
-    ownEnvLocal = makeFrameSlotAt(1, "");
-    argArrayBuf = makeFrameSlotAt(2, "").valPtr;
-    callEnvScratch = makeFrameSlotAt(2u + argBufCapacity, "").valPtr;
-    tmpValBuf = makeFrameSlotAt(2u + argBufCapacity + 1u, "").valPtr;
-    tmpValBuf2 = makeFrameSlotAt(2u + argBufCapacity + 2u, "").valPtr;
-    nextFrameSlot = fixedSlots;
+    uint32_t curFixed = 0;
+    if (needEnvArgSlot) envArgLocal = makeFrameSlotAt(curFixed++, "");
+    if (needOwnEnvSlot) ownEnvLocal = makeFrameSlotAt(curFixed++, "");
+    nextFrameSlot = curFixed;
 
-    // Compact zero-init loop over all `frameSlotCount` packed TsfgVal slots.
-    const unsigned usizeAlign = mb.isWasm32 ? 4u : 8u;
-    auto initIdxPtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.usizeTy, mb.cI32(1), usizeAlign);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cUsize(0), initIdxPtr);
-    shadowFramePtr = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, mb.cI32(1), 8);
+    tmpValBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+    tmpValBuf2 = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 16);
+    shadowFrameAllocaOp = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, mb.cI32(1), 8);
+    shadowFramePtr = shadowFrameAllocaOp.getResult();
     curLineAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
     curColAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
     {
@@ -629,65 +753,68 @@ bool FnLowerer::build() {
       mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(initLine), curLineAlloca);
       mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(initCol), curColAlloca);
     }
-    auto *zeroHdr = createBlock();
-    auto *zeroBody = createBlock();
-    auto *zeroDone = createBlock();
-    mlir::cf::BranchOp::create(mb.b, loc(), zeroHdr);
 
-    mb.b.setInsertionPointToStart(zeroHdr);
-    auto zi = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.usizeTy, initIdxPtr);
-    auto zCont = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, zi, mb.cUsize(frameSlotCount));
-    mlir::cf::CondBranchOp::create(mb.b, loc(), zCont, zeroBody, zeroDone);
+    // Single-block SIMD-expanded `llvm.memset` zeroing (TAG_UNDEF == 0, pay == 0):
+    // LLVM lowers small fixed-byte memsets into inline `movaps %xmm0` stores with zero branches!
+    mlir::Value initBytes = mb.cUsize(static_cast<int64_t>(frameSlotCount) * 16);
+    frameZeroMemsetOp = mlir::LLVM::MemsetOp::create(mb.b, loc(), frameMemPtr, mb.cI8(0), initBytes, /*isVolatile=*/false);
 
-    mb.b.setInsertionPointToStart(zeroBody);
-    auto zSlotPtr = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, frameMemPtr,
-                                              llvm::ArrayRef<mlir::LLVM::GEPArg>{zi.getResult()});
-    mb.storeTsfgVal(zSlotPtr, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
-    auto zNext = mlir::arith::AddIOp::create(mb.b, loc(), zi, mb.cUsize(1));
-    mlir::LLVM::StoreOp::create(mb.b, loc(), zNext, initIdxPtr);
-    mlir::cf::BranchOp::create(mb.b, loc(), zeroHdr);
-
-    mb.b.setInsertionPointToStart(zeroDone);
-
-    // Root incoming `envArg` in `frame_mem[0]` before pushing shadow frame!
-    {
+    if (needEnvArgSlot) {
       auto envPay0 = mb.ptrToPay(envArg);
       auto envNN0 = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, envPay0, mb.cI64(0));
       auto envTag0 = mlir::arith::SelectOp::create(mb.b, loc(), envNN0, mb.cI16(TAG_REF), mb.cI16(TAG_UNDEF));
       storeSlot(envArgLocal, {envTag0, envPay0});
     }
 
-    // Populate TsfgAotShadowFrame { code_id=0, pc_offset=0, reserved=0, frame_mem, frame_len, prev }
-    // `code_id == 0` with `frame_len % 16 == 0` enables GenGc conservative packed-TsfgVal tracing & relocation!
     auto pCode = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 0});
     auto pPc = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 1});
     auto pRes = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 2});
     auto pMem = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 3});
     auto pLen = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 4});
     auto pPrev = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.shadowFrameTy, shadowFramePtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{0, 5});
-    mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI64(0), pCode);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(0), pPc);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(0), pRes);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), frameMemPtr, pMem);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cUsize(static_cast<int64_t>(frameSlotCount) * 16), pLen);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cNullPtr(), pPrev);
-    mb.callVoid("tsfg_rt_push_shadow_frame", {engArg, shadowFramePtr});
+    auto stCode = mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI64(0), pCode);
+    auto stPc = mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(0), pPc);
+    auto stRes = mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(0), pRes);
+    auto stMem = mlir::LLVM::StoreOp::create(mb.b, loc(), frameMemPtr, pMem);
+    shadowLenStoreOp = mlir::LLVM::StoreOp::create(mb.b, loc(), initBytes, pLen);
+    auto stPrev = mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cNullPtr(), pPrev);
+    auto pushCall = mlir::LLVM::CallOp::create(mb.b, loc(), mlir::TypeRange{},
+                                               mlir::SymbolRefAttr::get(&mb.ctx, "tsfg_rt_push_shadow_frame"),
+                                               mlir::ValueRange{engArg, shadowFramePtr});
+    shadowSetupOps = {pushCall.getOperation(), stPrev.getOperation(), shadowLenStoreOp.getOperation(),
+                      stMem.getOperation(), stRes.getOperation(), stPc.getOperation(), stCode.getOperation(),
+                      pPrev.getOperation(), pLen.getOperation(), pMem.getOperation(), pRes.getOperation(),
+                      pPc.getOperation(), pCode.getOperation(), frameZeroMemsetOp.getOperation(),
+                      shadowFrameAllocaOp.getOperation(), frameAllocaOp.getOperation()};
     mb.storeTsfgVal(outValPtr, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
   }
 
-  // Unpack args[0..params.size()-1] into local slots!
-  for (size_t i = 0; i < fn.params.size(); ++i) {
+  // Bind parameters into local slots!
+  for (size_t i = 0; i < nParams; ++i) {
     auto slot = allocLocalSlot(fn.params[i].type);
-    auto inBounds = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, mb.cI32(static_cast<int32_t>(i)), argcVal);
-    auto *loadB = createBlock();
-    auto *afterB = createBlock();
-    mlir::cf::CondBranchOp::create(mb.b, loc(), inBounds, loadB, afterB);
-    mb.b.setInsertionPointToStart(loadB);
-    auto aPtr = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, argsPtr,
-                                               llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(i)});
-    storeSlot(slot, mb.loadTsfgVal(aPtr));
-    mlir::cf::BranchOp::create(mb.b, loc(), afterB);
-    mb.b.setInsertionPointToStart(afterB);
+    if (emitUnboxed) {
+      const size_t w = i / 4;
+      const size_t sub = i % 4;
+      mlir::Value word = ubTagWords[w];
+      mlir::Value shifted = (sub == 0)
+                                ? word
+                                : mlir::arith::ShRUIOp::create(mb.b, loc(), word,
+                                                               mb.cI64(static_cast<int64_t>(16 * sub)))
+                                      .getResult();
+      mlir::Value tag16 = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, shifted);
+      storeSlot(slot, {tag16, ubPays[i]});
+    } else {
+      auto inBounds = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, mb.cI32(static_cast<int32_t>(i)), argcVal);
+      auto *loadB = createBlock();
+      auto *afterB = createBlock();
+      mlir::cf::CondBranchOp::create(mb.b, loc(), inBounds, loadB, afterB);
+      mb.b.setInsertionPointToStart(loadB);
+      auto aPtr = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, argsPtr,
+                                            llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(i)});
+      storeSlot(slot, mb.loadTsfgVal(aPtr));
+      mlir::cf::BranchOp::create(mb.b, loc(), afterB);
+      mb.b.setInsertionPointToStart(afterB);
+    }
     scopes.back()[fn.params[i].name] = slot;
     bool paramImm = !fn.params[i].captured && fn.params[i].envSlot < 0 &&
                     !isVarAssignedOrCapturedInStmts(fn.params[i].name, fn.body);
@@ -697,7 +824,6 @@ bool FnLowerer::build() {
 
   emitFuelCheck(1);
 
-  // Allocate own lexical environment object rooted in `frame_mem[1]` (`ownEnvLocal`) if needed!
   if (fn.needsEnv) {
     uint32_t nSlots = static_cast<uint32_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
     auto parentEnv = loadEnvArgPtr();
@@ -718,10 +844,29 @@ bool FnLowerer::build() {
     if (fn.kind == "constructor") {
       if (const auto *ts = lookupLocal("this")) mb.storeTsfgVal(outValPtr, loadSlot(*ts));
     }
-    mlir::cf::BranchOp::create(mb.b, loc(), exitBlk);
+    mlir::cf::BranchOp::create(mb.b, loc(), normalExitBlk);
   }
 
-  // Cold trap unwind block: records this frame's source location and function name (zero cost on normal returns).
+  // Eliminate ShadowFrame completely when `nextFrameSlot == 0` and no safepoint used `shadowFramePtr`,
+  // or shrink `frame_mem` allocation, `llvm.memset` length, and `frame_len` to EXACT `nextFrameSlot`!
+  if (!noGcFastFrame && nextFrameSlot == 0 && !emittedAnySafepoint) {
+    shadowFramePtr = nullptr;
+    frameMemPtr = nullptr;
+    for (mlir::Operation *op : shadowSetupOps) {
+      if (op && op->use_empty()) op->erase();
+    }
+  } else if (!noGcFastFrame && nextFrameSlot < frameSlotCount) {
+    const uint32_t exactSlots = std::max<uint32_t>(1u, nextFrameSlot);
+    mlir::OpBuilder::InsertionGuard sg(mb.b);
+    mb.b.setInsertionPointToStart(entryBlk);
+    mlir::Value exactI32 = mb.cI32(exactSlots);
+    mlir::Value exactBytes = mb.cUsize(static_cast<int64_t>(exactSlots) * 16);
+    frameAllocaOp.getArraySizeMutable().assign(exactI32);
+    frameZeroMemsetOp.getLenMutable().assign(exactBytes);
+    shadowLenStoreOp.getValueMutable().assign(exactBytes);
+  }
+
+  // Cold trap unwind block
   mb.b.setInsertionPointToStart(trapExitBlk);
   {
     auto dbgLine = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, curLineAlloca);
@@ -739,14 +884,112 @@ bool FnLowerer::build() {
     mlir::cf::BranchOp::create(mb.b, loc(), exitBlk);
   }
 
-  mb.b.setInsertionPointToStart(exitBlk);
-  if (shadowFramePtr) {
-    mb.callVoid("tsfg_rt_pop_shadow_frame", {engArg, shadowFramePtr});
+  // Fast normal exit block (`status == 0`: zero `get_trap` / `has_exc` loads!)
+  mb.b.setInsertionPointToStart(normalExitBlk);
+  {
+    if (shadowFramePtr) {
+      mb.callVoid("tsfg_rt_pop_shadow_frame", {engArg, shadowFramePtr});
+    }
+    if (emitUnboxed) {
+      BoxedVal rv = mb.loadTsfgVal(outValPtr);
+      mlir::Value lo = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, rv.tag);
+      mlir::Value agg = mlir::LLVM::UndefOp::create(mb.b, loc(), mb.sysvPairTy);
+      agg = mlir::LLVM::InsertValueOp::create(mb.b, loc(), agg, lo, llvm::ArrayRef<int64_t>{0});
+      agg = mlir::LLVM::InsertValueOp::create(mb.b, loc(), agg, rv.pay, llvm::ArrayRef<int64_t>{1});
+      mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{agg});
+    } else {
+      mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{mb.cI32(0)});
+    }
   }
-  auto tr = mb.callRet("tsfg_rt_get_trap", mb.i32Ty, {engArg});
-  auto ex = mb.callRet("tsfg_rt_has_exc", mb.i32Ty, {engArg});
-  auto status = mlir::arith::OrIOp::create(mb.b, loc(), tr, ex);
-  mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{status});
+
+  // Abnormal exit block (trap or uncaught exception)
+  mb.b.setInsertionPointToStart(exitBlk);
+  {
+    if (shadowFramePtr) {
+      mb.callVoid("tsfg_rt_pop_shadow_frame", {engArg, shadowFramePtr});
+    }
+    auto tr = mb.callRet("tsfg_rt_get_trap", mb.i32Ty, {engArg});
+    auto ex = mb.callRet("tsfg_rt_has_exc", mb.i32Ty, {engArg});
+    auto status = mlir::arith::OrIOp::create(mb.b, loc(), tr, ex);
+    if (emitUnboxed) {
+      BoxedVal rv = mb.loadTsfgVal(outValPtr);
+      mlir::Value tag64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, rv.tag);
+      mlir::Value st64 = mlir::arith::ShLIOp::create(mb.b, loc(),
+                                                     mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, status),
+                                                     mb.cI64(32));
+      mlir::Value lo = mlir::arith::OrIOp::create(mb.b, loc(), tag64, st64);
+      mlir::Value agg = mlir::LLVM::UndefOp::create(mb.b, loc(), mb.sysvPairTy);
+      agg = mlir::LLVM::InsertValueOp::create(mb.b, loc(), agg, lo, llvm::ArrayRef<int64_t>{0});
+      agg = mlir::LLVM::InsertValueOp::create(mb.b, loc(), agg, rv.pay, llvm::ArrayRef<int64_t>{1});
+      mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{agg});
+    } else {
+      mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{status});
+    }
+  }
+
+  // Emit thin `TsfgHotNativeFn` public adapter `sym` forwarding to `__tsfg_ub_<sym>`!
+  if (emitUnboxed) {
+    mb.b.setInsertionPointToEnd(mb.module->getBody());
+    auto pubFnTy = mb.b.getFunctionType({mb.ptrTy, mb.ptrTy, mb.ptrTy, mb.i32Ty, mb.ptrTy}, {mb.i32Ty});
+    auto pubFn = mlir::func::FuncOp::create(mb.b, loc(), sym, pubFnTy);
+    auto *wEntry = pubFn.addEntryBlock();
+    mb.b.setInsertionPointToStart(wEntry);
+    mlir::Value wEng = wEntry->getArgument(0);
+    mlir::Value wEnv = wEntry->getArgument(1);
+    mlir::Value wArgs = wEntry->getArgument(2);
+    mlir::Value wArgc = wEntry->getArgument(3);
+    mlir::Value wOut = wEntry->getArgument(4);
+
+    llvm::SmallVector<mlir::Value, 4> packedTagWords(nTagWords, mb.cI64(0));
+    llvm::SmallVector<mlir::Value, 16> wPays;
+    for (size_t i = 0; i < nParams; ++i) {
+      auto tAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i16Ty, mb.cI32(1), 2);
+      auto pAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i64Ty, mb.cI32(1), 8);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI16(TAG_UNDEF), tAlloca);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI64(0), pAlloca);
+
+      auto inB = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult,
+                                             mb.cI32(static_cast<int32_t>(i)), wArgc);
+      auto *ldB = new mlir::Block();
+      pubFn.getBody().push_back(ldB);
+      auto *nxB = new mlir::Block();
+      pubFn.getBody().push_back(nxB);
+      mlir::cf::CondBranchOp::create(mb.b, loc(), inB, ldB, nxB);
+
+      mb.b.setInsertionPointToStart(ldB);
+      auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, wArgs,
+                                          llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(i)});
+      BoxedVal av = mb.loadTsfgVal(ep);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), av.tag, tAlloca);
+      mlir::LLVM::StoreOp::create(mb.b, loc(), av.pay, pAlloca);
+      mlir::cf::BranchOp::create(mb.b, loc(), nxB);
+
+      mb.b.setInsertionPointToStart(nxB);
+      mlir::Value tg = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i16Ty, tAlloca);
+      mlir::Value py = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, pAlloca);
+      mlir::Value t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, tg);
+      const size_t w = i / 4;
+      const size_t sub = i % 4;
+      if (sub > 0) t64 = mlir::arith::ShLIOp::create(mb.b, loc(), t64, mb.cI64(static_cast<int64_t>(16 * sub)));
+      packedTagWords[w] = (sub == 0) ? t64 : mlir::arith::OrIOp::create(mb.b, loc(), packedTagWords[w], t64).getResult();
+      wPays.push_back(py);
+    }
+
+    llvm::SmallVector<mlir::Value, 24> callUbArgs;
+    callUbArgs.push_back(wEng);
+    if (expectsEnv) callUbArgs.push_back(wEnv);
+    for (size_t w = 0; w < nTagWords; ++w) callUbArgs.push_back(packedTagWords[w]);
+    for (size_t i = 0; i < nParams; ++i) callUbArgs.push_back(wPays[i]);
+    mlir::Value pairRes = mb.callFuncRet(mb.getUnboxedSym(fnIdx), mb.sysvPairTy, callUbArgs);
+    mlir::Value lo = mlir::LLVM::ExtractValueOp::create(mb.b, loc(), pairRes, llvm::ArrayRef<int64_t>{0});
+    mlir::Value hi = mlir::LLVM::ExtractValueOp::create(mb.b, loc(), pairRes, llvm::ArrayRef<int64_t>{1});
+    mlir::Value rTag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, lo);
+    mb.storeTsfgVal(wOut, {rTag, hi});
+    mlir::Value st64 = mlir::arith::ShRUIOp::create(mb.b, loc(), lo, mb.cI64(32));
+    mlir::Value st32 = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i32Ty, st64);
+    mlir::func::ReturnOp::create(mb.b, loc(), mlir::ValueRange{st32});
+  }
+
   return true;
 }
 

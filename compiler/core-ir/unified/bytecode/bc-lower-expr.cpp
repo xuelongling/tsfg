@@ -394,7 +394,7 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
         }
         if (dstIdx < 0) continue;
         emit(OP_FIELD_GET, tmp, srcReg, static_cast<uint16_t>(sf.index), static_cast<int32_t>(mc.nextCacheSlot++), sp);
-        if (isValueType(sf.type, mc.prog)) emit(OP_CLONE_OBJ, tmp, tmp, 0, 0, sp);
+        if (valueTypeNeedsDefensiveClone(sf.type, nullptr, mc.prog)) emit(OP_CLONE_OBJ, tmp, tmp, 0, 0, sp);
         emit(OP_FIELD_SET, tmp, dst, static_cast<uint16_t>(dstIdx), static_cast<int32_t>(mc.nextCacheSlot++), sp);
       }
       nextReg = mark;
@@ -452,7 +452,7 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
       }
       uint16_t val = compileExpr(e->props[i].value.get());
       uint16_t storeVal = val;
-      if (!fieldTy.empty() && isValueType(fieldTy, mc.prog) &&
+      if (!fieldTy.empty() && valueTypeNeedsDefensiveClone(fieldTy, e->props[i].value.get(), mc.prog) &&
           (!e->props[i].value || e->props[i].value->kind != "new")) {
         storeVal = allocReg();
         emit(OP_CLONE_OBJ, storeVal, val, 0, 0, sp);
