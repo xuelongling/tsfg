@@ -817,6 +817,455 @@ pub inline fn evalStrictEqFast(scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags
     return evalStrictEqRegs(scalars, refs, tags, ins.a, ins.b, ins.imm32 != 0);
 }
 
+inline fn strictClampF32BitsFast(x: f32, lo: f32, hi: f32) u32 {
+    @setFloatMode(.strict);
+    if (x != x or lo != lo or hi != hi) return types.CANON_NAN_F32;
+    if (x < lo) return @bitCast(lo);
+    if (x > hi) return @bitCast(hi);
+    return @bitCast(x);
+}
+
+inline fn strictClampF64BitsFast(x: f64, lo: f64, hi: f64) u64 {
+    @setFloatMode(.strict);
+    if (x != x or lo != lo or hi != hi) return types.CANON_NAN_F64;
+    if (x < lo) return @bitCast(lo);
+    if (x > hi) return @bitCast(hi);
+    return @bitCast(x);
+}
+
+/// Inline fast path for `macro_arith_f32` (strict 0-FMA IEEE-754 + optional zero-tag-write).
+pub inline fn execMacroArithF32Fast(scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) void {
+    @setFloatMode(.strict);
+    const av = rF32(scalars, ins.a);
+    const bv = rF32(scalars, ins.b);
+    const sub: bc.MacroArithF32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+    const bits: u32 = switch (sub) {
+        .madd_f32 => numeric_ops.strictAddF32(@bitCast(numeric_ops.strictMulF32(av, bv)), rF32(scalars, bc.unpackMacroRegC(ins.imm32))),
+        .msub_f32 => numeric_ops.strictSubF32(@bitCast(numeric_ops.strictMulF32(av, bv)), rF32(scalars, bc.unpackMacroRegC(ins.imm32))),
+        .nmadd_f32 => numeric_ops.strictSubF32(rF32(scalars, bc.unpackMacroRegC(ins.imm32)), @bitCast(numeric_ops.strictMulF32(av, bv))),
+        .lerp_f32 => blk: {
+            const tv = rF32(scalars, bc.unpackMacroRegC(ins.imm32));
+            const diff: f32 = @bitCast(numeric_ops.strictSubF32(bv, av));
+            break :blk numeric_ops.strictAddF32(av, @bitCast(numeric_ops.strictMulF32(diff, tv)));
+        },
+        .clamp_f32 => strictClampF32BitsFast(av, bv, rF32(scalars, bc.unpackMacroRegC(ins.imm32))),
+        .clamp_lerp_f32 => blk: {
+            const t_clamped: f32 = @bitCast(strictClampF32BitsFast(rF32(scalars, bc.unpackMacroRegC(ins.imm32)), 0.0, 1.0));
+            const diff: f32 = @bitCast(numeric_ops.strictSubF32(bv, av));
+            break :blk numeric_ops.strictAddF32(av, @bitCast(numeric_ops.strictMulF32(diff, t_clamped)));
+        },
+        .step_damp_f32 => blk: {
+            const dt = rF32(scalars, bc.unpackMacroRegC(ins.imm32));
+            const damp = rF32(scalars, bc.unpackMacroRegD(ins.imm32));
+            const v_next: f32 = @bitCast(numeric_ops.strictAddF32(av, @bitCast(numeric_ops.strictMulF32(bv, dt))));
+            break :blk numeric_ops.strictMulF32(v_next, damp);
+        },
+        .square_add_f32 => numeric_ops.strictAddF32(@bitCast(numeric_ops.strictMulF32(av, av)), @bitCast(numeric_ops.strictMulF32(bv, bv))),
+    };
+    if ((ins.extra & regtypes.MACRO_EXTRA_STATIC_DST) != 0) {
+        scalars[ins.dst] = bits;
+    } else {
+        writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, bits);
+    }
+}
+
+/// Inline fast path for `macro_arith_f64` (pure-XMM zero-tag-check/write fast path + strict 0-FMA IEEE-754).
+pub inline fn execMacroArithF64Fast(scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) void {
+    @setFloatMode(.strict);
+    const sub: bc.MacroArithF64 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+    if ((ins.extra & regtypes.MACRO_EXTRA_STATIC_F64_ALL) != 0) {
+        const av: f64 = @bitCast(scalars[ins.a]);
+        const bv: f64 = @bitCast(scalars[ins.b]);
+        switch (sub) {
+            .madd_f64 => storeStrictF64(scalars, ins.dst, (av * bv) + @as(f64, @bitCast(scalars[bc.unpackMacroRegC(ins.imm32)]))),
+            .msub_f64 => storeStrictF64(scalars, ins.dst, (av * bv) - @as(f64, @bitCast(scalars[bc.unpackMacroRegC(ins.imm32)]))),
+            .nmadd_f64 => storeStrictF64(scalars, ins.dst, @as(f64, @bitCast(scalars[bc.unpackMacroRegC(ins.imm32)])) - (av * bv)),
+            .lerp_f64 => {
+                const tv: f64 = @bitCast(scalars[bc.unpackMacroRegC(ins.imm32)]);
+                storeStrictF64(scalars, ins.dst, av + ((bv - av) * tv));
+            },
+            .clamp_f64 => scalars[ins.dst] = strictClampF64BitsFast(av, bv, @bitCast(scalars[bc.unpackMacroRegC(ins.imm32)])),
+            .square_add_f64 => storeStrictF64(scalars, ins.dst, (av * av) + (bv * bv)),
+            .madd_i64, .add_imm_i64 => unreachable,
+        }
+        return;
+    }
+    switch (sub) {
+        .madd_i64 => {
+            const readI64 = struct {
+                inline fn f(sc: [*]u64, tg: [*]ValTag, r: u16) i64 {
+                    return if (tg[r] == .i64 or tg[r] == .u64) @bitCast(sc[r]) else if (tg[r] == .u32) @intCast(@as(u32, @truncate(sc[r]))) else @intCast(@as(i32, @bitCast(@as(u32, @truncate(sc[r])))));
+                }
+            }.f;
+            const res: u64 = @bitCast((readI64(scalars, tags, ins.a) *% readI64(scalars, tags, ins.b)) +% readI64(scalars, tags, bc.unpackMacroRegC(ins.imm32)));
+            if ((ins.extra & regtypes.MACRO_EXTRA_STATIC_DST) != 0) scalars[ins.dst] = res else writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i64, res);
+            return;
+        },
+        .add_imm_i64 => {
+            const av64: i64 = if (tags[ins.a] == .i64 or tags[ins.a] == .u64) @bitCast(scalars[ins.a]) else if (tags[ins.a] == .u32) @intCast(rU32(scalars, ins.a)) else @intCast(rI32(scalars, ins.a));
+            const res: u64 = @bitCast(av64 +% @as(i64, bc.unpackMacroImm29(ins.imm32)));
+            if ((ins.extra & regtypes.MACRO_EXTRA_STATIC_DST) != 0) scalars[ins.dst] = res else writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i64, res);
+            return;
+        },
+        else => {},
+    }
+    const av = rF64(scalars, tags, ins.a);
+    const bv = rF64(scalars, tags, ins.b);
+    const bits: u64 = switch (sub) {
+        .madd_f64 => numeric_ops.strictAddF64(@bitCast(numeric_ops.strictMulF64(av, bv)), rF64(scalars, tags, bc.unpackMacroRegC(ins.imm32))),
+        .msub_f64 => numeric_ops.strictSubF64(@bitCast(numeric_ops.strictMulF64(av, bv)), rF64(scalars, tags, bc.unpackMacroRegC(ins.imm32))),
+        .nmadd_f64 => numeric_ops.strictSubF64(rF64(scalars, tags, bc.unpackMacroRegC(ins.imm32)), @bitCast(numeric_ops.strictMulF64(av, bv))),
+        .lerp_f64 => blk: {
+            const tv = rF64(scalars, tags, bc.unpackMacroRegC(ins.imm32));
+            const diff: f64 = @bitCast(numeric_ops.strictSubF64(bv, av));
+            break :blk numeric_ops.strictAddF64(av, @bitCast(numeric_ops.strictMulF64(diff, tv)));
+        },
+        .clamp_f64 => strictClampF64BitsFast(av, bv, rF64(scalars, tags, bc.unpackMacroRegC(ins.imm32))),
+        .square_add_f64 => numeric_ops.strictAddF64(@bitCast(numeric_ops.strictMulF64(av, av)), @bitCast(numeric_ops.strictMulF64(bv, bv))),
+        .madd_i64, .add_imm_i64 => unreachable,
+    };
+    if ((ins.extra & regtypes.MACRO_EXTRA_STATIC_DST) != 0) {
+        scalars[ins.dst] = bits;
+    } else {
+        writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f64, bits);
+    }
+}
+
+/// Inline fast path for `macro_vec_math` (returns `false` on tag mismatch trap).
+pub inline fn execMacroVecMathFast(scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) bool {
+    @setFloatMode(.strict);
+    const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+    switch (sub) {
+        .vec2_dot_regs => {
+            const p0: f32 = @bitCast(numeric_ops.strictMulF32(rF32(scalars, ins.a), rF32(scalars, ins.b)));
+            const p1: f32 = @bitCast(numeric_ops.strictMulF32(rF32(scalars, ins.a + 1), rF32(scalars, ins.b + 1)));
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictAddF32(p0, p1));
+        },
+        .vec3_dot_regs => {
+            const p0: f32 = @bitCast(numeric_ops.strictMulF32(rF32(scalars, ins.a), rF32(scalars, ins.b)));
+            const p1: f32 = @bitCast(numeric_ops.strictMulF32(rF32(scalars, ins.a + 1), rF32(scalars, ins.b + 1)));
+            const p2: f32 = @bitCast(numeric_ops.strictMulF32(rF32(scalars, ins.a + 2), rF32(scalars, ins.b + 2)));
+            const p01: f32 = @bitCast(numeric_ops.strictAddF32(p0, p1));
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictAddF32(p01, p2));
+        },
+        .vec2_madd_regs => {
+            const s = rF32(scalars, bc.unpackMacroRegC(ins.imm32));
+            const r0 = numeric_ops.strictAddF32(rF32(scalars, ins.a), @bitCast(numeric_ops.strictMulF32(rF32(scalars, ins.b), s)));
+            const r1 = numeric_ops.strictAddF32(rF32(scalars, ins.a + 1), @bitCast(numeric_ops.strictMulF32(rF32(scalars, ins.b + 1), s)));
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, r0);
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst + 1, .f32, r1);
+        },
+        .vec3_madd_regs => {
+            const s = rF32(scalars, bc.unpackMacroRegC(ins.imm32));
+            const r0 = numeric_ops.strictAddF32(rF32(scalars, ins.a), @bitCast(numeric_ops.strictMulF32(rF32(scalars, ins.b), s)));
+            const r1 = numeric_ops.strictAddF32(rF32(scalars, ins.a + 1), @bitCast(numeric_ops.strictMulF32(rF32(scalars, ins.b + 1), s)));
+            const r2 = numeric_ops.strictAddF32(rF32(scalars, ins.a + 2), @bitCast(numeric_ops.strictMulF32(rF32(scalars, ins.b + 2), s)));
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, r0);
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst + 1, .f32, r1);
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst + 2, .f32, r2);
+        },
+        .vec2_dist_sq_regs => {
+            const dx: f32 = @bitCast(numeric_ops.strictSubF32(rF32(scalars, ins.a), rF32(scalars, ins.b)));
+            const dy: f32 = @bitCast(numeric_ops.strictSubF32(rF32(scalars, ins.a + 1), rF32(scalars, ins.b + 1)));
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictAddF32(@bitCast(numeric_ops.strictMulF32(dx, dx)), @bitCast(numeric_ops.strictMulF32(dy, dy))));
+        },
+        .vec3_dist_sq_regs => {
+            const dx: f32 = @bitCast(numeric_ops.strictSubF32(rF32(scalars, ins.a), rF32(scalars, ins.b)));
+            const dy: f32 = @bitCast(numeric_ops.strictSubF32(rF32(scalars, ins.a + 1), rF32(scalars, ins.b + 1)));
+            const dz: f32 = @bitCast(numeric_ops.strictSubF32(rF32(scalars, ins.a + 2), rF32(scalars, ins.b + 2)));
+            const dxy: f32 = @bitCast(numeric_ops.strictAddF32(@bitCast(numeric_ops.strictMulF32(dx, dx)), @bitCast(numeric_ops.strictMulF32(dy, dy))));
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictAddF32(dxy, @bitCast(numeric_ops.strictMulF32(dz, dz))));
+        },
+        .vec2_val_dot => {
+            if (tags[ins.a] != .vec2f or tags[ins.b] != .vec2f) return false;
+            const va = rt_mod.vec_math.unpackVec2f(scalars[ins.a]);
+            const vb = rt_mod.vec_math.unpackVec2f(scalars[ins.b]);
+            const p0: f32 = @bitCast(numeric_ops.strictMulF32(va.x, vb.x));
+            const p1: f32 = @bitCast(numeric_ops.strictMulF32(va.y, vb.y));
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictAddF32(p0, p1));
+        },
+        .vec2_val_madd => {
+            if (tags[ins.a] != .vec2f or tags[ins.b] != .vec2f) return false;
+            const va = rt_mod.vec_math.unpackVec2f(scalars[ins.a]);
+            const vb = rt_mod.vec_math.unpackVec2f(scalars[ins.b]);
+            const s = rF32(scalars, bc.unpackMacroRegC(ins.imm32));
+            const rx: f32 = @bitCast(numeric_ops.strictAddF32(va.x, @bitCast(numeric_ops.strictMulF32(vb.x, s))));
+            const ry: f32 = @bitCast(numeric_ops.strictAddF32(va.y, @bitCast(numeric_ops.strictMulF32(vb.y, s))));
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .vec2f, rt_mod.vec_math.packVec2f(.{ .x = rx, .y = ry }));
+        },
+    }
+    return true;
+}
+
+inline fn readObjScalarFast(obj: *gc_mod.GcObject, fidx: usize) ?TypedVal {
+    if (1 + 2 * fidx + 1 >= obj.scalars.len) return TypedVal.undef();
+    const sp: [*]const u64 = if (obj.kind == .class_instance) objFixedScalarsConst(obj) else obj.scalars.ptr;
+    const raw_tag: u8 = @truncate(sp[1 + 2 * fidx]);
+    const tag: ValTag = if (raw_tag <= 23) @enumFromInt(raw_tag) else .@"undefined";
+    if (tag.isManagedRef()) return null;
+    return .{ .tag = tag, .payload = sp[1 + 2 * fidx + 1] };
+}
+
+/// Inline fast path for `macro_field_ic` using single-block `(obj + 112)` direct scalar addressing!
+pub inline fn execMacroFieldIcFast(self: *VmInstance, scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) bool {
+    @setRuntimeSafety(false);
+    if (!tags[ins.a].isManagedRef()) return false;
+    const obj = refs[ins.a] orelse return false;
+    const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+    switch (sub) {
+        .field_get_i32_add => {
+            const f0 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @bitCast(f0.asI32() +% rI32(scalars, ins.b))));
+        },
+        .field_get_f32_add => {
+            const f0 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictAddF32(f0.asF32(), rF32(scalars, ins.b)));
+        },
+        .field_get_f64_add => {
+            const f0 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f64, numeric_ops.strictAddF64(f0.asF64(), rF64(scalars, tags, ins.b)));
+        },
+        .field_add_i32_store => {
+            const fidx: usize = bc.unpackMacroRegC(ins.imm32);
+            if (1 + 2 * fidx + 1 >= obj.scalars.len) return false;
+            const f0 = readObjScalarFast(obj, fidx) orelse return false;
+            const next_v = f0.asI32() +% rI32(scalars, ins.b);
+            const sp: [*]u64 = if (obj.kind == .class_instance) objFixedScalarsMut(obj) else obj.scalars.ptr;
+            sp[1 + 2 * fidx] = @intFromEnum(ValTag.i32);
+            sp[1 + 2 * fidx + 1] = @as(u32, @bitCast(next_v));
+            if (fidx < obj.edges.len and obj.edges.ptr[fidx] != null) {
+                if (!self.rt.gc.writeEdgeFast(obj, fidx, null)) return false;
+            }
+            if (ins.dst != 0xFFFF) writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @bitCast(next_v)));
+        },
+        .field_add_f32_store => {
+            const fidx: usize = bc.unpackMacroRegC(ins.imm32);
+            if (1 + 2 * fidx + 1 >= obj.scalars.len) return false;
+            const f0 = readObjScalarFast(obj, fidx) orelse return false;
+            const next_bits = numeric_ops.strictAddF32(f0.asF32(), rF32(scalars, ins.b));
+            const sp: [*]u64 = if (obj.kind == .class_instance) objFixedScalarsMut(obj) else obj.scalars.ptr;
+            sp[1 + 2 * fidx] = @intFromEnum(ValTag.f32);
+            sp[1 + 2 * fidx + 1] = next_bits;
+            if (fidx < obj.edges.len and obj.edges.ptr[fidx] != null) {
+                if (!self.rt.gc.writeEdgeFast(obj, fidx, null)) return false;
+            }
+            if (ins.dst != 0xFFFF) writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, next_bits);
+        },
+        .field_get2_add_i32 => {
+            const f0 = readObjScalarFast(obj, ins.b) orelse return false;
+            const f1 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @bitCast(f0.asI32() +% f1.asI32())));
+        },
+        .field_get2_madd_f32 => {
+            const f0 = readObjScalarFast(obj, ins.b) orelse return false;
+            const f1 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const mul_v = rF32(scalars, bc.unpackMacroRegD(ins.imm32));
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictAddF32(@bitCast(numeric_ops.strictMulF32(f0.asF32(), mul_v)), f1.asF32()));
+        },
+        .field_get_mul_add_i32 => {
+            const f0 = readObjScalarFast(obj, bc.unpackMacroRegC(ins.imm32)) orelse return false;
+            const f1 = readObjScalarFast(obj, bc.unpackMacroRegD(ins.imm32)) orelse return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @bitCast((f0.asI32() *% rI32(scalars, ins.b)) +% f1.asI32())));
+        },
+    }
+    return true;
+}
+
+inline fn readMacroContainerScalarFast(self: *VmInstance, scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, recv_reg: u16, idx_i: i64) ?TypedVal {
+    if (idx_i < 0 or idx_i > 0x7FFF_FFFF) return null;
+    const idx_u32: u32 = @intCast(idx_i);
+    const rtag = tags[recv_reg];
+    if (rtag == .array) {
+        const arr = refs[recv_reg] orelse return null;
+        if (arr.kind != .array_backing or idx_u32 >= arr.aux_u32) return null;
+        const idx: usize = idx_u32;
+        const kind = arr.aux_u64;
+        if (kind != 0) {
+            return switch (kind) {
+                1 => .{ .tag = .u32, .payload = arr.bytes[idx] },
+                2 => .{ .tag = .i32, .payload = @as(u32, @bitCast(@as(i32, @as(i8, @bitCast(arr.bytes[idx]))))) },
+                3 => .{ .tag = .bool, .payload = if (arr.bytes[idx] != 0) 1 else 0 },
+                4 => .{ .tag = .i32, .payload = @as(u32, @bitCast(@as(i32, std.mem.readInt(i16, arr.bytes[idx * 2 ..][0..2], .little)))) },
+                5 => .{ .tag = .u32, .payload = std.mem.readInt(u16, arr.bytes[idx * 2 ..][0..2], .little) },
+                6 => .{ .tag = .i32, .payload = std.mem.readInt(u32, arr.bytes[idx * 4 ..][0..4], .little) },
+                7 => .{ .tag = .u32, .payload = std.mem.readInt(u32, arr.bytes[idx * 4 ..][0..4], .little) },
+                8 => .{ .tag = .f32, .payload = std.mem.readInt(u32, arr.bytes[idx * 4 ..][0..4], .little) },
+                9 => .{ .tag = .i64, .payload = std.mem.readInt(u64, arr.bytes[idx * 8 ..][0..8], .little) },
+                10 => .{ .tag = .u64, .payload = std.mem.readInt(u64, arr.bytes[idx * 8 ..][0..8], .little) },
+                11 => .{ .tag = .f64, .payload = std.mem.readInt(u64, arr.bytes[idx * 8 ..][0..8], .little) },
+                else => null,
+            };
+        }
+        const raw_tag: u16 = @truncate(arr.scalars[2 * idx]);
+        const etag: ValTag = if (raw_tag <= 23) @enumFromInt(@as(u8, @intCast(raw_tag))) else .@"undefined";
+        if (etag.isManagedRef()) return null;
+        return .{ .tag = etag, .payload = arr.scalars[2 * idx + 1] };
+    }
+    if (rtag == .span) {
+        const sp = refs[recv_reg] orelse return null;
+        if (sp.kind != .span_obj or sp.scalars.len < 2 or (sp.scalars[1] & 1) == 0) return null;
+        const sp_len: u32 = @truncate(sp.scalars[0] >> 32);
+        if (idx_u32 >= sp_len) return null;
+        const arr = sp.edges[0] orelse return null;
+        const abs_idx: usize = @as(u32, @truncate(sp.scalars[0])) + idx_u32;
+        if (arr.kind != .array_backing or abs_idx >= arr.aux_u32) return null;
+        const kind = arr.aux_u64;
+        if (kind != 0) {
+            return switch (kind) {
+                1 => .{ .tag = .u32, .payload = arr.bytes[abs_idx] },
+                2 => .{ .tag = .i32, .payload = @as(u32, @bitCast(@as(i32, @as(i8, @bitCast(arr.bytes[abs_idx]))))) },
+                3 => .{ .tag = .bool, .payload = if (arr.bytes[abs_idx] != 0) 1 else 0 },
+                4 => .{ .tag = .i32, .payload = @as(u32, @bitCast(@as(i32, std.mem.readInt(i16, arr.bytes[abs_idx * 2 ..][0..2], .little)))) },
+                5 => .{ .tag = .u32, .payload = std.mem.readInt(u16, arr.bytes[abs_idx * 2 ..][0..2], .little) },
+                6 => .{ .tag = .i32, .payload = std.mem.readInt(u32, arr.bytes[abs_idx * 4 ..][0..4], .little) },
+                7 => .{ .tag = .u32, .payload = std.mem.readInt(u32, arr.bytes[abs_idx * 4 ..][0..4], .little) },
+                8 => .{ .tag = .f32, .payload = std.mem.readInt(u32, arr.bytes[abs_idx * 4 ..][0..4], .little) },
+                9 => .{ .tag = .i64, .payload = std.mem.readInt(u64, arr.bytes[abs_idx * 8 ..][0..8], .little) },
+                10 => .{ .tag = .u64, .payload = std.mem.readInt(u64, arr.bytes[abs_idx * 8 ..][0..8], .little) },
+                11 => .{ .tag = .f64, .payload = std.mem.readInt(u64, arr.bytes[abs_idx * 8 ..][0..8], .little) },
+                else => null,
+            };
+        }
+        const raw_tag: u16 = @truncate(arr.scalars[2 * abs_idx]);
+        const etag: ValTag = if (raw_tag <= 23) @enumFromInt(@as(u8, @intCast(raw_tag))) else .@"undefined";
+        if (etag.isManagedRef()) return null;
+        return .{ .tag = etag, .payload = arr.scalars[2 * abs_idx + 1] };
+    }
+    if (rtag == .scratch_span) {
+        const tv = self.rt.activeArena().scratchHandleGet(scalars[recv_reg], idx_u32) catch return null;
+        return TypedVal.fromTsfgVal(tv);
+    }
+    return null;
+}
+
+/// Inline fast path for `macro_array_span` covering packed arrays, boxed arrays, Spans, and ScratchSpans!
+pub inline fn execMacroArraySpanFast(self: *VmInstance, scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) bool {
+    @setRuntimeSafety(false);
+    const sub: bc.MacroArraySpan = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+    const readIdxI64 = struct {
+        inline fn f(sc: [*]u64, tg: [*]ValTag, r: u16) i64 {
+            return switch (tg[r]) {
+                .i64, .u64 => @bitCast(sc[r]),
+                .u32 => @intCast(@as(u32, @truncate(sc[r]))),
+                else => @intCast(@as(i32, @bitCast(@as(u32, @truncate(sc[r]))))),
+            };
+        }
+    }.f;
+    switch (sub) {
+        .arr_get_add_i32 => {
+            const elem = readMacroContainerScalarFast(self, scalars, refs, tags, ins.a, readIdxI64(scalars, tags, ins.b)) orelse return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @bitCast(rI32(scalars, bc.unpackMacroRegC(ins.imm32)) +% elem.asI32())));
+        },
+        .arr_get_add_f32 => {
+            const elem = readMacroContainerScalarFast(self, scalars, refs, tags, ins.a, readIdxI64(scalars, tags, ins.b)) orelse return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictAddF32(rF32(scalars, bc.unpackMacroRegC(ins.imm32)), elem.asF32()));
+        },
+        .arr_get_add_f64 => {
+            const elem = readMacroContainerScalarFast(self, scalars, refs, tags, ins.a, readIdxI64(scalars, tags, ins.b)) orelse return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f64, numeric_ops.strictAddF64(rF64(scalars, tags, bc.unpackMacroRegC(ins.imm32)), elem.asF64()));
+        },
+        .arr_get_madd_f32 => {
+            const elem = readMacroContainerScalarFast(self, scalars, refs, tags, ins.a, readIdxI64(scalars, tags, ins.b)) orelse return false;
+            const acc = rF32(scalars, bc.unpackMacroRegC(ins.imm32));
+            const w = rF32(scalars, bc.unpackMacroRegD(ins.imm32));
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictAddF32(acc, @bitCast(numeric_ops.strictMulF32(elem.asF32(), w))));
+        },
+        .arr_get_madd_i32 => {
+            const elem = readMacroContainerScalarFast(self, scalars, refs, tags, ins.a, readIdxI64(scalars, tags, ins.b)) orelse return false;
+            const acc = rI32(scalars, bc.unpackMacroRegC(ins.imm32));
+            const w = rI32(scalars, bc.unpackMacroRegD(ins.imm32));
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @bitCast(acc +% (elem.asI32() *% w))));
+        },
+        .arr_add_store_i32 => {
+            const idx_i = readIdxI64(scalars, tags, ins.b);
+            const old_elem = readMacroContainerScalarFast(self, scalars, refs, tags, ins.a, idx_i) orelse return false;
+            const next_v = old_elem.asI32() +% rI32(scalars, bc.unpackMacroRegC(ins.imm32));
+            const next_bits: u64 = @as(u32, @bitCast(next_v));
+            const idx_u32: u32 = @intCast(idx_i);
+            const rtag = tags[ins.a];
+            if (rtag == .array) {
+                const arr = refs[ins.a] orelse return false;
+                if (arr.kind != .array_backing or arr.aux_u32_2 > 0 or idx_u32 >= arr.aux_u32) return false;
+                if (!writeArrayBackingElem(self, arr, idx_u32, .i32, next_bits, null)) return false;
+            } else if (rtag == .span) {
+                const sp = refs[ins.a] orelse return false;
+                if (sp.kind != .span_obj or sp.scalars.len < 2 or (sp.scalars[1] & 3) != 3) return false;
+                const sp_len: u32 = @truncate(sp.scalars[0] >> 32);
+                if (idx_u32 >= sp_len) return false;
+                const arr = sp.edges[0] orelse return false;
+                const abs_idx: usize = @as(u32, @truncate(sp.scalars[0])) + idx_u32;
+                if (arr.kind != .array_backing or abs_idx >= arr.aux_u32) return false;
+                if (!writeArrayBackingElem(self, arr, abs_idx, .i32, next_bits, null)) return false;
+            } else if (rtag == .scratch_span) {
+                self.rt.activeArena().scratchHandleSet(scalars[ins.a], idx_u32, rt_mod.TsfgVal.fromI32(next_v)) catch return false;
+            } else return false;
+            if (ins.dst != 0xFFFF) writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, next_bits);
+        },
+        .arr_get_const_add_i32 => {
+            const elem = readMacroContainerScalarFast(self, scalars, refs, tags, ins.a, bc.unpackMacroImm29(ins.imm32)) orelse return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @bitCast(rI32(scalars, ins.b) +% elem.asI32())));
+        },
+        .arr_get_const_add_f32 => {
+            const elem = readMacroContainerScalarFast(self, scalars, refs, tags, ins.a, bc.unpackMacroImm29(ins.imm32)) orelse return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictAddF32(rF32(scalars, ins.b), elem.asF32()));
+        },
+    }
+    return true;
+}
+
+/// Inline fast paths for VM `map_get` / `map_has` / `set_has` (i32, string, and managed object-ref keys).
+pub inline fn execMapGetFast(scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) bool {
+    if (tags[ins.a] != .map) return false;
+    const m = refs[ins.a] orelse return false;
+    if (m.kind != .map_obj) return false;
+    const ktag = tags[ins.b];
+    const tv: rt_mod.TsfgVal = if (ktag == .i32)
+        (rt_mod.R06Runtime.mapGetI32(m, rI32(scalars, ins.b)) catch return false)
+    else if (ktag != .string and ktag.isManagedRef())
+        (rt_mod.R06Runtime.mapGetRef(m, @intFromEnum(ktag), refs[ins.b]) catch return false)
+    else
+        (rt_mod.R06Runtime.mapGet(m, toTypedInline(scalars, refs, tags, ins.b).toTsfgVal()) catch return false);
+    const rtv = TypedVal.fromTsfgVal(tv);
+    if (rtv.tag.isManagedRef()) {
+        if (rtv.obj_ptr) |child| {
+            scalars[ins.dst] = child.id;
+            refs[ins.dst] = child;
+            tags[ins.dst] = rtv.tag;
+        } else writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, rtv.tag, 0);
+    } else writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, rtv.tag, rtv.payload);
+    return true;
+}
+
+pub inline fn execMapHasFast(scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) bool {
+    if (tags[ins.a] != .map) return false;
+    const m = refs[ins.a] orelse return false;
+    if (m.kind != .map_obj) return false;
+    const ktag = tags[ins.b];
+    const found: bool = if (ktag == .i32)
+        (rt_mod.R06Runtime.mapHasI32(m, rI32(scalars, ins.b)) catch return false)
+    else if (ktag != .string and ktag.isManagedRef())
+        (rt_mod.R06Runtime.mapHasRef(m, @intFromEnum(ktag), refs[ins.b]) catch return false)
+    else
+        (rt_mod.R06Runtime.mapHas(m, toTypedInline(scalars, refs, tags, ins.b).toTsfgVal()) catch return false);
+    writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .bool, if (found) 1 else 0);
+    return true;
+}
+
+pub inline fn execSetHasFast(scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) bool {
+    if (tags[ins.a] != .set) return false;
+    const s = refs[ins.a] orelse return false;
+    if (s.kind != .set_obj) return false;
+    const ktag = tags[ins.b];
+    const found: bool = if (ktag == .i32)
+        (rt_mod.R06Runtime.setHasI32(s, rI32(scalars, ins.b)) catch return false)
+    else if (ktag != .string and ktag.isManagedRef())
+        (rt_mod.R06Runtime.setHasRef(s, @intFromEnum(ktag), refs[ins.b]) catch return false)
+    else
+        (rt_mod.R06Runtime.setHas(s, toTypedInline(scalars, refs, tags, ins.b).toTsfgVal()) catch return false);
+    writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .bool, if (found) 1 else 0);
+    return true;
+}
+
 /// Inline fast path for `macro_arith_i32` (returns `null` on invalid shift count trap).
 pub inline fn evalMacroArithI32Fast(scalars: [*]u64, ins: PredecodedInst) ?i32 {
     const av = rI32(scalars, ins.a);

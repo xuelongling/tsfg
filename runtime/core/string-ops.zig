@@ -182,7 +182,16 @@ pub fn stringCharCodeAt(str_obj: *const GcObject, idx: u32) RuntimeError!u16 {
 /// Rejects ANY lone UTF-16 surrogate with `error.InvalidUtf8` (ADR-0019).
 pub fn stringToStrictView(str_obj: *const GcObject) RuntimeError!StringView {
     if (str_obj.kind != .string_obj) return error.InvalidObject;
-    return StringView.fromStrictUtf8(str_obj.bytes);
+    if (str_obj.bytes.len == str_obj.aux_u32 or str_obj.aux_u32_2 == 1) {
+        return .{ .ptr = str_obj.bytes.ptr, .len = str_obj.bytes.len };
+    }
+    if (str_obj.aux_u32_2 == 2) return error.InvalidUtf8;
+    const sv = StringView.fromStrictUtf8(str_obj.bytes) catch |err| {
+        @constCast(str_obj).aux_u32_2 = 2;
+        return err;
+    };
+    @constCast(str_obj).aux_u32_2 = 1;
+    return sv;
 }
 
 pub fn stringViewByteLen(str_obj: *const GcObject) RuntimeError!u32 {
@@ -244,6 +253,7 @@ pub fn allocStringU16(rt: *R06Runtime, units: []const u16) RuntimeError!*GcObjec
     const obj = try rt.gc.allocFull(0, .string_obj, 0, 0, wtf8_len);
     _ = encodeWtf8Into(units, obj.bytes);
     obj.aux_u32 = @intCast(units.len);
+    if (wtf8_len == units.len) obj.aux_u32_2 = 1;
     obj.aux_u64 = values.hashBytes64(obj.bytes);
     return obj;
 }
@@ -260,6 +270,7 @@ pub fn allocStringUtf8(rt: *R06Runtime, utf8: []const u8) RuntimeError!*GcObject
     const obj = try rt.gc.allocFull(0, .string_obj, 0, 0, utf8.len);
     if (utf8.len > 0) @memcpy(obj.bytes, utf8);
     obj.aux_u32 = u16_len;
+    obj.aux_u32_2 = 1;
     obj.aux_u64 = values.hashBytes64(obj.bytes);
     return obj;
 }
@@ -335,6 +346,9 @@ pub fn stringConcat(rt: *R06Runtime, a_slot: *?*GcObject, b_slot: *?*GcObject) R
         if (b.bytes.len > 0) @memcpy(out_obj.bytes[a.bytes.len..], b.bytes);
     }
     out_obj.aux_u32 = out_u16_len;
+    if (out_byte_len == out_u16_len or (!merge_boundary and a.aux_u32_2 == 1 and b.aux_u32_2 == 1)) {
+        out_obj.aux_u32_2 = 1;
+    }
     out_obj.aux_u64 = values.hashBytes64(out_obj.bytes);
     return out_obj;
 }
@@ -486,7 +500,11 @@ pub fn stringCaseConvert(rt: *R06Runtime, s_slot: *?*GcObject, to_upper: bool) R
 pub fn stringToLossyUtf8(rt: *R06Runtime, s_slot: *?*GcObject) RuntimeError!*GcObject {
     const s0 = s_slot.* orelse return error.InvalidObject;
     if (s0.kind != .string_obj) return error.InvalidObject;
-    if (std.unicode.utf8ValidateSlice(s0.bytes)) return s0;
+    if (s0.bytes.len == s0.aux_u32 or s0.aux_u32_2 == 1) return s0;
+    if (s0.aux_u32_2 == 0 and std.unicode.utf8ValidateSlice(s0.bytes)) {
+        s0.aux_u32_2 = 1;
+        return s0;
+    }
 
     var pin = [_]RootSlot{.{ .kind = .live_ref, .ptr = s0 }};
     var frame = RootFrame{ .slots = &pin };
@@ -509,6 +527,7 @@ pub fn stringToLossyUtf8(rt: *R06Runtime, s_slot: *?*GcObject) RuntimeError!*GcO
         pos += step.byte_len;
     }
     out_obj.aux_u32 = s.aux_u32;
+    out_obj.aux_u32_2 = 1;
     out_obj.aux_u64 = values.hashBytes64(out_obj.bytes);
     return out_obj;
 }

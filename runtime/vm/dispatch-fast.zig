@@ -620,6 +620,21 @@ pub fn execFusedThreaded(
             };
             continue :dispatch STATE_SLOW_OP;
         },
+        @intFromEnum(Op.str_view) => {
+            const ins = ip[0];
+            if (ins.imm32 == 0 and tags[ins.a] == .string) {
+                if (refs[ins.a]) |sobj| {
+                    if (sobj.kind == .string_obj and (sobj.bytes.len == sobj.aux_u32 or sobj.aux_u32_2 == 1)) {
+                        scalars[ins.dst] = sobj.id;
+                        tags[ins.dst] = .string;
+                        if (!cur_pure and cur_mask.isSet(ins.dst)) refs[ins.dst] = sobj;
+                        ip += 1;
+                        continue :dispatch ip[0].op;
+                    }
+                }
+            }
+            continue :dispatch STATE_SLOW_OP;
+        },
         @intFromEnum(Op.str_view_len) => {
             const ins = ip[0];
             if (tags[ins.a] == .string) if (refs[ins.a]) |sobj| if (sobj.kind == .string_obj) { writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .u32, @intCast(sobj.bytes.len)); ip += 1; continue :dispatch ip[0].op; };
@@ -639,6 +654,11 @@ pub fn execFusedThreaded(
         },
         @intFromEnum(Op.env_get) => { if (helpers.execEnvGetFast(scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
         @intFromEnum(Op.env_set) => { if (helpers.execEnvSetFast(self, scalars, refs, tags, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
+        @intFromEnum(Op.map_get) => { if (helpers.execMapGetFast(scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
+        @intFromEnum(Op.map_has) => { if (helpers.execMapHasFast(scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
+        @intFromEnum(Op.map_size) => { const ins = ip[0]; if (tags[ins.a] == .map) if (refs[ins.a]) |m| if (m.kind == .map_obj) { writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, m.aux_u32); ip += 1; continue :dispatch ip[0].op; }; continue :dispatch STATE_SLOW_OP; },
+        @intFromEnum(Op.set_has) => { if (helpers.execSetHasFast(scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
+        @intFromEnum(Op.set_size) => { const ins = ip[0]; if (tags[ins.a] == .set) if (refs[ins.a]) |s| if (s.kind == .set_obj) { writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, s.aux_u32); ip += 1; continue :dispatch ip[0].op; }; continue :dispatch STATE_SLOW_OP; },
         @intFromEnum(Op.super_span_get_const) => { const ins = ip[0]; if (helpers.execArrayGetFast(self, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.imm32, null, ins.dst)) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
         @intFromEnum(Op.super_span_get_add) => { if (helpers.execSuperSpanGetAddFast(scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
         @intFromEnum(Op.super_field_get_ic_arith) => { if (helpers.execSuperFieldGetIcArithFast(scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
@@ -916,7 +936,30 @@ pub fn execFusedThreaded(
                         if (base_idx >= self.hot_slots.len or self.hot_slots[base_idx].current.code_version <= 1) { ip += 1; continue :dispatch ip[0].op; }
                     } else { ip += 1; continue :dispatch ip[0].op; }
                 }
+            } else if (ins.b == @intFromEnum(bc.GuardFnMode.vtable_type_id)) {
+                if (self.hot_dispatch_hook == null and self.code_version_epoch == 1 and tags[ins.a].isManagedRef()) {
+                    if (refs[ins.a]) |obj| if (obj.type_id == @as(u64, @as(u32, @bitCast(ins.imm32)))) { ip += 1; continue :dispatch ip[0].op; };
+                } else if (self.code_version_epoch > 1) continue :dispatch STATE_SLOW_OP;
+            } else if (ins.b == @intFromEnum(bc.GuardFnMode.closure_fn_id)) {
+                if (self.hot_dispatch_hook == null and self.code_version_epoch == 1 and tags[ins.a] == .closure) {
+                    if (refs[ins.a]) |cl| if (cl.kind == .closure_obj and cl.aux_u32 == @as(u32, @bitCast(ins.imm32)) and cl.scalars.len >= 2 and cl.scalars[1] == @intFromPtr(fs.cur_mod)) { ip += 1; continue :dispatch ip[0].op; };
+                } else if (self.code_version_epoch > 1) continue :dispatch STATE_SLOW_OP;
             } else continue :dispatch STATE_SLOW_OP;
+            phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, pcFromIp(ip, ops_base), ins.phys_cost);
+            _ = self.pgo_deopt.recordDeopt(fs.cur_mod, self.mod, fs.cur_fn_idx, self.limits.pgo_deopt_threshold);
+            fs.deopt_orig_pc = ins.extra;
+            continue :dispatch STATE_DEOPT;
+        },
+        @intFromEnum(Op.guard_shape) => {
+            const ins = ip[0];
+            if (tags[ins.a].isManagedRef()) {
+                if (refs[ins.a]) |obj| {
+                    if (obj.type_id == @as(u64, @as(u32, @bitCast(ins.imm32))) and (ins.b == 0 or (1 + 2 * @as(usize, ins.b) <= obj.scalars.len))) {
+                        ip += 1;
+                        continue :dispatch ip[0].op;
+                    }
+                }
+            }
             phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, pcFromIp(ip, ops_base), ins.phys_cost);
             _ = self.pgo_deopt.recordDeopt(fs.cur_mod, self.mod, fs.cur_fn_idx, self.limits.pgo_deopt_threshold);
             fs.deopt_orig_pc = ins.extra;
@@ -928,6 +971,28 @@ pub fn execFusedThreaded(
             writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @bitCast(res)));
             ip += 1;
             continue :dispatch ip[0].op;
+        },
+        @intFromEnum(Op.macro_arith_f32) => {
+            helpers.execMacroArithF32Fast(scalars, refs, tags, cur_pure, cur_mask, ip[0]);
+            ip += 1;
+            continue :dispatch ip[0].op;
+        },
+        @intFromEnum(Op.macro_arith_f64) => {
+            helpers.execMacroArithF64Fast(scalars, refs, tags, cur_pure, cur_mask, ip[0]);
+            ip += 1;
+            continue :dispatch ip[0].op;
+        },
+        @intFromEnum(Op.macro_vec_math) => {
+            if (helpers.execMacroVecMathFast(scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; }
+            continue :dispatch STATE_SLOW_OP;
+        },
+        @intFromEnum(Op.macro_field_ic) => {
+            if (helpers.execMacroFieldIcFast(self, scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; }
+            continue :dispatch STATE_SLOW_OP;
+        },
+        @intFromEnum(Op.macro_array_span) => {
+            if (helpers.execMacroArraySpanFast(self, scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; }
+            continue :dispatch STATE_SLOW_OP;
         },
         @intFromEnum(Op.macro_branch_loop) => {
             const ins = ip[0];

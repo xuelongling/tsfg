@@ -79,6 +79,10 @@ pub const CMP_EXTRA_STATIC_F64: u32 = 1 << 9;
 /// Flag in `PredecodedInst.extra` for `scratch_span_get` when `dst` is a static-scalar slot (zero tag/ref write).
 pub const SCRATCH_GET_EXTRA_STATIC_DST: u32 = 1;
 
+/// Flags in `PredecodedInst.extra` for `macro_arith_f32` / `macro_arith_f64` static-scalar fast paths.
+pub const MACRO_EXTRA_STATIC_DST: u32 = 1;
+pub const MACRO_EXTRA_STATIC_F64_ALL: u32 = 2;
+
 pub const StaticRegTypeInfo = struct {
     entry_tags: []const ValTag = &.{},
     is_static_scalar: RefBitSet = RefBitSet.empty,
@@ -1411,6 +1415,20 @@ pub fn specializeFusedStream(
                 }
             },
             .macro_arith_i32 => if (isStaticTag(info, ins.dst, .i32)) { ins.op = OP_MACRO_ARITH_I32_SS; },
+            .macro_arith_f32 => if (isStaticTag(info, ins.dst, .f32)) { ins.extra = MACRO_EXTRA_STATIC_DST; },
+            .macro_arith_f64 => {
+                const sub: bc.MacroArithF64 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                if (sub == .madd_i64 or sub == .add_imm_i64) {
+                    if (isStaticTag(info, ins.dst, .i64)) ins.extra = MACRO_EXTRA_STATIC_DST;
+                } else if (isStaticTag(info, ins.dst, .f64)) {
+                    var flags: u32 = MACRO_EXTRA_STATIC_DST;
+                    const c_ok = (sub == .square_add_f64) or isStaticTag(info, bc.unpackMacroRegC(ins.imm32), .f64);
+                    if (isStaticTag(info, ins.a, .f64) and isStaticTag(info, ins.b, .f64) and c_ok) {
+                        flags |= MACRO_EXTRA_STATIC_F64_ALL;
+                    }
+                    ins.extra = flags;
+                }
+            },
             .call_vtable => {
                 ins.extra = vtable_ic_count;
                 vtable_ic_count += 1;

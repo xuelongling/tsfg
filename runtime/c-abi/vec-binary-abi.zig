@@ -202,6 +202,83 @@ pub fn vecFieldGet(handle: ?*anyopaque, vec_kind: u32, field_idx: u32, vec_ptr: 
     if (out_val) |o| o.* = res;
 }
 
+pub fn vec4Pack(handle: ?*anyopaque, x: f32, y: f32, z: f32, w: f32) u64 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    return eng.rt.vec_store.storeVec4(.{
+        .x = vec_math.canonF32(x),
+        .y = vec_math.canonF32(y),
+        .z = vec_math.canonF32(z),
+        .w = vec_math.canonF32(w),
+    }) catch |err| {
+        eng.aot.setTrap(mapRuntimeErrToTrap(err));
+        return 0;
+    };
+}
+
+pub fn vec4Unpack(handle: ?*anyopaque, expected_tag: u32, actual_tag: u32, payload: u64, out_xyzw: ?[*]f32) i32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const dst = out_xyzw orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    if (actual_tag != expected_tag) {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    }
+    const v4 = eng.rt.vec_store.loadVec4(payload) catch |err| {
+        eng.aot.setTrap(mapRuntimeErrToTrap(err));
+        return 0;
+    };
+    dst[0] = v4.x;
+    dst[1] = v4.y;
+    dst[2] = v4.z;
+    dst[3] = v4.w;
+    return 1;
+}
+
+pub fn mat4Pack(handle: ?*anyopaque, cols_f32x16: ?[*]const f32) u64 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const src = cols_f32x16 orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    const m = vec_math.Mat4f{
+        .c0 = .{ .x = vec_math.canonF32(src[0]), .y = vec_math.canonF32(src[1]), .z = vec_math.canonF32(src[2]), .w = vec_math.canonF32(src[3]) },
+        .c1 = .{ .x = vec_math.canonF32(src[4]), .y = vec_math.canonF32(src[5]), .z = vec_math.canonF32(src[6]), .w = vec_math.canonF32(src[7]) },
+        .c2 = .{ .x = vec_math.canonF32(src[8]), .y = vec_math.canonF32(src[9]), .z = vec_math.canonF32(src[10]), .w = vec_math.canonF32(src[11]) },
+        .c3 = .{ .x = vec_math.canonF32(src[12]), .y = vec_math.canonF32(src[13]), .z = vec_math.canonF32(src[14]), .w = vec_math.canonF32(src[15]) },
+    };
+    return eng.rt.vec_store.storeMat4(m) catch |err| {
+        eng.aot.setTrap(mapRuntimeErrToTrap(err));
+        return 0;
+    };
+}
+
+pub fn mat4Unpack(handle: ?*anyopaque, actual_tag: u32, payload: u64, out_f32x16: ?[*]f32) i32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const dst = out_f32x16 orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    if (actual_tag != values.TAG_MAT4F) {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    }
+    const m = eng.rt.vec_store.loadMat4(payload) catch |err| {
+        eng.aot.setTrap(mapRuntimeErrToTrap(err));
+        return 0;
+    };
+    dst[0] = m.c0.x; dst[1] = m.c0.y; dst[2] = m.c0.z; dst[3] = m.c0.w;
+    dst[4] = m.c1.x; dst[5] = m.c1.y; dst[6] = m.c1.z; dst[7] = m.c1.w;
+    dst[8] = m.c2.x; dst[9] = m.c2.y; dst[10] = m.c2.z; dst[11] = m.c2.w;
+    dst[12] = m.c3.x; dst[13] = m.c3.y; dst[14] = m.c3.z; dst[15] = m.c3.w;
+    return 1;
+}
+
 pub fn byteViewNew(handle: ?*anyopaque, view_ptr: ?*const TsfgVal, is_writer: u32, out_val: ?*TsfgVal) void {
     const eng = unwrapEngine(handle) orelse return;
     if (out_val) |o| o.* = TsfgVal.undef();

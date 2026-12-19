@@ -984,6 +984,19 @@ TSFG_RT_API int32_t tsfg_rt_map_has_i32(TsfgEngineHandle eng, void* map_raw, int
 TSFG_RT_API int32_t tsfg_rt_set_has_i32(TsfgEngineHandle eng, void* set_raw, int32_t val_i32);
 TSFG_RT_API void    tsfg_rt_set_add_i32(TsfgEngineHandle eng, void* set_raw, int32_t val_i32);
 
+/* Monomorphic Object-Reference-keyed Map / Set C-ABI Fast Paths */
+TSFG_RT_API TsfgVal tsfg_rt_map_get_ref(TsfgEngineHandle eng, void* map_raw, uint32_t key_tag, void* key_raw);
+TSFG_RT_API void    tsfg_rt_map_set_ref(TsfgEngineHandle eng, void* map_raw, uint32_t key_tag, void* key_raw, TsfgVal val);
+TSFG_RT_API int32_t tsfg_rt_map_has_ref(TsfgEngineHandle eng, void* map_raw, uint32_t key_tag, void* key_raw);
+TSFG_RT_API int32_t tsfg_rt_set_has_ref(TsfgEngineHandle eng, void* set_raw, uint32_t val_tag, void* val_raw);
+TSFG_RT_API void    tsfg_rt_set_add_ref(TsfgEngineHandle eng, void* set_raw, uint32_t val_tag, void* val_raw);
+
+/* Direct Unboxed Value-Plane Vec3f/Vec4f/Quatf/Mat4f Pack/Unpack Helpers */
+TSFG_RT_API uint64_t tsfg_rt_vec4_pack(TsfgEngineHandle eng, float x, float y, float z, float w);
+TSFG_RT_API int32_t  tsfg_rt_vec4_unpack(TsfgEngineHandle eng, uint32_t expected_tag, uint32_t actual_tag, uint64_t payload, float* out_xyzw);
+TSFG_RT_API uint64_t tsfg_rt_mat4_pack(TsfgEngineHandle eng, const float* cols_f32x16);
+TSFG_RT_API int32_t  tsfg_rt_mat4_unpack(TsfgEngineHandle eng, uint32_t actual_tag, uint64_t payload, float* out_f32x16);
+
 #ifdef __cplusplus
 }
 #endif

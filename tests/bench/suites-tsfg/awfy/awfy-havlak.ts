@@ -93,9 +93,9 @@ class ControlFlowGraph {
 
 class SimpleLoop {
   counter: i32;
-  basicBlocks: Set<i32>;
+  basicBlocks: Set<BasicBlock>;
   children: SimpleLoop[];
-  childIds: Set<i32>;
+  childSet: Set<SimpleLoop>;
   parent: SimpleLoop | null;
   header: BasicBlock | null;
   isRoot: bool;
@@ -105,9 +105,9 @@ class SimpleLoop {
 
   constructor(counter: i32, bb: BasicBlock | null, isReducible: bool) {
     this.counter = counter;
-    this.basicBlocks = new Set<i32>();
+    this.basicBlocks = new Set<BasicBlock>();
     this.children = [];
-    this.childIds = new Set<i32>();
+    this.childSet = new Set<SimpleLoop>();
     this.parent = null;
     this.header = bb;
     this.isRoot = false;
@@ -115,17 +115,17 @@ class SimpleLoop {
     this.nestingLevel = 0;
     this.depthLevel = 0;
     if (bb !== null) {
-      this.basicBlocks.add(bb.name);
+      this.basicBlocks.add(bb);
     }
   }
 
   addNode(bb: BasicBlock): void {
-    this.basicBlocks.add(bb.name);
+    this.basicBlocks.add(bb);
   }
 
   addChildLoop(loop: SimpleLoop): void {
-    if (!this.childIds.has(loop.counter)) {
-      this.childIds.add(loop.counter);
+    if (!this.childSet.has(loop)) {
+      this.childSet.add(loop);
       this.children.push(loop);
     }
   }
@@ -250,11 +250,8 @@ class HavlakLoopFinder {
   lsg: LoopStructureGraph;
   nonBackPreds: Set<i32>[];
   backPreds: i32[][];
-  number: Map<i32, i32>;
+  number: Map<BasicBlock, i32>;
   maxSize: i32;
-  header: i32[];
-  type: i32[];
-  last: i32[];
   nodes: UnionFindNode[];
 
   constructor(cfg: ControlFlowGraph, lsg: LoopStructureGraph) {
@@ -262,161 +259,30 @@ class HavlakLoopFinder {
     this.lsg = lsg;
     this.nonBackPreds = [];
     this.backPreds = [];
-    this.number = new Map<i32, i32>();
+    this.number = new Map<BasicBlock, i32>();
     this.maxSize = 0;
-    this.header = [];
-    this.type = [];
-    this.last = [];
     this.nodes = [];
   }
 
-  isAncestor(w: i32, v: i32): bool {
-    return w <= v && v <= this.last[w];
-  }
-
-  doDFSIterative(startNode: BasicBlock): void {
-    let lastId: i32 = 0;
-    this.nodes[0].initNode(startNode, 0);
-    this.number.set(startNode.name, 0);
-    const stackNode: BasicBlock[] = [startNode];
-    const stackCur: i32[] = [0];
-    const stackIdx: i32[] = [0];
-    while (toI32(stackNode.length) > 0) {
-      const top: i32 = toI32(stackNode.length) - 1;
-      const curNode: BasicBlock = stackNode[top];
-      const edgeIdx: i32 = stackIdx[top];
-      const edges: BasicBlock[] = curNode.outEdges;
-      if (edgeIdx < toI32(edges.length)) {
-        stackIdx[top] = edgeIdx + 1;
-        const target: BasicBlock = edges[edgeIdx];
-        const num = this.number.get(target.name);
-        if (num === undefined || num === UNVISITED) {
-          lastId = lastId + 1;
-          this.nodes[lastId].initNode(target, lastId);
-          this.number.set(target.name, lastId);
-          stackNode.push(target);
-          stackCur.push(lastId);
-          stackIdx.push(0);
-        }
-      } else {
-        const curDfs: i32 = stackCur[top];
-        this.last[curDfs] = lastId;
-        stackNode.pop();
-        stackCur.pop();
-        stackIdx.pop();
-      }
-    }
-  }
-
-  initAllNodes(): void {
-    const blocks: BasicBlock[] = this.cfg.blocks;
-    const n: i32 = toI32(blocks.length);
-    for (let i: i32 = 0; i < n; i = i + 1) {
-      this.number.set(blocks[i].name, UNVISITED);
-    }
-    const start: BasicBlock | null = this.cfg.startNode;
-    if (start !== null) {
-      this.doDFSIterative(start);
-    }
-  }
-
-  identifyEdges(size: i32): void {
-    for (let w: i32 = 0; w < size; w = w + 1) {
-      this.header[w] = 0;
-      this.type[w] = BB_NONHEADER;
-      const nodeW: BasicBlock | null = this.nodes[w].bb;
-      if (nodeW === null) {
-        this.type[w] = BB_DEAD;
-      } else {
-        this.processEdges(nodeW, w);
-      }
-    }
-  }
-
-  processEdges(nodeW: BasicBlock, w: i32): void {
-    const numPred: i32 = nodeW.getNumPred();
-    if (numPred > 0) {
-      for (let i: i32 = 0; i < numPred; i = i + 1) {
-        const nodeV: BasicBlock = nodeW.inEdges[i];
-        const v: i32 = this.number.get(nodeV.name) ?? UNVISITED;
-        if (v !== UNVISITED) {
-          if (this.isAncestor(w, v)) {
-            this.backPreds[w].push(v);
-          } else {
-            this.nonBackPreds[w].add(v);
-          }
-        }
-      }
-    }
-  }
-
-  stepD(w: i32, nodePool: UnionFindNode[]): void {
-    const bps: i32[] = this.backPreds[w];
-    const n: i32 = toI32(bps.length);
-    for (let i: i32 = 0; i < n; i = i + 1) {
-      const v: i32 = bps[i];
-      if (v !== w) {
-        nodePool.push(this.nodes[v].findSet());
-      } else {
-        this.type[w] = BB_SELF;
-      }
-    }
-  }
-
-  stepEProcessNonBackPreds(
-    w: i32,
-    nodePool: UnionFindNode[],
-    workList: UnionFindNode[],
-    x: UnionFindNode,
-  ): void {
-    const preds: Set<i32> = this.nonBackPreds[x.dfsNumber];
-    for (const iter of preds) {
-      const y: UnionFindNode = this.nodes[iter];
-      const ydash: UnionFindNode = y.findSet();
-      if (!this.isAncestor(w, ydash.dfsNumber)) {
-        this.type[w] = BB_IRREDUCIBLE;
-        this.nonBackPreds[w].add(ydash.dfsNumber);
-      } else if (ydash.dfsNumber !== w) {
-        if (!poolContains(nodePool, ydash)) {
-          workList.push(ydash);
-          nodePool.push(ydash);
-        }
-      }
-    }
-  }
-
-  setLoopAttributes(w: i32, nodePool: UnionFindNode[], loop: SimpleLoop): void {
-    this.nodes[w].loop = loop;
-    const n: i32 = toI32(nodePool.length);
-    for (let i: i32 = 0; i < n; i = i + 1) {
-      const node: UnionFindNode = nodePool[i];
-      this.header[node.dfsNumber] = w;
-      node.unionNode(this.nodes[w]);
-      if (node.loop !== null) {
-        node.loop.setParent(loop);
-      } else if (node.bb !== null) {
-        loop.addNode(node.bb);
-      }
-    }
-  }
-
   findLoops(): void {
-    if (this.cfg.startNode === null) {
+    const start: BasicBlock | null = this.cfg.startNode;
+    if (start === null) {
       return;
     }
     const size: i32 = this.cfg.getNumNodes();
-    this.nonBackPreds = [];
-    this.backPreds = [];
-    this.number = new Map<i32, i32>();
+    if (size <= 0) {
+      return;
+    }
+    const nonBackPreds: Set<i32>[] = [];
+    const backPreds: i32[][] = [];
+    const numMap: Map<BasicBlock, i32> = new Map<BasicBlock, i32>();
+    this.nonBackPreds = nonBackPreds;
+    this.backPreds = backPreds;
+    this.number = numMap;
+
     if (size > this.maxSize) {
-      this.header = [];
-      this.type = [];
-      this.last = [];
       this.nodes = [];
       for (let i: i32 = 0; i < size; i = i + 1) {
-        this.header.push(0);
-        this.type.push(BB_TOP);
-        this.last.push(0);
         this.nodes.push(new UnionFindNode());
       }
       this.maxSize = size;
@@ -425,44 +291,170 @@ class HavlakLoopFinder {
         this.nodes[i] = new UnionFindNode();
       }
     }
+    const nodes: UnionFindNode[] = this.nodes;
     for (let i: i32 = 0; i < size; i = i + 1) {
-      this.nonBackPreds.push(new Set<i32>());
-      this.backPreds.push([]);
+      nonBackPreds.push(new Set<i32>());
+      backPreds.push([]);
     }
 
-    this.initAllNodes();
-    this.identifyEdges(size);
-    this.header[0] = 0;
+    const blocks: BasicBlock[] = this.cfg.blocks;
+    const lsg: LoopStructureGraph = this.lsg;
 
-    for (let w: i32 = size - 1; w >= 0; w = w - 1) {
-      const nodePool: UnionFindNode[] = [];
-      const nodeW: BasicBlock | null = this.nodes[w].bb;
-      if (nodeW !== null) {
-        this.stepD(w, nodePool);
-        const workList: UnionFindNode[] = [];
-        const pn: i32 = toI32(nodePool.length);
-        for (let i: i32 = 0; i < pn; i = i + 1) {
-          workList.push(nodePool[i]);
-        }
-        if (pn !== 0) {
-          this.type[w] = BB_REDUCIBLE;
-        }
-        let wlHead: i32 = 0;
-        while (wlHead < toI32(workList.length)) {
-          const x: UnionFindNode = workList[wlHead];
-          wlHead = wlHead + 1;
-          const nonBackSize: i32 = toI32(this.nonBackPreds[x.dfsNumber].size);
-          if (nonBackSize > MAXNONBACKPREDS) {
-            return;
+    withScratch((arena: ScratchArena): i32 => {
+      const usize32: u32 = toU32(size);
+      const header: ScratchSpan<i32> = arena.allocSpan<i32>(usize32);
+      const type: ScratchSpan<i32> = arena.allocSpan<i32>(usize32);
+      const last: ScratchSpan<i32> = arena.allocSpan<i32>(usize32);
+      for (let i: i32 = 0; i < size; i = i + 1) {
+        header[i] = 0;
+        type[i] = BB_TOP;
+        last[i] = 0;
+      }
+
+      const nBlocks: i32 = toI32(blocks.length);
+      for (let i: i32 = 0; i < nBlocks; i = i + 1) {
+        numMap.set(blocks[i], UNVISITED);
+      }
+
+      // Iterative DFS with scope-hoisted `last` ScratchSpan
+      let lastId: i32 = 0;
+      nodes[0].initNode(start, 0);
+      numMap.set(start, 0);
+      const stackNode: BasicBlock[] = [start];
+      const stackCur: i32[] = [0];
+      const stackIdx: i32[] = [0];
+      while (toI32(stackNode.length) > 0) {
+        const top: i32 = toI32(stackNode.length) - 1;
+        const curNode: BasicBlock = stackNode[top];
+        const edgeIdx: i32 = stackIdx[top];
+        const edges: BasicBlock[] = curNode.outEdges;
+        if (edgeIdx < toI32(edges.length)) {
+          stackIdx[top] = edgeIdx + 1;
+          const target: BasicBlock = edges[edgeIdx];
+          const num = numMap.get(target);
+          if (num === undefined || num === UNVISITED) {
+            lastId = lastId + 1;
+            nodes[lastId].initNode(target, lastId);
+            numMap.set(target, lastId);
+            stackNode.push(target);
+            stackCur.push(lastId);
+            stackIdx.push(0);
           }
-          this.stepEProcessNonBackPreds(w, nodePool, workList, x);
-        }
-        if (toI32(nodePool.length) > 0 || this.type[w] === BB_SELF) {
-          const loop: SimpleLoop = this.lsg.createNewLoop(nodeW, this.type[w] !== BB_IRREDUCIBLE);
-          this.setLoopAttributes(w, nodePool, loop);
+        } else {
+          const curDfs: i32 = stackCur[top];
+          last[curDfs] = lastId;
+          stackNode.pop();
+          stackCur.pop();
+          stackIdx.pop();
         }
       }
-    }
+
+      // Identify edges
+      for (let w: i32 = 0; w < size; w = w + 1) {
+        header[w] = 0;
+        type[w] = BB_NONHEADER;
+        const nodeW: BasicBlock | null = nodes[w].bb;
+        if (nodeW === null) {
+          type[w] = BB_DEAD;
+        } else {
+          const inEdges: BasicBlock[] = nodeW.inEdges;
+          const numPred: i32 = toI32(inEdges.length);
+          for (let i: i32 = 0; i < numPred; i = i + 1) {
+            const nodeV: BasicBlock = inEdges[i];
+            const v: i32 = numMap.get(nodeV) ?? UNVISITED;
+            if (v !== UNVISITED) {
+              if (w <= v && v <= last[w]) {
+                backPreds[w].push(v);
+              } else {
+                nonBackPreds[w].add(v);
+              }
+            }
+          }
+        }
+      }
+      header[0] = 0;
+
+      // Bottom-up loop discovery (reusable non-escaping work buffers across w)
+      const nodePool: UnionFindNode[] = [];
+      const workList: UnionFindNode[] = [];
+      for (let w: i32 = size - 1; w >= 0; w = w - 1) {
+        const nodeW: BasicBlock | null = nodes[w].bb;
+        if (nodeW !== null) {
+          const bps: i32[] = backPreds[w];
+          const bn: i32 = toI32(bps.length);
+          if (bn > 0) {
+            for (let i: i32 = 0; i < bn; i = i + 1) {
+              const v: i32 = bps[i];
+              if (v !== w) {
+                nodePool.push(nodes[v].findSet());
+              } else {
+                type[w] = BB_SELF;
+              }
+            }
+            const pn: i32 = toI32(nodePool.length);
+            if (pn !== 0) {
+              type[w] = BB_REDUCIBLE;
+              for (let i: i32 = 0; i < pn; i = i + 1) {
+                workList.push(nodePool[i]);
+              }
+              let wlHead: i32 = 0;
+              while (wlHead < toI32(workList.length)) {
+                const x: UnionFindNode = workList[wlHead];
+                wlHead = wlHead + 1;
+                const preds: Set<i32> = nonBackPreds[x.dfsNumber];
+                if (toI32(preds.size) > MAXNONBACKPREDS) {
+                  return 0;
+                }
+                for (const iter of preds) {
+                  const y: UnionFindNode = nodes[iter];
+                  const ydash: UnionFindNode = y.findSet();
+                  const ydDfs: i32 = ydash.dfsNumber;
+                  if (!(w <= ydDfs && ydDfs <= last[w])) {
+                    type[w] = BB_IRREDUCIBLE;
+                    nonBackPreds[w].add(ydDfs);
+                  } else if (ydDfs !== w) {
+                    let foundInPool: bool = false;
+                    const curPoolLen: i32 = toI32(nodePool.length);
+                    for (let pi: i32 = 0; pi < curPoolLen; pi = pi + 1) {
+                      if (nodePool[pi] === ydash) {
+                        foundInPool = true;
+                        break;
+                      }
+                    }
+                    if (!foundInPool) {
+                      workList.push(ydash);
+                      nodePool.push(ydash);
+                    }
+                  }
+                }
+              }
+              while (toI32(workList.length) > 0) {
+                workList.pop();
+              }
+            }
+            const fnLen: i32 = toI32(nodePool.length);
+            if (fnLen > 0 || type[w] === BB_SELF) {
+              const loop: SimpleLoop = lsg.createNewLoop(nodeW, type[w] !== BB_IRREDUCIBLE);
+              nodes[w].loop = loop;
+              for (let i: i32 = 0; i < fnLen; i = i + 1) {
+                const node: UnionFindNode = nodePool[i];
+                header[node.dfsNumber] = w;
+                node.unionNode(nodes[w]);
+                if (node.loop !== null) {
+                  node.loop.setParent(loop);
+                } else if (node.bb !== null) {
+                  loop.addNode(node.bb);
+                }
+              }
+              while (toI32(nodePool.length) > 0) {
+                nodePool.pop();
+              }
+            }
+          }
+        }
+      }
+      return 0;
+    });
   }
 }
 

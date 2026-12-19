@@ -9,7 +9,7 @@
 //   - tsfg-aot-avx2 (tsfgc aot --profile release-lto --isa avx2)
 
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { probeEnvironment } from "./../env-probe.mjs";
@@ -322,7 +322,7 @@ export function runTsfgVmTarget(envInfo, targetId, artifact, opts) {
     ? Number(((instructions / (medianChunkNs / 1e9)) / 1e6).toFixed(2))
     : 0;
 
-  const gcAllocsPerIter = Math.round(Number(lastSteady.gcAllocCount ?? 0) / gcDivisor);
+  const gcAllocsPerIter = Math.round(Number(lastSteady.gcAllocDelta ?? lastSteady.gcAllocCount ?? 0) / gcDivisor);
   const gcCollectionsTotal = Number(lastSteady.gcMinorCollections ?? 0) + Number(lastSteady.gcMajorCollections ?? 0);
   const gcCollectionsPerIter = Number((gcCollectionsTotal / gcDivisor).toFixed(3));
 
@@ -348,15 +348,24 @@ export function runTsfgVmTarget(envInfo, targetId, artifact, opts) {
 
 export function compileTsfgAotTarget(envInfo, targetId, tsFile, buildDir, id, entryName = "main") {
   mkdirSync(buildDir, { recursive: true });
-  const isAvx2 = targetId === "tsfg-aot-avx2";
-  const exePath = path.join(buildDir, `${id}.${isAvx2 ? "avx2" : "v2"}.aot`);
+  const isFastMath = targetId === "tsfg-aot-avx2-fastmath";
+  const isAvx2 = targetId === "tsfg-aot-avx2" || isFastMath;
+  const suffix = isFastMath ? "avx2-fastmath" : (isAvx2 ? "avx2" : "v2");
+  const exePath = path.join(buildDir, `${id}.${suffix}.aot`);
   const profile = isAvx2 ? "release-lto" : "release";
   const isa = isAvx2 ? "avx2" : "x86-64-v2";
+  let srcToCompile = tsFile;
+  if (isFastMath) {
+    const rawSrc = readFileSync(tsFile, "utf8");
+    const fmSrc = rawSrc.replace(/^(export\s+function\s+|function\s+)/gm, "@fast_math\n$1");
+    srcToCompile = path.join(buildDir, `${id}.fastmath.ts`);
+    writeFileSync(srcToCompile, fmSrc, "utf8");
+  }
 
   const t0 = nowNs();
   const comp = runTool(
     envInfo.tools.tsfgc,
-    ["aot", tsFile, "--entry", entryName, "--mode", "exe", "--profile", profile, "--isa", isa, "--out", exePath],
+    ["aot", srcToCompile, "--entry", entryName, "--mode", "exe", "--profile", profile, "--isa", isa, "--out", exePath],
     { env: envInfo.tsfgEnv, timeoutMs: 180000 },
   );
   const compileNs = Number(nowNs() - t0);
@@ -470,7 +479,7 @@ export function runTsfgAotTarget(envInfo, targetId, artifact, opts) {
     samplesNs,
     itersPerSample: perChunkIters,
     fuelConsumed: Number(lastSteady.fuelConsumed ?? 0),
-    gcAllocs: 0,
+    gcAllocs: Math.round(Number(lastSteady.gcAllocDelta ?? 0)),
     gcCollections: 0,
     peakRssKb: 0,
   };

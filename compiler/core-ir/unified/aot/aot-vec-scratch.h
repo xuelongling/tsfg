@@ -22,5 +22,9 @@ void lowerScratchSpanSet(FnLowerer &fl, BoxedVal recv, BoxedVal idx, BoxedVal va
 BoxedVal lowerScratchElemSet(FnLowerer &fl, const HirExpr *e);
 void emitReleaseByteViewsList(FnLowerer &fl, const std::vector<LocalSlot> &slots, bool clearAfter);
 void emitScratchRewindMarkSlot(FnLowerer &fl, const LocalSlot &markSlot);
+bool tryBindUnboxedVecConstStmt(FnLowerer &fl, const HirStmt &s, bool mayEscapeBoxed);
+bool tryLoadUnboxedVecLocalBoxed(FnLowerer &fl, llvm::StringRef varName, llvm::StringRef varTy, BoxedVal &outVal);
+bool tryLowerUnboxedVecFieldGet(FnLowerer &fl, const HirExpr *e, BoxedVal &outVal);
+void bindPostAllocScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal spanVal, llvm::StringRef spanTy);
 
 } // namespace tsfg::unified::aot

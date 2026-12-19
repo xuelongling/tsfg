@@ -33,6 +33,7 @@ export const TARGET_CATALOG = [
   // G3: Native AOT
   { id: "tsfg-aot-v2", group: "G3", required: true, label: "tsfg-aot (release x86-64-v2)" },
   { id: "tsfg-aot-avx2", group: "G3", required: true, label: "tsfg-aot (release-lto avx2)" },
+  { id: "tsfg-aot-avx2-fastmath", group: "G3", required: false, label: "tsfg-aot (release-lto avx2 @fast_math)" },
   { id: "cpp-o2-v2", group: "G3", required: true, label: "C++20 clang++ -O2 -march=x86-64-v2" },
   { id: "cpp-o3-native", group: "G3", required: true, label: "C++20 clang++ -O3 -march=native" },
 ];
@@ -383,6 +384,11 @@ export function probeEnvironment(options = {}) {
       available: canAot,
       binary: tsfgcBin,
       version: canAot ? `${tsfgcVer} (release x86-64-v2)` : "unavailable",
+    },
+    "tsfg-aot-avx2-fastmath": {
+      available: Boolean(canAot && hasAvx2),
+      binary: tsfgcBin,
+      version: canAot && hasAvx2 ? `${tsfgcVer} (release-lto avx2 @fast_math)` : "unavailable",
     },
     "tsfg-aot-avx2": {
       available: Boolean(canAot && hasAvx2),

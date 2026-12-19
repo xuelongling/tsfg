@@ -27,6 +27,7 @@ struct HirSroaOptStats {
   uint32_t inlinedCalls = 0;
   uint32_t sroaExplodedLocals = 0;
   uint32_t flattenedStructArrays = 0;
+  uint32_t flattenedValueFields = 0;
 };
 
 HirProgram cloneHirProgram(const HirProgram &src);

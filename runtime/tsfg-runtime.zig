@@ -525,6 +525,15 @@ pub export fn tsfg_rt_set_add(handle: ?*anyopaque, set_raw: ?*anyopaque, val: Ts
 pub export fn tsfg_rt_set_add_i32(handle: ?*anyopaque, set_raw: ?*anyopaque, val_i32: i32) callconv(.c) void { c_coll.set_add_i32(handle, set_raw, val_i32); }
 pub export fn tsfg_rt_set_has(handle: ?*anyopaque, set_raw: ?*anyopaque, val: TsfgVal) callconv(.c) i32 { return c_coll.set_has(handle, set_raw, val); }
 pub export fn tsfg_rt_set_has_i32(handle: ?*anyopaque, set_raw: ?*anyopaque, val_i32: i32) callconv(.c) i32 { return c_coll.set_has_i32(handle, set_raw, val_i32); }
+pub export fn tsfg_rt_map_get_ref(handle: ?*anyopaque, map_raw: ?*anyopaque, key_tag: u32, key_raw: ?*anyopaque) callconv(.c) TsfgVal { return c_coll.map_get_ref(handle, map_raw, key_tag, key_raw); }
+pub export fn tsfg_rt_map_set_ref(handle: ?*anyopaque, map_raw: ?*anyopaque, key_tag: u32, key_raw: ?*anyopaque, val: TsfgVal) callconv(.c) void { c_coll.map_set_ref(handle, map_raw, key_tag, key_raw, val); }
+pub export fn tsfg_rt_map_has_ref(handle: ?*anyopaque, map_raw: ?*anyopaque, key_tag: u32, key_raw: ?*anyopaque) callconv(.c) i32 { return c_coll.map_has_ref(handle, map_raw, key_tag, key_raw); }
+pub export fn tsfg_rt_set_add_ref(handle: ?*anyopaque, set_raw: ?*anyopaque, val_tag: u32, val_raw: ?*anyopaque) callconv(.c) void { c_coll.set_add_ref(handle, set_raw, val_tag, val_raw); }
+pub export fn tsfg_rt_set_has_ref(handle: ?*anyopaque, set_raw: ?*anyopaque, val_tag: u32, val_raw: ?*anyopaque) callconv(.c) i32 { return c_coll.set_has_ref(handle, set_raw, val_tag, val_raw); }
+pub export fn tsfg_rt_vec4_pack(handle: ?*anyopaque, x: f32, y: f32, z: f32, w: f32) callconv(.c) u64 { return c_vb.vec4Pack(handle, x, y, z, w); }
+pub export fn tsfg_rt_vec4_unpack(handle: ?*anyopaque, expected_tag: u32, actual_tag: u32, payload: u64, out_xyzw: ?[*]f32) callconv(.c) i32 { return c_vb.vec4Unpack(handle, expected_tag, actual_tag, payload, out_xyzw); }
+pub export fn tsfg_rt_mat4_pack(handle: ?*anyopaque, cols_f32x16: ?[*]const f32) callconv(.c) u64 { return c_vb.mat4Pack(handle, cols_f32x16); }
+pub export fn tsfg_rt_mat4_unpack(handle: ?*anyopaque, actual_tag: u32, payload: u64, out_f32x16: ?[*]f32) callconv(.c) i32 { return c_vb.mat4Unpack(handle, actual_tag, payload, out_f32x16); }
 pub export fn tsfg_rt_set_delete(handle: ?*anyopaque, set_raw: ?*anyopaque, val: TsfgVal) callconv(.c) i32 { return c_coll.set_delete(handle, set_raw, val); }
 pub export fn tsfg_rt_set_size(set_raw: ?*anyopaque) callconv(.c) u32 { return c_coll.set_size(set_raw); }
 pub export fn tsfg_rt_set_clear(handle: ?*anyopaque, set_raw: ?*anyopaque) callconv(.c) void { c_coll.set_clear(handle, set_raw); }

@@ -10,6 +10,15 @@ FnLowerer::FnLowerer(MlirModuleBuilder &m, const HirFunction &f, uint32_t idx)
   bindingScopes.emplace_back();
   spanScopes.emplace_back();
   byteViewScopes.emplace_back();
+  smallVecScopes.emplace_back();
+}
+
+const FnLowerer::SmallVecLocal *FnLowerer::lookupSmallVec(const std::string &name) const {
+  for (auto it = smallVecScopes.rbegin(); it != smallVecScopes.rend(); ++it) {
+    auto f = it->find(name);
+    if (f != it->end()) return &f->second;
+  }
+  return nullptr;
 }
 
 uint32_t FnLowerer::maxCallArgCountExpr(const HirExpr *e) const {
@@ -70,7 +79,13 @@ uint32_t FnLowerer::maxCallArgCountStmts(const std::vector<HirStmt> &stmts) cons
 
 uint32_t FnLowerer::countVarsInStmt(const HirStmt &s) const {
   uint32_t c = 0;
-  if (s.kind == "var" && mayHoldGcPtrTypeAot(s.type)) c++;
+  if (s.kind == "var" && mayHoldGcPtrTypeAot(s.type)) {
+    c++;
+    if (!s.mutableVar && !s.captured && s.envSlot < 0 && s.expr && s.expr->kind == "array_lit" &&
+        s.expr->args.size() <= 8) {
+      c += 17;
+    }
+  }
   if (s.hasCatch && !s.catchVar.empty()) c++;
   if (s.kind == "try" && !s.finallyBody.empty()) c += 2 + 2 * countVarsInStmts(s.finallyBody);
   if (s.freshEnv) c += 2;
@@ -189,6 +204,15 @@ bool FnLowerer::exprCannotTriggerGc(const HirExpr *e) const {
     for (const auto &a : e->args) if (!exprCannotTriggerGc(a.get())) return false;
     return true;
   }
+  if (k == "string_view" && e->op != "from_string_lossy") {
+    if (!exprCannotTriggerGc(e->receiver ? e->receiver.get() : e->left.get())) return false;
+    for (const auto &a : e->args) if (!exprCannotTriggerGc(a.get())) return false;
+    return true;
+  }
+  if (k == "vec_op") {
+    for (const auto &a : e->args) if (!exprCannotTriggerGc(a.get())) return false;
+    return true;
+  }
   if (k == "call" && !mb.opts.useHotCalls) {
     auto fit = mb.fnIdxById.find(e->target);
     if (fit != mb.fnIdxById.end() && mb.shouldEmitFn(fit->second) &&
@@ -281,8 +305,10 @@ void FnLowerer::pushScope() {
   bindingScopes.emplace_back();
   spanScopes.emplace_back();
   byteViewScopes.emplace_back();
+  smallVecScopes.emplace_back();
 }
 void FnLowerer::popScope() {
+  if (smallVecScopes.size() > 1) smallVecScopes.pop_back();
   if (byteViewScopes.size() > 1) {
     if (!isTerminated() && !byteViewScopes.back().empty()) {
       emitReleaseByteViewsList(*this, byteViewScopes.back(), true);

@@ -46,6 +46,10 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
   }
   if (e->kind == "local") {
+    BoxedVal unboxedVecBoxed;
+    if (isVecMathType(e->type) && tryLoadUnboxedVecLocalBoxed(*this, e->name, e->type, unboxedVecBoxed)) {
+      return unboxedVecBoxed;
+    }
     if (const auto *s = lookupLocal(e->name)) return loadSlot(*s);
     return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
   }
@@ -141,7 +145,14 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     BoxedVal rv = lowerExpr(e->right.get());
     if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
     setCurrentDebugLoc(e->span);
-    return emitBinary(e->op, e->type, lhsTy, e->right ? e->right->type : "", lv, rv);
+    bool elideShift = false;
+    if (e->op == "<<" || e->op == ">>" || e->op == ">>>") {
+      llvm::StringRef opTy = (e->type.empty() || isUnionType(e->type)) ? llvm::StringRef(lhsTy) : llvm::StringRef(e->type);
+      int32_t sw = (opTy == "i64" || opTy == "u64" || opTy == "isize" || opTy == "usize") ? 64
+                 : ((opTy == "i8" || opTy == "u8") ? 8 : ((opTy == "i16" || opTy == "u16") ? 16 : 32));
+      elideShift = canStaticallyElideShiftCheck(e->right.get(), sw);
+    }
+    return emitBinary(e->op, e->type, lhsTy, e->right ? e->right->type : "", lv, rv, elideShift);
   }
 
   if (e->kind == "nullish") {
@@ -222,7 +233,38 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     return nv;
   }
 
+  if (e->kind == "prop_get" && !e->optional && e->target.empty() && e->receiver &&
+      e->receiver->kind == "local" && isVecMathType(e->receiver->type)) {
+    BoxedVal vecFieldFast;
+    if (tryLowerUnboxedVecFieldGet(*this, e, vecFieldFast)) {
+      return vecFieldFast;
+    }
+  }
   if (e->kind == "prop_get" || e->kind == "opt_prop") {
+    if (e->kind == "prop_get" && !e->optional && e->name == "length" &&
+        e->receiver && e->receiver->kind == "local") {
+      if (const auto *sv = lookupSmallVec(e->receiver->name)) {
+        BoxedVal sp = loadSlot(sv->spillSlot);
+        auto isInline = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq,
+                                                    sp.tag, mb.cI16(TAG_UNDEF));
+        auto *inlB = createBlock();
+        auto *heapB = createBlock();
+        auto *mergeB = createBlock();
+        auto resAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
+        mlir::cf::CondBranchOp::create(mb.b, loc(), isInline, inlB, heapB);
+        mb.b.setInsertionPointToStart(inlB);
+        mlir::Value inlLen = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, sv->lenAlloca);
+        mlir::LLVM::StoreOp::create(mb.b, loc(), inlLen, resAlloca);
+        mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+        mb.b.setInsertionPointToStart(heapB);
+        mlir::Value hLen = mb.callRet("tsfg_rt_array_len", mb.i32Ty, {mb.payToPtr(sp.pay)});
+        mlir::LLVM::StoreOp::create(mb.b, loc(), hLen, resAlloca);
+        mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+        mb.b.setInsertionPointToStart(mergeB);
+        mlir::Value finalLen = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, resAlloca);
+        return {mb.cI16(TAG_U32), mb.i32ToPay(finalLen)};
+      }
+    }
     BoxedVal rawRecv = lowerExpr(e->receiver.get());
     bool isOpt = (e->kind == "opt_prop" || e->optional);
     std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
@@ -422,6 +464,41 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     bool isOpt = (e->kind == "opt_elem" || e->optional);
     const HirExpr *idxExpr = !e->args.empty() ? e->args[0].get() : e->right.get();
     if (!isOpt) {
+      if (e->receiver && e->receiver->kind == "local") {
+        if (const auto *sv = lookupSmallVec(e->receiver->name)) {
+          BoxedVal idxV = lowerExpr(idxExpr);
+          if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+          mlir::Value idx32 = mb.payToI32(idxV.pay);
+          BoxedVal sp = loadSlot(sv->spillSlot);
+          auto isInline = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq,
+                                                      sp.tag, mb.cI16(TAG_UNDEF));
+          auto *inlB = createBlock();
+          auto *heapB = createBlock();
+          auto *mergeB = createBlock();
+          auto resSlot = allocLocalSlot(e->type);
+          mlir::cf::CondBranchOp::create(mb.b, loc(), isInline, inlB, heapB);
+          mb.b.setInsertionPointToStart(inlB);
+          mlir::Value curLen = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, sv->lenAlloca);
+          auto inBounds = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, idx32, curLen);
+          auto *okB = createBlock();
+          auto *trapB = createBlock();
+          mlir::cf::CondBranchOp::create(mb.b, loc(), inBounds, okB, trapB);
+          mb.b.setInsertionPointToStart(trapB);
+          setCurrentDebugLoc(e->span);
+          emitSetTrap(RT_TRAP_BOUNDS);
+          mb.b.setInsertionPointToStart(okB);
+          auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, sv->inlineBufPtr,
+                                              llvm::ArrayRef<mlir::LLVM::GEPArg>{idx32});
+          storeSlot(resSlot, mb.loadTsfgVal(ep));
+          mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+          mb.b.setInsertionPointToStart(heapB);
+          setCurrentDebugLoc(e->span);
+          storeSlot(resSlot, emitContainerGetVal(sp, idx32, sv->arrTy));
+          if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+          mb.b.setInsertionPointToStart(mergeB);
+          return loadSlot(resSlot);
+        }
+      }
       int64_t elidedOff = 0;
       if (const auto *elided = findElidedViewAccess(e->receiver.get(), idxExpr, elidedOff)) {
         mlir::Value idx32 = (elidedOff < 0)
@@ -441,6 +518,26 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       recv = loadSlot(recvSlot);
       setCurrentDebugLoc(e->span);
       if (isScratchSpanType(recvBaseTy)) {
+        if (e->receiver && e->receiver->kind == "local" && !activeScratchSpanPtrs.empty()) {
+          if (const auto *vb = lookupBinding(e->receiver->name)) {
+            auto cit = activeScratchSpanPtrs.find(vb->bindingId);
+            if (cit != activeScratchSpanPtrs.end() &&
+                (idxExpr && (idxExpr->type == "u32" || idxExpr->type == "u16" || idxExpr->type == "u8" || idxExpr->type == "i32" || idxExpr->type == "i16" || idxExpr->type == "i8"))) {
+              mlir::Value idx32 = mb.payToI32(idx.pay);
+              auto inB = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, idx32, cit->second.len32);
+              auto *okB = createBlock();
+              auto *trapB = createBlock();
+              mlir::cf::CondBranchOp::create(mb.b, loc(), inB, okB, trapB);
+              mb.b.setInsertionPointToStart(trapB);
+              emitSetTrap(RT_TRAP_BOUNDS);
+              mb.b.setInsertionPointToStart(okB);
+              ElidedViewCtx tmpCtx;
+              tmpCtx.elemType = e->type;
+              tmpCtx.hoistedDataPtr = cit->second.dataPtr;
+              return emitElidedSpanGet(tmpCtx, idx32, e->type);
+            }
+          }
+        }
         return lowerScratchSpanGet(*this, recv, idx, recvBaseTy, idxExpr ? idxExpr->type : "");
       }
       auto idx32 = mb.payToI32(idx.pay);
@@ -476,6 +573,43 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     }
     const HirExpr *idxExpr = !e->args.empty() ? e->args[0].get() : e->left.get();
     const HirExpr *rhsNode = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
+    if ((e->op.empty() || e->op == "=") && e->receiver && e->receiver->kind == "local") {
+      if (const auto *sv = lookupSmallVec(e->receiver->name)) {
+        BoxedVal idxV = lowerExpr(idxExpr);
+        if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        LocalSlot idxSlot = rootVal(idxV, idxExpr ? idxExpr->type : "i32");
+        BoxedVal rv = emitObjCloneIfValue(lowerExpr(rhsNode), e->type, rhsNode);
+        if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        mlir::Value idx32 = mb.payToI32(loadSlot(idxSlot).pay);
+        BoxedVal sp = loadSlot(sv->spillSlot);
+        auto isInline = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq,
+                                                    sp.tag, mb.cI16(TAG_UNDEF));
+        auto *inlB = createBlock();
+        auto *heapB = createBlock();
+        auto *mergeB = createBlock();
+        mlir::cf::CondBranchOp::create(mb.b, loc(), isInline, inlB, heapB);
+        mb.b.setInsertionPointToStart(inlB);
+        mlir::Value curLen = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, sv->lenAlloca);
+        auto inBounds = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, idx32, curLen);
+        auto *okB = createBlock();
+        auto *trapB = createBlock();
+        mlir::cf::CondBranchOp::create(mb.b, loc(), inBounds, okB, trapB);
+        mb.b.setInsertionPointToStart(trapB);
+        setCurrentDebugLoc(e->span);
+        emitSetTrap(RT_TRAP_BOUNDS);
+        mb.b.setInsertionPointToStart(okB);
+        auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, sv->inlineBufPtr,
+                                            llvm::ArrayRef<mlir::LLVM::GEPArg>{idx32});
+        mb.storeTsfgVal(ep, rv);
+        mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+        mb.b.setInsertionPointToStart(heapB);
+        setCurrentDebugLoc(e->span);
+        emitArraySetSlot(sv->spillSlot, idx32, rv);
+        if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+        mb.b.setInsertionPointToStart(mergeB);
+        return rv;
+      }
+    }
     int64_t elidedOff = 0;
     if (const auto *elided = findElidedViewAccess(e->receiver.get(), idxExpr, elidedOff)) {
       auto evalElidedIdx = [&]() -> mlir::Value {
@@ -971,23 +1105,39 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
   }
 
   if (e->kind == "string_view") {
+    const HirExpr *recvNode = e->receiver ? e->receiver.get() : e->left.get();
     if (e->op == "byte_length") {
-      BoxedVal rawRecv = lowerExpr(e->receiver ? e->receiver.get() : e->left.get());
+      BoxedVal rawRecv = lowerExpr(recvNode);
       return withOptionalRecv(rawRecv, e->optional, e->type, [&](BoxedVal rv) -> BoxedVal {
         auto blen = mb.callRet("tsfg_rt_string_view_byte_len", mb.i32Ty, {engArg, mb.payToPtr(rv.pay)});
-        emitCheckTrapOrExc();
+        emitCheckTrapOnly();
         return {mb.cI16(TAG_U32), mb.i32ToPay(blen)};
       });
     }
     if (e->op == "byte_at") {
-      BoxedVal rawRecv = lowerExpr(e->receiver ? e->receiver.get() : e->left.get());
+      const HirExpr *idxNode = !e->args.empty() ? e->args[0].get() : nullptr;
+      if (!e->optional) {
+        int64_t elidedOff = 0;
+        if (const auto *elided = findElidedViewAccess(recvNode, idxNode, elidedOff)) {
+          mlir::Value idx32 = (elidedOff < 0)
+                                  ? mb.payToI32(lowerExpr(idxNode).pay)
+                                  : emitElidedIndexI32(*elided, elidedOff);
+          if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+          return emitElidedSpanGet(*elided, idx32, "u8");
+        }
+      }
+      BoxedVal rawRecv = lowerExpr(recvNode);
+      const bool idxNoGc = exprCannotTriggerGc(idxNode);
       return withOptionalRecv(rawRecv, e->optional, e->type, [&](BoxedVal rv) -> BoxedVal {
-        auto recvSlot = rootVal(rv, "string");
-        BoxedVal idx = lowerExpr(!e->args.empty() ? e->args[0].get() : nullptr);
-        auto freshRecv = loadSlot(recvSlot);
+        LocalSlot recvSlot;
+        if (!idxNoGc) recvSlot = rootVal(rv, "string");
+        BoxedVal idx = lowerExpr(idxNode);
+        if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        BoxedVal freshRecv = idxNoGc ? rv : loadSlot(recvSlot);
+        setCurrentDebugLoc(e->span);
         auto bval = mb.callRet("tsfg_rt_string_view_byte_at", mb.i32Ty,
-                                     {engArg, mb.payToPtr(freshRecv.pay), mb.payToI32(idx.pay)});
-        emitCheckTrapOrExc();
+                               {engArg, mb.payToPtr(freshRecv.pay), mb.payToI32(idx.pay)});
+        emitCheckTrapOnly();
         return {mb.cI16(TAG_U32), mb.i32ToPay(bval)};
       });
     }
@@ -995,15 +1145,22 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       return lowerExpr(e->left ? e->left.get() : e->receiver.get());
     }
     BoxedVal src = lowerExpr(e->left ? e->left.get() : e->receiver.get());
+    if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
     if (e->op == "from_string_lossy") {
       auto p = mb.callRet("tsfg_rt_string_to_lossy_view", mb.ptrTy, {engArg, mb.payToPtr(src.pay)});
       emitCheckTrapOrExc();
       return {mb.cI16(TAG_STRING), mb.ptrToPay(p)};
     }
+    if (mb.useLinuxX64FastIntrinsics()) {
+      setCurrentDebugLoc(e->span);
+      mb.callVoid("__tsfg_rt_str_strict_check", {engArg, mb.payToPtr(src.pay)});
+      emitCheckTrapOnly();
+      return src;
+    }
     auto srcSlot = rootVal(src, "string");
     auto svBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(1), 8);
     mb.callRet("tsfg_rt_string_to_strict_view", mb.i32Ty, {engArg, mb.payToPtr(loadSlot(srcSlot).pay), svBuf});
-    emitCheckTrapOrExc();
+    emitCheckTrapOnly();
     return loadSlot(srcSlot);
   }
 

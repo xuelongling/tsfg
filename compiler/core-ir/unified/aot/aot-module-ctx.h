@@ -256,6 +256,33 @@ struct FnLowerer {
   std::vector<std::vector<LocalSlot>> byteViewScopes;
   std::vector<ElidedViewCtx> elidedViewStack;
 
+  // Scope-level cached `{dataPtr, len32}` for ScratchSpan bindings inside `withScratch`
+  struct CachedScratchSpanPtr {
+    mlir::Value dataPtr;
+    mlir::Value len32;
+    int32_t elemKind = -1;
+    bool isWritable = false;
+  };
+  std::map<LexicalBindingId, CachedScratchSpanPtr> activeScratchSpanPtrs;
+
+  // Scope-level unboxed SIMD SSA values (`vector<2xf32>`, `vector<4xf32>`, `4 x vector<4xf32>`)
+  // for immutable non-captured `const v: Vec2f | Vec3f | Vec4f | Quatf | Mat4f` locals
+  std::map<LexicalBindingId, mlir::Value> activeUnboxedVec2;
+  std::map<LexicalBindingId, mlir::Value> activeUnboxedVec4;
+  std::map<LexicalBindingId, std::vector<mlir::Value>> activeUnboxedMat4;
+
+  // Stack-inlined 16-slot GC-rooted SmallVec for non-escaping local `const arr: T[] = []`
+  struct SmallVecLocal {
+    uint32_t inlineCap = 16;
+    mlir::Value lenAlloca;
+    LocalSlot spillSlot;
+    mlir::Value inlineBufPtr;
+    std::string arrTy;
+    std::string elemTy;
+  };
+  std::vector<std::map<std::string, SmallVecLocal>> smallVecScopes;
+  const SmallVecLocal *lookupSmallVec(const std::string &name) const;
+
   struct LoopCtx {
     std::vector<std::string> labels;
     mlir::Block *continueBlk = nullptr;
@@ -391,7 +418,8 @@ struct FnLowerer {
 
   // Binary arithmetic & cast/convert lowering (`aot-cast-arith.cpp`).
   BoxedVal emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::StringRef lhsTy,
-                      llvm::StringRef rhsTy, BoxedVal l, BoxedVal r);
+                      llvm::StringRef rhsTy, BoxedVal l, BoxedVal r, bool elideShiftCheck = false);
+  bool canStaticallyElideShiftCheck(const HirExpr *rhsExpr, int32_t shiftWidth) const;
   BoxedVal lowerCastConvertExpr(const HirExpr *e);
 
   // Core expression lowering (`aot-expr-ops.cpp`, `aot-object-alloc.cpp`).

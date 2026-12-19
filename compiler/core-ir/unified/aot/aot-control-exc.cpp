@@ -29,6 +29,40 @@ void FnLowerer::emitStoreToLValue(const HirExpr *lhs, BoxedVal v) {
     }
   } else if (lhs->kind == "elem_get") {
     const HirExpr *idxExpr = !lhs->args.empty() ? lhs->args[0].get() : lhs->right.get();
+    if (!lhs->optional && lhs->receiver && lhs->receiver->kind == "local") {
+      if (const auto *sv = lookupSmallVec(lhs->receiver->name)) {
+        LocalSlot vSlot = rootVal(v, sv->elemTy);
+        BoxedVal idxV = lowerExpr(idxExpr);
+        if (isTerminated()) return;
+        mlir::Value idx32 = mb.payToI32(idxV.pay);
+        BoxedVal liveV = loadSlot(vSlot);
+        BoxedVal sp = loadSlot(sv->spillSlot);
+        auto isInline = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq,
+                                                    sp.tag, mb.cI16(TAG_UNDEF));
+        auto *inlB = createBlock();
+        auto *heapB = createBlock();
+        auto *mergeB = createBlock();
+        mlir::cf::CondBranchOp::create(mb.b, loc(), isInline, inlB, heapB);
+        mb.b.setInsertionPointToStart(inlB);
+        mlir::Value curLen = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, sv->lenAlloca);
+        auto inBounds = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, idx32, curLen);
+        auto *okB = createBlock();
+        auto *trapB = createBlock();
+        mlir::cf::CondBranchOp::create(mb.b, loc(), inBounds, okB, trapB);
+        mb.b.setInsertionPointToStart(trapB);
+        emitSetTrap(RT_TRAP_BOUNDS);
+        mb.b.setInsertionPointToStart(okB);
+        auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, sv->inlineBufPtr,
+                                            llvm::ArrayRef<mlir::LLVM::GEPArg>{idx32});
+        mb.storeTsfgVal(ep, liveV);
+        mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+        mb.b.setInsertionPointToStart(heapB);
+        emitArraySetSlot(sv->spillSlot, idx32, liveV);
+        if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+        mb.b.setInsertionPointToStart(mergeB);
+        return;
+      }
+    }
     int64_t elidedOff = 0;
     if (const auto *elided = findElidedViewAccess(lhs->receiver.get(), idxExpr, elidedOff)) {
       mlir::Value idx32 = (elidedOff < 0) ? mb.payToI32(lowerExpr(idxExpr).pay)
@@ -626,10 +660,277 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
   mb.error = "[unified-mlir-unsupported-stmt] unknown HIR stmt kind '" + s.kind + "'";
 }
 
+
+namespace {
+
+bool stmtTreeMayAllocOrRewindScratchExpr(const HirExpr *e, const HirProgram &prog) {
+  if (!e) return false;
+  if (e->kind == "scratch_op") return true;
+  if (e->kind == "call_indirect" || e->kind == "opt_call") return true;
+  if (e->kind == "call" || e->kind == "method_call" || e->kind == "super_method" || e->kind == "new") {
+    if (llvm::StringRef(e->target).starts_with("extern:")) return true;
+    const HirFunction *cf = prog.findFunction(e->target);
+    if (!cf) return true;
+    bool hasNoAlloc = false;
+    for (const auto &mk : cf->markers) {
+      if (mk == "no_alloc" || mk == "@no_alloc") { hasNoAlloc = true; break; }
+    }
+    if (!hasNoAlloc) return true;
+  }
+  if (stmtTreeMayAllocOrRewindScratchExpr(e->left.get(), prog)) return true;
+  if (stmtTreeMayAllocOrRewindScratchExpr(e->right.get(), prog)) return true;
+  if (stmtTreeMayAllocOrRewindScratchExpr(e->cond.get(), prog)) return true;
+  if (stmtTreeMayAllocOrRewindScratchExpr(e->thenExpr.get(), prog)) return true;
+  if (stmtTreeMayAllocOrRewindScratchExpr(e->elseExpr.get(), prog)) return true;
+  if (stmtTreeMayAllocOrRewindScratchExpr(e->receiver.get(), prog)) return true;
+  for (const auto &a : e->args) if (stmtTreeMayAllocOrRewindScratchExpr(a.get(), prog)) return true;
+  for (const auto &p : e->props) if (stmtTreeMayAllocOrRewindScratchExpr(p.value.get(), prog)) return true;
+  return false;
+}
+
+bool stmtTreeMayAllocOrRewindScratchStmt(const HirStmt &s, const HirProgram &prog) {
+  if (s.kind == "scratch_scope") return true;
+  if (stmtTreeMayAllocOrRewindScratchExpr(s.expr.get(), prog)) return true;
+  if (stmtTreeMayAllocOrRewindScratchExpr(s.cond.get(), prog)) return true;
+  if (stmtTreeMayAllocOrRewindScratchExpr(s.update.get(), prog)) return true;
+  if (s.init && stmtTreeMayAllocOrRewindScratchStmt(*s.init, prog)) return true;
+  for (const auto &x : s.thenStmts) if (stmtTreeMayAllocOrRewindScratchStmt(x, prog)) return true;
+  for (const auto &x : s.elseStmts) if (stmtTreeMayAllocOrRewindScratchStmt(x, prog)) return true;
+  for (const auto &x : s.body) if (stmtTreeMayAllocOrRewindScratchStmt(x, prog)) return true;
+  for (const auto &x : s.catchBody) if (stmtTreeMayAllocOrRewindScratchStmt(x, prog)) return true;
+  for (const auto &x : s.finallyBody) if (stmtTreeMayAllocOrRewindScratchStmt(x, prog)) return true;
+  for (const auto &cs : s.cases) {
+    if (stmtTreeMayAllocOrRewindScratchExpr(cs.test.get(), prog)) return true;
+    for (const auto &x : cs.body) if (stmtTreeMayAllocOrRewindScratchStmt(x, prog)) return true;
+  }
+  return false;
+}
+
+bool checkSmallVecEscapesExpr(const HirExpr *e, llvm::StringRef varName);
+
+bool isAllowedSmallVecParentExpr(const HirExpr *e, llvm::StringRef varName) {
+  if (!e) return false;
+  if (e->kind == "prop_get" && !e->optional && e->target.empty() && e->name == "length" &&
+      e->receiver && e->receiver->kind == "local" && e->receiver->name == varName) {
+    return true;
+  }
+  if (e->kind == "arr_op" && !e->optional && e->receiver &&
+      e->receiver->kind == "local" && e->receiver->name == varName) {
+    if (e->op == "length" && e->args.empty()) return true;
+    if (e->op == "pop" && e->args.empty()) return true;
+    if (e->op == "push" && e->args.size() == 1 && e->args[0] && e->args[0]->kind != "spread") {
+      return !checkSmallVecEscapesExpr(e->args[0].get(), varName);
+    }
+    return false;
+  }
+  if (e->kind == "elem_get" && !e->optional && e->receiver &&
+      e->receiver->kind == "local" && e->receiver->name == varName) {
+    const HirExpr *idxE = !e->args.empty() ? e->args[0].get() : e->right.get();
+    return idxE && !checkSmallVecEscapesExpr(idxE, varName);
+  }
+  if (e->kind == "elem_set" && !e->optional && (e->op.empty() || e->op == "=") &&
+      e->receiver && e->receiver->kind == "local" && e->receiver->name == varName) {
+    const HirExpr *idxE = !e->args.empty() ? e->args[0].get() : e->left.get();
+    const HirExpr *rhsE = (e->args.size() >= 2) ? e->args[1].get() : e->right.get();
+    return idxE && rhsE && !checkSmallVecEscapesExpr(idxE, varName) &&
+           !checkSmallVecEscapesExpr(rhsE, varName);
+  }
+  if (e->kind == "assign" && (e->op.empty() || e->op == "=") && e->left &&
+      e->left->kind == "elem_get" && !e->left->optional && e->left->receiver &&
+      e->left->receiver->kind == "local" && e->left->receiver->name == varName) {
+    const HirExpr *idxE = !e->left->args.empty() ? e->left->args[0].get() : e->left->right.get();
+    return idxE && e->right && !checkSmallVecEscapesExpr(idxE, varName) &&
+           !checkSmallVecEscapesExpr(e->right.get(), varName);
+  }
+  return false;
+}
+
+bool checkSmallVecEscapesExpr(const HirExpr *e, llvm::StringRef varName) {
+  if (!e) return false;
+  if (isAllowedSmallVecParentExpr(e, varName)) return false;
+  if (e->kind == "local" && e->name == varName) return true;
+  if (e->kind == "env_var" && e->name == varName) return true;
+  if (checkSmallVecEscapesExpr(e->left.get(), varName)) return true;
+  if (checkSmallVecEscapesExpr(e->right.get(), varName)) return true;
+  if (checkSmallVecEscapesExpr(e->cond.get(), varName)) return true;
+  if (checkSmallVecEscapesExpr(e->thenExpr.get(), varName)) return true;
+  if (checkSmallVecEscapesExpr(e->elseExpr.get(), varName)) return true;
+  if (checkSmallVecEscapesExpr(e->receiver.get(), varName)) return true;
+  for (const auto &a : e->args) if (checkSmallVecEscapesExpr(a.get(), varName)) return true;
+  for (const auto &p : e->props) if (checkSmallVecEscapesExpr(p.value.get(), varName)) return true;
+  return false;
+}
+
+bool checkSmallVecEscapesOrShadowedStmt(const HirStmt &s, llvm::StringRef varName) {
+  if (s.freshEnv) return true;
+  if ((s.kind == "var" || s.kind == "for_of") && s.name == varName) return true;
+  for (const auto &iv : s.iterVars) if (iv == varName) return true;
+  if (s.kind == "try" && s.hasCatch && s.catchVar == varName) return true;
+  if (checkSmallVecEscapesExpr(s.expr.get(), varName)) return true;
+  if (checkSmallVecEscapesExpr(s.cond.get(), varName)) return true;
+  if (checkSmallVecEscapesExpr(s.update.get(), varName)) return true;
+  if (s.init && checkSmallVecEscapesOrShadowedStmt(*s.init, varName)) return true;
+  for (const auto &x : s.thenStmts) if (checkSmallVecEscapesOrShadowedStmt(x, varName)) return true;
+  for (const auto &x : s.elseStmts) if (checkSmallVecEscapesOrShadowedStmt(x, varName)) return true;
+  for (const auto &x : s.body) if (checkSmallVecEscapesOrShadowedStmt(x, varName)) return true;
+  for (const auto &x : s.catchBody) if (checkSmallVecEscapesOrShadowedStmt(x, varName)) return true;
+  for (const auto &x : s.finallyBody) if (checkSmallVecEscapesOrShadowedStmt(x, varName)) return true;
+  for (const auto &cs : s.cases) {
+    if (checkSmallVecEscapesExpr(cs.test.get(), varName)) return true;
+    for (const auto &x : cs.body) if (checkSmallVecEscapesOrShadowedStmt(x, varName)) return true;
+  }
+  return false;
+}
+
+bool vecLocalMayEscapeBoxedExpr(const HirExpr *e, llvm::StringRef varName) {
+  if (!e) return false;
+  if (e->kind == "prop_get" && !e->optional && e->target.empty() &&
+      e->receiver && e->receiver->kind == "local" && e->receiver->name == varName) {
+    return false;
+  }
+  if (e->kind == "vec_op") {
+    for (const auto &a : e->args) {
+      if (a && a->kind == "local" && a->name == varName) continue;
+      if (vecLocalMayEscapeBoxedExpr(a.get(), varName)) return true;
+    }
+    return false;
+  }
+  if (e->kind == "local" && e->name == varName) return true;
+  if (vecLocalMayEscapeBoxedExpr(e->left.get(), varName)) return true;
+  if (vecLocalMayEscapeBoxedExpr(e->right.get(), varName)) return true;
+  if (vecLocalMayEscapeBoxedExpr(e->cond.get(), varName)) return true;
+  if (vecLocalMayEscapeBoxedExpr(e->thenExpr.get(), varName)) return true;
+  if (vecLocalMayEscapeBoxedExpr(e->elseExpr.get(), varName)) return true;
+  if (vecLocalMayEscapeBoxedExpr(e->receiver.get(), varName)) return true;
+  for (const auto &a : e->args) if (vecLocalMayEscapeBoxedExpr(a.get(), varName)) return true;
+  for (const auto &p : e->props) if (vecLocalMayEscapeBoxedExpr(p.value.get(), varName)) return true;
+  return false;
+}
+
+bool vecLocalMayEscapeBoxedStmt(const HirStmt &s, llvm::StringRef varName) {
+  if (vecLocalMayEscapeBoxedExpr(s.expr.get(), varName)) return true;
+  if (vecLocalMayEscapeBoxedExpr(s.cond.get(), varName)) return true;
+  if (vecLocalMayEscapeBoxedExpr(s.update.get(), varName)) return true;
+  if (s.init && vecLocalMayEscapeBoxedStmt(*s.init, varName)) return true;
+  for (const auto &x : s.thenStmts) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
+  for (const auto &x : s.elseStmts) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
+  for (const auto &x : s.body) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
+  for (const auto &x : s.catchBody) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
+  for (const auto &x : s.finallyBody) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
+  for (const auto &cs : s.cases) {
+    if (vecLocalMayEscapeBoxedExpr(cs.test.get(), varName)) return true;
+    for (const auto &x : cs.body) if (vecLocalMayEscapeBoxedStmt(x, varName)) return true;
+  }
+  return false;
+}
+
+} // namespace
+
 void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
-  for (const auto &s : stmts) {
+  struct PendingScratchBind {
+    LexicalBindingId bid;
+    LocalSlot slot;
+    std::string type;
+  };
+  std::vector<PendingScratchBind> pendingScratchSpans;
+  for (size_t i = 0; i < stmts.size(); ++i) {
+    const HirStmt &s = stmts[i];
+
+    // (a) Non-escaping local `const arr: T[] = [...]` -> 16-slot stack/frame_mem SmallVec!
+    if (s.kind == "var" && !s.mutableVar && !s.captured && s.envSlot < 0 && !s.name.empty() &&
+        !isUnionType(s.type) && isArrayType(s.type) &&
+        s.expr && s.expr->kind == "array_lit" && s.expr->args.size() <= 8) {
+      bool allNonSpread = true;
+      for (const auto &el : s.expr->args) {
+        if (!el || el->kind == "spread") { allNonSpread = false; break; }
+      }
+      bool escapes = !allNonSpread;
+      for (size_t j = i + 1; !escapes && j < stmts.size(); ++j) {
+        if (checkSmallVecEscapesOrShadowedStmt(stmts[j], s.name)) escapes = true;
+      }
+      if (!escapes) {
+        setCurrentDebugLoc(s.span);
+        std::string elemTy = unwrapArrayElemTypeAot(s.type);
+        const uint32_t cap = mayHoldGcPtrTypeAot(elemTy) ? 6u : 16u;
+        mlir::Value lenAlloca;
+        mlir::Value inlineBuf;
+        {
+          mlir::OpBuilder::InsertionGuard ig(mb.b);
+          mb.b.setInsertionPointToStart(entryBlk);
+          lenAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
+        }
+        if (mayHoldGcPtrTypeAot(elemTy) && !noGcFastFrameActive && frameMemPtr &&
+            nextFrameSlot + cap <= frameSlotCount) {
+          inlineBuf = makeFrameSlotAt(nextFrameSlot, elemTy).valPtr;
+          nextFrameSlot += cap;
+        } else {
+          mlir::OpBuilder::InsertionGuard ig(mb.b);
+          mb.b.setInsertionPointToStart(entryBlk);
+          inlineBuf = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, mb.cI32(cap), 16);
+        }
+        LocalSlot spillSlot = allocLocalSlot(s.type);
+        storeSlot(spillSlot, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
+        mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(0), lenAlloca);
+        for (size_t k = 0; k < s.expr->args.size(); ++k) {
+          BoxedVal ev = emitObjCloneIfValue(lowerExpr(s.expr->args[k].get()), elemTy, s.expr->args[k].get());
+          if (isTerminated()) break;
+          auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, inlineBuf,
+                                              llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(k)});
+          mb.storeTsfgVal(ep, ev);
+          mlir::LLVM::StoreOp::create(mb.b, loc(), mb.cI32(static_cast<int32_t>(k + 1)), lenAlloca);
+        }
+        if (isTerminated()) break;
+        SmallVecLocal sv;
+        sv.inlineCap = cap;
+        sv.lenAlloca = lenAlloca;
+        sv.spillSlot = spillSlot;
+        sv.inlineBufPtr = inlineBuf;
+        sv.arrTy = s.type;
+        sv.elemTy = elemTy;
+        smallVecScopes.back()[s.name] = std::move(sv);
+        recordLocalBinding(s.name, s.type, true, false, nullptr);
+        continue;
+      }
+    }
+
+    // (b) Immutable `const v: Vec2f | Vec3f | Vec4f | Quatf | Mat4f = ...` -> Unboxed SIMD SSA!
+    if (s.kind == "var" && !s.mutableVar && !s.captured && s.envSlot < 0 && !s.name.empty() &&
+        isVecMathType(s.type) && s.expr) {
+      bool mayEsc = false;
+      for (size_t j = i + 1; !mayEsc && j < stmts.size(); ++j) {
+        if (vecLocalMayEscapeBoxedStmt(stmts[j], s.name)) mayEsc = true;
+      }
+      setCurrentDebugLoc(s.span);
+      if (tryBindUnboxedVecConstStmt(*this, s, mayEsc)) {
+        if (isTerminated()) break;
+        continue;
+      }
+    }
+
     FnLowerer::lowerStmt(s);
     if (isTerminated()) break;
+
+    // (c) Scope-level `{dataPtr, len32}` binding for `const sp = arena.allocSpan<T>(...)`
+    //     when NO subsequent statement in `stmts` can allocate/grow/rewind the scratch arena!
+    if (s.kind == "var" && !s.mutableVar && !s.captured && s.envSlot < 0 && !s.name.empty() &&
+        isScratchSpanType(s.type) && s.expr && s.expr->kind == "scratch_op" &&
+        (s.expr->op == "alloc_span" || s.expr->op == "alloc_read_span")) {
+      const auto *vb = lookupBinding(s.name);
+      const auto *sl = lookupLocal(s.name);
+      if (vb && sl) {
+        pendingScratchSpans.push_back({vb->bindingId, *sl, s.type});
+      }
+      bool laterScratchTouch = false;
+      for (size_t j = i + 1; !laterScratchTouch && j < stmts.size(); ++j) {
+        if (stmtTreeMayAllocOrRewindScratchStmt(stmts[j], mb.prog)) laterScratchTouch = true;
+      }
+      if (!laterScratchTouch) {
+        for (const auto &ps : pendingScratchSpans) {
+          bindPostAllocScratchSpanPtr(*this, ps.bid, loadSlot(ps.slot), ps.type);
+        }
+        pendingScratchSpans.clear();
+      }
+    }
   }
 }
 

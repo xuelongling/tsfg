@@ -580,6 +580,11 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("tsfg_rt_map_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_add_i32", voidTy, {ptrTy, ptrTy, i32Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_get_ref", voidTy, {ptrTy, ptrTy, ptrTy, i32Ty, ptrTy}, true);
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_set_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy, ptrTy}, false, {4u});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_set_add_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_set_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
     } else {
       MlirModuleBuilder::declareExtern("tsfg_rt_throw", voidTy, {ptrTy, i64Ty, i64Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_take_exc", sysvPairTy, {ptrTy});
@@ -605,8 +610,18 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("tsfg_rt_map_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_add_i32", voidTy, {ptrTy, ptrTy, i32Ty});
       MlirModuleBuilder::declareExtern("tsfg_rt_set_has_i32", i32Ty, {ptrTy, ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_get_ref", sysvPairTy, {ptrTy, ptrTy, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_set_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy, i64Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("tsfg_rt_map_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_set_add_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("tsfg_rt_set_has_ref", i32Ty, {ptrTy, ptrTy, i32Ty, ptrTy});
     }
+    MlirModuleBuilder::declareExtern("tsfg_rt_vec4_pack", i64Ty, {ptrTy, f32Ty, f32Ty, f32Ty, f32Ty});
+    MlirModuleBuilder::declareExtern("tsfg_rt_vec4_unpack", i32Ty, {ptrTy, i32Ty, i32Ty, i64Ty, ptrTy});
+    MlirModuleBuilder::declareExtern("tsfg_rt_mat4_pack", i64Ty, {ptrTy, ptrTy});
+    MlirModuleBuilder::declareExtern("tsfg_rt_mat4_unpack", i32Ty, {ptrTy, i32Ty, i64Ty, ptrTy});
     if (useLinuxX64FastIntrinsics()) {
+      MlirModuleBuilder::declareExtern("__tsfg_rt_str_strict_check", voidTy, {ptrTy, ptrTy});
       MlirModuleBuilder::declareExtern("__tsfg_noalias_view_ptr", ptrTy, {ptrTy, i32Ty, i32Ty});
       MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_scalar_direct", i64Ty, {ptrTy, i32Ty});
       MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_scalar_direct", voidTy, {ptrTy, i32Ty, i64Ty});

@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -320,8 +321,11 @@ struct HirProgram {
   std::map<std::string, size_t> typeIndexById;
   std::map<std::string, size_t> typeIndexByName;
   std::map<std::string, size_t> globalIndexById;
+  std::set<std::string> immutableValueTypeIds;
+  bool hasFrozenValueImmutability = false;
 
   void buildIndexes();
+  void freezeImmutableValueTypes();
   const HirFunction *findFunction(llvm::StringRef id) const;
   const HirTypeDecl *findType(llvm::StringRef idOrName) const;
   const HirGlobal *findGlobal(llvm::StringRef id) const;

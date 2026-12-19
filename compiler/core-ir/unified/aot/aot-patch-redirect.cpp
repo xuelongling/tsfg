@@ -273,6 +273,20 @@ size_t countFnInstructions(const llvm::Function &f) {
   return n;
 }
 
+uint64_t sumEntryStaticAllocaBytes(const llvm::Function &f) {
+  if (f.isDeclaration() || f.empty()) return 0;
+  const llvm::DataLayout &dl = f.getDataLayout();
+  uint64_t total = 0;
+  for (const auto &inst : f.getEntryBlock()) {
+    if (const auto *ai = llvm::dyn_cast<llvm::AllocaInst>(&inst)) {
+      if (auto sz = ai->getAllocationSize(dl)) {
+        total += sz->getFixedValue();
+      }
+    }
+  }
+  return total;
+}
+
 } // namespace
 
 uint64_t computeSignatureHashU64(const HirFunction &hf, std::string &hexOut) {
@@ -1383,13 +1397,19 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
         }
         if (!llvm::isInlineViable(*callee).isSuccess()) continue;
 
+        const uint64_t calleeAllocaBytes = sumEntryStaticAllocaBytes(*callee);
+        if (calleeAllocaBytes >= 128 && countFnInstructions(*callee) > 160 &&
+            (countFnInstructions(caller) > 500 || sumEntryStaticAllocaBytes(caller) >= 1024)) {
+          continue;
+        }
+
         auto &calleeTTI = fam.getResult<llvm::TargetIRAnalysis>(*callee);
         llvm::InlineCost ic = llvm::getInlineCost(*cb, callee, params, calleeTTI, getAC, getTLI);
         if (ic.isNever() || (!ic.isAlways() && !static_cast<bool>(ic))) continue;
 
         llvm::InlineFunctionInfo ifi(getAC);
         llvm::InlineResult ir = llvm::InlineFunction(
-            *cb, ifi, /*MergeAttributes=*/false, /*CalleeAAR=*/nullptr, /*InsertLifetime=*/false);
+            *cb, ifi, /*MergeAttributes=*/false, /*CalleeAAR=*/nullptr, /*InsertLifetime=*/true);
         if (ir.isSuccess()) {
           report.postSroaInlinedCalls++;
           inlinedInCaller++;

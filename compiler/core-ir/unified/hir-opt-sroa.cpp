@@ -1478,11 +1478,20 @@ bool analyzeSimpleSroaType(const HirProgram &prog, llvm::StringRef typeName,
   };
 
   uint32_t nodes = 0;
+  bool seenTrailingReturn = false;
+  std::vector<const HirStmt *> effBody;
+  effBody.reserve(ctor->body.size());
   for (const auto &st : ctor->body) {
     if (st.kind == "empty") continue;
+    if (seenTrailingReturn) return false;
+    if (st.kind == "return" && (!st.expr || st.expr->kind == "this")) {
+      seenTrailingReturn = true;
+      continue;
+    }
     if (st.kind == "var" && !st.captured && st.envSlot < 0) {
       if (!exprIsInlineSafeNoLoopsOrEnv(st.expr.get(), ctor->id, nodes)) return false;
       if (exprUsesRawThis(exprUsesRawThis, st.expr.get())) return false;
+      effBody.push_back(&st);
       continue;
     }
     if (st.kind == "expr" && st.expr) {
@@ -1498,16 +1507,17 @@ bool analyzeSimpleSroaType(const HirProgram &prog, llvm::StringRef typeName,
       }
       if (!isFieldAssign) return false;
       if (!exprIsInlineSafeNoLoopsOrEnv(ex, ctor->id, nodes)) return false;
+      effBody.push_back(&st);
       continue;
     }
     return false;
   }
 
   planOut.ctorFn = ctor;
-  if ((isVal || allowClassTypes) && ctor->params.size() == K && ctor->body.size() == K) {
+  if ((isVal || allowClassTypes) && ctor->params.size() == K && effBody.size() == K) {
     bool direct = true;
     for (size_t i = 0; i < K; ++i) {
-      const HirStmt &st = ctor->body[i];
+      const HirStmt &st = *effBody[i];
       if (st.kind != "expr" || !st.expr) { direct = false; break; }
       const HirExpr *ex = st.expr.get();
       std::string fname;
@@ -1708,7 +1718,10 @@ void emitExpandedCtorToFieldVars(
   };
 
   for (const auto &rawSt : plan.ctorFn->body) {
-    if (rawSt.kind == "empty") continue;
+    if (rawSt.kind == "empty" ||
+        (rawSt.kind == "return" && (!rawSt.expr || rawSt.expr->kind == "this"))) {
+      continue;
+    }
     HirStmt st = cloneStmt(rawSt);
     if (st.kind == "var") {
       substituteExprBindings(st.expr, nullptr, activeSubs);
@@ -3178,6 +3191,662 @@ void runWholeClassFieldStructArraySoa(HirProgram &prog, uint32_t &tmpCounter,
   }
 }
 
+// ============================================================================
+// Whole-Class Immutable Pure-Scalar `@value` Field Flattening (`Aircraft`, `Collision`, `Motion`)
+// ============================================================================
+
+struct FlattenedHostFieldInfo {
+  std::string fieldName;
+  int32_t origFieldIndex = 0;
+  CtorExpansionPlan valPlan;
+  std::vector<std::string> subFieldNames;
+  std::vector<int32_t> subFieldIndices;
+};
+
+struct HostClassValueFlattenPlan {
+  std::string ownerId;
+  std::string ownerName;
+  std::vector<FlattenedHostFieldInfo> flatFields;
+  bool expandDirectCtor = false;
+  std::string ctorFnId;
+  std::vector<int32_t> paramToFlatIdx; // -1 if param is kept as-is, >=0 index into flatFields
+  bool invalid = false;
+};
+
+const FlattenedHostFieldInfo *findFlattenedHostField(const HostClassValueFlattenPlan &hp,
+                                                     llvm::StringRef fname) {
+  for (const auto &ff : hp.flatFields) {
+    if (ff.fieldName == fname) return &ff;
+  }
+  return nullptr;
+}
+
+bool isStaticOwnerReceiverExpr(const HirProgram &prog, const HirExpr *recv,
+                               const HostClassValueFlattenPlan &hp) {
+  if (!recv) return false;
+  std::string baseTy = stripNullish(recv->type);
+  if (baseTy.empty() || isUnionType(baseTy)) return false;
+  const auto *rtd = prog.findType(baseTy);
+  if (!rtd) return false;
+  return rtd->id == hp.ownerId;
+}
+
+bool isAmbiguousReceiverForFieldName(const HirProgram &prog, const HirExpr *recv) {
+  if (!recv) return true;
+  std::string baseTy = stripNullish(recv->type);
+  if (baseTy.empty() || isUnionType(baseTy)) return true;
+  const auto *rtd = prog.findType(baseTy);
+  if (!rtd) return true;
+  return rtd->kind == "interface";
+}
+
+bool matchDirectTopLevelOwnerFieldSetStmt(const HirProgram &prog, const HirStmt &s,
+                                          const HostClassValueFlattenPlan &hp,
+                                          const FlattenedHostFieldInfo *&ffOut,
+                                          const HirExpr *&ownerRecvOut,
+                                          const HirExpr *&rhsOut) {
+  ffOut = nullptr;
+  ownerRecvOut = nullptr;
+  rhsOut = nullptr;
+  if (s.kind != "expr" || !s.expr) return false;
+  const HirExpr *ex = s.expr.get();
+  if (ex->kind == "prop_set" && (ex->op.empty() || ex->op == "=") && ex->target.empty() &&
+      !ex->optional && isStaticOwnerReceiverExpr(prog, ex->receiver.get(), hp)) {
+    if (const auto *ff = findFlattenedHostField(hp, ex->name)) {
+      ffOut = ff;
+      ownerRecvOut = ex->receiver.get();
+      rhsOut = ex->right.get();
+      return rhsOut != nullptr;
+    }
+  }
+  if (ex->kind == "assign" && (ex->op.empty() || ex->op == "=") && ex->left &&
+      ex->left->kind == "prop_get" && !ex->left->optional && ex->left->target.empty() &&
+      isStaticOwnerReceiverExpr(prog, ex->left->receiver.get(), hp)) {
+    if (const auto *ff = findFlattenedHostField(hp, ex->left->name)) {
+      ffOut = ff;
+      ownerRecvOut = ex->left->receiver.get();
+      rhsOut = ex->right.get();
+      return rhsOut != nullptr;
+    }
+  }
+  return false;
+}
+
+void checkHostValueFlattenSafetyExpr(const HirProgram &prog, const HirExpr *e,
+                                     HostClassValueFlattenPlan &hp,
+                                     const std::set<std::string> &watchedFieldNames) {
+  if (!e || hp.invalid) return;
+  if ((e->kind == "object_lit" || e->kind == "obj_lit") &&
+      (e->type == hp.ownerId || (!hp.ownerName.empty() && e->type == hp.ownerName))) {
+    hp.invalid = true;
+    return;
+  }
+  if (e->kind == "new" &&
+      (e->type == hp.ownerId || e->ownerType == hp.ownerId ||
+       (!hp.ownerName.empty() && (e->type == hp.ownerName || e->ownerType == hp.ownerName)) ||
+       (!hp.ctorFnId.empty() && e->target == hp.ctorFnId))) {
+    if (hp.expandDirectCtor && e->args.size() != hp.paramToFlatIdx.size()) {
+      hp.expandDirectCtor = false;
+    }
+    for (const auto &a : e->args) {
+      if (a && a->kind == "spread") hp.expandDirectCtor = false;
+    }
+  }
+  if (watchedFieldNames.count(e->name)) {
+    if (e->kind == "opt_prop") {
+      hp.invalid = true;
+      return;
+    }
+    if (e->kind == "prop_set") {
+      // Nested prop_set on owner's flattened field is disallowed (top-level statements skip here).
+      if (isAmbiguousReceiverForFieldName(prog, e->receiver.get()) ||
+          isStaticOwnerReceiverExpr(prog, e->receiver.get(), hp)) {
+        hp.invalid = true;
+        return;
+      }
+    }
+    if (e->kind == "prop_get") {
+      if (isAmbiguousReceiverForFieldName(prog, e->receiver.get())) {
+        hp.invalid = true;
+        return;
+      }
+      if (isStaticOwnerReceiverExpr(prog, e->receiver.get(), hp)) {
+        if (e->optional || !e->target.empty()) {
+          hp.invalid = true;
+          return;
+        }
+        // Require pure duplicable receiver (`this` or `local`) for multi-slot reconstruction!
+        if (e->receiver->kind != "this" && e->receiver->kind != "local") {
+          hp.invalid = true;
+          return;
+        }
+      }
+    }
+  }
+  if (e->kind == "assign" && e->left && e->left->kind == "prop_get" &&
+      watchedFieldNames.count(e->left->name)) {
+    if (isAmbiguousReceiverForFieldName(prog, e->left->receiver.get()) ||
+        isStaticOwnerReceiverExpr(prog, e->left->receiver.get(), hp)) {
+      hp.invalid = true;
+      return;
+    }
+  }
+
+  checkHostValueFlattenSafetyExpr(prog, e->left.get(), hp, watchedFieldNames);
+  checkHostValueFlattenSafetyExpr(prog, e->right.get(), hp, watchedFieldNames);
+  checkHostValueFlattenSafetyExpr(prog, e->cond.get(), hp, watchedFieldNames);
+  checkHostValueFlattenSafetyExpr(prog, e->thenExpr.get(), hp, watchedFieldNames);
+  checkHostValueFlattenSafetyExpr(prog, e->elseExpr.get(), hp, watchedFieldNames);
+  checkHostValueFlattenSafetyExpr(prog, e->receiver.get(), hp, watchedFieldNames);
+  for (const auto &a : e->args) checkHostValueFlattenSafetyExpr(prog, a.get(), hp, watchedFieldNames);
+  for (const auto &pr : e->props) checkHostValueFlattenSafetyExpr(prog, pr.value.get(), hp, watchedFieldNames);
+}
+
+void checkHostValueFlattenSafetyStmts(const HirProgram &prog, llvm::ArrayRef<HirStmt> stmts,
+                                      HostClassValueFlattenPlan &hp,
+                                      const std::set<std::string> &watchedFieldNames) {
+  for (const auto &s : stmts) {
+    if (hp.invalid) return;
+    const FlattenedHostFieldInfo *ff = nullptr;
+    const HirExpr *ownerRecv = nullptr;
+    const HirExpr *rhs = nullptr;
+    if (matchDirectTopLevelOwnerFieldSetStmt(prog, s, hp, ff, ownerRecv, rhs)) {
+      checkHostValueFlattenSafetyExpr(prog, ownerRecv, hp, watchedFieldNames);
+      checkHostValueFlattenSafetyExpr(prog, rhs, hp, watchedFieldNames);
+      continue;
+    }
+    checkHostValueFlattenSafetyExpr(prog, s.expr.get(), hp, watchedFieldNames);
+    checkHostValueFlattenSafetyExpr(prog, s.cond.get(), hp, watchedFieldNames);
+    checkHostValueFlattenSafetyExpr(prog, s.update.get(), hp, watchedFieldNames);
+    if (s.init) checkHostValueFlattenSafetyStmts(prog, llvm::ArrayRef<HirStmt>(*s.init), hp, watchedFieldNames);
+    checkHostValueFlattenSafetyStmts(prog, s.thenStmts, hp, watchedFieldNames);
+    checkHostValueFlattenSafetyStmts(prog, s.elseStmts, hp, watchedFieldNames);
+    checkHostValueFlattenSafetyStmts(prog, s.body, hp, watchedFieldNames);
+    checkHostValueFlattenSafetyStmts(prog, s.catchBody, hp, watchedFieldNames);
+    checkHostValueFlattenSafetyStmts(prog, s.finallyBody, hp, watchedFieldNames);
+    for (const auto &cs : s.cases) {
+      checkHostValueFlattenSafetyExpr(prog, cs.test.get(), hp, watchedFieldNames);
+      checkHostValueFlattenSafetyStmts(prog, cs.body, hp, watchedFieldNames);
+    }
+  }
+}
+
+std::unique_ptr<HirExpr> makeHostFlatSubPropGet(const HirExpr *ownerRecv,
+                                                const HostClassValueFlattenPlan &hp,
+                                                const FlattenedHostFieldInfo &ff,
+                                                size_t subIdx,
+                                                const HirSpan &sp) {
+  auto pg = std::make_unique<HirExpr>();
+  pg->kind = "prop_get";
+  pg->type = ff.valPlan.orderedFields[subIdx]->type;
+  pg->name = ff.subFieldNames[subIdx];
+  pg->fieldIndex = ff.subFieldIndices[subIdx];
+  pg->ownerType = hp.ownerId;
+  pg->receiver = cloneExpr(ownerRecv);
+  pg->span = sp;
+  return pg;
+}
+
+void rewriteHostValueFlattenExpr(const HirProgram &prog, std::unique_ptr<HirExpr> &e,
+                                 const HostClassValueFlattenPlan &hp,
+                                 bool canHoistStmts,
+                                 std::vector<HirStmt> &hoistedOut,
+                                 uint32_t &tmpCounter) {
+  if (!e) return;
+
+  if (e->kind == "binary" && (e->op == "&&" || e->op == "||")) {
+    rewriteHostValueFlattenExpr(prog, e->left, hp, canHoistStmts, hoistedOut, tmpCounter);
+    rewriteHostValueFlattenExpr(prog, e->right, hp, false, hoistedOut, tmpCounter);
+    return;
+  }
+  if (e->kind == "nullish") {
+    rewriteHostValueFlattenExpr(prog, e->left, hp, canHoistStmts, hoistedOut, tmpCounter);
+    rewriteHostValueFlattenExpr(prog, e->right, hp, false, hoistedOut, tmpCounter);
+    return;
+  }
+  if (e->kind == "ternary") {
+    rewriteHostValueFlattenExpr(prog, e->cond, hp, canHoistStmts, hoistedOut, tmpCounter);
+    rewriteHostValueFlattenExpr(prog, e->thenExpr, hp, false, hoistedOut, tmpCounter);
+    rewriteHostValueFlattenExpr(prog, e->elseExpr, hp, false, hoistedOut, tmpCounter);
+    return;
+  }
+  if (e->kind == "assign" && (e->op == "||=" || e->op == "&&=" || e->op == ("??" "="))) {
+    rewriteHostValueFlattenExpr(prog, e->left, hp, canHoistStmts, hoistedOut, tmpCounter);
+    rewriteHostValueFlattenExpr(prog, e->right, hp, false, hoistedOut, tmpCounter);
+    return;
+  }
+
+  // Direct chained read: `owner.flatField.valSubField` -> `owner.flatField__vf_k`!
+  if (e->kind == "prop_get" && !e->optional && e->target.empty() &&
+      e->receiver && e->receiver->kind == "prop_get" && !e->receiver->optional &&
+      e->receiver->target.empty() &&
+      isStaticOwnerReceiverExpr(prog, e->receiver->receiver.get(), hp)) {
+    if (const auto *ff = findFlattenedHostField(hp, e->receiver->name)) {
+      int32_t subIdx = findFieldIdxByName(ff->valPlan, e->name);
+      if (subIdx >= 0) {
+        std::unique_ptr<HirExpr> ownerRecv = std::move(e->receiver->receiver);
+        rewriteHostValueFlattenExpr(prog, ownerRecv, hp, canHoistStmts, hoistedOut, tmpCounter);
+        e = makeHostFlatSubPropGet(ownerRecv.get(), hp, *ff, static_cast<size_t>(subIdx), e->span);
+        return;
+      }
+    }
+  }
+
+  rewriteHostValueFlattenExpr(prog, e->left, hp, canHoistStmts, hoistedOut, tmpCounter);
+  rewriteHostValueFlattenExpr(prog, e->right, hp, canHoistStmts, hoistedOut, tmpCounter);
+  rewriteHostValueFlattenExpr(prog, e->cond, hp, canHoistStmts, hoistedOut, tmpCounter);
+  rewriteHostValueFlattenExpr(prog, e->thenExpr, hp, canHoistStmts, hoistedOut, tmpCounter);
+  rewriteHostValueFlattenExpr(prog, e->elseExpr, hp, canHoistStmts, hoistedOut, tmpCounter);
+  rewriteHostValueFlattenExpr(prog, e->receiver, hp, canHoistStmts, hoistedOut, tmpCounter);
+  for (auto &a : e->args) rewriteHostValueFlattenExpr(prog, a, hp, canHoistStmts, hoistedOut, tmpCounter);
+  for (auto &pr : e->props) rewriteHostValueFlattenExpr(prog, pr.value, hp, canHoistStmts, hoistedOut, tmpCounter);
+
+  // Reconstruct `new ValueType(owner.f__vf_0, ..., owner.f__vf_{K-1})` on `owner.f` read
+  if (e->kind == "prop_get" && !e->optional && e->target.empty() &&
+      isStaticOwnerReceiverExpr(prog, e->receiver.get(), hp)) {
+    if (const auto *ff = findFlattenedHostField(hp, e->name)) {
+      auto ne = std::make_unique<HirExpr>();
+      ne->kind = "new";
+      ne->type = ff->valPlan.td->id;
+      ne->ownerType = ff->valPlan.td->id;
+      ne->target = ff->valPlan.ctorFn ? ff->valPlan.ctorFn->id : ff->valPlan.td->constructorId;
+      ne->span = e->span;
+      for (size_t k = 0; k < ff->subFieldNames.size(); ++k) {
+        ne->args.push_back(makeHostFlatSubPropGet(e->receiver.get(), hp, *ff, k, e->span));
+      }
+      e = std::move(ne);
+      return;
+    }
+  }
+
+  // Expand `new Owner(arg0, ...)` arguments when `hp.expandDirectCtor` is active!
+  if (hp.expandDirectCtor && e->kind == "new" &&
+      (e->type == hp.ownerId || e->ownerType == hp.ownerId ||
+       (!hp.ownerName.empty() && (e->type == hp.ownerName || e->ownerType == hp.ownerName)) ||
+       (!hp.ctorFnId.empty() && e->target == hp.ctorFnId)) &&
+      e->args.size() == hp.paramToFlatIdx.size()) {
+    std::vector<std::unique_ptr<HirExpr>> newArgs;
+    for (size_t pi = 0; pi < e->args.size(); ++pi) {
+      int32_t fi = hp.paramToFlatIdx[pi];
+      if (fi < 0) {
+        newArgs.push_back(std::move(e->args[pi]));
+        continue;
+      }
+      const auto &ff = hp.flatFields[static_cast<size_t>(fi)];
+      const size_t K = ff.subFieldNames.size();
+      std::unique_ptr<HirExpr> argE = std::move(e->args[pi]);
+      // Fast inline unpack when `argE` is `new ValueType(x, y, z)` (direct identity ctor!) or `local`!
+      if (argE->kind == "new" && ff.valPlan.isDirectIdentityCtor &&
+          argE->args.size() == K &&
+          (argE->type == ff.valPlan.td->id || argE->type == ff.valPlan.td->name ||
+           argE->ownerType == ff.valPlan.td->id || argE->ownerType == ff.valPlan.td->name)) {
+        for (size_t k = 0; k < K; ++k) newArgs.push_back(std::move(argE->args[k]));
+        continue;
+      }
+      if (argE->kind != "local" && canHoistStmts) {
+        std::string tmpName = "__vf_arg_" + std::to_string(tmpCounter++);
+        HirStmt vs;
+        vs.kind = "var";
+        vs.name = tmpName;
+        vs.type = ff.valPlan.td->id;
+        vs.mutableVar = false;
+        vs.expr = std::move(argE);
+        vs.span = e->span;
+        hoistedOut.push_back(std::move(vs));
+        argE = makeLocalExpr(tmpName, ff.valPlan.td->id, e->span);
+      }
+      for (size_t k = 0; k < K; ++k) {
+        const HirField *vf = ff.valPlan.orderedFields[k];
+        auto pg = std::make_unique<HirExpr>();
+        pg->kind = "prop_get";
+        pg->type = vf->type;
+        pg->name = vf->name;
+        pg->fieldIndex = vf->index;
+        pg->ownerType = ff.valPlan.td->id;
+        pg->receiver = cloneExpr(argE.get());
+        pg->span = e->span;
+        newArgs.push_back(std::move(pg));
+      }
+    }
+    e->args = std::move(newArgs);
+  }
+}
+
+void rewriteHostValueFlattenStmts(const HirProgram &prog, std::vector<HirStmt> &stmts,
+                                  const HostClassValueFlattenPlan &hp,
+                                  uint32_t &tmpCounter) {
+  std::vector<HirStmt> out;
+  out.reserve(stmts.size() + 8);
+  for (auto &s : stmts) {
+    const FlattenedHostFieldInfo *ff = nullptr;
+    const HirExpr *ownerRecv = nullptr;
+    const HirExpr *rhs = nullptr;
+    if (matchDirectTopLevelOwnerFieldSetStmt(prog, s, hp, ff, ownerRecv, rhs)) {
+      std::unique_ptr<HirExpr> recvClone = cloneExpr(ownerRecv);
+      std::unique_ptr<HirExpr> rhsClone = cloneExpr(rhs);
+      std::vector<HirStmt> hoisted;
+      rewriteHostValueFlattenExpr(prog, recvClone, hp, true, hoisted, tmpCounter);
+      rewriteHostValueFlattenExpr(prog, rhsClone, hp, true, hoisted, tmpCounter);
+      for (auto &hs : hoisted) out.push_back(std::move(hs));
+
+      if (recvClone->kind != "this" && recvClone->kind != "local") {
+        std::string rTmp = "__vf_recv_" + std::to_string(tmpCounter++);
+        HirStmt rvs;
+        rvs.kind = "var";
+        rvs.name = rTmp;
+        rvs.type = hp.ownerId;
+        rvs.mutableVar = false;
+        rvs.expr = std::move(recvClone);
+        rvs.span = s.span;
+        out.push_back(std::move(rvs));
+        recvClone = makeLocalExpr(rTmp, hp.ownerId, s.span);
+      }
+
+      const size_t K = ff->subFieldNames.size();
+      if (canExpandInitExpr(rhsClone.get(), ff->valPlan)) {
+        std::vector<std::string> tmpVars;
+        std::string pfx = "__vf_set_" + std::to_string(tmpCounter++) + "_";
+        for (size_t k = 0; k < K; ++k) {
+          std::string tv = pfx + std::to_string(k);
+          tmpVars.push_back(tv);
+          HirStmt fv;
+          fv.kind = "var";
+          fv.name = tv;
+          fv.type = ff->valPlan.orderedFields[k]->type;
+          fv.mutableVar = true;
+          fv.expr = makeDefaultLiteralForType(fv.type, s.span);
+          fv.span = s.span;
+          out.push_back(std::move(fv));
+        }
+        emitExpandedCtorToFieldVars(rhsClone.get(), ff->valPlan, tmpVars, out, tmpCounter);
+        for (size_t k = 0; k < K; ++k) {
+          std::string fTy = ff->valPlan.orderedFields[k]->type;
+          auto ps = std::make_unique<HirExpr>();
+          ps->kind = "prop_set";
+          ps->op = "=";
+          ps->type = fTy;
+          ps->name = ff->subFieldNames[k];
+          ps->fieldIndex = ff->subFieldIndices[k];
+          ps->ownerType = hp.ownerId;
+          ps->receiver = cloneExpr(recvClone.get());
+          ps->right = makeLocalExpr(tmpVars[k], fTy, s.span);
+          ps->span = s.span;
+          HirStmt pst;
+          pst.kind = "expr";
+          pst.expr = std::move(ps);
+          pst.span = s.span;
+          out.push_back(std::move(pst));
+        }
+      } else {
+        if (rhsClone->kind != "local") {
+          std::string vTmp = "__vf_rhs_" + std::to_string(tmpCounter++);
+          HirStmt vvs;
+          vvs.kind = "var";
+          vvs.name = vTmp;
+          vvs.type = ff->valPlan.td->id;
+          vvs.mutableVar = false;
+          vvs.expr = std::move(rhsClone);
+          vvs.span = s.span;
+          out.push_back(std::move(vvs));
+          rhsClone = makeLocalExpr(vTmp, ff->valPlan.td->id, s.span);
+        }
+        for (size_t k = 0; k < K; ++k) {
+          const HirField *vf = ff->valPlan.orderedFields[k];
+          auto pg = std::make_unique<HirExpr>();
+          pg->kind = "prop_get";
+          pg->type = vf->type;
+          pg->name = vf->name;
+          pg->fieldIndex = vf->index;
+          pg->ownerType = ff->valPlan.td->id;
+          pg->receiver = cloneExpr(rhsClone.get());
+          pg->span = s.span;
+
+          auto ps = std::make_unique<HirExpr>();
+          ps->kind = "prop_set";
+          ps->op = "=";
+          ps->type = vf->type;
+          ps->name = ff->subFieldNames[k];
+          ps->fieldIndex = ff->subFieldIndices[k];
+          ps->ownerType = hp.ownerId;
+          ps->receiver = cloneExpr(recvClone.get());
+          ps->right = std::move(pg);
+          ps->span = s.span;
+
+          HirStmt pst;
+          pst.kind = "expr";
+          pst.expr = std::move(ps);
+          pst.span = s.span;
+          out.push_back(std::move(pst));
+        }
+      }
+      continue;
+    }
+
+    if (s.kind == "var" || s.kind == "expr" || s.kind == "return" || s.kind == "if" || s.kind == "switch") {
+      std::vector<HirStmt> hoisted;
+      if (s.kind == "if") {
+        rewriteHostValueFlattenExpr(prog, s.cond, hp, true, hoisted, tmpCounter);
+      } else {
+        rewriteHostValueFlattenExpr(prog, s.expr, hp, true, hoisted, tmpCounter);
+      }
+      for (auto &hs : hoisted) out.push_back(std::move(hs));
+    } else {
+      std::vector<HirStmt> noHoist;
+      rewriteHostValueFlattenExpr(prog, s.expr, hp, false, noHoist, tmpCounter);
+      rewriteHostValueFlattenExpr(prog, s.cond, hp, false, noHoist, tmpCounter);
+      rewriteHostValueFlattenExpr(prog, s.update, hp, false, noHoist, tmpCounter);
+    }
+    if (s.init) {
+      std::vector<HirStmt> iv;
+      iv.push_back(std::move(*s.init));
+      rewriteHostValueFlattenStmts(prog, iv, hp, tmpCounter);
+      if (iv.size() == 1) {
+        *s.init = std::move(iv[0]);
+      } else if (!iv.empty()) {
+        for (size_t k = 0; k + 1 < iv.size(); ++k) out.push_back(std::move(iv[k]));
+        *s.init = std::move(iv.back());
+      }
+    }
+    rewriteHostValueFlattenStmts(prog, s.thenStmts, hp, tmpCounter);
+    rewriteHostValueFlattenStmts(prog, s.elseStmts, hp, tmpCounter);
+    rewriteHostValueFlattenStmts(prog, s.body, hp, tmpCounter);
+    rewriteHostValueFlattenStmts(prog, s.catchBody, hp, tmpCounter);
+    rewriteHostValueFlattenStmts(prog, s.finallyBody, hp, tmpCounter);
+    for (auto &cs : s.cases) {
+      std::vector<HirStmt> noHoist;
+      rewriteHostValueFlattenExpr(prog, cs.test, hp, false, noHoist, tmpCounter);
+      rewriteHostValueFlattenStmts(prog, cs.body, hp, tmpCounter);
+    }
+    out.push_back(std::move(s));
+  }
+  stmts = std::move(out);
+}
+
+void runWholeClassImmutableValueFieldFlattening(HirProgram &prog, uint32_t &tmpCounter,
+                                                HirSroaOptStats &stats) {
+  if (!prog.hasFrozenValueImmutability) return;
+  for (const auto &fn : prog.functions) {
+    if (fn.isInterpreted()) return;
+  }
+
+  std::set<std::string> exportedTargets;
+  for (const auto &[_, tid] : prog.exports) exportedTargets.insert(tid);
+  for (const auto &mod : prog.modules) {
+    for (const auto &[_, tid] : mod.exports) exportedTargets.insert(tid);
+  }
+
+  std::vector<HostClassValueFlattenPlan> accepted;
+  for (const auto &td : prog.types) {
+    if (td.kind != "class" || td.isAbi || !td.baseClass.empty() || !td.implements.empty()) continue;
+    if (exportedTargets.count(td.id) || (!td.name.empty() && exportedTargets.count(td.name))) continue;
+    bool hasSub = false;
+    for (const auto &other : prog.types) {
+      if (&other != &td && (other.baseClass == td.id || (!td.name.empty() && other.baseClass == td.name))) {
+        hasSub = true;
+        break;
+      }
+    }
+    if (hasSub) continue;
+
+    int32_t maxIdx = -1;
+    for (const auto &f : td.fields) {
+      if (f.index > maxIdx) maxIdx = f.index;
+    }
+
+    HostClassValueFlattenPlan hp;
+    hp.ownerId = td.id;
+    hp.ownerName = td.name;
+    hp.ctorFnId = td.constructorId;
+    std::set<std::string> watchedNames;
+
+    for (const auto &f : td.fields) {
+      if (f.isStatic || f.optional || f.defaultVal != nullptr || f.name.empty()) continue;
+      if (f.type.find('|') != std::string::npos) continue;
+      const HirTypeDecl *vtd = prog.findType(f.type);
+      if (!vtd || vtd->kind != "value" || !prog.immutableValueTypeIds.count(vtd->id)) continue;
+      CtorExpansionPlan valPlan;
+      if (!analyzeSimpleSroaType(prog, f.type, /*allowClassTypes=*/false, valPlan)) continue;
+      if (!valPlan.isDirectIdentityCtor || valPlan.orderedFields.empty()) continue;
+      bool allScalar = true;
+      for (const auto *vf : valPlan.orderedFields) {
+        if (!isPackablePureScalarFieldType(vf->type)) { allScalar = false; break; }
+      }
+      if (!allScalar) continue;
+
+      FlattenedHostFieldInfo ff;
+      ff.fieldName = f.name;
+      ff.origFieldIndex = f.index;
+      ff.valPlan = std::move(valPlan);
+      for (size_t k = 0; k < ff.valPlan.orderedFields.size(); ++k) {
+        ff.subFieldNames.push_back(f.name + "__vf_" + std::to_string(k));
+        ff.subFieldIndices.push_back(k == 0 ? f.index : (++maxIdx));
+      }
+      watchedNames.insert(f.name);
+      hp.flatFields.push_back(std::move(ff));
+    }
+    if (hp.flatFields.empty()) continue;
+
+    CtorExpansionPlan hostCtorPlan;
+    if (analyzeSimpleSroaType(prog, td.id, /*allowClassTypes=*/true, hostCtorPlan) &&
+        hostCtorPlan.isDirectIdentityCtor && hostCtorPlan.ctorFn &&
+        !exportedTargets.count(hostCtorPlan.ctorFn->id)) {
+      hp.expandDirectCtor = true;
+      hp.ctorFnId = hostCtorPlan.ctorFn->id;
+      hp.paramToFlatIdx.resize(hostCtorPlan.ctorFn->params.size(), -1);
+      for (size_t pi = 0; pi < hostCtorPlan.orderedFields.size(); ++pi) {
+        for (size_t fi = 0; fi < hp.flatFields.size(); ++fi) {
+          if (hp.flatFields[fi].fieldName == hostCtorPlan.orderedFields[pi]->name) {
+            hp.paramToFlatIdx[pi] = static_cast<int32_t>(fi);
+            break;
+          }
+        }
+      }
+    }
+
+    for (const auto &g : prog.globals) {
+      checkHostValueFlattenSafetyExpr(prog, g.initExpr.get(), hp, watchedNames);
+    }
+    for (const auto &fn : prog.functions) {
+      checkHostValueFlattenSafetyStmts(prog, fn.body, hp, watchedNames);
+      if (hp.invalid) break;
+    }
+    if (!hp.invalid) {
+      accepted.push_back(std::move(hp));
+    }
+  }
+
+  for (const auto &hp : accepted) {
+    auto tit = prog.typeIndexById.find(hp.ownerId);
+    if (tit == prog.typeIndexById.end()) continue;
+    HirTypeDecl &ownerTd = prog.types[tit->second];
+    std::vector<HirField> newFields;
+    for (auto &f : ownerTd.fields) {
+      const auto *ff = findFlattenedHostField(hp, f.name);
+      if (ff) {
+        HirField f0;
+        f0.name = ff->subFieldNames[0];
+        f0.type = ff->valPlan.orderedFields[0]->type;
+        f0.index = ff->subFieldIndices[0];
+        f0.span = f.span;
+        newFields.push_back(std::move(f0));
+      } else {
+        newFields.push_back(std::move(f));
+      }
+    }
+    for (const auto &ff : hp.flatFields) {
+      for (size_t k = 1; k < ff.subFieldNames.size(); ++k) {
+        HirField fk;
+        fk.name = ff.subFieldNames[k];
+        fk.type = ff.valPlan.orderedFields[k]->type;
+        fk.index = ff.subFieldIndices[k];
+        fk.span = ownerTd.span;
+        newFields.push_back(std::move(fk));
+      }
+    }
+    ownerTd.fields = std::move(newFields);
+
+    // If `expandDirectCtor` holds, rewrite `ownerTd`'s constructor signature & body directly!
+    if (hp.expandDirectCtor && !hp.ctorFnId.empty()) {
+      auto cfit = prog.fnIndexById.find(hp.ctorFnId);
+      if (cfit != prog.fnIndexById.end()) {
+        HirFunction &ctorFn = prog.functions[cfit->second];
+        std::vector<HirParam> newParams;
+        std::vector<HirStmt> newBody;
+        for (size_t pi = 0; pi < ctorFn.params.size(); ++pi) {
+          int32_t fi = hp.paramToFlatIdx[pi];
+          if (fi < 0) {
+            newParams.push_back(cloneParam(ctorFn.params[pi]));
+            newBody.push_back(cloneStmt(ctorFn.body[pi]));
+            continue;
+          }
+          const auto &ff = hp.flatFields[static_cast<size_t>(fi)];
+          for (size_t k = 0; k < ff.subFieldNames.size(); ++k) {
+            HirParam np;
+            np.name = ctorFn.params[pi].name + "__vf_p_" + std::to_string(k);
+            np.type = ff.valPlan.orderedFields[k]->type;
+            np.span = ctorFn.params[pi].span;
+            auto thisExpr = std::make_unique<HirExpr>();
+            thisExpr->kind = "this";
+            thisExpr->type = hp.ownerId;
+            thisExpr->span = ctorFn.span;
+            auto ps = std::make_unique<HirExpr>();
+            ps->kind = "prop_set";
+            ps->op = "=";
+            ps->type = np.type;
+            ps->name = ff.subFieldNames[k];
+            ps->fieldIndex = ff.subFieldIndices[k];
+            ps->ownerType = hp.ownerId;
+            ps->receiver = std::move(thisExpr);
+            ps->right = makeLocalExpr(np.name, np.type, ctorFn.span);
+            ps->span = ctorFn.span;
+            HirStmt pst;
+            pst.kind = "expr";
+            pst.expr = std::move(ps);
+            pst.span = ctorFn.span;
+            newParams.push_back(std::move(np));
+            newBody.push_back(std::move(pst));
+          }
+        }
+        ctorFn.params = std::move(newParams);
+        ctorFn.body = std::move(newBody);
+      }
+    }
+
+    for (auto &g : prog.globals) {
+      std::vector<HirStmt> noHoist;
+      rewriteHostValueFlattenExpr(prog, g.initExpr, hp, false, noHoist, tmpCounter);
+    }
+    for (auto &fn : prog.functions) {
+      if (hp.expandDirectCtor && fn.id == hp.ctorFnId) continue;
+      rewriteHostValueFlattenStmts(prog, fn.body, hp, tmpCounter);
+    }
+    stats.flattenedValueFields += static_cast<uint32_t>(hp.flatFields.size());
+  }
+  if (!accepted.empty()) {
+    prog.buildIndexes();
+  }
+}
+
 } // namespace
 
 HirProgram cloneHirProgram(const HirProgram &src) {
@@ -3192,6 +3861,8 @@ HirProgram cloneHirProgram(const HirProgram &src) {
   out.staticSchemaHash = src.staticSchemaHash;
   out.abiHash = src.abiHash;
   out.diagnostics = src.diagnostics;
+  out.immutableValueTypeIds = src.immutableValueTypeIds;
+  out.hasFrozenValueImmutability = src.hasFrozenValueImmutability;
 
   out.types.reserve(src.types.size());
   for (const auto &td : src.types) {
@@ -3280,6 +3951,9 @@ HirProgram cloneHirProgram(const HirProgram &src) {
 HirSroaOptStats runHirValueSroaAndFlatArrayPass(HirProgram &prog, const HirSroaOptOptions &opts) {
   HirSroaOptStats stats;
 
+  // 0. Freeze true source-level `@value` immutability BEFORE inlining `@value` constructors!
+  prog.freezeImmutableValueTypes();
+
   // 1a. Fold proven TDZ-free immutable module-constant scalar literals across all functions.
   runConstGlobalFolding(prog, stats);
 
@@ -3294,6 +3968,13 @@ HirSroaOptStats runHirValueSroaAndFlatArrayPass(HirProgram &prog, const HirSroaO
   runNormalizeBranchReturnFunctions(prog);
 
   uint32_t tmpCounter = 0;
+
+  // 1d. Flatten pure-scalar immutable `@value` fields onto sealed non-exported host classes FIRST
+  //     so all 4 rounds of `@value`/leaf method inlining and 3 rounds of Aggregate SROA eliminate
+  //     intermediate `new Vector3D(...)` / `new CallSign(...)` reconstructions completely!
+  if (opts.allowClassMethodInlining) {
+    runWholeClassImmutableValueFieldFlattening(prog, tmpCounter, stats);
+  }
 
   // 2. Inline `@value` methods (and monomorphic leaf `class` methods & small leaf free functions
   //    when `allowClassMethodInlining`), up to 4 rounds for 3-deep `Vector3D` chains (`awfy-cd`).

@@ -810,6 +810,7 @@ bool constructorAliasesThisExpr(const HirExpr *e, bool allowDirectPropRecv) {
 
 bool constructorAliasesThisStmts(const std::vector<HirStmt> &stmts);
 bool constructorAliasesThisStmt(const HirStmt &s) {
+  if (s.kind == "return" && (!s.expr || s.expr->kind == "this")) return false;
   if (constructorAliasesThisExpr(s.expr.get(), false)) return true;
   if (constructorAliasesThisExpr(s.cond.get(), false)) return true;
   if (constructorAliasesThisExpr(s.update.get(), false)) return true;
@@ -861,7 +862,8 @@ bool typeMatchesWatchedValueSet(llvm::StringRef rawTy, const std::set<std::strin
 }
 
 bool exprMutatesWatchedValue(const HirExpr *e, const std::set<std::string> &watched,
-                             const HirProgram &prog, bool allowCtorThisInit) {
+                             const HirProgram &prog, bool allowCtorThisInit,
+                             llvm::StringRef fnOwnerClass) {
   if (!e) return false;
   const HirExpr *mutProp = nullptr;
   if (e->kind == "prop_set") {
@@ -872,46 +874,52 @@ bool exprMutatesWatchedValue(const HirExpr *e, const std::set<std::string> &watc
     mutProp = e->left.get();
   }
   if (mutProp) {
-    bool isSafeCtorInit = allowCtorThisInit && mutProp->receiver && mutProp->receiver->kind == "this";
+    bool isThisRecv = mutProp->receiver && mutProp->receiver->kind == "this";
+    bool isSafeCtorInit = allowCtorThisInit && isThisRecv;
     if (!isSafeCtorInit) {
+      llvm::StringRef recvTy = mutProp->receiver ? llvm::StringRef(mutProp->receiver->type) : llvm::StringRef();
+      if (recvTy.empty() && isThisRecv) recvTy = fnOwnerClass;
       if (!mutProp->ownerType.empty() && typeMatchesWatchedValueSet(mutProp->ownerType, watched, prog)) return true;
-      if (mutProp->receiver && typeMatchesWatchedValueSet(mutProp->receiver->type, watched, prog)) return true;
-      if (mutProp->ownerType.empty() && (!mutProp->receiver || mutProp->receiver->type.empty())) return true;
+      if (!recvTy.empty() && typeMatchesWatchedValueSet(recvTy, watched, prog)) return true;
+      if (mutProp->ownerType.empty() && recvTy.empty()) return true;
     }
   }
-  if (exprMutatesWatchedValue(e->left.get(), watched, prog, allowCtorThisInit)) return true;
-  if (exprMutatesWatchedValue(e->right.get(), watched, prog, allowCtorThisInit)) return true;
-  if (exprMutatesWatchedValue(e->cond.get(), watched, prog, allowCtorThisInit)) return true;
-  if (exprMutatesWatchedValue(e->thenExpr.get(), watched, prog, allowCtorThisInit)) return true;
-  if (exprMutatesWatchedValue(e->elseExpr.get(), watched, prog, allowCtorThisInit)) return true;
-  if (exprMutatesWatchedValue(e->receiver.get(), watched, prog, allowCtorThisInit)) return true;
-  for (const auto &a : e->args) if (exprMutatesWatchedValue(a.get(), watched, prog, allowCtorThisInit)) return true;
-  for (const auto &p : e->props) if (exprMutatesWatchedValue(p.value.get(), watched, prog, allowCtorThisInit)) return true;
+  if (exprMutatesWatchedValue(e->left.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (exprMutatesWatchedValue(e->right.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (exprMutatesWatchedValue(e->cond.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (exprMutatesWatchedValue(e->thenExpr.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (exprMutatesWatchedValue(e->elseExpr.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (exprMutatesWatchedValue(e->receiver.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  for (const auto &a : e->args) if (exprMutatesWatchedValue(a.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  for (const auto &p : e->props) if (exprMutatesWatchedValue(p.value.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
   return false;
 }
 
 bool stmtsMutateWatchedValue(const std::vector<HirStmt> &stmts, const std::set<std::string> &watched,
-                             const HirProgram &prog, bool allowCtorThisInit);
+                             const HirProgram &prog, bool allowCtorThisInit,
+                             llvm::StringRef fnOwnerClass);
 bool stmtMutatesWatchedValue(const HirStmt &s, const std::set<std::string> &watched,
-                             const HirProgram &prog, bool allowCtorThisInit) {
-  if (exprMutatesWatchedValue(s.expr.get(), watched, prog, allowCtorThisInit)) return true;
-  if (exprMutatesWatchedValue(s.cond.get(), watched, prog, allowCtorThisInit)) return true;
-  if (exprMutatesWatchedValue(s.update.get(), watched, prog, allowCtorThisInit)) return true;
-  if (s.init && stmtMutatesWatchedValue(*s.init, watched, prog, allowCtorThisInit)) return true;
-  if (stmtsMutateWatchedValue(s.thenStmts, watched, prog, allowCtorThisInit)) return true;
-  if (stmtsMutateWatchedValue(s.elseStmts, watched, prog, allowCtorThisInit)) return true;
-  if (stmtsMutateWatchedValue(s.body, watched, prog, allowCtorThisInit)) return true;
+                             const HirProgram &prog, bool allowCtorThisInit,
+                             llvm::StringRef fnOwnerClass) {
+  if (exprMutatesWatchedValue(s.expr.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (exprMutatesWatchedValue(s.cond.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (exprMutatesWatchedValue(s.update.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (s.init && stmtMutatesWatchedValue(*s.init, watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (stmtsMutateWatchedValue(s.thenStmts, watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (stmtsMutateWatchedValue(s.elseStmts, watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (stmtsMutateWatchedValue(s.body, watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
   for (const auto &c : s.cases) {
-    if (exprMutatesWatchedValue(c.test.get(), watched, prog, allowCtorThisInit)) return true;
-    if (stmtsMutateWatchedValue(c.body, watched, prog, allowCtorThisInit)) return true;
+    if (exprMutatesWatchedValue(c.test.get(), watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+    if (stmtsMutateWatchedValue(c.body, watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
   }
-  if (stmtsMutateWatchedValue(s.catchBody, watched, prog, allowCtorThisInit)) return true;
-  if (stmtsMutateWatchedValue(s.finallyBody, watched, prog, allowCtorThisInit)) return true;
+  if (stmtsMutateWatchedValue(s.catchBody, watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
+  if (stmtsMutateWatchedValue(s.finallyBody, watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
   return false;
 }
 bool stmtsMutateWatchedValue(const std::vector<HirStmt> &stmts, const std::set<std::string> &watched,
-                             const HirProgram &prog, bool allowCtorThisInit) {
-  for (const auto &s : stmts) if (stmtMutatesWatchedValue(s, watched, prog, allowCtorThisInit)) return true;
+                             const HirProgram &prog, bool allowCtorThisInit,
+                             llvm::StringRef fnOwnerClass) {
+  for (const auto &s : stmts) if (stmtMutatesWatchedValue(s, watched, prog, allowCtorThisInit, fnOwnerClass)) return true;
   return false;
 }
 
@@ -928,6 +936,33 @@ void collectNestedValueTypes(const HirTypeDecl *td, const HirProgram &prog, std:
 }
 } // namespace
 
+void HirProgram::freezeImmutableValueTypes() {
+  if (hasFrozenValueImmutability) return;
+  immutableValueTypeIds.clear();
+  std::set<std::string> allCtorIds;
+  for (const auto &t : types) {
+    if (!t.constructorId.empty()) allCtorIds.insert(t.constructorId);
+  }
+  for (const auto &td : types) {
+    if (td.kind != "value" && td.kind != "component") continue;
+    std::set<std::string> watched;
+    collectNestedValueTypes(&td, *this, watched);
+    bool mutated = false;
+    for (const auto &fn : functions) {
+      bool allowCtorThis = (fn.kind == "constructor" || allCtorIds.count(fn.id) != 0) &&
+                           !constructorAliasesThisStmts(fn.body);
+      if (stmtsMutateWatchedValue(fn.body, watched, *this, allowCtorThis, fn.ownerClass)) {
+        mutated = true;
+        break;
+      }
+    }
+    if (!mutated) {
+      immutableValueTypeIds.insert(td.id);
+    }
+  }
+  hasFrozenValueImmutability = true;
+}
+
 bool valueTypeNeedsDefensiveClone(llvm::StringRef t, const HirExpr *srcExpr, const HirProgram &prog) {
   if (!isValueType(t, prog)) return false;
   if (srcExpr) {
@@ -939,11 +974,14 @@ bool valueTypeNeedsDefensiveClone(llvm::StringRef t, const HirExpr *srcExpr, con
   }
   const auto *td = prog.findType(t);
   if (!td) return false;
+  if (prog.hasFrozenValueImmutability) {
+    return prog.immutableValueTypeIds.count(td->id) == 0;
+  }
   std::set<std::string> watched;
   collectNestedValueTypes(td, prog, watched);
   for (const auto &fn : prog.functions) {
     bool allowCtorThis = (fn.kind == "constructor") && !constructorAliasesThisStmts(fn.body);
-    if (stmtsMutateWatchedValue(fn.body, watched, prog, allowCtorThis)) return true;
+    if (stmtsMutateWatchedValue(fn.body, watched, prog, allowCtorThis, fn.ownerClass)) return true;
   }
   return false;
 }

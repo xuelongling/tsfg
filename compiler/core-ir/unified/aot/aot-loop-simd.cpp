@@ -912,10 +912,236 @@ struct TsfgStrictSlpVectorizePass : public llvm::PassInfoMixin<TsfgStrictSlpVect
   }
 };
 
+
+// ============================================================================
+// P1-5: Strict 0-ULP Lazy NaN Canonicalization Pass (`TsfgLazyNanCanonPass`)
+// ============================================================================
+struct TsfgLazyNanCanonPass : llvm::PassInfoMixin<TsfgLazyNanCanonPass> {
+  static bool isCanonQNaNConst(const llvm::Value *V) {
+    if (const auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(V)) {
+      llvm::APInt bits = CFP->getValueAPF().bitcastToAPInt();
+      if (bits.getBitWidth() == 64) return bits.getZExtValue() == 0x7ff8000000000000ULL;
+      if (bits.getBitWidth() == 32) return bits.getZExtValue() == 0x7fc00000ULL;
+    }
+    return false;
+  }
+
+  static bool isNonNaNConstFP(const llvm::Value *V) {
+    if (const auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(V)) {
+      return !CFP->isNaN();
+    }
+    return false;
+  }
+
+  static bool matchCanonicalNanSelect(llvm::Instruction *I, llvm::Value *&SrcOut) {
+    auto *SI = llvm::dyn_cast<llvm::SelectInst>(I);
+    if (!SI || (!SI->getType()->isFloatTy() && !SI->getType()->isDoubleTy())) return false;
+    auto *FC = llvm::dyn_cast<llvm::FCmpInst>(SI->getCondition());
+    if (!FC) return false;
+    llvm::Value *X = nullptr;
+    if (FC->getPredicate() == llvm::CmpInst::FCMP_UNO && isCanonQNaNConst(SI->getTrueValue())) {
+      X = SI->getFalseValue();
+    } else if (FC->getPredicate() == llvm::CmpInst::FCMP_ORD && isCanonQNaNConst(SI->getFalseValue())) {
+      X = SI->getTrueValue();
+    } else {
+      return false;
+    }
+    llvm::Value *op0 = FC->getOperand(0);
+    llvm::Value *op1 = FC->getOperand(1);
+    if ((op0 == X && (op1 == X || isNonNaNConstFP(op1))) ||
+        (op1 == X && (op0 == X || isNonNaNConstFP(op0)))) {
+      SrcOut = X;
+      return true;
+    }
+    return false;
+  }
+
+  static bool isNanPropagatingFpOp(const llvm::Instruction *I) {
+    if (!I->getType()->isFloatTy() && !I->getType()->isDoubleTy()) return false;
+    if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(I)) {
+      auto opc = BO->getOpcode();
+      return opc == llvm::Instruction::FAdd || opc == llvm::Instruction::FSub ||
+             opc == llvm::Instruction::FMul || opc == llvm::Instruction::FDiv ||
+             opc == llvm::Instruction::FRem;
+    }
+    if (const auto *UO = llvm::dyn_cast<llvm::UnaryOperator>(I)) {
+      return UO->getOpcode() == llvm::Instruction::FNeg;
+    }
+    if (llvm::isa<llvm::FPExtInst>(I) || llvm::isa<llvm::FPTruncInst>(I)) {
+      return true;
+    }
+    if (const auto *II = llvm::dyn_cast<llvm::IntrinsicInst>(I)) {
+      auto id = II->getIntrinsicID();
+      return id == llvm::Intrinsic::sqrt || id == llvm::Intrinsic::fabs;
+    }
+    return false;
+  }
+
+  static llvm::Value *emitCanonicalNanAt(llvm::IRBuilder<> &B, llvm::Value *V) {
+    llvm::Type *Ty = V->getType();
+    llvm::Value *IsNan = B.CreateFCmpUNO(V, V);
+    if (Ty->isFloatTy()) {
+      llvm::Value *Bits = B.CreateBitCast(V, B.getInt32Ty());
+      llvm::Value *Clean = B.CreateSelect(IsNan, B.getInt32(0x7fc00000U), Bits);
+      return B.CreateBitCast(Clean, Ty);
+    }
+    llvm::Value *Bits = B.CreateBitCast(V, B.getInt64Ty());
+    llvm::Value *Clean = B.CreateSelect(IsNan, B.getInt64(0x7ff8000000000000ULL), Bits);
+    return B.CreateBitCast(Clean, Ty);
+  }
+
+  llvm::PreservedAnalyses run(llvm::Function &F, llvm::FunctionAnalysisManager &) {
+    if (F.isDeclaration() || F.hasFnAttribute("tsfg-fast-math") ||
+        F.hasFnAttribute(llvm::Attribute::OptimizeNone)) {
+      return llvm::PreservedAnalyses::all();
+    }
+
+    llvm::DenseMap<llvm::SelectInst *, llvm::Value *> matchedSelects;
+    llvm::SmallVector<llvm::SelectInst *, 32> matchedOrder;
+    for (auto &BB : F) {
+      for (auto &I : BB) {
+        llvm::Value *src = nullptr;
+        if (matchCanonicalNanSelect(&I, src)) {
+          auto *SI = llvm::cast<llvm::SelectInst>(&I);
+          matchedSelects[SI] = src;
+          matchedOrder.push_back(SI);
+        }
+      }
+    }
+    if (matchedOrder.empty()) return llvm::PreservedAnalyses::all();
+
+    llvm::SmallPtrSet<llvm::Instruction *, 32> mayDirty;
+    for (llvm::SelectInst *SI : matchedOrder) {
+      mayDirty.insert(SI);
+      if (auto *srcInst = llvm::dyn_cast<llvm::Instruction>(matchedSelects[SI])) {
+        if (isNanPropagatingFpOp(srcInst)) mayDirty.insert(srcInst);
+      }
+    }
+
+    bool grew = true;
+    while (grew) {
+      grew = false;
+      for (auto &BB : F) {
+        for (auto &I : BB) {
+          if (mayDirty.count(&I)) continue;
+          if (!I.getType()->isFloatTy() && !I.getType()->isDoubleTy()) continue;
+          if (auto *PN = llvm::dyn_cast<llvm::PHINode>(&I)) {
+            if (PN->getNumIncomingValues() == 0) continue;
+            bool anyDirty = false;
+            bool allSafe = true;
+            for (unsigned k = 0; k < PN->getNumIncomingValues(); ++k) {
+              llvm::Value *iv = PN->getIncomingValue(k);
+              if (iv == PN) continue;
+              if (auto *ii = llvm::dyn_cast<llvm::Instruction>(iv); ii && mayDirty.count(ii)) {
+                anyDirty = true;
+              } else if (!isNonNaNConstFP(iv)) {
+                allSafe = false;
+                break;
+              }
+            }
+            if (anyDirty && allSafe) {
+              mayDirty.insert(PN);
+              grew = true;
+            }
+          } else if (auto *Sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+            if (matchedSelects.count(Sel)) continue;
+            llvm::Value *tv = Sel->getTrueValue();
+            llvm::Value *fv = Sel->getFalseValue();
+            bool tDirty = llvm::isa<llvm::Instruction>(tv) && mayDirty.count(llvm::cast<llvm::Instruction>(tv));
+            bool fDirty = llvm::isa<llvm::Instruction>(fv) && mayDirty.count(llvm::cast<llvm::Instruction>(fv));
+            if ((tDirty || fDirty) && (tDirty || isNonNaNConstFP(tv)) && (fDirty || isNonNaNConstFP(fv))) {
+              mayDirty.insert(Sel);
+              grew = true;
+            }
+          } else if (isNanPropagatingFpOp(&I)) {
+            bool anyOpDirty = false;
+            for (const llvm::Use &op : I.operands()) {
+              if (auto *oi = llvm::dyn_cast<llvm::Instruction>(op.get()); oi && mayDirty.count(oi)) {
+                anyOpDirty = true;
+                break;
+              }
+            }
+            if (anyOpDirty) {
+              mayDirty.insert(&I);
+              grew = true;
+            }
+          }
+        }
+      }
+    }
+
+    auto isInternalSafeUse = [&](llvm::Use &U) -> bool {
+      auto *Usr = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+      if (!Usr) return false;
+      if (llvm::isa<llvm::FCmpInst>(Usr)) return true;
+      if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(Usr)) {
+        auto mit = matchedSelects.find(SI);
+        if (mit != matchedSelects.end() && mit->second == U.get()) return true;
+        if (mayDirty.count(SI) && (U.getOperandNo() == 1 || U.getOperandNo() == 2)) return true;
+        return false;
+      }
+      if (llvm::isa<llvm::PHINode>(Usr)) return mayDirty.count(Usr) != 0;
+      if (isNanPropagatingFpOp(Usr)) return mayDirty.count(Usr) != 0;
+      return false;
+    };
+
+    struct BoundaryEdge {
+      llvm::Use *use;
+      llvm::Instruction *val;
+    };
+    llvm::SmallVector<BoundaryEdge, 32> boundaryEdges;
+    for (llvm::Instruction *V : mayDirty) {
+      for (llvm::Use &U : V->uses()) {
+        if (!isInternalSafeUse(U)) {
+          boundaryEdges.push_back({&U, V});
+        }
+      }
+    }
+
+    std::map<std::pair<llvm::Value *, llvm::Instruction *>, llvm::Value *> insertedAtInst;
+    for (const auto &edge : boundaryEdges) {
+      auto *Usr = llvm::cast<llvm::Instruction>(edge.use->getUser());
+      llvm::Instruction *insertBefore = Usr;
+      if (auto *PN = llvm::dyn_cast<llvm::PHINode>(Usr)) {
+        llvm::BasicBlock *predBB = PN->getIncomingBlock(*edge.use);
+        insertBefore = predBB->getTerminator();
+      }
+      auto key = std::make_pair(static_cast<llvm::Value *>(edge.val), insertBefore);
+      auto it = insertedAtInst.find(key);
+      llvm::Value *cleanV = nullptr;
+      if (it != insertedAtInst.end()) {
+        cleanV = it->second;
+      } else {
+        llvm::IRBuilder<> B(insertBefore);
+        cleanV = emitCanonicalNanAt(B, edge.val);
+        insertedAtInst[key] = cleanV;
+      }
+      edge.use->set(cleanV);
+    }
+
+    for (llvm::SelectInst *SI : matchedOrder) {
+      llvm::Value *liveSrc = isCanonQNaNConst(SI->getTrueValue()) ? SI->getFalseValue() : SI->getTrueValue();
+      auto *FC = llvm::dyn_cast<llvm::FCmpInst>(SI->getCondition());
+      SI->replaceAllUsesWith(liveSrc);
+      SI->eraseFromParent();
+      if (FC && FC->use_empty()) FC->eraseFromParent();
+    }
+
+    return llvm::PreservedAnalyses::none();
+  }
+};
+
 bool isPureNoGcExternSym(llvm::StringRef name) {
   if (name.starts_with("tsfg_rt_det_")) return true;
   if (name.starts_with("__tsfg_rt_")) return true;
   if (name == "__tsfg_noalias_view_ptr") return true;
+  if (name == "tsfg_rt_string_view_byte_len" || name == "tsfg_rt_string_view_byte_at" ||
+      name == "tsfg_rt_map_has_i32" || name == "tsfg_rt_set_has_i32" ||
+      name == "tsfg_rt_map_has_ref" || name == "tsfg_rt_set_has_ref" ||
+      name == "tsfg_rt_vec4_pack" || name == "tsfg_rt_vec4_unpack" ||
+      name == "tsfg_rt_mat4_pack" || name == "tsfg_rt_mat4_unpack") {
+    return true;
+  }
   return name == "tsfg_rt_fuel_step" || name == "tsfg_rt_get_trap" ||
          name == "tsfg_rt_has_exc" || name == "tsfg_rt_set_trap" ||
          name == "tsfg_rt_record_aot_frame" || name == "tsfg_rt_div_i32" ||
@@ -1515,6 +1741,7 @@ bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm
     postInlineFpm.addPass(llvm::EarlyCSEPass(/*UseMemorySSA=*/true));
     postInlineFpm.addPass(llvm::InstCombinePass());
     postInlineFpm.addPass(llvm::SimplifyCFGPass());
+    postInlineFpm.addPass(TsfgLazyNanCanonPass());
 
     llvm::LoopPassManager lpm;
     lpm.addPass(llvm::LoopRotatePass());

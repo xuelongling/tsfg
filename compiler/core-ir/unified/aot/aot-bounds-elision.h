@@ -23,6 +23,7 @@ enum class ElidedViewKind : uint8_t {
   Span = 0,
   ScratchSpan = 1,
   PackedArray = 2,
+  StringView = 3,
 };
 
 struct LocalBindingInfo {
@@ -37,6 +38,10 @@ struct LocalBindingInfo {
   // Set when bound to a compile-time integer constant.
   bool hasConstInt = false;
   int64_t constIntVal = 0;
+  // Set when bound to a statically bounded non-negative integer interval `[intervalLo, intervalHi]`.
+  bool hasInterval = false;
+  int64_t intervalLo = 0;
+  int64_t intervalHi = 0;
 };
 
 struct ElidedViewCtx {

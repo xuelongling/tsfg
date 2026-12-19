@@ -549,6 +549,9 @@ BoxedVal FnLowerer::lowerMapOpExpr(const HirExpr *e) {
     BoxedVal k = lowerExpr(e->args[0].get());
     const std::string keyTy = (!e->args.empty() && e->args[0]) ? e->args[0]->type : "";
     const bool isI32Key = (keyTy == "i32" || keyTy == "i16" || keyTy == "i8");
+    const bool isRefKey = !isI32Key && !keyTy.empty() && keyTy != "string" &&
+                          !isUnionType(keyTy) && !mayBeNullishAot(keyTy) &&
+                          isManagedRefType(keyTy, mb.prog);
     if (e->op == "get") {
       auto mPtr = mb.payToPtr(loadSlot(mSlot).pay);
       if (isI32Key) {
@@ -559,6 +562,18 @@ BoxedVal FnLowerer::lowerMapOpExpr(const HirExpr *e) {
           return mb.loadTsfgVal(tmpValBuf);
         }
         auto pair = mb.callRet("tsfg_rt_map_get_i32", mb.sysvPairTy, {engArg, mPtr, k32});
+        emitCheckTrapOrExc();
+        return mb.unpackSysvTsfgVal(pair);
+      }
+      if (isRefKey) {
+        auto kTag32 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i32Ty, k.tag);
+        auto kPtr = mb.payToPtr(k.pay);
+        if (mb.useSret) {
+          mb.callVoid("tsfg_rt_map_get_ref", {tmpValBuf, engArg, mPtr, kTag32, kPtr});
+          emitCheckTrapOrExc();
+          return mb.loadTsfgVal(tmpValBuf);
+        }
+        auto pair = mb.callRet("tsfg_rt_map_get_ref", mb.sysvPairTy, {engArg, mPtr, kTag32, kPtr});
         emitCheckTrapOrExc();
         return mb.unpackSysvTsfgVal(pair);
       }
@@ -578,6 +593,9 @@ BoxedVal FnLowerer::lowerMapOpExpr(const HirExpr *e) {
       mlir::Value r32;
       if (isI32Key && e->op == "has") {
         r32 = mb.callRet("tsfg_rt_map_has_i32", mb.i32Ty, {engArg, mPtr, mb.payToI32(k.pay)});
+      } else if (isRefKey && e->op == "has") {
+        auto kTag32 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i32Ty, k.tag);
+        r32 = mb.callRet("tsfg_rt_map_has_ref", mb.i32Ty, {engArg, mPtr, kTag32, mb.payToPtr(k.pay)});
       } else {
         const char *sym = (e->op == "has") ? "tsfg_rt_map_has" : "tsfg_rt_map_delete";
         if (mb.useSret) {
@@ -604,6 +622,17 @@ BoxedVal FnLowerer::lowerMapOpExpr(const HirExpr *e) {
       } else {
         auto [vlo, vhi] = mb.packSysvTsfgVal(v);
         mb.callVoid("tsfg_rt_map_set_i32", {engArg, mPtr, k32, vlo, vhi});
+      }
+    } else if (isRefKey) {
+      k = loadSlot(kSlot);
+      auto kTag32 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i32Ty, k.tag);
+      auto kPtr = mb.payToPtr(k.pay);
+      if (mb.useSret) {
+        mb.storeTsfgVal(tmpValBuf2, v);
+        mb.callVoid("tsfg_rt_map_set_ref", {engArg, mPtr, kTag32, kPtr, tmpValBuf2});
+      } else {
+        auto [vlo, vhi] = mb.packSysvTsfgVal(v);
+        mb.callVoid("tsfg_rt_map_set_ref", {engArg, mPtr, kTag32, kPtr, vlo, vhi});
       }
     } else {
       k = loadSlot(kSlot);
@@ -683,6 +712,9 @@ BoxedVal FnLowerer::lowerSetOpExpr(const HirExpr *e) {
     }
     const std::string valTy = (!e->args.empty() && e->args[0]) ? e->args[0]->type : "";
     const bool isI32Val = (valTy == "i32" || valTy == "i16" || valTy == "i8");
+    const bool isRefVal = !isI32Val && !valTy.empty() && valTy != "string" &&
+                          !isUnionType(valTy) && !mayBeNullishAot(valTy) &&
+                          isManagedRefType(valTy, mb.prog);
     const bool argNoGc = exprCannotTriggerGc(e->args[0].get());
     LocalSlot sSlot;
     if (!argNoGc || e->op == "add") sSlot = rootVal(s);
@@ -691,6 +723,9 @@ BoxedVal FnLowerer::lowerSetOpExpr(const HirExpr *e) {
     if (e->op == "add") {
       if (isI32Val) {
         mb.callVoid("tsfg_rt_set_add_i32", {engArg, sPtr, mb.payToI32(v.pay)});
+      } else if (isRefVal) {
+        auto vTag32 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i32Ty, v.tag);
+        mb.callVoid("tsfg_rt_set_add_ref", {engArg, sPtr, vTag32, mb.payToPtr(v.pay)});
       } else if (mb.useSret) {
         mb.storeTsfgVal(tmpValBuf, v);
         mb.callVoid("tsfg_rt_set_add", {engArg, sPtr, tmpValBuf});
@@ -704,6 +739,9 @@ BoxedVal FnLowerer::lowerSetOpExpr(const HirExpr *e) {
     mlir::Value r32;
     if (isI32Val && e->op == "has") {
       r32 = mb.callRet("tsfg_rt_set_has_i32", mb.i32Ty, {engArg, sPtr, mb.payToI32(v.pay)});
+    } else if (isRefVal && e->op == "has") {
+      auto vTag32 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i32Ty, v.tag);
+      r32 = mb.callRet("tsfg_rt_set_has_ref", mb.i32Ty, {engArg, sPtr, vTag32, mb.payToPtr(v.pay)});
     } else {
       const char *sym = (e->op == "has") ? "tsfg_rt_set_has" : "tsfg_rt_set_delete";
       if (mb.useSret) {

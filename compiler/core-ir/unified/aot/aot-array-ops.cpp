@@ -4,6 +4,127 @@
 namespace tsfg::unified::aot {
 
 BoxedVal FnLowerer::lowerArrOpExpr(const HirExpr *e) {
+  if (!e->optional && e->receiver && e->receiver->kind == "local") {
+    if (const auto *sv = lookupSmallVec(e->receiver->name)) {
+      if (e->op == "length") {
+        BoxedVal sp = loadSlot(sv->spillSlot);
+        auto isInline = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq,
+                                                    sp.tag, mb.cI16(TAG_UNDEF));
+        auto *inlB = createBlock();
+        auto *heapB = createBlock();
+        auto *mergeB = createBlock();
+        auto resAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
+        mlir::cf::CondBranchOp::create(mb.b, loc(), isInline, inlB, heapB);
+        mb.b.setInsertionPointToStart(inlB);
+        mlir::LLVM::StoreOp::create(mb.b, loc(),
+                                    mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, sv->lenAlloca),
+                                    resAlloca);
+        mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+        mb.b.setInsertionPointToStart(heapB);
+        mlir::LLVM::StoreOp::create(mb.b, loc(),
+                                    emitContainerLenVal(sp, sv->arrTy),
+                                    resAlloca);
+        mlir::cf::BranchOp::create(mb.b, loc(), mergeB);
+        mb.b.setInsertionPointToStart(mergeB);
+        return {mb.cI16(TAG_U32), mb.i32ToPay(mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, resAlloca))};
+      }
+      if (e->op == "push" && e->args.size() == 1 && e->args[0] && e->args[0]->kind != "spread") {
+        BoxedVal ev = emitObjCloneIfValue(lowerExpr(e->args[0].get()), sv->elemTy, e->args[0].get());
+        if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        BoxedVal sp = loadSlot(sv->spillSlot);
+        auto isInline = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq,
+                                                    sp.tag, mb.cI16(TAG_UNDEF));
+        auto *inlChkB = createBlock();
+        auto *inlFastB = createBlock();
+        auto *spillB = createBlock();
+        auto *heapPushB = createBlock();
+        auto *doneB = createBlock();
+        auto resLenAlloca = mlir::LLVM::AllocaOp::create(mb.b, loc(), mb.ptrTy, mb.i32Ty, mb.cI32(1), 4);
+        mlir::cf::CondBranchOp::create(mb.b, loc(), isInline, inlChkB, heapPushB);
+
+        mb.b.setInsertionPointToStart(inlChkB);
+        mlir::Value curLen = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, sv->lenAlloca);
+        auto hasRoom = mlir::arith::CmpIOp::create(
+            mb.b, loc(), mlir::arith::CmpIPredicate::ult, curLen, mb.cI32(static_cast<int32_t>(sv->inlineCap)));
+        mlir::cf::CondBranchOp::create(mb.b, loc(), hasRoom, inlFastB, spillB);
+
+        mb.b.setInsertionPointToStart(inlFastB);
+        auto slotPtr = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, sv->inlineBufPtr,
+                                                 llvm::ArrayRef<mlir::LLVM::GEPArg>{curLen});
+        mb.storeTsfgVal(slotPtr, ev);
+        mlir::Value nextLen = mlir::arith::AddIOp::create(mb.b, loc(), curLen, mb.cI32(1));
+        mlir::LLVM::StoreOp::create(mb.b, loc(), nextLen, sv->lenAlloca);
+        mlir::LLVM::StoreOp::create(mb.b, loc(), nextLen, resLenAlloca);
+        mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+
+        mb.b.setInsertionPointToStart(spillB);
+        LocalSlot evSlot = rootVal(ev, sv->elemTy);
+        BoxedVal newHeapArr = emitAllocEmptyArrayForType(sv->arrTy);
+        storeSlot(sv->spillSlot, newHeapArr);
+        for (uint32_t k = 0; k < sv->inlineCap; ++k) {
+          auto kp = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, sv->inlineBufPtr,
+                                              llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(k)});
+          BoxedVal kv = mb.loadTsfgVal(kp);
+          mb.storeTsfgVal(kp, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
+          emitArrayPushSlot(sv->spillSlot, kv);
+        }
+        mlir::Value spLen = emitArrayPushSlot(sv->spillSlot, loadSlot(evSlot));
+        mlir::LLVM::StoreOp::create(mb.b, loc(), spLen, resLenAlloca);
+        if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+
+        mb.b.setInsertionPointToStart(heapPushB);
+        mlir::Value hNewLen = emitArrayPushSlot(sv->spillSlot, ev);
+        mlir::LLVM::StoreOp::create(mb.b, loc(), hNewLen, resLenAlloca);
+        if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+
+        mb.b.setInsertionPointToStart(doneB);
+        return {mb.cI16(TAG_U32), mb.i32ToPay(mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, resLenAlloca))};
+      }
+      if (e->op == "pop") {
+        BoxedVal sp = loadSlot(sv->spillSlot);
+        auto isInline = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq,
+                                                    sp.tag, mb.cI16(TAG_UNDEF));
+        auto *inlB = createBlock();
+        auto *inlNonEmptyB = createBlock();
+        auto *heapB = createBlock();
+        auto *doneB = createBlock();
+        auto resSlot = allocLocalSlot(e->type);
+        storeSlot(resSlot, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
+        mlir::cf::CondBranchOp::create(mb.b, loc(), isInline, inlB, heapB);
+
+        mb.b.setInsertionPointToStart(inlB);
+        mlir::Value curLen = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, sv->lenAlloca);
+        auto nonZero = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ugt, curLen, mb.cI32(0));
+        mlir::cf::CondBranchOp::create(mb.b, loc(), nonZero, inlNonEmptyB, doneB);
+
+        mb.b.setInsertionPointToStart(inlNonEmptyB);
+        mlir::Value newLen = mlir::arith::SubIOp::create(mb.b, loc(), curLen, mb.cI32(1));
+        mlir::LLVM::StoreOp::create(mb.b, loc(), newLen, sv->lenAlloca);
+        auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.tsfgValTy, sv->inlineBufPtr,
+                                            llvm::ArrayRef<mlir::LLVM::GEPArg>{newLen});
+        BoxedVal popped = mb.loadTsfgVal(ep);
+        mb.storeTsfgVal(ep, {mb.cI16(TAG_UNDEF), mb.cI64(0)});
+        storeSlot(resSlot, popped);
+        mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+
+        mb.b.setInsertionPointToStart(heapB);
+        auto arrPtr = mb.payToPtr(sp.pay);
+        if (mb.useSret) {
+          mb.callVoid("tsfg_rt_array_pop", {tmpValBuf, engArg, arrPtr});
+          emitCheckTrapOrExc();
+          if (!isTerminated()) storeSlot(resSlot, mb.loadTsfgVal(tmpValBuf));
+        } else {
+          auto pair = mb.callRet("tsfg_rt_array_pop", mb.sysvPairTy, {engArg, arrPtr});
+          emitCheckTrapOrExc();
+          if (!isTerminated()) storeSlot(resSlot, mb.unpackSysvTsfgVal(pair));
+        }
+        if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+
+        mb.b.setInsertionPointToStart(doneB);
+        return loadSlot(resSlot);
+      }
+    }
+  }
   BoxedVal rawArr = lowerExpr(e->receiver.get());
   std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
   std::string arrElemTy = e->receiver ? unwrapArrayElemTypeAot(e->receiver->type) : "";

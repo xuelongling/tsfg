@@ -58,6 +58,7 @@ uint32_t scalarElemByteWidth(llvm::StringRef elemTy) {
 
 std::string unwrapViewElemType(llvm::StringRef viewTy) {
   std::string base = stripNullish(viewTy);
+  if (isStringViewType(base)) return "u8";
   if (isReadSpanType(base)) return unwrapGenericArg(base, "ReadSpan<");
   if (isMutSpanType(base)) return unwrapGenericArg(base, "Span<");
   if (isReadScratchSpanType(base)) return unwrapGenericArg(base, "ReadScratchSpan<");
@@ -70,6 +71,11 @@ std::string unwrapViewElemType(llvm::StringRef viewTy) {
 
 bool classifyCpuElidableViewType(llvm::StringRef ty, bool allowPackedArray,
                                  ElidedViewKind &kindOut, bool &isWritableOut) {
+  if (!isUnionType(ty) && isStringViewType(ty)) {
+    kindOut = ElidedViewKind::StringView;
+    isWritableOut = false;
+    return true;
+  }
   if (isStrictSpanType(ty)) {
     kindOut = ElidedViewKind::Span;
     isWritableOut = isMutSpanType(ty);
@@ -92,6 +98,9 @@ bool classifyCpuElidableViewType(llvm::StringRef ty, bool allowPackedArray,
 }
 
 int32_t resolveViewKindCode(ElidedViewKind kind, llvm::StringRef elemTy) {
+  if (kind == ElidedViewKind::StringView) {
+    return 1; // u8
+  }
   if (kind == ElidedViewKind::ScratchSpan) {
     return scratchElemKindFromType(elemTy);
   }
@@ -184,14 +193,18 @@ bool exprIsPureNoCallNoResize(const HirExpr *e) {
   if (k == "call" || k == "method_call" || k == "call_indirect" || k == "opt_call" ||
       k == "super_ctor" || k == "super_method" || k == "new" ||
       k == "object_lit" || k == "array_lit" || k == "tuple_lit" ||
-      k == "str_lit" || k == "str_op" || k == "string_view" ||
+      k == "str_lit" || k == "str_op" ||
       k == "map_op" || k == "set_op" || k == "closure" || k == "fn_ref" ||
       k == "read_span" || k == "mut_span" || k == "scratch_op" ||
       k == "typeof" || k == "ecs_cmd") {
     return false;
   }
+  if (k == "string_view" && e->op != "byte_at" && e->op != "byte_length") return false;
   if (k == "seq" && llvm::StringRef(e->op).starts_with("console.")) return false;
-  if (k == "vec_op" && e->ownerType != "Vec2f") return false;
+  if (k == "vec_op" && e->ownerType != "Vec2f" && e->ownerType != "Vec3f" &&
+      e->ownerType != "Vec4f" && e->ownerType != "Quatf" && e->ownerType != "Mat4f") {
+    return false;
+  }
   if (k == "arr_op" && e->op != "length") return false;
   if ((k == "prop_get" || k == "opt_prop" || k == "prop_set") && !e->target.empty()) return false;
   if (k == "prop_set" && e->name == "length") return false;
@@ -272,11 +285,32 @@ IntInterval evalExprInterval(const HirExpr *e, const std::map<std::string, IntIn
   if (e->kind == "local") {
     auto it = env.find(e->name);
     if (it != env.end()) return it->second;
+    if (shadowedVar.empty() || e->name != shadowedVar) {
+      if (const auto *lb = fl.lookupBinding(e->name)) {
+        if (lb->isConst && !lb->isCaptured && lb->hasInterval) {
+          return {true, true, lb->intervalLo, lb->intervalHi};
+        }
+      }
+    }
     return {};
   }
   if ((e->kind == "convert" || e->kind == "cast") && e->left && isEligibleIndexType(e->type)) {
     IntInterval in = evalExprInterval(e->left.get(), env, fl, shadowedVar);
     if (in.isBoundedNonNeg()) return in;
+    return {};
+  }
+  if (e->kind == "ternary" && e->cond && e->thenExpr && e->elseExpr) {
+    IntInterval T = evalExprInterval(e->thenExpr.get(), env, fl, shadowedVar);
+    IntInterval E = evalExprInterval(e->elseExpr.get(), env, fl, shadowedVar);
+    // Recognize `X < C ? X : C` (`min(X, C)`) and `X <= C ? X : C`!
+    if (e->cond->kind == "binary" && (e->cond->op == "<" || e->cond->op == "<=") &&
+        T.isBoundedNonNeg() && E.isBoundedNonNeg() && E.lo == E.hi) {
+      int64_t cap = E.hi;
+      return {true, true, std::min(T.lo, cap), std::min(T.hi, cap)};
+    }
+    if (T.isBoundedNonNeg() && E.isBoundedNonNeg()) {
+      return {true, true, std::min(T.lo, E.lo), std::max(T.hi, E.hi)};
+    }
     return {};
   }
   if (e->kind == "binary" && e->left && e->right) {
@@ -403,6 +437,7 @@ bool tryMatchClampIfStmt(const HirStmt &s, const FnLowerer &fl, llvm::StringRef 
   return false;
 }
 
+bool isExactUnitStrideUpdate(const HirExpr *upd, llvm::StringRef iName, const FnLowerer &fl);
 void analyzeLoopBodyIntervalsStmts(const std::vector<HirStmt> &stmts, llvm::StringRef idxName,
                                    const FnLowerer &fl, std::map<std::string, IntInterval> &env,
                                    std::map<std::string, StaticViewAccessSummary> &outViews,
@@ -445,6 +480,30 @@ void analyzeLoopBodyIntervalsExpr(const HirExpr *e, llvm::StringRef idxName,
       outViews[e->receiver->name].hasUnproven = true;
     }
   }
+  if (e->kind == "string_view" && e->op == "byte_at" && !e->optional) {
+    const HirExpr *recvE = e->receiver ? e->receiver.get() : e->left.get();
+    const HirExpr *idxE = !e->args.empty() ? e->args[0].get() : nullptr;
+    if (recvE && recvE->kind == "local") {
+      int64_t off = 0;
+      if (matchIndexVarWithConstOffset(idxE, idxName, &fl, off)) {
+        auto &sv = outViews[recvE->name];
+        sv.hasLinear = true;
+        if (off > sv.maxLinearOff) sv.maxLinearOff = off;
+      } else if (idxE && isEligibleIndexType(idxE->type)) {
+        IntInterval iv = evalExprInterval(idxE, env, fl, idxName);
+        if (iv.isBoundedNonNeg()) {
+          auto &sv = outViews[recvE->name];
+          sv.staticReqLen = std::max<int64_t>(sv.staticReqLen, iv.hi + 1);
+          sv.provenExprs.insert(idxE);
+          allProvenIdxOut.insert(idxE);
+        } else {
+          outViews[recvE->name].hasUnproven = true;
+        }
+      } else {
+        outViews[recvE->name].hasUnproven = true;
+      }
+    }
+  }
   if (e->kind == "assign" && e->left && e->left->kind == "local") {
     if (e->op.empty() || e->op == "=") {
       env[e->left->name] = evalExprInterval(e->right.get(), env, fl, idxName);
@@ -485,6 +544,26 @@ void analyzeLoopBodyIntervalsStmts(const std::vector<HirStmt> &stmts, llvm::Stri
       analyzeLoopBodyIntervalsStmts(s.elseStmts, idxName, fl, envElse, outViews, allProvenIdxOut);
       invalidateModifiedLocalsStmts(s.thenStmts, env);
       invalidateModifiedLocalsStmts(s.elseStmts, env);
+      continue;
+    }
+    // Propagate loop-invariant outer intervals into nested unit-stride `for (let j = initE; j < boundE; j++)`!
+    if (s.kind == "for" && !s.freshEnv && s.init && s.init->kind == "var" && !s.init->name.empty() &&
+        s.init->expr && s.cond && s.cond->kind == "binary" && s.cond->op == "<" &&
+        isLocalNamed(s.cond->left.get(), s.init->name) &&
+        isExactUnitStrideUpdate(s.update.get(), s.init->name, fl) &&
+        !isVarAssignedOrCapturedInStmts(s.init->name, s.body)) {
+      IntInterval initIv = evalExprInterval(s.init->expr.get(), env, fl, idxName);
+      IntInterval boundIv = evalExprInterval(s.cond->right.get(), env, fl, idxName);
+      invalidateModifiedLocalsStmt(s, env);
+      auto innerEnv = env;
+      if (initIv.isBoundedNonNeg() && boundIv.isBoundedNonNeg() && boundIv.hi > initIv.lo) {
+        innerEnv[s.init->name] = {true, true, initIv.lo, boundIv.hi - 1};
+      } else {
+        innerEnv.erase(s.init->name);
+      }
+      analyzeLoopBodyIntervalsExpr(s.init->expr.get(), idxName, fl, innerEnv, outViews, allProvenIdxOut);
+      analyzeLoopBodyIntervalsExpr(s.cond.get(), idxName, fl, innerEnv, outViews, allProvenIdxOut);
+      analyzeLoopBodyIntervalsStmts(s.body, idxName, fl, innerEnv, outViews, allProvenIdxOut);
       continue;
     }
     invalidateModifiedLocalsStmt(s, env);
@@ -577,6 +656,7 @@ bool stmtsHaveUnelidedArrayWrite(const std::vector<HirStmt> &stmts, llvm::String
 // (so batching `(T + 1)` fuel in `fastB`'s preheader is 100% observationally identical!).
 bool exprCanNeverTrapInFastB(const HirExpr *e, llvm::StringRef idxName,
                              const std::set<LexicalBindingId> &hoistedBindingIds,
+                             const std::set<const HirExpr *> &allProvenIdx,
                              const FnLowerer &fl) {
   if (!e) return true;
   llvm::StringRef k = e->kind;
@@ -588,79 +668,126 @@ bool exprCanNeverTrapInFastB(const HirExpr *e, llvm::StringRef idxName,
     return false;
   }
   if (k == "convert") {
-    // Only non-trapping conversions (e.g. widening `toF64`/`toF32` from int/float, `wrapI32`/`wrapU32`,
-    // `f32ToU32Bits`, or `toU32(i)` where `0 <= i` is proven!).
-    if (e->convKind == "wrap" || e->convKind == "bitcast" || e->convKind == "widen") {
-      return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, fl);
+    if (e->convKind == "wrap" || e->convKind == "bitcast" || e->convKind == "widen" || e->convKind == "reinterpret") {
+      return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
     }
     int64_t dummyOff = 0;
     if (e->convKind == "checked" && (e->type == "u32" || e->type == "usize" || e->type == "i32") &&
-        matchIndexVarWithConstOffset(e, idxName, &fl, dummyOff) && dummyOff == 0) {
+        (allProvenIdx.count(e) ||
+         (matchIndexVarWithConstOffset(e, idxName, &fl, dummyOff) && dummyOff == 0))) {
       return true;
     }
-    if (e->type == "f64" || e->type == "number" || e->type == "f32") {
-      return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, fl);
+    // Widening / lossless int->i32 or u32->i32 when proven in range, or float->float (non-checked)
+    if (e->convKind != "checked" && (e->type == "f64" || e->type == "number" || e->type == "f32")) {
+      return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
+    }
+    if (e->type == "f64" || e->type == "number") {
+      return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
+    }
+    if (e->type == "f32" && e->left &&
+        (e->left->type == "f32" || e->left->type == "i32" || e->left->type == "u32" ||
+         e->left->type == "i16" || e->left->type == "u16" || e->left->type == "i8" || e->left->type == "u8")) {
+      return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
     }
     return false;
   }
   if (k == "cast") {
-    return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, fl);
+    return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
   }
   if (k == "unary") {
-    return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, fl);
+    return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
   }
   if (k == "binary") {
     bool isFloatRes = (e->type == "f32" || e->type == "f64" || e->type == "number");
     if (!isFloatRes && (e->op == "/" || e->op == "%" || e->op == "**")) {
-      return false; // Integer div/rem can trap on 0 or INT_MIN / -1
+      return false;
     }
     if (e->op == "<<" || e->op == ">>" || e->op == ">>>") {
-      // Shift traps unless RHS is a compile-time constant in valid range `[0, width)`.
+      int32_t width = (e->type == "i64" || e->type == "u64" || e->type == "isize" || e->type == "usize") ? 64
+                    : ((e->type == "i8" || e->type == "u8") ? 8 : ((e->type == "i16" || e->type == "u16") ? 16 : 32));
       int64_t sh = -1;
-      int64_t width = (e->type == "i64" || e->type == "u64" || e->type == "isize" || e->type == "usize") ? 64 : 32;
-      if (!tryExtractConstIntExpr(e->right.get(), fl, sh, idxName) || sh < 0 || sh >= width) {
-        return false;
-      }
+      bool ok = (tryExtractConstIntExpr(e->right.get(), fl, sh, idxName) && sh >= 0 && sh < width) ||
+                fl.canStaticallyElideShiftCheck(e->right.get(), width);
+      if (!ok) return false;
     }
-    return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, fl) &&
-           exprCanNeverTrapInFastB(e->right.get(), idxName, hoistedBindingIds, fl);
+    return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, allProvenIdx, fl) &&
+           exprCanNeverTrapInFastB(e->right.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
   }
   if (k == "ternary") {
-    return exprCanNeverTrapInFastB(e->cond.get(), idxName, hoistedBindingIds, fl) &&
-           exprCanNeverTrapInFastB(e->thenExpr.get(), idxName, hoistedBindingIds, fl) &&
-           exprCanNeverTrapInFastB(e->elseExpr.get(), idxName, hoistedBindingIds, fl);
+    return exprCanNeverTrapInFastB(e->cond.get(), idxName, hoistedBindingIds, allProvenIdx, fl) &&
+           exprCanNeverTrapInFastB(e->thenExpr.get(), idxName, hoistedBindingIds, allProvenIdx, fl) &&
+           exprCanNeverTrapInFastB(e->elseExpr.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
   }
   if (k == "nullish") {
-    return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, fl) &&
-           exprCanNeverTrapInFastB(e->right.get(), idxName, hoistedBindingIds, fl);
+    return exprCanNeverTrapInFastB(e->left.get(), idxName, hoistedBindingIds, allProvenIdx, fl) &&
+           exprCanNeverTrapInFastB(e->right.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
   }
   if (k == "math_op") {
     for (const auto &a : e->args) {
-      if (!exprCanNeverTrapInFastB(a.get(), idxName, hoistedBindingIds, fl)) return false;
+      if (!exprCanNeverTrapInFastB(a.get(), idxName, hoistedBindingIds, allProvenIdx, fl)) return false;
     }
     return true;
   }
-  if (k == "vec_op" && e->ownerType == "Vec2f") {
-    if (e->op == "vec2f" || e->op == "add" || e->op == "sub" || e->op == "mul" ||
-        e->op == "scale" || e->op == "dot" || e->op == "length_sq" || e->op == "lerp" ||
-        e->op == "clamp") {
+  if (k == "vec_op" && (e->ownerType == "Vec2f" || e->ownerType == "Vec3f" ||
+                        e->ownerType == "Vec4f" || e->ownerType == "Quatf")) {
+    if (e->op == "vec2f" || e->op == "vec3f" || e->op == "vec4f" || e->op == "quatf" ||
+        e->op == "quat_identity" || e->op == "add" || e->op == "sub" || e->op == "mul" ||
+        e->op == "scale" || e->op == "dot" || e->op == "cross" || e->op == "length_sq" ||
+        e->op == "length" || e->op == "normalize" || e->op == "lerp" || e->op == "clamp" ||
+        e->op == "quat_mul" || e->op == "quat_normalize" || e->op == "quat_rotate_vec3") {
       for (const auto &a : e->args) {
-        if (!exprCanNeverTrapInFastB(a.get(), idxName, hoistedBindingIds, fl)) return false;
+        if (!exprCanNeverTrapInFastB(a.get(), idxName, hoistedBindingIds, allProvenIdx, fl)) return false;
       }
       return true;
     }
     return false;
   }
-  if (k == "prop_get" && !e->optional && e->target.empty() && e->receiver && e->receiver->type == "Vec2f") {
-    return exprCanNeverTrapInFastB(e->receiver.get(), idxName, hoistedBindingIds, fl);
+  if (k == "prop_get" && !e->optional && e->target.empty() && e->receiver) {
+    if (e->receiver->type == "Vec2f" || e->receiver->type == "Vec3f" ||
+        e->receiver->type == "Vec4f" || e->receiver->type == "Quatf") {
+      return exprCanNeverTrapInFastB(e->receiver.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
+    }
+    // Non-null `this.scalarField` or non-null concrete class scalar field read cannot trap!
+    std::string rTy = e->receiver->type;
+    if (!mayBeNullishAot(rTy) && !isUnionType(rTy) &&
+        (e->receiver->kind == "this" || e->receiver->kind == "local")) {
+      int32_t dummyFields = -1;
+      if (fl.mb.isConfirmedValidFieldSlot(rTy, e->fieldIndex, e->name, dummyFields)) {
+        return true;
+      }
+    }
+  }
+  if (k == "prop_set" && !e->optional && e->target.empty() && (e->op.empty() || e->op == "=") && e->receiver) {
+    std::string rTy = e->receiver->type;
+    if (!mayBeNullishAot(rTy) && !isUnionType(rTy) &&
+        (e->receiver->kind == "this" || e->receiver->kind == "local")) {
+      int32_t dummyFields = -1;
+      if (fl.mb.isConfirmedValidFieldSlot(rTy, e->fieldIndex, e->name, dummyFields) &&
+          fl.mb.isConfirmedNonGcField(rTy, e->fieldIndex, e->name)) {
+        return exprCanNeverTrapInFastB(e->right.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
+      }
+    }
+  }
+  if (k == "string_view" && e->op == "byte_at" && !e->optional) {
+    const HirExpr *recvE = e->receiver ? e->receiver.get() : e->left.get();
+    const HirExpr *idxE = !e->args.empty() ? e->args[0].get() : nullptr;
+    int64_t dummyOff = 0;
+    if (recvE && recvE->kind == "local") {
+      const auto *vb = fl.lookupBinding(recvE->name);
+      if (vb && hoistedBindingIds.count(vb->bindingId) &&
+          (allProvenIdx.count(idxE) || matchIndexVarWithConstOffset(idxE, idxName, &fl, dummyOff))) {
+        return exprCanNeverTrapInFastB(idxE, idxName, hoistedBindingIds, allProvenIdx, fl);
+      }
+    }
+    return false;
   }
   if (k == "elem_get" && !e->optional && e->receiver && e->receiver->kind == "local") {
     const HirExpr *idxE = !e->args.empty() ? e->args[0].get() : e->right.get();
     int64_t dummyOff = 0;
     const auto *vb = fl.lookupBinding(e->receiver->name);
     if (vb && hoistedBindingIds.count(vb->bindingId) &&
-        matchIndexVarWithConstOffset(idxE, idxName, &fl, dummyOff)) {
-      return true;
+        (allProvenIdx.count(idxE) || matchIndexVarWithConstOffset(idxE, idxName, &fl, dummyOff))) {
+      return exprCanNeverTrapInFastB(idxE, idxName, hoistedBindingIds, allProvenIdx, fl);
     }
     return false;
   }
@@ -670,7 +797,7 @@ bool exprCanNeverTrapInFastB(const HirExpr *e, llvm::StringRef idxName,
     int64_t dummyOff = 0;
     const auto *vb = fl.lookupBinding(e->receiver->name);
     if (!vb || !hoistedBindingIds.count(vb->bindingId) ||
-        !matchIndexVarWithConstOffset(idxE, idxName, &fl, dummyOff)) {
+        !(allProvenIdx.count(idxE) || matchIndexVarWithConstOffset(idxE, idxName, &fl, dummyOff))) {
       return false;
     }
     if (!e->op.empty() && e->op != "=") {
@@ -680,7 +807,8 @@ bool exprCanNeverTrapInFastB(const HirExpr *e, llvm::StringRef idxName,
         return false;
       }
     }
-    return exprCanNeverTrapInFastB(rhsE, idxName, hoistedBindingIds, fl);
+    return exprCanNeverTrapInFastB(idxE, idxName, hoistedBindingIds, allProvenIdx, fl) &&
+           exprCanNeverTrapInFastB(rhsE, idxName, hoistedBindingIds, allProvenIdx, fl);
   }
   if (k == "assign" && e->left) {
     if (!e->op.empty() && e->op != "=" && e->op != "||=" && e->op != "&&=" && e->op != ("??" "=")) {
@@ -691,15 +819,16 @@ bool exprCanNeverTrapInFastB(const HirExpr *e, llvm::StringRef idxName,
       }
     }
     if (e->left->kind == "local") {
-      return exprCanNeverTrapInFastB(e->right.get(), idxName, hoistedBindingIds, fl);
+      return exprCanNeverTrapInFastB(e->right.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
     }
     if (e->left->kind == "elem_get" && e->left->receiver && e->left->receiver->kind == "local") {
       const HirExpr *idxE = !e->left->args.empty() ? e->left->args[0].get() : e->left->right.get();
       int64_t dummyOff = 0;
       const auto *vb = fl.lookupBinding(e->left->receiver->name);
       if (vb && hoistedBindingIds.count(vb->bindingId) &&
-          matchIndexVarWithConstOffset(idxE, idxName, &fl, dummyOff)) {
-        return exprCanNeverTrapInFastB(e->right.get(), idxName, hoistedBindingIds, fl);
+          (allProvenIdx.count(idxE) || matchIndexVarWithConstOffset(idxE, idxName, &fl, dummyOff))) {
+        return exprCanNeverTrapInFastB(idxE, idxName, hoistedBindingIds, allProvenIdx, fl) &&
+               exprCanNeverTrapInFastB(e->right.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
       }
     }
     return false;
@@ -709,43 +838,58 @@ bool exprCanNeverTrapInFastB(const HirExpr *e, llvm::StringRef idxName,
 
 bool stmtsCanBatchFuelInFastB(const std::vector<HirStmt> &stmts, llvm::StringRef idxName,
                               const std::set<LexicalBindingId> &hoistedBindingIds,
-                              const FnLowerer &fl);
+                              const std::set<const HirExpr *> &allProvenIdx,
+                              const FnLowerer &fl, bool &hasEarlyBreakOut);
 
 bool stmtCanBatchFuelInFastB(const HirStmt &s, llvm::StringRef idxName,
                              const std::set<LexicalBindingId> &hoistedBindingIds,
-                             const FnLowerer &fl) {
+                             const std::set<const HirExpr *> &allProvenIdx,
+                             const FnLowerer &fl, bool &hasEarlyBreakOut) {
   if (s.freshEnv) return false;
   llvm::StringRef k = s.kind;
   if (k == "empty") return true;
+  if (k == "continue" && s.label.empty()) return true;
+  if (k == "break" && s.label.empty()) {
+    hasEarlyBreakOut = true;
+    return true;
+  }
   if (k == "var") {
     if (s.captured || s.envSlot >= 0) return false;
-    return exprCanNeverTrapInFastB(s.expr.get(), idxName, hoistedBindingIds, fl);
+    return exprCanNeverTrapInFastB(s.expr.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
   }
   if (k == "expr") {
-    return exprCanNeverTrapInFastB(s.expr.get(), idxName, hoistedBindingIds, fl);
+    return exprCanNeverTrapInFastB(s.expr.get(), idxName, hoistedBindingIds, allProvenIdx, fl);
   }
   if (k == "block" && s.label.empty()) {
-    return stmtsCanBatchFuelInFastB(s.body, idxName, hoistedBindingIds, fl);
+    return stmtsCanBatchFuelInFastB(s.body, idxName, hoistedBindingIds, allProvenIdx, fl, hasEarlyBreakOut);
   }
   if (k == "if") {
-    return exprCanNeverTrapInFastB(s.cond.get(), idxName, hoistedBindingIds, fl) &&
-           stmtsCanBatchFuelInFastB(s.thenStmts, idxName, hoistedBindingIds, fl) &&
-           stmtsCanBatchFuelInFastB(s.elseStmts, idxName, hoistedBindingIds, fl);
+    return exprCanNeverTrapInFastB(s.cond.get(), idxName, hoistedBindingIds, allProvenIdx, fl) &&
+           stmtsCanBatchFuelInFastB(s.thenStmts, idxName, hoistedBindingIds, allProvenIdx, fl, hasEarlyBreakOut) &&
+           stmtsCanBatchFuelInFastB(s.elseStmts, idxName, hoistedBindingIds, allProvenIdx, fl, hasEarlyBreakOut);
   }
   return false;
 }
 
 bool stmtsCanBatchFuelInFastB(const std::vector<HirStmt> &stmts, llvm::StringRef idxName,
                               const std::set<LexicalBindingId> &hoistedBindingIds,
-                              const FnLowerer &fl) {
+                              const std::set<const HirExpr *> &allProvenIdx,
+                              const FnLowerer &fl, bool &hasEarlyBreakOut) {
   for (const auto &s : stmts) {
-    if (!stmtCanBatchFuelInFastB(s, idxName, hoistedBindingIds, fl)) return false;
+    if (!stmtCanBatchFuelInFastB(s, idxName, hoistedBindingIds, allProvenIdx, fl, hasEarlyBreakOut)) return false;
   }
   return true;
 }
 
 bool tryExtractDirectViewLength(const HirExpr *e, std::string &viewNameOut) {
   if (!e) return false;
+  if (e->kind == "string_view" && e->op == "byte_length" && !e->optional) {
+    const HirExpr *rv = e->receiver ? e->receiver.get() : e->left.get();
+    if (rv && rv->kind == "local") {
+      viewNameOut = rv->name;
+      return true;
+    }
+  }
   if (e->kind == "arr_op" && e->op == "length" && e->receiver && e->receiver->kind == "local") {
     viewNameOut = e->receiver->name;
     return true;
@@ -921,6 +1065,16 @@ void collectIndexedViewsExpr(const HirExpr *e, llvm::StringRef idxName, const Fn
     if (matchIndexVarWithConstOffset(idxE, idxName, &fl, off)) {
       auto it = maxOffByView.find(e->receiver->name);
       if (it == maxOffByView.end()) maxOffByView[e->receiver->name] = off;
+      else if (off > it->second) it->second = off;
+    }
+  }
+  if (e->kind == "string_view" && e->op == "byte_at" && !e->optional) {
+    const HirExpr *rv = e->receiver ? e->receiver.get() : e->left.get();
+    const HirExpr *idxE = !e->args.empty() ? e->args[0].get() : nullptr;
+    int64_t off = 0;
+    if (rv && rv->kind == "local" && matchIndexVarWithConstOffset(idxE, idxName, &fl, off)) {
+      auto it = maxOffByView.find(rv->name);
+      if (it == maxOffByView.end()) maxOffByView[rv->name] = off;
       else if (off > it->second) it->second = off;
     }
   }
@@ -1125,6 +1279,12 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
     }
   }
 
+  bool dummyEarlyBreak = false;
+  std::set<LexicalBindingId> emptyHoisted;
+  const bool canPureBatchFuelNoViews =
+      fl.mb.useLinuxX64FastIntrinsics() && pureNoCall &&
+      stmtsCanBatchFuelInFastB(s.body, init.name, emptyHoisted, allProvenStaticIdx, fl, dummyEarlyBreak);
+
   // Case 4c: `i < K` where `K` is a compile-time constant `K >= 0`.
   int64_t boundConst = 0;
   if (tryExtractConstIntExpr(rhs, fl, boundConst, init.name) && boundConst >= 0 &&
@@ -1132,7 +1292,7 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
     if (init.type == "i32" && boundConst > std::numeric_limits<int32_t>::max()) return false;
     if (init.type == "u32" && boundConst > 0xFFFFFFFFLL) return false;
     out.constBoundViews = collectCandidateViews("");
-    if (!out.constBoundViews.empty()) {
+    if (!out.constBoundViews.empty() || canPureBatchFuelNoViews) {
       out.boundIsConst = true;
       out.boundConst = boundConst;
       return true;
@@ -1142,13 +1302,12 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
   // Case 4d: `i < end` where `end` is a loop-invariant non-captured local/parameter.
   if (boundVarExpr && boundVarExpr->kind == "local" && boundVarExpr->name != init.name) {
     const auto *bb = fl.lookupBinding(boundVarExpr->name);
-    // Allow either exact matching indexType OR `boundVarExpr == rhs` of compatible integer type
     if (bb && bb->bindingId != kInvalidBindingId && bb->isConst && !bb->isCaptured &&
         bb->type == init.type && rhs->kind == "local" && bb->lengthOfView.empty() &&
         !isVarShadowedInStmts(rhs->name, s.body) &&
         !isVarAssignedOrCapturedInStmts(rhs->name, s.body)) {
       out.constBoundViews = collectCandidateViews("");
-      if (!out.constBoundViews.empty()) {
+      if (!out.constBoundViews.empty() || canPureBatchFuelNoViews) {
         out.boundIsLocal = true;
         out.boundLocalVar = rhs->name;
         out.boundLocalBindingId = bb->bindingId;
@@ -1184,9 +1343,33 @@ void FnLowerer::recordLocalBinding(const std::string &name, const std::string &t
     if (tryExtractConstIntExpr(initExpr, *this, cv, name)) {
       info.hasConstInt = true;
       info.constIntVal = cv;
+      if (cv >= 0 && cv <= kMaxElidedConstOffset) {
+        info.hasInterval = true;
+        info.intervalLo = cv;
+        info.intervalHi = cv;
+      }
+    } else {
+      std::map<std::string, IntInterval> emptyEnv;
+      IntInterval iv = evalExprInterval(initExpr, emptyEnv, *this, name);
+      if (iv.isBoundedNonNeg()) {
+        info.hasInterval = true;
+        info.intervalLo = iv.lo;
+        info.intervalHi = iv.hi;
+      }
     }
   }
   bindingScopes.back()[name] = std::move(info);
+}
+
+bool FnLowerer::canStaticallyElideShiftCheck(const HirExpr *rhsExpr, int32_t shiftWidth) const {
+  if (!rhsExpr || shiftWidth <= 0) return false;
+  int64_t cv = -1;
+  if (tryExtractConstIntExpr(rhsExpr, *this, cv) && cv >= 0 && cv < shiftWidth) {
+    return true;
+  }
+  std::map<std::string, IntInterval> emptyEnv;
+  IntInterval iv = evalExprInterval(rhsExpr, emptyEnv, *this, {});
+  return iv.isBoundedNonNeg() && iv.lo >= 0 && iv.hi < shiftWidth;
 }
 
 const LocalBindingInfo *FnLowerer::lookupBinding(const std::string &name) const {
@@ -1293,6 +1476,12 @@ BoxedVal FnLowerer::emitElidedSpanGet(const ElidedViewCtx &ctx, mlir::Value idx3
 
   const auto *vSlot = lookupLocal(ctx.viewVar);
   BoxedVal spVal = loadSlot(*vSlot);
+  if (ctx.kind == ElidedViewKind::StringView) {
+    auto bval = mb.callRet("tsfg_rt_string_view_byte_at", mb.i32Ty,
+                           {engArg, mb.payToPtr(spVal.pay), idx32});
+    emitCheckTrapOnly();
+    return {mb.cI16(TAG_U32), mb.i32ToPay(bval)};
+  }
   if (ctx.kind == ElidedViewKind::ScratchSpan) {
     if (mb.useLinuxX64FastIntrinsics() && ctx.kindCode >= 0) {
       auto pay64 = mb.callRet("__tsfg_rt_scratch_get_typed", mb.i64Ty,
@@ -1519,6 +1708,11 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
       emitCheckTrapOnly();
       return len32;
     }
+    if (kind == ElidedViewKind::StringView) {
+      mlir::Value len32 = mb.callRet("tsfg_rt_string_view_byte_len", mb.i32Ty, {engArg, mb.payToPtr(vv.pay)});
+      emitCheckTrapOnly();
+      return len32;
+    }
     if (kind == ElidedViewKind::PackedArray) {
       return mb.callRet("tsfg_rt_array_len", mb.i32Ty, {mb.payToPtr(vv.pay)});
     }
@@ -1606,9 +1800,29 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     allCtxs.push_back(std::move(ctx));
   }
 
+  std::set<const HirExpr *> unionProvenIdx = plan.primaryProvenIdxExprs;
+  for (const auto &c : allCtxs) {
+    unionProvenIdx.insert(c.provenIdxExprs.begin(), c.provenIdxExprs.end());
+  }
+  {
+    // Include loop-body proven intervals even for pure loops with zero views!
+    std::map<std::string, IntInterval> tmpEnv;
+    if (plan.hasInitConst && plan.boundIsConst && plan.boundConst > plan.initConst) {
+      tmpEnv[plan.indexVar] = {true, true, plan.initConst, plan.boundConst - 1};
+    } else if (plan.initNonNegStatic) {
+      tmpEnv[plan.indexVar] = {true, false, plan.hasInitConst ? plan.initConst : 0, 0};
+    }
+    std::map<std::string, StaticViewAccessSummary> tmpViews;
+    analyzeLoopBodyIntervalsStmts(s.body, plan.indexVar, *this, tmpEnv, tmpViews, unionProvenIdx);
+  }
   if (allCtxs.empty()) {
-    popScope();
-    return false;
+    bool dummyBrk = false;
+    std::set<LexicalBindingId> emptyH;
+    if (!(mb.useLinuxX64FastIntrinsics() && plan.pureNoCallNoResize &&
+          stmtsCanBatchFuelInFastB(s.body, plan.indexVar, emptyH, unionProvenIdx, *this, dummyBrk))) {
+      popScope();
+      return false;
+    }
   }
 
   mlir::Value initNonNeg = emitInitNonNegI1();
@@ -1726,6 +1940,20 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
         mlir::Value bufBase = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.ptrTy, loadHdrPtr(32));
         ctx.hoistedDataPtr = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.i8Ty, bufBase,
                                                        llvm::ArrayRef<mlir::LLVM::GEPArg>{mOff64});
+        hoistedBindingIds.insert(ctx.viewBindingId);
+        continue;
+      }
+
+      if (ctx.kind == ElidedViewKind::StringView) {
+        mlir::Value strPtr = mb.payToPtr(vv.pay);
+        requireGuardOrSlow(mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, vv.pay, mb.cI64(0)));
+        mlir::Value objKind = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i8Ty, gepI8Const(strPtr, 104));
+        mlir::Value blen64 = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, gepI8Const(strPtr, 56));
+        requireGuardOrSlow(mlir::arith::AndIOp::create(
+            mb.b, loc(),
+            mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, objKind, mb.cI8(3)),
+            mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ule, reqLenU64, blen64)));
+        ctx.hoistedDataPtr = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.ptrTy, gepI8Const(strPtr, 48));
         hoistedBindingIds.insert(ctx.viewBindingId);
         continue;
       }
@@ -1872,9 +2100,10 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     }
   }
 
-  // Batch fuel deduction in `fastB` preheader when loop body cannot trap or exit early!
+  // Batch fuel reservation in `fastB` preheader (with exact exit compensation when `hasEarlyBreak` holds)!
+  bool hasEarlyBreak = false;
   const bool batchFuel = canHoistRawPtrs && plan.pureNoCallNoResize &&
-                         stmtsCanBatchFuelInFastB(s.body, plan.indexVar, hoistedBindingIds, *this);
+                         stmtsCanBatchFuelInFastB(s.body, plan.indexVar, hoistedBindingIds, unionProvenIdx, *this, hasEarlyBreak);
   mlir::Value fuelPtrVal;
   mlir::Value curFuelVal;
   mlir::Value batchFuelCost64;
@@ -1883,7 +2112,8 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     batchFuelCost64 = mlir::arith::AddIOp::create(mb.b, loc(), tripCnt64, mb.cI64(1));
     fuelPtrVal = loadHdrPtr(0);
     curFuelVal = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, fuelPtrVal);
-    // If remaining fuel < (tripCount + 1), branch to `slowB` so `r01-t-fuel` traps on the EXACT iteration!
+    // Reserve max possible fuel `(tripCount + 1)` up front; if remaining fuel is smaller, branch to
+    // `slowB` so `r01-t-fuel` traps on the EXACT iteration!
     requireGuardOrSlow(mlir::arith::CmpIOp::create(
         mb.b, loc(), mlir::arith::CmpIPredicate::uge, curFuelVal, batchFuelCost64));
   }
@@ -1893,7 +2123,7 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
   // Emit `fastB`!
   uint32_t savedSlot = nextFrameSlot;
   mb.b.setInsertionPointToStart(fastB);
-  if (batchFuel) {
+  if (batchFuel && !hasEarlyBreak) {
     mlir::Value newFuel = mlir::arith::SubIOp::create(mb.b, loc(), curFuelVal, batchFuelCost64);
     mlir::LLVM::StoreOp::create(mb.b, loc(), newFuel, fuelPtrVal);
     mlir::Value totPtr = loadHdrPtr(8);
@@ -1929,6 +2159,22 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     return mlir::arith::CmpIOp::create(mb.b, loc(), pred, i32v, b32v);
   };
   emitLoopBodyWithCond(emitFastCond, allCtxs, batchFuel);
+  if (batchFuel && hasEarlyBreak && !isTerminated()) {
+    // Exact executed header checks = `(curI - initU64) + 1` for BOTH normal completion (`curI == bound`)
+    // AND early `break` on iteration `curI` (`init <= curI < bound`)!
+    mlir::Value endPay = loadSlot(iSlot).pay;
+    mlir::Value endU64 = (plan.indexType == "usize") ? endPay : mb.i32ToPay(mb.payToI32(endPay));
+    mlir::Value actualCost64 = mlir::arith::AddIOp::create(
+        mb.b, loc(), mlir::arith::SubIOp::create(mb.b, loc(), endU64, initU64), mb.cI64(1));
+    mlir::Value newFuel = mlir::arith::SubIOp::create(mb.b, loc(), curFuelVal, actualCost64);
+    mlir::LLVM::StoreOp::create(mb.b, loc(), newFuel, fuelPtrVal);
+    mlir::Value totPtr = loadHdrPtr(8);
+    mlir::Value oldTot = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, totPtr);
+    mlir::Value rawSum = mlir::arith::AddIOp::create(mb.b, loc(), oldTot, actualCost64);
+    mlir::Value ovf = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, rawSum, oldTot);
+    mlir::Value satSum = mlir::arith::SelectOp::create(mb.b, loc(), ovf, mb.cI64(-1), rawSum);
+    mlir::LLVM::StoreOp::create(mb.b, loc(), satSum, totPtr);
+  }
   if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
   uint32_t afterFastSlot = nextFrameSlot;
 

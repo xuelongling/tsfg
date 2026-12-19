@@ -1,5 +1,42 @@
 {
-  "safe": {
+  "r6_release_fast": {
+    "cpp-virt": {
+      "median_ms": 0.0946,
+      "min_ms": 0.0946,
+      "checksum": -357437796
+    },
+    "tsfg-vm": {
+      "median_ms": 6.4968,
+      "min_ms": 5.8551,
+      "checksum": -357437796
+    },
+    "tsfg-vm-bindgen": {
+      "median_ms": 6.8913,
+      "min_ms": 6.1395,
+      "checksum": -357437796
+    },
+    "tsfg-vm-eval-i32": {
+      "median_ms": 6.6238,
+      "min_ms": 5.9537,
+      "checksum": -357437796
+    },
+    "tsfg-aot": {
+      "median_ms": 1.7118,
+      "min_ms": 1.5519,
+      "checksum": -357437796
+    },
+    "tsfg-aot-bindgen": {
+      "median_ms": 0.9957,
+      "min_ms": 0.8809,
+      "checksum": -357437796
+    },
+    "tsfg-aot-eval-i32": {
+      "median_ms": 1.0623,
+      "min_ms": 1.0024,
+      "checksum": -357437796
+    }
+  },
+  "r5_safe": {
     "cpp-virt": {
       "median_ms": 0.094,
       "min_ms": 0.087,
@@ -36,7 +73,7 @@
       "checksum": -357437796
     }
   },
-  "fast": {
+  "r5_fast": {
     "cpp-virt": {
       "median_ms": 0.1022,
       "min_ms": 0.1007,

@@ -4,6 +4,8 @@
 // @bench-default-inner: 500
 // @bench-fuel: 100000000
 
+@no_alloc
+@no_gc
 function mandelbrot(size: i32): i32 {
   let sum: i32 = 0;
   let byteAcc: i32 = 0;

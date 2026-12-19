@@ -7,6 +7,44 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
+
+// Round-6 anti-feature-regression gate: `--orig <orig.json> --idiomatic <idio.json> --assert-idiomatic-le-orig`
+if (process.argv.includes("--assert-idiomatic-le-orig")) {
+  const { readFileSync: readFs } = await import("node:fs");
+  const idxOrig = process.argv.indexOf("--orig");
+  const idxIdio = process.argv.indexOf("--idiomatic");
+  const idxTol = process.argv.indexOf("--idiomatic-tolerance-pct");
+  const tolPct = idxTol > 0 && idxTol + 1 < process.argv.length ? Number.parseFloat(process.argv[idxTol + 1]) : 10.0;
+  const idxTargets = process.argv.indexOf("--targets");
+  const filterTargets = idxTargets > 0 && idxTargets + 1 < process.argv.length ? new Set(process.argv[idxTargets + 1].split(",").map((s) => s.trim()).filter(Boolean)) : null;
+  if (idxOrig > 0 && idxIdio > 0 && idxOrig + 1 < process.argv.length && idxIdio + 1 < process.argv.length) {
+    const origJson = JSON.parse(readFs(process.argv[idxOrig + 1], "utf8"));
+    const idioJson = JSON.parse(readFs(process.argv[idxIdio + 1], "utf8"));
+    const origById = new Map((origJson.benchmarks ?? []).map((b) => [b.id, b]));
+    const violations = [];
+    for (const ib of idioJson.benchmarks ?? []) {
+      const ob = origById.get(ib.id);
+      if (!ob) continue;
+      for (const [tid, ires] of Object.entries(ib.results ?? {})) {
+        if (filterTargets && !filterTargets.has(tid)) continue;
+        const ores = ob.results?.[tid];
+        if (!ires || !ores || ires.status !== "ok" || ores.status !== "ok") continue;
+        if (!(ores.medianMs > 0) || !(ires.medianMs > 0)) continue;
+        const limitMs = ores.medianMs * (1 + tolPct / 100);
+        if (ires.medianMs > limitMs) {
+          violations.push(`${ib.id} [${tid}]: idiomatic=${ires.medianMs.toFixed(3)}ms > orig=${ores.medianMs.toFixed(3)}ms (+${tolPct}% limit=${limitMs.toFixed(3)}ms)`);
+        }
+      }
+    }
+    if (violations.length > 0) {
+      process.stderr.write(`[check-regression] FAIL Idio <= Orig (+${tolPct}%):\n  ` + violations.join("\n  ") + "\n");
+      process.exit(1);
+    }
+    process.stdout.write(`[check-regression] PASS Idio <= Orig (+${tolPct}% tolerance) across shared benchmarks.\n`);
+    process.exit(0);
+  }
+}
+
 function parseCli(argv) {
   const opts = {
     baseline: "",

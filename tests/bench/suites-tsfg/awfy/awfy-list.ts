@@ -31,6 +31,8 @@ function makeList(length: i32): Element | null {
   return e;
 }
 
+@no_alloc
+@no_gc
 function isShorterThan(x: Element | null, y: Element | null): bool {
   let xTail: Element | null = x;
   let yTail: Element | null = y;

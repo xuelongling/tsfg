@@ -4,7 +4,7 @@
 namespace tsfg::unified::aot {
 
 BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::StringRef lhsTy,
-                    llvm::StringRef rhsTy, BoxedVal l, BoxedVal r) {
+                    llvm::StringRef rhsTy, BoxedVal l, BoxedVal r, bool elideShiftCheck) {
   // Equality (`===`, `!==`)
   if (op == "===" || op == "==" || op == "!==" || op == "!=") {
     mlir::Value eqBool;
@@ -169,7 +169,7 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
                     ? mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, r32).getResult()
                     : mlir::arith::ExtSIOp::create(mb.b, loc(), mb.i64Ty, r32).getResult();
       }
-      {
+      if (!elideShiftCheck) {
         // `tsfg_rt_shift_check` returns 1 if valid, 0 + sets TRAP_SHIFT_COUNT(15) if invalid!
         auto chk = mb.callRet("tsfg_rt_shift_check", mb.i32Ty, {engArg, cnt64, mb.cI32(64)});
         auto bad = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, chk, mb.cI32(0));
@@ -240,7 +240,7 @@ BoxedVal FnLowerer::emitBinary(llvm::StringRef op, llvm::StringRef resTy, llvm::
   if (op == "<<" || op == ">>" || op == ">>>") {
     int32_t shiftWidth = (opTy == "i8" || opTy == "u8") ? 8
                        : (opTy == "i16" || opTy == "u16") ? 16 : 32;
-    {
+    if (!elideShiftCheck) {
       mlir::Value cnt64;
       if (rhsTy == "i64" || rhsTy == "isize" || rhsTy == "u64" || rhsTy == "usize") {
         cnt64 = r.pay;

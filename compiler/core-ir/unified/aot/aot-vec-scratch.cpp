@@ -168,7 +168,8 @@ static mlir::Value emitValidateScratchU32(FnLowerer &fl, BoxedVal v, int32_t tra
                                           llvm::StringRef staticIdxTy = {}) {
   auto &mb = fl.mb;
   llvm::StringRef st = staticIdxTy.trim();
-  if (st == "u32" || st == "u16" || st == "u8") {
+  if (st == "u32" || st == "u16" || st == "u8" ||
+      (trapCode == RT_TRAP_BOUNDS && (st == "i32" || st == "i16" || st == "i8"))) {
     return mb.payToI32(v.pay);
   }
   auto isU32 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, v.tag, mb.cI16(TAG_U32));
@@ -332,12 +333,871 @@ BoxedVal lowerScratchOpExpr(FnLowerer &fl, const HirExpr *e) {
   return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
 }
 
+
+// ============================================================================
+// Scope-Level Cached `{dataPtr, len32}` ScratchSpan Accessors & Native SIMD Vec2f..Mat4f
+// ============================================================================
+
+static const FnLowerer::CachedScratchSpanPtr *findCachedScratchSpanForRecv(FnLowerer &fl, const HirExpr *recvExpr) {
+  if (!recvExpr || recvExpr->kind != "local" || fl.activeScratchSpanPtrs.empty()) return nullptr;
+  const auto *vb = fl.lookupBinding(recvExpr->name);
+  if (!vb || vb->bindingId == kInvalidBindingId) return nullptr;
+  auto it = fl.activeScratchSpanPtrs.find(vb->bindingId);
+  return (it != fl.activeScratchSpanPtrs.end()) ? &it->second : nullptr;
+}
+
+void bindPostAllocScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal spanVal, llvm::StringRef spanTy) {
+  auto &mb = fl.mb;
+  if (!mb.useLinuxX64FastIntrinsics() || bid == kInvalidBindingId || fl.isTerminated()) return;
+  int32_t ek = resolveScratchSpanElemKindAot(spanTy);
+  if (ek < 0) return;
+  auto gepI8 = [&](mlir::Value base, int64_t off) -> mlir::Value {
+    if (off == 0) return base;
+    return mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, base,
+                                     llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(off)});
+  };
+  auto loadHdr = [&](int64_t off) -> mlir::Value {
+    return mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.ptrTy, gepI8(fl.engArg, off));
+  };
+  mlir::Value slotIdx32 = mb.payToI32(spanVal.pay);
+  mlir::Value slotsBase = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.ptrTy, loadHdr(48));
+  mlir::Value metaOff = mlir::arith::MulIOp::create(mb.b, fl.loc(), mb.i32ToPay(slotIdx32), mb.cI64(24));
+  mlir::Value metaPtr = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, slotsBase,
+                                                  llvm::ArrayRef<mlir::LLVM::GEPArg>{metaOff});
+  mlir::Value mOff64 = mb.i32ToPay(mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i32Ty, gepI8(metaPtr, 8)));
+  mlir::Value mLen32 = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i32Ty, gepI8(metaPtr, 16));
+  mlir::Value bufBase = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.ptrTy, loadHdr(32));
+  mlir::Value dataPtr = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, bufBase,
+                                                  llvm::ArrayRef<mlir::LLVM::GEPArg>{mOff64});
+  fl.activeScratchSpanPtrs[bid] = {dataPtr, mLen32, ek, isMutScratchSpanType(stripNullish(spanTy.str()))};
+}
+
+static mlir::Value boxedScalarToF32(FnLowerer &fl, BoxedVal bv, llvm::StringRef srcTy) {
+  auto &mb = fl.mb;
+  std::string t = stripNullish(srcTy.str());
+  if (t == "f32") {
+    return mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, mb.payToI32(bv.pay));
+  }
+  if (t == "f64" || t == "number") {
+    auto d = mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f64Ty, bv.pay);
+    return mlir::LLVM::FPTruncOp::create(mb.b, fl.loc(), mb.f32Ty, d);
+  }
+  if (t == "i32" || t == "i16" || t == "i8") {
+    return mlir::arith::SIToFPOp::create(mb.b, fl.loc(), mb.f32Ty, mb.payToI32(bv.pay));
+  }
+  if (t == "u32" || t == "u16" || t == "u8") {
+    return mlir::arith::UIToFPOp::create(mb.b, fl.loc(), mb.f32Ty, mb.payToI32(bv.pay));
+  }
+  if (t == "i64" || t == "isize") {
+    return mlir::arith::SIToFPOp::create(mb.b, fl.loc(), mb.f32Ty, bv.pay);
+  }
+  if (t == "u64" || t == "usize") {
+    return mlir::arith::UIToFPOp::create(mb.b, fl.loc(), mb.f32Ty, bv.pay);
+  }
+  auto asF32 = mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, mb.payToI32(bv.pay)).getResult();
+  auto asF64 = mlir::LLVM::FPTruncOp::create(
+      mb.b, fl.loc(), mb.f32Ty,
+      mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f64Ty, bv.pay)).getResult();
+  auto asI32 = mlir::arith::SIToFPOp::create(mb.b, fl.loc(), mb.f32Ty, mb.payToI32(bv.pay)).getResult();
+  auto asU32 = mlir::arith::UIToFPOp::create(mb.b, fl.loc(), mb.f32Ty, mb.payToI32(bv.pay)).getResult();
+  auto isF32 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, bv.tag, mb.cI16(TAG_F32));
+  auto isI32 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, bv.tag, mb.cI16(TAG_I32));
+  auto isU32 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, bv.tag, mb.cI16(TAG_U32));
+  mlir::Value r = mlir::arith::SelectOp::create(mb.b, fl.loc(), isU32, asU32, asF64);
+  r = mlir::arith::SelectOp::create(mb.b, fl.loc(), isI32, asI32, r);
+  r = mlir::arith::SelectOp::create(mb.b, fl.loc(), isF32, asF32, r);
+  return r;
+}
+
+static mlir::Value boxedScalarToF64(FnLowerer &fl, BoxedVal bv) {
+  auto &mb = fl.mb;
+  auto asF64 = mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f64Ty, bv.pay).getResult();
+  auto asF32 = mlir::LLVM::FPExtOp::create(
+      mb.b, fl.loc(), mb.f64Ty,
+      mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, mb.payToI32(bv.pay))).getResult();
+  auto asI32 = mlir::arith::SIToFPOp::create(mb.b, fl.loc(), mb.f64Ty, mb.payToI32(bv.pay)).getResult();
+  auto asU32 = mlir::arith::UIToFPOp::create(mb.b, fl.loc(), mb.f64Ty, mb.payToI32(bv.pay)).getResult();
+  auto isF32 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, bv.tag, mb.cI16(TAG_F32));
+  auto isI32 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, bv.tag, mb.cI16(TAG_I32));
+  auto isU32 = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, bv.tag, mb.cI16(TAG_U32));
+  mlir::Value r = mlir::arith::SelectOp::create(mb.b, fl.loc(), isU32, asU32, asF64);
+  r = mlir::arith::SelectOp::create(mb.b, fl.loc(), isI32, asI32, r);
+  r = mlir::arith::SelectOp::create(mb.b, fl.loc(), isF32, asF32, r);
+  return r;
+}
+
+static void emitCachedScratchStore(FnLowerer &fl, const FnLowerer::CachedScratchSpanPtr &cs,
+                                   mlir::Value idx32, BoxedVal v) {
+  auto &mb = fl.mb;
+  if (!cs.isWritable) {
+    fl.emitSetTrap(RT_TRAP_SPAN_READONLY);
+    return;
+  }
+  auto inB = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::ult, idx32, cs.len32);
+  auto *okB = fl.createBlock();
+  auto *trapB = fl.createBlock();
+  mlir::cf::CondBranchOp::create(mb.b, fl.loc(), inB, okB, trapB);
+  mb.b.setInsertionPointToStart(trapB);
+  fl.emitSetTrap(RT_TRAP_BOUNDS);
+  mb.b.setInsertionPointToStart(okB);
+
+  mlir::Value idx64 = mlir::arith::ExtUIOp::create(mb.b, fl.loc(), mb.i64Ty, idx32);
+  switch (cs.elemKind) {
+  case SCRATCH_ELEM_BOOL: {
+    auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
+    auto b8 = mlir::arith::ExtUIOp::create(mb.b, fl.loc(), mb.i8Ty,
+                                           mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::ne, v.pay, mb.cI64(0)));
+    mlir::LLVM::StoreOp::create(mb.b, fl.loc(), b8, ep);
+    return;
+  }
+  case SCRATCH_ELEM_I8:
+  case SCRATCH_ELEM_U8: {
+    auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
+    mlir::LLVM::StoreOp::create(mb.b, fl.loc(), mlir::arith::TruncIOp::create(mb.b, fl.loc(), mb.i8Ty, v.pay), ep);
+    return;
+  }
+  case SCRATCH_ELEM_I16:
+  case SCRATCH_ELEM_U16: {
+    auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i16Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
+    mlir::LLVM::StoreOp::create(mb.b, fl.loc(), mlir::arith::TruncIOp::create(mb.b, fl.loc(), mb.i16Ty, v.pay), ep);
+    return;
+  }
+  case SCRATCH_ELEM_I32:
+  case SCRATCH_ELEM_U32: {
+    auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i32Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
+    mlir::LLVM::StoreOp::create(mb.b, fl.loc(), mb.payToI32(v.pay), ep);
+    return;
+  }
+  case SCRATCH_ELEM_F32: {
+    auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.f32Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
+    mlir::Value fv = boxedScalarToF32(fl, v, "");
+    if (!mb.currentFnFastMath) {
+      auto isNan = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::UNO, fv, fv);
+      auto qnanF = mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, mb.cI32(static_cast<int32_t>(0x7fc00000U)));
+      fv = mlir::arith::SelectOp::create(mb.b, fl.loc(), isNan, qnanF, fv);
+    }
+    mlir::LLVM::StoreOp::create(mb.b, fl.loc(), fv, ep);
+    return;
+  }
+  case SCRATCH_ELEM_F64: {
+    auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.f64Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
+    mlir::Value dv = boxedScalarToF64(fl, v);
+    if (!mb.currentFnFastMath) {
+      auto isNan = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::UNO, dv, dv);
+      auto qnanD = mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f64Ty, mb.cI64(static_cast<int64_t>(0x7ff8000000000000ULL)));
+      dv = mlir::arith::SelectOp::create(mb.b, fl.loc(), isNan, qnanD, dv);
+    }
+    mlir::LLVM::StoreOp::create(mb.b, fl.loc(), dv, ep);
+    return;
+  }
+  default: {
+    auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i64Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
+    mlir::LLVM::StoreOp::create(mb.b, fl.loc(), v.pay, ep);
+    return;
+  }
+  }
+}
+
+// Native `<2 x float>` / `<4 x float>` SIMD Vector Builders
+static mlir::Type getV2F32Ty(MlirModuleBuilder &mb) { return mlir::VectorType::get({2}, mb.f32Ty); }
+static mlir::Type getV4F32Ty(MlirModuleBuilder &mb) { return mlir::VectorType::get({4}, mb.f32Ty); }
+
+static mlir::Value canonScalarF32Val(FnLowerer &fl, mlir::Value f) {
+  auto &mb = fl.mb;
+  if (mb.currentFnFastMath) return f;
+  auto isNan = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::UNO, f, f);
+  auto qnanF = mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, mb.cI32(static_cast<int32_t>(0x7fc00000U)));
+  return mlir::arith::SelectOp::create(mb.b, fl.loc(), isNan, qnanF, f);
+}
+
+static mlir::Value buildV2F32(FnLowerer &fl, mlir::Value x, mlir::Value y) {
+  auto &mb = fl.mb;
+  mlir::Value v = mlir::LLVM::UndefOp::create(mb.b, fl.loc(), getV2F32Ty(mb));
+  v = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), v, x, mb.cI32(0));
+  v = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), v, y, mb.cI32(1));
+  return v;
+}
+
+static mlir::Value buildV4F32(FnLowerer &fl, mlir::Value x, mlir::Value y, mlir::Value z, mlir::Value w) {
+  auto &mb = fl.mb;
+  mlir::Value v = mlir::LLVM::UndefOp::create(mb.b, fl.loc(), getV4F32Ty(mb));
+  v = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), v, x, mb.cI32(0));
+  v = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), v, y, mb.cI32(1));
+  v = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), v, z, mb.cI32(2));
+  v = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), v, w, mb.cI32(3));
+  return v;
+}
+
+static mlir::Value extractLaneF32(FnLowerer &fl, mlir::Value vec, int32_t lane) {
+  return mlir::LLVM::ExtractElementOp::create(fl.mb.b, fl.loc(), vec, fl.mb.cI32(lane));
+}
+
+static BoxedVal packV2ToBoxed(FnLowerer &fl, mlir::Value v2) {
+  auto &mb = fl.mb;
+  mlir::Value cx = mb.canonF32(extractLaneF32(fl, v2, 0));
+  mlir::Value cy = mb.canonF32(extractLaneF32(fl, v2, 1));
+  mlir::Value hi = mlir::arith::ShLIOp::create(mb.b, fl.loc(), cy, mb.cI64(32));
+  return {mb.cI16(TAG_VEC2F), mlir::arith::OrIOp::create(mb.b, fl.loc(), cx, hi)};
+}
+
+static mlir::Value unpackBoxedToV2(FnLowerer &fl, BoxedVal bv) {
+  auto &mb = fl.mb;
+  auto lo32 = mb.payToI32(bv.pay);
+  auto hi32 = mb.payToI32(mlir::arith::ShRUIOp::create(mb.b, fl.loc(), bv.pay, mb.cI64(32)));
+  return buildV2F32(fl,
+                    mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, lo32),
+                    mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, hi32));
+}
+
+static uint16_t vecTagForType(llvm::StringRef ty) {
+  if (ty == "Vec2f") return TAG_VEC2F;
+  if (ty == "Vec3f") return TAG_VEC3F;
+  if (ty == "Vec4f") return TAG_VEC4F;
+  if (ty == "Quatf") return TAG_QUATF;
+  if (ty == "Mat4f") return TAG_MAT4F;
+  return TAG_UNDEF;
+}
+
+static BoxedVal packV4ToBoxed(FnLowerer &fl, mlir::Value v4, llvm::StringRef vecTy) {
+  auto &mb = fl.mb;
+  mlir::Value x = canonScalarF32Val(fl, extractLaneF32(fl, v4, 0));
+  mlir::Value y = canonScalarF32Val(fl, extractLaneF32(fl, v4, 1));
+  mlir::Value z = canonScalarF32Val(fl, extractLaneF32(fl, v4, 2));
+  mlir::Value w = (vecTy == "Vec3f")
+                      ? mlir::arith::ConstantFloatOp::create(mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(0.0f)).getResult()
+                      : canonScalarF32Val(fl, extractLaneF32(fl, v4, 3));
+  mlir::Value h = mb.callRet("tsfg_rt_vec4_pack", mb.i64Ty, {fl.engArg, x, y, z, w});
+  fl.emitCheckTrapOnly();
+  return {mb.cI16(vecTagForType(vecTy)), h};
+}
+
+static mlir::Value unpackBoxedToV4(FnLowerer &fl, BoxedVal bv, llvm::StringRef expectedTy) {
+  auto &mb = fl.mb;
+  mlir::Value buf;
+  {
+    mlir::OpBuilder::InsertionGuard ig(mb.b);
+    mb.b.setInsertionPointToStart(fl.entryBlk);
+    buf = mlir::LLVM::AllocaOp::create(mb.b, fl.loc(), mb.ptrTy, getV4F32Ty(mb), mb.cI32(1), 16);
+  }
+  uint16_t expTag = vecTagForType(expectedTy);
+  auto actTag32 = mlir::arith::ExtUIOp::create(mb.b, fl.loc(), mb.i32Ty, bv.tag);
+  mb.callRet("tsfg_rt_vec4_unpack", mb.i32Ty,
+             {fl.engArg, mb.cI32(expTag), actTag32, bv.pay, buf});
+  fl.emitCheckTrapOnly();
+  return mlir::LLVM::LoadOp::create(mb.b, fl.loc(), getV4F32Ty(mb), buf);
+}
+
+static BoxedVal packMat4ToBoxed(FnLowerer &fl, const std::vector<mlir::Value> &cols) {
+  auto &mb = fl.mb;
+  mlir::Value buf;
+  {
+    mlir::OpBuilder::InsertionGuard ig(mb.b);
+    mb.b.setInsertionPointToStart(fl.entryBlk);
+    buf = mlir::LLVM::AllocaOp::create(mb.b, fl.loc(), mb.ptrTy, getV4F32Ty(mb), mb.cI32(4), 16);
+  }
+  for (int c = 0; c < 4; ++c) {
+    mlir::Value vc = buildV4F32(fl,
+                                canonScalarF32Val(fl, extractLaneF32(fl, cols[c], 0)),
+                                canonScalarF32Val(fl, extractLaneF32(fl, cols[c], 1)),
+                                canonScalarF32Val(fl, extractLaneF32(fl, cols[c], 2)),
+                                canonScalarF32Val(fl, extractLaneF32(fl, cols[c], 3)));
+    auto cp = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, getV4F32Ty(mb), buf,
+                                        llvm::ArrayRef<mlir::LLVM::GEPArg>{c});
+    mlir::LLVM::StoreOp::create(mb.b, fl.loc(), vc, cp);
+  }
+  mlir::Value h = mb.callRet("tsfg_rt_mat4_pack", mb.i64Ty, {fl.engArg, buf});
+  fl.emitCheckTrapOnly();
+  return {mb.cI16(TAG_MAT4F), h};
+}
+
+static std::vector<mlir::Value> unpackBoxedToMat4(FnLowerer &fl, BoxedVal bv) {
+  auto &mb = fl.mb;
+  mlir::Value buf;
+  {
+    mlir::OpBuilder::InsertionGuard ig(mb.b);
+    mb.b.setInsertionPointToStart(fl.entryBlk);
+    buf = mlir::LLVM::AllocaOp::create(mb.b, fl.loc(), mb.ptrTy, getV4F32Ty(mb), mb.cI32(4), 16);
+  }
+  auto actTag32 = mlir::arith::ExtUIOp::create(mb.b, fl.loc(), mb.i32Ty, bv.tag);
+  mb.callRet("tsfg_rt_mat4_unpack", mb.i32Ty, {fl.engArg, actTag32, bv.pay, buf});
+  fl.emitCheckTrapOnly();
+  std::vector<mlir::Value> cols(4);
+  for (int c = 0; c < 4; ++c) {
+    auto cp = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, getV4F32Ty(mb), buf,
+                                        llvm::ArrayRef<mlir::LLVM::GEPArg>{c});
+    cols[c] = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), getV4F32Ty(mb), cp);
+  }
+  return cols;
+}
+
+static bool isVec2ExprType(const HirExpr *e) {
+  return e && (e->type == "Vec2f" || e->ownerType == "Vec2f");
+}
+static bool isVec3ExprType(const HirExpr *e) {
+  return e && (e->type == "Vec3f" || e->ownerType == "Vec3f");
+}
+static bool isVec4OrQuatExprType(const HirExpr *e) {
+  return e && (e->type == "Vec4f" || e->type == "Quatf" || e->ownerType == "Vec4f" || e->ownerType == "Quatf");
+}
+
+static bool tryEvalUnboxedVec2Expr(FnLowerer &fl, const HirExpr *e, mlir::Value &outV2) {
+  if (!e || !isVec2ExprType(e)) return false;
+  auto &mb = fl.mb;
+  if (e->kind == "local") {
+    if (const auto *vb = fl.lookupBinding(e->name)) {
+      auto it = fl.activeUnboxedVec2.find(vb->bindingId);
+      if (it != fl.activeUnboxedVec2.end()) {
+        outV2 = it->second;
+        return true;
+      }
+    }
+    if (e->type == "Vec2f") {
+      BoxedVal bv = fl.lowerExpr(e);
+      if (fl.isTerminated()) return false;
+      outV2 = unpackBoxedToV2(fl, bv);
+      return true;
+    }
+    return false;
+  }
+  if (e->kind != "vec_op") return false;
+  if (e->op == "vec2f" && e->args.size() >= 2) {
+    BoxedVal a0 = fl.lowerExpr(e->args[0].get());
+    if (fl.isTerminated()) return false;
+    BoxedVal a1 = fl.lowerExpr(e->args[1].get());
+    if (fl.isTerminated()) return false;
+    mlir::Value x = boxedScalarToF32(fl, a0, e->args[0] ? e->args[0]->type : "");
+    mlir::Value y = boxedScalarToF32(fl, a1, e->args[1] ? e->args[1]->type : "");
+    outV2 = buildV2F32(fl, x, y);
+    return true;
+  }
+  if ((e->op == "vecAdd" || e->op == "vecSub" || e->op == "vecMul" ||
+       e->op == "add" || e->op == "sub" || e->op == "mul") && e->args.size() >= 2) {
+    mlir::Value va, vb;
+    if (!tryEvalUnboxedVec2Expr(fl, e->args[0].get(), va)) return false;
+    if (!tryEvalUnboxedVec2Expr(fl, e->args[1].get(), vb)) return false;
+    const bool isAdd = (e->op == "vecAdd" || e->op == "add");
+    const bool isSub = (e->op == "vecSub" || e->op == "sub");
+    outV2 = isAdd ? mlir::arith::AddFOp::create(mb.b, fl.loc(), va, vb).getResult()
+          : (isSub ? mlir::arith::SubFOp::create(mb.b, fl.loc(), va, vb).getResult()
+                   : mlir::arith::MulFOp::create(mb.b, fl.loc(), va, vb).getResult());
+    return true;
+  }
+  if ((e->op == "vecScale" || e->op == "scale") && e->args.size() >= 2) {
+    mlir::Value va;
+    if (!tryEvalUnboxedVec2Expr(fl, e->args[0].get(), va)) return false;
+    BoxedVal sv = fl.lowerExpr(e->args[1].get());
+    if (fl.isTerminated()) return false;
+    mlir::Value sf = canonScalarF32Val(fl, boxedScalarToF32(fl, sv, e->args[1] ? e->args[1]->type : ""));
+    mlir::Value splat = buildV2F32(fl, sf, sf);
+    outV2 = mlir::arith::MulFOp::create(mb.b, fl.loc(), va, splat);
+    return true;
+  }
+  if ((e->op == "vecLerp" || e->op == "lerp") && e->args.size() >= 3) {
+    mlir::Value va, vb;
+    if (!tryEvalUnboxedVec2Expr(fl, e->args[0].get(), va)) return false;
+    if (!tryEvalUnboxedVec2Expr(fl, e->args[1].get(), vb)) return false;
+    BoxedVal tv = fl.lowerExpr(e->args[2].get());
+    if (fl.isTerminated()) return false;
+    mlir::Value tf = canonScalarF32Val(fl, boxedScalarToF32(fl, tv, e->args[2] ? e->args[2]->type : ""));
+    mlir::Value t2 = buildV2F32(fl, tf, tf);
+    mlir::Value diff = mlir::arith::SubFOp::create(mb.b, fl.loc(), vb, va);
+    mlir::Value prod = mlir::arith::MulFOp::create(mb.b, fl.loc(), diff, t2);
+    outV2 = mlir::arith::AddFOp::create(mb.b, fl.loc(), va, prod);
+    return true;
+  }
+  if ((e->op == "vecClamp" || e->op == "clamp") && e->args.size() >= 3) {
+    mlir::Value vv, vlo, vhi;
+    if (!tryEvalUnboxedVec2Expr(fl, e->args[0].get(), vv)) return false;
+    if (!tryEvalUnboxedVec2Expr(fl, e->args[1].get(), vlo)) return false;
+    if (!tryEvalUnboxedVec2Expr(fl, e->args[2].get(), vhi)) return false;
+    auto qnanF = mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, mb.cI32(static_cast<int32_t>(0x7fc00000U)));
+    mlir::Value qnan2 = buildV2F32(fl, qnanF, qnanF);
+    auto nanX = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::UNO, vv, vlo);
+    auto nanHi = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::UNO, vhi, vhi);
+    auto anyNan = mlir::arith::OrIOp::create(mb.b, fl.loc(), nanX, nanHi);
+    auto ltLo = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::OLT, vv, vlo);
+    auto gtHi = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::OGT, vv, vhi);
+    auto s1 = mlir::arith::SelectOp::create(mb.b, fl.loc(), gtHi, vhi, vv);
+    auto s2 = mlir::arith::SelectOp::create(mb.b, fl.loc(), ltLo, vlo, s1);
+    outV2 = mlir::arith::SelectOp::create(mb.b, fl.loc(), anyNan, qnan2, s2);
+    return true;
+  }
+  return false;
+}
+
+static bool tryEvalUnboxedMat4Expr(FnLowerer &fl, const HirExpr *e, std::vector<mlir::Value> &outCols);
+
+// Exact 0-ULP column-major `mat4TransformVec4` matching `vec-math.zig:511` (`vec4Dot` pairwise tree `(p0+p1) + (p2+p3)`!)
+static mlir::Value emitMat4TransformV4Exact(FnLowerer &fl, const std::vector<mlir::Value> &cols, mlir::Value vv) {
+  auto &mb = fl.mb;
+  auto splatLane = [&](mlir::Value v, int32_t ln) {
+    llvm::SmallVector<int32_t, 4> m{ln, ln, ln, ln};
+    return mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), v, v, m).getResult();
+  };
+  auto p0 = mlir::arith::MulFOp::create(mb.b, fl.loc(), cols[0], splatLane(vv, 0));
+  auto p1 = mlir::arith::MulFOp::create(mb.b, fl.loc(), cols[1], splatLane(vv, 1));
+  auto p2 = mlir::arith::MulFOp::create(mb.b, fl.loc(), cols[2], splatLane(vv, 2));
+  auto p3 = mlir::arith::MulFOp::create(mb.b, fl.loc(), cols[3], splatLane(vv, 3));
+  auto lo = mlir::arith::AddFOp::create(mb.b, fl.loc(), p0, p1);
+  auto hi = mlir::arith::AddFOp::create(mb.b, fl.loc(), p2, p3);
+  return mlir::arith::AddFOp::create(mb.b, fl.loc(), lo, hi);
+}
+
+static bool tryEvalUnboxedVec4Expr(FnLowerer &fl, const HirExpr *e, mlir::Value &outV4) {
+  if (!e || (!isVec3ExprType(e) && !isVec4OrQuatExprType(e))) return false;
+  auto &mb = fl.mb;
+  const bool isV3 = (e->type == "Vec3f" || (e->type.empty() && e->ownerType == "Vec3f"));
+  if (e->kind == "local") {
+    if (const auto *vb = fl.lookupBinding(e->name)) {
+      auto it = fl.activeUnboxedVec4.find(vb->bindingId);
+      if (it != fl.activeUnboxedVec4.end()) {
+        outV4 = it->second;
+        return true;
+      }
+    }
+    if (e->type == "Vec3f" || e->type == "Vec4f" || e->type == "Quatf") {
+      BoxedVal bv = fl.lowerExpr(e);
+      if (fl.isTerminated()) return false;
+      outV4 = unpackBoxedToV4(fl, bv, e->type);
+      return true;
+    }
+    return false;
+  }
+  if (e->kind == "prop_get" && !e->optional && e->target.empty() &&
+      e->receiver && e->receiver->type == "Mat4f") {
+    std::vector<mlir::Value> cols;
+    if (tryEvalUnboxedMat4Expr(fl, e->receiver.get(), cols)) {
+      int cidx = (e->name == "c1" || e->fieldIndex == 1) ? 1
+               : ((e->name == "c2" || e->fieldIndex == 2) ? 2
+               : ((e->name == "c3" || e->fieldIndex == 3) ? 3 : 0));
+      outV4 = cols[cidx];
+      return true;
+    }
+  }
+  if (e->kind != "vec_op") return false;
+  auto zeroF = [&]() -> mlir::Value {
+    return mlir::arith::ConstantFloatOp::create(mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(0.0f));
+  };
+  auto oneF = [&]() -> mlir::Value {
+    return mlir::arith::ConstantFloatOp::create(mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(1.0f));
+  };
+  if (e->op == "vec3f" && e->args.size() >= 3) {
+    BoxedVal a0 = fl.lowerExpr(e->args[0].get()); if (fl.isTerminated()) return false;
+    BoxedVal a1 = fl.lowerExpr(e->args[1].get()); if (fl.isTerminated()) return false;
+    BoxedVal a2 = fl.lowerExpr(e->args[2].get()); if (fl.isTerminated()) return false;
+    outV4 = buildV4F32(fl,
+                       boxedScalarToF32(fl, a0, e->args[0] ? e->args[0]->type : ""),
+                       boxedScalarToF32(fl, a1, e->args[1] ? e->args[1]->type : ""),
+                       boxedScalarToF32(fl, a2, e->args[2] ? e->args[2]->type : ""),
+                       zeroF());
+    return true;
+  }
+  if ((e->op == "vec4f" || e->op == "quatf") && e->args.size() >= 4) {
+    BoxedVal a0 = fl.lowerExpr(e->args[0].get()); if (fl.isTerminated()) return false;
+    BoxedVal a1 = fl.lowerExpr(e->args[1].get()); if (fl.isTerminated()) return false;
+    BoxedVal a2 = fl.lowerExpr(e->args[2].get()); if (fl.isTerminated()) return false;
+    BoxedVal a3 = fl.lowerExpr(e->args[3].get()); if (fl.isTerminated()) return false;
+    outV4 = buildV4F32(fl,
+                       boxedScalarToF32(fl, a0, e->args[0] ? e->args[0]->type : ""),
+                       boxedScalarToF32(fl, a1, e->args[1] ? e->args[1]->type : ""),
+                       boxedScalarToF32(fl, a2, e->args[2] ? e->args[2]->type : ""),
+                       boxedScalarToF32(fl, a3, e->args[3] ? e->args[3]->type : ""));
+    return true;
+  }
+  if (e->op == "quatfIdentity" || e->op == "quat_identity") {
+    mlir::Value z = zeroF();
+    outV4 = buildV4F32(fl, z, z, z, oneF());
+    return true;
+  }
+  if ((e->op == "vecAdd" || e->op == "vecSub" || e->op == "vecMul" ||
+       e->op == "add" || e->op == "sub" || e->op == "mul") && e->args.size() >= 2) {
+    mlir::Value va, vb;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[0].get(), va)) return false;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[1].get(), vb)) return false;
+    const bool isAdd = (e->op == "vecAdd" || e->op == "add");
+    const bool isSub = (e->op == "vecSub" || e->op == "sub");
+    mlir::Value r = isAdd ? mlir::arith::AddFOp::create(mb.b, fl.loc(), va, vb).getResult()
+                  : (isSub ? mlir::arith::SubFOp::create(mb.b, fl.loc(), va, vb).getResult()
+                           : mlir::arith::MulFOp::create(mb.b, fl.loc(), va, vb).getResult());
+    if (isV3) r = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), r, zeroF(), mb.cI32(3));
+    outV4 = r;
+    return true;
+  }
+  if ((e->op == "vecScale" || e->op == "scale") && e->args.size() >= 2) {
+    mlir::Value va;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[0].get(), va)) return false;
+    BoxedVal sv = fl.lowerExpr(e->args[1].get()); if (fl.isTerminated()) return false;
+    mlir::Value sf = canonScalarF32Val(fl, boxedScalarToF32(fl, sv, e->args[1] ? e->args[1]->type : ""));
+    mlir::Value splat = buildV4F32(fl, sf, sf, sf, isV3 ? zeroF() : sf);
+    outV4 = mlir::arith::MulFOp::create(mb.b, fl.loc(), va, splat);
+    return true;
+  }
+  if ((e->op == "vecCross" || e->op == "cross") && e->args.size() >= 2) {
+    mlir::Value va, vb;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[0].get(), va)) return false;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[1].get(), vb)) return false;
+    llvm::SmallVector<int32_t, 4> yzx{1, 2, 0, 3};
+    llvm::SmallVector<int32_t, 4> zxy{2, 0, 1, 3};
+    auto a1 = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), va, va, yzx);
+    auto b1 = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), vb, vb, zxy);
+    auto a2 = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), va, va, zxy);
+    auto b2 = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), vb, vb, yzx);
+    auto p1 = mlir::arith::MulFOp::create(mb.b, fl.loc(), a1, b1);
+    auto p2 = mlir::arith::MulFOp::create(mb.b, fl.loc(), a2, b2);
+    mlir::Value r = mlir::arith::SubFOp::create(mb.b, fl.loc(), p1, p2);
+    outV4 = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), r, zeroF(), mb.cI32(3));
+    return true;
+  }
+  if ((e->op == "vecLerp" || e->op == "lerp") && e->args.size() >= 3) {
+    mlir::Value va, vb;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[0].get(), va)) return false;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[1].get(), vb)) return false;
+    BoxedVal tv = fl.lowerExpr(e->args[2].get()); if (fl.isTerminated()) return false;
+    mlir::Value tf = canonScalarF32Val(fl, boxedScalarToF32(fl, tv, e->args[2] ? e->args[2]->type : ""));
+    mlir::Value t4 = buildV4F32(fl, tf, tf, tf, isV3 ? zeroF() : tf);
+    mlir::Value r = mlir::arith::AddFOp::create(mb.b, fl.loc(), va,
+                                                mlir::arith::MulFOp::create(mb.b, fl.loc(),
+                                                                            mlir::arith::SubFOp::create(mb.b, fl.loc(), vb, va), t4));
+    if (isV3) r = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), r, zeroF(), mb.cI32(3));
+    outV4 = r;
+    return true;
+  }
+  if ((e->op == "vecClamp" || e->op == "clamp") && e->args.size() >= 3) {
+    mlir::Value vv, vlo, vhi;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[0].get(), vv)) return false;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[1].get(), vlo)) return false;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[2].get(), vhi)) return false;
+    auto qnanF = mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, mb.cI32(static_cast<int32_t>(0x7fc00000U)));
+    mlir::Value qnan4 = buildV4F32(fl, qnanF, qnanF, qnanF, qnanF);
+    auto nanX = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::UNO, vv, vlo);
+    auto nanHi = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::UNO, vhi, vhi);
+    auto anyNan = mlir::arith::OrIOp::create(mb.b, fl.loc(), nanX, nanHi);
+    auto ltLo = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::OLT, vv, vlo);
+    auto gtHi = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::OGT, vv, vhi);
+    auto s1 = mlir::arith::SelectOp::create(mb.b, fl.loc(), gtHi, vhi, vv);
+    auto s2 = mlir::arith::SelectOp::create(mb.b, fl.loc(), ltLo, vlo, s1);
+    mlir::Value r = mlir::arith::SelectOp::create(mb.b, fl.loc(), anyNan, qnan4, s2);
+    if (isV3) r = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), r, zeroF(), mb.cI32(3));
+    outV4 = r;
+    return true;
+  }
+  if ((e->op == "quatMul" || e->op == "quat_mul") && e->args.size() >= 2) {
+    mlir::Value qa, qb;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[0].get(), qa)) return false;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[1].get(), qb)) return false;
+    mlir::Value ax = extractLaneF32(fl, qa, 0), ay = extractLaneF32(fl, qa, 1), az = extractLaneF32(fl, qa, 2), aw = extractLaneF32(fl, qa, 3);
+    mlir::Value bx = extractLaneF32(fl, qb, 0), by = extractLaneF32(fl, qb, 1), bz = extractLaneF32(fl, qb, 2), bw = extractLaneF32(fl, qb, 3);
+    auto fadd = [&](mlir::Value u, mlir::Value v) { return mlir::arith::AddFOp::create(mb.b, fl.loc(), u, v).getResult(); };
+    auto fsub = [&](mlir::Value u, mlir::Value v) { return mlir::arith::SubFOp::create(mb.b, fl.loc(), u, v).getResult(); };
+    auto fmul = [&](mlir::Value u, mlir::Value v) { return mlir::arith::MulFOp::create(mb.b, fl.loc(), u, v).getResult(); };
+    // Exact 0-ULP balanced parenthesization matching `vec-math.zig:377`!
+    mlir::Value rx = fadd(fadd(fmul(aw, bx), fmul(ax, bw)), fsub(fmul(ay, bz), fmul(az, by)));
+    mlir::Value ry = fadd(fadd(fmul(aw, by), fmul(ay, bw)), fsub(fmul(az, bx), fmul(ax, bz)));
+    mlir::Value rz = fadd(fadd(fmul(aw, bz), fmul(az, bw)), fsub(fmul(ax, by), fmul(ay, bx)));
+    mlir::Value rw = fsub(fsub(fmul(aw, bw), fmul(ax, bx)), fadd(fmul(ay, by), fmul(az, bz)));
+    outV4 = buildV4F32(fl, rx, ry, rz, rw);
+    return true;
+  }
+  if ((e->op == "quatRotateVec3" || e->op == "quat_rotate_vec3") && e->args.size() >= 2) {
+    mlir::Value qv, vv;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[0].get(), qv)) return false;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[1].get(), vv)) return false;
+    llvm::SmallVector<int32_t, 4> yzx{1, 2, 0, 3};
+    llvm::SmallVector<int32_t, 4> zxy{2, 0, 1, 3};
+    auto cross3 = [&](mlir::Value a, mlir::Value b) -> mlir::Value {
+      auto a1 = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), a, a, yzx);
+      auto b1 = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), b, b, zxy);
+      auto a2 = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), a, a, zxy);
+      auto b2 = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), b, b, yzx);
+      return mlir::arith::SubFOp::create(mb.b, fl.loc(),
+                                         mlir::arith::MulFOp::create(mb.b, fl.loc(), a1, b1),
+                                         mlir::arith::MulFOp::create(mb.b, fl.loc(), a2, b2));
+    };
+    mlir::Value twoF = mlir::arith::ConstantFloatOp::create(mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(2.0f));
+    mlir::Value two4 = buildV4F32(fl, twoF, twoF, twoF, zeroF());
+    mlir::Value t = mlir::arith::MulFOp::create(mb.b, fl.loc(), cross3(qv, vv), two4);
+    mlir::Value qw = extractLaneF32(fl, qv, 3);
+    mlir::Value qw4 = buildV4F32(fl, qw, qw, qw, zeroF());
+    mlir::Value qwt = mlir::arith::MulFOp::create(mb.b, fl.loc(), t, qw4);
+    mlir::Value ct = cross3(qv, t);
+    mlir::Value r = mlir::arith::AddFOp::create(mb.b, fl.loc(),
+                                                mlir::arith::AddFOp::create(mb.b, fl.loc(), vv, qwt), ct);
+    outV4 = mlir::LLVM::InsertElementOp::create(mb.b, fl.loc(), r, zeroF(), mb.cI32(3));
+    return true;
+  }
+  if ((e->op == "mat4TransformVec4" || e->op == "mat4_mul_vec4") && e->args.size() >= 2) {
+    std::vector<mlir::Value> cols;
+    mlir::Value vv;
+    if (!tryEvalUnboxedMat4Expr(fl, e->args[0].get(), cols)) return false;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[1].get(), vv)) return false;
+    outV4 = emitMat4TransformV4Exact(fl, cols, vv);
+    return true;
+  }
+  return false;
+}
+
+static bool tryEvalUnboxedMat4Expr(FnLowerer &fl, const HirExpr *e, std::vector<mlir::Value> &outCols) {
+  if (!e || (e->type != "Mat4f" && e->ownerType != "Mat4f")) return false;
+  auto &mb = fl.mb;
+  if (e->kind == "local") {
+    if (const auto *vb = fl.lookupBinding(e->name)) {
+      auto it = fl.activeUnboxedMat4.find(vb->bindingId);
+      if (it != fl.activeUnboxedMat4.end()) {
+        outCols = it->second;
+        return true;
+      }
+    }
+    if (e->type == "Mat4f") {
+      BoxedVal bv = fl.lowerExpr(e);
+      if (fl.isTerminated()) return false;
+      outCols = unpackBoxedToMat4(fl, bv);
+      return true;
+    }
+    return false;
+  }
+  if (e->kind != "vec_op") return false;
+  auto zeroF = [&]() -> mlir::Value {
+    return mlir::arith::ConstantFloatOp::create(mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(0.0f));
+  };
+  auto oneF = [&]() -> mlir::Value {
+    return mlir::arith::ConstantFloatOp::create(mb.b, fl.loc(), llvm::cast<mlir::FloatType>(mb.f32Ty), llvm::APFloat(1.0f));
+  };
+  if (e->op == "mat4fIdentity" || e->op == "mat4_identity") {
+    mlir::Value z = zeroF(), o = oneF();
+    outCols = {buildV4F32(fl, o, z, z, z), buildV4F32(fl, z, o, z, z),
+               buildV4F32(fl, z, z, o, z), buildV4F32(fl, z, z, z, o)};
+    return true;
+  }
+  if (e->op == "mat4f" && e->args.size() >= 4) {
+    outCols.resize(4);
+    for (int c = 0; c < 4; ++c) {
+      if (!tryEvalUnboxedVec4Expr(fl, e->args[c].get(), outCols[c])) return false;
+    }
+    return true;
+  }
+  if ((e->op == "mat4fTRS" || e->op == "mat4_from_trs") && e->args.size() >= 3) {
+    mlir::Value tv, qv, sv;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[0].get(), tv)) return false;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[1].get(), qv)) return false;
+    if (!tryEvalUnboxedVec4Expr(fl, e->args[2].get(), sv)) return false;
+    mlir::Value qx = extractLaneF32(fl, qv, 0), qy = extractLaneF32(fl, qv, 1),
+                qz = extractLaneF32(fl, qv, 2), qw = extractLaneF32(fl, qv, 3);
+    mlir::Value sx = extractLaneF32(fl, sv, 0), sy = extractLaneF32(fl, sv, 1), sz = extractLaneF32(fl, sv, 2);
+    auto fadd = [&](mlir::Value u, mlir::Value v) { return mlir::arith::AddFOp::create(mb.b, fl.loc(), u, v).getResult(); };
+    auto fsub = [&](mlir::Value u, mlir::Value v) { return mlir::arith::SubFOp::create(mb.b, fl.loc(), u, v).getResult(); };
+    auto fmul = [&](mlir::Value u, mlir::Value v) { return mlir::arith::MulFOp::create(mb.b, fl.loc(), u, v).getResult(); };
+    mlir::Value x2 = fadd(qx, qx), y2 = fadd(qy, qy), z2 = fadd(qz, qz);
+    mlir::Value xx = fmul(qx, x2), xy = fmul(qx, y2), xz = fmul(qx, z2);
+    mlir::Value yy = fmul(qy, y2), yz = fmul(qy, z2), zz = fmul(qz, z2);
+    mlir::Value wx = fmul(qw, x2), wy = fmul(qw, y2), wz = fmul(qw, z2);
+    mlir::Value z = zeroF(), o = oneF();
+    outCols = {
+        buildV4F32(fl, fmul(fsub(o, fadd(yy, zz)), sx), fmul(fadd(xy, wz), sx), fmul(fsub(xz, wy), sx), z),
+        buildV4F32(fl, fmul(fsub(xy, wz), sy), fmul(fsub(o, fadd(xx, zz)), sy), fmul(fadd(yz, wx), sy), z),
+        buildV4F32(fl, fmul(fadd(xz, wy), sz), fmul(fsub(yz, wx), sz), fmul(fsub(o, fadd(xx, yy)), sz), z),
+        buildV4F32(fl,
+                   canonScalarF32Val(fl, extractLaneF32(fl, tv, 0)),
+                   canonScalarF32Val(fl, extractLaneF32(fl, tv, 1)),
+                   canonScalarF32Val(fl, extractLaneF32(fl, tv, 2)), o),
+    };
+    return true;
+  }
+  if ((e->op == "mat4Transpose" || e->op == "mat4_transpose") && e->args.size() >= 1) {
+    std::vector<mlir::Value> mc;
+    if (!tryEvalUnboxedMat4Expr(fl, e->args[0].get(), mc)) return false;
+    auto t01_lo = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), mc[0], mc[1], llvm::SmallVector<int32_t, 4>{0, 4, 1, 5});
+    auto t23_lo = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), mc[2], mc[3], llvm::SmallVector<int32_t, 4>{0, 4, 1, 5});
+    auto t01_hi = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), mc[0], mc[1], llvm::SmallVector<int32_t, 4>{2, 6, 3, 7});
+    auto t23_hi = mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), mc[2], mc[3], llvm::SmallVector<int32_t, 4>{2, 6, 3, 7});
+    outCols = {
+        mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), t01_lo, t23_lo, llvm::SmallVector<int32_t, 4>{0, 1, 4, 5}),
+        mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), t01_lo, t23_lo, llvm::SmallVector<int32_t, 4>{2, 3, 6, 7}),
+        mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), t01_hi, t23_hi, llvm::SmallVector<int32_t, 4>{0, 1, 4, 5}),
+        mlir::LLVM::ShuffleVectorOp::create(mb.b, fl.loc(), t01_hi, t23_hi, llvm::SmallVector<int32_t, 4>{2, 3, 6, 7}),
+    };
+    return true;
+  }
+  if ((e->op == "mat4Mul" || e->op == "mat4_mul") && e->args.size() >= 2) {
+    std::vector<mlir::Value> aCols, bCols;
+    if (!tryEvalUnboxedMat4Expr(fl, e->args[0].get(), aCols)) return false;
+    if (!tryEvalUnboxedMat4Expr(fl, e->args[1].get(), bCols)) return false;
+    outCols.resize(4);
+    for (int c = 0; c < 4; ++c) {
+      outCols[c] = emitMat4TransformV4Exact(fl, aCols, bCols[c]);
+    }
+    return true;
+  }
+  return false;
+}
+
+bool tryBindUnboxedVecConstStmt(FnLowerer &fl, const HirStmt &s, bool mayEscapeBoxed) {
+  if (s.kind != "var" || s.mutableVar || s.captured || s.envSlot >= 0 || s.name.empty() || !s.expr) {
+    return false;
+  }
+  if (s.type == "Vec2f") {
+    mlir::Value v2;
+    if (!tryEvalUnboxedVec2Expr(fl, s.expr.get(), v2) || fl.isTerminated()) return false;
+    auto slot = fl.allocLocalSlot(s.type);
+    if (mayEscapeBoxed) fl.storeSlot(slot, packV2ToBoxed(fl, v2));
+    fl.scopes.back()[s.name] = slot;
+    fl.recordLocalBinding(s.name, s.type, true, false, s.expr.get());
+    if (const auto *vb = fl.lookupBinding(s.name)) {
+      fl.activeUnboxedVec2[vb->bindingId] = v2;
+    }
+    return true;
+  }
+  if (s.type == "Vec3f" || s.type == "Vec4f" || s.type == "Quatf") {
+    mlir::Value v4;
+    if (!tryEvalUnboxedVec4Expr(fl, s.expr.get(), v4) || fl.isTerminated()) return false;
+    auto slot = fl.allocLocalSlot(s.type);
+    if (mayEscapeBoxed) fl.storeSlot(slot, packV4ToBoxed(fl, v4, s.type));
+    fl.scopes.back()[s.name] = slot;
+    fl.recordLocalBinding(s.name, s.type, true, false, s.expr.get());
+    if (const auto *vb = fl.lookupBinding(s.name)) {
+      fl.activeUnboxedVec4[vb->bindingId] = v4;
+    }
+    return true;
+  }
+  if (s.type == "Mat4f") {
+    std::vector<mlir::Value> cols;
+    if (!tryEvalUnboxedMat4Expr(fl, s.expr.get(), cols) || fl.isTerminated()) return false;
+    auto slot = fl.allocLocalSlot(s.type);
+    if (mayEscapeBoxed) fl.storeSlot(slot, packMat4ToBoxed(fl, cols));
+    fl.scopes.back()[s.name] = slot;
+    fl.recordLocalBinding(s.name, s.type, true, false, s.expr.get());
+    if (const auto *vb = fl.lookupBinding(s.name)) {
+      fl.activeUnboxedMat4[vb->bindingId] = std::move(cols);
+    }
+    return true;
+  }
+  return false;
+}
+
+bool tryLoadUnboxedVecLocalBoxed(FnLowerer &fl, llvm::StringRef varName, llvm::StringRef varTy, BoxedVal &outVal) {
+  const auto *vb = fl.lookupBinding(varName.str());
+  if (!vb || vb->bindingId == kInvalidBindingId) return false;
+  if (varTy == "Vec2f") {
+    auto it = fl.activeUnboxedVec2.find(vb->bindingId);
+    if (it != fl.activeUnboxedVec2.end()) {
+      outVal = packV2ToBoxed(fl, it->second);
+      return true;
+    }
+  } else if (varTy == "Vec3f" || varTy == "Vec4f" || varTy == "Quatf") {
+    auto it = fl.activeUnboxedVec4.find(vb->bindingId);
+    if (it != fl.activeUnboxedVec4.end()) {
+      outVal = packV4ToBoxed(fl, it->second, varTy);
+      return true;
+    }
+  } else if (varTy == "Mat4f") {
+    auto it = fl.activeUnboxedMat4.find(vb->bindingId);
+    if (it != fl.activeUnboxedMat4.end()) {
+      outVal = packMat4ToBoxed(fl, it->second);
+      return true;
+    }
+  }
+  return false;
+}
+
+bool tryLowerUnboxedVecFieldGet(FnLowerer &fl, const HirExpr *e, BoxedVal &outVal) {
+  if (!e || !e->receiver || e->receiver->kind != "local") return false;
+  const auto *vb = fl.lookupBinding(e->receiver->name);
+  if (!vb || vb->bindingId == kInvalidBindingId) return false;
+  auto &mb = fl.mb;
+  int32_t kind = vecKindFromType(!e->ownerType.empty() ? llvm::StringRef(e->ownerType) : llvm::StringRef(e->receiver->type));
+  if (kind < 0) return false;
+  int32_t fidx = e->fieldIndex;
+  if (fidx < 0 || fidx > 3) {
+    if (e->name == "x" || e->name == "c0") fidx = 0;
+    else if (e->name == "y" || e->name == "c1") fidx = 1;
+    else if (e->name == "z" || e->name == "c2") fidx = 2;
+    else if (e->name == "w" || e->name == "c3") fidx = 3;
+    else fidx = 0;
+  }
+  if (kind == VEC_KIND_VEC2F && (fidx == 0 || fidx == 1)) {
+    auto it2 = fl.activeUnboxedVec2.find(vb->bindingId);
+    if (it2 != fl.activeUnboxedVec2.end()) {
+      outVal = {mb.cI16(TAG_F32), mb.canonF32(extractLaneF32(fl, it2->second, fidx))};
+      return true;
+    }
+  }
+  if ((kind == VEC_KIND_VEC3F && fidx >= 0 && fidx <= 2) ||
+      ((kind == VEC_KIND_VEC4F || kind == VEC_KIND_QUATF) && fidx >= 0 && fidx <= 3)) {
+    auto it4 = fl.activeUnboxedVec4.find(vb->bindingId);
+    if (it4 != fl.activeUnboxedVec4.end()) {
+      outVal = {mb.cI16(TAG_F32), mb.canonF32(extractLaneF32(fl, it4->second, fidx))};
+      return true;
+    }
+  }
+  if (kind == VEC_KIND_MAT4F && fidx >= 0 && fidx <= 3) {
+    auto itM = fl.activeUnboxedMat4.find(vb->bindingId);
+    if (itM != fl.activeUnboxedMat4.end()) {
+      outVal = packV4ToBoxed(fl, itM->second[fidx], "Vec4f");
+      return true;
+    }
+  }
+  return false;
+}
+
 BoxedVal lowerVecOpExpr(FnLowerer &fl, const HirExpr *e) {
   auto &mb = fl.mb;
   int32_t opCode = vecOpCodeFromHir(e->op, e->ownerType);
   if (opCode < 0) {
     mb.error = "r01-vec-invalid-op: unknown vec_op '" + e->op + "' for '" + e->ownerType + "'";
     return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+  }
+  if (e->type == "Vec2f") {
+    mlir::Value v2;
+    if (tryEvalUnboxedVec2Expr(fl, e, v2)) return packV2ToBoxed(fl, v2);
+  }
+  if (e->type == "Vec3f" || e->type == "Vec4f" || e->type == "Quatf") {
+    mlir::Value v4;
+    if (tryEvalUnboxedVec4Expr(fl, e, v4)) return packV4ToBoxed(fl, v4, e->type);
+  }
+  if (e->type == "Mat4f") {
+    std::vector<mlir::Value> cols;
+    if (tryEvalUnboxedMat4Expr(fl, e, cols)) return packMat4ToBoxed(fl, cols);
+  }
+  llvm::StringRef arg0Ty = (!e->args.empty() && e->args[0]) ? llvm::StringRef(e->args[0]->type) : llvm::StringRef(e->ownerType);
+  if (arg0Ty == "Vec2f" && (e->op == "vecDot" || e->op == "dot" || e->op == "vecLengthSq" || e->op == "length_sq")) {
+    mlir::Value va, vb;
+    if ((e->op == "vecDot" || e->op == "dot") && e->args.size() >= 2 &&
+        tryEvalUnboxedVec2Expr(fl, e->args[0].get(), va) &&
+        tryEvalUnboxedVec2Expr(fl, e->args[1].get(), vb)) {
+      mlir::Value prod = mlir::arith::MulFOp::create(mb.b, fl.loc(), va, vb);
+      mlir::Value s = mlir::arith::AddFOp::create(mb.b, fl.loc(), extractLaneF32(fl, prod, 0), extractLaneF32(fl, prod, 1));
+      return {mb.cI16(TAG_F32), mb.canonF32(s)};
+    }
+    if ((e->op == "vecLengthSq" || e->op == "length_sq") && e->args.size() >= 1 &&
+        tryEvalUnboxedVec2Expr(fl, e->args[0].get(), va)) {
+      mlir::Value prod = mlir::arith::MulFOp::create(mb.b, fl.loc(), va, va);
+      mlir::Value s = mlir::arith::AddFOp::create(mb.b, fl.loc(), extractLaneF32(fl, prod, 0), extractLaneF32(fl, prod, 1));
+      return {mb.cI16(TAG_F32), mb.canonF32(s)};
+    }
+  }
+  if ((arg0Ty == "Vec3f" || arg0Ty == "Vec4f") &&
+      (e->op == "vecDot" || e->op == "dot" || e->op == "vecLengthSq" || e->op == "length_sq")) {
+    mlir::Value va, vb;
+    const bool isV3 = (arg0Ty == "Vec3f");
+    auto reduceDot4 = [&](mlir::Value prod) -> mlir::Value {
+      mlir::Value lo = mlir::arith::AddFOp::create(mb.b, fl.loc(), extractLaneF32(fl, prod, 0), extractLaneF32(fl, prod, 1));
+      if (isV3) {
+        return mlir::arith::AddFOp::create(mb.b, fl.loc(), lo, extractLaneF32(fl, prod, 2));
+      }
+      // Exact 0-ULP pairwise reduction `(p0 + p1) + (p2 + p3)` matching `vec-math.zig:302`!
+      mlir::Value hi = mlir::arith::AddFOp::create(mb.b, fl.loc(), extractLaneF32(fl, prod, 2), extractLaneF32(fl, prod, 3));
+      return mlir::arith::AddFOp::create(mb.b, fl.loc(), lo, hi);
+    };
+    if ((e->op == "vecDot" || e->op == "dot") && e->args.size() >= 2 &&
+        tryEvalUnboxedVec4Expr(fl, e->args[0].get(), va) &&
+        tryEvalUnboxedVec4Expr(fl, e->args[1].get(), vb)) {
+      mlir::Value prod = mlir::arith::MulFOp::create(mb.b, fl.loc(), va, vb);
+      return {mb.cI16(TAG_F32), mb.canonF32(reduceDot4(prod))};
+    }
+    if ((e->op == "vecLengthSq" || e->op == "length_sq") && e->args.size() >= 1 &&
+        tryEvalUnboxedVec4Expr(fl, e->args[0].get(), va)) {
+      mlir::Value prod = mlir::arith::MulFOp::create(mb.b, fl.loc(), va, va);
+      return {mb.cI16(TAG_F32), mb.canonF32(reduceDot4(prod))};
+    }
   }
   if (e->ownerType == "Vec2f" &&
       (e->op == "vec2f" || e->op == "add" || e->op == "sub" || e->op == "mul" ||
@@ -472,6 +1332,32 @@ bool tryLowerVecFieldGet(FnLowerer &fl, const HirExpr *e, BoxedVal recv,
     else if (e->name == "z" || e->name == "c2") fidx = 2;
     else if (e->name == "w" || e->name == "c3") fidx = 3;
     else fidx = 0;
+  }
+  if (e->receiver && e->receiver->kind == "local") {
+    if (const auto *vb = fl.lookupBinding(e->receiver->name)) {
+      if (kind == VEC_KIND_VEC2F && (fidx == 0 || fidx == 1)) {
+        auto it2 = fl.activeUnboxedVec2.find(vb->bindingId);
+        if (it2 != fl.activeUnboxedVec2.end()) {
+          outVal = {mb.cI16(TAG_F32), mb.canonF32(extractLaneF32(fl, it2->second, fidx))};
+          return true;
+        }
+      }
+      if ((kind == VEC_KIND_VEC3F && fidx >= 0 && fidx <= 2) ||
+          ((kind == VEC_KIND_VEC4F || kind == VEC_KIND_QUATF) && fidx >= 0 && fidx <= 3)) {
+        auto it4 = fl.activeUnboxedVec4.find(vb->bindingId);
+        if (it4 != fl.activeUnboxedVec4.end()) {
+          outVal = {mb.cI16(TAG_F32), mb.canonF32(extractLaneF32(fl, it4->second, fidx))};
+          return true;
+        }
+      }
+      if (kind == VEC_KIND_MAT4F && fidx >= 0 && fidx <= 3) {
+        auto itM = fl.activeUnboxedMat4.find(vb->bindingId);
+        if (itM != fl.activeUnboxedMat4.end()) {
+          outVal = packV4ToBoxed(fl, itM->second[fidx], "Vec4f");
+          return true;
+        }
+      }
+    }
   }
   if (kind == VEC_KIND_VEC2F && (fidx == 0 || fidx == 1)) {
     mlir::Value bits32 = (fidx == 0)
@@ -629,6 +1515,17 @@ BoxedVal lowerScratchElemSet(FnLowerer &fl, const HirExpr *e) {
     return rv;
   }
 
+  if ((e->op.empty() || e->op == "=") && !fl.activeScratchSpanPtrs.empty()) {
+    if (const auto *cs = findCachedScratchSpanForRecv(fl, e->receiver.get())) {
+      BoxedVal idx = fl.lowerExpr(idxExpr);
+      if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+      BoxedVal rv = fl.lowerExpr(rhsNode);
+      if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+      mlir::Value idx32 = emitValidateScratchU32(fl, idx, RT_TRAP_BOUNDS, idxTy);
+      if (!fl.isTerminated()) emitCachedScratchStore(fl, *cs, idx32, rv);
+      return rv;
+    }
+  }
   BoxedVal recv = fl.lowerExpr(e->receiver.get());
   if (fl.isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
   auto recvSlot = fl.rootVal(recv, recvTy);

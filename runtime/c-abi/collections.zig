@@ -775,6 +775,45 @@ pub fn map_has_i32(handle: ?*anyopaque, map_raw: ?*anyopaque, key_i32: i32) i32 
     return if (found) 1 else 0;
 }
 
+pub fn map_get_ref(handle: ?*anyopaque, map_raw: ?*anyopaque, key_tag: u32, key_raw: ?*anyopaque) TsfgVal {
+    const eng = unwrapEngine(handle) orelse return TsfgVal.undef();
+    if (eng.aot.trap_code != TRAP_NONE) return TsfgVal.undef();
+    const m = unwrapObj(map_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return TsfgVal.undef();
+    };
+    return core_rt.R06Runtime.mapGetRef(m, @truncate(key_tag), unwrapObj(key_raw)) catch {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return TsfgVal.undef();
+    };
+}
+
+pub fn map_set_ref(handle: ?*anyopaque, map_raw: ?*anyopaque, key_tag: u32, key_raw: ?*anyopaque, val: TsfgVal) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code != TRAP_NONE) return;
+    var m_slot: ?*gc.GcObject = unwrapObj(map_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return;
+    };
+    eng.rt.mapSetRef(&m_slot, @truncate(key_tag), unwrapObj(key_raw), val) catch |err| {
+        eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
+    };
+}
+
+pub fn map_has_ref(handle: ?*anyopaque, map_raw: ?*anyopaque, key_tag: u32, key_raw: ?*anyopaque) i32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const m = unwrapObj(map_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    const found = core_rt.R06Runtime.mapHasRef(m, @truncate(key_tag), unwrapObj(key_raw)) catch {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    return if (found) 1 else 0;
+}
+
 pub fn map_has(handle: ?*anyopaque, map_raw: ?*anyopaque, key: TsfgVal) i32 {
     const eng = unwrapEngine(handle) orelse return 0;
     if (eng.aot.trap_code != TRAP_NONE) return 0;
@@ -862,6 +901,32 @@ pub fn set_has_i32(handle: ?*anyopaque, set_raw: ?*anyopaque, val_i32: i32) i32 
         return 0;
     };
     const found = core_rt.R06Runtime.setHasI32(s, val_i32) catch {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    return if (found) 1 else 0;
+}
+
+pub fn set_add_ref(handle: ?*anyopaque, set_raw: ?*anyopaque, val_tag: u32, val_raw: ?*anyopaque) void {
+    const eng = unwrapEngine(handle) orelse return;
+    if (eng.aot.trap_code != TRAP_NONE) return;
+    var s_slot: ?*gc.GcObject = unwrapObj(set_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return;
+    };
+    eng.rt.setAddRef(&s_slot, @truncate(val_tag), unwrapObj(val_raw)) catch |err| {
+        eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_INVALID_HANDLE);
+    };
+}
+
+pub fn set_has_ref(handle: ?*anyopaque, set_raw: ?*anyopaque, val_tag: u32, val_raw: ?*anyopaque) i32 {
+    const eng = unwrapEngine(handle) orelse return 0;
+    if (eng.aot.trap_code != TRAP_NONE) return 0;
+    const s = unwrapObj(set_raw) orelse {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+        return 0;
+    };
+    const found = core_rt.R06Runtime.setHasRef(s, @truncate(val_tag), unwrapObj(val_raw)) catch {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return 0;
     };

@@ -90,6 +90,7 @@ pub const GcObject = struct {
     ///   map_obj / set_obj: live entry count (size)
     aux_u32: u32 = 0,
     /// Kind-specific secondary metadata:
+    ///   string_obj: strict UTF-8 validity cache (0 = unchecked, 1 = valid UTF-8, 2 = has lone surrogate)
     ///   array_backing: active Span/ReadSpan borrow count
     ///   map_obj / set_obj: allocated entry capacity
     aux_u32_2: u32 = 0,

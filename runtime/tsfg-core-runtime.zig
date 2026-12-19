@@ -232,17 +232,22 @@ pub const R06Runtime = struct {
     pub const mapSize = collection_ops.mapSize;
     pub const mapGet = collection_ops.mapGet;
     pub const mapGetI32 = collection_ops.mapGetI32;
+    pub const mapGetRef = collection_ops.mapGetRef;
     pub const mapHas = collection_ops.mapHas;
     pub const mapHasI32 = collection_ops.mapHasI32;
+    pub const mapHasRef = collection_ops.mapHasRef;
     pub fn mapDelete(self: *R06Runtime, map_obj: *GcObject, key: TsfgVal) RuntimeError!bool { return collection_ops.mapDelete(self, map_obj, key); }
     pub fn mapClear(self: *R06Runtime, map_obj: *GcObject) RuntimeError!void { return collection_ops.mapClear(self, map_obj); }
     pub fn mapSet(self: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: TsfgVal) RuntimeError!void { return collection_ops.mapSet(self, map_slot, key_in, val_in); }
     pub fn mapSetI32(self: *R06Runtime, map_slot: *?*GcObject, key_i32: i32, val_in: TsfgVal) RuntimeError!void { return collection_ops.mapSetI32(self, map_slot, key_i32, val_in); }
+    pub fn mapSetRef(self: *R06Runtime, map_slot: *?*GcObject, key_tag: u16, key_obj: ?*GcObject, val_in: TsfgVal) RuntimeError!void { return collection_ops.mapSetRef(self, map_slot, key_tag, key_obj, val_in); }
     pub fn mapEntriesArray(self: *R06Runtime, map_slot: *?*GcObject) RuntimeError!*GcObject { return collection_ops.mapEntriesArray(self, map_slot); }
     pub fn allocSet(self: *R06Runtime) RuntimeError!*GcObject { return collection_ops.allocSet(self); }
     pub const setSize = collection_ops.setSize;
     pub const setHas = collection_ops.setHas;
     pub const setHasI32 = collection_ops.setHasI32;
+    pub const setHasRef = collection_ops.setHasRef;
+    pub fn setAddRef(self: *R06Runtime, set_slot: *?*GcObject, val_tag: u16, val_obj: ?*GcObject) RuntimeError!void { return collection_ops.setAddRef(self, set_slot, val_tag, val_obj); }
     pub fn setDelete(self: *R06Runtime, set_obj: *GcObject, val: TsfgVal) RuntimeError!bool { return collection_ops.setDelete(self, set_obj, val); }
     pub fn setClear(self: *R06Runtime, set_obj: *GcObject) RuntimeError!void { return collection_ops.setClear(self, set_obj); }
     pub fn setAdd(self: *R06Runtime, set_slot: *?*GcObject, val_in: TsfgVal) RuntimeError!void { return collection_ops.setAdd(self, set_slot, val_in); }

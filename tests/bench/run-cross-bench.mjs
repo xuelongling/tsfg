@@ -56,7 +56,7 @@ const DEFAULT_BENCH_META = {
 };
 
 const TSFG_DECORATOR_LINE_RE =
-  /^\s*@(?:no_gc|no_alloc|no_host_io|value|tsfgValue|component|tsfgComponent|abi|system|must_use|interpreted|gpu_kernel)(?:\([^)]*\))?\s*$/;
+  /^\s*@(?:no_gc|no_alloc|no_host_io|value|tsfgValue|component|tsfgComponent|abi|system|must_use|interpreted|gpu_kernel|fast_math)(?:\([^)]*\))?\s*$/;
 
 const REPORT_CATEGORIES = [
   { label: "GeoMean (AWFY Micro)", pred: (b) => b.category === "awfy-micro" },
@@ -72,7 +72,7 @@ function parseCli(argv) {
     repeats: 3, warmup: 3, iters: 15, minMs: 200, maxSampleMs: 25000, timeoutMs: 120000,
     innerOverride: null, pinCpu: "", perfStat: false, envPath: "",
     outDir: path.join(REPO_ROOT, "out", "bench"), jsonOut: "", mdOut: "",
-    clean: false, strictTargets: false, allowTimeouts: false,
+    clean: false, strictTargets: false, allowTimeouts: false, includeNativeExtra: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -97,6 +97,7 @@ function parseCli(argv) {
     else if (a === "--clean") opts.clean = true;
     else if (a === "--strict-targets") opts.strictTargets = true;
     else if (a === "--allow-timeouts") opts.allowTimeouts = true;
+    else if (a === "--include-native-extra") opts.includeNativeExtra = true;
     else if (a === "--help" || a === "-h") {
       process.stdout.write(
         "Usage: node tests/bench/run-cross-bench.mjs [--suite all|awfy|clbg|game] [--filter id1,id2]\n" +
@@ -172,6 +173,32 @@ function discoverBenchmarks(opts) {
         inner: opts.innerOverride ?? meta.defaultInner,
         isVariant: false,
       });
+    }
+  }
+  if (opts.includeNativeExtra) {
+    const extraDir = path.join(THIS_DIR, "native-extra");
+    if (existsSync(extraDir)) {
+      for (const f of readdirSync(extraDir).filter((name) => name.endsWith(".ts")).sort()) {
+        const tsPath = path.join(extraDir, f);
+        const rawHead = readFileSync(tsPath, "utf8").slice(0, 512);
+        if (!rawHead.includes("@bench-id:")) continue;
+        const meta = parseHeaderMetadata(tsPath, "game");
+        if (filters.length > 0 && !filters.some((tok) => meta.id.includes(tok))) continue;
+        const stem = path.basename(f, ".ts");
+        const cppAlt = path.join(extraDir, `${stem.replace(/-/g, "_")}_ref.cpp`);
+        const cppPath = existsSync(path.join(extraDir, `${stem}.cpp`))
+          ? path.join(extraDir, `${stem}.cpp`)
+          : (existsSync(cppAlt) ? cppAlt : null);
+        found.push({
+          ...meta,
+          tsPath,
+          cppPath,
+          luaPath: null,
+          typedJsPath: null,
+          inner: opts.innerOverride ?? meta.defaultInner,
+          isVariant: true,
+        });
+      }
     }
   }
   return found;
@@ -508,7 +535,7 @@ function renderTableI(report) {
 }
 
 function renderTableII(report) {
-  const aotCols = ["tsfg-aot-v2", "tsfg-aot-avx2", "cpp-o2-v2", "cpp-o3-native", "v8-jit", "ts-v8-jit", "jsc-jit", "luajit-jit"];
+  const aotCols = ["tsfg-aot-v2", "tsfg-aot-avx2", "tsfg-aot-avx2-fastmath", "cpp-o2-v2", "cpp-o3-native", "v8-jit", "ts-v8-jit", "jsc-jit", "luajit-jit"];
   const coldCols = ["tsfg-aot-v2", "tsfg-aot-avx2", "ts-v8-jit", "v8-jit", "jsc-jit", "luajit-jit", "cpp-o2-v2"];
   const ratioPairs = [["tsfg-aot-v2", "cpp-o2-v2"], ["tsfg-aot-avx2", "cpp-o3-native"], ["tsfg-aot-v2", "v8-jit"]];
   const lines = [
@@ -600,7 +627,7 @@ function buildArtifactsForBench(envInfo, bench, activeTargets, buildDir) {
       } catch (err) { artifacts.tsfgPgoErr = String(err.message || err); }
     }
   }
-  for (const aotTid of ["tsfg-aot-v2", "tsfg-aot-avx2"]) {
+  for (const aotTid of ["tsfg-aot-v2", "tsfg-aot-avx2", "tsfg-aot-avx2-fastmath"]) {
     if (!activeTargets.includes(aotTid)) continue;
     try {
       artifacts[aotTid] = compileTsfgAotTarget(envInfo, aotTid, bench.tsPath, path.join(buildDir, "tsfg"), bench.id);
@@ -631,6 +658,7 @@ function verifyChecksums(benchId, expected, activeTargets, results) {
   const checksumByTarget = {};
   let canonical = expected;
   for (const tid of activeTargets) {
+    if (tid === "tsfg-aot-avx2-fastmath") continue;
     const r = results[tid];
     if (r?.status === "ok") {
       checksumByTarget[tid] = r.checksum;
