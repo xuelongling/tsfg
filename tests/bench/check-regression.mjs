@@ -8,6 +8,74 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 
+// Round-8 Tier-6 diagnostic obligation non-regression gate:
+// `--assert-opt-goals --baseline-goals <dir|file.json> --candidate-goals <dir|file.json>`
+if (process.argv.includes("--assert-opt-goals")) {
+  const { readdirSync, readFileSync: readFs, statSync } = await import("node:fs");
+  const idxBaseG = process.argv.indexOf("--baseline-goals");
+  const idxCandG = process.argv.indexOf("--candidate-goals");
+  if (idxBaseG <= 0 || idxCandG <= 0 || idxBaseG + 1 >= process.argv.length || idxCandG + 1 >= process.argv.length) {
+    process.stderr.write("[check-regression] --assert-opt-goals requires --baseline-goals <path> and --candidate-goals <path>\n");
+    process.exit(2);
+  }
+  const basePath = path.resolve(process.argv[idxBaseG + 1]);
+  const candPath = path.resolve(process.argv[idxCandG + 1]);
+  const loadGoalsMap = (p) => {
+    const st = statSync(p);
+    const out = new Map();
+    if (st.isDirectory()) {
+      for (const fn of readdirSync(p).filter((f) => f.endsWith(".json")).sort()) {
+        const parsed = JSON.parse(readFs(path.join(p, fn), "utf8"));
+        if (parsed?.schemaVersion === "tsfg.opt-goals.v1" && parsed?.summary) {
+          out.set(fn, parsed);
+        }
+      }
+    } else {
+      const parsed = JSON.parse(readFs(p, "utf8"));
+      if (parsed?.schemaVersion === "tsfg.opt-goals.v1" && parsed?.summary) {
+        out.set(path.basename(p), parsed);
+      } else if (parsed && typeof parsed === "object") {
+        for (const [k, v] of Object.entries(parsed)) {
+          if (v?.summary) out.set(k, v);
+        }
+      }
+    }
+    return out;
+  };
+  const baseMap = loadGoalsMap(basePath);
+  const candMap = loadGoalsMap(candPath);
+  const violations = [];
+  let compared = 0;
+  for (const [key, bDoc] of baseMap.entries()) {
+    const cDoc = candMap.get(key);
+    if (!cDoc) continue;
+    compared++;
+    const bTot = bDoc.summary?.totalUnmetObligations ?? 0;
+    const cTot = cDoc.summary?.totalUnmetObligations ?? 0;
+    if (cTot > bTot) {
+      violations.push(`${key}: totalUnmetObligations increased ${bTot} -> ${cTot}`);
+    }
+    const bKinds = bDoc.summary?.byKind ?? {};
+    const cKinds = cDoc.summary?.byKind ?? {};
+    for (const [kind, bCnt] of Object.entries(bKinds)) {
+      const cCnt = cKinds[kind] ?? 0;
+      if (cCnt > bCnt) {
+        violations.push(`${key} [${kind}]: unmet obligation count increased ${bCnt} -> ${cCnt}`);
+      }
+    }
+  }
+  if (compared === 0) {
+    process.stderr.write("[check-regression] FAIL --assert-opt-goals: 0 matching tsfg.opt-goals.v1 snapshots found.\n");
+    process.exit(2);
+  }
+  if (violations.length > 0) {
+    process.stderr.write(`[check-regression] FAIL --assert-opt-goals (${violations.length} obligation regression(s)):\n  ` + violations.join("\n  ") + "\n");
+    process.exit(1);
+  }
+  process.stdout.write(`[check-regression] PASS --assert-opt-goals across ${compared} obligation snapshot(s) (0 obligation increases).\n`);
+  process.exit(0);
+}
+
 // Round-6 anti-feature-regression gate: `--orig <orig.json> --idiomatic <idio.json> --assert-idiomatic-le-orig`
 if (process.argv.includes("--assert-idiomatic-le-orig")) {
   const { readFileSync: readFs } = await import("node:fs");

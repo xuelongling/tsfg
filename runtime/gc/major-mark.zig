@@ -12,32 +12,33 @@ const GcError = gc_mod.GcError;
 /// Write barrier: maintains both generational Remembered Set (old->young) and
 /// incremental SATB/Yuasa tri-color invariant (shading old target / new target gray).
 pub fn writeEdge(self: *GenGc, parent: *GcObject, edge_idx: usize, child: ?*GcObject) GcError!void {
-    if (edge_idx >= parent.edges.len) return error.InvalidEdge;
-    const prev = parent.edges[edge_idx];
+    const p_edges = parent.getEdges();
+    if (edge_idx >= p_edges.len) return error.InvalidEdge;
+    const prev = p_edges[edge_idx];
 
     if (self.major_marking_active) {
         if (prev) |old_child| {
-            if (old_child.generation == .old and old_child.color == .white) {
-                old_child.color = .gray;
+            if (old_child.getGeneration() == .old and old_child.getColor() == .white) {
+                old_child.setColor(.gray);
                 self.gray_stack.append(self.allocator, old_child) catch return error.OutOfMemory;
                 self.stats.write_barriers_fired += 1;
             }
         }
         if (child) |new_child| {
-            if (new_child.generation == .old and new_child.color == .white) {
-                new_child.color = .gray;
+            if (new_child.getGeneration() == .old and new_child.getColor() == .white) {
+                new_child.setColor(.gray);
                 self.gray_stack.append(self.allocator, new_child) catch return error.OutOfMemory;
                 self.stats.write_barriers_fired += 1;
             }
         }
     }
 
-    if (parent.generation == .old) {
+    if (parent.getGeneration() == .old) {
         if (child) |c| {
-            if (c.generation == .young and !parent.in_remembered_set) {
-                parent.in_remembered_set = true;
+            if (c.getGeneration() == .young and !parent.isInRememberedSet()) {
+                parent.setInRememberedSet(true);
                 self.remembered.append(self.allocator, parent) catch {
-                    parent.in_remembered_set = false;
+                    parent.setInRememberedSet(false);
                     return error.OutOfMemory;
                 };
                 self.stats.write_barriers_fired += 1;
@@ -45,13 +46,13 @@ pub fn writeEdge(self: *GenGc, parent: *GcObject, edge_idx: usize, child: ?*GcOb
         }
     }
 
-    parent.edges[edge_idx] = child;
+    p_edges[edge_idx] = child;
 }
 
 pub fn shadeOldGray(self: *GenGc, slot: *?*GcObject) GcError!void {
     const obj = slot.* orelse return;
-    if (obj.generation == .old and obj.color == .white) {
-        obj.color = .gray;
+    if (obj.getGeneration() == .old and obj.getColor() == .white) {
+        obj.setColor(.gray);
         self.gray_stack.append(self.allocator, obj) catch return error.OutOfMemory;
     }
 }
@@ -69,14 +70,14 @@ fn markRootsForMajor(self: *GenGc) GcError!void {
         try hook.visit_fn(hook.ctx, &shadeOldGray, self);
     }
     for (self.young.items) |y| {
-        for (y.edges) |*e| try shadeOldGray(self, e);
+        for (y.getEdges()) |*e| try shadeOldGray(self, e);
     }
 }
 
 pub fn beginMajorMark(self: *GenGc) GcError!void {
     if (self.major_marking_active) return;
     try stackmap_roots.validateAotShadowFrames(self);
-    for (self.old.items) |o| o.color = .white;
+    for (self.old.items) |o| o.setColor(.white);
     self.gray_stack.clearRetainingCapacity();
     self.major_marking_active = true;
     try markRootsForMajor(self);
@@ -87,10 +88,10 @@ pub fn incrementalMarkStep(self: *GenGc, work_budget: usize) GcError!bool {
     var steps: usize = 0;
     while (steps < work_budget and self.gray_stack.items.len > 0) : (steps += 1) {
         const obj = self.gray_stack.pop().?;
-        for (obj.edges) |*edge| {
+        for (obj.getEdges()) |*edge| {
             try shadeOldGray(self, edge);
         }
-        obj.color = .black;
+        obj.setColor(.black);
         self.stats.incremental_mark_steps += 1;
     }
     if (self.gray_stack.items.len == 0) {
@@ -106,8 +107,8 @@ pub fn finishMajorSweep(self: *GenGc) GcError!void {
     try markRootsForMajor(self);
     while (self.gray_stack.items.len > 0) {
         const obj = self.gray_stack.pop().?;
-        for (obj.edges) |*edge| try shadeOldGray(self, edge);
-        obj.color = .black;
+        for (obj.getEdges()) |*edge| try shadeOldGray(self, edge);
+        obj.setColor(.black);
     }
 
     var survivors: std.ArrayListUnmanaged(*GcObject) = .empty;
@@ -117,11 +118,11 @@ pub fn finishMajorSweep(self: *GenGc) GcError!void {
     var swept_bytes: usize = 0;
     var swept_count: u64 = 0;
     for (self.old.items) |o| {
-        if (o.color == .black) {
-            o.color = .white;
+        if (o.getColor() == .black) {
+            o.setColor(.white);
             survivors.appendAssumeCapacity(o);
         } else {
-            swept_bytes += o.approx_bytes;
+            swept_bytes += o.getApproxBytes();
             swept_count += 1;
             nursery_mod.freeObjectRaw(self.allocator, o);
         }
@@ -132,11 +133,11 @@ pub fn finishMajorSweep(self: *GenGc) GcError!void {
     self.remembered.clearRetainingCapacity();
     for (self.old.items) |o| {
         var has_young = false;
-        for (o.edges) |e| if (e) |c| if (c.generation == .young) {
+        for (o.getEdgesConst()) |e| if (e) |c| if (c.getGeneration() == .young) {
             has_young = true;
             break;
         };
-        o.in_remembered_set = has_young;
+        o.setInRememberedSet(has_young);
         if (has_young) {
             self.remembered.append(self.allocator, o) catch return error.OutOfMemory;
         }

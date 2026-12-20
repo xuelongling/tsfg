@@ -355,16 +355,18 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
       auto ci = mb.payToI32(loadSlot(idxSlot).pay);
       auto ci2 = mlir::arith::ShLIOp::create(mb.b, loc(), ci, mb.cI32(1));
       auto ci2p1 = mlir::arith::OrIOp::create(mb.b, loc(), ci2, mb.cI32(1));
+      const char *setGetScSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_get_scalar_gc112" : "tsfg_rt_obj_get_scalar";
+      const char *setGetRefSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_get_ref_gc112" : "tsfg_rt_obj_get_ref";
       BoxedVal elemV;
       if (isI32Set) {
-        auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curSetPtr, ci2p1});
+        auto pay = mb.callRet(setGetScSym, mb.i64Ty, {curSetPtr, ci2p1});
         elemV = {mb.cI16(TAG_I32), pay};
       } else {
-        auto t64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curSetPtr, ci2});
-        auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curSetPtr, ci2p1});
+        auto t64 = mb.callRet(setGetScSym, mb.i64Ty, {curSetPtr, ci2});
+        auto pay = mb.callRet(setGetScSym, mb.i64Ty, {curSetPtr, ci2p1});
         auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
         auto isRef = mb.isGcPtrTag(tag);
-        auto refPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curSetPtr, ci});
+        auto refPtr = mb.callRet(setGetRefSym, mb.ptrTy, {curSetPtr, ci});
         auto finalPay = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.ptrToPay(refPtr), pay);
         elemV = {tag, finalPay};
       }

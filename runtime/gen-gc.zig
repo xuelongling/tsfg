@@ -56,6 +56,131 @@ pub const DETACHED_SCALARS: u8 = 1 << 0;
 pub const DETACHED_EDGES: u8 = 1 << 1;
 pub const DETACHED_BYTES: u8 = 1 << 2;
 
+/// Bit 63 of word 0 (`id` / `id_and_flag`) distinguishes 16-byte `CompactObj16` instances
+/// from full 112-byte `GcObject` headers in O(1) while preserving a unique 64-bit identity at offset 0.
+pub const COMPACT_OBJ_BIT: u64 = @as(u64, 1) << 63;
+
+/// R8 Tier-6 (T6-1) 16-byte compact object header for fixed-layout `class_instance` and `value_box`
+/// heap objects. Scalars (`num_scalars * 8B`) reside at `base + 16`, followed immediately by
+/// reference edges (`num_edges * 8B`) at `base + 16 + num_scalars * 8`.
+/// Minimum block allocation is 24 bytes (`base + 16..24` holds the forwarding pointer in dead
+/// From-Space during minor GC evacuation when `is_forwarded != 0`).
+pub const CompactObj16 = extern struct {
+    id_and_flag: u64 align(8),
+    type_id: u32,
+    num_scalars: u8,
+    num_edges: u8,
+    /// Packed GC state flags:
+    ///   bit 0 (0x01): generation (0 = .young, 1 = .old)
+    ///   bits 1..2 (0x06): color (0 = .white, 1 = .gray, 2 = .black)
+    ///   bit 3 (0x08): in_remembered_set
+    ///   bit 4 (0x10): alloc_mode (0 = .nursery, 1 = .single_block)
+    ///   bit 5 (0x20): is_value_box (0 = .class_instance, 1 = .value_box)
+    ///   bits 6..7 (0xC0): age (0..3)
+    flags: u8,
+    is_forwarded: u8 = 0,
+
+    pub inline fn packFlags(
+        gen: Generation,
+        color: MarkColor,
+        in_rem: bool,
+        mode: AllocMode,
+        is_vbox: bool,
+        age: u8,
+    ) u8 {
+        const g: u8 = @as(u8, @intFromEnum(gen)) & 1;
+        const c: u8 = (@as(u8, @intFromEnum(color)) & 3) << 1;
+        const r: u8 = if (in_rem) 0x08 else 0;
+        const m: u8 = (@as(u8, @intFromEnum(mode)) & 1) << 4;
+        const v: u8 = if (is_vbox) 0x20 else 0;
+        const a: u8 = @as(u8, @min(age, @as(u8, 3))) << 6;
+        return g | c | r | m | v | a;
+    }
+
+    pub inline fn getGeneration(self: *const CompactObj16) Generation {
+        return if ((self.flags & 0x01) != 0) .old else .young;
+    }
+
+    pub inline fn getColor(self: *const CompactObj16) MarkColor {
+        return switch ((self.flags >> 1) & 3) {
+            1 => .gray,
+            2 => .black,
+            else => .white,
+        };
+    }
+
+    pub inline fn setColor(self: *CompactObj16, col: MarkColor) void {
+        self.flags = (self.flags & ~@as(u8, 0x06)) | ((@intFromEnum(col) & 3) << 1);
+    }
+
+    pub inline fn isInRememberedSet(self: *const CompactObj16) bool {
+        return (self.flags & 0x08) != 0;
+    }
+
+    pub inline fn setInRememberedSet(self: *CompactObj16, v: bool) void {
+        if (v) self.flags |= 0x08 else self.flags &= ~@as(u8, 0x08);
+    }
+
+    pub inline fn getAllocMode(self: *const CompactObj16) AllocMode {
+        return if ((self.flags & 0x10) != 0) .single_block else .nursery;
+    }
+
+    pub inline fn getKind(self: *const CompactObj16) ObjectKind {
+        return if ((self.flags & 0x20) != 0) .value_box else .class_instance;
+    }
+
+    pub inline fn isValueBox(self: *const CompactObj16) bool {
+        return (self.flags & 0x20) != 0;
+    }
+
+    pub inline fn getAge(self: *const CompactObj16) u8 {
+        return self.flags >> 6;
+    }
+
+    pub inline fn totalBlockBytes(self: *const CompactObj16) usize {
+        const words = @max(@as(usize, 1), @as(usize, self.num_scalars) + @as(usize, self.num_edges));
+        return 16 + words * 8;
+    }
+
+    pub inline fn getScalarsMut(self: *CompactObj16) []u64 {
+        if (self.num_scalars == 0) return &.{};
+        const base: [*]align(8) u8 = @ptrCast(self);
+        return @as([*]u64, @ptrCast(@alignCast(base + 16)))[0..self.num_scalars];
+    }
+
+    pub inline fn getScalarsConst(self: *const CompactObj16) []const u64 {
+        if (self.num_scalars == 0) return &.{};
+        const base: [*]align(8) const u8 = @ptrCast(self);
+        return @as([*]const u64, @ptrCast(@alignCast(base + 16)))[0..self.num_scalars];
+    }
+
+    pub inline fn getEdgesMut(self: *CompactObj16) []?*GcObject {
+        if (self.num_edges == 0) return &.{};
+        const base: [*]align(8) u8 = @ptrCast(self);
+        const off: usize = 16 + @as(usize, self.num_scalars) * 8;
+        return @as([*]?*GcObject, @ptrCast(@alignCast(base + off)))[0..self.num_edges];
+    }
+
+    pub inline fn getEdgesConst(self: *const CompactObj16) []const ?*GcObject {
+        if (self.num_edges == 0) return &.{};
+        const base: [*]align(8) const u8 = @ptrCast(self);
+        const off: usize = 16 + @as(usize, self.num_scalars) * 8;
+        return @as([*]const ?*GcObject, @ptrCast(@alignCast(base + off)))[0..self.num_edges];
+    }
+
+    pub inline fn getForwardPtr(self: *const CompactObj16) ?*GcObject {
+        if (self.is_forwarded == 0) return null;
+        const base: [*]align(8) const u8 = @ptrCast(self);
+        return @as(*const ?*GcObject, @ptrCast(@alignCast(base + 16))).*;
+    }
+
+    pub inline fn setForwardPtr(self: *CompactObj16, dst: *GcObject) void {
+        const base: [*]align(8) u8 = @ptrCast(self);
+        @as(*?*GcObject, @ptrCast(@alignCast(base + 16))).* = dst;
+        self.is_forwarded = 1;
+    }
+};
+
 /// Returns true iff a `ValTag` numeric value holds a GC-managed `*GcObject` pointer.
 /// Matches `r05-bytecode.ValTag` and `TsfgVal.tag`:
 ///   5=ref, 6=closure, 7=array, 8=span, 9=string, 14=map, 15=set
@@ -104,6 +229,73 @@ pub const GcObject = struct {
     block_bytes: usize = 0,
     /// Intrusive forwarding pointer populated ONLY during active minor GC evacuation.
     forward_ptr: ?*GcObject = null,
+
+    pub inline fn isCompact(self: *const GcObject) bool {
+        @setRuntimeSafety(false);
+        return (self.id & COMPACT_OBJ_BIT) != 0;
+    }
+
+    pub inline fn asCompact(self: *GcObject) *CompactObj16 {
+        @setRuntimeSafety(false);
+        return @ptrCast(@alignCast(self));
+    }
+
+    pub inline fn asCompactConst(self: *const GcObject) *const CompactObj16 {
+        @setRuntimeSafety(false);
+        return @ptrCast(@alignCast(self));
+    }
+
+    pub inline fn getTypeId(self: *const GcObject) u64 {
+        return if (self.isCompact()) self.asCompactConst().type_id else self.type_id;
+    }
+
+    pub inline fn getKind(self: *const GcObject) ObjectKind {
+        return if (self.isCompact()) self.asCompactConst().getKind() else self.kind;
+    }
+
+    pub inline fn getGeneration(self: *const GcObject) Generation {
+        return if (self.isCompact()) self.asCompactConst().getGeneration() else self.generation;
+    }
+
+    pub inline fn getColor(self: *const GcObject) MarkColor {
+        return if (self.isCompact()) self.asCompactConst().getColor() else self.color;
+    }
+
+    pub inline fn setColor(self: *GcObject, col: MarkColor) void {
+        if (self.isCompact()) self.asCompact().setColor(col) else self.color = col;
+    }
+
+    pub inline fn isInRememberedSet(self: *const GcObject) bool {
+        return if (self.isCompact()) self.asCompactConst().isInRememberedSet() else self.in_remembered_set;
+    }
+
+    pub inline fn setInRememberedSet(self: *GcObject, v: bool) void {
+        if (self.isCompact()) self.asCompact().setInRememberedSet(v) else self.in_remembered_set = v;
+    }
+
+    pub inline fn getAllocMode(self: *const GcObject) AllocMode {
+        return if (self.isCompact()) self.asCompactConst().getAllocMode() else self.alloc_mode;
+    }
+
+    pub inline fn getApproxBytes(self: *const GcObject) usize {
+        return if (self.isCompact()) self.asCompactConst().totalBlockBytes() else self.approx_bytes;
+    }
+
+    pub inline fn getScalars(self: *GcObject) []u64 {
+        return if (self.isCompact()) self.asCompact().getScalarsMut() else self.scalars;
+    }
+
+    pub inline fn getScalarsConst(self: *const GcObject) []const u64 {
+        return if (self.isCompact()) self.asCompactConst().getScalarsConst() else self.scalars;
+    }
+
+    pub inline fn getEdges(self: *GcObject) []?*GcObject {
+        return if (self.isCompact()) self.asCompact().getEdgesMut() else self.edges;
+    }
+
+    pub inline fn getEdgesConst(self: *const GcObject) []const ?*GcObject {
+        return if (self.isCompact()) self.asCompactConst().getEdgesConst() else self.edges;
+    }
 };
 
 // Re-export all root, StackMap, ShadowFrame, LinearShadowStack, and STW types/functions
@@ -197,7 +389,7 @@ pub const GenGc = struct {
     pub fn deinit(self: *GenGc) void {
         if (self.has_uncommitted_minor) {
             for (self.scan_queue.items) |s| {
-                if (s.alloc_mode == .single_block) nursery_mod.freeObjectRaw(self.allocator, s);
+                if (s.getAllocMode() == .single_block) nursery_mod.freeObjectRaw(self.allocator, s);
             }
         }
         for (self.young_heap_backed.items) |obj| nursery_mod.freeObjectRaw(self.allocator, obj);
@@ -334,6 +526,10 @@ pub const GenGc = struct {
         return nursery_mod.allocFull(self, type_id, kind, scalar_count, edge_count, 0);
     }
 
+    pub fn allocCompact(self: *GenGc, type_id: u32, is_value_box: bool, scalar_count: u8, edge_count: u8) GcError!*GcObject {
+        return nursery_mod.allocCompact(self, type_id, is_value_box, scalar_count, edge_count);
+    }
+
     pub fn resizePayload(
         self: *GenGc,
         obj_slot: *?*GcObject,
@@ -350,9 +546,18 @@ pub const GenGc = struct {
 
     pub inline fn writeEdgeFast(self: *GenGc, parent: *GcObject, edge_idx: usize, child: ?*GcObject) bool {
         @setRuntimeSafety(false);
-        if (edge_idx < parent.edges.len and !self.major_marking_active and (parent.generation == .young or child == null or parent.in_remembered_set)) {
-            parent.edges[edge_idx] = child;
-            return true;
+        if (!parent.isCompact()) {
+            if (edge_idx < parent.edges.len and !self.major_marking_active and (parent.generation == .young or child == null or parent.in_remembered_set)) {
+                parent.edges[edge_idx] = child;
+                return true;
+            }
+        } else {
+            const c = parent.asCompact();
+            const ed = c.getEdgesMut();
+            if (edge_idx < ed.len and !self.major_marking_active and (c.getGeneration() == .young or child == null or c.isInRememberedSet())) {
+                ed[edge_idx] = child;
+                return true;
+            }
         }
         return self.writeEdgeSlow(parent, edge_idx, child);
     }

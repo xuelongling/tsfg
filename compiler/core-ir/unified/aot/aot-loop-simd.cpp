@@ -1569,15 +1569,10 @@ struct TsfgLazyNanCanonPass : llvm::PassInfoMixin<TsfgLazyNanCanonPass> {
     if (IntVal->use_empty()) return false;
     for (const llvm::User *U : IntVal->users()) {
       const auto *IC = llvm::dyn_cast<llvm::ICmpInst>(U);
-      if (!IC || !IC->isUnsigned()) return false;
-      auto pred = IC->getPredicate();
-      if (pred != llvm::CmpInst::ICMP_UGT && pred != llvm::CmpInst::ICMP_UGE &&
-          pred != llvm::CmpInst::ICMP_ULT && pred != llvm::CmpInst::ICMP_ULE) {
-        return false;
-      }
+      if (!IC) return false;
       const llvm::Value *other = (IC->getOperand(0) == IntVal) ? IC->getOperand(1) : IC->getOperand(0);
       const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(other);
-      if (!CI || CI->getValue().ugt(maxInfBits)) return false;
+      if (!CI || CI->getValue().isNegative() || CI->getValue().ugt(maxInfBits)) return false;
     }
     return true;
   }
@@ -1705,7 +1700,25 @@ struct TsfgLazyNanCanonPass : llvm::PassInfoMixin<TsfgLazyNanCanonPass> {
                 break;
               }
             }
-            if (anyDirty && allSafe) {
+            bool onlyPayloadInsensitiveUses = !allSafe && anyDirty && !PN->use_empty();
+            if (onlyPayloadInsensitiveUses) {
+              for (const llvm::User *U : PN->users()) {
+                if (U == PN) continue;
+                const auto *UI = llvm::dyn_cast<llvm::Instruction>(U);
+                if (!UI) { onlyPayloadInsensitiveUses = false; break; }
+                if (llvm::isa<llvm::FCmpInst>(UI) || llvm::isa<llvm::FPToSIInst>(UI) ||
+                    llvm::isa<llvm::FPToUIInst>(UI) || isNanPropagatingFpOp(UI)) {
+                  continue;
+                }
+                if (const auto *BC = llvm::dyn_cast<llvm::BitCastInst>(UI);
+                    BC && isNanInvariantBitcastUse(BC)) {
+                  continue;
+                }
+                onlyPayloadInsensitiveUses = false;
+                break;
+              }
+            }
+            if (anyDirty && (allSafe || onlyPayloadInsensitiveUses)) {
               mayDirty.insert(PN);
               grew = true;
             }
@@ -1805,6 +1818,7 @@ struct TsfgLazyNanCanonPass : llvm::PassInfoMixin<TsfgLazyNanCanonPass> {
 };
 
 bool isPureNoGcExternSym(llvm::StringRef name) {
+  if (name == "__tsfg_rt_alloc_compact_obj") return false;
   if (name.starts_with("tsfg_rt_det_")) return true;
   if (name.starts_with("__tsfg_rt_")) return true;
   if (name == "__tsfg_noalias_view_ptr") return true;
@@ -2073,7 +2087,7 @@ void sinkShadowFramePastZeroRootLeafExitInFn(llvm::Function &F) {
         if (callee->isIntrinsic()) continue;
         llvm::StringRef cn = callee->getName();
         if (cn == "tsfg_rt_fuel_step" || cn == "tsfg_rt_get_trap" || cn == "tsfg_rt_has_exc" ||
-            cn == "tsfg_rt_set_trap" || cn == "tsfg_rt_alloc_obj" ||
+            cn == "tsfg_rt_set_trap" || cn == "tsfg_rt_alloc_obj" || cn == "__tsfg_rt_alloc_compact_obj" ||
             cn.starts_with("__tsfg_rt_obj_") || cn.starts_with("tsfg_rt_obj_") ||
             cn.starts_with("__tsfg_ub_")) {
           continue;
@@ -3669,6 +3683,8 @@ bool isPureFuelRegionInst(const llvm::Instruction &I, const llvm::DataLayout &DL
     }
     llvm::StringRef cn = callee->getName();
     if (cn == "__tsfg_rt_obj_get_scalar_direct" || cn == "__tsfg_rt_obj_get_ref_direct" ||
+        cn == "__tsfg_rt_obj_get_scalar_compact16" || cn == "__tsfg_rt_obj_get_ref_compact16" ||
+        cn == "__tsfg_rt_obj_get_scalar_gc112" || cn == "__tsfg_rt_obj_get_ref_gc112" ||
         cn == "tsfg_rt_obj_get_scalar" || cn == "tsfg_rt_obj_get_ref" ||
         cn == "tsfg_rt_obj_type_id" || cn == "tsfg_rt_array_len" ||
         cn == "tsfg_rt_span_len" || cn == "tsfg_rt_string_len" ||
@@ -3681,6 +3697,8 @@ bool isPureFuelRegionInst(const llvm::Instruction &I, const llvm::DataLayout &DL
     }
     if (allowNonTrappingObjStores &&
         (cn == "__tsfg_rt_obj_set_scalar_direct" || cn == "__tsfg_rt_obj_set_ref_direct" ||
+         cn == "__tsfg_rt_obj_set_scalar_compact16" || cn == "__tsfg_rt_obj_set_ref_compact16" ||
+         cn == "__tsfg_rt_obj_set_scalar_gc112" || cn == "__tsfg_rt_obj_set_ref_gc112" ||
          cn == "tsfg_rt_obj_set_scalar" || cn == "tsfg_rt_obj_set_ref")) {
       return true;
     }
@@ -3839,7 +3857,357 @@ void coalesceDominatedFuelStepsSeseInFn(llvm::Function &F, bool allowDistinctTra
   }
 }
 
-void optimizePostInlineShadowFramesAndFuel(llvm::Module &llvmMod, const AotEmitOptions &opts) {
+
+bool isZeroTrapLoopHelperSym(llvm::StringRef cn, bool allowObjSetRef) {
+  if (cn == "tsfg_rt_get_trap" || cn == "tsfg_rt_has_exc" ||
+      cn == "tsfg_rt_obj_type_id" || cn == "tsfg_rt_obj_get_scalar" ||
+      cn == "tsfg_rt_obj_set_scalar" || cn == "tsfg_rt_obj_get_ref" ||
+      cn == "__tsfg_rt_obj_get_scalar_direct" || cn == "__tsfg_rt_obj_set_scalar_direct" ||
+      cn == "__tsfg_rt_obj_get_ref_direct" || cn == "__tsfg_rt_obj_get_scalar_compact16" ||
+      cn == "__tsfg_rt_obj_set_scalar_compact16" || cn == "__tsfg_rt_obj_get_ref_compact16" ||
+      cn == "__tsfg_rt_obj_get_scalar_gc112" || cn == "__tsfg_rt_obj_set_scalar_gc112" ||
+      cn == "__tsfg_rt_obj_get_ref_gc112" || cn == "tsfg_rt_array_len" ||
+      cn == "tsfg_rt_string_len" || cn == "tsfg_rt_map_size" ||
+      cn == "tsfg_rt_set_size" || cn == "__tsfg_noalias_view_ptr" ||
+      cn == "__tsfg_rt_scratch_get_typed" || cn == "__tsfg_rt_scratch_set_typed" ||
+      cn.starts_with("tsfg_rt_det_")) {
+    return true;
+  }
+  if (allowObjSetRef &&
+      (cn == "tsfg_rt_obj_set_ref" || cn == "__tsfg_rt_obj_set_ref_direct" ||
+       cn == "__tsfg_rt_obj_set_ref_compact16" || cn == "__tsfg_rt_obj_set_ref_gc112")) {
+    return true;
+  }
+  return false;
+}
+
+bool isCheckedTrapLeafHelperSym(llvm::StringRef cn) {
+  return cn == "tsfg_rt_set_trap" || cn == "tsfg_rt_record_aot_frame" ||
+         cn == "tsfg_rt_obj_set_ref" || cn == "__tsfg_rt_obj_set_ref_direct" ||
+         cn == "__tsfg_rt_obj_set_ref_compact16" || cn == "__tsfg_rt_obj_set_ref_gc112" ||
+         cn == "tsfg_rt_array_get" || cn == "tsfg_rt_array_set" ||
+         cn == "__tsfg_rt_packed_arr_get" || cn == "__tsfg_rt_packed_arr_set" ||
+         cn == "tsfg_rt_span_len" || cn == "tsfg_rt_span_is_mutable" ||
+         cn == "tsfg_rt_span_get" || cn == "tsfg_rt_span_set" ||
+         cn == "tsfg_rt_span_get_unchecked" || cn == "tsfg_rt_span_set_unchecked" ||
+         cn == "tsfg_rt_scratch_span_len_h" || cn == "tsfg_rt_scratch_span_get_h" ||
+         cn == "tsfg_rt_scratch_span_set_h" || cn == "tsfg_rt_string_char_code_at" ||
+         cn == "tsfg_rt_string_view_byte_len" || cn == "tsfg_rt_string_view_byte_at" ||
+         cn == "__tsfg_rt_str_strict_check" || cn == "__tsfg_rt_byte_op_fast" ||
+         cn == "tsfg_rt_div_i32" || cn == "tsfg_rt_rem_i32" ||
+         cn == "tsfg_rt_div_i64" || cn == "tsfg_rt_rem_i64" ||
+         cn == "tsfg_rt_shift_check" || cn == "tsfg_rt_map_get" ||
+         cn == "tsfg_rt_map_get_i32" || cn == "tsfg_rt_map_get_ref" ||
+         cn == "tsfg_rt_map_has" || cn == "tsfg_rt_map_has_i32" ||
+         cn == "tsfg_rt_map_has_ref" || cn == "tsfg_rt_set_has" ||
+         cn == "tsfg_rt_set_has_i32" || cn == "tsfg_rt_set_has_ref";
+}
+
+bool blockChecksTrapExitFromLoop(const llvm::BasicBlock *BB,
+                                 const llvm::Instruction *afterInst,
+                                 const llvm::Loop *L) {
+  bool active = (afterInst == nullptr);
+  for (const auto &I : *BB) {
+    if (!active) {
+      if (&I == afterInst) active = true;
+      continue;
+    }
+    const auto *cb = llvm::dyn_cast<llvm::CallBase>(&I);
+    if (!cb || !cb->getCalledFunction() || cb->getCalledFunction()->getName() != "tsfg_rt_get_trap") {
+      continue;
+    }
+    const auto *br = llvm::dyn_cast<llvm::BranchInst>(BB->getTerminator());
+    if (!br || !br->isConditional()) continue;
+    const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
+    if (!cmp || cmp->getOperand(0) != cb) continue;
+    const auto *zero = llvm::dyn_cast<llvm::ConstantInt>(cmp->getOperand(1));
+    if (!zero || !zero->isZero()) continue;
+    if (cmp->getPredicate() == llvm::ICmpInst::ICMP_NE && !L->contains(br->getSuccessor(0))) return true;
+    if (cmp->getPredicate() == llvm::ICmpInst::ICMP_EQ && !L->contains(br->getSuccessor(1))) return true;
+  }
+  return false;
+}
+
+bool allInLoopPathsToHeaderCheckTrap(const llvm::CallBase &cb, const llvm::Loop *L) {
+  const llvm::BasicBlock *startB = cb.getParent();
+  if (blockChecksTrapExitFromLoop(startB, &cb, L)) return true;
+  const llvm::BasicBlock *hdr = L->getHeader();
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 16> visited;
+  llvm::SmallVector<const llvm::BasicBlock *, 16> wl;
+  for (const llvm::BasicBlock *succ : llvm::successors(startB)) {
+    if (!L->contains(succ)) continue;
+    if (succ == hdr) return false;
+    if (visited.insert(succ).second) wl.push_back(succ);
+  }
+  while (!wl.empty()) {
+    const llvm::BasicBlock *cur = wl.pop_back_val();
+    if (blockChecksTrapExitFromLoop(cur, nullptr, L)) continue;
+    for (const llvm::BasicBlock *succ : llvm::successors(cur)) {
+      if (!L->contains(succ)) continue;
+      if (succ == hdr) return false;
+      if (visited.insert(succ).second) wl.push_back(succ);
+    }
+  }
+  return true;
+}
+
+bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
+  llvm::Module *M = F.getParent();
+  const llvm::DataLayout &DL = M->getDataLayout();
+  llvm::LLVMContext &ctx = F.getContext();
+  llvm::DominatorTree DT(F);
+  llvm::LoopInfo LI(DT);
+
+  llvm::SmallVector<llvm::Loop *, 8> innerLoops;
+  std::function<void(llvm::Loop *)> collectInner = [&](llvm::Loop *L) {
+    if (L->getSubLoops().empty()) {
+      innerLoops.push_back(L);
+    } else {
+      for (llvm::Loop *sub : L->getSubLoops()) collectInner(sub);
+    }
+  };
+  for (llvm::Loop *topL : LI) collectInner(topL);
+
+  for (llvm::Loop *L : innerLoops) {
+    llvm::BasicBlock *Hdr = L->getHeader();
+    if (!Hdr) continue;
+    if (Hdr->getName().contains("slow")) continue;
+    bool alreadyHoisted = false;
+    for (const llvm::PHINode &pn : Hdr->phis()) {
+      if (pn.getName().starts_with("fuel.rem")) { alreadyHoisted = true; break; }
+    }
+    if (alreadyHoisted) continue;
+
+    llvm::CallInst *fuelCall = nullptr;
+    llvm::ICmpInst *fuelCmp = nullptr;
+    llvm::BranchInst *fuelBr = nullptr;
+    llvm::ConstantInt *costCI = nullptr;
+    llvm::BasicBlock *origFuelTrapB = nullptr;
+    llvm::BasicBlock *bodyStartB = nullptr;
+    if (!matchTrailingFuelStepBranch(*Hdr, fuelCall, fuelCmp, fuelBr, costCI, origFuelTrapB, bodyStartB)) {
+      continue;
+    }
+    if (L->contains(origFuelTrapB) || !L->contains(bodyStartB) || bodyStartB == Hdr) continue;
+    // Skip tiny constant-trip counted loops (e.g. `j < 5` in `awfy-nbody`, `i < 4` in `awfy-storage`, `i <= 13` in `awfy-towers`)
+    // where preheader + exitPad fuel writeback & 2 extra live GPRs outweigh inline fuel checks.
+    if (const auto *bsBr = llvm::dyn_cast<llvm::BranchInst>(bodyStartB->getTerminator());
+        bsBr && bsBr->isConditional() && (!L->contains(bsBr->getSuccessor(0)) || !L->contains(bsBr->getSuccessor(1)))) {
+      if (const auto *bsCmp = llvm::dyn_cast<llvm::ICmpInst>(bsBr->getCondition())) {
+        const auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(bsCmp->getOperand(0));
+        const auto *c1 = llvm::dyn_cast<llvm::ConstantInt>(bsCmp->getOperand(1));
+        const llvm::ConstantInt *ci = c1 ? c1 : c0;
+        if (ci && ci->getBitWidth() <= 64 && !ci->isZero() && !ci->isNegative() && ci->getZExtValue() <= 16) {
+          continue;
+        }
+      }
+    }
+    uint64_t stepCost = costCI->getZExtValue();
+    if (stepCost == 0 || stepCost > 0x7FFFFFFFULL) continue;
+    llvm::Value *eng = fuelCall->getArgOperand(0);
+    if (!llvm::isa<llvm::Argument>(eng)) continue;
+
+    bool pureHdrPrefix = true;
+    for (auto &I : *Hdr) {
+      if (&I == fuelCall) break;
+      if (llvm::isa<llvm::PHINode>(&I)) continue;
+      if (!isPureFuelRegionInst(I, DL, true)) { pureHdrPrefix = false; break; }
+    }
+    if (!pureHdrPrefix) continue;
+
+    // Validate outside predecessors of Hdr & all in-loop blocks/calls/exits
+    llvm::SmallVector<llvm::BasicBlock *, 4> outPreds;
+    bool predsOk = true;
+    bool hasLatch = false;
+    for (llvm::BasicBlock *pred : llvm::predecessors(Hdr)) {
+      if (L->contains(pred)) {
+        hasLatch = true;
+        if (pred == Hdr) { predsOk = false; break; }
+      } else {
+        if (!llvm::isa<llvm::BranchInst>(pred->getTerminator())) { predsOk = false; break; }
+        outPreds.push_back(pred);
+      }
+    }
+    if (!predsOk || outPreds.empty() || !hasLatch) continue;
+
+    bool loopBodyOk = true;
+    llvm::SmallVector<llvm::BasicBlock *, 8> uniqueOutSuccs;
+    for (llvm::BasicBlock *BB : L->blocks()) {
+      if (BB != Hdr) {
+        bool hasOutEdge = false;
+        for (llvm::BasicBlock *succ : llvm::successors(BB)) {
+          if (!L->contains(succ)) {
+            hasOutEdge = true;
+            if (llvm::find(uniqueOutSuccs, succ) == uniqueOutSuccs.end()) {
+              uniqueOutSuccs.push_back(succ);
+            }
+          }
+        }
+        if (hasOutEdge && !llvm::isa<llvm::BranchInst>(BB->getTerminator())) {
+          loopBodyOk = false;
+          break;
+        }
+      }
+      for (auto &I : *BB) {
+        if (&I == fuelCall) continue;
+        if (I.mayThrow()) { loopBodyOk = false; break; }
+        const auto *cb = llvm::dyn_cast<llvm::CallBase>(&I);
+        if (!cb) continue;
+        const llvm::Function *ce = cb->getCalledFunction();
+        if (!ce) { loopBodyOk = false; break; }
+        if (ce->isIntrinsic()) {
+          if (ce->getIntrinsicID() == llvm::Intrinsic::uadd_sat) { loopBodyOk = false; break; }
+          continue;
+        }
+        llvm::StringRef cn = ce->getName();
+        if (cn.ends_with("_gc112")) { loopBodyOk = false; break; }
+        if (isZeroTrapLoopHelperSym(cn, allowObjSetRef)) continue;
+        if (isCheckedTrapLeafHelperSym(cn) && allInLoopPathsToHeaderCheckTrap(*cb, L)) continue;
+        loopBodyOk = false;
+        break;
+      }
+      if (!loopBodyOk) break;
+    }
+    if (!loopBodyOk) continue;
+
+    auto *voidTy = llvm::Type::getVoidTy(ctx);
+    auto *i64Ty = llvm::Type::getInt64Ty(ctx);
+    auto *ptrTy = llvm::PointerType::getUnqual(ctx);
+    llvm::MDBuilder mdb(ctx);
+    llvm::MDNode *coldTrapWeights = mdb.createBranchWeights(1, 2000);
+    llvm::Function *fuelStepFn = fuelCall->getCalledFunction();
+    auto fuelBeginFn = M->getOrInsertFunction(
+        "__tsfg_rt_fuel_loop_begin", llvm::FunctionType::get(i64Ty, {ptrTy}, false));
+    auto fuelCommitFn = M->getOrInsertFunction(
+        "__tsfg_rt_fuel_loop_commit", llvm::FunctionType::get(voidTy, {ptrTy, i64Ty, i64Ty}, false));
+
+    // 1. Ensure a dedicated single-entry preheader block `PH`
+    llvm::BasicBlock *PH = L->getLoopPreheader();
+    if (!PH || !llvm::isa<llvm::BranchInst>(PH->getTerminator()) ||
+        llvm::cast<llvm::BranchInst>(PH->getTerminator())->isConditional()) {
+      PH = llvm::BasicBlock::Create(ctx, "fuel.ph.entry", &F, Hdr);
+      llvm::SmallVector<llvm::PHINode *, 8> hdrPhis;
+      for (llvm::PHINode &pn : Hdr->phis()) hdrPhis.push_back(&pn);
+      for (llvm::PHINode *pn : hdrPhis) {
+        auto *phPhi = llvm::PHINode::Create(pn->getType(), outPreds.size(), pn->getName() + ".ph", PH);
+        for (int k = static_cast<int>(pn->getNumIncomingValues()) - 1; k >= 0; --k) {
+          llvm::BasicBlock *incB = pn->getIncomingBlock(static_cast<unsigned>(k));
+          if (!L->contains(incB)) {
+            phPhi->addIncoming(pn->getIncomingValue(static_cast<unsigned>(k)), incB);
+            pn->removeIncomingValue(static_cast<unsigned>(k), /*DeletePHIIfEmpty=*/false);
+          }
+        }
+        pn->addIncoming(phPhi, PH);
+      }
+      llvm::BranchInst::Create(Hdr, PH);
+      llvm::SmallPtrSet<llvm::BasicBlock *, 4> patchedPreds;
+      for (llvm::BasicBlock *pred : outPreds) {
+        if (!patchedPreds.insert(pred).second) continue;
+        auto *pbr = llvm::cast<llvm::BranchInst>(pred->getTerminator());
+        for (unsigned s = 0; s < pbr->getNumSuccessors(); ++s) {
+          if (pbr->getSuccessor(s) == Hdr) pbr->setSuccessor(s, PH);
+        }
+      }
+    }
+
+    // 2. Load initial fuel budget in `PH` (zero udiv!) via scoped `__tsfg_rt_fuel_loop_begin(eng)`
+    llvm::Value *initFuel = nullptr;
+    {
+      llvm::IRBuilder<> b(PH->getTerminator());
+      initFuel = b.CreateCall(fuelBeginFn, {eng}, "fuel.init");
+    }
+
+    // 3. Replace `Hdr` trailing fuel call with direct `remFuel` subtraction (`remFuel < stepCost`)
+    llvm::SmallVector<llvm::BasicBlock *, 4> hdrInLoopPreds;
+    for (llvm::BasicBlock *pred : llvm::predecessors(Hdr)) {
+      if (pred != PH) hdrInLoopPreds.push_back(pred);
+    }
+    auto *remPhi = llvm::PHINode::Create(i64Ty, 1 + hdrInLoopPreds.size(), "fuel.rem", Hdr->begin());
+    remPhi->addIncoming(initFuel, PH);
+
+    auto *coldExhaustB = llvm::BasicBlock::Create(ctx, "fuel.exhaust", &F, origFuelTrapB);
+    auto *coldWbB = llvm::BasicBlock::Create(ctx, "fuel.exhaust.wb", &F, origFuelTrapB);
+    auto *coldCallB = llvm::BasicBlock::Create(ctx, "fuel.exhaust.call", &F, origFuelTrapB);
+
+    llvm::Value *nextFuel = nullptr;
+    {
+      llvm::IRBuilder<> b(fuelCall);
+      auto *isExhausted = b.CreateICmpULT(remPhi, b.getInt64(stepCost));
+      nextFuel = b.CreateSub(remPhi, b.getInt64(stepCost), "fuel.rem.next");
+      b.CreateCondBr(isExhausted, coldExhaustB, bodyStartB, coldTrapWeights);
+    }
+    for (llvm::BasicBlock *latchPred : hdrInLoopPreds) {
+      remPhi->addIncoming(nextFuel, latchPred);
+    }
+    fuelBr->eraseFromParent();
+    fuelCmp->eraseFromParent();
+    fuelCall->eraseFromParent();
+
+    // 4. Cold fuel-exhausted path (`consumed = initFuel - remPhi`, zero imul!)
+    llvm::Value *coldConsumed = nullptr;
+    {
+      llvm::IRBuilder<> b(coldExhaustB);
+      coldConsumed = b.CreateSub(initFuel, remPhi);
+      b.CreateCondBr(b.CreateICmpNE(coldConsumed, b.getInt64(0)), coldWbB, coldCallB);
+    }
+    {
+      llvm::IRBuilder<> b(coldWbB);
+      b.CreateCall(fuelCommitFn, {eng, remPhi, coldConsumed});
+      b.CreateBr(coldCallB);
+    }
+    {
+      llvm::IRBuilder<> b(coldCallB);
+      auto *coldStep = b.CreateCall(fuelStepFn, {eng, b.getInt32(static_cast<uint32_t>(stepCost))});
+      coldStep->addFnAttr(llvm::Attribute::NoInline);
+      b.CreateBr(origFuelTrapB);
+    }
+    origFuelTrapB->replacePhiUsesWith(Hdr, coldCallB);
+
+    // 5. Insert deferred exact writeback `exitPad` on every non-header exit target `OutSucc`
+    for (llvm::BasicBlock *OutSucc : uniqueOutSuccs) {
+      auto *exitPad = llvm::BasicBlock::Create(ctx, "fuel.exit.wb", &F, OutSucc);
+      llvm::SmallVector<llvm::PHINode *, 8> outPhis;
+      for (llvm::PHINode &pn : OutSucc->phis()) outPhis.push_back(&pn);
+      for (llvm::PHINode *pn : outPhis) {
+        auto *padPhi = llvm::PHINode::Create(pn->getType(), 2, pn->getName() + ".fwb", exitPad);
+        for (int k = static_cast<int>(pn->getNumIncomingValues()) - 1; k >= 0; --k) {
+          llvm::BasicBlock *incB = pn->getIncomingBlock(static_cast<unsigned>(k));
+          if (L->contains(incB)) {
+            padPhi->addIncoming(pn->getIncomingValue(static_cast<unsigned>(k)), incB);
+            pn->removeIncomingValue(static_cast<unsigned>(k), /*DeletePHIIfEmpty=*/false);
+          }
+        }
+        pn->addIncoming(padPhi, exitPad);
+      }
+      for (llvm::BasicBlock *BB : L->blocks()) {
+        if (BB == Hdr) continue;
+        auto *tbr = llvm::dyn_cast<llvm::BranchInst>(BB->getTerminator());
+        if (!tbr) continue;
+        for (unsigned s = 0; s < tbr->getNumSuccessors(); ++s) {
+          if (tbr->getSuccessor(s) == OutSucc) tbr->setSuccessor(s, exitPad);
+        }
+      }
+      llvm::IRBuilder<> b(exitPad);
+      auto *consumed = b.CreateSub(initFuel, nextFuel);
+      b.CreateCall(fuelCommitFn, {eng, nextFuel, consumed});
+      b.CreateBr(OutSucc);
+    }
+    return true;
+  }
+  return false;
+}
+
+void hoistLoopFuelToRegInFn(llvm::Function &F, bool allowObjSetRef) {
+  if (F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return;
+  size_t totalInsts = 0;
+  for (const auto &BB : F) totalInsts += BB.size();
+  // Avoid adding live-across-loop GPR register pressure inside huge multi-loop functions (`HavlakLoopFinder#findLoops`).
+  if (totalInsts > 1150) return;
+  for (unsigned guard = 0; guard < 8; ++guard) {
+    if (!tryHoistOneInnerLoopFuel(F, allowObjSetRef)) break;
+  }
+}
+
+void optimizePostInlineShadowFramesAndFuel(llvm::Module &llvmMod, const AotEmitOptions &opts, bool useFastAotHdr) {
   if (opts.optLevel < 2 || opts.aotProfile == AotProfile::DevHotreload) return;
 
   // 1. Erase shadow frames in all functions proven transitive-zero-GC after inlining.
@@ -3866,6 +4234,9 @@ void optimizePostInlineShadowFramesAndFuel(llvm::Module &llvmMod, const AotEmitO
       sinkShadowFramePastAcyclicZeroGcExitsInFn(F);
     }
     coalesceDominatedFuelStepsSeseInFn(F, allowDistinctFuelTraps);
+    if (useFastAotHdr) {
+      hoistLoopFuelToRegInFn(F, allowDistinctFuelTraps);
+    }
   }
 }
 
@@ -4043,10 +4414,25 @@ llvm::json::Value buildAotOptGoalsJson(const HirProgram &prog,
         for (const auto &I : *BB) {
           if (const auto *cb = llvm::dyn_cast<llvm::CallBase>(&I)) {
             if (const llvm::Function *callee = cb->getCalledFunction()) {
-              if (callee->getIntrinsicID() == llvm::Intrinsic::uadd_sat &&
-                  callee->getReturnType()->isIntegerTy(64)) {
+              const bool isSubLoopExitBlk = llvm::any_of(llvm::predecessors(BB), [&](const llvm::BasicBlock *P) {
+                return L->contains(P) && LI.getLoopFor(P) != L;
+              });
+              const bool isHoistedInnerWb =
+                  isSubLoopExitBlk || BB->getName().contains("fuel.exit.wb") || BB->getName().contains("fuel.exhaust");
+              const bool feedsHoistedWbStore = llvm::any_of(cb->users(), [](const llvm::User *U) {
+                const auto *SI = llvm::dyn_cast<llvm::StoreInst>(U);
+                return SI && SI->getMetadata(llvm::LLVMContext::MD_annotation) != nullptr;
+              });
+              if (!isHoistedInnerWb && !feedsHoistedWbStore &&
+                  callee->getIntrinsicID() == llvm::Intrinsic::uadd_sat &&
+                  callee->getReturnType()->isIntegerTy(64) &&
+                  cb->arg_size() >= 2 && llvm::isa<llvm::ConstantInt>(cb->getArgOperand(1)) &&
+                  llvm::cast<llvm::ConstantInt>(cb->getArgOperand(1))->getZExtValue() < 32 &&
+                  cb->getMetadata(llvm::LLVMContext::MD_annotation) == nullptr &&
+                  cb->getMetadata("tsfg.hoisted_fuel_wb") == nullptr) {
                 fuelUaddInL += 1;
-              } else if (callee->getName() == "tsfg_rt_fuel_step") {
+              } else if (!isHoistedInnerWb && !cb->hasFnAttr(llvm::Attribute::NoInline) &&
+                         callee->getName() == "tsfg_rt_fuel_step") {
                 fuelCallsInL += 1;
               }
             }
@@ -4352,7 +4738,7 @@ bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm
       }
       runPostSroaModuleInliner(llvmMod, fam, preInlineFpm, opts, report);
       fam.clear();
-      optimizePostInlineShadowFramesAndFuel(llvmMod, opts);
+      optimizePostInlineShadowFramesAndFuel(llvmMod, opts, static_cast<bool>(postInlineExpandFn));
     }
 
     if (postInlineExpandFn) {

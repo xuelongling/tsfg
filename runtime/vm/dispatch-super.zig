@@ -148,7 +148,8 @@ pub fn execSuperOp(
     switch (op_e) {
         .super_add_i32_imm, .super_inc_local_i32 => {
             const res = frame.readI32(ins.a) +% ins.imm32;
-            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) frame.writeU32(ins.dst, @bitCast(res)) else frame.writeI32(ins.dst, res);
+            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0 and res < 0) return .{ .deopt_unfused = func.predecoded.cold.origPcAt(cur_pc) };
+            if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) frame.writeU32(ins.dst, @bitCast(res)) else frame.writeI32(ins.dst, res);
             return .next;
         },
         .super_sub_mul_i32_imm => {
@@ -158,7 +159,8 @@ pub fn execSuperOp(
                 1 => ins.imm32 -% av,
                 else => av *% ins.imm32,
             };
-            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) frame.writeU32(ins.dst, @bitCast(res)) else frame.writeI32(ins.dst, res);
+            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0 and res < 0) return .{ .deopt_unfused = func.predecoded.cold.origPcAt(cur_pc) };
+            if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) frame.writeU32(ins.dst, @bitCast(res)) else frame.writeI32(ins.dst, res);
             return .next;
         },
         .super_arith2 => {
@@ -178,8 +180,17 @@ pub fn execSuperOp(
         },
         .super_local_arith_mov => {
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate(ins.extra)));
+            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0) {
+                const res: i32 = switch (ak) {
+                    .add_i32 => frame.readI32(ins.a) +% frame.readI32(ins.b),
+                    .sub_i32 => frame.readI32(ins.a) -% frame.readI32(ins.b),
+                    .mul_i32 => frame.readI32(ins.a) *% frame.readI32(ins.b),
+                    else => 0,
+                };
+                if (res < 0) return .{ .deopt_unfused = func.predecoded.cold.origPcAt(cur_pc) };
+            }
             writeArithRegs(frame, ak, ins.dst, ins.a, ins.b);
-            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) {
+            if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) {
                 frame.tags[ins.dst] = .u32;
             }
             return .next;
@@ -187,6 +198,8 @@ pub fn execSuperOp(
         .super_br_if_eq_imm => {
             const eq = if ((ins.extra & 1) != 0)
                 (frame.readTag(ins.a) == .@"null")
+            else if ((ins.extra & 4) != 0)
+                (frame.readTag(ins.a) == .u32 and frame.readU32(ins.a) == ins.b)
             else
                 (frame.readTag(ins.a) == .i32 and frame.readI32(ins.a) == @as(i32, @as(i16, @bitCast(ins.b))));
             const take = if ((ins.extra & 2) != 0) !eq else eq;

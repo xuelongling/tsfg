@@ -170,8 +170,7 @@ pub fn execFusedThreaded(
     };
     const fs: *LoopFrameState = &fstate_storage;
     var ip: [*]align(16) const PredecodedInst = ops_base + start_pc;
-    var sc_h: u64 = 0;
-    var sc_v: values.ValueArena.FastScratchView = undefined;
+    var sc_epoch: u64 = fs.active_arena.rewind_epoch ^ @intFromPtr(fs.active_arena);
 
     dispatch: switch (ip[0].op) {
         // --- Static-Scalar Specialized Opcodes (Zero Tag Write / Zero Ref Clear / Zero Tag Check) ---
@@ -228,11 +227,30 @@ pub fn execFusedThreaded(
             ip += 1;
             continue :dispatch ip[0].op;
         },
-        regtypes.OP_SUPER_ADD_I32_IMM_SS => { const ins = ip[0]; scalars[ins.dst] = @as(u32, @bitCast(rI32(scalars, ins.a) +% ins.imm32)); ip += 1; continue :dispatch ip[0].op; },
+        regtypes.OP_SUPER_ADD_I32_IMM_SS => {
+            const ins = ip[0];
+            const res = rI32(scalars, ins.a) +% ins.imm32;
+            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0 and res < 0) {
+                const cur_pc = pcFromIp(ip, ops_base);
+                phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, cur_pc, 0);
+                fs.deopt_orig_pc = fs.cur_func.predecoded.cold.origPcAt(cur_pc);
+                continue :dispatch STATE_DEOPT;
+            }
+            scalars[ins.dst] = @as(u32, @bitCast(res));
+            ip += 1;
+            continue :dispatch ip[0].op;
+        },
         regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS => {
             const ins = ip[0];
             const av = rI32(scalars, ins.a);
-            scalars[ins.dst] = @as(u32, @bitCast(switch (ins.extra & 3) { 0 => av -% ins.imm32, 1 => ins.imm32 -% av, else => av *% ins.imm32 }));
+            const res = switch (ins.extra & 3) { 0 => av -% ins.imm32, 1 => ins.imm32 -% av, else => av *% ins.imm32 };
+            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0 and res < 0) {
+                const cur_pc = pcFromIp(ip, ops_base);
+                phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, cur_pc, 0);
+                fs.deopt_orig_pc = fs.cur_func.predecoded.cold.origPcAt(cur_pc);
+                continue :dispatch STATE_DEOPT;
+            }
+            scalars[ins.dst] = @as(u32, @bitCast(res));
             ip += 1;
             continue :dispatch ip[0].op;
         },
@@ -240,10 +258,23 @@ pub fn execFusedThreaded(
         regtypes.OP_SUPER_LOCAL_ARITH_MOV_SS => {
             @setFloatMode(.strict);
             const ins = ip[0];
+            const chk_u32 = (ins.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0;
             switch (@as(ArithKind, @enumFromInt(@as(u8, @truncate(ins.extra))))) {
-                .add_i32 => scalars[ins.dst] = @as(u32, @bitCast(rI32(scalars, ins.a) +% rI32(scalars, ins.b))),
-                .sub_i32 => scalars[ins.dst] = @as(u32, @bitCast(rI32(scalars, ins.a) -% rI32(scalars, ins.b))),
-                .mul_i32 => scalars[ins.dst] = @as(u32, @bitCast(rI32(scalars, ins.a) *% rI32(scalars, ins.b))),
+                .add_i32 => {
+                    const res = rI32(scalars, ins.a) +% rI32(scalars, ins.b);
+                    if (chk_u32 and res < 0) { const cur_pc = pcFromIp(ip, ops_base); phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, cur_pc, 0); fs.deopt_orig_pc = fs.cur_func.predecoded.cold.origPcAt(cur_pc); continue :dispatch STATE_DEOPT; }
+                    scalars[ins.dst] = @as(u32, @bitCast(res));
+                },
+                .sub_i32 => {
+                    const res = rI32(scalars, ins.a) -% rI32(scalars, ins.b);
+                    if (chk_u32 and res < 0) { const cur_pc = pcFromIp(ip, ops_base); phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, cur_pc, 0); fs.deopt_orig_pc = fs.cur_func.predecoded.cold.origPcAt(cur_pc); continue :dispatch STATE_DEOPT; }
+                    scalars[ins.dst] = @as(u32, @bitCast(res));
+                },
+                .mul_i32 => {
+                    const res = rI32(scalars, ins.a) *% rI32(scalars, ins.b);
+                    if (chk_u32 and res < 0) { const cur_pc = pcFromIp(ip, ops_base); phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, cur_pc, 0); fs.deopt_orig_pc = fs.cur_func.predecoded.cold.origPcAt(cur_pc); continue :dispatch STATE_DEOPT; }
+                    scalars[ins.dst] = @as(u32, @bitCast(res));
+                },
                 .add_f32 => helpers.storeStrictF32(scalars, ins.dst, rF32(scalars, ins.a) + rF32(scalars, ins.b)),
                 .sub_f32 => helpers.storeStrictF32(scalars, ins.dst, rF32(scalars, ins.a) - rF32(scalars, ins.b)),
                 .mul_f32 => helpers.storeStrictF32(scalars, ins.dst, rF32(scalars, ins.a) * rF32(scalars, ins.b)),
@@ -455,10 +486,62 @@ pub fn execFusedThreaded(
         },
         @intFromEnum(Op.conv_scalar) => {
             const ins = ip[0];
-            if (ins.imm32 == @intFromEnum(bc.ConvCode.wrap_to_i32)) {
-                writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @truncate(scalars[ins.a])));
-                ip += 1;
-                continue :dispatch ip[0].op;
+            if (ins.extra == regtypes.CONV_EXTRA_STATIC_I32_TO_U32) {
+                const iv = rI32(scalars, ins.a);
+                if (iv >= 0) {
+                    scalars[ins.dst] = @as(u32, @bitCast(iv));
+                    ip += 1;
+                    continue :dispatch ip[0].op;
+                }
+                continue :dispatch STATE_SLOW_OP;
+            }
+            switch (ins.imm32) {
+                @intFromEnum(bc.ConvCode.wrap_to_i32) => {
+                    const bits: u32 = @truncate(scalars[ins.a]);
+                    if (ins.extra != 0) scalars[ins.dst] = bits else writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, bits);
+                    ip += 1;
+                    continue :dispatch ip[0].op;
+                },
+                @intFromEnum(bc.ConvCode.wrap_to_u32) => {
+                    const bits: u32 = @truncate(scalars[ins.a]);
+                    if (ins.extra != 0) scalars[ins.dst] = bits else writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .u32, bits);
+                    ip += 1;
+                    continue :dispatch ip[0].op;
+                },
+                @intFromEnum(bc.ConvCode.checked_to_u32) => {
+                    const st = tags[ins.a];
+                    if (st == .i32) {
+                        const iv = rI32(scalars, ins.a);
+                        if (iv >= 0) {
+                            const bits: u32 = @bitCast(iv);
+                            if (ins.extra != 0) scalars[ins.dst] = bits else writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .u32, bits);
+                            ip += 1;
+                            continue :dispatch ip[0].op;
+                        }
+                    } else if (st == .u32) {
+                        const bits = rU32(scalars, ins.a);
+                        if (ins.extra != 0) scalars[ins.dst] = bits else writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .u32, bits);
+                        ip += 1;
+                        continue :dispatch ip[0].op;
+                    }
+                },
+                @intFromEnum(bc.ConvCode.checked_to_i32) => {
+                    const st = tags[ins.a];
+                    if (st == .i32) {
+                        const bits: u32 = @truncate(scalars[ins.a]);
+                        if (ins.extra != 0) scalars[ins.dst] = bits else writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, bits);
+                        ip += 1;
+                        continue :dispatch ip[0].op;
+                    } else if (st == .u32) {
+                        const uv = rU32(scalars, ins.a);
+                        if (uv <= 0x7FFF_FFFF) {
+                            if (ins.extra != 0) scalars[ins.dst] = uv else writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, uv);
+                            ip += 1;
+                            continue :dispatch ip[0].op;
+                        }
+                    }
+                },
+                else => {},
             }
             if (helpers.execConvScalarFast(scalars, refs, tags, cur_pure, cur_mask, ins)) { ip += 1; continue :dispatch ip[0].op; }
             continue :dispatch STATE_SLOW_OP;
@@ -592,7 +675,7 @@ pub fn execFusedThreaded(
                 if (refs[ins.a]) |obj| if (obj.kind == .array_backing) { writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .u32, obj.aux_u32); ip += 1; continue :dispatch ip[0].op; };
             } else if (tags[ins.a] == .span) {
                 if (refs[ins.a]) |sp| if (sp.kind == .span_obj and sp.scalars.len >= 2 and (sp.scalars[1] & 1) != 0) { writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .u32, @as(u32, @truncate(sp.scalars[0] >> 32))); ip += 1; continue :dispatch ip[0].op; };
-            } else if (helpers.execScratchSpanLenFast(self, fs.active_arena, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.dst)) {
+            } else if (helpers.execScratchSpanLenFast(self, fs.active_arena, sc_epoch, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.dst)) {
                 ip += 1;
                 continue :dispatch ip[0].op;
             }
@@ -619,7 +702,7 @@ pub fn execFusedThreaded(
                     else => @bitCast(@as(i64, rI32(scalars, ins.a))),
                 };
                 fs.active_arena.rewindToMarkGen(gen) catch continue :dispatch STATE_SLOW_OP;
-                sc_h = 0;
+                sc_epoch = fs.active_arena.rewind_epoch ^ @intFromPtr(fs.active_arena);
                 ip += 1;
                 continue :dispatch ip[0].op;
             }
@@ -639,11 +722,24 @@ pub fn execFusedThreaded(
             }
             continue :dispatch STATE_SLOW_OP;
         },
-        @intFromEnum(Op.scratch_span_len) => { const ins = ip[0]; if (helpers.execScratchSpanLenFast(self, fs.active_arena, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.dst)) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
-        @intFromEnum(Op.scratch_span_get) => { const ins = ip[0]; if (helpers.execScratchSpanGetMru(self, fs.active_arena, &sc_h, &sc_v, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.b, ins.dst, ins.extra != 0)) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
+        @intFromEnum(Op.scratch_span_len) => { const ins = ip[0]; if (helpers.execScratchSpanLenFast(self, fs.active_arena, sc_epoch, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.dst)) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
+        @intFromEnum(Op.scratch_span_get) => {
+            const ins = ip[0];
+            if (helpers.execScratchSpanGetEpochFast(self, fs.active_arena, sc_epoch, scalars, refs, tags, cur_pure, cur_mask, ins)) {
+                ip += 1;
+                continue :dispatch ip[0].op;
+            }
+            if ((ins.extra & (super_mod.SCRATCH_GET_EXTRA_CONST_IDX | super_mod.SCRATCH_GET_EXTRA_FUSED_IDX)) != 0) {
+                const cur_pc = pcFromIp(ip, ops_base);
+                phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, cur_pc, 0);
+                fs.deopt_orig_pc = fs.cur_func.predecoded.cold.origPcAt(cur_pc);
+                continue :dispatch STATE_DEOPT;
+            }
+            continue :dispatch STATE_SLOW_OP;
+        },
         @intFromEnum(Op.scratch_span_set) => {
             const ins = ip[0];
-            if (helpers.execScratchSpanSetMru(self, fs.active_arena, &sc_h, &sc_v, scalars, tags, ins)) {
+            if (helpers.execScratchSpanSetEpochFast(self, fs.active_arena, sc_epoch, scalars, tags, ins)) {
                 ip += 1;
                 continue :dispatch ip[0].op;
             }
@@ -855,21 +951,45 @@ pub fn execFusedThreaded(
         // --- Superinstructions, Guards & Macros ---
         @intFromEnum(Op.super_add_i32_imm), @intFromEnum(Op.super_inc_local_i32) => {
             const ins = ip[0];
-            const out_tag: ValTag = if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) .u32 else .i32;
-            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, out_tag, @as(u32, @bitCast(rI32(scalars, ins.a) +% ins.imm32)));
+            const res = rI32(scalars, ins.a) +% ins.imm32;
+            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0 and res < 0) {
+                const cur_pc = pcFromIp(ip, ops_base);
+                phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, cur_pc, 0);
+                fs.deopt_orig_pc = fs.cur_func.predecoded.cold.origPcAt(cur_pc);
+                continue :dispatch STATE_DEOPT;
+            }
+            const out_tag: ValTag = if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) .u32 else .i32;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, out_tag, @as(u32, @bitCast(res)));
             ip += 1;
             continue :dispatch ip[0].op;
         },
         @intFromEnum(Op.super_sub_mul_i32_imm) => {
             const ins = ip[0];
             const av = rI32(scalars, ins.a);
-            const out_tag: ValTag = if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) .u32 else .i32;
-            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, out_tag, @as(u32, @bitCast(switch (ins.extra & 3) { 0 => av -% ins.imm32, 1 => ins.imm32 -% av, else => av *% ins.imm32 })));
+            const res = switch (ins.extra & 3) { 0 => av -% ins.imm32, 1 => ins.imm32 -% av, else => av *% ins.imm32 };
+            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0 and res < 0) {
+                const cur_pc = pcFromIp(ip, ops_base);
+                phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, cur_pc, 0);
+                fs.deopt_orig_pc = fs.cur_func.predecoded.cold.origPcAt(cur_pc);
+                continue :dispatch STATE_DEOPT;
+            }
+            const out_tag: ValTag = if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) .u32 else .i32;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, out_tag, @as(u32, @bitCast(res)));
             ip += 1;
             continue :dispatch ip[0].op;
         },
         @intFromEnum(Op.super_arith2) => { helpers.execSuperArith2Dyn(scalars, refs, tags, cur_pure, cur_mask, ip[0]); ip += 1; continue :dispatch ip[0].op; },
-        @intFromEnum(Op.super_local_arith_mov) => { helpers.execSuperLocalArithMovDyn(scalars, refs, tags, cur_pure, cur_mask, ip[0]); ip += 1; continue :dispatch ip[0].op; },
+        @intFromEnum(Op.super_local_arith_mov) => {
+            const ins = ip[0];
+            if (!helpers.execSuperLocalArithMovDyn(scalars, refs, tags, cur_pure, cur_mask, ins)) {
+                const cur_pc = pcFromIp(ip, ops_base);
+                phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, cur_pc, 0);
+                fs.deopt_orig_pc = fs.cur_func.predecoded.cold.origPcAt(cur_pc);
+                continue :dispatch STATE_DEOPT;
+            }
+            ip += 1;
+            continue :dispatch ip[0].op;
+        },
         @intFromEnum(Op.super_br_if_lt_i32) => {
             const ins = ip[0];
             const cond = rI32(scalars, ins.a) < rI32(scalars, ins.b);
@@ -905,6 +1025,8 @@ pub fn execFusedThreaded(
             const ins = ip[0];
             const eq = if ((ins.extra & 1) != 0)
                 (tags[ins.a] == .@"null")
+            else if ((ins.extra & 4) != 0)
+                (tags[ins.a] == .u32 and rU32(scalars, ins.a) == ins.b)
             else
                 (tags[ins.a] == .i32 and rI32(scalars, ins.a) == @as(i32, @as(i16, @bitCast(ins.b))));
             const take = if ((ins.extra & 2) != 0) !eq else eq;
@@ -1327,6 +1449,8 @@ pub fn execFusedThreaded(
         // --- Outlined Cold States: Unwind, Deopt & General Fallback ---
         STATE_UNWIND => {
             const act = helpers.handleStateUnwindCold(self, fs, fuel_rem, phys_ops, phys_limit, pcFromIp(ip, ops_base));
+            fs.active_arena = self.rt.activeArena();
+            sc_epoch = fs.active_arena.rewind_epoch ^ @intFromPtr(fs.active_arena);
             ops_base = fs.cur_func.predecoded.fused_stream.ptr;
             blocks = fs.cur_func.predecoded.fused_blocks.ptr;
             scalars = fs.scalars;
@@ -1348,8 +1472,9 @@ pub fn execFusedThreaded(
         },
 
         STATE_DEOPT => {
-            sc_h = 0;
             const act = helpers.handleStateDeoptCold(self, fs, &fuel_rem, &phys_ops, pcFromIp(ip, ops_base));
+            fs.active_arena = self.rt.activeArena();
+            sc_epoch = fs.active_arena.rewind_epoch ^ @intFromPtr(fs.active_arena);
             ops_base = fs.cur_func.predecoded.fused_stream.ptr;
             blocks = fs.cur_func.predecoded.fused_blocks.ptr;
             scalars = fs.scalars;
@@ -1369,9 +1494,9 @@ pub fn execFusedThreaded(
         },
 
         else => {
-            sc_h = 0;
             fs.blk_start = blk_start; const act = helpers.handleStateSlowOpCold(self, fs, &fuel_rem, &phys_ops, phys_limit, blk_cost, pcFromIp(ip, ops_base), ip[0]);
             fs.active_arena = self.rt.activeArena();
+            sc_epoch = fs.active_arena.rewind_epoch ^ @intFromPtr(fs.active_arena);
             cur_mask = fs.cur_mask;
             cur_pure = fs.cur_pure;
             switch (act) {

@@ -489,15 +489,17 @@ void FnLowerer::emitGlobalSet(uint32_t slot, BoxedVal v) {
 }
 
 BoxedVal FnLowerer::emitEnvLoad(int32_t envDepth, int32_t envSlot) {
+  const char *getScSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_get_scalar_gc112" : "tsfg_rt_obj_get_scalar";
+  const char *getRefSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_get_ref_gc112" : "tsfg_rt_obj_get_ref";
   mlir::Value curEnv = (envDepth == 0) ? loadOwnEnvPtr() : loadEnvArgPtr();
   for (int32_t hop = 1; hop < envDepth; ++hop) {
-    curEnv = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curEnv, mb.cI32(0)});
+    curEnv = mb.callRet(getRefSym, mb.ptrTy, {curEnv, mb.cI32(0)});
   }
-  auto tag64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curEnv, mb.cI32(2 * envSlot)});
-  auto pay = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {curEnv, mb.cI32(2 * envSlot + 1)});
+  auto tag64 = mb.callRet(getScSym, mb.i64Ty, {curEnv, mb.cI32(2 * envSlot)});
+  auto pay = mb.callRet(getScSym, mb.i64Ty, {curEnv, mb.cI32(2 * envSlot + 1)});
   auto tag = mlir::arith::TruncIOp::create(mb.b, mb.loc, mb.i16Ty, tag64);
   auto isRef = mb.isGcPtrTag(tag);
-  auto edgePtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curEnv, mb.cI32(1 + envSlot)});
+  auto edgePtr = mb.callRet(getRefSym, mb.ptrTy, {curEnv, mb.cI32(1 + envSlot)});
   auto edgePay = mb.ptrToPay(edgePtr);
   auto finalPay = mlir::arith::SelectOp::create(mb.b, mb.loc, isRef, edgePay, pay);
   return {tag, finalPay};
@@ -505,20 +507,25 @@ BoxedVal FnLowerer::emitEnvLoad(int32_t envDepth, int32_t envSlot) {
 
 void FnLowerer::emitEnvStore(int32_t envDepth, int32_t envSlot, BoxedVal v, bool isInit) {
   (void)isInit;
+  const char *getRefSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_get_ref_gc112" : "tsfg_rt_obj_get_ref";
+  const char *setScSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_set_scalar_gc112" : "tsfg_rt_obj_set_scalar";
+  const char *setRefSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_set_ref_gc112" : "tsfg_rt_obj_set_ref";
   mlir::Value curEnv = (envDepth == 0) ? loadOwnEnvPtr() : loadEnvArgPtr();
   for (int32_t hop = 1; hop < envDepth; ++hop) {
-    curEnv = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curEnv, mb.cI32(0)});
+    curEnv = mb.callRet(getRefSym, mb.ptrTy, {curEnv, mb.cI32(0)});
   }
   auto tag64 = mlir::arith::ExtUIOp::create(mb.b, mb.loc, mb.i64Ty, v.tag);
-  mb.callVoid("tsfg_rt_obj_set_scalar", {curEnv, mb.cI32(2 * envSlot), tag64});
-  mb.callVoid("tsfg_rt_obj_set_scalar", {curEnv, mb.cI32(2 * envSlot + 1), v.pay});
+  mb.callVoid(setScSym, {curEnv, mb.cI32(2 * envSlot), tag64});
+  mb.callVoid(setScSym, {curEnv, mb.cI32(2 * envSlot + 1), v.pay});
   auto isRef = mb.isGcPtrTag(v.tag);
   auto childPtr = mlir::arith::SelectOp::create(mb.b, mb.loc, isRef, mb.payToPtr(v.pay), mb.cNullPtr());
-  mb.callVoid("tsfg_rt_obj_set_ref", {engArg, curEnv, mb.cI32(1 + envSlot), childPtr});
+  mb.callVoid(setRefSym, {engArg, curEnv, mb.cI32(1 + envSlot), childPtr});
 }
 
 void FnLowerer::emitCloneOwnEnv() {
   if (!fn.needsEnv) return;
+  const char *setScSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_set_scalar_gc112" : "tsfg_rt_obj_set_scalar";
+  const char *setRefSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_set_ref_gc112" : "tsfg_rt_obj_set_ref";
   uint32_t nSlots = static_cast<uint32_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));
   auto parentEnv = loadEnvArgPtr();
   auto newEnv = mb.callRet("tsfg_rt_alloc_env", mb.ptrTy, {engArg, mb.cI32(nSlots), parentEnv});
@@ -528,11 +535,11 @@ void FnLowerer::emitCloneOwnEnv() {
     BoxedVal v = emitEnvLoad(0, static_cast<int32_t>(k));
     auto newEnvPtr = mb.payToPtr(loadSlot(newEnvSlot).pay);
     auto tag64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, v.tag);
-    mb.callVoid("tsfg_rt_obj_set_scalar", {newEnvPtr, mb.cI32(2 * static_cast<int32_t>(k)), tag64});
-    mb.callVoid("tsfg_rt_obj_set_scalar", {newEnvPtr, mb.cI32(2 * static_cast<int32_t>(k) + 1), v.pay});
+    mb.callVoid(setScSym, {newEnvPtr, mb.cI32(2 * static_cast<int32_t>(k)), tag64});
+    mb.callVoid(setScSym, {newEnvPtr, mb.cI32(2 * static_cast<int32_t>(k) + 1), v.pay});
     auto isRef = mb.isGcPtrTag(v.tag);
     auto childPtr = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
-    mb.callVoid("tsfg_rt_obj_set_ref", {engArg, newEnvPtr, mb.cI32(1 + static_cast<int32_t>(k)), childPtr});
+    mb.callVoid(setRefSym, {engArg, newEnvPtr, mb.cI32(1 + static_cast<int32_t>(k)), childPtr});
   }
   FnLowerer::storeSlot(ownEnvLocal, loadSlot(newEnvSlot));
 }
@@ -566,13 +573,24 @@ BoxedVal FnLowerer::emitObjCloneIfValue(BoxedVal v, llvm::StringRef type, const 
                   .getResult()
             : srcTid;
     const uint32_t nEdges = mb.isPureScalarZeroEdgesType(td) ? 0u : nFields;
-    mlir::Value dstPtr = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
+    const bool useC16 = (mb.allObjectsCompact16 || (td && mb.isCompact16Type(td->id))) &&
+                        (1u + 2u * nFields <= 250u) && (nEdges <= 250u);
+    if (useC16) {
+      allocTid = mlir::arith::OrIOp::create(
+          mb.b, loc(), allocTid, mb.cI64(static_cast<int64_t>(1ULL << 62))).getResult();
+    }
+    const char *allocSym = useC16 ? "__tsfg_rt_alloc_compact_obj" : "tsfg_rt_alloc_obj";
+    mlir::Value dstPtr = mb.callRet(allocSym, mb.ptrTy,
                                     {engArg, allocTid, mb.cI32(1 + 2 * nFields), mb.cI32(nEdges)});
     FnLowerer::emitCheckTrapOnly();
     mlir::Value srcPtr = mb.payToPtr(loadSlot(srcSlot).pay);
     const bool directCopy = mb.useLinuxX64FastIntrinsics() && isValueBox;
-    const char *getScSym = directCopy ? "__tsfg_rt_obj_get_scalar_direct" : "tsfg_rt_obj_get_scalar";
-    const char *setScSym = directCopy ? "__tsfg_rt_obj_set_scalar_direct" : "tsfg_rt_obj_set_scalar";
+    const char *getScSym = directCopy
+                               ? (useC16 ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct")
+                               : "tsfg_rt_obj_get_scalar";
+    const char *setScSym = directCopy
+                               ? (useC16 ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct")
+                               : "tsfg_rt_obj_set_scalar";
     for (uint32_t i = 0; i < nFields; ++i) {
       auto sTag = mb.callRet(getScSym, mb.i64Ty, {srcPtr, mb.cI32(1 + 2 * i)});
       auto sPay = mb.callRet(getScSym, mb.i64Ty, {srcPtr, mb.cI32(1 + 2 * i + 1)});
@@ -836,10 +854,12 @@ BoxedVal FnLowerer::emitInvokeClosureSlots(const LocalSlot &cbSlot, const std::v
   (void)resTy;
   uint32_t argc = std::min<uint32_t>(cbArity, static_cast<uint32_t>(argSlots.size()));
   BoxedVal clVal = loadSlot(cbSlot);
+  const char *clGetScSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_get_scalar_gc112" : "tsfg_rt_obj_get_scalar";
+  const char *clGetRefSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_get_ref_gc112" : "tsfg_rt_obj_get_ref";
   auto clPtr = mb.payToPtr(clVal.pay);
-  auto fnId64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {clPtr, mb.cI32(0)});
+  auto fnId64 = mb.callRet(clGetScSym, mb.i64Ty, {clPtr, mb.cI32(0)});
   auto fnId32 = mb.payToI32(fnId64);
-  auto rawEnvPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {clPtr, mb.cI32(0)});
+  auto rawEnvPtr = mb.callRet(clGetRefSym, mb.ptrTy, {clPtr, mb.cI32(0)});
   auto envPay = mb.ptrToPay(rawEnvPtr);
   mlir::Value ceBuf = getOrAllocCallEnvScratch();
   if (ceBuf) {
@@ -962,9 +982,10 @@ mlir::Value FnLowerer::resolveEnvForCallee(uint32_t targetIdx) {
     return fn.needsEnv ? loadOwnEnvPtr() : loadEnvArgPtr();
   }
   mlir::Value curEnv = loadEnvArgPtr();
+  const char *envGetRefSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_get_ref_gc112" : "tsfg_rt_obj_get_ref";
   int32_t hops = mb.envHopsFromParent(fn, calleeFn.parentFnId);
   for (int32_t h = 0; h < hops; ++h) {
-    curEnv = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {curEnv, mb.cI32(0)});
+    curEnv = mb.callRet(envGetRefSym, mb.ptrTy, {curEnv, mb.cI32(0)});
   }
   return curEnv;
 }

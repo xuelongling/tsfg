@@ -31,8 +31,12 @@ const isRegDeadAtBoth = predecode.isRegDeadAtBoth;
 
 /// Flag in `PredecodedInst.extra` for `super_add_i32_imm`, `super_sub_mul_i32_imm`, and `super_local_arith_mov` when result tag is `.u32`.
 pub const SUPER_ARITH_EXTRA_U32_OUT: u32 = 1 << 16;
+pub const SUPER_ARITH_EXTRA_CHECKED_U32_OUT: u32 = 1 << 17;
 pub const SCRATCH_SET_EXTRA_IMM_INT: u32 = 1;
 pub const SCRATCH_SET_EXTRA_COPY_SPAN: u32 = 2;
+pub const SCRATCH_SET_EXTRA_FUSED_IDX: u32 = 4;
+pub const SCRATCH_GET_EXTRA_CONST_IDX: u32 = 2;
+pub const SCRATCH_GET_EXTRA_FUSED_IDX: u32 = 4;
 
 pub const ArithKind = enum(u8) {
     add_i32 = 0,
@@ -160,6 +164,82 @@ fn matchIncSequence(ops: []const DecodedOp, is_target: []const bool, pc: usize) 
     if (pc + 2 > ops.len) return null;
     const c0 = ops[pc];
     const c1 = ops[pc + 1];
+
+    // Same-block CSE'd constant step (`add_i32|sub_i32` reading an earlier `const_i32|const_u32` in the same block)
+    if (c0.op == @intFromEnum(Op.add_i32) or c0.op == @intFromEnum(Op.sub_i32)) {
+        const is_sub = (c0.op == @intFromEnum(Op.sub_i32));
+        const has_u32_wrap = (!is_sub and c1.op == @intFromEnum(Op.int_wrap) and c1.imm32 == -32 and c1.a == c0.dst and !is_target[pc + 1]);
+        var found_const = false;
+        var step_val: i16 = 0;
+        var idx_r: u16 = 0;
+        const candidates = [2]struct { creg: u16, ireg: u16 }{
+            .{ .creg = c0.b, .ireg = c0.a },
+            .{ .creg = c0.a, .ireg = c0.b },
+        };
+        const max_cand: usize = if (is_sub) 1 else 2;
+        for (candidates[0..max_cand]) |cand| {
+            if (cand.creg == cand.ireg) continue;
+            var back: usize = 0;
+            var cur = pc;
+            while (cur > 0 and back < 8) : (back += 1) {
+                if (is_target[cur]) break;
+                cur -= 1;
+                const prev = ops[cur];
+                if (prev.op == @intFromEnum(Op.br) or prev.op == @intFromEnum(Op.cond_br)) break;
+                if (opKillsRegOnNormalFlow(prev, cand.creg)) {
+                    if (has_u32_wrap and prev.op == @intFromEnum(Op.const_u32)) {
+                        const uv: u32 = @bitCast(prev.imm32);
+                        if (uv <= 32767) {
+                            found_const = true;
+                            step_val = @intCast(prev.imm32);
+                            idx_r = cand.ireg;
+                        }
+                    } else if (!has_u32_wrap and prev.op == @intFromEnum(Op.const_i32)) {
+                        if (is_sub) {
+                            if (prev.imm32 >= -32767 and prev.imm32 <= 32768) {
+                                found_const = true;
+                                step_val = @intCast(-@as(i64, prev.imm32));
+                                idx_r = cand.ireg;
+                            }
+                        } else if (prev.imm32 >= -32768 and prev.imm32 <= 32767) {
+                            found_const = true;
+                            step_val = @intCast(prev.imm32);
+                            idx_r = cand.ireg;
+                        }
+                    }
+                    break;
+                }
+            }
+            if (found_const) break;
+        }
+        if (found_const) {
+            if (has_u32_wrap and c1.dst == idx_r) {
+                var out_cse_u = IncMatch{
+                    .idx_reg = idx_r,
+                    .step_i16 = step_val,
+                    .is_u32 = true,
+                    .len = 2,
+                    .dead_count = 0,
+                    .dead_regs = [_]u16{0} ** 4,
+                };
+                if (c0.dst != idx_r) {
+                    out_cse_u.dead_regs[0] = c0.dst;
+                    out_cse_u.dead_count = 1;
+                }
+                return out_cse_u;
+            }
+            if (!has_u32_wrap and c0.dst == idx_r) {
+                return IncMatch{
+                    .idx_reg = idx_r,
+                    .step_i16 = step_val,
+                    .is_u32 = false,
+                    .len = 1,
+                    .dead_count = 0,
+                    .dead_regs = [_]u16{0} ** 4,
+                };
+            }
+        }
+    }
 
     // Idiomatic u32 loop step: `const_u32 tmp, step; add_i32 sum, idx, tmp; int_wrap idx, sum, -32`
     if (c0.op == @intFromEnum(Op.const_u32) and c1.op == @intFromEnum(Op.add_i32) and pc + 3 <= ops.len) {
@@ -341,6 +421,27 @@ fn maybeCoalesceTrailingWrapU32(
     if (!res_dead) return null;
     if (tmp_reg_opt) |tmp| {
         const tmp_dead = (res_reg == tmp) or (w.dst == tmp) or try isRegDeadAfter(allocator, ops, handlers, wrap_pc + 1, tmp);
+        if (!tmp_dead) return null;
+    }
+    return w.dst;
+}
+
+fn maybeCoalesceTrailingCheckedU32(
+    allocator: std.mem.Allocator,
+    ops: []const DecodedOp,
+    handlers: []const ExceptionHandler,
+    is_target: []const bool,
+    conv_pc: usize,
+    res_reg: u16,
+    tmp_reg_opt: ?u16,
+) VerifyError!?u16 {
+    if (conv_pc >= ops.len or is_target[conv_pc]) return null;
+    const w = ops[conv_pc];
+    if (w.op != @intFromEnum(Op.conv_scalar) or w.imm32 != @intFromEnum(bc.ConvCode.checked_to_u32) or w.a != res_reg) return null;
+    const res_dead = (w.dst == res_reg) or try isRegDeadAfter(allocator, ops, handlers, conv_pc + 1, res_reg);
+    if (!res_dead) return null;
+    if (tmp_reg_opt) |tmp| {
+        const tmp_dead = (res_reg == tmp) or (w.dst == tmp) or try isRegDeadAfter(allocator, ops, handlers, conv_pc + 1, tmp);
         if (!tmp_dead) return null;
     }
     return w.dst;
@@ -743,15 +844,30 @@ pub fn fuseFunctionStream(
         }
 
         // ----------------------------------------------------------------
-        // Pattern 3A: `(const_null | const_i32(i16)) + strict_eq + [bool_not +] cond_br`
+        // Pattern 3A: `(const_null | const_i32(i16) | const_u32(u16) [+ int_wrap(-8|-16|-32)]) + strict_eq + [bool_not +] cond_br`
         // ----------------------------------------------------------------
         const is_cnull = (c0.op == @intFromEnum(Op.const_null));
         const is_ci16 = (c0.op == @intFromEnum(Op.const_i32) and c0.imm32 >= -32768 and c0.imm32 <= 32767);
-        if ((is_cnull or is_ci16) and pc + 3 <= n and !is_target[pc + 1]) {
-            const c1 = unfused[pc + 1];
+        const is_cu16 = (c0.op == @intFromEnum(Op.const_u32) and @as(u32, @bitCast(c0.imm32)) <= 65535);
+        if ((is_cnull or is_ci16 or is_cu16) and pc + 3 <= n and !is_target[pc + 1]) {
+            var has_uwrap = false;
+            var const_out_reg = c0.dst;
+            var eff_u16: u16 = if (is_cu16) @intCast(@as(u32, @bitCast(c0.imm32))) else 0;
+            var is_eff_u32 = is_cu16;
+            if ((is_ci16 or is_cu16) and pc + 4 <= n and unfused[pc + 1].op == @intFromEnum(Op.int_wrap) and
+                unfused[pc + 1].a == c0.dst and !is_target[pc + 2])
+            {
+                const wi = unfused[pc + 1].imm32;
+                const rawu: u32 = @bitCast(c0.imm32);
+                if (wi == -8) { has_uwrap = true; is_eff_u32 = true; eff_u16 = @as(u8, @truncate(rawu)); const_out_reg = unfused[pc + 1].dst; }
+                else if (wi == -16) { has_uwrap = true; is_eff_u32 = true; eff_u16 = @as(u16, @truncate(rawu)); const_out_reg = unfused[pc + 1].dst; }
+                else if (wi == -32 and rawu <= 65535) { has_uwrap = true; is_eff_u32 = true; eff_u16 = @intCast(rawu); const_out_reg = unfused[pc + 1].dst; }
+            }
+            const eq_off: usize = if (has_uwrap) 2 else 1;
+            const c1 = unfused[pc + eq_off];
             if (c1.op == @intFromEnum(Op.strict_eq)) {
-                const rhs_c = (c1.b == c0.dst and c1.a != c0.dst);
-                const lhs_c = (c1.a == c0.dst and c1.b != c0.dst);
+                const rhs_c = (c1.b == const_out_reg and c1.a != const_out_reg and (!has_uwrap or c1.a != c0.dst));
+                const lhs_c = (c1.a == const_out_reg and c1.b != const_out_reg and (!has_uwrap or c1.b != c0.dst));
                 if (rhs_c or lhs_c) {
                     const val_reg = if (rhs_c) c1.a else c1.b;
                     const is_ne = (c1.imm32 != 0);
@@ -761,44 +877,45 @@ pub fn fuseFunctionStream(
                     var consumed_eq: usize = 0;
                     var not_reg_eq: u16 = 0xFFFF;
 
-                    const c2 = unfused[pc + 2];
-                    if (pc + 4 <= n and c2.op == @intFromEnum(Op.bool_not) and c2.a == c1.dst and unfused[pc + 3].op == @intFromEnum(Op.cond_br) and unfused[pc + 3].a == c2.dst) {
-                        if (is_target[pc + 2] or is_target[pc + 3]) {
+                    const c2 = unfused[pc + eq_off + 1];
+                    if (pc + eq_off + 3 <= n and c2.op == @intFromEnum(Op.bool_not) and c2.a == c1.dst and unfused[pc + eq_off + 2].op == @intFromEnum(Op.cond_br) and unfused[pc + eq_off + 2].a == c2.dst) {
+                        if (is_target[pc + eq_off + 1] or is_target[pc + eq_off + 2]) {
                             skipped_by_target += 1;
                         } else {
                             matched_eq_br = true;
                             take_if_ne = !is_ne;
-                            tgt_pc = @intCast(unfused[pc + 3].imm32);
-                            consumed_eq = 4;
+                            tgt_pc = @intCast(unfused[pc + eq_off + 2].imm32);
+                            consumed_eq = eq_off + 3;
                             not_reg_eq = c2.dst;
                         }
                     } else if (c2.op == @intFromEnum(Op.cond_br) and c2.a == c1.dst) {
-                        if (is_target[pc + 2]) {
+                        if (is_target[pc + eq_off + 1]) {
                             skipped_by_target += 1;
                         } else {
                             matched_eq_br = true;
                             take_if_ne = is_ne;
                             tgt_pc = @intCast(c2.imm32);
-                            consumed_eq = 3;
+                            consumed_eq = eq_off + 2;
                         }
                     }
 
                     if (matched_eq_br) {
                         const end_eq = pc + consumed_eq;
                         const c0_dead = try isRegDeadAtBoth(allocator, unfused, handlers, end_eq, tgt_pc, c0.dst);
-                        const c1_dead = if (c1.dst == c0.dst) c0_dead else try isRegDeadAtBoth(allocator, unfused, handlers, end_eq, tgt_pc, c1.dst);
+                        const cw_dead = if (!has_uwrap or const_out_reg == c0.dst) c0_dead else try isRegDeadAtBoth(allocator, unfused, handlers, end_eq, tgt_pc, const_out_reg);
+                        const c1_dead = if (c1.dst == const_out_reg) cw_dead else try isRegDeadAtBoth(allocator, unfused, handlers, end_eq, tgt_pc, c1.dst);
                         const not_dead_eq = if (not_reg_eq == 0xFFFF)
                             true
-                        else if (not_reg_eq == c0.dst)
-                            c0_dead
+                        else if (not_reg_eq == const_out_reg)
+                            cw_dead
                         else if (not_reg_eq == c1.dst)
                             c1_dead
                         else
                             try isRegDeadAtBoth(allocator, unfused, handlers, end_eq, tgt_pc, not_reg_eq);
 
-                        if (c0_dead and c1_dead and not_dead_eq) {
-                            const imm16: u16 = if (is_cnull) 0 else @bitCast(@as(i16, @intCast(c0.imm32)));
-                            const extra_eq: u32 = (if (is_cnull) @as(u32, 1) else 0) | (if (take_if_ne) @as(u32, 2) else 0);
+                        if (c0_dead and cw_dead and c1_dead and not_dead_eq) {
+                            const imm16: u16 = if (is_cnull) 0 else if (is_eff_u32) eff_u16 else @bitCast(@as(i16, @intCast(c0.imm32)));
+                            const extra_eq: u32 = (if (is_cnull) @as(u32, 1) else 0) | (if (take_if_ne) @as(u32, 2) else 0) | (if (!is_cnull and is_eff_u32) @as(u32, 4) else 0);
                             fused_list.append(allocator, .{
                                 .op = @intFromEnum(Op.super_br_if_eq_imm),
                                 .phys_cost = @intCast(consumed_eq),
@@ -1137,6 +1254,29 @@ pub fn fuseFunctionStream(
                         continue;
                     }
                 }
+            } else if (c1.op == @intFromEnum(Op.scratch_span_get) and c1.b == c0.dst and c1.a != c0.dst and !is_target[pc + 1]) {
+                const tmp_dead = (c1.dst == c0.dst) or try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst);
+                if (tmp_dead) {
+                    fused_list.append(allocator, .{
+                        .op = @intFromEnum(Op.scratch_span_get),
+                        .phys_cost = 2,
+                        .dst = c1.dst,
+                        .a = c1.a,
+                        .b = 0,
+                        .imm32 = c0.imm32,
+                        .extra = SCRATCH_GET_EXTRA_CONST_IDX,
+                    }) catch return error.OutOfMemory;
+                    meta_list.append(allocator, .{
+                        .orig_pc = @intCast(pc),
+                        .trap_phys_cost = 0,
+                        .sub_op_count = 2,
+                    }) catch return error.OutOfMemory;
+                    orig_to_fused[pc] = f_idx;
+                    orig_to_fused[pc + 1] = f_idx;
+                    hist.span_get_const += 1;
+                    pc += 2;
+                    continue;
+                }
             }
         }
 
@@ -1148,7 +1288,60 @@ pub fn fuseFunctionStream(
             if (c1w.op == @intFromEnum(Op.int_wrap) and c1w.a == c0.dst and !is_target[pc + 1]) {
                 const w_imm = c1w.imm32;
                 if (w_imm == -8 or w_imm == -16 or w_imm == -32 or w_imm == 8 or w_imm == 16 or w_imm == 32) {
+                    const raw_u32_pre: u32 = @bitCast(c0.imm32);
+                    const wrapped_imm_pre: i32 = switch (w_imm) {
+                        -8 => @intCast(@as(u8, @truncate(raw_u32_pre))),
+                        -16 => @intCast(@as(u16, @truncate(raw_u32_pre))),
+                        -32 => @bitCast(raw_u32_pre),
+                        8 => @as(i32, @as(i8, @bitCast(@as(u8, @truncate(raw_u32_pre))))),
+                        16 => @as(i32, @as(i16, @bitCast(@as(u16, @truncate(raw_u32_pre))))),
+                        else => @bitCast(raw_u32_pre),
+                    };
                     const tmp_dead = (c1w.dst == c0.dst) or try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst);
+                    if (!tmp_dead and c1w.dst != c0.dst and pc + 3 <= n and !is_target[pc + 2]) {
+                        const c2s = unfused[pc + 2];
+                        if (c2s.op == @intFromEnum(Op.scratch_span_set) and
+                            c2s.dst == c1w.dst and c2s.a != c1w.dst and c2s.b != c1w.dst)
+                        {
+                            if (try isRegDeadAfter(allocator, unfused, handlers, pc + 3, c1w.dst)) {
+                                fused_list.append(allocator, .{
+                                    .op = c0.op,
+                                    .phys_cost = 1,
+                                    .dst = c0.dst,
+                                    .a = c0.a,
+                                    .b = c0.b,
+                                    .imm32 = c0.imm32,
+                                    .extra = 0,
+                                }) catch return error.OutOfMemory;
+                                meta_list.append(allocator, .{
+                                    .orig_pc = @intCast(pc),
+                                    .trap_phys_cost = 0,
+                                    .sub_op_count = 1,
+                                }) catch return error.OutOfMemory;
+                                orig_to_fused[pc] = f_idx;
+                                const f_idx2: u32 = @intCast(fused_list.items.len);
+                                fused_list.append(allocator, .{
+                                    .op = @intFromEnum(Op.scratch_span_set),
+                                    .phys_cost = 2,
+                                    .dst = c1w.dst,
+                                    .a = c2s.a,
+                                    .b = c2s.b,
+                                    .imm32 = wrapped_imm_pre,
+                                    .extra = SCRATCH_SET_EXTRA_IMM_INT,
+                                }) catch return error.OutOfMemory;
+                                meta_list.append(allocator, .{
+                                    .orig_pc = @intCast(pc + 1),
+                                    .trap_phys_cost = 0,
+                                    .sub_op_count = 2,
+                                }) catch return error.OutOfMemory;
+                                orig_to_fused[pc + 1] = f_idx2;
+                                orig_to_fused[pc + 2] = f_idx2;
+                                hist.add_i32_imm += 1;
+                                pc += 3;
+                                continue;
+                            }
+                        }
+                    }
                     if (tmp_dead) {
                         const raw_u32: u32 = @bitCast(c0.imm32);
                         const wrapped_imm: i32 = switch (w_imm) {
@@ -1159,6 +1352,36 @@ pub fn fuseFunctionStream(
                             16 => @as(i32, @as(i16, @bitCast(@as(u16, @truncate(raw_u32))))),
                             else => @bitCast(raw_u32),
                         };
+                        if (pc + 3 <= n and !is_target[pc + 2]) {
+                            const c2s = unfused[pc + 2];
+                            if (c2s.op == @intFromEnum(Op.scratch_span_set) and
+                                c2s.dst == c1w.dst and c2s.a != c1w.dst and c2s.b != c1w.dst and
+                                c2s.a != c0.dst and c2s.b != c0.dst)
+                            {
+                                if (try isRegDeadAfter(allocator, unfused, handlers, pc + 3, c1w.dst)) {
+                                    fused_list.append(allocator, .{
+                                        .op = @intFromEnum(Op.scratch_span_set),
+                                        .phys_cost = 3,
+                                        .dst = c1w.dst,
+                                        .a = c2s.a,
+                                        .b = c2s.b,
+                                        .imm32 = wrapped_imm,
+                                        .extra = SCRATCH_SET_EXTRA_IMM_INT,
+                                    }) catch return error.OutOfMemory;
+                                    meta_list.append(allocator, .{
+                                        .orig_pc = @intCast(pc),
+                                        .trap_phys_cost = 0,
+                                        .sub_op_count = 3,
+                                    }) catch return error.OutOfMemory;
+                                    orig_to_fused[pc] = f_idx;
+                                    orig_to_fused[pc + 1] = f_idx;
+                                    orig_to_fused[pc + 2] = f_idx;
+                                    hist.add_i32_imm += 1;
+                                    pc += 3;
+                                    continue;
+                                }
+                            }
+                        }
                         fused_list.append(allocator, .{
                             .op = if (w_imm < 0) @intFromEnum(Op.const_u32) else @intFromEnum(Op.const_i32),
                             .phys_cost = 2,
@@ -1197,16 +1420,21 @@ pub fn fuseFunctionStream(
                     } else {
                         const other_reg = if (rhs_match) c1.a else c1.b;
                         const wrap_u32_dst = try maybeCoalesceTrailingWrapU32(allocator, unfused, handlers, is_target, pc + 2, c1.dst, c0.dst);
-                        const mov_dst_opt = if (wrap_u32_dst == null)
+                        const chk_u32_dst = if (wrap_u32_dst == null)
+                            try maybeCoalesceTrailingCheckedU32(allocator, unfused, handlers, is_target, pc + 2, c1.dst, c0.dst)
+                        else
+                            null;
+                        const mov_dst_opt = if (wrap_u32_dst == null and chk_u32_dst == null)
                             try maybeCoalesceTrailingMov(allocator, unfused, handlers, is_target, pc + 2, c1.dst, c0.dst)
                         else
                             null;
                         const tmp_dead_2 = (c1.dst == c0.dst) or try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst);
-                        if (wrap_u32_dst != null or mov_dst_opt != null or tmp_dead_2) {
+                        if (wrap_u32_dst != null or chk_u32_dst != null or mov_dst_opt != null or tmp_dead_2) {
                             const is_u32_out = (wrap_u32_dst != null);
-                            const consumed: usize = if (is_u32_out or mov_dst_opt != null) 3 else 2;
-                            const final_dst = wrap_u32_dst orelse (mov_dst_opt orelse c1.dst);
-                            const u32_flag: u32 = if (is_u32_out) SUPER_ARITH_EXTRA_U32_OUT else 0;
+                            const is_chk_u32_out = (chk_u32_dst != null);
+                            const consumed: usize = if (is_u32_out or is_chk_u32_out or mov_dst_opt != null) 3 else 2;
+                            const final_dst = wrap_u32_dst orelse (chk_u32_dst orelse (mov_dst_opt orelse c1.dst));
+                            const u32_flag: u32 = if (is_u32_out) SUPER_ARITH_EXTRA_U32_OUT else if (is_chk_u32_out) SUPER_ARITH_EXTRA_CHECKED_U32_OUT else 0;
                             if (c1.op == @intFromEnum(Op.add_i32)) {
                                 fused_list.append(allocator, .{
                                     .op = @intFromEnum(Op.super_add_i32_imm),
@@ -1309,15 +1537,18 @@ pub fn fuseFunctionStream(
             const can_wrap_u32 = (ak == .add_i32 or ak == .sub_i32 or ak == .mul_i32);
             if (pc + 2 <= n and unfused[pc + 1].a == c0.dst and
                 (unfused[pc + 1].op == @intFromEnum(Op.mov) or
-                    (can_wrap_u32 and unfused[pc + 1].op == @intFromEnum(Op.int_wrap) and unfused[pc + 1].imm32 == -32)))
+                    (can_wrap_u32 and unfused[pc + 1].op == @intFromEnum(Op.int_wrap) and unfused[pc + 1].imm32 == -32) or
+                    (can_wrap_u32 and unfused[pc + 1].op == @intFromEnum(Op.conv_scalar) and unfused[pc + 1].imm32 == @intFromEnum(bc.ConvCode.checked_to_u32))))
             {
                 if (is_target[pc + 1]) {
                     skipped_by_target += 1;
                 } else {
                     const c1 = unfused[pc + 1];
                     const is_u32_wrap = (c1.op == @intFromEnum(Op.int_wrap));
+                    const is_u32_chk = (c1.op == @intFromEnum(Op.conv_scalar));
                     const tmp_dead = (c1.dst == c0.dst) or try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst);
                     if (tmp_dead) {
+                        const u32_extra: u32 = if (is_u32_wrap) SUPER_ARITH_EXTRA_U32_OUT else if (is_u32_chk) SUPER_ARITH_EXTRA_CHECKED_U32_OUT else 0;
                         fused_list.append(allocator, .{
                             .op = @intFromEnum(Op.super_local_arith_mov),
                             .phys_cost = 2,
@@ -1325,7 +1556,7 @@ pub fn fuseFunctionStream(
                             .a = c0.a,
                             .b = c0.b,
                             .imm32 = 0,
-                            .extra = @as(u32, @intFromEnum(ak)) | (if (is_u32_wrap) SUPER_ARITH_EXTRA_U32_OUT else 0),
+                            .extra = @as(u32, @intFromEnum(ak)) | u32_extra,
                         }) catch return error.OutOfMemory;
                         meta_list.append(allocator, .{
                             .orig_pc = @intCast(pc),
@@ -1375,7 +1606,7 @@ pub fn fuseFunctionStream(
                 }
             }
         }
-        if (c0.op == @intFromEnum(Op.scratch_span_get) and pc + 2 <= n) {
+        if (c0.op == @intFromEnum(Op.mov) and pc + 2 <= n) {
             const c1s = unfused[pc + 1];
             if (c1s.op == @intFromEnum(Op.scratch_span_set) and
                 c1s.dst == c0.dst and c1s.a != c0.dst and c1s.b != c0.dst and
@@ -1388,8 +1619,153 @@ pub fn fuseFunctionStream(
                         .dst = c0.a,
                         .a = c1s.a,
                         .b = c1s.b,
-                        .imm32 = @intCast(c0.b),
-                        .extra = SCRATCH_SET_EXTRA_COPY_SPAN,
+                        .imm32 = 0,
+                        .extra = 0,
+                    }) catch return error.OutOfMemory;
+                    meta_list.append(allocator, .{
+                        .orig_pc = @intCast(pc),
+                        .trap_phys_cost = 1,
+                        .sub_op_count = 2,
+                    }) catch return error.OutOfMemory;
+                    orig_to_fused[pc] = f_idx;
+                    orig_to_fused[pc + 1] = f_idx;
+                    hist.local_arith_mov += 1;
+                    pc += 2;
+                    continue;
+                }
+            }
+        }
+        // 2/3/4-op `[conv_scalar(checked_to_u32)] + [conv_scalar(checked_to_u32)] + scratch_span_get + scratch_span_set`
+        {
+            var conv_cnt: usize = 0;
+            var cu0: u16 = 0xFFFF;
+            var s0: u16 = 0xFFFF;
+            var cu1: u16 = 0xFFFF;
+            var s1: u16 = 0xFFFF;
+            if (c0.op == @intFromEnum(Op.conv_scalar) and c0.imm32 == @intFromEnum(bc.ConvCode.checked_to_u32)) {
+                conv_cnt = 1;
+                cu0 = c0.dst;
+                s0 = c0.a;
+                if (pc + 1 < n and !is_target[pc + 1]) {
+                    const c1c = unfused[pc + 1];
+                    if (c1c.op == @intFromEnum(Op.conv_scalar) and c1c.imm32 == @intFromEnum(bc.ConvCode.checked_to_u32) and
+                        c1c.dst != cu0 and c1c.a != cu0)
+                    {
+                        conv_cnt = 2;
+                        cu1 = c1c.dst;
+                        s1 = c1c.a;
+                    }
+                }
+            }
+            var try_c: usize = conv_cnt;
+            var fused_copy = false;
+            while (true) {
+                const g_pc = pc + try_c;
+                if (g_pc + 2 <= n and !anyTargetInRange(is_target, pc + 1, g_pc + 2)) {
+                    const cg = unfused[g_pc];
+                    const cs = unfused[g_pc + 1];
+                    if (cg.op == @intFromEnum(Op.scratch_span_get) and cs.op == @intFromEnum(Op.scratch_span_set) and
+                        cs.dst == cg.dst and cs.a != cg.dst and cs.b != cg.dst)
+                    {
+                        var used0 = false;
+                        var used1 = false;
+                        var src_idx_reg = cg.b;
+                        if (try_c >= 2 and cg.b == cu1) {
+                            src_idx_reg = s1;
+                            used1 = true;
+                        } else if (try_c >= 1 and cg.b == cu0) {
+                            src_idx_reg = s0;
+                            used0 = true;
+                        }
+                        var dst_idx_reg = cs.b;
+                        if (try_c >= 2 and cs.b == cu1) {
+                            dst_idx_reg = s1;
+                            used1 = true;
+                        } else if (try_c >= 1 and cs.b == cu0) {
+                            dst_idx_reg = s0;
+                            used0 = true;
+                        }
+                        const spans_clean =
+                            (try_c < 1 or (cg.a != cu0 and cs.a != cu0)) and
+                            (try_c < 2 or (cg.a != cu1 and cs.a != cu1));
+                        const all_convs_used = (try_c < 1 or used0) and (try_c < 2 or used1);
+                        if (spans_clean and all_convs_used) {
+                            const end_copy = g_pc + 2;
+                            var dead_ok = try isRegDeadAfter(allocator, unfused, handlers, end_copy, cg.dst);
+                            if (dead_ok and try_c >= 1 and cu0 != cg.dst) {
+                                dead_ok = try isRegDeadAfter(allocator, unfused, handlers, end_copy, cu0);
+                            }
+                            if (dead_ok and try_c >= 2 and cu1 != cg.dst) {
+                                dead_ok = try isRegDeadAfter(allocator, unfused, handlers, end_copy, cu1);
+                            }
+                            if (dead_ok) {
+                                const consumed_cp = try_c + 2;
+                                fused_list.append(allocator, .{
+                                    .op = @intFromEnum(Op.scratch_span_set),
+                                    .phys_cost = @intCast(consumed_cp),
+                                    .dst = cg.a,
+                                    .a = cs.a,
+                                    .b = dst_idx_reg,
+                                    .imm32 = @intCast(src_idx_reg),
+                                    .extra = SCRATCH_SET_EXTRA_COPY_SPAN,
+                                }) catch return error.OutOfMemory;
+                                meta_list.append(allocator, .{
+                                    .orig_pc = @intCast(pc),
+                                    .trap_phys_cost = 0,
+                                    .sub_op_count = @intCast(consumed_cp),
+                                }) catch return error.OutOfMemory;
+                                for (0..consumed_cp) |j| orig_to_fused[pc + j] = f_idx;
+                                hist.span_get_const += 1;
+                                pc += consumed_cp;
+                                fused_copy = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (try_c == 0) break;
+                try_c -= 1;
+            }
+            if (fused_copy) continue;
+        }
+        // 2-op `conv_scalar(checked_to_u32) u0, s0 + (scratch_span_get | scratch_span_set)`
+        if (c0.op == @intFromEnum(Op.conv_scalar) and c0.imm32 == @intFromEnum(bc.ConvCode.checked_to_u32) and
+            pc + 2 <= n and !is_target[pc + 1])
+        {
+            const c1x = unfused[pc + 1];
+            if (c1x.op == @intFromEnum(Op.scratch_span_get) and c1x.b == c0.dst and c1x.a != c0.dst) {
+                const u_dead = (c1x.dst == c0.dst) or try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst);
+                if (u_dead) {
+                    fused_list.append(allocator, .{
+                        .op = @intFromEnum(Op.scratch_span_get),
+                        .phys_cost = 2,
+                        .dst = c1x.dst,
+                        .a = c1x.a,
+                        .b = c0.a,
+                        .imm32 = 0,
+                        .extra = SCRATCH_GET_EXTRA_FUSED_IDX,
+                    }) catch return error.OutOfMemory;
+                    meta_list.append(allocator, .{
+                        .orig_pc = @intCast(pc),
+                        .trap_phys_cost = 0,
+                        .sub_op_count = 2,
+                    }) catch return error.OutOfMemory;
+                    orig_to_fused[pc] = f_idx;
+                    orig_to_fused[pc + 1] = f_idx;
+                    hist.span_get_const += 1;
+                    pc += 2;
+                    continue;
+                }
+            } else if (c1x.op == @intFromEnum(Op.scratch_span_set) and c1x.b == c0.dst and c1x.a != c0.dst and c1x.dst != c0.dst) {
+                if (try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst)) {
+                    fused_list.append(allocator, .{
+                        .op = @intFromEnum(Op.scratch_span_set),
+                        .phys_cost = 2,
+                        .dst = c1x.dst,
+                        .a = c1x.a,
+                        .b = c0.a,
+                        .imm32 = 0,
+                        .extra = SCRATCH_SET_EXTRA_FUSED_IDX,
                     }) catch return error.OutOfMemory;
                     meta_list.append(allocator, .{
                         .orig_pc = @intCast(pc),

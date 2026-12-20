@@ -279,18 +279,21 @@ size_t estimateFullExpandExtraInsts(const llvm::Function &f) {
       if (cn == "tsfg_rt_alloc_obj" || cn == "tsfg_rt_alloc_array" ||
           cn == "tsfg_rt_alloc_packed_array" || cn == "tsfg_rt_array_push") {
         extra += 45;
+      } else if (cn == "__tsfg_rt_alloc_compact_obj") {
+        extra += 26;
       } else if (cn == "tsfg_rt_array_get" || cn == "tsfg_rt_array_set") {
         extra += 38;
       } else if (cn.starts_with("tsfg_rt_map_") || cn.starts_with("tsfg_rt_set_")) {
         extra += 28;
-      } else if (cn == "tsfg_rt_obj_set_ref") {
-        extra += 16;
+      } else if (cn == "tsfg_rt_obj_set_ref" || cn == "__tsfg_rt_obj_set_ref_gc112" ||
+                 cn == "__tsfg_rt_obj_set_ref_compact16" || cn == "__tsfg_rt_obj_set_ref_direct") {
+        extra += 12;
       } else if (cn == "tsfg_rt_fuel_step" || cn == "tsfg_rt_push_shadow_frame" ||
                  cn == "tsfg_rt_pop_shadow_frame" || cn == "tsfg_rt_obj_get_scalar" ||
                  cn == "tsfg_rt_obj_get_ref" || cn == "tsfg_rt_obj_set_scalar" ||
                  cn == "tsfg_rt_obj_type_id" || cn == "tsfg_rt_array_len" ||
-                 cn.starts_with("tsfg_rt_string_view_")) {
-        extra += 8;
+                 cn.starts_with("__tsfg_rt_obj_") || cn.starts_with("tsfg_rt_string_view_")) {
+        extra += 6;
       }
     }
   }
@@ -309,11 +312,13 @@ size_t estimateNetInlineExtraInsts(const llvm::Function &f) {
       if (cn == "tsfg_rt_alloc_obj" || cn == "tsfg_rt_alloc_array" ||
           cn == "tsfg_rt_alloc_packed_array" || cn == "tsfg_rt_array_push") {
         extra += 32;
+      } else if (cn == "__tsfg_rt_alloc_compact_obj") {
+        extra += 18;
       } else if (cn == "tsfg_rt_array_get" || cn == "tsfg_rt_array_set") {
         extra += 28;
       } else if (cn.starts_with("tsfg_rt_map_") || cn.starts_with("tsfg_rt_set_")) {
         extra += 20;
-      } else if (cn == "tsfg_rt_obj_set_ref") {
+      } else if (cn == "tsfg_rt_obj_set_ref" || cn == "__tsfg_rt_obj_set_ref_gc112") {
         extra += 8;
       }
     }

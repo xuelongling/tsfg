@@ -26,6 +26,7 @@ const ArithKind = super_mod.ArithKind;
 
 // Internal Specialized Static-Scalar Opcodes (fused_stream only; NEVER serialized on disk).
 pub const OP_SUPER_FOR_INC_IMM_BACKEDGE_SS: u8 = 8;
+pub const CONV_EXTRA_STATIC_I32_TO_U32: u32 = 2;
 pub const OP_SUPER_ARITH2_SS: u8 = 197;
 pub const OP_CONST_I32_SS: u8 = 213;
 pub const OP_CONST_U32_SS: u8 = 214;
@@ -1511,11 +1512,11 @@ pub fn specializeFusedStream(
             .shr_i32 => if (isStaticTag(info, ins.dst, .i32)) { ins.op = OP_SHR_I32_SS; },
             .ushr_i32 => if (isStaticTag(info, ins.dst, .i32)) { ins.op = OP_USHR_I32_SS; },
             .super_add_i32_imm, .super_inc_local_i32 => {
-                const exp_t: ValTag = if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) .u32 else .i32;
+                const exp_t: ValTag = if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) .u32 else .i32;
                 if (isStaticTag(info, ins.dst, exp_t)) ins.op = OP_SUPER_ADD_I32_IMM_SS;
             },
             .super_sub_mul_i32_imm => {
-                const exp_t: ValTag = if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) .u32 else .i32;
+                const exp_t: ValTag = if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) .u32 else .i32;
                 if (isStaticTag(info, ins.dst, exp_t)) ins.op = OP_SUPER_SUB_MUL_I32_IMM_SS;
             },
             .super_arith2 => {
@@ -1531,7 +1532,7 @@ pub fn specializeFusedStream(
             },
             .super_local_arith_mov => {
                 const ak: ArithKind = @enumFromInt(@as(u8, @truncate(ins.extra)));
-                const exp_int: ValTag = if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) .u32 else .i32;
+                const exp_int: ValTag = if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) .u32 else .i32;
                 const ok = switch (ak) {
                     .add_i32, .sub_i32, .mul_i32 => isStaticTag(info, ins.dst, exp_int),
                     .add_f32, .sub_f32, .mul_f32 => isStaticTag(info, ins.dst, .f32),
@@ -1564,7 +1565,7 @@ pub fn specializeFusedStream(
             },
             .scratch_span_get => {
                 if (ins.dst < info.entry_tags.len and info.is_static_scalar.isSet(ins.dst)) {
-                    ins.extra = SCRATCH_GET_EXTRA_STATIC_DST;
+                    ins.extra |= SCRATCH_GET_EXTRA_STATIC_DST;
                 }
             },
             .new_obj => {
@@ -1578,6 +1579,15 @@ pub fn specializeFusedStream(
                     } else {
                         ins.extra = NEW_OBJ_EXTRA_CLASS;
                     }
+                }
+            },
+            .conv_scalar => {
+                if (ins.imm32 == @intFromEnum(bc.ConvCode.checked_to_u32) and
+                    isStaticTag(info, ins.dst, .u32) and isStaticTag(info, ins.a, .i32))
+                {
+                    ins.extra = CONV_EXTRA_STATIC_I32_TO_U32;
+                } else if (ins.dst < info.entry_tags.len and info.is_static_scalar.isSet(ins.dst)) {
+                    ins.extra = MACRO_EXTRA_STATIC_DST;
                 }
             },
             .vec_op, .vec_field_get => {

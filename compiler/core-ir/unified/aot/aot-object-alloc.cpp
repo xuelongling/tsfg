@@ -143,6 +143,7 @@ namespace aot {
 namespace {
 
 constexpr uint64_t kValueBoxTypeIdFlag = (1ULL << 63);
+constexpr uint64_t kCompact16TypeIdFlag = (1ULL << 62);
 
 bool isValueBoxTypeDecl(const HirTypeDecl *td, bool defaultValueBoxWhenMissing) {
   if (!td) return defaultValueBoxWhenMissing;
@@ -188,10 +189,14 @@ BoxedVal FnLowerer::lowerObjectLitExpr(const HirExpr *e) {
     }
   }
   const uint32_t nEdges = mb.isPureScalarZeroEdgesType(td) ? 0u : nFields;
+  const bool useC16 = (mb.allObjectsCompact16 || (td && mb.isCompact16Type(td->id))) &&
+                      (1u + 2u * nFields <= 250u) && (nEdges <= 250u) && (rawTid <= 0x7FFFFFFFULL);
+  const uint64_t effTid = useC16 ? (taggedTid | kCompact16TypeIdFlag) : taggedTid;
+  const char *allocSym = useC16 ? "__tsfg_rt_alloc_compact_obj" : "tsfg_rt_alloc_obj";
   LocalSlot objSlot;
   {
-    auto p0 = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
-                         {engArg, mb.cI64(static_cast<int64_t>(taggedTid)),
+    auto p0 = mb.callRet(allocSym, mb.ptrTy,
+                         {engArg, mb.cI64(static_cast<int64_t>(effTid)),
                           mb.cI32(1 + 2 * nFields), mb.cI32(nEdges)});
     objSlot = rootVal({mb.cI16(TAG_REF), mb.ptrToPay(p0)}, e->type);
   }
@@ -332,8 +337,12 @@ BoxedVal FnLowerer::lowerNewExpr(const HirExpr *e) {
     }
   }
 
-  auto p = mb.callRet("tsfg_rt_alloc_obj", mb.ptrTy,
-                      {engArg, mb.cI64(static_cast<int64_t>(taggedTid)),
+  const bool useC16 = mb.isCompact16Type(typeName) &&
+                      (nScalars <= 250u) && (nEdges <= 250u) && (rawTid <= 0x7FFFFFFFULL);
+  const uint64_t effTid = useC16 ? (taggedTid | kCompact16TypeIdFlag) : taggedTid;
+  const char *allocSym = useC16 ? "__tsfg_rt_alloc_compact_obj" : "tsfg_rt_alloc_obj";
+  auto p = mb.callRet(allocSym, mb.ptrTy,
+                      {engArg, mb.cI64(static_cast<int64_t>(effTid)),
                        mb.cI32(nScalars), mb.cI32(nEdges)});
   BoxedVal obj{mb.cI16(TAG_REF), mb.ptrToPay(p)};
   if (fit == mb.fnIdxById.end()) {

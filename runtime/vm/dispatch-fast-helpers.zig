@@ -284,23 +284,26 @@ inline fn readScratchIdxFast(scalars: [*]u64, tags: [*]ValTag, idx_reg: u16) ?u3
     };
 }
 
-pub inline fn resolveScratchCached(self: *VmInstance, arena: *const rt_mod.values.ValueArena, handle: u64) ?rt_mod.values.ValueArena.FastScratchView {
+pub inline fn resolveScratchFastEpoch(self: *VmInstance, arena: *const rt_mod.values.ValueArena, sc_epoch: u64, handle: u64) ?rt_mod.values.ValueArena.FastScratchView {
     @setRuntimeSafety(false);
     const way: usize = @as(u2, @truncate(handle));
-    const epoch_key: u64 = arena.rewind_epoch ^ @intFromPtr(arena);
     const ce = &self.scratch_cache[way];
-    if (ce.handle == handle and ce.arena_epoch == epoch_key and handle != 0) {
+    if (ce.handle == handle and ce.arena_epoch == sc_epoch and handle != 0) {
         return ce.view;
     }
     const v = arena.resolveScratchFast(handle) orelse return null;
-    ce.* = .{ .handle = handle, .arena_epoch = epoch_key, .view = v };
+    ce.* = .{ .handle = handle, .arena_epoch = sc_epoch, .view = v };
     return v;
 }
 
-pub inline fn execScratchSpanLenFast(self: *VmInstance, arena: *const rt_mod.values.ValueArena, scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, recv_reg: u16, dst: u16) bool {
+pub inline fn resolveScratchCached(self: *VmInstance, arena: *const rt_mod.values.ValueArena, handle: u64) ?rt_mod.values.ValueArena.FastScratchView {
+    return resolveScratchFastEpoch(self, arena, arena.rewind_epoch ^ @intFromPtr(arena), handle);
+}
+
+pub inline fn execScratchSpanLenFast(self: *VmInstance, arena: *const rt_mod.values.ValueArena, sc_epoch: u64, scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, recv_reg: u16, dst: u16) bool {
     @setRuntimeSafety(false);
     if (tags[recv_reg] != .scratch_span) return false;
-    const view = resolveScratchCached(self, arena, scalars[recv_reg]) orelse return false;
+    const view = resolveScratchFastEpoch(self, arena, sc_epoch, scalars[recv_reg]) orelse return false;
     writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .u32, view.len);
     return true;
 }
@@ -313,29 +316,30 @@ inline fn writeScratchElemOut(scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags:
     }
 }
 
-pub inline fn resolveScratchMru(
-    self: *VmInstance,
-    arena: *const rt_mod.values.ValueArena,
-    sc_h: *u64,
-    sc_v: *rt_mod.values.ValueArena.FastScratchView,
-    handle: u64,
-) ?rt_mod.values.ValueArena.FastScratchView {
-    if (handle == sc_h.* and handle != 0) return sc_v.*;
-    const v = resolveScratchCached(self, arena, handle) orelse return null;
-    sc_h.* = handle;
-    sc_v.* = v;
-    return v;
-}
-
-pub inline fn execScratchSpanGetMru(self: *VmInstance, arena: *const rt_mod.values.ValueArena, sc_h: *u64, sc_v: *rt_mod.values.ValueArena.FastScratchView, scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, recv_reg: u16, idx_reg: u16, dst: u16, static_dst: bool) bool {
+pub inline fn execScratchSpanGetEpochFast(self: *VmInstance, arena: *const rt_mod.values.ValueArena, sc_epoch: u64, scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) bool {
     @setRuntimeSafety(false);
+    const recv_reg = ins.a;
+    const dst = ins.dst;
+    const static_dst = (ins.extra & 1) != 0;
+    const const_idx = (ins.extra & super_mod.SCRATCH_GET_EXTRA_CONST_IDX) != 0;
+    const fused_idx = (ins.extra & super_mod.SCRATCH_GET_EXTRA_FUSED_IDX) != 0;
     if (tags[recv_reg] != .scratch_span) return false;
-    const itag = tags[idx_reg];
-    if (itag == .i32 or itag == .u32) {
-        const idx_i = rI32(scalars, idx_reg);
-        if (itag == .i32 and idx_i < 0) return false;
-        const idx: u32 = @bitCast(idx_i);
-        const view = resolveScratchMru(self, arena, sc_h, sc_v, scalars[recv_reg]) orelse return false;
+    var idx: u32 = 0;
+    var have_idx = false;
+    if (const_idx) {
+        idx = @bitCast(ins.imm32);
+        have_idx = true;
+    } else {
+        const itag = tags[ins.b];
+        if (itag == .i32 or itag == .u32) {
+            const idx_i = rI32(scalars, ins.b);
+            if (itag == .i32 and idx_i < 0) return false;
+            idx = @bitCast(idx_i);
+            have_idx = true;
+        }
+    }
+    if (have_idx) {
+        const view = resolveScratchFastEpoch(self, arena, sc_epoch, scalars[recv_reg]) orelse return false;
         if (idx >= view.len) return false;
         const i: usize = idx;
         const values = rt_mod.values;
@@ -370,6 +374,17 @@ pub inline fn execScratchSpanGetMru(self: *VmInstance, arena: *const rt_mod.valu
                 if (static_dst) scalars[dst] = bits else writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .i32, bits);
                 return true;
             },
+            values.SCRATCH_ELEM_U16 => {
+                const bits: u32 = std.mem.readInt(u16, (view.ptr + i * 2)[0..2], .little);
+                if (static_dst) scalars[dst] = bits else writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .u32, bits);
+                return true;
+            },
+            values.SCRATCH_ELEM_I16 => {
+                const raw16 = std.mem.readInt(u16, (view.ptr + i * 2)[0..2], .little);
+                const bits: u32 = @bitCast(@as(i32, @as(i16, @bitCast(raw16))));
+                if (static_dst) scalars[dst] = bits else writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .i32, bits);
+                return true;
+            },
             values.SCRATCH_ELEM_BOOL => {
                 const bits: u64 = if (view.ptr[i] != 0) 1 else 0;
                 if (static_dst) scalars[dst] = bits else writeDyn(scalars, refs, tags, cur_pure, cur_mask, dst, .bool, bits);
@@ -378,10 +393,11 @@ pub inline fn execScratchSpanGetMru(self: *VmInstance, arena: *const rt_mod.valu
             else => {},
         }
     }
-    return execScratchSpanGetCold(self, arena, scalars, refs, tags, cur_pure, cur_mask, recv_reg, idx_reg, dst, static_dst);
+    if (const_idx or fused_idx) return false;
+    return execScratchSpanGetCold(self, arena, scalars, refs, tags, cur_pure, cur_mask, recv_reg, ins.b, dst, static_dst);
 }
 
-pub inline fn execScratchSpanSetMru(self: *VmInstance, arena: *const rt_mod.values.ValueArena, sc_h: *u64, sc_v: *rt_mod.values.ValueArena.FastScratchView, scalars: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
+pub inline fn execScratchSpanSetEpochFast(self: *VmInstance, arena: *const rt_mod.values.ValueArena, sc_epoch: u64, scalars: [*]u64, tags: [*]ValTag, ins: PredecodedInst) bool {
     @setRuntimeSafety(false);
     const values = rt_mod.values;
     if (ins.extra == super_mod.SCRATCH_SET_EXTRA_IMM_INT) {
@@ -391,7 +407,7 @@ pub inline fn execScratchSpanSetMru(self: *VmInstance, arena: *const rt_mod.valu
         const idx_i = rI32(scalars, ins.b);
         if (itag == .i32 and idx_i < 0) return false;
         const idx: u32 = @bitCast(idx_i);
-        const view = resolveScratchMru(self, arena, sc_h, sc_v, scalars[ins.a]) orelse return false;
+        const view = resolveScratchFastEpoch(self, arena, sc_epoch, scalars[ins.a]) orelse return false;
         if (view.is_mut == 0 or idx >= view.len) return false;
         const i: usize = idx;
         const raw32: u32 = @bitCast(ins.imm32);
@@ -414,7 +430,6 @@ pub inline fn execScratchSpanSetMru(self: *VmInstance, arena: *const rt_mod.valu
     if (ins.extra == super_mod.SCRATCH_SET_EXTRA_COPY_SPAN) {
         const src_span_reg = ins.dst;
         const src_idx_reg: u16 = @intCast(ins.imm32);
-        if (tags[src_span_reg] != .scratch_span or tags[ins.a] != .scratch_span) return false;
         const sitag = tags[src_idx_reg];
         const ditag = tags[ins.b];
         if ((sitag != .i32 and sitag != .u32) or (ditag != .i32 and ditag != .u32)) return false;
@@ -423,11 +438,41 @@ pub inline fn execScratchSpanSetMru(self: *VmInstance, arena: *const rt_mod.valu
         if ((sitag == .i32 and sidx_i < 0) or (ditag == .i32 and didx_i < 0)) return false;
         const sidx: u32 = @bitCast(sidx_i);
         const didx: u32 = @bitCast(didx_i);
+        if (src_span_reg == ins.a) {
+            if (tags[ins.a] != .scratch_span) return false;
+            const view = resolveScratchFastEpoch(self, arena, sc_epoch, scalars[ins.a]) orelse return false;
+            if (view.is_mut == 0 or sidx >= view.len or didx >= view.len) return false;
+            const si: usize = sidx;
+            const di: usize = didx;
+            switch (view.elem_kind) {
+                values.SCRATCH_ELEM_U8, values.SCRATCH_ELEM_I8, values.SCRATCH_ELEM_BOOL => {
+                    view.ptr[di] = view.ptr[si];
+                    return true;
+                },
+                values.SCRATCH_ELEM_I32, values.SCRATCH_ELEM_U32, values.SCRATCH_ELEM_F32 => {
+                    const v32 = std.mem.readInt(u32, (view.ptr + si * 4)[0..4], .little);
+                    std.mem.writeInt(u32, (view.ptr + di * 4)[0..4], v32, .little);
+                    return true;
+                },
+                values.SCRATCH_ELEM_F64, values.SCRATCH_ELEM_I64, values.SCRATCH_ELEM_U64, values.SCRATCH_ELEM_ISIZE, values.SCRATCH_ELEM_USIZE => {
+                    const v64 = std.mem.readInt(u64, (view.ptr + si * 8)[0..8], .little);
+                    std.mem.writeInt(u64, (view.ptr + di * 8)[0..8], v64, .little);
+                    return true;
+                },
+                values.SCRATCH_ELEM_I16, values.SCRATCH_ELEM_U16 => {
+                    const v16 = std.mem.readInt(u16, (view.ptr + si * 2)[0..2], .little);
+                    std.mem.writeInt(u16, (view.ptr + di * 2)[0..2], v16, .little);
+                    return true;
+                },
+                else => return false,
+            }
+        }
+        if (tags[src_span_reg] != .scratch_span or tags[ins.a] != .scratch_span) return false;
         const sh = scalars[src_span_reg];
         const dh = scalars[ins.a];
-        const sview = resolveScratchMru(self, arena, sc_h, sc_v, sh) orelse return false;
+        const sview = resolveScratchFastEpoch(self, arena, sc_epoch, sh) orelse return false;
         if (sidx >= sview.len) return false;
-        const dview = if (dh == sh) sview else (resolveScratchMru(self, arena, sc_h, sc_v, dh) orelse return false);
+        const dview = if (dh == sh) sview else (resolveScratchFastEpoch(self, arena, sc_epoch, dh) orelse return false);
         if (dview.is_mut == 0 or didx >= dview.len or sview.elem_kind != dview.elem_kind) return false;
         const si: usize = sidx;
         const di: usize = didx;
@@ -460,7 +505,7 @@ pub inline fn execScratchSpanSetMru(self: *VmInstance, arena: *const rt_mod.valu
         const idx_i = rI32(scalars, ins.b);
         if (itag == .i32 and idx_i < 0) return false;
         const idx: u32 = @bitCast(idx_i);
-        const view = resolveScratchMru(self, arena, sc_h, sc_v, scalars[ins.a]) orelse return false;
+        const view = resolveScratchFastEpoch(self, arena, sc_epoch, scalars[ins.a]) orelse return false;
         if (view.is_mut == 0 or idx >= view.len) return false;
         const vt = tags[ins.dst];
         const raw = scalars[ins.dst];
@@ -1662,12 +1707,25 @@ pub noinline fn execSuperArith2Dyn(scalars: [*]u64, refs: [*]?*gc_mod.GcObject, 
 }
 
 /// Inline fast path for `super_local_arith_mov` (dynamic variant).
-pub inline fn execSuperLocalArithMovDyn(scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) void {
-    const int_tag: ValTag = if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) .u32 else .i32;
+pub inline fn execSuperLocalArithMovDyn(scalars: [*]u64, refs: [*]?*gc_mod.GcObject, tags: [*]ValTag, cur_pure: bool, cur_mask: *const RefBitSet, ins: PredecodedInst) bool {
+    const chk_u32 = (ins.extra & super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT) != 0;
+    const int_tag: ValTag = if ((ins.extra & (super_mod.SUPER_ARITH_EXTRA_U32_OUT | super_mod.SUPER_ARITH_EXTRA_CHECKED_U32_OUT)) != 0) .u32 else .i32;
     switch (@as(ArithKind, @enumFromInt(@as(u8, @truncate(ins.extra))))) {
-        .add_i32 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, int_tag, @as(u32, @bitCast(rI32(scalars, ins.a) +% rI32(scalars, ins.b)))),
-        .sub_i32 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, int_tag, @as(u32, @bitCast(rI32(scalars, ins.a) -% rI32(scalars, ins.b)))),
-        .mul_i32 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, int_tag, @as(u32, @bitCast(rI32(scalars, ins.a) *% rI32(scalars, ins.b)))),
+        .add_i32 => {
+            const res = rI32(scalars, ins.a) +% rI32(scalars, ins.b);
+            if (chk_u32 and res < 0) return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, int_tag, @as(u32, @bitCast(res)));
+        },
+        .sub_i32 => {
+            const res = rI32(scalars, ins.a) -% rI32(scalars, ins.b);
+            if (chk_u32 and res < 0) return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, int_tag, @as(u32, @bitCast(res)));
+        },
+        .mul_i32 => {
+            const res = rI32(scalars, ins.a) *% rI32(scalars, ins.b);
+            if (chk_u32 and res < 0) return false;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, int_tag, @as(u32, @bitCast(res)));
+        },
         .add_f32 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictAddF32(rF32(scalars, ins.a), rF32(scalars, ins.b))),
         .sub_f32 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictSubF32(rF32(scalars, ins.a), rF32(scalars, ins.b))),
         .mul_f32 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f32, numeric_ops.strictMulF32(rF32(scalars, ins.a), rF32(scalars, ins.b))),
@@ -1675,6 +1733,7 @@ pub inline fn execSuperLocalArithMovDyn(scalars: [*]u64, refs: [*]?*gc_mod.GcObj
         .sub_f64 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f64, numeric_ops.strictSubF64(rF64(scalars, tags, ins.a), rF64(scalars, tags, ins.b))),
         .mul_f64 => writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .f64, numeric_ops.strictMulF64(rF64(scalars, tags, ins.a), rF64(scalars, tags, ins.b))),
     }
+    return true;
 }
 
 inline fn evalSuperArithBits(ak: ArithKind, ltag: ValTag, lraw: u64, rtag: ValTag, rraw: u64) struct { tag: ValTag, bits: u64 } {

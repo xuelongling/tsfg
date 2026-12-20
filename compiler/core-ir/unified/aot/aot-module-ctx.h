@@ -112,6 +112,9 @@ struct MlirModuleBuilder {
   std::map<uint32_t, std::string> ubFnSymByIdx;
   std::set<uint32_t> escapedFnIndices;
   std::map<std::string, CompactClassLayout> compactClassLayouts;
+  std::set<std::string> compact16EligibleTypes;
+  bool allowCompact16Objects = false;
+  bool allObjectsCompact16 = false;
   std::map<std::string, std::map<int32_t, std::pair<uint16_t, uint16_t>>> confirmedFieldTags;
   bool progHasSetDeleteOrClear = false;
   bool progHasDynamicPropSet = false;
@@ -151,6 +154,7 @@ struct MlirModuleBuilder {
                                  llvm::StringRef fieldName, int32_t &exactTotalFieldsOut) const;
   void computeWholeProgramTier5Facts(bool hasMixedTier);
   const CompactClassLayout *findCompactClassLayout(llvm::StringRef ownerType) const;
+  bool isCompact16Type(llvm::StringRef ownerType) const;
   bool isPureScalarZeroEdgesType(const HirTypeDecl *td) const;
   bool resolveConfirmedFieldStaticTags(llvm::StringRef ownerType, int32_t fieldIndex,
                                        llvm::StringRef fieldName, uint16_t &fixedTagOut,

@@ -41,6 +41,13 @@ comptime {
         if (@offsetOf(c_eng.FastAotHeader, "byte_cursors_ptr_ptr") != 200) @compileError("FastAotHeader.byte_cursors_ptr_ptr offset drift");
         if (@offsetOf(c_eng.FastAotHeader, "byte_cursors_len_ptr") != 208) @compileError("FastAotHeader.byte_cursors_len_ptr offset drift");
         if (@sizeOf(gc.GcObject) != 112) @compileError("GcObject size must be 112");
+        if (@sizeOf(gc.CompactObj16) != 16) @compileError("CompactObj16 size must be 16");
+        if (@offsetOf(gc.CompactObj16, "id_and_flag") != 0) @compileError("CompactObj16.id_and_flag offset drift");
+        if (@offsetOf(gc.CompactObj16, "type_id") != 8) @compileError("CompactObj16.type_id offset drift");
+        if (@offsetOf(gc.CompactObj16, "num_scalars") != 12) @compileError("CompactObj16.num_scalars offset drift");
+        if (@offsetOf(gc.CompactObj16, "num_edges") != 13) @compileError("CompactObj16.num_edges offset drift");
+        if (@offsetOf(gc.CompactObj16, "flags") != 14) @compileError("CompactObj16.flags offset drift");
+        if (@offsetOf(gc.CompactObj16, "is_forwarded") != 15) @compileError("CompactObj16.is_forwarded offset drift");
         if (@offsetOf(gc.GcObject, "approx_bytes") != 72) @compileError("GcObject.approx_bytes offset drift");
         if (@offsetOf(gc.GcObject, "block_bytes") != 80) @compileError("GcObject.block_bytes offset drift");
         if (@offsetOf(gc.GcObject, "forward_ptr") != 88) @compileError("GcObject.forward_ptr offset drift");
@@ -415,12 +422,21 @@ pub export fn tsfg_rt_gc_safepoint(handle: ?*anyopaque) callconv(.c) void {
 /// High-bit tag in `type_id` passed by AOT codegen for `@value` / `struct_lit` / `tuple`
 /// allocations so `GcObject.kind == .value_box` matches VM `OP_NEW_OBJ` 100% identically.
 pub const VALUE_BOX_TYPE_ID_FLAG: u64 = @as(u64, 1) << 63;
+pub const COMPACT_16_TYPE_ID_FLAG: u64 = @as(u64, 1) << 62;
 
 pub export fn tsfg_rt_alloc_obj(handle: ?*anyopaque, type_id: u64, scalar_fields: u32, ref_fields: u32) callconv(.c) ?*anyopaque {
     const eng = unwrapEngine(handle) orelse return null;
     if (eng.aot.trap_code != TRAP_NONE) return null;
     const is_value_box = (type_id & VALUE_BOX_TYPE_ID_FLAG) != 0;
-    const clean_tid = type_id & ~VALUE_BOX_TYPE_ID_FLAG;
+    const is_compact = (type_id & COMPACT_16_TYPE_ID_FLAG) != 0;
+    const clean_tid = type_id & ~(VALUE_BOX_TYPE_ID_FLAG | COMPACT_16_TYPE_ID_FLAG);
+    if (is_compact and scalar_fields <= 255 and ref_fields <= 255 and clean_tid <= std.math.maxInt(u32)) {
+        const obj = eng.rt.gc.allocCompact(@intCast(clean_tid), is_value_box, @intCast(scalar_fields), @intCast(ref_fields)) catch {
+            eng.aot.setTrap(TRAP_OOM);
+            return null;
+        };
+        return obj;
+    }
     const kind: gc.ObjectKind = if (is_value_box) .value_box else .class_instance;
     const obj = eng.rt.gc.alloc(clean_tid, kind, scalar_fields, ref_fields) catch {
         eng.aot.setTrap(TRAP_OOM);
@@ -431,25 +447,28 @@ pub export fn tsfg_rt_alloc_obj(handle: ?*anyopaque, type_id: u64, scalar_fields
 
 pub export fn tsfg_rt_obj_type_id(obj_raw: ?*anyopaque) callconv(.c) u64 {
     const obj = unwrapObj(obj_raw) orelse return 0;
-    return obj.type_id;
+    return obj.getTypeId();
 }
 
 pub export fn tsfg_rt_obj_get_scalar(obj_raw: ?*anyopaque, idx: u32) callconv(.c) u64 {
     const obj = unwrapObj(obj_raw) orelse return 0;
-    if (idx >= obj.scalars.len) return 0;
-    return obj.scalars[idx];
+    const sc = obj.getScalarsConst();
+    if (idx >= sc.len) return 0;
+    return sc[idx];
 }
 
 pub export fn tsfg_rt_obj_set_scalar(obj_raw: ?*anyopaque, idx: u32, val: u64) callconv(.c) void {
     const obj = unwrapObj(obj_raw) orelse return;
-    if (idx >= obj.scalars.len) return;
-    obj.scalars[idx] = val;
+    const sc = obj.getScalars();
+    if (idx >= sc.len) return;
+    sc[idx] = val;
 }
 
 pub export fn tsfg_rt_obj_get_ref(obj_raw: ?*anyopaque, idx: u32) callconv(.c) ?*anyopaque {
     const obj = unwrapObj(obj_raw) orelse return null;
-    if (idx >= obj.edges.len) return null;
-    return obj.edges[idx];
+    const ed = obj.getEdgesConst();
+    if (idx >= ed.len) return null;
+    return ed[idx];
 }
 
 pub export fn tsfg_rt_obj_set_ref(handle: ?*anyopaque, obj_raw: ?*anyopaque, idx: u32, child_raw: ?*anyopaque) callconv(.c) void {
@@ -459,7 +478,7 @@ pub export fn tsfg_rt_obj_set_ref(handle: ?*anyopaque, obj_raw: ?*anyopaque, idx
         return;
     };
     const child = unwrapObj(child_raw);
-    if (child == null and idx >= obj.edges.len) return;
+    if (child == null and idx >= obj.getEdgesConst().len) return;
     eng.rt.gc.writeEdge(obj, idx, child) catch |err| {
         eng.aot.setTrap(if (err == error.OutOfMemory) TRAP_OOM else TRAP_BOUNDS);
     };

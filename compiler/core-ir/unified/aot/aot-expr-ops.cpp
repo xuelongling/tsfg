@@ -1014,10 +1014,12 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       for (const auto &a : e->args) argSlots.push_back(rootVal(lowerExpr(a.get())));
       clVal = loadSlot(clSlot);
       setCurrentDebugLoc(e->span);
+      const char *clGetScSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_get_scalar_gc112" : "tsfg_rt_obj_get_scalar";
+      const char *clGetRefSym = mb.useLinuxX64FastIntrinsics() ? "__tsfg_rt_obj_get_ref_gc112" : "tsfg_rt_obj_get_ref";
       auto clPtr = mb.payToPtr(clVal.pay);
-      auto fnId64 = mb.callRet("tsfg_rt_obj_get_scalar", mb.i64Ty, {clPtr, mb.cI32(0)});
+      auto fnId64 = mb.callRet(clGetScSym, mb.i64Ty, {clPtr, mb.cI32(0)});
       auto fnId32 = mb.payToI32(fnId64);
-      auto rawEnvPtr = mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {clPtr, mb.cI32(0)});
+      auto rawEnvPtr = mb.callRet(clGetRefSym, mb.ptrTy, {clPtr, mb.cI32(0)});
       auto envPay = mb.ptrToPay(rawEnvPtr);
       mlir::Value ceBuf = getOrAllocCallEnvScratch();
       if (ceBuf) {

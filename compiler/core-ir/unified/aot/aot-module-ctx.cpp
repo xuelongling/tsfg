@@ -628,6 +628,17 @@ void MlirModuleBuilder::declareRuntimeSymbols() {
       MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_ref_direct", ptrTy, {ptrTy, i32Ty});
       MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_ref_direct", voidTy,
                                        {ptrTy, ptrTy, i32Ty, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_alloc_compact_obj", ptrTy, {ptrTy, i64Ty, i32Ty, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_scalar_compact16", i64Ty, {ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_scalar_compact16", voidTy, {ptrTy, i32Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_ref_compact16", ptrTy, {ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_ref_compact16", voidTy,
+                                       {ptrTy, ptrTy, i32Ty, i32Ty, ptrTy});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_scalar_gc112", i64Ty, {ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_scalar_gc112", voidTy, {ptrTy, i32Ty, i64Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_get_ref_gc112", ptrTy, {ptrTy, i32Ty});
+      MlirModuleBuilder::declareExtern("__tsfg_rt_obj_set_ref_gc112", voidTy,
+                                       {ptrTy, ptrTy, i32Ty, ptrTy});
       MlirModuleBuilder::declareExtern("__tsfg_rt_packed_arr_get", sysvPairTy,
                                        {ptrTy, ptrTy, i32Ty, i32Ty});
       MlirModuleBuilder::declareExtern("__tsfg_rt_packed_arr_set", voidTy,
@@ -1297,6 +1308,8 @@ bool classifyStaticFieldTag(llvm::StringRef rawTy, bool &isScalarOut, uint16_t &
 
 void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
   compactClassLayouts.clear();
+  compact16EligibleTypes.clear();
+  allowCompact16Objects = false;
   confirmedFieldTags.clear();
   progHasSetDeleteOrClear = false;
   progHasDynamicPropSet = false;
@@ -1324,16 +1337,24 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
     }
   }
 
+  bool progHasHostOrOversizedObjLit = false;
   std::function<void(const HirExpr *)> scanExpr = [&](const HirExpr *e) {
     if (!e) return;
     if (e->kind == "set_op" && (e->op == "delete" || e->op == "clear")) {
       progHasSetDeleteOrClear = true;
+    }
+    if (e->kind == "call_host" ||
+        (e->kind == "call" && llvm::StringRef(e->target).starts_with("host:"))) {
+      progHasHostOrOversizedObjLit = true;
     }
     if (e->kind == "call" && llvm::StringRef(e->target).starts_with("extern:")) {
       markCAbiType(e->type);
       for (const auto &a : e->args) if (a) markCAbiType(a->type);
     }
     if (e->kind == "object_lit") {
+      if (1u + 2u * static_cast<uint32_t>(std::max<size_t>(e->props.size(), 1)) > 250u) {
+        progHasHostOrOversizedObjLit = true;
+      }
       for (const auto &p : e->props) {
         if (p.spread && p.value) {
           for (auto arm : splitUnionArmsAot(stripNullish(p.value->type))) {
@@ -1397,6 +1418,84 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
 
   const bool allowCompactLayout = (opts.aotProfile == AotProfile::ReleaseLto) &&
                                   !isPartialEmit && !hasMixedTier && useLinuxX64FastIntrinsics();
+  allowCompact16Objects = allowCompactLayout && !progHasDynamicPropSet;
+
+  std::set<std::string> cAbiClosureTypes = cAbiTypes;
+  if (allowCompact16Objects && !cAbiClosureTypes.empty()) {
+    bool cAbiChanged = true;
+    while (cAbiChanged) {
+      cAbiChanged = false;
+      for (const auto &td : prog.types) {
+        const bool inSet = (cAbiClosureTypes.count(td.id) != 0) ||
+                           (!td.name.empty() && cAbiClosureTypes.count(td.name) != 0);
+        if (inSet) {
+          if (cAbiClosureTypes.insert(td.id).second) cAbiChanged = true;
+          if (!td.baseClass.empty() && cAbiClosureTypes.insert(td.baseClass).second) cAbiChanged = true;
+          for (const auto &implId : td.implementingClasses) {
+            if (cAbiClosureTypes.insert(implId).second) cAbiChanged = true;
+          }
+        } else if (!td.baseClass.empty() && cAbiClosureTypes.count(td.baseClass) != 0) {
+          if (cAbiClosureTypes.insert(td.id).second) cAbiChanged = true;
+        }
+      }
+    }
+  }
+
+  if (allowCompact16Objects) {
+    auto maxFieldSlotsForTd = [&](const HirTypeDecl &td) -> uint32_t {
+      uint32_t nf = static_cast<uint32_t>(std::max<size_t>(td.fields.size(), 1));
+      for (const auto &f : td.fields) {
+        if (f.index >= 0 && static_cast<uint32_t>(f.index + 1) > nf) {
+          nf = static_cast<uint32_t>(f.index + 1);
+        }
+      }
+      return nf;
+    };
+    for (const auto &td : prog.types) {
+      if (td.kind != "class" && td.kind != "value" && td.kind != "struct_lit" && td.kind != "tuple") {
+        continue;
+      }
+      if (td.numericTypeId < 1 || td.numericTypeId > 0x7FFFFFFF) continue;
+      if (cAbiClosureTypes.count(td.id) != 0 || (!td.name.empty() && cAbiClosureTypes.count(td.name) != 0)) {
+        continue;
+      }
+      uint32_t maxF = maxFieldSlotsForTd(td);
+      bool familyOk = (1u + 2u * maxF <= 250u);
+      for (const HirTypeDecl *p = td.baseClass.empty() ? nullptr : prog.findType(td.baseClass);
+           p != nullptr && familyOk;
+           p = p->baseClass.empty() ? nullptr : prog.findType(p->baseClass)) {
+        if (cAbiClosureTypes.count(p->id) != 0 || p->numericTypeId < 1 || p->numericTypeId > 0x7FFFFFFF ||
+            (1u + 2u * maxFieldSlotsForTd(*p) > 250u)) {
+          familyOk = false;
+        }
+      }
+      if (!familyOk) continue;
+      std::vector<const HirTypeDecl *> descs;
+      collectAllDescendants(td.id, descs);
+      for (const auto *d : descs) {
+        if (!d || cAbiClosureTypes.count(d->id) != 0 || d->numericTypeId < 1 || d->numericTypeId > 0x7FFFFFFF ||
+            (1u + 2u * maxFieldSlotsForTd(*d) > 250u)) {
+          familyOk = false;
+          break;
+        }
+      }
+      if (familyOk) {
+        compact16EligibleTypes.insert(td.id);
+      }
+    }
+    bool allTypesEligible = cAbiClosureTypes.empty() && !progHasHostOrOversizedObjLit;
+    if (allTypesEligible) {
+      for (const auto &td : prog.types) {
+        if (td.kind == "class" || td.kind == "value" || td.kind == "struct_lit" || td.kind == "tuple") {
+          if (!compact16EligibleTypes.count(td.id)) {
+            allTypesEligible = false;
+            break;
+          }
+        }
+      }
+    }
+    allObjectsCompact16 = allTypesEligible;
+  }
 
   for (const auto &td : prog.types) {
     if (td.kind != "class" || td.numericTypeId <= 1 || td.fields.empty()) continue;
@@ -1409,6 +1508,9 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
 
     std::set<std::string> initFields;
     for (const auto &st : ctor->body) {
+      if ((st.kind == "let" || st.kind == "const" || st.kind == "var") && !exprRefsThis(st.expr.get())) {
+        continue;
+      }
       if (st.kind == "expr" && st.expr) {
         const HirExpr *ex = st.expr.get();
         if (ex->kind == "prop_set" && (ex->op.empty() || ex->op == "=") &&
@@ -1469,7 +1571,7 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
       if (!seenIdx[k]) allFieldsClassified = false;
     }
     if (allowCompactLayout && allFieldsClassified && !anyPolyField &&
-        !spreadTypes.count(td.id) && !cAbiTypes.count(td.id)) {
+        !spreadTypes.count(td.id) && !cAbiClosureTypes.count(td.id)) {
       compactClassLayouts[td.id] = std::move(layout);
     }
   }
@@ -1481,6 +1583,22 @@ const CompactClassLayout *MlirModuleBuilder::findCompactClassLayout(llvm::String
   if (clean.empty() || isUnionType(clean)) return nullptr;
   auto it = compactClassLayouts.find(clean);
   return (it != compactClassLayouts.end()) ? &it->second : nullptr;
+}
+
+bool MlirModuleBuilder::isCompact16Type(llvm::StringRef ownerType) const {
+  if (!allowCompact16Objects || compact16EligibleTypes.empty()) return false;
+  std::string clean = stripNullish(ownerType.trim().str());
+  if (clean.empty() || isDynamicTypeAot(clean)) return false;
+  bool anyArm = false;
+  for (auto arm : splitUnionArmsAot(clean)) {
+    arm = arm.trim();
+    if (arm.empty() || arm == "null" || arm == "undefined" || arm == "void") continue;
+    const auto *td = prog.findType(arm);
+    if (!td || td->kind == "interface") return false;
+    if (!compact16EligibleTypes.count(td->id)) return false;
+    anyArm = true;
+  }
+  return anyArm;
 }
 
 bool MlirModuleBuilder::isPureScalarZeroEdgesType(const HirTypeDecl *td) const {
@@ -1530,19 +1648,23 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
       }
     }
   }
+  const bool useC16 = mb.isCompact16Type(ownerType);
   if (const auto *cl = mb.findCompactClassLayout(ownerType)) {
+    const int32_t hdrBytes = useC16 ? 16 : 112;
+    const char *setScSym = useC16 ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct";
+    const char *setRefSym = useC16 ? "__tsfg_rt_obj_set_ref_compact16" : "__tsfg_rt_obj_set_ref_direct";
     if (fieldIndex >= 0 && static_cast<size_t>(fieldIndex) < cl->fieldToScalarSlot.size()) {
       int32_t sSlot = cl->fieldToScalarSlot[static_cast<size_t>(fieldIndex)];
       if (sSlot >= 0) {
-        mb.callVoid("__tsfg_rt_obj_set_scalar_direct", {objPtr, mb.cI32(sSlot), v.pay});
+        mb.callVoid(setScSym, {objPtr, mb.cI32(sSlot), v.pay});
         return;
       }
       int32_t eSlot = cl->fieldToEdgeSlot[static_cast<size_t>(fieldIndex)];
       if (eSlot >= 0) {
         auto isRef = mb.isGcPtrTag(v.tag);
         auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
-        int32_t edgeByteOff = 112 + 8 * static_cast<int32_t>(cl->numScalars) + 8 * eSlot;
-        mb.callVoid("__tsfg_rt_obj_set_ref_direct",
+        int32_t edgeByteOff = hdrBytes + 8 * static_cast<int32_t>(cl->numScalars) + 8 * eSlot;
+        mb.callVoid(setRefSym,
                     {engArg, objPtr, mb.cI32(eSlot), mb.cI32(edgeByteOff), child});
         return;
       }
@@ -1551,10 +1673,13 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
   int32_t exactTotalFields = -1;
   const bool directFast = mb.useLinuxX64FastIntrinsics() &&
                           mb.isConfirmedValidFieldSlot(ownerType, fieldIndex, fieldName, exactTotalFields);
+  const char *dirSetScSym = useC16 ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct";
+  const char *dirSetRefSym = useC16 ? "__tsfg_rt_obj_set_ref_compact16" : "__tsfg_rt_obj_set_ref_direct";
+  const int32_t dirEdgeBase = useC16 ? 24 : 120;
   auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, v.tag);
   if (directFast) {
-    mb.callVoid("__tsfg_rt_obj_set_scalar_direct", {objPtr, mb.cI32(1 + 2 * fieldIndex), t64});
-    mb.callVoid("__tsfg_rt_obj_set_scalar_direct", {objPtr, mb.cI32(1 + 2 * fieldIndex + 1), v.pay});
+    mb.callVoid(dirSetScSym, {objPtr, mb.cI32(1 + 2 * fieldIndex), t64});
+    mb.callVoid(dirSetScSym, {objPtr, mb.cI32(1 + 2 * fieldIndex + 1), v.pay});
   } else {
     mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * fieldIndex), t64});
     mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * fieldIndex + 1), v.pay});
@@ -1566,8 +1691,8 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
   auto isRef = mb.isGcPtrTag(v.tag);
   auto child = mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
   if (directFast && exactTotalFields > 0) {
-    int32_t edgeByteOff = 120 + 16 * exactTotalFields + 8 * fieldIndex;
-    mb.callVoid("__tsfg_rt_obj_set_ref_direct",
+    int32_t edgeByteOff = dirEdgeBase + 16 * exactTotalFields + 8 * fieldIndex;
+    mb.callVoid(dirSetRefSym,
                 {engArg, objPtr, mb.cI32(fieldIndex), mb.cI32(edgeByteOff), child});
   } else {
     mb.callVoid("tsfg_rt_obj_set_ref", {engArg, objPtr, mb.cI32(fieldIndex), child});
@@ -1588,17 +1713,21 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
       }
     }
   }
+  const bool useC16 = mb.isCompact16Type(ownerType);
   if (const auto *cl = mb.findCompactClassLayout(ownerType)) {
+    const int32_t hdrBytes = useC16 ? 16 : 112;
+    const char *getScSym = useC16 ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct";
+    const char *getRefSym = useC16 ? "__tsfg_rt_obj_get_ref_compact16" : "__tsfg_rt_obj_get_ref_direct";
     if (fieldIndex >= 0 && static_cast<size_t>(fieldIndex) < cl->fieldToScalarSlot.size()) {
       int32_t sSlot = cl->fieldToScalarSlot[static_cast<size_t>(fieldIndex)];
       if (sSlot >= 0) {
-        auto pay = mb.callRet("__tsfg_rt_obj_get_scalar_direct", mb.i64Ty, {objPtr, mb.cI32(sSlot)});
+        auto pay = mb.callRet(getScSym, mb.i64Ty, {objPtr, mb.cI32(sSlot)});
         return {mb.cI16(cl->fieldFixedTag[static_cast<size_t>(fieldIndex)]), pay};
       }
       int32_t eSlot = cl->fieldToEdgeSlot[static_cast<size_t>(fieldIndex)];
       if (eSlot >= 0) {
-        int32_t edgeByteOff = 112 + 8 * static_cast<int32_t>(cl->numScalars) + 8 * eSlot;
-        auto refPtr = mb.callRet("__tsfg_rt_obj_get_ref_direct", mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
+        int32_t edgeByteOff = hdrBytes + 8 * static_cast<int32_t>(cl->numScalars) + 8 * eSlot;
+        auto refPtr = mb.callRet(getRefSym, mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
         auto pPay = mb.ptrToPay(refPtr);
         auto nonNull = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, pPay, mb.cI64(0));
         auto tag = mlir::arith::SelectOp::create(
@@ -1616,13 +1745,16 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
   int32_t exactTotalFields = -1;
   const bool directFast = mb.useLinuxX64FastIntrinsics() && fieldIndex >= 0 &&
                           mb.isConfirmedValidFieldSlot(ownerType, fieldIndex, fieldName, exactTotalFields);
+  const char *dirGetScSym = useC16 ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct";
+  const char *dirGetRefSym = useC16 ? "__tsfg_rt_obj_get_ref_compact16" : "__tsfg_rt_obj_get_ref_direct";
+  const int32_t dirEdgeBase = useC16 ? 24 : 120;
   auto loadAt = [&](int32_t idx) -> BoxedVal {
     const bool useDirect = directFast && (idx == fieldIndex);
-    const char *getScalarSym = useDirect ? "__tsfg_rt_obj_get_scalar_direct" : "tsfg_rt_obj_get_scalar";
+    const char *getScalarSym = useDirect ? dirGetScSym : "tsfg_rt_obj_get_scalar";
     auto loadEdge = [&]() -> mlir::Value {
       if (useDirect && exactTotalFields > 0) {
-        int32_t edgeByteOff = 120 + 16 * exactTotalFields + 8 * idx;
-        return mb.callRet("__tsfg_rt_obj_get_ref_direct", mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
+        int32_t edgeByteOff = dirEdgeBase + 16 * exactTotalFields + 8 * idx;
+        return mb.callRet(dirGetRefSym, mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
       }
       return mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(idx)});
     };

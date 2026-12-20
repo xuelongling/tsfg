@@ -57,8 +57,8 @@ pub fn alloc_packed_array(handle: ?*anyopaque, elem_kind: u32, initial_len: u32)
 
 pub fn array_len(arr_raw: ?*anyopaque) u32 {
     const arr = unwrapObj(arr_raw) orelse return 0;
-    if (arr.kind == .array_backing) return core_rt.R06Runtime.arrayLen(arr);
-    if (arr.kind == .span_obj) return core_rt.R06Runtime.spanLen(arr) catch 0;
+    if (arr.getKind() == .array_backing) return core_rt.R06Runtime.arrayLen(arr);
+    if (arr.getKind() == .span_obj) return core_rt.R06Runtime.spanLen(arr) catch 0;
     return 0;
 }
 
@@ -69,7 +69,7 @@ pub fn array_get(handle: ?*anyopaque, arr_raw: ?*anyopaque, idx: u32) TsfgVal {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return TsfgVal.undef();
     };
-    if (arr.kind == .span_obj) {
+    if (arr.getKind() == .span_obj) {
         return core_rt.R06Runtime.spanGet(arr, idx) catch |err| {
             const tc = switch (err) {
                 error.SpanExpired => TRAP_SPAN_EXPIRED,
@@ -97,7 +97,7 @@ pub fn array_set(handle: ?*anyopaque, arr_raw: ?*anyopaque, idx: u32, val: TsfgV
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return;
     };
-    if (arr_slot.?.kind == .span_obj) {
+    if (arr_slot.?.getKind() == .span_obj) {
         eng.rt.spanSet(arr_slot.?, idx, val) catch |err| {
             const tc = switch (err) {
                 error.SpanExpired => TRAP_SPAN_EXPIRED,
@@ -183,7 +183,7 @@ const EMPTY_PACKED_BYTES: [1]u8 = .{0};
 pub fn byte_array_data(arr_raw: ?*anyopaque, out_len: ?*u32) ?[*]const u8 {
     if (out_len) |lp| lp.* = 0;
     const obj = unwrapObj(arr_raw) orelse return null;
-    if (obj.kind == .array_backing) {
+    if (obj.getKind() == .array_backing) {
         if (!core_rt.R06Runtime.isPackedByteArray(obj)) return null;
         const len = obj.aux_u32;
         if (len > obj.bytes.len) return null;
@@ -191,7 +191,7 @@ pub fn byte_array_data(arr_raw: ?*anyopaque, out_len: ?*u32) ?[*]const u8 {
         if (len == 0) return &EMPTY_PACKED_BYTES;
         return obj.bytes.ptr;
     }
-    if (obj.kind == .span_obj) {
+    if (obj.getKind() == .span_obj) {
         if (!core_rt.R06Runtime.spanIsLive(obj)) return null;
         const backing = if (obj.edges.len > 0) (obj.edges[0] orelse return null) else return null;
         if (!core_rt.R06Runtime.isPackedByteArray(backing)) return null;
@@ -214,14 +214,14 @@ pub fn array_copy_u8(arr_raw: ?*anyopaque, out_buf: ?[*]u8, out_cap: usize) usiz
     var start: usize = 0;
     var total_len: usize = 0;
 
-    if (obj.kind == .array_backing) {
+    if (obj.getKind() == .array_backing) {
         backing = obj;
         start = 0;
         total_len = obj.aux_u32;
-    } else if (obj.kind == .span_obj) {
+    } else if (obj.getKind() == .span_obj) {
         if (!core_rt.R06Runtime.spanIsLive(obj)) return 0;
         backing = if (obj.edges.len > 0) (obj.edges[0] orelse return 0) else return 0;
-        if (backing.kind != .array_backing) return 0;
+        if (backing.getKind() != .array_backing) return 0;
         const sp_start: u32 = @truncate(obj.scalars[0]);
         const sp_len: u32 = @truncate(obj.scalars[0] >> 32);
         if (@as(u64, sp_start) + @as(u64, sp_len) > backing.aux_u32) return 0;
@@ -332,7 +332,7 @@ pub fn span_is_mutable(handle: ?*anyopaque, span_raw: ?*anyopaque) i32 {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return 0;
     };
-    if (sp.kind != .span_obj) {
+    if (sp.getKind() != .span_obj) {
         eng.aot.setTrap(TRAP_INVALID_HANDLE);
         return 0;
     }
@@ -410,7 +410,7 @@ pub fn format_exception_utf8(handle: ?*anyopaque, exc: TsfgVal, out_buf: ?[*]u8,
     _ = handle;
     if (exc.tag == core_rt.TAG_STRING) {
         if (exc.asGcPtr()) |sobj| {
-            if (sobj.kind == .string_obj) {
+            if (sobj.getKind() == .string_obj) {
                 return core_rt.stringCopyUtf8Lossy(sobj, out_buf, out_cap);
             }
         }
@@ -419,14 +419,15 @@ pub fn format_exception_utf8(handle: ?*anyopaque, exc: TsfgVal, out_buf: ?[*]u8,
 
     if (exc.tag == core_rt.TAG_REF) {
         if (exc.asGcPtr()) |obj| {
-            if (obj.kind == .class_instance) {
-                const s0: ?*const gc.GcObject = if (obj.edges.len >= 1) blk: {
-                    const e0 = obj.edges[0] orelse break :blk null;
-                    break :blk if (e0.kind == .string_obj and e0.bytes.len > 0) e0 else null;
+            if (obj.getKind() == .class_instance) {
+                const edges = obj.getEdgesConst();
+                const s0: ?*const gc.GcObject = if (edges.len >= 1) blk: {
+                    const e0 = edges[0] orelse break :blk null;
+                    break :blk if (e0.getKind() == .string_obj and e0.bytes.len > 0) e0 else null;
                 } else null;
-                const s1: ?*const gc.GcObject = if (obj.edges.len >= 2) blk: {
-                    const e1 = obj.edges[1] orelse break :blk null;
-                    break :blk if (e1.kind == .string_obj and e1.bytes.len > 0) e1 else null;
+                const s1: ?*const gc.GcObject = if (edges.len >= 2) blk: {
+                    const e1 = edges[1] orelse break :blk null;
+                    break :blk if (e1.getKind() == .string_obj and e1.bytes.len > 0) e1 else null;
                 } else null;
 
                 if (s0 != null and s1 != null) {
@@ -474,7 +475,7 @@ pub fn format_exception_utf8(handle: ?*anyopaque, exc: TsfgVal, out_buf: ?[*]u8,
 
 pub fn string_len(str_raw: ?*anyopaque) u32 {
     const obj = unwrapObj(str_raw) orelse return 0;
-    if (obj.kind != .string_obj) return 0;
+    if (obj.getKind() != .string_obj) return 0;
     return core_rt.stringLenU16(obj);
 }
 
@@ -539,7 +540,7 @@ pub fn console_write(handle: ?*anyopaque, str_raw: ?*anyopaque, level: i32) void
     const eng = unwrapEngine(handle) orelse return;
     if (eng.aot.trap_code != TRAP_NONE) return;
     if (unwrapObj(str_raw)) |obj| {
-        if (obj.kind == .string_obj) {
+        if (obj.getKind() == .string_obj) {
             eng.rt.writeLog(level, obj.bytes);
             return;
         }
@@ -844,7 +845,7 @@ pub fn map_delete(handle: ?*anyopaque, map_raw: ?*anyopaque, key: TsfgVal) i32 {
 
 pub fn map_size(map_raw: ?*anyopaque) u32 {
     const m = unwrapObj(map_raw) orelse return 0;
-    if (m.kind != .map_obj) return 0;
+    if (m.getKind() != .map_obj) return 0;
     return core_rt.R06Runtime.mapSize(m);
 }
 
@@ -963,7 +964,7 @@ pub fn set_delete(handle: ?*anyopaque, set_raw: ?*anyopaque, val: TsfgVal) i32 {
 
 pub fn set_size(set_raw: ?*anyopaque) u32 {
     const s = unwrapObj(set_raw) orelse return 0;
-    if (s.kind != .set_obj) return 0;
+    if (s.getKind() != .set_obj) return 0;
     return core_rt.R06Runtime.setSize(s);
 }
 

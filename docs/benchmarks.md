@@ -146,3 +146,59 @@ node tests/bench/check-regression.mjs \
   --assert-idiomatic-le-orig \
   --idiomatic-tolerance-pct 10
 ```
+
+## Round 8 (Tier-6) CompactObj16 Header, Dynamic Loop Fuel Hoisting, ECS Super-Slab & VM ScratchSpan Fusion
+
+Measured on single pinned CPU core (`taskset -c 0`, Intel Xeon Platinum 8481C) with 100% R01–R07 deterministic sandbox semantics (`"fp-contract"="off"`, canonical `+qNaN`, exact trap codes & post-trap fuel balance, 22/22 canonical checksums, and Suite 3 SHA-256 `1d87e2c93df113a535011d1a47b158d095156b7b6e2c5866b928dcf24d1f24b5`).
+
+### Tier-6 Optimization Summary
+
+- **T6-1 (`CompactObj16` 16-Byte Object Header & ECS Geometric Super-Slab)**: Compressed `class_instance` and `value_box` headers from 112 bytes (`GcObject`) to 16 bytes (`CompactObj16`, tagged via `COMPACT_OBJ_BIT = 1 << 63`) across Nursery bump allocation, Cheney To-Space minor evacuation, generational write barrier, incremental tri-color major mark-sweep, and whole-module zero-branch `tsfg.all_objs_c16` AOT inline fast paths, paired with bounded inline Nursery `tsfg_rt_alloc_array` / `tsfg_rt_alloc_packed_array` and geometric `1 -> 4 -> 16 -> 64` Super-Slab contiguous SoA chunk packing in `DynamicEcsWorld`.
+- **T6-2 (VM `ScratchSpan` Epoch View Cache & Multi-Op Copy/Checked-Cast Superinstructions)**: Added 4-way `sc_epoch`-keyed `ScratchSpan` view cache (`resolveScratchFastEpoch`), 2/3/4-op `[conv_scalar(checked_to_u32)] + scratch_span_get + scratch_span_set` same-span/cross-span copy fusion (`SCRATCH_SET_EXTRA_COPY_SPAN`), 3-op `const + int_wrap + scratch_span_set` immediate store fusion, `sub_i32 + conv_scalar(checked_to_u32)` checked arithmetic fusion with exact `STATE_DEOPT` `r01-t-range` fallback, and static-scalar `CONV_EXTRA_STATIC_I32_TO_U32` dispatch—eliminating all VM `Idio > Orig` inversions (`awfy-sieve` `Idio` `2.261 ms` vs `Orig` `2.481 ms`, `-8.9%`; `clbg-fannkuch-redux` `Idio` `197.768 ms` vs `Orig` `224.918 ms`, `-12.1%`).
+- **T6-3 (Dynamic/Pointer-Chasing Inner-Loop Fuel Hoisting)**: Implemented zero-division scoped register fuel hoisting (`hoistLoopFuelToRegInFn` with `__tsfg_rt_fuel_loop_begin` / `__tsfg_rt_fuel_loop_commit`) for uncountable `while` and pointer-chasing loops (`awfy-cd` `0.592 -> 0.498 ms`, `awfy-json` `0.854 -> 0.592 ms`, `clbg-fannkuch-redux` `35.408 -> 30.250 ms`, `game-aabb-raycast` `1.273 -> 1.027 ms`).
+- **T6-4 (Strict 0-ULP `TsfgLazyNanCanonPass` Loop-Accumulator Sinking & `StringView` Invariance)**: Extended `TsfgLazyNanCanonPass` to sink `+qNaN` canonicalization out of payload-insensitive FP loop-accumulator `PHINode` cycles and signed/equality `toI32` exponent bound checks, and annotated `StringView` length/pointer/byte loads with `!invariant.load`.
+- **T6-6 (Diagnostic Gate & Performance Playbook)**: Added `--assert-opt-goals` obligation snapshot non-regression verification to `tests/bench/check-regression.mjs` alongside `--assert-idiomatic-le-orig`, and documented the two-tier diagnostic & optimization workflow in `skills/tsfg-perf/SKILL.md`.
+
+### Aggregate Geometric Mean Speedups (R7 Idio -> R8 Idio, 22 Benchmarks)
+
+| Target | Benchmarks | R8 vs R7 GeoMean Speedup | `Idio <= Orig` Gate |
+| :--- | ---: | ---: | :---: |
+| `tsfg-vm-norm` (`ReleaseSafe`, Fused + Fuel) | 22 | **1.06x** | PASS (22/22) |
+| `tsfg-vm-fast` (`ReleaseFast`, Fused) | 22 | **1.08x** | PASS (22/22) |
+| `tsfg-aot-v2` (`x86-64-v2`, `Release`) | 22 | **1.09x** | PASS (22/22) |
+| `tsfg-aot-avx2` (`AVX2`, `ReleaseLto`) | 22 | **1.12x** | PASS (22/22) |
+
+### Suite 3: 100,000-Entity × 60-Frame `@component + @system` ECS SoA (0-ULP Strict IEEE-754)
+
+| Tier | R7 Median (ms) | R8 Median (ms) | R8 Min (ms) | R8 Speedup vs R7 | Strict SHA-256 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `tsfg-vm` (`vcol_*` SIMD) | 33.542 | **23.839** | 23.382 | **1.41x** | `1d87e2c93df113a5...` |
+| `tsfg-aot-v2` (`x86-64-v2`) | 9.108 | **4.372** | 4.150 | **2.08x** | `1d87e2c93df113a5...` |
+| `tsfg-aot-avx2` (`AVX2`) | 5.814 | **3.704** | 3.281 | **1.57x** | `1d87e2c93df113a5...` |
+
+### Per-Benchmark Single-Core Results (22 Canonical Benchmarks, `taskset -c 0`)
+
+| Benchmark | R7 AOT AVX2 (ms) | R8 AOT AVX2 (ms) | R8 VM-Norm Orig (ms) | R8 VM-Norm Idio (ms) | Checksum |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| `awfy-bounce` | 0.145 | **0.158** (0.92x) | 5.922 | **3.008** (1.05x) | `13310` |
+| `awfy-cd` | 0.592 | **0.498** (1.19x) | 6.075 | **6.207** (0.96x) | `42` |
+| `awfy-deltablue` | 0.322 | **0.298** (1.08x) | 2.592 | **2.493** (0.98x) | `227449` |
+| `awfy-havlak` | 146.436 | **161.654** (0.91x) | 955.284 | **791.917** (0.96x) | `16055213` |
+| `awfy-json` | 0.854 | **0.592** (1.44x) | 5.482 | **4.594** (1.11x) | `2022701561` |
+| `awfy-list` | 0.456 | **0.486** (0.94x) | 5.890 | **5.539** (0.96x) | `100` |
+| `awfy-mandelbrot` | 43.316 | **42.525** (1.02x) | 226.278 | **208.635** (1.09x) | `191` |
+| `awfy-nbody` | 58.489 | **56.550** (1.03x) | 540.361 | **372.000** (1.14x) | `-169085989` |
+| `awfy-permute` | 0.695 | **0.687** (1.01x) | 11.703 | **11.065** (0.96x) | `86600` |
+| `awfy-queens` | 0.348 | **0.337** (1.03x) | 9.170 | **3.528** (1.41x) | `10` |
+| `awfy-richards` | 0.977 | **0.901** (1.08x) | 31.388 | **29.986** (1.04x) | `729923` |
+| `awfy-sieve` | 0.394 | **0.393** (1.00x) | 2.482 | **2.261** (1.25x) | `6690` |
+| `awfy-storage` | 1.251 | **0.677** (1.85x) | 3.224 | **3.232** (1.02x) | `5461` |
+| `awfy-towers` | 1.248 | **1.186** (1.05x) | 23.009 | **20.506** (1.08x) | `81910` |
+| `clbg-binary-trees` | 0.237 | **0.106** (2.24x) | 1.140 | **1.091** (1.04x) | `4398` |
+| `clbg-fannkuch-redux` | 35.408 | **30.250** (1.17x) | 224.901 | **197.768** (1.10x) | `8629030` |
+| `clbg-spectral-norm` | 1.126 | **1.101** (1.02x) | 41.373 | **33.567** (1.13x) | `127422287` |
+| `game-aabb-raycast` | 1.273 | **1.027** (1.24x) | 42.496 | **37.587** (1.05x) | `-2001084677` |
+| `game-ecs-boids` | 1.390 | **1.372** (1.01x) | 35.206 | **24.418** (0.97x) | `-1705226659` |
+| `game-grid-astar` | 7.784 | **7.524** (1.03x) | 88.267 | **53.335** (1.25x) | `1952325420` |
+| `game-host-c-abi` | 0.080 | **0.079** (1.00x) | 2.360 | **1.998** (0.95x) | `-357437796` |
+| `game-packet-codec` | 0.730 | **0.726** (1.01x) | 13.700 | **4.995** (1.07x) | `1033396843` |

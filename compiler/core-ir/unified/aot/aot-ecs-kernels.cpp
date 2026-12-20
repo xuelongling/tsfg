@@ -612,11 +612,9 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       std::string colName = colSpecs[ci].componentName + "." + colSpecs[ci].fieldName;
       primaryFn->getArg(static_cast<unsigned>(ci))->setName("col_" + sanitizeSym(colName));
       primaryFn->addParamAttr(static_cast<unsigned>(ci), llvm::Attribute::NoAlias);
-      if (isWasm32) {
-        // Wasm32 ECS SoA columns are strictly 16-byte aligned for simd128 v128.load/v128.store.
-        primaryFn->addParamAttr(static_cast<unsigned>(ci),
-                                llvm::Attribute::getWithAlignment(ctx, llvm::Align(16)));
-      }
+      // All DynamicColumn SoA `field_buffers` (and stack test buffers) are strictly >= 16-byte aligned.
+      primaryFn->addParamAttr(static_cast<unsigned>(ci),
+                              llvm::Attribute::getWithAlignment(ctx, llvm::Align(16)));
       if (!colSpecs[ci].isWrite) {
         primaryFn->addParamAttr(static_cast<unsigned>(ci), llvm::Attribute::ReadOnly);
       }
