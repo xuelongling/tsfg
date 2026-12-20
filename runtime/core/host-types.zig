@@ -66,8 +66,50 @@ pub const StringView = extern struct {
     ptr: [*]const u8,
     len: usize,
 
+    /// 16-byte SIMD parallel ASCII prefix consumer (returns index of first byte >= 0x80 or `bytes.len`).
+    pub inline fn consumeAsciiPrefixSimd16(bytes: []const u8) usize {
+        var i: usize = 0;
+        const Vec16 = @Vector(16, u8);
+        const hi_mask: Vec16 = @splat(0x80);
+        const zero: Vec16 = @splat(0);
+        while (i + 16 <= bytes.len) : (i += 16) {
+            const chunk: Vec16 = bytes[i..][0..16].*;
+            if (@reduce(.Or, (chunk & hi_mask) != zero)) {
+                while (i < bytes.len and bytes[i] < 0x80) : (i += 1) {}
+                return i;
+            }
+        }
+        while (i < bytes.len and bytes[i] < 0x80) : (i += 1) {}
+        return i;
+    }
+
+    /// 16-byte SIMD parallel JSON plain-string scanner: finds the first index `>= start`
+    /// matching `"` (`0x22`), `\` (`0x5C`), or control byte `< 0x20`, or returns `self.len`.
+    pub inline fn scanJsonPlainEndSimd16(self: StringView, start: usize) usize {
+        const bytes = self.ptr[0..self.len];
+        var i: usize = start;
+        const Vec16 = @Vector(16, u8);
+        const q_vec: Vec16 = @splat('"');
+        const bs_vec: Vec16 = @splat(0x5C);
+        const ctrl_vec: Vec16 = @splat(0x20);
+        while (i + 16 <= bytes.len) : (i += 16) {
+            const chunk: Vec16 = bytes[i..][0..16].*;
+            const hit = (chunk == q_vec) | (chunk == bs_vec) | (chunk < ctrl_vec);
+            const mask: u16 = @bitCast(hit);
+            if (mask != 0) return i + @ctz(mask);
+        }
+        while (i < bytes.len) : (i += 1) {
+            const c = bytes[i];
+            if (c == '"' or c == 0x5C or c < 0x20) return i;
+        }
+        return bytes.len;
+    }
+
     pub fn fromStrictUtf8(bytes: []const u8) RuntimeError!StringView {
-        if (!std.unicode.utf8ValidateSlice(bytes)) return error.InvalidUtf8;
+        const ascii_end = consumeAsciiPrefixSimd16(bytes);
+        if (ascii_end < bytes.len) {
+            if (!std.unicode.utf8ValidateSlice(bytes[ascii_end..])) return error.InvalidUtf8;
+        }
         return .{ .ptr = bytes.ptr, .len = bytes.len };
     }
 

@@ -346,7 +346,8 @@ static const FnLowerer::CachedScratchSpanPtr *findCachedScratchSpanForRecv(FnLow
   return (it != fl.activeScratchSpanPtrs.end()) ? &it->second : nullptr;
 }
 
-void bindPostAllocScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal spanVal, llvm::StringRef spanTy) {
+void bindPostAllocScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal spanVal, llvm::StringRef spanTy,
+                                 bool nonEscapingFp) {
   auto &mb = fl.mb;
   if (!mb.useLinuxX64FastIntrinsics() || bid == kInvalidBindingId || fl.isTerminated()) return;
   int32_t ek = resolveScratchSpanElemKindAot(spanTy);
@@ -369,7 +370,88 @@ void bindPostAllocScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal s
   mlir::Value bufBase = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.ptrTy, loadHdr(32));
   mlir::Value dataPtr = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, bufBase,
                                                   llvm::ArrayRef<mlir::LLVM::GEPArg>{mOff64});
-  fl.activeScratchSpanPtrs[bid] = {dataPtr, mLen32, ek, isMutScratchSpanType(stripNullish(spanTy.str()))};
+  const bool isFp = (ek == SCRATCH_ELEM_F32 || ek == SCRATCH_ELEM_F64);
+  fl.activeScratchSpanPtrs[bid] = {dataPtr, mLen32, ek, isMutScratchSpanType(stripNullish(spanTy.str())),
+                                   nonEscapingFp && isFp, mlir::Value{}};
+}
+
+void bindParamScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal spanVal, llvm::StringRef spanTy,
+                             bool attachNoAliasScope) {
+  auto &mb = fl.mb;
+  if (!mb.useLinuxX64FastIntrinsics() || bid == kInvalidBindingId || fl.isTerminated()) return;
+  std::string cleanTy = stripNullish(spanTy.str());
+  if (isUnionType(cleanTy)) return;
+  int32_t ek = resolveScratchSpanElemKindAot(cleanTy);
+  if (ek < 0) return;
+  const bool isWritable = isMutScratchSpanType(cleanTy);
+
+  auto gepI8 = [&](mlir::Value base, int64_t off) -> mlir::Value {
+    if (off == 0) return base;
+    return mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, base,
+                                     llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(off)});
+  };
+  auto loadHdr = [&](int64_t off) -> mlir::Value {
+    return mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.ptrTy, gepI8(fl.engArg, off));
+  };
+
+  // Zero-false-trap validation: if handle is stale/worker-arena/wrong-kind, `len32 = 0` so unused
+  // parameters never trap, and any actual `span[idx]` falls back to `tsfg_rt_scratch_span_*_h`!
+  mlir::Value slotIdx32 = mb.payToI32(spanVal.pay);
+  mlir::Value gen32 = mb.payToI32(mlir::arith::ShRUIOp::create(mb.b, fl.loc(), spanVal.pay, mb.cI64(32)));
+  mlir::Value tc = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i32Ty, loadHdr(16));
+  mlir::Value slotCnt = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i32Ty, loadHdr(56));
+  mlir::Value ok0 = mlir::arith::AndIOp::create(
+      mb.b, fl.loc(),
+      mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, tc, mb.cI32(0)),
+      mlir::arith::AndIOp::create(
+          mb.b, fl.loc(),
+          mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::sgt, gen32, mb.cI32(0)),
+          mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::ult, slotIdx32, slotCnt)));
+
+  auto *valB = fl.createBlock();
+  auto *invB = fl.createBlock();
+  auto *mergeB = fl.createBlock();
+  mergeB->addArgument(mb.ptrTy, fl.loc());
+  mergeB->addArgument(mb.i32Ty, fl.loc());
+  mlir::cf::CondBranchOp::create(mb.b, fl.loc(), ok0, valB, invB);
+
+  mb.b.setInsertionPointToStart(valB);
+  mlir::Value slotsBase = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.ptrTy, loadHdr(48));
+  mlir::Value metaOff = mlir::arith::MulIOp::create(mb.b, fl.loc(), mb.i32ToPay(slotIdx32), mb.cI64(24));
+  mlir::Value metaPtr = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, slotsBase,
+                                                  llvm::ArrayRef<mlir::LLVM::GEPArg>{metaOff});
+  mlir::Value mGen = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i64Ty, metaPtr);
+  mlir::Value mOff64 = mb.i32ToPay(mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i32Ty, gepI8(metaPtr, 8)));
+  mlir::Value mLen32 = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i32Ty, gepI8(metaPtr, 16));
+  mlir::Value mKind8 = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i8Ty, gepI8(metaPtr, 20));
+  mlir::Value okMeta = mlir::arith::AndIOp::create(
+      mb.b, fl.loc(),
+      mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, mGen, mb.i32ToPay(gen32)),
+      mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::eq, mKind8, mb.cI8(static_cast<int8_t>(ek))));
+  if (isWritable) {
+    mlir::Value mMut8 = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i8Ty, gepI8(metaPtr, 21));
+    okMeta = mlir::arith::AndIOp::create(
+        mb.b, fl.loc(), okMeta,
+        mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::ne, mMut8, mb.cI8(0)));
+  }
+  mlir::Value bufBase = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.ptrTy, loadHdr(32));
+  mlir::Value rawPtr = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, bufBase,
+                                                 llvm::ArrayRef<mlir::LLVM::GEPArg>{mOff64});
+  mlir::Value selPtr = mlir::arith::SelectOp::create(mb.b, fl.loc(), okMeta, rawPtr, mb.cNullPtr());
+  mlir::Value selLen = mlir::arith::SelectOp::create(mb.b, fl.loc(), okMeta, mLen32, mb.cI32(0));
+  mlir::cf::BranchOp::create(mb.b, fl.loc(), mergeB, mlir::ValueRange{selPtr, selLen});
+
+  mb.b.setInsertionPointToStart(invB);
+  mlir::cf::BranchOp::create(mb.b, fl.loc(), mergeB, mlir::ValueRange{mb.cNullPtr(), mb.cI32(0)});
+
+  mb.b.setInsertionPointToStart(mergeB);
+  mlir::Value finalPtr = mergeB->getArgument(0);
+  mlir::Value finalLen = mergeB->getArgument(1);
+  if (attachNoAliasScope) {
+    const int32_t domId = static_cast<int32_t>(mb.nextNoAliasLoopDomId++);
+    finalPtr = mb.callRet("__tsfg_noalias_view_ptr", mb.ptrTy, {finalPtr, mb.cI32(domId), mb.cI32(0)});
+  }
+  fl.activeScratchSpanPtrs[bid] = {finalPtr, finalLen, ek, isWritable, false, spanVal.pay};
 }
 
 static mlir::Value boxedScalarToF32(FnLowerer &fl, BoxedVal bv, llvm::StringRef srcTy) {
@@ -436,10 +518,24 @@ static void emitCachedScratchStore(FnLowerer &fl, const FnLowerer::CachedScratch
   auto inB = mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::ult, idx32, cs.len32);
   auto *okB = fl.createBlock();
   auto *trapB = fl.createBlock();
+  auto *doneStoreB = cs.fallbackHandlePay ? fl.createBlock() : nullptr;
   mlir::cf::CondBranchOp::create(mb.b, fl.loc(), inB, okB, trapB);
   mb.b.setInsertionPointToStart(trapB);
-  fl.emitSetTrap(RT_TRAP_BOUNDS);
+  if (cs.fallbackHandlePay) {
+    mb.storeTsfgVal(fl.tmpValBuf, v);
+    mb.callVoid("tsfg_rt_scratch_span_set_h", {fl.engArg, cs.fallbackHandlePay, idx32, fl.tmpValBuf});
+    fl.emitCheckTrapOnly();
+    if (!fl.isTerminated()) mlir::cf::BranchOp::create(mb.b, fl.loc(), doneStoreB);
+  } else {
+    fl.emitSetTrap(RT_TRAP_BOUNDS);
+  }
   mb.b.setInsertionPointToStart(okB);
+  auto finishOkStore = [&]() {
+    if (doneStoreB) {
+      mlir::cf::BranchOp::create(mb.b, fl.loc(), doneStoreB);
+      mb.b.setInsertionPointToStart(doneStoreB);
+    }
+  };
 
   mlir::Value idx64 = mlir::arith::ExtUIOp::create(mb.b, fl.loc(), mb.i64Ty, idx32);
   switch (cs.elemKind) {
@@ -448,51 +544,58 @@ static void emitCachedScratchStore(FnLowerer &fl, const FnLowerer::CachedScratch
     auto b8 = mlir::arith::ExtUIOp::create(mb.b, fl.loc(), mb.i8Ty,
                                            mlir::arith::CmpIOp::create(mb.b, fl.loc(), mlir::arith::CmpIPredicate::ne, v.pay, mb.cI64(0)));
     mlir::LLVM::StoreOp::create(mb.b, fl.loc(), b8, ep);
+    finishOkStore();
     return;
   }
   case SCRATCH_ELEM_I8:
   case SCRATCH_ELEM_U8: {
     auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
     mlir::LLVM::StoreOp::create(mb.b, fl.loc(), mlir::arith::TruncIOp::create(mb.b, fl.loc(), mb.i8Ty, v.pay), ep);
+    finishOkStore();
     return;
   }
   case SCRATCH_ELEM_I16:
   case SCRATCH_ELEM_U16: {
     auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i16Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
     mlir::LLVM::StoreOp::create(mb.b, fl.loc(), mlir::arith::TruncIOp::create(mb.b, fl.loc(), mb.i16Ty, v.pay), ep);
+    finishOkStore();
     return;
   }
   case SCRATCH_ELEM_I32:
   case SCRATCH_ELEM_U32: {
     auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i32Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
     mlir::LLVM::StoreOp::create(mb.b, fl.loc(), mb.payToI32(v.pay), ep);
+    finishOkStore();
     return;
   }
   case SCRATCH_ELEM_F32: {
     auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.f32Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
     mlir::Value fv = boxedScalarToF32(fl, v, "");
-    if (!mb.currentFnFastMath) {
+    if (!mb.currentFnFastMath && !cs.nonEscapingFpBuffer) {
       auto isNan = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::UNO, fv, fv);
       auto qnanF = mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f32Ty, mb.cI32(static_cast<int32_t>(0x7fc00000U)));
       fv = mlir::arith::SelectOp::create(mb.b, fl.loc(), isNan, qnanF, fv);
     }
     mlir::LLVM::StoreOp::create(mb.b, fl.loc(), fv, ep);
+    finishOkStore();
     return;
   }
   case SCRATCH_ELEM_F64: {
     auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.f64Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
     mlir::Value dv = boxedScalarToF64(fl, v);
-    if (!mb.currentFnFastMath) {
+    if (!mb.currentFnFastMath && !cs.nonEscapingFpBuffer) {
       auto isNan = mlir::arith::CmpFOp::create(mb.b, fl.loc(), mlir::arith::CmpFPredicate::UNO, dv, dv);
       auto qnanD = mlir::arith::BitcastOp::create(mb.b, fl.loc(), mb.f64Ty, mb.cI64(static_cast<int64_t>(0x7ff8000000000000ULL)));
       dv = mlir::arith::SelectOp::create(mb.b, fl.loc(), isNan, qnanD, dv);
     }
     mlir::LLVM::StoreOp::create(mb.b, fl.loc(), dv, ep);
+    finishOkStore();
     return;
   }
   default: {
     auto ep = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i64Ty, cs.dataPtr, llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
     mlir::LLVM::StoreOp::create(mb.b, fl.loc(), v.pay, ep);
+    finishOkStore();
     return;
   }
   }

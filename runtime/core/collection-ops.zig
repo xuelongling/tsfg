@@ -21,6 +21,48 @@ const unpackVal = values.unpackVal;
 
 const BUCKET_EMPTY: u32 = 0;
 const BUCKET_TOMB: u32 = 0xFFFFFFFF;
+pub const BUCKET_SLOT_MASK: u32 = 0x00FF_FFFF;
+
+/// Swift/Rattle-style 32-byte static `TypeLayoutWitness` descriptor for unboxed generic containers (`T6-5`).
+pub const TypeLayoutWitness = extern struct {
+    elem_size: u32,
+    elem_align: u16,
+    val_tag: u16,
+    eq_kind: u8, // 0 = sameValueZero, 1 = i32_exact, 2 = u64_bits, 3 = gc_ref_id, 4 = string_wtf8
+    is_gc_ref: u8,
+    reserved_u16: u16 = 0,
+    reserved_u32: u32 = 0,
+    hash_seed: u64 = 0,
+    ptr_bitmap: u64 = 0,
+
+    comptime {
+        if (@sizeOf(TypeLayoutWitness) != 32) @compileError("TypeLayoutWitness must be 32 bytes");
+    }
+};
+
+pub const WITNESS_I32 = TypeLayoutWitness{ .elem_size = 4, .elem_align = 4, .val_tag = values.TAG_I32, .eq_kind = 1, .is_gc_ref = 0, .hash_seed = 0x1111_2222_3333_4444 };
+pub const WITNESS_F64 = TypeLayoutWitness{ .elem_size = 8, .elem_align = 8, .val_tag = values.TAG_F64, .eq_kind = 0, .is_gc_ref = 0 };
+pub const WITNESS_REF = TypeLayoutWitness{ .elem_size = 8, .elem_align = 8, .val_tag = values.TAG_REF, .eq_kind = 3, .is_gc_ref = 1, .ptr_bitmap = 1 };
+pub const WITNESS_STRING = TypeLayoutWitness{ .elem_size = 8, .elem_align = 8, .val_tag = values.TAG_STRING, .eq_kind = 4, .is_gc_ref = 1, .ptr_bitmap = 1 };
+
+/// SwissTable-style 8-bit `h2` fingerprint mapped to `1..254` (never `0x00` EMPTY or `0xFF` TOMB).
+pub inline fn h2FromHash(full_hash: u64) u8 {
+    const raw: u8 = @truncate(full_hash >> 56);
+    return if (raw == 0) 1 else if (raw == 0xFF) 0xFE else raw;
+}
+
+pub inline fn packBucket(h2: u8, slot_zero_based: usize) u32 {
+    std.debug.assert(slot_zero_based + 1 <= BUCKET_SLOT_MASK);
+    return (@as(u32, h2) << 24) | @as(u32, @intCast(slot_zero_based + 1));
+}
+
+pub inline fn bucketH2Matches(b: u32, h2: u8) bool {
+    return @as(u8, @truncate(b >> 24)) == h2;
+}
+
+pub inline fn bucketSlotIndex(b: u32) usize {
+    return @as(usize, b & BUCKET_SLOT_MASK) - 1;
+}
 
 inline fn readBucket(bytes: []const u8, idx: usize) u32 {
     return std.mem.readInt(u32, bytes[idx * 4 ..][0..4], .little);
@@ -69,14 +111,16 @@ pub inline fn mapFindSlotRef(map_obj: *const GcObject, key_tag: u16, key_obj: *c
     if (bcount == 0 or map_obj.aux_u32 == 0) return null;
     const mask = bcount - 1;
     const target_id = key_obj.id;
-    var h: usize = @intCast(values.hashU64(target_id ^ (@as(u64, key_tag) << 56)) & mask);
+    const full_hash = values.hashU64(target_id ^ (@as(u64, key_tag) << 56));
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
     var probes: usize = 0;
     const sc = map_obj.scalars;
     while (probes < bcount) : (probes += 1) {
         const b = readBucket(map_obj.bytes, h);
         if (b == BUCKET_EMPTY) return null;
-        if (b != BUCKET_TOMB) {
-            const slot: usize = b - 1;
+        if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
             const ktag: u16 = @truncate(sc[4 * slot]);
             if (ktag == key_tag and sc[4 * slot + 1] == target_id) return slot;
         }
@@ -89,14 +133,16 @@ pub inline fn mapFindSlotI32(map_obj: *const GcObject, key_i32: i32) ?usize {
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return null;
     const mask = bcount - 1;
-    var h: usize = @intCast(hashI32Key(key_i32) & mask);
+    const full_hash = hashI32Key(key_i32);
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
     var probes: usize = 0;
     const sc = map_obj.scalars;
     while (probes < bcount) : (probes += 1) {
         const b = readBucket(map_obj.bytes, h);
         if (b == BUCKET_EMPTY) return null;
-        if (b != BUCKET_TOMB) {
-            const slot: usize = b - 1;
+        if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
             const meta = sc[4 * slot];
             const ktag: u16 = @truncate(meta);
             if (ktag == values.TAG_I32) {
@@ -116,13 +162,15 @@ fn mapFindSlot(map_obj: *const GcObject, key: TsfgVal) ?usize {
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return null;
     const mask = bcount - 1;
-    var h: usize = @intCast(hashTsfgVal(key) & mask);
+    const full_hash = hashTsfgVal(key);
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
     var probes: usize = 0;
     while (probes < bcount) : (probes += 1) {
         const b = readBucket(map_obj.bytes, h);
         if (b == BUCKET_EMPTY) return null;
-        if (b != BUCKET_TOMB) {
-            const slot: usize = b - 1;
+        if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
             const k = unpackVal(map_obj.scalars[4 * slot], map_obj.scalars[4 * slot + 1], map_obj.edges[2 * slot]);
             if (k.tag != TAG_DELETED_SLOT and sameValueZero(k, key)) return slot;
         }
@@ -180,12 +228,14 @@ pub fn mapSetI32(rt: *R06Runtime, map_slot: *?*GcObject, key_i32: i32, val_in: T
     }
     const cur_bcount = m.bytes.len / 4;
     const mask = cur_bcount - 1;
-    var h: usize = @intCast(hashI32Key(key_i32) & mask);
+    const ins_hash = hashI32Key(key_i32);
+    const h2 = h2FromHash(ins_hash);
+    var h: usize = @intCast(ins_hash & mask);
     while (true) {
         const b = readBucket(m.bytes, h);
         if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
             if (b == BUCKET_TOMB and m.aux_u64 > 0) m.aux_u64 -= 1;
-            writeBucket(m.bytes, h, @intCast(slot + 1));
+            writeBucket(m.bytes, h, packBucket(h2, slot));
             break;
         }
         h = (h + 1) & mask;
@@ -256,12 +306,14 @@ pub fn mapSetRef(rt: *R06Runtime, map_slot: *?*GcObject, key_tag: u16, key_obj_i
     }
     const cur_bcount = m.bytes.len / 4;
     const mask = cur_bcount - 1;
-    var h: usize = @intCast(values.hashU64(kc.id ^ (@as(u64, key_tag) << 56)) & mask);
+    const ins_hash = values.hashU64(kc.id ^ (@as(u64, key_tag) << 56));
+    const h2 = h2FromHash(ins_hash);
+    var h: usize = @intCast(ins_hash & mask);
     while (true) {
         const b = readBucket(m.bytes, h);
         if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
             if (b == BUCKET_TOMB and m.aux_u64 > 0) m.aux_u64 -= 1;
-            writeBucket(m.bytes, h, @intCast(slot + 1));
+            writeBucket(m.bytes, h, packBucket(h2, slot));
             break;
         }
         h = (h + 1) & mask;
@@ -286,13 +338,15 @@ pub fn mapDelete(rt: *R06Runtime, map_obj: *GcObject, key: TsfgVal) RuntimeError
     const bcount = map_obj.bytes.len / 4;
     if (bcount == 0 or map_obj.aux_u32 == 0) return false;
     const mask = bcount - 1;
-    var h: usize = @intCast(hashTsfgVal(key) & mask);
+    const del_hash = hashTsfgVal(key);
+    const h2 = h2FromHash(del_hash);
+    var h: usize = @intCast(del_hash & mask);
     var probes: usize = 0;
     while (probes < bcount) : (probes += 1) {
         const b = readBucket(map_obj.bytes, h);
         if (b == BUCKET_EMPTY) return false;
-        if (b != BUCKET_TOMB) {
-            const slot: usize = b - 1;
+        if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
             const k = unpackVal(map_obj.scalars[4 * slot], map_obj.scalars[4 * slot + 1], map_obj.edges[2 * slot]);
             if (k.tag != TAG_DELETED_SLOT and sameValueZero(k, key)) {
                 writeBucket(map_obj.bytes, h, BUCKET_TOMB);
@@ -372,9 +426,10 @@ fn mapRehashAndGrow(rt: *R06Runtime, map_slot: *?*GcObject, k_pin: *?*GcObject, 
             try rt.gc.writeEdge(m, 2 * r, null);
             try rt.gc.writeEdge(m, 2 * r + 1, null);
         }
-        var h: usize = @intCast(hashTsfgVal(k) & mask);
+        const rh = hashTsfgVal(k);
+        var h: usize = @intCast(rh & mask);
         while (readBucket(m.bytes, h) != BUCKET_EMPTY) h = (h + 1) & mask;
-        writeBucket(m.bytes, h, @intCast(write_slot + 1));
+        writeBucket(m.bytes, h, packBucket(h2FromHash(rh), write_slot));
         write_slot += 1;
     }
     m.aux_u32 = @intCast(write_slot);
@@ -433,12 +488,14 @@ pub fn mapSet(rt: *R06Runtime, map_slot: *?*GcObject, key_in: TsfgVal, val_in: T
 
     const cur_bcount = m.bytes.len / 4;
     const mask = cur_bcount - 1;
-    var h: usize = @intCast(hashTsfgVal(key) & mask);
+    const ins_hash = hashTsfgVal(key);
+    const h2 = h2FromHash(ins_hash);
+    var h: usize = @intCast(ins_hash & mask);
     while (true) {
         const b = readBucket(m.bytes, h);
         if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
             if (b == BUCKET_TOMB and m.aux_u64 > 0) m.aux_u64 -= 1;
-            writeBucket(m.bytes, h, @intCast(slot + 1));
+            writeBucket(m.bytes, h, packBucket(h2, slot));
             break;
         }
         h = (h + 1) & mask;
@@ -513,14 +570,16 @@ pub inline fn setFindSlotI32(set_obj: *const GcObject, val_i32: i32) ?usize {
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return null;
     const mask = bcount - 1;
-    var h: usize = @intCast(hashI32Key(val_i32) & mask);
+    const full_hash = hashI32Key(val_i32);
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
     var probes: usize = 0;
     const sc = set_obj.scalars;
     while (probes < bcount) : (probes += 1) {
         const b = readBucket(set_obj.bytes, h);
         if (b == BUCKET_EMPTY) return null;
-        if (b != BUCKET_TOMB) {
-            const slot: usize = b - 1;
+        if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
             const meta = sc[2 * slot];
             const etag: u16 = @truncate(meta);
             if (etag == values.TAG_I32) {
@@ -540,13 +599,15 @@ fn setFindSlot(set_obj: *const GcObject, val: TsfgVal) ?usize {
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return null;
     const mask = bcount - 1;
-    var h: usize = @intCast(hashTsfgVal(val) & mask);
+    const full_hash = hashTsfgVal(val);
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
     var probes: usize = 0;
     while (probes < bcount) : (probes += 1) {
         const b = readBucket(set_obj.bytes, h);
         if (b == BUCKET_EMPTY) return null;
-        if (b != BUCKET_TOMB) {
-            const slot: usize = b - 1;
+        if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
             const elem = unpackVal(set_obj.scalars[2 * slot], set_obj.scalars[2 * slot + 1], set_obj.edges[slot]);
             if (elem.tag != TAG_DELETED_SLOT and sameValueZero(elem, val)) return slot;
         }
@@ -576,12 +637,14 @@ pub fn setAddI32(rt: *R06Runtime, set_slot: *?*GcObject, val_i32: i32) RuntimeEr
     if (s.edges[slot] != null) try rt.gc.writeEdge(s, slot, null);
     const cur_bcount = s.bytes.len / 4;
     const mask = cur_bcount - 1;
-    var h: usize = @intCast(hashI32Key(val_i32) & mask);
+    const ins_hash = hashI32Key(val_i32);
+    const h2 = h2FromHash(ins_hash);
+    var h: usize = @intCast(ins_hash & mask);
     while (true) {
         const b = readBucket(s.bytes, h);
         if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
             if (b == BUCKET_TOMB and s.aux_u64 > 0) s.aux_u64 -= 1;
-            writeBucket(s.bytes, h, @intCast(slot + 1));
+            writeBucket(s.bytes, h, packBucket(h2, slot));
             break;
         }
         h = (h + 1) & mask;
@@ -595,14 +658,16 @@ pub inline fn setFindSlotRef(set_obj: *const GcObject, val_tag: u16, val_obj: *c
     if (bcount == 0 or set_obj.aux_u32 == 0) return null;
     const mask = bcount - 1;
     const target_id = val_obj.id;
-    var h: usize = @intCast(values.hashU64(target_id ^ (@as(u64, val_tag) << 56)) & mask);
+    const full_hash = values.hashU64(target_id ^ (@as(u64, val_tag) << 56));
+    const h2 = h2FromHash(full_hash);
+    var h: usize = @intCast(full_hash & mask);
     var probes: usize = 0;
     const sc = set_obj.scalars;
     while (probes < bcount) : (probes += 1) {
         const b = readBucket(set_obj.bytes, h);
         if (b == BUCKET_EMPTY) return null;
-        if (b != BUCKET_TOMB) {
-            const slot: usize = b - 1;
+        if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
             const etag: u16 = @truncate(sc[2 * slot]);
             if (etag == val_tag and sc[2 * slot + 1] == target_id) return slot;
         }
@@ -641,12 +706,14 @@ pub fn setAddRef(rt: *R06Runtime, set_slot: *?*GcObject, val_tag: u16, val_obj_i
     try rt.gc.writeEdge(s, slot, vc);
     const cur_bcount = s.bytes.len / 4;
     const mask = cur_bcount - 1;
-    var h: usize = @intCast(values.hashU64(vc.id ^ (@as(u64, val_tag) << 56)) & mask);
+    const ins_hash = values.hashU64(vc.id ^ (@as(u64, val_tag) << 56));
+    const h2 = h2FromHash(ins_hash);
+    var h: usize = @intCast(ins_hash & mask);
     while (true) {
         const b = readBucket(s.bytes, h);
         if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
             if (b == BUCKET_TOMB and s.aux_u64 > 0) s.aux_u64 -= 1;
-            writeBucket(s.bytes, h, @intCast(slot + 1));
+            writeBucket(s.bytes, h, packBucket(h2, slot));
             break;
         }
         h = (h + 1) & mask;
@@ -665,13 +732,15 @@ pub fn setDelete(rt: *R06Runtime, set_obj: *GcObject, val: TsfgVal) RuntimeError
     const bcount = set_obj.bytes.len / 4;
     if (bcount == 0 or set_obj.aux_u32 == 0) return false;
     const mask = bcount - 1;
-    var h: usize = @intCast(hashTsfgVal(val) & mask);
+    const del_hash = hashTsfgVal(val);
+    const h2 = h2FromHash(del_hash);
+    var h: usize = @intCast(del_hash & mask);
     var probes: usize = 0;
     while (probes < bcount) : (probes += 1) {
         const b = readBucket(set_obj.bytes, h);
         if (b == BUCKET_EMPTY) return false;
-        if (b != BUCKET_TOMB) {
-            const slot: usize = b - 1;
+        if (b != BUCKET_TOMB and bucketH2Matches(b, h2)) {
+            const slot: usize = bucketSlotIndex(b);
             const elem = unpackVal(set_obj.scalars[2 * slot], set_obj.scalars[2 * slot + 1], set_obj.edges[slot]);
             if (elem.tag != TAG_DELETED_SLOT and sameValueZero(elem, val)) {
                 writeBucket(set_obj.bytes, h, BUCKET_TOMB);
@@ -738,9 +807,10 @@ fn setRehashAndGrow(rt: *R06Runtime, set_slot: *?*GcObject, v_pin: *?*GcObject) 
             s.scalars[2 * r + 1] = 0;
             try rt.gc.writeEdge(s, r, null);
         }
-        var h: usize = @intCast(hashTsfgVal(elem) & mask);
+        const rh = hashTsfgVal(elem);
+        var h: usize = @intCast(rh & mask);
         while (readBucket(s.bytes, h) != BUCKET_EMPTY) h = (h + 1) & mask;
-        writeBucket(s.bytes, h, @intCast(write_slot + 1));
+        writeBucket(s.bytes, h, packBucket(h2FromHash(rh), write_slot));
         write_slot += 1;
     }
     s.aux_u32 = @intCast(write_slot);
@@ -775,12 +845,14 @@ pub fn setAdd(rt: *R06Runtime, set_slot: *?*GcObject, val_in: TsfgVal) RuntimeEr
 
     const cur_bcount = s.bytes.len / 4;
     const mask = cur_bcount - 1;
-    var h: usize = @intCast(hashTsfgVal(val) & mask);
+    const ins_hash = hashTsfgVal(val);
+    const h2 = h2FromHash(ins_hash);
+    var h: usize = @intCast(ins_hash & mask);
     while (true) {
         const b = readBucket(s.bytes, h);
         if (b == BUCKET_EMPTY or b == BUCKET_TOMB) {
             if (b == BUCKET_TOMB and s.aux_u64 > 0) s.aux_u64 -= 1;
-            writeBucket(s.bytes, h, @intCast(slot + 1));
+            writeBucket(s.bytes, h, packBucket(h2, slot));
             break;
         }
         h = (h + 1) & mask;
@@ -844,3 +916,21 @@ pub fn setValuesArray(rt: *R06Runtime, set_slot: *?*GcObject) RuntimeError!*GcOb
     return pin[1].ptr.?;
 }
 
+
+/// Witness-driven unboxed generic Map lookup (`T6-5` `TypeLayoutWitness` fast path).
+pub fn mapGetByWitness(map_obj: *const GcObject, witness: *const TypeLayoutWitness, key_bits: u64, key_obj: ?*GcObject) RuntimeError!TsfgVal {
+    return switch (witness.eq_kind) {
+        1 => mapGetI32(map_obj, @bitCast(@as(u32, @truncate(key_bits)))),
+        3 => mapGetRef(map_obj, witness.val_tag, key_obj),
+        else => mapGet(map_obj, if (witness.is_gc_ref != 0 and key_obj != null) TsfgVal.fromManaged(witness.val_tag, key_obj.?) else .{ .tag = witness.val_tag, .payload = key_bits }),
+    };
+}
+
+/// Witness-driven unboxed generic Set membership query (`T6-5` `TypeLayoutWitness` fast path).
+pub fn setHasByWitness(set_obj: *const GcObject, witness: *const TypeLayoutWitness, val_bits: u64, val_obj: ?*GcObject) RuntimeError!bool {
+    return switch (witness.eq_kind) {
+        1 => setHasI32(set_obj, @bitCast(@as(u32, @truncate(val_bits)))),
+        3 => setHasRef(set_obj, witness.val_tag, val_obj),
+        else => setHas(set_obj, if (witness.is_gc_ref != 0 and val_obj != null) TsfgVal.fromManaged(witness.val_tag, val_obj.?) else .{ .tag = witness.val_tag, .payload = val_bits }),
+    };
+}

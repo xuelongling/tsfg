@@ -613,3 +613,33 @@ test "E1 Worker-local ValueArena TLS binding across multi-threaded PersistentThr
         try std.testing.expectEqual(expected, results[idx]);
     }
 }
+
+test "TypeLayoutWitness SwissTable h2 and StringView SIMD JSON scan" {
+    const allocator = std.testing.allocator;
+    const rt_inst = try rt_mod.R06Runtime.create(allocator, 2 * 1024 * 1024, 4096);
+    defer rt_inst.destroy();
+
+    const m_opt: ?*gc_mod.GcObject = try rt_inst.allocMap();
+    var root_slots = [_]gc_mod.RootSlot{.{ .kind = .live_ref, .ptr = m_opt }};
+    var rf = gc_mod.RootFrame{ .slots = &root_slots };
+    rt_inst.gc.pushRootFrame(&rf);
+    defer rt_inst.gc.popRootFrame(&rf);
+
+    for (0..64) |k| {
+        const ki: i32 = @intCast(@as(isize, @intCast(k)) * 17 - 100);
+        try rt_inst.mapSetI32(&root_slots[0].ptr, ki, rt_mod.TsfgVal.fromI32(ki * 3));
+    }
+    const m = root_slots[0].ptr.?;
+    for (0..64) |k| {
+        const ki: i32 = @intCast(@as(isize, @intCast(k)) * 17 - 100);
+        const got = try rt_mod.collection_ops.mapGetByWitness(m, &rt_mod.collection_ops.WITNESS_I32, @as(u32, @bitCast(ki)), null);
+        try std.testing.expectEqual(rt_mod.values.TAG_I32, got.tag);
+        try std.testing.expectEqual(ki * 3, got.asI32());
+    }
+    const miss = try rt_mod.collection_ops.mapGetByWitness(m, &rt_mod.collection_ops.WITNESS_I32, @as(u32, @bitCast(@as(i32, 999999))), null);
+    try std.testing.expectEqual(rt_mod.values.TAG_UNDEFINED, miss.tag);
+
+    const sample = "hello_world_simd_json_scanner_1234567890\"tail";
+    const sv = try rt_mod.values.StringView.fromStrictUtf8(sample);
+    try std.testing.expectEqual(@as(usize, 40), sv.scanJsonPlainEndSimd16(0));
+}

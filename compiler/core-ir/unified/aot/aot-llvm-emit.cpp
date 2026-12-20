@@ -757,6 +757,30 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     inlineAllCallsToWrapper(orig, w);
   }
 
+  const auto *packedAllocFn = llvmMod.getFunction("tsfg_rt_alloc_packed_array");
+  const auto *byteAllocFn = llvmMod.getFunction("tsfg_rt_alloc_byte_array");
+  uint32_t modPackedKindsMask = 0;
+  if (byteAllocFn && !byteAllocFn->use_empty()) {
+    modPackedKindsMask |= (1u << 1);
+  }
+  if (packedAllocFn && !packedAllocFn->use_empty()) {
+    for (const llvm::User *u : packedAllocFn->users()) {
+      const auto *cb = llvm::dyn_cast<llvm::CallBase>(u);
+      if (cb && cb->getCalledFunction() == packedAllocFn && cb->arg_size() >= 2) {
+        if (const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(cb->getArgOperand(1))) {
+          uint64_t kv = ci->getZExtValue();
+          if (kv > 0 && kv < 16) modPackedKindsMask |= (1u << static_cast<uint32_t>(kv));
+          else modPackedKindsMask = 0xFFFFu;
+        } else {
+          modPackedKindsMask = 0xFFFFu;
+        }
+      } else {
+        modPackedKindsMask = 0xFFFFu;
+      }
+    }
+  }
+  const bool modHasPackedArrayAlloc = (modPackedKindsMask != 0);
+
   // Helper builder to emit packed/boxed array element read from verified (arr, idx64)
   auto emitArrayReadFromVerified = [&](llvm::Function *w, llvm::BasicBlock *startB,
                                        llvm::Value *arr, llvm::Value *idx64,
@@ -764,26 +788,49 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::IRBuilder<> b(startB);
     auto *aux64 = ldScoped(b, i64Ty, gepByteOffset(b, i8Ty, arr, 64), asGcHdr, naGcHdr);
     auto *boxB = llvm::BasicBlock::Create(ctx, "arr.box", w);
-    auto *u8B = llvm::BasicBlock::Create(ctx, "arr.u8", w);
-    auto *i8B = llvm::BasicBlock::Create(ctx, "arr.i8", w);
-    auto *boolB = llvm::BasicBlock::Create(ctx, "arr.bool", w);
-    auto *i32B = llvm::BasicBlock::Create(ctx, "arr.i32", w);
-    auto *u32B = llvm::BasicBlock::Create(ctx, "arr.u32", w);
-    auto *f32B = llvm::BasicBlock::Create(ctx, "arr.f32", w);
-    auto *i64B = llvm::BasicBlock::Create(ctx, "arr.i64", w);
-    auto *u64B = llvm::BasicBlock::Create(ctx, "arr.u64", w);
-    auto *f64B = llvm::BasicBlock::Create(ctx, "arr.f64", w);
+    if (!modHasPackedArrayAlloc) {
+      b.CreateCondBr(b.CreateICmpEQ(aux64, b.getInt64(0)), boxB, slowB, hotWeights);
+      b.SetInsertPoint(boxB);
+      auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 16), asGcHdr, naGcHdr);
+      auto *i2 = b.CreateShl(idx64, b.getInt64(1));
+      auto *meta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, i2), asPay, naPay);
+      auto *tag16 = b.CreateTrunc(meta, i16Ty);
+      auto *isMng = emitIsManagedTag16(b, tag16);
+      auto *mngB = llvm::BasicBlock::Create(ctx, "arr.box.mng", w);
+      auto *sclB = llvm::BasicBlock::Create(ctx, "arr.box.scl", w);
+      b.CreateCondBr(isMng, mngB, sclB);
+
+      b.SetInsertPoint(mngB);
+      auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 32), asGcHdr, naGcHdr);
+      auto *ep = ldScoped(b, ptrTy, b.CreateInBoundsGEP(ptrTy, eptr, idx64), asPay, naPay);
+      b.CreateRet(makePair(b, pairTy, meta, b.CreatePtrToInt(ep, i64Ty)));
+
+      b.SetInsertPoint(sclB);
+      auto *pay = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(i2, b.getInt64(1))), asPay, naPay);
+      b.CreateRet(makePair(b, pairTy, meta, pay));
+      return;
+    }
+    auto hasK = [&](uint32_t k) { return (modPackedKindsMask & (1u << k)) != 0; };
+    auto *u8B = hasK(1) ? llvm::BasicBlock::Create(ctx, "arr.u8", w) : nullptr;
+    auto *i8B = hasK(2) ? llvm::BasicBlock::Create(ctx, "arr.i8", w) : nullptr;
+    auto *boolB = hasK(3) ? llvm::BasicBlock::Create(ctx, "arr.bool", w) : nullptr;
+    auto *i32B = hasK(6) ? llvm::BasicBlock::Create(ctx, "arr.i32", w) : nullptr;
+    auto *u32B = hasK(7) ? llvm::BasicBlock::Create(ctx, "arr.u32", w) : nullptr;
+    auto *f32B = hasK(8) ? llvm::BasicBlock::Create(ctx, "arr.f32", w) : nullptr;
+    auto *i64B = hasK(9) ? llvm::BasicBlock::Create(ctx, "arr.i64", w) : nullptr;
+    auto *u64B = hasK(10) ? llvm::BasicBlock::Create(ctx, "arr.u64", w) : nullptr;
+    auto *f64B = hasK(11) ? llvm::BasicBlock::Create(ctx, "arr.f64", w) : nullptr;
     auto *sw = b.CreateSwitch(aux64, slowB, 10);
     sw->addCase(b.getInt64(0), boxB);
-    sw->addCase(b.getInt64(1), u8B);
-    sw->addCase(b.getInt64(2), i8B);
-    sw->addCase(b.getInt64(3), boolB);
-    sw->addCase(b.getInt64(6), i32B);
-    sw->addCase(b.getInt64(7), u32B);
-    sw->addCase(b.getInt64(8), f32B);
-    sw->addCase(b.getInt64(9), i64B);
-    sw->addCase(b.getInt64(10), u64B);
-    sw->addCase(b.getInt64(11), f64B);
+    if (u8B) sw->addCase(b.getInt64(1), u8B);
+    if (i8B) sw->addCase(b.getInt64(2), i8B);
+    if (boolB) sw->addCase(b.getInt64(3), boolB);
+    if (i32B) sw->addCase(b.getInt64(6), i32B);
+    if (u32B) sw->addCase(b.getInt64(7), u32B);
+    if (f32B) sw->addCase(b.getInt64(8), f32B);
+    if (i64B) sw->addCase(b.getInt64(9), i64B);
+    if (u64B) sw->addCase(b.getInt64(10), u64B);
+    if (f64B) sw->addCase(b.getInt64(11), f64B);
 
     {
       b.SetInsertPoint(boxB);
@@ -806,6 +853,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       b.CreateRet(makePair(b, pairTy, meta, pay));
     }
     auto emitPackedRead = [&](llvm::BasicBlock *bb, llvm::Type *ldTy, uint16_t tag, bool isSigned8, bool isBool) {
+      if (!bb) return;
       b.SetInsertPoint(bb);
       auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
       llvm::Value *raw = ldScoped(b, ldTy, b.CreateInBoundsGEP(ldTy, bptr, idx64), asPay, naPay);
@@ -861,7 +909,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     emitArrayReadFromVerified(w, fastB, arr, idx64, slowB);
 
     b.SetInsertPoint(slowB);
-    b.CreateRet(b.CreateCall(orig, {eng, arr, idx32}));
+    { auto *sc = b.CreateCall(orig, {eng, arr, idx32}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); b.CreateRet(sc); }
     inlineAllCallsToWrapper(orig, w);
   }
 
@@ -889,7 +937,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpNE(arr, llvm::ConstantPointerNull::get(ptrTy)), fastB, slowB, hotWeights);
     emitArrayReadFromVerified(w, fastB, arr, effIdx64, slowB);
     b.SetInsertPoint(slowB);
-    b.CreateRet(b.CreateCall(orig, {eng, sp, idx32}));
+    { auto *sc = b.CreateCall(orig, {eng, sp, idx32}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); b.CreateRet(sc); }
     inlineAllCallsToWrapper(orig, w);
   }
 
@@ -952,23 +1000,42 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
 
     b.SetInsertPoint(dispB);
     auto *boxB = llvm::BasicBlock::Create(ctx, "aw.box", w);
-    auto *u8B = llvm::BasicBlock::Create(ctx, "aw.u8", w);
-    auto *boolB = llvm::BasicBlock::Create(ctx, "aw.bool", w);
-    auto *i32B = llvm::BasicBlock::Create(ctx, "aw.i32", w);
-    auto *f32B = llvm::BasicBlock::Create(ctx, "aw.f32", w);
-    auto *i64B = llvm::BasicBlock::Create(ctx, "aw.i64", w);
-    auto *f64B = llvm::BasicBlock::Create(ctx, "aw.f64", w);
+    if (!modHasPackedArrayAlloc) {
+      b.CreateCondBr(b.CreateICmpEQ(aux64, b.getInt64(0)), boxB, slowB, hotWeights);
+      b.SetInsertPoint(boxB);
+      auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 16), asGcHdr, naGcHdr);
+      auto *eptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 32), asGcHdr, naGcHdr);
+      auto *curEdge = ldScoped(b, ptrTy, b.CreateInBoundsGEP(ptrTy, eptr, idx64), asPay, naPay);
+      auto *marking = ldScoped(b, i8Ty, loadFastHdrPtr(b, eng, 72), asGcCtrl, naGcCtrl);
+      auto *okScalar = b.CreateOr(b.CreateICmpEQ(curEdge, nullPtr), b.CreateICmpEQ(marking, b.getInt8(0)));
+      auto *stSclB = llvm::BasicBlock::Create(ctx, "aw.box.scl", w);
+      b.CreateCondBr(okScalar, stSclB, slowB, hotWeights);
+      b.SetInsertPoint(stSclB);
+      auto *i2 = b.CreateShl(idx64, b.getInt64(1));
+      stScoped(b, lo, b.CreateInBoundsGEP(i64Ty, sptr, i2), asPay, naPay);
+      stScoped(b, hi, b.CreateInBoundsGEP(i64Ty, sptr, b.CreateOr(i2, b.getInt64(1))), asPay, naPay);
+      stScoped(b, nullPtr, b.CreateInBoundsGEP(ptrTy, eptr, idx64), asPay, naPay);
+      b.CreateRetVoid();
+      return;
+    }
+    auto hasW = [&](uint32_t k) { return (modPackedKindsMask & (1u << k)) != 0; };
+    auto *u8B = (hasW(1) || hasW(2)) ? llvm::BasicBlock::Create(ctx, "aw.u8", w) : nullptr;
+    auto *boolB = hasW(3) ? llvm::BasicBlock::Create(ctx, "aw.bool", w) : nullptr;
+    auto *i32B = (hasW(6) || hasW(7)) ? llvm::BasicBlock::Create(ctx, "aw.i32", w) : nullptr;
+    auto *f32B = hasW(8) ? llvm::BasicBlock::Create(ctx, "aw.f32", w) : nullptr;
+    auto *i64B = (hasW(9) || hasW(10)) ? llvm::BasicBlock::Create(ctx, "aw.i64", w) : nullptr;
+    auto *f64B = hasW(11) ? llvm::BasicBlock::Create(ctx, "aw.f64", w) : nullptr;
     auto *sw = b.CreateSwitch(aux64, slowB, 10);
     sw->addCase(b.getInt64(0), boxB);
-    sw->addCase(b.getInt64(1), u8B);
-    sw->addCase(b.getInt64(2), u8B);
-    sw->addCase(b.getInt64(3), boolB);
-    sw->addCase(b.getInt64(6), i32B);
-    sw->addCase(b.getInt64(7), i32B);
-    sw->addCase(b.getInt64(8), f32B);
-    sw->addCase(b.getInt64(9), i64B);
-    sw->addCase(b.getInt64(10), i64B);
-    sw->addCase(b.getInt64(11), f64B);
+    if (hasW(1)) sw->addCase(b.getInt64(1), u8B);
+    if (hasW(2)) sw->addCase(b.getInt64(2), u8B);
+    if (boolB) sw->addCase(b.getInt64(3), boolB);
+    if (hasW(6)) sw->addCase(b.getInt64(6), i32B);
+    if (hasW(7)) sw->addCase(b.getInt64(7), i32B);
+    if (f32B) sw->addCase(b.getInt64(8), f32B);
+    if (hasW(9)) sw->addCase(b.getInt64(9), i64B);
+    if (hasW(10)) sw->addCase(b.getInt64(10), i64B);
+    if (f64B) sw->addCase(b.getInt64(11), f64B);
 
     {
       b.SetInsertPoint(boxB);
@@ -1004,7 +1071,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       auto *is11 = ib.CreateICmpEQ(tg, ib.getInt16(11));
       return ib.CreateOr(is3, is11);
     };
-    {
+    if (u8B) {
       b.SetInsertPoint(u8B);
       auto *stB = llvm::BasicBlock::Create(ctx, "aw.u8.st", w);
       b.CreateCondBr(isIntTag(b, vtag), stB, slowB, hotWeights);
@@ -1013,14 +1080,14 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       stScoped(b, b.CreateTrunc(hi, i8Ty), b.CreateInBoundsGEP(i8Ty, bptr, idx64), asPay, naPay);
       b.CreateRetVoid();
     }
-    {
+    if (boolB) {
       b.SetInsertPoint(boolB);
       auto *bptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, arr, 48), asGcHdr, naGcHdr);
       auto *bval = b.CreateZExt(b.CreateICmpNE(hi, b.getInt64(0)), i8Ty);
       stScoped(b, bval, b.CreateInBoundsGEP(i8Ty, bptr, idx64), asPay, naPay);
       b.CreateRetVoid();
     }
-    {
+    if (i32B) {
       b.SetInsertPoint(i32B);
       auto *stB = llvm::BasicBlock::Create(ctx, "aw.i32.st", w);
       b.CreateCondBr(isIntTag(b, vtag), stB, slowB, hotWeights);
@@ -1029,7 +1096,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       stScoped(b, b.CreateTrunc(hi, i32Ty), b.CreateInBoundsGEP(i32Ty, bptr, idx64), asPay, naPay);
       b.CreateRetVoid();
     }
-    {
+    if (f32B) {
       b.SetInsertPoint(f32B);
       auto *stB = llvm::BasicBlock::Create(ctx, "aw.f32.st", w);
       b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(13)), stB, slowB, hotWeights);
@@ -1041,7 +1108,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       stScoped(b, clean, b.CreateInBoundsGEP(i32Ty, bptr, idx64), asPay, naPay);
       b.CreateRetVoid();
     }
-    {
+    if (i64B) {
       b.SetInsertPoint(i64B);
       auto *stB = llvm::BasicBlock::Create(ctx, "aw.i64.st", w);
       auto *ok64 = b.CreateOr(b.CreateICmpEQ(vtag, b.getInt16(10)), b.CreateICmpEQ(vtag, b.getInt16(12)));
@@ -1051,7 +1118,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       stScoped(b, hi, b.CreateInBoundsGEP(i64Ty, bptr, idx64), asPay, naPay);
       b.CreateRetVoid();
     }
-    {
+    if (f64B) {
       b.SetInsertPoint(f64B);
       auto *stB = llvm::BasicBlock::Create(ctx, "aw.f64.st", w);
       b.CreateCondBr(b.CreateICmpEQ(vtag, b.getInt16(4)), stB, slowB, hotWeights);
@@ -1095,7 +1162,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     emitArrayWriteFromVerified(w, fastB, eng, arr, idx64, lo, hi, slowB);
 
     b.SetInsertPoint(slowB);
-    b.CreateCall(orig, {eng, arr, idx32, lo, hi});
+    { auto *sc = b.CreateCall(orig, {eng, arr, idx32, lo, hi}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); }
     b.CreateRetVoid();
     inlineAllCallsToWrapper(orig, w);
   }
@@ -1386,7 +1453,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpNE(arr, llvm::ConstantPointerNull::get(ptrTy)), fastB, slowB, hotWeights);
     emitArrayWriteFromVerified(w, fastB, eng, arr, effIdx64, lo, hi, slowB);
     b.SetInsertPoint(slowB);
-    b.CreateCall(orig, {eng, sp, idx32, lo, hi});
+    { auto *sc = b.CreateCall(orig, {eng, sp, idx32, lo, hi}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); }
     b.CreateRetVoid();
     inlineAllCallsToWrapper(orig, w);
   }
@@ -2110,7 +2177,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     llvm::Value *eng = w->getArg(0);
     llvm::Value *initLen32 = w->getArg(1);
     auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
-    b.CreateCondBr(b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpEQ(initLen32, b.getInt32(0))),
+    b.CreateCondBr(b.CreateAnd(b.CreateICmpNE(eng, nullPtr), b.CreateICmpULE(initLen32, b.getInt32(4))),
                    chkB, slowB, hotWeights);
 
     b.SetInsertPoint(chkB);
@@ -2175,7 +2242,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     stScoped(b, b.getInt64(kTotal), gepByteOffset(b, i8Ty, obj, 72), asGcHdr, naGcHdr); // 72: approx_bytes
     stScoped(b, b.getInt64(0), gepByteOffset(b, i8Ty, obj, 80), asGcHdr, naGcHdr);   // 80: block_bytes
     stScoped(b, nullPtr, gepByteOffset(b, i8Ty, obj, 88), asGcHdr, naGcHdr);         // 88: forward_ptr
-    stScoped(b, b.getInt64(0), gepByteOffset(b, i8Ty, obj, 96), asGcHdr, naGcHdr);   // 96..103: len=0, borrows=0
+    stScoped(b, b.CreateZExt(initLen32, i64Ty), gepByteOffset(b, i8Ty, obj, 96), asGcHdr, naGcHdr); // 96..103: len=initLen32, borrows=0
     stScoped(b, b.getInt8(2), gepByteOffset(b, i8Ty, obj, 104), asGcHdr, naGcHdr);   // 104: kind (.array_backing=2)
     stScoped(b, b.getInt8(0), gepByteOffset(b, i8Ty, obj, 105), asGcHdr, naGcHdr);   // 105: generation (.young)
     stScoped(b, b.getInt8(0), gepByteOffset(b, i8Ty, obj, 106), asGcHdr, naGcHdr);   // 106: age
@@ -3468,7 +3535,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), entryChkB, slowB, hotWeights);
 
     b.SetInsertPoint(entryChkB);
-    auto *slot64 = b.CreateZExt(b.CreateSub(bval, b.getInt32(1)), i64Ty);
+    auto *slot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 16), asGcHdr, naGcHdr);
     auto *s4 = b.CreateShl(slot64, b.getInt64(2));
     auto *kMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, s4), asPay, naPay);
@@ -3540,7 +3607,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), chkSlotB, slowB, hotWeights);
 
     b.SetInsertPoint(chkSlotB);
-    auto *slot64 = b.CreateZExt(b.CreateSub(bval, b.getInt32(1)), i64Ty);
+    auto *slot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 16), asGcHdr, naGcHdr);
     auto *s2 = b.CreateShl(slot64, b.getInt64(1));
     auto *eMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, s2), asPay, naPay);
@@ -3610,7 +3677,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), entryChkB, slowB, hotWeights);
 
     b.SetInsertPoint(entryChkB);
-    auto *slot64 = b.CreateZExt(b.CreateSub(bval, b.getInt32(1)), i64Ty);
+    auto *slot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, m, 16), asGcHdr, naGcHdr);
     auto *s4 = b.CreateShl(slot64, b.getInt64(2));
     auto *kMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, s4), asPay, naPay);
@@ -3688,7 +3755,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpNE(bval, b.getInt32(-1)), chkSlotB, slowB, hotWeights);
 
     b.SetInsertPoint(chkSlotB);
-    auto *slot64 = b.CreateZExt(b.CreateSub(bval, b.getInt32(1)), i64Ty);
+    auto *slot64 = b.CreateZExt(b.CreateSub(b.CreateAnd(bval, b.getInt32(0x00FFFFFF)), b.getInt32(1)), i64Ty);
     auto *sptr = ldScoped(b, ptrTy, gepByteOffset(b, i8Ty, s, 16), asGcHdr, naGcHdr);
     auto *s2 = b.CreateShl(slot64, b.getInt64(1));
     auto *eMeta = ldScoped(b, i64Ty, b.CreateInBoundsGEP(i64Ty, sptr, s2), asPay, naPay);

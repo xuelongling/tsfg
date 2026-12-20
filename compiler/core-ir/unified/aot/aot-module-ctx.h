@@ -260,12 +260,14 @@ struct FnLowerer {
   std::vector<std::vector<LocalSlot>> byteViewScopes;
   std::vector<ElidedViewCtx> elidedViewStack;
 
-  // Scope-level cached `{dataPtr, len32}` for ScratchSpan bindings inside `withScratch`
+  // Scope-level cached `{dataPtr, len32}` for ScratchSpan bindings inside `withScratch` & pure callees
   struct CachedScratchSpanPtr {
     mlir::Value dataPtr;
     mlir::Value len32;
     int32_t elemKind = -1;
     bool isWritable = false;
+    bool nonEscapingFpBuffer = false;
+    mlir::Value fallbackHandlePay{};
   };
   std::map<LexicalBindingId, CachedScratchSpanPtr> activeScratchSpanPtrs;
 

@@ -1235,3 +1235,26 @@ test "P2 1.3 Wave A regressions: truncated TSFGDBG1 leak-free rejection, direct 
     try std.testing.expectEqual(@as(i32, 0), c_abi.tsfg_rt_get_trap(eng));
 }
 
+
+test "NanBox64 canonical NaN and scalar/pointer round-trip" {
+    const NanBox64 = @import("vm/reg-file.zig").NanBox64;
+    const nb_i = NanBox64.fromI32(-42);
+    try std.testing.expect(nb_i.isI32());
+    try std.testing.expectEqual(@as(i32, -42), nb_i.asI32());
+    try std.testing.expectEqual(@as(i32, -42), nb_i.toTypedVal().asI32());
+
+    const neg_nan: f64 = @bitCast(@as(u64, 0xfff8_0000_0000_1234));
+    const nb_nan = NanBox64.fromF64(neg_nan);
+    try std.testing.expect(nb_nan.isF64());
+    try std.testing.expectEqual(NanBox64.QNAN_CANON, nb_nan.bits);
+
+    const rt_inst = try rt_mod.R06Runtime.create(std.testing.allocator, 1024 * 1024, 4096);
+    defer rt_inst.destroy();
+    const obj = try rt_inst.gc.allocCompact(3, false, 1, 0);
+    const nb_ref = NanBox64.fromManagedPtr(.ref, obj);
+    try std.testing.expect(nb_ref.isManagedPtr());
+    try std.testing.expectEqual(@as(?*rt_mod.GcObject, obj), nb_ref.asManagedPtr());
+    const tv_ref = nb_ref.toTypedVal();
+    try std.testing.expectEqual(vm.ValTag.ref, tv_ref.tag);
+    try std.testing.expectEqual(@as(?*rt_mod.GcObject, obj), tv_ref.obj_ptr);
+}

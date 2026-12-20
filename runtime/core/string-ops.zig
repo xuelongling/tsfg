@@ -144,7 +144,23 @@ fn leadingLoneLowSurrogate(bytes: []const u8) ?u16 {
 pub fn stringEquals(a: *const GcObject, b: *const GcObject) bool {
     if (a.id == b.id) return true;
     if (a.aux_u32 != b.aux_u32 or a.aux_u64 != b.aux_u64) return false;
-    return std.mem.eql(u8, a.bytes, b.bytes);
+    const ab = a.bytes;
+    const bb = b.bytes;
+    if (ab.len != bb.len) return false;
+    var i: usize = 0;
+    const Vec16 = @Vector(16, u8);
+    while (i + 16 <= ab.len) : (i += 16) {
+        const va: Vec16 = ab[i..][0..16].*;
+        const vb: Vec16 = bb[i..][0..16].*;
+        if (@reduce(.Or, va != vb)) return false;
+    }
+    while (i + 8 <= ab.len) : (i += 8) {
+        if (std.mem.readInt(u64, ab[i..][0..8], .little) != std.mem.readInt(u64, bb[i..][0..8], .little)) return false;
+    }
+    while (i < ab.len) : (i += 1) {
+        if (ab[i] != bb[i]) return false;
+    }
+    return true;
 }
 
 pub fn stringLenU16(str_obj: *const GcObject) u32 {

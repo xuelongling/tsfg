@@ -833,6 +833,7 @@ void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
     LexicalBindingId bid;
     LocalSlot slot;
     std::string type;
+    bool nonEscaping;
   };
   std::vector<PendingScratchBind> pendingScratchSpans;
   for (size_t i = 0; i < stmts.size(); ++i) {
@@ -919,8 +920,12 @@ void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
         (s.expr->op == "alloc_span" || s.expr->op == "alloc_read_span")) {
       const auto *vb = lookupBinding(s.name);
       const auto *sl = lookupLocal(s.name);
+      bool escapes = false;
+      for (size_t j = i + 1; !escapes && j < stmts.size(); ++j) {
+        if (checkSmallVecEscapesOrShadowedStmt(stmts[j], s.name)) escapes = true;
+      }
       if (vb && sl) {
-        pendingScratchSpans.push_back({vb->bindingId, *sl, s.type});
+        pendingScratchSpans.push_back({vb->bindingId, *sl, s.type, !escapes});
       }
       bool laterScratchTouch = false;
       for (size_t j = i + 1; !laterScratchTouch && j < stmts.size(); ++j) {
@@ -928,7 +933,7 @@ void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
       }
       if (!laterScratchTouch) {
         for (const auto &ps : pendingScratchSpans) {
-          bindPostAllocScratchSpanPtr(*this, ps.bid, loadSlot(ps.slot), ps.type);
+          bindPostAllocScratchSpanPtr(*this, ps.bid, loadSlot(ps.slot), ps.type, ps.nonEscaping);
         }
         pendingScratchSpans.clear();
       }
@@ -1126,6 +1131,39 @@ bool FnLowerer::build() {
   }
 
   emitFuelCheck(1);
+
+  // Interprocedural `ScratchSpan<T>` / `ReadScratchSpan<T>` parameter unpacking (`T6-2` + `T6-3`):
+  // When `fn.body` never allocates or rewinds the scratch arena, unpack parameter handles into
+  // `{dataPtr, len32}` SSA registers once at entry with zero false traps on unused handles!
+  if (!fn.needsEnv && nParams > 0 && mb.useLinuxX64FastIntrinsics()) {
+    size_t scratchParamCnt = 0;
+    for (size_t i = 0; i < nParams; ++i) {
+      std::string pty = stripNullish(fn.params[i].type);
+      if (!isUnionType(pty) && isScratchSpanType(pty)) ++scratchParamCnt;
+    }
+    if (scratchParamCnt > 0) {
+      bool bodyTouchesScratch = false;
+      for (const auto &st : fn.body) {
+        if (stmtTreeMayAllocOrRewindScratchStmt(st, mb.prog)) {
+          bodyTouchesScratch = true;
+          break;
+        }
+      }
+      if (!bodyTouchesScratch) {
+        const bool singleSpanNoAlias = (scratchParamCnt == 1);
+        for (size_t i = 0; i < nParams; ++i) {
+          const auto &pm = fn.params[i];
+          std::string pty = stripNullish(pm.type);
+          if (pm.captured || pm.envSlot >= 0 || isUnionType(pty) || !isScratchSpanType(pty)) continue;
+          const auto *vb = lookupBinding(pm.name);
+          const auto *sl = lookupLocal(pm.name);
+          if (vb && vb->isConst && sl) {
+            bindParamScratchSpanPtr(*this, vb->bindingId, loadSlot(*sl), pm.type, singleSpanNoAlias);
+          }
+        }
+      }
+    }
+  }
 
   if (fn.needsEnv) {
     uint32_t nSlots = static_cast<uint32_t>(std::max<size_t>(fn.ownEnvSlots.size(), 1));

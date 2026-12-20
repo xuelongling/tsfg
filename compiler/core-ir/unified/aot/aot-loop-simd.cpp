@@ -1,3 +1,4 @@
+#include "llvm/IR/InlineAsm.h"
 // SPDX-License-Identifier: MIT
 // E3 AOT Proven `noalias` Metadata, Strict IEEE-754 `-O2` Loop/SIMD Optimization Pipeline
 // (`Promote`/`SROA`, `EarlyCSE`, `LICM`, `LoopRotate`, `IndVarSimplify`, `LoopVectorize`,
@@ -865,6 +866,7 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
           fb.CreateBr(latchBB);
 
           llvm::IRBuilder<> cb(nanColdBB);
+          cb.CreateCall(llvm::InlineAsm::get(llvm::FunctionType::get(cb.getVoidTy(), false), "", "", true));
           for (const auto &ps : pendingStores) {
             llvm::Value *toStore = ps.valVec;
             if (ps.isFp) {
@@ -985,6 +987,7 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
         sfb.CreateBr(scLatchBB);
 
         llvm::IRBuilder<> scb(scColdBB);
+        scb.CreateCall(llvm::InlineAsm::get(llvm::FunctionType::get(scb.getVoidTy(), false), "", "", true));
         for (auto *st : scStores) {
           llvm::Value *sv = st->getValueOperand();
           if (sv->getType()->isFloatTy() || sv->getType()->isDoubleTy()) {
@@ -2437,7 +2440,7 @@ void eliminateZeroGcShadowFramesInModule(llvm::Module &llvmMod) {
     for (const auto &BB : F) {
       for (const auto &I : BB) {
         const auto *cb = llvm::dyn_cast<llvm::CallBase>(&I);
-        if (!cb) continue;
+        if (!cb || cb->isInlineAsm()) continue;
         const llvm::Function *callee = cb->getCalledFunction();
         if (!callee) { directGc = true; break; }
         if (callee == &F || !callee->isDeclaration()) continue;
@@ -3692,20 +3695,24 @@ bool isPureFuelRegionInst(const llvm::Instruction &I, const llvm::DataLayout &DL
         cn == "tsfg_rt_set_size" || cn == "tsfg_rt_map_has_i32" ||
         cn == "tsfg_rt_map_has_ref" || cn == "tsfg_rt_set_has_i32" ||
         cn == "tsfg_rt_set_has_ref" || cn == "tsfg_rt_map_get_i32" ||
-        cn == "tsfg_rt_map_get_ref" || cn == "__tsfg_noalias_view_ptr") {
+        cn == "tsfg_rt_map_get_ref" || cn == "__tsfg_noalias_view_ptr" ||
+        cn == "__tsfg_rt_scratch_get_typed" || cn == "tsfg_rt_span_is_mutable" ||
+        cn.starts_with("tsfg_rt_det_")) {
       return true;
     }
     if (allowNonTrappingObjStores &&
         (cn == "__tsfg_rt_obj_set_scalar_direct" || cn == "__tsfg_rt_obj_set_ref_direct" ||
          cn == "__tsfg_rt_obj_set_scalar_compact16" || cn == "__tsfg_rt_obj_set_ref_compact16" ||
          cn == "__tsfg_rt_obj_set_scalar_gc112" || cn == "__tsfg_rt_obj_set_ref_gc112" ||
-         cn == "tsfg_rt_obj_set_scalar" || cn == "tsfg_rt_obj_set_ref")) {
+         cn == "tsfg_rt_obj_set_scalar" || cn == "tsfg_rt_obj_set_ref" ||
+         cn == "__tsfg_rt_scratch_set_typed")) {
       return true;
     }
     return false;
   }
   if (const auto *st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
     if (st->isVolatile() || st->isAtomic()) return false;
+    if (allowNonTrappingObjStores) return true;
     llvm::APInt off(DL.getIndexTypeSizeInBits(st->getPointerOperand()->getType()), 0);
     const llvm::Value *base = st->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, off, true);
     if (llvm::isa<llvm::AllocaInst>(base)) return allowNonTrappingObjStores;
@@ -3814,13 +3821,13 @@ void coalesceDominatedFuelStepsSeseInFn(llvm::Function &F, bool allowDistinctTra
         uint64_t sum = c1->getZExtValue() + c2->getZExtValue();
         if (sum > 0x7FFFFFFFULL) continue;
 
-        llvm::SmallPtrSet<llvm::BasicBlock *, 24> region;
-        llvm::SmallVector<llvm::BasicBlock *, 16> wl{BStart};
+        llvm::SmallPtrSet<llvm::BasicBlock *, 32> region;
+        llvm::SmallVector<llvm::BasicBlock *, 32> wl{BStart};
         region.insert(BStart);
         bool regionValid = true;
         while (!wl.empty()) {
           llvm::BasicBlock *cur = wl.pop_back_val();
-          if (region.size() > 24 || !DT.dominates(BStart, cur) || LI.getLoopFor(cur) != L1) {
+          if (region.size() > 64 || !DT.dominates(BStart, cur) || LI.getLoopFor(cur) != L1) {
             regionValid = false;
             break;
           }
@@ -3988,6 +3995,9 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
       continue;
     }
     if (L->contains(origFuelTrapB) || !L->contains(bodyStartB) || bodyStartB == Hdr) continue;
+    size_t loopInsts = 0;
+    for (const llvm::BasicBlock *LBB : L->blocks()) loopInsts += LBB->size();
+    if (loopInsts > 260) continue;
     // Skip tiny constant-trip counted loops (e.g. `j < 5` in `awfy-nbody`, `i < 4` in `awfy-storage`, `i <= 13` in `awfy-towers`)
     // where preheader + exitPad fuel writeback & 2 extra live GPRs outweigh inline fuel checks.
     if (const auto *bsBr = llvm::dyn_cast<llvm::BranchInst>(bodyStartB->getTerminator());
@@ -4200,9 +4210,10 @@ void hoistLoopFuelToRegInFn(llvm::Function &F, bool allowObjSetRef) {
   if (F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) return;
   size_t totalInsts = 0;
   for (const auto &BB : F) totalInsts += BB.size();
-  // Avoid adding live-across-loop GPR register pressure inside huge multi-loop functions (`HavlakLoopFinder#findLoops`).
-  if (totalInsts > 1150) return;
-  for (unsigned guard = 0; guard < 8; ++guard) {
+  // Avoid adding live-across-loop GPR register pressure inside massive graph functions (`HavlakLoopFinder#findLoops` > 3800 insts),
+  // while hoisting compact inner loops (`loopInsts <= 260`) inside medium/large methods (`awfy-cd`, `awfy-json`).
+  if (totalInsts > 3400) return;
+  for (unsigned guard = 0; guard < 32; ++guard) {
     if (!tryHoistOneInnerLoopFuel(F, allowObjSetRef)) break;
   }
 }
@@ -4281,7 +4292,7 @@ llvm::json::Value buildAotOptGoalsJson(const HirProgram &prog,
       }
       for (const auto &I : BB) {
         const auto *cb = llvm::dyn_cast<llvm::CallBase>(&I);
-        if (!cb) continue;
+        if (!cb || cb->isInlineAsm()) continue;
         const llvm::Function *callee = cb->getCalledFunction();
         if (!callee) {
           hasGcCall = true;
@@ -4298,9 +4309,10 @@ llvm::json::Value buildAotOptGoalsJson(const HirProgram &prog,
         if ((cn == "tsfg_rt_pop_shadow_frame" || cn == "tsfg_rt_push_shadow_frame") && cb->arg_size() >= 2) {
           distinctSfPtrs.insert(cb->getArgOperand(1)->stripPointerCasts());
           if (cn == "tsfg_rt_pop_shadow_frame") popSfBlocks.insert(&BB);
-        } else if (cn == "tsfg_rt_array_get" || cn == "tsfg_rt_array_set" ||
-                   cn == "tsfg_rt_span_get" || cn == "tsfg_rt_span_set" ||
-                   cn == "tsfg_rt_span_get_unchecked" || cn == "tsfg_rt_span_set_unchecked") {
+        } else if (!cb->hasFnAttr(llvm::Attribute::NoInline) &&
+                   (cn == "tsfg_rt_array_get" || cn == "tsfg_rt_array_set" ||
+                    cn == "tsfg_rt_span_get" || cn == "tsfg_rt_span_set" ||
+                    cn == "tsfg_rt_span_get_unchecked" || cn == "tsfg_rt_span_set_unchecked")) {
           directArrayRuntimeCalls += 1;
         } else if (cn == "tsfg_rt_call_hot" || cn == "tsfg_rt_call_hot_local" ||
                    cn == "tsfg_rt_call_host_fn") {
@@ -4402,6 +4414,7 @@ llvm::json::Value buildAotOptGoalsJson(const HirProgram &prog,
 
       for (llvm::BasicBlock *BB : L->blocks()) {
         if (LI.getLoopFor(BB) != L) continue;
+        if (BB->getName().starts_with("nan.cold")) continue;
 
         bool dominatesAllLatches = !latches.empty();
         for (llvm::BasicBlock *latch : latches) {

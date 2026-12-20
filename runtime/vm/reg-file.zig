@@ -26,6 +26,120 @@ pub const TypedVal = types.TypedVal;
 pub const RefBitSet = predecode.RefBitSet;
 pub const DEFAULT_REG_STACK_SLOTS = types.DEFAULT_REG_STACK_SLOTS;
 
+/// 64-bit Canonical IEEE-754 NaN-Boxed Value Representation (Chapter 9.1 / R9 Item 5).
+/// Encodes canonical `f64` values (`+qNaN = 0x7ff8_0000_0000_0000`) directly as raw 64-bit IEEE-754 bits,
+/// and packs non-`f64` scalars (`i32`, `u32`, `f32`, `bool`, `null`, `undefined`) plus 48-bit canonical
+/// x86-64 `*GcObject` pointers (`ref`, `closure`, `array`, `span`, `string`, `map`, `set`) into the
+/// negative quiet-NaN tag space (`0xfff8_0000_0000_0000 .. 0xffff_ffff_ffff_ffff`).
+pub const NanBox64 = extern struct {
+    bits: u64,
+
+    pub const QNAN_CANON: u64 = 0x7ff8_0000_0000_0000;
+    pub const TAG_BASE: u64 = 0xfff8_0000_0000_0000;
+    pub const PAYLOAD_MASK_48: u64 = 0x0000_ffff_ffff_ffff;
+    pub const REF_MARKER_BIT: u64 = 0x0004_0000_0000_0000; // 0xfffc..0xffff reserved for managed refs & singletons
+
+    // Non-ref scalar tag prefixes (bits 48..51 under 0xfff8..)
+    pub const PFX_UNDEF: u64 = 0xfff8_0000_0000_0000;
+    pub const PFX_NULL: u64 = 0xfff8_0000_0000_0001;
+    pub const PFX_BOOL: u64 = 0xfff8_0001_0000_0000;
+    pub const PFX_I32: u64 = 0xfff9_0000_0000_0000;
+    pub const PFX_U32: u64 = 0xfffa_0000_0000_0000;
+    pub const PFX_F32: u64 = 0xfffb_0000_0000_0000;
+    // Managed 48-bit pointer prefixes (`0xfffc | (subtag << 48) | ptr48`)
+    // subtag 0=ref, 1=string, 2=array, 3=map_or_set_or_closure_or_span (exact ValTag recovered from GcObject.kind when needed)
+    pub const PFX_PTR_REF: u64 = 0xfffc_0000_0000_0000;
+    pub const PFX_PTR_STR: u64 = 0xfffd_0000_0000_0000;
+    pub const PFX_PTR_ARR: u64 = 0xfffe_0000_0000_0000;
+    pub const PFX_PTR_OTHER: u64 = 0xffff_0000_0000_0000;
+
+    pub inline fn undef() NanBox64 { return .{ .bits = PFX_UNDEF }; }
+    pub inline fn nil() NanBox64 { return .{ .bits = PFX_NULL }; }
+    pub inline fn fromBool(b: bool) NanBox64 { return .{ .bits = PFX_BOOL | @as(u64, @intFromBool(b)) }; }
+    pub inline fn fromI32(v: i32) NanBox64 { return .{ .bits = PFX_I32 | @as(u32, @bitCast(v)) }; }
+    pub inline fn fromU32(v: u32) NanBox64 { return .{ .bits = PFX_U32 | v }; }
+    pub inline fn fromF32Bits(b32: u32) NanBox64 { return .{ .bits = PFX_F32 | b32 }; }
+    pub inline fn fromF64(v: f64) NanBox64 {
+        const raw: u64 = @bitCast(v);
+        if ((raw & 0x7ff0_0000_0000_0000) == 0x7ff0_0000_0000_0000 and (raw & 0x000f_ffff_ffff_ffff) != 0) {
+            return .{ .bits = QNAN_CANON };
+        }
+        return .{ .bits = raw };
+    }
+
+    pub inline fn fromManagedPtr(tag: ValTag, obj: ?*gc_mod.GcObject) NanBox64 {
+        const p = obj orelse return nil();
+        const addr48: u64 = @intFromPtr(p) & PAYLOAD_MASK_48;
+        const pfx: u64 = switch (tag) {
+            .ref => PFX_PTR_REF,
+            .string => PFX_PTR_STR,
+            .array => PFX_PTR_ARR,
+            else => PFX_PTR_OTHER,
+        };
+        return .{ .bits = pfx | addr48 };
+    }
+
+    pub inline fn isF64(self: NanBox64) bool {
+        return self.bits < TAG_BASE;
+    }
+
+    pub inline fn isI32(self: NanBox64) bool {
+        return (self.bits & 0xffff_0000_0000_0000) == PFX_I32;
+    }
+
+    pub inline fn asI32(self: NanBox64) i32 {
+        return @bitCast(@as(u32, @truncate(self.bits)));
+    }
+
+    pub inline fn isManagedPtr(self: NanBox64) bool {
+        return self.bits >= PFX_PTR_REF;
+    }
+
+    pub inline fn asManagedPtr(self: NanBox64) ?*gc_mod.GcObject {
+        if (!self.isManagedPtr()) return null;
+        const addr: usize = @intCast(self.bits & PAYLOAD_MASK_48);
+        return if (addr == 0) null else @ptrFromInt(addr);
+    }
+
+    pub inline fn fromTypedVal(tv: TypedVal) NanBox64 {
+        return switch (tv.tag) {
+            .@"undefined" => undef(),
+            .@"null" => nil(),
+            .bool => fromBool(tv.payload != 0),
+            .i32 => fromI32(@bitCast(@as(u32, @truncate(tv.payload)))),
+            .u32 => fromU32(@truncate(tv.payload)),
+            .f32 => fromF32Bits(@truncate(tv.payload)),
+            .f64 => fromF64(@bitCast(tv.payload)),
+            .ref, .string, .array, .map, .set, .closure, .span => fromManagedPtr(tv.tag, tv.obj_ptr),
+            else => undef(),
+        };
+    }
+
+    pub inline fn toTypedVal(self: NanBox64) TypedVal {
+        if (self.isF64()) return .{ .tag = .f64, .payload = self.bits, .obj_ptr = null };
+        if (self.bits == PFX_UNDEF) return TypedVal.undef();
+        if (self.bits == PFX_NULL) return .{ .tag = .@"null", .payload = 0, .obj_ptr = null };
+        const hi16: u64 = self.bits & 0xffff_0000_0000_0000;
+        if (hi16 == PFX_I32) return .{ .tag = .i32, .payload = @as(u32, @truncate(self.bits)), .obj_ptr = null };
+        if (hi16 == PFX_U32) return .{ .tag = .u32, .payload = @as(u32, @truncate(self.bits)), .obj_ptr = null };
+        if (hi16 == PFX_F32) return .{ .tag = .f32, .payload = @as(u32, @truncate(self.bits)), .obj_ptr = null };
+        if ((self.bits & 0xffff_ffff_0000_0000) == PFX_BOOL) return .{ .tag = .bool, .payload = self.bits & 1, .obj_ptr = null };
+        if (self.asManagedPtr()) |obj| {
+            const tag: ValTag = if (hi16 == PFX_PTR_REF) .ref else if (hi16 == PFX_PTR_STR) .string else if (hi16 == PFX_PTR_ARR) .array else switch (obj.getKind()) {
+                .map_obj => .map,
+                .set_obj => .set,
+                .closure_obj, .closure_env => .closure,
+                .span_obj => .span,
+                .string_obj => .string,
+                .array_backing => .array,
+                else => .ref,
+            };
+            return .{ .tag = tag, .payload = obj.id, .obj_ptr = obj };
+        }
+        return TypedVal.undef();
+    }
+};
+
 /// Heap-backed 3-plane register frame used ONLY when contiguous `VmRegFile` overflows.
 pub const OverflowRegFrame = struct {
     scalars: []align(16) u64,
@@ -603,10 +717,15 @@ pub const VmRegFile = struct {
             if (copied < copy_end) {
                 const src_u8: [*]const u8 = @ptrCast(et.ptr);
                 var ti: usize = copied;
-                while (ti + 8 <= copy_end) : (ti += 8) {
+                const Vec16 = @Vector(16, u8);
+                while (ti + 16 <= copy_end) : (ti += 16) {
+                    const v16: Vec16 = @as(*align(1) const Vec16, @ptrCast(src_u8 + ti)).*;
+                    @as(*align(1) Vec16, @ptrCast(dst_u8 + ti)).* = v16;
+                }
+                if (ti + 8 <= copy_end) {
                     const w64 = std.mem.readInt(u64, @as(*const [8]u8, @ptrCast(src_u8 + ti)), .little);
                     std.mem.writeInt(u64, @as(*[8]u8, @ptrCast(dst_u8 + ti)), w64, .little);
-                    asm volatile ("" ::: .{});
+                    ti += 8;
                 }
                 if (ti + 4 <= copy_end) {
                     const w32 = std.mem.readInt(u32, @as(*const [4]u8, @ptrCast(src_u8 + ti)), .little);
@@ -619,9 +738,14 @@ pub const VmRegFile = struct {
             }
             if (copy_end < reg_count) {
                 var zi: usize = copy_end;
-                while (zi + 8 <= reg_count) : (zi += 8) {
+                const Vec16 = @Vector(16, u8);
+                const z16: Vec16 = @splat(0);
+                while (zi + 16 <= reg_count) : (zi += 16) {
+                    @as(*align(1) Vec16, @ptrCast(dst_u8 + zi)).* = z16;
+                }
+                if (zi + 8 <= reg_count) {
                     std.mem.writeInt(u64, @as(*[8]u8, @ptrCast(dst_u8 + zi)), 0, .little);
-                    asm volatile ("" ::: .{});
+                    zi += 8;
                 }
                 while (zi < reg_count) : (zi += 1) {
                     dst_u8[zi] = 0;

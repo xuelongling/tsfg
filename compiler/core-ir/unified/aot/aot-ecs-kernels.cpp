@@ -110,6 +110,7 @@ struct EcsSoaLowerCtx {
   bool isWasm32 = false;
   bool canTrap = false;
   bool isFastMath = false;
+  llvm::AllocaInst *anyNanFlag = nullptr;
 
   std::map<std::string, size_t> iterVarToAccessIdx;
   std::map<std::pair<size_t, std::string>, size_t> fieldToColIdx;
@@ -235,7 +236,15 @@ struct EcsSoaLowerCtx {
     if (!col.isWrite) return false;
     llvm::Value *casted = convertValue(val, valTy, col.scalarType);
     if (!casted || casted->getType() != col.elemTy) return false;
-    if (casted->getType()->isFloatingPointTy()) casted = canonicalizeNan(casted);
+    if (casted->getType()->isFloatingPointTy() && !isFastMath) {
+      if (anyNanFlag) {
+        llvm::Value *isNan = ir.CreateFCmpUNO(casted, casted);
+        llvm::Value *prev = ir.CreateLoad(ir.getInt32Ty(), anyNanFlag);
+        ir.CreateStore(ir.CreateOr(prev, ir.CreateZExt(isNan, ir.getInt32Ty())), anyNanFlag);
+      } else {
+        casted = canonicalizeNan(casted);
+      }
+    }
     llvm::Value *gep = ir.CreateInBoundsGEP(col.elemTy, col.arg, rowGepIndex());
     auto *st = ir.CreateAlignedStore(casted, gep, llvm::Align(col.align));
     attachAliasMd(st, col);
@@ -631,7 +640,15 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     auto *exitBB = llvm::BasicBlock::Create(ctx, "exit", primaryFn);
     auto *trapBB = llvm::BasicBlock::Create(ctx, "trap.exit", primaryFn);
 
+    const bool fnFastMath = fn.isFastMath();
+    bool hasWrittenFpCol = false;
+    for (const auto &cs : colSpecs) {
+      if (cs.isWrite && isFloatTypeName(cs.scalarType)) { hasWrittenFpCol = true; break; }
+    }
+
     llvm::IRBuilder<> ir(entryBB);
+    (void)hasWrittenFpCol;
+    llvm::AllocaInst *anyNanAlloca = nullptr;
     llvm::Value *countArg = primaryFn->getArg(static_cast<unsigned>(countParamIdx));
     ir.CreateCondBr(ir.CreateICmpSGT(countArg, ir.getInt32(0)), prehdrBB, exitBB);
 
@@ -642,7 +659,6 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     auto *rowPhi = ir.CreatePHI(ir.getInt32Ty(), 2, "row");
     rowPhi->addIncoming(ir.getInt32(0), prehdrBB);
 
-    const bool fnFastMath = fn.isFastMath();
     llvm::FastMathFlags ecsFmf;
     if (fnFastMath) {
       ecsFmf.setAllowContract(true);
@@ -651,7 +667,7 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       ecsFmf.setNoSignedZeros(true);
       ir.setFastMathFlags(ecsFmf);
     }
-    EcsSoaLowerCtx lctx{ctx, ir, primaryFn, trapBB, rowPhi, isWasm32, false, fnFastMath, {}, {}, {}, {}, {}, {}};
+    EcsSoaLowerCtx lctx{ctx, ir, primaryFn, trapBB, rowPhi, isWasm32, false, fnFastMath, anyNanAlloca, {}, {}, {}, {}, {}, {}};
     for (size_t ai = 0; ai < queryLoop->iterVars.size(); ++ai) {
       lctx.iterVarToAccessIdx[queryLoop->iterVars[ai]] = ai;
     }
@@ -689,6 +705,31 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
     ir.CreateCondBr(ir.CreateICmpSLT(nextRow, countArg, "row.cont"), bodyBB, exitBB);
 
     ir.SetInsertPoint(exitBB);
+    if (anyNanAlloca) {
+      auto *fixChkB = llvm::BasicBlock::Create(ctx, "nan.cold.loop", primaryFn);
+      auto *retDoneB = llvm::BasicBlock::Create(ctx, "exit.ret", primaryFn);
+      llvm::Value *sawNan = ir.CreateLoad(ir.getInt32Ty(), anyNanAlloca);
+      ir.CreateCondBr(ir.CreateICmpNE(sawNan, ir.getInt32(0)), fixChkB, retDoneB, mdb.createBranchWeights(1, 2000));
+
+      ir.SetInsertPoint(fixChkB);
+      auto *fixRow = ir.CreatePHI(ir.getInt32Ty(), 2, "fix.row");
+      fixRow->addIncoming(ir.getInt32(0), exitBB);
+      llvm::Value *fixIdx = isWasm32 ? static_cast<llvm::Value *>(fixRow)
+                                     : ir.CreateSExt(fixRow, ir.getInt64Ty());
+      for (size_t ci = 0; ci < lctx.cols.size(); ++ci) {
+        const auto &cb = lctx.cols[ci];
+        if (!cb.isWrite || !cb.elemTy->isFloatingPointTy()) continue;
+        llvm::Value *gep = ir.CreateInBoundsGEP(cb.elemTy, cb.arg, fixIdx);
+        llvm::Value *cur = ir.CreateAlignedLoad(cb.elemTy, gep, llvm::Align(cb.align));
+        llvm::Value *clean = lctx.canonicalizeNan(cur);
+        ir.CreateAlignedStore(clean, gep, llvm::Align(cb.align));
+      }
+      llvm::Value *fixNext = ir.CreateAdd(fixRow, ir.getInt32(1), "fix.next", true, true);
+      fixRow->addIncoming(fixNext, fixChkB);
+      ir.CreateCondBr(ir.CreateICmpSLT(fixNext, countArg), fixChkB, retDoneB);
+
+      ir.SetInsertPoint(retDoneB);
+    }
     llvm::Value *safeCount = ir.CreateSelect(
         ir.CreateICmpSGT(countArg, ir.getInt32(0)), countArg, ir.getInt32(0));
     ir.CreateRet(safeCount);

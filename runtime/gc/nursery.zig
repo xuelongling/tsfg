@@ -25,6 +25,35 @@ pub const NURSERY_MAX_CHUNK_BYTES: usize = 2 * 1024 * 1024;
 pub const NURSERY_MAX_OBJ_BYTES: usize = 16 * 1024;
 pub const MAX_SPARE_CHUNKS: usize = 2;
 
+pub const CHUNK_PAGE_BYTES: usize = 64 * 1024;
+pub const CHUNK_PAGE_MASK: usize = ~(CHUNK_PAGE_BYTES - 1);
+pub const CHUNK_HEADER_BYTES: usize = 64;
+pub const CHUNK_PAGE_MAGIC: u64 = 0x5453_4647_5041_4745; // "TSFGPAGE"
+
+/// Mimalloc-style 64-byte page header placed at offset 0 of every 64 KiB-aligned Nursery/To-Space chunk.
+/// Enables O(1) `ptr & ~0xFFFF` young-page metadata lookup without reading fat per-object headers.
+pub const ChunkPageHeader = extern struct {
+    magic: u64 = CHUNK_PAGE_MAGIC,
+    chunk_bytes: usize = 0,
+    generation: u8 = 0, // 0 = .young
+    arena_kind: u8 = 1, // 1 = nursery semi-space
+    flags: u16 = 0,
+    reserved0: u32 = 0,
+    reserved_pad: [40]u8 = [_]u8{0} ** 40,
+
+    comptime {
+        if (@sizeOf(ChunkPageHeader) != CHUNK_HEADER_BYTES) {
+            @compileError("ChunkPageHeader must be exactly 64 bytes");
+        }
+    }
+};
+
+/// O(1) Mimalloc-style 64 KiB page-header lookup from any interior object pointer inside an aligned chunk.
+pub inline fn pageHeaderFromAlignedPtr(ptr: *const anyopaque) *const ChunkPageHeader {
+    const page_addr: usize = @intFromPtr(ptr) & CHUNK_PAGE_MASK;
+    return @ptrFromInt(page_addr);
+}
+
 pub const BlockLayout = struct {
     scalars_off: usize,
     edges_off: usize,
@@ -53,6 +82,20 @@ pub inline fn computeBlockLayout(scalar_count: usize, edge_count: usize, byte_le
 
 pub const NurseryChunk = struct {
     buf: []align(16) u8,
+    page_aligned_64k: bool = false,
+
+    pub inline fn headerBytes(self: NurseryChunk) usize {
+        return if (self.page_aligned_64k) CHUNK_HEADER_BYTES else 0;
+    }
+
+    pub inline fn free(self: NurseryChunk, allocator: std.mem.Allocator) void {
+        if (self.page_aligned_64k) {
+            const aligned_ptr: [*]align(65536) u8 = @alignCast(self.buf.ptr);
+            allocator.free(aligned_ptr[0..self.buf.len]);
+        } else {
+            allocator.free(self.buf);
+        }
+    }
 };
 
 /// Bump-pointer semi-space arena for young objects (`<= NURSERY_MAX_OBJ_BYTES`).
@@ -67,8 +110,8 @@ pub const NurseryArena = struct {
     next_chunk_size: usize = NURSERY_INIT_CHUNK_BYTES,
 
     pub fn deinit(self: *NurseryArena, allocator: std.mem.Allocator) void {
-        for (self.active_chunks.items) |ch| allocator.free(ch.buf);
-        for (self.spare_chunks.items) |ch| allocator.free(ch.buf);
+        for (self.active_chunks.items) |ch| ch.free(allocator);
+        for (self.spare_chunks.items) |ch| ch.free(allocator);
         self.active_chunks.deinit(allocator);
         self.spare_chunks.deinit(allocator);
         self.cur_base = null;
@@ -92,31 +135,65 @@ pub const NurseryArena = struct {
     }
 
     fn allocSlow(self: *NurseryArena, allocator: std.mem.Allocator, max_heap_bytes: usize, aligned_size: usize) GcError![*]align(8) u8 {
-        // 1. Try to pop a recycled spare chunk large enough to hold `aligned_size`.
+        // 1. Try to pop a recycled spare chunk large enough to hold `header + aligned_size`.
         var idx = self.spare_chunks.items.len;
         while (idx > 0) {
             idx -= 1;
-            if (self.spare_chunks.items[idx].buf.len >= aligned_size) {
+            const cand = self.spare_chunks.items[idx];
+            const hdr_sz = cand.headerBytes();
+            if (cand.buf.len >= hdr_sz + aligned_size) {
                 const ch = self.spare_chunks.swapRemove(idx);
                 self.active_chunks.append(allocator, ch) catch {
                     self.spare_chunks.appendAssumeCapacity(ch);
                     return error.OutOfMemory;
                 };
+                if (ch.page_aligned_64k) {
+                    var num_pages = ch.buf.len / CHUNK_PAGE_BYTES;
+                    if (num_pages == 0) num_pages = 1;
+                    for (0..num_pages) |pi| {
+                        const ph: *ChunkPageHeader = @ptrCast(@alignCast(ch.buf.ptr + pi * CHUNK_PAGE_BYTES));
+                        ph.* = .{ .magic = CHUNK_PAGE_MAGIC, .chunk_bytes = ch.buf.len, .generation = 0, .arena_kind = 1 };
+                    }
+                }
                 self.cur_base = ch.buf.ptr;
-                self.cursor = aligned_size;
+                self.cursor = hdr_sz + aligned_size;
                 self.cap = ch.buf.len;
-                return @alignCast(ch.buf.ptr);
+                return @alignCast(ch.buf.ptr + hdr_sz);
             }
         }
 
         // 2. Compute adaptive chunk size (4 KiB .. 2 MiB, clamped gracefully for small test heaps).
         const heap_cap = @min(NURSERY_MAX_CHUNK_BYTES, @max(NURSERY_MIN_CHUNK_BYTES, max_heap_bytes));
+        const use_page_hdr = heap_cap >= CHUNK_PAGE_BYTES and @max(aligned_size + CHUNK_HEADER_BYTES, @min(self.next_chunk_size, heap_cap)) >= CHUNK_PAGE_BYTES;
+        if (use_page_hdr) {
+            const target_sz = @max(aligned_size + CHUNK_HEADER_BYTES, @min(self.next_chunk_size, heap_cap));
+            const chunk_sz = std.mem.alignForward(usize, target_sz, CHUNK_PAGE_BYTES);
+            const buf64k = allocator.alignedAlloc(u8, comptime std.mem.Alignment.fromByteUnits(CHUNK_PAGE_BYTES), chunk_sz) catch return error.OutOfMemory;
+            const num_pages = chunk_sz / CHUNK_PAGE_BYTES;
+            for (0..num_pages) |pi| {
+                const ph: *ChunkPageHeader = @ptrCast(@alignCast(buf64k.ptr + pi * CHUNK_PAGE_BYTES));
+                ph.* = .{ .magic = CHUNK_PAGE_MAGIC, .chunk_bytes = chunk_sz, .generation = 0, .arena_kind = 1 };
+            }
+            const ch = NurseryChunk{ .buf = buf64k, .page_aligned_64k = true };
+            self.active_chunks.append(allocator, ch) catch {
+                ch.free(allocator);
+                return error.OutOfMemory;
+            };
+            if (self.next_chunk_size < NURSERY_MAX_CHUNK_BYTES) {
+                self.next_chunk_size = @min(NURSERY_MAX_CHUNK_BYTES, self.next_chunk_size *| 4);
+            }
+            self.cur_base = buf64k.ptr;
+            self.cursor = CHUNK_HEADER_BYTES + aligned_size;
+            self.cap = buf64k.len;
+            return @alignCast(buf64k.ptr + CHUNK_HEADER_BYTES);
+        }
+
         const target_sz = @max(aligned_size, @min(self.next_chunk_size, heap_cap));
         const chunk_sz = std.mem.alignForward(usize, target_sz, 16);
-
         const buf = allocator.alignedAlloc(u8, .@"16", chunk_sz) catch return error.OutOfMemory;
-        self.active_chunks.append(allocator, .{ .buf = buf }) catch {
-            allocator.free(buf);
+        const ch = NurseryChunk{ .buf = buf, .page_aligned_64k = false };
+        self.active_chunks.append(allocator, ch) catch {
+            ch.free(allocator);
             return error.OutOfMemory;
         };
         if (self.next_chunk_size < NURSERY_MAX_CHUNK_BYTES) {
@@ -141,7 +218,7 @@ pub const NurseryArena = struct {
         for (from_chunks.items) |ch| {
             if (self.spare_chunks.items.len < MAX_SPARE_CHUNKS) {
                 self.spare_chunks.append(allocator, ch) catch {
-                    allocator.free(ch.buf);
+                    ch.free(allocator);
                 };
             } else {
                 // Keep the largest chunks in the spare pool so steady-state uses 2 MiB chunks.
@@ -150,10 +227,10 @@ pub const NurseryArena = struct {
                     if (sp.buf.len < self.spare_chunks.items[min_idx].buf.len) min_idx = i;
                 }
                 if (ch.buf.len > self.spare_chunks.items[min_idx].buf.len) {
-                    allocator.free(self.spare_chunks.items[min_idx].buf);
+                    self.spare_chunks.items[min_idx].free(allocator);
                     self.spare_chunks.items[min_idx] = ch;
                 } else {
-                    allocator.free(ch.buf);
+                    ch.free(allocator);
                 }
             }
         }
@@ -163,7 +240,7 @@ pub const NurseryArena = struct {
     pub fn reattachAfterOom(self: *NurseryArena, allocator: std.mem.Allocator, from_chunks: *std.ArrayListUnmanaged(NurseryChunk)) void {
         for (from_chunks.items) |ch| {
             self.active_chunks.append(allocator, ch) catch {
-                allocator.free(ch.buf);
+                ch.free(allocator);
             };
         }
         from_chunks.deinit(allocator);
@@ -1168,4 +1245,17 @@ test "CompactObj16 16-byte header nursery bump allocation, relocation, promotion
     try gc.collectMajorFull();
     try std.testing.expectEqual(@as(usize, 0), gc.old.items.len);
     try std.testing.expectEqual(@as(usize, 0), gc.stats.live_bytes);
+}
+
+test "ChunkPageHeader 64 KiB page-aligned young lookup and minor GC recycling" {
+    const allocator = std.testing.allocator;
+    var gc = GenGc.init(allocator, 4 * 1024 * 1024);
+    defer gc.deinit();
+    const obj = try gc.allocCompact(7, false, 2, 1);
+    try std.testing.expect(gc.nursery.active_chunks.items.len >= 1);
+    try std.testing.expect(gc.nursery.active_chunks.items[0].page_aligned_64k);
+    const ph = pageHeaderFromAlignedPtr(obj);
+    try std.testing.expectEqual(CHUNK_PAGE_MAGIC, ph.magic);
+    try std.testing.expectEqual(@as(u8, 0), ph.generation);
+    try std.testing.expect(ph.chunk_bytes >= CHUNK_PAGE_BYTES);
 }
