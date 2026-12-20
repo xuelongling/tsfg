@@ -173,7 +173,7 @@ bool FnLowerer::exprCannotTriggerGc(const HirExpr *e) const {
   if (!e) return true;
   const llvm::StringRef k = e->kind;
   if (k == "int_lit" || k == "float_lit" || k == "bool_lit" || k == "null" || k == "undef" ||
-      k == "local" || k == "this" || k == "env_var" || k == "global") {
+      k == "local" || k == "this" || k == "env_var" || k == "global" || k == "trap_bounds") {
     return true;
   }
   if (k == "unary") {

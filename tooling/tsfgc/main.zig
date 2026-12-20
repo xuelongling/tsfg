@@ -70,7 +70,7 @@ fn runLegacyCommand(
             return 2;
         }
         var out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
-            .emit_flags = core_mod.EmitFlags.BYTECODE,
+            .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.RELEASE_O2,
             .bytecode_version = 3,
         });
         defer out.deinit();

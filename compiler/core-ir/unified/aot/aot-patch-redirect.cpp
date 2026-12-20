@@ -267,10 +267,64 @@ bool targetFeaturesCompatible(const llvm::Function &caller, const llvm::Function
          getAttr(caller, "fp-contract") == getAttr(callee, "fp-contract");
 }
 
+size_t estimateFullExpandExtraInsts(const llvm::Function &f) {
+  size_t extra = 0;
+  for (const auto &bb : f) {
+    for (const auto &inst : bb) {
+      const auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (!cb) continue;
+      const llvm::Function *ce = cb->getCalledFunction();
+      if (!ce) continue;
+      llvm::StringRef cn = ce->getName();
+      if (cn == "tsfg_rt_alloc_obj" || cn == "tsfg_rt_alloc_array" ||
+          cn == "tsfg_rt_alloc_packed_array" || cn == "tsfg_rt_array_push") {
+        extra += 45;
+      } else if (cn == "tsfg_rt_array_get" || cn == "tsfg_rt_array_set") {
+        extra += 38;
+      } else if (cn.starts_with("tsfg_rt_map_") || cn.starts_with("tsfg_rt_set_")) {
+        extra += 28;
+      } else if (cn == "tsfg_rt_obj_set_ref") {
+        extra += 16;
+      } else if (cn == "tsfg_rt_fuel_step" || cn == "tsfg_rt_push_shadow_frame" ||
+                 cn == "tsfg_rt_pop_shadow_frame" || cn == "tsfg_rt_obj_get_scalar" ||
+                 cn == "tsfg_rt_obj_get_ref" || cn == "tsfg_rt_obj_set_scalar" ||
+                 cn == "tsfg_rt_obj_type_id" || cn == "tsfg_rt_array_len" ||
+                 cn.starts_with("tsfg_rt_string_view_")) {
+        extra += 8;
+      }
+    }
+  }
+  return extra;
+}
+
+size_t estimateNetInlineExtraInsts(const llvm::Function &f) {
+  size_t extra = 0;
+  for (const auto &bb : f) {
+    for (const auto &inst : bb) {
+      const auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst);
+      if (!cb) continue;
+      const llvm::Function *ce = cb->getCalledFunction();
+      if (!ce) continue;
+      llvm::StringRef cn = ce->getName();
+      if (cn == "tsfg_rt_alloc_obj" || cn == "tsfg_rt_alloc_array" ||
+          cn == "tsfg_rt_alloc_packed_array" || cn == "tsfg_rt_array_push") {
+        extra += 32;
+      } else if (cn == "tsfg_rt_array_get" || cn == "tsfg_rt_array_set") {
+        extra += 28;
+      } else if (cn.starts_with("tsfg_rt_map_") || cn.starts_with("tsfg_rt_set_")) {
+        extra += 20;
+      } else if (cn == "tsfg_rt_obj_set_ref") {
+        extra += 8;
+      }
+    }
+  }
+  return extra;
+}
+
 size_t countFnInstructions(const llvm::Function &f) {
   size_t n = 0;
   for (const auto &bb : f) n += bb.size();
-  return n;
+  return n + estimateFullExpandExtraInsts(f);
 }
 
 uint64_t sumEntryStaticAllocaBytes(const llvm::Function &f) {
@@ -530,7 +584,8 @@ bool mayNeedValueCloneLocal(llvm::StringRef rawTy, const HirProgram &prog) {
     if (arm.empty() || arm == "null" || arm == "undefined") continue;
     if (isTupleTypeAot(arm)) return true;
     if (const auto *td = prog.findType(arm)) {
-      if (td->kind == "value" || td->kind == "struct_lit" || td->kind == "tuple") return true;
+      if (td->kind == "struct_lit" || td->kind == "tuple") return true;
+      if (td->kind == "value" && valueTypeNeedsDefensiveClone(arm, nullptr, prog)) return true;
     }
   }
   return false;
@@ -557,7 +612,7 @@ bool checkNoGcExpr(const HirExpr *e, const HirProgram &prog,
   const llvm::StringRef k = e->kind;
   if (k == "int_lit" || k == "float_lit" || k == "bool_lit" ||
       k == "undef" || k == "undef_lit" || k == "null" || k == "null_lit" ||
-      k == "local" || k == "this" || k == "global") {
+      k == "local" || k == "this" || k == "global" || k == "trap_bounds") {
     return true;
   }
   if (k == "unary") {
@@ -1403,8 +1458,13 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
           continue;
         }
 
+        llvm::InlineParams localParams = params;
+        const int extraExpandCost =
+            static_cast<int>(std::min<size_t>(estimateNetInlineExtraInsts(*callee), 2000u)) * 5;
+        localParams.DefaultThreshold = std::max(50, params.DefaultThreshold - extraExpandCost);
+        localParams.HintThreshold = std::max(75, params.HintThreshold.value_or(4500) - extraExpandCost);
         auto &calleeTTI = fam.getResult<llvm::TargetIRAnalysis>(*callee);
-        llvm::InlineCost ic = llvm::getInlineCost(*cb, callee, params, calleeTTI, getAC, getTLI);
+        llvm::InlineCost ic = llvm::getInlineCost(*cb, callee, localParams, calleeTTI, getAC, getTLI);
         if (ic.isNever() || (!ic.isAlways() && !static_cast<bool>(ic))) continue;
 
         llvm::InlineFunctionInfo ifi(getAC);

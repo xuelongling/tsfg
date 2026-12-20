@@ -29,6 +29,11 @@ pub const opKillsRegOnNormalFlow = predecode.opKillsRegOnNormalFlow;
 pub const isRegDeadAfter = predecode.isRegDeadAfter;
 const isRegDeadAtBoth = predecode.isRegDeadAtBoth;
 
+/// Flag in `PredecodedInst.extra` for `super_add_i32_imm`, `super_sub_mul_i32_imm`, and `super_local_arith_mov` when result tag is `.u32`.
+pub const SUPER_ARITH_EXTRA_U32_OUT: u32 = 1 << 16;
+pub const SCRATCH_SET_EXTRA_IMM_INT: u32 = 1;
+pub const SCRATCH_SET_EXTRA_COPY_SPAN: u32 = 2;
+
 pub const ArithKind = enum(u8) {
     add_i32 = 0,
     sub_i32 = 1,
@@ -318,6 +323,27 @@ fn matchCmpBranch(ops: []const DecodedOp, is_target: []const bool, pc: usize, sk
         };
     }
     return null;
+}
+
+fn maybeCoalesceTrailingWrapU32(
+    allocator: std.mem.Allocator,
+    ops: []const DecodedOp,
+    handlers: []const ExceptionHandler,
+    is_target: []const bool,
+    wrap_pc: usize,
+    res_reg: u16,
+    tmp_reg_opt: ?u16,
+) VerifyError!?u16 {
+    if (wrap_pc >= ops.len or is_target[wrap_pc]) return null;
+    const w = ops[wrap_pc];
+    if (w.op != @intFromEnum(Op.int_wrap) or w.imm32 != -32 or w.a != res_reg) return null;
+    const res_dead = (w.dst == res_reg) or try isRegDeadAfter(allocator, ops, handlers, wrap_pc + 1, res_reg);
+    if (!res_dead) return null;
+    if (tmp_reg_opt) |tmp| {
+        const tmp_dead = (res_reg == tmp) or (w.dst == tmp) or try isRegDeadAfter(allocator, ops, handlers, wrap_pc + 1, tmp);
+        if (!tmp_dead) return null;
+    }
+    return w.dst;
 }
 
 fn maybeCoalesceTrailingMov(
@@ -1115,9 +1141,52 @@ pub fn fuseFunctionStream(
         }
 
         // ----------------------------------------------------------------
-        // Pattern 9 & 10: Local i32 immediate add / sub / mul [+ mov]
+        // Pattern 8B: Constant sub-32 integer wrap `(const_i32|const_u32) + int_wrap(±8|±16|±32)`
         // ----------------------------------------------------------------
-        if (c0.op == @intFromEnum(Op.const_i32) and pc + 2 <= n) {
+        if ((c0.op == @intFromEnum(Op.const_i32) or c0.op == @intFromEnum(Op.const_u32)) and pc + 2 <= n) {
+            const c1w = unfused[pc + 1];
+            if (c1w.op == @intFromEnum(Op.int_wrap) and c1w.a == c0.dst and !is_target[pc + 1]) {
+                const w_imm = c1w.imm32;
+                if (w_imm == -8 or w_imm == -16 or w_imm == -32 or w_imm == 8 or w_imm == 16 or w_imm == 32) {
+                    const tmp_dead = (c1w.dst == c0.dst) or try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst);
+                    if (tmp_dead) {
+                        const raw_u32: u32 = @bitCast(c0.imm32);
+                        const wrapped_imm: i32 = switch (w_imm) {
+                            -8 => @intCast(@as(u8, @truncate(raw_u32))),
+                            -16 => @intCast(@as(u16, @truncate(raw_u32))),
+                            -32 => @bitCast(raw_u32),
+                            8 => @as(i32, @as(i8, @bitCast(@as(u8, @truncate(raw_u32))))),
+                            16 => @as(i32, @as(i16, @bitCast(@as(u16, @truncate(raw_u32))))),
+                            else => @bitCast(raw_u32),
+                        };
+                        fused_list.append(allocator, .{
+                            .op = if (w_imm < 0) @intFromEnum(Op.const_u32) else @intFromEnum(Op.const_i32),
+                            .phys_cost = 2,
+                            .dst = c1w.dst,
+                            .a = 0,
+                            .b = 0,
+                            .imm32 = wrapped_imm,
+                            .extra = 0,
+                        }) catch return error.OutOfMemory;
+                        meta_list.append(allocator, .{
+                            .orig_pc = @intCast(pc),
+                            .trap_phys_cost = 0,
+                            .sub_op_count = 2,
+                        }) catch return error.OutOfMemory;
+                        orig_to_fused[pc] = f_idx;
+                        orig_to_fused[pc + 1] = f_idx;
+                        hist.add_i32_imm += 1;
+                        pc += 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // ----------------------------------------------------------------
+        // Pattern 9 & 10: Local i32/u32 immediate add / sub / mul [+ mov | int_wrap(-32)]
+        // ----------------------------------------------------------------
+        if ((c0.op == @intFromEnum(Op.const_i32) or c0.op == @intFromEnum(Op.const_u32)) and pc + 2 <= n) {
             const c1 = unfused[pc + 1];
             if (c1.op == @intFromEnum(Op.add_i32) or c1.op == @intFromEnum(Op.sub_i32) or c1.op == @intFromEnum(Op.mul_i32)) {
                 const rhs_match = (c1.b == c0.dst and c1.a != c0.dst);
@@ -1127,11 +1196,17 @@ pub fn fuseFunctionStream(
                         skipped_by_target += 1;
                     } else {
                         const other_reg = if (rhs_match) c1.a else c1.b;
-                        const mov_dst_opt = try maybeCoalesceTrailingMov(allocator, unfused, handlers, is_target, pc + 2, c1.dst, c0.dst);
+                        const wrap_u32_dst = try maybeCoalesceTrailingWrapU32(allocator, unfused, handlers, is_target, pc + 2, c1.dst, c0.dst);
+                        const mov_dst_opt = if (wrap_u32_dst == null)
+                            try maybeCoalesceTrailingMov(allocator, unfused, handlers, is_target, pc + 2, c1.dst, c0.dst)
+                        else
+                            null;
                         const tmp_dead_2 = (c1.dst == c0.dst) or try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst);
-                        if (mov_dst_opt != null or tmp_dead_2) {
-                            const consumed: usize = if (mov_dst_opt != null) 3 else 2;
-                            const final_dst = mov_dst_opt orelse c1.dst;
+                        if (wrap_u32_dst != null or mov_dst_opt != null or tmp_dead_2) {
+                            const is_u32_out = (wrap_u32_dst != null);
+                            const consumed: usize = if (is_u32_out or mov_dst_opt != null) 3 else 2;
+                            const final_dst = wrap_u32_dst orelse (mov_dst_opt orelse c1.dst);
+                            const u32_flag: u32 = if (is_u32_out) SUPER_ARITH_EXTRA_U32_OUT else 0;
                             if (c1.op == @intFromEnum(Op.add_i32)) {
                                 fused_list.append(allocator, .{
                                     .op = @intFromEnum(Op.super_add_i32_imm),
@@ -1140,7 +1215,7 @@ pub fn fuseFunctionStream(
                                     .a = other_reg,
                                     .b = c0.dst,
                                     .imm32 = c0.imm32,
-                                    .extra = 0,
+                                    .extra = u32_flag,
                                 }) catch return error.OutOfMemory;
                                 hist.add_i32_imm += 1;
                             } else {
@@ -1157,7 +1232,7 @@ pub fn fuseFunctionStream(
                                     .a = other_reg,
                                     .b = c0.dst,
                                     .imm32 = c0.imm32,
-                                    .extra = mode,
+                                    .extra = mode | u32_flag,
                                 }) catch return error.OutOfMemory;
                                 hist.sub_mul_i32_imm += 1;
                             }
@@ -1228,14 +1303,19 @@ pub fn fuseFunctionStream(
         }
 
         // ----------------------------------------------------------------
-        // Pattern 11: Local scalar register arith + mov (`acc += x` / `acc *= x`)
+        // Pattern 11: Local scalar register arith + mov | int_wrap(-32) (`acc += x` / `k = k + i`)
         // ----------------------------------------------------------------
         if (decodeArithKind(c0.op)) |ak| {
-            if (pc + 2 <= n and unfused[pc + 1].op == @intFromEnum(Op.mov) and unfused[pc + 1].a == c0.dst) {
+            const can_wrap_u32 = (ak == .add_i32 or ak == .sub_i32 or ak == .mul_i32);
+            if (pc + 2 <= n and unfused[pc + 1].a == c0.dst and
+                (unfused[pc + 1].op == @intFromEnum(Op.mov) or
+                    (can_wrap_u32 and unfused[pc + 1].op == @intFromEnum(Op.int_wrap) and unfused[pc + 1].imm32 == -32)))
+            {
                 if (is_target[pc + 1]) {
                     skipped_by_target += 1;
                 } else {
                     const c1 = unfused[pc + 1];
+                    const is_u32_wrap = (c1.op == @intFromEnum(Op.int_wrap));
                     const tmp_dead = (c1.dst == c0.dst) or try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst);
                     if (tmp_dead) {
                         fused_list.append(allocator, .{
@@ -1245,7 +1325,7 @@ pub fn fuseFunctionStream(
                             .a = c0.a,
                             .b = c0.b,
                             .imm32 = 0,
-                            .extra = @intFromEnum(ak),
+                            .extra = @as(u32, @intFromEnum(ak)) | (if (is_u32_wrap) SUPER_ARITH_EXTRA_U32_OUT else 0),
                         }) catch return error.OutOfMemory;
                         meta_list.append(allocator, .{
                             .orig_pc = @intCast(pc),
@@ -1258,6 +1338,69 @@ pub fn fuseFunctionStream(
                         pc += 2;
                         continue;
                     }
+                }
+            }
+        }
+
+        // ----------------------------------------------------------------
+        // Pattern 12: ScratchSpan immediate int store `(const_i32|const_u32) + scratch_span_set`
+        // and ScratchSpan element copy `scratch_span_get + scratch_span_set`
+        // ----------------------------------------------------------------
+        if ((c0.op == @intFromEnum(Op.const_i32) or c0.op == @intFromEnum(Op.const_u32)) and pc + 2 <= n) {
+            const c1s = unfused[pc + 1];
+            if (c1s.op == @intFromEnum(Op.scratch_span_set) and
+                c1s.dst == c0.dst and c1s.a != c0.dst and c1s.b != c0.dst and
+                !is_target[pc + 1])
+            {
+                if (try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst)) {
+                    fused_list.append(allocator, .{
+                        .op = @intFromEnum(Op.scratch_span_set),
+                        .phys_cost = 2,
+                        .dst = c0.dst,
+                        .a = c1s.a,
+                        .b = c1s.b,
+                        .imm32 = c0.imm32,
+                        .extra = SCRATCH_SET_EXTRA_IMM_INT,
+                    }) catch return error.OutOfMemory;
+                    meta_list.append(allocator, .{
+                        .orig_pc = @intCast(pc),
+                        .trap_phys_cost = 0,
+                        .sub_op_count = 2,
+                    }) catch return error.OutOfMemory;
+                    orig_to_fused[pc] = f_idx;
+                    orig_to_fused[pc + 1] = f_idx;
+                    hist.add_i32_imm += 1;
+                    pc += 2;
+                    continue;
+                }
+            }
+        }
+        if (c0.op == @intFromEnum(Op.scratch_span_get) and pc + 2 <= n) {
+            const c1s = unfused[pc + 1];
+            if (c1s.op == @intFromEnum(Op.scratch_span_set) and
+                c1s.dst == c0.dst and c1s.a != c0.dst and c1s.b != c0.dst and
+                !is_target[pc + 1])
+            {
+                if (try isRegDeadAfter(allocator, unfused, handlers, pc + 2, c0.dst)) {
+                    fused_list.append(allocator, .{
+                        .op = @intFromEnum(Op.scratch_span_set),
+                        .phys_cost = 2,
+                        .dst = c0.a,
+                        .a = c1s.a,
+                        .b = c1s.b,
+                        .imm32 = @intCast(c0.b),
+                        .extra = SCRATCH_SET_EXTRA_COPY_SPAN,
+                    }) catch return error.OutOfMemory;
+                    meta_list.append(allocator, .{
+                        .orig_pc = @intCast(pc),
+                        .trap_phys_cost = 0,
+                        .sub_op_count = 2,
+                    }) catch return error.OutOfMemory;
+                    orig_to_fused[pc] = f_idx;
+                    orig_to_fused[pc + 1] = f_idx;
+                    hist.span_get_const += 1;
+                    pc += 2;
+                    continue;
                 }
             }
         }

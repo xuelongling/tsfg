@@ -139,7 +139,9 @@ pub const DynamicColumn = struct {
     stride: usize,
     data: []u8, // CHUNK_CAP * stride packed view for AoS byte interop
     field_specs: []const ComponentFieldSpec = &.{},
-    field_buffers: [][]align(16) u8 = &.{}, // True contiguous 16-byte-aligned SoA array per field!
+    field_buffers: [][]align(16) u8 = &.{}, // True contiguous 16/64-byte-aligned SoA array per field!
+    owns_data: bool = true,
+    owns_field_buffers: bool = true,
     last_changed_tick: u64 = 0,
     readers: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     writer: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -283,6 +285,8 @@ pub const DynamicColumn = struct {
     pub const DetachedColumnBuffers = struct {
         data: []u8,
         field_buffers: [][]align(16) u8,
+        owns_data: bool = true,
+        owns_field_buffers: bool = true,
     };
 
     /// Infallible Phase-2 commit swap of both AoS `data` and 16B-aligned SoA `field_buffers`.
@@ -297,11 +301,15 @@ pub const DynamicColumn = struct {
         const old = DetachedColumnBuffers{
             .data = self.data,
             .field_buffers = self.field_buffers,
+            .owns_data = self.owns_data,
+            .owns_field_buffers = self.owns_field_buffers,
         };
         self.stride = new_stride;
         self.data = new_data;
         self.field_specs = new_field_specs;
         self.field_buffers = new_field_buffers;
+        self.owns_data = true;
+        self.owns_field_buffers = true;
         self.markChanged(tick);
         return old;
     }
@@ -322,6 +330,7 @@ pub const DynamicChunk = struct {
     len: usize = 0,
     entities: [CHUNK_CAP]EntityHandle = undefined,
     columns: []DynamicColumn,
+    slab_backing: ?[]align(64) u8 = null,
 
     pub fn markAllColumnsChanged(self: *DynamicChunk, tick: u64) void {
         for (self.columns) |*col| col.markChanged(tick);
@@ -356,10 +365,13 @@ pub const DynamicArchetype = struct {
     fn deinit(self: *DynamicArchetype, allocator: std.mem.Allocator) void {
         for (self.chunks.items) |c| {
             for (c.columns) |col| {
-                for (col.field_buffers) |fb| allocator.free(fb);
+                if (col.owns_field_buffers) {
+                    for (col.field_buffers) |fb| allocator.free(fb);
+                }
                 if (col.field_buffers.len > 0) allocator.free(col.field_buffers);
-                allocator.free(col.data);
+                if (col.owns_data) allocator.free(col.data);
             }
+            if (c.slab_backing) |sb| allocator.free(sb);
             allocator.free(c.columns);
             allocator.destroy(c);
         }
@@ -590,9 +602,11 @@ pub const DynamicEcsWorld = struct {
     }
 
     fn freeBuiltColumn(self: *DynamicEcsWorld, col: DynamicColumn) void {
-        for (col.field_buffers) |fb| self.allocator.free(fb);
+        if (col.owns_field_buffers) {
+            for (col.field_buffers) |fb| self.allocator.free(fb);
+        }
         if (col.field_buffers.len > 0) self.allocator.free(col.field_buffers);
-        self.allocator.free(col.data);
+        if (col.owns_data) self.allocator.free(col.data);
     }
 
     fn allocRow(self: *DynamicEcsWorld, arch_idx: usize) EcsError!struct { chunk_idx: usize, row: usize } {
@@ -607,54 +621,71 @@ pub const DynamicEcsWorld = struct {
             }
         }
         var col_count: usize = 0;
-        for (0..self.schemas.items.len) |ci| {
-            if ((arch.mask & (@as(u64, 1) << @intCast(ci))) != 0) col_count += 1;
-        }
-        const cols = self.allocator.alloc(DynamicColumn, col_count) catch return error.OutOfMemory;
-        var built: usize = 0;
-        errdefer {
-            for (0..built) |k| self.freeBuiltColumn(cols[k]);
-            self.allocator.free(cols);
-        }
+        var slab_bytes: usize = 0;
         for (self.schemas.items, 0..) |*sc, ci| {
             if ((arch.mask & (@as(u64, 1) << @intCast(ci))) != 0) {
-                const bytes = self.allocator.alloc(u8, CHUNK_CAP * sc.stride) catch return error.OutOfMemory;
-                errdefer self.allocator.free(bytes);
-                @memset(bytes, 0);
+                col_count += 1;
+                for (sc.fields) |f| {
+                    slab_bytes = alignUp(slab_bytes, 64) + CHUNK_CAP * f.kind.byteSize();
+                }
+                slab_bytes = alignUp(slab_bytes, 64) + CHUNK_CAP * sc.stride;
+            }
+        }
+        const slab: ?[]align(64) u8 = if (slab_bytes > 0) blk: {
+            const mem = self.allocator.alignedAlloc(u8, .@"64", slab_bytes) catch return error.OutOfMemory;
+            @memset(mem, 0);
+            break :blk mem;
+        } else null;
+        var slab_handed_off = false;
+        errdefer if (!slab_handed_off) {
+            if (slab) |sb| self.allocator.free(sb);
+        };
 
+        const cols = self.allocator.alloc(DynamicColumn, col_count) catch return error.OutOfMemory;
+        var built: usize = 0;
+        errdefer if (!slab_handed_off) {
+            for (0..built) |k| self.freeBuiltColumn(cols[k]);
+            self.allocator.free(cols);
+        };
+        var slab_off: usize = 0;
+        for (self.schemas.items, 0..) |*sc, ci| {
+            if ((arch.mask & (@as(u64, 1) << @intCast(ci))) != 0) {
                 var fbufs: [][]align(16) u8 = &.{};
                 if (sc.fields.len > 0) {
                     fbufs = self.allocator.alloc([]align(16) u8, sc.fields.len) catch return error.OutOfMemory;
-                    var f_built: usize = 0;
-                    errdefer {
-                        for (0..f_built) |fk| self.allocator.free(fbufs[fk]);
-                        self.allocator.free(fbufs);
-                    }
                     for (sc.fields, 0..) |f, fi| {
-                        const fsz = f.kind.byteSize();
-                        const fmem = self.allocator.alignedAlloc(u8, .@"16", CHUNK_CAP * fsz) catch return error.OutOfMemory;
-                        @memset(fmem, 0);
-                        fbufs[fi] = fmem;
-                        f_built += 1;
+                        const fsz = CHUNK_CAP * f.kind.byteSize();
+                        slab_off = alignUp(slab_off, 64);
+                        const raw_slice = slab.?[slab_off .. slab_off + fsz];
+                        fbufs[fi] = @alignCast(raw_slice);
+                        slab_off += fsz;
                     }
                 }
+                const dsz = CHUNK_CAP * sc.stride;
+                slab_off = alignUp(slab_off, 64);
+                const bytes: []u8 = if (dsz > 0) slab.?[slab_off .. slab_off + dsz] else &.{};
+                slab_off += dsz;
+
                 cols[built] = .{
                     .comp_id = sc.id,
                     .stride = sc.stride,
                     .data = bytes,
                     .field_specs = sc.fields,
                     .field_buffers = fbufs,
+                    .owns_data = false,
+                    .owns_field_buffers = false,
                 };
                 built += 1;
             }
         }
         const chunk = self.allocator.create(DynamicChunk) catch return error.OutOfMemory;
         const cid = self.next_chunk_id;
-        chunk.* = .{ .chunk_id = cid, .mask = arch.mask, .len = 1, .columns = cols };
+        chunk.* = .{ .chunk_id = cid, .mask = arch.mask, .len = 1, .columns = cols, .slab_backing = slab };
         arch.chunks.append(self.allocator, chunk) catch {
             self.allocator.destroy(chunk);
             return error.OutOfMemory;
         };
+        slab_handed_off = true;
         self.next_chunk_id += 1;
         return .{ .chunk_idx = arch.chunks.items.len - 1, .row = 0 };
     }

@@ -19,6 +19,9 @@ struct HirSroaOptOptions {
   // True when proven post-init TDZ-free immutable globals read inside loops may be cached in a
   // function-entry `const` local slot.
   bool allowGlobalLoopHoisting = true;
+  // True in whole-program O2 compilation (both Release AOT and Release Bytecode) where sealed
+  // non-exported classes may flatten fixed-length non-escaping small array fields into direct slots.
+  bool allowSealedFieldFlattening = false;
 };
 
 struct HirSroaOptStats {
@@ -28,6 +31,7 @@ struct HirSroaOptStats {
   uint32_t sroaExplodedLocals = 0;
   uint32_t flattenedStructArrays = 0;
   uint32_t flattenedValueFields = 0;
+  uint32_t flattenedFixedArrayFields = 0;
 };
 
 HirProgram cloneHirProgram(const HirProgram &src);

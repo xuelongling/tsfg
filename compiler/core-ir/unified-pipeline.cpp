@@ -139,6 +139,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   std::string runtimeAbiStr = "tsfg_rt";
   std::string outPath;
   std::string outMetaPath;
+  std::string emitOptGoalsPath;
   std::string kernelName;
   std::string moduleIdOverride;
   std::string abiHashOverride;
@@ -279,6 +280,10 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
       outMetaPath = arg.drop_front(11).str();
     } else if (arg == "--out-meta" && i + 1 < argc) {
       outMetaPath = argv[++i];
+    } else if (arg.starts_with("--emit-opt-goals=")) {
+      emitOptGoalsPath = arg.drop_front(17).str();
+    } else if (arg == "--emit-opt-goals" && i + 1 < argc) {
+      emitOptGoalsPath = argv[++i];
     } else if (arg.starts_with("--code-version=")) {
       uint64_t cv = 1;
       if (!arg.drop_front(15).getAsInteger(10, cv)) codeVersion = cv;
@@ -448,6 +453,7 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = (!useHotCalls && optLevel >= 2);
     sroaOpts.allowGlobalLoopHoisting = true;
+    sroaOpts.allowSealedFieldFlattening = (optLevel >= 2 && emitOnlyFnIds.empty());
     (void)runHirValueSroaAndFlatArrayPass(prog, sroaOpts);
   }
 
@@ -631,6 +637,16 @@ int runUnifiedPipelineCommand(int argc, char **argv) {
   if (!writeSidecarJson(outMetaPath, aotRes.metadata, ioErr)) {
     llvm::errs() << ioErr << '\n';
     return 2;
+  }
+  if (!emitOptGoalsPath.empty()) {
+    if (const auto *mObj = aotRes.metadata.getAsObject()) {
+      if (const auto *og = mObj->get("optGoals")) {
+        if (!writeSidecarJson(emitOptGoalsPath, *og, ioErr)) {
+          llvm::errs() << ioErr << '\n';
+          return 2;
+        }
+      }
+    }
   }
   if (aotOpts.emitKind == AotEmitKind::Object) {
     if (!writeBinaryOutput(outPath, aotRes.objBytes.data(), aotRes.objBytes.size(), ioErr)) {

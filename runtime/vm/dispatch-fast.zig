@@ -11,9 +11,11 @@ const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
 const gc_mod = @import("../gen-gc.zig");
 const numeric_ops = @import("../core/numeric-ops.zig");
+const values = @import("../core/values.zig");
 const predecode = @import("predecode.zig");
 const regtypes = @import("predecode-regtypes.zig");
 const super_mod = @import("superinstructions.zig");
+const dispatch_simd = @import("dispatch-simd.zig");
 const reg_file_mod = @import("reg-file.zig");
 const call_frames_mod = @import("call-frames.zig");
 const helpers = @import("dispatch-fast-helpers.zig");
@@ -96,6 +98,7 @@ pub const LoopFrameState = struct {
     cur_pure: bool,
     blk_start: usize,
     fuel_snap: u64,
+    active_arena: *values.ValueArena,
     callee_mod: *const bc.VerifiedModule,
     env_obj: ?*gc_mod.GcObject = null,
     ret_val: TypedVal = TypedVal.undef(),
@@ -162,10 +165,13 @@ pub fn execFusedThreaded(
         .cur_pure = cur_pure,
         .blk_start = start_pc,
         .fuel_snap = fuel_rem,
+        .active_arena = self.rt.activeArena(),
         .callee_mod = entry_mod,
     };
     const fs: *LoopFrameState = &fstate_storage;
     var ip: [*]align(16) const PredecodedInst = ops_base + start_pc;
+    var sc_h: u64 = 0;
+    var sc_v: values.ValueArena.FastScratchView = undefined;
 
     dispatch: switch (ip[0].op) {
         // --- Static-Scalar Specialized Opcodes (Zero Tag Write / Zero Ref Clear / Zero Tag Check) ---
@@ -226,7 +232,7 @@ pub fn execFusedThreaded(
         regtypes.OP_SUPER_SUB_MUL_I32_IMM_SS => {
             const ins = ip[0];
             const av = rI32(scalars, ins.a);
-            scalars[ins.dst] = @as(u32, @bitCast(switch (ins.extra) { 0 => av -% ins.imm32, 1 => ins.imm32 -% av, else => av *% ins.imm32 }));
+            scalars[ins.dst] = @as(u32, @bitCast(switch (ins.extra & 3) { 0 => av -% ins.imm32, 1 => ins.imm32 -% av, else => av *% ins.imm32 }));
             ip += 1;
             continue :dispatch ip[0].op;
         },
@@ -586,7 +592,7 @@ pub fn execFusedThreaded(
                 if (refs[ins.a]) |obj| if (obj.kind == .array_backing) { writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .u32, obj.aux_u32); ip += 1; continue :dispatch ip[0].op; };
             } else if (tags[ins.a] == .span) {
                 if (refs[ins.a]) |sp| if (sp.kind == .span_obj and sp.scalars.len >= 2 and (sp.scalars[1] & 1) != 0) { writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .u32, @as(u32, @truncate(sp.scalars[0] >> 32))); ip += 1; continue :dispatch ip[0].op; };
-            } else if (helpers.execScratchSpanLenFast(self, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.dst)) {
+            } else if (helpers.execScratchSpanLenFast(self, fs.active_arena, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.dst)) {
                 ip += 1;
                 continue :dispatch ip[0].op;
             }
@@ -597,9 +603,58 @@ pub fn execFusedThreaded(
         @intFromEnum(Op.array_push) => { if (helpers.execArrayPushFast(self, scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
         @intFromEnum(Op.array_pop) => { if (helpers.execArrayPopFast(self, scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
         @intFromEnum(Op.span_set) => { if (helpers.execSpanSetFast(self, scalars, refs, tags, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
-        @intFromEnum(Op.scratch_span_len) => { const ins = ip[0]; if (helpers.execScratchSpanLenFast(self, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.dst)) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
-        @intFromEnum(Op.scratch_span_get) => { const ins = ip[0]; if (helpers.execScratchSpanGetFast(self, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.b, ins.dst, ins.extra != 0)) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
-        @intFromEnum(Op.scratch_span_set) => { const ins = ip[0]; if (helpers.execScratchSpanSetFast(self, scalars, tags, ins.a, ins.b, ins.dst)) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
+        @intFromEnum(Op.scratch_mark) => {
+            const gen = fs.active_arena.markGen() catch continue :dispatch STATE_SLOW_OP;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ip[0].dst, .u64, gen);
+            ip += 1;
+            continue :dispatch ip[0].op;
+        },
+        @intFromEnum(Op.scratch_rewind) => {
+            const ins = ip[0];
+            const t = tags[ins.a];
+            if (t == .u64 or t == .i64 or t == .u32 or t == .i32) {
+                const gen: u64 = switch (t) {
+                    .u64, .i64 => scalars[ins.a],
+                    .u32 => @as(u32, @truncate(scalars[ins.a])),
+                    else => @bitCast(@as(i64, rI32(scalars, ins.a))),
+                };
+                fs.active_arena.rewindToMarkGen(gen) catch continue :dispatch STATE_SLOW_OP;
+                sc_h = 0;
+                ip += 1;
+                continue :dispatch ip[0].op;
+            }
+            continue :dispatch STATE_SLOW_OP;
+        },
+        @intFromEnum(Op.scratch_alloc_span) => {
+            const ins = ip[0];
+            const lt = tags[ins.a];
+            if (lt == .u32 or lt == .i32) {
+                const li = rI32(scalars, ins.a);
+                if (lt == .u32 or li >= 0) {
+                    const handle = fs.active_arena.allocScratchHandle(@truncate(ins.b), @bitCast(li), ins.imm32 != 0) catch continue :dispatch STATE_SLOW_OP;
+                    writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .scratch_span, handle);
+                    ip += 1;
+                    continue :dispatch ip[0].op;
+                }
+            }
+            continue :dispatch STATE_SLOW_OP;
+        },
+        @intFromEnum(Op.scratch_span_len) => { const ins = ip[0]; if (helpers.execScratchSpanLenFast(self, fs.active_arena, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.dst)) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
+        @intFromEnum(Op.scratch_span_get) => { const ins = ip[0]; if (helpers.execScratchSpanGetMru(self, fs.active_arena, &sc_h, &sc_v, scalars, refs, tags, cur_pure, cur_mask, ins.a, ins.b, ins.dst, ins.extra != 0)) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
+        @intFromEnum(Op.scratch_span_set) => {
+            const ins = ip[0];
+            if (helpers.execScratchSpanSetMru(self, fs.active_arena, &sc_h, &sc_v, scalars, tags, ins)) {
+                ip += 1;
+                continue :dispatch ip[0].op;
+            }
+            if (ins.extra != 0) {
+                const cur_pc = pcFromIp(ip, ops_base);
+                phys_ops += predecode.prefixPhysCost(fs.cur_func.predecoded.fused_stream, blk_start, cur_pc, 0);
+                fs.deopt_orig_pc = fs.cur_func.predecoded.cold.origPcAt(cur_pc);
+                continue :dispatch STATE_DEOPT;
+            }
+            continue :dispatch STATE_SLOW_OP;
+        },
         @intFromEnum(Op.vec_op) => { if (helpers.execVec2fOpFast(scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
         @intFromEnum(Op.vec_field_get) => { if (helpers.execVec2fFieldGetFast(scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
         @intFromEnum(Op.byte_op) => { if (helpers.execByteOpFast(self, scalars, refs, tags, cur_pure, cur_mask, ip[0])) { ip += 1; continue :dispatch ip[0].op; } continue :dispatch STATE_SLOW_OP; },
@@ -798,11 +853,18 @@ pub fn execFusedThreaded(
         },
 
         // --- Superinstructions, Guards & Macros ---
-        @intFromEnum(Op.super_add_i32_imm), @intFromEnum(Op.super_inc_local_i32) => { const ins = ip[0]; writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @bitCast(rI32(scalars, ins.a) +% ins.imm32))); ip += 1; continue :dispatch ip[0].op; },
+        @intFromEnum(Op.super_add_i32_imm), @intFromEnum(Op.super_inc_local_i32) => {
+            const ins = ip[0];
+            const out_tag: ValTag = if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) .u32 else .i32;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, out_tag, @as(u32, @bitCast(rI32(scalars, ins.a) +% ins.imm32)));
+            ip += 1;
+            continue :dispatch ip[0].op;
+        },
         @intFromEnum(Op.super_sub_mul_i32_imm) => {
             const ins = ip[0];
             const av = rI32(scalars, ins.a);
-            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @bitCast(switch (ins.extra) { 0 => av -% ins.imm32, 1 => ins.imm32 -% av, else => av *% ins.imm32 })));
+            const out_tag: ValTag = if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) .u32 else .i32;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, out_tag, @as(u32, @bitCast(switch (ins.extra & 3) { 0 => av -% ins.imm32, 1 => ins.imm32 -% av, else => av *% ins.imm32 })));
             ip += 1;
             continue :dispatch ip[0].op;
         },
@@ -1231,6 +1293,37 @@ pub fn execFusedThreaded(
             continue :dispatch ip[0].op;
         },
 
+        @intFromEnum(Op.ecs_chunk_len) => {
+            const ins = ip[0];
+            const cidx = rI32(scalars, ins.a);
+            if (cidx < 0 or @as(usize, @intCast(cidx)) >= self.ecs_chunks.items.len) continue :dispatch STATE_SLOW_OP;
+            const count = self.ecs_chunks.items[@intCast(cidx)].rowCount();
+            if (count > std.math.maxInt(i32)) continue :dispatch STATE_SLOW_OP;
+            writeDyn(scalars, refs, tags, cur_pure, cur_mask, ins.dst, .i32, @as(u32, @bitCast(@as(i32, @intCast(count)))));
+            ip += 1;
+            continue :dispatch ip[0].op;
+        },
+        @intFromEnum(Op.vcol_add_f32),
+        @intFromEnum(Op.vcol_sub_f32),
+        @intFromEnum(Op.vcol_mul_f32),
+        @intFromEnum(Op.vcol_div_f32),
+        @intFromEnum(Op.vcol_mul_add_f32),
+        @intFromEnum(Op.vcol_scale_add_f32),
+        @intFromEnum(Op.vcol_add_i32),
+        @intFromEnum(Op.vcol_sub_i32),
+        @intFromEnum(Op.vcol_mul_i32),
+        @intFromEnum(Op.vcol_div_i32),
+        @intFromEnum(Op.vcol_add_f64),
+        => {
+            const ins = ip[0];
+            const op_e: Op = @enumFromInt(ins.op);
+            if (!dispatch_simd.tryExecVcolFast(self, fs.cur_func, scalars, tags, ins, op_e, &fuel_rem)) {
+                continue :dispatch STATE_SLOW_OP;
+            }
+            ip += 1;
+            continue :dispatch ip[0].op;
+        },
+
         // --- Outlined Cold States: Unwind, Deopt & General Fallback ---
         STATE_UNWIND => {
             const act = helpers.handleStateUnwindCold(self, fs, fuel_rem, phys_ops, phys_limit, pcFromIp(ip, ops_base));
@@ -1255,6 +1348,7 @@ pub fn execFusedThreaded(
         },
 
         STATE_DEOPT => {
+            sc_h = 0;
             const act = helpers.handleStateDeoptCold(self, fs, &fuel_rem, &phys_ops, pcFromIp(ip, ops_base));
             ops_base = fs.cur_func.predecoded.fused_stream.ptr;
             blocks = fs.cur_func.predecoded.fused_blocks.ptr;
@@ -1275,7 +1369,9 @@ pub fn execFusedThreaded(
         },
 
         else => {
+            sc_h = 0;
             fs.blk_start = blk_start; const act = helpers.handleStateSlowOpCold(self, fs, &fuel_rem, &phys_ops, phys_limit, blk_cost, pcFromIp(ip, ops_base), ip[0]);
+            fs.active_arena = self.rt.activeArena();
             cur_mask = fs.cur_mask;
             cur_pure = fs.cur_pure;
             switch (act) {

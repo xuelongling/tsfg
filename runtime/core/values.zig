@@ -366,6 +366,7 @@ pub const ValueArena = struct {
     slot_count: u32 = 0,
     next_gen: u64 = 1,
     peak_bytes: usize = 0,
+    rewind_epoch: u64 = 1,
     active_marks: std.ArrayListUnmanaged(ArenaMark) = .empty,
     allocator: std.mem.Allocator,
 
@@ -393,6 +394,7 @@ pub const ValueArena = struct {
             .slot_count = 0,
             .next_gen = 1,
             .peak_bytes = 0,
+            .rewind_epoch = 1,
             .active_marks = marks,
             .allocator = allocator,
         };
@@ -477,6 +479,8 @@ pub const ValueArena = struct {
         self.active_marks.items.len = k;
         self.offset = m.offset;
         self.slot_count = m.slot_count;
+        self.rewind_epoch +%= 1;
+        if (self.rewind_epoch == 0) self.rewind_epoch = 1;
     }
 
     pub fn markGen(self: *ValueArena) RuntimeError!u64 {
@@ -494,6 +498,8 @@ pub const ValueArena = struct {
                 self.active_marks.items.len = i;
                 self.offset = entry.offset;
                 self.slot_count = entry.slot_count;
+                self.rewind_epoch +%= 1;
+                if (self.rewind_epoch == 0) self.rewind_epoch = 1;
                 return;
             }
         }
@@ -504,6 +510,8 @@ pub const ValueArena = struct {
         self.offset = 0;
         self.slot_count = 0;
         self.active_marks.clearRetainingCapacity();
+        self.rewind_epoch +%= 1;
+        if (self.rewind_epoch == 0) self.rewind_epoch = 1;
         _ = self.allocGen();
     }
 

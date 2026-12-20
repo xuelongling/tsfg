@@ -9,6 +9,18 @@ const bc = @import("tsfg-bytecode.zig");
 const vm = @import("tsfg-vm.zig");
 const rt_mod = @import("tsfg-core-runtime.zig");
 
+fn writeFilePath(io: std.Io, path: []const u8, bytes: []const u8) !void {
+    if (std.fs.path.dirname(path)) |dir| {
+        if (dir.len > 0) std.Io.Dir.cwd().createDirPath(io, dir) catch {};
+    }
+    var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+    defer file.close(io);
+    var write_buf: [4096]u8 = undefined;
+    var writer = file.writer(io, &write_buf);
+    try writer.interface.writeAll(bytes);
+    try writer.interface.flush();
+}
+
 fn writeStdout(io: std.Io, bytes: []const u8) !void {
     const stdout_file = std.Io.File.stdout();
     var write_buf: [4096]u8 = undefined;
@@ -124,7 +136,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     if (args.len < 2 or std.mem.eql(u8, args[1], "--help") or std.mem.eql(u8, args[1], "-h")) {
-        const usage = "tsfg-vm usage (reads .tbc bytecode module from stdin):\n  --verify-only\n  --run <fn_idx> [--unfused] [--no-fuel] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace]\n  --bench <fn_idx> <iters> [--unfused] [--no-fuel] [--fuel N] [--warmup W] [--init-fn i | --init-fns i0,i1] [--args a,b]\n";
+        const usage = "tsfg-vm usage (reads .tbc bytecode module from stdin):\n  --verify-only [--emit-opt-goals[=<path>]]\n  --emit-opt-goals[=<path>]\n  --run <fn_idx> [--unfused] [--no-fuel] [--fuel N] [--init-fn i | --init-fns i0,i1] [--args a,b] [--breakpoint-pc P] [--breakpoint-offset O] [--debug-step] [--profile-trace] [--emit-opt-goals[=<path>]]\n  --bench <fn_idx> <iters> [--unfused] [--no-fuel] [--fuel N] [--warmup W] [--init-fn i | --init-fns i0,i1] [--args a,b] [--emit-opt-goals[=<path>]]\n";
         if (args.len >= 2) {
             try writeStdout(io, usage);
             return;
@@ -144,6 +156,37 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(4);
     };
     defer mod.deinit();
+
+    var opt_goals_path: ?[]const u8 = null;
+    var opt_goals_stdout = false;
+    {
+        var oi: usize = 1;
+        while (oi < args.len) : (oi += 1) {
+            const oa = args[oi];
+            if (std.mem.startsWith(u8, oa, "--emit-opt-goals=")) {
+                const p = oa["--emit-opt-goals=".len..];
+                if (p.len == 0 or std.mem.eql(u8, p, "-")) opt_goals_stdout = true else opt_goals_path = p;
+            } else if (std.mem.eql(u8, oa, "--emit-opt-goals")) {
+                if (oi + 1 < args.len and !std.mem.startsWith(u8, args[oi + 1], "--")) {
+                    oi += 1;
+                    if (std.mem.eql(u8, args[oi], "-")) opt_goals_stdout = true else opt_goals_path = args[oi];
+                } else {
+                    opt_goals_stdout = true;
+                }
+            }
+        }
+    }
+    if (opt_goals_path != null or opt_goals_stdout) {
+        const goals_json = try bc.predecode.emitVmOptGoalsJsonAlloc(allocator, &mod);
+        defer allocator.free(goals_json);
+        if (opt_goals_path) |gp| {
+            try writeFilePath(io, gp, goals_json);
+        }
+        if (std.mem.eql(u8, args[1], "--emit-opt-goals") or std.mem.startsWith(u8, args[1], "--emit-opt-goals=")) {
+            if (opt_goals_stdout) try writeStdout(io, goals_json);
+            return;
+        }
+    }
 
     if (std.mem.eql(u8, args[1], "--verify-only")) {
         var out: std.ArrayListUnmanaged(u8) = .empty;
@@ -226,6 +269,10 @@ pub fn main(init: std.process.Init) !void {
                 if (tok.len == 0) continue;
                 try init_fn_indices.append(allocator, try std.fmt.parseInt(usize, tok, 10));
             }
+        } else if (std.mem.startsWith(u8, args[ai], "--emit-opt-goals=")) {
+            // handled pre-dispatch
+        } else if (std.mem.eql(u8, args[ai], "--emit-opt-goals")) {
+            if (ai + 1 < args.len and !std.mem.startsWith(u8, args[ai + 1], "--")) ai += 1;
         } else if (std.mem.eql(u8, args[ai], "--args") and ai + 1 < args.len) {
             ai += 1;
             var it = std.mem.splitScalar(u8, args[ai], ',');

@@ -149,6 +149,7 @@ int32_t TsfgCoreIrContext::compileProgram(const tsfg::unified::HirProgram &prog,
     HirSroaOptOptions sroaOpts;
     sroaOpts.allowClassMethodInlining = allowClsInline;
     sroaOpts.allowGlobalLoopHoisting = true;
+    sroaOpts.allowSealedFieldFlattening = (optLevel >= 2 && emitOnly.empty());
     (void)runHirValueSroaAndFlatArrayPass(optProg, sroaOpts);
   }
 

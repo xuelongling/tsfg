@@ -774,6 +774,7 @@ export async function runTsOnR05ZigVm(input, opts = {}) {
   if (opts.breakpointOffset !== undefined) vmArgs.push('--breakpoint-offset', String(opts.breakpointOffset));
   if (opts.debugStep) vmArgs.push('--debug-step');
   if (opts.profileTrace) vmArgs.push('--profile-trace');
+  if (opts.emitOptGoals) vmArgs.push(`--emit-opt-goals=${opts.emitOptGoals}`);
 
   const run = spawnSync(vmExe, vmArgs, {
     input: compiled.bytes,
@@ -837,6 +838,7 @@ export async function runTbcOnR05ZigVm(tbcPath, opts = {}) {
   if (opts.breakpointOffset !== undefined) vmArgs.push('--breakpoint-offset', String(opts.breakpointOffset));
   if (opts.debugStep) vmArgs.push('--debug-step');
   if (opts.profileTrace) vmArgs.push('--profile-trace');
+  if (opts.emitOptGoals) vmArgs.push(`--emit-opt-goals=${opts.emitOptGoals}`);
 
   const run = spawnSync(vmExe, vmArgs, {
     input: bytes,

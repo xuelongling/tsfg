@@ -791,6 +791,98 @@ pub fn execVcolDirectForTest(
     return div_res;
 }
 
+/// Fast-path non-trapping execution of `vcol_*` (`185..195`) directly from `dispatch-fast.zig`
+/// without dropping out to `STATE_SLOW_OP`. Returns `false` (mutating ZERO state) on any out-of-bounds,
+/// borrow conflict, divide-by-zero, or fuel exhaustion so `STATE_SLOW_OP` handles exact trap reporting.
+pub fn tryExecVcolFast(
+    self: *VmInstance,
+    cur_func: *const bc.VerifiedFunction,
+    scalars: [*]const u64,
+    tags: [*]const types.ValTag,
+    ins: predecode.PredecodedInst,
+    op_e: Op,
+    fuel_rem_ptr: *u64,
+) bool {
+    const chunk_idx_i: i32 = @bitCast(@as(u32, @truncate(scalars[ins.a])));
+    if (chunk_idx_i < 0 or @as(usize, @intCast(chunk_idx_i)) >= self.ecs_chunks.items.len) return false;
+    const chunk = self.ecs_chunks.items[@intCast(chunk_idx_i)];
+    const count = chunk.rowCount();
+
+    const dst_col_idx = bc.unpackVcolDstCol(ins.dst);
+    const dst_field_idx = bc.unpackVcolDstField(ins.dst);
+    const defer_fuel = bc.unpackVcolDeferFuel(ins.dst);
+    const a_col_idx = bc.unpackVcolACol(ins.imm32);
+    const a_field_idx = bc.unpackVcolAField(ins.imm32);
+    const b_col_idx = bc.unpackVcolBCol(ins.imm32);
+    const b_field_idx = bc.unpackVcolBField(ins.imm32);
+    const is_scale_add = (op_e == .vcol_scale_add_f32);
+    const has_scalar_reg = (ins.b != 0xFFFF);
+    const b_is_col = is_scale_add or !has_scalar_reg;
+
+    if (dst_col_idx >= chunk.cols.len or a_col_idx >= chunk.cols.len or (b_is_col and b_col_idx >= chunk.cols.len)) {
+        return false;
+    }
+
+    const kind = expectedFieldKind(op_e);
+    const elem_size: usize = if (kind == .f64) 8 else 4;
+    const dst_col = chunk.cols[dst_col_idx];
+    const dst_f = resolveColField(dst_col, dst_field_idx, kind, count) orelse return false;
+    const a_f = resolveColField(chunk.cols[a_col_idx], a_field_idx, kind, count) orelse return false;
+    const b_f = if (b_is_col)
+        (resolveColField(chunk.cols[b_col_idx], b_field_idx, kind, count) orelse return false)
+    else
+        a_f;
+
+    const needed_fuel: u64 = @as(u64, count) + 1;
+    if (fuel_rem_ptr.* < needed_fuel) return false;
+
+    if (count > 0) {
+        if (!dst_col.writable) return false;
+
+        const scalar_f32: f32 = if (has_scalar_reg and kind == .f32) @bitCast(@as(u32, @truncate(scalars[ins.b]))) else 0.0;
+        const scalar_i32: i32 = if (has_scalar_reg and kind == .i32) @bitCast(@as(u32, @truncate(scalars[ins.b]))) else 0;
+        const scalar_f64: f64 = if (has_scalar_reg and kind == .f64) blk: {
+            const entry_tags = cur_func.predecoded.entry_tags;
+            const is_ss = cur_func.predecoded.is_static_scalar;
+            if (tags[ins.b] == .f64 or (ins.b < entry_tags.len and is_ss.isSet(ins.b) and entry_tags[ins.b] == .f64)) {
+                break :blk @bitCast(scalars[ins.b]);
+            }
+            break :blk dispatch_fast.helpersForSuper.rF64(@constCast(scalars), @constCast(tags), ins.b);
+        } else 0.0;
+
+        if (op_e == .vcol_div_i32) {
+            if (has_scalar_reg) {
+                if (scalar_i32 == 0) return false;
+            } else {
+                var r: usize = 0;
+                while (r < count) : (r += 1) {
+                    if (readI32At(b_f.ptr, r * b_f.stride) == 0) return false;
+                }
+            }
+        }
+
+        const div_res = dispatchVcolKernel(
+            op_e,
+            activeSimdTier(),
+            dst_f,
+            a_f,
+            b_f,
+            count,
+            if (is_scale_add) false else has_scalar_reg,
+            scalar_f32,
+            scalar_i32,
+            scalar_f64,
+        );
+        if (div_res.trapped) return false;
+        syncSoaFieldToAos(dst_f, count, elem_size);
+    }
+
+    if (!defer_fuel) {
+        fuel_rem_ptr.* -= needed_fuel;
+    }
+    return true;
+}
+
 /// Unified VM dispatcher for Phase 5 S10 opcodes `184..195` (`ecs_chunk_len` and `vcol_*`).
 pub fn execSimdOp(
     self: *VmInstance,

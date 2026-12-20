@@ -56,6 +56,8 @@ struct ElidedViewCtx {
   int64_t maxConstOffset = 0;
   bool hasLinearAccess = true;
   int64_t staticReqLen = 0;
+  std::string symBaseVar;
+  int64_t symReqAdd = 0;
   std::set<const HirExpr *> provenIdxExprs;
   bool isWritable = false;
   bool isWrittenInBody = false;
@@ -70,6 +72,8 @@ struct ConstBoundViewPlan {
   int64_t maxConstOffset = 0;
   bool hasLinearAccess = true;
   int64_t staticReqLen = 0;
+  std::string symBaseVar;
+  int64_t symReqAdd = 0;
   std::set<const HirExpr *> provenIdxExprs;
 };
 

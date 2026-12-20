@@ -656,8 +656,14 @@ void runPostInitImmutableGlobalHoisting(HirProgram &prog, HirSroaOptStats &stats
           s.expr->left && s.expr->left->kind == "global") {
         const std::string &gid = s.expr->left->target;
         const HirGlobal *g = prog.findGlobal(gid);
+        bool mutableValueGlobal = false;
+        if (isValueType(g->type, prog)) {
+          const HirTypeDecl *gvtd = prog.findType(g->type);
+          mutableValueGlobal = !gvtd || !prog.hasFrozenValueImmutability ||
+                               !prog.immutableValueTypeIds.count(gvtd->id);
+        }
         if (!g || g->mutableVar || writtenOutsideInit.count(gid) || g->type.empty() ||
-            isValueType(g->type, prog) || isSpanType(g->type) || isScratchSpanType(g->type)) {
+            mutableValueGlobal || isSpanType(g->type) || isScratchSpanType(g->type)) {
           continue;
         }
         bool writtenAgain = false;
@@ -816,9 +822,10 @@ bool resolveUniqueMethodTarget(const HirProgram &prog, const HirExpr *callE,
       hasBlockedInlineMarker(*callee)) {
     return false;
   }
-  if (callee->params.size() != callE->args.size()) return false;
+  const size_t mOff = (!callee->params.empty() && callee->params[0].name == "this") ? 1u : 0u;
+  if ((callee->params.size() - mOff) != callE->args.size()) return false;
   for (const auto &p : callee->params) {
-    if (p.captured || p.envSlot >= 0 || p.defaultVal != nullptr) return false;
+    if (p.captured || p.envSlot >= 0 || p.defaultVal != nullptr || p.optional) return false;
   }
   calleeOut = callee;
   isValueOwnerOut = isVal;
@@ -1196,6 +1203,21 @@ void inlineExprCallsWithHoist(
   // Never inline a `@fast_math` callee into a strict IEEE-754 caller!
   if (callee->isFastMath() && !callerFn.isFastMath()) return;
 
+  if (isMethodCall && !isValOwner) {
+    auto exprHasNew = [](const auto &self, const HirExpr *ex) -> bool {
+      if (!ex) return false;
+      if (ex->kind == "new") return true;
+      if (self(self, ex->left.get()) || self(self, ex->right.get()) ||
+          self(self, ex->cond.get()) || self(self, ex->thenExpr.get()) ||
+          self(self, ex->elseExpr.get()) || self(self, ex->receiver.get())) return true;
+      for (const auto &a : ex->args) if (self(self, a.get())) return true;
+      for (const auto &pr : ex->props) if (self(self, pr.value.get())) return true;
+      return false;
+    };
+    for (const auto &bs : callee->body) {
+      if (exprHasNew(exprHasNew, bs.expr.get()) || exprHasNew(exprHasNew, bs.cond.get())) return;
+    }
+  }
   if (isSingleExprMethodBody(prog, *callee)) {
     bool allTrivial = !isMethodCall || isTrivialPureDupSafe(e->receiver.get());
     for (const auto &a : e->args) {
@@ -1220,12 +1242,15 @@ void inlineExprCallsWithHoist(
       thisSub = ownedLocals.back().get();
     }
 
+    const size_t mOff = (isMethodCall && !callee->params.empty() && callee->params[0].name == "this") ? 1u : 0u;
     std::map<std::string, const HirExpr *> paramSubs;
-    for (size_t i = 0; i < callee->params.size(); ++i) {
+    if (mOff == 1u && thisSub) paramSubs["this"] = thisSub;
+    for (size_t i = 0; i + mOff < callee->params.size() && i < e->args.size(); ++i) {
+      const auto &cp = callee->params[mOff + i];
       const HirExpr *argSub = e->args[i].get();
       if (!isTrivialPureDupSafe(argSub)) {
         std::string aName = "__hir_arg_" + std::to_string(tmpCounter++);
-        std::string aType = callee->params[i].type;
+        std::string aType = cp.type;
         HirStmt vs;
         vs.kind = "var";
         vs.name = aName;
@@ -1237,7 +1262,7 @@ void inlineExprCallsWithHoist(
         ownedLocals.push_back(makeLocalExpr(aName, aType, e->span));
         argSub = ownedLocals.back().get();
       }
-      paramSubs[callee->params[i].name] = argSub;
+      paramSubs[cp.name] = argSub;
     }
 
     auto bodyExpr = cloneExpr(callee->body[0].expr.get());
@@ -1278,11 +1303,14 @@ void inlineExprCallsWithHoist(
       thisSub = thisLocExpr.get();
     }
 
+    const size_t mOff = (isMethodCall && !callee->params.empty() && callee->params[0].name == "this") ? 1u : 0u;
     std::map<std::string, std::unique_ptr<HirExpr>> ownedSubs;
     std::map<std::string, const HirExpr *> activeSubs;
-    for (size_t i = 0; i < callee->params.size(); ++i) {
-      std::string aName = pfx + "p_" + callee->params[i].name;
-      std::string aType = callee->params[i].type;
+    if (mOff == 1u && thisSub) activeSubs["this"] = thisSub;
+    for (size_t i = 0; i + mOff < callee->params.size() && i < e->args.size(); ++i) {
+      const auto &cp = callee->params[mOff + i];
+      std::string aName = pfx + "p_" + cp.name;
+      std::string aType = cp.type;
       HirStmt vs;
       vs.kind = "var";
       vs.name = aName;
@@ -1292,7 +1320,7 @@ void inlineExprCallsWithHoist(
       vs.span = e->span;
       hoistedOut.push_back(std::move(vs));
       auto loc = makeLocalExpr(aName, aType, e->span);
-      activeSubs[callee->params[i].name] = loc.get();
+      activeSubs[cp.name] = loc.get();
       ownedSubs[aName] = std::move(loc);
     }
 
@@ -1514,7 +1542,8 @@ bool analyzeSimpleSroaType(const HirProgram &prog, llvm::StringRef typeName,
   }
 
   planOut.ctorFn = ctor;
-  if ((isVal || allowClassTypes) && ctor->params.size() == K && effBody.size() == K) {
+  const size_t ctorParamOff = (!ctor->params.empty() && ctor->params[0].name == "this") ? 1u : 0u;
+  if ((isVal || allowClassTypes) && (ctor->params.size() - ctorParamOff) == K && effBody.size() == K) {
     bool direct = true;
     for (size_t i = 0; i < K; ++i) {
       const HirStmt &st = *effBody[i];
@@ -1525,7 +1554,7 @@ bool analyzeSimpleSroaType(const HirProgram &prog, llvm::StringRef typeName,
       if (ex->kind == "prop_set") { fname = ex->name; rhs = ex->right.get(); }
       else if (ex->kind == "assign" && ex->left) { fname = ex->left->name; rhs = ex->right.get(); }
       if (fname != planOut.orderedFields[i]->name || !rhs || rhs->kind != "local" ||
-          rhs->name != ctor->params[i].name) {
+          rhs->name != ctor->params[ctorParamOff + i].name) {
         direct = false;
         break;
       }
@@ -1551,7 +1580,8 @@ bool canExpandInitExpr(const HirExpr *initE, const CtorExpansionPlan &plan) {
     }
     if (plan.ctorFn) {
       if (!initE->target.empty() && initE->target != plan.ctorFn->id) return false;
-      return initE->args.size() == plan.ctorFn->params.size();
+      const size_t pOff = (!plan.ctorFn->params.empty() && plan.ctorFn->params[0].name == "this") ? 1u : 0u;
+      return initE->args.size() == (plan.ctorFn->params.size() - pOff);
     }
     return initE->args.empty();
   }
@@ -1662,9 +1692,11 @@ void emitExpandedCtorToFieldVars(
   std::map<std::string, const HirExpr *> activeSubs;
 
   if (plan.ctorFn) {
-    for (size_t i = 0; i < plan.ctorFn->params.size(); ++i) {
-      std::string pName = pfx + "p_" + plan.ctorFn->params[i].name;
-      std::string pType = plan.ctorFn->params[i].type;
+    const size_t pOff = (!plan.ctorFn->params.empty() && plan.ctorFn->params[0].name == "this") ? 1u : 0u;
+    for (size_t i = 0; i + pOff < plan.ctorFn->params.size() && i < initE->args.size(); ++i) {
+      const auto &cp = plan.ctorFn->params[pOff + i];
+      std::string pName = pfx + "p_" + cp.name;
+      std::string pType = cp.type;
       HirStmt vs;
       vs.kind = "var";
       vs.name = pName;
@@ -1674,7 +1706,7 @@ void emitExpandedCtorToFieldVars(
       vs.span = sp;
       outStmts.push_back(std::move(vs));
       auto loc = makeLocalExpr(pName, pType, sp);
-      activeSubs[plan.ctorFn->params[i].name] = loc.get();
+      activeSubs[cp.name] = loc.get();
       ownedSubs[pName] = std::move(loc);
     }
   }
@@ -3730,10 +3762,12 @@ void runWholeClassImmutableValueFieldFlattening(HirProgram &prog, uint32_t &tmpC
     if (analyzeSimpleSroaType(prog, td.id, /*allowClassTypes=*/true, hostCtorPlan) &&
         hostCtorPlan.isDirectIdentityCtor && hostCtorPlan.ctorFn &&
         !exportedTargets.count(hostCtorPlan.ctorFn->id)) {
+      const size_t hOff = (!hostCtorPlan.ctorFn->params.empty() &&
+                           hostCtorPlan.ctorFn->params[0].name == "this") ? 1u : 0u;
       hp.expandDirectCtor = true;
       hp.ctorFnId = hostCtorPlan.ctorFn->id;
-      hp.paramToFlatIdx.resize(hostCtorPlan.ctorFn->params.size(), -1);
-      for (size_t pi = 0; pi < hostCtorPlan.orderedFields.size(); ++pi) {
+      hp.paramToFlatIdx.resize(hostCtorPlan.ctorFn->params.size() - hOff, -1);
+      for (size_t pi = 0; pi < hostCtorPlan.orderedFields.size() && pi < hp.paramToFlatIdx.size(); ++pi) {
         for (size_t fi = 0; fi < hp.flatFields.size(); ++fi) {
           if (hp.flatFields[fi].fieldName == hostCtorPlan.orderedFields[pi]->name) {
             hp.paramToFlatIdx[pi] = static_cast<int32_t>(fi);
@@ -3790,21 +3824,33 @@ void runWholeClassImmutableValueFieldFlattening(HirProgram &prog, uint32_t &tmpC
       auto cfit = prog.fnIndexById.find(hp.ctorFnId);
       if (cfit != prog.fnIndexById.end()) {
         HirFunction &ctorFn = prog.functions[cfit->second];
+        const size_t hOff = (!ctorFn.params.empty() && ctorFn.params[0].name == "this") ? 1u : 0u;
         std::vector<HirParam> newParams;
         std::vector<HirStmt> newBody;
-        for (size_t pi = 0; pi < ctorFn.params.size(); ++pi) {
+        if (hOff == 1u) {
+          newParams.push_back(cloneParam(ctorFn.params[0]));
+        }
+        std::vector<const HirStmt *> assignStmts;
+        const HirStmt *trailingRet = nullptr;
+        for (const auto &bs : ctorFn.body) {
+          if (bs.kind == "empty") continue;
+          if (bs.kind == "return") { trailingRet = &bs; break; }
+          assignStmts.push_back(&bs);
+        }
+        for (size_t pi = 0; pi < hp.paramToFlatIdx.size() && (hOff + pi) < ctorFn.params.size(); ++pi) {
+          const auto &origPrm = ctorFn.params[hOff + pi];
           int32_t fi = hp.paramToFlatIdx[pi];
           if (fi < 0) {
-            newParams.push_back(cloneParam(ctorFn.params[pi]));
-            newBody.push_back(cloneStmt(ctorFn.body[pi]));
+            newParams.push_back(cloneParam(origPrm));
+            if (pi < assignStmts.size()) newBody.push_back(cloneStmt(*assignStmts[pi]));
             continue;
           }
           const auto &ff = hp.flatFields[static_cast<size_t>(fi)];
           for (size_t k = 0; k < ff.subFieldNames.size(); ++k) {
             HirParam np;
-            np.name = ctorFn.params[pi].name + "__vf_p_" + std::to_string(k);
+            np.name = origPrm.name + "__vf_p_" + std::to_string(k);
             np.type = ff.valPlan.orderedFields[k]->type;
-            np.span = ctorFn.params[pi].span;
+            np.span = origPrm.span;
             auto thisExpr = std::make_unique<HirExpr>();
             thisExpr->kind = "this";
             thisExpr->type = hp.ownerId;
@@ -3827,6 +3873,9 @@ void runWholeClassImmutableValueFieldFlattening(HirProgram &prog, uint32_t &tmpC
             newBody.push_back(std::move(pst));
           }
         }
+        if (trailingRet) {
+          newBody.push_back(cloneStmt(*trailingRet));
+        }
         ctorFn.params = std::move(newParams);
         ctorFn.body = std::move(newBody);
       }
@@ -3841,6 +3890,1361 @@ void runWholeClassImmutableValueFieldFlattening(HirProgram &prog, uint32_t &tmpC
       rewriteHostValueFlattenStmts(prog, fn.body, hp, tmpCounter);
     }
     stats.flattenedValueFields += static_cast<uint32_t>(hp.flatFields.size());
+  }
+  if (!accepted.empty()) {
+    prog.buildIndexes();
+  }
+}
+
+// ============================================================================
+// ============================================================================
+// Phase 6a2: Internal Free-Function Immutable Pure-Scalar `@value` Parameter Scalarization
+// (`recurseVoxel(map, seen, nextVoxel: Vector2D, motion)` -> `(map, seen, vx: f64, vy: f64, motion)`)
+// ============================================================================
+
+struct ExpandedValueParamSlot {
+  size_t paramIdx = 0;
+  std::string origName;
+  std::string valTypeId;
+  std::string valTypeName;
+  CtorExpansionPlan valPlan;
+  std::vector<std::string> subParamNames;
+};
+
+struct InternalFnValueParamPlan {
+  std::string fnId;
+  size_t origParamCount = 0;
+  std::vector<int32_t> paramToExpIdx; // -1 if unchanged, >=0 index into expParams
+  std::vector<std::string> origParamTypes;
+  std::vector<ExpandedValueParamSlot> expParams;
+  bool invalid = false;
+};
+
+bool paramNameMutatedOrShadowedExpr(const HirExpr *e, llvm::StringRef pname, bool isLVal = false) {
+  if (!e) return false;
+  if (isLVal && e->kind == "local" && e->name == pname) return true;
+  if (e->kind == "assign") {
+    if (paramNameMutatedOrShadowedExpr(e->left.get(), pname, true)) return true;
+    return paramNameMutatedOrShadowedExpr(e->right.get(), pname, false);
+  }
+  if ((e->kind == "unary" || e->kind == "update") && (e->op == "++" || e->op == "--")) {
+    return paramNameMutatedOrShadowedExpr(e->left.get(), pname, true);
+  }
+  if (paramNameMutatedOrShadowedExpr(e->left.get(), pname, false)) return true;
+  if (paramNameMutatedOrShadowedExpr(e->right.get(), pname, false)) return true;
+  if (paramNameMutatedOrShadowedExpr(e->cond.get(), pname, false)) return true;
+  if (paramNameMutatedOrShadowedExpr(e->thenExpr.get(), pname, false)) return true;
+  if (paramNameMutatedOrShadowedExpr(e->elseExpr.get(), pname, false)) return true;
+  if (paramNameMutatedOrShadowedExpr(e->receiver.get(), pname, false)) return true;
+  for (const auto &a : e->args) if (paramNameMutatedOrShadowedExpr(a.get(), pname, false)) return true;
+  for (const auto &pr : e->props) if (paramNameMutatedOrShadowedExpr(pr.value.get(), pname, false)) return true;
+  return false;
+}
+
+bool paramNameMutatedOrShadowedStmts(const std::vector<HirStmt> &stmts, llvm::StringRef pname) {
+  for (const auto &s : stmts) {
+    if (s.kind == "var" && s.name == pname) return true;
+    if (!s.catchVar.empty() && s.catchVar == pname) return true;
+    for (const auto &iv : s.iterVars) if (iv == pname) return true;
+    if (paramNameMutatedOrShadowedExpr(s.expr.get(), pname)) return true;
+    if (paramNameMutatedOrShadowedExpr(s.cond.get(), pname)) return true;
+    if (paramNameMutatedOrShadowedExpr(s.update.get(), pname)) return true;
+    if (s.init) { std::vector<HirStmt> iv; iv.push_back(cloneStmt(*s.init)); if (paramNameMutatedOrShadowedStmts(iv, pname)) return true; }
+    if (paramNameMutatedOrShadowedStmts(s.thenStmts, pname)) return true;
+    if (paramNameMutatedOrShadowedStmts(s.elseStmts, pname)) return true;
+    if (paramNameMutatedOrShadowedStmts(s.body, pname)) return true;
+    if (paramNameMutatedOrShadowedStmts(s.catchBody, pname)) return true;
+    if (paramNameMutatedOrShadowedStmts(s.finallyBody, pname)) return true;
+    for (const auto &cs : s.cases) {
+      if (paramNameMutatedOrShadowedExpr(cs.test.get(), pname)) return true;
+      if (paramNameMutatedOrShadowedStmts(cs.body, pname)) return true;
+    }
+  }
+  return false;
+}
+
+bool isDirectIdentityValueNewForSlot(const HirExpr *argE, const ExpandedValueParamSlot &ep) {
+  if (!argE || argE->kind != "new" || !ep.valPlan.isDirectIdentityCtor) return false;
+  if (argE->args.size() != ep.subParamNames.size()) return false;
+  for (const auto &sub : argE->args) {
+    if (!sub || sub->kind == "spread") return false;
+  }
+  return argE->type == ep.valTypeId || argE->ownerType == ep.valTypeId ||
+         (!ep.valTypeName.empty() && (argE->type == ep.valTypeName || argE->ownerType == ep.valTypeName));
+}
+
+void validateInternalFnValueParamExpr(const HirExpr *e,
+                                      std::map<std::string, InternalFnValueParamPlan> &plans,
+                                      bool canHoistStmts) {
+  if (!e) return;
+  if (e->kind == "binary" && (e->op == "&&" || e->op == "||")) {
+    validateInternalFnValueParamExpr(e->left.get(), plans, canHoistStmts);
+    validateInternalFnValueParamExpr(e->right.get(), plans, false);
+    return;
+  }
+  if (e->kind == "nullish") {
+    validateInternalFnValueParamExpr(e->left.get(), plans, canHoistStmts);
+    validateInternalFnValueParamExpr(e->right.get(), plans, false);
+    return;
+  }
+  if (e->kind == "ternary") {
+    validateInternalFnValueParamExpr(e->cond.get(), plans, canHoistStmts);
+    validateInternalFnValueParamExpr(e->thenExpr.get(), plans, false);
+    validateInternalFnValueParamExpr(e->elseExpr.get(), plans, false);
+    return;
+  }
+  if (e->kind == "assign" && (e->op == "||=" || e->op == "&&=" || e->op == ("??" "="))) {
+    validateInternalFnValueParamExpr(e->left.get(), plans, canHoistStmts);
+    validateInternalFnValueParamExpr(e->right.get(), plans, false);
+    return;
+  }
+
+  if (!(e->kind == "call" && !e->target.empty())) {
+    validateInternalFnValueParamExpr(e->receiver.get(), plans, canHoistStmts);
+  }
+  validateInternalFnValueParamExpr(e->left.get(), plans, canHoistStmts);
+  validateInternalFnValueParamExpr(e->right.get(), plans, canHoistStmts);
+  for (const auto &a : e->args) validateInternalFnValueParamExpr(a.get(), plans, canHoistStmts);
+  for (const auto &pr : e->props) validateInternalFnValueParamExpr(pr.value.get(), plans, canHoistStmts);
+
+  if (!e->target.empty()) {
+    auto it = plans.find(e->target);
+    if (it != plans.end()) {
+      auto &pl = it->second;
+      if (e->kind != "call" || e->optional ||
+          e->args.size() != pl.origParamCount) {
+        pl.invalid = true;
+        return;
+      }
+      for (size_t ai = 0; ai < e->args.size(); ++ai) {
+        if (!e->args[ai] || e->args[ai]->kind == "spread") {
+          pl.invalid = true;
+          return;
+        }
+        int32_t ei = pl.paramToExpIdx[ai];
+        if (ei >= 0 && !canHoistStmts) {
+          const auto &ep = pl.expParams[static_cast<size_t>(ei)];
+          if (e->args[ai]->kind != "local" && !isDirectIdentityValueNewForSlot(e->args[ai].get(), ep)) {
+            pl.invalid = true;
+            return;
+          }
+        }
+      }
+    }
+  }
+}
+
+void validateInternalFnValueParamStmts(const std::vector<HirStmt> &stmts,
+                                       std::map<std::string, InternalFnValueParamPlan> &plans) {
+  for (const auto &s : stmts) {
+    if (s.kind == "var" || s.kind == "expr" || s.kind == "return" || s.kind == "switch") {
+      validateInternalFnValueParamExpr(s.expr.get(), plans, true);
+    } else if (s.kind == "if") {
+      validateInternalFnValueParamExpr(s.cond.get(), plans, true);
+    } else {
+      validateInternalFnValueParamExpr(s.expr.get(), plans, false);
+      validateInternalFnValueParamExpr(s.cond.get(), plans, false);
+      validateInternalFnValueParamExpr(s.update.get(), plans, false);
+    }
+    if (s.init) {
+      std::vector<HirStmt> one;
+      one.push_back(cloneStmt(*s.init));
+      validateInternalFnValueParamStmts(one, plans);
+    }
+    validateInternalFnValueParamStmts(s.thenStmts, plans);
+    validateInternalFnValueParamStmts(s.elseStmts, plans);
+    validateInternalFnValueParamStmts(s.body, plans);
+    validateInternalFnValueParamStmts(s.catchBody, plans);
+    validateInternalFnValueParamStmts(s.finallyBody, plans);
+    for (const auto &cs : s.cases) {
+      validateInternalFnValueParamExpr(cs.test.get(), plans, false);
+      validateInternalFnValueParamStmts(cs.body, plans);
+    }
+  }
+}
+
+void rewriteInternalFnValueParamExpr(std::unique_ptr<HirExpr> &e,
+                                     const std::map<std::string, InternalFnValueParamPlan> &plans,
+                                     bool canHoistStmts,
+                                     std::vector<HirStmt> &hoistedOut,
+                                     uint32_t &tmpCounter) {
+  if (!e) return;
+  if (e->kind == "binary" && (e->op == "&&" || e->op == "||")) {
+    rewriteInternalFnValueParamExpr(e->left, plans, canHoistStmts, hoistedOut, tmpCounter);
+    rewriteInternalFnValueParamExpr(e->right, plans, false, hoistedOut, tmpCounter);
+    return;
+  }
+  if (e->kind == "nullish") {
+    rewriteInternalFnValueParamExpr(e->left, plans, canHoistStmts, hoistedOut, tmpCounter);
+    rewriteInternalFnValueParamExpr(e->right, plans, false, hoistedOut, tmpCounter);
+    return;
+  }
+  if (e->kind == "ternary") {
+    rewriteInternalFnValueParamExpr(e->cond, plans, canHoistStmts, hoistedOut, tmpCounter);
+    rewriteInternalFnValueParamExpr(e->thenExpr, plans, false, hoistedOut, tmpCounter);
+    rewriteInternalFnValueParamExpr(e->elseExpr, plans, false, hoistedOut, tmpCounter);
+    return;
+  }
+  if (e->kind == "assign" && (e->op == "||=" || e->op == "&&=" || e->op == ("??" "="))) {
+    rewriteInternalFnValueParamExpr(e->left, plans, canHoistStmts, hoistedOut, tmpCounter);
+    rewriteInternalFnValueParamExpr(e->right, plans, false, hoistedOut, tmpCounter);
+    return;
+  }
+
+  if (!(e->kind == "call" && !e->target.empty())) {
+    rewriteInternalFnValueParamExpr(e->receiver, plans, canHoistStmts, hoistedOut, tmpCounter);
+  }
+  rewriteInternalFnValueParamExpr(e->left, plans, canHoistStmts, hoistedOut, tmpCounter);
+  rewriteInternalFnValueParamExpr(e->right, plans, canHoistStmts, hoistedOut, tmpCounter);
+  for (auto &a : e->args) rewriteInternalFnValueParamExpr(a, plans, canHoistStmts, hoistedOut, tmpCounter);
+  for (auto &pr : e->props) rewriteInternalFnValueParamExpr(pr.value, plans, canHoistStmts, hoistedOut, tmpCounter);
+
+  if (e->kind != "call" || e->optional || e->target.empty()) return;
+  auto it = plans.find(e->target);
+  if (it == plans.end() || it->second.invalid || e->args.size() != it->second.origParamCount) return;
+  const auto &pl = it->second;
+
+  int lastNeedHoist = -1;
+  for (size_t ai = 0; ai < e->args.size(); ++ai) {
+    int32_t ei = pl.paramToExpIdx[ai];
+    if (ei < 0) continue;
+    const auto &ep = pl.expParams[static_cast<size_t>(ei)];
+    if (e->args[ai]->kind != "local" && !isDirectIdentityValueNewForSlot(e->args[ai].get(), ep)) {
+      lastNeedHoist = static_cast<int>(ai);
+    }
+  }
+
+  if (lastNeedHoist >= 0 && canHoistStmts) {
+    for (int j = 0; j <= lastNeedHoist; ++j) {
+      auto &aj = e->args[static_cast<size_t>(j)];
+      int32_t ej = pl.paramToExpIdx[static_cast<size_t>(j)];
+      if (ej >= 0) {
+        const auto &ep = pl.expParams[static_cast<size_t>(ej)];
+        if (aj->kind == "local" || isDirectIdentityValueNewForSlot(aj.get(), ep)) continue;
+        std::string tn = "__vp_arg_" + std::to_string(tmpCounter++);
+        HirStmt vs;
+        vs.kind = "var";
+        vs.name = tn;
+        vs.type = ep.valTypeId;
+        vs.mutableVar = false;
+        vs.expr = std::move(aj);
+        vs.span = e->span;
+        hoistedOut.push_back(std::move(vs));
+        aj = makeLocalExpr(tn, ep.valTypeId, e->span);
+      } else if (aj->kind != "local" && !isPureScalarLiteral(aj.get())) {
+        std::string pTy = pl.origParamTypes[static_cast<size_t>(j)];
+        std::string tn = "__vp_ord_" + std::to_string(tmpCounter++);
+        HirStmt vs;
+        vs.kind = "var";
+        vs.name = tn;
+        vs.type = pTy;
+        vs.mutableVar = false;
+        vs.expr = std::move(aj);
+        vs.span = e->span;
+        hoistedOut.push_back(std::move(vs));
+        aj = makeLocalExpr(tn, pTy, e->span);
+      }
+    }
+  }
+
+  std::vector<std::unique_ptr<HirExpr>> newArgs;
+  for (size_t ai = 0; ai < e->args.size(); ++ai) {
+    int32_t ei = pl.paramToExpIdx[ai];
+    if (ei < 0) {
+      newArgs.push_back(std::move(e->args[ai]));
+      continue;
+    }
+    const auto &ep = pl.expParams[static_cast<size_t>(ei)];
+    std::unique_ptr<HirExpr> argE = std::move(e->args[ai]);
+    if (isDirectIdentityValueNewForSlot(argE.get(), ep)) {
+      for (size_t k = 0; k < ep.subParamNames.size(); ++k) {
+        newArgs.push_back(std::move(argE->args[k]));
+      }
+      continue;
+    }
+    for (size_t k = 0; k < ep.subParamNames.size(); ++k) {
+      const HirField *vf = ep.valPlan.orderedFields[k];
+      auto pg = std::make_unique<HirExpr>();
+      pg->kind = "prop_get";
+      pg->type = vf->type;
+      pg->name = vf->name;
+      pg->fieldIndex = vf->index;
+      pg->ownerType = ep.valTypeId;
+      pg->receiver = cloneExpr(argE.get());
+      pg->span = e->span;
+      newArgs.push_back(std::move(pg));
+    }
+  }
+  e->args = std::move(newArgs);
+}
+
+void rewriteInternalFnValueParamStmts(std::vector<HirStmt> &stmts,
+                                      const std::map<std::string, InternalFnValueParamPlan> &plans,
+                                      uint32_t &tmpCounter) {
+  std::vector<HirStmt> out;
+  out.reserve(stmts.size() + 4);
+  for (auto &s : stmts) {
+    if (s.kind == "var" || s.kind == "expr" || s.kind == "return" || s.kind == "switch") {
+      std::vector<HirStmt> hoisted;
+      rewriteInternalFnValueParamExpr(s.expr, plans, true, hoisted, tmpCounter);
+      for (auto &hs : hoisted) out.push_back(std::move(hs));
+    } else if (s.kind == "if") {
+      std::vector<HirStmt> hoisted;
+      rewriteInternalFnValueParamExpr(s.cond, plans, true, hoisted, tmpCounter);
+      for (auto &hs : hoisted) out.push_back(std::move(hs));
+    } else {
+      std::vector<HirStmt> noHoist;
+      rewriteInternalFnValueParamExpr(s.expr, plans, false, noHoist, tmpCounter);
+      rewriteInternalFnValueParamExpr(s.cond, plans, false, noHoist, tmpCounter);
+      rewriteInternalFnValueParamExpr(s.update, plans, false, noHoist, tmpCounter);
+    }
+    if (s.init) {
+      std::vector<HirStmt> iv;
+      iv.push_back(std::move(*s.init));
+      rewriteInternalFnValueParamStmts(iv, plans, tmpCounter);
+      if (iv.size() == 1) {
+        *s.init = std::move(iv[0]);
+      } else if (!iv.empty()) {
+        for (size_t k = 0; k + 1 < iv.size(); ++k) out.push_back(std::move(iv[k]));
+        *s.init = std::move(iv.back());
+      }
+    }
+    rewriteInternalFnValueParamStmts(s.thenStmts, plans, tmpCounter);
+    rewriteInternalFnValueParamStmts(s.elseStmts, plans, tmpCounter);
+    rewriteInternalFnValueParamStmts(s.body, plans, tmpCounter);
+    rewriteInternalFnValueParamStmts(s.catchBody, plans, tmpCounter);
+    rewriteInternalFnValueParamStmts(s.finallyBody, plans, tmpCounter);
+    for (auto &cs : s.cases) {
+      std::vector<HirStmt> noHoist;
+      rewriteInternalFnValueParamExpr(cs.test, plans, false, noHoist, tmpCounter);
+      rewriteInternalFnValueParamStmts(cs.body, plans, tmpCounter);
+    }
+    out.push_back(std::move(s));
+  }
+  stmts = std::move(out);
+}
+
+void runInternalFnImmutableValueParamScalarization(HirProgram &prog, uint32_t &tmpCounter) {
+  if (!prog.hasFrozenValueImmutability) return;
+  for (const auto &fn : prog.functions) {
+    if (fn.isInterpreted()) return;
+  }
+
+  std::set<std::string> exportedOrInitTargets(prog.initOrder.begin(), prog.initOrder.end());
+  for (const auto &[_, tid] : prog.exports) exportedOrInitTargets.insert(tid);
+  for (const auto &mod : prog.modules) {
+    for (const auto &[_, tid] : mod.exports) exportedOrInitTargets.insert(tid);
+  }
+
+  std::map<std::string, InternalFnValueParamPlan> plans;
+  for (const auto &fn : prog.functions) {
+    if (fn.kind != "function" || fn.exported || fn.isAbi || fn.ecsSystem.has_value() || fn.gpuKernel.has_value()) continue;
+    if (fn.needsEnv || !fn.ownEnvSlots.empty() || fn.body.empty() || fn.params.empty()) continue;
+    if (exportedOrInitTargets.count(fn.id) || (!fn.name.empty() && exportedOrInitTargets.count(fn.name))) continue;
+
+    InternalFnValueParamPlan pl;
+    pl.fnId = fn.id;
+    pl.origParamCount = fn.params.size();
+    pl.paramToExpIdx.assign(fn.params.size(), -1);
+    size_t expandedTotalParams = 0;
+    bool okParams = true;
+
+    for (size_t pi = 0; pi < fn.params.size(); ++pi) {
+      const auto &prm = fn.params[pi];
+      pl.origParamTypes.push_back(prm.type);
+      if (prm.optional || prm.defaultVal != nullptr || prm.captured || prm.envSlot >= 0 || prm.type.empty()) {
+        okParams = false;
+        break;
+      }
+      if (prm.type.find('|') == std::string::npos) {
+        const HirTypeDecl *vtd = prog.findType(prm.type);
+        CtorExpansionPlan vp;
+        if (vtd && vtd->kind == "value" && prog.immutableValueTypeIds.count(vtd->id) &&
+            analyzeSimpleSroaType(prog, prm.type, /*allowClassTypes=*/false, vp) &&
+            vp.isDirectIdentityCtor && !vp.orderedFields.empty() && vp.orderedFields.size() <= 4 &&
+            !paramNameMutatedOrShadowedStmts(fn.body, prm.name)) {
+          bool allScalar = true;
+          for (const auto *vf : vp.orderedFields) {
+            if (!isPackablePureScalarFieldType(vf->type)) { allScalar = false; break; }
+          }
+          if (allScalar) {
+            ExpandedValueParamSlot slot;
+            slot.paramIdx = pi;
+            slot.origName = prm.name;
+            slot.valTypeId = vtd->id;
+            slot.valTypeName = vtd->name;
+            for (size_t k = 0; k < vp.orderedFields.size(); ++k) {
+              slot.subParamNames.push_back(prm.name + "__vp_" + std::to_string(k));
+            }
+            expandedTotalParams += vp.orderedFields.size();
+            slot.valPlan = std::move(vp);
+            pl.paramToExpIdx[pi] = static_cast<int32_t>(pl.expParams.size());
+            pl.expParams.push_back(std::move(slot));
+            continue;
+          }
+        }
+      }
+      expandedTotalParams += 1;
+    }
+
+    if (!okParams || pl.expParams.empty() || expandedTotalParams > 12) continue;
+    plans[fn.id] = std::move(pl);
+  }
+  if (plans.empty()) return;
+
+  for (const auto &g : prog.globals) {
+    validateInternalFnValueParamExpr(g.initExpr.get(), plans, false);
+  }
+  for (const auto &fn : prog.functions) {
+    validateInternalFnValueParamStmts(fn.body, plans);
+  }
+
+  std::map<std::string, InternalFnValueParamPlan> active;
+  for (auto &[fid, pl] : plans) {
+    if (!pl.invalid) active[fid] = std::move(pl);
+  }
+  if (active.empty()) return;
+
+  for (auto &g : prog.globals) {
+    std::vector<HirStmt> noHoist;
+    rewriteInternalFnValueParamExpr(g.initExpr, active, false, noHoist, tmpCounter);
+  }
+  for (auto &fn : prog.functions) {
+    rewriteInternalFnValueParamStmts(fn.body, active, tmpCounter);
+  }
+
+  for (auto &[fid, pl] : active) {
+    auto fit = prog.fnIndexById.find(fid);
+    if (fit == prog.fnIndexById.end()) continue;
+    HirFunction &fn = prog.functions[fit->second];
+
+    std::vector<HirParam> newParams;
+    std::vector<HirStmt> preamble;
+    for (size_t pi = 0; pi < fn.params.size(); ++pi) {
+      int32_t ei = pl.paramToExpIdx[pi];
+      if (ei < 0) {
+        newParams.push_back(cloneParam(fn.params[pi]));
+        continue;
+      }
+      const auto &ep = pl.expParams[static_cast<size_t>(ei)];
+      auto ne = std::make_unique<HirExpr>();
+      ne->kind = "new";
+      ne->type = ep.valTypeId;
+      ne->ownerType = ep.valTypeId;
+      ne->target = ep.valPlan.ctorFn ? ep.valPlan.ctorFn->id : ep.valPlan.td->constructorId;
+      ne->span = fn.params[pi].span;
+      for (size_t k = 0; k < ep.subParamNames.size(); ++k) {
+        HirParam np;
+        np.name = ep.subParamNames[k];
+        np.type = ep.valPlan.orderedFields[k]->type;
+        np.span = fn.params[pi].span;
+        ne->args.push_back(makeLocalExpr(np.name, np.type, fn.params[pi].span));
+        newParams.push_back(std::move(np));
+      }
+      HirStmt vs;
+      vs.kind = "var";
+      vs.name = ep.origName;
+      vs.type = ep.valTypeId;
+      vs.mutableVar = false;
+      vs.expr = std::move(ne);
+      vs.span = fn.params[pi].span;
+      preamble.push_back(std::move(vs));
+    }
+    fn.params = std::move(newParams);
+    preamble.insert(preamble.end(),
+                    std::make_move_iterator(fn.body.begin()),
+                    std::make_move_iterator(fn.body.end()));
+    fn.body = std::move(preamble);
+  }
+}
+
+// Phase 6b: Whole-Class Sealed Fixed-Length Non-Escaping Small Array Flattening
+// (`Towers.piles: (TowersDisk | null)[] = [null, null, null]` -> direct slots)
+// ============================================================================
+
+std::string unwrapFixedArrayElemType(llvm::StringRef rawTy) {
+  llvm::StringRef ty = rawTy.trim();
+  while (ty.size() >= 2 && ty.front() == '(' && ty.back() == ')') {
+    int depth = 0;
+    bool wrapsAll = true;
+    for (size_t i = 0; i < ty.size(); ++i) {
+      if (ty[i] == '(') depth++;
+      else if (ty[i] == ')') {
+        depth--;
+        if (depth == 0 && i + 1 < ty.size()) { wrapsAll = false; break; }
+      }
+    }
+    if (!wrapsAll || depth != 0) break;
+    ty = ty.drop_front(1).drop_back(1).trim();
+  }
+  llvm::StringRef elem;
+  if (ty.ends_with("[]")) {
+    // Reject top-level union with array arm like `Foo[] | null` (must have outer array `(...)[]`).
+    int pDepth = 0, aDepth = 0;
+    for (size_t i = 0; i + 2 < ty.size(); ++i) {
+      char c = ty[i];
+      if (c == '(') pDepth++;
+      else if (c == ')') pDepth--;
+      else if (c == '<') aDepth++;
+      else if (c == '>') aDepth--;
+      else if (c == '|' && pDepth == 0 && aDepth == 0) return "";
+    }
+    elem = ty.drop_back(2).trim();
+  } else if (ty.starts_with("Array<") && ty.ends_with(">")) {
+    int aDepth = 0;
+    for (size_t i = 5; i < ty.size(); ++i) {
+      if (ty[i] == '<') aDepth++;
+      else if (ty[i] == '>') {
+        aDepth--;
+        if (aDepth == 0 && i + 1 < ty.size()) return "";
+      }
+    }
+    if (aDepth != 0) return "";
+    elem = ty.drop_front(6).drop_back(1).trim();
+  } else {
+    return "";
+  }
+  while (elem.size() >= 2 && elem.front() == '(' && elem.back() == ')') {
+    int depth = 0;
+    bool wrapsAll = true;
+    for (size_t i = 0; i < elem.size(); ++i) {
+      if (elem[i] == '(') depth++;
+      else if (elem[i] == ')') {
+        depth--;
+        if (depth == 0 && i + 1 < elem.size()) { wrapsAll = false; break; }
+      }
+    }
+    if (!wrapsAll || depth != 0) break;
+    elem = elem.drop_front(1).drop_back(1).trim();
+  }
+  if (elem.empty() || elem == "any" || elem == "unknown") return "";
+  return elem.str();
+}
+
+bool isFixedArrayIntIndexExpr(const HirExpr *idx) {
+  if (!idx) return false;
+  if (idx->kind == "int_lit") return true;
+  llvm::StringRef t = llvm::StringRef(idx->type).trim();
+  return t == "i32" || t == "u32" || t == "i16" || t == "u16" ||
+         t == "i8" || t == "u8" || t == "isize" || t == "usize";
+}
+
+bool isPureNoThisFixedArrInitExpr(const HirExpr *e) {
+  if (!e) return false;
+  llvm::StringRef k = e->kind;
+  if (k == "int_lit" || k == "float_lit" || k == "bool_lit" || k == "str_lit" ||
+      k == "null" || k == "null_lit" || k == "undef" || k == "undef_lit" || k == "local") {
+    return true;
+  }
+  if ((k == "unary" && e->op != "++" && e->op != "--" && e->op != "typeof") ||
+      k == "cast" || k == "convert") {
+    return isPureNoThisFixedArrInitExpr(e->left.get());
+  }
+  if (k == "binary" && e->op != "/" && e->op != "%") {
+    return isPureNoThisFixedArrInitExpr(e->left.get()) &&
+           isPureNoThisFixedArrInitExpr(e->right.get());
+  }
+  return false;
+}
+
+struct FlattenedFixedArrayFieldInfo {
+  std::string fieldName;
+  int32_t origFieldIndex = 0;
+  std::string elemType;
+  size_t fixedLen = 0;
+  std::vector<std::string> subFieldNames;
+  std::vector<int32_t> subFieldIndices;
+  bool escaped = false;
+  uint32_t accessCount = 0;
+};
+
+struct HostFixedArrayFlattenPlan {
+  std::string ownerId;
+  std::string ownerName;
+  std::vector<FlattenedFixedArrayFieldInfo> fields;
+};
+
+FlattenedFixedArrayFieldInfo *findFixedArrFieldMut(HostFixedArrayFlattenPlan &hp, llvm::StringRef name) {
+  for (auto &ff : hp.fields) {
+    if (ff.fieldName == name) return &ff;
+  }
+  return nullptr;
+}
+
+const FlattenedFixedArrayFieldInfo *findFixedArrField(const HostFixedArrayFlattenPlan &hp, llvm::StringRef name) {
+  for (const auto &ff : hp.fields) {
+    if (!ff.escaped && ff.accessCount > 0 && ff.fieldName == name) return &ff;
+  }
+  return nullptr;
+}
+
+bool isMatchingFixedArrOwnerExpr(const HirExpr *recv, const HostFixedArrayFlattenPlan &hp) {
+  if (!recv) return false;
+  llvm::StringRef t = llvm::StringRef(recv->type).trim();
+  return (!hp.ownerId.empty() && t == hp.ownerId) ||
+         (!hp.ownerName.empty() && t == hp.ownerName);
+}
+
+bool isFixedArrOwnerFieldGet(const HirExpr *e, const HostFixedArrayFlattenPlan &hp,
+                             llvm::StringRef &fieldNameOut) {
+  if (!e || e->kind != "prop_get" || e->optional || !e->target.empty()) return false;
+  if (!isMatchingFixedArrOwnerExpr(e->receiver.get(), hp)) return false;
+  fieldNameOut = e->name;
+  return true;
+}
+
+bool matchTopLevelFixedArrLitAssign(const HirStmt &s, const HostFixedArrayFlattenPlan &hp,
+                                    llvm::StringRef &fieldNameOut,
+                                    const HirExpr *&ownerRecvOut,
+                                    const HirExpr *&arrLitOut) {
+  ownerRecvOut = nullptr;
+  arrLitOut = nullptr;
+  if (s.kind != "expr" || !s.expr) return false;
+  const HirExpr *ex = s.expr.get();
+  const HirExpr *recv = nullptr;
+  const HirExpr *rhs = nullptr;
+  if (ex->kind == "prop_set" && (ex->op.empty() || ex->op == "=") && ex->target.empty() &&
+      isMatchingFixedArrOwnerExpr(ex->receiver.get(), hp)) {
+    fieldNameOut = ex->name;
+    recv = ex->receiver.get();
+    rhs = ex->right.get();
+  } else if (ex->kind == "assign" && (ex->op.empty() || ex->op == "=") &&
+             isFixedArrOwnerFieldGet(ex->left.get(), hp, fieldNameOut)) {
+    recv = ex->left->receiver.get();
+    rhs = ex->right.get();
+  } else {
+    return false;
+  }
+  if (!recv || !rhs || rhs->kind != "array_lit") return false;
+  for (const auto &el : rhs->args) {
+    if (!el || el->kind == "spread") return false;
+  }
+  ownerRecvOut = recv;
+  arrLitOut = rhs;
+  return true;
+}
+
+bool matchTopLevelFixedArrElemSet(const HirStmt &s, const HostFixedArrayFlattenPlan &hp,
+                                  llvm::StringRef &fieldNameOut,
+                                  const HirExpr *&ownerRecvOut,
+                                  const HirExpr *&idxOut,
+                                  const HirExpr *&rhsOut) {
+  ownerRecvOut = nullptr;
+  idxOut = nullptr;
+  rhsOut = nullptr;
+  if (s.kind != "expr" || !s.expr) return false;
+  const HirExpr *ex = s.expr.get();
+  if (ex->kind == "elem_set" && (ex->op.empty() || ex->op == "=") && !ex->optional &&
+      ex->args.size() == 2 && isFixedArrOwnerFieldGet(ex->receiver.get(), hp, fieldNameOut)) {
+    ownerRecvOut = ex->receiver->receiver.get();
+    idxOut = ex->args[0].get();
+    rhsOut = ex->args[1].get();
+    return ownerRecvOut && idxOut && rhsOut;
+  }
+  if (ex->kind == "assign" && (ex->op.empty() || ex->op == "=") && ex->left &&
+      ex->left->kind == "elem_get" && !ex->left->optional &&
+      isFixedArrOwnerFieldGet(ex->left->receiver.get(), hp, fieldNameOut)) {
+    ownerRecvOut = ex->left->receiver->receiver.get();
+    idxOut = !ex->left->args.empty() ? ex->left->args[0].get() : ex->left->right.get();
+    rhsOut = ex->right.get();
+    return ownerRecvOut && idxOut && rhsOut;
+  }
+  return false;
+}
+
+void checkFixedArrFlattenSafetyExpr(const HirExpr *e, HostFixedArrayFlattenPlan &hp, bool canHoistHere) {
+  if (!e) return;
+  if (e->kind == "object_lit" && (e->type == hp.ownerId || (!hp.ownerName.empty() && e->type == hp.ownerName))) {
+    for (auto &ff : hp.fields) ff.escaped = true;
+    return;
+  }
+
+  // Short-circuit / conditional subexpressions cannot hoist statements past the condition.
+  if (e->kind == "binary" && (e->op == "&&" || e->op == "||")) {
+    checkFixedArrFlattenSafetyExpr(e->left.get(), hp, canHoistHere);
+    checkFixedArrFlattenSafetyExpr(e->right.get(), hp, false);
+    return;
+  }
+  if (e->kind == "nullish") {
+    checkFixedArrFlattenSafetyExpr(e->left.get(), hp, canHoistHere);
+    checkFixedArrFlattenSafetyExpr(e->right.get(), hp, false);
+    return;
+  }
+  if (e->kind == "ternary") {
+    checkFixedArrFlattenSafetyExpr(e->cond.get(), hp, canHoistHere);
+    checkFixedArrFlattenSafetyExpr(e->thenExpr.get(), hp, false);
+    checkFixedArrFlattenSafetyExpr(e->elseExpr.get(), hp, false);
+    return;
+  }
+  if (e->kind == "assign" && (e->op == "||=" || e->op == "&&=" || e->op == ("??" "="))) {
+    checkFixedArrFlattenSafetyExpr(e->left.get(), hp, canHoistHere);
+    checkFixedArrFlattenSafetyExpr(e->right.get(), hp, false);
+    return;
+  }
+
+  // `(owner.F).length`
+  llvm::StringRef fname;
+  if (((e->kind == "arr_op" && e->op == "length" && !e->optional) ||
+       (e->kind == "prop_get" && e->name == "length" && !e->optional && e->target.empty())) &&
+      isFixedArrOwnerFieldGet(e->receiver.get(), hp, fname)) {
+    if (auto *ff = findFixedArrFieldMut(hp, fname)) {
+      const HirExpr *ownerRecv = e->receiver->receiver.get();
+      if (!canHoistHere && !isTrivialPureDupSafe(ownerRecv)) {
+        ff->escaped = true;
+      } else {
+        ff->accessCount++;
+      }
+      checkFixedArrFlattenSafetyExpr(ownerRecv, hp, canHoistHere);
+      return;
+    }
+  }
+
+  // `owner.F[idx]` read
+  if (e->kind == "elem_get" && !e->optional && isFixedArrOwnerFieldGet(e->receiver.get(), hp, fname)) {
+    if (auto *ff = findFixedArrFieldMut(hp, fname)) {
+      const HirExpr *ownerRecv = e->receiver->receiver.get();
+      const HirExpr *idxE = !e->args.empty() ? e->args[0].get() : e->right.get();
+      if (!isFixedArrayIntIndexExpr(idxE) ||
+          (!canHoistHere && (!isTrivialPureDupSafe(ownerRecv) || !isTrivialPureDupSafe(idxE)))) {
+        ff->escaped = true;
+      } else {
+        ff->accessCount++;
+      }
+      checkFixedArrFlattenSafetyExpr(ownerRecv, hp, canHoistHere);
+      checkFixedArrFlattenSafetyExpr(idxE, hp, canHoistHere);
+      return;
+    }
+  }
+
+  // Any other `.fieldName` mention anywhere in the program marks that field escaped!
+  if (e->kind == "prop_get" || e->kind == "prop_set" || e->kind == "opt_prop") {
+    if (auto *ff = findFixedArrFieldMut(hp, e->name)) {
+      ff->escaped = true;
+    }
+  }
+
+  checkFixedArrFlattenSafetyExpr(e->left.get(), hp, canHoistHere);
+  checkFixedArrFlattenSafetyExpr(e->right.get(), hp, canHoistHere);
+  checkFixedArrFlattenSafetyExpr(e->cond.get(), hp, canHoistHere);
+  checkFixedArrFlattenSafetyExpr(e->thenExpr.get(), hp, canHoistHere);
+  checkFixedArrFlattenSafetyExpr(e->elseExpr.get(), hp, canHoistHere);
+  checkFixedArrFlattenSafetyExpr(e->receiver.get(), hp, canHoistHere);
+  for (const auto &a : e->args) checkFixedArrFlattenSafetyExpr(a.get(), hp, canHoistHere);
+  for (const auto &pr : e->props) checkFixedArrFlattenSafetyExpr(pr.value.get(), hp, canHoistHere);
+}
+
+void checkFixedArrFlattenSafetyStmts(llvm::ArrayRef<HirStmt> stmts, HostFixedArrayFlattenPlan &hp) {
+  for (const auto &s : stmts) {
+    llvm::StringRef fname;
+    const HirExpr *ownerRecv = nullptr;
+    const HirExpr *arrLit = nullptr;
+    if (matchTopLevelFixedArrLitAssign(s, hp, fname, ownerRecv, arrLit)) {
+      if (auto *ff = findFixedArrFieldMut(hp, fname)) {
+        if (arrLit->args.size() != ff->fixedLen) {
+          ff->escaped = true;
+        }
+        checkFixedArrFlattenSafetyExpr(ownerRecv, hp, true);
+        for (const auto &el : arrLit->args) checkFixedArrFlattenSafetyExpr(el.get(), hp, true);
+        continue;
+      }
+    }
+    const HirExpr *idxE = nullptr;
+    const HirExpr *rhsE = nullptr;
+    if (matchTopLevelFixedArrElemSet(s, hp, fname, ownerRecv, idxE, rhsE)) {
+      if (auto *ff = findFixedArrFieldMut(hp, fname)) {
+        if (!isFixedArrayIntIndexExpr(idxE)) {
+          ff->escaped = true;
+        } else {
+          ff->accessCount++;
+        }
+        checkFixedArrFlattenSafetyExpr(ownerRecv, hp, true);
+        checkFixedArrFlattenSafetyExpr(idxE, hp, true);
+        checkFixedArrFlattenSafetyExpr(rhsE, hp, true);
+        continue;
+      }
+    }
+
+    if (s.kind == "var" || s.kind == "expr" || s.kind == "return" || s.kind == "switch") {
+      checkFixedArrFlattenSafetyExpr(s.expr.get(), hp, true);
+    } else if (s.kind == "if") {
+      checkFixedArrFlattenSafetyExpr(s.cond.get(), hp, true);
+    } else {
+      checkFixedArrFlattenSafetyExpr(s.expr.get(), hp, false);
+      checkFixedArrFlattenSafetyExpr(s.cond.get(), hp, false);
+      checkFixedArrFlattenSafetyExpr(s.update.get(), hp, false);
+    }
+    if (s.init) checkFixedArrFlattenSafetyStmts(llvm::ArrayRef<HirStmt>(*s.init), hp);
+    checkFixedArrFlattenSafetyStmts(s.thenStmts, hp);
+    checkFixedArrFlattenSafetyStmts(s.elseStmts, hp);
+    checkFixedArrFlattenSafetyStmts(s.body, hp);
+    checkFixedArrFlattenSafetyStmts(s.catchBody, hp);
+    checkFixedArrFlattenSafetyStmts(s.finallyBody, hp);
+    for (const auto &cs : s.cases) {
+      checkFixedArrFlattenSafetyExpr(cs.test.get(), hp, false);
+      checkFixedArrFlattenSafetyStmts(cs.body, hp);
+    }
+  }
+}
+
+bool tryParseConstFixedArrIndex(const HirExpr *idxE, int64_t &valOut) {
+  if (!idxE || idxE->kind != "int_lit" || idxE->intVal.empty()) return false;
+  int64_t v = 0;
+  if (llvm::StringRef(idxE->intVal).getAsInteger(10, v)) return false;
+  valOut = v;
+  return true;
+}
+
+std::unique_ptr<HirExpr> makeTrapBoundsExpr(const std::string &resTy, const HirSpan &sp) {
+  auto te = std::make_unique<HirExpr>();
+  te->kind = "trap_bounds";
+  te->type = resTy;
+  te->span = sp;
+  return te;
+}
+
+std::unique_ptr<HirExpr> makeFixedArrSubPropGet(const HirExpr *ownerRecv,
+                                                const HostFixedArrayFlattenPlan &hp,
+                                                const FlattenedFixedArrayFieldInfo &ff,
+                                                size_t slotIdx,
+                                                const HirSpan &sp) {
+  auto pg = std::make_unique<HirExpr>();
+  pg->kind = "prop_get";
+  pg->type = ff.elemType;
+  pg->name = ff.subFieldNames[slotIdx];
+  pg->fieldIndex = ff.subFieldIndices[slotIdx];
+  pg->ownerType = hp.ownerId;
+  pg->receiver = cloneExpr(ownerRecv);
+  pg->span = sp;
+  return pg;
+}
+
+HirStmt makeFixedArrSubPropSetStmt(const HirExpr *ownerRecv,
+                                   const HostFixedArrayFlattenPlan &hp,
+                                   const FlattenedFixedArrayFieldInfo &ff,
+                                   size_t slotIdx,
+                                   std::unique_ptr<HirExpr> rhs,
+                                   const HirSpan &sp) {
+  auto ps = std::make_unique<HirExpr>();
+  ps->kind = "prop_set";
+  ps->op = "=";
+  ps->type = ff.elemType;
+  ps->name = ff.subFieldNames[slotIdx];
+  ps->fieldIndex = ff.subFieldIndices[slotIdx];
+  ps->ownerType = hp.ownerId;
+  ps->receiver = cloneExpr(ownerRecv);
+  ps->right = std::move(rhs);
+  ps->span = sp;
+
+  HirStmt st;
+  st.kind = "expr";
+  st.expr = std::move(ps);
+  st.span = sp;
+  return st;
+}
+
+std::unique_ptr<HirExpr> makeFixedArrIdxEqConst(const HirExpr *idxExpr, size_t slotIdx, const HirSpan &sp) {
+  std::string litTy = idxExpr->type.empty() ? "i32" : idxExpr->type;
+  auto lit = std::make_unique<HirExpr>();
+  lit->kind = "int_lit";
+  lit->type = litTy;
+  lit->intVal = std::to_string(slotIdx);
+  lit->span = sp;
+
+  auto eq = std::make_unique<HirExpr>();
+  eq->kind = "binary";
+  eq->op = "===";
+  eq->type = "bool";
+  eq->left = cloneExpr(idxExpr);
+  eq->right = std::move(lit);
+  eq->span = sp;
+  return eq;
+}
+
+void rewriteFixedArrFlattenExpr(std::unique_ptr<HirExpr> &e,
+                                const HostFixedArrayFlattenPlan &hp,
+                                bool canHoistStmts,
+                                std::vector<HirStmt> &hoistedOut,
+                                uint32_t &tmpCounter) {
+  if (!e) return;
+
+  if (e->kind == "binary" && (e->op == "&&" || e->op == "||")) {
+    rewriteFixedArrFlattenExpr(e->left, hp, canHoistStmts, hoistedOut, tmpCounter);
+    std::vector<HirStmt> noHoist;
+    rewriteFixedArrFlattenExpr(e->right, hp, false, noHoist, tmpCounter);
+    return;
+  }
+  if (e->kind == "nullish") {
+    rewriteFixedArrFlattenExpr(e->left, hp, canHoistStmts, hoistedOut, tmpCounter);
+    std::vector<HirStmt> noHoist;
+    rewriteFixedArrFlattenExpr(e->right, hp, false, noHoist, tmpCounter);
+    return;
+  }
+  if (e->kind == "ternary") {
+    rewriteFixedArrFlattenExpr(e->cond, hp, canHoistStmts, hoistedOut, tmpCounter);
+    std::vector<HirStmt> noHoist;
+    rewriteFixedArrFlattenExpr(e->thenExpr, hp, false, noHoist, tmpCounter);
+    rewriteFixedArrFlattenExpr(e->elseExpr, hp, false, noHoist, tmpCounter);
+    return;
+  }
+  if (e->kind == "assign" && (e->op == "||=" || e->op == "&&=" || e->op == ("??" "="))) {
+    rewriteFixedArrFlattenExpr(e->left, hp, canHoistStmts, hoistedOut, tmpCounter);
+    std::vector<HirStmt> noHoist;
+    rewriteFixedArrFlattenExpr(e->right, hp, false, noHoist, tmpCounter);
+    return;
+  }
+
+  // `(owner.F).length` -> `int_lit` K
+  llvm::StringRef fname;
+  if (((e->kind == "arr_op" && e->op == "length" && !e->optional) ||
+       (e->kind == "prop_get" && e->name == "length" && !e->optional && e->target.empty())) &&
+      isFixedArrOwnerFieldGet(e->receiver.get(), hp, fname)) {
+    if (const auto *ff = findFixedArrField(hp, fname)) {
+      std::unique_ptr<HirExpr> ownerRecv = std::move(e->receiver->receiver);
+      rewriteFixedArrFlattenExpr(ownerRecv, hp, canHoistStmts, hoistedOut, tmpCounter);
+      if (!isTrivialPureDupSafe(ownerRecv.get()) && canHoistStmts) {
+        std::string tmp = "__af_own_" + std::to_string(tmpCounter++);
+        HirStmt vs;
+        vs.kind = "var";
+        vs.name = tmp;
+        vs.type = hp.ownerId;
+        vs.mutableVar = false;
+        vs.expr = std::move(ownerRecv);
+        vs.span = e->span;
+        hoistedOut.push_back(std::move(vs));
+      }
+      auto lenLit = std::make_unique<HirExpr>();
+      lenLit->kind = "int_lit";
+      lenLit->type = e->type.empty() ? "i32" : e->type;
+      lenLit->intVal = std::to_string(ff->fixedLen);
+      lenLit->span = e->span;
+      e = std::move(lenLit);
+      return;
+    }
+  }
+
+  // `owner.F[idx]` -> constant slot `prop_get` or bounded ternary chain ending in `trap_bounds`
+  if (e->kind == "elem_get" && !e->optional && isFixedArrOwnerFieldGet(e->receiver.get(), hp, fname)) {
+    if (const auto *ff = findFixedArrField(hp, fname)) {
+      HirSpan sp = e->span;
+      std::unique_ptr<HirExpr> ownerRecv = std::move(e->receiver->receiver);
+      std::unique_ptr<HirExpr> idxE = !e->args.empty() ? std::move(e->args[0]) : std::move(e->right);
+      rewriteFixedArrFlattenExpr(ownerRecv, hp, canHoistStmts, hoistedOut, tmpCounter);
+      rewriteFixedArrFlattenExpr(idxE, hp, canHoistStmts, hoistedOut, tmpCounter);
+
+      if (!isTrivialPureDupSafe(ownerRecv.get()) && canHoistStmts) {
+        std::string tmp = "__af_own_" + std::to_string(tmpCounter++);
+        HirStmt vs;
+        vs.kind = "var";
+        vs.name = tmp;
+        vs.type = hp.ownerId;
+        vs.mutableVar = false;
+        vs.expr = std::move(ownerRecv);
+        vs.span = sp;
+        hoistedOut.push_back(std::move(vs));
+        ownerRecv = makeLocalExpr(tmp, hp.ownerId, sp);
+      }
+
+      int64_t constIdx = -1;
+      if (tryParseConstFixedArrIndex(idxE.get(), constIdx)) {
+        if (constIdx >= 0 && static_cast<size_t>(constIdx) < ff->fixedLen) {
+          e = makeFixedArrSubPropGet(ownerRecv.get(), hp, *ff, static_cast<size_t>(constIdx), sp);
+        } else {
+          e = makeTrapBoundsExpr(ff->elemType, sp);
+        }
+        return;
+      }
+
+      if (!isTrivialPureDupSafe(idxE.get()) && canHoistStmts) {
+        std::string idxTy = idxE->type.empty() ? "i32" : idxE->type;
+        std::string tmp = "__af_idx_" + std::to_string(tmpCounter++);
+        HirStmt vs;
+        vs.kind = "var";
+        vs.name = tmp;
+        vs.type = idxTy;
+        vs.mutableVar = false;
+        vs.expr = std::move(idxE);
+        vs.span = sp;
+        hoistedOut.push_back(std::move(vs));
+        idxE = makeLocalExpr(tmp, idxTy, sp);
+      }
+
+      std::unique_ptr<HirExpr> cur = makeTrapBoundsExpr(ff->elemType, sp);
+      for (size_t rev = ff->fixedLen; rev > 0; --rev) {
+        const size_t k = rev - 1;
+        auto te = std::make_unique<HirExpr>();
+        te->kind = "ternary";
+        te->type = ff->elemType;
+        te->cond = makeFixedArrIdxEqConst(idxE.get(), k, sp);
+        te->thenExpr = makeFixedArrSubPropGet(ownerRecv.get(), hp, *ff, k, sp);
+        te->elseExpr = std::move(cur);
+        te->span = sp;
+        cur = std::move(te);
+      }
+      e = std::move(cur);
+      return;
+    }
+  }
+
+  rewriteFixedArrFlattenExpr(e->receiver, hp, canHoistStmts, hoistedOut, tmpCounter);
+  rewriteFixedArrFlattenExpr(e->left, hp, canHoistStmts, hoistedOut, tmpCounter);
+  rewriteFixedArrFlattenExpr(e->right, hp, canHoistStmts, hoistedOut, tmpCounter);
+  rewriteFixedArrFlattenExpr(e->cond, hp, canHoistStmts, hoistedOut, tmpCounter);
+  rewriteFixedArrFlattenExpr(e->thenExpr, hp, canHoistStmts, hoistedOut, tmpCounter);
+  rewriteFixedArrFlattenExpr(e->elseExpr, hp, canHoistStmts, hoistedOut, tmpCounter);
+  for (auto &a : e->args) rewriteFixedArrFlattenExpr(a, hp, canHoistStmts, hoistedOut, tmpCounter);
+  for (auto &pr : e->props) rewriteFixedArrFlattenExpr(pr.value, hp, canHoistStmts, hoistedOut, tmpCounter);
+}
+
+void rewriteFixedArrFlattenStmts(std::vector<HirStmt> &stmts,
+                                 const HostFixedArrayFlattenPlan &hp,
+                                 uint32_t &tmpCounter) {
+  std::vector<HirStmt> out;
+  out.reserve(stmts.size() + 8);
+  for (auto &s : stmts) {
+    llvm::StringRef fname;
+    const HirExpr *ownerRecv = nullptr;
+    const HirExpr *arrLit = nullptr;
+    if (matchTopLevelFixedArrLitAssign(s, hp, fname, ownerRecv, arrLit)) {
+      if (const auto *ff = findFixedArrField(hp, fname)) {
+        std::unique_ptr<HirExpr> recvClone = cloneExpr(ownerRecv);
+        std::vector<std::unique_ptr<HirExpr>> elemClones;
+        elemClones.reserve(ff->fixedLen);
+        std::vector<HirStmt> hoisted;
+        rewriteFixedArrFlattenExpr(recvClone, hp, true, hoisted, tmpCounter);
+        bool allPureNoThis = (recvClone->kind == "this" || recvClone->kind == "local");
+        for (const auto &el : arrLit->args) {
+          auto ec = cloneExpr(el.get());
+          rewriteFixedArrFlattenExpr(ec, hp, true, hoisted, tmpCounter);
+          if (!isPureNoThisFixedArrInitExpr(ec.get())) allPureNoThis = false;
+          elemClones.push_back(std::move(ec));
+        }
+        for (auto &hs : hoisted) out.push_back(std::move(hs));
+
+        if (allPureNoThis && hoisted.empty()) {
+          for (size_t k = 0; k < ff->fixedLen; ++k) {
+            out.push_back(makeFixedArrSubPropSetStmt(recvClone.get(), hp, *ff, k, std::move(elemClones[k]), s.span));
+          }
+          continue;
+        }
+
+        if (!isTrivialPureDupSafe(recvClone.get())) {
+          std::string rTmp = "__af_own_" + std::to_string(tmpCounter++);
+          HirStmt rvs;
+          rvs.kind = "var";
+          rvs.name = rTmp;
+          rvs.type = hp.ownerId;
+          rvs.mutableVar = false;
+          rvs.expr = std::move(recvClone);
+          rvs.span = s.span;
+          out.push_back(std::move(rvs));
+          recvClone = makeLocalExpr(rTmp, hp.ownerId, s.span);
+        }
+        std::vector<std::unique_ptr<HirExpr>> stagedVals;
+        stagedVals.reserve(ff->fixedLen);
+        for (size_t k = 0; k < ff->fixedLen; ++k) {
+          if (isPureScalarLiteral(elemClones[k].get()) ||
+              elemClones[k]->kind == "null" || elemClones[k]->kind == "null_lit") {
+            stagedVals.push_back(std::move(elemClones[k]));
+          } else {
+            std::string eTmp = "__af_init_" + std::to_string(tmpCounter++);
+            HirStmt evs;
+            evs.kind = "var";
+            evs.name = eTmp;
+            evs.type = ff->elemType;
+            evs.mutableVar = false;
+            evs.expr = std::move(elemClones[k]);
+            evs.span = s.span;
+            out.push_back(std::move(evs));
+            stagedVals.push_back(makeLocalExpr(eTmp, ff->elemType, s.span));
+          }
+        }
+        for (size_t k = 0; k < ff->fixedLen; ++k) {
+          out.push_back(makeFixedArrSubPropSetStmt(recvClone.get(), hp, *ff, k, std::move(stagedVals[k]), s.span));
+        }
+        continue;
+      }
+    }
+
+    const HirExpr *idxRaw = nullptr;
+    const HirExpr *rhsRaw = nullptr;
+    if (matchTopLevelFixedArrElemSet(s, hp, fname, ownerRecv, idxRaw, rhsRaw)) {
+      if (const auto *ff = findFixedArrField(hp, fname)) {
+        std::unique_ptr<HirExpr> recvClone = cloneExpr(ownerRecv);
+        std::unique_ptr<HirExpr> idxClone = cloneExpr(idxRaw);
+        std::unique_ptr<HirExpr> rhsClone = cloneExpr(rhsRaw);
+        std::vector<HirStmt> hoisted;
+        rewriteFixedArrFlattenExpr(recvClone, hp, true, hoisted, tmpCounter);
+        rewriteFixedArrFlattenExpr(idxClone, hp, true, hoisted, tmpCounter);
+        rewriteFixedArrFlattenExpr(rhsClone, hp, true, hoisted, tmpCounter);
+        for (auto &hs : hoisted) out.push_back(std::move(hs));
+
+        if (!isTrivialPureDupSafe(recvClone.get())) {
+          std::string rTmp = "__af_own_" + std::to_string(tmpCounter++);
+          HirStmt rvs;
+          rvs.kind = "var";
+          rvs.name = rTmp;
+          rvs.type = hp.ownerId;
+          rvs.mutableVar = false;
+          rvs.expr = std::move(recvClone);
+          rvs.span = s.span;
+          out.push_back(std::move(rvs));
+          recvClone = makeLocalExpr(rTmp, hp.ownerId, s.span);
+        }
+
+        int64_t constIdx = -1;
+        const bool isConstIdx = tryParseConstFixedArrIndex(idxClone.get(), constIdx);
+        if (!isConstIdx && !isTrivialPureDupSafe(idxClone.get())) {
+          std::string idxTy = idxClone->type.empty() ? "i32" : idxClone->type;
+          std::string iTmp = "__af_idx_" + std::to_string(tmpCounter++);
+          HirStmt ivs;
+          ivs.kind = "var";
+          ivs.name = iTmp;
+          ivs.type = idxTy;
+          ivs.mutableVar = false;
+          ivs.expr = std::move(idxClone);
+          ivs.span = s.span;
+          out.push_back(std::move(ivs));
+          idxClone = makeLocalExpr(iTmp, idxTy, s.span);
+        }
+
+        if (!isTrivialPureDupSafe(rhsClone.get())) {
+          std::string vTmp = "__af_val_" + std::to_string(tmpCounter++);
+          HirStmt vvs;
+          vvs.kind = "var";
+          vvs.name = vTmp;
+          vvs.type = ff->elemType;
+          vvs.mutableVar = false;
+          vvs.expr = std::move(rhsClone);
+          vvs.span = s.span;
+          out.push_back(std::move(vvs));
+          rhsClone = makeLocalExpr(vTmp, ff->elemType, s.span);
+        }
+
+        if (isConstIdx) {
+          if (constIdx >= 0 && static_cast<size_t>(constIdx) < ff->fixedLen) {
+            out.push_back(makeFixedArrSubPropSetStmt(
+                recvClone.get(), hp, *ff, static_cast<size_t>(constIdx), std::move(rhsClone), s.span));
+          } else {
+            HirStmt ts;
+            ts.kind = "expr";
+            ts.expr = makeTrapBoundsExpr("void", s.span);
+            ts.span = s.span;
+            out.push_back(std::move(ts));
+          }
+          continue;
+        }
+
+        HirStmt trapSt;
+        trapSt.kind = "expr";
+        trapSt.expr = makeTrapBoundsExpr("void", s.span);
+        trapSt.span = s.span;
+        std::vector<HirStmt> curElse;
+        curElse.push_back(std::move(trapSt));
+
+        for (size_t rev = ff->fixedLen; rev > 0; --rev) {
+          const size_t k = rev - 1;
+          HirStmt ifSt;
+          ifSt.kind = "if";
+          ifSt.cond = makeFixedArrIdxEqConst(idxClone.get(), k, s.span);
+          ifSt.thenStmts.push_back(
+              makeFixedArrSubPropSetStmt(recvClone.get(), hp, *ff, k, cloneExpr(rhsClone.get()), s.span));
+          ifSt.elseStmts = std::move(curElse);
+          ifSt.span = s.span;
+          curElse.clear();
+          curElse.push_back(std::move(ifSt));
+        }
+        out.push_back(std::move(curElse[0]));
+        continue;
+      }
+    }
+
+    if (s.kind == "var" || s.kind == "expr" || s.kind == "return" || s.kind == "if" || s.kind == "switch") {
+      std::vector<HirStmt> hoisted;
+      if (s.kind == "if") {
+        rewriteFixedArrFlattenExpr(s.cond, hp, true, hoisted, tmpCounter);
+      } else {
+        rewriteFixedArrFlattenExpr(s.expr, hp, true, hoisted, tmpCounter);
+      }
+      for (auto &hs : hoisted) out.push_back(std::move(hs));
+    } else {
+      std::vector<HirStmt> noHoist;
+      rewriteFixedArrFlattenExpr(s.expr, hp, false, noHoist, tmpCounter);
+      rewriteFixedArrFlattenExpr(s.cond, hp, false, noHoist, tmpCounter);
+      rewriteFixedArrFlattenExpr(s.update, hp, false, noHoist, tmpCounter);
+    }
+    if (s.init) {
+      std::vector<HirStmt> iv;
+      iv.push_back(std::move(*s.init));
+      rewriteFixedArrFlattenStmts(iv, hp, tmpCounter);
+      if (iv.size() == 1) {
+        *s.init = std::move(iv[0]);
+      } else if (!iv.empty()) {
+        for (size_t k = 0; k + 1 < iv.size(); ++k) out.push_back(std::move(iv[k]));
+        *s.init = std::move(iv.back());
+      }
+    }
+    rewriteFixedArrFlattenStmts(s.thenStmts, hp, tmpCounter);
+    rewriteFixedArrFlattenStmts(s.elseStmts, hp, tmpCounter);
+    rewriteFixedArrFlattenStmts(s.body, hp, tmpCounter);
+    rewriteFixedArrFlattenStmts(s.catchBody, hp, tmpCounter);
+    rewriteFixedArrFlattenStmts(s.finallyBody, hp, tmpCounter);
+    for (auto &cs : s.cases) {
+      std::vector<HirStmt> noHoist;
+      rewriteFixedArrFlattenExpr(cs.test, hp, false, noHoist, tmpCounter);
+      rewriteFixedArrFlattenStmts(cs.body, hp, tmpCounter);
+    }
+    out.push_back(std::move(s));
+  }
+  stmts = std::move(out);
+}
+
+void runWholeClassFixedSmallArrayFieldFlattening(HirProgram &prog, uint32_t &tmpCounter,
+                                                 HirSroaOptStats &stats) {
+  for (const auto &fn : prog.functions) {
+    if (fn.isInterpreted()) return;
+  }
+
+  std::set<std::string> exportedTargets;
+  for (const auto &[_, tid] : prog.exports) exportedTargets.insert(tid);
+  for (const auto &mod : prog.modules) {
+    for (const auto &[_, tid] : mod.exports) exportedTargets.insert(tid);
+  }
+
+  std::vector<HostFixedArrayFlattenPlan> accepted;
+  for (const auto &td : prog.types) {
+    if (td.kind != "class" || td.isAbi || !td.baseClass.empty() || !td.implements.empty()) continue;
+    if (exportedTargets.count(td.id) || (!td.name.empty() && exportedTargets.count(td.name))) continue;
+    bool hasSub = false;
+    for (const auto &other : prog.types) {
+      if (&other != &td && (other.baseClass == td.id || (!td.name.empty() && other.baseClass == td.name))) {
+        hasSub = true;
+        break;
+      }
+    }
+    if (hasSub || td.constructorId.empty()) continue;
+    const HirFunction *ctorFn = prog.findFunction(td.constructorId);
+    if (!ctorFn || exportedTargets.count(ctorFn->id)) continue;
+
+    // Inspect top-level constructor array-literal field initializations: `this.field = [e0, ..., e_{K-1}]`.
+    std::map<std::string, size_t> ctorFixedLenByField;
+    for (const auto &st : ctorFn->body) {
+      if (st.kind != "expr" || !st.expr) continue;
+      const HirExpr *ex = st.expr.get();
+      std::string fname;
+      const HirExpr *rhs = nullptr;
+      if (ex->kind == "prop_set" && (ex->op.empty() || ex->op == "=") && ex->target.empty() &&
+          ex->receiver && ex->receiver->kind == "this") {
+        fname = ex->name;
+        rhs = ex->right.get();
+      } else if (ex->kind == "assign" && (ex->op.empty() || ex->op == "=") &&
+                 ex->left && ex->left->kind == "prop_get" && !ex->left->optional && ex->left->target.empty() &&
+                 ex->left->receiver && ex->left->receiver->kind == "this") {
+        fname = ex->left->name;
+        rhs = ex->right.get();
+      }
+      if (fname.empty() || !rhs || rhs->kind != "array_lit") continue;
+      const size_t K = rhs->args.size();
+      if (K < 1 || K > 8) continue;
+      bool elemsOk = true;
+      for (const auto &el : rhs->args) {
+        if (!el || el->kind == "spread" || !isPureNoThisFixedArrInitExpr(el.get())) {
+          elemsOk = false;
+          break;
+        }
+      }
+      if (!elemsOk) continue;
+      if (ctorFixedLenByField.count(fname) && ctorFixedLenByField[fname] != K) {
+        ctorFixedLenByField[fname] = 0; // inconsistent in ctor
+      } else {
+        ctorFixedLenByField[fname] = K;
+      }
+    }
+    if (ctorFixedLenByField.empty()) continue;
+
+    int32_t maxIdx = -1;
+    for (const auto &f : td.fields) {
+      if (f.index > maxIdx) maxIdx = f.index;
+    }
+
+    HostFixedArrayFlattenPlan hp;
+    hp.ownerId = td.id;
+    hp.ownerName = td.name;
+    for (const auto &f : td.fields) {
+      if (f.isStatic || f.optional || f.defaultVal != nullptr || f.name.empty()) continue;
+      auto cit = ctorFixedLenByField.find(f.name);
+      if (cit == ctorFixedLenByField.end() || cit->second < 1 || cit->second > 8) continue;
+      std::string elemTy = unwrapFixedArrayElemType(f.type);
+      if (elemTy.empty()) continue;
+
+      FlattenedFixedArrayFieldInfo ff;
+      ff.fieldName = f.name;
+      ff.origFieldIndex = f.index;
+      ff.elemType = std::move(elemTy);
+      ff.fixedLen = cit->second;
+      hp.fields.push_back(std::move(ff));
+    }
+    if (hp.fields.empty()) continue;
+
+    for (const auto &g : prog.globals) {
+      checkFixedArrFlattenSafetyExpr(g.initExpr.get(), hp, false);
+    }
+    for (const auto &fn : prog.functions) {
+      checkFixedArrFlattenSafetyStmts(fn.body, hp);
+    }
+
+    bool anyAccepted = false;
+    for (auto &ff : hp.fields) {
+      if (!ff.escaped && ff.accessCount > 0) {
+        for (size_t k = 0; k < ff.fixedLen; ++k) {
+          ff.subFieldNames.push_back(ff.fieldName + "__af_" + std::to_string(k));
+          ff.subFieldIndices.push_back(k == 0 ? ff.origFieldIndex : (++maxIdx));
+        }
+        anyAccepted = true;
+      }
+    }
+    if (anyAccepted) {
+      accepted.push_back(std::move(hp));
+    }
+  }
+
+  for (const auto &hp : accepted) {
+    auto tit = prog.typeIndexById.find(hp.ownerId);
+    if (tit == prog.typeIndexById.end()) continue;
+    HirTypeDecl &ownerTd = prog.types[tit->second];
+    std::vector<HirField> newFields;
+    for (auto &f : ownerTd.fields) {
+      if (const auto *ff = findFixedArrField(hp, f.name)) {
+        HirField f0;
+        f0.name = ff->subFieldNames[0];
+        f0.type = ff->elemType;
+        f0.index = ff->subFieldIndices[0];
+        f0.span = f.span;
+        newFields.push_back(std::move(f0));
+      } else {
+        newFields.push_back(std::move(f));
+      }
+    }
+    for (const auto &ff : hp.fields) {
+      if (ff.escaped || ff.accessCount == 0) continue;
+      for (size_t k = 1; k < ff.subFieldNames.size(); ++k) {
+        HirField fk;
+        fk.name = ff.subFieldNames[k];
+        fk.type = ff.elemType;
+        fk.index = ff.subFieldIndices[k];
+        fk.span = ownerTd.span;
+        newFields.push_back(std::move(fk));
+      }
+      stats.flattenedFixedArrayFields++;
+    }
+    ownerTd.fields = std::move(newFields);
+
+    for (auto &g : prog.globals) {
+      std::vector<HirStmt> noHoist;
+      rewriteFixedArrFlattenExpr(g.initExpr, hp, false, noHoist, tmpCounter);
+    }
+    for (auto &fn : prog.functions) {
+      rewriteFixedArrFlattenStmts(fn.body, hp, tmpCounter);
+    }
   }
   if (!accepted.empty()) {
     prog.buildIndexes();
@@ -3975,6 +5379,9 @@ HirSroaOptStats runHirValueSroaAndFlatArrayPass(HirProgram &prog, const HirSroaO
   if (opts.allowClassMethodInlining) {
     runWholeClassImmutableValueFieldFlattening(prog, tmpCounter, stats);
   }
+  if (opts.allowSealedFieldFlattening) {
+    runWholeClassFixedSmallArrayFieldFlattening(prog, tmpCounter, stats);
+  }
 
   // 2. Inline `@value` methods (and monomorphic leaf `class` methods & small leaf free functions
   //    when `allowClassMethodInlining`), up to 4 rounds for 3-deep `Vector3D` chains (`awfy-cd`).
@@ -3989,6 +5396,20 @@ HirSroaOptStats runHirValueSroaAndFlatArrayPass(HirProgram &prog, const HirSroaO
       inlineCallsInStmtList(prog, fn, fn.body, allowClsHere, tmpCounter, stats.inlinedCalls);
     }
     if (stats.inlinedCalls == prevInlined) break;
+  }
+
+  // 2a. Unbox pure-scalar immutable `@value` parameters of non-escaping internal free functions
+  //     (`recurseVoxel`, `putIntoVoxelMap`, `isInVoxel`), followed by 1 inline cleanup round so
+  //     Step 3 Aggregate SROA eliminates 100% of recursive/helper `@value` argument allocations!
+  if (opts.allowClassMethodInlining && opts.allowSealedFieldFlattening) {
+    runInternalFnImmutableValueParamScalarization(prog, tmpCounter);
+    for (auto &fn : prog.functions) {
+      if (fn.kind == "gpu_kernel" || fn.kind == "ecs_system" || fn.kind == "module_init" ||
+          fn.ecsSystem.has_value() || fn.gpuKernel.has_value() || fn.isInterpreted()) {
+        continue;
+      }
+      inlineCallsInStmtList(prog, fn, fn.body, true, tmpCounter, stats.inlinedCalls);
+    }
   }
 
   // 2b. Propagate immutable non-escaping `const el = arr[i]` / `const el = this.arr[i]` aliases
@@ -4014,7 +5435,7 @@ HirSroaOptStats runHirValueSroaAndFlatArrayPass(HirProgram &prog, const HirSroaO
       continue;
     }
     runFunctionStructArraySoa(prog, fn, tmpCounter, stats);
-    for (unsigned r = 0; r < 3; ++r) {
+    for (unsigned r = 0; r < 6; ++r) {
       if (!runFunctionAggregateSroa(prog, fn, tmpCounter, stats)) break;
     }
   }

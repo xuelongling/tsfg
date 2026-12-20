@@ -242,7 +242,7 @@ fn runCompilerIncrementalBench(
         }
         const t_bc = std.Io.Timestamp.now(io, .awake);
         var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
-            .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA,
+            .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA | core_mod.EmitFlags.RELEASE_O2,
             .bytecode_version = 3,
         });
         defer core_out.deinit();
@@ -616,7 +616,7 @@ pub fn runBenchCommand(
             }
             const t_bc = std.Io.Timestamp.now(io, .awake);
             fallback_core = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
-                .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA,
+                .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA | core_mod.EmitFlags.RELEASE_O2,
                 .bytecode_version = 3,
             });
             const bc_ns = ju.elapsedNs(t_bc, io);
@@ -825,7 +825,7 @@ pub fn runTraceCommand(
 
     const t_bc = std.Io.Timestamp.now(io, .awake);
     var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
-        .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA | (if (opts.include_gpu) core_mod.EmitFlags.SPIRV else 0),
+        .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA | core_mod.EmitFlags.RELEASE_O2 | (if (opts.include_gpu) core_mod.EmitFlags.SPIRV else 0),
         .bytecode_version = 3,
     });
     defer core_out.deinit();

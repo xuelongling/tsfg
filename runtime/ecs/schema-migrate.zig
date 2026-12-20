@@ -863,9 +863,11 @@ pub fn applyBatchSchemaMigrations(
                 chunk_col.new_field_buffers,
                 commit_tick,
             );
-            for (old_bufs.field_buffers) |old_fb| alloc.free(old_fb);
+            if (old_bufs.owns_field_buffers) {
+                for (old_bufs.field_buffers) |old_fb| alloc.free(old_fb);
+            }
             if (old_bufs.field_buffers.len > 0) alloc.free(old_bufs.field_buffers);
-            alloc.free(old_bufs.data);
+            if (old_bufs.owns_data) alloc.free(old_bufs.data);
         }
 
         for (old_fields) |of| alloc.free(of.name);

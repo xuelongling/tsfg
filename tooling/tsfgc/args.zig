@@ -80,6 +80,7 @@ pub const RunOpts = struct {
     profile_trace: ?[]const u8 = null,
     emit_profile: ?[]const u8 = null,
     pgo_profile: ?[]const u8 = null,
+    emit_opt_goals: ?[]const u8 = null,
     breakpoint_pc: ?u32 = null,
     json: bool = true,
     timings: bool = false,
@@ -115,6 +116,7 @@ pub const AotOpts = struct {
     isa: ?[]const u8 = null,
     timings: bool = false,
     report_path: ?[]const u8 = null,
+    emit_opt_goals: ?[]const u8 = null,
     run: bool = false,
     args: []const []const u8 = &.{},
     fuel: ?u64 = null,
@@ -889,6 +891,16 @@ fn parseRun(arena: std.mem.Allocator, raw_args: []const []const u8) !Command {
             }
         } else if (std.mem.startsWith(u8, a, "--pgo-profile=")) {
             opts.pgo_profile = a[14..];
+        } else if (std.mem.eql(u8, a, "--emit-opt-goals")) {
+            switch (try requireVal(arena, "run", raw_args, i)) {
+                .val => |v| {
+                    opts.emit_opt_goals = v;
+                    i += 1;
+                },
+                .err => |e| return .{ .usage_error = e },
+            }
+        } else if (std.mem.startsWith(u8, a, "--emit-opt-goals=")) {
+            opts.emit_opt_goals = a[17..];
         } else if (std.mem.eql(u8, a, "--breakpoint-pc")) {
             switch (try requireVal(arena, "run", raw_args, i)) {
                 .val => |v| {

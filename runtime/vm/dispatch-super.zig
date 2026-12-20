@@ -147,17 +147,18 @@ pub fn execSuperOp(
     const cur_pc = tctx.cur_pc;
     switch (op_e) {
         .super_add_i32_imm, .super_inc_local_i32 => {
-            frame.writeI32(ins.dst, frame.readI32(ins.a) +% ins.imm32);
+            const res = frame.readI32(ins.a) +% ins.imm32;
+            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) frame.writeU32(ins.dst, @bitCast(res)) else frame.writeI32(ins.dst, res);
             return .next;
         },
         .super_sub_mul_i32_imm => {
             const av = frame.readI32(ins.a);
-            const res: i32 = switch (ins.extra) {
+            const res: i32 = switch (ins.extra & 3) {
                 0 => av -% ins.imm32,
                 1 => ins.imm32 -% av,
                 else => av *% ins.imm32,
             };
-            frame.writeI32(ins.dst, res);
+            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) frame.writeU32(ins.dst, @bitCast(res)) else frame.writeI32(ins.dst, res);
             return .next;
         },
         .super_arith2 => {
@@ -178,6 +179,9 @@ pub fn execSuperOp(
         .super_local_arith_mov => {
             const ak: ArithKind = @enumFromInt(@as(u8, @truncate(ins.extra)));
             writeArithRegs(frame, ak, ins.dst, ins.a, ins.b);
+            if ((ins.extra & super_mod.SUPER_ARITH_EXTRA_U32_OUT) != 0) {
+                frame.tags[ins.dst] = .u32;
+            }
             return .next;
         },
         .super_br_if_eq_imm => {

@@ -147,6 +147,8 @@ export function parseTsfgcArgs(rawArgs) {
       }
       else if (rawArgs[i] === '--unfused') runOpts.unfused = true;
       else if (rawArgs[i] === '--profile-trace') { runOpts.profileTrace = requireOptionValue('run', rawArgs, i); i++; }
+      else if (rawArgs[i] === '--emit-opt-goals') { runOpts.emitOptGoals = path.resolve(requireOptionValue('run', rawArgs, i)); i++; }
+      else if (rawArgs[i].startsWith('--emit-opt-goals=')) { runOpts.emitOptGoals = path.resolve(rawArgs[i].slice(17)); }
       else if (rawArgs[i] === '--breakpoint-pc') {
         const rawPc = requireOptionValue('run', rawArgs, i); i++;
         runOpts.breakpointPc = Number(rawPc);
@@ -184,6 +186,8 @@ export function parseTsfgcArgs(rawArgs) {
       }
       else if (rawArgs[i] === '--timings') aotOpts.timings = true;
       else if (rawArgs[i] === '--report') { aotOpts.reportPath = path.resolve(requireOptionValue('aot', rawArgs, i)); i++; }
+      else if (rawArgs[i] === '--emit-opt-goals') { aotOpts.emitOptGoals = path.resolve(requireOptionValue('aot', rawArgs, i)); i++; }
+      else if (rawArgs[i].startsWith('--emit-opt-goals=')) { aotOpts.emitOptGoals = path.resolve(rawArgs[i].slice(17)); }
       else if (rawArgs[i] === '--args') { aotOpts.args = requireOptionValue('aot', rawArgs, i).split(',').filter(Boolean); i++; }
       else if (rawArgs[i] === '--fuel') { aotOpts.fuel = Number(requireOptionValue('aot', rawArgs, i)); i++; }
       else if (rawArgs[i] === '--run') aotOpts.run = true;

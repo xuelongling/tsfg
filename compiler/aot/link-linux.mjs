@@ -137,6 +137,7 @@ export async function compileTsToLinuxAot(input, opts = {}) {
     `--out-meta=${aotMetaPath}`,
   ];
   if (opts.isa) coreArgs.push(`--isa=${opts.isa}`);
+  if (opts.emitOptGoals) coreArgs.push(`--emit-opt-goals=${opts.emitOptGoals}`);
   if (emitOnlyFnIds.length > 0) coreArgs.push(`--emit-only-fn-ids=${emitOnlyFnIds.join(',')}`);
   runCoreIrUnified(compiled.hirJson, coreArgs, opts);
   const aotMeta = JSON.parse(await readFile(aotMetaPath, 'utf8'));

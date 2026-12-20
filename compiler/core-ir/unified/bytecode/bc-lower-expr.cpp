@@ -719,6 +719,11 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
   if (e->kind == "ecs_cmd") {
     return compileEcsCmdExpr(*this, e, dst, sp);
   }
+  if (e->kind == "trap_bounds") {
+    emit(OP_UNREACHABLE_TRAP, 0, 0, 0, 4, sp);
+    emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+    return dst;
+  }
   error = "r05-bytecode-unsupported-expr: unknown HIR expr kind '" + e->kind + "'";
   emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
   return dst;

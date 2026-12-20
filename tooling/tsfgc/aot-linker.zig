@@ -1731,6 +1731,29 @@ fn replaceExtAlloc(allocator: std.mem.Allocator, p: []const u8, new_ext: []const
     return std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, new_ext });
 }
 
+
+fn writeAotOptGoalsSidecar(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    aot_meta: []const u8,
+    dest_path: []const u8,
+) !void {
+    if (aot_meta.len == 0) return;
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, aot_meta, .{}) catch return;
+    defer parsed.deinit();
+    if (parsed.value != .object) return;
+    const og = parsed.value.object.get("optGoals") orelse return;
+    const serialized = try std.fmt.allocPrint(allocator, "{f}\n", .{std.json.fmt(og, .{ .whitespace = .indent_2 })});
+    defer allocator.free(serialized);
+    if (std.mem.eql(u8, dest_path, "-")) {
+        try ju.writeStdout(io, serialized);
+    } else {
+        const abs_gp = try ju.resolvePathAlloc(allocator, io, dest_path);
+        defer allocator.free(abs_gp);
+        try ju.writeFileBytes(io, abs_gp, serialized);
+    }
+}
+
 pub fn runAotCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1801,6 +1824,9 @@ pub fn runAotCommand(
     }) catch return 2;
     defer art.deinit();
 
+    if (opts.emit_opt_goals) |gp| {
+        try writeAotOptGoalsSidecar(allocator, io, art.aot_meta, gp);
+    }
     var bc_path: ?[]u8 = null;
     defer if (bc_path) |p| allocator.free(p);
     if (opts.emit_tbc and art.bytecode.len > 0) {

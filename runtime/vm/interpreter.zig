@@ -55,6 +55,17 @@ const MethodInlineCache = types.MethodInlineCache;
 /// Persistent VM Instance owning 3-plane SoA register file, globals, frame-scoped borrow stack,
 /// and inline caches. ALL heap objects (class instances, arrays, strings, closures, envs, maps,
 /// sets, spans, boxed values) live under `GenGc` with ZERO permanent pinning!
+pub const ScratchCacheEntry = struct {
+    handle: u64 = 0,
+    arena_epoch: u64 = 0,
+    view: rt_mod.values.ValueArena.FastScratchView = .{
+        .ptr = undefined,
+        .len = 0,
+        .elem_kind = 0,
+        .is_mut = 0,
+    },
+};
+
 pub const VmInstance = struct {
     rt: *rt_mod.R06Runtime,
     mod: *const bc.VerifiedModule,
@@ -88,6 +99,7 @@ pub const VmInstance = struct {
     ecs_chunks: std.ArrayListUnmanaged(*const EcsChunkContext) = .empty,
 
     // Validity-bound Field & Method Inline Caches
+    scratch_cache: [4]ScratchCacheEntry = [_]ScratchCacheEntry{.{}} ** 4,
     field_caches: [64]FieldInlineCache = [_]FieldInlineCache{.{}} ** 64,
     method_caches: [64]MethodInlineCache = [_]MethodInlineCache{.{}} ** 64,
     code_version_epoch: u64 = 1,
@@ -811,7 +823,11 @@ pub const VmInstance = struct {
                 return .next;
             },
             .unreachable_trap => {
-                self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-control");
+                if (ins.imm32 == 4) {
+                    self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-bounds");
+                } else {
+                    self.trapAt(tctx, 0, 1, "r01-t-invalid-handle", "r01-control");
+                }
                 return .{ .ret = TypedVal.undef() };
             },
             .global_get, .global_set, .new_obj, .new_obj_dyn, .clone_obj, .field_get, .field_set, .make_closure, .array_new, .array_len, .array_get, .array_set, .array_push, .array_pop, .span_new, .span_mut_new, .span_set, .span_release, .assert_non_null, .array_resize, .get_type_id, .mark_uninit, .mark_init, .check_init, .ecs_col_get, .ecs_col_set => {

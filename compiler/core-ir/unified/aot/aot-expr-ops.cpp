@@ -1363,6 +1363,13 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
   }
 
+  if (e->kind == "trap_bounds") {
+    setCurrentDebugLoc(e->span);
+    BoxedVal dummy{mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    emitSetTrap(RT_TRAP_BOUNDS);
+    return dummy;
+  }
+
   mb.error = "[unified-mlir-unsupported-expr] unknown HIR expr kind '" + e->kind + "'";
   return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
 }

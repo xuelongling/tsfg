@@ -187,10 +187,12 @@ bool matchIndexVarWithConstOffset(const HirExpr *idxE, llvm::StringRef idxName,
 
 // Verify loop body contains NO calls, NO allocations, NO array resizes, and NO scope/arena rewinds
 // so backing `bytes.ptr` / `arena.buf.ptr` and array lengths remain 100% invariant across the loop!
-bool exprIsPureNoCallNoResize(const HirExpr *e) {
+bool exprIsPureNoCallNoResize(const HirExpr *e, llvm::StringRef allowSelfCallFn = "") {
   if (!e) return true;
   llvm::StringRef k = e->kind;
-  if (k == "call" || k == "method_call" || k == "call_indirect" || k == "opt_call" ||
+  if (k == "call") {
+    if (allowSelfCallFn.empty() || e->target != allowSelfCallFn) return false;
+  } else if (k == "method_call" || k == "call_indirect" || k == "opt_call" ||
       k == "super_ctor" || k == "super_method" || k == "new" ||
       k == "object_lit" || k == "array_lit" || k == "tuple_lit" ||
       k == "str_lit" || k == "str_op" ||
@@ -216,47 +218,47 @@ bool exprIsPureNoCallNoResize(const HirExpr *e) {
   // Note: if any array write inside the loop is NOT elided, `array_set` at `idx == len` could resize!
   // We handle that separately or require all `Array<T>` writes in the loop to target elided views
   // (or `ScratchSpan` / `Span`, which never resize).
-  if (!exprIsPureNoCallNoResize(e->left.get())) return false;
-  if (!exprIsPureNoCallNoResize(e->right.get())) return false;
-  if (!exprIsPureNoCallNoResize(e->cond.get())) return false;
-  if (!exprIsPureNoCallNoResize(e->thenExpr.get())) return false;
-  if (!exprIsPureNoCallNoResize(e->elseExpr.get())) return false;
-  if (!exprIsPureNoCallNoResize(e->receiver.get())) return false;
+  if (!exprIsPureNoCallNoResize(e->left.get(), allowSelfCallFn)) return false;
+  if (!exprIsPureNoCallNoResize(e->right.get(), allowSelfCallFn)) return false;
+  if (!exprIsPureNoCallNoResize(e->cond.get(), allowSelfCallFn)) return false;
+  if (!exprIsPureNoCallNoResize(e->thenExpr.get(), allowSelfCallFn)) return false;
+  if (!exprIsPureNoCallNoResize(e->elseExpr.get(), allowSelfCallFn)) return false;
+  if (!exprIsPureNoCallNoResize(e->receiver.get(), allowSelfCallFn)) return false;
   for (const auto &a : e->args) {
-    if (!exprIsPureNoCallNoResize(a.get())) return false;
+    if (!exprIsPureNoCallNoResize(a.get(), allowSelfCallFn)) return false;
   }
   for (const auto &p : e->props) {
-    if (!exprIsPureNoCallNoResize(p.value.get())) return false;
+    if (!exprIsPureNoCallNoResize(p.value.get(), allowSelfCallFn)) return false;
   }
   return true;
 }
 
-bool stmtsArePureNoCallNoResize(const std::vector<HirStmt> &stmts);
+bool stmtsArePureNoCallNoResize(const std::vector<HirStmt> &stmts, llvm::StringRef allowSelfCallFn = "");
 
-bool stmtIsPureNoCallNoResize(const HirStmt &s) {
+bool stmtIsPureNoCallNoResize(const HirStmt &s, llvm::StringRef allowSelfCallFn = "") {
   if (s.freshEnv) return false;
   llvm::StringRef k = s.kind;
   if (k == "try" || k == "throw" || k == "scratch_scope" || k == "for_of" || k == "ecs_for_query") {
     return false;
   }
   if (k == "var" && (s.captured || s.envSlot >= 0)) return false;
-  if (!exprIsPureNoCallNoResize(s.expr.get())) return false;
-  if (!exprIsPureNoCallNoResize(s.cond.get())) return false;
-  if (!exprIsPureNoCallNoResize(s.update.get())) return false;
-  if (s.init && !stmtIsPureNoCallNoResize(*s.init)) return false;
-  if (!stmtsArePureNoCallNoResize(s.body)) return false;
-  if (!stmtsArePureNoCallNoResize(s.thenStmts)) return false;
-  if (!stmtsArePureNoCallNoResize(s.elseStmts)) return false;
+  if (!exprIsPureNoCallNoResize(s.expr.get(), allowSelfCallFn)) return false;
+  if (!exprIsPureNoCallNoResize(s.cond.get(), allowSelfCallFn)) return false;
+  if (!exprIsPureNoCallNoResize(s.update.get(), allowSelfCallFn)) return false;
+  if (s.init && !stmtIsPureNoCallNoResize(*s.init, allowSelfCallFn)) return false;
+  if (!stmtsArePureNoCallNoResize(s.body, allowSelfCallFn)) return false;
+  if (!stmtsArePureNoCallNoResize(s.thenStmts, allowSelfCallFn)) return false;
+  if (!stmtsArePureNoCallNoResize(s.elseStmts, allowSelfCallFn)) return false;
   for (const auto &sc : s.cases) {
-    if (!exprIsPureNoCallNoResize(sc.test.get())) return false;
-    if (!stmtsArePureNoCallNoResize(sc.body)) return false;
+    if (!exprIsPureNoCallNoResize(sc.test.get(), allowSelfCallFn)) return false;
+    if (!stmtsArePureNoCallNoResize(sc.body, allowSelfCallFn)) return false;
   }
   return true;
 }
 
-bool stmtsArePureNoCallNoResize(const std::vector<HirStmt> &stmts) {
+bool stmtsArePureNoCallNoResize(const std::vector<HirStmt> &stmts, llvm::StringRef allowSelfCallFn) {
   for (const auto &s : stmts) {
-    if (!stmtIsPureNoCallNoResize(s)) return false;
+    if (!stmtIsPureNoCallNoResize(s, allowSelfCallFn)) return false;
   }
   return true;
 }
@@ -269,9 +271,17 @@ struct IntInterval {
   bool hasHi = false;
   int64_t lo = 0;
   int64_t hi = 0;
+  std::string symBaseVar;
 
   bool isBoundedNonNeg() const {
-    return hasLo && hasHi && lo >= 0 && hi >= lo && hi <= kMaxElidedConstOffset;
+    return symBaseVar.empty() && hasLo && hasHi && lo >= 0 && hi >= lo && hi <= kMaxElidedConstOffset;
+  }
+  bool isAffineValid() const {
+    return !symBaseVar.empty() && hasLo && hasHi && hi >= lo &&
+           lo >= -kMaxElidedConstOffset && hi <= kMaxElidedConstOffset;
+  }
+  bool isAffineNonNeg() const {
+    return !symBaseVar.empty() && hasLo && hasHi && lo >= 0 && hi >= lo && hi <= kMaxElidedConstOffset;
   }
 };
 
@@ -287,8 +297,13 @@ IntInterval evalExprInterval(const HirExpr *e, const std::map<std::string, IntIn
     if (it != env.end()) return it->second;
     if (shadowedVar.empty() || e->name != shadowedVar) {
       if (const auto *lb = fl.lookupBinding(e->name)) {
-        if (lb->isConst && !lb->isCaptured && lb->hasInterval) {
-          return {true, true, lb->intervalLo, lb->intervalHi};
+        if (!lb->isCaptured) {
+          if (lb->isConst && lb->hasInterval) {
+            return {true, true, lb->intervalLo, lb->intervalHi, ""};
+          }
+          if (lb->type == "i32" || lb->type == "u32") {
+            return {true, true, 0, 0, e->name};
+          }
         }
       }
     }
@@ -296,7 +311,7 @@ IntInterval evalExprInterval(const HirExpr *e, const std::map<std::string, IntIn
   }
   if ((e->kind == "convert" || e->kind == "cast") && e->left && isEligibleIndexType(e->type)) {
     IntInterval in = evalExprInterval(e->left.get(), env, fl, shadowedVar);
-    if (in.isBoundedNonNeg()) return in;
+    if (in.isBoundedNonNeg() || in.isAffineNonNeg()) return in;
     return {};
   }
   if (e->kind == "ternary" && e->cond && e->thenExpr && e->elseExpr) {
@@ -320,6 +335,21 @@ IntInterval evalExprInterval(const HirExpr *e, const std::map<std::string, IntIn
       if (R.isBoundedNonNeg() && R.lo == R.hi) return {true, true, 0, R.hi};
       if (L.isBoundedNonNeg() && L.lo == L.hi) return {true, true, 0, L.hi};
       if (L.isBoundedNonNeg() && R.isBoundedNonNeg()) return {true, true, 0, std::min(L.hi, R.hi)};
+      return {};
+    }
+    if (e->op == "+" && ((L.isAffineValid() && R.isBoundedNonNeg()) || (L.isBoundedNonNeg() && R.isAffineValid()))) {
+      const std::string &base = !L.symBaseVar.empty() ? L.symBaseVar : R.symBaseVar;
+      int64_t nlo = L.lo + R.lo, nhi = L.hi + R.hi;
+      if (nlo >= -kMaxElidedConstOffset && nhi <= kMaxElidedConstOffset) {
+        return {true, true, nlo, nhi, base};
+      }
+      return {};
+    }
+    if (e->op == "-" && L.isAffineValid() && R.isBoundedNonNeg()) {
+      int64_t nlo = L.lo - R.hi, nhi = L.hi - R.lo;
+      if (nlo >= -kMaxElidedConstOffset && nhi <= kMaxElidedConstOffset) {
+        return {true, true, nlo, nhi, L.symBaseVar};
+      }
       return {};
     }
     if (!L.isBoundedNonNeg() || !R.isBoundedNonNeg()) return {};
@@ -394,6 +424,8 @@ struct StaticViewAccessSummary {
   bool hasUnproven = false;
   int64_t maxLinearOff = 0;
   int64_t staticReqLen = 0;
+  std::string symBaseVar;
+  int64_t symReqAdd = 0;
   std::set<const HirExpr *> provenExprs;
 };
 
@@ -473,11 +505,27 @@ void analyzeLoopBodyIntervalsExpr(const HirExpr *e, llvm::StringRef idxName,
         sv.staticReqLen = std::max<int64_t>(sv.staticReqLen, iv.hi + 1);
         sv.provenExprs.insert(idxE);
         allProvenIdxOut.insert(idxE);
+      } else if (iv.isAffineNonNeg()) {
+        auto &sv = outViews[e->receiver->name];
+        if (sv.symBaseVar.empty() || sv.symBaseVar == iv.symBaseVar) {
+          sv.symBaseVar = iv.symBaseVar;
+          sv.symReqAdd = std::max<int64_t>(sv.symReqAdd, iv.hi + 1);
+          sv.provenExprs.insert(idxE);
+          allProvenIdxOut.insert(idxE);
+        } else {
+          sv.hasUnproven = true;
+        }
       } else {
         outViews[e->receiver->name].hasUnproven = true;
       }
     } else {
       outViews[e->receiver->name].hasUnproven = true;
+    }
+  }
+  if ((e->kind == "convert" || e->kind == "cast") && e->left && isEligibleIndexType(e->type)) {
+    IntInterval civ = evalExprInterval(e->left.get(), env, fl, idxName);
+    if (civ.isBoundedNonNeg() || civ.isAffineNonNeg()) {
+      allProvenIdxOut.insert(e);
     }
   }
   if (e->kind == "string_view" && e->op == "byte_at" && !e->optional) {
@@ -1199,6 +1247,8 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
       for (const HirExpr *pe : sv.provenExprs) allProvenStaticIdx.erase(pe);
       sv.provenExprs.clear();
       sv.staticReqLen = 0;
+      sv.symBaseVar.clear();
+      sv.symReqAdd = 0;
     }
   }
 
@@ -1217,16 +1267,21 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
     std::vector<ConstBoundViewPlan> views;
     for (const auto &[vName, sv] : viewSummaries) {
       if (vName == init.name || vName == excludeVar) continue;
-      if ((!sv.hasLinear && sv.staticReqLen <= 0) || (!sv.hasLinear && sv.hasUnproven)) continue;
+      if ((!sv.hasLinear && sv.staticReqLen <= 0 && sv.symReqAdd <= 0) || (!sv.hasLinear && sv.hasUnproven)) continue;
+      if (!sv.symBaseVar.empty() &&
+          (isVarShadowedInStmts(sv.symBaseVar, s.body) || isVarAssignedOrCapturedInStmts(sv.symBaseVar, s.body))) {
+        continue;
+      }
       const auto *vb = fl.lookupBinding(vName);
-      if (!vb || vb->bindingId == kInvalidBindingId || !vb->isConst || vb->isCaptured) continue;
+      if (!vb || vb->bindingId == kInvalidBindingId || vb->isCaptured) continue;
+      if (!vb->isConst && isVarAssignedOrCapturedInStmts(vName, s.body)) continue;
       ElidedViewKind vKind = ElidedViewKind::Span;
       bool vWritable = false;
       if (!classifyCpuElidableViewType(vb->type, pureNoCall, vKind, vWritable)) continue;
       if (isVarShadowedInStmts(vName, s.body)) continue;
       if (bodyWritesViewIndex(vName, init.name, s.body) && !vWritable) continue;
       views.push_back({vName, vb->type, vb->bindingId, vKind, sv.maxLinearOff,
-                       sv.hasLinear, sv.staticReqLen, sv.provenExprs});
+                       sv.hasLinear, sv.staticReqLen, sv.symBaseVar, sv.symReqAdd, sv.provenExprs});
     }
     return views;
   };
@@ -1234,7 +1289,8 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
   auto tryAcceptBoundView = [&](const std::string &vName) -> bool {
     if (vName == init.name) return false;
     const auto *vb = fl.lookupBinding(vName);
-    if (!vb || vb->bindingId == kInvalidBindingId || !vb->isConst || vb->isCaptured) return false;
+    if (!vb || vb->bindingId == kInvalidBindingId || vb->isCaptured) return false;
+    if (!vb->isConst && isVarAssignedOrCapturedInStmts(vName, s.body)) return false;
     ElidedViewKind vKind = ElidedViewKind::Span;
     bool vWritable = false;
     if (!classifyCpuElidableViewType(vb->type, pureNoCall, vKind, vWritable)) return false;
@@ -1792,6 +1848,8 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     ctx.maxConstOffset = cv.maxConstOffset;
     ctx.hasLinearAccess = cv.hasLinearAccess;
     ctx.staticReqLen = cv.staticReqLen;
+    ctx.symBaseVar = cv.symBaseVar;
+    ctx.symReqAdd = cv.symReqAdd;
     ctx.provenIdxExprs = cv.provenIdxExprs;
     ctx.isWritable = (cv.kind == ElidedViewKind::PackedArray) ||
                      isMutSpanType(cv.viewType) ||
@@ -1820,6 +1878,26 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     std::set<LexicalBindingId> emptyH;
     if (!(mb.useLinuxX64FastIntrinsics() && plan.pureNoCallNoResize &&
           stmtsCanBatchFuelInFastB(s.body, plan.indexVar, emptyH, unionProvenIdx, *this, dummyBrk))) {
+      popScope();
+      return false;
+    }
+  }
+  const bool canHoistRawPtrsEarly = mb.useLinuxX64FastIntrinsics() && plan.pureNoCallNoResize;
+  const bool canHoistScratchPtrs =
+      mb.useLinuxX64FastIntrinsics() &&
+      (plan.pureNoCallNoResize ||
+       (!mb.opts.useHotCalls && !fn.id.empty() && stmtsArePureNoCallNoResize(fn.body, fn.id)));
+  if (!canHoistRawPtrsEarly) {
+    bool anyBeneficial = false;
+    for (const auto &c : allCtxs) {
+      if (c.kind == ElidedViewKind::Span ||
+          (c.kind == ElidedViewKind::ScratchSpan && canHoistScratchPtrs &&
+           scalarElemByteWidth(c.elemType) > 0 && c.kindCode >= 0)) {
+        anyBeneficial = true;
+        break;
+      }
+    }
+    if (!anyBeneficial) {
       popScope();
       return false;
     }
@@ -1857,25 +1935,57 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     return mlir::LLVM::LoadOp::create(mb.b, loc(), mb.ptrTy, gepI8Const(engArg, hdrOff));
   };
 
-  const bool canHoistRawPtrs = mb.useLinuxX64FastIntrinsics() && plan.pureNoCallNoResize;
-  if (canHoistRawPtrs) {
+  const bool canHoistRawPtrs = canHoistRawPtrsEarly;
+  if (canHoistRawPtrs || canHoistScratchPtrs) {
     mlir::Value tc = mb.callRet("tsfg_rt_get_trap", mb.i32Ty, {engArg});
     requireGuardOrSlow(mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, tc, mb.cI32(0)));
   }
 
+  std::map<std::string, mlir::Value> checkedSymBaseU64;
   auto computeCtxReqLenU64 = [&](const ElidedViewCtx &c) -> mlir::Value {
-    mlir::Value lin = c.hasLinearAccess
+    mlir::Value res = c.hasLinearAccess
                           ? ((c.maxConstOffset > 0)
                                  ? mlir::arith::AddIOp::create(mb.b, loc(), boundU64, mb.cI64(c.maxConstOffset)).getResult()
                                  : boundU64)
                           : mb.cI64(0);
     if (c.staticReqLen > 0) {
       mlir::Value st = mb.cI64(c.staticReqLen);
-      if (!c.hasLinearAccess) return st;
-      auto gt = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ugt, st, lin);
-      return mlir::arith::SelectOp::create(mb.b, loc(), gt, st, lin).getResult();
+      if (!c.hasLinearAccess) {
+        res = st;
+      } else {
+        auto gt = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ugt, st, res);
+        res = mlir::arith::SelectOp::create(mb.b, loc(), gt, st, res).getResult();
+      }
     }
-    return lin;
+    if (!c.symBaseVar.empty() && c.symReqAdd > 0) {
+      mlir::Value baseU64;
+      auto it = checkedSymBaseU64.find(c.symBaseVar);
+      if (it != checkedSymBaseU64.end()) {
+        baseU64 = it->second;
+      } else {
+        const LocalSlot *bs = lookupLocal(c.symBaseVar);
+        if (!bs) {
+          requireGuardOrSlow(mb.cI1(false));
+          baseU64 = mb.cI64(0);
+        } else {
+          BoxedVal bv = loadSlot(*bs);
+          mlir::Value bTagOk = mlir::arith::OrIOp::create(
+              mb.b, loc(),
+              mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, bv.tag, mb.cI16(TAG_I32)),
+              mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, bv.tag, mb.cI16(TAG_U32)));
+          mlir::Value b32 = mb.payToI32(bv.pay);
+          mlir::Value bRangeOk = mlir::arith::CmpIOp::create(
+              mb.b, loc(), mlir::arith::CmpIPredicate::ult, b32, mb.cI32(1073741824));
+          requireGuardOrSlow(mlir::arith::AndIOp::create(mb.b, loc(), bTagOk, bRangeOk));
+          baseU64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, b32);
+        }
+        checkedSymBaseU64[c.symBaseVar] = baseU64;
+      }
+      mlir::Value symReq = mlir::arith::AddIOp::create(mb.b, loc(), baseU64, mb.cI64(c.symReqAdd));
+      auto gtS = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ugt, symReq, res);
+      res = mlir::arith::SelectOp::create(mb.b, loc(), gtS, symReq, res).getResult();
+    }
+    return res;
   };
 
   std::set<LexicalBindingId> hoistedBindingIds;
@@ -1886,9 +1996,9 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     mlir::Value reqLenU64 = computeCtxReqLenU64(ctx);
     uint32_t elemBytes = scalarElemByteWidth(ctx.elemType);
 
-    if (canHoistRawPtrs && elemBytes > 0 &&
-        ((ctx.kind == ElidedViewKind::ScratchSpan && ctx.kindCode >= 0) ||
-         (ctx.kind != ElidedViewKind::ScratchSpan && ctx.kindCode >= 1))) {
+    if (elemBytes > 0 &&
+        ((ctx.kind == ElidedViewKind::ScratchSpan && canHoistScratchPtrs && ctx.kindCode >= 0) ||
+         (ctx.kind != ElidedViewKind::ScratchSpan && canHoistRawPtrs && ctx.kindCode >= 1))) {
       BoxedVal vv = loadSlot(*vSlot);
       if (ctx.kind == ElidedViewKind::ScratchSpan) {
         mlir::Value spanH = vv.pay;
@@ -2075,7 +2185,7 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
       if (c.isWrittenInBody) anyHoistedWrite = true;
     }
   }
-  if (canHoistRawPtrs && anyHoistedWrite && hoistedCount >= 2) {
+  if ((canHoistRawPtrs || canHoistScratchPtrs) && anyHoistedWrite && hoistedCount >= 2) {
     for (size_t a = 0; a < allCtxs.size(); ++a) {
       if (!allCtxs[a].hoistedDataPtr) continue;
       uint32_t ebA = scalarElemByteWidth(allCtxs[a].elemType);

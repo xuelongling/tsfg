@@ -6,6 +6,7 @@
 #include "unified-hir.h"
 #include "unified-mlir-aot.h"
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -118,7 +119,16 @@ void optimizePreInlineRuntimeCalls(llvm::Module &llvmMod, bool coalesceFuel);
 bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm,
                                   const AotEmitOptions &opts,
                                   LoopSimdPipelineReport &report,
-                                  std::string &errorOut);
+                                  std::string &errorOut,
+                                  std::function<void(llvm::Module &)> postInlineExpandFn = {});
+
+// Build `tsfg.opt-goals.v1` structured optimization-obligation JSON from the optimized LLVM IR module.
+llvm::json::Value buildAotOptGoalsJson(const HirProgram &prog,
+                                       const AotEmitOptions &opts,
+                                       llvm::Module &llvmMod,
+                                       const LoopSimdPipelineReport &report,
+                                       llvm::StringRef fnSymPrefix,
+                                       llvm::StringRef staticPrefix);
 
 // Enforce strict IEEE-754 invariants across the entire LLVM IR module:
 // zero `llvm.fma` / `llvm.fmuladd` intrinsics, zero fast-math flags, and zero wasm relaxed-simd.

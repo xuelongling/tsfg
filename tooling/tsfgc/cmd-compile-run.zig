@@ -827,6 +827,19 @@ fn runRunCommandImpl(
     if (std.mem.endsWith(u8, abs_input, ".tbc")) {
         const bytes = try ju.readFileAlloc(allocator, io, abs_input, 8 * 1024 * 1024);
         defer allocator.free(bytes);
+        if (opts.emit_opt_goals) |gp| {
+            var vmod = rt.bytecode.verifyAndPredecode(allocator, bytes, null) catch return 2;
+            defer vmod.deinit();
+            const gjson = try rt.bytecode.predecode.emitVmOptGoalsJsonAlloc(allocator, &vmod);
+            defer allocator.free(gjson);
+            if (std.mem.eql(u8, gp, "-")) {
+                try ju.writeStdout(io, gjson);
+            } else {
+                const abs_gp = try ju.resolvePathAlloc(allocator, io, gp);
+                defer allocator.free(abs_gp);
+                try ju.writeFileBytes(io, abs_gp, gjson);
+            }
+        }
         const exec = try executeBytecodeInProcessWithPgo(
             allocator,
             io,
@@ -883,7 +896,7 @@ fn runRunCommandImpl(
 
     const t_bc = std.Io.Timestamp.now(io, .awake);
     var core_out = try bridge.compileHir(fe_res.hir_payload, fe_res.is_binary_hir, .{
-        .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA,
+        .emit_flags = core_mod.EmitFlags.BYTECODE | core_mod.EmitFlags.TMETA | core_mod.EmitFlags.RELEASE_O2,
         .bytecode_version = 3,
     });
     defer core_out.deinit();
@@ -895,6 +908,19 @@ fn runRunCommandImpl(
         return 2;
     }
 
+    if (opts.emit_opt_goals) |gp| {
+        var vmod = rt.bytecode.verifyAndPredecode(allocator, core_out.bytecode, null) catch return 2;
+        defer vmod.deinit();
+        const gjson = try rt.bytecode.predecode.emitVmOptGoalsJsonAlloc(allocator, &vmod);
+        defer allocator.free(gjson);
+        if (std.mem.eql(u8, gp, "-")) {
+            try ju.writeStdout(io, gjson);
+        } else {
+            const abs_gp = try ju.resolvePathAlloc(allocator, io, gp);
+            defer allocator.free(abs_gp);
+            try ju.writeFileBytes(io, abs_gp, gjson);
+        }
+    }
     var meta = try parseTmetaExports(allocator, core_out.tmeta, opts.entry);
     defer meta.deinit();
 

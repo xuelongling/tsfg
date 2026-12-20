@@ -171,6 +171,7 @@ pub const PredecodedFunction = struct {
     entry_tags: []const bc.ValTag = &.{},
     /// Bitset of registers statically proven single-tag scalar and never read before write.
     is_static_scalar: RefBitSet = RefBitSet.empty,
+    call_window_overlap_regs: RefBitSet = RefBitSet.empty,
     /// Bitset of registers that may be read before being written along any reachable path from PC 0.
     uninit_scalar_mask: RefBitSet = RefBitSet.empty,
     /// True iff `uninit_scalar_mask` has at least one bit set.
@@ -570,6 +571,7 @@ pub fn buildPredecodedFunctionFull(
         .is_pure_scalar_frame = ref_info.is_pure_scalar_frame,
         .entry_tags = reg_types.entry_tags,
         .is_static_scalar = reg_types.is_static_scalar,
+        .call_window_overlap_regs = reg_types.call_window_overlap_regs,
         .uninit_scalar_mask = reg_types.uninit_scalar_mask,
         .has_uninit_scalars = reg_types.has_uninit_scalars,
         .has_uninit_nonparam_scalars = reg_types.has_uninit_nonparam_scalars,
@@ -1011,6 +1013,354 @@ pub fn isRegDeadAfter(
         }
     }
     return true;
+}
+
+
+/// Classify whether a predecoded fused opcode is handled inline in `dispatch-fast.zig`
+/// without unconditionally dropping to `STATE_SLOW_OP` or untyped `*_dyn` slow-path tags.
+fn classifyVmOptGoalOpcode(op_byte: u8) enum { fast_inline, untyped_dyn, cold_fallback } {
+    const Op = bc.Op;
+    const regtypes_mod = @import("predecode-regtypes.zig");
+    return switch (op_byte) {
+        regtypes_mod.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS,
+        regtypes_mod.OP_SUPER_ARITH2_SS,
+        regtypes_mod.OP_CONST_I32_SS,
+        regtypes_mod.OP_CONST_U32_SS,
+        regtypes_mod.OP_CONST_BOOL_SS,
+        regtypes_mod.OP_CONST_F32_SS,
+        regtypes_mod.OP_CONST_F64_SS,
+        regtypes_mod.OP_MOV_SS,
+        regtypes_mod.OP_ADD_I32_SS,
+        regtypes_mod.OP_SUB_I32_SS,
+        regtypes_mod.OP_MUL_I32_SS,
+        regtypes_mod.OP_NEG_I32_SS,
+        regtypes_mod.OP_LT_I32_SS,
+        regtypes_mod.OP_LE_I32_SS,
+        regtypes_mod.OP_GT_I32_SS,
+        regtypes_mod.OP_GE_I32_SS,
+        regtypes_mod.OP_ADD_F32_SS,
+        regtypes_mod.OP_SUB_F32_SS,
+        regtypes_mod.OP_MUL_F32_SS,
+        regtypes_mod.OP_DIV_F32_SS,
+        regtypes_mod.OP_ADD_F64_SS,
+        regtypes_mod.OP_SUB_F64_SS,
+        regtypes_mod.OP_MUL_F64_SS,
+        regtypes_mod.OP_DIV_F64_SS,
+        regtypes_mod.OP_NEG_F64_SS,
+        regtypes_mod.OP_LT_F64_SS,
+        regtypes_mod.OP_LE_F64_SS,
+        regtypes_mod.OP_GT_F64_SS,
+        regtypes_mod.OP_GE_F64_SS,
+        regtypes_mod.OP_BOOL_NOT_SS,
+        regtypes_mod.OP_BIT_AND_I32_SS,
+        regtypes_mod.OP_BIT_OR_I32_SS,
+        regtypes_mod.OP_BIT_XOR_I32_SS,
+        regtypes_mod.OP_SHL_I32_SS,
+        regtypes_mod.OP_SHR_I32_SS,
+        regtypes_mod.OP_USHR_I32_SS,
+        regtypes_mod.OP_SUPER_ADD_I32_IMM_SS,
+        regtypes_mod.OP_SUPER_SUB_MUL_I32_IMM_SS,
+        regtypes_mod.OP_SUPER_LOCAL_ARITH_MOV_SS,
+        regtypes_mod.OP_SUPER_FOR_INC_LT_BACKEDGE_SS,
+        regtypes_mod.OP_MACRO_ARITH_I32_SS,
+        => .fast_inline,
+        @intFromEnum(Op.add_dyn),
+        @intFromEnum(Op.sub_dyn),
+        @intFromEnum(Op.mul_dyn),
+        @intFromEnum(Op.div_dyn),
+        @intFromEnum(Op.rem_dyn),
+        @intFromEnum(Op.lt_dyn),
+        @intFromEnum(Op.le_dyn),
+        @intFromEnum(Op.gt_dyn),
+        @intFromEnum(Op.ge_dyn),
+        => .untyped_dyn,
+        @intFromEnum(Op.nop),
+        @intFromEnum(Op.fuel),
+        @intFromEnum(Op.const_i32),
+        @intFromEnum(Op.const_u32),
+        @intFromEnum(Op.const_bool),
+        @intFromEnum(Op.const_undef),
+        @intFromEnum(Op.const_null),
+        @intFromEnum(Op.const_f32),
+        @intFromEnum(Op.const_f64),
+        @intFromEnum(Op.mov),
+        @intFromEnum(Op.assert_non_null),
+        @intFromEnum(Op.add_i32),
+        @intFromEnum(Op.sub_i32),
+        @intFromEnum(Op.mul_i32),
+        @intFromEnum(Op.div_i32),
+        @intFromEnum(Op.rem_i32),
+        @intFromEnum(Op.div_u32),
+        @intFromEnum(Op.rem_u32),
+        @intFromEnum(Op.neg_i32),
+        @intFromEnum(Op.lt_i32),
+        @intFromEnum(Op.le_i32),
+        @intFromEnum(Op.gt_i32),
+        @intFromEnum(Op.ge_i32),
+        @intFromEnum(Op.lt_u32),
+        @intFromEnum(Op.le_u32),
+        @intFromEnum(Op.gt_u32),
+        @intFromEnum(Op.ge_u32),
+        @intFromEnum(Op.bit_and),
+        @intFromEnum(Op.bit_or),
+        @intFromEnum(Op.bit_xor),
+        @intFromEnum(Op.bit_not),
+        @intFromEnum(Op.shl_i32),
+        @intFromEnum(Op.shr_i32),
+        @intFromEnum(Op.ushr_i32),
+        @intFromEnum(Op.int_wrap),
+        @intFromEnum(Op.conv_scalar),
+        @intFromEnum(Op.f32_round),
+        @intFromEnum(Op.math_binary),
+        @intFromEnum(Op.math_unary),
+        @intFromEnum(Op.neg_f32),
+        @intFromEnum(Op.add_f32),
+        @intFromEnum(Op.sub_f32),
+        @intFromEnum(Op.mul_f32),
+        @intFromEnum(Op.div_f32),
+        @intFromEnum(Op.lt_f32),
+        @intFromEnum(Op.le_f32),
+        @intFromEnum(Op.gt_f32),
+        @intFromEnum(Op.ge_f32),
+        @intFromEnum(Op.add_f64),
+        @intFromEnum(Op.sub_f64),
+        @intFromEnum(Op.mul_f64),
+        @intFromEnum(Op.div_f64),
+        @intFromEnum(Op.neg_f64),
+        @intFromEnum(Op.lt_f64),
+        @intFromEnum(Op.le_f64),
+        @intFromEnum(Op.gt_f64),
+        @intFromEnum(Op.ge_f64),
+        @intFromEnum(Op.bool_not),
+        @intFromEnum(Op.strict_eq),
+        @intFromEnum(Op.br),
+        @intFromEnum(Op.cond_br),
+        @intFromEnum(Op.ret),
+        @intFromEnum(Op.field_get),
+        @intFromEnum(Op.field_set),
+        @intFromEnum(Op.new_obj),
+        @intFromEnum(Op.array_new),
+        @intFromEnum(Op.mark_uninit),
+        @intFromEnum(Op.mark_init),
+        @intFromEnum(Op.check_init),
+        @intFromEnum(Op.get_type_id),
+        @intFromEnum(Op.instanceof_op),
+        @intFromEnum(Op.array_len),
+        @intFromEnum(Op.array_get),
+        @intFromEnum(Op.array_set),
+        @intFromEnum(Op.array_push),
+        @intFromEnum(Op.array_pop),
+        @intFromEnum(Op.span_set),
+        @intFromEnum(Op.scratch_mark),
+        @intFromEnum(Op.scratch_rewind),
+        @intFromEnum(Op.scratch_alloc_span),
+        @intFromEnum(Op.scratch_span_len),
+        @intFromEnum(Op.scratch_span_get),
+        @intFromEnum(Op.scratch_span_set),
+        @intFromEnum(Op.vec_op),
+        @intFromEnum(Op.vec_field_get),
+        @intFromEnum(Op.byte_op),
+        @intFromEnum(Op.str_len),
+        @intFromEnum(Op.str_char_code_at),
+        @intFromEnum(Op.str_view),
+        @intFromEnum(Op.str_view_len),
+        @intFromEnum(Op.str_view_byte_at),
+        @intFromEnum(Op.env_get),
+        @intFromEnum(Op.env_set),
+        @intFromEnum(Op.map_get),
+        @intFromEnum(Op.map_has),
+        @intFromEnum(Op.map_size),
+        @intFromEnum(Op.set_has),
+        @intFromEnum(Op.set_size),
+        @intFromEnum(Op.super_span_get_const),
+        @intFromEnum(Op.super_span_get_add),
+        @intFromEnum(Op.super_field_get_ic_arith),
+        @intFromEnum(Op.super_field_inc_ic),
+        @intFromEnum(Op.global_get),
+        @intFromEnum(Op.global_set),
+        @intFromEnum(Op.call_direct),
+        @intFromEnum(Op.call_method),
+        @intFromEnum(Op.call_hot),
+        @intFromEnum(Op.call_vtable),
+        @intFromEnum(Op.call_indirect),
+        @intFromEnum(Op.throw_exc),
+        @intFromEnum(Op.catch_take),
+        @intFromEnum(Op.super_add_i32_imm),
+        @intFromEnum(Op.super_inc_local_i32),
+        @intFromEnum(Op.super_sub_mul_i32_imm),
+        @intFromEnum(Op.super_local_arith_mov),
+        @intFromEnum(Op.super_arith2),
+        @intFromEnum(Op.super_br_if_lt_i32),
+        @intFromEnum(Op.super_br_if_eq_imm),
+        @intFromEnum(Op.super_br_if_cmp_i32),
+        @intFromEnum(Op.super_fuel_br_if_cmp),
+        @intFromEnum(Op.super_for_inc_imm_backedge),
+        @intFromEnum(Op.super_for_inc_lt_backedge),
+        @intFromEnum(Op.guard_fn_id),
+        @intFromEnum(Op.guard_shape),
+        @intFromEnum(Op.macro_arith_i32),
+        @intFromEnum(Op.macro_arith_f32),
+        @intFromEnum(Op.macro_arith_f64),
+        @intFromEnum(Op.macro_vec_math),
+        @intFromEnum(Op.macro_field_ic),
+        @intFromEnum(Op.macro_array_span),
+        @intFromEnum(Op.macro_branch_loop),
+        @intFromEnum(Op.unreachable_trap),
+        @intFromEnum(Op.ecs_chunk_len),
+        @intFromEnum(Op.vcol_add_f32),
+        @intFromEnum(Op.vcol_sub_f32),
+        @intFromEnum(Op.vcol_mul_f32),
+        @intFromEnum(Op.vcol_div_f32),
+        @intFromEnum(Op.vcol_mul_add_f32),
+        @intFromEnum(Op.vcol_scale_add_f32),
+        @intFromEnum(Op.vcol_add_i32),
+        @intFromEnum(Op.vcol_sub_i32),
+        @intFromEnum(Op.vcol_mul_i32),
+        @intFromEnum(Op.vcol_div_i32),
+        @intFromEnum(Op.vcol_add_f64),
+        => .fast_inline,
+        else => .cold_fallback,
+    };
+}
+
+fn appendOptGoalJsonEscaped(out: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, s: []const u8) !void {
+    try out.append(allocator, '"');
+    for (s) |ch| {
+        switch (ch) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            else => try out.append(allocator, ch),
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+/// Emit `tsfg.opt-goals.v1` structured JSON optimization-obligation diagnostics for a predecoded VM module.
+pub fn emitVmOptGoalsJsonAlloc(allocator: std.mem.Allocator, mod: *const bc.VerifiedModule) ![]u8 {
+    const Op = bc.Op;
+    var total_cold_fallback: usize = 0;
+    var total_poly_regs: usize = 0;
+    var total_dyn_array: usize = 0;
+
+    var fn_entries: std.ArrayListUnmanaged(u8) = .empty;
+    defer fn_entries.deinit(allocator);
+    var emitted_fns: usize = 0;
+
+    for (mod.functions, 0..) |*f, f_idx| {
+        var cold_cnt: usize = 0;
+        var dyn_op_cnt: usize = 0;
+        var arr_op_cnt: usize = 0;
+        var first_cold_name: []const u8 = "";
+
+        for (f.predecoded.fused_stream) |ins| {
+            switch (classifyVmOptGoalOpcode(ins.op)) {
+                .fast_inline => {},
+                .untyped_dyn => {
+                    cold_cnt += 1;
+                    dyn_op_cnt += 1;
+                    if (first_cold_name.len == 0) {
+                        first_cold_name = @tagName(@as(Op, @enumFromInt(ins.op)));
+                    }
+                },
+                .cold_fallback => {
+                    cold_cnt += 1;
+                    if (first_cold_name.len == 0) {
+                        first_cold_name = std.enums.tagName(Op, @as(Op, @enumFromInt(ins.op))) orelse "unknown_op";
+                    }
+                },
+            }
+            if (ins.op == @intFromEnum(Op.array_get) or ins.op == @intFromEnum(Op.array_set) or
+                ins.op == @intFromEnum(Op.super_span_get_const) or ins.op == @intFromEnum(Op.super_span_get_add))
+            {
+                arr_op_cnt += 1;
+            }
+        }
+
+        var poly_cnt: usize = 0;
+        const reg_lim: usize = f.reg_count;
+        const param_lim: usize = f.param_count;
+        var reg_written_scalar = [_]bool{false} ** bc.MAX_REGS;
+        for (f.unfused_ops) |uins| {
+            const u_op: Op = @enumFromInt(uins.op);
+            switch (u_op) {
+                .const_i32, .const_u32, .const_bool, .const_f32, .const_f64, .const_i64, .const_u64,
+                .add_i32, .sub_i32, .mul_i32, .div_i32, .rem_i32, .neg_i32,
+                .add_f32, .sub_f32, .mul_f32, .div_f32, .neg_f32,
+                .add_f64, .sub_f64, .mul_f64, .div_f64, .neg_f64,
+                .lt_i32, .le_i32, .gt_i32, .ge_i32, .lt_f64, .le_f64, .gt_f64, .ge_f64,
+                .add_dyn, .sub_dyn, .mul_dyn, .div_dyn,
+                => {
+                    if (uins.dst < bc.MAX_REGS) reg_written_scalar[uins.dst] = true;
+                },
+                else => {},
+            }
+        }
+        for (param_lim..@min(reg_lim, bc.MAX_REGS)) |r_usize| {
+            const r: u16 = @intCast(r_usize);
+            if (!reg_written_scalar[r_usize]) continue;
+            if (!f.predecoded.is_static_scalar.isSet(r) and !f.predecoded.call_window_overlap_regs.isSet(r)) {
+                poly_cnt += 1;
+            }
+        }
+
+        if (cold_cnt == 0 and poly_cnt == 0 and arr_op_cnt == 0) continue;
+        total_cold_fallback += cold_cnt;
+        total_poly_regs += poly_cnt;
+        total_dyn_array += arr_op_cnt;
+
+        if (emitted_fns > 0) try fn_entries.append(allocator, ',');
+        emitted_fns += 1;
+
+        var name_buf: [64]u8 = undefined;
+        const fn_name = if (f.name.len > 0) f.name else try std.fmt.bufPrint(&name_buf, "fn#{d}", .{f_idx});
+        try fn_entries.print(allocator, "{{\"fnIdx\":{d},\"name\":", .{f_idx});
+        try appendOptGoalJsonEscaped(&fn_entries, allocator, fn_name);
+        try fn_entries.appendSlice(allocator, ",\"tier\":\"vm\",\"obligations\":[");
+        var ob_emitted: usize = 0;
+        if (cold_cnt > 0) {
+            if (ob_emitted > 0) try fn_entries.append(allocator, ',');
+            ob_emitted += 1;
+            try fn_entries.print(
+                allocator,
+                "{{\"kind\":\"VM_COLD_DISPATCH_FALLBACK\",\"count\":{d},\"detail\":\"{d} slow/dyn ops (first: {s}, untypedDyn={d})\"}}",
+                .{ cold_cnt, cold_cnt, first_cold_name, dyn_op_cnt },
+            );
+        }
+        if (poly_cnt > 0) {
+            if (ob_emitted > 0) try fn_entries.append(allocator, ',');
+            ob_emitted += 1;
+            try fn_entries.print(
+                allocator,
+                "{{\"kind\":\"VM_POLYMORPHIC_REG_WEB\",\"count\":{d},\"detail\":\"{d} non-param scalar-written registers remained dynamic/uninit\"}}",
+                .{ poly_cnt, poly_cnt },
+            );
+        }
+        if (arr_op_cnt > 0) {
+            if (ob_emitted > 0) try fn_entries.append(allocator, ',');
+            ob_emitted += 1;
+            try fn_entries.print(
+                allocator,
+                "{{\"kind\":\"DYNAMIC_ARRAY_KIND_SWITCH\",\"count\":{d},\"detail\":\"{d} runtime GcArray element dispatch ops in fused stream\"}}",
+                .{ arr_op_cnt, arr_op_cnt },
+            );
+        }
+        try fn_entries.appendSlice(allocator, "]}");
+    }
+
+    const total_unmet = total_cold_fallback + total_poly_regs + total_dyn_array;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.print(
+        allocator,
+        "{{\"schemaVersion\":\"tsfg.opt-goals.v1\",\"tier\":\"vm\",\"summary\":{{\"totalUnmetObligations\":{d},\"byKind\":{{\"VM_COLD_DISPATCH_FALLBACK\":{d},\"VM_POLYMORPHIC_REG_WEB\":{d},\"NESTED_SHADOW_FRAME\":0,\"UNCOALESCED_LOOP_FUEL\":0,\"DYNAMIC_ARRAY_KIND_SWITCH\":{d},\"BOXED_CALL_FALLBACK\":0,\"STRICT_NAN_SANITIZE_IN_LOOP\":0}}}},\"functions\":[",
+        .{ total_unmet, total_cold_fallback, total_poly_regs, total_dyn_array },
+    );
+    try out.appendSlice(allocator, fn_entries.items);
+    try out.appendSlice(allocator, "]}\n");
+    return out.toOwnedSlice(allocator);
 }
 
 /// Sound proof that `reg` is dead along all reachable paths from BOTH `pc_a` and `pc_b`.
