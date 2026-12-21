@@ -1,15 +1,7 @@
 // SPDX-License-Identifier: MIT
-//! Predecode-Time SSA Def-Use Web Splitting, Static Register Type Inference,
-//! ScratchSpan Element Tag Propagation, Call-Site Vtable IC Indexing,
-//! Call-Window Overlap Analysis, and Specialized Static-Scalar Opcode Rewriting.
-//!
-//! Computes a sound per-register static scalar `ValTag` (`entry_tags` + `is_static_scalar`)
-//! via fixed-point tag lattice propagation plus a CFG basic-block forward definite-assignment
-//! pass (`may_be_uninit`), proving that any slot in `is_static_scalar`:
-//!   1. Never holds a managed GC reference (`!may_hold_ref.isSet(r)` and unreachable from
-//!      `call_*` or parameter `.mov`/`.assert_non_null` dynamic promotion);
-//!   2. Only ever receives a single deterministic scalar `ValTag`;
-//!   3. Is NEVER read before being written on any reachable path from PC 0 (including handlers).
+//! Predecode-Time SSA Def-Use Web Splitting, Dead-Initializer Elimination, Static Register Type
+//! Inference, ScratchSpan Element Tag Propagation, Per-Site Vtable & ArrayKind IC Indexing,
+//! Call-Window Overlap Analysis, and Specialized Static-Scalar Opcode Rewriting (VM-4B / VM-4C).
 
 const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
@@ -24,10 +16,11 @@ const RefBitSet = predecode.RefBitSet;
 const PredecodedInst = predecode.PredecodedInst;
 const ArithKind = super_mod.ArithKind;
 
-// Internal Specialized Static-Scalar Opcodes (fused_stream only; NEVER serialized on disk).
+// Internal Specialized Static-Scalar & Monomorphic-IC Opcodes (fused/inst8 stream only; NEVER on disk).
 pub const OP_SUPER_FOR_INC_IMM_BACKEDGE_SS: u8 = 8;
 pub const CONV_EXTRA_STATIC_I32_TO_U32: u32 = 2;
 pub const OP_SUPER_ARITH2_SS: u8 = 197;
+pub const OP_SUPER_FOR_INC1_LT_I32_SS: u8 = 199;
 pub const OP_CONST_I32_SS: u8 = 213;
 pub const OP_CONST_U32_SS: u8 = 214;
 pub const OP_CONST_BOOL_SS: u8 = 215;
@@ -67,6 +60,10 @@ pub const OP_SUPER_SUB_MUL_I32_IMM_SS: u8 = 248;
 pub const OP_SUPER_LOCAL_ARITH_MOV_SS: u8 = 249;
 pub const OP_SUPER_FOR_INC_LT_BACKEDGE_SS: u8 = 250;
 pub const OP_MACRO_ARITH_I32_SS: u8 = 251;
+pub const OP_ARRAY_GET_IC: u8 = 252;
+pub const OP_ARRAY_SET_IC: u8 = 253;
+pub const OP_SUPER_SPAN_GET_CONST_IC: u8 = 254;
+pub const OP_SUPER_SPAN_GET_ADD_IC: u8 = 255;
 
 /// Flag in `PredecodedInst.extra` for `call_direct` / `call_method` when zero-copy window overlap is proven safe.
 pub const CALL_FLAG_OVERLAP_OK: u32 = 1;
@@ -94,6 +91,7 @@ pub const StaticRegTypeInfo = struct {
     has_uninit_scalars: bool = false,
     static_scalar_count: u16 = 0,
     vtable_ic_count: u32 = 0,
+    array_ic_count: u32 = 0,
 };
 
 const RegState = union(enum) {
@@ -134,10 +132,6 @@ inline fn scratchElemValTag(elem_kind: u16) ?ValTag {
     };
 }
 
-/// Infer uniform element `ValTag` for local `ScratchSpan<T>` / `ReadScratchSpan<T>` registers.
-/// Because `scratch_span_get` unconditionally traps (`r01-t-invalid-handle`) without writing `dst`
-/// whenever `tags[ins.a] != .scratch_span`, only instructions capable of producing or forwarding a
-/// `.scratch_span` value can contribute to a non-trapping `scratch_span_get` result.
 fn inferScratchSpanElemTags(unfused: []const bc.DecodedOp, param_count: u16) [bc.MAX_REGS]?ValTag {
     const SpanSt = enum(u8) { unassigned, uniform, conflict };
     var st: [bc.MAX_REGS]SpanSt = [_]SpanSt{.unassigned} ** bc.MAX_REGS;
@@ -166,7 +160,6 @@ fn inferScratchSpanElemTags(unfused: []const bc.DecodedOp, param_count: u16) [bc
                     st[ins.dst] = .conflict;
                 }
             },
-            // Dynamic container/call/exception ops that could carry an arbitrary `.scratch_span` handle:
             .call_direct,
             .call_indirect,
             .call_method,
@@ -184,6 +177,8 @@ fn inferScratchSpanElemTags(unfused: []const bc.DecodedOp, param_count: u16) [bc
             => if (ins.dst < bc.MAX_REGS) {
                 st[ins.dst] = .conflict;
             },
+            // Note: `.byte_op` and `.macro_soa_ecs` never encode register indices in RegC/RegD
+            // (`.byte_op` uses only `ins.a`/`ins.b`; `.macro_soa_ecs` packs sub-op & field slots).
             else => {},
         }
     }
@@ -313,104 +308,6 @@ fn fixedScalarWriteTag(ins: bc.DecodedOp) ?ValTag {
     };
 }
 
-inline fn pinRange(mask: *RefBitSet, start: u16, count: u16) void {
-    const end = @min(@as(usize, start) + @as(usize, count), bc.MAX_REGS);
-    for (start..end) |r| mask.set(r);
-}
-
-inline fn pinSlot(mask: *RefBitSet, r: u16) void {
-    if (r < bc.MAX_REGS) mask.set(r);
-}
-
-/// Mark registers that participate in contiguous range operands or packed immediate register encodings
-/// so Def-Use Web Splitting only renames standard explicit register fields (`dst`, `a`, `b`).
-fn computePinnedSplitRegs(unfused: []const bc.DecodedOp, param_count: u16, ref_mask: *const RefBitSet) RefBitSet {
-    var pinned = ref_mask.*;
-    pinRange(&pinned, 0, param_count);
-    for (unfused) |ins| {
-        const op_e: Op = @enumFromInt(ins.op);
-        switch (op_e) {
-            .array_new, .call_direct, .call_method, .call_hot, .call_vtable, .call_host, .vec_op, .scratch_write => pinRange(&pinned, ins.a, ins.b),
-            .call_indirect => pinRange(&pinned, ins.a, ins.b +| 1),
-            .new_obj_dyn => if (ins.imm32 >= 0) pinSlot(&pinned, @intCast(ins.imm32)),
-            .span_new, .span_mut_new, .str_slice => {
-                pinSlot(&pinned, ins.a);
-                pinSlot(&pinned, ins.b);
-                if (ins.imm32 >= 0) pinSlot(&pinned, @intCast(ins.imm32));
-            },
-            .byte_op,
-            .vcol_add_f32,
-            .vcol_sub_f32,
-            .vcol_mul_f32,
-            .vcol_div_f32,
-            .vcol_mul_add_f32,
-            .vcol_scale_add_f32,
-            .vcol_add_i32,
-            .vcol_sub_i32,
-            .vcol_mul_i32,
-            .vcol_div_i32,
-            .vcol_add_f64,
-            .macro_soa_ecs,
-            .macro_field_ic,
-            .macro_array_span,
-            => {
-                pinSlot(&pinned, ins.dst);
-                pinSlot(&pinned, ins.a);
-                pinSlot(&pinned, ins.b);
-                pinSlot(&pinned, bc.unpackMacroRegC(ins.imm32));
-                pinSlot(&pinned, bc.unpackMacroRegD(ins.imm32));
-            },
-            .macro_vec_math => switch (@as(bc.MacroVecMath, @enumFromInt(bc.unpackMacroSub(ins.imm32)))) {
-                .vec2_dot_regs, .vec2_dist_sq_regs => {
-                    pinRange(&pinned, ins.a, 2);
-                    pinRange(&pinned, ins.b, 2);
-                },
-                .vec3_dot_regs, .vec3_dist_sq_regs => {
-                    pinRange(&pinned, ins.a, 3);
-                    pinRange(&pinned, ins.b, 3);
-                },
-                .vec2_madd_regs => {
-                    pinRange(&pinned, ins.dst, 2);
-                    pinRange(&pinned, ins.a, 2);
-                    pinRange(&pinned, ins.b, 2);
-                    pinSlot(&pinned, bc.unpackMacroRegC(ins.imm32));
-                },
-                .vec3_madd_regs => {
-                    pinRange(&pinned, ins.dst, 3);
-                    pinRange(&pinned, ins.a, 3);
-                    pinRange(&pinned, ins.b, 3);
-                    pinSlot(&pinned, bc.unpackMacroRegC(ins.imm32));
-                },
-                .vec2_val_dot => {},
-                .vec2_val_madd => pinSlot(&pinned, bc.unpackMacroRegC(ins.imm32)),
-            },
-            .macro_branch_loop => {
-                if (@as(bc.MacroBranchLoop, @enumFromInt(bc.unpackMacroSub(ins.imm32))) == .fuel_inc_lt_br_i32) {
-                    pinSlot(&pinned, ins.a);
-                }
-            },
-            .macro_arith_i32 => switch (@as(bc.MacroArithI32, @enumFromInt(bc.unpackMacroSub(ins.imm32)))) {
-                .madd_i32, .msub_i32, .shl_add_i32, .clamp_i32 => pinSlot(&pinned, bc.unpackMacroRegC(ins.imm32)),
-                else => {},
-            },
-            .macro_arith_f32 => switch (@as(bc.MacroArithF32, @enumFromInt(bc.unpackMacroSub(ins.imm32)))) {
-                .madd_f32, .msub_f32, .nmadd_f32, .lerp_f32, .clamp_f32, .clamp_lerp_f32 => pinSlot(&pinned, bc.unpackMacroRegC(ins.imm32)),
-                .step_damp_f32 => {
-                    pinSlot(&pinned, bc.unpackMacroRegC(ins.imm32));
-                    pinSlot(&pinned, bc.unpackMacroRegD(ins.imm32));
-                },
-                .square_add_f32 => {},
-            },
-            .macro_arith_f64 => switch (@as(bc.MacroArithF64, @enumFromInt(bc.unpackMacroSub(ins.imm32)))) {
-                .madd_f64, .msub_f64, .nmadd_f64, .lerp_f64, .clamp_f64, .madd_i64 => pinSlot(&pinned, bc.unpackMacroRegC(ins.imm32)),
-                else => {},
-            },
-            else => {},
-        }
-    }
-    return pinned;
-}
-
 fn renameReadOperandsOnUnpinned(ins: *bc.DecodedOp, old_r: u16, new_r: u16) void {
     const op_e: Op = @enumFromInt(ins.op);
     switch (op_e) {
@@ -519,10 +416,6 @@ fn enqueueNormalSuccs(
     }
 }
 
-/// Sound SSA Def-Use Web Splitting for polymorphic temporary scalar registers (`r >= param_count`).
-/// Separates disjoint live ranges that reuse the same bytecode scratch register for incompatible scalar
-/// types (e.g. `.f64` inside an inner loop vs `.i32`/`.bool` outside), unlocking 100% `_SS` specialization
-/// while preserving exact CFG + exception-handler semantics and minimal `reg_count` growth.
 fn isOpUsePinnedForReg(ins: bc.DecodedOp, r: u16) bool {
     const op_e: Op = @enumFromInt(ins.op);
     return switch (op_e) {
@@ -601,6 +494,269 @@ fn isOpDefPinnedForReg(ins: bc.DecodedOp, r: u16) bool {
     };
 }
 
+/// Sound SSA Def-Use Web Splitting & Dead-Initializer Elimination (`r >= param_count`).
+///   1. Replaces proven-dead `const_undef` / `const_null` initializers (zero reachable reads on any
+///      normal or exception-handler path) with `Op.nop` (preserving exact PC & physical budget!).
+///   2. Splits disjoint scalar webs AND vacates unpinned dynamic/call-result webs off registers that
+///      also host pinned static-scalar webs (e.g. `const_i32` call arguments), keeping `reg_count <= 255`
+///      whenever the input function fits in `Inst8` (`reg_count <= 255`).
+/// Soundly compact unused high virtual registers (`>= @max(param_count, 64)`) so functions
+/// with sparse compiler SSA temporaries (such as `HavlakLoopFinder#findLoops` with 270 slots,
+/// 61 unused) fit cleanly into the 8-byte `Inst8` (`<= 255` registers) fast dispatch stream.
+/// Leaves `0 .. @max(param_count, 64) - 1` untouched so `param_count` and 64-bit `ref_reg_mask`
+/// remain bit-exact, and marks entire contiguous register spans (`call_*`, `array_new`, `vec_op`,
+/// `scratch_write`, `macro_vec_math`) as used so span adjacency is preserved monotonically.
+fn compactUnusedHighRegs(unfused: []bc.DecodedOp, param_count: u16, reg_count: *u16) void {
+    const rcnt: usize = reg_count.*;
+    if (rcnt <= 255 or rcnt > bc.MAX_REGS) return;
+    var floor: usize = @max(@as(usize, param_count), 64);
+
+    // Ensure any 8-bit packed RegC/RegD inside `macro_*` imm32 stays below `floor` so imm32 bits remain valid.
+    for (unfused) |ins| {
+        const op_e: Op = @enumFromInt(ins.op);
+        switch (op_e) {
+            .macro_arith_i32 => {
+                const sub: bc.MacroArithI32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                switch (sub) {
+                    .madd_i32, .msub_i32, .shl_add_i32, .clamp_i32 => floor = @max(floor, @as(usize, bc.unpackMacroRegC(ins.imm32)) + 1),
+                    else => {},
+                }
+            },
+            .macro_arith_f32 => {
+                const sub: bc.MacroArithF32 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                switch (sub) {
+                    .madd_f32, .msub_f32, .nmadd_f32, .lerp_f32, .clamp_f32, .clamp_lerp_f32 => floor = @max(floor, @as(usize, bc.unpackMacroRegC(ins.imm32)) + 1),
+                    .step_damp_f32 => {
+                        floor = @max(floor, @as(usize, bc.unpackMacroRegC(ins.imm32)) + 1);
+                        floor = @max(floor, @as(usize, bc.unpackMacroRegD(ins.imm32)) + 1);
+                    },
+                    .square_add_f32 => {},
+                }
+            },
+            .macro_arith_f64 => {
+                const sub: bc.MacroArithF64 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                switch (sub) {
+                    .madd_f64, .msub_f64, .nmadd_f64, .lerp_f64, .clamp_f64, .madd_i64 => floor = @max(floor, @as(usize, bc.unpackMacroRegC(ins.imm32)) + 1),
+                    .square_add_f64, .add_imm_i64 => {},
+                }
+            },
+            .macro_vec_math => {
+                const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                switch (sub) {
+                    .vec2_madd_regs, .vec3_madd_regs, .vec2_val_madd => floor = @max(floor, @as(usize, bc.unpackMacroRegC(ins.imm32)) + 1),
+                    else => {},
+                }
+            },
+            .macro_field_ic => {
+                const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                if (sub == .field_get2_madd_f32) floor = @max(floor, @as(usize, bc.unpackMacroRegD(ins.imm32)) + 1);
+            },
+            .macro_array_span => {
+                const sub: bc.MacroArraySpan = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                switch (sub) {
+                    .arr_get_add_i32, .arr_get_add_f32, .arr_get_add_f64, .arr_add_store_i32 => floor = @max(floor, @as(usize, bc.unpackMacroRegC(ins.imm32)) + 1),
+                    .arr_get_madd_f32, .arr_get_madd_i32 => {
+                        floor = @max(floor, @as(usize, bc.unpackMacroRegC(ins.imm32)) + 1);
+                        floor = @max(floor, @as(usize, bc.unpackMacroRegD(ins.imm32)) + 1);
+                    },
+                    else => {},
+                }
+            },
+            else => {},
+        }
+    }
+    if (floor >= rcnt) return;
+
+    var used = [_]bool{false} ** bc.MAX_REGS;
+    for (0..floor) |r| used[r] = true;
+
+    const markReg = struct {
+        inline fn f(u: *[bc.MAX_REGS]bool, r: u16, lim: usize) void {
+            if (r != 0xFFFF and r < lim) u[r] = true;
+        }
+        inline fn span(u: *[bc.MAX_REGS]bool, base: u16, cnt: usize, lim: usize) void {
+            if (base == 0xFFFF) return;
+            const end = @min(@as(usize, base) + cnt, lim);
+            if (base < end) {
+                for (@as(usize, base)..end) |k| u[k] = true;
+            }
+        }
+    };
+
+    for (unfused) |ins| {
+        const op_e: Op = @enumFromInt(ins.op);
+        switch (op_e) {
+            .nop, .gc_safepoint, .unreachable_trap, .fuel, .br => {},
+            .cond_br, .throw_exc, .span_release, .mark_uninit, .mark_init, .check_init, .console_log, .scratch_rewind, .byte_view_release, .global_set, .guard_shape => {
+                markReg.f(&used, ins.a, rcnt);
+            },
+            .ret => markReg.f(&used, ins.a, rcnt),
+            .const_i32, .const_u32, .const_f32, .const_bool, .const_undef, .const_null, .const_f64, .const_i64, .const_u64, .const_str, .catch_take, .map_new, .set_new, .scratch_mark, .new_obj, .global_get => {
+                markReg.f(&used, ins.dst, rcnt);
+            },
+            .new_obj_dyn => {
+                markReg.f(&used, ins.dst, rcnt);
+                if (ins.imm32 >= 0) markReg.f(&used, @intCast(ins.imm32), rcnt);
+            },
+            .str_slice, .span_new, .span_mut_new => {
+                markReg.f(&used, ins.dst, rcnt);
+                markReg.f(&used, ins.a, rcnt);
+                markReg.f(&used, ins.b, rcnt);
+                if (ins.imm32 >= 0) markReg.f(&used, @intCast(ins.imm32), rcnt);
+            },
+            .call_direct, .call_hot, .call_host, .call_vtable, .call_method, .array_new, .vec_op => {
+                markReg.f(&used, ins.dst, rcnt);
+                markReg.span(&used, ins.a, ins.b, rcnt);
+            },
+            .scratch_write => {
+                markReg.f(&used, ins.dst, rcnt);
+                markReg.span(&used, ins.a, 3, rcnt);
+            },
+            .call_indirect => {
+                markReg.f(&used, ins.dst, rcnt);
+                markReg.span(&used, ins.a, 1 + @as(usize, ins.b), rcnt);
+            },
+            .make_closure => {
+                markReg.f(&used, ins.dst, rcnt);
+                markReg.f(&used, ins.a, rcnt);
+            },
+            .env_new => {
+                markReg.f(&used, ins.dst, rcnt);
+                markReg.f(&used, ins.b, rcnt);
+            },
+            .set_add => {
+                markReg.f(&used, ins.a, rcnt);
+                markReg.f(&used, ins.b, rcnt);
+            },
+            .guard_fn_id => markReg.f(&used, ins.a, rcnt),
+            .macro_branch_loop => {
+                markReg.f(&used, ins.a, rcnt);
+                const sub: bc.MacroBranchLoop = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                if (sub != .br_if_lt_imm_i32) markReg.f(&used, ins.b, rcnt);
+            },
+            .macro_arith_f64 => {
+                markReg.f(&used, ins.dst, rcnt);
+                markReg.f(&used, ins.a, rcnt);
+                const sub: bc.MacroArithF64 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                if (sub != .add_imm_i64) markReg.f(&used, ins.b, rcnt);
+            },
+            .macro_vec_math => {
+                const sub: bc.MacroVecMath = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                switch (sub) {
+                    .vec2_dot_regs, .vec2_dist_sq_regs => { markReg.f(&used, ins.dst, rcnt); markReg.span(&used, ins.a, 2, rcnt); markReg.span(&used, ins.b, 2, rcnt); },
+                    .vec3_dot_regs, .vec3_dist_sq_regs => { markReg.f(&used, ins.dst, rcnt); markReg.span(&used, ins.a, 3, rcnt); markReg.span(&used, ins.b, 3, rcnt); },
+                    .vec2_madd_regs => { markReg.span(&used, ins.dst, 2, rcnt); markReg.span(&used, ins.a, 2, rcnt); markReg.span(&used, ins.b, 2, rcnt); },
+                    .vec3_madd_regs => { markReg.span(&used, ins.dst, 3, rcnt); markReg.span(&used, ins.a, 3, rcnt); markReg.span(&used, ins.b, 3, rcnt); },
+                    .vec2_val_dot, .vec2_val_madd => { markReg.f(&used, ins.dst, rcnt); markReg.f(&used, ins.a, rcnt); markReg.f(&used, ins.b, rcnt); },
+                }
+            },
+            .macro_field_ic => {
+                markReg.f(&used, ins.dst, rcnt);
+                markReg.f(&used, ins.a, rcnt);
+                const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                if (sub != .field_get2_add_i32 and sub != .field_get2_madd_f32) markReg.f(&used, ins.b, rcnt);
+            },
+            .vcol_add_f32, .vcol_sub_f32, .vcol_mul_f32, .vcol_div_f32, .vcol_mul_add_f32, .vcol_scale_add_f32, .vcol_add_i32, .vcol_sub_i32, .vcol_mul_i32, .vcol_div_i32, .vcol_add_f64 => {
+                markReg.f(&used, ins.a, rcnt);
+                markReg.f(&used, ins.b, rcnt);
+            },
+            .env_get, .env_set, .math_unary, .conv_scalar, .mov, .neg_i32, .bit_not, .neg_f64, .neg_f32, .neg_dyn, .bool_not, .narrow_i32, .assert_non_null, .clone_obj, .array_len, .get_type_id, .str_len, .f32_round, .int_wrap, .array_pop, .str_view, .str_to_string, .str_to_case, .str_view_len, .collection_entries, .f16_round, .typeof_op, .instanceof_op, .scratch_span_len, .map_size, .set_size, .scratch_alloc_span, .scratch_alloc_read_span, .vec_field_get, .byte_view_new, .ecs_chunk_len, .field_get, .field_set => {
+                markReg.f(&used, ins.dst, rcnt);
+                markReg.f(&used, ins.a, rcnt);
+            },
+            else => {
+                markReg.f(&used, ins.dst, rcnt);
+                markReg.f(&used, ins.a, rcnt);
+                markReg.f(&used, ins.b, rcnt);
+            },
+        }
+    }
+
+    var remap = [_]u16{0} ** bc.MAX_REGS;
+    var next_id: u16 = 0;
+    for (0..rcnt) |r| {
+        if (used[r]) {
+            remap[r] = next_id;
+            next_id += 1;
+        }
+    }
+    if (next_id == rcnt) return;
+
+    const mapOpt = struct {
+        inline fn f(m: *const [bc.MAX_REGS]u16, r: u16, lim: usize) u16 {
+            return if (r != 0xFFFF and r < lim) m[r] else r;
+        }
+    }.f;
+
+    for (unfused) |*ins| {
+        const op_e: Op = @enumFromInt(ins.op);
+        switch (op_e) {
+            .nop, .gc_safepoint, .unreachable_trap, .fuel, .br => {},
+            .cond_br, .throw_exc, .span_release, .mark_uninit, .mark_init, .check_init, .console_log, .scratch_rewind, .byte_view_release, .global_set, .guard_shape => {
+                ins.a = mapOpt(&remap, ins.a, rcnt);
+            },
+            .ret => ins.a = mapOpt(&remap, ins.a, rcnt),
+            .const_i32, .const_u32, .const_f32, .const_bool, .const_undef, .const_null, .const_f64, .const_i64, .const_u64, .const_str, .catch_take, .map_new, .set_new, .scratch_mark, .new_obj, .global_get => {
+                ins.dst = mapOpt(&remap, ins.dst, rcnt);
+            },
+            .new_obj_dyn => {
+                ins.dst = mapOpt(&remap, ins.dst, rcnt);
+                if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < rcnt) ins.imm32 = @intCast(remap[@intCast(ins.imm32)]);
+            },
+            .str_slice, .span_new, .span_mut_new => {
+                ins.dst = mapOpt(&remap, ins.dst, rcnt);
+                ins.a = mapOpt(&remap, ins.a, rcnt);
+                ins.b = mapOpt(&remap, ins.b, rcnt);
+                if (ins.imm32 >= 0 and @as(usize, @intCast(ins.imm32)) < rcnt) ins.imm32 = @intCast(remap[@intCast(ins.imm32)]);
+            },
+            .call_direct, .call_hot, .call_host, .call_vtable, .call_method, .array_new, .vec_op, .scratch_write, .call_indirect, .make_closure => {
+                ins.dst = mapOpt(&remap, ins.dst, rcnt);
+                ins.a = mapOpt(&remap, ins.a, rcnt);
+            },
+            .env_new => {
+                ins.dst = mapOpt(&remap, ins.dst, rcnt);
+                ins.b = mapOpt(&remap, ins.b, rcnt);
+            },
+            .set_add => {
+                ins.a = mapOpt(&remap, ins.a, rcnt);
+                ins.b = mapOpt(&remap, ins.b, rcnt);
+            },
+            .guard_fn_id => ins.a = mapOpt(&remap, ins.a, rcnt),
+            .macro_branch_loop => {
+                ins.a = mapOpt(&remap, ins.a, rcnt);
+                const sub: bc.MacroBranchLoop = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                if (sub != .br_if_lt_imm_i32) ins.b = mapOpt(&remap, ins.b, rcnt);
+            },
+            .macro_arith_f64 => {
+                ins.dst = mapOpt(&remap, ins.dst, rcnt);
+                ins.a = mapOpt(&remap, ins.a, rcnt);
+                const sub: bc.MacroArithF64 = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                if (sub != .add_imm_i64) ins.b = mapOpt(&remap, ins.b, rcnt);
+            },
+            .macro_field_ic => {
+                ins.dst = mapOpt(&remap, ins.dst, rcnt);
+                ins.a = mapOpt(&remap, ins.a, rcnt);
+                const sub: bc.MacroFieldIc = @enumFromInt(bc.unpackMacroSub(ins.imm32));
+                if (sub != .field_get2_add_i32 and sub != .field_get2_madd_f32) ins.b = mapOpt(&remap, ins.b, rcnt);
+            },
+            .vcol_add_f32, .vcol_sub_f32, .vcol_mul_f32, .vcol_div_f32, .vcol_mul_add_f32, .vcol_scale_add_f32, .vcol_add_i32, .vcol_sub_i32, .vcol_mul_i32, .vcol_div_i32, .vcol_add_f64 => {
+                ins.a = mapOpt(&remap, ins.a, rcnt);
+                ins.b = mapOpt(&remap, ins.b, rcnt);
+            },
+            .env_get, .env_set, .math_unary, .conv_scalar, .mov, .neg_i32, .bit_not, .neg_f64, .neg_f32, .neg_dyn, .bool_not, .narrow_i32, .assert_non_null, .clone_obj, .array_len, .get_type_id, .str_len, .f32_round, .int_wrap, .array_pop, .str_view, .str_to_string, .str_to_case, .str_view_len, .collection_entries, .f16_round, .typeof_op, .instanceof_op, .scratch_span_len, .map_size, .set_size, .scratch_alloc_span, .scratch_alloc_read_span, .vec_field_get, .byte_view_new, .ecs_chunk_len, .field_get, .field_set => {
+                ins.dst = mapOpt(&remap, ins.dst, rcnt);
+                ins.a = mapOpt(&remap, ins.a, rcnt);
+            },
+            else => {
+                ins.dst = mapOpt(&remap, ins.dst, rcnt);
+                ins.a = mapOpt(&remap, ins.a, rcnt);
+                ins.b = mapOpt(&remap, ins.b, rcnt);
+            },
+        }
+    }
+    reg_count.* = next_id;
+}
+
 pub fn splitPolymorphicScalarWebs(
     allocator: std.mem.Allocator,
     unfused: []bc.DecodedOp,
@@ -611,7 +767,20 @@ pub fn splitPolymorphicScalarWebs(
 ) bc.VerifyError!void {
     const n = unfused.len;
     if (n == 0 or n > 2048 or reg_count.* >= bc.MAX_REGS or param_count >= reg_count.*) return;
-    _ = &computePinnedSplitRegs;
+    if (reg_count.* > 255) compactUnusedHighRegs(unfused, param_count, reg_count);
+    const split_reg_cap: u16 = if (reg_count.* <= 255) 255 else bc.MAX_REGS;
+
+    // Step 0: Eliminate proven-dead `const_undef` / `const_null` stores on non-param registers
+    // so dead variable declaration initializers never pollute single-type scalar registers.
+    for (unfused, 0..) |*ins, pc| {
+        if ((ins.op == @intFromEnum(Op.const_undef) or ins.op == @intFromEnum(Op.const_null)) and
+            ins.dst >= param_count and ins.dst < reg_count.*)
+        {
+            if (try predecode.isRegDeadAfter(allocator, unfused, handlers, pc + 1, ins.dst)) {
+                ins.* = .{ .op = @intFromEnum(Op.nop), .dst = 0, .a = 0, .b = 0, .imm32 = 0, .aux = ins.aux };
+            }
+        }
+    }
 
     const visited = allocator.alloc(bool, n) catch return error.OutOfMemory;
     defer allocator.free(visited);
@@ -630,9 +799,9 @@ pub fn splitPolymorphicScalarWebs(
     defer use_first_def.deinit(allocator);
 
     var round: usize = 0;
-    while (round < 2) : (round += 1) {
+    while (round < 3) : (round += 1) {
         const cur_regs: usize = reg_count.*;
-        if (cur_regs >= bc.MAX_REGS or param_count >= cur_regs) break;
+        if (cur_regs >= split_reg_cap or param_count >= cur_regs) break;
 
         const ref_info = predecode.analyzeMayHoldRef(unfused, ref_reg_mask);
         const span_elem_tags = inferScratchSpanElemTags(unfused, param_count);
@@ -667,7 +836,6 @@ pub fn splitPolymorphicScalarWebs(
 
         var def_counts: [bc.MAX_REGS]u16 = [_]u16{0} ** bc.MAX_REGS;
         var has_static_def: [bc.MAX_REGS]bool = [_]bool{false} ** bc.MAX_REGS;
-        var joined_state: [bc.MAX_REGS]RegState = [_]RegState{.unassigned} ** bc.MAX_REGS;
 
         for (unfused) |ins| {
             const op_e: Op = @enumFromInt(ins.op);
@@ -678,23 +846,19 @@ pub fn splitPolymorphicScalarWebs(
             if (ins.dst >= cur_regs) continue;
             def_counts[ins.dst] +|= 1;
             if (op_e == .mov and ins.a == ins.dst) continue;
-            if (inferDefScalarTag(ins, ins.dst, &span_elem_tags, &prelim)) |t| {
+            if (inferDefScalarTag(ins, ins.dst, &span_elem_tags, &prelim) != null) {
                 has_static_def[ins.dst] = true;
-                joined_state[ins.dst] = joined_state[ins.dst].join(.{ .static_scalar = t });
-            } else {
-                joined_state[ins.dst] = .dynamic;
             }
         }
 
         var split_any_in_round = false;
         for (param_count..cur_regs) |r_idx| {
-            if (reg_count.* >= bc.MAX_REGS) break;
+            if (reg_count.* >= split_reg_cap) break;
             const r: u16 = @intCast(r_idx);
             const in_ref_mask = ref_info.mask.isSet(r);
             if (!has_static_def[r]) continue;
-            // Candidate if either: (a) >=2 defs with conflicting/dynamic joined_state, OR (b) static web trapped on a ref_reg_mask slot!
-            if (!(def_counts[r] >= 2 and joined_state[r] == .dynamic) and !(in_ref_mask and def_counts[r] >= 1)) continue;
             if (r < prelim.entry_tags.len and prelim.is_static_scalar.isSet(r)) continue;
+            if (def_counts[r] < 2 and !in_ref_mask) continue;
 
             def_pcs.clearRetainingCapacity();
             use_pcs.clearRetainingCapacity();
@@ -799,58 +963,95 @@ pub fn splitPolymorphicScalarWebs(
                     comp_state[root] = .dynamic;
                 }
             }
+            var entry_has_use = false;
             for (use_pcs.items, 0..) |u_pc, ui| {
                 const fd = use_first_def.items[ui];
-                if (fd == 0xFFFF) continue;
+                if (fd == 0xFFFF) {
+                    entry_has_use = true;
+                    continue;
+                }
                 const root = ufFind(parent.items, fd);
+                if (root == entry_root) entry_has_use = true;
                 if (isOpUsePinnedForReg(unfused[u_pc], r)) comp_pinned[root] = true;
             }
 
-            var must_vacate_r = in_ref_mask;
-            if (!must_vacate_r) {
-                for (use_first_def.items) |fd| {
-                    if (fd == 0xFFFF or ufFind(parent.items, fd) == entry_root) {
-                        must_vacate_r = true;
-                        break;
-                    }
-                }
-            }
-            if (!must_vacate_r) {
+            // Check if `r` hosts a unique pinned `.static_scalar` web while all other webs on `r`
+            // are unpinned (e.g. a `const_i32` call argument sharing `r` with an unpinned `call_direct` `dst`).
+            const in_header_ref_mask = (r < 64) and ((ref_reg_mask & (@as(u64, 1) << @intCast(r))) != 0);
+            var unique_pinned_static_root: u16 = 0xFFFF;
+            var pinned_non_entry_roots: usize = 0;
+            var unpinned_other_roots: usize = 0;
+            if (!in_header_ref_mask and !entry_has_use) {
+                var seen_root = allocator.alloc(bool, d_len + 1) catch return error.OutOfMemory;
+                defer allocator.free(seen_root);
+                @memset(seen_root, false);
                 for (0..d_len) |di| {
                     const root = ufFind(parent.items, @intCast(di));
-                    if (comp_state[root] == .dynamic or comp_pinned[root]) {
-                        must_vacate_r = true;
-                        break;
+                    if (root == entry_root or seen_root[root]) continue;
+                    seen_root[root] = true;
+                    if (comp_pinned[root]) {
+                        pinned_non_entry_roots += 1;
+                        if (comp_state[root] == .static_scalar and isStaticScalarTag(comp_state[root].static_scalar)) {
+                            unique_pinned_static_root = root;
+                        }
+                    } else {
+                        unpinned_other_roots += 1;
                     }
                 }
             }
 
-            var kept_static_root: u16 = 0xFFFF;
             var comp_new_reg = allocator.alloc(u16, d_len + 1) catch return error.OutOfMemory;
             defer allocator.free(comp_new_reg);
             @memset(comp_new_reg, 0xFFFF);
 
-            for (0..d_len) |di| {
-                const root = ufFind(parent.items, @intCast(di));
-                if (root == entry_root or comp_new_reg[root] != 0xFFFF) continue;
-                if (!comp_pinned[root] and comp_state[root] == .static_scalar and isStaticScalarTag(comp_state[root].static_scalar)) {
-                    if (!must_vacate_r and kept_static_root == 0xFFFF) {
-                        kept_static_root = root;
-                        comp_new_reg[root] = r;
-                    } else if (reg_count.* < bc.MAX_REGS) {
-                        const fresh = reg_count.*;
-                        reg_count.* += 1;
-                        comp_new_reg[root] = fresh;
-                        split_any_in_round = true;
+            if (pinned_non_entry_roots == 1 and unique_pinned_static_root != 0xFFFF and unpinned_other_roots > 0 and
+                @as(usize, reg_count.*) + unpinned_other_roots <= split_reg_cap)
+            {
+                // Keep the unique pinned static-scalar web on `r` and evacuate every unpinned web to a fresh register!
+                comp_new_reg[unique_pinned_static_root] = r;
+                for (0..d_len) |di| {
+                    const root = ufFind(parent.items, @intCast(di));
+                    if (root == entry_root or comp_new_reg[root] != 0xFFFF) continue;
+                    const fresh = reg_count.*;
+                    reg_count.* += 1;
+                    comp_new_reg[root] = fresh;
+                    split_any_in_round = true;
+                }
+            } else {
+                var must_vacate_r = in_ref_mask or entry_has_use;
+                if (!must_vacate_r) {
+                    for (0..d_len) |di| {
+                        const root = ufFind(parent.items, @intCast(di));
+                        if (comp_state[root] == .dynamic or comp_pinned[root]) {
+                            must_vacate_r = true;
+                            break;
+                        }
+                    }
+                }
+
+                var kept_static_root: u16 = 0xFFFF;
+                for (0..d_len) |di| {
+                    const root = ufFind(parent.items, @intCast(di));
+                    if (root == entry_root or comp_new_reg[root] != 0xFFFF) continue;
+                    if (!comp_pinned[root] and comp_state[root] == .static_scalar and isStaticScalarTag(comp_state[root].static_scalar)) {
+                        if (!must_vacate_r and kept_static_root == 0xFFFF) {
+                            kept_static_root = root;
+                            comp_new_reg[root] = r;
+                        } else if (reg_count.* < split_reg_cap) {
+                            const fresh = reg_count.*;
+                            reg_count.* += 1;
+                            comp_new_reg[root] = fresh;
+                            split_any_in_round = true;
+                        } else {
+                            comp_new_reg[root] = r;
+                        }
                     } else {
                         comp_new_reg[root] = r;
                     }
-                } else {
-                    comp_new_reg[root] = r;
                 }
             }
 
-            // 4. Rename read operands first, then write operands on unpinned static-scalar webs
+            // 4. Rename read operands first, then write operands on relocated webs
             for (use_pcs.items, 0..) |u_pc, ui| {
                 const fd = use_first_def.items[ui];
                 if (fd == 0xFFFF) continue;
@@ -883,9 +1084,60 @@ fn recordOpWriteStates(
     max_reg: *usize,
 ) void {
     const op_e: Op = @enumFromInt(ins.op);
-    if (ins.dst != 0xFFFF) trackMaxReg(max_reg, ins.dst);
-    if (ins.a != 0xFFFF) trackMaxReg(max_reg, ins.a);
-    if (ins.b != 0xFFFF) trackMaxReg(max_reg, ins.b);
+    switch (op_e) {
+        .nop, .gc_safepoint, .unreachable_trap, .fuel, .br => {},
+        .guard_fn_id, .guard_shape, .cond_br, .ret, .throw_exc, .span_release, .mark_uninit, .mark_init, .check_init, .console_log, .scratch_rewind, .byte_view_release, .global_set => {
+            if (ins.a != 0xFFFF) trackMaxReg(max_reg, ins.a);
+        },
+        .macro_branch_loop => {
+            if (ins.a != 0xFFFF) trackMaxReg(max_reg, ins.a);
+            if (@as(bc.MacroBranchLoop, @enumFromInt(bc.unpackMacroSub(ins.imm32))) != .br_if_lt_imm_i32 and ins.b != 0xFFFF) {
+                trackMaxReg(max_reg, ins.b);
+            }
+        },
+        .vcol_add_f32, .vcol_sub_f32, .vcol_mul_f32, .vcol_div_f32, .vcol_mul_add_f32, .vcol_scale_add_f32, .vcol_add_i32, .vcol_sub_i32, .vcol_mul_i32, .vcol_div_i32, .vcol_add_f64 => {
+            if (ins.a != 0xFFFF) trackMaxReg(max_reg, ins.a);
+            if (ins.b != 0xFFFF) trackMaxReg(max_reg, ins.b);
+        },
+        .const_i32, .const_u32, .const_f32, .const_bool, .const_undef, .const_null, .const_f64, .const_i64, .const_u64, .const_str, .catch_take, .map_new, .set_new, .scratch_mark, .new_obj, .global_get => {
+            if (ins.dst != 0xFFFF) trackMaxReg(max_reg, ins.dst);
+        },
+        .new_obj_dyn => {
+            if (ins.dst != 0xFFFF) trackMaxReg(max_reg, ins.dst);
+            if (ins.imm32 >= 0) trackMaxReg(max_reg, @intCast(ins.imm32));
+        },
+        .str_slice, .span_new, .span_mut_new => {
+            if (ins.dst != 0xFFFF) trackMaxReg(max_reg, ins.dst);
+            if (ins.a != 0xFFFF) trackMaxReg(max_reg, ins.a);
+            if (ins.b != 0xFFFF) trackMaxReg(max_reg, ins.b);
+            if (ins.imm32 >= 0) trackMaxReg(max_reg, @intCast(ins.imm32));
+        },
+        .call_direct, .call_hot, .call_host, .call_vtable, .call_method, .array_new, .vec_op => {
+            if (ins.dst != 0xFFFF) trackMaxReg(max_reg, ins.dst);
+            if (ins.a != 0xFFFF) trackMaxReg(max_reg, if (ins.b > 0) ins.a + ins.b - 1 else ins.a);
+        },
+        .call_indirect => {
+            if (ins.dst != 0xFFFF) trackMaxReg(max_reg, ins.dst);
+            if (ins.a != 0xFFFF) trackMaxReg(max_reg, ins.a + ins.b);
+        },
+        .scratch_write => {
+            if (ins.dst != 0xFFFF) trackMaxReg(max_reg, ins.dst);
+            if (ins.a != 0xFFFF) trackMaxReg(max_reg, ins.a + 2);
+        },
+        .env_new => {
+            if (ins.dst != 0xFFFF) trackMaxReg(max_reg, ins.dst);
+            if (ins.b != 0xFFFF) trackMaxReg(max_reg, ins.b);
+        },
+        .field_get, .field_set, .env_get, .env_set, .math_unary, .conv_scalar, .mov, .neg_i32, .bit_not, .neg_f64, .neg_f32, .neg_dyn, .bool_not, .narrow_i32, .assert_non_null, .clone_obj, .array_len, .get_type_id, .str_len, .f32_round, .int_wrap, .array_pop, .str_view, .str_to_string, .str_to_case, .str_view_len, .collection_entries, .f16_round, .typeof_op, .instanceof_op, .scratch_span_len, .map_size, .set_size, .scratch_alloc_span, .scratch_alloc_read_span, .vec_field_get, .byte_view_new, .ecs_chunk_len, .make_closure => {
+            if (ins.dst != 0xFFFF) trackMaxReg(max_reg, ins.dst);
+            if (ins.a != 0xFFFF) trackMaxReg(max_reg, ins.a);
+        },
+        else => {
+            if (ins.dst != 0xFFFF) trackMaxReg(max_reg, ins.dst);
+            if (ins.a != 0xFFFF) trackMaxReg(max_reg, ins.a);
+            if (ins.b != 0xFFFF) trackMaxReg(max_reg, ins.b);
+        },
+    }
 
     switch (op_e) {
         .nop, .fuel, .br, .cond_br, .ret, .global_set, .field_set, .array_set, .span_set, .span_release, .throw_exc, .gc_safepoint, .array_resize, .mark_uninit, .mark_init, .check_init, .unreachable_trap, .env_set, .map_set, .set_add, .ecs_col_set, .console_log, .scratch_rewind, .scratch_span_set, .byte_view_release, .guard_fn_id, .guard_shape, .vcol_add_f32, .vcol_sub_f32, .vcol_mul_f32, .vcol_div_f32, .vcol_mul_add_f32, .vcol_scale_add_f32, .vcol_add_i32, .vcol_sub_i32, .vcol_mul_i32, .vcol_div_i32, .vcol_add_f64, .mov, .bit_and, .bit_or, .bit_xor, .bit_not => return,
@@ -1377,6 +1629,7 @@ pub fn analyzeStaticRegTypesWithParams(
         .has_uninit_scalars = (observed_uninit_all.count() > 0),
         .static_scalar_count = count,
         .vtable_ic_count = 0,
+        .array_ic_count = 0,
     };
 }
 
@@ -1446,6 +1699,7 @@ pub fn specializeFusedStream(
     info: *StaticRegTypeInfo,
 ) bc.VerifyError!void {
     var vtable_ic_count: u32 = 0;
+    var array_ic_count: u32 = 0;
 
     // Pre-pass: determine overlapping call windows FIRST and demote any `is_static_scalar`
     // register `r >= ins.a` so callee tag writes in the shared window can never desync `_SS` ops!
@@ -1474,7 +1728,6 @@ pub fn specializeFusedStream(
     }
 
     for (fused_mut, 0..) |*ins, fpc| {
-        _ = fpc;
         const op_e: Op = @enumFromInt(ins.op);
         switch (op_e) {
             .const_i32 => if (isStaticTag(info, ins.dst, .i32)) { ins.op = OP_CONST_I32_SS; },
@@ -1543,7 +1796,15 @@ pub fn specializeFusedStream(
             .super_for_inc_lt_backedge => {
                 const is_u32 = ((ins.extra >> 30) & 1) != 0;
                 if ((is_u32 and isStaticTag(info, ins.dst, .u32)) or (!is_u32 and isStaticTag(info, ins.dst, .i32))) {
-                    ins.op = OP_SUPER_FOR_INC_LT_BACKEDGE_SS;
+                    const is_gt = ((ins.extra >> 31) & 1) != 0;
+                    const is_le = ((ins.extra >> 14) & 1) != 0;
+                    const has_fuel = ((ins.extra >> 15) & 1) != 0;
+                    const exit_pc: usize = (ins.extra >> 16) & 0x3FFF;
+                    if (!is_u32 and !is_gt and !is_le and has_fuel and ins.b == 1 and exit_pc == fpc + 1) {
+                        ins.op = OP_SUPER_FOR_INC1_LT_I32_SS;
+                    } else {
+                        ins.op = OP_SUPER_FOR_INC_LT_BACKEDGE_SS;
+                    }
                 }
             },
             .super_for_inc_imm_backedge => {
@@ -1622,11 +1883,35 @@ pub fn specializeFusedStream(
                 ins.extra = vtable_ic_count;
                 vtable_ic_count += 1;
             },
-
+            .array_get => {
+                ins.op = OP_ARRAY_GET_IC;
+                ins.imm32 = @intCast(array_ic_count);
+                ins.extra = array_ic_count;
+                array_ic_count += 1;
+            },
+            .array_set, .span_set => {
+                ins.op = OP_ARRAY_SET_IC;
+                ins.imm32 = @intCast(array_ic_count);
+                ins.extra = array_ic_count;
+                array_ic_count += 1;
+            },
+            .super_span_get_const => {
+                ins.op = OP_SUPER_SPAN_GET_CONST_IC;
+                ins.extra = array_ic_count;
+                array_ic_count += 1;
+            },
+            .super_span_get_add => {
+                if (array_ic_count < 0xFFFF) {
+                    ins.op = OP_SUPER_SPAN_GET_ADD_IC;
+                    ins.extra = (ins.extra & 0xFFFF) | (array_ic_count << 16);
+                    array_ic_count += 1;
+                }
+            },
             else => {},
         }
     }
     info.vtable_ic_count = vtable_ic_count;
+    info.array_ic_count = array_ic_count;
 }
 
 test "StaticRegTypes: infers deterministic static scalar tags, rejects params/uninit/polymorphic/ref slots" {
@@ -1664,10 +1949,10 @@ test "StaticRegTypes: splitPolymorphicScalarWebs monomorphizes disjoint f64/bool
     var ops = [_]bc.DecodedOp{
         .{ .op = @intFromEnum(Op.fuel), .a = 1 },
         .{ .op = @intFromEnum(Op.const_f64), .dst = 1, .imm32 = 0 },
-        .{ .op = @intFromEnum(Op.add_f64), .dst = 2, .a = 1, .b = 1 }, // r2 = f64 web 1
-        .{ .op = @intFromEnum(Op.gt_f64), .dst = 2, .a = 2, .b = 1 }, // reads r2(f64), writes r2(bool) web 2!
+        .{ .op = @intFromEnum(Op.add_f64), .dst = 2, .a = 1, .b = 1 },
+        .{ .op = @intFromEnum(Op.gt_f64), .dst = 2, .a = 2, .b = 1 },
         .{ .op = @intFromEnum(Op.cond_br), .a = 2, .imm32 = 7 },
-        .{ .op = @intFromEnum(Op.const_i32), .dst = 2, .imm32 = 42 }, // r2 = i32 web 3
+        .{ .op = @intFromEnum(Op.const_i32), .dst = 2, .imm32 = 42 },
         .{ .op = @intFromEnum(Op.ret), .a = 2 },
         .{ .op = @intFromEnum(Op.const_i32), .dst = 3, .imm32 = 7 },
         .{ .op = @intFromEnum(Op.ret), .a = 3 },

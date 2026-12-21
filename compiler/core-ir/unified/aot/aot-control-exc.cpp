@@ -834,6 +834,8 @@ void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
     LocalSlot slot;
     std::string type;
     bool nonEscaping;
+    bool isFreshAlloc;
+    int32_t knownConstLen;
   };
   std::vector<PendingScratchBind> pendingScratchSpans;
   for (size_t i = 0; i < stmts.size(); ++i) {
@@ -925,15 +927,27 @@ void FnLowerer::lowerStmts(const std::vector<HirStmt> &stmts) {
         if (checkSmallVecEscapesOrShadowedStmt(stmts[j], s.name)) escapes = true;
       }
       if (vb && sl) {
-        pendingScratchSpans.push_back({vb->bindingId, *sl, s.type, !escapes});
+        int32_t cLen = -1;
+        if (s.expr->op == "alloc_span" && !s.expr->args.empty() && s.expr->args[0] &&
+            s.expr->args[0]->kind == "int_lit") {
+          int64_t pv = -1;
+          if (!llvm::StringRef(s.expr->args[0]->intVal).getAsInteger(10, pv) && pv >= 0 && pv <= 0x7FFFFFFF) {
+            cLen = static_cast<int32_t>(pv);
+          }
+        }
+        pendingScratchSpans.push_back({vb->bindingId, *sl, s.type, !escapes, s.expr->op == "alloc_span", cLen});
       }
       bool laterScratchTouch = false;
       for (size_t j = i + 1; !laterScratchTouch && j < stmts.size(); ++j) {
         if (stmtTreeMayAllocOrRewindScratchStmt(stmts[j], mb.prog)) laterScratchTouch = true;
       }
       if (!laterScratchTouch) {
+        const int32_t domId = static_cast<int32_t>(mb.nextNoAliasLoopDomId++);
+        int32_t slotSeq = 0;
         for (const auto &ps : pendingScratchSpans) {
-          bindPostAllocScratchSpanPtr(*this, ps.bid, loadSlot(ps.slot), ps.type, ps.nonEscaping);
+          const int32_t useDom = (ps.isFreshAlloc && ps.nonEscaping) ? domId : -1;
+          const int32_t useSeq = (useDom >= 0) ? (slotSeq++) : 0;
+          bindPostAllocScratchSpanPtr(*this, ps.bid, loadSlot(ps.slot), ps.type, ps.nonEscaping, useDom, useSeq, ps.knownConstLen);
         }
         pendingScratchSpans.clear();
       }

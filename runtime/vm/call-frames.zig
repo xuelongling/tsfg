@@ -36,12 +36,11 @@ pub const VmCallFrame = struct {
     caller_mod: *const bc.VerifiedModule,
     caller_func: *const bc.VerifiedFunction,
     caller_fn_idx: u32,
-    return_ip: [*]align(16) const predecode.PredecodedInst,
+    return_ip: [*]const predecode.Inst8,
     call_pc: u32,
     dst_reg: u16,
     caller_base_sp: usize,
     caller_scalars: [*]u64,
-    caller_refs: [*]?*gc_mod.GcObject,
     caller_tags: [*]ValTag,
     caller_reg_count: u16,
     caller_frame_idx: usize,
@@ -287,14 +286,12 @@ pub noinline fn unwindAllInLoopFrames(
     entry_call_stack_len: usize,
     cur_frame_idx_in: usize,
     cur_scalars_in: [*]u64,
-    cur_refs_in: [*]?*gc_mod.GcObject,
     cur_tags_in: [*]ValTag,
     cur_reg_count_in: u16,
     cur_is_pure_scalar_in: bool,
 ) void {
     var cur_frame_idx = cur_frame_idx_in;
     var cur_scalars = cur_scalars_in;
-    var cur_refs = cur_refs_in;
     var cur_tags = cur_tags_in;
     var cur_reg_count = cur_reg_count_in;
     var cur_is_pure_scalar = cur_is_pure_scalar_in;
@@ -303,7 +300,6 @@ pub noinline fn unwindAllInLoopFrames(
         const active = self.reg_file.frames.pop().?;
         VmRegFile.clearFrameRefsOnExit(.{
             .scalars = cur_scalars,
-            .refs = cur_refs,
             .tags = cur_tags,
             .len = cur_reg_count,
             .may_hold_ref = self.reg_file.maskPtrFor(&active),
@@ -325,7 +321,6 @@ pub noinline fn unwindAllInLoopFrames(
 
         cur_frame_idx = cf.caller_frame_idx;
         cur_scalars = cf.caller_scalars;
-        cur_refs = cf.caller_refs;
         cur_tags = cf.caller_tags;
         cur_reg_count = cf.caller_reg_count;
         cur_is_pure_scalar = cf.caller_is_pure_scalar;

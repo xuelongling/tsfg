@@ -347,7 +347,8 @@ static const FnLowerer::CachedScratchSpanPtr *findCachedScratchSpanForRecv(FnLow
 }
 
 void bindPostAllocScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal spanVal, llvm::StringRef spanTy,
-                                 bool nonEscapingFp) {
+                                 bool nonEscapingFp, int32_t noAliasDomId, int32_t noAliasSlotSeq,
+                                 int32_t knownConstLen) {
   auto &mb = fl.mb;
   if (!mb.useLinuxX64FastIntrinsics() || bid == kInvalidBindingId || fl.isTerminated()) return;
   int32_t ek = resolveScratchSpanElemKindAot(spanTy);
@@ -366,10 +367,16 @@ void bindPostAllocScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal s
   mlir::Value metaPtr = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, slotsBase,
                                                   llvm::ArrayRef<mlir::LLVM::GEPArg>{metaOff});
   mlir::Value mOff64 = mb.i32ToPay(mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i32Ty, gepI8(metaPtr, 8)));
-  mlir::Value mLen32 = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i32Ty, gepI8(metaPtr, 16));
+  mlir::Value mLen32 = (knownConstLen >= 0)
+      ? mb.cI32(knownConstLen)
+      : mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.i32Ty, gepI8(metaPtr, 16)).getResult();
   mlir::Value bufBase = mlir::LLVM::LoadOp::create(mb.b, fl.loc(), mb.ptrTy, loadHdr(32));
   mlir::Value dataPtr = mlir::LLVM::GEPOp::create(mb.b, fl.loc(), mb.ptrTy, mb.i8Ty, bufBase,
                                                   llvm::ArrayRef<mlir::LLVM::GEPArg>{mOff64});
+  if (noAliasDomId >= 0) {
+    dataPtr = mb.callRet("__tsfg_noalias_view_ptr", mb.ptrTy,
+                         {dataPtr, mb.cI32(noAliasDomId), mb.cI32(noAliasSlotSeq)});
+  }
   const bool isFp = (ek == SCRATCH_ELEM_F32 || ek == SCRATCH_ELEM_F64);
   fl.activeScratchSpanPtrs[bid] = {dataPtr, mLen32, ek, isMutScratchSpanType(stripNullish(spanTy.str())),
                                    nonEscapingFp && isFp, mlir::Value{}};

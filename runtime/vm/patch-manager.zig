@@ -781,7 +781,8 @@ pub fn execFunctionArgs(self: *VmInstance, fn_idx: u32, call_args: @import("reg-
                         for (0..fs.count) |k| {
                             const tag = fs.tags[k];
                             mat_buf[out_i + k] = if (tag.isManagedRef()) blk2: {
-                                const p = fs.refs[k];
+                                const raw_ptr = fs.scalars[k];
+                                const p: ?*gc_mod.GcObject = if (raw_ptr == 0) null else @ptrFromInt(@as(usize, @intCast(raw_ptr)));
                                 break :blk2 .{ .tag = tag, .payload = if (p) |o| o.id else 0, .obj_ptr = p };
                             } else .{ .tag = tag, .payload = fs.scalars[k], .obj_ptr = null };
                         }

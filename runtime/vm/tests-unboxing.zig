@@ -50,7 +50,6 @@ test "S2 RegFile: 3-plane SoA typed ops, 16B alignment, UAF-safe getManagedObj, 
 
     const frame = RegFrame{
         .scalars = rf.scalars.ptr,
-        .refs = rf.refs.ptr,
         .tags = rf.tags.ptr,
         .len = 16,
         .may_hold_ref = &mask,
@@ -67,41 +66,40 @@ test "S2 RegFile: 3-plane SoA typed ops, 16B alignment, UAF-safe getManagedObj, 
     try std.testing.expectEqual(@as(f64, 3.25), frame.readF64(1));
     try std.testing.expectEqual(types.ValTag.f64, frame.readTag(1));
 
-    // Write managed object into ref-capable slot 2
+    // Write managed object into ref-capable slot 2 (2-plane VM-4A stores @intFromPtr(obj) in scalars[2])
     const obj = try rt.gc.alloc(42, .class_instance, 3, 1);
     frame.writeRef(2, .ref, obj);
     try std.testing.expectEqual(@as(?*gc_mod.GcObject, obj), frame.getManagedObj(2));
-    try std.testing.expectEqual(obj.id, frame.readRaw(2));
+    try std.testing.expectEqual(@intFromPtr(obj), frame.readRaw(2));
 
     // Copy ref slot 2 -> ref slot 3 via `mov`
     frame.mov(3, 2);
     try std.testing.expectEqual(@as(?*gc_mod.GcObject, obj), frame.getManagedObj(3));
 
-    // Overwrite slot 2 with `null`: MUST zero `refs[2] = null`!
+    // Overwrite slot 2 with `null`: getManagedObj MUST return null!
     frame.writeNull(2);
     try std.testing.expectEqual(types.ValTag.@"null", frame.readTag(2));
-    try std.testing.expect(rf.refs[2] == null);
     try std.testing.expect(frame.getManagedObj(2) == null);
 
-    // Overwrite slot 3 with `i32`: MUST zero `refs[3] = null`!
+    // Overwrite slot 3 with `i32`: getManagedObj MUST return null!
     frame.writeI32(3, 99);
     try std.testing.expectEqual(@as(i32, 99), frame.readI32(3));
-    try std.testing.expect(rf.refs[3] == null);
     try std.testing.expect(frame.getManagedObj(3) == null);
 
-    // Defense-in-depth: even if `refs[2]` were manually poisoned while tag is `.i32`, `getManagedObj` refuses!
-    rf.refs[2] = obj;
+    // Defense-in-depth: even if `scalars[2]` holds a pointer address while tag is `.i32`, `getManagedObj` refuses!
+    rf.scalars[2] = @intFromPtr(obj);
     frame.tags[2] = .i32;
     try std.testing.expect(frame.getManagedObj(2) == null);
-    rf.refs[2] = null;
+    rf.scalars[2] = 0;
 
     // `toTypedVal` / `fromTypedVal` round-trip
     frame.fromTypedVal(2, TypedVal.fromObj(obj));
     const tv = frame.toTypedVal(2);
     try std.testing.expectEqual(types.ValTag.ref, tv.tag);
+    try std.testing.expectEqual(obj.id, tv.payload);
     try std.testing.expectEqual(@as(?*gc_mod.GcObject, obj), tv.obj_ptr);
     VmRegFile.clearFrameRefsOnExit(frame);
-    try std.testing.expect(rf.refs[2] == null);
+    try std.testing.expect(frame.getManagedObj(2) == null);
 }
 
 test "S2 Moving-GC UAF Safety: const_null & i32 overwrite of Foo|null|i32 across 64+ minor GCs traps cleanly" {

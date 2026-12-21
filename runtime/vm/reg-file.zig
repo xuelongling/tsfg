@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: MIT
-//! 3-Plane SoA VM Register File (`scalars` / `refs` / `tags`), Active Frame Root Metadata,
-//! Zero-Copy VM-to-VM Argument Transfer, and O(1) Pure-Scalar GC Frame Skipping.
+//! 2-Plane SoA VM Register File (`scalars` / `tags`, 9 B/slot), Active Frame Root Metadata,
+//! Zero-Copy VM-to-VM Argument Transfer, and O(1) Pure-Scalar GC Frame Skipping (VM-4A).
 //!
-//! Replaces 24-byte fat AoS `TypedVal` stack slots with 3 contiguous planes:
-//!   - `scalars: []align(16) u64` (8 B/slot — 8 registers per 64 B cache line)
-//!   - `refs:    []?*GcObject`    (8 B/slot — ALWAYS `null` for non-managed values)
-//!   - `tags:    []ValTag`        (1 B/slot — exact runtime tag for unions & polymorphic ops)
+//! Replaces 3-plane (`17 B/slot`) and 24-byte fat AoS `TypedVal` stack slots with 2 contiguous planes:
+//!   - `scalars: []align(16) u64` (8 B/slot — scalar bits OR `@intFromPtr(obj)` when `tags[r].isManagedRef()`)
+//!   - `tags:    []ValTag`        (1 B/slot — exact runtime tag for unions, polymorphic ops & GC roots)
 //!
 //! Moving-GC / Zero-UAF Invariants:
-//!   1. `getManagedObj(slot)` verifies `tags[slot].isManagedRef() and refs[slot] != null`.
-//!   2. Writing any non-managed value into a slot with `may_hold_ref.isSet(dst)` zeroes
-//!      `refs[dst] = null` so stale pointers can never be dereferenced or traced by GC.
-//!   3. For all stack slots `i >= sp`, `refs[i] == null`, so pure-scalar frames never touch
-//!      `refs` on entry, execution, GC root scanning (O(1) skip), or exit.
+//!   1. `getManagedObj(slot)` verifies `tags[slot].isManagedRef()` and non-zero pointer in `scalars[slot]`.
+//!   2. Writing any non-managed value overwrites `tags[dst]` with a non-ref `ValTag` in 2 stores
+//!      (zero `refs[dst] = null` branch or memory write!), so `visitRoots` never traces scalar slots.
+//!   3. `visitRoots` scans ONLY `may_hold_ref` bits where `tags[r].isManagedRef() and scalars[r] != 0`,
+//!      updating relocated `*GcObject` addresses directly in `scalars[base + r]` in place!
 
 const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
@@ -26,28 +25,29 @@ pub const TypedVal = types.TypedVal;
 pub const RefBitSet = predecode.RefBitSet;
 pub const DEFAULT_REG_STACK_SLOTS = types.DEFAULT_REG_STACK_SLOTS;
 
+pub inline fn ptrFromRaw(raw: u64) ?*gc_mod.GcObject {
+    return if (raw == 0) null else @ptrFromInt(@as(usize, @intCast(raw)));
+}
+
+pub inline fn rawFromPtr(obj: ?*gc_mod.GcObject) u64 {
+    return if (obj) |p| @intFromPtr(p) else 0;
+}
+
 /// 64-bit Canonical IEEE-754 NaN-Boxed Value Representation (Chapter 9.1 / R9 Item 5).
-/// Encodes canonical `f64` values (`+qNaN = 0x7ff8_0000_0000_0000`) directly as raw 64-bit IEEE-754 bits,
-/// and packs non-`f64` scalars (`i32`, `u32`, `f32`, `bool`, `null`, `undefined`) plus 48-bit canonical
-/// x86-64 `*GcObject` pointers (`ref`, `closure`, `array`, `span`, `string`, `map`, `set`) into the
-/// negative quiet-NaN tag space (`0xfff8_0000_0000_0000 .. 0xffff_ffff_ffff_ffff`).
 pub const NanBox64 = extern struct {
     bits: u64,
 
     pub const QNAN_CANON: u64 = 0x7ff8_0000_0000_0000;
     pub const TAG_BASE: u64 = 0xfff8_0000_0000_0000;
     pub const PAYLOAD_MASK_48: u64 = 0x0000_ffff_ffff_ffff;
-    pub const REF_MARKER_BIT: u64 = 0x0004_0000_0000_0000; // 0xfffc..0xffff reserved for managed refs & singletons
+    pub const REF_MARKER_BIT: u64 = 0x0004_0000_0000_0000;
 
-    // Non-ref scalar tag prefixes (bits 48..51 under 0xfff8..)
     pub const PFX_UNDEF: u64 = 0xfff8_0000_0000_0000;
     pub const PFX_NULL: u64 = 0xfff8_0000_0000_0001;
     pub const PFX_BOOL: u64 = 0xfff8_0001_0000_0000;
     pub const PFX_I32: u64 = 0xfff9_0000_0000_0000;
     pub const PFX_U32: u64 = 0xfffa_0000_0000_0000;
     pub const PFX_F32: u64 = 0xfffb_0000_0000_0000;
-    // Managed 48-bit pointer prefixes (`0xfffc | (subtag << 48) | ptr48`)
-    // subtag 0=ref, 1=string, 2=array, 3=map_or_set_or_closure_or_span (exact ValTag recovered from GcObject.kind when needed)
     pub const PFX_PTR_REF: u64 = 0xfffc_0000_0000_0000;
     pub const PFX_PTR_STR: u64 = 0xfffd_0000_0000_0000;
     pub const PFX_PTR_ARR: u64 = 0xfffe_0000_0000_0000;
@@ -140,27 +140,24 @@ pub const NanBox64 = extern struct {
     }
 };
 
-/// Heap-backed 3-plane register frame used ONLY when contiguous `VmRegFile` overflows.
+/// Heap-backed 2-plane register frame used ONLY when contiguous `VmRegFile` overflows.
 pub const OverflowRegFrame = struct {
     scalars: []align(16) u64,
-    refs: []?*gc_mod.GcObject,
     tags: []ValTag,
     prev: ?*OverflowRegFrame = null,
 
     pub fn alloc(allocator: std.mem.Allocator, reg_count: usize) !OverflowRegFrame {
         const sc = try allocator.alignedAlloc(u64, .@"16", reg_count);
         errdefer allocator.free(sc);
-        const rf = try allocator.alloc(?*gc_mod.GcObject, reg_count);
-        errdefer allocator.free(rf);
         const tg = try allocator.alloc(ValTag, reg_count);
         errdefer allocator.free(tg);
-        @memset(rf, null);
-        return .{ .scalars = sc, .refs = rf, .tags = tg, .prev = null };
+        @memset(sc, 0);
+        @memset(tg, .@"undefined");
+        return .{ .scalars = sc, .tags = tg, .prev = null };
     }
 
     pub fn free(self: *OverflowRegFrame, allocator: std.mem.Allocator) void {
         allocator.free(self.scalars);
-        allocator.free(self.refs);
         allocator.free(self.tags);
     }
 };
@@ -185,13 +182,12 @@ pub const GcScanStats = struct {
     total_live_slots: u64 = 0,
 };
 
-/// Zero-copy argument source for VM calls: direct 3-plane slice for VM-to-VM calls,
+/// Zero-copy argument source for VM calls: direct 2-plane slice for VM-to-VM calls,
 /// or `[]const TypedVal` at external C-ABI / eval_bytecode / hot-dispatch boundaries.
 pub const CallArgs = union(enum) {
     typed: []const TypedVal,
     frame_slice: struct {
         scalars: [*]const u64,
-        refs: [*]const ?*gc_mod.GcObject,
         tags: [*]const ValTag,
         count: usize,
         is_pure_scalar_caller: bool = false,
@@ -223,10 +219,9 @@ pub const MaterializedArgs = struct {
     }
 };
 
-/// Lightweight 3-plane register view bound to the active VM frame.
+/// Lightweight 2-plane register view bound to the active VM frame (9 B/slot).
 pub const RegFrame = struct {
     scalars: [*]u64,
-    refs: [*]?*gc_mod.GcObject,
     tags: [*]ValTag,
     len: usize,
     may_hold_ref: *const RefBitSet,
@@ -282,35 +277,31 @@ pub const RegFrame = struct {
         };
     }
 
-    /// Strict UAF-safe managed reference getter: verifies BOTH `tag.isManagedRef()` and non-null pointer.
+    /// Strict UAF-safe managed reference getter: verifies BOTH `tag.isManagedRef()` and non-zero pointer.
     pub inline fn getManagedObj(self: RegFrame, slot: u16) ?*gc_mod.GcObject {
         if (!self.tags[slot].isManagedRef()) return null;
-        return self.refs[slot];
+        return ptrFromRaw(self.scalars[slot]);
     }
 
     /// Strict UAF-safe managed reference getter requiring an exact `ValTag`.
     pub inline fn getManagedObjWithTag(self: RegFrame, slot: u16, expected: ValTag) ?*gc_mod.GcObject {
         if (self.tags[slot] != expected) return null;
-        return self.refs[slot];
+        return ptrFromRaw(self.scalars[slot]);
     }
 
     /// Strict UAF-safe managed string getter.
     pub inline fn getStringObj(self: RegFrame, slot: u16) ?*gc_mod.GcObject {
         if (self.tags[slot] != .string) return null;
-        const obj = self.refs[slot] orelse return null;
+        const obj = ptrFromRaw(self.scalars[slot]) orelse return null;
         if (obj.kind != .string_obj) return null;
         return obj;
     }
 
-    /// Write any non-managed value (scalar/bool/null/undef/value-plane handle).
-    /// Enforces zero-UAF invariant: clears `refs[dst] = null` whenever `dst` may hold a ref.
+    /// Write any non-managed value (scalar/bool/null/undef/value-plane handle) in 2 branchless stores.
     pub inline fn writeScalar(self: RegFrame, dst: u16, tag: ValTag, bits: u64) void {
         std.debug.assert(!tag.isManagedRef());
         self.scalars[dst] = bits;
         self.tags[dst] = tag;
-        if (!self.is_pure_scalar and self.may_hold_ref.isSet(dst)) {
-            self.refs[dst] = null;
-        }
     }
 
     pub inline fn writeI32(self: RegFrame, dst: u16, v: i32) void {
@@ -353,37 +344,30 @@ pub const RegFrame = struct {
         self.writeScalar(dst, .@"undefined", 0);
     }
 
-    /// Write a managed `GcObject*` into `dst` (populates `scalars` with non-zero `obj.id` for truthiness).
+    /// Write a managed `GcObject*` directly into `scalars[dst]` as `@intFromPtr(obj)` (non-zero for truthiness).
     pub inline fn writeRef(self: RegFrame, dst: u16, tag: ValTag, obj: *gc_mod.GcObject) void {
         std.debug.assert(tag.isManagedRef());
         std.debug.assert(!self.is_pure_scalar and self.may_hold_ref.isSet(dst));
-        self.scalars[dst] = obj.id;
-        self.refs[dst] = obj;
+        self.scalars[dst] = @intFromPtr(obj);
         self.tags[dst] = tag;
     }
 
     /// Update an existing managed reference slot in place after a GC-relocating runtime call.
     pub inline fn updateRefPtr(self: RegFrame, slot: u16, obj: ?*gc_mod.GcObject) void {
-        self.refs[slot] = obj;
-        if (obj) |p| {
-            self.scalars[slot] = p.id;
-        }
+        self.scalars[slot] = rawFromPtr(obj);
     }
 
-    /// Copy register `src` into `dst` across active planes while preserving zero-UAF ref clearing.
+    /// Copy register `src` into `dst` across both planes in 2 branchless loads/stores.
     pub inline fn mov(self: RegFrame, dst: u16, src: u16) void {
         self.scalars[dst] = self.scalars[src];
         self.tags[dst] = self.tags[src];
-        if (!self.is_pure_scalar and self.may_hold_ref.isSet(dst)) {
-            self.refs[dst] = if (self.may_hold_ref.isSet(src)) self.refs[src] else null;
-        }
     }
 
     /// Materialize a boundary `TypedVal` from register `slot`.
     pub inline fn toTypedVal(self: RegFrame, slot: u16) TypedVal {
         const tag = self.tags[slot];
         if (tag.isManagedRef()) {
-            const p = self.refs[slot];
+            const p = ptrFromRaw(self.scalars[slot]);
             return .{
                 .tag = tag,
                 .payload = if (p) |o| o.id else 0,
@@ -405,9 +389,6 @@ pub const RegFrame = struct {
             } else {
                 self.scalars[dst] = 0;
                 self.tags[dst] = val.tag;
-                if (!self.is_pure_scalar and self.may_hold_ref.isSet(dst)) {
-                    self.refs[dst] = null;
-                }
             }
             return;
         }
@@ -418,12 +399,13 @@ pub const RegFrame = struct {
     pub inline fn toTsfgVal(self: RegFrame, slot: u16) rt_mod.TsfgVal {
         const tag = self.tags[slot];
         if (tag.isManagedRef()) {
-            const p = self.refs[slot];
+            const raw_ptr = self.scalars[slot];
+            const p = ptrFromRaw(raw_ptr);
             return .{
                 .tag = @intFromEnum(tag),
                 .flags = 0,
                 .aux = if (p) |o| o.aux_u32 else 0,
-                .payload = if (p) |o| @intFromPtr(o) else 0,
+                .payload = raw_ptr,
             };
         }
         return .{
@@ -443,9 +425,6 @@ pub const RegFrame = struct {
             } else {
                 self.scalars[dst] = 0;
                 self.tags[dst] = tag;
-                if (!self.is_pure_scalar and self.may_hold_ref.isSet(dst)) {
-                    self.refs[dst] = null;
-                }
             }
             return;
         }
@@ -456,7 +435,6 @@ pub const RegFrame = struct {
     pub inline fn asCallArgs(self: RegFrame, start: u16, count: u16) CallArgs {
         return .{ .frame_slice = .{
             .scalars = self.scalars + start,
-            .refs = self.refs + start,
             .tags = self.tags + start,
             .count = count,
             .is_pure_scalar_caller = self.is_pure_scalar,
@@ -473,7 +451,6 @@ pub const RegFrame = struct {
     ) CallArgs {
         return .{ .frame_slice = .{
             .scalars = self.scalars + start,
-            .refs = self.refs + start,
             .tags = self.tags + start,
             .count = count,
             .is_pure_scalar_caller = self.is_pure_scalar and !prepend_env,
@@ -507,10 +484,9 @@ pub const RegFrame = struct {
     }
 };
 
-/// Persistent 3-plane SoA register file owned by `VmInstance`.
+/// Persistent 2-plane SoA register file owned by `VmInstance` (`9 B/slot`, -47% memory vs 3-plane).
 pub const VmRegFile = struct {
     scalars: []align(16) u64,
-    refs: []?*gc_mod.GcObject,
     tags: []ValTag,
     sp: usize = 0,
     frames: std.ArrayListUnmanaged(ActiveRegFrame) = .empty,
@@ -521,8 +497,6 @@ pub const VmRegFile = struct {
         const aligned_cap = (capacity + 1) & ~@as(usize, 1);
         const sc = try allocator.alignedAlloc(u64, .@"16", aligned_cap);
         errdefer allocator.free(sc);
-        const rf = try allocator.alloc(?*gc_mod.GcObject, aligned_cap);
-        errdefer allocator.free(rf);
         const tg = try allocator.alloc(ValTag, aligned_cap);
         errdefer allocator.free(tg);
 
@@ -531,12 +505,10 @@ pub const VmRegFile = struct {
         try frames.ensureTotalCapacity(allocator, 128);
 
         @memset(sc, 0);
-        @memset(rf, null);
         @memset(tg, .@"undefined");
 
         return .{
             .scalars = sc,
-            .refs = rf,
             .tags = tg,
             .sp = 0,
             .frames = frames,
@@ -549,7 +521,6 @@ pub const VmRegFile = struct {
         self.frames.deinit(allocator);
         self.inline_masks.deinit(allocator);
         allocator.free(self.scalars);
-        allocator.free(self.refs);
         allocator.free(self.tags);
     }
 
@@ -577,8 +548,8 @@ pub const VmRegFile = struct {
         }
     }
 
-    /// Clear ONLY `may_hold_ref` slots in `refs` on frame exit so `refs[i] == null` holds for all `i >= sp`.
-    /// Pure-scalar frames execute zero writes (O(1) no-op).
+    /// Clear ONLY `may_hold_ref` tags on frame exit so no stale managed-ref tag persists above `sp`
+    /// or across overlapped call windows. Pure-scalar frames execute zero writes (O(1) no-op).
     pub inline fn clearFrameRefsOnExit(frame: RegFrame) void {
         if (frame.is_pure_scalar) return;
         const word_bits: usize = @bitSizeOf(RefBitSet.MaskInt);
@@ -588,7 +559,7 @@ pub const VmRegFile = struct {
                 const bit: usize = @ctz(w);
                 w &= w - 1;
                 if (bit >= frame.len) return;
-                frame.refs[bit] = null;
+                frame.tags[bit] = .@"undefined";
             }
             return;
         }
@@ -600,16 +571,15 @@ pub const VmRegFile = struct {
                 w &= w - 1;
                 const r = wi * word_bits + bit;
                 if (r >= frame.len) return;
-                frame.refs[r] = null;
+                frame.tags[r] = .@"undefined";
             }
         }
     }
 
-    /// Copy `call_args` into callee frame planes (`scalars`, `refs`, `tags`) with zero-copy `@memcpy`
+    /// Copy `call_args` into callee 2-plane frame (`scalars`, `tags`) with zero-copy `@memcpy`
     /// for VM-to-VM calls, recording which parameter slots received non-null managed references.
     pub fn copyCallArgsIntoFrame(
         dst_scalars: [*]u64,
-        dst_refs: [*]?*gc_mod.GcObject,
         dst_tags: [*]ValTag,
         param_count: u16,
         call_args: CallArgs,
@@ -621,17 +591,18 @@ pub const VmRegFile = struct {
                 const n = @min(args.len, pcnt);
                 for (0..n) |i| {
                     const a = args[i];
-                    dst_scalars[i] = a.payload;
                     dst_tags[i] = a.tag;
-                    if (a.tag.isManagedRef() and a.obj_ptr != null) {
-                        dst_refs[i] = a.obj_ptr;
-                        if (i < 64) {
-                            res.entry_ref_mask |= (@as(u64, 1) << @intCast(i));
-                        } else {
-                            res.has_high_ref = true;
+                    if (a.tag.isManagedRef()) {
+                        dst_scalars[i] = rawFromPtr(a.obj_ptr);
+                        if (a.obj_ptr != null) {
+                            if (i < 64) {
+                                res.entry_ref_mask |= (@as(u64, 1) << @intCast(i));
+                            } else {
+                                res.has_high_ref = true;
+                            }
                         }
                     } else {
-                        dst_refs[i] = null;
+                        dst_scalars[i] = a.payload;
                     }
                 }
                 res.copied = n;
@@ -640,13 +611,11 @@ pub const VmRegFile = struct {
                 var offset: usize = 0;
                 if (fs.prepend_env and offset < pcnt) {
                     if (fs.env_obj) |env| {
-                        dst_scalars[0] = env.id;
-                        dst_refs[0] = env;
+                        dst_scalars[0] = @intFromPtr(env);
                         dst_tags[0] = .ref;
                         res.entry_ref_mask |= 1;
                     } else {
                         dst_scalars[0] = 0;
-                        dst_refs[0] = null;
                         dst_tags[0] = .@"null";
                     }
                     offset = 1;
@@ -657,17 +626,14 @@ pub const VmRegFile = struct {
                     @memcpy(dst_scalars[offset .. offset + n], fs.scalars[0..n]);
                     @memcpy(dst_tags[offset .. offset + n], fs.tags[0..n]);
                     if (!fs.is_pure_scalar_caller) {
-                        @memcpy(dst_refs[offset .. offset + n], fs.refs[0..n]);
                         for (0..n) |k| {
                             const slot = offset + k;
-                            if (dst_tags[slot].isManagedRef() and dst_refs[slot] != null) {
+                            if (dst_tags[slot].isManagedRef() and dst_scalars[slot] != 0) {
                                 if (slot < 64) {
                                     res.entry_ref_mask |= (@as(u64, 1) << @intCast(slot));
                                 } else {
                                     res.has_high_ref = true;
                                 }
-                            } else {
-                                dst_refs[slot] = null;
                             }
                         }
                     }
@@ -682,7 +648,6 @@ pub const VmRegFile = struct {
     /// and clean any dead-on-entry static-scalar param slots (`i < copied` with `is_static_scalar`).
     pub inline fn initFusedEntryTags(
         dst_scalars: [*]u64,
-        dst_refs: [*]?*gc_mod.GcObject,
         dst_tags: [*]ValTag,
         copied: usize,
         reg_count: usize,
@@ -763,14 +728,12 @@ pub const VmRegFile = struct {
                     const i: usize = @ctz(m);
                     m &= m - 1;
                     dst_tags[i] = pre.entry_tags[i];
-                    dst_refs[i] = null;
                 }
             }
             if (limit > 64) {
                 for (64..limit) |i| {
                     if (pre.is_static_scalar.isSet(i)) {
                         dst_tags[i] = pre.entry_tags[i];
-                        dst_refs[i] = null;
                     }
                 }
             }
@@ -817,8 +780,9 @@ pub const VmRegFile = struct {
 
     /// Visit ONLY live managed-ref slots across active frames:
     ///   - Pure-scalar frames (`is_pure_scalar_frame == true`): O(1) skipped (`0` slots scanned!).
-    ///   - Mixed/ref frames: iterate ONLY set bits of `may_hold_ref` via `@ctz`, updating
-    ///     `refs[base + r]` IN PLACE when moving GC relocates an object!
+    ///   - Mixed/ref frames: iterate ONLY set bits of `may_hold_ref` via `@ctz`, reading `*GcObject`
+    ///     directly from `scalars[base + r]` when `tags[base + r].isManagedRef()` and updating
+    ///     `scalars[base + r]` IN PLACE when moving GC relocates an object!
     pub fn visitRoots(
         self: *VmRegFile,
         gc: *gc_mod.GenGc,
@@ -832,10 +796,10 @@ pub const VmRegFile = struct {
                 self.gc_stats.frames_skipped_pure_scalar += 1;
                 continue;
             }
-            const f_refs: [*]?*gc_mod.GcObject = if (frame_meta.is_overflow)
-                frame_meta.overflow.?.refs.ptr
+            const f_vals: [*]u64 = if (frame_meta.is_overflow)
+                frame_meta.overflow.?.scalars.ptr
             else
-                self.refs.ptr + frame_meta.base;
+                self.scalars.ptr + frame_meta.base;
             const f_tags: [*]const ValTag = if (frame_meta.is_overflow)
                 frame_meta.overflow.?.tags.ptr
             else
@@ -858,8 +822,10 @@ pub const VmRegFile = struct {
                     const r = wi * word_bits + bit;
                     if (r >= reg_count) break;
                     self.gc_stats.slots_scanned += 1;
-                    if (f_tags[r].isManagedRef() and f_refs[r] != null) {
-                        try updater(gc, &f_refs[r]);
+                    if (f_tags[r].isManagedRef() and f_vals[r] != 0) {
+                        var obj_opt: ?*gc_mod.GcObject = @ptrFromInt(@as(usize, @intCast(f_vals[r])));
+                        try updater(gc, &obj_opt);
+                        f_vals[r] = rawFromPtr(obj_opt);
                         self.gc_stats.roots_updated += 1;
                     }
                 }

@@ -110,7 +110,9 @@ struct EcsSoaLowerCtx {
   bool isWasm32 = false;
   bool canTrap = false;
   bool isFastMath = false;
-  llvm::AllocaInst *anyNanFlag = nullptr;
+  bool useLazyNanAccum = false;
+  llvm::Value *curAnyNan = nullptr;
+  llvm::PHINode *trapAnyNanPhi = nullptr;
 
   std::map<std::string, size_t> iterVarToAccessIdx;
   std::map<std::pair<size_t, std::string>, size_t> fieldToColIdx;
@@ -166,11 +168,13 @@ struct EcsSoaLowerCtx {
     if (srcF && dstF) {
       if (v->getType()->getPrimitiveSizeInBits() == dstTy->getPrimitiveSizeInBits()) return v;
       if (v->getType()->getPrimitiveSizeInBits() < dstTy->getPrimitiveSizeInBits()) {
-        return canonicalizeNan(ir.CreateFPExt(v, dstTy));
+        llvm::Value *ext = ir.CreateFPExt(v, dstTy);
+        return useLazyNanAccum ? ext : canonicalizeNan(ext);
       }
       // Checked f64->f32 must trap on finite overflow to +/-Inf; bail out to standard lowering.
       if (isChecked) return nullptr;
-      return canonicalizeNan(ir.CreateFPTrunc(v, dstTy));
+      llvm::Value *tr = ir.CreateFPTrunc(v, dstTy);
+      return useLazyNanAccum ? tr : canonicalizeNan(tr);
     }
     if (!srcF && dstF) {
       return isUnsignedScalarType(fromTy) ? ir.CreateUIToFP(v, dstTy) : ir.CreateSIToFP(v, dstTy);
@@ -237,10 +241,9 @@ struct EcsSoaLowerCtx {
     llvm::Value *casted = convertValue(val, valTy, col.scalarType);
     if (!casted || casted->getType() != col.elemTy) return false;
     if (casted->getType()->isFloatingPointTy() && !isFastMath) {
-      if (anyNanFlag) {
+      if (useLazyNanAccum && curAnyNan) {
         llvm::Value *isNan = ir.CreateFCmpUNO(casted, casted);
-        llvm::Value *prev = ir.CreateLoad(ir.getInt32Ty(), anyNanFlag);
-        ir.CreateStore(ir.CreateOr(prev, ir.CreateZExt(isNan, ir.getInt32Ty())), anyNanFlag);
+        curAnyNan = ir.CreateOr(curAnyNan, ir.CreateZExt(isNan, ir.getInt32Ty()), "any.nan.or");
       } else {
         casted = canonicalizeNan(casted);
       }
@@ -482,6 +485,9 @@ struct EcsSoaLowerCtx {
         isOv = ir.CreateAnd(ir.CreateICmpEQ(l, minVal), ir.CreateICmpEQ(r, neg1));
       }
       auto *okB = llvm::BasicBlock::Create(ctx, "div.ok", fn);
+      if (trapAnyNanPhi && curAnyNan) {
+        trapAnyNanPhi->addIncoming(curAnyNan, ir.GetInsertBlock());
+      }
       ir.CreateCondBr(isZero, trapExit, okB);
       ir.SetInsertPoint(okB);
       if (op == "/") {
@@ -646,18 +652,29 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       if (cs.isWrite && isFloatTypeName(cs.scalarType)) { hasWrittenFpCol = true; break; }
     }
 
-    llvm::IRBuilder<> ir(entryBB);
     (void)hasWrittenFpCol;
-    llvm::AllocaInst *anyNanAlloca = nullptr;
+    const bool useLazyNan = false;
+    llvm::IRBuilder<> ir(entryBB);
     llvm::Value *countArg = primaryFn->getArg(static_cast<unsigned>(countParamIdx));
     ir.CreateCondBr(ir.CreateICmpSGT(countArg, ir.getInt32(0)), prehdrBB, exitBB);
 
     ir.SetInsertPoint(prehdrBB);
     ir.CreateBr(bodyBB);
 
+    llvm::PHINode *trapNanPhi = nullptr;
+    if (useLazyNan) {
+      ir.SetInsertPoint(trapBB);
+      trapNanPhi = ir.CreatePHI(ir.getInt32Ty(), 4, "trap.any.nan");
+    }
+
     ir.SetInsertPoint(bodyBB);
     auto *rowPhi = ir.CreatePHI(ir.getInt32Ty(), 2, "row");
     rowPhi->addIncoming(ir.getInt32(0), prehdrBB);
+    llvm::PHINode *anyNanPhi = nullptr;
+    if (useLazyNan) {
+      anyNanPhi = ir.CreatePHI(ir.getInt32Ty(), 2, "any.nan");
+      anyNanPhi->addIncoming(ir.getInt32(0), prehdrBB);
+    }
 
     llvm::FastMathFlags ecsFmf;
     if (fnFastMath) {
@@ -667,7 +684,7 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       ecsFmf.setNoSignedZeros(true);
       ir.setFastMathFlags(ecsFmf);
     }
-    EcsSoaLowerCtx lctx{ctx, ir, primaryFn, trapBB, rowPhi, isWasm32, false, fnFastMath, anyNanAlloca, {}, {}, {}, {}, {}, {}};
+    EcsSoaLowerCtx lctx{ctx, ir, primaryFn, trapBB, rowPhi, isWasm32, false, fnFastMath, useLazyNan, anyNanPhi, trapNanPhi, {}, {}, {}, {}, {}, {}};
     for (size_t ai = 0; ai < queryLoop->iterVars.size(); ++ai) {
       lctx.iterVarToAccessIdx[queryLoop->iterVars[ai]] = ai;
     }
@@ -700,15 +717,21 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       continue;
     }
 
+    llvm::BasicBlock *latchB = ir.GetInsertBlock();
     llvm::Value *nextRow = ir.CreateAdd(rowPhi, ir.getInt32(1), "row.next", true, true);
-    rowPhi->addIncoming(nextRow, ir.GetInsertBlock());
+    rowPhi->addIncoming(nextRow, latchB);
+    if (anyNanPhi) {
+      anyNanPhi->addIncoming(lctx.curAnyNan, latchB);
+    }
     ir.CreateCondBr(ir.CreateICmpSLT(nextRow, countArg, "row.cont"), bodyBB, exitBB);
 
     ir.SetInsertPoint(exitBB);
-    if (anyNanAlloca) {
+    if (useLazyNan) {
+      auto *sawNan = ir.CreatePHI(ir.getInt32Ty(), 2, "exit.any.nan");
+      sawNan->addIncoming(ir.getInt32(0), entryBB);
+      sawNan->addIncoming(lctx.curAnyNan, latchB);
       auto *fixChkB = llvm::BasicBlock::Create(ctx, "nan.cold.loop", primaryFn);
       auto *retDoneB = llvm::BasicBlock::Create(ctx, "exit.ret", primaryFn);
-      llvm::Value *sawNan = ir.CreateLoad(ir.getInt32Ty(), anyNanAlloca);
       ir.CreateCondBr(ir.CreateICmpNE(sawNan, ir.getInt32(0)), fixChkB, retDoneB, mdb.createBranchWeights(1, 2000));
 
       ir.SetInsertPoint(fixChkB);
@@ -738,6 +761,31 @@ bool emitDualIsaEcsSoaKernels(const HirProgram &prog, const AotEmitOptions &opts
       trapBB->eraseFromParent();
     } else {
       ir.SetInsertPoint(trapBB);
+      if (useLazyNan && trapNanPhi) {
+        auto *trapFixChkB = llvm::BasicBlock::Create(ctx, "nan.cold.trap.loop", primaryFn);
+        auto *trapRetB = llvm::BasicBlock::Create(ctx, "trap.ret", primaryFn);
+        ir.CreateCondBr(ir.CreateICmpNE(trapNanPhi, ir.getInt32(0)), trapFixChkB, trapRetB,
+                        mdb.createBranchWeights(1, 2000));
+
+        ir.SetInsertPoint(trapFixChkB);
+        auto *tRow = ir.CreatePHI(ir.getInt32Ty(), 2, "tfix.row");
+        tRow->addIncoming(ir.getInt32(0), trapBB);
+        llvm::Value *tIdx = isWasm32 ? static_cast<llvm::Value *>(tRow)
+                                     : ir.CreateSExt(tRow, ir.getInt64Ty());
+        for (size_t ci = 0; ci < lctx.cols.size(); ++ci) {
+          const auto &cb = lctx.cols[ci];
+          if (!cb.isWrite || !cb.elemTy->isFloatingPointTy()) continue;
+          llvm::Value *gep = ir.CreateInBoundsGEP(cb.elemTy, cb.arg, tIdx);
+          llvm::Value *cur = ir.CreateAlignedLoad(cb.elemTy, gep, llvm::Align(cb.align));
+          llvm::Value *clean = lctx.canonicalizeNan(cur);
+          ir.CreateAlignedStore(clean, gep, llvm::Align(cb.align));
+        }
+        llvm::Value *tNext = ir.CreateAdd(tRow, ir.getInt32(1), "tfix.next", true, true);
+        tRow->addIncoming(tNext, trapFixChkB);
+        ir.CreateCondBr(ir.CreateICmpSLE(tNext, rowPhi), trapFixChkB, trapRetB);
+
+        ir.SetInsertPoint(trapRetB);
+      }
       ir.CreateRet(ir.CreateSub(ir.getInt32(-1), rowPhi));
     }
 

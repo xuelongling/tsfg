@@ -26,7 +26,8 @@ bool tryBindUnboxedVecConstStmt(FnLowerer &fl, const HirStmt &s, bool mayEscapeB
 bool tryLoadUnboxedVecLocalBoxed(FnLowerer &fl, llvm::StringRef varName, llvm::StringRef varTy, BoxedVal &outVal);
 bool tryLowerUnboxedVecFieldGet(FnLowerer &fl, const HirExpr *e, BoxedVal &outVal);
 void bindPostAllocScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal spanVal, llvm::StringRef spanTy,
-                                 bool nonEscapingFp = false);
+                                 bool nonEscapingFp = false, int32_t noAliasDomId = -1, int32_t noAliasSlotSeq = 0,
+                                 int32_t knownConstLen = -1);
 void bindParamScratchSpanPtr(FnLowerer &fl, LexicalBindingId bid, BoxedVal spanVal, llvm::StringRef spanTy,
                              bool attachNoAliasScope = false);
 

@@ -100,9 +100,46 @@ uint32_t FnLowerer::countVarsInStmt(const HirStmt &s) const {
   return c;
 }
 
+static bool exprDirectlyEscapesLocalName(const HirExpr *e, const std::string &name) {
+  if (!e) return false;
+  if ((e->kind == "call" || e->kind == "new" || e->kind == "method_call" ||
+       e->kind == "array_lit" || e->kind == "tuple_lit") ) {
+    for (const auto &a : e->args) {
+      if (a && a->kind == "local" && a->name == name) return true;
+    }
+  }
+  if (e->kind == "local" && e->name == name) return false;
+  return exprDirectlyEscapesLocalName(e->left.get(), name) ||
+         exprDirectlyEscapesLocalName(e->right.get(), name) ||
+         exprDirectlyEscapesLocalName(e->cond.get(), name) ||
+         exprDirectlyEscapesLocalName(e->thenExpr.get(), name) ||
+         exprDirectlyEscapesLocalName(e->elseExpr.get(), name) ||
+         exprDirectlyEscapesLocalName(e->receiver.get(), name);
+}
+
 uint32_t FnLowerer::countVarsInStmts(const std::vector<HirStmt> &stmts) const {
   uint32_t c = 0;
-  for (const auto &s : stmts) c += countVarsInStmt(s);
+  for (size_t i = 0; i < stmts.size(); ++i) {
+    const auto &s = stmts[i];
+    c += countVarsInStmt(s);
+    if (s.kind == "var" && mayHoldGcPtrTypeAot(s.type) && !s.mutableVar && !s.captured &&
+        s.envSlot < 0 && s.expr && s.expr->kind == "array_lit" && s.expr->args.size() <= 8) {
+      bool esc = false;
+      for (size_t j = i + 1; !esc && j < stmts.size(); ++j) {
+        const auto &sj = stmts[j];
+        if (sj.kind == "return" && sj.expr &&
+            ((sj.expr->kind == "local" && sj.expr->name == s.name) ||
+             exprDirectlyEscapesLocalName(sj.expr.get(), s.name))) {
+          esc = true;
+        } else if (sj.expr && exprDirectlyEscapesLocalName(sj.expr.get(), s.name)) {
+          esc = true;
+        }
+      }
+      // 17 = 1 (`array_lit` base expr slot) + 2 * 8 (max 8 unboxed literal element temp slots);
+      // live `var` binding slots are allocated separately via `getOrAllocVarSlot`.
+      if (esc && c >= 17) c -= 17;
+    }
+  }
   return c;
 }
 

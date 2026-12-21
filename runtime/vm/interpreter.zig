@@ -99,7 +99,7 @@ pub const VmInstance = struct {
     ecs_chunks: std.ArrayListUnmanaged(*const EcsChunkContext) = .empty,
 
     // Validity-bound Field & Method Inline Caches
-    scratch_cache: [4]ScratchCacheEntry = [_]ScratchCacheEntry{.{}} ** 4,
+    scratch_cache: [32]ScratchCacheEntry = [_]ScratchCacheEntry{.{}} ** 32,
     field_caches: [64]FieldInlineCache = [_]FieldInlineCache{.{}} ** 64,
     method_caches: [64]MethodInlineCache = [_]MethodInlineCache{.{}} ** 64,
     code_version_epoch: u64 = 1,
@@ -565,13 +565,11 @@ pub const VmInstance = struct {
         var overflow_node: OverflowRegFrame = undefined;
         var using_overflow = false;
         var frame_scalars: [*]u64 = undefined;
-        var frame_refs: [*]?*gc_mod.GcObject = undefined;
         var frame_tags: [*]ValTag = undefined;
 
         if (base_sp + aligned_count <= self.reg_file.scalars.len) {
             self.reg_file.sp = base_sp + aligned_count;
             frame_scalars = self.reg_file.scalars.ptr + base_sp;
-            frame_refs = self.reg_file.refs.ptr + base_sp;
             frame_tags = self.reg_file.tags.ptr + base_sp;
         } else {
             overflow_node = OverflowRegFrame.alloc(self.rt.allocator, reg_count) catch {
@@ -580,19 +578,19 @@ pub const VmInstance = struct {
             };
             using_overflow = true;
             frame_scalars = overflow_node.scalars.ptr;
-            frame_refs = overflow_node.refs.ptr;
             frame_tags = overflow_node.tags.ptr;
         }
 
-        // Zero-copy 3-plane argument transfer; pre-seed static-scalar entry tags on fused path.
-        const use_fused_path = self.limits.debug_hook == null and
+        // Zero-copy 2-plane argument transfer; pre-seed static-scalar entry tags on Inst8 fused path.
+        const use_fused_path = func.predecoded.has_inst8 and
+            self.limits.debug_hook == null and
             self.pgo_profiler == null and
             self.limits.use_superinstructions and
             !self.pgo_deopt.isPinnedUnfused(active_mod, self.mod, fn_idx);
 
-        var copy_res = VmRegFile.copyCallArgsIntoFrame(frame_scalars, frame_refs, frame_tags, func.param_count, call_args);
+        var copy_res = VmRegFile.copyCallArgsIntoFrame(frame_scalars, frame_tags, func.param_count, call_args);
         if (use_fused_path) {
-            VmRegFile.initFusedEntryTags(frame_scalars, frame_refs, frame_tags, copy_res.copied, reg_count, &func.predecoded, &copy_res.entry_ref_mask);
+            VmRegFile.initFusedEntryTags(frame_scalars, frame_tags, copy_res.copied, reg_count, &func.predecoded, &copy_res.entry_ref_mask);
         } else if (copy_res.copied < reg_count) {
             @memset(frame_scalars[copy_res.copied..reg_count], 0);
             @memset(frame_tags[copy_res.copied..reg_count], .@"undefined");
@@ -626,7 +624,7 @@ pub const VmInstance = struct {
                 }
                 if (copy_res.has_high_ref) {
                     for (64..copy_res.copied) |hi| {
-                        if (hi < bc.MAX_REGS and frame_tags[hi].isManagedRef() and frame_refs[hi] != null) {
+                        if (hi < bc.MAX_REGS and frame_tags[hi].isManagedRef() and frame_scalars[hi] != 0) {
                             eff_mask.set(hi);
                         }
                     }
@@ -636,7 +634,7 @@ pub const VmInstance = struct {
                     if (using_overflow) {
                         overflow_node.free(self.rt.allocator);
                     } else {
-                        for (0..copy_res.copied) |k| frame_refs[k] = null;
+                        for (0..copy_res.copied) |k| frame_tags[k] = .@"undefined";
                         self.reg_file.sp = base_sp;
                     }
                     self.setAbort("r05-execution-abort-oom", entry_span);
@@ -659,7 +657,7 @@ pub const VmInstance = struct {
             if (using_overflow) {
                 overflow_node.free(self.rt.allocator);
             } else {
-                for (0..copy_res.copied) |k| frame_refs[k] = null;
+                for (0..copy_res.copied) |k| frame_tags[k] = .@"undefined";
                 self.reg_file.sp = base_sp;
             }
             self.setAbort("r05-execution-abort-oom", entry_span);
@@ -670,7 +668,6 @@ pub const VmInstance = struct {
         var fctx = FrameExecCtx{
             .frame = .{
                 .scalars = frame_scalars,
-                .refs = frame_refs,
                 .tags = frame_tags,
                 .len = reg_count,
                 .may_hold_ref = mask_ptr,
@@ -684,7 +681,6 @@ pub const VmInstance = struct {
             const top_af = self.reg_file.frames.pop().?;
             VmRegFile.clearFrameRefsOnExit(.{
                 .scalars = frame_scalars,
-                .refs = frame_refs,
                 .tags = frame_tags,
                 .len = reg_count,
                 .may_hold_ref = self.reg_file.maskPtrFor(&top_af),

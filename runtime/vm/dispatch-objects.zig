@@ -145,10 +145,11 @@ pub fn execObjectOp(
                 self.trapAt(tctx, 0, 1, "r01-t-bounds", "r01-references");
                 return .{ .ret = TypedVal.undef() };
             }
+            const child = if (val_tag.isManagedRef()) frame.getManagedObj(ins.dst) else null;
             obj.scalars[1 + 2 * fidx] = @intFromEnum(val_tag);
-            obj.scalars[1 + 2 * fidx + 1] = frame.readRaw(ins.dst);
+            obj.scalars[1 + 2 * fidx + 1] = if (val_tag.isManagedRef()) (if (child) |c| c.id else 0) else frame.readRaw(ins.dst);
             if (val_tag.isManagedRef()) {
-                self.rt.gc.writeEdge(obj, fidx, frame.getManagedObj(ins.dst)) catch {
+                self.rt.gc.writeEdge(obj, fidx, child) catch {
                     self.abortAt(tctx, 0, 1, "r05-execution-abort-oom");
                     return .{ .ret = TypedVal.undef() };
                 };

@@ -1023,28 +1023,71 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       }
 
       if (overrides.size() > 1) {
-        auto resSlot = allocLocalSlot(e->type);
-        auto tid = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(recv.pay)});
+        auto tid64 = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(recv.pay)});
+        auto tid32 = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i32Ty, tid64);
+        auto *dispB = mb.b.getInsertionBlock();
         auto *doneB = createBlock();
-        for (size_t i = 0; i < overrides.size(); ++i) {
-          auto *callB = createBlock();
-          auto *nextB = (i + 1 < overrides.size()) ? createBlock() : callB;
-          if (i + 1 < overrides.size()) {
-            auto isMatch = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, tid, mb.cI64(overrides[i].first));
-            mlir::cf::CondBranchOp::create(mb.b, loc(), isMatch, callB, nextB);
-          } else {
-            mlir::cf::BranchOp::create(mb.b, loc(), callB);
+        doneB->addArgument(mb.i16Ty, loc());
+        doneB->addArgument(mb.i64Ty, loc());
+
+        // Group concrete descendant type IDs that share the same resolved target fnIdx!
+        struct ChaTargetGroup {
+          uint32_t fnIdx;
+          llvm::SmallVector<int32_t, 4> typeIds;
+          mlir::Block *blk = nullptr;
+        };
+        llvm::SmallVector<ChaTargetGroup, 8> groups;
+        for (const auto &ov : overrides) {
+          bool appended = false;
+          for (auto &g : groups) {
+            if (g.fnIdx == ov.second) {
+              g.typeIds.push_back(static_cast<int32_t>(ov.first));
+              appended = true;
+              break;
+            }
           }
-          mb.b.setInsertionPointToStart(callB);
-          BoxedVal rv = emitCallToFunction(overrides[i].second, mb.prog.functions[overrides[i].second].id, nullptr, cargs, true);
-          if (!isTerminated()) {
-            storeSlot(resSlot, rv);
-            mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+          if (!appended) {
+            ChaTargetGroup ng;
+            ng.fnIdx = ov.second;
+            ng.typeIds.push_back(static_cast<int32_t>(ov.first));
+            ng.blk = createBlock();
+            groups.push_back(std::move(ng));
           }
-          if (i + 1 < overrides.size()) mb.b.setInsertionPointToStart(nextB);
         }
+
+        for (auto &g : groups) {
+          mb.b.setInsertionPointToStart(g.blk);
+          BoxedVal rv = emitCallToFunction(g.fnIdx, mb.prog.functions[g.fnIdx].id, nullptr, cargs, true);
+          if (!isTerminated()) {
+            mlir::cf::BranchOp::create(mb.b, loc(), doneB, mlir::ValueRange{rv.tag, rv.pay});
+          }
+        }
+
+        mb.b.setInsertionPointToEnd(dispB);
+        if (groups.size() == 2 && groups[0].typeIds.size() == 1) {
+          auto isMatch = mlir::arith::CmpIOp::create(
+              mb.b, loc(), mlir::arith::CmpIPredicate::eq, tid32, mb.cI32(groups[0].typeIds[0]));
+          mlir::cf::CondBranchOp::create(mb.b, loc(), isMatch, groups[0].blk, groups[1].blk);
+        } else {
+          llvm::SmallVector<int32_t, 16> caseVals;
+          llvm::SmallVector<mlir::Block *, 16> caseBlks;
+          llvm::SmallVector<mlir::ValueRange, 16> caseOps;
+          for (size_t gi = 0; gi + 1 < groups.size(); ++gi) {
+            for (int32_t tidVal : groups[gi].typeIds) {
+              caseVals.push_back(tidVal);
+              caseBlks.push_back(groups[gi].blk);
+              caseOps.push_back(mlir::ValueRange{});
+            }
+          }
+          mlir::cf::SwitchOp::create(mb.b, loc(), tid32, groups.back().blk, mlir::ValueRange{},
+                                     caseVals, caseBlks, caseOps);
+        }
+
         mb.b.setInsertionPointToStart(doneB);
-        return loadSlot(resSlot);
+        if (doneB->hasNoPredecessors()) {
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+        }
+        return {doneB->getArgument(0), doneB->getArgument(1)};
       }
       auto fit = mb.fnIdxById.find(e->target);
       if (fit == mb.fnIdxById.end()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};

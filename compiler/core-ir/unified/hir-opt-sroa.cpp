@@ -1603,6 +1603,194 @@ bool canExpandInitExpr(const HirExpr *initE, const CtorExpansionPlan &plan) {
   return false;
 }
 
+using ConstValueGlobalFieldMap = std::map<std::string, std::map<std::string, std::unique_ptr<HirExpr>>>;
+
+void collectImmutableValueGlobalFields(const HirProgram &prog, ConstValueGlobalFieldMap &outMap) {
+  outMap.clear();
+  if (prog.initOrder.empty() || prog.globals.empty()) return;
+
+  std::set<std::string> initFnSet(prog.initOrder.begin(), prog.initOrder.end());
+  std::set<std::string> writtenOutsideInit;
+  for (const auto &fn : prog.functions) {
+    if (initFnSet.count(fn.id)) continue;
+    collectWrittenGlobalsStmts(fn.body, writtenOutsideInit);
+  }
+
+  const std::string &firstInitId = prog.initOrder[0];
+  auto fit = prog.fnIndexById.find(firstInitId);
+  if (fit == prog.fnIndexById.end()) return;
+  const HirFunction &initFn = prog.functions[fit->second];
+
+  std::map<std::string, std::unique_ptr<HirExpr>> knownScalarGlobals;
+  for (size_t i = 0; i < initFn.body.size(); ++i) {
+    const HirStmt &s = initFn.body[i];
+    if (s.kind == "empty") continue;
+    if (s.kind == "expr" && s.expr && s.expr->kind == "assign" &&
+        (s.expr->op.empty() || s.expr->op == "=") &&
+        s.expr->left && s.expr->left->kind == "global") {
+      const std::string &gid = s.expr->left->target;
+      const HirGlobal *g = prog.findGlobal(gid);
+      if (auto sval = tryEvalPureConstExpr(s.expr->right.get(), knownScalarGlobals)) {
+        if (g && !g->mutableVar && !writtenOutsideInit.count(gid) && g->type == sval->type) {
+          knownScalarGlobals[gid] = std::move(sval);
+        }
+        continue;
+      }
+      const HirExpr *rhs = s.expr->right.get();
+      CtorExpansionPlan plan;
+      if (g && !g->mutableVar && !writtenOutsideInit.count(gid) && rhs && rhs->kind == "new" &&
+          analyzeSimpleSroaType(prog, g->type, /*allowClassTypes=*/false, plan) &&
+          plan.td && prog.hasFrozenValueImmutability && prog.immutableValueTypeIds.count(plan.td->id) &&
+          plan.isDirectIdentityCtor && canExpandInitExpr(rhs, plan) &&
+          rhs->args.size() == plan.orderedFields.size()) {
+        std::map<std::string, std::unique_ptr<HirExpr>> fieldLits;
+        bool allPureConst = true;
+        for (size_t k = 0; k < rhs->args.size(); ++k) {
+          auto flit = tryEvalPureConstExpr(rhs->args[k].get(), knownScalarGlobals);
+          if (!flit || !isPureScalarLiteral(flit.get()) ||
+              flit->type != plan.orderedFields[k]->type) {
+            allPureConst = false;
+            break;
+          }
+          fieldLits[plan.orderedFields[k]->name] = std::move(flit);
+        }
+        if (allPureConst) {
+          bool writtenAgain = false;
+          for (const auto &otherInitId : prog.initOrder) {
+            auto ofit = prog.fnIndexById.find(otherInitId);
+            if (ofit == prog.fnIndexById.end()) continue;
+            const HirFunction &ofn = prog.functions[ofit->second];
+            size_t startJ = (otherInitId == firstInitId) ? (i + 1) : 0;
+            for (size_t j = startJ; j < ofn.body.size(); ++j) {
+              std::set<std::string> laterW;
+              collectWrittenGlobalsStmts(llvm::ArrayRef<HirStmt>(ofn.body[j]), laterW);
+              if (laterW.count(gid)) { writtenAgain = true; break; }
+            }
+            if (writtenAgain) break;
+          }
+          if (!writtenAgain) {
+            outMap[gid] = std::move(fieldLits);
+          }
+          continue;
+        }
+      }
+    }
+    break;
+  }
+}
+
+void foldImmutableValueGlobalFieldsInExpr(
+    std::unique_ptr<HirExpr> &e,
+    const ConstValueGlobalFieldMap &valGlobalFields,
+    const std::map<std::string, std::string> &localAliasToGid,
+    uint32_t &foldedCount,
+    bool isLVal = false) {
+  if (!e) return;
+  if (e->kind == "assign") {
+    foldImmutableValueGlobalFieldsInExpr(e->left, valGlobalFields, localAliasToGid, foldedCount, true);
+    foldImmutableValueGlobalFieldsInExpr(e->right, valGlobalFields, localAliasToGid, foldedCount, false);
+    return;
+  }
+  if ((e->kind == "unary" || e->kind == "update") && (e->op == "++" || e->op == "--")) {
+    foldImmutableValueGlobalFieldsInExpr(e->left, valGlobalFields, localAliasToGid, foldedCount, true);
+    return;
+  }
+  foldImmutableValueGlobalFieldsInExpr(e->left, valGlobalFields, localAliasToGid, foldedCount, false);
+  foldImmutableValueGlobalFieldsInExpr(e->right, valGlobalFields, localAliasToGid, foldedCount, false);
+  foldImmutableValueGlobalFieldsInExpr(e->cond, valGlobalFields, localAliasToGid, foldedCount, false);
+  foldImmutableValueGlobalFieldsInExpr(e->thenExpr, valGlobalFields, localAliasToGid, foldedCount, false);
+  foldImmutableValueGlobalFieldsInExpr(e->elseExpr, valGlobalFields, localAliasToGid, foldedCount, false);
+  foldImmutableValueGlobalFieldsInExpr(e->receiver, valGlobalFields, localAliasToGid, foldedCount, false);
+  for (auto &a : e->args) foldImmutableValueGlobalFieldsInExpr(a, valGlobalFields, localAliasToGid, foldedCount, false);
+  for (auto &p : e->props) foldImmutableValueGlobalFieldsInExpr(p.value, valGlobalFields, localAliasToGid, foldedCount, false);
+
+  if (!isLVal && e->kind == "prop_get" && !e->optional && e->target.empty() && e->receiver && !e->name.empty()) {
+    std::string gid;
+    if (e->receiver->kind == "global") {
+      gid = e->receiver->target;
+    } else if (e->receiver->kind == "local") {
+      auto ait = localAliasToGid.find(e->receiver->name);
+      if (ait != localAliasToGid.end()) gid = ait->second;
+    }
+    if (!gid.empty()) {
+      auto git = valGlobalFields.find(gid);
+      if (git != valGlobalFields.end()) {
+        auto fit = git->second.find(e->name);
+        if (fit != git->second.end() && fit->second && fit->second->type == e->type) {
+          HirSpan sp = e->span;
+          e = cloneExpr(fit->second.get());
+          e->span = sp;
+          foldedCount++;
+        }
+      }
+    }
+  }
+}
+
+void foldImmutableValueGlobalFieldsInStmts(
+    std::vector<HirStmt> &stmts,
+    const ConstValueGlobalFieldMap &valGlobalFields,
+    const std::map<std::string, std::string> &localAliasToGid,
+    uint32_t &foldedCount) {
+  for (auto &s : stmts) {
+    foldImmutableValueGlobalFieldsInExpr(s.expr, valGlobalFields, localAliasToGid, foldedCount);
+    foldImmutableValueGlobalFieldsInExpr(s.cond, valGlobalFields, localAliasToGid, foldedCount);
+    foldImmutableValueGlobalFieldsInExpr(s.update, valGlobalFields, localAliasToGid, foldedCount);
+    if (s.init) {
+      std::vector<HirStmt> tmp;
+      tmp.push_back(std::move(*s.init));
+      foldImmutableValueGlobalFieldsInStmts(tmp, valGlobalFields, localAliasToGid, foldedCount);
+      *s.init = std::move(tmp[0]);
+    }
+    foldImmutableValueGlobalFieldsInStmts(s.thenStmts, valGlobalFields, localAliasToGid, foldedCount);
+    foldImmutableValueGlobalFieldsInStmts(s.elseStmts, valGlobalFields, localAliasToGid, foldedCount);
+    foldImmutableValueGlobalFieldsInStmts(s.body, valGlobalFields, localAliasToGid, foldedCount);
+    foldImmutableValueGlobalFieldsInStmts(s.catchBody, valGlobalFields, localAliasToGid, foldedCount);
+    foldImmutableValueGlobalFieldsInStmts(s.finallyBody, valGlobalFields, localAliasToGid, foldedCount);
+    for (auto &c : s.cases) {
+      foldImmutableValueGlobalFieldsInExpr(c.test, valGlobalFields, localAliasToGid, foldedCount);
+      foldImmutableValueGlobalFieldsInStmts(c.body, valGlobalFields, localAliasToGid, foldedCount);
+    }
+  }
+}
+
+void runImmutableValueGlobalFieldFolding(HirProgram &prog,
+                                         const ConstValueGlobalFieldMap &valGlobalFields,
+                                         uint32_t &foldedCount) {
+  if (valGlobalFields.empty() || prog.initOrder.empty()) return;
+  std::set<std::string> reachableFromInit(prog.initOrder.begin(), prog.initOrder.end());
+  std::vector<std::string> worklist(prog.initOrder.begin(), prog.initOrder.end());
+  bool sawIndirect = false;
+  while (!worklist.empty()) {
+    std::string curId = std::move(worklist.back());
+    worklist.pop_back();
+    auto fit = prog.fnIndexById.find(curId);
+    if (fit == prog.fnIndexById.end()) continue;
+    std::set<std::string> nexts;
+    collectCallGraphTargetsStmts(prog, prog.functions[fit->second].body, nexts, sawIndirect);
+    for (const auto &nid : nexts) {
+      if (reachableFromInit.insert(nid).second) worklist.push_back(nid);
+    }
+  }
+  if (sawIndirect) return;
+
+  for (auto &fn : prog.functions) {
+    if (reachableFromInit.count(fn.id)) continue;
+    if (fn.kind == "gpu_kernel" || fn.kind == "ecs_system" || fn.kind == "module_init" ||
+        fn.ecsSystem.has_value() || fn.gpuKernel.has_value()) {
+      continue;
+    }
+    std::map<std::string, std::string> localAliasToGid;
+    for (const auto &st : fn.body) {
+      if (st.kind == "var" && !st.mutableVar && !st.captured && st.envSlot < 0 &&
+          st.expr && st.expr->kind == "global" && valGlobalFields.count(st.expr->target)) {
+        localAliasToGid[st.name] = st.expr->target;
+      }
+    }
+    foldImmutableValueGlobalFieldsInStmts(fn.body, valGlobalFields, localAliasToGid, foldedCount);
+  }
+}
+
 void emitExpandedCtorToFieldVars(
     const HirExpr *initE,
     const CtorExpansionPlan &plan,
@@ -2236,10 +2424,64 @@ void checkSoaEscapeExpr(const HirExpr *e, std::map<std::string, SoaArrayCandidat
   for (const auto &p : e->props) checkSoaEscapeExpr(p.value.get(), cands);
 }
 
+bool matchLocalSoaWholeElemSetStmt(const HirStmt &s,
+                                   const std::map<std::string, SoaArrayCandidate> &cands,
+                                   std::string &arrNameOut,
+                                   const HirExpr *&idxOut,
+                                   const HirExpr *&rhsOut) {
+  arrNameOut.clear();
+  idxOut = nullptr;
+  rhsOut = nullptr;
+  if (s.kind != "expr" || !s.expr) return false;
+  const HirExpr *ex = s.expr.get();
+  if (ex->kind == "elem_set" && (ex->op.empty() || ex->op == "=") && !ex->optional &&
+      ex->args.size() == 2 && ex->receiver && ex->receiver->kind == "local") {
+    auto it = cands.find(ex->receiver->name);
+    if (it != cands.end() && canExpandInitExpr(ex->args[1].get(), it->second.elemPlan)) {
+      arrNameOut = ex->receiver->name;
+      idxOut = ex->args[0].get();
+      rhsOut = ex->args[1].get();
+      return idxOut && rhsOut;
+    }
+  }
+  if (ex->kind == "assign" && (ex->op.empty() || ex->op == "=") && ex->left &&
+      ex->left->kind == "elem_get" && !ex->left->optional &&
+      ex->left->receiver && ex->left->receiver->kind == "local") {
+    auto it = cands.find(ex->left->receiver->name);
+    if (it != cands.end() && canExpandInitExpr(ex->right.get(), it->second.elemPlan)) {
+      arrNameOut = ex->left->receiver->name;
+      idxOut = !ex->left->args.empty() ? ex->left->args[0].get() : ex->left->right.get();
+      rhsOut = ex->right.get();
+      return idxOut && rhsOut;
+    }
+  }
+  return false;
+}
+
 void checkSoaEscapeStmts(llvm::ArrayRef<HirStmt> stmts,
                          std::map<std::string, SoaArrayCandidate> &cands) {
   for (const auto &s : stmts) {
-    if (s.kind == "var" && cands.count(s.name)) {
+    if (s.kind == "var") {
+      auto vit = cands.find(s.name);
+      if (vit != cands.end()) {
+        if (s.expr && s.expr->kind == "array_lit") {
+          for (const auto &el : s.expr->args) {
+            if (!el) continue;
+            for (const auto &a : el->args) checkSoaEscapeExpr(a.get(), cands);
+            for (const auto &p : el->props) checkSoaEscapeExpr(p.value.get(), cands);
+          }
+        }
+        continue;
+      }
+    }
+    std::string wholeSetArr;
+    const HirExpr *wholeIdx = nullptr;
+    const HirExpr *wholeRhs = nullptr;
+    if (matchLocalSoaWholeElemSetStmt(s, cands, wholeSetArr, wholeIdx, wholeRhs)) {
+      cands[wholeSetArr].elemFieldAccesses++;
+      checkSoaEscapeExpr(wholeIdx, cands);
+      for (const auto &a : wholeRhs->args) checkSoaEscapeExpr(a.get(), cands);
+      for (const auto &p : wholeRhs->props) checkSoaEscapeExpr(p.value.get(), cands);
       continue;
     }
     if (s.kind == "expr" && s.expr && s.expr->kind == "arr_op" && s.expr->op == "push" &&
@@ -2278,7 +2520,7 @@ void collectSoaDeclsStmts(const HirProgram &prog, llvm::ArrayRef<HirStmt> stmts,
                           uint32_t &tmpCounter) {
   for (const auto &s : stmts) {
     if (s.kind == "var" && !s.mutableVar && !s.captured && s.envSlot < 0 && !s.name.empty() &&
-        s.expr && s.expr->kind == "array_lit" && s.expr->args.empty()) {
+        s.expr && s.expr->kind == "array_lit") {
       auto dit = declCounts.find(s.name);
       std::string elemTy = unwrapSimpleArrayElem(s.type);
       if (dit != declCounts.end() && dit->second == 1 && !elemTy.empty()) {
@@ -2287,6 +2529,12 @@ void collectSoaDeclsStmts(const HirProgram &prog, llvm::ArrayRef<HirStmt> stmts,
           bool allPackableScalar = true;
           for (const auto *f : plan.orderedFields) {
             if (!isPackablePureScalarFieldType(f->type)) { allPackableScalar = false; break; }
+          }
+          for (const auto &el : s.expr->args) {
+            if (!el || el->kind == "spread" || !canExpandInitExpr(el.get(), plan)) {
+              allPackableScalar = false;
+              break;
+            }
           }
           if (allPackableScalar) {
             SoaArrayCandidate ac;
@@ -2397,8 +2645,29 @@ void rewriteSoaStmts(std::vector<HirStmt> &stmts,
       auto it = active.find(s.name);
       if (it != active.end()) {
         const auto &ac = it->second;
-        for (size_t i = 0; i < ac.colVars.size(); ++i) {
-          std::string arrTy = ac.elemPlan.orderedFields[i]->type + "[]";
+        const size_t K = ac.colVars.size();
+        const size_t M = (s.expr && s.expr->kind == "array_lit") ? s.expr->args.size() : 0;
+        std::vector<std::vector<std::string>> elemFieldVars(M);
+        for (size_t m = 0; m < M; ++m) {
+          rewriteSoaExpr(s.expr->args[m], active);
+          std::string pfx = "__soa_init_" + std::to_string(tmpCounter++) + "_";
+          for (size_t i = 0; i < K; ++i) {
+            std::string tv = pfx + std::to_string(i);
+            elemFieldVars[m].push_back(tv);
+            HirStmt fv;
+            fv.kind = "var";
+            fv.name = tv;
+            fv.type = ac.elemPlan.orderedFields[i]->type;
+            fv.mutableVar = true;
+            fv.expr = makeDefaultLiteralForType(fv.type, s.span);
+            fv.span = s.span;
+            out.push_back(std::move(fv));
+          }
+          emitExpandedCtorToFieldVars(s.expr->args[m].get(), ac.elemPlan, elemFieldVars[m], out, tmpCounter);
+        }
+        for (size_t i = 0; i < K; ++i) {
+          std::string fTy = ac.elemPlan.orderedFields[i]->type;
+          std::string arrTy = fTy + "[]";
           HirStmt cv;
           cv.kind = "var";
           cv.name = ac.colVars[i];
@@ -2408,9 +2677,70 @@ void rewriteSoaStmts(std::vector<HirStmt> &stmts,
           al->kind = "array_lit";
           al->type = arrTy;
           al->span = s.span;
+          for (size_t m = 0; m < M; ++m) {
+            al->args.push_back(makeLocalExpr(elemFieldVars[m][i], fTy, s.span));
+          }
           cv.expr = std::move(al);
           cv.span = s.span;
           out.push_back(std::move(cv));
+        }
+        continue;
+      }
+    }
+    {
+      std::string wholeSetArr;
+      const HirExpr *wholeIdx = nullptr;
+      const HirExpr *wholeRhs = nullptr;
+      if (matchLocalSoaWholeElemSetStmt(s, active, wholeSetArr, wholeIdx, wholeRhs)) {
+        const auto &ac = active.at(wholeSetArr);
+        const size_t K = ac.colVars.size();
+        auto idxClone = cloneExpr(wholeIdx);
+        auto rhsClone = cloneExpr(wholeRhs);
+        rewriteSoaExpr(idxClone, active);
+        rewriteSoaExpr(rhsClone, active);
+        if (!isTrivialPureDupSafe(idxClone.get())) {
+          std::string idxTy = idxClone->type.empty() ? "i32" : idxClone->type;
+          std::string idxVar = "__soa_idx_" + std::to_string(tmpCounter++);
+          HirStmt ivs;
+          ivs.kind = "var";
+          ivs.name = idxVar;
+          ivs.type = idxTy;
+          ivs.mutableVar = false;
+          ivs.expr = std::move(idxClone);
+          ivs.span = s.span;
+          out.push_back(std::move(ivs));
+          idxClone = makeLocalExpr(idxVar, idxTy, s.span);
+        }
+        std::vector<std::string> elemTmpVars;
+        std::string pfx = "__soa_set_" + std::to_string(tmpCounter++) + "_";
+        for (size_t i = 0; i < K; ++i) {
+          std::string tv = pfx + std::to_string(i);
+          elemTmpVars.push_back(tv);
+          HirStmt fv;
+          fv.kind = "var";
+          fv.name = tv;
+          fv.type = ac.elemPlan.orderedFields[i]->type;
+          fv.mutableVar = true;
+          fv.expr = makeDefaultLiteralForType(fv.type, s.span);
+          fv.span = s.span;
+          out.push_back(std::move(fv));
+        }
+        emitExpandedCtorToFieldVars(rhsClone.get(), ac.elemPlan, elemTmpVars, out, tmpCounter);
+        for (size_t i = 0; i < K; ++i) {
+          std::string fTy = ac.elemPlan.orderedFields[i]->type;
+          auto se = std::make_unique<HirExpr>();
+          se->kind = "elem_set";
+          se->op = "=";
+          se->type = fTy;
+          se->receiver = makeLocalExpr(ac.colVars[i], fTy + "[]", s.span);
+          se->args.push_back(cloneExpr(idxClone.get()));
+          se->args.push_back(makeLocalExpr(elemTmpVars[i], fTy, s.span));
+          se->span = s.span;
+          HirStmt es;
+          es.kind = "expr";
+          es.expr = std::move(se);
+          es.span = s.span;
+          out.push_back(std::move(es));
         }
         continue;
       }
@@ -5358,8 +5688,11 @@ HirSroaOptStats runHirValueSroaAndFlatArrayPass(HirProgram &prog, const HirSroaO
   // 0. Freeze true source-level `@value` immutability BEFORE inlining `@value` constructors!
   prog.freezeImmutableValueTypes();
 
-  // 1a. Fold proven TDZ-free immutable module-constant scalar literals across all functions.
+  // 1a. Fold proven TDZ-free immutable module-constant scalar literals across all functions,
+  //     and record TDZ-free immutable `@value` global constant fields (`HORIZONTAL`, `VERTICAL`).
   runConstGlobalFolding(prog, stats);
+  ConstValueGlobalFieldMap constValGlobalFields;
+  collectImmutableValueGlobalFields(prog, constValGlobalFields);
 
   // 1b. Hoist remaining post-init proven TDZ-free immutable globals read inside loops into
   //     function-entry `const` local slots (`TERRAIN`, `GSCORE`, `POS_X`, etc.).
@@ -5397,6 +5730,7 @@ HirSroaOptStats runHirValueSroaAndFlatArrayPass(HirProgram &prog, const HirSroaO
     }
     if (stats.inlinedCalls == prevInlined) break;
   }
+  runImmutableValueGlobalFieldFolding(prog, constValGlobalFields, stats.foldedGlobals);
 
   // 2a. Unbox pure-scalar immutable `@value` parameters of non-escaping internal free functions
   //     (`recurseVoxel`, `putIntoVoxelMap`, `isInVoxel`), followed by 1 inline cleanup round so
@@ -5410,6 +5744,7 @@ HirSroaOptStats runHirValueSroaAndFlatArrayPass(HirProgram &prog, const HirSroaO
       }
       inlineCallsInStmtList(prog, fn, fn.body, true, tmpCounter, stats.inlinedCalls);
     }
+    runImmutableValueGlobalFieldFolding(prog, constValGlobalFields, stats.foldedGlobals);
   }
 
   // 2b. Propagate immutable non-escaping `const el = arr[i]` / `const el = this.arr[i]` aliases

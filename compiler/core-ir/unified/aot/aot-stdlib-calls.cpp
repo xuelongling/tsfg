@@ -855,7 +855,17 @@ BoxedVal FnLowerer::lowerMathOpExpr(const HirExpr *e) {
                                  : mlir::LLVM::FTruncOp::create(mb.b, loc(), mb.f64Ty, d).getResult());
     return {mb.cI16(TAG_F64), mb.canonF64(res)};
   }
-  if ((e->op == "sqrt" || e->op == "sin" || e->op == "cos" || e->op == "tan" ||
+  if (e->op == "sqrt" && !e->args.empty()) {
+    BoxedVal a = lowerExpr(e->args[0].get());
+    auto d = extractMathF64(a, e->args[0] ? llvm::StringRef(e->args[0]->type) : llvm::StringRef("f64"));
+    auto isNeg = mlir::arith::CmpFOp::create(mb.b, loc(), mlir::arith::CmpFPredicate::OLT, d, cF64(0.0));
+    auto qnanF = mlir::arith::BitcastOp::create(
+        mb.b, loc(), mb.f64Ty, mb.cI64(static_cast<int64_t>(0x7ff8000000000000ULL))).getResult();
+    auto safeD = mlir::arith::SelectOp::create(mb.b, loc(), isNeg, qnanF, d).getResult();
+    auto res = mlir::LLVM::SqrtOp::create(mb.b, loc(), mb.f64Ty, safeD).getResult();
+    return {mb.cI16(TAG_F64), mb.canonF64(res)};
+  }
+  if ((e->op == "sin" || e->op == "cos" || e->op == "tan" ||
        e->op == "asin" || e->op == "acos" || e->op == "atan" ||
        e->op == "exp" || e->op == "log" || e->op == "cbrt") &&
       !e->args.empty()) {

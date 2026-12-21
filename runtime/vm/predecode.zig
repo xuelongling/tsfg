@@ -1,14 +1,28 @@
 // SPDX-License-Identifier: MIT
-//! Post-Verification Immutable Predecoded Instruction Stream & Cold Diagnostic Side Table.
-//! Separates compact 16-byte aligned hot `PredecodedInst` dispatch data from cold
-//! source-map spans and trap-budget metadata, with exact load-time memory accounting.
+//! Post-Verification Immutable Predecoded Instruction Stream & Cold Diagnostic Side Table (VM-4B).
+//! Separates compact 8-byte hot `Inst8` dispatch stream (`8` instructions per 64-byte L1d cache line)
+//! from 16-byte sidecar/unfused `PredecodedInst`, per-site `array_ics`, source-map spans, and
+//! trap-budget metadata, with exact load-time memory accounting.
 const std = @import("std");
 const bc = @import("../tsfg-bytecode.zig");
 const super_mod = @import("superinstructions.zig");
 pub const regtypes = @import("predecode-regtypes.zig");
 
-/// Compact 16-byte hot predecoded instruction (4 instructions per 64-byte cache line).
-/// Never carries source-map offsets; all diagnostic/debug anchors live in `ColdSideTable`.
+/// Sentinel `u8` register encoding in `Inst8` corresponding to `0xFFFF` ("no register").
+pub const NO_REG8: u8 = 0xFF;
+
+/// Ultra-compact 8-byte hot fused instruction (`8` instructions per 64-byte L1d cache line, VM-4B).
+/// Active for all functions with `reg_count <= 255` (register indices `0..254`, sentinel `0xFF`).
+pub const Inst8 = extern struct {
+    op: u8,
+    dst: u8 = 0,
+    a: u8 = 0,
+    b: u8 = 0,
+    imm32: i32 = 0,
+};
+
+/// 16-byte predecoded instruction used for `unfused_stream` (1:1 disk PCs up to `MAX_REGS = 512`)
+/// and as the sidecar `extra`/`u16` metadata table indexed by `pc` on rare multi-operand super-ops.
 pub const PredecodedInst = extern struct {
     op: u8,
     phys_cost: u8 = 1,
@@ -20,6 +34,8 @@ pub const PredecodedInst = extern struct {
 };
 
 comptime {
+    if (@sizeOf(Inst8) != 8) @compileError("Inst8 must be 8 bytes");
+    if (@alignOf(Inst8) > 8) @compileError("Inst8 alignment must not exceed 8");
     if (@sizeOf(PredecodedInst) != 16) @compileError("PredecodedInst must be 16 bytes");
     if (@alignOf(PredecodedInst) > 16) @compileError("PredecodedInst alignment must not exceed 16");
 }
@@ -151,10 +167,14 @@ comptime {
 
 /// Immutable post-verification predecoded function state owned by `VerifiedFunction`.
 pub const PredecodedFunction = struct {
-    /// 16-byte aligned unfused hot instruction stream (1:1 with disk PCs; used under DebugHook & --unfused).
+    /// 16-byte aligned unfused instruction stream (1:1 with disk PCs; used under DebugHook & --unfused).
     unfused_stream: []align(16) const PredecodedInst = &.{},
-    /// 16-byte aligned compacted superinstruction-fused hot instruction stream.
+    /// 16-byte aligned compacted superinstruction-fused sidecar stream (`extra` / `u16` operands / cold costs).
     fused_stream: []align(16) const PredecodedInst = &.{},
+    /// 16-byte aligned 8-byte fixed-width hot fused `Inst8` stream (`8` insts per 64B cache line, VM-4B).
+    inst8_stream: []align(16) const Inst8 = &.{},
+    /// Dense per-site monomorphic `PackedArrayKind` (`0..11`, `0xFF` = uncached) inline cache table.
+    array_ics: []u8 = &.{},
     /// Basic-block physical budget & end-PC table indexed by fused block leader PC.
     fused_blocks: []const BlockMeta = &.{},
     /// Exception handler table remapped into compacted `fused_stream` PC space.
@@ -165,7 +185,7 @@ pub const PredecodedFunction = struct {
     may_hold_ref: RefBitSet = RefBitSet.empty,
     /// Highest register index set in `may_hold_ref` (0 when pure scalar).
     max_ref_reg: u16 = 0,
-    /// True iff `may_hold_ref.count() == 0` (enables O(1) GC frame skip & zero ref-plane writes).
+    /// True iff `may_hold_ref.count() == 0` (enables O(1) GC frame skip).
     is_pure_scalar_frame: bool = true,
     /// Entry-time tag template: static-scalar slots hold their deterministic `ValTag`, dynamic slots hold `.@"undefined"`.
     entry_tags: []const bc.ValTag = &.{},
@@ -184,8 +204,12 @@ pub const PredecodedFunction = struct {
     static_scalar_count: u16 = 0,
     /// Number of `call_vtable` call sites in `fused_stream` (dense per-site IC table length).
     vtable_ic_count: u32 = 0,
-    /// True iff `fused_stream` and `fused_blocks` carry +1 trailing sentinel element.
+    /// Number of monomorphic array/span access sites in `fused_stream`.
+    array_ic_count: u32 = 0,
+    /// True iff `fused_stream`, `inst8_stream`, and `fused_blocks` carry +1 trailing sentinel element.
     has_sentinel: bool = false,
+    /// True iff all registers in this function fit in `0..254` and `inst8_stream` is active.
+    has_inst8: bool = false,
     /// Exact memory & fusion counters for this function.
     stats: PredecodeMemoryStats = .{},
 
@@ -208,6 +232,14 @@ pub const PredecodedFunction = struct {
                 allocator.free(self.fused_stream);
             }
         }
+        if (self.inst8_stream.len > 0) {
+            if (self.has_sentinel) {
+                allocator.free(self.inst8_stream.ptr[0 .. self.inst8_stream.len + 1]);
+            } else {
+                allocator.free(self.inst8_stream);
+            }
+        }
+        if (self.array_ics.len > 0) allocator.free(self.array_ics);
         if (self.fused_blocks.len > 0) {
             if (self.has_sentinel) {
                 allocator.free(self.fused_blocks.ptr[0 .. self.fused_blocks.len + 1]);
@@ -408,9 +440,6 @@ inline fn isTraceTerminator(op_e: bc.Op) bool {
     };
 }
 
-/// Compute extended-trace `BlockMeta` (exact `phys_cost` and `end_pc` up to the next
-/// branch/call/return/throw terminator) for EVERY PC in `fused_stream` in O(N) backward time.
-/// Allocates `n + 1` elements (with sentinel `blocks[n]`) and returns `blocks[0..n]`.
 pub fn buildFusedBlocks(
     allocator: std.mem.Allocator,
     fused_stream: []const PredecodedInst,
@@ -445,9 +474,34 @@ pub fn buildFusedBlocks(
     return blocks[0..n];
 }
 
-/// Build immutable 16-byte aligned predecoded hot streams, compacted fused superinstructions,
-/// basic-block hoisted budget table, `may_hold_ref` bitset, static register type table,
-/// remapped exception handlers, cold side table, and memory accounting for a verified function.
+fn canBuildInst8Stream(
+    unfused_decoded: []const bc.DecodedOp,
+    fused_stream: []const PredecodedInst,
+    param_count: u16,
+    entry_tags_len: usize,
+) bool {
+    _ = unfused_decoded;
+    // When `entry_tags_len <= 255` (`reg_count <= 255`), every valid register index is in `0..254`
+    // (`< NO_REG8 = 0xFF`). Only check non-register `u8` fields read directly from `Inst8` (`ip[0]`)
+    // in `execHotLeafArm` (all sidecar/cold ops read full 16-bit `s16` fields).
+    if (param_count > 255 or entry_tags_len > 255) return false;
+    for (fused_stream) |ins| {
+        switch (ins.op) {
+            @intFromEnum(bc.Op.field_get),
+            @intFromEnum(bc.Op.field_set),
+            @intFromEnum(bc.Op.guard_shape),
+            @intFromEnum(bc.Op.guard_fn_id),
+            @intFromEnum(bc.Op.call_direct),
+            @intFromEnum(bc.Op.call_method),
+            @intFromEnum(bc.Op.call_vtable),
+            @intFromEnum(bc.Op.call_hot),
+            => if (ins.b >= 255) return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
 pub fn buildPredecodedFunction(
     allocator: std.mem.Allocator,
     unfused_decoded: []const bc.DecodedOp,
@@ -537,9 +591,45 @@ pub fn buildPredecodedFunctionFull(
         &reg_types,
     );
 
+    const array_ics: []u8 = if (reg_types.array_ic_count > 0)
+        (allocator.alloc(u8, reg_types.array_ic_count) catch return error.OutOfMemory)
+    else
+        &.{};
+    errdefer if (array_ics.len > 0) allocator.free(array_ics);
+    if (array_ics.len > 0) @memset(array_ics, 0xFF);
+
+    const f_len = fused_res.fused_stream.len;
+    const use_inst8 = f_len > 0 and canBuildInst8Stream(unfused_decoded, fused_res.fused_stream, param_count, reg_types.entry_tags.len);
+    var inst8_slice: []align(16) const Inst8 = &.{};
+    if (use_inst8) {
+        const alloc_len = if (fused_res.has_sentinel) f_len + 1 else f_len;
+        const inst8_buf = allocator.alignedAlloc(Inst8, .@"16", alloc_len) catch return error.OutOfMemory;
+        for (fused_res.fused_stream, 0..) |ins, i| {
+            inst8_buf[i] = .{
+                .op = ins.op,
+                .dst = if (ins.dst == 0xFFFF) NO_REG8 else @truncate(ins.dst),
+                .a = if (ins.a == 0xFFFF) NO_REG8 else @truncate(ins.a),
+                .b = if (ins.b == 0xFFFF) NO_REG8 else @truncate(ins.b),
+                .imm32 = ins.imm32,
+            };
+        }
+        if (fused_res.has_sentinel) {
+            inst8_buf[f_len] = .{
+                .op = @intFromEnum(bc.Op.ret),
+                .dst = 0,
+                .a = NO_REG8,
+                .b = 0,
+                .imm32 = 0,
+            };
+        }
+        inst8_slice = inst8_buf[0..f_len];
+    }
+
     const hot_unfused_bytes = unfused_buf.len * @sizeOf(PredecodedInst);
-    const hot_fused_bytes = fused_res.fused_stream.len * @sizeOf(PredecodedInst);
+    const hot_fused_bytes = if (use_inst8) f_len * @sizeOf(Inst8) else f_len * @sizeOf(PredecodedInst);
+    const sidecar_bytes = (if (use_inst8) f_len * @sizeOf(PredecodedInst) else 0) + array_ics.len;
     const cold_side_table_bytes =
+        sidecar_bytes +
         cold_spans.len * @sizeOf(bc.SourceSpan) +
         fused_res.fused_meta.len * @sizeOf(ColdInstMeta) +
         fused_res.fused_handlers.len * @sizeOf(bc.ExceptionHandler) +
@@ -551,7 +641,7 @@ pub fn buildPredecodedFunctionFull(
         .cold_side_table_bytes = cold_side_table_bytes,
         .total_predecode_bytes = hot_unfused_bytes + hot_fused_bytes + cold_side_table_bytes,
         .unfused_inst_count = unfused_buf.len,
-        .fused_inst_count = fused_res.fused_stream.len,
+        .fused_inst_count = f_len,
         .superinstructions_fused = fused_res.histogram.total(),
         .fusion_skipped_by_target = fused_res.skipped_by_target,
         .fusion_counts = fused_res.histogram,
@@ -560,6 +650,8 @@ pub fn buildPredecodedFunctionFull(
     return .{
         .unfused_stream = unfused_buf,
         .fused_stream = fused_res.fused_stream,
+        .inst8_stream = inst8_slice,
+        .array_ics = array_ics,
         .fused_blocks = fused_blocks,
         .fused_handlers = fused_res.fused_handlers,
         .cold = .{
@@ -578,7 +670,9 @@ pub fn buildPredecodedFunctionFull(
         .param_count = param_count,
         .static_scalar_count = reg_types.static_scalar_count,
         .vtable_ic_count = reg_types.vtable_ic_count,
+        .array_ic_count = reg_types.array_ic_count,
         .has_sentinel = fused_res.has_sentinel,
+        .has_inst8 = use_inst8,
         .stats = stats,
     };
 }
@@ -1015,15 +1109,15 @@ pub fn isRegDeadAfter(
     return true;
 }
 
-
-/// Classify whether a predecoded fused opcode is handled inline in `dispatch-fast.zig`
-/// without unconditionally dropping to `STATE_SLOW_OP` or untyped `*_dyn` slow-path tags.
+/// Classify whether a predecoded fused opcode has a genuine unboxed fast path without dropping
+/// unconditionally to `execSlowStepCold` or untyped `*_dyn` slow-path tags.
 fn classifyVmOptGoalOpcode(op_byte: u8) enum { fast_inline, untyped_dyn, cold_fallback } {
     const Op = bc.Op;
     const regtypes_mod = @import("predecode-regtypes.zig");
     return switch (op_byte) {
         regtypes_mod.OP_SUPER_FOR_INC_IMM_BACKEDGE_SS,
         regtypes_mod.OP_SUPER_ARITH2_SS,
+        regtypes_mod.OP_SUPER_FOR_INC1_LT_I32_SS,
         regtypes_mod.OP_CONST_I32_SS,
         regtypes_mod.OP_CONST_U32_SS,
         regtypes_mod.OP_CONST_BOOL_SS,
@@ -1063,6 +1157,10 @@ fn classifyVmOptGoalOpcode(op_byte: u8) enum { fast_inline, untyped_dyn, cold_fa
         regtypes_mod.OP_SUPER_LOCAL_ARITH_MOV_SS,
         regtypes_mod.OP_SUPER_FOR_INC_LT_BACKEDGE_SS,
         regtypes_mod.OP_MACRO_ARITH_I32_SS,
+        regtypes_mod.OP_ARRAY_GET_IC,
+        regtypes_mod.OP_ARRAY_SET_IC,
+        regtypes_mod.OP_SUPER_SPAN_GET_CONST_IC,
+        regtypes_mod.OP_SUPER_SPAN_GET_ADD_IC,
         => .fast_inline,
         @intFromEnum(Op.add_dyn),
         @intFromEnum(Op.sub_dyn),
@@ -1161,10 +1259,13 @@ fn classifyVmOptGoalOpcode(op_byte: u8) enum { fast_inline, untyped_dyn, cold_fa
         @intFromEnum(Op.vec_field_get),
         @intFromEnum(Op.byte_op),
         @intFromEnum(Op.str_len),
+        @intFromEnum(Op.str_concat),
+        @intFromEnum(Op.str_slice),
         @intFromEnum(Op.str_char_code_at),
         @intFromEnum(Op.str_view),
         @intFromEnum(Op.str_view_len),
         @intFromEnum(Op.str_view_byte_at),
+        @intFromEnum(Op.env_new),
         @intFromEnum(Op.env_get),
         @intFromEnum(Op.env_set),
         @intFromEnum(Op.const_str),
@@ -1183,6 +1284,7 @@ fn classifyVmOptGoalOpcode(op_byte: u8) enum { fast_inline, untyped_dyn, cold_fa
         @intFromEnum(Op.super_span_get_add),
         @intFromEnum(Op.super_field_get_ic_arith),
         @intFromEnum(Op.super_field_inc_ic),
+        @intFromEnum(Op.super_ecs_col_get_arith),
         @intFromEnum(Op.global_get),
         @intFromEnum(Op.global_set),
         @intFromEnum(Op.call_direct),
@@ -1225,6 +1327,7 @@ fn classifyVmOptGoalOpcode(op_byte: u8) enum { fast_inline, untyped_dyn, cold_fa
         @intFromEnum(Op.vcol_mul_i32),
         @intFromEnum(Op.vcol_div_i32),
         @intFromEnum(Op.vcol_add_f64),
+        @intFromEnum(Op.ecs_col_set),
         => .fast_inline,
         else => .cold_fallback,
     };
@@ -1383,7 +1486,8 @@ pub fn isRegDeadAtBoth(
     return isRegDeadAfter(allocator, ops, handlers, pc_b, reg);
 }
 
-test "PredecodedInst layout is compact 16 bytes and cold side table resolves exact spans" {
+test "Inst8 layout is compact 8 bytes, PredecodedInst is 16 bytes, and cold side table resolves exact spans" {
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(Inst8));
     try std.testing.expectEqual(@as(usize, 16), @sizeOf(PredecodedInst));
 
     const alloc = std.testing.allocator;
@@ -1404,20 +1508,20 @@ test "PredecodedInst layout is compact 16 bytes and cold side table resolves exa
     var pf = try buildPredecodedFunction(alloc, &ops, &spans, &.{}, &targets);
     defer pf.deinit(alloc);
 
+    try std.testing.expect(pf.has_inst8);
     try std.testing.expectEqual(@as(usize, 0), @intFromPtr(pf.unfused_stream.ptr) % 16);
-    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(pf.fused_stream.ptr) % 16);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(pf.inst8_stream.ptr) % 16);
     try std.testing.expectEqual(@as(usize, 4), pf.stats.unfused_inst_count);
     try std.testing.expectEqual(@as(usize, 3), pf.stats.fused_inst_count);
     try std.testing.expectEqual(@as(u32, 1), pf.stats.superinstructions_fused);
     try std.testing.expectEqual(@as(usize, 64), pf.stats.hot_unfused_bytes);
-    try std.testing.expectEqual(@as(usize, 48), pf.stats.hot_fused_bytes);
+    try std.testing.expectEqual(@as(usize, 24), pf.stats.hot_fused_bytes);
     try std.testing.expect(pf.stats.cold_side_table_bytes > 0);
     try std.testing.expectEqual(
         pf.stats.hot_unfused_bytes + pf.stats.hot_fused_bytes + pf.stats.cold_side_table_bytes,
         pf.stats.total_predecode_bytes,
     );
 
-    // Fused pc 1 covers orig_pc 1 (const_i32) and orig_pc 2 (add_i32)
     const s0 = pf.spanAt(true, 1, 0);
     const s1 = pf.spanAt(true, 1, 1);
     try std.testing.expectEqual(@as(u32, 10), s0.start);

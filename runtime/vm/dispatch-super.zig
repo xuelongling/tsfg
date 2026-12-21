@@ -73,8 +73,8 @@ inline fn evalCmpRegs(kind: CmpKind, frame: RegFrame, a: u16, b: u16) bool {
         .le_f32 => frame.readF32(a) <= frame.readF32(b),
         .gt_f32 => frame.readF32(a) > frame.readF32(b),
         .ge_f32 => frame.readF32(a) >= frame.readF32(b),
-        .eq_strict => dispatch_fast.helpersForSuper.evalStrictEqRegs(frame.scalars, frame.refs, frame.tags, a, b, false),
-        .ne_strict => dispatch_fast.helpersForSuper.evalStrictEqRegs(frame.scalars, frame.refs, frame.tags, a, b, true),
+        .eq_strict => dispatch_fast.helpersForSuper.evalStrictEqRegs(frame.scalars, frame.tags, a, b, false),
+        .ne_strict => dispatch_fast.helpersForSuper.evalStrictEqRegs(frame.scalars, frame.tags, a, b, true),
     };
 }
 

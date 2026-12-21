@@ -277,7 +277,7 @@ pub fn recordDebugPause(
         if (lcnt >= 16) break;
         const tag = frame.tags[ri];
         if (tag != .@"undefined") {
-            const pay = frame.scalars[ri];
+            const pay = frame.toTypedVal(@intCast(ri)).payload;
             ev.locals[lcnt] = .{
                 .reg = @intCast(ri),
                 .tag = tag,

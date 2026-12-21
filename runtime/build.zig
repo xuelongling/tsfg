@@ -43,6 +43,7 @@ pub fn build(b: *std.Build) void {
     const is_posix = !is_windows and !is_wasm;
     const wasm_has_atomics = is_wasm and std.Target.wasm.featureSetHas(target.result.cpu.features, .atomics);
     const link_libc: ?bool = if (is_posix) true else null;
+    const omit_fp: ?bool = if (optimize == .ReleaseFast) true else null;
 
     // 1. Static runtime library (`tsfg_runtime.lib` / `libtsfg_runtime.a`)
     const static_mod = b.createModule(.{
@@ -52,6 +53,7 @@ pub fn build(b: *std.Build) void {
         .pic = if (is_posix) true else null,
         .link_libc = link_libc,
         .single_threaded = if (is_wasm) !wasm_has_atomics else null,
+            .omit_frame_pointer = omit_fp,
     });
     const rt_static = b.addLibrary(.{
         .linkage = .static,
@@ -98,6 +100,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .pic = if (is_posix) true else null,
             .link_libc = link_libc,
+            .omit_frame_pointer = omit_fp,
         });
         const rt_shared = b.addLibrary(.{
             .linkage = .dynamic,
@@ -112,6 +115,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = link_libc,
+            .omit_frame_pointer = omit_fp,
         });
         const rt_exe = b.addExecutable(.{
             .name = "tsfg-runtime",
@@ -125,6 +129,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = link_libc,
+            .omit_frame_pointer = omit_fp,
         });
         const vm_exe = b.addExecutable(.{
             .name = "tsfg-vm",
