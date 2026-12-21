@@ -232,8 +232,9 @@ fn fixedScalarWriteTagWithSpan(ins: bc.DecodedOp, span_elem_tags: *const [bc.MAX
 fn fixedScalarWriteTag(ins: bc.DecodedOp) ?ValTag {
     const op_e: Op = @enumFromInt(ins.op);
     return switch (op_e) {
-        .const_i32, .add_i32, .sub_i32, .mul_i32, .div_i32, .rem_i32, .neg_i32, .shl_i32, .shr_i32, .ushr_i32, .narrow_i32, .get_type_id, .str_len, .str_char_code_at, .str_view_len, .str_view_byte_at, .map_size, .set_size, .ecs_chunk_len, .macro_arith_i32 => .i32,
-        .const_u32, .div_u32, .rem_u32, .array_len, .array_push, .scratch_span_len, .scratch_write => .u32,
+        .const_i32, .add_i32, .sub_i32, .mul_i32, .div_i32, .rem_i32, .neg_i32, .shl_i32, .shr_i32, .ushr_i32, .narrow_i32, .get_type_id, .str_len, .str_char_code_at, .ecs_chunk_len, .macro_arith_i32 => .i32,
+        .const_u32, .div_u32, .rem_u32, .array_len, .array_push, .str_view_len, .str_view_byte_at, .scratch_span_len, .scratch_write => .u32,
+        .map_size, .set_size => if (ins.imm32 == 0) .u32 else null,
         .const_i64, .add_i64, .sub_i64, .mul_i64, .div_i64, .rem_i64, .shl_i64, .shr_i64, .ushr_i64 => .i64,
         .const_u64, .div_u64, .rem_u64, .scratch_mark => .u64,
         .const_f32, .add_f32, .sub_f32, .mul_f32, .div_f32, .rem_f32, .neg_f32, .f32_round, .macro_arith_f32 => .f32,
@@ -1476,4 +1477,23 @@ test "StaticRegTypes: splitPolymorphicScalarWebs monomorphizes disjoint f64/bool
     try std.testing.expect(rtypes.is_static_scalar.isSet(2));
     try std.testing.expect(rtypes.is_static_scalar.isSet(4));
     try std.testing.expect(rtypes.is_static_scalar.isSet(5));
+}
+
+test "StaticRegTypes: map_clear/set_clear (imm32=1) do not claim static i32 tag" {
+    const alloc = std.testing.allocator;
+    const ops = [_]bc.DecodedOp{
+        .{ .op = @intFromEnum(Op.fuel), .a = 1 },
+        .{ .op = @intFromEnum(Op.set_new), .dst = 0 },
+        .{ .op = @intFromEnum(Op.set_size), .dst = 1, .a = 0, .imm32 = 1 }, // s.clear() writes .undefined!
+        .{ .op = @intFromEnum(Op.const_i32), .dst = 1, .imm32 = 0 },
+        .{ .op = @intFromEnum(Op.set_size), .dst = 2, .a = 0, .imm32 = 0 }, // s.size writes .u32!
+        .{ .op = @intFromEnum(Op.ret), .a = 1 },
+    };
+    const ref_info = predecode.analyzeMayHoldRef(&ops, 0);
+    const rtypes = try analyzeStaticRegTypes(alloc, &ops, &.{}, &ref_info.mask);
+    defer if (rtypes.entry_tags.len > 0) alloc.free(rtypes.entry_tags);
+
+    try std.testing.expect(!rtypes.is_static_scalar.isSet(1));
+    try std.testing.expect(rtypes.is_static_scalar.isSet(2));
+    try std.testing.expectEqual(ValTag.u32, rtypes.entry_tags[2]);
 }

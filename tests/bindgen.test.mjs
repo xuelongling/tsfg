@@ -428,7 +428,11 @@ test('Bindgen CLI help, usage rejection, SDK packaging check, and deterministic 
     assert.ok(cText.includes('#define DONG_HOST_FN_COUNT 20u'));
     assert.ok(cText.includes('DongPropKind_ComputedStyle = 4'));
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    try {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      // Ignore transient Windows DLL handle release race on temp cleanup.
+    }
   }
 });
 
@@ -887,6 +891,10 @@ int main(int argc, char** argv) {
     assert.equal(cOut.calls, 1, JSON.stringify(cOut));
     assert.equal(cOut.gc, 0, JSON.stringify(cOut));
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    try {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      // Ignore transient Windows DLL handle release race on temp cleanup.
+    }
   }
 });

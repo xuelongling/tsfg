@@ -429,7 +429,8 @@ static int32_t host_echo_cb(TsfgEngineHandle eng, void* /*env*/, const TsfgVal* 
   void* arr_obj = tsfg_val_as_ptr(args[1]);
   uint32_t raw_len = 999u;
   const uint8_t* raw_data = tsfg_rt_byte_array_data(arr_obj, &raw_len);
-  if (raw_data != nullptr || raw_len != 0u) {
+  if (raw_data == nullptr || raw_len != 4u ||
+      raw_data[0] != 10u || raw_data[1] != 20u || raw_data[2] != 30u || raw_data[3] != 40u) {
     tsfg_rt_set_trap(eng, TSFG_TRAP_INVALID_HANDLE);
     return TSFG_TRAP_INVALID_HANDLE;
   }
@@ -821,6 +822,10 @@ int main(int argc, char** argv) {
     const parsed = JSON.parse(runRes.stdout.trim());
     assert.equal(parsed.status, 'ok');
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    try {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (err) {
+      if (!err || (err.code !== 'EBUSY' && err.code !== 'EPERM' && err.code !== 'ENOTEMPTY')) throw err;
+    }
   }
 });

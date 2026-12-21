@@ -118,17 +118,33 @@ export function resolveAcceptanceTarget(argv = process.argv.slice(2)) {
   );
 
   if (isPackagedSdk) {
+    const aotToolchainRoot = [
+      process.env.TSFG_AOT_TOOLCHAIN_DIR,
+      path.join(path.dirname(sdkRoot), 'tsfg-aot-toolchain-windows-x64'),
+      path.join(path.dirname(sdkRoot), 'tsfg-aot-toolchain'),
+    ].filter(Boolean).find((d) => existsSync(path.join(d, 'toolchain', 'llvm', 'bin', 'lld-link.exe'))) ?? null;
+
+    const toolchainRoot = existsSync(path.join(sdkRoot, 'toolchain', 'llvm', 'bin', 'lld-link.exe'))
+      ? sdkRoot
+      : (aotToolchainRoot ?? sdkRoot);
+
     const prevSdk = process.env.TSFG_SDK_ROOT;
-    process.env.TSFG_SDK_ROOT = sdkRoot;
+    process.env.TSFG_SDK_ROOT = toolchainRoot;
     const winSdkPaths = resolveWindowsSdkPaths();
     if (prevSdk === undefined) delete process.env.TSFG_SDK_ROOT;
     else process.env.TSFG_SDK_ROOT = prevSdk;
 
     const useNative = requestedCli === 'native' || (!requestedCli && existsSync(sdkNativeExe));
     const cliExe = useNative ? sdkNativeExe : process.execPath;
+    const sdkLavapipeDir = path.join(sdkRoot, 'redist', 'lavapipe');
+    const hasPackagedLavapipe = existsSync(sdkLavapipeDir);
+    const resolvedLavapipeDir = hasPackagedLavapipe
+      ? sdkLavapipeDir
+      : (resolveLavapipeDir() ?? sdkLavapipeDir);
 
     return {
       isPackagedSdk: true,
+      hasPackagedLavapipe,
       cliMode: useNative ? 'native' : 'node',
       label: `${sdkRoot} (${useNative ? 'native tsfgc.exe' : 'tsfgc.mjs'})`,
       sdkRoot,
@@ -146,14 +162,15 @@ export function resolveAcceptanceTarget(argv = process.argv.slice(2)) {
       runtimeDll: path.join(sdkRoot, 'bin', 'tsfg_runtime.dll'),
       runtimeLib: path.join(sdkRoot, 'lib', 'tsfg_runtime.lib'),
       runtimeImpLib: path.join(sdkRoot, 'lib', 'tsfg_runtime.dll.lib'),
-      clangCl: path.join(sdkRoot, 'toolchain', 'llvm', 'bin', 'clang-cl.exe'),
-      lldLink: path.join(sdkRoot, 'toolchain', 'llvm', 'bin', 'lld-link.exe'),
-      lavapipeDir: path.join(sdkRoot, 'redist', 'lavapipe'),
+      clangCl: path.join(toolchainRoot, 'toolchain', 'llvm', 'bin', 'clang-cl.exe'),
+      lldLink: path.join(toolchainRoot, 'toolchain', 'llvm', 'bin', 'lld-link.exe'),
+      lavapipeDir: resolvedLavapipeDir,
       winSdkPaths,
       childEnv(tmpDir, extraEnv = {}) {
         return {
           ...process.env,
           TSFG_SDK_ROOT: sdkRoot,
+          ...(aotToolchainRoot && !process.env.TSFG_AOT_TOOLCHAIN_DIR ? { TSFG_AOT_TOOLCHAIN_DIR: aotToolchainRoot } : {}),
           TSFG_TEMP_DIR: tmpDir,
           ...extraEnv,
         };

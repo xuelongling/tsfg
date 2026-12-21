@@ -9,18 +9,32 @@ import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
-import { REPO_ROOT, resolveTempDir } from '../compiler/tsfg-paths.mjs';
+import {
+  REPO_ROOT,
+  resolveClangClExe,
+  resolveCoreIrExe,
+  resolveFrontendExe,
+  resolveLldLinkExe,
+  resolveLockedClosureDir,
+  resolveRuntimeLib,
+  resolveTempDir,
+  resolveWindowsSdkPaths,
+  resolveZigExe,
+} from '../compiler/tsfg-paths.mjs';
 
 const IS_WIN = process.platform === 'win32';
 const EXE_EXT = IS_WIN ? '.exe' : '';
 const CORE_IR_LIB_NAME = IS_WIN ? 'tsfg_core_ir.dll' : 'libtsfg_core_ir.so';
 
 function resolveBinDir() {
+  const buildRoot = process.env.TSFG_BUILD_ROOT ?? (IS_WIN ? 'E:\\tsfg-build' : null);
   const candidates = [
     process.env.TSFG_TEST_BIN_DIR,
     process.env.TSFG_SDK_ROOT ? path.join(process.env.TSFG_SDK_ROOT, 'bin') : null,
     process.env.TSFG_LINUX_BUILD_DIR,
-    process.env.TSFG_BUILD_ROOT ? path.join(process.env.TSFG_BUILD_ROOT, IS_WIN ? 'runtime' : 'linux-x64') : null,
+    buildRoot ? path.join(buildRoot, IS_WIN ? 'tsfgc' : 'linux-x64') : null,
+    buildRoot ? path.join(buildRoot, IS_WIN ? 'runtime' : 'linux-x64') : null,
+    path.join(REPO_ROOT, 'tooling', 'tsfgc', 'zig-out', 'bin'),
     path.join(REPO_ROOT, 'zig-out', 'bin'),
   ].filter(Boolean);
   for (const dir of candidates) {
@@ -37,15 +51,70 @@ function resolveToolEnv() {
   );
   const tsfgc = path.join(binDir, `tsfgc${EXE_EXT}`);
   const env = { ...process.env };
+  const buildRoot = env.TSFG_BUILD_ROOT ?? (IS_WIN ? 'E:\\tsfg-build' : null);
+  if (buildRoot && !env.TSFG_BUILD_ROOT) env.TSFG_BUILD_ROOT = buildRoot;
   const frontend = path.join(binDir, `tsfg-frontend${EXE_EXT}`);
-  if (!env.TSFG_FRONTEND_EXE && existsSync(frontend)) env.TSFG_FRONTEND_EXE = frontend;
+  if (!env.TSFG_FRONTEND_EXE) {
+    if (existsSync(frontend)) {
+      env.TSFG_FRONTEND_EXE = frontend;
+    } else if (IS_WIN) {
+      const fe = resolveFrontendExe();
+      if (fe && existsSync(fe)) env.TSFG_FRONTEND_EXE = fe;
+    }
+  }
   const rtExe = path.join(binDir, `tsfg-runtime${EXE_EXT}`);
-  if (!env.TSFG_RUNTIME_EXE && existsSync(rtExe)) env.TSFG_RUNTIME_EXE = rtExe;
+  if (!env.TSFG_RUNTIME_EXE) {
+    if (existsSync(rtExe)) {
+      env.TSFG_RUNTIME_EXE = rtExe;
+    } else if (IS_WIN && buildRoot) {
+      const cand = path.join(buildRoot, 'runtime', 'tsfg-runtime.exe');
+      if (existsSync(cand)) env.TSFG_RUNTIME_EXE = cand;
+    }
+  }
   const coreLib = path.join(binDir, CORE_IR_LIB_NAME);
-  if (!env.TSFG_CORE_IR_LIB && !env.TSFG_CORE_IR_DLL && existsSync(coreLib)) {
-    env.TSFG_CORE_IR_LIB = coreLib;
+  if (!env.TSFG_CORE_IR_LIB && !env.TSFG_CORE_IR_DLL) {
+    if (existsSync(coreLib)) {
+      env.TSFG_CORE_IR_LIB = coreLib;
+      if (IS_WIN) env.TSFG_CORE_IR_DLL = coreLib;
+    } else if (IS_WIN && buildRoot) {
+      for (const cand of [
+        path.join(buildRoot, 'mlir-sdk', 'bin', 'tsfg_core_ir.dll'),
+        path.join(buildRoot, 'core-ir-unified', 'bin', 'tsfg_core_ir.dll'),
+      ]) {
+        if (existsSync(cand)) {
+          env.TSFG_CORE_IR_LIB = cand;
+          env.TSFG_CORE_IR_DLL = cand;
+          break;
+        }
+      }
+    }
+  }
+  if (IS_WIN) {
+    const coreExe = resolveCoreIrExe();
+    if (!env.TSFG_CORE_IR_EXE && coreExe && existsSync(coreExe)) env.TSFG_CORE_IR_EXE = coreExe;
+    const rtLib = resolveRuntimeStaticLib(binDir);
+    if (!env.TSFG_RUNTIME_LIB && rtLib && existsSync(rtLib)) env.TSFG_RUNTIME_LIB = rtLib;
+    const zigExe = resolveZigExe();
+    if (!env.TSFG_LOCKED_ZIG && zigExe && existsSync(zigExe)) env.TSFG_LOCKED_ZIG = zigExe;
+    const lldExe = resolveLldLinkExe();
+    if (lldExe && existsSync(lldExe)) {
+      if (!env.TSFG_LLD_LINK) env.TSFG_LLD_LINK = lldExe;
+      if (!env.TSFG_LOCKED_LLVM) env.TSFG_LOCKED_LLVM = path.dirname(lldExe);
+    }
+    const closureDir = resolveLockedClosureDir();
+    if (!env.TSFG_CACHE_DIR && closureDir) {
+      env.TSFG_CACHE_DIR = path.resolve(closureDir, '..', '..', '..');
+    }
   }
   return { binDir, tsfgc, env };
+}
+
+async function rmDirSafe(dir) {
+  try {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  } catch (err) {
+    if (!err || (err.code !== 'EBUSY' && err.code !== 'EPERM' && err.code !== 'ENOTEMPTY')) throw err;
+  }
 }
 
 function runTsfgc(tsfgc, args, env, cwd = undefined) {
@@ -62,7 +131,7 @@ function runTsfgc(tsfgc, args, env, cwd = undefined) {
 test('P2 1.1: Workspace topological build, .tpkg linking, incremental cache skip, and cycle rejection', async () => {
   const { tsfgc, env } = resolveToolEnv();
   const root = path.join(resolveTempDir('tsfg-p2-11'), `ws-${process.pid}-${Date.now()}`);
-  await rm(root, { recursive: true, force: true });
+  await rmDirSafe(root);
   await mkdir(path.join(root, 'packages', 'math', 'src'), { recursive: true });
   await mkdir(path.join(root, 'packages', 'score', 'src'), { recursive: true });
   await mkdir(path.join(root, 'apps', 'game', 'src'), { recursive: true });
@@ -204,14 +273,14 @@ test('P2 1.1: Workspace topological build, .tpkg linking, incremental cache skip
     assert.equal(rCyc.status, 2);
     assert.match(rCyc.stderr, /r12-workspace-cycle/);
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rmDirSafe(root);
   }
 });
 
 test('P2 1.1: Single-pass dual-artifact emit (--emit tbc,hot-dll / --emit tbc,hot-so) and AOT cache hit', async () => {
   const { tsfgc, env } = resolveToolEnv();
   const root = path.join(resolveTempDir('tsfg-p2-11'), `dual-${process.pid}-${Date.now()}`);
-  await rm(root, { recursive: true, force: true });
+  await rmDirSafe(root);
   await mkdir(path.join(root, 'src'), { recursive: true });
 
   try {
@@ -258,7 +327,7 @@ test('P2 1.1: Single-pass dual-artifact emit (--emit tbc,hot-dll / --emit tbc,ho
     assert.equal(JSON.parse(runBc.stdout.trim()).i32, 47);
 
     // Second dual-emit build hits incremental cache for BOTH .tbc and AOT binary (even if dist is deleted)
-    await rm(path.join(root, 'dist'), { recursive: true, force: true });
+    await rm(path.join(root, 'dist'), { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     const r2 = runTsfgc(tsfgc, ['build', root, '--emit', emitArg], env);
     assert.equal(r2.status, 0, `dual emit cached build failed:\n${r2.stdout}\n${r2.stderr}`);
     const j2 = JSON.parse(r2.stdout.trim());
@@ -277,14 +346,14 @@ test('P2 1.1: Single-pass dual-artifact emit (--emit tbc,hot-dll / --emit tbc,ho
     assert.ok(existsSync(jd.outPath));
     assert.ok(jd.bytecodePath && existsSync(jd.bytecodePath));
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rmDirSafe(root);
   }
 });
 
 test('P2 1.1: tsfgc build --watch --json-events emits structured NDJSON rebuild events on file edit', async () => {
   const { tsfgc, env } = resolveToolEnv();
   const root = path.join(resolveTempDir('tsfg-p2-11'), `watch-${process.pid}-${Date.now()}`);
-  await rm(root, { recursive: true, force: true });
+  await rmDirSafe(root);
   await mkdir(path.join(root, 'src'), { recursive: true });
 
   try {
@@ -369,17 +438,21 @@ test('P2 1.1: tsfgc build --watch --json-events emits structured NDJSON rebuild 
     assert.equal(runRes.status, 0, `run rebuilt .tbc failed:\n${runRes.stdout}\n${runRes.stderr}`);
     assert.equal(JSON.parse(runRes.stdout.trim()).i32, 99);
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rmDirSafe(root);
   }
 });
 
 function resolveRuntimeStaticLib(binDir) {
   const libName = IS_WIN ? 'tsfg_runtime.lib' : 'libtsfg_runtime.a';
+  const buildRoot = process.env.TSFG_BUILD_ROOT ?? (IS_WIN ? 'E:\\tsfg-build' : null);
   const candidates = [
+    process.env.TSFG_RUNTIME_LIB,
     path.join(binDir, libName),
     path.join(path.dirname(binDir), 'lib', libName),
+    buildRoot ? path.join(buildRoot, 'runtime', libName) : null,
+    IS_WIN ? resolveRuntimeLib() : null,
     path.join(REPO_ROOT, 'runtime', 'zig-out', 'lib', libName),
-  ];
+  ].filter(Boolean);
   for (const p of candidates) {
     if (existsSync(p)) return p;
   }
@@ -387,6 +460,10 @@ function resolveRuntimeStaticLib(binDir) {
 }
 
 function resolveCCompiler() {
+  if (IS_WIN) {
+    const clangCl = resolveClangClExe();
+    if (clangCl && existsSync(clangCl)) return clangCl;
+  }
   const candidates = IS_WIN
     ? ['clang-cl', 'clang', 'zig']
     : ['clang', 'gcc', 'cc', 'zig'];
@@ -405,7 +482,7 @@ test('P2 1.3: VM & AOT source file/line/column traps, multi-frame backtrace, log
   assert.ok(cc, 'C compiler not found in PATH');
 
   const root = path.join(resolveTempDir('tsfg-p2-13'), `diag-${process.pid}-${Date.now()}`);
-  await rm(root, { recursive: true, force: true });
+  await rmDirSafe(root);
   await mkdir(path.join(root, 'src'), { recursive: true });
 
   try {
@@ -596,13 +673,60 @@ int main(int argc, char** argv) {
 
     const hostBin = path.join(root, `diag_host${EXE_EXT}`);
     const incDir = path.join(REPO_ROOT, 'include');
-    const compileArgs = cc === 'zig'
-      ? ['cc', '-std=c11', '-O2', `-I${incDir}`, hostC, rtLib, '-o', hostBin, ...(IS_WIN ? [] : ['-lpthread', '-ldl', '-lm'])]
-      : (cc === 'clang-cl'
-        ? ['/std:c11', '/O2', `/I${incDir}`, hostC, rtLib, `/Fe:${hostBin}`]
-        : ['-std=c11', '-O2', `-I${incDir}`, hostC, rtLib, '-o', hostBin, ...(IS_WIN ? [] : ['-lpthread', '-ldl', '-lm'])]);
-    const comp = spawnSync(cc, compileArgs, { encoding: 'utf8', windowsHide: true });
-    assert.equal(comp.status, 0, `compile diag_host.c failed:\n${comp.stdout}\n${comp.stderr}`);
+    if (IS_WIN && path.basename(cc).toLowerCase().startsWith('clang-cl')) {
+      const winSdk = resolveWindowsSdkPaths();
+      assert.ok(winSdk, 'MSVC/Windows SDK toolchain paths must resolve for clang-cl');
+      const lldLink = resolveLldLinkExe();
+      assert.ok(lldLink, 'lld-link must resolve for clang-cl');
+      const objPath = path.join(root, 'diag_host.obj');
+      const comp = spawnSync(
+        cc,
+        [
+          '/nologo',
+          '/c',
+          '/std:c11',
+          '/D_CRT_SECURE_NO_WARNINGS',
+          '/MD',
+          '/O2',
+          `/I${incDir}`,
+          `/I${winSdk.msvcInclude}`,
+          `/I${winSdk.ucrtInclude}`,
+          `/I${winSdk.umInclude}`,
+          `/I${winSdk.sharedInclude}`,
+          `/Fo${objPath}`,
+          hostC,
+        ],
+        { encoding: 'utf8', windowsHide: true },
+      );
+      assert.equal(comp.status, 0, `compile diag_host.c failed:\n${comp.stdout}\n${comp.stderr}`);
+      const link = spawnSync(
+        lldLink,
+        [
+          '/nologo',
+          `/OUT:${hostBin}`,
+          `/LIBPATH:${winSdk.msvcLib}`,
+          `/LIBPATH:${winSdk.ucrtLib}`,
+          `/LIBPATH:${winSdk.umLib}`,
+          objPath,
+          rtLib,
+          'msvcrt.lib',
+          'ucrt.lib',
+          'vcruntime.lib',
+          'legacy_stdio_definitions.lib',
+          'kernel32.lib',
+          'advapi32.lib',
+          'ntdll.lib',
+        ],
+        { encoding: 'utf8', windowsHide: true },
+      );
+      assert.equal(link.status, 0, `link diag_host.exe failed:\n${link.stdout}\n${link.stderr}`);
+    } else {
+      const compileArgs = cc === 'zig'
+        ? ['cc', '-std=c11', '-O2', `-I${incDir}`, hostC, rtLib, '-o', hostBin, ...(IS_WIN ? [] : ['-lpthread', '-ldl', '-lm'])]
+        : ['-std=c11', '-O2', `-I${incDir}`, hostC, rtLib, '-o', hostBin, ...(IS_WIN ? [] : ['-lpthread', '-ldl', '-lm'])];
+      const comp = spawnSync(cc, compileArgs, { encoding: 'utf8', windowsHide: true });
+      assert.equal(comp.status, 0, `compile diag_host.c failed:\n${comp.stdout}\n${comp.stderr}`);
+    }
 
     const exec = spawnSync(hostBin, [buildJson.bytecodePath, buildJson.outPath], {
       encoding: 'utf8',
@@ -611,7 +735,7 @@ int main(int argc, char** argv) {
     assert.equal(exec.status, 0, `diag_host exited ${exec.status}:\nstdout=${exec.stdout}\nstderr=${exec.stderr}`);
     assert.match(exec.stdout, /P2_1_3_OK/);
   } finally {
-    await rm(root, { recursive: true, force: true });
+    await rmDirSafe(root);
   }
 });
 

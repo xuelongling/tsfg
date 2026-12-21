@@ -957,7 +957,11 @@ bool exprIsInlineSafeNoLoopsOrEnv(const HirExpr *e, const std::string &selfFnId,
   const llvm::StringRef k = e->kind;
   if (k == "env_var" || k == "closure" || k == "fn_ref" || k == "call_indirect" ||
       k == "opt_call" || k == "super_ctor" || k == "super_method" ||
-      k == "scratch_op" || k == "byte_op" || k == "ecs_cmd") {
+      k == "scratch_op" || k == "byte_op" || k == "ecs_cmd" ||
+      (k == "seq" && llvm::StringRef(e->op).starts_with("console.")) ||
+      (((k == "binary" && (e->op == "/" || e->op == "%")) ||
+        (k == "assign" && (e->op == "/=" || e->op == "%="))) &&
+       e->type != "f64" && e->type != "number" && e->type != "f32" && e->type != "f16")) {
     return false;
   }
   if ((k == "call" || k == "method_call" || k == "new") && e->target == selfFnId) return false;
@@ -1243,6 +1247,21 @@ void inlineExprCallsWithHoist(
     auto bodyExpr = cloneExpr(callee->body[0].expr.get());
     substituteExprBindings(bodyExpr, thisSub, paramSubs);
     bodyExpr->span = e->span;
+    if (!isMethodCall || !isValOwner) {
+      if (canHoistStmts) {
+        HirStmt ft;
+        ft.kind = "fuel_tick";
+        ft.span = callee->span;
+        hoistedOut.push_back(std::move(ft));
+      } else {
+        auto ft = std::make_unique<HirExpr>();
+        ft->kind = "fuel_tick";
+        ft->type = bodyExpr->type;
+        ft->left = std::move(bodyExpr);
+        ft->span = callee->span;
+        bodyExpr = std::move(ft);
+      }
+    }
     e = std::move(bodyExpr);
     inlinedCount++;
     return;
@@ -1294,6 +1313,13 @@ void inlineExprCallsWithHoist(
       auto loc = makeLocalExpr(aName, aType, e->span);
       activeSubs[callee->params[i].name] = loc.get();
       ownedSubs[aName] = std::move(loc);
+    }
+
+    if (!isMethodCall || !isValOwner) {
+      HirStmt ft;
+      ft.kind = "fuel_tick";
+      ft.span = callee->span;
+      hoistedOut.push_back(std::move(ft));
     }
 
     size_t copyEnd = callee->body.size();

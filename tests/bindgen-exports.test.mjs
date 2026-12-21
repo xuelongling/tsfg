@@ -9,6 +9,17 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  resolveClangClExe,
+  resolveCoreIrExe,
+  resolveFrontendExe,
+  resolveLldLinkExe,
+  resolveLockedClosureDir,
+  resolveRuntimeLib,
+  resolveTempDir,
+  resolveWindowsSdkPaths,
+  resolveZigExe,
+} from '../compiler/tsfg-paths.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -28,11 +39,73 @@ function resolveLinuxBinDir() {
   return null;
 }
 
+function resolveWindowsBinaries() {
+  const buildRoot = process.env.TSFG_BUILD_ROOT ?? 'E:\\tsfg-build';
+  const tsfgc = [
+    process.env.TSFGC_EXE,
+    process.env.TSFG_SDK_ROOT ? path.join(process.env.TSFG_SDK_ROOT, 'bin', 'tsfgc.exe') : null,
+    path.join(buildRoot, 'tsfgc', 'tsfgc.exe'),
+    path.join(REPO_ROOT, 'tooling', 'tsfgc', 'zig-out', 'bin', 'tsfgc.exe'),
+  ].filter(Boolean).find((p) => existsSync(p));
+  assert.ok(tsfgc, 'Windows tsfgc.exe not found (set TSFGC_EXE or build tooling/tsfgc)');
+
+  const runtimeLib = [
+    process.env.TSFG_RUNTIME_LIB,
+    process.env.TSFG_SDK_ROOT ? path.join(process.env.TSFG_SDK_ROOT, 'lib', 'tsfg_runtime.lib') : null,
+    resolveRuntimeLib(),
+    path.join(buildRoot, 'runtime', 'tsfg_runtime.lib'),
+  ].filter(Boolean).find((p) => existsSync(p));
+  assert.ok(runtimeLib, 'Windows tsfg_runtime.lib not found (set TSFG_RUNTIME_LIB or build runtime)');
+
+  const coreDll = [
+    process.env.TSFG_CORE_IR_DLL,
+    process.env.TSFG_CORE_IR_LIB,
+    process.env.TSFG_SDK_ROOT ? path.join(process.env.TSFG_SDK_ROOT, 'bin', 'tsfg_core_ir.dll') : null,
+    path.join(buildRoot, 'mlir-sdk', 'bin', 'tsfg_core_ir.dll'),
+    path.join(buildRoot, 'core-ir-unified', 'bin', 'tsfg_core_ir.dll'),
+  ].filter(Boolean).find((p) => existsSync(p));
+  const feExe = resolveFrontendExe();
+  const coreExe = resolveCoreIrExe();
+  const zigExe = resolveZigExe();
+  const clangCl = resolveClangClExe();
+  const lldLink = resolveLldLinkExe();
+  const winSdk = resolveWindowsSdkPaths();
+  const closureDir = resolveLockedClosureDir();
+  assert.ok(clangCl && existsSync(clangCl), 'clang-cl.exe not found');
+  assert.ok(lldLink && existsSync(lldLink), 'lld-link.exe not found');
+  assert.ok(winSdk, 'Windows SDK / MSVC paths not found');
+
+  return {
+    isWindows: true,
+    tsfgc,
+    runtimeLib,
+    hotExt: '.dll',
+    hotMode: 'hot-dll',
+    clangCl,
+    lldLink,
+    winSdk,
+    env: {
+      ...process.env,
+      TSFG_BUILD_ROOT: buildRoot,
+      ...(feExe && existsSync(feExe) ? { TSFG_FRONTEND_EXE: feExe } : {}),
+      ...(coreDll ? { TSFG_CORE_IR_DLL: coreDll, TSFG_CORE_IR_LIB: coreDll } : {}),
+      ...(coreExe && existsSync(coreExe) ? { TSFG_CORE_IR_EXE: coreExe } : {}),
+      TSFG_RUNTIME_LIB: runtimeLib,
+      ...(zigExe && existsSync(zigExe) ? { TSFG_LOCKED_ZIG: zigExe } : {}),
+      TSFG_LLD_LINK: lldLink,
+      TSFG_LOCKED_LLVM: path.dirname(lldLink),
+      ...(closureDir ? { TSFG_CACHE_DIR: path.resolve(closureDir, '..', '..', '..') } : {}),
+      TSFG_TEMP_DIR: resolveTempDir(),
+    },
+  };
+}
+
 function resolveBinaries() {
   if (process.platform === 'linux') {
     const dir = resolveLinuxBinDir();
     assert.ok(dir, 'Linux build dir with tsfgc and libtsfg_runtime.a not found (set TSFG_LINUX_BUILD_DIR)');
     return {
+      isWindows: false,
       isLinux: true,
       binDir: dir,
       tsfgc: path.join(dir, 'tsfgc'),
@@ -49,7 +122,101 @@ function resolveBinaries() {
       },
     };
   }
+  if (process.platform === 'win32') {
+    return resolveWindowsBinaries();
+  }
   throw new Error(`Unsupported platform for bindgen-exports.test.mjs: ${process.platform}`);
+}
+
+function compileAndLinkHost(bins, workDir, { isCpp, srcPath, outExe, syntaxOnly = false }) {
+  const incDir = path.join(REPO_ROOT, 'include');
+  if (!bins.isWindows) {
+    const compiler = isCpp ? 'g++' : 'gcc';
+    const args = [
+      isCpp ? '-std=c++20' : '-std=c11',
+      '-O2',
+      '-Wall',
+      '-Wextra',
+      '-Werror',
+      ...(syntaxOnly ? ['-pedantic', '-fsyntax-only'] : []),
+      `-I${incDir}`,
+      `-I${workDir}`,
+      srcPath,
+      ...(syntaxOnly ? [] : [bins.runtimeLib, '-lpthread', '-ldl', '-lm', '-o', outExe]),
+    ];
+    return spawnSync(compiler, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+  }
+
+  const objPath = `${outExe}.obj`;
+  const { winSdk } = bins;
+  const ccArgs = [
+    ...(syntaxOnly ? ['/Zs', '-Wpedantic'] : ['/c', `/Fo${objPath}`]),
+    '/O2',
+    '/MT',
+    ...(isCpp ? ['/EHsc', '/std:c++20'] : ['/std:c11']),
+    '/D_CRT_SECURE_NO_WARNINGS',
+    '-Wall',
+    '-Wextra',
+    '-Wno-unused-function',
+    '-Wno-unused-parameter',
+    '-Wno-c++98-compat',
+    '-Wno-c++98-compat-pedantic',
+    '-Wno-padded',
+    '-Wno-old-style-cast',
+    '-Wno-unsafe-buffer-usage',
+    '-Wno-declaration-after-statement',
+    '-Wno-reserved-identifier',
+    '-Wno-switch-enum',
+    '-Wno-missing-prototypes',
+    '-Wno-float-conversion',
+    '-Wno-double-promotion',
+    '-Wno-sign-conversion',
+    '-Wno-implicit-int-conversion',
+    '-Wno-extra-semi-stmt',
+    '-Wno-covered-switch-default',
+    '-Wno-cast-align',
+    '-Wno-cast-qual',
+    '-Wno-zero-as-null-pointer-constant',
+    '-Wno-missing-field-initializers',
+    `-I${workDir}`,
+    `-I${incDir}`,
+    `/imsvc${winSdk.msvcInc}`,
+    `/imsvc${winSdk.ucrtInc}`,
+    `/imsvc${winSdk.umInc}`,
+    `/imsvc${winSdk.sharedInc}`,
+    srcPath,
+  ];
+  const cc = spawnSync(bins.clangCl, ccArgs, {
+    windowsHide: true,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (syntaxOnly || cc.status !== 0) return cc;
+
+  const ldArgs = [
+    `/OUT:${outExe}`,
+    '/MACHINE:X64',
+    '/NODEFAULTLIB',
+    `/LIBPATH:${winSdk.msvcLib}`,
+    `/LIBPATH:${winSdk.ucrtLib}`,
+    `/LIBPATH:${winSdk.umLib}`,
+    objPath,
+    bins.runtimeLib,
+    'libcmt.lib',
+    ...(isCpp ? ['libcpmt.lib'] : []),
+    'libvcruntime.lib',
+    'libucrt.lib',
+    'kernel32.lib',
+    'ntdll.lib',
+    'advapi32.lib',
+    'bcrypt.lib',
+    'ws2_32.lib',
+  ];
+  return spawnSync(bins.lldLink, ldArgs, {
+    windowsHide: true,
+    encoding: 'utf8',
+    maxBuffer: 16 * 1024 * 1024,
+  });
 }
 
 const CONTRACT_AND_SCRIPT_TS = `// Bidirectional host/script contract with flat value structs
@@ -530,69 +697,45 @@ test('P3 2.1: Bidirectional bindgen --exports C++20 & C11 hosts with flat value 
 
     // 4. Compile and run C++20 host
     const cppMain = path.join(workDir, 'host_cpp.cpp');
-    const cppExe = path.join(workDir, 'host_cpp');
+    const cppExe = path.join(workDir, bins.isWindows ? 'host_cpp.exe' : 'host_cpp');
     await writeFile(cppMain, CPP_HOST_SRC, 'utf8');
-    const ccCpp = spawnSync(
-      'g++',
-      [
-        '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror',
-        `-I${path.join(REPO_ROOT, 'include')}`,
-        `-I${workDir}`,
-        cppMain,
-        bins.runtimeLib,
-        '-lpthread', '-ldl', '-lm',
-        '-o', cppExe,
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.equal(ccCpp.status, 0, `g++ failed:\n${ccCpp.stdout}\n${ccCpp.stderr}`);
+    const ccCpp = compileAndLinkHost(bins, workDir, { isCpp: true, srcPath: cppMain, outExe: cppExe });
+    assert.equal(ccCpp.status, 0, `C++20 host build failed:\n${ccCpp.stdout}\n${ccCpp.stderr}`);
 
-    const runCpp = spawnSync(cppExe, [outTbc, outHot], { encoding: 'utf8' });
+    const runCpp = spawnSync(cppExe, [outTbc, outHot], { encoding: 'utf8', windowsHide: true });
     assert.equal(runCpp.status, 0, `cpp host failed:\n${runCpp.stdout}\n${runCpp.stderr}`);
     assert.match(runCpp.stdout, /CPP_BIDI_OK/);
 
     // 5. Compile and run C11 host (strict warnings, multi-engine isolation)
     const cMain = path.join(workDir, 'host_c.c');
-    const cExe = path.join(workDir, 'host_c');
+    const cExe = path.join(workDir, bins.isWindows ? 'host_c.exe' : 'host_c');
     await writeFile(cMain, C_HOST_SRC, 'utf8');
-    const ccC = spawnSync(
-      'gcc',
-      [
-        '-std=c11', '-O2', '-Wall', '-Wextra', '-Werror',
-        `-I${path.join(REPO_ROOT, 'include')}`,
-        `-I${workDir}`,
-        cMain,
-        bins.runtimeLib,
-        '-lpthread', '-ldl', '-lm',
-        '-o', cExe,
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.equal(ccC.status, 0, `gcc failed:\n${ccC.stdout}\n${ccC.stderr}`);
+    const ccC = compileAndLinkHost(bins, workDir, { isCpp: false, srcPath: cMain, outExe: cExe });
+    assert.equal(ccC.status, 0, `C11 host build failed:\n${ccC.stdout}\n${ccC.stderr}`);
 
-    const runC = spawnSync(cExe, [outTbc, outHot], { encoding: 'utf8' });
+    const runC = spawnSync(cExe, [outTbc, outHot], { encoding: 'utf8', windowsHide: true });
     assert.equal(runC.status, 0, `c host failed:\n${runC.stdout}\n${runC.stderr}`);
     assert.match(runC.stdout, /C_BIDI_OK/);
 
-    // 6. Verify C99 header compiles cleanly when included from strict ISO C++20 (-pedantic -Werror)
+    // 6. Verify C99 header compiles cleanly when included from strict ISO C++20 (-pedantic)
     const cInCpp = path.join(workDir, 'c_hdr_in_cpp.cpp');
     await writeFile(cInCpp, '#include "bidi_c.h"\nint main() { return DEMO_EXPORT_FN_COUNT == 6u ? 0 : 1; }\n', 'utf8');
-    const ccCInCpp = spawnSync(
-      'g++',
-      [
-        '-std=c++20', '-O2', '-Wall', '-Wextra', '-Werror', '-pedantic', '-fsyntax-only',
-        `-I${path.join(REPO_ROOT, 'include')}`,
-        `-I${workDir}`,
-        cInCpp,
-      ],
-      { encoding: 'utf8' },
-    );
-    assert.equal(ccCInCpp.status, 0, `g++ -pedantic failed on bidi_c.h:\n${ccCInCpp.stdout}\n${ccCInCpp.stderr}`);
+    const ccCInCpp = compileAndLinkHost(bins, workDir, {
+      isCpp: true,
+      srcPath: cInCpp,
+      outExe: path.join(workDir, 'c_hdr_in_cpp'),
+      syntaxOnly: true,
+    });
+    assert.equal(ccCInCpp.status, 0, `C++20 -pedantic check failed on bidi_c.h:\n${ccCInCpp.stdout}\n${ccCInCpp.stderr}`);
 
     // Verify generated C header has zero global mutable state
     const cHdrText = await readFile(cHdr, 'utf8');
     assert.ok(!cHdrText.includes('static DemoHostVtable'));
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    try {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch {
+      // Ignore transient Windows DLL handle release race on temp cleanup.
+    }
   }
 });

@@ -398,7 +398,7 @@ function runGpuArea() {
     if (missing.length === 0) {
       const icd = JSON.parse(readFileSync(join(lavapipeDir, 'lvp_icd.x86_64.json'), 'utf8'));
       const libPath = icd?.ICD?.library_path ?? '';
-      icdOk = target.isPackagedSdk
+      icdOk = target.hasPackagedLavapipe
         ? libPath === './vulkan_lvp.dll'
         : Boolean(libPath) && existsSync(resolve(lavapipeDir, libPath));
     }

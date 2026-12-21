@@ -291,7 +291,11 @@ test('RC2 [#9 Negative] Genuine ScratchSpan Escape Still Fails Statically with r
     assert.notEqual(chk.status, 0, 'returning ScratchSpan from withScratch MUST fail');
     assert.match(`${chk.stdout}\n${chk.stderr}`, /r03-scratch-escape/);
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    try {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (err) {
+      if (!err || (err.code !== 'EBUSY' && err.code !== 'EPERM' && err.code !== 'ENOTEMPTY')) throw err;
+    }
   }
 });
 
@@ -384,7 +388,7 @@ test('RC2 [#1-#10] Complete End-to-End VM + AOT hot-dll + Detached .tpkg + Self-
     assert.equal(jsLoaded.sourceModules.length, 2);
 
     // Delete original library sources completely to prove detached consumption
-    await rm(libDir, { recursive: true, force: true });
+    await rm(libDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     assert.equal(existsSync(libDir), false);
 
     // Build consumer project importing function & class from detached math_lib.tpkg
@@ -689,7 +693,10 @@ static TsfgHostApi build_host_api(void) {
     tsfg_rt_byte_view_release,
     tsfg_rt_byte_op,
     tsfg_rt_call_host_fn,
-    tsfg_rt_scratch_write_op
+    tsfg_rt_scratch_write_op,
+    tsfg_rt_record_aot_frame,
+    tsfg_rt_alloc_byte_array,
+    tsfg_rt_alloc_packed_array
   };
   return api;
 }
@@ -1137,6 +1144,10 @@ int main(int argc, char** argv) {
     assert.equal(out.f10Trap, 0, dump);
     assert.equal(out.f10Gc, 0, dump);
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    try {
+      await rm(workDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (err) {
+      if (!err || (err.code !== 'EBUSY' && err.code !== 'EPERM' && err.code !== 'ENOTEMPTY')) throw err;
+    }
   }
 });

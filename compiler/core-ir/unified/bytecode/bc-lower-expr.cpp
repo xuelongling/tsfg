@@ -706,6 +706,12 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     patchJump(brDone, curPc());
     return dst;
   }
+  if (e->kind == "fuel_tick") {
+    emit(OP_FUEL, 0, 1, 0, 0, sp);
+    if (e->left) return compileExpr(e->left.get(), dst);
+    emit(OP_CONST_UNDEF, dst, 0, 0, 0, sp);
+    return dst;
+  }
   if (e->kind == "seq") {
     return compileSeqExpr(*this, e, dst, sp);
   }
