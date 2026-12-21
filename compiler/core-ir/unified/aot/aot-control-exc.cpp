@@ -184,6 +184,10 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     recordLocalBinding(s.name, s.type, !s.mutableVar, s.captured || s.envSlot >= 0, s.expr.get());
     return;
   }
+  if (s.kind == "fuel_tick") {
+    emitFuelCheck(1);
+    return;
+  }
   if (s.kind == "expr") {
     lowerExpr(s.expr.get());
     return;

@@ -438,11 +438,13 @@ async function stagePortableToolchain(sdkDir, opts = {}) {
   ]);
 
   const llvmObjdumpExe = path.join(path.dirname(lldLinkExe), 'llvm-objdump.exe');
+  const llvmObjcopyExe = path.join(path.dirname(lldLinkExe), 'llvm-objcopy.exe');
 
   const copyOps = [
     cp(clangClExe, path.join(llvmBinDstDir, 'clang-cl.exe')),
     cp(lldLinkExe, path.join(llvmBinDstDir, 'lld-link.exe')),
     ...(existsSync(llvmObjdumpExe) ? [cp(llvmObjdumpExe, path.join(llvmBinDstDir, 'llvm-objdump.exe'))] : []),
+    ...(existsSync(llvmObjcopyExe) ? [cp(llvmObjcopyExe, path.join(llvmBinDstDir, 'llvm-objcopy.exe'))] : []),
     cp(winSdk.msvcInc, msvcIncDstDir, { recursive: true }),
     copyFileList(winSdk.msvcLib, msvcLibDstDir, MSVC_CORE_LIBS, ['libcmt.lib', 'libvcruntime.lib']),
     cp(winSdk.ucrtInc, path.join(winSdkIncDstRoot, 'ucrt'), { recursive: true }),
@@ -619,6 +621,22 @@ async function createZipArchive(sdkDir, zipPath) {
   }
 }
 
+function stripCoffArchiveBestEffort(archivePath, opts = {}) {
+  if (!archivePath || !existsSync(archivePath)) return false;
+  const lldLink = resolveLldLinkExe(opts.lldLink);
+  const candidates = [
+    lldLink ? path.join(path.dirname(lldLink), 'llvm-strip.exe') : null,
+    'llvm-strip.exe',
+  ].filter(Boolean);
+  const stripExe = candidates.find((c) => c === 'llvm-strip.exe' || existsSync(c));
+  if (!stripExe) return false;
+  const r = spawnSync(stripExe, ['--strip-debug', archivePath], {
+    windowsHide: true,
+    maxBuffer: 8 * 1024 * 1024,
+  });
+  return r.status === 0;
+}
+
 /**
  * Assemble a complete standalone Windows x64 Product SDK in `outDir` (and optional `.zip`).
  */
@@ -628,10 +646,14 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
   }
   const includeToolchain = opts.includeToolchain !== false;
   const includeLavapipe = opts.includeLavapipe !== false;
+  const includeSymbols = opts.includeSymbols ?? includeToolchain;
   const defaultDirName = includeToolchain ? 'tsfg-windows-x64-sdk' : 'tsfg-sdk-windows-x64';
   const sdkDir = path.resolve(outDir ?? path.join(resolveTempDir('tsfg-sdk'), defaultDirName));
   await rm(sdkDir, { recursive: true, force: true });
-  for (const sub of ['bin', 'lib', 'symbols', 'include', 'stdlib', 'tooling', 'contracts']) {
+  const subdirs = includeSymbols
+    ? ['bin', 'lib', 'symbols', 'include', 'stdlib', 'tooling', 'contracts']
+    : ['bin', 'lib', 'include', 'stdlib', 'tooling', 'contracts'];
+  for (const sub of subdirs) {
     await mkdir(path.join(sdkDir, sub), { recursive: true });
   }
 
@@ -662,10 +684,13 @@ export async function buildWindowsX64ProductSdk(outDir, opts = {}) {
     cp(path.join(REPO_ROOT, 'LICENSE'), path.join(sdkDir, 'LICENSE')),
     cp(path.join(REPO_ROOT, 'NOTICE'), path.join(sdkDir, 'NOTICE')),
   ];
-  if (bins.runtimePdb) {
+  if (includeSymbols && bins.runtimePdb) {
     coreCopies.push(cp(bins.runtimePdb, path.join(sdkDir, 'symbols', 'tsfg_runtime.pdb')));
   }
   await Promise.all(coreCopies);
+  if (!includeToolchain) {
+    stripCoffArchiveBestEffort(path.join(sdkDir, 'lib', 'tsfg_runtime.lib'), opts);
+  }
 
   // 2. Copy the VS Code extension (run by the editor's own extension host) and registered contracts
   await Promise.all([

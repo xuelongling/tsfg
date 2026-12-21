@@ -1382,6 +1382,12 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     return makeStrLit(res);
   }
 
+  if (e->kind == "fuel_tick") {
+    emitFuelCheck(1);
+    if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    return e->left ? lowerExpr(e->left.get()) : BoxedVal{mb.cI16(TAG_UNDEF), mb.cI64(0)};
+  }
+
   if (e->kind == "spread") {
     return lowerExpr(e->left.get());
   }

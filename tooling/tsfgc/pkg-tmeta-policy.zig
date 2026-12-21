@@ -530,11 +530,21 @@ fn computeTypeSchemaHashAlloc(a: std.mem.Allocator, t: TmetaTypeDesc) ![]const u
     return ju.sha256PrefixedAlloc(a, basis.items);
 }
 
-fn appendCanonicalTypesJson(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, types: []const TmetaTypeDesc) !void {
+fn isAbiTmetaType(t: TmetaTypeDesc) bool {
+    return t.is_abi or std.mem.eql(u8, t.kind, "abi_struct");
+}
+
+fn appendCanonicalTypesJson(
+    out: *std.ArrayListUnmanaged(u8),
+    a: std.mem.Allocator,
+    types: []const TmetaTypeDesc,
+    stripped: bool,
+) !void {
     try out.append(a, '[');
     for (types, 0..) |t, ti| {
         if (ti > 0) try out.append(a, ',');
-        // Strict JCS alphabetical order: align, [componentId], fields, id, isAbi, isComponent, kind, [layoutHash], name, [numericTypeId], [schemaHash], size, stride
+        const strip_this = stripped and !isAbiTmetaType(t);
+        // Strict JCS alphabetical order: align, [componentId], fields, id, isAbi, isComponent, kind, [layoutHash], name, [numericTypeId], [schemaHash], size, stride, [stripped]
         try out.print(a, "{{\"align\":{d}", .{t.alignment});
         if (t.component_id) |cid| {
             try out.appendSlice(a, ",\"componentId\":");
@@ -543,7 +553,22 @@ fn appendCanonicalTypesJson(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocat
         try out.appendSlice(a, ",\"fields\":[");
         for (t.fields, 0..) |f, fi| {
             if (fi > 0) try out.append(a, ',');
-            try appendCanonicalFieldJson(out, a, f, true);
+            if (strip_this) {
+                const stripped_field = TmetaFieldDesc{
+                    .name = try std.fmt.allocPrint(a, "f{d}", .{fi}),
+                    .type_name = f.type_name,
+                    .offset = f.offset,
+                    .size = f.size,
+                    .alignment = f.alignment,
+                    .field_index = @intCast(fi),
+                    .optional = false,
+                    .readonly = false,
+                    .default_val = .none,
+                };
+                try appendCanonicalFieldJson(out, a, stripped_field, true);
+            } else {
+                try appendCanonicalFieldJson(out, a, f, true);
+            }
         }
         try out.appendSlice(a, "],\"id\":");
         try ju.appendJsonString(out, a, t.id);
@@ -563,7 +588,11 @@ fn appendCanonicalTypesJson(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocat
             try out.appendSlice(a, ",\"schemaHash\":");
             try ju.appendJsonString(out, a, sh);
         }
-        try out.print(a, ",\"size\":{d},\"stride\":{d}}}", .{ t.size, t.stride });
+        if (strip_this) {
+            try out.print(a, ",\"size\":{d},\"stride\":{d},\"stripped\":true}}", .{ t.size, t.stride });
+        } else {
+            try out.print(a, ",\"size\":{d},\"stride\":{d}}}", .{ t.size, t.stride });
+        }
     }
     try out.append(a, ']');
 }
@@ -863,6 +892,28 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreAlloc(
     core_tmeta_bytes: []const u8,
     target: []const u8,
 ) ![]u8 {
+    return buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
+        allocator,
+        project_name,
+        abi_hash,
+        core_tmeta_bytes,
+        target,
+        "full",
+    );
+}
+
+/// Build a canonical `tsfg.tmeta` v1 envelope honoring `reflection_mode` (`"full"` | `"stripped"`).
+/// In `"stripped"` mode, non-ABI type/component field names are anonymized (`f0`, `f1`, ...)
+/// matching `compiler/protocols.mjs:normalizeTmetaType`.
+pub fn buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
+    allocator: std.mem.Allocator,
+    project_name: []const u8,
+    abi_hash: []const u8,
+    core_tmeta_bytes: []const u8,
+    target: []const u8,
+    reflection_mode: []const u8,
+) ![]u8 {
+    const is_stripped = std.mem.eql(u8, reflection_mode, "stripped");
     const abi_spec = try pkg_mod.resolveTargetAbiSpec(target);
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
@@ -968,7 +1019,7 @@ pub fn buildCanonicalTmetaEnvelopeFromCoreAlloc(
     try queries_json.append(a, ']');
 
     var types_json: std.ArrayListUnmanaged(u8) = .empty;
-    try appendCanonicalTypesJson(&types_json, a, extracted_types);
+    try appendCanonicalTypesJson(&types_json, a, extracted_types, is_stripped);
 
     const core_json = try std.fmt.allocPrint(
         a,
@@ -1065,4 +1116,23 @@ test "S6 pkg-tmeta-policy preserves complete component/struct types, validates l
     try std.testing.expect(verr != null);
     defer alloc.free(verr.?);
     try std.testing.expect(std.mem.indexOf(u8, verr.?, "r04-tmeta-misaligned-field") != null);
+
+    // Stripped reflection anonymizes non-ABI component/struct field names while preserving ABI structs
+    const core_secret =
+        \\{"components":[{"id":"type:/src/main.ts:SecretComp","componentId":"type:/src/main.ts:SecretComp","name":"SecretComp","kind":"component","isComponent":true,"align":4,"size":4,"stride":4,"fields":[{"name":"internalSecretField","type":"f32","offset":0,"size":4,"align":4,"fieldIndex":0,"defaultVal":1.0}]}],"types":[{"id":"type:/src/main.ts:WirePacket","name":"WirePacket","kind":"abi_struct","isAbi":true,"align":4,"size":4,"stride":4,"fields":[{"name":"publicHeader","type":"u32","offset":0,"size":4,"align":4,"fieldIndex":0}]}],"ecsSystems":[]}
+    ;
+    const env_stripped = try buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(
+        alloc,
+        "s3_strip_demo",
+        abi_hash,
+        core_secret,
+        rt.r04_identity.TARGET_NAME,
+        "stripped",
+    );
+    defer alloc.free(env_stripped);
+    try rt.r04_protocols.validateTmetaEnvelope(alloc, env_stripped, abi_hash);
+    try std.testing.expect(std.mem.indexOf(u8, env_stripped, "internalSecretField") == null);
+    try std.testing.expect(std.mem.indexOf(u8, env_stripped, "\\\"f0\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_stripped, "\\\"stripped\\\":true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, env_stripped, "publicHeader") != null);
 }

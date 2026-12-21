@@ -8,11 +8,20 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import {
+  REPO_ROOT,
+  resolveClangClExe,
+  resolveCoreIrExe,
+  resolveFrontendExe,
+  resolveLldLinkExe,
+  resolveLockedClosureDir,
+  resolveRuntimeLib,
+  resolveWindowsSdkPaths,
+  resolveZigExe,
+} from '../compiler/tsfg-paths.mjs';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
-const REPO_ROOT = path.resolve(__dirname, '..');
+const IS_WIN = process.platform === 'win32';
+const EXE_EXT = IS_WIN ? '.exe' : '';
 
 function resolveLinuxBinDir() {
   const candidates = [
@@ -26,6 +35,54 @@ function resolveLinuxBinDir() {
     }
   }
   return null;
+}
+
+function resolveWindowsToolchain() {
+  const buildRoot = process.env.TSFG_BUILD_ROOT ?? 'E:\\tsfg-build';
+  const sdkBin = process.env.TSFG_SDK_ROOT ? path.join(process.env.TSFG_SDK_ROOT, 'bin') : null;
+  const tsfgcCandidates = [
+    process.env.TSFGC_EXE,
+    process.env.TSFG_TEST_BIN_DIR ? path.join(process.env.TSFG_TEST_BIN_DIR, 'tsfgc.exe') : null,
+    sdkBin ? path.join(sdkBin, 'tsfgc.exe') : null,
+    path.join(buildRoot, 'tsfgc', 'tsfgc.exe'),
+    path.join(REPO_ROOT, 'tooling', 'tsfgc', 'zig-out', 'bin', 'tsfgc.exe'),
+  ].filter(Boolean);
+  const tsfgc = tsfgcCandidates.find((p) => existsSync(p)) ?? null;
+  const rtCandidates = [
+    process.env.TSFG_RUNTIME_LIB,
+    process.env.TSFG_SDK_ROOT ? path.join(process.env.TSFG_SDK_ROOT, 'lib', 'tsfg_runtime.lib') : null,
+    path.join(buildRoot, 'runtime', 'tsfg_runtime.lib'),
+    resolveRuntimeLib(),
+    path.join(REPO_ROOT, 'runtime', 'zig-out', 'lib', 'tsfg_runtime.lib'),
+  ].filter(Boolean);
+  const runtimeLib = rtCandidates.find((p) => existsSync(p)) ?? null;
+  const coreDllCandidates = [
+    process.env.TSFG_CORE_IR_DLL,
+    process.env.TSFG_CORE_IR_LIB,
+    sdkBin ? path.join(sdkBin, 'tsfg_core_ir.dll') : null,
+    path.join(buildRoot, 'mlir-sdk', 'bin', 'tsfg_core_ir.dll'),
+    path.join(buildRoot, 'core-ir-unified', 'bin', 'tsfg_core_ir.dll'),
+  ].filter(Boolean);
+  const coreDll = coreDllCandidates.find((p) => existsSync(p)) ?? null;
+  const feExe = (sdkBin && existsSync(path.join(sdkBin, 'tsfg-frontend.exe')))
+    ? path.join(sdkBin, 'tsfg-frontend.exe')
+    : resolveFrontendExe();
+  const coreExe = resolveCoreIrExe();
+  const zigExe = resolveZigExe();
+  const lldExe = resolveLldLinkExe();
+  const closureDir = resolveLockedClosureDir();
+  const env = {
+    ...process.env,
+    TSFG_BUILD_ROOT: buildRoot,
+    ...(feExe && existsSync(feExe) ? { TSFG_FRONTEND_EXE: feExe } : {}),
+    ...(coreDll ? { TSFG_CORE_IR_DLL: coreDll, TSFG_CORE_IR_LIB: coreDll } : {}),
+    ...(coreExe && existsSync(coreExe) ? { TSFG_CORE_IR_EXE: coreExe } : {}),
+    ...(runtimeLib ? { TSFG_RUNTIME_LIB: runtimeLib } : {}),
+    ...(zigExe && existsSync(zigExe) ? { TSFG_LOCKED_ZIG: zigExe } : {}),
+    ...(lldExe && existsSync(lldExe) ? { TSFG_LLD_LINK: lldExe, TSFG_LOCKED_LLVM: path.dirname(lldExe) } : {}),
+    ...(closureDir ? { TSFG_CACHE_DIR: path.resolve(closureDir, '..', '..', '..') } : {}),
+  };
+  return { tsfgc, runtimeLib, env };
 }
 
 const SCRIPT_TS = `// Packed Array<u8> E2E test script
@@ -302,28 +359,41 @@ int main(int argc, char** argv) {
 `;
 
 test('P3 2.2: packed Array<u8> zero-copy host flush, ByteWriter fast-path, and 1 MiB heap footprint (VM === AOT)', async () => {
-  if (process.platform !== 'linux') return;
-  const binDir = resolveLinuxBinDir();
-  assert.ok(binDir, 'Linux build dir with tsfgc and libtsfg_runtime.a not found');
-  const env = {
-    ...process.env,
-    TSFG_FRONTEND_EXE: path.join(binDir, 'tsfg-frontend'),
-    TSFG_CORE_IR_LIB: path.join(binDir, 'libtsfg_core_ir.so'),
-    TSFG_CORE_IR_EXE: path.join(binDir, 'tsfg-core-ir'),
-    TSFG_RUNTIME_LIB: path.join(binDir, 'libtsfg_runtime.a'),
-    LD_LIBRARY_PATH: `${binDir}:${process.env.LD_LIBRARY_PATH ?? ''}`,
-  };
-  const tsfgc = path.join(binDir, 'tsfgc');
-  const runtimeLib = path.join(binDir, 'libtsfg_runtime.a');
+  if (process.platform !== 'linux' && !IS_WIN) return;
+  let tsfgc;
+  let runtimeLib;
+  let env;
+  if (IS_WIN) {
+    const win = resolveWindowsToolchain();
+    assert.ok(win.tsfgc, 'Windows tsfgc.exe not found');
+    assert.ok(win.runtimeLib, 'Windows tsfg_runtime.lib not found');
+    tsfgc = win.tsfgc;
+    runtimeLib = win.runtimeLib;
+    env = win.env;
+  } else {
+    const binDir = resolveLinuxBinDir();
+    assert.ok(binDir, 'Linux build dir with tsfgc and libtsfg_runtime.a not found');
+    env = {
+      ...process.env,
+      TSFG_FRONTEND_EXE: path.join(binDir, 'tsfg-frontend'),
+      TSFG_CORE_IR_LIB: path.join(binDir, 'libtsfg_core_ir.so'),
+      TSFG_CORE_IR_EXE: path.join(binDir, 'tsfg-core-ir'),
+      TSFG_RUNTIME_LIB: path.join(binDir, 'libtsfg_runtime.a'),
+      LD_LIBRARY_PATH: `${binDir}:${process.env.LD_LIBRARY_PATH ?? ''}`,
+    };
+    tsfgc = path.join(binDir, 'tsfgc');
+    runtimeLib = path.join(binDir, 'libtsfg_runtime.a');
+  }
 
   const tmp = await mkdtemp(path.join(os.tmpdir(), 'tsfg-packed-u8-'));
   try {
     const scriptPath = path.join(tmp, 'packed_script.ts');
     const hdrPath = path.join(tmp, 'packed_bindings.hpp');
     const tbcPath = path.join(tmp, 'packed_script.tbc');
-    const soPath = path.join(tmp, 'packed_script.so');
+    const aotPath = path.join(tmp, IS_WIN ? 'packed_script.dll' : 'packed_script.so');
+    const emitArg = IS_WIN ? 'tbc,hot-dll' : 'tbc,hot-so';
     const cppPath = path.join(tmp, 'host_main.cpp');
-    const binPath = path.join(tmp, 'host_main');
+    const binPath = path.join(tmp, `host_main${EXE_EXT}`);
 
     await writeFile(scriptPath, SCRIPT_TS, 'utf8');
     await writeFile(cppPath, HOST_CPP, 'utf8');
@@ -341,43 +411,99 @@ test('P3 2.2: packed Array<u8> zero-copy host flush, ByteWriter fast-path, and 1
         '--exports-prefix', '__test_',
         '--output', hdrPath,
       ],
-      { env, encoding: 'utf8' },
+      { env, encoding: 'utf8', windowsHide: true },
     );
     assert.equal(bg.status, 0, `bindgen failed:\n${bg.stdout}\n${bg.stderr}`);
 
     const buildRes = spawnSync(
       tsfgc,
-      ['aot', scriptPath, '--emit', 'tbc,hot-so', '--out', soPath],
-      { env, encoding: 'utf8' },
+      ['aot', scriptPath, '--emit', emitArg, '--out', aotPath],
+      { env, encoding: 'utf8', windowsHide: true },
     );
     assert.equal(buildRes.status, 0, `tsfgc build failed:\n${buildRes.stdout}\n${buildRes.stderr}`);
 
-    const cc = spawnSync(
-      'g++',
-      [
-        '-std=c++20',
-        '-Wall',
-        '-Wextra',
-        '-Werror',
-        '-O2',
-        `-I${path.join(REPO_ROOT, 'include')}`,
-        `-I${tmp}`,
-        cppPath,
-        runtimeLib,
-        '-ldl',
-        '-lpthread',
-        '-lm',
-        '-o',
-        binPath,
-      ],
-      { env, encoding: 'utf8' },
-    );
-    assert.equal(cc.status, 0, `g++ failed:\n${cc.stdout}\n${cc.stderr}`);
+    if (IS_WIN) {
+      const clangCl = resolveClangClExe();
+      const lldLink = resolveLldLinkExe();
+      const winSdk = resolveWindowsSdkPaths();
+      assert.ok(clangCl && lldLink && winSdk, 'Windows clang-cl/lld-link/SDK must resolve');
+      const objPath = path.join(tmp, 'host_main.obj');
+      const cc = spawnSync(
+        clangCl,
+        [
+          '/nologo',
+          '/c',
+          '/std:c++20',
+          '/utf-8',
+          '/D_CRT_SECURE_NO_WARNINGS',
+          '/EHsc',
+          '/MD',
+          '/O2',
+          `/I${path.join(REPO_ROOT, 'include')}`,
+          `/I${tmp}`,
+          `/I${winSdk.msvcInclude}`,
+          `/I${winSdk.ucrtInclude}`,
+          `/I${winSdk.umInclude}`,
+          `/I${winSdk.sharedInclude}`,
+          `/Fo${objPath}`,
+          cppPath,
+        ],
+        { env, encoding: 'utf8', windowsHide: true },
+      );
+      assert.equal(cc.status, 0, `clang-cl failed:\n${cc.stdout}\n${cc.stderr}`);
+      const ld = spawnSync(
+        lldLink,
+        [
+          '/nologo',
+          `/OUT:${binPath}`,
+          `/LIBPATH:${winSdk.msvcLib}`,
+          `/LIBPATH:${winSdk.ucrtLib}`,
+          `/LIBPATH:${winSdk.umLib}`,
+          objPath,
+          runtimeLib,
+          'msvcrt.lib',
+          'ucrt.lib',
+          'vcruntime.lib',
+          'legacy_stdio_definitions.lib',
+          'kernel32.lib',
+          'advapi32.lib',
+          'ntdll.lib',
+        ],
+        { env, encoding: 'utf8', windowsHide: true },
+      );
+      assert.equal(ld.status, 0, `lld-link failed:\n${ld.stdout}\n${ld.stderr}`);
+    } else {
+      const cc = spawnSync(
+        'g++',
+        [
+          '-std=c++20',
+          '-Wall',
+          '-Wextra',
+          '-Werror',
+          '-O2',
+          `-I${path.join(REPO_ROOT, 'include')}`,
+          `-I${tmp}`,
+          cppPath,
+          runtimeLib,
+          '-ldl',
+          '-lpthread',
+          '-lm',
+          '-o',
+          binPath,
+        ],
+        { env, encoding: 'utf8' },
+      );
+      assert.equal(cc.status, 0, `g++ failed:\n${cc.stdout}\n${cc.stderr}`);
+    }
 
-    const run = spawnSync(binPath, [tbcPath, soPath], { env, encoding: 'utf8' });
+    const run = spawnSync(binPath, [tbcPath, aotPath], { env, encoding: 'utf8', windowsHide: true });
     assert.equal(run.status, 0, `host_main failed:\n${run.stdout}\n${run.stderr}`);
     assert.match(run.stdout, /PACKED_U8_OK hash=0x[0-9A-F]{8} vm_heap=\d+ aot_heap=\d+/);
   } finally {
-    await rm(tmp, { recursive: true, force: true });
+    try {
+      await rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    } catch (err) {
+      if (!err || (err.code !== 'EBUSY' && err.code !== 'EPERM' && err.code !== 'ENOTEMPTY')) throw err;
+    }
   }
 });

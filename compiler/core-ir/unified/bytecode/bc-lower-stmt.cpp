@@ -432,6 +432,10 @@ void FnCompiler::compileStmt(const HirStmt &s) {
     }
     return;
   }
+  if (s.kind == "fuel_tick") {
+    emit(OP_FUEL, 0, 1, 0, 0, sp);
+    return;
+  }
   if (s.kind == "expr") {
     uint16_t stmtMark = nextReg;
     size_t spanCnt = spanScopes.back().size();

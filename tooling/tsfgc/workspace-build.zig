@@ -376,7 +376,7 @@ pub fn buildSingleTargetWithClients(
             const abi_env = try pkg_mod.buildCanonicalAbiEnvelopeForTargetAlloc(allocator, proj_name, norm_target);
             artifacts.abi_bytes = abi_env.bytes;
             defer allocator.free(abi_env.abi_hash);
-            artifacts.tmeta_bytes = try pkg_tmeta.buildCanonicalTmetaEnvelopeFromCoreAlloc(allocator, proj_name, abi_env.abi_hash, core_out.tmeta, norm_target);
+            artifacts.tmeta_bytes = try pkg_tmeta.buildCanonicalTmetaEnvelopeFromCoreWithReflectionAlloc(allocator, proj_name, abi_env.abi_hash, core_out.tmeta, norm_target, refl_mode);
             artifacts.bc_bytes = try allocator.dupe(u8, core_out.bytecode);
             artifacts.zig_bindings = try std.fmt.allocPrint(
                 allocator,
