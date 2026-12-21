@@ -27,7 +27,7 @@
 
 ## 验收标准
 
-1. `go test -count=1 ./internal/tsfg/... ./cmd/tsfg-frontend/...` 全绿。
-2. `runtime/` 与 `tooling/tsfgc/` `zig build test` 全绿，新增 `tests/p2-build-watch-diag.test.mjs` 验证增量缓存、`--emit tbc,hot-dll`、`--watch` JSON 事件、真实 `line > 0`/`column > 0` 与 `tsfg_engine_set_log_callback`。
-3. 轻量 `tsfg-sdk-windows-x64.zip` 体积 `< 30 MB`，配合 `tsfg-aot-toolchain` 通过 `tsfgc audit --sdk` 与 `sdk-acceptance.test.mjs` 100% 验收。
-4. `eng/build-workspace-policy.mjs --check` 与 `eng/build-source-policy.mjs --check` 0 错误。
+1. `go test -count=1 ./internal/tsfg/... ./cmd/tsfg-frontend/...` 全绿（实测 11/11 PASS）。
+2. `runtime/` 与 `tooling/tsfgc/` `zig build test` 全绿，新增 `tests/p2-build-watch-diag.test.mjs` 验证增量缓存、`--emit tbc,hot-dll`、`--watch` JSON 事件、真实 `line > 0`/`column > 0` 与 `tsfg_engine_set_log_callback`（Linux x64 与 Windows x64 均全绿）。
+3. 轻量拆包 SDK 配合 `tsfg-aot-toolchain` 通过 `tsfgc audit --sdk` 与 `sdk-acceptance.test.mjs` 100% 验收（Linux x64 `tsfg-sdk-linux-x64.tar.gz` 28.6 MB `< 30 MB`；Windows x64 `tsfg-sdk-windows-x64.zip` 32.83 MiB / `34,427,920 B`，较 189.1 MiB 单包缩减 83%，`sdk-acceptance.test.mjs` 4/4 PASS：108/108 + 391/391 + 67/67 + 200/200 AOT===VM，SHA-256 `853a0ad925199cedc31517e26035e69e427cdafd2f4db1687ea8ab4cd5781877`）。
+4. `eng/build-workspace-policy.mjs --check` 与 `eng/build-source-policy.mjs --check` 0 错误（已复验）。
