@@ -409,7 +409,10 @@ void FnCompiler::compileStmt(const HirStmt &s) {
       size_t bvCnt = byteViewScopes.back().size();
       uint16_t val = allocTypedReg(s.type);
       if (s.expr) {
+        llvm::StringRef savedArrHint = pendingArrayLitTargetType;
+        if (s.expr->kind == "array_lit") pendingArrayLitTargetType = s.type;
         uint16_t raw = compileExpr(s.expr.get());
+        pendingArrayLitTargetType = savedArrHint;
         emitValueCloneIfNeeded(val, raw, s.type, s.expr.get(), sp);
       } else {
         emit(OP_CONST_UNDEF, val, 0, 0, 0, sp);
@@ -422,7 +425,10 @@ void FnCompiler::compileStmt(const HirStmt &s) {
       size_t spanCnt = spanScopes.back().size();
       size_t bvCnt = byteViewScopes.back().size();
       if (s.expr) {
+        llvm::StringRef savedArrHint = pendingArrayLitTargetType;
+        if (s.expr->kind == "array_lit") pendingArrayLitTargetType = s.type;
         uint16_t raw = compileExpr(s.expr.get());
+        pendingArrayLitTargetType = savedArrHint;
         emitValueCloneIfNeeded(r, raw, s.type, s.expr.get(), sp);
       } else {
         emit(OP_CONST_UNDEF, r, 0, 0, 0, sp);

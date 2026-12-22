@@ -191,7 +191,7 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
     if (enRaw == 0xFFFF) emit(OP_MOV, en, len, 0, 0, sp);
     else emitClampArrIndex(en, enRaw, e->args[1]->type, len, len, sp);
     std::string resElemTy = !e->type.empty() ? unwrapArrayElemType(e->type) : arrElemTy;
-    int32_t resArrFlag = mc.isV3 ? packedArrayKindForElemType(resElemTy) : (resElemTy == "u8" ? 1 : 0);
+    int32_t resArrFlag = mc.isV3 ? arrayFastKindForElemTypeBc(resElemTy, mc.prog) : (resElemTy == "u8" ? 1 : 0);
     emit(OP_ARRAY_NEW, dst, 0, 0, resArrFlag, sp);
     uint32_t hdrPc = curPc();
     emit(OP_FUEL, 0, 2, 0, 0, sp);
@@ -206,7 +206,7 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
     nextReg = mark;
   } else if (e->op == "concat") {
     std::string resElemTy = !e->type.empty() ? unwrapArrayElemType(e->type) : arrElemTy;
-    int32_t resArrFlag = mc.isV3 ? packedArrayKindForElemType(resElemTy) : (resElemTy == "u8" ? 1 : 0);
+    int32_t resArrFlag = mc.isV3 ? arrayFastKindForElemTypeBc(resElemTy, mc.prog) : (resElemTy == "u8" ? 1 : 0);
     emit(OP_ARRAY_NEW, dst, 0, 0, resArrFlag, sp);
     emitArrayCopyInto(dst, arr, sp);
     auto emitAppendConcatItem = [&](uint16_t itemReg, llvm::StringRef itemTy) {
@@ -392,7 +392,7 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
     if (e->op == "map" || e->op == "filter") {
       std::string resElemTy = unwrapArrayElemType(e->type);
       if (resElemTy.empty() && e->op == "filter") resElemTy = arrElemTy;
-      int32_t resArrFlag = mc.isV3 ? packedArrayKindForElemType(resElemTy) : (resElemTy == "u8" ? 1 : 0);
+      int32_t resArrFlag = mc.isV3 ? arrayFastKindForElemTypeBc(resElemTy, mc.prog) : (resElemTy == "u8" ? 1 : 0);
       emit(OP_ARRAY_NEW, dst, 0, 0, resArrFlag, sp);
     }
     else if (e->op == "findIndex") emit(OP_CONST_I32, dst, 0, 0, -1, sp);
@@ -558,7 +558,7 @@ uint16_t FnCompiler::compileArrOpExpr(const HirExpr *e, uint16_t dst, const HirS
     emit(OP_CONST_I32, zero, 0, 0, 0, sp);
     emit(OP_CONST_I32, one, 0, 0, 1, sp);
     std::string resElemTy = !e->type.empty() ? unwrapArrayElemType(e->type) : arrElemTy;
-    int32_t resArrFlag = mc.isV3 ? packedArrayKindForElemType(resElemTy) : (resElemTy == "u8" ? 1 : 0);
+    int32_t resArrFlag = mc.isV3 ? arrayFastKindForElemTypeBc(resElemTy, mc.prog) : (resElemTy == "u8" ? 1 : 0);
     emit(OP_ARRAY_NEW, dst, 0, 0, resArrFlag, sp);
     if (e->args.empty()) {
       emit(OP_MOV, startReg, len, 0, 0, sp);

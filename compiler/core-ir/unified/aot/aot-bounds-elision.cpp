@@ -69,7 +69,13 @@ std::string unwrapViewElemType(llvm::StringRef viewTy) {
   return "";
 }
 
+bool isStrictPackedRefArrayType(llvm::StringRef ty, const HirProgram &prog) {
+  if (isUnionType(ty) || !isArrayType(ty)) return false;
+  return isPackedRefElemTypeAot(unwrapArrayElemTypeAot(ty), prog);
+}
+
 bool classifyCpuElidableViewType(llvm::StringRef ty, bool allowPackedArray,
+                                 const HirProgram &prog,
                                  ElidedViewKind &kindOut, bool &isWritableOut) {
   if (!isUnionType(ty) && isStringViewType(ty)) {
     kindOut = ElidedViewKind::StringView;
@@ -94,17 +100,22 @@ bool classifyCpuElidableViewType(llvm::StringRef ty, bool allowPackedArray,
     isWritableOut = true;
     return true;
   }
+  if (allowPackedArray && isStrictPackedRefArrayType(ty, prog)) {
+    kindOut = ElidedViewKind::PackedArray;
+    isWritableOut = false;
+    return true;
+  }
   return false;
 }
 
-int32_t resolveViewKindCode(ElidedViewKind kind, llvm::StringRef elemTy) {
+int32_t resolveViewKindCode(ElidedViewKind kind, llvm::StringRef elemTy, const HirProgram &prog) {
   if (kind == ElidedViewKind::StringView) {
     return 1; // u8
   }
   if (kind == ElidedViewKind::ScratchSpan) {
     return scratchElemKindFromType(elemTy);
   }
-  return static_cast<int32_t>(packedArrayKindForElemTypeAot(elemTy));
+  return static_cast<int32_t>(arrayFastKindForElemTypeAot(elemTy, prog));
 }
 
 bool isLocalNamed(const HirExpr *e, llvm::StringRef name) {
@@ -1277,7 +1288,7 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
       if (!vb->isConst && isVarAssignedOrCapturedInStmts(vName, s.body)) continue;
       ElidedViewKind vKind = ElidedViewKind::Span;
       bool vWritable = false;
-      if (!classifyCpuElidableViewType(vb->type, pureNoCall, vKind, vWritable)) continue;
+      if (!classifyCpuElidableViewType(vb->type, pureNoCall, fl.mb.prog, vKind, vWritable)) continue;
       if (isVarShadowedInStmts(vName, s.body)) continue;
       if (bodyWritesViewIndex(vName, init.name, s.body) && !vWritable) continue;
       views.push_back({vName, vb->type, vb->bindingId, vKind, sv.maxLinearOff,
@@ -1293,7 +1304,7 @@ bool tryExtractUnitStrideLoop(const HirStmt &s, const FnLowerer &fl, UnitStrideL
     if (!vb->isConst && isVarAssignedOrCapturedInStmts(vName, s.body)) return false;
     ElidedViewKind vKind = ElidedViewKind::Span;
     bool vWritable = false;
-    if (!classifyCpuElidableViewType(vb->type, pureNoCall, vKind, vWritable)) return false;
+    if (!classifyCpuElidableViewType(vb->type, pureNoCall, fl.mb.prog, vKind, vWritable)) return false;
     if (isVarShadowedInStmts(vName, s.body)) return false;
     if (bodyWritesViewIndex(vName, init.name, s.body) && !vWritable) return false;
     StaticViewAccessSummary primSv;
@@ -1389,7 +1400,7 @@ void FnLowerer::recordLocalBinding(const std::string &name, const std::string &t
     if (tryExtractViewLengthOrChecked(initExpr, viewName, needsI32)) {
       const auto *vb = lookupBinding(viewName);
       if (vb && vb->bindingId != kInvalidBindingId && vb->isConst && !vb->isCaptured &&
-          (isLengthInvariantBorrowViewType(vb->type) || isStrictPackedScalarArrayType(vb->type))) {
+          (isLengthInvariantBorrowViewType(vb->type) || isStrictPackedScalarArrayType(vb->type) || isStrictPackedRefArrayType(vb->type, mb.prog))) {
         info.lengthOfView = viewName;
         info.lengthOfViewBindingId = vb->bindingId;
         info.lengthNeedsI32Check = needsI32;
@@ -1477,6 +1488,16 @@ BoxedVal FnLowerer::emitElidedSpanGet(const ElidedViewCtx &ctx, mlir::Value idx3
   std::string effTy = !ctx.elemType.empty() ? ctx.elemType : elemTy.trim().str();
   if (ctx.hoistedDataPtr) {
     mlir::Value idx64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, idx32);
+    if (ctx.kind == ElidedViewKind::PackedArray &&
+        ctx.kindCode == static_cast<int32_t>(kPackedRefArrayKind)) {
+      auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.ptrTy, ctx.hoistedDataPtr,
+                                          llvm::ArrayRef<mlir::LLVM::GEPArg>{idx64});
+      auto childPtr = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.ptrTy, ep);
+      auto pay64 = mb.ptrToPay(childPtr);
+      auto nonNull = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, pay64, mb.cI64(0));
+      auto tag16 = mlir::arith::SelectOp::create(mb.b, loc(), nonNull, mb.cI16(TAG_REF), mb.cI16(TAG_NULL));
+      return {tag16, pay64};
+    }
     llvm::StringRef t = llvm::StringRef(effTy).trim();
     if (t == "f32") {
       auto ep = mlir::LLVM::GEPOp::create(mb.b, loc(), mb.ptrTy, mb.f32Ty, ctx.hoistedDataPtr,
@@ -1813,12 +1834,12 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     primaryCtx.indexVar = plan.indexVar;
     primaryCtx.indexBindingId = indexBindingId;
     primaryCtx.kind = plan.boundViewKind;
-    primaryCtx.kindCode = resolveViewKindCode(plan.boundViewKind, primaryCtx.elemType);
+    primaryCtx.kindCode = resolveViewKindCode(plan.boundViewKind, primaryCtx.elemType, mb.prog);
     primaryCtx.maxConstOffset = plan.primaryMaxConstOffset;
     primaryCtx.hasLinearAccess = plan.primaryHasLinearAccess;
     primaryCtx.staticReqLen = plan.primaryStaticReqLen;
     primaryCtx.provenIdxExprs = plan.primaryProvenIdxExprs;
-    primaryCtx.isWritable = (plan.boundViewKind == ElidedViewKind::PackedArray) ||
+    primaryCtx.isWritable = (plan.boundViewKind == ElidedViewKind::PackedArray && primaryCtx.kindCode != static_cast<int32_t>(kPackedRefArrayKind)) ||
                             isMutSpanType(plan.boundViewType) ||
                             isMutScratchSpanType(plan.boundViewType);
     primaryCtx.isWrittenInBody = bodyWritesViewIndex(plan.boundViewVar, plan.indexVar, s.body);
@@ -1844,14 +1865,14 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     ctx.indexVar = plan.indexVar;
     ctx.indexBindingId = indexBindingId;
     ctx.kind = cv.kind;
-    ctx.kindCode = resolveViewKindCode(cv.kind, ctx.elemType);
+    ctx.kindCode = resolveViewKindCode(cv.kind, ctx.elemType, mb.prog);
     ctx.maxConstOffset = cv.maxConstOffset;
     ctx.hasLinearAccess = cv.hasLinearAccess;
     ctx.staticReqLen = cv.staticReqLen;
     ctx.symBaseVar = cv.symBaseVar;
     ctx.symReqAdd = cv.symReqAdd;
     ctx.provenIdxExprs = cv.provenIdxExprs;
-    ctx.isWritable = (cv.kind == ElidedViewKind::PackedArray) ||
+    ctx.isWritable = (cv.kind == ElidedViewKind::PackedArray && ctx.kindCode != static_cast<int32_t>(kPackedRefArrayKind)) ||
                      isMutSpanType(cv.viewType) ||
                      isMutScratchSpanType(cv.viewType);
     ctx.isWrittenInBody = bodyWritesViewIndex(cv.viewVar, plan.indexVar, s.body);
@@ -1995,10 +2016,15 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     if (!vSlot) continue;
     mlir::Value reqLenU64 = computeCtxReqLenU64(ctx);
     uint32_t elemBytes = scalarElemByteWidth(ctx.elemType);
+    const bool isHoistablePackedRef =
+        (ctx.kind == ElidedViewKind::PackedArray &&
+         ctx.kindCode == static_cast<int32_t>(kPackedRefArrayKind) &&
+         !ctx.isWrittenInBody && canHoistRawPtrs);
 
-    if (elemBytes > 0 &&
-        ((ctx.kind == ElidedViewKind::ScratchSpan && canHoistScratchPtrs && ctx.kindCode >= 0) ||
-         (ctx.kind != ElidedViewKind::ScratchSpan && canHoistRawPtrs && ctx.kindCode >= 1))) {
+    if (isHoistablePackedRef ||
+        (elemBytes > 0 &&
+         ((ctx.kind == ElidedViewKind::ScratchSpan && canHoistScratchPtrs && ctx.kindCode >= 0) ||
+          (ctx.kind != ElidedViewKind::ScratchSpan && canHoistRawPtrs && ctx.kindCode >= 1)))) {
       BoxedVal vv = loadSlot(*vSlot);
       if (ctx.kind == ElidedViewKind::ScratchSpan) {
         mlir::Value spanH = vv.pay;
@@ -2074,6 +2100,23 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
         mlir::Value objKind = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i8Ty, gepI8Const(arrPtr, 104));
         mlir::Value aux64 = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, gepI8Const(arrPtr, 64));
         mlir::Value alen64 = mb.i32ToPay(mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, gepI8Const(arrPtr, 96)));
+        if (ctx.kindCode == static_cast<int32_t>(kPackedRefArrayKind)) {
+          mlir::Value elen64 = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, gepI8Const(arrPtr, 40));
+          mlir::Value okArr = mlir::arith::AndIOp::create(
+              mb.b, loc(),
+              mlir::arith::AndIOp::create(
+                  mb.b, loc(),
+                  mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, objKind, mb.cI8(2)),
+                  mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::eq, aux64, mb.cI64(ctx.kindCode))),
+              mlir::arith::AndIOp::create(
+                  mb.b, loc(),
+                  mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ule, reqLenU64, alen64),
+                  mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ule, reqLenU64, elen64)));
+          requireGuardOrSlow(okArr);
+          ctx.hoistedDataPtr = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.ptrTy, gepI8Const(arrPtr, 32));
+          hoistedBindingIds.insert(ctx.viewBindingId);
+          continue;
+        }
         mlir::Value blen64 = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, gepI8Const(arrPtr, 56));
         mlir::Value reqBytes = mlir::arith::MulIOp::create(mb.b, loc(), reqLenU64, mb.cI64(elemBytes));
         mlir::Value okArr = mlir::arith::AndIOp::create(

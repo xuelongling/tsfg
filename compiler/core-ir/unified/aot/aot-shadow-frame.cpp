@@ -743,7 +743,7 @@ BoxedVal FnLowerer::emitAllocEmptyArray() {
 }
 
 BoxedVal FnLowerer::emitAllocEmptyArrayForType(llvm::StringRef arrTy) {
-  uint32_t kind = packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(arrTy));
+  uint32_t kind = arrayFastKindForElemTypeAot(unwrapArrayElemTypeAot(arrTy), mb.prog);
   mlir::Value p;
   if (kind == 1u) {
     p = mb.callRet("tsfg_rt_alloc_byte_array", mb.ptrTy, {engArg, mb.cI32(0)});
@@ -775,7 +775,7 @@ BoxedVal FnLowerer::emitContainerGetVal(BoxedVal c, mlir::Value idx32, llvm::Str
   }
   bool isSp = isSpanType(baseTy);
   uint32_t pk = (!isSp && !isUnionType(baseTy) && isArrayType(baseTy))
-                    ? packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(baseTy))
+                    ? arrayFastKindForElemTypeAot(unwrapArrayElemTypeAot(baseTy), mb.prog)
                     : 0u;
   if (mb.useLinuxX64FastIntrinsics() && pk >= 1u) {
     auto pair = mb.callRet("__tsfg_rt_packed_arr_get", mb.sysvPairTy,
@@ -796,7 +796,7 @@ BoxedVal FnLowerer::emitContainerGetVal(BoxedVal c, mlir::Value idx32, llvm::Str
 
 void FnLowerer::emitArraySetSlot(const LocalSlot &arrSlot, mlir::Value idx32, BoxedVal v) {
   uint32_t pk = (!isUnionType(arrSlot.tsfgType) && isArrayType(arrSlot.tsfgType))
-                    ? packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(arrSlot.tsfgType))
+                    ? arrayFastKindForElemTypeAot(unwrapArrayElemTypeAot(arrSlot.tsfgType), mb.prog)
                     : 0u;
   if (mb.useLinuxX64FastIntrinsics() && pk >= 1u) {
     auto [lo, hi] = mb.packSysvTsfgVal(v);

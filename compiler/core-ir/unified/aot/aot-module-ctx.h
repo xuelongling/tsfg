@@ -56,6 +56,13 @@ inline uint32_t packedArrayKindForElemTypeAot(llvm::StringRef elemTy) {
   if (t == "f64" || t == "number") return 11u;
   return 0u;
 }
+constexpr uint32_t kPackedRefArrayKind = 12u;
+bool isPackedRefElemTypeAot(llvm::StringRef elemTy, const HirProgram &prog);
+inline uint32_t arrayFastKindForElemTypeAot(llvm::StringRef elemTy, const HirProgram &prog) {
+  uint32_t pk = packedArrayKindForElemTypeAot(elemTy);
+  if (pk != 0u) return pk;
+  return isPackedRefElemTypeAot(elemTy, prog) ? kPackedRefArrayKind : 0u;
+}
 uint16_t parseFnSigParamCountAot(llvm::StringRef sig, uint16_t fallback);
 uint16_t resolveCallbackArityAot(const HirExpr *cbExpr, const HirProgram &prog,
                                  uint16_t defaultArity, uint16_t maxArity);
@@ -234,6 +241,7 @@ struct FnLowerer {
   bool suppressDebugLocStores = false;
   bool emittedAnySafepoint = false;
   bool noGcFastFrameActive = false;
+  llvm::StringRef pendingArrayLitTargetType;
 
   mlir::Value engArg;
   mlir::Value envArg;        // ptr (TsfgRt)

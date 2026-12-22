@@ -422,6 +422,7 @@ bool needsMixedNumericEq(llvm::StringRef lhsTy, llvm::StringRef rhsTy);
 uint16_t parseFnSigParamCount(llvm::StringRef sig, uint16_t fallback);
 uint16_t resolveCallbackArity(const HirExpr *cbExpr, const HirProgram &prog,
                               uint16_t defaultArity, uint16_t maxArity);
+int32_t arrayFastKindForElemTypeBc(llvm::StringRef elemTy, const HirProgram &prog);
 bool verifyCompiledFn(const RawFn &fn, uint32_t wireVer, uint32_t totalFns, uint32_t strPoolSize, std::string &errOut);
 
 struct ModuleCompiler {
@@ -490,6 +491,7 @@ struct FnCompiler {
   std::vector<std::string> pendingContinueLabels;
   std::vector<ActiveFinally> activeFinallyStack;
   std::string error;
+  llvm::StringRef pendingArrayLitTargetType;
 
   struct EcsVarBinding {
     uint16_t colIdx = 0;

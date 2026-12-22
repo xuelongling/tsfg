@@ -789,3 +789,129 @@ test "S12 Regression: VM math_unary and math_binary transcendentals match numeri
         }
     }
 }
+test "R11 ARRAY_FLAG_PACKED_REF (12): 8-byte ref array minor/major GC relocation, push/pop & boxed deopt" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 16 * 1024 * 1024, 1024 * 1024);
+    defer rt.destroy();
+
+    const array_ops = @import("../core/array-ops.zig");
+    const values = rt_mod.values;
+
+    const arr_init: ?*gc_mod.GcObject = try array_ops.allocPackedArray(rt, @intCast(array_ops.ARRAY_FLAG_PACKED_REF), 0, 0);
+    var pin = [_]gc_mod.RootSlot{.{ .kind = .nullable_ref, .ptr = arr_init }};
+    var frame = gc_mod.RootFrame{ .slots = &pin };
+    rt.gc.pushRootFrame(&frame);
+    defer rt.gc.popRootFrame(&frame);
+
+    try std.testing.expectEqual(array_ops.ARRAY_FLAG_PACKED_REF, pin[0].ptr.?.aux_u64);
+    try std.testing.expectEqual(@as(usize, 0), pin[0].ptr.?.scalars.len);
+    try std.testing.expectEqual(@as(usize, 10), pin[0].ptr.?.edges.len);
+
+    // Push 25 elements (CompactObj16 instances + nulls), exercising inline cap=10 and resizePayload growth
+    var i: u32 = 0;
+    while (i < 25) : (i += 1) {
+        if (i % 4 == 3) {
+            _ = try array_ops.arrayPush(rt, &pin[0].ptr, values.TsfgVal.nullVal());
+        } else {
+            const c16 = try rt.gc.allocCompact(7, false, 1, 0);
+            c16.asCompact().getScalarsMut()[0] = 1000 + i;
+            _ = try array_ops.arrayPush(rt, &pin[0].ptr, values.TsfgVal.fromManaged(values.TAG_REF, c16));
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 25), pin[0].ptr.?.aux_u32);
+    try std.testing.expectEqual(array_ops.ARRAY_FLAG_PACKED_REF, pin[0].ptr.?.aux_u64);
+
+    // Force minor Cheney evacuation (promotes/relocates array + CompactObj16 elements) and write a fresh young child
+    try rt.gc.collectMinor();
+    try rt.gc.collectMinor();
+    const young_child = try rt.gc.allocCompact(7, false, 1, 0);
+    young_child.asCompact().getScalarsMut()[0] = 9999;
+    try array_ops.arraySet(rt, &pin[0].ptr, 3, values.TsfgVal.fromManaged(values.TAG_REF, young_child));
+    try rt.gc.collectMinor();
+    try rt.gc.collectMajorFull();
+
+    // Verify all 25 slots survived moving minor + full major GC with exact payloads
+    const arr_after_gc = pin[0].ptr.?;
+    try std.testing.expectEqual(array_ops.ARRAY_FLAG_PACKED_REF, arr_after_gc.aux_u64);
+    i = 0;
+    while (i < 25) : (i += 1) {
+        const v = try array_ops.arrayGet(arr_after_gc, i);
+        if (i == 3) {
+            try std.testing.expectEqual(values.TAG_REF, v.tag);
+            try std.testing.expectEqual(@as(u64, 9999), v.asGcPtr().?.asCompactConst().getScalarsConst()[0]);
+        } else if (i % 4 == 3) {
+            try std.testing.expectEqual(values.TAG_NULL, v.tag);
+        } else {
+            try std.testing.expectEqual(values.TAG_REF, v.tag);
+            try std.testing.expectEqual(@as(u64, 1000 + i), v.asGcPtr().?.asCompactConst().getScalarsConst()[0]);
+        }
+    }
+
+    // Pop last element and test transparent deopt promotion (`12 -> 0`) when storing a primitive scalar
+    const popped = try array_ops.arrayPop(rt, pin[0].ptr.?);
+    try std.testing.expectEqual(values.TAG_REF, popped.tag);
+    try array_ops.arraySet(rt, &pin[0].ptr, 0, values.TsfgVal.fromI32(42));
+    try std.testing.expectEqual(@as(u64, 0), pin[0].ptr.?.aux_u64);
+    try std.testing.expectEqual(@as(i32, 42), (try array_ops.arrayGet(pin[0].ptr.?, 0)).asI32());
+    const v3 = try array_ops.arrayGet(pin[0].ptr.?, 3);
+    try std.testing.expectEqual(@as(u64, 9999), v3.asGcPtr().?.asCompactConst().getScalarsConst()[0]);
+}
+
+test "R11 Pillar 3: VM OP_ARRAY_NEW imm32=12 fast path + moving GC & small-heap growth parity" {
+    const alloc = std.testing.allocator;
+    const rt = try rt_mod.R06Runtime.create(alloc, 2 * 1024 * 1024, 4096);
+    defer rt.destroy();
+
+    const ops = [_]bc.RawOpSpec{
+        .{ .op = .fuel, .a = 1 },
+        .{ .op = .new_obj, .dst = 0, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 1, .imm32 = 77 },
+        .{ .op = .field_set, .a = 0, .b = 0, .dst = 1, .imm32 = 0 },
+        .{ .op = .const_null, .dst = 1 },
+        .{ .op = .new_obj, .dst = 2, .a = 1, .b = 0, .imm32 = 1 },
+        .{ .op = .const_i32, .dst = 3, .imm32 = 23 },
+        .{ .op = .field_set, .a = 2, .b = 0, .dst = 3, .imm32 = 1 },
+        .{ .op = .array_new, .dst = 4, .a = 0, .b = 3, .imm32 = 12 },
+        .{ .op = .gc_safepoint },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 0 },
+        .{ .op = .array_get, .dst = 6, .a = 4, .b = 5 },
+        .{ .op = .field_get, .dst = 7, .a = 6, .b = 0, .imm32 = 2 },
+        .{ .op = .const_i32, .dst = 5, .imm32 = 2 },
+        .{ .op = .array_get, .dst = 8, .a = 4, .b = 5 },
+        .{ .op = .field_get, .dst = 9, .a = 8, .b = 0, .imm32 = 3 },
+        .{ .op = .add_i32, .dst = 10, .a = 7, .b = 9 },
+        .{ .op = .ret, .a = 10 },
+    };
+    const mod_bytes = try bc.encodeModule(alloc, .{
+        .force_v3 = true,
+        .module_id = [_]u8{0x55} ** 32,
+        .abi_hash = [_]u8{0x01} ** 32,
+        .static_schema_hash = [_]u8{0x02} ** 32,
+        .type_table = &.{.{
+            .numeric_type_id = 1,
+            .kind = .class,
+            .scalar_fields = 1,
+            .ref_fields = 0,
+            .vtable_fn_indices = &.{},
+        }},
+        .functions = &.{.{
+            .function_id = makeFnId(99),
+            .param_count = 0,
+            .reg_count = 12,
+            .ops = &ops,
+        }},
+    });
+    defer alloc.free(mod_bytes);
+
+    var mod = try bc.verifyAndPredecode(alloc, mod_bytes, [_]u8{0x01} ** 32);
+    defer mod.deinit();
+
+    for ([_]bool{ true, false }) |use_super| {
+        const out = vm_eval.eval_bytecode(rt, &mod, makeFnId(99), &.{}, &rt.capabilities, .{
+            .semantic_fuel = 10000,
+            .use_superinstructions = use_super,
+        });
+        try std.testing.expectEqual(OutcomeStatus.ok, out.status);
+        try std.testing.expectEqual(@as(i32, 100), out.value.asI32());
+    }
+}

@@ -244,7 +244,12 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
   }
   if (e->kind == "assign") {
     if (e->op.empty() || e->op == "=") {
+      llvm::StringRef savedArrHint = pendingArrayLitTargetType;
+      if (e->right && e->right->kind == "array_lit") {
+        pendingArrayLitTargetType = (e->left && !e->left->type.empty()) ? llvm::StringRef(e->left->type) : llvm::StringRef(e->type);
+      }
       uint16_t r = compileExpr(e->right.get());
+      pendingArrayLitTargetType = savedArrHint;
       emitValueCloneIfNeeded(dst, r, e->type, e->right.get(), sp);
       emitStoreToLValue(e->left.get(), dst, sp);
       return dst;
@@ -341,8 +346,26 @@ uint16_t FnCompiler::compileExpr(const HirExpr *e, uint16_t preferredDst) {
     return dst;
   }
   if (e->kind == "array_lit" || e->kind == "tuple_lit") {
+    llvm::StringRef hintTy = pendingArrayLitTargetType;
+    pendingArrayLitTargetType = "";
     std::string elemTy = (e->kind == "array_lit") ? unwrapArrayElemType(e->type) : "";
-    int32_t arrFlag = mc.isV3 ? packedArrayKindForElemType(elemTy) : (elemTy == "u8" ? 1 : 0);
+    int32_t arrFlag = mc.isV3 ? arrayFastKindForElemTypeBc(elemTy, mc.prog) : (elemTy == "u8" ? 1 : 0);
+    if (mc.isV3 && e->kind == "array_lit" && arrFlag == 0 && !hintTy.empty() && !isUnionType(hintTy) && isArrayType(hintTy)) {
+      int32_t hintKind = arrayFastKindForElemTypeBc(unwrapArrayElemType(hintTy), mc.prog);
+      bool compat = false;
+      if (hintKind >= 1 && e->args.empty()) {
+        compat = true;
+      } else if (hintKind == 12) {
+        compat = true;
+        for (const auto &a : e->args) {
+          if (!a || a->kind == "spread") { compat = false; break; }
+          bool isNullEl = (a->kind == "null_lit" || a->kind == "null" || a->type == "null");
+          bool isClassEl = !isNullEl && arrayFastKindForElemTypeBc(a->type, mc.prog) == 12;
+          if (!isNullEl && !isClassEl) { compat = false; break; }
+        }
+      }
+      if (compat) arrFlag = hintKind;
+    }
     bool hasSpread = false;
     for (const auto &a : e->args) {
       if (a && a->kind == "spread") { hasSpread = true; break; }

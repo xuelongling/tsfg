@@ -420,6 +420,10 @@ pub inline fn execArrayGetIcLeaf(array_ics: [*]const u8, ic_idx: u32, vals: [*]u
             writeDyn(vals, tags, dst, .bool, if (bp[idx] != 0) 1 else 0);
             return true;
         },
+        12 => {
+            writeRefOrNull(vals, tags, dst, .ref, arr.edges.ptr[idx]);
+            return true;
+        },
         else => return false,
     }
 }
@@ -475,6 +479,12 @@ pub inline fn execArraySetIcLeaf(gc: *gc_mod.GenGc, array_ics: [*]const u8, ic_i
         },
         3 => {
             bp[idx] = if (vals[val_reg] != 0) 1 else 0;
+            return true;
+        },
+        12 => if (vt == .@"null" or (vt == .ref and vals[val_reg] != 0)) {
+            const vr = if (vt == .ref) ptrFromRaw(vals[val_reg]) else null;
+            if (!canWriteEdgeLeaf(gc, arr, idx, vr)) return false;
+            arr.edges.ptr[idx] = vr;
             return true;
         },
         else => {},
@@ -851,6 +861,12 @@ pub inline fn execArrayPushLeaf(gc: *gc_mod.GenGc, vals: [*]u64, tags: [*]ValTag
             const d: f64 = @bitCast(raw);
             std.mem.writeInt(u64, (arr.bytes.ptr + len * 8)[0..8], if (d != d) types.CANON_NAN_F64 else raw, .little);
         },
+        12 => {
+            if (len >= arr.edges.len or !(vt == .@"null" or (vt == .ref and raw != 0))) return false;
+            const child = if (vt == .ref) ptrFromRaw(raw) else null;
+            if (!canWriteEdgeLeaf(gc, arr, len, child)) return false;
+            arr.edges.ptr[len] = child;
+        },
         else => return false,
     }
     const new_len: u32 = @intCast(len + 1);
@@ -1058,7 +1074,7 @@ pub fn execArrayGetFull(self: *VmInstance, array_ics_opt: ?[*]u8, ic_idx: u32, v
         arr = obj;
         idx = @intCast(idx_i);
         if (array_ics_opt) |ics| {
-            if (arr.aux_u64 <= 11) ics[ic_idx] = @truncate(arr.aux_u64);
+            if (arr.aux_u64 <= 12) ics[ic_idx] = @truncate(arr.aux_u64);
         }
     } else if (rtag == .span) {
         const obj = ptrFromRaw(vals[recv_reg]) orelse return false;
@@ -1070,7 +1086,7 @@ pub fn execArrayGetFull(self: *VmInstance, array_ics_opt: ?[*]u8, ic_idx: u32, v
         if (arr.kind != .array_backing or abs_idx >= arr.aux_u32) return false;
         idx = abs_idx;
         if (array_ics_opt) |ics| {
-            if (arr.aux_u64 <= 11) ics[ic_idx] = @truncate(arr.aux_u64);
+            if (arr.aux_u64 <= 12) ics[ic_idx] = @truncate(arr.aux_u64);
         }
     } else if (rtag == .scratch_span) {
         if (idx_reg_opt) |ireg| {
@@ -1099,6 +1115,7 @@ pub fn execArrayGetFull(self: *VmInstance, array_ics_opt: ?[*]u8, ic_idx: u32, v
             9 => writeDyn(vals, tags, dst, .i64, std.mem.readInt(u64, arr.bytes[idx * 8 ..][0..8], .little)),
             10 => writeDyn(vals, tags, dst, .u64, std.mem.readInt(u64, arr.bytes[idx * 8 ..][0..8], .little)),
             11 => writeDyn(vals, tags, dst, .f64, std.mem.readInt(u64, arr.bytes[idx * 8 ..][0..8], .little)),
+            12 => writeRefOrNull(vals, tags, dst, .ref, arr.edges[idx]),
             else => return false,
         }
         return true;
@@ -1143,6 +1160,11 @@ inline fn writeArrayBackingElem(self: *VmInstance, arr: *gc_mod.GcObject, idx: u
                 if (val_tag != .f64) return false;
                 const d: f64 = @bitCast(val_raw);
                 std.mem.writeInt(u64, arr.bytes[idx * 8 ..][0..8], if (std.math.isNan(d)) types.CANON_NAN_F64 else val_raw, .little);
+            },
+            12 => {
+                if (!(val_tag == .@"null" or (val_tag == .ref and val_raw != 0))) return false;
+                const vr = if (val_tag == .ref) ptrFromRaw(val_raw) else null;
+                if (!self.rt.gc.writeEdgeFast(arr, idx, vr)) return false;
             },
             else => return false,
         }
@@ -1190,7 +1212,7 @@ pub fn execArraySetFull(self: *VmInstance, array_ics_opt: ?[*]u8, ic_idx: u32, v
             if (sp.kind == .span_obj and sp.edges.len > 0) {
                 if (sp.edges[0]) |backing| {
                     if (array_ics_opt) |ics| {
-                        if (backing.kind == .array_backing and backing.aux_u64 <= 11) ics[ic_idx] = @truncate(backing.aux_u64);
+                        if (backing.kind == .array_backing and backing.aux_u64 <= 12) ics[ic_idx] = @truncate(backing.aux_u64);
                     }
                 }
             }
@@ -1202,7 +1224,7 @@ pub fn execArraySetFull(self: *VmInstance, array_ics_opt: ?[*]u8, ic_idx: u32, v
     const idx_i = rI32(vals, ins.b);
     if (arr.kind != .array_backing or idx_i < 0 or @as(u32, @intCast(idx_i)) >= arr.aux_u32) return false;
     if (array_ics_opt) |ics| {
-        if (arr.aux_u64 <= 11) ics[ic_idx] = @truncate(arr.aux_u64);
+        if (arr.aux_u64 <= 12) ics[ic_idx] = @truncate(arr.aux_u64);
     }
     return writeArrayBackingElem(self, arr, @intCast(idx_i), tags[ins.dst], vals[ins.dst]);
 }
@@ -2477,6 +2499,31 @@ pub fn execArrayNewFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, cur_pu
     }
 
     const kind_u32: u32 = @intCast(ins.imm32);
+    if (kind_u32 == 12) {
+        if (self.rt.gc.major_marking_active) return false;
+        for (0..elem_count) |k| {
+            const r = ins.a + @as(u16, @intCast(k));
+            const vt = tags[r];
+            if (!(vt == .@"null" or (vt == .ref and vals[r] != 0))) return false;
+        }
+        const edges_cap: usize = @max(elem_count, 10);
+        const arr12 = self.rt.gc.allocNurseryFullFast(0, .array_backing, 0, edges_cap, 0) orelse blk12: {
+            const total_bytes = gc_mod.GenGc.objectBytesFull(0, edges_cap, 0);
+            if (self.rt.gc.gc_stress_mode or self.rt.gc.stats.live_bytes + total_bytes > self.rt.gc.max_heap_bytes) return false;
+            break :blk12 self.rt.gc.allocFull(0, .array_backing, 0, edges_cap, 0) catch return false;
+        };
+        arr12.aux_u32 = @intCast(elem_count);
+        arr12.aux_u32_2 = 0;
+        arr12.aux_u64 = 12;
+        for (0..elem_count) |k| {
+            const r = ins.a + @as(u16, @intCast(k));
+            if (!writeArrayBackingElem(self, arr12, k, tags[r], vals[r])) return false;
+        }
+        self.alloc_counter += 1;
+        vals[ins.dst] = @intFromPtr(arr12);
+        tags[ins.dst] = .array;
+        return true;
+    }
     if (kind_u32 > 11) return false;
     for (0..elem_count) |k| {
         const vt = tags[ins.a + @as(u16, @intCast(k))];
@@ -2517,7 +2564,9 @@ pub fn execArrayPushFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, ins: 
     if (arr.kind != .array_backing or arr.aux_u32_2 != 0) return false;
     const len: usize = arr.aux_u32;
     const kind = arr.aux_u64;
-    if (kind != 0) {
+    if (kind == 12) {
+        if (len >= arr.edges.len) return false;
+    } else if (kind != 0) {
         const stride: usize = switch (kind) { 1, 2, 3 => 1, 4, 5 => 2, 6, 7, 8 => 4, 9, 10, 11 => 8, else => return false };
         if ((len + 1) * stride > arr.bytes.len) return false;
     } else {
@@ -2536,6 +2585,14 @@ pub fn execArrayPopFast(self: *VmInstance, vals: [*]u64, tags: [*]ValTag, cur_pu
     if (arr.kind != .array_backing or arr.aux_u32_2 != 0 or arr.aux_u32 == 0) return false;
     const last: usize = arr.aux_u32 - 1;
     const kind = arr.aux_u64;
+    if (kind == 12) {
+        const ep = arr.edges[last];
+        if (ep != null and (cur_pure or !cur_mask.isSet(ins.dst))) return false;
+        if (ep != null and !self.rt.gc.writeEdgeFast(arr, last, null)) return false;
+        writeRefOrNull(vals, tags, ins.dst, .ref, ep);
+        arr.aux_u32 = @intCast(last);
+        return true;
+    }
     if (kind != 0) {
         switch (kind) {
             1 => writeDyn(vals, tags, ins.dst, .u32, arr.bytes[last]),

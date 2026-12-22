@@ -89,7 +89,7 @@ void FnLowerer::emitStoreToLValue(const HirExpr *lhs, BoxedVal v) {
       auto idx32 = mb.payToI32(idx.pay);
       bool isSp = isSpanType(recvBaseTy);
       uint32_t pk = (!isSp && !isUnionType(recvBaseTy) && isArrayType(recvBaseTy))
-                        ? packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(recvBaseTy))
+                        ? arrayFastKindForElemTypeAot(unwrapArrayElemTypeAot(recvBaseTy), mb.prog)
                         : 0u;
       if (mb.useLinuxX64FastIntrinsics() && pk >= 1u) {
         auto [lo, hi] = mb.packSysvTsfgVal(v);
@@ -171,8 +171,11 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
   }
 
   if (s.kind == "var") {
+    llvm::StringRef savedArrHint = pendingArrayLitTargetType;
+    if (s.expr && s.expr->kind == "array_lit") pendingArrayLitTargetType = s.type;
     BoxedVal initV = s.expr ? emitObjCloneIfValue(lowerExpr(s.expr.get()), s.type, s.expr.get())
                             : BoxedVal{mb.cI16(TAG_UNDEF), mb.cI64(0)};
+    pendingArrayLitTargetType = savedArrHint;
     if (isTerminated()) return;
     if (s.captured && s.envSlot >= 0) {
       emitEnvStore(0, s.envSlot, initV, true);
@@ -413,7 +416,7 @@ void FnLowerer::lowerStmt(const HirStmt &s) {
     bool isScSp = s.expr && isScratchSpanType(iterTy);
     bool isSp = s.expr && isSpanType(iterTy);
     uint32_t pk = (!isColl && !isScSp && !isSp && !isUnionType(iterTy) && isArrayType(iterTy))
-                      ? packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(iterTy))
+                      ? arrayFastKindForElemTypeAot(unwrapArrayElemTypeAot(iterTy), mb.prog)
                       : 0u;
     mlir::Value len32;
     {

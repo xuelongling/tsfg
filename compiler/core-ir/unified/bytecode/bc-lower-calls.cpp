@@ -208,7 +208,24 @@ uint16_t compilePropSetExpr(FnCompiler &fc, const HirExpr *e, uint16_t dst, cons
     for (size_t j : skips) fc.patchJump(j, donePc);
     return dst;
   }
+  llvm::StringRef savedArrHint = fc.pendingArrayLitTargetType;
+  if ((e->op.empty() || e->op == "=") && e->right && e->right->kind == "array_lit") {
+    std::string own = !e->ownerType.empty() ? e->ownerType : recvBaseTy;
+    size_t lt = own.find('<');
+    llvm::StringRef ownKey = (lt != std::string::npos) ? llvm::StringRef(own).slice(0, lt).trim() : llvm::StringRef(own).trim();
+    llvm::StringRef fldTy = e->type;
+    for (const HirTypeDecl *td = fc.mc.prog.findType(ownKey); td != nullptr;
+         td = td->baseClass.empty() ? nullptr : fc.mc.prog.findType(td->baseClass)) {
+      bool found = false;
+      for (const auto &fld : td->fields) {
+        if (fld.name == e->name && !fld.type.empty()) { fldTy = fld.type; found = true; break; }
+      }
+      if (found) break;
+    }
+    fc.pendingArrayLitTargetType = fldTy;
+  }
   uint16_t valReg = fc.compileExpr(e->right.get());
+  fc.pendingArrayLitTargetType = savedArrHint;
   if (!e->op.empty() && e->op != "=") {
     std::string binOp = e->op.substr(0, e->op.size() - 1);
     uint16_t oldVal = fc.allocReg();

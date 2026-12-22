@@ -200,7 +200,13 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
 
   if (e->kind == "assign") {
     if (e->op.empty() || e->op == "=") {
-      BoxedVal rv = emitObjCloneIfValue(lowerExpr(e->right.get()), e->type, e->right.get());
+      llvm::StringRef savedArrHint = pendingArrayLitTargetType;
+      if (e->right && e->right->kind == "array_lit") {
+        pendingArrayLitTargetType = (e->left && !e->left->type.empty()) ? llvm::StringRef(e->left->type) : llvm::StringRef(e->type);
+      }
+      BoxedVal rhsRaw = lowerExpr(e->right.get());
+      pendingArrayLitTargetType = savedArrHint;
+      BoxedVal rv = emitObjCloneIfValue(rhsRaw, e->type, e->right.get());
       setCurrentDebugLoc(e->span);
       emitStoreToLValue(e->left.get(), rv);
       return rv;
@@ -302,13 +308,29 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
   }
 
   if (e->kind == "prop_set") {
+    auto resolvePropFieldType = [&]() -> llvm::StringRef {
+      std::string rBase = e->receiver ? stripNullish(e->receiver->type) : "";
+      std::string own = !e->ownerType.empty() ? e->ownerType : rBase;
+      size_t lt = own.find('<');
+      llvm::StringRef ownKey = (lt != std::string::npos) ? llvm::StringRef(own).slice(0, lt).trim() : llvm::StringRef(own).trim();
+      for (const HirTypeDecl *td = mb.prog.findType(ownKey); td != nullptr;
+           td = td->baseClass.empty() ? nullptr : mb.prog.findType(td->baseClass)) {
+        for (const auto &fld : td->fields) {
+          if (fld.name == e->name && !fld.type.empty()) return fld.type;
+        }
+      }
+      return e->type;
+    };
     BoxedVal recv = lowerExpr(e->receiver.get());
     const bool simpleDirectSet = e->target.empty() && e->name != "length" &&
                                  (e->op.empty() || e->op == "=") &&
                                  !valueTypeNeedsDefensiveClone(e->type, e->right.get(), mb.prog) &&
                                  exprCannotTriggerGc(e->right.get());
     if (simpleDirectSet) {
+      llvm::StringRef savedArrHint = pendingArrayLitTargetType;
+      if (e->right && e->right->kind == "array_lit") pendingArrayLitTargetType = resolvePropFieldType();
       BoxedVal rv = lowerExpr(e->right.get());
+      pendingArrayLitTargetType = savedArrHint;
       if (isTerminated()) return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
       std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
       mlir::Value objPtr = mb.payToPtr(recv.pay);
@@ -375,7 +397,12 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       mb.b.setInsertionPointToStart(doneB);
       return loadSlot(resSlot);
     }
+    llvm::StringRef savedArrHint = pendingArrayLitTargetType;
+    if ((e->op.empty() || e->op == "=") && e->right && e->right->kind == "array_lit") {
+      pendingArrayLitTargetType = resolvePropFieldType();
+    }
     BoxedVal rv = lowerExpr(e->right.get());
+    pendingArrayLitTargetType = savedArrHint;
     recv = loadSlot(recvSlot);
     if (e->name == "length" && isArrayType(recvBaseTy)) {
       if (!e->op.empty() && e->op != "=") {
@@ -594,7 +621,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       mlir::Value targetPtr = mb.payToPtr(recv.pay);
       bool isSp = isSpanType(recvBaseTy);
       uint32_t pk = (!isSp && !isUnionType(recvBaseTy) && isArrayType(recvBaseTy))
-                        ? packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(recvBaseTy))
+                        ? arrayFastKindForElemTypeAot(unwrapArrayElemTypeAot(recvBaseTy), mb.prog)
                         : 0u;
       if (mb.useLinuxX64FastIntrinsics() && pk >= 1u) {
         auto pair = mb.callRet("__tsfg_rt_packed_arr_get", mb.sysvPairTy,
@@ -709,7 +736,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
     std::string recvBaseTy = e->receiver ? stripNullish(e->receiver->type) : "";
     bool isSp = isSpanType(recvBaseTy);
     uint32_t pk = (!isSp && !isUnionType(recvBaseTy) && isArrayType(recvBaseTy))
-                      ? packedArrayKindForElemTypeAot(unwrapArrayElemTypeAot(recvBaseTy))
+                      ? arrayFastKindForElemTypeAot(unwrapArrayElemTypeAot(recvBaseTy), mb.prog)
                       : 0u;
     const bool useFastPacked = mb.useLinuxX64FastIntrinsics() && pk >= 1u;
     auto emitArrOrSpanRead = [&](mlir::Value ptr, mlir::Value i32v) -> BoxedVal {
@@ -790,7 +817,31 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
   }
 
   if (e->kind == "array_lit" || e->kind == "tuple_lit") {
-    auto arrSlot = rootVal(e->kind == "array_lit" ? emitAllocEmptyArrayForType(e->type) : emitAllocEmptyArray(), e->type);
+    llvm::StringRef hintTy = pendingArrayLitTargetType;
+    pendingArrayLitTargetType = "";
+    llvm::StringRef allocArrTy = e->type;
+    if (e->kind == "array_lit") {
+      uint32_t ownKind = (!isUnionType(allocArrTy) && isArrayType(allocArrTy))
+                             ? arrayFastKindForElemTypeAot(unwrapArrayElemTypeAot(allocArrTy), mb.prog)
+                             : 0u;
+      if (ownKind == 0u && !hintTy.empty() && !isUnionType(hintTy) && isArrayType(hintTy)) {
+        uint32_t hintKind = arrayFastKindForElemTypeAot(unwrapArrayElemTypeAot(hintTy), mb.prog);
+        bool compat = false;
+        if (hintKind >= 1u && e->args.empty()) {
+          compat = true;
+        } else if (hintKind == kPackedRefArrayKind) {
+          compat = true;
+          for (const auto &a : e->args) {
+            if (!a || a->kind == "spread") { compat = false; break; }
+            bool isNullEl = (a->kind == "null_lit" || a->kind == "null" || a->type == "null");
+            bool isClassEl = !isNullEl && !isDynamicTypeAot(a->type) && isPackedRefElemTypeAot(a->type, mb.prog);
+            if (!isNullEl && !isClassEl) { compat = false; break; }
+          }
+        }
+        if (compat) allocArrTy = hintTy;
+      }
+    }
+    auto arrSlot = rootVal(e->kind == "array_lit" ? emitAllocEmptyArrayForType(allocArrTy) : emitAllocEmptyArray(), allocArrTy.str());
     for (const auto &a : e->args) {
       if (a && a->kind == "spread") {
         BoxedVal src = lowerExpr(a->left.get());

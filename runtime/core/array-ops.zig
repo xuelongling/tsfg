@@ -19,6 +19,10 @@ const numeric_ops = @import("numeric-ops.zig");
 
 pub const ARRAY_FLAG_PACKED_U8: u64 = 1;
 pub const MAX_PACKED_ARRAY_KIND: u32 = 11;
+/// Monomorphic 8-byte reference array (`ClassRef[]` / `(ClassRef | null)[]`):
+/// elements live exclusively in `arr.edges[0..cap]` (`scalars.len = 0, bytes.len = 0`),
+/// where `null` represents `TAG_NULL` and non-null `*GcObject` represents `TAG_REF`.
+pub const ARRAY_FLAG_PACKED_REF: u64 = 12;
 
 pub const PackedArrayKind = enum(u8) {
     boxed = 0,
@@ -67,8 +71,18 @@ pub inline fn isPackedScalarArray(arr: *const GcObject) bool {
     return arr.kind == .array_backing and arr.aux_u64 >= 1 and arr.aux_u64 <= MAX_PACKED_ARRAY_KIND;
 }
 
+/// True for monomorphic 8-byte reference arrays (`aux_u64 == 12`, stored in `arr.edges` with zero `scalars`).
+pub inline fn isPackedRefArray(arr: *const GcObject) bool {
+    return arr.kind == .array_backing and arr.aux_u64 == ARRAY_FLAG_PACKED_REF;
+}
+
+pub inline fn readPackedRefElem(arr: *const GcObject, i: usize) TsfgVal {
+    return if (arr.edges[i]) |o| TsfgVal.fromManaged(values.TAG_REF, o) else TsfgVal.nullVal();
+}
+
 pub fn allocArray(rt: *R06Runtime, initial_len: u32, initial_cap: u32) RuntimeError!*GcObject {
-    const cap: usize = @max(@as(usize, initial_len), @max(@as(usize, initial_cap), 4));
+    const min_cap: usize = if (initial_len == 0 and initial_cap == 0) 10 else 4;
+    const cap: usize = @max(@as(usize, initial_len), @max(@as(usize, initial_cap), min_cap));
     const obj = try rt.gc.allocFull(0, .array_backing, cap * 2, cap, 0);
     obj.aux_u32 = initial_len;
     obj.aux_u32_2 = 0; // active_borrows = 0
@@ -76,8 +90,16 @@ pub fn allocArray(rt: *R06Runtime, initial_len: u32, initial_cap: u32) RuntimeEr
     return obj;
 }
 
-/// Allocates a compact unboxed scalar array backing object (zero GC edge slots, packed LE in `obj.bytes`).
+/// Allocates a compact unboxed scalar array (`1..11`, in `obj.bytes`) or monomorphic reference array (`12`, in `obj.edges`).
 pub fn allocPackedArray(rt: *R06Runtime, elem_kind: u32, initial_len: u32, initial_cap: u32) RuntimeError!*GcObject {
+    if (elem_kind == ARRAY_FLAG_PACKED_REF) {
+        const cap_elems: usize = @max(@as(usize, initial_len), @max(@as(usize, initial_cap), 10));
+        const obj = try rt.gc.allocFull(0, .array_backing, 0, cap_elems, 0);
+        obj.aux_u32 = initial_len;
+        obj.aux_u32_2 = 0; // active_borrows = 0
+        obj.aux_u64 = ARRAY_FLAG_PACKED_REF;
+        return obj;
+    }
     if (elem_kind == 0 or elem_kind > MAX_PACKED_ARRAY_KIND) {
         return allocArray(rt, initial_len, initial_cap);
     }
@@ -125,6 +147,9 @@ pub fn arrayGet(arr: *const GcObject, idx: u32) RuntimeError!TsfgVal {
     if (arr.kind != .array_backing) return error.InvalidObject;
     if (idx >= arr.aux_u32) return error.IndexOutOfBounds;
     const i: usize = idx;
+    if (arr.aux_u64 == ARRAY_FLAG_PACKED_REF) {
+        return readPackedRefElem(arr, i);
+    }
     const kind = PackedArrayKind.fromU64(arr.aux_u64);
     if (kind != .boxed) {
         return readPackedElem(arr, kind, i);
@@ -211,7 +236,77 @@ pub inline fn writePackedElem(arr: *GcObject, kind: PackedArrayKind, idx: usize,
     }
 }
 
-fn writeArraySlot(rt: *R06Runtime, arr: *GcObject, idx: usize, val: TsfgVal) RuntimeError!void {
+inline fn canStoreInPackedRef(val: TsfgVal) bool {
+    return val.tag == values.TAG_NULL or (val.tag == values.TAG_REF and val.payload != 0);
+}
+
+/// Transparently promotes an `ARRAY_FLAG_PACKED_REF (12)` array in place to `.boxed (0)`
+/// if dynamic/untyped code ever stores a non-`TAG_REF`/non-`TAG_NULL` value (e.g. `undefined` or a primitive).
+fn promotePackedRefToBoxed(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
+    const arr0 = arr_slot.* orelse return error.InvalidObject;
+    var cap = @max(arr0.edges.len, @max(@as(usize, arr0.aux_u32), @max(min_cap, 4)));
+    if (cap < min_cap) cap = min_cap;
+
+    var pin = [_]RootSlot{
+        .{ .kind = .live_ref, .ptr = arr0 },
+        .{ .kind = .nullable_ref, .ptr = val_pin.* },
+    };
+    var frame = RootFrame{ .slots = &pin };
+    rt.gc.pushRootFrame(&frame);
+    defer rt.gc.popRootFrame(&frame);
+
+    _ = try rt.gc.resizePayload(&pin[0].ptr, cap * 2, cap, 0);
+    const arr = pin[0].ptr.?;
+    arr_slot.* = arr;
+    val_pin.* = pin[1].ptr;
+
+    const len: usize = arr.aux_u32;
+    for (0..len) |k| {
+        if (arr.edges[k]) |c| {
+            arr.scalars[2 * k] = packMeta(values.TAG_REF, 0, 0);
+            arr.scalars[2 * k + 1] = c.id;
+        } else {
+            arr.scalars[2 * k] = packMeta(values.TAG_NULL, 0, 0);
+            arr.scalars[2 * k + 1] = 0;
+        }
+    }
+    arr.aux_u64 = 0;
+    return arr;
+}
+
+fn ensureRefArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
+    const arr0 = arr_slot.* orelse return error.InvalidObject;
+    if (arr0.edges.len >= min_cap) return arr0;
+    var new_cap = @max(arr0.edges.len * 2, 10);
+    while (new_cap < min_cap) new_cap *= 2;
+
+    var pin = [_]RootSlot{
+        .{ .kind = .live_ref, .ptr = arr0 },
+        .{ .kind = .nullable_ref, .ptr = val_pin.* },
+    };
+    var frame = RootFrame{ .slots = &pin };
+    rt.gc.pushRootFrame(&frame);
+    defer rt.gc.popRootFrame(&frame);
+
+    _ = try rt.gc.resizePayload(&pin[0].ptr, 0, new_cap, 0);
+    arr_slot.* = pin[0].ptr;
+    val_pin.* = pin[1].ptr;
+    return pin[0].ptr.?;
+}
+
+fn writeArraySlot(rt: *R06Runtime, arr_slot: *?*GcObject, idx: usize, val: TsfgVal) RuntimeError!void {
+    var arr = arr_slot.* orelse return error.InvalidObject;
+    if (arr.aux_u64 == ARRAY_FLAG_PACKED_REF) {
+        if (canStoreInPackedRef(val)) {
+            const child = if (val.tag == values.TAG_REF) val.asGcPtr() else null;
+            try rt.gc.writeEdge(arr, idx, child);
+            return;
+        }
+        var val_gc: ?*GcObject = val.asGcPtr();
+        arr = try promotePackedRefToBoxed(rt, arr_slot, &val_gc, idx + 1);
+        const migrated_val = if (val.isManaged()) val.withGcPtr(val_gc) else val;
+        return writeArraySlot(rt, arr_slot, idx, migrated_val);
+    }
     const kind = PackedArrayKind.fromU64(arr.aux_u64);
     if (kind != .boxed) {
         writePackedElem(arr, kind, idx, val);
@@ -278,6 +373,27 @@ pub fn arraySet(rt: *R06Runtime, arr_slot: *?*GcObject, idx: u32, val_in: TsfgVa
     const arr0 = arr_slot.* orelse return error.InvalidObject;
     if (arr0.kind != .array_backing) return error.InvalidObject;
     if (idx > arr0.aux_u32) return error.IndexOutOfBounds;
+    if (arr0.aux_u64 == ARRAY_FLAG_PACKED_REF) {
+        if (!canStoreInPackedRef(val_in)) {
+            if (idx == arr0.aux_u32 and arr0.aux_u32_2 > 0) return error.BorrowConflict;
+            var val_gc: ?*GcObject = val_in.asGcPtr();
+            const arr = try promotePackedRefToBoxed(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
+            const val = if (val_in.isManaged()) val_in.withGcPtr(val_gc) else val_in;
+            try writeArraySlot(rt, arr_slot, idx, val);
+            if (idx == arr.aux_u32) arr.aux_u32 += 1;
+            return;
+        }
+        var val_gc: ?*GcObject = if (val_in.tag == values.TAG_REF) val_in.asGcPtr() else null;
+        if (idx == arr0.aux_u32) {
+            if (arr0.aux_u32_2 > 0) return error.BorrowConflict;
+            const arr = try ensureRefArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
+            try rt.gc.writeEdge(arr, idx, val_gc);
+            arr.aux_u32 += 1;
+        } else {
+            try rt.gc.writeEdge(arr0, idx, val_gc);
+        }
+        return;
+    }
     const kind = PackedArrayKind.fromU64(arr0.aux_u64);
     if (kind != .boxed) {
         if (idx == arr0.aux_u32) {
@@ -296,10 +412,10 @@ pub fn arraySet(rt: *R06Runtime, arr_slot: *?*GcObject, idx: u32, val_in: TsfgVa
         if (arr0.aux_u32_2 > 0) return error.BorrowConflict;
         const arr = try ensureArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
         const val = if (val_in.isManaged()) val_in.withGcPtr(val_gc) else val_in;
-        try writeArraySlot(rt, arr, idx, val);
+        try writeArraySlot(rt, arr_slot, idx, val);
         arr.aux_u32 += 1;
     } else {
-        try writeArraySlot(rt, arr0, idx, val_in);
+        try writeArraySlot(rt, arr_slot, idx, val_in);
     }
 }
 
@@ -308,6 +424,21 @@ pub fn arrayPush(rt: *R06Runtime, arr_slot: *?*GcObject, val_in: TsfgVal) Runtim
     if (arr0.kind != .array_backing) return error.InvalidObject;
     if (arr0.aux_u32_2 > 0) return error.BorrowConflict;
     const idx = arr0.aux_u32;
+    if (arr0.aux_u64 == ARRAY_FLAG_PACKED_REF) {
+        if (!canStoreInPackedRef(val_in)) {
+            var val_gc: ?*GcObject = val_in.asGcPtr();
+            const arr = try promotePackedRefToBoxed(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
+            const val = if (val_in.isManaged()) val_in.withGcPtr(val_gc) else val_in;
+            try writeArraySlot(rt, arr_slot, idx, val);
+            arr.aux_u32 = idx + 1;
+            return arr.aux_u32;
+        }
+        var val_gc: ?*GcObject = if (val_in.tag == values.TAG_REF) val_in.asGcPtr() else null;
+        const arr = try ensureRefArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
+        try rt.gc.writeEdge(arr, idx, val_gc);
+        arr.aux_u32 = idx + 1;
+        return arr.aux_u32;
+    }
     const kind = PackedArrayKind.fromU64(arr0.aux_u64);
     if (kind != .boxed) {
         const arr = try ensurePackedArrayCap(rt, arr_slot, kind, @as(usize, idx) + 1);
@@ -318,7 +449,7 @@ pub fn arrayPush(rt: *R06Runtime, arr_slot: *?*GcObject, val_in: TsfgVal) Runtim
     var val_gc: ?*GcObject = val_in.asGcPtr();
     const arr = try ensureArrayCap(rt, arr_slot, &val_gc, @as(usize, idx) + 1);
     const val = if (val_in.isManaged()) val_in.withGcPtr(val_gc) else val_in;
-    try writeArraySlot(rt, arr, idx, val);
+    try writeArraySlot(rt, arr_slot, idx, val);
     arr.aux_u32 = idx + 1;
     return arr.aux_u32;
 }
@@ -328,6 +459,12 @@ pub fn arrayPop(rt: *R06Runtime, arr: *GcObject) RuntimeError!TsfgVal {
     if (arr.aux_u32_2 > 0) return error.BorrowConflict;
     if (arr.aux_u32 == 0) return TsfgVal.undef();
     const last = arr.aux_u32 - 1;
+    if (arr.aux_u64 == ARRAY_FLAG_PACKED_REF) {
+        const out = readPackedRefElem(arr, last);
+        if (arr.edges[last] != null) try rt.gc.writeEdge(arr, last, null);
+        arr.aux_u32 = last;
+        return out;
+    }
     const kind = PackedArrayKind.fromU64(arr.aux_u64);
     if (kind != .boxed) {
         const out = readPackedElem(arr, kind, last);
@@ -349,6 +486,33 @@ pub fn arrayResize(rt: *R06Runtime, arr_slot: *?*GcObject, new_len: u32, fill_op
     if (arr0.kind != .array_backing) return error.InvalidObject;
     if (arr0.aux_u32_2 > 0) return error.BorrowConflict;
     const old_len = arr0.aux_u32;
+    if (arr0.aux_u64 == ARRAY_FLAG_PACKED_REF) {
+        if (new_len > old_len) {
+            const fill_in = fill_opt orelse return error.IndexOutOfBounds;
+            if (!canStoreInPackedRef(fill_in)) {
+                var fill_gc: ?*GcObject = fill_in.asGcPtr();
+                const arr = try promotePackedRefToBoxed(rt, arr_slot, &fill_gc, new_len);
+                const fill = if (fill_in.isManaged()) fill_in.withGcPtr(fill_gc) else fill_in;
+                for (old_len..new_len) |i| {
+                    try writeArraySlot(rt, arr_slot, i, fill);
+                }
+                arr.aux_u32 = new_len;
+                return;
+            }
+            var fill_gc: ?*GcObject = if (fill_in.tag == values.TAG_REF) fill_in.asGcPtr() else null;
+            const arr = try ensureRefArrayCap(rt, arr_slot, &fill_gc, new_len);
+            for (old_len..new_len) |i| {
+                try rt.gc.writeEdge(arr, i, fill_gc);
+            }
+            arr.aux_u32 = new_len;
+        } else if (new_len < old_len) {
+            for (new_len..old_len) |i| {
+                if (arr0.edges[i] != null) try rt.gc.writeEdge(arr0, i, null);
+            }
+            arr0.aux_u32 = new_len;
+        }
+        return;
+    }
     const kind = PackedArrayKind.fromU64(arr0.aux_u64);
     if (kind != .boxed) {
         if (new_len > old_len) {
@@ -373,7 +537,7 @@ pub fn arrayResize(rt: *R06Runtime, arr_slot: *?*GcObject, new_len: u32, fill_op
         const arr = try ensureArrayCap(rt, arr_slot, &fill_gc, new_len);
         const fill = if (fill_in.isManaged()) fill_in.withGcPtr(fill_gc) else fill_in;
         for (old_len..new_len) |i| {
-            try writeArraySlot(rt, arr, i, fill);
+            try writeArraySlot(rt, arr_slot, i, fill);
         }
         arr.aux_u32 = new_len;
     } else if (new_len < old_len) {
@@ -441,8 +605,17 @@ pub fn spanSet(rt: *R06Runtime, sp: *GcObject, idx: u32, val: TsfgVal) RuntimeEr
     const start: u32 = @truncate(sp.scalars[0]);
     const len: u32 = @truncate(sp.scalars[0] >> 32);
     if (idx >= len) return error.IndexOutOfBounds;
-    const arr = sp.edges[0] orelse return error.InvalidObject;
-    try writeArraySlot(rt, arr, start + idx, val);
+    var arr_opt: ?*GcObject = sp.edges[0] orelse return error.InvalidObject;
+    if (arr_opt.?.aux_u64 == ARRAY_FLAG_PACKED_REF and !canStoreInPackedRef(val)) {
+        var sp_pin = [_]RootSlot{.{ .kind = .live_ref, .ptr = sp }};
+        var frame = RootFrame{ .slots = &sp_pin };
+        rt.gc.pushRootFrame(&frame);
+        defer rt.gc.popRootFrame(&frame);
+        try writeArraySlot(rt, &arr_opt, start + idx, val);
+        try rt.gc.writeEdge(sp_pin[0].ptr.?, 0, arr_opt);
+        return;
+    }
+    try writeArraySlot(rt, &arr_opt, start + idx, val);
 }
 
 /// Unchecked fast-path span read for statically bounds-elided loops where the preheader
@@ -451,6 +624,9 @@ pub inline fn spanGetUnchecked(sp: *const GcObject, idx: u32) TsfgVal {
     const start: u32 = @truncate(sp.scalars[0]);
     const arr = sp.edges[0].?;
     const i: usize = @as(usize, start) + @as(usize, idx);
+    if (arr.aux_u64 == ARRAY_FLAG_PACKED_REF) {
+        return readPackedRefElem(arr, i);
+    }
     const kind = PackedArrayKind.fromU64(arr.aux_u64);
     if (kind != .boxed) {
         return readPackedElem(arr, kind, i);
@@ -462,9 +638,18 @@ pub inline fn spanGetUnchecked(sp: *const GcObject, idx: u32) TsfgVal {
 /// already validated span liveness, mutability, and `idx < len`.
 pub fn spanSetUnchecked(rt: *R06Runtime, sp: *GcObject, idx: u32, val: TsfgVal) RuntimeError!void {
     const start: u32 = @truncate(sp.scalars[0]);
-    const arr = sp.edges[0].?;
+    var arr_opt: ?*GcObject = sp.edges[0];
     const i: usize = @as(usize, start) + @as(usize, idx);
-    try writeArraySlot(rt, arr, i, val);
+    if (arr_opt.?.aux_u64 == ARRAY_FLAG_PACKED_REF and !canStoreInPackedRef(val)) {
+        var sp_pin = [_]RootSlot{.{ .kind = .live_ref, .ptr = sp }};
+        var frame = RootFrame{ .slots = &sp_pin };
+        rt.gc.pushRootFrame(&frame);
+        defer rt.gc.popRootFrame(&frame);
+        try writeArraySlot(rt, &arr_opt, i, val);
+        try rt.gc.writeEdge(sp_pin[0].ptr.?, 0, arr_opt);
+        return;
+    }
+    try writeArraySlot(rt, &arr_opt, i, val);
 }
 
 pub fn spanRelease(sp: *GcObject) void {
@@ -541,4 +726,3 @@ pub fn allocClosure(rt: *R06Runtime, fn_id: u32, owner_mod_ptr: u64, env_slot: *
     try rt.gc.writeEdge(cl, 0, pin[0].ptr);
     return cl;
 }
-

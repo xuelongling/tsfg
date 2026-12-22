@@ -125,13 +125,73 @@ bool mayBeNullishAot(llvm::StringRef t) {
   return false;
 }
 
+static llvm::StringRef stripBalancedOuterParensAot(llvm::StringRef x) {
+  x = x.trim();
+  while (x.size() >= 2 && x.front() == '(' && x.back() == ')') {
+    int d = 0;
+    bool wrapsAll = true;
+    for (size_t i = 0; i + 1 < x.size(); ++i) {
+      if (x[i] == '(') d++;
+      else if (x[i] == ')') {
+        d--;
+        if (d == 0) { wrapsAll = false; break; }
+      }
+    }
+    if (!wrapsAll || d != 1) break;
+    x = x.slice(1, x.size() - 1).trim();
+  }
+  return x;
+}
+
+bool isPackedRefElemTypeAot(llvm::StringRef elemTy, const HirProgram &prog) {
+  llvm::StringRef t = stripBalancedOuterParensAot(elemTy);
+  if (t.empty() || isDynamicTypeAot(t)) return false;
+  bool sawClassRef = false;
+  for (auto arm : splitUnionArmsAot(t)) {
+    arm = arm.trim();
+    if (arm.empty() || isDynamicTypeAot(arm)) return false;
+    if (arm == "null") continue;
+    if (arm == "undefined" || arm == "void") return false;
+    if (isTupleTypeAot(arm) || defaultTagForType(arm) != TAG_REF) return false;
+    const HirTypeDecl *td = prog.findType(arm);
+    if (!td) {
+      size_t lt = arm.find('<');
+      if (lt != llvm::StringRef::npos && arm.ends_with(">")) {
+        td = prog.findType(arm.slice(0, lt).trim());
+      }
+    }
+    if (!td) return false;
+    if (td->kind == "class") {
+      sawClassRef = true;
+      continue;
+    }
+    if (td->kind == "interface" && !td->implementingClasses.empty()) {
+      bool allClass = true;
+      for (const auto &implId : td->implementingClasses) {
+        const HirTypeDecl *implTd = prog.findType(implId);
+        if (!implTd || implTd->kind != "class") {
+          allClass = false;
+          break;
+        }
+      }
+      if (allClass) {
+        sawClassRef = true;
+        continue;
+      }
+    }
+    return false;
+  }
+  return sawClassRef;
+}
+
 std::string unwrapArrayElemTypeAot(llvm::StringRef rawType) {
   std::string s = stripNullish(rawType);
-  llvm::StringRef t = s;
+  llvm::StringRef t = stripBalancedOuterParensAot(s);
   t.consume_front("ro:");
-  if (t.starts_with("Array<") && t.ends_with(">")) return t.slice(6, t.size() - 1).str();
-  if (t.starts_with("ReadonlyArray<") && t.ends_with(">")) return t.slice(14, t.size() - 1).str();
-  if (t.ends_with("[]")) return t.drop_back(2).str();
+  t = stripBalancedOuterParensAot(t);
+  if (t.starts_with("Array<") && t.ends_with(">")) return stripBalancedOuterParensAot(t.slice(6, t.size() - 1)).str();
+  if (t.starts_with("ReadonlyArray<") && t.ends_with(">")) return stripBalancedOuterParensAot(t.slice(14, t.size() - 1)).str();
+  if (t.ends_with("[]")) return stripBalancedOuterParensAot(t.drop_back(2)).str();
   return "";
 }
 

@@ -196,14 +196,82 @@ bool mayBeNullishType(llvm::StringRef t) {
   return false;
 }
 
+static llvm::StringRef stripBalancedOuterParensBc(llvm::StringRef x) {
+  x = x.trim();
+  while (x.size() >= 2 && x.front() == '(' && x.back() == ')') {
+    int d = 0;
+    bool wrapsAll = true;
+    for (size_t i = 0; i + 1 < x.size(); ++i) {
+      if (x[i] == '(') d++;
+      else if (x[i] == ')') {
+        d--;
+        if (d == 0) { wrapsAll = false; break; }
+      }
+    }
+    if (!wrapsAll || d != 1) break;
+    x = x.slice(1, x.size() - 1).trim();
+  }
+  return x;
+}
+
 std::string unwrapArrayElemType(llvm::StringRef rawType) {
   std::string s = stripNullish(rawType);
-  llvm::StringRef t = s;
+  llvm::StringRef t = stripBalancedOuterParensBc(s);
   t.consume_front("ro:");
-  if (t.starts_with("Array<") && t.ends_with(">")) return t.slice(6, t.size() - 1).str();
-  if (t.starts_with("ReadonlyArray<") && t.ends_with(">")) return t.slice(14, t.size() - 1).str();
-  if (t.ends_with("[]")) return t.drop_back(2).str();
+  t = stripBalancedOuterParensBc(t);
+  if (t.starts_with("Array<") && t.ends_with(">")) return stripBalancedOuterParensBc(t.slice(6, t.size() - 1)).str();
+  if (t.starts_with("ReadonlyArray<") && t.ends_with(">")) return stripBalancedOuterParensBc(t.slice(14, t.size() - 1)).str();
+  if (t.ends_with("[]")) return stripBalancedOuterParensBc(t.drop_back(2)).str();
   return "";
+}
+
+int32_t arrayFastKindForElemTypeBc(llvm::StringRef elemTy, const HirProgram &prog) {
+  llvm::StringRef t = stripBalancedOuterParensBc(elemTy);
+  int32_t pk = packedArrayKindForElemType(t);
+  if (pk != 0) return pk;
+  if (t.empty() || isDynamicTypeStr(t)) return 0;
+  bool sawClassRef = false;
+  for (auto arm : splitUnionArms(t)) {
+    arm = stripBalancedOuterParensBc(arm);
+    if (arm.empty() || isDynamicTypeStr(arm)) return 0;
+    if (arm == "null") continue;
+    if (arm == "undefined" || arm == "void" || arm == "string" || arm == "bool" || arm == "boolean" ||
+        arm == "number" || arm == "f64" || arm == "f32" || arm == "f16" ||
+        arm == "i32" || arm == "u32" || arm == "i64" || arm == "u64" ||
+        arm == "i16" || arm == "u16" || arm == "i8" || arm == "u8" ||
+        arm == "isize" || arm == "usize" || arm == "Vec2f" || arm == "Vec3f" ||
+        arm == "Vec4f" || arm == "Quatf" || arm == "Mat4f" ||
+        arm == "ByteReader" || arm == "ByteWriter" ||
+        isArrayLikeTypeStr(arm) || isMapType(arm) || isSetType(arm) ||
+        isSpanType(arm) || isScratchSpanType(arm) || isFunctionType(arm)) {
+      return 0;
+    }
+    const HirTypeDecl *td = prog.findType(arm);
+    if (!td) {
+      size_t lt = arm.find('<');
+      if (lt != llvm::StringRef::npos && arm.ends_with(">")) {
+        td = prog.findType(arm.slice(0, lt).trim());
+      }
+    }
+    if (!td) return 0;
+    if (td->kind == "class") {
+      sawClassRef = true;
+      continue;
+    }
+    if (td->kind == "interface" && !td->implementingClasses.empty()) {
+      bool allClass = true;
+      for (const auto &implId : td->implementingClasses) {
+        const HirTypeDecl *implTd = prog.findType(implId);
+        if (!implTd || implTd->kind != "class") { allClass = false; break; }
+      }
+      if (allClass) {
+        sawClassRef = true;
+        continue;
+      }
+    }
+    return 0;
+  }
+  return sawClassRef ? 12 : 0;
 }
 
 int numericTagBucket(llvm::StringRef t) {
