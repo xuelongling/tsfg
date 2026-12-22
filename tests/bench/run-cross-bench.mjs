@@ -255,7 +255,12 @@ function compileTsToMjs(envInfo, bench, buildDir) {
   writeFileSync(combinedPath, `${compatSrc}\n${cleaned}\n`, "utf8");
 
   const t0 = nowNs();
-  const res = runSubprocess(envInfo.tools.tsc, [
+  const isTscJs = typeof envInfo.tools.tsc === "string" &&
+    (envInfo.tools.tsc.endsWith(".js") || /[\\/]bin[\\/]tsc$/i.test(envInfo.tools.tsc));
+  const tscCmd = isTscJs ? envInfo.tools.node : envInfo.tools.tsc;
+  const tscBaseArgs = isTscJs ? [envInfo.tools.tsc] : [];
+  const res = runSubprocess(tscCmd, [
+    ...tscBaseArgs,
     "--target", "ES2022", "--module", "ESNext", "--moduleResolution", "Bundler",
     "--strict", "--skipLibCheck", "--outDir", jsDir, combinedPath,
   ]);
@@ -273,12 +278,14 @@ function compileCppBinary(envInfo, bench, targetId, buildDir) {
   const cppDir = path.join(buildDir, "cpp");
   mkdirSync(cppDir, { recursive: true });
   const isO3 = targetId === "cpp-o3-native";
-  const exePath = path.join(cppDir, `${bench.id}.${isO3 ? "o3" : "o2"}`);
+  const exeExt = process.platform === "win32" ? ".exe" : "";
+  const exePath = path.join(cppDir, `${bench.id}.${isO3 ? "o3" : "o2"}${exeExt}`);
   const flags = isO3
     ? ["-std=c++20", "-O3", "-march=native"]
     : ["-std=c++20", "-O2", "-march=x86-64-v2", "-fno-fast-math"];
+  const linkLibs = process.platform === "win32" ? [] : ["-lm"];
   const t0 = nowNs();
-  const res = runSubprocess(envInfo.tools.clangxx, [...flags, bench.cppPath, "-o", exePath, "-lm"]);
+  const res = runSubprocess(envInfo.tools.clangxx, [...flags, bench.cppPath, "-o", exePath, ...linkLibs]);
   const compileMs = Number(nowNs() - t0) / 1e6;
   if (!res.ok || !existsSync(exePath)) {
     throw new Error(`clang++ (${targetId}) compile failed for '${bench.id}':\n${res.stderr}`);

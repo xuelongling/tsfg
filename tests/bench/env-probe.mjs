@@ -38,10 +38,14 @@ export const TARGET_CATALOG = [
   { id: "cpp-o3-native", group: "G3", required: true, label: "C++20 clang++ -O3 -march=native" },
 ];
 
-function runCapture(cmd, args, extraEnv = null) {
+function runCapture(cmd, args, extraEnv = null, input = undefined) {
   if (!cmd) return { ok: false, stdout: "", stderr: "", status: -1 };
-  const res = spawnSync(cmd, args, {
+  const isNodeJsScript = typeof cmd === "string" && (cmd.endsWith(".js") || /[\\/]bin[\\/]tsc$/i.test(cmd));
+  const execCmd = isNodeJsScript ? process.execPath : cmd;
+  const execArgs = isNodeJsScript ? [cmd, ...args] : args;
+  const res = spawnSync(execCmd, execArgs, {
     encoding: "utf8",
+    input,
     timeout: 15000,
     env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
   });
@@ -54,7 +58,9 @@ function runCapture(cmd, args, extraEnv = null) {
 }
 
 function whichExe(name) {
-  const res = runCapture("which", [name]);
+  const res = process.platform === "win32"
+    ? runCapture("where.exe", [name])
+    : runCapture("which", [name]);
   if (res.ok && res.stdout) return res.stdout.split(/\r?\n/)[0].trim();
   return null;
 }
@@ -282,7 +288,15 @@ export function probeEnvironment(options = {}) {
     ldLibParts.push(path.join(tsfgSdkRoot, "lib"));
   }
   if (process.env.LD_LIBRARY_PATH) ldLibParts.push(process.env.LD_LIBRARY_PATH);
-  if (ldLibParts.length > 0) tsfgEnv.LD_LIBRARY_PATH = ldLibParts.join(":");
+  if (ldLibParts.length > 0) {
+    if (process.platform === "win32") {
+      const winPathParts = ldLibParts.filter((p) => p !== process.env.LD_LIBRARY_PATH);
+      if (process.env.PATH) winPathParts.push(process.env.PATH);
+      tsfgEnv.PATH = winPathParts.join(";");
+    } else {
+      tsfgEnv.LD_LIBRARY_PATH = ldLibParts.join(":");
+    }
+  }
 
   // Probe versions & feature capabilities
   const tsfgcVerRaw = tsfgcBin ? firstLine(runCapture(tsfgcBin, ["version"], tsfgEnv).stdout) : "";
@@ -312,6 +326,23 @@ export function probeEnvironment(options = {}) {
   const zigVer = zigBin ? firstLine(runCapture(zigBin, ["version"]).stdout) : "";
 
   const host = readCpuInfo();
+  if (host.cpuFlags.length === 0 && clangxxBin) {
+    const macroProbe = runCapture(clangxxBin, ["-dM", "-E", "-march=native", "-x", "c", "-"], null, "");
+    if (macroProbe.ok && macroProbe.stdout) {
+      const macroMap = [
+        ["__SSE4_2__", "sse4_2"],
+        ["__AVX__", "avx"],
+        ["__AVX2__", "avx2"],
+        ["__FMA__", "fma"],
+        ["__BMI2__", "bmi2"],
+        ["__AVX512F__", "avx512f"],
+        ["__POPCNT__", "popcnt"],
+      ];
+      for (const [def, flag] of macroMap) {
+        if (new RegExp(`#define\\s+${def}\\s+1\\b`).test(macroProbe.stdout)) host.cpuFlags.push(flag);
+      }
+    }
+  }
   const hasAvx2 = host.cpuFlags.includes("avx2");
   const canAot = Boolean(tsfgcBin && tsfgSdkRoot && tsfgAotToolchainDir);
 

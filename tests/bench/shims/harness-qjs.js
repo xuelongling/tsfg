@@ -72,7 +72,7 @@ function parseCli(argv) {
 const opts = parseCli(scriptArgs.slice(1));
 const loadT0 = nowNs();
 
-import(opts.modulePath).then((mod) => {
+import(opts.modulePath.replace(/\\/g, "/")).then((mod) => {
   const loadT1 = nowNs();
   const moduleLoadNs = Math.max(0, Math.round(loadT1 - loadT0));
   const entry = typeof mod.main === "function" ? mod.main : mod.default;

@@ -1,15 +1,16 @@
-#include "llvm/IR/InlineAsm.h"
-#include "llvm/Transforms/Utils/PromoteMemToReg.h"
-#include "llvm/Transforms/Utils/BasicBlockUtils.h"
-#include "llvm/Transforms/Utils/Cloning.h"
 // SPDX-License-Identifier: MIT
 // E3 AOT Proven `noalias` Metadata, Strict IEEE-754 `-O2` Loop/SIMD Optimization Pipeline
 // (`Promote`/`SROA`, `EarlyCSE`, `LICM`, `LoopRotate`, `IndVarSimplify`, `LoopVectorize`,
 // `SLPVectorizer`, `InstCombine`, `GVN`, `SimplifyCFG`, `ADCE`), and Strict FP Module Audit.
 #include "aot-loop-simd.h"
-#include "llvm/Transforms/IPO/AlwaysInliner.h"
 #include "aot-module-ctx.h"
 #include "aot-patch-redirect.h"
+
+#include "llvm/ADT/SetVector.h"
+#include "llvm/IR/InlineAsm.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
+#include "llvm/Transforms/Utils/PromoteMemToReg.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
@@ -9312,6 +9313,42 @@ bool auditStrictIeee754Module(const llvm::Module &llvmMod, std::string &errorOut
   return true;
 }
 
+static void inlineAlwaysInlineCallsInModule(llvm::Module &llvmMod,
+                                            llvm::FunctionAnalysisManager &fam) {
+  auto getAC = [&](llvm::Function &fn) -> llvm::AssumptionCache & {
+    return fam.getResult<llvm::AssumptionAnalysis>(fn);
+  };
+  llvm::SmallSetVector<llvm::CallBase *, 16> calls;
+  for (llvm::Function &f : llvm::make_early_inc_range(llvmMod)) {
+    if (f.isPresplitCoroutine() || f.isDeclaration()) continue;
+    if (!llvm::isInlineViable(f).isSuccess()) continue;
+    calls.clear();
+    for (llvm::User *u : f.users()) {
+      if (auto *cb = llvm::dyn_cast<llvm::CallBase>(u)) {
+        if (cb->getCalledFunction() == &f &&
+            cb->hasFnAttr(llvm::Attribute::AlwaysInline) &&
+            !cb->getAttributes().hasFnAttr(llvm::Attribute::NoInline)) {
+          calls.insert(cb);
+        }
+      }
+    }
+    for (llvm::CallBase *cb : calls) {
+      llvm::Function *caller = cb->getCaller();
+      llvm::InlineFunctionInfo ifi(getAC);
+      llvm::InlineResult res = llvm::InlineFunction(
+          *cb, ifi, /*MergeAttributes=*/true, /*CalleeAAR=*/nullptr, /*InsertLifetime=*/true);
+      if (res.isSuccess() && caller) {
+        fam.invalidate(*caller, llvm::PreservedAnalyses::none());
+      }
+    }
+    f.removeDeadConstantUsers();
+    if (f.hasFnAttribute(llvm::Attribute::AlwaysInline) && f.isDefTriviallyDead() && !f.hasComdat()) {
+      fam.clear(f, f.getName());
+      llvmMod.getFunctionList().erase(f);
+    }
+  }
+}
+
 bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm,
                                   const AotEmitOptions &opts,
                                   LoopSimdPipelineReport &report,
@@ -9454,7 +9491,7 @@ bool runStrictLoopSimdOptPipeline(llvm::Module &llvmMod, llvm::TargetMachine *tm
 
     if (postInlineExpandFn) {
       postInlineExpandFn(llvmMod);
-      llvm::AlwaysInlinerPass().run(llvmMod, mam);
+      inlineAlwaysInlineCallsInModule(llvmMod, fam);
       fam.clear();
     }
 

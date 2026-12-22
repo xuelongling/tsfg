@@ -351,7 +351,8 @@ export function compileTsfgAotTarget(envInfo, targetId, tsFile, buildDir, id, en
   const isFastMath = targetId === "tsfg-aot-avx2-fastmath";
   const isAvx2 = targetId === "tsfg-aot-avx2" || isFastMath;
   const suffix = isFastMath ? "avx2-fastmath" : (isAvx2 ? "avx2" : "v2");
-  const exePath = path.join(buildDir, `${id}.${suffix}.aot`);
+  const exeExt = process.platform === "win32" ? ".exe" : "";
+  const exePath = path.join(buildDir, `${id}.${suffix}.aot${exeExt}`);
   const profile = isAvx2 ? "release-lto" : "release";
   const isa = isAvx2 ? "avx2" : "x86-64-v2";
   let srcToCompile = tsFile;

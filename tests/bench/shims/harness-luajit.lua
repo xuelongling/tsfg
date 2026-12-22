@@ -7,19 +7,34 @@ local ok_ffi, ffi = pcall(require, "ffi")
 
 local now_ns
 if ok_ffi then
-  ffi.cdef[[
-    typedef long time_t;
-    struct timespec {
-      time_t tv_sec;
-      long tv_nsec;
-    };
-    int clock_gettime(int clk_id, struct timespec *tp);
-  ]]
-  local ts = ffi.new("struct timespec")
-  local CLOCK_MONOTONIC = 1
-  now_ns = function()
-    ffi.C.clock_gettime(CLOCK_MONOTONIC, ts)
-    return tonumber(ts.tv_sec) * 1e9 + tonumber(ts.tv_nsec)
+  if ffi.os == "Windows" then
+    ffi.cdef[[
+      int QueryPerformanceCounter(int64_t *lpPerformanceCount);
+      int QueryPerformanceFrequency(int64_t *lpFrequency);
+    ]]
+    local qpc = ffi.new("int64_t[1]")
+    local qpf = ffi.new("int64_t[1]")
+    ffi.C.QueryPerformanceFrequency(qpf)
+    local scale = 1e9 / tonumber(qpf[0])
+    now_ns = function()
+      ffi.C.QueryPerformanceCounter(qpc)
+      return tonumber(qpc[0]) * scale
+    end
+  else
+    ffi.cdef[[
+      typedef long time_t;
+      struct timespec {
+        time_t tv_sec;
+        long tv_nsec;
+      };
+      int clock_gettime(int clk_id, struct timespec *tp);
+    ]]
+    local ts = ffi.new("struct timespec")
+    local CLOCK_MONOTONIC = 1
+    now_ns = function()
+      ffi.C.clock_gettime(CLOCK_MONOTONIC, ts)
+      return tonumber(ts.tv_sec) * 1e9 + tonumber(ts.tv_nsec)
+    end
   end
 else
   now_ns = function()
