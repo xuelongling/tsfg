@@ -13295,10 +13295,16 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
       while (v) {
         if (auto *ci = llvm::dyn_cast<llvm::CastInst>(v);
             ci && (llvm::isa<llvm::TruncInst>(ci) || llvm::isa<llvm::ZExtInst>(ci) || llvm::isa<llvm::SExtInst>(ci))) {
+          if (!ci->getType()->isIntegerTy() || !ci->getOperand(0)->getType()->isIntegerTy() ||
+              ci->getType()->getIntegerBitWidth() < 32 ||
+              ci->getOperand(0)->getType()->getIntegerBitWidth() < 32) {
+            break;
+          }
           v = ci->getOperand(0);
           continue;
         }
-        if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::And) {
+        if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+            bo && bo->getOpcode() == llvm::Instruction::And && bo->getType()->getIntegerBitWidth() <= 64) {
           if (auto *m = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); m && m->getZExtValue() == 0xFFFFFFFFULL) {
             v = bo->getOperand(0);
             continue;
@@ -13368,9 +13374,11 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
     }
     if (!nfSelfCalls.empty()) {
       for (unsigned pA = 1; pA < F.arg_size() && !hasInductiveTriPile; ++pA) {
-        if (static_cast<int>(pA) == boundedDepthArgIdx || !noFuelFn->getArg(pA)->getType()->isIntegerTy()) continue;
+        if (static_cast<int>(pA) == boundedDepthArgIdx || !noFuelFn->getArg(pA)->getType()->isIntegerTy() ||
+            noFuelFn->getArg(pA)->getType()->getIntegerBitWidth() < 32) continue;
         for (unsigned pB = pA + 1; pB < F.arg_size() && !hasInductiveTriPile; ++pB) {
-          if (static_cast<int>(pB) == boundedDepthArgIdx || !noFuelFn->getArg(pB)->getType()->isIntegerTy()) continue;
+          if (static_cast<int>(pB) == boundedDepthArgIdx || !noFuelFn->getArg(pB)->getType()->isIntegerTy() ||
+              noFuelFn->getArg(pB)->getType()->getIntegerBitWidth() < 32) continue;
           llvm::Argument *aA = noFuelFn->getArg(pA);
           llvm::Argument *aB = noFuelFn->getArg(pB);
           bool allOk = true;
@@ -14335,63 +14343,114 @@ void promoteFunctionFuelToSsaRegInFn(llvm::Function &F, llvm::FunctionAnalysisMa
   // 0B. Fuse Step 2B pointer-chasing loop fuel (`__tsfg_rt_fuel_loop_begin` -> `fuel.rem` ->
   // `fuel.exit.wb` / `fuel.exhaust.wb` `__tsfg_rt_fuel_loop_commit`) directly into `remAlloca`
   // so `awfy-richards` `appendPacket` and `awfy-list` `isShorterThan` skip `eng->fuel`/`trap` sync!
-  for (llvm::CallBase *cb : otherCalls) {
-    if (fusedBulkFuelCalls.contains(cb)) continue;
-    const llvm::Function *ce = cb->getCalledFunction();
-    if (!ce || ce->getName() != "__tsfg_rt_fuel_loop_begin" || cb->arg_size() != 1 || cb->getArgOperand(0) != eng) {
-      continue;
-    }
-    llvm::SmallVector<llvm::CallInst *, 4> commits;
-    llvm::SmallVector<llvm::Value *, 4> commitRemVals;
-    llvm::SmallPtrSet<llvm::BasicBlock *, 4> wbBlocks;
-    bool shapeOk = !cb->use_empty();
-    bool sawRemPhi = false;
-    for (llvm::User *u : cb->users()) {
-      if (auto *pn = llvm::dyn_cast<llvm::PHINode>(u)) {
-        if (!pn->getName().starts_with("fuel.rem")) { shapeOk = false; break; }
-        sawRemPhi = true;
+  {
+    llvm::SmallPtrSet<const llvm::CallBase *, 16> activeFuelSet;
+    for (llvm::CallInst *fc : activeFuelCalls) activeFuelSet.insert(fc);
+    std::unique_ptr<llvm::DominatorTree> s0bDt;
+    std::unique_ptr<llvm::LoopInfo> s0bLi;
+    for (llvm::CallBase *cb : otherCalls) {
+      if (fusedBulkFuelCalls.contains(cb)) continue;
+      const llvm::Function *ce = cb->getCalledFunction();
+      if (!ce || ce->getName() != "__tsfg_rt_fuel_loop_begin" || cb->arg_size() != 1 || cb->getArgOperand(0) != eng) {
         continue;
       }
-      auto *sub = llvm::dyn_cast<llvm::BinaryOperator>(u);
-      if (!sub || sub->getOpcode() != llvm::Instruction::Sub || sub->getOperand(0) != cb) {
-        shapeOk = false;
-        break;
-      }
-      llvm::Value *remV = sub->getOperand(1);
-      bool subOk = !sub->use_empty();
-      for (llvm::User *su : sub->users()) {
-        if (llvm::isa<llvm::ICmpInst>(su)) continue;
-        auto *ci = llvm::dyn_cast<llvm::CallInst>(su);
-        if (!ci || !ci->getCalledFunction() ||
-            ci->getCalledFunction()->getName() != "__tsfg_rt_fuel_loop_commit" ||
-            ci->arg_size() != 3 || ci->getArgOperand(0) != eng ||
-            ci->getArgOperand(1) != remV || ci->getArgOperand(2) != sub) {
-          subOk = false;
+      llvm::SmallVector<llvm::CallInst *, 4> commits;
+      llvm::SmallVector<llvm::Value *, 4> commitRemVals;
+      llvm::SmallPtrSet<llvm::BasicBlock *, 4> wbBlocks;
+      bool shapeOk = !cb->use_empty();
+      llvm::PHINode *remPhi = nullptr;
+      for (llvm::User *u : cb->users()) {
+        if (auto *pn = llvm::dyn_cast<llvm::PHINode>(u)) {
+          if (!pn->getName().starts_with("fuel.rem") || remPhi != nullptr) { shapeOk = false; break; }
+          remPhi = pn;
+          continue;
+        }
+        auto *sub = llvm::dyn_cast<llvm::BinaryOperator>(u);
+        if (!sub || sub->getOpcode() != llvm::Instruction::Sub || sub->getOperand(0) != cb) {
+          shapeOk = false;
           break;
         }
-        llvm::StringRef bn = ci->getParent()->getName();
-        if (!bn.starts_with("fuel.exit.wb") && !bn.starts_with("fuel.exhaust.wb")) {
-          subOk = false;
-          break;
+        llvm::Value *remV = sub->getOperand(1);
+        bool subOk = !sub->use_empty();
+        for (llvm::User *su : sub->users()) {
+          if (llvm::isa<llvm::ICmpInst>(su)) continue;
+          auto *ci = llvm::dyn_cast<llvm::CallInst>(su);
+          if (!ci || !ci->getCalledFunction() ||
+              ci->getCalledFunction()->getName() != "__tsfg_rt_fuel_loop_commit" ||
+              ci->arg_size() != 3 || ci->getArgOperand(0) != eng ||
+              ci->getArgOperand(1) != remV || ci->getArgOperand(2) != sub) {
+            subOk = false;
+            break;
+          }
+          llvm::StringRef bn = ci->getParent()->getName();
+          if (!bn.starts_with("fuel.exit.wb") && !bn.starts_with("fuel.exhaust.wb")) {
+            subOk = false;
+            break;
+          }
+          commits.push_back(ci);
+          commitRemVals.push_back(remV);
+          wbBlocks.insert(ci->getParent());
         }
-        commits.push_back(ci);
-        commitRemVals.push_back(remV);
-        wbBlocks.insert(ci->getParent());
+        if (!subOk) { shapeOk = false; break; }
       }
-      if (!subOk) { shapeOk = false; break; }
-    }
-    if (!shapeOk || !sawRemPhi || commits.empty()) continue;
-    llvm::IRBuilder<> lb(cb);
-    llvm::Value *regRem = lb.CreateLoad(i64Ty, remAlloca, "fn.fuel.loop.init");
-    cb->replaceAllUsesWith(regRem);
-    fusedBulkFuelCalls.insert(cb);
-    cb->eraseFromParent();
-    for (unsigned k = 0; k < commits.size(); ++k) {
-      llvm::CallInst *ci = commits[k];
-      llvm::IRBuilder<> sb(ci);
-      sb.CreateStore(commitRemVals[k], remAlloca);
-      fusedBulkFuelCalls.insert(ci);
-      ci->eraseFromParent();
+      if (!shapeOk || !remPhi || commits.empty()) continue;
+      if (!s0bDt) {
+        s0bDt = std::make_unique<llvm::DominatorTree>(F);
+        s0bLi = std::make_unique<llvm::LoopInfo>(*s0bDt);
+      }
+      llvm::Loop *L = s0bLi->getLoopFor(remPhi->getParent());
+      if (!L || L->getLoopPreheader() != cb->getParent()) continue;
+      bool loopSafe = true;
+      for (llvm::BasicBlock *lbb : L->blocks()) {
+        for (llvm::BasicBlock *succ : llvm::successors(lbb)) {
+          if (L->contains(succ)) continue;
+          if (!wbBlocks.contains(succ) && !succ->getName().starts_with("fuel.exhaust")) {
+            loopSafe = false;
+            break;
+          }
+        }
+        if (!loopSafe) break;
+        for (auto &I : *lbb) {
+          auto *lcb = llvm::dyn_cast<llvm::CallBase>(&I);
+          if (!lcb || lcb->isInlineAsm()) continue;
+          if (fusedBulkFuelCalls.contains(lcb)) continue;
+          if (activeFuelSet.contains(lcb)) { loopSafe = false; break; }
+          const llvm::Function *lce = lcb->getCalledFunction();
+          if (!lce) { loopSafe = false; break; }
+          if (lce->isIntrinsic()) continue;
+          llvm::StringRef lcn = lce->getName();
+          if (lcn == "tsfg_rt_set_trap" || lcn == "__tsfg_rt_fuel_loop_begin" ||
+              lcn == "__tsfg_rt_fuel_loop_commit" || !doesHelperNeverTouchFuel(lce)) {
+            loopSafe = false;
+            break;
+          }
+          if (!isGuaranteedZeroTrapLeaf(lce)) {
+            bool checksTrapInBB = false;
+            for (const llvm::Instruction *cur = lcb->getNextNode(); cur; cur = cur->getNextNode()) {
+              if (const auto *tcb = llvm::dyn_cast<llvm::CallBase>(cur);
+                  tcb && tcb->getCalledFunction() && tcb->getCalledFunction()->getName() == "tsfg_rt_get_trap") {
+                checksTrapInBB = true;
+                break;
+              }
+            }
+            if (!checksTrapInBB) { loopSafe = false; break; }
+          }
+        }
+        if (!loopSafe) break;
+      }
+      if (!loopSafe) continue;
+      llvm::IRBuilder<> lb(cb);
+      llvm::Value *regRem = lb.CreateLoad(i64Ty, remAlloca, "fn.fuel.loop.init");
+      cb->replaceAllUsesWith(regRem);
+      fusedBulkFuelCalls.insert(cb);
+      cb->eraseFromParent();
+      for (unsigned k = 0; k < commits.size(); ++k) {
+        llvm::CallInst *ci = commits[k];
+        llvm::IRBuilder<> sb(ci);
+        sb.CreateStore(commitRemVals[k], remAlloca);
+        fusedBulkFuelCalls.insert(ci);
+        ci->eraseFromParent();
+      }
     }
   }
 
