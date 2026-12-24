@@ -363,8 +363,6 @@ BoxedVal FnLowerer::lowerCastConvertExpr(const HirExpr *e) {
       mlir::cf::CondBranchOp::create(mb.b, loc(), bad, trapB, canonB);
       mb.b.setInsertionPointToStart(trapB);
       emitSetTrap(narrowTrap);
-      mlir::LLVM::StoreOp::create(mb.b, loc(), mb.canonF32(f), resSlot);
-      mlir::cf::BranchOp::create(mb.b, loc(), doneB);
       mb.b.setInsertionPointToStart(canonB);
       mlir::LLVM::StoreOp::create(mb.b, loc(), mb.canonF32(f), resSlot);
       mlir::cf::BranchOp::create(mb.b, loc(), doneB);
