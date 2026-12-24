@@ -15,7 +15,8 @@
 - **Wave 4 FULL (A+B+C+D)**: `a85c78253aa48878acf4daed9ea39ca3bf98744f` (`1,211/1,211` Zig tests, `22/22` 4-profile gates, **`aotTotal: 0`**, pushed to `origin/dev`)
 - **Wave 5a (A+B+C+D4c)**: `0cbe586cdc6d81101abed2e00498f8e70579c557` (`0.962 ms / 1.082x` despite `dead-tag` regression on `towers`/`permute`/`queens`; Macro dropped `1.26x -> 1.18x`, Game `0.94x`, CLBG `0.65x`, `list 0.299`, `cd 0.289`, `bounce 0.191`, `astar 7.313`, `fannkuch 26.135`; `22/22` 4-profile gates, `22/22` `Idio <= Orig`, `20/20` opt-goals `aotTotal: 0`)
 - **Wave 5b (B `dead-tag` fix)**: `ceee75368f4a0a43ba0ca9428878752a59322d65` (pushed to `origin/dev`; restores `.sfr`/`.nofuel`/`.rf` on `awfy-towers 27,711 B`, `awfy-permute 23,628 B`, `awfy-queens 23,836 B`)
-- **Current status**: `ceee7536` restores the 3 `dead-tag` `.rf`/`.nofuel`/`.sfr` regressions from `390b1e65`; Track D Wave 5a (`3ea7fe82`: `bounce 0.047 ms`, `spectral-norm 1.36 ms`) is awaiting verifier audit to push overall GeoMean below `1.00x` vs live C++20 `-O2`.
+- **Wave 5b FULL (`ceee7536` + Track D `61841afe`)**: `0e0d5b5dc3e6fd01c16d3d45bf85790548eb4dd7` (**SURPASSES live `clang++ 22.1.6 -O2`!** Best **`0.845 ms / 0.886 ms = 0.954x`**, even `tsfg-aot-avx2` alone **`0.877 ms = 0.990x`**, CLBG **`0.565x`**, Game **`0.914x`**, AWFY Micro **`1.035x`**, AWFY Macro **`1.181x`**; `9/22` wins/ties, `5/22` `> 1.35x`, `22/22` 4-profile gates, `22/22` `Idio <= Orig`, `20/20` opt-goals `aotTotal: 0`, Redlines 1–5 PASS)
+- **Current status**: **Target `< 1.00x` achieved at `0e0d5b5d` (`0.954x`, `12.4x` faster than Win64 baseline `10.502 ms`)**; pushing further (`<= 0.90x` and driving the last `5/22` `> 1.35x` down) with Track C `54be79d7`, Track A `15020458` (`awfy-cd 0.238 ms` / `gcDelta 1`), Track B `7dad22f3` (`awfy-richards 0.810 ms`), and Track D Wave 5b (`towers`, `queens`, `sieve`).
 
 ## Commit & Gate Log
 
@@ -32,7 +33,18 @@
 | Wave 4a (D+B) | `08d67fc8` | `f6f5d39e` + `20e0aa0d` (`X86_64_SysV`, `nullCmp`, `f32->i32`, binary CHA) | `1,205/1,205` | `0 / 45` | `1.088` | `0.891` | `1.22x` | Game `0.96x`, CLBG `0.90x`, `boids 0.95x`, `json 0.93x`, `richards 1.83x`, `list 1.98x`, `deltablue 1.54x` |
 | Wave 4 FULL (A+B+C+D) | `a85c7825` | + `033f6546` (C) + `d960a084` (A) | **`1,211/1,211`** | **`0 / 45`** | **`0.963`** | `0.891` | **`1.08x`** | **`22/22` `verify-all22-gates.mjs` PASS (`GATES_RC=0`), `22/22` `Idio <= Orig (+10%)` PASS**; CLBG `0.63x`, Game `0.96x`, `trees 0.16x`, `storage 0.20x`, `raycast 0.53x`, `mandelbrot 0.88x`, `json 0.92x`, `boids 0.93x`, `host-c-abi 1.00x`, `deltablue 1.20x`, `cd 1.43x` |
 | Wave 5a (A+B+C+D4c) | `0cbe586c` | `390b1e65` + `bfcf8137` + `536dfcb3` + `5cebe4d3` + `a157b00f` | inh. `1,211/1,211` | **`0 / 45`** | **`0.962`** | `0.888` | **`1.08x`** | `22/22` 4-profile gates PASS, `22/22` `Idio <= Orig (+10%)` PASS; Macro **`1.18x`**, Game **`0.94x`**, CLBG **`0.65x`**; `list 0.299`, `cd 0.289`, `bounce 0.191`, `astar 7.313`, `fannkuch 26.135`; caught `dead-tag` dropping `.sfr`/`.nofuel`/`.rf` on `towers`/`permute`/`queens` |
-| Wave 5b (B) | `ceee7536` | `867c7b5a` (`retOnlyAggs` leaf `statusMask`) | inh. `1,211/1,211` | pending batch | pending batch | — | — | Restored `.sfr`/`.nofuel`/`.rf` on `awfy-towers` (`21,083 -> 27,711 B`), `awfy-permute` (`21,614 -> 23,628 B`), `awfy-queens` (`22,094 -> 23,836 B`); 4/4 release gates PASS |
+| Wave 5b (B) | `ceee7536` | `867c7b5a` (`retOnlyAggs` leaf `statusMask`) | inh. `1,211/1,211` | `0 / 45` | incl. below | — | — | Restored `.sfr`/`.nofuel`/`.rf` on `awfy-towers` (`21,083 -> 27,711 B`), `awfy-permute` (`21,614 -> 23,628 B`), `awfy-queens` (`22,094 -> 23,836 B`); 4/4 release gates PASS |
+| **Wave 5b FULL (B+D5a)** | **`0e0d5b5d`** | `+ 61841afe` (D `bounce` 8-wide AVX2 + `spectral-norm` 0-fuel) | inh. `1,211/1,211` | **`0 / 45`** | **`0.845`** | **`0.886`** | **`0.954x`** | **`SURPASSES C++20 -O2`!** `avx2` alone **`0.990x`** (`0.877/0.886`); CLBG **`0.565x`**, Game **`0.914x`**, Micro **`1.035x`**, Macro **`1.181x`**; `9/22` wins/ties, `5/22` `> 1.35x`; `22/22` 4-profile gates, `22/22` `Idio <= Orig`, Redlines 1–5 PASS |
+
+## Wave 5b FULL Category GeoMeans (`0e0d5b5d`, Win64 Tier-6, CPU-0 Pinned)
+
+| Category | Orig AVX2 (ms) | Idio v2 (ms) | Idio AVX2 (ms) | Idio `@fast_math` (ms) | Idio Best (ms) | Live C++ O2 (ms) | Best / C++ |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Game (5) | `2.538` | `0.935` | `0.721` | `0.755` | `0.689` | `0.754` | **`0.914x`** |
+| CLBG (3) | `1.539` | `2.530` | `1.151` | `1.700` | `1.151` | `2.037` | **`0.565x`** |
+| AWFY Micro (9) | `1.315` | `0.943` | `0.665` | `0.713` | `0.626` | `0.605` | `1.035x` |
+| AWFY Macro (5) | `1.684` | `2.527` | `1.490` | `1.659` | `1.478` | `1.252` | `1.181x` |
+| **Overall (22)** | **`1.650`** | **`1.347`** | **`0.877`** | **`0.985`** | **`0.845`** | **`0.886`** | **`0.954x`** |
 
 ## Wave 4 FULL Category GeoMeans (`a85c7825`, Win64 Tier-6, CPU-0 Pinned)
 
