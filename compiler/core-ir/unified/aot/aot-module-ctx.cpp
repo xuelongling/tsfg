@@ -2140,6 +2140,26 @@ bool MlirModuleBuilder::resolveConfirmedFieldStaticTags(llvm::StringRef ownerTyp
   return true;
 }
 
+static mlir::ArrayAttr makeRootClassAliasScope(MlirModuleBuilder &mb, llvm::StringRef ownerType) {
+  if (mb.opts.aotProfile != AotProfile::ReleaseLto) return {};
+  std::string clean = stripNullish(ownerType.trim().str());
+  if (clean.empty() || isUnionType(clean)) return {};
+  const auto *td = mb.prog.findType(clean);
+  if (!td || td->kind != "class") return {};
+  const auto *rootTd = td;
+  for (int depth = 0; depth < 32 && !rootTd->baseClass.empty(); ++depth) {
+    const auto *parent = mb.prog.findType(rootTd->baseClass);
+    if (!parent || parent->kind != "class") return {};
+    rootTd = parent;
+  }
+  if (!rootTd->baseClass.empty() || rootTd->id.empty()) return {};
+  auto domId = mlir::StringAttr::get(&mb.ctx, "tsfg_cls_dom");
+  auto dom = mlir::LLVM::AliasScopeDomainAttr::get(&mb.ctx, domId, domId);
+  auto scopeId = mlir::StringAttr::get(&mb.ctx, "cls_" + rootTd->id);
+  auto scope = mlir::LLVM::AliasScopeAttr::get(&mb.ctx, scopeId, dom, scopeId);
+  return mlir::ArrayAttr::get(&mb.ctx, {scope});
+}
+
 void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
                                          llvm::StringRef ownerType, llvm::StringRef fieldName,
                                          llvm::StringRef valType, BoxedVal v) {
@@ -2175,6 +2195,12 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
     }
     auto isRef = mb.isGcPtrTag(v.tag);
     return mlir::arith::SelectOp::create(mb.b, loc(), isRef, mb.payToPtr(v.pay), mb.cNullPtr());
+  };
+  const mlir::ArrayAttr clsScope = makeRootClassAliasScope(mb, ownerType);
+  auto callVoidScoped = [&](llvm::StringRef sym, mlir::ValueRange args) {
+    auto op = mlir::LLVM::CallOp::create(mb.b, loc(), mlir::TypeRange{},
+                                         mlir::SymbolRefAttr::get(&mb.ctx, sym), args);
+    if (clsScope) op.setAliasScopesAttr(clsScope);
   };
   const bool useC8 = mb.isCompact8Type(ownerType);
   const bool useC16 = !useC8 && mb.isCompact16Type(ownerType);
@@ -2218,19 +2244,20 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
               llvm::ArrayRef<mlir::LLVM::GEPArg>{byteOff});
           auto st = mlir::LLVM::StoreOp::create(mb.b, loc(), v.pay, fp, /*alignment=*/8);
           st.setTbaaAttr(makeFieldTbaa(clC8, byteOff));
+          if (clsScope) st.setAliasScopesAttr(clsScope);
           mlir::cf::BranchOp::create(mb.b, loc(), doneB);
           mb.b.setInsertionPointToStart(doneB);
           return;
         }
-        mb.callVoid(setScSym, {objPtr, mb.cI32(sSlot), v.pay});
+        callVoidScoped(setScSym, {objPtr, mb.cI32(sSlot), v.pay});
         return;
       }
       int32_t eSlot = cl->fieldToEdgeSlot[static_cast<size_t>(fieldIndex)];
       if (eSlot >= 0) {
         auto child = getGcChildPtr();
         int32_t edgeByteOff = hdrBytes + 8 * static_cast<int32_t>(cl->numScalars) + 8 * eSlot;
-        mb.callVoid(setRefSym,
-                    {engArg, objPtr, mb.cI32(eSlot), mb.cI32(edgeByteOff), child});
+        callVoidScoped(setRefSym,
+                       {engArg, objPtr, mb.cI32(eSlot), mb.cI32(edgeByteOff), child});
         return;
       }
     }
@@ -2246,8 +2273,8 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
   const int32_t dirEdgeBase = dirC8 ? 16 : (useC16 ? 24 : 120);
   auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, v.tag);
   if (directFast) {
-    mb.callVoid(dirSetScSym, {objPtr, mb.cI32(1 + 2 * fieldIndex), t64});
-    mb.callVoid(dirSetScSym, {objPtr, mb.cI32(1 + 2 * fieldIndex + 1), v.pay});
+    callVoidScoped(dirSetScSym, {objPtr, mb.cI32(1 + 2 * fieldIndex), t64});
+    callVoidScoped(dirSetScSym, {objPtr, mb.cI32(1 + 2 * fieldIndex + 1), v.pay});
   } else {
     mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * fieldIndex), t64});
     mb.callVoid("tsfg_rt_obj_set_scalar", {objPtr, mb.cI32(1 + 2 * fieldIndex + 1), v.pay});
@@ -2259,8 +2286,8 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
   auto child = getGcChildPtr();
   if (directFast && exactTotalFields > 0) {
     int32_t edgeByteOff = dirEdgeBase + 16 * exactTotalFields + 8 * fieldIndex;
-    mb.callVoid(dirSetRefSym,
-                {engArg, objPtr, mb.cI32(fieldIndex), mb.cI32(edgeByteOff), child});
+    callVoidScoped(dirSetRefSym,
+                   {engArg, objPtr, mb.cI32(fieldIndex), mb.cI32(edgeByteOff), child});
   } else {
     mb.callVoid("tsfg_rt_obj_set_ref", {engArg, objPtr, mb.cI32(fieldIndex), child});
   }
@@ -2281,6 +2308,13 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
       }
     }
   }
+  const mlir::ArrayAttr clsScope = makeRootClassAliasScope(mb, ownerType);
+  auto callRetScoped = [&](llvm::StringRef sym, mlir::Type retTy, mlir::ValueRange args) -> mlir::Value {
+    auto op = mlir::LLVM::CallOp::create(mb.b, loc(), mlir::TypeRange{retTy},
+                                         mlir::SymbolRefAttr::get(&mb.ctx, sym), args);
+    if (clsScope) op.setAliasScopesAttr(clsScope);
+    return op.getResult();
+  };
   const bool useC8 = mb.isCompact8Type(ownerType);
   const bool useC16 = !useC8 && mb.isCompact16Type(ownerType);
   if (const auto *cl = mb.findCompactClassLayout(ownerType)) {
@@ -2326,13 +2360,14 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
               llvm::ArrayRef<mlir::LLVM::GEPArg>{byteOff});
           auto ld = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, fp, /*alignment=*/8);
           ld.setTbaaAttr(makeFieldTbaa(clC8, byteOff));
+          if (clsScope) ld.setAliasScopesAttr(clsScope);
           mlir::cf::BranchOp::create(mb.b, loc(), mergeB, mlir::ValueRange{ld});
           mb.b.setInsertionPointToStart(zeroB);
           mlir::cf::BranchOp::create(mb.b, loc(), mergeB, mlir::ValueRange{mb.cI64(0)});
           mb.b.setInsertionPointToStart(mergeB);
           pay = mergeB->getArgument(0);
         } else {
-          pay = mb.callRet(getScSym, mb.i64Ty, {objPtr, mb.cI32(sSlot)});
+          pay = callRetScoped(getScSym, mb.i64Ty, {objPtr, mb.cI32(sSlot)});
         }
         return {mb.cI16(cl->fieldFixedTag[static_cast<size_t>(fieldIndex)]), pay};
       }
@@ -2354,13 +2389,14 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
               llvm::ArrayRef<mlir::LLVM::GEPArg>{edgeByteOff});
           auto ld = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.ptrTy, fp, /*alignment=*/8);
           ld.setTbaaAttr(makeFieldTbaa(clC8, edgeByteOff));
+          if (clsScope) ld.setAliasScopesAttr(clsScope);
           mlir::cf::BranchOp::create(mb.b, loc(), mergeB, mlir::ValueRange{ld});
           mb.b.setInsertionPointToStart(nullB);
           mlir::cf::BranchOp::create(mb.b, loc(), mergeB, mlir::ValueRange{mb.cNullPtr()});
           mb.b.setInsertionPointToStart(mergeB);
           refPtr = mergeB->getArgument(0);
         } else {
-          refPtr = mb.callRet(getRefSym, mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
+          refPtr = callRetScoped(getRefSym, mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
         }
         auto pPay = mb.ptrToPay(refPtr);
         auto nonNull = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, pPay, mb.cI64(0));
@@ -2391,20 +2427,24 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
     auto loadEdge = [&]() -> mlir::Value {
       if (useDirect && exactTotalFields > 0) {
         int32_t edgeByteOff = dirEdgeBase + 16 * exactTotalFields + 8 * idx;
-        return mb.callRet(dirGetRefSym, mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
+        return callRetScoped(dirGetRefSym, mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
       }
       return mb.callRet("tsfg_rt_obj_get_ref", mb.ptrTy, {objPtr, mb.cI32(idx)});
+    };
+    auto loadScalar = [&](int32_t slot) -> mlir::Value {
+      return useDirect ? callRetScoped(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(slot)})
+                       : mb.callRet(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(slot)});
     };
     uint16_t staticFixedTag = 0;
     uint16_t staticNullishTag = TAG_UNDEF;
     const bool hasStaticTags = (idx == fieldIndex) &&
         mb.resolveConfirmedFieldStaticTags(ownerType, idx, fieldName, staticFixedTag, staticNullishTag);
     if (confirmedNonGc && idx == fieldIndex) {
-      auto pay = mb.callRet(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx + 1)});
+      auto pay = loadScalar(1 + 2 * idx + 1);
       if (hasStaticTags) {
         return {mb.cI16(staticFixedTag), pay};
       }
-      auto t64 = mb.callRet(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx)});
+      auto t64 = loadScalar(1 + 2 * idx);
       auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
       return {tag, pay};
     }
@@ -2416,12 +2456,12 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
         auto tag = mlir::arith::SelectOp::create(mb.b, loc(), nonNull, mb.cI16(staticFixedTag), mb.cI16(staticNullishTag));
         return {tag, pPay};
       }
-      auto t64 = mb.callRet(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx)});
+      auto t64 = loadScalar(1 + 2 * idx);
       auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
       return {tag, pPay};
     }
-    auto t64 = mb.callRet(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx)});
-    auto pay = mb.callRet(getScalarSym, mb.i64Ty, {objPtr, mb.cI32(1 + 2 * idx + 1)});
+    auto t64 = loadScalar(1 + 2 * idx);
+    auto pay = loadScalar(1 + 2 * idx + 1);
     auto tag = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i16Ty, t64);
     auto isRef = mb.isGcPtrTag(tag);
     auto refPtr = loadEdge();
