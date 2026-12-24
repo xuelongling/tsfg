@@ -1765,14 +1765,167 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
       llvm::ConstantInt *statusMask = llvm::ConstantInt::get(i64Ty, 0xFFFFFFFF00000000ULL);
       for (llvm::Function *f : eligible) {
         if (!retTagLive[f]) {
+          // Push `statusMask` onto producing `ConstantStruct` / `InsertValue(0)` leaves of
+          // `ret`-only `{i64, i64}` aggregates so LLVM doesn't leave a merged `and %ev0, -4294967296`
+          // right before `ret` (which hides constant ok-tags like `0` from `optimizeSelfRecursiveFuelInFn`
+          // and prevents `.rec.rf` emission on `awfy-queens`).
+          auto isLow32Zero = [](const llvm::Value *v) -> bool {
+            if (const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+              return (ci->getZExtValue() & 0xFFFFFFFFULL) == 0ULL;
+            }
+            if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+              if (bo->getOpcode() == llvm::Instruction::Shl) {
+                if (const auto *sh = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+                  return sh->getZExtValue() >= 32u;
+                }
+              }
+              if (bo->getOpcode() == llvm::Instruction::And) {
+                for (unsigned k = 0; k < 2; ++k) {
+                  if (const auto *m = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(k))) {
+                    if ((m->getZExtValue() & 0xFFFFFFFFULL) == 0ULL) return true;
+                  }
+                }
+              }
+            }
+            return false;
+          };
+          auto maskScalar0 = [&](llvm::Value *v, llvm::Instruction *insertPt) -> llvm::Value * {
+            if (isLow32Zero(v)) return v;
+            if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+              return llvm::ConstantInt::get(i64Ty, ci->getZExtValue() & 0xFFFFFFFF00000000ULL);
+            }
+            llvm::IRBuilder<> b(insertPt);
+            return b.CreateAnd(v, statusMask);
+          };
+          auto maskAggLeaf = [&](llvm::Value *v, llvm::Instruction *insertPt) -> llvm::Value * {
+            if (llvm::isa<llvm::ConstantAggregateZero>(v) || llvm::isa<llvm::UndefValue>(v)) return v;
+            if (auto *cs = llvm::dyn_cast<llvm::ConstantStruct>(v)) {
+              llvm::Constant *e0 = cs->getAggregateElement(0u);
+              llvm::Constant *e1 = cs->getAggregateElement(1u);
+              if (auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(e0)) {
+                uint64_t masked = c0->getZExtValue() & 0xFFFFFFFF00000000ULL;
+                if (masked == c0->getZExtValue()) return v;
+                return llvm::ConstantStruct::get(
+                    cs->getType(), {llvm::ConstantInt::get(i64Ty, masked), e1});
+              }
+              if (llvm::isa<llvm::UndefValue>(e0)) {
+                return llvm::ConstantStruct::get(cs->getType(), {zero64, e1});
+              }
+            }
+            llvm::IRBuilder<> b(insertPt);
+            llvm::Value *ev0 = b.CreateExtractValue(v, {0});
+            if (isLow32Zero(ev0)) return v;
+            return b.CreateInsertValue(v, b.CreateAnd(ev0, statusMask), {0});
+          };
+
+          llvm::SmallPtrSet<llvm::Instruction *, 32> retOnlyAggs;
+          llvm::SmallVector<llvm::Instruction *, 32> aggStack;
+          bool canPushAll = true;
           for (auto &bb : *f) {
             auto *ri = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator());
             if (!ri || !ri->getReturnValue()) continue;
-            llvm::IRBuilder<> b(ri);
-            llvm::Value *rv = ri->getReturnValue();
-            llvm::Value *ev0 = b.CreateExtractValue(rv, {0});
-            llvm::Value *masked0 = b.CreateAnd(ev0, statusMask);
-            ri->setOperand(0, b.CreateInsertValue(rv, masked0, {0}));
+            if (auto *ai = llvm::dyn_cast<llvm::Instruction>(ri->getReturnValue())) {
+              if ((llvm::isa<llvm::PHINode>(ai) || llvm::isa<llvm::SelectInst>(ai) ||
+                   llvm::isa<llvm::InsertValueInst>(ai)) &&
+                  retOnlyAggs.insert(ai).second) {
+                aggStack.push_back(ai);
+              }
+            }
+          }
+          while (!aggStack.empty() && canPushAll) {
+            llvm::Instruction *cur = aggStack.pop_back_val();
+            for (const llvm::User *u : cur->users()) {
+              if (llvm::isa<llvm::ReturnInst>(u)) continue;
+              auto *ui = llvm::dyn_cast<llvm::Instruction>(u);
+              if (!ui || !retOnlyAggs.count(ui)) {
+                canPushAll = false;
+                break;
+              }
+            }
+            if (!canPushAll) break;
+            auto enqueuePred = [&](llvm::Value *pv) {
+              auto *pi = llvm::dyn_cast<llvm::Instruction>(pv);
+              if (!pi) return;
+              if (llvm::isa<llvm::PHINode>(pi) || llvm::isa<llvm::SelectInst>(pi) ||
+                  llvm::isa<llvm::InsertValueInst>(pi)) {
+                if (retOnlyAggs.insert(pi).second) aggStack.push_back(pi);
+              }
+            };
+            if (auto *pn = llvm::dyn_cast<llvm::PHINode>(cur)) {
+              for (llvm::Value *iv : pn->incoming_values()) enqueuePred(iv);
+            } else if (auto *si = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+              enqueuePred(si->getTrueValue());
+              enqueuePred(si->getFalseValue());
+            } else if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(cur)) {
+              if (iv->getIndices().size() == 1 && iv->getIndices()[0] == 1) {
+                enqueuePred(iv->getAggregateOperand());
+              } else if (iv->getIndices().size() != 1 || iv->getIndices()[0] != 0) {
+                canPushAll = false;
+              }
+            }
+          }
+          // Re-verify all members only feed ret or other members (in case of late discovery).
+          if (canPushAll) {
+            for (llvm::Instruction *ai : retOnlyAggs) {
+              for (const llvm::User *u : ai->users()) {
+                if (llvm::isa<llvm::ReturnInst>(u)) continue;
+                auto *ui = llvm::dyn_cast<llvm::Instruction>(u);
+                if (!ui || !retOnlyAggs.count(ui)) {
+                  canPushAll = false;
+                  break;
+                }
+              }
+              if (!canPushAll) break;
+            }
+          }
+
+          if (canPushAll && !retOnlyAggs.empty()) {
+            for (llvm::Instruction *ai : retOnlyAggs) {
+              if (auto *pn = llvm::dyn_cast<llvm::PHINode>(ai)) {
+                for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
+                  llvm::Value *inV = pn->getIncomingValue(k);
+                  auto *inI = llvm::dyn_cast<llvm::Instruction>(inV);
+                  if (inI && retOnlyAggs.count(inI)) continue;
+                  llvm::Instruction *term = pn->getIncomingBlock(k)->getTerminator();
+                  if (auto *cs = llvm::dyn_cast<llvm::ConstantStruct>(inV)) {
+                    pn->setIncomingValue(k, maskAggLeaf(cs, term));
+                  } else if (!llvm::isa<llvm::ConstantAggregateZero>(inV) &&
+                             !llvm::isa<llvm::UndefValue>(inV)) {
+                    pn->setIncomingValue(k, maskAggLeaf(inV, term));
+                  }
+                }
+              } else if (auto *si = llvm::dyn_cast<llvm::SelectInst>(ai)) {
+                for (unsigned opIdx : {1u, 2u}) {
+                  llvm::Value *sv = si->getOperand(opIdx);
+                  auto *sI = llvm::dyn_cast<llvm::Instruction>(sv);
+                  if (sI && retOnlyAggs.count(sI)) continue;
+                  si->setOperand(opIdx, maskAggLeaf(sv, si));
+                }
+              } else if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(ai)) {
+                if (iv->getIndices().size() == 1 && iv->getIndices()[0] == 0) {
+                  iv->setOperand(1, maskScalar0(iv->getInsertedValueOperand(), iv));
+                } else if (iv->getIndices().size() == 1 && iv->getIndices()[0] == 1) {
+                  llvm::Value *agg = iv->getAggregateOperand();
+                  auto *aggI = llvm::dyn_cast<llvm::Instruction>(agg);
+                  if (!aggI || !retOnlyAggs.count(aggI)) {
+                    iv->setOperand(0, maskAggLeaf(agg, iv));
+                  }
+                }
+              }
+            }
+            for (auto &bb : *f) {
+              auto *ri = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator());
+              if (!ri || !ri->getReturnValue()) continue;
+              auto *rI = llvm::dyn_cast<llvm::Instruction>(ri->getReturnValue());
+              if (rI && retOnlyAggs.count(rI)) continue;
+              ri->setOperand(0, maskAggLeaf(ri->getReturnValue(), ri));
+            }
+          } else {
+            for (auto &bb : *f) {
+              auto *ri = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator());
+              if (!ri || !ri->getReturnValue()) continue;
+              ri->setOperand(0, maskAggLeaf(ri->getReturnValue(), ri));
+            }
           }
           dirtyFns.insert(f);
         }
