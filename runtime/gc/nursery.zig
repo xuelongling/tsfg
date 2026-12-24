@@ -1431,14 +1431,26 @@ pub const RegionArena = struct {
     pub fn rewind(self: *RegionArena, gc: *GenGc, saved_cur: ?[*]align(8) u8, saved_mark: ?[*]align(8) u8) GcError!void {
         gc.flushAotNurseryAccounting();
         if (saved_cur == null) {
-            while (self.active_chunks.items.len > 0) {
+            // Keep chunk 0 mounted when not in stress mode so repeated top-level loop iterations
+            // reuse the same bump pointer with zero C-ABI slow-path reallocations.
+            const keep_one = self.active_chunks.items.len >= 1 and !gc.gc_stress_mode and gc.max_heap_bytes > 0;
+            const keep_count: usize = if (keep_one) 1 else 0;
+            while (self.active_chunks.items.len > keep_count) {
                 const popped = self.active_chunks.pop().?;
                 const base = @intFromPtr(popped.buf.ptr);
                 pruneExtIdsInRange(gc, base, base + popped.buf.len);
                 self.recycleChunk(gc.allocator, popped);
             }
-            self.cur_ptr = null;
-            self.end_ptr = null;
+            if (keep_one) {
+                const ch0 = &self.active_chunks.items[0];
+                const base0 = @intFromPtr(ch0.buf.ptr);
+                pruneExtIdsInRange(gc, base0, base0 + ch0.buf.len);
+                ch0.used_bytes = 0;
+                self.cur_ptr = @alignCast(ch0.buf.ptr);
+            } else {
+                self.cur_ptr = null;
+                self.end_ptr = null;
+            }
             self.mark_ptr = saved_mark;
             self.prev_chunks_used = 0;
             self.flushAccounting(gc);
@@ -2045,9 +2057,11 @@ test "RegionArena bulk rewind, nested scopes, overflow chunks, Moving-GC edge up
     try gc.collectMajorFull();
     try std.testing.expectEqual(@as(u64, 4242), r0.getEdgesConst()[0].?.getScalarsConst()[0]);
 
-    // Rewind outer scope: live_bytes for region drops to 0, old child becomes unreachable and sweeps!
+    // Rewind outer scope: chunk 0 stays mounted at offset 0 for O(1) reuse, live_bytes drops to 0,
+    // and the old child becomes unreachable and sweeps!
     try gc.region.rewind(&gc, outer_mark.cur_ptr, outer_mark.mark_ptr);
-    try std.testing.expectEqual(@as(usize, 0), gc.region.active_chunks.items.len);
+    try std.testing.expectEqual(@as(usize, 1), gc.region.active_chunks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), gc.region.currentLiveBytes());
     try std.testing.expectEqual(@as(usize, 0), gc.region.synced_bytes);
     try gc.collectMajorFull();
     try std.testing.expectEqual(@as(usize, 0), gc.stats.live_bytes);
