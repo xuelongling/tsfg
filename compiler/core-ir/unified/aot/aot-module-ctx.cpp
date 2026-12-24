@@ -1038,7 +1038,7 @@ void MlirModuleBuilder::collectAllDescendants(const std::string &typeId, std::ve
 }
 
 bool MlirModuleBuilder::canUseUnboxedAbi(uint32_t idx) const {
-  if (isWasm32 || isWin64 || useSret) return false;
+  if (isWasm32) return false;
   if (opts.aotProfile == AotProfile::DevHotreload || opts.optLevel < 2) return false;
   if (!shouldEmitFn(idx) || idx >= prog.functions.size()) return false;
   const auto &hf = prog.functions[idx];
@@ -2156,12 +2156,12 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
   int32_t exactTotalFields = -1;
   const bool directFast = mb.useLinuxX64FastIntrinsics() &&
                           mb.isConfirmedValidFieldSlot(ownerType, fieldIndex, fieldName, exactTotalFields);
-  const bool dirC8 = useC8 && exactTotalFields > 0 && (1 + 2 * exactTotalFields) <= 15;
+  const bool dirC8 = useC8;
   const char *dirSetScSym = dirC8 ? "__tsfg_rt_obj_set_scalar_compact8"
-                                  : ((useC16 || useC8) ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct");
+                                  : (useC16 ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct");
   const char *dirSetRefSym = dirC8 ? "__tsfg_rt_obj_set_ref_compact8"
-                                   : ((useC16 || useC8) ? "__tsfg_rt_obj_set_ref_compact16" : "__tsfg_rt_obj_set_ref_direct");
-  const int32_t dirEdgeBase = dirC8 ? 16 : ((useC16 || useC8) ? 24 : 120);
+                                   : (useC16 ? "__tsfg_rt_obj_set_ref_compact16" : "__tsfg_rt_obj_set_ref_direct");
+  const int32_t dirEdgeBase = dirC8 ? 16 : (useC16 ? 24 : 120);
   auto t64 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i64Ty, v.tag);
   if (directFast) {
     mb.callVoid(dirSetScSym, {objPtr, mb.cI32(1 + 2 * fieldIndex), t64});
@@ -2236,12 +2236,12 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
   int32_t exactTotalFields = -1;
   const bool directFast = mb.useLinuxX64FastIntrinsics() && fieldIndex >= 0 &&
                           mb.isConfirmedValidFieldSlot(ownerType, fieldIndex, fieldName, exactTotalFields);
-  const bool dirC8 = useC8 && exactTotalFields > 0 && (1 + 2 * exactTotalFields) <= 15;
+  const bool dirC8 = useC8;
   const char *dirGetScSym = dirC8 ? "__tsfg_rt_obj_get_scalar_compact8"
-                                  : ((useC16 || useC8) ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct");
+                                  : (useC16 ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct");
   const char *dirGetRefSym = dirC8 ? "__tsfg_rt_obj_get_ref_compact8"
-                                   : ((useC16 || useC8) ? "__tsfg_rt_obj_get_ref_compact16" : "__tsfg_rt_obj_get_ref_direct");
-  const int32_t dirEdgeBase = dirC8 ? 16 : ((useC16 || useC8) ? 24 : 120);
+                                   : (useC16 ? "__tsfg_rt_obj_get_ref_compact16" : "__tsfg_rt_obj_get_ref_direct");
+  const int32_t dirEdgeBase = dirC8 ? 16 : (useC16 ? 24 : 120);
   auto loadAt = [&](int32_t idx) -> BoxedVal {
     const bool useDirect = directFast && (idx == fieldIndex);
     const char *getScalarSym = useDirect ? dirGetScSym : "tsfg_rt_obj_get_scalar";

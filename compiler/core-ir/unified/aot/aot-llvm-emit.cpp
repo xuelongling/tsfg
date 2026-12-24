@@ -187,7 +187,8 @@ void inlineCallsToWrapperBounded(llvm::Function *origDecl, llvm::Function *wrapp
 
 void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
                                           const char *targetCpu,
-                                          const char *defaultFeatures) {
+                                          const char *defaultFeatures,
+                                          bool isWin64) {
   llvm::LLVMContext &ctx = llvmMod.getContext();
   llvm::MDBuilder mdb(ctx);
   llvm::MDNode *hotWeights = mdb.createBranchWeights(2000, 1);
@@ -287,6 +288,167 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     agg = b.CreateInsertValue(agg, lo, {0});
     agg = b.CreateInsertValue(agg, hi, {1});
     return agg;
+  };
+  auto *voidTy = llvm::Type::getVoidTy(ctx);
+  auto sretAttr = llvm::Attribute::getWithStructRetType(ctx, tsfgValTy);
+  std::map<std::string, llvm::Function *> w64SlowMap;
+
+  auto getSlowSretCallee = [&](const char *name, llvm::ArrayRef<llvm::Type *> nonSretArgs) -> llvm::Function * {
+    if (!isWin64) {
+      return llvm::cast<llvm::Function>(
+          llvmMod.getOrInsertFunction(name, llvm::FunctionType::get(pairTy, nonSretArgs, false)).getCallee());
+    }
+    if (auto it = w64SlowMap.find(name); it != w64SlowMap.end()) return it->second;
+    llvm::SmallVector<llvm::Type *, 8> realArgs;
+    realArgs.push_back(ptrTy);
+    realArgs.append(nonSretArgs.begin(), nonSretArgs.end());
+    auto *realOrig = llvm::cast<llvm::Function>(
+        llvmMod.getOrInsertFunction(name, llvm::FunctionType::get(voidTy, realArgs, false)).getCallee());
+    realOrig->addParamAttr(0, sretAttr);
+    auto *slowFn = llvm::Function::Create(
+        llvm::FunctionType::get(pairTy, nonSretArgs, false),
+        llvm::GlobalValue::InternalLinkage, std::string("__tsfg_w64_slow_") + name, &llvmMod);
+    slowFn->addFnAttr("target-cpu", targetCpu);
+    slowFn->addFnAttr("target-features", defaultFeatures);
+    slowFn->addFnAttr("no-trapping-math", "true");
+    slowFn->addFnAttr("fp-contract", "off");
+    slowFn->addFnAttr(llvm::Attribute::NoUnwind);
+    slowFn->addFnAttr(llvm::Attribute::NoInline);
+    slowFn->addFnAttr(llvm::Attribute::Cold);
+    llvm::IRBuilder<> sb(llvm::BasicBlock::Create(ctx, "entry", slowFn));
+    auto *tmp = sb.CreateAlloca(tsfgValTy);
+    tmp->setAlignment(llvm::Align(8));
+    llvm::SmallVector<llvm::Value *, 8> callArgs;
+    callArgs.push_back(tmp);
+    for (unsigned i = 0; i < nonSretArgs.size(); ++i) callArgs.push_back(slowFn->getArg(i));
+    auto *rc = sb.CreateCall(realOrig, callArgs);
+    rc->addParamAttr(0, sretAttr);
+    auto *lo = sb.CreateAlignedLoad(i64Ty, tmp, llvm::Align(8));
+    auto *hi = sb.CreateAlignedLoad(i64Ty, gepByteOffset(sb, i8Ty, tmp, 8), llvm::Align(8));
+    sb.CreateRet(makePair(sb, pairTy, lo, hi));
+    w64SlowMap[name] = slowFn;
+    return slowFn;
+  };
+
+  auto bridgeSretOrig = [&](const char *name, llvm::ArrayRef<llvm::Type *> nonSretArgs,
+                            llvm::Function *&slowOut) -> llvm::Function * {
+    slowOut = nullptr;
+    auto *realOrig = llvmMod.getFunction(name);
+    if (!realOrig || !realOrig->isDeclaration() || realOrig->use_empty()) return nullptr;
+    if (!isWin64) {
+      if (realOrig->getReturnType() != pairTy || realOrig->arg_size() != nonSretArgs.size()) return nullptr;
+      slowOut = realOrig;
+      return realOrig;
+    }
+    if (!realOrig->getReturnType()->isVoidTy() || realOrig->arg_size() != nonSretArgs.size() + 1) return nullptr;
+    slowOut = getSlowSretCallee(name, nonSretArgs);
+    auto *pairOrig = llvm::Function::Create(
+        llvm::FunctionType::get(pairTy, nonSretArgs, false),
+        llvm::GlobalValue::InternalLinkage, std::string("__tsfg_w64_pair_") + name, &llvmMod);
+    llvm::SmallVector<llvm::CallBase *, 32> sites;
+    for (llvm::User *u : realOrig->users()) {
+      if (auto *cb = llvm::dyn_cast<llvm::CallBase>(u);
+          cb && cb->getCalledFunction() == realOrig && cb->getFunction() != slowOut) {
+        sites.push_back(cb);
+      }
+    }
+    for (llvm::CallBase *cb : sites) {
+      llvm::IRBuilder<> ib(cb);
+      llvm::SmallVector<llvm::Value *, 8> callArgs;
+      for (unsigned i = 1; i < cb->arg_size(); ++i) callArgs.push_back(cb->getArgOperand(i));
+      auto *res = ib.CreateCall(pairOrig, callArgs);
+      llvm::Value *outPtr = cb->getArgOperand(0);
+      ib.CreateAlignedStore(ib.CreateExtractValue(res, {0}), outPtr, llvm::Align(8));
+      ib.CreateAlignedStore(ib.CreateExtractValue(res, {1}), gepByteOffset(ib, i8Ty, outPtr, 8), llvm::Align(8));
+      cb->eraseFromParent();
+    }
+    return pairOrig;
+  };
+
+  auto getSlowValPtrCallee = [&](const char *name, llvm::Type *retTy,
+                                 llvm::ArrayRef<llvm::Type *> pairArgs, unsigned valArgIdx) -> llvm::Function * {
+    if (!isWin64) {
+      return llvm::cast<llvm::Function>(
+          llvmMod.getOrInsertFunction(name, llvm::FunctionType::get(retTy, pairArgs, false)).getCallee());
+    }
+    if (auto it = w64SlowMap.find(name); it != w64SlowMap.end()) return it->second;
+    llvm::SmallVector<llvm::Type *, 8> realArgs;
+    for (unsigned i = 0; i < valArgIdx; ++i) realArgs.push_back(pairArgs[i]);
+    realArgs.push_back(ptrTy);
+    auto *realOrig = llvm::cast<llvm::Function>(
+        llvmMod.getOrInsertFunction(name, llvm::FunctionType::get(retTy, realArgs, false)).getCallee());
+    auto *slowFn = llvm::Function::Create(
+        llvm::FunctionType::get(retTy, pairArgs, false),
+        llvm::GlobalValue::InternalLinkage, std::string("__tsfg_w64_slow_") + name, &llvmMod);
+    slowFn->addFnAttr("target-cpu", targetCpu);
+    slowFn->addFnAttr("target-features", defaultFeatures);
+    slowFn->addFnAttr("no-trapping-math", "true");
+    slowFn->addFnAttr("fp-contract", "off");
+    slowFn->addFnAttr(llvm::Attribute::NoUnwind);
+    slowFn->addFnAttr(llvm::Attribute::NoInline);
+    slowFn->addFnAttr(llvm::Attribute::Cold);
+    llvm::IRBuilder<> sb(llvm::BasicBlock::Create(ctx, "entry", slowFn));
+    auto *tmp = sb.CreateAlloca(tsfgValTy);
+    tmp->setAlignment(llvm::Align(8));
+    sb.CreateAlignedStore(slowFn->getArg(valArgIdx), tmp, llvm::Align(8));
+    sb.CreateAlignedStore(slowFn->getArg(valArgIdx + 1), gepByteOffset(sb, i8Ty, tmp, 8), llvm::Align(8));
+    llvm::SmallVector<llvm::Value *, 8> callArgs;
+    for (unsigned i = 0; i < valArgIdx; ++i) callArgs.push_back(slowFn->getArg(i));
+    callArgs.push_back(tmp);
+    auto *rc = sb.CreateCall(realOrig, callArgs);
+    if (retTy->isVoidTy()) sb.CreateRetVoid();
+    else sb.CreateRet(rc);
+    w64SlowMap[name] = slowFn;
+    return slowFn;
+  };
+
+  auto bridgeValPtrOrig = [&](const char *name, llvm::Type *retTy,
+                              llvm::ArrayRef<llvm::Type *> pairArgs, unsigned valArgIdx,
+                              llvm::Function *&slowOut) -> llvm::Function * {
+    slowOut = nullptr;
+    auto *realOrig = llvmMod.getFunction(name);
+    if (!realOrig || !realOrig->isDeclaration() || realOrig->use_empty()) return nullptr;
+    if (!isWin64) {
+      if (realOrig->getReturnType() != retTy || realOrig->arg_size() != pairArgs.size()) return nullptr;
+      slowOut = realOrig;
+      return realOrig;
+    }
+    if (realOrig->getReturnType() != retTy || realOrig->arg_size() != valArgIdx + 1) return nullptr;
+    slowOut = getSlowValPtrCallee(name, retTy, pairArgs, valArgIdx);
+    auto *pairOrig = llvm::Function::Create(
+        llvm::FunctionType::get(retTy, pairArgs, false),
+        llvm::GlobalValue::InternalLinkage, std::string("__tsfg_w64_pair_") + name, &llvmMod);
+    llvm::SmallVector<llvm::CallBase *, 32> sites;
+    for (llvm::User *u : realOrig->users()) {
+      if (auto *cb = llvm::dyn_cast<llvm::CallBase>(u);
+          cb && cb->getCalledFunction() == realOrig && cb->getFunction() != slowOut) {
+        sites.push_back(cb);
+      }
+    }
+    for (llvm::CallBase *cb : sites) {
+      llvm::IRBuilder<> ib(cb);
+      llvm::Value *valPtr = cb->getArgOperand(valArgIdx);
+      auto *lo = ib.CreateAlignedLoad(i64Ty, valPtr, llvm::Align(8));
+      auto *hi = ib.CreateAlignedLoad(i64Ty, gepByteOffset(ib, i8Ty, valPtr, 8), llvm::Align(8));
+      llvm::SmallVector<llvm::Value *, 8> callArgs;
+      for (unsigned i = 0; i < valArgIdx; ++i) callArgs.push_back(cb->getArgOperand(i));
+      callArgs.push_back(lo);
+      callArgs.push_back(hi);
+      auto *newCall = ib.CreateCall(pairOrig, callArgs);
+      if (!retTy->isVoidTy()) cb->replaceAllUsesWith(newCall);
+      cb->eraseFromParent();
+    }
+    return pairOrig;
+  };
+
+  auto finalizeBridgedOrig = [&](llvm::Function *pairOrig, llvm::Function *slowOut) {
+    if (!isWin64 || !pairOrig || pairOrig == slowOut) return;
+    llvm::SmallVector<llvm::CallBase *, 16> rem;
+    for (llvm::User *u : pairOrig->users()) {
+      if (auto *cb = llvm::dyn_cast<llvm::CallBase>(u)) rem.push_back(cb);
+    }
+    for (llvm::CallBase *cb : rem) cb->setCalledFunction(slowOut);
+    if (pairOrig->use_empty()) pairOrig->eraseFromParent();
   };
 
   // 0a. tsfg_rt_push_shadow_frame(ptr eng, ptr sf) -> void
@@ -1065,8 +1227,8 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
   };
 
   // 9. tsfg_rt_array_get(ptr eng, ptr arr, i32 idx) -> {i64, i64}
-  if (auto *orig = llvmMod.getFunction("tsfg_rt_array_get");
-      orig && orig->isDeclaration() && !orig->use_empty() && orig->getReturnType() == pairTy) {
+  if (llvm::Function *slowOut = nullptr;
+      llvm::Function *orig = bridgeSretOrig("tsfg_rt_array_get", {ptrTy, ptrTy, i32Ty}, slowOut)) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_array_get", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -1093,13 +1255,14 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     emitArrayReadFromVerified(w, fastB, arr, idx64, slowB);
 
     b.SetInsertPoint(slowB);
-    { auto *sc = b.CreateCall(orig, {eng, arr, idx32}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); b.CreateRet(sc); }
+    { auto *sc = b.CreateCall(slowOut, {eng, arr, idx32}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); b.CreateRet(sc); }
     inlineAllCallsToWrapper(orig, w);
+    finalizeBridgedOrig(orig, slowOut);
   }
 
   // 9b. tsfg_rt_span_get_unchecked(ptr eng, ptr sp, i32 idx) -> {i64, i64}
-  if (auto *orig = llvmMod.getFunction("tsfg_rt_span_get_unchecked");
-      orig && orig->isDeclaration() && !orig->use_empty() && orig->getReturnType() == pairTy) {
+  if (llvm::Function *slowOut = nullptr;
+      llvm::Function *orig = bridgeSretOrig("tsfg_rt_span_get_unchecked", {ptrTy, ptrTy, i32Ty}, slowOut)) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_span_get_unchk", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -1121,8 +1284,9 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpNE(arr, llvm::ConstantPointerNull::get(ptrTy)), fastB, slowB, hotWeights);
     emitArrayReadFromVerified(w, fastB, arr, effIdx64, slowB);
     b.SetInsertPoint(slowB);
-    { auto *sc = b.CreateCall(orig, {eng, sp, idx32}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); b.CreateRet(sc); }
+    { auto *sc = b.CreateCall(slowOut, {eng, sp, idx32}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); b.CreateRet(sc); }
     inlineAllCallsToWrapper(orig, w);
+    finalizeBridgedOrig(orig, slowOut);
   }
 
   // Helper builder to emit packed/boxed scalar AND managed-ref array element write into verified (eng, arr, idx64)
@@ -1363,8 +1527,8 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
   };
 
   // 10. tsfg_rt_array_set(ptr eng, ptr arr, i32 idx, i64 lo, i64 hi) -> void
-  if (auto *orig = llvmMod.getFunction("tsfg_rt_array_set");
-      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 5) {
+  if (llvm::Function *slowOut = nullptr;
+      llvm::Function *orig = bridgeValPtrOrig("tsfg_rt_array_set", voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty}, 3, slowOut)) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_array_set", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -1393,15 +1557,16 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     emitArrayWriteFromVerified(w, fastB, eng, arr, idx64, lo, hi, slowB);
 
     b.SetInsertPoint(slowB);
-    { auto *sc = b.CreateCall(orig, {eng, arr, idx32, lo, hi}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); }
+    { auto *sc = b.CreateCall(slowOut, {eng, arr, idx32, lo, hi}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); }
     b.CreateRetVoid();
     inlineAllCallsToWrapper(orig, w);
+    finalizeBridgedOrig(orig, slowOut);
   }
 
 
   // 10a2. tsfg_rt_array_push(ptr eng, ptr arr, i64 lo, i64 hi) -> i32
-  if (auto *orig = llvmMod.getFunction("tsfg_rt_array_push");
-      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 4) {
+  if (llvm::Function *slowOut = nullptr;
+      llvm::Function *orig = bridgeValPtrOrig("tsfg_rt_array_push", i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty}, 2, slowOut)) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_array_push", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -1592,17 +1757,18 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
 
     b.SetInsertPoint(slowB);
     {
-      auto *sc = b.CreateCall(orig, {eng, arr, lo, hi});
+      auto *sc = b.CreateCall(slowOut, {eng, arr, lo, hi});
       sc->addFnAttr(llvm::Attribute::NoInline);
       sc->addFnAttr(llvm::Attribute::Cold);
       b.CreateRet(sc);
     }
     inlineAllCallsToWrapper(orig, w);
+    finalizeBridgedOrig(orig, slowOut);
   }
 
   // 10a3. tsfg_rt_array_pop(ptr eng, ptr arr) -> {i64, i64}
-  if (auto *orig = llvmMod.getFunction("tsfg_rt_array_pop");
-      orig && orig->isDeclaration() && !orig->use_empty() && orig->getReturnType() == pairTy) {
+  if (llvm::Function *slowOut = nullptr;
+      llvm::Function *orig = bridgeSretOrig("tsfg_rt_array_pop", {ptrTy, ptrTy}, slowOut)) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_array_pop", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -1728,17 +1894,18 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
 
     b.SetInsertPoint(slowB);
     {
-      auto *sc = b.CreateCall(orig, {eng, arr});
+      auto *sc = b.CreateCall(slowOut, {eng, arr});
       sc->addFnAttr(llvm::Attribute::NoInline);
       sc->addFnAttr(llvm::Attribute::Cold);
       b.CreateRet(sc);
     }
     inlineAllCallsToWrapper(orig, w);
+    finalizeBridgedOrig(orig, slowOut);
   }
 
   // 10b. tsfg_rt_span_set_unchecked(ptr eng, ptr sp, i32 idx, i64 lo, i64 hi) -> void
-  if (auto *orig = llvmMod.getFunction("tsfg_rt_span_set_unchecked");
-      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 5) {
+  if (llvm::Function *slowOut = nullptr;
+      llvm::Function *orig = bridgeValPtrOrig("tsfg_rt_span_set_unchecked", voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty}, 3, slowOut)) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_span_set_unchk", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -1762,9 +1929,10 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateCondBr(b.CreateICmpNE(arr, llvm::ConstantPointerNull::get(ptrTy)), fastB, slowB, hotWeights);
     emitArrayWriteFromVerified(w, fastB, eng, arr, effIdx64, lo, hi, slowB);
     b.SetInsertPoint(slowB);
-    { auto *sc = b.CreateCall(orig, {eng, sp, idx32, lo, hi}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); }
+    { auto *sc = b.CreateCall(slowOut, {eng, sp, idx32, lo, hi}); sc->addFnAttr(llvm::Attribute::NoInline); sc->addFnAttr(llvm::Attribute::Cold); }
     b.CreateRetVoid();
     inlineAllCallsToWrapper(orig, w);
+    finalizeBridgedOrig(orig, slowOut);
   }
 
   // 11. tsfg_rt_scratch_span_len_h(ptr eng, i64 span_h) -> i32
@@ -2053,8 +2221,6 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateRetVoid();
     inlineAllCallsToWrapper(orig, w);
   }
-
-  auto *voidTy = llvm::Type::getVoidTy(ctx);
 
   // 14. tsfg_rt_span_len(ptr eng, ptr sp) -> i32
   if (auto *orig = llvmMod.getFunction("tsfg_rt_span_len");
@@ -3482,8 +3648,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
   // 18a. __tsfg_rt_packed_arr_get(ptr eng, ptr arr, i32 idx32, i32 expectedKind) -> {i64, i64}
   if (auto *orig = llvmMod.getFunction("__tsfg_rt_packed_arr_get");
       orig && orig->isDeclaration() && !orig->use_empty() && orig->getReturnType() == pairTy) {
-    auto arrGetSlow = llvmMod.getOrInsertFunction(
-        "tsfg_rt_array_get", llvm::FunctionType::get(pairTy, {ptrTy, ptrTy, i32Ty}, false));
+    auto *arrGetSlow = getSlowSretCallee("tsfg_rt_array_get", {ptrTy, ptrTy, i32Ty});
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_packed_arr_get", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -3567,8 +3732,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
   // 18b. __tsfg_rt_packed_arr_set(ptr eng, ptr arr, i32 idx32, i32 expectedKind, i64 lo, i64 hi) -> void
   if (auto *orig = llvmMod.getFunction("__tsfg_rt_packed_arr_set");
       orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 6) {
-    auto arrSetSlow = llvmMod.getOrInsertFunction(
-        "tsfg_rt_array_set", llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty}, false));
+    auto *arrSetSlow = getSlowValPtrCallee("tsfg_rt_array_set", voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty}, 3);
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_packed_arr_set", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -3735,8 +3899,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
   // 18c. __tsfg_rt_packed_arr_push(ptr eng, ptr arr, i32 expectedKind, i64 lo, i64 hi) -> i32
   if (auto *orig = llvmMod.getFunction("__tsfg_rt_packed_arr_push");
       orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 5) {
-    auto arrPushSlow = llvmMod.getOrInsertFunction(
-        "tsfg_rt_array_push", llvm::FunctionType::get(i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty}, false));
+    auto *arrPushSlow = getSlowValPtrCallee("tsfg_rt_array_push", i32Ty, {ptrTy, ptrTy, i64Ty, i64Ty}, 2);
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_packed_arr_push", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -3876,8 +4039,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
   // 18d. __tsfg_rt_packed_arr_pop(ptr eng, ptr arr, i32 expectedKind) -> {i64, i64}
   if (auto *orig = llvmMod.getFunction("__tsfg_rt_packed_arr_pop");
       orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 3 && orig->getReturnType() == pairTy) {
-    auto arrPopSlow = llvmMod.getOrInsertFunction(
-        "tsfg_rt_array_pop", llvm::FunctionType::get(pairTy, {ptrTy, ptrTy}, false));
+    auto *arrPopSlow = getSlowSretCallee("tsfg_rt_array_pop", {ptrTy, ptrTy});
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_packed_arr_pop", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -4869,9 +5031,8 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
   }
 
   // 21a. tsfg_rt_map_get_i32(ptr eng, ptr map, i32 key) -> {i64, i64}
-  if (auto *orig = llvmMod.getFunction("tsfg_rt_map_get_i32");
-      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 3 &&
-      orig->getReturnType() == pairTy) {
+  if (llvm::Function *slowOut = nullptr;
+      llvm::Function *orig = bridgeSretOrig("tsfg_rt_map_get_i32", {ptrTy, ptrTy, i32Ty}, slowOut)) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_map_get_i32", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -4940,8 +5101,9 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateRet(makePair(b, pairTy, b.getInt64(0), b.getInt64(0)));
 
     b.SetInsertPoint(slowB);
-    b.CreateRet(b.CreateCall(orig, {eng, m, k32}));
+    b.CreateRet(b.CreateCall(slowOut, {eng, m, k32}));
     inlineAllCallsToWrapper(orig, w);
+    finalizeBridgedOrig(orig, slowOut);
   }
 
   // 21b. tsfg_rt_set_has_i32(ptr eng, ptr set, i32 val) -> i32
@@ -5020,9 +5182,8 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
   };
 
   // 21c. tsfg_rt_map_get_ref(ptr eng, ptr map, i32 ktag, ptr kobj) -> {i64, i64}
-  if (auto *orig = llvmMod.getFunction("tsfg_rt_map_get_ref");
-      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 4 &&
-      orig->getReturnType() == pairTy) {
+  if (llvm::Function *slowOut = nullptr;
+      llvm::Function *orig = bridgeSretOrig("tsfg_rt_map_get_ref", {ptrTy, ptrTy, i32Ty, ptrTy}, slowOut)) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_map_get_ref", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -5107,8 +5268,9 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateRet(makePair(b, pairTy, b.getInt64(0), b.getInt64(0)));
 
     b.SetInsertPoint(slowB);
-    b.CreateRet(b.CreateCall(orig, {eng, m, kTag32, kObj}));
+    b.CreateRet(b.CreateCall(slowOut, {eng, m, kTag32, kObj}));
     inlineAllCallsToWrapper(orig, w);
+    finalizeBridgedOrig(orig, slowOut);
   }
 
   // 21d. tsfg_rt_set_has_ref(ptr eng, ptr set, i32 vtag, ptr vobj) -> i32
@@ -5444,8 +5606,8 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
   };
 
   // 21g. tsfg_rt_map_set_ref(ptr eng, ptr map, i32 ktag, ptr kobj, i64 vlo, i64 vhi) -> void (T6-5!)
-  if (auto *orig = llvmMod.getFunction("tsfg_rt_map_set_ref");
-      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 6) {
+  if (llvm::Function *slowOut = nullptr;
+      llvm::Function *orig = bridgeValPtrOrig("tsfg_rt_map_set_ref", voidTy, {ptrTy, ptrTy, i32Ty, ptrTy, i64Ty, i64Ty}, 4, slowOut)) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_map_set_ref", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -5488,11 +5650,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
                                                     b.CreateICmpUGT(bcount, b.getInt64(0)))),
                    probeB, slowB, hotWeights);
 
-    auto *probeValChkB = llvm::BasicBlock::Create(ctx, "probe.vchk", w);
     auto *probeHashB = llvm::BasicBlock::Create(ctx, "probe.h", w);
     b.SetInsertPoint(probeB);
     auto *targetId = emitReadExistingStableId(b, kObj);
     if (useC8) {
+      auto *probeValChkB = llvm::BasicBlock::Create(ctx, "probe.vchk", w);
       b.CreateCondBr(b.CreateICmpNE(targetId, b.getInt64(0)), probeValChkB, slowB, hotWeights);
       b.SetInsertPoint(probeValChkB);
       auto *vIsMng = emitIsManagedTag16(b, b.CreateTrunc(vlo, i16Ty));
@@ -5560,16 +5722,17 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
 
     b.SetInsertPoint(slowB);
     {
-      auto *sc = b.CreateCall(orig, {eng, m, kTag32, kObj, vlo, vhi});
+      auto *sc = b.CreateCall(slowOut, {eng, m, kTag32, kObj, vlo, vhi});
       sc->addFnAttr(llvm::Attribute::NoInline);
     }
     b.CreateRetVoid();
     inlineCallsToWrapperBounded(orig, w, 350);
+    finalizeBridgedOrig(orig, slowOut);
   }
 
   // 21h. tsfg_rt_map_set_i32(ptr eng, ptr map, i32 key, i64 vlo, i64 vhi) -> void (T6-5!)
-  if (auto *orig = llvmMod.getFunction("tsfg_rt_map_set_i32");
-      orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 5) {
+  if (llvm::Function *slowOut = nullptr;
+      llvm::Function *orig = bridgeValPtrOrig("tsfg_rt_map_set_i32", voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty}, 3, slowOut)) {
     auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                      "__tsfg_inl_map_set_i32", &llvmMod);
     stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -5677,18 +5840,18 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
 
     b.SetInsertPoint(slowB);
     {
-      auto *sc = b.CreateCall(orig, {eng, m, k32, vlo, vhi});
+      auto *sc = b.CreateCall(slowOut, {eng, m, k32, vlo, vhi});
       sc->addFnAttr(llvm::Attribute::NoInline);
     }
     b.CreateRetVoid();
     inlineCallsToWrapperBounded(orig, w, 350);
+    finalizeBridgedOrig(orig, slowOut);
   }
 
   // 21i. tsfg_rt_global_get(ptr eng, i32 slot) -> {i64, i64} (R15 Block-0 ReleaseLto inline fast path!)
   if (fastBlk0Globals) {
-    if (auto *orig = llvmMod.getFunction("tsfg_rt_global_get");
-        orig && orig->isDeclaration() && !orig->use_empty() && orig->arg_size() == 2 &&
-        orig->getReturnType() == pairTy) {
+    if (llvm::Function *slowOut = nullptr;
+        llvm::Function *orig = bridgeSretOrig("tsfg_rt_global_get", {ptrTy, i32Ty}, slowOut)) {
       auto *w = llvm::Function::Create(orig->getFunctionType(), llvm::GlobalValue::InternalLinkage,
                                        "__tsfg_inl_global_get", &llvmMod);
       stampFastInlineHelperAttrs(w, targetCpu, defaultFeatures);
@@ -5725,11 +5888,12 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       b.CreateRet(makePair(b, pairTy, b.CreateZExt(tag16, i64Ty), pay64));
 
       b.SetInsertPoint(slowB);
-      auto *sc = b.CreateCall(orig, {eng, slot32});
+      auto *sc = b.CreateCall(slowOut, {eng, slot32});
       sc->addFnAttr(llvm::Attribute::NoInline);
       sc->addFnAttr(llvm::Attribute::Cold);
       b.CreateRet(sc);
       inlineAllCallsToWrapper(orig, w);
+      finalizeBridgedOrig(orig, slowOut);
     }
   }
 
@@ -5751,6 +5915,7 @@ void emitFastI32ExportTrampolines(const HirProgram &prog,
                                   const std::function<bool(uint32_t)> &shouldEmitFn,
                                   const std::function<bool(uint32_t)> &isVmTierFn,
                                   llvm::Module &llvmMod,
+                                  bool isWin64,
                                   const char *targetCpu,
                                   const char *defaultFeatures) {
   llvm::LLVMContext &ctx = llvmMod.getContext();
@@ -5783,7 +5948,11 @@ void emitFastI32ExportTrampolines(const HirProgram &prog,
     if (llvmMod.getFunction(fastSym)) continue;
 
     auto *fastFn = llvm::Function::Create(fastI32FnTy, llvm::GlobalValue::ExternalLinkage, fastSym, &llvmMod);
-    fastFn->setVisibility(llvm::GlobalValue::DefaultVisibility);
+    if (isWin64) {
+      fastFn->setDLLStorageClass(llvm::GlobalValue::DLLExportStorageClass);
+    } else {
+      fastFn->setVisibility(llvm::GlobalValue::DefaultVisibility);
+    }
     fastFn->setAlignment(llvm::Align(32));
     fastFn->addFnAttr("target-cpu", targetCpu);
     fastFn->addFnAttr("target-features", defaultFeatures);
@@ -6632,13 +6801,13 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     }
   }
 
-  if (!isStaticMod && !isWasm32 && !isWin64 && opts.optLevel >= 2 &&
+  if (!isStaticMod && !isWasm32 && opts.optLevel >= 2 &&
       opts.aotProfile != AotProfile::DevHotreload) {
     emitFastI32ExportTrampolines(
         prog, fnSymById, patchRedirectPlan,
         [this](uint32_t idx) { return shouldEmitFn(idx); },
         [this](uint32_t idx) { return isVmTierFn(idx); },
-        *llvmMod, targetCpu, defaultFeatures);
+        *llvmMod, isWin64, targetCpu, defaultFeatures);
   }
 
   if (opts.aotProfile == AotProfile::ReleaseLto) {
@@ -6665,10 +6834,11 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
     optimizePreInlineRuntimeCalls(*llvmMod, opts.aotProfile == AotProfile::ReleaseLto);
   }
   std::function<void(llvm::Module &)> postInlineExpandFn;
-  if (!isWasm32 && !isAArch64 && !isWin64 && !isMachO &&
+  if (!isWasm32 && !isAArch64 && !isMachO &&
       opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload) {
-    postInlineExpandFn = [targetCpu, defaultFeatures](llvm::Module &m) {
-      expandLinuxX64InlineRuntimeFastPaths(m, targetCpu, defaultFeatures);
+    bool win64Flag = isWin64;
+    postInlineExpandFn = [targetCpu, defaultFeatures, win64Flag](llvm::Module &m) {
+      expandLinuxX64InlineRuntimeFastPaths(m, targetCpu, defaultFeatures, win64Flag);
     };
   }
   if (!runStrictLoopSimdOptPipeline(*llvmMod, tm.get(), opts, loopReport, error, std::move(postInlineExpandFn))) {

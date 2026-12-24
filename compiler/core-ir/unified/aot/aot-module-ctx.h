@@ -155,7 +155,7 @@ struct MlirModuleBuilder {
     return (idx < noGcTriggerMask.size() && noGcTriggerMask[idx]) || isPureScalarNoGcFn(idx);
   }
   bool useLinuxX64FastIntrinsics() const {
-    return !isWasm32 && !isAArch64 && !isWin64 && !isMachO && !useSret &&
+    return !isWasm32 && !isAArch64 && !isMachO &&
            opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload;
   }
   bool canUseUnboxedAbi(uint32_t idx) const;

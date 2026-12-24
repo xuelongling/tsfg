@@ -7710,10 +7710,66 @@ void hoistInvariantSelfRecFieldPackedArraysInFn(llvm::Function &F, bool useFastA
   lenPhi->addIncoming(selLen, chkArrB);
 
   const uint64_t outTag64 = (targetPk == 6) ? 3ULL : 11ULL;
-  auto arrGetSlow = M->getOrInsertFunction("tsfg_rt_array_get",
-                                           llvm::FunctionType::get(pairTy, {ptrTy, ptrTy, i32Ty}, false));
-  auto arrSetSlow = M->getOrInsertFunction("tsfg_rt_array_set",
-                                           llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty}, false));
+  const bool isWin64Mod = M->getTargetTriple().isOSWindows();
+  llvm::FunctionCallee arrGetSlow;
+  llvm::FunctionCallee arrSetSlow;
+  if (isWin64Mod) {
+    auto *tsfgValTy = llvm::StructType::get(ctx, {i16Ty, i16Ty, i32Ty, i64Ty}, false);
+    auto sretAttr = llvm::Attribute::getWithStructRetType(ctx, tsfgValTy);
+    auto realGet = M->getOrInsertFunction(
+        "tsfg_rt_array_get", llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy, i32Ty}, false));
+    if (auto *rf = llvm::dyn_cast<llvm::Function>(realGet.getCallee())) rf->addParamAttr(0, sretAttr);
+    auto *wGet = M->getFunction("__tsfg_w64_slow_tsfg_rt_array_get");
+    if (!wGet) {
+      wGet = llvm::Function::Create(llvm::FunctionType::get(pairTy, {ptrTy, ptrTy, i32Ty}, false),
+                                    llvm::GlobalValue::InternalLinkage,
+                                    "__tsfg_w64_slow_tsfg_rt_array_get", M);
+      wGet->addFnAttr("no-trapping-math", "true");
+      wGet->addFnAttr("fp-contract", "off");
+      wGet->addFnAttr(llvm::Attribute::NoInline);
+      wGet->addFnAttr(llvm::Attribute::Cold);
+      wGet->addFnAttr(llvm::Attribute::NoUnwind);
+      llvm::IRBuilder<> wb(llvm::BasicBlock::Create(ctx, "entry", wGet));
+      auto *tmp = wb.CreateAlloca(tsfgValTy);
+      tmp->setAlignment(llvm::Align(8));
+      auto *rc = wb.CreateCall(realGet, {tmp, wGet->getArg(0), wGet->getArg(1), wGet->getArg(2)});
+      rc->addParamAttr(0, sretAttr);
+      auto *lo = wb.CreateLoad(i64Ty, tmp);
+      auto *hi = wb.CreateLoad(i64Ty, wb.CreateInBoundsGEP(i8Ty, tmp, wb.getInt64(8)));
+      llvm::Value *agg = llvm::PoisonValue::get(pairTy);
+      agg = wb.CreateInsertValue(agg, lo, {0});
+      agg = wb.CreateInsertValue(agg, hi, {1});
+      wb.CreateRet(agg);
+    }
+    arrGetSlow = wGet;
+
+    auto realSet = M->getOrInsertFunction(
+        "tsfg_rt_array_set", llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i32Ty, ptrTy}, false));
+    auto *wSet = M->getFunction("__tsfg_w64_slow_tsfg_rt_array_set");
+    if (!wSet) {
+      wSet = llvm::Function::Create(
+          llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty}, false),
+          llvm::GlobalValue::InternalLinkage, "__tsfg_w64_slow_tsfg_rt_array_set", M);
+      wSet->addFnAttr("no-trapping-math", "true");
+      wSet->addFnAttr("fp-contract", "off");
+      wSet->addFnAttr(llvm::Attribute::NoInline);
+      wSet->addFnAttr(llvm::Attribute::Cold);
+      wSet->addFnAttr(llvm::Attribute::NoUnwind);
+      llvm::IRBuilder<> wb(llvm::BasicBlock::Create(ctx, "entry", wSet));
+      auto *tmp = wb.CreateAlloca(tsfgValTy);
+      tmp->setAlignment(llvm::Align(8));
+      wb.CreateStore(wSet->getArg(3), tmp);
+      wb.CreateStore(wSet->getArg(4), wb.CreateInBoundsGEP(i8Ty, tmp, wb.getInt64(8)));
+      wb.CreateCall(realSet, {wSet->getArg(0), wSet->getArg(1), wSet->getArg(2), tmp});
+      wb.CreateRetVoid();
+    }
+    arrSetSlow = wSet;
+  } else {
+    arrGetSlow = M->getOrInsertFunction("tsfg_rt_array_get",
+                                        llvm::FunctionType::get(pairTy, {ptrTy, ptrTy, i32Ty}, false));
+    arrSetSlow = M->getOrInsertFunction("tsfg_rt_array_set",
+                                        llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty}, false));
+  }
 
   llvm::Function *origRefGetFn = refGets.front()->getCalledFunction();
   for (llvm::CallInst *gc : arrGets) {
