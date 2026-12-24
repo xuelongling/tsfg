@@ -1559,6 +1559,244 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
 
     if (!roundChanged) break;
   }
+
+  // Eliminate dead low-32-bit value tags (`ret.0` bits 0..31 and `arg 1` packed tags) across
+  // closed-world internal `__tsfg_ub_*` functions under `release-lto`. Preserves `ret.0` bits
+  // 32..63 (`status` trap/exception code) verbatim.
+  if (isLtoProfile) {
+    // Drop dead internal boxed wrappers (e.g. `tsfg_hot_fn_N`) before checking callers so dead
+    // wrapper stores of `ret.0` don't keep `__tsfg_ub_*` value tags artificially live.
+    eliminateDeadInternalFns(llvmMod, report);
+    auto isUbStructRet = [](const llvm::Function &f) -> bool {
+      auto *st = llvm::dyn_cast<llvm::StructType>(f.getReturnType());
+      return st && st->getNumElements() == 2 &&
+             st->getElementType(0)->isIntegerTy(64) &&
+             st->getElementType(1)->isIntegerTy(64);
+    };
+    llvm::SmallVector<llvm::Function *, 32> eligible;
+    llvm::SmallPtrSet<const llvm::Function *, 32> eligibleSet;
+    for (auto &f : llvmMod) {
+      if (f.isDeclaration() || !f.hasLocalLinkage()) continue;
+      if (!f.getName().starts_with("__tsfg_ub_")) continue;
+      if (f.arg_size() < 2 || !f.getArg(1)->getType()->isIntegerTy(64)) continue;
+      if (!isUbStructRet(f) || f.hasAddressTaken()) continue;
+      bool usersOk = true;
+      for (const llvm::User *u : f.users()) {
+        const auto *cb = llvm::dyn_cast<llvm::CallBase>(u);
+        if (!cb || cb->getCalledFunction() != &f || cb->isMustTailCall() || cb->hasOperandBundles()) {
+          usersOk = false;
+          break;
+        }
+      }
+      if (!usersOk) continue;
+      eligible.push_back(&f);
+      eligibleSet.insert(&f);
+    }
+    if (!eligible.empty()) {
+      llvm::DenseMap<const llvm::Function *, bool> retTagLive;
+      llvm::DenseMap<const llvm::Function *, bool> paramTagLive;
+      for (const llvm::Function *f : eligible) {
+        retTagLive[f] = false;
+        paramTagLive[f] = false;
+      }
+
+      auto isStatusExtract = [](const llvm::Value *usr, const llvm::Value *cur) -> bool {
+        if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(usr)) {
+          if (bo->getOpcode() != llvm::Instruction::LShr || bo->getOperand(0) != cur) return false;
+          const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+          return ci && ci->getZExtValue() >= 32u;
+        }
+        if (const auto *ic = llvm::dyn_cast<llvm::ICmpInst>(usr)) {
+          if (ic->getOperand(0) != cur) return false;
+          const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1));
+          if (!ci) return false;
+          const auto pred = ic->getPredicate();
+          const uint64_t rhs = ci->getZExtValue();
+          return ((pred == llvm::ICmpInst::ICMP_ULT || pred == llvm::ICmpInst::ICMP_UGE) &&
+                  rhs == 0x100000000ULL) ||
+                 ((pred == llvm::ICmpInst::ICMP_ULE || pred == llvm::ICmpInst::ICMP_UGT) &&
+                  rhs == 0xFFFFFFFFULL);
+        }
+        return false;
+      };
+      auto isOnlyDeadTagFlow = [&](const llvm::Value *root, const llvm::Function *ownerF,
+                                   bool rootIsRetWord0) -> bool {
+        llvm::SmallPtrSet<const llvm::Value *, 32> visited[2];
+        llvm::SmallVector<std::pair<const llvm::Value *, bool>, 32> wl; // (val, mayTaintHi32)
+        const bool initHi = !rootIsRetWord0;
+        wl.push_back({root, initHi});
+        visited[initHi ? 1 : 0].insert(root);
+        while (!wl.empty()) {
+          auto [cur, mayTaintHi] = wl.pop_back_val();
+          for (const llvm::Use &use : cur->uses()) {
+            const llvm::User *usr = use.getUser();
+            if (cur == root && rootIsRetWord0 && isStatusExtract(usr, cur)) {
+              continue;
+            }
+            if (const auto *ti = llvm::dyn_cast<llvm::TruncInst>(usr)) {
+              const bool nextHi = (ti->getType()->getIntegerBitWidth() <= 32u) ? false : mayTaintHi;
+              if (visited[nextHi ? 1 : 0].insert(ti).second) wl.push_back({ti, nextHi});
+              continue;
+            }
+            if (const auto *zi = llvm::dyn_cast<llvm::ZExtInst>(usr)) {
+              if (zi->getType()->getIntegerBitWidth() > 64u) return false;
+              const bool nextHi = (cur->getType()->getIntegerBitWidth() <= 32u) ? false : mayTaintHi;
+              if (visited[nextHi ? 1 : 0].insert(zi).second) wl.push_back({zi, nextHi});
+              continue;
+            }
+            if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(usr)) {
+              auto opc = bo->getOpcode();
+              if (opc == llvm::Instruction::And) {
+                bool nextHi = mayTaintHi;
+                const llvm::Value *other = bo->getOperand(use.getOperandNo() == 0 ? 1 : 0);
+                if (const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(other)) {
+                  if ((ci->getZExtValue() & 0xFFFFFFFF00000000ULL) == 0ULL) nextHi = false;
+                }
+                if (visited[nextHi ? 1 : 0].insert(bo).second) wl.push_back({bo, nextHi});
+                continue;
+              }
+              if (opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor) {
+                if (visited[mayTaintHi ? 1 : 0].insert(bo).second) wl.push_back({bo, mayTaintHi});
+                continue;
+              }
+              if (opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr) {
+                if (use.getOperandNo() != 0) return false;
+                const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+                if (!ci) return false;
+                bool nextHi = mayTaintHi;
+                if (opc == llvm::Instruction::Shl && ci->getZExtValue() > 0u) nextHi = true;
+                if (opc == llvm::Instruction::LShr && ci->getZExtValue() >= 32u) nextHi = false;
+                if (visited[nextHi ? 1 : 0].insert(bo).second) wl.push_back({bo, nextHi});
+                continue;
+              }
+              return false;
+            }
+            if (llvm::isa<llvm::PHINode>(usr)) {
+              if (visited[mayTaintHi ? 1 : 0].insert(usr).second) wl.push_back({usr, mayTaintHi});
+              continue;
+            }
+            if (const auto *si = llvm::dyn_cast<llvm::SelectInst>(usr)) {
+              if (use.getOperandNo() == 0) return false;
+              if (visited[mayTaintHi ? 1 : 0].insert(si).second) wl.push_back({si, mayTaintHi});
+              continue;
+            }
+            if (const auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(usr)) {
+              if (iv->getIndices().size() != 1 || iv->getIndices()[0] != 0) return false;
+              if (use.getOperandNo() != 1) return false;
+              if (mayTaintHi || !eligibleSet.count(ownerF) || retTagLive[ownerF]) return false;
+              auto allReachRet = [](const llvm::Value *agg) -> bool {
+                llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+                llvm::SmallVector<const llvm::Value *, 16> stack;
+                stack.push_back(agg);
+                seen.insert(agg);
+                while (!stack.empty()) {
+                  const llvm::Value *curAgg = stack.pop_back_val();
+                  for (const llvm::Use &au : curAgg->uses()) {
+                    const llvm::User *auUser = au.getUser();
+                    if (llvm::isa<llvm::ReturnInst>(auUser)) continue;
+                    if (const auto *iv2 = llvm::dyn_cast<llvm::InsertValueInst>(auUser)) {
+                      if (au.getOperandNo() == 0 && iv2->getIndices().size() == 1 &&
+                          iv2->getIndices()[0] == 1) {
+                        if (seen.insert(iv2).second) stack.push_back(iv2);
+                        continue;
+                      }
+                      return false;
+                    }
+                    if (llvm::isa<llvm::PHINode>(auUser)) {
+                      if (seen.insert(auUser).second) stack.push_back(auUser);
+                      continue;
+                    }
+                    return false;
+                  }
+                }
+                return true;
+              };
+              if (!allReachRet(iv)) return false;
+              continue;
+            }
+            if (const auto *cb = llvm::dyn_cast<llvm::CallBase>(usr)) {
+              const llvm::Function *callee = cb->getCalledFunction();
+              if (!callee || !eligibleSet.count(callee)) return false;
+              if (use.getOperandNo() != 1 || paramTagLive[callee]) return false;
+              continue;
+            }
+            return false;
+          }
+        }
+        return true;
+      };
+
+      bool fpChanged = true;
+      while (fpChanged) {
+        fpChanged = false;
+        for (const llvm::Function *f : eligible) {
+          if (!retTagLive[f]) {
+            for (const llvm::User *u : f->users()) {
+              const auto *cb = llvm::cast<llvm::CallBase>(u);
+              const llvm::Function *caller = cb->getFunction();
+              for (const llvm::User *cu : cb->users()) {
+                const auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(cu);
+                if (!ev || ev->getIndices().size() != 1) {
+                  retTagLive[f] = true;
+                  fpChanged = true;
+                  break;
+                }
+                if (ev->getIndices()[0] == 0 && !isOnlyDeadTagFlow(ev, caller, /*rootIsRetWord0=*/true)) {
+                  retTagLive[f] = true;
+                  fpChanged = true;
+                  break;
+                }
+              }
+              if (retTagLive[f]) break;
+            }
+          }
+          if (!paramTagLive[f]) {
+            if (!isOnlyDeadTagFlow(f->getArg(1), f, /*rootIsRetWord0=*/false)) {
+              paramTagLive[f] = true;
+              fpChanged = true;
+            }
+          }
+        }
+      }
+
+      llvm::SmallPtrSet<llvm::Function *, 32> dirtyFns;
+      llvm::IntegerType *i64Ty = llvm::Type::getInt64Ty(llvmMod.getContext());
+      llvm::ConstantInt *zero64 = llvm::ConstantInt::get(i64Ty, 0);
+      llvm::ConstantInt *statusMask = llvm::ConstantInt::get(i64Ty, 0xFFFFFFFF00000000ULL);
+      for (llvm::Function *f : eligible) {
+        if (!retTagLive[f]) {
+          for (auto &bb : *f) {
+            auto *ri = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator());
+            if (!ri || !ri->getReturnValue()) continue;
+            llvm::IRBuilder<> b(ri);
+            llvm::Value *rv = ri->getReturnValue();
+            llvm::Value *ev0 = b.CreateExtractValue(rv, {0});
+            llvm::Value *masked0 = b.CreateAnd(ev0, statusMask);
+            ri->setOperand(0, b.CreateInsertValue(rv, masked0, {0}));
+          }
+          dirtyFns.insert(f);
+        }
+        if (!paramTagLive[f]) {
+          f->getArg(1)->replaceAllUsesWith(zero64);
+          for (llvm::User *u : f->users()) {
+            auto *cb = llvm::cast<llvm::CallBase>(u);
+            if (cb->getArgOperand(1) != zero64) {
+              cb->setArgOperand(1, zero64);
+              dirtyFns.insert(cb->getFunction());
+            }
+          }
+          dirtyFns.insert(f);
+        }
+      }
+      for (llvm::Function *df : dirtyFns) {
+        if (!df || df->isDeclaration()) continue;
+        clearFastMathFlagsInFn(*df);
+        fam.invalidate(*df, llvm::PreservedAnalyses::none());
+        preInlineFpm.run(*df, fam);
+        clearFastMathFlagsInFn(*df);
+      }
+    }
+  }
 }
 
 void eliminateDeadInternalFns(llvm::Module &llvmMod, LoopSimdPipelineReport &report) {
