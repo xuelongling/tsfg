@@ -34,7 +34,7 @@ comptime {
 
 comptime {
     const builtin = @import("builtin");
-    if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
+    if (builtin.cpu.arch == .x86_64 and (builtin.os.tag == .linux or builtin.os.tag == .windows)) {
         if (@offsetOf(TsfgEngine, "fast_hdr") != 0) @compileError("TsfgEngine.fast_hdr must be at offset 0");
         if (@sizeOf(c_eng.FastAotHeader) != 256) @compileError("FastAotHeader size must be 256");
         if (@offsetOf(c_eng.FastAotHeader, "nursery_base_ptr") != 128) @compileError("FastAotHeader.nursery_base_ptr offset drift");
