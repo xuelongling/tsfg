@@ -44,6 +44,10 @@
 
 namespace tsfg::unified::aot {
 
+void runRegionArenaAndPerceusPass(llvm::Module &llvmMod,
+                                  const char *targetCpu,
+                                  const char *defaultFeatures);
+
 namespace {
 
 void ensureAotX86TargetInitialized() {
@@ -6899,7 +6903,12 @@ bool MlirModuleBuilder::run(AotEmitResult &out) {
   if (!isWasm32 && !isAArch64 && !isMachO &&
       opts.optLevel >= 2 && opts.aotProfile != AotProfile::DevHotreload) {
     bool win64Flag = isWin64;
-    postInlineExpandFn = [targetCpu, defaultFeatures, win64Flag](llvm::Module &m) {
+    bool enableRegionPass = (opts.aotProfile == AotProfile::ReleaseLto) &&
+                            !isPartialEmit && !hasMixedTier && !patchRedirectPlan.enabled;
+    postInlineExpandFn = [targetCpu, defaultFeatures, win64Flag, enableRegionPass](llvm::Module &m) {
+      if (enableRegionPass) {
+        runRegionArenaAndPerceusPass(m, targetCpu, defaultFeatures);
+      }
       expandLinuxX64InlineRuntimeFastPaths(m, targetCpu, defaultFeatures, win64Flag);
     };
   }
