@@ -3844,8 +3844,32 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
         return {nullptr, 0};
       };
       auto isSameBase = [&](const llvm::Value *p, const llvm::AllocaInst *target) -> bool {
-        const llvm::Value *b = p->stripInBoundsOffsets()->stripPointerCasts();
-        return b == target;
+        llvm::SmallDenseSet<const llvm::Value *, 16> vis;
+        llvm::SmallVector<const llvm::Value *, 16> wl = {p};
+        vis.insert(p);
+        while (!wl.empty()) {
+          if (vis.size() > 64) return true;
+          const llvm::Value *cur = wl.pop_back_val();
+          if (cur == target) return true;
+          if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+            const llvm::Value *base = gep->getPointerOperand();
+            if (vis.insert(base).second) wl.push_back(base);
+          } else if (auto *bc = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
+            const llvm::Value *src = bc->getOperand(0);
+            if (vis.insert(src).second) wl.push_back(src);
+          } else if (auto *asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(cur)) {
+            const llvm::Value *src = asc->getOperand(0);
+            if (vis.insert(src).second) wl.push_back(src);
+          } else if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+            if (vis.insert(sel->getTrueValue()).second) wl.push_back(sel->getTrueValue());
+            if (vis.insert(sel->getFalseValue()).second) wl.push_back(sel->getFalseValue());
+          } else if (auto *pn = llvm::dyn_cast<llvm::PHINode>(cur)) {
+            for (const llvm::Value *inc : pn->incoming_values()) {
+              if (vis.insert(inc).second) wl.push_back(inc);
+            }
+          }
+        }
+        return false;
       };
       struct UnwrappedArr {
         llvm::Value *key = nullptr;
@@ -4028,31 +4052,50 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
           auto *preTerm = pre->getTerminator();
 
           bool anyWrite = false;
-          size_t totalSets = 0;
+          bool anyGrowableWrite = false;
           for (HoistPkGroup *gp : active) {
-            if (gp->hasWrites) anyWrite = true;
-            totalSets += gp->sets.size();
+            if (gp->hasWrites) {
+              anyWrite = true;
+              for (llvm::CallBase *cb : gp->sets) {
+                if (!cb->hasFnAttr("tsfg-no-gc")) anyGrowableWrite = true;
+              }
+            }
           }
+          if (anyGrowableWrite) {
+            // Unrooted SSA array pointers are not updated by Moving GC during append-by-1 resize;
+            // only hoist framemem-backed (ShadowFrame-rooted) arrays when a growable write is present.
+            llvm::SmallVector<HoistPkGroup *, 8> rooted;
+            for (HoistPkGroup *gp : active) {
+              if (gp->isAlloca) rooted.push_back(gp);
+            }
+            active.swap(rooted);
+            if (active.empty()) continue;
+            anyWrite = false;
+            for (HoistPkGroup *gp : active) {
+              if (gp->hasWrites) anyWrite = true;
+            }
+          }
+          size_t totalSets = 0;
+          for (HoistPkGroup *gp : active) totalSets += gp->sets.size();
 
-          // Pass 1: hoist preheader header checks & allocate slots (read-only groups stay pure SSA
-          // when proven pointer-disjoint from every writer in the preheader; writers use slots).
-          for (HoistPkGroup *gp : active) {
-            const uint32_t ek = gp->expectedKind;
-            const uint64_t elemBytes = (ek == 11u) ? 8ULL : 4ULL;
-
-            llvm::IRBuilder<> pb(preTerm);
-            llvm::Value *preArr = nullptr;
+          auto loadGroupArr = [&](llvm::IRBuilder<> &b, HoistPkGroup *gp) -> llvm::Value * {
             if (gp->isAlloca) {
               llvm::Value *slotPtr = gp->byteOff == 0
                                          ? static_cast<llvm::Value *>(const_cast<llvm::AllocaInst *>(gp->baseAlloca))
-                                         : gepByteOffset(pb, i8Ty, const_cast<llvm::AllocaInst *>(gp->baseAlloca), gp->byteOff);
+                                         : gepByteOffset(b, i8Ty, const_cast<llvm::AllocaInst *>(gp->baseAlloca), gp->byteOff);
               llvm::Type *ldTy = gp->isIntToPtr ? static_cast<llvm::Type *>(i64Ty) : static_cast<llvm::Type *>(ptrTy);
-              auto *ld = pb.CreateAlignedLoad(ldTy, slotPtr, gp->loadAlign);
-              preArr = gp->isIntToPtr ? pb.CreateIntToPtr(ld, ptrTy) : static_cast<llvm::Value *>(ld);
-            } else {
-              preArr = gp->isIntToPtr ? pb.CreateIntToPtr(gp->key, ptrTy) : gp->key;
+              auto *ld = b.CreateAlignedLoad(ldTy, slotPtr, gp->loadAlign);
+              return gp->isIntToPtr ? b.CreateIntToPtr(ld, ptrTy) : static_cast<llvm::Value *>(ld);
             }
-            gp->preArr = preArr;
+            return gp->isIntToPtr ? b.CreateIntToPtr(gp->key, ptrTy) : gp->key;
+          };
+
+          // Pass 1: hoist preheader header checks & allocate slots (all active groups use slots
+          // whenever anyWrite is true so post-GC/post-resize refresh handles Moving GC evacuation
+          // and aliasing without dangling pointers).
+          for (HoistPkGroup *gp : active) {
+            llvm::IRBuilder<> pb(preTerm);
+            gp->preArr = loadGroupArr(pb, gp);
           }
 
           for (HoistPkGroup *gp : active) {
@@ -4064,14 +4107,6 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
             llvm::Value *ok0 = pb.CreateAnd(
                 pb.CreateICmpEQ(ldScoped(pb, i32Ty, loadFastHdrPtr(pb, gp->eng, 16), asTrap, naTrap), pb.getInt32(0)),
                 pb.CreateICmpNE(preArr, nullPtr));
-            if (anyWrite && !gp->hasWrites) {
-              // Ensure read-only SSA group does not alias any writing group in this loop.
-              for (HoistPkGroup *wg : active) {
-                if (wg->hasWrites && wg != gp) {
-                  ok0 = pb.CreateAnd(ok0, pb.CreateICmpNE(preArr, wg->preArr));
-                }
-              }
-            }
             llvm::BasicBlock *curBB = pb.GetInsertBlock();
             llvm::BasicBlock *contBB = curBB->splitBasicBlock(pb.GetInsertPoint(), "ph.pk.cont");
             curBB->getTerminator()->eraseFromParent();
@@ -4106,7 +4141,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
             preTerm = contBB->getTerminator();
             pre = contBB;
 
-            if (gp->hasWrites) {
+            if (anyWrite) {
               gp->ptrSlot = eb.CreateAlloca(ptrTy, nullptr, "ph.ptr.slot");
               gp->lenSlot = eb.CreateAlloca(i32Ty, nullptr, "ph.len.slot");
               llvm::IRBuilder<> sb(preTerm);
@@ -4115,15 +4150,10 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
             }
           }
 
-          llvm::SmallVector<HoistPkGroup *, 8> writeGroups;
-          for (HoistPkGroup *gp : active) {
-            if (gp->hasWrites) writeGroups.push_back(gp);
-          }
-
           // Shared cold helper returning {bytes.ptr, aux_u32} (0 len on invalid) so ptrSlot/lenSlot never escape.
           llvm::Function *refreshHelperFn = nullptr;
           llvm::StructType *ptrLenTy = llvm::StructType::get(ctx, {ptrTy, i32Ty});
-          if (totalSets >= 1 && writeGroups.size() >= 1) {
+          if (totalSets >= 1) {
             llvm::StringRef refName = "__tsfg_pk_refresh_val";
             if (auto *existing = llvmMod.getFunction(refName)) {
               refreshHelperFn = existing;
@@ -4283,17 +4313,18 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
               llvm::Value *idx32 = cb->getArgOperand(2);
 
               llvm::IRBuilder<> gb(bb);
-              llvm::Value *curLen = gp->hasWrites ? static_cast<llvm::Value *>(gb.CreateLoad(i32Ty, gp->lenSlot)) : gp->initLen;
+              llvm::Value *curLen = anyWrite ? static_cast<llvm::Value *>(gb.CreateLoad(i32Ty, gp->lenSlot)) : gp->initLen;
               gb.CreateCondBr(gb.CreateICmpULT(idx32, curLen), fastBB, slowBB, hotWeights);
 
               gb.SetInsertPoint(fastBB);
-              llvm::Value *curPtr = gp->hasWrites ? static_cast<llvm::Value *>(gb.CreateLoad(ptrTy, gp->ptrSlot)) : gp->initPtr;
+              llvm::Value *curPtr = anyWrite ? static_cast<llvm::Value *>(gb.CreateLoad(ptrTy, gp->ptrSlot)) : gp->initPtr;
               auto *raw = ldScoped(gb, elemTy, gb.CreateInBoundsGEP(elemTy, curPtr, gb.CreateZExt(idx32, i64Ty)), asPay, naPay);
               auto *fastHi = (elemTy == i64Ty) ? raw : gb.CreateZExt(raw, i64Ty);
               auto *fastPair = makePair(gb, pairTy, gb.getInt64(retTag), fastHi);
 
               gb.SetInsertPoint(slowBB);
-              auto *sc = gb.CreateCall(arrGetSlow, {engV, arrV, idx32});
+              llvm::Value *slowArr = (anyWrite && gp->isAlloca) ? loadGroupArr(gb, gp) : arrV;
+              auto *sc = gb.CreateCall(arrGetSlow, {engV, slowArr, idx32});
               sc->addFnAttr(llvm::Attribute::NoInline);
               sc->addFnAttr(llvm::Attribute::Cold);
               gb.CreateBr(gContBB);
@@ -4375,21 +4406,24 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
               sb.CreateBr(canBypass ? noTrapBB : sContBB);
 
               sb.SetInsertPoint(slowBB);
-              auto *sc = sb.CreateCall(arrSetSlow, {engV, arrV, idx32, lo, hi});
+              llvm::Value *slowArr = gp->isAlloca ? loadGroupArr(sb, gp) : arrV;
+              auto *sc = sb.CreateCall(arrSetSlow, {engV, slowArr, idx32, lo, hi});
               sc->addFnAttr(llvm::Attribute::NoInline);
               sc->addFnAttr(llvm::Attribute::Cold);
-              // Invalidate all writing slots first, then refresh every writing group on no-trap.
-              for (HoistPkGroup *ag : writeGroups) {
+              // Invalidate all active slots first, then reload post-GC array roots from framemem
+              // and refresh every active group on no-trap (handles Moving GC evacuation + aliasing).
+              for (HoistPkGroup *ag : active) {
                 sb.CreateStore(sb.getInt32(0), ag->lenSlot);
               }
               auto *stc = ldScoped(sb, i32Ty, loadFastHdrPtr(sb, engV, 16), asTrap, naTrap);
               llvm::BasicBlock *goRefBB = llvm::BasicBlock::Create(ctx, "ha.s.goref", &f, sContBB);
               sb.CreateCondBr(sb.CreateICmpEQ(stc, sb.getInt32(0)), goRefBB, sContBB, hotWeights);
               sb.SetInsertPoint(goRefBB);
-              for (HoistPkGroup *ag : writeGroups) {
+              for (HoistPkGroup *ag : active) {
                 const uint64_t aElemB = (ag->expectedKind == 11u) ? 8ULL : 4ULL;
+                llvm::Value *curArr = loadGroupArr(sb, ag);
                 auto *rc = sb.CreateCall(refreshHelperFn,
-                                         {ag->preArr, sb.getInt64(ag->expectedKind), sb.getInt64(aElemB)});
+                                         {curArr, sb.getInt64(ag->expectedKind), sb.getInt64(aElemB)});
                 rc->addFnAttr(llvm::Attribute::NoInline);
                 rc->addFnAttr(llvm::Attribute::Cold);
                 sb.CreateStore(sb.CreateExtractValue(rc, 0), ag->ptrSlot);
