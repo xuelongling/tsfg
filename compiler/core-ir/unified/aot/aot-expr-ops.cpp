@@ -1248,6 +1248,57 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
           auto isSecond = mlir::arith::CmpIOp::create(
               mb.b, loc(), mlir::arith::CmpIPredicate::ult, tid32, mb.cI32(groups[0].typeIds.front()));
           mlir::cf::CondBranchOp::create(mb.b, loc(), isSecond, groups[1].blk, groups[0].blk);
+        } else if (closedWorldLto && groups.size() >= 3 && groups.size() <= 4) {
+          llvm::SmallVector<const ChaTargetGroup *, 4> sortedGroups;
+          for (const auto &g : groups) sortedGroups.push_back(&g);
+          std::sort(sortedGroups.begin(), sortedGroups.end(),
+                    [](const ChaTargetGroup *a, const ChaTargetGroup *b) {
+                      return a->typeIds.front() < b->typeIds.front();
+                    });
+          bool strictlyPartitioned = true;
+          for (size_t i = 0; i + 1 < sortedGroups.size(); ++i) {
+            if (sortedGroups[i]->typeIds.back() >= sortedGroups[i + 1]->typeIds.front()) {
+              strictlyPartitioned = false;
+              break;
+            }
+          }
+          if (strictlyPartitioned) {
+            auto emitSubTree = [&](auto &&self, size_t lo, size_t hi) -> void {
+              const size_t mid = (lo + hi + 1) / 2;
+              auto *leftBlk = (mid - lo == 1) ? sortedGroups[lo]->blk : createBlock();
+              auto *rightBlk = (hi - mid == 1) ? sortedGroups[mid]->blk : createBlock();
+              auto isLeft = mlir::arith::CmpIOp::create(
+                  mb.b, loc(), mlir::arith::CmpIPredicate::ult, tid32,
+                  mb.cI32(sortedGroups[mid]->typeIds.front()));
+              mlir::cf::CondBranchOp::create(mb.b, loc(), isLeft, leftBlk, rightBlk);
+              if (mid - lo > 1) {
+                mb.b.setInsertionPointToStart(leftBlk);
+                self(self, lo, mid);
+              }
+              if (hi - mid > 1) {
+                mb.b.setInsertionPointToStart(rightBlk);
+                self(self, mid, hi);
+              }
+            };
+            emitSubTree(emitSubTree, 0, sortedGroups.size());
+          } else {
+            auto *unreachB = createBlock();
+            mb.b.setInsertionPointToStart(unreachB);
+            mlir::LLVM::UnreachableOp::create(mb.b, loc());
+            mb.b.setInsertionPointToEnd(dispB);
+            llvm::SmallVector<int32_t, 16> caseVals;
+            llvm::SmallVector<mlir::Block *, 16> caseBlks;
+            llvm::SmallVector<mlir::ValueRange, 16> caseOps;
+            for (const auto &g : groups) {
+              for (int32_t tidVal : g.typeIds) {
+                caseVals.push_back(tidVal);
+                caseBlks.push_back(g.blk);
+                caseOps.push_back(mlir::ValueRange{});
+              }
+            }
+            mlir::cf::SwitchOp::create(mb.b, loc(), tid32, unreachB, mlir::ValueRange{},
+                                       caseVals, caseBlks, caseOps);
+          }
         } else if (closedWorldLto && groups.size() >= 2) {
           auto *unreachB = createBlock();
           mb.b.setInsertionPointToStart(unreachB);
