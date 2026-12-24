@@ -1148,12 +1148,26 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
 
         // Load `type_id` directly for proven homogeneous CompactObj8/CompactObj16 hierarchies
         // so EarlyCSE/GVN/JumpThreading see the load before post-SROA inlining & fast-path expansion.
-        // Do NOT attach `!invariant.load` because Perceus dead-slot reuse may rewrite the header.
+        // Tag with byte-offset TBAA (`tsfg_c8_mem:c8_hdr` / `tsfg_c16_mem:c16_hdr`, constant=false,
+        // NO `!invariant.load`) so `type_id` stays disjoint from payload fields while remaining safe
+        // across Perceus dead-slot reuse (which rewrites the header after last use).
+        auto makeChaHdrTbaa = [&](bool isC8) -> mlir::ArrayAttr {
+          auto root = mlir::LLVM::TBAARootAttr::get(
+              &mb.ctx, mlir::StringAttr::get(&mb.ctx, isC8 ? "tsfg_c8_mem" : "tsfg_c16_mem"));
+          auto member = mlir::LLVM::TBAAMemberAttr::get(root, 0);
+          auto td = mlir::LLVM::TBAATypeDescriptorAttr::get(
+              &mb.ctx, isC8 ? "c8_hdr" : "c16_hdr", {member});
+          auto tag = mlir::LLVM::TBAATagAttr::get(td, td, 0);
+          return mlir::ArrayAttr::get(&mb.ctx, {tag});
+        };
         mlir::Value tid32;
         if (allOverridesC8) {
+          const auto hdrTbaa = makeChaHdrTbaa(true);
           mlir::Value tid16;
           if (closedWorldLto || recvKnownNonNull) {
-            tid16 = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i16Ty, recvPtr, /*alignment=*/8);
+            auto ld = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i16Ty, recvPtr, /*alignment=*/8);
+            ld.setTbaaAttr(hdrTbaa);
+            tid16 = ld;
           } else {
             auto nonNull = mlir::arith::CmpIOp::create(
                 mb.b, loc(), mlir::arith::CmpIPredicate::ne, recv.pay, mb.cI64(0));
@@ -1164,6 +1178,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
             mlir::cf::CondBranchOp::create(mb.b, loc(), nonNull, okLoadB, zeroTidB);
             mb.b.setInsertionPointToStart(okLoadB);
             auto lv = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i16Ty, recvPtr, /*alignment=*/8);
+            lv.setTbaaAttr(hdrTbaa);
             mlir::cf::BranchOp::create(mb.b, loc(), mergeTidB, mlir::ValueRange{lv});
             mb.b.setInsertionPointToStart(zeroTidB);
             mlir::cf::BranchOp::create(mb.b, loc(), mergeTidB, mlir::ValueRange{mb.cI16(0)});
@@ -1172,11 +1187,14 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
           }
           tid32 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i32Ty, tid16);
         } else if (allOverridesC16) {
+          const auto hdrTbaa = makeChaHdrTbaa(false);
           auto loadC16 = [&]() -> mlir::Value {
             auto tidPtr = mlir::LLVM::GEPOp::create(
                 mb.b, loc(), mb.ptrTy, mb.i8Ty, recvPtr,
                 llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(8)});
-            return mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, tidPtr, /*alignment=*/4);
+            auto ld = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, tidPtr, /*alignment=*/4);
+            ld.setTbaaAttr(hdrTbaa);
+            return ld;
           };
           if (closedWorldLto || recvKnownNonNull) {
             tid32 = loadC16();

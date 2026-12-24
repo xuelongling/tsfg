@@ -1789,14 +1789,22 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
       if (!td.constructorId.empty()) {
         const HirFunction *ctor = prog.findFunction(td.constructorId);
         if (!ctor) continue;
-        for (const auto &st : ctor->body) {
+        for (size_t si = 0; si < ctor->body.size(); ++si) {
+          const auto &st = ctor->body[si];
           if ((st.kind == "let" || st.kind == "const" || st.kind == "var") && !exprRefsThis(st.expr.get())) {
             continue;
           }
           if (st.kind == "expr" && st.expr && st.expr->kind == "super_ctor") {
+            const size_t startArg =
+                (!st.expr->args.empty() && isThisReceiverExpr(st.expr->args[0].get())) ? 1u : 0u;
             bool argRefsThis = false;
-            for (const auto &a : st.expr->args) if (exprRefsThis(a.get())) { argRefsThis = true; break; }
+            for (size_t ai = startArg; ai < st.expr->args.size(); ++ai) {
+              if (exprRefsThis(st.expr->args[ai].get())) { argRefsThis = true; break; }
+            }
             if (!argRefsThis) continue;
+          }
+          if (si + 1 == ctor->body.size() && st.kind == "return" && isThisReceiverExpr(st.expr.get())) {
+            continue;
           }
           ctorPureEmpty = false;
           break;
@@ -1858,15 +1866,23 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
       std::set<std::string> initFields;
       bool sawPostInitStmt = false;
       bool sawSuperCtor = !hasFieldParent;
-      for (const auto &st : ctor->body) {
+      for (size_t si = 0; si < ctor->body.size(); ++si) {
+        const auto &st = ctor->body[si];
+        if (si + 1 == ctor->body.size() && st.kind == "return" && isThisReceiverExpr(st.expr.get())) {
+          continue;
+        }
         if ((st.kind == "let" || st.kind == "const" || st.kind == "var") && !exprRefsThis(st.expr.get())) {
           continue;
         }
         if (st.kind == "expr" && st.expr) {
           const HirExpr *ex = st.expr.get();
           if (ex->kind == "super_ctor") {
+            const size_t startArg =
+                (!ex->args.empty() && isThisReceiverExpr(ex->args[0].get())) ? 1u : 0u;
             bool argRefsThis = false;
-            for (const auto &a : ex->args) if (exprRefsThis(a.get())) { argRefsThis = true; break; }
+            for (size_t ai = startArg; ai < ex->args.size(); ++ai) {
+              if (exprRefsThis(ex->args[ai].get())) { argRefsThis = true; break; }
+            }
             if (!argRefsThis) {
               if (hasFieldParent) {
                 const bool addsNewFields = c->fields.size() > parentTd->fields.size();
@@ -2131,14 +2147,48 @@ void FnLowerer::emitOptimizedObjFieldSet(mlir::Value objPtr, int32_t fieldIndex,
   const bool useC16 = !useC8 && mb.isCompact16Type(ownerType);
   if (const auto *cl = mb.findCompactClassLayout(ownerType)) {
     const bool clC8 = useC8 && cl->numScalars <= 15u && cl->numEdges <= 15u;
+    const bool clC16 = !clC8 && !useC8 && useC16;
     const int32_t hdrBytes = clC8 ? 8 : ((useC16 || useC8) ? 16 : 112);
     const char *setScSym = clC8 ? "__tsfg_rt_obj_set_scalar_compact8"
                                 : ((useC16 || useC8) ? "__tsfg_rt_obj_set_scalar_compact16" : "__tsfg_rt_obj_set_scalar_direct");
     const char *setRefSym = clC8 ? "__tsfg_rt_obj_set_ref_compact8"
                                  : ((useC16 || useC8) ? "__tsfg_rt_obj_set_ref_compact16" : "__tsfg_rt_obj_set_ref_direct");
+    auto isPolyCompact = [&]() -> bool {
+      std::string clean = stripNullish(ownerType.trim().str());
+      if (clean.empty() || isUnionType(clean)) return false;
+      const auto *td = mb.prog.findType(clean);
+      return td && (!td->baseClass.empty() || mb.subclassesByBase.count(td->id) != 0 ||
+                    !td->implementingClasses.empty());
+    };
+    auto makeFieldTbaa = [&](bool isC8, int32_t byteOff) -> mlir::ArrayAttr {
+      auto root = mlir::LLVM::TBAARootAttr::get(
+          &mb.ctx, mlir::StringAttr::get(&mb.ctx, isC8 ? "tsfg_c8_mem" : "tsfg_c16_mem"));
+      std::string descId = std::string(isC8 ? "c8_off_" : "c16_off_") + std::to_string(byteOff);
+      auto member = mlir::LLVM::TBAAMemberAttr::get(root, 0);
+      auto td = mlir::LLVM::TBAATypeDescriptorAttr::get(&mb.ctx, descId, {member});
+      auto tag = mlir::LLVM::TBAATagAttr::get(td, td, 0);
+      return mlir::ArrayAttr::get(&mb.ctx, {tag});
+    };
     if (fieldIndex >= 0 && static_cast<size_t>(fieldIndex) < cl->fieldToScalarSlot.size()) {
       int32_t sSlot = cl->fieldToScalarSlot[static_cast<size_t>(fieldIndex)];
       if (sSlot >= 0) {
+        if (mb.opts.aotProfile == AotProfile::ReleaseLto && (clC8 || clC16) && isPolyCompact()) {
+          const int32_t byteOff = hdrBytes + 8 * sSlot;
+          auto nonNull = mlir::arith::CmpIOp::create(
+              mb.b, loc(), mlir::arith::CmpIPredicate::ne, mb.ptrToPay(objPtr), mb.cI64(0));
+          auto *stB = createBlock();
+          auto *doneB = createBlock();
+          mlir::cf::CondBranchOp::create(mb.b, loc(), nonNull, stB, doneB);
+          mb.b.setInsertionPointToStart(stB);
+          auto fp = mlir::LLVM::GEPOp::create(
+              mb.b, loc(), mb.ptrTy, mb.i8Ty, objPtr,
+              llvm::ArrayRef<mlir::LLVM::GEPArg>{byteOff});
+          auto st = mlir::LLVM::StoreOp::create(mb.b, loc(), v.pay, fp, /*alignment=*/8);
+          st.setTbaaAttr(makeFieldTbaa(clC8, byteOff));
+          mlir::cf::BranchOp::create(mb.b, loc(), doneB);
+          mb.b.setInsertionPointToStart(doneB);
+          return;
+        }
         mb.callVoid(setScSym, {objPtr, mb.cI32(sSlot), v.pay});
         return;
       }
@@ -2204,21 +2254,83 @@ BoxedVal FnLowerer::emitObjFieldGet(mlir::Value objPtr, int32_t fieldIndex, llvm
   const bool useC16 = !useC8 && mb.isCompact16Type(ownerType);
   if (const auto *cl = mb.findCompactClassLayout(ownerType)) {
     const bool clC8 = useC8 && cl->numScalars <= 15u && cl->numEdges <= 15u;
+    const bool clC16 = !clC8 && !useC8 && useC16;
     const int32_t hdrBytes = clC8 ? 8 : ((useC16 || useC8) ? 16 : 112);
     const char *getScSym = clC8 ? "__tsfg_rt_obj_get_scalar_compact8"
                                 : ((useC16 || useC8) ? "__tsfg_rt_obj_get_scalar_compact16" : "__tsfg_rt_obj_get_scalar_direct");
     const char *getRefSym = clC8 ? "__tsfg_rt_obj_get_ref_compact8"
                                  : ((useC16 || useC8) ? "__tsfg_rt_obj_get_ref_compact16" : "__tsfg_rt_obj_get_ref_direct");
+    auto isPolyCompact = [&]() -> bool {
+      std::string clean = stripNullish(ownerType.trim().str());
+      if (clean.empty() || isUnionType(clean)) return false;
+      const auto *td = mb.prog.findType(clean);
+      return td && (!td->baseClass.empty() || mb.subclassesByBase.count(td->id) != 0 ||
+                    !td->implementingClasses.empty());
+    };
+    auto makeFieldTbaa = [&](bool isC8, int32_t byteOff) -> mlir::ArrayAttr {
+      auto root = mlir::LLVM::TBAARootAttr::get(
+          &mb.ctx, mlir::StringAttr::get(&mb.ctx, isC8 ? "tsfg_c8_mem" : "tsfg_c16_mem"));
+      std::string descId = std::string(isC8 ? "c8_off_" : "c16_off_") + std::to_string(byteOff);
+      auto member = mlir::LLVM::TBAAMemberAttr::get(root, 0);
+      auto td = mlir::LLVM::TBAATypeDescriptorAttr::get(&mb.ctx, descId, {member});
+      auto tag = mlir::LLVM::TBAATagAttr::get(td, td, 0);
+      return mlir::ArrayAttr::get(&mb.ctx, {tag});
+    };
     if (fieldIndex >= 0 && static_cast<size_t>(fieldIndex) < cl->fieldToScalarSlot.size()) {
       int32_t sSlot = cl->fieldToScalarSlot[static_cast<size_t>(fieldIndex)];
       if (sSlot >= 0) {
-        auto pay = mb.callRet(getScSym, mb.i64Ty, {objPtr, mb.cI32(sSlot)});
+        mlir::Value pay;
+        if (mb.opts.aotProfile == AotProfile::ReleaseLto && (clC8 || clC16) && isPolyCompact()) {
+          const int32_t byteOff = hdrBytes + 8 * sSlot;
+          auto nonNull = mlir::arith::CmpIOp::create(
+              mb.b, loc(), mlir::arith::CmpIPredicate::ne, mb.ptrToPay(objPtr), mb.cI64(0));
+          auto *okB = createBlock();
+          auto *zeroB = createBlock();
+          auto *mergeB = createBlock();
+          mergeB->addArgument(mb.i64Ty, loc());
+          mlir::cf::CondBranchOp::create(mb.b, loc(), nonNull, okB, zeroB);
+          mb.b.setInsertionPointToStart(okB);
+          auto fp = mlir::LLVM::GEPOp::create(
+              mb.b, loc(), mb.ptrTy, mb.i8Ty, objPtr,
+              llvm::ArrayRef<mlir::LLVM::GEPArg>{byteOff});
+          auto ld = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, fp, /*alignment=*/8);
+          ld.setTbaaAttr(makeFieldTbaa(clC8, byteOff));
+          mlir::cf::BranchOp::create(mb.b, loc(), mergeB, mlir::ValueRange{ld});
+          mb.b.setInsertionPointToStart(zeroB);
+          mlir::cf::BranchOp::create(mb.b, loc(), mergeB, mlir::ValueRange{mb.cI64(0)});
+          mb.b.setInsertionPointToStart(mergeB);
+          pay = mergeB->getArgument(0);
+        } else {
+          pay = mb.callRet(getScSym, mb.i64Ty, {objPtr, mb.cI32(sSlot)});
+        }
         return {mb.cI16(cl->fieldFixedTag[static_cast<size_t>(fieldIndex)]), pay};
       }
       int32_t eSlot = cl->fieldToEdgeSlot[static_cast<size_t>(fieldIndex)];
       if (eSlot >= 0) {
         int32_t edgeByteOff = hdrBytes + 8 * static_cast<int32_t>(cl->numScalars) + 8 * eSlot;
-        auto refPtr = mb.callRet(getRefSym, mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
+        mlir::Value refPtr;
+        if (mb.opts.aotProfile == AotProfile::ReleaseLto && (clC8 || clC16) && isPolyCompact()) {
+          auto nonNull = mlir::arith::CmpIOp::create(
+              mb.b, loc(), mlir::arith::CmpIPredicate::ne, mb.ptrToPay(objPtr), mb.cI64(0));
+          auto *okB = createBlock();
+          auto *nullB = createBlock();
+          auto *mergeB = createBlock();
+          mergeB->addArgument(mb.ptrTy, loc());
+          mlir::cf::CondBranchOp::create(mb.b, loc(), nonNull, okB, nullB);
+          mb.b.setInsertionPointToStart(okB);
+          auto fp = mlir::LLVM::GEPOp::create(
+              mb.b, loc(), mb.ptrTy, mb.i8Ty, objPtr,
+              llvm::ArrayRef<mlir::LLVM::GEPArg>{edgeByteOff});
+          auto ld = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.ptrTy, fp, /*alignment=*/8);
+          ld.setTbaaAttr(makeFieldTbaa(clC8, edgeByteOff));
+          mlir::cf::BranchOp::create(mb.b, loc(), mergeB, mlir::ValueRange{ld});
+          mb.b.setInsertionPointToStart(nullB);
+          mlir::cf::BranchOp::create(mb.b, loc(), mergeB, mlir::ValueRange{mb.cNullPtr()});
+          mb.b.setInsertionPointToStart(mergeB);
+          refPtr = mergeB->getArgument(0);
+        } else {
+          refPtr = mb.callRet(getRefSym, mb.ptrTy, {objPtr, mb.cI32(edgeByteOff)});
+        }
         auto pPay = mb.ptrToPay(refPtr);
         auto nonNull = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ne, pPay, mb.cI64(0));
         auto tag = mlir::arith::SelectOp::create(
