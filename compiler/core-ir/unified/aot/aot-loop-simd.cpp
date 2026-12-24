@@ -344,6 +344,34 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
           } else return std::nullopt;
         } else return std::nullopt;
       }
+      if (cand->getType()->isIntegerTy(64) && masked) {
+        if (!zextOut && !andOut) return std::nullopt;
+        llvm::SmallPtrSet<const llvm::Value *, 16> zuVis;
+        std::function<bool(const llvm::Value *, unsigned)> hasZeroUpper32 =
+            [&](const llvm::Value *v, unsigned depth) -> bool {
+          if (!v || depth > 8) return false;
+          if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(v)) return ci->getZExtValue() <= 0xFFFFFFFFULL;
+          if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(v)) return ze->getSrcTy()->getIntegerBitWidth() <= 32;
+          if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v); bo && bo->getOpcode() == llvm::Instruction::And) {
+            if (auto *m = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1)); m && m->getZExtValue() <= 0xFFFFFFFFULL) return true;
+            if (auto *m = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0)); m && m->getZExtValue() <= 0xFFFFFFFFULL) return true;
+          }
+          if (!zuVis.insert(v).second) return true;
+          if (auto *si = llvm::dyn_cast<llvm::SelectInst>(v)) {
+            return hasZeroUpper32(si->getTrueValue(), depth + 1) &&
+                   hasZeroUpper32(si->getFalseValue(), depth + 1);
+          }
+          if (auto *pn = llvm::dyn_cast<llvm::PHINode>(v)) {
+            if (pn->getNumIncomingValues() == 0) return false;
+            for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
+              if (!hasZeroUpper32(pn->getIncomingValue(k), depth + 1)) return false;
+            }
+            return true;
+          }
+          return false;
+        };
+        if (!hasZeroUpper32(rInit, 0)) return std::nullopt;
+      }
       IntCondAddRed r;
       r.phi = cand;
       r.initVal = rInit;
@@ -1151,13 +1179,7 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       }
       vecRedExitTotal = veB.CreateAdd(condRed->initVal, hSum, "vec.red.total");
       if (condRed->phi->getType()->isIntegerTy(64) && condRed->mask32) {
-        llvm::Value *maskedTotal = veB.CreateAnd(vecRedExitTotal, veB.getInt64(0xFFFFFFFFULL), "vec.red.mask");
-        if (condRed->andOut) {
-          vecRedExitTotal = maskedTotal;
-        } else {
-          llvm::Value *anyInc = veB.CreateICmpNE(hSum, veB.getInt64(0), "vec.red.any");
-          vecRedExitTotal = veB.CreateSelect(anyInc, maskedTotal, condRed->initVal, "vec.red.sel");
-        }
+        vecRedExitTotal = veB.CreateAnd(vecRedExitTotal, veB.getInt64(0xFFFFFFFFULL), "vec.red.mask");
       }
     }
     llvm::Value *hasTail =
@@ -10110,79 +10132,60 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
     bool condCostNeedsNonNegBnd = false;
     bool condCostNeedsSignedLe = false;
     if (canBulkMultiVersion && isCondCost) {
-      auto stripIntCast = [](llvm::Value *v) -> llvm::Value * {
-        while (true) {
-          if (auto *se = llvm::dyn_cast<llvm::SExtInst>(v)) v = se->getOperand(0);
-          else if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(v)) v = ze->getOperand(0);
-          else if (auto *tr = llvm::dyn_cast<llvm::TruncInst>(v)) v = tr->getOperand(0);
-          else break;
-        }
-        return v;
-      };
-      llvm::Value *ivBase = stripIntCast(bulkPlan.iv);
-      llvm::Value *bndBase = stripIntCast(bulkPlan.boundVal);
-      auto *lhsC = condCostCmp->getOperand(0);
-      auto *rhsC = condCostCmp->getOperand(1);
-      auto predC = condCostCmp->getPredicate();
-      auto sameConstOrVal = [&](llvm::Value *a, llvm::Value *bVal) -> bool {
-        if (a == bVal) return true;
-        auto *ca = llvm::dyn_cast<llvm::ConstantInt>(a);
-        auto *cb = llvm::dyn_cast<llvm::ConstantInt>(bVal);
-        if (ca && cb) return ca->getSExtValue() == cb->getSExtValue();
-        auto *sea = llvm::dyn_cast<llvm::SExtInst>(a);
-        auto *seb = llvm::dyn_cast<llvm::SExtInst>(bVal);
-        if (sea && seb && sea->getOperand(0) == seb->getOperand(0)) return true;
-        auto *zea = llvm::dyn_cast<llvm::ZExtInst>(a);
-        auto *zeb = llvm::dyn_cast<llvm::ZExtInst>(bVal);
-        if (zea && zeb && zea->getOperand(0) == zeb->getOperand(0)) return true;
-        return false;
-      };
-      bool swapped = false;
-      bool opsMatch = false;
-      if (sameConstOrVal(lhsC, ivBase) && sameConstOrVal(rhsC, bndBase)) {
-        opsMatch = true;
-      } else if (sameConstOrVal(rhsC, ivBase) && sameConstOrVal(lhsC, bndBase)) {
-        opsMatch = true;
-        swapped = true;
-      }
       const auto *bsBrCond = llvm::dyn_cast<llvm::BranchInst>(bodyStartB->getTerminator());
       if (bsBrCond && bsBrCond->isConditional() && condCostCmp == bsBrCond->getCondition()) {
         const bool contOnTrue = L->contains(bsBrCond->getSuccessor(0)) && (bsBrCond->getSuccessor(1) == headerExitB);
         if (!contOnTrue) std::swap(stepCostBack, stepCostEntry);
-      } else if (!opsMatch) {
-        canBulkMultiVersion = false;
       } else {
-        if (swapped) predC = llvm::ICmpInst::getSwappedPredicate(predC);
-        const auto invPredC = llvm::ICmpInst::getInversePredicate(predC);
-        const bool sameAsCont = (predC == bulkPlan.contPred);
-        const bool invOfCont = (invPredC == bulkPlan.contPred);
-        const bool sltMatchesNe =
-            (bulkPlan.stepDir == +1 && bulkPlan.strideVal == nullptr &&
-             bulkPlan.contPred == llvm::ICmpInst::ICMP_NE &&
-             (predC == llvm::ICmpInst::ICMP_SLT || predC == llvm::ICmpInst::ICMP_ULT));
-        const bool sgeMatchesNe =
-            (bulkPlan.stepDir == +1 && bulkPlan.strideVal == nullptr &&
-             bulkPlan.contPred == llvm::ICmpInst::ICMP_NE &&
-             (invPredC == llvm::ICmpInst::ICMP_SLT || invPredC == llvm::ICmpInst::ICMP_ULT));
-        if (sameAsCont) {
-          // True on all `tripCount` body iterations, false on the final exiting check.
-        } else if (invOfCont) {
-          std::swap(stepCostBack, stepCostEntry);
-        } else if (sltMatchesNe) {
-          if (predC == llvm::ICmpInst::ICMP_SLT) condCostNeedsSignedLe = true;
-          else condCostNeedsNonNegBnd = true;
-        } else if (sgeMatchesNe) {
-          std::swap(stepCostBack, stepCostEntry);
-          if (invPredC == llvm::ICmpInst::ICMP_SLT) condCostNeedsSignedLe = true;
-          else condCostNeedsNonNegBnd = true;
-        } else {
-          canBulkMultiVersion = false;
+        auto *lhsC = condCostCmp->getOperand(0);
+        auto *rhsC = condCostCmp->getOperand(1);
+        auto predC = condCostCmp->getPredicate();
+        auto sameSameWidth = [](llvm::Value *a, llvm::Value *bVal) -> bool {
+          if (a->getType() != bVal->getType()) return false;
+          if (a == bVal) return true;
+          auto *ca = llvm::dyn_cast<llvm::ConstantInt>(a);
+          auto *cb = llvm::dyn_cast<llvm::ConstantInt>(bVal);
+          return ca && cb && ca->getBitWidth() == cb->getBitWidth() && ca->getValue() == cb->getValue();
+        };
+        llvm::Value *ivV = bulkPlan.iv;
+        llvm::Value *bndV = bulkPlan.boundVal;
+        bool swapped = false;
+        bool opsMatch = false;
+        if (lhsC->getType() == bndV->getType() && rhsC->getType() == bndV->getType()) {
+          if (sameSameWidth(lhsC, ivV) && sameSameWidth(rhsC, bndV)) {
+            opsMatch = true;
+          } else if (sameSameWidth(rhsC, ivV) && sameSameWidth(lhsC, bndV)) {
+            opsMatch = true;
+            swapped = true;
+          }
         }
-        // Reject when `condCostCmp` widens/narrows mismatched bitwidths without matching signedness.
-        if (canBulkMultiVersion && condCostCmp->getOperand(0)->getType()->getIntegerBitWidth() !=
-                                       bulkPlan.boundVal->getType()->getIntegerBitWidth()) {
-          if (condCostCmp->getOperand(0)->getType()->getIntegerBitWidth() <
-              bulkPlan.boundVal->getType()->getIntegerBitWidth()) {
+        if (!opsMatch) {
+          canBulkMultiVersion = false;
+        } else {
+          if (swapped) predC = llvm::ICmpInst::getSwappedPredicate(predC);
+          const auto invPredC = llvm::ICmpInst::getInversePredicate(predC);
+          const bool sameAsCont = (predC == bulkPlan.contPred);
+          const bool invOfCont = (invPredC == bulkPlan.contPred);
+          const bool sltMatchesNe =
+              (bulkPlan.stepDir == +1 && bulkPlan.strideVal == nullptr &&
+               bulkPlan.contPred == llvm::ICmpInst::ICMP_NE &&
+               (predC == llvm::ICmpInst::ICMP_SLT || predC == llvm::ICmpInst::ICMP_ULT));
+          const bool sgeMatchesNe =
+              (bulkPlan.stepDir == +1 && bulkPlan.strideVal == nullptr &&
+               bulkPlan.contPred == llvm::ICmpInst::ICMP_NE &&
+               (invPredC == llvm::ICmpInst::ICMP_SLT || invPredC == llvm::ICmpInst::ICMP_ULT));
+          if (sameAsCont) {
+            // True on all `tripCount` body iterations, false on the final exiting check.
+          } else if (invOfCont) {
+            std::swap(stepCostBack, stepCostEntry);
+          } else if (sltMatchesNe) {
+            if (predC == llvm::ICmpInst::ICMP_SLT) condCostNeedsSignedLe = true;
+            else condCostNeedsNonNegBnd = true;
+          } else if (sgeMatchesNe) {
+            std::swap(stepCostBack, stepCostEntry);
+            if (invPredC == llvm::ICmpInst::ICMP_SLT) condCostNeedsSignedLe = true;
+            else condCostNeedsNonNegBnd = true;
+          } else {
             canBulkMultiVersion = false;
           }
         }
