@@ -17633,24 +17633,33 @@ void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
     while (true) {
       if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(v)) v = ze->getOperand(0);
       else if (auto *se = llvm::dyn_cast<llvm::SExtInst>(v)) v = se->getOperand(0);
-      else if (auto *tr = llvm::dyn_cast<llvm::TruncInst>(v)) v = tr->getOperand(0);
-      else break;
+      else if (auto *tr = llvm::dyn_cast<llvm::TruncInst>(v);
+               tr && tr->getType()->getIntegerBitWidth() >= 32) {
+        v = tr->getOperand(0);
+      } else {
+        break;
+      }
     }
     return v;
   };
 
-  auto isAddConst1 = [&](llvm::Value *v, llvm::PHINode *phi) -> bool {
+  auto isAddConst1 = [&](llvm::Value *v, llvm::PHINode *phi, int64_t initS) -> bool {
+    llvm::Value *origV = v;
     v = stripIntExtLocal(v);
+    bool maskedU32 = false;
     if (auto *ab = llvm::dyn_cast<llvm::BinaryOperator>(v); ab && ab->getOpcode() == llvm::Instruction::And) {
       if (auto *mc = llvm::dyn_cast<llvm::ConstantInt>(ab->getOperand(1));
           mc && mc->getZExtValue() == 0xFFFFFFFFULL) {
+        maskedU32 = true;
         v = stripIntExtLocal(ab->getOperand(0));
       }
     }
+    if ((maskedU32 || v != origV) && initS < 0) return false;
     auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
     if (!bo || bo->getOpcode() != llvm::Instruction::Add) return false;
     llvm::Value *lhs = stripIntExtLocal(bo->getOperand(0));
     llvm::Value *rhs = stripIntExtLocal(bo->getOperand(1));
+    if (initS < 0 && (lhs != bo->getOperand(0) || rhs != bo->getOperand(1))) return false;
     if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(rhs); c && lhs == phi && c->getSExtValue() == 1) return true;
     if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(lhs); c && rhs == phi && c->getSExtValue() == 1) return true;
     return false;
@@ -17765,15 +17774,19 @@ void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
     llvm::Value *op1 = ic->getOperand(1);
     auto pred = ic->getPredicate();
     llvm::ConstantInt *ci = nullptr;
+    llvm::Value *cmpOp = nullptr;
     if (stripIntExtLocal(op0) == iPhi) {
+      cmpOp = op0;
       ci = llvm::dyn_cast<llvm::ConstantInt>(op1);
     } else if (stripIntExtLocal(op1) == iPhi) {
+      cmpOp = op1;
       ci = llvm::dyn_cast<llvm::ConstantInt>(op0);
       pred = llvm::ICmpInst::getSwappedPredicate(pred);
     } else {
       return false;
     }
     if (!ci) return false;
+    if (cmpOp != iPhi && cStart < 0) return false;
     if (exitOnTrue) pred = llvm::ICmpInst::getInversePredicate(pred);
     // Now `pred` means "CONTINUE body" while `i <pred> cEnd`.
     const unsigned bw = iPhi->getType()->getIntegerBitWidth();
@@ -17848,7 +17861,8 @@ void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
         if (!remPhi && pn.getType()->isIntegerTy(64) && pn.getName().starts_with("tsfg.fn.fuel.rem")) {
           remPhi = &pn;
         } else if (!iPhi && (pn.getType()->isIntegerTy(32) || pn.getType()->isIntegerTy(64)) &&
-                   llvm::isa<llvm::ConstantInt>(initV) && isAddConst1(latchV, &pn)) {
+                   llvm::isa<llvm::ConstantInt>(initV) &&
+                   isAddConst1(latchV, &pn, llvm::cast<llvm::ConstantInt>(initV)->getSExtValue())) {
           auto *ci = llvm::cast<llvm::ConstantInt>(initV);
           if (ci->getSExtValue() >= -1024 && ci->getSExtValue() <= 1024) {
             iPhi = &pn;
@@ -18045,6 +18059,7 @@ void unrollConstSmallFuelLoopInFn(llvm::Function &F) {
       }
 
       if (!traceOk || !seenFuel || !remDecInst || !cmpBB || !hotExit || tripN < 2 || tripN > 8) continue;
+      if (sideExits.size() > 8) continue;
       if (prev != latch) continue;
       if (totalBodyInsts > 48 || tripN * totalBodyInsts > 240) continue;
 
