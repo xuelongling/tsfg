@@ -281,7 +281,7 @@ pub const FastAotHeader = extern struct {
     rsv4: ?*anyopaque = null,
     // Track A: Lexical Region Arena bump-pointer fast-path pointers (offsets 256..279)
     region_cur_ptr: ?*?[*]align(8) u8 = null,
-    region_end_ptr: ?*?[*]align(8) u8 = null,
+    region_end_ptr: ?*?[*]u8 = null,
     region_mark_ptr: ?*?[*]align(8) u8 = null,
 };
 

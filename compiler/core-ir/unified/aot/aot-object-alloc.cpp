@@ -716,7 +716,13 @@ bool valueEscapesFn(
       }
       if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(ui)) {
         if (u.getOperandNo() > 1) return true;
-        if (!allowReturn && !isAggOnlyExtracted(iv, isAggOnlyExtracted, 0)) return true;
+        if (!allowReturn) {
+          if (u.getOperandNo() == 1) {
+            const unsigned skippedIdx = isRfFuelReturnPair(iv) ? 1u : 0u;
+            if (iv->getIndices().size() != 1 || iv->getIndices()[0] == skippedIdx) return true;
+          }
+          if (!isAggOnlyExtracted(iv, isAggOnlyExtracted, 0)) return true;
+        }
         if (seen.insert(iv).second) wl.push_back(iv);
         continue;
       }
@@ -2641,6 +2647,11 @@ void rewriteLengthOnlyArrayCallsInModule(llvm::Module &llvmMod) {
   };
   for (llvm::Function &F : llvmMod) {
     if (F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+    std::unique_ptr<llvm::DominatorTree> fDT;
+    auto getDT = [&]() -> llvm::DominatorTree & {
+      if (!fDT) fDT = std::make_unique<llvm::DominatorTree>(F);
+      return *fDT;
+    };
     for (auto &BB : F) {
       for (auto &I : BB) {
         auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
@@ -2724,7 +2735,9 @@ void rewriteLengthOnlyArrayCallsInModule(llvm::Module &llvmMod) {
               const int64_t sOff = off.getSExtValue();
               const int64_t sSz = static_cast<int64_t>(DL.getTypeStoreSize(st->getValueOperand()->getType()));
               site.deadStores.push_back(st);
-              // Collect reaching loads of this exact slot.
+              // Collect reaching loads of this exact slot and verify single-def dominance.
+              llvm::SmallVector<llvm::LoadInst *, 8> slotLoads;
+              llvm::SmallVector<llvm::StoreInst *, 8> slotStores;
               llvm::SmallVector<llvm::Value *, 16> pwl{ai};
               llvm::SmallPtrSet<const llvm::Value *, 32> pseen{ai};
               while (!pwl.empty() && ok) {
@@ -2736,22 +2749,45 @@ void rewriteLengthOnlyArrayCallsInModule(llvm::Module &llvmMod) {
                     continue;
                   }
                   if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(pui)) {
-                    llvm::APInt lo(64, 0);
-                    ld->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, lo, true);
-                    const int64_t lOff = lo.getSExtValue();
-                    const int64_t lSz = static_cast<int64_t>(DL.getTypeStoreSize(ld->getType()));
-                    if (lOff + lSz <= sOff || sOff + sSz <= lOff) continue;
-                    if (!canStoreReachLoad(st, ld, ai, sOff, sSz, DL)) continue;
-                    if (lOff != sOff || lSz != sSz) { ok = false; break; }
-                    site.deadCopyInsts.push_back(ld);
-                    if (seen.insert(ld).second) wl.push_back(ld);
+                    slotLoads.push_back(ld);
+                  } else if (auto *ost = llvm::dyn_cast<llvm::StoreInst>(pui);
+                             ost && pu.getOperandNo() == 1) {
+                    slotStores.push_back(ost);
                   }
                 }
+              }
+              llvm::DominatorTree &DT = getDT();
+              for (llvm::LoadInst *ld : slotLoads) {
+                llvm::APInt lo(64, 0);
+                ld->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, lo, true);
+                const int64_t lOff = lo.getSExtValue();
+                const int64_t lSz = static_cast<int64_t>(DL.getTypeStoreSize(ld->getType()));
+                if (lOff + lSz <= sOff || sOff + sSz <= lOff) continue;
+                if (!canStoreReachLoad(st, ld, ai, sOff, sSz, DL)) continue;
+                if (lOff != sOff || lSz != sSz || !DT.dominates(st, ld)) { ok = false; break; }
+                for (llvm::StoreInst *ost : slotStores) {
+                  if (ost == st) continue;
+                  llvm::APInt oo(64, 0);
+                  ost->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, oo, true);
+                  const int64_t oOff = oo.getSExtValue();
+                  const int64_t oSz = static_cast<int64_t>(DL.getTypeStoreSize(ost->getValueOperand()->getType()));
+                  if (oOff + oSz <= lOff || lOff + lSz <= oOff) continue;
+                  if (canStoreReachLoad(ost, ld, ai, lOff, lSz, DL)) { ok = false; break; }
+                }
+                if (!ok) break;
+                site.deadCopyInsts.push_back(ld);
+                if (seen.insert(ld).second) wl.push_back(ld);
               }
               continue;
             }
             ok = false;
             break;
+          }
+        }
+        if (ok && !site.lenCalls.empty()) {
+          llvm::DominatorTree &DT = getDT();
+          for (llvm::CallInst *lc : site.lenCalls) {
+            if (!DT.dominates(site.call, lc)) { ok = false; break; }
           }
         }
         if (ok && !site.lenCalls.empty()) sites.push_back(std::move(site));
@@ -2791,11 +2827,32 @@ void rewriteLengthOnlyArrayCallsInModule(llvm::Module &llvmMod) {
         if (isPairRet) {
           llvm::Value *rv0 = rb.CreateExtractValue(rv, 0);
           llvm::Value *rv1 = rb.CreateExtractValue(rv, 1);
-          llvm::Value *lenV = rb.CreateCall(arrLenFn, {rb.CreateIntToPtr(rv1, ptrTy)});
+          // Preserve rv0 verbatim; only dereference rv1 on normal returns (`rv0 >> 32 == 0`) with
+          // TAG_ARRAY (7), TAG_REF (5), or dead-tag-cleared 0 and non-null rv1.
+          llvm::Value *statusHi = rb.CreateLShr(rv0, rb.getInt64(32));
+          llvm::Value *tag16 = rb.CreateAnd(rv0, rb.getInt64(0xFFFFULL));
+          llvm::Value *isArrTag = rb.CreateOr(
+              rb.CreateOr(rb.CreateICmpEQ(tag16, rb.getInt64(7ULL)),
+                          rb.CreateICmpEQ(tag16, rb.getInt64(5ULL))),
+              rb.CreateICmpEQ(tag16, rb.getInt64(0ULL)));
+          llvm::Value *canRead = rb.CreateAnd(
+              rb.CreateAnd(rb.CreateICmpEQ(statusHi, rb.getInt64(0ULL)), isArrTag),
+              rb.CreateICmpNE(rv1, rb.getInt64(0ULL)));
+          llvm::BasicBlock *curBB = ri->getParent();
+          llvm::BasicBlock *readBB = llvm::BasicBlock::Create(ctx, "len.read", lenF);
+          llvm::BasicBlock *retBB = llvm::BasicBlock::Create(ctx, "len.ret", lenF);
+          rb.CreateCondBr(canRead, readBB, retBB);
+          llvm::IRBuilder<> rdb(readBB);
+          llvm::Value *lenV = rdb.CreateCall(arrLenFn, {rdb.CreateIntToPtr(rv1, ptrTy)});
+          rdb.CreateBr(retBB);
+          llvm::IRBuilder<> rtb(retBB);
+          llvm::PHINode *lenPhi = rtb.CreatePHI(i32Ty, 2, "len.phi");
+          lenPhi->addIncoming(rtb.getInt32(0), curBB);
+          lenPhi->addIncoming(lenV, readBB);
           llvm::Value *agg = llvm::UndefValue::get(retTy);
-          agg = rb.CreateInsertValue(agg, rv0, 0);
-          agg = rb.CreateInsertValue(agg, rb.CreateZExt(lenV, i64Ty), 1);
-          rb.CreateRet(agg);
+          agg = rtb.CreateInsertValue(agg, rv0, 0);
+          agg = rtb.CreateInsertValue(agg, rtb.CreateZExt(lenPhi, i64Ty), 1);
+          rtb.CreateRet(agg);
         } else {
           llvm::Value *ptrV = rv->getType()->isPointerTy() ? rv : rb.CreateIntToPtr(rv, ptrTy);
           llvm::Value *lenV = rb.CreateCall(arrLenFn, {ptrV});
