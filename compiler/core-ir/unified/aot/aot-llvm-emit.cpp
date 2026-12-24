@@ -1,4 +1,3 @@
-#include <cstdlib>
 // SPDX-License-Identifier: MIT
 #include "aot-loop-simd.h"
 #include "aot-module-ctx.h"
@@ -34,9 +33,13 @@
 #include "llvm/Target/TargetOptions.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/IR/Intrinsics.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Analysis/ConstantFolding.h"
+#include "llvm/Analysis/LoopInfo.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Local.h"
 #include <map>
 #include <mutex>
@@ -1578,7 +1581,6 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     inlineAllCallsToWrapper(orig, w);
     finalizeBridgedOrig(orig, slowOut);
   }
-
 
   // 10a2. tsfg_rt_array_push(ptr eng, ptr arr, i64 lo, i64 hi) -> i32
   if (llvm::Function *slowOut = nullptr;
@@ -3721,6 +3723,721 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     b.CreateRetVoid();
     inlineCompactCallsWithOffsetTbaa(orig, w, /*isC8=*/false, /*argIdx=*/3, /*isSlotIdx=*/false, paySt);
     if (orig->use_empty()) orig->eraseFromParent();
+  }
+
+  // 18a0. Hoist invariant `__tsfg_rt_packed_arr_{get,set}` `(bytes.ptr, aux_u32)` headers out of
+  // no-alloc/no-resize loops (e.g. `game-grid-astar` grid/heap, `game-ecs-boids` SoA).
+  // Preserves exact OOB/append/resize semantics via cold `tsfg_rt_array_{get,set}` slow paths.
+  {
+    llvm::Function *pkGet = llvmMod.getFunction("__tsfg_rt_packed_arr_get");
+    llvm::Function *pkSet = llvmMod.getFunction("__tsfg_rt_packed_arr_set");
+    if ((pkGet && pkGet->isDeclaration() && !pkGet->use_empty() && pkGet->getReturnType() == pairTy) ||
+        (pkSet && pkSet->isDeclaration() && !pkSet->use_empty() && pkSet->arg_size() == 6)) {
+      if (!(pkGet && pkGet->isDeclaration() && pkGet->getReturnType() == pairTy)) pkGet = nullptr;
+      if (!(pkSet && pkSet->isDeclaration() && pkSet->arg_size() == 6)) pkSet = nullptr;
+
+      auto isSafeHoistLoopCall = [&](const llvm::CallBase *cb) -> bool {
+        if (auto *ii = llvm::dyn_cast<llvm::IntrinsicInst>(cb)) {
+          return !ii->mayWriteToMemory() || ii->getIntrinsicID() == llvm::Intrinsic::lifetime_start ||
+                 ii->getIntrinsicID() == llvm::Intrinsic::lifetime_end;
+        }
+        const llvm::Function *callee = cb->getCalledFunction();
+        if (!callee) return false;
+        if (callee == pkGet || callee == pkSet) return true;
+        llvm::StringRef cn = callee->getName();
+        return cn == "tsfg_rt_fuel_step" || cn == "__tsfg_rt_fuel_loop_begin" ||
+               cn == "__tsfg_rt_fuel_loop_commit" || cn == "tsfg_rt_set_trap" ||
+               cn == "tsfg_rt_get_trap" || cn == "tsfg_rt_record_aot_frame" ||
+               cn == "tsfg_rt_pop_shadow_frame" || cn == "__tsfg_noalias_view_ptr" ||
+               cn == "tsfg_rt_global_get";
+      };
+      auto isSafeHoistPtrBase = [&](const llvm::Value *ptr, auto &self, unsigned depth) -> bool {
+        if (!ptr || depth > 6) return false;
+        const llvm::Value *b = ptr->stripInBoundsOffsets();
+        if (llvm::isa<llvm::AllocaInst>(b)) return true;
+        if (auto *cb = llvm::dyn_cast<llvm::CallBase>(b)) {
+          if (auto *cal = cb->getCalledFunction(); cal && cal->getName() == "__tsfg_noalias_view_ptr") {
+            return self(cb->getArgOperand(0), self, depth + 1);
+          }
+          return false;
+        }
+        if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(b)) {
+          return self(sel->getTrueValue(), self, depth + 1) &&
+                 self(sel->getFalseValue(), self, depth + 1);
+        }
+        if (auto *li = llvm::dyn_cast<llvm::LoadInst>(b)) {
+          const llvm::Value *lp = li->getPointerOperand()->stripPointerCasts();
+          if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(lp)) {
+            llvm::APInt off(64, 0);
+            if (gep->accumulateConstantOffset(llvmMod.getDataLayout(), off) && off.getSExtValue() == 48) {
+              return true;
+            }
+          }
+          if (auto *l2 = llvm::dyn_cast<llvm::LoadInst>(lp)) {
+            if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(l2->getPointerOperand()->stripPointerCasts())) {
+              llvm::APInt off(64, 0);
+              if (gep->accumulateConstantOffset(llvmMod.getDataLayout(), off)) {
+                int64_t o = off.getSExtValue();
+                if (o == 0 || o == 8 || o == 16 || o == 32) {
+                  const llvm::Value *engCand = gep->getPointerOperand()->stripPointerCasts();
+                  if (auto *arg = llvm::dyn_cast<llvm::Argument>(engCand); arg && arg->getArgNo() == 0) {
+                    return true;
+                  }
+                }
+              }
+            }
+          }
+          if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(lp)) {
+            bool anyStore = false;
+            for (const llvm::User *u : ai->users()) {
+              if (auto *si = llvm::dyn_cast<llvm::StoreInst>(u)) {
+                if (si->getPointerOperand()->stripPointerCasts() != ai) return false;
+                anyStore = true;
+                if (!self(si->getValueOperand(), self, depth + 1)) return false;
+              } else if (!llvm::isa<llvm::LoadInst>(u) && !llvm::isa<llvm::BitCastInst>(u)) {
+                return false;
+              }
+            }
+            return anyStore;
+          }
+        }
+        return false;
+      };
+      auto isSafeHoistLoopStore = [&](const llvm::StoreInst *si) -> bool {
+        if (auto *as = si->getMetadata(llvm::LLVMContext::MD_alias_scope); as && as->getNumOperands() >= 1) {
+          bool allSafe = true;
+          for (const llvm::MDOperand &op : as->operands()) {
+            auto *sc = llvm::dyn_cast<llvm::MDNode>(op.get());
+            if (!sc || sc->getNumOperands() < 3) { allSafe = false; break; }
+            auto *ns = llvm::dyn_cast<llvm::MDString>(sc->getOperand(2));
+            if (!ns) { allSafe = false; break; }
+            llvm::StringRef sn = ns->getString();
+            if (sn == "gc_hdr" || sn == "gc_ctrl" || sn == "gc_mark_ro") return false;
+            if (!(sn == "payload" || sn == "pay_scalar" || sn == "fuel" ||
+                  sn == "trap_exc" || sn == "byte_cur_off" || sn == "scratch_meta" ||
+                  sn.starts_with("view_slot_"))) {
+              allSafe = false;
+              break;
+            }
+          }
+          if (allSafe) return true;
+        }
+        return isSafeHoistPtrBase(si->getPointerOperand(), isSafeHoistPtrBase, 0);
+      };
+      const llvm::DataLayout &dl = llvmMod.getDataLayout();
+      auto resolveAllocaOffset = [&](const llvm::Value *p) -> std::pair<const llvm::AllocaInst *, int64_t> {
+        const llvm::Value *cur = p->stripPointerCasts();
+        int64_t totalOff = 0;
+        for (unsigned d = 0; d < 8; ++d) {
+          if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(cur)) {
+            return {ai, totalOff};
+          }
+          if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(cur)) {
+            llvm::APInt off(64, 0);
+            if (!gep->accumulateConstantOffset(dl, off)) return {nullptr, 0};
+            totalOff += off.getSExtValue();
+            cur = gep->getPointerOperand()->stripPointerCasts();
+            continue;
+          }
+          return {nullptr, 0};
+        }
+        return {nullptr, 0};
+      };
+      auto isSameBase = [&](const llvm::Value *p, const llvm::AllocaInst *target) -> bool {
+        llvm::SmallDenseSet<const llvm::Value *, 16> vis;
+        llvm::SmallVector<const llvm::Value *, 16> wl = {p};
+        vis.insert(p);
+        while (!wl.empty()) {
+          if (vis.size() > 64) return true;
+          const llvm::Value *cur = wl.pop_back_val();
+          if (cur == target) return true;
+          if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+            const llvm::Value *base = gep->getPointerOperand();
+            if (vis.insert(base).second) wl.push_back(base);
+          } else if (auto *bc = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
+            const llvm::Value *src = bc->getOperand(0);
+            if (vis.insert(src).second) wl.push_back(src);
+          } else if (auto *asc = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(cur)) {
+            const llvm::Value *src = asc->getOperand(0);
+            if (vis.insert(src).second) wl.push_back(src);
+          } else if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(cur)) {
+            if (vis.insert(sel->getTrueValue()).second) wl.push_back(sel->getTrueValue());
+            if (vis.insert(sel->getFalseValue()).second) wl.push_back(sel->getFalseValue());
+          } else if (auto *pn = llvm::dyn_cast<llvm::PHINode>(cur)) {
+            for (const llvm::Value *inc : pn->incoming_values()) {
+              if (vis.insert(inc).second) wl.push_back(inc);
+            }
+          }
+        }
+        return false;
+      };
+      struct UnwrappedArr {
+        llvm::Value *key = nullptr;
+        const llvm::AllocaInst *baseAlloca = nullptr;
+        int64_t byteOff = 0;
+        llvm::Align loadAlign{4};
+        bool isAlloca = false;
+        bool isIntToPtr = false;
+      };
+      auto unwrapLoopInvariantArr = [&](llvm::Value *v, llvm::Loop *L) -> UnwrappedArr {
+        bool sawInt = false;
+        llvm::Value *cur = v;
+        while (true) {
+          if (auto *itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+            sawInt = true;
+            cur = itp->getOperand(0);
+          } else if (auto *bc = llvm::dyn_cast<llvm::BitCastInst>(cur)) {
+            cur = bc->getOperand(0);
+          } else if (auto *asc = llvm::dyn_cast<llvm::AddrSpaceCastInst>(cur)) {
+            cur = asc->getOperand(0);
+          } else {
+            break;
+          }
+        }
+        if (L->isLoopInvariant(cur)) {
+          return {cur, nullptr, 0, llvm::Align(1), false, cur->getType()->isIntegerTy(64) || (sawInt && cur->getType()->isIntegerTy())};
+        }
+        if (auto *li = llvm::dyn_cast<llvm::LoadInst>(cur)) {
+          auto [ai, off] = resolveAllocaOffset(li->getPointerOperand());
+          if (ai) {
+            const int64_t lBytes = static_cast<int64_t>(dl.getTypeStoreSize(li->getType()));
+            for (llvm::BasicBlock *bb : L->blocks()) {
+              for (llvm::Instruction &inst : *bb) {
+                if (auto *si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                  const llvm::Value *sp = si->getPointerOperand();
+                  auto [sai, soff] = resolveAllocaOffset(sp);
+                  if (sai == ai) {
+                    const int64_t sBytes = static_cast<int64_t>(dl.getTypeStoreSize(si->getValueOperand()->getType()));
+                    if (soff < off + lBytes && off < soff + sBytes) return {};
+                  } else if (isSameBase(sp, ai)) {
+                    return {};
+                  }
+                }
+              }
+            }
+            return {const_cast<llvm::AllocaInst *>(ai), ai, off, li->getAlign(), true, li->getType()->isIntegerTy(64)};
+          }
+        }
+        return {};
+      };
+
+      struct HoistPkGroup {
+        llvm::Value *key = nullptr;
+        const llvm::AllocaInst *baseAlloca = nullptr;
+        int64_t byteOff = 0;
+        llvm::Align loadAlign{4};
+        bool isAlloca = false;
+        bool isIntToPtr = false;
+        llvm::Value *eng = nullptr;
+        uint32_t expectedKind = 0; // 6=i32, 7=u32, 8=f32, 11=f64
+        bool conflict = false;
+        bool hasWrites = false;
+        llvm::SmallVector<llvm::CallBase *, 16> gets;
+        llvm::SmallVector<llvm::CallBase *, 16> sets;
+        llvm::Value *preArr = nullptr;
+        llvm::Value *initPtr = nullptr;
+        llvm::Value *initLen = nullptr;
+        llvm::AllocaInst *ptrSlot = nullptr;
+        llvm::AllocaInst *lenSlot = nullptr;
+      };
+
+      llvm::Function *arrGetSlow = nullptr;
+      llvm::Function *arrSetSlow = nullptr;
+
+      for (llvm::Function &f : llvmMod) {
+        if (f.isDeclaration() || f.empty() || f.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+        bool touchesPk = false;
+        for (llvm::BasicBlock &bb : f) {
+          for (llvm::Instruction &inst : bb) {
+            if (auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+              const llvm::Function *cal = cb->getCalledFunction();
+              if (cal && (cal == pkGet || cal == pkSet)) { touchesPk = true; break; }
+            }
+          }
+          if (touchesPk) break;
+        }
+        if (!touchesPk) continue;
+
+        llvm::DominatorTree DT(f);
+        llvm::LoopInfo LI(DT);
+        llvm::SmallVector<llvm::Loop *, 8> work(LI.begin(), LI.end());
+        while (!work.empty()) {
+          llvm::Loop *L = work.pop_back_val();
+          bool loopSafe = true;
+          llvm::SmallVector<llvm::CallBase *, 32> arrGets;
+          llvm::SmallVector<llvm::CallBase *, 32> arrSets;
+          for (llvm::BasicBlock *bb : L->blocks()) {
+            for (llvm::Instruction &inst : *bb) {
+              if (auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst)) {
+                if (!isSafeHoistLoopCall(cb)) { loopSafe = false; break; }
+                if (cb->getCalledFunction() == pkGet) arrGets.push_back(cb);
+                else if (cb->getCalledFunction() == pkSet) arrSets.push_back(cb);
+              } else if (auto *si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                if (!isSafeHoistLoopStore(si)) { loopSafe = false; break; }
+              }
+            }
+            if (!loopSafe) break;
+          }
+          if (!loopSafe) {
+            for (llvm::Loop *sub : *L) work.push_back(sub);
+            continue;
+          }
+          if (arrGets.empty() && arrSets.empty()) continue;
+
+          llvm::DenseMap<std::tuple<llvm::Value *, int64_t, uint8_t>, size_t> groupIdx;
+          llvm::SmallVector<HoistPkGroup, 8> groups;
+          auto addToGroup = [&](llvm::CallBase *cb, bool isSet) {
+            llvm::Value *eng = cb->getArgOperand(0);
+            if (!L->isLoopInvariant(eng)) return;
+            auto *kci = llvm::dyn_cast<llvm::ConstantInt>(cb->getArgOperand(3));
+            if (!kci) return;
+            uint32_t ck = static_cast<uint32_t>(kci->getZExtValue());
+            if (ck != 6u && ck != 7u && ck != 8u && ck != 11u) return;
+            llvm::Value *arrV = cb->getArgOperand(1);
+            UnwrappedArr ua = unwrapLoopInvariantArr(arrV, L);
+            if (!ua.key) return;
+            auto gKey = std::make_tuple(ua.key, ua.byteOff, static_cast<uint8_t>(ua.isAlloca ? 1 : 0));
+            auto [it, inserted] = groupIdx.try_emplace(gKey, groups.size());
+            if (inserted) {
+              HoistPkGroup g;
+              g.key = ua.key;
+              g.baseAlloca = ua.baseAlloca;
+              g.byteOff = ua.byteOff;
+              g.loadAlign = ua.loadAlign;
+              g.isAlloca = ua.isAlloca;
+              g.isIntToPtr = ua.isIntToPtr;
+              g.eng = eng;
+              g.expectedKind = ck;
+              groups.push_back(std::move(g));
+            }
+            auto &g = groups[it->second];
+            if (g.eng != eng || g.expectedKind != ck || g.isAlloca != ua.isAlloca || g.isIntToPtr != ua.isIntToPtr) {
+              g.conflict = true;
+              return;
+            }
+            if (isSet) { g.hasWrites = true; g.sets.push_back(cb); }
+            else { g.gets.push_back(cb); }
+          };
+          for (auto *cb : arrGets) addToGroup(cb, false);
+          for (auto *cb : arrSets) addToGroup(cb, true);
+
+          llvm::SmallVector<HoistPkGroup *, 8> active;
+          for (auto &g : groups) {
+            if (!g.conflict && (!g.gets.empty() || !g.sets.empty())) active.push_back(&g);
+          }
+          if (active.empty()) continue;
+
+          size_t totalGrowableSets = 0;
+          for (llvm::CallBase *cb : arrSets) {
+            if (!cb->hasFnAttr("tsfg-no-gc")) ++totalGrowableSets;
+          }
+          if (totalGrowableSets > 0) {
+            // Unrooted SSA array pointers are not updated by Moving GC during append-by-1 resize;
+            // only hoist framemem-backed (ShadowFrame-rooted) arrays when a growable write is present.
+            llvm::SmallVector<HoistPkGroup *, 8> rooted;
+            for (HoistPkGroup *gp : active) {
+              if (gp->isAlloca) rooted.push_back(gp);
+            }
+            active.swap(rooted);
+          }
+          size_t activeGrowableSets = 0;
+          bool anyWrite = false;
+          size_t totalSets = 0;
+          for (HoistPkGroup *gp : active) {
+            if (gp->hasWrites) anyWrite = true;
+            totalSets += gp->sets.size();
+            for (llvm::CallBase *cb : gp->sets) {
+              if (!cb->hasFnAttr("tsfg-no-gc")) ++activeGrowableSets;
+            }
+          }
+          if (activeGrowableSets != totalGrowableSets || active.empty()) {
+            for (llvm::Loop *sub : *L) work.push_back(sub);
+            continue;
+          }
+
+          llvm::BasicBlock *pre = L->getLoopPreheader();
+          if (!pre) {
+            llvm::BasicBlock *hdr = L->getHeader();
+            bool canSplit = !hdr->isEHPad();
+            llvm::SmallVector<llvm::BasicBlock *, 4> outsidePreds;
+            for (llvm::BasicBlock *pred : llvm::predecessors(hdr)) {
+              if (!L->contains(pred)) {
+                if (llvm::isa<llvm::IndirectBrInst>(pred->getTerminator())) canSplit = false;
+                outsidePreds.push_back(pred);
+              }
+            }
+            if (canSplit && !outsidePreds.empty()) {
+              pre = llvm::SplitBlockPredecessors(hdr, outsidePreds, ".pk.ph", &DT, &LI);
+            }
+            if (!pre) {
+              for (llvm::Loop *sub : *L) work.push_back(sub);
+              continue;
+            }
+          }
+
+          auto *nullPtr = llvm::ConstantPointerNull::get(ptrTy);
+          llvm::IRBuilder<> eb(&f.getEntryBlock(), f.getEntryBlock().getFirstInsertionPt());
+          auto *preTerm = pre->getTerminator();
+
+          auto loadGroupArr = [&](llvm::IRBuilder<> &b, HoistPkGroup *gp) -> llvm::Value * {
+            if (gp->isAlloca) {
+              llvm::Value *slotPtr = gp->byteOff == 0
+                                         ? static_cast<llvm::Value *>(const_cast<llvm::AllocaInst *>(gp->baseAlloca))
+                                         : gepByteOffset(b, i8Ty, const_cast<llvm::AllocaInst *>(gp->baseAlloca), gp->byteOff);
+              llvm::Type *ldTy = gp->isIntToPtr ? static_cast<llvm::Type *>(i64Ty) : static_cast<llvm::Type *>(ptrTy);
+              auto *ld = b.CreateAlignedLoad(ldTy, slotPtr, gp->loadAlign);
+              return gp->isIntToPtr ? b.CreateIntToPtr(ld, ptrTy) : static_cast<llvm::Value *>(ld);
+            }
+            return gp->isIntToPtr ? b.CreateIntToPtr(gp->key, ptrTy) : gp->key;
+          };
+
+          // Pass 1: hoist preheader header checks & allocate slots (all active groups use slots
+          // whenever anyWrite is true so post-GC/post-resize refresh handles Moving GC evacuation
+          // and aliasing without dangling pointers).
+          for (HoistPkGroup *gp : active) {
+            llvm::IRBuilder<> pb(preTerm);
+            gp->preArr = loadGroupArr(pb, gp);
+          }
+
+          for (HoistPkGroup *gp : active) {
+            const uint32_t ek = gp->expectedKind;
+            const uint64_t elemBytes = (ek == 11u) ? 8ULL : 4ULL;
+
+            llvm::IRBuilder<> pb(preTerm);
+            llvm::Value *preArr = gp->preArr;
+            llvm::Value *ok0 = pb.CreateAnd(
+                pb.CreateICmpEQ(ldScoped(pb, i32Ty, loadFastHdrPtr(pb, gp->eng, 16), asTrap, naTrap), pb.getInt32(0)),
+                pb.CreateICmpNE(preArr, nullPtr));
+            llvm::BasicBlock *curBB = pb.GetInsertBlock();
+            llvm::BasicBlock *contBB = curBB->splitBasicBlock(pb.GetInsertPoint(), "ph.pk.cont");
+            curBB->getTerminator()->eraseFromParent();
+            auto *chkBB = llvm::BasicBlock::Create(ctx, "ph.pk.chk", &f, contBB);
+            auto *okBB = llvm::BasicBlock::Create(ctx, "ph.pk.ok", &f, contBB);
+            pb.SetInsertPoint(curBB);
+            pb.CreateCondBr(ok0, chkBB, contBB, hotWeights);
+            pb.SetInsertPoint(chkBB);
+            auto *k = ldScoped(pb, i8Ty, gepByteOffset(pb, i8Ty, preArr, 104), asGcHdr, naGcHdr);
+            auto *ax = ldScoped(pb, i64Ty, gepByteOffset(pb, i8Ty, preArr, 64), asGcHdr, naGcHdr);
+            auto *al = ldScoped(pb, i32Ty, gepByteOffset(pb, i8Ty, preArr, 96), asGcHdr, naGcHdr);
+            auto *bl = ldScoped(pb, i64Ty, gepByteOffset(pb, i8Ty, preArr, 56), asGcHdr, naGcHdr);
+            auto *reqB = pb.CreateMul(pb.CreateZExt(al, i64Ty), pb.getInt64(elemBytes));
+            auto *ok = pb.CreateAnd(
+                pb.CreateAnd(pb.CreateICmpEQ(k, pb.getInt8(2)), pb.CreateICmpEQ(ax, pb.getInt64(ek))),
+                pb.CreateICmpULE(reqB, bl));
+            pb.CreateCondBr(ok, okBB, contBB, hotWeights);
+            pb.SetInsertPoint(okBB);
+            auto *bp = ldScoped(pb, ptrTy, gepByteOffset(pb, i8Ty, preArr, 48), asGcHdr, naGcHdr);
+            pb.CreateBr(contBB);
+            pb.SetInsertPoint(contBB, contBB->getFirstInsertionPt());
+            auto *initPtr = pb.CreatePHI(ptrTy, 3, "ph.pk.ptr");
+            initPtr->addIncoming(nullPtr, curBB);
+            initPtr->addIncoming(nullPtr, chkBB);
+            initPtr->addIncoming(bp, okBB);
+            auto *initLen = pb.CreatePHI(i32Ty, 3, "ph.pk.len");
+            initLen->addIncoming(pb.getInt32(0), curBB);
+            initLen->addIncoming(pb.getInt32(0), chkBB);
+            initLen->addIncoming(al, okBB);
+            gp->initPtr = initPtr;
+            gp->initLen = initLen;
+            preTerm = contBB->getTerminator();
+            pre = contBB;
+
+            if (anyWrite) {
+              gp->ptrSlot = eb.CreateAlloca(ptrTy, nullptr, "ph.ptr.slot");
+              gp->lenSlot = eb.CreateAlloca(i32Ty, nullptr, "ph.len.slot");
+              llvm::IRBuilder<> sb(preTerm);
+              sb.CreateStore(initPtr, gp->ptrSlot);
+              sb.CreateStore(initLen, gp->lenSlot);
+            }
+          }
+
+          // Shared cold helper returning {bytes.ptr, aux_u32} (0 len on invalid) so ptrSlot/lenSlot never escape.
+          llvm::Function *refreshHelperFn = nullptr;
+          llvm::StructType *ptrLenTy = llvm::StructType::get(ctx, {ptrTy, i32Ty});
+          if (totalSets >= 1) {
+            llvm::StringRef refName = "__tsfg_pk_refresh_val";
+            if (auto *existing = llvmMod.getFunction(refName)) {
+              refreshHelperFn = existing;
+            } else {
+              auto *ft = llvm::FunctionType::get(ptrLenTy, {ptrTy, i64Ty, i64Ty}, false);
+              refreshHelperFn = llvm::Function::Create(ft, llvm::GlobalValue::InternalLinkage, refName, &llvmMod);
+              stampFastInlineHelperAttrs(refreshHelperFn, targetCpu, defaultFeatures);
+              refreshHelperFn->removeFnAttr(llvm::Attribute::AlwaysInline);
+              refreshHelperFn->addFnAttr(llvm::Attribute::NoInline);
+              refreshHelperFn->addFnAttr(llvm::Attribute::Cold);
+              refreshHelperFn->addFnAttr(llvm::Attribute::NoUnwind);
+              auto *re = llvm::BasicBlock::Create(ctx, "entry", refreshHelperFn);
+              auto *rchk = llvm::BasicBlock::Create(ctx, "rchk", refreshHelperFn);
+              auto *rok = llvm::BasicBlock::Create(ctx, "rok", refreshHelperFn);
+              auto *rbad = llvm::BasicBlock::Create(ctx, "rbad", refreshHelperFn);
+              llvm::Value *rArr = refreshHelperFn->getArg(0);
+              llvm::Value *rEk = refreshHelperFn->getArg(1);
+              llvm::Value *rElemB = refreshHelperFn->getArg(2);
+              llvm::IRBuilder<> rb(re);
+              rb.CreateCondBr(rb.CreateICmpNE(rArr, nullPtr), rchk, rbad);
+              rb.SetInsertPoint(rchk);
+              auto *rk = ldScoped(rb, i8Ty, gepByteOffset(rb, i8Ty, rArr, 104), asGcHdr, naGcHdr);
+              auto *rax = ldScoped(rb, i64Ty, gepByteOffset(rb, i8Ty, rArr, 64), asGcHdr, naGcHdr);
+              auto *ral = ldScoped(rb, i32Ty, gepByteOffset(rb, i8Ty, rArr, 96), asGcHdr, naGcHdr);
+              auto *rbl = ldScoped(rb, i64Ty, gepByteOffset(rb, i8Ty, rArr, 56), asGcHdr, naGcHdr);
+              auto *rreqB = rb.CreateMul(rb.CreateZExt(ral, i64Ty), rElemB);
+              auto *ok = rb.CreateAnd(
+                  rb.CreateAnd(rb.CreateICmpEQ(rk, rb.getInt8(2)), rb.CreateICmpEQ(rax, rEk)),
+                  rb.CreateICmpULE(rreqB, rbl));
+              rb.CreateCondBr(ok, rok, rbad);
+              rb.SetInsertPoint(rok);
+              llvm::Value *bp = ldScoped(rb, ptrTy, gepByteOffset(rb, i8Ty, rArr, 48), asGcHdr, naGcHdr);
+              llvm::Value *res = llvm::UndefValue::get(ptrLenTy);
+              res = rb.CreateInsertValue(res, bp, 0);
+              res = rb.CreateInsertValue(res, ral, 1);
+              rb.CreateRet(res);
+              rb.SetInsertPoint(rbad);
+              llvm::Value *zres = llvm::UndefValue::get(ptrLenTy);
+              zres = rb.CreateInsertValue(zres, nullPtr, 0);
+              zres = rb.CreateInsertValue(zres, rb.getInt32(0), 1);
+              rb.CreateRet(zres);
+            }
+          }
+
+          // Match an immediate trap check at the top of contBB so fastBB jumps straight to noTrapBB.
+          auto matchLeadingTrapCheck = [&](llvm::BasicBlock *contBB, llvm::CallBase *cb,
+                                           llvm::BasicBlock *&noTrapBB, llvm::BasicBlock *&trapBB) -> bool {
+            auto it = contBB->begin();
+            while (it != contBB->end() && llvm::isa<llvm::PHINode>(&*it)) ++it;
+            if (it != contBB->end() && &*it == cb) ++it;
+            llvm::GetElementPtrInst *gep16 = nullptr;
+            llvm::LoadInst *ptrLd = nullptr;
+            if (it != contBB->end()) {
+              if (auto *g = llvm::dyn_cast<llvm::GetElementPtrInst>(&*it)) {
+                llvm::APInt off(64, 0);
+                if (g->accumulateConstantOffset(dl, off) && off.getSExtValue() == 16 &&
+                    g->getPointerOperand() == cb->getArgOperand(0)) {
+                  gep16 = g;
+                  ++it;
+                }
+              }
+            }
+            if (gep16 && it != contBB->end()) {
+              if (auto *pl = llvm::dyn_cast<llvm::LoadInst>(&*it);
+                  pl && pl->getType()->isPointerTy() && pl->getPointerOperand() == gep16) {
+                ptrLd = pl;
+                ++it;
+              }
+            }
+            if (it == contBB->end()) return false;
+            auto *li = llvm::dyn_cast<llvm::LoadInst>(&*it);
+            if (!li || !li->getType()->isIntegerTy(32)) return false;
+            if (gep16 && ptrLd && li->getPointerOperand() != ptrLd) return false;
+            bool isTrapLoad = false;
+            if (auto *as = li->getMetadata(llvm::LLVMContext::MD_alias_scope)) {
+              for (const llvm::MDOperand &op : as->operands()) {
+                if (auto *sc = llvm::dyn_cast<llvm::MDNode>(op.get()); sc && sc->getNumOperands() >= 3) {
+                  if (auto *ns = llvm::dyn_cast<llvm::MDString>(sc->getOperand(2)); ns && ns->getString() == "trap_exc") {
+                    isTrapLoad = true;
+                  }
+                }
+              }
+            }
+            if (!isTrapLoad) return false;
+            ++it;
+            if (it == contBB->end()) return false;
+            auto *ic = llvm::dyn_cast<llvm::ICmpInst>(&*it);
+            if (!ic || !ic->isEquality()) return false;
+            llvm::Value *op0 = ic->getOperand(0), *op1 = ic->getOperand(1);
+            auto *c0 = llvm::dyn_cast<llvm::ConstantInt>(op1);
+            if (op0 != li || !c0 || !c0->isZero()) return false;
+            ++it;
+            if (it == contBB->end()) return false;
+            auto *br = llvm::dyn_cast<llvm::BranchInst>(&*it);
+            if (!br || !br->isConditional() || br->getCondition() != ic) return false;
+            if (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ) {
+              noTrapBB = br->getSuccessor(0);
+              trapBB = br->getSuccessor(1);
+            } else {
+              noTrapBB = br->getSuccessor(1);
+              trapBB = br->getSuccessor(0);
+            }
+            if (!noTrapBB || !trapBB || noTrapBB == contBB || trapBB == contBB || noTrapBB == trapBB) return false;
+            return noTrapBB->getUniquePredecessor() == contBB &&
+                   (noTrapBB->empty() || !llvm::isa<llvm::PHINode>(&noTrapBB->front()));
+          };
+          auto trapPathCannotReachUsers = [&](llvm::BasicBlock *trapBB, llvm::BasicBlock *contBB,
+                                              llvm::CallBase *cb) -> bool {
+            if (cb->use_empty()) return true;
+            llvm::SmallDenseSet<llvm::BasicBlock *, 16> trapReach;
+            llvm::SmallVector<llvm::BasicBlock *, 16> wl = {trapBB};
+            trapReach.insert(trapBB);
+            while (!wl.empty()) {
+              llvm::BasicBlock *cur = wl.pop_back_val();
+              if (trapReach.size() > 16) return false;
+              for (llvm::BasicBlock *succ : llvm::successors(cur)) {
+                if (succ == contBB) return false;
+                if (trapReach.insert(succ).second) wl.push_back(succ);
+              }
+            }
+            for (const llvm::User *u : cb->users()) {
+              auto *ui = llvm::dyn_cast<llvm::Instruction>(u);
+              if (!ui || ui->getParent() == contBB || trapReach.contains(ui->getParent())) return false;
+              if (auto *pn = llvm::dyn_cast<llvm::PHINode>(ui)) {
+                for (unsigned i = 0; i < pn->getNumIncomingValues(); ++i) {
+                  if (pn->getIncomingValue(i) == cb) {
+                    llvm::BasicBlock *ib = pn->getIncomingBlock(i);
+                    if (ib == contBB || trapReach.contains(ib)) return false;
+                  }
+                }
+              }
+            }
+            return true;
+          };
+
+          // Pass 2: rewrite gets & sets.
+          for (HoistPkGroup *gp : active) {
+            const uint32_t ek = gp->expectedKind;
+            llvm::Type *elemTy = (ek == 11u) ? i64Ty : i32Ty;
+            const uint16_t retTag = (ek == 6u) ? 3u : (ek == 7u) ? 11u : (ek == 8u) ? 13u : 4u;
+
+            if (!gp->gets.empty() && !arrGetSlow) {
+              arrGetSlow = getSlowSretCallee("tsfg_rt_array_get", {ptrTy, ptrTy, i32Ty});
+            }
+            if (!gp->sets.empty() && !arrSetSlow) {
+              arrSetSlow = getSlowValPtrCallee("tsfg_rt_array_set", voidTy, {ptrTy, ptrTy, i32Ty, i64Ty, i64Ty}, 3);
+            }
+
+            for (llvm::CallBase *cb : gp->gets) {
+              llvm::BasicBlock *bb = cb->getParent();
+              llvm::BasicBlock *gContBB = bb->splitBasicBlock(cb->getIterator(), "ha.g.cont");
+              bb->getTerminator()->eraseFromParent();
+              auto *fastBB = llvm::BasicBlock::Create(ctx, "ha.g.fast", &f, gContBB);
+              auto *slowBB = llvm::BasicBlock::Create(ctx, "ha.g.slow", &f, gContBB);
+              llvm::Value *engV = cb->getArgOperand(0);
+              llvm::Value *arrV = cb->getArgOperand(1);
+              llvm::Value *idx32 = cb->getArgOperand(2);
+
+              llvm::IRBuilder<> gb(bb);
+              llvm::Value *curLen = anyWrite ? static_cast<llvm::Value *>(gb.CreateLoad(i32Ty, gp->lenSlot)) : gp->initLen;
+              gb.CreateCondBr(gb.CreateICmpULT(idx32, curLen), fastBB, slowBB, hotWeights);
+
+              gb.SetInsertPoint(fastBB);
+              llvm::Value *curPtr = anyWrite ? static_cast<llvm::Value *>(gb.CreateLoad(ptrTy, gp->ptrSlot)) : gp->initPtr;
+              auto *raw = ldScoped(gb, elemTy, gb.CreateInBoundsGEP(elemTy, curPtr, gb.CreateZExt(idx32, i64Ty)), asPay, naPay);
+              auto *fastHi = (elemTy == i64Ty) ? raw : gb.CreateZExt(raw, i64Ty);
+              auto *fastPair = makePair(gb, pairTy, gb.getInt64(retTag), fastHi);
+
+              gb.SetInsertPoint(slowBB);
+              llvm::Value *slowArr = (anyWrite && gp->isAlloca) ? loadGroupArr(gb, gp) : arrV;
+              auto *sc = gb.CreateCall(arrGetSlow, {engV, slowArr, idx32});
+              sc->addFnAttr(llvm::Attribute::NoInline);
+              sc->addFnAttr(llvm::Attribute::Cold);
+              gb.CreateBr(gContBB);
+
+              llvm::BasicBlock *noTrapBB = nullptr;
+              llvm::BasicBlock *trapBB = nullptr;
+              bool canBypass = matchLeadingTrapCheck(gContBB, cb, noTrapBB, trapBB) &&
+                               trapPathCannotReachUsers(trapBB, gContBB, cb);
+              if (canBypass) {
+                for (const llvm::User *u : cb->users()) {
+                  auto *ui = llvm::cast<llvm::Instruction>(u);
+                  if (llvm::isa<llvm::PHINode>(ui) && ui->getParent() == noTrapBB) {
+                    canBypass = false;
+                    break;
+                  }
+                }
+              }
+
+              if (canBypass) {
+                gb.SetInsertPoint(fastBB);
+                gb.CreateBr(noTrapBB);
+                llvm::IRBuilder<> npb(noTrapBB, noTrapBB->begin());
+                auto *okPhi = npb.CreatePHI(pairTy, 2, "ha.g.okres");
+                okPhi->addIncoming(fastPair, fastBB);
+                okPhi->addIncoming(sc, gContBB);
+                cb->replaceAllUsesWith(okPhi);
+                cb->eraseFromParent();
+              } else {
+                gb.SetInsertPoint(fastBB);
+                gb.CreateBr(gContBB);
+                gb.SetInsertPoint(gContBB, gContBB->getFirstInsertionPt());
+                auto *resPhi = gb.CreatePHI(pairTy, 2, "ha.g.res");
+                resPhi->addIncoming(fastPair, fastBB);
+                resPhi->addIncoming(sc, slowBB);
+                cb->replaceAllUsesWith(resPhi);
+                cb->eraseFromParent();
+              }
+            }
+
+            for (llvm::CallBase *cb : gp->sets) {
+              llvm::BasicBlock *bb = cb->getParent();
+              llvm::BasicBlock *sContBB = bb->splitBasicBlock(cb->getIterator(), "ha.s.cont");
+              bb->getTerminator()->eraseFromParent();
+              auto *fastBB = llvm::BasicBlock::Create(ctx, "ha.s.fast", &f, sContBB);
+              auto *slowBB = llvm::BasicBlock::Create(ctx, "ha.s.slow", &f, sContBB);
+              llvm::Value *engV = cb->getArgOperand(0);
+              llvm::Value *arrV = cb->getArgOperand(1);
+              llvm::Value *idx32 = cb->getArgOperand(2);
+              llvm::Value *lo = cb->getArgOperand(4);
+              llvm::Value *hi = cb->getArgOperand(5);
+
+              llvm::IRBuilder<> sb(bb);
+              llvm::Value *curLen = sb.CreateLoad(i32Ty, gp->lenSlot);
+              llvm::Value *vtag = sb.CreateTrunc(lo, i16Ty);
+              llvm::Value *tagOk = (ek == 6u || ek == 7u)
+                                       ? sb.CreateOr(sb.CreateICmpEQ(vtag, sb.getInt16(3)),
+                                                     sb.CreateICmpEQ(vtag, sb.getInt16(11)))
+                                       : sb.CreateICmpEQ(vtag, sb.getInt16(retTag));
+              sb.CreateCondBr(sb.CreateAnd(tagOk, sb.CreateICmpULT(idx32, curLen)), fastBB, slowBB, hotWeights);
+
+              llvm::BasicBlock *noTrapBB = nullptr;
+              llvm::BasicBlock *trapBB = nullptr;
+              bool canBypass = matchLeadingTrapCheck(sContBB, cb, noTrapBB, trapBB);
+
+              sb.SetInsertPoint(fastBB);
+              llvm::Value *curPtr = sb.CreateLoad(ptrTy, gp->ptrSlot);
+              llvm::Value *storeVal = nullptr;
+              if (ek == 8u) {
+                auto *bits32 = sb.CreateTrunc(hi, i32Ty);
+                auto *fv = sb.CreateBitCast(bits32, f32Ty);
+                storeVal = sb.CreateSelect(sb.CreateFCmpUNO(fv, fv), sb.getInt32(0x7fc00000u), bits32);
+              } else if (ek == 11u) {
+                auto *dv = sb.CreateBitCast(hi, f64Ty);
+                storeVal = sb.CreateSelect(sb.CreateFCmpUNO(dv, dv), sb.getInt64(0x7ff8000000000000ULL), hi);
+              } else {
+                storeVal = sb.CreateTrunc(hi, i32Ty);
+              }
+              stScoped(sb, storeVal, sb.CreateInBoundsGEP(elemTy, curPtr, sb.CreateZExt(idx32, i64Ty)), asPay, naPay);
+              sb.CreateBr(canBypass ? noTrapBB : sContBB);
+
+              sb.SetInsertPoint(slowBB);
+              llvm::Value *slowArr = gp->isAlloca ? loadGroupArr(sb, gp) : arrV;
+              auto *sc = sb.CreateCall(arrSetSlow, {engV, slowArr, idx32, lo, hi});
+              sc->addFnAttr(llvm::Attribute::NoInline);
+              sc->addFnAttr(llvm::Attribute::Cold);
+              // Invalidate all active slots first, then reload post-GC array roots from framemem
+              // and refresh every active group on no-trap (handles Moving GC evacuation + aliasing).
+              for (HoistPkGroup *ag : active) {
+                sb.CreateStore(sb.getInt32(0), ag->lenSlot);
+              }
+              auto *stc = ldScoped(sb, i32Ty, loadFastHdrPtr(sb, engV, 16), asTrap, naTrap);
+              llvm::BasicBlock *goRefBB = llvm::BasicBlock::Create(ctx, "ha.s.goref", &f, sContBB);
+              sb.CreateCondBr(sb.CreateICmpEQ(stc, sb.getInt32(0)), goRefBB, sContBB, hotWeights);
+              sb.SetInsertPoint(goRefBB);
+              for (HoistPkGroup *ag : active) {
+                const uint64_t aElemB = (ag->expectedKind == 11u) ? 8ULL : 4ULL;
+                llvm::Value *curArr = loadGroupArr(sb, ag);
+                auto *rc = sb.CreateCall(refreshHelperFn,
+                                         {curArr, sb.getInt64(ag->expectedKind), sb.getInt64(aElemB)});
+                rc->addFnAttr(llvm::Attribute::NoInline);
+                rc->addFnAttr(llvm::Attribute::Cold);
+                sb.CreateStore(sb.CreateExtractValue(rc, 0), ag->ptrSlot);
+                sb.CreateStore(sb.CreateExtractValue(rc, 1), ag->lenSlot);
+              }
+              sb.CreateBr(sContBB);
+
+              cb->eraseFromParent();
+            }
+          }
+        }
+      }
+    }
   }
 
   // 18a. __tsfg_rt_packed_arr_get(ptr eng, ptr arr, i32 idx32, i32 expectedKind) -> {i64, i64}
