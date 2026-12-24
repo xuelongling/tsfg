@@ -17106,14 +17106,18 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
     }
     if (sieveN < 2 || sieveN > 65536) continue;
 
-    // Find `bufLen` bounds check guarding `flagLoad` (`i - 1 < bufLen` or `i < bufLen + 1` or `i == bufLen + 1`).
+    // Find `bufLen` bounds check guarding `flagLoad` (`i - 1 < bufLen` or `i < bufLen + 1` or `i == bufLen + 1`),
+    // verify trap polarity (out-of-bounds -> cold trap), and check no unaccounted cold trap guard exists.
     llvm::Value *bufLenVal = nullptr;
     bool lenNeedsPlus1 = false;
+    llvm::BranchInst *lenBr = nullptr;
     for (llvm::BasicBlock *BB : outerL->blocks()) {
-      if (isColdAuxBB(BB) || innerL->contains(BB)) continue;
+      if (isColdAuxBB(BB) || innerL->contains(BB) || (slowInnerL && slowInnerL->contains(BB))) continue;
       auto *br = llvm::dyn_cast<llvm::BranchInst>(BB->getTerminator());
       if (!br || !br->isConditional()) continue;
-      if (!isColdTrapOrExitBB(br->getSuccessor(0)) && !isColdTrapOrExitBB(br->getSuccessor(1))) continue;
+      bool t0Cold = isColdTrapOrExitBB(br->getSuccessor(0));
+      bool t1Cold = isColdTrapOrExitBB(br->getSuccessor(1));
+      if (t0Cold == t1Cold) continue;
       auto *ic = llvm::dyn_cast<llvm::ICmpInst>(br->getCondition());
       if (!ic) continue;
       llvm::Value *op0 = stripIntExt(ic->getOperand(0)), *op1 = stripIntExt(ic->getOperand(1));
@@ -17122,24 +17126,69 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
         auto *vi = llvm::dyn_cast<llvm::Instruction>(v);
         return !vi || !outerL->contains(vi);
       };
-      if (isIdxMinus1(op0, iPhi) && isLoopInvLen(op1)) { bufLenVal = op1; break; }
-      if (isIdxMinus1(op1, iPhi) && isLoopInvLen(op0)) { bufLenVal = op0; break; }
-      if (op0 == iPhi && isLoopInvLen(op1)) { bufLenVal = op1; lenNeedsPlus1 = true; break; }
-      if (op1 == iPhi && isLoopInvLen(op0)) { bufLenVal = op0; lenNeedsPlus1 = true; break; }
-    }
-    if (!bufLenVal) continue;
-    // Verify `flagLoad` is tested against `0` (`!= 0` enters prime body).
-    bool flagCmpOk = false;
-    for (const llvm::User *u : flagLoad->users()) {
-      if (const auto *ic = llvm::dyn_cast<llvm::ICmpInst>(u);
-          ic && (ic->getPredicate() == llvm::ICmpInst::ICMP_EQ || ic->getPredicate() == llvm::ICmpInst::ICMP_NE)) {
-        if (const auto *zc = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1)); zc && zc->isZero()) {
-          flagCmpOk = true;
-          break;
-        }
+      llvm::Value *candLen = nullptr;
+      bool candPlus1 = false;
+      bool idxOnLhs = true;
+      if (isIdxMinus1(op0, iPhi) && isLoopInvLen(op1)) { candLen = op1; }
+      else if (isIdxMinus1(op1, iPhi) && isLoopInvLen(op0)) { candLen = op0; idxOnLhs = false; }
+      else if (op0 == iPhi && isLoopInvLen(op1)) { candLen = op1; candPlus1 = true; }
+      else if (op1 == iPhi && isLoopInvLen(op0)) { candLen = op0; candPlus1 = true; idxOnLhs = false; }
+      if (!candLen) continue;
+      auto pr = t0Cold ? llvm::ICmpInst::getInversePredicate(ic->getPredicate()) : ic->getPredicate();
+      if (!idxOnLhs) pr = llvm::ICmpInst::getSwappedPredicate(pr);
+      // Continuing in-loop must mean `idx < len` (or `idx != len` when `idx` starts in bounds and steps `+1`).
+      if (pr == llvm::ICmpInst::ICMP_ULT || pr == llvm::ICmpInst::ICMP_SLT || pr == llvm::ICmpInst::ICMP_NE) {
+        bufLenVal = candLen;
+        lenNeedsPlus1 = candPlus1;
+        lenBr = br;
+        break;
       }
     }
-    if (!flagCmpOk) continue;
+    if (!bufLenVal || !lenBr) continue;
+    // Verify `flagLoad` is tested against `0`, `!= 0` dominates `innerHdr`, and `cntPhi` increments only on `!= 0`.
+    llvm::BasicBlock *primeSucc = nullptr, *skipSucc = nullptr;
+    for (const llvm::User *u : flagLoad->users()) {
+      const auto *ic = llvm::dyn_cast<llvm::ICmpInst>(u);
+      if (!ic || (ic->getPredicate() != llvm::ICmpInst::ICMP_EQ && ic->getPredicate() != llvm::ICmpInst::ICMP_NE)) {
+        continue;
+      }
+      const auto *zc = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1));
+      if (!zc || !zc->isZero() || !ic->hasOneUse()) continue;
+      const auto *fbr = llvm::dyn_cast<llvm::BranchInst>(*ic->user_begin());
+      if (!fbr || !fbr->isConditional()) continue;
+      if (ic->getPredicate() == llvm::ICmpInst::ICMP_NE) {
+        primeSucc = fbr->getSuccessor(0);
+        skipSucc = fbr->getSuccessor(1);
+      } else {
+        primeSucc = fbr->getSuccessor(1);
+        skipSucc = fbr->getSuccessor(0);
+      }
+      break;
+    }
+    if (!primeSucc || !skipSucc || primeSucc == skipSucc || !DT.dominates(primeSucc, innerHdr)) continue;
+    // Verify `cntPhi`'s latch increment (`+1` vs `+0`) matches `primeSucc` vs `skipSucc`.
+    std::function<bool(llvm::Value *, llvm::BasicBlock *, unsigned)> checkCntPolarity =
+        [&](llvm::Value *v, llvm::BasicBlock *edgeBB, unsigned depth) -> bool {
+      if (depth >= 4) return false;
+      if (v == cntPhi) return !DT.dominates(primeSucc, edgeBB);
+      if (isSameAddConst(v, cntPhi, 1)) return DT.dominates(primeSucc, edgeBB);
+      if (auto *pn = llvm::dyn_cast<llvm::PHINode>(v);
+          pn && outerL->contains(pn->getParent()) && pn->getParent() != outerHdr) {
+        for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
+          if (isColdAuxBB(pn->getIncomingBlock(k)) || (slowInnerL && slowInnerL->contains(pn->getIncomingBlock(k)))) {
+            continue;
+          }
+          if (!checkCntPolarity(pn->getIncomingValue(k), pn->getIncomingBlock(k), depth + 1)) return false;
+        }
+        return true;
+      }
+      return false;
+    };
+    bool cntPolOk = true;
+    for (llvm::BasicBlock *lt : outerLatches) {
+      if (!checkCntPolarity(cntPhi->getIncomingValueForBlock(lt), lt, 0)) { cntPolOk = false; break; }
+    }
+    if (!cntPolOk) continue;
 
     // Verify `innerL`: `k` starts at `2 * i` (`add i, i` or `shl i, 1`), steps by `+ i`,
     // stores `0` at `bufPtr[k - 1]`, exits when `k > sieveN`.
@@ -17190,8 +17239,10 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
     else if (ilPr == llvm::ICmpInst::ICMP_ULT || ilPr == llvm::ICmpInst::ICMP_SLT) innerN = ilC->getZExtValue() - 1;
     if (innerN != sieveN) continue;
 
-    // Determine and verify exact `outerCost` (in `outerHdr` or its `fn.fuel.ok` successor) and `innerCost == 1`.
+    // Determine and verify exact `outerCost` (in `outerHdr` or its `fn.fuel.ok` successor), capture `remAfterOuter`,
+    // and verify `innerCost == 1` + exact `remPhi` recurrence with zero extra fuel steps!
     uint64_t outerCost = 0, innerCost = 1;
+    llvm::Value *remAfterOuter = nullptr;
     llvm::SmallVector<llvm::BasicBlock *, 3> costBBs{outerHdr};
     for (llvm::BasicBlock *su : llvm::successors(outerHdr)) {
       if (outerL->contains(su) && su->getName().starts_with("fn.fuel.ok")) costBBs.push_back(su);
@@ -17203,21 +17254,36 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
           if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
             if (bo->getOpcode() == llvm::Instruction::Add && c->isNegative() && c->getSExtValue() >= -16) {
               outerCost = static_cast<uint64_t>(-c->getSExtValue());
+              remAfterOuter = bo;
               break;
             }
             if (bo->getOpcode() == llvm::Instruction::Sub && !c->isNegative() && c->getZExtValue() >= 1 && c->getZExtValue() <= 16) {
               outerCost = c->getZExtValue();
+              remAfterOuter = bo;
               break;
             }
           }
         }
       }
-      if (outerCost != 0) break;
+      if (outerCost != 0 && remAfterOuter) break;
     }
-    if (outerCost == 0) continue;
-    // Verify `innerCost == 1` structurally: `outerL` subtracts `(add %trip, 1)` where `%trip` is
-    // `add (udiv (sub N, 2*i), i), 1` (survives `SimplifyCFG` block renaming/merging!).
-    bool innerCostVerified = false;
+    if (outerCost == 0 || !remAfterOuter) continue;
+    auto isRemAfterOuterVal = [&](llvm::Value *v) -> bool {
+      if (v == remAfterOuter) return true;
+      if (auto *pn = llvm::dyn_cast<llvm::PHINode>(v); pn && pn->getName().starts_with("tsfg.fn.fuel.rem")) {
+        bool sawValid = false;
+        for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
+          if (isColdAuxBB(pn->getIncomingBlock(k))) continue;
+          if (pn->getIncomingValue(k) != remAfterOuter) return false;
+          sawValid = true;
+        }
+        return sawValid;
+      }
+      return false;
+    };
+    // Verify `innerCost == 1` structurally: `outerL` subtracts `(add %trip, 1)` directly from `remAfterOuter`.
+    llvm::SmallPtrSet<const llvm::Value *, 4> validInnerRemSubs;
+    llvm::SmallPtrSet<const llvm::Value *, 8> allowedColdGuardDeps;
     for (llvm::BasicBlock *BB : outerL->blocks()) {
       if (isColdAuxBB(BB) || (slowInnerL && slowInnerL->contains(BB))) continue;
       for (auto &I : *BB) {
@@ -17229,7 +17295,6 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
           if (!a1 || a1->getOpcode() != llvm::Instruction::Add) continue;
           auto *c1 = llvm::dyn_cast<llvm::ConstantInt>(a1->getOperand(1));
           if (!c1 || !c1->equalsInt(1)) continue;
-          // Either `a1` or a PHI containing `a1` (for `i > N/2 -> 0`) is incremented by `+1` and subtracted from `rem`.
           llvm::SmallVector<const llvm::Value *, 4> cands{a1};
           for (const llvm::User *u2 : a1->users()) {
             if (llvm::isa<llvm::PHINode>(u2)) cands.push_back(u2);
@@ -17242,8 +17307,11 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
               if (!c2 || !c2->equalsInt(1)) continue;
               for (const llvm::User *u4 : a2->users()) {
                 auto *sb = llvm::dyn_cast<llvm::BinaryOperator>(u4);
-                if (sb && sb->getOpcode() == llvm::Instruction::Sub && sb->getOperand(1) == a2) {
-                  innerCostVerified = true;
+                if (sb && sb->getOpcode() == llvm::Instruction::Sub &&
+                    sb->getOperand(1) == a2 && isRemAfterOuterVal(sb->getOperand(0))) {
+                  validInnerRemSubs.insert(sb);
+                  allowedColdGuardDeps.insert(cv);
+                  allowedColdGuardDeps.insert(a2);
                 }
               }
             }
@@ -17251,40 +17319,100 @@ void hoistOuterSieveLoopFuelAndBoundsInFn(llvm::Function &F) {
         }
       }
     }
-    if (!innerCostVerified) continue;
+    if (validInnerRemSubs.empty()) continue;
+    // Verify EVERY non-cold latch value of `remPhi` traces exclusively to `{ remAfterOuter, validInnerRemSubs, remAfterOuter - 1 }`.
+    auto isRemAfterOuterMinus1 = [&](llvm::Value *v) -> bool {
+      auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
+      if (!bo || !isRemAfterOuterVal(bo->getOperand(0))) return false;
+      auto *c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+      if (!c) return false;
+      return (bo->getOpcode() == llvm::Instruction::Sub && c->equalsInt(1)) ||
+             (bo->getOpcode() == llvm::Instruction::Add && c->getSExtValue() == -1);
+    };
+    llvm::SmallPtrSet<const llvm::Value *, 16> remVis;
+    std::function<bool(llvm::Value *, unsigned)> traceRemLatch = [&](llvm::Value *v, unsigned depth) -> bool {
+      if (depth >= 8) return false;
+      if (isRemAfterOuterVal(v) || validInnerRemSubs.contains(v) || isRemAfterOuterMinus1(v)) return true;
+      if (!remVis.insert(v).second) return true;
+      if (auto *si = llvm::dyn_cast<llvm::SelectInst>(v)) {
+        return traceRemLatch(si->getTrueValue(), depth + 1) && traceRemLatch(si->getFalseValue(), depth + 1);
+      }
+      if (auto *pn = llvm::dyn_cast<llvm::PHINode>(v);
+          pn && outerL->contains(pn->getParent()) && pn->getParent() != outerHdr) {
+        bool any = false;
+        for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
+          llvm::BasicBlock *ib = pn->getIncomingBlock(k);
+          if (isColdAuxBB(ib) || (slowInnerL && slowInnerL->contains(ib))) continue;
+          any = true;
+          if (!traceRemLatch(pn->getIncomingValue(k), depth + 1)) return false;
+        }
+        return any;
+      }
+      return false;
+    };
+    bool remRecOk = true;
+    for (llvm::BasicBlock *lt : outerLatches) {
+      if (!traceRemLatch(remPhi->getIncomingValueForBlock(lt), 0)) { remRecOk = false; break; }
+    }
+    if (!remRecOk) continue;
+    // Verify no unaccounted cold trap guard exists inside `outerL` (allow only `bufPtr`, `bufLenVal`, `iPhi`,
+    // `remPhi`/`remAfterOuter`, and `fuel.bulk.ok` `tripCount` checks).
+    std::function<bool(const llvm::Value *, unsigned)> isAllowedGuardVal =
+        [&](const llvm::Value *v, unsigned depth) -> bool {
+      if (depth >= 6) return false;
+      if (llvm::isa<llvm::Constant>(v) || v == bufPtr || v == bufLenVal || v == iPhi ||
+          v == remPhi || v == remAfterOuter || allowedColdGuardDeps.contains(v)) {
+        return true;
+      }
+      if (const auto *vi = llvm::dyn_cast<llvm::Instruction>(v); vi && !outerL->contains(vi)) {
+        // Loop-invariant fuel/flag metadata (e.g. `safeBounds` `0x60(%rsp)` flag from preheader) only if bool.
+        return vi->getType()->isIntegerTy(1);
+      }
+      if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
+        return isAllowedGuardVal(bo->getOperand(0), depth + 1) && isAllowedGuardVal(bo->getOperand(1), depth + 1);
+      }
+      if (const auto *ic = llvm::dyn_cast<llvm::ICmpInst>(v)) {
+        return isAllowedGuardVal(ic->getOperand(0), depth + 1) && isAllowedGuardVal(ic->getOperand(1), depth + 1);
+      }
+      if (llvm::isa<llvm::ZExtInst>(v) || llvm::isa<llvm::SExtInst>(v) || llvm::isa<llvm::TruncInst>(v)) {
+        return isAllowedGuardVal(llvm::cast<llvm::CastInst>(v)->getOperand(0), depth + 1);
+      }
+      if (const auto *pn = llvm::dyn_cast<llvm::PHINode>(v)) {
+        if (pn->getName().starts_with("tsfg.fn.fuel.rem") || pn->getName().starts_with("fuel.step.res")) {
+          return true;
+        }
+      }
+      return false;
+    };
+    bool guardsOk = true;
+    for (llvm::BasicBlock *BB : outerL->blocks()) {
+      if (isColdAuxBB(BB) || innerL->contains(BB) || (slowInnerL && slowInnerL->contains(BB))) continue;
+      auto *br = llvm::dyn_cast<llvm::BranchInst>(BB->getTerminator());
+      if (!br || !br->isConditional() || br == lenBr) continue;
+      bool t0Cold = isColdTrapOrExitBB(br->getSuccessor(0));
+      bool t1Cold = isColdTrapOrExitBB(br->getSuccessor(1));
+      if (t0Cold == t1Cold) continue;
+      // Non-trapping fast/slow bulk-fuel dispatch (`fuel.can.bulk -> fuel.slow.*`) is accounted by `maxFuelNeeded`.
+      if (br->getCondition()->getName().starts_with("fuel.can.bulk") &&
+          ((t0Cold && br->getSuccessor(0)->getName().starts_with("fuel.slow")) ||
+           (t1Cold && br->getSuccessor(1)->getName().starts_with("fuel.slow")))) {
+        continue;
+      }
+      if (!isAllowedGuardVal(br->getCondition(), 0)) { guardsOk = false; break; }
+    }
+    if (!guardsOk) continue;
 
     // Collect EVERY `outerL`-defined value used at or downstream of `outerExit` (non-PHI LCSSA uses too!).
     enum class LiveOutKind { Cnt, Rem, Inv };
     auto classifyExitVal = [&](llvm::Value *ov, llvm::Value *&invOut) -> int {
       if (ov == cntPhi) return 1;
-      if (ov == remPhi) return 2;
-      if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(ov);
-          bo && bo->getOpcode() == llvm::Instruction::Add && bo->getOperand(0) == remPhi) {
-        if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-            c && c->isNegative() && static_cast<uint64_t>(-c->getSExtValue()) == outerCost) {
-          return 2;
-        }
-      }
-      if (auto *pn = llvm::dyn_cast<llvm::PHINode>(ov)) {
-        if (pn->getName().starts_with("tsfg.fn.fuel.base")) {
-          for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
-            if (isColdAuxBB(pn->getIncomingBlock(k))) continue;
-            for (auto [ep, iv] : invOuterPhis) {
-              if (pn->getIncomingValue(k) == ep) { invOut = iv; return 3; }
-            }
-          }
-        } else if (pn->getName().starts_with("tsfg.fn.fuel.rem")) {
-          for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
-            if (isColdAuxBB(pn->getIncomingBlock(k))) continue;
-            llvm::Value *kv = pn->getIncomingValue(k);
-            if (kv == remPhi) return 2;
-            if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(kv);
-                bo && bo->getOpcode() == llvm::Instruction::Add && bo->getOperand(0) == remPhi) {
-              if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-                  c && c->isNegative() && static_cast<uint64_t>(-c->getSExtValue()) == outerCost) {
-                return 2;
-              }
-            }
+      // Strictly require `remAfterOuter` (exact `sieveN * outerCost` outer ticks), rejecting bare `remPhi`.
+      if (isRemAfterOuterVal(ov)) return 2;
+      if (auto *pn = llvm::dyn_cast<llvm::PHINode>(ov); pn && pn->getName().starts_with("tsfg.fn.fuel.base")) {
+        for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
+          if (isColdAuxBB(pn->getIncomingBlock(k))) continue;
+          for (auto [ep, iv] : invOuterPhis) {
+            if (pn->getIncomingValue(k) == ep) { invOut = iv; return 3; }
           }
         }
       }
