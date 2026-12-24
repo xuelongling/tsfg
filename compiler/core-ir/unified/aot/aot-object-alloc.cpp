@@ -1308,7 +1308,8 @@ bool canScopeInSameBasicBlock(
     const llvm::DataLayout &DL,
     const std::function<bool(llvm::Function *, unsigned, bool &)> &calleeSafe,
     llvm::Instruction *&lastUseOut,
-    llvm::SmallVectorImpl<std::pair<llvm::Value *, llvm::Type *>> &shadowStoresOut) {
+    llvm::SmallVectorImpl<std::pair<llvm::Value *, llvm::Type *>> &shadowStoresOut,
+    bool traceInternalRefs = false) {
   auto *rootInst = llvm::dyn_cast<llvm::Instruction>(root);
   if (!rootInst || rootInst->getParent() != homeBB) return false;
   lastUseOut = rootInst;
@@ -1428,10 +1429,18 @@ bool canScopeInSameBasicBlock(
         const unsigned argIdx = u.getOperandNo();
         if (argIdx >= ci->arg_size()) return false;
         if (isBenignShadowOrLifetime(cn)) continue;
-        if (isReadOnlyObjAccessor(cn) && argIdx == 0) continue;
+        if (isReadOnlyObjAccessor(cn) && argIdx == 0) {
+          if (traceInternalRefs && isGetRefAccessor(cn) && seen.insert(ci).second) {
+            wl.push_back(ci);
+          }
+          continue;
+        }
         if (isObjScalarSetter(cn) && argIdx == 0) continue;
         bool isArrElemRead = false;
-        if (isArrayReceiverCall(cn, argIdx, ci->arg_size(), isArrElemRead)) continue;
+        if (isArrayReceiverCall(cn, argIdx, ci->arg_size(), isArrElemRead)) {
+          if (traceInternalRefs && isArrElemRead) return false;
+          continue;
+        }
         unsigned pIdx = 0, cIdx = 0;
         if (isObjRefSetter(cn, pIdx, cIdx)) {
           if (argIdx == pIdx) continue;
@@ -1977,7 +1986,8 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
             candidateOffs.insert(offV);
             continue;
           }
-          if (!packedAllocsOut.empty() && parseConstPackedArrayAlloc(aci, cPaKind)) {
+          if (!packedAllocsOut.empty() && parseConstPackedArrayAlloc(aci, cPaKind) &&
+              (aci->getFunction() == &F || knownMutators.count(aci->getFunction()))) {
             candidateOffs.insert(offV);
             continue;
           }
@@ -2336,7 +2346,8 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
                               nullptr, /*traceGetRefLoads=*/true)) {
             llvm::Instruction *lastU = nullptr;
             llvm::SmallVector<std::pair<llvm::Value *, llvm::Type *>, 4> shStores;
-            if (canScopeInSameBasicBlock(ci, &BB, DL, readOnlyCalleeSafe, lastU, shStores)) {
+            if (canScopeInSameBasicBlock(ci, &BB, DL, readOnlyCalleeSafe, lastU, shStores,
+                                         /*traceInternalRefs=*/true)) {
               SameBBScope sc;
               sc.bb = &BB;
               sc.firstEnter = ci;
@@ -2376,7 +2387,8 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
               !valueEscapesFn(ci, F, /*allowReturn=*/false, &nonEscapingLocal, calleeSafe)) {
             llvm::Instruction *lastU = nullptr;
             llvm::SmallVector<std::pair<llvm::Value *, llvm::Type *>, 4> shStores;
-            if (canScopeInSameBasicBlock(ci, &BB, DL, readOnlyCalleeSafe, lastU, shStores)) {
+            if (canScopeInSameBasicBlock(ci, &BB, DL, readOnlyCalleeSafe, lastU, shStores,
+                                         /*traceInternalRefs=*/true)) {
               SameBBScope sc;
               sc.bb = &BB;
               sc.firstEnter = ci;
