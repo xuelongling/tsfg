@@ -15,8 +15,10 @@
 - **Wave 4 FULL (A+B+C+D)**: `a85c78253aa48878acf4daed9ea39ca3bf98744f` (`1,211/1,211` Zig tests, `22/22` 4-profile gates, **`aotTotal: 0`**, pushed to `origin/dev`)
 - **Wave 5a (A+B+C+D4c)**: `0cbe586cdc6d81101abed2e00498f8e70579c557` (`0.962 ms / 1.082x` despite `dead-tag` regression on `towers`/`permute`/`queens`; Macro dropped `1.26x -> 1.18x`, Game `0.94x`, CLBG `0.65x`, `list 0.299`, `cd 0.289`, `bounce 0.191`, `astar 7.313`, `fannkuch 26.135`; `22/22` 4-profile gates, `22/22` `Idio <= Orig`, `20/20` opt-goals `aotTotal: 0`)
 - **Wave 5b (B `dead-tag` fix)**: `ceee75368f4a0a43ba0ca9428878752a59322d65` (pushed to `origin/dev`; restores `.sfr`/`.nofuel`/`.rf` on `awfy-towers 27,711 B`, `awfy-permute 23,628 B`, `awfy-queens 23,836 B`)
-- **Wave 5b FULL (`ceee7536` + Track D `61841afe`)**: `0e0d5b5dc3e6fd01c16d3d45bf85790548eb4dd7` (**SURPASSES live `clang++ 22.1.6 -O2`!** Best **`0.845 ms / 0.886 ms = 0.954x`**, even `tsfg-aot-avx2` alone **`0.877 ms = 0.990x`**, CLBG **`0.565x`**, Game **`0.914x`**, AWFY Micro **`1.035x`**, AWFY Macro **`1.181x`**; `9/22` wins/ties, `5/22` `> 1.35x`, `22/22` 4-profile gates, `22/22` `Idio <= Orig`, `20/20` opt-goals `aotTotal: 0`, Redlines 1–5 PASS)
-- **Current status**: **Target `< 1.00x` achieved at `0e0d5b5d` (`0.954x`, `12.4x` faster than Win64 baseline `10.502 ms`)**; pushing further (`<= 0.90x` and driving the last `5/22` `> 1.35x` down) with Track C `54be79d7`, Track A `15020458` (`awfy-cd 0.238 ms` / `gcDelta 1`), Track B `7dad22f3` (`awfy-richards 0.810 ms`), and Track D Wave 5b (`towers`, `queens`, `sieve`).
+- **Wave 5b FULL (`ceee7536` + Track D `61841afe`)**: `0e0d5b5dc3e6fd01c16d3d45bf85790548eb4dd7` (**SURPASSES live `clang++ 22.1.6 -O2`!** Best **`0.845 ms / 0.886 ms = 0.954x`**)
+- **Wave 6 FULL (`A+B+C+D`)**: `25cec73efcd40141fddad3678b97fcff1188d595` (`1,211/1,211` Zig tests, `0` leaks, `22/22` 4-profile gates, `22/22` `Idio <= Orig`, `20/20` opt-goals `aotTotal: 0`, Redlines 1–5 PASS; **Best `0.746 ms / 0.888 ms = 0.840x`**, **`avx2` alone `0.772 ms = 0.870x`**, **`fastmath` alone `0.876 ms = 0.986x`**, **3/4 categories beat C++**: CLBG `0.560x`, Micro `0.787x`, Game `0.917x`, Macro `1.101x`; `11/22` wins/ties, `3/22` `> 1.35x`)
+- **Wave 6b (B `awfy-list` TRE)**: `8cdd866e7b250f394e1a3713730f79f78a469c72` (pushed to `origin/dev`; `awfy-list 0.289 ms / 1.32x`)
+- **Current status**: `0.840x` (`14.1x` faster than Win64 baseline `10.502 ms`) already exceeds the `<= 0.92x` target; `awfy-list` is cleared at `8cdd866e` (`1.32x`), Track D `be509b4f` (`awfy-sieve 1.16x`) is in audit (`#226`), leaving only **`awfy-richards` (`1.67x`)** above `1.35x`!
 
 ## Commit & Gate Log
 
@@ -35,6 +37,18 @@
 | Wave 5a (A+B+C+D4c) | `0cbe586c` | `390b1e65` + `bfcf8137` + `536dfcb3` + `5cebe4d3` + `a157b00f` | inh. `1,211/1,211` | **`0 / 45`** | **`0.962`** | `0.888` | **`1.08x`** | `22/22` 4-profile gates PASS, `22/22` `Idio <= Orig (+10%)` PASS; Macro **`1.18x`**, Game **`0.94x`**, CLBG **`0.65x`**; `list 0.299`, `cd 0.289`, `bounce 0.191`, `astar 7.313`, `fannkuch 26.135`; caught `dead-tag` dropping `.sfr`/`.nofuel`/`.rf` on `towers`/`permute`/`queens` |
 | Wave 5b (B) | `ceee7536` | `867c7b5a` (`retOnlyAggs` leaf `statusMask`) | inh. `1,211/1,211` | `0 / 45` | incl. below | — | — | Restored `.sfr`/`.nofuel`/`.rf` on `awfy-towers` (`21,083 -> 27,711 B`), `awfy-permute` (`21,614 -> 23,628 B`), `awfy-queens` (`22,094 -> 23,836 B`); 4/4 release gates PASS |
 | **Wave 5b FULL (B+D5a)** | **`0e0d5b5d`** | `+ 61841afe` (D `bounce` 8-wide AVX2 + `spectral-norm` 0-fuel) | inh. `1,211/1,211` | **`0 / 45`** | **`0.845`** | **`0.886`** | **`0.954x`** | **`SURPASSES C++20 -O2`!** `avx2` alone **`0.990x`** (`0.877/0.886`); CLBG **`0.565x`**, Game **`0.914x`**, Micro **`1.035x`**, Macro **`1.181x`**; `9/22` wins/ties, `5/22` `> 1.35x`; `22/22` 4-profile gates, `22/22` `Idio <= Orig`, Redlines 1–5 PASS |
+| **Wave 6 FULL (A+B+C+D)** | **`25cec73e`** | `54be79d7` + `5a7670c4` + `b6751a12` + `aa1ae98b` + `5f494e0d` | **`1,211/1,211`** | **`0 / 45`** | **`0.746`** | **`0.888`** | **`0.840x`** | **`16.0% FASTER` than C++20 `-O2`!** `avx2` **`0.870x`**, `fm` **`0.986x`**; CLBG **`0.560x`**, Micro **`0.787x`**, Game **`0.917x`**, Macro **`1.101x`**; `11/22` wins/ties (`towers 0.45x`, `cd 0.89x`, `json 0.91x`, `havlak 1.04x`, `queens 1.18x`); `3/22` `> 1.35x` |
+| Wave 6b (B `awfy-list` TRE) | `8cdd866e` | `1024f074` (pure self-TRE + `hasEntryFuelSite`) | inh. `1,211/1,211` | `0 / 45` (track-b) | pending batch | — | — | `awfy-list 0.289 ms / 1.32x` (`22/22` -> `2/22` `> 1.35x`); `richards 0.788 ms` preserved |
+
+## Wave 6 FULL Category GeoMeans (`25cec73e`, Win64 Tier-6, CPU-0 Pinned)
+
+| Category | Orig AVX2 (ms) | Idio v2 (ms) | Idio AVX2 (ms) | Idio `@fast_math` (ms) | Idio Best (ms) | Live C++ O2 (ms) | Best / C++ |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Game (5) | `2.469` | `0.930` | `0.720` | `0.755` | `0.692` | `0.754` | **`0.917x`** |
+| CLBG (3) | `1.519` | `2.511` | `1.149` | `1.701` | `1.147` | `2.048` | **`0.560x`** |
+| AWFY Micro (9) | `1.054` | `0.940` | `0.508` | `0.544` | `0.477` | `0.606` | **`0.787x`** |
+| AWFY Macro (5) | `1.551` | `2.371` | `1.389` | `1.604` | `1.386` | `1.259` | `1.101x` |
+| **Overall (22)** | **`1.468`** | **`1.323`** | **`0.772`** | **`0.876`** | **`0.746`** | **`0.888`** | **`0.840x`** |
 
 ## Wave 5b FULL Category GeoMeans (`0e0d5b5d`, Win64 Tier-6, CPU-0 Pinned)
 
