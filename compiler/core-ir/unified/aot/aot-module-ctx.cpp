@@ -1344,6 +1344,7 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
   fnScratchParamsPairwiseDisjoint.assign(prog.functions.size(), false);
 
   std::set<std::string> spreadTypes;
+  std::set<std::string> objLitTypes;
   std::set<std::string> polymorphicPropNames;
   std::set<std::string> interfaceImplTypes;
   std::set<std::string> cAbiTypes;
@@ -1397,9 +1398,12 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
         instantiatedTypeIds.insert(ntd->numericTypeId);
       }
     }
-    if (e->kind == "object_lit") {
-      if (const auto *otd = prog.findType(stripNullish(e->type)); otd && otd->numericTypeId >= 1) {
-        instantiatedTypeIds.insert(otd->numericTypeId);
+    if (e->kind == "object_lit" || e->kind == "obj_lit") {
+      if (const auto *otd = prog.findType(stripNullish(e->type))) {
+        objLitTypes.insert(otd->id);
+        if (otd->numericTypeId >= 1) {
+          instantiatedTypeIds.insert(otd->numericTypeId);
+        }
       }
       if (1u + 2u * static_cast<uint32_t>(std::max<size_t>(e->props.size(), 1)) > 250u) {
         progHasHostOrOversizedObjLit = true;
@@ -1773,7 +1777,8 @@ void MlirModuleBuilder::computeWholeProgramTier5Facts(bool hasMixedTier) {
   //    inherited `(sSlot, eSlot)` prefixes and unifying `numScalars = maxFamilyScalars` across `Tree(R)`
   //    so `16 + 8 * maxFamilyScalars + 8 * eSlot` is identical on base and every concrete subclass!
   auto isEligibleCompactClassDecl = [&](const HirTypeDecl *c) -> bool {
-    return c && c->kind == "class" && c->numericTypeId > 1 &&
+    return c && (c->kind == "class" || (c->kind == "value" && objLitTypes.count(c->id) == 0)) &&
+           c->numericTypeId > 1 &&
            c->implementingClasses.empty() && interfaceImplTypes.count(c->id) == 0 &&
            spreadTypes.count(c->id) == 0 && cAbiClosureTypes.count(c->id) == 0;
   };
