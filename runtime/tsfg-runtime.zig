@@ -530,6 +530,16 @@ pub export fn tsfg_rt_region_alloc_packed_array(handle: ?*anyopaque, elem_kind: 
     return obj;
 }
 
+pub export fn tsfg_rt_region_alloc_array(handle: ?*anyopaque, initial_len: u32) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    const obj = eng.rt.gc.allocRegionArray(initial_len) catch {
+        eng.aot.setTrap(TRAP_OOM);
+        return null;
+    };
+    return obj;
+}
+
 pub export fn tsfg_rt_reuse_compact8(handle: ?*anyopaque, dead_obj_raw: ?*anyopaque, type_id: u64, scalar_fields: u32, ref_fields: u32) callconv(.c) ?*anyopaque {
     const eng = unwrapEngine(handle) orelse return null;
     if (eng.aot.trap_code != TRAP_NONE) return null;
@@ -910,6 +920,108 @@ test "Track A C-ABI Region Arena (+256/+264/+272), Perceus reuse, and TRAP_OOM=1
     try std.testing.expect(rpa_obj.detached_mask != 0);
     try eng.rt.gc.collectMinor();
     try std.testing.expect(@intFromPtr(rpa_obj.edges[0].?) != young_addr_before);
+
+    const ra = tsfg_rt_region_alloc_array(h, 0).?;
+    const ra_obj = unwrapObj(ra).?;
+    try std.testing.expectEqual(gc.ObjectKind.array_backing, ra_obj.kind);
+    try std.testing.expectEqual(gc.Generation.old, ra_obj.generation);
+    try std.testing.expectEqual(gc.MarkColor.black, ra_obj.color);
+    try std.testing.expect(ra_obj.in_remembered_set);
+    try std.testing.expectEqual(gc.AllocMode.single_block, ra_obj.alloc_mode);
+    try std.testing.expectEqual(@as(usize, 20), ra_obj.scalars.len);
+    try std.testing.expectEqual(@as(usize, 10), ra_obj.edges.len);
+    try std.testing.expectEqual(@as(usize, 352), ra_obj.block_bytes);
+    try std.testing.expectEqual(@as(u64, 0), ra_obj.aux_u64);
+
+    // Growing `rpa` above already armed the odd `region.end_ptr` sentinel (`% 8 in {1,7}`);
+    // rewinding `m0` clears it back to 8-byte-aligned before testing nested scopes + refreshLimit.
+    try std.testing.expect((@intFromPtr(eng.rt.gc.region.end_ptr) & 7) != 0);
+    tsfg_rt_region_rewind(h, m0, null);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+
+    // Nested-scope detach + mid-scope refreshLimit + max_heap_bytes boundary:
+    // Verify `nowEnd != savedEnd` in every case so `rewindSlowFn` -> `freeDetachedInRange` runs.
+    const m_s1 = tsfg_rt_region_enter(h);
+    const saved_end_s1 = eng.rt.gc.region.end_ptr;
+    const ra_s1 = tsfg_rt_region_alloc_array(h, 0).?;
+    var i_det: i32 = 0;
+    while (i_det < 25) : (i_det += 1) {
+        _ = tsfg_rt_array_push(h, ra_s1, TsfgVal.fromI32(i_det));
+    }
+    try std.testing.expect(eng.rt.gc.region.end_ptr != saved_end_s1);
+    try std.testing.expectEqual(@as(usize, 7), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+    // Mid-scope minor GC while S1 has detached item preserves `% 8 == 7` sentinel != saved_end_s1.
+    try eng.rt.gc.collectMinor();
+    try std.testing.expect(eng.rt.gc.region.end_ptr != saved_end_s1);
+    try std.testing.expectEqual(@as(usize, 7), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+
+    // Case 2: nested S2 detaches another array, then mid-scope minor GC must NOT snap back to saved_end_s2.
+    const m_s2 = tsfg_rt_region_enter(h);
+    const saved_end_s2 = eng.rt.gc.region.end_ptr;
+    const ra_s2 = tsfg_rt_region_alloc_array(h, 0).?;
+    i_det = 0;
+    while (i_det < 25) : (i_det += 1) {
+        _ = tsfg_rt_array_push(h, ra_s2, TsfgVal.fromI32(i_det));
+    }
+    try std.testing.expect(eng.rt.gc.region.end_ptr != saved_end_s2);
+    try eng.rt.gc.collectMinor();
+    try std.testing.expect(eng.rt.gc.region.end_ptr != saved_end_s2);
+    // Case 1: stress/live_bytes >= max_heap_bytes refreshLimit keeps odd sentinel (`% 8 == 1`).
+    const saved_max = eng.rt.gc.max_heap_bytes;
+    eng.rt.gc.max_heap_bytes = eng.rt.gc.stats.live_bytes;
+    eng.rt.gc.region.refreshLimit(&eng.rt.gc);
+    try std.testing.expectEqual(@as(usize, 1), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+    try std.testing.expect(eng.rt.gc.region.end_ptr != saved_end_s1);
+    try std.testing.expect(eng.rt.gc.region.end_ptr != saved_end_s2);
+    eng.rt.gc.max_heap_bytes = saved_max;
+    tsfg_rt_region_rewind(h, m_s2, null);
+    try std.testing.expect(eng.rt.gc.region.end_ptr != saved_end_s1);
+    try std.testing.expectEqual(@as(usize, 7), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+    tsfg_rt_region_rewind(h, m_s1, null);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+
+    // Case 3: tight budget leaving exact 352B room (`saved_end_s3 = P1 + 352`), detach at `cur_addr == P1 + 352`,
+    // then `refreshLimit` (both with `live_bytes >= max_heap_bytes` and restored budget) must stay
+    // `% 8 == 1` (`P1 + 353 != saved_end_s3`).
+    const m_s3 = tsfg_rt_region_enter(h);
+    eng.rt.gc.max_heap_bytes = eng.rt.gc.stats.live_bytes + 352;
+    eng.rt.gc.region.refreshLimit(&eng.rt.gc);
+    const saved_end_s3 = eng.rt.gc.region.end_ptr;
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(saved_end_s3) & 7);
+    const ra_s3 = tsfg_rt_region_alloc_array(h, 0).?;
+    eng.rt.gc.region.markDetachedIfContains(unwrapObj(ra_s3).?);
+    try std.testing.expect(eng.rt.gc.region.end_ptr != saved_end_s3);
+    try std.testing.expectEqual(@as(usize, 1), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+    eng.rt.gc.region.refreshLimit(&eng.rt.gc);
+    try std.testing.expect(eng.rt.gc.region.end_ptr != saved_end_s3);
+    try std.testing.expectEqual(@as(usize, 1), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+    eng.rt.gc.max_heap_bytes = saved_max;
+    eng.rt.gc.region.refreshLimit(&eng.rt.gc);
+    try std.testing.expect(eng.rt.gc.region.end_ptr != saved_end_s3);
+    try std.testing.expectEqual(@as(usize, 1), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+    tsfg_rt_region_rewind(h, m_s3, null);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+
+    // Case 4: `cand - 1` (`% 8 == 7`) keeps inline bump strictly below reserved 8B slot.
+    const m_s4 = tsfg_rt_region_enter(h);
+    const ra_s4 = tsfg_rt_region_alloc_array(h, 0).?;
+    i_det = 0;
+    while (i_det < 25) : (i_det += 1) {
+        _ = tsfg_rt_array_push(h, ra_s4, TsfgVal.fromI32(i_det));
+    }
+    try std.testing.expectEqual(@as(usize, 7), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+    const m_s5 = tsfg_rt_region_enter(h);
+    const saved_end_s5 = eng.rt.gc.region.end_ptr;
+    const ra_s5 = tsfg_rt_region_alloc_array(h, 0).?;
+    eng.rt.gc.region.markDetachedIfContains(unwrapObj(ra_s5).?);
+    try std.testing.expect(eng.rt.gc.region.end_ptr != saved_end_s5);
+    try std.testing.expectEqual(@as(u32, 0), unwrapObj(ra_s5).?.aux_u32);
+    tsfg_rt_region_rewind(h, m_s5, null);
+    tsfg_rt_region_rewind(h, m_s4, null);
+    try std.testing.expectEqual(@as(usize, 0), @intFromPtr(eng.rt.gc.region.end_ptr) & 7);
+
+    const ra_after = tsfg_rt_region_alloc_array(h, 0).?;
+    try std.testing.expectEqual(@as(u32, 0), unwrapObj(ra_after).?.aux_u32);
 
     // Oversized allocation exceeding max_heap_bytes triggers exact TRAP_OOM (12).
     try std.testing.expect(tsfg_rt_region_alloc_obj(h, 11, 8192, 0) == null);

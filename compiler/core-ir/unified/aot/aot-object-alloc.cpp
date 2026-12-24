@@ -525,9 +525,15 @@ bool isArrayElemWrite(llvm::StringRef name, unsigned argIdx, unsigned numArgs,
 }
 
 bool parseConstPackedArrayAlloc(llvm::CallInst *ci, uint32_t &elemKindOut) {
-  if (!ci || !ci->getCalledFunction() ||
-      ci->getCalledFunction()->getName() != "tsfg_rt_alloc_packed_array" ||
-      ci->arg_size() != 3) {
+  if (!ci || !ci->getCalledFunction()) return false;
+  llvm::StringRef cn = ci->getCalledFunction()->getName();
+  if (cn == "tsfg_rt_alloc_array" && ci->arg_size() == 2) {
+    auto *lenC = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1));
+    if (!lenC || lenC->getZExtValue() != 0) return false;
+    elemKindOut = 0u;
+    return true;
+  }
+  if (cn != "tsfg_rt_alloc_packed_array" || ci->arg_size() != 3) {
     return false;
   }
   auto *kindC = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1));
@@ -685,6 +691,18 @@ bool valueEscapesFn(
   llvm::DenseMap<const llvm::AllocaInst *, llvm::SmallVector<llvm::LoadInst *, 8>> allocaLoads;
   llvm::DenseMap<const llvm::AllocaInst *, llvm::SmallVector<llvm::StoreInst *, 8>> allocaStores;
 
+  auto isAggOnlyExtracted = [](const llvm::Value *agg, auto &self, unsigned depth) -> bool {
+    if (depth > 4 || agg->use_empty()) return false;
+    for (const llvm::Use &au : agg->uses()) {
+      if (llvm::isa<llvm::ExtractValueInst>(au.getUser())) continue;
+      if (auto *civ = llvm::dyn_cast<llvm::InsertValueInst>(au.getUser());
+          civ && au.getOperandNo() == 0 && self(civ, self, depth + 1)) {
+        continue;
+      }
+      return false;
+    }
+    return true;
+  };
   while (!wl.empty()) {
     llvm::Value *v = wl.pop_back_val();
     for (llvm::Use &u : v->uses()) {
@@ -697,7 +715,14 @@ bool valueEscapesFn(
         continue;
       }
       if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(ui)) {
-        if (!allowReturn || u.getOperandNo() > 1) return true;
+        if (u.getOperandNo() > 1) return true;
+        if (!allowReturn) {
+          if (u.getOperandNo() == 1) {
+            const unsigned skippedIdx = isRfFuelReturnPair(iv) ? 1u : 0u;
+            if (iv->getIndices().size() != 1 || iv->getIndices()[0] == skippedIdx) return true;
+          }
+          if (!isAggOnlyExtracted(iv, isAggOnlyExtracted, 0)) return true;
+        }
         if (seen.insert(iv).second) wl.push_back(iv);
         continue;
       }
@@ -980,7 +1005,8 @@ llvm::Value *emitInlineRegionAllocCall(llvm::Module &M, llvm::IRBuilder<> &insB,
 llvm::Value *emitInlineRegionPackedArrayCall(llvm::Module &M, llvm::IRBuilder<> &insB,
                                              uint32_t elemKind, llvm::Value *eng,
                                              const char *targetCpu, const char *defaultFeatures,
-                                             llvm::FunctionCallee slowFn) {
+                                             llvm::FunctionCallee slowFn,
+                                             llvm::FunctionCallee arrSlowFn) {
   llvm::LLVMContext &ctx = M.getContext();
   auto *i8Ty = llvm::Type::getInt8Ty(ctx);
   auto *i32Ty = llvm::Type::getInt32Ty(ctx);
@@ -990,11 +1016,15 @@ llvm::Value *emitInlineRegionPackedArrayCall(llvm::Module &M, llvm::IRBuilder<> 
   auto *vec2i64Ty = llvm::FixedVectorType::get(i64Ty, 2);
   auto *vec2Zero = llvm::Constant::getNullValue(vec2i64Ty);
 
+  const bool isGeneric = (elemKind == 0u);
   const bool isRef12 = (elemKind == 12u);
-  const uint64_t totalBytes = isRef12 ? 192ULL : 176ULL;
-  const uint64_t edgesLen = isRef12 ? 10ULL : 0ULL;
-  const uint64_t bytesLen = isRef12 ? 0ULL : 64ULL;
-  std::string hName = "__tsfg_reg_pa_" + std::to_string(elemKind);
+  const uint64_t totalBytes = isGeneric ? 352ULL : (isRef12 ? 192ULL : 176ULL);
+  const uint64_t scalarsLen = isGeneric ? 20ULL : 0ULL;
+  const uint64_t edgesOff = isGeneric ? 272ULL : 112ULL;
+  const uint64_t edgesLen = isGeneric ? 10ULL : (isRef12 ? 10ULL : 0ULL);
+  const uint64_t bytesOff = isGeneric ? 352ULL : (isRef12 ? 192ULL : 112ULL);
+  const uint64_t bytesLen = (isGeneric || isRef12) ? 0ULL : 64ULL;
+  std::string hName = isGeneric ? "__tsfg_reg_arr_0" : ("__tsfg_reg_pa_" + std::to_string(elemKind));
   llvm::Function *w = M.getFunction(hName);
   if (!w) {
     w = llvm::Function::Create(llvm::FunctionType::get(ptrTy, {ptrTy}, false),
@@ -1025,32 +1055,34 @@ llvm::Value *emitInlineRegionPackedArrayCall(llvm::Module &M, llvm::IRBuilder<> 
     auto *next = b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(totalBytes));
     b.CreateStore(next, curPtrAddr);
     auto *pay = b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(112));
-    const uint64_t zeroEnd = isRef12 ? 80ULL : 64ULL;
+    const uint64_t zeroEnd = isGeneric ? 240ULL : (isRef12 ? 80ULL : 64ULL);
     for (uint64_t off = 0; off < zeroEnd; off += 16ULL) {
       b.CreateAlignedStore(vec2Zero, b.CreateInBoundsGEP(i8Ty, pay, b.getInt64(off)),
                            llvm::Align(8));
     }
-    auto *bytesPtr = isRef12 ? b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(192)) : pay;
+    auto *edgesPtr = b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(edgesOff));
+    auto *bytesPtr = b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(bytesOff));
     b.CreateStore(b.getInt64(0), cur);                                                 // 0: id
-    b.CreateStore(b.getInt64(0), b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(8)));       // 8: type_id
-    b.CreateStore(pay, b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(16)));                // 16: scalars.ptr
-    b.CreateStore(b.getInt64(0), b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(24)));      // 24: scalars.len
-    b.CreateStore(pay, b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(32)));                // 32: edges.ptr
+    b.CreateStore(b.getInt64(0), b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(8)));         // 8: type_id
+    b.CreateStore(pay, b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(16)));                  // 16: scalars.ptr
+    b.CreateStore(b.getInt64(scalarsLen), b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(24))); // 24: scalars.len
+    b.CreateStore(edgesPtr, b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(32)));             // 32: edges.ptr
     b.CreateStore(b.getInt64(edgesLen), b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(40))); // 40: edges.len
-    b.CreateStore(bytesPtr, b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(48)));           // 48: bytes.ptr
+    b.CreateStore(bytesPtr, b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(48)));             // 48: bytes.ptr
     b.CreateStore(b.getInt64(bytesLen), b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(56))); // 56: bytes.len
     b.CreateStore(b.getInt64(elemKind), b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(64))); // 64: aux_u64
     b.CreateStore(b.getInt64(totalBytes), b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(72))); // 72: approx_bytes
     b.CreateStore(b.getInt64(totalBytes), b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(80))); // 80: block_bytes
-    b.CreateStore(nullPtr, b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(88)));            // 88: forward_ptr
-    b.CreateStore(b.getInt64(0), b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(96)));      // 96..103: len=0, borrows=0
+    b.CreateStore(nullPtr, b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(88)));              // 88: forward_ptr
+    b.CreateStore(b.getInt64(0), b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(96)));        // 96..103: len=0, borrows=0
     // 104..111: kind=2 (.array_backing), gen=1 (.old), age=0, color=2 (.black), in_rem=1, mode=1 (.single_block)
     b.CreateStore(b.getInt64(0x0000010102000102ULL),
                   b.CreateInBoundsGEP(i8Ty, cur, b.getInt64(104)));
     b.CreateRet(cur);
 
     b.SetInsertPoint(slow);
-    auto *sc = b.CreateCall(slowFn, {eArg, b.getInt32(elemKind)});
+    auto *sc = isGeneric ? b.CreateCall(arrSlowFn, {eArg, b.getInt32(0)})
+                         : b.CreateCall(slowFn, {eArg, b.getInt32(elemKind)});
     sc->addFnAttr(llvm::Attribute::NoInline);
     sc->addFnAttr(llvm::Attribute::Cold);
     b.CreateRet(sc);
@@ -1352,7 +1384,8 @@ bool isRegionSafeFactory(
           if (ci->getArgOperand(0) != F.getArg(0)) return false;
           allocsOut.push_back(sp);
           factoryValues.insert(ci);
-        } else if (cal->getName() == "tsfg_rt_alloc_packed_array") {
+        } else if (cal->getName() == "tsfg_rt_alloc_packed_array" ||
+                   cal->getName() == "tsfg_rt_alloc_array") {
           uint32_t paKind = 0;
           if (!parseConstPackedArrayAlloc(ci, paKind)) return false;
           if (ci->getArgOperand(0) != F.getArg(0)) return false;
@@ -2151,7 +2184,8 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
         allocsOut.push_back(sp);
         allocTids.insert(sp.rawTid & ~(0xE000000000000000ULL));
         ownedGraph.insert(ci);
-      } else if (callee->getName() == "tsfg_rt_alloc_packed_array") {
+      } else if (callee->getName() == "tsfg_rt_alloc_packed_array" ||
+                 callee->getName() == "tsfg_rt_alloc_array") {
         uint32_t paKind = 0;
         if (!parseConstPackedArrayAlloc(ci, paKind)) return false;
         if (ci->getArgOperand(0) != F.getArg(0)) return false;
@@ -2553,12 +2587,357 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
   return true;
 }
 
+// Rewrites calls to local non-recursive `ptr`-returning functions whose return value is used
+// exclusively by `tsfg_rt_array_len` (optionally through casts and flow-sensitive shadow slots)
+// to call a `.len` clone returning `i32` directly — letting returned arrays (`awfy-cd` `fn_45`
+// `collisions` + `Collision`s) stay strictly inside the callee's per-frame `RegionArena`.
+void rewriteLengthOnlyArrayCallsInModule(llvm::Module &llvmMod) {
+  auto *arrLenFn = llvmMod.getFunction("tsfg_rt_array_len");
+  if (!arrLenFn || arrLenFn->use_empty()) return;
+  llvm::LLVMContext &ctx = llvmMod.getContext();
+  auto *i32Ty = llvm::Type::getInt32Ty(ctx);
+  auto *ptrTy = llvm::PointerType::getUnqual(ctx);
+  const llvm::DataLayout &DL = llvmMod.getDataLayout();
+  llvm::DenseMap<llvm::Function *, llvm::Function *> lenClones;
+
+  struct LenOnlySite {
+    llvm::CallInst *call = nullptr;
+    llvm::SmallVector<llvm::CallInst *, 4> lenCalls;
+    llvm::SmallVector<llvm::StoreInst *, 4> deadStores;
+    llvm::SmallVector<llvm::Instruction *, 8> deadCopyInsts;
+  };
+  llvm::SmallVector<LenOnlySite, 4> sites;
+
+  auto isBenignSlotHolder = [&](const llvm::AllocaInst *ai) -> bool {
+    llvm::SmallVector<const llvm::Value *, 16> pwl{ai};
+    llvm::SmallPtrSet<const llvm::Value *, 32> pseen{ai};
+    while (!pwl.empty()) {
+      const llvm::Value *pv = pwl.pop_back_val();
+      for (const llvm::Use &pu : pv->uses()) {
+        auto *pui = llvm::dyn_cast<llvm::Instruction>(pu.getUser());
+        if (!pui) return false;
+        if (llvm::isa<llvm::GetElementPtrInst>(pui) || llvm::isa<llvm::BitCastInst>(pui)) {
+          if (pseen.insert(pui).second) pwl.push_back(pui);
+          continue;
+        }
+        if (llvm::isa<llvm::LoadInst>(pui)) continue;
+        if (auto *pst = llvm::dyn_cast<llvm::StoreInst>(pui)) {
+          if (pst->isVolatile() || pst->isAtomic()) return false;
+          if (pu.getOperandNo() == 0) {
+            if (isShadowFrameMemStore(pst, DL)) continue;
+            return false;
+          }
+          continue;
+        }
+        if (auto *pcb = llvm::dyn_cast<llvm::CallBase>(pui); pcb && pcb->getCalledFunction()) {
+          llvm::StringRef pcn = pcb->getCalledFunction()->getName();
+          if (isBenignShadowOrLifetime(pcn) || pcn.starts_with("llvm.memset.")) continue;
+        }
+        return false;
+      }
+    }
+    return true;
+  };
+
+  auto isBoxedPairTy = [](llvm::Type *t) -> bool {
+    auto *st = llvm::dyn_cast<llvm::StructType>(t);
+    return st && st->getNumElements() == 2 &&
+           st->getElementType(0)->isIntegerTy(64) &&
+           st->getElementType(1)->isIntegerTy(64);
+  };
+  for (llvm::Function &F : llvmMod) {
+    if (F.isDeclaration() || F.empty() || F.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+    std::unique_ptr<llvm::DominatorTree> fDT;
+    auto getDT = [&]() -> llvm::DominatorTree & {
+      if (!fDT) fDT = std::make_unique<llvm::DominatorTree>(F);
+      return *fDT;
+    };
+    for (auto &BB : F) {
+      for (auto &I : BB) {
+        auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
+        if (!ci || !ci->getCalledFunction() || ci->use_empty()) continue;
+        llvm::Function *callee = ci->getCalledFunction();
+        const bool isPtrRet = callee->getReturnType()->isPointerTy();
+        const bool isPairRet = !isPtrRet && isBoxedPairTy(callee->getReturnType());
+        if (callee == &F || callee->isDeclaration() || callee->empty() ||
+            !callee->hasLocalLinkage() || callee->isVarArg() ||
+            (!isPtrRet && !isPairRet) ||
+            callee->arg_size() == 0 || !callee->getArg(0)->getType()->isPointerTy() ||
+            callee->getName().ends_with(".len")) {
+          continue;
+        }
+        // Only consider callees that contain at least one array allocation.
+        bool hasArrAlloc = false;
+        bool isSelfRec = false;
+        for (auto &CBB : *callee) {
+          for (auto &CI : CBB) {
+            if (auto *cc = llvm::dyn_cast<llvm::CallInst>(&CI); cc && cc->getCalledFunction()) {
+              if (cc->getCalledFunction() == callee) { isSelfRec = true; break; }
+              llvm::StringRef cn = cc->getCalledFunction()->getName();
+              if (cn == "tsfg_rt_alloc_packed_array" || cn == "tsfg_rt_alloc_array") {
+                hasArrAlloc = true;
+              }
+            }
+          }
+          if (isSelfRec) break;
+        }
+        if (isSelfRec || !hasArrAlloc) continue;
+
+        LenOnlySite site;
+        site.call = ci;
+        llvm::SmallVector<llvm::Value *, 16> wl;
+        llvm::SmallPtrSet<const llvm::Value *, 32> seen;
+        bool ok = true;
+        if (isPtrRet) {
+          wl.push_back(ci);
+          seen.insert(ci);
+        } else {
+          // For `{i64 tag_and_status, i64 payload}`, ignore idx 0 (tag/status) and trace only idx 1.
+          for (llvm::Use &u : ci->uses()) {
+            auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(u.getUser());
+            if (!ev || ev->getIndices().size() != 1) { ok = false; break; }
+            if (ev->getIndices()[0] == 0u) continue;
+            if (ev->getIndices()[0] == 1u) {
+              if (seen.insert(ev).second) wl.push_back(ev);
+              continue;
+            }
+            ok = false;
+            break;
+          }
+        }
+        while (!wl.empty() && ok) {
+          llvm::Value *v = wl.pop_back_val();
+          for (llvm::Use &u : v->uses()) {
+            auto *ui = llvm::dyn_cast<llvm::Instruction>(u.getUser());
+            if (!ui) { ok = false; break; }
+            if (llvm::isa<llvm::BitCastInst>(ui) || llvm::isa<llvm::PtrToIntInst>(ui) ||
+                llvm::isa<llvm::IntToPtrInst>(ui)) {
+              site.deadCopyInsts.push_back(ui);
+              if (seen.insert(ui).second) wl.push_back(ui);
+              continue;
+            }
+            if (auto *lc = llvm::dyn_cast<llvm::CallInst>(ui);
+                lc && lc->getCalledFunction() == arrLenFn && lc->arg_size() == 1 &&
+                u.getOperandNo() == 0) {
+              if (seen.insert(lc).second) site.lenCalls.push_back(lc);
+              continue;
+            }
+            if (auto *st = llvm::dyn_cast<llvm::StoreInst>(ui);
+                st && !st->isVolatile() && !st->isAtomic() && u.getOperandNo() == 0) {
+              llvm::APInt off(64, 0);
+              auto *ai = llvm::dyn_cast<llvm::AllocaInst>(
+                  st->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, off, true));
+              if (!ai || ai->getParent() != &F.getEntryBlock() || !ai->isStaticAlloca() ||
+                  !isBenignSlotHolder(ai)) {
+                ok = false;
+                break;
+              }
+              const int64_t sOff = off.getSExtValue();
+              const int64_t sSz = static_cast<int64_t>(DL.getTypeStoreSize(st->getValueOperand()->getType()));
+              site.deadStores.push_back(st);
+              // Collect reaching loads of this exact slot and verify single-def dominance.
+              llvm::SmallVector<llvm::LoadInst *, 8> slotLoads;
+              llvm::SmallVector<llvm::StoreInst *, 8> slotStores;
+              llvm::SmallVector<llvm::Value *, 16> pwl{ai};
+              llvm::SmallPtrSet<const llvm::Value *, 32> pseen{ai};
+              while (!pwl.empty() && ok) {
+                llvm::Value *pv = pwl.pop_back_val();
+                for (llvm::Use &pu : pv->uses()) {
+                  auto *pui = llvm::dyn_cast<llvm::Instruction>(pu.getUser());
+                  if (llvm::isa<llvm::GetElementPtrInst>(pui) || llvm::isa<llvm::BitCastInst>(pui)) {
+                    if (pseen.insert(pui).second) pwl.push_back(pui);
+                    continue;
+                  }
+                  if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(pui)) {
+                    slotLoads.push_back(ld);
+                  } else if (auto *ost = llvm::dyn_cast<llvm::StoreInst>(pui);
+                             ost && pu.getOperandNo() == 1) {
+                    slotStores.push_back(ost);
+                  }
+                }
+              }
+              llvm::DominatorTree &DT = getDT();
+              for (llvm::LoadInst *ld : slotLoads) {
+                llvm::APInt lo(64, 0);
+                ld->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, lo, true);
+                const int64_t lOff = lo.getSExtValue();
+                const int64_t lSz = static_cast<int64_t>(DL.getTypeStoreSize(ld->getType()));
+                if (lOff + lSz <= sOff || sOff + sSz <= lOff) continue;
+                if (!canStoreReachLoad(st, ld, ai, sOff, sSz, DL)) continue;
+                if (lOff != sOff || lSz != sSz || !DT.dominates(st, ld)) { ok = false; break; }
+                for (llvm::StoreInst *ost : slotStores) {
+                  if (ost == st) continue;
+                  llvm::APInt oo(64, 0);
+                  ost->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, oo, true);
+                  const int64_t oOff = oo.getSExtValue();
+                  const int64_t oSz = static_cast<int64_t>(DL.getTypeStoreSize(ost->getValueOperand()->getType()));
+                  if (oOff + oSz <= lOff || lOff + lSz <= oOff) continue;
+                  if (canStoreReachLoad(ost, ld, ai, lOff, lSz, DL)) { ok = false; break; }
+                }
+                if (!ok) break;
+                site.deadCopyInsts.push_back(ld);
+                if (seen.insert(ld).second) wl.push_back(ld);
+              }
+              continue;
+            }
+            ok = false;
+            break;
+          }
+        }
+        if (ok && !site.lenCalls.empty()) {
+          llvm::DominatorTree &DT = getDT();
+          for (llvm::CallInst *lc : site.lenCalls) {
+            if (!DT.dominates(site.call, lc)) { ok = false; break; }
+          }
+        }
+        if (ok && !site.lenCalls.empty()) sites.push_back(std::move(site));
+      }
+    }
+  }
+
+  for (auto &site : sites) {
+    llvm::Function *origCallee = site.call->getCalledFunction();
+    const bool isPairRet = isBoxedPairTy(origCallee->getReturnType());
+    llvm::Function *lenF = nullptr;
+    if (auto it = lenClones.find(origCallee); it != lenClones.end()) {
+      lenF = it->second;
+    } else {
+      llvm::SmallVector<llvm::Type *, 8> pTys;
+      for (auto &a : origCallee->args()) pTys.push_back(a.getType());
+      llvm::Type *retTy = isPairRet ? origCallee->getReturnType() : static_cast<llvm::Type *>(i32Ty);
+      auto *fTy = llvm::FunctionType::get(retTy, pTys, false);
+      lenF = llvm::Function::Create(fTy, llvm::GlobalValue::InternalLinkage,
+                                    origCallee->getName() + ".len", &llvmMod);
+      lenF->copyAttributesFrom(origCallee);
+      lenF->removeRetAttr(llvm::Attribute::NonNull);
+      llvm::ValueToValueMapTy vmap;
+      auto ai = lenF->arg_begin();
+      for (auto &origA : origCallee->args()) {
+        ai->setName(origA.getName());
+        vmap[&origA] = &*ai;
+        ++ai;
+      }
+      llvm::SmallVector<llvm::ReturnInst *, 4> rets;
+      llvm::CloneFunctionInto(lenF, origCallee, vmap,
+                              llvm::CloneFunctionChangeType::LocalChangesOnly, rets);
+      auto *i64Ty = llvm::Type::getInt64Ty(ctx);
+      for (llvm::ReturnInst *ri : rets) {
+        llvm::Value *rv = ri->getReturnValue();
+        llvm::IRBuilder<> rb(ri);
+        if (isPairRet) {
+          llvm::Value *rv0 = rb.CreateExtractValue(rv, 0);
+          llvm::Value *rv1 = rb.CreateExtractValue(rv, 1);
+          // Preserve rv0 verbatim; only dereference rv1 on normal returns (`rv0 >> 32 == 0`) with
+          // TAG_ARRAY (7), TAG_REF (5), or dead-tag-cleared 0 and non-null rv1.
+          llvm::Value *statusHi = rb.CreateLShr(rv0, rb.getInt64(32));
+          llvm::Value *tag16 = rb.CreateAnd(rv0, rb.getInt64(0xFFFFULL));
+          llvm::Value *isArrTag = rb.CreateOr(
+              rb.CreateOr(rb.CreateICmpEQ(tag16, rb.getInt64(7ULL)),
+                          rb.CreateICmpEQ(tag16, rb.getInt64(5ULL))),
+              rb.CreateICmpEQ(tag16, rb.getInt64(0ULL)));
+          llvm::Value *canRead = rb.CreateAnd(
+              rb.CreateAnd(rb.CreateICmpEQ(statusHi, rb.getInt64(0ULL)), isArrTag),
+              rb.CreateICmpNE(rv1, rb.getInt64(0ULL)));
+          llvm::BasicBlock *curBB = ri->getParent();
+          llvm::BasicBlock *readBB = llvm::BasicBlock::Create(ctx, "len.read", lenF);
+          llvm::BasicBlock *retBB = llvm::BasicBlock::Create(ctx, "len.ret", lenF);
+          rb.CreateCondBr(canRead, readBB, retBB);
+          llvm::IRBuilder<> rdb(readBB);
+          llvm::Value *lenV = rdb.CreateCall(arrLenFn, {rdb.CreateIntToPtr(rv1, ptrTy)});
+          rdb.CreateBr(retBB);
+          llvm::IRBuilder<> rtb(retBB);
+          llvm::PHINode *lenPhi = rtb.CreatePHI(i32Ty, 2, "len.phi");
+          lenPhi->addIncoming(rtb.getInt32(0), curBB);
+          lenPhi->addIncoming(lenV, readBB);
+          llvm::Value *agg = llvm::UndefValue::get(retTy);
+          agg = rtb.CreateInsertValue(agg, rv0, 0);
+          agg = rtb.CreateInsertValue(agg, rtb.CreateZExt(lenPhi, i64Ty), 1);
+          rtb.CreateRet(agg);
+        } else {
+          llvm::Value *ptrV = rv->getType()->isPointerTy() ? rv : rb.CreateIntToPtr(rv, ptrTy);
+          llvm::Value *lenV = rb.CreateCall(arrLenFn, {ptrV});
+          rb.CreateRet(lenV);
+        }
+        ri->eraseFromParent();
+      }
+      if (llvm::verifyFunction(*lenF, &llvm::errs())) {
+        lenF->eraseFromParent();
+        continue;
+      }
+      lenClones[origCallee] = lenF;
+    }
+
+    llvm::SmallVector<llvm::Value *, 8> args;
+    for (llvm::Value *a : site.call->args()) args.push_back(a);
+    llvm::IRBuilder<> cb(site.call);
+    auto *lenCall = cb.CreateCall(lenF, args);
+    lenCall->setCallingConv(site.call->getCallingConv());
+    if (isPairRet) {
+      llvm::Value *lenI32 = nullptr;
+      llvm::SmallVector<llvm::ExtractValueInst *, 4> ev0s;
+      for (llvm::Use &u : site.call->uses()) {
+        auto *ev = llvm::cast<llvm::ExtractValueInst>(u.getUser());
+        if (ev->getIndices()[0] == 0u) ev0s.push_back(ev);
+      }
+      for (llvm::ExtractValueInst *ev0 : ev0s) {
+        llvm::IRBuilder<> eb(ev0);
+        llvm::Value *newEv0 = eb.CreateExtractValue(lenCall, 0);
+        ev0->replaceAllUsesWith(newEv0);
+        ev0->eraseFromParent();
+      }
+      for (llvm::CallInst *lc : site.lenCalls) {
+        if (!lenI32) {
+          llvm::IRBuilder<> lb(lenCall->getNextNode());
+          lenI32 = lb.CreateTrunc(lb.CreateExtractValue(lenCall, 1), i32Ty);
+        }
+        lc->replaceAllUsesWith(lenI32);
+        lc->eraseFromParent();
+      }
+      for (llvm::StoreInst *ds : site.deadStores) {
+        llvm::IRBuilder<> sb(ds);
+        sb.CreateStore(llvm::Constant::getNullValue(ds->getValueOperand()->getType()),
+                       ds->getPointerOperand());
+        ds->eraseFromParent();
+      }
+      for (int i = static_cast<int>(site.deadCopyInsts.size()) - 1; i >= 0; --i) {
+        llvm::Instruction *di = site.deadCopyInsts[i];
+        if (di->use_empty()) di->eraseFromParent();
+      }
+      // Remove now-dead `extractvalue(site.call, 1)` instructions.
+      llvm::SmallVector<llvm::Instruction *, 4> ev1s;
+      for (llvm::Use &u : site.call->uses()) ev1s.push_back(llvm::cast<llvm::Instruction>(u.getUser()));
+      for (llvm::Instruction *ev1 : ev1s) {
+        if (ev1->use_empty()) ev1->eraseFromParent();
+      }
+      if (site.call->use_empty()) site.call->eraseFromParent();
+    } else {
+      for (llvm::CallInst *lc : site.lenCalls) {
+        lc->replaceAllUsesWith(lenCall);
+        lc->eraseFromParent();
+      }
+      for (llvm::StoreInst *ds : site.deadStores) {
+        llvm::IRBuilder<> sb(ds);
+        sb.CreateStore(llvm::Constant::getNullValue(ds->getValueOperand()->getType()),
+                       ds->getPointerOperand());
+        ds->eraseFromParent();
+      }
+      for (int i = static_cast<int>(site.deadCopyInsts.size()) - 1; i >= 0; --i) {
+        llvm::Instruction *di = site.deadCopyInsts[i];
+        if (di->use_empty()) di->eraseFromParent();
+      }
+      if (site.call->use_empty()) site.call->eraseFromParent();
+    }
+  }
+}
+
 void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
                                   const char *defaultFeatures) {
   auto *origAlloc = llvmMod.getFunction("__tsfg_rt_alloc_compact_obj");
   auto *origPackedArr = llvmMod.getFunction("tsfg_rt_alloc_packed_array");
+  auto *origArr = llvmMod.getFunction("tsfg_rt_alloc_array");
   const bool hasCompact = (origAlloc && !origAlloc->use_empty());
-  const bool hasPackedArr = (origPackedArr && !origPackedArr->use_empty());
+  const bool hasPackedArr = (origPackedArr && !origPackedArr->use_empty()) ||
+                            (origArr && !origArr->use_empty());
   if (!hasCompact && !hasPackedArr) return;
 
   // Wave 2A: Fold monomorphic `@value` defensive-clone type_ids, then inline pure-scalar children.
@@ -2566,10 +2945,14 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
     foldConstValueBoxAllocTidsInModule(llvmMod);
     tryInlinePureScalarChildValueBoxesInModule(llvmMod);
   }
+  rewriteLengthOnlyArrayCallsInModule(llvmMod);
 
   origAlloc = llvmMod.getFunction("__tsfg_rt_alloc_compact_obj");
   origPackedArr = llvmMod.getFunction("tsfg_rt_alloc_packed_array");
-  if ((!origAlloc || origAlloc->use_empty()) && (!origPackedArr || origPackedArr->use_empty())) {
+  origArr = llvmMod.getFunction("tsfg_rt_alloc_array");
+  if ((!origAlloc || origAlloc->use_empty()) &&
+      (!origPackedArr || origPackedArr->use_empty()) &&
+      (!origArr || origArr->use_empty())) {
     return;
   }
 
@@ -2582,6 +2965,8 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
       "tsfg_rt_region_alloc_obj", llvm::FunctionType::get(ptrTy, {ptrTy, i64Ty, i32Ty, i32Ty}, false));
   auto regionPackedArrSlowFn = llvmMod.getOrInsertFunction(
       "tsfg_rt_region_alloc_packed_array", llvm::FunctionType::get(ptrTy, {ptrTy, i32Ty}, false));
+  auto regionArrSlowFn = llvmMod.getOrInsertFunction(
+      "tsfg_rt_region_alloc_array", llvm::FunctionType::get(ptrTy, {ptrTy, i32Ty}, false));
   auto regionRewindSlowFn = llvmMod.getOrInsertFunction(
       "tsfg_rt_region_rewind", llvm::FunctionType::get(voidTy, {ptrTy, ptrTy, ptrTy}, false));
   auto reuseSlowFn = llvmMod.getOrInsertFunction(
@@ -2727,7 +3112,8 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
           if (cal->getName() == "__tsfg_rt_alloc_compact_obj") {
             RegionAllocSpec sp;
             if (parseConstCompactAlloc(ci, sp)) { cAllocs.push_back(sp); cFactoryVals.insert(ci); }
-          } else if (cal->getName() == "tsfg_rt_alloc_packed_array") {
+          } else if (cal->getName() == "tsfg_rt_alloc_packed_array" ||
+                     cal->getName() == "tsfg_rt_alloc_array") {
             uint32_t paKind = 0;
             if (parseConstPackedArrayAlloc(ci, paKind)) {
               cPackedAllocs.push_back({ci, paKind});
@@ -2775,7 +3161,7 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
       llvm::IRBuilder<> irb(pac);
       llvm::Value *regPtr = emitInlineRegionPackedArrayCall(
           llvmMod, irb, paKind, cloneF->getArg(0), targetCpu, defaultFeatures,
-          regionPackedArrSlowFn);
+          regionPackedArrSlowFn, regionArrSlowFn);
       pac->replaceAllUsesWith(regPtr);
       pac->eraseFromParent();
     }
@@ -2828,7 +3214,8 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
         if (cal->getName() == "__tsfg_rt_alloc_compact_obj") {
           RegionAllocSpec sp;
           if (parseConstCompactAlloc(ci, sp)) { cAllocs.push_back(sp); cOwnedGraph.insert(ci); }
-        } else if (cal->getName() == "tsfg_rt_alloc_packed_array") {
+        } else if (cal->getName() == "tsfg_rt_alloc_packed_array" ||
+                   cal->getName() == "tsfg_rt_alloc_array") {
           uint32_t paKind = 0;
           if (parseConstPackedArrayAlloc(ci, paKind)) { cPackedAllocs.push_back({ci, paKind}); cOwnedGraph.insert(ci); }
         } else if (cal == origF) {
@@ -2875,7 +3262,7 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
       llvm::IRBuilder<> irb(pac);
       llvm::Value *regPtr = emitInlineRegionPackedArrayCall(
           llvmMod, irb, paKind, cloneF->getArg(0), targetCpu, defaultFeatures,
-          regionPackedArrSlowFn);
+          regionPackedArrSlowFn, regionArrSlowFn);
       pac->replaceAllUsesWith(regPtr);
       pac->eraseFromParent();
     }
@@ -3046,7 +3433,7 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
           llvm::IRBuilder<> irb(pac);
           llvm::Value *regPtr = emitInlineRegionPackedArrayCall(
               llvmMod, irb, item.elemKind, F.getArg(0), targetCpu, defaultFeatures,
-              regionPackedArrSlowFn);
+              regionPackedArrSlowFn, regionArrSlowFn);
           if (enterBefore == pac) {
             enterBefore = llvm::cast<llvm::Instruction>(regPtr);
           }
@@ -3181,7 +3568,7 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
       llvm::IRBuilder<> irb(pac);
       llvm::Value *regPtr = emitInlineRegionPackedArrayCall(
           llvmMod, irb, paKind, F.getArg(0), targetCpu, defaultFeatures,
-          regionPackedArrSlowFn);
+          regionPackedArrSlowFn, regionArrSlowFn);
       pac->replaceAllUsesWith(regPtr);
       pac->eraseFromParent();
       anyRewritten = true;
