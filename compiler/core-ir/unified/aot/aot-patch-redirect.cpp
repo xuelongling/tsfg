@@ -2329,7 +2329,7 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
               const llvm::Value *sb = nullptr;
               int64_t so = 0;
               if (!getConstByteOff(si->getPointerOperand(), DL, sb, so)) {
-                if (si->getPointerOperand()->stripPointerCasts() == ai) { aborted = true; break; }
+                if (isLocalAllocaPtr(si->getPointerOperand())) { aborted = true; break; }
                 continue;
               }
               if (sb == ai) {
@@ -2376,7 +2376,7 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
               const llvm::Value *sb = nullptr;
               int64_t so = 0;
               if (!getConstByteOff(si->getPointerOperand(), DL, sb, so)) {
-                if (si->getPointerOperand()->stripPointerCasts() == ai) return false;
+                if (isLocalAllocaPtr(si->getPointerOperand())) return false;
                 continue;
               }
               if (sb == ai) {
@@ -2592,6 +2592,31 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
             }
           }
         }
+        auto isOffsetZeroBase = [&](const llvm::Value *p) -> bool {
+          const llvm::Value *cur = p->stripPointerCasts();
+          if (auto *itp = llvm::dyn_cast<llvm::IntToPtrInst>(cur)) {
+            cur = itp->getOperand(0);
+          }
+          if (llvm::isa<llvm::Argument>(cur)) return true;
+          if (auto *cb = llvm::dyn_cast<llvm::CallBase>(cur)) {
+            llvm::Function *cf = cb->getCalledFunction();
+            if (!cf) return false;
+            llvm::StringRef nm = cf->getName();
+            return nm.starts_with("__tsfg_rt_obj_get_ref_") ||
+                   nm == "tsfg_rt_obj_get_ref" ||
+                   nm.starts_with("__tsfg_rt_alloc_");
+          }
+          if (auto *li = llvm::dyn_cast<llvm::LoadInst>(cur)) {
+            if (isLocalAllocaPtr(li->getPointerOperand())) return true;
+            const llvm::Value *lb = nullptr;
+            int64_t lo = 0;
+            if (!f.arg_empty() && getConstByteOff(li->getPointerOperand(), DL, lb, lo) &&
+                lb->stripPointerCasts() == f.getArg(0)) {
+              return true;
+            }
+          }
+          return false;
+        };
         for (llvm::Instruction *mi : rawNonLocalMem) {
           llvm::Value *ptr = llvm::isa<llvm::LoadInst>(mi)
                                  ? llvm::cast<llvm::LoadInst>(mi)->getPointerOperand()
@@ -2609,8 +2634,11 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
             if (!cf.rootCls.empty() && !rawCls.empty() && rawCls != cf.rootCls) continue;
             if (hasConstOff) {
               // Constant-offset accesses on the same or untagged objects are safe
-              // only if the byte ranges do not overlap.
-              if (rawOff < cf.byteOff + 8 && cf.byteOff < rawOff + memBytes) cf.conflict = true;
+              // only if based on a genuine offset-0 pointer and byte ranges do not overlap.
+              if (!isOffsetZeroBase(rawBase) ||
+                  (rawOff < cf.byteOff + 8 && cf.byteOff < rawOff + memBytes)) {
+                cf.conflict = true;
+              }
             } else {
               // Allow non-negative indexed accesses whose base offset is strictly past
               // `cf.byteOff` (e.g. `taskTable[i]` at `+48 + 8*i` or `Packet.data[i]` at `+32 + 8*i`).
@@ -2647,7 +2675,9 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
                 allNonNeg = false;
                 break;
               }
-              if (allNonNeg && accumConst >= cf.byteOff + 8) provenPast = true;
+              if (allNonNeg && accumConst >= cf.byteOff + 8 && isOffsetZeroBase(curPtr)) {
+                provenPast = true;
+              }
               if (!provenPast) cf.conflict = true;
             }
           }
@@ -2711,10 +2741,17 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
         }
 
         for (llvm::BasicBlock *edgeBB : edgeBBs) {
-          llvm::IRBuilder<> fb(edgeBB->getTerminator());
+          llvm::Instruction *insertPt = edgeBB->getTerminator();
           for (size_t ci = 0; ci < active.size(); ++ci) {
             CandField *cf = active[ci];
             llvm::Type *valTy = cf->isRef ? static_cast<llvm::Type *>(ptrTy) : static_cast<llvm::Type *>(i64Ty);
+            // Skip exit flush when `cf->base == null` so 0-write null-receiver exits
+            // never invoke `__tsfg_rt_obj_set_*` and trigger `TRAP_INVALID_HANDLE`.
+            llvm::IRBuilder<> db(insertPt);
+            llvm::Value *isNonNull = db.CreateICmpNE(cf->base, nullPtr, "tsfg.lf.nonnull");
+            llvm::Instruction *thenTerm = llvm::SplitBlockAndInsertIfThen(
+                isNonNull, insertPt, /*Unreachable=*/false);
+            llvm::IRBuilder<> fb(thenTerm);
             llvm::Value *curVal = fb.CreateLoad(valTy, slots[ci]);
             if (cf->isRef) {
               fb.CreateCall(cf->setFn, {cf->eng, cf->base, cf->eSlotArg, cf->slotArg, curVal});
@@ -2736,8 +2773,9 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
           for (llvm::CallBase *cb : cf->directSets) {
             llvm::Value *newVal = cf->isRef ? cb->getArgOperand(4) : cb->getArgOperand(2);
             llvm::IRBuilder<> b(cb);
+            llvm::Value *isNonNull = b.CreateICmpNE(cf->base, nullPtr);
             llvm::Value *curVal = b.CreateLoad(valTy, slot);
-            llvm::Value *nextVal = b.CreateSelect(b.CreateICmpNE(cf->base, nullPtr), newVal, curVal);
+            llvm::Value *nextVal = b.CreateSelect(isNonNull, newVal, curVal);
             b.CreateStore(nextVal, slot);
             cb->eraseFromParent();
           }
