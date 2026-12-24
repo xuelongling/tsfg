@@ -6925,6 +6925,11 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
            cn == "tsfg_rt_push_shadow_frame" || cn == "tsfg_rt_pop_shadow_frame" ||
            cn == "__tsfg_wb_child_is_old";
   };
+  struct MarkHoistCand {
+    llvm::Function *f = nullptr;
+    llvm::SmallVector<llvm::LoadInst *, 32> markLoads;
+  };
+  llvm::SmallVector<MarkHoistCand, 16> markCands;
   for (llvm::Function &f : llvmMod) {
     if (f.isDeclaration() || f.empty() || f.arg_size() < 1) continue;
     llvm::Value *engArg = f.getArg(0);
@@ -7021,15 +7026,98 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
       if (!safeFn) break;
     }
     if (!safeFn || markLoads.size() < 2) continue;
+    markCands.push_back({&f, std::move(markLoads)});
+  }
+
+  for (MarkHoistCand &cand : markCands) {
+    llvm::Function *fp = cand.f;
+    llvm::Value *engArg = fp->getArg(0);
+    // Specialize GC-cycle-free barrier-heavy functions (`markLoads.size() >= 4`) on
+    // `eng != null && **(eng + 72) == 0` at entry so the hot path constant-folds every
+    // `major_marking_active` check and drops null-store slow calls, delegating `eng == null`
+    // or active marking verbatim to an internal cold clone.
+    bool canSpecZero = cand.markLoads.size() >= 4 && !fp->isVarArg() &&
+                       !fp->hasFnAttribute(llvm::Attribute::Naked) &&
+                       !fp->hasGC() && !fp->hasPersonalityFn() &&
+                       !fp->hasRetAttribute(llvm::Attribute::StructRet) &&
+                       !fp->hasRetAttribute(llvm::Attribute::ByVal) &&
+                       !fp->hasRetAttribute(llvm::Attribute::InAlloca) &&
+                       fp->getInstructionCount() <= 32000;
+    if (canSpecZero) {
+      for (const llvm::Argument &a : fp->args()) {
+        if (a.hasStructRetAttr() || a.hasByValAttr() || a.hasInAllocaAttr() ||
+            a.hasPreallocatedAttr() || a.hasSwiftSelfAttr() || a.hasSwiftErrorAttr()) {
+          canSpecZero = false;
+          break;
+        }
+      }
+    }
+    if (canSpecZero) {
+      for (const llvm::BasicBlock &bb : *fp) {
+        if (bb.isEHPad() || llvm::isa<llvm::InvokeInst>(bb.getTerminator()) ||
+            llvm::isa<llvm::ResumeInst>(bb.getTerminator()) ||
+            llvm::isa<llvm::CatchSwitchInst>(bb.getTerminator()) ||
+            llvm::isa<llvm::CleanupReturnInst>(bb.getTerminator())) {
+          canSpecZero = false;
+          break;
+        }
+      }
+    }
+    if (canSpecZero) {
+      llvm::ValueToValueMapTy vmap;
+      llvm::Function *slowFn = llvm::CloneFunction(fp, vmap);
+      slowFn->setLinkage(llvm::GlobalValue::InternalLinkage);
+      slowFn->setName(fp->getName() + ".mark_slow");
+      slowFn->removeFnAttr(llvm::Attribute::AlwaysInline);
+      slowFn->removeFnAttr(llvm::Attribute::InlineHint);
+      slowFn->addFnAttr(llvm::Attribute::NoInline);
+      slowFn->addFnAttr(llvm::Attribute::Cold);
+
+      llvm::BasicBlock *origEntry = &fp->getEntryBlock();
+      auto splitIt = origEntry->getFirstInsertionPt();
+      while (splitIt != origEntry->end() && llvm::isa<llvm::AllocaInst>(&*splitIt)) ++splitIt;
+      auto *contBB = origEntry->splitBasicBlock(splitIt, "mark.zero");
+      origEntry->getTerminator()->eraseFromParent();
+      auto *ldMarkBB = llvm::BasicBlock::Create(ctx, "mark.ld", fp, contBB);
+      auto *slowBB = llvm::BasicBlock::Create(ctx, "mark.slow", fp, contBB);
+      llvm::IRBuilder<> eb(origEntry);
+      eb.CreateCondBr(eb.CreateICmpNE(engArg, llvm::ConstantPointerNull::get(ptrTy)),
+                      ldMarkBB, slowBB, hotWeights);
+      llvm::IRBuilder<> lb(ldMarkBB);
+      auto *markPtr = loadFastHdrPtr(lb, engArg, 72);
+      auto *markVal = ldScoped(lb, i8Ty, markPtr, asGcMark, naGcMark);
+      lb.CreateCondBr(lb.CreateICmpEQ(markVal, lb.getInt8(0)), contBB, slowBB, hotWeights);
+      llvm::IRBuilder<> sb(slowBB);
+      llvm::SmallVector<llvm::Value *, 8> fwdArgs;
+      fwdArgs.reserve(fp->arg_size());
+      for (llvm::Argument &a : fp->args()) fwdArgs.push_back(&a);
+      auto *sc = sb.CreateCall(slowFn, fwdArgs);
+      sc->setCallingConv(fp->getCallingConv());
+      sc->addFnAttr(llvm::Attribute::NoInline);
+      sc->addFnAttr(llvm::Attribute::Cold);
+      if (fp->getReturnType()->isVoidTy()) sb.CreateRetVoid();
+      else sb.CreateRet(sc);
+
+      llvm::Value *zeroByte = llvm::ConstantInt::get(i8Ty, 0);
+      for (llvm::LoadInst *ml : cand.markLoads) {
+        llvm::Value *oldPtr = ml->getPointerOperand();
+        ml->replaceAllUsesWith(zeroByte);
+        ml->eraseFromParent();
+        if (auto *oldPtrLd = llvm::dyn_cast<llvm::LoadInst>(oldPtr); oldPtrLd && oldPtrLd->use_empty()) {
+          oldPtrLd->eraseFromParent();
+        }
+      }
+      continue;
+    }
 
     // Emit a single entry `eng != null ? **(eng + 72) : 1` diamond (defaulting to `1` on null
-    // so null-`eng` paths still fall through to `slowB`) dominating all `markLoads` in `f`.
-    llvm::BasicBlock *origEntry = &f.getEntryBlock();
+    // so null-`eng` paths still fall through to `slowB`) dominating all `markLoads` in `fp`.
+    llvm::BasicBlock *origEntry = &fp->getEntryBlock();
     auto splitIt = origEntry->getFirstInsertionPt();
     while (splitIt != origEntry->end() && llvm::isa<llvm::AllocaInst>(&*splitIt)) ++splitIt;
     auto *contBB = origEntry->splitBasicBlock(splitIt, "mark.cont");
     origEntry->getTerminator()->eraseFromParent();
-    auto *ldMarkBB = llvm::BasicBlock::Create(ctx, "mark.ld", &f, contBB);
+    auto *ldMarkBB = llvm::BasicBlock::Create(ctx, "mark.ld", fp, contBB);
     llvm::IRBuilder<> eb(origEntry);
     eb.CreateCondBr(eb.CreateICmpNE(engArg, llvm::ConstantPointerNull::get(ptrTy)),
                     ldMarkBB, contBB, hotWeights);
@@ -7041,7 +7129,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     auto *hoistedMark = cb.CreatePHI(i8Ty, 2, "gc.mark.hoisted");
     hoistedMark->addIncoming(markVal, ldMarkBB);
     hoistedMark->addIncoming(cb.getInt8(1), origEntry);
-    for (llvm::LoadInst *ml : markLoads) {
+    for (llvm::LoadInst *ml : cand.markLoads) {
       llvm::Value *oldPtr = ml->getPointerOperand();
       ml->replaceAllUsesWith(hoistedMark);
       ml->eraseFromParent();
