@@ -1080,9 +1080,376 @@ bool tryPerceusCompact8ReuseInFn(llvm::Function &F,
   return false;
 }
 
+// Wave 2 (R17+): Fold monomorphic `@value` defensive-clone `allocTid` back to a constant when
+// `tsfg_rt_obj_type_id(src)` reads strictly from constant-tid CompactObj8/16 allocations.
+bool resolveConstCleanTid(llvm::Value *v, const llvm::DataLayout &DL,
+                          llvm::SmallPtrSetImpl<const llvm::Value *> &seen,
+                          uint64_t &outTid, bool &hasTid) {
+  if (!v || !seen.insert(v).second) return true;
+  v = v->stripPointerCasts();
+  if (llvm::isa<llvm::ConstantPointerNull>(v)) return true;
+  if (auto *ci0 = llvm::dyn_cast<llvm::ConstantInt>(v); ci0 && ci0->isZero()) return true;
+  if (auto *itp = llvm::dyn_cast<llvm::IntToPtrInst>(v)) {
+    return resolveConstCleanTid(itp->getOperand(0), DL, seen, outTid, hasTid);
+  }
+  if (auto *pti = llvm::dyn_cast<llvm::PtrToIntInst>(v)) {
+    return resolveConstCleanTid(pti->getOperand(0), DL, seen, outTid, hasTid);
+  }
+  if (auto *pn = llvm::dyn_cast<llvm::PHINode>(v)) {
+    for (unsigned i = 0; i < pn->getNumIncomingValues(); ++i) {
+      if (!resolveConstCleanTid(pn->getIncomingValue(i), DL, seen, outTid, hasTid)) return false;
+    }
+    return true;
+  }
+  if (auto *si = llvm::dyn_cast<llvm::SelectInst>(v)) {
+    return resolveConstCleanTid(si->getTrueValue(), DL, seen, outTid, hasTid) &&
+           resolveConstCleanTid(si->getFalseValue(), DL, seen, outTid, hasTid);
+  }
+  if (auto *ci = llvm::dyn_cast<llvm::CallInst>(v); ci && ci->getCalledFunction()) {
+    RegionAllocSpec sp;
+    if (parseConstCompactAlloc(ci, sp)) {
+      const uint64_t clean = sp.rawTid & ~(0xE000000000000000ULL);
+      if (clean == 0) return false;
+      if (!hasTid) { outTid = clean; hasTid = true; return true; }
+      return outTid == clean;
+    }
+  }
+  return false;
+}
+
+void foldConstValueBoxAllocTidsInModule(llvm::Module &M) {
+  auto *tidFn = M.getFunction("tsfg_rt_obj_type_id");
+  if (!tidFn || tidFn->use_empty()) return;
+  const llvm::DataLayout &DL = M.getDataLayout();
+  llvm::SmallVector<llvm::CallInst *, 16> toFold;
+  llvm::SmallVector<uint64_t, 16> foldedTids;
+  for (llvm::User *u : tidFn->users()) {
+    auto *ci = llvm::dyn_cast<llvm::CallInst>(u);
+    if (!ci || ci->getCalledFunction() != tidFn || ci->arg_size() != 1) continue;
+    llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+    uint64_t outTid = 0;
+    bool hasTid = false;
+    if (resolveConstCleanTid(ci->getArgOperand(0), DL, seen, outTid, hasTid) && hasTid) {
+      toFold.push_back(ci);
+      foldedTids.push_back(outTid);
+    }
+  }
+  auto *i64Ty = llvm::Type::getInt64Ty(M.getContext());
+  for (size_t i = 0; i < toFold.size(); ++i) {
+    toFold[i]->replaceAllUsesWith(llvm::ConstantInt::get(i64Ty, foldedTids[i]));
+    toFold[i]->eraseFromParent();
+  }
+  // Fold resulting `or` trees on `__tsfg_rt_alloc_compact_obj` arg 1.
+  if (auto *allocFn = M.getFunction("__tsfg_rt_alloc_compact_obj")) {
+    for (llvm::User *u : allocFn->users()) {
+      auto *ci = llvm::dyn_cast<llvm::CallInst>(u);
+      if (!ci || ci->getCalledFunction() != allocFn || ci->arg_size() != 4) continue;
+      llvm::Value *tidArg = ci->getArgOperand(1);
+      if (llvm::isa<llvm::ConstantInt>(tidArg)) continue;
+      std::function<bool(llvm::Value *, uint64_t &)> evalOr = [&](llvm::Value *val, uint64_t &res) -> bool {
+        if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(val)) { res = c->getZExtValue(); return true; }
+        if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(val); bo && bo->getOpcode() == llvm::Instruction::Or) {
+          uint64_t a = 0, b = 0;
+          if (evalOr(bo->getOperand(0), a) && evalOr(bo->getOperand(1), b)) { res = a | b; return true; }
+        }
+        return false;
+      };
+      uint64_t folded = 0;
+      if (evalOr(tidArg, folded)) {
+        ci->setArgOperand(1, llvm::ConstantInt::get(i64Ty, folded));
+      }
+    }
+  }
+}
+
+// Wave 2 (R17+): Closed-World Pure-Scalar Value-Box Child Inlining.
+// Flattens non-escaping, uniquely-allocated pure-scalar `CompactObj8` children (e.g., `Vector3D`,
+// `CallSign`, `Vector2D`) directly into trailing scalar slots of a monomorphic `CompactObj8` host
+// (`ecH -> 0` when ALL edge slots of the host are flattened), eliminating child heap allocations,
+// GC write barriers, and secondary pointer dereferences.
+void tryInlinePureScalarChildValueBoxesInModule(llvm::Module &M) {
+  auto *allocFn = M.getFunction("__tsfg_rt_alloc_compact_obj");
+  auto *setRefFn = M.getFunction("__tsfg_rt_obj_set_ref_compact8");
+  auto *getRefFn = M.getFunction("__tsfg_rt_obj_get_ref_compact8");
+  auto *getScFn = M.getFunction("__tsfg_rt_obj_get_scalar_compact8");
+  auto *setScFn = M.getFunction("__tsfg_rt_obj_set_scalar_compact8");
+  if (!allocFn || !setRefFn || !getRefFn || !getScFn || !setScFn) return;
+
+  auto &ctx = M.getContext();
+  auto *i32Ty = llvm::Type::getInt32Ty(ctx);
+  auto *i64Ty = llvm::Type::getInt64Ty(ctx);
+
+  // Collect all constant CompactObj8 allocations grouped by clean `type_id`.
+  llvm::DenseMap<uint64_t, llvm::SmallVector<RegionAllocSpec, 4>> allocsByTid;
+  llvm::DenseMap<const llvm::Value *, RegionAllocSpec> specByVal;
+  for (llvm::User *u : allocFn->users()) {
+    auto *ci = llvm::dyn_cast<llvm::CallInst>(u);
+    if (!ci) continue;
+    RegionAllocSpec sp;
+    if (!parseConstCompactAlloc(ci, sp) || !sp.isC8) continue;
+    const uint64_t cleanTid = sp.rawTid & ~(0xE000000000000000ULL);
+    allocsByTid[cleanTid].push_back(sp);
+    specByVal[ci] = sp;
+  }
+
+  for (auto &kv : allocsByTid) {
+    const uint64_t tidH = kv.first;
+    auto &hosts = kv.second;
+    if (hosts.empty()) continue;
+    const uint64_t scH = hosts[0].sc;
+    const uint64_t ecH = hosts[0].ec;
+    if (ecH == 0 || ecH > 4) continue;
+    bool uniformHost = true;
+    for (const auto &h : hosts) {
+      if (h.sc != scH || h.ec != ecH) { uniformHost = false; break; }
+    }
+    if (!uniformHost) continue;
+
+    // Require every host alloc to stay strictly local to its defining function with ALL edge writes
+    // and reads directly visible (no escaping host ptr into globals/returns/unknown calls/arrays).
+    struct EdgeWrite { llvm::CallInst *ci; llvm::CallInst *childAlloc; uint64_t childSc; };
+    struct EdgeRead { llvm::CallInst *getRefCI; llvm::SmallVector<llvm::CallInst *, 4> getScUses; };
+    llvm::SmallVector<EdgeWrite, 8> allWrites;
+    llvm::SmallVector<EdgeRead, 8> allReads;
+    llvm::SmallVector<uint64_t, 4> edgeChildSc(ecH, 0);
+    llvm::SmallVector<uint64_t, 4> edgeChildTid(ecH, 0);
+    llvm::SmallVector<bool, 4> edgeSeen(ecH, false);
+    bool hostEligible = true;
+
+    for (const auto &h : hosts) {
+      llvm::SmallVector<llvm::Value *, 16> wl{h.ci};
+      llvm::SmallPtrSet<const llvm::Value *, 32> seen{h.ci};
+      while (!wl.empty() && hostEligible) {
+        llvm::Value *v = wl.pop_back_val();
+        for (llvm::Use &u : v->uses()) {
+          auto *ui = llvm::dyn_cast<llvm::Instruction>(u.getUser());
+          if (!ui) { hostEligible = false; break; }
+          if (llvm::isa<llvm::BitCastInst>(ui) || llvm::isa<llvm::PtrToIntInst>(ui) ||
+              llvm::isa<llvm::IntToPtrInst>(ui)) {
+            if (seen.insert(ui).second) wl.push_back(ui);
+            continue;
+          }
+          if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(ui)) {
+            llvm::Value *other = ic->getOperand(1u - u.getOperandNo());
+            if (ic->isEquality() && llvm::isa<llvm::ConstantPointerNull>(other)) continue;
+            hostEligible = false;
+            break;
+          }
+          auto *ci = llvm::dyn_cast<llvm::CallInst>(ui);
+          if (!ci || !ci->getCalledFunction()) { hostEligible = false; break; }
+          llvm::StringRef cn = ci->getCalledFunction()->getName();
+          if (cn == "__tsfg_rt_obj_get_scalar_compact8" || cn == "__tsfg_rt_obj_set_scalar_compact8") {
+            if (u.getOperandNo() != 0) { hostEligible = false; break; }
+            continue;
+          }
+          if (cn == "__tsfg_rt_obj_set_ref_compact8" && u.getOperandNo() == 1 && ci->arg_size() == 5) {
+            auto *idxC = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(2));
+            if (!idxC || idxC->getZExtValue() >= ecH) { hostEligible = false; break; }
+            const uint64_t eIdx = idxC->getZExtValue();
+            auto *childCI = llvm::dyn_cast<llvm::CallInst>(ci->getArgOperand(4)->stripPointerCasts());
+            auto cit = childCI ? specByVal.find(childCI) : specByVal.end();
+            if (cit == specByVal.end() || (cit->second.rawTid & (1ULL << 63)) == 0ULL ||
+                cit->second.ec != 0 || cit->second.sc == 0 || cit->second.sc > 7) {
+              hostEligible = false;
+              break;
+            }
+            const uint64_t cTid = cit->second.rawTid & ~(0xE000000000000000ULL);
+            if (cTid == tidH) { hostEligible = false; break; }
+            if (!edgeSeen[eIdx]) {
+              edgeSeen[eIdx] = true;
+              edgeChildSc[eIdx] = cit->second.sc;
+              edgeChildTid[eIdx] = cTid;
+            } else if (edgeChildSc[eIdx] != cit->second.sc || edgeChildTid[eIdx] != cTid) {
+              hostEligible = false;
+              break;
+            }
+            allWrites.push_back({ci, childCI, cit->second.sc});
+            continue;
+          }
+          if (cn == "__tsfg_rt_obj_get_ref_compact8" && u.getOperandNo() == 0 && ci->arg_size() == 2) {
+            auto *offC = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(1));
+            const uint64_t baseEdgeOff = 8ULL + (scH << 3);
+            if (!offC || offC->getZExtValue() < baseEdgeOff ||
+                ((offC->getZExtValue() - baseEdgeOff) & 7ULL) != 0) {
+              hostEligible = false;
+              break;
+            }
+            const uint64_t eIdx = (offC->getZExtValue() - baseEdgeOff) >> 3;
+            if (eIdx >= ecH) { hostEligible = false; break; }
+            EdgeRead er{ci, {}};
+            for (llvm::User *ru : ci->users()) {
+              auto *rci = llvm::dyn_cast<llvm::CallInst>(ru);
+              if (!rci || !rci->getCalledFunction() ||
+                  rci->getCalledFunction()->getName() != "__tsfg_rt_obj_get_scalar_compact8" ||
+                  rci->getArgOperand(0) != ci || rci->arg_size() != 2 ||
+                  !llvm::isa<llvm::ConstantInt>(rci->getArgOperand(1))) {
+                hostEligible = false;
+                break;
+              }
+              er.getScUses.push_back(rci);
+            }
+            if (!hostEligible) break;
+            allReads.push_back(std::move(er));
+            continue;
+          }
+          hostEligible = false;
+          break;
+        }
+      }
+    }
+    if (!hostEligible) continue;
+    uint64_t extraSc = 0;
+    llvm::SmallVector<uint64_t, 4> flatBase(ecH, 0);
+    bool allEdgesMatched = true;
+    for (uint64_t e = 0; e < ecH; ++e) {
+      if (!edgeSeen[e]) { allEdgesMatched = false; break; }
+      flatBase[e] = scH + extraSc;
+      extraSc += edgeChildSc[e];
+    }
+    if (!allEdgesMatched || scH + extraSc > 15ULL) continue;
+    // Also ensure no edge read exceeds its child's scalar slot count.
+    bool readsInBounds = true;
+    const uint64_t baseEdgeOff = 8ULL + (scH << 3);
+    for (const auto &er : allReads) {
+      const uint64_t eIdx = (llvm::cast<llvm::ConstantInt>(er.getRefCI->getArgOperand(1))->getZExtValue() - baseEdgeOff) >> 3;
+      for (llvm::CallInst *gsc : er.getScUses) {
+        const uint64_t k = llvm::cast<llvm::ConstantInt>(gsc->getArgOperand(1))->getZExtValue();
+        if (k >= edgeChildSc[eIdx]) { readsInBounds = false; break; }
+      }
+      if (!readsInBounds) break;
+    }
+    if (!readsInBounds) continue;
+
+    // Rewrite host allocations to `(scH + extraSc, 0)` (zero GC edges, zero write barriers!).
+    const uint64_t newSc = scH + extraSc;
+    for (auto &h : hosts) {
+      h.ci->setArgOperand(2, llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(newSc)));
+      h.ci->setArgOperand(3, llvm::ConstantInt::get(i32Ty, 0));
+      h.sc = newSc;
+      h.ec = 0;
+      specByVal[h.ci] = h;
+    }
+    // Replace each `set_ref_compact8(eng, host, eIdx, off, child)` with scalar copies.
+    for (const auto &ew : allWrites) {
+      const uint64_t eIdx = llvm::cast<llvm::ConstantInt>(ew.ci->getArgOperand(2))->getZExtValue();
+      llvm::IRBuilder<> irb(ew.ci);
+      for (uint64_t k = 0; k < ew.childSc; ++k) {
+        auto *val = irb.CreateCall(getScFn, {ew.childAlloc, llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(k))});
+        irb.CreateCall(setScFn, {ew.ci->getArgOperand(1),
+                                 llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(flatBase[eIdx] + k)),
+                                 val});
+      }
+      ew.ci->eraseFromParent();
+    }
+    // Replace each `get_scalar_compact8(get_ref_compact8(host, off), k)` with direct host load.
+    for (const auto &er : allReads) {
+      const uint64_t eIdx = (llvm::cast<llvm::ConstantInt>(er.getRefCI->getArgOperand(1))->getZExtValue() - baseEdgeOff) >> 3;
+      llvm::Value *hostPtr = er.getRefCI->getArgOperand(0);
+      for (llvm::CallInst *gsc : er.getScUses) {
+        const uint64_t k = llvm::cast<llvm::ConstantInt>(gsc->getArgOperand(1))->getZExtValue();
+        llvm::IRBuilder<> irb(gsc);
+        auto *direct = irb.CreateCall(getScFn, {hostPtr,
+                                                llvm::ConstantInt::get(i32Ty, static_cast<uint32_t>(flatBase[eIdx] + k))});
+        gsc->replaceAllUsesWith(direct);
+        gsc->eraseFromParent();
+      }
+      if (er.getRefCI->use_empty()) er.getRefCI->eraseFromParent();
+    }
+    (void)i64Ty;
+  }
+}
+
+// Wave 2 (R17+): Receiver-Owned Region Mutator Discovery (e.g., `RedBlackTree.treeInsert`,
+// `RedBlackTree.putBool/putVec/putMotions`, `recurseVoxel` storing `new RBNode` into owned `seen`
+// / `voxelMap` arguments). Returns true iff every constant-size compact allocation in `F` stays
+// strictly inside `ownedGraph = {F.arg(ownedArgIdx), allocs, nodes loaded from ownedGraph}` and
+// never escapes to globals, non-owned parameters, or unknown calls.
+bool isReceiverOwnedRegionMutator(llvm::Function &F,
+                                  unsigned ownedArgIdx,
+                                  const llvm::DenseMap<llvm::Function *, unsigned> &knownMutators,
+                                  llvm::SmallVectorImpl<RegionAllocSpec> &allocsOut,
+                                  llvm::SmallVectorImpl<std::pair<llvm::CallInst *, unsigned>> &subMutCallsOut) {
+  if (F.isDeclaration() || F.empty() || !F.hasLocalLinkage() || F.isVarArg() ||
+      ownedArgIdx == 0 || ownedArgIdx >= F.arg_size() ||
+      !F.getArg(0)->getType()->isPointerTy() ||
+      !F.getArg(ownedArgIdx)->getType()->isPointerTy()) {
+    return false;
+  }
+  allocsOut.clear();
+  subMutCallsOut.clear();
+  llvm::SmallPtrSet<const llvm::Value *, 32> ownedGraph;
+  ownedGraph.insert(F.getArg(ownedArgIdx));
+
+  // Collect allocations and calls to known mutators on `ownedArg`.
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
+      if (!ci || !ci->getCalledFunction()) continue;
+      llvm::Function *callee = ci->getCalledFunction();
+      if (callee->getName() == "__tsfg_rt_alloc_compact_obj") {
+        RegionAllocSpec sp;
+        if (!parseConstCompactAlloc(ci, sp)) return false;
+        if (ci->getArgOperand(0) != F.getArg(0)) return false;
+        allocsOut.push_back(sp);
+        ownedGraph.insert(ci);
+      } else if (auto mit = knownMutators.find(callee); mit != knownMutators.end()) {
+        if (ci->arg_size() > mit->second && ci->getArgOperand(0) == F.getArg(0) &&
+            ci->getArgOperand(mit->second)->stripPointerCasts() == F.getArg(ownedArgIdx)) {
+          subMutCallsOut.push_back({ci, mit->second});
+          ownedGraph.insert(ci);
+        }
+      }
+    }
+  }
+  if (allocsOut.empty() && subMutCallsOut.empty()) return false;
+
+  // Grow `ownedGraph` with any node loaded from `ownedGraph` (e.g., `y = x.left`, `xp = x.parent`).
+  bool grew = true;
+  for (unsigned iter = 0; iter < 6 && grew; ++iter) {
+    grew = false;
+    for (auto &BB : F) {
+      for (auto &I : BB) {
+        auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
+        if (!ci || !ci->getCalledFunction()) continue;
+        llvm::StringRef cn = ci->getCalledFunction()->getName();
+        if (cn == "__tsfg_rt_obj_get_ref_compact8" || cn == "__tsfg_rt_obj_get_ref_compact16" ||
+            cn == "__tsfg_rt_obj_get_ref_direct" || cn == "__tsfg_rt_obj_get_ref_gc112" ||
+            cn == "tsfg_rt_obj_get_ref") {
+          if (ci->arg_size() >= 1 && ownedGraph.count(ci->getArgOperand(0)->stripPointerCasts())) {
+            if (ownedGraph.insert(ci).second) grew = true;
+          }
+        }
+      }
+    }
+  }
+
+  llvm::SmallPtrSet<llvm::Function *, 8> visiting;
+  auto calleeSafe = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
+    if (auto mit = knownMutators.find(c); mit != knownMutators.end() && k == mit->second) {
+      retArg = c->getReturnType()->isPointerTy() || c->getReturnType()->isIntegerTy(64);
+      return true;
+    }
+    return isReadOnlyNonEscapingParam(c, k, retArg, visiting);
+  };
+  for (const auto &sp : allocsOut) {
+    if (valueEscapesFn(sp.ci, F, /*allowReturn=*/true, &ownedGraph, calleeSafe)) return false;
+  }
+  for (const auto &[sc, _] : subMutCallsOut) {
+    if (valueEscapesFn(sc, F, /*allowReturn=*/true, &ownedGraph, calleeSafe)) return false;
+  }
+  return true;
+}
+
 void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
                                   const char *defaultFeatures) {
   auto *origAlloc = llvmMod.getFunction("__tsfg_rt_alloc_compact_obj");
+  if (!origAlloc || origAlloc->use_empty()) return;
+
+  // Wave 2A: Fold monomorphic `@value` defensive-clone type_ids, then inline pure-scalar children.
+  foldConstValueBoxAllocTidsInModule(llvmMod);
+  tryInlinePureScalarChildValueBoxesInModule(llvmMod);
+
+  origAlloc = llvmMod.getFunction("__tsfg_rt_alloc_compact_obj");
   if (!origAlloc || origAlloc->use_empty()) return;
 
   llvm::LLVMContext &ctx = llvmMod.getContext();
@@ -1160,6 +1527,88 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
 
   llvm::SmallPtrSet<llvm::Function *, 16> factorySet(factories.begin(), factories.end());
 
+  // 1b. Discover Receiver-Owned Region Mutators via fixed-point (e.g., RedBlackTree treeInsert ->
+  //     putBool/putVec/putMotions -> recurseVoxel) and expose `.reg_r<arg>` clones.
+  llvm::DenseMap<llvm::Function *, unsigned> mutatorOwnedArg;
+  llvm::DenseMap<llvm::Function *, llvm::Function *> mutatorClones;
+  bool mutGrew = true;
+  for (unsigned round = 0; round < 6 && mutGrew; ++round) {
+    mutGrew = false;
+    for (llvm::Function &F : llvmMod) {
+      if (mutatorOwnedArg.count(&F) || factorySet.count(&F) || F.getName().ends_with(".reg") ||
+          F.getName().contains(".reg_r")) {
+        continue;
+      }
+      const unsigned maxArg = std::min<unsigned>(F.arg_size(), 4u);
+      for (unsigned ai = 1; ai < maxArg; ++ai) {
+        llvm::SmallVector<RegionAllocSpec, 8> mAllocs;
+        llvm::SmallVector<std::pair<llvm::CallInst *, unsigned>, 4> mSubCalls;
+        if (isReceiverOwnedRegionMutator(F, ai, mutatorOwnedArg, mAllocs, mSubCalls)) {
+          mutatorOwnedArg[&F] = ai;
+          mutGrew = true;
+          break;
+        }
+      }
+    }
+  }
+
+  std::function<llvm::Function *(llvm::Function *)> getOrCloneMutator =
+      [&](llvm::Function *origF) -> llvm::Function * {
+    auto it = mutatorClones.find(origF);
+    if (it != mutatorClones.end()) return it->second;
+    auto mit = mutatorOwnedArg.find(origF);
+    if (mit == mutatorOwnedArg.end()) return nullptr;
+    const unsigned ownedIdx = mit->second;
+    llvm::ValueToValueMapTy vmap;
+    llvm::Function *cloneF = llvm::CloneFunction(origF, vmap);
+    cloneF->setName(origF->getName() + ".reg_r" + std::to_string(ownedIdx));
+    cloneF->setLinkage(llvm::GlobalValue::InternalLinkage);
+    mutatorClones[origF] = cloneF; // register early for self-recursion
+
+    llvm::SmallVector<RegionAllocSpec, 8> cAllocs;
+    llvm::SmallVector<std::pair<llvm::CallInst *, unsigned>, 4> cSubCalls;
+    for (auto &BB : *cloneF) {
+      for (auto &I : BB) {
+        auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
+        if (!ci || !ci->getCalledFunction()) continue;
+        llvm::Function *cal = ci->getCalledFunction();
+        if (cal->getName() == "__tsfg_rt_alloc_compact_obj") {
+          RegionAllocSpec sp;
+          if (parseConstCompactAlloc(ci, sp)) cAllocs.push_back(sp);
+        } else if (cal == origF) {
+          cSubCalls.push_back({ci, ownedIdx});
+        } else if (auto smit = mutatorOwnedArg.find(cal); smit != mutatorOwnedArg.end()) {
+          if (ci->arg_size() > smit->second &&
+              ci->getArgOperand(smit->second)->stripPointerCasts() == cloneF->getArg(ownedIdx)) {
+            cSubCalls.push_back({ci, smit->second});
+          }
+        }
+      }
+    }
+    for (auto &[sc, _] : cSubCalls) {
+      llvm::Function *subCal = sc->getCalledFunction();
+      if (subCal == origF) {
+        sc->setCalledFunction(cloneF);
+      } else if (llvm::Function *subReg = getOrCloneMutator(subCal)) {
+        sc->setCalledFunction(subReg);
+      }
+    }
+    for (const auto &sp : cAllocs) {
+      llvm::IRBuilder<> irb(sp.ci);
+      llvm::Value *regPtr = emitInlineRegionAllocCall(llvmMod, irb, sp, cloneF->getArg(0),
+                                                      targetCpu, defaultFeatures,
+                                                      regionAllocSlowFn);
+      sp.ci->replaceAllUsesWith(regPtr);
+      sp.ci->eraseFromParent();
+    }
+    if (llvm::verifyFunction(*cloneF, &llvm::errs())) {
+      mutatorClones.erase(origF);
+      cloneF->eraseFromParent();
+      return nullptr;
+    }
+    return cloneF;
+  };
+
   // 2. Rewrite non-escaping factory calls and frame-local allocations in caller functions.
   //    Prefer tight same-BB enter/rewind (reclaims per loop iteration in e.g. clbg-binary-trees!),
   //    otherwise wrap the function frame (after entry allocas, at every ret after pop_shadow_frame).
@@ -1191,7 +1640,14 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
     llvm::SmallVector<SameBBScope, 8> sameBBScopes;
 
     llvm::SmallPtrSet<llvm::Function *, 8> visiting;
+    auto readOnlyCalleeSafe = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
+      return isReadOnlyNonEscapingParam(c, k, retArg, visiting);
+    };
     auto calleeSafe = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
+      if (auto mit = mutatorOwnedArg.find(c); mit != mutatorOwnedArg.end() && k == mit->second) {
+        retArg = c->getReturnType()->isPointerTy() || c->getReturnType()->isIntegerTy(64);
+        return true;
+      }
       return isReadOnlyNonEscapingParam(c, k, retArg, visiting);
     };
 
@@ -1206,7 +1662,7 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
               !valueEscapesFn(ci, F, /*allowReturn=*/false, &nonEscapingLocal, calleeSafe)) {
             llvm::Instruction *lastU = nullptr;
             llvm::SmallVector<std::pair<llvm::Value *, llvm::Type *>, 4> shStores;
-            if (canScopeInSameBasicBlock(ci, &BB, DL, calleeSafe, lastU, shStores)) {
+            if (canScopeInSameBasicBlock(ci, &BB, DL, readOnlyCalleeSafe, lastU, shStores)) {
               SameBBScope sc;
               sc.bb = &BB;
               sc.firstEnter = ci;
@@ -1227,7 +1683,7 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
               !valueEscapesFn(ci, F, /*allowReturn=*/false, &nonEscapingLocal, calleeSafe)) {
             llvm::Instruction *lastU = nullptr;
             llvm::SmallVector<std::pair<llvm::Value *, llvm::Type *>, 4> shStores;
-            if (canScopeInSameBasicBlock(ci, &BB, DL, calleeSafe, lastU, shStores)) {
+            if (canScopeInSameBasicBlock(ci, &BB, DL, readOnlyCalleeSafe, lastU, shStores)) {
               SameBBScope sc;
               sc.bb = &BB;
               sc.firstEnter = ci;
@@ -1302,6 +1758,24 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
     if (fnScopeFactoryCalls.empty() && fnScopeLocalAllocs.empty()) continue;
 
     // Collect every return instruction in F (after tsfg_rt_pop_shadow_frame so GC never sees dead region refs).
+    // Also redirect any receiver-owned mutator calls whose `ownedArg` is a proven non-escaping
+    // local region object in `F` (e.g., `seen.putBool` / `voxelMap.putMotions` in `awfy-cd`).
+    llvm::SmallVector<std::pair<llvm::CallInst *, llvm::Function *>, 8> fnMutatorCalls;
+    if (!mutatorOwnedArg.empty() && !nonEscapingLocal.empty()) {
+      for (auto &BB : F) {
+        for (auto &I : BB) {
+          auto *ci = llvm::dyn_cast<llvm::CallInst>(&I);
+          if (!ci || !ci->getCalledFunction()) continue;
+          auto mit = mutatorOwnedArg.find(ci->getCalledFunction());
+          if (mit == mutatorOwnedArg.end()) continue;
+          if (ci->arg_size() > mit->second && ci->getArgOperand(0) == F.getArg(0) &&
+              nonEscapingLocal.count(ci->getArgOperand(mit->second)->stripPointerCasts())) {
+            fnMutatorCalls.push_back({ci, ci->getCalledFunction()});
+          }
+        }
+      }
+    }
+
     llvm::SmallVector<llvm::Instruction *, 4> retInsts;
     for (auto &BB : F) {
       if (auto *ret = llvm::dyn_cast<llvm::ReturnInst>(BB.getTerminator())) {
@@ -1311,6 +1785,12 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
     if (retInsts.empty()) continue;
 
     bool anyRewritten = false;
+    for (auto &[mc, origMut] : fnMutatorCalls) {
+      if (llvm::Function *regM = getOrCloneMutator(origMut)) {
+        mc->setCalledFunction(regM);
+        anyRewritten = true;
+      }
+    }
     for (llvm::CallInst *fc : fnScopeFactoryCalls) {
       if (llvm::Function *regF = getOrCloneFactory(fc->getCalledFunction())) {
         fc->setCalledFunction(regF);
