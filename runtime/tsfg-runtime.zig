@@ -36,12 +36,18 @@ comptime {
     const builtin = @import("builtin");
     if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux) {
         if (@offsetOf(TsfgEngine, "fast_hdr") != 0) @compileError("TsfgEngine.fast_hdr must be at offset 0");
-        if (@sizeOf(c_eng.FastAotHeader) != 256) @compileError("FastAotHeader size must be 256");
+        if (@sizeOf(c_eng.FastAotHeader) != 280) @compileError("FastAotHeader size must be 280");
         if (@offsetOf(c_eng.FastAotHeader, "nursery_base_ptr") != 128) @compileError("FastAotHeader.nursery_base_ptr offset drift");
         if (@offsetOf(c_eng.FastAotHeader, "byte_cursors_ptr_ptr") != 200) @compileError("FastAotHeader.byte_cursors_ptr_ptr offset drift");
         if (@offsetOf(c_eng.FastAotHeader, "byte_cursors_len_ptr") != 208) @compileError("FastAotHeader.byte_cursors_len_ptr offset drift");
         if (@offsetOf(c_eng.FastAotHeader, "eff_nursery_limit_ptr") != 216) @compileError("FastAotHeader.eff_nursery_limit_ptr offset drift");
         if (@offsetOf(c_eng.FastAotHeader, "nursery_synced_cursor_ptr") != 224) @compileError("FastAotHeader.nursery_synced_cursor_ptr offset drift");
+        if (@offsetOf(c_eng.FastAotHeader, "rsv2") != 232) @compileError("FastAotHeader.rsv2 offset drift");
+        if (@offsetOf(c_eng.FastAotHeader, "rsv3") != 240) @compileError("FastAotHeader.rsv3 offset drift");
+        if (@offsetOf(c_eng.FastAotHeader, "rsv4") != 248) @compileError("FastAotHeader.rsv4 offset drift");
+        if (@offsetOf(c_eng.FastAotHeader, "region_cur_ptr") != 256) @compileError("FastAotHeader.region_cur_ptr offset drift");
+        if (@offsetOf(c_eng.FastAotHeader, "region_end_ptr") != 264) @compileError("FastAotHeader.region_end_ptr offset drift");
+        if (@offsetOf(c_eng.FastAotHeader, "region_mark_ptr") != 272) @compileError("FastAotHeader.region_mark_ptr offset drift");
         if (@sizeOf(gc.GcObject) != 112) @compileError("GcObject size must be 112");
         if (@sizeOf(gc.CompactObj16) != 16) @compileError("CompactObj16 size must be 16");
         if (@offsetOf(gc.CompactObj16, "id_and_flag") != 0) @compileError("CompactObj16.id_and_flag offset drift");
@@ -467,6 +473,66 @@ pub export fn tsfg_rt_alloc_obj(handle: ?*anyopaque, type_id: u64, scalar_fields
     return obj;
 }
 
+pub export fn tsfg_rt_region_enter(handle: ?*anyopaque) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    return eng.rt.gc.region.enter().cur_ptr;
+}
+
+pub export fn tsfg_rt_region_rewind(handle: ?*anyopaque, saved_cur: ?*anyopaque, saved_mark: ?*anyopaque) callconv(.c) void {
+    const eng = unwrapEngine(handle) orelse return;
+    const sc: ?[*]align(8) u8 = if (saved_cur) |p| @ptrCast(@alignCast(p)) else null;
+    const sm: ?[*]align(8) u8 = if (saved_mark) |p| @ptrCast(@alignCast(p)) else null;
+    eng.rt.gc.region.rewind(&eng.rt.gc, sc, sm) catch {
+        eng.aot.setTrap(TRAP_INVALID_HANDLE);
+    };
+}
+
+pub export fn tsfg_rt_region_alloc_obj(handle: ?*anyopaque, type_id: u64, scalar_fields: u32, ref_fields: u32) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    const is_value_box = (type_id & VALUE_BOX_TYPE_ID_FLAG) != 0;
+    const is_compact = (type_id & COMPACT_16_TYPE_ID_FLAG) != 0;
+    const is_compact8 = (type_id & COMPACT_8_TYPE_ID_FLAG) != 0;
+    const clean_tid = type_id & ~(VALUE_BOX_TYPE_ID_FLAG | COMPACT_16_TYPE_ID_FLAG | COMPACT_8_TYPE_ID_FLAG);
+    if (is_compact8 and scalar_fields <= 15 and ref_fields <= 15 and clean_tid >= 1 and clean_tid <= std.math.maxInt(u16)) {
+        const obj = eng.rt.gc.allocRegionCompact8(@intCast(clean_tid), is_value_box, @intCast(scalar_fields), @intCast(ref_fields)) catch {
+            eng.aot.setTrap(TRAP_OOM);
+            return null;
+        };
+        return obj;
+    }
+    if (is_compact and scalar_fields <= 255 and ref_fields <= 255 and clean_tid <= std.math.maxInt(u32)) {
+        const obj = eng.rt.gc.allocRegionCompact(@intCast(clean_tid), is_value_box, @intCast(scalar_fields), @intCast(ref_fields)) catch {
+            eng.aot.setTrap(TRAP_OOM);
+            return null;
+        };
+        return obj;
+    }
+    const kind: gc.ObjectKind = if (is_value_box) .value_box else .class_instance;
+    const obj = eng.rt.gc.allocRegionFull(clean_tid, kind, scalar_fields, ref_fields, 0) catch {
+        eng.aot.setTrap(TRAP_OOM);
+        return null;
+    };
+    return obj;
+}
+
+pub export fn tsfg_rt_reuse_compact8(handle: ?*anyopaque, dead_obj_raw: ?*anyopaque, type_id: u64, scalar_fields: u32, ref_fields: u32) callconv(.c) ?*anyopaque {
+    const eng = unwrapEngine(handle) orelse return null;
+    if (eng.aot.trap_code != TRAP_NONE) return null;
+    const is_value_box = (type_id & VALUE_BOX_TYPE_ID_FLAG) != 0;
+    const clean_tid = type_id & ~(VALUE_BOX_TYPE_ID_FLAG | COMPACT_16_TYPE_ID_FLAG | COMPACT_8_TYPE_ID_FLAG);
+    if (scalar_fields <= 15 and ref_fields <= 15 and clean_tid >= 1 and clean_tid <= std.math.maxInt(u16)) {
+        const dead_obj = unwrapObj(dead_obj_raw);
+        const obj = eng.rt.gc.reuseCompact8InPlace(dead_obj, @intCast(clean_tid), is_value_box, @intCast(scalar_fields), @intCast(ref_fields), true) catch {
+            eng.aot.setTrap(TRAP_OOM);
+            return null;
+        };
+        return obj;
+    }
+    return tsfg_rt_alloc_obj(handle, type_id, scalar_fields, ref_fields);
+}
+
 pub export fn tsfg_rt_obj_type_id(obj_raw: ?*anyopaque) callconv(.c) u64 {
     const obj = unwrapObj(obj_raw) orelse return 0;
     return obj.getTypeId();
@@ -773,6 +839,40 @@ test "tsfg_rt_gc_safepoint gates AOT polls on young pressure while preserving ex
     tsfg_rt_gc_safepoint(h);
     try std.testing.expectEqual(@as(u64, 2), eng.rt.gc.stats.minor_collections);
     try std.testing.expect(shadow_slots[0].payload != before1);
+}
+
+test "Track A C-ABI Region Arena (+256/+264/+272), Perceus reuse, and TRAP_OOM=12" {
+    const h = tsfg_engine_create(16 * 1024, 4096, 1) orelse return error.OutOfMemory;
+    defer tsfg_engine_destroy(h);
+    const eng = unwrapEngine(h).?;
+
+    // Verify FastAotHeader +256/+264/+272 point directly at RegionArena.{cur,end,mark}_ptr.
+    const hdr_bytes: [*]const u8 = @ptrCast(&eng.fast_hdr);
+    const cur_slot = @as(*const ?*const anyopaque, @ptrCast(@alignCast(hdr_bytes + 256))).*;
+    const end_slot = @as(*const ?*const anyopaque, @ptrCast(@alignCast(hdr_bytes + 264))).*;
+    const mark_slot = @as(*const ?*const anyopaque, @ptrCast(@alignCast(hdr_bytes + 272))).*;
+    try std.testing.expectEqual(@as(?*const anyopaque, @ptrCast(&eng.rt.gc.region.cur_ptr)), cur_slot);
+    try std.testing.expectEqual(@as(?*const anyopaque, @ptrCast(&eng.rt.gc.region.end_ptr)), end_slot);
+    try std.testing.expectEqual(@as(?*const anyopaque, @ptrCast(&eng.rt.gc.region.mark_ptr)), mark_slot);
+
+    const m0 = tsfg_rt_region_enter(h);
+    const c8 = tsfg_rt_region_alloc_obj(h, COMPACT_8_TYPE_ID_FLAG | 7, 1, 1).?;
+    const c16 = tsfg_rt_region_alloc_obj(h, COMPACT_16_TYPE_ID_FLAG | 8, 1, 1).?;
+    const full = tsfg_rt_region_alloc_obj(h, 9, 2, 1).?;
+    try std.testing.expect(unwrapObj(c8).?.isCompact8());
+    try std.testing.expect(unwrapObj(c16).?.isCompact16());
+    try std.testing.expect(!unwrapObj(full).?.isCompact());
+    try std.testing.expectEqual(c8, tsfg_rt_reuse_compact8(h, c8, COMPACT_8_TYPE_ID_FLAG | 10, 1, 1).?);
+    try std.testing.expectEqual(@as(u64, 10), tsfg_rt_obj_type_id(c8));
+    try std.testing.expect(eng.rt.gc.stats.live_bytes > 0);
+
+    // Oversized allocation exceeding max_heap_bytes triggers exact TRAP_OOM (12).
+    try std.testing.expect(tsfg_rt_region_alloc_obj(h, 11, 8192, 0) == null);
+    try std.testing.expectEqual(TRAP_OOM, tsfg_rt_get_trap(h));
+    tsfg_rt_clear_trap_if_idle(h);
+
+    tsfg_rt_region_rewind(h, m0, null);
+    try std.testing.expectEqual(@as(usize, 0), eng.rt.gc.stats.live_bytes);
 }
 
 test {
