@@ -2019,20 +2019,25 @@ void tryInlinePureScalarChildValueBoxesInModule(llvm::Module &M) {
 struct MutatorInfo {
   uint32_t ownedArgMask = 0;
   llvm::SmallDenseSet<uint64_t, 8> internalOffs;
+  llvm::SmallDenseSet<uint64_t, 8> externalWrittenOffs;
+  bool hasDynamicExternalWrite = false;
 };
 
-// Verifies that within `F`, no write to any edge offset in `internalOffs` on any object in
-// `ownedSet` (or its transitive `get_ref` loads) stores a value outside `ownedSet` / `null`.
+// Verifies that within `F`, no direct write or `knownMutators` call on any object in `ownedSet`
+// (or its transitive `get_ref` loads) stores a value outside `ownedSet` / `null` to any edge offset
+// in `internalOffs`.
 bool verifyOwnedInternalOffsetsPure(
     llvm::Function &F,
     const llvm::SmallPtrSetImpl<const llvm::Value *> &ownedSet,
-    const llvm::SmallDenseSet<uint64_t, 8> &internalOffs) {
+    const llvm::SmallDenseSet<uint64_t, 8> &internalOffs,
+    const llvm::DenseMap<llvm::Function *, MutatorInfo> &knownMutators) {
   if (internalOffs.empty()) return true;
   const llvm::DataLayout &DL = F.getParent()->getDataLayout();
   for (auto &BB : F) {
     for (auto &I : BB) {
       if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&I); ci && ci->getCalledFunction()) {
-        llvm::StringRef cn = ci->getCalledFunction()->getName();
+        llvm::Function *callee = ci->getCalledFunction();
+        llvm::StringRef cn = callee->getName();
         unsigned pIdx = 0, cIdx = 0;
         if (isObjRefSetter(cn, pIdx, cIdx) && ci->arg_size() == 5) {
           llvm::Value *parentV = stripPtrAndIntCasts(ci->getArgOperand(pIdx));
@@ -2058,6 +2063,21 @@ bool verifyOwnedInternalOffsetsPure(
           llvm::Value *childV = stripPtrAndIntCasts(ci->getArgOperand(3));
           if (llvm::isa<llvm::ConstantPointerNull>(childV) || ownedSet.count(childV)) continue;
           return false;
+        }
+        if (auto mit = knownMutators.find(callee); mit != knownMutators.end()) {
+          bool touchesOwned = false;
+          for (unsigned k = 1; k < ci->arg_size(); ++k) {
+            if (ownedSet.count(stripPtrAndIntCasts(ci->getArgOperand(k)))) {
+              touchesOwned = true;
+              break;
+            }
+          }
+          if (touchesOwned) {
+            if (mit->second.hasDynamicExternalWrite) return false;
+            for (uint64_t eOff : mit->second.externalWrittenOffs) {
+              if (internalOffs.count(eOff)) return false;
+            }
+          }
         }
       } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
         if (!st->getValueOperand()->getType()->isPointerTy()) continue;
@@ -2092,6 +2112,8 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
                                   llvm::SmallVectorImpl<std::pair<llvm::CallInst *, uint32_t>> &packedAllocsOut,
                                   llvm::SmallVectorImpl<std::pair<llvm::CallInst *, uint32_t>> &subMutCallsOut,
                                   llvm::SmallDenseSet<uint64_t, 8> &internalOffsOut,
+                                  llvm::SmallDenseSet<uint64_t, 8> &externalWrittenOffsOut,
+                                  bool &hasDynamicExternalWriteOut,
                                   llvm::SmallVectorImpl<llvm::Value *> *escapeOut = nullptr) {
   if (F.isDeclaration() || F.empty() || !F.hasLocalLinkage() || F.isVarArg() ||
       ownedArgMask == 0 || (ownedArgMask & 1u) != 0 ||
@@ -2347,6 +2369,17 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
     outSet.clear();
     for (const llvm::Value *v : cand) outSet.insert(v);
   };
+  externalWrittenOffsOut.clear();
+  hasDynamicExternalWriteOut = false;
+  for (const auto &[sc, _] : subMutCallsOut) {
+    if (auto mit = knownMutators.find(sc->getCalledFunction()); mit != knownMutators.end()) {
+      for (uint64_t eOff : mit->second.externalWrittenOffs) {
+        taintedLocalOffs.insert(eOff);
+        externalWrittenOffsOut.insert(eOff);
+      }
+      if (mit->second.hasDynamicExternalWrite) hasDynamicExternalWriteOut = true;
+    }
+  }
   bool gfpChanged = true;
   for (unsigned gfpIter = 0; gfpIter < 8 && gfpChanged; ++gfpIter) {
     gfpChanged = false;
@@ -2355,10 +2388,15 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
     for (const auto &[sc, _] : subMutCallsOut) {
       if (auto mit = knownMutators.find(sc->getCalledFunction()); mit != knownMutators.end()) {
         for (uint64_t offV : mit->second.internalOffs) {
-          if (taintedLocalOffs.count(offV)) return false;
+          if (taintedLocalOffs.count(offV) || hasDynamicExternalWriteOut) return false;
           internalOffsOut.insert(offV);
         }
       }
+    }
+    if (hasDynamicExternalWriteOut) {
+      internalOffsOut.clear();
+      expandOwnedCoinductive(ownedGraph);
+      break;
     }
     expandOwnedCoinductive(ownedGraph);
     // Collect candidate offsets optimistically across reachable ownedGraph nodes.
@@ -2428,7 +2466,42 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
       }
     }
   }
-  if (!verifyOwnedInternalOffsetsPure(F, ownedGraph, internalOffsOut)) return false;
+  for (uint64_t tOff : taintedLocalOffs) externalWrittenOffsOut.insert(tOff);
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&I); ci && ci->getCalledFunction()) {
+        llvm::StringRef cn = ci->getCalledFunction()->getName();
+        unsigned pIdx = 0, cIdx = 0;
+        if (isObjRefSetter(cn, pIdx, cIdx) && ci->arg_size() == 5) {
+          if (!ownedGraph.count(stripPtrAndIntCasts(ci->getArgOperand(pIdx)))) continue;
+          if (!isChildInSet(ci->getArgOperand(cIdx), ownedGraph)) {
+            if (auto *offC = llvm::dyn_cast<llvm::ConstantInt>(ci->getArgOperand(3))) {
+              externalWrittenOffsOut.insert(offC->getZExtValue());
+            } else {
+              hasDynamicExternalWriteOut = true;
+            }
+          }
+        } else if (cn == "tsfg_rt_obj_set_ref" && ci->arg_size() == 4) {
+          if (ownedGraph.count(stripPtrAndIntCasts(ci->getArgOperand(1))) &&
+              !isChildInSet(ci->getArgOperand(3), ownedGraph)) {
+            hasDynamicExternalWriteOut = true;
+          }
+        }
+      } else if (auto *st = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        if (!st->getValueOperand()->getType()->isPointerTy()) continue;
+        llvm::APInt off(64, 0);
+        llvm::Value *base = stripPtrAndIntCasts(
+            st->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, off, true));
+        if (!ownedGraph.count(base)) continue;
+        const int64_t offV = off.getSExtValue();
+        if (offV >= 8 && !isChildInSet(st->getValueOperand(), ownedGraph)) {
+          externalWrittenOffsOut.insert(static_cast<uint64_t>(offV));
+        }
+      }
+    }
+  }
+  if (hasDynamicExternalWriteOut && !internalOffsOut.empty()) return false;
+  if (!verifyOwnedInternalOffsetsPure(F, ownedGraph, internalOffsOut, knownMutators)) return false;
 
   llvm::SmallPtrSet<llvm::Function *, 8> visiting;
   auto calleeSafe = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
@@ -2565,10 +2638,14 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
           llvm::SmallVector<std::pair<llvm::CallInst *, uint32_t>, 4> mPackedAllocs;
           llvm::SmallVector<std::pair<llvm::CallInst *, uint32_t>, 4> mSubCalls;
           llvm::SmallDenseSet<uint64_t, 8> mInternalOffs;
+          llvm::SmallDenseSet<uint64_t, 8> mExternalOffs;
+          bool mHasDynExt = false;
           llvm::SmallVector<llvm::Value *, 4> escVals;
           if (isReceiverOwnedRegionMutator(F, mask, mutatorOwnedArg, mAllocs, mPackedAllocs,
-                                           mSubCalls, mInternalOffs, &escVals)) {
-            mutatorOwnedArg[&F] = MutatorInfo{mask, std::move(mInternalOffs)};
+                                           mSubCalls, mInternalOffs, mExternalOffs, mHasDynExt,
+                                           &escVals)) {
+            mutatorOwnedArg[&F] = MutatorInfo{mask, std::move(mInternalOffs),
+                                              std::move(mExternalOffs), mHasDynExt};
             mutGrew = true;
             matched = true;
             break;
@@ -2615,7 +2692,7 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
                                const llvm::SmallPtrSetImpl<const llvm::Value *> &fvals) -> bool {
         auto it = mutatorOwnedArg.find(mc);
         return it != mutatorOwnedArg.end() &&
-               verifyOwnedInternalOffsetsPure(F, fvals, it->second.internalOffs);
+               verifyOwnedInternalOffsetsPure(F, fvals, it->second.internalOffs, mutatorOwnedArg);
       };
       llvm::SmallVector<RegionAllocSpec, 8> allocs;
       llvm::SmallVector<std::pair<llvm::CallInst *, uint32_t>, 4> packedAllocs;
@@ -3041,7 +3118,9 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
               break;
             }
           }
-          if (allSafe && verifyOwnedInternalOffsetsPure(F, ownedLocal, mit->second.internalOffs) &&
+          if (allSafe &&
+              verifyOwnedInternalOffsetsPure(F, ownedLocal, mit->second.internalOffs,
+                                             mutatorOwnedArg) &&
               (ci->getType()->isVoidTy() ||
                !valueEscapesFn(ci, F, /*allowReturn=*/false, &ownedLocal,
                                traceCalleeSafe, nullptr, /*traceGetRefLoads=*/true))) {
