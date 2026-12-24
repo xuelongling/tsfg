@@ -1797,6 +1797,108 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
       }
     }
   }
+
+  // Collapse PHI/Select SCCs whose external data inputs are all the same exact integer or null
+  // constant (e.g. loop-carried value-tag PHIs like `select %c, %phi, i16 3` after inlining).
+  // Eliminating these before loop fuel cloning / `TsfgStrictLoopVectorizePass` drops dead tag
+  // registers and unblocks vectorization on clean scalar loops (`awfy-bounce`).
+  auto foldConstPhiSelectSccsInFn = [](llvm::Function &f) -> bool {
+    struct LatticeVal {
+      uint8_t kind = 0; // 0 = Top, 1 = Const, 2 = Bottom
+      llvm::Constant *val = nullptr;
+    };
+    llvm::DenseMap<const llvm::Instruction *, LatticeVal> state;
+    llvm::SmallVector<llvm::Instruction *, 64> worklist;
+    llvm::SmallPtrSet<const llvm::Instruction *, 32> inQueue;
+    for (llvm::BasicBlock &bb : f) {
+      for (llvm::Instruction &inst : bb) {
+        if (!llvm::isa<llvm::PHINode>(&inst) && !llvm::isa<llvm::SelectInst>(&inst)) continue;
+        llvm::Type *ty = inst.getType();
+        if (!ty->isIntegerTy() && !ty->isPointerTy()) continue;
+        state[&inst] = {};
+        worklist.push_back(&inst);
+        inQueue.insert(&inst);
+      }
+    }
+    if (worklist.empty()) return false;
+
+    auto meetOperand = [&](LatticeVal &acc, llvm::Value *op, const llvm::Instruction *self) {
+      if (acc.kind == 2 || op == self) return;
+      llvm::Constant *c = nullptr;
+      if (auto *ci = llvm::dyn_cast<llvm::ConstantInt>(op)) {
+        c = ci;
+      } else if (auto *cpn = llvm::dyn_cast<llvm::ConstantPointerNull>(op)) {
+        c = cpn;
+      } else if (auto *oi = llvm::dyn_cast<llvm::Instruction>(op)) {
+        auto it = state.find(oi);
+        if (it == state.end() || it->second.kind == 2) {
+          acc.kind = 2;
+          acc.val = nullptr;
+          return;
+        }
+        if (it->second.kind == 0) return;
+        c = it->second.val;
+      } else {
+        acc.kind = 2;
+        acc.val = nullptr;
+        return;
+      }
+      if (acc.kind == 0) {
+        acc.kind = 1;
+        acc.val = c;
+      } else if (acc.val != c) {
+        acc.kind = 2;
+        acc.val = nullptr;
+      }
+    };
+
+    while (!worklist.empty()) {
+      llvm::Instruction *cur = worklist.pop_back_val();
+      inQueue.erase(cur);
+      LatticeVal oldVal = state[cur];
+      if (oldVal.kind == 2) continue;
+      LatticeVal next{};
+      if (auto *pn = llvm::dyn_cast<llvm::PHINode>(cur)) {
+        for (llvm::Value *inV : pn->incoming_values()) {
+          meetOperand(next, inV, cur);
+          if (next.kind == 2) break;
+        }
+      } else {
+        auto *si = llvm::cast<llvm::SelectInst>(cur);
+        meetOperand(next, si->getTrueValue(), cur);
+        if (next.kind != 2) meetOperand(next, si->getFalseValue(), cur);
+      }
+      if (next.kind == oldVal.kind && next.val == oldVal.val) continue;
+      state[cur] = next;
+      for (llvm::User *u : cur->users()) {
+        auto *ui = llvm::dyn_cast<llvm::Instruction>(u);
+        if (ui && state.count(ui) && inQueue.insert(ui).second) {
+          worklist.push_back(ui);
+        }
+      }
+    }
+
+    llvm::SmallVector<std::pair<llvm::Instruction *, llvm::Constant *>, 32> toReplace;
+    for (auto &kv : state) {
+      if (kv.second.kind == 1 && kv.second.val) {
+        toReplace.push_back({const_cast<llvm::Instruction *>(kv.first), kv.second.val});
+      }
+    }
+    if (toReplace.empty()) return false;
+    for (auto &[inst, c] : toReplace) {
+      inst->replaceAllUsesWith(c);
+    }
+    for (auto &[inst, c] : toReplace) {
+      inst->eraseFromParent();
+    }
+    return true;
+  };
+  for (auto &f : llvmMod) {
+    if (f.isDeclaration() || f.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
+    if (foldConstPhiSelectSccsInFn(f)) {
+      fam.invalidate(f, llvm::PreservedAnalyses::none());
+    }
+  }
 }
 
 void eliminateDeadInternalFns(llvm::Module &llvmMod, LoopSimdPipelineReport &report) {
