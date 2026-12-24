@@ -69,6 +69,7 @@ fn markRootsForMajor(self: *GenGc) GcError!void {
     for (self.handle_hooks.items) |hook| {
         try hook.visit_fn(hook.ctx, &shadeOldGray, self);
     }
+    try self.region.visitRoots(self, &shadeOldGray);
     for (self.young.items) |y| {
         for (y.getEdges()) |*e| try shadeOldGray(self, e);
     }
@@ -125,6 +126,11 @@ pub fn finishMajorSweep(self: *GenGc) GcError!void {
             o.setColor(.white);
             survivors.appendAssumeCapacity(o);
         } else {
+            if (self.ext_c8_ids.count() > 0 and o.isCompact8() and
+                o.asCompact8Const().getInlineId29() == gc_mod.CompactObj8.EXT_ID29_SENTINEL)
+            {
+                _ = self.ext_c8_ids.remove(@intFromPtr(o));
+            }
             swept_bytes += o.getApproxBytes();
             swept_count += 1;
             nursery_mod.freeObjectRaw(self.allocator, o);

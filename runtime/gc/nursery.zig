@@ -949,6 +949,11 @@ noinline fn evacuateYoungPtrSlow(self: *GenGc, slot: *?*GcObject, cur: *GcObject
         dst_c8.setForwarded(false);
 
         const dst: *GcObject = @ptrCast(dst_c8);
+        if (c8.getInlineId29() == CompactObj8.EXT_ID29_SENTINEL) {
+            if (self.ext_c8_ids.get(@intFromPtr(c8))) |sid| {
+                self.ext_c8_ids.put(self.allocator, @intFromPtr(dst_c8), sid) catch return error.OutOfMemory;
+            }
+        }
         if (!promote and !use_nursery) {
             self.young_heap_backed_scratch.appendAssumeCapacity(dst);
         }
@@ -1146,6 +1151,9 @@ pub fn collectMinor(self: *GenGc) GcError!void {
         }
     }
 
+    // 3b. Evacuate young references held inside live Lexical Region Arena objects
+    try self.region.visitRoots(self, &evacuateYoungPtrVis);
+
     // 4. Cheney-style transitive scan of newly evacuated objects
     var cursor: usize = 0;
     while (cursor < self.scan_queue.items.len) : (cursor += 1) {
@@ -1203,6 +1211,15 @@ pub fn collectMinor(self: *GenGc) GcError!void {
     const swept_count: u64 = @intCast(young_count_before -| survived_count);
     const swept_bytes: usize = self.young_bytes -| survived_bytes;
 
+    // Remove stale ext_c8_ids entries belonging to collected From-Space young objects.
+    if (self.ext_c8_ids.count() > 0) {
+        for (self.young.items) |y| {
+            if (y.isCompact8() and y.asCompact8Const().getInlineId29() == CompactObj8.EXT_ID29_SENTINEL) {
+                _ = self.ext_c8_ids.remove(@intFromPtr(y));
+            }
+        }
+    }
+
     // Free ONLY heap-backed young objects (large single_block or resized nursery detached slices).
     for (self.young_heap_backed.items) |hb| {
         freeObjectRaw(self.allocator, hb);
@@ -1231,6 +1248,459 @@ pub fn collectMinor(self: *GenGc) GcError!void {
     self.stats.young_count = self.young.items.len;
     self.stats.old_count = self.old.items.len;
     self.stats.minor_collections += 1;
+}
+
+pub const REGION_MIN_CHUNK_BYTES: usize = 4 * 1024;
+pub const REGION_INIT_CHUNK_BYTES: usize = 64 * 1024;
+pub const REGION_MAX_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+pub const REGION_MAX_SPARE_CHUNKS: usize = 4;
+
+pub const RegionChunk = struct {
+    buf: []align(16) u8,
+    used_bytes: usize = 0,
+    has_edges: bool = true,
+};
+
+pub const RegionMark = struct {
+    cur_ptr: ?[*]align(8) u8 = null,
+    mark_ptr: ?[*]align(8) u8 = null,
+};
+
+/// Lexical bump-pointer Region Arena for non-escaping call-frame / loop-iteration allocations.
+/// Region-allocated objects carry `(generation = .old, color = .black, in_remembered_set = true,
+/// alloc_mode = .single_block)` so Moving-GC never relocates them, incremental major-mark never
+/// pushes/sweeps them, write barriers skip remembered-set insertion, and `visitRoots` walks live
+/// chunks sequentially to update any edges referencing GC-managed young/old objects.
+pub const RegionArena = struct {
+    active_chunks: std.ArrayListUnmanaged(RegionChunk) = .empty,
+    spare_chunks: std.ArrayListUnmanaged(RegionChunk) = .empty,
+    cur_ptr: ?[*]align(8) u8 = null,
+    end_ptr: ?[*]align(8) u8 = null,
+    mark_ptr: ?[*]align(8) u8 = null,
+    prev_chunks_used: usize = 0,
+    synced_bytes: usize = 0,
+    next_chunk_size: usize = REGION_INIT_CHUNK_BYTES,
+
+    pub fn deinit(self: *RegionArena, allocator: std.mem.Allocator) void {
+        for (self.active_chunks.items) |ch| allocator.free(ch.buf);
+        for (self.spare_chunks.items) |ch| allocator.free(ch.buf);
+        self.active_chunks.deinit(allocator);
+        self.spare_chunks.deinit(allocator);
+        self.cur_ptr = null;
+        self.end_ptr = null;
+        self.mark_ptr = null;
+        self.prev_chunks_used = 0;
+        self.synced_bytes = 0;
+    }
+
+    pub inline fn currentLiveBytes(self: *const RegionArena) usize {
+        if (self.active_chunks.items.len == 0) return 0;
+        const last = self.active_chunks.items[self.active_chunks.items.len - 1];
+        const cur_addr = if (self.cur_ptr) |p| @intFromPtr(p) else @intFromPtr(last.buf.ptr);
+        const base_addr = @intFromPtr(last.buf.ptr);
+        const tail = if (cur_addr >= base_addr) cur_addr - base_addr else 0;
+        return self.prev_chunks_used +| tail;
+    }
+
+    pub inline fn flushAccounting(self: *RegionArena, gc: *GenGc) void {
+        const cur_total = self.currentLiveBytes();
+        if (cur_total >= self.synced_bytes) {
+            gc.stats.live_bytes +|= cur_total - self.synced_bytes;
+        } else {
+            gc.stats.live_bytes -|= self.synced_bytes - cur_total;
+        }
+        self.synced_bytes = cur_total;
+    }
+
+    pub inline fn refreshLimit(self: *RegionArena, gc: *const GenGc) void {
+        if (self.active_chunks.items.len == 0) {
+            self.end_ptr = null;
+            return;
+        }
+        const cur = self.cur_ptr orelse {
+            self.end_ptr = null;
+            return;
+        };
+        if (gc.gc_stress_mode or gc.stats.live_bytes >= gc.max_heap_bytes) {
+            self.end_ptr = cur;
+            return;
+        }
+        const last = self.active_chunks.items[self.active_chunks.items.len - 1];
+        const chunk_end = @intFromPtr(last.buf.ptr) + last.buf.len;
+        const rem_heap = gc.max_heap_bytes - gc.stats.live_bytes;
+        const budget_end = @intFromPtr(cur) +| rem_heap;
+        self.end_ptr = @ptrFromInt(@min(chunk_end, budget_end));
+    }
+
+    pub inline fn enter(self: *RegionArena) RegionMark {
+        const prev_cur = self.cur_ptr;
+        const prev_mark = self.mark_ptr;
+        self.mark_ptr = prev_cur;
+        return .{ .cur_ptr = prev_cur, .mark_ptr = prev_mark };
+    }
+
+    fn recycleChunk(self: *RegionArena, allocator: std.mem.Allocator, ch: RegionChunk) void {
+        if (self.spare_chunks.items.len < REGION_MAX_SPARE_CHUNKS) {
+            self.spare_chunks.append(allocator, ch) catch {
+                allocator.free(ch.buf);
+            };
+            return;
+        }
+        var min_idx: usize = 0;
+        for (self.spare_chunks.items, 0..) |sp, i| {
+            if (sp.buf.len < self.spare_chunks.items[min_idx].buf.len) min_idx = i;
+        }
+        if (ch.buf.len > self.spare_chunks.items[min_idx].buf.len) {
+            allocator.free(self.spare_chunks.items[min_idx].buf);
+            self.spare_chunks.items[min_idx] = ch;
+        } else {
+            allocator.free(ch.buf);
+        }
+    }
+
+    fn pruneExtIdsInRange(gc: *GenGc, base: usize, end: usize) void {
+        if (gc.ext_c8_ids.count() == 0 or end <= base) return;
+        var to_remove: std.ArrayListUnmanaged(usize) = .empty;
+        defer to_remove.deinit(gc.allocator);
+        var it = gc.ext_c8_ids.keyIterator();
+        while (it.next()) |kp| {
+            if (kp.* >= base and kp.* < end) {
+                to_remove.append(gc.allocator, kp.*) catch break;
+            }
+        }
+        for (to_remove.items) |k| _ = gc.ext_c8_ids.remove(k);
+    }
+
+    pub fn allocSlow(self: *RegionArena, gc: *GenGc, aligned_size: usize) GcError![*]align(8) u8 {
+        if (gc.gc_stress_mode) {
+            try collectMinor(gc);
+        }
+        try ensureBudget(gc, aligned_size);
+
+        // After GC freed memory, re-check if current chunk now has both space and budget.
+        if (self.active_chunks.items.len > 0) {
+            const last = self.active_chunks.items[self.active_chunks.items.len - 1];
+            const cur = self.cur_ptr.?;
+            const cur_addr = @intFromPtr(cur);
+            const chunk_end = @intFromPtr(last.buf.ptr) + last.buf.len;
+            if (cur_addr + aligned_size <= chunk_end and gc.stats.live_bytes + aligned_size <= gc.max_heap_bytes) {
+                self.cur_ptr = @ptrFromInt(cur_addr + aligned_size);
+                self.flushAccounting(gc);
+                self.refreshLimit(gc);
+                return cur;
+            }
+        }
+
+        // Reserve active_chunks slot before updating prev_chunks_used so OOM stays lossless.
+        self.active_chunks.ensureUnusedCapacity(gc.allocator, 1) catch return error.OutOfMemory;
+
+        var chosen: ?RegionChunk = null;
+        var idx = self.spare_chunks.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            if (self.spare_chunks.items[idx].buf.len >= aligned_size) {
+                chosen = self.spare_chunks.swapRemove(idx);
+                break;
+            }
+        }
+        const ch = chosen orelse blk: {
+            const heap_cap = @min(REGION_MAX_CHUNK_BYTES, @max(REGION_MIN_CHUNK_BYTES, gc.max_heap_bytes));
+            const target_sz = @max(aligned_size, @min(self.next_chunk_size, heap_cap));
+            const chunk_sz = std.mem.alignForward(usize, target_sz, 16);
+            const buf = gc.allocator.alignedAlloc(u8, .@"16", chunk_sz) catch return error.OutOfMemory;
+            if (self.next_chunk_size < REGION_MAX_CHUNK_BYTES) {
+                self.next_chunk_size = @min(REGION_MAX_CHUNK_BYTES, self.next_chunk_size *| 4);
+            }
+            break :blk RegionChunk{ .buf = buf, .used_bytes = 0, .has_edges = true };
+        };
+
+        if (self.active_chunks.items.len > 0) {
+            const prev_last = &self.active_chunks.items[self.active_chunks.items.len - 1];
+            const prev_cur_addr = @intFromPtr(self.cur_ptr.?);
+            const prev_base = @intFromPtr(prev_last.buf.ptr);
+            prev_last.used_bytes = prev_cur_addr - prev_base;
+            self.prev_chunks_used +|= prev_last.used_bytes;
+        }
+        self.active_chunks.appendAssumeCapacity(.{ .buf = ch.buf, .used_bytes = 0, .has_edges = true });
+        self.cur_ptr = @alignCast(ch.buf.ptr + aligned_size);
+        self.flushAccounting(gc);
+        self.refreshLimit(gc);
+        return @alignCast(ch.buf.ptr);
+    }
+
+    pub fn rewind(self: *RegionArena, gc: *GenGc, saved_cur: ?[*]align(8) u8, saved_mark: ?[*]align(8) u8) GcError!void {
+        gc.flushAotNurseryAccounting();
+        if (saved_cur == null) {
+            // Keep chunk 0 mounted when not in stress mode so repeated top-level loop iterations
+            // reuse the same bump pointer with zero C-ABI slow-path reallocations.
+            const keep_one = self.active_chunks.items.len >= 1 and !gc.gc_stress_mode and gc.max_heap_bytes > 0;
+            const keep_count: usize = if (keep_one) 1 else 0;
+            while (self.active_chunks.items.len > keep_count) {
+                const popped = self.active_chunks.pop().?;
+                const base = @intFromPtr(popped.buf.ptr);
+                pruneExtIdsInRange(gc, base, base + popped.buf.len);
+                self.recycleChunk(gc.allocator, popped);
+            }
+            if (keep_one) {
+                const ch0 = &self.active_chunks.items[0];
+                const base0 = @intFromPtr(ch0.buf.ptr);
+                pruneExtIdsInRange(gc, base0, base0 + ch0.buf.len);
+                ch0.used_bytes = 0;
+                self.cur_ptr = @alignCast(ch0.buf.ptr);
+            } else {
+                self.cur_ptr = null;
+                self.end_ptr = null;
+            }
+            self.mark_ptr = saved_mark;
+            self.prev_chunks_used = 0;
+            self.flushAccounting(gc);
+            gc.refreshAotNurseryLimit();
+            return;
+        }
+
+        const target_addr = @intFromPtr(saved_cur.?);
+        var found_idx: ?usize = null;
+        var i = self.active_chunks.items.len;
+        while (i > 0) {
+            i -= 1;
+            const ch = self.active_chunks.items[i];
+            const base = @intFromPtr(ch.buf.ptr);
+            const end = base + ch.buf.len;
+            if (target_addr >= base and target_addr <= end) {
+                found_idx = i;
+                break;
+            }
+        }
+        const keep_idx = found_idx orelse return error.InvalidObject;
+
+        while (self.active_chunks.items.len > keep_idx + 1) {
+            const popped = self.active_chunks.pop().?;
+            const base = @intFromPtr(popped.buf.ptr);
+            pruneExtIdsInRange(gc, base, base + popped.buf.len);
+            self.recycleChunk(gc.allocator, popped);
+        }
+        const kept = &self.active_chunks.items[keep_idx];
+        const kept_end = @intFromPtr(kept.buf.ptr) + kept.buf.len;
+        pruneExtIdsInRange(gc, target_addr, kept_end);
+        kept.used_bytes = 0;
+
+        var prev_sum: usize = 0;
+        for (self.active_chunks.items[0..keep_idx]) |ch| prev_sum +|= ch.used_bytes;
+        self.prev_chunks_used = prev_sum;
+        self.cur_ptr = saved_cur;
+        self.mark_ptr = saved_mark;
+        self.flushAccounting(gc);
+        gc.refreshAotNurseryLimit();
+    }
+
+    pub fn visitRoots(
+        self: *const RegionArena,
+        gc: *GenGc,
+        updater: *const fn (*GenGc, *?*GcObject) GcError!void,
+    ) GcError!void {
+        const count = self.active_chunks.items.len;
+        for (self.active_chunks.items, 0..) |ch, ci| {
+            if (!ch.has_edges) continue;
+            const base_addr = @intFromPtr(ch.buf.ptr);
+            const end_off: usize = if (ci + 1 < count)
+                ch.used_bytes
+            else blk: {
+                const cur_addr = if (self.cur_ptr) |p| @intFromPtr(p) else base_addr;
+                break :blk if (cur_addr >= base_addr) cur_addr - base_addr else 0;
+            };
+            var off: usize = 0;
+            while (off < end_off) {
+                const obj: *GcObject = @ptrCast(@alignCast(ch.buf.ptr + off));
+                const step: usize = if (obj.isCompact8())
+                    obj.asCompact8Const().totalBlockBytes()
+                else if (obj.isCompact16())
+                    obj.asCompactConst().totalBlockBytes()
+                else
+                    obj.block_bytes;
+                if (step == 0 or off + step > end_off) break;
+                for (obj.getEdges()) |*edge| {
+                    try updater(gc, edge);
+                }
+                off += step;
+            }
+        }
+    }
+};
+
+pub fn allocRegionCompact8(
+    self: *GenGc,
+    type_id: u16,
+    is_value_box: bool,
+    scalar_count: u8,
+    edge_count: u8,
+) GcError!*GcObject {
+    std.debug.assert(scalar_count <= 15 and edge_count <= 15);
+    const words = @max(@as(usize, 1), @as(usize, scalar_count) + @as(usize, edge_count));
+    const total_bytes: usize = 8 + words * 8;
+    const base: [*]align(8) u8 = blk: {
+        if (!self.gc_stress_mode) {
+            if (self.region.cur_ptr) |cur| {
+                if (self.region.end_ptr) |end| {
+                    const cur_addr = @intFromPtr(cur);
+                    if (cur_addr + total_bytes <= @intFromPtr(end)) {
+                        self.region.cur_ptr = @ptrFromInt(cur_addr + total_bytes);
+                        self.region.flushAccounting(self);
+                        self.region.refreshLimit(self);
+                        break :blk cur;
+                    }
+                }
+            }
+        }
+        break :blk try self.region.allocSlow(self, total_bytes);
+    };
+    zeroAlignedBytes8(@alignCast(base + 8), total_bytes - 8);
+    const c8: *CompactObj8 = @ptrCast(base);
+    c8.* = .{
+        .type_id = type_id,
+        .flags = CompactObj16.packFlags(.old, .black, true, .single_block, is_value_box, 0),
+        .shape = CompactObj8.packShape(scalar_count, edge_count),
+        .hi32 = CompactObj8.HI32_TAG_BITS,
+    };
+    return @ptrCast(c8);
+}
+
+pub fn allocRegionCompact(
+    self: *GenGc,
+    type_id: u32,
+    is_value_box: bool,
+    scalar_count: u8,
+    edge_count: u8,
+) GcError!*GcObject {
+    const words = @max(@as(usize, 1), @as(usize, scalar_count) + @as(usize, edge_count));
+    const total_bytes: usize = 16 + words * 8;
+    const base: [*]align(8) u8 = blk: {
+        if (!self.gc_stress_mode) {
+            if (self.region.cur_ptr) |cur| {
+                if (self.region.end_ptr) |end| {
+                    const cur_addr = @intFromPtr(cur);
+                    if (cur_addr + total_bytes <= @intFromPtr(end)) {
+                        self.region.cur_ptr = @ptrFromInt(cur_addr + total_bytes);
+                        self.region.flushAccounting(self);
+                        self.region.refreshLimit(self);
+                        break :blk cur;
+                    }
+                }
+            }
+        }
+        break :blk try self.region.allocSlow(self, total_bytes);
+    };
+    zeroAlignedBytes8(@alignCast(base + 16), total_bytes - 16);
+    const c: *CompactObj16 = @ptrCast(base);
+    c.* = .{
+        .id_and_flag = self.next_id | COMPACT_OBJ_BIT,
+        .type_id = type_id,
+        .num_scalars = scalar_count,
+        .num_edges = edge_count,
+        .flags = CompactObj16.packFlags(.old, .black, true, .single_block, is_value_box, 0),
+        .is_forwarded = 0,
+    };
+    self.next_id += 1;
+    return @ptrCast(c);
+}
+
+pub fn allocRegionFull(
+    self: *GenGc,
+    type_id: u64,
+    kind: ObjectKind,
+    scalar_count: usize,
+    edge_count: usize,
+    byte_len: usize,
+) GcError!*GcObject {
+    const layout = try computeBlockLayout(scalar_count, edge_count, byte_len);
+    const total_bytes = GenGc.objectBytesFull(scalar_count, edge_count, byte_len);
+    const base: [*]align(8) u8 = blk: {
+        if (!self.gc_stress_mode) {
+            if (self.region.cur_ptr) |cur| {
+                if (self.region.end_ptr) |end| {
+                    const cur_addr = @intFromPtr(cur);
+                    if (cur_addr + layout.total_bytes <= @intFromPtr(end)) {
+                        self.region.cur_ptr = @ptrFromInt(cur_addr + layout.total_bytes);
+                        self.region.flushAccounting(self);
+                        self.region.refreshLimit(self);
+                        break :blk cur;
+                    }
+                }
+            }
+        }
+        break :blk try self.region.allocSlow(self, layout.total_bytes);
+    };
+    const obj: *GcObject = @ptrCast(base);
+    const slices = slicePayloadZeroed(base, layout, scalar_count, edge_count, byte_len);
+    obj.* = .{
+        .id = self.next_id,
+        .type_id = type_id,
+        .kind = kind,
+        .generation = .old,
+        .age = 0,
+        .color = .black,
+        .in_remembered_set = true,
+        .alloc_mode = .single_block,
+        .detached_mask = 0,
+        .in_heap_backed_list = false,
+        .scalars = slices.scalars,
+        .edges = slices.edges,
+        .bytes = slices.bytes,
+        .approx_bytes = total_bytes,
+        .block_bytes = layout.total_bytes,
+        .forward_ptr = null,
+    };
+    self.next_id += 1;
+    return obj;
+}
+
+/// Perceus immediate dead-slot reuse for uniquely-owned `CompactObj8` (16B/24B/...) slots.
+/// Reuses the dead slot in place when size matches, `id29 == 0`, not forwarded, not under active
+/// major marking or GC stress mode, and slot is either `.young` or a Region Arena slot
+/// (`.old, .black, in_remembered_set, .single_block`). Always clears edge slots to avoid stale
+/// GC references; clears scalar slots only when `zero_scalars` is true.
+pub fn reuseCompact8InPlace(
+    self: *GenGc,
+    dead_obj: ?*GcObject,
+    type_id: u16,
+    is_value_box: bool,
+    scalar_count: u8,
+    edge_count: u8,
+    zero_scalars: bool,
+) GcError!*GcObject {
+    if (dead_obj) |d| {
+        if (!self.gc_stress_mode and !self.major_marking_active and
+            scalar_count <= 15 and edge_count <= 15 and d.isCompact8())
+        {
+            const c8 = d.asCompact8();
+            const words = @max(@as(usize, 1), @as(usize, scalar_count) + @as(usize, edge_count));
+            const new_bytes: usize = 8 + words * 8;
+            if (c8.totalBlockBytes() == new_bytes and c8.getInlineId29() == 0 and !c8.isForwarded()) {
+                const is_young = c8.getGeneration() == .young;
+                const is_region = c8.getGeneration() == .old and c8.isInRememberedSet() and
+                    c8.getColor() == .black and c8.getAllocMode() == .single_block;
+                if (is_young or is_region) {
+                    const base: [*]align(8) u8 = @ptrCast(@alignCast(c8));
+                    if (zero_scalars) {
+                        zeroAlignedBytes8(@alignCast(base + 8), new_bytes - 8);
+                    } else if (edge_count > 0) {
+                        const edge_off: usize = 8 + @as(usize, scalar_count) * 8;
+                        zeroAlignedBytes8(@alignCast(base + edge_off), @as(usize, edge_count) * 8);
+                    }
+                    c8.* = .{
+                        .type_id = type_id,
+                        .flags = if (is_young)
+                            CompactObj16.packFlags(.young, .white, false, c8.getAllocMode(), is_value_box, c8.getAge())
+                        else
+                            CompactObj16.packFlags(.old, .black, true, .single_block, is_value_box, 0),
+                        .shape = CompactObj8.packShape(scalar_count, edge_count),
+                        .hi32 = CompactObj8.HI32_TAG_BITS,
+                    };
+                    return d;
+                }
+            }
+        }
+    }
+    return allocCompact8(self, type_id, is_value_box, scalar_count, edge_count);
 }
 
 test "Nursery bump-pointer contiguous allocation and To-Space address relocation" {
@@ -1538,4 +2008,128 @@ test "Unified-limit Nursery (eff_nursery_limit) and lazy AOT cursor accounting s
     try std.testing.expectEqual(@as(usize, 0), gc.stats.live_bytes);
     try std.testing.expectEqual(@as(usize, 0), gc.stats.young_count);
     try std.testing.expectEqual(gc.nursery.cursor, gc.nursery_synced_cursor);
+}
+
+test "RegionArena bulk rewind, nested scopes, overflow chunks, Moving-GC edge updates, TRAP_OOM, and ext_c8_ids" {
+    const allocator = std.testing.allocator;
+    var gc = GenGc.init(allocator, 128 * 1024);
+    defer gc.deinit();
+
+    // 1. Nested scopes + rewind in same chunk + bulk reclamation of live_bytes.
+    const outer_mark = gc.region.enter();
+    const r0 = try gc.allocRegionCompact8(10, false, 1, 1);
+    r0.getScalars()[0] = 0xAAAA_BBBB;
+    const young_child = try gc.allocCompact8(11, false, 1, 0);
+    young_child.getScalars()[0] = 4242;
+    try gc.writeEdge(r0, 0, young_child);
+
+    // Promote/survive Moving-GC while r0 holds young_child!
+    try gc.collectMinor();
+    const relocated = r0.getEdgesConst()[0].?;
+    try std.testing.expect(relocated != young_child);
+    try std.testing.expectEqual(@as(u64, 4242), relocated.getScalarsConst()[0]);
+    try std.testing.expectEqual(gc_mod.Generation.old, r0.getGeneration());
+    try std.testing.expect(r0.isInRememberedSet());
+
+    // Inner scope allocates enough to overflow 64 KiB chunk 0 while staying < 128 KiB budget.
+    const inner_mark = gc.region.enter();
+    var last_inner: ?*GcObject = null;
+    for (0..2800) |i| {
+        const n = try gc.allocRegionCompact8(12, false, 1, 1);
+        n.getScalars()[0] = i;
+        if (i == 2799) last_inner = n;
+    }
+    try std.testing.expect(gc.region.active_chunks.items.len >= 2);
+    // GC must safely walk both chunk 0 and overflow chunk 1!
+    const y2 = try gc.allocCompact8(13, false, 1, 0);
+    y2.getScalars()[0] = 9999;
+    try gc.writeEdge(last_inner.?, 0, y2);
+    try gc.collectMinor();
+    try std.testing.expectEqual(@as(u64, 9999), last_inner.?.getEdgesConst()[0].?.getScalarsConst()[0]);
+    try std.testing.expectEqual(gc_mod.Generation.old, r0.getEdgesConst()[0].?.getGeneration());
+
+    // Rewind inner scope: overflow chunk recycled, r0 still intact!
+    try gc.region.rewind(&gc, inner_mark.cur_ptr, inner_mark.mark_ptr);
+    try std.testing.expectEqual(@as(usize, 1), gc.region.active_chunks.items.len);
+    try std.testing.expectEqual(@as(u64, 0xAAAA_BBBB), r0.getScalarsConst()[0]);
+
+    // Major GC retains old child reachable only through live r0!
+    try gc.collectMajorFull();
+    try std.testing.expectEqual(@as(u64, 4242), r0.getEdgesConst()[0].?.getScalarsConst()[0]);
+
+    // Rewind outer scope: chunk 0 stays mounted at offset 0 for O(1) reuse, live_bytes drops to 0,
+    // and the old child becomes unreachable and sweeps!
+    try gc.region.rewind(&gc, outer_mark.cur_ptr, outer_mark.mark_ptr);
+    try std.testing.expectEqual(@as(usize, 1), gc.region.active_chunks.items.len);
+    try std.testing.expectEqual(@as(usize, 0), gc.region.currentLiveBytes());
+    try std.testing.expectEqual(@as(usize, 0), gc.region.synced_bytes);
+    try gc.collectMajorFull();
+    try std.testing.expectEqual(@as(usize, 0), gc.stats.live_bytes);
+
+    // 2. TRAP_OOM budget enforcement when region exceeds max_heap_bytes.
+    const oom_mark = gc.region.enter();
+    try std.testing.expectError(error.OutOfMemory, gc.allocRegionFull(1, .class_instance, 0, 0, 200 * 1024));
+    try gc.region.rewind(&gc, oom_mark.cur_ptr, oom_mark.mark_ptr);
+    try std.testing.expectEqual(@as(usize, 0), gc.stats.live_bytes);
+
+    // 3. gc_stress_mode keeps region end_ptr == cur_ptr and survives Moving-GC on every alloc.
+    gc.gc_stress_mode = true;
+    const stress_mark = gc.region.enter();
+    const rs = try gc.allocRegionCompact8(20, false, 1, 1);
+    const ys = try gc.allocCompact8(21, false, 1, 0);
+    ys.getScalars()[0] = 777;
+    try gc.writeEdge(rs, 0, ys);
+    const rs2 = try gc.allocRegionCompact8(20, false, 1, 1);
+    _ = rs2;
+    try std.testing.expectEqual(@as(u64, 777), rs.getEdgesConst()[0].?.getScalarsConst()[0]);
+    try gc.region.rewind(&gc, stress_mark.cur_ptr, stress_mark.mark_ptr);
+    gc.gc_stress_mode = false;
+    try gc.collectMajorFull();
+
+    // 4. Perceus immediate dead-slot reuse (young 24B + region 24B) preserves address, clears edges, zero bump!
+    const y_dead = try gc.allocCompact8(30, false, 1, 1);
+    const y_tmp = try gc.allocCompact8(31, false, 1, 0);
+    try gc.writeEdge(y_dead, 0, y_tmp);
+    y_dead.getScalars()[0] = 0xDEAD;
+    const cur_before = gc.nursery.cursor;
+    const y_reused = try gc.reuseCompact8InPlace(y_dead, 32, false, 1, 1, false);
+    try std.testing.expectEqual(y_dead, y_reused);
+    try std.testing.expectEqual(cur_before, gc.nursery.cursor);
+    try std.testing.expectEqual(@as(u64, 32), y_reused.getTypeId());
+    try std.testing.expect(y_reused.getEdgesConst()[0] == null);
+    try std.testing.expectEqual(@as(u64, 0xDEAD), y_reused.getScalarsConst()[0]);
+
+    const r_mark = gc.region.enter();
+    const r_dead = try gc.allocRegionCompact8(40, false, 1, 1);
+    const r_cur_before = gc.region.cur_ptr;
+    const r_reused = try gc.reuseCompact8InPlace(r_dead, 41, false, 1, 1, true);
+    try std.testing.expectEqual(r_dead, r_reused);
+    try std.testing.expectEqual(r_cur_before, gc.region.cur_ptr);
+    try std.testing.expectEqual(@as(u64, 41), r_reused.getTypeId());
+    try std.testing.expectEqual(@as(u64, 0), r_reused.getScalarsConst()[0]);
+    try gc.region.rewind(&gc, r_mark.cur_ptr, r_mark.mark_ptr);
+
+    // 5. CompactObj8 id29 overflow uses ext_c8_ids without collisions and survives Moving-GC + sweep!
+    gc.next_c8_id = CompactObj8.EXT_ID29_SENTINEL;
+    const o1 = try gc.allocCompact8(50, false, 1, 0);
+    const o2 = try gc.allocCompact8(50, false, 1, 0);
+    const id1 = gc.getOrAssignStableId(o1);
+    const id2 = gc.getOrAssignStableId(o2);
+    try std.testing.expect(id1 != id2);
+    try std.testing.expectEqual(id1, gc.getExistingStableId(o1));
+    try std.testing.expectEqual(id2, gc.getExistingStableId(o2));
+    var id_roots = [_]RootSlot{
+        .{ .kind = .live_ref, .ptr = o1 },
+        .{ .kind = .live_ref, .ptr = o2 },
+    };
+    var id_rf = RootFrame{ .slots = &id_roots };
+    gc.pushRootFrame(&id_rf);
+    defer gc.popRootFrame(&id_rf);
+    try gc.collectMinor();
+    try std.testing.expectEqual(id1, gc.getExistingStableId(id_roots[0].ptr.?));
+    try std.testing.expectEqual(id2, gc.getExistingStableId(id_roots[1].ptr.?));
+    id_roots[0].ptr = null;
+    id_roots[1].ptr = null;
+    try gc.collectMajorFull();
+    try std.testing.expectEqual(@as(usize, 0), gc.ext_c8_ids.count());
 }

@@ -487,6 +487,8 @@ pub const popGlobalLinearShadowFrame = stackmap_roots.popGlobalLinearShadowFrame
 pub const getGlobalLinearShadowTop = stackmap_roots.getGlobalLinearShadowTop;
 pub const SafepointCoordinator = stackmap_roots.SafepointCoordinator;
 pub const NurseryArena = nursery_mod.NurseryArena;
+pub const RegionArena = nursery_mod.RegionArena;
+pub const RegionMark = nursery_mod.RegionMark;
 
 /// External handle entry updated by GC whenever a young object relocates or an object is swept.
 pub const HandleHook = struct {
@@ -516,6 +518,8 @@ pub const GenGc = struct {
     promotion_age: u8 = 2,
     next_id: u64 = 1,
     next_c8_id: u32 = 1,
+    next_ext_c8_id: u64 = 1,
+    ext_c8_ids: std.AutoHashMapUnmanaged(usize, u64) = .empty,
     young_bytes: usize = 0,
     young_gc_threshold: usize = DEFAULT_YOUNG_GC_THRESHOLD_BYTES,
     young_gc_object_threshold: usize = DEFAULT_YOUNG_GC_OBJECT_THRESHOLD,
@@ -523,6 +527,7 @@ pub const GenGc = struct {
     eff_nursery_limit: usize = 0,
     nursery_synced_cursor: usize = 0,
     nursery: NurseryArena = .{},
+    region: RegionArena = .{},
     young: std.ArrayListUnmanaged(*GcObject) = .empty,
     young_scratch: std.ArrayListUnmanaged(*GcObject) = .empty,
     young_heap_backed: std.ArrayListUnmanaged(*GcObject) = .empty,
@@ -571,6 +576,8 @@ pub const GenGc = struct {
         }
         for (self.young_heap_backed.items) |obj| nursery_mod.freeObjectRaw(self.allocator, obj);
         self.nursery.deinit(self.allocator);
+        self.region.deinit(self.allocator);
+        self.ext_c8_ids.deinit(self.allocator);
         for (self.old.items) |obj| nursery_mod.freeObjectRaw(self.allocator, obj);
         self.young.deinit(self.allocator);
         self.young_scratch.deinit(self.allocator);
@@ -615,10 +622,12 @@ pub const GenGc = struct {
             self.stats.live_bytes +|= delta;
         }
         self.nursery_synced_cursor = self.nursery.cursor;
+        self.region.flushAccounting(self);
         self.stats.young_count = self.young.items.len;
     }
 
     pub inline fn refreshAotNurseryLimit(self: *GenGc) void {
+        self.region.refreshLimit(self);
         if (self.gc_stress_mode or
             self.nursery.cur_base == null or
             self.max_heap_bytes < nursery_mod.NURSERY_MIN_CHUNK_BYTES or
@@ -754,25 +763,70 @@ pub const GenGc = struct {
         return major_mark.writeEdge(self, parent, edge_idx, child);
     }
 
+    pub inline fn getExistingStableId(self: *const GenGc, obj: *const GcObject) u64 {
+        @setRuntimeSafety(false);
+        const w0 = obj.id;
+        if ((w0 & COMPACT8_TAG_MASK) != COMPACT8_TAG_MASK) return w0;
+        const id_bits = w0 & 0x3FFF_FFFE_0000_0000;
+        if (id_bits == 0) return 0;
+        const ext_bits = @as(u64, CompactObj8.EXT_ID29_SENTINEL) << 33;
+        if (id_bits == ext_bits) {
+            if (self.ext_c8_ids.get(@intFromPtr(obj))) |sid| return sid;
+        }
+        return COMPACT8_TAG_MASK | id_bits;
+    }
+
     pub inline fn getOrAssignStableId(self: *GenGc, obj: *GcObject) u64 {
         @setRuntimeSafety(false);
         if (!obj.isCompact8()) return obj.id;
         const c8 = obj.asCompact8();
         const id29 = c8.getInlineId29();
         if (id29 != 0) {
+            if (id29 == CompactObj8.EXT_ID29_SENTINEL) {
+                if (self.ext_c8_ids.get(@intFromPtr(obj))) |sid| return sid;
+                const ext_id = COMPACT8_OBJ_BIT | self.next_ext_c8_id;
+                self.ext_c8_ids.put(self.allocator, @intFromPtr(obj), ext_id) catch {
+                    return COMPACT8_TAG_MASK | (@as(u64, CompactObj8.EXT_ID29_SENTINEL) << 33);
+                };
+                self.next_ext_c8_id += 1;
+                return ext_id;
+            }
             return COMPACT8_TAG_MASK | (@as(u64, id29) << 33);
         }
-        const assigned: u32 = if (self.next_c8_id <= CompactObj8.MAX_INLINE_ID29) blk: {
-            const v = self.next_c8_id;
+        if (self.next_c8_id <= CompactObj8.MAX_INLINE_ID29) {
+            const assigned = self.next_c8_id;
             self.next_c8_id += 1;
-            break :blk v;
-        } else CompactObj8.EXT_ID29_SENTINEL;
-        c8.setInlineId29(assigned);
-        return COMPACT8_TAG_MASK | (@as(u64, assigned) << 33);
+            c8.setInlineId29(assigned);
+            return COMPACT8_TAG_MASK | (@as(u64, assigned) << 33);
+        }
+        const ext_id = COMPACT8_OBJ_BIT | self.next_ext_c8_id;
+        self.ext_c8_ids.put(self.allocator, @intFromPtr(obj), ext_id) catch {
+            c8.setInlineId29(CompactObj8.EXT_ID29_SENTINEL);
+            return COMPACT8_TAG_MASK | (@as(u64, CompactObj8.EXT_ID29_SENTINEL) << 33);
+        };
+        self.next_ext_c8_id += 1;
+        c8.setInlineId29(CompactObj8.EXT_ID29_SENTINEL);
+        return ext_id;
     }
 
     pub fn allocCompact8(self: *GenGc, type_id: u16, is_value_box: bool, scalar_count: u8, edge_count: u8) GcError!*GcObject {
         return nursery_mod.allocCompact8(self, type_id, is_value_box, scalar_count, edge_count);
+    }
+
+    pub fn allocRegionCompact8(self: *GenGc, type_id: u16, is_value_box: bool, scalar_count: u8, edge_count: u8) GcError!*GcObject {
+        return nursery_mod.allocRegionCompact8(self, type_id, is_value_box, scalar_count, edge_count);
+    }
+
+    pub fn allocRegionCompact(self: *GenGc, type_id: u32, is_value_box: bool, scalar_count: u8, edge_count: u8) GcError!*GcObject {
+        return nursery_mod.allocRegionCompact(self, type_id, is_value_box, scalar_count, edge_count);
+    }
+
+    pub fn allocRegionFull(self: *GenGc, type_id: u64, kind: ObjectKind, scalar_count: usize, edge_count: usize, byte_len: usize) GcError!*GcObject {
+        return nursery_mod.allocRegionFull(self, type_id, kind, scalar_count, edge_count, byte_len);
+    }
+
+    pub fn reuseCompact8InPlace(self: *GenGc, dead_obj: ?*GcObject, type_id: u16, is_value_box: bool, scalar_count: u8, edge_count: u8, zero_scalars: bool) GcError!*GcObject {
+        return nursery_mod.reuseCompact8InPlace(self, dead_obj, type_id, is_value_box, scalar_count, edge_count, zero_scalars);
     }
 
     pub inline fn writeEdgeFast(self: *GenGc, parent: *GcObject, edge_idx: usize, child: ?*GcObject) bool {
