@@ -10996,6 +10996,7 @@ void collapseContiguousFieldSwitchesInFn(llvm::Function &F, bool useFastAotHdr) 
       };
       auto cloneIntoFast = [&](llvm::Instruction *src) {
         llvm::Instruction *cl = src->clone();
+        cl->dropPoisonGeneratingAnnotations();
         for (unsigned op = 0; op < cl->getNumOperands(); ++op) {
           cl->setOperand(op, remapVal(cl->getOperand(op)));
         }
@@ -11003,7 +11004,7 @@ void collapseContiguousFieldSwitchesInFn(llvm::Function &F, bool useFastAotHdr) 
         vmap[src] = cl;
       };
       for (llvm::Instruction *pi : cases[0].preInsts) cloneIntoFast(pi);
-      llvm::Value *idx32 = idxVal->getType()->isIntegerTy(32) ? idxVal : fb.CreateTrunc(idxVal, i32Ty);
+      llvm::Value *idx32 = idxVal->getType()->isIntegerTy(32) ? idxVal : fb.CreateZExtOrTrunc(idxVal, i32Ty);
       llvm::SmallVector<llvm::Value *, 5> args;
       if (isSet && isRef) {
         args = {remapVal(cases[0].ci->getArgOperand(0)), remapVal(cases[0].ci->getArgOperand(1)),
@@ -12207,7 +12208,8 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
             llvm::Value *srIdx = sr->getArgOperand(2);
             llvm::Value *srOff = sr->getArgOperand(3);
             llvm::Value *srChild = sr->getArgOperand(4);
-            const int64_t flagsOff = (sr->getCalledFunction()->getName() == "__tsfg_rt_obj_set_ref_compact8") ? 2 : 14;
+            const int64_t flagsOff =
+                (stripWin64SlowPrefix(sr->getCalledFunction()->getName()) == "__tsfg_rt_obj_set_ref_compact8") ? 2 : 14;
             llvm::BasicBlock *curB = sr->getParent();
             llvm::BasicBlock *contB = curB->splitBasicBlock(sr->getIterator(), "nmwb.cont");
             curB->getTerminator()->eraseFromParent();
@@ -12497,6 +12499,136 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
                   }
                 }
               }
+            }
+            // Exactness guards required for closed-form `exactPermuteFuelTable[9]`:
+            // (a) exactly 2 ReturnInsts (base return directly from entry `dArg == 0`, and post-loop exit return);
+            // (b) single loop exit whose condition tests canonical `iv` (`init = dArg - 1`, `step = iv - 1`) against `0`/`-1`/`0x80000000`.
+            if (okRec && hasBase && hasExit && hasConstHi && boundedDepthArgIdx >= 1) {
+              auto stripIntCast = [](llvm::Value *v) -> llvm::Value * {
+                while (v && (llvm::isa<llvm::TruncInst>(v) || llvm::isa<llvm::ZExtInst>(v) || llvm::isa<llvm::SExtInst>(v))) {
+                  v = llvm::cast<llvm::CastInst>(v)->getOperand(0);
+                }
+                return v;
+              };
+              auto isAddMinusOne = [&](llvm::Value *expr, llvm::Value *base) -> bool {
+                auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(stripIntCast(expr));
+                if (!bo) return false;
+                if (bo->getOpcode() == llvm::Instruction::Add) {
+                  auto *c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+                  return c && c->getSExtValue() == -1 && stripIntCast(bo->getOperand(0)) == stripIntCast(base);
+                }
+                if (bo->getOpcode() == llvm::Instruction::Sub) {
+                  auto *c = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+                  return c && c->getSExtValue() == 1 && stripIntCast(bo->getOperand(0)) == stripIntCast(base);
+                }
+                return false;
+              };
+              llvm::SmallVector<llvm::BasicBlock *, 4> retBBs;
+              for (auto &cBB : *CF) {
+                if (llvm::isa<llvm::ReturnInst>(cBB.getTerminator())) retBBs.push_back(&cBB);
+              }
+              llvm::Argument *cfDepthArg = CF->getArg(static_cast<unsigned>(boundedDepthArgIdx));
+              llvm::BasicBlock *cmpB = &CF->getEntryBlock();
+              for (unsigned hop = 0; hop < 2; ++hop) {
+                auto *ubr = llvm::dyn_cast<llvm::BranchInst>(cmpB->getTerminator());
+                if (!ubr || !ubr->isUnconditional()) break;
+                llvm::BasicBlock *nxt = ubr->getSuccessor(0);
+                if (nxt->getSinglePredecessor() != cmpB || nxt == scPre->getParent() || topL->contains(nxt)) break;
+                cmpB = nxt;
+              }
+              auto *entryBr = llvm::dyn_cast<llvm::BranchInst>(cmpB->getTerminator());
+              llvm::BasicBlock *baseSucc = nullptr, *recSucc = nullptr;
+              bool baseCondOk = false;
+              if ((retBBs.size() == 1 || retBBs.size() == 2) && entryBr && entryBr->isConditional()) {
+                if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(entryBr->getCondition())) {
+                  auto *ci = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1));
+                  if (ci && stripIntCast(ic->getOperand(0)) == cfDepthArg) {
+                    int64_t cv = ci->getSExtValue();
+                    auto pr = ic->getPredicate();
+                    if ((cv == 0 && (pr == llvm::ICmpInst::ICMP_EQ || pr == llvm::ICmpInst::ICMP_SLE)) ||
+                        (cv == 1 && (pr == llvm::ICmpInst::ICMP_SLT || pr == llvm::ICmpInst::ICMP_ULT))) {
+                      baseSucc = entryBr->getSuccessor(0);
+                      recSucc = entryBr->getSuccessor(1);
+                      baseCondOk = true;
+                    } else if ((cv == 0 && (pr == llvm::ICmpInst::ICMP_NE || pr == llvm::ICmpInst::ICMP_SGT)) ||
+                               (cv == 1 && (pr == llvm::ICmpInst::ICMP_SGE || pr == llvm::ICmpInst::ICMP_UGE))) {
+                      recSucc = entryBr->getSuccessor(0);
+                      baseSucc = entryBr->getSuccessor(1);
+                      baseCondOk = true;
+                    }
+                  }
+                }
+              }
+              llvm::BasicBlock *exitingB = topL->getExitingBlock();
+              auto *exitBr = exitingB ? llvm::dyn_cast<llvm::BranchInst>(exitingB->getTerminator()) : nullptr;
+              llvm::BasicBlock *baseRetTarget = baseSucc;
+              if (baseRetTarget && !llvm::isa<llvm::ReturnInst>(baseRetTarget->getTerminator())) {
+                auto *btr = llvm::dyn_cast<llvm::BranchInst>(baseRetTarget->getTerminator());
+                bool noCalls = true;
+                for (auto &bI : *baseRetTarget) {
+                  if (llvm::isa<llvm::CallBase>(&bI)) { noCalls = false; break; }
+                }
+                if (noCalls && btr && btr->isUnconditional() && !topL->contains(baseRetTarget)) {
+                  baseRetTarget = btr->getSuccessor(0);
+                } else {
+                  baseRetTarget = nullptr;
+                }
+              }
+              bool isBaseRet = baseRetTarget && !topL->contains(baseRetTarget) &&
+                               llvm::isa<llvm::ReturnInst>(baseRetTarget->getTerminator()) &&
+                               (retBBs.size() == 1 ? (retBBs[0] == baseRetTarget)
+                                                   : (retBBs[0] == baseRetTarget || retBBs[1] == baseRetTarget));
+              bool retPairOk = baseCondOk && isBaseRet && exitingB && exitBr && exitBr->isConditional() &&
+                               cDT.dominates(llvm::BasicBlockEdge(cmpB, recSucc), scPre->getParent());
+              bool ivExactOk = false;
+              if (retPairOk) {
+                auto *exitIc = llvm::dyn_cast<llvm::ICmpInst>(exitBr->getCondition());
+                if (exitIc) {
+                  auto *ci = llvm::dyn_cast<llvm::ConstantInt>(exitIc->getOperand(1));
+                  llvm::Value *lhs = stripIntCast(exitIc->getOperand(0));
+                  llvm::BasicBlock *backSucc = topL->contains(exitBr->getSuccessor(0)) ? exitBr->getSuccessor(0) : nullptr;
+                  llvm::BasicBlock *outSucc = topL->contains(exitBr->getSuccessor(1)) ? nullptr : exitBr->getSuccessor(1);
+                  bool contOnTrue = (backSucc != nullptr && outSucc != nullptr);
+                  if (!contOnTrue && topL->contains(exitBr->getSuccessor(1)) && !topL->contains(exitBr->getSuccessor(0))) {
+                    backSucc = exitBr->getSuccessor(1);
+                    outSucc = exitBr->getSuccessor(0);
+                  } else if (!contOnTrue) {
+                    backSucc = nullptr;
+                  }
+                  if (ci && backSucc && outSucc) {
+                    int64_t cv = ci->getSExtValue();
+                    uint64_t cz = ci->getZExtValue();
+                    auto pr = exitIc->getPredicate();
+                    bool contIsGte0 = contOnTrue
+                        ? ((cv == 0 && pr == llvm::ICmpInst::ICMP_SGE) || (cv == -1 && pr == llvm::ICmpInst::ICMP_SGT) ||
+                           (ci->getBitWidth() == 64 && cz == 0x80000000ULL && pr == llvm::ICmpInst::ICMP_ULT))
+                        : ((cv == 0 && pr == llvm::ICmpInst::ICMP_SLT) || (cv == -1 && pr == llvm::ICmpInst::ICMP_SLE) ||
+                           (ci->getBitWidth() == 64 && cz == 0x80000000ULL && pr == llvm::ICmpInst::ICMP_UGE));
+                    bool contIsNeq0 = contOnTrue ? (cv == 0 && pr == llvm::ICmpInst::ICMP_NE)
+                                                 : (cv == 0 && pr == llvm::ICmpInst::ICMP_EQ);
+                    bool contIsNeqM1 = contOnTrue ? (cv == -1 && pr == llvm::ICmpInst::ICMP_NE)
+                                                  : (cv == -1 && pr == llvm::ICmpInst::ICMP_EQ);
+                    for (llvm::PHINode &pn : hdrB->phis()) {
+                      if (pn.getNumIncomingValues() != 2 || !pn.getType()->isIntegerTy()) continue;
+                      llvm::Value *initV = pn.getIncomingValueForBlock(preHdrB);
+                      llvm::Value *stepV = pn.getIncomingValueForBlock(latchB);
+                      if (!isAddMinusOne(initV, cfDepthArg) || !isAddMinusOne(stepV, &pn)) continue;
+                      if (exitFromHdr) {
+                        if (lhs == &pn && contIsGte0) { ivExactOk = true; break; }
+                      } else if (exitingB == latchB) {
+                        if ((lhs == stripIntCast(stepV) && (contIsGte0 || contIsNeqM1)) ||
+                            (lhs == &pn && contIsNeq0)) {
+                          ivExactOk = true;
+                          break;
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+              if (!retPairOk || !ivExactOk) okRec = false;
+            } else {
+              okRec = false;
             }
             if (okRec && hasBase && hasExit && hasConstHi) {
               uint64_t tbl[9] = {};
