@@ -2319,14 +2319,12 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
   bool hasEarlyBreak = false;
   const bool batchFuel = canHoistRawPtrs && plan.pureNoCallNoResize &&
                          stmtsCanBatchFuelInFastB(s.body, plan.indexVar, hoistedBindingIds, unionProvenIdx, *this, hasEarlyBreak);
-  mlir::Value fuelPtrVal;
   mlir::Value curFuelVal;
   mlir::Value batchFuelCost64;
   if (batchFuel) {
     mlir::Value tripCnt64 = mlir::arith::SubIOp::create(mb.b, loc(), boundU64, initU64);
     batchFuelCost64 = mlir::arith::AddIOp::create(mb.b, loc(), tripCnt64, mb.cI64(1));
-    fuelPtrVal = loadHdrPtr(0);
-    curFuelVal = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, fuelPtrVal);
+    curFuelVal = mb.callRet("__tsfg_rt_fuel_loop_begin", mb.i64Ty, {engArg});
     // Reserve max possible fuel `(tripCount + 1)` up front; if remaining fuel is smaller, branch to
     // `slowB` so `r01-t-fuel` traps on the EXACT iteration!
     requireGuardOrSlow(mlir::arith::CmpIOp::create(
@@ -2340,13 +2338,7 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
   mb.b.setInsertionPointToStart(fastB);
   if (batchFuel && !hasEarlyBreak) {
     mlir::Value newFuel = mlir::arith::SubIOp::create(mb.b, loc(), curFuelVal, batchFuelCost64);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), newFuel, fuelPtrVal);
-    mlir::Value totPtr = loadHdrPtr(8);
-    mlir::Value oldTot = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, totPtr);
-    mlir::Value rawSum = mlir::arith::AddIOp::create(mb.b, loc(), oldTot, batchFuelCost64);
-    mlir::Value ovf = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, rawSum, oldTot);
-    mlir::Value satSum = mlir::arith::SelectOp::create(mb.b, loc(), ovf, mb.cI64(-1), rawSum);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), satSum, totPtr);
+    mb.callVoid("__tsfg_rt_fuel_loop_commit", {engArg, newFuel, batchFuelCost64});
   }
   if (canHoistRawPtrs && hoistedCount >= 1) {
     bool allAlreadyScoped = true;
@@ -2395,13 +2387,7 @@ bool FnLowerer::tryLowerUnitStrideForLoop(const HirStmt &s, std::vector<std::str
     mlir::Value actualCost64 = mlir::arith::AddIOp::create(
         mb.b, loc(), mlir::arith::SubIOp::create(mb.b, loc(), endU64, initU64), mb.cI64(1));
     mlir::Value newFuel = mlir::arith::SubIOp::create(mb.b, loc(), curFuelVal, actualCost64);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), newFuel, fuelPtrVal);
-    mlir::Value totPtr = loadHdrPtr(8);
-    mlir::Value oldTot = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i64Ty, totPtr);
-    mlir::Value rawSum = mlir::arith::AddIOp::create(mb.b, loc(), oldTot, actualCost64);
-    mlir::Value ovf = mlir::arith::CmpIOp::create(mb.b, loc(), mlir::arith::CmpIPredicate::ult, rawSum, oldTot);
-    mlir::Value satSum = mlir::arith::SelectOp::create(mb.b, loc(), ovf, mb.cI64(-1), rawSum);
-    mlir::LLVM::StoreOp::create(mb.b, loc(), satSum, totPtr);
+    mb.callVoid("__tsfg_rt_fuel_loop_commit", {engArg, newFuel, actualCost64});
   }
   if (!isTerminated()) mlir::cf::BranchOp::create(mb.b, loc(), doneB);
   uint32_t afterFastSlot = nextFrameSlot;
