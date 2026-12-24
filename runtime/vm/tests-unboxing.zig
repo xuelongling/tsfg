@@ -805,9 +805,9 @@ test "R11 ARRAY_FLAG_PACKED_REF (12): 8-byte ref array minor/major GC relocation
 
     try std.testing.expectEqual(array_ops.ARRAY_FLAG_PACKED_REF, pin[0].ptr.?.aux_u64);
     try std.testing.expectEqual(@as(usize, 0), pin[0].ptr.?.scalars.len);
-    try std.testing.expectEqual(@as(usize, 10), pin[0].ptr.?.edges.len);
+    try std.testing.expectEqual(@as(usize, 4), pin[0].ptr.?.edges.len);
 
-    // Push 25 elements (CompactObj16 instances + nulls), exercising inline cap=10 and resizePayload growth
+    // Push 25 elements (CompactObj16 instances + nulls), exercising inline cap=4 and resizePayload growth
     var i: u32 = 0;
     while (i < 25) : (i += 1) {
         if (i % 4 == 3) {

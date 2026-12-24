@@ -3130,3 +3130,149 @@ test "Track C Array fast paths: packed i32, packed ref, promotion to boxed, borr
     try std.testing.expectEqual(@as(?*gc.GcObject, null), slots[2].ptr.?.edges[0]);
     try std.testing.expectEqual(@as(i32, 7), (try arr_ops.arrayGet(slots[2].ptr.?, 0)).asI32());
 }
+
+test "Track C Wave 1b: CompactObj8 id29 overflow ext_c8_ids in Map/Set & C-ABI across Moving-GC and major sweep" {
+    const alloc = std.testing.allocator;
+    const schema = "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    const eng = try TsfgEngine.create(alloc, 4 * 1024 * 1024, 4096, 1, schema);
+    defer eng.destroy();
+    const h: ?*anyopaque = eng;
+    const col = core_rt.collection_ops;
+
+    // Force id29 overflow so every newly keyed CompactObj8 routes through `ext_c8_ids`
+    eng.rt.gc.next_c8_id = gc.CompactObj8.EXT_ID29_SENTINEL;
+
+    const m0 = try col.allocMap(eng.rt);
+    const s0 = try col.allocSet(eng.rt);
+    const o1 = try eng.rt.gc.allocCompact8(7, false, 1, 0);
+    const o2 = try eng.rt.gc.allocCompact8(7, false, 1, 0);
+    const o3 = try eng.rt.gc.allocCompact8(7, false, 1, 0);
+    const o_miss = try eng.rt.gc.allocCompact8(7, false, 1, 0);
+    o1.getScalars()[0] = 1;
+    o2.getScalars()[0] = 2;
+    o3.getScalars()[0] = 3;
+
+    var slots = [_]gc.RootSlot{
+        .{ .kind = .live_ref, .ptr = m0 },
+        .{ .kind = .live_ref, .ptr = s0 },
+        .{ .kind = .live_ref, .ptr = o1 },
+        .{ .kind = .live_ref, .ptr = o2 },
+        .{ .kind = .live_ref, .ptr = o3 },
+        .{ .kind = .live_ref, .ptr = o_miss },
+    };
+    var rf = gc.RootFrame{ .slots = &slots };
+    eng.rt.gc.pushRootFrame(&rf);
+    defer eng.rt.gc.popRootFrame(&rf);
+
+    try col.mapSetRef(eng.rt, &slots[0].ptr, core_rt.TAG_REF, slots[2].ptr, TsfgVal.fromI32(10));
+    try col.mapSetRef(eng.rt, &slots[0].ptr, core_rt.TAG_REF, slots[3].ptr, TsfgVal.fromI32(20));
+    try col.mapSetRef(eng.rt, &slots[0].ptr, core_rt.TAG_REF, slots[4].ptr, TsfgVal.fromI32(30));
+    try col.setAddRef(eng.rt, &slots[1].ptr, core_rt.TAG_REF, slots[2].ptr);
+    try col.setAddRef(eng.rt, &slots[1].ptr, core_rt.TAG_REF, slots[3].ptr);
+    try col.setAddRef(eng.rt, &slots[1].ptr, core_rt.TAG_REF, slots[4].ptr);
+
+    try std.testing.expectEqual(@as(u32, 3), col.mapSize(slots[0].ptr.?));
+    try std.testing.expectEqual(@as(u32, 3), col.setSize(slots[1].ptr.?));
+    const id1 = eng.rt.gc.getExistingStableId(slots[2].ptr.?);
+    const id2 = eng.rt.gc.getExistingStableId(slots[3].ptr.?);
+    const id3 = eng.rt.gc.getExistingStableId(slots[4].ptr.?);
+    try std.testing.expect(id1 != 0 and id2 != 0 and id3 != 0);
+    try std.testing.expect(id1 != id2 and id2 != id3 and id1 != id3);
+
+    // Relocate across minor GC and promote to old gen
+    try eng.rt.gc.collectMinor();
+    try eng.rt.gc.collectMinor();
+    try std.testing.expectEqual(id1, eng.rt.gc.getExistingStableId(slots[2].ptr.?));
+    try std.testing.expectEqual(id2, eng.rt.gc.getExistingStableId(slots[3].ptr.?));
+    try std.testing.expectEqual(id3, eng.rt.gc.getExistingStableId(slots[4].ptr.?));
+
+    // Verify `*Gc` & C-ABI lookups distinguish all 3 overflowed objects and miss unassigned key
+    try std.testing.expectEqual(@as(i32, 10), (try col.mapGetRefGc(&eng.rt.gc, slots[0].ptr.?, core_rt.TAG_REF, slots[2].ptr)).asI32());
+    try std.testing.expectEqual(@as(i32, 20), (try col.mapGetRefGc(&eng.rt.gc, slots[0].ptr.?, core_rt.TAG_REF, slots[3].ptr)).asI32());
+    try std.testing.expectEqual(@as(i32, 30), (try col.mapGetRefGc(&eng.rt.gc, slots[0].ptr.?, core_rt.TAG_REF, slots[4].ptr)).asI32());
+    try std.testing.expect(!try col.mapHasRefGc(&eng.rt.gc, slots[0].ptr.?, core_rt.TAG_REF, slots[5].ptr));
+    try std.testing.expectEqual(@as(i32, 20), rt.tsfg_rt_map_get_ref(h, slots[0].ptr, core_rt.TAG_REF, slots[3].ptr).asI32());
+    try std.testing.expectEqual(@as(i32, 1), rt.tsfg_rt_set_has_ref(h, slots[1].ptr, core_rt.TAG_REF, slots[4].ptr));
+    try std.testing.expectEqual(@as(i32, 0), rt.tsfg_rt_set_has_ref(h, slots[1].ptr, core_rt.TAG_REF, slots[5].ptr));
+    try std.testing.expect(try col.mapDelete(eng.rt, slots[0].ptr.?, TsfgVal.fromManaged(core_rt.TAG_REF, slots[3].ptr.?)));
+    try std.testing.expect(try col.setDelete(eng.rt, slots[1].ptr.?, TsfgVal.fromManaged(core_rt.TAG_REF, slots[3].ptr.?)));
+    try std.testing.expect(!try col.mapHasRefGc(&eng.rt.gc, slots[0].ptr.?, core_rt.TAG_REF, slots[3].ptr));
+    try std.testing.expect(try col.mapHasRefGc(&eng.rt.gc, slots[0].ptr.?, core_rt.TAG_REF, slots[2].ptr));
+    try std.testing.expect(try col.mapHasRefGc(&eng.rt.gc, slots[0].ptr.?, core_rt.TAG_REF, slots[4].ptr));
+    try eng.rt.gc.collectMajorFull();
+    try std.testing.expectEqual(@as(i32, 30), (try col.mapGetRefGc(&eng.rt.gc, slots[0].ptr.?, core_rt.TAG_REF, slots[4].ptr)).asI32());
+}
+
+test "Track C Wave 2: 32B/16B SIMD + SWAR string scans, zero-copy slice views, lazy hash, and Map/Set string fast paths" {
+    const alloc = std.testing.allocator;
+    const rt_inst = try core_rt.R06Runtime.create(alloc, 4 * 1024 * 1024, 4096);
+    defer rt_inst.destroy();
+    const sops = core_rt.string_ops;
+    const col = core_rt.collection_ops;
+
+    // 1. 32B/16B SIMD + 8B SWAR scanners across sizes >32, 16..31, 8..15, <8
+    const ws_buf = "                                    \t\r\n  {key}";
+    const sv_ws = try TsfgStringView.fromStrictUtf8(ws_buf);
+    try std.testing.expectEqual(@as(usize, 41), sv_ws.skipJsonWhitespaceSimd(0));
+    try std.testing.expectEqual(@as(usize, 41), sv_ws.skipJsonWhitespaceSimd(36));
+
+    const plain_buf = "abcdefghijklmnopqrstuvwxyz0123456789_ABCDEFGHIJKLMNO\"escaped\\end";
+    const sv_p = try TsfgStringView.fromStrictUtf8(plain_buf);
+    try std.testing.expectEqual(@as(usize, 52), sv_p.scanJsonPlainEndSimd16(0));
+    try std.testing.expectEqual(@as(usize, 52), sv_p.scanJsonPlainEndSimd16(37)); // 15-byte 8B SWAR + scalar path
+    try std.testing.expectEqual(@as(usize, 60), sv_p.scanJsonPlainEndSimd16(53)); // 7-byte tail to backslash
+    try std.testing.expectEqual(@as(usize, 52), TsfgStringView.findByteSimd(plain_buf, 0, '"'));
+    try std.testing.expectEqual(@as(usize, 41), TsfgStringView.findSubstrSimd(plain_buf, "EFGH", 0).?);
+    try std.testing.expect(TsfgStringView.findSubstrSimd(plain_buf, "MISSING", 0) == null);
+
+    // 2. Lazy hash + empty-operand zero-alloc concat + zero-copy stringSliceView + old-gen zero-copy heap slice
+    var s_empty: ?*gc.GcObject = try sops.allocStringUtf8(rt_inst, "");
+    var s_long: ?*gc.GcObject = try sops.allocStringUtf8(rt_inst, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_tail_segment_0123456789");
+    try std.testing.expectEqual(@as(u64, 0), s_long.?.aux_u64); // lazy hash stays 0 until hashed!
+    try std.testing.expectEqual(s_long.?, try sops.stringConcat(rt_inst, &s_empty, &s_long));
+    try std.testing.expectEqual(s_long.?, try sops.stringConcat(rt_inst, &s_long, &s_empty));
+
+    const view = try sops.stringSliceView(s_long.?, 10, 36);
+    try std.testing.expectEqualStrings("abcdefghijklmnopqrstuvwxyz", view.slice());
+    try std.testing.expectEqual(@intFromPtr(s_long.?.bytes.ptr + 10), @intFromPtr(view.ptr));
+
+    // Promote s_long to old gen -> slice >= 64B with <=4x retention creates zero-copy edge-backed slice!
+    var slots = [_]gc.RootSlot{
+        .{ .kind = .live_ref, .ptr = s_long },
+        .{ .kind = .nullable_ref, .ptr = null },
+        .{ .kind = .nullable_ref, .ptr = null },
+        .{ .kind = .nullable_ref, .ptr = null },
+    };
+    var rf = gc.RootFrame{ .slots = &slots };
+    rt_inst.gc.pushRootFrame(&rf);
+    defer rt_inst.gc.popRootFrame(&rf);
+    try rt_inst.gc.collectMinor();
+    try rt_inst.gc.collectMinor();
+    try std.testing.expectEqual(gc.Generation.old, slots[0].ptr.?.getGeneration());
+
+    const zslice = try sops.stringSlice(rt_inst, &slots[0].ptr, 10, 82);
+    slots[1].ptr = zslice;
+    try std.testing.expectEqual(@as(usize, 1), zslice.edges.len);
+    try std.testing.expectEqual(slots[0].ptr.?, zslice.edges[0].?);
+    try std.testing.expectEqual(@intFromPtr(slots[0].ptr.?.bytes.ptr + 10), @intFromPtr(zslice.bytes.ptr));
+    try rt_inst.gc.collectMinor();
+    try std.testing.expectEqualStrings(slots[0].ptr.?.bytes[10..82], slots[1].ptr.?.bytes);
+    try std.testing.expectEqual(@as(u32, 41), try sops.stringSkipJsonWhitespace(try sops.allocStringUtf8(rt_inst, ws_buf), 0));
+    try std.testing.expectEqual(@as(u32, 52), try sops.stringScanJsonPlainEnd(try sops.allocStringUtf8(rt_inst, plain_buf), 0));
+
+    // 3. Dedicated Map<string, i32> / Set<string> fast paths with 32B equality, collisions & tombstones
+    slots[2].ptr = try col.allocMap(rt_inst);
+    slots[3].ptr = try col.allocSet(rt_inst);
+    const k_a = try sops.allocStringUtf8(rt_inst, "feature_collection_key_alpha_0123456789");
+    const k_a2 = try sops.allocStringUtf8(rt_inst, "feature_collection_key_alpha_0123456789");
+    const k_b = try sops.allocStringUtf8(rt_inst, "feature_collection_key_bravo_0123456789");
+    try col.mapSet(rt_inst, &slots[2].ptr, TsfgVal.fromManaged(core_rt.TAG_STRING, k_a), TsfgVal.fromI32(11));
+    try col.mapSet(rt_inst, &slots[2].ptr, TsfgVal.fromManaged(core_rt.TAG_STRING, k_b), TsfgVal.fromI32(22));
+    try col.setAdd(rt_inst, &slots[3].ptr, TsfgVal.fromManaged(core_rt.TAG_STRING, k_a));
+    try std.testing.expectEqual(@as(i32, 11), (try col.mapGetGc(&rt_inst.gc, slots[2].ptr.?, TsfgVal.fromManaged(core_rt.TAG_STRING, k_a2))).asI32());
+    try std.testing.expect(try col.setHasGc(&rt_inst.gc, slots[3].ptr.?, TsfgVal.fromManaged(core_rt.TAG_STRING, k_a2)));
+    try std.testing.expect(try col.mapDelete(rt_inst, slots[2].ptr.?, TsfgVal.fromManaged(core_rt.TAG_STRING, k_a2)));
+    try std.testing.expect(try col.setDelete(rt_inst, slots[3].ptr.?, TsfgVal.fromManaged(core_rt.TAG_STRING, k_a2)));
+    try std.testing.expectEqual(@as(i32, 22), (try col.mapGetGc(&rt_inst.gc, slots[2].ptr.?, TsfgVal.fromManaged(core_rt.TAG_STRING, k_b))).asI32());
+    try std.testing.expect(!try col.setHasGc(&rt_inst.gc, slots[3].ptr.?, TsfgVal.fromManaged(core_rt.TAG_STRING, k_a)));
+}
