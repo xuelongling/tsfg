@@ -6,8 +6,9 @@
 - **Checked-`toF32` hotfix**: `bcfa66de342c49f98001cf23ffcb802b0593e530` (pushed to `origin/dev`)
 - **Wave 1 merged HEAD (Tracks A + C + B)**: `1c2a7be8e5dc469f9d54c7913375c153750a6b7e` (pushed to `origin/dev`)
 - **Wave 1a merged HEAD (Track D Win64 Tier-6 unlock)**: `c10f96b65546d36a143644930bd8e238613816b5` (`1,187/1,187` Zig tests, `.windows` comptime assertions active)
-- **Wave 2a merged HEAD (Track B + Track A passes)**: `c536b1d550126a5cdba243a1913f0e17a9f27aef`
-- **Current status**: Wave 1 + 1a + 2a (A/B/C/D) merged on `dev`. Combined 22/22 CPU-0 benchmark + 20/20 `--assert-opt-goals` running next. Track C advancing Wave 1b+2 (`ext_c8_ids`, SIMD string scan, `min_cap=4`).
+- **Wave 2a merged HEAD (Track B + Track A passes)**: `c536b1d550126a5cdba243a1913f0e17a9f27aef` (docs `0842551f`)
+- **Wave 1b+2 merged HEAD (Track C)**: `39f521c1c385a13f9b4529837cf364d6c04312dd` (`1,199/1,199` Zig tests, 0 leaks, pushed to `origin/dev`)
+- **Current status**: Wave 2a (`0842551f`) lowered overall Best to **`1.291 ms` (`1.43x` vs live C++)**, AWFY Macro **`2.103 ms` (`1.62x`)**, `deltablue` `0.337 -> 0.303 ms`, `richards` `1.767 -> 1.537 ms`. Tracks A/B/C/D advancing Wave 2b!
 
 ## Commit & Gate Log
 
@@ -16,7 +17,8 @@
 | Baseline (Win64 pre-Wave-1a) | `bcfa66de` | `f864b3fd` + `aot-cast-arith.cpp:366-367` fix | `1,161/1,161` | `479 / 45` | `10.502` | `0.914` | `11.49x` | 22/22 MLIR verify pass; `mandelbrot` fastmath checksum `-1` and 5/22 `Idio <= Orig` fail prior to Wave 1a |
 | Wave 1 (A+C+B) | `1c2a7be8` | `1ee6aed9` + `18950591` + `1d05d215` | `1,187/1,187` | pending Wave 1a | pending Wave 1a | pending Wave 1a | pending Wave 1a | Redlines 1-4 PASS; pushed to `origin/dev` |
 | Round 16a (Wave 1a Win64 Tier-6) | `c10f96b6` (`f49e521b`) | Win64 Tier-6 unlock + `dirC8`/`probe.vchk`/`fp-contract=off` | `1,187/1,187` | `1 / 45` | `1.295` | `0.884` | `1.47x` | `22/22` `Idio <= Orig (+10%)` PASS; `20/20` `--assert-opt-goals` PASS; CLBG beats C++ (`0.96x`); `mandelbrot` checksum `191` restored |
-| Wave 2a (B+A) | `c536b1d5` | `9d447620` + `eea48441` | `1,187/1,187` | pending run | pending run | pending run | pending run | Subclass `CompactClassLayout`, byte-offset TBAA, value-box inlining, region mutators |
+| Wave 2a (B+A) | `0842551f` (`c536b1d5`) | `9d447620` + `eea48441` | `1,187/1,187` | `1 / 45` | `1.291` | `0.900` | `1.43x` | `22/22` `Idio <= Orig (+10%)` PASS; `20/20` `--assert-opt-goals` PASS; `FMA=0`; `deltablue` `0.303`, `richards` `1.537`, `cd` `0.464`, `json` `0.677` (`1.01x`) |
+| Wave 1b+2 (C) | `39f521c1` | `a3f172f6` (`ext_c8_ids`, SIMD strings, `min_cap=4`) | `1,199/1,199` | pending Wave 2b | pending Wave 2b | pending Wave 2b | pending Wave 2b | Redlines 1-4 PASS; pushed to `origin/dev` |
 
 ## Round 16a Category GeoMeans (`f49e521b`, Win64 Tier-6, CPU-0 Pinned)
 
