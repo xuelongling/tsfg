@@ -1449,8 +1449,15 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
       llvm::Function &caller = *callerPtr;
       if (countFnInstructions(caller) > kMaxCallerInsts) continue;
 
-      llvm::SmallVector<llvm::WeakTrackingVH, 16> candidateSites;
+      struct CandidateSite {
+        llvm::WeakTrackingVH vh;
+        bool inCallerLoop = false;
+      };
+      llvm::SmallVector<CandidateSite, 16> candidateSites;
+      const llvm::LoopInfo *preCallerLI =
+          isLtoProfile ? &fam.getResult<llvm::LoopAnalysis>(caller) : nullptr;
       for (auto &bb : caller) {
+        const bool bbInLoop = preCallerLI && preCallerLI->getLoopFor(&bb) != nullptr;
         for (auto &inst : bb) {
           auto *cb = llvm::dyn_cast<llvm::CallBase>(&inst);
           if (!cb || cb->isNoInline()) continue;
@@ -1461,16 +1468,16 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
             continue;
           }
           if (!targetFeaturesCompatible(caller, *callee)) continue;
-          candidateSites.push_back(llvm::WeakTrackingVH(cb));
+          candidateSites.push_back({llvm::WeakTrackingVH(cb), bbInLoop});
         }
       }
 
       bool callerChanged = false;
       unsigned inlinedInCaller = 0;
-      for (auto &vh : candidateSites) {
+      for (auto &site : candidateSites) {
         if (inlinedInCaller >= kMaxInlinesPerCallerRound) break;
         if (countFnInstructions(caller) > kMaxCallerInsts) break;
-        auto *cb = llvm::dyn_cast_or_null<llvm::CallBase>(static_cast<llvm::Value *>(vh));
+        auto *cb = llvm::dyn_cast_or_null<llvm::CallBase>(static_cast<llvm::Value *>(site.vh));
         if (!cb || cb->getFunction() != &caller) continue;
         llvm::Function *callee = cb->getCalledFunction();
         if (!callee || callee->isDeclaration() || callee == &caller) continue;
@@ -1488,25 +1495,22 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
         // Keep hot loop-bearing callees out of large non-loop setup callers under release-lto
         // so cold setup frames (e.g. createTask/alloc setup) don't swallow the hot loop before
         // its inner callees inline and blow L1i / caller frame budgets.
-        if (isLto && calleeInsts > 250 && callerAllocaBytes >= 1024u) {
+        if (isLto && calleeInsts > 250 && callerAllocaBytes >= 1024u && !site.inCallerLoop) {
           auto &calleeLI = fam.getResult<llvm::LoopAnalysis>(*callee);
           if (!calleeLI.empty()) {
-            auto &callerLI = fam.getResult<llvm::LoopAnalysis>(caller);
-            if (!callerLI.getLoopFor(cb->getParent())) {
-              bool calleeHasInternalCall = false;
-              for (auto &cbb : *callee) {
-                for (auto &ci : cbb) {
-                  if (auto *ccb = llvm::dyn_cast<llvm::CallBase>(&ci)) {
-                    if (auto *cce = ccb->getCalledFunction(); cce && !cce->isDeclaration()) {
-                      calleeHasInternalCall = true;
-                      break;
-                    }
+            bool calleeHasInternalCall = false;
+            for (auto &cbb : *callee) {
+              for (auto &ci : cbb) {
+                if (auto *ccb = llvm::dyn_cast<llvm::CallBase>(&ci)) {
+                  if (auto *cce = ccb->getCalledFunction(); cce && !cce->isDeclaration()) {
+                    calleeHasInternalCall = true;
+                    break;
                   }
                 }
-                if (calleeHasInternalCall) break;
               }
-              if (calleeHasInternalCall) continue;
+              if (calleeHasInternalCall) break;
             }
+            if (calleeHasInternalCall) continue;
           }
         }
         const uint64_t allocaCalleeCap = isLto ? 768u : 128u;
