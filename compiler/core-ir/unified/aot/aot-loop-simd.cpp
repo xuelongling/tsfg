@@ -84,6 +84,7 @@
 #include "llvm/Transforms/Utils/ValueMapper.h" 
 
 #include <algorithm>
+#include <optional>
 
 namespace tsfg::unified::aot {
 
@@ -250,13 +251,21 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
     bool bodyIsFalse = (br->getSuccessor(1) == bodyBB && br->getSuccessor(0) == exitBB);
     if (!bodyIsTrue && !bodyIsFalse) return false;
 
-    // Fold uniform loop PHIs (`phi(x, phi)` -> `x`) before checking for canonical single IV!
+    // Fold uniform loop PHIs (`phi(x, phi)` -> `x`, and `phi(K, select(c, phi, K))` -> `K`)
+    // before checking for canonical IV + optional integer reduction PHI!
     for (llvm::PHINode &phi : llvm::make_early_inc_range(bodyBB->phis())) {
       llvm::Value *uniformVal = nullptr;
       bool isUniform = true;
       for (unsigned k = 0; k < phi.getNumIncomingValues(); ++k) {
         llvm::Value *inV = phi.getIncomingValue(k);
         if (inV == &phi) continue;
+        if (auto *si = llvm::dyn_cast<llvm::SelectInst>(inV)) {
+          if (si->getTrueValue() == &phi && L->isLoopInvariant(si->getFalseValue())) {
+            inV = si->getFalseValue();
+          } else if (si->getFalseValue() == &phi && L->isLoopInvariant(si->getTrueValue())) {
+            inV = si->getTrueValue();
+          }
+        }
         if (!uniformVal) uniformVal = inV;
         else if (uniformVal != inV) { isUniform = false; break; }
       }
@@ -265,10 +274,149 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
         phi.eraseFromParent();
       }
     }
+    // Match canonical single IV + optional masked-u32/full-int `add-by-1 if cond` reduction PHI (`awfy-bounce`)!
+    struct IntCondAddRed {
+      llvm::PHINode *phi = nullptr;
+      llvm::Value *initVal = nullptr;
+      llvm::SelectInst *sel = nullptr;
+      llvm::Instruction *addInst = nullptr;
+      llvm::Instruction *truncIn = nullptr;
+      llvm::Instruction *zextOut = nullptr;
+      llvm::Instruction *andIn = nullptr;
+      llvm::Instruction *andOut = nullptr;
+      llvm::Value *cond = nullptr;
+      bool addOnTrue = false;
+      bool mask32 = false;
+    };
+    auto tryMatchCondAddRed = [&](llvm::PHINode *cand) -> std::optional<IntCondAddRed> {
+      if (!cand || (!cand->getType()->isIntegerTy(32) && !cand->getType()->isIntegerTy(64)) ||
+          cand->getNumIncomingValues() != 2) {
+        return std::nullopt;
+      }
+      llvm::Value *rInit = cand->getIncomingValueForBlock(preheader);
+      llvm::Value *rStep = cand->getIncomingValueForBlock(bodyBB);
+      if (!L->isLoopInvariant(rInit)) return std::nullopt;
+      auto *sel = llvm::dyn_cast<llvm::SelectInst>(rStep);
+      if (!sel || !sel->getCondition()->getType()->isIntegerTy(1)) return std::nullopt;
+      llvm::Value *nextV = nullptr;
+      bool addOnTrue = false;
+      if (sel->getTrueValue() == cand) { nextV = sel->getFalseValue(); addOnTrue = false; }
+      else if (sel->getFalseValue() == cand) { nextV = sel->getTrueValue(); addOnTrue = true; }
+      else return std::nullopt;
+      bool masked = cand->getType()->isIntegerTy(32);
+      llvm::Instruction *truncIn = nullptr;
+      llvm::Instruction *zextOut = nullptr;
+      llvm::Instruction *andOut = nullptr;
+      llvm::Value *addV = nextV;
+      if (auto *zo = llvm::dyn_cast<llvm::ZExtInst>(addV);
+          zo && cand->getType()->isIntegerTy(64) && zo->getSrcTy()->isIntegerTy(32)) {
+        zextOut = zo;
+        addV = zo->getOperand(0);
+        masked = true;
+      } else if (auto *ao = llvm::dyn_cast<llvm::BinaryOperator>(addV);
+                 ao && ao->getOpcode() == llvm::Instruction::And) {
+        auto *mc = llvm::dyn_cast<llvm::ConstantInt>(ao->getOperand(1));
+        if (mc && mc->getZExtValue() == 0xFFFFFFFFULL) {
+          andOut = ao;
+          addV = ao->getOperand(0);
+          masked = true;
+        } else return std::nullopt;
+      }
+      auto *addBo = llvm::dyn_cast<llvm::BinaryOperator>(addV);
+      if (!addBo || addBo->getOpcode() != llvm::Instruction::Add) return std::nullopt;
+      llvm::Value *lhsA = addBo->getOperand(0), *rhsA = addBo->getOperand(1);
+      llvm::ConstantInt *c1 = llvm::dyn_cast<llvm::ConstantInt>(rhsA);
+      llvm::Value *baseA = lhsA;
+      if (!c1) { c1 = llvm::dyn_cast<llvm::ConstantInt>(lhsA); baseA = rhsA; }
+      if (!c1 || !c1->isOne()) return std::nullopt;
+      llvm::Instruction *andIn = nullptr;
+      if (zextOut) {
+        auto *ti = llvm::dyn_cast<llvm::TruncInst>(baseA);
+        if (!ti || ti->getOperand(0) != cand || !ti->getDestTy()->isIntegerTy(32)) return std::nullopt;
+        truncIn = ti;
+      } else if (baseA != cand) {
+        auto *ai = llvm::dyn_cast<llvm::BinaryOperator>(baseA);
+        if (ai && ai->getOpcode() == llvm::Instruction::And && ai->getOperand(0) == cand) {
+          if (auto *mc = llvm::dyn_cast<llvm::ConstantInt>(ai->getOperand(1));
+              mc && mc->getZExtValue() == 0xFFFFFFFFULL) {
+            andIn = ai;
+            masked = true;
+          } else return std::nullopt;
+        } else return std::nullopt;
+      }
+      IntCondAddRed r;
+      r.phi = cand;
+      r.initVal = rInit;
+      r.sel = sel;
+      r.addInst = addBo;
+      r.truncIn = truncIn;
+      r.zextOut = zextOut;
+      r.andIn = andIn;
+      r.andOut = andOut;
+      r.cond = sel->getCondition();
+      r.addOnTrue = addOnTrue;
+      r.mask32 = masked;
+      return r;
+    };
+    llvm::SmallVector<llvm::PHINode *, 4> hdrPhis;
+    for (auto &phi : bodyBB->phis()) hdrPhis.push_back(&phi);
+    if (hdrPhis.empty() || hdrPhis.size() > 2) return false;
     llvm::PHINode *iv = nullptr;
-    for (auto &phi : bodyBB->phis()) {
-      if (iv) return false;
-      iv = &phi;
+    std::optional<IntCondAddRed> condRed;
+    if (hdrPhis.size() == 1) {
+      iv = hdrPhis[0];
+    } else {
+      if (auto r0 = tryMatchCondAddRed(hdrPhis[0])) { condRed = r0; iv = hdrPhis[1]; }
+      else if (auto r1 = tryMatchCondAddRed(hdrPhis[1])) { condRed = r1; iv = hdrPhis[0]; }
+      else return false;
+    }
+    if (condRed) {
+      auto userInExitPhi = [&](llvm::User *u) -> bool {
+        auto *ep = llvm::dyn_cast<llvm::PHINode>(u);
+        return ep && ep->getParent() == exitBB;
+      };
+      for (llvm::User *u : condRed->phi->users()) {
+        if (u != condRed->sel && u != condRed->addInst && u != condRed->andIn && u != condRed->truncIn) return false;
+      }
+      if (condRed->truncIn) {
+        for (llvm::User *u : condRed->truncIn->users()) {
+          if (u != condRed->addInst) return false;
+        }
+      }
+      if (condRed->andIn) {
+        for (llvm::User *u : condRed->andIn->users()) {
+          if (u != condRed->addInst) return false;
+        }
+      }
+      llvm::User *addExpectedUser = condRed->zextOut
+          ? static_cast<llvm::User *>(condRed->zextOut)
+          : (condRed->andOut ? static_cast<llvm::User *>(condRed->andOut)
+                             : static_cast<llvm::User *>(condRed->sel));
+      for (llvm::User *u : condRed->addInst->users()) {
+        if (u != addExpectedUser) return false;
+      }
+      if (condRed->zextOut) {
+        for (llvm::User *u : condRed->zextOut->users()) {
+          if (u != condRed->sel) return false;
+        }
+      }
+      if (condRed->andOut) {
+        for (llvm::User *u : condRed->andOut->users()) {
+          if (u != condRed->sel) return false;
+        }
+      }
+      for (llvm::User *u : condRed->sel->users()) {
+        if (u != condRed->phi && !userInExitPhi(u)) return false;
+      }
+    }
+    llvm::SmallPtrSet<llvm::Instruction *, 4> skipRedInsts;
+    if (condRed) {
+      skipRedInsts.insert(condRed->sel);
+      skipRedInsts.insert(condRed->addInst);
+      if (condRed->truncIn) skipRedInsts.insert(condRed->truncIn);
+      if (condRed->zextOut) skipRedInsts.insert(condRed->zextOut);
+      if (condRed->andIn) skipRedInsts.insert(condRed->andIn);
+      if (condRed->andOut) skipRedInsts.insert(condRed->andOut);
     }
     if (!iv || !iv->getType()->isIntegerTy() || iv->getNumIncomingValues() != 2) return false;
     llvm::Value *initVal = iv->getIncomingValueForBlock(preheader);
@@ -335,7 +483,8 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
     };
 
     for (auto &inst : *bodyBB) {
-      if (llvm::isa<llvm::PHINode>(&inst) || &inst == br || &inst == cmp || &inst == stepAdd) continue;
+      if (llvm::isa<llvm::PHINode>(&inst) || &inst == br || &inst == cmp || &inst == stepAdd ||
+          skipRedInsts.contains(&inst)) continue;
       if (inst.isVolatile() || inst.isAtomic()) return false;
       if (auto *ii = llvm::dyn_cast<llvm::IntrinsicInst>(&inst)) {
         auto iid = ii->getIntrinsicID();
@@ -539,9 +688,13 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
     }
 
     for (auto &inst : *bodyBB) {
+      const bool allowExitUse = condRed && (&inst == condRed->sel);
       for (llvm::User *u : inst.users()) {
         if (auto *ui = llvm::dyn_cast<llvm::Instruction>(u)) {
-          if (ui->getParent() != bodyBB) return false;
+          if (ui->getParent() != bodyBB) {
+            if (allowExitUse && llvm::isa<llvm::PHINode>(ui) && ui->getParent() == exitBB) continue;
+            return false;
+          }
         }
       }
     }
@@ -719,7 +872,10 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       }
     }
 
-    const bool useUnroll2 = (vf >= 4 && bodyInsts.size() <= 24);
+    if (condRed && !definedBefore.count(condRed->cond) && !L->isLoopInvariant(condRed->cond)) {
+      return false;
+    }
+    const bool useUnroll2 = (!condRed && vf >= 4 && bodyInsts.size() <= 24);
     const unsigned vf2 = vf * 2;
     const bool isPtr32 = F.getParent()->getDataLayout().getPointerSizeInBits(0) == 32;
 
@@ -775,6 +931,8 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       phB.CreateCondBr(hasVec, vecBody, scalarPh);
     }
 
+    llvm::Value *vecRedExitTotal = nullptr;
+    llvm::Value *vecRedNextFinal = nullptr;
     auto emitVecLoopStage = [&](llvm::BasicBlock *stageBody,
                                 llvm::BasicBlock *stagePre,
                                 llvm::Value *stageStartVal,
@@ -784,6 +942,16 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       llvm::IRBuilder<> vb(stageBody);
       auto *stageIv = vb.CreatePHI(ivTy, 2, "vec.iv");
       stageIv->addIncoming(stageStartVal, stagePre);
+      llvm::Type *redElemTy = condRed
+          ? (condRed->mask32 ? static_cast<llvm::Type *>(vb.getInt32Ty()) : condRed->phi->getType())
+          : nullptr;
+      llvm::FixedVectorType *redVecTy = condRed ? llvm::FixedVectorType::get(redElemTy, vf) : nullptr;
+      llvm::PHINode *vecRedPhi = nullptr;
+      llvm::Value *vecRedNext = nullptr;
+      if (condRed) {
+        vecRedPhi = vb.CreatePHI(redVecTy, 2, "vec.red");
+        vecRedPhi->addIncoming(llvm::ConstantAggregateZero::get(redVecTy), stagePre);
+      }
 
       auto makeVecGepIdx = [&](llvm::Value *v, bool isZExt) -> llvm::Value * {
         if (isPtr32) {
@@ -887,6 +1055,12 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
             }
           }
         }
+        if (condRed) {
+          llvm::Value *vc = getVecOp(condRed->cond);
+          if (!condRed->addOnTrue) vc = vb.CreateNot(vc, "vec.red.ncond");
+          llvm::Value *vinc = vb.CreateZExt(vc, redVecTy, "vec.red.inc");
+          vecRedNext = vb.CreateAdd(vecRedPhi, vinc, "vec.red.next");
+        }
       }
 
       llvm::BasicBlock *latchBB = stageBody;
@@ -936,6 +1110,10 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       }
 
       llvm::IRBuilder<> lb(latchBB);
+      if (condRed) {
+        vecRedPhi->addIncoming(vecRedNext, latchBB);
+        vecRedNextFinal = vecRedNext;
+      }
       llvm::Value *stageIvNext = lb.CreateAdd(stageIv, llvm::ConstantInt::get(ivTy, static_cast<uint64_t>(unrollFactor) * vf),
                                               "vec.iv.next", !isSignedCmp && !isNeCmp, isSignedCmp);
       stageIv->addIncoming(stageIvNext, latchBB);
@@ -966,6 +1144,22 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
     }
 
     llvm::IRBuilder<> veB(vecExit);
+    if (condRed && vecRedNextFinal) {
+      llvm::Value *hSum = veB.CreateAddReduce(vecRedNextFinal);
+      if (condRed->phi->getType()->isIntegerTy(64) && condRed->mask32) {
+        hSum = veB.CreateZExt(hSum, veB.getInt64Ty());
+      }
+      vecRedExitTotal = veB.CreateAdd(condRed->initVal, hSum, "vec.red.total");
+      if (condRed->phi->getType()->isIntegerTy(64) && condRed->mask32) {
+        llvm::Value *maskedTotal = veB.CreateAnd(vecRedExitTotal, veB.getInt64(0xFFFFFFFFULL), "vec.red.mask");
+        if (condRed->andOut) {
+          vecRedExitTotal = maskedTotal;
+        } else {
+          llvm::Value *anyInc = veB.CreateICmpNE(hSum, veB.getInt64(0), "vec.red.any");
+          vecRedExitTotal = veB.CreateSelect(anyInc, maskedTotal, condRed->initVal, "vec.red.sel");
+        }
+      }
+    }
     llvm::Value *hasTail =
         isNeCmp ? veB.CreateICmpNE(vecEnd, boundVal, "has.tail")
                 : (isSignedCmp ? veB.CreateICmpSLT(vecEnd, boundVal, "has.tail")
@@ -978,6 +1172,12 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
       scalarStart->addIncoming(initVal, vecPre);
     }
     scalarStart->addIncoming(vecEnd, vecExit);
+    llvm::PHINode *scalarRedStart = nullptr;
+    if (condRed) {
+      scalarRedStart = spB.CreatePHI(condRed->phi->getType(), 2, "scalar.red.start");
+      scalarRedStart->addIncoming(condRed->initVal, vecPre);
+      scalarRedStart->addIncoming(vecRedExitTotal, vecExit);
+    }
     spB.CreateBr(bodyBB);
 
     for (unsigned k = 0; k < iv->getNumIncomingValues(); ++k) {
@@ -986,10 +1186,23 @@ struct TsfgStrictLoopVectorizePass : public llvm::PassInfoMixin<TsfgStrictLoopVe
         iv->setIncomingValue(k, scalarStart);
       }
     }
+    if (condRed) {
+      for (unsigned k = 0; k < condRed->phi->getNumIncomingValues(); ++k) {
+        if (condRed->phi->getIncomingBlock(k) == preheader) {
+          condRed->phi->setIncomingBlock(k, scalarPh);
+          condRed->phi->setIncomingValue(k, scalarRedStart);
+        }
+      }
+    }
     for (auto &exitPhi : exitBB->phis()) {
       int idx = exitPhi.getBasicBlockIndex(bodyBB);
       if (idx >= 0) {
-        exitPhi.addIncoming(exitPhi.getIncomingValue(static_cast<unsigned>(idx)), vecExit);
+        llvm::Value *origEv = exitPhi.getIncomingValue(static_cast<unsigned>(idx));
+        if (condRed && origEv == condRed->sel) {
+          exitPhi.addIncoming(vecRedExitTotal, vecExit);
+        } else {
+          exitPhi.addIncoming(origEv, vecExit);
+        }
       }
     }
 
@@ -8467,6 +8680,17 @@ bool computeBoundedFuelCostMax(const llvm::Value *V, uint64_t &maxOut, unsigned 
       return true;
     }
   }
+  if (const auto *ze = llvm::dyn_cast<llvm::ZExtInst>(V)) {
+    if (ze->getSrcTy()->isIntegerTy(1)) {
+      maxOut = 1;
+      return true;
+    }
+    if (ze->getSrcTy()->getIntegerBitWidth() <= 30) {
+      maxOut = (1ULL << ze->getSrcTy()->getIntegerBitWidth()) - 1ULL;
+      return true;
+    }
+    return false;
+  }
   if (const auto *pn = llvm::dyn_cast<llvm::PHINode>(V)) {
     if (pn->getNumIncomingValues() == 0 || depth > 5) return false;
     uint64_t mx = 0;
@@ -9355,7 +9579,8 @@ bool analyzeCountedLoopForBulkFuel(const llvm::Loop *L,
                                    llvm::BasicBlock *ExitB,
                                    const llvm::DominatorTree &DT,
                                    const llvm::DataLayout &DL,
-                                   CountedBulkTripPlan &planOut) {
+                                   CountedBulkTripPlan &planOut,
+                                   llvm::BasicBlock *fuelBB = nullptr) {
   // Require single latch backedge into `Hdr`, single exit edge (`bodyStartB -> ExitB`),
   // and pure non-storing `bodyStartB`.
   llvm::BasicBlock *latchB = nullptr;
@@ -9398,7 +9623,7 @@ bool analyzeCountedLoopForBulkFuel(const llvm::Loop *L,
 
   llvm::SmallVector<llvm::BasicBlock *, 8> inLoopTrapCheckBlocks;
   for (llvm::BasicBlock *BB : L->blocks()) {
-    if (BB == Hdr) continue;
+    if (BB == Hdr || BB == fuelBB) continue;
     for (llvm::BasicBlock *succ : llvm::successors(BB)) {
       if (!L->contains(succ)) {
         if (BB == bodyStartB && succ == ExitB) continue;
@@ -9682,24 +9907,105 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
     llvm::CallInst *fuelCall = nullptr;
     llvm::ICmpInst *fuelCmp = nullptr;
     llvm::BranchInst *fuelBr = nullptr;
-    llvm::ConstantInt *costCI = nullptr;
+    llvm::Value *costVal = nullptr;
+    uint64_t costMax = 0;
     llvm::BasicBlock *origFuelTrapB = nullptr;
     llvm::BasicBlock *bodyStartB = nullptr;
-    if (!matchTrailingFuelStepBranch(*Hdr, fuelCall, fuelCmp, fuelBr, costCI, origFuelTrapB, bodyStartB)) {
-      continue;
+    llvm::BasicBlock *fuelBB = Hdr;
+    if (!matchTrailingFuelStepBranchAnyCost(*fuelBB, fuelCall, fuelCmp, fuelBr, costVal, costMax, origFuelTrapB, bodyStartB)) {
+      // After `coalesceCrossBranchFuelStepsOnce`, `Hdr` can be a pure PHI block with an unconditional
+      // branch to `%S` containing `fuel.asym.cost` + `tsfg_rt_fuel_step` -> `bodyStartB` (`clbg-spectral-norm`).
+      auto *hBr = llvm::dyn_cast<llvm::BranchInst>(Hdr->getTerminator());
+      if (!hBr || hBr->isConditional() || !L->contains(hBr->getSuccessor(0))) continue;
+      llvm::BasicBlock *S = hBr->getSuccessor(0);
+      if (S == Hdr || S->getSinglePredecessor() != Hdr || !S->phis().empty()) continue;
+      bool hdrPure = true;
+      for (auto &I : *Hdr) {
+        if (&I == hBr || llvm::isa<llvm::PHINode>(&I)) continue;
+        if (!isPureFuelRegionInst(I, DL, true)) { hdrPure = false; break; }
+      }
+      if (!hdrPure) continue;
+      if (!matchTrailingFuelStepBranchAnyCost(*S, fuelCall, fuelCmp, fuelBr, costVal, costMax, origFuelTrapB, bodyStartB)) {
+        continue;
+      }
+      fuelBB = S;
     }
-    if (L->contains(origFuelTrapB) || !L->contains(bodyStartB) || bodyStartB == Hdr) continue;
+    if (L->contains(origFuelTrapB) || !L->contains(bodyStartB) || bodyStartB == Hdr || bodyStartB == fuelBB) continue;
     size_t loopInsts = 0;
     for (const llvm::BasicBlock *LBB : L->blocks()) loopInsts += LBB->size();
     if (loopInsts > 260) continue;
 
-    uint64_t stepCost = costCI->getZExtValue();
-    if (stepCost == 0 || stepCost > 0x7FFFFFFFULL) continue;
+    bool isHdrCostPhi = false;
+    bool isCondCost = false;
+    llvm::ICmpInst *condCostCmp = nullptr;
+    uint64_t stepCost = 0;
+    uint64_t stepCostEntry = 0;
+    uint64_t stepCostBack = 0;
+    llvm::PHINode *hdrCostPhi = nullptr;
+    if (auto *costCI = llvm::dyn_cast<llvm::ConstantInt>(costVal)) {
+      stepCost = stepCostEntry = stepCostBack = costCI->getZExtValue();
+      if (stepCost == 0 || stepCost > 0x7FFFFFFFULL) continue;
+    } else if (auto *cpn = llvm::dyn_cast<llvm::PHINode>(costVal); cpn && cpn->getParent() == Hdr) {
+      isHdrCostPhi = true;
+      hdrCostPhi = cpn;
+    } else if (auto *csi = llvm::dyn_cast<llvm::SelectInst>(costVal); csi && csi->getParent() == fuelBB) {
+      auto *cc = llvm::dyn_cast<llvm::ICmpInst>(csi->getCondition());
+      auto *cT = llvm::dyn_cast<llvm::ConstantInt>(csi->getTrueValue());
+      auto *cF = llvm::dyn_cast<llvm::ConstantInt>(csi->getFalseValue());
+      if (!cc || !cT || !cF || cT->isZero() || cF->isZero() || cT->isNegative() || cF->isNegative() ||
+          cT->getZExtValue() > 0x3FFFFFFFULL || cF->getZExtValue() > 0x3FFFFFFFULL) {
+        continue;
+      }
+      isCondCost = true;
+      condCostCmp = cc;
+      stepCostBack = cT->getZExtValue();
+      stepCostEntry = cF->getZExtValue();
+      stepCost = std::max(stepCostEntry, stepCostBack);
+    } else if (auto *cbo = llvm::dyn_cast<llvm::BinaryOperator>(costVal);
+               cbo && cbo->getParent() == fuelBB && cbo->getOpcode() == llvm::Instruction::Add) {
+      llvm::Value *opA = cbo->getOperand(0), *opB = cbo->getOperand(1);
+      auto *cBase = llvm::dyn_cast<llvm::ConstantInt>(opB);
+      llvm::Value *extV = opA;
+      if (!cBase) { cBase = llvm::dyn_cast<llvm::ConstantInt>(opA); extV = opB; }
+      if (!cBase || cBase->isZero() || cBase->isNegative() || cBase->getZExtValue() >= 0x3FFFFFFFULL) {
+        continue;
+      }
+      uint64_t baseC = cBase->getZExtValue();
+      if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(extV)) {
+        auto *cc = llvm::dyn_cast<llvm::ICmpInst>(ze->getOperand(0));
+        if (!cc || !ze->getSrcTy()->isIntegerTy(1)) continue;
+        isCondCost = true;
+        condCostCmp = cc;
+        stepCostEntry = baseC;
+        stepCostBack = baseC + 1;
+        stepCost = stepCostBack;
+      } else if (auto *si = llvm::dyn_cast<llvm::SelectInst>(extV)) {
+        auto *cc = llvm::dyn_cast<llvm::ICmpInst>(si->getCondition());
+        auto *cT = llvm::dyn_cast<llvm::ConstantInt>(si->getTrueValue());
+        auto *cF = llvm::dyn_cast<llvm::ConstantInt>(si->getFalseValue());
+        if (!cc || !cT || !cF || cT->isNegative() || cF->isNegative() ||
+            cT->getZExtValue() > 0x3FFFFFFFULL || cF->getZExtValue() > 0x3FFFFFFFULL) {
+          continue;
+        }
+        uint64_t bC = baseC + cT->getZExtValue();
+        uint64_t eC = baseC + cF->getZExtValue();
+        if (bC == 0 || eC == 0 || bC > 0x3FFFFFFFULL || eC > 0x3FFFFFFFULL) continue;
+        isCondCost = true;
+        condCostCmp = cc;
+        stepCostBack = bC;
+        stepCostEntry = eC;
+        stepCost = std::max(stepCostEntry, stepCostBack);
+      } else {
+        continue;
+      }
+    } else {
+      continue;
+    }
     llvm::Value *eng = fuelCall->getArgOperand(0);
     if (!llvm::isa<llvm::Argument>(eng)) continue;
 
     bool pureHdrPrefix = true;
-    for (auto &I : *Hdr) {
+    for (auto &I : *fuelBB) {
       if (&I == fuelCall) break;
       if (llvm::isa<llvm::PHINode>(&I)) continue;
       if (!isPureFuelRegionInst(I, DL, true)) { pureHdrPrefix = false; break; }
@@ -9719,6 +10025,27 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
       }
     }
     if (!predsOk || outPreds.empty() || !hasLatch) continue;
+    if (isHdrCostPhi) {
+      bool okEntry = false, okBack = false;
+      for (unsigned k = 0; k < hdrCostPhi->getNumIncomingValues(); ++k) {
+        llvm::BasicBlock *ib = hdrCostPhi->getIncomingBlock(k);
+        auto *ci = llvm::dyn_cast<llvm::ConstantInt>(hdrCostPhi->getIncomingValue(k));
+        if (!ci || ci->isZero() || ci->isNegative() || ci->getZExtValue() > 0x3FFFFFFFULL) {
+          okEntry = okBack = false;
+          break;
+        }
+        uint64_t cv = ci->getZExtValue();
+        if (L->contains(ib)) {
+          if (!okBack) { stepCostBack = cv; okBack = true; }
+          else if (stepCostBack != cv) { okBack = false; break; }
+        } else {
+          if (!okEntry) { stepCostEntry = cv; okEntry = true; }
+          else if (stepCostEntry != cv) { okEntry = false; break; }
+        }
+      }
+      if (!okEntry || !okBack) continue;
+      stepCost = std::max(stepCostEntry, stepCostBack);
+    }
 
     bool loopBodyOk = true;
     bool hasInLoopTrapExit = false;
@@ -9777,13 +10104,97 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
       }
     }
     CountedBulkTripPlan bulkPlan;
-    const bool canBulkMultiVersion =
+    bool canBulkMultiVersion =
         !hasInLoopTrapExit && (headerExitB != nullptr) && (loopInsts <= 180) &&
-        analyzeCountedLoopForBulkFuel(L, Hdr, bodyStartB, headerExitB, DT, DL, bulkPlan);
+        analyzeCountedLoopForBulkFuel(L, Hdr, bodyStartB, headerExitB, DT, DL, bulkPlan, fuelBB);
+    bool condCostNeedsNonNegBnd = false;
+    bool condCostNeedsSignedLe = false;
+    if (canBulkMultiVersion && isCondCost) {
+      auto stripIntCast = [](llvm::Value *v) -> llvm::Value * {
+        while (true) {
+          if (auto *se = llvm::dyn_cast<llvm::SExtInst>(v)) v = se->getOperand(0);
+          else if (auto *ze = llvm::dyn_cast<llvm::ZExtInst>(v)) v = ze->getOperand(0);
+          else if (auto *tr = llvm::dyn_cast<llvm::TruncInst>(v)) v = tr->getOperand(0);
+          else break;
+        }
+        return v;
+      };
+      llvm::Value *ivBase = stripIntCast(bulkPlan.iv);
+      llvm::Value *bndBase = stripIntCast(bulkPlan.boundVal);
+      auto *lhsC = condCostCmp->getOperand(0);
+      auto *rhsC = condCostCmp->getOperand(1);
+      auto predC = condCostCmp->getPredicate();
+      auto sameConstOrVal = [&](llvm::Value *a, llvm::Value *bVal) -> bool {
+        if (a == bVal) return true;
+        auto *ca = llvm::dyn_cast<llvm::ConstantInt>(a);
+        auto *cb = llvm::dyn_cast<llvm::ConstantInt>(bVal);
+        if (ca && cb) return ca->getSExtValue() == cb->getSExtValue();
+        auto *sea = llvm::dyn_cast<llvm::SExtInst>(a);
+        auto *seb = llvm::dyn_cast<llvm::SExtInst>(bVal);
+        if (sea && seb && sea->getOperand(0) == seb->getOperand(0)) return true;
+        auto *zea = llvm::dyn_cast<llvm::ZExtInst>(a);
+        auto *zeb = llvm::dyn_cast<llvm::ZExtInst>(bVal);
+        if (zea && zeb && zea->getOperand(0) == zeb->getOperand(0)) return true;
+        return false;
+      };
+      bool swapped = false;
+      bool opsMatch = false;
+      if (sameConstOrVal(lhsC, ivBase) && sameConstOrVal(rhsC, bndBase)) {
+        opsMatch = true;
+      } else if (sameConstOrVal(rhsC, ivBase) && sameConstOrVal(lhsC, bndBase)) {
+        opsMatch = true;
+        swapped = true;
+      }
+      const auto *bsBrCond = llvm::dyn_cast<llvm::BranchInst>(bodyStartB->getTerminator());
+      if (bsBrCond && bsBrCond->isConditional() && condCostCmp == bsBrCond->getCondition()) {
+        const bool contOnTrue = L->contains(bsBrCond->getSuccessor(0)) && (bsBrCond->getSuccessor(1) == headerExitB);
+        if (!contOnTrue) std::swap(stepCostBack, stepCostEntry);
+      } else if (!opsMatch) {
+        canBulkMultiVersion = false;
+      } else {
+        if (swapped) predC = llvm::ICmpInst::getSwappedPredicate(predC);
+        const auto invPredC = llvm::ICmpInst::getInversePredicate(predC);
+        const bool sameAsCont = (predC == bulkPlan.contPred);
+        const bool invOfCont = (invPredC == bulkPlan.contPred);
+        const bool sltMatchesNe =
+            (bulkPlan.stepDir == +1 && bulkPlan.strideVal == nullptr &&
+             bulkPlan.contPred == llvm::ICmpInst::ICMP_NE &&
+             (predC == llvm::ICmpInst::ICMP_SLT || predC == llvm::ICmpInst::ICMP_ULT));
+        const bool sgeMatchesNe =
+            (bulkPlan.stepDir == +1 && bulkPlan.strideVal == nullptr &&
+             bulkPlan.contPred == llvm::ICmpInst::ICMP_NE &&
+             (invPredC == llvm::ICmpInst::ICMP_SLT || invPredC == llvm::ICmpInst::ICMP_ULT));
+        if (sameAsCont) {
+          // True on all `tripCount` body iterations, false on the final exiting check.
+        } else if (invOfCont) {
+          std::swap(stepCostBack, stepCostEntry);
+        } else if (sltMatchesNe) {
+          if (predC == llvm::ICmpInst::ICMP_SLT) condCostNeedsSignedLe = true;
+          else condCostNeedsNonNegBnd = true;
+        } else if (sgeMatchesNe) {
+          std::swap(stepCostBack, stepCostEntry);
+          if (invPredC == llvm::ICmpInst::ICMP_SLT) condCostNeedsSignedLe = true;
+          else condCostNeedsNonNegBnd = true;
+        } else {
+          canBulkMultiVersion = false;
+        }
+        // Reject when `condCostCmp` widens/narrows mismatched bitwidths without matching signedness.
+        if (canBulkMultiVersion && condCostCmp->getOperand(0)->getType()->getIntegerBitWidth() !=
+                                       bulkPlan.boundVal->getType()->getIntegerBitWidth()) {
+          if (condCostCmp->getOperand(0)->getType()->getIntegerBitWidth() <
+              bulkPlan.boundVal->getType()->getIntegerBitWidth()) {
+            canBulkMultiVersion = false;
+          }
+        }
+      }
+    }
 
-    // If NOT bulk multi-versionable, keep R9's skip on tiny constant-trip loops (`<= 16`) where `remPhi` + `exitPad`
-    // register pressure outweighs inline fuel checks.
+    // If NOT bulk multi-versionable, `isHdrCostPhi`/`isCondCost` cannot use Step 2B constant decrement;
+    // also keep R9's skip on tiny constant-trip loops (`<= 16`).
+    // If NOT bulk multi-versionable, `isHdrCostPhi`/`isCondCost`/`fuelBB != Hdr` cannot use Step 2B;
+    // also keep R9's skip on tiny constant-trip loops (`<= 16`).
     if (!canBulkMultiVersion) {
+      if (isHdrCostPhi || isCondCost || fuelBB != Hdr) continue;
       if (const auto *bsBr = llvm::dyn_cast<llvm::BranchInst>(bodyStartB->getTerminator());
           bsBr && bsBr->isConditional() && (!L->contains(bsBr->getSuccessor(0)) || !L->contains(bsBr->getSuccessor(1)))) {
         if (const auto *bsCmp = llvm::dyn_cast<llvm::ICmpInst>(bsBr->getCondition())) {
@@ -9884,12 +10295,13 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
           epn.addIncoming(mappedInc, cloneBodyStartB);
         }
       }
+      auto *cloneFuelBB = llvm::cast<llvm::BasicBlock>(VMap[fuelBB]);
       for (llvm::PHINode &tpn : origFuelTrapB->phis()) {
-        int idx = tpn.getBasicBlockIndex(Hdr);
+        int idx = tpn.getBasicBlockIndex(fuelBB);
         if (idx >= 0) {
           llvm::Value *origInc = tpn.getIncomingValue(static_cast<unsigned>(idx));
           llvm::Value *mappedInc = VMap.count(origInc) ? static_cast<llvm::Value *>(VMap[origInc]) : origInc;
-          tpn.addIncoming(mappedInc, cloneHdr);
+          tpn.addIncoming(mappedInc, cloneFuelBB);
         }
       }
       llvm::SmallPtrSet<llvm::BasicBlock *, 8> boundsTrapBBs;
@@ -9950,8 +10362,6 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
         }
         return false;
       };
-      // Emit `hasT ? (udiv(diff, safeSt) + 1) : 0` behind a branch so strided loops (`awfy-sieve`)
-      // skip hardware `divl` completely when `init > bound` (all primes > size/2)!
       auto emitCondTripDiv = [&](llvm::Value *hasT, llvm::Value *diff, llvm::Value *safeSt, bool u32Div) -> llvm::Value * {
         auto *divB = llvm::BasicBlock::Create(ctx, "fuel.trip.div", &F, fastCommitB);
         auto *mergeB = llvm::BasicBlock::Create(ctx, "fuel.trip.merge", &F, fastCommitB);
@@ -10164,14 +10574,34 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
         safeBounds = b.getFalse();
       }
 
-      const uint64_t maxSafeTrips = (0x3FFFFFFFFFFFFFFFULL / stepCost) - 1ULL;
+      if (isCondCost && (condCostNeedsSignedLe || condCostNeedsNonNegBnd)) {
+        llvm::Value *i64I = (bw == 32) ? b.CreateSExt(initIvVal, i64Ty) : initIvVal;
+        llvm::Value *i64B = (bw == 32) ? b.CreateSExt(boundVal, i64Ty) : boundVal;
+        llvm::Value *u64I = (bw == 32) ? b.CreateZExt(initIvVal, i64Ty) : initIvVal;
+        llvm::Value *u64B = (bw == 32) ? b.CreateZExt(boundVal, i64Ty) : boundVal;
+        if (condCostNeedsSignedLe) {
+          safeBounds = b.CreateAnd(safeBounds, b.CreateICmpSLE(i64I, i64B));
+        } else {
+          safeBounds = b.CreateAnd(safeBounds, b.CreateICmpULE(u64I, u64B));
+        }
+      }
+      const bool usePairCost = isHdrCostPhi || isCondCost;
+      const uint64_t maxSafeTrips = (0x3FFFFFFFFFFFFFFFULL - stepCostEntry) / stepCostBack;
       llvm::Value *noMulOv = (tripFitsU32Guaranteed && maxSafeTrips >= 0x40000001ULL)
           ? b.getTrue()
           : b.CreateICmpULE(tripCount, b.getInt64(maxSafeTrips));
-      llvm::Value *totalChecks = b.CreateAdd(tripCount, b.getInt64(1), "fuel.checks");
-      llvm::Value *bulkCost = (stepCost == 1)
-          ? totalChecks
-          : b.CreateMul(totalChecks, b.getInt64(stepCost), "fuel.bulk.cost");
+      llvm::Value *bulkCost = nullptr;
+      if (usePairCost) {
+        llvm::Value *backPart = (stepCostBack == 1)
+            ? tripCount
+            : b.CreateMul(tripCount, b.getInt64(stepCostBack), "fuel.bulk.back");
+        bulkCost = b.CreateAdd(backPart, b.getInt64(stepCostEntry), "fuel.bulk.cost");
+      } else {
+        llvm::Value *totalChecks = b.CreateAdd(tripCount, b.getInt64(1), "fuel.checks");
+        bulkCost = (stepCost == 1)
+            ? totalChecks
+            : b.CreateMul(totalChecks, b.getInt64(stepCost), "fuel.bulk.cost");
+      }
       llvm::Value *initFuel = b.CreateCall(fuelBeginFn, {eng}, "fuel.init");
       llvm::Value *hasEnoughFuel = b.CreateICmpUGE(initFuel, bulkCost);
       llvm::Value *canTakeFast = b.CreateAnd(b.CreateAnd(safeBounds, noMulOv), hasEnoughFuel, "fuel.can.bulk");
@@ -10201,8 +10631,8 @@ bool tryHoistOneInnerLoopFuel(llvm::Function &F, bool allowObjSetRef) {
         }
       }
 
-      // Strip `tsfg_rt_fuel_step` completely from the hot loop header `Hdr`!
-      origFuelTrapB->removePredecessor(Hdr);
+      // Strip `tsfg_rt_fuel_step` completely from the hot loop header/cost block `fuelBB`!
+      origFuelTrapB->removePredecessor(fuelBB);
       llvm::BranchInst::Create(bodyStartB, fuelBr->getIterator());
       fuelBr->eraseFromParent();
       fuelCmp->eraseFromParent();
