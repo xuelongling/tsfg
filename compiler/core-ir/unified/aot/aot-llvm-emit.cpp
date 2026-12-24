@@ -6944,8 +6944,15 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     else if (entryCmp->getPredicate() == llvm::ICmpInst::ICMP_EQ) nonNullBB = entryBr->getSuccessor(1);
     if (!nonNullBB || nonNullBB == &f.getEntryBlock()) continue;
 
-    llvm::SmallVector<llvm::LoadInst *, 16> markLoads;
+    llvm::SmallPtrSet<llvm::LoadInst *, 32> markLoadSet;
+    llvm::SmallVector<llvm::LoadInst *, 32> markLoads;
     bool safeFn = true;
+    auto addMarkLoad = [&](llvm::LoadInst *li) {
+      if (li && li->getType()->isIntegerTy(8) && !li->isAtomic() && !li->isVolatile() &&
+          markLoadSet.insert(li).second) {
+        markLoads.push_back(li);
+      }
+    };
     // Prove `engArg` never escapes and `*(engArg + 72)` (`major_marking_active`) is never written:
     // every user of `engArg` is a `isZeroGcCycleCall` or constant-offset `load ptr`, and every
     // `markPtr` loaded from `engArg + 72` is only read by `LoadInst`s.
@@ -6968,7 +6975,12 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
           if (auto *li = llvm::dyn_cast<llvm::LoadInst>(gu)) {
             if (bo == 72) {
               for (llvm::User *mu : li->users()) {
-                if (!llvm::isa<llvm::LoadInst>(mu)) { safeFn = false; break; }
+                auto *mli = llvm::dyn_cast<llvm::LoadInst>(mu);
+                if (!mli || !mli->getType()->isIntegerTy(8) || mli->isAtomic() || mli->isVolatile()) {
+                  safeFn = false;
+                  break;
+                }
+                addMarkLoad(mli);
               }
             }
           } else {
@@ -6991,7 +7003,7 @@ void expandLinuxX64InlineRuntimeFastPaths(llvm::Module &llvmMod,
     for (llvm::BasicBlock &bb : f) {
       for (llvm::Instruction &inst : bb) {
         if (auto *li = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
-          if (getSingleScopeName(*li) == "gc_mark_ro") markLoads.push_back(li);
+          if (getSingleScopeName(*li) == "gc_mark_ro") addMarkLoad(li);
           continue;
         }
         if (auto *si = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
