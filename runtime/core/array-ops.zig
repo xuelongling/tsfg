@@ -93,7 +93,7 @@ pub fn allocArray(rt: *R06Runtime, initial_len: u32, initial_cap: u32) RuntimeEr
 /// Allocates a compact unboxed scalar array (`1..11`, in `obj.bytes`) or monomorphic reference array (`12`, in `obj.edges`).
 pub fn allocPackedArray(rt: *R06Runtime, elem_kind: u32, initial_len: u32, initial_cap: u32) RuntimeError!*GcObject {
     if (elem_kind == ARRAY_FLAG_PACKED_REF) {
-        const cap_elems: usize = @max(@as(usize, initial_len), @max(@as(usize, initial_cap), 4));
+        const cap_elems: usize = @max(@as(usize, initial_len), @max(@as(usize, initial_cap), 10));
         const obj = try rt.gc.allocFull(0, .array_backing, 0, cap_elems, 0);
         obj.aux_u32 = initial_len;
         obj.aux_u32_2 = 0; // active_borrows = 0
@@ -277,7 +277,7 @@ noinline fn promotePackedRefToBoxed(rt: *R06Runtime, arr_slot: *?*GcObject, val_
 noinline fn ensureRefArrayCap(rt: *R06Runtime, arr_slot: *?*GcObject, val_pin: *?*GcObject, min_cap: usize) RuntimeError!*GcObject {
     const arr0 = arr_slot.* orelse return error.InvalidObject;
     if (arr0.edges.len >= min_cap) return arr0;
-    var new_cap = @max(arr0.edges.len * 2, 4);
+    var new_cap = @max(arr0.edges.len * 2, 10);
     while (new_cap < min_cap) new_cap *= 2;
 
     var pin = [_]RootSlot{
