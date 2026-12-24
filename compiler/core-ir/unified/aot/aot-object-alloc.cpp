@@ -487,6 +487,35 @@ bool isBenignShadowOrLifetime(llvm::StringRef name) {
          name.starts_with("llvm.lifetime.");
 }
 
+bool isShadowFrameMemStore(llvm::StoreInst *pst, const llvm::DataLayout &DL) {
+  llvm::APInt sfOff(64, 0);
+  auto *sfAi = llvm::dyn_cast<llvm::AllocaInst>(
+      pst->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, sfOff, true));
+  if (!sfAi || !sfAi->isStaticAlloca() || sfOff.getSExtValue() != 16) return false;
+  llvm::SmallVector<llvm::Value *, 8> swl{sfAi};
+  llvm::SmallPtrSet<const llvm::Value *, 16> sseen{sfAi};
+  while (!swl.empty()) {
+    llvm::Value *sv = swl.pop_back_val();
+    for (llvm::Use &su : sv->uses()) {
+      auto *sui = llvm::dyn_cast<llvm::Instruction>(su.getUser());
+      if (!sui) return false;
+      if (llvm::isa<llvm::GetElementPtrInst>(sui) || llvm::isa<llvm::BitCastInst>(sui)) {
+        if (sseen.insert(sui).second) swl.push_back(sui);
+        continue;
+      }
+      if (auto *sst = llvm::dyn_cast<llvm::StoreInst>(sui)) {
+        if (su.getOperandNo() == 1) continue;
+        return false;
+      }
+      if (auto *scb = llvm::dyn_cast<llvm::CallBase>(sui); scb && scb->getCalledFunction()) {
+        if (isBenignShadowOrLifetime(scb->getCalledFunction()->getName())) continue;
+      }
+      return false;
+    }
+  }
+  return true;
+}
+
 // Checks whether a value (allocation or function parameter) can escape `F`.
 // When `allowReturn` is true, direct `ret` of the value is permitted (for Region-Safe Factories).
 // `safeParents`: optional set of values already known to live in the same/inner region.
@@ -511,7 +540,15 @@ bool valueEscapesFn(
   const llvm::DataLayout &DL = F.getParent()->getDataLayout();
   llvm::SmallVector<llvm::Value *, 32> wl{root};
   llvm::SmallPtrSet<const llvm::Value *, 32> seen{root};
-  llvm::SmallPtrSet<const llvm::AllocaInst *, 8> checkedAllocas;
+  struct CheckedAllocaSlot {
+    const llvm::AllocaInst *ai;
+    int64_t off;
+    int64_t sz;
+    bool operator==(const CheckedAllocaSlot &o) const {
+      return ai == o.ai && off == o.off && sz == o.sz;
+    }
+  };
+  llvm::SmallVector<CheckedAllocaSlot, 8> checkedSlots;
 
   while (!wl.empty()) {
     llvm::Value *v = wl.pop_back_val();
@@ -522,6 +559,17 @@ bool valueEscapesFn(
           llvm::isa<llvm::IntToPtrInst>(ui) || llvm::isa<llvm::PHINode>(ui) ||
           llvm::isa<llvm::SelectInst>(ui)) {
         if (seen.insert(ui).second) wl.push_back(ui);
+        continue;
+      }
+      if (auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(ui)) {
+        if (!allowReturn || u.getOperandNo() != 1) return true;
+        if (seen.insert(iv).second) wl.push_back(iv);
+        continue;
+      }
+      if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(ui)) {
+        // `{i64 tag, i64 pay}` (BoxedVal): index 0 is the integer tag/status word, not a pointer.
+        if (ev->getIndices().size() == 1 && ev->getIndices()[0] == 0) continue;
+        if (seen.insert(ev).second) wl.push_back(ev);
         continue;
       }
       if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(ui)) {
@@ -543,9 +591,11 @@ bool valueEscapesFn(
         auto *ai = llvm::dyn_cast<llvm::AllocaInst>(
             st->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, off, true));
         if (!ai || ai->getParent() != &F.getEntryBlock() || !ai->isStaticAlloca()) return true;
-        if (checkedAllocas.insert(ai).second) {
-          const int64_t slotOff = off.getSExtValue();
-          const int64_t slotSz = static_cast<int64_t>(DL.getTypeStoreSize(st->getValueOperand()->getType()));
+        const int64_t slotOff = off.getSExtValue();
+        const int64_t slotSz = static_cast<int64_t>(DL.getTypeStoreSize(st->getValueOperand()->getType()));
+        CheckedAllocaSlot slotKey{ai, slotOff, slotSz};
+        if (!llvm::is_contained(checkedSlots, slotKey)) {
+          checkedSlots.push_back(slotKey);
           llvm::SmallVector<llvm::Value *, 16> pwl{ai};
           llvm::SmallPtrSet<const llvm::Value *, 32> pseen{ai};
           while (!pwl.empty()) {
@@ -570,7 +620,10 @@ bool valueEscapesFn(
                 continue;
               }
               if (auto *pst = llvm::dyn_cast<llvm::StoreInst>(pui)) {
-                if (pu.getOperandNo() == 0) return true;
+                if (pu.getOperandNo() == 0) {
+                  if (isShadowFrameMemStore(pst, DL)) continue;
+                  return true;
+                }
                 llvm::APInt poff(64, 0);
                 if (pst->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, poff, true) != ai) {
                   return true;
@@ -779,10 +832,6 @@ bool isReadOnlyNonEscapingParam(llvm::Function *G, unsigned argIdx, bool &mayRet
   } guard{visiting, G};
 
   llvm::Argument *a = G->getArg(argIdx);
-  for (llvm::Use &u : a->uses()) {
-    if (llvm::isa<llvm::ReturnInst>(u.getUser())) mayReturnArg = true;
-  }
-  if (traceGetRefLoads && !G->getReturnType()->isVoidTy()) mayReturnArg = true;
   auto rec = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
     if (c == G) {
       retArg = !c->getReturnType()->isVoidTy();
@@ -790,47 +839,181 @@ bool isReadOnlyNonEscapingParam(llvm::Function *G, unsigned argIdx, bool &mayRet
     }
     return isReadOnlyNonEscapingParam(c, k, retArg, visiting, traceGetRefLoads);
   };
-  return !valueEscapesFn(a, *G, /*allowReturn=*/true, nullptr, rec, nullptr, traceGetRefLoads);
+  if (!valueEscapesFn(a, *G, /*allowReturn=*/false, nullptr, rec, nullptr, traceGetRefLoads)) {
+    mayReturnArg = false;
+    return true;
+  }
+  if (!valueEscapesFn(a, *G, /*allowReturn=*/true, nullptr, rec, nullptr, traceGetRefLoads)) {
+    mayReturnArg = true;
+    return true;
+  }
+  return false;
+}
+
+// Expands `safeSet` through pure copies (`bitcast`/`ptrtoint`/`inttoptr`/`extractvalue` idx!=0,
+// `phi`/`select` whose arms are all null or in `safeSet`, and `load` from static entry-block
+// allocas whose every overlapping non-null store originates from `safeSet`).
+bool isValueNullOrInSet(llvm::Value *v, const llvm::SmallPtrSetImpl<const llvm::Value *> &safeSet) {
+  if (llvm::isa<llvm::ConstantPointerNull>(v)) return true;
+  if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(v)) return c->isZero();
+  return safeSet.count(v->stripPointerCasts()) != 0;
+}
+
+bool isLoadFromAllocaSlotStrictlyInSet(
+    llvm::LoadInst *ld,
+    llvm::Function &F,
+    const llvm::DataLayout &DL,
+    const llvm::SmallPtrSetImpl<const llvm::Value *> &safeSet) {
+  if (ld->isVolatile() || ld->isAtomic()) return false;
+  llvm::APInt loff(64, 0);
+  auto *ai = llvm::dyn_cast<llvm::AllocaInst>(
+      ld->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, loff, true));
+  if (!ai || ai->getParent() != &F.getEntryBlock() || !ai->isStaticAlloca()) return false;
+  const int64_t lOff = loff.getSExtValue();
+  const int64_t lSz = static_cast<int64_t>(DL.getTypeStoreSize(ld->getType()));
+  bool sawSafeStore = false;
+  llvm::SmallVector<llvm::Value *, 16> pwl{ai};
+  llvm::SmallPtrSet<const llvm::Value *, 32> pseen{ai};
+  while (!pwl.empty()) {
+    llvm::Value *pv = pwl.pop_back_val();
+    for (llvm::Use &pu : pv->uses()) {
+      auto *pui = llvm::dyn_cast<llvm::Instruction>(pu.getUser());
+      if (!pui) return false;
+      if (llvm::isa<llvm::GetElementPtrInst>(pui) || llvm::isa<llvm::BitCastInst>(pui)) {
+        if (pseen.insert(pui).second) pwl.push_back(pui);
+        continue;
+      }
+      if (llvm::isa<llvm::LoadInst>(pui)) continue;
+      if (auto *pst = llvm::dyn_cast<llvm::StoreInst>(pui)) {
+        if (pst->isVolatile() || pst->isAtomic()) return false;
+        if (pu.getOperandNo() == 0) {
+          if (isShadowFrameMemStore(pst, DL)) continue;
+          return false;
+        }
+        llvm::APInt poff(64, 0);
+        if (pst->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, poff, true) != ai) {
+          return false;
+        }
+        const int64_t pOff = poff.getSExtValue();
+        const int64_t pSz = static_cast<int64_t>(DL.getTypeStoreSize(pst->getValueOperand()->getType()));
+        if (pOff + pSz <= lOff || lOff + lSz <= pOff) continue;
+        if (auto *c = llvm::dyn_cast<llvm::Constant>(pst->getValueOperand()); c && c->isNullValue()) {
+          continue;
+        }
+        if (pOff != lOff || pSz != lSz) return false;
+        if (!safeSet.count(pst->getValueOperand()->stripPointerCasts())) return false;
+        sawSafeStore = true;
+        continue;
+      }
+      if (auto *pcb = llvm::dyn_cast<llvm::CallBase>(pui); pcb && pcb->getCalledFunction()) {
+        llvm::StringRef pcn = pcb->getCalledFunction()->getName();
+        if (isBenignShadowOrLifetime(pcn) || pcn.starts_with("llvm.memset.")) continue;
+      }
+      return false;
+    }
+  }
+  return sawSafeStore;
+}
+
+void expandSafeParentsThroughLocalAllocas(
+    llvm::Function &F,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &safeSet) {
+  const llvm::DataLayout &DL = F.getParent()->getDataLayout();
+  bool grew = true;
+  for (unsigned iter = 0; iter < 8 && grew; ++iter) {
+    grew = false;
+    for (auto &BB : F) {
+      for (auto &I : BB) {
+        if (safeSet.count(&I)) continue;
+        if (llvm::isa<llvm::BitCastInst>(&I) || llvm::isa<llvm::PtrToIntInst>(&I) ||
+            llvm::isa<llvm::IntToPtrInst>(&I)) {
+          if (safeSet.count(I.getOperand(0)->stripPointerCasts())) {
+            if (safeSet.insert(&I).second) grew = true;
+          }
+          continue;
+        }
+        if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(&I)) {
+          if (ev->getIndices().size() == 1 && ev->getIndices()[0] != 0 &&
+              safeSet.count(ev->getAggregateOperand()->stripPointerCasts())) {
+            if (safeSet.insert(ev).second) grew = true;
+          }
+          continue;
+        }
+        if (auto *pn = llvm::dyn_cast<llvm::PHINode>(&I)) {
+          if (pn->getNumIncomingValues() == 0) continue;
+          bool allOk = true, anySafe = false;
+          for (unsigned k = 0; k < pn->getNumIncomingValues(); ++k) {
+            llvm::Value *inc = pn->getIncomingValue(k);
+            if (!isValueNullOrInSet(inc, safeSet)) { allOk = false; break; }
+            if (safeSet.count(inc->stripPointerCasts())) anySafe = true;
+          }
+          if (allOk && anySafe && safeSet.insert(pn).second) grew = true;
+          continue;
+        }
+        if (auto *si = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+          if (isValueNullOrInSet(si->getTrueValue(), safeSet) &&
+              isValueNullOrInSet(si->getFalseValue(), safeSet) &&
+              (safeSet.count(si->getTrueValue()->stripPointerCasts()) ||
+               safeSet.count(si->getFalseValue()->stripPointerCasts()))) {
+            if (safeSet.insert(si).second) grew = true;
+          }
+          continue;
+        }
+        if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+          if (isLoadFromAllocaSlotStrictlyInSet(ld, F, DL, safeSet)) {
+            if (safeSet.insert(ld).second) grew = true;
+          }
+          continue;
+        }
+      }
+    }
+  }
 }
 
 bool isRegionSafeFactory(llvm::Function &F,
+                         const llvm::SmallPtrSetImpl<llvm::Function *> &knownFactories,
                          llvm::SmallVectorImpl<RegionAllocSpec> &allocsOut,
-                         llvm::SmallVectorImpl<llvm::CallInst *> &selfCallsOut) {
+                         llvm::SmallVectorImpl<llvm::CallInst *> &factoryCallsOut) {
   if (F.isDeclaration() || F.empty() || !F.hasLocalLinkage() || F.isVarArg() ||
       F.arg_size() == 0 || !F.getArg(0)->getType()->isPointerTy()) {
     return false;
   }
   allocsOut.clear();
-  selfCallsOut.clear();
+  factoryCallsOut.clear();
+  bool hasAllocatingCallee = false;
   llvm::SmallPtrSet<const llvm::Value *, 32> factoryValues;
   for (auto &BB : F) {
     for (auto &I : BB) {
       if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&I); ci && ci->getCalledFunction()) {
-        if (ci->getCalledFunction()->getName() == "__tsfg_rt_alloc_compact_obj") {
+        llvm::Function *cal = ci->getCalledFunction();
+        if (cal->getName() == "__tsfg_rt_alloc_compact_obj") {
           RegionAllocSpec sp;
           if (!parseConstCompactAlloc(ci, sp)) return false;
           if (ci->getArgOperand(0) != F.getArg(0)) return false;
           allocsOut.push_back(sp);
           factoryValues.insert(ci);
-        } else if (ci->getCalledFunction() == &F) {
-          selfCallsOut.push_back(ci);
+        } else if (cal == &F || knownFactories.count(cal)) {
+          if (ci->arg_size() == 0 || ci->getArgOperand(0) != F.getArg(0)) return false;
+          if (cal != &F) hasAllocatingCallee = true;
+          factoryCallsOut.push_back(ci);
           factoryValues.insert(ci);
         }
       }
     }
   }
-  if (allocsOut.empty()) return false;
-  // Require every factory allocation and recursive call return to only link with other
-  // factory values or return directly (never escape to globals, params, or unknown calls).
+  if (allocsOut.empty() && !hasAllocatingCallee) return false;
+  expandSafeParentsThroughLocalAllocas(F, factoryValues);
+  // Require every factory allocation and recursive/sub-factory call return to only link with
+  // other factory values or return directly (never escape to globals, params, or unknown calls).
   llvm::SmallPtrSet<llvm::Function *, 8> visiting;
   auto calleeSafe = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
-    if (c == &F) return false; // cannot pass freshly-allocated factory obj as arg to recursive self
+    if (c == &F || knownFactories.count(c)) return false; // cannot pass fresh obj as arg into factory
     return isReadOnlyNonEscapingParam(c, k, retArg, visiting);
   };
   for (const auto &sp : allocsOut) {
     if (valueEscapesFn(sp.ci, F, /*allowReturn=*/true, &factoryValues, calleeSafe)) return false;
   }
-  for (llvm::CallInst *sc : selfCallsOut) {
+  for (llvm::CallInst *sc : factoryCallsOut) {
     if (valueEscapesFn(sc, F, /*allowReturn=*/true, &factoryValues, calleeSafe)) return false;
   }
   return true;
@@ -872,6 +1055,11 @@ bool canScopeInSameBasicBlock(
       if (llvm::isa<llvm::BitCastInst>(ui) || llvm::isa<llvm::PtrToIntInst>(ui) ||
           llvm::isa<llvm::IntToPtrInst>(ui) || llvm::isa<llvm::SelectInst>(ui)) {
         if (seen.insert(ui).second) wl.push_back(ui);
+        continue;
+      }
+      if (auto *ev = llvm::dyn_cast<llvm::ExtractValueInst>(ui)) {
+        if (ev->getIndices().size() == 1 && ev->getIndices()[0] == 0) continue;
+        if (seen.insert(ev).second) wl.push_back(ev);
         continue;
       }
       if (auto *ic = llvm::dyn_cast<llvm::ICmpInst>(ui)) {
@@ -919,7 +1107,10 @@ bool canScopeInSameBasicBlock(
               continue;
             }
             if (auto *pst = llvm::dyn_cast<llvm::StoreInst>(pui)) {
-              if (pu.getOperandNo() == 0) return false;
+              if (pu.getOperandNo() == 0) {
+                if (isShadowFrameMemStore(pst, DL)) continue;
+                return false;
+              }
               llvm::APInt poff(64, 0);
               if (pst->getPointerOperand()->stripAndAccumulateConstantOffsets(DL, poff, true) != ai) {
                 return false;
@@ -1428,6 +1619,7 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
   ownedGraph.insert(F.getArg(ownedArgIdx));
 
   // Collect allocations, self-calls, and calls to known mutators on `ownedArg`.
+  bool hasAllocatingSubMut = false;
   llvm::SmallDenseSet<uint64_t, 8> allocTids;
   for (auto &BB : F) {
     for (auto &I : BB) {
@@ -1451,13 +1643,14 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
       } else if (auto mit = knownMutators.find(callee); mit != knownMutators.end()) {
         if (ci->arg_size() > mit->second && ci->getArgOperand(0) == F.getArg(0) &&
             ci->getArgOperand(mit->second)->stripPointerCasts() == F.getArg(ownedArgIdx)) {
+          hasAllocatingSubMut = true;
           subMutCallsOut.push_back({ci, mit->second});
           ownedGraph.insert(ci);
         }
       }
     }
   }
-  if (allocsOut.empty() && subMutCallsOut.empty()) return false;
+  if (allocsOut.empty() && !hasAllocatingSubMut) return false;
 
   // Compute constant edge byte offsets across the module that strictly hold ONLY `null` or
   // objects whose clean `type_id` belongs to `allocTids` (never external escaping payloads!).
@@ -1466,8 +1659,12 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
     llvm::SmallDenseSet<uint64_t, 8> candidateOffs, taintedOffs;
     bool hasDynamicOff = false;
     llvm::Module &M = *F.getParent();
-    for (const char *srName : {"__tsfg_rt_obj_set_ref_compact8", "__tsfg_rt_obj_set_ref_compact16",
-                               "__tsfg_rt_obj_set_ref_direct"}) {
+    if (auto *genSr = M.getFunction("tsfg_rt_obj_set_ref"); genSr && !genSr->use_empty()) {
+      hasDynamicOff = true;
+    }
+    if (!hasDynamicOff) {
+      for (const char *srName : {"__tsfg_rt_obj_set_ref_compact8", "__tsfg_rt_obj_set_ref_compact16",
+                                 "__tsfg_rt_obj_set_ref_direct"}) {
       auto *srFn = M.getFunction(srName);
       if (!srFn) continue;
       for (llvm::User *u : srFn->users()) {
@@ -1493,6 +1690,7 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
       }
       if (hasDynamicOff) break;
     }
+    }
     if (!hasDynamicOff) {
       for (uint64_t offV : candidateOffs) {
         if (!taintedOffs.count(offV)) safeInternalOffs.insert(offV);
@@ -1500,7 +1698,9 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
     }
   }
 
-  // Grow `ownedGraph` ONLY across constant offsets verified to contain strictly internal nodes.
+  // Grow `ownedGraph` across local copies (shadow-frame slots) and constant offsets verified to
+  // contain strictly internal nodes.
+  expandSafeParentsThroughLocalAllocas(F, ownedGraph);
   bool grew = true;
   for (unsigned iter = 0; iter < 6 && grew && !safeInternalOffs.empty(); ++iter) {
     grew = false;
@@ -1519,6 +1719,7 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
         }
       }
     }
+    if (grew) expandSafeParentsThroughLocalAllocas(F, ownedGraph);
   }
 
   llvm::SmallPtrSet<llvm::Function *, 8> visiting;
@@ -1538,6 +1739,21 @@ bool isReceiverOwnedRegionMutator(llvm::Function &F,
   }
   for (const auto &[sc, _] : subMutCallsOut) {
     if (valueEscapesFn(sc, F, /*allowReturn=*/true, &ownedGraph, calleeSafe)) return false;
+  }
+  auto traceCalleeSafe = [&](llvm::Function *c, unsigned k, bool &retArg) -> bool {
+    if (c == &F && k == ownedArgIdx) {
+      retArg = !c->getReturnType()->isVoidTy();
+      return true;
+    }
+    if (auto mit = knownMutators.find(c); mit != knownMutators.end() && k == mit->second) {
+      retArg = !c->getReturnType()->isVoidTy();
+      return true;
+    }
+    return isReadOnlyNonEscapingParam(c, k, retArg, visiting, /*traceGetRefLoads=*/true);
+  };
+  if (valueEscapesFn(F.getArg(ownedArgIdx), F, /*allowReturn=*/true, &ownedGraph,
+                     traceCalleeSafe, nullptr, /*traceGetRefLoads=*/true)) {
+    return false;
   }
   return true;
 }
@@ -1578,39 +1794,56 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
     for (unsigned pRound = 0; pRound < 16 && tryPerceusCompact8ReuseInFn(F, DL, calleeSafe, reuseSlowFn); ++pRound) {}
   }
 
-  // 1. Discover Region-Safe Recursive/Leaf Factories (e.g., bottomUpTree, makeList, buildTreeDepth).
+  // 1. Discover Region-Safe Recursive/Leaf Factories via fixed-point (handles `.rf` / `.nofuel` /
+  //    `.orig_u64max` clones calling each other, e.g., bottomUpTree, makeList, buildTreeDepth).
   llvm::DenseMap<llvm::Function *, llvm::Function *> factoryClones;
-  llvm::SmallVector<llvm::Function *, 16> factories;
-  for (llvm::Function &F : llvmMod) {
-    llvm::SmallVector<RegionAllocSpec, 8> allocs;
-    llvm::SmallVector<llvm::CallInst *, 4> selfCalls;
-    if (isRegionSafeFactory(F, allocs, selfCalls)) {
-      factories.push_back(&F);
+  llvm::SmallPtrSet<llvm::Function *, 16> factorySet;
+  bool facGrew = true;
+  for (unsigned round = 0; round < 6 && facGrew; ++round) {
+    facGrew = false;
+    for (llvm::Function &F : llvmMod) {
+      if (factorySet.count(&F) || F.getName().ends_with(".reg")) continue;
+      llvm::SmallVector<RegionAllocSpec, 8> allocs;
+      llvm::SmallVector<llvm::CallInst *, 4> subCalls;
+      if (isRegionSafeFactory(F, factorySet, allocs, subCalls)) {
+        factorySet.insert(&F);
+        facGrew = true;
+      }
     }
   }
 
-  auto getOrCloneFactory = [&](llvm::Function *origF) -> llvm::Function * {
+  std::function<llvm::Function *(llvm::Function *)> getOrCloneFactory =
+      [&](llvm::Function *origF) -> llvm::Function * {
     auto it = factoryClones.find(origF);
     if (it != factoryClones.end()) return it->second;
     llvm::ValueToValueMapTy vmap;
     llvm::Function *cloneF = llvm::CloneFunction(origF, vmap);
     cloneF->setName(origF->getName() + ".reg");
     cloneF->setLinkage(llvm::GlobalValue::InternalLinkage);
+    factoryClones[origF] = cloneF; // register early for mutual/self recursion
     llvm::SmallVector<RegionAllocSpec, 8> cAllocs;
-    llvm::SmallVector<llvm::CallInst *, 4> cSelfCalls;
+    llvm::SmallVector<llvm::CallInst *, 4> cSubCalls;
     for (auto &BB : *cloneF) {
       for (auto &I : BB) {
         if (auto *ci = llvm::dyn_cast<llvm::CallInst>(&I); ci && ci->getCalledFunction()) {
-          if (ci->getCalledFunction()->getName() == "__tsfg_rt_alloc_compact_obj") {
+          llvm::Function *cal = ci->getCalledFunction();
+          if (cal->getName() == "__tsfg_rt_alloc_compact_obj") {
             RegionAllocSpec sp;
             if (parseConstCompactAlloc(ci, sp)) cAllocs.push_back(sp);
-          } else if (ci->getCalledFunction() == origF) {
-            cSelfCalls.push_back(ci);
+          } else if (cal == origF || factorySet.count(cal)) {
+            cSubCalls.push_back(ci);
           }
         }
       }
     }
-    for (llvm::CallInst *sc : cSelfCalls) sc->setCalledFunction(cloneF);
+    for (llvm::CallInst *sc : cSubCalls) {
+      llvm::Function *cal = sc->getCalledFunction();
+      if (cal == origF) {
+        sc->setCalledFunction(cloneF);
+      } else if (llvm::Function *subReg = getOrCloneFactory(cal)) {
+        sc->setCalledFunction(subReg);
+      }
+    }
     for (const auto &sp : cAllocs) {
       llvm::IRBuilder<> irb(sp.ci);
       llvm::Value *regPtr = emitInlineRegionAllocCall(llvmMod, irb, sp, cloneF->getArg(0),
@@ -1620,14 +1853,12 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
       sp.ci->eraseFromParent();
     }
     if (llvm::verifyFunction(*cloneF, &llvm::errs())) {
+      factoryClones.erase(origF);
       cloneF->eraseFromParent();
       return nullptr;
     }
-    factoryClones[origF] = cloneF;
     return cloneF;
   };
-
-  llvm::SmallPtrSet<llvm::Function *, 16> factorySet(factories.begin(), factories.end());
 
   // 1b. Discover Receiver-Owned Region Mutators via fixed-point (e.g., RedBlackTree treeInsert ->
   //     putBool/putVec/putMotions -> recurseVoxel) and expose `.reg_r<arg>` clones.
@@ -1900,6 +2131,31 @@ void runRegionArenaAndPerceusPass(llvm::Module &llvmMod, const char *targetCpu,
       }
     }
     if (retInsts.empty()) continue;
+
+    // Profitability gate for whole-function RegionArena frames: pinning `savedCur/End/Mrk`
+    // across an entire function costs 3 callee-saved regs + enter/rewind overhead, so only
+    // wrap whole frames when they invoke a recursive/multi-node factory, a receiver-owned
+    // region mutator, or >= 4 local allocations. (Tight same-BB scopes remain unrestricted.)
+    bool hasRecursiveFactory = false;
+    for (llvm::CallInst *fc : fnScopeFactoryCalls) {
+      llvm::Function *cal = fc->getCalledFunction();
+      for (auto &CBB : *cal) {
+        for (auto &CI : CBB) {
+          if (auto *sc = llvm::dyn_cast<llvm::CallInst>(&CI); sc && sc->getCalledFunction()) {
+            llvm::Function *scCal = sc->getCalledFunction();
+            if (scCal == cal || factorySet.count(scCal)) {
+              hasRecursiveFactory = true;
+              break;
+            }
+          }
+        }
+        if (hasRecursiveFactory) break;
+      }
+      if (hasRecursiveFactory) break;
+    }
+    if (fnMutatorCalls.empty() && !hasRecursiveFactory && fnScopeLocalAllocs.size() < 4) {
+      continue;
+    }
 
     bool anyRewritten = false;
     for (auto &[mc, origMut] : fnMutatorCalls) {
