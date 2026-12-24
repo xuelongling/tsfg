@@ -12101,8 +12101,20 @@ void optimizeSelfRecursiveFuelInFn(llvm::Function &F,
   if (selfCalls.empty() || fuelSites.empty()) return;
 
   bool hasEntryFuelSite = false;
+  llvm::BasicBlock *entryFuelBB = &F.getEntryBlock();
+  if (auto *ebr = llvm::dyn_cast<llvm::BranchInst>(entryFuelBB->getTerminator());
+      ebr && ebr->isUnconditional() && ebr->getSuccessor(0)->getName().starts_with("tre.hdr")) {
+    bool onlyAllocas = true;
+    for (const llvm::Instruction &ei : *entryFuelBB) {
+      if (&ei == ebr) break;
+      if (auto *ai = llvm::dyn_cast<llvm::AllocaInst>(&ei); ai && ai->isStaticAlloca()) continue;
+      onlyAllocas = false;
+      break;
+    }
+    if (onlyAllocas) entryFuelBB = ebr->getSuccessor(0);
+  }
   for (const auto &fs : fuelSites) {
-    if (fs.bb == &F.getEntryBlock()) { hasEntryFuelSite = true; break; }
+    if (fs.bb == &F.getEntryBlock() || fs.bb == entryFuelBB) { hasEntryFuelSite = true; break; }
   }
   if (!hasEntryFuelSite) return;
 
