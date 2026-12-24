@@ -1564,6 +1564,9 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
   // closed-world internal `__tsfg_ub_*` functions under `release-lto`. Preserves `ret.0` bits
   // 32..63 (`status` trap/exception code) verbatim.
   if (isLtoProfile) {
+    // Drop dead internal boxed wrappers (e.g. `tsfg_hot_fn_N`) before checking callers so dead
+    // wrapper stores of `ret.0` don't keep `__tsfg_ub_*` value tags artificially live.
+    eliminateDeadInternalFns(llvmMod, report);
     auto isUbStructRet = [](const llvm::Function &f) -> bool {
       auto *st = llvm::dyn_cast<llvm::StructType>(f.getReturnType());
       return st && st->getNumElements() == 2 &&
@@ -1597,62 +1600,89 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
         paramTagLive[f] = false;
       }
 
-      auto isStatusExtract = [](const llvm::Value *v) -> bool {
-        const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(v);
-        if (!bo || bo->getOpcode() != llvm::Instruction::LShr) return false;
-        const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
-        return ci && ci->getZExtValue() >= 32u;
+      auto isStatusExtract = [](const llvm::Value *usr, const llvm::Value *cur) -> bool {
+        if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(usr)) {
+          if (bo->getOpcode() != llvm::Instruction::LShr || bo->getOperand(0) != cur) return false;
+          const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+          return ci && ci->getZExtValue() >= 32u;
+        }
+        if (const auto *ic = llvm::dyn_cast<llvm::ICmpInst>(usr)) {
+          if (ic->getOperand(0) != cur) return false;
+          const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(ic->getOperand(1));
+          if (!ci) return false;
+          const auto pred = ic->getPredicate();
+          const uint64_t rhs = ci->getZExtValue();
+          return ((pred == llvm::ICmpInst::ICMP_ULT || pred == llvm::ICmpInst::ICMP_UGE) &&
+                  rhs == 0x100000000ULL) ||
+                 ((pred == llvm::ICmpInst::ICMP_ULE || pred == llvm::ICmpInst::ICMP_UGT) &&
+                  rhs == 0xFFFFFFFFULL);
+        }
+        return false;
       };
-      auto isOnlyDeadTagFlow = [&](const llvm::Value *root, const llvm::Function *ownerF) -> bool {
-        llvm::SmallPtrSet<const llvm::Value *, 32> visited;
-        llvm::SmallVector<std::pair<const llvm::Value *, bool>, 32> wl; // (val, shiftedHi32)
-        wl.push_back({root, false});
-        visited.insert(root);
+      auto isOnlyDeadTagFlow = [&](const llvm::Value *root, const llvm::Function *ownerF,
+                                   bool rootIsRetWord0) -> bool {
+        llvm::SmallPtrSet<const llvm::Value *, 32> visited[2];
+        llvm::SmallVector<std::pair<const llvm::Value *, bool>, 32> wl; // (val, mayTaintHi32)
+        const bool initHi = !rootIsRetWord0;
+        wl.push_back({root, initHi});
+        visited[initHi ? 1 : 0].insert(root);
         while (!wl.empty()) {
-          auto [cur, shiftedHi] = wl.pop_back_val();
+          auto [cur, mayTaintHi] = wl.pop_back_val();
           for (const llvm::Use &use : cur->uses()) {
             const llvm::User *usr = use.getUser();
-            if (isStatusExtract(usr)) {
-              if (shiftedHi) return false;
+            if (cur == root && rootIsRetWord0 && isStatusExtract(usr, cur)) {
               continue;
             }
-            if (llvm::isa<llvm::TruncInst>(usr) || llvm::isa<llvm::ZExtInst>(usr)) {
-              const auto *ti = llvm::dyn_cast<llvm::TruncInst>(usr);
-              bool nextHi = ti ? (ti->getType()->getIntegerBitWidth() <= 32u ? false : shiftedHi) : shiftedHi;
-              if (visited.insert(usr).second) wl.push_back({usr, nextHi});
+            if (const auto *ti = llvm::dyn_cast<llvm::TruncInst>(usr)) {
+              const bool nextHi = (ti->getType()->getIntegerBitWidth() <= 32u) ? false : mayTaintHi;
+              if (visited[nextHi ? 1 : 0].insert(ti).second) wl.push_back({ti, nextHi});
+              continue;
+            }
+            if (const auto *zi = llvm::dyn_cast<llvm::ZExtInst>(usr)) {
+              const bool nextHi = (cur->getType()->getIntegerBitWidth() <= 32u) ? false : mayTaintHi;
+              if (visited[nextHi ? 1 : 0].insert(zi).second) wl.push_back({zi, nextHi});
               continue;
             }
             if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(usr)) {
               auto opc = bo->getOpcode();
-              if (opc == llvm::Instruction::And || opc == llvm::Instruction::Or ||
-                  opc == llvm::Instruction::Xor) {
-                if (visited.insert(bo).second) wl.push_back({bo, shiftedHi});
+              if (opc == llvm::Instruction::And) {
+                bool nextHi = mayTaintHi;
+                const llvm::Value *other = bo->getOperand(use.getOperandNo() == 0 ? 1 : 0);
+                if (const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(other)) {
+                  if ((ci->getZExtValue() & 0xFFFFFFFF00000000ULL) == 0ULL) nextHi = false;
+                }
+                if (visited[nextHi ? 1 : 0].insert(bo).second) wl.push_back({bo, nextHi});
+                continue;
+              }
+              if (opc == llvm::Instruction::Or || opc == llvm::Instruction::Xor) {
+                if (visited[mayTaintHi ? 1 : 0].insert(bo).second) wl.push_back({bo, mayTaintHi});
                 continue;
               }
               if (opc == llvm::Instruction::Shl || opc == llvm::Instruction::LShr) {
+                if (use.getOperandNo() != 0) return false;
                 const auto *ci = llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
                 if (!ci) return false;
-                bool nextHi = shiftedHi;
-                if (opc == llvm::Instruction::Shl && ci->getZExtValue() >= 32u) nextHi = true;
+                bool nextHi = mayTaintHi;
+                if (opc == llvm::Instruction::Shl && ci->getZExtValue() > 0u) nextHi = true;
                 if (opc == llvm::Instruction::LShr && ci->getZExtValue() >= 32u) nextHi = false;
-                if (visited.insert(bo).second) wl.push_back({bo, nextHi});
+                if (visited[nextHi ? 1 : 0].insert(bo).second) wl.push_back({bo, nextHi});
                 continue;
               }
               return false;
             }
             if (llvm::isa<llvm::PHINode>(usr)) {
-              if (visited.insert(usr).second) wl.push_back({usr, shiftedHi});
+              if (visited[mayTaintHi ? 1 : 0].insert(usr).second) wl.push_back({usr, mayTaintHi});
               continue;
             }
             if (const auto *si = llvm::dyn_cast<llvm::SelectInst>(usr)) {
               if (use.getOperandNo() == 0) return false;
-              if (visited.insert(si).second) wl.push_back({si, shiftedHi});
+              if (visited[mayTaintHi ? 1 : 0].insert(si).second) wl.push_back({si, mayTaintHi});
               continue;
             }
             if (const auto *iv = llvm::dyn_cast<llvm::InsertValueInst>(usr)) {
               if (iv->getIndices().size() != 1 || iv->getIndices()[0] != 0) return false;
               if (use.getOperandNo() != 1) return false;
-              if (shiftedHi || !eligibleSet.count(ownerF) || retTagLive[ownerF]) return false;
+              if (mayTaintHi || !eligibleSet.count(ownerF) || retTagLive[ownerF]) return false;
               auto allReachRet = [](const llvm::Value *agg) -> bool {
                 llvm::SmallPtrSet<const llvm::Value *, 16> seen;
                 llvm::SmallVector<const llvm::Value *, 16> stack;
@@ -1710,7 +1740,7 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
                   fpChanged = true;
                   break;
                 }
-                if (ev->getIndices()[0] == 0 && !isOnlyDeadTagFlow(ev, caller)) {
+                if (ev->getIndices()[0] == 0 && !isOnlyDeadTagFlow(ev, caller, /*rootIsRetWord0=*/true)) {
                   retTagLive[f] = true;
                   fpChanged = true;
                   break;
@@ -1720,7 +1750,7 @@ void runPostSroaModuleInliner(llvm::Module &llvmMod,
             }
           }
           if (!paramTagLive[f]) {
-            if (!isOnlyDeadTagFlow(f->getArg(1), f)) {
+            if (!isOnlyDeadTagFlow(f->getArg(1), f, /*rootIsRetWord0=*/false)) {
               paramTagLive[f] = true;
               fpChanged = true;
             }
