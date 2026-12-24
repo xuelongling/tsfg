@@ -986,7 +986,13 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
         }
       }
 
-      std::vector<std::pair<int64_t, uint32_t>> overrides;
+      struct ChaOverride {
+        int64_t typeId;
+        uint32_t fnIdx;
+        const HirTypeDecl *typeDecl;
+      };
+      std::vector<ChaOverride> overrides;
+      bool anyInstantiatedDesc = false;
       if (!chaRootType.empty() && e->vtableSlot >= 0) {
         std::vector<const HirTypeDecl *> desc;
         mb.collectAllDescendants(chaRootType, desc);
@@ -996,7 +1002,6 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
             mb.collectAllDescendants(implId, desc);
           }
         }
-        bool anyInstantiatedDesc = false;
         if (!mb.instantiatedTypeIds.empty()) {
           for (const auto *d : desc) {
             if (d && d->kind != "interface" && mb.instantiatedTypeIds.count(d->numericTypeId)) {
@@ -1018,7 +1023,7 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
               if (m.vtableSlot == e->vtableSlot && m.kind == "method") {
                 auto fit = mb.fnIdxById.find(m.functionId);
                 if (fit != mb.fnIdxById.end()) {
-                  overrides.push_back({d->numericTypeId, fit->second});
+                  overrides.push_back({d->numericTypeId, fit->second, d});
                 }
                 foundSlot = true;
                 break;
@@ -1029,18 +1034,35 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
         }
       }
 
+      auto isTrivialEmptyVoidMethod = [&](uint32_t fnIdx) -> bool {
+        if (mb.opts.aotProfile != AotProfile::ReleaseLto || mb.opts.useHotCalls) return false;
+        if (fnIdx >= mb.prog.functions.size()) return false;
+        if (!mb.shouldEmitFn(fnIdx) || mb.isVmTierFn(fnIdx) || mb.hasPatchRedirectSlot(fnIdx)) return false;
+        if (mb.fnExpectsEnvParam(fnIdx)) return false;
+        const auto &hf = mb.prog.functions[fnIdx];
+        if (hf.kind != "method" || hf.needsEnv || hf.ecsSystem.has_value() || hf.gpuKernel.has_value()) {
+          return false;
+        }
+        return hf.body.empty() &&
+               (hf.returnType.empty() || hf.returnType == "void" || hf.returnType == "undefined");
+      };
+
       // 2. If all concrete descendants in the hierarchy resolve to ONE unique `fnIdx`
       //    (either leaf class, un-overridden base method, or single implementing class of an interface),
-      //    devirtualize directly to that single target (`emitCallToFunction` preserves `FunctionCell`
-      //    under `dev-hotreload` and `PatchRedirectTable` under `release-patchable`!).
+      //    or all are trivial empty void methods under closed-world `release-lto`,
+      //    devirtualize directly (`emitCallToFunction` preserves `FunctionCell` under `dev-hotreload`
+      //    and `PatchRedirectTable` under `release-patchable`!).
       if (!overrides.empty()) {
-        uint32_t commonFnIdx = overrides[0].second;
+        uint32_t commonFnIdx = overrides[0].fnIdx;
         bool allSameFn = true;
+        bool allEmptyVoid = isTrivialEmptyVoidMethod(commonFnIdx);
         for (size_t i = 1; i < overrides.size(); ++i) {
-          if (overrides[i].second != commonFnIdx) {
-            allSameFn = false;
-            break;
-          }
+          if (overrides[i].fnIdx != commonFnIdx) allSameFn = false;
+          if (allEmptyVoid && !isTrivialEmptyVoidMethod(overrides[i].fnIdx)) allEmptyVoid = false;
+        }
+        if (allEmptyVoid) {
+          emitFuelCheck(1);
+          return {mb.cI16(TAG_UNDEF), mb.cI64(0)};
         }
         if (allSameFn) {
           return emitCallToFunction(commonFnIdx, mb.prog.functions[commonFnIdx].id, nullptr, cargs, true);
@@ -1048,41 +1070,146 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
       }
 
       if (overrides.size() > 1) {
-        auto tid64 = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {mb.payToPtr(recv.pay)});
-        auto tid32 = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i32Ty, tid64);
-        auto *dispB = mb.b.getInsertionBlock();
-        auto *doneB = createBlock();
-        doneB->addArgument(mb.i16Ty, loc());
-        doneB->addArgument(mb.i64Ty, loc());
+        const bool closedWorldLto =
+            anyInstantiatedDesc && mb.opts.aotProfile == AotProfile::ReleaseLto && !mb.opts.useHotCalls;
+        bool allOverridesC8 = mb.isCompact8Type(chaRootType);
+        bool allOverridesC16 = !allOverridesC8 && mb.isCompact16Type(chaRootType);
+        if (!allOverridesC8 && closedWorldLto && !mb.compact8EligibleTypes.empty()) {
+          bool okC8 = true;
+          for (const auto &ov : overrides) {
+            if (!ov.typeDecl || !mb.isCompact8Type(ov.typeDecl->id)) { okC8 = false; break; }
+          }
+          allOverridesC8 = okC8;
+        }
+        if (!allOverridesC8 && !allOverridesC16 && closedWorldLto && !mb.compact16EligibleTypes.empty()) {
+          bool okC16 = true;
+          for (const auto &ov : overrides) {
+            if (!ov.typeDecl || !mb.isCompact16Type(ov.typeDecl->id)) { okC16 = false; break; }
+          }
+          allOverridesC16 = okC16;
+        }
+        const bool recvKnownNonNull = (e->receiver && e->receiver->kind == "this");
 
-        // Group concrete descendant type IDs that share the same resolved target fnIdx!
+        // Group concrete descendant type IDs that share the same resolved target fnIdx
+        // (and merge trivial empty void methods under closed-world `release-lto`).
         struct ChaTargetGroup {
-          uint32_t fnIdx;
+          uint32_t fnIdx = 0;
+          bool emptyVoid = false;
           llvm::SmallVector<int32_t, 4> typeIds;
           mlir::Block *blk = nullptr;
         };
         llvm::SmallVector<ChaTargetGroup, 8> groups;
         for (const auto &ov : overrides) {
+          const bool ovEmptyVoid = isTrivialEmptyVoidMethod(ov.fnIdx);
           bool appended = false;
           for (auto &g : groups) {
-            if (g.fnIdx == ov.second) {
-              g.typeIds.push_back(static_cast<int32_t>(ov.first));
+            if ((ovEmptyVoid && g.emptyVoid) || (!ovEmptyVoid && !g.emptyVoid && g.fnIdx == ov.fnIdx)) {
+              g.typeIds.push_back(static_cast<int32_t>(ov.typeId));
               appended = true;
               break;
             }
           }
           if (!appended) {
             ChaTargetGroup ng;
-            ng.fnIdx = ov.second;
-            ng.typeIds.push_back(static_cast<int32_t>(ov.first));
+            ng.fnIdx = ov.fnIdx;
+            ng.emptyVoid = ovEmptyVoid;
+            ng.typeIds.push_back(static_cast<int32_t>(ov.typeId));
             ng.blk = createBlock();
             groups.push_back(std::move(ng));
           }
         }
+        for (auto &g : groups) {
+          std::sort(g.typeIds.begin(), g.typeIds.end());
+        }
+        std::sort(groups.begin(), groups.end(), [](const ChaTargetGroup &a, const ChaTargetGroup &b) {
+          if (a.emptyVoid != b.emptyVoid) return !a.emptyVoid;
+          if (a.typeIds.size() != b.typeIds.size()) return a.typeIds.size() < b.typeIds.size();
+          return a.typeIds[0] < b.typeIds[0];
+        });
+
+        auto *doneB = createBlock();
+        doneB->addArgument(mb.i16Ty, loc());
+        doneB->addArgument(mb.i64Ty, loc());
+
+        mlir::Value recvPtr = mb.payToPtr(recv.pay);
+        mlir::Block *loadTidB = mb.b.getInsertionBlock();
+        mlir::Block *nullB = nullptr;
+        if (closedWorldLto && !recvKnownNonNull) {
+          auto nonNull = mlir::arith::CmpIOp::create(
+              mb.b, loc(), mlir::arith::CmpIPredicate::ne, recv.pay, mb.cI64(0));
+          loadTidB = createBlock();
+          nullB = createBlock();
+          mlir::cf::CondBranchOp::create(mb.b, loc(), nonNull, loadTidB, nullB);
+          mb.b.setInsertionPointToStart(nullB);
+          // Match dev-hotreload/release-patchable/release null-receiver dispatch (`tid32 == 0` -> `groups.back().blk`)
+          mlir::cf::BranchOp::create(mb.b, loc(), groups.back().blk);
+          mb.b.setInsertionPointToStart(loadTidB);
+        }
+
+        // Load `type_id` directly for proven homogeneous CompactObj8/CompactObj16 hierarchies
+        // so EarlyCSE/GVN/JumpThreading see the load before post-SROA inlining & fast-path expansion.
+        // Do NOT attach `!invariant.load` because Perceus dead-slot reuse may rewrite the header.
+        mlir::Value tid32;
+        if (allOverridesC8) {
+          mlir::Value tid16;
+          if (closedWorldLto || recvKnownNonNull) {
+            tid16 = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i16Ty, recvPtr, /*alignment=*/8);
+          } else {
+            auto nonNull = mlir::arith::CmpIOp::create(
+                mb.b, loc(), mlir::arith::CmpIPredicate::ne, recv.pay, mb.cI64(0));
+            auto *okLoadB = createBlock();
+            auto *zeroTidB = createBlock();
+            auto *mergeTidB = createBlock();
+            mergeTidB->addArgument(mb.i16Ty, loc());
+            mlir::cf::CondBranchOp::create(mb.b, loc(), nonNull, okLoadB, zeroTidB);
+            mb.b.setInsertionPointToStart(okLoadB);
+            auto lv = mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i16Ty, recvPtr, /*alignment=*/8);
+            mlir::cf::BranchOp::create(mb.b, loc(), mergeTidB, mlir::ValueRange{lv});
+            mb.b.setInsertionPointToStart(zeroTidB);
+            mlir::cf::BranchOp::create(mb.b, loc(), mergeTidB, mlir::ValueRange{mb.cI16(0)});
+            mb.b.setInsertionPointToStart(mergeTidB);
+            tid16 = mergeTidB->getArgument(0);
+          }
+          tid32 = mlir::arith::ExtUIOp::create(mb.b, loc(), mb.i32Ty, tid16);
+        } else if (allOverridesC16) {
+          auto loadC16 = [&]() -> mlir::Value {
+            auto tidPtr = mlir::LLVM::GEPOp::create(
+                mb.b, loc(), mb.ptrTy, mb.i8Ty, recvPtr,
+                llvm::ArrayRef<mlir::LLVM::GEPArg>{static_cast<int32_t>(8)});
+            return mlir::LLVM::LoadOp::create(mb.b, loc(), mb.i32Ty, tidPtr, /*alignment=*/4);
+          };
+          if (closedWorldLto || recvKnownNonNull) {
+            tid32 = loadC16();
+          } else {
+            auto nonNull = mlir::arith::CmpIOp::create(
+                mb.b, loc(), mlir::arith::CmpIPredicate::ne, recv.pay, mb.cI64(0));
+            auto *okLoadB = createBlock();
+            auto *zeroTidB = createBlock();
+            auto *mergeTidB = createBlock();
+            mergeTidB->addArgument(mb.i32Ty, loc());
+            mlir::cf::CondBranchOp::create(mb.b, loc(), nonNull, okLoadB, zeroTidB);
+            mb.b.setInsertionPointToStart(okLoadB);
+            auto lv = loadC16();
+            mlir::cf::BranchOp::create(mb.b, loc(), mergeTidB, mlir::ValueRange{lv});
+            mb.b.setInsertionPointToStart(zeroTidB);
+            mlir::cf::BranchOp::create(mb.b, loc(), mergeTidB, mlir::ValueRange{mb.cI32(0)});
+            mb.b.setInsertionPointToStart(mergeTidB);
+            tid32 = mergeTidB->getArgument(0);
+          }
+        } else {
+          auto tid64 = mb.callRet("tsfg_rt_obj_type_id", mb.i64Ty, {recvPtr});
+          tid32 = mlir::arith::TruncIOp::create(mb.b, loc(), mb.i32Ty, tid64);
+        }
+        auto *dispB = mb.b.getInsertionBlock();
 
         for (auto &g : groups) {
           mb.b.setInsertionPointToStart(g.blk);
-          BoxedVal rv = emitCallToFunction(g.fnIdx, mb.prog.functions[g.fnIdx].id, nullptr, cargs, true);
+          BoxedVal rv{mb.cI16(TAG_UNDEF), mb.cI64(0)};
+          if (g.emptyVoid) {
+            emitFuelCheck(1);
+          } else {
+            rv = emitCallToFunction(g.fnIdx, mb.prog.functions[g.fnIdx].id, nullptr, cargs, true);
+          }
           if (!isTerminated()) {
             mlir::cf::BranchOp::create(mb.b, loc(), doneB, mlir::ValueRange{rv.tag, rv.pay});
           }
@@ -1093,6 +1220,33 @@ BoxedVal FnLowerer::lowerExpr(const HirExpr *e) {
           auto isMatch = mlir::arith::CmpIOp::create(
               mb.b, loc(), mlir::arith::CmpIPredicate::eq, tid32, mb.cI32(groups[0].typeIds[0]));
           mlir::cf::CondBranchOp::create(mb.b, loc(), isMatch, groups[0].blk, groups[1].blk);
+        } else if (groups.size() == 2 && closedWorldLto &&
+                   groups[0].typeIds.back() < groups[1].typeIds.front()) {
+          auto isFirst = mlir::arith::CmpIOp::create(
+              mb.b, loc(), mlir::arith::CmpIPredicate::ult, tid32, mb.cI32(groups[1].typeIds.front()));
+          mlir::cf::CondBranchOp::create(mb.b, loc(), isFirst, groups[0].blk, groups[1].blk);
+        } else if (groups.size() == 2 && closedWorldLto &&
+                   groups[1].typeIds.back() < groups[0].typeIds.front()) {
+          auto isSecond = mlir::arith::CmpIOp::create(
+              mb.b, loc(), mlir::arith::CmpIPredicate::ult, tid32, mb.cI32(groups[0].typeIds.front()));
+          mlir::cf::CondBranchOp::create(mb.b, loc(), isSecond, groups[1].blk, groups[0].blk);
+        } else if (closedWorldLto && groups.size() >= 2) {
+          auto *unreachB = createBlock();
+          mb.b.setInsertionPointToStart(unreachB);
+          mlir::LLVM::UnreachableOp::create(mb.b, loc());
+          mb.b.setInsertionPointToEnd(dispB);
+          llvm::SmallVector<int32_t, 16> caseVals;
+          llvm::SmallVector<mlir::Block *, 16> caseBlks;
+          llvm::SmallVector<mlir::ValueRange, 16> caseOps;
+          for (const auto &g : groups) {
+            for (int32_t tidVal : g.typeIds) {
+              caseVals.push_back(tidVal);
+              caseBlks.push_back(g.blk);
+              caseOps.push_back(mlir::ValueRange{});
+            }
+          }
+          mlir::cf::SwitchOp::create(mb.b, loc(), tid32, unreachB, mlir::ValueRange{},
+                                     caseVals, caseBlks, caseOps);
         } else {
           llvm::SmallVector<int32_t, 16> caseVals;
           llvm::SmallVector<mlir::Block *, 16> caseBlks;
